@@ -1809,7 +1809,7 @@ export function xarRenderDefstructEnv(form: unknown, env: unknown, stbl: unknown
   const kw = xarEnvKw(env);
   const cname = xarLookupPascalIn(snameRaw, env, stbl, kw, lang);
   const [tvars, tpset] = xarDisambigTparams(tparams, kw, null);
-  const stblTp = xarStblRustDyn(xarStblWithTpset(stbl, tpset), lang);
+  const stblTp = xarStblRustDyn(xarStblWithHdrParams(stbl, tpset, tparams), lang);
   const tgenPy = ((tvars === null) ? "" : ("(Generic[" + stringJoin(tvars, ", ") + "])"));
   const tgenBr = ((tvars === null) ? "" : ("<" + stringJoin(tvars, ", ") + ">"));
   const fields = xarStructFieldsCtx(form, stblTp, ((tpset === null) ? new Map() : tpset), xarEnvToModCtx(env));
@@ -3373,7 +3373,7 @@ export function xarRenderDataEnv(form: unknown, env: unknown, stbl: unknown, lan
   const kw = xarEnvKw(env);
   const tname = xarLookupPascalIn(tnameRaw, env, stbl, kw, lang);
   const [tvars, tpset] = xarDisambigTparams(tparams, kw, null);
-  const stblTp = xarStblRustDyn(xarStblWithTpset(stbl, tpset), lang);
+  const stblTp = xarStblRustDyn(xarStblWithHdrParams(stbl, tpset, tparams), lang);
   const variants = tail(tail(form));
   const cm = xarEnvCurmod(env);
   const dkey = ((cm === null) ? tlow : (cm + "/" + tlow));
@@ -3400,7 +3400,7 @@ export function xarRenderTypeAliasEnv(form: unknown, env: unknown, stbl: unknown
   const kw = xarEnvKw(env);
   const cname = xarLookupPascalIn(tnameRaw, env, stbl, kw, lang);
   const [tvars, tpset] = xarDisambigTparams(tparams, kw, null);
-  const stblTp = xarStblRustDyn(xarStblWithTpset(stbl, tpset), lang);
+  const stblTp = xarStblRustDyn(xarStblWithHdrParams(stbl, tpset, tparams), lang);
   const rhs = xarRenderTypeIn(targetTy, lang, kw, env, stblTp);
   if (al_equal(lang, "py")) {
     const tgen = ((tvars === null) ? "" : ("[" + stringJoin(tvars, ", ") + "]"));

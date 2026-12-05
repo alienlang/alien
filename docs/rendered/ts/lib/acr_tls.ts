@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 421 fns, 12 structs | 63 effectful]
+// [Alien pure view (ts) | 422 fns, 12 structs | 63 effectful]
 // effects: spawn=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -2781,6 +2781,19 @@ export namespace acr_tls {
     );
   }
 
+  /**
+   * ed-decode-point accepts only the canonical y < p: y = 3 decodes to a (mixed-order) curve point while its alias
+   * y = p + 3 is rejected. No signature can expose a decoder that reduces y mod p (every point with y < 19 is torsion
+   * or has no known discrete log), so this white-box check is what keeps the canonical-y rule mutation-tested.
+   */
+  // local
+  function edDecodeSelfCheck(): boolean {
+    return (
+      al_bool((!(edDecodePoint((bytesByte(3n) + zeroBytes(31n))) === null))) &&
+      al_bool((edDecodePoint(decimalToLe32("57896044618658097711785492504343953926634992332820282019728792003956564819952")) === null))
+    );
+  }
+
   /** Encode Ed25519 point to 32 bytes. */
   // local
   function edEncodePoint(pt: readonly Field[]): string {
@@ -4571,12 +4584,16 @@ export namespace acr_tls {
                                                                                     ? (
                                                                                       al_truthy(edWindowSelfCheck())
                                                                                         ? (
-                                                                                          al_truthy(tlsPostHsSelfCheck())
+                                                                                          al_truthy(edDecodeSelfCheck())
                                                                                             ? (
-                                                                                              al_truthy(httpsSelfCheck())
+                                                                                              al_truthy(tlsPostHsSelfCheck())
                                                                                                 ? (
-                                                                                                  al_truthy(tlsCertMsgSelfCheck())
-                                                                                                    ? (al_truthy(tlsAesAlpnSelfCheck()) ? x509SelfCheck() : null)
+                                                                                                  al_truthy(httpsSelfCheck())
+                                                                                                    ? (
+                                                                                                      al_truthy(tlsCertMsgSelfCheck())
+                                                                                                        ? (al_truthy(tlsAesAlpnSelfCheck()) ? x509SelfCheck() : null)
+                                                                                                        : null
+                                                                                                    )
                                                                                                     : null
                                                                                                 )
                                                                                                 : null

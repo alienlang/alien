@@ -5048,7 +5048,7 @@ def xar_cpp_render_defstruct_env(form, env, stbl, fwd_types, box_set):
     tdecl = xar_cpp_fmt_tparams_decl_opts(tvars, al_bool((not al_truthy(was_fwd))), None)
     tdecl_ctor = xar_cpp_fmt_tparams_decl(tvars, None)
     tuse = xar_cpp_fmt_tparams_use(tvars)
-    stbl_tp = xar_stbl_with_tpset(stbl, tpset)
+    stbl_tp = xar_stbl_with_hdr_params(stbl, tpset, tparams)
     fields = xar_struct_fields_ctx(form, stbl_tp, ({} if (tpset is None) else tpset), xar_env_to_mod_ctx(env))
     bset = map_put(({} if (box_set is None) else box_set), slow, True)
     fnames, pnames, ftypes = xar_cpp_prep_struct_fields(fields, env, stbl_tp, kw, tpset, bset, None, None, None, {})
@@ -5236,7 +5236,7 @@ def xar_cpp_render_data_env(form, env, stbl, fwd_types, box_set):
     decl_names = xar_cpp_data_decl_names(vs, tname, cm, stbl, kw, single_same, None)
     was_fwd = (al_bool((not (fwd_types is None))) and al_bool((tlow in fwd_types)))
     tvars, tpset = xar_cpp_disambig_tparams(tparams, kw, env, stbl, decl_names)
-    stbl_tp = xar_stbl_with_tpset(stbl, tpset)
+    stbl_tp = xar_stbl_with_hdr_params(stbl, tpset, tparams)
     tdecl_def = xar_cpp_fmt_tparams_decl_opts(tvars, True, None)
     is_rec = (
         (xar_cpp_data_is_self_rec_p(vs, tlow) if (not (vs is None)) else None)
@@ -5260,7 +5260,7 @@ def xar_cpp_render_type_alias_env(form, env, stbl):
     cname = xar_cpp_decl_pascal(tname_raw, xar_env_curmod(env), stbl, kw)
     tvars, tpset = xar_cpp_disambig_tparams(tparams, kw, env, stbl, [cname])
     tdecl = xar_cpp_fmt_tparams_decl_opts(tvars, True, None)
-    stbl_tp = xar_stbl_with_tpset(stbl, tpset)
+    stbl_tp = xar_stbl_with_hdr_params(stbl, tpset, tparams)
     rhs = xar_cpp_render_type_tp(head(tail(tail(form))), kw, env, stbl_tp, tpset)
     return (tdecl + "using " + cname + " = " + rhs + ";\n\n")
 

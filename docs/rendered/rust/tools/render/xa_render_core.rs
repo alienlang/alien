@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 418 fns, 0 structs | 6 effectful]
+// [Alien pure view (rust) | 423 fns, 0 structs | 6 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -3295,6 +3295,13 @@ pub fn xar_stbl_with_evset(stbl: Val, evset: Val) -> Val {
     }
 }
 
+/// Attach the enclosing declaration's value type-parameter set and `!e` effect-variable set to `stbl`.
+pub fn xar_stbl_with_hdr_params(stbl: Val, tpset: Val, tparams: Val) -> Val {
+    let (_vtps, evars) = xar_partition_tparams(tparams);
+    let evset = (if evars.is_none() { None } else { xar_tparam_strs_to_set(evars, HashMap::new()) });
+    xar_stbl_with_evset(xar_stbl_with_tpset(stbl, tpset), evset)
+}
+
 /// Resolve the enclosing function's effect-variable set from the symbol table's scoped slot.
 pub fn xar_cur_evset(stbl: Val) -> Val {
     if stbl.is_none() {
@@ -3894,9 +3901,66 @@ pub fn xar_evset_eff_arg_p(a: Val, tp: Val, evset: Val) -> bool {
     }
 }
 
+/// Recognize built-in Alien type constructors whose arguments must never be stripped as user effect arguments.
+pub fn xar_builtin_type_ctor_p(hn: String) -> bool {
+    if (hn == "?") {
+        true
+    } else {
+        if (hn == "or") {
+            true
+        } else {
+            if (hn == "tuple") {
+                true
+            } else {
+                if (hn == "values") {
+                    true
+                } else {
+                    if (hn == "future") {
+                        true
+                    } else {
+                        if (hn == "pid") {
+                            true
+                        } else {
+                            if (hn == "list") {
+                                true
+                            } else {
+                                if (hn == "vec") {
+                                    true
+                                } else {
+                                    if (hn == "pvec") {
+                                        true
+                                    } else {
+                                        if (hn == "map") {
+                                            true
+                                        } else {
+                                            if (hn == "pair") {
+                                                true
+                                            } else {
+                                                if (hn == "fn") {
+                                                    true
+                                                } else {
+                                                    if (hn == "function") {
+                                                        true
+                                                    } else {
+                                                        (if (hn == "struct") { true } else { xar_prim_vec_head_p(hn) })
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Recognize one erased effect argument of a type application: a capability (`!io`), a capability set
-/// (`(!io !fs)`), the pure spec `()`, any `!`-symbol filling a declared `!e` slot of the applied header,
-/// or a declared effect variable applied to an unresolved (imported or external) constructor.
+/// (`(!io !fs)`), the pure spec `()` (on declared effect slots or unresolved constructors), any `!`-symbol
+/// filling a declared `!e` slot of the applied header, or a declared effect variable applied to an unresolved constructor.
 pub fn xar_eff_type_arg_p(a: Val, tp: Val, evset: Val) -> bool {
     let tp_eff = (if stringp(tp) { xar_eff_var_str_p(tp) } else { None });
     if al_truthy(xar_bang_sym_p(a)) {
@@ -3905,7 +3969,7 @@ pub fn xar_eff_type_arg_p(a: Val, tp: Val, evset: Val) -> bool {
             || (if al_truthy(tp_eff) { tp_eff } else { xar_evset_eff_arg_p(a, tp, evset) })
         )
     } else if a.is_none() {
-        tp_eff
+        (if al_truthy(tp_eff) { tp_eff } else { (tp == "") })
     } else if (pairp(a) && al_truthy(xar_proper_list_p(a)) && al_truthy(xar_all_p(a, xar_eff_sym_valid_p))) {
         true
     } else {
@@ -3947,10 +4011,10 @@ pub fn xar_any_eff_shaped_arg_p(args: Val) -> bool {
 }
 
 /// Erase effect arguments from `(Router !io)` / `(Route str i64 !io)` / `(Router ())` so every target's
-/// type parameter list carries value types only; uniqueness sigils (`!vec`, `!Node`) and the `compact`
-/// view are untouched.
+/// type parameter list carries value types only; built-in constructors, uniqueness sigils (`!vec`, `!Node`),
+/// and the `compact` view are untouched.
 pub fn xar_strip_eff_type_args(args: Val, hn: Val, stbl: Val, mod_ctx: Val) -> Val {
-    if (!al_truthy(xar_any_eff_shaped_arg_p(args))) {
+    if (al_truthy(xar_builtin_type_ctor_p(hn)) || (!al_truthy(xar_any_eff_shaped_arg_p(args)))) {
         args
     } else {
         xar_strip_eff_args_loop(args, xar_resolve_type_tparams(hn, stbl, mod_ctx), xar_cur_evset(stbl), None)
@@ -4896,9 +4960,75 @@ pub fn xar_tparam_strs_to_set(tps: XarStrList, m: XarStrSet) -> XarStrSet {
     }
 }
 
+/// Check whether a compound type application carries a module-qualified constructor or an effect-shaped argument
+/// (e.g. `(ExtRouter !e)`, `(ExtRouter !io)`, `(ExtRouter ())`, `(m/ExtBox i64)`) so single-field structs using
+/// imported/external parameterized types are never split into two untyped fields.
+pub fn xar_ext_type_app_p(ty: Val, evset: Val) -> bool {
+    if pairp(ty) {
+        if symbolp(head(ty)) {
+            if (!head(ty).is_none()) {
+                if (!(al_eq(head(ty), true))) {
+                    if al_truthy(xar_proper_list_p(ty)) {
+                        if pairp(tail(ty)) {
+                            {
+                                let hs = head(ty).to_string();
+                                if (string_find(hs, "/", 0) >= 0) {
+                                    true
+                                } else {
+                                    xar_any_eff_arg_for_evset_p(tail(ty), evset)
+                                }
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// True when any argument of a type application is a concrete capability, `()`, capability list, or active `!e`.
+pub fn xar_any_eff_arg_for_evset_p(args: Val, evset: Val) -> bool {
+    if (!pairp(args)) {
+        None
+    } else if al_truthy({
+        let a = head(args);
+        if a.is_none() {
+            true
+        } else {
+            al_or(
+                xar_cap_type_arg_p(a),
+                || al_or(
+                    xar_evset_eff_arg_p(a, "", evset),
+                    || if pairp(a) {
+                        (if al_truthy(xar_proper_list_p(a)) { xar_all_p(a, xar_eff_sym_valid_p) } else { None })
+                    } else {
+                        None
+                    }
+                )
+            )
+        }
+    }) {
+        true
+    } else {
+        xar_any_eff_arg_for_evset_p(tail(args), evset)
+    }
+}
+
 /// Stats vec: (vec defuns structs eff-fns sys-exec jit spawn pmap stbl io)
 /// Normalize both `(struct S f1 f2)` and `(struct S (f1 f2))` field syntax, distinguishing a single
-/// typed field `(x i64)` from a field list.
+/// typed field `(x i64)` (including imported effect-parameterized types) from a field list.
 pub fn xar_struct_fields_ctx(form: Val, stbl: Val, tpset: Val, mod_ctx: Val) -> Val {
     let r2 = tail(tail(form));
     if r2.is_none() {
@@ -4915,7 +5045,8 @@ pub fn xar_struct_fields_ctx(form: Val, stbl: Val, tpset: Val, mod_ctx: Val) -> 
             if (symbolp(head(f0)) &&
                 pairp(tail(f0)) &&
                 tail(tail(f0)).is_none() &&
-                al_truthy(xar_is_type_expr_ctx_p(head(tail(f0)), stbl, tpset, mod_ctx))) {
+                (al_truthy(xar_is_type_expr_ctx_p(head(tail(f0)), stbl, tpset, mod_ctx)) ||
+                    al_truthy(xar_ext_type_app_p(head(tail(f0)), xar_cur_evset(stbl))))) {
                 r2
             } else {
                 f0
@@ -4931,11 +5062,12 @@ pub fn xar_struct_fields_with(form: Val, stbl: Val, tpset: Val) -> Val {
     xar_struct_fields_ctx(form, stbl, tpset, None)
 }
 
-/// Extract normalized struct field specs by deriving the type-parameter set directly from the struct
-/// header.
+/// Extract normalized struct field specs by deriving the type- and effect-parameter sets from the struct header.
 pub fn xar_struct_fields(form: Val, stbl: Val) -> Val {
     let (_sym, _raw, tps) = xar_split_type_hdr(head(tail(form)));
-    xar_struct_fields_with(form, stbl, xar_tparam_strs_to_set(tps, HashMap::new()))
+    let tpset = xar_tparam_strs_to_set(xar_value_tparams(tps), HashMap::new());
+    let stbl_tp = xar_stbl_with_hdr_params(stbl, tpset, tps);
+    xar_struct_fields_with(form, stbl_tp, tpset)
 }
 
 /// Strip optional type annotations from struct/variant field specs, returning bare field name symbols.
@@ -6416,8 +6548,9 @@ pub fn xar_prescan_type_fields_loop(forms: Val, stbl: Val, mod_ctx: Val, mod_pfx
                 al_truthy(xar_core_m_type_hdr_p(head(tail(f))))) {
                 let (_ssym, sname, tps) = xar_split_type_hdr(head(tail(f)));
                 let slow = string_downcase(sname);
-                let tpset = xar_tparam_strs_to_set(tps, HashMap::new());
-                let fields = xar_struct_fields_ctx(f, stbl, tpset, mod_ctx);
+                let tpset = xar_tparam_strs_to_set(xar_value_tparams(tps), HashMap::new());
+                let stbl_tp = xar_stbl_with_hdr_params(stbl, tpset, tps);
+                let fields = xar_struct_fields_ctx(f, stbl_tp, tpset, mod_ctx);
                 let fnames = xar_field_names_loop(fields, None);
                 let ftys = xar_field_tys_loop(fields, tpset, None);
                 let st0 = if mod_pfx.is_none() {
@@ -6689,18 +6822,56 @@ pub fn xar_lamvar_call_k(callee: Val, stbl: Val) -> Val {
     }
 }
 
-/// Push every element of a form onto the length-indexed-vector scan worklist (improper tails included).
-pub fn xar_sized_vec_push(f: Val, stk: Val) -> Val {
+/// Push every element of a form onto the length-indexed-vector scan worklist paired with its active type-param set.
+pub fn xar_sized_vec_push(f: Val, tpset: Val, stk: Val) -> Val {
     if (!pairp(f)) {
         stk
     } else {
-        xar_sized_vec_push(tail(f), cons(head(f), stk))
+        xar_sized_vec_push(tail(f), tpset, cons(cons(head(f), tpset), stk))
+    }
+}
+
+/// Extract the enclosing declaration's value type-parameter set when a form introduces a generic header,
+/// so `(vec a 4)` inside `(def (f a) ...)` / `(struct (S a) ...)` / `(data (D a) ...)` / `(type (T a) ...)`
+/// is recognized as a length-indexed vector and emits Python's `from typing import Annotated`.
+pub fn xar_sized_vec_child_tpset(f: Val, cur_tpset: Val) -> Val {
+    if (pairp(f) && symbolp(head(f)) && pairp(tail(f))) {
+        let hn = string_downcase(head(f).to_string());
+        if ((hn == "def") || (hn == "def-") || (hn == "defun") || (hn == "defun-local")) {
+            if al_truthy(xar_fn_hdr_p(head(tail(f)))) {
+                let (_fs, _fr, tps) = xar_split_fn_hdr(head(tail(f)));
+                let vtps = xar_value_tparams(tps);
+                if vtps.is_none() {
+                    cur_tpset
+                } else {
+                    xar_tparam_strs_to_set(vtps, (if cur_tpset.is_none() { HashMap::new() } else { cur_tpset }))
+                }
+            } else {
+                cur_tpset
+            }
+        } else if ((hn == "struct") || (hn == "defstruct") || (hn == "data") || (hn == "type")) {
+            if pairp(head(tail(f))) {
+                let (_ts, _tr, tps) = xar_split_type_hdr(head(tail(f)));
+                let vtps = xar_value_tparams(tps);
+                if vtps.is_none() {
+                    cur_tpset
+                } else {
+                    xar_tparam_strs_to_set(vtps, (if cur_tpset.is_none() { HashMap::new() } else { cur_tpset }))
+                }
+            } else {
+                cur_tpset
+            }
+        } else {
+            cur_tpset
+        }
+    } else {
+        cur_tpset
     }
 }
 
 /// Recognize a length-indexed vector annotation (`(vec T N)`, `(pvec T N)`, `(f64-vec N)`, ...), using
-/// the element type to reject value forms such as the `(vec 1 2)` vector literal.
-pub fn xar_sized_vec_form_p(f: Val, stbl: Val) -> Val {
+/// the element type (under the active generic `tpset`) to reject value forms such as `(vec 1 2)`.
+pub fn xar_sized_vec_form_p(f: Val, stbl: Val, tpset: Val) -> Val {
     if pairp(f) {
         if symbolp(head(f)) {
             if (!head(f).is_none()) {
@@ -6712,7 +6883,11 @@ pub fn xar_sized_vec_form_p(f: Val, stbl: Val) -> Val {
                             if al_truthy(xar_prim_vec_head_p(hn)) {
                                 (xar_prim_vec_len(args) >= 0)
                             } else if ((hn == "vec") || (hn == "pvec")) {
-                                (if (xar_vec_tail_len(args) >= 0) { xar_is_type_expr_p(head(args), stbl) } else { None })
+                                if (xar_vec_tail_len(args) >= 0) {
+                                    xar_is_type_expr_ctx_p(head(args), stbl, (if tpset.is_none() { HashMap::new() } else { tpset }), None)
+                                } else {
+                                    None
+                                }
                             } else {
                                 None
                             }
@@ -6739,12 +6914,18 @@ pub fn xar_sized_vec_form_p(f: Val, stbl: Val) -> Val {
 pub fn xar_prescan_sized_vec_loop(stk: Val, stbl: Val) -> Val {
     if (!pairp(stk)) {
         stbl
-    } else if (!pairp(head(stk))) {
-        xar_prescan_sized_vec_loop(tail(stk), stbl)
-    } else if al_truthy(xar_sized_vec_form_p(head(stk), stbl)) {
-        map_put(stbl, "__has_sized_vec", true)
     } else {
-        xar_prescan_sized_vec_loop(xar_sized_vec_push(head(stk), tail(stk)), stbl)
+        let it = head(stk);
+        let f = head(it);
+        let tpset = tail(it);
+        let rem = tail(stk);
+        if (!pairp(f)) {
+            xar_prescan_sized_vec_loop(rem, stbl)
+        } else if al_truthy(xar_sized_vec_form_p(f, stbl, tpset)) {
+            map_put(stbl, "__has_sized_vec", true)
+        } else {
+            xar_prescan_sized_vec_loop(xar_sized_vec_push(f, xar_sized_vec_child_tpset(f, tpset), rem), stbl)
+        }
     }
 }
 
@@ -6756,7 +6937,7 @@ pub fn xar_prescan_top_loop(forms: Val, df: Val, st: Val, ef: Val, sx: Val, jt: 
     let s2 = xar_prescan_type_fields_loop(forms, s1b, HashMap::new(), None);
     let s3 = xar_prescan_varfns_loop(forms, s2, None);
     let s4 = xar_prescan_lamvars_loop(forms, s3);
-    let s5 = xar_prescan_sized_vec_loop(vec![forms], s4);
+    let s5 = xar_prescan_sized_vec_loop(vec![cons(forms, None)], s4);
     xar_prescan_top_loop_mod(forms, df, st, ef, sx, jt, sp, pm, io, s5, cases, HashMap::new(), None)
 }
 

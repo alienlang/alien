@@ -3516,7 +3516,7 @@ def xar_go_render_defstruct_env(form, env, stbl):
     tvars, tpset = xar_disambig_tparams(tparams, kw, True)
     tdecl = xar_go_fmt_tparams_decl(tvars, None)
     tuse = xar_go_fmt_tparams_use(tvars)
-    stbl_tp = xar_stbl_with_tpset(stbl, tpset)
+    stbl_tp = xar_stbl_with_hdr_params(stbl, tpset, tparams)
     fields = xar_struct_fields_ctx(form, stbl_tp, ({} if (tpset is None) else tpset), xar_env_to_mod_ctx(env))
     fnames, pnames, ftypes = xar_go_prep_struct_fields(fields, env, stbl_tp, kw, slow, tpset, None, None, None, {})
     tdef = (
@@ -3569,7 +3569,7 @@ def xar_go_render_data_env(form, env, stbl):
     kw = xar_env_kw(env)
     tname = xar_go_lookup_pascal(tname_raw, env, stbl, kw)
     tvars, tpset = xar_disambig_tparams(tparams, kw, True)
-    stbl_tp = xar_stbl_with_tpset(stbl, tpset)
+    stbl_tp = xar_stbl_with_hdr_params(stbl, tpset, tparams)
     tdecl = xar_go_fmt_tparams_decl(tvars, None)
     vs = tail(tail(form))
     single_same = (
@@ -3602,7 +3602,7 @@ def xar_go_render_type_alias_env(form, env, stbl):
     cname = xar_go_lookup_pascal(tname_raw, env, stbl, kw)
     tvars, tpset = xar_disambig_tparams(tparams, kw, True)
     tdecl = xar_go_fmt_tparams_decl(tvars, None)
-    stbl_tp = xar_stbl_with_tpset(stbl, tpset)
+    stbl_tp = xar_stbl_with_hdr_params(stbl, tpset, tparams)
     rhs = xar_go_render_type_tp(head(tail(tail(form))), kw, env, stbl_tp, tpset)
     return ("type " + cname + tdecl + " = " + rhs + "\n\n")
 

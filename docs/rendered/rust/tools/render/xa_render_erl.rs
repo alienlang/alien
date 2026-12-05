@@ -3365,7 +3365,9 @@ pub fn xar_erl_render_struct(form: Val, env: Val, stbl: Val, doc: Val, annotate:
     let cm = xar_erl_env_curmod(env);
     let rname = xar_erl_flat_fn_name(sname_raw, cm, kw, stbl);
     let mod_ctx = xar_env_to_mod_ctx(xar_env_with_mod(xar_env_empty("py"), cm, xar_erl_env_aliases(env), xar_erl_env_unqual(env)));
-    let fields = xar_struct_fields_ctx(form, stbl, xar_tparam_strs_to_set(tparams, HashMap::new()), mod_ctx);
+    let tpset = xar_tparam_strs_to_set(tparams, HashMap::new());
+    let stbl_tp = xar_stbl_with_hdr_params(stbl, tpset, tparams0);
+    let fields = xar_struct_fields_ctx(form, stbl_tp, tpset, mod_ctx);
     let fentries = xar_erl_struct_field_pairs(fields, kw, None);
     let fatoms = xar_erl_pair_cdrs(fentries, None);
     let ann = (if al_truthy(annotate) { xar_erl_annotate_line(form) } else { "" });
@@ -3445,8 +3447,9 @@ pub fn xar_erl_render_data(form: Val, env: Val, stbl: Val, doc: Val, annotate: V
     let cm = xar_erl_env_curmod(env);
     let tatom = xar_erl_flat_fn_name(tname_raw, cm, kw, stbl);
     let tpset = xar_tparam_strs_to_set(tparams, HashMap::new());
+    let stbl_tp = xar_stbl_with_hdr_params(stbl, tpset, tparams0);
     let tvars = xar_erl_tparams_vars(tparams, None);
-    let vstrs = xar_erl_data_variants_types(tail(tail(form)), env, stbl, tpset, None);
+    let vstrs = xar_erl_data_variants_types(tail(tail(form)), env, stbl_tp, tpset, None);
     let ann = (if al_truthy(annotate) { xar_erl_annotate_line(form) } else { "" });
     let rhs = (if vstrs.is_none() { "none()" } else { string_join(vstrs, " | ") });
     concat(ann, doc, "%% -type ", tatom, "(", string_join(tvars, ", "), ") :: ", rhs, ".\n\n")
@@ -3843,7 +3846,7 @@ pub fn xar_erl_collect_type_aliases_loop(forms: Val, env: Val, stbl: Val, pos_pf
                 if (al_truthy(dup_tp) || seen.contains_key(ta_key) || builtins.contains_key(ta_key)) {
                     xar_erl_collect_type_aliases_loop(rem, env, stbl, pos_pfx, nidx, builtins, seen, acc)
                 } else {
-                    xar_erl_collect_type_aliases_loop(rem, env, stbl, pos_pfx, nidx, builtins, map_put(seen, ta_key, true), cons(vec![ta_key, pos_key, tparams, head(tail(tail(f))), env], acc))
+                    xar_erl_collect_type_aliases_loop(rem, env, stbl, pos_pfx, nidx, builtins, map_put(seen, ta_key, true), cons(vec![ta_key, pos_key, tparams, head(tail(tail(f))), env, tparams0], acc))
                 }
             } else {
                 xar_erl_collect_type_aliases_loop(rem, env, stbl, pos_pfx, nidx, builtins, seen, acc)
@@ -3862,11 +3865,13 @@ pub fn xar_erl_filter_safe_once(entries: Val, stbl: Val, safe_set: Val, next_set
         let tparams = al_at(e, 2);
         let target = al_at(e, 3);
         let eenv = al_at(e, 4);
+        let tparams0 = (if (e.len() > 5) { al_at(e, 5) } else { tparams });
         if (!safe_set.contains_key(ta_key)) {
             xar_erl_filter_safe_once(tail(entries), stbl, safe_set, next_set, dropped)
         } else {
             let tpset = (if tparams.is_none() { None } else { xar_tparam_strs_to_set(tparams, HashMap::new()) });
-            if al_truthy(xar_erl_type_safe_p(target, eenv, stbl, tpset, safe_set)) {
+            let stbl_tp = xar_stbl_with_hdr_params(stbl, tpset, tparams0);
+            if al_truthy(xar_erl_type_safe_p(target, eenv, stbl_tp, tpset, safe_set)) {
                 xar_erl_filter_safe_once(tail(entries), stbl, safe_set, map_put(next_set, ta_key, true), dropped)
             } else {
                 xar_erl_filter_safe_once(tail(entries), stbl, safe_set, next_set, true)
@@ -3910,7 +3915,7 @@ pub fn xar_erl_render_type_alias(form: Val, env: Val, stbl: Val, doc: Val, annot
     let cm = xar_erl_env_curmod(env);
     let tatom = xar_erl_flat_fn_name(tname_raw, cm, kw, stbl);
     let tpset = (if tparams.is_none() { None } else { xar_tparam_strs_to_set(tparams, HashMap::new()) });
-    let stbl_tp = xar_stbl_with_tpset(stbl, tpset);
+    let stbl_tp = xar_stbl_with_hdr_params(stbl, tpset, tparams0);
     let tvars = xar_erl_alias_tparams_vars(tparams, target_ty, None);
     let rhs = xar_erl_render_type(target_ty, env, stbl_tp, tpset);
     let ann = (if al_truthy(annotate) { xar_erl_annotate_line(form) } else { "" });

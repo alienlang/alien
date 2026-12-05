@@ -3996,13 +3996,18 @@
          "(def t9b-tag-count ((ts (vec str 3))) -> i64")))
 
 ;; Wave-T9B external-constructor fixture: `ExtRouter` and `ExtBox` are imported, so the renderer cannot resolve
-;; their headers and must still erase a declared `!e`, a concrete capability `!io`, and `!pure`, while keeping a
-;; `!Node` uniqueness argument and a real value type parameter.
+;; their headers and must still erase a declared `!e`, a concrete capability `!io`, `!pure`, and `()` across
+;; functions AND `struct`/`data`/`type` declarations (including single-field structs), while keeping `!Node`
+;; uniqueness arguments, real value type parameters, and Python's `Annotated` import for generic `(vec a 4)`.
 (def xar-st-t9b-ext-src ()
   (cat
+    "(struct (ExtBox1 !e) (r (ExtRouter !e)))\n"
+    "(data (ExtWrap !e) (MkW (r (ExtRouter !e))))\n"
+    "(type (ExtAlias !e) (ExtRouter !e))\n"
     "(def (t9b-ext-var !e) ((r (ExtRouter !e))) -> i64 !e (ExtRouter-tag r))\n"
     "(def t9b-ext-io ((r (ExtRouter !io))) -> i64 !io (ExtRouter-tag r))\n"
     "(def t9b-ext-pure ((r (ExtRouter !pure))) -> i64 (ExtRouter-tag r))\n"
+    "(def t9b-ext-empty ((r (ExtRouter ()))) -> i64 (ExtRouter-tag r))\n"
     "(def (t9b-ext-ret !e) ((r (ExtRouter !e))) -> (ExtRouter !e) !e r)\n"
     "(def (t9b-ext-val a !e) ((r (ExtBox a !e))) -> (ExtBox a !e) r)\n"
     "(def (t9b-ext-uniq !e) ((r (ExtRouter !Node))) -> i64 7)\n"))
@@ -4015,15 +4020,18 @@
     ((equal lang "compact") (let ((o (xar-st-m-rcmp-src src forms (map)))) o))
     (t (let ((o (xar-st-m-rs src forms lang nil))) o))))
 
-;; Assert that an imported or external type constructor erases its effect argument on every target, so no view
-;; can name an undeclared generic parameter, while uniqueness arguments and value type parameters survive.
+;; Assert that an imported or external type constructor erases its effect argument on every target (across functions,
+;; single-field structs, data variants, and type aliases), and that generic `(vec a 4)` imports `Annotated` in Python.
 (def xar-st-t9b-ext-ok ()
   (let* ((src (xar-st-t9b-ext-src))
-         (pres (xar-parse-lisp src)))
-    (if (null (car pres))
+         (pres (xar-parse-lisp src))
+         (poly-src "(def (t9b-poly-vec a) ((v (vec a 4))) -> i64 (len v))\n")
+         (poly-pres (xar-parse-lisp poly-src)))
+    (if (or (null (car pres)) (null (car poly-pres)))
       nil
       (let* ((forms (cdr pres))
              (py (xar-st-t9b-ext-view src forms "py"))
+             (py-poly (xar-st-t9b-ext-view poly-src (cdr poly-pres) "py"))
              (js (xar-st-t9b-ext-view src forms "js"))
              (ts (xar-st-t9b-ext-view src forms "ts"))
              (rs (xar-st-t9b-ext-view src forms "rust"))
@@ -4031,57 +4039,99 @@
              (erl-out (xar-st-t9b-ext-view src forms "erl"))
              (cpp-out (xar-st-t9b-ext-view src forms "cpp"))
              (cmp (xar-st-t9b-ext-view src forms "compact")))
-        (and (xar-st-m-has-none py "Extrouter[E]" "Extbox[A, E]") (xar-st-m-has-none js "Extrouter<E>" "Extbox<A, E>") (xar-st-m-has-none ts
-                                                                                                                         "Extrouter<E>"
-                                                                                                                         "<A, E>") (xar-st-m-has-none rs
-                                                                                                                                     "Extrouter<E>"
-                                                                                                                                     "<A, E>") (xar-st-m-has-none go-out
-                                                                                                                                                 "Extrouter[E]"
-                                                                                                                                                 "[A any, E any]") (not (xar-str-contains-p erl-out "extrouter(e())")) (xar-st-m-has-none cpp-out
-                                                                                                                                                                                                                         "Extrouter<E>"
-                                                                                                                                                                                                                         "typename A, typename E") (xar-has-all py
-                                                                                                                                                                                                                                                     "def t9b_ext_var(r: Extrouter) -> int:"
-                                                                                                                                                                                                                                                     "def t9b_ext_io(r: Extrouter) -> int:"
-                                                                                                                                                                                                                                                     "def t9b_ext_pure(r: Extrouter) -> int:"
-                                                                                                                                                                                                                                                     "def t9b_ext_ret(r: Extrouter) -> Extrouter:"
-                                                                                                                                                                                                                                                     "def t9b_ext_val[A](r: Extbox[A]) -> Extbox[A]:"
-                                                                                                                                                                                                                                                     "def t9b_ext_uniq(r: Extrouter[Node]) -> int:")
-             (xar-has-all js "/** @param {Extrouter} r @caps !e @returns {bigint} */"
+        (and (xar-st-m-has-none py "Extrouter[E]" "Extrouter[Any]" "Extbox[A, E]")
+             (xar-st-m-has-none js "Extrouter<E>" "Extrouter<unknown>" "Extbox<A, E>")
+             (xar-st-m-has-none ts "Extrouter<E>" "Extrouter<unknown>" "<A, E>")
+             (xar-st-m-has-none rs "Extrouter<E>" "Extrouter<Val>" "<A, E>")
+             (xar-st-m-has-none go-out "Extrouter[E]" "Extrouter[any]" "[A any, E any]")
+             (xar-st-m-has-none erl-out "extrouter(e())" "extrouter(any())")
+             (xar-st-m-has-none cpp-out "Extrouter<E>" "Extrouter<AlVal>" "typename A, typename E")
+             (xar-has-all py-poly
+               "from typing import Annotated"
+               "def t9b_poly_vec[A](v: Annotated[list[A], 4]) -> int:")
+             (xar-has-all py
+               "class ExtBox1:\n    r: Extrouter"
+               "type ExtAlias = Extrouter"
+               "def t9b_ext_var(r: Extrouter) -> int:"
+               "def t9b_ext_io(r: Extrouter) -> int:"
+               "def t9b_ext_pure(r: Extrouter) -> int:"
+               "def t9b_ext_empty(r: Extrouter) -> int:"
+               "def t9b_ext_ret(r: Extrouter) -> Extrouter:"
+               "def t9b_ext_val[A](r: Extbox[A]) -> Extbox[A]:"
+               "def t9b_ext_uniq(r: Extrouter[Node]) -> int:")
+             (xar-has-all js
+               "/** @typedef {{ tag: \"MkW\", r: Extrouter }} ExtWrap */"
+               "/** @typedef {Extrouter} ExtAlias */"
+               "/** @param {Extrouter} r @caps !e @returns {bigint} */"
                "/** @param {Extrouter} r @caps !io @returns {bigint} */"
                "/** @param {Extrouter} r @returns {bigint} */"
                "/** @param {Extrouter} r @caps !e @returns {Extrouter} */"
                "/** @template A @param {Extbox<A>} r @caps !e @returns {Extbox<A>} */"
                "/** @param {Extrouter<Node>} r @caps !e @returns {bigint} */")
-             (xar-has-all ts "export function t9bExtVar(r: Extrouter): bigint {"
+             (xar-has-all ts
+               "export interface ExtBox1 {\n  readonly r: Extrouter;\n}"
+               "export type ExtWrap = { tag: \"MkW\"; r: Extrouter };"
+               "export type ExtAlias = Extrouter;"
+               "export function t9bExtVar(r: Extrouter): bigint {"
                "export function t9bExtIo(r: Extrouter): bigint {"
                "export function t9bExtPure(r: Extrouter): bigint {"
+               "export function t9bExtEmpty(r: Extrouter): bigint {"
                "export function t9bExtRet(r: Extrouter): Extrouter {"
                "export function t9bExtVal<A>(r: Extbox<A>): Extbox<A> {"
                "export function t9bExtUniq(r: Extrouter<Node>): bigint {")
-             (xar-has-all rs "pub fn t9b_ext_var(r: Extrouter) -> i64 {" "pub fn t9b_ext_io(r: Extrouter) -> i64 {"
+             (xar-has-all rs
+               "pub struct ExtBox1 {\n    pub r: Extrouter,\n}"
+               "pub fn make_extbox1(r: Extrouter) -> ExtBox1 {"
+               "pub enum ExtWrap {\n    MkW(Extrouter),\n}"
+               "pub type ExtAlias = Extrouter;"
+               "pub fn t9b_ext_var(r: Extrouter) -> i64 {"
+               "pub fn t9b_ext_io(r: Extrouter) -> i64 {"
                "pub fn t9b_ext_pure(r: Extrouter) -> i64 {"
+               "pub fn t9b_ext_empty(r: Extrouter) -> i64 {"
                "pub fn t9b_ext_ret(r: Extrouter) -> Extrouter {"
                "pub fn t9b_ext_val<A>(r: Extbox<A>) -> Extbox<A> {"
                "pub fn t9b_ext_uniq(r: Extrouter<Node>) -> i64 {")
-             (xar-has-all go-out "func t9bExtVar(r Extrouter) int64 {" "func t9bExtIo(r Extrouter) int64 {"
-               "func t9bExtPure(r Extrouter) int64 {" "func t9bExtRet(r Extrouter) Extrouter {"
+             (xar-has-all go-out
+               "type ExtBox1 struct {\n\tR Extrouter\n}"
+               "func makeExtbox1(r Extrouter) ExtBox1 {"
+               "type ExtAlias = Extrouter"
+               "func t9bExtVar(r Extrouter) int64 {"
+               "func t9bExtIo(r Extrouter) int64 {"
+               "func t9bExtPure(r Extrouter) int64 {"
+               "func t9bExtEmpty(r Extrouter) int64 {"
+               "func t9bExtRet(r Extrouter) Extrouter {"
                "func t9bExtVal[A any](r Extbox[A]) Extbox[A] {"
                "func t9bExtUniq(r Extrouter[Node]) int64 {")
-             (xar-has-all erl-out "% -spec t9b_ext_var(extrouter()) -> integer()."
+             (xar-has-all erl-out
+               "make_extbox1(R) -> #extbox1{r = R}."
+               "%% -type extwrap() :: {mkw, extrouter()}."
+               "%% -type extalias() :: extrouter()."
+               "% -spec t9b_ext_var(extrouter()) -> integer()."
                "% -spec t9b_ext_io(extrouter()) -> integer()."
                "% -spec t9b_ext_pure(extrouter()) -> integer()."
+               "% -spec t9b_ext_empty(extrouter()) -> integer()."
                "% -spec t9b_ext_ret(extrouter()) -> extrouter()."
                "% -spec t9b_ext_val(extbox(A)) -> extbox(A)."
                "% -spec t9b_ext_uniq(extrouter(node())) -> integer().")
-             (xar-has-all cpp-out "[[nodiscard]] int64_t t9b_ext_var(Extrouter r) {"
+             (xar-has-all cpp-out
+               "struct ExtBox1 {\n  Extrouter r;\n};"
+               "[[nodiscard]] inline ExtBox1 make_extbox1(Extrouter r) {"
+               "using ExtAlias = Extrouter;"
+               "[[nodiscard]] int64_t t9b_ext_var(Extrouter r) {"
                "[[nodiscard]] int64_t t9b_ext_io(Extrouter r) {"
                "[[nodiscard]] int64_t t9b_ext_pure(Extrouter r) {"
+               "[[nodiscard]] int64_t t9b_ext_empty(Extrouter r) {"
                "[[nodiscard]] Extrouter t9b_ext_ret(Extrouter r) {"
                "[[nodiscard]] Extbox<A> t9b_ext_val(Extbox<A> r) {"
                "[[nodiscard]] int64_t t9b_ext_uniq([[maybe_unused]] Extrouter<Node> r) {")
-             (xar-has-all cmp "(def (t9b-ext-var !e) ((r (ExtRouter !e))) -> i64 !e (ExtRouter-tag r))"
+             (xar-has-all cmp
+               "(struct (ExtBox1 !e) (r (ExtRouter !e)))"
+               "(data (ExtWrap !e) (MkW (r (ExtRouter !e))))"
+               "(type (ExtAlias !e) (ExtRouter !e))"
+               "(def (t9b-ext-var !e) ((r (ExtRouter !e))) -> i64 !e (ExtRouter-tag r))"
                "(def t9b-ext-io ((r (ExtRouter !io))) -> i64 !io (ExtRouter-tag r))"
                "(def t9b-ext-pure ((r (ExtRouter !pure))) -> i64 (ExtRouter-tag r))"
+               "(def t9b-ext-empty ((r (ExtRouter ()))) -> i64 (ExtRouter-tag r))"
                "(def (t9b-ext-ret !e) ((r (ExtRouter !e))) -> (ExtRouter !e) !e r)"
                "(def (t9b-ext-val a !e) ((r (ExtBox a !e))) -> (ExtBox a !e) r)"
                "(def (t9b-ext-uniq !e) ((r (ExtRouter !Node))) -> i64 7)"))))))

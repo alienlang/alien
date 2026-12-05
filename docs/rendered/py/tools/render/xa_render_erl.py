@@ -3059,7 +3059,9 @@ def xar_erl_render_struct(form, env, stbl, doc, annotate):
     cm = xar_erl_env_curmod(env)
     rname = xar_erl_flat_fn_name(sname_raw, cm, kw, stbl)
     mod_ctx = xar_env_to_mod_ctx(xar_env_with_mod(xar_env_empty("py"), cm, xar_erl_env_aliases(env), xar_erl_env_unqual(env)))
-    fields = xar_struct_fields_ctx(form, stbl, xar_tparam_strs_to_set(tparams, {}), mod_ctx)
+    tpset = xar_tparam_strs_to_set(tparams, {})
+    stbl_tp = xar_stbl_with_hdr_params(stbl, tpset, tparams0)
+    fields = xar_struct_fields_ctx(form, stbl_tp, tpset, mod_ctx)
     fentries = xar_erl_struct_field_pairs(fields, kw, None)
     fatoms = xar_erl_pair_cdrs(fentries, None)
     ann = (xar_erl_annotate_line(form) if al_truthy(annotate) else "")
@@ -3129,8 +3131,9 @@ def xar_erl_render_data(form, env, stbl, doc, annotate):
     cm = xar_erl_env_curmod(env)
     tatom = xar_erl_flat_fn_name(tname_raw, cm, kw, stbl)
     tpset = xar_tparam_strs_to_set(tparams, {})
+    stbl_tp = xar_stbl_with_hdr_params(stbl, tpset, tparams0)
     tvars = xar_erl_tparams_vars(tparams, None)
-    vstrs = xar_erl_data_variants_types(tail(tail(form)), env, stbl, tpset, None)
+    vstrs = xar_erl_data_variants_types(tail(tail(form)), env, stbl_tp, tpset, None)
     ann = (xar_erl_annotate_line(form) if al_truthy(annotate) else "")
     rhs = ("none()" if (vstrs is None) else string_join(vstrs, " | "))
     return (ann + doc + "%% -type " + tatom + "(" + string_join(tvars, ", ") + ") :: " + rhs + ".\n\n")
@@ -3494,7 +3497,7 @@ def xar_erl_collect_type_aliases_loop(forms, env, stbl, pos_pfx, idx, builtins, 
                 if (al_truthy(dup_tp) or (ta_key in seen) or (ta_key in builtins)):
                     return xar_erl_collect_type_aliases_loop(rem, env, stbl, pos_pfx, nidx, builtins, seen, acc)
                 else:
-                    return xar_erl_collect_type_aliases_loop(rem, env, stbl, pos_pfx, nidx, builtins, map_put(seen, ta_key, True), cons([ta_key, pos_key, tparams, head(tail(tail(f))), env], acc))
+                    return xar_erl_collect_type_aliases_loop(rem, env, stbl, pos_pfx, nidx, builtins, map_put(seen, ta_key, True), cons([ta_key, pos_key, tparams, head(tail(tail(f))), env, tparams0], acc))
             else:
                 return xar_erl_collect_type_aliases_loop(rem, env, stbl, pos_pfx, nidx, builtins, seen, acc)
 
@@ -3508,11 +3511,13 @@ def xar_erl_filter_safe_once(entries, stbl, safe_set, next_set, dropped):
         tparams = al_at(e, 2)
         target = al_at(e, 3)
         eenv = al_at(e, 4)
+        tparams0 = (al_at(e, 5) if (al_len(e) > 5) else tparams)
         if (not (ta_key in safe_set)):
             return xar_erl_filter_safe_once(tail(entries), stbl, safe_set, next_set, dropped)
         else:
             tpset = (None if (tparams is None) else xar_tparam_strs_to_set(tparams, {}))
-            if al_truthy(xar_erl_type_safe_p(target, eenv, stbl, tpset, safe_set)):
+            stbl_tp = xar_stbl_with_hdr_params(stbl, tpset, tparams0)
+            if al_truthy(xar_erl_type_safe_p(target, eenv, stbl_tp, tpset, safe_set)):
                 return xar_erl_filter_safe_once(tail(entries), stbl, safe_set, map_put(next_set, ta_key, True), dropped)
             else:
                 return xar_erl_filter_safe_once(tail(entries), stbl, safe_set, next_set, True)
@@ -3547,7 +3552,7 @@ def xar_erl_render_type_alias(form, env, stbl, doc, annotate, pos_key):
     cm = xar_erl_env_curmod(env)
     tatom = xar_erl_flat_fn_name(tname_raw, cm, kw, stbl)
     tpset = (None if (tparams is None) else xar_tparam_strs_to_set(tparams, {}))
-    stbl_tp = xar_stbl_with_tpset(stbl, tpset)
+    stbl_tp = xar_stbl_with_hdr_params(stbl, tpset, tparams0)
     tvars = xar_erl_alias_tparams_vars(tparams, target_ty, None)
     rhs = xar_erl_render_type(target_ty, env, stbl_tp, tpset)
     ann = (xar_erl_annotate_line(form) if al_truthy(annotate) else "")

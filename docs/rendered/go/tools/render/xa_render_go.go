@@ -4636,7 +4636,7 @@ func xarGoRenderDefstructEnv(form any, env any, stbl any) any {
 	tvars, tpset := xarDisambigTparams(tparams, kw, true)
 	tdecl := xarGoFmtTparamsDecl(tvars, nil)
 	tuse := xarGoFmtTparamsUse(tvars)
-	stblTp := xarStblWithTpset(stbl, tpset)
+	stblTp := xarStblWithHdrParams(stbl, tpset, tparams)
 	fields := xarStructFieldsCtx(
 		form,
 		stblTp,
@@ -4691,7 +4691,7 @@ func xarGoRenderDataEnv(form any, env any, stbl any) any {
 	kw := xarEnvKw(env)
 	tname := xarGoLookupPascal(tnameRaw, env, stbl, kw)
 	tvars, tpset := xarDisambigTparams(tparams, kw, true)
-	stblTp := xarStblWithTpset(stbl, tpset)
+	stblTp := xarStblWithHdrParams(stbl, tpset, tparams)
 	tdecl := xarGoFmtTparamsDecl(tvars, nil)
 	vs := alTail(alTail(form))
 	singleSame := alAnd(
@@ -4721,7 +4721,7 @@ func xarGoRenderTypeAliasEnv(form any, env any, stbl any) any {
 	cname := xarGoLookupPascal(tnameRaw, env, stbl, kw)
 	tvars, tpset := xarDisambigTparams(tparams, kw, true)
 	tdecl := xarGoFmtTparamsDecl(tvars, nil)
-	stblTp := xarStblWithTpset(stbl, tpset)
+	stblTp := xarStblWithHdrParams(stbl, tpset, tparams)
 	rhs := xarGoRenderTypeTp(alHead(alTail(alTail(form))), kw, env, stblTp, tpset)
 	return alCat("type ", cname, tdecl, " = ", rhs, "\n\n")
 }

@@ -3694,7 +3694,9 @@ xar_erl_render_struct(Form, Env, Stbl, Doc, Annotate) ->
     Cm = xar_erl_env_curmod(Env),
     Rname = xar_erl_flat_fn_name(SnameRaw, Cm, Kw, Stbl),
     ModCtx = xar_env_to_mod_ctx(xar_env_with_mod(xar_env_empty("py"), Cm, xar_erl_env_aliases(Env), xar_erl_env_unqual(Env))),
-    Fields = xar_struct_fields_ctx(Form, Stbl, xar_tparam_strs_to_set(Tparams, #{}), ModCtx),
+    Tpset = xar_tparam_strs_to_set(Tparams, #{}),
+    StblTp = xar_stbl_with_hdr_params(Stbl, Tpset, Tparams0),
+    Fields = xar_struct_fields_ctx(Form, StblTp, Tpset, ModCtx),
     Fentries = xar_erl_struct_field_pairs(Fields, Kw, nil),
     Fatoms = xar_erl_pair_cdrs(Fentries, nil),
     Ann = case al_truthy(Annotate) of
@@ -3796,8 +3798,9 @@ xar_erl_render_data(Form, Env, Stbl, Doc, Annotate) ->
     Cm = xar_erl_env_curmod(Env),
     Tatom = xar_erl_flat_fn_name(TnameRaw, Cm, Kw, Stbl),
     Tpset = xar_tparam_strs_to_set(Tparams, #{}),
+    StblTp = xar_stbl_with_hdr_params(Stbl, Tpset, Tparams0),
     Tvars = xar_erl_tparams_vars(Tparams, nil),
-    Vstrs = xar_erl_data_variants_types(al_cdr(al_cdr(Form)), Env, Stbl, Tpset, nil),
+    Vstrs = xar_erl_data_variants_types(al_cdr(al_cdr(Form)), Env, StblTp, Tpset, nil),
     Ann = case al_truthy(Annotate) of
         true -> xar_erl_annotate_line(Form);
         false -> ""
@@ -4208,7 +4211,7 @@ xar_erl_collect_type_aliases_loop(Forms, Env, Stbl, PosPfx, Idx, Builtins, Seen,
                                             Nidx,
                                             Builtins,
                                             al_put(Seen, TaKey, true),
-                                            al_cons(al_vec([TaKey, PosKey, Tparams, al_car(al_cdr(al_cdr(F))), Env]), Acc)
+                                            al_cons(al_vec([TaKey, PosKey, Tparams, al_car(al_cdr(al_cdr(F))), Env, Tparams0]), Acc)
                                         )
                                 end;
                                 false -> xar_erl_collect_type_aliases_loop(Rem, Env, Stbl, PosPfx, Nidx, Builtins, Seen, Acc)
@@ -4228,6 +4231,10 @@ xar_erl_filter_safe_once(Entries, Stbl, SafeSet, NextSet, Dropped) ->
             Tparams = al_at(E, 2),
             Target = al_at(E, 3),
             Eenv = al_at(E, 4),
+            Tparams0 = case (al_len(E) > 5) of
+                true -> al_at(E, 5);
+                false -> Tparams
+            end,
             case (not maps:is_key(TaKey, SafeSet)) of
                 true -> xar_erl_filter_safe_once(al_cdr(Entries), Stbl, SafeSet, NextSet, Dropped);
                 false ->
@@ -4235,7 +4242,8 @@ xar_erl_filter_safe_once(Entries, Stbl, SafeSet, NextSet, Dropped) ->
                         true -> nil;
                         false -> xar_tparam_strs_to_set(Tparams, #{})
                     end,
-                    case al_truthy(xar_erl_type_safe_p(Target, Eenv, Stbl, Tpset, SafeSet)) of
+                    StblTp = xar_stbl_with_hdr_params(Stbl, Tpset, Tparams0),
+                    case al_truthy(xar_erl_type_safe_p(Target, Eenv, StblTp, Tpset, SafeSet)) of
                         true -> xar_erl_filter_safe_once(al_cdr(Entries), Stbl, SafeSet, al_put(NextSet, TaKey, true), Dropped);
                         false -> xar_erl_filter_safe_once(al_cdr(Entries), Stbl, SafeSet, NextSet, true)
                     end
@@ -4282,7 +4290,7 @@ xar_erl_render_type_alias(Form, Env, Stbl, Doc, Annotate, PosKey) ->
         true -> nil;
         false -> xar_tparam_strs_to_set(Tparams, #{})
     end,
-    StblTp = xar_stbl_with_tpset(Stbl, Tpset),
+    StblTp = xar_stbl_with_hdr_params(Stbl, Tpset, Tparams0),
     Tvars = xar_erl_alias_tparams_vars(Tparams, TargetTy, nil),
     Rhs = xar_erl_render_type(TargetTy, Env, StblTp, Tpset),
     Ann = case al_truthy(Annotate) of

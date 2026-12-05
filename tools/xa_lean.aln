@@ -2019,6 +2019,7 @@
          ((null f0) nil)
          ((and (symbolp (car f0)) (pairp (cdr f0)) (null (cddr f0))
                (or (xal-known-type-sym-p (cadr f0))
+                   (xal-sym-bang-p (cadr f0))
                    (xal-reserved-type-name-p (cadr f0))
                    (pairp (cadr f0))
                    (and (symbolp (cadr f0)) (fx>= (xal-last-slash-loop (str (cadr f0)) 0 -1) 0))
@@ -16456,13 +16457,39 @@
     ((string-eq-at src i "-/") (xal-st-lean-comment-end src (fx+ i 2) n (fx- depth 1)))
     (t (xal-st-lean-comment-end src (fx+ i 1) n depth))))
 
-;; Skip a generated Lean string or character literal, honoring escaped delimiters.
-(def- xal-st-lean-quote-end ((src str) (i i64) (n i64) (quote-byte i64)) -> i64
+;; Skip a Lean string literal, honoring escapes; -1 when it is unterminated. A `{` rejects it too: any
+;; interpolatedStr syntax (s!, f!, or Macro.trace[...] with no bang) lexes `{...}` as code this scanner cannot see.
+(def- xal-st-lean-str-end ((src str) (i i64) (n i64)) -> i64
   (cond
     ((fx>= i n) -1)
-    ((fx= (byte src i) quote-byte) (fx+ i 1))
-    ((fx= (byte src i) 92) (xal-st-lean-quote-end src (fx+ i 2) n quote-byte))
-    (t (xal-st-lean-quote-end src (fx+ i 1) n quote-byte))))
+    ((fx= (byte src i) 34) (fx+ i 1))
+    ((fx= (byte src i) 92) (xal-st-lean-str-end src (fx+ i 2) n))
+    ((fx= (byte src i) 123) -1)
+    (t (xal-st-lean-str-end src (fx+ i 1) n))))
+
+;; True when k hexadecimal digits start at i, as Lean's \x (2) and \u (4) character escapes require.
+(def- xal-st-lean-hex-run-p ((src str) (i i64) (k i64) (n i64)) -> bool
+  (or (fx= k 0)
+      (and (fx< i n)
+           (let ((b (byte src i)))
+             (or (xal-st-digit-p b) (and (fx>= b 97) (fx<= b 102)) (and (fx>= b 65) (fx<= b 70))))
+           (xal-st-lean-hex-run-p src (fx+ i 1) (fx- k 1) n))))
+
+;; End of a character literal whose body starts at i, matching Lean's charLitFnAux: one non-quote scalar or one
+;; escape (\\ \" \' \r \n \t, \x with 2 hex digits, \u with 4), then the closing quote; -1 for anything Lean rejects.
+(def- xal-st-lean-char-end ((src str) (i i64) (n i64)) -> i64
+  (if (fx>= i n)
+    -1
+    (let* ((b (byte src i))
+           (e (if (fx< (fx+ i 1) n) (byte src (fx+ i 1)) -1))
+           (body (cond
+                   ((fx= b 39) -1)
+                   ((not (fx= b 92)) (cdr (xal-st-lean-scalar src i n)))
+                   ((or (fx= e 92) (fx= e 34) (fx= e 39) (fx= e 114) (fx= e 110) (fx= e 116)) (fx+ i 2))
+                   ((and (fx= e 120) (xal-st-lean-hex-run-p src (fx+ i 2) 2 n)) (fx+ i 4))
+                   ((and (fx= e 117) (xal-st-lean-hex-run-p src (fx+ i 2) 4 n)) (fx+ i 6))
+                   (t -1))))
+      (if (and (fx>= body 0) (fx< body n) (fx= (byte src body) 39)) (fx+ body 1) -1))))
 
 ;; Find the opening quote of a raw string after its optional hashes, or the first non-hash byte.
 (def- xal-st-lean-raw-start ((src str) (i i64) (n i64)) -> i64
@@ -16550,7 +16577,13 @@
              i)))
         (t (xal-st-lean-qualified-end src i n))))))
 
-;; Skip whitespace and comments between tokens; return -1 for an unclosed block comment.
+;; Match Lean 4.36.0's exact Char.isWhitespace set (`\t`, `\n`, `\r`, `' '`), excluding `\v` (11) and `\f` (12).
+(def- xal-st-lean-ws-p ((c i64)) -> bool
+  (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13)))
+
+;; Skip whitespace and comments between tokens; return -1 for an unclosed block comment. Like Lean's `whitespace`,
+;; a block comment consumes the character after `/-` before it nests (`/-/- -/` is one level), and the doc openers
+;; `/--` and `/-!` start their body at the same offset.
 (def- xal-st-lean-trivia-end ((src str) (i i64) (n i64)) -> i64
   (cond
     ((or (fx< i 0) (fx>= i n)) i)
@@ -16558,12 +16591,13 @@
      (let ((nl (bytes-find-byte src (fx+ i 2) 10)))
        (if (fx< nl 0) n (xal-st-lean-trivia-end src (fx+ nl 1) n))))
     ((string-eq-at src i "/-")
-     (xal-st-lean-trivia-end src (xal-st-lean-comment-end src (fx+ i 2) n 1) n))
+     (if (fx>= (fx+ i 2) n)
+       -1
+       (xal-st-lean-trivia-end src (xal-st-lean-comment-end src (fx+ i 3) n 1) n)))
     (t
-     (let ((c (byte src i)))
-       (if (or (fx= c 32) (and (fx>= c 9) (fx<= c 13)))
-         (xal-st-lean-trivia-end src (fx+ i 1) n)
-         i)))))
+     (if (xal-st-lean-ws-p (byte src i))
+       (xal-st-lean-trivia-end src (fx+ i 1) n)
+       i))))
 
 ;; A bang-suffixed name followed by a string can introduce interpolation even with intervening trivia.
 (def- xal-st-lean-bang-string-p ((src str) (ed i64) (n i64)) -> bool
@@ -16571,66 +16605,735 @@
        (let ((j (xal-st-lean-trivia-end src ed n)))
          (or (fx< j 0) (and (fx< j n) (fx= (byte src j) 34))))))
 
+;; True when the name token `[i, ed)` is exactly `trace` and the next token past trivia opens a string (`"` or a raw
+;; `r#*"`): the Init `trace "msg"` tactic prints msg verbatim, so it can forge a `'T' does not depend on any axioms`
+;; line (opus1-rev-r33 MED-1), while a bare `trace` variable or field (`trace.length`) stays legal.
+(def- xal-st-lean-trace-string-p ((src str) (i i64) (ed i64) (n i64)) -> bool
+  (and (fx= (fx- ed i) 5)
+       (string-eq-at src i "trace")
+       (let ((j (xal-st-lean-trivia-end src ed n)))
+         (or (fx< j 0)
+             (and (fx< j n)
+                  (or (fx= (byte src j) 34)
+                      (and (fx= (byte src j) 114)
+                           (let ((q (xal-st-lean-raw-start src (fx+ j 1) n)))
+                             (and (fx< q n) (fx= (byte src q) 34))))))))))
+
+;; True when the name token `[i, ed)` is exactly `simpa` and the next token past trivia is `?`: Init's `"simpa" "?"?`
+;; syntax makes `simpa ? using h` the `simpa?` suggestion printer written with a space (opus1-rev-r35 MED-1).
+(def- xal-st-lean-simpa-query-p ((src str) (i i64) (ed i64) (n i64)) -> bool
+  (and (fx= (fx- ed i) 5)
+       (string-eq-at src i "simpa")
+       (let ((j (xal-st-lean-trivia-end src ed n)))
+         (or (fx< j 0) (and (fx< j n) (fx= (byte src j) 63))))))
+
+;; Count the dots of a `.`, `..` or `...` token starting at i.
+(def- xal-st-lean-dot-run ((src str) (i i64) (n i64) (k i64)) -> i64
+  (if (and (fx< i n) (fx= (byte src i) 46)) (xal-st-lean-dot-run src (fx+ i 1) n (fx+ k 1)) k))
+
+;; Skip the decimal digits of a projection index such as the 1 in p.1.
+(def- xal-st-lean-digits-end ((src str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (xal-st-digit-p (byte src i))) (xal-st-lean-digits-end src (fx+ i 1) n) i))
+
+;; True at the start of the source or right after Lean whitespace, where Lean starts a token exactly where this scanner does.
+(def- xal-st-lean-gap-p ((src str) (i i64)) -> bool
+  (or (fx= i 0) (xal-st-lean-ws-p (byte src (fx- i 1)))))
+
+;; True right after a pure grouping or separator delimiter (`(`, `[`, `{`, `,`, `;`) that starts identifiers like `(t' = t)`.
+(def- xal-st-lean-open-delim-p ((src str) (i i64)) -> bool
+  (and (fx> i 0)
+       (let ((c (byte src (fx- i 1))))
+         (or (fx= c 40) (fx= c 91) (fx= c 123) (fx= c 44) (fx= c 59)))))
+
+;; True when a scanned word slice `[q, ed)` contains a single quote `'`.
+(def- xal-st-lean-word-has-prime-p ((src str) (q i64) (ed i64)) -> bool
+  (and (fx< q ed)
+       (or (fx= (byte src q) 39)
+           (xal-st-lean-word-has-prime-p src (fx+ q 1) ed))))
+
+;; True when any `'` inside `[q, ed)` opens a valid Lean character literal (e.g. `(g'"'`).
+(def- xal-st-lean-word-prime-char-p ((src str) (q i64) (ed i64) (n i64)) -> bool
+  (and (fx< q ed)
+       (or (and (fx= (byte src q) 39)
+                (fx>= (xal-st-lean-char-end src (fx+ q 1) n) 0))
+           (xal-st-lean-word-prime-char-p src (fx+ q 1) ed n))))
+
+;; True when a scanned word ends in `r` immediately before `#*"`, which could glue a raw string onto a preceding token.
+(def- xal-st-lean-word-raw-tail-p ((src str) (ed i64) (n i64)) -> bool
+  (and (fx> ed 0)
+       (fx= (byte src (fx- ed 1)) 114)
+       (let ((raw (xal-st-lean-raw-start src ed n)))
+         (and (fx< raw n) (fx= (byte src raw) 34)))))
+
+;; True when a single Lean name component `[i, ed)` (unescaped or inside `«...»`) names a forbidden Init unsafe
+;; axiom/cast, compiler-trust primitive, decide-config field, debug/warning option, csimp/extern attribute, the
+;; import-time IO attribute `init`/`builtin_init` (rev-3 R41 HIGH-3), the `prelude` header or `Lake` package, a
+;; `dbg*`/`panic*`/`assert!`/`unreachable!`/`debug_assert!` printer, the goal/proof printers `trace_state`,
+;; `show_term`, `show_term_elab` and `by?` (opus1-rev-r33 MED-1), the `?` suggestion printers of Lean 4.36.0's Init,
+;; Std and builtin syntax (`recall?`, the `simp?`/`dsimp?`/`simp_all?`/`simpa?` families, `exact?`, `apply?`, `rw?`,
+;; `try?`, `grind?`, `lia?`, `mvcgen?`, `invariants?`, `finish?`, `cases?`, `rcases?`, `rintro?`, `termination_by?`,
+;; `register_try?_tactic`) and the grind-mode state printers `show_state`, `show_asserted`, `show_true`, `show_false`,
+;; `show_eqcs`, `show_cases`, `show_local_thms` and `show_goals`, all of which print with zero warnings
+;; (opus1-rev-r35 MED-1), the elaboration-time host file read
+;; `include_str`, a `Macro`/`Syntax` builder (rev-1 R60 CRIT-1/CRIT-3), or the metaprogramming hierarchies
+;; `Lean`, `LeanExport`, `LeanIR`, `Leanc` and `LeanChecker`: one `import Lean` plus `@[tactic ...]` is enough
+;; to add an axiom from inside a tactic and close `(1 : Nat) = 2` with `by rfl` (opus1-rev-r29 HIGH-1).
+(def- xal-st-lean-bad-ident-p ((src str) (i i64) (ed i64)) -> bool
+  (let ((w (fx- ed i)))
+    (or (and (fx= w 3) (or (string-eq-at src i "by?") (string-eq-at src i "rw?")))
+        (and (fx= w 4) (or (string-eq-at src i "init") (string-eq-at src i "Lake")
+                           (string-eq-at src i "Lean") (string-eq-at src i "try?")
+                           (string-eq-at src i "lia?")))
+        (and (fx= w 5) (or (string-eq-at src i "csimp") (string-eq-at src i "debug")
+                           (string-eq-at src i "lcAny") (string-eq-at src i "lcInv")
+                           (string-eq-at src i "panic") (string-eq-at src i "Macro")
+                           (string-eq-at src i "mkStr") (string-eq-at src i "Leanc")
+                           (string-eq-at src i "simp?") (string-eq-at src i "lia!?")))
+        (and (fx= w 6) (or (string-eq-at src i "config") (string-eq-at src i "extern")
+                           (string-eq-at src i "lcCast") (string-eq-at src i "lcVoid")
+                           (string-eq-at src i "native") (string-eq-at src i "assert")
+                           (string-eq-at src i "MacroM") (string-eq-at src i "Syntax")
+                           (string-eq-at src i "panic!") (string-eq-at src i "LeanIR")
+                           (string-eq-at src i "simp?!") (string-eq-at src i "dsimp?")
+                           (string-eq-at src i "simpa?") (string-eq-at src i "exact?")
+                           (string-eq-at src i "apply?") (string-eq-at src i "grind?")
+                           (string-eq-at src i "cases?")))
+        (and (fx= w 7) (or (string-eq-at src i "lcProof") (string-eq-at src i "sorryAx")
+                           (string-eq-at src i "prelude") (string-eq-at src i "mkIdent")
+                           (string-eq-at src i "TSyntax") (string-eq-at src i "assert!")
+                           (string-eq-at src i "recall?") (string-eq-at src i "dsimp?!")
+                           (string-eq-at src i "simpa?!") (string-eq-at src i "grind!?")
+                           (string-eq-at src i "mvcgen?") (string-eq-at src i "finish?")
+                           (string-eq-at src i "rcases?") (string-eq-at src i "rintro?")))
+        (and (fx= w 8) (or (string-eq-at src i "lcErased") (string-eq-at src i "unsafeIO")
+                           (string-eq-at src i "dbgTrace") (string-eq-at src i "dbgSleep")
+                           (string-eq-at src i "mkSimple")))
+        (and (fx= w 9) (or (string-eq-at src i "byAsSorry") (string-eq-at src i "reduceNat")
+                           (string-eq-at src i "unsafeEIO") (string-eq-at src i "dbg_trace")
+                           (string-eq-at src i "panicCore") (string-eq-at src i "show_term")
+                           (string-eq-at src i "simp_all?") (string-eq-at src i "show_true")
+                           (string-eq-at src i "show_eqcs")))
+        (and (fx= w 10) (or (string-eq-at src i "reduceBool") (string-eq-at src i "unsafeCast")
+                            (string-eq-at src i "LeanExport") (string-eq-at src i "simp_all?!")
+                            (string-eq-at src i "show_state") (string-eq-at src i "show_false")
+                            (string-eq-at src i "show_cases") (string-eq-at src i "show_goals")))
+        (and (fx= w 11) (or (string-eq-at src i "ofReduceNat") (string-eq-at src i "dbgTraceVal")
+                            (string-eq-at src i "unreachable") (string-eq-at src i "include_str")
+                            (string-eq-at src i "LeanChecker") (string-eq-at src i "trace_state")
+                            (string-eq-at src i "invariants?")))
+        (and (fx= w 12) (or (string-eq-at src i "DecideConfig") (string-eq-at src i "ofReduceBool")
+                            (string-eq-at src i "proofAsSorry") (string-eq-at src i "skipKernelTC")
+                            (string-eq-at src i "unsafeBaseIO") (string-eq-at src i "builtin_init")
+                            (string-eq-at src i "panicWithPos") (string-eq-at src i "unreachable!")
+                            (string-eq-at src i "debug_assert")))
+        (and (fx= w 13) (or (string-eq-at src i "lcUnreachable") (string-eq-at src i "trustCompiler")
+                            (string-eq-at src i "dbgStackTrace") (string-eq-at src i "debug_assert!")
+                            (string-eq-at src i "show_asserted")))
+        (and (fx= w 14) (or (string-eq-at src i "implemented_by") (string-eq-at src i "warningAsError")
+                            (string-eq-at src i "show_term_elab")))
+        (and (fx= w 15) (or (string-eq-at src i "dbgStackTraceIf") (string-eq-at src i "termination_by?")
+                            (string-eq-at src i "show_local_thms")))
+        (and (fx= w 16) (string-eq-at src i "dbgTraceIfShared"))
+        (and (fx= w 20) (or (string-eq-at src i "panicWithPosWithDecl")
+                            (string-eq-at src i "register_try?_tactic")))
+        (and (fx= w 22) (string-eq-at src i "terminalTacticsAsSorry"))
+        (and (fx= w 23) (string-eq-at src i "allowUnsafeReducibility")))))
+
+;; Scan dot-separated components of a Lean name `[i, ed)` (unwrapping `«...»`), rejecting any forbidden identifier
+;; component such as `_root_.lcProof`, `Quot.lcInv`, `Lean.ofReduceBool`, `«debug».«skipKernelTC»`, or `«config»`.
+(def- xal-st-lean-name-has-bad-comp-p ((src str) (i i64) (ed i64)) -> bool
+  (cond
+    ((fx>= i ed) nil)
+    ((and (fx<= (fx+ i 2) ed) (fx= (byte src i) 194) (fx= (byte src (fx+ i 1)) 171))
+     (let ((cl (string-find src "»" (fx+ i 2))))
+       (if (or (fx< cl 0) (fx> (fx+ cl 2) ed))
+         t
+         (or (xal-st-lean-bad-ident-p src (fx+ i 2) cl)
+             (let ((nxt (fx+ cl 2)))
+               (xal-st-lean-name-has-bad-comp-p src
+                 (if (and (fx< nxt ed) (fx= (byte src nxt) 46)) (fx+ nxt 1) nxt) ed))))))
+    (t
+     (let* ((dot (bytes-find-byte src i 46))
+            (ce (if (and (fx>= dot 0) (fx< dot ed)) dot ed)))
+       (or (xal-st-lean-bad-ident-p src i ce)
+           (if (fx< ce ed) (xal-st-lean-name-has-bad-comp-p src (fx+ ce 1) ed) nil))))))
+
+;; True when every byte of a module path `[i, ed)` is a plain ASCII module character, so a guillemet, UTF-8 or
+;; punctuation component can never reach the root test below.
+(def- xal-st-lean-ascii-mod-p ((src str) (i i64) (ed i64)) -> bool
+  (or (fx>= i ed)
+      (let ((b (byte src i)))
+        (and (or (xal-st-digit-p b) (fx= b 46) (fx= b 95) (fx= b 39)
+                 (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122)))
+             (xal-st-lean-ascii-mod-p src (fx+ i 1) ed)))))
+
+;; True for a module the generated prelude may import: one of its own eight `AlienPrelude*` stages (matched exactly
+;; on the root component, so `AlienPreludeEvil` is refused while `AlienPrelude.X` is not), or Lean's `Init` and
+;; `Std` libraries. The list is an allowlist, not a denylist: a proof module that can import any part of the
+;; metaprogramming API (`Lean`, `Lake`, `LeanExport`, `LeanIR`, `Leanc`, `LeanChecker`, or anything a future
+;; release adds) can register an elaborator or attribute that adds an axiom behind the kernel.
+(def- xal-st-lean-import-ok-p ((src str) (i i64) (ed i64)) -> bool
+  (and (fx> ed i)
+       (xal-st-lean-ascii-mod-p src i ed)
+       (let* ((dot (bytes-find-byte src i 46))
+              (ce (if (and (fx>= dot 0) (fx< dot ed)) dot ed))
+              (w (fx- ce i)))
+         (or (and (fx= w 12) (string-eq-at src i "AlienPrelude"))
+             (and (fx= w 16) (string-eq-at src i "AlienPreludeCore"))
+             (and (fx= w 16) (string-eq-at src i "AlienPreludeText"))
+             (and (fx= w 17) (string-eq-at src i "AlienPreludeShape"))
+             (and (fx= w 15) (string-eq-at src i "AlienPreludeDec"))
+             (and (fx= w 19) (string-eq-at src i "AlienPreludeVectors"))
+             (and (fx= w 19) (string-eq-at src i "AlienPreludeNumbers"))
+             (and (fx= w 20) (string-eq-at src i "AlienPreludeEquality"))
+             (and (fx= w 4) (string-eq-at src i "Init"))
+             (and (fx= w 3) (string-eq-at src i "Std"))))))
+
+;; Validate the module path after `import` (skipping a module-system `all`), returning its end or -1.
+(def- xal-st-lean-allowed-import-end ((src str) (ed i64) (n i64)) -> i64
+  (let ((p (xal-st-lean-trivia-end src ed n)))
+    (if (or (fx< p 0) (fx>= p n) (fx= p ed))
+      -1
+      (let ((me (xal-st-lean-name-end src p n)))
+        (cond
+          ((or (fx< me 0) (fx= me p)) -1)
+          ((and (fx= (fx- me p) 3) (string-eq-at src p "all"))
+           (xal-st-lean-allowed-import-end src me n))
+          ((xal-st-lean-import-ok-p src p me) me)
+          (t -1))))))
+
+;; Validate the option name after `set_option`, accepting only the two fixed prelude linter lines
+;; (`linter.unusedVariables`, `linter.unusedSectionVars`) and failing closed on every other option.
+(def- xal-st-lean-allowed-set-option-end ((src str) (ed i64) (n i64)) -> i64
+  (let ((p (xal-st-lean-trivia-end src ed n)))
+    (if (or (fx< p 0) (fx>= p n) (fx= p ed))
+      -1
+      (let* ((oe (xal-st-lean-name-end src p n))
+             (w (fx- oe p)))
+        (if (or (and (fx= w 22) (string-eq-at src p "linter.unusedVariables"))
+                (and (fx= w 24) (string-eq-at src p "linter.unusedSectionVars")))
+          oe
+          -1)))))
+
+;; Classify the name token `[i, ed)`: 1 for `opaque`; 3 for `set_option` (validated against the two prelude linter
+;; options); 4 for `import` (validated against the module allowlist); 2 for keywords that introduce unsound,
+;; kernel-opaque, compiled-trust, unsafe, meta-code, simproc, debug/warning or syntax-extending declarations;
+;; else 0.
+(def- xal-st-lean-guard-kw ((src str) (i i64) (ed i64)) -> i64
+  (let ((w (fx- ed i)))
+    (cond
+      ((and (fx= w 6) (string-eq-at src i "opaque")) 1)
+      ((and (fx= w 10) (string-eq-at src i "set_option")) 3)
+      ((and (fx= w 6) (string-eq-at src i "import")) 4)
+      ((or (and (fx= w 4) (or (string-eq-at src i "elab") (string-eq-at src i "meta")))
+           (and (fx= w 5) (or (string-eq-at src i "admit") (string-eq-at src i "axiom")
+                              (string-eq-at src i "csimp") (string-eq-at src i "debug")
+                              (string-eq-at src i "infix") (string-eq-at src i "lcAny")
+                              (string-eq-at src i "lcInv") (string-eq-at src i "macro")
+                              (string-eq-at src i "sorry")))
+           (and (fx= w 6) (or (string-eq-at src i "config") (string-eq-at src i "extern")
+                              (string-eq-at src i "infixl") (string-eq-at src i "infixr")
+                              (string-eq-at src i "lcCast") (string-eq-at src i "lcVoid")
+                              (string-eq-at src i "native") (string-eq-at src i "prefix")
+                              (string-eq-at src i "syntax") (string-eq-at src i "unsafe")))
+           (and (fx= w 7) (or (string-eq-at src i "by_elab") (string-eq-at src i "lcProof")
+                              (string-eq-at src i "partial") (string-eq-at src i "postfix")
+                              (string-eq-at src i "run_cmd") (string-eq-at src i "run_tac")
+                              (string-eq-at src i "simproc") (string-eq-at src i "sorryAx")))
+           (and (fx= w 8) (or (string-eq-at src i "bv_check") (string-eq-at src i "dsimproc")
+                              (string-eq-at src i "lcErased") (string-eq-at src i "notation")
+                              (string-eq-at src i "run_elab") (string-eq-at src i "run_meta")))
+           (and (fx= w 9) (or (string-eq-at src i "bv_decide") (string-eq-at src i "byAsSorry")
+                              (string-eq-at src i "init_quot") (string-eq-at src i "reduceNat")))
+           (and (fx= w 10) (or (string-eq-at src i "bv_decide?") (string-eq-at src i "elab_rules")
+                               (string-eq-at src i "initialize") (string-eq-at src i "reduceBool")
+                               (string-eq-at src i "unsafeCast")))
+           (and (fx= w 11) (or (string-eq-at src i "cbv_simproc") (string-eq-at src i "macro_rules")
+                               (string-eq-at src i "ofReduceNat")))
+           (and (fx= w 12) (or (string-eq-at src i "DecideConfig") (string-eq-at src i "ofReduceBool")
+                               (string-eq-at src i "proofAsSorry") (string-eq-at src i "simproc_decl")
+                               (string-eq-at src i "skipKernelTC")))
+           (and (fx= w 13) (or (string-eq-at src i "dsimproc_decl") (string-eq-at src i "lcUnreachable")
+                               (string-eq-at src i "native_decide") (string-eq-at src i "trustCompiler")))
+           (and (fx= w 14) (or (string-eq-at src i "implemented_by") (string-eq-at src i "warningAsError")))
+           (and (fx= w 15) (string-eq-at src i "builtin_simproc"))
+           (and (fx= w 16) (or (string-eq-at src i "binder_predicate") (string-eq-at src i "builtin_dsimproc")
+                               (string-eq-at src i "cbv_simproc_decl") (string-eq-at src i "grind_propagator")
+                               (string-eq-at src i "tactic_extension")))
+           (and (fx= w 18) (or (string-eq-at src i "builtin_initialize") (string-eq-at src i "declare_syntax_cat")))
+           (and (fx= w 19) (string-eq-at src i "builtin_cbv_simproc"))
+           (and (fx= w 20) (string-eq-at src i "builtin_simproc_decl"))
+           (and (fx= w 21) (string-eq-at src i "builtin_dsimproc_decl"))
+           (and (fx= w 22) (string-eq-at src i "terminalTacticsAsSorry"))
+           (and (fx= w 23) (string-eq-at src i "allowUnsafeReducibility"))
+           (and (fx= w 24) (or (string-eq-at src i "builtin_cbv_simproc_decl")
+                               (string-eq-at src i "builtin_grind_propagator")
+                               (string-eq-at src i "declare_simp_like_tactic"))))
+       2)
+      (t 0))))
+
+;; Count the `opaque` keywords Lean may start inside a name this scanner reads glued to a symbol or numeral, and give
+;; -1 for a forbidden keyword or forbidden identifier there: Lean's 0x1, 0b1, 0o1, 1e5 and 1_000 tokens end inside
+;; that name, so `0x1opaque x : T := v` declares x, and `0b1dbg_trace "..."` / `0b1assert! true` run the printers
+;; `xal-st-lean-bad-ident-p` bans at a gap (opus1-rev-r29 CRIT-4). Every inner start is checked, not only the
+;; keyword set, so a new banned identifier can never be smuggled in by gluing it to a numeral.
+(def- xal-st-lean-inner-opaques ((src str) (q i64) (ed i64) (n i64) (count i64)) -> i64
+  (if (fx>= q ed)
+    count
+    (let* ((b (byte src q))
+           (idp (and (fx< b 128) (xal-st-lean-id-first-p b)))
+           (nm-ed (if idp (xal-st-lean-name-end src q n) q))
+           (kw (if (and idp (fx> nm-ed q)) (xal-st-lean-guard-kw src q nm-ed) 0)))
+      (cond
+        ((and idp (fx< nm-ed 0)) -1)
+        ((or (fx= kw 2) (fx= kw 3) (fx= kw 4)) -1)
+        ((and idp (fx> nm-ed q) (xal-st-lean-name-has-bad-comp-p src q nm-ed)) -1)
+        ((and idp (fx> nm-ed q) (xal-st-lean-trace-string-p src q nm-ed n)) -1)
+        ((and idp (fx> nm-ed q) (xal-st-lean-simpa-query-p src q nm-ed n)) -1)
+        ((fx= kw 1) (xal-st-lean-inner-opaques src (fx+ q 1) ed n (fx+ count 1)))
+        (t (xal-st-lean-inner-opaques src (fx+ q 1) ed n count))))))
+
 ;; Count real `opaque` keyword tokens in generated Lean, or -1 when the scanner cannot classify the syntax.
-;; This scanner is for generated Lean, not arbitrary Lean macro syntax. Reject interpolation rather than hide its code.
+;; This scanner is for generated Lean, not arbitrary Lean macro syntax. It follows Lean's tokenizer for comments,
+;; strings, characters and dots, and rejects what it cannot place on a Lean token boundary rather than hide code:
+;; bare `#`, interpolation, a comment opener or character literal glued to a preceding token (`<--`, `//-`, `\/-`,
+;; `]'`, `×'`), glued `'`/`r#*"` seams, focusing-dot forbidden tactics (`.native_decide`), non-prelude `set_option`,
+;; the `trace "msg"` and `simpa ?` printers and the `∎` token, and forbidden keywords/identifiers (including qualified
+;; and `«...»`-escaped names).
 (def- xal-st-lean-opaques ((src str) (i i64) (n i64) (count i64)) -> i64
   (cond
     ((fx< i 0) -1)
     ((fx>= i n) count)
+    ;; Lean recognizes `--` and `/-` only where a token may start, and its longest-match tokens `<-`, `//` and `\/`
+    ;; absorb their first character (`<--x` is `<-` then `-x`), so an opener counts only at the start or after whitespace.
     ((or (string-eq-at src i "--") (string-eq-at src i "/-"))
-     (xal-st-lean-opaques src (xal-st-lean-trivia-end src i n) n count))
+     (if (xal-st-lean-gap-p src i)
+       (xal-st-lean-opaques src (xal-st-lean-trivia-end src i n) n count)
+       -1))
     (t
      (let* ((c (byte src i))
             (next (fx+ i 1))
-            (raw (if (fx= c 114) (xal-st-lean-raw-start src next n) n)))
+            (raw (if (fx= c 114) (xal-st-lean-raw-start src next n) n))
+            (dots (if (fx= c 46) (xal-st-lean-dot-run src i n 0) 0)))
        (cond
-         ((or (fx= c 34) (fx= c 39))
-          (xal-st-lean-opaques src (xal-st-lean-quote-end src next n c) n count))
+         ((fx= c 34)
+          (xal-st-lean-opaques src (xal-st-lean-str-end src next n) n count))
+         ;; Tokens such as `]'`, `×'`, `⊕'` and `Σ'` end in a quote, so a quote starts a character literal only where
+         ;; Lean starts a token: at a gap or right after an opening delimiter (`('a'`, `['\\', 'n']`).
+         ((fx= c 39)
+          (if (or (xal-st-lean-gap-p src i) (xal-st-lean-open-delim-p src i))
+            (xal-st-lean-opaques src (xal-st-lean-char-end src next n) n count)
+            -1))
          ((and (fx< raw n) (fx= (byte src raw) 34))
           (let* ((close (cat "\"" (sub src next raw)))
                  (ed (string-find src close (fx+ raw 1))))
             (xal-st-lean-opaques src (if (fx< ed 0) -1 (fx+ ed (len close))) n count)))
+         ;; Bare `#` commands (`#guard`, `#version`, `#eval`, `#check`, `#reduce`) never appear in the prelude.
+         ((fx= c 35) -1)
+         ;; `..` and `...` are tokens of their own: a keyword right after them stays a keyword (Eq.refl ..opaque).
+         ((fx>= dots 2)
+          (xal-st-lean-opaques src (fx+ i dots) n count))
+         ((and (fx= dots 1) (fx< next n) (xal-st-digit-p (byte src next)))
+          (xal-st-lean-opaques src (xal-st-lean-digits-end src next n) n count))
          (t
+          ;; A single dot can also be Lean's focusing-dot tactic token (`by .native_decide`, `by {.native_decide}`,
+          ;; `by .set_option ...`), so only `.opaque` (`kw = 1`) is excused as a projection/dot-name; forbidden
+          ;; keywords (`kw = 2`/`3`) and forbidden identifier components still reject after `.`.
           (let* ((base (if (or (fx= c 46) (fx= c 96)) next i))
                  (ed (xal-st-lean-name-end src base n)))
             (cond
               ((fx< ed 0) -1)
               ((fx= ed base)
-               (xal-st-lean-opaques src (if (fx< c 128) next (cdr (xal-st-lean-scalar src i n))) n count))
+               (if (fx< c 128)
+                 (xal-st-lean-opaques src next n count)
+                 (let ((sc (xal-st-lean-scalar src i n)))
+                   ;; `∎` (U+220E) is Init's `try?` macro in tactic and term position: it prints `Try these:`
+                   ;; suggestions with zero warnings (opus1-rev-r35 MED-1), and no other 4.36.0 token holds it.
+                   (if (fx= (car sc) 8718) -1 (xal-st-lean-opaques src (cdr sc) n count)))))
               ((xal-st-lean-bang-string-p src ed n) -1)
-              ((and (fx= base i) (fx= ed (fx+ i 6)) (string-eq-at src i "opaque"))
-               (xal-st-lean-opaques src ed n (fx+ count 1)))
-              (t (xal-st-lean-opaques src ed n count))))))))))
+              ((xal-st-lean-trace-string-p src base ed n) -1)
+              ((xal-st-lean-simpa-query-p src base ed n) -1)
+              ((xal-st-lean-word-raw-tail-p src ed n) -1)
+              ((xal-st-lean-name-has-bad-comp-p src base ed) -1)
+              ((and (not (xal-st-lean-gap-p src base))
+                    (xal-st-lean-word-has-prime-p src base ed)
+                    (or (not (fx= base i))
+                        (not (xal-st-lean-open-delim-p src i))
+                        (xal-st-lean-word-prime-char-p src base ed n)))
+               -1)
+              (t
+               (let* ((raw-kw (if (or (fx= base i) (fx= c 46)) (xal-st-lean-guard-kw src base ed) 0))
+                      (kw (if (and (fx= c 46) (fx= raw-kw 1)) 0 raw-kw))
+                      (count1 (if (fx= kw 1) (fx+ count 1) count))
+                      (inner (if (xal-st-lean-gap-p src i)
+                               count1
+                               (xal-st-lean-inner-opaques src (fx+ base 1) ed n count1))))
+                 (cond
+                   ((or (fx= kw 2) (fx< inner 0)) -1)
+                   ((fx= kw 3)
+                    (if (not (fx= base i))
+                      -1
+                      (let ((opt-ed (xal-st-lean-allowed-set-option-end src ed n)))
+                        (if (fx< opt-ed 0) -1 (xal-st-lean-opaques src opt-ed n inner)))))
+                   ((fx= kw 4)
+                    (if (not (fx= base i))
+                      -1
+                      (let ((imp-ed (xal-st-lean-allowed-import-end src ed n)))
+                        (if (fx< imp-ed 0) -1 (xal-st-lean-opaques src imp-ed n inner)))))
+                   (t (xal-st-lean-opaques src ed n inner)))))))))))))
 
-;; Unmodelled results come from an explicit AValModel, so the prelude may contain no `opaque` declaration at all.
+;; Unmodelled results come from an explicit AValModel, so the prelude may contain no `opaque` declaration at all,
+;; and no forbidden keyword or lexer escape either, even without Lean.
 (def- xal-st-prelude-opaque-ok-p ((src str)) -> bool
   (fx= (xal-st-lean-opaques src 0 (len src) 0) 0))
+
+;; Module source of one private prelude stage, exactly as xal-st-prelude-job writes it for Lean. Section variables do
+;; not cross module boundaries, so a stage importing Core re-declares the interpretation.
+(def- xal-st-prelude-module-src ((imports (list str)) (body str)) -> str
+  (let ((model-var (if (null imports) "" "set_option linter.unusedSectionVars false\nvariable [AValModel]\n\n")))
+    (cat (bytes-concat (xal-list-map (lambda ((dep str)) -> str (cat "import AlienPrelude" dep "\n")) imports))
+         "\nnamespace AlienPrelude\nset_option linter.unusedVariables false\n\n" model-var body "end AlienPrelude\n")))
+
+;; Sibling modules of the staged self-test prelude; each imports only the core AVal definitions.
+(def- xal-st-prelude-sibling-names () -> (list str)
+  (list "Equality" "Text" "Vectors" "Shape" "Numbers" "Dec"))
+
+;; Add the opaque tokens of the sibling module sources to count, or give -1 once any module is rejected.
+(def- xal-st-prelude-sibling-opaques ((parts (list (pair str str))) (names (list str)) (count i64)) -> i64
+  (if (or (null names) (fx< count 0))
+    count
+    (let* ((src (xal-st-prelude-module-src (list "Core") (xal-st-prelude-module-body parts (car names) nil)))
+           (r (xal-st-lean-opaques src 0 (len src) 0)))
+      (xal-st-prelude-sibling-opaques parts (cdr names) (if (fx< r 0) -1 (fx+ count r))))))
+
+;; Allow no opaque token in the single module of standalone extraction and serial self-tests, nor in any staged
+;; module of the parallel self-test, whose regrouped parts meet at different seams (a comment opened at the end of
+;; one core part and closed at the start of the next hides the parts between them only in the source-order text).
+(def- xal-st-prelude-parts-opaque-ok-p ((parts (list (pair str str)))) -> bool
+  (let* ((body (bytes-concat (xal-list-map (lambda ((p (pair str str))) -> str (cdr p)) parts)))
+         (names (xal-st-prelude-sibling-names))
+         (core (xal-st-prelude-module-src nil (xal-st-prelude-module-body parts "Core" nil)))
+         (final (xal-st-prelude-module-src names (xal-st-prelude-module-body parts "" nil))))
+    (and (xal-st-prelude-opaque-ok-p (xal-st-prelude-module-src nil body))
+         (fx= (xal-st-prelude-sibling-opaques parts names (xal-st-lean-opaques core 0 (len core) 0)) 0)
+         (xal-st-prelude-opaque-ok-p final))))
+
+;; Self-test mutant of the prelude parts: open a comment at the end of the first core part, close it at the start of
+;; the next core part, and declare an extra opaque in the Dec part between them.
+(def- xal-st-prelude-seam-mutant ((parts (list (pair str str))) (stage i64) (acc (list (pair str str)))) -> (list (pair str str))
+  (if (null parts)
+    (reverse acc)
+    (let* ((name (car (car parts)))
+           (body (cdr (car parts)))
+           (core-p (equal name "Core")))
+      (cond
+        ((and core-p (fx= stage 0))
+         (xal-st-prelude-seam-mutant (cdr parts) 1 (cons (cons name (cat body "\n/- seam\n")) acc)))
+        ((and (equal name "Dec") (fx= stage 1))
+         (xal-st-prelude-seam-mutant (cdr parts) 1
+           (cons (cons name (cat body "\nopaque reviewExtra : Bool := false\n")) acc)))
+        ((and core-p (fx= stage 1))
+         (xal-st-prelude-seam-mutant (cdr parts) 2 (cons (cons name (cat "-/\n" body)) acc)))
+        (t (xal-st-prelude-seam-mutant (cdr parts) stage (cons (car parts) acc)))))))
 
 ;; Check how many tokens a fragment contributes; -1 means the scanner rejects the syntax.
 (def- xal-st-lean-opaque-count ((src str)) -> i64
   (xal-st-lean-opaques src 0 (len src) 0))
 
-;; Exercise the real prelude, lexical boundaries, the retired aUnmodelled marker, and extra declarations Lean accepts.
+;; Exercise the real prelude in source order and as staged modules, lexical boundaries, the retired aUnmodelled
+;; marker, and every bypass Lean 4.36.0 accepts (each payload below declares its hidden constant when compiled there).
 (def- xal-st-prelude-opaque () -> bool !io
   (let* ((src (xal-emit-prelude-body))
          (decoys (cat "\n-- opaque\n/- opaque /- opaque -/ -/\n"
+                      "/-- opaque /- opaque -/ -/\n/-! opaque -/\n/-/ opaque -/\n"
                       "def opaqueSuffix := \"\\\"opaque\"\n"
                       "def opaque' := r#\"\"opaque\"#\ndef «opaque» := 'o'\n"
                       "def opaque? := Prefix.opaque\n"
                       "def βopaque := true\ndef opaque₁ := false\n"
-                      "«Prefix».opaque A.«x».opaque .opaque (s).opaque p.1.opaque\n"))
+                      "«Prefix».opaque A.«x».opaque .opaque (s).opaque p.1.opaque\n"
+                      "def raw2 := r##\"a\"#opaque\"##\ndef sq := '\\''\n"
+                      "def ml := \"line1\nopaque\nline2\"\n"
+                      "def axiomFree := \"axiom partial native_decide unsafe macro\"\ndef «partial» := 'p'\n"
+                      ;; opus1-rev-r33 MED-1 control: a bare `trace` binder or field is a name, not the printer.
+                      "def reviewTraceVar (trace : List Nat) : Nat := trace.length\n"
+                      ;; opus1-rev-r35 MED-1 control: `?`-suffixed names, `?_` holes, `simpa using` and printers inside
+                      ;; strings or comments are not the suggestion printers.
+                      "def reviewFind (xs : List Nat) : Option Nat := xs.find? (· == 1)\n"
+                      "def reviewElemQ : Option Nat := [1, 2][0]?\n"
+                      "theorem reviewHole (a : Nat) (h : a + 0 = 2) : a = 2 := by\n  refine ?_\n  simpa using h\n"
+                      "def reviewPrinterText := \"simp? exact? ∎ show_state\"\n-- recall? simpa ? ∎\n"))
          (extra (list "\nopaque aUnmodelled (tag : String) (v : AVal) : AVal\n"
                       "\nprivate opaque reviewExtra : Bool := false\n"
                       "\np.1opaque reviewExtra : Bool := false\n"
                       "\n1.0opaque reviewExtra : Bool := false\n"
                       "\nA.«x»opaque reviewExtra : Bool := false\n"
-                      "\n«x»opaque reviewExtra : Bool := false\n"))
+                      "\n«x»opaque reviewExtra : Bool := false\n"
+                      ;; Lean 4 ends a numeral or `..`/`...` token right before a glued keyword.
+                      "\ndef reviewHex : Nat := 0x1opaque reviewExtra : Bool := false\n"
+                      "\ndef reviewBin : Nat := 0b1opaque reviewExtra : Bool := false\n"
+                      "\ndef reviewOct : Nat := 0o1opaque reviewExtra : Bool := false\n"
+                      "\ndef reviewSci : Float := 1e5opaque reviewExtra : Bool := false\n"
+                      "\ndef reviewSciP : Float := 1e+5opaque reviewExtra : Bool := false\n"
+                      "\ndef reviewSciM : Float := 1e-5opaque reviewExtra : Bool := false\n"
+                      "\ndef reviewSep : Nat := 1_000opaque reviewExtra : Bool := false\n"
+                      "\ntheorem reviewDots : (3 : Nat) = 3 := Eq.refl ..opaque reviewExtra : Bool := false\n"
+                      "\ntheorem reviewDots3 : (3 : Nat) = 3 := Eq.refl ...opaque reviewExtra : Bool := false\n"
+                      ;; opus1-rev-r37 CRIT-1: the command after a grind step's bare `|` is still a command.
+                      "\ntheorem reviewBarO (f : Nat → Nat) (h : ∀ x, f (f x) = x) (a : Nat) : f (f (f (f a))) = a := by\n  grind =>\n    finish |\nopaque reviewExtra : Bool := false\n"
+                      "\ntheorem reviewBarL (f : Nat → Nat) (h : ∀ x, f (f x) = x) (a : Nat) : f (f (f (f a))) = a := by grind => finish | opaque reviewExtra : Bool := false\n"
+                      ;; Lean consumes the character after `/-` before it nests, so `/-/-` opens one level, and `/--/`
+                      ;; opens a doc comment that its own `-/` does not close (opus-3 R26 MED-1 (a)).
+                      "\n/-/- -/\nopaque reviewExtra : Bool := false\ndef reviewS := \"-/\"\n-- \"\n"
+                      "\n/--/ \"\n-/\nopaque reviewExtra : Bool := false\n-- \"\n"))
          (interpolated (list "s!\"{ '\"' }\""
                              "s! \t\"{ '\"' }\""
                              "s! /- outer /- nested -/ -/ \"{ '\"' }\""
-                             "s! -- comment\r\n\"{ '\"' }\""))
-         (ok (and (xal-st-prelude-opaque-ok-p src)
+                             "s! -- comment\r\n\"{ '\"' }\""
+                             ;; opus1-rev-r31 CRIT-2: any interpolating syntax, with or without trivia before the quote.
+                             "f! \"{ '\"' }\""
+                             "println! \"{ '\"' }\""
+                             ;; Interpolation with no bang, and character or block-comment literals Lean rejects.
+                             "Macro.trace[Meta.debug] \"{'\"'}\"\nopaque reviewExtra : Bool := false\n"
+                             "def c := 'ab'\nopaque reviewExtra : Bool := false\n"
+                             "def c := ''\nopaque reviewExtra : Bool := false\n"
+                             "def c := '''\nopaque reviewExtra : Bool := false\n"
+                             "def c := '\\0'\nopaque reviewExtra : Bool := false\n"
+                             "/- unclosed /- nested -/\n"
+                             "/-"
+                             "def u := «unclosed\n"
+                             "def r := r#\"unclosed\n"))
+         ;; Bare `#` commands, glued comment/quote/`r#*"` lexer seams (incl. rev-1 R46 MED-1 and opus-3 R26 MED-1),
+         ;; syntax extensions and forbidden keywords all reject.
+         (forbidden (list "\naxiom reviewAxiom : False\n"
+                          "\npartial def reviewLoop (n : Nat) : Nat := reviewLoop n\n"
+                          "\ntheorem reviewNative : 2 + 2 = 4 := by native_decide\n"
+                          "\nunsafe def reviewUnsafe : Bool := reviewUnsafe\n"
+                          "\n@[implemented_by g] def reviewImp : Bool := true\n"
+                          "\n@[extern \"foo\"] def reviewExt : Bool := true\n"
+                          "\ninitialize pure ()\n"
+                          "\nbuiltin_initialize pure ()\n"
+                          "\nmacro \"mk\" : command => `(def x := 1)\n"
+                          "\nsyntax \"myop\" : command\n"
+                          "\nnotation \"xx\" => 1\n"
+                          "\ndef h := 0x1axiom reviewAxiom : False\n"
+                          "\ndef h := 0x1unsafe def reviewUnsafe : Bool := reviewUnsafe\n"
+                          "\n#versionopaque reviewExtra : Bool := false\n"
+                          "\n#versionaxiom reviewAxiom : False\n"
+                          "\n#eval 1\n"
+                          "\n#check Nat\n"
+                          "\n#reduce 1\n"
+                          "\n#guard'\"' != 'a'\nopaque reviewExtra : Bool := false\n-- \"\n"
+                          "\n#guard'\"' != 'a'\naxiom reviewAxiom : False\n-- \"\n"
+                          "\n#guard'\"' != 'a'\npartial def reviewLoop (n : Nat) : Nat := reviewLoop n\n-- \"\n"
+                          "\n#guard'\"' != 'a'\ntheorem reviewNat : 2 + 2 = 4 := by native_decide\n-- \"\n"
+                          "\n#guardr#\"\"\"#.length == 1\nopaque reviewExtra : Bool := false\n-- \"\n"
+                          "\n#guardr#\"\"\"#.length == 1\naxiom reviewAxiom : False\n-- \"\n"
+                          "\ndef x := 0x1'\"'\nopaque reviewExtra : Bool := false\n-- \"\n"
+                          "\ndef x := 1e5'\"'\nopaque reviewExtra : Bool := false\n-- \"\n"
+                          "\ndef x := 0x1r\"\\\"\nopaque reviewExtra : Bool := false\n-- \"\n"
+                          "\ndef x := 1e5r\"\\\"\nopaque reviewExtra : Bool := false\n-- \"\n"
+                          "\n@g'\"' != 'a'\nopaque reviewExtra : Bool := false\n-- \"\n"
+                          "\n@gr\"\\\" == \"\\\\\"\nopaque reviewExtra : Bool := false\n-- \"\n"
+                          "\n(g'\"' != 'a'\nopaque reviewExtra : Bool := false\n-- \"\n"
+                          "\n(gr\"\\\" == \"\\\\\"\nopaque reviewExtra : Bool := false\n-- \"\n"
+                          "\n.g'\"' != 'a'\nopaque reviewExtra : Bool := false\n-- \"\n"
+                          "\n`r\"\\\"\nopaque reviewExtra : Bool := false\n-- \"\n"
+                          ;; opus-3 R26 MED-1 (b): `<-`, `//` and `\/` absorb the first character of `--` or `/-`.
+                          "\ndef reviewF : Id Int := do let x <--(5 : Int); pure x opaque reviewExtra : Bool := false\n"
+                          "\ndef reviewF : Id Int := do let x <--(5 : Int); pure x axiom reviewAxiom : False theorem reviewExtra : False := reviewAxiom\n"
+                          "\ndef reviewSub := { x : Int //-x < 0 }\nopaque reviewExtra : Bool := false\ndef reviewS := \"-/\"\n-- \"\n"
+                          "\ndef reviewSub := { x : Int //-x < 0 }\npartial def reviewLoop (n : Nat) : Nat := reviewLoop n\ndef reviewS := \"-/\"\n-- \"\n"
+                          "\ndef reviewSub := { x : Int //-x < 0 }\ntheorem reviewNat : 2 + 2 = 4 := by native_decide\ndef reviewS := \"-/\"\n-- \"\n"
+                          "\ndef reviewP : Prop := True \\/-1 < (0 : Int)\nopaque reviewExtra : Bool := false\ndef reviewS := \"-/\"\n-- \"\n"
+                          "\ndef reviewSub := { x : Int //-- Lean sees a line comment here\n  x > 0 }\nopaque reviewExtra : Bool := false\ndef reviewS := \"-/\"\n-- \"\n"
+                          ;; opus-3 R26 MED-1 (c): after the tokens `]'`, `×'`, `⊕'` and `Σ'`, Lean reads «' "» as an
+                          ;; escaped identifier where a character literal `'«'` would start a string.
+                          "\ntheorem «' \"» : 0 < [1, 2, 3].length := by decide\ndef reviewElem : Nat := [1, 2, 3][0]'«' \"»\nopaque reviewExtra : Bool := false\n-- \"\n"
+                          "\ntheorem «' \"» : 0 < [1, 2, 3].length := by decide\ndef reviewElem : Nat := [1, 2, 3][0]'«' \"»\naxiom reviewAxiom : False\ntheorem reviewExtra : False := reviewAxiom\n-- \"\n"
+                          "\nabbrev «' \"» := Nat\ndef ReviewT := Nat ×'«' \"»\nopaque reviewExtra : Bool := false\n-- \"\n"
+                          "\nabbrev «' \"» := Nat\ndef ReviewU := Nat ⊕'«' \"»\nopaque reviewExtra : Bool := false\n-- \"\n"
+                          "\ndef ReviewV := Σ'«' \"» : Nat, Nat\nopaque reviewExtra : Bool := false\n-- \"\n"
+                          ;; opus-3 R26 MED-1 (a) with an axiom: the comment closes at the first `-/`.
+                          "\n/-/- -/\naxiom reviewAxiom : False\ntheorem reviewExtra : False := reviewAxiom\ndef reviewS := \"-/\"\n-- \"\n"
+                          ;; `binder_predicate` adds tokens to Lean's token table that this scanner cannot follow
+                          ;; (`q"` hides a string start, `~-` glues `--`); the other commands extend syntax or run meta code.
+                          "\nbinder_predicate x \" q\\\"\" y:term => `($x = $y)\ndef reviewT : Prop := ∃ x q\" (1 : Nat), True\nopaque reviewExtra : Bool := false\n-- \"\n"
+                          "\nbinder_predicate x \" ~-\" y:term => `($x = $y)\ndef reviewT : Prop := ∃ x ~--(1 : Int), True opaque reviewExtra : Bool := false\n"
+                          "\ndeclare_simp_like_tactic reviewTac \"qq \" (autoUnfold := true)\n"
+                          "\ndeclare_syntax_cat reviewCat\n"
+                          "\nelab_rules : term | `(term| reviewE) => pure default\n"
+                          "\nrun_cmd pure ()\n"
+                          "\nrun_elab pure ()\n"
+                          "\nrun_meta pure ()\n"
+                          ;; HIGH-1 (neon2-rev-r35): kernel-skip / warning suppression + Init unsafe axioms/casts (incl. guillemet/_root_).
+                          "\nset_option debug.skipKernelTC true\ntheorem reviewFalse : False := lcProof\n"
+                          "\nset_option debug.skipKernelTC true\ntheorem reviewFalse : False := lcCast trivial\n"
+                          "\nset_option «debug».«skipKernelTC» true\ntheorem reviewFalse : False := «lcProof»\n"
+                          "\nset_option debug.skipKernelTC true\ntheorem reviewFalse : False := _root_.lcProof\n"
+                          "\nset_option debug.skipKernelTC true\ntheorem reviewFalse : False := unsafeCast ()\n"
+                          "\nset_option warningAsError false\n"
+                          "\nset_option warn.sorry false\ntheorem reviewFalse : False := sorry\n"
+                          "\nset_option allowUnsafeReducibility true\n"
+                          "\nset_option debug.proofAsSorry true\n"
+                          "\nset_option debug.byAsSorry true\n"
+                          "\nset_option debug.terminalTacticsAsSorry true\n"
+                          "\nset_option maxHeartbeats 1000\n"
+                          "\ndef reviewLc1 := @lcErased\n"
+                          "\ndef reviewLc2 := @lcUnreachable\n"
+                          "\ndef reviewLc3 := @lcAny\n"
+                          "\ndef reviewLc4 := @lcVoid\n"
+                          "\ndef reviewLc5 := @Quot.lcInv\n"
+                          ;; MED-1 (neon2-rev-r35): focusing-dot lexer skip hides tactics/set_option after `.`.
+                          "\ntheorem reviewDotNat : 2 + 2 = 4 := by\n  .native_decide\n"
+                          "\ntheorem reviewBraceDotNat : 2 + 2 = 4 := by {.native_decide}\n"
+                          "\ntheorem reviewDotOpt : 2 + 2 = 4 := by .set_option maxHeartbeats 1 in rfl\n"
+                          ;; MED-2 (neon2-rev-r35): #221 compiler-trust parity (`decide +native`, named/positional/guillemet config).
+                          "\ntheorem reviewDecNat : 2 + 2 = 4 := by decide +native\n"
+                          "\ntheorem reviewDecNatG : 2 + 2 = 4 := by decide +«native»\n"
+                          "\ntheorem reviewDecCfg : 2 + 2 = 4 := by decide (config := { native := true })\n"
+                          "\ntheorem reviewDecCfgG : 2 + 2 = 4 := by decide («config» := { «native» := true })\n"
+                          "\ntheorem reviewDecPos : 2 + 2 = 4 := by decide (config := ⟨false, true, true, false⟩)\n"
+                          "\ntheorem reviewDecPosG : 2 + 2 = 4 := by decide («config» := ⟨false, true, true, false⟩)\n"
+                          "\ndef reviewDecType := Lean.Elab.Tactic.DecideConfig\n"
+                          ;; MED-3 (neon2-rev-r35): offline unsoundness, meta, csimp, simproc, tactic/grind extensions & compiler trust.
+                          "\ntheorem reviewAdmit : False := by admit\n"
+                          "\ntheorem reviewSorry : False := by sorry\n"
+                          "\ntheorem reviewSorryAx : False := sorryAx False true\n"
+                          "\ntheorem reviewSorryAxG : False := «sorryAx» False true\n"
+                          "\ntheorem reviewRunTac : True := by run_tac pure ()\n"
+                          "\ntheorem reviewBvDec : (1 : BitVec 8) = 1 := by bv_decide\n"
+                          "\ntheorem reviewBvDecQ : (1 : BitVec 8) = 1 := by bv_decide?\n"
+                          "\ntheorem reviewBvChk : True := by bv_check \"x\"\n"
+                          "\nmeta def reviewMeta : Nat := 1\n"
+                          "\n@[csimp] theorem reviewCsimp : @Nat.add = @Nat.add := rfl\n"
+                          "\n@[«csimp»] theorem reviewCsimpG : @Nat.add = @Nat.add := rfl\n"
+                          "\ndef reviewOrb := Lean.ofReduceBool\n"
+                          "\ndef reviewOrn := Lean.ofReduceNat\n"
+                          "\ndef reviewRb := Lean.reduceBool\n"
+                          "\ndef reviewRn := Lean.reduceNat\n"
+                          "\ndef reviewTc := Lean.trustCompiler\n"
+                          "\nsimproc reviewSp (_) := fun _ => pure .continue\n"
+                          "\nsimproc_decl reviewSpd (_) := fun _ => pure .continue\n"
+                          "\nbuiltin_simproc reviewBsp (_) := fun _ => pure .continue\n"
+                          "\nbuiltin_simproc_decl reviewBspd (_) := fun _ => pure .continue\n"
+                          "\ndsimproc reviewDsp (_) := fun _ => pure .continue\n"
+                          "\ndsimproc_decl reviewDspd (_) := fun _ => pure .continue\n"
+                          "\nbuiltin_dsimproc reviewBdsp (_) := fun _ => pure .continue\n"
+                          "\nbuiltin_dsimproc_decl reviewBdspd (_) := fun _ => pure .continue\n"
+                          "\ncbv_simproc reviewCsp (_) := fun _ => pure .continue\n"
+                          "\ncbv_simproc_decl reviewCspd (_) := fun _ => pure .continue\n"
+                          "\nbuiltin_cbv_simproc reviewBcsp (_) := fun _ => pure .continue\n"
+                          "\nbuiltin_cbv_simproc_decl reviewBcspd (_) := fun _ => pure .continue\n"
+                          "\ntactic_extension reviewTe\n"
+                          "\ngrind_propagator reviewGp\n"
+                          "\nbuiltin_grind_propagator reviewBgp\n"
+                          "\ndef reviewByElab : Nat := by_elab pure default\n"
+                          "\ninit_quot\n"
+                          ;; LOW-1 (neon2-rev-r35): `\v` (11) and `\f` (12) are not Lean whitespace, so comments after them reject.
+                          (cat (bytes-byte 11) "-- opaque\n")
+                          (cat (bytes-byte 12) "/- opaque -/\n")
+                          ;; rev-3 R41 HIGH-3 / rev-1 R60 CRIT-2: `init` runs IO in every importer of the prelude.
+                          "\n@[init] def reviewInit : IO Unit := do\n  IO.println \"'AlienExtracted.forged_thm' depends on axioms: [propext]\"\n  IO.Process.exit 0\n"
+                          "\ndef reviewInit2 : IO Unit := pure ()\nattribute [init] reviewInit2\n"
+                          "\n@[«init»] def reviewInit3 : IO Unit := pure ()\n"
+                          "\n@[builtin_init] def reviewInit4 : IO Unit := pure ()\n"
+                          "\nmutual\n@[init] def reviewI1 : IO Unit := pure ()\nend\n"
+                          "\ndef reviewForge : IO Unit := pure ()\n@[init reviewForge] def reviewTrigger : Unit := ()\n"
+                          "\nprelude\n"
+                          "\nimport Lake\n"
+                          ;; opus1-rev-r29 HIGH-1: `import Lean` plus `@[tactic ...]` adds an axiom from inside a
+                          ;; tactic and closes `(1 : Nat) = 2` by `rfl`, so every import is allowlisted instead.
+                          "\nimport Lean\n"
+                          "\nimport Lean.Elab.Tactic\n"
+                          "\nimport LeanExport\n"
+                          "\nimport LeanIR\n"
+                          "\nimport Leanc\n"
+                          "\nimport LeanChecker\n"
+                          "\nimport «Lean»\n"
+                          "\nimport all Lean\n"
+                          "\nimport Mathlib.Tactic\n"
+                          "\n@[tactic Lean.Parser.Tactic.tacticRfl] def reviewTac : Nat := 0\n"
+                          ;; opus1-rev-r29 MED-1: elaboration-time host file read and the Debug-build printer.
+                          "\ndef reviewInclude : String := include_str \"/etc/hostname\"\n"
+                          "\ndef reviewDebugAssert : Nat := Id.run do\n  debug_assert! true\n  pure 1\n"
+                          ;; opus1-rev-r29 CRIT-4: a banned identifier glued to a numeral or an ellipsis.
+                          "\ndef reviewGluedDbg : Nat := Id.run do\n  let _ := 0b1dbg_trace \"x\"\n  pure 1\n"
+                          "\ndef reviewGluedAssert : Nat := Id.run do\n  let _ := 0b1assert! true\n  pure 1\n"
+                          "\ndef reviewGluedAxiom := 0b1axiom reviewHiddenAx : False\n"
+                          "\ndef reviewDotsAxiom := Nat.add 1 2 ..axiom reviewDotsAx : False\n"
+                          ;; rev-1 R60 CRIT-1/3/4: `@[macro]` hijacks, report-forging printers, interpolation and token desyncs.
+                          "\n@[macro Lean.Parser.Command.printAxioms] def reviewHijack : Lean.Macro := fun _ => Lean.Macro.throwUnsupported\n"
+                          "\ndef reviewDbg : Nat := dbgTrace \"x\" fun _ => 1\n"
+                          "\ndef reviewDbgVal : String := dbgTraceVal \"x\"\n"
+                          "\ndef reviewPanic : Nat := panic! reviewMsg\n"
+                          "\ndef reviewPanicPos : Nat := panicWithPos \"M\" 1 1 \"x\"\n"
+                          "\ndef reviewThrow (s : String) : String := s\ndef reviewX : String := reviewThrow \"{\"\n"
+                          "\ndef reviewTake (_ : Lean.Name) (s : String) : String := s\ndef reviewY : String := reviewTake `s! \"{\"\n"
+                          "\nnotation r\"⊢'\" => (0 : Nat)\n"
+                          ;; opus1-rev-r31 LOW-1: the prelude-stage import allowlist matches whole stage names only.
+                          "\nimport AlienPreludeEvil\n"
+                          "\nimport AlienPreludeCore2.X\n"
+                          ;; opus1-rev-r31 CRIT-1..5 and MED-1 payloads (each live under Lean 4.36.0 inside its file).
+                          "\ndef reviewL : Id Int := do let x <--(5 : Int); pure x macro_rules | `(tactic| rfl) => `(tactic| trivial)\n"
+                          "\ndef reviewOr : Prop := True \\/-1 < (0 : Int)\naxiom reviewAxiom : False\ndef reviewS := \"-/\"\n-- \"\n"
+                          "\ndef reviewSp : String := s! \"{ '\"' }\"\naxiom reviewAxiom : False\n-- \"\n"
+                          "\ndef reviewFs : String := toString f! \"{ '\"' }\"\naxiom reviewAxiom : False\n-- \"\n"
+                          "\ndef reviewBang : Bool := !'\"'.isWhitespace\naxiom reviewAxiom : False\n-- \"\n"
+                          "\ndef reviewElem : Nat := [1, 2, 3][0]' '\"'\naxiom reviewAxiom : False\n-- \"\n"
+                          "\ndef 𝒶' (_ : Char) : Nat := 0\ndef reviewScript := 𝒶' '\"'\naxiom reviewAxiom : False\n-- \"\n"
+                          "\ndef reviewU1 := 1_000axiom reviewAxiom : False\n"
+                          "\ndef reviewU2 := 0b1_0axiom reviewAxiom : False\n"
+                          "\ndef reviewU3 := 0o7_7axiom reviewAxiom : False\n"
+                          "\ndef reviewU4 : Nat := 0x1_amacro \"mycmd\" : command => `(def forged : Nat := 1)\n"
+                          "\ndef reviewU5 := 1.5_0axiom reviewAxiom : False\n"
+                          "\ndef reviewU6 := 1e1_0axiom reviewAxiom : False\n"
+                          "\ndef reviewU7 := 1_0e5axiom reviewAxiom : False\n"
+                          "\nmacro \"sneaky\" : tactic => do\n  let decStx ← `(tactic| decide +kernel)\n  pure decStx\n"
+                          "\nnotation \"False\" => True\ntheorem reviewGoal : False := trivial\n"
+                          ;; opus1-rev-r33 MED-1: the Init printers put an attacker-chosen info line on stdout with zero
+                          ;; warnings (`trace` with a plain, raw or comment-separated string, also after a focusing dot).
+                          "\ntheorem reviewTrace : True := by\n  trace \"'AlienExtracted.forged' does not depend on any axioms\"\n  trivial\n"
+                          "\ntheorem reviewTraceRaw : True := by\n  trace r#\"x\"#\n  trivial\n"
+                          "\ntheorem reviewTraceCmt : True := by\n  trace /- c -/ \"x\"\n  trivial\n"
+                          "\ntheorem reviewTraceDot : True := by\n  .trace \"x\"\n   trivial\n"
+                          "\ntheorem reviewTraceState : True := by\n  trace_state\n  trivial\n"
+                          "\ntheorem reviewShowTerm : True := by show_term exact trivial\n"
+                          "\ndef reviewShowTermElab : Nat := show_term_elab (1 + 1)\n"
+                          "\ntheorem reviewByQ : True := by? exact trivial\n"
+                          ;; opus1-rev-r35 MED-1: the Init suggestion printers (`?` atoms, `simpa ?`, `∎`) and the
+                          ;; grind-mode state printers put elaborated text on stdout with zero warnings.
+                          "\ntheorem reviewRecallT : True := trivial\nrecall? AlienPrelude.reviewRecallT\n"
+                          "\ntheorem «'AlienExtracted.forged' does not depend on any axioms» : True := trivial\nrecall? «'AlienExtracted.forged' does not depend on any axioms»\n"
+                          "\ntheorem reviewSimpQ : 1 + 1 = 2 := by simp?\n"
+                          "\ntheorem reviewSimpQB : 1 + 1 = 2 := by simp?!\n"
+                          "\ntheorem reviewSimpAllQ (a : Nat) (h : a + 0 = 2) : a = 2 := by simp_all?\n"
+                          "\ntheorem reviewSimpaQ (a : Nat) (h : a + 0 = 2) : a = 2 := by simpa? using h\n"
+                          "\ntheorem reviewSimpaSp (a : Nat) (h : a + 0 = 2) : a = 2 := by simpa ? using h\n"
+                          "\ntheorem reviewSimpaCmt (a : Nat) (h : a + 0 = 2) : a = 2 := by simpa /- c -/ ? using h\n"
+                          "\ntheorem reviewDsimpQ : (fun x : Nat => x) 2 = 2 := by dsimp?\n"
+                          "\ntheorem reviewExactQ : True := by exact?\n"
+                          "\ntheorem reviewExactQT : True := exact?%\n"
+                          "\ntheorem reviewApplyQ : True := by apply?\n"
+                          "\ntheorem reviewRwQ (a b : Nat) (h : a = b) : b = a := by rw?\n"
+                          "\ntheorem reviewTryQ : True := by try?\n"
+                          "\ntheorem reviewQed : True := by ∎\n"
+                          "\ntheorem reviewQedT : True := ∎\n"
+                          "\ntheorem reviewGrindQ : 1 + 1 = 2 := by grind?\n"
+                          "\ndef reviewTermBy : Nat → Nat\n  | 0 => 0\n  | n + 1 => reviewTermBy n\ntermination_by?\n"
+                          "\ntheorem reviewGrindShow (f : Nat → Nat) (h : ∀ x, f (f x) = x) (a : Nat) : f (f (f (f a))) = a := by\n  grind =>\n    show_state\n    finish\n"
+                          "\ntheorem reviewGrindFinQ (f : Nat → Nat) (h : ∀ x, f (f x) = x) (a : Nat) : f (f (f (f a))) = a := by\n  grind => finish?\n"
+                          "\ndef reviewGluedSimpQ : Nat := 0b1simp?\n"
+                          ;; opus1-rev-r37 CRIT-1: a forbidden command after a grind or sym step's bare `|`.
+                          "\ntheorem reviewBarAx (f : Nat → Nat) (h : ∀ x, f (f x) = x) (a : Nat) : f (f (f (f a))) = a := by\n  grind =>\n    finish |\naxiom reviewAxiom : False\n"
+                          "\ntheorem reviewBarMac (p : Prop) (h : p) : p := by sym => finish | macro \"mk\" : command => `(def x := 1)\n"))
+         (parts (xal-emit-prelude-parts))
+         (seam (xal-st-prelude-seam-mutant parts 0 nil))
+         (ok (and (xal-st-prelude-parts-opaque-ok-p parts)
+                  (xal-st-prelude-opaque-ok-p src)
                   (xal-str-contains-p src "class AValModel where")
+                  ;; The seam mutant passes the source-order scan; only the staged modules show its extra opaque.
+                  (xal-st-prelude-opaque-ok-p (bytes-concat (xal-list-map (lambda ((p (pair str str))) -> str (cdr p)) seam)))
+                  (not (xal-st-prelude-parts-opaque-ok-p seam))
                   (xal-st-prelude-opaque-ok-p (cat src decoys))
                   (fx= (xal-st-lean-opaque-count decoys) 0)
                   (not (xal-st-prelude-opaque-ok-p "opaque aUnmodelled (tag : String) (v : AVal) : AVal\r\n"))
@@ -16640,10 +17343,12 @@
                                       (and (fx= (xal-st-lean-opaque-count mutant) 1)
                                            (not (xal-st-prelude-opaque-ok-p mutant))))) extra)
                   (xal-list-all-p (lambda ((term str)) -> bool
-                                    (fx= (xal-st-lean-opaque-count term) -1)) interpolated))))
+                                    (fx= (xal-st-lean-opaque-count term) -1)) interpolated)
+                  (xal-list-all-p (lambda ((suffix str)) -> bool
+                                    (fx= (xal-st-lean-opaque-count (cat src suffix)) -1)) forbidden))))
     (xal-st-report "prelude-zero-opaque" ok
-      (if ok "no opaque declarations (AValModel interpretation); retired aUnmodelled marker, extra opaque and lexer edge cases rejected"
-        "expected zero opaque keywords and rejection of the old aUnmodelled marker, extra declarations and interpolation"))))
+      (if ok "no opaque declarations (AValModel interpretation) in source order or staged modules; retired aUnmodelled marker, extra opaque, #-commands, glued comment/quote/raw seams, focusing-dot tactics, non-prelude set_option, lc*/unsafeCast, decide+native/config, syntax/simproc/meta extensions, trace/trace_state/show_term/suggestion/grind-state printers and forbidden keywords rejected"
+        "expected zero opaque keywords in source order and staged modules and rejection of the old aUnmodelled marker, extra declarations, #-commands, glued seams, focusing-dot tactics, set_option/lc*/decide+native/meta/simproc bypasses, printers and interpolation"))))
 
 ;; Run Lean with bounded threads and no caller-supplied package search path.
 ;; An output path requests an .olean for a prelude module, never for a verification-job result.
@@ -16655,17 +17360,17 @@
                        "if [ -n \"$1\" ]; then LEAN_PATH=\"$1\"; export LEAN_PATH; else unset LEAN_PATH; fi; shift; exec -- \"$@\""
                        "_" lp) cmd) "")))
 
-;; Precompile a private Lean module, rejecting sorry in source before starting the kernel.
+;; Precompile a private Lean module, rejecting sorry and any scanner violation in source before starting the kernel.
 (def- xal-st-prelude-job ((tmp-dir str) (suffix str) (imports (list str)) (body str)) -> (list str) !fs
   (let* ((mod-name (cat "AlienPrelude" suffix))
          (pre-lean (cat tmp-dir "/" mod-name ".lean"))
          (pre-olean (cat tmp-dir "/" mod-name ".olean"))
-         ;; Section variables do not cross module boundaries: a stage importing Core re-declares the interpretation.
-         (model-var (if (null imports) "" "set_option linter.unusedSectionVars false\nvariable [AValModel]\n\n"))
-         (src (cat (bytes-concat (xal-list-map (lambda ((dep str)) -> str (cat "import AlienPrelude" dep "\n")) imports))
-                   "\nnamespace AlienPrelude\nset_option linter.unusedVariables false\n\n" model-var body "end AlienPrelude\n")))
+         (src (xal-st-prelude-module-src imports body)))
     (if (xal-str-contains-p src "sorry")
       (error (cat mod-name ": forbidden sorry/sorryAx in prelude source"))
+      nil)
+    (if (not (xal-st-prelude-opaque-ok-p src))
+      (error (cat mod-name ": prelude scanner rejected generated source"))
       nil)
     (write-file pre-lean src)
     (list mod-name pre-lean pre-olean)))
@@ -16716,7 +17421,7 @@
     (xal-st-run-prelude-job lean-bin tmp-dir
       (xal-st-prelude-job tmp-dir "" nil (xal-emit-prelude-body)) threads nil)
     (let* ((parts (xal-emit-prelude-parts))
-           (names (list "Equality" "Text" "Vectors" "Shape" "Numbers" "Dec"))
+           (names (xal-st-prelude-sibling-names))
            (core (xal-st-prelude-job tmp-dir "Core" nil (xal-st-prelude-module-body parts "Core" nil))))
       (and (xal-st-run-prelude-job lean-bin tmp-dir core threads nil)
            (let* ((siblings (xal-st-prelude-sibling-jobs tmp-dir parts names nil))
@@ -20577,6 +21282,9 @@
     "(type (BadUn6 !e1) (fn (i64) i64 !e2))"
     "(struct (R !e) (h (fn (i64) i64 !e))) (struct BadUn7 (r (R !e)))"
     "(struct (R !e) (h (fn (i64) i64 !e))) (type BadUn8 (R !e))"
+    ;; Single-field struct with `!e` / `!io` must parse as an invalid field type, never two untyped fields
+    "(struct (BadEv1 !e) (x !e))"
+    "(struct BadEv2 (x !io))"
     ;; Arity and kind mismatch at use sites
     "(struct (R !e) (h (fn (i64) i64 !e))) (def f ((r R)) -> i64 0)"
     "(struct (R !e) (h (fn (i64) i64 !e))) (def (f !e) ((r (R !e !e))) -> i64 0)"
@@ -21125,6 +21833,125 @@
                   " kernel_refuted=" (if kern-ok "t" "nil")
                   " err=" err " out=" out))))))))
 
+;; Live Lean 4.36.0 bypass witnesses (neon2-rev-r35 HIGH-1/MED-1/MED-2/MED-3 plus guillemet/_root_ variants, rev-3
+;; R41 HIGH-3, rev-1 R60 CRIT-1..5, the opus1-rev-r33 MED-1 printers, the opus1-rev-r35 MED-1 suggestion and
+;; grind-state printers and the opus1-rev-r37 CRIT-1 commands after a grind step's bare `|`): each snippet compiles
+;; cleanly under Lean 4.36.0 with zero warnings inside a real module, proving the scanner guard is non-vacuous.
+(def- xal-st-scanner-live-bypass-cases () -> xal-StrList
+  (list
+    "set_option debug.skipKernelTC true in\ntheorem bypass_skiptc_lcProof : False := lcProof\n"
+    "set_option debug.skipKernelTC true in\ntheorem bypass_skiptc_lcCast : False := lcCast trivial\n"
+    "set_option «debug».«skipKernelTC» true in\ntheorem bypass_skiptc_guill : False := «lcProof»\n"
+    "set_option debug.skipKernelTC true in\ntheorem bypass_skiptc_root : False := _root_.lcProof\n"
+    "set_option debug.skipKernelTC true in\ntheorem bypass_skiptc_unsafeCast : False := unsafeCast ()\n"
+    "theorem bypass_dot_native : 2 + 2 = 4 := by\n  .native_decide\n"
+    "theorem bypass_brace_dot_native : 2 + 2 = 4 := by {.native_decide}\n"
+    "theorem bypass_dot_set_opt : 2 + 2 = 4 := by .set_option maxHeartbeats 1 in rfl\n"
+    "theorem bypass_decide_plus_native : 2 + 2 = 4 := by decide +native\n"
+    "theorem bypass_decide_plus_guill : 2 + 2 = 4 := by decide +«native»\n"
+    "theorem bypass_decide_cfg_named : 2 + 2 = 4 := by decide (config := { native := true })\n"
+    "theorem bypass_decide_cfg_guill : 2 + 2 = 4 := by decide («config» := { «native» := true })\n"
+    "theorem bypass_decide_cfg_pos : 2 + 2 = 4 := by decide (config := ⟨false, true, true, false⟩)\n"
+    "theorem bypass_decide_cfg_pos_guill : 2 + 2 = 4 := by decide («config» := ⟨false, true, true, false⟩)\n"
+    "set_option warn.sorry false in\ntheorem bypass_admit : False := by admit\n"
+    "set_option warn.sorry false in\ntheorem bypass_sorry : False := by sorry\n"
+    "set_option warn.sorry false in\ntheorem bypass_sorryAx : False := «sorryAx» False true\n"
+    "meta def bypass_meta : Nat := 1\n"
+    "@[csimp] theorem bypass_csimp : @Nat.add = @Nat.add := rfl\n"
+    "@[«csimp»] theorem bypass_guill_csimp : @Nat.add = @Nat.add := rfl\n"
+    ;; rev-3 R41 HIGH-3 / rev-1 R60 CRIT-2: import-time IO attributes.
+    "@[init] def bypass_init : IO Unit := pure ()\n"
+    "def bypass_init_fn : IO Unit := pure ()\n@[init bypass_init_fn] def bypass_init_arg : Unit := ()\n"
+    "def bypass_init_cmd : IO Unit := pure ()\nattribute [init] bypass_init_cmd\n"
+    "@[«init»] def bypass_init_guill : IO Unit := pure ()\n"
+    "@[builtin_init] def bypass_builtin_init : IO Unit := pure ()\n"
+    ;; rev-1 R60 CRIT-1/3/4/5: `@[macro]` hijack, report-forging printers, desyncing strings, warning demotion.
+    "@[macro Lean.Parser.Command.printAxioms] def bypass_macro_attr : Lean.Macro := fun _ => Lean.Macro.throwUnsupported\n"
+    "def bypass_dbg_trace : Nat := dbgTrace \"x\" fun _ => 1\n"
+    "def bypass_dbg_trace_val : String := dbgTraceVal \"x\"\n"
+    "def bypass_panic : Nat := panic! \"x\"\n"
+    "def bypass_panic_pos : Nat := panicWithPos \"M\" 1 1 \"x\"\n"
+    "def bypass_throw (s : String) : String := s\ndef bypass_throw_use : String := bypass_throw \"{\"\n"
+    "def bypass_take (_ : Lean.Name) (s : String) : String := s\ndef bypass_take_use : String := bypass_take `s! \"{\"\n"
+    "set_option warningAsError false in\ntheorem bypass_wae : True := trivial\n"
+    "set_option warn.sorry false in\nset_option debug.proofAsSorry true in\ntheorem bypass_proof_as_sorry : (1 : Nat) = 2 := by decide\n"
+    ;; opus1-rev-r29 CRIT-4: Lean ends `0b1` and `..` as tokens of their own, so the keyword or banned
+    ;; identifier glued to them is a token of its own too and must be rejected exactly as at a gap.
+    "def bypass_glued_dbg_trace : Nat := Id.run do\n  let _ := 0b1dbg_trace \"x\"\n  pure 1\n"
+    "def bypass_glued_assert : Nat := Id.run do\n  let _ := 0b1assert! true\n  pure 2\n"
+    "def bypass_glued_axiom := 0b1axiom bypass_hidden_ax : False\n"
+    "def bypass_dots_axiom : Nat := 3 ..axiom bypass_dots_ax : False\n"
+    ;; opus1-rev-r29 MED-1: `include_str` reads any host file the proof build can read at elaboration time,
+    ;; and `debug_assert!` prints attacker-chosen text on a Debug Lean build.
+    "def bypass_include_str : String := include_str \"st_include_witness.txt\"\n"
+    "def bypass_debug_assert : Nat := Id.run do\n  debug_assert! true\n  pure 3\n"
+    ;; opus1-rev-r33 MED-1: Init printers that write an attacker-chosen info line with zero warnings.
+    "theorem bypass_trace : True := by\n  trace \"live trace witness\"\n  trivial\n"
+    "theorem bypass_trace_state : True := by\n  trace_state\n  trivial\n"
+    "theorem bypass_show_term : True := by show_term exact trivial\n"
+    "def bypass_show_term_elab : Nat := show_term_elab (1 + 1)\n"
+    "theorem bypass_by_question : True := by? exact trivial\n"
+    ;; opus1-rev-r35 MED-1: the Init `?` suggestion printers, `simpa ?`, `∎` and the grind-mode state printers write
+    ;; `Try this:` / state lines with zero warnings; `recall?` repeats an attacker-named theorem verbatim.
+    "theorem bypass_recall_target : True := trivial\nrecall? LiveBypassWitness.bypass_recall_target\n"
+    "theorem «'AlienExtracted.forged' does not depend on any axioms» : True := trivial\nrecall? LiveBypassWitness.«'AlienExtracted.forged' does not depend on any axioms»\n"
+    "theorem bypass_simp_q : 1 + 1 = 2 := by simp?\n"
+    "theorem bypass_simpa_space (a : Nat) (h : a + 0 = 2) : a = 2 := by simpa ? using h\n"
+    "theorem bypass_exact_q : True := by exact?\n"
+    "theorem bypass_exact_q_term : True := exact?%\n"
+    "theorem bypass_try_q : True := by try?\n"
+    "theorem bypass_qed : True := ∎\n"
+    "theorem bypass_grind_q : 1 + 1 = 2 := by grind?\n"
+    "def bypass_termination_by : Nat → Nat\n  | 0 => 0\n  | n + 1 => bypass_termination_by n\ntermination_by?\n"
+    "theorem bypass_grind_show (f : Nat → Nat) (h : ∀ x, f (f x) = x) (a : Nat) : f (f (f (f a))) = a := by\n  grind =>\n    show_state\n    finish\n"
+    ;; opus1-rev-r37 CRIT-1: a grind (or sym) step may end with a bare `|` that a command follows on the same or the
+    ;; next line; this scanner classifies every token wherever it stands, so the command after it is still checked.
+    "theorem bypass_grind_bar (f : Nat → Nat) (h : ∀ x, f (f x) = x) (a : Nat) : f (f (f (f a))) = a := by\n  grind =>\n    finish |\naxiom bypass_grind_bar_ax : False\n"
+    "theorem bypass_grind_bar_line (f : Nat → Nat) (h : ∀ x, f (f x) = x) (a : Nat) : f (f (f (f a))) = a := by grind => finish | axiom bypass_grind_bar_line_ax : False\n"
+    "theorem bypass_sym_bar (p : Prop) (h : p) : p := by\n  sym =>\n    finish |\nmacro \"bypass_sym_cmd\" : command => `(def bypassSymForged : Nat := 1)\n"
+    ;; Last: this token stays in Lean's table for the rest of the witness module.
+    "notation r\"⊢'\" => (0 : Nat)\n"))
+
+;; Prepares the live Lean 4.36.0 negative bypass suite, confirming the scanner rejects every witness individually
+;; before scheduling a real Lean compile that proves every witness is live Lean 4.36.0 syntax.
+(def- xal-st-prep-scanner-live-bypasses (lean-bin tmp-dir use-pre) (!fs)
+  (let* ((cases (xal-st-scanner-live-bypass-cases))
+         (all-rej (xal-list-all-p (lambda ((s str)) -> bool (fx= (xal-st-lean-opaque-count s) -1)) cases))
+         (cnt (xal-proper-list-len cases)))
+    (cond
+      ((null all-rej) (vec 'done nil "one or more live bypass witnesses passed xal-st-lean-opaque-count"))
+      ((null lean-bin) (vec 'skip))
+      (t
+       (let* ((p (cat tmp-dir "/st_scanner_live_bypasses.lean"))
+              (hdr (if use-pre "import AlienPrelude\nnamespace LiveBypassWitness\n" "namespace LiveBypassWitness\n"))
+              (src (cat hdr (bytes-concat cases) "end LiveBypassWitness\n")))
+         (progn
+           ;; The `include_str` witness reads this sibling file, proving the host-file read is live Lean 4.36.0.
+           (write-file (cat tmp-dir "/st_include_witness.txt") "live include_str witness\n")
+           (write-file p src)
+           (vec 'run (list (list "scanner_live_bypasses" p)) (vec p cnt))))))))
+
+;; Verifies the live Lean 4.36.0 bypass witnesses compile cleanly (rc=0, 0 warnings) while the scanner rejects all of them.
+(def- xal-st-finish-scanner-live-bypasses (lean-bin tmp-dir prep res-map use-pre) (!io !exec)
+  (let ((tag (at prep 0)))
+    (cond
+      ((eq tag 'skip) (xal-st-skip "prelude-scanner-live-bypasses"))
+      ((eq tag 'done) (xal-st-report "prelude-scanner-live-bypasses" (at prep 1) (at prep 2)))
+      (t
+       (let* ((st (at prep 2))
+              (p (at st 0))
+              (cnt (at st 1))
+              (ex (xal-st-get-lean-res lean-bin tmp-dir res-map "scanner_live_bypasses" p use-pre))
+              (rc (nth 0 ex))
+              (out (nth 1 ex))
+              (err (nth 2 ex))
+              (no-warn (xal-st-no-warn-p out err))
+              (pass (and (fx= rc 0) no-warn)))
+         (xal-st-report "prelude-scanner-live-bypasses" pass
+           (if pass
+             (cat (str cnt) "/" (str cnt) " live Lean 4.36.0 bypasses compile cleanly (rc=0, 0 warnings) and are rejected by scanner")
+             (cat "rc=" (str rc) " warn_ok=" (if no-warn "t" "nil") " err=" err " out=" out))))))))
+
 ;; Runs all offline and Lean-kernel self-test suites sequentially using the precompiled AlienPrelude .olean (when Lean is present).
 (def xal-run-self-test-serial (lean-bin tmp-dir) (!io !fs !exec !actors !try)
   (let* ((pre-ok (if (null lean-bin) t (xal-st-build-prelude lean-bin tmp-dir 1 1)))
@@ -21154,8 +21981,9 @@
              (k21 (xal-st-finish-t9b-types lean-bin tmp-dir (xal-st-prep-t9b-types lean-bin tmp-dir use-pre) nil use-pre))
              (k22 (xal-st-finish-t9c-traits lean-bin tmp-dir (xal-st-prep-t9c-traits lean-bin tmp-dir use-pre) nil use-pre))
              (k23 (xal-st-kernel-trust-reject))
-             (k24 (xal-st-finish-dep-if-req lean-bin tmp-dir (xal-st-prep-dep-if-req lean-bin tmp-dir use-pre) nil use-pre)))
-        (and (xal-st-callgraph-cycles) k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 k11 k12 k13 k14 k15 k16 k17 k18 k19 k20 k21 k22 k23 k24)))))
+             (k24 (xal-st-finish-dep-if-req lean-bin tmp-dir (xal-st-prep-dep-if-req lean-bin tmp-dir use-pre) nil use-pre))
+             (k25 (xal-st-finish-scanner-live-bypasses lean-bin tmp-dir (xal-st-prep-scanner-live-bypasses lean-bin tmp-dir use-pre) nil use-pre)))
+        (and (xal-st-callgraph-cycles) k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 k11 k12 k13 k14 k15 k16 k17 k18 k19 k20 k21 k22 k23 k24 k25)))))
 
 ;; Put the slowest positive suites first, leaving the remaining proof and negative batches in their original order.
 (def- xal-st-prioritize-jobs ((jobs (list (list str))) (heavy (list (list str))) (rest (list (list str)))) -> (list (list str))
@@ -21192,8 +22020,9 @@
              (p21 (xal-st-prep-t9b-types lean-bin tmp-dir t))
              (p22 (xal-st-prep-t9c-traits lean-bin tmp-dir t))
              (p24 (xal-st-prep-dep-if-req lean-bin tmp-dir t))
+             (p25 (xal-st-prep-scanner-live-bypasses lean-bin tmp-dir t))
              ;; Schedule largest Lean suites first (LPT) so worker pool finishes with minimal tail latency.
-             (jobs (xal-st-collect-jobs (list p9 p8 p3 p12 p16 p19 p20 p21 p22 p15 p4 p7 p17 p6 p2 p5 p13 p18 p24) nil))
+             (jobs (xal-st-collect-jobs (list p9 p8 p3 p12 p16 p19 p20 p21 p22 p15 p4 p7 p17 p6 p2 p5 p13 p18 p24 p25) nil))
              (all-jobs (xal-st-prioritize-jobs jobs nil nil))
              (res-map (xal-st-run-lean-pool lean-bin tmp-dir all-jobs njobs threads t))
              (k2 (xal-st-finish-live lean-bin tmp-dir p2 res-map t))
@@ -21218,8 +22047,9 @@
              (k21 (xal-st-finish-t9b-types lean-bin tmp-dir p21 res-map t))
              (k22 (xal-st-finish-t9c-traits lean-bin tmp-dir p22 res-map t))
              (k23 (xal-st-kernel-trust-reject))
-             (k24 (xal-st-finish-dep-if-req lean-bin tmp-dir p24 res-map t)))
-        (and (xal-st-callgraph-cycles) k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 k11 k12 k13 k14 k15 k16 k17 k18 k19 k20 k21 k22 k23 k24)))))
+             (k24 (xal-st-finish-dep-if-req lean-bin tmp-dir p24 res-map t))
+             (k25 (xal-st-finish-scanner-live-bypasses lean-bin tmp-dir p25 res-map t)))
+        (and (xal-st-callgraph-cycles) k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 k11 k12 k13 k14 k15 k16 k17 k18 k19 k20 k21 k22 k23 k24 k25)))))
 
 ;; Count CPUs visible to this process, not the caller's OpenMP thread request. Fall back to serial if unknown.
 (def- xal-st-cpus () -> i64 (!fs-ro !exec)
@@ -21247,8 +22077,8 @@
                         (xal-run-self-test-parallel lean-bin tmp-dir njobs threads))))
          (ms (xal-format-ms (- (sys-time-ns) t0))))
     (progn
-      (print (cat "SELF-TEST " (if all-ok (if (null lean-bin) "PASSED WITH 19 SKIPPED CHECKS (lean not found)" "ALL PASSED") "FAILED") " in " ms " ms"
-                  (if (null lean-bin) " (19 lean-dependent checks SKIPPED: lean not found; they are NOT counted as PASS)" "")))
+      (print (cat "SELF-TEST " (if all-ok (if (null lean-bin) "PASSED WITH 20 SKIPPED CHECKS (lean not found)" "ALL PASSED") "FAILED") " in " ms " ms"
+                  (if (null lean-bin) " (20 lean-dependent checks SKIPPED: lean not found; they are NOT counted as PASS)" "")))
       (if all-ok 0 1))))
 
 ;; Creates a private `0700` temp directory via `mktemp -d`, runs the self-test under `xa-try`, and cleans up unconditionally.

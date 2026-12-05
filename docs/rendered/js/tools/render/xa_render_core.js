@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 418 fns, 0 structs | 6 effectful]
+// [Alien pure view (js) | 423 fns, 0 structs | 6 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3646,6 +3646,13 @@ function xarStblWithEvset(stbl, evset) {
   }
 }
 
+/** Attach the enclosing declaration's value type-parameter set and `!e` effect-variable set to `stbl`. */
+function xarStblWithHdrParams(stbl, tpset, tparams) {
+  const [_vtps, evars] = xarPartitionTparams(tparams);
+  const evset = ((evars === null) ? null : xarTparamStrsToSet(evars, new Map()));
+  return xarStblWithEvset(xarStblWithTpset(stbl, tpset), evset);
+}
+
 /** Resolve the enclosing function's effect-variable set from the symbol table's scoped slot. */
 function xarCurEvset(stbl) {
   if ((stbl === null)) {
@@ -4291,10 +4298,64 @@ function xarEvsetEffArgP(a, tp, evset) {
   );
 }
 
+/** Recognize built-in Alien type constructors whose arguments must never be stripped as user effect arguments. */
+/** @param {string} hn @returns {boolean} */
+function xarBuiltinTypeCtorP(hn) {
+  return (
+    al_equal(hn, "?")
+      ? true
+      : (
+        al_equal(hn, "or")
+          ? true
+          : (
+            al_equal(hn, "tuple")
+              ? true
+              : (
+                al_equal(hn, "values")
+                  ? true
+                  : (
+                    al_equal(hn, "future")
+                      ? true
+                      : (
+                        al_equal(hn, "pid")
+                          ? true
+                          : (
+                            al_equal(hn, "list")
+                              ? true
+                              : (
+                                al_equal(hn, "vec")
+                                  ? true
+                                  : (
+                                    al_equal(hn, "pvec")
+                                      ? true
+                                      : (
+                                        al_equal(hn, "map")
+                                          ? true
+                                          : (
+                                            al_equal(hn, "pair")
+                                              ? true
+                                              : (
+                                                al_equal(hn, "fn")
+                                                  ? true
+                                                  : (al_equal(hn, "function") ? true : (al_equal(hn, "struct") ? true : xarPrimVecHeadP(hn)))
+                                              )
+                                          )
+                                      )
+                                  )
+                              )
+                          )
+                      )
+                  )
+              )
+          )
+      )
+  );
+}
+
 /**
  * Recognize one erased effect argument of a type application: a capability (`!io`), a capability set
- * (`(!io !fs)`), the pure spec `()`, any `!`-symbol filling a declared `!e` slot of the applied header,
- * or a declared effect variable applied to an unresolved (imported or external) constructor.
+ * (`(!io !fs)`), the pure spec `()` (on declared effect slots or unresolved constructors), any `!`-symbol
+ * filling a declared `!e` slot of the applied header, or a declared effect variable applied to an unresolved constructor.
  */
 /** @returns {boolean} */
 function xarEffTypeArgP(a, tp, evset) {
@@ -4302,7 +4363,7 @@ function xarEffTypeArgP(a, tp, evset) {
   if (al_truthy(xarBangSymP(a))) {
     return al_or(xarCapTypeArgP(a), () => (al_truthy(tpEff) ? tpEff : xarEvsetEffArgP(a, tp, evset)));
   } else if ((a === null)) {
-    return tpEff;
+    return (al_truthy(tpEff) ? tpEff : al_equal(tp, ""));
   } else if ((pairp(a) && al_truthy(xarProperListP(a)) && al_truthy(xarAllP(a, xarEffSymValidP)))) {
     return true;
   } else {
@@ -4350,11 +4411,11 @@ function xarAnyEffShapedArgP(args) {
 
 /**
  * Erase effect arguments from `(Router !io)` / `(Route str i64 !io)` / `(Router ())` so every target's
- * type parameter list carries value types only; uniqueness sigils (`!vec`, `!Node`) and the `compact`
- * view are untouched.
+ * type parameter list carries value types only; built-in constructors, uniqueness sigils (`!vec`, `!Node`),
+ * and the `compact` view are untouched.
  */
 function xarStripEffTypeArgs(args, hn, stbl, modCtx) {
-  if ((!al_truthy(xarAnyEffShapedArgP(args)))) {
+  if ((al_truthy(xarBuiltinTypeCtorP(hn)) || (!al_truthy(xarAnyEffShapedArgP(args))))) {
     return args;
   } else {
     return xarStripEffArgsLoop(args, xarResolveTypeTparams(hn, stbl, modCtx), xarCurEvset(stbl), null);
@@ -5342,9 +5403,71 @@ function xarTparamStrsToSet(tps, m) {
 }
 
 /**
+ * Check whether a compound type application carries a module-qualified constructor or an effect-shaped argument
+ * (e.g. `(ExtRouter !e)`, `(ExtRouter !io)`, `(ExtRouter ())`, `(m/ExtBox i64)`) so single-field structs using
+ * imported/external parameterized types are never split into two untyped fields.
+ */
+/** @returns {boolean} */
+function xarExtTypeAppP(ty, evset) {
+  return (
+    pairp(ty)
+      ? (
+        symbolp(head(ty))
+          ? (
+            (!(head(ty) === null))
+              ? (
+                (!(al_eq(head(ty), true)))
+                  ? (
+                    al_truthy(xarProperListP(ty))
+                      ? (
+                        pairp(tail(ty))
+                          ? (() => {
+                            const hs = al_str(head(ty));
+                            return ((stringFind(hs, "/", 0n) >= 0n) ? true : xarAnyEffArgForEvsetP(tail(ty), evset));
+                          })()
+                          : null
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/** True when any argument of a type application is a concrete capability, `()`, capability list, or active `!e`. */
+/** @returns {boolean} */
+function xarAnyEffArgForEvsetP(args, evset) {
+  if ((!pairp(args))) {
+    return null;
+  } else if (al_truthy((() => {
+    const a = head(args);
+    return (
+      (a === null)
+        ? true
+        : al_or(
+          xarCapTypeArgP(a),
+          () => al_or(
+            xarEvsetEffArgP(a, "", evset),
+            () => (pairp(a) ? (al_truthy(xarProperListP(a)) ? xarAllP(a, xarEffSymValidP) : null) : null)
+          )
+        )
+    );
+  })())) {
+    return true;
+  } else {
+    return xarAnyEffArgForEvsetP(tail(args), evset);
+  }
+}
+
+/**
  * Stats vec: (vec defuns structs eff-fns sys-exec jit spawn pmap stbl io)
  * Normalize both `(struct S f1 f2)` and `(struct S (f1 f2))` field syntax, distinguishing a single
- * typed field `(x i64)` from a field list.
+ * typed field `(x i64)` (including imported effect-parameterized types) from a field list.
  */
 function xarStructFieldsCtx(form, stbl, tpset, modCtx) {
   const r2 = tail(tail(form));
@@ -5362,7 +5485,8 @@ function xarStructFieldsCtx(form, stbl, tpset, modCtx) {
       if ((symbolp(head(f0)) &&
         pairp(tail(f0)) &&
         (tail(tail(f0)) === null) &&
-        al_truthy(xarIsTypeExprCtxP(head(tail(f0)), stbl, tpset, modCtx)))) {
+        (al_truthy(xarIsTypeExprCtxP(head(tail(f0)), stbl, tpset, modCtx)) ||
+          al_truthy(xarExtTypeAppP(head(tail(f0)), xarCurEvset(stbl)))))) {
         return r2;
       } else {
         return f0;
@@ -5378,13 +5502,12 @@ function xarStructFieldsWith(form, stbl, tpset) {
   return xarStructFieldsCtx(form, stbl, tpset, null);
 }
 
-/**
- * Extract normalized struct field specs by deriving the type-parameter set directly from the struct
- * header.
- */
+/** Extract normalized struct field specs by deriving the type- and effect-parameter sets from the struct header. */
 function xarStructFields(form, stbl) {
   const [_sym, _raw, tps] = xarSplitTypeHdr(head(tail(form)));
-  return xarStructFieldsWith(form, stbl, xarTparamStrsToSet(tps, new Map()));
+  const tpset = xarTparamStrsToSet(xarValueTparams(tps), new Map());
+  const stblTp = xarStblWithHdrParams(stbl, tpset, tps);
+  return xarStructFieldsWith(form, stblTp, tpset);
 }
 
 /** Strip optional type annotations from struct/variant field specs, returning bare field name symbols. */
@@ -6915,8 +7038,9 @@ function xarPrescanTypeFieldsLoop(forms, stbl, modCtx, modPfx) {
         al_truthy(xarCoreMTypeHdrP(head(tail(f)))))) {
         const [_ssym, sname, tps] = xarSplitTypeHdr(head(tail(f)));
         const slow = stringDowncase(sname);
-        const tpset = xarTparamStrsToSet(tps, new Map());
-        const fields = xarStructFieldsCtx(f, stbl, tpset, modCtx);
+        const tpset = xarTparamStrsToSet(xarValueTparams(tps), new Map());
+        const stblTp = xarStblWithHdrParams(stbl, tpset, tps);
+        const fields = xarStructFieldsCtx(f, stblTp, tpset, modCtx);
         const fnames = xarFieldNamesLoop(fields, null);
         const ftys = xarFieldTysLoop(fields, tpset, null);
         const st0 = (
@@ -7216,20 +7340,66 @@ function xarLamvarCallK(callee, stbl) {
   }
 }
 
-/** Push every element of a form onto the length-indexed-vector scan worklist (improper tails included). */
-function xarSizedVecPush(f, stk) {
+/** Push every element of a form onto the length-indexed-vector scan worklist paired with its active type-param set. */
+function xarSizedVecPush(f, tpset, stk) {
   if ((!pairp(f))) {
     return stk;
   } else {
-    return xarSizedVecPush(tail(f), cons(head(f), stk));
+    return xarSizedVecPush(tail(f), tpset, cons(cons(head(f), tpset), stk));
+  }
+}
+
+/**
+ * Extract the enclosing declaration's value type-parameter set when a form introduces a generic header,
+ * so `(vec a 4)` inside `(def (f a) ...)` / `(struct (S a) ...)` / `(data (D a) ...)` / `(type (T a) ...)`
+ * is recognized as a length-indexed vector and emits Python's `from typing import Annotated`.
+ */
+function xarSizedVecChildTpset(f, curTpset) {
+  if ((pairp(f) && symbolp(head(f)) && pairp(tail(f)))) {
+    const hn = stringDowncase(al_str(head(f)));
+    if ((al_equal(hn, "def") ||
+      al_equal(hn, "def-") ||
+      al_equal(hn, "defun") ||
+      al_equal(hn, "defun-local"))) {
+      if (al_truthy(xarFnHdrP(head(tail(f))))) {
+        const [_fs, _fr, tps] = xarSplitFnHdr(head(tail(f)));
+        const vtps = xarValueTparams(tps);
+        if ((vtps === null)) {
+          return curTpset;
+        } else {
+          return xarTparamStrsToSet(vtps, ((curTpset === null) ? new Map() : curTpset));
+        }
+      } else {
+        return curTpset;
+      }
+    } else if ((al_equal(hn, "struct") ||
+      al_equal(hn, "defstruct") ||
+      al_equal(hn, "data") ||
+      al_equal(hn, "type"))) {
+      if (pairp(head(tail(f)))) {
+        const [_ts, _tr, tps] = xarSplitTypeHdr(head(tail(f)));
+        const vtps = xarValueTparams(tps);
+        if ((vtps === null)) {
+          return curTpset;
+        } else {
+          return xarTparamStrsToSet(vtps, ((curTpset === null) ? new Map() : curTpset));
+        }
+      } else {
+        return curTpset;
+      }
+    } else {
+      return curTpset;
+    }
+  } else {
+    return curTpset;
   }
 }
 
 /**
  * Recognize a length-indexed vector annotation (`(vec T N)`, `(pvec T N)`, `(f64-vec N)`, ...), using
- * the element type to reject value forms such as the `(vec 1 2)` vector literal.
+ * the element type (under the active generic `tpset`) to reject value forms such as `(vec 1 2)`.
  */
-function xarSizedVecFormP(f, stbl) {
+function xarSizedVecFormP(f, stbl, tpset) {
   return (
     pairp(f)
       ? (
@@ -7246,7 +7416,11 @@ function xarSizedVecFormP(f, stbl) {
                         if (al_truthy(xarPrimVecHeadP(hn))) {
                           return al_bool((xarPrimVecLen(args) >= 0n));
                         } else if ((al_equal(hn, "vec") || al_equal(hn, "pvec"))) {
-                          return ((xarVecTailLen(args) >= 0n) ? xarIsTypeExprP(head(args), stbl) : null);
+                          return (
+                            (xarVecTailLen(args) >= 0n)
+                              ? xarIsTypeExprCtxP(head(args), stbl, ((tpset === null) ? new Map() : tpset), null)
+                              : null
+                          );
                         } else {
                           return null;
                         }
@@ -7270,12 +7444,18 @@ function xarSizedVecFormP(f, stbl) {
 function xarPrescanSizedVecLoop(stk, stbl) {
   if ((!pairp(stk))) {
     return stbl;
-  } else if ((!pairp(head(stk)))) {
-    return xarPrescanSizedVecLoop(tail(stk), stbl);
-  } else if (al_truthy(xarSizedVecFormP(head(stk), stbl))) {
-    return mapPut(stbl, "__has_sized_vec", true);
   } else {
-    return xarPrescanSizedVecLoop(xarSizedVecPush(head(stk), tail(stk)), stbl);
+    const it = head(stk);
+    const f = head(it);
+    const tpset = tail(it);
+    const rem = tail(stk);
+    if ((!pairp(f))) {
+      return xarPrescanSizedVecLoop(rem, stbl);
+    } else if (al_truthy(xarSizedVecFormP(f, stbl, tpset))) {
+      return mapPut(stbl, "__has_sized_vec", true);
+    } else {
+      return xarPrescanSizedVecLoop(xarSizedVecPush(f, xarSizedVecChildTpset(f, tpset), rem), stbl);
+    }
   }
 }
 
@@ -7289,7 +7469,7 @@ function xarPrescanTopLoop(forms, df, st, ef, sx, jt, sp, pm, io, stbl, cases) {
   const s2 = xarPrescanTypeFieldsLoop(forms, s1b, new Map(), null);
   const s3 = xarPrescanVarfnsLoop(forms, s2, null);
   const s4 = xarPrescanLamvarsLoop(forms, s3);
-  const s5 = xarPrescanSizedVecLoop([forms], s4);
+  const s5 = xarPrescanSizedVecLoop([cons(forms, null)], s4);
   return xarPrescanTopLoopMod(forms, df, st, ef, sx, jt, sp, pm, io, s5, cases, new Map(), null);
 }
 

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 421 fns, 12 structs | 63 effectful]
+// [Alien pure view (go) | 422 fns, 12 structs | 63 effectful]
 // effects: spawn=3
 package acr_tls
 
@@ -3179,6 +3179,15 @@ func edWindowSelfCheck() bool {
 		alEqual(edEncodePoint(edScalarmult(lb, tbl, true)), edEncodePoint(edIdentity())))
 }
 
+// ed-decode-point accepts only the canonical y < p: y = 3 decodes to a (mixed-order) curve point while its alias
+// y = p + 3 is rejected. No signature can expose a decoder that reduces y mod p (every point with y < 19 is torsion
+// or has no known discrete log), so this white-box check is what keeps the canonical-y rule mutation-tested.
+// local
+func edDecodeSelfCheck() bool {
+	return ((!(edDecodePoint(alCat(bytesByte(3), zeroBytes(31))) == nil)) &&
+		(edDecodePoint(decimalToLe32("57896044618658097711785492504343953926634992332820282019728792003956564819952")) == nil))
+}
+
 // Encode Ed25519 point to 32 bytes.
 // local
 func edEncodePoint(pt []Field) string {
@@ -4990,15 +4999,20 @@ func acrTlsSelfCheck() bool {
 																																										edWindowSelfCheck(),
 																																										func() any {
 																																											return alAnd(
-																																												tlsPostHsSelfCheck(),
+																																												edDecodeSelfCheck(),
 																																												func() any {
 																																													return alAnd(
-																																														httpsSelfCheck(),
+																																														tlsPostHsSelfCheck(),
 																																														func() any {
 																																															return alAnd(
-																																																tlsCertMsgSelfCheck(),
+																																																httpsSelfCheck(),
 																																																func() any {
-																																																	return alAnd(tlsAesAlpnSelfCheck(), func() any { return x509SelfCheck() })
+																																																	return alAnd(
+																																																		tlsCertMsgSelfCheck(),
+																																																		func() any {
+																																																			return alAnd(tlsAesAlpnSelfCheck(), func() any { return x509SelfCheck() })
+																																																		},
+																																																	)
 																																																},
 																																															)
 																																														},
