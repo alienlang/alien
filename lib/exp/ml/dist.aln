@@ -1973,12 +1973,12 @@
       ((eq qdt 'int8) (fx* (fx/ nelem row-dim) (fx+ row-dim 8)))
       (t -1)))
 
-  ;; Sums compressed wire bytes for all peer splits (skipping self rank) in splits.
+  ;; Sums peer wire bytes (skipping self rank across all modes) in splits.
   (def- qcomms-wire-bytes-loop ((splits (list i64)) (idx i64) (my-rank i64)
                                 (qdt sym) (row-dim i64) (acc i64)) -> i64
     (if (null splits)
       acc
-      (let ((b (if (and (not (eq qdt 'f32)) (fx= idx my-rank))
+      (let ((b (if (fx= idx my-rank)
                  0
                  (qcomms-split-bytes (car splits) qdt row-dim))))
         (qcomms-wire-bytes-loop (cdr splits) (fx+ idx 1) my-rank qdt row-dim (fx+ acc b)))))
@@ -2032,6 +2032,8 @@
          (cons 'err "dist-all-to-all-v-quant!: quant-dtype must be 'bf16, 'f16, 'int8, or 'f32"))
         ((fx<= row-dim 0)
          (cons 'err "dist-all-to-all-v-quant!: row-dim must be positive"))
+        ((and (eq quant-dtype 'int8) (fx< row-dim 3))
+         (cons 'err "dist-all-to-all-v-quant!: int8 requires row-dim >= 3 (use 'bf16 or 'f16 for smaller rows)"))
         ((and (not (eq quant-dtype 'f32)) (not (eq dt 'f32)))
          (cons 'err "dist-all-to-all-v-quant!: quantized modes require f32 input tensor"))
         ((not (splits-match-p send-splits w (ten/tensor-numel t)))
