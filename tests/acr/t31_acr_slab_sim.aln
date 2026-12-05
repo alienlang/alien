@@ -6,7 +6,8 @@
 ;;; Detached recv coverage includes GC, stash roots, timed receive, xa-try exclusion, captured closures, shared
 ;;; binary and future tables, and monitor notifications on both normal exit and kill.
 ;;; Regressions: timer-list descriptor reuse (W=1), guard-page region teardown after remset replacement, bounded
-;;; native-main spawn churn, singleton steal behind a blocked owner (W=2), kill before first slice (W=1), and
+;;; native-main spawn churn, singleton steal behind a blocked owner (W=2), steals past 1 and 70 timed runq entries
+;;; and a runnext rescue with the peer asleep behind a blocked owner (W=2), kill before first slice (W=1), and
 ;;; seeded `(force (future 42))` plus a trapped exit signal under ALIEN_ACR_SIM_SEED=42.
 ;;; Build: build/alien --acr --lib-dir lib --file tests/acr/t31_acr_slab_sim.aln --bin <out>
 
@@ -664,6 +665,168 @@
     (assert-mode "singleton stolen behind blocked owner" r "SINGLETON-OK")))
 
 ;;; ---------------------------------------------------------------------------------------------------------
+;;; Regression: timed actor at runq head (in_timers=1) must not head-of-line block stealing (W=2)
+;;; ---------------------------------------------------------------------------------------------------------
+
+;; Timed actor parked on its worker's timer list, then woken ahead of a stealable sibling.
+(def- hol-timed ((main pid)) !actors
+  (send main 'hol-ready)
+  (recv-timeout 60000)
+  (send main 'hol-timed-done))
+
+;; Stealable child queued behind hol-timed on a worker about to block in a pipe write.
+(def- hol-child ((main pid)) !actors
+  (send main 'hol-child-ran))
+
+;; Spawn hol-timed on the same worker, wait for it to park on the timer list, wake it onto runq head
+;; (still in_timers=1), spawn hol-child behind it, and block this worker on a full stdout pipe.
+(def- hol-blocker ((main pid)) (!io !actors)
+  (let ((tpid (spawn hol-timed (list main))))
+    (recv)
+    (send tpid 'wake)
+    (spawn hol-child (list main))
+    (write-stdout (repeat-double "yyyyyyyyyyyyyyyy" 14))
+    (send main 'hol-blocker-done)))
+
+;; Child-process mode: stdout is a full pipe; hol-child must be stolen past hol-timed on W=2.
+(def- run-hol () (!io !actors)
+  (let* ((me (self))
+         (b (spawn hol-blocker (list me))))
+    (assert-ok "hol timed ready" (eq (recv-match ('hol-ready 'ok) ((:after 10000) 'bad)) 'ok))
+    (recv-timeout 200)
+    (send b 'go)
+    (let ((m (recv-match ('hol-child-ran 'ok) ((:after 1500) 'late))))
+      (write-stdout (if (eq m 'ok) "\nHOL-OK\n" "\nHOL-DEADLOCK\n")))))
+
+;; Run the head-of-line steal regression behind a pipe whose reader sleeps 4 s before draining.
+(def- test-hol ((pre (list str)) (exe str)) !exec
+  (let ((r (sys-exec (append (list "/usr/bin/timeout" "120" "/bin/sh" "-c"
+                                   "\"$@\" | { sleep 4; cat; }" "sh" "/usr/bin/env" "ALIEN_ACR_WORKERS=2")
+                             pre (list exe "--" "--hol"))
+                     "")))
+    (assert-mode "steal skips timed head-of-line actor" r "HOL-OK")))
+
+;; Run a child-process mode on W=2 with stdout piped to a reader that sleeps 4 s before draining, so a pipe write
+;; blocks the writer's worker for that long.
+(def- run-pipe-mode ((pre (list str)) (exe str) (mode str)) !exec
+  (sys-exec (append (list "/usr/bin/timeout" "120" "/bin/sh" "-c"
+                          "\"$@\" | { sleep 4; cat; }" "sh" "/usr/bin/env" "ALIEN_ACR_WORKERS=2")
+                    pre (list exe "--" mode))
+    ""))
+
+;;; ---------------------------------------------------------------------------------------------------------
+;;; Regression: more timed runq entries than one 64-entry steal scan covers ahead of a stealable actor (W=2)
+;;; ---------------------------------------------------------------------------------------------------------
+
+;; Timed actor: reports that it parked, then waits on its worker's timer list for 60 s.
+(def- deep-timed ((blk pid)) !actors
+  (send blk 'deep-parked)
+  (recv-timeout 60000)
+  nil)
+
+;; Untimed child parked on the blocker's worker until main wakes it behind the timed entries.
+(def- deep-child ((main pid) (blk pid)) !actors
+  (send blk 'deep-child-parked)
+  (recv)
+  (send main 'deep-child-ran))
+
+;; Spawn n timed actors one at a time on this worker, waiting for each to park.
+(def- deep-spawn ((me pid) (i i64) (n i64) (acc (list pid))) -> (list pid) !actors
+  (if (fx>= i n)
+    acc
+    (let ((p (spawn deep-timed (list me))))
+      (assert-ok "deep timed parked" (eq (recv-match ('deep-parked 'ok) ((:after 10000) 'bad)) 'ok))
+      (deep-spawn me (fx+ i 1) n (cons p acc)))))
+
+;; Wake every timed actor in order; each lands at this worker's runq tail still marked in_timers.
+(def- deep-wake ((ps (list pid))) -> bool !actors
+  (if (null ps) t (progn (send (car ps) 'wake) (deep-wake (cdr ps)))))
+
+;; Park the child and n timed actors on this worker, queue the timed ones, let main queue the child behind them,
+;; then block this worker in a write to a full stdout pipe; no timer scan runs here until the write returns.
+(def- deep-blocker ((main pid) (n i64)) (!io !actors)
+  (let* ((me (self))
+         (c (spawn deep-child (list main me)))
+         (_c (assert-ok "deep child parked" (eq (recv-match ('deep-child-parked 'ok) ((:after 10000) 'bad)) 'ok)))
+         (ps (deep-spawn me 0 n nil)))
+    (recv-match ('go t))
+    (deep-wake (reverse ps))
+    (send main (list 'wake-child c))
+    (write-stdout (repeat-double "dddddddddddddddd" 14))
+    (send main 'deep-blocker-done)))
+
+;; Child-process mode: the child must be stolen from behind 70 timed runq entries (more than one 64-entry scan).
+(def- run-hol-deep () (!io !actors)
+  (let* ((me (self))
+         (b (spawn deep-blocker (list me 70))))
+    (recv-timeout 300)
+    (send b 'go)
+    (let ((wc (recv-match ((list 'wake-child c) c) ((:after 10000) nil))))
+      (if (null wc)
+        (write-stdout "\nHOL-DEEP-SETUP-FAIL\n")
+        (progn
+          (send wc 'wake)
+          (let ((m (recv-match ('deep-child-ran 'ok) ((:after 1500) 'late))))
+            (write-stdout (if (eq m 'ok) "\nHOL-DEEP-OK\n" "\nHOL-DEEP-DEADLOCK\n"))))))))
+
+;;; ---------------------------------------------------------------------------------------------------------
+;;; Regression: a runnext actor behind a blocked owner is rescued while the only peer sleeps without bound (W=2)
+;;; ---------------------------------------------------------------------------------------------------------
+
+;; Untimed receiver parked in recv; reports when it runs again.
+(def- rn-target ((main pid)) !actors
+  (send main 'rn-ready)
+  (recv)
+  (send main 'rn-ran))
+
+;; Green sender: wake rn-target (a runnext handoff onto this worker), then block this worker in a pipe write.
+(def- rn-blocker ((main pid) (tgt pid)) (!io !actors)
+  (recv)
+  (send tgt 'wake)
+  (write-stdout (repeat-double "rrrrrrrrrrrrrrrr" 14))
+  (send main 'rn-blocker-done))
+
+;; Child-process mode: 300 ms of idleness puts both workers into an unbounded idle sleep before the handoff, so
+;; nothing but the handoff itself can bring the peer to rescue the runnext actor.
+(def- run-rn-idle () (!io !actors)
+  (let ((me (self)))
+    (spawn tiny-child (list me 0))
+    (recv)
+    (let* ((tgt (spawn rn-target (list me)))
+           (_r (assert-ok "rn target ready" (eq (recv-match ('rn-ready 'ok) ((:after 10000) 'bad)) 'ok)))
+           (b (spawn rn-blocker (list me tgt))))
+      (recv-timeout 300)
+      (send b 'go)
+      (let ((m (recv-match ('rn-ran 'ok) ((:after 1500) 'late))))
+        (write-stdout (if (eq m 'ok) "\nRN-IDLE-OK\n" "\nRN-IDLE-STRANDED\n"))))))
+
+;;; ---------------------------------------------------------------------------------------------------------
+;;; Regression: forced exit while parked on timer list keeps descriptor pinned until timer scan (W=1)
+;;; ---------------------------------------------------------------------------------------------------------
+
+;; Victim that parks on its worker's timer list so forced exit tears it down while in_timers=1.
+(def- timer-kill-victim ((main pid)) !actors
+  (send main 'tk-ready)
+  (recv-timeout 60000)
+  (send main 'tk-unexpected))
+
+;; Kill n timed receivers while parked and verify each reports an error exit without descriptor UAF.
+(def- run-timer-kill-loop ((me pid) (i i64) (n i64)) !actors
+  (if (fx>= i n)
+    t
+    (let* ((v (spawn timer-kill-victim (list me)))
+           (_m (monitor v)))
+      (assert-ok "timer-kill ready" (eq (recv-match ('tk-ready 'ok) ((:after 10000) 'bad)) 'ok))
+      (sup/exit-actor v 'kill)
+      (assert-ok "timer-kill down error" (eq (await-down v) 'error))
+      (run-timer-kill-loop me (fx+ i 1) n))))
+
+;; Child-process mode for timer-list forced-exit descriptor pinning.
+(def- run-timer-kill () (!io !actors)
+  (run-timer-kill-loop (self) 0 250)
+  (print "TIMER-KILL-OK"))
+
+;;; ---------------------------------------------------------------------------------------------------------
 ;;; Regression: an actor killed before its first slice never runs its body (W=1)
 ;;; ---------------------------------------------------------------------------------------------------------
 
@@ -727,10 +890,14 @@
 ;; Run every subprocess regression mode.
 (def- test-subprocess-regressions ((pre (list str)) (exe str)) !exec
   (assert-mode "timer reuse W=1" (run-mode pre exe (list "ALIEN_ACR_WORKERS=1") "--timer-reuse") "TIMER-REUSE-OK")
+  (assert-mode "timer kill pin W=1" (run-mode pre exe (list "ALIEN_ACR_WORKERS=1") "--timer-kill") "TIMER-KILL-OK")
   (assert-mode "guard-page growth teardown"
     (run-mode pre exe (list "ALIEN_ACR_GUARD_PAGES=1" "ALIEN_ACR_POOL_CAP=0") "--grow-legacy") "GROW-LEGACY-OK")
   (assert-mode "native-main churn bounded" (run-mode pre exe nil "--main-churn") "MAIN-CHURN-OK")
   (test-singleton pre exe)
+  (test-hol pre exe)
+  (assert-mode "steal past 70 timed runq entries" (run-pipe-mode pre exe "--hol-deep") "HOL-DEEP-OK")
+  (assert-mode "runnext rescued while the peer sleeps" (run-pipe-mode pre exe "--rn-idle") "RN-IDLE-OK")
   (assert-mode "kill before first slice W=1" (run-mode pre exe (list "ALIEN_ACR_WORKERS=1") "--kill-fresh")
     "KILL-FRESH-OK")
   (assert-mode "seeded force future" (run-mode pre exe (list "ALIEN_ACR_SIM_SEED=42") "--sim-future") "SIM-FUTURE-OK")
@@ -831,9 +998,13 @@
     ((equal mode "--reattach-oom") (run-reattach-oom))
     ((equal mode "--runnext-fairness") (run-runnext-fairness))
     ((equal mode "--timer-reuse") (progn (run-timer-reuse 1500) (print "TIMER-REUSE-OK") 0))
+    ((equal mode "--timer-kill") (progn (run-timer-kill) 0))
     ((equal mode "--grow-legacy") (progn (run-grow-legacy (self) 0 4) (print "GROW-LEGACY-OK") 0))
     ((equal mode "--main-churn") (progn (run-main-churn) 0))
     ((equal mode "--singleton") (progn (run-singleton) 0))
+    ((equal mode "--hol") (progn (run-hol) 0))
+    ((equal mode "--hol-deep") (progn (run-hol-deep) 0))
+    ((equal mode "--rn-idle") (progn (run-rn-idle) 0))
     ((equal mode "--kill-fresh") (progn (run-kill-fresh) 0))
     ((equal mode "--sim-future") (progn (run-sim-future) 0))
     ((equal mode "--sim-trap") (progn (run-sim-trap) 0))
@@ -852,5 +1023,5 @@
         (test-env-modes pre exe)
         (test-subprocess-regressions pre exe)
         (test-simulator pre exe)
-        (print "PASS t31_acr_slab_sim: fanout=2000 churn=2000 detach=ok overflow=isolated grow=exit+kill green=ok modes=ok timer=ok legacy-grow=ok main-churn=bounded singleton=stolen kill-fresh=ok sim=deterministic+future+trap")
+        (print "PASS t31_acr_slab_sim: fanout=2000 churn=2000 detach=ok overflow=isolated grow=exit+kill green=ok modes=ok timer=ok legacy-grow=ok main-churn=bounded singleton=stolen hol-deep=stolen rn-idle=rescued kill-fresh=ok sim=deterministic+future+trap")
         0))))
