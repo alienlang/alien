@@ -34,7 +34,7 @@ xa_be_wasm_scratch() ->
 xa_be_wasm_data_base() ->
     2240512.
 
-%% Size of the non-moving host FFI exchange arena placed right after static data.
+%% Initial extent of the non-moving host FFI exchange arena, placed right after static data.
 xa_be_wasm_ffi_size() ->
     4194304.
 
@@ -4718,11 +4718,18 @@ xa_be_wasm_stub_body(Nm, Mc) ->
                         true -> [nil, xa_obj_wasm_i64_const(-38, nil)];
                         false -> case (Nm =:= "rt_wasm_memory_size") of
                             true -> [
-                                nil,
+                                [126],
                                 begin
                                     _Th1_1 = nil,
                                     _Th2_1 = xa_obj_wasm_memory_size(_Th1_1),
-                                    xa_obj_wasm_op(173, _Th2_1)
+                                    _Th3_1 = xa_obj_wasm_op(173, _Th2_1),
+                                    _Th4_1 = xa_obj_wasm_local_tee(0, _Th3_1),
+                                    _Th5_1 = xa_obj_wasm_i64_const(16, _Th4_1),
+                                    _Th6_1 = xa_obj_wasm_op(134, _Th5_1),
+                                    _Th7_1 = xa_obj_wasm_i64_const(4096, _Th6_1),
+                                    _Th8_1 = xa_obj_wasm_op(125, _Th7_1),
+                                    _Th9_1 = xa_obj_wasm_global_set(xa_be_wasm_g_memlim(), _Th8_1),
+                                    xa_obj_wasm_local_get(0, _Th9_1)
                                 end
                             ];
                             false -> case (Nm =:= "rt_wasm_memory_grow") of
@@ -4731,14 +4738,14 @@ xa_be_wasm_stub_body(Nm, Mc) ->
                                     begin
                                         _Th1_2 = nil,
                                         _Th2_2 = xa_obj_wasm_local_get(0, _Th1_2),
-                                        _Th3_1 = xa_obj_wasm_op(167, _Th2_2),
-                                        _Th4_1 = xa_obj_wasm_memory_grow(_Th3_1),
-                                        _Th5_1 = xa_obj_wasm_local_tee(1, _Th4_1),
-                                        _Th6_1 = xa_obj_wasm_i32_const(-1, _Th5_1),
-                                        _Th7_1 = xa_obj_wasm_op(71, _Th6_1),
-                                        _Th8_1 = xa_obj_wasm_if(64, _Th7_1),
-                                        _Th9_1 = xa_obj_wasm_memory_size(_Th8_1),
-                                        _Th10_1 = xa_obj_wasm_op(173, _Th9_1),
+                                        _Th3_2 = xa_obj_wasm_op(167, _Th2_2),
+                                        _Th4_2 = xa_obj_wasm_memory_grow(_Th3_2),
+                                        _Th5_2 = xa_obj_wasm_local_tee(1, _Th4_2),
+                                        _Th6_2 = xa_obj_wasm_i32_const(-1, _Th5_2),
+                                        _Th7_2 = xa_obj_wasm_op(71, _Th6_2),
+                                        _Th8_2 = xa_obj_wasm_if(64, _Th7_2),
+                                        _Th9_2 = xa_obj_wasm_memory_size(_Th8_2),
+                                        _Th10_1 = xa_obj_wasm_op(173, _Th9_2),
                                         _Th11_1 = xa_obj_wasm_i64_const(16, _Th10_1),
                                         _Th12_1 = xa_obj_wasm_op(134, _Th11_1),
                                         _Th13_1 = xa_obj_wasm_i64_const(4096, _Th12_1),
@@ -4753,11 +4760,11 @@ xa_be_wasm_stub_body(Nm, Mc) ->
                                     true -> Pre = begin
                                         _Th1_3 = nil,
                                         _Th2_3 = xa_obj_wasm_local_get(0, _Th1_3),
-                                        _Th3_2 = xa_obj_wasm_i64_const(2, _Th2_3),
-                                        _Th4_2 = xa_obj_wasm_op(81, _Th3_2),
-                                        _Th5_2 = xa_obj_wasm_if(64, _Th4_2),
-                                        _Th6_2 = xa_be_wasm_lasterr_append(1, 2, 3, _Th5_2),
-                                        xa_obj_wasm_end(_Th6_2)
+                                        _Th3_3 = xa_obj_wasm_i64_const(2, _Th2_3),
+                                        _Th4_3 = xa_obj_wasm_op(81, _Th3_3),
+                                        _Th5_3 = xa_obj_wasm_if(64, _Th4_3),
+                                        _Th6_3 = xa_be_wasm_lasterr_append(1, 2, 3, _Th5_3),
+                                        xa_obj_wasm_end(_Th6_3)
                                     end,
                                     case al_truthy(Wasi) of
                                         true ->
@@ -4766,14 +4773,14 @@ xa_be_wasm_stub_body(Nm, Mc) ->
                                                 begin
                                                     _Th1_4 = Pre,
                                                     _Th2_4 = xa_obj_wasm_i32_const((Scr + 16), _Th1_4),
-                                                    _Th3_3 = xa_obj_wasm_local_get(1, _Th2_4),
-                                                    _Th4_3 = xa_obj_wasm_op(167, _Th3_3),
-                                                    _Th5_3 = xa_obj_wasm_mem(54, 2, 0, _Th4_3),
-                                                    _Th6_3 = xa_obj_wasm_i32_const((Scr + 20), _Th5_3),
-                                                    _Th7_2 = xa_obj_wasm_local_get(2, _Th6_3),
-                                                    _Th8_2 = xa_obj_wasm_op(167, _Th7_2),
-                                                    _Th9_2 = xa_obj_wasm_mem(54, 2, 0, _Th8_2),
-                                                    _Th10_2 = xa_obj_wasm_local_get(0, _Th9_2),
+                                                    _Th3_4 = xa_obj_wasm_local_get(1, _Th2_4),
+                                                    _Th4_4 = xa_obj_wasm_op(167, _Th3_4),
+                                                    _Th5_4 = xa_obj_wasm_mem(54, 2, 0, _Th4_4),
+                                                    _Th6_4 = xa_obj_wasm_i32_const((Scr + 20), _Th5_4),
+                                                    _Th7_3 = xa_obj_wasm_local_get(2, _Th6_4),
+                                                    _Th8_3 = xa_obj_wasm_op(167, _Th7_3),
+                                                    _Th9_3 = xa_obj_wasm_mem(54, 2, 0, _Th8_3),
+                                                    _Th10_2 = xa_obj_wasm_local_get(0, _Th9_3),
                                                     _Th11_2 = xa_obj_wasm_op(167, _Th10_2),
                                                     _Th12_2 = xa_obj_wasm_i32_const((Scr + 16), _Th11_2),
                                                     _Th13_2 = xa_obj_wasm_i32_const(1, _Th12_2),
@@ -4797,14 +4804,14 @@ xa_be_wasm_stub_body(Nm, Mc) ->
                                                 begin
                                                     _Th1_5 = Pre,
                                                     _Th2_5 = xa_obj_wasm_local_get(0, _Th1_5),
-                                                    _Th3_4 = xa_obj_wasm_i64_const(1, _Th2_5),
-                                                    _Th4_4 = xa_obj_wasm_op(81, _Th3_4),
-                                                    _Th5_4 = xa_obj_wasm_local_get(0, _Th4_4),
-                                                    _Th6_4 = xa_obj_wasm_i64_const(2, _Th5_4),
-                                                    _Th7_3 = xa_obj_wasm_op(81, _Th6_4),
-                                                    _Th8_3 = xa_obj_wasm_op(114, _Th7_3),
-                                                    _Th9_3 = xa_obj_wasm_op(69, _Th8_3),
-                                                    _Th10_3 = xa_obj_wasm_if(64, _Th9_3),
+                                                    _Th3_5 = xa_obj_wasm_i64_const(1, _Th2_5),
+                                                    _Th4_5 = xa_obj_wasm_op(81, _Th3_5),
+                                                    _Th5_5 = xa_obj_wasm_local_get(0, _Th4_5),
+                                                    _Th6_5 = xa_obj_wasm_i64_const(2, _Th5_5),
+                                                    _Th7_4 = xa_obj_wasm_op(81, _Th6_5),
+                                                    _Th8_4 = xa_obj_wasm_op(114, _Th7_4),
+                                                    _Th9_4 = xa_obj_wasm_op(69, _Th8_4),
+                                                    _Th10_3 = xa_obj_wasm_if(64, _Th9_4),
                                                     _Th11_3 = xa_obj_wasm_i64_const(-9, _Th10_3),
                                                     _Th12_3 = xa_obj_wasm_return(_Th11_3),
                                                     _Th13_3 = xa_obj_wasm_end(_Th12_3),
@@ -4849,14 +4856,14 @@ xa_be_wasm_stub_body(Nm, Mc) ->
                                                     begin
                                                         _Th1_6 = nil,
                                                         _Th2_6 = xa_obj_wasm_i32_const((Scr + 16), _Th1_6),
-                                                        _Th3_5 = xa_obj_wasm_local_get(1, _Th2_6),
-                                                        _Th4_5 = xa_obj_wasm_op(167, _Th3_5),
-                                                        _Th5_5 = xa_obj_wasm_mem(54, 2, 0, _Th4_5),
-                                                        _Th6_5 = xa_obj_wasm_i32_const((Scr + 20), _Th5_5),
-                                                        _Th7_4 = xa_obj_wasm_local_get(2, _Th6_5),
-                                                        _Th8_4 = xa_obj_wasm_op(167, _Th7_4),
-                                                        _Th9_4 = xa_obj_wasm_mem(54, 2, 0, _Th8_4),
-                                                        _Th10_4 = xa_obj_wasm_local_get(0, _Th9_4),
+                                                        _Th3_6 = xa_obj_wasm_local_get(1, _Th2_6),
+                                                        _Th4_6 = xa_obj_wasm_op(167, _Th3_6),
+                                                        _Th5_6 = xa_obj_wasm_mem(54, 2, 0, _Th4_6),
+                                                        _Th6_6 = xa_obj_wasm_i32_const((Scr + 20), _Th5_6),
+                                                        _Th7_5 = xa_obj_wasm_local_get(2, _Th6_6),
+                                                        _Th8_5 = xa_obj_wasm_op(167, _Th7_5),
+                                                        _Th9_5 = xa_obj_wasm_mem(54, 2, 0, _Th8_5),
+                                                        _Th10_4 = xa_obj_wasm_local_get(0, _Th9_5),
                                                         _Th11_4 = xa_obj_wasm_op(167, _Th10_4),
                                                         _Th12_4 = xa_obj_wasm_i32_const((Scr + 16), _Th11_4),
                                                         _Th13_4 = xa_obj_wasm_i32_const(1, _Th12_4),
@@ -4884,9 +4891,9 @@ xa_be_wasm_stub_body(Nm, Mc) ->
                                                         begin
                                                             _Th1_7 = nil,
                                                             _Th2_7 = xa_obj_wasm_local_get(0, _Th1_7),
-                                                            _Th3_6 = xa_obj_wasm_op(167, _Th2_7),
-                                                            _Th4_6 = xa_obj_wasm_call(xa_be_wasm_fidx("wasi_proc_exit", Mc), _Th3_6),
-                                                            xa_obj_wasm_unreachable(_Th4_6)
+                                                            _Th3_7 = xa_obj_wasm_op(167, _Th2_7),
+                                                            _Th4_7 = xa_obj_wasm_call(xa_be_wasm_fidx("wasi_proc_exit", Mc), _Th3_7),
+                                                            xa_obj_wasm_unreachable(_Th4_7)
                                                         end
                                                     ];
                                                 false ->
@@ -4895,9 +4902,9 @@ xa_be_wasm_stub_body(Nm, Mc) ->
                                                         begin
                                                             _Th1_8 = nil,
                                                             _Th2_8 = xa_obj_wasm_i32_const((Scr + 8), _Th1_8),
-                                                            _Th3_7 = xa_obj_wasm_local_get(0, _Th2_8),
-                                                            _Th4_7 = xa_obj_wasm_mem(55, 3, 0, _Th3_7),
-                                                            xa_obj_wasm_throw(xa_be_wasm_exit_tag(), _Th4_7)
+                                                            _Th3_8 = xa_obj_wasm_local_get(0, _Th2_8),
+                                                            _Th4_8 = xa_obj_wasm_mem(55, 3, 0, _Th3_8),
+                                                            xa_obj_wasm_throw(xa_be_wasm_exit_tag(), _Th4_8)
                                                         end
                                                     ]
                                             end;
@@ -4909,14 +4916,14 @@ xa_be_wasm_stub_body(Nm, Mc) ->
                                                             begin
                                                                 _Th1_9 = nil,
                                                                 _Th2_9 = xa_obj_wasm_local_get(0, _Th1_9),
-                                                                _Th3_8 = xa_obj_wasm_i64_const(3, _Th2_9),
-                                                                _Th4_8 = xa_obj_wasm_op(86, _Th3_8),
-                                                                _Th5_6 = xa_obj_wasm_if(127, _Th4_8),
-                                                                _Th6_6 = xa_obj_wasm_i32_const(1, _Th5_6),
-                                                                _Th7_5 = xa_obj_wasm_else(_Th6_6),
-                                                                _Th8_5 = xa_obj_wasm_local_get(0, _Th7_5),
-                                                                _Th9_5 = xa_obj_wasm_op(167, _Th8_5),
-                                                                _Th10_5 = xa_obj_wasm_end(_Th9_5),
+                                                                _Th3_9 = xa_obj_wasm_i64_const(3, _Th2_9),
+                                                                _Th4_9 = xa_obj_wasm_op(86, _Th3_9),
+                                                                _Th5_7 = xa_obj_wasm_if(127, _Th4_9),
+                                                                _Th6_7 = xa_obj_wasm_i32_const(1, _Th5_7),
+                                                                _Th7_6 = xa_obj_wasm_else(_Th6_7),
+                                                                _Th8_6 = xa_obj_wasm_local_get(0, _Th7_6),
+                                                                _Th9_6 = xa_obj_wasm_op(167, _Th8_6),
+                                                                _Th10_5 = xa_obj_wasm_end(_Th9_6),
                                                                 _Th11_5 = xa_obj_wasm_i64_const(1, _Th10_5),
                                                                 _Th12_5 = xa_obj_wasm_i32_const((Scr + 48), _Th11_5),
                                                                 _Th13_5 = xa_obj_wasm_call(xa_be_wasm_fidx("wasi_clock_time_get", Mc), _Th12_5),
@@ -4934,13 +4941,13 @@ xa_be_wasm_stub_body(Nm, Mc) ->
                                                             begin
                                                                 _Th1_10 = nil,
                                                                 _Th2_10 = xa_obj_wasm_i32_const((Scr + 48), _Th1_10),
-                                                                _Th3_9 = xa_obj_wasm_i32_const((Scr + 48), _Th2_10),
-                                                                _Th4_9 = xa_obj_wasm_mem(41, 3, 0, _Th3_9),
-                                                                _Th5_7 = xa_obj_wasm_i64_const(1000, _Th4_9),
-                                                                _Th6_7 = xa_obj_wasm_op(124, _Th5_7),
-                                                                _Th7_6 = xa_obj_wasm_mem(55, 3, 0, _Th6_7),
-                                                                _Th8_6 = xa_obj_wasm_i32_const((Scr + 48), _Th7_6),
-                                                                xa_obj_wasm_mem(41, 3, 0, _Th8_6)
+                                                                _Th3_10 = xa_obj_wasm_i32_const((Scr + 48), _Th2_10),
+                                                                _Th4_10 = xa_obj_wasm_mem(41, 3, 0, _Th3_10),
+                                                                _Th5_8 = xa_obj_wasm_i64_const(1000, _Th4_10),
+                                                                _Th6_8 = xa_obj_wasm_op(124, _Th5_8),
+                                                                _Th7_7 = xa_obj_wasm_mem(55, 3, 0, _Th6_8),
+                                                                _Th8_7 = xa_obj_wasm_i32_const((Scr + 48), _Th7_7),
+                                                                xa_obj_wasm_mem(41, 3, 0, _Th8_7)
                                                             end
                                                         ]
                                                 end;
@@ -5056,9 +5063,96 @@ xa_be_wasm_thunk_ret(Rvt, Acc) ->
         false -> xa_be_wasm_conv(Rvt, 126, Acc)
     end.
 
-%% FFI exchange arena allocator (first-fit free list, 16-byte granular) backing alien_wasm_alloc/free.
+%% The exchange starts at 4 MiB and grows from the linear-memory tail shared with mmap. The 256 MiB
+%% instance limit includes runtime/heap, static data, and headers. Hosts must refresh views after growth.
+%% Allocate contiguous, non-moving FFI blocks and return 0 if no range can satisfy a request.
 xa_be_wasm_rt_ffi_routines() ->
     [
+        [
+            routine,
+            "rt_wasm_ffi_take",
+            [[h, i64], [sz, i64], [avail, i64], [link, i64], [next, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'if',
+                ['u>', avail, sz],
+                [
+                    'let',
+                    [['rem', i64, ['+', h, sz]]],
+                    [store, i64, ['i64->ptr', 'rem'], 0, next],
+                    [store, i64, ['i64->ptr', 'rem'], 8, ['-', avail, sz]],
+                    [store, i64, ['i64->ptr', link], 0, 'rem']
+                ],
+                [store, i64, ['i64->ptr', link], 0, next]
+            ],
+            [store, i64, ['i64->ptr', h], 8, ['or', sz, 1]],
+            [ret, ['+', h, 16]]
+        ],
+        [
+            routine,
+            "rt_wasm_ffi_grow",
+            [[sz, i64], [last, i64], ['last-link', i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'let*',
+                [
+                    [head, i64, ['sym-addr', "rt_wasm_ffi_free_head"]],
+                    ['extent-cell', i64, ['sym-addr', "rt_wasm_ffi_extent"]],
+                    [extent, i64, [load, i64, ['i64->ptr', 'extent-cell'], 0]],
+                    ['end', i64, [load, i64, ['i64->ptr', extent], 8]],
+                    [mm, i64, ['sym-addr', "rt_wasm_mm_brk"]],
+                    [brk, i64, [load, i64, ['i64->ptr', mm], 0]],
+                    [h, i64, ['+', brk, 16]],
+                    [link, i64, last]
+                ],
+                [
+                    'if',
+                    ['==', brk, 'end'],
+                    [
+                        progn,
+                        ['set!', h, brk],
+                        [
+                            'if',
+                            ['!=', last, head],
+                            [
+                                'if',
+                                ['==', ['+', last, [load, i64, ['i64->ptr', last], 8]], brk],
+                                [progn, ['set!', h, last], ['set!', link, 'last-link']]
+                            ]
+                        ]
+                    ]
+                ],
+                [
+                    'let*',
+                    [
+                        [need, i64, ['and', ['+', h, sz, 65535], -65536]],
+                        [top, i64, [shl, [call, "rt_wasm_memory_size"], 16]]
+                    ],
+                    [
+                        'if',
+                        ['u>', need, top],
+                        ['if', ['<', [call, "rt_wasm_memory_grow", [shr, ['-', need, top], 16]], 0], [ret, 0]]
+                    ],
+                    [
+                        'if',
+                        ['!=', brk, 'end'],
+                        [
+                            progn,
+                            [store, i64, ['i64->ptr', brk], 0, extent],
+                            [store, i64, ['i64->ptr', 'extent-cell'], 0, brk],
+                            ['set!', extent, brk]
+                        ]
+                    ],
+                    [store, i64, ['i64->ptr', extent], 8, need],
+                    [store, i64, ['i64->ptr', mm], 0, need],
+                    [ret, [call, "rt_wasm_ffi_take", h, sz, ['-', need, h], link, 0]]
+                ]
+            ]
+        ],
         [
             routine,
             "rt_wasm_ffi_alloc",
@@ -5072,6 +5166,7 @@ xa_be_wasm_rt_ffi_routines() ->
                 [
                     [sz, i64, ['+', ['and', ['+', n, 15], -16], 16]],
                     [prev, i64, ['sym-addr', "rt_wasm_ffi_free_head"]],
+                    ['prev-link', i64, prev],
                     [cur, i64, [load, i64, ['i64->ptr', prev], 0]]
                 ],
                 [
@@ -5080,42 +5175,13 @@ xa_be_wasm_rt_ffi_routines() ->
                     [
                         'let',
                         [[csz, i64, [load, i64, ['i64->ptr', cur], 8]], [nxt, i64, [load, i64, ['i64->ptr', cur], 0]]],
-                        [
-                            'if',
-                            ['u>=', csz, sz],
-                            [
-                                progn,
-                                [
-                                    'if',
-                                    ['u>=', ['-', csz, sz], 16],
-                                    [
-                                        'let',
-                                        [['rem', i64, ['+', cur, sz]]],
-                                        [store, i64, ['i64->ptr', 'rem'], 0, nxt],
-                                        [store, i64, ['i64->ptr', 'rem'], 8, ['-', csz, sz]],
-                                        [store, i64, ['i64->ptr', prev], 0, 'rem']
-                                    ],
-                                    [store, i64, ['i64->ptr', prev], 0, nxt]
-                                ],
-                                [store, i64, ['i64->ptr', cur], 8, ['or', sz, 1]],
-                                [ret, ['+', cur, 16]]
-                            ]
-                        ],
+                        ['if', ['u>=', csz, sz], [ret, [call, "rt_wasm_ffi_take", cur, sz, csz, prev, nxt]]],
+                        ['set!', 'prev-link', prev],
                         ['set!', prev, cur],
                         ['set!', cur, nxt]
                     ]
                 ],
-                [
-                    'let*',
-                    [
-                        [brk, i64, [load, i64, ['i64->ptr', ['sym-addr', "rt_wasm_ffi_brk"]], 0]],
-                        [lim, i64, [load, i64, ['i64->ptr', ['sym-addr', "rt_wasm_ffi_end"]], 0]]
-                    ],
-                    ['if', ['u>', ['+', brk, sz], lim], [ret, 0]],
-                    [store, i64, ['i64->ptr', ['sym-addr', "rt_wasm_ffi_brk"]], 0, ['+', brk, sz]],
-                    [store, i64, ['i64->ptr', brk], 8, ['or', sz, 1]],
-                    [ret, ['+', brk, 16]]
-                ]
+                [ret, [call, "rt_wasm_ffi_grow", sz, prev, 'prev-link']]
             ]
         ],
         [
@@ -5126,28 +5192,71 @@ xa_be_wasm_rt_ffi_routines() ->
             nil,
             [attrs, noguard],
             [
-                'let*',
-                [
-                    [base, i64, ['sym-addr', "rt_wasm_ffi_base"]],
-                    [brk, i64, [load, i64, ['i64->ptr', ['sym-addr', "rt_wasm_ffi_brk"]], 0]]
-                ],
-                ['if', ['or', ['u<', p, ['+', base, 16]], ['u>=', p, brk], ['!=', ['and', p, 15], 0]], [ret]],
+                'let',
+                [[base, i64, ['sym-addr', "rt_wasm_ffi_base"]]],
+                ['if', ['or', ['u<', p, ['+', base, 32]], ['!=', ['and', p, 15], 0]], [ret]],
                 ['if', ['<=', n, 0], ['set!', n, 16]],
                 [
                     'let*',
                     [
                         [h, i64, ['-', p, 16]],
                         [sz, i64, ['+', ['and', ['+', n, 15], -16], 16]],
-                        [head, i64, ['sym-addr', "rt_wasm_ffi_free_head"]]
+                        ['end', i64, ['+', h, sz]],
+                        [extent, i64, [load, i64, ['i64->ptr', ['sym-addr', "rt_wasm_ffi_extent"]], 0]],
+                        [head, i64, ['sym-addr', "rt_wasm_ffi_free_head"]],
+                        [prev, i64, head],
+                        [cur, i64, [load, i64, ['i64->ptr', head], 0]],
+                        ['left-sz', i64, 0]
+                    ],
+                    [
+                        while,
+                        ['and', ['!=', extent, 0], ['u<', h, ['+', extent, 16]]],
+                        ['set!', extent, [load, i64, ['i64->ptr', extent], 0]]
+                    ],
+                    ['if', ['==', extent, 0], [ret]],
+                    ['if', ['u>', 'end', [load, i64, ['i64->ptr', extent], 8]], [ret]],
+                    ['if', ['!=', [load, i64, ['i64->ptr', h], 8], ['or', sz, 1]], [ret]],
+                    [
+                        while,
+                        ['and', ['!=', cur, 0], ['u<', cur, h]],
+                        ['set!', prev, cur],
+                        ['set!', cur, [load, i64, ['i64->ptr', cur], 0]]
+                    ],
+                    ['if', ['and', ['!=', cur, 0], ['u>', 'end', cur]], [ret]],
+                    [
+                        'if',
+                        ['!=', prev, head],
+                        [
+                            progn,
+                            ['set!', 'left-sz', [load, i64, ['i64->ptr', prev], 8]],
+                            ['if', ['u>', ['+', prev, 'left-sz'], h], [ret]]
+                        ]
                     ],
                     [
                         'if',
-                        ['or', ['u>', ['+', h, sz], brk], ['!=', [load, i64, ['i64->ptr', h], 8], ['or', sz, 1]]],
-                        [ret]
+                        ['==', 'end', cur],
+                        [
+                            progn,
+                            ['set!', sz, ['+', sz, [load, i64, ['i64->ptr', cur], 8]]],
+                            ['set!', cur, [load, i64, ['i64->ptr', cur], 0]]
+                        ]
                     ],
-                    [store, i64, ['i64->ptr', h], 0, [load, i64, ['i64->ptr', head], 0]],
-                    [store, i64, ['i64->ptr', h], 8, sz],
-                    [store, i64, ['i64->ptr', head], 0, h],
+                    [
+                        'if',
+                        ['and', ['!=', prev, head], ['==', ['+', prev, 'left-sz'], h]],
+                        [
+                            progn,
+                            [store, i64, ['i64->ptr', h], 8, 0],
+                            [store, i64, ['i64->ptr', prev], 8, ['+', 'left-sz', sz]],
+                            [store, i64, ['i64->ptr', prev], 0, cur]
+                        ],
+                        [
+                            progn,
+                            [store, i64, ['i64->ptr', h], 8, sz],
+                            [store, i64, ['i64->ptr', h], 0, cur],
+                            [store, i64, ['i64->ptr', prev], 0, h]
+                        ]
+                    ],
                     [ret]
                 ]
             ]
@@ -5464,27 +5573,33 @@ xa_be_wasm_gen_rt_init(Mc) ->
         _Th21 = xa_be_wasm_addr32("rt_wasm_mm_brk", 0, _Th20),
         _Th22 = xa_be_wasm_addr64("rt_wasm_mmap_base", 0, _Th21),
         _Th23 = xa_obj_wasm_mem(55, 3, 0, _Th22),
-        _Th24 = xa_be_wasm_addr32("rt_wasm_ffi_brk", 0, _Th23),
+        _Th24 = xa_be_wasm_addr32("rt_wasm_ffi_extent", 0, _Th23),
         _Th25 = xa_be_wasm_addr64("rt_wasm_ffi_base", 0, _Th24),
         _Th26 = xa_obj_wasm_mem(55, 3, 0, _Th25),
-        _Th27 = xa_be_wasm_addr32("rt_wasm_ffi_end", 0, _Th26),
+        _Th27 = xa_be_wasm_addr32("rt_wasm_ffi_base", 0, _Th26),
         _Th28 = xa_be_wasm_addr64("rt_wasm_ffi_limit", 0, _Th27),
-        _Th29 = xa_obj_wasm_mem(55, 3, 0, _Th28),
-        _Th30 = xa_obj_wasm_i64_const(xa_be_wasm_shadow_hi(), _Th29),
-        _Th31 = xa_obj_wasm_global_set(xa_be_wasm_g_ssp(), _Th30),
-        _Th32 = xa_obj_wasm_i64_const(0, _Th31),
-        _Th33 = xa_obj_wasm_global_set(xa_be_wasm_g_fp(), _Th32),
-        _Th34 = xa_obj_wasm_i64_const(0, _Th33),
-        _Th35 = xa_obj_wasm_i64_const(0, _Th34),
-        _Th36 = xa_obj_wasm_call(xa_be_wasm_fidx("rt_init_main_tc", Mc), _Th35),
-        _Th37 = xa_obj_wasm_call(xa_be_wasm_fidx("xa_init_program", Mc), _Th36),
-        _Th38 = xa_obj_wasm_i32_const(2, _Th37),
-        _Th39 = xa_obj_wasm_global_set(xa_be_wasm_g_inited(), _Th38),
-        _Th40 = xa_obj_wasm_catch_all(_Th39),
-        _Th41 = xa_obj_wasm_i32_const(-1, _Th40),
-        _Th42 = xa_obj_wasm_global_set(xa_be_wasm_g_inited(), _Th41),
-        _Th43 = xa_obj_wasm_rethrow(0, _Th42),
-        xa_obj_wasm_end(_Th43)
+        _Th29 = xa_obj_wasm_mem(55, 3, 8, _Th28),
+        _Th30 = xa_be_wasm_addr32("rt_wasm_ffi_free_head", 0, _Th29),
+        _Th31 = xa_be_wasm_addr64("rt_wasm_ffi_base", 16, _Th30),
+        _Th32 = xa_obj_wasm_mem(55, 3, 0, _Th31),
+        _Th33 = xa_be_wasm_addr32("rt_wasm_ffi_base", 16, _Th32),
+        _Th34 = xa_obj_wasm_i64_const((xa_be_wasm_ffi_size() - 16), _Th33),
+        _Th35 = xa_obj_wasm_mem(55, 3, 8, _Th34),
+        _Th36 = xa_obj_wasm_i64_const(xa_be_wasm_shadow_hi(), _Th35),
+        _Th37 = xa_obj_wasm_global_set(xa_be_wasm_g_ssp(), _Th36),
+        _Th38 = xa_obj_wasm_i64_const(0, _Th37),
+        _Th39 = xa_obj_wasm_global_set(xa_be_wasm_g_fp(), _Th38),
+        _Th40 = xa_obj_wasm_i64_const(0, _Th39),
+        _Th41 = xa_obj_wasm_i64_const(0, _Th40),
+        _Th42 = xa_obj_wasm_call(xa_be_wasm_fidx("rt_init_main_tc", Mc), _Th41),
+        _Th43 = xa_obj_wasm_call(xa_be_wasm_fidx("xa_init_program", Mc), _Th42),
+        _Th44 = xa_obj_wasm_i32_const(2, _Th43),
+        _Th45 = xa_obj_wasm_global_set(xa_be_wasm_g_inited(), _Th44),
+        _Th46 = xa_obj_wasm_catch_all(_Th45),
+        _Th47 = xa_obj_wasm_i32_const(-1, _Th46),
+        _Th48 = xa_obj_wasm_global_set(xa_be_wasm_g_inited(), _Th47),
+        _Th49 = xa_obj_wasm_rethrow(0, _Th48),
+        xa_obj_wasm_end(_Th49)
     end,
     ["__wasm_rt_init", nil, nil, nil, A].
 
@@ -6013,11 +6128,9 @@ xa_be_wasm_own_data() ->
         [46, 0],
         [0, "rt_wasm_mm_brk"],
         [46, 0],
+        [0, "rt_wasm_ffi_extent"],
+        [46, 0],
         [0, "rt_wasm_ffi_free_head"],
-        [46, 0],
-        [0, "rt_wasm_ffi_brk"],
-        [46, 0],
-        [0, "rt_wasm_ffi_end"],
         [46, 0],
         [0, "rt_wasm_tail_argv"],
         [49, 8192],

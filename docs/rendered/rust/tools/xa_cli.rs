@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 538 fns, 0 structs | 203 effectful]
+// [Alien pure view (rust) | 540 fns, 0 structs | 204 effectful]
 // effects: sys-exec=62, io=3
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -1708,6 +1708,7 @@ pub fn xac_print_help() -> i64 {
     print("                            Android: <arch>-linux-android<N>-clang (NDK); Windows: lld-link or link.exe");
     print("                            with kernel32.lib ws2_32.lib bcrypt.lib; wasm32 has no link step (.wasm is final)");
     print("  --link-staticlib <path>   Emit temp .o (--lib) and archive static library (.a/.lib) via host ar");
+    print("                            Apple: llvm-ar rcsD --format=darwin ($LLVM_AR or PATH; host ar only on macOS)");
     print("  --link-lib <name>         Repeatable library name (-l<name>) for --link-exe/--link-shared");
     print("  --link-dir <dir>          Repeatable library search dir (-L<dir>) for --link-exe/--link-shared");
     print("  --check-contracts         Enable runtime requires/ensures contract checks");
@@ -4647,6 +4648,33 @@ pub fn xac_find_win_linker() -> Val {
     }
 }
 
+/// Return t when an archiver path names llvm-ar (so Apple archives get `--format=darwin` and a symbol table).
+pub fn xac_llvm_ar_path_p(p: String) -> bool {
+    (string_find(p, "llvm-ar", 0) >= 0)
+}
+
+/// Locate an archiver that writes a Darwin-format symbol table for Apple --link-staticlib: $LLVM_AR (absolute llvm-ar),
+/// llvm-ar in vetted dirs, else the host BSD ar only on a macOS host; nil when none qualifies (GNU ar cannot index Mach-O).
+// !caps: (!fs-ro !exec !try)
+pub fn xac_find_apple_ar() -> Val {
+    let ev = xac_getenv("LLVM_AR");
+    let p1 = if (stringp(ev) &&
+            al_truthy(xac_abs_path_p(ev)) &&
+            al_truthy(xac_llvm_ar_path_p(ev)) &&
+            al_truthy(xac_regular_file_p(ev)) &&
+            al_truthy(xac_executable_p(ev))) {
+        ev
+    } else {
+        None
+    };
+    let p2 = (if p1.is_none() { xac_find_host_bin("llvm-ar") } else { p1 });
+    if (p2.is_none() && al_truthy(xac_host_darwin_p())) {
+        xac_find_host_bin("ar")
+    } else {
+        p2
+    }
+}
+
 /// Return the active link mode label (link-staticlib, link-shared, link-exe) or nil.
 pub fn xac_link_mode(opts: XacOpts) -> Val {
     if (!opts.get("link-staticlib").is_none()) {
@@ -4683,6 +4711,16 @@ pub fn xac_preflight_link_tool(opts: XacOpts) -> XacResult<Val> {
     let dest = al_or(opts.get("link-exe"), || al_or(opts.get("link-shared"), || opts.get("link-staticlib")));
     if mode.is_none() {
         cons(true, None)
+    } else if ((mode == "link-staticlib") && al_truthy(xac_apple_target_p(opts))) {
+        let ar = xac_find_apple_ar();
+        if ar.is_none() {
+            cons(
+                None,
+                concat("--link-staticlib for ", tgt, " requires llvm-ar (Darwin-format archive symbol table; GNU ar cannot index Mach-O):", " set LLVM_AR=/abs/path/llvm-ar or install llvm-ar on PATH; exact command: ", xac_argv_to_cmdline(xac_build_host_link_argv(opts, "llvm-ar", "<staged>/out.o", dest)))
+            )
+        } else {
+            cons(true, ar)
+        }
     } else if (mode == "link-staticlib") {
         let ar = xac_find_host_bin("ar");
         if ar.is_none() {
@@ -4756,7 +4794,11 @@ pub fn xac_build_host_link_argv(opts: XacOpts, tool: String, obj_path: String, o
     let lib_args = xac_prefix_link_args_loop(al_map_get_or(opts, "link-libs-rev", None), "-l", None);
     let apple = xac_apple_target_p(opts);
     let android = xac_android_target_p(opts);
-    if (!opts.get("link-staticlib").is_none()) {
+    if ((!opts.get("link-staticlib").is_none()) &&
+        al_truthy(apple) &&
+        al_truthy(xac_llvm_ar_path_p(tool))) {
+        vec![tool, "rcsD", "--format=darwin", out_path, obj_path]
+    } else if (!opts.get("link-staticlib").is_none()) {
         vec![tool, "rcs", out_path, obj_path]
     } else if al_truthy(xac_windows_target_p(opts)) {
         xac_build_win_link_argv(opts, tool, obj_path, out_path)

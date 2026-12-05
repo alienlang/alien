@@ -843,15 +843,15 @@ xa_tgt_cap_deny_win64() ->
 xa_tgt_cap_deny_android() ->
     (xa_air_cap_bit("exec") bor (xa_air_cap_bit("actors") bor xa_air_cap_bit("jit"))).
 
-%% Return the browser wasm32-unknown-unknown denied capability bitmask (!fs-ro | !fs-rw | !net | !exec | !actors | !jit).
+%% Reject capabilities without a runtime implementation on browser wasm32.
 % -spec xa_tgt_cap_deny_wasm_unknown() -> integer().
 xa_tgt_cap_deny_wasm_unknown() ->
-    (xa_air_cap_bit("fs-ro") bor (xa_air_cap_bit("fs-rw") bor (xa_air_cap_bit("net") bor (xa_air_cap_bit("exec") bor (xa_air_cap_bit("actors") bor xa_air_cap_bit("jit")))))).
+    (xa_air_cap_bit("try") bor (xa_air_cap_bit("fs-ro") bor (xa_air_cap_bit("fs-rw") bor (xa_air_cap_bit("net") bor (xa_air_cap_bit("exec") bor (xa_air_cap_bit("actors") bor xa_air_cap_bit("jit"))))))).
 
-%% Return the wasm32-wasi denied capability bitmask (!net | !exec | !actors | !jit).
+%% WASI implements stdio and clocks but not filesystem access or xa-try, so use the same deny mask.
 % -spec xa_tgt_cap_deny_wasm_wasi() -> integer().
 xa_tgt_cap_deny_wasm_wasi() ->
-    (xa_air_cap_bit("net") bor (xa_air_cap_bit("exec") bor (xa_air_cap_bit("actors") bor xa_air_cap_bit("jit")))).
+    xa_tgt_cap_deny_wasm_unknown().
 
 %% Lookup canonical target descriptor (name isa os obj-fmt sym-pfx macho-plat caps-deny impl-chain) or nil.
 xa_tgt_lookup(RawName) ->
