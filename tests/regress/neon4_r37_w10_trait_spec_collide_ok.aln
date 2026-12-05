@@ -1,0 +1,30 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Neon-4 R37/R39 (Wave-T10 audit + #251): distinct multi-parameter trait specializations (`(A_B, C)` vs `(A, B_C)`)
+;; stay cleanly separated under #251's injective z-encoding (`combine__xat_az5fb_c` vs `combine__xat_a_bz5fc`)
+;; instead of colliding, and `xa-tr-enqueue` retains owner-key collision rejection as defense in depth.
+(trait (T1 x) (m1 ((v x)) -> i64))
+
+(trait (T2 y) (m2 ((v y)) -> i64))
+
+(struct A_B (v i64))
+
+(struct C (v i64))
+
+(struct A (v i64))
+
+(struct B_C (v i64))
+
+(impl (T1 A_B) (def m1 ((v A_B)) -> i64 (+ 1000 (A_B-v v))))
+
+(impl (T1 A) (def m1 ((v A)) -> i64 (+ 2000 (A-v v))))
+
+(impl (T2 C) (def m2 ((v C)) -> i64 (+ 100 (C-v v))))
+
+(impl (T2 B_C) (def m2 ((v B_C)) -> i64 (+ 200 (B_C-v v))))
+
+;; Constrained generic over two traits whose `(A_B, C)` and `(A, B_C)` specializations must stay distinct.
+(def (combine (x T1) (y T2)) ((a x) (b y)) -> i64 (+ (m1 a) (m2 b)))
+
+(def main () -> (list i64)
+  (list (combine (make-A_B 1) (make-C 2))
+        (combine (make-A 3) (make-B_C 4))))

@@ -4710,6 +4710,7 @@ pub fn xae_parse_tparams_loop(ps: Val, nstr: Val, seen: Val, acc: Val) -> Val {
                 };
                 if ((base.len() == 0) ||
                     (base == "pure") ||
+                    (base == "unique") ||
                     al_truthy(xae_cap_name_valid_p(base)) ||
                     al_truthy(xae_type_fbip_base_p(base))) {
                     xae_raise(concat("Type error: invalid effect parameter ", raw, " in ", nstr))
@@ -4798,6 +4799,7 @@ pub fn xae_parse_fn_tparams_loop(ps: Val, nstr: Val, seen: Val, tpacc: Val, epac
                 };
                 if ((base.len() == 0) ||
                     (base == "pure") ||
+                    (base == "unique") ||
                     al_truthy(xae_cap_name_valid_p(base)) ||
                     al_truthy(xae_type_fbip_base_p(base))) {
                     xae_raise(concat("Type error: invalid effect parameter ", raw, " in ", nstr))

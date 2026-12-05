@@ -17,8 +17,8 @@
   (if (fx>= i n) (string-join (reverse acc) " ") (r15q-refs (fx+ i 1) n (cons (cat "r15q-f" (str i)) acc))))
 
 ;; Entry source: `r15q-entry` JIT-compiles on the main thread while the three actors compile; `r15q-entry-seq` waits for
-;; the actors first (the 64 KiB-heap run uses it: concurrent main-thread and actor JIT compiles on a 64 KiB main heap
-;; already crash on e3bc4404, independent of this change).
+;; the actors first. Both also run on a 64 KiB heap (the concurrent one used to corrupt the actors' quoted forms there
+;; until the unit's constants were frozen before the first spawn).
 (def r15q-entry-src (name seq-p)
   (cat "(def " name " () (!actors !jit)"
        "  (let* ((me (self))"
@@ -56,7 +56,7 @@
   (let ((r (sys-exec argv "")))
     (list (car r) (cadr r))))
 
-;; Runs the concurrent demand JIT (default heap), the sequential-main demand JIT (default and 64 KiB heap) and
+;; Runs the concurrent demand JIT (default and 64 KiB heap), the sequential-main demand JIT (default and 64 KiB heap) and
 ;; alien-eval, comparing every JIT run with alien-eval.
 (def main () (!io !fs !exec)
   (let* ((p (cat "/tmp/alien_r15q_" (str (sys-time-ns)) ".aln"))
@@ -64,6 +64,8 @@
          (rd (r15q-exec (list "./build/alien-compiler" "--jit-aln" p "--call" "r15q-entry")))
          (rs (r15q-exec (list "./build/alien-compiler" "--jit-aln" p "--call" "r15q-entry-seq")))
          (rg (r15q-exec (list "./build/alien-compiler" "--gc-size" "65536" "--jit-aln" p "--call" "r15q-entry-seq")))
+         (rgc (r15q-exec (list "/usr/bin/timeout" "120" "./build/alien-compiler" "--gc-size" "65536" "--jit-aln" p "--call"
+                               "r15q-entry")))
          (re (r15q-exec (list "./build/alien-eval" "--eval-file" p "--call" "r15q-entry")))
          (_u (sys-unlink p)))
-    (list (equal rd re) (equal rs re) (equal rg re) (car re) (cadr rd))))
+    (list (equal rd re) (equal rs re) (and (equal rg re) (equal rgc re)) (car re) (cadr rd))))

@@ -9635,9 +9635,15 @@ def xa_air_rt_w2s_pool_routines():
             sym("->"),
             None,
             [
-                sym("if"),
-                [sym("!="), [sym("call"), "rt_w2s_freeze_chain_roots"], 0],
-                [sym("progn"), [sym("tc-store"), sym("is-major"), 1], [sym("call-void"), "rt_gc_entry"]]
+                sym("let"),
+                [[sym("sb"), sym("i64"), [sym("tc-load"), sym("sandbox")]]],
+                [sym("if"), [sym("=="), sym("sb"), 3], [sym("tc-store"), sym("sandbox"), 0]],
+                [
+                    sym("if"),
+                    [sym("!="), [sym("call"), "rt_w2s_freeze_chain_roots"], 0],
+                    [sym("progn"), [sym("tc-store"), sym("is-major"), 1], [sym("call-void"), "rt_gc_entry"]]
+                ],
+                [sym("if"), [sym("=="), sym("sb"), 3], [sym("tc-store"), sym("sandbox"), 3]]
             ]
         ],
         [

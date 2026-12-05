@@ -36,6 +36,7 @@
           infer-parse-hf-config
           infer-bind-weights! infer-load-hf-weights!
           infer-bind-lora! infer-free-weights! infer-free-lora!
+          infer-weight-owned-handles infer-lora-owned-handles infer-fwd-plan-owned-handles
           infer-proj-dims infer-ragged-forward!
           FwdPlan fwdplan-p fwdplan-n-pos fwdplan-cos-h infer-greedy-argmax-ok-p
           infer-fwd-plan infer-fwd-plan! infer-free-fwd-plan! infer-ragged-forward-plan!)
@@ -735,6 +736,27 @@
       (let ((r (rt/rt-free sess (car hs))))
         (free-handle-set-loop sess (cdr hs) (if (and (ok-p acc) (not (ok-p r))) r acc)))))
 
+  ;; Inserts every handle ID in hs into seen.
+  (def- insert-handle-ids ((hs (list i64)) (seen (map i64 bool))) -> (map i64 bool)
+    (if (null hs) seen (insert-handle-ids (cdr hs) (put seen (car hs) t))))
+
+  ;; Returns the deduplicated daemon handle IDs owned (freed on teardown) by mw.
+  (def infer-weight-owned-handles ((mw ModelWeights)) -> (list i64)
+    (let* ((q-set (collect-q-handles (map-keys (modelweights-q-weights mw))
+                                     (modelweights-q-weights mw) (map)))
+           (all (if (modelweights-owns-handles mw)
+                  (collect-fp-handles (map-keys (modelweights-fp-handles mw))
+                                      (modelweights-fp-handles mw) q-set)
+                  (insert-handle-ids (map-keys (modelweights-uploaded mw)) q-set))))
+      (map-keys all)))
+
+  ;; Returns the deduplicated daemon handle IDs owned (freed on teardown) by lw.
+  (def infer-lora-owned-handles ((lw LoraAdapterWeights)) -> (list i64)
+    (if (loraadapterweights-owns-handles lw)
+      (map-keys (collect-fp-handles (map-keys (loraadapterweights-handles lw))
+                                    (loraadapterweights-handles lw) (map)))
+      (map-keys (loraadapterweights-uploaded lw))))
+
   ;; Frees all handles owned by ModelWeights, deduplicating tied embed/lm_head aliases.
   (def infer-free-weights! ((sess rt/RtSession) (mw ModelWeights)) -> (pair sym any) (!io !fs !net !try)
     (let* ((fp-set (collect-fp-handles (map-keys (modelweights-fp-handles mw))
@@ -1198,6 +1220,12 @@
                   (ok (list cos-h sin-h))
                   (let ((_f1 (rt/rt-free sess cos-h)) (_f2 (rt/rt-free sess sin-h)))
                     (if (ok-p rk1) rk2 rk1))))))))))
+
+  ;; Returns the daemon handle IDs owned (freed on teardown) by plan (nil for nil or host-only plans).
+  (def infer-fwd-plan-owned-handles ((plan (? FwdPlan))) -> (list i64)
+    (if (or (null plan) (fx= (fwdplan-cos-h plan) 0))
+      nil
+      (cons (fwdplan-cos-h plan) (cons (fwdplan-sin-h plan) (fwdplan-consts plan)))))
 
   ;; Frees a plan's resident RoPE tables and constants (no-op for nil or a host-only plan).
   (def infer-free-fwd-plan! ((sess rt/RtSession) (plan (? FwdPlan))) -> (pair sym any) (!io !fs !net !try)
