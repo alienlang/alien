@@ -16516,6 +16516,20 @@
        (let ((j (xal-st-lean-trivia-end src ed n)))
          (or (fx< j 0) (and (fx< j n) (fx= (byte src j) 34))))))
 
+;; True when the name token `[i, ed)` is exactly `trace` and the next token past trivia opens a string (`"` or a raw
+;; `r#*"`): the Init `trace "msg"` tactic prints msg verbatim, so it can forge a `'T' does not depend on any axioms`
+;; line (opus1-rev-r33 MED-1), while a bare `trace` variable or field (`trace.length`) stays legal.
+(def- xal-st-lean-trace-string-p ((src str) (i i64) (ed i64) (n i64)) -> bool
+  (and (fx= (fx- ed i) 5)
+       (string-eq-at src i "trace")
+       (let ((j (xal-st-lean-trivia-end src ed n)))
+         (or (fx< j 0)
+             (and (fx< j n)
+                  (or (fx= (byte src j) 34)
+                      (and (fx= (byte src j) 114)
+                           (let ((q (xal-st-lean-raw-start src (fx+ j 1) n)))
+                             (and (fx< q n) (fx= (byte src q) 34))))))))))
+
 ;; Count the dots of a `.`, `..` or `...` token starting at i.
 (def- xal-st-lean-dot-run ((src str) (i i64) (n i64) (k i64)) -> i64
   (if (and (fx< i n) (fx= (byte src i) 46)) (xal-st-lean-dot-run src (fx+ i 1) n (fx+ k 1)) k))
@@ -16557,13 +16571,15 @@
 ;; True when a single Lean name component `[i, ed)` (unescaped or inside `«...»`) names a forbidden Init unsafe
 ;; axiom/cast, compiler-trust primitive, decide-config field, debug/warning option, csimp/extern attribute, the
 ;; import-time IO attribute `init`/`builtin_init` (rev-3 R41 HIGH-3), the `prelude` header or `Lake` package, a
-;; `dbg*`/`panic*`/`assert!`/`unreachable!`/`debug_assert!` printer, the elaboration-time host file read
+;; `dbg*`/`panic*`/`assert!`/`unreachable!`/`debug_assert!` printer, the goal/proof printers `trace_state`,
+;; `show_term`, `show_term_elab` and `by?` (opus1-rev-r33 MED-1), the elaboration-time host file read
 ;; `include_str`, a `Macro`/`Syntax` builder (rev-1 R60 CRIT-1/CRIT-3), or the metaprogramming hierarchies
 ;; `Lean`, `LeanExport`, `LeanIR`, `Leanc` and `LeanChecker`: one `import Lean` plus `@[tactic ...]` is enough
 ;; to add an axiom from inside a tactic and close `(1 : Nat) = 2` with `by rfl` (opus1-rev-r29 HIGH-1).
 (def- xal-st-lean-bad-ident-p ((src str) (i i64) (ed i64)) -> bool
   (let ((w (fx- ed i)))
-    (or (and (fx= w 4) (or (string-eq-at src i "init") (string-eq-at src i "Lake")
+    (or (and (fx= w 3) (string-eq-at src i "by?"))
+        (and (fx= w 4) (or (string-eq-at src i "init") (string-eq-at src i "Lake")
                            (string-eq-at src i "Lean")))
         (and (fx= w 5) (or (string-eq-at src i "csimp") (string-eq-at src i "debug")
                            (string-eq-at src i "lcAny") (string-eq-at src i "lcInv")
@@ -16582,12 +16598,12 @@
                            (string-eq-at src i "mkSimple")))
         (and (fx= w 9) (or (string-eq-at src i "byAsSorry") (string-eq-at src i "reduceNat")
                            (string-eq-at src i "unsafeEIO") (string-eq-at src i "dbg_trace")
-                           (string-eq-at src i "panicCore")))
+                           (string-eq-at src i "panicCore") (string-eq-at src i "show_term")))
         (and (fx= w 10) (or (string-eq-at src i "reduceBool") (string-eq-at src i "unsafeCast")
                             (string-eq-at src i "LeanExport")))
         (and (fx= w 11) (or (string-eq-at src i "ofReduceNat") (string-eq-at src i "dbgTraceVal")
                             (string-eq-at src i "unreachable") (string-eq-at src i "include_str")
-                            (string-eq-at src i "LeanChecker")))
+                            (string-eq-at src i "LeanChecker") (string-eq-at src i "trace_state")))
         (and (fx= w 12) (or (string-eq-at src i "DecideConfig") (string-eq-at src i "ofReduceBool")
                             (string-eq-at src i "proofAsSorry") (string-eq-at src i "skipKernelTC")
                             (string-eq-at src i "unsafeBaseIO") (string-eq-at src i "builtin_init")
@@ -16595,7 +16611,8 @@
                             (string-eq-at src i "debug_assert")))
         (and (fx= w 13) (or (string-eq-at src i "lcUnreachable") (string-eq-at src i "trustCompiler")
                             (string-eq-at src i "dbgStackTrace") (string-eq-at src i "debug_assert!")))
-        (and (fx= w 14) (or (string-eq-at src i "implemented_by") (string-eq-at src i "warningAsError")))
+        (and (fx= w 14) (or (string-eq-at src i "implemented_by") (string-eq-at src i "warningAsError")
+                            (string-eq-at src i "show_term_elab")))
         (and (fx= w 15) (string-eq-at src i "dbgStackTraceIf"))
         (and (fx= w 16) (string-eq-at src i "dbgTraceIfShared"))
         (and (fx= w 20) (string-eq-at src i "panicWithPosWithDecl"))
@@ -16751,6 +16768,7 @@
         ((and idp (fx< nm-ed 0)) -1)
         ((or (fx= kw 2) (fx= kw 3) (fx= kw 4)) -1)
         ((and idp (fx> nm-ed q) (xal-st-lean-name-has-bad-comp-p src q nm-ed)) -1)
+        ((and idp (fx> nm-ed q) (xal-st-lean-trace-string-p src q nm-ed n)) -1)
         ((fx= kw 1) (xal-st-lean-inner-opaques src (fx+ q 1) ed n (fx+ count 1)))
         (t (xal-st-lean-inner-opaques src (fx+ q 1) ed n count))))))
 
@@ -16759,7 +16777,7 @@
 ;; strings, characters and dots, and rejects what it cannot place on a Lean token boundary rather than hide code:
 ;; bare `#`, interpolation, a comment opener or character literal glued to a preceding token (`<--`, `//-`, `\/-`,
 ;; `]'`, `×'`), glued `'`/`r#*"` seams, focusing-dot forbidden tactics (`.native_decide`), non-prelude `set_option`,
-;; and forbidden keywords/identifiers (including qualified and `«...»`-escaped names).
+;; the `trace "msg"` printer, and forbidden keywords/identifiers (including qualified and `«...»`-escaped names).
 (def- xal-st-lean-opaques ((src str) (i i64) (n i64) (count i64)) -> i64
   (cond
     ((fx< i 0) -1)
@@ -16806,6 +16824,7 @@
               ((fx= ed base)
                (xal-st-lean-opaques src (if (fx< c 128) next (cdr (xal-st-lean-scalar src i n))) n count))
               ((xal-st-lean-bang-string-p src ed n) -1)
+              ((xal-st-lean-trace-string-p src base ed n) -1)
               ((xal-st-lean-word-raw-tail-p src ed n) -1)
               ((xal-st-lean-name-has-bad-comp-p src base ed) -1)
               ((and (not (xal-st-lean-gap-p src base))
@@ -16906,7 +16925,9 @@
                       "«Prefix».opaque A.«x».opaque .opaque (s).opaque p.1.opaque\n"
                       "def raw2 := r##\"a\"#opaque\"##\ndef sq := '\\''\n"
                       "def ml := \"line1\nopaque\nline2\"\n"
-                      "def axiomFree := \"axiom partial native_decide unsafe macro\"\ndef «partial» := 'p'\n"))
+                      "def axiomFree := \"axiom partial native_decide unsafe macro\"\ndef «partial» := 'p'\n"
+                      ;; opus1-rev-r33 MED-1 control: a bare `trace` binder or field is a name, not the printer.
+                      "def reviewTraceVar (trace : List Nat) : Nat := trace.length\n"))
          (extra (list "\nopaque aUnmodelled (tag : String) (v : AVal) : AVal\n"
                       "\nprivate opaque reviewExtra : Bool := false\n"
                       "\np.1opaque reviewExtra : Bool := false\n"
@@ -17131,7 +17152,17 @@
                           "\ndef reviewU6 := 1e1_0axiom reviewAxiom : False\n"
                           "\ndef reviewU7 := 1_0e5axiom reviewAxiom : False\n"
                           "\nmacro \"sneaky\" : tactic => do\n  let decStx ← `(tactic| decide +kernel)\n  pure decStx\n"
-                          "\nnotation \"False\" => True\ntheorem reviewGoal : False := trivial\n"))
+                          "\nnotation \"False\" => True\ntheorem reviewGoal : False := trivial\n"
+                          ;; opus1-rev-r33 MED-1: the Init printers put an attacker-chosen info line on stdout with zero
+                          ;; warnings (`trace` with a plain, raw or comment-separated string, also after a focusing dot).
+                          "\ntheorem reviewTrace : True := by\n  trace \"'AlienExtracted.forged' does not depend on any axioms\"\n  trivial\n"
+                          "\ntheorem reviewTraceRaw : True := by\n  trace r#\"x\"#\n  trivial\n"
+                          "\ntheorem reviewTraceCmt : True := by\n  trace /- c -/ \"x\"\n  trivial\n"
+                          "\ntheorem reviewTraceDot : True := by\n  .trace \"x\"\n   trivial\n"
+                          "\ntheorem reviewTraceState : True := by\n  trace_state\n  trivial\n"
+                          "\ntheorem reviewShowTerm : True := by show_term exact trivial\n"
+                          "\ndef reviewShowTermElab : Nat := show_term_elab (1 + 1)\n"
+                          "\ntheorem reviewByQ : True := by? exact trivial\n"))
          (parts (xal-emit-prelude-parts))
          (seam (xal-st-prelude-seam-mutant parts 0 nil))
          (ok (and (xal-st-prelude-parts-opaque-ok-p parts)
@@ -17153,8 +17184,8 @@
                   (xal-list-all-p (lambda ((suffix str)) -> bool
                                     (fx= (xal-st-lean-opaque-count (cat src suffix)) -1)) forbidden))))
     (xal-st-report "prelude-zero-opaque" ok
-      (if ok "no opaque declarations (AValModel interpretation) in source order or staged modules; retired aUnmodelled marker, extra opaque, #-commands, glued comment/quote/raw seams, focusing-dot tactics, non-prelude set_option, lc*/unsafeCast, decide+native/config, syntax/simproc/meta extensions and forbidden keywords rejected"
-        "expected zero opaque keywords in source order and staged modules and rejection of the old aUnmodelled marker, extra declarations, #-commands, glued seams, focusing-dot tactics, set_option/lc*/decide+native/meta/simproc bypasses and interpolation"))))
+      (if ok "no opaque declarations (AValModel interpretation) in source order or staged modules; retired aUnmodelled marker, extra opaque, #-commands, glued comment/quote/raw seams, focusing-dot tactics, non-prelude set_option, lc*/unsafeCast, decide+native/config, syntax/simproc/meta extensions, trace/trace_state/show_term printers and forbidden keywords rejected"
+        "expected zero opaque keywords in source order and staged modules and rejection of the old aUnmodelled marker, extra declarations, #-commands, glued seams, focusing-dot tactics, set_option/lc*/decide+native/meta/simproc bypasses, printers and interpolation"))))
 
 ;; Run Lean with bounded threads and no caller-supplied package search path.
 ;; An output path requests an .olean for a prelude module, never for a verification-job result.
@@ -21603,8 +21634,8 @@
                   " err=" err " out=" out))))))))
 
 ;; Live Lean 4.36.0 bypass witnesses (neon2-rev-r35 HIGH-1/MED-1/MED-2/MED-3 plus guillemet/_root_ variants, rev-3
-;; R41 HIGH-3 and rev-1 R60 CRIT-1..5): each snippet compiles cleanly under Lean 4.36.0 with zero warnings inside a
-;; real module, proving the scanner guard is non-vacuous.
+;; R41 HIGH-3, rev-1 R60 CRIT-1..5 and the opus1-rev-r33 MED-1 printers): each snippet compiles cleanly under Lean
+;; 4.36.0 with zero warnings inside a real module, proving the scanner guard is non-vacuous.
 (def- xal-st-scanner-live-bypass-cases () -> xal-StrList
   (list
     "set_option debug.skipKernelTC true in\ntheorem bypass_skiptc_lcProof : False := lcProof\n"
@@ -21653,6 +21684,12 @@
     ;; and `debug_assert!` prints attacker-chosen text on a Debug Lean build.
     "def bypass_include_str : String := include_str \"st_include_witness.txt\"\n"
     "def bypass_debug_assert : Nat := Id.run do\n  debug_assert! true\n  pure 3\n"
+    ;; opus1-rev-r33 MED-1: Init printers that write an attacker-chosen info line with zero warnings.
+    "theorem bypass_trace : True := by\n  trace \"live trace witness\"\n  trivial\n"
+    "theorem bypass_trace_state : True := by\n  trace_state\n  trivial\n"
+    "theorem bypass_show_term : True := by show_term exact trivial\n"
+    "def bypass_show_term_elab : Nat := show_term_elab (1 + 1)\n"
+    "theorem bypass_by_question : True := by? exact trivial\n"
     ;; Last: this token stays in Lean's table for the rest of the witness module.
     "notation r\"⊢'\" => (0 : Nat)\n"))
 
