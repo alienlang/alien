@@ -13250,6 +13250,31 @@
     (xa-append-fast core
       (xa-append-fast (xa-be-a64-tramp-try-ir) (xa-be-a64-tramp-sb-ir)))))
 
+;; Convert frozen callback param descriptors `(name ty)` to dotted `(name . ty)` pairs for x86-64 trampolines.
+(def xa-obj-norm-cb-params-loop (ps acc)
+  (if (null ps)
+    (reverse acc)
+    (let* ((p (car ps))
+           (pair (cond
+                   ((not (pairp p)) (cons "a" p))
+                   ((and (pairp (cdr p)) (null (cddr p))) (cons (car p) (car (cdr p))))
+                   (t p))))
+      (xa-obj-norm-cb-params-loop (cdr ps) (cons pair acc)))))
+
+;; Normalize frozen `xa-ffi-collect-callbacks` descriptors so `xa-be-x64-emit-callback-tramps` receives `(name . ty)` params.
+(def xa-obj-norm-cbs-for-x64-loop (cbs acc)
+  (if (null cbs)
+    (reverse acc)
+    (let ((cb (car cbs)))
+      (xa-obj-norm-cbs-for-x64-loop (cdr cbs)
+        (cons (list (nth 0 cb) (nth 1 cb) (xa-obj-norm-cb-params-loop (nth 2 cb) nil) (nth 3 cb)) acc)))))
+
+;; Emit minimal standalone `rt_lib_enter` stub for x86-64 non-`--lib` objects that define `ffi-callback` thunks.
+(def xa-obj-x64-standalone-cb-enter-ir (tc-r15-p)
+  (if tc-r15-p
+    (list (list 0 "rt_lib_enter") (list 1 0 15) (list 21))
+    (list (list 0 "rt_lib_enter") (list 70 0 0) (list 1 2 0) (list 21))))
+
 ;; Emit x86-64 relocatable ELF64 or PE/COFF .obj bytes from prepared cmod, user lmod, and target options.
 (def xa-obj-finish-x64 (cmod0 lmod top-fn fn-lbl-map data-map lib-p lib-pfx exps exts tgt-desc)
   (let* ((tc-r15-p (and (not (null tgt-desc)) (xa-tgt-tc-r15-p tgt-desc)))
@@ -13283,12 +13308,13 @@
          (t2 (xa-air-m4b-tramp-par-sb-ir-opts t1 tc-r15-p))
          (tramp-ir (reverse (xa-air-m4b-tramp-shani-ir t2)))
          (exp-ir (xa-obj-x64-emit-tramps-td exps lib-pfx tgt-desc fn-lbl-map nil))
-         (cb-ir (xa-be-x64-emit-callback-tramps cbs tgt-desc fn-lbl-map))
+         (cb-ir (xa-be-x64-emit-callback-tramps (xa-obj-norm-cbs-for-x64-loop cbs nil) tgt-desc fn-lbl-map))
+         (cb-enter-ir (if (and (not lib-p) (pairp cbs)) (xa-obj-x64-standalone-cb-enter-ir tc-r15-p) nil))
          (entry-ir (if lib-p
                      (xa-be-x64-emit-lib-lifecycle-wrappers-td lib-pfx tgt-desc)
                      (xa-be-x64-emit-x64-c-main-td (xa-obj-pick-entry-lbl fn-lbl-map) tgt-desc)))
          (code-all (xa-obj-flatten-irs-rev
-                     (list entry-ir exp-ir cb-ir tramp-ir (xa-obj-flatten-irs-rev rt-irs nil)
+                     (list entry-ir cb-enter-ir exp-ir cb-ir tramp-ir (xa-obj-flatten-irs-rev rt-irs nil)
                            (xa-obj-flatten-irs-rev u-irs nil) init-ir)
                      nil))
          (rt-split (xa-rt-bss-split (xa-air-m4b-rt-data-opts bclo-refs nil) 0 49))
@@ -13485,7 +13511,7 @@
          (exts (if (pairp ffi) (car ffi) nil))
          (exps (if (pairp ffi) (cdr ffi) nil))
          (_hdr (if has-hdr
-                 (write-file hdr-path (xa-ffi-emit-header exps pfx))
+                 (write-file hdr-path (xa-ffi-emit-header-ext exps exts pfx))
                  nil))
          (_mm (if has-mm
                 (write-file modmap-path (xa-ffi-emit-modulemap (xa-obj-modmap-name pfx hdr-path) (xa-obj-modmap-hdr-ref modmap-path hdr-path)))

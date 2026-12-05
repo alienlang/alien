@@ -10443,62 +10443,25 @@
            (next-ps (if (pairp ext-ps) (cdr ext-ps) nil)))
       (xa-be-a64-ext-arg-tys-loop (cdr cargs) next-ps valtbl (cons ty acc)))))
 
-;; Return the natural byte size (1, 4, or 8) of an AArch64 FFI scalar type on Apple arm64.
-(def xa-be-a64-ffi-ty-size (fty)
-  (cond
-    ((or (equal fty "bool") (equal fty "b1") (equal fty "i8") (equal fty "u8")) 1)
-    ((or (equal fty "i32") (equal fty "u32") (equal fty "f32")) 4)
-    (t 8)))
-
-;; Return true if `fty` is passed in an AArch64 floating-point register (`d0..d7` / `s0..s7`).
-(def xa-be-a64-ffi-ty-fp-p (fty)
-  (or (equal fty "f64") (equal fty "f32")))
-
-;; Classify AArch64 C-ABI parameters into `(idx class slot size)` entries for Linux AAPCS64 or Apple arm64.
-(def xa-be-a64-classify-args-loop (params idx gidx fidx stk-off apple-p nfixed acc)
-  (if (null params)
-    (reverse acc)
-    (let* ((fty (xa-be-a64-ffi-param-ty (car params)))
-           (fp-p (xa-be-a64-ffi-ty-fp-p fty))
-           (var-p (and apple-p (fx> nfixed 0) (fx>= idx nfixed))))
-      (cond
-        (var-p
-         (let ((off (xa-be-a64-align-up stk-off 8)))
-           (xa-be-a64-classify-args-loop (cdr params) (fx+ idx 1) gidx fidx (fx+ off 8) apple-p nfixed
-             (cons (list idx "stack" off 8) acc))))
-        ((and fp-p (fx< fidx 8))
-         (xa-be-a64-classify-args-loop (cdr params) (fx+ idx 1) gidx (fx+ fidx 1) stk-off apple-p nfixed
-           (cons (list idx "fpr" fidx (xa-be-a64-ffi-ty-size fty)) acc)))
-        ((and (not fp-p) (fx< gidx 8))
-         (xa-be-a64-classify-args-loop (cdr params) (fx+ idx 1) (fx+ gidx 1) fidx stk-off apple-p nfixed
-           (cons (list idx "gpr" gidx (xa-be-a64-ffi-ty-size fty)) acc)))
-        (apple-p
-         (let* ((sz (xa-be-a64-ffi-ty-size fty))
-                (off (xa-be-a64-align-up stk-off sz)))
-           (xa-be-a64-classify-args-loop (cdr params) (fx+ idx 1) gidx fidx (fx+ off sz) apple-p nfixed
-             (cons (list idx "stack" off sz) acc))))
-        (t
-         (let ((off (xa-be-a64-align-up stk-off 8)))
-           (xa-be-a64-classify-args-loop (cdr params) (fx+ idx 1) gidx fidx (fx+ off 8) apple-p nfixed
-             (cons (list idx "stack" off 8) acc))))))))
-
-;; Classify AArch64 FFI arguments, delegating to `xa-ffi-classify-args` when populated or falling back locally.
+;; Classify AArch64 FFI arguments via `xa-ffi-classify-args`, failing closed on unexpected shapes.
 (def xa-be-a64-classify-args (params tgt-desc nfixed)
-  (let ((w2-res (if (null params) nil (xa-ffi-classify-args (xa-be-a64-ffi-canon-params-loop params 0 nil) tgt-desc nfixed))))
-    (if (and (pairp w2-res) (fx= (xa-list-len w2-res) (xa-list-len params)))
-      w2-res
-      (let ((apple-p (and (not (null tgt-desc)) (xa-tgt-apple-p tgt-desc))))
-        (xa-be-a64-classify-args-loop params 0 0 0 0 apple-p nfixed nil)))))
+  (if (null params)
+    nil
+    (let* ((td (if (null tgt-desc) (xa-tgt-lookup "aarch64-linux") tgt-desc))
+           (res (xa-ffi-classify-args (xa-be-a64-ffi-canon-params-loop params 0 nil) td nfixed)))
+      (if (and (pairp res) (fx= (xa-list-len res) (xa-list-len params)))
+        res
+        (error "xa-be-a64-classify-args: xa-ffi-classify-args returned invalid classification")))))
 
-;; Compute the maximum byte offset + size across all stack-classified AArch64 C-ABI arguments.
-(def xa-be-a64-stack-arg-bytes-loop (cls-list mx)
+;; Compute the maximum byte offset + slot size across all stack-classified AArch64 C-ABI arguments.
+(def xa-be-a64-stack-arg-bytes-loop (cls-list apple-p mx)
   (if (null cls-list)
     mx
     (let ((e (car cls-list)))
       (if (equal (nth 1 e) "stack")
-        (let ((end (fx+ (nth 2 e) (nth 3 e))))
-          (xa-be-a64-stack-arg-bytes-loop (cdr cls-list) (if (fx> end mx) end mx)))
-        (xa-be-a64-stack-arg-bytes-loop (cdr cls-list) mx)))))
+        (let ((end (fx+ (nth 2 e) (if apple-p (nth 3 e) 8))))
+          (xa-be-a64-stack-arg-bytes-loop (cdr cls-list) apple-p (if (fx> end mx) end mx)))
+        (xa-be-a64-stack-arg-bytes-loop (cdr cls-list) apple-p mx)))))
 
 ;; Store all stack-spilled `call.ext`/`call.ext.raw` arguments at `[sp + slot]` using scratch x16/x17/d30.
 (def xa-be-a64-emit-ext-stack-args-loop (cls-list cargs arg-tys apple-p nfixed loc-map vmap fr data-map st)
@@ -10530,6 +10493,7 @@
                            (xa-be-a64-emit-store-off 's 30 31 off 17))))
                       (t
                        (let ((wk (cond
+                                   ((not apple-p) 'x)
                                    ((fx= sz 1) 'b)
                                    ((fx= sz 4) 'w)
                                    (t 'x))))
@@ -10588,7 +10552,7 @@
          (ext-ps (if (and (not (null ext-ps0)) (fx= (xa-list-len ext-ps0) argc)) ext-ps0 nil))
          (arg-tys (xa-be-a64-ext-arg-tys-loop cargs ext-ps valtbl nil))
          (cls-list (xa-be-a64-classify-args arg-tys tgt-desc nfixed))
-         (raw-spill (xa-be-a64-stack-arg-bytes-loop cls-list 0))
+         (raw-spill (xa-be-a64-stack-arg-bytes-loop cls-list apple-p 0))
          (spill-bytes (if (fx> raw-spill 0) (xa-be-a64-align-up raw-spill 16) 0))
          (fp-seg-bytes (if raw-p 0 16))
          (total-frame (fx+ spill-bytes fp-seg-bytes))
