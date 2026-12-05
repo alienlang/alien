@@ -22273,8 +22273,28 @@
      (cons (list 'fmov-dx 0 31) acc))
     (t (cons (list 'movz 0 0 0) acc))))
 
+;; Standalone TC acquisition onto acc: x0 = rt_sa_main_tc only when sp lies inside the registered main-thread stack
+;; [TC[504] - 64 KiB, rt_sa_main_sp_hi), else branch to fail-lbl (never trusts the caller's callee-saved x28).
+(def xa-be-a64-tramp-sa-tc-onto (c-sym fail-lbl acc)
+  (let ((ok-lbl (cat ".Ltramp_saok_" c-sym)))
+    (->> acc
+      (cons (list 'adr-ldr-x 0 "rt_sa_main_tc"))
+      (cons (list 'cbz 0 fail-lbl))
+      (cons (list 'adr-ldr-x 17 "rt_sa_main_sp_hi"))
+      (cons (list 'add-i 16 31 0))
+      (cons (list 'cmp-r 16 17))
+      (cons (list 'bcond "hs" fail-lbl))
+      (cons (list 'ldr-x 17 0 504))
+      (cons (list 'movz 9 1 1))
+      (cons (list 'cmp-r 17 9))
+      (cons (list 'bcond "lo" ok-lbl))
+      (cons (list 'sub-r 17 17 9))
+      (cons (list 'cmp-r 16 17))
+      (cons (list 'bcond "lo" fail-lbl))
+      (cons (list 'lbl ok-lbl)))))
+
 ;; Emit an AArch64 C-ABI entry trampoline (shared by export-c and static ffi-callback thunks) for 0..16 params.
-;; Preserves x18; uses rt_lib_attach_tc (Bionic/glibc/libSystem pthread_getspecific) in --lib mode or x28 in standalone mode.
+;; Preserves x18; uses rt_lib_attach_tc (pthread_getspecific) in --lib mode or the main-thread stack anchor standalone.
 (def xa-be-a64-emit-c-tramp-core (c-sym alien-fn params ret-ty lib-p tgt-desc)
   (let* ((m (xa-list-len params))
          (cls-list (xa-be-a64-classify-args params tgt-desc 0))
@@ -22299,10 +22319,10 @@
          (a3 (xa-be-a64-tramp-save-regs 'd c-fprs a2))
          (a4 (xa-be-a64-tramp-save-regs 'x in-gprs a3))
          (a5 (xa-be-a64-tramp-save-regs 'd in-fprs a4))
-         ;; 2. Acquire thread TC (via rt_lib_attach_tc in --lib mode, or caller x28 in standalone mode)
+         ;; 2. Acquire thread TC (via rt_lib_attach_tc in --lib mode, or the main-thread stack anchor in standalone mode)
          (a5b (if lib-p
                 (cons (list 'bl "rt_lib_attach_tc") a5)
-                (cons (list 'mov-rr 0 28) a5)))
+                (xa-be-a64-tramp-sa-tc-onto c-sym fail-lbl a5)))
          (a6 (->> a5b
                (cons (list 'cbz 0 fail-lbl))
                (cons (list 'mov-rr 28 0))
