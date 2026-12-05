@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 903 fns, 0 structs | 108 effectful]
+// [Alien pure view (rust) | 904 fns, 0 structs | 108 effectful]
 // effects: sys-exec=2, xa-jit-call=3, io=5
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -15252,15 +15252,32 @@ pub fn xa_air_m4b_tramp_try_unwind_ir(acc: Val) -> Val {
     )
 }
 
-/// Patch reversed M4b try/unwind IR for tc-r15 mode: replace (push 15) with (push-i 7) and drop r15 save/reload.
+/// Drop the first n elements of list xs (tail-recursive).
+pub fn xa_air_m4b_drop_n(n: Val, xs: Val) -> Val {
+    if ((n <= 0) || xs.is_none()) {
+        xs
+    } else {
+        xa_air_m4b_drop_n((n - 1), tail(xs))
+    }
+}
+
+/// Patch forward numeric M4b try/unwind IR for tc-r15: push 15 (18 15) becomes push-i 7 (20 7); r15 save/reload is dropped.
+/// The 14-instruction realigned arena-unwind call of rt_unwind_return (push rdi; push r9; ...; pop rdi) becomes a call
+/// to rt_m4b_ur_arena_r15, an rbp-framed helper whose Win64 SEH record can describe its dynamic stack alignment.
 pub fn xa_air_m4b_patch_r15_try_loop(ir: Val, acc: Val) -> Val {
     if ir.is_none() {
         reverse(acc)
     } else {
         let ins = head(ir);
-        if (ins == vec![sym("push"), 15]) {
-            xa_air_m4b_patch_r15_try_loop(tail(ir), cons(vec![sym("push-i"), 7], acc))
-        } else if ((ins == vec![sym("mov-gsr"), 392, 15]) || (ins == vec![sym("mov-rm"), 15, 5, -32])) {
+        if (ins == vec![18, 15]) {
+            xa_air_m4b_patch_r15_try_loop(tail(ir), cons(vec![20, 7], acc))
+        } else if ((ins == vec![18, 7]) &&
+            pairp(tail(ir)) &&
+            (head(tail(ir)) == vec![18, 9]) &&
+            (nth(8, ir) == vec![9, "rt_arena_unwind_to"]) &&
+            (nth(13, ir) == vec![19, 7])) {
+            xa_air_m4b_patch_r15_try_loop(xa_air_m4b_drop_n(14, ir), cons(vec![9, "rt_m4b_ur_arena_r15"], acc))
+        } else if ((ins == vec![71, 392, 15]) || (ins == vec![2, 15, 5, -32])) {
             xa_air_m4b_patch_r15_try_loop(tail(ir), acc)
         } else {
             xa_air_m4b_patch_r15_try_loop(tail(ir), cons(ins, acc))
@@ -15271,9 +15288,25 @@ pub fn xa_air_m4b_patch_r15_try_loop(ir: Val, acc: Val) -> Val {
 /// Emit M4b try/unwind trampolines with optional tc-r15 2-root mode (preserving exact stack frame offsets).
 pub fn xa_air_m4b_tramp_try_unwind_ir_opts(acc: Val, tc_r15_p: Val) -> Val {
     if al_truthy(tc_r15_p) {
-        xa_rev_prepend(
-            reverse(xa_air_m4b_patch_r15_try_loop(reverse(xa_air_m4b_tramp_try_unwind_ir(None)), None)),
-            acc
+        xa_asm(
+            xa_rev_prepend(
+                xa_air_m4b_patch_r15_try_loop(reverse(xa_air_m4b_tramp_try_unwind_ir(None)), None),
+                acc
+            ),
+            label("rt_m4b_ur_arena_r15"),
+            push(5),
+            mov_rr(5, 4),
+            push(7),
+            push(9),
+            and_ri(4, -16),
+            mov_rm(7, 9, 8),
+            mov_rr(6, 9),
+            call("rt_arena_unwind_to"),
+            lea_rm(4, 5, -16),
+            pop(9),
+            pop(7),
+            pop(5),
+            ret()
         )
     } else {
         xa_air_m4b_tramp_try_unwind_ir(acc)

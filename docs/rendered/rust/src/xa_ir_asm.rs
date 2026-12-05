@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 387 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 395 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -7688,7 +7688,8 @@ pub fn xa_obj_dot_lbl_p(s: Val) -> Val {
     (stringp(s) && ((s.len() > 0) && (al_at(s, 0) == 46)))
 }
 
-/// Pass 1 for relocatable .text/.data: compute section size, label map (name -> off), and ordered (name . off) list.
+/// Pass 1 for relocatable .text/.data: compute section size, label map (name -> off), and ordered (name . off) list;
+/// a label defined twice is a hard error (it would silently alias two symbols, e.g. an export and a trampoline).
 pub fn xa_obj_x64_pass1(insts: Val, pos: Val, lmap: Val, rev_ord: Val) -> Val {
     if insts.is_none() {
         vec![pos, lmap, reverse(rev_ord)]
@@ -7697,7 +7698,11 @@ pub fn xa_obj_x64_pass1(insts: Val, pos: Val, lmap: Val, rev_ord: Val) -> Val {
         let op = head(ins);
         if (op == 0) {
             let lbl = nth(1, ins);
-            xa_obj_x64_pass1(tail(insts), pos, map_put(lmap, lbl, pos), cons(cons(lbl, pos), rev_ord))
+            if lmap.contains_key(lbl) {
+                panic!("{}", concat("xa-emit-x64-obj-bundle: duplicate label definition: ", lbl.to_string()));
+            } else {
+                xa_obj_x64_pass1(tail(insts), pos, map_put(lmap, lbl, pos), cons(cons(lbl, pos), rev_ord))
+            }
         } else {
             xa_obj_x64_pass1(tail(insts), al_wrap((pos + xa_inst_size(ins, pos))), lmap, rev_ord)
         }
@@ -7747,7 +7752,8 @@ pub fn xa_obj_x64_classify_lbl(lbl: Val, text_m: Val, data_m: Val, bss_m: Val, e
     }
 }
 
-/// Pass 2 for relocatable .text: resolve intra-.text branches directly, record cross-section RIP and external PLT32 relocs.
+/// Pass 2 for relocatable .text: resolve intra-.text branches and RIP refs to gensym labels directly, record cross-section
+/// RIP and external PLT32 relocs.
 pub fn xa_obj_x64_pass2_code(insts: Val, pos: Val, text_m: Val, data_m: Val, bss_m: Val, ext_m: Val, bytes_acc: Val, rels_acc: Val) -> Val {
     if insts.is_none() {
         cons(reverse(bytes_acc), reverse(rels_acc))
@@ -7808,8 +7814,14 @@ pub fn xa_obj_x64_pass2_code(insts: Val, pos: Val, text_m: Val, data_m: Val, bss
                     }
                 };
                 let skind = xa_obj_x64_classify_lbl(lbl, text_m, data_m, bss_m, ext_m);
-                let nb = cons(xa_pk3_u32(xa_rex_w1(xa_reg_hi(r), 0), opc, xa_modrm(0, xa_reg_lo(r), 5), 0), bytes_acc);
-                let nr = cons(vec![al_wrap((pos + 3)), sym("x64-pc32"), skind, lbl, 0, al_wrap((pos + 7))], rels_acc);
+                let local_p = (al_eq(skind, sym("text")) && (!stringp(lbl)));
+                let disp = (if al_truthy(local_p) { al_wrap((text_m.get(lbl) - al_wrap((pos + 7)))) } else { 0 });
+                let nb = cons(xa_pk3_u32(xa_rex_w1(xa_reg_hi(r), 0), opc, xa_modrm(0, xa_reg_lo(r), 5), disp), bytes_acc);
+                let nr = if al_truthy(local_p) {
+                    rels_acc
+                } else {
+                    cons(vec![al_wrap((pos + 3)), sym("x64-pc32"), skind, lbl, 0, al_wrap((pos + 7))], rels_acc)
+                };
                 xa_obj_x64_pass2_code(tail(insts), al_wrap((pos + sz)), text_m, data_m, bss_m, ext_m, nb, nr)
             }
             47 => {
@@ -8005,6 +8017,8 @@ pub fn xa_inst_size_opts(ins: Val, pos: Val, tc_r15_p: Val) -> Val {
             7
         } else if (op == 150) {
             11
+        } else if (op == 179) {
+            8
         } else {
             xa_inst_size(ins, pos)
         }
@@ -8026,12 +8040,14 @@ pub fn xa_enc_inst_raw_opts(ins: Val, vaddr: Val, lbls: Val, acc: Val, tc_r15_p:
         xa_enc_r15op_raw(137, nth(2, ins), nth(1, ins), acc)
     } else if (al_truthy(tc_r15_p) && (op == 150)) {
         xa_enc_mov_r15i64_raw(nth(1, ins), nth(2, ins), acc)
+    } else if (al_truthy(win64_p) && (op == 179)) {
+        cons(xa_pk_u32(xa_chk_i32(nth(1, ins), "win64-probe")), cons(xa_pk4(72, 133, 164, 36), acc))
     } else {
         xa_enc_inst_raw(ins, vaddr, lbls, acc)
     }
 }
 
-/// Pass 1 for relocatable .text/.data with optional tc-r15 instruction sizing.
+/// Pass 1 for relocatable .text/.data with optional tc-r15 instruction sizing (duplicate labels are a hard error).
 pub fn xa_obj_x64_pass1_opts(insts: Val, pos: Val, lmap: Val, rev_ord: Val, tc_r15_p: Val) -> Val {
     if insts.is_none() {
         vec![pos, lmap, reverse(rev_ord)]
@@ -8040,14 +8056,19 @@ pub fn xa_obj_x64_pass1_opts(insts: Val, pos: Val, lmap: Val, rev_ord: Val, tc_r
         let op = head(ins);
         if (op == 0) {
             let lbl = nth(1, ins);
-            xa_obj_x64_pass1_opts(tail(insts), pos, map_put(lmap, lbl, pos), cons(cons(lbl, pos), rev_ord), tc_r15_p)
+            if lmap.contains_key(lbl) {
+                panic!("{}", concat("xa-emit-x64-obj-bundle-opts: duplicate label definition: ", lbl.to_string()));
+            } else {
+                xa_obj_x64_pass1_opts(tail(insts), pos, map_put(lmap, lbl, pos), cons(cons(lbl, pos), rev_ord), tc_r15_p)
+            }
         } else {
             xa_obj_x64_pass1_opts(tail(insts), al_wrap((pos + xa_inst_size_opts(ins, pos, tc_r15_p))), lmap, rev_ord, tc_r15_p)
         }
     }
 }
 
-/// Pass 2 for relocatable .text honoring tc-r15 encoding and Win64 fail-closed checks.
+/// Pass 2 for relocatable .text honoring tc-r15 encoding, Win64 page probes and fail-closed checks (RIP refs to gensym labels
+/// are resolved in place).
 pub fn xa_obj_x64_pass2_code_opts(insts: Val, pos: Val, text_m: Val, data_m: Val, bss_m: Val, ext_m: Val, bytes_acc: Val, rels_acc: Val, tc_r15_p: Val, win64_p: Val) -> Val {
     if insts.is_none() {
         cons(reverse(bytes_acc), reverse(rels_acc))
@@ -8108,8 +8129,14 @@ pub fn xa_obj_x64_pass2_code_opts(insts: Val, pos: Val, text_m: Val, data_m: Val
                     }
                 };
                 let skind = xa_obj_x64_classify_lbl(lbl, text_m, data_m, bss_m, ext_m);
-                let nb = cons(xa_pk3_u32(xa_rex_w1(xa_reg_hi(r), 0), opc, xa_modrm(0, xa_reg_lo(r), 5), 0), bytes_acc);
-                let nr = cons(vec![al_wrap((pos + 3)), sym("x64-pc32"), skind, lbl, 0, al_wrap((pos + 7))], rels_acc);
+                let local_p = (al_eq(skind, sym("text")) && (!stringp(lbl)));
+                let disp = (if al_truthy(local_p) { al_wrap((text_m.get(lbl) - al_wrap((pos + 7)))) } else { 0 });
+                let nb = cons(xa_pk3_u32(xa_rex_w1(xa_reg_hi(r), 0), opc, xa_modrm(0, xa_reg_lo(r), 5), disp), bytes_acc);
+                let nr = if al_truthy(local_p) {
+                    rels_acc
+                } else {
+                    cons(vec![al_wrap((pos + 3)), sym("x64-pc32"), skind, lbl, 0, al_wrap((pos + 7))], rels_acc)
+                };
                 xa_obj_x64_pass2_code_opts(tail(insts), al_wrap((pos + sz)), text_m, data_m, bss_m, ext_m, nb, nr, tc_r15_p, win64_p)
             }
             47 => {
@@ -8130,73 +8157,190 @@ pub fn xa_obj_x64_win64_nonvol_p(r: Val) -> Val {
     )
 }
 
-/// Collect per-function Win64 SEH prologue unwind records from normalized .text IR.
-/// Each record is (fn-name start-off end-off prolog-size ops-list) in ascending function order.
-pub fn xa_obj_x64_collect_unwind(insts: Val, pos: Val, tc_r15_p: Val, cur_fn: Val, cur_start: Val, in_pro: Val, pro_sz: Val, ops: Val, acc: Val) -> Val {
+/// Return true when an IR instruction outside a frame (before the prologue) leaves rsp and rbp untouched: GPR-destination
+/// ops must not target rsp/rbp, pop is rejected; stores, compares, branches, calls and SSE ops never write them.
+pub fn xa_obj_x64_unw_pre_ok_p(ins: Val) -> Val {
+    let op = head(ins);
+    match op {
+        19 => {
+            None
+        }
+        1 | 2 | 4 | 11 | 12 | 14 | 15 | 16 | 23 | 24 | 25 | 26 | 27 | 29 | 30 | 31 | 32 | 33 | 34 | 35 | 36 | 37 | 38 | 40 | 42 | 44 | 52 | 56 | 57 | 58 | 61 | 62 | 63 | 64 | 65 | 66 | 67 | 69 | 70 | 77 | 78 | 80 | 84 | 93 | 120 | 132 | 135 | 138 | 139 | 141 | 143 | 145 | 148 | 163 => {
+            let d = nth(1, ins);
+            (!((d == 4) || (d == 5)))
+        }
+        76 => {
+            let d = nth(2, ins);
+            (!((d == 4) || (d == 5)))
+        }
+        _ => {
+            true
+        }
+    }
+}
+
+/// Close a push-rbp / mov-rbp-rsp prologue followed by nk pushes: pad with a virtual 8-byte alloc when nk is odd so
+/// rbp == described rsp + 16*F, then append SET_FPREG(rbp, F) so later rsp moves in the body never affect unwinding.
+/// Returns the reversed op list, or nil when F would exceed the 4-bit FrameOffset field.
+pub fn xa_obj_x64_unw_fp_close(ops: Val, pro: Val, nk: Val) -> Val {
+    let pad = (if ((nk & 1) == 1) { 8 } else { 0 });
+    let f = (al_wrap((al_wrap((nk * 8)) + pad)) >> 4);
+    let ops1 = (if (pad == 8) { cons(vec![sym("alloc"), pro, 8], ops) } else { ops });
+    if (f > 15) {
+        None
+    } else {
+        cons(vec![sym("set-fpreg"), pro, 5, f], ops1)
+    }
+}
+
+/// Finish the reversed op list of the current collection mode (only an open rbp frame needs closing).
+pub fn xa_obj_x64_unw_final(mode: Val, ops: Val, pro: Val, nk: Val) -> Val {
+    if al_eq(mode, sym("fppush")) {
+        xa_obj_x64_unw_fp_close(ops, pro, nk)
+    } else {
+        ops
+    }
+}
+
+/// Append a finished unwind entry (fn-name start end prolog-size ops-asc) when the function described any op.
+pub fn xa_obj_x64_unw_emit(fn_: Val, start: Val, pos: Val, pro: Val, ops: Val, acc: Val) -> Val {
+    if ((!fn_.is_none()) && pairp(ops)) {
+        cons(vec![fn_, start, pos, pro, reverse(ops)], acc)
+    } else {
+        acc
+    }
+}
+
+/// Rewrite a reversed op list so every op applies from offset 0 (a continuation label entered with the frame of the
+/// preceding function already established, e.g. rt_try_catch inside rt_b_xa_try's frame after rt_sb_longjmp).
+pub fn xa_obj_x64_unw_zero_offs(ops: Val, acc: Val) -> Val {
+    if ops.is_none() {
+        reverse(acc)
+    } else {
+        let o = head(ops);
+        xa_obj_x64_unw_zero_offs(tail(ops), cons(cons(head(o), cons(0, tail(tail(o)))), acc))
+    }
+}
+
+/// Return the unwind op for a push of GPR r (PUSH_NONVOL for Win64 nonvolatile registers, else an 8-byte alloc).
+pub fn xa_obj_x64_unw_push_op(r: Val, rel: Val) -> Val {
+    if al_truthy(xa_obj_x64_win64_nonvol_p(r)) {
+        vec![sym("push-nonvol"), rel, r]
+    } else {
+        vec![sym("alloc"), rel, 8]
+    }
+}
+
+/// Collect per-function Win64 SEH unwind records from normalized .text IR (design 5.3).
+/// Modes: pre (stack check / tests before the frame), fpwait (after push rbp), fppush (rbp frame established; pushes
+/// follow), nofp (rsp-only prologue: pushes, sub rsp, xmm saves, optional SET_FPREG last), done.
+/// rbp frames are described with SET_FPREG so body pushes and call.ext areas stay unwindable; the continuation labels
+/// rt_tail_guard_ret and rt_try_catch run inside an already established rbp frame and get offset-0 records.
+/// Each record is (fn-name start-off end-off prolog-size ops-asc) in ascending function order.
+pub fn xa_obj_x64_collect_unwind(insts: Val, pos: Val, tc_r15_p: Val, fn_: Val, start: Val, mode: Val, pro: Val, ops: Val, nk: Val, acc: Val) -> Val {
     if insts.is_none() {
-        let acc1 = if ((!cur_fn.is_none()) && pairp(ops)) {
-            cons(vec![cur_fn, cur_start, pos, pro_sz, reverse(ops)], acc)
-        } else {
-            acc
-        };
-        reverse(acc1)
+        reverse(xa_obj_x64_unw_emit(fn_, start, pos, pro, xa_obj_x64_unw_final(mode, ops, pro, nk), acc))
     } else {
         let ins = head(insts);
         let op = head(ins);
         if (op == 0) {
             let lbl = nth(1, ins);
-            if (stringp(lbl) && (!al_truthy(xa_obj_dot_lbl_p(lbl)))) {
-                let acc1 = if ((!cur_fn.is_none()) && pairp(ops)) {
-                    cons(vec![cur_fn, cur_start, pos, pro_sz, reverse(ops)], acc)
-                } else {
-                    acc
-                };
-                xa_obj_x64_collect_unwind(tail(insts), pos, tc_r15_p, lbl, pos, true, 0, None, acc1)
+            if (lbl == "rt_tail_guard_ret") {
+                xa_obj_x64_collect_unwind(tail(insts), pos, tc_r15_p, lbl, pos, sym("done"), 0, vec![vec![sym("set-fpreg"), 0, 5, 1], vec![sym("alloc"), 0, 16], vec![sym("push-nonvol"), 0, 5]], 0, xa_obj_x64_unw_emit(fn_, start, pos, pro, xa_obj_x64_unw_final(mode, ops, pro, nk), acc))
+            } else if (lbl == "rt_try_catch") {
+                xa_obj_x64_collect_unwind(tail(insts), pos, tc_r15_p, lbl, pos, sym("done"), 0, xa_obj_x64_unw_zero_offs(xa_obj_x64_unw_final(mode, ops, pro, nk), None), 0, xa_obj_x64_unw_emit(fn_, start, pos, pro, xa_obj_x64_unw_final(mode, ops, pro, nk), acc))
+            } else if (stringp(lbl) && (!al_truthy(xa_obj_dot_lbl_p(lbl)))) {
+                xa_obj_x64_collect_unwind(tail(insts), pos, tc_r15_p, lbl, pos, sym("pre"), 0, None, 0, xa_obj_x64_unw_emit(fn_, start, pos, pro, xa_obj_x64_unw_final(mode, ops, pro, nk), acc))
+            } else if al_eq(mode, sym("pre")) {
+                xa_obj_x64_collect_unwind(tail(insts), pos, tc_r15_p, fn_, start, mode, pro, ops, nk, acc)
             } else {
-                xa_obj_x64_collect_unwind(tail(insts), pos, tc_r15_p, cur_fn, cur_start, None, pro_sz, ops, acc)
+                xa_obj_x64_collect_unwind(tail(insts), pos, tc_r15_p, fn_, start, sym("done"), pro, xa_obj_x64_unw_final(mode, ops, pro, nk), 0, acc)
             }
         } else {
-            let sz = xa_inst_size_opts(ins, pos, tc_r15_p);
-            let npos = al_wrap((pos + sz));
-            if (!al_truthy(in_pro)) {
-                xa_obj_x64_collect_unwind(tail(insts), npos, tc_r15_p, cur_fn, cur_start, None, pro_sz, ops, acc)
-            } else {
-                let rel_end = al_wrap((npos - cur_start));
-                if (rel_end > 255) {
-                    xa_obj_x64_collect_unwind(tail(insts), npos, tc_r15_p, cur_fn, cur_start, None, pro_sz, ops, acc)
+            let npos = al_wrap((pos + xa_inst_size_opts(ins, pos, tc_r15_p)));
+            let rel = al_wrap((npos - start));
+            if (al_eq(mode, sym("done")) || ((!(al_eq(mode, sym("pre")))) && (rel > 255))) {
+                xa_obj_x64_collect_unwind(tail(insts), npos, tc_r15_p, fn_, start, sym("done"), pro, xa_obj_x64_unw_final(mode, ops, pro, nk), 0, acc)
+            } else if al_eq(mode, sym("pre")) {
+                if ((op == 18) && (nth(1, ins) == 5)) {
+                    xa_obj_x64_collect_unwind(tail(insts), npos, tc_r15_p, fn_, pos, sym("fpwait"), al_wrap((npos - pos)), vec![vec![sym("push-nonvol"), al_wrap((npos - pos)), 5]], 0, acc)
+                } else if ((op == 18) || (op == 20) || ((op == 12) && (nth(1, ins) == 4))) {
+                    xa_obj_x64_collect_unwind(insts, pos, tc_r15_p, fn_, pos, sym("nofp"), 0, ops, nk, acc)
+                } else if al_truthy(xa_obj_x64_unw_pre_ok_p(ins)) {
+                    xa_obj_x64_collect_unwind(tail(insts), npos, tc_r15_p, fn_, start, sym("pre"), pro, ops, nk, acc)
                 } else {
-                    if (op == 18) {
-                        let r = nth(1, ins);
-                        let uop = if al_truthy(xa_obj_x64_win64_nonvol_p(r)) {
-                            vec![sym("push-nonvol"), rel_end, r]
-                        } else {
-                            vec![sym("alloc"), rel_end, 8]
-                        };
-                        xa_obj_x64_collect_unwind(tail(insts), npos, tc_r15_p, cur_fn, cur_start, true, rel_end, cons(uop, ops), acc)
-                    } else if (op == 20) {
-                        xa_obj_x64_collect_unwind(tail(insts), npos, tc_r15_p, cur_fn, cur_start, true, rel_end, cons(vec![sym("alloc"), rel_end, 8], ops), acc)
-                    } else if ((op == 1) && (nth(1, ins) == 5) && (nth(2, ins) == 4)) {
-                        xa_obj_x64_collect_unwind(tail(insts), npos, tc_r15_p, cur_fn, cur_start, true, rel_end, cons(vec![sym("set-fpreg"), rel_end, 5, 0], ops), acc)
-                    } else if ((op == 12) && (nth(1, ins) == 4) && (nth(2, ins) > 0) && ((nth(2, ins) & 7) == 0)) {
-                        xa_obj_x64_collect_unwind(tail(insts), npos, tc_r15_p, cur_fn, cur_start, true, rel_end, cons(vec![sym("alloc"), rel_end, nth(2, ins)], ops), acc)
-                    } else if ((op == 14) &&
-                        (nth(1, ins) == 5) &&
-                        (nth(2, ins) == 4) &&
-                        (nth(3, ins) >= 0) &&
-                        (nth(3, ins) <= 240) &&
-                        ((nth(3, ins) & 15) == 0)) {
-                        xa_obj_x64_collect_unwind(tail(insts), npos, tc_r15_p, cur_fn, cur_start, true, rel_end, cons(vec![sym("set-fpreg"), rel_end, 5, (nth(3, ins) >> 4)], ops), acc)
-                    } else if (((op == 151) || (op == 98)) &&
-                        (nth(1, ins) == 4) &&
-                        (nth(3, ins) >= 6) &&
-                        (nth(2, ins) >= 0) &&
-                        ((nth(2, ins) & 15) == 0)) {
-                        xa_obj_x64_collect_unwind(tail(insts), npos, tc_r15_p, cur_fn, cur_start, true, rel_end, cons(vec![sym("save-xmm128"), rel_end, nth(3, ins), nth(2, ins)], ops), acc)
-                    } else {
-                        xa_obj_x64_collect_unwind(tail(insts), npos, tc_r15_p, cur_fn, cur_start, None, pro_sz, ops, acc)
-                    }
+                    xa_obj_x64_collect_unwind(tail(insts), npos, tc_r15_p, fn_, start, sym("done"), pro, ops, 0, acc)
+                }
+            } else if al_eq(mode, sym("fpwait")) {
+                if ((op == 1) && (nth(1, ins) == 5) && (nth(2, ins) == 4)) {
+                    xa_obj_x64_collect_unwind(tail(insts), npos, tc_r15_p, fn_, start, sym("fppush"), rel, ops, 0, acc)
+                } else {
+                    xa_obj_x64_collect_unwind(insts, pos, tc_r15_p, fn_, start, sym("nofp"), pro, ops, nk, acc)
+                }
+            } else if al_eq(mode, sym("fppush")) {
+                if (op == 18) {
+                    xa_obj_x64_collect_unwind(tail(insts), npos, tc_r15_p, fn_, start, sym("fppush"), rel, cons(xa_obj_x64_unw_push_op(nth(1, ins), rel), ops), al_wrap((nk + 1)), acc)
+                } else if (op == 20) {
+                    xa_obj_x64_collect_unwind(tail(insts), npos, tc_r15_p, fn_, start, sym("fppush"), rel, cons(vec![sym("alloc"), rel, 8], ops), al_wrap((nk + 1)), acc)
+                } else {
+                    xa_obj_x64_collect_unwind(tail(insts), npos, tc_r15_p, fn_, start, sym("done"), pro, xa_obj_x64_unw_fp_close(ops, pro, nk), 0, acc)
+                }
+            } else {
+                if (op == 18) {
+                    xa_obj_x64_collect_unwind(tail(insts), npos, tc_r15_p, fn_, start, sym("nofp"), rel, cons(xa_obj_x64_unw_push_op(nth(1, ins), rel), ops), nk, acc)
+                } else if (op == 20) {
+                    xa_obj_x64_collect_unwind(tail(insts), npos, tc_r15_p, fn_, start, sym("nofp"), rel, cons(vec![sym("alloc"), rel, 8], ops), nk, acc)
+                } else if (op == 179) {
+                    xa_obj_x64_collect_unwind(tail(insts), npos, tc_r15_p, fn_, start, sym("nofp"), pro, ops, nk, acc)
+                } else if ((op == 1) && (nth(1, ins) == 5) && (nth(2, ins) == 4)) {
+                    xa_obj_x64_collect_unwind(tail(insts), npos, tc_r15_p, fn_, start, sym("done"), rel, cons(vec![sym("set-fpreg"), rel, 5, 0], ops), 0, acc)
+                } else if ((op == 12) && (nth(1, ins) == 4) && (nth(2, ins) > 0) && ((nth(2, ins) & 7) == 0)) {
+                    xa_obj_x64_collect_unwind(tail(insts), npos, tc_r15_p, fn_, start, sym("nofp"), rel, cons(vec![sym("alloc"), rel, nth(2, ins)], ops), nk, acc)
+                } else if ((op == 14) &&
+                    (nth(1, ins) == 5) &&
+                    (nth(2, ins) == 4) &&
+                    (nth(3, ins) >= 0) &&
+                    (nth(3, ins) <= 240) &&
+                    ((nth(3, ins) & 15) == 0)) {
+                    xa_obj_x64_collect_unwind(tail(insts), npos, tc_r15_p, fn_, start, sym("done"), rel, cons(vec![sym("set-fpreg"), rel, 5, (nth(3, ins) >> 4)], ops), 0, acc)
+                } else if (((op == 151) || (op == 98)) &&
+                    (nth(1, ins) == 4) &&
+                    (nth(3, ins) >= 6) &&
+                    (nth(2, ins) >= 0) &&
+                    ((nth(2, ins) & 15) == 0)) {
+                    xa_obj_x64_collect_unwind(tail(insts), npos, tc_r15_p, fn_, start, sym("nofp"), rel, cons(vec![sym("save-xmm128"), rel, nth(3, ins), nth(2, ins)], ops), nk, acc)
+                } else {
+                    xa_obj_x64_collect_unwind(tail(insts), npos, tc_r15_p, fn_, start, sym("done"), pro, ops, 0, acc)
                 }
             }
+        }
+    }
+}
+
+/// Emit Win64 page probes (op 179 = test [rsp+d], rsp) for every 4 KiB page from rsp-4096 down to rsp-n.
+pub fn xa_obj_x64_win64_probes(k: Val, n: Val, acc: Val) -> Val {
+    if (k > n) {
+        if ((n & 4095) == 0) {
+            acc
+        } else {
+            cons(vec![179, al_wrap((0 - n))], acc)
+        }
+    } else {
+        xa_obj_x64_win64_probes(al_wrap((k + 4096)), n, cons(vec![179, al_wrap((0 - k))], acc))
+    }
+}
+
+/// Precede each Win64 `sub rsp, N` with N >= 4096 by page probes (the __chkstk rule) so a large frame can never
+/// skip the thread's guard page on a partially committed stack.
+pub fn xa_obj_x64_win64_probe_expand(insts: Val, acc: Val) -> Val {
+    if insts.is_none() {
+        reverse(acc)
+    } else {
+        let ins = head(insts);
+        if ((head(ins) == 12) && (nth(1, ins) == 4) && (nth(2, ins) >= 4096)) {
+            xa_obj_x64_win64_probe_expand(tail(insts), cons(ins, xa_obj_x64_win64_probes(4096, nth(2, ins), acc)))
+        } else {
+            xa_obj_x64_win64_probe_expand(tail(insts), cons(ins, acc))
         }
     }
 }
@@ -8208,7 +8352,8 @@ pub fn xa_emit_x64_obj_bundle_opts(code_insts: Val, data_insts: Val, bss_size: V
     if ((!al_truthy(tc_r15_p)) && (!al_truthy(win64_p))) {
         xa_emit_x64_obj_bundle(code_insts, data_insts, bss_size, global_defs, ext_syms, opts)
     } else {
-        let ncode = xa_norm_insts(code_insts);
+        let ncode0 = xa_norm_insts(code_insts);
+        let ncode = (if al_truthy(win64_p) { xa_obj_x64_win64_probe_expand(ncode0, None) } else { ncode0 });
         let ndata = xa_norm_insts(data_insts);
         let cp1 = xa_obj_x64_pass1_opts(ncode, 0, HashMap::new(), None, tc_r15_p);
         let text_sz = nth(0, cp1);
@@ -8245,7 +8390,7 @@ pub fn xa_emit_x64_obj_bundle_opts(code_insts: Val, data_insts: Val, bss_size: V
         let os_name = (if al_truthy(win64_p) { "windows" } else { "android" });
         let obj_fmt = (if al_truthy(win64_p) { "coff64" } else { "elf64" });
         if al_truthy(win64_p) {
-            let unw = xa_obj_x64_collect_unwind(ncode, 0, tc_r15_p, None, 0, None, 0, None, None);
+            let unw = xa_obj_x64_collect_unwind(ncode, 0, tc_r15_p, None, 0, sym("pre"), 0, None, 0, None);
             vec![
                 "x86-64",
                 os_name,

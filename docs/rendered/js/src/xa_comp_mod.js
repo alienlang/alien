@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 903 fns, 0 structs | 108 effectful]
+// [Alien pure view (js) | 904 fns, 0 structs | 108 effectful]
 // effects: sys-exec=2, xa-jit-call=3, io=5
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -15406,15 +15406,34 @@ function xaAirM4bTrampTryUnwindIr(acc) {
   );
 }
 
-/** Patch reversed M4b try/unwind IR for tc-r15 mode: replace (push 15) with (push-i 7) and drop r15 save/reload. */
+/** Drop the first n elements of list xs (tail-recursive). */
+function xaAirM4bDropN(n, xs) {
+  if (((n <= 0n) || (xs === null))) {
+    return xs;
+  } else {
+    return xaAirM4bDropN((n - 1n), tail(xs));
+  }
+}
+
+/**
+ * Patch forward numeric M4b try/unwind IR for tc-r15: push 15 (18 15) becomes push-i 7 (20 7); r15 save/reload is dropped.
+ * The 14-instruction realigned arena-unwind call of rt_unwind_return (push rdi; push r9; ...; pop rdi) becomes a call
+ * to rt_m4b_ur_arena_r15, an rbp-framed helper whose Win64 SEH record can describe its dynamic stack alignment.
+ */
 function xaAirM4bPatchR15TryLoop(ir, acc) {
   if ((ir === null)) {
     return reverse(acc);
   } else {
     const ins = head(ir);
-    if (al_equal(ins, [sym("push"), 15n])) {
-      return xaAirM4bPatchR15TryLoop(tail(ir), cons([sym("push-i"), 7n], acc));
-    } else if ((al_equal(ins, [sym("mov-gsr"), 392n, 15n]) || al_equal(ins, [sym("mov-rm"), 15n, 5n, -32n]))) {
+    if (al_equal(ins, [18n, 15n])) {
+      return xaAirM4bPatchR15TryLoop(tail(ir), cons([20n, 7n], acc));
+    } else if ((al_equal(ins, [18n, 7n]) &&
+      pairp(tail(ir)) &&
+      al_equal(head(tail(ir)), [18n, 9n]) &&
+      al_equal(nth(8n, ir), [9n, "rt_arena_unwind_to"]) &&
+      al_equal(nth(13n, ir), [19n, 7n]))) {
+      return xaAirM4bPatchR15TryLoop(xaAirM4bDropN(14n, ir), cons([9n, "rt_m4b_ur_arena_r15"], acc));
+    } else if ((al_equal(ins, [71n, 392n, 15n]) || al_equal(ins, [2n, 15n, 5n, -32n]))) {
       return xaAirM4bPatchR15TryLoop(tail(ir), acc);
     } else {
       return xaAirM4bPatchR15TryLoop(tail(ir), cons(ins, acc));
@@ -15425,7 +15444,23 @@ function xaAirM4bPatchR15TryLoop(ir, acc) {
 /** Emit M4b try/unwind trampolines with optional tc-r15 2-root mode (preserving exact stack frame offsets). */
 function xaAirM4bTrampTryUnwindIrOpts(acc, tcR15P) {
   if (al_truthy(tcR15P)) {
-    return xaRevPrepend(reverse(xaAirM4bPatchR15TryLoop(reverse(xaAirM4bTrampTryUnwindIr(null)), null)), acc);
+    return xaAsm(
+      xaRevPrepend(xaAirM4bPatchR15TryLoop(reverse(xaAirM4bTrampTryUnwindIr(null)), null), acc),
+      label("rt_m4b_ur_arena_r15"),
+      push(5n),
+      movRr(5n, 4n),
+      push(7n),
+      push(9n),
+      andRi(4n, -16n),
+      movRm(7n, 9n, 8n),
+      movRr(6n, 9n),
+      call("rt_arena_unwind_to"),
+      leaRm(4n, 5n, -16n),
+      pop(9n),
+      pop(7n),
+      pop(5n),
+      ret()
+    );
   } else {
     return xaAirM4bTrampTryUnwindIr(acc);
   }

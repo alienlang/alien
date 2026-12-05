@@ -45361,8 +45361,12 @@ export function xaO2PreCheckCall(hn: unknown, args: unknown, argc: unknown, lex:
   if ((al_equal(hn, "__xa_par_vec") ||
     al_equal(hn, "__xa_par_ref") ||
     al_equal(hn, "__xa_par_run") ||
-    al_equal(hn, "__xa_future"))) {
-    const _ac = (al_equal(hn, "__xa_par_vec") ? true : (al_equal(hn, "__xa_par_ref") ? xaArityCheck(hn, cons(2n, 2n), argc) : xaArityCheck(hn, cons(1n, 1n), argc)));
+    al_equal(hn, "__xa_future") ||
+    al_equal(hn, "__xa_ffi_cb"))) {
+    const _ac = (al_equal(hn, "__xa_par_vec") ? true : (al_equal(hn, "__xa_par_ref") ? xaArityCheck(hn, cons(2n, 2n), argc) : (al_equal(hn, "__xa_ffi_cb") ? (() => {
+      xaO2PreCapGuard(hn, cspec);
+      return xaArityCheck(hn, cons(3n, 3n), argc);
+    })() : xaArityCheck(hn, cons(1n, 1n), argc))));
     return xaO2PreLoop(xaPushExprsWith(lex, rem, args), funs, globs, cspec, intop);
   } else if ((!(xaSbHasP(hn, lex) === null))) {
     return xaO2PreLoop(xaPushExprsWith(lex, rem, args), funs, globs, cspec, intop);
