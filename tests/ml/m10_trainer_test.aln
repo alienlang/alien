@@ -268,7 +268,7 @@
 
 ;; Pulls n batches from loader, returning (batches . updated-loader).
 (def- pull-n-batches ((loader tr/AlnDataLoader) (n i64)
-                      (acc (list tr/DataBatch))) -> (pair (list tr/DataBatch) tr/AlnDataLoader)
+                      (acc (list tr/DataBatch))) -> (pair (list tr/DataBatch) tr/AlnDataLoader) !try
   (if (fx<= n 0)
     (cons (reverse acc) loader)
     (let* ((p (assert-ok "dl-next" (tr/dataloader-next loader))))

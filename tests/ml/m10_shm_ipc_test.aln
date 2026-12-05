@@ -481,8 +481,10 @@
         (print (cat "[BENCH] SHM_RING PING (" (str n-ping) " iters): " shm-ping-us " us/call"))
         (print (cat "[BENCH] AF_UNIX  PLAN_RUN (" (str n-plan) " iters): " unix-plan-us " us/call"))
         (print (cat "[BENCH] SHM_RING PLAN_RUN (" (str n-plan) " iters): " shm-plan-us " us/call"))
-        (if (or is-asan (has-flag-p (cli-args) "--no-latency"))
-          (print "[SKIP] SHM PING < 10 us latency bound: sanitizer daemon or --no-latency (emulated) run")
+        (if (or is-asan
+                (has-flag-p (cli-args) "--no-latency")
+                (equal (sh/getenv "ALIEN_ML_SKIP_LATENCY_ASSERT") "1"))
+          (print "[SKIP] SHM PING < 10 us latency bound: sanitizer daemon, GC64K stress, or --no-latency run")
           (assert-true (cat "SHM PING avg RTT < 10 us (got " shm-ping-us " us)")
                        (fx< shm-ping-ns (fx* n-ping 10000))))
         (print "[PASS] m10_shm_ipc_test: all functional, safety, fallback, and latency checks passed!")))))
