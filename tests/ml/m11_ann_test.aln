@@ -520,6 +520,134 @@
     (print "  [OK] every invalid input returns a typed error; handles are generation tagged")))
 
 ;; ---------------------------------------------------------------------------
+;; Gate 8: adversarial review regressions (W4-R1-1 .. W4-R1-5)
+;; ---------------------------------------------------------------------------
+
+;; Fills out with alternating f32 values whose little-endian bytes spell "SECR" and "ET42".
+(def secret-loop ((i i64) (n i64) (out !f32-vec)) -> !f32-vec
+  (if (fx>= i n)
+    out
+    (secret-loop (fx+ i 1) n
+                 (f32-vec-set out i (if (fx= (fxand i 1) 0)
+                                      (f64 (fx* 12797267 16384))
+                                      (f64/ (f64 11818053) 1125899906842624.0))))))
+
+;; Counts non-zero unused LNK0 slots (lk[cnt+1..M0] of every node) in a saved HNSW image.
+(def lnk0-pad-loop ((raw str) (base i64) (m0 i64) (i i64) (n i64) (j i64) (bad i64)) -> i64
+  (cond
+    ((fx>= i n) bad)
+    ((fx> j m0) (lnk0-pad-loop raw base m0 (fx+ i 1) n 0 bad))
+    (t (let* ((row (fx+ base (fx* (fx* i (fx+ m0 1)) 4)))
+              (cnt (bytes-u32-at raw row)))
+         (if (fx<= j cnt)
+           (lnk0-pad-loop raw base m0 i n (fx+ cnt 1) bad)
+           (lnk0-pad-loop raw base m0 i n (fx+ j 1)
+                          (if (fx= (bytes-u32-at raw (fx+ row (fx* j 4))) 0) bad (fx+ bad 1))))))))
+
+;; Number of non-zero unused LNK0 slots in a saved HNSW file (header: ntotal @32, M0 @72).
+(def lnk0-pad-bad ((raw str)) -> i64
+  (lnk0-pad-loop raw (find-section raw "LNK0" 128) (bytes-u32-at raw 72) 0 (bytes-u32-at raw 32) 0 0))
+
+;; Exact W4-R1-1 repro: free a 36,864-byte "SECRET42" flat index, then save a small HNSW.
+(def stale-heap-save! (sess path) (!io !fs !fs-ro !net !exec !try)
+  (let* ((fl (assert-ok "create flat9" (art/ann-rt-raw sess "ANN_CREATE flat l2 9")))
+         (fi (strx/parse-int-strict fl))
+         (_a (assert-ok "add secret" (art/ann-rt-add-vecs sess fi (secret-loop 0 (fx* 1024 9) (f32-vec-make (fx* 1024 9) 0.0)) 1024 nil)))
+         (_f (assert-ok "free flat9" (art/ann-rt-free sess fi)))
+         (h (assert-ok "create hnsw m4" (art/ann-rt-raw sess "ANN_CREATE hnsw l2 32 hnsw_m=4 efc=16")))
+         (hi (strx/parse-int-strict h)))
+    (assert-ok "add hnsw 64" (art/ann-rt-add-vecs sess hi (rand-f32 (fx* 64 32) 81) 64 nil))
+    (assert-ok "save hnsw m4" (art/ann-rt-save sess hi path))
+    (assert-ok "free hnsw m4" (art/ann-rt-free sess hi))
+    (read-file path)))
+
+;; True when every value of v is finite.
+(def finite-loop ((v f32-vec) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (and (f64< (f32-vec-ref v i) 1.0e300) (f64< -1.0e300 (f32-vec-ref v i)))) nil)
+    (t (finite-loop v (fx+ i 1) n))))
+
+;; Fills out with x0 at index 0..d-1 and x1 elsewhere.
+(def two-val-loop ((i i64) (n i64) (d i64) (x0 f64) (x1 f64) (out !f32-vec)) -> !f32-vec
+  (if (fx>= i n) out (two-val-loop (fx+ i 1) n d x0 x1 (f32-vec-set out i (if (fx< i d) x0 x1)))))
+
+;; Stale heap bytes never reach saved files (fresh daemons at two thread counts), finite-only loads,
+;; HNSW header invariants, HNSW id tie-break, and PQ residual overflow.
+(def test-review-r1! (sess rt-bin tmpdir) (!io !fs !fs-ro !net !exec !try)
+  (print "[Gate 8] Review regressions: zero-padded HNSW links, finite loads, header checks, tie-break, PQ overflow...")
+  ;; W4-R1-1: fresh daemons so the freed flat block is the next same-size allocation.
+  (let* ((sa (assert-ok "start fresh daemon" (rt/rt-start rt-bin "cpu")))
+         (ra (stale-heap-save! sa (sh/path-join tmpdir "stale-a.ann")))
+         (_sa (assert-ok "stop fresh daemon" (rt/rt-stop sa)))
+         (sb (assert-ok "start 1-thread daemon" (rt/rt-start (sh/path-join tmpdir "rt1.sh") "cpu")))
+         (rb (stale-heap-save! sb (sh/path-join tmpdir "stale-b.ann")))
+         (_sb (assert-ok "stop 1-thread daemon" (rt/rt-stop sb)))
+         (big (read-file (sh/path-join tmpdir "multi-hnsw.ann"))))
+    (print "  unused LNK0 non-zero slots: fresh=" (str (lnk0-pad-bad ra)) " 1-thread=" (str (lnk0-pad-bad rb))
+           " n=2500 build=" (str (lnk0-pad-bad big)))
+    (assert-true "no SECR bytes leak into saved HNSW" (not (strx/contains ra "SECR")))
+    (assert-true "no ET42 bytes leak into saved HNSW" (not (strx/contains ra "ET42")))
+    (assert-eq "unused LNK0 slots zero (fresh daemon)" 0 (lnk0-pad-bad ra))
+    (assert-eq "unused LNK0 slots zero (1-thread daemon)" 0 (lnk0-pad-bad rb))
+    (assert-eq "unused LNK0 slots zero after pruning (n=2500)" 0 (lnk0-pad-bad big))
+    (assert-true "stale-heap HNSW file identical across daemons/thread counts" (equal ra rb)))
+  ;; W4-R1-3: non-finite payloads and inconsistent HNSW headers fail closed.
+  (let* ((bad (sh/path-join tmpdir "bad8.ann"))
+         (nanu 2143289344)
+         (fraw (read-file (sh/path-join tmpdir "flat.ann")))
+         (iraw (read-file (sh/path-join tmpdir "ivf-flat.ann")))
+         (praw (read-file (sh/path-join tmpdir "ivf-pq.ann")))
+         (hraw (read-file (sh/path-join tmpdir "hnsw.ann")))
+         (eh (assert-ok "create empty hnsw" (art/ann-rt-create sess (ann/ann-hnsw-spec 'l2 8 4 16 1))))
+         (epath (sh/path-join tmpdir "empty-hnsw.ann"))
+         (_s (assert-ok "save empty hnsw" (art/ann-rt-save sess eh epath)))
+         (eraw (read-file epath)))
+    (expect-load-fail! sess bad (refresh-crc (put-u32 fraw (find-section fraw "VECT" 128) nanu)) "non-finite")
+    (expect-load-fail! sess bad (refresh-crc (put-u32 iraw (find-section iraw "CENT" 128) nanu)) "non-finite")
+    (expect-load-fail! sess bad (refresh-crc (put-u32 iraw (find-section iraw "VECT" 128) 2139095040)) "non-finite")
+    (expect-load-fail! sess bad (refresh-crc (put-u32 praw (find-section praw "CBK " 128) nanu)) "non-finite")
+    (expect-load-fail! sess bad (refresh-crc (put-u32 praw (find-section praw "RAW " 128) nanu)) "non-finite")
+    (expect-load-fail! sess bad (refresh-crc (put-u32 hraw (find-section hraw "VECR" 128) nanu)) "non-finite")
+    (expect-load-fail! sess bad (refresh-crc (put-u32 hraw 20 1)) "ERR_IO")
+    (expect-load-fail! sess bad (refresh-crc (put-u32 eraw 88 5)) "ERR_IO")
+    (let ((le (assert-ok "load empty hnsw" (art/ann-rt-load sess epath nil))))
+      (assert-ok "free loaded empty" (art/ann-rt-free sess le)))
+    (assert-ok "free empty hnsw" (art/ann-rt-free sess eh)))
+  ;; W4-R1-4: identical vectors with descending ids; the ef-bounded heap keeps the smallest ids.
+  (let* ((ids (i64-vec-from-list (list 100 90 80 70 60 50 40 30 20 10)))
+         (ones (f32-vec-make 80 1.0)))
+    (hnsw-tie-case! sess ids ones 'l2)
+    (hnsw-tie-case! sess ids ones 'ip))
+  ;; W4-R1-5: residual overflow (and empty-cluster split overflow) never yields non-finite PQ codebooks.
+  (let* ((x (two-val-loop 0 1200 4 -3.4e38 3.4e38 (f32-vec-make 1200 0.0)))
+         (p (assert-ok "create pq ovf" (art/ann-rt-raw sess "ANN_CREATE ivf_pq l2 4 nlist=4 m=2")))
+         (pqi (strx/parse-int-strict p))
+         (tr (art/ann-rt-train-vecs sess pqi x 300)))
+    (print "  pq overflow train -> " (format-sexp tr))
+    (if (eq (car tr) 'ok)
+      (let* ((ch (assert-ok "exp c" (art/ann-rt-export sess pqi 'centroids)))
+             (bh (assert-ok "exp cb" (art/ann-rt-export sess pqi 'codebook)))
+             (cc (assert-ok "dl c" (rt/rt-download-f32 sess ch)))
+             (cb (assert-ok "dl cb" (rt/rt-download-f32 sess bh))))
+        (assert-true "centroids finite" (finite-loop cc 0 (f32-vec-len cc)))
+        (assert-true "codebooks finite" (finite-loop cb 0 (f32-vec-len cb)))
+        (rt/rt-free sess ch)
+        (rt/rt-free sess bh))
+      (assert-err-contains "pq overflow train" tr "ERR_RANGE"))
+    (assert-ok "free pq ovf" (art/ann-rt-free sess pqi)))
+  (print "  [OK] review regressions hold"))
+
+;; Builds an HNSW over 10 identical rows with ids 100..10 and checks k=3, ef=3 returns ids 10, 20, 30.
+(def hnsw-tie-case! (sess ids ones metric) (!io !fs !fs-ro !net !exec !try)
+  (let* ((idx (assert-ok "create tie hnsw" (art/ann-rt-create sess (ann/ann-hnsw-spec metric 8 16 16 2))))
+         (_a (assert-ok "add tie" (art/ann-rt-add-vecs sess idx ones 10 ids)))
+         (res (search! sess idx (f32-vec-make 8 1.0) 1 3 1 3 0 nil nil)))
+    (assert-eq (cat "hnsw ef-bounded tie-break by smaller id " (str metric))
+               (list 10 20 30) (list (i64-vec-ref (cdr res) 0) (i64-vec-ref (cdr res) 1) (i64-vec-ref (cdr res) 2)))
+    (assert-ok "free tie" (art/ann-rt-free sess idx))))
+
+;; ---------------------------------------------------------------------------
 ;; Main
 ;; ---------------------------------------------------------------------------
 
@@ -552,6 +680,7 @@
                                    (test-thread-independence! sess rt-bin tmpdir)
                                    (test-persistence! sess tmpdir)
                                    (test-errors! sess)
+                                   (test-review-r1! sess rt-bin tmpdir)
                                    t)))
                         (_st (rt/rt-stop sess)))
                    (if (eq (at inner 0) 'ok) t (error (str (at inner 1))))))))
