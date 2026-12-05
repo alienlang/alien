@@ -155,7 +155,9 @@ static void *rt_host_alloc(RtState *st, size_t nbytes, bool zero_init, size_t *o
     if (rounded < 64u) rounded = 64u;
     int best = -1;
     size_t best_sz = SIZE_MAX;
-    for (int i = 0; i < st->host_pool_len; ++i) {
+    /* Prefer recently released exact matches, typically the preceding op's
+     * temporary. This also keeps small-tensor cache lines warm for decode. */
+    for (int i = st->host_pool_len; i-- > 0;) {
         size_t sz = st->host_pool[i].alloc_bytes;
         if (sz >= rounded && sz <= rounded * 2u && sz < best_sz) {
             best = i;
@@ -2074,7 +2076,7 @@ static void handle_batch_run_buf(RtState *st, int fd, uint64_t req_id,
                         bool submitted = false;
                         step_ok = rt_kernel_launch(st, (int)kid, (uint32_t)gx, (uint32_t)gy, (uint32_t)gz,
                                                    (uint32_t)bx, (uint32_t)by, (uint32_t)bz, chk != 0,
-                                                   false, (int)nargs, kargs, kslots, &eflag, &submitted,
+                                                   false, false, (int)nargs, kargs, kslots, &eflag, &submitted,
                                                    errcode, errbuf, sizeof(errbuf));
                         if (submitted && writes_ext) mutated_external = true;
                         if (step_ok && (reg_is_out[i] || last_use[i] != (int)i)) {
@@ -2474,7 +2476,7 @@ static bool handle_line(RtState *st, int fd, char *line) {
                  vram_free, vram_total, st->cu.is_capturing ? 1 : 0, live_graphs,
                  st->deterministic ? 1 : 0, st->cublas.n_ws,
                  /* CR1-W2 begin */
-                 rt_pool_default_threads(), st->pool.initialized ? st->pool.nthreads : 0,
+                 rt_pool_default_threads(&st->pool), st->pool.initialized ? st->pool.nthreads : 0,
                  rt_tbe_scratch_bytes(st), st->session_dir, st->cache_dir);
                  /* CR1-W2 end */
         send_ok(fd, req_id, payload);
@@ -3089,7 +3091,7 @@ static bool handle_line(RtState *st, int fd, char *line) {
         uint32_t eflag = 0;
         if (!rt_kernel_launch(st, (int)kid, (uint32_t)gx, (uint32_t)gy, (uint32_t)gz,
                               (uint32_t)bx, (uint32_t)by, (uint32_t)bz, chk != 0,
-                              !st->cu.is_capturing, (int)nargs, kargs, kslots, &eflag, NULL, errcode, errbuf, sizeof(errbuf))) {
+                              !st->cu.is_capturing, false, (int)nargs, kargs, kslots, &eflag, NULL, errcode, errbuf, sizeof(errbuf))) {
             send_err(fd, req_id, 0, st->poisoned ? "ERR_SESSION_POISONED" : (errcode[0] ? errcode : "ERR_INTERNAL"), errbuf);
             return true;
         }

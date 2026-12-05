@@ -1389,7 +1389,7 @@ static bool rt_plan_exec_op(RtState *st, const RtPlanOp *op,
             uint32_t eflag = 0;
             bool submitted = false;
             bool ok = rt_kernel_launch(st, kl->kid, kl->gx, kl->gy, kl->gz, kl->bx, kl->by, kl->bz,
-                                       kl->checked, false, kl->nargs, kargs, kslots, &eflag, &submitted,
+                                       kl->checked, false, true, kl->nargs, kargs, kslots, &eflag, &submitted,
                                        errcode, errbuf, errsz);
             if (submitted && writes_ext && mutated_ext) *mutated_ext = true;
             if (!ok) return false;
