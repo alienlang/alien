@@ -3761,7 +3761,10 @@
            (mkparams (xa-mac-struct-mk-params fspecs nil))
            (vsym (sym vname))
            (vpredsym (sym (cat vname "-p")))
-           (mkfn (xa-mac-gen-defun vsym tpsyms mkparams tsym (cons (xa-mac-bi-sym "vec" stbl) (cons tagk fnames))))
+           (mkbody (if (fx= m 0)
+                     (list '__xa_vec_lit tagk)
+                     (cons (xa-mac-bi-sym "vec" stbl) (cons tagk fnames))))
+           (mkfn (xa-mac-gen-defun vsym tpsyms mkparams tsym mkbody))
            (vpredfn (list 'defun vpredsym (list 'x) '-> 'bool
                       (list 'if (list (xa-mac-bi-sym "vecp" stbl) 'x)
                         (list 'if (list (xa-mac-bi-sym "fx=" stbl) (list (xa-mac-bi-sym "vec-len" stbl) 'x) (+ m 1))
@@ -18419,6 +18422,19 @@
                 nil))))))
     nil))
 
+;; Gives the generated nullary constructor's singleton literal its declared ADT type without retyping user literals.
+(def xa-typ-nullary-adt-literal (args fn stypes)
+  (if (and (pairp args) (null (cdr args)) (numberp (car args)) (not (f64p (car args))))
+    (let* ((tag (car args))
+           (spec (xa-typ-vec-adt-spec "vec" args stypes)))
+      (if (null spec)
+        nil
+        (let* ((ty (car spec))
+               (rec (xa-sb-get-val (cat "data:" (sub ty 7 (len ty))) stypes))
+               (variant (nth (- tag (car rec)) (nth 1 rec))))
+          (if (equal fn (str (car variant))) ty nil))))
+    nil))
+
 ;; Advances explicit-stack field-type validation for a candidate struct/ADT `(vec tag ...)` constructor call.
 (def xa-typ-vec-chk-step (st fb es fts env kstk state)
   (if (null es)
@@ -18671,7 +18687,8 @@
            (cond
              ((equal hn "quote")
               (xa-typ-cont (xa-typ-quote-type (car args)) kstk state))
-             ((equal hn "__xa_vec_lit") (xa-typ-cont "vec" kstk state))
+             ((equal hn "__xa_vec_lit")
+              (xa-typ-cont (or (xa-typ-nullary-adt-literal args (nth 0 state) (nth 2 state)) "vec") kstk state))
              ((or (equal hn "progn") (equal hn "with-arena"))
               (if (null args)
                 (xa-typ-cont 0 kstk state)
@@ -27791,7 +27808,9 @@
             (let ((hn (str hd)))
               (cond
                 ((equal hn "__xa_vec_lit")
-                 (let ((qr (xa-gtyp-quote-eval expr nil dyn)))
+                 (let ((qr (if (xa-typ-nullary-adt-literal args (vec-ref state 0) (vec-ref state 3))
+                             (xa-gtyp-eval-vec "vec" args (list "i64") state dyn)
+                             (xa-gtyp-quote-eval expr nil dyn))))
                    (xa-gtyp-cont (car qr) env kstk state (cdr qr))))
                 ((equal hn "__xa_uniq") (xa-gtyp-eval-uniq args env kstk state dyn))
                 ((equal hn "__xa_while") (xa-gtyp-eval-discard-args args env kstk state dyn))
