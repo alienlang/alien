@@ -922,22 +922,26 @@
   (def- check-tabmem ((m WasmModule)) -> str
     (let ((mvp (wasmconfig-mvp (wasmmodule-cfg m)))
           (nt (len (wasmmodule-tables m)))
-          (nm (len (wasmmodule-mems m))))
+          (nm (len (wasmmodule-mems m)))
+          (te (tables-err m 0)))
       (cond
         ((and mvp (fx> nt 1)) "wasm: invalid: multiple tables")
         ((fx> nm 1) (if mvp "wasm: invalid: multiple memories" "wasm: unsupported: multiple memories"))
-        ((not (tables-ok m 0)) "wasm: invalid: size minimum must not be greater than maximum")
+        ((fx> (len te) 0) te)
         ((and (fx= nm 1) (not (limits-ok (at (wasmmodule-mems m) 0) 65536)))
          (limits-err (at (wasmmodule-mems m) 0) 65536 "wasm: invalid: memory size must be at most 65536 pages (4GiB)"))
         (t ""))))
 
-  ;; True when every table's limits are consistent and its minimum is at most 10000000 entries.
-  (def- tables-ok ((m WasmModule) (i i64)) -> bool
-    (cond
-      ((fx>= i (len (wasmmodule-tables m))) t)
-      ((not (limits-ok (at (wasmmodule-tables m) i) 4294967295)) nil)
-      ((fx> (wlimits-min (at (wasmmodule-tables m) i)) 10000000) nil)
-      (t (tables-ok m (fx+ i 1)))))
+  ;; First diagnostic for table limits (consistency and the 10000000-entry minimum cap), or "".
+  (def- tables-err ((m WasmModule) (i i64)) -> str
+    (if (fx>= i (len (wasmmodule-tables m)))
+      ""
+      (let* ((l (at (wasmmodule-tables m) i))
+             (e (limits-err l 4294967295 "wasm: invalid: table size must be at most 4294967295 elements")))
+        (cond
+          ((fx> (len e) 0) e)
+          ((fx> (wlimits-min l) 10000000) "wasm: invalid: table size must be at most 10000000 elements")
+          (t (tables-err m (fx+ i 1)))))))
 
   ;; Validates every tag's type.
   (def- check-tags ((m WasmModule) (i i64)) -> str
@@ -1283,12 +1287,14 @@
       (bind ((d i64) (cs1 Cs)) (imm-u32 fx cs "br_table label")
         (read-labels fx cs1 (fx- n 1) (cons d acc)))))
 
-  ;; Type-checks one br_table target against the operands (popping and re-pushing them).
-  (def- check-table-target ((cs Cs) (d i64) (arity i64)) -> Cs
+  ;; Type-checks one br_table target against the operands (popping and re-pushing them); Wasm 1.0 requires exact
+  ;; label-type equality with the default target dflt-ts even in unreachable code.
+  (def- check-table-target ((cs Cs) (d i64) (arity i64) (dflt-ts (list i64)) (mvp bool)) -> Cs
     (let ((f (frame-at cs d)))
       (cond
         ((null f) (cfail cs (cat "wasm: invalid: unknown label " (str d))))
         ((not (fx= (tl-len (label-types f) 0) arity)) (cfail cs "wasm: invalid: type mismatch: br_table arity"))
+        ((and mvp (not (tl-equal (label-types f) dflt-ts))) (cfail cs "wasm: invalid: type mismatch: br_table target type"))
         (t (let* ((ts (label-types f))
                   (got (take-types cs (tl-len ts 0) nil))
                   (cs1 (popvs cs ts)))
@@ -1318,11 +1324,13 @@
     (if (null ds) cs (emit-table-entries fx (emit-table-entry fx cs (car ds) keep) (cdr ds) keep)))
 
   ;; Checks every distinct br_table target once (seen holds the depths already checked).
-  (def- check-table-targets ((cs Cs) (ds (list i64)) (arity i64) (seen (map i64 bool))) -> Cs
+  (def- check-table-targets ((cs Cs) (ds (list i64)) (arity i64) (dflt-ts (list i64)) (mvp bool) (seen (map i64 bool)))
+    -> Cs
     (cond
       ((or (null ds) (cerr-p cs)) cs)
-      ((has seen (car ds)) (check-table-targets cs (cdr ds) arity seen))
-      (t (check-table-targets (check-table-target cs (car ds) arity) (cdr ds) arity (put seen (car ds) t)))))
+      ((has seen (car ds)) (check-table-targets cs (cdr ds) arity dflt-ts mvp seen))
+      (t (check-table-targets (check-table-target cs (car ds) arity dflt-ts mvp) (cdr ds) arity dflt-ts mvp
+           (put seen (car ds) t)))))
 
   ;; br_table: label vector and default label.
   (def- c-br-table ((fx Fx) (cs Cs)) -> Cs
@@ -1337,7 +1345,7 @@
                 (let* ((lv (live cs3))
                        (ts (label-types fd))
                        (arity (tl-len ts 0))
-                       (cs4 (check-table-targets (popv cs3 127) ds arity (map)))
+                       (cs4 (check-table-targets (popv cs3 127) ds arity ts (mv-mvp (fx-mv fx)) (map)))
                        (cs5 (popvs cs4 ts))
                        (keep (tl-slots ts 0))
                        (cs6 (if (and lv (not (cerr-p cs5)))
@@ -1833,33 +1841,37 @@
            (end (wcode-end code))
            (none (make-finfo 0 0 0 0 0 0 0)))
       (bind ((k i64) (q i64)) (rd-u32 s (wcode-start code) end)
-        (if (fx< q 0)
-          (values none ac (rd-err q "local declaration count" (wcode-start code)))
-          (bind ((rl (list i64)) (total i64) (q2 i64))
-            (read-locals s q end k (tl-len params 0) (wasmconfig-max-locals (wasmmodule-cfg m)) (mv-mvp mv) (reverse params))
-            (cond
-              ((fx= q2 -13) (values none ac "wasm: invalid: v128 requires the SIMD extension"))
-              ((fx< q2 0)
-               (values none ac (if (fx= q2 -6) "wasm: malformed: too many locals" (rd-err q2 "local declaration" q))))
-              ((and (mv-mvp mv) (has-v128 rl))
-               (values none ac "wasm: invalid: v128 requires the SIMD extension"))
-              (t
-               (bind ((offs (list i64)) (nls i64)) (local-offsets (reverse rl) 0 nil)
-                 (let* ((lvt (i64-vec-from-list (reverse rl)))
-                        (fx (make-fx s end mv lvt (i64-vec-from-list offs) total nls (ftype-results ft)
-                              (tl-slots (ftype-results ft) 0)))
-                        (entry (acc-pc ac))
-                        (rfirst (acc-nreg ac))
-                        (fr (make-ctrl 7 nil (ftype-results ft) 0 nil t 0 -1 -1 -1 -1 -1))
-                        (cs (c-loop fx (make-cs q2 "" nil 0 0 0 (list fr) (pvec-push (pvec-empty) fr) 1 ac))))
-                   (cond
-                     ((cerr-p cs) (values none ac (cs-err cs)))
-                     ((not (fx= (cs-p cs) end))
-                      (values none ac (cat "wasm: malformed: section size mismatch (operators after function end, offset "
-                                        (str (cs-p cs)) ")")))
-                     (t (values (make-finfo entry (tl-slots params 0) nls (fx+ (fx+ nls 2) (cs-maxs cs))
-                                  (fx-nres fx) rfirst (fx- (acc-nreg (cs-acc cs)) rfirst))
-                                (cs-acc cs) ""))))))))))))
+        (let ((np (tl-len params 0))
+              (maxl (wasmconfig-max-locals (wasmmodule-cfg m))))
+          (cond
+            ((fx< q 0) (values none ac (rd-err q "local declaration count" (wcode-start code))))
+            ((fx> np maxl) (values none ac "wasm: malformed: too many locals"))
+            (t
+             (bind ((rl (list i64)) (total i64) (q2 i64))
+               (read-locals s q end k np maxl (mv-mvp mv) (reverse params))
+               (cond
+                 ((fx= q2 -13) (values none ac "wasm: invalid: v128 requires the SIMD extension"))
+                 ((fx< q2 0)
+                  (values none ac (if (fx= q2 -6) "wasm: malformed: too many locals" (rd-err q2 "local declaration" q))))
+                 ((and (mv-mvp mv) (has-v128 rl))
+                  (values none ac "wasm: invalid: v128 requires the SIMD extension"))
+                 (t
+                  (bind ((offs (list i64)) (nls i64)) (local-offsets (reverse rl) 0 nil)
+                    (let* ((lvt (i64-vec-from-list (reverse rl)))
+                           (fx (make-fx s end mv lvt (i64-vec-from-list offs) total nls (ftype-results ft)
+                                 (tl-slots (ftype-results ft) 0)))
+                           (entry (acc-pc ac))
+                           (rfirst (acc-nreg ac))
+                           (fr (make-ctrl 7 nil (ftype-results ft) 0 nil t 0 -1 -1 -1 -1 -1))
+                           (cs (c-loop fx (make-cs q2 "" nil 0 0 0 (list fr) (pvec-push (pvec-empty) fr) 1 ac))))
+                      (cond
+                        ((cerr-p cs) (values none ac (cs-err cs)))
+                        ((not (fx= (cs-p cs) end))
+                         (values none ac (cat "wasm: malformed: section size mismatch (operators after function end, offset "
+                                           (str (cs-p cs)) ")")))
+                        (t (values (make-finfo entry (tl-slots params 0) nls (fx+ (fx+ nls 2) (cs-maxs cs))
+                                     (fx-nres fx) rfirst (fx- (acc-nreg (cs-acc cs)) rfirst))
+                                   (cs-acc cs) ""))))))))))))))
 
   ;; Four little-endian u32 words at p (a v128 immediate).
   (def- rd-v128 ((s str) (p i64) (end i64)) -> (values i64 i64 i64 i64 i64)
@@ -3354,24 +3366,27 @@
               (s (at st (fx- sp 2)))
               (n (at st (fx- sp 1)))
               (cost (fxshr n 6)))
-         (if (fx< fuel cost)
-           (trap st mem msz fuel "wasm: out of fuel")
-           (case op
-             (216 (let* ((seg (at code (fx+ pc 1)))
-                         (dd (wcomp-ngslots (px-c px)))
-                         (wd (at (wasmmodule-datas (px-m px)) seg))
-                         (slen (if (fx= (at st (fx+ dd seg)) 0) (wdata-len wd) 0)))
-                    (if (or (fx> (fx+ s n) slen) (fx> (fx+ d n) msz))
-                      (trap st mem msz fuel "wasm: trap: out of bounds memory access")
-                      (run px code (fx+ pc 2) st (fx- sp 3) fp
-                        (init-mem mem d (wasmmodule-bytes (px-m px)) (fx+ (wdata-start wd) s) n) msz (fx- fuel cost) depth))))
-             (218 (if (or (fx> (fx+ s n) msz) (fx> (fx+ d n) msz))
-                    (trap st mem msz fuel "wasm: trap: out of bounds memory access")
-                    (run px code (fx+ pc 1) st (fx- sp 3) fp (if (fx<= d s) (copy-up mem d s n) (copy-down mem d s n)) msz
-                      (fx- fuel cost) depth)))
-             (else (if (fx> (fx+ d n) msz)
-                     (trap st mem msz fuel "wasm: trap: out of bounds memory access")
-                     (run px code (fx+ pc 1) st (fx- sp 3) fp (fill-mem mem d (fxand s 255) n) msz (fx- fuel cost) depth)))))))
+         (case op
+           (216 (let* ((seg (at code (fx+ pc 1)))
+                       (dd (wcomp-ngslots (px-c px)))
+                       (wd (at (wasmmodule-datas (px-m px)) seg))
+                       (slen (if (fx= (at st (fx+ dd seg)) 0) (wdata-len wd) 0)))
+                  (cond
+                    ((or (fx> (fx+ s n) slen) (fx> (fx+ d n) msz))
+                     (trap st mem msz fuel "wasm: trap: out of bounds memory access"))
+                    ((fx< fuel cost) (trap st mem msz fuel "wasm: out of fuel"))
+                    (t (run px code (fx+ pc 2) st (fx- sp 3) fp
+                         (init-mem mem d (wasmmodule-bytes (px-m px)) (fx+ (wdata-start wd) s) n) msz (fx- fuel cost) depth)))))
+           (218 (cond
+                  ((or (fx> (fx+ s n) msz) (fx> (fx+ d n) msz))
+                   (trap st mem msz fuel "wasm: trap: out of bounds memory access"))
+                  ((fx< fuel cost) (trap st mem msz fuel "wasm: out of fuel"))
+                  (t (run px code (fx+ pc 1) st (fx- sp 3) fp (if (fx<= d s) (copy-up mem d s n) (copy-down mem d s n)) msz
+                       (fx- fuel cost) depth))))
+           (else (cond
+                   ((fx> (fx+ d n) msz) (trap st mem msz fuel "wasm: trap: out of bounds memory access"))
+                   ((fx< fuel cost) (trap st mem msz fuel "wasm: out of fuel"))
+                   (t (run px code (fx+ pc 1) st (fx- sp 3) fp (fill-mem mem d (fxand s 255) n) msz (fx- fuel cost) depth)))))))
       (217 (run px code (fx+ pc 2) (put st (fx+ (wcomp-ngslots (px-c px)) (at code (fx+ pc 1))) 1) sp fp mem msz fuel depth))
       (220 (run px code (fx+ pc 2) (move-slots st (fx+ fp (at code (fx+ pc 1))) sp 4) (fx+ sp 4) fp mem msz fuel depth))
       (221 (run px code (fx+ pc 2) (move-slots st (fx- sp 4) (fx+ fp (at code (fx+ pc 1))) 4) (fx- sp 4) fp mem msz fuel depth))
@@ -3516,12 +3531,12 @@
   (def- frozen-table ((tab i64-vec)) -> i64-vec
     tab)
 
-  ;; True when some table's minimum exceeds the instantiation cap.
-  (def- tables-too-big ((m WasmModule) (i i64) (cap i64)) -> bool
-    (cond
-      ((fx>= i (len (wasmmodule-tables m))) nil)
-      ((fx> (wlimits-min (at (wasmmodule-tables m) i)) cap) t)
-      (t (tables-too-big m (fx+ i 1) cap))))
+  ;; True when the combined minimum size of all tables exceeds the instantiation cap.
+  (def- tables-too-big ((m WasmModule) (i i64) (tot i64) (cap i64)) -> bool
+    (if (fx>= i (len (wasmmodule-tables m)))
+      nil
+      (let ((mn (wlimits-min (at (wasmmodule-tables m) i))))
+        (if (fx> mn (fx- cap tot)) t (tables-too-big m (fx+ i 1) (fx+ tot mn) cap)))))
 
   ;; Memory after copying active data segments from index i, or a negative error marker in the size.
   (def- init-datas ((m WasmModule) (c WComp) (gvt i64-vec) (vals (map i64 i64)) (mem !i32-vec) (msz i64) (i i64)) -> !i32-vec
@@ -3559,7 +3574,7 @@
         (cond
           ((null c) (r/Err "wasm: internal: module not compiled"))
           ((fx> (len herr) 0) (r/Err herr))
-          ((tables-too-big m 0 (wasmconfig-max-table cfg)) (r/Err "wasm: table size exceeds max-table"))
+          ((tables-too-big m 0 0 (wasmconfig-max-table cfg)) (r/Err "wasm: table size exceeds max-table"))
           ((and (fx> nmem 0) (fx> (wlimits-min (at (wasmmodule-mems m) 0)) (wasmconfig-max-pages cfg)))
            (r/Err "wasm: memory size exceeds max-pages"))
           (t
