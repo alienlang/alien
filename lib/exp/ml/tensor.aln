@@ -359,10 +359,10 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Unwraps a (cons 'ok val) result from exp.ml.shape or raises an error.
-  (def- unwrap-shape-res ((fn-name str) (res (pair sym any))) -> any
+  (def- unwrap-shape-res ((fn-name str) (res any)) -> any
     (if (eq (car res) 'ok)
       (cdr res)
-      (error (cat fn-name (cat ": " (cdr res))))))
+      (error (cat fn-name (cat ": " (str (cdr res)))))))
 
   ;; Reshapes a Tensor, materializing first if non-contiguous.
   (def t-reshape ((t Tensor) (new-shape (list i64))) -> Tensor
