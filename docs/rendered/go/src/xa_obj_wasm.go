@@ -779,7 +779,7 @@ func xaObjWasmEmit(spec any) any {
 		(!(datas == nil)),
 		a10,
 	)
-	a12 := func() any {
+	__th_1 := func() any {
 		if (names == nil) {
 			return a11
 		} else {
@@ -789,8 +789,8 @@ func xaObjWasmEmit(spec any) any {
 			return xaObjWasmSection(0, xaObjWasmBs(reverse(sub1), content), true, a11)
 		}
 	}()
-	a13 := xaObjWasmEncCustoms(customs, a12)
-	return reverse(a13)
+	__th_2 := xaObjWasmEncCustoms(customs, __th_1)
+	return reverse(__th_2)
 }
 
 // Append custom sections (name, raw string payload).

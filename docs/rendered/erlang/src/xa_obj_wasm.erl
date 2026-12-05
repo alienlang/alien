@@ -590,7 +590,7 @@ xa_obj_wasm_emit(Spec) ->
         (not (Datas =:= nil orelse Datas =:= [])),
         A10
     ),
-    A12 = case (Names =:= nil orelse Names =:= []) of
+    _Th1 = case (Names =:= nil orelse Names =:= []) of
         true -> A11;
         false ->
             Sub = xa_obj_wasm_enc_fnames(Names, 0, xa_obj_wasm_uleb(xa_obj_wasm_len(Names), nil)),
@@ -598,8 +598,8 @@ xa_obj_wasm_emit(Spec) ->
             Content = xa_obj_wasm_name("name", nil),
             xa_obj_wasm_section(0, xa_obj_wasm_bs(lists:reverse(Sub1), Content), true, A11)
     end,
-    A13 = xa_obj_wasm_enc_customs(Customs, A12),
-    lists:reverse(A13).
+    _Th2 = xa_obj_wasm_enc_customs(Customs, _Th1),
+    lists:reverse(_Th2).
 
 %% Append custom sections (name, raw string payload).
 xa_obj_wasm_enc_customs(Cs, Acc) ->

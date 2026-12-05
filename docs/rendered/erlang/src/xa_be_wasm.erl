@@ -1309,18 +1309,16 @@ xa_be_wasm_thunk_slot(Name, Mc) ->
     Hit = maps:get(Name, maps:get("thunks", Mc, nil), nil),
     case (not (Hit =:= nil orelse Hit =:= [])) of
         true -> al_cons(Hit, Mc);
-        false ->
-            case al_null(xa_be_wasm_fn_info(Name, Mc)) of
-                true -> error(("xa-be-wasm: address of unknown function " ++ al_str(Name)));
-                false ->
-                    K = al_wrap((maps:get("nthunk", Mc, nil) + 1)),
-                    al_cons(K, begin
+        false -> case al_null(xa_be_wasm_fn_info(Name, Mc)) of
+            true -> error(("xa-be-wasm: address of unknown function " ++ al_str(Name)));
+            false -> K = al_wrap((maps:get("nthunk", Mc, nil) + 1)),
+            al_cons(K, begin
     _Th1 = Mc,
     _Th2 = xa_be_wasm_mput("nthunk", K, _Th1),
     _Th3 = xa_be_wasm_mput("thunks", al_put(maps:get("thunks", Mc, nil), Name, K), _Th2),
     xa_be_wasm_mput("thunk-ord", al_cons(Name, maps:get("thunk-ord", Mc, nil)), _Th3)
 end)
-            end
+        end
     end.
 
 %% Resolve a code label (xfn_N / runtime routine label) to its AIR function name, or nil for data labels.
@@ -1490,27 +1488,24 @@ xa_be_wasm_emit_call_core(Nm, Cargs, Fx, Mc, Acc) ->
     Info = xa_be_wasm_fn_info(Nm, Mc),
     case (Info =:= nil orelse Info =:= []) of
         true -> error(("unsupported on wasm32: call to unknown function " ++ al_str(Nm)));
-        false ->
-            case al_truthy(xa_be_wasm_variadic_p(Nm, Mc)) of
-                true ->
-                    R = xa_be_wasm_stage(Cargs, 0, Fx, Mc, Acc),
-                    A1 = begin
-                        _Th1 = al_car(R),
-                        _Th2 = xa_obj_wasm_i64_const(xa_list_len(Cargs), _Th1),
-                        _Th3 = xa_be_wasm_argv32(Fx, _Th2),
-                        _Th4 = xa_obj_wasm_op(173, _Th3),
-                        xa_obj_wasm_call(al_nth(0, Info), _Th4)
-                    end,
-                    [xa_be_wasm_clear_stage(xa_list_len(Cargs), Fx, A1), al_cdr(R), xa_be_wasm_info_rvt(Info), Info];
-                false ->
-                    Pv = xa_be_wasm_info_pvts(Info),
-                    _ = case (not (xa_list_len(Pv) =:= xa_list_len(Cargs))) of
-                        true -> error(("xa-be-wasm: arity mismatch calling " ++ (al_str(Nm) ++ (" from " ++ al_str(maps:get("name", Fx, nil))))));
-                        false -> true
-                    end,
-                    R_1 = xa_be_wasm_ops(Cargs, Pv, Fx, Mc, Acc),
-                    [xa_obj_wasm_call(al_nth(0, Info), al_car(R_1)), al_cdr(R_1), xa_be_wasm_info_rvt(Info), Info]
-            end
+        false -> case al_truthy(xa_be_wasm_variadic_p(Nm, Mc)) of
+            true -> R = xa_be_wasm_stage(Cargs, 0, Fx, Mc, Acc),
+            A1 = begin
+                _Th1 = al_car(R),
+                _Th2 = xa_obj_wasm_i64_const(xa_list_len(Cargs), _Th1),
+                _Th3 = xa_be_wasm_argv32(Fx, _Th2),
+                _Th4 = xa_obj_wasm_op(173, _Th3),
+                xa_obj_wasm_call(al_nth(0, Info), _Th4)
+            end,
+            [xa_be_wasm_clear_stage(xa_list_len(Cargs), Fx, A1), al_cdr(R), xa_be_wasm_info_rvt(Info), Info];
+            false -> Pv = xa_be_wasm_info_pvts(Info),
+            _ = case (not (xa_list_len(Pv) =:= xa_list_len(Cargs))) of
+                true -> error(("xa-be-wasm: arity mismatch calling " ++ (al_str(Nm) ++ (" from " ++ al_str(maps:get("name", Fx, nil))))));
+                false -> true
+            end,
+            R_1 = xa_be_wasm_ops(Cargs, Pv, Fx, Mc, Acc),
+            [xa_obj_wasm_call(al_nth(0, Info), al_car(R_1)), al_cdr(R_1), xa_be_wasm_info_rvt(Info), Info]
+        end
     end.
 
 %% Lower call / call.u / call.rt: spill live vals, call, receive results, reload.
@@ -4148,11 +4143,10 @@ xa_be_wasm_scan_insts(Insts, I, N, Mc, S, R, Am, Fpp) ->
 xa_be_wasm_has_back_p(Infos, I, N) ->
     case (I >= N) of
         true -> nil;
-        false ->
-            case al_truthy(xa_be_wasm_any_le(al_nth(0, maps:get(I, Infos, nil)), I)) of
-                true -> true;
-                false -> xa_be_wasm_has_back_p(Infos, al_wrap((I + 1)), N)
-            end
+        false -> case al_truthy(xa_be_wasm_any_le(al_nth(0, maps:get(I, Infos, nil)), I)) of
+            true -> true;
+            false -> xa_be_wasm_has_back_p(Infos, al_wrap((I + 1)), N)
+        end
     end.
 
 %% Is any element <= i?
@@ -6084,27 +6078,24 @@ end);
         false -> case (al_car(Bs) =:= 0) of
             true -> case (Cur =:= nil orelse Cur =:= []) of
                 true -> xa_be_wasm_segments(al_cdr(Bs), al_wrap((Pos + 1)), nil, CurStart, 0, Acc);
-                false ->
-                    case (al_wrap((Zrun + 1)) >= 64) of
-                        true ->
-                            xa_be_wasm_segments(
-                                al_cdr(Bs),
-                                al_wrap((Pos + 1)),
-                                nil,
-                                0,
-                                0,
-                                al_cons([CurStart, lists:reverse(xa_be_wasm_drop_n(Cur, Zrun))], Acc)
-                            );
-                        false ->
-                            xa_be_wasm_segments(
-                                al_cdr(Bs),
-                                al_wrap((Pos + 1)),
-                                al_cons(0, Cur),
-                                CurStart,
-                                al_wrap((Zrun + 1)),
-                                Acc
-                            )
-                    end
+                false -> case (al_wrap((Zrun + 1)) >= 64) of
+                    true -> xa_be_wasm_segments(
+                        al_cdr(Bs),
+                        al_wrap((Pos + 1)),
+                        nil,
+                        0,
+                        0,
+                        al_cons([CurStart, lists:reverse(xa_be_wasm_drop_n(Cur, Zrun))], Acc)
+                    );
+                    false -> xa_be_wasm_segments(
+                        al_cdr(Bs),
+                        al_wrap((Pos + 1)),
+                        al_cons(0, Cur),
+                        CurStart,
+                        al_wrap((Zrun + 1)),
+                        Acc
+                    )
+                end
             end;
             false -> case (Cur =:= nil orelse Cur =:= []) of
                 true -> xa_be_wasm_segments(al_cdr(Bs), al_wrap((Pos + 1)), [al_car(Bs)], Pos, 0, Acc);
