@@ -1909,9 +1909,9 @@ pub fn xar_render_builtin_expr(expr: Val, env: Val, stbl: Val, lang: Val) -> Val
         }
     } else {
         let raw_hd = hd.to_string();
-        let btv = (if (lang == "rust") { xar_rust_call_bound_tv(raw_hd, args, stbl) } else { None });
+        let btv = (if (lang == "rust") { xar_rust_call_bound_tv_in(raw_hd, args, env, stbl) } else { None });
         let fn_ = if (!btv.is_none()) {
-            concat(btv, "::", xar_sanitize_ident(raw_hd, "rust", xar_env_kw(env)))
+            concat(btv, "::", xar_sanitize_ident(xar_key_base(raw_hd), "rust", xar_env_kw(env)))
         } else {
             xar_env_lookup_in_opt(raw_hd, env, stbl, lang, None)
         };
@@ -1926,8 +1926,7 @@ pub fn xar_render_builtin_expr(expr: Val, env: Val, stbl: Val, lang: Val) -> Val
             stbl.contains_key("__has_traits") &&
             xar_env_rmap(env).get(raw_hd).is_none() &&
             al_truthy({
-                let mlow = string_downcase(raw_hd);
-                let tl = xar_method_trait(mlow, stbl);
+                let (tl, mlow) = xar_method_trait_in(raw_hd, env, stbl);
                 (if (!tl.is_none()) { xar_trait_owns_method_p(tl, mlow, stbl) } else { None })
             })) { xar_rust_coerce_trait_str_args(args, vals1, stbl, None) } else { vals1 }) });
         xar_fmt_delim(concat(fn_, "("), ")", vals, xar_lang_unit(lang), None, 100)

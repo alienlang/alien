@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 1101 fns, 0 structs | 125 effectful]
+// [Alien pure view (rust) | 1103 fns, 0 structs | 125 effectful]
 // effects: sys-exec=2, xa-jit-call=3, io=5
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -8888,8 +8888,46 @@ pub fn xa_umac_priv_pack(ks: Val, privmap: Val, acc: Val) -> Val {
     }
 }
 
-/// Compile a wave of ready macros plus the generated `__xam_is`, `__xam_call`, `__xam_defids`, `__xam_priv_mod`, and `__xam_mac_mod` dispatchers.
-pub fn xa_umac_compile_ready(ready: Val, idx: Val, fns_acc: Val, disp_acc: Val, is_acc: Val, ids_acc: Val, privmap: Val, authcounts: Val, mmod_acc: Val) -> Val {
+/// Collect lowercase names of `defmacro` forms appearing before `__xa_xao_unit_sep__` in an XAO prelude-prefixed wave.
+pub fn xa_xao_before_sep_macs(forms: Val, acc: Val) -> Val {
+    if forms.is_none() {
+        None
+    } else {
+        let f = head(forms);
+        if (pairp(f) && (head(f) == sym("__xa_xao_unit_sep__"))) {
+            acc
+        } else if (al_truthy(xa_umac_form_is_defmacro_p(f)) && pairp(tail(f)) && symbolp(nth(1, f))) {
+            xa_xao_before_sep_macs(tail(forms), xa_avl_put(string_downcase((nth(1, f)).to_string()), true, acc))
+        } else {
+            xa_xao_before_sep_macs(tail(forms), acc)
+        }
+    }
+}
+
+/// Replace the `authcounts` slot of the first `__xa_mod_priv_meta` record in `forms` after ready macros consume their slots.
+pub fn xa_mod_update_privmeta(forms: Val, authcounts: Val, acc: Val) -> Val {
+    if forms.is_none() {
+        reverse(acc)
+    } else {
+        let f = head(forms);
+        if (pairp(f) &&
+            symbolp(head(f)) &&
+            (string_downcase(head(f).to_string()) == "__xa_mod_priv_meta") &&
+            pairp(tail(f)) &&
+            pairp(tail(tail(f)))) {
+            xa_append_fast(
+                reverse(cons(vec![sym("__xa_mod_priv_meta"), nth(1, f), authcounts], acc)),
+                tail(forms)
+            )
+        } else {
+            xa_mod_update_privmeta(tail(forms), authcounts, cons(f, acc))
+        }
+    }
+}
+
+/// Compile a wave of ready macros plus the generated `__xam_is`, `__xam_call`, `__xam_defids`, `__xam_priv_mod`, and
+/// `__xam_mac_mod` dispatchers, consuming `mac:` authcounts and returning `(compiled-fns . updated-authcounts)`.
+pub fn xa_umac_compile_ready(ready: Val, idx: Val, fns_acc: Val, disp_acc: Val, is_acc: Val, ids_acc: Val, privmap: Val, hasauth: Val, authcounts: Val, pre_mset: Val, mmod_acc: Val) -> Val {
     if ready.is_none() {
         let is_fn = vec![sym("def"), sym("__xam_is"), vec![sym("h")], cons(sym("or"), reverse(is_acc))];
         let disp_fn = vec![
@@ -8922,7 +8960,7 @@ pub fn xa_umac_compile_ready(ready: Val, idx: Val, fns_acc: Val, disp_acc: Val, 
             vec![sym("h")],
             (if (mstr.len() == 0) { None } else { vec![sym("__xam_tbl_get"), mstr, sym("h")] })
         ];
-        xa_append_fast(reverse(fns_acc), vec![is_fn, disp_fn, ids_fn, pmod_fn, mmod_fn])
+        cons(xa_append_fast(reverse(fns_acc), vec![is_fn, disp_fn, ids_fn, pmod_fn, mmod_fn]), authcounts)
     } else {
         let mf = head(ready);
         let mname = string_downcase((nth(1, mf)).to_string());
@@ -8932,19 +8970,24 @@ pub fn xa_umac_compile_ready(ready: Val, idx: Val, fns_acc: Val, disp_acc: Val, 
         let icl = vec![sym("equal"), sym("h"), mname];
         let mids = xa_umac_mg_ids_loop(vec![tail(tail(tail(mf)))], None);
         let idcl = vec![vec![sym("equal"), sym("h"), mname], vec![sym("quote"), mids]];
-        let ownm0 = xa_mod_priv_of_fn(mname);
-        let ownm = if ((!ownm0.is_none()) &&
-                (authcounts.is_none() || (!(xa_avl_get(concat("mac:", mname), authcounts)).is_none()))) {
-            ownm0
+        let is_pre = ((!pre_mset.is_none()) && (!(xa_avl_get(mname, pre_mset)).is_none()));
+        let is_xamp = xa_mod_xam_mangled_p(mname);
+        let ownm0 = (if (al_truthy(is_pre) || al_truthy(is_xamp)) { None } else { xa_mod_priv_of_fn(mname) });
+        let mkey = (if ((!ownm0.is_none()) && al_truthy(hasauth)) { concat("mac:", mname) } else { None });
+        let mhit = (if mkey.is_none() { None } else { xa_avl_get(mkey, authcounts) });
+        let _redef = if ((!mhit.is_none()) && (tail(mhit) <= 0)) {
+            panic!("{}", concat("Module error: identifier cannot contain '/': ", (nth(1, mf)).to_string()))
         } else {
-            None
+            true
         };
+        let ownm = (if ((!mhit.is_none()) && (tail(mhit) > 0)) { ownm0 } else { None });
+        let ac2 = (if ownm.is_none() { authcounts } else { xa_avl_put(mkey, (tail(mhit) - 1), authcounts) });
         let nmmod = if ownm.is_none() {
             mmod_acc
         } else {
             cons(ownm, cons("\t", cons(mname, cons("\n", mmod_acc))))
         };
-        xa_umac_compile_ready(tail(ready), (idx + 1), cons(fdef, fns_acc), cons(dcl, disp_acc), cons(icl, is_acc), cons(idcl, ids_acc), privmap, authcounts, nmmod)
+        xa_umac_compile_ready(tail(ready), (idx + 1), cons(fdef, fns_acc), cons(dcl, disp_acc), cons(icl, is_acc), cons(idcl, ids_acc), privmap, hasauth, ac2, pre_mset, nmmod)
     }
 }
 
@@ -9832,12 +9875,16 @@ pub fn xa_umac_plan_pass_if(forms: Val, allow_pre: Val, ifm: Val) -> Val {
         let _xchk2 = xa_umac_chk_no_xam_in(helpers, allow_pre);
         let pm_info = xa_mod_find_privmeta(forms, None, None, None, None);
         let privmap = nth(1, pm_info);
-        let authcounts = (if al_truthy(nth(2, pm_info)) { nth(3, pm_info) } else { None });
-        let mac_fns = xa_umac_compile_ready(ready, 0, None, None, None, None, privmap, authcounts, None);
+        let hasauth = nth(2, pm_info);
+        let authcounts = (if al_truthy(hasauth) { nth(3, pm_info) } else { None });
+        let pre_mset = (if al_truthy(allow_pre) { xa_xao_before_sep_macs(forms, None) } else { None });
+        let cr_macs = xa_umac_compile_ready(ready, 0, None, None, None, None, privmap, hasauth, authcounts, pre_mset, None);
+        let mac_fns = head(cr_macs);
+        let forms2 = (if al_truthy(hasauth) { xa_mod_update_privmeta(forms, tail(cr_macs), None) } else { forms });
         let walker = xa_std_parse_lisp(xa_umac_walker_src());
         let bundle = xa_append_fast(helpers, xa_append_fast(mac_fns, walker));
         let rset = xa_umac_ready_set(ready, None);
-        let part = xa_umac_partition(forms, rset, 0, None, None);
+        let part = xa_umac_partition(forms2, rset, 0, None, None);
         cons(true, vec![bundle, head(part), tail(part), rset, helpers])
     }
 }
@@ -10971,12 +11018,16 @@ pub fn xa_xao_run_base_waves(forms: Val, base_mset: Val, start_id: Val, pass_num
             let _xchk2 = xa_umac_chk_no_xam_in(helpers, allow_pre);
             let pm_info = xa_mod_find_privmeta(forms, None, None, None, None);
             let privmap = nth(1, pm_info);
-            let authcounts = (if al_truthy(nth(2, pm_info)) { nth(3, pm_info) } else { None });
-            let mac_fns = xa_umac_compile_ready(ready, 0, None, None, None, None, privmap, authcounts, None);
+            let hasauth = nth(2, pm_info);
+            let authcounts = (if al_truthy(hasauth) { nth(3, pm_info) } else { None });
+            let pre_mset = (if al_truthy(allow_pre) { xa_xao_before_sep_macs(forms, None) } else { None });
+            let cr_macs = xa_umac_compile_ready(ready, 0, None, None, None, None, privmap, hasauth, authcounts, pre_mset, None);
+            let mac_fns = head(cr_macs);
+            let forms2 = (if al_truthy(hasauth) { xa_mod_update_privmeta(forms, tail(cr_macs), None) } else { forms });
             let walker = xa_std_parse_lisp(xa_umac_walker_src());
             let bundle = xa_append_fast(helpers, xa_append_fast(mac_fns, walker));
             let rset = xa_umac_ready_set(ready, None);
-            let part = xa_umac_partition(forms, rset, 0, None, None);
+            let part = xa_umac_partition(forms2, rset, 0, None, None);
             let smgs = xa_umac_mg_uniq_loop(vec![forms], None, None);
             let bres = xa_umac_exec_batches(bundle, tail(part), start_id, 0, None, true, 512, left, rset, smgs);
             if head(bres).is_none() {

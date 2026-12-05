@@ -7,9 +7,10 @@
   (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))
   (impl (Ord str) (def cmp ((x str) (y str)) -> i64 (- (len x) (len y))))
   (def- (ins (a Ord)) ((x a) (xs (list a))) -> (list a)
-    (if (null xs)
-      (list x)
-      (if (<= (cmp x (car xs)) 0) (cons x xs) (cons (car xs) (ins x (cdr xs))))))
+    (cond
+      ((null xs) (list x))
+      ((<= (cmp x (car xs)) 0) (cons x xs))
+      (t (cons (car xs) (ins x (cdr xs))))))
   (def (merge-sort (a Ord)) ((xs (list a))) -> (list a)
     (if (null xs) nil (ins (car xs) (merge-sort (cdr xs))))))
 (import m)
