@@ -1237,6 +1237,24 @@ func xaBuiltinInfoFfi(name any) any {
 		return []any{2, "rt_ffi_read_f64", "rt_clo_ffi_read_f64"}
 	} else if alEqual(name, "ffi-write-f64") {
 		return []any{3, "rt_ffi_write_f64", "rt_clo_ffi_write_f64"}
+	} else if alEqual(name, "ffi-read-u8") {
+		return []any{2, "rt_ffi_read_u8", "rt_clo_ffi_read_u8"}
+	} else if alEqual(name, "ffi-write-u8") {
+		return []any{3, "rt_ffi_write_u8", "rt_clo_ffi_write_u8"}
+	} else if alEqual(name, "ffi-memcpy") {
+		return []any{3, "rt_ffi_memcpy", "rt_clo_ffi_memcpy"}
+	} else if alEqual(name, "ffi-memset") {
+		return []any{3, "rt_ffi_memset", "rt_clo_ffi_memset"}
+	} else if alEqual(name, "ffi-read-f64-vec") {
+		return []any{2, "rt_ffi_read_f64_vec", "rt_clo_ffi_read_f64_vec"}
+	} else if alEqual(name, "ffi-read-f64-vec-into!") {
+		return []any{3, "rt_ffi_read_f64_vec_into", "rt_clo_ffi_read_f64_vec_into"}
+	} else if alEqual(name, "ffi-write-f64-vec") {
+		return []any{3, "rt_ffi_write_f64_vec", "rt_clo_ffi_write_f64_vec"}
+	} else if alEqual(name, "ffi-read-i64-vec") {
+		return []any{2, "rt_ffi_read_i64_vec", "rt_clo_ffi_read_i64_vec"}
+	} else if alEqual(name, "ffi-write-i64-vec") {
+		return []any{3, "rt_ffi_write_i64_vec", "rt_clo_ffi_write_i64_vec"}
 	} else {
 		return nil
 	}
@@ -3729,13 +3747,24 @@ func xaTypBuiltinRetFix(hname any, argc any) any {
 			"u8-vec-ref",
 			"ffi-ptr-add",
 			"ffi-read-i64",
+			"ffi-read-u8",
 		)) {
 			return 1
 		} else {
 			return 0
 		}
 	} else if alEqual(argc, 3) {
-		if alTruthy(xaStrIn(hname, "string-find", "bytes-find-byte", "u8-vec-find", "ffi-write-bytes")) {
+		if alTruthy(xaStrIn(
+			hname,
+			"string-find",
+			"bytes-find-byte",
+			"u8-vec-find",
+			"ffi-write-bytes",
+			"ffi-memcpy",
+			"ffi-memset",
+			"ffi-write-f64-vec",
+			"ffi-write-i64-vec",
+		)) {
 			return 1
 		} else {
 			return 0
@@ -3877,7 +3906,9 @@ func xaTypBuiltinRet(hname any, argc any) any {
 				return "f64"
 			} else if ((alEqual(argc, 1) && alEqual(hname, "f64-vec-from-list")) ||
 				(alEqual(argc, 2) && alTruthy(xaStrIn(hname, "f64-vec-add", "f64-vec-mul", "f64-vec-scale"))) ||
-				(alEqual(argc, 3) && alTruthy(xaStrIn(hname, "f64-vec-axpy", "f64-vec-set")))) {
+				(alEqual(argc, 2) && alEqual(hname, "ffi-read-f64-vec")) ||
+				(alEqual(argc, 3) &&
+					alTruthy(xaStrIn(hname, "f64-vec-axpy", "f64-vec-set", "ffi-read-f64-vec-into!")))) {
 				return "f64-vec"
 			} else if ((alEqual(argc, 1) && alEqual(hname, "f32-vec-from-list")) ||
 				(alEqual(argc, 2) && alTruthy(xaStrIn(hname, "f32-vec-make", "f32-vec-add", "f32-vec-scale"))) ||
@@ -3885,6 +3916,7 @@ func xaTypBuiltinRet(hname any, argc any) any {
 				return "f32-vec"
 			} else if ((alEqual(argc, 2) && alEqual(hname, "i64-vec-make")) ||
 				(alEqual(argc, 1) && alEqual(hname, "i64-vec-from-list")) ||
+				(alEqual(argc, 2) && alEqual(hname, "ffi-read-i64-vec")) ||
 				(alEqual(argc, 3) && alEqual(hname, "i64-vec-set"))) {
 				return "i64-vec"
 			} else if ((alEqual(argc, 1) && alEqual(hname, "i32-vec-from-list")) ||
@@ -22328,7 +22360,16 @@ func xaOpRequiredCap(hname0 any) any {
 				alEqual(nm, "ffi-read-i64") ||
 				alEqual(nm, "ffi-write-i64") ||
 				alEqual(nm, "ffi-read-f64") ||
-				alEqual(nm, "ffi-write-f64")) {
+				alEqual(nm, "ffi-write-f64") ||
+				alEqual(nm, "ffi-read-u8") ||
+				alEqual(nm, "ffi-write-u8") ||
+				alEqual(nm, "ffi-memcpy") ||
+				alEqual(nm, "ffi-memset") ||
+				alEqual(nm, "ffi-read-f64-vec") ||
+				alEqual(nm, "ffi-read-f64-vec-into!") ||
+				alEqual(nm, "ffi-write-f64-vec") ||
+				alEqual(nm, "ffi-read-i64-vec") ||
+				alEqual(nm, "ffi-write-i64-vec")) {
 				return "ffi"
 			} else {
 				return nil

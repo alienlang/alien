@@ -2945,6 +2945,24 @@ function xaAirLRtBuiltinLo(hn) {
     return [2n, 2n, "rt_ffi_read_f64", "ffi"];
   } else if (al_equal(hn, "ffi-write-f64")) {
     return [3n, 3n, "rt_ffi_write_f64", "ffi"];
+  } else if (al_equal(hn, "ffi-read-u8")) {
+    return [2n, 2n, "rt_ffi_read_u8", "ffi"];
+  } else if (al_equal(hn, "ffi-write-u8")) {
+    return [3n, 3n, "rt_ffi_write_u8", "ffi"];
+  } else if (al_equal(hn, "ffi-memcpy")) {
+    return [3n, 3n, "rt_ffi_memcpy", "ffi"];
+  } else if (al_equal(hn, "ffi-memset")) {
+    return [3n, 3n, "rt_ffi_memset", "ffi"];
+  } else if (al_equal(hn, "ffi-read-f64-vec")) {
+    return [2n, 2n, "rt_ffi_read_f64_vec", "ffi"];
+  } else if (al_equal(hn, "ffi-read-f64-vec-into!")) {
+    return [3n, 3n, "rt_ffi_read_f64_vec_into", "ffi"];
+  } else if (al_equal(hn, "ffi-write-f64-vec")) {
+    return [3n, 3n, "rt_ffi_write_f64_vec", "ffi"];
+  } else if (al_equal(hn, "ffi-read-i64-vec")) {
+    return [2n, 2n, "rt_ffi_read_i64_vec", "ffi"];
+  } else if (al_equal(hn, "ffi-write-i64-vec")) {
+    return [3n, 3n, "rt_ffi_write_i64_vec", "ffi"];
   } else if (al_equal(hn, "cli-args")) {
     return [0n, 0n, "rt_b_cli_args", "io"];
   } else if (al_equal(hn, "append-file")) {
