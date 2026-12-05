@@ -5,7 +5,8 @@
 ;;; pthread trampoline, no posix_spawn / JIT symbols on iOS), checks the Darwin arm64 struct layouts the PAL
 ;;; relies on with clang -target arm64-apple-macos14 (plus the real SDK headers when $SDKROOT is set), checks the
 ;;; Darwin fcntl bridge maps F_DUPFD_CLOEXEC 1030 -> 67, requires zero undefined internal (_rt_* / _xa_*) symbols in
-;;; every Apple object, and runs an AArch64 Linux static ELF under qemu-aarch64.
+;;; every Apple object, checks JIT host objects carry the `__xa_arch_a64` rt_jit_symtab and xa_exports_table, runs
+;;; the Mach-O emitter under stage0_vm, and runs an AArch64 Linux static ELF under qemu-aarch64.
 ;;; Every optional tool is preflighted; a missing one prints [SKIP] and never counts as a pass.
 
 (import exp.sh :as sh)
@@ -198,6 +199,44 @@
   (cat
     "(def p2b-sq ((n i64)) -> i64 (fx* n n))\n"
     "(export-c \"ios_sq\" p2b-sq ((n i64)) -> i64)\n"))
+
+;; JIT host program: it defines the JIT compiler entry points the host runtime resolves by name through
+;; xa_exports_table, and calls xa-jit-call, so its object must carry the `__xa_arch_a64` rt_jit_symtab.
+(def p2b-jit-src () -> str
+  (cat
+    "(def xa-jit-compile (forms syms base) (list forms syms base))\n"
+    "(def xa-jit-compile-sandbox (forms syms base caps) (list forms syms base caps))\n"
+    "(def xa-cli-main () (!io !jit)\n"
+    "  (print (str (xa-jit-call (quote ((def f (x) (+ x 1)))) \"f\" (list 41))))\n"
+    "  0)\n"))
+
+;; True when a JIT host object's bytes carry the rt_jit_symtab architecture sentinel, host runtime symbol names (only
+;; the symtab stores them as C strings) and the exported JIT entry point names.
+(def p2b-jit-tables-p ((bytes str)) -> bool
+  (p2b-all-p bytes (p2b-nul-wrap (list "__xa_arch_a64" "rt_gc_entry" "rt_b_cons" "rt_jit_invoke_tramp"
+                                       "xa-jit-compile" "xa-jit-compile-sandbox")
+                     nil)))
+
+;; Wrap each name in NUL bytes so a search matches only a whole C string.
+(def p2b-nul-wrap ((names (list str)) (acc (list str))) -> (list str)
+  (if (null names)
+    (reverse acc)
+    (let ((z (bytes-byte 0)))
+      (p2b-nul-wrap (cdr names) (cons (cat z (cat (car names) z)) acc)))))
+
+;; True when `llvm-readobj --sections` reports a __data section with at least n relocations (Mach-O).
+(def p2b-data-relocs-ge-p ((ro str) (n i64)) -> bool
+  (let* ((k (string-find ro "Name: __data " 0))
+         (m (if (fx< k 0) -1 (string-find ro "RelocationCount: " k)))
+         (e (if (fx< m 0) -1 (string-find ro "\n" m)))
+         (v (if (fx< e 0) nil (string-to-number (sub ro (fx+ m 17) e)))))
+    (and (numberp v) (fx>= v n))))
+
+;; Concatenate src/xa_compiler_all.aln and the WS-4 Mach-O test into one Stage-0 VM script.
+(def p2b-write-s0-script ((path str)) -> bool (!fs !fs-ro)
+  (progn
+    (write-file path (cat (read-file "src/xa_compiler_all.aln") (read-file "tests/multi_target/ws4_macho_test.aln")))
+    (p2b-nonempty-p path)))
 
 ;; AArch64 Linux program run under qemu-aarch64: stat, list-dir of a populated directory, par-let.
 (def p2b-a64-live-src ((dir-path str)) -> str
@@ -456,13 +495,48 @@
                             nil)))
                  (if (null bad) nil (print-err (cat "  [UNDEF] " (str bad))))
                  (p2b-check c5 "zero undefined _rt_* / _xa_* / _acr_* symbols in all 14 Apple objects (C3, C4)" (null bad)))))
+         ;; JIT host objects: rt_jit_symtab (`__xa_arch_a64` + host runtime symbols) and xa_exports_table.
+         (jit-aln (cat tmp "/jit.aln"))
+         (_w9 (write-file jit-aln (p2b-jit-src)))
+         (jit-obj (cat tmp "/darwin_jit.o"))
+         (jit-elf (cat tmp "/a64linux_jit.o"))
+         (b-jit (p2b-build (list alien "--target" "aarch64-apple-darwin" "--file" jit-aln "--out-obj" jit-obj) jit-obj))
+         (b-jite (p2b-build (list alien "--target" "aarch64-linux" "--file" jit-aln "--out-obj" jit-elf) jit-elf))
+         (j1 (p2b-check c6 "darwin JIT host .o carries __xa_arch_a64 rt_jit_symtab + xa_exports_table JIT entry names"
+               (and b-jit (p2b-jit-tables-p (read-file jit-obj))
+                    (not (p2b-has-p (read-file pure-obj) "__xa_arch_a64")))))
+         (j2 (p2b-check j1 "aarch64-linux JIT host .o carries __xa_arch_a64 rt_jit_symtab + xa_exports_table JIT entry names"
+               (and b-jite (p2b-jit-tables-p (read-file jit-elf)))))
+         (j3 (if (or (not has-nm) (not has-od))
+               (p2b-skip j2 "darwin JIT host .o symbol/svc/relocation audit" "llvm-nm/llvm-objdump")
+               (let* ((ro-tool (p2b-tool (list "llvm-readobj" "llvm-readobj-19" "llvm-readobj-18" "llvm-readobj-17")))
+                      (ro (if (p2b-file-p ro-tool) (nth 1 (p2b-run (list ro-tool "--sections" jit-obj))) ""))
+                      (g-elf (nth 1 (p2b-run (list nm jit-elf))))
+                      (d-jit (nth 1 (p2b-run (list od "-d" "--no-show-raw-insn" jit-obj)))))
+                 (p2b-check j2 (cat "darwin JIT host .o: 0 undefined _rt_*/_xa_*, 0 svc, >= 2000 __data relocs "
+                                    "(rt_jit_symtab), ELF defines rt_jit_symtab + xa_exports_table")
+                   (and b-jit b-jite (null (p2b-undef-bad nm (list jit-obj jit-elf) nil)) (not (p2b-svc-p d-jit))
+                        (p2b-data-relocs-ge-p ro 2000)
+                        (p2b-all-p g-elf (list " d rt_jit_symtab\n" " d xa_exports_table\n")))))))
+         ;; R13 F1: the Mach-O emitter's .data relocation encoding must stay Stage-0 clean (proper lists only).
+         (cc (p2b-tool (list "cc" "gcc" "clang")))
+         (s0-bin (cat tmp "/stage0_vm"))
+         (s0-aln (cat tmp "/ws4_s0.aln"))
+         (j4 (if (not (p2b-file-p cc))
+               (p2b-skip j3 "stage0_vm runs xa-obj-macho-emit with empty and non-empty .data relocations" "cc")
+               (let* ((bs0 (p2b-build (list cc "-O1" "-std=c11" "-o" s0-bin "tools/bootstrap/stage0_vm.c" "-lm") s0-bin))
+                      (ws0 (and bs0 (p2b-write-s0-script s0-aln)))
+                      (r (if ws0 (p2b-run (list s0-bin s0-aln "(xa-ws4-test-drelocs)")) (list 1 "" "stage0 build failed"))))
+                 (if (fx= (nth 0 r) 0) nil (print-err (nth 2 r)))
+                 (p2b-check j3 "stage0_vm runs xa-obj-macho-emit with empty and non-empty .data relocations (R13 F1)"
+                   (and (fx= (nth 0 r) 0) (p2b-has-p (nth 1 r) "drelocs_ok"))))))
          (sdk (sh/getenv "SDKROOT"))
          (stc (if (or (not has-clang) (null sdk) (fx= (len sdk) 0))
-                c6
+                j4
                 (let ((r (p2b-run (list clang "-target" "arm64-apple-macos14" "-isysroot" sdk "-fsyntax-only" "-std=c11"
                                     off-c))))
                   (if (not (fx= (nth 0 r) 0)) (print-err (nth 2 r)) nil)
-                  (p2b-check c6 "clang -isysroot $SDKROOT real Apple SDK layout + constant static_asserts (C2)"
+                  (p2b-check j4 "clang -isysroot $SDKROOT real Apple SDK layout + constant static_asserts (C2)"
                     (fx= (nth 0 r) 0))))))
     (print (cat "=== phase2b_apple_test: PASS=" (str (nth 0 stc)) " FAIL=" (str (nth 1 stc))
                 " SKIP=" (str (nth 2 stc)) " ==="))
