@@ -2955,9 +2955,10 @@ func xaAirLQuoteEval(qval any, st any) any {
 	}
 }
 
-// Builtins the lowerer only ever expands inline, so they carry no `rt_clo_*` closure to reference as a value.
-// `fixnump` is the whole list: it compiles to one `h.is fix` tag test on x86-64 and on AArch64 alike and
-// deliberately owns no runtime routine, so naming it as a value is rejected with a message that says so.
+// Builtins the lowerer expands inline rather than via a runtime `rt_clo_*` symbol. `fixnump` is the whole list:
+// direct calls lower to one `h.is fix` tag test on x86-64 and AArch64, and value-position references synthesize
+// a zero-capture pure lambda `(lambda (__xa_fp_x) (__xa_b_fixnump __xa_fp_x))` so `(map fixnump xs)` and
+// Phase 19 builtin parity work without adding a runtime template entry.
 func xaAirLInlineOnlyBuiltinP(bnm any) any {
 	return alEqual(bnm, "fixnump")
 }
@@ -10672,14 +10673,17 @@ func xaAirLEval(expr any, env any, inTail any, wantMv any, kstk any, st any) any
 			r := xaAirLEmit1Attrs("clo", "val", "h.clo.new", []any{[]any{alSym("imm-sym"), nm}}, attrs, st0)
 			return xaAirLReturn([]any{alSym("ok"), alHead(r)}, inTail, wantMv, kstk, alTail(r))
 		} else if (alTruthy(xaAirLBuiltinSymP(bnm)) && alTruthy(xaAirLInlineOnlyBuiltinP(bnm))) {
-			return xaAirLCont(
-				[]any{
-					alSym("err"),
-					alCat("Builtin ", alCat(bnm, alCat(" has no first-class value; call it directly, as (", alCat(bnm, " x)")))),
-				},
-				kstk,
+			lr := xaAirLLowerLambda(
+				[]any{alSym("__xa_fp_x")},
+				[]any{[]any{alSym(alCat("__xa_b_", bnm)), alSym("__xa_fp_x")}},
+				nil,
 				st,
 			)
+			if alTruthy(xaAirErrP(alHead(lr))) {
+				return xaAirLCont([]any{alSym("err"), alTail(alHead(lr))}, kstk, alTail(lr))
+			} else {
+				return xaAirLReturn([]any{alSym("ok"), alTail(alHead(lr))}, inTail, wantMv, kstk, alTail(lr))
+			}
 		} else if alTruthy(xaAirLBuiltinSymP(bnm)) {
 			bi := xaAirLRtBuiltin(bnm)
 			cap0 := func() any { if (bi == nil) { return xaOpRequiredCap(bnm) }; return nth(3, bi) }()

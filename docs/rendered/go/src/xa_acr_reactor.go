@@ -18167,7 +18167,7 @@ func xaAcrReactorV6UdpRoutines() any {
 					},
 					[]any{alSym("set!"), alSym("oct"), []any{alSym("+"), alSym("oct"), 1}},
 				},
-				[]any{alSym("tailcall"), "rt_w1s_str_from_buf", alSym("buf"), alSym("pos")},
+				[]any{alSym("ret"), []any{alSym("call"), "rt_w1s_str_from_buf", alSym("buf"), alSym("pos")}},
 			},
 		},
 		[]any{
@@ -18396,7 +18396,7 @@ func xaAcrReactorV6UdpRoutines() any {
 						},
 						[]any{alSym("set!"), alSym("i"), []any{alSym("+"), alSym("i"), 1}},
 					},
-					[]any{alSym("tailcall"), "rt_w1s_str_from_buf", alSym("buf"), alSym("pos")},
+					[]any{alSym("ret"), []any{alSym("call"), "rt_w1s_str_from_buf", alSym("buf"), alSym("pos")}},
 				},
 			},
 		},

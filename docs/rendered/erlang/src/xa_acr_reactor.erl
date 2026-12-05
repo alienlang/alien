@@ -8497,7 +8497,7 @@ xa_acr_reactor_v6_udp_routines() ->
                     ],
                     ['set!', oct, ['+', oct, 1]]
                 ],
-                [tailcall, "rt_w1s_str_from_buf", buf, pos]
+                [ret, [call, "rt_w1s_str_from_buf", buf, pos]]
             ]
         ],
         [
@@ -8596,7 +8596,7 @@ xa_acr_reactor_v6_udp_routines() ->
                         ],
                         ['set!', i, ['+', i, 1]]
                     ],
-                    [tailcall, "rt_w1s_str_from_buf", buf, pos]
+                    [ret, [call, "rt_w1s_str_from_buf", buf, pos]]
                 ]
             ]
         ],
