@@ -8901,7 +8901,7 @@
     (xa-air-attach-prof-fids-loop (cdr funcs) funs top-fn
       (cons (xa-air-attach-prof-fid-one (car funcs) funs top-fn) acc))))
 
-;; Pre-intern AIR module strings, symbols, and bignums into `cmod` before parallel x86-64 codegen workers fork.
+;; Pre-intern AIR module strings, symbols, bignums and quoted vectors (one quote per `vec` label) before workers fork.
 (def xa-air-preintern-data-loop (items mod)
   (if (null items)
     mod
@@ -8921,7 +8921,7 @@
         ((equal kind "bigint")
          (let ((dec (if (stringp payload) payload (number-to-string payload))))
            (xa-air-preintern-data-loop (cdr items) (cdr (xa-cmod-intern-big dec mod)))))
-        (t (xa-air-preintern-data-loop (cdr items) mod))))))
+        (t (xa-air-preintern-data-loop (cdr items) (xa-cmod-prereg-quote-item it mod)))))))
 
 ;; Compile forms through the AIR frontend, verify AIR-H, and print the textual AIR-H module (`--emit-air`).
 (def xa-emit-air-text (forms caps-str shk o2) (!jit !io !try)
@@ -9281,7 +9281,7 @@
 (def xa-air-par-compile-fns (funcs mod-data fn-lbl-map data-map cmod fast-ra-p sst0)
   (let ((n-air-fns (xa-list-len funcs)))
     (if (and (>= n-air-fns 48) (null (xa-cmod-sandbox-p cmod)))
-      (let* ((cmodp (xa-air-preintern-data-loop mod-data cmod))
+      (let* ((cmodp (xa-cmod-prereg-quote-dm data-map (xa-air-preintern-data-loop mod-data cmod)))
              (cmodw (xa-air-strip-cmod-worker cmodp (xa-cmod-xcmprof cmodp)))
              (nworkers 8)
              (id0 (xa-cmod-xcmid cmodp))
@@ -13317,7 +13317,7 @@
   (make-xa-cmod nil nil (xa-cmod-xcmid mod) (if prof (xa-cmod-xcmfuns mod) nil)
     nil nil nil nil nil (xa-cmod-xcmsyms mod) nil (xa-cmod-xcmstrs mod) nil (xa-cmod-xcmbigs mod) nil
     nil nil nil nil nil nil (xa-cmod-xcmprof mod) (xa-cmod-xcmobjpfx mod) (xa-cmod-xcmpure mod)
-    (xa-cmod-o2-p mod)))
+    (xa-cmod-o2-p mod) (xa-cmod-xcmqlbls mod)))
 
 ;; Fused M4b parallel worker: lowers a slice of defs to AIR, specializes known local closures when inline-p is set,
 ;; registers lifted lambdas, and compiles each function into a packed x86-64 chunk.

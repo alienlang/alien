@@ -11145,7 +11145,7 @@ def xa_air_attach_prof_fids_loop(funcs, funs, top_fn, acc):
     else:
         return xa_air_attach_prof_fids_loop(tail(funcs), funs, top_fn, cons(xa_air_attach_prof_fid_one(head(funcs), funs, top_fn), acc))
 
-# Pre-intern AIR module strings, symbols, and bignums into `cmod` before parallel x86-64 codegen workers fork.
+# Pre-intern AIR module strings, symbols, bignums and quoted vectors (one quote per `vec` label) before workers fork.
 def xa_air_preintern_data_loop(items, mod):
     if (items is None):
         return mod
@@ -11168,7 +11168,7 @@ def xa_air_preintern_data_loop(items, mod):
             dec = (payload if stringp(payload) else number_to_string(payload))
             return xa_air_preintern_data_loop(tail(items), tail(xa_cmod_intern_big(dec, mod)))
         else:
-            return xa_air_preintern_data_loop(tail(items), mod)
+            return xa_air_preintern_data_loop(tail(items), xa_cmod_prereg_quote_item(it, mod))
 
 # Compile forms through the AIR frontend, verify AIR-H, and print the textual AIR-H module (`--emit-air`).
 # !caps: (!jit !io !try)
@@ -11605,7 +11605,7 @@ def xa_air_strip_cmod_worker(cmodp, prof):
 def xa_air_par_compile_fns(funcs, mod_data, fn_lbl_map, data_map, cmod, fast_ra_p, sst0):
     n_air_fns = xa_list_len(funcs)
     if ((n_air_fns >= 48) and (xa_cmod_sandbox_p(cmod) is None)):
-        cmodp = xa_air_preintern_data_loop(mod_data, cmod)
+        cmodp = xa_cmod_prereg_quote_dm(data_map, xa_air_preintern_data_loop(mod_data, cmod))
         cmodw = xa_air_strip_cmod_worker(cmodp, xa_cmod_xcmprof(cmodp))
         nworkers = 8
         id0 = xa_cmod_xcmid(cmodp)
@@ -16168,7 +16168,8 @@ def xa_air_m4b_worker_cmod(mod, prof):
         xa_cmod_xcmprof(mod),
         xa_cmod_xcmobjpfx(mod),
         xa_cmod_xcmpure(mod),
-        xa_cmod_o2_p(mod)
+        xa_cmod_o2_p(mod),
+        xa_cmod_xcmqlbls(mod)
     )
 
 # Fused M4b parallel worker: lowers a slice of defs to AIR, specializes known local closures when inline-p is set,

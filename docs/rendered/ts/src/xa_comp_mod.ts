@@ -13229,7 +13229,7 @@ export function xaAirAttachProfFidsLoop(funcs: unknown, funs: unknown, topFn: un
   }
 }
 
-/** Pre-intern AIR module strings, symbols, and bignums into `cmod` before parallel x86-64 codegen workers fork. */
+/** Pre-intern AIR module strings, symbols, bignums and quoted vectors (one quote per `vec` label) before workers fork. */
 export function xaAirPreinternDataLoop(items: unknown, mod: unknown): unknown {
   if ((items === null)) {
     return mod;
@@ -13254,7 +13254,7 @@ export function xaAirPreinternDataLoop(items: unknown, mod: unknown): unknown {
       const dec = (stringp(payload) ? payload : numberToString(payload));
       return xaAirPreinternDataLoop(tail(items), tail(xaCmodInternBig(dec, mod)));
     } else {
-      return xaAirPreinternDataLoop(tail(items), mod);
+      return xaAirPreinternDataLoop(tail(items), xaCmodPreregQuoteItem(it, mod));
     }
   }
 }
@@ -13769,7 +13769,7 @@ export function xaAirStripCmodWorker(cmodp: unknown, prof: unknown): unknown {
 export function xaAirParCompileFns(funcs: unknown, modData: unknown, fnLblMap: unknown, dataMap: unknown, cmod: unknown, fastRaP: unknown, sst0: unknown): unknown {
   const nAirFns = xaListLen(funcs);
   if (((nAirFns >= 48n) && (xaCmodSandboxP(cmod) === null))) {
-    const cmodp = xaAirPreinternDataLoop(modData, cmod);
+    const cmodp = xaCmodPreregQuoteDm(dataMap, xaAirPreinternDataLoop(modData, cmod));
     const cmodw = xaAirStripCmodWorker(cmodp, xaCmodXcmprof(cmodp));
     const nworkers = 8n;
     const id0 = xaCmodXcmid(cmodp);
@@ -18619,7 +18619,8 @@ export function xaAirM4bWorkerCmod(mod: unknown, prof: unknown): unknown {
     xaCmodXcmprof(mod),
     xaCmodXcmobjpfx(mod),
     xaCmodXcmpure(mod),
-    xaCmodO2P(mod)
+    xaCmodO2P(mod),
+    xaCmodXcmqlbls(mod)
   );
 }
 

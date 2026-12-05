@@ -1700,8 +1700,8 @@
                     (xa-be-x64-emit (list 15 reg lbl))
                     (xa-be-x64-emit (list 11 reg 5)))))
                ((or (equal kind "pair") (equal kind "vec") (equal kind "map"))
-                (let* ((qv (xa-be-x64-norm-qval payload))
-                       (pair (xa-cmod-add-quote qv (nth 2 st)))
+                (let* ((cm (nth 2 st))
+                       (pair (xa-be-x64-data-quote kind a1 payload cm))
                        (lbl (xa-obj-sym "xq_" (car pair) (cdr pair)))
                        (st1 (list (nth 0 st) (nth 1 st) (cdr pair))))
                   (xa-be-x64-emit (list 16 reg lbl) st1)))
@@ -16995,6 +16995,14 @@
       (xa-be-x64-build-data-map-loop (cdr entries)
         (put dm (str (nth 0 d)) (list (str (nth 1 d)) (nth 2 d)))))))
 
+;; `(qid . cm)` for the quote of data label `lbl`: one shared quote per `vec` label, normalized and registered on its first
+;; reference so the out-of-line and every inlined `h.const` load the same object; `pair`/`map` data get one per reference.
+(def xa-be-x64-data-quote (kind lbl payload cm)
+  (if (equal kind "vec")
+    (let ((hit (xa-cmod-quote-lbl-get lbl payload cm)))
+      (if (null hit) (xa-cmod-add-quote-lbl lbl payload (xa-be-x64-norm-qval payload) cm) (cons hit cm)))
+    (xa-cmod-add-quote (xa-be-x64-norm-qval payload) cm)))
+
 ;; Compile every function in an AIR-L module sequentially using a hoisted target descriptor and optional `sv-m`.
 (def xa-be-x64-compile-mod-loop-tgt-sv (funcs fn-lbl-map data-map cmod fast-ra-p check-p target sv-m acc)
   (if (null funcs)
@@ -17474,9 +17482,11 @@
 
 ;; Compile `n` (>= the parallel threshold) non-sandbox functions as up to `k` weight-balanced contiguous chunks over
 ;; `pmap-vec` (the pool claims chunks dynamically; the runtime runs them inline inside an `xa-jit-call`, a sandbox or a
-;; non-main thread), then merge them deterministically.
-(def xa-be-x64-jit-par-compile-irs (funcs n fn-lbl-map data-map cmod fast-ra-p check-p o2-peep-p)
-  (let* ((ws (xa-be-x64-jit-fn-weights funcs nil))
+;; non-main thread), then merge them deterministically. Quoted data labels are registered on the parent module first,
+;; so chunks never build a second quote object for a label another chunk also references.
+(def xa-be-x64-jit-par-compile-irs (funcs n fn-lbl-map data-map cmod0 fast-ra-p check-p o2-peep-p)
+  (let* ((cmod (xa-cmod-prereg-quote-dm data-map cmod0))
+         (ws (xa-be-x64-jit-fn-weights funcs nil))
          (k (xa-be-x64-jit-par-nchunks n))
          (chunks (xa-be-x64-jit-par-split funcs ws k (xa-be-x64-jit-sum ws 0) 0 1 nil nil))
          (tasks (xa-be-x64-jit-par-tasks chunks 0 (xa-cmod-xcmid cmod) cmod fn-lbl-map data-map fast-ra-p check-p
@@ -18886,7 +18896,7 @@
              (xa-cmod-xcmstrord cmod0) (xa-cmod-xcmbigs cmod0) (xa-cmod-xcmbigord cmod0)
              (xa-cmod-xcmquos cmod0) (xa-cmod-xcmdata cmod0) (xa-cmod-xcminline cmod0)
              (xa-cmod-xcmlocals cmod0) (xa-cmod-xcmexports cmod0) (xa-cmod-xcmfixparams cmod0)
-             (xa-cmod-xcmprof cmod0) "_p2_" (xa-cmod-xcmpure cmod0) (xa-cmod-xcmo2 cmod0)))
+             (xa-cmod-xcmprof cmod0) "_p2_" (xa-cmod-xcmpure cmod0) (xa-cmod-xcmo2 cmod0) (xa-cmod-xcmqlbls cmod0)))
          (par-lbl-ok (equal (car (xa-be-x64-new-data-lbl "xjtbl_" (list nil nil par-cmod))) "_p2_xjtbl_1"))
          ;; Negative test: check-ir rejects missing stack guard
          (neg-chk (xa-be-x64-check-ir (list (list 0 "xfn_bad") (list 21)) t 2))

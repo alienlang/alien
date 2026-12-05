@@ -9,6 +9,9 @@
 ;;;   * IEEE-754 NaN, +Inf, -Inf, and -0.0 propagation.
 ;;;   * -O1 == -O2 == GC64K parity on x86-64.
 ;;;   * AArch64 --target aarch64-linux cross-compile + live execution under qemu-aarch64 when present.
+;;;   * Win64 --target x86-64-pc-windows-msvc COFF builds (-O1/-O2): Win64 allocates only xmm0..xmm5, so
+;;;     rt_pal_f64_dot_norm_avx runs rt_pal_f64_dot_avx twice there; an x86-64 run proves that form is
+;;;     bit-identical to the fused 8-accumulator kernel for n=0..300 at two alignments and around 2^16.
 ;;;   * Head-to-head 325,885 x 128-dim cosine-KNN dot+norm microbenchmark vs gcc -O3.
 ;;; Usage: [ALIEN_MT_TMPDIR=dir] ./tests/multi_target/simd_ffi_dot_test.aln
 
@@ -316,6 +319,32 @@
     "  return 0;\n"
     "}\n"))
 
+;; Standalone x86-64 program: (ffi-f64-dot-norm-ptr a b n) must equal (ffi-f64-dot-ptr a b n) and (ffi-f64-dot-ptr b b n)
+;; bit for bit (compared as 8-byte strings), which is exactly how the Win64 rt_pal_f64_dot_norm_avx computes it.
+(def sd-bitwise-src () -> str
+  (cat
+    "(def lcg ((s i64)) -> i64 (fxand (fx+ (fx* s 1103515245) 12345) 2147483647))\n"
+    "(def fill ((p int) (i int) (n int) (s i64)) -> i64 !ffi\n"
+    "  (if (fx>= i n) s\n"
+    "    (let* ((s1 (lcg s))\n"
+    "           (x (f64- (f64/ (f64 (fxand s1 1048575)) 524288.0) 1.0)))\n"
+    "      (ffi-write-f64 p (fx* i 8) (f64* x (if (fx= (fxand i 7) 3) 1e-3 3.25)))\n"
+    "      (fill p (fx+ i 1) n s1))))\n"
+    "(def bits ((tmp int) (x f64)) -> any !ffi (progn (ffi-write-f64 tmp 0 x) (ffi-read-bytes tmp 8)))\n"
+    "(def chk ((a int) (b int) (tmp int) (n int) (off int)) -> bool !ffi\n"
+    "  (let* ((pa (fx+ a (fx* off 8))) (pb (fx+ b (fx* off 8)))\n"
+    "         (d1 (ffi-f64-dot-ptr pa pb n)) (n1 (ffi-f64-dot-ptr pb pb n)))\n"
+    "    (bind ((d2 f64) (n2 f64)) (ffi-f64-dot-norm-ptr pa pb n)\n"
+    "      (and (equal (bits tmp d1) (bits tmp d2)) (equal (bits tmp n1) (bits tmp n2))))))\n"
+    "(def run ((a int) (b int) (tmp int) (n int) (hi int) (off int) (bad int)) -> i64 !ffi\n"
+    "  (if (fx> n hi) bad (run a b tmp (fx+ n 1) hi off (if (chk a b tmp n off) bad (fx+ bad 1)))))\n"
+    "(def xa-cli-main () -> i64 (!io !ffi)\n"
+    "  (let* ((a (ffi-alloc-buf 1048576)) (b (ffi-alloc-buf 1048576)) (tmp (ffi-alloc-buf 4096))\n"
+    "         (s1 (fill a 0 70000 12345)) (_s (fill b 0 70000 s1))\n"
+    "         (bad (fx+ (run a b tmp 0 300 0 0) (fx+ (run a b tmp 0 300 1 0) (run a b tmp 65530 65540 3 0)))))\n"
+    "    (if (fx= bad 0) (print \"BITWISE_DOT_NORM_OK\") (print (cat \"BITWISE_DOT_NORM_FAIL \" (str bad))))\n"
+    "    (if (fx= bad 0) 0 1)))\n"))
+
 ;; Standalone Alien program for live AArch64 execution under qemu-aarch64 (no cross-gcc required).
 (def sd-a64-standalone-src () -> str
   (cat
@@ -430,8 +459,21 @@
          (st (if (null qemu-a64)
                (sd-skip st "aarch64-qemu-live" "qemu-aarch64")
                (let ((rq (if (fx= (nth 0 ra64-exe) 0) (sd-run "run-a64-qemu" (list qemu-a64 a64-bin)) ra64-exe)))
-                 (sd-check st "aarch64-qemu-live" (sd-ok-marker rq "A64_SIMD_FFI_DOT_OK"))))))
-    st))
+                 (sd-check st "aarch64-qemu-live" (sd-ok-marker rq "A64_SIMD_FFI_DOT_OK")))))
+         ;; 6. x86-64 bitwise parity of the fused kernel with two dot passes (the Win64 rt_pal_f64_dot_norm_avx form)
+         (bw-aln (cat tmp "/sd_bitwise.aln"))
+         (bw-bin (cat tmp "/sd_bitwise"))
+         (_ (write-file bw-aln (sd-bitwise-src)))
+         (rbw (sd-run "compile-bitwise" (list alien "-O2" "--file" bw-aln "--out-elf" bw-bin)))
+         (st (sd-check st "x64-dot-norm-bitwise-equals-two-dot-passes"
+               (sd-ok-marker (if (fx= (nth 0 rbw) 0) (sd-run "run-bitwise" (list bw-bin)) rbw) "BITWISE_DOT_NORM_OK")))
+         ;; 7. Win64 COFF builds of the library (rt_pal_f64_dot_norm_avx fits xmm0..xmm5 there)
+         (rw1 (sd-run "compile-win64-O1" (list alien "-O1" "--target" "x86-64-pc-windows-msvc" "--lib" "--out-obj"
+                                           (cat tmp "/sd_win_o1.obj") "--file" lib-aln)))
+         (st (sd-check st "win64-lib-O1-compiles" (fx= (nth 0 rw1) 0)))
+         (rw2 (sd-run "compile-win64-O2" (list alien "-O2" "--target" "x86-64-pc-windows-msvc" "--lib" "--out-obj"
+                                           (cat tmp "/sd_win_o2.obj") "--file" lib-aln))))
+    (sd-check st "win64-lib-O2-compiles" (fx= (nth 0 rw2) 0))))
 
 ;; Entrypoint: run the full SIMD FFI dot-product regression & benchmark suite.
 (def xa-cli-main () -> i64 (!io !fs !exec)

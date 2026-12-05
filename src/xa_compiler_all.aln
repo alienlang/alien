@@ -42403,14 +42403,14 @@
                 (tailcall "rt_str_append2" acc (data "rt_d_rparen"))))))
         (ret (data "rt_d_obj_str"))))
 
-    ;; Shared body of print (fd 1) and print-err (fd 2). Tier-1 gate first, as write-stdout's rt_w1s_chk_cap 1: a host
-    ;; closure or the first-class builtin run inside a sandbox that was not granted `io` is a capability violation.
+    ;; Shared body of print (fd 1) and print-err (fd 2): a host closure or first-class builtin run in a sandbox without `io`
+    ;; fails the Tier-1 gate before any output; argv is taken as an i64 first, so no raw ptr is live across that call (P1).
     (routine "rt_print_fd" ((fd i64) (argc i64) (argv ptr)) -> (val)
-      (if (and (== (tc-load sandbox) 2) (== (and (tc-load caps-mask) 1) 0))
-        (call-void "rt_sb_cap_err"))
       (let ((av i64 (ptr->i64 argv))
             (last val (nil))
             (i i64 0))
+        (if (and (== (tc-load sandbox) 2) (== (and (tc-load caps-mask) 1) 0))
+          (call-void "rt_sb_cap_err"))
         (while (< i argc)
           (if (> i 0) (call-void "rt_write_cstr" fd (data "rt_d_sp")))
           (let ((arg val (loadx val (i64->ptr av) i 8 0)))
@@ -47531,9 +47531,15 @@
 
     ;; Single-pass AVX2+FMA3 (x86-64) / NEON (AArch64) fused dot(a,b) and norm2(b) kernel (m >= 4).
     ;; Loads b[i] once into vector registers and drives 4 independent FMA chains for dot and 4 for norm2.
+    ;; Win64 allocates only xmm0..xmm5, too few for those eight live 256-bit accumulators, so it runs the 4-chain
+    ;; rt_pal_f64_dot_avx twice (dot(a,b), then dot(b,b)): same lane split and summation order, bit-identical results.
     (routine "rt_pal_f64_dot_norm_avx" ((pa ptr) (pb ptr) (m i64)) -> (f64 f64)
       (attrs noguard)
       (impl
+        (x86-64-pc-windows-msvc
+          (let ((dres f64 (call "rt_pal_f64_dot_avx" pa pb m))
+                (nres f64 (call "rt_pal_f64_dot_avx" pb pb m)))
+            (ret dres nres)))
         (x86-64
           (let ((d0 (vec f64 4) (vzero (vec f64 4)))
                 (d1 (vec f64 4) (vzero (vec f64 4)))
@@ -86361,7 +86367,7 @@ gD U14 ^EBhDeD !gD0 #IA @3B VhUilrGAINI7Ig0gvXASLeASBjOCINI6IgUwoPASJGPSBn/AAZvx
 iD U20 ^ !iD0 IlI+INI4H8AhrEAAAg0g4bwDF+PAAAASD+uBIt4RQg0g4LwDHuMAAAASFC8fEETyrPwiPhBSDivA0VASJi86Ks4RcgUwgDCSJgMSL+ECIVYy4pESFCMejobAAAAABtrAAAAAlxUicUC2AAAAM1IXkgQZMlIHlAOAAAww #mA JtLAAAAAAAAAAyUOYfnJIdP26GAAAAQQ7KAAAAQZMlIHlgNAAAATNyFJIUGTJyRJgDAAAMM #mA #mA #mA IlI+IFM+DobAAAAABtrAAAAAlxUicUC2AAAAM1IXkgQZMlIHlAOAAAww
 jD A41 ^EBiDKCuCgD !jD0 #IA @3B VhUilr2ATFkVBdFSDyOcIl4+Jlo1IlYTYz0iftfSBvOCMlYXQ3UjbhfSBv+AMlYXIjUiwjUw4PAQ2b8BPUY1CAAAIVIw4ZASJWEwrfATBgNSJWEwIVIwPgokCAAAIlYRgy0idhMT5g9DNGoAAAASFC8fPEj0IdcR4CAAAAQ6iCAAAgUg5jJAAAAd9gUjKtv9BfAdGEDwxk86mgUjCtPSLiASBGO+AAAAIFY+YDAAAQnBxAcMJveCItISIgbAAAAAIlowIlIyrjVZIdMBlAOAAAAAAAAAIl41oD @iD lx0icUC4AAAAJlz41RCSJWEolx0icUC2AAAAMlYXQi7BAAAAJN4+Bg0DOBNSLWEorXguHAAAAUUMbXGTJyRJgDAAAgUiFhLSFK9DF2PAAAAuHAAAAE0vHAAAAg0xFBLAAAAAIlYRgi0iFBLTL2FyMlD299FSLWEsMtYXAzUOYTHKIloxIFs5Dw0idhdSBuPmAAAAPQJwPYLwIlowIl43oD @gD Il4xrPATJePTJ6P6 @uC ItYTwi0gBHQSJeMSJ2EsIlYRgiUiIz0idhMT5gNfhi0iFhMSBD+AM1IWQwUidBLTJ+N6 @KC ItYTIj0gpHASLWFsIFs4Ig0gKjGSJCBTL2FyMlIWIsuGP8BRAAQSNe1/ItocIgUi0hMEMtoeQg0gpHASFmcemj0gIXQZIdMBlAOAAAAAAAAAItYXwz0i1hOTL2H4IlI7dNMSL2H0oD @KC I14c7jUiHj0iVBNSFKtfShUiRj0g6D0c3gUwpPAdUw0iewUifg0gGjASDeMCINY6BUH7INo4HQXKM9gteQEifg0gGHASDecAINo6BU36rLBSBn+AzjUpINo4HQXBIlY0zTKSL2E0IFc4Iw0idhNTJkNSJiASJWEoIlYTQi0iNBMSBH+AIFAyINIwIg0iNBJTL2FuMlIGItYRgi0gIXQZIdMBlAOAAAAAAAAAItYXwz0i1hOTL2H4IlI7dNM6 @EB #VA oD @EB #VA
 kD A16 ^6B !kD0 #IA @3B VhUilrWATh0gsDBSJuPSNek/MtIWIwUidheuCAAAAEj0rXyDfAIAAAAAP8BQAg0D2SHEQg0g+LCdGg0g+zVdEg0gBHASDKcAMtYXozUOazX3J1IPLgO @6B I1IS+jUiaj0gqLgviAAAAg0D+aPQIGHE+GAAAAQM/veOP8BAM9gtEpDEJNI+iQnBJNI+cV3EBlLXAAAAN9gvJTEiMFDEINoxB00D+CMRISUMQg0gGHASDecAMtYXozUOfzXw6KCAAAASP4r0AhIVxARZIdMBlAOAAAAAAAAAItYXwjUis31w
-lD U18 ^mDBAnDIAvB $16:gA $17:KA !lD0 #IA @3B VhUilrWATh0gsDGSJ2H6IlYdgjUiVhdZItIBlAUAAAASDivA1RRZItIBlAfAAAAqBQnArXA6 @vB 4eAAAAASHXE0AAAAAgUiFBMSLWE0MtYXgzUOYj0iFB8DNSKAAAATL2F0NV42+RBSNWD @oD INoxCg0i9hO6 @BA ItYRYz0idBtSLyB2M14W+Hk9DfAdWgUifjO @nD ItYfojUiGjO @BA rzASL2H6Ilo3oD @BA ItYRQj0gAHASJWE0IlYXAz0idBOT5gNSJi9DMu4////6tgUj1A @kC INoxCg0i9hO6 @BA #jA Il4wr7M
+lD U18 ^vBmDBAnDIA $16:gA $17:KA !lD0 #IA @3B VhUilrWATh0gsDCSJ2H6IlYdgjUiVh9uHAAAAUGSLSQJAFAAAg0g4LQdUUGSLSQJwHAAAgaA0Jw6FgO @vB IdcRQDAAAAASLWE0MtYXgzUOY/QjqBAAAw0idBdTFutfUgUj1A @oD INoxCg0i9hO6 @BA ItYRYz0idBtSLyB2M14W+Hk9DfAdWgUifjO @nD ItYfojUiGjO @BA rzASL2H6Ilo3oD @BA ItYRQj0gAHASJWE0MtYXgzUOYznlI1YN @kC INoxCg0i9hO6 @BA #jA
 pD U2 ^lD !pD0 #IA @3B Ilo8Ilo//GAAAAQ6 @lD
 qD U2 ^lD !qD0 #IA @3B Ilo8Ilo//KAAAAQ6 @lD
 rD A10 ^CBAA !rD0 VhUilrGAINI7ohUjNBJSFaPdGhLGAAAArjjZP8BRAAATNC0/BtrCAAAAIlI8xIdS3PPSDKMMI9gvCLEiEEQQ7qAAAAASJCfMSn09zjUiGzUiAjUh2XXyrLBuwAAAAg0D+CMQIG0F4eBAAAASNSTA6iBAAAASpIM6 @AA #AA
@@ -108958,8 +108964,8 @@ WE U2 ^ !WE0 xA8w
                     (xa-be-x64-emit (list 15 reg lbl))
                     (xa-be-x64-emit (list 11 reg 5)))))
                ((or (equal kind "pair") (equal kind "vec") (equal kind "map"))
-                (let* ((qv (xa-be-x64-norm-qval payload))
-                       (pair (xa-cmod-add-quote qv (nth 2 st)))
+                (let* ((cm (nth 2 st))
+                       (pair (xa-be-x64-data-quote kind a1 payload cm))
                        (lbl (xa-obj-sym "xq_" (car pair) (cdr pair)))
                        (st1 (list (nth 0 st) (nth 1 st) (cdr pair))))
                   (xa-be-x64-emit (list 16 reg lbl) st1)))
@@ -124253,6 +124259,14 @@ WE U2 ^ !WE0 xA8w
       (xa-be-x64-build-data-map-loop (cdr entries)
         (put dm (str (nth 0 d)) (list (str (nth 1 d)) (nth 2 d)))))))
 
+;; `(qid . cm)` for the quote of data label `lbl`: one shared quote per `vec` label, normalized and registered on its first
+;; reference so the out-of-line and every inlined `h.const` load the same object; `pair`/`map` data get one per reference.
+(def xa-be-x64-data-quote (kind lbl payload cm)
+  (if (equal kind "vec")
+    (let ((hit (xa-cmod-quote-lbl-get lbl payload cm)))
+      (if (null hit) (xa-cmod-add-quote-lbl lbl payload (xa-be-x64-norm-qval payload) cm) (cons hit cm)))
+    (xa-cmod-add-quote (xa-be-x64-norm-qval payload) cm)))
+
 ;; Compile every function in an AIR-L module sequentially using a hoisted target descriptor and optional `sv-m`.
 (def xa-be-x64-compile-mod-loop-tgt-sv (funcs fn-lbl-map data-map cmod fast-ra-p check-p target sv-m acc)
   (if (null funcs)
@@ -124732,9 +124746,11 @@ WE U2 ^ !WE0 xA8w
 
 ;; Compile `n` (>= the parallel threshold) non-sandbox functions as up to `k` weight-balanced contiguous chunks over
 ;; `pmap-vec` (the pool claims chunks dynamically; the runtime runs them inline inside an `xa-jit-call`, a sandbox or a
-;; non-main thread), then merge them deterministically.
-(def xa-be-x64-jit-par-compile-irs (funcs n fn-lbl-map data-map cmod fast-ra-p check-p o2-peep-p)
-  (let* ((ws (xa-be-x64-jit-fn-weights funcs nil))
+;; non-main thread), then merge them deterministically. Quoted data labels are registered on the parent module first,
+;; so chunks never build a second quote object for a label another chunk also references.
+(def xa-be-x64-jit-par-compile-irs (funcs n fn-lbl-map data-map cmod0 fast-ra-p check-p o2-peep-p)
+  (let* ((cmod (xa-cmod-prereg-quote-dm data-map cmod0))
+         (ws (xa-be-x64-jit-fn-weights funcs nil))
          (k (xa-be-x64-jit-par-nchunks n))
          (chunks (xa-be-x64-jit-par-split funcs ws k (xa-be-x64-jit-sum ws 0) 0 1 nil nil))
          (tasks (xa-be-x64-jit-par-tasks chunks 0 (xa-cmod-xcmid cmod) cmod fn-lbl-map data-map fast-ra-p check-p
@@ -126144,7 +126160,7 @@ WE U2 ^ !WE0 xA8w
              (xa-cmod-xcmstrord cmod0) (xa-cmod-xcmbigs cmod0) (xa-cmod-xcmbigord cmod0)
              (xa-cmod-xcmquos cmod0) (xa-cmod-xcmdata cmod0) (xa-cmod-xcminline cmod0)
              (xa-cmod-xcmlocals cmod0) (xa-cmod-xcmexports cmod0) (xa-cmod-xcmfixparams cmod0)
-             (xa-cmod-xcmprof cmod0) "_p2_" (xa-cmod-xcmpure cmod0) (xa-cmod-xcmo2 cmod0)))
+             (xa-cmod-xcmprof cmod0) "_p2_" (xa-cmod-xcmpure cmod0) (xa-cmod-xcmo2 cmod0) (xa-cmod-xcmqlbls cmod0)))
          (par-lbl-ok (equal (car (xa-be-x64-new-data-lbl "xjtbl_" (list nil nil par-cmod))) "_p2_xjtbl_1"))
          ;; Negative test: check-ir rejects missing stack guard
          (neg-chk (xa-be-x64-check-ir (list (list 0 "xfn_bad") (list 21)) t 2))
@@ -138656,8 +138672,8 @@ WE U2 ^ !WE0 xA8w
                     (list (nth 0 st1) (nth 1 st1))
                     (xa-be-a64-emit (list 'adr-lbl-add reg lbl 5)))))
                ((or (equal kind "pair") (equal kind "vec") (equal kind "map"))
-                (let* ((qv (xa-be-a64-norm-qval payload))
-                       (pair (xa-cmod-add-quote qv (nth 2 st)))
+                (let* ((cm (nth 2 st))
+                       (pair (xa-be-a64-data-quote kind a1 payload cm))
                        (lbl (xa-obj-sym "xq_" (car pair) (cdr pair)))
                        (st1 (list (nth 0 st) (nth 1 st) (cdr pair))))
                   (xa-be-a64-emit (list 'adr-ldr-x reg lbl) st1)))
@@ -150037,9 +150053,9 @@ WE U2 ^ !WE0 xA8w
             (xa-append-fast cquos quos)
             (xa-append-fast cdata data)))))))
 
-;; Compile an AIR-L function list using 8 parallel `pmap-vec` workers when `nfuncs >= 32`, else sequentially.
-(def xa-be-a64-compile-mod-par (funcs fn-lbl-map data-map cmod fast-ra-p check-p)
-  (let ((nfuncs (xa-list-len funcs)))
+;; Compile AIR-L functions on 8 `pmap-vec` workers when `nfuncs >= 32` (quote labels pre-registered), else sequentially.
+(def xa-be-a64-compile-mod-par (funcs fn-lbl-map data-map cmod0 fast-ra-p check-p)
+  (let* ((nfuncs (xa-list-len funcs)) (cmod (if (< nfuncs 32) cmod0 (xa-cmod-prereg-quote-dm data-map cmod0))))
     (if (< nfuncs 32)
       (xa-be-a64-compile-mod-loop-opts funcs fn-lbl-map data-map cmod fast-ra-p check-p nil)
       (let* ((nworkers 8)
@@ -153957,6 +153973,14 @@ WE U2 ^ !WE0 xA8w
          (chunks (reverse r3))
          (totbytes (+ dataoff datasz)))
     (list totbytes dataoff initaddr expaddr gsaddr geaddr chunks)))
+
+;; `(qid . cm)` for the quote of data label `lbl`: one shared quote per `vec` label, normalized and registered on its first
+;; reference so the out-of-line and every inlined `h.const` load the same object; `pair`/`map` data get one per reference.
+(def xa-be-a64-data-quote (kind lbl payload cm)
+  (if (equal kind "vec")
+    (let ((hit (xa-cmod-quote-lbl-get lbl payload cm)))
+      (if (null hit) (xa-cmod-add-quote-lbl lbl payload (xa-be-a64-norm-qval payload) cm) (cons hit cm)))
+    (xa-cmod-add-quote (xa-be-a64-norm-qval payload) cm)))
 
 ;; Lower a prepared `cmod` through AIR to AArch64 IR and emit a relocated in-process W^X JIT image.
 (def xa-be-a64-compile-jit-from-cmod (cmod0 symalist jitvbase)
@@ -159224,8 +159248,7 @@ WE U2 ^ !WE0 xA8w
           ((or (equal kind "u8-vec") (equal kind "i32-vec") (equal kind "i64-vec"))
            (xa-be-wasm-tvec-const kind payload mc acc))
           ((or (equal kind "pair") (equal kind "vec") (equal kind "map"))
-           (let* ((qv (xa-be-a64-norm-qval payload))
-                  (pr (xa-cmod-add-quote qv (get mc "cmod")))
+           (let* ((pr (xa-be-a64-data-quote kind lbl payload (get mc "cmod")))
                   (cm (cdr pr)))
              (cons (xa-be-wasm-load-cell (xa-obj-sym "xq_" (car pr) cm) acc) (put mc "cmod" cm))))
           (t (cons (xa-obj-wasm-i64-const 7 acc) mc)))))))
@@ -162405,8 +162428,8 @@ WE U2 ^ !WE0 xA8w
 ;; Generic list of `(a . b)` pairs for compiler-analysis association tables.
 (type (xa-comp-ana-pair-list a b) (list (pair a b)))
 
-;; Constructs the 25-field compiler module state (hot/cold code streams, label counter, and 22-slot metadata vector).
-(def make-xa-cmod (xcmcode xcmcold xcmid xcmfuns xcmfunord xcmglobs xcmglobord xcmtops xcmlams xcmsyms xcmsymord xcmstrs xcmstrord xcmbigs xcmbigord xcmquos xcmdata xcminline xcmlocals xcmexports xcmfixparams xcmprof xcmobjpfx xcmpure xcmo2)
+;; Constructs the 26-field compiler module state (hot/cold code streams, label counter, and 23-slot metadata vector).
+(def make-xa-cmod (xcmcode xcmcold xcmid xcmfuns xcmfunord xcmglobs xcmglobord xcmtops xcmlams xcmsyms xcmsymord xcmstrs xcmstrord xcmbigs xcmbigord xcmquos xcmdata xcminline xcmlocals xcmexports xcmfixparams xcmprof xcmobjpfx xcmpure xcmo2 xcmqlbls)
   (cons
     xcmcode
     (cons
@@ -162435,9 +162458,9 @@ WE U2 ^ !WE0 xA8w
           xcmprof
           xcmobjpfx
           xcmpure
-          xcmo2)))))
+          xcmo2 xcmqlbls)))))
 
-;; Functionally replaces the 22-slot metadata vector of an xa-cmod while keeping its hot/cold code lists and id counter.
+;; Functionally replaces the 23-slot metadata vector of an xa-cmod while keeping its hot/cold code lists and id counter.
 (def xa-cmod-with-v (mod nv)
   (let* ((r1 (cdr mod))
          (r2 (cdr r1)))
@@ -162754,7 +162777,7 @@ WE U2 ^ !WE0 xA8w
            (expr (if (null hit) (list (cdr f) mvar) (cdr hit))))
       (xa-upd-build-args (cdr fields) mvar kvmap (cons expr acc)))))
 
-;; Canonical ordered keyword-to-accessor table for all 25 `xa-cmod` fields, driving `xa-cmod-upd`.
+;; Canonical ordered keyword-to-accessor table for all 26 `xa-cmod` fields, driving `xa-cmod-upd`.
 (def xa-cmod-fields-alist ()
   (list
     (cons ":code" 'xa-cmod-xcmcode) (cons ":cold" 'xa-cmod-xcmcold)
@@ -162769,7 +162792,7 @@ WE U2 ^ !WE0 xA8w
     (cons ":locals" 'xa-cmod-xcmlocals) (cons ":exports" 'xa-cmod-xcmexports)
     (cons ":fixparams" 'xa-cmod-xcmfixparams) (cons ":prof" 'xa-cmod-xcmprof)
     (cons ":objpfx" 'xa-cmod-xcmobjpfx) (cons ":pure" 'xa-cmod-xcmpure)
-    (cons ":o2" 'xa-cmod-xcmo2)))
+    (cons ":o2" 'xa-cmod-xcmo2) (cons ":qlbls" 'xa-cmod-xcmqlbls)))
 
 ;; Canonical ordered keyword-to-accessor table for all 14 `xa-fnctx` fields, driving `xa-fnctx-upd`.
 (def xa-fnctx-fields-alist ()
@@ -162858,9 +162881,9 @@ WE U2 ^ !WE0 xA8w
 
 ;; Initializes a fresh empty `xa-cmod` with label counter 1, `--pure` enabled by default, and empty tables.
 (def xa-cmod-new ()
-  (make-xa-cmod nil nil 1 nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil "" t nil))
+  (make-xa-cmod nil nil 1 nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil "" t nil nil))
 
-;; Allocates the next monotonic integer id from `xa-cmod` in O(1) without copying the 22-slot metadata vector.
+;; Allocates the next monotonic integer id from `xa-cmod` in O(1) without copying the 23-slot metadata vector.
 (def xa-cmod-next-id (mod)
   (let* ((r1 (cdr mod))
          (r2 (cdr r1))
@@ -174747,6 +174770,69 @@ WE U2 ^ !WE0 xA8w
 ;; Unbounded macro-expansion entry point used by whole-program AOT and JIT compilation.
 (def xa-expand-macros (forms)
   (xa-expand-macros-lim forms 0))
+
+;;; ---------------------------------------------------------------------------
+;;; Quote identity per AIR data label. AIR-H inlining copies a callee's `h.const (data vec_N)` into every caller (`vec`
+;;; is the only quoted kind `xa-air-opt-h-inline-data-ok-p` admits), so the backends resolve every reference to one `vec`
+;;; label to a single `xq_` quote object. `pair`/`map` data keep one quote per reference: the inliner never clones them,
+;;; and a pair quote of `xa-qs-min-cells` cells or more ships as a lazily fixed static image whose fix-up call is added
+;;; only to the functions that register it (`xa-qs-new-lbls`).
+;;; ---------------------------------------------------------------------------
+
+;; Returns the module's AIR quote-label table (metadata slot 22): `vec` data label -> list of `(payload . quote-id)`.
+(def xa-cmod-xcmqlbls (item) (at (cdr (cdr (cdr item))) 22))
+
+;; Finds the quote id recorded for the data entry whose payload object is `payload` (identity, not contents).
+(def xa-cmod-qlbl-find (ents payload)
+  (cond
+    ((null ents) nil)
+    ((eq (car (car ents)) payload) (cdr (car ents)))
+    (t (xa-cmod-qlbl-find (cdr ents) payload))))
+
+;; Quote id already registered for `vec` data label `lbl` with this payload, or nil; matching the payload object too
+;; keeps two data namespaces that reuse one label name inside a module apart.
+(def xa-cmod-quote-lbl-get (lbl payload mod)
+  (let ((tbl (xa-cmod-xcmqlbls mod)))
+    (if (null tbl) nil (xa-cmod-qlbl-find (xa-sb-get-val (str lbl) tbl) payload))))
+
+;; Registers normalized datum `qval` of `vec` data label `lbl` once per module, returning `(quote-id . mod)`: inlined
+;; copies, the out-of-line copy and other functions' references to the label share one `xq_` object, so `eq` holds.
+(def xa-cmod-add-quote-lbl (lbl payload qval mod)
+  (let ((hit (xa-cmod-quote-lbl-get lbl payload mod)))
+    (if (not (null hit))
+      (cons hit mod)
+      (let* ((key (str lbl))
+             (pr (xa-cmod-add-quote qval mod))
+             (mod2 (cdr pr))
+             (v (cdr (cdr (cdr mod2))))
+             (tbl (at v 22)))
+        (cons (car pr)
+          (xa-cmod-with-v mod2 (put v 22 (xa-sb-put key (cons (cons payload (car pr)) (xa-sb-get-val key tbl)) tbl))))))))
+
+;; Pre-registers the quote of one `vec` data entry (both backends normalize data identically); other kinds and labels
+;; already registered leave `mod` unchanged.
+(def xa-cmod-prereg-quote (lbl kind payload mod)
+  (if (and (equal kind "vec") (null (xa-cmod-quote-lbl-get lbl payload mod)))
+    (cdr (xa-cmod-add-quote-lbl lbl payload (xa-be-x64-norm-qval payload) mod))
+    mod))
+
+;; `xa-cmod-prereg-quote` for one AIR module data item `(label kind payload)`, run on the parent module before
+;; parallel codegen workers fork so every worker resolves the label to the parent's single quote.
+(def xa-cmod-prereg-quote-item (it mod)
+  (xa-cmod-prereg-quote (nth 0 it) (str (nth 1 it)) (nth 2 it) mod))
+
+;; Pre-registers the `vec` entries among labels `ks` of `data-map` (label -> `(kind payload)`) in list order.
+(def xa-cmod-prereg-quote-keys (ks data-map mod)
+  (if (null ks)
+    mod
+    (let ((e (get data-map (car ks))))
+      (xa-cmod-prereg-quote-keys (cdr ks) data-map
+        (if (pairp e) (xa-cmod-prereg-quote (car ks) (str (nth 0 e)) (nth 1 e) mod) mod)))))
+
+;; Data-map form of `xa-cmod-prereg-quote-item` (canonical `map-keys` order) for parallel codegen paths whose caller
+;; holds no module data list.
+(def xa-cmod-prereg-quote-dm (data-map mod)
+  (if (null data-map) mod (xa-cmod-prereg-quote-keys (map-keys data-map) data-map mod)))
 
 ;;; xa_comp_traits.aln -- Wave-T9C traits & constrained generics, .xao interface seeding, free-var/purity/shake/fixparam prepasses
 ;;; Pure vanilla Stage-0 English32 Lisp (100% tail-recursive, en_lisp_bijection certified)
@@ -215458,7 +215544,7 @@ WE U2 ^ !WE0 xA8w
     (xa-air-attach-prof-fids-loop (cdr funcs) funs top-fn
       (cons (xa-air-attach-prof-fid-one (car funcs) funs top-fn) acc))))
 
-;; Pre-intern AIR module strings, symbols, and bignums into `cmod` before parallel x86-64 codegen workers fork.
+;; Pre-intern AIR module strings, symbols, bignums and quoted vectors (one quote per `vec` label) before workers fork.
 (def xa-air-preintern-data-loop (items mod)
   (if (null items)
     mod
@@ -215478,7 +215564,7 @@ WE U2 ^ !WE0 xA8w
         ((equal kind "bigint")
          (let ((dec (if (stringp payload) payload (number-to-string payload))))
            (xa-air-preintern-data-loop (cdr items) (cdr (xa-cmod-intern-big dec mod)))))
-        (t (xa-air-preintern-data-loop (cdr items) mod))))))
+        (t (xa-air-preintern-data-loop (cdr items) (xa-cmod-prereg-quote-item it mod)))))))
 
 ;; Compile forms through the AIR frontend, verify AIR-H, and print the textual AIR-H module (`--emit-air`).
 (def xa-emit-air-text (forms caps-str shk o2) (!jit !io !try)
@@ -215838,7 +215924,7 @@ WE U2 ^ !WE0 xA8w
 (def xa-air-par-compile-fns (funcs mod-data fn-lbl-map data-map cmod fast-ra-p sst0)
   (let ((n-air-fns (xa-list-len funcs)))
     (if (and (>= n-air-fns 48) (null (xa-cmod-sandbox-p cmod)))
-      (let* ((cmodp (xa-air-preintern-data-loop mod-data cmod))
+      (let* ((cmodp (xa-cmod-prereg-quote-dm data-map (xa-air-preintern-data-loop mod-data cmod)))
              (cmodw (xa-air-strip-cmod-worker cmodp (xa-cmod-xcmprof cmodp)))
              (nworkers 8)
              (id0 (xa-cmod-xcmid cmodp))
@@ -219874,7 +219960,7 @@ WE U2 ^ !WE0 xA8w
   (make-xa-cmod nil nil (xa-cmod-xcmid mod) (if prof (xa-cmod-xcmfuns mod) nil)
     nil nil nil nil nil (xa-cmod-xcmsyms mod) nil (xa-cmod-xcmstrs mod) nil (xa-cmod-xcmbigs mod) nil
     nil nil nil nil nil nil (xa-cmod-xcmprof mod) (xa-cmod-xcmobjpfx mod) (xa-cmod-xcmpure mod)
-    (xa-cmod-o2-p mod)))
+    (xa-cmod-o2-p mod) (xa-cmod-xcmqlbls mod)))
 
 ;; Fused M4b parallel worker: lowers a slice of defs to AIR, specializes known local closures when inline-p is set,
 ;; registers lifted lambdas, and compiles each function into a packed x86-64 chunk.

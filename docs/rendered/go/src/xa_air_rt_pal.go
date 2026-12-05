@@ -11914,6 +11914,25 @@ func xaAirRtPalFfiRoutines() any {
 			[]any{
 				alSym("impl"),
 				[]any{
+					alSym("x86-64-pc-windows-msvc"),
+					[]any{
+						alSym("let"),
+						[]any{
+							[]any{
+								alSym("dres"),
+								alSym("f64"),
+								[]any{alSym("call"), "rt_pal_f64_dot_avx", alSym("pa"), alSym("pb"), alSym("m")},
+							},
+							[]any{
+								alSym("nres"),
+								alSym("f64"),
+								[]any{alSym("call"), "rt_pal_f64_dot_avx", alSym("pb"), alSym("pb"), alSym("m")},
+							},
+						},
+						[]any{alSym("ret"), alSym("dres"), alSym("nres")},
+					},
+				},
+				[]any{
 					alSym("x86-64"),
 					[]any{
 						alSym("let"),

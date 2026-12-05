@@ -1277,8 +1277,7 @@ def xa_be_wasm_data_const(lbl, boxed, fx, mc, acc):
         elif (al_equal(kind, "u8-vec") or al_equal(kind, "i32-vec") or al_equal(kind, "i64-vec")):
             return xa_be_wasm_tvec_const(kind, payload, mc, acc)
         elif (al_equal(kind, "pair") or al_equal(kind, "vec") or al_equal(kind, "map")):
-            qv = xa_be_a64_norm_qval(payload)
-            pr = xa_cmod_add_quote(qv, mc.get("cmod"))
+            pr = xa_be_a64_data_quote(kind, lbl, payload, mc.get("cmod"))
             cm = tail(pr)
             return cons(xa_be_wasm_load_cell(xa_obj_sym("xq_", head(pr), cm), acc), map_put(mc, "cmod", cm))
         else:
