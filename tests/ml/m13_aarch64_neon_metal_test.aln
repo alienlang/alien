@@ -1,0 +1,158 @@
+#!/usr/bin/env alien-run
+;;; Verifies AArch64 NEON + SDOT kernels, Apple Silicon Metal backend guards/MSL
+;;; shaders, and strict zero-warning x86-64 / AArch64 builds for Alien-ML.
+
+(import exp.sh :as sh)
+
+;; Runs a command under timeout and fails with stdout/stderr diagnostics on nonzero exit.
+(def- checked! ((timer str) (seconds str) (args (list str))) -> str !exec
+  (let ((res (sh/exec-cmd (cons timer (cons seconds args)) "")))
+    (if (fx= (at res 0) 0)
+      (at res 1)
+      (error (cat (format-sexp args) " failed (rc=" (str (at res 0)) "): " (at res 1) (at res 2))))))
+
+;; Asserts that a required marker substring appears in the given source or output text.
+(def- expect-contains! ((label str) (haystack str) (needle str)) -> bool
+  (if (fx>= (string-find haystack needle 0) 0)
+    t
+    (error (cat "Missing expected marker in " label ": " needle))))
+
+;; Compiles and executes the standalone C11 NEON parity, guard-page, and MSL audit driver.
+(def- run-native-driver! ((dir str) (cc str) (timer str)) -> bool (!io !exec)
+  (let ((exe (sh/path-join dir "m13-neon-parity")))
+    (checked! timer "60"
+      (list cc "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math"
+        "-Wall" "-Wextra" "-Werror" "-I."
+        "tests/ml/fixtures/m13_neon_parity_driver.c" "-o" exe "-lm"))
+    (let ((out (checked! timer "60" (list exe))))
+      (expect-contains! "native driver output" out "M13_NEON_PARITY_DRIVER_PASSED")
+      (print "[PASS] Native C11 NEON parity + guard-page + MSL audit driver")
+      t)))
+
+;; Compiles ext/ml/alien_ml_rt.c under strict warning flags to verify zero regressions.
+(def- verify-daemon-builds! ((dir str) (gcc-bin any) (clang-bin any) (timer str)) -> bool (!io !exec)
+  (let ((exe-nat (sh/path-join dir "alien_ml_rt_native"))
+        (exe-no512 (sh/path-join dir "alien_ml_rt_no512"))
+        (exe-clang (sh/path-join dir "alien_ml_rt_clang"))
+        (obj-mtl (sh/path-join dir "rt_metal_ops_stub.o")))
+    (if (null gcc-bin)
+      (print "[SKIP] x86-64 gcc daemon builds: gcc not found")
+      (let ((gcc (str gcc-bin)))
+        (checked! timer "120"
+          (list gcc "-std=c11" "-O3" "-march=native" "-Wall" "-Wextra" "-Werror"
+            "ext/ml/alien_ml_rt.c" "-o" exe-nat "-pthread" "-ldl" "-lm"))
+        (print "[PASS] gcc -O3 -march=native -Werror ext/ml/alien_ml_rt.c")
+        (checked! timer "120"
+          (list gcc "-std=c11" "-O2" "-mno-avx512f" "-Wall" "-Wextra" "-Werror"
+            "ext/ml/alien_ml_rt.c" "-o" exe-no512 "-pthread" "-ldl" "-lm"))
+        (print "[PASS] gcc -O2 -mno-avx512f -Werror ext/ml/alien_ml_rt.c")
+        (checked! timer "60"
+          (list gcc "-x" "c" "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Iext/ml"
+            "-c" "ext/ml/rt_metal_ops.m" "-o" obj-mtl))
+        (print "[PASS] gcc -x c -Werror ext/ml/rt_metal_ops.m (Linux stub guard)")))
+    (if (null clang-bin)
+      (print "[SKIP] x86-64 clang daemon build: clang not found")
+      (let ((clang (str clang-bin)))
+        (checked! timer "120"
+          (list clang "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
+            "ext/ml/alien_ml_rt.c" "-o" exe-clang "-pthread" "-ldl" "-lm"))
+        (print "[PASS] clang -O2 -Werror ext/ml/alien_ml_rt.c")))
+    t))
+
+;; Validates Apple Silicon Objective-C guards, ARC/MRC hygiene, and MSL kernel markers.
+(def- verify-metal-sources! () -> bool (!io !fs-ro)
+  (let ((hdr (read-file "ext/ml/rt_metal_ops.h"))
+        (imp (read-file "ext/ml/rt_metal_ops.m")))
+    (expect-contains! "rt_metal_ops.h" hdr "#include <metal_stdlib>")
+    (expect-contains! "rt_metal_ops.h" hdr "kernel void alien_gemm_f32(")
+    (expect-contains! "rt_metal_ops.h" hdr "kernel void alien_gemm_f16(")
+    (expect-contains! "rt_metal_ops.h" hdr "kernel void alien_gemv_f32(")
+    (expect-contains! "rt_metal_ops.h" hdr "kernel void alien_gemv_f16(")
+    (expect-contains! "rt_metal_ops.h" hdr "kernel void alien_q8_0_gemv(")
+    (expect-contains! "rt_metal_ops.h" hdr "kernel void alien_q4_g32_gemv(")
+    (expect-contains! "rt_metal_ops.h" hdr "kernel void alien_rmsnorm_f32(")
+    (expect-contains! "rt_metal_ops.h" hdr "kernel void alien_rope_f32(")
+    (expect-contains! "rt_metal_ops.h" hdr "kernel void alien_softmax_f32(")
+    (expect-contains! "rt_metal_ops.h" hdr "kernel void alien_causal_sdpa_f32(")
+    (expect-contains! "rt_metal_ops.h" hdr "kernel void alien_swiglu_f32(")
+    (expect-contains! "rt_metal_ops.m" imp "#ifdef __APPLE__")
+    (expect-contains! "rt_metal_ops.m" imp "__has_feature(objc_arc)")
+    (expect-contains! "rt_metal_ops.m" imp "active_handles")
+    (expect-contains! "rt_metal_ops.m" imp "rt_metal_pool_trim")
+    (print "[PASS] Metal header, Objective-C ARC/MRC guards, and 11 MSL kernels verified")
+    t))
+
+;; Cross-compiles NEON kernels for ARMv8-A and ARMv8.2-A+dotprod and runs under QEMU if present.
+(def- verify-aarch64-cross! ((dir str) (arm-gcc any) (clang-bin any) (qemu any) (timer str)) -> bool (!io !fs !exec)
+  (cond
+    ((not (null arm-gcc))
+     (let ((agcc (str arm-gcc))
+           (exe-v8 (sh/path-join dir "m13-neon-arm8"))
+           (exe-dp (sh/path-join dir "m13-neon-arm82-dp")))
+       (checked! timer "60"
+         (list agcc "-std=c11" "-O3" "-march=armv8-a" "-ffp-contract=off" "-fno-fast-math"
+           "-Wall" "-Wextra" "-Werror" "-I." "-static"
+           "tests/ml/fixtures/m13_neon_parity_driver.c" "-o" exe-v8 "-lm"))
+       (print "[PASS] aarch64-linux-gnu-gcc -march=armv8-a -Werror")
+       (checked! timer "60"
+         (list agcc "-std=c11" "-O3" "-march=armv8.2-a+dotprod" "-ffp-contract=off" "-fno-fast-math"
+           "-Wall" "-Wextra" "-Werror" "-I." "-static"
+           "tests/ml/fixtures/m13_neon_parity_driver.c" "-o" exe-dp "-lm"))
+       (print "[PASS] aarch64-linux-gnu-gcc -march=armv8.2-a+dotprod -Werror")
+       (if (null qemu)
+         (print "[SKIP] AArch64 NEON parity execution: qemu-aarch64 not found")
+         (let ((q (str qemu)))
+           (expect-contains! "qemu armv8-a" (checked! timer "60" (list q exe-v8)) "M13_NEON_PARITY_DRIVER_PASSED")
+           (expect-contains! "qemu armv8.2-a+dotprod" (checked! timer "60" (list q exe-dp)) "M13_NEON_PARITY_DRIVER_PASSED")
+           (print "[PASS] qemu-aarch64 live execution (armv8-a and armv8.2-a+dotprod)")))))
+    ((not (null clang-bin))
+     (let* ((clang (str clang-bin))
+            (shim-dir (sh/path-join dir "aarch64_shim"))
+            (bits-dir (sh/path-join shim-dir "bits"))
+            (gnu-dir (sh/path-join shim-dir "gnu"))
+            (obj-v8 (sh/path-join dir "m13-neon-arm8.o"))
+            (asm-dp (sh/path-join dir "m13-neon-arm82-dp.s")))
+       (sh/mkdir-p bits-dir)
+       (sh/mkdir-p gnu-dir)
+       (write-file (sh/path-join bits-dir "wordsize.h")
+         "#define __WORDSIZE 64\n#define __WORDSIZE_TIME64_COMPAT32 1\n")
+       (write-file (sh/path-join gnu-dir "stubs-64.h") "/* cross-target header shim */\n")
+       (write-file (sh/path-join gnu-dir "stubs-32.h") "/* cross-target header shim */\n")
+       (checked! timer "60"
+         (list clang "--target=aarch64-linux-gnu" "-std=c11" "-O3" "-march=armv8-a"
+           "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"
+           "-I." (cat "-I" shim-dir) "-c"
+           "tests/ml/fixtures/m13_neon_parity_driver.c" "-o" obj-v8))
+       (print "[PASS] clang --target=aarch64-linux-gnu -march=armv8-a -Werror")
+       (checked! timer "60"
+         (list clang "--target=aarch64-linux-gnu" "-std=c11" "-O3" "-march=armv8.2-a+dotprod"
+           "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"
+           "-I." (cat "-I" shim-dir) "-S"
+           "tests/ml/fixtures/m13_neon_parity_driver.c" "-o" asm-dp))
+       (expect-contains! "aarch64 dotprod asm" (read-file asm-dp) "sdot")
+       (print "[PASS] clang --target=aarch64-linux-gnu -march=armv8.2-a+dotprod -Werror (sdot emitted)")
+       (print "[SKIP] AArch64 live execution: aarch64-linux-gnu-gcc / qemu-aarch64 not found")))
+    (t
+     (print "[SKIP] AArch64 cross-compile: aarch64-linux-gnu-gcc and clang not found")))
+  t)
+
+;; Entrypoint executing native parity, strict daemon builds, Metal audit, and AArch64 checks.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
+  (let ((cc (sh/which "cc"))
+        (gcc (sh/which "gcc"))
+        (clang (sh/which "clang"))
+        (arm-gcc (sh/which "aarch64-linux-gnu-gcc"))
+        (qemu (sh/which "qemu-aarch64"))
+        (timer (sh/which "timeout")))
+    (verify-metal-sources!)
+    (cond
+      ((null timer) (print "[SKIP] C build and parity checks: timeout not found"))
+      ((null cc) (print "[SKIP] C build and parity checks: cc not found"))
+      (t
+       (sh/with-temp-dir "m13-neon-metal"
+         (lambda ((dir str))
+           (run-native-driver! dir cc timer)
+           (verify-daemon-builds! dir gcc clang timer)
+           (verify-aarch64-cross! dir arm-gcc clang qemu timer)))
+       (print "M13_AARCH64_NEON_METAL_PASSED")))
+    0))
