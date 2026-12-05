@@ -539,27 +539,24 @@
       (let ((b (bc/f64-to-bits (val-to-f64 (pvec-ref pv i)))))
         (pack-f64-pvec pv (fx- i 1) (cons (bytes-u32 (car b)) (cons (bytes-u32 (cdr b)) acc))))))
 
+  ;; Emit the backward halfword packer with a single-halfword tail for odd lengths.
+  (defmacro pack-halfwords-body (loop-name to-bits)
+    `(cond
+       ((fx< i 0) (bytes-concat acc))
+       ((fx= i 0)
+        (bytes-concat (cons (pack-u16-le (,to-bits (val-to-f64 (pvec-ref pv 0)))) acc)))
+       (t
+        (let* ((u1 (,to-bits (val-to-f64 (pvec-ref pv i))))
+               (u0 (,to-bits (val-to-f64 (pvec-ref pv (fx- i 1))))))
+          (,loop-name pv (fx- i 2) (cons (bytes-u32 (fxor u0 (fxshl u1 16))) acc))))))
+
   ;; Packs contiguous pure f16 pvec backwards 2 elements per 4-byte LE word.
   (def- pack-f16-pvec ((pv any) (i i64) (acc (list str))) -> str
-    (cond
-      ((fx< i 0) (bytes-concat acc))
-      ((fx= i 0)
-       (bytes-concat (cons (pack-u16-le (bc/f16-to-bits (val-to-f64 (pvec-ref pv 0)))) acc)))
-      (t
-       (let* ((u1 (bc/f16-to-bits (val-to-f64 (pvec-ref pv i))))
-              (u0 (bc/f16-to-bits (val-to-f64 (pvec-ref pv (fx- i 1))))))
-         (pack-f16-pvec pv (fx- i 2) (cons (bytes-u32 (fxor u0 (fxshl u1 16))) acc))))))
+    (pack-halfwords-body pack-f16-pvec bc/f16-to-bits))
 
   ;; Packs contiguous pure bf16 pvec backwards 2 elements per 4-byte LE word.
   (def- pack-bf16-pvec ((pv any) (i i64) (acc (list str))) -> str
-    (cond
-      ((fx< i 0) (bytes-concat acc))
-      ((fx= i 0)
-       (bytes-concat (cons (pack-u16-le (bc/bf16-to-bits (val-to-f64 (pvec-ref pv 0)))) acc)))
-      (t
-       (let* ((u1 (bc/bf16-to-bits (val-to-f64 (pvec-ref pv i))))
-              (u0 (bc/bf16-to-bits (val-to-f64 (pvec-ref pv (fx- i 1))))))
-         (pack-bf16-pvec pv (fx- i 2) (cons (bytes-u32 (fxor u0 (fxshl u1 16))) acc))))))
+    (pack-halfwords-body pack-bf16-pvec bc/bf16-to-bits))
 
   ;; Packs contiguous pure i32 pvec backwards into ordered 4-byte LE chunks.
   (def- pack-i32-pvec ((pv any) (i i64) (acc (list str))) -> str
@@ -574,33 +571,32 @@
       (bytes-concat acc)
       (pack-i64-pvec pv (fx- i 1) (cons (bytes-u64 (val-to-i64 (pvec-ref pv i))) acc))))
 
+  ;; Emit the byte packer, specializing scalar conversion and retaining the four-byte fast path.
+  (defmacro pack-byte-words-body (loop-name bool-byte)
+    (let ((octet (lambda (idx)
+                   (let ((value (list 'pvec-ref 'pv idx)))
+                     (if bool-byte
+                       (list 'val-to-bool-byte value)
+                       (list 'fxand (list 'val-to-i64 value) 255))))))
+      `(cond
+         ((fx< i 0) (bytes-concat acc))
+         ((fx< i 3)
+          (,loop-name pv (fx- i 1) (cons (bytes-byte ,(octet 'i)) acc)))
+         (t
+          (let* ((b3 ,(octet 'i))
+                 (b2 ,(octet '(fx- i 1)))
+                 (b1 ,(octet '(fx- i 2)))
+                 (b0 ,(octet '(fx- i 3)))
+                 (w (fxor b0 (fxor (fxshl b1 8) (fxor (fxshl b2 16) (fxshl b3 24))))))
+            (,loop-name pv (fx- i 4) (cons (bytes-u32 w) acc)))))))
+
   ;; Packs contiguous pure u8 pvec backwards 4 bytes per 4-byte LE word.
   (def- pack-u8-pvec ((pv any) (i i64) (acc (list str))) -> str
-    (cond
-      ((fx< i 0) (bytes-concat acc))
-      ((fx< i 3)
-       (pack-u8-pvec pv (fx- i 1) (cons (bytes-byte (fxand (val-to-i64 (pvec-ref pv i)) 255)) acc)))
-      (t
-       (let* ((b3 (fxand (val-to-i64 (pvec-ref pv i)) 255))
-              (b2 (fxand (val-to-i64 (pvec-ref pv (fx- i 1))) 255))
-              (b1 (fxand (val-to-i64 (pvec-ref pv (fx- i 2))) 255))
-              (b0 (fxand (val-to-i64 (pvec-ref pv (fx- i 3))) 255))
-              (w (fxor b0 (fxor (fxshl b1 8) (fxor (fxshl b2 16) (fxshl b3 24))))))
-         (pack-u8-pvec pv (fx- i 4) (cons (bytes-u32 w) acc))))))
+    (pack-byte-words-body pack-u8-pvec nil))
 
   ;; Packs contiguous pure bool pvec backwards 4 booleans per 4-byte LE word.
   (def- pack-bool-pvec ((pv any) (i i64) (acc (list str))) -> str
-    (cond
-      ((fx< i 0) (bytes-concat acc))
-      ((fx< i 3)
-       (pack-bool-pvec pv (fx- i 1) (cons (bytes-byte (val-to-bool-byte (pvec-ref pv i))) acc)))
-      (t
-       (let* ((b3 (val-to-bool-byte (pvec-ref pv i)))
-              (b2 (val-to-bool-byte (pvec-ref pv (fx- i 1))))
-              (b1 (val-to-bool-byte (pvec-ref pv (fx- i 2))))
-              (b0 (val-to-bool-byte (pvec-ref pv (fx- i 3))))
-              (w (fxor b0 (fxor (fxshl b1 8) (fxor (fxshl b2 16) (fxshl b3 24))))))
-         (pack-bool-pvec pv (fx- i 4) (cons (bytes-u32 w) acc))))))
+    (pack-byte-words-body pack-bool-pvec t))
 
   ;; Encodes a realized or lazy Tensor's data directly from its contiguous pvec when available.
   (def- pack-tensor-bytes ((dt sym) (tval ten/Tensor)) -> str
@@ -907,26 +903,26 @@
       h
       (hash-shape-loop (num/hash120-mix-int h (car shape)) (cdr shape))))
 
+  ;; Includes rank before dimensions so reshapes produce distinct hashes.
   (def- hash-shape ((h (pair i64 i64)) (shape (list i64))) -> (pair i64 i64)
     (hash-shape-loop (num/hash120-mix-int h (length shape)) shape))
 
+  ;; Emit the halfword decoder: store the decoded value, but hash the original bits.
+  (defmacro unpack-halfwords-body (loop-name from-bits)
+    `(if (fx>= i n)
+       (cons pv h)
+       (let* ((bits (unpack-u16-le raw (fx+ off (fxshl i 1))))
+              (v (,from-bits bits))
+              (h1 (num/hash120-mix-int h bits)))
+         (,loop-name raw off n (fx+ i 1) (pvec-push pv v) h1))))
+
   ;; Unpacks n little-endian f16 values from raw starting at off into a pvec and 120-bit content hash.
   (def- unpack-f16-pvec ((raw str) (off i64) (n i64) (i i64) (pv any) (h (pair i64 i64))) -> (pair any (pair i64 i64))
-    (if (fx>= i n)
-      (cons pv h)
-      (let* ((bits (unpack-u16-le raw (fx+ off (fxshl i 1))))
-             (v (bc/bits-to-f16 bits))
-             (h1 (num/hash120-mix-int h bits)))
-        (unpack-f16-pvec raw off n (fx+ i 1) (pvec-push pv v) h1))))
+    (unpack-halfwords-body unpack-f16-pvec bc/bits-to-f16))
 
   ;; Unpacks n little-endian bf16 values from raw starting at off into a pvec and 120-bit content hash.
   (def- unpack-bf16-pvec ((raw str) (off i64) (n i64) (i i64) (pv any) (h (pair i64 i64))) -> (pair any (pair i64 i64))
-    (if (fx>= i n)
-      (cons pv h)
-      (let* ((bits (unpack-u16-le raw (fx+ off (fxshl i 1))))
-             (v (bc/bits-to-bf16 bits))
-             (h1 (num/hash120-mix-int h bits)))
-        (unpack-bf16-pvec raw off n (fx+ i 1) (pvec-push pv v) h1))))
+    (unpack-halfwords-body unpack-bf16-pvec bc/bits-to-bf16))
 
   ;; Unpacks n little-endian i32 values directly into a pvec and bit-identical 120-bit content hash.
   (def- unpack-i32-pvec ((raw str) (off i64) (n i64) (i i64) (pv any) (h (pair i64 i64))) -> (pair any (pair i64 i64))

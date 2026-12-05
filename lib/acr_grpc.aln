@@ -357,14 +357,19 @@
   (def- ms-until ((deadline i64) (now i64)) -> i64
     (if (fx<= deadline now) 0 (ceil-div (fx- deadline now) 1000000)))
 
+  ;; Emit a flat concatenation of octets, most significant first, for fixed-width wire fields.
+  (defmacro grpc-be-bytes (value width)
+    (let ((octets (lambda (self i acc)
+                    (if (= i width) acc
+                      (let ((v (if (= i 0) value (list 'fxshr value (* i 8)))))
+                        (self self (+ i 1) (cons (list 'bytes-byte (list 'fxand v 255)) acc)))))))
+      (cons 'cat (octets octets 0 nil))))
+
   ;; Encode v as 4 big-endian bytes.
-  (def- u32-be ((v i64)) -> str
-    (cat (bytes-byte (fxand (fxshr v 24) 255)) (bytes-byte (fxand (fxshr v 16) 255))
-         (bytes-byte (fxand (fxshr v 8) 255)) (bytes-byte (fxand v 255))))
+  (def- u32-be ((v i64)) -> str (grpc-be-bytes v 4))
 
   ;; Encode v as 2 big-endian bytes.
-  (def- u16-be ((v i64)) -> str
-    (cat (bytes-byte (fxand (fxshr v 8) 255)) (bytes-byte (fxand v 255))))
+  (def- u16-be ((v i64)) -> str (grpc-be-bytes v 2))
 
   ;; Read a big-endian 16-bit integer at off.
   (def- rd-u16 ((s str) (off i64)) -> i64
@@ -2386,6 +2391,10 @@
       (let ((v (parse-digits s 0 (len s) 0)))
         (if (fx> v 16) -1 v))))
 
+  ;; Build a failed response for paths that have neither messages nor response metadata.
+  (defmacro grpc-stream-error (code detail)
+    `(make-grpcstreamresponse ,code ,detail nil (map) (map)))
+
   ;; Interpret gRPC status and message framing. A valid terminal status takes precedence over HTTP
   ;; fallback. H2Ok does not distinguish empty END_STREAM DATA from END_STREAM on initial headers.
   (def- interpret ((res h2/H2Result)) -> GrpcStreamResponse
@@ -2413,14 +2422,14 @@
                  (make-grpcstreamresponse 13 "compressed message without grpc-encoding" nil headers trailers)
                  (make-grpcstreamresponse code msg (frame-payloads frames nil) headers trailers))))))))
       ((h2/H2StreamReset _sid code)
-       (make-grpcstreamresponse (cond ((fx= code 8) 1) ((fx= code 7) 14) (t 13))
-         (cat "stream reset (HTTP/2 error " (str code) ")") nil (map) (map)))
+       (grpc-stream-error (cond ((fx= code 8) 1) ((fx= code 7) 14) (t 13))
+         (cat "stream reset (HTTP/2 error " (str code) ")")))
       ((h2/H2GoAwayErr _last code _debug)
-       (make-grpcstreamresponse 14 (cat "connection GOAWAY (HTTP/2 error " (str code) ")") nil (map) (map)))
+       (grpc-stream-error 14 (cat "connection GOAWAY (HTTP/2 error " (str code) ")")))
       ((h2/H2Err detail)
        (if (equal detail "request timeout")
-         (make-grpcstreamresponse 4 "deadline exceeded" nil (map) (map))
-         (make-grpcstreamresponse 14 detail nil (map) (map))))))
+         (grpc-stream-error 4 "deadline exceeded")
+         (grpc-stream-error 14 detail)))))
 
   ;; True when any decoded frame sets the compressed flag.
   (def- frames-compressed ((fs (list pb/GrpcFrame))) -> bool
@@ -2502,7 +2511,7 @@
   (def grpc-call-raw ((c GrpcClient) (path str) (body str) (md (map str str)) (timeout-ms i64))
       -> GrpcStreamResponse (!io !actors)
     (if (not (grpc-path-ok path))
-      (make-grpcstreamresponse 3 "invalid grpc request path" nil (map) (map))
+      (grpc-stream-error 3 "invalid grpc request path")
       (let* ((wait (if (fx> timeout-ms 0) (imin timeout-ms 86400000) 3600000))
              (until (fx+ (net/acr-monotonic-ns) (fx* wait 1000000)))
              ((me (pid GrpcCallReply)) (self))
@@ -2517,7 +2526,7 @@
   (def grpc-call-stream ((c GrpcClient) (service str) (method str) (req str) (md (map str str))
                          (timeout-ms i64)) -> GrpcStreamResponse (!io !actors)
     (match (pb/grpc-encode-frame nil req)
-      ((Err e) (make-grpcstreamresponse 8 e nil (map) (map)))
+      ((Err e) (grpc-stream-error 8 e))
       ((Ok wire) (grpc-call-raw c (cat "/" service "/" method) wire md timeout-ms))))
 
   ;; Perform a unary call: a successful response must carry exactly one message.

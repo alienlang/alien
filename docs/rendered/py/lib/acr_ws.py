@@ -62,9 +62,6 @@ def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 a
     if not isinstance(s, str): return s[i:j]
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
 def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error
-def al_map_get_or(m, k, d):  # preserves nil values when key is present
-    if not isinstance(m, dict): raise TypeError("map-get-or: expected map")
-    return m[k] if k in m else d
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
 # module acr_ws
@@ -112,14 +109,8 @@ class AcrWs__WsMessage:
 class AcrWs__WsServer:
     lfd: int
     port: int
-    sup: Pid[AcrWs__WsSupCmd]
+    sup: Pid[sup.Supctl]
     reaper: Pid[AcrWs__WsReaperMsg]
-
-# Control messages accepted by a lib/acr_supervisor.aln supervisor handle.
-type AcrWs__WsSupCmd = sup.Supctl
-
-# Notices a supervisor sends back to a reply-to handle, for example (list 'sup-stopped supervisor).
-type AcrWs__WsSupNotice = sup.Supnotice
 
 # Replies an actor owning a WsConn receives from the connection's dedicated writer and reader actors.
 type AcrWs__WsConnReply = AcrWs__WsWriterReply | AcrWs__WsReaderReply
@@ -1550,6 +1541,40 @@ def acr_ws__ws_valid_host_p(host: str) -> bool:
         else None
     )
 
+# Bind path and hdrs from a parsed HTTP/1.1 Upgrade request head (hdrs is nil unless the request line and
+# framing are valid), then evaluate body. Shared by the plain-TCP and TLS server upgrades.
+# macro
+def acr_ws__ws_with_req_head(block, path, hdrs, body):
+    return [sym("let*"), [[sym("blen"), [sym("len"), block]], [sym("first-crlf"), [sym("string-find"), block, "\r\n", 0]], [sym("rline"), [sym("if"), [sym("fx>="), sym("first-crlf"), 0], [sym("sub"), block, 0, sym("first-crlf")], block]], [sym("hdr-start"), [sym("if"), [sym("fx>="), sym("first-crlf"), 0], [sym("fx+"), sym("first-crlf"), 2], sym("blen")]], [path, [sym("if"), [sym("head-framing-ok-p"), block], [sym("parse-ws-req-line"), sym("rline")], None]], [hdrs, [sym("if"), [sym("null"), path], None, [sym("parse-headers-loop"), block, sym("hdr-start"), sym("blen"), [sym("map")]]]]], body]
+
+# Bind hdrs from a parsed HTTP/1.1 101 response head (nil unless status line and framing are valid), then
+# evaluate body. Shared by the plain-TCP and TLS clients.
+# macro
+def acr_ws__ws_with_resp_head(block, hdrs, body):
+    return [sym("let*"), [[sym("blen"), [sym("len"), block]], [sym("first-crlf"), [sym("string-find"), block, "\r\n", 0]], [sym("sline"), [sym("if"), [sym("fx>="), sym("first-crlf"), 0], [sym("sub"), block, 0, sym("first-crlf")], block]], [sym("hdr-start"), [sym("if"), [sym("fx>="), sym("first-crlf"), 0], [sym("fx+"), sym("first-crlf"), 2], sym("blen")]], [hdrs, [sym("if"), [sym("and"), [sym("head-framing-ok-p"), block], [sym("ws-status-101-p"), sym("sline")]], [sym("parse-headers-loop"), block, sym("hdr-start"), sym("blen"), [sym("map")]], None]]], body]
+
+# Validate the Upgrade request in order: request line, version, then headers.
+# Run the matching rejection and return nil, or run the success form.
+# macro
+def acr_ws__ws_upgrade_dispatch(path, hdrs, bad_req, bad_ver, bad_hdrs, ok):
+    return [sym("cond"), [[sym("or"), [sym("null"), path], [sym("null"), hdrs]], bad_req, None], [[sym("not"), [sym("equal"), [sym("get-or"), hdrs, "sec-websocket-version", ""], "13"]], bad_ver, None], [[sym("not"), [sym("and"), [sym("ws-valid-host-p"), [sym("get-or"), hdrs, "host", ""]], [sym("header-has-token-ci"), [sym("get-or"), hdrs, "upgrade", ""], "websocket"], [sym("header-has-token-ci"), [sym("get-or"), hdrs, "connection", ""], "upgrade"], [sym("ws-valid-client-key-p"), [sym("get-or"), hdrs, "sec-websocket-key", ""]]]], bad_hdrs, None], [True, ok]]
+
+# The 101 Switching Protocols response wire text carrying the computed accept value.
+# macro
+def acr_ws__ws_101_wire(accept):
+    return [sym("cat"), "HTTP/1.1 101 Switching Protocols\r\n", "Upgrade: websocket\r\n", "Connection: Upgrade\r\n", "Sec-WebSocket-Accept: ", accept, "\r\n\r\n"]
+
+# The client Upgrade request for host:port at req-path with key ws-key.
+# macro
+def acr_ws__ws_client_req_wire(req_path, host, port, ws_key):
+    return [sym("cat"), "GET ", req_path, " HTTP/1.1\r\n", "Host: ", host, ":", [sym("str"), port], "\r\n", "Upgrade: websocket\r\n", "Connection: Upgrade\r\n", "Sec-WebSocket-Key: ", ws_key, "\r\n", "Sec-WebSocket-Version: 13\r\n\r\n"]
+
+# t when the parsed 101 response hdrs is non-nil, upgrades to websocket, offers neither a subprotocol nor
+# an extension (the client offered none), and carries the exact expected Sec-WebSocket-Accept.
+# macro
+def acr_ws__ws_client_resp_ok_p(hdrs, expected_accept):
+    return [sym("and"), [sym("not"), [sym("null"), hdrs]], [sym("header-has-token-ci"), [sym("get-or"), hdrs, "upgrade", ""], "websocket"], [sym("header-has-token-ci"), [sym("get-or"), hdrs, "connection", ""], "upgrade"], [sym("not"), [sym("has"), hdrs, "sec-websocket-protocol"]], [sym("not"), [sym("has"), hdrs, "sec-websocket-extensions"]], [sym("bytes-ct-eq"), [sym("get-or"), hdrs, "sec-websocket-accept", ""], expected_accept]]
+
 # Internal HTTP/1.1 Upgrade handshake allowing server connections to bind reader/writer lifetime to owner.
 # local
 # !caps: (!io !fs-ro !actors)
@@ -1560,31 +1585,17 @@ def acr_ws__ws_upgrade_impl(fd: int, opts: AcrWs__WsOpts, owner: Pid[AcrWs__WsCo
         case AcrWs__WsHdrErr(_, _):
             return None
         case AcrWs__WsHdrOk(block, rest):
-            blen = al_len(block)
-            first_crlf = string_find(block, "\r\n", 0)
-            rline = (al_sub(block, 0, first_crlf) if (first_crlf >= 0) else block)
-            hdr_start = (al_wrap((first_crlf + 2)) if (first_crlf >= 0) else blen)
-            path = (acr_ws__parse_ws_req_line(rline) if al_truthy(acr_ws__head_framing_ok_p(block)) else None)
-            hdrs = (None if (path is None) else acr_ws__parse_headers_loop(block, hdr_start, blen, {}))
-            if ((path is None) or (hdrs is None)):
-                acr_ws__send_upgrade_reject(fd, "HTTP/1.1 400 Bad Request\r\n", "Bad WebSocket Upgrade Request", wr_tmo)
-                return None
-            elif (not al_equal(al_map_get_or(hdrs, "sec-websocket-version", ""), "13")):
-                acr_ws__send_upgrade_reject(fd, "HTTP/1.1 426 Upgrade Required\r\nSec-WebSocket-Version: 13\r\n", "Unsupported WebSocket Version", wr_tmo)
-                return None
-            elif (not (al_truthy(acr_ws__ws_valid_host_p(al_map_get_or(hdrs, "host", ""))) and
-                al_truthy(acr_ws__header_has_token_ci(al_map_get_or(hdrs, "upgrade", ""), "websocket")) and
-                al_truthy(acr_ws__header_has_token_ci(al_map_get_or(hdrs, "connection", ""), "upgrade")) and
-                al_truthy(acr_ws__ws_valid_client_key_p(al_map_get_or(hdrs, "sec-websocket-key", ""))))):
-                acr_ws__send_upgrade_reject(fd, "HTTP/1.1 400 Bad Request\r\n", "Missing or Invalid WebSocket Headers", wr_tmo)
-                return None
-            else:
-                accept = acr_ws__acr_ws_accept_key(hdrs.get("sec-websocket-key"))
-                resp = ("HTTP/1.1 101 Switching Protocols\r\n" + "Upgrade: websocket\r\n" + "Connection: Upgrade\r\n" + "Sec-WebSocket-Accept: " + accept + "\r\n\r\n")
-                if (not al_truthy(acr_ws__tcp_write_all(fd, resp, wr_tmo))):
-                    return None
-                else:
-                    return acr_ws__ws_make_conn(fd, None, opts, rest, path, hdrs, owner)
+            return acr_ws__ws_with_req_head(block, path, hdrs, acr_ws__ws_upgrade_dispatch(path, hdrs, acr_ws__send_upgrade_reject(fd, "HTTP/1.1 400 Bad Request\r\n", "Bad WebSocket Upgrade Request", wr_tmo), acr_ws__send_upgrade_reject(fd, "HTTP/1.1 426 Upgrade Required\r\nSec-WebSocket-Version: 13\r\n", "Unsupported WebSocket Version", wr_tmo), acr_ws__send_upgrade_reject(fd, "HTTP/1.1 400 Bad Request\r\n", "Missing or Invalid WebSocket Headers", wr_tmo), (
+                lambda accept:
+                    (
+                        lambda resp:
+                            (
+                                None
+                                if (not al_truthy(acr_ws__tcp_write_all(fd, resp, wr_tmo)))
+                                else acr_ws__ws_make_conn(fd, None, opts, rest, path, hdrs, owner)
+                            )
+                    )(acr_ws__ws_101_wire(accept))
+            )(acr_ws__acr_ws_accept_key(hdrs.get("sec-websocket-key")))))
 
 # Upgrade an already-accepted TCP socket fd via RFC 6455 HTTP/1.1 Upgrade handshake.
 # Returns WsConn on success, or sends 400/426 and returns nil on invalid handshake.
@@ -1625,7 +1636,7 @@ def acr_ws__acr_ws_connect_opts(host: str, port: int, path: str, opts: AcrWs__Ws
             nonce16 = acr_ws__acr_ws_rand_bytes(16)
             ws_key = acr_ws__acr_ws_base64_encode(nonce16)
             expected_accept = acr_ws__acr_ws_accept_key(ws_key)
-            req = ("GET " + req_path + " HTTP/1.1\r\n" + "Host: " + host + ":" + str(port) + "\r\n" + "Upgrade: websocket\r\n" + "Connection: Upgrade\r\n" + "Sec-WebSocket-Key: " + ws_key + "\r\n" + "Sec-WebSocket-Version: 13\r\n\r\n")
+            req = acr_ws__ws_client_req_wire(req_path, host, port, ws_key)
             if (not al_truthy(acr_ws__tcp_write_all(fd, req, wr_tmo))):
                 net.acr_tcp_close(fd)
                 return None
@@ -1635,25 +1646,11 @@ def acr_ws__acr_ws_connect_opts(host: str, port: int, path: str, opts: AcrWs__Ws
                         net.acr_tcp_close(fd)
                         return None
                     case AcrWs__WsHdrOk(block, rest):
-                        blen = al_len(block)
-                        first_crlf = string_find(block, "\r\n", 0)
-                        sline = (al_sub(block, 0, first_crlf) if (first_crlf >= 0) else block)
-                        hdr_start = (al_wrap((first_crlf + 2)) if (first_crlf >= 0) else blen)
-                        hdrs = (
-                            acr_ws__parse_headers_loop(block, hdr_start, blen, {})
-                            if (al_truthy(acr_ws__head_framing_ok_p(block)) and al_truthy(acr_ws__ws_status_101_p(sline)))
-                            else None
-                        )
-                        if ((not (hdrs is None)) and
-                            al_truthy(acr_ws__header_has_token_ci(al_map_get_or(hdrs, "upgrade", ""), "websocket")) and
-                            al_truthy(acr_ws__header_has_token_ci(al_map_get_or(hdrs, "connection", ""), "upgrade")) and
-                            (not ("sec-websocket-protocol" in hdrs)) and
-                            (not ("sec-websocket-extensions" in hdrs)) and
-                            al_truthy(acr_ws__bytes_ct_eq(al_map_get_or(hdrs, "sec-websocket-accept", ""), expected_accept))):
-                            return acr_ws__ws_make_conn(fd, True, opts, rest, req_path, hdrs, None)
-                        else:
-                            net.acr_tcp_close(fd)
-                            return None
+                        return acr_ws__ws_with_resp_head(block, hdrs, (
+                            acr_ws__ws_make_conn(fd, True, opts, rest, req_path, hdrs, None)
+                            if al_truthy(acr_ws__ws_client_resp_ok_p(hdrs, expected_accept))
+                            else (net.acr_tcp_close(fd), None)[-1]
+                        ))
 
 # Connect as a WebSocket client to host:port at path using default WsOpts.
 # !caps: (!io !fs-ro !actors)
@@ -2042,35 +2039,16 @@ def acr_ws__ws_accept_loop(lfd: int, reaper: Pid[AcrWs__WsReaperMsg], poll_ms: i
         send(reaper, AcrWs__WsReaperAccept(cfd))
     return acr_ws__ws_accept_loop(lfd, reaper, poll_ms)
 
+# Open the shared WS/WSS TCP listener and supervise the accept loop feeding its reaper.
+# Return the server handle, or nil if the port cannot be bound.
+# macro
+def acr_ws__ws_serve_listener(port, opts, child, reaper_expr):
+    return [sym("let"), [[sym("lp"), [sym("net/acr-tcp-listen-opt"), port]]], [sym("if"), [sym("null"), sym("lp")], None, [sym("let*"), [[sym("lfd"), [sym("car"), sym("lp")]], [sym("bound-port"), [sym("cdr"), sym("lp")]], [sym("poll-ms"), [sym("wsopts-accept-poll-ms"), opts]], [sym("reaper"), reaper_expr], [sym("specs"), [sym("list"), [sym("sup/acr-child-spec"), child, [sym("lambda"), None, [sym("ws-accept-loop"), sym("lfd"), sym("reaper"), sym("poll-ms")]]]]], [[sym("sup-pid"), [sym("pid"), sym("sup/supctl")]], [sym("sup/start-supervisor-typed-opts"), [sym("quote"), sym("one-for-one")], sym("specs"), 100, 60]], [sym("_ready"), [sym("recv-match"), [[sym("list"), [sym("quote"), sym("sup-ready")], sym("p"), sym("_")], sym(":when"), [sym("equal"), sym("p"), sym("sup-pid")], [sym("quote"), sym("ok")]], [[sym(":after"), 5000], [sym("quote"), sym("timeout")]]]]], [sym("make-wsserver"), sym("lfd"), sym("bound-port"), sym("sup-pid"), sym("reaper")]]]]
+
 # Start a supervised green-actor WebSocket server on port (0 = ephemeral) with custom WsOpts.
 # !caps: (!io !fs-ro !actors !e)
 def acr_ws__acr_ws_serve_opts[R](port: int, handler: Callable[[AcrWs__WsConn], R], opts: AcrWs__WsOpts) -> AcrWs__WsServer | None:
-    lp = net.acr_tcp_listen_opt(port)
-    if (lp is None):
-        return None
-    else:
-        lfd = head(lp)
-        bound_port = tail(lp)
-        poll_ms = acr_ws__wsopts_accept_poll_ms(opts)
-        reaper = spawn((lambda : acr_ws__ws_reaper_loop(handler, opts, self(), {})), None)
-        specs = [sup.acr_child_spec(sym("ws-listener"), (lambda : acr_ws__ws_accept_loop(lfd, reaper, poll_ms)))]
-        sup_pid: Pid[AcrWs__WsSupCmd] = sup.start_supervisor_typed_opts(sym("one-for-one"), specs, 100, 60)
-        _ready = (
-            lambda __xar_msg:
-                (
-                    sym("timeout")
-                    if (__xar_msg is None)
-                    else (
-                        lambda __xar_m:
-                            (
-                                (lambda p: sym("ok"))(head(tail(__xar_m)))
-                                if ((is_pair(__xar_m) and al_equal(head(__xar_m), sym("sup-ready")) and (is_pair(tail(__xar_m)) and True and (is_pair(tail(tail(__xar_m))) and True and (tail(tail(tail(__xar_m))) is None)))) and (lambda p: al_equal(p, sup_pid))(head(tail(__xar_m))))
-                                else None
-                            )
-                    )(__xar_msg[1])
-                )
-        )(recv_timeout(5000))
-        return acr_ws__make_wsserver(lfd, bound_port, sup_pid, reaper)
+    return acr_ws__ws_serve_listener(port, opts, sym("ws-listener"), spawn((lambda : acr_ws__ws_reaper_loop(handler, opts, self(), {})), None))
 
 # Start a supervised green-actor WebSocket server on port (0 = ephemeral) with default WsOpts.
 # !caps: (!io !fs-ro !actors !e)
@@ -2358,24 +2336,43 @@ def acr_ws__wss_pump_window() -> int:
 def acr_ws__wss_rd_init(leftover: str) -> AcrWs__WssRd:
     return acr_ws__make_wssrd(leftover, 0, None, 0, 2, 0, 0, None, 0, None, None, None, None)
 
+# Copy a WssRd, replacing the named fields: (wssrd-copy st buf expr off expr ...). Every other field is
+# read from st through its accessor, in declaration order.
+# macro
+def acr_ws__wssrd_copy(st, *kvs):
+    defaults = [
+        cons(sym("buf"), [sym("wssrd-buf"), st]),
+        cons(sym("off"), [sym("wssrd-off"), st]),
+        cons(sym("pend"), [sym("wssrd-pend"), st]),
+        cons(sym("pend-len"), [sym("wssrd-pend-len"), st]),
+        cons(sym("need"), [sym("wssrd-need"), st]),
+        cons(sym("frag-op"), [sym("wssrd-frag-op"), st]),
+        cons(sym("frag-len"), [sym("wssrd-frag-len"), st]),
+        cons(sym("frag-parts"), [sym("wssrd-frag-parts"), st]),
+        cons(sym("frag-count"), [sym("wssrd-frag-count"), st]),
+        cons(sym("eof"), [sym("wssrd-eof"), st]),
+        cons(sym("closed"), [sym("wssrd-closed"), st]),
+        cons(sym("pong-out"), [sym("wssrd-pong-out"), st]),
+        cons(sym("pong-pend"), [sym("wssrd-pong-pend"), st])
+    ]
+    find = (lambda self, k, xs: (None if (xs is None) else (xs if al_eq(head(xs), k) else self(self, k, tail(tail(xs))))))
+    fill = (lambda self, fields: (
+        None
+        if (fields is None)
+        else (
+            lambda field:
+                (
+                    lambda hit:
+                        cons((tail(field) if (hit is None) else head(tail(hit))), self(self, tail(fields)))
+                )(find(find, head(field), kvs))
+        )(head(fields))
+    ))
+    return [sym("make-wssrd"), *(fill(fill, defaults))]
+
 # Copy a reader state with new buffer position, need, and fragment state.
 # local
 def acr_ws__wss_rd_with(st: AcrWs__WssRd, buf: str, off: int, need: int, frag_op: int, frag_len: int, frag_parts: list[str], frag_count: int) -> AcrWs__WssRd:
-    return acr_ws__make_wssrd(
-        buf,
-        off,
-        acr_ws__wssrd_pend(st),
-        acr_ws__wssrd_pend_len(st),
-        need,
-        frag_op,
-        frag_len,
-        frag_parts,
-        frag_count,
-        acr_ws__wssrd_eof(st),
-        acr_ws__wssrd_closed(st),
-        acr_ws__wssrd_pong_out(st),
-        acr_ws__wssrd_pong_pend(st)
-    )
+    return acr_ws__wssrd_copy(st, buf, buf, off, off, need, need, frag_op, frag_op, frag_len, frag_len, frag_parts, frag_parts, frag_count, frag_count)
 
 # Terminal reader state: every buffer released and further reads answered with nil.
 # local
@@ -2387,78 +2384,22 @@ def acr_ws__wss_rd_closed(st: AcrWs__WssRd) -> AcrWs__WssRd:
 def acr_ws__wss_rd_compact(st: AcrWs__WssRd) -> AcrWs__WssRd:
     buf = acr_ws__wssrd_buf(st)
     tail_2 = al_sub(buf, acr_ws__wssrd_off(st), al_len(buf))
-    return acr_ws__make_wssrd(
-        bytes_concat(cons(tail_2, reverse(acr_ws__wssrd_pend(st)))),
-        0,
-        None,
-        0,
-        acr_ws__wssrd_need(st),
-        acr_ws__wssrd_frag_op(st),
-        acr_ws__wssrd_frag_len(st),
-        acr_ws__wssrd_frag_parts(st),
-        acr_ws__wssrd_frag_count(st),
-        acr_ws__wssrd_eof(st),
-        acr_ws__wssrd_closed(st),
-        acr_ws__wssrd_pong_out(st),
-        acr_ws__wssrd_pong_pend(st)
-    )
+    return acr_ws__wssrd_copy(st, buf, bytes_concat(cons(tail_2, reverse(acr_ws__wssrd_pend(st)))), off, 0, pend, None, pend_len, 0)
 
 # Queue one plaintext chunk from the pump without copying the buffer.
 # local
 def acr_ws__wss_rd_add_chunk(st: AcrWs__WssRd, chunk: str) -> AcrWs__WssRd:
-    return acr_ws__make_wssrd(
-        acr_ws__wssrd_buf(st),
-        acr_ws__wssrd_off(st),
-        cons(chunk, acr_ws__wssrd_pend(st)),
-        al_wrap((acr_ws__wssrd_pend_len(st) + al_len(chunk))),
-        acr_ws__wssrd_need(st),
-        acr_ws__wssrd_frag_op(st),
-        acr_ws__wssrd_frag_len(st),
-        acr_ws__wssrd_frag_parts(st),
-        acr_ws__wssrd_frag_count(st),
-        acr_ws__wssrd_eof(st),
-        acr_ws__wssrd_closed(st),
-        acr_ws__wssrd_pong_out(st),
-        acr_ws__wssrd_pong_pend(st)
-    )
+    return acr_ws__wssrd_copy(st, pend, cons(chunk, acr_ws__wssrd_pend(st)), pend_len, al_wrap((acr_ws__wssrd_pend_len(st) + al_len(chunk))))
 
 # Record that the pump finished (TLS EOF, close_notify, or a terminal TLS error).
 # local
 def acr_ws__wss_rd_set_eof(st: AcrWs__WssRd) -> AcrWs__WssRd:
-    return acr_ws__make_wssrd(
-        acr_ws__wssrd_buf(st),
-        acr_ws__wssrd_off(st),
-        acr_ws__wssrd_pend(st),
-        acr_ws__wssrd_pend_len(st),
-        acr_ws__wssrd_need(st),
-        acr_ws__wssrd_frag_op(st),
-        acr_ws__wssrd_frag_len(st),
-        acr_ws__wssrd_frag_parts(st),
-        acr_ws__wssrd_frag_count(st),
-        True,
-        acr_ws__wssrd_closed(st),
-        acr_ws__wssrd_pong_out(st),
-        acr_ws__wssrd_pong_pend(st)
-    )
+    return acr_ws__wssrd_copy(st, eof, True)
 
 # Copy a reader state with a new auto-Pong window (in-flight flag and pending Ping payload).
 # local
 def acr_ws__wss_rd_pong(st: AcrWs__WssRd, out: bool, pending: str | None) -> AcrWs__WssRd:
-    return acr_ws__make_wssrd(
-        acr_ws__wssrd_buf(st),
-        acr_ws__wssrd_off(st),
-        acr_ws__wssrd_pend(st),
-        acr_ws__wssrd_pend_len(st),
-        acr_ws__wssrd_need(st),
-        acr_ws__wssrd_frag_op(st),
-        acr_ws__wssrd_frag_len(st),
-        acr_ws__wssrd_frag_parts(st),
-        acr_ws__wssrd_frag_count(st),
-        acr_ws__wssrd_eof(st),
-        acr_ws__wssrd_closed(st),
-        out,
-        pending
-    )
+    return acr_ws__wssrd_copy(st, pong_out, out, pong_pend, pending)
 
 # Queue a frame on the writer without waiting for its acknowledgement, so a backpressured writer cannot
 # stretch a receive past its deadline; the acknowledgement comes back to this reader.
@@ -2912,32 +2853,16 @@ def acr_ws__wss_upgrade_impl(tls_conn: tls.Tlsconnection, opts: AcrWs__WsOpts, o
             tls.acr_tls_close(c1)
             return None
         case AcrWs__WssTlsHdrOk(c1, block, rest):
-            blen = al_len(block)
-            first_crlf = string_find(block, "\r\n", 0)
-            rline = (al_sub(block, 0, first_crlf) if (first_crlf >= 0) else block)
-            hdr_start = (al_wrap((first_crlf + 2)) if (first_crlf >= 0) else blen)
-            path = (acr_ws__parse_ws_req_line(rline) if al_truthy(acr_ws__head_framing_ok_p(block)) else None)
-            hdrs = (None if (path is None) else acr_ws__parse_headers_loop(block, hdr_start, blen, {}))
-            if ((path is None) or (hdrs is None)):
-                acr_ws__wss_reject(c1, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                return None
-            elif (not al_equal(al_map_get_or(hdrs, "sec-websocket-version", ""), "13")):
-                acr_ws__wss_reject(c1, ("HTTP/1.1 426 Upgrade Required\r\nSec-WebSocket-Version: 13\r\n" + "Content-Length: 0\r\nConnection: close\r\n\r\n"))
-                return None
-            elif (not (al_truthy(acr_ws__ws_valid_host_p(al_map_get_or(hdrs, "host", ""))) and
-                al_truthy(acr_ws__header_has_token_ci(al_map_get_or(hdrs, "upgrade", ""), "websocket")) and
-                al_truthy(acr_ws__header_has_token_ci(al_map_get_or(hdrs, "connection", ""), "upgrade")) and
-                al_truthy(acr_ws__ws_valid_client_key_p(al_map_get_or(hdrs, "sec-websocket-key", ""))))):
-                acr_ws__wss_reject(c1, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                return None
-            else:
-                accept = acr_ws__acr_ws_accept_key(hdrs.get("sec-websocket-key"))
-                resp = ("HTTP/1.1 101 Switching Protocols\r\n" + "Upgrade: websocket\r\n" + "Connection: Upgrade\r\n" + "Sec-WebSocket-Accept: " + accept + "\r\n\r\n")
-                c2 = acr_ws__wss_tls_write_all(c1, resp)
-                if (c2 is None):
-                    return None
-                else:
-                    return acr_ws__wss_make_conn(c2, None, opts, rest, path, hdrs, owner)
+            return acr_ws__ws_with_req_head(block, path, hdrs, acr_ws__ws_upgrade_dispatch(path, hdrs, acr_ws__wss_reject(c1, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"), acr_ws__wss_reject(c1, ("HTTP/1.1 426 Upgrade Required\r\nSec-WebSocket-Version: 13\r\n" + "Content-Length: 0\r\nConnection: close\r\n\r\n")), acr_ws__wss_reject(c1, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"), (
+                lambda accept:
+                    (
+                        lambda resp:
+                            (
+                                lambda c2:
+                                    (None if (c2 is None) else acr_ws__wss_make_conn(c2, None, opts, rest, path, hdrs, owner))
+                            )(acr_ws__wss_tls_write_all(c1, resp))
+                    )(acr_ws__ws_101_wire(accept))
+            )(acr_ws__acr_ws_accept_key(hdrs.get("sec-websocket-key")))))
 
 # Complete client-side HTTP/1.1 WebSocket Upgrade over an established TLS 1.3 connection, closing the
 # TLS connection with its latest state on any failure.
@@ -2948,7 +2873,7 @@ def acr_ws__wss_client_upgrade(tls_conn: tls.Tlsconnection, host: str, port: int
     nonce16 = acr_ws__acr_ws_rand_bytes(16)
     ws_key = acr_ws__acr_ws_base64_encode(nonce16)
     expected_accept = acr_ws__acr_ws_accept_key(ws_key)
-    req = ("GET " + req_path + " HTTP/1.1\r\n" + "Host: " + host + ":" + str(port) + "\r\n" + "Upgrade: websocket\r\n" + "Connection: Upgrade\r\n" + "Sec-WebSocket-Key: " + ws_key + "\r\n" + "Sec-WebSocket-Version: 13\r\n\r\n")
+    req = acr_ws__ws_client_req_wire(req_path, host, port, ws_key)
     c1 = acr_ws__wss_tls_write_all(tls_conn, req)
     if (c1 is None):
         return None
@@ -2958,25 +2883,11 @@ def acr_ws__wss_client_upgrade(tls_conn: tls.Tlsconnection, host: str, port: int
                 tls.acr_tls_close(c2)
                 return None
             case AcrWs__WssTlsHdrOk(c2, block, rest):
-                blen = al_len(block)
-                first_crlf = string_find(block, "\r\n", 0)
-                sline = (al_sub(block, 0, first_crlf) if (first_crlf >= 0) else block)
-                hdr_start = (al_wrap((first_crlf + 2)) if (first_crlf >= 0) else blen)
-                hdrs = (
-                    acr_ws__parse_headers_loop(block, hdr_start, blen, {})
-                    if (al_truthy(acr_ws__head_framing_ok_p(block)) and al_truthy(acr_ws__ws_status_101_p(sline)))
-                    else None
-                )
-                if ((not (hdrs is None)) and
-                    al_truthy(acr_ws__header_has_token_ci(al_map_get_or(hdrs, "upgrade", ""), "websocket")) and
-                    al_truthy(acr_ws__header_has_token_ci(al_map_get_or(hdrs, "connection", ""), "upgrade")) and
-                    (not ("sec-websocket-protocol" in hdrs)) and
-                    (not ("sec-websocket-extensions" in hdrs)) and
-                    al_truthy(acr_ws__bytes_ct_eq(al_map_get_or(hdrs, "sec-websocket-accept", ""), expected_accept))):
-                    return acr_ws__wss_make_conn(c2, True, opts, rest, req_path, hdrs, None)
-                else:
-                    tls.acr_tls_close(c2)
-                    return None
+                return acr_ws__ws_with_resp_head(block, hdrs, (
+                    acr_ws__wss_make_conn(c2, True, opts, rest, req_path, hdrs, None)
+                    if al_truthy(acr_ws__ws_client_resp_ok_p(hdrs, expected_accept))
+                    else (tls.acr_tls_close(c2), None)[-1]
+                ))
 
 # Connect as a WSS client with Ed25519 public key pinning.
 # !caps: (!io !fs-ro !actors)
@@ -3069,32 +2980,7 @@ def acr_ws__wss_reaper_loop[R](cert_der: str, priv_seed: str, handler: Callable[
 # by read-timeout-ms (15 s when <= 0). TLS record writes use acr_tls's fixed per-record write timeout.
 # !caps: (!io !fs-ro !actors !e)
 def acr_ws__acr_wss_serve_opts[R](port: int, cert_der: str, priv_seed: str, handler: Callable[[AcrWs__WsConn], R], opts: AcrWs__WsOpts) -> AcrWs__WsServer | None:
-    lp = net.acr_tcp_listen_opt(port)
-    if (lp is None):
-        return None
-    else:
-        lfd = head(lp)
-        bound_port = tail(lp)
-        poll_ms = acr_ws__wsopts_accept_poll_ms(opts)
-        reaper = spawn((lambda : acr_ws__wss_reaper_loop(cert_der, priv_seed, handler, opts, self(), {})), None)
-        specs = [sup.acr_child_spec(sym("wss-listener"), (lambda : acr_ws__ws_accept_loop(lfd, reaper, poll_ms)))]
-        sup_pid: Pid[AcrWs__WsSupCmd] = sup.start_supervisor_typed_opts(sym("one-for-one"), specs, 100, 60)
-        _ready = (
-            lambda __xar_msg:
-                (
-                    sym("timeout")
-                    if (__xar_msg is None)
-                    else (
-                        lambda __xar_m:
-                            (
-                                (lambda p: sym("ok"))(head(tail(__xar_m)))
-                                if ((is_pair(__xar_m) and al_equal(head(__xar_m), sym("sup-ready")) and (is_pair(tail(__xar_m)) and True and (is_pair(tail(tail(__xar_m))) and True and (tail(tail(tail(__xar_m))) is None)))) and (lambda p: al_equal(p, sup_pid))(head(tail(__xar_m))))
-                                else None
-                            )
-                    )(__xar_msg[1])
-                )
-        )(recv_timeout(5000))
-        return acr_ws__make_wsserver(lfd, bound_port, sup_pid, reaper)
+    return acr_ws__ws_serve_listener(port, opts, sym("wss-listener"), spawn((lambda : acr_ws__wss_reaper_loop(cert_der, priv_seed, handler, opts, self(), {})), None))
 
 # Start a supervised green-actor WSS server on port (0 = ephemeral) with default WsOpts.
 # !caps: (!io !fs-ro !actors !e)

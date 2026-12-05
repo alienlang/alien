@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 57 fns, 14 structs | 46 effectful]
+% [Alien pure view (erlang) | 56 fns, 14 structs | 46 effectful]
 % effects: spawn=7
 -module(acr_otp).
 -export([gen_start/3, gen_call/3, gen_cast/2, gen_stop/2, dyn_sup_start/3, dyn_sup_start_child/2, dyn_sup_terminate_child/2, dyn_sup_which_children/1, dyn_sup_stop/1, task_pool_start_opts/3, task_pool_start/2, task_pool_submit/3, task_pool_stop/1, acr_otp_self_check/0, pubsub_start/0, pubsub_subscribe/3, pubsub_unsubscribe/3, pubsub_publish/3, pubsub_stop/1]).
@@ -66,6 +66,16 @@ a___acr_rt_demonitor(Ref) ->
 otp_demonitor(Ref) ->
     a___acr_rt_demonitor(Ref).
 
+%% Emit a recv-match blocking forever when neg-expr < 0 or timing out after after-expr with default-expr.
+% @macro
+recv_match_opt(NegExpr, AfterExpr, DefaultExpr, Clauses) ->
+    [
+        'if',
+        ['fx<', NegExpr, 0],
+        al_cons('recv-match', Clauses),
+        al_cons('recv-match', (Clauses ++ [[[':after', AfterExpr], DefaultExpr]]))
+    ].
+
 %% Main gen-server recv-match TCO loop dispatching calls, casts, and stop requests.
 % local
 % !caps: (!actors !ec !ek)
@@ -108,22 +118,12 @@ gen_flush_stale() ->
 % !caps: (!io !actors)
 % -spec gen_proxy_wait(pid(), integer(), integer(), integer()) -> {boolean(), R} | nil.
 gen_proxy_wait(Srv, Ref, Mref, TimeoutMs) ->
-    case (TimeoutMs < 0) of
-        true ->
-            receive
-                {gencallreply, R2, Reply} when (R2 =:= Ref) -> al_cons(true, Reply);
-                [exit, P, _] when (P =:= Srv) -> nil;
-                [':down', Mr, _, _] when ((Mref > 0) andalso (Mr =:= Mref)) -> nil
-            end;
-        false ->
-            receive
-                {gencallreply, R2_1, Reply_1} when (R2_1 =:= Ref) -> al_cons(true, Reply_1);
-                [exit, P_1, _] when (P_1 =:= Srv) -> nil;
-                [':down', Mr_1, _, _] when ((Mref > 0) andalso (Mr_1 =:= Mref)) -> nil
-            after TimeoutMs ->
-                nil
-            end
-    end.
+    recv_match_opt(
+        TimeoutMs,
+        TimeoutMs,
+        nil,
+        [({gencallreply, r2, reply})(':when', (r2 =:= Ref), al_cons(true, reply)), ([exit, p, '_'])(':when', (p =:= Srv), nil), ([':down', mr, '_', '_'])(':when', ((Mref > 0) andalso (mr =:= Mref)), nil)]
+    ).
 
 %% One-shot call proxy: watches srv through a removable link (or a cancellable remote monitor),
 %% forwards exactly one outcome to the caller, and exits so late replies are dropped with it.
@@ -170,20 +170,12 @@ gen_call(Srv, Req, TimeoutMs) ->
     Me = self(),
     Ref = sys_time_ns(),
     _P = spawn(fun() -> al_apply(fun() -> gen_call_proxy(Srv, Req, Ref, Me, TimeoutMs) end, nil) end),
-    case (TimeoutMs < 0) of
-        true ->
-            receive
-                {gencallreply, R2, Reply} when (R2 =:= Ref) -> Reply;
-                {gencallfailed, R2_1} when (R2_1 =:= Ref) -> nil
-            end;
-        false ->
-            receive
-                {gencallreply, R2_2, Reply_1} when (R2_2 =:= Ref) -> Reply_1;
-                {gencallfailed, R2_3} when (R2_3 =:= Ref) -> nil
-            after al_wrap((TimeoutMs + 2000)) ->
-                nil
-            end
-    end.
+    recv_match_opt(
+        TimeoutMs,
+        al_wrap((TimeoutMs + 2000)),
+        nil,
+        [({gencallreply, r2, reply})(':when', (r2 =:= Ref), reply), ({gencallfailed, r2})(':when', (r2 =:= Ref), nil)]
+    ).
 
 %% Asynchronous fire-and-forget cast to a gen-server.
 % !caps: !actors
@@ -473,61 +465,51 @@ dsup_flush_stale() ->
         true
     end.
 
+%% Emit a synchronous dynamic-supervisor RPC: flush stale replies, send msg-ctor, match reply-ctor on ref.
+% @macro
+dsup_rpc(SupPid, MsgCtor, MsgArgs, ReplyCtor, HasVal) ->
+    ReplyPat = case al_truthy(HasVal) of
+        true -> [ReplyCtor, r2, val];
+        false -> [ReplyCtor, r2]
+    end,
+    ReplyRes = case al_truthy(HasVal) of
+        true -> val;
+        false -> true
+    end,
+    [
+        progn,
+        ['dsup-flush-stale'],
+        [
+            'let*',
+            [[[me, [pid, [dynsupreply, m]]], [self]], [ref, ['sys-time-ns']]],
+            [send, SupPid, [MsgCtor | [ref | al_cons(me, MsgArgs)]]],
+            ['recv-match', [ReplyPat, ':when', ['fx=', r2, ref], ReplyRes], [[':after', 10000], nil]]
+        ]
+    ].
+
 %% Request the dynamic supervisor to start a new child by id; nil if the id is taken or still dying.
 % !caps: (!io !actors)
 % -spec dyn_sup_start_child(pid(), atom()) -> pid() | nil.
 dyn_sup_start_child(SupPid, Id) ->
-    dsup_flush_stale(),
-    Me = self(),
-    Ref = sys_time_ns(),
-    (SupPid ! {dynsupstartchild, Ref, Me, Id}),
-    receive
-        {dynsupstarted, R2, Cpid} when (R2 =:= Ref) -> Cpid
-    after 10000 ->
-        nil
-    end.
+    dsup_rpc(SupPid, dynsupstartchild, Id(), dynsupstarted, true).
 
 %% Terminate a child by id; t only when its death was confirmed, nil if unknown or not yet dead.
 % !caps: (!io !actors)
 % -spec dyn_sup_terminate_child(pid(), atom()) -> boolean().
 dyn_sup_terminate_child(SupPid, Id) ->
-    dsup_flush_stale(),
-    Me = self(),
-    Ref = sys_time_ns(),
-    (SupPid ! {dynsuptermchild, Ref, Me, Id}),
-    receive
-        {dynsuptermed, R2, Ok} when (R2 =:= Ref) -> Ok
-    after 10000 ->
-        nil
-    end.
+    dsup_rpc(SupPid, dynsuptermchild, Id(), dynsuptermed, true).
 
 %% Query the dynamic supervisor for the current list of children as (list (pair sym pid)).
 % !caps: (!io !actors)
 % -spec dyn_sup_which_children(pid()) -> list({atom(), pid()}).
 dyn_sup_which_children(SupPid) ->
-    dsup_flush_stale(),
-    Me = self(),
-    Ref = sys_time_ns(),
-    (SupPid ! {dynsupwhichchildren, Ref, Me}),
-    receive
-        {dynsupchildren, R2, Result} when (R2 =:= Ref) -> Result
-    after 10000 ->
-        nil
-    end.
+    dsup_rpc(SupPid, dynsupwhichchildren, nil, dynsupchildren, true).
 
 %% Cleanly stop the dynamic supervisor, killing all children concurrently (5 s shared deadline).
 % !caps: (!io !actors)
 % -spec dyn_sup_stop(pid()) -> boolean().
 dyn_sup_stop(SupPid) ->
-    dsup_flush_stale(),
-    Me = self(),
-    Ref = sys_time_ns(),
-    (SupPid ! {dynsupstop, Ref, Me}),
-    receive
-        {dynsupstopped, R2} when (R2 =:= Ref) -> true
-    after 10000 ->
-        nil
-    end.
+    dsup_rpc(SupPid, dynsupstop, nil, dynsupstopped, nil).
 
 make_tppending(Ref, Caller, Arg, Deadline) -> #tppending{ref = Ref, caller = Caller, arg = Arg, deadline = Deadline}.
 tppending_p(X) -> is_record(X, tppending).
@@ -563,6 +545,39 @@ tpstate_npend(#tpstate{npend = Val}) -> Val.
 tpstate_with_npend(Rec, Val) -> Rec#tpstate{npend = Val}.
 tpstate_max_pend(#tpstate{max_pend = Val}) -> Val.
 tpstate_with_max_pend(Rec, Val) -> Rec#tpstate{max_pend = Val}.
+
+%% Emit a make-tpstate expression replacing only the specified (:field expr) pairs on st.
+% @macro
+upd_tpstate(St, Updates) ->
+    Sv = case is_atom(St) of
+        true -> St;
+        false -> '__tp_st'
+    end,
+    Fields = [
+        al_cons(':idle', 'tpstate-idle'),
+        al_cons(':all', 'tpstate-all'),
+        al_cons(':busy', 'tpstate-busy'),
+        al_cons(':front', 'tpstate-front'),
+        al_cons(':back', 'tpstate-back'),
+        al_cons(':npend', 'tpstate-npend'),
+        al_cons(':max-pend', 'tpstate-max-pend')
+    ],
+    FindUpd = fun(Self, F, AccFn, Us) -> case (Us =:= nil orelse Us =:= []) of
+            true -> [AccFn, Sv];
+            false -> case (al_car(al_car(Us)) =:= F) of
+                true -> al_car(al_cdr(al_car(Us)));
+                false -> Self(Self, F, AccFn, al_cdr(Us))
+            end
+        end end,
+    Args = fun(Self_1, Fs, Acc) -> case (Fs =:= nil orelse Fs =:= []) of
+            true -> lists:reverse(Acc);
+            false -> Self_1(Self_1, al_cdr(Fs), al_cons(FindUpd(FindUpd, al_car(al_car(Fs)), al_cdr(al_car(Fs)), Updates), Acc))
+        end end,
+    Form = al_cons('make-tpstate', Args(Args, Fields, nil)),
+    case is_atom(St) of
+        true -> Form;
+        false -> ['let', [[Sv, St]], Form]
+    end.
 
 %% Worker actor loop: executes captured worker-fn on submitted args and reports results to the pool.
 % local
@@ -636,20 +651,6 @@ tp_spawn_workers(Pool, WorkerFn, N, Acc) ->
         false -> tp_spawn_workers(Pool, WorkerFn, al_wrap((N - 1)), al_cons(tp_spawn_worker(Pool, WorkerFn), Acc))
     end.
 
-%% Copy a pool state with replaced queue fields.
-% local
-% -spec tp_with_queue(tpstate(A, R), list(tppending(A, R)), list(tppending(A, R)), integer()) -> tpstate(A, R).
-tp_with_queue(St, Front, Back, Npend) ->
-    make_tpstate(
-        tpstate_idle(St),
-        tpstate_all(St),
-        tpstate_busy(St),
-        Front,
-        Back,
-        Npend,
-        tpstate_max_pend(St)
-    ).
-
 %% Pop the next pending task whose caller has not given up, dropping expired ones; returns
 %% (pair task-or-nil state).
 % local
@@ -661,10 +662,10 @@ tp_pop_live(St) ->
     case ((Front =:= nil orelse Front =:= []) andalso (Back =:= nil orelse Back =:= [])) of
         true -> al_cons(nil, St);
         false -> case (Front =:= nil orelse Front =:= []) of
-            true -> tp_pop_live(tp_with_queue(St, lists:reverse(Back), nil, tpstate_npend(St)));
+            true -> tp_pop_live(upd_tpstate(St, [a__front(lists:reverse(Back)), a__back(nil)]));
             false -> Task = al_car(Front),
             Dl = tppending_deadline(Task),
-            St1 = tp_with_queue(St, al_cdr(Front), Back, al_wrap((tpstate_npend(St) - 1))),
+            St1 = upd_tpstate(St, [a__front(al_cdr(Front)), a__npend(al_wrap((tpstate_npend(St) - 1)))]),
             case ((Dl > 0) andalso (sys_time_ns() > Dl)) of
                 true -> tp_pop_live(St1);
                 false -> al_cons(Task, St1)
@@ -681,26 +682,12 @@ tp_assign(St, W) ->
     Task = al_car(Popped),
     St1 = al_cdr(Popped),
     case (Task =:= nil orelse Task =:= []) of
-        true ->
-            make_tpstate(
-                al_cons(W, tpstate_idle(St1)),
-                tpstate_all(St1),
-                tpstate_busy(St1),
-                tpstate_front(St1),
-                tpstate_back(St1),
-                tpstate_npend(St1),
-                tpstate_max_pend(St1)
-            );
+        true -> upd_tpstate(St1, [a__idle(al_cons(W, tpstate_idle(St1)))]);
         false ->
             (W ! {tpruntask, tppending_ref(Task), tppending_caller(Task), tppending_arg(Task)}),
-            make_tpstate(
-                tpstate_idle(St1),
-                tpstate_all(St1),
-                al_put(tpstate_busy(St1), W, make_tpinflight(tppending_ref(Task), tppending_caller(Task))),
-                tpstate_front(St1),
-                tpstate_back(St1),
-                tpstate_npend(St1),
-                tpstate_max_pend(St1)
+            upd_tpstate(
+                St1,
+                [a__busy(al_put(tpstate_busy(St1), W, make_tpinflight(tppending_ref(Task), tppending_caller(Task))))]
             )
     end.
 
@@ -744,15 +731,7 @@ tp_pool_loop(PoolSelf, WorkerFn, St) ->
             tp_pool_loop(
                 PoolSelf,
                 WorkerFn,
-                make_tpstate(
-                    al_cdr(Idle),
-                    tpstate_all(St),
-                    al_put(Busy, W, make_tpinflight(Ref, Caller)),
-                    tpstate_front(St),
-                    tpstate_back(St),
-                    tpstate_npend(St),
-                    tpstate_max_pend(St)
-                )
+                upd_tpstate(St, [a__idle(al_cdr(Idle)), a__busy(al_put(Busy, W, make_tpinflight(Ref, Caller)))])
             );
             false -> case (tpstate_npend(St) >= tpstate_max_pend(St)) of
                 true -> (Caller ! {tpfull, Ref}),
@@ -760,11 +739,9 @@ tp_pool_loop(PoolSelf, WorkerFn, St) ->
                 false -> tp_pool_loop(
                     PoolSelf,
                     WorkerFn,
-                    tp_with_queue(
+                    upd_tpstate(
                         St,
-                        tpstate_front(St),
-                        al_cons(make_tppending(Ref, Caller, Arg, Dl), tpstate_back(St)),
-                        al_wrap((tpstate_npend(St) + 1))
+                        [a__back(al_cons(make_tppending(Ref, Caller, Arg, Dl), tpstate_back(St))), a__npend(al_wrap((tpstate_npend(St) + 1)))]
                     )
                 )
             end
@@ -777,18 +754,7 @@ tp_pool_loop(PoolSelf, WorkerFn, St) ->
                 tp_pool_loop(
                     PoolSelf,
                     WorkerFn,
-                    tp_assign(
-                        make_tpstate(
-                            Idle,
-                            tpstate_all(St),
-                            maps:remove(WorkerPid, Busy),
-                            tpstate_front(St),
-                            tpstate_back(St),
-                            tpstate_npend(St),
-                            tpstate_max_pend(St)
-                        ),
-                        WorkerPid
-                    )
+                    tp_assign(upd_tpstate(St, [a__busy(maps:remove(WorkerPid, Busy))]), WorkerPid)
                 );
             false -> tp_pool_loop(PoolSelf, WorkerFn, St)
         end;
@@ -807,18 +773,7 @@ tp_pool_loop(PoolSelf, WorkerFn, St) ->
                 tp_pool_loop(
                     PoolSelf,
                     WorkerFn,
-                    tp_assign(
-                        make_tpstate(
-                            Idle1,
-                            al_cons(NewW, All1),
-                            Busy1,
-                            tpstate_front(St),
-                            tpstate_back(St),
-                            tpstate_npend(St),
-                            tpstate_max_pend(St)
-                        ),
-                        NewW
-                    )
+                    tp_assign(upd_tpstate(St, [a__idle(Idle1), a__all(al_cons(NewW, All1)), a__busy(Busy1)]), NewW)
                 );
             false -> tp_pool_loop(PoolSelf, WorkerFn, St)
         end;
@@ -880,22 +835,12 @@ task_pool_submit(Pool, Arg, TimeoutMs) ->
         false -> al_wrap((Ref + al_wrap((TimeoutMs * 1000000))))
     end,
     (Pool ! {tpsubmit, Ref, Me, Arg, Dl}),
-    case (TimeoutMs < 0) of
-        true ->
-            receive
-                {tpresult, R2, Result} when (R2 =:= Ref) -> Result;
-                {tperror, R2_1} when (R2_1 =:= Ref) -> nil;
-                {tpfull, R2_2} when (R2_2 =:= Ref) -> nil
-            end;
-        false ->
-            receive
-                {tpresult, R2_3, Result_1} when (R2_3 =:= Ref) -> Result_1;
-                {tperror, R2_4} when (R2_4 =:= Ref) -> nil;
-                {tpfull, R2_5} when (R2_5 =:= Ref) -> nil
-            after TimeoutMs ->
-                nil
-            end
-    end.
+    recv_match_opt(
+        TimeoutMs,
+        TimeoutMs,
+        nil,
+        [({tpresult, r2, result})(':when', (r2 =:= Ref), result), ({tperror, r2})(':when', (r2 =:= Ref), nil), ({tpfull, r2})(':when', (r2 =:= Ref), nil)]
+    ).
 
 %% Stop the task pool: queued and in-flight callers get TpError, then all workers stop.
 % !caps: !actors

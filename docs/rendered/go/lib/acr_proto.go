@@ -2,11 +2,14 @@
 package acr_proto
 
 // Alien semantics helpers used below
+type AlSym string
+
 type AlPair struct {
 	Head any
 	Tail any
 }
 
+func alSym(s string) AlSym { return AlSym(s) }
 func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, "", [] are true)
 func alMod(a, b int64) int64 { m := a % b; if m != 0 && (m < 0) != (b < 0) { return m + b }; return m } // floored
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
@@ -75,6 +78,9 @@ func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok 
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
+func alList(xs ...any) []any { return xs }
+func alQuasiquote(x any) any { return x }
+func alUnquote(x any) any { return x }
 
 // module acr_proto
 
@@ -246,19 +252,42 @@ func encodeVarintPosLoop(n int64, acc []string) string {
 	}
 }
 
+// Emit a little-endian word of at most five varint bytes. Fold from the top byte down
+// to keep the existing hot path's XOR association and register use.
+// macro
+func varintWord(value any, first any, width any, terminal any) any {
+	last := (width - 1)
+	fold := func(self any, i any, acc any) any {
+		if (i < 0) {
+			return acc
+		} else {
+			shift := (7 * (first + i))
+			bits := func() any { if (shift == 0) { return value }; return []any{alSym("fxshr"), value, shift} }()
+			group := func() any { if (alTruthy(terminal) && (i == last)) { return bits }; return []any{alSym("fxor"), []any{alSym("fxand"), bits, 127}, 128} }()
+			part := func() any { if (i == 0) { return group }; return []any{alSym("fxshl"), group, (8 * i)} }()
+			return self(
+				self,
+				(i - 1),
+				func() any { if (i == last) { return part }; return []any{alSym("fxor"), part, acc} }(),
+			)
+		}
+	}
+	return fold(fold, last, nil)
+}
+
 // Fast-path base-128 varint encoder for non-negative 61-bit integers (1-2 allocations for 1..5 bytes).
 // local
 func encodeVarintPos(n int64) string {
 	if (n < 128) {
 		return bytesByte(n)
 	} else if (n < 16384) {
-		return alSub(bytesU32((((n & 127) | 128) | alWrap(alShl(alShr(n, 7), 8)))), 0, 2)
+		return alSub(bytesU32(varintWord(n, 0, 2, true)), 0, 2)
 	} else if (n < 2097152) {
-		return alSub(bytesU32((((n & 127) | 128) | (alWrap(alShl(((alShr(n, 7) & 127) | 128), 8)) | alWrap(alShl(alShr(n, 14), 16))))), 0, 3)
+		return alSub(bytesU32(varintWord(n, 0, 3, true)), 0, 3)
 	} else if (n < 268435456) {
-		return bytesU32((((n & 127) | 128) | (alWrap(alShl(((alShr(n, 7) & 127) | 128), 8)) | (alWrap(alShl(((alShr(n, 14) & 127) | 128), 16)) | alWrap(alShl(alShr(n, 21), 24))))))
+		return bytesU32(varintWord(n, 0, 4, true))
 	} else if (n < 34359738368) {
-		return alSub(bytesU64((((n & 127) | 128) | (alWrap(alShl(((alShr(n, 7) & 127) | 128), 8)) | (alWrap(alShl(((alShr(n, 14) & 127) | 128), 16)) | (alWrap(alShl(((alShr(n, 21) & 127) | 128), 24)) | alWrap(alShl(alShr(n, 28), 32))))))), 0, 5)
+		return alSub(bytesU64(varintWord(n, 0, 5, true)), 0, 5)
 	} else {
 		return encodeVarintPosLoop(n, nil)
 	}
@@ -267,9 +296,9 @@ func encodeVarintPos(n int64) string {
 // Encode a negative 61-bit signed integer as a canonical 10-byte 64-bit two's-complement varint.
 // local
 func encodeVarintNeg(n int64) string {
-	w0 := (((n & 127) | 128) | (alWrap(alShl(((alShr(n, 7) & 127) | 128), 8)) | (alWrap(alShl(((alShr(n, 14) & 127) | 128), 16)) | alWrap(alShl(((alShr(n, 21) & 127) | 128), 24)))))
-	w1 := (((alShr(n, 28) & 127) | 128) | (alWrap(alShl(((alShr(n, 35) & 127) | 128), 8)) | (alWrap(alShl(((alShr(n, 42) & 127) | 128), 16)) | alWrap(alShl(((alShr(n, 49) & 127) | 128), 24)))))
-	return alCat(bytesU32(w0), bytesU32(w1), bytesByte(((alShr(n, 56) & 127) | 128)), bytesByte(1))
+	w0 := varintWord(n, 0, 4, nil)
+	w1 := varintWord(n, 4, 4, nil)
+	return alCat(bytesU32(w0), bytesU32(w1), bytesByte(varintWord(n, 8, 1, nil)), bytesByte(1))
 }
 
 // Encode a 64-bit unsigned (hi, lo) with hi > 0 into base-128 varint bytes without ProtoU64 allocs.
@@ -899,27 +928,15 @@ func packVarints(xs []int64, cnt int64, nbytes int64, acc []string) Result[strin
 	}
 }
 
+// Emit a packed field encoder body, validating the field number before eliding an empty payload.
+// macro
+func packedField(num any, xs any, payloadExpr any) any {
+	return alQuasiquote(alList(alSym("match"), alList(alSym("proto-encode-tag"), alUnquote(num), 2), alList(alList(alSym("err"), alSym("e")), alList(alSym("err"), alSym("e"))), alList(alList(alSym("ok"), alSym("tag")), alList(alSym("if"), alList(alSym("null"), alUnquote(xs)), alList(alSym("ok"), ""), alList(alSym("match"), alUnquote(payloadExpr), alList(alList(alSym("err"), alSym("e")), alList(alSym("err"), alSym("e"))), alList(alList(alSym("ok"), alSym("payload")), alList(alSym("ok"), alList(alSym("cat"), alSym("tag"), alList(alSym("encode-varint-pos"), alList(alSym("len"), alSym("payload"))), alSym("payload")))))))))
+}
+
 // Encode a packed repeated varint field with field number num (always validating num).
 func protoEncodePackedVarint(num int64, xs []int64) Result[string, string] {
-	_ = protoEncodeTag(num, 2)
-	if false {
-		return err(e)
-	}
-	if false {
-		if (xs == nil) {
-			return ok("")
-		} else {
-			_ = packVarints(xs, 0, 0, nil)
-			if false {
-				return err(e)
-			}
-			if false {
-				return ok(alCat(tag, encodeVarintPos(alLen(payload)), payload))
-			}
-			panic("non-exhaustive")
-		}
-	}
-	panic("non-exhaustive")
+	return packedField(num, xs, packVarints(xs, 0, 0, nil))
 }
 
 // Decode packed repeated varints from a length-delimited byte slice with 1-2 byte fast path.
@@ -991,25 +1008,7 @@ func packSint64s(xs []int64, cnt int64, nbytes int64, acc []string) Result[strin
 
 // Encode a packed repeated sint64 field with field number num (always validating num).
 func protoEncodePackedSint64(num int64, xs []int64) Result[string, string] {
-	_ = protoEncodeTag(num, 2)
-	if false {
-		return err(e)
-	}
-	if false {
-		if (xs == nil) {
-			return ok("")
-		} else {
-			_ = packSint64s(xs, 0, 0, nil)
-			if false {
-				return err(e)
-			}
-			if false {
-				return ok(alCat(tag, encodeVarintPos(alLen(payload)), payload))
-			}
-			panic("non-exhaustive")
-		}
-	}
-	panic("non-exhaustive")
+	return packedField(num, xs, packSint64s(xs, 0, 0, nil))
 }
 
 // Decode packed repeated sint64 values from a length-delimited byte slice.
@@ -1054,25 +1053,7 @@ func packFixed32s(xs []int64, cnt int64, acc []string) Result[string, string] {
 
 // Encode a packed repeated fixed32 field with field number num (always validating num).
 func protoEncodePackedFixed32(num int64, xs []int64) Result[string, string] {
-	_ = protoEncodeTag(num, 2)
-	if false {
-		return err(e)
-	}
-	if false {
-		if (xs == nil) {
-			return ok("")
-		} else {
-			_ = packFixed32s(xs, 0, nil)
-			if false {
-				return err(e)
-			}
-			if false {
-				return ok(alCat(tag, encodeVarintPos(alLen(payload)), payload))
-			}
-			panic("non-exhaustive")
-		}
-	}
-	panic("non-exhaustive")
+	return packedField(num, xs, packFixed32s(xs, 0, nil))
 }
 
 // Decode packed repeated fixed32 values from a length-delimited byte slice.
@@ -1119,25 +1100,7 @@ func packFixed64s(xs []int64, cnt int64, acc []string) Result[string, string] {
 
 // Encode a packed repeated fixed64 field with field number num (always validating num).
 func protoEncodePackedFixed64(num int64, xs []int64) Result[string, string] {
-	_ = protoEncodeTag(num, 2)
-	if false {
-		return err(e)
-	}
-	if false {
-		if (xs == nil) {
-			return ok("")
-		} else {
-			_ = packFixed64s(xs, 0, nil)
-			if false {
-				return err(e)
-			}
-			if false {
-				return ok(alCat(tag, encodeVarintPos(alLen(payload)), payload))
-			}
-			panic("non-exhaustive")
-		}
-	}
-	panic("non-exhaustive")
+	return packedField(num, xs, packFixed64s(xs, 0, nil))
 }
 
 // Decode packed repeated fixed64 values from a length-delimited byte slice.

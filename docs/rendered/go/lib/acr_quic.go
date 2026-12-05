@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 263 fns, 23 structs | 46 effectful]
+// [Alien pure view (go) | 262 fns, 23 structs | 46 effectful]
 // effects: spawn=5
 package acr_quic
 
@@ -126,6 +126,7 @@ func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
 func alIsPair(x any) bool { _, ok := x.(AlPair); return ok }
+func alList(xs ...any) []any { return xs }
 func alGet(m map[any]any, k any) any { return m[k] }
 func alPut(m any, k, v any) any {
 	if mp, ok := m.(map[any]any); ok {
@@ -143,6 +144,8 @@ func alDel(m map[any]any, k any) map[any]any {
 	return out
 }
 func alRecvTimeout(ms int64) any { _ = ms; return nil }
+func alQuasiquote(x any) any { return x }
+func alUnquote(x any) any { return x }
 
 // module acr_quic
 
@@ -196,13 +199,13 @@ func rd32(s string, i int64) int64 {
 	return (alWrap(alShl(rd24(s, i), 8)) | alAt(s, alWrap((i + 3))))
 }
 
-// Interpret a short big-endian byte string as an unsigned integer.
+// Fold a bounded big-endian byte span into an integer for packet numbers and varints.
 // local
-func beInt(s string, i int64, acc int64) int64 {
-	if (i >= alLen(s)) {
+func beInt(s string, i int64, end int64, acc int64) int64 {
+	if (i >= end) {
 		return acc
 	} else {
-		return beInt(s, alWrap((i + 1)), (alWrap(alShl(acc, 8)) | alAt(s, i)))
+		return beInt(s, alWrap((i + 1)), end, (alWrap(alShl(acc, 8)) | alAt(s, i)))
 	}
 }
 
@@ -419,20 +422,10 @@ func vlqOk(s string, off int64, end int64) bool {
 		((alAt(s, off) < 192) || ((alAt(s, off) & 63) < 16)))
 }
 
-// Fold the continuation bytes of a varint into acc.
-// local
-func vlqAcc(s string, i int64, n int64, acc int64) int64 {
-	if (i >= n) {
-		return acc
-	} else {
-		return vlqAcc(s, alWrap((i + 1)), n, (alWrap(alShl(acc, 8)) | alAt(s, i)))
-	}
-}
-
 // Value of the varint at off (caller has checked vlq-ok).
 // local
 func vlqAt(s string, off int64) int64 {
-	return vlqAcc(s, alWrap((off + 1)), alWrap((off + vlqSizeAt(s, off))), (alAt(s, off) & 63))
+	return beInt(s, alWrap((off + 1)), alWrap((off + vlqSizeAt(s, off))), (alAt(s, off) & 63))
 }
 
 // Decode a varint at off as (value . next-offset), or nil when truncated or overflowing.
@@ -1328,7 +1321,7 @@ func unprotectAny(pkt string, h QHdr, k QKeys, largest int64) *QPacket {
 		b0 := (alAt(pkt, 0) ^ (alAt(mask, 0) & func() any { if alTruthy(long) { return 15 }; return 31 }()))
 		pnlen := alWrap(((b0 & 3) + 1))
 		pnraw := xorBytes(alSub(pkt, pnoff, alWrap((pnoff + pnlen))), alSub(mask, 1, alWrap((1 + pnlen))))
-		pn := quicPnDecode(largest, beInt(pnraw, 0, 0), alWrap((8 * pnlen)))
+		pn := quicPnDecode(largest, beInt(pnraw, 0, alLen(pnraw), 0), alWrap((8 * pnlen)))
 		if ((!alTruthy(long)) && ((b0 & 4) == 4)) {
 			return nil
 		} else {
@@ -5183,31 +5176,24 @@ func quicAcceptAsync(l QuicListener, tag int64, tmo int64) bool {
 	return send(quiclistenerPid(l), QAccept{Reply: self(), Tag: tag, Tmo: tmo})
 }
 
+// Wait for a reply whose first field matches the request tag, or use the timeout result.
+// macro
+func quicAwait(tag any, wait any, reply any, result any, timedOut any) any {
+	return alQuasiquote(alList(alSym("recv-match"), alList(alUnquote(reply), alSym(":when"), alList(alSym("fx="), alUnquote(alHead(alTail(reply))), alUnquote(tag)), alUnquote(result)), alList(alList(alSym(":after"), alUnquote(wait)), alUnquote(timedOut))))
+}
+
 // Wait up to tmo ms for the next established server connection.
 // !caps: (!io !actors)
 func quicAccept(l QuicListener, tmo int64) *QuicConn {
 	tag := callTag()
 	quicAcceptAsync(l, tag, tmo)
-	__xar_msg := alRecvTimeout(alWrap((tmo + 5000))) // recv-match
-	if __xar_msg == nil {
-		return nil
-	} else {
-		__xar_m := alAt(__xar_msg, 1)
-		if __xar_v, ok := __xar_m.(QRConn); ok {
-			tg := __xar_v.Tag
-			_ = tg
-			p := __xar_v.Conn
-			_ = p
-			if (tg == tag) {
-				if alTruthy(pidp(p)) {
-					return makeQuicconn(p, nil)
-				} else {
-					panic("non-exhaustive")
-				}
-			}
-		}
-		panic("non-exhaustive")
-	}
+	return quicAwait(
+		tag,
+		alWrap((tmo + 5000)),
+		QRConn{Tag: tg, Conn: p},
+		func() any { if alTruthy(pidp(p)) { return makeQuicconn(p, nil) }; return nil }(),
+		nil,
+	)
 }
 
 // Number of live server connection actors of a listener (handshaking, established or lingering),
@@ -5216,22 +5202,7 @@ func quicAccept(l QuicListener, tmo int64) *QuicConn {
 func quicListenerConns(l QuicListener) int64 {
 	tag := callTag()
 	send(quiclistenerPid(l), QInfo{Reply: self(), Tag: tag})
-	__xar_msg := alRecvTimeout(5000) // recv-match
-	if __xar_msg == nil {
-		return -1
-	} else {
-		__xar_m := alAt(__xar_msg, 1)
-		if __xar_v, ok := __xar_m.(QRInt); ok {
-			tg := __xar_v.Tag
-			_ = tg
-			v := __xar_v.V
-			_ = v
-			if (tg == tag) {
-				return v
-			}
-		}
-		panic("non-exhaustive")
-	}
+	return quicAwait(tag, 5000, QRInt{Tag: tg, V: v}, v, -1)
 }
 
 // Close every connection of the listener, stop it and release its socket; true only when every
@@ -5240,22 +5211,7 @@ func quicListenerConns(l QuicListener) int64 {
 func quicListenerClose(l QuicListener) bool {
 	tag := callTag()
 	send(quiclistenerPid(l), QStop{Reply: self(), Tag: tag})
-	__xar_msg := alRecvTimeout(60000) // recv-match
-	if __xar_msg == nil {
-		return nil
-	} else {
-		__xar_m := alAt(__xar_msg, 1)
-		if __xar_v, ok := __xar_m.(QRBool); ok {
-			tg := __xar_v.Tag
-			_ = tg
-			ok := __xar_v.Ok
-			_ = ok
-			if (tg == tag) {
-				return ok
-			}
-		}
-		panic("non-exhaustive")
-	}
+	return quicAwait(tag, 60000, QRBool{Tag: tg, Ok: ok}, ok, nil)
 }
 
 // Connect to host:port (IP literal or "localhost") and complete the authenticated handshake.
@@ -5277,24 +5233,7 @@ func quicConnect(host string, port int64, cfg QuicConfig, tmo int64) *QuicConn {
 		)
 		tag := callTag()
 		send(pid, QWaitReady{Reply: self(), Tag: tag, Tmo: tmo})
-		ok := func() any {
-			__xar_msg := alRecvTimeout(alWrap((tmo + 5000))) // recv-match
-			if __xar_msg == nil {
-				return nil
-			} else {
-				__xar_m := alAt(__xar_msg, 1)
-				if __xar_v, ok := __xar_m.(QRBool); ok {
-					tg := __xar_v.Tag
-					_ = tg
-					ok := __xar_v.Ok
-					_ = ok
-					if (tg == tag) {
-						return ok
-					}
-				}
-				return nil
-			}
-		}()
+		ok := quicAwait(tag, alWrap((tmo + 5000)), QRBool{Tag: tg, Ok: ok}, ok, nil)
 		if alTruthy(ok) {
 			return makeQuicconn(pid, true)
 		} else {
@@ -5315,22 +5254,7 @@ func quicConnect(host string, port int64, cfg QuicConfig, tmo int64) *QuicConn {
 // !caps: (!io !actors)
 func callInt(c QuicConn, msg QMsg, tag int64, wait int64) int64 {
 	send(quicconnPid(c), msg)
-	__xar_msg := alRecvTimeout(wait) // recv-match
-	if __xar_msg == nil {
-		return -1
-	} else {
-		__xar_m := alAt(__xar_msg, 1)
-		if __xar_v, ok := __xar_m.(QRInt); ok {
-			tg := __xar_v.Tag
-			_ = tg
-			v := __xar_v.V
-			_ = v
-			if (tg == tag) {
-				return v
-			}
-		}
-		panic("non-exhaustive")
-	}
+	return quicAwait(tag, wait, QRInt{Tag: tg, V: v}, v, -1)
 }
 
 // Send a request and wait for its QRBool reply.
@@ -5338,22 +5262,7 @@ func callInt(c QuicConn, msg QMsg, tag int64, wait int64) int64 {
 // !caps: (!io !actors)
 func callBool(c QuicConn, msg QMsg, tag int64, wait int64) bool {
 	send(quicconnPid(c), msg)
-	__xar_msg := alRecvTimeout(wait) // recv-match
-	if __xar_msg == nil {
-		return nil
-	} else {
-		__xar_m := alAt(__xar_msg, 1)
-		if __xar_v, ok := __xar_m.(QRBool); ok {
-			tg := __xar_v.Tag
-			_ = tg
-			v := __xar_v.Ok
-			_ = v
-			if (tg == tag) {
-				return v
-			}
-		}
-		panic("non-exhaustive")
-	}
+	return quicAwait(tag, wait, QRBool{Tag: tg, Ok: v}, v, nil)
 }
 
 // Open a bidirectional (bidi t) or unidirectional stream; returns its id or -1.
@@ -5375,30 +5284,13 @@ func quicStreamSend(c QuicConn, sid int64, data string, fin bool) bool {
 func quicStreamRecv(c QuicConn, sid int64, tmo int64) *struct{ Head string; Tail bool } {
 	tag := callTag()
 	send(quicconnPid(c), QRecv{Reply: self(), Tag: tag, Sid: sid, Tmo: tmo})
-	__xar_msg := alRecvTimeout(alWrap((tmo + 5000))) // recv-match
-	if __xar_msg == nil {
-		return nil
-	} else {
-		__xar_m := alAt(__xar_msg, 1)
-		if __xar_v, ok := __xar_m.(QRData); ok {
-			tg := __xar_v.Tag
-			_ = tg
-			d := __xar_v.Data
-			_ = d
-			fin := __xar_v.Fin
-			_ = fin
-			ok := __xar_v.Ok
-			_ = ok
-			if (tg == tag) {
-				if alTruthy(ok) {
-					return alCons(d, fin)
-				} else {
-					panic("non-exhaustive")
-				}
-			}
-		}
-		panic("non-exhaustive")
-	}
+	return quicAwait(
+		tag,
+		alWrap((tmo + 5000)),
+		QRData{Tag: tg, Data: d, Fin: fin, Ok: ok},
+		func() any { if alTruthy(ok) { return alCons(d, fin) }; return nil }(),
+		nil,
+	)
 }
 
 // Abort sending on a stream with RESET_STREAM and an application error code.
@@ -5434,21 +5326,6 @@ func quicClose(c QuicConn, code int64, reason string) bool {
 func quicStats(c QuicConn) *QuicStats {
 	tag := callTag()
 	send(quicconnPid(c), QInfo{Reply: self(), Tag: tag})
-	__xar_msg := alRecvTimeout(5000) // recv-match
-	if __xar_msg == nil {
-		return nil
-	} else {
-		__xar_m := alAt(__xar_msg, 1)
-		if __xar_v, ok := __xar_m.(QRInfo); ok {
-			tg := __xar_v.Tag
-			_ = tg
-			info := __xar_v.Info
-			_ = info
-			if (tg == tag) {
-				return info
-			}
-		}
-		panic("non-exhaustive")
-	}
+	return quicAwait(tag, 5000, QRInfo{Tag: tg, Info: info}, info, nil)
 }
 

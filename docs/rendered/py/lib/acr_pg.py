@@ -805,6 +805,69 @@ def acr_pg__pg_encode_error(fields: list[tuple[int, str]]) -> Result[str, str]:
     else:
         return acr_pg__encode_tagged_msg(69, acr_pg__encode_err_fields(fields, None))
 
+# Unwrap Result bindings sequentially, short-circuiting immediately on Err.
+# macro
+def acr_pg__let_ok(bnds, *body):
+    go = (lambda self, bs: (
+        (head(body) if (tail(body) is None) else cons(sym("progn"), body))
+        if (bs is None)
+        else (
+            lambda v, expr:
+                [
+                    sym("match"),
+                    expr,
+                    [[sym("err"), sym("__e")], [sym("err"), sym("__e")]],
+                    [[sym("ok"), v], self(self, tail(bs))]
+                ]
+        )(head(head(bs)), head(tail(head(bs))))
+    ))
+    return go(go, bnds)
+
+# Decode a 2-byte-counted Postgres table payload (RowDescription or DataRow) with 0..4096 bounds.
+# macro
+def acr_pg__decode_pg_counted(blen, buf, bstart, bend, label, dec_fn, ctor):
+    return [
+        sym("if"),
+        [sym("fx<"), blen, 2],
+        [sym("err"), ("protocol: truncated " + label + " header")],
+        [
+            sym("let"),
+            [[sym("ncols"), [sym("decode-i16-be"), buf, bstart]]],
+            [
+                sym("if"),
+                [sym("or"), [sym("fx<"), sym("ncols"), 0], [sym("fx>"), sym("ncols"), 4096]],
+                [sym("err"), ("limit: " + label + " column count out of bounds")],
+                [
+                    sym("let-ok"),
+                    [[sym("items"), [dec_fn, buf, [sym("fx+"), bstart, 2], bend, sym("ncols"), None]]],
+                    [sym("ok"), [ctor, sym("items")]]
+                ]
+            ]
+        ]
+    ]
+
+# Emit a synchronous connection-actor RPC: drain stale replies, send req, await reply matching ref.
+# macro
+def acr_pg__pg_conn_rpc(conn, req_ctor, req_args, reply_ctor, timeout_val):
+    return [
+        sym("progn"),
+        [sym("drain-pg-replies")],
+        [
+            sym("let"),
+            [
+                [sym("actor"), [sym("pgconn-actor"), conn]],
+                [sym("ref"), [sym("fresh-ref")]],
+                [sym("wait"), [sym("reply-wait-ms"), conn]]
+            ],
+            [sym("send"), sym("actor"), cons(req_ctor, cons([sym("self")], cons(sym("ref"), req_args)))],
+            [
+                sym("recv-match"),
+                [[reply_ctor, sym("r"), sym("val")], sym(":when"), [sym("fx="), sym("r"), sym("ref")], sym("val")],
+                [[sym(":after"), sym("wait")], timeout_val]
+            ]
+        ]
+    ]
+
 # Read a NUL-terminated C-string starting at pos within [pos, end), returning (Ok (cons str next-pos)).
 # local
 def acr_pg__read_cstr(buf: str, pos: int, end: int) -> Result[tuple[str, int], str]:
@@ -884,13 +947,7 @@ def acr_pg__decode_err_fields(buf: str, pos: int, end: int, count: int, acc: lis
         elif (count >= 256):
             return err("limit: ErrorResponse exceeds 256 fields")
         else:
-            __xar_m = acr_pg__read_cstr(buf, al_wrap((pos + 1)), end)
-            if False:
-                return err(e)
-            elif False:
-                return acr_pg__decode_err_fields(buf, tail(sp), end, al_wrap((count + 1)), cons(cons(code, head(sp)), acc))
-            else:
-                return None
+            return acr_pg__let_ok((sp(acr_pg__read_cstr(buf, al_wrap((pos + 1)), end)))(), acr_pg__decode_err_fields(buf, tail(sp), end, al_wrap((count + 1)), cons(cons(code, head(sp)), acc)))
 
 # Decode a framed backend message body given its tag byte and body bounds [bstart, bend), requiring
 # every known message to consume its body exactly.
@@ -920,22 +977,11 @@ def acr_pg__decode_pg_body(tag: int, buf: str, bstart: int, bend: int) -> Result
             else:
                 return ok(AcrPg__PgAuthUnsupported(code))
     elif al_num_eq(tag, 83):
-        __xar_m = acr_pg__read_cstr(buf, bstart, bend)
-        if False:
-            return err(e)
-        elif False:
-            __xar_m_2 = acr_pg__read_cstr(buf, tail(np), bend)
-            if False:
-                return err(e)
-            elif False:
-                if al_num_eq(tail(vp), bend):
-                    return ok(AcrPg__PgParamStatus(head(np), head(vp)))
-                else:
-                    return err("protocol: trailing bytes in ParameterStatus")
-            else:
-                return None
-        else:
-            return None
+        return acr_pg__let_ok((np(acr_pg__read_cstr(buf, bstart, bend)))(vp(acr_pg__read_cstr(buf, tail(np), bend))), (
+            ok(AcrPg__PgParamStatus(head(np), head(vp)))
+            if al_num_eq(tail(vp), bend)
+            else err("protocol: trailing bytes in ParameterStatus")
+        ))
     elif al_num_eq(tag, 75):
         if (not al_num_eq(blen, 8)):
             return err("protocol: BackendKeyData must be 8 bytes")
@@ -956,35 +1002,9 @@ def acr_pg__decode_pg_body(tag: int, buf: str, bstart: int, bend: int) -> Result
             else:
                 return err("protocol: invalid ReadyForQuery transaction status")
     elif al_num_eq(tag, 84):
-        if (blen < 2):
-            return err("protocol: truncated RowDescription header")
-        else:
-            ncols = acr_pg__decode_i16_be(buf, bstart)
-            if ((ncols < 0) or (ncols > 4096)):
-                return err("limit: RowDescription column count out of bounds")
-            else:
-                __xar_m = acr_pg__decode_row_desc_cols(buf, al_wrap((bstart + 2)), bend, ncols, None)
-                if False:
-                    return err(e)
-                elif False:
-                    return ok(AcrPg__PgRowDesc(cols))
-                else:
-                    return None
+        return acr_pg__decode_pg_counted(blen, buf, bstart, bend, "RowDescription", acr_pg__decode_row_desc_cols, acr_pg__pgrowdesc)
     elif al_num_eq(tag, 68):
-        if (blen < 2):
-            return err("protocol: truncated DataRow header")
-        else:
-            ncols = acr_pg__decode_i16_be(buf, bstart)
-            if ((ncols < 0) or (ncols > 4096)):
-                return err("limit: DataRow column count out of bounds")
-            else:
-                __xar_m = acr_pg__decode_data_row_fields(buf, al_wrap((bstart + 2)), bend, ncols, None)
-                if False:
-                    return err(e)
-                elif False:
-                    return ok(AcrPg__PgDataRow(fs))
-                else:
-                    return None
+        return acr_pg__decode_pg_counted(blen, buf, bstart, bend, "DataRow", acr_pg__decode_data_row_fields, acr_pg__pgdatarow)
     elif al_num_eq(tag, 67):
         if (bstart >= bend):
             return err("protocol: missing NUL terminator in Postgres string")
@@ -1002,21 +1022,9 @@ def acr_pg__decode_pg_body(tag: int, buf: str, bstart: int, bend: int) -> Result
         else:
             return err("protocol: EmptyQueryResponse must be empty")
     elif al_num_eq(tag, 69):
-        __xar_m = acr_pg__decode_err_fields(buf, bstart, bend, 0, None)
-        if False:
-            return err(e)
-        elif False:
-            return ok(AcrPg__PgErrorResp(fs))
-        else:
-            return None
+        return acr_pg__let_ok((fs(acr_pg__decode_err_fields(buf, bstart, bend, 0, None)))(), ok(AcrPg__PgErrorResp(fs)))
     elif al_num_eq(tag, 78):
-        __xar_m = acr_pg__decode_err_fields(buf, bstart, bend, 0, None)
-        if False:
-            return err(e)
-        elif False:
-            return ok(AcrPg__PgNoticeResp(fs))
-        else:
-            return None
+        return acr_pg__let_ok((fs(acr_pg__decode_err_fields(buf, bstart, bend, 0, None)))(), ok(AcrPg__PgNoticeResp(fs)))
     else:
         return ok(AcrPg__PgUnknown(tag, al_sub(buf, bstart, bend)))
 
@@ -1040,23 +1048,11 @@ def acr_pg__pg_decode_msg_at(buf: str, pos: int) -> Result[tuple[AcrPg__PgMsg, i
         else:
             bstart = al_wrap((pos + 5))
             bend = al_wrap((al_wrap((pos + 1)) + mlen))
-            __xar_m = acr_pg__decode_pg_body(tag, buf, bstart, bend)
-            if False:
-                return err(e)
-            elif False:
-                return ok(cons(msg, bend))
-            else:
-                return None
+            return acr_pg__let_ok((msg(acr_pg__decode_pg_body(tag, buf, bstart, bend)))(), ok(cons(msg, bend)))
 
 # Decode a single PostgreSQL backend wire message starting at offset 0.
 def acr_pg__pg_decode_msg(buf: str) -> Result[AcrPg__PgMsg, str]:
-    __xar_m = acr_pg__pg_decode_msg_at(buf, 0)
-    if False:
-        return err(e)
-    elif False:
-        return ok(head(p))
-    else:
-        return None
+    return acr_pg__let_ok((p(acr_pg__pg_decode_msg_at(buf, 0)))(), ok(head(p)))
 
 # Find the first field value matching byte code in an ErrorResponse field list.
 # local
@@ -1480,34 +1476,10 @@ def acr_pg__pg_query(conn: AcrPg__PgConn, sql: str) -> Result[AcrPg__PgQueryResu
     elif (al_len(sql) > 16777211):
         return err("limit: Postgres message body exceeds 16 MiB")
     else:
-        acr_pg__drain_pg_replies()
-        actor = acr_pg__pgconn_actor(conn)
-        ref = acr_pg__fresh_ref()
-        wait = acr_pg__reply_wait_ms(conn)
-        send(actor, AcrPg__PgReqQuery(self(), ref, sql))
-        __xar_msg = recv_timeout(wait)  # recv-match
-        if __xar_msg is None:
-            return err("io: pg-query actor reply timeout")
-        else:
-            __xar_m = __xar_msg[1]
-            match __xar_m:
-                case AcrPg__PgQueryReply(r, res) if al_num_eq(r, ref):
-                    return res
+        return acr_pg__pg_conn_rpc(conn, acr_pg__pgreqquery, sql(), acr_pg__pgqueryreply, err("io: pg-query actor reply timeout"))
 
 # Send PostgreSQL Terminate ('X'), close the TCP socket, and stop the connection actor.
 # !caps: (!io !actors)
 def acr_pg__pg_close(conn: AcrPg__PgConn) -> bool:
-    acr_pg__drain_pg_replies()
-    actor = acr_pg__pgconn_actor(conn)
-    ref = acr_pg__fresh_ref()
-    wait = acr_pg__reply_wait_ms(conn)
-    send(actor, AcrPg__PgReqClose(self(), ref))
-    __xar_msg = recv_timeout(wait)  # recv-match
-    if __xar_msg is None:
-        return None
-    else:
-        __xar_m = __xar_msg[1]
-        match __xar_m:
-            case AcrPg__PgCloseReply(r, ok) if al_num_eq(r, ref):
-                return ok
+    return acr_pg__pg_conn_rpc(conn, acr_pg__pgreqclose, None, acr_pg__pgclosereply, None)
 

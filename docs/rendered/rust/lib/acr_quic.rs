@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 263 fns, 23 structs | 46 effectful]
+// [Alien pure view (rust) | 262 fns, 23 structs | 46 effectful]
 // effects: spawn=5
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -60,13 +60,13 @@ pub mod acr_quic {
         (al_wrap((rd24(s, i) << 8)) | al_at(s, al_wrap((i + 3))))
     }
 
-    /// Interpret a short big-endian byte string as an unsigned integer.
+    /// Fold a bounded big-endian byte span into an integer for packet numbers and varints.
     // local
-    fn be_int(s: String, i: i64, acc: i64) -> i64 {
-        if (i >= s.len()) {
+    fn be_int(s: String, i: i64, end: i64, acc: i64) -> i64 {
+        if (i >= end) {
             acc
         } else {
-            be_int(s, al_wrap((i + 1)), (al_wrap((acc << 8)) | al_at(s, i)))
+            be_int(s, al_wrap((i + 1)), end, (al_wrap((acc << 8)) | al_at(s, i)))
         }
     }
 
@@ -285,20 +285,10 @@ pub mod acr_quic {
         )
     }
 
-    /// Fold the continuation bytes of a varint into acc.
-    // local
-    fn vlq_acc(s: String, i: i64, n: i64, acc: i64) -> i64 {
-        if (i >= n) {
-            acc
-        } else {
-            vlq_acc(s, al_wrap((i + 1)), n, (al_wrap((acc << 8)) | al_at(s, i)))
-        }
-    }
-
     /// Value of the varint at off (caller has checked vlq-ok).
     // local
     fn vlq_at(s: String, off: i64) -> i64 {
-        vlq_acc(s, al_wrap((off + 1)), al_wrap((off + vlq_size_at(s, off))), (al_at(s, off) & 63))
+        be_int(s, al_wrap((off + 1)), al_wrap((off + vlq_size_at(s, off))), (al_at(s, off) & 63))
     }
 
     /// Decode a varint at off as (value . next-offset), or nil when truncated or overflowing.
@@ -1037,7 +1027,7 @@ pub mod acr_quic {
             let b0 = (al_at(pkt, 0) ^ (al_at(mask, 0) & (if al_truthy(long) { 15 } else { 31 })));
             let pnlen = al_wrap(((b0 & 3) + 1));
             let pnraw = xor_bytes((&pkt[pnoff..al_wrap((pnoff + pnlen))] /* approximate: byte-string sub, panics off a UTF-8 boundary */), (&mask[1..al_wrap((1 + pnlen))] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
-            let pn = quic_pn_decode(largest, be_int(pnraw, 0, 0), al_wrap((8 * pnlen)));
+            let pn = quic_pn_decode(largest, be_int(pnraw, 0, pnraw.len(), 0), al_wrap((8 * pnlen)));
             if ((!al_truthy(long)) && ((b0 & 4) == 4)) {
                 None
             } else {
@@ -4589,29 +4579,18 @@ pub mod acr_quic {
         send(quiclistener_pid(l), acr_quic::QMsg::QAccept(self_(), tag, tmo))
     }
 
+    /// Wait for a reply whose first field matches the request tag, or use the timeout result.
+    // macro
+    pub fn quic_await(tag: Val, wait: Val, reply: Val, result: Val, timed_out: Val) -> Val {
+        vec![sym("recv-match"), vec![reply, sym(":when"), vec![sym("fx="), head(tail(reply)), tag], result], vec![vec![sym(":after"), wait], timed_out]]
+    }
+
     /// Wait up to tmo ms for the next established server connection.
     // !caps: (!io !actors)
     pub fn quic_accept(l: QuicListener, tmo: i64) -> Option<QuicConn> {
         let tag = call_tag();
         quic_accept_async(l, tag, tmo);
-        let __xar_msg = recv_timeout(al_wrap((tmo + 5000))); // recv-match
-        match __xar_msg {
-            None => {
-                None
-            }
-            Some(__xar_m) => {
-                match __xar_m {
-                    acr_quic::QReply::QRConn(tg, p) if (tg == tag) => {
-                        if al_truthy(pidp(p)) {
-                            make_quicconn(p, None)
-                        } else {
-                            None
-                        }
-                    }
-                    _ => None
-                }
-            }
-        }
+        quic_await(tag, al_wrap((tmo + 5000)), acr_quic::QReply::QRConn(tg, p), (if al_truthy(pidp(p)) { make_quicconn(p, None) } else { None }), None)
     }
 
     /// Number of live server connection actors of a listener (handshaking, established or lingering),
@@ -4620,20 +4599,7 @@ pub mod acr_quic {
     pub fn quic_listener_conns(l: QuicListener) -> i64 {
         let tag = call_tag();
         send(quiclistener_pid(l), acr_quic::QMsg::QInfo(self_(), tag));
-        let __xar_msg = recv_timeout(5000); // recv-match
-        match __xar_msg {
-            None => {
-                -1
-            }
-            Some(__xar_m) => {
-                match __xar_m {
-                    acr_quic::QReply::QRInt(tg, v) if (tg == tag) => {
-                        v
-                    }
-                    _ => None
-                }
-            }
-        }
+        quic_await(tag, 5000, acr_quic::QReply::QRInt(tg, v), v, -1)
     }
 
     /// Close every connection of the listener, stop it and release its socket; true only when every
@@ -4642,20 +4608,7 @@ pub mod acr_quic {
     pub fn quic_listener_close(l: QuicListener) -> bool {
         let tag = call_tag();
         send(quiclistener_pid(l), acr_quic::QMsg::QStop(self_(), tag));
-        let __xar_msg = recv_timeout(60000); // recv-match
-        match __xar_msg {
-            None => {
-                None
-            }
-            Some(__xar_m) => {
-                match __xar_m {
-                    acr_quic::QReply::QRBool(tg, ok) if (tg == tag) => {
-                        ok
-                    }
-                    _ => None
-                }
-            }
-        }
+        quic_await(tag, 60000, acr_quic::QReply::QRBool(tg, ok), ok, None)
     }
 
     /// Connect to host:port (IP literal or "localhost") and complete the authenticated handshake.
@@ -4677,22 +4630,7 @@ pub mod acr_quic {
             );
             let tag = call_tag();
             send(pid, acr_quic::QMsg::QWaitReady(self_(), tag, tmo));
-            let ok = {
-                let __xar_msg = recv_timeout(al_wrap((tmo + 5000))); // recv-match
-                match __xar_msg {
-                    None => {
-                        None
-                    }
-                    Some(__xar_m) => {
-                        match __xar_m {
-                            acr_quic::QReply::QRBool(tg, ok) if (tg == tag) => {
-                                ok
-                            }
-                            _ => None
-                        }
-                    }
-                }
-            };
+            let ok = quic_await(tag, al_wrap((tmo + 5000)), acr_quic::QReply::QRBool(tg, ok), ok, None);
             if al_truthy(ok) {
                 make_quicconn(pid, true)
             } else {
@@ -4708,20 +4646,7 @@ pub mod acr_quic {
     // !caps: (!io !actors)
     fn call_int(c: QuicConn, msg: QMsg, tag: i64, wait: i64) -> i64 {
         send(quicconn_pid(c), msg);
-        let __xar_msg = recv_timeout(wait); // recv-match
-        match __xar_msg {
-            None => {
-                -1
-            }
-            Some(__xar_m) => {
-                match __xar_m {
-                    acr_quic::QReply::QRInt(tg, v) if (tg == tag) => {
-                        v
-                    }
-                    _ => None
-                }
-            }
-        }
+        quic_await(tag, wait, acr_quic::QReply::QRInt(tg, v), v, -1)
     }
 
     /// Send a request and wait for its QRBool reply.
@@ -4729,20 +4654,7 @@ pub mod acr_quic {
     // !caps: (!io !actors)
     fn call_bool(c: QuicConn, msg: QMsg, tag: i64, wait: i64) -> bool {
         send(quicconn_pid(c), msg);
-        let __xar_msg = recv_timeout(wait); // recv-match
-        match __xar_msg {
-            None => {
-                None
-            }
-            Some(__xar_m) => {
-                match __xar_m {
-                    acr_quic::QReply::QRBool(tg, v) if (tg == tag) => {
-                        v
-                    }
-                    _ => None
-                }
-            }
-        }
+        quic_await(tag, wait, acr_quic::QReply::QRBool(tg, v), v, None)
     }
 
     /// Open a bidirectional (bidi t) or unidirectional stream; returns its id or -1.
@@ -4764,24 +4676,7 @@ pub mod acr_quic {
     pub fn quic_stream_recv(c: QuicConn, sid: i64, tmo: i64) -> Option<(String, bool)> {
         let tag = call_tag();
         send(quicconn_pid(c), acr_quic::QMsg::QRecv(self_(), tag, sid, tmo));
-        let __xar_msg = recv_timeout(al_wrap((tmo + 5000))); // recv-match
-        match __xar_msg {
-            None => {
-                None
-            }
-            Some(__xar_m) => {
-                match __xar_m {
-                    acr_quic::QReply::QRData(tg, d, fin, ok) if (tg == tag) => {
-                        if al_truthy(ok) {
-                            cons(d, fin)
-                        } else {
-                            None
-                        }
-                    }
-                    _ => None
-                }
-            }
-        }
+        quic_await(tag, al_wrap((tmo + 5000)), acr_quic::QReply::QRData(tg, d, fin, ok), (if al_truthy(ok) { cons(d, fin) } else { None }), None)
     }
 
     /// Abort sending on a stream with RESET_STREAM and an application error code.
@@ -4817,20 +4712,7 @@ pub mod acr_quic {
     pub fn quic_stats(c: QuicConn) -> Option<QuicStats> {
         let tag = call_tag();
         send(quicconn_pid(c), acr_quic::QMsg::QInfo(self_(), tag));
-        let __xar_msg = recv_timeout(5000); // recv-match
-        match __xar_msg {
-            None => {
-                None
-            }
-            Some(__xar_m) => {
-                match __xar_m {
-                    acr_quic::QReply::QRInfo(tg, info) if (tg == tag) => {
-                        info
-                    }
-                    _ => None
-                }
-            }
-        }
+        quic_await(tag, 5000, acr_quic::QReply::QRInfo(tg, info), info, None)
     }
 
 }

@@ -138,17 +138,8 @@ func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
 func alIsPair(x any) bool { _, ok := x.(AlPair); return ok }
+func alList(xs ...any) []any { return xs }
 func alGet(m map[any]any, k any) any { return m[k] }
-func alMapGetOr(m any, k any, d any) any {
-	mp, ok := m.(map[any]any)
-	if !ok {
-		panic("map-get-or: expected map")
-	}
-	if v, found := mp[k]; found {
-		return v
-	}
-	return d
-}
 func alPut(m any, k, v any) any {
 	if mp, ok := m.(map[any]any); ok {
 		out := make(map[any]any, len(mp)+1)
@@ -166,6 +157,9 @@ func alDel(m map[any]any, k any) map[any]any {
 }
 func alRecv() any { return nil }
 func alRecvTimeout(ms int64) any { _ = ms; return nil }
+func alQuasiquote(x any) any { return x }
+func alUnquote(x any) any { return x }
+func alUnquoteSplice(x any) any { return x }
 
 // module acr_ws
 
@@ -223,19 +217,13 @@ func makeWsmessage(kind AlSym, data string, code int64) WsMessage {
 type WsServer struct {
 	Lfd int64
 	Port int64
-	Sup AlPid[WsSupCmd]
+	Sup AlPid[sup.Supctl]
 	Reaper AlPid[WsReaperMsg]
 }
 
-func makeWsserver(lfd int64, port int64, sup AlPid[WsSupCmd], reaper AlPid[WsReaperMsg]) WsServer {
+func makeWsserver(lfd int64, port int64, sup AlPid[sup.Supctl], reaper AlPid[WsReaperMsg]) WsServer {
 	return WsServer{Lfd: lfd, Port: port, Sup: sup, Reaper: reaper}
 }
-
-// Control messages accepted by a lib/acr_supervisor.aln supervisor handle.
-type WsSupCmd = sup.Supctl
-
-// Notices a supervisor sends back to a reply-to handle, for example (list 'sup-stopped supervisor).
-type WsSupNotice = sup.Supnotice
 
 // Replies an actor owning a WsConn receives from the connection's dedicated writer and reader actors.
 type WsConnReply = any /* WsWriterReply | WsReaderReply */
@@ -2097,6 +2085,46 @@ func wsValidHostP(host string) bool {
 	)
 }
 
+// Bind path and hdrs from a parsed HTTP/1.1 Upgrade request head (hdrs is nil unless the request line and
+// framing are valid), then evaluate body. Shared by the plain-TCP and TLS server upgrades.
+// macro
+func wsWithReqHead(block any, path any, hdrs any, body any) any {
+	return alQuasiquote(alList(alSym("let*"), alList(alList(alSym("blen"), alList(alSym("len"), alUnquote(block))), alList(alSym("first-crlf"), alList(alSym("string-find"), alUnquote(block), "\r\n", 0)), alList(alSym("rline"), alList(alSym("if"), alList(alSym("fx>="), alSym("first-crlf"), 0), alList(alSym("sub"), alUnquote(block), 0, alSym("first-crlf")), alUnquote(block))), alList(alSym("hdr-start"), alList(alSym("if"), alList(alSym("fx>="), alSym("first-crlf"), 0), alList(alSym("fx+"), alSym("first-crlf"), 2), alSym("blen"))), alList(alUnquote(path), alList(alSym("if"), alList(alSym("head-framing-ok-p"), alUnquote(block)), alList(alSym("parse-ws-req-line"), alSym("rline")), nil)), alList(alUnquote(hdrs), alList(alSym("if"), alList(alSym("null"), alUnquote(path)), nil, alList(alSym("parse-headers-loop"), alUnquote(block), alSym("hdr-start"), alSym("blen"), alList(alSym("map")))))), alUnquote(body)))
+}
+
+// Bind hdrs from a parsed HTTP/1.1 101 response head (nil unless status line and framing are valid), then
+// evaluate body. Shared by the plain-TCP and TLS clients.
+// macro
+func wsWithRespHead(block any, hdrs any, body any) any {
+	return alQuasiquote(alList(alSym("let*"), alList(alList(alSym("blen"), alList(alSym("len"), alUnquote(block))), alList(alSym("first-crlf"), alList(alSym("string-find"), alUnquote(block), "\r\n", 0)), alList(alSym("sline"), alList(alSym("if"), alList(alSym("fx>="), alSym("first-crlf"), 0), alList(alSym("sub"), alUnquote(block), 0, alSym("first-crlf")), alUnquote(block))), alList(alSym("hdr-start"), alList(alSym("if"), alList(alSym("fx>="), alSym("first-crlf"), 0), alList(alSym("fx+"), alSym("first-crlf"), 2), alSym("blen"))), alList(alUnquote(hdrs), alList(alSym("if"), alList(alSym("and"), alList(alSym("head-framing-ok-p"), alUnquote(block)), alList(alSym("ws-status-101-p"), alSym("sline"))), alList(alSym("parse-headers-loop"), alUnquote(block), alSym("hdr-start"), alSym("blen"), alList(alSym("map"))), nil))), alUnquote(body)))
+}
+
+// Validate the Upgrade request in order: request line, version, then headers.
+// Run the matching rejection and return nil, or run the success form.
+// macro
+func wsUpgradeDispatch(path any, hdrs any, badReq any, badVer any, badHdrs any, ok any) any {
+	return alQuasiquote(alList(alSym("cond"), alList(alList(alSym("or"), alList(alSym("null"), alUnquote(path)), alList(alSym("null"), alUnquote(hdrs))), alUnquote(badReq), nil), alList(alList(alSym("not"), alList(alSym("equal"), alList(alSym("get-or"), alUnquote(hdrs), "sec-websocket-version", ""), "13")), alUnquote(badVer), nil), alList(alList(alSym("not"), alList(alSym("and"), alList(alSym("ws-valid-host-p"), alList(alSym("get-or"), alUnquote(hdrs), "host", "")), alList(alSym("header-has-token-ci"), alList(alSym("get-or"), alUnquote(hdrs), "upgrade", ""), "websocket"), alList(alSym("header-has-token-ci"), alList(alSym("get-or"), alUnquote(hdrs), "connection", ""), "upgrade"), alList(alSym("ws-valid-client-key-p"), alList(alSym("get-or"), alUnquote(hdrs), "sec-websocket-key", "")))), alUnquote(badHdrs), nil), alList(true, alUnquote(ok))))
+}
+
+// The 101 Switching Protocols response wire text carrying the computed accept value.
+// macro
+func ws101Wire(accept any) any {
+	return alQuasiquote(alList(alSym("cat"), "HTTP/1.1 101 Switching Protocols\r\n", "Upgrade: websocket\r\n", "Connection: Upgrade\r\n", "Sec-WebSocket-Accept: ", alUnquote(accept), "\r\n\r\n"))
+}
+
+// The client Upgrade request for host:port at req-path with key ws-key.
+// macro
+func wsClientReqWire(reqPath any, host any, port any, wsKey any) any {
+	return alQuasiquote(alList(alSym("cat"), "GET ", alUnquote(reqPath), " HTTP/1.1\r\n", "Host: ", alUnquote(host), ":", alList(alSym("str"), alUnquote(port)), "\r\n", "Upgrade: websocket\r\n", "Connection: Upgrade\r\n", "Sec-WebSocket-Key: ", alUnquote(wsKey), "\r\n", "Sec-WebSocket-Version: 13\r\n\r\n"))
+}
+
+// t when the parsed 101 response hdrs is non-nil, upgrades to websocket, offers neither a subprotocol nor
+// an extension (the client offered none), and carries the exact expected Sec-WebSocket-Accept.
+// macro
+func wsClientRespOkP(hdrs any, expectedAccept any) any {
+	return alQuasiquote(alList(alSym("and"), alList(alSym("not"), alList(alSym("null"), alUnquote(hdrs))), alList(alSym("header-has-token-ci"), alList(alSym("get-or"), alUnquote(hdrs), "upgrade", ""), "websocket"), alList(alSym("header-has-token-ci"), alList(alSym("get-or"), alUnquote(hdrs), "connection", ""), "upgrade"), alList(alSym("not"), alList(alSym("has"), alUnquote(hdrs), "sec-websocket-protocol")), alList(alSym("not"), alList(alSym("has"), alUnquote(hdrs), "sec-websocket-extensions")), alList(alSym("bytes-ct-eq"), alList(alSym("get-or"), alUnquote(hdrs), "sec-websocket-accept", ""), alUnquote(expectedAccept))))
+}
+
 // Internal HTTP/1.1 Upgrade handshake allowing server connections to bind reader/writer lifetime to owner.
 // local
 // !caps: (!io !fs-ro !actors)
@@ -2112,43 +2140,37 @@ func wsUpgradeImpl(fd int64, opts WsOpts, owner *AlPid[WsConnReply]) *WsConn {
 		_ = block
 		rest := __xar_v.Rest
 		_ = rest
-		blen := alLen(block)
-		firstCrlf := stringFind(block, "\r\n", 0)
-		rline := func() any { if (firstCrlf >= 0) { return alSub(block, 0, firstCrlf) }; return block }()
-		hdrStart := func() any { if (firstCrlf >= 0) { return alWrap((firstCrlf + 2)) }; return blen }()
-		path := func() any { if alTruthy(headFramingOkP(block)) { return parseWsReqLine(rline) }; return nil }()
-		hdrs := func() any { if (path == nil) { return nil }; return parseHeadersLoop(block, hdrStart, blen, map[any]any{}) }()
-		if ((path == nil) || (hdrs == nil)) {
-			sendUpgradeReject(fd, "HTTP/1.1 400 Bad Request\r\n", "Bad WebSocket Upgrade Request", wrTmo)
-			return nil
-		} else if (!(alEqual(alMapGetOr(hdrs, "sec-websocket-version", ""), "13"))) {
-			sendUpgradeReject(
-				fd,
-				"HTTP/1.1 426 Upgrade Required\r\nSec-WebSocket-Version: 13\r\n",
-				"Unsupported WebSocket Version",
-				wrTmo,
-			)
-			return nil
-		} else if (!(alTruthy(wsValidHostP(alMapGetOr(hdrs, "host", ""))) &&
-			alTruthy(headerHasTokenCi(alMapGetOr(hdrs, "upgrade", ""), "websocket")) &&
-			alTruthy(headerHasTokenCi(alMapGetOr(hdrs, "connection", ""), "upgrade")) &&
-			alTruthy(wsValidClientKeyP(alMapGetOr(hdrs, "sec-websocket-key", ""))))) {
-			sendUpgradeReject(
-				fd,
-				"HTTP/1.1 400 Bad Request\r\n",
-				"Missing or Invalid WebSocket Headers",
-				wrTmo,
-			)
-			return nil
-		} else {
-			accept := acrWsAcceptKey(alGet(hdrs, "sec-websocket-key"))
-			resp := alCat("HTTP/1.1 101 Switching Protocols\r\n", "Upgrade: websocket\r\n", "Connection: Upgrade\r\n", "Sec-WebSocket-Accept: ", accept, "\r\n\r\n")
-			if (!(alTruthy(tcpWriteAll(fd, resp, wrTmo)))) {
-				return nil
-			} else {
-				return wsMakeConn(fd, nil, opts, rest, path, hdrs, owner)
-			}
-		}
+		return wsWithReqHead(
+			block,
+			path,
+			hdrs,
+			wsUpgradeDispatch(
+				path,
+				hdrs,
+				sendUpgradeReject(fd, "HTTP/1.1 400 Bad Request\r\n", "Bad WebSocket Upgrade Request", wrTmo),
+				sendUpgradeReject(
+					fd,
+					"HTTP/1.1 426 Upgrade Required\r\nSec-WebSocket-Version: 13\r\n",
+					"Unsupported WebSocket Version",
+					wrTmo,
+				),
+				sendUpgradeReject(
+					fd,
+					"HTTP/1.1 400 Bad Request\r\n",
+					"Missing or Invalid WebSocket Headers",
+					wrTmo,
+				),
+				func() any {
+					accept := acrWsAcceptKey(alGet(hdrs, "sec-websocket-key"))
+					resp := ws101Wire(accept)
+					if (!(alTruthy(tcpWriteAll(fd, resp, wrTmo)))) {
+						return nil
+					} else {
+						return wsMakeConn(fd, nil, opts, rest, path, hdrs, owner)
+					}
+				}(),
+			),
+		)
 	}
 	panic("non-exhaustive")
 }
@@ -2191,7 +2213,7 @@ func acrWsConnectOpts(host string, port int64, path string, opts WsOpts) *WsConn
 			nonce16 := acrWsRandBytes(16)
 			wsKey := acrWsBase64Encode(nonce16)
 			expectedAccept := acrWsAcceptKey(wsKey)
-			req := alCat("GET ", reqPath, " HTTP/1.1\r\n", "Host: ", host, ":", alStr(port), "\r\n", "Upgrade: websocket\r\n", "Connection: Upgrade\r\n", "Sec-WebSocket-Key: ", wsKey, "\r\n", "Sec-WebSocket-Version: 13\r\n\r\n")
+			req := wsClientReqWire(reqPath, host, port, wsKey)
 			if (!(alTruthy(tcpWriteAll(fd, req, wrTmo)))) {
 				net.acrTcpClose(fd)
 				return nil
@@ -2206,22 +2228,18 @@ func acrWsConnectOpts(host string, port int64, path string, opts WsOpts) *WsConn
 					_ = block
 					rest := __xar_v.Rest
 					_ = rest
-					blen := alLen(block)
-					firstCrlf := stringFind(block, "\r\n", 0)
-					sline := func() any { if (firstCrlf >= 0) { return alSub(block, 0, firstCrlf) }; return block }()
-					hdrStart := func() any { if (firstCrlf >= 0) { return alWrap((firstCrlf + 2)) }; return blen }()
-					hdrs := func() any { if (alTruthy(headFramingOkP(block)) && alTruthy(wsStatus101P(sline))) { return parseHeadersLoop(block, hdrStart, blen, map[any]any{}) }; return nil }()
-					if ((!(hdrs == nil)) &&
-						alTruthy(headerHasTokenCi(alMapGetOr(hdrs, "upgrade", ""), "websocket")) &&
-						alTruthy(headerHasTokenCi(alMapGetOr(hdrs, "connection", ""), "upgrade")) &&
-						(!(alHas(hdrs, "sec-websocket-protocol"))) &&
-						(!(alHas(hdrs, "sec-websocket-extensions"))) &&
-						alTruthy(bytesCtEq(alMapGetOr(hdrs, "sec-websocket-accept", ""), expectedAccept))) {
-						return wsMakeConn(fd, true, opts, rest, reqPath, hdrs, nil)
-					} else {
-						net.acrTcpClose(fd)
-						return nil
-					}
+					return wsWithRespHead(
+						block,
+						hdrs,
+						func() any {
+							if alTruthy(wsClientRespOkP(hdrs, expectedAccept)) {
+								return wsMakeConn(fd, true, opts, rest, reqPath, hdrs, nil)
+							} else {
+								net.acrTcpClose(fd)
+								return nil
+							}
+						}(),
+					)
 				}
 				panic("non-exhaustive")
 			}
@@ -2825,52 +2843,27 @@ func wsAcceptLoop(lfd int64, reaper AlPid[WsReaperMsg], pollMs int64) AlSym {
 	return wsAcceptLoop(lfd, reaper, pollMs)
 }
 
+// Open the shared WS/WSS TCP listener and supervise the accept loop feeding its reaper.
+// Return the server handle, or nil if the port cannot be bound.
+// macro
+func wsServeListener(port any, opts any, child any, reaperExpr any) any {
+	return alQuasiquote(alList(alSym("let"), alList(alList(alSym("lp"), alList(alSym("net/acr-tcp-listen-opt"), alUnquote(port)))), alList(alSym("if"), alList(alSym("null"), alSym("lp")), nil, alList(alSym("let*"), alList(alList(alSym("lfd"), alList(alSym("car"), alSym("lp"))), alList(alSym("bound-port"), alList(alSym("cdr"), alSym("lp"))), alList(alSym("poll-ms"), alList(alSym("wsopts-accept-poll-ms"), alUnquote(opts))), alList(alSym("reaper"), alUnquote(reaperExpr)), alList(alSym("specs"), alList(alSym("list"), alList(alSym("sup/acr-child-spec"), alUnquote(child), alList(alSym("lambda"), nil, alList(alSym("ws-accept-loop"), alSym("lfd"), alSym("reaper"), alSym("poll-ms")))))), alList(alList(alSym("sup-pid"), alList(alSym("pid"), alSym("sup/supctl"))), alList(alSym("sup/start-supervisor-typed-opts"), alList(alSym("quote"), alSym("one-for-one")), alSym("specs"), 100, 60)), alList(alSym("_ready"), alList(alSym("recv-match"), alList(alList(alSym("list"), alList(alSym("quote"), alSym("sup-ready")), alSym("p"), alSym("_")), alSym(":when"), alList(alSym("equal"), alSym("p"), alSym("sup-pid")), alList(alSym("quote"), alSym("ok"))), alList(alList(alSym(":after"), 5000), alList(alSym("quote"), alSym("timeout")))))), alList(alSym("make-wsserver"), alSym("lfd"), alSym("bound-port"), alSym("sup-pid"), alSym("reaper"))))))
+}
+
 // Start a supervised green-actor WebSocket server on port (0 = ephemeral) with custom WsOpts.
 // !caps: (!io !fs-ro !actors !e)
 func acrWsServeOpts[R any](port int64, handler func(WsConn) R, opts WsOpts) *WsServer {
-	lp := net.acrTcpListenOpt(port)
-	if (lp == nil) {
-		return nil
-	} else {
-		lfd := alHead(lp)
-		boundPort := alTail(lp)
-		pollMs := wsoptsAcceptPollMs(opts)
-		reaper := spawn(
+	return wsServeListener(
+		port,
+		opts,
+		alSym("ws-listener"),
+		spawn(
 			func() any {
 				return wsReaperLoop(handler, opts, self(), map[any]any{})
 			},
 			nil,
-		)
-		specs := []any{
-			sup.acrChildSpec(
-				alSym("ws-listener"),
-				func() any {
-					return wsAcceptLoop(lfd, reaper, pollMs)
-				},
-			),
-		}
-		var supPid AlPid[WsSupCmd] = sup.startSupervisorTypedOpts(alSym("one-for-one"), specs, 100, 60)
-		_ready := func() any {
-			__xar_msg := alRecvTimeout(5000) // recv-match
-			if __xar_msg == nil {
-				return alSym("timeout")
-			} else {
-				__xar_m := alAt(__xar_msg, 1)
-				if (alIsPair(__xar_m) &&
-					(alHead(__xar_m) == alSym("sup-ready")) &&
-					(alIsPair(alTail(__xar_m)) &&
-						(alIsPair(alTail(alTail(__xar_m))) && (alTail(alTail(alTail(__xar_m))) == nil)))) {
-					p := alHead(alTail(__xar_m))
-					_ = p
-					if alEqual(p, supPid) {
-						return alSym("ok")
-					}
-				}
-				return nil
-			}
-		}()
-		return makeWsserver(lfd, boundPort, supPid, reaper)
-	}
+		),
+	)
 }
 
 // Start a supervised green-actor WebSocket server on port (0 = ephemeral) with default WsOpts.
@@ -3230,23 +3223,65 @@ func wssRdInit(leftover string) WssRd {
 	return makeWssrd(leftover, 0, nil, 0, 2, 0, 0, nil, 0, nil, nil, nil, nil)
 }
 
+// Copy a WssRd, replacing the named fields: (wssrd-copy st buf expr off expr ...). Every other field is
+// read from st through its accessor, in declaration order.
+// macro
+func wssrdCopy(st any, kvs ...any) any {
+	defaults := []any{
+		alCons(alSym("buf"), alQuasiquote(alList(alSym("wssrd-buf"), alUnquote(st)))),
+		alCons(alSym("off"), alQuasiquote(alList(alSym("wssrd-off"), alUnquote(st)))),
+		alCons(alSym("pend"), alQuasiquote(alList(alSym("wssrd-pend"), alUnquote(st)))),
+		alCons(alSym("pend-len"), alQuasiquote(alList(alSym("wssrd-pend-len"), alUnquote(st)))),
+		alCons(alSym("need"), alQuasiquote(alList(alSym("wssrd-need"), alUnquote(st)))),
+		alCons(alSym("frag-op"), alQuasiquote(alList(alSym("wssrd-frag-op"), alUnquote(st)))),
+		alCons(alSym("frag-len"), alQuasiquote(alList(alSym("wssrd-frag-len"), alUnquote(st)))),
+		alCons(alSym("frag-parts"), alQuasiquote(alList(alSym("wssrd-frag-parts"), alUnquote(st)))),
+		alCons(alSym("frag-count"), alQuasiquote(alList(alSym("wssrd-frag-count"), alUnquote(st)))),
+		alCons(alSym("eof"), alQuasiquote(alList(alSym("wssrd-eof"), alUnquote(st)))),
+		alCons(alSym("closed"), alQuasiquote(alList(alSym("wssrd-closed"), alUnquote(st)))),
+		alCons(alSym("pong-out"), alQuasiquote(alList(alSym("wssrd-pong-out"), alUnquote(st)))),
+		alCons(alSym("pong-pend"), alQuasiquote(alList(alSym("wssrd-pong-pend"), alUnquote(st)))),
+	}
+	find := func(self any, k any, xs any) any {
+		if (xs == nil) {
+			return nil
+		} else if alEq(alHead(xs), k) {
+			return xs
+		} else {
+			return self(self, k, alTail(alTail(xs)))
+		}
+	}
+	fill := func(self any, fields any) any {
+		if (fields == nil) {
+			return nil
+		} else {
+			field := alHead(fields)
+			hit := find(find, alHead(field), kvs)
+			return alCons(func() any { if (hit == nil) { return alTail(field) }; return alHead(alTail(hit)) }(), self(self, alTail(fields)))
+		}
+	}
+	return alQuasiquote(alList(alSym("make-wssrd"), alUnquoteSplice(fill(fill, defaults))))
+}
+
 // Copy a reader state with new buffer position, need, and fragment state.
 // local
 func wssRdWith(st WssRd, buf string, off int64, need int64, fragOp int64, fragLen int64, fragParts []string, fragCount int64) WssRd {
-	return makeWssrd(
+	return wssrdCopy(
+		st,
+		buf,
 		buf,
 		off,
-		wssrdPend(st),
-		wssrdPendLen(st),
+		off,
+		need,
 		need,
 		fragOp,
+		fragOp,
+		fragLen,
 		fragLen,
 		fragParts,
+		fragParts,
 		fragCount,
-		wssrdEof(st),
-		wssrdClosed(st),
-		wssrdPongOut(st),
-		wssrdPongPend(st),
+		fragCount,
 	)
 }
 
@@ -3261,81 +3296,41 @@ func wssRdClosed(st WssRd) WssRd {
 func wssRdCompact(st WssRd) WssRd {
 	buf := wssrdBuf(st)
 	tail := alSub(buf, wssrdOff(st), alLen(buf))
-	return makeWssrd(
+	return wssrdCopy(
+		st,
+		buf,
 		bytesConcat(alCons(tail, reverse(wssrdPend(st)))),
+		off,
 		0,
+		pend,
 		nil,
+		pendLen,
 		0,
-		wssrdNeed(st),
-		wssrdFragOp(st),
-		wssrdFragLen(st),
-		wssrdFragParts(st),
-		wssrdFragCount(st),
-		wssrdEof(st),
-		wssrdClosed(st),
-		wssrdPongOut(st),
-		wssrdPongPend(st),
 	)
 }
 
 // Queue one plaintext chunk from the pump without copying the buffer.
 // local
 func wssRdAddChunk(st WssRd, chunk string) WssRd {
-	return makeWssrd(
-		wssrdBuf(st),
-		wssrdOff(st),
+	return wssrdCopy(
+		st,
+		pend,
 		alCons(chunk, wssrdPend(st)),
+		pendLen,
 		alWrap((wssrdPendLen(st) + alLen(chunk))),
-		wssrdNeed(st),
-		wssrdFragOp(st),
-		wssrdFragLen(st),
-		wssrdFragParts(st),
-		wssrdFragCount(st),
-		wssrdEof(st),
-		wssrdClosed(st),
-		wssrdPongOut(st),
-		wssrdPongPend(st),
 	)
 }
 
 // Record that the pump finished (TLS EOF, close_notify, or a terminal TLS error).
 // local
 func wssRdSetEof(st WssRd) WssRd {
-	return makeWssrd(
-		wssrdBuf(st),
-		wssrdOff(st),
-		wssrdPend(st),
-		wssrdPendLen(st),
-		wssrdNeed(st),
-		wssrdFragOp(st),
-		wssrdFragLen(st),
-		wssrdFragParts(st),
-		wssrdFragCount(st),
-		true,
-		wssrdClosed(st),
-		wssrdPongOut(st),
-		wssrdPongPend(st),
-	)
+	return wssrdCopy(st, eof, true)
 }
 
 // Copy a reader state with a new auto-Pong window (in-flight flag and pending Ping payload).
 // local
 func wssRdPong(st WssRd, out bool, pending *string) WssRd {
-	return makeWssrd(
-		wssrdBuf(st),
-		wssrdOff(st),
-		wssrdPend(st),
-		wssrdPendLen(st),
-		wssrdNeed(st),
-		wssrdFragOp(st),
-		wssrdFragLen(st),
-		wssrdFragParts(st),
-		wssrdFragCount(st),
-		wssrdEof(st),
-		wssrdClosed(st),
-		out,
-		pending,
-	)
+	return wssrdCopy(st, pongOut, out, pongPend, pending)
 }
 
 // Queue a frame on the writer without waiting for its acknowledgement, so a backpressured writer cannot
@@ -4013,37 +4008,31 @@ func wssUpgradeImpl(tlsConn tls.Tlsconnection, opts WsOpts, owner *AlPid[WsConnR
 		_ = block
 		rest := __xar_v.Rest
 		_ = rest
-		blen := alLen(block)
-		firstCrlf := stringFind(block, "\r\n", 0)
-		rline := func() any { if (firstCrlf >= 0) { return alSub(block, 0, firstCrlf) }; return block }()
-		hdrStart := func() any { if (firstCrlf >= 0) { return alWrap((firstCrlf + 2)) }; return blen }()
-		path := func() any { if alTruthy(headFramingOkP(block)) { return parseWsReqLine(rline) }; return nil }()
-		hdrs := func() any { if (path == nil) { return nil }; return parseHeadersLoop(block, hdrStart, blen, map[any]any{}) }()
-		if ((path == nil) || (hdrs == nil)) {
-			wssReject(c1, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-			return nil
-		} else if (!(alEqual(alMapGetOr(hdrs, "sec-websocket-version", ""), "13"))) {
-			wssReject(
-				c1,
-				alCat("HTTP/1.1 426 Upgrade Required\r\nSec-WebSocket-Version: 13\r\n", "Content-Length: 0\r\nConnection: close\r\n\r\n"),
-			)
-			return nil
-		} else if (!(alTruthy(wsValidHostP(alMapGetOr(hdrs, "host", ""))) &&
-			alTruthy(headerHasTokenCi(alMapGetOr(hdrs, "upgrade", ""), "websocket")) &&
-			alTruthy(headerHasTokenCi(alMapGetOr(hdrs, "connection", ""), "upgrade")) &&
-			alTruthy(wsValidClientKeyP(alMapGetOr(hdrs, "sec-websocket-key", ""))))) {
-			wssReject(c1, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-			return nil
-		} else {
-			accept := acrWsAcceptKey(alGet(hdrs, "sec-websocket-key"))
-			resp := alCat("HTTP/1.1 101 Switching Protocols\r\n", "Upgrade: websocket\r\n", "Connection: Upgrade\r\n", "Sec-WebSocket-Accept: ", accept, "\r\n\r\n")
-			c2 := wssTlsWriteAll(c1, resp)
-			if (c2 == nil) {
-				return nil
-			} else {
-				return wssMakeConn(c2, nil, opts, rest, path, hdrs, owner)
-			}
-		}
+		return wsWithReqHead(
+			block,
+			path,
+			hdrs,
+			wsUpgradeDispatch(
+				path,
+				hdrs,
+				wssReject(c1, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+				wssReject(
+					c1,
+					alCat("HTTP/1.1 426 Upgrade Required\r\nSec-WebSocket-Version: 13\r\n", "Content-Length: 0\r\nConnection: close\r\n\r\n"),
+				),
+				wssReject(c1, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+				func() any {
+					accept := acrWsAcceptKey(alGet(hdrs, "sec-websocket-key"))
+					resp := ws101Wire(accept)
+					c2 := wssTlsWriteAll(c1, resp)
+					if (c2 == nil) {
+						return nil
+					} else {
+						return wssMakeConn(c2, nil, opts, rest, path, hdrs, owner)
+					}
+				}(),
+			),
+		)
 	}
 	panic("non-exhaustive")
 }
@@ -4057,7 +4046,7 @@ func wssClientUpgrade(tlsConn tls.Tlsconnection, host string, port int64, reqPat
 	nonce16 := acrWsRandBytes(16)
 	wsKey := acrWsBase64Encode(nonce16)
 	expectedAccept := acrWsAcceptKey(wsKey)
-	req := alCat("GET ", reqPath, " HTTP/1.1\r\n", "Host: ", host, ":", alStr(port), "\r\n", "Upgrade: websocket\r\n", "Connection: Upgrade\r\n", "Sec-WebSocket-Key: ", wsKey, "\r\n", "Sec-WebSocket-Version: 13\r\n\r\n")
+	req := wsClientReqWire(reqPath, host, port, wsKey)
 	c1 := wssTlsWriteAll(tlsConn, req)
 	if (c1 == nil) {
 		return nil
@@ -4083,22 +4072,18 @@ func wssClientUpgrade(tlsConn tls.Tlsconnection, host string, port int64, reqPat
 			_ = block
 			rest := __xar_v.Rest
 			_ = rest
-			blen := alLen(block)
-			firstCrlf := stringFind(block, "\r\n", 0)
-			sline := func() any { if (firstCrlf >= 0) { return alSub(block, 0, firstCrlf) }; return block }()
-			hdrStart := func() any { if (firstCrlf >= 0) { return alWrap((firstCrlf + 2)) }; return blen }()
-			hdrs := func() any { if (alTruthy(headFramingOkP(block)) && alTruthy(wsStatus101P(sline))) { return parseHeadersLoop(block, hdrStart, blen, map[any]any{}) }; return nil }()
-			if ((!(hdrs == nil)) &&
-				alTruthy(headerHasTokenCi(alMapGetOr(hdrs, "upgrade", ""), "websocket")) &&
-				alTruthy(headerHasTokenCi(alMapGetOr(hdrs, "connection", ""), "upgrade")) &&
-				(!(alHas(hdrs, "sec-websocket-protocol"))) &&
-				(!(alHas(hdrs, "sec-websocket-extensions"))) &&
-				alTruthy(bytesCtEq(alMapGetOr(hdrs, "sec-websocket-accept", ""), expectedAccept))) {
-				return wssMakeConn(c2, true, opts, rest, reqPath, hdrs, nil)
-			} else {
-				tls.acrTlsClose(c2)
-				return nil
-			}
+			return wsWithRespHead(
+				block,
+				hdrs,
+				func() any {
+					if alTruthy(wsClientRespOkP(hdrs, expectedAccept)) {
+						return wssMakeConn(c2, true, opts, rest, reqPath, hdrs, nil)
+					} else {
+						tls.acrTlsClose(c2)
+						return nil
+					}
+				}(),
+			)
 		}
 		panic("non-exhaustive")
 	}
@@ -4267,49 +4252,17 @@ func wssReaperLoop[R any](certDer string, privSeed string, handler func(WsConn) 
 // by read-timeout-ms (15 s when <= 0). TLS record writes use acr_tls's fixed per-record write timeout.
 // !caps: (!io !fs-ro !actors !e)
 func acrWssServeOpts[R any](port int64, certDer string, privSeed string, handler func(WsConn) R, opts WsOpts) *WsServer {
-	lp := net.acrTcpListenOpt(port)
-	if (lp == nil) {
-		return nil
-	} else {
-		lfd := alHead(lp)
-		boundPort := alTail(lp)
-		pollMs := wsoptsAcceptPollMs(opts)
-		reaper := spawn(
+	return wsServeListener(
+		port,
+		opts,
+		alSym("wss-listener"),
+		spawn(
 			func() any {
 				return wssReaperLoop(certDer, privSeed, handler, opts, self(), map[any]any{})
 			},
 			nil,
-		)
-		specs := []any{
-			sup.acrChildSpec(
-				alSym("wss-listener"),
-				func() any {
-					return wsAcceptLoop(lfd, reaper, pollMs)
-				},
-			),
-		}
-		var supPid AlPid[WsSupCmd] = sup.startSupervisorTypedOpts(alSym("one-for-one"), specs, 100, 60)
-		_ready := func() any {
-			__xar_msg := alRecvTimeout(5000) // recv-match
-			if __xar_msg == nil {
-				return alSym("timeout")
-			} else {
-				__xar_m := alAt(__xar_msg, 1)
-				if (alIsPair(__xar_m) &&
-					(alHead(__xar_m) == alSym("sup-ready")) &&
-					(alIsPair(alTail(__xar_m)) &&
-						(alIsPair(alTail(alTail(__xar_m))) && (alTail(alTail(alTail(__xar_m))) == nil)))) {
-					p := alHead(alTail(__xar_m))
-					_ = p
-					if alEqual(p, supPid) {
-						return alSym("ok")
-					}
-				}
-				return nil
-			}
-		}()
-		return makeWsserver(lfd, boundPort, supPid, reaper)
-	}
+		),
+	)
 }
 
 // Start a supervised green-actor WSS server on port (0 = ephemeral) with default WsOpts.

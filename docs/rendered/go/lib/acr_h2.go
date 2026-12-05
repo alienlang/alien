@@ -128,6 +128,7 @@ func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
 func alIsPair(x any) bool { _, ok := x.(AlPair); return ok }
+func alList(xs ...any) []any { return xs }
 func alGet(m map[any]any, k any) any { return m[k] }
 func alMapGetOr(m any, k any, d any) any {
 	mp, ok := m.(map[any]any)
@@ -156,6 +157,8 @@ func alDel(m map[any]any, k any) map[any]any {
 }
 func alRecv() any { return nil }
 func alRecvTimeout(ms int64) any { _ = ms; return nil }
+func alQuasiquote(x any) any { return x }
+func alUnquote(x any) any { return x }
 
 // module acr_h2
 
@@ -2893,52 +2896,28 @@ func acrH2Response(status int64, headers map[string]string, body string) H2RespM
 	return m2
 }
 
+// Preserve the typed H2Val patterns while sharing absent-key and wrong-tag handling.
+// macro
+func h2MapField(m any, k any, tag any, fallback any) any {
+	return alQuasiquote(alList(alSym("if"), alList(alSym("has"), alUnquote(m), alUnquote(k)), alList(alSym("match"), alList(alSym("get"), alUnquote(m), alUnquote(k)), alList(alList(alUnquote(tag), alSym("v")), alSym("v")), alList(alSym("_"), alUnquote(fallback))), alUnquote(fallback)))
+}
+
 // Extract a string field from an H2Val map, returning fallback if missing or wrong tag.
 // local
 func h2MapStr(m map[AlSym]H2Val, k AlSym, fallback string) string {
-	if alHas(m, k) {
-		__xar_m := alGet(m, k)
-		if __xar_v, ok := __xar_m.(H2VStr); ok {
-			v := __xar_v.V
-			_ = v
-			return v
-		}
-		return fallback
-	} else {
-		return fallback
-	}
+	return h2MapField(m, k, h2vstr, fallback)
 }
 
 // Extract an integer field from an H2Val map, returning fallback if missing or wrong tag.
 // local
 func h2MapI64(m map[AlSym]H2Val, k AlSym, fallback int64) int64 {
-	if alHas(m, k) {
-		__xar_m := alGet(m, k)
-		if __xar_v, ok := __xar_m.(H2VInt); ok {
-			v := __xar_v.V
-			_ = v
-			return v
-		}
-		return fallback
-	} else {
-		return fallback
-	}
+	return h2MapField(m, k, h2vint, fallback)
 }
 
 // Extract a string-to-string header map from an H2Val map, returning empty map if missing.
 // local
 func h2MapHdrs(m map[AlSym]H2Val, k AlSym) map[string]string {
-	if alHas(m, k) {
-		__xar_m := alGet(m, k)
-		if __xar_v, ok := __xar_m.(H2VHdrs); ok {
-			v := __xar_v.V
-			_ = v
-			return v
-		}
-		return map[any]any{}
-	} else {
-		return map[any]any{}
-	}
+	return h2MapField(m, k, h2vhdrs, map[any]any{})
 }
 
 // Return the :method string from an HTTP/2 request map.

@@ -2027,49 +2027,28 @@ export namespace acr_h2 {
     return m2;
   }
 
+  /** Preserve the typed H2Val patterns while sharing absent-key and wrong-tag handling. */
+  // macro
+  export function h2MapField(m: unknown, k: unknown, tag: unknown, fallback: unknown): unknown {
+    return [sym("if"), [sym("has"), m, k], [sym("match"), [sym("get"), m, k], [[tag, sym("v")], sym("v")], [sym("_"), fallback]], fallback];
+  }
+
   /** Extract a string field from an H2Val map, returning fallback if missing or wrong tag. */
   // local
   function h2MapStr(m: ReadonlyMap<string, H2Val>, k: string, fallback: string): string {
-    if (m.has(k)) {
-      const __xar_m = m.get(k);
-      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "H2VStr")) {
-        const v = __xar_m.v;
-        return v;
-      }
-      return fallback;
-    } else {
-      return fallback;
-    }
+    return h2MapField(m, k, h2vstr, fallback);
   }
 
   /** Extract an integer field from an H2Val map, returning fallback if missing or wrong tag. */
   // local
   function h2MapI64(m: ReadonlyMap<string, H2Val>, k: string, fallback: bigint): bigint {
-    if (m.has(k)) {
-      const __xar_m = m.get(k);
-      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "H2VInt")) {
-        const v = __xar_m.v;
-        return v;
-      }
-      return fallback;
-    } else {
-      return fallback;
-    }
+    return h2MapField(m, k, h2vint, fallback);
   }
 
   /** Extract a string-to-string header map from an H2Val map, returning empty map if missing. */
   // local
   function h2MapHdrs(m: ReadonlyMap<string, H2Val>, k: string): ReadonlyMap<string, string> {
-    if (m.has(k)) {
-      const __xar_m = m.get(k);
-      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "H2VHdrs")) {
-        const v = __xar_m.v;
-        return v;
-      }
-      return new Map();
-    } else {
-      return new Map();
-    }
+    return h2MapField(m, k, h2vhdrs, new Map());
   }
 
   /** Return the :method string from an HTTP/2 request map. */

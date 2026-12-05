@@ -1198,33 +1198,28 @@ crdt_tag_rank(V) ->
 crdt_same_variant(A, B) ->
     (crdt_tag_rank(A) =:= crdt_tag_rank(B)).
 
+%% Generate a typed join arm per variant; an unexpected second tag keeps the original state.
+% @macro
+crdt_join_variants(A, B, Variants) ->
+    Arms = fun(Self, Xs) -> case (Xs =:= nil orelse Xs =:= []) of
+            true -> nil;
+            false ->
+                Row = al_car(Xs),
+                Tag = al_car(Row),
+                Join = al_car(al_cdr(Row)),
+                al_cons([[Tag, left], [match, B, [[Tag, right], [Tag, [Join, left, right]]], ['_', A]]], Self(Self, al_cdr(Xs)))
+        end end,
+    ([match] ++ [A] ++ Arms(Arms, Variants)).
+
 %% Merge two states of the same variant with that variant's semilattice join.
 % local
 % -spec crdt_merge_same(crdtval(), crdtval()) -> crdtval().
 crdt_merge_same(A, B) ->
-    case A of
-        {crdtgcounter, Ga} -> case B of
-            {crdtgcounter, Gb} -> {crdtgcounter, gcounter_merge(Ga, Gb)};
-            _ -> A
-        end;
-        {crdtpncounter, Pa} -> case B of
-            {crdtpncounter, Pb} -> {crdtpncounter, pncounter_merge(Pa, Pb)};
-            _ -> A
-        end;
-        {crdtlww, La} -> case B of
-            {crdtlww, Lb} -> {crdtlww, lww_merge(La, Lb)};
-            _ -> A
-        end;
-        {crdtorset, Oa} -> case B of
-            {crdtorset, Ob} -> {crdtorset, orset_merge(Oa, Ob)};
-            _ -> A
-        end;
-        {crdtmvreg, Ma} -> case B of
-            {crdtmvreg, Mb} -> {crdtmvreg, mvreg_merge(Ma, Mb)};
-            _ -> A
-        end;
-        _ -> nil
-    end.
+    crdt_join_variants(
+        A,
+        B,
+        [{crdtgcounter, fun gcounter_merge/2}, {crdtpncounter, fun pncounter_merge/2}, {crdtlww, fun lww_merge/2}, {crdtorset, fun orset_merge/2}, {crdtmvreg, fun mvreg_merge/2}]
+    ).
 
 %% Join two tagged CrdtVal states as an ordinal sum: same variants merge, otherwise the higher
 %% crdt-tag-rank variant wins, so merge(a, b) == merge(b, a) and every gossip key converges.

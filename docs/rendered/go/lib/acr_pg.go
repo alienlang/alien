@@ -1075,6 +1075,95 @@ func pgEncodeError(fields []struct{ Head int64; Tail string }) Result[string, st
 	}
 }
 
+// Unwrap Result bindings sequentially, short-circuiting immediately on Err.
+// macro
+func letOk(bnds any, body ...any) any {
+	go_ := func(self any, bs any) any {
+		if (bs == nil) {
+			if (alTail(body) == nil) {
+				return alHead(body)
+			} else {
+				return alCons(alSym("progn"), body)
+			}
+		} else {
+			v := alHead(alHead(bs))
+			expr := alHead(alTail(alHead(bs)))
+			return []any{
+				alSym("match"),
+				expr,
+				[]any{[]any{alSym("err"), alSym("__e")}, []any{alSym("err"), alSym("__e")}},
+				[]any{[]any{alSym("ok"), v}, self(self, alTail(bs))},
+			}
+		}
+	}
+	return go_(go_, bnds)
+}
+
+// Decode a 2-byte-counted Postgres table payload (RowDescription or DataRow) with 0..4096 bounds.
+// macro
+func decodePgCounted(blen any, buf any, bstart any, bend any, label any, decFn any, ctor any) any {
+	return []any{
+		alSym("if"),
+		[]any{alSym("fx<"), blen, 2},
+		[]any{alSym("err"), alCat("protocol: truncated ", label, " header")},
+		[]any{
+			alSym("let"),
+			[]any{[]any{alSym("ncols"), []any{alSym("decode-i16-be"), buf, bstart}}},
+			[]any{
+				alSym("if"),
+				[]any{
+					alSym("or"),
+					[]any{alSym("fx<"), alSym("ncols"), 0},
+					[]any{alSym("fx>"), alSym("ncols"), 4096},
+				},
+				[]any{alSym("err"), alCat("limit: ", label, " column count out of bounds")},
+				[]any{
+					alSym("let-ok"),
+					[]any{
+						[]any{
+							alSym("items"),
+							[]any{decFn, buf, []any{alSym("fx+"), bstart, 2}, bend, alSym("ncols"), nil},
+						},
+					},
+					[]any{alSym("ok"), []any{ctor, alSym("items")}},
+				},
+			},
+		},
+	}
+}
+
+// Emit a synchronous connection-actor RPC: drain stale replies, send req, await reply matching ref.
+// macro
+func pgConnRpc(conn any, reqCtor any, reqArgs any, replyCtor any, timeoutVal any) any {
+	return []any{
+		alSym("progn"),
+		[]any{alSym("drain-pg-replies")},
+		[]any{
+			alSym("let"),
+			[]any{
+				[]any{alSym("actor"), []any{alSym("pgconn-actor"), conn}},
+				[]any{alSym("ref"), []any{alSym("fresh-ref")}},
+				[]any{alSym("wait"), []any{alSym("reply-wait-ms"), conn}},
+			},
+			[]any{
+				alSym("send"),
+				alSym("actor"),
+				alCons(reqCtor, alCons([]any{alSym("self")}, alCons(alSym("ref"), reqArgs))),
+			},
+			[]any{
+				alSym("recv-match"),
+				[]any{
+					[]any{replyCtor, alSym("r"), alSym("val")},
+					alSym(":when"),
+					[]any{alSym("fx="), alSym("r"), alSym("ref")},
+					alSym("val"),
+				},
+				[]any{[]any{alSym(":after"), alSym("wait")}, timeoutVal},
+			},
+		},
+	}
+}
+
 // Read a NUL-terminated C-string starting at pos within [pos, end), returning (Ok (cons str next-pos)).
 // local
 func readCstr(buf string, pos int64, end int64) Result[struct{ Head string; Tail int64 }, string] {
@@ -1173,20 +1262,16 @@ func decodeErrFields(buf string, pos int64, end int64, count int64, acc []struct
 		} else if (count >= 256) {
 			return err("limit: ErrorResponse exceeds 256 fields")
 		} else {
-			_ = readCstr(buf, alWrap((pos + 1)), end)
-			if false {
-				return err(e)
-			}
-			if false {
-				return decodeErrFields(
+			return letOk(
+				(sp(readCstr(buf, alWrap((pos + 1)), end)))(),
+				decodeErrFields(
 					buf,
 					alTail(sp),
 					end,
 					alWrap((count + 1)),
 					alCons(alCons(code, alHead(sp)), acc),
-				)
-			}
-			panic("non-exhaustive")
+				),
+			)
 		}
 	}
 }
@@ -1224,25 +1309,10 @@ func decodePgBody(tag int64, buf string, bstart int64, bend int64) Result[PgMsg,
 			}
 		}
 	} else if (tag == 83) {
-		_ = readCstr(buf, bstart, bend)
-		if false {
-			return err(e)
-		}
-		if false {
-			_ = readCstr(buf, alTail(np), bend)
-			if false {
-				return err(e)
-			}
-			if false {
-				if (alTail(vp) == bend) {
-					return ok(PgParamStatus{Name: alHead(np), Val: alHead(vp)})
-				} else {
-					return err("protocol: trailing bytes in ParameterStatus")
-				}
-			}
-			panic("non-exhaustive")
-		}
-		panic("non-exhaustive")
+		return letOk(
+			(np(readCstr(buf, bstart, bend)))(vp(readCstr(buf, alTail(np), bend))),
+			func() any { if (alTail(vp) == bend) { return ok(PgParamStatus{Name: alHead(np), Val: alHead(vp)}) }; return err("protocol: trailing bytes in ParameterStatus") }(),
+		)
 	} else if (tag == 75) {
 		if (!(blen == 8)) {
 			return err("protocol: BackendKeyData must be 8 bytes")
@@ -1261,41 +1331,9 @@ func decodePgBody(tag int64, buf string, bstart int64, bend int64) Result[PgMsg,
 			}
 		}
 	} else if (tag == 84) {
-		if (blen < 2) {
-			return err("protocol: truncated RowDescription header")
-		} else {
-			ncols := decodeI16Be(buf, bstart)
-			if ((ncols < 0) || (ncols > 4096)) {
-				return err("limit: RowDescription column count out of bounds")
-			} else {
-				_ = decodeRowDescCols(buf, alWrap((bstart + 2)), bend, ncols, nil)
-				if false {
-					return err(e)
-				}
-				if false {
-					return ok(PgRowDesc{Cols: cols})
-				}
-				panic("non-exhaustive")
-			}
-		}
+		return decodePgCounted(blen, buf, bstart, bend, "RowDescription", decodeRowDescCols, pgrowdesc)
 	} else if (tag == 68) {
-		if (blen < 2) {
-			return err("protocol: truncated DataRow header")
-		} else {
-			ncols := decodeI16Be(buf, bstart)
-			if ((ncols < 0) || (ncols > 4096)) {
-				return err("limit: DataRow column count out of bounds")
-			} else {
-				_ = decodeDataRowFields(buf, alWrap((bstart + 2)), bend, ncols, nil)
-				if false {
-					return err(e)
-				}
-				if false {
-					return ok(PgDataRow{Fields: fs})
-				}
-				panic("non-exhaustive")
-			}
-		}
+		return decodePgCounted(blen, buf, bstart, bend, "DataRow", decodeDataRowFields, pgdatarow)
 	} else if (tag == 67) {
 		if (bstart >= bend) {
 			return err("protocol: missing NUL terminator in Postgres string")
@@ -1316,23 +1354,9 @@ func decodePgBody(tag int64, buf string, bstart int64, bend int64) Result[PgMsg,
 			return err("protocol: EmptyQueryResponse must be empty")
 		}
 	} else if (tag == 69) {
-		_ = decodeErrFields(buf, bstart, bend, 0, nil)
-		if false {
-			return err(e)
-		}
-		if false {
-			return ok(PgErrorResp{Fields: fs})
-		}
-		panic("non-exhaustive")
+		return letOk((fs(decodeErrFields(buf, bstart, bend, 0, nil)))(), ok(PgErrorResp{Fields: fs}))
 	} else if (tag == 78) {
-		_ = decodeErrFields(buf, bstart, bend, 0, nil)
-		if false {
-			return err(e)
-		}
-		if false {
-			return ok(PgNoticeResp{Fields: fs})
-		}
-		panic("non-exhaustive")
+		return letOk((fs(decodeErrFields(buf, bstart, bend, 0, nil)))(), ok(PgNoticeResp{Fields: fs}))
 	} else {
 		return ok(PgUnknown{Tag: tag, Body: alSub(buf, bstart, bend)})
 	}
@@ -1358,28 +1382,14 @@ func pgDecodeMsgAt(buf string, pos int64) Result[struct{ Head PgMsg; Tail int64 
 		} else {
 			bstart := alWrap((pos + 5))
 			bend := alWrap((alWrap((pos + 1)) + mlen))
-			_ = decodePgBody(tag, buf, bstart, bend)
-			if false {
-				return err(e)
-			}
-			if false {
-				return ok(alCons(msg, bend))
-			}
-			panic("non-exhaustive")
+			return letOk((msg(decodePgBody(tag, buf, bstart, bend)))(), ok(alCons(msg, bend)))
 		}
 	}
 }
 
 // Decode a single PostgreSQL backend wire message starting at offset 0.
 func pgDecodeMsg(buf string) Result[PgMsg, string] {
-	_ = pgDecodeMsgAt(buf, 0)
-	if false {
-		return err(e)
-	}
-	if false {
-		return ok(alHead(p))
-	}
-	panic("non-exhaustive")
+	return letOk((p(pgDecodeMsgAt(buf, 0)))(), ok(alHead(p)))
 }
 
 // Find the first field value matching byte code in an ErrorResponse field list.
@@ -2027,53 +2037,13 @@ func pgQuery(conn PgConn, sql string) Result[PgQueryResult, string] {
 	} else if (alLen(sql) > 16777211) {
 		return err("limit: Postgres message body exceeds 16 MiB")
 	} else {
-		drainPgReplies()
-		actor := pgconnActor(conn)
-		ref := freshRef()
-		wait := replyWaitMs(conn)
-		send(actor, PgReqQuery{Reply: self(), Ref: ref, Sql: sql})
-		__xar_msg := alRecvTimeout(wait) // recv-match
-		if __xar_msg == nil {
-			return err("io: pg-query actor reply timeout")
-		} else {
-			__xar_m := alAt(__xar_msg, 1)
-			if __xar_v, ok := __xar_m.(PgQueryReply); ok {
-				r := __xar_v.Ref
-				_ = r
-				res := __xar_v.Res
-				_ = res
-				if (r == ref) {
-					return res
-				}
-			}
-			panic("non-exhaustive")
-		}
+		return pgConnRpc(conn, pgreqquery, sql(), pgqueryreply, err("io: pg-query actor reply timeout"))
 	}
 }
 
 // Send PostgreSQL Terminate ('X'), close the TCP socket, and stop the connection actor.
 // !caps: (!io !actors)
 func pgClose(conn PgConn) bool {
-	drainPgReplies()
-	actor := pgconnActor(conn)
-	ref := freshRef()
-	wait := replyWaitMs(conn)
-	send(actor, PgReqClose{Reply: self(), Ref: ref})
-	__xar_msg := alRecvTimeout(wait) // recv-match
-	if __xar_msg == nil {
-		return nil
-	} else {
-		__xar_m := alAt(__xar_msg, 1)
-		if __xar_v, ok := __xar_m.(PgCloseReply); ok {
-			r := __xar_v.Ref
-			_ = r
-			ok := __xar_v.Ok
-			_ = ok
-			if (r == ref) {
-				return ok
-			}
-		}
-		panic("non-exhaustive")
-	}
+	return pgConnRpc(conn, pgreqclose, nil, pgclosereply, nil)
 }
 
