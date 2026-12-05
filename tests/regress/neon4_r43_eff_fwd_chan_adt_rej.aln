@@ -1,0 +1,14 @@
+;; regress: modes=o1,o2,gc64k
+;; Neon-4 R43 MED-1: effect-polymorphic forwarder over invariant ADT Chan rejects binding !e to both !io and !pure.
+(struct (Router !e) (h (fn (i64) i64 !e)))
+
+(data (Chan a) (Open (p (pid a))) (Closed))
+
+(def (fwd !e) ((x (Chan (fn (i64) i64 !e))) (y (Chan (fn (i64) i64 !e)))) -> (Chan (fn (i64) i64 !e)) y)
+
+(def bad ((cio (Chan (fn (i64) i64 !io))) (cpure (Chan (fn (i64) i64 !pure))) (r (Router !io))) -> i64 !actors
+  (match (fwd cio cpure)
+    ((Open p) (send p (Router-h r)) 0)
+    (Closed 0)))
+
+(def main () -> i64 0)

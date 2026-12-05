@@ -406,6 +406,7 @@ func xaAirRtW2sGuardRoutines() any {
 						[]any{alSym("sys-void"), alSym("munmap"), alSym("jht"), alSym("jhsz")},
 					},
 				},
+				[]any{alSym("tc-store"), alSym("is-major"), 0},
 				[]any{alSym("tc-store"), alSym("mv-count"), 0},
 				[]any{
 					alSym("let"),

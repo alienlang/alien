@@ -17994,7 +17994,11 @@ func xaAcrRtAbiRoutines() any {
 							[]any{alSym("if"), []any{alSym("u>"), alSym("min_sz"), 4294967296}, []any{alSym("ret"), 0}},
 							[]any{
 								alSym("if"),
-								[]any{alSym("=="), []any{alSym("and"), []any{alSym("tc-load"), alSym("old-alt-start")}, 1}, 0},
+								[]any{
+									alSym("or"),
+									[]any{alSym("=="), []any{alSym("and"), []any{alSym("tc-load"), alSym("old-alt-start")}, 1}, 0},
+									[]any{alSym("u>"), alSym("min_sz"), 1073741824},
+								},
 								[]any{
 									alSym("let"),
 									[]any{

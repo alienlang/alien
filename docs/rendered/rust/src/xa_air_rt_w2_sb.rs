@@ -300,6 +300,7 @@ pub fn xa_air_rt_w2s_guard_routines() -> Val {
                         vec![sym("sys-void"), sym("munmap"), sym("jht"), sym("jhsz")]
                     ]
                 ],
+                vec![sym("tc-store"), sym("is-major"), 0],
                 vec![sym("tc-store"), sym("mv-count"), 0],
                 vec![
                     sym("let"),

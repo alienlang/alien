@@ -8691,7 +8691,12 @@ pub fn xa_air_rt_w1s_gc_arena_routines() -> Val {
                         vec![
                             sym("if"),
                             vec![sym("or"), vec![sym("<="), sym("m"), 0], vec![sym("u>"), sym("m"), -4096]],
-                            vec![sym("progn"), vec![sym("call-void"), "rt_gc_oom"], vec![sym("ret")]]
+                            vec![
+                                sym("progn"),
+                                vec![sym("tc-store"), sym("is-major"), 0],
+                                vec![sym("call-void"), "rt_gc_oom"],
+                                vec![sym("ret")]
+                            ]
                         ],
                         vec![sym("tc-store"), sym("old-start"), sym("m")],
                         vec![sym("tc-store"), sym("old-bump"), sym("m")],
@@ -8732,7 +8737,12 @@ pub fn xa_air_rt_w1s_gc_arena_routines() -> Val {
                                     vec![
                                         sym("if"),
                                         vec![sym("or"), vec![sym("<="), sym("m"), 0], vec![sym("u>"), sym("m"), -4096]],
-                                        vec![sym("progn"), vec![sym("call-void"), "rt_gc_oom"], vec![sym("ret")]]
+                                        vec![
+                                            sym("progn"),
+                                            vec![sym("tc-store"), sym("is-major"), 0],
+                                            vec![sym("call-void"), "rt_gc_oom"],
+                                            vec![sym("ret")]
+                                        ]
                                     ],
                                     vec![sym("set!"), sym("to_s"), sym("m")],
                                     vec![sym("set!"), sym("to_e"), vec![sym("+"), sym("m"), sym("nsz")]]
@@ -8966,7 +8976,12 @@ pub fn xa_air_rt_w1s_gc_arena_routines() -> Val {
                         vec![
                             sym("if"),
                             vec![sym("u>="), sym("new_sz"), 4294967296],
-                            vec![sym("progn"), vec![sym("call-void"), "rt_gc_oom"], vec![sym("ret")]]
+                            vec![
+                                sym("progn"),
+                                vec![sym("tc-store"), sym("is-major"), 0],
+                                vec![sym("call-void"), "rt_gc_oom"],
+                                vec![sym("ret")]
+                            ]
                         ],
                         vec![sym("set!"), sym("new_sz"), vec![sym("shl"), sym("new_sz"), 1]]
                     ],
@@ -9039,7 +9054,12 @@ pub fn xa_air_rt_w1s_gc_arena_routines() -> Val {
                             vec![
                                 sym("if"),
                                 vec![sym("or"), vec![sym("<="), sym("new_old"), 0], vec![sym("u>"), sym("new_old"), -4096]],
-                                vec![sym("progn"), vec![sym("call-void"), "rt_gc_oom"], vec![sym("ret")]]
+                                vec![
+                                    sym("progn"),
+                                    vec![sym("tc-store"), sym("is-major"), 0],
+                                    vec![sym("call-void"), "rt_gc_oom"],
+                                    vec![sym("ret")]
+                                ]
                             ]
                         ]
                     ],

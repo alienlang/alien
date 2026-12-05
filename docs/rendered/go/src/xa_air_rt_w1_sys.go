@@ -10620,7 +10620,12 @@ func xaAirRtW1sGcArenaRoutines() any {
 						[]any{
 							alSym("if"),
 							[]any{alSym("or"), []any{alSym("<="), alSym("m"), 0}, []any{alSym("u>"), alSym("m"), -4096}},
-							[]any{alSym("progn"), []any{alSym("call-void"), "rt_gc_oom"}, []any{alSym("ret")}},
+							[]any{
+								alSym("progn"),
+								[]any{alSym("tc-store"), alSym("is-major"), 0},
+								[]any{alSym("call-void"), "rt_gc_oom"},
+								[]any{alSym("ret")},
+							},
 						},
 						[]any{alSym("tc-store"), alSym("old-start"), alSym("m")},
 						[]any{alSym("tc-store"), alSym("old-bump"), alSym("m")},
@@ -10679,7 +10684,12 @@ func xaAirRtW1sGcArenaRoutines() any {
 									[]any{
 										alSym("if"),
 										[]any{alSym("or"), []any{alSym("<="), alSym("m"), 0}, []any{alSym("u>"), alSym("m"), -4096}},
-										[]any{alSym("progn"), []any{alSym("call-void"), "rt_gc_oom"}, []any{alSym("ret")}},
+										[]any{
+											alSym("progn"),
+											[]any{alSym("tc-store"), alSym("is-major"), 0},
+											[]any{alSym("call-void"), "rt_gc_oom"},
+											[]any{alSym("ret")},
+										},
 									},
 									[]any{alSym("set!"), alSym("to_s"), alSym("m")},
 									[]any{alSym("set!"), alSym("to_e"), []any{alSym("+"), alSym("m"), alSym("nsz")}},
@@ -10993,7 +11003,12 @@ func xaAirRtW1sGcArenaRoutines() any {
 						[]any{
 							alSym("if"),
 							[]any{alSym("u>="), alSym("new_sz"), 4294967296},
-							[]any{alSym("progn"), []any{alSym("call-void"), "rt_gc_oom"}, []any{alSym("ret")}},
+							[]any{
+								alSym("progn"),
+								[]any{alSym("tc-store"), alSym("is-major"), 0},
+								[]any{alSym("call-void"), "rt_gc_oom"},
+								[]any{alSym("ret")},
+							},
 						},
 						[]any{alSym("set!"), alSym("new_sz"), []any{alSym("shl"), alSym("new_sz"), 1}},
 					},
@@ -11094,7 +11109,12 @@ func xaAirRtW1sGcArenaRoutines() any {
 									[]any{alSym("<="), alSym("new_old"), 0},
 									[]any{alSym("u>"), alSym("new_old"), -4096},
 								},
-								[]any{alSym("progn"), []any{alSym("call-void"), "rt_gc_oom"}, []any{alSym("ret")}},
+								[]any{
+									alSym("progn"),
+									[]any{alSym("tc-store"), alSym("is-major"), 0},
+									[]any{alSym("call-void"), "rt_gc_oom"},
+									[]any{alSym("ret")},
+								},
 							},
 						},
 					},

@@ -14132,7 +14132,11 @@ fn xa_acr_rt_abi_routines() -> Val {
                             vec![sym("if"), vec![sym("u>"), sym("min_sz"), 4294967296], vec![sym("ret"), 0]],
                             vec![
                                 sym("if"),
-                                vec![sym("=="), vec![sym("and"), vec![sym("tc-load"), sym("old-alt-start")], 1], 0],
+                                vec![
+                                    sym("or"),
+                                    vec![sym("=="), vec![sym("and"), vec![sym("tc-load"), sym("old-alt-start")], 1], 0],
+                                    vec![sym("u>"), sym("min_sz"), 1073741824]
+                                ],
                                 vec![
                                     sym("let"),
                                     vec![vec![sym("pm"), sym("i64"), vec![sym("sys"), sym("mmap"), 0, sym("min_sz"), 3, 34, -1, 0]]],

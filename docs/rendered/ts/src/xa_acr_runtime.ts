@@ -12643,7 +12643,11 @@ function xaAcrRtAbiRoutines(): unknown {
               [sym("if"), [sym("u>"), sym("min_sz"), 4294967296n], [sym("ret"), 0n]],
               [
                 sym("if"),
-                [sym("=="), [sym("and"), [sym("tc-load"), sym("old-alt-start")], 1n], 0n],
+                [
+                  sym("or"),
+                  [sym("=="), [sym("and"), [sym("tc-load"), sym("old-alt-start")], 1n], 0n],
+                  [sym("u>"), sym("min_sz"), 1073741824n]
+                ],
                 [
                   sym("let"),
                   [[sym("pm"), sym("i64"), [sym("sys"), sym("mmap"), 0n, sym("min_sz"), 3n, 34n, -1n, 0n]]],

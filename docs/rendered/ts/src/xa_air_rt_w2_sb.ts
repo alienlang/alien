@@ -246,6 +246,7 @@ export function xaAirRtW2sGuardRoutines(): unknown {
           [sym("store"), sym("val"), [sym("i64->ptr"), [sym("+"), sym("tc"), 69744n]], 0n, [null]],
           [sym("if"), [sym("!="), sym("jht"), 0n], [sym("sys-void"), sym("munmap"), sym("jht"), sym("jhsz")]]
         ],
+        [sym("tc-store"), sym("is-major"), 0n],
         [sym("tc-store"), sym("mv-count"), 0n],
         [
           sym("let"),
