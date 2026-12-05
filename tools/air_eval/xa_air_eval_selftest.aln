@@ -1,3 +1,5 @@
+;;; xa_air_eval_selftest.aln -- alien-air-eval shard 5: the built-in --self-test suite and its report.
+;;; Concatenated after xa_air_eval_builtins.aln into build/xa_air_eval_all.aln (Makefile AIR_EVAL_MODULES).
 
 ;;; ============================================================================
 ;;; Section 7: Built-in Self-Test Suite (--self-test)
@@ -49,12 +51,10 @@
                  (cat exp-val (cat " stdout=" (format-sexp exp-out))))
             acc))))
 
-;; Runs the built-in AIR-H, AIR-L, TCO, arena, catch-ret, IEEE-754/FMA, SIMD, atomic,
-;; fact-check, and privileged-op regression suite.
-(def xaire-run-all-self-tests () -> xaae-st-list (!io !try)
-  (let* ((acc nil)
-         ;; 1. AIR-H sum-list (AIR.md §3.1)
-         (m1 "(air-module m1
+;; Runs self-test cases `1.airh_sum_list` to `6.hfx_wrap_shift64` (6 checks), prepending each result to `acc`.
+(def- xaire-tests-01 ((acc xaae-st-list)) -> xaae-st-list (!io !try)
+  ;; 1. AIR-H sum-list (AIR.md §3.1)
+  (let* ((m1 "(air-module m1
                 (func sum-list ((xs val) (acc val)) -> (val)
                   (block entry ((xs val) (acc val))
                     (= (c b1) (h.null? xs))
@@ -162,10 +162,13 @@
                     (= xr (h.fx.xor sh one))
                     (= res (h.fx.add w xr))
                     (ret res))))")
-         (acc (xaire-st-check "6.hfx_wrap_shift64" m6 "xa_main" nil 1000 nil 'done "-1152921504606846973" acc))
+         (acc (xaire-st-check "6.hfx_wrap_shift64" m6 "xa_main" nil 1000 nil 'done "-1152921504606846973" acc)))
+    acc))
 
-         ;; 7. h.vec.* (new, len, ref negative index, set.reuse) + h.vec.ref bounds trap
-         (m7 "(air-module m7
+;; Runs self-test cases `7.hvec_ops_neg_reuse` to `12.arena_evac_ok` (6 checks), prepending each result to `acc`.
+(def- xaire-tests-02 ((acc xaae-st-list)) -> xaae-st-list (!io !try)
+  ;; 7. h.vec.* (new, len, ref negative index, set.reuse) + h.vec.ref bounds trap
+  (let* ((m7 "(air-module m7
                 (func xa_main () -> (val)
                   (block entry ()
                     (= c1 (h.const 10)) (= c2 (h.const 20)) (= c3 (h.const 30))
@@ -263,9 +266,12 @@
                      (= y (h.cdr p2))
                      (= s (h.add x y))
                      (ret s))))")
-         (acc (xaire-st-check "12.arena_evac_ok" m12 "xa_main" nil 1000 nil 'done "33" acc))
+         (acc (xaire-st-check "12.arena_evac_ok" m12 "xa_main" nil 1000 nil 'done "33" acc)))
+    acc))
 
-         (m12b "(air-module m12b
+;; Runs self-test cases `13.arena_uaf_trap` to `21.airl_f64_sentinel_fma` (9 checks), prepending each result to `acc`.
+(def- xaire-tests-03 ((acc xaae-st-list)) -> xaae-st-list (!io !try)
+  (let* ((m12b "(air-module m12b
                   (func xa_main () -> (val)
                     (block entry ()
                       (h.arena.enter)
@@ -364,10 +370,13 @@
                      (ret i1 i2 fb))))")
          ;; (1+2^-52)*(1-2^-52) - 1 = -2^-104 -> IEEE754 bits = 0xb970000000000000 = -5084563979301289984
          (acc (xaire-st-check "21.airl_f64_sentinel_fma" m21 "xa_main" nil 1000 nil 'done
-                "(values -9223372036854775808 -9223372036854775808 -5084563979301289984)" acc))
+                "(values -9223372036854775808 -9223372036854775808 -5084563979301289984)" acc)))
+    acc))
 
-         ;; 22. AIR-L atomics (l.cas, l.xadd) + misaligned trap
-         (m22 "(air-module m22
+;; Runs self-test cases `22.airl_atomics` to `31.catch_ret_nonroot_mv_pad` (10 checks), prepending each result to `acc`.
+(def- xaire-tests-04 ((acc xaae-st-list)) -> xaae-st-list (!io !try)
+  ;; 22. AIR-L atomics (l.cas, l.xadd) + misaligned trap
+  (let* ((m22 "(air-module m22
                  (func xa_main () -> (i64 b1 i64 i64)
                    (block entry ()
                      (= (p ptr) (l.alloc (i 16) (i 8)))
@@ -482,9 +491,12 @@
                      (= v (h.const 42))
                      (= (r1 r2 r3) (call mid v))
                      (ret r1 r2 r3))))")
-         (acc (xaire-st-check "31.catch_ret_nonroot_mv_pad" m31 "xa_main" nil 1000 nil 'done "(values 42 nil nil)" acc))
+         (acc (xaire-st-check "31.catch_ret_nonroot_mv_pad" m31 "xa_main" nil 1000 nil 'done "(values 42 nil nil)" acc)))
+    acc))
 
-         (m31b "(air-module m31b
+;; Runs self-test cases `31b.catch_ret_extra_trunc` to `33c.vreduce_float_and_trap` (6 checks), prepending each result to `acc`.
+(def- xaire-tests-05 ((acc xaae-st-list)) -> xaae-st-list (!io !try)
+  (let* ((m31b "(air-module m31b
                   (func thrower () -> (val)
                     (block entry ()
                       (= a (h.const 1)) (= b (h.const 2)) (= c (h.const 3))
@@ -583,8 +595,12 @@
                       (= (vf (v f64 2)) (v.broadcast (type (v f64 2)) (f 2.5)))
                       (= (r f64) (v.reduce (sym and) vf))
                       (ret r))))")
-         (acc (xaire-st-check "33c.vreduce_float_and_trap" m33c "xa_main" nil 1000 nil 'trap "type" acc))
-         (m33d "(air-module m33d
+         (acc (xaire-st-check "33c.vreduce_float_and_trap" m33c "xa_main" nil 1000 nil 'trap "type" acc)))
+    acc))
+
+;; Runs self-test cases `33d.vreduce_bogus_op_trap` to `36d.facts_backedge_len_of` (15 checks), prepending each result to `acc`.
+(def- xaire-tests-06 ((acc xaae-st-list)) -> xaae-st-list (!io !try)
+  (let* ((m33d "(air-module m33d
                   (func xa_main () -> (i64)
                     (block entry ()
                       (= (v (v i64 2)) (v.broadcast (type (v i64 2)) (i 5)))
@@ -693,9 +709,12 @@
                       (= n1 (h.const 1))
                       (jump lp n1 v1))
                     (block done () (ret n))))")
-         (acc (xaire-st-check "36d.facts_backedge_len_of" m36d "xa_main" nil 1000 t 'done "1" acc))
+         (acc (xaire-st-check "36d.facts_backedge_len_of" m36d "xa_main" nil 1000 t 'done "1" acc)))
+    acc))
 
-         (m36e "(air-module m36e (func xa_main () -> (val) (block entry () (= c1 (h.const 1)) (= (b b1) (h.eq c1 c1)) (= r (h.refine b (range 0 10))) (ret r))))")
+;; Runs self-test cases `36e.facts_reject_b1_range` to `40.hcase_nil_newops_rtbput_fmt` (10 checks), prepending each result to `acc`.
+(def- xaire-tests-07 ((acc xaae-st-list)) -> xaae-st-list (!io !try)
+  (let* ((m36e "(air-module m36e (func xa_main () -> (val) (block entry () (= c1 (h.const 1)) (= (b b1) (h.eq c1 c1)) (= r (h.refine b (range 0 10))) (ret r))))")
          (acc (xaire-st-check "36e.facts_reject_b1_range" m36e "xa_main" nil 1000 t 'fact-fail "" acc))
 
          (m36f "(air-module m36f
@@ -801,9 +820,12 @@
                      (= stv (h.struct.new raw-i64-struct (i 7)))
                      (ret mv neq flt isf m1 p_ok deq stv))))")
          (acc (xaire-st-check "40.hcase_nil_newops_rtbput_fmt" m40 "xa_main" (list (map)) 1000 nil 'done
-                "(values 55 t t t #{k:55} t t #<struct raw-i64-struct 7>)" acc))
+                "(values 55 t t t #{k:55} t t #<struct raw-i64-struct 7>)" acc)))
+    acc))
 
-         (m40b "(air-module m40b
+;; Runs self-test cases `40b.tailcall_inside_catch_trap` to `43.m4a_priv_ops_and_tc` (5 checks), prepending each result to `acc`.
+(def- xaire-tests-08 ((acc xaae-st-list)) -> xaae-st-list (!io !try)
+  (let* ((m40b "(air-module m40b
                   (func helper () -> (val) (block entry () (= r1 (h.const 1)) (ret r1)))
                   (func xa_main () -> (val)
                     (block entry ()
@@ -917,9 +939,13 @@
                      (= (mc i64) (l.tc.load i64 (sym gc-minor-cnt)))
                      (ret pv v7 vnil delta fp_ok hp_ok sa_eq sa_ne hl_ok mc))))")
          (acc (xaire-st-check "43.m4a_priv_ops_and_tc" m43 "xa_main" nil 1000 nil 'done
-                "(values (10 . 20) 7 nil 8 t t t t t 42)" acc))
-         ;; 44-46: TC index bounds trap + bytes list & raw byte-buf data materialization
-         (m44 "(air-module m44
+                "(values (10 . 20) 7 nil 8 t t t t t 42)" acc)))
+    acc))
+
+;; Runs self-test cases `44.tc_oob_trap` to `49a.rt_string_ref_and_helpers` (9 checks), prepending each result to `acc`.
+(def- xaire-tests-09 ((acc xaae-st-list)) -> xaae-st-list (!io !try)
+  ;; 44-46: TC index bounds trap + bytes list & raw byte-buf data materialization
+  (let* ((m44 "(air-module m44
                  (func xa_main () -> (val)
                    (block entry ()
                      (= (v val) (l.tc.load extra-args (i -1)))
@@ -1023,8 +1049,12 @@
                       (= nth0 (call.rt (sym rt_b_nth) i0 rev))
                       (ret c0 cm1 cc sub1 low nval sym1 sym2 iv fv nth0))))")
          (acc (xaire-st-check "49a.rt_string_ref_and_helpers" m49a "xa_main" nil 1000 nil 'done
-                "(values \"A\" \"C\" 65 \"b\" \"abc\" -42 abc hi -42 1.5 2)" acc))
-         (m49b "(air-module m49b
+                "(values \"A\" \"C\" 65 \"b\" \"abc\" -42 abc hi -42 1.5 2)" acc)))
+    acc))
+
+;; Runs self-test cases `49b.rt_string_ref_oob_hi` to `51b.rt_xa_try_nonfn_trap` (8 checks), prepending each result to `acc`.
+(def- xaire-tests-10 ((acc xaae-st-list)) -> xaae-st-list (!io !try)
+  (let* ((m49b "(air-module m49b
                   (func xa_main () -> (val)
                     (block entry ()
                       (= s (h.const (str \"abc\")))
@@ -1122,8 +1152,12 @@
                       (= x (h.const 42))
                       (= r (call.rt (sym rt_b_xa_try) x))
                       (ret r))))")
-         (acc (xaire-st-check "51b.rt_xa_try_nonfn_trap" m51b "xa_main" nil 1000 nil 'trap "type" acc))
-         (m51c "(air-module m51c
+         (acc (xaire-st-check "51b.rt_xa_try_nonfn_trap" m51b "xa_main" nil 1000 nil 'trap "type" acc)))
+    acc))
+
+;; Runs self-test cases `51c.rt_xa_try_nested_barrier_arena_rg` to `52b.empty_sym_name_nul` (4 checks), prepending each result to `acc`.
+(def- xaire-tests-11 ((acc xaae-st-list)) -> xaae-st-list (!io !try)
+  (let* ((m51c "(air-module m51c
                   (func th_inner_err () -> (val) (block entry () (= m (h.const (str \"inner\"))) (trap (sym user) m)))
                   (func th_nested1 () -> (val) (block entry () (= ci (h.clo.new th_inner_err)) (tailcall.rt (sym rt_b_xa_try) ci)))
                   (func th_ok1 () -> (val) (block entry () (= c1 (h.const 1)) (ret c1)))
@@ -1230,9 +1264,13 @@
                       (= (sxnulz i64) (l.zext i64 sxnul))
                       (ret eln eb0z snulz sxnulz))))")
          (acc (xaire-st-check "52b.empty_sym_name_nul" m52b "xa_main" nil 1000 nil 'done
-                "(values 0 0 0 0)" acc))
-         ;; 52c. i8 load past the trailing NUL byte (14 + len + 1) must still trap
-         (m52c "(air-module m52c
+                "(values 0 0 0 0)" acc)))
+    acc))
+
+;; Runs self-test cases `52c.str_load_past_nul_traps` to `52d.fbip_reverse_href_pair` (2 checks), prepending each result to `acc`.
+(def- xaire-tests-12 ((acc xaae-st-list)) -> xaae-st-list (!io !try)
+  ;; 52c. i8 load past the trailing NUL byte (14 + len + 1) must still trap
+  (let* ((m52c "(air-module m52c
                   (func xa_main () -> (i64)
                     (block entry ()
                       (= e (h.const (sym ||)))
@@ -1258,9 +1296,13 @@
                       (= (c2 val) (l.tag p2 (i 1)))
                       (= (rev val) (call.rt (sym rt_fbip_reverse) c2))
                       (ret rev))))")
-         (acc (xaire-st-check "52d.fbip_reverse_href_pair" m52d "xa_main" nil 1000 nil 'done "(2 1)" acc))
-         ;; 53. rt_b_map_len on a virtual heap kind-168 map (including low header flag bits) and dead arena UAF
-         (m53 "(air-module m53
+         (acc (xaire-st-check "52d.fbip_reverse_href_pair" m52d "xa_main" nil 1000 nil 'done "(2 1)" acc)))
+    acc))
+
+;; Runs self-test cases `53a.rt_map_len_href` to `56.rt_str_nested_clo_and_raw_structs` (8 checks), prepending each result to `acc`.
+(def- xaire-tests-13 ((acc xaae-st-list)) -> xaae-st-list (!io !try)
+  ;; 53. rt_b_map_len on a virtual heap kind-168 map (including low header flag bits) and dead arena UAF
+  (let* ((m53 "(air-module m53
                   (func heap_count () -> (val)
                     (block entry ()
                       (= (p ptr) (l.alloc (i 24) (i 6313)))
@@ -1361,9 +1403,23 @@
                       (l.store i64 pi (i 24) (i -9))
                       (= (vi val) (l.tag pi (i 5)))
                       (= s4 (call.rt (sym rt_b_format_sexp) vi))
-                      (ret s1 s2 s3 s4))))")
-         ;; 57. N3R3-M1: iterative reification at depths 200 and 500 (closures, data, dotted pairs, top-level return, UAF)
-         (m57 "(air-module m57
+                      (ret s1 s2 s3 s4))))"))
+    (->> acc
+      (xaire-st-check "53a.rt_map_len_href" m53 "heap_count" nil 1000 nil 'done "3")
+      (xaire-st-check "53b.rt_map_len_dead_href" m53 "dead_count" nil 1000 nil 'trap "arena-use-after-free")
+      (xaire-st-check "54a.kind_nil_is_check" m54 "check_ok" nil 1000 nil 'done "(values t nil nil nil)")
+      (xaire-st-check "54b.kind_nil_check_trap" m54 "check_trap" nil 1000 nil 'trap "type")
+      (xaire-st-check "55a.rt_f64_to_str_flagged_href" m55 "f64_href_flagged" nil 1000 nil 'done "\"3.5\"")
+      (xaire-st-check "55b.rt_f64_to_str_dead_href" m55 "f64_href_dead" nil 1000 nil 'trap "arena-use-after-free")
+      (xaire-st-check "55c.rt_f64_to_str_bigint_href" m55 "bigint_hrefs" nil 1000 nil 'done
+        "(values \"42.0\" \"-8589934591.0\" \"7.0\")")
+      (xaire-st-check "56.rt_str_nested_clo_and_raw_structs" m56 "xa_main" nil 1000 nil 'done
+        "(values \"(#<fn> 1)\" \"#(#<fn>)\" \"#(__struct_v2 1.5 2.5)\" \"#(__struct_p2 7 -9)\")"))))
+
+;; Runs self-test cases `57a.deep_reify_clo_200_500` to `57d.deep_reify_dead_arena_200` (4 checks), prepending each result to `acc`.
+(def- xaire-tests-14 ((acc xaae-st-list)) -> xaae-st-list (!io !try)
+  ;; 57. N3R3-M1: iterative reification at depths 200 and 500 (closures, data, dotted pairs, top-level return, UAF)
+  (let* ((m57 "(air-module m57
                   (func id1 ((x val)) -> (val) (block entry ((x val)) (ret x)))
                   (func id2 ((x val)) -> (val) (block entry ((x val)) (ret x)))
                   (func wrap_h ((n i64) (x val)) -> (val)
@@ -1449,8 +1505,19 @@
                       (= w (call wrap_l (i 200) v))
                       (= s (call.rt (sym rt_b_str) w))
                       (ret s))))")
-         ;; 58. N3R3-L1: AIR-L kind-168 maps with >1024 entries (2000 and 1000000), nested/dotted/format-program, and UAF
-         (m58 "(air-module m58
+         (exp200 (xaire-repeat-wrap 200 "7")))
+    (->> acc
+      (xaire-st-check "57a.deep_reify_clo_200_500" m57 "deep_clo" nil 100000 nil 'done
+        "(values t t 1005 \"#<fn>\" \")\")")
+      (xaire-st-check "57b.deep_reify_data_and_dotted_500" m57 "deep_data_dotted" nil 100000 nil 'done
+        "(values 1001 \"7\" 1011 \"(#<fn> . 9)\")")
+      (xaire-st-check "57c.deep_reify_top_ret_200" m57 "deep_top_ret" nil 100000 nil 'done exp200)
+      (xaire-st-check "57d.deep_reify_dead_arena_200" m57 "deep_dead_uaf" nil 100000 nil 'trap "arena-use-after-free"))))
+
+;; Runs self-test cases `58a.map_168_2000_str_and_len` to `59.seq_packed_slice_byte_compose` (4 checks), prepending each result to `acc`.
+(def- xaire-tests-15 ((acc xaae-st-list)) -> xaae-st-list (!io !try)
+  ;; 58. N3R3-L1: AIR-L kind-168 maps with >1024 entries (2000 and 1000000), nested/dotted/format-program, and UAF
+  (let* ((m58 "(air-module m58
                   (func big_maps () -> (val val val val)
                     (block entry ()
                       (= (p1 ptr) (l.alloc (i 24) (i 6313)))
@@ -1519,9 +1586,20 @@
                       (= ws (h.cons w1 wt))
                       (= bc (call.rt (sym rt_b_bytes_concat) ws))
                       (= sj (call.rt (sym rt_b_string_join) ws sep))
-                      (ret iv_len iv_last sl_len sl_last el_last u32v bc sj))))")
-         ;; 60. Wave-T7 rt_b_future / rt_b_futurep / rt_b_force + h.check (kind future) + arena escape
-         (m60 "(air-module m60
+                      (ret iv_len iv_last sl_len sl_last el_last u32v bc sj))))"))
+    (->> acc
+      (xaire-st-check "58a.map_168_2000_str_and_len" m58 "big_maps" nil 1000 nil 'done
+        "(values 2000 2000 \"#<map:2000>\" \"#<map:1000000>\")")
+      (xaire-st-check "58b.map_168_2000_nested_and_dotted" m58 "big_map_nested" nil 1000 nil 'done
+        "(values \"(#<map:2000>)\" \"(1 . #<map:2000>)\" \"#(#<map:2000>)\" \"#<map:2000>\\n\")")
+      (xaire-st-check "58c.map_168_2000_dead_uaf" m58 "big_map_dead" nil 1000 nil 'trap "arena-use-after-free")
+      (xaire-st-check "59.seq_packed_slice_byte_compose" m59 "xa_main" nil 2000 nil 'done
+        "(values 2 20 3 99 \"c\" 305419896 \"abcd\" \"ab-cd\")"))))
+
+;; Runs self-test cases `60a.future_force_futurep` to `61c.href_len_of_fact_check` (5 checks), prepending each result to `acc`.
+(def- xaire-tests-16 ((acc xaae-st-list)) -> xaae-st-list (!io !try)
+  ;; 60. Wave-T7 rt_b_future / rt_b_futurep / rt_b_force + h.check (kind future) + arena escape
+  (let* ((m60 "(air-module m60
                   (func thunk_add () -> (val)
                     (block entry ()
                       (= sclo (l.clo.self))
@@ -1612,10 +1690,23 @@
                       (l.store val pv (i 24) n)
                       (= (v val) (l.tag pv (i 5)))
                       (= nv (h.const 2) (facts (len-of v)))
-                      (ret n nv))))")
-         ;; 62. R24: first-class map / error builtin closures, the 64-level with-arena limit, and the fresh per-task
-         ;; with-arena budget of a forced future body (forced inside 60 open arenas, the body still opens 10)
-         (m62 "(air-module m62
+                      (ret n nv))))"))
+    (->> acc
+      (xaire-st-check "60a.future_force_futurep" m60 "xa_main" nil 2000 nil 'done
+        "(values t nil 42 \"#<future>\")")
+      (xaire-st-check "60b.force_non_future_trap" m60 "bad_force" nil 2000 nil 'trap "type")
+      (xaire-st-check "61a.raw_f64_struct_same_addr_nan_eq" m61 "raw_nan_eq" nil 1000 nil 'done
+        "(values nil nil t)")
+      (xaire-st-check "61b.raw_struct_vec_set_and_put" m61 "raw_vec_set" nil 1000 nil 'done
+        "(values #(__struct_pt 99 20) #(__struct_pt 10 88) #(__struct_pt \"hi\" 20) #(other 10 20) #(__struct_fp 9.5 2.5) #(__struct_fp 1.5 99))")
+      (xaire-st-check "61c.href_len_of_fact_check" m61 "href_len_fact" nil 1000 t 'done
+        "(values 3 2)"))))
+
+;; Runs self-test cases `62a.arena_depth_64_ok` to `62f.first_class_map_error_clo_msgs` (6 checks), prepending each result to `acc`.
+(def- xaire-tests-17 ((acc xaae-st-list)) -> xaae-st-list (!io !try)
+  ;; 62. R24: first-class map / error builtin closures, the 64-level with-arena limit, and the fresh per-task
+  ;; with-arena budget of a forced future body (forced inside 60 open arenas, the body still opens 10)
+  (let* ((m62 "(air-module m62
                   (func nest ((n val)) -> (val)
                     (block entry ((n val))
                       (= z (h.const 0))
@@ -1697,49 +1788,38 @@
                       (= r2 (call.rt (sym rt_b_xa_try) t2))
                       (= t3 (h.clo.new err0_thunk))
                       (= r3 (call.rt (sym rt_b_xa_try) t3))
-                      (ret r1 r2 r3))))")
-         (exp200 (xaire-repeat-wrap 200 "7")))
+                      (ret r1 r2 r3))))"))
     (->> acc
-      (xaire-st-check "53a.rt_map_len_href" m53 "heap_count" nil 1000 nil 'done "3")
-      (xaire-st-check "53b.rt_map_len_dead_href" m53 "dead_count" nil 1000 nil 'trap "arena-use-after-free")
-      (xaire-st-check "54a.kind_nil_is_check" m54 "check_ok" nil 1000 nil 'done "(values t nil nil nil)")
-      (xaire-st-check "54b.kind_nil_check_trap" m54 "check_trap" nil 1000 nil 'trap "type")
-      (xaire-st-check "55a.rt_f64_to_str_flagged_href" m55 "f64_href_flagged" nil 1000 nil 'done "\"3.5\"")
-      (xaire-st-check "55b.rt_f64_to_str_dead_href" m55 "f64_href_dead" nil 1000 nil 'trap "arena-use-after-free")
-      (xaire-st-check "55c.rt_f64_to_str_bigint_href" m55 "bigint_hrefs" nil 1000 nil 'done
-        "(values \"42.0\" \"-8589934591.0\" \"7.0\")")
-      (xaire-st-check "56.rt_str_nested_clo_and_raw_structs" m56 "xa_main" nil 1000 nil 'done
-        "(values \"(#<fn> 1)\" \"#(#<fn>)\" \"#(__struct_v2 1.5 2.5)\" \"#(__struct_p2 7 -9)\")")
-      (xaire-st-check "57a.deep_reify_clo_200_500" m57 "deep_clo" nil 100000 nil 'done
-        "(values t t 1005 \"#<fn>\" \")\")")
-      (xaire-st-check "57b.deep_reify_data_and_dotted_500" m57 "deep_data_dotted" nil 100000 nil 'done
-        "(values 1001 \"7\" 1011 \"(#<fn> . 9)\")")
-      (xaire-st-check "57c.deep_reify_top_ret_200" m57 "deep_top_ret" nil 100000 nil 'done exp200)
-      (xaire-st-check "57d.deep_reify_dead_arena_200" m57 "deep_dead_uaf" nil 100000 nil 'trap "arena-use-after-free")
-      (xaire-st-check "58a.map_168_2000_str_and_len" m58 "big_maps" nil 1000 nil 'done
-        "(values 2000 2000 \"#<map:2000>\" \"#<map:1000000>\")")
-      (xaire-st-check "58b.map_168_2000_nested_and_dotted" m58 "big_map_nested" nil 1000 nil 'done
-        "(values \"(#<map:2000>)\" \"(1 . #<map:2000>)\" \"#(#<map:2000>)\" \"#<map:2000>\\n\")")
-      (xaire-st-check "58c.map_168_2000_dead_uaf" m58 "big_map_dead" nil 1000 nil 'trap "arena-use-after-free")
-      (xaire-st-check "59.seq_packed_slice_byte_compose" m59 "xa_main" nil 2000 nil 'done
-        "(values 2 20 3 99 \"c\" 305419896 \"abcd\" \"ab-cd\")")
-      (xaire-st-check "60a.future_force_futurep" m60 "xa_main" nil 2000 nil 'done
-        "(values t nil 42 \"#<future>\")")
-      (xaire-st-check "60b.force_non_future_trap" m60 "bad_force" nil 2000 nil 'trap "type")
-      (xaire-st-check "61a.raw_f64_struct_same_addr_nan_eq" m61 "raw_nan_eq" nil 1000 nil 'done
-        "(values nil nil t)")
-      (xaire-st-check "61b.raw_struct_vec_set_and_put" m61 "raw_vec_set" nil 1000 nil 'done
-        "(values #(__struct_pt 99 20) #(__struct_pt 10 88) #(__struct_pt \"hi\" 20) #(other 10 20) #(__struct_fp 9.5 2.5) #(__struct_fp 1.5 99))")
-      (xaire-st-check "61c.href_len_of_fact_check" m61 "href_len_fact" nil 1000 t 'done
-        "(values 3 2)")
       (xaire-st-check "62a.arena_depth_64_ok" m62 "depth_ok" nil 100000 nil 'done "0")
       (xaire-st-check "62b.arena_depth_65_trap" m62 "depth_bad" nil 100000 nil 'trap "user")
       (xaire-st-check "62c.forced_future_fresh_arena_budget" m62 "fut_ok" nil 100000 nil 'done "0")
       (xaire-st-check "62d.forced_future_own_65_trap" m62 "fut_bad" nil 100000 nil 'trap "user")
       (xaire-st-check "62e.first_class_map_clo" m62 "map_clo" nil 10000 nil 'done "(values 2 3 2 0)")
       (xaire-st-check "62f.first_class_map_error_clo_msgs" m62 "clo_errs" nil 10000 nil 'done
-        "(values #(err \"map expects even number of key/value arguments\\n\") #(err \"bad 2 y\") #(err \"error\"))")
-      reverse)))
+        "(values #(err \"map expects even number of key/value arguments\\n\") #(err \"bad 2 y\") #(err \"error\"))"))))
+
+;; Runs the built-in AIR-H, AIR-L, TCO, arena, catch-ret, IEEE-754/FMA, SIMD, atomic,
+;; fact-check, and privileged-op regression suite.
+(def xaire-run-all-self-tests () -> xaae-st-list (!io !try)
+  (->> nil
+    (xaire-tests-01)
+    (xaire-tests-02)
+    (xaire-tests-03)
+    (xaire-tests-04)
+    (xaire-tests-05)
+    (xaire-tests-06)
+    (xaire-tests-07)
+    (xaire-tests-08)
+    (xaire-tests-09)
+    (xaire-tests-10)
+    (xaire-tests-11)
+    (xaire-tests-12)
+    (xaire-tests-13)
+    (xaire-tests-14)
+    (xaire-tests-15)
+    (xaire-tests-16)
+    (xaire-tests-17)
+    reverse))
 
 ;; Wraps `inner` in `n` nested parenthesis pairs for deep-reification self-test expectations.
 (def xaire-repeat-wrap ((n i64) (inner str)) -> str
