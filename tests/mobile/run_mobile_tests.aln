@@ -462,10 +462,12 @@
       "examples/mobile/counter.aln"
       "examples/mobile/emit_aot.aln"
       "examples/mobile/emit_bytecode.aln"
+      "examples/mobile/mobile_cli.aln"
       "examples/mobile/pulse_feed.aln"
       "examples/mobile/spacer.aln"
       "tests/mobile/run_mobile_smoke.aln"
       "tests/mobile/run_mobile_tests.aln"
+      "tests/mobile/test_mobile_cli.aln"
       "tests/mobile/test_phase0_contracts.aln"
       "tests/mobile/test_phase1_diff_fuzz.aln"
       "tests/mobile/test_wave1a_alien.aln"
@@ -657,8 +659,10 @@
          (f8 (android-suite android assets))
          (f9 (hygiene pure))
          (f10 (c11-warning-gate r15))
-         (f11 (r15-sanitizer-suite r15 assets)))
-    (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 f11))))))))))))
+         (f11 (r15-sanitizer-suite r15 assets))
+         (f12 (run "Mobile CLI integration"
+                (list "build/alien-run" "--no-cache" "tests/mobile/test_mobile_cli.aln" (cat root "/cli")))))
+    (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 (+ f11 f12)))))))))))))
 
 ;; Create a missing caller-owned scratch directory, then fail closed on any gate.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
