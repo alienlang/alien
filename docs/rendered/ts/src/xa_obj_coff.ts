@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 33 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 38 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -113,12 +113,49 @@ export function xaObjCoffPushPayloadPatched(payload: unknown, patchM: unknown, a
   }
 }
 
+/** Push a little-endian 16-bit field onto COFF's reversed byte list. */
+export function xaObjCoffPushU16(v: unknown, acc: unknown): unknown {
+  return cons(((v >> 8n) & 255n), cons((v & 255n), acc));
+}
+
+/** Push a little-endian 32-bit field onto COFF's reversed byte list. */
+export function xaObjCoffPushU32(v: unknown, acc: unknown): unknown {
+  return xaObjCoffPushU16((v >> 16n), xaObjCoffPushU16(v, acc));
+}
+
+/** Push file padding onto COFF's reversed byte list. */
+export function xaObjCoffPushZeros(n: unknown, acc: unknown): unknown {
+  if ((n <= 0n)) {
+    return acc;
+  } else {
+    return xaObjCoffPushZeros(al_wrap((n - 1n)), cons(0n, acc));
+  }
+}
+
+/** Push raw name bytes onto COFF's reversed byte list. */
+export function xaObjCoffPushStrLoop(s: unknown, i: unknown, n: unknown, acc: unknown): unknown {
+  if ((i >= n)) {
+    return acc;
+  } else {
+    return xaObjCoffPushStrLoop(s, al_wrap((i + 1n)), n, cons(al_at(s, i), acc));
+  }
+}
+
+/** Push a section or table byte list onto COFF's reversed byte list. */
+export function xaObjCoffPushBytesList(xs: unknown, acc: unknown): unknown {
+  if ((xs === null)) {
+    return acc;
+  } else {
+    return xaObjCoffPushBytesList(tail(xs), cons((head(xs) & 255n), acc));
+  }
+}
+
 /** Push an 8-byte NUL-padded ASCII section or short symbol name onto reversed byte accumulator. */
 export function xaObjCoffPushName8(s: unknown, acc: unknown): unknown {
   const n = al_len(s);
   const k = ((n > 8n) ? 8n : n);
-  const a1 = xaObjElfPushStrLoop(s, 0n, k, acc);
-  return xaObjElfPushZeros(al_wrap((8n - k)), a1);
+  const a1 = xaObjCoffPushStrLoop(s, 0n, k, acc);
+  return xaObjCoffPushZeros(al_wrap((8n - k)), a1);
 }
 
 /** Intern symbol name into COFF string table if len > 8, returning (inline-p off str-rev str-off). */
@@ -127,7 +164,7 @@ export function xaObjCoffInternStr(name: unknown, strRev: unknown, strOff: unkno
     return [true, 0n, strRev, strOff];
   } else {
     const n = al_len(name);
-    const s1 = cons(0n, xaObjElfPushStrLoop(name, 0n, n, strRev));
+    const s1 = cons(0n, xaObjCoffPushStrLoop(name, 0n, n, strRev));
     return [null, strOff, s1, al_wrap((strOff + al_wrap((n + 1n))))];
   }
 }
@@ -142,11 +179,11 @@ export function xaObjCoffPushSym(name: unknown, val: unknown, secNum: unknown, s
   const a1 = (
     al_truthy(inlineP)
       ? xaObjCoffPushName8(name, acc)
-      : xaObjElfPushU32(soff, xaObjElfPushU32(0n, acc))
+      : xaObjCoffPushU32(soff, xaObjCoffPushU32(0n, acc))
   );
-  const a2 = xaObjElfPushU32(val, a1);
-  const a3 = xaObjElfPushU16((secNum & 65535n), a2);
-  const a4 = xaObjElfPushU16(symType, a3);
+  const a2 = xaObjCoffPushU32(val, a1);
+  const a3 = xaObjCoffPushU16((secNum & 65535n), a2);
+  const a4 = xaObjCoffPushU16(symType, a3);
   const a5 = cons((naux & 255n), cons((sclass & 255n), a4));
   return [a5, nstrRev, nstrOff];
 }
@@ -155,29 +192,29 @@ export function xaObjCoffPushSym(name: unknown, val: unknown, secNum: unknown, s
 export function xaObjCoffPushAuxSec(secLen: unknown, nrelocs: unknown, secNum: unknown, acc: unknown): unknown {
   const nr16 = ((nrelocs >= 65535n) ? 65535n : nrelocs);
   const __th_1 = acc;
-  const __th_2 = xaObjElfPushU32(secLen, __th_1);
-  const __th_3 = xaObjElfPushU16(nr16, __th_2);
-  const __th_4 = xaObjElfPushU16(0n, __th_3);
-  const __th_5 = xaObjElfPushU32(0n, __th_4);
-  const __th_6 = xaObjElfPushU16(secNum, __th_5);
-  return xaObjElfPushZeros(4n, __th_6);
+  const __th_2 = xaObjCoffPushU32(secLen, __th_1);
+  const __th_3 = xaObjCoffPushU16(nr16, __th_2);
+  const __th_4 = xaObjCoffPushU16(0n, __th_3);
+  const __th_5 = xaObjCoffPushU32(0n, __th_4);
+  const __th_6 = xaObjCoffPushU16(secNum, __th_5);
+  return xaObjCoffPushZeros(4n, __th_6);
 }
 
 /** Push one 10-byte COFF relocation entry (VirtualAddress:u32, SymbolTableIndex:u32, Type:u16). */
 export function xaObjCoffPushReloc(vaddr: unknown, symIdx: unknown, rtype: unknown, acc: unknown): unknown {
-  return xaObjElfPushU16(rtype, xaObjElfPushU32(symIdx, xaObjElfPushU32(vaddr, acc)));
+  return xaObjCoffPushU16(rtype, xaObjCoffPushU32(symIdx, xaObjCoffPushU32(vaddr, acc)));
 }
 
 /** Push a 20-byte COFF File Header (IMAGE_FILE_MACHINE_AMD64 = 0x8664, TimeDateStamp = 0). */
 export function xaObjCoffPushFhdr(nsec: unknown, symOff: unknown, nsyms: unknown, acc: unknown): unknown {
   const __th_1 = acc;
-  const __th_2 = xaObjElfPushU16(34404n, __th_1);
-  const __th_3 = xaObjElfPushU16(nsec, __th_2);
-  const __th_4 = xaObjElfPushU32(0n, __th_3);
-  const __th_5 = xaObjElfPushU32(symOff, __th_4);
-  const __th_6 = xaObjElfPushU32(nsyms, __th_5);
-  const __th_7 = xaObjElfPushU16(0n, __th_6);
-  return xaObjElfPushU16(0n, __th_7);
+  const __th_2 = xaObjCoffPushU16(34404n, __th_1);
+  const __th_3 = xaObjCoffPushU16(nsec, __th_2);
+  const __th_4 = xaObjCoffPushU32(0n, __th_3);
+  const __th_5 = xaObjCoffPushU32(symOff, __th_4);
+  const __th_6 = xaObjCoffPushU32(nsyms, __th_5);
+  const __th_7 = xaObjCoffPushU16(0n, __th_6);
+  return xaObjCoffPushU16(0n, __th_7);
 }
 
 /** Push a 40-byte COFF Section Header, setting IMAGE_SCN_LNK_NRELOC_OVFL when nrelocs >= 65535. */
@@ -187,15 +224,15 @@ export function xaObjCoffPushShdr(name: unknown, rawSz: unknown, rawPtr: unknown
   const ch = (al_truthy(ovflP) ? (chars + 16777216n) : chars);
   const __th_1 = acc;
   const __th_2 = xaObjCoffPushName8(name, __th_1);
-  const __th_3 = xaObjElfPushU32(0n, __th_2);
-  const __th_4 = xaObjElfPushU32(0n, __th_3);
-  const __th_5 = xaObjElfPushU32(rawSz, __th_4);
-  const __th_6 = xaObjElfPushU32(rawPtr, __th_5);
-  const __th_7 = xaObjElfPushU32(relPtr, __th_6);
-  const __th_8 = xaObjElfPushU32(0n, __th_7);
-  const __th_9 = xaObjElfPushU16(nr16, __th_8);
-  const __th_10 = xaObjElfPushU16(0n, __th_9);
-  return xaObjElfPushU32(ch, __th_10);
+  const __th_3 = xaObjCoffPushU32(0n, __th_2);
+  const __th_4 = xaObjCoffPushU32(0n, __th_3);
+  const __th_5 = xaObjCoffPushU32(rawSz, __th_4);
+  const __th_6 = xaObjCoffPushU32(rawPtr, __th_5);
+  const __th_7 = xaObjCoffPushU32(relPtr, __th_6);
+  const __th_8 = xaObjCoffPushU32(0n, __th_7);
+  const __th_9 = xaObjCoffPushU16(nr16, __th_8);
+  const __th_10 = xaObjCoffPushU16(0n, __th_9);
+  return xaObjCoffPushU32(ch, __th_10);
 }
 
 /** Return true if ops-asc has any push-nonvol or alloc after a set-fpreg (making FrameRegister unsafe). */
@@ -297,7 +334,7 @@ export function xaObjCoffPushU16List(xs: unknown, acc: unknown): unknown {
   if ((xs === null)) {
     return acc;
   } else {
-    return xaObjCoffPushU16List(tail(xs), xaObjElfPushU16(head(xs), acc));
+    return xaObjCoffPushU16List(tail(xs), xaObjCoffPushU16(head(xs), acc));
   }
 }
 
@@ -330,12 +367,12 @@ export function xaObjCoffBuildUnwindLoop(entries: unknown, xrev: unknown, xoff: 
       const __th_5 = cons(((freg & 15n) | al_wrap(((foff & 15n) << 4n))), __th_4);
       return xaObjCoffPushU16List(slots, __th_5);
     })();
-    const x2 = (al_truthy(oddP) ? xaObjElfPushU16(0n, x1) : x1);
+    const x2 = (al_truthy(oddP) ? xaObjCoffPushU16(0n, x1) : x1);
     const p1 = (() => {
       const __th_1 = prev;
-      const __th_2 = xaObjElfPushU32(fnStart, __th_1);
-      const __th_3 = xaObjElfPushU32(fnEnd, __th_2);
-      return xaObjElfPushU32(xoff, __th_3);
+      const __th_2 = xaObjCoffPushU32(fnStart, __th_1);
+      const __th_3 = xaObjCoffPushU32(fnEnd, __th_2);
+      return xaObjCoffPushU32(xoff, __th_3);
     })();
     const __th_1 = prelRev;
     const __th_2 = cons([poff, 0n, 3n], __th_1);
@@ -627,17 +664,17 @@ export function xaObjCoffEmit(bundle: unknown): unknown {
     const __th_8 = xaObjCoffPushShdr(".pdata", pdataSz, pdataPtr, prelPtr, npRels, 1076887616n, __th_7);
     const __th_9 = xaObjCoffPushPayloadPatched(textPayload, tpatchM, __th_8);
     const __th_10 = xaObjCoffPushRelocTbl(trelocs, ntRels, __th_9);
-    const __th_11 = xaObjElfPushZeros(padData, __th_10);
+    const __th_11 = xaObjCoffPushZeros(padData, __th_10);
     const __th_12 = xaObjCoffPushPayloadPatched(dataPayload, dpatchM, __th_11);
     const __th_13 = xaObjCoffPushRelocTbl(drelocs, ndRels, __th_12);
-    const __th_14 = xaObjElfPushZeros(padXdata, __th_13);
-    const __th_15 = xaObjElfPushBytesList(xdataBytes, __th_14);
-    const __th_16 = xaObjElfPushZeros(padPdata, __th_15);
-    const __th_17 = xaObjElfPushBytesList(pdataBytes, __th_16);
+    const __th_14 = xaObjCoffPushZeros(padXdata, __th_13);
+    const __th_15 = xaObjCoffPushBytesList(xdataBytes, __th_14);
+    const __th_16 = xaObjCoffPushZeros(padPdata, __th_15);
+    const __th_17 = xaObjCoffPushBytesList(pdataBytes, __th_16);
     const __th_18 = xaObjCoffPushRelocTbl(prelocs, npRels, __th_17);
-    const __th_19 = xaObjElfPushBytesList(symBytes, __th_18);
-    const __th_20 = xaObjElfPushU32(strSz, __th_19);
-    return xaObjElfPushBytesList(reverse(strRev), __th_20);
+    const __th_19 = xaObjCoffPushBytesList(symBytes, __th_18);
+    const __th_20 = xaObjCoffPushU32(strSz, __th_19);
+    return xaObjCoffPushBytesList(reverse(strRev), __th_20);
   })();
   return reverse(outRev);
 }
