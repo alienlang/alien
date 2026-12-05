@@ -1,11 +1,13 @@
 /*
  * tools/bootstrap/stage0_vm.c -- Fast, self-contained C11 Stage-0 Lisp bytecode VM
- * and cold bootstrapper for Alien (Linux x86-64).
+ * and cold bootstrapper for Alien (Linux x86-64, and macOS Apple Silicon).
  *
  * Used ONLY once on a fresh machine when no native `build/alien-compiler`
  * exists yet (`make bootstrap`). Compiles src/xa_compiler_all.aln -> Stage-1
  * standalone zero-libc ELF64, then runs Stage-1 -> Stage-2 == Stage-3 natively.
- * After Stage-1 is built, neither C nor Python is ever invoked again.
+ * After Stage-1 is built, neither C nor Python is ever invoked again. On a macOS
+ * arm64 host the Makefile instead evaluates xa-compile-air-obj-opts in runner mode
+ * to emit the Stage-1 Mach-O compiler object, which Apple clang links.
  *
  * Build: cc -O2 -std=c11 -Wall -Wextra -o stage0_vm tools/bootstrap/stage0_vm.c -lm
  * Usage:
@@ -15,6 +17,10 @@
  */
 
 #define _POSIX_C_SOURCE 200809L
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+/* Apple's headers hide C11/BSD declarations (aligned_alloc on older SDKs) under a strict _POSIX_C_SOURCE. */
+#define _DARWIN_C_SOURCE 1
+#endif
 
 #include <ctype.h>
 #include <errno.h>

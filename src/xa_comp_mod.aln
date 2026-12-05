@@ -14046,18 +14046,23 @@
 ;; standalone C-main entry (`xa-cli-main`/`main` outside --lib) roots preserved; `&rest` calls are normalized before the
 ;; `-O2` arity precheck and the `apply` proper-list guard prelude is kept, exactly as in `xa-air-prep-cmod-head`.
 (def xa-air-prep-cmod-mt (forms caps-str shk o2 contracts tc-mode mt-opts) (!jit !try)
+  (xa-air-prep-cmod-mt-stash forms caps-str shk o2 contracts tc-mode mt-opts nil))
+
+;; `xa-air-prep-cmod-mt` with `allow-stash` admitting the host actor stash ops (`__xa_recv_stash_take` /
+;; `__xa_recv_stash_put`) like `xa-compile-air-m4b-elf-eval`, for the trusted `tools/xa_eval_ext.aln` evaluator object.
+(def xa-air-prep-cmod-mt-stash (forms caps-str shk o2 contracts tc-mode mt-opts allow-stash) (!jit !try)
   (let* ((cspec (xa-parse-caps-spec caps-str))
          (cflags0 (if (or contracts (not (null cspec))) (list contracts cspec nil nil) nil))
          (strict-tc (eq tc-mode 'strict))
          (no-tc (and (not strict-tc) (not (null tc-mode))))
          (cflags1 (xa-cflags-with-tc cflags0 no-tc strict-tc))
          (cflags (xa-cflags-with-mt cflags1 mt-opts))
-         (uforms (xa-expand-user-macros-opts forms nil))
+         (uforms (xa-expand-user-macros-opts forms allow-stash))
          (has-user-std (not (null (xa-prep-user-std-defs uforms nil))))
          (hmask (xa-air-needed-hook-mask uforms t has-user-std))
          (needs-plp (xa-air-rest-apply-plp-p uforms))
          (need-embed (or has-user-std needs-plp (not (fx= (fxand hmask 96) 0))))
-         (pforms (xa-prep-forms-opts uforms need-embed nil))
+         (pforms (xa-prep-forms-opts uforms need-embed allow-stash))
          (std-roots0a (xa-air-std-roots t hmask nil))
          (std-roots0 (if needs-plp (cons "xa-std-proper-list-p" std-roots0a) std-roots0a))
          (mod0a (xa-cmod-new))
@@ -14781,6 +14786,12 @@
 
 ;; End-to-end multi-target object compiler with optional C99 header and Clang/Swift modulemap emission.
 (def xa-compile-air-obj-opts (forms tgt-desc out-obj-path lib-p lib-pfx hdr-path modmap-path minos sdk caps-str shk o2 contracts tc-mode nursery-bytes) (!io !fs !try !jit)
+  (xa-compile-air-obj-opts-stash forms tgt-desc out-obj-path lib-p lib-pfx hdr-path modmap-path minos sdk caps-str shk o2
+    contracts tc-mode nursery-bytes nil))
+
+;; `xa-compile-air-obj-opts` with `allow-stash` (`--eval-host`): admits the host actor stash ops for the trusted
+;; evaluator, the object-build twin of `xa-compile-air-m4b-elf-eval` (native macOS `build/alien-eval`).
+(def xa-compile-air-obj-opts-stash (forms tgt-desc out-obj-path lib-p lib-pfx hdr-path modmap-path minos sdk caps-str shk o2 contracts tc-mode nursery-bytes allow-stash) (!io !fs !try !jit)
   (let* ((td (if (stringp tgt-desc) (xa-tgt-lookup tgt-desc) tgt-desc))
          (_tchk (if (null td) (error (cat "Target error: unknown target: " (str tgt-desc))) t))
          (_ichk (if (and (xa-tgt-ios-p td) (not lib-p))
@@ -14793,7 +14804,7 @@
                   t))
          (pfx (if (stringp lib-pfx) lib-pfx ""))
          (mt-opts (xa-mt-opts-mk td t lib-p pfx minos sdk))
-         (cmod0 (xa-air-prep-cmod-mt forms caps-str shk o2 contracts tc-mode mt-opts))
+         (cmod0 (xa-air-prep-cmod-mt-stash forms caps-str shk o2 contracts tc-mode mt-opts allow-stash))
          (ffi (xa-cmod-ffi cmod0))
          (exts (if (pairp ffi) (car ffi) nil))
          (exps (if (pairp ffi) (cdr ffi) nil))
@@ -14884,6 +14895,7 @@
         ((equal a "--shake") (xa-obj-cli-parse rest (put opts "shake" t)))
         ((equal a "--no-shake") (xa-obj-cli-parse rest (put opts "shake" nil)))
         ((equal a "--check-contracts") (xa-obj-cli-parse rest (put opts "contracts" t)))
+        ((equal a "--eval-host") (xa-obj-cli-parse rest (put opts "eval-host" t)))
         ((equal a "--file") (xa-obj-cli-parse (cdr rest) (put opts "file" (car rest))))
         ((equal a "--aln-manifest") (xa-obj-cli-parse (cdr rest) (put opts "manifest" (car rest))))
         (t (error (cat "xa-compile-air-obj-cli: unknown option: " (str a))))))))
@@ -14940,7 +14952,8 @@
          (contracts (not (null (get opts "contracts"))))
          (tc-mode (get opts "tc"))
          (nursery-bytes (xa-obj-main-nursery-bytes-td (get opts "gc-size") td)))
-    (xa-compile-air-obj-opts forms td out-obj lib-p lib-pfx hdr modmap minos sdk caps shk o2 contracts tc-mode nursery-bytes)
+    (xa-compile-air-obj-opts-stash forms td out-obj lib-p lib-pfx hdr modmap minos sdk caps shk o2 contracts tc-mode
+      nursery-bytes (not (null (get opts "eval-host"))))
     0))
 
 ;;; ============================================================================
