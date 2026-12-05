@@ -152623,6 +152623,23 @@ IE U2 ^ !IE0 xA8w
       (cons (list 'bcond "lo" fail-lbl))
       (cons (list 'lbl ok-lbl)))))
 
+;; Clear the TC's pending error and release-decrement the aggregate only on
+;; its 1 -> 0 transition. Use baseline Armv8 exclusives, not optional LSE.
+(def xa-be-a64-tramp-clear-err-onto (lib-p done retry acc)
+  (if (not lib-p)
+    (xa-be-a64-emit-store-off-onto 'x 31 28 70048 17 acc)
+    (->> acc
+      (xa-be-a64-emit-load-off-onto 'x 16 28 70048 17)
+      (cons (list 'cbz 16 done))
+      (xa-be-a64-emit-store-off-onto 'x 31 28 70048 17)
+      (cons '(adr-lbl 17 "rt_lib_err_active"))
+      (cons (list 'lbl retry))
+      (cons '(ldaxr-x 16 17))
+      (cons '(sub-i 16 16 1))
+      (cons '(stlxr-x 9 16 17))
+      (cons (list 'cbnz 9 retry))
+      (cons (list 'lbl done)))))
+
 ;; Emit an AArch64 C-ABI entry trampoline (shared by export-c and static ffi-callback thunks) for 0..16 params.
 ;; Preserves x18; uses rt_lib_attach_tc (pthread_getspecific) in --lib mode or the main-thread stack anchor standalone.
 (def xa-be-a64-emit-c-tramp-core (c-sym alien-fn params ret-ty lib-p tgt-desc)
@@ -152664,7 +152681,7 @@ IE U2 ^ !IE0 xA8w
          ;; 3. Save reentrant TC state, clear ffi-last-err, increment ffi-depth
          (a7 (->> a6
                (xa-be-a64-tramp-save-tc-loop tc-specs base)
-               (xa-be-a64-emit-store-off-onto 'x 31 28 70048 17)
+               (xa-be-a64-tramp-clear-err-onto lib-p (cat ".Ltramp_clre_" c-sym) (cat ".Ltramp_retre_" c-sym))
                (xa-be-a64-emit-load-off-onto 'x 16 28 70040 17)
                (cons (list 'add-i 16 16 1))
                (xa-be-a64-emit-store-off-onto 'x 16 28 70040 17)))
@@ -152727,7 +152744,7 @@ IE U2 ^ !IE0 xA8w
                 (xa-be-a64-emit-load-off-onto 'x 0 31 (fx+ base 400) 17)
                 (cons (list 'bl "rt_ffi_cleanup_unwind"))
                 (xa-be-a64-tramp-restore-tc-loop tc-specs base)
-                (xa-be-a64-emit-store-off-onto 'x 31 28 70048 17)
+                (xa-be-a64-tramp-clear-err-onto lib-p (cat ".Ltramp_clrx_" c-sym) (cat ".Ltramp_retrx_" c-sym))
                 (xa-be-a64-emit-store-off-onto 'x 27 28 70016 17)
                 (xa-be-a64-emit-store-off-onto 'x 26 28 70024 17)
                 (xa-be-a64-emit-load-off-onto 'x 16 28 70040 17)
@@ -152775,6 +152792,433 @@ IE U2 ^ !IE0 xA8w
                 (xa-be-a64-emit-add-off-onto 31 31 frame-sz 17)
                 (cons (list 'ret)))))
     (reverse a15)))
+
+;;; ============================================================================
+;;; TC-free C-ABI leaves for AArch64 --lib objects
+;;; ============================================================================
+
+;; Qualify register-only FFI signatures. Checked/narrow/unsigned returns still
+;; need the general conversion unless we can prove their range, not just their tag.
+(def xa-be-a64-leaf-sig-ok-p (params ret-ty n)
+  (if (null params)
+    (xa-be-a64-in-list-p ret-ty '("i64" "bool" "void"))
+    (let ((fty (xa-be-x64-param-fty (car params))))
+      (and (fx< n 8) (or (xa-be-x64-leaf-int-fty-p fty) (equal fty "bool"))
+           (xa-be-a64-leaf-sig-ok-p (cdr params) ret-ty (fx+ n 1))))))
+
+;; Share the architecture-independent AIR-L proof with x64: strict val/SSA
+;; shape, scalar allowlist, unique blocks and a greatest fixpoint for fixnum returns.
+(def xa-be-a64-leaf-air-ok-p (fn params ret-ty)
+  (and (xa-be-a64-leaf-sig-ok-p params ret-ty 0)
+       (xa-be-x64-leaf-air-ok-p fn params ret-ty)))
+
+;; Record which argument registers the C entry will initialize to tagged fixnums.
+(def xa-be-a64-leaf-fix-regs (params i acc)
+  (if (null params)
+    acc
+    (xa-be-a64-leaf-fix-regs (cdr params) (fx+ i 1)
+      (if (xa-be-x64-leaf-int-fty-p (xa-be-x64-param-fty (car params))) (cons i acc) acc))))
+
+;; Identify the only removable stack check: the canonical frameless check, at
+;; entry. A sized guard, or this sequence anywhere else, remains a proof failure.
+(def xa-be-a64-leaf-stack-tail (xs)
+  (if (and (equal (car xs) '(ldr-x 16 28 504))
+           (equal (nth 1 xs) '(cmp-sp 31 16))
+           (equal (nth 2 xs) '(bcond "ls" "rt_sb_stack_err")))
+    (cdr (cdr (cdr xs)))
+    xs))
+
+;; Remove only entry tag-check branches on proven fixnum arguments/copies.
+;; Do not carry facts beyond the straight-line prefix. The MIR walk below
+;; starts with *no* valid NZCV or scratch values, including any from a removed guard.
+(def xa-be-a64-leaf-strip-head (xs fixr acc)
+  (let* ((ins (car xs)) (op (car ins)) (r (nth 1 ins)) (next (nth 1 xs)))
+    (cond
+      ((and (eq op 'tst-bm) (equal ins (list 'tst-bm r 0 2)) (xa-be-a64-in-list-p r fixr)
+            (eq (car next) 'bcond) (equal (nth 1 next) "ne"))
+       (xa-be-a64-leaf-strip-head (cdr (cdr xs)) fixr acc))
+      ((eq op 'mov-rr)
+       (let ((new (xa-be-x64-leaf-drop-reg r fixr nil)))
+         (xa-be-a64-leaf-strip-head (cdr xs)
+           (if (xa-be-a64-in-list-p (nth 2 ins) fixr) (cons r new) new) (cons ins acc))))
+      (t (xa-rev-prepend acc xs)))))
+
+;; Index actual branch targets and reject duplicate label spellings even when
+;; their underlying IR atoms differ. The removed function entry is never a target.
+(def xa-be-a64-leaf-labels (xs i lm spellings)
+  (cond
+    ((null xs) lm)
+    ((eq (car (car xs)) 'lbl)
+     (let* ((l (nth 1 (car xs))) (s (str l)))
+       (if (or (null l) (has spellings s) (not (equal (car xs) (list 'lbl l))))
+         'fail
+         (xa-be-a64-leaf-labels (cdr xs) (fx+ i 1) (put lm l i) (put spellings s t)))))
+    (t (xa-be-a64-leaf-labels (cdr xs) (fx+ i 1) lm spellings))))
+
+;; Map A64 condition codes to the NZCV bits they can observe (bits 19..16).
+;; Treat unsupported conditions as proof failures, not as flag-preserving ops.
+(def xa-be-a64-leaf-cc-mask (cc)
+  (cond
+    ((or (equal cc "eq") (equal cc "ne")) 262144)
+    ((xa-be-a64-in-list-p cc '("cs" "hs" "cc" "lo")) 131072)
+    ((or (equal cc "mi") (equal cc "pl")) 524288)
+    ((or (equal cc "vs") (equal cc "vc")) 65536)
+    ((or (equal cc "hi") (equal cc "ls")) 393216)
+    ((or (equal cc "ge") (equal cc "lt")) 589824)
+    ((or (equal cc "gt") (equal cc "le")) 851968)
+    (t -1)))
+
+;; Prove a read uses an initialized x0..x15, or the zero register only in an
+;; encoding field that cannot denote SP. A64 position 31 is not uniformly XZR.
+(def xa-be-a64-leaf-read-p (r defs zr-p)
+  (or (and zr-p (equal r 31))
+      (and (numberp r) (fx>= r 0) (fx<= r 15) (not (fx= (fxand defs (fxshl 1 r)) 0)))))
+
+;; Check the read operands of a whitelist entry, each identified by MIR position.
+(def xa-be-a64-leaf-reads-p (ins positions defs zr-p)
+  (or (null positions)
+      (and (xa-be-a64-leaf-read-p (nth (car positions) ins) defs zr-p)
+           (xa-be-a64-leaf-reads-p ins (cdr positions) defs zr-p))))
+
+;; Check one opcode's exact shape and operand positions, and generate its
+;; definite writes. Reading flags is checked before, never after, defining them.
+(def xa-be-a64-leaf-transfer (ins defs arity reads zr-p write-p cc-pos flags-def)
+  (let* ((dst (nth 1 ins))
+         (cc (if cc-pos (xa-be-a64-leaf-cc-mask (nth cc-pos ins)) 0)))
+    (if (and (fx= (xa-list-len ins) arity)
+             (or (not write-p) (and (numberp dst) (fx>= dst 0) (fx<= dst 15)))
+             (fx>= cc 0) (fx= (fxand cc defs) cc)
+             (xa-be-a64-leaf-reads-p ins reads defs zr-p))
+      (fxor defs (fx+ flags-def (if write-p (fxshl 1 dst) 0)))
+      'fail)))
+
+;; MIR allowlist, with explicit architectural read/write fields. No framing,
+;; SP, IP0/IP1, platform register, TC, memory (except rt_val_t), FP, call,
+;; indirect control flow, division, or syscall may reach the clone.
+(def xa-be-a64-leaf-mins (ins defs)
+  (case (car ins)
+    ((lbl) defs)
+    ((nop ret) (xa-be-a64-leaf-transfer ins defs 1 nil nil nil nil 0))
+    ((b) (xa-be-a64-leaf-transfer ins defs 2 nil nil nil nil 0))
+    ((bcond bcond-far) (xa-be-a64-leaf-transfer ins defs 3 nil nil nil 1 0))
+    ((cbz cbnz cbz-far cbnz-far) (xa-be-a64-leaf-transfer ins defs 3 '(1) nil nil nil 0))
+    ((tbz tbnz tbz-far tbnz-far) (xa-be-a64-leaf-transfer ins defs 4 '(1) nil nil nil 0))
+    ((movz movn) (xa-be-a64-leaf-transfer ins defs 4 nil nil t nil 0))
+    ((movk) (xa-be-a64-leaf-transfer ins defs 4 '(1) nil t nil 0))
+    ((mov-rr neg-r mvn-r clz rbit rev rev32)
+     (xa-be-a64-leaf-transfer ins defs 3 '(2) nil t nil 0))
+    ((add-i sub-i add-i12 sub-i12 ror-i32)
+     (xa-be-a64-leaf-transfer ins defs 4 '(2) nil t nil 0))
+    ((ubfm sbfm and-bm orr-bm eor-bm and-bm0 orr-bm0 eor-bm0)
+     (xa-be-a64-leaf-transfer ins defs 5 '(2) nil t nil 0))
+    ((add-r sub-r and-r bic-r orr-r orn-r eor-r mul smulh umulh lslv lsrv asrv rorv rorv32)
+     (xa-be-a64-leaf-transfer ins defs 4 '(2 3) t t nil 0))
+    ((madd msub)
+     (xa-be-a64-leaf-transfer ins defs 5 '(2 3 4) t t nil 0))
+    ((add-r-lsl add-r-lsr add-r-asr sub-r-lsl sub-r-lsr sub-r-asr and-r-lsl and-r-lsr and-r-asr
+       orr-r-lsl orr-r-lsr orr-r-asr eor-r-lsl eor-r-lsr eor-r-asr)
+     (xa-be-a64-leaf-transfer ins defs 5 '(2 3) t t nil 0))
+    ((adds-r subs-r) (xa-be-a64-leaf-transfer ins defs 4 '(2 3) t t nil 983040))
+    ((adds-i subs-i adds-i12 subs-i12) (xa-be-a64-leaf-transfer ins defs 4 '(2) nil t nil 983040))
+    ((cmp-i cmn-i cmp-i12 cmn-i12 tst-bm tst-bm0)
+     (xa-be-a64-leaf-transfer ins defs (if (xa-be-a64-in-list-p (car ins) '(tst-bm tst-bm0)) 4 3)
+       '(1) nil nil nil 983040))
+    ((cmp-r cmp-r-asr63 tst-r) (xa-be-a64-leaf-transfer ins defs 3 '(1 2) t nil nil 983040))
+    ((cmp-r-lsl cmp-r-lsr cmp-r-asr tst-r-lsl tst-r-lsr tst-r-asr)
+     (xa-be-a64-leaf-transfer ins defs 4 '(1 2) t nil nil 983040))
+    ((ccmp-i) (xa-be-a64-leaf-transfer ins defs 5 '(1) t nil 4 983040))
+    ((csel csinc csinv csneg) (xa-be-a64-leaf-transfer ins defs 5 '(2 3) t t 4 0))
+    ((cset) (xa-be-a64-leaf-transfer ins defs 3 nil nil t 2 0))
+    ((adr-ldr-x) (if (equal (nth 2 ins) "rt_val_t") (xa-be-a64-leaf-transfer ins defs 3 nil nil t nil 0) 'fail))
+    (else 'fail)))
+
+;; Locate the direct branch label; all other instructions fall through or return.
+(def xa-be-a64-leaf-branch-pos (op)
+  (case op
+    ((b) 1)
+    ((bcond bcond-far cbz cbnz cbz-far cbnz-far) 2)
+    ((tbz tbnz tbz-far tbnz-far) 3)
+    (else nil)))
+
+;; Prove reachable instructions and join their definitely initialized GPRs and
+;; individual NZCV bits by intersection. Flags and scratch cannot come from C,
+;; a removed check, or only one predecessor. Back edges must satisfy the same
+;; proof; a branch outside the clone or a reachable falloff fails closed.
+(def xa-be-a64-leaf-mir-ok-p (code labels wl seen ret-ty)
+  (if (null wl)
+    seen
+    (let* ((pc (car (car wl))) (incoming (cdr (car wl))) (old (get seen pc))
+           (defs (if (null old) incoming (fxand old incoming))))
+      (cond
+        ((or (null pc) (fx>= pc (len code))) 'fail)
+        ((equal defs old) (xa-be-a64-leaf-mir-ok-p code labels (cdr wl) seen ret-ty))
+        (t
+         (let* ((ins (at code pc)) (op (car ins)) (dst (xa-be-a64-leaf-branch-pos op))
+                (next (xa-be-a64-leaf-mins ins defs))
+                (target (if dst (get labels (nth dst ins)) nil))
+                (seen1 (put seen pc defs)))
+           (cond
+             ((or (eq next 'fail) (and dst (null target))) 'fail)
+             ((eq op 'ret)
+              (if (or (equal ret-ty "void") (xa-be-a64-leaf-read-p 0 defs nil))
+                (xa-be-a64-leaf-mir-ok-p code labels (cdr wl) seen1 ret-ty)
+                'fail))
+             (t (xa-be-a64-leaf-mir-ok-p code labels
+                  (let ((fall (if (eq op 'b) (cdr wl) (cons (cons (fx+ pc 1) next) (cdr wl)))))
+                    (if dst (cons (cons target next) fall) fall))
+                  seen1 ret-ty)))))))))
+
+;; Allocate private labels by instruction index, independent of source spelling.
+(def xa-be-a64-leaf-label (pfx pc)
+  (cat pfx (str pc)))
+
+;; Copy only verified instructions. Short local branches are in range by the
+;; clone size cap; no linker veneers or encoder scratch operands are needed.
+(def xa-be-a64-leaf-emit (code i labels seen pfx ret-ty acc)
+  (if (fx>= i (len code))
+    (reverse acc)
+    (let* ((ins (at code i)) (op (car ins)) (pos (xa-be-a64-leaf-branch-pos op))
+           (l (if pos (xa-be-a64-leaf-label pfx (get labels (nth pos ins))) nil))
+           (a (cond
+                ((not (has seen i)) acc)
+                ((eq op 'lbl) (cons (list 'lbl (xa-be-a64-leaf-label pfx i)) acc))
+                ((eq op 'b) (cons (list 'b l) acc))
+                ((xa-be-a64-in-list-p op '(bcond bcond-far cbz cbnz cbz-far cbnz-far))
+                 (cons (list (case op (bcond-far 'bcond) (cbz-far 'cbz) (cbnz-far 'cbnz) (else op)) (nth 1 ins) l) acc))
+                ((not (null pos))
+                 (cons (list (if (xa-be-a64-in-list-p op '(tbz tbz-far)) 'tbz 'tbnz) (nth 1 ins) (nth 2 ins) l) acc))
+                ((eq op 'ret)
+                 (cons ins (cond
+                             ((equal ret-ty "i64") (cons '(sbfm 0 0 3 63) acc))
+                             ((equal ret-ty "bool") (cons '(cset 0 "ne") (cons '(cmp-i 0 7) acc)))
+                             (t acc))))
+                (t (cons ins acc)))))
+      (xa-be-a64-leaf-emit code (fx+ i 1) labels seen pfx ret-ty a))))
+
+;; Omit only the exact single-value return bookkeeping, which the C ABI cannot
+;; observe. Its reads and all other TC stores remain forbidden.
+(def xa-be-a64-leaf-strip-mv (xs acc)
+  (cond
+    ((null xs) (reverse acc))
+    ((equal (car xs) '(str-x 31 28 224)) (xa-be-a64-leaf-strip-mv (cdr xs) acc))
+    (t (xa-be-a64-leaf-strip-mv (cdr xs) (cons (car xs) acc)))))
+
+;; Verify and clone the compiled body or decline without changing the export.
+(def xa-be-a64-leaf-clone (ir flbl c-sym fixr nargs ret-ty)
+  (if (and (equal (car ir) (list 'lbl flbl)) (fx<= (xa-list-len ir) 2048))
+    (let* ((body (xa-be-a64-leaf-strip-head (xa-be-a64-leaf-strip-mv (xa-be-a64-leaf-stack-tail (cdr ir)) nil) fixr nil))
+           (labels (xa-be-a64-leaf-labels body 0 (map) (put (map) (str flbl) t)))
+           (code (xa-air-list-to-vec body))
+           (seen (if (eq labels 'fail) 'fail
+                   (xa-be-a64-leaf-mir-ok-p code labels (list (cons 0 (fx- (fxshl 1 nargs) 1))) (map) ret-ty))))
+      (if (eq seen 'fail) nil
+        (xa-be-a64-leaf-emit code 0 labels seen (cat ".Llf_a64_" (str (len c-sym)) "_" c-sym "_") ret-ty
+          (list (list 'lbl (cat ".Lleaf_a64_" c-sym))))))
+    nil))
+
+;; Reject out-of-range integer/pointer args before touching any incoming C
+;; register. Compare an i64 against its sign-extended low 61 bits; unsigned
+;; arguments (including c-ptr) must have all of bits 63:60 clear.
+(def xa-be-a64-leaf-check-args (ps i slow acc)
+  (if (null ps)
+    acc
+    (let* ((fty (xa-be-x64-param-fty (car ps)))
+           (a (cond
+                ((equal fty "i64") (cons (list 'bcond "ne" slow) (cons (list 'cmp-r i 9) (cons (list 'sbfm 9 i 0 60) acc))))
+                ((or (equal fty "u64") (equal fty "c-ptr"))
+                 (cons (list 'cbnz 9 slow) (cons (list 'ubfm 9 i 60 63) acc)))
+                (t acc))))
+      (xa-be-a64-leaf-check-args (cdr ps) (fx+ i 1) slow a))))
+
+;; Tag the scalars after the last possible fallback. Ignore the unspecified
+;; upper bits of bool/i32/u32 exactly as the general trampoline's narrow loads do.
+(def xa-be-a64-leaf-tag-args (ps i acc)
+  (if (null ps)
+    acc
+    (let* ((fty (xa-be-x64-param-fty (car ps)))
+           (a (cond
+                ((equal fty "bool")
+                 (->> acc
+                   (cons '(adr-ldr-x 9 "rt_val_t"))
+                   (cons '(movz 10 7 0))
+                   (cons (list 'tst-bm i 0 7))
+                   (cons (list 'csel i 9 10 "ne"))))
+                ((equal fty "i32")
+                 (cons (list 'ubfm i i 61 60) (cons (list 'sbfm i i 0 31) acc)))
+                ((equal fty "u32") (cons (list 'ubfm i i 61 31) acc))
+                (t (cons (list 'ubfm i i 61 60) acc)))))
+      (xa-be-a64-leaf-tag-args (cdr ps) (fx+ i 1) a))))
+
+;; Acquire publication of the lifecycle state before observing library globals.
+;; All fallback branches precede argument changes; the original C ABI frame and
+;; argument registers are untouched. Use direct page relocations to local data.
+(def xa-be-a64-leaf-entry (c-sym params clone general)
+  (let* ((slow (cat ".Ltramp_slow_a64_" c-sym))
+         (guards (->> (list (list 'lbl c-sym))
+                   (cons '(adr-lbl 9 "rt_lib_init_state"))
+                   (cons '(ldar-x 9 9))
+                   (cons '(cmp-i 9 1))
+                   (cons (list 'bcond "ne" slow))
+                   (cons '(adr-lbl 9 "rt_lib_err_active"))
+                   (cons '(ldar-x 9 9))
+                   (cons (list 'cbnz 9 slow))
+                   (cons '(adr-lbl 9 "rt_lib_init_errbuf"))
+                   (cons '(ldar-b 9 9))
+                   (cons (list 'cbnz 9 slow))))
+         (entry (xa-be-a64-leaf-tag-args params 0 (xa-be-a64-leaf-check-args params 0 slow guards))))
+    (xa-rev-prepend entry (xa-append-fast clone (cons (list 'lbl slow) (cdr general))))))
+
+;; Pair each AIR function with its emitted AArch64 body, keyed by the backend
+;; entry label so the C declaration cannot pick a different implementation.
+(def xa-be-a64-leaf-index (funcs irs idx)
+  (if (or (null funcs) (null irs))
+    idx
+    (let* ((ir (car irs)) (first (car ir)) (l (nth 1 first)))
+      (xa-be-a64-leaf-index (cdr funcs) (cdr irs)
+        (if (and (eq (car first) 'lbl) (stringp l))
+          (put idx l (if (has idx l) nil (cons (car funcs) ir)))
+          idx)))))
+
+;; Keep the ordinary trampoline unless both independent proofs pass. Only
+;; --lib object callers supply an index; static callbacks never use this path.
+(def xa-be-a64-leaf-tramp (d flbl idx general)
+  (let* ((hit (if (null idx) nil (get idx flbl)))
+         (c-sym (xa-ffi-exp-c-sym d)) (ps (xa-ffi-exp-params d)) (rt (xa-ffi-exp-ret d))
+         (clone (if (and (pairp hit) (equal (car general) (list 'lbl c-sym))
+                         (equal (string-downcase (str (xa-air-fn-name (car hit))))
+                           (string-downcase (str (xa-ffi-exp-alien-fn d))))
+                         (xa-be-a64-leaf-air-ok-p (car hit) ps rt))
+                  (xa-be-a64-leaf-clone (cdr hit) flbl c-sym (xa-be-a64-leaf-fix-regs ps 0 nil) (xa-list-len ps) rt)
+                  nil)))
+    (if (null clone) general (xa-be-a64-leaf-entry c-sym ps clone general))))
+
+;; Common entry shape for MIR mutation cases, with a genuinely dead failure block.
+(def xa-be-a64-leaf-st-ir (mid)
+  (xa-append-fast '((lbl "f") (ldr-x 16 28 504) (cmp-sp 31 16) (bcond "ls" "rt_sb_stack_err")
+                    (tst-bm 0 0 2) (bcond "ne" 91))
+    (xa-append-fast mid '((lbl 91) (stp-pre 29 30 31 -2) (bl "rt_err_i64_val") (brk 0)))))
+
+;; Assert a table of expected clone decisions without ever assembling illicit IR.
+(def xa-be-a64-leaf-st-mir (cases n)
+  (if (null cases)
+    n
+    (let* ((row (car cases))
+           (body (nth 2 row))
+           (ir (if (eq (car (car body)) 'lbl) body (xa-be-a64-leaf-st-ir body)))
+           (out (xa-be-a64-leaf-clone ir "f" "test" '(0) 2 "i64"))
+           (ok (not (null out))))
+      (if (equal ok (nth 1 row))
+        (xa-be-a64-leaf-st-mir (cdr cases) (fx+ n 1))
+        (error (cat "A64 leaf MIR selftest: " (str (car row)) " got " (str out)))))))
+
+;; Parse an AIR-L mutation with the native reader and apply the A64 proof.
+(def xa-be-a64-leaf-st-air (source params rt)
+  (let ((pr (xa-air-parse-str source)))
+    (if (xa-air-err-p pr)
+      (error (cat "A64 leaf AIR selftest parse failed: " (str (cdr pr))))
+      (xa-be-a64-leaf-air-ok-p (car (xa-air-mod-funcs (cdr pr))) params rt))))
+
+;; Exercise invalid ABI reads, frame and memory effects, label collisions, and
+;; stale NZCV/scratch across branches, as well as the shared AIR fixnum proof.
+(def xa-be-a64-leaf-selftest ()
+  (let* ((nm (xa-be-a64-leaf-st-mir
+               '((add t ((add-i 0 0 8) (str-x 31 28 224) (ret)))
+                 (ret t ((ret)))
+                 (safe-t-load t ((adr-ldr-x 0 "rt_val_t") (ret)))
+                 (wrong-pc-load nil ((adr-ldr-x 0 "some_data") (ret)))
+                 (other-t-load nil ((adrp-ldr-lbl 0 "rt_val_t" 64 1) (ret)))
+                 (call nil ((bl "rt_f") (ret)))
+                 (blr nil ((blr 0) (ret)))
+                 (indirect nil ((br 0)))
+                 (syscall nil ((svc 0) (ret)))
+                 (break nil ((brk 0)))
+                 (divide nil ((udiv 0 0 1) (ret)))
+                 (fp nil ((fmov-dx 0 1) (ret)))
+                 (tls nil ((mrs-tpidr 0) (ret)))
+                 (store nil ((str-x 0 1 0) (ret)))
+                 (load nil ((ldr-x 0 1 0) (ret)))
+                 (atomic nil ((ldar-x 0 1) (ret)))
+                 (mv-load nil ((ldr-x 0 28 224) (ret)))
+                 (mv-write nil ((str-x 0 28 224) (ret)))
+                 (callee-save nil ((mov-rr 19 0) (ret)))
+                 (callee-read nil ((mov-rr 0 27) (ret)))
+                 (tc nil ((mov-rr 0 28) (ret)))
+                 (x18 nil ((mov-rr 0 18) (ret)))
+                 (x18-write nil ((movz 18 0 0) (ret)))
+                 (x29 nil ((mov-rr 0 29) (ret)))
+                 (x30 nil ((mov-rr 0 30) (ret)))
+                 (sp-src nil ((add-i 0 31 0) (ret)))
+                 (sp-dst nil ((sub-i 31 0 0) (ret)))
+                 (sp-cmp nil ((cmp-i 31 0) (ret)))
+                 (zr-select t ((cmp-i 0 0) (csel 0 1 31 "ne") (ret)))
+                 (stack-scratch-read nil ((mov-rr 0 16) (ret)))
+                 (ip1-read nil ((mov-rr 0 17) (ret)))
+                 (caller-scratch-read nil ((mov-rr 0 9) (ret)))
+                 (partial-write nil ((movk 2 12 0) (mov-rr 0 2) (ret)))
+                 (scratch-defined t ((movz 9 12 0) (movk 9 4 16) (mov-rr 0 9) (ret)))
+                 (scratch-join nil ((cbz 0 10) (movz 9 12 0) (lbl 10) (mov-rr 0 9) (ret)))
+                 (flags-label nil ((mov-rr 1 0) (lbl 2) (cset 0 "eq") (ret)))
+                 (flags-shift nil ((ubfm 0 0 61 60) (cset 0 "cs") (ret)))
+                 (flags-carry nil ((add-i 1 0 8) (csel 0 0 1 "cs") (ret)))
+                 (flags-nv nil ((cset 0 "ge") (ret)))
+                 (flags-v nil ((cset 0 "vs") (ret)))
+                 (flags-jump nil ((b 2) (lbl 2) (csinc 0 0 1 "le") (ret)))
+                 (flags-cbz-taken nil ((cbz 0 2) (ret) (lbl 2) (cset 0 "hi") (ret)))
+                 (flags-tbz-fallthrough nil ((tbz 0 0 2) (cset 0 "ls") (ret) (lbl 2) (ret)))
+                 (flags-join nil ((cbnz 0 2) (cmp-i 0 0) (lbl 2) (cset 0 "ne") (ret)))
+                 (flags-loop nil ((nop) (lbl 2) (cset 0 "mi") (cmp-i 0 0) (b 2)))
+                 (flags-branch nil ((bcond "ne" 2) (ret) (lbl 2) (ret)))
+                 (flags-ccmp nil ((ccmp-i 0 0 4 "eq") (ret)))
+                 (flags-new t ((cmp-i 0 0) (b 2) (lbl 2) (ccmp-i 1 0 4 "eq") (cset 0 "vs") (ret)))
+                 (tst-defines-cv t ((tst-bm 0 0 1) (cset 0 "hs") (ret)))
+                 (reach-trap nil ((cbz 0 91) (ret)))
+                 (branch-ext nil ((b "elsewhere")))
+                 (branch-entry nil ((b "f")))
+                 (branch-entry-alias nil ((b f)))
+                 (branch-missing nil ((tbz 0 0 77) (ret)))
+                 (branch-local t ((tbnz-far 0 63 2) (ret) (lbl 2) (neg-r 0 0) (ret)))
+                 (loop t ((nop) (lbl "loop") (sub-i 0 0 1) (cbnz 0 "loop") (ret)))
+                 (dup-label nil ((ret) (lbl 91) (ret)))
+                 (dup-spelling nil ((ret) (lbl "91") (ret)))
+                 (dup-entry nil ((ret) (lbl f) (ret)))
+                 (wrong-entry nil ((lbl "g") (ret)))
+                 (no-return nil ((lbl "f") (movz 0 0 0)))
+                 (flag-after-stack nil ((lbl "f") (ldr-x 16 28 504) (cmp-sp 31 16)
+                                         (bcond "ls" "rt_sb_stack_err") (cset 0 "eq") (ret)))
+                 (stack-late nil ((lbl "f") (mov-rr 0 1) (ldr-x 16 28 504) (cmp-sp 31 16)
+                                   (bcond "ls" "rt_sb_stack_err") (ret)))
+                 (tag-copy t ((lbl "f") (mov-rr 1 0) (tst-bm 1 0 2) (bcond "ne" 91) (ret) (lbl 91) (brk 0)))
+                 (tag-killed nil ((lbl "f") (mov-rr 0 1) (tst-bm 0 0 2) (bcond "ne" 91) (ret) (lbl 91) (brk 0)))
+                 (tag-late nil ((lbl "f") (lbl 2) (tst-bm 0 0 2) (bcond "ne" 91) (ret) (lbl 91) (brk 0)))
+                 (tag-other-mask nil ((lbl "f") (tst-bm 0 0 3) (bcond "ne" 91) (ret) (lbl 91) (brk 0))))
+               0))
+         (ip '(("x" . "i64")))
+         (bp '(("x" . "bool")))
+         (ii '(("n" . "i64") ("a" . "i64")))
+         (ib '(("n" . "i64") ("a" . "bool")))
+         (id "(air-module m (func f ((x val)) -> (val) (block entry ((x val)) (ret x))))")
+         (retnil "(air-module m (func f ((x val)) -> (val) (block entry ((x val)) (= (v val) (h.const nil)) (ret v))))")
+         (loop (xa-be-x64-leaf-st-loop-src "(jump hd n2 ba)" "n a"))
+         (na (xa-be-x64-leaf-st-loop
+               (list (list "A-id" (xa-be-a64-leaf-st-air id ip "i64") t)
+                 (list "A-bool" (xa-be-a64-leaf-st-air id bp "bool") t)
+                 (list "A-bool-not-fix" (xa-be-a64-leaf-st-air id bp "i64") nil)
+                 (list "A-nil-not-fix" (xa-be-a64-leaf-st-air retnil ip "i64") nil)
+                 (list "A-nil-void" (xa-be-a64-leaf-st-air retnil ip "void") t)
+                 (list "A-loop-fix" (xa-be-a64-leaf-st-air loop ii "i64") t)
+                 (list "A-loop-unproven" (xa-be-a64-leaf-st-air loop ib "i64") nil)
+                 (list "A-unboxed" (xa-be-a64-leaf-st-air
+                                     "(air-module m (func f ((x i64)) -> (i64) (block entry ((x i64)) (ret x))))"
+                                     ip "i64") nil)
+                 (list "A-duplicate-block" (xa-be-a64-leaf-air-ok-p (xa-be-x64-leaf-st-dup-blk-fn) ip "i64") nil)
+                 (list "A-duplicate-ssa" (xa-be-a64-leaf-air-ok-p (xa-be-x64-leaf-st-redef-fn) ip "i64") nil)
+                 (list "A-eight-parameters" (xa-be-a64-leaf-sig-ok-p (list (car ip) (car ip) (car ip) (car ip)
+                                                                     (car ip) (car ip) (car ip) (car ip)) "i64" 0) t)
+                 (list "A-stack-parameter" (xa-be-a64-leaf-sig-ok-p ip "i64" 8) nil)
+                 (list "A-range-checked-return" (xa-be-a64-leaf-sig-ok-p ip "u32" 0) nil)
+                 (list "A-fp-parameter" (xa-be-a64-leaf-sig-ok-p '(("x" . "f64")) "void" 0) nil))
+               0)))
+    (cat "OK " (str (fx+ nm na)))))
 
 ;; Emit an AArch64 C-ABI export trampoline with explicit lib-p mode and resolved AIR function label.
 (def xa-be-a64-emit-export-c-tramp-lbl-opts (export-decl lib-pfx tgt-desc alien-fn-lbl lib-p)
@@ -215851,14 +216295,19 @@ IE U2 ^ !IE0 xA8w
                (ncmod (xa-be-a64-cmod-reset-code (nth 1 pl))))
           (xa-obj-a64-compile-fns (cdr funcs) fn-lbl-map data-map ncmod ra-tgt (cons ir acc)))))))
 
-;; Emit AArch64 export-c trampolines with explicit lib-p mode and resolved AIR function labels.
-(def xa-obj-a64-emit-tramps-opts (exps lib-pfx tgt-desc fn-lbl-map lib-p acc)
+;; Emit AArch64 export-c trampolines, optionally replacing the entry with a verified leaf.
+(def xa-obj-a64-emit-tramps-indexed (exps lib-pfx tgt-desc fn-lbl-map lib-p idx acc)
   (if (null exps)
     (xa-obj-flatten-irs-rev (reverse acc) nil)
     (let* ((d (car exps))
            (flbl (xa-obj-resolve-fn-lbl (xa-ffi-exp-alien-fn d) fn-lbl-map))
            (tir (xa-be-a64-emit-export-c-tramp-lbl-opts d lib-pfx tgt-desc flbl lib-p)))
-      (xa-obj-a64-emit-tramps-opts (cdr exps) lib-pfx tgt-desc fn-lbl-map lib-p (cons tir acc)))))
+      (xa-obj-a64-emit-tramps-indexed (cdr exps) lib-pfx tgt-desc fn-lbl-map lib-p idx
+        (cons (xa-be-a64-leaf-tramp d flbl idx tir) acc)))))
+
+;; Preserve the general entry at call sites without matched AIR and MIR bodies.
+(def xa-obj-a64-emit-tramps-opts (exps lib-pfx tgt-desc fn-lbl-map lib-p acc)
+  (xa-obj-a64-emit-tramps-indexed exps lib-pfx tgt-desc fn-lbl-map lib-p nil acc))
 
 ;; Emit AArch64 export-c trampolines for all exports using resolved AIR function labels from fn-lbl-map.
 (def xa-obj-a64-emit-tramps (exps lib-pfx tgt-desc fn-lbl-map acc)
@@ -216128,7 +216577,8 @@ IE U2 ^ !IE0 xA8w
          ;; Apple and Android drop the raw clone trampoline (Android: its msr TPIDR_EL0 would clobber Bionic's TLS).
          (tramp-ir (xa-append-fast (xa-obj-a64-rt-tramps (or apple-p (xa-tgt-android-p tgt-desc)) (or lib-p has-ffi))
                      (cdr pswap)))
-         (exp-ir (xa-obj-a64-emit-tramps-opts exps lib-pfx tgt-desc fn-lbl-map lib-p nil))
+         (exp-idx (if (and lib-p (pairp exps)) (xa-be-a64-leaf-index (xa-air-mod-funcs lmod) u-irs (map)) nil))
+         (exp-ir (xa-obj-a64-emit-tramps-indexed exps lib-pfx tgt-desc fn-lbl-map lib-p exp-idx nil))
          (cb-ir (xa-be-a64-emit-callback-tramps cbs lib-p tgt-desc fn-lbl-map))
          (sa-p (xa-obj-sa-anchor-p lib-p exps cbs))
          (main-ir0 (cond
