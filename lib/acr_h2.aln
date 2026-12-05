@@ -1243,10 +1243,11 @@
 
   ;; Actor loop backing a closure-based pluggable H2Transport; only the owns-close actor invokes cfn
   ;; so the underlying descriptor is closed exactly once.
-  (def- h2-closure-tr-loop ((rfn (fn (i64 i64) (? str) (!io !actors !dyn)))
-                            (wfn (fn (str i64) (? i64) (!io !actors !dyn)))
-                            (cfn (fn () bool (!io !actors !dyn)))
-                            (owns-close bool)) -> sym (!io !actors !dyn)
+  ;; The !e parameter publishes the closures' capabilities, so each call is statically effect-checked.
+  (def- (h2-closure-tr-loop !e) ((rfn (fn (i64 i64) (? str) (!io !actors !e)))
+                                 (wfn (fn (str i64) (? i64) (!io !actors !e)))
+                                 (cfn (fn () bool (!io !actors !e)))
+                                 (owns-close bool)) -> sym (!io !actors !e)
     (let ((tself (self)))
       (recv-match
         ((H2TrRead reply-to max-bytes timeout-ms)
@@ -1260,9 +1261,9 @@
          'closed))))
 
   ;; Construct a full-duplex pluggable H2Transport from read, write, and close closures (e.g. TLS 1.3 ALPN h2).
-  (def acr-h2-make-transport ((rfn (fn (i64 i64) (? str) (!io !actors !dyn)))
-                              (wfn (fn (str i64) (? i64) (!io !actors !dyn)))
-                              (cfn (fn () bool (!io !actors !dyn)))) -> H2Transport (!io !actors !dyn)
+  (def (acr-h2-make-transport !e) ((rfn (fn (i64 i64) (? str) (!io !actors !e)))
+                                   (wfn (fn (str i64) (? i64) (!io !actors !e)))
+                                   (cfn (fn () bool (!io !actors !e)))) -> H2Transport (!io !actors !e)
     (let ((r-actor (spawn (lambda () (h2-closure-tr-loop rfn wfn cfn nil)) nil))
           (w-actor (spawn (lambda () (h2-closure-tr-loop rfn wfn cfn t)) nil)))
       (H2ActorTransport r-actor w-actor)))

@@ -9764,7 +9764,7 @@ export function xaEncMovR15i64Raw(off: unknown, imm: unknown, acc: unknown): unk
   return cons(xaPkU32(i32), __th_2);
 }
 
-/** Return exact encoded byte length of an IR instruction, honoring tc-r15 sizing for ops 70/71/150. */
+/** Return exact encoded byte length of an IR instruction, honoring tc-r15 sizing for ops 70/71/150 and Win64 probe op 180. */
 export function xaInstSizeOpts(ins: unknown, pos: unknown, tcR15P: unknown): unknown {
   if (al_truthy(tcR15P)) {
     const op = head(ins);
@@ -9772,7 +9772,7 @@ export function xaInstSizeOpts(ins: unknown, pos: unknown, tcR15P: unknown): unk
       return 7n;
     } else if ((op === 150n)) {
       return 11n;
-    } else if ((op === 179n)) {
+    } else if ((op === 180n)) {
       return 8n;
     } else {
       return xaInstSize(ins, pos);
@@ -9795,7 +9795,7 @@ export function xaEncInstRawOpts(ins: unknown, vaddr: unknown, lbls: unknown, ac
     return xaEncR15opRaw(137n, nth(2n, ins), nth(1n, ins), acc);
   } else if ((al_truthy(tcR15P) && (op === 150n))) {
     return xaEncMovR15i64Raw(nth(1n, ins), nth(2n, ins), acc);
-  } else if ((al_truthy(win64P) && (op === 179n))) {
+  } else if ((al_truthy(win64P) && (op === 180n))) {
     return cons(xaPkU32(xaChkI32(nth(1n, ins), "win64-probe")), cons(xaPk4(72n, 133n, 164n, 36n), acc));
   } else {
     return xaEncInstRaw(ins, vaddr, lbls, acc);
@@ -10226,7 +10226,7 @@ export function xaObjX64CollectUnwind(insts: unknown, pos: unknown, tcR15P: unkn
           return xaObjX64CollectUnwind(tail(insts), npos, tcR15P, fn, start, sym("nofp"), rel, cons(xaObjX64UnwPushOp(nth(1n, ins), rel), ops), nk, acc);
         } else if ((op === 20n)) {
           return xaObjX64CollectUnwind(tail(insts), npos, tcR15P, fn, start, sym("nofp"), rel, cons([sym("alloc"), rel, 8n], ops), nk, acc);
-        } else if ((op === 179n)) {
+        } else if ((op === 180n)) {
           return xaObjX64CollectUnwind(tail(insts), npos, tcR15P, fn, start, sym("nofp"), pro, ops, nk, acc);
         } else if (((op === 1n) && (nth(1n, ins) === 5n) && (nth(2n, ins) === 4n))) {
           return xaObjX64CollectUnwind(tail(insts), npos, tcR15P, fn, start, sym("done"), rel, cons([sym("set-fpreg"), rel, 5n, 0n], ops), 0n, acc);
@@ -10253,16 +10253,16 @@ export function xaObjX64CollectUnwind(insts: unknown, pos: unknown, tcR15P: unkn
   }
 }
 
-/** Emit Win64 page probes (op 179 = test [rsp+d], rsp) for every 4 KiB page from rsp-4096 down to rsp-n. */
+/** Emit Win64 page probes (op 180 = test [rsp+d], rsp) for every 4 KiB page from rsp-4096 down to rsp-n. */
 export function xaObjX64Win64Probes(k: unknown, n: unknown, acc: unknown): unknown {
   if ((k > n)) {
     if (((n & 4095n) === 0n)) {
       return acc;
     } else {
-      return cons([179n, al_wrap((0n - n))], acc);
+      return cons([180n, al_wrap((0n - n))], acc);
     }
   } else {
-    return xaObjX64Win64Probes(al_wrap((k + 4096n)), n, cons([179n, al_wrap((0n - k))], acc));
+    return xaObjX64Win64Probes(al_wrap((k + 4096n)), n, cons([180n, al_wrap((0n - k))], acc));
   }
 }
 
