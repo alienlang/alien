@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 903 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 917 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -11614,8 +11614,19 @@ export function xaAirLCwVecLitKind(args: unknown, argc: unknown): unknown {
  * every value it returns), else the kind inferred for an unguarded body (`ret-kinds`), else unknown.
  */
 export function xaAirLCwRetKind(nm: unknown, ctx: unknown): unknown {
-  const sig = xaSbGetVal(nm, al_vec_ref(ctx, 1n));
-  const rg = ((pairp(sig) && (xaListLen(sig) >= 4n)) ? nth(3n, sig) : null);
+  return xaAirLCwRetKindRk(xaSbGetVal(nm, al_vec_ref(ctx, 1n)), xaSbGetVal(nm, al_vec_ref(ctx, 4n)));
+}
+
+/**
+ * xa-air-l-cw-ret-kind for a callee whose signature `sig` and `ret-kinds` entry `rk` (nil when absent) the call site
+ * already read. Signatures are lists and inferred kinds are never nil, so each read decides membership too.
+ */
+export function xaAirLCwRetKindRk(sig: unknown, rk: unknown): unknown {
+  const rg = (
+    (pairp(sig) && pairp(tail(sig)) && pairp(tail(tail(sig))) && pairp(tail(tail(tail(sig)))))
+      ? head(tail(tail(tail(sig))))
+      : null
+  );
   if (pairp(rg)) {
     if ((!((tail(rg) === null) && al_equal(nth(1n, sig), 1n)))) {
       return sym("none");
@@ -11624,16 +11635,17 @@ export function xaAirLCwRetKind(nm: unknown, ctx: unknown): unknown {
     } else {
       return xaAirLCwDescKind(head(rg));
     }
-  } else if (al_truthy(xaSbHasP(nm, al_vec_ref(ctx, 4n)))) {
-    return xaSbGetVal(nm, al_vec_ref(ctx, 4n));
-  } else {
+  } else if ((rk === null)) {
     return sym("none");
+  } else {
+    return rk;
   }
 }
 
 /**
- * Replace slot `i` of the closed-world context `#(cands fn-sigs proofs escaped ret-kinds callers cur-fn log)`, where
- * `log` is nil or, while a fixpoint walk records its escape and call events, `('log . events-newest-first)`.
+ * Replace slot `i` of the closed-world context `#(cands fn-sigs proofs escaped ret-kinds callers cur-fn log bi-kinds)`,
+ * where `log` is nil or, while a fixpoint walk records its escape and call events, `('log . events-newest-first)`, and
+ * `bi-kinds` memoizes the builtin result kinds that depend on the builtin's name alone (xa-air-l-cw-bi-memo).
  */
 export function xaAirLCwCtxSet(ctx: unknown, i: unknown, v: unknown): unknown {
   return [
@@ -11644,7 +11656,8 @@ export function xaAirLCwCtxSet(ctx: unknown, i: unknown, v: unknown): unknown {
     ((i === 4n) ? v : al_vec_ref(ctx, 4n)),
     ((i === 5n) ? v : al_vec_ref(ctx, 5n)),
     ((i === 6n) ? v : al_vec_ref(ctx, 6n)),
-    ((i === 7n) ? v : al_vec_ref(ctx, 7n))
+    ((i === 7n) ? v : al_vec_ref(ctx, 7n)),
+    ((i === 8n) ? v : al_vec_ref(ctx, 8n))
   ];
 }
 
@@ -11662,7 +11675,8 @@ export function xaAirLCwCtxSetLogged(ctx: unknown, i: unknown, v: unknown, ev: u
     al_vec_ref(ctx, 4n),
     al_vec_ref(ctx, 5n),
     al_vec_ref(ctx, 6n),
-    ((lg === null) ? null : cons(sym("log"), cons(ev, tail(lg))))
+    ((lg === null) ? null : cons(sym("log"), cons(ev, tail(lg)))),
+    al_vec_ref(ctx, 8n)
   ];
 }
 
@@ -11680,8 +11694,13 @@ export function xaAirLCwEscape(nm: unknown, ctx: unknown): unknown {
  * inferred kind re-queues it.
  */
 export function xaAirLCwNoteCall(nm: unknown, ctx: unknown): unknown {
+  return xaAirLCwNoteCallRk(nm, xaSbHasP(nm, al_vec_ref(ctx, 4n)), ctx);
+}
+
+/** xa-air-l-cw-note-call given whether `nm` has an inferred kind (`in-rk`). */
+export function xaAirLCwNoteCallRk(nm: unknown, inRk: unknown, ctx: unknown): unknown {
   const cur = al_vec_ref(ctx, 6n);
-  if (((!stringp(cur)) || (!(al_truthy(xaSbHasP(nm, al_vec_ref(ctx, 4n))))))) {
+  if (((!stringp(cur)) || (!al_truthy(inRk)))) {
     return ctx;
   } else {
     const cs = xaSbGetVal(nm, al_vec_ref(ctx, 5n));
@@ -11769,14 +11788,18 @@ export function xaAirLCwForget(names: unknown, vm: unknown): unknown {
   }
 }
 
-/** Kind of a symbol reference resolved like `xa-air-l-eval`; a candidate used as a value escapes. Returns `(k . ctx)`. */
+/**
+ * Kind of a symbol reference resolved like `xa-air-l-eval`; a candidate used as a value escapes. Returns `(k . ctx)`.
+ * Scope kinds are never nil, so one lookup both finds a bound name and reads its kind.
+ */
 export function xaAirLCwSymKind(e: unknown, env: unknown, ctx: unknown): unknown {
   const nm = symbolToString(e);
-  const vm = head(env);
-  if (al_truthy(xaBiAliasP(nm))) {
+  const alias = xaBiAliasP(nm);
+  const vk = (al_truthy(alias) ? null : xaSbGetVal(nm, head(env)));
+  if (al_truthy(alias)) {
     return cons("closure", ctx);
-  } else if (al_truthy(xaSbHasP(nm, vm))) {
-    return cons(xaSbGetVal(nm, vm), ctx);
+  } else if ((!(vk === null))) {
+    return cons(vk, ctx);
   } else if (al_eq(e, true)) {
     return cons("symbol", ctx);
   } else if (al_truthy(xaSbHasP(nm, al_vec_ref(ctx, 0n)))) {
@@ -11792,17 +11815,15 @@ export function xaAirLCwSymKind(e: unknown, env: unknown, ctx: unknown): unknown
   }
 }
 
-/** Prepend frames evaluating `exprs` left to right, leaving one kind per expression on the kind stack. */
+/**
+ * Prepend a lazy `(evs exprs . env)` frame evaluating `exprs` left to right (xa-air-l-cw-run evaluates the first and
+ * re-queues the rest), leaving one kind per expression on the kind stack.
+ */
 export function xaAirLCwPushArgs(exprs: unknown, env: unknown, ks: unknown): unknown {
-  return xaAirLCwPushArgsRev(reverse(exprs), env, ks);
-}
-
-/** Prepend `ev` frames for reversed expressions `rexprs`, so the first expression ends up on top. */
-export function xaAirLCwPushArgsRev(rexprs: unknown, env: unknown, ks: unknown): unknown {
-  if ((rexprs === null)) {
-    return ks;
+  if (pairp(exprs)) {
+    return cons(cons(sym("evs"), cons(exprs, env)), ks);
   } else {
-    return xaAirLCwPushArgsRev(tail(rexprs), env, cons([sym("ev"), head(rexprs), env], ks));
+    return ks;
   }
 }
 
@@ -12190,14 +12211,15 @@ export function xaAirLCwEvCall(hn: unknown, args: unknown, argc: unknown, env: u
     return xaAirLCwRun(xaAirLCwPushArgs(args, env, cons([sym("bi"), xaBiName(hn), argc], ks)), vs, ctx);
   } else if (al_truthy(xaSbHasP(hn, head(env)))) {
     return xaAirLCwRun(xaAirLCwPushArgs(args, env, cons([sym("popn"), argc, sym("none")], ks)), vs, ctx);
-  } else if (al_truthy(xaSbHasP(hn, al_vec_ref(ctx, 1n)))) {
-    if ((argc === nth(0n, xaSbGetVal(hn, al_vec_ref(ctx, 1n))))) {
-      return xaAirLCwRun(xaAirLCwPushArgs(args, env, cons([sym("call"), hn, argc], ks)), vs, ctx);
+  } else {
+    const sig = xaSbGetVal(hn, al_vec_ref(ctx, 1n));
+    if ((sig === null)) {
+      return xaAirLCwRun(xaAirLCwPushArgs(args, env, cons([sym("bi"), hn, argc], ks)), vs, ctx);
+    } else if ((argc === nth(0n, sig))) {
+      return xaAirLCwRun(xaAirLCwPushArgs(args, env, cons([sym("call"), hn, argc, sig], ks)), vs, ctx);
     } else {
       return xaAirLCwRun(xaAirLCwPushArgs(args, env, cons([sym("popn"), argc, sym("none")], ks)), vs, xaAirLCwEscape(hn, ctx));
     }
-  } else {
-    return xaAirLCwRun(xaAirLCwPushArgs(args, env, cons([sym("bi"), hn, argc], ks)), vs, ctx);
   }
 }
 
@@ -12212,17 +12234,32 @@ export function xaAirLCwSpecialC0P(c0: unknown): unknown {
   );
 }
 
+/** Element count of a proper list, or -1 for an improper one (xa-air-proper-list-p and xa-list-len in one pass). */
+export function xaAirLCwPlen(xs: unknown, n: bigint): bigint {
+  if ((xs === null)) {
+    return n;
+  } else if (pairp(xs)) {
+    return xaAirLCwPlen(tail(xs), al_wrap((n + 1n)));
+  } else {
+    return -1n;
+  }
+}
+
 /**
  * Dispatch a list form, mirroring the special forms of `xa-air-l-eval-call` (anything malformed yields `'none`, since
- * lowering rejects it anyway).
+ * lowering rejects it anyway). `e` is a pair, so it is a proper list exactly when its argument list is.
  */
 export function xaAirLCwEvList(e: unknown, env: unknown, ks: unknown, vs: unknown, ctx: unknown): unknown {
-  if ((!al_truthy(xaAirProperListP(e)))) {
+  return xaAirLCwEvForm(e, xaAirLCwPlen(tail(e), 0n), env, ks, vs, ctx);
+}
+
+/** xa-air-l-cw-ev-list for a form with argument count `argc` (-1 for an improper list). */
+export function xaAirLCwEvForm(e: unknown, argc: unknown, env: unknown, ks: unknown, vs: unknown, ctx: unknown): unknown {
+  if ((argc < 0n)) {
     return xaAirLCwRun(ks, cons(sym("none"), vs), ctx);
   } else {
     const hd = head(e);
     const args = tail(e);
-    const argc = xaListLen(args);
     const hn = (symbolp(hd) ? symbolToString(hd) : "");
     const c0 = ((al_len(hn) > 0n) ? al_at(hn, 0n) : 0n);
     if ((!symbolp(hd))) {
@@ -12387,8 +12424,14 @@ export function xaAirLCwEv(e: unknown, env: unknown, ks: unknown, vs: unknown, c
   if ((e === null)) {
     return xaAirLCwRun(ks, cons("nil", vs), ctx);
   } else if (symbolp(e)) {
-    const r = xaAirLCwSymKind(e, env, ctx);
-    return xaAirLCwRun(ks, cons(head(r), vs), tail(r));
+    const nm = symbolToString(e);
+    const vk = (al_truthy(xaBiAliasP(nm)) ? null : xaSbGetVal(nm, head(env)));
+    if ((!(vk === null))) {
+      return xaAirLCwRun(ks, cons(vk, vs), ctx);
+    } else {
+      const r = xaAirLCwSymKind(e, env, ctx);
+      return xaAirLCwRun(ks, cons(head(r), vs), tail(r));
+    }
   } else if (pairp(e)) {
     return xaAirLCwEvList(e, env, ks, vs, ctx);
   } else {
@@ -12448,8 +12491,36 @@ export function xaAirLCwK1All(ks: unknown, acc: unknown): unknown {
 }
 
 /**
+ * True for the builtins whose xa-air-l-cw-bi-kind result reads their argument kinds (`vec-set`, `put`, `at`) or count
+ * (`list`, `vec`); every other builtin's result kind depends on its name alone.
+ */
+export function xaAirLCwBiDepP(bn: unknown): unknown {
+  return (
+    al_equal(bn, "put") ||
+    (
+      al_equal(bn, "at") ||
+      (al_equal(bn, "list") || (al_equal(bn, "vec") || al_equal(bn, "vec-set")))
+    )
+  );
+}
+
+/**
+ * Result kind of a builtin outside xa-air-l-cw-bi-dep-p through the context's per-module memo (result kinds are never
+ * nil, so a nil read is a miss). Returns `(kind . ctx)`.
+ */
+export function xaAirLCwBiMemo(bn: unknown, ctx: unknown): unknown {
+  const hit = xaSbGetVal(bn, al_vec_ref(ctx, 8n));
+  if ((!(hit === null))) {
+    return cons(hit, ctx);
+  } else {
+    const k = xaAirLCwBiKind(bn, 0n, null);
+    return cons(k, xaAirLCwCtxSet(ctx, 8n, xaSbPut(bn, k, al_vec_ref(ctx, 8n))));
+  }
+}
+
+/**
  * Frame interpreter of the closed-world walk over the continuation stack `ks` and kind stack `vs`, returning the final
- * `(vs . ctx)`; `ctx` is `(cands fn-sigs proofs escaped ret-kinds callers cur-fn)`.
+ * `(vs . ctx)`; `ctx` is the closed-world context of xa-air-l-cw-ctx-set.
  */
 export function xaAirLCwRun(ks: unknown, vs: unknown, ctx: unknown): unknown {
   if ((ks === null)) {
@@ -12459,33 +12530,56 @@ export function xaAirLCwRun(ks: unknown, vs: unknown, ctx: unknown): unknown {
     const rem = tail(ks);
     const tag = head(fr);
     if (al_eq(tag, sym("ev"))) {
-      return xaAirLCwEv(nth(1n, fr), nth(2n, fr), rem, vs, ctx);
+      const d = tail(fr);
+      return xaAirLCwEv(head(d), head(tail(d)), rem, vs, ctx);
+    } else if (al_eq(tag, sym("evs"))) {
+      const d = tail(fr);
+      const xs = head(d);
+      const env = tail(d);
+      return xaAirLCwEv(head(xs), env, (pairp(tail(xs)) ? cons(cons(sym("evs"), cons(tail(xs), env)), rem) : rem), vs, ctx);
     } else if (al_eq(tag, sym("pop"))) {
       return xaAirLCwRun(rem, tail(vs), ctx);
     } else if (al_eq(tag, sym("push"))) {
-      return xaAirLCwRun(rem, cons(nth(1n, fr), vs), ctx);
+      return xaAirLCwRun(rem, cons(head(tail(fr)), vs), ctx);
     } else if (al_eq(tag, sym("one"))) {
       return xaAirLCwRun(rem, cons(xaAirLCwK1(head(vs)), tail(vs)), ctx);
     } else if (al_eq(tag, sym("one-nonnil"))) {
       return xaAirLCwRun(rem, cons(xaAirLCwNonnil(head(vs)), tail(vs)), ctx);
     } else if (al_eq(tag, sym("popn"))) {
-      return xaAirLCwRun(rem, cons(nth(2n, fr), xaAirLCwDrop(vs, nth(1n, fr))), ctx);
+      const d = tail(fr);
+      return xaAirLCwRun(rem, cons(head(tail(d)), xaAirLCwDrop(vs, head(d))), ctx);
     } else if (al_eq(tag, sym("join"))) {
-      const pr = xaAirLCwPopJoin(vs, nth(1n, fr), sym("bot"));
+      const pr = xaAirLCwPopJoin(vs, head(tail(fr)), sym("bot"));
       return xaAirLCwRun(rem, cons(head(pr), tail(pr)), ctx);
     } else if (al_eq(tag, sym("bi"))) {
-      const pr = xaAirLCwTake(vs, nth(2n, fr), null);
-      return xaAirLCwRun(rem, cons(xaAirLCwBiKind(nth(1n, fr), nth(2n, fr), xaAirLCwK1All(head(pr), null)), tail(pr)), ctx);
+      const d = tail(fr);
+      const bn = head(d);
+      const n = head(tail(d));
+      if (al_truthy(xaAirLCwBiDepP(bn))) {
+        const pr = xaAirLCwTake(vs, n, null);
+        return xaAirLCwRun(rem, cons(xaAirLCwBiKind(bn, n, xaAirLCwK1All(head(pr), null)), tail(pr)), ctx);
+      } else {
+        const mk = xaAirLCwBiMemo(bn, ctx);
+        return xaAirLCwRun(rem, cons(head(mk), xaAirLCwDrop(vs, n)), tail(mk));
+      }
     } else if (al_eq(tag, sym("bit"))) {
-      const pr = xaAirLCwTake(vs, al_wrap((nth(2n, fr) - 1n)), null);
-      const prev = (pairp(tail(pr)) ? head(tail(pr)) : sym("none"));
-      return xaAirLCwRun(rem, cons(
-        xaAirLCwBiKind(nth(1n, fr), nth(2n, fr), xaAirLCwK1All(xaAppendFast(head(pr), [prev]), null)),
-        xaAirLCwDrop(tail(pr), 1n)
-      ), ctx);
+      if (al_truthy(xaAirLCwBiDepP(nth(1n, fr)))) {
+        const pr = xaAirLCwTake(vs, al_wrap((nth(2n, fr) - 1n)), null);
+        const prev = (pairp(tail(pr)) ? head(tail(pr)) : sym("none"));
+        return xaAirLCwRun(rem, cons(
+          xaAirLCwBiKind(nth(1n, fr), nth(2n, fr), xaAirLCwK1All(xaAppendFast(head(pr), [prev]), null)),
+          xaAirLCwDrop(tail(pr), 1n)
+        ), ctx);
+      } else {
+        const mk = xaAirLCwBiMemo(nth(1n, fr), ctx);
+        return xaAirLCwRun(rem, cons(head(mk), xaAirLCwDrop(vs, nth(2n, fr))), tail(mk));
+      }
     } else if (al_eq(tag, sym("call"))) {
-      const pr = xaAirLCwTake(vs, nth(2n, fr), null);
-      return xaAirLCwRun(rem, cons(xaAirLCwRetKind(nth(1n, fr), ctx), tail(pr)), xaAirLCwNoteCall(nth(1n, fr), xaAirLCwRecord(nth(1n, fr), head(pr), ctx)));
+      const d = tail(fr);
+      const nm = head(d);
+      const pr = xaAirLCwTake(vs, head(tail(d)), null);
+      const rk = xaSbGetVal(nm, al_vec_ref(ctx, 4n));
+      return xaAirLCwRun(rem, cons(xaAirLCwRetKindRk(head(tail(tail(d))), rk), tail(pr)), xaAirLCwNoteCallRk(nm, al_bool((!(rk === null))), xaAirLCwRecord(nm, head(pr), ctx)));
     } else if (al_eq(tag, sym("callt"))) {
       const pr = xaAirLCwTake(vs, al_wrap((nth(2n, fr) - 1n)), null);
       const prev = (pairp(tail(pr)) ? head(tail(pr)) : sym("none"));
@@ -12614,6 +12708,162 @@ export function xaAirLCwBotKinds(names: unknown, acc: unknown): unknown {
   }
 }
 
+/**
+ * Push the forms of a body sequence onto the tail-self worklist as `(form . tail-p)` items: the last proper element
+ * with flag `tl`, every other element (an improper tail atom included) non-tail.
+ */
+export function xaAirLCwTselfSeq(forms: unknown, tl: unknown, stk: unknown): unknown {
+  if ((forms === null)) {
+    return stk;
+  } else if ((!pairp(forms))) {
+    return cons(cons(forms, null), stk);
+  } else if ((tail(forms) === null)) {
+    return cons(cons(head(forms), tl), stk);
+  } else {
+    return xaAirLCwTselfSeq(tail(forms), tl, cons(cons(head(forms), null), stk));
+  }
+}
+
+/** Push every element of a (possibly improper) list onto the tail-self worklist as non-tail. */
+export function xaAirLCwTselfAll(xs: unknown, stk: unknown): unknown {
+  if ((xs === null)) {
+    return stk;
+  } else if ((!pairp(xs))) {
+    return cons(cons(xs, null), stk);
+  } else {
+    return xaAirLCwTselfAll(tail(xs), cons(cons(head(xs), null), stk));
+  }
+}
+
+/** Push the clauses of a `cond` (test non-tail, body tail `tl`; a test-only or malformed clause wholly non-tail). */
+export function xaAirLCwTselfCond(cls: unknown, tl: unknown, stk: unknown): unknown {
+  if ((!pairp(cls))) {
+    return xaAirLCwTselfAll(cls, stk);
+  } else {
+    const cl = head(cls);
+    return xaAirLCwTselfCond(tail(cls), tl, (
+      (pairp(cl) && al_truthy(xaAirProperListP(cl)) && pairp(tail(cl)))
+        ? cons(cons(head(cl), null), xaAirLCwTselfSeq(tail(cl), tl, stk))
+        : cons(cons(cl, null), stk)
+    ));
+  }
+}
+
+/** Push the clauses of a `case` (literal keys skipped, body tail `tl`; a malformed clause wholly non-tail). */
+export function xaAirLCwTselfCase(cls: unknown, tl: unknown, stk: unknown): unknown {
+  if ((!pairp(cls))) {
+    return xaAirLCwTselfAll(cls, stk);
+  } else {
+    const cl = head(cls);
+    return xaAirLCwTselfCase(tail(cls), tl, (
+      (pairp(cl) && al_truthy(xaAirProperListP(cl)))
+        ? xaAirLCwTselfSeq(tail(cl), tl, stk)
+        : cons(cons(cl, null), stk)
+    ));
+  }
+}
+
+/**
+ * Worklist of xa-air-l-cw-tail-self-p over `(form . tail-p)` items; nil at the first use of `self` that is not the head
+ * of a tail-position call.
+ */
+export function xaAirLCwTselfLoop(stk: unknown, self: unknown): unknown {
+  if ((stk === null)) {
+    return true;
+  } else {
+    const it = head(stk);
+    const e = head(it);
+    const tl = tail(it);
+    const rem = tail(stk);
+    if (al_eq(e, self)) {
+      return null;
+    } else if ((!pairp(e))) {
+      return xaAirLCwTselfLoop(rem, self);
+    } else if ((!al_truthy(xaAirProperListP(e)))) {
+      return xaAirLCwTselfLoop(xaAirLCwTselfAll(e, rem), self);
+    } else {
+      const hd = head(e);
+      const args = tail(e);
+      const argc = xaListLen(tail(e));
+      if (al_eq(hd, self)) {
+        if (al_truthy(tl)) {
+          return xaAirLCwTselfLoop(xaAirLCwTselfAll(args, rem), self);
+        } else {
+          return null;
+        }
+      } else if (al_eq(hd, sym("quote"))) {
+        return xaAirLCwTselfLoop(rem, self);
+      } else if ((al_eq(hd, sym("if")) && ((argc === 2n) || (argc === 3n)))) {
+        return xaAirLCwTselfLoop(cons(cons(head(args), null), xaAirLCwTselfSeqAll(tail(args), tl, rem)), self);
+      } else if (al_eq(hd, sym("cond"))) {
+        return xaAirLCwTselfLoop(xaAirLCwTselfCond(args, tl, rem), self);
+      } else if ((al_eq(hd, sym("case")) && (argc >= 1n))) {
+        return xaAirLCwTselfLoop(cons(cons(head(args), null), xaAirLCwTselfCase(tail(args), tl, rem)), self);
+      } else if (((al_eq(hd, sym("let")) || al_eq(hd, sym("let*"))) && (argc >= 1n))) {
+        return xaAirLCwTselfLoop(xaAirLCwTselfBinds(head(args), xaAirLCwTselfSeq(tail(args), tl, rem)), self);
+      } else if (((al_eq(hd, sym("mv-let")) || al_eq(hd, sym("bind"))) && (argc >= 2n))) {
+        return xaAirLCwTselfLoop(xaAirLCwTselfAll(head(args), cons(cons(nth(1n, args), null), xaAirLCwTselfSeq(tail(tail(args)), tl, rem))), self);
+      } else if ((al_eq(hd, sym("progn")) ||
+        al_eq(hd, sym("with-arena")) ||
+        al_eq(hd, sym("and")) ||
+        al_eq(hd, sym("or")))) {
+        return xaAirLCwTselfLoop(xaAirLCwTselfSeq(args, tl, rem), self);
+      } else {
+        return xaAirLCwTselfLoop(xaAirLCwTselfAll(e, rem), self);
+      }
+    }
+  }
+}
+
+/**
+ * Push every element of each `let` binding (name, type and right-hand side alike) onto the tail-self worklist as
+ * non-tail, so a binding is never mistaken for a form headed by its name.
+ */
+export function xaAirLCwTselfBinds(bs: unknown, stk: unknown): unknown {
+  if ((!pairp(bs))) {
+    if ((bs === null)) {
+      return stk;
+    } else {
+      return cons(cons(bs, null), stk);
+    }
+  } else if (pairp(head(bs))) {
+    return xaAirLCwTselfBinds(tail(bs), xaAirLCwTselfAll(head(bs), stk));
+  } else {
+    return xaAirLCwTselfBinds(tail(bs), cons(cons(head(bs), null), stk));
+  }
+}
+
+/** Push every element of a list onto the tail-self worklist with flag `tl` (both `if` branches). */
+export function xaAirLCwTselfSeqAll(xs: unknown, tl: unknown, stk: unknown): unknown {
+  if (pairp(xs)) {
+    return xaAirLCwTselfSeqAll(tail(xs), tl, cons(cons(head(xs), tl), stk));
+  } else {
+    return stk;
+  }
+}
+
+/**
+ * True when every occurrence of definition `nm`'s name in its body heads a call in tail position. The walk then joins
+ * the definition's own kind into the body kind and nowhere else (no argument, binding or test sees it), so when the
+ * new kind `nk` is single-valued (every joined kind then is: an `mv` operand keeps a join `mv` unless `'none` absorbs
+ * it) the semilattice laws give `F(nk) = F(old) = nk`: a re-walk caused only by that change logs the same body kind
+ * and events and changes nothing, so xa-air-l-cw-fix skips it.
+ */
+export function xaAirLCwTailSelfP(nm: unknown, body: unknown): unknown {
+  return xaAirLCwTselfLoop(xaAirLCwTselfSeq(body, true, null), stringToSymbol(nm));
+}
+
+/** Copy of a name list without `nm`. */
+export function xaAirLCwDropName(names: unknown, nm: unknown, acc: unknown): unknown {
+  if ((names === null)) {
+    return reverse(acc);
+  } else if (al_equal(head(names), nm)) {
+    return xaAirLCwDropName(tail(names), nm, acc);
+  } else {
+    return xaAirLCwDropName(tail(names), nm, cons(head(names), acc));
+  }
+}
+
 /** Queue each caller in a caller set that is not already queued; returns `(queue . queued-set)`. */
 export function xaAirLCwEnqueue(names: unknown, q: unknown, qs: unknown): unknown {
   if ((names === null)) {
@@ -12653,7 +12903,14 @@ export function xaAirLCwFix(q: unknown, qs: unknown, dm: unknown, ctx: unknown, 
     } else {
       const ctx2 = xaAirLCwCtxSet(ctx1, 4n, xaSbPut(nm, nk, al_vec_ref(ctx1, 4n)));
       const cs = xaSbGetVal(nm, al_vec_ref(ctx2, 5n));
-      const eq1 = xaAirLCwEnqueue(((cs === null) ? null : mapKeys(cs)), tail(q), qs1);
+      const ks = ((cs === null) ? null : mapKeys(cs));
+      const eq1 = xaAirLCwEnqueue((
+        (al_truthy(xaSbHasP(nm, cs)) &&
+          (!al_truthy(xaAirLCwMvP(nk))) &&
+          al_truthy(xaAirLCwTailSelfP(nm, nth(4n, head(de)))))
+          ? xaAirLCwDropName(ks, nm, null)
+          : ks
+      ), tail(q), qs1);
       return xaAirLCwFix(head(eq1), tail(eq1), dm, ctx2, al_wrap((fuel - 1n)), nlogs);
     }
   }
@@ -13714,7 +13971,7 @@ export function xaAirLCwApply(sd: unknown, cmod: unknown, tfn: unknown): unknown
       const ir = xaAirLCwInferDefs(defs, sqs, new Map(), null);
       const names = tail(ir);
       const bottoms = xaAirLCwBotKinds(names, new Map());
-      const ctx0 = [cands, fnSigs, new Map(), new Map(), bottoms, new Map(), null, null];
+      const ctx0 = [cands, fnSigs, new Map(), new Map(), bottoms, new Map(), null, null, new Map()];
       const fx_2 = xaAirLCwFix(names, bottoms, head(ir), ctx0, al_wrap((al_wrap((8n * xaListLen(names))) + 64n)), new Map());
       const ctx1 = head(fx_2);
       const sctx = [
@@ -13725,7 +13982,8 @@ export function xaAirLCwApply(sd: unknown, cmod: unknown, tfn: unknown): unknown
         al_vec_ref(ctx1, 4n),
         new Map(),
         null,
-        null
+        null,
+        al_vec_ref(ctx1, 8n)
       ];
       const sr = (
         (tail(fx_2) === null)
