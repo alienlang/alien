@@ -746,7 +746,7 @@
 
 ;; Registered tool shard subdirectories rendered alongside tools/ (excludes tools/cli/).
 (def- rs-tool-shard-dirs ()
-  (list "tools/render" "tools/air_eval" "tools/run"))
+  (list "tools/render" "tools/air_eval" "tools/run" "tools/opt" "tools/verify"))
 
 ;; Returns the ordered output subdirectories created and pruned under each <out-dir>/<lang>.
 (def- rs-output-subdirs ()
