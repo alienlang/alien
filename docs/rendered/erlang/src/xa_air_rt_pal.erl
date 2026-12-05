@@ -2498,7 +2498,8 @@ xa_air_rt_pal_sync_net_routines() ->
                             [p, i64, ['if', ['!=', addr, 0], [call, "rt_pal_sockaddr_to_darwin", addr, addrlen, sa_i], 0]],
                             [dfl0, i64, ['and', flags, -16449]],
                             [dfl, i64, ['if', ['!=', ['and', flags, 64], 0], ['or', dfl0, 128], dfl0]],
-                            [rc, i64, ['call-ext-raw', "sendto", 0, fd, buf, n, dfl, p, addrlen]]
+                            [dlen, i64, ['if', ['!=', p, 0], [call, "rt_pal_sockaddr_len_darwin", p, addrlen], 0]],
+                            [rc, i64, ['call-ext-raw', "sendto", 0, fd, buf, n, dfl, p, dlen]]
                         ],
                         ['if', ['<', rc, 0], [tailcall, "rt_pal_neg_errno"]],
                         [ret, rc]
@@ -2905,28 +2906,69 @@ xa_air_rt_pal_compat_routines() ->
                 impl,
                 [
                     apple,
-                    ['if', ['==', cmd, 2], [tailcall, "rt_pal_fcntl_cloexec", fd]],
                     [
-                        'if',
-                        ['==', cmd, 3],
+                        'let',
+                        [[dcmd, i64, ['if', ['==', cmd, 1030], 67, ['if', ['or', ['==', cmd, 0], ['==', cmd, 1]], cmd, -1]]]],
                         [
-                            'let',
-                            [[fl, i64, [sext, i64, [trunc, i32, ['call-ext-raw', "fcntl", 2, fd, 3]]]]],
-                            ['if', ['<', fl, 0], [tailcall, "rt_pal_neg_errno"]],
-                            [ret, ['if', ['!=', ['and', fl, 4], 0], 2048, 0]]
+                            'if',
+                            ['>=', dcmd, 0],
+                            [
+                                'let',
+                                [[rc, i64, [sext, i64, [trunc, i32, ['call-ext-raw', "fcntl", 2, fd, dcmd, arg]]]]],
+                                ['if', ['<', rc, 0], [tailcall, "rt_pal_neg_errno"]],
+                                [ret, rc]
+                            ]
                         ]
                     ],
                     [
                         'if',
-                        ['==', cmd, 4],
-                        [tailcall, "rt_pal_fcntl_nonblock", fd, ['if', ['!=', ['and', arg, 2048], 0], 1, 0]]
+                        ['==', cmd, 2],
+                        [
+                            'let',
+                            [[rc, i64, [sext, i64, [trunc, i32, ['call-ext-raw', "fcntl", 2, fd, 2, ['and', arg, 1]]]]]],
+                            ['if', ['<', rc, 0], [tailcall, "rt_pal_neg_errno"]],
+                            [ret, 0]
+                        ]
                     ],
                     [
-                        'let',
-                        [[rc, i64, [sext, i64, [trunc, i32, ['call-ext-raw', "fcntl", 2, fd, cmd, arg]]]]],
-                        ['if', ['<', rc, 0], [tailcall, "rt_pal_neg_errno"]],
-                        [ret, rc]
-                    ]
+                        'if',
+                        ['or', ['==', cmd, 3], ['==', cmd, 4]],
+                        [
+                            'let',
+                            [[fl, i64, [sext, i64, [trunc, i32, ['call-ext-raw', "fcntl", 2, fd, 3]]]]],
+                            ['if', ['<', fl, 0], [tailcall, "rt_pal_neg_errno"]],
+                            [
+                                'if',
+                                ['==', cmd, 3],
+                                [
+                                    ret,
+                                    [
+                                        'or',
+                                        ['and', fl, 3],
+                                        ['or', ['if', ['!=', ['and', fl, 4], 0], 2048, 0], ['if', ['!=', ['and', fl, 8], 0], 1024, 0]]
+                                    ]
+                                ]
+                            ],
+                            [
+                                'let*',
+                                [
+                                    [
+                                        nfl,
+                                        i64,
+                                        [
+                                            'or',
+                                            ['and', fl, -13],
+                                            ['or', ['if', ['!=', ['and', arg, 2048], 0], 4, 0], ['if', ['!=', ['and', arg, 1024], 0], 8, 0]]
+                                        ]
+                                    ],
+                                    [rc, i64, [sext, i64, [trunc, i32, ['call-ext-raw', "fcntl", 2, fd, 4, nfl]]]]
+                                ],
+                                ['if', ['<', rc, 0], [tailcall, "rt_pal_neg_errno"]],
+                                [ret, 0]
+                            ]
+                        ]
+                    ],
+                    [ret, -22]
                 ],
                 [portable, [ret, [sys, fcntl, fd, cmd, arg]]]
             ]
