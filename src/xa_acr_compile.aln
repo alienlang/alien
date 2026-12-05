@@ -6,13 +6,6 @@
 ;;; 1. Lowered Handwritten-ASM Call Signature Verifier
 ;;; ============================================================================
 
-;; Look up a statically named handwritten ASM root entry (name ptypes rtypes) in roots, or nil.
-(def- xa-acr-c-asm-root (roots name)
-  (cond
-    ((null roots) nil)
-    ((equal name (car (car roots))) (car roots))
-    (t (xa-acr-c-asm-root (cdr roots) name))))
-
 ;; Verify lowered SSA argument types match the exact expected native ABI parameter types.
 (def- xa-acr-c-asm-args-match (args types table)
   (cond
@@ -22,55 +15,59 @@
      (xa-acr-c-asm-args-match (cdr args) (cdr types) table))
     (t nil)))
 
-;; Check a lowered call or tailcall against declared handwritten ASM root signatures.
-(def- xa-acr-c-asm-sig-ok (args rets table roots)
-  (let ((root (xa-acr-c-asm-root roots (xa-air-v-callee-name args))))
+;; Check a lowered call or tailcall against the indexed handwritten ASM root signature map.
+(def- xa-acr-c-asm-sig-ok (args rets table roots-m)
+  (let ((root (xa-sb-get-val (xa-air-v-callee-name args) roots-m)))
     (or (null root)
         (and (equal (nth 2 root) rets)
              (xa-acr-c-asm-args-match (cdr args) (nth 1 root) table)))))
 
 ;; Walk all instructions in one AIR-L block and fail closed on any ASM root signature mismatch.
-(def- xa-acr-c-check-asm-insts (is i n table roots)
+(def- xa-acr-c-check-asm-insts (is i n table roots-m)
   (if (fx>= i n)
     t
     (let* ((ins (xa-air-v-inst-at is i))
            (op (xa-air-inst-op ins)))
       (if (and (xa-air-v-any-call-op-p op)
                (not (xa-acr-c-asm-sig-ok (xa-air-inst-args ins)
-                      (xa-acr-param-types (xa-air-inst-dsts ins) nil) table roots)))
+                      (xa-acr-param-types (xa-air-inst-dsts ins) nil) table roots-m)))
         (error (cat "acr-compile: ASM call signature mismatch: " (xa-air-v-callee-name (xa-air-inst-args ins))))
-        (xa-acr-c-check-asm-insts is (fx+ i 1) n table roots)))))
+        (xa-acr-c-check-asm-insts is (fx+ i 1) n table roots-m)))))
 
 ;; Walk all blocks and tailcall terminators of one AIR-L function to verify ASM root signatures.
-(def- xa-acr-c-check-asm-blocks (bs i n table rets roots)
+(def- xa-acr-c-check-asm-blocks (bs i n table rets roots-m)
   (if (fx>= i n)
     t
     (let* ((b (xa-air-v-blk-at bs i))
            (is (xa-air-blk-insts b))
            (term (xa-air-blk-term b))
            (op (xa-air-term-op term)))
-      (xa-acr-c-check-asm-insts is 0 (xa-air-v-ninsts is) table roots)
+      (xa-acr-c-check-asm-insts is 0 (xa-air-v-ninsts is) table roots-m)
       (if (and (or (equal op "tailcall.rt") (equal op "tailcall") (equal op "tailcall.u"))
-               (not (xa-acr-c-asm-sig-ok (xa-air-term-args term) rets table roots)))
+               (not (xa-acr-c-asm-sig-ok (xa-air-term-args term) rets table roots-m)))
         (error (cat "acr-compile: ASM tailcall signature mismatch: " (xa-air-v-callee-name (xa-air-term-args term))))
-        (xa-acr-c-check-asm-blocks bs (fx+ i 1) n table rets roots)))))
+        (xa-acr-c-check-asm-blocks bs (fx+ i 1) n table rets roots-m)))))
 
-;; Check every lowered optional runtime routine against declared handwritten ASM root signatures.
-(def- xa-acr-c-check-asm-calls (fs roots)
+;; Walk every lowered optional runtime routine against the indexed handwritten ASM root map.
+(def- xa-acr-c-check-asm-calls-m (fs roots-m)
   (if (null fs)
     t
     (let* ((f (car fs))
            (bs (xa-air-fn-blocks f)))
-      (xa-acr-c-check-asm-blocks bs 0 (xa-air-v-nblks bs) (xa-air-fn-valtbl f) (xa-air-fn-rets f) roots)
-      (xa-acr-c-check-asm-calls (cdr fs) roots))))
+      (xa-acr-c-check-asm-blocks bs 0 (xa-air-v-nblks bs) (xa-air-fn-valtbl f) (xa-air-fn-rets f) roots-m)
+      (xa-acr-c-check-asm-calls-m (cdr fs) roots-m))))
+
+;; Check every lowered optional runtime routine against declared handwritten ASM root signatures.
+(def- xa-acr-c-check-asm-calls (fs roots)
+  (xa-acr-c-check-asm-calls-m fs (xa-acr-index-asm-roots roots (map))))
 
 ;;; ============================================================================
 ;;; 2. User Codegen with Post-RA Preemption CFG Verification
 ;;; ============================================================================
 
-;; Optimize one compiled x86-64 user function IR list using -O2 or module-configured peephole rules.
+;; Optimize one compiled x86-64 user function IR list, matching stock non-sandbox -O2 peephole quality.
 (def- xa-acr-c-peephole (ir-list cmod o2-p)
-  (if o2-p
+  (if (or o2-p (null (xa-cmod-sandbox-p cmod)))
     (xa-peephole-o2 ir-list)
     (xa-peephole-for-mod ir-list cmod)))
 
@@ -108,10 +105,10 @@
   (let ((fb (xa-acr-c-frame-bytes ir-list 8)))
     (if (> fb mf) fb mf)))
 
-;; Compile and check one function before handing IR to either assembler path.
-(def- xa-acr-c-compile-one (afn fn-lbl-map data-map cmod o2-p preempt-p)
+;; Compile and check one function with a pre-allocated RA target before handing IR to either assembler path.
+(def- xa-acr-c-compile-one (afn fn-lbl-map data-map cmod o2-p preempt-p target)
   (let* ((old-data (xa-cmod-xcmdata cmod))
-         (res (xa-be-x64-compile-fn afn fn-lbl-map data-map cmod nil)))
+         (res (xa-be-x64-compile-fn-with-tgt afn fn-lbl-map data-map cmod nil (not (null (xa-cmod-sandbox-p cmod))) target)))
     (if (xa-air-err-p res)
       (error (cdr res))
       (let* ((payload (cdr res))
@@ -123,22 +120,121 @@
         (xa-acr-c-verify-user-ir (xa-air-fn-name afn) opt jtbl-map preempt-p)
         (cons opt (xa-par-reset-code new-cmod))))))
 
-;; Stream checked non-top user definitions, retaining their maximum frame claim.
-(def- xa-acr-c-compile-user-fns (funcs fn-lbl-map data-map cmod o2-p preempt-p sst mf)
+;; Stream checked non-top user definitions sequentially, retaining their maximum frame claim.
+(def- xa-acr-c-compile-user-fns-seq (funcs fn-lbl-map data-map cmod o2-p preempt-p target sst mf)
   (if (null funcs)
     (list cmod sst mf)
-    (let* ((r (xa-acr-c-compile-one (car funcs) fn-lbl-map data-map cmod o2-p preempt-p))
+    (let* ((r (xa-acr-c-compile-one (car funcs) fn-lbl-map data-map cmod o2-p preempt-p target))
            (ir (car r)))
-      (xa-acr-c-compile-user-fns (cdr funcs) fn-lbl-map data-map (cdr r) o2-p preempt-p
+      (xa-acr-c-compile-user-fns-seq (cdr funcs) fn-lbl-map data-map (cdr r) o2-p preempt-p target
         (xa-stream-add-fn-ir ir 4194304 sst) (xa-acr-c-max-frame mf ir)))))
 
+;; Compile, verify post-RA CFG, and stream one parallel worker's chunk of ACR user functions.
+(def- xa-acr-c-par-compile-user-loop (funcs fn-lbl-map data-map mod o2-p preempt-p target sst sdefs mf)
+  (if (null funcs)
+    (list mod sst sdefs mf)
+    (let* ((r (xa-acr-c-compile-one (car funcs) fn-lbl-map data-map mod o2-p preempt-p target))
+           (opt (car r))
+           (nmod (cdr r))
+           (streamed (xa-par-stream-fn opt sst sdefs)))
+      (xa-acr-c-par-compile-user-loop (cdr funcs) fn-lbl-map data-map nmod o2-p preempt-p target
+        (car streamed) (cdr streamed) (xa-acr-c-max-frame mf opt)))))
+
+;; Parallel x86-64 ACR user codegen worker returning a 16-byte-aligned packed chunk plus its max frame claim.
+(def xa-acr-c-par-compile-user-chunk (task)
+  (let* ((base-id (nth 0 task))
+         (chunk-funcs (nth 1 task))
+         (mod1b (nth 2 task))
+         (fn-lbl-map (nth 3 task))
+         (data-map (nth 4 task))
+         (o2-p (nth 5 task))
+         (preempt-p (nth 6 task))
+         (m0 (xa-cmod-upd mod1b :code nil :cold nil :id base-id :lams nil
+               :symord nil :strord nil :bigord nil :quos nil :data nil))
+         (target (xa-air-ra-target-x64))
+         (res (xa-acr-c-par-compile-user-loop chunk-funcs fn-lbl-map data-map m0 o2-p preempt-p
+                target (xa-stream-new 0 nil) nil 0))
+         (mf-mod (nth 0 res))
+         (csst (nth 1 res))
+         (sdefs (nth 2 res))
+         (chunk-mf (nth 3 res))
+         (cpos0 (car csst))
+         (cpad (xa-align16-pad cpos0))
+         (cpos (fx+ cpos0 cpad))
+         (cacc (xa-push-nops cpad (nth 2 csst)))
+         (packed (xa-par-pack-cacc cacc 0 nil nil)))
+    (list cpos
+          (nth 0 packed)
+          (nth 1 packed)
+          (nth 2 packed)
+          sdefs
+          (xa-cmod-xcmcold mf-mod)
+          (xa-cmod-xcmsymord mf-mod)
+          (xa-cmod-xcmstrord mf-mod)
+          (xa-cmod-xcmbigord mf-mod)
+          (xa-cmod-xcmquos mf-mod)
+          (xa-cmod-xcmdata mf-mod)
+          chunk-mf)))
+
+;; Fold the maximum frame byte claim across all parallel x86-64 worker chunk results.
+(def- xa-acr-c-fold-chunk-mf (res-vec i n mf)
+  (if (fx>= i n)
+    mf
+    (let ((cmf (nth 11 (at res-vec i))))
+      (xa-acr-c-fold-chunk-mf res-vec (fx+ i 1) n (if (> cmf mf) cmf mf)))))
+
+;; Compile and post-RA verify non-top user functions using parallel pmap-vec workers when >= 16 functions exist.
+(def- xa-acr-c-compile-user-fns (funcs mod-data fn-lbl-map data-map cmod o2-p preempt-p sst mf)
+  (let ((n-fns (xa-list-len funcs)))
+    (if (and (>= n-fns 16) (null (xa-cmod-sandbox-p cmod)))
+      (let* ((cmodp (xa-air-preintern-data-loop mod-data cmod))
+             (cmodw (xa-air-strip-cmod-worker cmodp (xa-cmod-xcmprof cmodp)))
+             (nworkers (if (>= n-fns 32) 8 4))
+             (id0 (xa-cmod-xcmid cmodp))
+             (tasks (xa-air-split-chunks-rr funcs nworkers id0 10000000 cmodw fn-lbl-map data-map o2-p preempt-p))
+             (res-vec (pmap-vec xa-acr-c-par-compile-user-chunk tasks))
+             (mf1 (xa-acr-c-fold-chunk-mf res-vec 0 (vec-len res-vec) mf))
+             (pos0 (car sst))
+             (pad0 (xa-align16-pad pos0))
+             (pos0a (fx+ pos0 pad0))
+             (acc0a (xa-push-nops pad0 (nth 2 sst)))
+             (merged (xa-par-merge-chunks-opts res-vec 0 cmodp 4194304 pos0a (nth 1 sst) acc0a
+                       (xa-cmod-xcmcold cmodp) (xa-cmod-xcmsyms cmodp) (xa-cmod-xcmsymord cmodp)
+                       (xa-cmod-xcmstrs cmodp) (xa-cmod-xcmstrord cmodp)
+                       (xa-cmod-xcmbigs cmodp) (xa-cmod-xcmbigord cmodp)
+                       (xa-cmod-xcmquos cmodp) (xa-cmod-xcmdata cmodp) t)))
+        (list (car merged) (cdr merged) mf1))
+      (xa-acr-c-compile-user-fns-seq funcs fn-lbl-map data-map cmod o2-p preempt-p
+        (xa-air-ra-target-x64) sst mf))))
+
+;; Compile shaken optional ACR runtime routines in parallel via pmap-vec when >= 16 routines survive.
+(def- xa-acr-c-compile-opt-fns (opt-fns opt-data merged-lbls opt-dm cmod0d sst2)
+  (let ((n-opt (xa-list-len opt-fns)))
+    (if (and (>= n-opt 16) (null (xa-cmod-sandbox-p cmod0d)))
+      (let* ((cmodp (xa-air-preintern-data-loop opt-data cmod0d))
+             (cmodw (xa-air-strip-cmod-worker cmodp (xa-cmod-xcmprof cmodp)))
+             (nworkers (if (>= n-opt 32) 8 4))
+             (id0 (xa-cmod-xcmid cmodp))
+             (tasks (xa-air-split-chunks-rr opt-fns nworkers id0 10000000 cmodw merged-lbls opt-dm nil nil))
+             (res-vec (pmap-vec xa-air-par-compile-chunk tasks))
+             (pos0 (car sst2))
+             (pad0 (xa-align16-pad pos0))
+             (pos0a (fx+ pos0 pad0))
+             (acc0a (xa-push-nops pad0 (nth 2 sst2))))
+        (xa-par-merge-chunks-opts res-vec 0 cmodp 4194304 pos0a (nth 1 sst2) acc0a
+          (xa-cmod-xcmcold cmodp) (xa-cmod-xcmsyms cmodp) (xa-cmod-xcmsymord cmodp)
+          (xa-cmod-xcmstrs cmodp) (xa-cmod-xcmstrord cmodp)
+          (xa-cmod-xcmbigs cmodp) (xa-cmod-xcmbigord cmodp)
+          (xa-cmod-xcmquos cmodp) (xa-cmod-xcmdata cmodp) t))
+      (xa-air-compile-fns-loop opt-fns merged-lbls opt-dm cmod0d nil sst2))))
+
 ;; Collect sequential top-init IR while retaining its contribution to the frame guard.
-(def- xa-acr-c-compile-top-fns (funcs fn-lbl-map data-map cmod o2-p preempt-p acc mf)
+(def- xa-acr-c-compile-top-fns (funcs fn-lbl-map data-map cmod o2-p preempt-p target acc mf)
   (if (null funcs)
     (list cmod (reverse acc) mf)
-    (let* ((r (xa-acr-c-compile-one (car funcs) fn-lbl-map data-map cmod o2-p preempt-p))
+    (let* ((r (xa-acr-c-compile-one (car funcs) fn-lbl-map data-map cmod o2-p preempt-p target))
            (ir (car r)))
-      (xa-acr-c-compile-top-fns (cdr funcs) fn-lbl-map data-map (cdr r) o2-p preempt-p
+      (xa-acr-c-compile-top-fns (cdr funcs) fn-lbl-map data-map (cdr r) o2-p preempt-p target
         (cons ir acc) (xa-acr-c-max-frame mf ir)))))
 
 ;; Rewrite the normalized ACR .data so the quad after (label "acr_max_frame") holds `mf`; fails closed when the
@@ -244,12 +340,19 @@
           (t
            (let* ((vv (cdr vr))
                   (opt-data (nth 0 vv))
-                  (opt-rforms (nth 1 vv))
+                  (opt-rforms0 (nth 1 vv))
                   (opt-sigs (nth 2 vv))
                   (opt-lbls (nth 3 vv))
                   (asm-norm (nth 4 vv))
-                  (data-norm (nth 5 vv))
-                  ;; Live-lower optional Alien-S v2 runtime routines (never touching x64 templates).
+                  (data-norm0 (nth 5 vv))
+                  (user-lfuncs (xa-air-mod-funcs lmod1))
+                  (u-refs0 (xa-air-rt-shake-scan-mod-fns user-lfuncs nil))
+                  (opt-user-refs (if (null bclo-refs1) u-refs0 (xa-rev-prepend bclo-refs1 u-refs0)))
+                  (asm-opt-refs (xa-acr-scan-x64-asm-refs asm-norm nil))
+                  (shaken (xa-acr-shake-opt-bundle opt-rforms0 data-norm0 asm-opt-refs opt-user-refs fn-lbl-map "x86-64"))
+                  (opt-rforms (nth 0 shaken))
+                  (data-norm (nth 1 shaken))
+                  ;; Live-lower only reachable optional Alien-S v2 runtime routines (never touching x64 templates).
                   (merged-sigs (xa-acr-merge-map opt-sigs (nth 2 stock-raw)))
                   (merged-lbls (xa-acr-merge-map opt-lbls (nth 3 stock-raw)))
                   (opt-fns0 (xa-air-rt-lower-routines opt-rforms "x86-64" merged-sigs))
@@ -259,9 +362,7 @@
                   (ver (xa-air-verify-mod-opts opt-lmod t)))
              (if (null (nth 0 ver))
                (error (cat "acr-compile: optional AIR verification failed: " (xa-be-x64-join-errs (nth 1 ver))))
-               (let* ((user-lfuncs (xa-air-mod-funcs lmod1))
-                      ;; Stage 2a: untouched stock runtime shaken from merged user + opt-fns + ASM refs.
-                      (u-refs0 (xa-air-rt-shake-scan-mod-fns user-lfuncs nil))
+               (let* (;; Stage 2a: untouched stock runtime shaken from merged user + shaken opt-fns + ASM refs.
                       (u-refs1 (xa-air-rt-shake-scan-mod-fns opt-fns u-refs0))
                       (asm-refs (xa-acr-rt-stock-asm-refs))
                       (u-refs (if (null asm-refs) u-refs1 (xa-append-fast asm-refs u-refs1)))
@@ -269,18 +370,18 @@
                       (cmod0d (nth 0 s2))
                       (sst2 (nth 1 s2))
                       (bclo-refs (nth 2 s2))
-                      ;; Stage 2b: compile optional ACR runtime routines and stream handwritten ASM IR.
+                      ;; Stage 2b: compile shaken optional ACR runtime routines (in parallel) and stream handwritten ASM IR.
                       (opt-dm (xa-be-x64-build-data-map-loop opt-data (map)))
-                      (opr (xa-air-compile-fns-loop opt-fns merged-lbls opt-dm cmod0d nil sst2))
+                      (opr (xa-acr-c-compile-opt-fns opt-fns opt-data merged-lbls opt-dm cmod0d sst2))
                       (cmod-opt (xa-cmod-upd (car opr) :code nil))
                       (sst-opt0 (cdr opr))
                       (sst-opt (if (null asm-norm) sst-opt0 (xa-stream-add-ir asm-norm 4194304 sst-opt0)))
-                      ;; Stage 3: compile user functions (split top-init), verify post-RA CFG, emit init & ELF.
+                      ;; Stage 3: compile user functions (split top-init, parallel workers), verify post-RA CFG, emit init & ELF.
                       (f-sp (xa-air-split-top-fn user-lfuncs top-fn (xa-cmod-xcmfuns cmod-opt) nil nil))
-                      (fpr (xa-acr-c-compile-user-fns (car f-sp) fn-lbl-map data-map cmod-opt o2-p preempt-p sst-opt 0))
+                      (fpr (xa-acr-c-compile-user-fns (car f-sp) (xa-air-mod-data lmod1) fn-lbl-map data-map cmod-opt o2-p preempt-p sst-opt 0))
                       (cmod1 (xa-cmod-upd (nth 0 fpr) :code nil))
                       (sst3 (nth 1 fpr))
-                      (tpr (xa-acr-c-compile-top-fns (cdr f-sp) fn-lbl-map data-map cmod1 o2-p preempt-p nil (nth 2 fpr)))
+                      (tpr (xa-acr-c-compile-top-fns (cdr f-sp) fn-lbl-map data-map cmod1 o2-p preempt-p (xa-air-ra-target-x64) nil (nth 2 fpr)))
                       (ipr (xa-air-m4b-compile-init-program (nth 0 tpr) top-fn sst3))
                       (modf (car ipr))
                       (sstf (xa-air-stream-irs (nth 1 tpr) (cdr ipr)))

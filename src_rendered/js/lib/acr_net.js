@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 81 fns, 0 structs | 41 effectful]
+// [Alien pure view (js) | 89 fns, 0 structs | 49 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -56,7 +56,7 @@ const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigI
 
 // module acr_net
 
-// export: acr-tcp-listen, acr-tcp-accept, acr-tcp-connect, acr-tcp-read, acr-tcp-write, acr-tcp-close, acr-tcp6-listen, acr-tcp6-connect, acr-udp-bind, acr-udp-send-to, acr-udp-recv-from, acr-udp-close, acr-tcp-listen-opt, acr-tcp-accept-opt, acr-tcp-connect-opt, acr-tcp-read-opt, acr-tcp-write-opt, acr-tcp6-listen-opt, acr-tcp6-connect-opt, acr-udp-bind-opt, acr-udp-send-to-opt, acr-udp-recv-from-opt, acr-dns-query-server, acr-dns-resolve
+// export: acr-tcp-listen, acr-tcp-accept, acr-tcp-connect, acr-tcp-read, acr-tcp-write, acr-tcp-close, acr-tcp6-listen, acr-tcp6-connect, acr-udp-bind, acr-udp-send-to, acr-udp-recv-from, acr-udp-close, acr-tcp-listen-opt, acr-tcp-accept-opt, acr-tcp-connect-opt, acr-tcp-read-opt, acr-tcp-write-opt, acr-tcp-listen-reuseport, acr-tcp-listen-reuseport-opt, acr-tcp6-listen-opt, acr-tcp6-connect-opt, acr-tcp6-listen-reuseport, acr-tcp6-listen-reuseport-opt, acr-udp-bind-opt, acr-udp-send-to-opt, acr-udp-recv-from-opt, acr-dns-query-server, acr-dns-resolve, acr-monotonic-ns
 
 /** Bound socket descriptor and port pair returned by TCP/UDP listen and bind calls. */
 /** @typedef {[bigint, bigint]} AcrNet__FdPort */
@@ -168,6 +168,31 @@ function acr_net____acr_rt_tcp_close(fd) {
   }
 }
 
+/** Non-inlinable clock hook rewritten to the ACR CLOCK_MONOTONIC runtime routine. */
+// local
+/** @param {bigint} unused @caps !io @returns {bigint} */
+function acr_net____acr_rt_monotonic_ns(unused) {
+  return al_wrap((sysTimeNs() + unused));
+}
+
+/** Returns monotonic nanoseconds for idle expiry and deadlines, never wall-clock time. */
+/** @caps !io @returns {bigint} */
+function acr_net__acrMonotonicNs() {
+  return acr_net____acr_rt_monotonic_ns(0n);
+}
+
+/** Non-inlinable hook stub for SO_REUSEPORT IPv4 TCP listen. */
+// local
+/** @param {bigint} port @caps !io @returns {(AcrNet__FdPort | null)} */
+function acr_net____acr_rt_tcp_listen_reuseport(port) {
+  const _t = sysTimeNs();
+  if ((_t === 0n)) {
+    return null;
+  } else {
+    return cons(port, 0n);
+  }
+}
+
 /**
  * Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_tcp6_listen) port).
  * Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
@@ -175,6 +200,18 @@ function acr_net____acr_rt_tcp_close(fd) {
 // local
 /** @param {bigint} port @caps !io @returns {(AcrNet__FdPort | null)} */
 function acr_net____acr_rt_tcp6_listen(port) {
+  const _t = sysTimeNs();
+  if ((_t === 0n)) {
+    return null;
+  } else {
+    return cons(port, 0n);
+  }
+}
+
+/** Non-inlinable hook stub for SO_REUSEPORT IPv6 TCP listen. */
+// local
+/** @param {bigint} port @caps !io @returns {(AcrNet__FdPort | null)} */
+function acr_net____acr_rt_tcp6_listen_reuseport(port) {
   const _t = sysTimeNs();
   if ((_t === 0n)) {
     return null;
@@ -310,6 +347,22 @@ function acr_net__acrTcpWriteOpt(fd, data, timeoutMs) {
 }
 
 /**
+ * Listen on IPv4 TCP with SO_REUSEPORT, allowing multiple sockets on the same port.
+ * Strict Wave-T7 nullable variant returning (? (pair i64 i64)).
+ */
+/** @param {bigint} port @caps !io @returns {(AcrNet__FdPort | null)} */
+function acr_net__acrTcpListenReuseportOpt(port) {
+  return acr_net____acr_rt_tcp_listen_reuseport(port);
+}
+
+/** Listen on IPv4 TCP with SO_REUSEPORT (gradual result). */
+/** @template R @param {bigint} port @caps !io @returns {R} */
+function acr_net__acrTcpListenReuseport(port) {
+  const v = ((0n === 1n) ? sym("compat") : acr_net____acr_rt_tcp_listen_reuseport(port));
+  return v;
+}
+
+/**
  * Listen on IPv6 TCP [::1]:port (or [::]:abs(port) when port < 0; 0 picks an ephemeral port).
  * Strict Wave-T7 nullable variant returning (? (pair i64 i64)).
  */
@@ -325,6 +378,22 @@ function acr_net__acrTcp6ListenOpt(port) {
 /** @param {string} host @param {bigint} port @param {bigint} timeoutMs @caps !io @returns {(bigint | null)} */
 function acr_net__acrTcp6ConnectOpt(host, port, timeoutMs) {
   return acr_net____acr_rt_tcp6_connect(host, port, timeoutMs);
+}
+
+/**
+ * Listen on IPv6 TCP with SO_REUSEPORT, allowing multiple sockets on the same port.
+ * Strict Wave-T7 nullable variant.
+ */
+/** @param {bigint} port @caps !io @returns {(AcrNet__FdPort | null)} */
+function acr_net__acrTcp6ListenReuseportOpt(port) {
+  return acr_net____acr_rt_tcp6_listen_reuseport(port);
+}
+
+/** Listen on IPv6 TCP with SO_REUSEPORT (gradual result). */
+/** @template R @param {bigint} port @caps !io @returns {R} */
+function acr_net__acrTcp6ListenReuseport(port) {
+  const v = ((0n === 1n) ? sym("compat") : acr_net____acr_rt_tcp6_listen_reuseport(port));
+  return v;
 }
 
 /**

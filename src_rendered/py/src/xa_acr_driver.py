@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 56 fns, 0 structs | 3 effectful]
+# [Alien pure view (python) | 65 fns, 0 structs | 3 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -545,15 +545,12 @@ def xa_acr_filter_bridged_lfuncs(lfuncs, bridge_map_by_user, acc):
         nm = xa_air_fn_name(fn)
         return xa_acr_filter_bridged_lfuncs(tail(lfuncs), bridge_map_by_user, (acc if (not (xa_sb_get(nm, bridge_map_by_user) is None)) else cons(fn, acc)))
 
-# Resolve a statically named ASM root to its full signature.
-# local
-def xa_acr_asm_root(roots, name):
+# Index handwritten ASM root signatures into a map (name -> root-entry) for O(1) call-site lookup.
+def xa_acr_index_asm_roots(roots, acc):
     if (roots is None):
-        return None
-    elif al_equal(name, head(head(roots))):
-        return head(roots)
+        return acc
     else:
-        return xa_acr_asm_root(tail(roots), name)
+        return xa_acr_index_asm_roots(tail(roots), xa_sb_put(head(head(roots)), head(roots), acc))
 
 # Check explicit native ABI argument types, including the exact count.
 # local
@@ -569,8 +566,8 @@ def xa_acr_asm_args_match(args, types, table):
 
 # AIR's built-in verifier does not enforce handwritten call.rt signatures.
 # local
-def xa_acr_asm_signature_ok(args, rets, table, roots):
-    root = xa_acr_asm_root(roots, xa_air_v_callee_name(args))
+def xa_acr_asm_signature_ok(args, rets, table, roots_m):
+    root = xa_sb_get_val(xa_air_v_callee_name(args), roots_m)
     return (
         True
         if (root is None)
@@ -581,23 +578,23 @@ def xa_acr_asm_signature_ok(args, rets, table, roots):
         )
     )
 
-# Walk lowered calls, not source syntax, so type checks see actual SSA arguments.
+# Walk all instructions in one AIR-L block and fail closed on any ASM root signature mismatch.
 # local
-def xa_acr_check_asm_insts(is_, i, n, table, roots):
+def xa_acr_check_asm_insts(is_, i, n, table, roots_m, pfx):
     if (i >= n):
         return True
     else:
         ins = xa_air_v_inst_at(is_, i)
         op = xa_air_inst_op(ins)
         if (al_truthy(xa_air_v_any_call_op_p(op)) and
-            (not al_truthy(xa_acr_asm_signature_ok(xa_air_inst_args(ins), xa_acr_param_types(xa_air_inst_dsts(ins), None), table, roots)))):
-            raise RuntimeError(("acr-adapter: ASM call signature mismatch: " + xa_air_v_callee_name(xa_air_inst_args(ins))))
+            (not al_truthy(xa_acr_asm_signature_ok(xa_air_inst_args(ins), xa_acr_param_types(xa_air_inst_dsts(ins), None), table, roots_m)))):
+            raise RuntimeError((pfx + (": ASM call signature mismatch: " + xa_air_v_callee_name(xa_air_inst_args(ins)))))
         else:
-            return xa_acr_check_asm_insts(is_, al_wrap((i + 1)), n, table, roots)
+            return xa_acr_check_asm_insts(is_, al_wrap((i + 1)), n, table, roots_m, pfx)
 
 # Tail calls use the enclosing ABI return type instead of lowered destinations.
 # local
-def xa_acr_check_asm_blocks(bs, i, n, table, rets, roots):
+def xa_acr_check_asm_blocks(bs, i, n, table, rets, roots_m, pfx):
     if (i >= n):
         return True
     else:
@@ -605,22 +602,204 @@ def xa_acr_check_asm_blocks(bs, i, n, table, rets, roots):
         is_ = xa_air_blk_insts(b)
         term = xa_air_blk_term(b)
         op = xa_air_term_op(term)
-        xa_acr_check_asm_insts(is_, 0, xa_air_v_ninsts(is_), table, roots)
+        xa_acr_check_asm_insts(is_, 0, xa_air_v_ninsts(is_), table, roots_m, pfx)
         if ((al_equal(op, "tailcall.rt") or al_equal(op, "tailcall") or al_equal(op, "tailcall.u")) and
-            (not al_truthy(xa_acr_asm_signature_ok(xa_air_term_args(term), rets, table, roots)))):
-            raise RuntimeError(("acr-adapter: ASM tailcall signature mismatch: " + xa_air_v_callee_name(xa_air_term_args(term))))
+            (not al_truthy(xa_acr_asm_signature_ok(xa_air_term_args(term), rets, table, roots_m)))):
+            raise RuntimeError((pfx + (": ASM tailcall signature mismatch: " + xa_air_v_callee_name(xa_air_term_args(term)))))
         else:
-            return xa_acr_check_asm_blocks(bs, al_wrap((i + 1)), n, table, rets, roots)
+            return xa_acr_check_asm_blocks(bs, al_wrap((i + 1)), n, table, rets, roots_m, pfx)
 
-# Check all handwritten call boundaries before emitting native code.
-def xa_acr_check_asm_calls(fs, roots):
+# Walk every lowered optional routine against the indexed handwritten ASM root map with error prefix pfx.
+def xa_acr_check_asm_calls_m(fs, roots_m, pfx):
     if (fs is None):
         return True
     else:
         f = head(fs)
         bs = xa_air_fn_blocks(f)
-        xa_acr_check_asm_blocks(bs, 0, xa_air_v_nblks(bs), xa_air_fn_valtbl(f), xa_air_fn_rets(f), roots)
-        return xa_acr_check_asm_calls(tail(fs), roots)
+        xa_acr_check_asm_blocks(bs, 0, xa_air_v_nblks(bs), xa_air_fn_valtbl(f), xa_air_fn_rets(f), roots_m, pfx)
+        return xa_acr_check_asm_calls_m(tail(fs), roots_m, pfx)
+
+# Check all handwritten call boundaries before emitting native code.
+def xa_acr_check_asm_calls(fs, roots):
+    return xa_acr_check_asm_calls_m(fs, xa_acr_index_asm_roots(roots, {}), "acr-adapter")
+
+# Match one normalized 6-instruction xa-rt-data-bclo record at the head of xs; returns (list clbl flbl tail) or nil.
+# local
+def xa_acr_data_bclo_at_p(xs):
+    if ((xs is None) or (tail(xs) is None) or (tail(tail(xs)) is None)):
+        return None
+    else:
+        i0 = head(xs)
+        xs1 = tail(xs)
+        i1 = head(xs1)
+        xs2 = tail(xs1)
+        i2 = head(xs2)
+        xs3 = tail(xs2)
+        if (pairp(i0) and
+            al_num_eq(head(i0), 0) and
+            stringp(nth(1, i0)) and
+            pairp(i1) and
+            al_num_eq(head(i1), 46) and
+            al_equal(nth(1, i1), 10272) and
+            pairp(i2) and
+            al_num_eq(head(i2), 47) and
+            stringp(nth(1, i2)) and
+            pairp(xs3) and
+            pairp(tail(xs3)) and
+            pairp(tail(tail(xs3)))):
+            i3 = head(xs3)
+            xs4 = tail(xs3)
+            i4 = head(xs4)
+            xs5 = tail(xs4)
+            i5 = head(xs5)
+            if (pairp(i3) and
+                al_num_eq(head(i3), 46) and
+                pairp(i4) and
+                al_num_eq(head(i4), 46) and
+                al_equal(nth(1, i4), 0) and
+                pairp(i5) and
+                al_num_eq(head(i5), 46) and
+                al_equal(nth(1, i5), 7)):
+                return [nth(1, i0), nth(1, i2), tail(xs5)]
+            else:
+                return None
+        else:
+            return None
+
+# Scan normalized static .data IR into (cons bclo-target-map non-bclo-relocs) for optional runtime shaking.
+# local
+def xa_acr_scan_data_bclos(xs, bclo_m, extra_relocs):
+    if (xs is None):
+        return cons(bclo_m, extra_relocs)
+    else:
+        hit = xa_acr_data_bclo_at_p(xs)
+        if (not (hit is None)):
+            return xa_acr_scan_data_bclos(nth(2, hit), xa_sb_put(nth(0, hit), nth(1, hit), bclo_m), extra_relocs)
+        else:
+            ins = head(xs)
+            return xa_acr_scan_data_bclos(tail(xs), bclo_m, (
+                cons(nth(1, ins), extra_relocs)
+                if (pairp(ins) and al_num_eq(head(ins), 47) and stringp(nth(1, ins)))
+                else extra_relocs
+            ))
+
+# Keep all non-bclo static .data items and only bclo records whose target routine survived tree-shaking.
+# local
+def xa_acr_shake_data_norm(xs, visited, alias_m0, acc):
+    if (xs is None):
+        return reverse(acc)
+    else:
+        hit = xa_acr_data_bclo_at_p(xs)
+        if (not (hit is None)):
+            flbl = nth(1, hit)
+            canon = xa_sb_get_val(flbl, alias_m0)
+            keep = (True if (canon is None) else xa_sb_has_p(canon, visited))
+            if al_truthy(keep):
+                xs1 = tail(xs)
+                xs2 = tail(xs1)
+                xs3 = tail(xs2)
+                xs4 = tail(xs3)
+                xs5 = tail(xs4)
+                return xa_acr_shake_data_norm(nth(2, hit), visited, alias_m0, cons(
+                    head(xs5),
+                    cons(head(xs4), cons(head(xs3), cons(head(xs2), cons(head(xs1), cons(head(xs), acc)))))
+                ))
+            else:
+                return xa_acr_shake_data_norm(nth(2, hit), visited, alias_m0, acc)
+        else:
+            return xa_acr_shake_data_norm(tail(xs), visited, alias_m0, cons(head(xs), acc))
+
+# Map each bclo label clbl in bclo-m to the canonical optional routine name of its target flbl.
+# local
+def xa_acr_add_bclo_aliases(ks, bclo_m, alias_m0, alias_m):
+    if (ks is None):
+        return alias_m
+    else:
+        clbl = head(ks)
+        flbl = xa_sb_get_val(clbl, bclo_m)
+        canon = (xa_sb_get_val(flbl, alias_m0) if stringp(flbl) else None)
+        return xa_acr_add_bclo_aliases(tail(ks), bclo_m, alias_m0, (alias_m if (canon is None) else xa_sb_put(clbl, canon, alias_m)))
+
+# Map every fn-lbl-map key (e.g. __acr_b_*) whose target routine is in alias-m0 to that canonical routine name.
+# local
+def xa_acr_add_fnlbl_aliases(ks, fn_lbl_map, alias_m0, alias_m):
+    if (ks is None):
+        return alias_m
+    else:
+        k = head(ks)
+        ent = xa_sb_get_val(k, fn_lbl_map)
+        rtgt = (nth(0, ent) if pairp(ent) else None)
+        canon = (xa_sb_get_val(rtgt, alias_m0) if stringp(rtgt) else None)
+        return xa_acr_add_fnlbl_aliases(tail(ks), fn_lbl_map, alias_m0, (alias_m if (canon is None) else xa_sb_put(k, canon, alias_m)))
+
+# Collect all string label references from normalized x86-64 handwritten ASM IR (jcc, jmp, call, rip-rel, quad-label).
+def xa_acr_scan_x64_asm_refs(insts, acc):
+    if (insts is None):
+        return acc
+    else:
+        ins = head(insts)
+        op = (head(ins) if pairp(ins) else -1)
+        if (al_num_eq(op, 5) or al_num_eq(op, 15) or al_num_eq(op, 16)):
+            t2 = nth(2, ins)
+            return xa_acr_scan_x64_asm_refs(tail(insts), (cons(t2, acc) if stringp(t2) else acc))
+        elif (al_num_eq(op, 7) or al_num_eq(op, 9) or al_num_eq(op, 17) or al_num_eq(op, 47)):
+            t1 = nth(1, ins)
+            return xa_acr_scan_x64_asm_refs(tail(insts), (cons(t1, acc) if stringp(t1) else acc))
+        else:
+            return xa_acr_scan_x64_asm_refs(tail(insts), acc)
+
+# Collect all string label references from AArch64 handwritten ASM IR (branches, calls, adr, reloc words).
+def xa_acr_scan_a64_asm_refs(insts, acc):
+    if (insts is None):
+        return acc
+    else:
+        ins = head(insts)
+        op = (head(ins) if pairp(ins) else None)
+        if (al_eq(op, sym("b")) or
+            al_eq(op, sym("b-far")) or
+            al_eq(op, sym("bl")) or
+            al_eq(op, sym("u64-lbl")) or
+            al_eq(op, sym("addr"))):
+            t1 = nth(1, ins)
+            return xa_acr_scan_a64_asm_refs(tail(insts), (cons(t1, acc) if stringp(t1) else acc))
+        elif (al_eq(op, sym("bcond")) or
+            al_eq(op, sym("bcond-far")) or
+            al_eq(op, sym("cbz")) or
+            al_eq(op, sym("cbnz")) or
+            al_eq(op, sym("cbz-far")) or
+            al_eq(op, sym("cbnz-far")) or
+            al_eq(op, sym("adr-lbl")) or
+            al_eq(op, sym("adr-lbl-add")) or
+            al_eq(op, sym("adr-ldr-x"))):
+            t2 = nth(2, ins)
+            return xa_acr_scan_a64_asm_refs(tail(insts), (cons(t2, acc) if stringp(t2) else acc))
+        elif (al_eq(op, sym("tbz")) or
+            al_eq(op, sym("tbnz")) or
+            al_eq(op, sym("tbz-far")) or
+            al_eq(op, sym("tbnz-far")) or
+            al_eq(op, sym("adr-str-x"))):
+            t3 = nth(3, ins)
+            return xa_acr_scan_a64_asm_refs(tail(insts), (cons(t3, acc) if stringp(t3) else acc))
+        else:
+            return xa_acr_scan_a64_asm_refs(tail(insts), acc)
+
+# Pre-shake optional ACR Alien-S v2 routine forms and static .data bclo records before lowering.
+# Returns (list kept-rforms kept-data-norm visited) containing every routine reachable from user code,
+# bclo refs, handwritten ASM stubs, and non-bclo static .data relocations.
+def xa_acr_shake_opt_bundle(opt_rforms, data_norm, asm_refs, user_refs, fn_lbl_map, target):
+    ds = xa_acr_scan_data_bclos(data_norm, {}, None)
+    bclo_m = head(ds)
+    extra_relocs = tail(ds)
+    maps = xa_air_rt_raw_build_maps_and_lbls(opt_rforms, {}, {}, {}, None, {})
+    body_m = nth(0, maps)
+    alias_m0 = nth(1, maps)
+    alias_m1 = xa_acr_add_bclo_aliases(map_keys(bclo_m), bclo_m, alias_m0, alias_m0)
+    alias_m = xa_acr_add_fnlbl_aliases(map_keys(fn_lbl_map), fn_lbl_map, alias_m0, alias_m1)
+    wl0 = xa_rev_prepend(asm_refs, xa_rev_prepend(extra_relocs, user_refs))
+    visited = xa_air_rt_raw_worklist(wl0, {}, alias_m, body_m, target, {})
+    kept_rforms = xa_air_rt_raw_filter_forms(opt_rforms, visited, None)
+    kept_data = xa_acr_shake_data_norm(data_norm, visited, alias_m0, None)
+    return [kept_rforms, kept_data, visited]
 
 # Compile user-forms with a validated optional manifest via sequential M4b Stage 1, untouched stock Stage 2,
 # live-lowered optional routines (zero x64 template lookup), Stage 3 user emission, and extended .data ELF finish.
