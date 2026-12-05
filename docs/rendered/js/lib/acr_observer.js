@@ -4,6 +4,7 @@
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
 const sym = (s) => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
+const al_str = (x) => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
 const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
@@ -489,7 +490,7 @@ function acr_observer__reasonToStr(r) {
   } else if (al_eq(r, sym("shutdown"))) {
     return "shutdown";
   } else {
-    return String(r);
+    return al_str(r);
   }
 }
 
@@ -621,7 +622,7 @@ function acr_observer__allowedOriginP(origin, httpPort) {
   } else if (((httpPort <= 0n) || (httpPort > 65535n))) {
     return null;
   } else {
-    const pstr = String(httpPort);
+    const pstr = al_str(httpPort);
     return (
       al_equal(origin, ("http://127.0.0.1:" + pstr)) ||
       (
@@ -645,7 +646,7 @@ function acr_observer__allowedOriginP(origin, httpPort) {
 // local
 /** @param {AcrObserver__ObsTargetPid} p @returns {[bigint, bigint]} */
 function acr_observer__parsePidParts(p) {
-  const s = String(p);
+  const s = al_str(p);
   const n = al_len(s);
   if (((n < 10n) ||
     (!(al_equal(al_sub(s, 0n, 6n), "#<pid:"))) ||
@@ -1026,29 +1027,29 @@ function acr_observer__summaryToJson(s, nodeName, allowKill) {
       "{\"node\":",
       acr_observer__jsonStr(nodeName),
       ",\"live\":",
-      String(acr_observer__obssummaryLive(s)),
+      al_str(acr_observer__obssummaryLive(s)),
       ",\"dead\":",
-      String(acr_observer__obssummaryDead(s)),
+      al_str(acr_observer__obssummaryDead(s)),
       ",\"crashes\":",
-      String(acr_observer__obssummaryCrashes(s)),
+      al_str(acr_observer__obssummaryCrashes(s)),
       ",\"total_registered\":",
-      String(acr_observer__obssummaryTotalRegistered(s)),
+      al_str(acr_observer__obssummaryTotalRegistered(s)),
       ",\"total_messages\":",
-      String(acr_observer__obssummaryTotalMessages(s)),
+      al_str(acr_observer__obssummaryTotalMessages(s)),
       ",\"total_events\":",
-      String(acr_observer__obssummaryTotalEvents(s)),
+      al_str(acr_observer__obssummaryTotalEvents(s)),
       ",\"event_count\":",
-      String(acr_observer__obssummaryEventCount(s)),
+      al_str(acr_observer__obssummaryEventCount(s)),
       ",\"event_cap\":",
-      String(acr_observer__obssummaryEventCap(s)),
+      al_str(acr_observer__obssummaryEventCap(s)),
       ",\"uptime_ms\":",
-      String(acr_observer__obssummaryUptimeMs(s)),
+      al_str(acr_observer__obssummaryUptimeMs(s)),
       ",\"throughput_per_sec\":",
-      String(acr_observer__obssummaryThroughputPerSec(s)),
+      al_str(acr_observer__obssummaryThroughputPerSec(s)),
       ",\"supervisors\":",
-      String(acr_observer__obssummarySupervisors(s)),
+      al_str(acr_observer__obssummarySupervisors(s)),
       ",\"ws_clients\":",
-      String(acr_observer__obssummaryWsClients(s)),
+      al_str(acr_observer__obssummaryWsClients(s)),
       ",\"allow_kill\":",
       (al_truthy(allowKill) ? "true" : "false"),
       "}"
@@ -1067,9 +1068,9 @@ function acr_observer__processToJson(p, nowMs) {
   return bytesConcat(
     [
       "{\"id\":",
-      String(acr_observer__obsprocessId(p)),
+      al_str(acr_observer__obsprocessId(p)),
       ",\"pid\":",
-      acr_observer__jsonStr(("pid#" + String(acr_observer__obsprocessId(p)))),
+      acr_observer__jsonStr(("pid#" + al_str(acr_observer__obsprocessId(p)))),
       ",\"name\":",
       acr_observer__jsonStr(acr_observer__obsprocessName(p)),
       ",\"status\":",
@@ -1079,15 +1080,15 @@ function acr_observer__processToJson(p, nowMs) {
       ",\"tags\":",
       acr_observer__jsonStrListLoop(acr_observer__obsprocessTags(p), null),
       ",\"msg_count\":",
-      String(acr_observer__obsprocessMsgCount(p)),
+      al_str(acr_observer__obsprocessMsgCount(p)),
       ",\"latency_us\":",
-      String(acr_observer__obsprocessLatencyUs(p)),
+      al_str(acr_observer__obsprocessLatencyUs(p)),
       ",\"uptime_ms\":",
-      String(upMs),
+      al_str(upMs),
       ",\"registered_ms\":",
-      String(acr_observer__obsprocessRegisteredMs(p)),
+      al_str(acr_observer__obsprocessRegisteredMs(p)),
       ",\"exited_ms\":",
-      String(acr_observer__obsprocessExitedMs(p)),
+      al_str(acr_observer__obsprocessExitedMs(p)),
       ",\"exit_reason\":",
       acr_observer__jsonStr(acr_observer__obsprocessExitReason(p)),
       "}"
@@ -1113,19 +1114,19 @@ function acr_observer__eventToJson(ev) {
   return bytesConcat(
     [
       "{\"seq\":",
-      String(acr_observer__obseventSeq(ev)),
+      al_str(acr_observer__obseventSeq(ev)),
       ",\"ts_ms\":",
-      String(acr_observer__obseventTsMs(ev)),
+      al_str(acr_observer__obseventTsMs(ev)),
       ",\"kind\":",
       acr_observer__jsonStr(acr_observer__obseventKind(ev)),
       ",\"pid_id\":",
-      String(acr_observer__obseventPidId(ev)),
+      al_str(acr_observer__obseventPidId(ev)),
       ",\"name\":",
       acr_observer__jsonStr(acr_observer__obseventName(ev)),
       ",\"detail\":",
       acr_observer__jsonStr(acr_observer__obseventDetail(ev)),
       ",\"latency_us\":",
-      String(acr_observer__obseventLatencyUs(ev)),
+      al_str(acr_observer__obseventLatencyUs(ev)),
       "}"
     ]
   );
@@ -1157,7 +1158,7 @@ function acr_observer__supChildProcsJson(childIds, procs, acc) {
           return bytesConcat(
             [
               "{\"id\":",
-              String(cid),
+              al_str(cid),
               ",\"name\":",
               acr_observer__jsonStr(acr_observer__obsprocessName(p)),
               ",\"status\":",
@@ -1171,9 +1172,9 @@ function acr_observer__supChildProcsJson(childIds, procs, acc) {
         : bytesConcat(
           [
             "{\"id\":",
-            String(cid),
+            al_str(cid),
             ",\"name\":",
-            acr_observer__jsonStr(("actor#" + String(cid))),
+            acr_observer__jsonStr(("actor#" + al_str(cid))),
             ",\"status\":\"unknown\",\"role\":\"actor\"}"
           ]
         )
@@ -1211,17 +1212,17 @@ function acr_observer__supNodeToJson(node, allSups, procs, depth) {
   return bytesConcat(
     [
       "{\"id\":",
-      String(acr_observer__obssupnodeId(node)),
+      al_str(acr_observer__obssupnodeId(node)),
       ",\"pid\":",
-      acr_observer__jsonStr(("sup#" + String(acr_observer__obssupnodeId(node)))),
+      acr_observer__jsonStr(("sup#" + al_str(acr_observer__obssupnodeId(node)))),
       ",\"name\":",
       acr_observer__jsonStr(acr_observer__obssupnodeName(node)),
       ",\"strategy\":",
       acr_observer__jsonStr(acr_observer__obssupnodeStrategy(node)),
       ",\"parent_id\":",
-      String(acr_observer__obssupnodeParentId(node)),
+      al_str(acr_observer__obssupnodeParentId(node)),
       ",\"restarts\":",
-      String(acr_observer__obssupnodeRestarts(node)),
+      al_str(acr_observer__obssupnodeRestarts(node)),
       ",\"health\":",
       acr_observer__jsonStr(acr_observer__obssupnodeHealth(node)),
       ",\"children\":",
@@ -1976,7 +1977,7 @@ function acr_observer__handleKillById(st, replyTo, ref, id, origin) {
       acr_observer__trySendReply(replyTo, AcrObserver__ObsKillReply(
         ref,
         200n,
-        ("{\"ok\":true,\"killed_id\":" + String(id) + ",\"name\":" + acr_observer__jsonStr(acr_observer__obsprocessName(p)) + "}")
+        ("{\"ok\":true,\"killed_id\":" + al_str(id) + ",\"name\":" + acr_observer__jsonStr(acr_observer__obsprocessName(p)) + "}")
       ));
       return nextSt;
     }
@@ -2465,7 +2466,7 @@ function acr_observer__renderDashboardHtml(opts, wsPort, killToken) {
       "<tbody id=\"events\"></tbody></table>",
       "<script>",
       "const WS_PORT=",
-      String(wsPort),
+      al_str(wsPort),
       ";const ALLOW_KILL=",
       killFlag,
       ";const KILL_TOKEN=",

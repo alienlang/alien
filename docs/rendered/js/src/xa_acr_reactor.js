@@ -3,6 +3,7 @@
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
 const sym = (s) => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
+const al_str = (x) => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
 function al_equal(a, b) { // equal: structural; returns true or null
@@ -15146,12 +15147,12 @@ function xaAcrReactorManifestFor(target) {
   const td = (stringp(target) ? xaTgtLookup(target) : target);
   const _chk = (
     (td === null)
-      ? (() => { throw new Error(("acr-reactor: unsupported target: " + String(target))); })()
+      ? (() => { throw new Error(("acr-reactor: unsupported target: " + al_str(target))); })()
       : true
   );
   const linuxK = xaTgtLinuxKernelP(td);
   const isa = xaTgtIsa(td);
-  const asmIr = ((!al_truthy(linuxK)) ? null : (al_equal(isa, "x86-64") ? xaAcrReactorX64AsmIr() : (al_equal(isa, "aarch64") ? xaAcrReactorA64AsmIr() : (() => { throw new Error(("acr-reactor: unsupported arch: " + String(target))); })())));
+  const asmIr = ((!al_truthy(linuxK)) ? null : (al_equal(isa, "x86-64") ? xaAcrReactorX64AsmIr() : (al_equal(isa, "aarch64") ? xaAcrReactorA64AsmIr() : (() => { throw new Error(("acr-reactor: unsupported arch: " + al_str(target))); })())));
   return xaAcrMkManifest(
     "xa_acr_reactor",
     xaAppendFast(xaAcrReactorForms(), xaAcrReactorAppleFormsFor(td)),
@@ -15272,7 +15273,7 @@ function xaAcrSelftestReactor() {
       } else if ((nth(0n, verA64) === null)) {
         throw new Error(("acr-reactor-selftest: aarch64 AIR verify failed: " + xaBeX64JoinErrs(nth(1n, verA64))));
       } else {
-        return ("acr-reactor-selftest ok (" + String(xaListLen(fnsX64)) + " routines, " + String(xaListLen(xaAcrManAsmRoots(manX64))) + " dual-arch asm roots, " + String(xaListLen(xaAcrManDataLabels(manX64))) + " data labels, x86-64+aarch64 AIR verified)");
+        return ("acr-reactor-selftest ok (" + al_str(xaListLen(fnsX64)) + " routines, " + al_str(xaListLen(xaAcrManAsmRoots(manX64))) + " dual-arch asm roots, " + al_str(xaListLen(xaAcrManDataLabels(manX64))) + " data labels, x86-64+aarch64 AIR verified)");
       }
     }
   }

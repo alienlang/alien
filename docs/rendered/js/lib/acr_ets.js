@@ -4,6 +4,7 @@
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
 const sym = (s) => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
+const al_str = (x) => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
 function al_equal(a, b) { // equal: structural; returns true or null
@@ -317,7 +318,7 @@ function acr_ets__etsShardLoop(data) {
       } else {
         const newVal = res;
         send(from, AcrEts__EtsReplyInt(ref, newVal));
-        return acr_ets__etsShardLoop(mapPut(data, key, String(newVal)));
+        return acr_ets__etsShardLoop(mapPut(data, key, al_str(newVal)));
       }
     }
   }

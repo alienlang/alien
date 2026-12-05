@@ -3,6 +3,7 @@
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
 const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
+const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
 const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
@@ -1177,7 +1178,7 @@ export namespace acr_net {
   /** Format 4 bytes of A-record RDATA at pkt[off..off+4) as dotted-decimal IPv4 string. */
   // local
   function dnsFmtIpv4Rdata(pkt: string, off: bigint): string {
-    return (String(al_at(pkt, off)) + "." + String(al_at(pkt, al_wrap((off + 1n)))) + "." + String(al_at(pkt, al_wrap((off + 2n)))) + "." + String(al_at(pkt, al_wrap((off + 3n)))));
+    return (al_str(al_at(pkt, off)) + "." + al_str(al_at(pkt, al_wrap((off + 1n)))) + "." + al_str(al_at(pkt, al_wrap((off + 2n)))) + "." + al_str(al_at(pkt, al_wrap((off + 3n)))));
   }
 
   /** Map a 4-bit nibble 0..15 to its lowercase ASCII hex byte code. */
@@ -1484,7 +1485,7 @@ export namespace acr_net {
         return ip;
       } else {
         const os = ipv4Octets(ip, 0n, n, null);
-        return (String(nth(0n, os)) + "." + String(nth(1n, os)) + "." + String(nth(2n, os)) + "." + String(nth(3n, os)));
+        return (al_str(nth(0n, os)) + "." + al_str(nth(1n, os)) + "." + al_str(nth(2n, os)) + "." + al_str(nth(3n, os)));
       }
     } else if ((!al_truthy(isV6))) {
       return ip;
