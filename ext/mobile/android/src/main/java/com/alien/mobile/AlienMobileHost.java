@@ -91,14 +91,29 @@ public final class AlienMobileHost implements AutoCloseable {
         if (this.handle == 0L) {
             throw new IllegalStateException("am_app_create failed (handle == 0)");
         }
-        installBackendListeners();
+        try {
+            installBackendListeners();
+        } catch (RuntimeException | Error e) {
+            try {
+                closeNow();
+            } catch (RuntimeException | Error cleanup) {
+                if (cleanup != e) e.addSuppressed(cleanup);
+            }
+            throw e;
+        }
+    }
+
+    /* The UI loop cannot deliver new user input during a synchronous turn.
+     * Suppress callbacks emitted synchronously by backend mutations/measurement. */
+    private boolean canDispatchBackendEvent() {
+        return !turnInProgress && !applyInProgress && !closed;
     }
 
     private void installBackendListeners() {
         backend.setTapListener(new AlienViewBackend.TapListener() {
             @Override
             public void onTap(long nodeId, long handlerId, long viewEpoch) {
-                if (!applyInProgress && !closed) {
+                if (canDispatchBackendEvent()) {
                     sendTap(nodeId, handlerId, viewEpoch);
                 }
             }
@@ -107,7 +122,7 @@ public final class AlienMobileHost implements AutoCloseable {
             @Override
             public void onScroll(long nodeId, long handlerId, long scrollYQ4, int viewportHQ4,
                                  int velocityQ4, long viewEpoch, long scrollGen, long bindIncarnation) {
-                if (!applyInProgress && !closed) {
+                if (canDispatchBackendEvent()) {
                     sendScroll(nodeId, handlerId, scrollYQ4, viewportHQ4, velocityQ4,
                         viewEpoch, scrollGen, bindIncarnation);
                 }
@@ -116,7 +131,7 @@ public final class AlienMobileHost implements AutoCloseable {
         backend.setTextChangeListener(new AlienViewBackend.TextChangeListener() {
             @Override
             public void onTextChange(long nodeId, long handlerId, String newText, long viewEpoch) {
-                if (!applyInProgress && !closed) {
+                if (canDispatchBackendEvent()) {
                     sendTextChange(nodeId, handlerId, newText, viewEpoch);
                 }
             }
@@ -124,7 +139,7 @@ public final class AlienMobileHost implements AutoCloseable {
         backend.setTextSubmitListener(new AlienViewBackend.TextSubmitListener() {
             @Override
             public void onTextSubmit(long nodeId, long handlerId, String text, long viewEpoch) {
-                if (!applyInProgress && !closed) {
+                if (canDispatchBackendEvent()) {
                     sendTextSubmit(nodeId, handlerId, text, viewEpoch);
                 }
             }
@@ -132,7 +147,7 @@ public final class AlienMobileHost implements AutoCloseable {
         backend.setToggleListener(new AlienViewBackend.ToggleListener() {
             @Override
             public void onToggle(long nodeId, long handlerId, boolean checked, long viewEpoch) {
-                if (!applyInProgress && !closed) {
+                if (canDispatchBackendEvent()) {
                     sendToggle(nodeId, handlerId, checked, viewEpoch);
                 }
             }
@@ -140,7 +155,7 @@ public final class AlienMobileHost implements AutoCloseable {
         backend.setDismissModalListener(new AlienViewBackend.DismissModalListener() {
             @Override
             public void onDismissModal(long nodeId, long handlerId, int resultingDepth, long viewEpoch) {
-                if (!applyInProgress && !closed) {
+                if (canDispatchBackendEvent()) {
                     sendDismissModal(nodeId, handlerId, resultingDepth, viewEpoch);
                 }
             }
@@ -246,9 +261,7 @@ public final class AlienMobileHost implements AutoCloseable {
     /** Dev-only transactional hot reload with optional pending viewport AMEV payload. */
     public int hotReload(byte[] ambc, byte[] optViewportAmev) {
         checkOwnerAndOpen();
-        if (turnInProgress) {
-            throw new IllegalStateException("nested mobile turn");
-        }
+        if (turnInProgress) return AmProtocol.AM_ERR_BUSY;
         turnInProgress = true;
         try {
             byte[] payload = AlienJniBridge.nativeHotReload(
@@ -297,6 +310,7 @@ public final class AlienMobileHost implements AutoCloseable {
     public int invalidateMeasureEnv(int displayScaleQ4, int widthQ4, int heightQ4,
                                     int safeTopQ4, int safeBotQ4) {
         checkOwnerAndOpen();
+        if (turnInProgress) return AmProtocol.AM_ERR_BUSY;
         if (hostMeasureEnvGen + 1L >= AmProtocol.AM_ROLLOVER_LIMIT) {
             return AmProtocol.AM_ERR_INVALID;
         }
@@ -329,6 +343,7 @@ public final class AlienMobileHost implements AutoCloseable {
     public int sendViewport(int displayScaleQ4, int widthQ4, int heightQ4,
                             int safeTopQ4, int safeBotQ4) {
         checkOwnerAndOpen();
+        if (turnInProgress) return AmProtocol.AM_ERR_BUSY;
         boolean scaleChanged = (reconciler.getCommittedViewEpoch() > 0L)
             && (committedScaleQ4 != displayScaleQ4);
         boolean envChanged = scaleChanged || (hostMeasureEnvGen != committedMeasureEnvGen);
@@ -351,7 +366,7 @@ public final class AlienMobileHost implements AutoCloseable {
             null
         );
         int status = runTurnAtScaleSlice(scratchAmev, amevLen, displayScaleQ4, gen);
-        if (status == AmProtocol.AM_OK) {
+        if (status == AmProtocol.AM_OK && !closed) {
             if (hostMeasureEnvGen < gen) {
                 hostMeasureEnvGen = gen;
             }
@@ -369,6 +384,7 @@ public final class AlienMobileHost implements AutoCloseable {
     /** Dispatch a user tap event (EV_TAP) on a mounted node and apply the resulting frame. */
     public int sendTap(long nodeId, long handlerId, long originViewEpoch) {
         checkOwnerAndOpen();
+        if (turnInProgress) return AmProtocol.AM_ERR_BUSY;
         long committedEpoch = reconciler.getCommittedViewEpoch();
         AlienViewReconciler.ShadowNode node = reconciler.getCommittedNode(nodeId);
         Long bound = (node != null) ? node.bindings.get(AmProtocol.EV_TAP) : null;
@@ -408,14 +424,19 @@ public final class AlienMobileHost implements AutoCloseable {
                           int velocityQ4, long originViewEpoch, long originScrollGen,
                           long bindIncarnation) {
         checkOwnerAndOpen();
-        if (reconciler.getCommittedViewEpoch() > 0L
-                && originViewEpoch != reconciler.getCommittedViewEpoch()) {
+        if (turnInProgress) return AmProtocol.AM_ERR_BUSY;
+        if (originViewEpoch != reconciler.getCommittedViewEpoch()) {
             staleScrollDropCount++;
             return AmProtocol.AM_OK;
         }
         AlienViewReconciler.ShadowNode node = reconciler.getCommittedNode(nodeId);
+        if (node == null || (node.kind != AmProtocol.VIEW_LAZY_LIST && node.kind != AmProtocol.VIEW_SCROLL_VIEW)) {
+            staleScrollDropCount++;
+            return AmProtocol.AM_OK;
+        }
         ScrollTrack track = scrollTracks.get(nodeId);
-        if (node != null && node.kind == AmProtocol.VIEW_LAZY_LIST && originScrollGen != node.scrollGen) {
+        Long bound = node.bindings.get(AmProtocol.EV_SCROLL);
+        if (originScrollGen != node.scrollGen || (handlerId != 0L && (bound == null || bound != handlerId))) {
             staleScrollDropCount++;
             return AmProtocol.AM_OK;
         }
@@ -426,12 +447,12 @@ public final class AlienMobileHost implements AutoCloseable {
         }
         if (track == null) {
             track = new ScrollTrack();
-            track.listId = (node != null) ? node.listId : 0L;
+            track.listId = node.listId;
             track.bindIncarnation = (bindIncarnation != 0L)
                 ? bindIncarnation : backend.getScrollBindIncarnation(nodeId);
             track.scrollGen = originScrollGen;
-            track.jumpSeq = (node != null) ? node.jumpSeq : 0L;
-            track.committedLogicalScrollYQ4 = (node != null) ? node.committedScrollYQ4 : 0L;
+            track.jumpSeq = node.jumpSeq;
+            track.committedLogicalScrollYQ4 = node.committedScrollYQ4;
             track.lastSampleSeq = 0L;
             scrollTracks.put(nodeId, track);
         } else if (track.scrollGen != originScrollGen) {
@@ -459,9 +480,10 @@ public final class AlienMobileHost implements AutoCloseable {
             null
         );
         int status = runTurnAtScaleSlice(scratchAmev, amevLen, committedScaleQ4, hostMeasureEnvGen);
+        if (closed) return status;
         if (status == AmProtocol.AM_OK) {
             track.lastSampleSeq = nextSeq;
-            if (node != null && node.kind == AmProtocol.VIEW_SCROLL_VIEW && track.hasPendingScroll) {
+            if (node.kind == AmProtocol.VIEW_SCROLL_VIEW && track.hasPendingScroll) {
                 track.hasPendingScroll = false;
                 track.committedLogicalScrollYQ4 = scrollYQ4;
                 backend.ackScroll(nodeId, originScrollGen, nextSeq, scrollYQ4);
@@ -494,6 +516,7 @@ public final class AlienMobileHost implements AutoCloseable {
     /** Dispatch EV_TEXT_CHANGE with monotonic even host revision and divergence recovery. */
     public int sendTextChange(long nodeId, long handlerId, String newText, long originViewEpoch) {
         checkOwnerAndOpen();
+        if (turnInProgress) return AmProtocol.AM_ERR_BUSY;
         long committedEpoch = reconciler.getCommittedViewEpoch();
         AlienViewReconciler.ShadowNode node = reconciler.getCommittedNode(nodeId);
         Long bound = (node != null) ? node.bindings.get(AmProtocol.EV_TEXT_CHANGE) : null;
@@ -529,6 +552,7 @@ public final class AlienMobileHost implements AutoCloseable {
             textStr
         );
         int status = runTurnAtScaleSlice(scratchAmev, amevLen, committedScaleQ4, hostMeasureEnvGen);
+        if (closed) return status;
         if (status == AmProtocol.AM_OK) {
             AlienViewReconciler.ShadowNode committed = reconciler.getCommittedNode(nodeId);
             if (reconciler.getCommittedViewEpoch() == originViewEpoch
@@ -550,6 +574,7 @@ public final class AlienMobileHost implements AutoCloseable {
     /** Dispatch text submit (delivers EV_TEXT_CHANGE for final text, then EV_TAP if tap handler bound). */
     public int sendTextSubmit(long nodeId, long handlerId, String text, long originViewEpoch) {
         checkOwnerAndOpen();
+        if (turnInProgress) return AmProtocol.AM_ERR_BUSY;
         long committedEpoch = reconciler.getCommittedViewEpoch();
         AlienViewReconciler.ShadowNode node = reconciler.getCommittedNode(nodeId);
         if (committedEpoch <= 0L || originViewEpoch != committedEpoch
@@ -565,7 +590,7 @@ public final class AlienMobileHost implements AutoCloseable {
         }
         if (hasTextChange) {
             int rc = sendTextChange(nodeId, tcHandler.longValue(), text, originViewEpoch);
-            if (rc != AmProtocol.AM_OK) {
+            if (rc != AmProtocol.AM_OK || closed) {
                 return rc;
             }
         }
@@ -582,6 +607,7 @@ public final class AlienMobileHost implements AutoCloseable {
     /** Dispatch EV_TOGGLE on a mounted TOGGLE node with divergence recovery on rejection. */
     public int sendToggle(long nodeId, long handlerId, boolean checked, long originViewEpoch) {
         checkOwnerAndOpen();
+        if (turnInProgress) return AmProtocol.AM_ERR_BUSY;
         long committedEpoch = reconciler.getCommittedViewEpoch();
         AlienViewReconciler.ShadowNode node = reconciler.getCommittedNode(nodeId);
         Long bound = (node != null) ? node.bindings.get(AmProtocol.EV_TOGGLE) : null;
@@ -603,6 +629,7 @@ public final class AlienMobileHost implements AutoCloseable {
             null
         );
         int status = runTurnAtScaleSlice(scratchAmev, amevLen, committedScaleQ4, hostMeasureEnvGen);
+        if (closed) return status;
         if (status < 0) {
             restoreWidgetToggle(nodeId);
         } else if (status == AmProtocol.AM_OK
@@ -619,6 +646,7 @@ public final class AlienMobileHost implements AutoCloseable {
     /** Dispatch EV_NAV_POP / EV_DISMISS_MODAL when a modal or nav screen is dismissed. */
     public int sendDismissModal(long nodeId, long handlerId, int resultingDepth, long originViewEpoch) {
         checkOwnerAndOpen();
+        if (turnInProgress) return AmProtocol.AM_ERR_BUSY;
         long committedEpoch = reconciler.getCommittedViewEpoch();
         if (committedEpoch <= 0L || originViewEpoch != committedEpoch) {
             return AmProtocol.AM_ERR_STALE_EVENT;
@@ -657,9 +685,7 @@ public final class AlienMobileHost implements AutoCloseable {
     /** Execute a direct non-failing snapshot recovery reset (am_app_emit_recovery_reset). */
     public int emitRecoveryReset() {
         checkOwnerAndOpen();
-        if (turnInProgress) {
-            throw new IllegalStateException("nested mobile turn");
-        }
+        if (turnInProgress) return AmProtocol.AM_ERR_BUSY;
         turnInProgress = true;
         try {
             return recoverFromSnapshotInternal();
@@ -676,9 +702,7 @@ public final class AlienMobileHost implements AutoCloseable {
 
     private int runTurnAtScaleSlice(byte[] amev, int amevLen, int targetScaleQ4, long expectedMeasureEnvGen) {
         checkOwnerAndOpen();
-        if (turnInProgress) {
-            throw new IllegalStateException("nested mobile turn");
-        }
+        if (turnInProgress) return AmProtocol.AM_ERR_BUSY;
         turnInProgress = true;
         try {
             byte[] overflow = AlienJniBridge.nativeStepInto(
@@ -727,15 +751,31 @@ public final class AlienMobileHost implements AutoCloseable {
             } catch (MeasureEnvMismatchException e) {
                 AlienJniBridge.nativeAbort(handle, pendingToken, AmProtocol.AM_ABORT_VALIDATION);
                 return AmProtocol.AM_ERR_MEASURE_ENV;
-            } catch (RuntimeException e) {
+            } catch (RuntimeException | Error e) {
                 AlienJniBridge.nativeAbort(handle, pendingToken, AmProtocol.AM_ABORT_VALIDATION);
                 throw e;
             }
-            byte[] overflow = AlienJniBridge.nativeProvideMeasuresInto(
-                handle, pendingToken, scratchAmmr, ammrLen, scratchMeta, scratchReceipts, scratchPayload);
+            if (closeRequested || hostMeasureEnvGen > expectedMeasureEnvGen) {
+                AlienJniBridge.nativeAbort(handle, pendingToken, AmProtocol.AM_ABORT_VALIDATION);
+                return closeRequested ? AmProtocol.AM_OK : AmProtocol.AM_ERR_MEASURE_ENV;
+            }
+            byte[] overflow;
+            try {
+                overflow = AlienJniBridge.nativeProvideMeasuresInto(
+                    handle, pendingToken, scratchAmmr, ammrLen, scratchMeta, scratchReceipts, scratchPayload);
+            } catch (RuntimeException | Error e) {
+                AlienJniBridge.nativeAbort(handle, pendingToken, AmProtocol.AM_ABORT_VALIDATION);
+                throw e;
+            }
+            status = (int) scratchMeta[AlienJniBridge.META_STATUS];
+            if (status < 0) {
+                /* Bad AMMR leaves MEASURE_PENDING so low-level callers can retry.
+                 * This synchronous host will not retry the same response. */
+                AlienJniBridge.nativeAbort(handle, pendingToken, AmProtocol.AM_ABORT_VALIDATION);
+                return status;
+            }
             payloadBuf = adoptPayloadBuffer(overflow);
             payloadLen = (int) scratchMeta[AlienJniBridge.META_PAYLOAD_LEN];
-            status = (int) scratchMeta[AlienJniBridge.META_STATUS];
             pendingToken = scratchMeta[AlienJniBridge.META_TOKEN];
             codeEpoch = scratchMeta[AlienJniBridge.META_CODE_EPOCH];
             measureEnvGen = scratchMeta[AlienJniBridge.META_MEASURE_ENV_GEN];
@@ -757,7 +797,7 @@ public final class AlienMobileHost implements AutoCloseable {
         AlienViewReconciler.ValidatedPatch validated;
         try {
             validated = reconciler.validatePatch(payloadBuf, payloadLen, targetScaleQ4);
-        } catch (AlienViewReconciler.PatchValidationException e) {
+        } catch (RuntimeException | Error e) {
             AlienJniBridge.nativeAbort(handle, pendingToken, AmProtocol.AM_ABORT_VALIDATION);
             throw e;
         }
@@ -771,24 +811,16 @@ public final class AlienMobileHost implements AutoCloseable {
         applyInProgress = true;
         boolean applyFinishedInCommit = false;
         int commitRes = AmProtocol.AM_OK;
-        RuntimeException applyFailure = null;
+        Throwable applyFailure = null;
         try {
             reconciler.applyValidated(validated, backend);
             applyInProgress = false;
             applyFinishedInCommit = true;
             commitRes = AlienJniBridge.nativeFinishApplyAndCommit(handle, pendingToken);
-        } catch (RuntimeException e) {
+        } catch (RuntimeException | Error e) {
             applyFailure = e;
-            lastApplyError = e;
-            try {
-                backend.clearAll();
-            } catch (RuntimeException cleanup) {
-                if (cleanup != e) e.addSuppressed(cleanup);
-            } finally {
-                reconciler.resetShadow();
-                clearTrackingTables();
-                AlienJniBridge.nativeAbort(handle, pendingToken, AmProtocol.AM_ABORT_HOST_RESET);
-            }
+            if (e instanceof RuntimeException) lastApplyError = (RuntimeException) e;
+            discardFailedApply(pendingToken, e);
         } finally {
             applyInProgress = false;
             if (!applyFinishedInCommit) {
@@ -797,6 +829,7 @@ public final class AlienMobileHost implements AutoCloseable {
         }
 
         if (applyFailure != null) {
+            if (applyFailure instanceof Error) throw (Error) applyFailure;
             if (!closeRequested && autoRecoverOnApplyFailure) {
                 int recRc = recoverFromSnapshotInternal();
                 if (recRc == AmProtocol.AM_OK) {
@@ -804,7 +837,7 @@ public final class AlienMobileHost implements AutoCloseable {
                     return AmProtocol.AM_ERR_DISPATCH_FAILED;
                 }
             }
-            throw applyFailure;
+            throw (RuntimeException) applyFailure;
         }
 
         if (closeRequested) {
@@ -829,7 +862,7 @@ public final class AlienMobileHost implements AutoCloseable {
                 if (effectHandler != null) {
                     effectHandler.onEffects(pkt);
                 }
-                if (autoAckEffects) {
+                if (!closeRequested && autoAckEffects) {
                     int ackRc = AlienJniBridge.nativeAckEffects(handle);
                     if (ackRc != AmProtocol.AM_OK) {
                         return ackRc;
@@ -838,6 +871,18 @@ public final class AlienMobileHost implements AutoCloseable {
             }
         }
         return AmProtocol.AM_OK;
+    }
+
+    private void discardFailedApply(long pendingToken, Throwable failure) {
+        try {
+            backend.clearAll();
+        } catch (RuntimeException | Error cleanup) {
+            if (cleanup != failure) failure.addSuppressed(cleanup);
+        } finally {
+            AlienJniBridge.nativeAbort(handle, pendingToken, AmProtocol.AM_ABORT_HOST_RESET);
+            reconciler.resetShadow();
+            clearTrackingTables();
+        }
     }
 
     private int recoverFromSnapshotInternal() {
@@ -855,9 +900,10 @@ public final class AlienMobileHost implements AutoCloseable {
         AlienViewReconciler.ValidatedPatch validated;
         try {
             validated = reconciler.validatePatch(payload, (payload != null) ? payload.length : 0, committedScaleQ4);
-        } catch (AlienViewReconciler.PatchValidationException e) {
+        } catch (RuntimeException | Error e) {
             AlienJniBridge.nativeAbort(handle, pendingToken, AmProtocol.AM_ABORT_VALIDATION);
-            return AmProtocol.AM_ERR_INVALID;
+            if (e instanceof AlienViewReconciler.PatchValidationException) return AmProtocol.AM_ERR_INVALID;
+            throw e;
         }
         int guard = AlienJniBridge.nativeSetApplyInProgress(handle, true);
         if (guard != AmProtocol.AM_OK) {
@@ -872,9 +918,9 @@ public final class AlienMobileHost implements AutoCloseable {
             applyInProgress = false;
             applyFinishedInCommit = true;
             commitRc = AlienJniBridge.nativeFinishApplyAndCommit(handle, pendingToken);
-        } catch (RuntimeException e) {
-            reconciler.resetShadow();
-            AlienJniBridge.nativeAbort(handle, pendingToken, AmProtocol.AM_ABORT_HOST_RESET);
+        } catch (RuntimeException | Error e) {
+            discardFailedApply(pendingToken, e);
+            if (e instanceof Error) throw (Error) e;
             return AmProtocol.AM_ERR_DISPATCH_FAILED;
         } finally {
             applyInProgress = false;
@@ -1165,42 +1211,37 @@ public final class AlienMobileHost implements AutoCloseable {
 
     private void finishTurnCleanup() {
         turnInProgress = false;
-        if (closeRequested && !closed) {
-            closed = true;
-            if (handle != 0L) {
-                /* May already have been destroyed when apply_in_progress cleared; idempotent. */
-                AlienJniBridge.nativeDestroy(handle);
-                handle = 0L;
-            }
+        if (closeRequested && !closed) closeNow();
+    }
+
+    private void closeNow() {
+        closed = true;
+        AlienJniBridge.nativeDestroy(handle);
+        handle = 0L;
+        effectHandler = null;
+        lastEffects = null;
+        lastApplyError = null;
+        try {
             clearBackendListeners();
-            backend.clearAll();
+        } finally {
             reconciler.resetShadow();
             clearTrackingTables();
-            lastEffects = null;
-            lastApplyError = null;
+            backend.clearAll();
         }
     }
 
     @Override
     public void close() {
-        if (!closed && handle != 0L) {
-            checkOwner();
-            if (turnInProgress || applyInProgress) {
-                closeRequested = true;
-                /* Register deferred destroy in C handle table without freeing mid-apply. */
-                AlienJniBridge.nativeDestroy(handle);
-                return;
-            }
-            closed = true;
-            AlienJniBridge.nativeDestroy(handle);
-            handle = 0L;
-            clearBackendListeners();
-            backend.clearAll();
-            reconciler.resetShadow();
-            clearTrackingTables();
-            lastEffects = null;
-            lastApplyError = null;
+        if (closed) return;
+        checkOwner();
+        if (turnInProgress) {
+            closeRequested = true;
+            /* For apply only, ask JNI to destroy rather than commit the staged patch.
+             * In measurement/effect callbacks, keep the handle until turn cleanup. */
+            if (applyInProgress) AlienJniBridge.nativeDestroy(handle);
+            return;
         }
+        closeNow();
     }
 
     public boolean isClosed() {

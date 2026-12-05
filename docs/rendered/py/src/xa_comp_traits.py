@@ -5285,9 +5285,9 @@ def xa_fe_scan_form_b(hd, hn, args, istop, rem, flags):
         f2 = xa_fe_flag_set(f1, 1, (xa_nvl_has_vec(args) if al_equal((f1 & 1), 0) else None))
         return xa_fe_scan_loop(rem, f2)
     elif (al_truthy(istop) and al_equal(hn, "trait")):
-        _dok = xa_chk_decl_loop(xa_chk_push_list(args, None))
         f1 = xa_fe_flag_set(flags, 4, True)
-        return xa_fe_scan_loop(rem, f1)
+        f2 = xa_fe_flag_set(f1, 1, (xa_nvl_has_vec(args) if al_equal((f1 & 1), 0) else None))
+        return xa_fe_scan_loop(xa_chk_trait_args(args, rem), f2)
     elif (al_truthy(istop) and al_equal(hn, "impl")):
         if pairp(args):
             _dok = xa_chk_decl_loop([head(args)])

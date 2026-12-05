@@ -253,6 +253,22 @@ SCRIPT_CACHE_SH = $(CACHE_SH); cache_dir="$(BUILD_CACHE_DIR)"; \
 if cache_init; then export ALIEN_SCRIPT_CACHE="$$cache_dir/scripts"; \
 else export ALIEN_SCRIPT_NO_CACHE=1; fi
 
+ifdef DARWIN_HOST
+# render-src rejects symlinked paths and expects mode 0700 for its stamps. Prepare a physical stamp path here
+# so BSD chmod never sees the Linux-oriented symbolic-mode invocation when the stamp directory is cold.
+define darwin-render-stamps
+force=; if [ "$(NO_CACHE)" != 0 ]; then force=--force; fi; \
+if [ -z "$$force" ] && rst=$$(_rp_m "$(BUILD_CACHE_DIR)/render-stamps") && _cache_dir_create "$$rst" "$$(id -u)"; then :; \
+else \
+	rraw=$$(mktemp -d); trap 'rm -rf -- "$$rraw"' EXIT; trap 'exit 1' HUP INT TERM; rst=$$(_rp_m "$$rraw"); \
+fi
+endef
+
+define run-render-src
+set -eu; $(SCRIPT_CACHE_SH); $(darwin-render-stamps); \
+PATH="$(TOOL_PATH)" RENDER_BIN=build/alien-render STAMP_DIR="$$rst" ./tools/scripts/render-src.aln $$force -j "$(RENDER_JOBS)"
+endef
+else
 define run-render-src
 set -eu; $(SCRIPT_CACHE_SH); \
 if [ "$(NO_CACHE)" = "0" ]; then \
@@ -262,6 +278,7 @@ else \
 	PATH="$(TOOL_PATH)" RENDER_BIN=build/alien-render STAMP_DIR="$$rst" ./tools/scripts/render-src.aln --force -j "$(RENDER_JOBS)"; \
 fi
 endef
+endif
 
 .PHONY: all check deps compiler compiler-fast tools render-src test test-mt test-exp test-acr test-acr-a64 verify-acr verify-ml bench-acr fuzz verify examples bench update-bench-docs sync-doc-links bootstrap assemble air-m2-selftest air-m3-selftest air-m4b-selftest air-m4b-jit-selftest air-m5a-selftest air-m5b-selftest air-m6-selftest air-m6-selfhost check-deps setup-deps setup-git-merge clean clean-cache
 
@@ -664,11 +681,12 @@ test: all
 ifdef DARWIN_HOST
 # On a macOS Apple Silicon host: the native host checks, then the Apple Phase 2B suite with --no-skip against the real
 # SDK (SDKROOT defaults to `xcrun --show-sdk-path`).
-test-mt: build/alien-compiler build/alien build/alien-run
+test-mt: build/alien-compiler build/alien build/alien-run build/alien-link
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" $(TIMEOUT_120) build/alien-run --lib-dir lib tests/multi_target/macos_host_test.aln --no-skip
 	@set -eu; $(SCRIPT_CACHE_SH); if [ -z "$${SDKROOT:-}" ]; then SDKROOT=$$(xcrun --show-sdk-path 2>/dev/null || true); export SDKROOT; fi; \
 	PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/multi_target/phase2b_apple_test.aln --no-skip
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" $(TIMEOUT_120) build/alien-run --lib-dir lib tests/multi_target/acr_lib_mobile_test.aln
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/multi_target/xcframework_test.aln
 else
 test-mt: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 120 build/alien-run --lib-dir lib tools/scripts/mt-swarm.aln selftest

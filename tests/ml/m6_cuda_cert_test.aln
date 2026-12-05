@@ -904,15 +904,14 @@
          (specs (append (list sp-bmm-f32-nn sp-bmm-f32-tt sp-bmm-f64-nn) specs))
          (nkernels (len specs))
          (_chk-cnt (assert-true "catalog has >= 67 kernels" (fx>= nkernels 67)))
+         (env-ptxas (sh/getenv-or "ALIEN_ML_PTXAS" ""))
          (w-ptxas (sh/which "ptxas"))
          (ptxas-bin
            (cond
+             ((and (fx> (len env-ptxas) 0) (sh/file-p env-ptxas) (sh/exec-p env-ptxas)) env-ptxas)
              ((and (stringp w-ptxas) (sh/file-p w-ptxas) (sh/exec-p w-ptxas)) w-ptxas)
              ((and (sh/file-p "/usr/local/cuda/bin/ptxas") (sh/exec-p "/usr/local/cuda/bin/ptxas"))
               "/usr/local/cuda/bin/ptxas")
-             ((and (sh/file-p "/data/users/yariv/fbsource/third-party/cuda/cuda_13.3.0/x64-linux/bin/ptxas")
-                   (sh/exec-p "/data/users/yariv/fbsource/third-party/cuda/cuda_13.3.0/x64-linux/bin/ptxas"))
-              "/data/users/yariv/fbsource/third-party/cuda/cuda_13.3.0/x64-linux/bin/ptxas")
              (t nil))))
     (if (and (stringp ptxas-bin) (sh/file-p ptxas-bin) (sh/exec-p ptxas-bin))
       (let* ((ptx-dir (sh/path-join tmpdir "ptxas_catalog"))

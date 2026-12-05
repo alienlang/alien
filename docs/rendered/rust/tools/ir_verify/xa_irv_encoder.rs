@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 55 fns, 0 structs | 8 effectful]
+// [Alien pure view (rust) | 58 fns, 0 structs | 10 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -968,9 +968,54 @@ pub fn xav_run_check_sizes_only_quiet(comp: String, td: String) -> Val {
     }
 }
 
-/// Part B encoder cross-checker returning (values ok msg skip-line) for race-free worker execution.
+/// Compare exact bytes at a fixed ELF offset without depending on a host disassembler.
+// local
+fn xav_enc_hex_at_p(raw: String, off: i64, hex: String, i: i64) -> bool {
+    if (i == hex.len()) {
+        true
+    } else {
+        {
+            let want = al_wrap((al_wrap((xav_hex_val(al_at(hex, i)) << 4)) + xav_hex_val(al_at(hex, al_wrap((i + 1))))));
+            if (al_at(raw, off) == want) {
+                xav_enc_hex_at_p(raw, al_wrap((off + 1)), hex, al_wrap((i + 2)))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Pin the compact encodings, including the rel8 cutoffs and the label that blocks TC-store reuse.
+// local
 // !caps: (!fs !exec)
-pub fn xav_run_check_encoder_quiet(comp: String, td: String) -> Val {
+fn xav_check_compact_encoding(comp: String, td: String) -> (bool, String) {
+    let path = xav_path_join(td, "enc_compact.elf");
+    let args = concat("(((0 \"_start\") (10 0 127) (10 0 128) (34 13 1) (163 0 0) (150 224 0) (0 42) (150 224 0) ", "(7 1) (49 127) (0 1) (5 \"e\" 2) (49 128) (0 2) (49 126) (7 2) ", "(0 3) (49 127) (5 \"ne\" 3) (21)) ((46 1)) 0)");
+    let (ok, msg) = xav_run_cmd(
+    vec![comp, "--call", "xa-emit-elf-packed", "--args", args, "--out-elf", path],
+    "compact x86 encoder fixture"
+);
+    if ok.is_none() {
+        (None, msg)
+    } else {
+        let raw = read_file(path);
+        if ((raw.len() >= 738) &&
+            (bytes_u64_at(raw, 96) == 738) &&
+            al_truthy(&(xav_enc_hex_at_p(raw, 176, concat("4883f87f483d8000000049d1e531c0", "6548890425e0000000", "6548c70425e000000000000000eb7f"), 0))) &&
+            al_truthy(&(xav_enc_hex_at_p(raw, 342, "0f8480000000", 0))) &&
+            al_truthy(&(xav_enc_hex_at_p(raw, 602, "eb80", 0))) &&
+            al_truthy(&(xav_enc_hex_at_p(raw, 731, "0f857bffffffc3", 0)))) {
+            (true, "compact_bytes=OK")
+        } else {
+            (None, "compact x86 encoding fixture: text bytes or rel8 cutoffs differ")
+        }
+    }
+}
+
+/// Part B encoder cross-checker returning (values ok msg skip-line) for race-free worker execution.
+// local
+// !caps: (!fs !exec)
+fn xav_run_check_enc_vs_gas_quiet(comp: String, td: String) -> Val {
     let objdump = xav_resolve_tool("objdump");
     let gas = xav_resolve_tool("as");
     if objdump.is_none() {
@@ -1046,6 +1091,22 @@ pub fn xav_run_check_encoder_quiet(comp: String, td: String) -> Val {
                     }
                 }
             }
+        }
+    }
+}
+
+/// Check code size before the disassembly comparison, even on hosts without assembler tools.
+// !caps: (!fs !exec)
+pub fn xav_run_check_encoder_quiet(comp: String, td: String) -> Val {
+    let (ok, msg) = xav_check_compact_encoding(comp, td);
+    if ok.is_none() {
+        (None, msg, None)
+    } else {
+        let (ok_g, gas_msg, skip_msg) = xav_run_check_enc_vs_gas_quiet(comp, td);
+        if al_truthy(&(ok_g)) {
+            (true, concat(msg, " ", gas_msg), skip_msg)
+        } else {
+            (None, gas_msg, skip_msg)
         }
     }
 }
