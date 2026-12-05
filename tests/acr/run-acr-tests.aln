@@ -162,13 +162,17 @@
 
 ;; Run one compiled ACR fixture under a worker count (stress flags when budget1-p: every t03 cell and the W=4 cells
 ;; of t_r13_acr_switch_par; the 64 KiB minimum stack for t15_small_stack_deep_equal, t27_large_frame_stack_guard,
-;; and W=1 cells of t16_guard_headroom), recording pass/fail and stdout.
+;; and W=1 cells of t16_guard_headroom; ALIEN_ACR_MAX_LIVE=256 for t42_acr_sessions), recording pass/fail and stdout.
 (def- run-acr-matrix-cell ((tly Tally) (name str) (tier str) (bin str) (workers i64) (budget1-p bool) (verbose bool) (outputs (map str str))) (!io !fs-ro !exec)
   (let* ((small-stack-p (or (equal name "t15_small_stack_deep_equal")
                             (equal name "t27_large_frame_stack_guard")
                             (and (equal name "t16_guard_headroom") (fx= workers 1))))
          (env0 (list (cons "ALIEN_ACR_WORKERS" (str workers))))
-         (env1 (if small-stack-p (cons (cons "ALIEN_ACR_STACK_KB" "64") env0) env0))
+         ;; t42_acr_sessions counts free live-actor slots, which needs a small ALIEN_ACR_MAX_LIVE.
+         (env1 (cond
+                 (small-stack-p (cons (cons "ALIEN_ACR_STACK_KB" "64") env0))
+                 ((equal name "t42_acr_sessions") (cons (cons "ALIEN_ACR_MAX_LIVE" "256") env0))
+                 (t env0)))
          (t56-p (equal name "t56_acr_io_uring_reactor"))
          (migration-p (equal tier "O2 migrate"))
          (base-env (if budget1-p (cons (cons "ALIEN_ACR_BUDGET" "1") env1) env1))

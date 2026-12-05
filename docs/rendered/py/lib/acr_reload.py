@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 129 fns, 22 structs | 82 effectful]
+# [Alien pure view (python) | 129 fns, 22 structs | 79 effectful]
 # effects: spawn=5
 from __future__ import annotations
 from dataclasses import dataclass
@@ -938,17 +938,18 @@ class AcrReload__VersionSpecE(Generic[S, Q, R, K, X]):
 # only this instantiation pays for dynamic invocation.
 type AcrReload__VersionSpec[S, Q, R, K, X] = AcrReload__VersionSpecE[S, Q, R, K, X]
 
-# Stable accessor name for the version symbol at any effect instantiation.
+# Stable accessor name for the version symbol at any effect instantiation. Reading a field runs no
+# callback, so it stays pure like the pre-port struct accessor (a !dyn spec must not demand !dyn here).
 # !caps: !e
 def acr_reload__versionspec_version[S, Q, R, K, X](spec: AcrReload__VersionSpecE[S, Q, R, K, X]) -> str:
     return acr_reload__versionspece_version(spec)
 
-# Stable accessor name for the release metadata at any effect instantiation.
+# Stable, pure accessor name for the release metadata at any effect instantiation.
 # !caps: !e
 def acr_reload__versionspec_metadata[S, Q, R, K, X](spec: AcrReload__VersionSpecE[S, Q, R, K, X]) -> dict[str, str]:
     return acr_reload__versionspece_metadata(spec)
 
-# Stable accessor name for the attached artifact record at any effect instantiation.
+# Stable, pure accessor name for the attached artifact record at any effect instantiation.
 # !caps: !e
 def acr_reload__versionspec_xao_info[S, Q, R, K, X](spec: AcrReload__VersionSpecE[S, Q, R, K, X]) -> AcrReload__XaoInfo | None:
     return acr_reload__versionspece_xao_info(spec)

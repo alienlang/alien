@@ -1325,32 +1325,40 @@
                        (all-toks (append head-toks arg-toks)))
                   (rt-rpc-i64 sess (string-join all-toks " ") "rt-kernel-launch")))))))))
 
-  ;; Classifies an op line in one pass: -1 for framing bytes, 1 for semicolon, 0 otherwise.
-  (def- scan-op-line ((line str) (i i64) (n i64) (semi i64)) -> i64
-    (if (fx>= i n)
-      semi
-      (let ((b (byte line i)))
-        (cond
-          ((or (fx= b 0) (fx= b 10) (fx= b 13)) -1)
-          (t (scan-op-line line (fx+ i 1) n (if (fx= b 59) 1 semi)))))))
-
-  ;; Counts ops and their separator-inclusive byte size without constructing a temporary command.
-  (def- scan-op-lines ((ops (list str)) (n i64) (bytes i64) (semi i64)) -> (? (pair i64 (pair i64 i64)))
+  ;; Counts ops, their separator-inclusive byte size and whether any holds a semicolon (one native
+  ;; scan per line). Framing bytes are checked separately: see inline-wire and ops-have-framing-p.
+  (def- scan-op-lines ((ops (list str)) (n i64) (bytes i64) (semi i64)) -> (pair i64 (pair i64 i64))
     (if (null ops)
       (cons n (cons bytes semi))
-      (let* ((line (car ops))
-             (size (len line))
-             (flag (scan-op-line line 0 size semi)))
-        (if (fx< flag 0)
-          nil
-          (scan-op-lines (cdr ops) (fx+ n 1) (fx+ bytes (fx+ size 1)) flag)))))
+      (let ((line (car ops)))
+        (scan-op-lines (cdr ops) (fx+ n 1) (fx+ bytes (fx+ (len line) 1))
+                       (if (or (fx= semi 1) (fx>= (bytes-find-byte line 0 59) 0)) 1 0)))))
 
-  ;; Frames inline commands by joining directly into a wire line rather than copying a joined body.
-  (def- rt-inline-rpc ((sess RtSession) (verb str) (first-line str) (rest-lines (list str))) -> (pair sym any) (!io !net !try)
+  ;; True when any op line holds a framing byte (LF, CR or NUL) that would split the request.
+  (def- ops-have-framing-p ((ops (list str))) -> bool
+    (cond
+      ((null ops) nil)
+      ((has-ctl-char-p (car ops)) t)
+      (t (ops-have-framing-p (cdr ops)))))
+
+  ;; Joins an inline command into one V1 wire line, returning (id-str . wire), or nil when an op
+  ;; line holds a framing byte: the whole wire is scanned natively once instead of per line.
+  (def- inline-wire ((verb str) (first-line str) (rest-lines (list str))) -> (? (pair str str)) !io
     (let* ((id-str (str (next-req-id)))
-           (prefix (cat "V1 " id-str " " verb " " first-line))
-           (wire (string-join (cons prefix rest-lines) ";")))
-      (rt-rpc-framed sess id-str wire)))
+           (wire (string-join (cons (cat "V1 " id-str " " verb " " first-line) rest-lines) ";")))
+      (if (has-ctl-char-p wire) nil (cons id-str wire))))
+
+  ;; Sends a batch inline when it fits (no semicolons, size <= max-inline), else via a blob, and
+  ;; refuses op lines with framing bytes on either path with "<ctx>: invalid control character".
+  (def- rt-ops-rpc ((sess RtSession) (ctx str) (inline-verb str) (blob-verb str) (l1 str) (rest (list str))
+                    (op-lines (list str)) (inline-p bool)) -> (pair sym any) (!io !fs !net !try)
+    (let ((bad (cons 'err (cat ctx ": invalid control character in op line"))))
+      (cond
+        (inline-p
+         (let ((w (inline-wire inline-verb l1 rest)))
+           (if (null w) bad (rt-rpc-framed sess (car w) (cdr w)))))
+        ((ops-have-framing-p op-lines) bad)
+        (t (rt-op-blob-rpc sess blob-verb (cons l1 rest))))))
 
   ;; Runs a blob-backed command and acknowledges the temporary file on rejected requests.
   (def- rt-op-blob-rpc ((sess RtSession) (verb str) (lines (list str))) -> (pair sym any) (!io !fs !net !try)
@@ -1377,22 +1385,19 @@
                      (donate-hs (list i64))
                      (out-regs (list i64))
                      (op-lines (list str))) -> (pair sym any) (!io !fs !net !try)
-    (let ((scan (scan-op-lines op-lines 0 0 0)))
-      (if (null scan)
-        (cons 'err "rt-batch-run: invalid control character in op line")
-        (let* ((l1 (format-prefixed-ints "DONATE" donate-hs))
-               (l2 (format-prefixed-ints "OUTPUTS" out-regs))
-               (l3 (cat "NOPS " (str (car scan))))
-               (rest (cons l2 (cons l3 op-lines)))
-               (size (fx+ (cadr scan) (fx+ (len l1) (fx+ (len l2) (fx+ (len l3) 2)))))
-               (max-inline (if (fx> (rtsession-shm-handle sess) 0)
-                             (let ((avail (fx- (rtsession-shm-cap sess) 256)))
-                               (if (fx< avail 8388608) avail 8388608))
-                             8388608)))
-          (parse-batch-handles
-            (if (and (fx= (cddr scan) 0) (fx<= size max-inline))
-              (rt-inline-rpc sess "BATCH_INLINE" l1 rest)
-              (rt-op-blob-rpc sess "BATCH_RUN" (cons l1 rest))))))))
+    (let* ((scan (scan-op-lines op-lines 0 0 0))
+           (l1 (format-prefixed-ints "DONATE" donate-hs))
+           (l2 (format-prefixed-ints "OUTPUTS" out-regs))
+           (l3 (cat "NOPS " (str (car scan))))
+           (rest (cons l2 (cons l3 op-lines)))
+           (size (fx+ (cadr scan) (fx+ (len l1) (fx+ (len l2) (fx+ (len l3) 2)))))
+           (max-inline (if (fx> (rtsession-shm-handle sess) 0)
+                         (let ((avail (fx- (rtsession-shm-cap sess) 256)))
+                           (if (fx< avail 8388608) avail 8388608))
+                         8388608)))
+      (parse-batch-handles
+        (rt-ops-rpc sess "rt-batch-run" "BATCH_INLINE" "BATCH_RUN" l1 rest op-lines
+                    (and (fx= (cddr scan) 0) (fx<= size max-inline))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Built-in compute op wrappers (12 ops)
@@ -1673,18 +1678,15 @@
                        (n-inputs i64)
                        (out-regs (list i64))
                        (op-lines (list str))) -> (pair sym any) (!io !fs !net !try)
-    (let ((scan (scan-op-lines op-lines 0 0 0)))
-      (if (null scan)
-        (cons 'err "rt-plan-create: invalid control character in op line")
-        (let* ((l1 (cat "INPUTS " (str n-inputs)))
-               (l2 (format-prefixed-ints "OUTPUTS" out-regs))
-               (l3 (cat "NOPS " (str (car scan))))
-               (rest (cons l2 (cons l3 op-lines)))
-               (size (fx+ (cadr scan) (fx+ (len l1) (fx+ (len l2) (fx+ (len l3) 2)))))
-               (rr (if (and (fx= (cddr scan) 0) (fx<= size 2097152))
-                     (rt-inline-rpc sess "PLAN_CREATE_INLINE" l1 rest)
-                     (rt-op-blob-rpc sess "PLAN_CREATE" (cons l1 rest)))))
-          (if (eq (car rr) 'err) rr (parse-i64-res (cdr rr) "rt-plan-create"))))))
+    (let* ((scan (scan-op-lines op-lines 0 0 0))
+           (l1 (cat "INPUTS " (str n-inputs)))
+           (l2 (format-prefixed-ints "OUTPUTS" out-regs))
+           (l3 (cat "NOPS " (str (car scan))))
+           (rest (cons l2 (cons l3 op-lines)))
+           (size (fx+ (cadr scan) (fx+ (len l1) (fx+ (len l2) (fx+ (len l3) 2)))))
+           (rr (rt-ops-rpc sess "rt-plan-create" "PLAN_CREATE_INLINE" "PLAN_CREATE" l1 rest op-lines
+                           (and (fx= (cddr scan) 0) (fx<= size 2097152)))))
+      (if (eq (car rr) 'err) rr (parse-i64-res (cdr rr) "rt-plan-create"))))
 
   ;; Executes a precompiled daemon plan in a single compact RPC and returns (ok . (list handle)).
   (def rt-plan-run ((sess RtSession)

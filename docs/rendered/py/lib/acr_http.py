@@ -1,5 +1,5 @@
-# [Alien pure view (python) | 180 fns, 9 structs | 96 effectful]
-# effects: spawn=7
+# [Alien pure view (python) | 184 fns, 9 structs | 100 effectful]
+# effects: spawn=10
 from __future__ import annotations
 from dataclasses import dataclass
 from typing import Generic, TypeVar
@@ -138,7 +138,8 @@ AcrHttp__TlsStreamCmd = AcrHttp__TlsStreamWrite | AcrHttp__TlsStreamFinish | Acr
 # From then on the caller's own copy of the TLS state is stale: encrypting with it would reuse an
 # AEAD sequence number, so https-conn-serve-loop checks for this marker before writing a response.
 # TlsStreamGone is the self-addressed stand-in for the stream writer's one down notice (the writer is monitored
-# once, at stream start), left by whichever stream wait consumed that notice.
+# once, at stream start), left by whichever stream wait consumed that notice. TlsStreamProxyWrite and
+# TlsStreamProxyFinish carry replies from the one-shot linked proxy used by non-starter callers.
 @dataclass(frozen=True)
 class AcrHttp__TlsStreamWriteRes:
     from_: Pid[AcrHttp__TlsStreamCmd]
@@ -158,7 +159,18 @@ class AcrHttp__TlsStreamTaken:
 class AcrHttp__TlsStreamGone:
     writer: Pid[AcrHttp__TlsStreamCmd]
 
-AcrHttp__TlsStreamAns = AcrHttp__TlsStreamWriteRes | AcrHttp__TlsStreamFinishRes | AcrHttp__TlsStreamTaken | AcrHttp__TlsStreamGone
+@dataclass(frozen=True)
+class AcrHttp__TlsStreamProxyWrite:
+    from_: Pid[AcrHttp__TlsStreamAns]
+    ok: bool
+
+@dataclass(frozen=True)
+class AcrHttp__TlsStreamProxyFinish:
+    from_: Pid[AcrHttp__TlsStreamAns]
+    ok: bool
+    conn: tls.Tlsconnection | None
+
+AcrHttp__TlsStreamAns = AcrHttp__TlsStreamWriteRes | AcrHttp__TlsStreamFinishRes | AcrHttp__TlsStreamTaken | AcrHttp__TlsStreamGone | AcrHttp__TlsStreamProxyWrite | AcrHttp__TlsStreamProxyFinish
 
 # Mailbox protocol of a per-connection HTTP/HTTPS actor: the reaper only monitors and kills it, so no
 # module message is ever sent to the handle. The marker names that empty protocol and closes the reaper
@@ -1924,6 +1936,101 @@ def acr_http__tls_writer_reap(wpid: Pid[AcrHttp__TlsStreamCmd]) -> bool:
             case AcrHttp__TlsStreamGone(w) if al_equal(w, wpid):
                 return True
 
+# Consume a one-shot non-starter stream proxy's single down notice once it has replied.
+# local
+# !caps: !actors
+def acr_http__tls_proxy_reap(proxy: Pid[AcrHttp__TlsStreamAns]) -> bool:
+    __xar_msg = recv_timeout(2000)  # recv-match
+    if __xar_msg is None:
+        return None
+    else:
+        __xar_m = __xar_msg[1]
+        match __xar_m:
+            case [_xa_m0, p, _] if (_xa_m0 == sym("down") and al_equal(p, proxy)):
+                return True
+
+# Wait for a linked stream writer's exit signal once it has been finished or cancelled.
+# local
+# !caps: !actors
+def acr_http__tls_proxy_await_exit(wpid: Pid[AcrHttp__TlsStreamCmd]) -> bool:
+    __xar_msg = recv_timeout(2000)  # recv-match
+    if __xar_msg is None:
+        return None
+    else:
+        __xar_m = __xar_msg[1]
+        match __xar_m:
+            case [_xa_m0, p, _] if (_xa_m0 == sym("exit") and al_equal(p, wpid)):
+                return True
+
+# One-shot proxy for a non-starter actor's HTTPS stream chunk write: links wpid while trapping exits
+# so writer death wakes immediately, then unlinks before exiting so neither wpid's link/monitor list
+# nor the caller's mailbox accumulates state across chunks.
+# local
+# !caps: !actors
+def acr_http__tls_stream_proxy_write(wpid: Pid[AcrHttp__TlsStreamCmd], caller: Pid[AcrHttp__TlsStreamAns], wait_ms: int) -> str:
+    sup.trap_exit(True)
+    sup.link(wpid)
+    pself: Pid[AcrHttp__TlsStreamAns] = self()
+    ok = (
+        lambda __xar_msg:
+            (
+                (send(wpid, AcrHttp__TlsStreamCancel()), None)[-1]
+                if (__xar_msg is None)
+                else (
+                    lambda __xar_m:
+                        (
+                            (lambda from_, wok: (True if al_truthy(wok) else (send(wpid, AcrHttp__TlsStreamCancel()), None)[-1]))(__xar_m.from_, __xar_m.ok)
+                            if (isinstance(__xar_m, AcrHttp__TlsStreamWriteRes) and (lambda from_, wok: al_equal(from_, wpid))(__xar_m.from_, __xar_m.ok))
+                            else (
+                                (lambda p: None)(head(tail(__xar_m)))
+                                if ((is_pair(__xar_m) and al_equal(head(__xar_m), sym("exit")) and (is_pair(tail(__xar_m)) and True and (is_pair(tail(tail(__xar_m))) and True and (tail(tail(tail(__xar_m))) is None)))) and (lambda p: al_equal(p, wpid))(head(tail(__xar_m))))
+                                else None
+                            )
+                        )
+                )(__xar_msg[1])
+            )
+    )(recv_timeout(wait_ms))
+    sup.unlink(wpid)
+    send(caller, AcrHttp__TlsStreamProxyWrite(pself, ok))
+    return sym("done")
+
+# One-shot proxy for a non-starter actor's HTTPS stream finish (or cancel when cancel-only is set),
+# waiting for wpid to exit before unlinking and replying so FD cleanup and keep-alive handoff stay prompt.
+# local
+# !caps: !actors
+def acr_http__tls_stream_proxy_finish(wpid: Pid[AcrHttp__TlsStreamCmd], caller: Pid[AcrHttp__TlsStreamAns], wait_ms: int, cancel_only: bool) -> str:
+    sup.trap_exit(True)
+    sup.link(wpid)
+    pself: Pid[AcrHttp__TlsStreamAns] = self()
+    if al_truthy(cancel_only):
+        send(wpid, AcrHttp__TlsStreamCancel())
+        acr_http__tls_proxy_await_exit(wpid)
+        sup.unlink(wpid)
+        send(caller, AcrHttp__TlsStreamProxyFinish(pself, None, None))
+        return sym("done")
+    else:
+        __xar_msg = recv_timeout(wait_ms)  # recv-match
+        if __xar_msg is None:
+            send(wpid, AcrHttp__TlsStreamCancel())
+            acr_http__tls_proxy_await_exit(wpid)
+            sup.unlink(wpid)
+            send(caller, AcrHttp__TlsStreamProxyFinish(pself, None, None))
+            return sym("done")
+        else:
+            __xar_m = __xar_msg[1]
+            match __xar_m:
+                case AcrHttp__TlsStreamFinishRes(from_, ok, final_conn) if al_equal(from_, wpid):
+                    if (not (final_conn is None)):
+                        send(wpid, AcrHttp__TlsStreamFinishAck())
+                    acr_http__tls_proxy_await_exit(wpid)
+                    sup.unlink(wpid)
+                    send(caller, AcrHttp__TlsStreamProxyFinish(pself, ok, final_conn))
+                    return sym("done")
+                case [_xa_m0, p, _] if (_xa_m0 == sym("exit") and al_equal(p, wpid)):
+                    sup.unlink(wpid)
+                    send(caller, AcrHttp__TlsStreamProxyFinish(pself, None, None))
+                    return sym("done")
+
 # Start a chunked/SSE response, or a header-only response when the method or status forbids a body.
 # Handler framing fields are replaced; an informational status never keeps the connection alive.
 # For HTTPS requests, only the connection actor may call acr-http-stream-start, passing the unmodified
@@ -2067,29 +2174,37 @@ def acr_http__acr_http_stream_chunk[V](st0: dict[str, V], data: str) -> bool:
                 me: Pid[AcrHttp__TlsStreamAns] = self()
                 wpid = st.get(sym(":tls-writer"))
                 own = (al_bool((sym(":tls-starter") in st)) and al_equal(me, st.get(sym(":tls-starter"))))
-                _m = (None if al_truthy(own) else monitor(wpid))
                 wait_ms = (tmo if (tmo > 0) else 15000)
-                send(wpid, AcrHttp__TlsStreamWrite(me, frame))
-                __xar_msg = recv_timeout(wait_ms)  # recv-match
-                if __xar_msg is None:
-                    send(wpid, AcrHttp__TlsStreamCancel())
-                    return None
-                else:
-                    __xar_m = __xar_msg[1]
-                    match __xar_m:
-                        case AcrHttp__TlsStreamWriteRes(from_, wok) if al_equal(from_, wpid):
-                            if al_truthy(wok):
-                                return True
-                            else:
-                                send(wpid, AcrHttp__TlsStreamCancel())
-                                return None
-                        case [_xa_m0, p, _] if (_xa_m0 == sym("down") and al_equal(p, wpid)):
-                            if al_truthy(own):
+                if al_truthy(own):
+                    send(wpid, AcrHttp__TlsStreamWrite(me, frame))
+                    __xar_msg = recv_timeout(wait_ms)  # recv-match
+                    if __xar_msg is None:
+                        send(wpid, AcrHttp__TlsStreamCancel())
+                        return None
+                    else:
+                        __xar_m = __xar_msg[1]
+                        match __xar_m:
+                            case AcrHttp__TlsStreamWriteRes(from_, wok) if al_equal(from_, wpid):
+                                if al_truthy(wok):
+                                    return True
+                                else:
+                                    send(wpid, AcrHttp__TlsStreamCancel())
+                                    return None
+                            case [_xa_m0, p, _] if (_xa_m0 == sym("down") and al_equal(p, wpid)):
                                 return acr_http__tls_writer_gone(me, wpid)
-                            else:
-                                return None
-                        case AcrHttp__TlsStreamGone(w) if (al_truthy(own) and al_equal(w, wpid)):
-                            return acr_http__tls_writer_gone(me, wpid)
+                            case AcrHttp__TlsStreamGone(w) if al_equal(w, wpid):
+                                return acr_http__tls_writer_gone(me, wpid)
+                else:
+                    proxy: Pid[AcrHttp__TlsStreamAns] = spawn((lambda : acr_http__tls_stream_proxy_write(wpid, me, wait_ms)), None)
+                    _m = monitor(proxy)
+                    send(wpid, AcrHttp__TlsStreamWrite(proxy, frame))
+                    __xar_msg = recv()  # recv-match
+                    match __xar_msg:
+                        case AcrHttp__TlsStreamProxyWrite(from_, wok) if al_equal(from_, proxy):
+                            acr_http__tls_proxy_reap(proxy)
+                            return wok
+                        case [_xa_m0, p, _] if (_xa_m0 == sym("down") and al_equal(p, proxy)):
+                            return None
             else:
                 fd = st.get(sym(":fd"))
                 nw = net.acr_tcp_write_opt(fd, frame, tmo)
@@ -2104,13 +2219,12 @@ def acr_http__acr_http_stream_end[U, V](st0: dict[str, U]) -> dict[str, V]:
         me: Pid[AcrHttp__TlsStreamAns] = self()
         wpid = st.get(sym(":tls-writer"))
         own = (al_bool((sym(":tls-starter") in st)) and al_equal(me, st.get(sym(":tls-starter"))))
-        _m = (None if al_truthy(own) else monitor(wpid))
         tmo = st.get(sym(":timeout-ms"))
-        if (not al_truthy(st.get(sym(":ok")))):
+        if (al_truthy(own) and (not al_truthy(st.get(sym(":ok"))))):
             send(wpid, AcrHttp__TlsStreamCancel())
             acr_http__tls_writer_reap(wpid)
             return acr_http__hrec({sym(":streamed"): True, sym(":keep-alive"): None, sym(":ok"): None, sym(":tls-conn"): None})
-        else:
+        elif al_truthy(own):
             wait_ms = (tmo if (tmo > 0) else 15000)
             send(
                 wpid,
@@ -2133,12 +2247,43 @@ def acr_http__acr_http_stream_end[U, V](st0: dict[str, U]) -> dict[str, V]:
                             sym(":keep-alive"): (st.get(sym(":keep-alive")) if al_truthy(ok) else None),
                             sym(":ok"): ok,
                             sym(":tls-conn"): final_conn,
-                            sym(":tls-reaped"): own
+                            sym(":tls-reaped"): True
                         })
                     case [_xa_m0, p, _] if (_xa_m0 == sym("down") and al_equal(p, wpid)):
                         return acr_http__hrec({sym(":streamed"): True, sym(":keep-alive"): None, sym(":ok"): None, sym(":tls-conn"): None})
-                    case AcrHttp__TlsStreamGone(w) if (al_truthy(own) and al_equal(w, wpid)):
+                    case AcrHttp__TlsStreamGone(w) if al_equal(w, wpid):
                         return acr_http__hrec({sym(":streamed"): True, sym(":keep-alive"): None, sym(":ok"): None, sym(":tls-conn"): None})
+        elif (not al_truthy(st.get(sym(":ok")))):
+            proxy: Pid[AcrHttp__TlsStreamAns] = spawn((lambda : acr_http__tls_stream_proxy_finish(wpid, me, 0, True)), None)
+            _m = monitor(proxy)
+            __xar_msg = recv()  # recv-match
+            match __xar_msg:
+                case AcrHttp__TlsStreamProxyFinish(from_, _ok_2, _fc) if al_equal(from_, proxy):
+                    acr_http__tls_proxy_reap(proxy)
+                    return acr_http__hrec({sym(":streamed"): True, sym(":keep-alive"): None, sym(":ok"): None, sym(":tls-conn"): None})
+                case [_xa_m0, p, _] if (_xa_m0 == sym("down") and al_equal(p, proxy)):
+                    return acr_http__hrec({sym(":streamed"): True, sym(":keep-alive"): None, sym(":ok"): None, sym(":tls-conn"): None})
+        else:
+            wait_ms = (tmo if (tmo > 0) else 15000)
+            proxy: Pid[AcrHttp__TlsStreamAns] = spawn((lambda : acr_http__tls_stream_proxy_finish(wpid, me, wait_ms, None)), None)
+            _m = monitor(proxy)
+            send(
+                wpid,
+                AcrHttp__TlsStreamFinish(proxy, ("" if al_truthy(st.get(sym(":no-body"))) else "0\r\n\r\n"))
+            )
+            __xar_msg = recv()  # recv-match
+            match __xar_msg:
+                case AcrHttp__TlsStreamProxyFinish(from_, ok, final_conn) if al_equal(from_, proxy):
+                    acr_http__tls_proxy_reap(proxy)
+                    return acr_http__hrec({
+                        sym(":streamed"): True,
+                        sym(":keep-alive"): (st.get(sym(":keep-alive")) if al_truthy(ok) else None),
+                        sym(":ok"): ok,
+                        sym(":tls-conn"): final_conn,
+                        sym(":tls-reaped"): None
+                    })
+                case [_xa_m0, p, _] if (_xa_m0 == sym("down") and al_equal(p, proxy)):
+                    return acr_http__hrec({sym(":streamed"): True, sym(":keep-alive"): None, sym(":ok"): None, sym(":tls-conn"): None})
     elif (not al_truthy(st.get(sym(":ok")))):
         return acr_http__hrec({sym(":streamed"): True, sym(":keep-alive"): None, sym(":ok"): None})
     elif al_truthy(st.get(sym(":no-body"))):

@@ -1,5 +1,5 @@
-% [Alien pure view (erlang) | 180 fns, 9 structs | 96 effectful]
-% effects: spawn=7
+% [Alien pure view (erlang) | 184 fns, 9 structs | 100 effectful]
+% effects: spawn=10
 -module(acr_http).
 -export([acr_http_response/3, acr_http_json/2, acr_http_text/2, acr_http_stream_start/3, acr_http_stream_chunk/2, acr_http_stream_end/1, acr_http_send_file/4, acr_http_route/3, acr_http_route_prefix/3, acr_http_router_typed/1, acr_http_router/1, acr_http_start/3, acr_http_listen/2, acr_http_serve/2, acr_http_port/1, acr_http_stop/1, acr_https_serve_opts/5, acr_https_serve/4, acr_https_serve_routes_opts/5, acr_https_serve_routes/4, acr_http_request/7, acr_http_get/3, acr_http_post/5, acr_https_fetch_pinned/8, acr_https_connect_pinned/4, acr_https_session_request/6, acr_https_session_close/1, acr_http_serve_multi/4, acr_http_pool_start/2, acr_http_pool_request/8, acr_http_pool_stats/1, acr_http_pool_stop/1]).
 -export_type([rdres/0, reqline/0, statusline/0, hdrstate/0, httpsreapermsg/0, httpreapermsg/0, httpresponsevalue/0, exactroutes/0, tcpreq/1, wirecache/0, httppoolidle/0, httppoolpending/0]).
@@ -38,8 +38,9 @@
 %% From then on the caller's own copy of the TLS state is stale: encrypting with it would reuse an
 %% AEAD sequence number, so https-conn-serve-loop checks for this marker before writing a response.
 %% TlsStreamGone is the self-addressed stand-in for the stream writer's one down notice (the writer is monitored
-%% once, at stream start), left by whichever stream wait consumed that notice.
-%% -type tlsstreamans() :: {tlsstreamwriteres, pid(), boolean()} | {tlsstreamfinishres, pid(), boolean(), acr_tls:tlsconnection() | nil} | {tlsstreamtaken, pid()} | {tlsstreamgone, pid()}.
+%% once, at stream start), left by whichever stream wait consumed that notice. TlsStreamProxyWrite and
+%% TlsStreamProxyFinish carry replies from the one-shot linked proxy used by non-starter callers.
+%% -type tlsstreamans() :: {tlsstreamwriteres, pid(), boolean()} | {tlsstreamfinishres, pid(), boolean(), acr_tls:tlsconnection() | nil} | {tlsstreamtaken, pid()} | {tlsstreamgone, pid()} | {tlsstreamproxywrite, pid(), boolean()} | {tlsstreamproxyfinish, pid(), boolean(), acr_tls:tlsconnection() | nil}.
 
 %% Mailbox protocol of a per-connection HTTP/HTTPS actor: the reaper only monitors and kills it, so no
 %% module message is ever sent to the handle. The marker names that empty protocol and closes the reaper
@@ -2217,6 +2218,92 @@ tls_writer_reap(Wpid) ->
         nil
     end.
 
+%% Consume a one-shot non-starter stream proxy's single down notice once it has replied.
+% local
+% !caps: !actors
+% -spec tls_proxy_reap(pid()) -> boolean().
+tls_proxy_reap(Proxy) ->
+    receive
+        [down, P, _] when (P =:= Proxy) -> true
+    after 2000 ->
+        nil
+    end.
+
+%% Wait for a linked stream writer's exit signal once it has been finished or cancelled.
+% local
+% !caps: !actors
+% -spec tls_proxy_await_exit(pid()) -> boolean().
+tls_proxy_await_exit(Wpid) ->
+    receive
+        [exit, P, _] when (P =:= Wpid) -> true
+    after 2000 ->
+        nil
+    end.
+
+%% One-shot proxy for a non-starter actor's HTTPS stream chunk write: links wpid while trapping exits
+%% so writer death wakes immediately, then unlinks before exiting so neither wpid's link/monitor list
+%% nor the caller's mailbox accumulates state across chunks.
+% local
+% !caps: !actors
+% -spec tls_stream_proxy_write(pid(), pid(), integer()) -> atom().
+tls_stream_proxy_write(Wpid, Caller, WaitMs) ->
+    acr_supervisor:trap_exit(true),
+    acr_supervisor:link(Wpid),
+    Pself = self(),
+    Ok = receive
+        {tlsstreamwriteres, From, Wok} when (From =:= Wpid) -> case al_truthy(Wok) of
+            true -> true;
+            false ->
+                (Wpid ! {tlsstreamcancel}),
+                nil
+        end;
+        [exit, P, _] when (P =:= Wpid) -> nil
+    after WaitMs ->
+        (Wpid ! {tlsstreamcancel}),
+        nil
+    end,
+    acr_supervisor:unlink(Wpid),
+    (Caller ! {tlsstreamproxywrite, Pself, Ok}),
+    done.
+
+%% One-shot proxy for a non-starter actor's HTTPS stream finish (or cancel when cancel-only is set),
+%% waiting for wpid to exit before unlinking and replying so FD cleanup and keep-alive handoff stay prompt.
+% local
+% !caps: !actors
+% -spec tls_stream_proxy_finish(pid(), pid(), integer(), boolean()) -> atom().
+tls_stream_proxy_finish(Wpid, Caller, WaitMs, CancelOnly) ->
+    acr_supervisor:trap_exit(true),
+    acr_supervisor:link(Wpid),
+    Pself = self(),
+    case al_truthy(CancelOnly) of
+        true ->
+            (Wpid ! {tlsstreamcancel}),
+            tls_proxy_await_exit(Wpid),
+            acr_supervisor:unlink(Wpid),
+            (Caller ! {tlsstreamproxyfinish, Pself, nil, nil}),
+            done;
+        false ->
+            receive
+                {tlsstreamfinishres, From, Ok, FinalConn} when (From =:= Wpid) -> case (not (FinalConn =:= nil orelse FinalConn =:= [])) of
+                    true -> (Wpid ! {tlsstreamfinishack});
+                    false -> nil
+                end,
+                tls_proxy_await_exit(Wpid),
+                acr_supervisor:unlink(Wpid),
+                (Caller ! {tlsstreamproxyfinish, Pself, Ok, FinalConn}),
+                done;
+                [exit, P, _] when (P =:= Wpid) -> acr_supervisor:unlink(Wpid),
+                (Caller ! {tlsstreamproxyfinish, Pself, nil, nil}),
+                done
+            after WaitMs ->
+                (Wpid ! {tlsstreamcancel}),
+                tls_proxy_await_exit(Wpid),
+                acr_supervisor:unlink(Wpid),
+                (Caller ! {tlsstreamproxyfinish, Pself, nil, nil}),
+                done
+            end
+    end.
+
 %% Start a chunked/SSE response, or a header-only response when the method or status forbids a body.
 %% Handler framing fields are replaced; an informational status never keeps the connection alive.
 %% For HTTPS requests, only the connection actor may call acr-http-stream-start, passing the unmodified
@@ -2349,30 +2436,35 @@ acr_http_stream_chunk(St0, Data) ->
                             Me = self(),
                             Wpid = maps:get(':tls-writer', St, nil),
                             Own = (maps:is_key(':tls-starter', St) andalso (Me =:= maps:get(':tls-starter', St, nil))),
-                            _M = case al_truthy(Own) of
-                                true -> nil;
-                                false -> erlang:monitor(process, Wpid)
-                            end,
                             WaitMs = case (Tmo > 0) of
                                 true -> Tmo;
                                 false -> 15000
                             end,
-                            (Wpid ! {tlsstreamwrite, Me, Frame}),
-                            receive
-                                {tlsstreamwriteres, From, Wok} when (From =:= Wpid) -> case al_truthy(Wok) of
-                                    true -> true;
-                                    false ->
+                            case al_truthy(Own) of
+                                true ->
+                                    (Wpid ! {tlsstreamwrite, Me, Frame}),
+                                    receive
+                                        {tlsstreamwriteres, From, Wok} when (From =:= Wpid) -> case al_truthy(Wok) of
+                                            true -> true;
+                                            false ->
+                                                (Wpid ! {tlsstreamcancel}),
+                                                nil
+                                        end;
+                                        [down, P, _] when (P =:= Wpid) -> tls_writer_gone(Me, Wpid);
+                                        {tlsstreamgone, W} when (W =:= Wpid) -> tls_writer_gone(Me, Wpid)
+                                    after WaitMs ->
                                         (Wpid ! {tlsstreamcancel}),
                                         nil
-                                end;
-                                [down, P, _] when (P =:= Wpid) -> case al_truthy(Own) of
-                                    true -> tls_writer_gone(Me, Wpid);
-                                    false -> nil
-                                end;
-                                {tlsstreamgone, W} when (((Own =/= nil) andalso (Own =/= false)) andalso (W =:= Wpid)) -> tls_writer_gone(Me, Wpid)
-                            after WaitMs ->
-                                (Wpid ! {tlsstreamcancel}),
-                                nil
+                                    end;
+                                false ->
+                                    Proxy = spawn(fun() -> al_apply(fun() -> tls_stream_proxy_write(Wpid, Me, WaitMs) end, nil) end),
+                                    _M = erlang:monitor(process, Proxy),
+                                    (Wpid ! {tlsstreamwrite, Proxy, Frame}),
+                                    receive
+                                        {tlsstreamproxywrite, From_1, Wok_1} when (From_1 =:= Proxy) -> tls_proxy_reap(Proxy),
+                                        Wok_1;
+                                        [down, P_1, _] when (P_1 =:= Proxy) -> nil
+                                    end
                             end;
                         false ->
                             Fd = maps:get(':fd', St, nil),
@@ -2395,18 +2487,13 @@ acr_http_stream_end(St0) ->
         true -> Me = self(),
         Wpid = maps:get(':tls-writer', St, nil),
         Own = (maps:is_key(':tls-starter', St) andalso (Me =:= maps:get(':tls-starter', St, nil))),
-        _M = case al_truthy(Own) of
-            true -> nil;
-            false -> erlang:monitor(process, Wpid)
-        end,
         Tmo = maps:get(':timeout-ms', St, nil),
-        case (not al_truthy(maps:get(':ok', St, nil))) of
-            true ->
-                (Wpid ! {tlsstreamcancel}),
-                tls_writer_reap(Wpid),
-                hrec(#{':streamed' => true, ':keep-alive' => nil, ':ok' => nil, ':tls-conn' => nil});
-            false ->
-                WaitMs = case (Tmo > 0) of
+        case (al_truthy(Own) andalso (not al_truthy(maps:get(':ok', St, nil)))) of
+            true -> (Wpid ! {tlsstreamcancel}),
+            tls_writer_reap(Wpid),
+            hrec(#{':streamed' => true, ':keep-alive' => nil, ':ok' => nil, ':tls-conn' => nil});
+            false -> case al_truthy(Own) of
+                true -> WaitMs = case (Tmo > 0) of
                     true -> Tmo;
                     false -> 15000
                 end,
@@ -2420,14 +2507,39 @@ end}),
                         false -> nil
                     end,
                     tls_writer_reap(Wpid),
-                    hrec(#{':streamed' => true, ':keep-alive' => case al_truthy(Ok) of true -> maps:get(':keep-alive', St, nil); false -> nil end, ':ok' => Ok, ':tls-conn' => FinalConn, ':tls-reaped' => Own});
+                    hrec(#{':streamed' => true, ':keep-alive' => case al_truthy(Ok) of true -> maps:get(':keep-alive', St, nil); false -> nil end, ':ok' => Ok, ':tls-conn' => FinalConn, ':tls-reaped' => true});
                     [down, P, _] when (P =:= Wpid) -> hrec(#{':streamed' => true, ':keep-alive' => nil, ':ok' => nil, ':tls-conn' => nil});
-                    {tlsstreamgone, W} when (((Own =/= nil) andalso (Own =/= false)) andalso (W =:= Wpid)) -> hrec(#{':streamed' => true, ':keep-alive' => nil, ':ok' => nil, ':tls-conn' => nil})
+                    {tlsstreamgone, W} when (W =:= Wpid) -> hrec(#{':streamed' => true, ':keep-alive' => nil, ':ok' => nil, ':tls-conn' => nil})
                 after WaitMs ->
                     (Wpid ! {tlsstreamcancel}),
                     tls_writer_reap(Wpid),
                     hrec(#{':streamed' => true, ':keep-alive' => nil, ':ok' => nil, ':tls-conn' => nil})
+                end;
+                false -> case (not al_truthy(maps:get(':ok', St, nil))) of
+                    true -> Proxy = spawn(fun() -> al_apply(fun() -> tls_stream_proxy_finish(Wpid, Me, 0, true) end, nil) end),
+                    _M = erlang:monitor(process, Proxy),
+                    receive
+                        {tlsstreamproxyfinish, From_1, _Ok, _Fc} when (From_1 =:= Proxy) -> tls_proxy_reap(Proxy),
+                        hrec(#{':streamed' => true, ':keep-alive' => nil, ':ok' => nil, ':tls-conn' => nil});
+                        [down, P_1, _] when (P_1 =:= Proxy) -> hrec(#{':streamed' => true, ':keep-alive' => nil, ':ok' => nil, ':tls-conn' => nil})
+                    end;
+                    false -> WaitMs_1 = case (Tmo > 0) of
+                        true -> Tmo;
+                        false -> 15000
+                    end,
+                    Proxy_1 = spawn(fun() -> al_apply(fun() -> tls_stream_proxy_finish(Wpid, Me, WaitMs_1, nil) end, nil) end),
+                    _M_1 = erlang:monitor(process, Proxy_1),
+                    (Wpid ! {tlsstreamfinish, Proxy_1, case al_truthy(maps:get(':no-body', St, nil)) of
+    true -> "";
+    false -> "0\r\n\r\n"
+end}),
+                    receive
+                        {tlsstreamproxyfinish, From_2, Ok_1, FinalConn_1} when (From_2 =:= Proxy_1) -> tls_proxy_reap(Proxy_1),
+                        hrec(#{':streamed' => true, ':keep-alive' => case al_truthy(Ok_1) of true -> maps:get(':keep-alive', St, nil); false -> nil end, ':ok' => Ok_1, ':tls-conn' => FinalConn_1, ':tls-reaped' => nil});
+                        [down, P_2, _] when (P_2 =:= Proxy_1) -> hrec(#{':streamed' => true, ':keep-alive' => nil, ':ok' => nil, ':tls-conn' => nil})
+                    end
                 end
+            end
         end;
         false -> case (not al_truthy(maps:get(':ok', St, nil))) of
             true -> hrec(#{':streamed' => true, ':keep-alive' => nil, ':ok' => nil});
@@ -2436,8 +2548,8 @@ end}),
                 false -> Fd = maps:get(':fd', St, nil),
                 Tmo_1 = maps:get(':timeout-ms', St, nil),
                 Nw = acr_net:acr_tcp_write_opt(Fd, "0\r\n\r\n", Tmo_1),
-                Ok_1 = ((not (Nw =:= nil orelse Nw =:= [])) andalso (Nw =:= 5)),
-                hrec(#{':streamed' => true, ':keep-alive' => case al_truthy(Ok_1) of true -> maps:get(':keep-alive', St, nil); false -> nil end, ':ok' => Ok_1})
+                Ok_2 = ((not (Nw =:= nil orelse Nw =:= [])) andalso (Nw =:= 5)),
+                hrec(#{':streamed' => true, ':keep-alive' => case al_truthy(Ok_2) of true -> maps:get(':keep-alive', St, nil); false -> nil end, ':ok' => Ok_2})
             end
         end
     end.
