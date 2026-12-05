@@ -21166,9 +21166,10 @@
 ;;; 4. Builtin, Primitive & Refinement Tables
 ;;; ============================================================================
 
-;; Builtins the lowerer only ever expands inline, so they carry no `rt_clo_*` closure to reference as a value.
-;; `fixnump` is the whole list: it compiles to one `h.is fix` tag test on x86-64 and on AArch64 alike and
-;; deliberately owns no runtime routine, so naming it as a value is rejected with a message that says so.
+;; Builtins the lowerer expands inline rather than via a runtime `rt_clo_*` symbol. `fixnump` is the whole list:
+;; direct calls lower to one `h.is fix` tag test on x86-64 and AArch64, and value-position references synthesize
+;; a zero-capture pure lambda `(lambda (__xa_fp_x) (__xa_b_fixnump __xa_fp_x))` so `(map fixnump xs)` and
+;; Phase 19 builtin parity work without adding a runtime template entry.
 (def xa-air-l-inline-only-builtin-p (bnm)
   (equal bnm "fixnump"))
 
@@ -25420,9 +25421,10 @@
                  (r (xa-air-l-emit1-attrs "clo" "val" "h.clo.new" (list (list 'imm-sym nm)) attrs st0)))
             (xa-air-l-return (list 'ok (car r)) in-tail want-mv kstk (cdr r))))
          ((and (xa-air-l-builtin-sym-p bnm) (xa-air-l-inline-only-builtin-p bnm))
-          (xa-air-l-cont
-            (list 'err (cat "Builtin " (cat bnm (cat " has no first-class value; call it directly, as ("
-                          (cat bnm " x)"))))) kstk st))
+          (let ((lr (xa-air-l-lower-lambda (list '__xa_fp_x) (list (list (sym (cat "__xa_b_" bnm)) '__xa_fp_x)) nil st)))
+            (if (xa-air-err-p (car lr))
+              (xa-air-l-cont (list 'err (cdr (car lr))) kstk (cdr lr))
+              (xa-air-l-return (list 'ok (cdr (car lr))) in-tail want-mv kstk (cdr lr)))))
          ((xa-air-l-builtin-sym-p bnm)
           ;; A first-class funcall/apply closure needs no `dyn` where indirect calls are already verified pure, exactly
           ;; like a direct (funcall f ...) on an unknown f (xa-air-l-plan-builtin-opts).
@@ -128627,22 +128629,22 @@ WE U2 ^ !WE0 xA8w
 (def xa-be-x64-tramp-sysv-entry-onto (c-sym tc-offs base-off tc-r15-p acc)
   (let ((l-catch-r (cat ".Ltramp_catr_" c-sym)))
     (if tc-r15-p
-      (let* ((a1 (->> acc
-                   (cons (list 70 11 70040))
-                   (cons (list 11 11 1))
-                   (cons (list 71 70040 11))))
-             (a2 (xa-be-x64-tramp-save-tc tc-offs 0 base-off a1)))
-        (->> a2
-          (cons (list 150 63392 0))
-          (cons (list 150 320 3))
-          (cons (list 150 200 0))
-          (cons (list 150 224 0))
-          (cons (list 150 70048 0))
-          (cons (list 71 344 5))
-          (cons (list 71 352 4))
-          (cons (list 15 11 l-catch-r))
-          (cons (list 71 360 11))
-          (xa-be-x64-tramp-catch-barrier-onto c-sym)))
+      (->>
+        (->> acc
+          (cons (list 70 11 70040))
+          (cons (list 11 11 1))
+          (cons (list 71 70040 11)))
+        (xa-be-x64-tramp-save-tc tc-offs 0 base-off)
+        (cons (list 150 63392 0))
+        (cons (list 150 320 3))
+        (cons (list 150 200 0))
+        (cons (list 150 224 0))
+        (cons (list 150 70048 0))
+        (cons (list 71 344 5))
+        (cons (list 71 352 4))
+        (cons (list 15 11 l-catch-r))
+        (cons (list 71 360 11))
+        (xa-be-x64-tramp-catch-barrier-onto c-sym))
       (let* ((l-reent-in (cat ".Ltramp_rin_" c-sym))
              (l-body (cat ".Ltramp_body_" c-sym))
              (l-catch-f (cat ".Ltramp_catf_" c-sym))
@@ -128704,22 +128706,22 @@ WE U2 ^ !WE0 xA8w
 (def xa-be-x64-tramp-sysv-exit-onto (c-sym tc-offs base-off outer-off nparams tc-r15-p acc)
   (let ((l-cln-r (cat ".Ltramp_clnr_" c-sym)))
     (if tc-r15-p
-      (let* ((a1 (->> acc
-                   (cons (list 2 7 5 (fx- base-off 112)))
-                   (cons (list 70 11 70064))
-                   (cons (list 22 11 7))
-                   (cons (list 5 "e" l-cln-r))
-                   (cons (list 9 "rt_ffi_cleanup_unwind"))
-                   (cons (list 0 l-cln-r))))
-             (a2 (xa-be-x64-tramp-restore-tc tc-offs 0 base-off a1)))
-        (->> a2
-          (cons (list 150 70048 0))
-          (cons (list 71 70016 12))
-          (cons (list 71 70024 13))
-          (cons (list 70 11 70040))
-          (cons (list 12 11 1))
-          (cons (list 71 70040 11))
-          (cons (list 2 10 5 outer-off))))
+      (->>
+        (->> acc
+          (cons (list 2 7 5 (fx- base-off 112)))
+          (cons (list 70 11 70064))
+          (cons (list 22 11 7))
+          (cons (list 5 "e" l-cln-r))
+          (cons (list 9 "rt_ffi_cleanup_unwind"))
+          (cons (list 0 l-cln-r)))
+        (xa-be-x64-tramp-restore-tc tc-offs 0 base-off)
+        (cons (list 150 70048 0))
+        (cons (list 71 70016 12))
+        (cons (list 71 70024 13))
+        (cons (list 70 11 70040))
+        (cons (list 12 11 1))
+        (cons (list 71 70040 11))
+        (cons (list 2 10 5 outer-off)))
       (let* ((l-reent-ex (cat ".Ltramp_rex_" c-sym))
              (l-cln-f (cat ".Ltramp_clnf_" c-sym))
              (l-epi-ok (cat ".Ltramp_epok_" c-sym))
@@ -128738,31 +128740,31 @@ WE U2 ^ !WE0 xA8w
                     (xa-be-x64-tramp-clear-err-onto (cat ".Ltramp_cexf_" c-sym))
                     (cons (list 150 208 0))
                     (cons (list 150 224 0))))
-             (af1 (if (fx> nparams 6) (cons (list 150 200 0) af0) af0))
-             (ar0 (->> af1
-                    (cons (list 2 11 5 (fx- base-off 16)))
-                    (cons (list 71 320 11))
-                    (cons (list 2 11 5 (fx- base-off 24)))
-                    (cons (list 71 504 11))
-                    (cons (list 2 11 5 (fx- base-off 80)))
-                    (cons (list 71 65496 11))
-                    (cons (list 2 11 5 (fx- base-off 96)))
-                    (cons (list 71 216 11))
-                    (cons (list 71 70016 12))
-                    (cons (list 71 70024 13))
-                    (cons (list 150 70040 0))
-                    (cons (list 2 10 5 outer-off))
-                    (cons (list 7 l-epi-ok))
-                    ;; Reentrant / actor normal exit: inline TC[70064]==saved guard, full 15-slot restore
-                    (cons (list 0 l-reent-ex))
-                    (cons (list 2 7 5 (fx- base-off 112)))
-                    (cons (list 70 11 70064))
-                    (cons (list 22 11 7))
-                    (cons (list 5 "e" l-cln-r))
-                    (cons (list 9 "rt_ffi_cleanup_unwind"))
-                    (cons (list 0 l-cln-r))))
-             (ar1 (xa-be-x64-tramp-restore-tc tc-offs 0 base-off ar0)))
-        (->> ar1
+             (af1 (if (fx> nparams 6) (cons (list 150 200 0) af0) af0)))
+        (->>
+          (->> af1
+            (cons (list 2 11 5 (fx- base-off 16)))
+            (cons (list 71 320 11))
+            (cons (list 2 11 5 (fx- base-off 24)))
+            (cons (list 71 504 11))
+            (cons (list 2 11 5 (fx- base-off 80)))
+            (cons (list 71 65496 11))
+            (cons (list 2 11 5 (fx- base-off 96)))
+            (cons (list 71 216 11))
+            (cons (list 71 70016 12))
+            (cons (list 71 70024 13))
+            (cons (list 150 70040 0))
+            (cons (list 2 10 5 outer-off))
+            (cons (list 7 l-epi-ok))
+            ;; Reentrant / actor normal exit: inline TC[70064]==saved guard, full 15-slot restore
+            (cons (list 0 l-reent-ex))
+            (cons (list 2 7 5 (fx- base-off 112)))
+            (cons (list 70 11 70064))
+            (cons (list 22 11 7))
+            (cons (list 5 "e" l-cln-r))
+            (cons (list 9 "rt_ffi_cleanup_unwind"))
+            (cons (list 0 l-cln-r)))
+          (xa-be-x64-tramp-restore-tc tc-offs 0 base-off)
           (xa-be-x64-tramp-clear-err-onto (cat ".Ltramp_cexr_" c-sym))
           (cons (list 71 70016 12))
           (cons (list 71 70024 13))
@@ -128813,17 +128815,17 @@ WE U2 ^ !WE0 xA8w
                 (cons (list 0 l-catch-r))
                 (cons (list 4 3 7))
                 (cons (list 4 14 7))))
-         (ar1 (if tc-r15-p ar0 (cons (list 4 15 7) ar0)))
-         (ar2 (->> ar1
-                (cons (list 1 7 0))
-                (cons (list 9 "rt_ffi_set_last_err_val"))
-                (cons (list 2 7 5 (fx- base-off 80)))
-                (cons (list 4 6 1))
-                (cons (list 9 "rt_arena_unwind_to_depth"))
-                (cons (list 2 7 5 (fx- base-off 112)))
-                (cons (list 9 "rt_ffi_cleanup_unwind"))))
-         (ar3 (xa-be-x64-tramp-restore-tc tc-offs 0 base-off ar2)))
-    (->> ar3
+         (ar1 (if tc-r15-p ar0 (cons (list 4 15 7) ar0))))
+    (->>
+      (->> ar1
+        (cons (list 1 7 0))
+        (cons (list 9 "rt_ffi_set_last_err_val"))
+        (cons (list 2 7 5 (fx- base-off 80)))
+        (cons (list 4 6 1))
+        (cons (list 9 "rt_arena_unwind_to_depth"))
+        (cons (list 2 7 5 (fx- base-off 112)))
+        (cons (list 9 "rt_ffi_cleanup_unwind")))
+      (xa-be-x64-tramp-restore-tc tc-offs 0 base-off)
       (cons (list 150 70048 1))
       (cons (list 71 70016 12))
       (cons (list 71 70024 13))
