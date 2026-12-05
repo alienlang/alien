@@ -369,7 +369,8 @@
                (append (list javac "-Xlint:all" "-Werror" "-d" classes)
                  (append (java-srcs)
                    (list "tests/mobile/AndroidCounterSmoke.java"
-                         "tests/mobile/AndroidPulseFeedSmoke.java")))))
+                         "tests/mobile/AndroidPulseFeedSmoke.java"
+                         "tests/mobile/AndroidBridgeHardening.java")))))
          (counter (cat assets "/counter.ambc"))
          (pulse (cat assets "/pulse_feed.ambc"))
          (f5 (if (and (= f1 0) (= f4 0))
@@ -403,8 +404,20 @@
          (bridge-obj (cat cross-dir "/obj-0.o"))
          (f10 (if (= f9 0)
                 (audit-object "Android JNI object format" bridge-obj "ELF 64-bit" "ARM aarch64")
+                1))
+         (f11 (if (and (= f1 0) (= f4 0))
+                (android-hardening java classes dev-dir counter)
+                1))
+         (f12 (if (and (= f2 0) (= f4 0))
+                (android-hardening java classes rel-dir counter)
                 1)))
-    (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 f10)))))))))))
+    (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 (+ f11 f12)))))))))))))
+
+;; Exercise malformed frames and callback rollback with JNI checking enabled for each build.
+(def- android-hardening ((java str) (classes str) (dir str) (counter str)) -> i64 (!io !exec)
+  (run (cat "Android bridge hardening -Xcheck:jni " (if (s/ends-with dir "/dev") "DEV" "RELEASE"))
+    (list java "-Xcheck:jni" (cat "-Djava.library.path=" dir)
+          "-cp" classes "com.alien.mobile.AndroidBridgeHardening" counter)))
 
 ;; Return the parent directory of `path` by trimming the trailing path
 ;; component (including the separator). Returns "" if no slash is present.
