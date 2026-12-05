@@ -1,7 +1,7 @@
 ;;; xa_render_compact.aln -- Compact Alien backend (--lang compact / alien)
 ;;;
-;;; Shard 4 of the `alien-render` sources.  Mechanical Alien-to-Alien rerenderer that reflows
-;;; source into the compact dialect while preserving comments and semantics.
+;;; Mechanical Alien-to-Alien rerenderer that reflows source into the compact dialect
+;;; while preserving comments and semantics.
 
 ;;; ============================================================================
 ;;; Section 8b: Compact Alien Mechanical Rerenderer (--lang compact / alien)

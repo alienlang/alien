@@ -1,8 +1,7 @@
+;;; xa_render_cpp_prelude.aln -- Selective C++20 runtime prelude, includes and program assembly
 
-;; ---- Selective Lightweight C++20 Runtime Prelude & Standard Includes ----
-
-;; Emit lightweight C++20 definitions only for the `Al*` types and `sexp`/`al_*` helpers referenced in the rendered body.
-(def xar-cpp-prelude-code (used)
+;; Declare foundational C++20 value types selected by the dependency set.
+(def- xar-cpp-prelude-base-types ((used map)) -> str
   (xar-cge-m-prelude used
     (("AlSym" "al_sym") "struct AlSym {\n"
                         "  std::string name;\n"
@@ -39,7 +38,11 @@
                           "  explicit operator bool() const { return ptr != nullptr; }\n"
                           "  bool is_null() const { return ptr == nullptr; }\n"
                           "  operator const T&() const { return *ptr; }\n"
-                          "};\n\n")
+                          "};\n\n")))
+
+;; Define the dynamic value and hash implementation when AlVal is needed.
+(def- xar-cpp-prelude-dynamic-value ((used map)) -> str
+  (xar-cge-m-prelude used
     ("AlVal" "struct AlVal {\n"
              "  enum class Kind : uint8_t { Nil, Bool, Int, F64, Str, Sym, Other } kind = Kind::Nil;\n"
              "  int64_t iv = 0;\n"
@@ -170,7 +173,11 @@
              "  std::size_t operator()(const AlVal& v) const noexcept {\n"
              "    return std::hash<int64_t>{}(v.iv) ^ std::hash<std::string>{}(v.sv);\n"
              "  }\n"
-             "};\n\n")
+             "};\n\n")))
+
+;; Emit pair/map types, truthiness, conversions and branching helpers.
+(def- xar-cpp-prelude-value-helpers ((used map)) -> str
+  (xar-cge-m-prelude used
     ("AlPair" "struct AlPair {\n"
               "  AlVal head;\n"
               "  AlVal tail;\n"
@@ -254,7 +261,11 @@
                     "  }\n"
                     "}\n")
     ("al_unbox" "template <typename T> inline const T& al_unbox(const T& x) { return x; }\n"
-                "template <typename... Alts> inline const std::variant<Alts...>& al_unbox(const AlBox<std::variant<Alts...>>& x) { return *x.ptr; }\n")
+                "template <typename... Alts> inline const std::variant<Alts...>& al_unbox(const AlBox<std::variant<Alts...>>& x) { return *x.ptr; }\n")))
+
+;; Emit fixnum arithmetic and equality in operator dependency order.
+(def- xar-cpp-prelude-arithmetic ((used map)) -> str
+  (xar-cge-m-prelude used
     (("al_shl" "al_shr" "al_fx_add" "al_fx_sub" "al_fx_mul" "al_fx_div" "al_fx_neg") "inline int64_t al_fx_wrap(uint64_t u) { return static_cast<int64_t>(u << 3) >> 3; }\n")
     (("al_div" "al_fx_div") "template <typename A, typename B> inline auto al_div(const A& a, const B& b) {\n"
                             "  using DA = std::decay_t<A>; using DB = std::decay_t<B>;\n"
@@ -370,7 +381,11 @@
                 "  else if constexpr (std::is_same_v<DA, DB> && requires { a == b; }) return a == b;\n"
                 "  else if constexpr (std::is_same_v<DA, AlVal> || std::is_same_v<DB, AlVal>) return AlVal(a) == AlVal(b);\n"
                 "  else { (void)a; (void)b; return false; }\n"
-                "}\n")
+                "}\n")))
+
+;; Emit list operations, predicates and scalar conversions.
+(def- xar-cpp-prelude-list-and-scalar ((used map)) -> str
+  (xar-cge-m-prelude used
     ("al_cons" "template <typename H, typename T> inline auto al_cons(H&& h, const T& t) {\n"
                "  using DT = std::decay_t<T>;\n"
                "  if constexpr (requires { t.begin(); t.end(); t.size(); typename DT::value_type; requires !std::is_same_v<DT, std::string>; }) {\n"
@@ -483,7 +498,11 @@
               "  else if constexpr (std::is_same_v<D, AlVal>) return static_cast<std::string>(x);\n"
               "  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? al_str(*x) : std::string(\"nil\");\n"
               "  else { (void)x; return {}; }\n"
-              "}\n")
+              "}\n")))
+
+;; Emit sequence indexing, vector construction and vector operations.
+(def- xar-cpp-prelude-sequences ((used map)) -> str
+  (xar-cge-m-prelude used
     ("al_at" "template <typename C, typename I> inline auto al_at(const C& c, const I& idx) {\n"
              "  using D = std::decay_t<C>;\n"
              "  const int64_t raw = al_int(idx);\n"
@@ -610,7 +629,11 @@
               "  std::string out;\n"
               "  (out.append(al_str(args)), ...);\n"
               "  return out;\n"
-              "}\n")
+              "}\n")))
+
+;; Emit map operations after their key and value types are available.
+(def- xar-cpp-prelude-maps ((used map)) -> str
+  (xar-cge-m-prelude used
     ("al_get" "template <typename M, typename K> inline auto al_get(const M& m, const K& k) {\n"
               "  using DM = std::decay_t<M>;\n"
               "  if constexpr (requires { typename DM::key_type; typename DM::mapped_type; }) {\n"
@@ -662,7 +685,11 @@
                    "    for (const auto& kv : m) out.push_back(kv.second);\n"
                    "    return out;\n"
                    "  } else { (void)m; return std::vector<AlVal>{}; }\n"
-                   "}\n")
+                   "}\n")))
+
+;; Emit call, contract, future and return helpers.
+(def- xar-cpp-prelude-control ((used map)) -> str
+  (xar-cge-m-prelude used
     ("al_apply" "inline AlVal al_apply(const AlVal&, const AlVal&) { return {}; }\n")
     ("al_assert" "inline void al_assert(bool ok, const char* kind) { if (!ok) throw std::runtime_error(kind); }\n")
     ("al_error" "[[noreturn]] inline AlVal al_error(const AlVal& msg) { throw std::runtime_error(al_str(msg)); }\n")
@@ -685,7 +712,11 @@
                   "  if constexpr (requires { xs.rbegin(); xs.rend(); } && !std::is_same_v<D, std::string>) return D(xs.rbegin(), xs.rend());\n"
                   "  else return AlVal(xs);\n"
                   "}\n")
-    ("al_format_sexp" "inline std::string al_format_sexp(const AlVal&) { return {}; }\n")
+    ("al_format_sexp" "inline std::string al_format_sexp(const AlVal&) { return {}; }\n")))
+
+;; Emit text and byte helpers after the sequence and scalar primitives.
+(def- xar-cpp-prelude-text-and-bytes ((used map)) -> str
+  (xar-cge-m-prelude used
     ("al_string_join" "template <typename C> inline std::string al_string_join(const C& xs, const std::string& sep) {\n"
                       "  if constexpr (requires { xs.begin(); xs.end(); } && !std::is_same_v<std::decay_t<C>, std::string>) {\n"
                       "    std::string out; bool first = true;\n"
@@ -753,7 +784,11 @@
     ("al_bytes_u16" "inline std::string al_bytes_u16(int64_t) { return std::string(2, '\\0'); }\n")
     ("al_bytes_i64" "inline std::string al_bytes_i64(int64_t) { return std::string(8, '\\0'); }\n")
     ("al_bytes_write_file" "inline AlVal al_bytes_write_file(const std::string&, const std::string&) { return nullptr; }\n")
-    ("al_bytes_read_file" "inline std::string al_bytes_read_file(const std::string&) { return {}; }\n")
+    ("al_bytes_read_file" "inline std::string al_bytes_read_file(const std::string&) { return {}; }\n")))
+
+;; Emit parser, system, actor, parallel and math runtime helpers.
+(def- xar-cpp-prelude-runtime ((used map)) -> str
+  (xar-cge-m-prelude used
     ("al_try" "template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(fn())}; }\n")
     ("al_parse_lisp" "inline AlVal al_parse_lisp(const std::string&) { return {}; }\n")
     ("al_try_parse_lisp" "inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }\n")
@@ -790,7 +825,11 @@
     ("al_floor" "inline double al_floor(double x) { return std::floor(x); }\n")
     ("al_ceil" "inline double al_ceil(double x) { return std::ceil(x); }\n")
     ("al_round" "inline double al_round(double x) { return std::round(x); }\n")
-    ("al_jit_call" "template <typename... Args> inline AlVal al_jit_call(Args&&...) { return {}; }\n")
+    ("al_jit_call" "template <typename... Args> inline AlVal al_jit_call(Args&&...) { return {}; }\n")))
+
+;; Emit variant access and predicates after dynamic values and boxes.
+(def- xar-cpp-prelude-variants ((used map)) -> str
+  (xar-cge-m-prelude used
     ("al_get_if" "template <template <typename...> class V, typename T> struct al_is_spec_of : std::false_type {};\n"
                  "template <template <typename...> class V, typename... Args> struct al_is_spec_of<V, V<Args...>> : std::true_type {};\n"
                  "template <template <typename...> class V, typename... Alts> struct al_find_spec { using type = void; };\n"
@@ -824,6 +863,21 @@
                  "}\n")
     ("al_is" "template <typename T, typename U> inline bool al_is(const U& x) { return al_get_if<T>(x) != nullptr; }\n"
              "template <template <typename...> class V, typename U> inline bool al_is(const U& x) { return al_get_if<V>(x) != nullptr; }\n")))
+
+;; Emit selected C++20 helpers in declaration dependency order.
+(def xar-cpp-prelude-code (used)
+  (cat
+    (xar-cpp-prelude-base-types used)
+    (xar-cpp-prelude-dynamic-value used)
+    (xar-cpp-prelude-value-helpers used)
+    (xar-cpp-prelude-arithmetic used)
+    (xar-cpp-prelude-list-and-scalar used)
+    (xar-cpp-prelude-sequences used)
+    (xar-cpp-prelude-maps used)
+    (xar-cpp-prelude-control used)
+    (xar-cpp-prelude-text-and-bytes used)
+    (xar-cpp-prelude-runtime used)
+    (xar-cpp-prelude-variants used)))
 
 ;; Test whether byte `c` is a C++ identifier character (`[A-Za-z0-9_]`).
 (def xar-cpp-ident-byte-p (c)
