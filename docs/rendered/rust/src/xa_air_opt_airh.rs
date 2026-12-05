@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 153 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 154 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -315,7 +315,8 @@ pub fn xa_air_opt_h_rt_proven_fact(rtn: Val) -> Val {
         (rtn == "rt_f64_box") ||
         (rtn == "rt_b_f64_vec_ref") ||
         (rtn == "rt_b_f64_vec_sum") ||
-        (rtn == "rt_b_f64_vec_dot")) {
+        (rtn == "rt_b_f64_vec_dot") ||
+        (rtn == "rt_ffi_read_f64")) {
         vec!["kind", "f64"]
     } else if ((rtn == "rt_b_f64_to_str") ||
         (rtn == "rt_b_number_to_string") ||
@@ -333,7 +334,9 @@ pub fn xa_air_opt_h_rt_proven_fact(rtn: Val) -> Val {
         (rtn == "rt_str_range_to_str") ||
         (rtn == "rt_b_mmap_file") ||
         (rtn == "rt_b_read_file") ||
-        (rtn == "rt_b_bytes_concat")) {
+        (rtn == "rt_b_bytes_concat") ||
+        (rtn == "rt_b_bytes_byte") ||
+        (rtn == "rt_ffi_read_str")) {
         vec!["kind", "string"]
     } else if ((rtn == "rt_b_string_length") ||
         (rtn == "rt_b_vec_len") ||
@@ -347,8 +350,22 @@ pub fn xa_air_opt_h_rt_proven_fact(rtn: Val) -> Val {
         (rtn == "rt_b_bytes_skip_ws") ||
         (rtn == "rt_b_bytes_scan_atom") ||
         (rtn == "rt_b_bytes_find_byte") ||
-        (rtn == "rt_b_bytes_u32_at")) {
+        (rtn == "rt_b_bytes_u32_at") ||
+        (rtn == "rt_b_bytes_find_json_special") ||
+        (rtn == "rt_b_bytes_skip_json_ws") ||
+        (rtn == "rt_b_bytes_find_byte_in") ||
+        (rtn == "rt_b_bytes_find_non_ascii") ||
+        (rtn == "rt_ffi_read_u8") ||
+        (rtn == "rt_ffi_memcpy") ||
+        (rtn == "rt_ffi_memset") ||
+        (rtn == "rt_ffi_find_json_special") ||
+        (rtn == "rt_ffi_skip_json_ws") ||
+        (rtn == "rt_ffi_copy_at")) {
         "fix"
+    } else if ((rtn == "rt_ffi_write_i64") || (rtn == "rt_ffi_write_u8") || (rtn == "rt_ffi_write_f64")) {
+        vec!["tag", 7]
+    } else if (rtn == "rt_ffi_read_i64_vec") {
+        vec!["kind", "i64-vec"]
     } else if ((rtn == "rt_b_make_map") ||
         (rtn == "rt_b_map_put") ||
         (rtn == "rt_fbip_map_put") ||
@@ -369,7 +386,8 @@ pub fn xa_air_opt_h_rt_proven_fact(rtn: Val) -> Val {
         (rtn == "rt_b_f64_vec_mul") ||
         (rtn == "rt_b_f64_vec_scale") ||
         (rtn == "rt_b_f64_vec_axpy") ||
-        (rtn == "rt_fbip_f64_vec_axpy")) {
+        (rtn == "rt_fbip_f64_vec_axpy") ||
+        (rtn == "rt_ffi_read_f64_vec")) {
         vec!["kind", "f64-vec"]
     } else {
         None
@@ -2366,7 +2384,7 @@ pub fn xa_air_opt_h_inline_acyclic_p(blocks: Val, blkidx: Val) -> Val {
 
 /// Validates the instruction budget (`max-insts` whole-callee cap), presence of at least one return, and clone
 /// safety of a DAG candidate. Multiple `ret` blocks are allowed: `xa-air-opt-h-inline-clone-term` converts each
-/// into a `jump post-bname <retval>`, so all rets converge on the caller's split continuation block.
+/// into a jump passing all return values to the caller's split continuation block.
 pub fn xa_air_opt_h_inline_multi_blks_ok_p(blocks: Val, b: Val, nb: Val, nrets: Val, valtbl: Val, blkidx: Val, data_kinds: Val, tot_insts: Val, ret_count: Val, max_insts: Val) -> Val {
     if (b >= nb) {
         (ret_count >= 1)
@@ -2393,7 +2411,7 @@ pub fn xa_air_opt_h_inline_multi_blks_ok_p(blocks: Val, b: Val, nb: Val, nrets: 
 /// Classifies a small leaf or bounded acyclic decision tree for inlining under the caller's growth budget. The raised
 /// `320`-inst multi-block instruction cap and the 7..48-block window apply only to pure (`caps == 0`) callees (paired
 /// with a 360-inst pure caller budget in `xa-air-opt-h-inline-insts`); impure callees keep the original `<= 35`
-/// per-callee cap and the `<= 6`-block window.
+/// per-callee cap and the `<= 6`-block window. Multi-value DAGs have their own 12-block, 64-instruction ceiling.
 pub fn xa_air_opt_h_inline_callee_ok_p(fn_: Val, data_kinds: Val) -> Val {
     if al_truthy(&(xa_air_opt_h_inline_fn_forbidden_attr_p(fn_))) {
         None
@@ -2403,7 +2421,7 @@ pub fn xa_air_opt_h_inline_callee_ok_p(fn_: Val, data_kinds: Val) -> Val {
         let valtbl = xa_air_fn_valtbl(fn_);
         let nrets = xa_list_len(xa_air_fn_rets(fn_));
         let pure_p = (xa_air_fn_caps(fn_) == 0);
-        let max_insts = (if al_truthy(&(pure_p)) { 320 } else { 35 });
+        let max_insts = (if al_truthy(&(pure_p)) { (if (nrets > 1) { 64 } else { 320 }) } else { 35 });
         if (nb == 1) {
             let blk0 = blocks[0];
             let insts = xa_air_blk_insts(blk0);
@@ -2429,7 +2447,9 @@ pub fn xa_air_opt_h_inline_callee_ok_p(fn_: Val, data_kinds: Val) -> Val {
             } else {
                 None
             }
-        } else if ((nb >= 2) && (nrets <= 1) && ((al_truthy(&(pure_p)) && (nb <= 48)) || (nb <= 6))) {
+        } else if ((nb >= 2) &&
+            (nrets <= 4) &&
+            ((al_truthy(&(pure_p)) && (nb <= (if (nrets > 1) { 12 } else { 48 }))) || (nb <= 6))) {
             let blk0 = blocks[0];
             let blkidx = xa_air_fn_blkidx(fn_);
             if (xa_list_len(xa_air_blk_params(blk0)) == xa_list_len(xa_air_fn_params(fn_))) {
@@ -2810,8 +2830,18 @@ pub fn xa_air_opt_h_inline_clone_blks_rpo(crpo: Val, cblocks: Val, bname_map: Va
     }
 }
 
-/// Scans a caller block to inline eligible direct calls (enforcing caps, noinline, unique facts, types, and the 200-inst cap),
-/// splicing single-block leaves inline and splitting the block around cloned multi-block DAG callees.
+/// Makes one continuation parameter per call result; instruction-wide facts are only carried for scalar calls.
+pub fn xa_air_opt_h_inline_post_params(dsts: Val, facts: Val, acc: Val) -> Val {
+    if dsts.is_none() {
+        reverse(acc)
+    } else {
+        let d0 = head(dsts);
+        xa_air_opt_h_inline_post_params(tail(dsts), None, cons(vec![xa_air_v_dst_name(d0), xa_air_v_dst_type(d0), facts], acc))
+    }
+}
+
+/// Splices eligible direct calls or splits the caller block around a cloned DAG, enforcing call guards,
+/// types and a caller growth budget of 360 for pure callees or 200 for impure ones.
 pub fn xa_air_opt_h_inline_insts(insts: Val, i: Val, n: Val, caller_name: Val, caller_caps: Val, cand_map: Val, cur_bid: Val, cur_bname: Val, cur_bparams: Val, cur_battrs: Val, orig_nb: Val, used_names: Val, cur_vt: Val, cnt: Val, used_bnames: Val, b_cnt: Val, next_bid: Val, ret_subst: Val, added: Val, blks_m: Val, extra_blks_m: Val, acc: Val, chg: Val) -> Val {
     if (i >= n) {
         vec![
@@ -2845,6 +2875,7 @@ pub fn xa_air_opt_h_inline_insts(insts: Val, i: Val, n: Val, caller_name: Val, c
                 pairp(args) &&
                 al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym")) &&
                 (!(al_truthy(&(xa_air_v_has_attr_p(attrs, "noinline"))))) &&
+                (!(al_truthy(&(xa_air_v_has_attr_p(attrs, "ret-guard"))))) &&
                 (!(al_truthy(&(xa_air_v_has_attr_p(attrs, "cap"))))) &&
                 (!(al_truthy(&(xa_air_v_has_attr_p(attrs, "caps"))))) &&
                 (!(al_truthy(&(xa_air_v_has_fact_p(xa_air_inst_facts(ins), "unique"))))) &&
@@ -2882,20 +2913,11 @@ pub fn xa_air_opt_h_inline_insts(insts: Val, i: Val, n: Val, caller_name: Val, c
                 xa_air_opt_h_inline_count_insts_blks(cblocks, 0, cnb, 0)
             };
             let est_max = al_wrap((tot_cni + al_wrap((xa_list_len(cargs) + al_wrap((xa_list_len(dsts) + cnb))))));
-            let rets_ok = if (cnb == 1) {
-                (xa_list_len(dsts) == xa_list_len(xa_air_term_args(xa_air_blk_term(cblk0))))
-            } else {
-                ((xa_list_len(dsts) <= 1) && (xa_list_len(dsts) == xa_list_len(xa_air_fn_rets(callee))))
-            };
             let caller_budget = (if (callee_caps == 0) { 360 } else { 200 });
             let can_inline = if al_truthy(&(xa_air_cap_allowed_p(callee_caps, caller_caps))) {
                 if (al_wrap((added + est_max)) <= caller_budget) {
                     if al_truthy(&(xa_air_opt_h_inline_args_match_p(cargs, cparams, cur_vt))) {
-                        if al_truthy(&(rets_ok)) {
-                            xa_air_opt_h_inline_dsts_match_p(dsts, xa_air_fn_rets(callee))
-                        } else {
-                            None
-                        }
+                        xa_air_opt_h_inline_dsts_match_p(dsts, xa_air_fn_rets(callee))
                     } else {
                         None
                     }
@@ -2956,14 +2978,7 @@ pub fn xa_air_opt_h_inline_insts(insts: Val, i: Val, n: Val, caller_name: Val, c
                 let ex2 = nth(5, clb);
                 let post_bid = next_bid1;
                 let next_bid2 = al_wrap((post_bid + 1));
-                let post_params = if pairp(dsts) {
-                    {
-                        let d0 = head(dsts);
-                        vec![vec![xa_air_v_dst_name(d0), xa_air_v_dst_type(d0), xa_air_inst_facts(ins)]]
-                    }
-                } else {
-                    None
-                };
+                let post_params = xa_air_opt_h_inline_post_params(dsts, (if tail(dsts).is_none() { xa_air_inst_facts(ins) } else { None }), None);
                 let net_added = al_wrap((tot_cni + al_wrap((bp_emit + cnb))));
                 xa_air_opt_h_inline_insts(insts, al_wrap((i + 1)), n, caller_name, caller_caps, cand_map, post_bid, post_bn, post_params, None, orig_nb, u2, vt2, cnt2, ub2, bc2, next_bid2, ret_subst, al_wrap((added + net_added)), blks_m1, ex2, None, true)
             }
