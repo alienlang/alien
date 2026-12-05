@@ -8103,7 +8103,16 @@ xa_acr_reactor_tcp_routines() ->
                                                 [continue]
                                             ]
                                         ],
-                                        ['if', ['==', rc, 0], [progn, ['set!', eof, 1], [continue]]],
+                                        [
+                                            'if',
+                                            ['==', rc, 0],
+                                            [
+                                                'if',
+                                                ['or', ['==', [call, "rt_acr_tcp_fd_live_p", sh], 0], ['==', [call, "rt_acr_tcp_fd_live_p", th], 0]],
+                                                [progn, ['set!', ok, 0], [break]],
+                                                [progn, ['set!', eof, 1], [continue]]
+                                            ]
+                                        ],
                                         ['if', ['<', rc, 0], [progn, ['set!', ok, 0], [break]]],
                                         ['set!', inpipe, rc]
                                     ]

@@ -4158,7 +4158,12 @@
                           (set! deadline d2)
                           (if (<= wr 0) (set! ok 0)))
                         (continue)))
-                    (if (== rc 0) (progn (set! eof 1) (continue)))
+                    ;; Local shutdown on either handle can look like peer EOF. Check CLOSING while both slots stay borrowed.
+                    (if (== rc 0)
+                      (if (or (== (call "rt_acr_tcp_fd_live_p" sh) 0)
+                              (== (call "rt_acr_tcp_fd_live_p" th) 0))
+                        (progn (set! ok 0) (break))
+                        (progn (set! eof 1) (continue))))
                     (if (< rc 0) (progn (set! ok 0) (break)))
                     (set! inpipe rc))))
               (let ((rc i64 (call "rt_acr_sys_splice" pr 0 fd 0 inpipe 3)))

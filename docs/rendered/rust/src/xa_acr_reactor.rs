@@ -13972,7 +13972,16 @@ fn xa_acr_reactor_tcp_routines() -> Val {
                                         vec![
                                             sym("if"),
                                             vec![sym("=="), sym("rc"), 0],
-                                            vec![sym("progn"), vec![sym("set!"), sym("eof"), 1], vec![sym("continue")]]
+                                            vec![
+                                                sym("if"),
+                                                vec![
+                                                    sym("or"),
+                                                    vec![sym("=="), vec![sym("call"), "rt_acr_tcp_fd_live_p", sym("sh")], 0],
+                                                    vec![sym("=="), vec![sym("call"), "rt_acr_tcp_fd_live_p", sym("th")], 0]
+                                                ],
+                                                vec![sym("progn"), vec![sym("set!"), sym("ok"), 0], vec![sym("break")]],
+                                                vec![sym("progn"), vec![sym("set!"), sym("eof"), 1], vec![sym("continue")]]
+                                            ]
                                         ],
                                         vec![
                                             sym("if"),
