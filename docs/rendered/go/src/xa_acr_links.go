@@ -996,6 +996,106 @@ func xaAcrLinksRoutines() any {
 		},
 		[]any{
 			alSym("routine"),
+			"rt_acr_pid_alive",
+			[]any{[]any{alSym("target_pid_val"), alSym("val")}},
+			alSym("->"),
+			[]any{alSym("val")},
+			[]any{alSym("call-void"), "rt_w1s_chk_cap", 32},
+			[]any{
+				alSym("let"),
+				[]any{[]any{alSym("wp"), alSym("i64"), []any{alSym("val->i64"), alSym("target_pid_val")}}},
+				[]any{
+					alSym("if"),
+					[]any{
+						alSym("or"),
+						[]any{alSym("!="), []any{alSym("and"), alSym("wp"), 7}, 5},
+						[]any{
+							alSym("!="),
+							[]any{
+								alSym("and"),
+								[]any{
+									alSym("load"),
+									alSym("i64"),
+									[]any{alSym("i64->ptr"), []any{alSym("-"), alSym("wp"), 5}},
+									0,
+								},
+								248,
+							},
+							72,
+						},
+					},
+					[]any{
+						alSym("progn"),
+						[]any{alSym("call-void"), "rt_fatal_str", []any{alSym("data"), "acr_d_msg_not_pid"}},
+						[]any{alSym("ret"), []any{nil}},
+					},
+				},
+				[]any{
+					alSym("let*"),
+					[]any{
+						[]any{
+							alSym("raw_pid"),
+							alSym("i64"),
+							[]any{
+								alSym("load"),
+								alSym("i64"),
+								[]any{alSym("i64->ptr"), []any{alSym("-"), alSym("wp"), 5}},
+								8,
+							},
+						},
+						[]any{alSym("dst_node"), alSym("i64"), []any{alSym("shr"), alSym("raw_pid"), 32}},
+						[]any{alSym("dst_local"), alSym("i64"), []any{alSym("and"), alSym("raw_pid"), 4294967295}},
+						[]any{
+							alSym("my_node"),
+							alSym("i64"),
+							[]any{
+								alSym("load-acq"),
+								alSym("i64"),
+								[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "rt_node_id"}},
+								0,
+							},
+						},
+					},
+					[]any{
+						alSym("if"),
+						[]any{
+							alSym("and"),
+							[]any{alSym("!="), alSym("dst_node"), alSym("my_node")},
+							[]any{alSym("!="), alSym("dst_node"), 0},
+						},
+						[]any{alSym("ret"), []any{alSym("true")}},
+					},
+					[]any{
+						alSym("let"),
+						[]any{
+							[]any{
+								alSym("target"),
+								alSym("i64"),
+								[]any{alSym("call"), "rt_acr_tbl_lookup", alSym("dst_local")},
+							},
+						},
+						[]any{alSym("if"), []any{alSym("=="), alSym("target"), 0}, []any{alSym("ret"), []any{nil}}},
+						[]any{
+							alSym("let"),
+							[]any{
+								[]any{
+									alSym("live"),
+									alSym("i64"),
+									[]any{alSym("load-acq"), alSym("i64"), []any{alSym("i64->ptr"), alSym("target")}, 88},
+								},
+							},
+							[]any{alSym("call-void"), "rt_acr_desc_release", alSym("target")},
+							[]any{
+								alSym("ret"),
+								[]any{alSym("if"), []any{alSym("!="), alSym("live"), 0}, []any{alSym("true")}, []any{nil}},
+							},
+						},
+					},
+				},
+			},
+		},
+		[]any{
+			alSym("routine"),
 			"rt_acr_trap_exit",
 			[]any{[]any{alSym("flag_val"), alSym("val")}},
 			alSym("->"),
@@ -3071,6 +3171,7 @@ func xaAcrLinksExpectedSigs() any {
 		[]any{"rt_acr_otp_deliver_exit_sym", []any{"i64", "i64", "i64"}, nil},
 		[]any{"rt_acr_link", []any{"val"}, []any{"val"}},
 		[]any{"rt_acr_unlink", []any{"val"}, []any{"val"}},
+		[]any{"rt_acr_pid_alive", []any{"val"}, []any{"val"}},
 		[]any{"rt_acr_trap_exit", []any{"val"}, []any{"val"}},
 		[]any{"rt_acr_exit_signal", []any{"val", "val"}, []any{"val"}},
 		[]any{"rt_acr_propagate_links", []any{"i64", "i64"}, nil},
