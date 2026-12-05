@@ -27,6 +27,7 @@
           servetelemetry-lat-buf servetelemetry-lat-cap
           servetelemetry-lat-head servetelemetry-lat-count
           parse-predict-request parse-predict-request-opts
+          validate-predict-request-for-cfg
           logits-to-probs format-predict-response format-error-response
           parse-reload-request
           dlrm-cfg-to-config-map parse-dlrm-config-map validate-dlrm-bundle-weights
@@ -311,6 +312,85 @@
   ;; Parses and validates a /v1/predict JSON body with default max batch size 256.
   (def parse-predict-request ((json-str str) (num-dense i64) (num-sparse i64)) -> (pair sym any)
     (parse-predict-request-opts json-str num-dense num-sparse 256 nil))
+
+  ;; Verifies every dense f64 feature in xs is finite and within finite IEEE-754 f32 range.
+  (def- validate-dense-list-loop ((xs (list f64)) (idx i64)) -> (pair sym any)
+    (if (null xs)
+      (cons 'ok t)
+      (let ((v (car xs)))
+        (if (and (num/f64-finite-p v) (num/f64-finite-p (num/f32-round v)))
+          (validate-dense-list-loop (cdr xs) (fx+ idx 1))
+          (cons 'err (cat "dense[" (str idx) "]: float value overflows finite f32 range"))))))
+
+  ;; Verifies every sparse ID in a single bag is non-negative and within table vocab bounds.
+  (def- validate-sparse-ids-loop ((ids (list i64)) (vocab i64) (tidx i64) (idx i64)) -> (pair sym any)
+    (if (null ids)
+      (cons 'ok t)
+      (let ((el (car ids)))
+        (cond
+          ((fx< el 0)
+           (cons 'err (cat "sparse[" (str tidx) "][" (str idx) "]: sparse ID must be non-negative")))
+          ((and (fx> vocab 0) (fx>= el vocab))
+           (cons 'err (cat "sparse[" (str tidx) "][" (str idx) "]: sparse ID " (str el)
+                           " out of table range [0, " (str vocab) ")")))
+          (t (validate-sparse-ids-loop (cdr ids) vocab tidx (fx+ idx 1)))))))
+
+  ;; Verifies all sparse bags of one item against table-sizes bounds.
+  (def- validate-sparse-bags-loop ((bags (list (list i64))) (tsizes (? (list i64)))
+                                   (tidx i64)) -> (pair sym any)
+    (if (null bags)
+      (cons 'ok t)
+      (let ((bag (car bags))
+            (vocab (if (pairp tsizes) (car tsizes) 0))
+            (next-ts (if (pairp tsizes) (cdr tsizes) nil)))
+        (if (fx> (len bag) 4096)
+          (cons 'err (cat "sparse[" (str tidx) "]: bag length exceeds maximum 4096"))
+          (let ((rb (validate-sparse-ids-loop bag vocab tidx 0)))
+            (if (eq (car rb) 'err)
+              rb
+              (validate-sparse-bags-loop (cdr bags) next-ts (fx+ tidx 1))))))))
+
+  ;; Re-validates every PredictItem against target dense count, sparse table count, and vocab bounds.
+  (def- validate-predict-items-loop ((items (list PredictItem)) (num-dense i64) (num-sparse i64)
+                                     (table-sizes (? (list i64))) (idx i64)) -> (pair sym any)
+    (if (null items)
+      (cons 'ok t)
+      (let* ((it (car items))
+             (dn (predictitem-dense it))
+             (sp (predictitem-sparse it)))
+        (cond
+          ((not (fx= (len dn) num-dense))
+           (cons 'err (cat "items[" (str idx) "]: predict item 'dense' length mismatch: expected "
+                           (str num-dense) ", got " (str (len dn)))))
+          ((not (fx= (len sp) num-sparse))
+           (cons 'err (cat "items[" (str idx) "]: predict item 'sparse' table count mismatch: expected "
+                           (str num-sparse) ", got " (str (len sp)))))
+          (t
+           (let ((rd (validate-dense-list-loop dn 0)))
+             (if (eq (car rd) 'err)
+               (cons 'err (cat "items[" (str idx) "]: " (str (cdr rd))))
+               (let ((rs (validate-sparse-bags-loop sp table-sizes 0)))
+                 (if (eq (car rs) 'err)
+                   (cons 'err (cat "items[" (str idx) "]: " (str (cdr rs))))
+                   (validate-predict-items-loop (cdr items) num-dense num-sparse table-sizes (fx+ idx 1)))))))))))
+
+  ;; Re-validates a parsed PredictRequest against a target model config (e.g., after an atomic hot reload).
+  (def validate-predict-request-for-cfg ((req PredictRequest) (num-dense i64) (num-sparse i64)
+                                         (max-items i64) (table-sizes (? (list i64)))) -> (pair sym any)
+    (let* ((items (predictrequest-items req))
+           (n (len items)))
+      (cond
+        ((or (fx<= num-dense 0) (fx<= num-sparse 0) (fx<= max-items 0))
+         (cons 'err "invalid server feature or batch configuration"))
+        ((and (not (null table-sizes)) (not (valid-table-sizes-loop table-sizes num-sparse)))
+         (cons 'err "invalid server table-sizes configuration"))
+        ((fx<= n 0)
+         (cons 'err "'items' must be non-empty"))
+        ((fx> n max-items)
+         (cons 'err (cat "'items' count " (str n) " exceeds maximum " (str max-items))))
+        (t
+         (let ((rv (validate-predict-items-loop items num-dense num-sparse table-sizes 0)))
+           (if (eq (car rv) 'err) rv (cons 'ok req)))))))
 
   ;; Applies numerically stable sigmoid to a list of logits, returning probabilities in [0, 1].
   (def- logits-to-probs-loop ((xs (list f64)) (acc (list f64))) -> (list f64)

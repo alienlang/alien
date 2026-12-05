@@ -2514,6 +2514,80 @@
               r
               (lower-cpu-fused! sess hint (cdr ts) (cddr r) (cons (cadr r) refs-rev))))))))
 
+  ;; Checks whether an offset list equals [0, step, 2*step, ..., B*step].
+  (def- uniform-offsets-loop ((xs (list any)) (expected i64) (step i64)) -> bool
+    (cond
+      ((null xs) t)
+      ((and (numberp (car xs)) (not (f64p (car xs))) (fx= (car xs) expected))
+       (uniform-offsets-loop (cdr xs) (fx+ expected step) step))
+      (t nil)))
+
+  ;; Builds the (S, S) i64 Toeplitz index map i - j + S - 1 for expanding a (1|H, 2*S - 1) bias on CUDA.
+  (def- cuda-hstu-toeplitz-idx ((i i64) (j i64) (s i64) (acc (list i64))) -> (list i64)
+    (cond
+      ((fx>= i s) (reverse acc))
+      ((fx>= j s) (cuda-hstu-toeplitz-idx (fx+ i 1) 0 s acc))
+      (t (cuda-hstu-toeplitz-idx i (fx+ j 1) s (cons (fx+ (fx- i j) (fx- s 1)) acc)))))
+
+  ;; Decomposes uniform-sequence hstu-attn-fwd into portable CUDA tensor ops (cuBLAS GEMM/BMM + PTX kernels)
+  ;; so recsys/hstu-layer-fwd and hstu-stack-fwd run seamlessly on CUDA without regressing CPU CR1-W7 fusion.
+  (def- try-decompose-cuda-hstu-fwd ((tn ten/Tensor) (inputs (list ten/Tensor))
+                                     (attrs (list any))) -> (? ten/Tensor)
+    (let* ((q (car inputs))
+           (k (car (cdr inputs)))
+           (v (car (cdr (cdr inputs))))
+           (offs (car (cdr (cdr (cdr inputs)))))
+           (rel-bias-opt (if (pairp (cdr (cdr (cdr (cdr inputs)))))
+                           (car (cdr (cdr (cdr (cdr inputs)))))
+                           nil))
+           (qsh (ten/tensor-shape q))
+           (total-l (car qsh))
+           (h (list-nth-i64 qsh 1))
+           (d (list-nth-i64 qsh 2))
+           (b (fx- (ten/tensor-numel offs) 1))
+           (scale (car attrs))
+           (norm-mode (car (cdr attrs)))
+           (causal-p (car (cdr (cdr attrs))))
+           (max-s (car (cdr (cdr (cdr attrs)))))
+           (dt (ten/tensor-dtype tn)))
+      (if (and (fx>= b 1)
+               (fx> max-s 0)
+               (fx= total-l (fx* b max-s))
+               (or (fx= norm-mode 0) (fx= norm-mode 1) (fx= norm-mode 2))
+               (ten/tensor-is-pure-p offs)
+               (uniform-offsets-loop (ten/tensor-to-list offs) 0 max-s))
+        (let* ((s max-s)
+               (q4 (ten/t-transpose (ten/t-reshape (ten/t-contiguous q) (list b s h d)) 1 2))
+               (k4 (ten/t-transpose (ten/t-reshape (ten/t-contiguous k) (list b s h d)) 1 2))
+               (v4 (ten/t-transpose (ten/t-reshape (ten/t-contiguous v) (list b s h d)) 1 2))
+               (raw (ops/t-matmul q4 (ten/t-transpose k4 -2 -1)))
+               (scaled (if (f64= scale 1.0) raw (ops/t-mul raw (ten/tensor-full '() dt scale))))
+               (biased
+                 (cond
+                   ((null rel-bias-opt) scaled)
+                   ((fx= (ten/tensor-rank rel-bias-opt) 4)
+                    (ops/t-add scaled rel-bias-opt))
+                   ((fx= (ten/tensor-rank rel-bias-opt) 2)
+                    (let* ((bsh (ten/tensor-shape rel-bias-opt))
+                           (ids (ten/tensor-from-i64-list (list s s) (cuda-hstu-toeplitz-idx 0 0 s nil)))
+                           (g (ops/t-embedding (ten/t-contiguous (ten/t-transpose rel-bias-opt 0 1)) ids))
+                           (b4 (ten/t-reshape (ten/t-contiguous (ten/t-permute g '(2 0 1)))
+                                              (list 1 (car bsh) s s))))
+                      (ops/t-add scaled b4)))
+                   (t nil))))
+          (if (null biased)
+            nil
+            (let* ((norm-div (if (fx= norm-mode 2) (f64sqrt (f64 s)) (f64 s)))
+                   (silu-attn (ops/t-div (ops/t-silu biased) (ten/tensor-full '() dt norm-div)))
+                   (attn (if causal-p
+                           (let* ((zero (ten/tensor-full '() dt 0.0))
+                                  (cm (ops/t-cast (ops/t-ge (ops/t-tril-mask s dt) zero) dt)))
+                             (ops/t-mul silu-attn cm))
+                           silu-attn))
+                   (av4 (ops/t-matmul attn v4)))
+              (ten/t-reshape (ten/t-contiguous (ten/t-transpose av4 1 2)) (list total-l h d)))))
+        nil)))
+
   ;; Lowers a Tensor node in deterministic topological order with 120-bit ID memoization.
   (def- lower-node! ((sess rt/RtSession) (tn ten/Tensor) (st LowerState)) -> (pair sym any) (!io !fs !net !try)
     (let* ((key (ten/tensor-id tn))
@@ -2613,6 +2687,16 @@
                   (let* ((ref (car (cdr ro)))
                          (st2 (memo-put (cdr (cdr ro)) key ref)))
                     (cons 'ok (cons ref st2))))))
+             ((and (lowerstate-is-cuda st) (eq op 'hstu-attn-fwd))
+              (let ((dec (try-decompose-cuda-hstu-fwd tn inputs attrs)))
+                (if (null dec)
+                  (cons 'err (cons "ml-run!: HSTU_ATTN_FWD on CUDA requires uniform sequence offsets" st))
+                  (let ((r (lower-node! sess dec st)))
+                    (if (eq (car r) 'err)
+                      r
+                      (let* ((ref (car (cdr r)))
+                             (st2 (memo-put (cdr (cdr r)) key ref)))
+                        (cons 'ok (cons ref st2))))))))
              ((and (lowerstate-is-cuda st) (eq op 'sum))
               (let ((rdw (try-lower-cuda-dw-gemm! sess tn (car inputs) (car attrs) st)))
                 (cond
