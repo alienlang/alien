@@ -1,3 +1,4 @@
+#include <unistd.h>
 /* tests/multi_target/android/actors_lib_host.c -- host for actors_lib.aln: 32 stock actors, 4 actors left parked in
  * recv, then alien_lib_shutdown must stop and join every actor pthread (shutdown 0, thread count back to the
  * pre-init value). */
