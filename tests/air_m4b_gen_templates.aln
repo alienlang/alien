@@ -594,25 +594,78 @@
 (def xa-air-m4b-gen-bucket (k acc)
   (let ((b (xa-sb-get-val k acc))) (if (null b) nil (reverse b))))
 
-;; Encode one shard's rows into its self-contained table text (its own dictionary, pool and records), so routines of
-;; other shards never shift its indices. An empty shard gets the empty table the live path reads as "no records".
-(def xa-air-m4b-gen-shard-text (rows)
-  (if (null rows)
+;; Encode one shard's rows into its self-contained table text (its own dictionary, pool, link line and records), so
+;; routines of other shards never shift its indices. The link line's labels are interned after every record's, so they
+;; never renumber a record. A shard with neither rows nor first-position names gets the empty table the live path reads
+;; as "no records".
+(def xa-air-m4b-gen-shard-text (rows fa als)
+  (if (and (null rows) (null fa))
     ""
     (let* ((counts (xa-air-m4b-gen-count-rows rows (map)))
            (enc1 (xa-air-m4b-gen-records rows nil counts (xa-air-m4b-gen-table) (xa-air-m4b-gen-table) nil))
            (enc (xa-air-m4b-gen-records rows t counts (nth 1 enc1) (nth 2 enc1) (car enc1)))
-           (dict-line (string-join (reverse (nth 2 (nth 1 enc))) " "))
+           (lk (xa-air-m4b-gen-link-line fa als (nth 1 enc)))
+           (dict-line (string-join (reverse (nth 2 (cdr lk))) " "))
            (pool-line (string-join (xa-air-m4b-gen-pool-lines (reverse (nth 2 (nth 2 enc))) nil) " ")))
-      (bytes-concat (list dict-line "\n" pool-line "\n" (string-join (car enc) "\n") "\n")))))
+      (bytes-concat (list dict-line "\n" pool-line "\n" (car lk) "\n"
+                          (if (null (car enc)) "" (cat (string-join (car enc) "\n") "\n")))))))
 
-;; Build the per-shard plan (name rows lives text) in shard order.
-(def xa-air-m4b-gen-plan (groups buckets lbuckets k acc)
+;; Intern labels in order. Returns (reversed two-character indices . dict).
+(def xa-air-m4b-gen-intern-all (labels dict acc)
+  (if (null labels)
+    (cons acc dict)
+    (let ((d (xa-air-m4b-gen-intern (xa-air-m4b-gen-label (car labels)) dict)))
+      (xa-air-m4b-gen-intern-all (cdr labels) (cdr d) (cons (xa-air-m4b-gen-idx (car d)) acc)))))
+
+;; Encode (routine . alias) pairs as ~ROUTINE ALIAS tokens. Returns (reversed tokens . dict).
+(def xa-air-m4b-gen-alias-toks (als dict acc)
+  (if (null als)
+    (cons acc dict)
+    (let* ((c (xa-air-m4b-gen-intern (xa-air-m4b-gen-label (car (car als))) dict))
+           (a (xa-air-m4b-gen-intern (xa-air-m4b-gen-label (cdr (car als))) (cdr c))))
+      (xa-air-m4b-gen-alias-toks (cdr als) (cdr a)
+        (cons (cat "~" (xa-air-m4b-gen-idx (car c)) (xa-air-m4b-gen-idx (car a))) acc)))))
+
+;; Encode a shard's link line: = and its first-position routine names as dictionary indices, then one ~ROUTINE ALIAS
+;; token per (entry ...) alias of a routine whose record the shard holds. Returns (line . dict).
+(def xa-air-m4b-gen-link-line (fa als dict)
+  (let* ((nr (xa-air-m4b-gen-intern-all fa dict nil))
+         (ar (xa-air-m4b-gen-alias-toks als (cdr nr) nil)))
+    (cons (string-join (cons (cat "=" (xa-join-rev (car nr))) (reverse (car ar))) " ") (cdr ar))))
+
+;; Return (names . declared): a group's routine names in declaration order that no earlier group declared (their first
+;; positions in the merged runtime), and the declared-name set extended. Every group form must be a named routine.
+(def xa-air-m4b-gen-first-names (forms seen acc)
+  (if (null forms)
+    (cons (reverse acc) seen)
+    (let ((nm (xa-air-rt-routine-name (car forms))))
+      (cond
+        ((not (stringp nm)) (error "AIR M4b runtime routine group holds a form that is not a named routine"))
+        ((xa-sb-has-p nm seen) (xa-air-m4b-gen-first-names (cdr forms) seen acc))
+        (t (xa-air-m4b-gen-first-names (cdr forms) (xa-sb-put nm t seen) (cons nm acc)))))))
+
+;; Prepend (routine . alias) for each alias in ks onto acc.
+(def xa-air-m4b-gen-alias-pairs (nm ks acc)
+  (if (null ks) acc (xa-air-m4b-gen-alias-pairs nm (cdr ks) (cons (cons nm (car ks)) acc))))
+
+;; Collect (routine . alias) pairs for the (entry ...) aliases of the shard's routines, in record order.
+(def xa-air-m4b-gen-row-aliases (rows acc)
+  (if (null rows)
+    (reverse acc)
+    (let* ((row (car (car rows)))
+           (hdr (xa-air-rt-parse-routine-hdr (nth 9 row)))
+           (al (xa-air-rt-shake-reg-attr-aliases (nth 3 hdr) (car row) (map))))
+      (xa-air-m4b-gen-row-aliases (cdr rows) (xa-air-m4b-gen-alias-pairs (car row) (map-keys al) acc)))))
+
+;; Build the per-shard plan (name rows lives text) in shard order; `seen` holds the routines earlier groups declare.
+(def xa-air-m4b-gen-plan (groups buckets lbuckets k seen acc)
   (if (null groups)
     (reverse acc)
-    (let ((rows (xa-air-m4b-gen-bucket k buckets)))
-      (xa-air-m4b-gen-plan (cdr groups) buckets lbuckets (fx+ k 1)
-        (cons (list (car (car groups)) rows (xa-air-m4b-gen-bucket k lbuckets) (xa-air-m4b-gen-shard-text rows))
+    (let* ((rows (xa-air-m4b-gen-bucket k buckets))
+           (fa (xa-air-m4b-gen-first-names (cdr (car groups)) seen nil)))
+      (xa-air-m4b-gen-plan (cdr groups) buckets lbuckets (fx+ k 1) (cdr fa)
+        (cons (list (car (car groups)) rows (xa-air-m4b-gen-bucket k lbuckets)
+                    (xa-air-m4b-gen-shard-text rows (car fa) (xa-air-m4b-gen-row-aliases rows nil)))
           acc)))))
 
 ;; Collect the shard table texts in shard order, as xa-air-m4b-tmpl-index expects them.
@@ -644,6 +697,82 @@
     (reverse acc)
     (xa-air-m4b-gen-regions-loop (cdr plan) (cons (cons (car (car plan)) (xa-air-m4b-gen-shard-region (car plan))) acc))))
 
+;; Return the routine names of raw forms, in order.
+(def xa-air-m4b-gen-routine-names (forms acc)
+  (if (null forms)
+    (reverse acc)
+    (xa-air-m4b-gen-routine-names (cdr forms) (cons (xa-air-rt-routine-name (car forms)) acc))))
+
+;; Return the entries of alias map m that name another routine (every routine also maps to itself).
+(def xa-air-m4b-gen-alias-only (keys m acc)
+  (if (null keys)
+    acc
+    (let ((v (xa-sb-get-val (car keys) m)))
+      (xa-air-m4b-gen-alias-only (cdr keys) m (if (equal v (car keys)) acc (xa-sb-put (car keys) v acc))))))
+
+;; Test whether two alias maps hold the same entries.
+(def xa-air-m4b-gen-same-map-p (a b)
+  (and (equal (map-keys a) (map-keys b)) (xa-air-m4b-gen-same-vals-p (map-keys a) a b)))
+
+;; Test whether maps a and b agree on every key of keys.
+(def xa-air-m4b-gen-same-vals-p (keys a b)
+  (cond
+    ((null keys) t)
+    ((equal (xa-sb-get-val (car keys) a) (xa-sb-get-val (car keys) b)) (xa-air-m4b-gen-same-vals-p (cdr keys) a b))
+    (t nil)))
+
+;; Test whether any alias is also a routine record name (the template walk resolves record names first).
+(def xa-air-m4b-gen-alias-clash-p (keys recs)
+  (cond
+    ((null keys) nil)
+    ((xa-sb-has-p (car keys) recs) t)
+    (t (xa-air-m4b-gen-alias-clash-p (cdr keys) recs))))
+
+;; Require the template-only runtime selection, alone and with a fused wave's runtime preparation `prep`, to reproduce
+;; the raw-form selection for one root set: the same live data records, the kept routines (as names) in the same order,
+;; the same fallback stubs and, from the prepared per-record closure lists, the same data closures.
+(def xa-air-m4b-gen-verify-select (u-refs bclos has-quos-p index bclo-tbl prep what)
+  (let* ((cmod (xa-cmod-new))
+         (fast (xa-air-m4b-select-rt-raw-indexed u-refs cmod nil bclos has-quos-p bclo-tbl index))
+         (fastp (xa-air-m4b-select-rt-raw-prep u-refs cmod nil bclos has-quos-p bclo-tbl index prep))
+         (slow (xa-air-m4b-select-rt-raw-indexed u-refs cmod nil bclos has-quos-p bclo-tbl nil))
+         (names (xa-air-m4b-gen-routine-names (nth 1 slow) nil))
+         (stubs (xa-air-m4b-nonjit-stubs-ir (nth 4 slow))))
+    (if (and (equal (nth 0 fast) (nth 0 slow))
+             (equal (nth 1 fast) names)
+             (equal (xa-air-m4b-nonjit-stubs-ir (nth 4 fast)) stubs)
+             (equal (nth 0 fastp) (nth 0 slow))
+             (equal (nth 1 fastp) names)
+             (equal (xa-air-m4b-nonjit-stubs-ir (nth 4 fastp)) stubs)
+             (pairp (nth 5 fastp))
+             (equal (xa-air-rt-bclo-refs-from-lists nil (car (nth 5 fastp)))
+                    (xa-air-rt-bclo-refs-from-fn-lists nil (nth 0 slow) nil bclo-tbl)))
+      t
+      (error (cat "AIR M4b template-only runtime selection differs from the raw-form selection (" what ")")))))
+
+;; Require the shards' link lines to reproduce the merged runtime's routine order and alias map, then check the
+;; template-only selection (alone and with a wave's runtime preparation over these tables) against the raw-form one
+;; for the static ELF roots, the JIT-call path, the sandbox re-walk, quoted data and the whole runtime.
+(def xa-air-m4b-gen-verify-link (index rforms aliases bclo-tbl)
+  (let* ((li (xa-air-m4b-tmpl-link-info index 0 nil (map)))
+         (names (xa-air-m4b-gen-routine-names rforms nil)))
+    (cond
+      ((null li) (error "AIR M4b template shard without a link line"))
+      ((not (equal (reverse (car li)) names))
+       (error "AIR M4b template link lines do not reproduce the merged runtime routine order"))
+      ((not (xa-air-m4b-gen-same-map-p (cdr li) (xa-air-m4b-gen-alias-only (map-keys aliases) aliases (map))))
+       (error "AIR M4b template link lines do not reproduce the runtime entry aliases"))
+      ((xa-air-m4b-gen-alias-clash-p (map-keys (cdr li)) (at index 3))
+       (error "AIR M4b runtime entry alias is also a routine name"))
+      (t
+       (let ((prep (xa-air-m4b-rt-prep-index (list nil nil) index)))
+         (and (xa-air-m4b-gen-verify-select nil nil nil index bclo-tbl prep "static ELF roots")
+              (xa-air-m4b-gen-verify-select (list "rt_b_xa_jit_call") (list "rt_clo_xa_jit_call") nil index bclo-tbl prep
+                "xa-jit-call")
+              (xa-air-m4b-gen-verify-select (list "rt_b_xa_jit_sandbox_isolated") nil t index bclo-tbl prep
+                "sandbox re-walk")
+              (xa-air-m4b-gen-verify-select names nil t index bclo-tbl prep "whole runtime")))))))
+
 ;; Build the generated region of every shard for the current compiler source, after requiring the combined index to
 ;; reproduce a live compile of each routine.
 (def xa-air-m4b-gen-regions ()
@@ -659,8 +788,10 @@
          (groups (xa-air-m4b-gen-shards))
          (owners (xa-air-m4b-gen-owners groups 0 (map)))
          (plan (xa-air-m4b-gen-plan groups (xa-air-m4b-gen-split-rows rows owners (map))
-                 (xa-air-m4b-gen-split-lives (cdr rl) owners (map)) 0 nil))
-         (_ok (xa-air-m4b-gen-verify rows (xa-air-m4b-tmpl-index (xa-air-m4b-gen-plan-texts plan nil)) ctx)))
+                 (xa-air-m4b-gen-split-lives (cdr rl) owners (map)) 0 (map) nil))
+         (index (xa-air-m4b-tmpl-index (xa-air-m4b-gen-plan-texts plan nil)))
+         (_ok (xa-air-m4b-gen-verify rows index ctx))
+         (_lk (xa-air-m4b-gen-verify-link index (nth 1 raw) aliases (at ctx 4))))
     (xa-air-m4b-gen-regions-loop plan nil)))
 
 ;; Encode the pool pieces in index order.

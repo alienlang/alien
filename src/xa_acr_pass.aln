@@ -55,6 +55,8 @@
         ((equal b "__acr_rt_udp_send_to") (list "rt_acr_udp_send_to" "io" 5))
         ((equal b "__acr_rt_udp_recv_from") (list "rt_acr_udp_recv_from" "io" 3))
         ((equal b "__acr_rt_udp_close") (list "rt_acr_udp_close" "io" 1))
+        ((equal b "__acr_rt_recv_i64_vec") (list "rt_acr_recv_i64_vec" "actors" 1))
+        ((equal b "__acr_rt_recv_f64_vec") (list "rt_acr_recv_f64_vec" "actors" 1))
         (t nil)))))
 
 ;; Map a direct call/tailcall target to the hook triple of a stub that xa-acr-p-fn-name-set approved, or nil
@@ -534,6 +536,16 @@
            (xa-acr-p-audit-ops-stk (if (pairp bref) (cons bref rest) rest) fn-name opstr)))
         (t (xa-acr-p-audit-ops-stk rest fn-name opstr))))))
 
+;; True when a call.rt attribute list carries the lowering's (send-move "i64-vec"|"f64-vec") mark, i.e. its
+;; message is a uniquely owned (`!i64-vec` / `!f64-vec`) packed vector the sender can no longer reach.
+(def- xa-acr-p-send-move-attr-p (attrs)
+  (cond
+    ((not (pairp attrs)) nil)
+    ((and (pairp (car attrs)) (equal (str (car (car attrs))) "send-move") (pairp (cdr (car attrs)))
+          (or (equal (nth 1 (car attrs)) "i64-vec") (equal (nth 1 (car attrs)) "f64-vec")))
+     t)
+    (t (xa-acr-p-send-move-attr-p (cdr attrs)))))
+
 ;; Audit and rewrite one AIR-L instruction of a function whose SSA value table is valtbl; returns
 ;; (cons new-inst delta-rewrites).
 (def- xa-acr-p-rw-inst (ins fn-name user-fns valtbl)
@@ -545,7 +557,9 @@
        (let ((tgt (xa-air-v-callee-name args)))
          (if (xa-acr-p-forbidden-sym-p tgt)
            (error (xa-cat4 "acr-pass: unsupported runtime call in " fn-name ": " tgt))
-           (let ((rw (xa-acr-p-rewrite-actor-rt tgt)))
+           (let ((rw (if (and (equal tgt "rt_b_send") (xa-acr-p-send-move-attr-p (xa-air-inst-attrs ins)))
+                       "rt_acr_send_move"
+                       (xa-acr-p-rewrite-actor-rt tgt))))
              (xa-acr-p-audit-ops-stk (if (pairp args) (cdr args) nil) fn-name opstr)
              (if (null rw)
                (cons ins 0)

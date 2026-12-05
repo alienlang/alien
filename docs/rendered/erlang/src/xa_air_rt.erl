@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 314 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 323 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_rt_kw_str/1, xa_air_rt_lbl_str/1, xa_air_rt_parse_ty/1, xa_air_rt_rev_map_vars/2, xa_air_rt_in_list_p/2, xa_air_rt_del_sym_loop/3, xa_air_rt_mk_st/3, xa_air_rt_st_open_p/1, xa_air_rt_st_bname/1, xa_air_rt_st_bparams/1, xa_air_rt_st_battrs/1, xa_air_rt_st_insts/1, xa_air_rt_st_fblks/1, xa_air_rt_st_vid/1, xa_air_rt_st_bid/1, xa_air_rt_st_used/1, xa_air_rt_st_sid/1, xa_air_rt_st_env/1, xa_air_rt_st_stys/1, xa_air_rt_st_svals/1, xa_air_rt_st_loops/1, xa_air_rt_st_target/1, xa_air_rt_st_sigs/1, xa_air_rt_st_rets/1, xa_air_rt_st_asids/1, xa_air_rt_st_with_cold/2, xa_air_rt_st_set_blk/7, xa_air_rt_st_set_ids/4, xa_air_rt_st_set_vars/6, xa_air_rt_st_set_svals/2, xa_air_rt_st_set_loops/2, xa_air_rt_fresh_name_loop/3, xa_air_rt_fresh_val/2, xa_air_rt_fresh_blk/2, xa_air_rt_open_blk/4, xa_air_rt_push_inst/2, xa_air_rt_close_blk/2, xa_air_rt_emit1_attrs/6, xa_air_rt_emit1/5, xa_air_rt_emit0_attrs/4, xa_air_rt_emit0/3, xa_air_rt_bind_slot/4, xa_air_rt_extract_bindings_names/2, xa_air_rt_shadow_env/2, xa_air_rt_scan_mut_loop/3, xa_air_rt_push_forms_acc/4, xa_air_rt_push_forms/3, xa_air_rt_push_impl_bodies/3, xa_air_rt_parse_param_list/2, xa_air_rt_parse_ret_list/2, xa_air_rt_parse_entry_names/2, xa_air_rt_parse_attrs/2, xa_air_rt_parse_routine_hdr/1, xa_air_rt_nogc_ext_p/1, xa_air_rt_default_sigs/0, xa_air_rt_scan_mod_sigs/2, xa_air_rt_s_form_p/2, xa_air_rt_s_name/1, xa_air_rt_s_binding/2, xa_air_rt_s_slice/2, xa_air_rt_s_mut_slice/2, xa_air_rt_s_params/4, xa_air_rt_s_zero/0, xa_air_rt_s_small_p/1, xa_air_rt_s_fact_add/4, xa_air_rt_s_fact_add_loop/6, xa_air_rt_s_fact_add_all/2, xa_air_rt_s_relax/3, xa_air_rt_s_dists_loop/3, xa_air_rt_s_dists/2, xa_air_rt_s_bound/3, xa_air_rt_s_direct_p/4, xa_air_rt_s_prove/4, xa_air_rt_s_rev/2, xa_air_rt_s_atoms/2, xa_air_rt_s_src_edges/3, xa_air_rt_s_feasible_p/1, xa_air_rt_s_split/5, xa_air_rt_s_elim_pair/3, xa_air_rt_s_elim_ins/3, xa_air_rt_s_elim/2, xa_air_rt_s_elim_all/2, xa_air_rt_s_shift/4, xa_air_rt_s_max/2, xa_air_rt_s_join_dst/5, xa_air_rt_s_join_src/5, xa_air_rt_s_common/3, xa_air_rt_s_join/2, xa_air_rt_s_join_all/2, xa_air_rt_s_mentions_p/2, xa_air_rt_s_assigned/2, xa_air_rt_s_room_p/3, xa_air_rt_s_room_keys/5, xa_air_rt_s_syms/2, xa_air_rt_s_flow_syms/2, xa_air_rt_s_value_syms/2, xa_air_rt_s_rel_add/3, xa_air_rt_s_rel_any_p/2, xa_air_rt_s_rel_flow/4, xa_air_rt_s_rel_binds/3, xa_air_rt_s_rel_pass/3, xa_air_rt_s_rel_fix/2, xa_air_rt_s_relevant/2, xa_air_rt_s_slice_syms/2, xa_air_rt_s_rel_map/2, xa_air_rt_s_rel_p/2, xa_air_rt_s_small_lit/1, xa_air_rt_s_lin_atom/2, xa_air_rt_s_lin_peel/2, xa_air_rt_s_lin_sum/4, xa_air_rt_s_lin/3, xa_air_rt_s_fact_lin/4, xa_air_rt_s_rel_lin/3, xa_air_rt_s_nonneg_p/2, xa_air_rt_s_cmp_facts/6, xa_air_rt_s_cmp_facts_lin/6, xa_air_rt_s_cond_facts/4, xa_air_rt_s_conj_facts/4, xa_air_rt_s_assign_if/4, xa_air_rt_s_assign/4, xa_air_rt_s_assign_lin/3, xa_air_rt_s_check_mode/5, xa_air_rt_s_provable/3, xa_air_rt_s_cands_ys/6, xa_air_rt_s_loop_cands/4, xa_air_rt_s_brk_elim/4, xa_air_rt_s_expr/4, xa_air_rt_s_bool_args/5, xa_air_rt_s_expr_type/3, xa_air_rt_s_binop_p/1, xa_air_rt_s_binop_target/1, xa_air_rt_s_shift_p/1, xa_air_rt_s_shift_cnt/1, xa_air_rt_s_bindings/5, xa_air_rt_s_let_bindings/8, xa_air_rt_s_sym_names/2, xa_air_rt_s_stmts/6, xa_air_rt_s_scope/4, xa_air_rt_s_arm/4, xa_air_rt_s_while_fix/5, xa_air_rt_s_stmt/4, xa_air_rt_s_expand/1, xa_air_rt_bin_alu_op/1, xa_air_rt_cmp_op/1, xa_air_rt_fbin_op/1, xa_air_rt_fcmp_op/1, xa_air_rt_target_chain/1, xa_air_rt_target_apple_p/1, xa_air_rt_target_windows_p/1, xa_air_rt_target_pal_sys_p/1, xa_air_rt_sys_pal_name/1, xa_air_rt_apple_sys_pal_name/1, xa_air_rt_find_impl_arm/2, xa_air_rt_pick_impl_chain/2, xa_air_rt_pick_impl/2, xa_air_rt_sids_ops/3, xa_air_rt_diff_sids_loop/4, xa_air_rt_mk_blk_params/6, xa_air_rt_patch_last_jump/4, xa_air_rt_patch_fblks_loop/5, xa_air_rt_close_with_jump/3, xa_air_rt_int_lit_p/1, xa_air_rt_const_true_p/1, xa_air_rt_b1_expr_p/1, xa_air_rt_scan_break_loop/2, xa_air_rt_disp_ok_p/1, xa_air_rt_peel_i64_const/2, xa_air_rt_peel_base/1, xa_air_rt_match_scaled/2, xa_air_rt_native_sib_scale/1, xa_air_rt_fold_mem/3, xa_air_rt_step_cond/7, xa_air_rt_tc_slot_ty/1, xa_air_rt_eval_var/2, xa_air_rt_parse_mv_bindings/2, xa_air_rt_fresh_mv_dsts/5, xa_air_rt_apply_unop/3, xa_air_rt_s_guard/5, xa_air_rt_s_guards_loop/5, xa_air_rt_s_guarded/2, xa_air_rt_s_idx_specs/4, xa_air_rt_s_byte_at/5, xa_air_rt_s_load_u64/5, xa_air_rt_s_byte_put/6, xa_air_rt_finish_expr_call/4, xa_air_rt_collect_ops/2, xa_air_rt_finish_stmt_call/4, xa_air_rt_step/3, xa_air_rt_apply_k_unit/2, xa_air_rt_apply_k_val/3, xa_air_rt_bind_list_slots/2, xa_air_rt_eval_args/6, xa_air_rt_step_expr/3, xa_air_rt_step_stmt/3, xa_air_rt_seed_params/2, xa_air_rt_lower_routine_sigs/3, xa_air_rt_lower_routine/2, xa_air_rt_split_mod_items/3, xa_air_rt_lower_routines_seq/4, xa_air_rt_lower_routines/3, xa_air_rt_lower_mod_items/5, xa_air_rt_lower_mod_opts/4, xa_air_rt_lower_mod/3, xa_air_rt_routine_name/1, xa_air_rt_build_ov_map/2, xa_air_rt_merge_base_loop/4, xa_air_rt_merge_ov_loop/4, xa_air_rt_merge_routines/2, xa_air_rt_merge_routine_groups/2, xa_air_rt_flatten_data/2, xa_air_rt_lower_mod_groups/4, xa_air_rt_core_data/0, xa_air_rt_core_io_err_routines/0, xa_air_rt_core_gc_routines/0, xa_air_rt_core_num_routines/0, xa_air_rt_core_list_routines/0, xa_air_rt_core_str_routines/0, xa_air_rt_core_vec_io_routines/0, xa_air_rt_core_routines/0, xa_air_rt_core_mod/1, xa_air_rt_variadic_rt_p/1, xa_air_rt_reg_entry_aliases/3, xa_air_rt_reg_entry_names/3, xa_air_rt_build_fn_lbl_loop/2, xa_air_rt_core_fn_lbl_map/0, xa_air_rt_full_merged_forms/0, xa_air_rt_add_tramp_lbls/1, xa_air_rt_full_merged_forms_for/1, xa_air_rt_full_mod/1, xa_air_rt_full_mod_and_lbl_map/1, xa_air_rt_hdr_lbl_loop/2, xa_air_rt_full_fn_lbl_map/0, xa_air_rt_bclo_add_specs/2, xa_air_rt_bclo_table/0, xa_air_rt_add_bclo/4, xa_air_rt_resolve_clo_lbl/1, xa_air_rt_push_vec_elems/4, xa_air_rt_scan_sexp_bclos/4, xa_air_rt_collect_insts_bclos/6, xa_air_rt_collect_blks_bclos/6, xa_air_rt_collect_fns_bclos/4, xa_air_rt_collect_bclo_refs/2, xa_air_rt_trap_label/1, xa_air_rt_shake_add_clo_ref/2, xa_air_rt_shake_fn_refs_inst/2, xa_air_rt_shake_fn_refs_term/2, xa_air_rt_shake_scan_insts/4, xa_air_rt_shake_scan_blks/4, xa_air_rt_shake_scan_mod_fns/2, xa_air_rt_shake_collect_entry_names/3, xa_air_rt_shake_reg_attr_aliases/3, xa_air_rt_shake_build_rt_maps/4, xa_air_rt_shake_worklist/4, xa_air_rt_shake_filter_fns/3, xa_air_rt_shake_mod/3, xa_air_rt_raw_push_list/2, xa_air_rt_raw_push_let_inits/2, xa_air_rt_raw_scan_body/4, xa_air_rt_raw_build_maps_and_lbls/6, xa_air_rt_raw_build_maps/5, xa_air_rt_raw_worklist/6, xa_air_rt_raw_filter_forms/3, xa_air_rt_static_target_p/1, xa_air_rt_pal_data_label_set/2, xa_air_rt_pal_ffi_str_p/1, xa_air_rt_drop_pal_data/4, xa_air_rt_shaken_raw_from_refs_opts/5, xa_air_rt_shaken_mod_from_refs_opts/4, xa_air_rt_full_raw_and_lbl_map/0, xa_air_rt_rform_names_map/2, xa_air_rt_fn_bclo_list/2, xa_air_rt_fns_bclo_lists/3, xa_air_rt_merge_bclo_list/3, xa_air_rt_merge_fn_bclo_lists/3, xa_air_rt_bclo_refs_from_fn_lists/4, xa_air_rt_shaken_mod_and_lbl_map_opts/4, xa_air_rt_shaken_mod_and_lbl_map/3, xa_air_rt_shaken_mod/3, xa_air_rt_jit_syms_dedup/3, xa_air_rt_emit_tail_guard_x64_onto/1, xa_air_rt_jit_skip_key_p/1, xa_air_rt_jit_filter_keys/2, xa_air_rt_jit_syms_from/1, xa_air_rt_jit_syms/0, xa_air_rt_jit_ref_p/1, xa_air_rt_any_jit_ref_p/1, xa_air_rt_jit_fn_name_p/1, xa_air_rt_any_jit_fn_p/1, xa_air_rt_mod_uses_jit_p/1, xa_air_rt_filter_defined_syms/3, xa_air_rt_fn_names_map/2, xa_air_rt_fn_subset_p/2, xa_air_rt_m4b_pad_pair_p/2, xa_air_rt_m4b_unwind_pads/2, xa_air_rt_m4b_after_label/2, xa_air_rt_m4b_pad_reloads_p/4, xa_air_rt_m4b_stale_pads/3, xa_air_rt_m4b_str_in_p/2, xa_air_rt_m4b_selftest/0, xa_air_rt_check_gc_nogc_slots/3, xa_air_rt_find_fn/2, xa_air_rt_valtbl_has_val_p/2, xa_air_rt_insts_call_p/4, xa_air_rt_blks_call_p/4, xa_air_rt_fn_calls_p/2, xa_air_rt_blks_ret_op/3, xa_air_rt_fn_ret_op/1, xa_air_rt_selftest/0, xa_air_rt_index_routine_groups/4, xa_air_rt_emit_routine_groups/3, xa_air_rt_merge_routine_groups_indexed/1, xa_air_rt_shaken_raw_from_refs/3, xa_air_rt_raw_worklist_indexed/7, xa_air_rt_raw_live_data/3]).
+-export([xa_air_rt_kw_str/1, xa_air_rt_lbl_str/1, xa_air_rt_parse_ty/1, xa_air_rt_rev_map_vars/2, xa_air_rt_in_list_p/2, xa_air_rt_del_sym_loop/3, xa_air_rt_mk_st/3, xa_air_rt_st_open_p/1, xa_air_rt_st_bname/1, xa_air_rt_st_bparams/1, xa_air_rt_st_battrs/1, xa_air_rt_st_insts/1, xa_air_rt_st_fblks/1, xa_air_rt_st_vid/1, xa_air_rt_st_bid/1, xa_air_rt_st_used/1, xa_air_rt_st_sid/1, xa_air_rt_st_env/1, xa_air_rt_st_stys/1, xa_air_rt_st_svals/1, xa_air_rt_st_loops/1, xa_air_rt_st_target/1, xa_air_rt_st_sigs/1, xa_air_rt_st_rets/1, xa_air_rt_st_asids/1, xa_air_rt_st_with_cold/2, xa_air_rt_st_set_blk/7, xa_air_rt_st_set_ids/4, xa_air_rt_st_set_vars/6, xa_air_rt_st_set_svals/2, xa_air_rt_st_set_loops/2, xa_air_rt_fresh_name_loop/3, xa_air_rt_fresh_val/2, xa_air_rt_fresh_blk/2, xa_air_rt_open_blk/4, xa_air_rt_push_inst/2, xa_air_rt_close_blk/2, xa_air_rt_emit1_attrs/6, xa_air_rt_emit1/5, xa_air_rt_emit0_attrs/4, xa_air_rt_emit0/3, xa_air_rt_bind_slot/4, xa_air_rt_extract_bindings_names/2, xa_air_rt_shadow_env/2, xa_air_rt_scan_mut_loop/3, xa_air_rt_push_forms_acc/4, xa_air_rt_push_forms/3, xa_air_rt_push_impl_bodies/3, xa_air_rt_parse_param_list/2, xa_air_rt_parse_ret_list/2, xa_air_rt_parse_entry_names/2, xa_air_rt_parse_attrs/2, xa_air_rt_parse_routine_hdr/1, xa_air_rt_nogc_ext_p/1, xa_air_rt_default_sigs/0, xa_air_rt_scan_mod_sigs/2, xa_air_rt_s_form_p/2, xa_air_rt_s_name/1, xa_air_rt_s_binding/2, xa_air_rt_s_slice/2, xa_air_rt_s_mut_slice/2, xa_air_rt_s_params/4, xa_air_rt_s_zero/0, xa_air_rt_s_small_p/1, xa_air_rt_s_fact_add/4, xa_air_rt_s_fact_add_loop/6, xa_air_rt_s_fact_add_all/2, xa_air_rt_s_relax/3, xa_air_rt_s_dists_loop/3, xa_air_rt_s_dists/2, xa_air_rt_s_bound/3, xa_air_rt_s_direct_p/4, xa_air_rt_s_prove/4, xa_air_rt_s_rev/2, xa_air_rt_s_atoms/2, xa_air_rt_s_src_edges/3, xa_air_rt_s_feasible_p/1, xa_air_rt_s_split/5, xa_air_rt_s_elim_pair/3, xa_air_rt_s_elim_ins/3, xa_air_rt_s_elim/2, xa_air_rt_s_elim_all/2, xa_air_rt_s_shift/4, xa_air_rt_s_max/2, xa_air_rt_s_join_dst/5, xa_air_rt_s_join_src/5, xa_air_rt_s_common/3, xa_air_rt_s_join/2, xa_air_rt_s_join_all/2, xa_air_rt_s_mentions_p/2, xa_air_rt_s_assigned/2, xa_air_rt_s_room_p/3, xa_air_rt_s_room_keys/5, xa_air_rt_s_syms/2, xa_air_rt_s_flow_syms/2, xa_air_rt_s_value_syms/2, xa_air_rt_s_rel_add/3, xa_air_rt_s_rel_any_p/2, xa_air_rt_s_rel_flow/4, xa_air_rt_s_rel_binds/3, xa_air_rt_s_rel_pass/3, xa_air_rt_s_rel_fix/2, xa_air_rt_s_relevant/2, xa_air_rt_s_slice_syms/2, xa_air_rt_s_rel_map/2, xa_air_rt_s_rel_p/2, xa_air_rt_s_small_lit/1, xa_air_rt_s_lin_atom/2, xa_air_rt_s_lin_peel/2, xa_air_rt_s_lin_sum/4, xa_air_rt_s_lin/3, xa_air_rt_s_fact_lin/4, xa_air_rt_s_rel_lin/3, xa_air_rt_s_nonneg_p/2, xa_air_rt_s_cmp_facts/6, xa_air_rt_s_cmp_facts_lin/6, xa_air_rt_s_cond_facts/4, xa_air_rt_s_conj_facts/4, xa_air_rt_s_assign_if/4, xa_air_rt_s_assign/4, xa_air_rt_s_assign_lin/3, xa_air_rt_s_check_mode/5, xa_air_rt_s_provable/3, xa_air_rt_s_cands_ys/6, xa_air_rt_s_loop_cands/4, xa_air_rt_s_brk_elim/4, xa_air_rt_s_expr/4, xa_air_rt_s_bool_args/5, xa_air_rt_s_expr_type/3, xa_air_rt_s_binop_p/1, xa_air_rt_s_binop_target/1, xa_air_rt_s_shift_p/1, xa_air_rt_s_shift_cnt/1, xa_air_rt_s_bindings/5, xa_air_rt_s_let_bindings/8, xa_air_rt_s_sym_names/2, xa_air_rt_s_stmts/6, xa_air_rt_s_scope/4, xa_air_rt_s_arm/4, xa_air_rt_s_while_fix/5, xa_air_rt_s_stmt/4, xa_air_rt_s_expand/1, xa_air_rt_bin_alu_op/1, xa_air_rt_cmp_op/1, xa_air_rt_fbin_op/1, xa_air_rt_fcmp_op/1, xa_air_rt_target_chain/1, xa_air_rt_target_apple_p/1, xa_air_rt_target_windows_p/1, xa_air_rt_target_pal_sys_p/1, xa_air_rt_sys_pal_name/1, xa_air_rt_apple_sys_pal_name/1, xa_air_rt_find_impl_arm/2, xa_air_rt_pick_impl_chain/2, xa_air_rt_pick_impl/2, xa_air_rt_sids_ops/3, xa_air_rt_diff_sids_loop/4, xa_air_rt_mk_blk_params/6, xa_air_rt_patch_last_jump/4, xa_air_rt_patch_fblks_loop/5, xa_air_rt_close_with_jump/3, xa_air_rt_int_lit_p/1, xa_air_rt_const_true_p/1, xa_air_rt_b1_expr_p/1, xa_air_rt_scan_break_loop/2, xa_air_rt_disp_ok_p/1, xa_air_rt_peel_i64_const/2, xa_air_rt_peel_base/1, xa_air_rt_match_scaled/2, xa_air_rt_native_sib_scale/1, xa_air_rt_fold_mem/3, xa_air_rt_step_cond/7, xa_air_rt_tc_slot_ty/1, xa_air_rt_eval_var/2, xa_air_rt_parse_mv_bindings/2, xa_air_rt_fresh_mv_dsts/5, xa_air_rt_apply_unop/3, xa_air_rt_s_guard/5, xa_air_rt_s_guards_loop/5, xa_air_rt_s_guarded/2, xa_air_rt_s_idx_specs/4, xa_air_rt_s_byte_at/5, xa_air_rt_s_load_u64/5, xa_air_rt_s_byte_put/6, xa_air_rt_finish_expr_call/4, xa_air_rt_collect_ops/2, xa_air_rt_finish_stmt_call/4, xa_air_rt_step/3, xa_air_rt_apply_k_unit/2, xa_air_rt_apply_k_val/3, xa_air_rt_bind_list_slots/2, xa_air_rt_eval_args/6, xa_air_rt_step_expr/3, xa_air_rt_step_stmt/3, xa_air_rt_seed_params/2, xa_air_rt_lower_routine_sigs/3, xa_air_rt_lower_routine/2, xa_air_rt_split_mod_items/3, xa_air_rt_lower_routines_seq/4, xa_air_rt_lower_routines/3, xa_air_rt_lower_mod_items/5, xa_air_rt_lower_mod_opts/4, xa_air_rt_lower_mod/3, xa_air_rt_routine_name/1, xa_air_rt_build_ov_map/2, xa_air_rt_merge_base_loop/4, xa_air_rt_merge_ov_loop/4, xa_air_rt_merge_routines/2, xa_air_rt_merge_routine_groups/2, xa_air_rt_flatten_data/2, xa_air_rt_lower_mod_groups/4, xa_air_rt_core_data/0, xa_air_rt_core_io_err_routines/0, xa_air_rt_core_gc_routines/0, xa_air_rt_core_num_routines/0, xa_air_rt_core_list_routines/0, xa_air_rt_core_str_routines/0, xa_air_rt_core_vec_io_routines/0, xa_air_rt_core_routines/0, xa_air_rt_core_mod/1, xa_air_rt_variadic_rt_p/1, xa_air_rt_reg_entry_aliases/3, xa_air_rt_reg_entry_names/3, xa_air_rt_build_fn_lbl_loop/2, xa_air_rt_core_fn_lbl_map/0, xa_air_rt_full_data_forms/0, xa_air_rt_full_data_forms_pal/1, xa_air_rt_full_merged_forms/0, xa_air_rt_add_tramp_lbls/1, xa_air_rt_full_merged_forms_for/1, xa_air_rt_full_mod/1, xa_air_rt_full_mod_and_lbl_map/1, xa_air_rt_hdr_lbl_loop/2, xa_air_rt_full_fn_lbl_map/0, xa_air_rt_bclo_add_specs/2, xa_air_rt_bclo_table/0, xa_air_rt_add_bclo/4, xa_air_rt_resolve_clo_lbl/1, xa_air_rt_push_vec_elems/4, xa_air_rt_scan_sexp_bclos/4, xa_air_rt_collect_insts_bclos/6, xa_air_rt_collect_blks_bclos/6, xa_air_rt_collect_fns_bclos/4, xa_air_rt_collect_bclo_refs/2, xa_air_rt_trap_label/1, xa_air_rt_shake_add_clo_ref/2, xa_air_rt_shake_fn_refs_inst/2, xa_air_rt_shake_fn_refs_term/2, xa_air_rt_shake_scan_insts/4, xa_air_rt_shake_scan_blks/4, xa_air_rt_shake_scan_mod_fns/2, xa_air_rt_shake_collect_entry_names/3, xa_air_rt_shake_reg_attr_aliases/3, xa_air_rt_shake_build_rt_maps/4, xa_air_rt_shake_worklist/4, xa_air_rt_shake_filter_fns/3, xa_air_rt_shake_mod/3, xa_air_rt_raw_push_list/2, xa_air_rt_raw_push_let_inits/2, xa_air_rt_raw_scan_body/4, xa_air_rt_raw_build_maps_and_lbls/6, xa_air_rt_raw_build_maps/5, xa_air_rt_raw_worklist/6, xa_air_rt_raw_filter_forms/3, xa_air_rt_static_target_p/1, xa_air_rt_pal_data_label_set/2, xa_air_rt_drop_pal_data/3, xa_air_rt_shake_core_roots/0, xa_air_rt_shaken_raw_from_refs_opts/5, xa_air_rt_shaken_mod_from_refs_opts/4, xa_air_rt_full_raw_and_lbl_map/0, xa_air_rt_rform_names_map/2, xa_air_rt_fn_bclo_list/2, xa_air_rt_fns_bclo_lists/3, xa_air_rt_merge_bclo_list/3, xa_air_rt_merge_fn_bclo_lists/3, xa_air_rt_bclo_refs_from_fn_lists/4, xa_air_rt_shaken_mod_and_lbl_map_opts/4, xa_air_rt_shaken_mod_and_lbl_map/3, xa_air_rt_shaken_mod/3, xa_air_rt_jit_syms_dedup/3, xa_air_rt_emit_tail_guard_x64_onto/1, xa_air_rt_jit_skip_key_p/1, xa_air_rt_jit_filter_keys/2, xa_air_rt_jit_syms_from/1, xa_air_rt_jit_syms/0, xa_air_rt_jit_ref_p/1, xa_air_rt_any_jit_ref_p/1, xa_air_rt_jit_fn_name_p/1, xa_air_rt_any_jit_fn_p/1, xa_air_rt_mod_uses_jit_p/1, xa_air_rt_filter_defined_syms/3, xa_air_rt_fn_names_map/2, xa_air_rt_fn_subset_p/2, xa_air_rt_m4b_pad_pair_p/2, xa_air_rt_m4b_unwind_pads/2, xa_air_rt_m4b_after_label/2, xa_air_rt_m4b_pad_reloads_p/4, xa_air_rt_m4b_stale_pads/3, xa_air_rt_m4b_str_in_p/2, xa_air_rt_m4b_selftest/0, xa_air_rt_check_gc_nogc_slots/3, xa_air_rt_find_fn/2, xa_air_rt_valtbl_has_val_p/2, xa_air_rt_insts_call_p/4, xa_air_rt_blks_call_p/4, xa_air_rt_fn_calls_p/2, xa_air_rt_blks_ret_op/3, xa_air_rt_fn_ret_op/1, xa_air_rt_selftest/0, xa_air_rt_index_routine_groups/4, xa_air_rt_emit_routine_groups/3, xa_air_rt_merge_routine_groups_indexed/1, xa_air_rt_shaken_raw_from_refs/3, xa_air_rt_raw_worklist_indexed/7, xa_air_rt_raw_live_data/3, xa_air_rt_live_data_forms/4, xa_air_rt_static_data_items/4, xa_air_rt_live_data_items/4, xa_air_rt_bclo_refs_from_lists/2, xa_air_rt_named_forms/1, xa_air_rt_index_forms_by_name/2, xa_air_rt_names_to_forms/3]).
 
 %% Normalizes an Alien-S v2 keyword (symbol, string, or nil) to a lowercase string for dispatch.
 xa_air_rt_kw_str(X) ->
@@ -5161,7 +5161,6 @@ xa_air_rt_core_data() ->
         [data, "rt_d_type_map", "string", "map"],
         [data, "rt_d_type_i32v", "string", "i32-vec"],
         [data, "rt_d_type_slice", "string", "slice"],
-        [data, "rt_d_type_strbuf", "string", "strbuf"],
         [data, "rt_d_type_f64", "string", "f64"],
         [data, "rt_d_type_u8v", "string", "u8-vec"],
         [data, "rt_d_type_f64v", "string", "f64-vec"],
@@ -5499,7 +5498,6 @@ xa_air_rt_core_io_err_routines() ->
                         ['if', ['==', kind, 168], [ret, [data, "rt_d_type_map"]]],
                         ['if', ['==', kind, 184], [ret, [data, "rt_d_type_i32v"]]],
                         ['if', ['==', kind, 200], [ret, [data, "rt_d_type_slice"]]],
-                        ['if', ['==', kind, 208], [ret, [data, "rt_d_type_strbuf"]]],
                         ['if', ['==', kind, 216], [ret, [data, "rt_d_type_f64"]]],
                         ['if', ['==', kind, 248], [ret, [data, "rt_d_type_u8v"]]],
                         ['if', ['==', kind, 56], [ret, [data, "rt_d_type_f64v"]]],
@@ -11492,17 +11490,29 @@ xa_air_rt_core_fn_lbl_map() ->
     M0 = xa_air_rt_build_fn_lbl_loop(xa_air_mod_funcs(xa_air_rt_core_mod("x86-64")), #{}),
     xa_sb_put("rt_gc_entry", ["rt_gc_entry", nil, 0], M0).
 
+%% Flattens the static (data ...) forms of core, W1 (num/data/sys), W2 (sb/par), and PAL in merge order: the data
+%% prefix of `xa-air-rt-full-merged-forms`, built without touching any routine form.
+xa_air_rt_full_data_forms() ->
+    xa_air_rt_full_data_forms_pal(xa_air_rt_pal_data()).
+
+%% `xa-air-rt-full-data-forms` over an already computed PAL data list (callers that also index the PAL labels).
+xa_air_rt_full_data_forms_pal(Pal) ->
+    xa_air_rt_flatten_data(
+        [
+            xa_air_rt_core_data(),
+            xa_air_rt_w1n_data(),
+            xa_air_rt_w1d_data(),
+            xa_air_rt_w1s_data(),
+            xa_air_rt_w2s_data(),
+            xa_air_rt_w2p_data(),
+            Pal
+        ],
+        nil
+    ).
+
 %% Assembles and merges all static data and layered routines across core, W1 (num/data/sys), W2 (sb/par), and PAL.
 xa_air_rt_full_merged_forms() ->
-    DataList = [
-        xa_air_rt_core_data(),
-        xa_air_rt_w1n_data(),
-        xa_air_rt_w1d_data(),
-        xa_air_rt_w1s_data(),
-        xa_air_rt_w2s_data(),
-        xa_air_rt_w2p_data(),
-        xa_air_rt_pal_data()
-    ],
+    Dlist = xa_air_rt_full_data_forms(),
     RoutineLists = [
         xa_air_rt_core_routines(),
         xa_air_rt_w1n_routines(),
@@ -11512,7 +11522,6 @@ xa_air_rt_full_merged_forms() ->
         xa_air_rt_w2p_routines(),
         xa_air_rt_pal_routines()
     ],
-    Dlist = xa_air_rt_flatten_data(DataList, nil),
     Routines = xa_air_rt_merge_routine_groups(RoutineLists, nil),
     xa_append_fast(Dlist, Routines).
 
@@ -11773,18 +11782,6 @@ xa_air_rt_bclo_table() ->
             ["bytes_skip_ws", 2],
             ["bytes_scan_atom", 2],
             ["bytes_find_byte", 3],
-            ["bytes_find_byte_in", 4],
-            ["bytes_find_json_special", 3],
-            ["bytes_skip_json_ws", 3],
-            ["strbuf_new", 1],
-            ["strbufp", 1],
-            ["strbuf_len", 1],
-            ["strbuf_to_str", 1],
-            ["strbuf_clear", 1],
-            ["strbuf_push_byte", 2],
-            ["strbuf_push_str", 2],
-            ["strbuf_push_i64", 2],
-            ["strbuf_push_slice", 4],
             ["bytes_i64_at", 2],
             ["slice", 3],
             ["slicep", 1],
@@ -11870,37 +11867,7 @@ xa_air_rt_bclo_table() ->
         ],
         M0
     ),
-    M2 = xa_air_rt_bclo_add_specs(
-        [
-            ["ffi_ptr_add", 2, "rt_ffi_ptr_add"],
-            ["ffi_read_bytes", 2, "rt_ffi_read_bytes"],
-            ["ffi_write_bytes", 3, "rt_ffi_write_bytes"],
-            ["ffi_read_str", 2, "rt_ffi_read_str"],
-            ["ffi_read_cstr", 2, "rt_ffi_read_cstr"],
-            ["ffi_read_i64", 2, "rt_ffi_read_i64"],
-            ["ffi_write_i64", 3, "rt_ffi_write_i64"],
-            ["ffi_read_f64", 2, "rt_ffi_read_f64"],
-            ["ffi_write_f64", 3, "rt_ffi_write_f64"],
-            ["ffi_read_u8", 2, "rt_ffi_read_u8"],
-            ["ffi_write_u8", 3, "rt_ffi_write_u8"],
-            ["ffi_memcpy", 3, "rt_ffi_memcpy"],
-            ["ffi_memset", 3, "rt_ffi_memset"],
-            ["ffi_read_f64_vec", 2, "rt_ffi_read_f64_vec"],
-            ["ffi_read_f64_vec_into", 3, "rt_ffi_read_f64_vec_into"],
-            ["ffi_write_f64_vec", 3, "rt_ffi_write_f64_vec"],
-            ["ffi_read_i64_vec", 2, "rt_ffi_read_i64_vec"],
-            ["ffi_write_i64_vec", 3, "rt_ffi_write_i64_vec"],
-            ["ffi_alloc_buf", 1, "rt_ffi_alloc_buf"],
-            ["ffi_free_buf", 2, "rt_ffi_free_buf"],
-            ["sys_fd_read_ptr", 3],
-            ["sys_fd_read_exact_ptr", 3],
-            ["sys_fd_write_ptr", 3],
-            ["sys_fd_read_bytes", 2],
-            ["sys_fd_write_bytes", 4]
-        ],
-        M1
-    ),
-    M2.
+    M1.
 
 %% Records a referenced builtin closure label once if present in the builtin-closure table. Every table key
 %% starts with "rt_clo_", so a non-allocating prefix test rejects all other strings before any hashing.
@@ -12595,13 +12562,10 @@ xa_air_rt_pal_data_label_set(Ds, M) ->
         false -> xa_air_rt_pal_data_label_set(al_cdr(Ds), xa_sb_put(al_nth(1, al_car(Ds)), true, M))
     end.
 
-%% Returns true when a PAL data label is an FFI diagnostic string (`rt_d_ffi_*`) needed by zero-libc raw-buffer builtins.
-xa_air_rt_pal_ffi_str_p(Nm) ->
-    ((al_len(Nm) >= 9) andalso (al_sub(Nm, 0, 9) =:= "rt_d_ffi_")).
-
-%% Drops PAL-only data forms (--lib lifecycle, thread state, Darwin futex table, and unused FFI strings) on static
-%% targets; retains `rt_d_ffi_*` error strings when `keep-ffi` is non-nil (static binary uses `ffi-*`/`sys-fd-*-ptr`).
-xa_air_rt_drop_pal_data(Forms, PalM, KeepFfi, Acc) ->
+%% Drops the PAL-only data forms (labels in pal-m: --lib lifecycle and library-thread state, FFI and library error
+%% strings, the Darwin futex table) from a raw runtime form list. Static zero-libc builds reach no routine that
+%% references them, so they never enter a static binary.
+xa_air_rt_drop_pal_data(Forms, PalM, Acc) ->
     case (Forms =:= nil orelse Forms =:= []) of
         true -> lists:reverse(Acc);
         false ->
@@ -12609,30 +12573,20 @@ xa_air_rt_drop_pal_data(Forms, PalM, KeepFfi, Acc) ->
             xa_air_rt_drop_pal_data(
                 al_cdr(Forms),
                 PalM,
-                KeepFfi,
                 case ((is_list(F) andalso F =/= []) andalso
                     (xa_air_rt_kw_str(al_car(F)) =:= "data") andalso
                     al_pairp(al_cdr(F)) andalso
                     is_list(al_nth(1, F)) andalso
-                    al_truthy(xa_sb_has_p(al_nth(1, F), PalM)) andalso
-                    (not (al_truthy(KeepFfi) andalso al_truthy(xa_air_rt_pal_ffi_str_p(al_nth(1, F)))))) of
+                    al_truthy(xa_sb_has_p(al_nth(1, F), PalM))) of
                     true -> Acc;
                     false -> al_cons(F, Acc)
                 end
             )
     end.
 
-%% Select reachable raw routines and, for static x86 ELFs only, their portable data pre-interns (also dropping PAL-only
-%% data on static targets), keeping complete signatures and function label map for lowering and lookup.
-xa_air_rt_shaken_raw_from_refs_opts(Target, URefs, ExtraRoots, TrimData, Index) ->
-    Forms = xa_air_rt_full_merged_forms_for(Target),
-    Maps = xa_air_rt_raw_build_maps_and_lbls(Forms, #{}, #{}, xa_air_rt_default_sigs(), nil, #{}),
-    BodyM = al_nth(0, Maps),
-    AliasM = al_nth(1, Maps),
-    Sigs = al_nth(2, Maps),
-    ErrRoots = al_nth(3, Maps),
-    LblMap = xa_air_rt_add_tramp_lbls(al_nth(4, Maps)),
-    CoreRoots = [
+%% Returns the GC, allocation, symbol, arena and error routines every shaken raw runtime keeps, whatever the program.
+xa_air_rt_shake_core_roots() ->
+    [
         "rt_alloc",
         "rt_alloc_slow",
         "rt_rem_slot",
@@ -12661,8 +12615,22 @@ xa_air_rt_shaken_raw_from_refs_opts(Target, URefs, ExtraRoots, TrimData, Index) 
         "rt_arena_exit_mv",
         "rt_arena_unwind_to",
         "rt_alloc_clo"
-    ],
-    Wl0 = xa_rev_prepend(ErrRoots, xa_rev_prepend(CoreRoots, xa_rev_prepend(ExtraRoots, URefs))),
+    ].
+
+%% Select reachable raw routines and, for static x86 ELFs only, their portable data pre-interns (also dropping PAL-only
+%% data on static targets), keeping complete signatures and function label map for lowering and lookup.
+xa_air_rt_shaken_raw_from_refs_opts(Target, URefs, ExtraRoots, TrimData, Index) ->
+    Forms = xa_air_rt_full_merged_forms_for(Target),
+    Maps = xa_air_rt_raw_build_maps_and_lbls(Forms, #{}, #{}, xa_air_rt_default_sigs(), nil, #{}),
+    BodyM = al_nth(0, Maps),
+    AliasM = al_nth(1, Maps),
+    Sigs = al_nth(2, Maps),
+    ErrRoots = al_nth(3, Maps),
+    LblMap = xa_air_rt_add_tramp_lbls(al_nth(4, Maps)),
+    Wl0 = xa_rev_prepend(
+        ErrRoots,
+        xa_rev_prepend(xa_air_rt_shake_core_roots(), xa_rev_prepend(ExtraRoots, URefs))
+    ),
     BcloTbl = xa_air_rt_bclo_table(),
     Visited = case al_truthy(TrimData) of
         true -> xa_air_rt_raw_worklist_indexed(Wl0, #{}, AliasM, BodyM, Target, BcloTbl, Index);
@@ -12670,13 +12638,7 @@ xa_air_rt_shaken_raw_from_refs_opts(Target, URefs, ExtraRoots, TrimData, Index) 
     end,
     KeptForms0 = xa_air_rt_raw_filter_forms(Forms, Visited, nil),
     KeptForms = case al_truthy(xa_air_rt_static_target_p(Target)) of
-        true ->
-            xa_air_rt_drop_pal_data(
-                KeptForms0,
-                xa_air_rt_pal_data_label_set(xa_air_rt_pal_data(), #{}),
-                (not al_null(xa_sb_get("rt_ffi_trap_msg", Visited))),
-                nil
-            );
+        true -> xa_air_rt_drop_pal_data(KeptForms0, xa_air_rt_pal_data_label_set(xa_air_rt_pal_data(), #{}), nil);
         false -> KeptForms0
     end,
     Dr = xa_air_rt_split_mod_items(KeptForms, nil, nil),
@@ -14013,6 +13975,126 @@ xa_air_rt_raw_live_data(Data, Visited, Acc) ->
                     false -> Acc
                 end
             )
+    end.
+
+%% Parse only the portable data a static ELF interns eagerly, straight from the flattened data forms: PAL-only labels
+%% (pal-m) and labels the reachability walk never recorded are dropped before parsing, keeping the merged order.
+xa_air_rt_live_data_forms(Forms, PalM, Visited, Acc) ->
+    case (Forms =:= nil orelse Forms =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            F = al_car(Forms),
+            Lbl = case ((is_list(F) andalso F =/= []) andalso al_pairp(al_cdr(F))) of
+                true -> al_car(al_cdr(F));
+                false -> nil
+            end,
+            case (is_list(Lbl) andalso
+                (al_truthy(xa_sb_has_p(Lbl, PalM)) orelse (not al_truthy(xa_sb_has_p(Lbl, Visited))))) of
+                true -> xa_air_rt_live_data_forms(al_cdr(Forms), PalM, Visited, Acc);
+                false ->
+                    Dr = xa_air_parse_data(F),
+                    case al_truthy(xa_air_err_p(Dr)) of
+                        true -> error(al_cdr(Dr));
+                        false -> case al_truthy(xa_sb_has_p(al_car(al_cdr(Dr)), Visited)) of
+                            true -> xa_air_rt_live_data_forms(al_cdr(Forms), PalM, Visited, al_cons(al_cdr(Dr), Acc));
+                            false -> xa_air_rt_live_data_forms(al_cdr(Forms), PalM, Visited, Acc)
+                        end
+                    end
+            end
+    end.
+
+%% The program-independent half of `xa-air-rt-live-data-forms` (a fused wave computes it on a worker): every portable
+%% data form but the PAL-only ones (pal-m), parsed, each paired with the builtin-closure labels a scan of the record
+%% finds, in scan order. Returns ((label kind payload) . closures) pairs in merged order.
+xa_air_rt_static_data_items(Forms, PalM, Tbl, Acc) ->
+    case (Forms =:= nil orelse Forms =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            F = al_car(Forms),
+            Lbl = case ((is_list(F) andalso F =/= []) andalso al_pairp(al_cdr(F))) of
+                true -> al_car(al_cdr(F));
+                false -> nil
+            end,
+            case (is_list(Lbl) andalso al_truthy(xa_sb_has_p(Lbl, PalM))) of
+                true -> xa_air_rt_static_data_items(al_cdr(Forms), PalM, Tbl, Acc);
+                false ->
+                    Dr = xa_air_parse_data(F),
+                    case al_truthy(xa_air_err_p(Dr)) of
+                        true -> error(al_cdr(Dr));
+                        false ->
+                            xa_air_rt_static_data_items(
+                                al_cdr(Forms),
+                                PalM,
+                                Tbl,
+                                al_cons(al_cons(al_cdr(Dr), lists:reverse(al_cdr(xa_air_rt_scan_sexp_bclos([al_cdr(Dr)], Tbl, #{}, nil)))), Acc)
+                            )
+                    end
+            end
+    end.
+
+%% Keep the `xa-air-rt-static-data-items` records whose label the reachability walk recorded, in order. Returns
+%% (records . per-record-closure-lists).
+xa_air_rt_live_data_items(Items, Visited, Acc, Bacc) ->
+    case (Items =:= nil orelse Items =:= []) of
+        true -> al_cons(lists:reverse(Acc), lists:reverse(Bacc));
+        false ->
+            It = al_car(Items),
+            case al_truthy(xa_sb_has_p(al_car(al_car(It)), Visited)) of
+                true ->
+                    xa_air_rt_live_data_items(
+                        al_cdr(Items),
+                        Visited,
+                        al_cons(al_car(It), Acc),
+                        al_cons(al_cdr(It), Bacc)
+                    );
+                false -> xa_air_rt_live_data_items(al_cdr(Items), Visited, Acc, Bacc)
+            end
+    end.
+
+%% `xa-air-rt-bclo-refs-from-fn-lists` without a module, for data records whose closures were scanned per record
+%% (`data-lists`, in record order): the same first-occurrence merge without walking the payloads again.
+xa_air_rt_bclo_refs_from_lists(FnLists, DataLists) ->
+    R0 = xa_air_rt_merge_fn_bclo_lists(FnLists, #{}, nil),
+    R1 = xa_air_rt_merge_fn_bclo_lists(DataLists, al_car(R0), al_cdr(R0)),
+    lists:reverse(al_cdr(R1)).
+
+%% Map routine names (a template-selected runtime carries names) back to their merged raw forms; forms pass through.
+xa_air_rt_named_forms(Rforms) ->
+    case ((Rforms =:= nil orelse Rforms =:= []) orelse (not is_list(al_car(Rforms)))) of
+        true -> Rforms;
+        false ->
+            xa_air_rt_names_to_forms(
+                Rforms,
+                xa_air_rt_index_forms_by_name(xa_air_rt_full_merged_forms(), #{}),
+                nil
+            )
+    end.
+
+%% Index the merged raw routine forms by routine name.
+xa_air_rt_index_forms_by_name(Forms, M) ->
+    case (Forms =:= nil orelse Forms =:= []) of
+        true -> M;
+        false ->
+            Nm = xa_air_rt_routine_name(al_car(Forms)),
+            xa_air_rt_index_forms_by_name(
+                al_cdr(Forms),
+                case is_list(Nm) of
+                    true -> xa_sb_put(Nm, al_car(Forms), M);
+                    false -> M
+                end
+            )
+    end.
+
+%% Look every name up in the form index, raising on a name that is not a runtime routine.
+xa_air_rt_names_to_forms(Names, M, Acc) ->
+    case (Names =:= nil orelse Names =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            F = xa_sb_get_val(al_car(Names), M),
+            case (F =:= nil orelse F =:= []) of
+                true -> error(("xa-air-rt: unknown runtime routine " ++ al_car(Names)));
+                false -> xa_air_rt_names_to_forms(al_cdr(Names), M, al_cons(F, Acc))
+            end
     end.
 
 %% Alien semantics helpers

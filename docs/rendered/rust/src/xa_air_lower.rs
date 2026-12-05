@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 898 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 899 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1135,8 +1135,6 @@ pub fn xa_air_l_guard_kind_sym(s: Val) -> Val {
         "pid"
     } else if (low == "slice") {
         "slice"
-    } else if (low == "strbuf") {
-        "strbuf"
     } else if ((low == "closure") || (low == "fn") || (low == "function")) {
         "closure"
     } else if ((low == "f64-vec") ||
@@ -2704,8 +2702,6 @@ pub fn xa_air_l_pred_kind(hn: Val) -> Val {
         "pid"
     } else if (hn == "slicep") {
         "slice"
-    } else if (hn == "strbufp") {
-        "strbuf"
     } else if (hn == "functionp") {
         "closure"
     } else if (hn == "i64-vecp") {
@@ -2902,28 +2898,6 @@ pub fn xa_air_l_rt_builtin_lo(hn: Val) -> Val {
         vec![2, 2, "rt_ffi_read_f64", "ffi"]
     } else if (hn == "ffi-write-f64") {
         vec![3, 3, "rt_ffi_write_f64", "ffi"]
-    } else if (hn == "ffi-alloc-buf") {
-        vec![1, 1, "rt_ffi_alloc_buf", "ffi"]
-    } else if (hn == "ffi-free-buf") {
-        vec![2, 2, "rt_ffi_free_buf", "ffi"]
-    } else if (hn == "ffi-read-u8") {
-        vec![2, 2, "rt_ffi_read_u8", "ffi"]
-    } else if (hn == "ffi-write-u8") {
-        vec![3, 3, "rt_ffi_write_u8", "ffi"]
-    } else if (hn == "ffi-memcpy") {
-        vec![3, 3, "rt_ffi_memcpy", "ffi"]
-    } else if (hn == "ffi-memset") {
-        vec![3, 3, "rt_ffi_memset", "ffi"]
-    } else if (hn == "ffi-read-f64-vec") {
-        vec![2, 2, "rt_ffi_read_f64_vec", "ffi"]
-    } else if (hn == "ffi-read-f64-vec-into!") {
-        vec![3, 3, "rt_ffi_read_f64_vec_into", "ffi"]
-    } else if (hn == "ffi-write-f64-vec") {
-        vec![3, 3, "rt_ffi_write_f64_vec", "ffi"]
-    } else if (hn == "ffi-read-i64-vec") {
-        vec![2, 2, "rt_ffi_read_i64_vec", "ffi"]
-    } else if (hn == "ffi-write-i64-vec") {
-        vec![3, 3, "rt_ffi_write_i64_vec", "ffi"]
     } else if (hn == "cli-args") {
         vec![0, 0, "rt_b_cli_args", "io"]
     } else if (hn == "append-file") {
@@ -3026,16 +3000,6 @@ pub fn xa_air_l_rt_builtin_hi(hn: Val) -> Val {
         vec![0, 0, "rt_b_sys_argv", "io"]
     } else if (hn == "sys-time-ns") {
         vec![0, 0, "rt_b_sys_time_ns", "io"]
-    } else if (hn == "sys-fd-read-ptr") {
-        vec![3, 3, "rt_b_sys_fd_read_ptr", "io+ffi"]
-    } else if (hn == "sys-fd-read-exact-ptr") {
-        vec![3, 3, "rt_b_sys_fd_read_exact_ptr", "io+ffi"]
-    } else if (hn == "sys-fd-write-ptr") {
-        vec![3, 3, "rt_b_sys_fd_write_ptr", "io+ffi"]
-    } else if (hn == "sys-fd-read-bytes") {
-        vec![2, 2, "rt_b_sys_fd_read_bytes", "io"]
-    } else if (hn == "sys-fd-write-bytes") {
-        vec![4, 4, "rt_b_sys_fd_write_bytes", "io"]
     } else if (hn == "write-file") {
         vec![2, 2, "rt_b_write_file", "fs-rw"]
     } else if (hn == "write-stdout") {
@@ -3817,8 +3781,6 @@ pub fn xa_air_l_tail_retguard_kind(st: Val) -> Val {
             let g0 = head(rguards);
             if g0.is_none() {
                 "any"
-            } else if (g0 == "strbuf") {
-                sym("unsupported")
             } else if stringp(g0) {
                 g0
             } else {
@@ -4568,7 +4530,8 @@ pub fn xa_air_l_finish_args(tag: Val, data: Val, vnames: Val, env: Val, kstk: Va
         let cap = nth(1, data);
         let in_tail = nth(2, data);
         let want_mv = nth(3, data);
-        let attrs = (if cap.is_none() { None } else { vec![vec!["cap", cap]] });
+        let xattrs = xa_air_l_nth_or_nil(data, 4);
+        let attrs = (if cap.is_none() { xattrs } else { cons(vec!["cap", cap], xattrs) });
         let st1 = (if cap.is_none() { st } else { xa_air_l_st_add_cap(st, xa_air_cap_bit(cap)) });
         let mv_rt_p = ((rt_name == "rt_b_apply") || (rt_name == "rt_b_funcall"));
         let rcnt = xa_air_l_st_retcnt(st1);
@@ -7534,13 +7497,35 @@ pub fn xa_air_l_eval_call_planned(hd: Val, hn: Val, argc: Val, args: Val, env: V
                 ], st);
                 xa_air_l_return(vec![sym("ok"), head(r)], in_tail, want_mv, kstk, tail(r))
             } else if ((al_eq(tag, sym("prim-h")) || al_eq(tag, sym("prim-call-rt"))) &&
-                ((argc == 3) || al_truthy(string_eq_at(xa_bi_name(hn), 0, "strbuf-"))) &&
+                (argc == 3) &&
                 (!(xa_air_l_fbip_upd_lbl(hn, args, env, st)).is_none())) {
                 xa_air_l_eval_args(args, env, sym("prim-call-rt"), vec![xa_air_l_fbip_upd_lbl(hn, args, env, st), None, in_tail, want_mv], kstk, st)
+            } else if (al_eq(tag, sym("prim-call-rt")) &&
+                (nth(0, data) == "rt_b_send") &&
+                (argc == 2) &&
+                (!(xa_air_l_send_move_kind(nth(1, args), env, st)).is_none())) {
+                xa_air_l_eval_args(args, env, sym("prim-call-rt"), vec![
+                    "rt_b_send",
+                    nth(1, data),
+                    in_tail,
+                    want_mv,
+                    vec![vec!["send-move", xa_air_l_send_move_kind(nth(1, args), env, st)]]
+                ], kstk, st)
             } else {
                 xa_air_l_eval_args(args, env, tag, data, kstk, st)
             }
         }
+    }
+}
+
+/// Packed vector kind ("i64-vec" or "f64-vec") of a uniquely owned `send` message, else nil. Only stock-inert
+/// metadata: the `send-move` attr it yields is read solely by the opt-in ACR pass (`rt_acr_send_move`).
+pub fn xa_air_l_send_move_kind(e: Val, env: Val, st: Val) -> Val {
+    let ub = xa_air_l_uniq_expr_base(e, env, st);
+    if ((ub == "i64-vec") || (ub == "f64-vec")) {
+        ub
+    } else {
+        None
     }
 }
 
@@ -7637,9 +7622,7 @@ pub fn xa_air_l_uniq_sym_base(e: Val, env: Val, st: Val) -> Val {
 
 /// Builtins always allocating a fresh container, mapped to its kind, else nil.
 pub fn xa_air_l_uniq_fresh_base(bn: Val, argc: Val) -> Val {
-    if ((argc == 1) && (bn == "strbuf-new")) {
-        "strbuf"
-    } else if (bn == "vec") {
+    if (bn == "vec") {
         "vec"
     } else if (((bn == "make-map") || (bn == "map")) && (argc == 0)) {
         "map"
@@ -7663,9 +7646,7 @@ pub fn xa_air_l_uniq_fresh_base(bn: Val, argc: Val) -> Val {
 
 /// Argument index of the container an ownership-preserving update builtin returns, else -1.
 pub fn xa_air_l_uniq_upd_idx(bn: Val, argc: Val) -> Val {
-    if (al_truthy(xa_strbuf_update_p(bn, argc)) || ((argc == 1) && (bn == "strbuf-clear!"))) {
-        0
-    } else if ((argc == 3) && (bn == "f64-vec-axpy")) {
+    if ((argc == 3) && (bn == "f64-vec-axpy")) {
         2
     } else if ((argc == 3) &&
         ((bn == "put") ||
@@ -7717,18 +7698,10 @@ pub fn xa_air_l_uniq_expr_base(e: Val, env: Val, st: Val) -> Val {
     }
 }
 
-/// In-place `rt_fbip_*` routine for an update on a uniquely owned container, else nil.
+/// In-place `rt_fbip_*` routine for a 3-argument update builtin on a uniquely owned container, else nil.
 pub fn xa_air_l_fbip_upd_lbl(hn: Val, args: Val, env: Val, st: Val) -> Val {
     let bn = xa_bi_name(hn);
-    if (al_truthy(string_eq_at(bn, 0, "strbuf-")) &&
-        (al_truthy(xa_strbuf_update_p(bn, xa_list_len(args))) ||
-            ((bn == "strbuf-clear!") && (xa_list_len(args) == 1)))) {
-        if (xa_air_l_uniq_expr_base(head(args), env, st) == "strbuf") {
-            concat("rt_fbip", (&(nth(1, xa_builtin_info(bn)))[4..(nth(1, xa_builtin_info(bn))).len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
-        } else {
-            None
-        }
-    } else if (bn == "put") {
+    if (bn == "put") {
         let ub = xa_air_l_uniq_expr_base(head(args), env, st);
         if (ub == "map") {
             "rt_fbip_map_put"
@@ -9132,26 +9105,30 @@ pub fn xa_air_l_reg_dsts_vt(dsts: Val, op: Val, facts: Val, blk_id: Val, idx: Va
     }
 }
 
-/// Index destinations in AIR instruction order, reading the fixed record spine once per nonempty destination list.
+/// Iterate over a block's instruction vector to populate `valtbl` and `valord`, inlining the common 0-dst and
+/// 1-dst cases directly without tuple allocation and walking the air-inst spine once for dsts, op and facts.
 pub fn xa_air_l_reg_insts_vt(insts: Val, i: Val, n: Val, blk_id: Val, valtbl: Val, valord_rev: Val, vid: Val) -> Val {
     if (i >= n) {
         vec![valtbl, valord_rev, vid]
     } else {
-        let fields = tail(al_vec_ref(insts, i));
-        let dsts = head(fields);
+        let ins = al_vec_ref(insts, i);
+        let ia = (if pairp(ins) { tail(ins) } else { None });
+        let dsts = (if pairp(ia) { head(ia) } else { None });
         if dsts.is_none() {
             xa_air_l_reg_insts_vt(insts, al_wrap((i + 1)), n, blk_id, valtbl, valord_rev, vid)
         } else {
-            let tail_2 = tail(fields);
-            let op = head(tail_2);
-            let facts = head(tail(tail(tail_2)));
+            let ib = (if pairp(ia) { tail(ia) } else { None });
+            let op = (if pairp(ib) { head(ib) } else { None });
+            let ic = (if pairp(ib) { tail(ib) } else { None });
+            let id = (if pairp(ic) { tail(ic) } else { None });
+            let facts = (if pairp(id) { head(id) } else { None });
             if tail(dsts).is_none() {
                 let d = head(dsts);
                 let dname = head(d);
                 xa_air_l_reg_insts_vt(insts, al_wrap((i + 1)), n, blk_id, map_put(valtbl, dname, vec![vid, head(tail(d)), facts, blk_id, i, op]), cons(dname, valord_rev), al_wrap((vid + 1)))
             } else {
                 let st = xa_air_l_reg_dsts_vt(dsts, op, facts, blk_id, i, valtbl, valord_rev, vid);
-                xa_air_l_reg_insts_vt(insts, al_wrap((i + 1)), n, blk_id, head(st), head(tail(st)), nth(2, st))
+                xa_air_l_reg_insts_vt(insts, al_wrap((i + 1)), n, blk_id, nth(0, st), nth(1, st), nth(2, st))
             }
         }
     }
@@ -9164,11 +9141,15 @@ pub fn xa_air_l_build_blks_loop(raw_blks: Val, blk_id: Val, loophdr: Val, self_t
         vec![reverse(blk_acc), valtbl, reverse(valord_rev), blkidx]
     } else {
         let rb = head(raw_blks);
-        let bname = nth(0, rb);
-        let bparams = nth(1, rb);
-        let insts_vec = xa_air_list_to_vec(nth(2, rb));
-        let term = nth(3, rb);
-        let battrs0 = head(tail(tail(tail(tail(rb)))));
+        let r1 = (if pairp(rb) { tail(rb) } else { None });
+        let r2 = (if pairp(r1) { tail(r1) } else { None });
+        let r3 = (if pairp(r2) { tail(r2) } else { None });
+        let r4 = (if pairp(r3) { tail(r3) } else { None });
+        let bname = (if pairp(rb) { head(rb) } else { None });
+        let bparams = (if pairp(r1) { head(r1) } else { None });
+        let insts_vec = xa_air_list_to_vec((if pairp(r2) { head(r2) } else { None }));
+        let term = (if pairp(r3) { head(r3) } else { None });
+        let battrs0 = head(r4);
         let battrs = if (al_truthy(loophdr) && (bname == self_tgt)) {
             cons("loop-header", battrs0)
         } else {
@@ -10213,8 +10194,6 @@ pub fn xa_air_l_cmod_prim_guard_expr(var_sym: Val, pt: Val) -> Val {
         vec![sym("__xa_b_mapp"), var_sym]
     } else if (pt == "slice") {
         vec![sym("__xa_b_slicep"), var_sym]
-    } else if (pt == "strbuf") {
-        vec![sym("__xa_b_strbufp"), var_sym]
     } else if (pt == "pid") {
         vec![sym("__xa_b_pidp"), var_sym]
     } else if (pt == "future") {
@@ -10235,8 +10214,8 @@ pub fn xa_air_l_cmod_prim_guard_expr(var_sym: Val, pt: Val) -> Val {
 }
 
 /// Synthesize a source-level runtime guard expression for non-optional complex types (`pvec`, `tup:<N>`,
-/// the Wave-T9B length-indexed vector descriptors, boxed/raw structs, and ADTs). `future` and `strbuf` use
-/// scalar `h.check`, preserving the entry binding's ownership facts.
+/// the Wave-T9B length-indexed vector descriptors, boxed/raw structs, and ADTs; non-optional `future` uses
+/// scalar `h.check`).
 pub fn xa_air_l_cmod_struct_guard_nonopt(var_sym: Val, pt: Val, cmod: Val) -> Val {
     if (!stringp(pt)) {
         None
@@ -10595,7 +10574,6 @@ pub fn xa_air_l_cmod_guard_reserved_names() -> XaAirLStrList {
         "__xa_b_functionp",
         "__xa_b_mapp",
         "__xa_b_slicep",
-        "__xa_b_strbufp",
         "__xa_b_pidp",
         "__xa_b_futurep",
         "__xa_b_i64-vecp",
@@ -14353,8 +14331,7 @@ pub fn xa_air_h2l_inst_kind(op: Val, args: Val, facts: Val, kind_map: Val, data_
             (rtn == "rt_b_symbol_to_string") ||
             (rtn == "rt_b_mmap_file") ||
             (rtn == "rt_b_read_file") ||
-            (rtn == "rt_b_bytes_concat") ||
-            (rtn == "rt_b_strbuf_to_str")) {
+            (rtn == "rt_b_bytes_concat")) {
             "string"
         } else if ((rtn == "rt_b_vec") || (rtn == "rt_b_vec_set") || (rtn == "rt_fbip_vec_set")) {
             "vec"
@@ -14374,11 +14351,7 @@ pub fn xa_air_h2l_inst_kind(op: Val, args: Val, facts: Val, kind_map: Val, data_
             (rtn == "rt_b_bytes_skip_ws") ||
             (rtn == "rt_b_bytes_scan_atom") ||
             (rtn == "rt_b_bytes_find_byte") ||
-            (rtn == "rt_b_bytes_u32_at") ||
-            (rtn == "rt_b_bytes_find_byte_in") ||
-            (rtn == "rt_b_bytes_find_json_special") ||
-            (rtn == "rt_b_bytes_skip_json_ws") ||
-            (rtn == "rt_b_strbuf_len")) {
+            (rtn == "rt_b_bytes_u32_at")) {
             "fix"
         } else {
             None
@@ -15000,8 +14973,6 @@ pub fn xa_air_h2l_kind_spec(k: Val) -> Val {
         cons(sym("subtags"), vec![184])
     } else if (k == "slice") {
         cons(sym("subtags"), vec![200])
-    } else if (k == "strbuf") {
-        cons(sym("subtags"), vec![208])
     } else if (k == "f64") {
         cons(sym("subtags"), vec![216])
     } else if (k == "hnode") {
