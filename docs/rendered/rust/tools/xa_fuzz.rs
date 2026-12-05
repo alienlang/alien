@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 150 fns, 0 structs | 45 effectful]
+// [Alien pure view (rust) | 158 fns, 0 structs | 47 effectful]
 // effects: sys-exec=13, spawn=1
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -65,6 +65,17 @@ pub type XafzPoolResMap = HashMap<i64, XafzPoolRes>;
 
 /// Pure predicate over an ASCII byte code for string scanning helpers.
 pub type XafzBytePred = Box<dyn Fn(i64) -> bool>;
+
+/// Thread the (seed vid) pair SV through one `xaf-gen-int-expr` call per name in NAMES (each at DEPTH over
+/// VARS with FIX), binding every generated subexpression in order, then bind OUT to the final pair for BODY.
+// macro
+pub fn xafz_m_gen_chain(sv: Val, depth: Val, vars: Val, fix: Val, names: Val, out: Val, body: Val) -> Val {
+    if names.is_none() {
+        vec![sym("let"), vec![vec![head(out), head(sv)], vec![head(tail(out)), head(tail(sv))]], unquote_splicing(body)]
+    } else {
+        vec![sym("bind"), vec![sym("s#"), sym("v#"), head(names)], vec![sym("xaf-gen-int-expr"), head(sv), depth, vars, head(tail(sv)), fix], vec![sym("xafz-m-gen-chain"), vec![sym("s#"), sym("v#")], depth, vars, fix, tail(names), out, unquote_splicing(body)]]
+    }
+}
 
 /// Check whether a byte code is ASCII whitespace (space, tab, LF, CR).
 pub fn xaf_is_ws(cc: i64) -> bool {
@@ -329,6 +340,15 @@ pub fn xaf_gen_int_leaf(seed: i64, vars: XafzVarList, fix_only: bool) -> (i64, S
     }
 }
 
+/// Emit a binary `(op e1 e2)` node whose two operands are generated in order at depth-1, threading the PRNG
+/// seed and fresh-variable counter exactly like a hand-written pair of `xaf-gen-int-expr` binds.
+// local
+fn xaf_m_gen_bin_node(seed: i64, depth: i64, vars: XafzVarList, vid: i64, fix: bool, op: String) -> (i64, i64, String) {
+    let (s1, v1, e1) = xaf_gen_int_expr(seed, al_wrap((depth - 1)), vars, vid, fix);
+    let (s2, v2, e2) = xaf_gen_int_expr(s1, al_wrap((depth - 1)), vars, v1, fix);
+    (s2, v2, concat("(", op, " ", e1, " ", e2, ")"))
+}
+
 /// Note: xa_lean.aln xal-fix61-expr-p accepts constants, fix-marked vars,
 /// fx* binary/unary ops, and (if ...) of fix61 exprs (never let/let*/cond/case inside fx args).
 /// Recursively synthesize a random integer/fixnum S-expression with arithmetic, div/mod, bitwise, shifts, unary -, cond, case, let, and shadowing let*.
@@ -343,30 +363,17 @@ pub fn xaf_gen_int_expr(seed: i64, depth: i64, vars: XafzVarList, vid: i64, fix_
             (s3, vid, leaf)
         } else if ((mode == 1) || (mode == 2)) {
             let (s3, op_idx) = xaf_rng_range(s2, 3);
-            let op = (if al_truthy(fix_only) { xaf_fx_bin_op(op_idx) } else { xaf_int_bin_op(op_idx) });
-            let (s4, v2, e1) = xaf_gen_int_expr(s3, al_wrap((depth - 1)), vars, vid, fix_only);
-            let (s5, v3, e2) = xaf_gen_int_expr(s4, al_wrap((depth - 1)), vars, v2, fix_only);
-            (s5, v3, concat("(", op, " ", e1, " ", e2, ")"))
+            xaf_m_gen_bin_node(s3, depth, vars, vid, fix_only, (if al_truthy(fix_only) { xaf_fx_bin_op(op_idx) } else { xaf_int_bin_op(op_idx) }))
         } else if (mode == 3) {
             let (s3, op_idx) = xaf_rng_range(s2, 5);
             let cop = (if al_truthy(fix_only) { xaf_fx_cmp_op(op_idx) } else { xaf_int_cmp_op(op_idx) });
-            let (s4, v2, c1) = xaf_gen_int_expr(s3, al_wrap((depth - 1)), vars, vid, fix_only);
-            let (s5, v3, c2) = xaf_gen_int_expr(s4, al_wrap((depth - 1)), vars, v2, fix_only);
-            let (s6, v4, t1) = xaf_gen_int_expr(s5, al_wrap((depth - 1)), vars, v3, fix_only);
-            let (s7, v5, t2) = xaf_gen_int_expr(s6, al_wrap((depth - 1)), vars, v4, fix_only);
-            (s7, v5, concat("(if (", cop, " ", c1, " ", c2, ") ", t1, " ", t2, ")"))
+            xafz_m_gen_chain(s3(vid), al_wrap((depth - 1)), vars, fix_only, c1(c2, t1, t2), s7(v5), (s7, v5, concat("(if (", cop, " ", c1, " ", c2, ") ", t1, " ", t2, ")")))
         } else if (mode == 4) {
             let (s3, op_idx) = xaf_rng_range(s2, 3);
-            let op = xaf_fx_bin_op(op_idx);
-            let (s4, v2, e1) = xaf_gen_int_expr(s3, al_wrap((depth - 1)), vars, vid, true);
-            let (s5, v3, e2) = xaf_gen_int_expr(s4, al_wrap((depth - 1)), vars, v2, true);
-            (s5, v3, concat("(", op, " ", e1, " ", e2, ")"))
+            xaf_m_gen_bin_node(s3, depth, vars, vid, true, xaf_fx_bin_op(op_idx))
         } else if (mode == 5) {
             let (s3, op_idx) = xaf_rng_range(s2, 3);
-            let op = xaf_fx_bit_op(op_idx);
-            let (s4, v2, e1) = xaf_gen_int_expr(s3, al_wrap((depth - 1)), vars, vid, true);
-            let (s5, v3, e2) = xaf_gen_int_expr(s4, al_wrap((depth - 1)), vars, v2, true);
-            (s5, v3, concat("(", op, " ", e1, " ", e2, ")"))
+            xaf_m_gen_bin_node(s3, depth, vars, vid, true, xaf_fx_bit_op(op_idx))
         } else if (mode == 6) {
             let (s3, sh_dir) = xaf_rng_range(s2, 2);
             let (s4, dyn_r) = xaf_rng_range(s3, 2);
@@ -401,22 +408,11 @@ pub fn xaf_gen_int_expr(seed: i64, depth: i64, vars: XafzVarList, vid: i64, fix_
             let cd = (if (depth > 1) { al_wrap((depth - 2)) } else { 0 });
             let (s3, op1) = xaf_rng_range(s2, 5);
             let (s4, op2) = xaf_rng_range(s3, 5);
-            let (s5, v2, c1) = xaf_gen_int_expr(s4, cd, vars, vid, None);
-            let (s6, v3, c2) = xaf_gen_int_expr(s5, cd, vars, v2, None);
-            let (s7, v4, t1) = xaf_gen_int_expr(s6, cd, vars, v3, None);
-            let (s8, v5, c3) = xaf_gen_int_expr(s7, cd, vars, v4, None);
-            let (s9, v6, c4) = xaf_gen_int_expr(s8, cd, vars, v5, None);
-            let (s10, v7, t2) = xaf_gen_int_expr(s9, cd, vars, v6, None);
-            let (s11, v8, t3) = xaf_gen_int_expr(s10, cd, vars, v7, None);
-            (s11, v8, concat("(cond ((", xaf_int_cmp_op(op1), " ", c1, " ", c2, ") ", t1, ") ", "((", xaf_int_cmp_op(op2), " ", c3, " ", c4, ") ", t2, ") ", "(t ", t3, "))"))
+            xafz_m_gen_chain(s4(vid), cd, vars, None, c1(c2, t1, c3, c4, t2, t3), s11(v8), (s11, v8, concat("(cond ((", xaf_int_cmp_op(op1), " ", c1, " ", c2, ") ", t1, ") ", "((", xaf_int_cmp_op(op2), " ", c3, " ", c4, ") ", t2, ") ", "(t ", t3, "))")))
         } else if (mode == 11) {
             let cd = (if (depth > 1) { al_wrap((depth - 2)) } else { 0 });
             let (s3, v2, sc) = xaf_gen_int_expr(s2, cd, vars, vid, true);
-            let (s4, v3, b0) = xaf_gen_int_expr(s3, cd, vars, v2, None);
-            let (s5, v4, b1) = xaf_gen_int_expr(s4, cd, vars, v3, None);
-            let (s6, v5, b2) = xaf_gen_int_expr(s5, cd, vars, v4, None);
-            let (s7, v6, b3) = xaf_gen_int_expr(s6, cd, vars, v5, None);
-            (s7, v6, concat("(case (fxand ", sc, " 3) (0 ", b0, ") (1 ", b1, ") (2 ", b2, ") (else ", b3, "))"))
+            xafz_m_gen_chain(s3(v2), cd, vars, None, b0(b1, b2, b3), s7(v6), (s7, v6, concat("(case (fxand ", sc, " 3) (0 ", b0, ") (1 ", b1, ") (2 ", b2, ") (else ", b3, "))")))
         } else {
             let (s3, kind) = xaf_rng_range(s2, 2);
             if (kind == 0) {
@@ -1881,6 +1877,92 @@ pub fn xaf_adv_expected_output(src: String) -> XafzOkStr {
     }
 }
 
+/// Compile a case at -O1 (C-O1) and -O2 (C-O2), then run -O1, -O2 and -O2 under GC64K, returning
+/// (values err-or-nil o1-out o2-out gc64k-out) with trimmed outputs; the first failing step's diagnostic wins.
+// local
+// !caps: !exec
+fn xaf_m_build_run3(cfg: XafzCfg, td: String, case_id: String, lp: String, c_o1: String, c_o2: String) -> (Option<String>, String, String, String) {
+    let comp = cfg.get("compiler");
+    let bp1 = xaf_path_join(td, concat(case_id, "_o1"));
+    let bp2 = xaf_path_join(td, concat(case_id, "_o2"));
+    let (ok_c1, m_c1) = xaf_run_cmd(vec![comp, "--call", c_o1, "--aln-file-arg", lp, "--out-elf", bp1], concat(case_id, " compile -O1"));
+    if ok_c1.is_none() {
+        (m_c1, "", "", "")
+    } else {
+        let (ok_c2, m_c2) = xaf_run_cmd(vec![comp, "--call", c_o2, "--aln-file-arg", lp, "--out-elf", bp2], concat(case_id, " compile -O2"));
+        if ok_c2.is_none() {
+            (m_c2, "", "", "")
+        } else {
+            let (ok1, out1) = xaf_run_cmd(vec![bp1, "--call", "fuzz-main"], concat(case_id, " run -O1"));
+            if ok1.is_none() {
+                (out1, "", "", "")
+            } else {
+                let (ok2, out2) = xaf_run_cmd(vec![bp2, "--call", "fuzz-main"], concat(case_id, " run -O2"));
+                if ok2.is_none() {
+                    (out2, "", "", "")
+                } else {
+                    let (okg, outg) = xaf_run_cmd(vec![bp2, "--gc-size", "65536", "--call", "fuzz-main"], concat(case_id, " run GC64K"));
+                    if okg.is_none() {
+                        (outg, "", "", "")
+                    } else {
+                        (None, xaf_trim(out1), xaf_trim(out2), xaf_trim(outg))
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Cross-check a case against WANT through alien-opt + -O2 (C-O2) and then alien-eval, returning nil or the
+/// first diagnostic; OPT-PFX and EVAL-PFX label a mismatch (e.g. " OPT-O2 mismatch: O1=").
+// local
+// !caps: (!fs-ro !exec)
+fn xaf_m_opt_eval_check(cfg: XafzCfg, td: String, case_id: String, lp: String, c_o2: String, want: String, opt_pfx: String, eval_pfx: String) -> Option<String> {
+    let comp = cfg.get("compiler");
+    let eval_bin = cfg.get("eval");
+    let opt_bin = cfg.get("opt");
+    let lp_opt = xaf_path_join(td, concat(case_id, "_opt.aln"));
+    let bp_opt = xaf_path_join(td, concat(case_id, "_opt_o2"));
+    let e_opt = if (!al_truthy(xaf_executable_p(opt_bin))) {
+        concat(case_id, " alien-opt binary not executable: ", opt_bin)
+    } else {
+        {
+            let (oko, mo) = xaf_run_cmd(vec![opt_bin, "--file", lp, "--out", lp_opt], concat(case_id, " alien-opt"));
+            if oko.is_none() {
+                mo
+            } else {
+                let (okco, mco) = xaf_run_cmd(vec![comp, "--call", c_o2, "--aln-file-arg", lp_opt, "--out-elf", bp_opt], concat(case_id, " compile opt-O2"));
+                if okco.is_none() {
+                    mco
+                } else {
+                    let (okro, outo) = xaf_run_cmd(vec![bp_opt, "--call", "fuzz-main"], concat(case_id, " run opt-O2"));
+                    if okro.is_none() {
+                        outo
+                    } else if (xaf_trim(outo) == want) {
+                        None
+                    } else {
+                        concat(case_id, opt_pfx, want, " OPT=", xaf_trim(outo))
+                    }
+                }
+            }
+        }
+    };
+    if (!e_opt.is_none()) {
+        e_opt
+    } else if (!al_truthy(xaf_executable_p(eval_bin))) {
+        concat(case_id, " alien-eval binary not executable: ", eval_bin)
+    } else {
+        let (okev, outev) = xaf_run_cmd(vec![eval_bin, "--eval-file", lp, "--call", "fuzz-main"], concat(case_id, " alien-eval"));
+        if okev.is_none() {
+            outev
+        } else if (xaf_trim(outev) == want) {
+            None
+        } else {
+            concat(case_id, eval_pfx, want, " EVAL=", xaf_trim(outev))
+        }
+    }
+}
+
 /// Compile and execute an adversarial !try case across -O1, -O2, GC64K, alien-opt + -O2, alien-eval, and IR verify against exact expected (t ... t).
 // !caps: (!fs !exec)
 pub fn xaf_verify_adv_case(cfg: XafzCfg, td: String, case_id: String, lp: String, src: String) -> Option<String> {
@@ -1889,94 +1971,22 @@ pub fn xaf_verify_adv_case(cfg: XafzCfg, td: String, case_id: String, lp: String
         concat(case_id, " ", tail(exp_res))
     } else {
         let exp = tail(exp_res);
-        let comp = cfg.get("compiler");
-        let eval_bin = cfg.get("eval");
-        let opt_bin = cfg.get("opt");
-        let bp1 = xaf_path_join(td, concat(case_id, "_o1"));
-        let bp2 = xaf_path_join(td, concat(case_id, "_o2"));
-        let lp_opt = xaf_path_join(td, concat(case_id, "_opt.aln"));
-        let bp_opt = xaf_path_join(td, concat(case_id, "_opt_o2"));
-        let (ok_c1, m_c1) = xaf_run_cmd(vec![comp, "--call", "xa-compile-air-m4b-elf-packed", "--aln-file-arg", lp, "--out-elf", bp1], concat(case_id, " compile -O1"));
-        if ok_c1.is_none() {
-            m_c1
+        let c_o2 = "xa-compile-air-m4b-elf-o2";
+        let (err, s1, s2, sg) = xaf_m_build_run3(cfg, td, case_id, lp, "xa-compile-air-m4b-elf-packed", c_o2);
+        if (!err.is_none()) {
+            err
+        } else if (!(s1 == exp)) {
+            concat(case_id, " adv -O1 oracle mismatch: expected=", exp, " got=", s1)
+        } else if (!(s2 == exp)) {
+            concat(case_id, " adv -O2 oracle mismatch: expected=", exp, " got=", s2)
+        } else if (!(sg == exp)) {
+            concat(case_id, " adv GC64K oracle mismatch: expected=", exp, " got=", sg)
         } else {
-            let (ok_c2, m_c2) = xaf_run_cmd(vec![comp, "--call", "xa-compile-air-m4b-elf-o2", "--aln-file-arg", lp, "--out-elf", bp2], concat(case_id, " compile -O2"));
-            if ok_c2.is_none() {
-                m_c2
+            let e_oe = xaf_m_opt_eval_check(cfg, td, case_id, lp, c_o2, exp, " adv OPT-O2 mismatch: expected=", " adv eval mismatch: expected=");
+            if (!e_oe.is_none()) {
+                e_oe
             } else {
-                let (ok1, out1) = xaf_run_cmd(vec![bp1, "--call", "fuzz-main"], concat(case_id, " run -O1"));
-                if ok1.is_none() {
-                    out1
-                } else {
-                    let (ok2, out2) = xaf_run_cmd(vec![bp2, "--call", "fuzz-main"], concat(case_id, " run -O2"));
-                    if ok2.is_none() {
-                        out2
-                    } else {
-                        let (okg, outg) = xaf_run_cmd(vec![bp2, "--gc-size", "65536", "--call", "fuzz-main"], concat(case_id, " run GC64K"));
-                        if okg.is_none() {
-                            outg
-                        } else {
-                            let s1 = xaf_trim(out1);
-                            let s2 = xaf_trim(out2);
-                            let sg = xaf_trim(outg);
-                            if (!(s1 == exp)) {
-                                concat(case_id, " adv -O1 oracle mismatch: expected=", exp, " got=", s1)
-                            } else if (!(s2 == exp)) {
-                                concat(case_id, " adv -O2 oracle mismatch: expected=", exp, " got=", s2)
-                            } else if (!(sg == exp)) {
-                                concat(case_id, " adv GC64K oracle mismatch: expected=", exp, " got=", sg)
-                            } else {
-                                let e_opt = if (!al_truthy(xaf_executable_p(opt_bin))) {
-                                    concat(case_id, " alien-opt binary not executable: ", opt_bin)
-                                } else {
-                                    {
-                                        let (oko, mo) = xaf_run_cmd(vec![opt_bin, "--file", lp, "--out", lp_opt], concat(case_id, " alien-opt"));
-                                        if oko.is_none() {
-                                            mo
-                                        } else {
-                                            let (okco, mco) = xaf_run_cmd(vec![comp, "--call", "xa-compile-air-m4b-elf-o2", "--aln-file-arg", lp_opt, "--out-elf", bp_opt], concat(case_id, " compile opt-O2"));
-                                            if okco.is_none() {
-                                                mco
-                                            } else {
-                                                let (okro, outo) = xaf_run_cmd(vec![bp_opt, "--call", "fuzz-main"], concat(case_id, " run opt-O2"));
-                                                if okro.is_none() {
-                                                    outo
-                                                } else if (xaf_trim(outo) == exp) {
-                                                    None
-                                                } else {
-                                                    concat(case_id, " adv OPT-O2 mismatch: expected=", exp, " OPT=", xaf_trim(outo))
-                                                }
-                                            }
-                                        }
-                                    }
-                                };
-                                if (!e_opt.is_none()) {
-                                    e_opt
-                                } else {
-                                    let e_ev = if (!al_truthy(xaf_executable_p(eval_bin))) {
-                                        concat(case_id, " alien-eval binary not executable: ", eval_bin)
-                                    } else {
-                                        {
-                                            let (okev, outev) = xaf_run_cmd(vec![eval_bin, "--eval-file", lp, "--call", "fuzz-main"], concat(case_id, " alien-eval"));
-                                            if okev.is_none() {
-                                                outev
-                                            } else if (xaf_trim(outev) == exp) {
-                                                None
-                                            } else {
-                                                concat(case_id, " adv eval mismatch: expected=", exp, " EVAL=", xaf_trim(outev))
-                                            }
-                                        }
-                                    };
-                                    if (!e_ev.is_none()) {
-                                        e_ev
-                                    } else {
-                                        xaf_verify_ir_case(cfg, case_id, lp)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+                xaf_verify_ir_case(cfg, case_id, lp)
             }
         }
     }
@@ -1987,117 +1997,44 @@ pub fn xaf_verify_adv_case(cfg: XafzCfg, td: String, case_id: String, lp: String
 // local
 // !caps: (!fs !exec !try)
 fn xaf_verify_pure_case_ex(cfg: XafzCfg, td: String, case_id: String, mode: i64, lp: String) -> (Option<String>, String) {
-    let comp = cfg.get("compiler");
-    let eval_bin = cfg.get("eval");
-    let opt_bin = cfg.get("opt");
     let c_o1 = (if (mode == 5) { "xa-compile-air-m4b-elf-contracts" } else { "xa-compile-air-m4b-elf-packed" });
     let c_o2 = (if (mode == 5) { "xa-compile-air-m4b-elf-contracts-o2" } else { "xa-compile-air-m4b-elf-o2" });
-    let bp1 = xaf_path_join(td, concat(case_id, "_o1"));
-    let bp2 = xaf_path_join(td, concat(case_id, "_o2"));
-    let lp_opt = xaf_path_join(td, concat(case_id, "_opt.aln"));
-    let bp_opt = xaf_path_join(td, concat(case_id, "_opt_o2"));
-    let (ok_c1, m_c1) = xaf_run_cmd(vec![comp, "--call", c_o1, "--aln-file-arg", lp, "--out-elf", bp1], concat(case_id, " compile -O1"));
-    if ok_c1.is_none() {
-        (m_c1, "")
+    let (err, s1, s2, sg) = xaf_m_build_run3(cfg, td, case_id, lp, c_o1, c_o2);
+    if (!err.is_none()) {
+        (err, "")
+    } else if (!(s1 == s2)) {
+        (concat(case_id, " -O1 vs -O2 mismatch: O1=", s1, " O2=", s2), "")
+    } else if (!(s1 == sg)) {
+        (concat(case_id, " -O2 vs GC64K mismatch: O2=", s2, " GC=", sg), "")
     } else {
-        let (ok_c2, m_c2) = xaf_run_cmd(vec![comp, "--call", c_o2, "--aln-file-arg", lp, "--out-elf", bp2], concat(case_id, " compile -O2"));
-        if ok_c2.is_none() {
-            (m_c2, "")
+        let e_oe = xaf_m_opt_eval_check(cfg, td, case_id, lp, c_o2, s1, " OPT-O2 mismatch: O1=", " eval mismatch: O1=");
+        if (!e_oe.is_none()) {
+            (e_oe, "")
         } else {
-            let (ok1, out1) = xaf_run_cmd(vec![bp1, "--call", "fuzz-main"], concat(case_id, " run -O1"));
-            if ok1.is_none() {
-                (out1, "")
+            let e_air = if ((mode == 0) || (mode == 1)) {
+                xaf_verify_air_eval_case(cfg, td, case_id, lp, s1)
             } else {
-                let (ok2, out2) = xaf_run_cmd(vec![bp2, "--call", "fuzz-main"], concat(case_id, " run -O2"));
-                if ok2.is_none() {
-                    (out2, "")
-                } else {
-                    let (okg, outg) = xaf_run_cmd(vec![bp2, "--gc-size", "65536", "--call", "fuzz-main"], concat(case_id, " run GC64K"));
-                    if okg.is_none() {
-                        (outg, "")
-                    } else {
-                        let s1 = xaf_trim(out1);
-                        let s2 = xaf_trim(out2);
-                        let sg = xaf_trim(outg);
-                        if (!(s1 == s2)) {
-                            (concat(case_id, " -O1 vs -O2 mismatch: O1=", s1, " O2=", s2), "")
-                        } else if (!(s1 == sg)) {
-                            (concat(case_id, " -O2 vs GC64K mismatch: O2=", s2, " GC=", sg), "")
+                None
+            };
+            if (!e_air.is_none()) {
+                (e_air, "")
+            } else {
+                let e_ir = xaf_verify_ir_case(cfg, case_id, lp);
+                if (!e_ir.is_none()) {
+                    (e_ir, "")
+                } else if (al_truthy(cfg.get("lean-oracle")) && ((mode == 0) || (mode == 1))) {
+                    if al_truthy(al_map_get_or(cfg, "defer-lean", None)) {
+                        let e_ex = xaf_lean_extract_case(cfg.get("lean"), td, case_id, lp);
+                        if (!e_ex.is_none()) {
+                            (e_ex, "")
                         } else {
-                            let e_opt = if (!al_truthy(xaf_executable_p(opt_bin))) {
-                                concat(case_id, " alien-opt binary not executable: ", opt_bin)
-                            } else {
-                                {
-                                    let (oko, mo) = xaf_run_cmd(vec![opt_bin, "--file", lp, "--out", lp_opt], concat(case_id, " alien-opt"));
-                                    if oko.is_none() {
-                                        mo
-                                    } else {
-                                        let (okco, mco) = xaf_run_cmd(vec![comp, "--call", c_o2, "--aln-file-arg", lp_opt, "--out-elf", bp_opt], concat(case_id, " compile opt-O2"));
-                                        if okco.is_none() {
-                                            mco
-                                        } else {
-                                            let (okro, outo) = xaf_run_cmd(vec![bp_opt, "--call", "fuzz-main"], concat(case_id, " run opt-O2"));
-                                            if okro.is_none() {
-                                                outo
-                                            } else if (xaf_trim(outo) == s1) {
-                                                None
-                                            } else {
-                                                concat(case_id, " OPT-O2 mismatch: O1=", s1, " OPT=", xaf_trim(outo))
-                                            }
-                                        }
-                                    }
-                                }
-                            };
-                            if (!e_opt.is_none()) {
-                                (e_opt, "")
-                            } else {
-                                let e_ev = if (!al_truthy(xaf_executable_p(eval_bin))) {
-                                    concat(case_id, " alien-eval binary not executable: ", eval_bin)
-                                } else {
-                                    {
-                                        let (okev, outev) = xaf_run_cmd(vec![eval_bin, "--eval-file", lp, "--call", "fuzz-main"], concat(case_id, " alien-eval"));
-                                        if okev.is_none() {
-                                            outev
-                                        } else if (xaf_trim(outev) == s1) {
-                                            None
-                                        } else {
-                                            concat(case_id, " eval mismatch: O1=", s1, " EVAL=", xaf_trim(outev))
-                                        }
-                                    }
-                                };
-                                if (!e_ev.is_none()) {
-                                    (e_ev, "")
-                                } else {
-                                    let e_air = if ((mode == 0) || (mode == 1)) {
-                                        xaf_verify_air_eval_case(cfg, td, case_id, lp, s1)
-                                    } else {
-                                        None
-                                    };
-                                    if (!e_air.is_none()) {
-                                        (e_air, "")
-                                    } else {
-                                        let e_ir = xaf_verify_ir_case(cfg, case_id, lp);
-                                        if (!e_ir.is_none()) {
-                                            (e_ir, "")
-                                        } else if (al_truthy(cfg.get("lean-oracle")) && ((mode == 0) || (mode == 1))) {
-                                            if al_truthy(al_map_get_or(cfg, "defer-lean", None)) {
-                                                let e_ex = xaf_lean_extract_case(cfg.get("lean"), td, case_id, lp);
-                                                if (!e_ex.is_none()) {
-                                                    (e_ex, "")
-                                                } else {
-                                                    (None, s1)
-                                                }
-                                            } else {
-                                                (xaf_verify_lean_oracle(cfg, td, case_id, lp, s1), "")
-                                            }
-                                        } else {
-                                            (None, "")
-                                        }
-                                    }
-                                }
-                            }
+                            (None, s1)
                         }
+                    } else {
+                        (xaf_verify_lean_oracle(cfg, td, case_id, lp, s1), "")
                     }
+                } else {
+                    (None, "")
                 }
             }
         }
@@ -2131,6 +2068,14 @@ pub fn xaf_run_case(cfg: XafzCfg, td: String, case_id: String, mode: i64, src: S
     err
 }
 
+/// Advance the (lean ir air) oracle tallies for one case: AIR-eval (and Lean when wanted) cover only the
+/// integer/ADT generator modes 0 and 1, IR verification covers every case when enabled.
+// local
+fn xaf_m_bump_counts(want_lean: Val, want_ir: Val, mode: i64, lean_cnt: i64, ir_cnt: i64, air_cnt: i64) -> (i64, i64, i64) {
+    let heavy = ((mode == 0) || (mode == 1));
+    ((if (al_truthy(want_lean) && al_truthy(heavy)) { al_wrap((lean_cnt + 1)) } else { lean_cnt }), (if al_truthy(want_ir) { al_wrap((ir_cnt + 1)) } else { ir_cnt }), (if al_truthy(heavy) { al_wrap((air_cnt + 1)) } else { air_cnt }))
+}
+
 /// Sequentially execute curated --self-test cases, stopping on the first mismatch while tallying Lean, IR, and AIR-eval checks.
 // !caps: (!fs !exec !try)
 pub fn xaf_run_curated_loop(cfg: XafzCfg, td: String, cases: XafzCuratedList, lean_cnt: i64, ir_cnt: i64, air_cnt: i64) -> (Option<String>, i64, i64, i64) {
@@ -2145,13 +2090,7 @@ pub fn xaf_run_curated_loop(cfg: XafzCfg, td: String, cases: XafzCuratedList, le
         if (!err.is_none()) {
             (err, lean_cnt, ir_cnt, air_cnt)
         } else {
-            let nlean = if (al_truthy(al_map_get_or(cfg, "lean-oracle", None)) && ((mode == 0) || (mode == 1))) {
-                al_wrap((lean_cnt + 1))
-            } else {
-                lean_cnt
-            };
-            let nir = (if al_truthy(al_map_get_or(cfg, "ir-verify", None)) { al_wrap((ir_cnt + 1)) } else { ir_cnt });
-            let nair = (if ((mode == 0) || (mode == 1)) { al_wrap((air_cnt + 1)) } else { air_cnt });
+            let (nlean, nir, nair) = xaf_m_bump_counts(al_map_get_or(cfg, "lean-oracle", None), al_map_get_or(cfg, "ir-verify", None), mode, lean_cnt, ir_cnt, air_cnt);
             xaf_run_curated_loop(cfg, td, tail(cases), nlean, nir, nair)
         }
     }
@@ -2194,13 +2133,7 @@ pub fn xaf_run_fuzz_loop(cfg: XafzCfg, td: String, i: i64, total: i64, seed: i64
         if (!err.is_none()) {
             (err, lean_cnt, ir_cnt, air_cnt, s2)
         } else {
-            let nlean = if (al_truthy(al_map_get_or(cfg, "lean-oracle", None)) && ((mode == 0) || (mode == 1))) {
-                al_wrap((lean_cnt + 1))
-            } else {
-                lean_cnt
-            };
-            let nir = (if al_truthy(al_map_get_or(cfg, "ir-verify", None)) { al_wrap((ir_cnt + 1)) } else { ir_cnt });
-            let nair = (if ((mode == 0) || (mode == 1)) { al_wrap((air_cnt + 1)) } else { air_cnt });
+            let (nlean, nir, nair) = xaf_m_bump_counts(al_map_get_or(cfg, "lean-oracle", None), al_map_get_or(cfg, "ir-verify", None), mode, lean_cnt, ir_cnt, air_cnt);
             xaf_run_fuzz_loop(cfg, td, al_wrap((i + 1)), total, s2, nlean, nir, nair)
         }
     }
@@ -2358,32 +2291,24 @@ pub fn xaf_diff_res_maps(m1: XafzStrMap, m2: XafzStrMap, i: i64, n: i64, label: 
     }
 }
 
+/// Emit bytes 0..I of N in little-endian order, consing from the most significant byte down.
+// local
+fn xaf_m_wire_le(n: i64, i: i64, acc: XafzStrList) -> String {
+    if (i < 0) {
+        bytes_concat(acc)
+    } else {
+        xaf_m_wire_le(n, al_wrap((i - 1)), cons(bytes_byte(((n >> (al_wrap((i * 8)) & 63)) & 255)), acc))
+    }
+}
+
 /// Encode a 32-bit unsigned little-endian integer into 4 wire bytes for --sandbox-worker IPC.
 pub fn xaf_wire_u32(n: i64) -> String {
-    bytes_concat(
-        vec![
-            bytes_byte((n & 255)),
-            bytes_byte(((n >> 8) & 255)),
-            bytes_byte(((n >> 16) & 255)),
-            bytes_byte(((n >> 24) & 255))
-        ]
-    )
+    xaf_m_wire_le(n, 3, None)
 }
 
 /// Encode a signed 64-bit little-endian fixnum value into 8 wire bytes for --sandbox-worker IPC.
 pub fn xaf_wire_i64(n: i64) -> String {
-    bytes_concat(
-        vec![
-            bytes_byte((n & 255)),
-            bytes_byte(((n >> 8) & 255)),
-            bytes_byte(((n >> 16) & 255)),
-            bytes_byte(((n >> 24) & 255)),
-            bytes_byte(((n >> 32) & 255)),
-            bytes_byte(((n >> 40) & 255)),
-            bytes_byte(((n >> 48) & 255)),
-            bytes_byte(((n >> 56) & 255))
-        ]
-    )
+    xaf_m_wire_le(n, 7, None)
 }
 
 /// Encode a string in rt_msg_encode wire format (tag 3 + u32 length + raw bytes).
@@ -2985,13 +2910,7 @@ pub fn xaf_build_curated_jobs(cases: XafzCuratedList, idx: i64, want_lean: bool,
         let cname = al_at(c, 1);
         let src = al_at(c, 2);
         let job = vec![sym("case"), idx, cname, mode, src];
-        let nlean = if (al_truthy(want_lean) && ((mode == 0) || (mode == 1))) {
-            al_wrap((lean_cnt + 1))
-        } else {
-            lean_cnt
-        };
-        let nir = (if al_truthy(want_ir) { al_wrap((ir_cnt + 1)) } else { ir_cnt });
-        let nair = (if ((mode == 0) || (mode == 1)) { al_wrap((air_cnt + 1)) } else { air_cnt });
+        let (nlean, nir, nair) = xaf_m_bump_counts(want_lean, want_ir, mode, lean_cnt, ir_cnt, air_cnt);
         xaf_build_curated_jobs(tail(cases), al_wrap((idx + 1)), want_lean, want_ir, nlean, nir, nair, cons(job, acc))
     }
 }
@@ -3004,15 +2923,8 @@ pub fn xaf_build_fuzz_jobs(i: i64, total: i64, idx: i64, seed: i64, want_lean: b
         let mode = al_mod(i, 6);
         let cid = concat("fuzz_", i.to_string());
         let (s2, src): (i64, String) = xaf_gen_by_mode(seed, mode);
-        let job = vec![sym("case"), idx, cid, mode, src];
-        let nlean = if (al_truthy(want_lean) && ((mode == 0) || (mode == 1))) {
-            al_wrap((lean_cnt + 1))
-        } else {
-            lean_cnt
-        };
-        let nir = (if al_truthy(want_ir) { al_wrap((ir_cnt + 1)) } else { ir_cnt });
-        let nair = (if ((mode == 0) || (mode == 1)) { al_wrap((air_cnt + 1)) } else { air_cnt });
-        xaf_build_fuzz_jobs(al_wrap((i + 1)), total, al_wrap((idx + 1)), s2, want_lean, want_ir, nlean, nir, nair, cons(job, acc))
+        let (nlean, nir, nair) = xaf_m_bump_counts(want_lean, want_ir, mode, lean_cnt, ir_cnt, air_cnt);
+        xaf_build_fuzz_jobs(al_wrap((i + 1)), total, al_wrap((idx + 1)), s2, want_lean, want_ir, nlean, nir, nair, cons(vec![sym("case"), idx, cid, mode, src], acc))
     }
 }
 
@@ -3358,6 +3270,47 @@ pub fn xaf_default_cfg() -> XafzCfg {
     m_17
 }
 
+/// Map a numeric flag to its (max-value . error-prefix) validation spec, or nil for any other argument;
+/// --jobs alone also rejects 0.
+// local
+fn xaf_m_uint_flag_spec(a: String) -> Val {
+    if (a == "--seed") {
+        cons(4294967295, "invalid integer for --seed (expected 0..4294967295): ")
+    } else if (a == "--count") {
+        cons(1000000, "invalid integer for --count (expected 0..1000000): ")
+    } else if (a == "--jit-batch") {
+        cons(1000000, "invalid integer for --jit-batch (expected 0..1000000): ")
+    } else if (a == "--jobs") {
+        cons(16, "invalid value for --jobs (expected 1..16): ")
+    } else {
+        None
+    }
+}
+
+/// True for the flags that take one tool-path value stored under the flag name without its `--`.
+// local
+fn xaf_m_path_flag_p(a: String) -> bool {
+    (!(member(
+        a,
+        vec!["--compiler", "--eval", "--air-eval", "--opt", "--ir-verifier", "--lean", "--lean-bin"]
+    )).is_none())
+}
+
+/// Consume the value of a validated numeric flag described by SPEC and continue parsing.
+// local
+fn xaf_m_take_uint(a: String, rem: XafzStrList, cfg: XafzCfg, spec: Val) -> XafzOkAny {
+    if rem.is_none() {
+        cons(None, concat("missing value for ", a))
+    } else {
+        let v = xaf_parse_uint(head(rem));
+        if (v.is_none() || ((a == "--jobs") && (v < 1)) || (v > head(spec))) {
+            cons(None, concat(tail(spec), head(rem)))
+        } else {
+            xaf_parse_args_loop(tail(rem), map_put(cfg, (&a[2..a.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */), v))
+        }
+    }
+}
+
 /// Parse and validate alien-fuzz CLI flags into the configuration map.
 pub fn xaf_parse_args_loop(args: XafzStrList, cfg: XafzCfg) -> XafzOkAny {
     if args.is_none() {
@@ -3365,98 +3318,21 @@ pub fn xaf_parse_args_loop(args: XafzStrList, cfg: XafzCfg) -> XafzOkAny {
     } else {
         let a = head(args);
         let rem = tail(args);
+        let uspec = xaf_m_uint_flag_spec(a);
         if ((a == "--help") || (a == "-h")) {
             xaf_parse_args_loop(rem, map_put(cfg, "help", true))
-        } else if (a == "--seed") {
+        } else if (!uspec.is_none()) {
+            xaf_m_take_uint(a, rem, cfg, uspec)
+        } else if al_truthy(xaf_m_path_flag_p(a)) {
             if rem.is_none() {
-                cons(None, "missing value for --seed")
+                cons(None, concat("missing value for ", a))
             } else {
-                let v = xaf_parse_uint(head(rem));
-                if (v.is_none() || (v > 4294967295)) {
-                    cons(None, concat("invalid integer for --seed (expected 0..4294967295): ", head(rem)))
-                } else {
-                    xaf_parse_args_loop(tail(rem), map_put(cfg, "seed", v))
-                }
-            }
-        } else if (a == "--count") {
-            if rem.is_none() {
-                cons(None, "missing value for --count")
-            } else {
-                let v = xaf_parse_uint(head(rem));
-                if (v.is_none() || (v > 1000000)) {
-                    cons(None, concat("invalid integer for --count (expected 0..1000000): ", head(rem)))
-                } else {
-                    xaf_parse_args_loop(tail(rem), map_put(cfg, "count", v))
-                }
-            }
-        } else if (a == "--jit-batch") {
-            if rem.is_none() {
-                cons(None, "missing value for --jit-batch")
-            } else {
-                let v = xaf_parse_uint(head(rem));
-                if (v.is_none() || (v > 1000000)) {
-                    cons(None, concat("invalid integer for --jit-batch (expected 0..1000000): ", head(rem)))
-                } else {
-                    xaf_parse_args_loop(tail(rem), map_put(cfg, "jit-batch", v))
-                }
-            }
-        } else if (a == "--jobs") {
-            if rem.is_none() {
-                cons(None, "missing value for --jobs")
-            } else {
-                let v = xaf_parse_uint(head(rem));
-                if (v.is_none() || (v < 1) || (v > 16)) {
-                    cons(None, concat("invalid value for --jobs (expected 1..16): ", head(rem)))
-                } else {
-                    xaf_parse_args_loop(tail(rem), map_put(cfg, "jobs", v))
-                }
-            }
-        } else if (a == "--compiler") {
-            if rem.is_none() {
-                cons(None, "missing value for --compiler")
-            } else {
-                xaf_parse_args_loop(tail(rem), map_put(cfg, "compiler", head(rem)))
-            }
-        } else if (a == "--eval") {
-            if rem.is_none() {
-                cons(None, "missing value for --eval")
-            } else {
-                xaf_parse_args_loop(tail(rem), map_put(cfg, "eval", head(rem)))
-            }
-        } else if (a == "--air-eval") {
-            if rem.is_none() {
-                cons(None, "missing value for --air-eval")
-            } else {
-                xaf_parse_args_loop(tail(rem), map_put(cfg, "air-eval", head(rem)))
-            }
-        } else if (a == "--opt") {
-            if rem.is_none() {
-                cons(None, "missing value for --opt")
-            } else {
-                xaf_parse_args_loop(tail(rem), map_put(cfg, "opt", head(rem)))
-            }
-        } else if (a == "--ir-verifier") {
-            if rem.is_none() {
-                cons(None, "missing value for --ir-verifier")
-            } else {
-                xaf_parse_args_loop(tail(rem), map_put(cfg, "ir-verifier", head(rem)))
+                xaf_parse_args_loop(tail(rem), map_put(cfg, (&a[2..a.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */), head(rem)))
             }
         } else if (a == "--ir-verify") {
             xaf_parse_args_loop(rem, map_put(cfg, "ir-verify-mode", sym("on")))
         } else if (a == "--no-ir-verify") {
             xaf_parse_args_loop(rem, map_put(cfg, "ir-verify-mode", sym("off")))
-        } else if (a == "--lean") {
-            if rem.is_none() {
-                cons(None, "missing value for --lean")
-            } else {
-                xaf_parse_args_loop(tail(rem), map_put(cfg, "lean", head(rem)))
-            }
-        } else if (a == "--lean-bin") {
-            if rem.is_none() {
-                cons(None, "missing value for --lean-bin")
-            } else {
-                xaf_parse_args_loop(tail(rem), map_put(cfg, "lean-bin", head(rem)))
-            }
         } else if (a == "--lean-oracle") {
             xaf_parse_args_loop(rem, map_put(cfg, "lean-oracle", true))
         } else if (a == "--self-test") {
