@@ -6,7 +6,8 @@
 ;;; MTL_* verbs on a `--device cpu` session against pure-Alien references, and runs a 2-layer
 ;;; Llama-style Transformer (16-token prefill + 8-step KV-cache decode, FP32/FP16/Q8_0/Q4_G32)
 ;;; through lib/exp/ml/metal_rt.aln, comparing logits and argmax tokens with a pure-Alien model.
-;;; Linux: `--device metal` must fail cleanly with ERR_NO_METAL (exit 3). Darwin: links
+;;; Linux: `--device metal` must fail cleanly with ERR_NO_METAL (exit 3), and alien_ml_rt.c must also
+;;; compile in a simulated Darwin environment (__APPLE__, no __linux__, Linux-only headers poisoned). Darwin: links
 ;;; ext/ml/rt_metal_ops.m (-fobjc-arc -framework Metal -framework Foundation), runs the same model
 ;;; on the Metal GPU vs the CPU FP32 reference session (max_abs_err < 1e-3, 100% argmax parity),
 ;;; checks metal_active_handles == 0 and prints simdgroup_matrix GEMM GFLOPS and tok/s.
@@ -77,14 +78,15 @@
 (def- strict-flags () -> (list str)
   (list "-std=c11" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"))
 
-;; Builds the UBSan daemon with traps (-fsanitize-trap=undefined, or GCC < 12's equivalent spelling).
+;; Builds the UBSan daemon trapping on UB and float division by zero (or GCC < 12's equivalent spelling).
 (def- build-ubsan-trap! ((cc str) (out str) (timer str)) -> bool (!io !exec)
   (let* ((tail (append (strict-flags) (list "ext/ml/alien_ml_rt.c" "-o" out "-pthread" "-ldl" "-lm")))
-         (r (run timer "300" (append (list cc "-O1" "-fsanitize=undefined" "-fsanitize-trap=undefined") tail))))
+         (san "-fsanitize=undefined,float-divide-by-zero")
+         (r (run timer "300" (append (list cc "-O1" san "-fsanitize-trap=undefined,float-divide-by-zero") tail))))
     (cond
       ((fx= (at r 0) 0) t)
       ((s/contains (at r 2) "fsanitize-trap")
-       (let ((_b (checked! timer "300" (append (list cc "-O1" "-fsanitize=undefined" "-fsanitize-undefined-trap-on-error") tail))))
+       (let ((_b (checked! timer "300" (append (list cc "-O1" san "-fsanitize-undefined-trap-on-error") tail))))
          (print (cat "[INFO] " cc ": -fsanitize-trap=undefined unsupported, used -fsanitize-undefined-trap-on-error"))))
       (t (error (cat cc " UBSan trap build failed: " (at r 1) (at r 2)))))))
 
@@ -128,6 +130,43 @@
                                         "-pthread" "-ldl" "-lm")))
     (print "[PASS] clang -fobjc-arc rt_metal_ops.m + alien_ml_rt.c -framework Metal -framework Foundation (-Werror)")
     exe))
+
+;; Header overlay for the Darwin portability check: Linux-only headers #error, Darwin-only ones are stubs.
+(def- darwin-sim-files () -> (list (pair str str))
+  (list (cons "linux/futex.h" "#error \"<linux/futex.h> does not exist on macOS\"\n")
+        (cons "sys/prctl.h" "#error \"<sys/prctl.h> does not exist on macOS\"\n")
+        (cons "sys/auxv.h" "#error \"<sys/auxv.h> does not exist on macOS\"\n")
+        (cons "sys/syscall.h" "#error \"syscall() is deprecated on macOS\"\n")
+        (cons "sys/random.h" "#include <stddef.h>\nint getentropy(void *, size_t);\n")
+        (cons "sys/sysctl.h" "#include <stddef.h>\nint sysctlbyname(const char *, void *, size_t *, void *, size_t);\n")
+        (cons "pre.h" (cat "#define _DEFAULT_SOURCE 1\n#define _XOPEN_SOURCE 700\n#include <features.h>\n"
+                           "#undef __linux__\n#undef __linux\n#undef linux\n#undef __gnu_linux__\n"
+                           "#define __APPLE__ 1\n#define __MACH__ 1\n#include <stddef.h>\n"
+                           "void *memmem(const void *, size_t, const void *, size_t);\n"
+                           "typedef struct { const char *dli_fname; void *dli_fbase; const char *dli_sname; void *dli_saddr; } Dl_info;\n"
+                           "int dladdr(const void *, Dl_info *);\n"))))
+
+;; Writes the overlay files under root.
+(def- write-sim-files! ((root str) (fs (list (pair str str)))) -> bool !fs
+  (if (null fs)
+    t
+    (let* ((p (sh/path-join root (car (car fs))))
+           (_d (sh/mkdir-p (sh/dirname p)))
+           (_w (write-file p (cdr (car fs)))))
+      (write-sim-files! root (cdr fs)))))
+
+;; Regression for the live macOS build break (unconditional <linux/futex.h>): on a glibc host, compiles the
+;; daemon with __linux__ undefined, __APPLE__ defined, no GNU extensions and Linux-only headers poisoned.
+(def- check-darwin-portability! ((dir str) (timer str)) -> bool (!io !fs !exec)
+  (let ((clang (sh/which "clang")))
+    (if (or (null clang) (not (sh/file-p "/usr/include/features.h")))
+      (print "[SKIP] Darwin portability compile: clang or glibc headers not found")
+      (let ((root (sh/path-join dir "darwin_sim")))
+        (write-sim-files! root (darwin-sim-files))
+        (checked! timer "300" (append (list (str clang) "-O2" "-fsyntax-only" "-I" root "-include" (sh/path-join root "pre.h"))
+                                      (strict-flags) (list "ext/ml/alien_ml_rt.c")))
+        (print "[PASS] Darwin portability: alien_ml_rt.c compiles with __APPLE__, no __linux__, no Linux headers (-Werror)")))
+    t))
 
 ;; On non-Apple hosts every spelling of the Metal device must exit 3 with ERR_NO_METAL before any session exists.
 (def- check-no-metal! ((rt-bin str) (timer str)) -> bool (!io !net !exec !try)
@@ -222,6 +261,12 @@
          (_s2 (check! "softmax value" (f64< (max-err (down sess y) (fv (list 0.268941421 0.731058579))) 1e-6)))
          (_w (ok! "swiglu" (mtl/mtl-swiglu! sess x x y 2)))
          (_w2 (check! "swiglu value" (f64< (max-err (down sess y) (fv (list 8.573165 15.712221))) 1e-4)))
+         ;; D = 0 rows are empty: no ss / D division (the UBSan daemon traps float division by zero).
+         (_z1 (ok! "rmsnorm D=0" (mtl/mtl-rmsnorm! sess x 0 y 1 0 0.0)))
+         (_z2 (ok! "rmsnorm D=0 weighted" (mtl/mtl-rmsnorm! sess x ones y 1 0 0.0)))
+         (_z3 (ok! "softmax D=0" (mtl/mtl-softmax! sess x y 1 0)))
+         (_z4 (check! "D=0 leaves y untouched" (f64< (max-err (down sess y) (fv (list 8.573165 15.712221))) 1e-4)))
+         (_eo (expect-err! "embed V=D=2^31 T=1" (mtl/mtl-embed! sess tab ids eo 1 2147483648 2147483648) "ERR_INVALID_ARG"))
          (_u (expect-err! "unknown verb" (rt/rt-rpc sess "MTL_BOGUS 1") "ERR_UNKNOWN_VERB"))
          (_p (expect-err! "arity" (rt/rt-rpc sess "MTL_ADD 1 2") "ERR_PARSE"))
          (_st (expect-err! "stale handle" (mtl/mtl-add! sess 999999 a a 1) "ERR_STALE_HANDLE"))
@@ -562,7 +607,7 @@
         (disp (read-file "ext/ml/rt_metal_dispatch.h"))
         (cmn (read-file "ext/ml/rt_common.h"))
         (hdr (read-file "ext/ml/rt_metal_ops.h"))
-        (rta (read-file "lib/exp/ml/runtime.aln")))
+        (rta (read-file "lib/exp/ml/runtime_build.aln")))
     (expect-contains! "alien_ml_rt.c" rtc "#include \"rt_metal_dispatch.h\"")
     (expect-contains! "alien_ml_rt.c" rtc "rt_mtl_handle_line(st, fd, req_id, verb, toks, ntoks)")
     (expect-contains! "alien_ml_rt.c" rtc "rt_mtl_exec_compute(st, toks, ntoks")
@@ -577,7 +622,9 @@
     (expect-contains! "rt_metal_ops.h" hdr "make_filled_simdgroup_matrix<float, 8, 8>(0.0f)")
     (expect-contains! "rt_metal_ops.h" hdr "kernel void alien_gemm_f16_sg(")
     (expect-contains! "rt_metal_ops.h" hdr "kernel void alien_embed_f32(")
-    (expect-contains! "runtime.aln" rta "\"-framework\" \"Metal\"")
+    (expect-contains! "runtime_build.aln" rta "\"-framework\" \"Metal\"")
+    (expect-contains! "runtime_build.aln" rta "rt_metal_ops.m failed to compile")
+    (expect-contains! "rt_common.h" cmn "#if defined(__linux__)\n#include <linux/futex.h>")
     (print "[PASS] Static audit: daemon hooks, RtState/RtSlot Metal fields, ERR_NO_METAL, simdgroup MSL, Darwin build helper")
     t))
 
@@ -621,7 +668,8 @@
                           (t (build-daemons! dir tm nil)))))
               (if darwin
                 (print "[SKIP] ERR_NO_METAL contract: Darwin host has Metal")
-                (check-no-metal! bin tm))
+                (let ((_p (check-darwin-portability! dir tm)))
+                  (check-no-metal! bin tm)))
               (cpu-suite! bin)
               (if darwin
                 (check-metal-live! bin)
