@@ -1,0 +1,519 @@
+;;; lib/exp/db/acr_shard.aln -- Shared-nothing ACR green-actor database shards, CDC, Raft & CRDT sync
+;;; Compile with: build/alien --acr --lib-dir lib ...
+;;; Implements isolated per-shard ACR actors with recv-match TCO loops, N-shard hash-partitioned
+;;; DbCluster routing, bounded best-effort CDC with once-per-episode DbChangeGap, single-log
+;;; acr_raft replicated shard storage with deterministic per-client dedup, and acr_crdt merge sync.
+
+(module exp.db.acr_shard
+  (export
+    DbChangeMsg DbChangeRow DbChangeGap
+    ShardReply ShardOk ShardRow ShardRows ShardCountReply ShardSnapReply ShardErr
+    ShardCmd ShardCreateTable ShardPut ShardGet ShardDel ShardIndexEq ShardIndexRange
+    ShardCount ShardSnap ShardSubscribe ShardAckCdc ShardStop
+    DbShard make-dbshard dbshard-id dbshard-pid
+    DbCluster make-dbcluster dbcluster-shards dbcluster-count
+    DedupEntry make-dedupentry dedupentry-seq dedupentry-ok
+    DedupState make-dedupstate dedupstate-min-client dedupstate-entries
+    dedup-empty dedup-check-and-apply dedup-retire-clients
+    db-shard-start db-shard-create-table db-shard-put db-shard-get db-shard-del
+    db-shard-index-eq db-shard-index-range db-shard-count
+    db-shard-snap db-shard-subscribe db-shard-ack-cdc db-shard-stop
+    db-cluster-start db-cluster-create-table db-cluster-put db-cluster-get db-cluster-del
+    db-cluster-scatter-count db-cluster-stop
+    RaftDbShard make-raftdbshard raftdbshard-cluster raftdbshard-table-id
+    raft-db-start raft-db-put raft-db-get raft-db-del raft-db-stop
+    crdt-merge-lww-row)
+
+  (import result :as res)
+  (import acr_raft :as raft)
+  (import acr_crdt :as crdt)
+  (import exp.db.types :as dbt)
+  (import exp.db.store :as st)
+  (import exp.db.storage :as stor)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Typed Actor Protocols (Commands, Replies, Bounded CDC)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Typed reactive CDC event delivered to subscribed actors (best-effort with exact gap notice).
+  (data DbChangeMsg
+    (DbChangeRow (table-id i64) (tx-id i64) (op sym) (pk i64) (row (? dbt/DbRow)))
+    (DbChangeGap (last-delivered-tx i64) (current-tx i64)))
+
+  ;; Reply messages returned from a DbShard actor to its caller.
+  (data ShardReply
+    (ShardOk (ref i64))
+    (ShardRow (ref i64) (row (? dbt/DbRow)))
+    (ShardRows (ref i64) (rows (list dbt/DbRow)))
+    (ShardCountReply (ref i64) (cnt i64))
+    (ShardSnapReply (ref i64) (snap st/DbSnap))
+    (ShardErr (ref i64) (msg str)))
+
+  ;; Typed commands accepted by each shared-nothing DbShard green actor.
+  (data ShardCmd
+    (ShardCreateTable (schema dbt/TableSchema) (reply-to (pid ShardReply)) (ref i64))
+    (ShardPut (tid i64) (row dbt/DbRow) (reply-to (pid ShardReply)) (ref i64))
+    (ShardGet (tid i64) (pk i64) (reply-to (pid ShardReply)) (ref i64))
+    (ShardDel (tid i64) (pk i64) (reply-to (pid ShardReply)) (ref i64))
+    (ShardIndexEq (tid i64) (idx-name str) (val dbt/DbVal) (reply-to (pid ShardReply)) (ref i64))
+    (ShardIndexRange (tid i64) (idx-name str) (lo dbt/DbVal) (hi dbt/DbVal) (limit i64)
+                     (reply-to (pid ShardReply)) (ref i64))
+    (ShardCount (tid i64) (reply-to (pid ShardReply)) (ref i64))
+    (ShardSnap (reply-to (pid ShardReply)) (ref i64))
+    (ShardSubscribe (sub-id i64) (sub-pid (pid DbChangeMsg)) (credit i64) (reply-to (pid ShardReply)) (ref i64))
+    (ShardAckCdc (sub-id i64) (add-credit i64) (reply-to (pid ShardReply)) (ref i64))
+    (ShardStop))
+
+  ;; Per-subscriber CDC credit and gap-tracking record inside a shard actor.
+  (struct CdcSub
+    (sub-pid (pid DbChangeMsg))
+    (credit i64)
+    (gap-detected bool)
+    (last-tx i64))
+
+  ;; Handle to a single isolated ACR green-actor database shard.
+  (struct DbShard
+    (id i64)
+    (pid (pid ShardCmd)))
+
+  ;; Handle to an N-shard hash-partitioned ACR database cluster.
+  (struct DbCluster
+    (shards (vec DbShard))
+    (count i64))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Deterministic Per-Client Raft Deduplication State Machine
+  ;; ---------------------------------------------------------------------------
+
+  ;; Latest-only cached reply record for one client_id.
+  (struct DedupEntry
+    (seq i64)
+    (ok bool))
+
+  ;; Replicated & snapshotted per-client deduplication state with monotonic client retirement floor.
+  (struct DedupState
+    (min-client i64)
+    (entries (map i64 DedupEntry)))
+
+  ;; Construct an initial empty DedupState starting with min_live_client_id = 1.
+  (def dedup-empty () -> DedupState
+    (make-dedupstate 1 (map)))
+
+  ;; Validate client_id and req_seq against DedupState: returns ('exec . next-st) or ('replay . ok) or Err.
+  (def dedup-check-and-apply ((ds DedupState) (cid i64) (seq i64) (reply-ok bool))
+      -> (res/Result (pair sym (pair DedupState bool)) dbt/DbErr)
+    (let ((min-c (dedupstate-min-client ds))
+          (ents (dedupstate-entries ds)))
+      (cond
+        ((fx< cid min-c) (res/Err (dbt/DbErrClientEvicted "client_id retired below min_live_client_id")))
+        ((not (has ents cid))
+         (if (not (fx= seq 1))
+           (res/Err (dbt/DbErrSeqGap "new client must start at req_seq == 1"))
+           (res/Ok (cons 'exec (cons (make-dedupstate min-c (put ents cid (make-dedupentry 1 reply-ok)))
+                                     reply-ok)))))
+        (t
+         (let* ((ent (get ents cid))
+                (hi (dedupentry-seq ent)))
+           (cond
+             ((fx= seq hi) (res/Ok (cons 'replay (cons ds (dedupentry-ok ent)))))
+             ((fx>= hi (dbt/DB-I61-MAX)) (res/Err (dbt/DbErrRange "dedup req_seq exhausted u60")))
+             ((fx= seq (fx+ hi 1))
+              (res/Ok (cons 'exec (cons (make-dedupstate min-c (put ents cid (make-dedupentry seq reply-ok)))
+                                        reply-ok))))
+             ((fx< seq hi) (res/Err (dbt/DbErrDedupEvicted "req_seq older than latest retained sequence")))
+             (t (res/Err (dbt/DbErrSeqGap "req_seq skipped ahead past highest_seq + 1")))))))))
+
+  ;; Delete dedup entries below new-floor deterministically inside the apply loop.
+  (def- retire-entries-loop ((ents (map i64 DedupEntry)) (cids (list i64)) (floor i64))
+      -> (map i64 DedupEntry)
+    (if (null cids)
+      ents
+      (let ((c (car cids)))
+        (retire-entries-loop (if (fx< c floor) (del ents c) ents) (cdr cids) floor))))
+
+  ;; Advance min_live_client_id monotonically and prune retired client entries.
+  (def dedup-retire-clients ((ds DedupState) (new-floor i64)) -> DedupState
+    (let* ((cur (dedupstate-min-client ds))
+           (fl (if (fx> new-floor cur) new-floor cur))
+           (ents (dedupstate-entries ds)))
+      (make-dedupstate fl (retire-entries-loop ents (map-keys ents) fl))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Shard Actor Loop & Bounded Best-Effort CDC Delivery
+  ;; ---------------------------------------------------------------------------
+
+  ;; Fan out one committed change to all active CDC subscribers respecting bounded credits and gap flags.
+  (def- notify-subs-loop ((subs (map i64 CdcSub)) (sids (list i64)) (tid i64) (txid i64)
+                          (op sym) (pk i64) (row (? dbt/DbRow))) -> (map i64 CdcSub) !actors
+    (if (null sids)
+      subs
+      (let* ((sid (car sids))
+             (sub (get subs sid))
+             (cred (cdcsub-credit sub))
+             (gap (cdcsub-gap-detected sub)))
+        (if (fx> cred 0)
+          (let* ((_g (if gap
+                       (send (cdcsub-sub-pid sub) (DbChangeGap (cdcsub-last-tx sub) txid))
+                       nil))
+                 (_m (send (cdcsub-sub-pid sub) (DbChangeRow tid txid op pk row)))
+                 (sub2 (make-cdcsub (cdcsub-sub-pid sub) (fx- cred 1) nil txid)))
+            (notify-subs-loop (put subs sid sub2) (cdr sids) tid txid op pk row))
+          (let ((sub2 (make-cdcsub (cdcsub-sub-pid sub) 0 t (cdcsub-last-tx sub))))
+            (notify-subs-loop (put subs sid sub2) (cdr sids) tid txid op pk row))))))
+
+  ;; Replenish CDC subscriber credit and emit a single gap notice if backpressure dropped events.
+  (def- ack-cdc-sub ((subs (map i64 CdcSub)) (sid i64) (add-c i64) (cur-tx i64))
+      -> (map i64 CdcSub) !actors
+    (if (not (has subs sid))
+      subs
+      (let* ((sub (get subs sid))
+             (nc (fx+ (cdcsub-credit sub) (if (fx> add-c 0) add-c 0)))
+             (was-gap (cdcsub-gap-detected sub)))
+        (if (and was-gap (fx> nc 0))
+          (let ((_g (send (cdcsub-sub-pid sub) (DbChangeGap (cdcsub-last-tx sub) cur-tx))))
+            (put subs sid (make-cdcsub (cdcsub-sub-pid sub) nc nil cur-tx)))
+          (put subs sid (make-cdcsub (cdcsub-sub-pid sub) nc was-gap (cdcsub-last-tx sub)))))))
+
+  ;; Tail-recursive ACR green-actor event loop owning one isolated DiskDb shard (threads FENCED state on error).
+  (def- shard-actor-loop ((ddb stor/DiskDb) (subs (map i64 CdcSub))) -> bool (!actors !fs !try)
+    (recv-match
+      ((ShardCreateTable sc rto ref)
+       (match (stor/disk-db-exec-txn-checked ddb
+                (lambda ((tx st/DbTxn))
+                  (match (st/db-txn-create-table tx sc)
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok tx2) (res/Ok (cons tx2 t))))))
+         ((stor/DiskTxnErr ddb-f e)
+          (let ((_ (send rto (ShardErr ref (dbt/db-err-msg e)))))
+            (shard-actor-loop ddb-f subs)))
+         ((stor/DiskTxnOk ddb2 _)
+          (let ((_ (send rto (ShardOk ref))))
+            (shard-actor-loop ddb2 subs)))))
+      ((ShardPut tid row rto ref)
+       (match (stor/disk-db-exec-txn-checked ddb
+                (lambda ((tx st/DbTxn))
+                  (match (st/db-txn-put tx tid row)
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok tx2) (res/Ok (cons tx2 t))))))
+         ((stor/DiskTxnErr ddb-f e)
+          (let ((_ (send rto (ShardErr ref (dbt/db-err-msg e)))))
+            (shard-actor-loop ddb-f subs)))
+         ((stor/DiskTxnOk ddb2 _)
+          (let* ((txid (st/dbsnap-tx-id (stor/diskdb-snap ddb2)))
+                 (subs2 (notify-subs-loop subs (map-keys subs) tid txid 'put (dbt/dbrow-pk row) row))
+                 (_ (send rto (ShardOk ref))))
+            (shard-actor-loop ddb2 subs2)))))
+      ((ShardGet tid pk rto ref)
+       (let* ((res (match (st/db-snap-get (stor/diskdb-snap ddb) tid pk)
+                     ((res/Ok rw) (ShardRow ref rw))
+                     ((res/Err _) (ShardRow ref nil))))
+              (_ (send rto res)))
+         (shard-actor-loop ddb subs)))
+      ((ShardDel tid pk rto ref)
+       (match (stor/disk-db-exec-txn-checked ddb
+                (lambda ((tx st/DbTxn))
+                  (match (st/db-txn-del tx tid pk)
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok tx2) (res/Ok (cons tx2 t))))))
+         ((stor/DiskTxnErr ddb-f e)
+          (let ((_ (send rto (ShardErr ref (dbt/db-err-msg e)))))
+            (shard-actor-loop ddb-f subs)))
+         ((stor/DiskTxnOk ddb2 _)
+          (let* ((txid (st/dbsnap-tx-id (stor/diskdb-snap ddb2)))
+                 (subs2 (notify-subs-loop subs (map-keys subs) tid txid 'del pk nil))
+                 (_ (send rto (ShardOk ref))))
+            (shard-actor-loop ddb2 subs2)))))
+      ((ShardIndexEq tid iname val rto ref)
+       (let ((_ (send rto (ShardRows ref (st/db-index-eq (stor/diskdb-snap ddb) tid iname val)))))
+         (shard-actor-loop ddb subs)))
+      ((ShardIndexRange tid iname lo hi lim rto ref)
+       (let ((_ (send rto (ShardRows ref (st/db-index-range (stor/diskdb-snap ddb) tid iname lo hi lim)))))
+         (shard-actor-loop ddb subs)))
+      ((ShardCount tid rto ref)
+       (let ((_ (send rto (ShardCountReply ref (st/db-snap-count (stor/diskdb-snap ddb) tid)))))
+         (shard-actor-loop ddb subs)))
+      ((ShardSnap rto ref)
+       (let ((_ (send rto (ShardSnapReply ref (stor/diskdb-snap ddb)))))
+         (shard-actor-loop ddb subs)))
+      ((ShardSubscribe sid spid cred rto ref)
+       (let* ((txid (st/dbsnap-tx-id (stor/diskdb-snap ddb)))
+              (subs2 (put subs sid (make-cdcsub spid (if (fx> cred 0) cred 0) nil txid)))
+              (_ (send rto (ShardOk ref))))
+         (shard-actor-loop ddb subs2)))
+      ((ShardAckCdc sid add-c rto ref)
+       (let* ((txid (st/dbsnap-tx-id (stor/diskdb-snap ddb)))
+              (subs2 (ack-cdc-sub subs sid add-c txid))
+              (_ (send rto (ShardOk ref))))
+         (shard-actor-loop ddb subs2)))
+      (ShardStop
+       (let ((_ (stor/disk-db-close ddb))) t))))
+
+  ;; Spawn wrapper entering shard-actor-loop with an empty CDC subscriber map.
+  (def- shard-actor-entry ((ddb stor/DiskDb)) -> bool (!actors !fs !try)
+    (shard-actor-loop ddb (map)))
+
+  ;; Spawn a new shared-nothing ACR green-actor database shard.
+  (def db-shard-start ((id i64) (dir str) (uuid str) (mode stor/DurabilityMode) (max-rows i64) (ckpt-thresh i64))
+      -> (res/Result DbShard dbt/DbErr) (!actors !fs !fs-ro !try)
+    (match (stor/disk-db-create dir uuid mode max-rows ckpt-thresh)
+      ((res/Err e) (res/Err e))
+      ((res/Ok ddb)
+       (let ((spid (spawn shard-actor-entry (list ddb))))
+         (res/Ok (make-dbshard id spid))))))
+
+  ;; Wait for a ShardReply matching correlation ref within timeout-ms.
+  (def- await-reply ((ref i64) (timeout-ms i64)) -> ShardReply !actors
+    (recv-match
+      ((ShardOk r) :when (= r ref) (ShardOk r))
+      ((ShardRow r rw) :when (= r ref) (ShardRow r rw))
+      ((ShardRows r rws) :when (= r ref) (ShardRows r rws))
+      ((ShardCountReply r c) :when (= r ref) (ShardCountReply r c))
+      ((ShardSnapReply r sn) :when (= r ref) (ShardSnapReply r sn))
+      ((ShardErr r m) :when (= r ref) (ShardErr r m))
+      ((:after timeout-ms) (ShardErr ref "shard request timeout"))))
+
+  ;; Register a table schema on shard sh.
+  (def db-shard-create-table ((sh DbShard) (sc dbt/TableSchema) (timeout-ms i64))
+      -> (res/Result bool str) !actors
+    (let ((_ (send (dbshard-pid sh) (ShardCreateTable sc (self) 1))))
+      (match (await-reply 1 timeout-ms)
+        ((ShardOk _) (res/Ok t))
+        ((ShardErr _ m) (res/Err m))
+        (_ (res/Err "unexpected reply")))))
+
+  ;; Put one DbRow into table tid on shard sh.
+  (def db-shard-put ((sh DbShard) (tid i64) (row dbt/DbRow) (timeout-ms i64)) -> (res/Result bool str) !actors
+    (let ((_ (send (dbshard-pid sh) (ShardPut tid row (self) 2))))
+      (match (await-reply 2 timeout-ms)
+        ((ShardOk _) (res/Ok t))
+        ((ShardErr _ m) (res/Err m))
+        (_ (res/Err "unexpected reply")))))
+
+  ;; Get one DbRow by primary key from shard sh.
+  (def db-shard-get ((sh DbShard) (tid i64) (pk i64) (timeout-ms i64)) -> (? dbt/DbRow) !actors
+    (let ((_ (send (dbshard-pid sh) (ShardGet tid pk (self) 3))))
+      (match (await-reply 3 timeout-ms)
+        ((ShardRow _ rw) rw)
+        (_ nil))))
+
+  ;; Delete row pk from table tid on shard sh.
+  (def db-shard-del ((sh DbShard) (tid i64) (pk i64) (timeout-ms i64)) -> (res/Result bool str) !actors
+    (let ((_ (send (dbshard-pid sh) (ShardDel tid pk (self) 4))))
+      (match (await-reply 4 timeout-ms)
+        ((ShardOk _) (res/Ok t))
+        ((ShardErr _ m) (res/Err m))
+        (_ (res/Err "unexpected reply")))))
+
+  ;; Query a secondary equality index on shard sh.
+  (def db-shard-index-eq ((sh DbShard) (tid i64) (iname str) (val dbt/DbVal) (timeout-ms i64))
+      -> (list dbt/DbRow) !actors
+    (let ((_ (send (dbshard-pid sh) (ShardIndexEq tid iname val (self) 5))))
+      (match (await-reply 5 timeout-ms)
+        ((ShardRows _ rws) rws)
+        (_ nil))))
+
+  ;; Query an ordered secondary range index on shard sh.
+  (def db-shard-index-range ((sh DbShard) (tid i64) (iname str) (lo dbt/DbVal) (hi dbt/DbVal)
+                             (limit i64) (timeout-ms i64)) -> (list dbt/DbRow) !actors
+    (let ((_ (send (dbshard-pid sh) (ShardIndexRange tid iname lo hi limit (self) 6))))
+      (match (await-reply 6 timeout-ms)
+        ((ShardRows _ rws) rws)
+        (_ nil))))
+
+  ;; Return the row count of table tid on shard sh.
+  (def db-shard-count ((sh DbShard) (tid i64) (timeout-ms i64)) -> i64 !actors
+    (let ((_ (send (dbshard-pid sh) (ShardCount tid (self) 8))))
+      (match (await-reply 8 timeout-ms)
+        ((ShardCountReply _ c) c)
+        (_ -1))))
+
+  ;; Return an immutable DbSnap handle from shard sh.
+  (def db-shard-snap ((sh DbShard) (timeout-ms i64)) -> (? st/DbSnap) !actors
+    (let ((_ (send (dbshard-pid sh) (ShardSnap (self) 9))))
+      (match (await-reply 9 timeout-ms)
+        ((ShardSnapReply _ sn) sn)
+        (_ nil))))
+
+  ;; Subscribe a typed actor pid to bounded best-effort CDC notifications from shard sh.
+  (def db-shard-subscribe ((sh DbShard) (sub-id i64) (sub-pid (pid DbChangeMsg)) (credit i64) (timeout-ms i64))
+      -> bool !actors
+    (let ((_ (send (dbshard-pid sh) (ShardSubscribe sub-id sub-pid credit (self) 10))))
+      (match (await-reply 10 timeout-ms)
+        ((ShardOk _) t)
+        (_ nil))))
+
+  ;; Replenish CDC credit for subscriber sub-id on shard sh.
+  (def db-shard-ack-cdc ((sh DbShard) (sub-id i64) (add-credit i64) (timeout-ms i64)) -> bool !actors
+    (let ((_ (send (dbshard-pid sh) (ShardAckCdc sub-id add-credit (self) 11))))
+      (match (await-reply 11 timeout-ms)
+        ((ShardOk _) t)
+        (_ nil))))
+
+  ;; Cleanly stop shard actor sh.
+  (def db-shard-stop ((sh DbShard)) -> bool !actors
+    (let ((_ (send (dbshard-pid sh) (ShardStop)))) t))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Hash-Partitioned Multi-Shard ACR Cluster
+  ;; ---------------------------------------------------------------------------
+
+  ;; Stop a list of already-started shard actors on partial cluster startup failure.
+  (def- stop-shard-list ((xs (list DbShard))) -> bool !actors
+    (if (null xs) t (let ((_ (db-shard-stop (car xs)))) (stop-shard-list (cdr xs)))))
+
+  ;; Spawn n shard actors into a list, cleaning up already-spawned shards on any failure.
+  (def- start-shards-loop ((i i64) (n i64) (dir-pfx str) (mode stor/DurabilityMode) (max-rows i64)
+                           (ckpt-thresh i64) (acc (list DbShard)))
+      -> (res/Result (list DbShard) dbt/DbErr) (!actors !fs !fs-ro !try)
+    (if (fx>= i n)
+      (res/Ok (reverse acc))
+      (let ((sdir (cat dir-pfx "_s" (str i)))
+            (suuid (cat "alndb_shard_" (if (fx< i 10) "000" "00") (str i))))
+        (match (db-shard-start i sdir (sub (cat suuid "0000000000000000") 0 16) mode max-rows ckpt-thresh)
+          ((res/Err e) (let ((_cl (stop-shard-list acc))) (res/Err e)))
+          ((res/Ok sh) (start-shards-loop (fx+ i 1) n dir-pfx mode max-rows ckpt-thresh (cons sh acc)))))))
+
+  ;; Start an N-shard shared-nothing ACR database cluster.
+  (def db-cluster-start ((n i64) (dir-pfx str) (mode stor/DurabilityMode) (max-rows i64) (ckpt-thresh i64))
+      -> (res/Result DbCluster dbt/DbErr) (!actors !fs !fs-ro !try)
+    (let ((cnt (if (fx< n 1) 1 n)))
+      (match (start-shards-loop 0 cnt dir-pfx mode max-rows ckpt-thresh nil)
+        ((res/Err e) (res/Err e))
+        ((res/Ok shs) (res/Ok (make-dbcluster (apply vec shs) cnt))))))
+
+  ;; Overflow-safe hash partition function mapping any 61-bit signed pk (including DB-I61-MIN) to 0..count-1.
+  (def- pk-to-shard ((cl DbCluster) (pk i64)) -> DbShard
+    (let* ((n (dbcluster-count cl))
+           (r (fxmod pk n))
+           (idx (if (fx< r 0) (fx+ r n) r)))
+      (at (dbcluster-shards cl) idx)))
+
+  ;; Register schema on every shard in cluster cl.
+  (def- cluster-create-loop ((shs (vec DbShard)) (i i64) (n i64) (sc dbt/TableSchema) (tmo i64))
+      -> (res/Result bool str) !actors
+    (if (fx>= i n)
+      (res/Ok t)
+      (match (db-shard-create-table (at shs i) sc tmo)
+        ((res/Err m) (res/Err m))
+        ((res/Ok _) (cluster-create-loop shs (fx+ i 1) n sc tmo)))))
+
+  ;; Create table schema across all shards of cluster cl.
+  (def db-cluster-create-table ((cl DbCluster) (sc dbt/TableSchema) (timeout-ms i64))
+      -> (res/Result bool str) !actors
+    (cluster-create-loop (dbcluster-shards cl) 0 (dbcluster-count cl) sc timeout-ms))
+
+  ;; Route a single-shard linearizable row put in 1 actor hop.
+  (def db-cluster-put ((cl DbCluster) (tid i64) (row dbt/DbRow) (timeout-ms i64))
+      -> (res/Result bool str) !actors
+    (db-shard-put (pk-to-shard cl (dbt/dbrow-pk row)) tid row timeout-ms))
+
+  ;; Route a single-shard point PK lookup in 1 actor hop.
+  (def db-cluster-get ((cl DbCluster) (tid i64) (pk i64) (timeout-ms i64)) -> (? dbt/DbRow) !actors
+    (db-shard-get (pk-to-shard cl pk) tid pk timeout-ms))
+
+  ;; Route a single-shard row delete in 1 actor hop.
+  (def db-cluster-del ((cl DbCluster) (tid i64) (pk i64) (timeout-ms i64))
+      -> (res/Result bool str) !actors
+    (db-shard-del (pk-to-shard cl pk) tid pk timeout-ms))
+
+  ;; Send count requests concurrently to all shards with base correlation ref.
+  (def- scatter-count-send ((shs (vec DbShard)) (i i64) (n i64) (tid i64) (me (pid ShardReply)) (base-ref i64))
+      -> bool !actors
+    (if (fx>= i n)
+      t
+      (let ((_ (send (dbshard-pid (at shs i)) (ShardCount tid me (fx+ base-ref i)))))
+        (scatter-count-send shs (fx+ i 1) n tid me base-ref))))
+
+  ;; Collect n scatter-count replies matching correlation range [base-ref, end-ref).
+  (def- scatter-count-recv ((rem i64) (base-ref i64) (end-ref i64) (tmo i64) (acc i64)) -> i64 !actors
+    (if (fx<= rem 0)
+      acc
+      (recv-match
+        ((ShardCountReply r c) :when (and (fx>= r base-ref) (fx< r end-ref))
+         (scatter-count-recv (fx- rem 1) base-ref end-ref tmo (fx+ acc c)))
+        ((:after tmo) -1))))
+
+  ;; Non-snapshot scatter/gather row count across all shards in parallel with correlation-range matching.
+  (def db-cluster-scatter-count ((cl DbCluster) (tid i64) (timeout-ms i64)) -> i64 !actors
+    (let* ((n (dbcluster-count cl))
+           (base-ref 100000)
+           (_ (scatter-count-send (dbcluster-shards cl) 0 n tid (self) base-ref)))
+      (scatter-count-recv n base-ref (fx+ base-ref n) timeout-ms 0)))
+
+  ;; Stop all shard actors in cluster cl.
+  (def- cluster-stop-loop ((shs (vec DbShard)) (i i64) (n i64)) -> bool !actors
+    (if (fx>= i n)
+      t
+      (let ((_ (db-shard-stop (at shs i))))
+        (cluster-stop-loop shs (fx+ i 1) n))))
+
+  ;; Cleanly stop every shard actor in cluster cl.
+  (def db-cluster-stop ((cl DbCluster)) -> bool !actors
+    (cluster-stop-loop (dbcluster-shards cl) 0 (dbcluster-count cl)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. Strongly Consistent Raft Replicated Shard & CRDT Geo-Sync Helper
+  ;; ---------------------------------------------------------------------------
+
+  ;; Strongly consistent Raft-replicated table shard using acr_raft as the single authoritative log.
+  (struct RaftDbShard
+    (cluster raft/RaftCluster)
+    (table-id i64))
+
+  ;; Start an N-replica Raft consensus shard and wait for leader election.
+  (def raft-db-start ((replicas i64) (table-id i64) (timeout-ms i64))
+      -> (res/Result RaftDbShard str) !actors
+    (let* ((rc (raft/raft-cluster-start replicas))
+           (ldr (raft/raft-await-leader rc timeout-ms)))
+      (if (fx< ldr 0)
+        (let ((_ (raft/raft-cluster-stop rc)))
+          (res/Err "raft leader election timed out"))
+        (res/Ok (make-raftdbshard rc table-id)))))
+
+  ;; Format canonical Raft key for (table-id, pk).
+  (def- raft-row-key ((tid i64) (pk i64)) -> str
+    (cat "t" (str tid) ":k" (str pk)))
+
+  ;; Replicate a canonical binary DbRow put through Raft consensus (single authoritative log).
+  (def raft-db-put ((rs RaftDbShard) (schema-ver i64) (row dbt/DbRow) (timeout-ms i64))
+      -> (res/Result bool str) !actors
+    (match (dbt/enc-dbrow schema-ver row)
+      ((res/Err e) (res/Err (dbt/db-err-msg e)))
+      ((res/Ok rbs)
+       (if (raft/raft-kv-put (raftdbshard-cluster rs)
+                             (raft-row-key (raftdbshard-table-id rs) (dbt/dbrow-pk row))
+                             rbs timeout-ms)
+         (res/Ok t)
+         (res/Err "raft put failed or timed out")))))
+
+  ;; Perform a linearizable ReadIndex row lookup from the Raft shard.
+  (def raft-db-get ((rs RaftDbShard) (pk i64) (timeout-ms i64)) -> (? dbt/DbRow) !actors
+    (let ((raw (raft/raft-kv-get (raftdbshard-cluster rs)
+                                 (raft-row-key (raftdbshard-table-id rs) pk) timeout-ms)))
+      (if (null raw)
+        nil
+        (match (dbt/dec-dbrow raw)
+          ((res/Ok pr) (cdr pr))
+          ((res/Err _) nil)))))
+
+  ;; Replicate a row delete through Raft consensus.
+  (def raft-db-del ((rs RaftDbShard) (pk i64) (timeout-ms i64)) -> bool !actors
+    (raft/raft-kv-del (raftdbshard-cluster rs)
+                      (raft-row-key (raftdbshard-table-id rs) pk) timeout-ms))
+
+  ;; Stop all replicas of Raft shard rs.
+  (def raft-db-stop ((rs RaftDbShard)) -> bool !actors
+    (raft/raft-cluster-stop (raftdbshard-cluster rs)))
+
+  ;; Deterministically merge two offline/cloud LWWRegister values via acr_crdt and update a DbSnap row.
+  (def crdt-merge-lww-row ((snap st/DbSnap) (tid i64) (pk i64)
+                           (local-reg crdt/LWWRegister) (remote-reg crdt/LWWRegister))
+      -> (res/Result (pair st/DbSnap crdt/LWWRegister) dbt/DbErr)
+    (let* ((merged (crdt/lww-merge local-reg remote-reg))
+           (row (dbt/make-dbrow pk (vec (dbt/DbInt pk)
+                                        (dbt/DbText (crdt/lww-get merged))
+                                        (dbt/DbInt (crdt/lww-ts merged))
+                                        (dbt/DbText (crdt/lww-replica merged))))))
+      (match (st/db-snap-put snap tid row)
+        ((res/Err e) (res/Err e))
+        ((res/Ok snap2) (res/Ok (cons snap2 merged)))))))
