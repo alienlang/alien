@@ -233,6 +233,60 @@
   (print "  [OK] 5b. setp b16/b32/b64/u16/s16 types and operand-shape validation")
   t)
 
+;; Verifies the Rev-BH8 findings: float operands of setp bit types, float/pred shared addresses,
+;; exact operand counts, register-kind mismatches, and u16 immediate masking all behave.
+(def- test-rev-bh8-findings () -> bool !io
+  (let ((fd ".reg .f32 %f1;\n    .reg .f64 %fd0;\n    .reg .f64 %fd1;\n")
+        (sm ".shared .align 4 .b8 sm[16];\n"))
+    ;; R1. setp.{eq,ne}.{b32,b64} compare the raw bits of float registers and literals.
+    (assert-eq "R1 setp.eq.b32 on f32 regs" 1
+               (run-i32-decls fd (cat "    mov.f32 %f0, 0f3fc00000;\n    mov.f32 %f1, 0f3fc00000;\n"
+                                      "    setp.eq.b32 %p0, %f0, %f1;\n    selp.u32 %r0, 1, 0, %p0;\n")))
+    (assert-eq "R1 setp.ne.b32 f32 reg vs float literal" 0
+               (run-i32-decls fd (cat "    mov.f32 %f0, 0f3fc00000;\n"
+                                      "    setp.ne.b32 %p0, %f0, 0f3fc00000;\n    selp.u32 %r0, 1, 0, %p0;\n")))
+    (assert-eq "R1 setp.eq.b64 on f64 regs (-0.0 vs +0.0 differ in bits)" 0
+               (run-i32-decls fd (cat "    mov.f64 %fd0, 0d8000000000000000;\n    mov.f64 %fd1, 0d0000000000000000;\n"
+                                      "    setp.eq.b64 %p0, %fd0, %fd1;\n    selp.u32 %r0, 1, 0, %p0;\n")))
+    ;; R2. A float or predicate shared address faults cleanly.
+    (assert-err-has "R2 ld.shared via f32 address register"
+                    (launch-raw "1, 1, 1" (list 1 1 1) sm "    ld.shared.u32 %r0, [%f0];\n") "out of bounds")
+    (assert-err-has "R2 ld.shared via pred address register"
+                    (launch-raw "1, 1, 1" (list 1 1 1) sm "    ld.shared.u32 %r0, [%p0];\n") "out of bounds")
+    ;; R3. Exact operand counts and shapes.
+    (assert-err-has "R3 add.s32 with an extra operand"
+                    (launch-raw "1, 1, 1" (list 1 1 1) "" "    add.s32 %r0, %r1, 2, 999;\n") "malformed operands")
+    (assert-err-has "R3 atom with a memory value operand"
+                    (launch-raw "1, 1, 1" (list 1 1 1) "" "    atom.global.add.u32 %r0, [%rd0], [%rd0];\n")
+                    "malformed operands")
+    (assert-err-has "R3 predicated atom with no operands"
+                    (launch-raw "1, 1, 1" (list 1 1 1) "" "    @%p0 atom.global.add.u32;\n") "malformed operands")
+    (assert-err-has "R3 red.global with a register destination"
+                    (launch-raw "1, 1, 1" (list 1 1 1) "" "    red.global.or.b32 %r0, [%rd0], 1;\n") "malformed operands")
+    (assert-err-has "R3 bar.sync with three operands"
+                    (launch-raw "1, 1, 1" (list 1 1 1) "" "    bar.sync [%rd0], 1, 2;\n") "malformed operands")
+    (assert-err-has "R3 cp.async.commit_group with an operand"
+                    (launch-raw "1, 1, 1" (list 1 1 1) "" "    cp.async.commit_group 999;\n") "malformed operands")
+    ;; R4. Register kinds must match the instruction's representation.
+    (assert-err-has "R4 add.s32 reading a 64-bit register"
+                    (launch-raw "1, 1, 1" (list 1 1 1) "" "    add.s32 %r0, %rd0, 1;\n") "register kind mismatch")
+    (assert-err-has "R4 add.u64 reading a 32-bit register"
+                    (launch-raw "1, 1, 1" (list 1 1 1) "" "    add.u64 %rd1, %r0, 1;\n") "register kind mismatch")
+    (assert-err-has "R4 setp.eq.u64 on a 32-bit register"
+                    (launch-raw "1, 1, 1" (list 1 1 1) "" "    setp.eq.u64 %p0, %r0, 0;\n") "register kind mismatch")
+    (assert-err-has "R4 setp.lt.s16 on a 64-bit register"
+                    (launch-raw "1, 1, 1" (list 1 1 1) "" "    setp.lt.s16 %p0, %rd0, 0;\n") "register kind mismatch")
+    (assert-err-has "R4 add.rn.f32 reading an f64 register"
+                    (launch-raw "1, 1, 1" (list 1 1 1) fd "    add.rn.f32 %f0, %fd0, %f1;\n") "register kind mismatch")
+    (assert-err-has "R4 st.global.u32 of an f32 register"
+                    (launch-raw "1, 1, 1" (list 1 1 1) "" "    st.global.u32 [%rd0], %f0;\n") "register kind mismatch")
+    (assert-err-has "R4 mov.u64 from a 32-bit special register"
+                    (launch-raw "1, 1, 1" (list 1 1 1) "" "    mov.u64 %rd1, %tid.x;\n") "register kind mismatch")
+    ;; R5. 16-bit immediates are masked like 16-bit register reads.
+    (assert-eq "R5 mov.u16 masks the immediate" 22136 (run-i32 "    mov.u16 %r0, 0x12345678;\n"))
+    (print "  [OK] R1-R5. Rev-BH8: setp bit types on floats, float/pred smem address, exact arity, register kinds, u16 immediates")
+    t))
+
 ;; ---------------------------------------------------------------------------
 ;; 6. graph ml-capture
 ;; ---------------------------------------------------------------------------
@@ -453,6 +507,7 @@
   (test-register-int-view)
   (test-memory-and-launch-guards)
   (test-setp-types-and-operand-shapes)
+  (test-rev-bh8-findings)
   (test-graph-duplicate-inputs)
   (test-autotune-scratch-cleanup)
   (test-bpe-fuzz)
