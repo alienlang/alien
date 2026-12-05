@@ -12,7 +12,7 @@ The 33 public theorems fall into three groups:
 - 7 non-vacuity witnesses. Each builds a concrete reachable trace showing that the interesting race is actually possible in the model (`IOPin.unpinned_wake_can_target_recycled` is the negative control for the unpinned wake).
 - 20 safety or progress corollaries of those invariants. A few of them only project one field of an invariant (`handle_no_refcount_overflow`, `handoff_streak_bounded`, `single_claim_per_sleep_epoch`). They are listed for readability and add no extra proof strength.
 
-None of the 28 theorems in `AcrProtocols.lean` (or the 27 public theorems in `DirectHandoff.lean`) is a tautology that holds by `rfl` or by definition alone.
+None of the 33 theorems in `AcrProtocols.lean` is a tautology that holds by `rfl` or by definition alone. [`DirectHandoff.lean`](DirectHandoff.lean) has 63 public theorems: the 14 results its header names, plus their invariants, non-vacuity witnesses and helper lemmas. The same holds for all of them except 4 one-step `simp` rewriting lemmas that only unfold a definition (`upd_same`, `upd_other`, `countList_heapPush_same`, `countList_heapPush_other`).
 
 ### 1. Generational socket handle table (`Handle`)
 
@@ -20,10 +20,10 @@ Models slot word `+0` (48-bit generation), the packed `+8` word (fd number, `CLO
 
 | Model step | Source |
 | --- | --- |
-| `publish` | `rt_acr_tcp_fd_publish`, `src/xa_acr_reactor.aln:1299-1335` (generation wrap at `:1325-1326`) |
-| `casBump`, `validate`, `reject`, `rollbackPut` | `rt_acr_tcp_fd_get`, `src/xa_acr_reactor.aln:1370-1398` (cap at `:1383`, CAS at `:1388`, rollback at `:1396`) |
-| `take` | `rt_acr_tcp_fd_take`, `src/xa_acr_reactor.aln:1402-1421` |
-| `borrowerPut`, `closerPut`, `drop` | `rt_acr_tcp_fd_put`, `src/xa_acr_reactor.aln:1425-1467` |
+| `publish` | `rt_acr_tcp_fd_publish` (body `rt_acr_tcp_fd_publish_kind`), `src/xa_acr_reactor.aln:3339-3390` (generation wrap at `:3377-3378`) |
+| `casBump`, `validate`, `reject`, `rollbackPut` | `rt_acr_tcp_fd_get`, `src/xa_acr_reactor.aln:3425-3453` (cap at `:3438`, CAS at `:3443`, rollback at `:3451`) |
+| `take` | `rt_acr_tcp_fd_take`, `src/xa_acr_reactor.aln:3457-3476` |
+| `borrowerPut`, `closerPut`, `drop` | `rt_acr_tcp_fd_put`, `src/xa_acr_reactor.aln:3480-3522` |
 
 - `Handle.reachable_inv`: the count equals active borrows plus in-flight bumps plus pending rollbacks plus the closer. It stays at or below `2^32 - 1`, and at or below `2^32 - 2` while the slot is open. A live count implies a live fd, every active borrow names the current generation, and the close history has no duplicates.
 - `Handle.handle_no_refcount_overflow`: projection of the count bounds.
@@ -43,11 +43,11 @@ Models one actor across any number of re-armed I/O operations, for both reactor 
 
 | Model step | Source |
 | --- | --- |
-| `park`, `returnFrame` (reactor) | `rt_acr_reactor_wait_impl`, `src/xa_acr_reactor.aln:875-879` |
-| `park`, `returnFrame` (dirty I/O) | dirty job submit loop, `src/xa_acr_dirty_io.aln:1887-1888` |
-| `consume`, `parkCommit`, `dispatch` | `rt_acr_park_wait_io`, `src/xa_acr_runtime.aln:2033-2049` |
-| `completed`, `deliver` | waiter `+56` / job `+120` publication, then `rt_acr_wake_from_io`, `src/xa_acr_runtime.aln:2052` |
-| `cancelReactor` | `rt_acr_reactor_cancel_actor`, `src/xa_acr_reactor.aln:496-499` |
+| `park`, `returnFrame` (reactor) | `rt_acr_reactor_wait_impl`, `src/xa_acr_reactor.aln:2888-2893` |
+| `park`, `returnFrame` (dirty I/O) | dirty job submit loop, `src/xa_acr_dirty_io.aln:2448-2449` |
+| `consume`, `parkCommit`, `dispatch` | `rt_acr_park_wait_io`, `src/xa_acr_runtime.aln:3358-3374` |
+| `completed`, `deliver` | waiter `+56` / job `+120` publication, then `rt_acr_wake_from_io`, `src/xa_acr_runtime.aln:3377` |
+| `cancelReactor` | `rt_acr_reactor_cancel_actor`, `src/xa_acr_reactor.aln:2193-2196` |
 | `markDirty` | `act+192 = 2` in `rt_acr_otp_force_exit`, `src/xa_acr_links.aln:124-126` |
 
 - `IO.reachable_inv`: a completer owns the waiter frame exactly while the completion is unpublished, and an owned frame is live. A parked actor is inside `park_wait_io` with no token. If the actor is inside `park_wait_io`, its completion is published, and no token is present, then a wake is still in flight.
@@ -80,10 +80,10 @@ Models two workers and unboundedly many actors. Roles rotate along any handoff c
 
 | Model step | Source |
 | --- | --- |
-| `startHandoff` | `rt_acr_try_recv_handoff`, `src/xa_acr_runtime.aln:1469-1511` (cap at `:1480`, increment at `:1507`) |
-| `switchDone` | `rt_acr_ctx_switch` call, `src/xa_acr_runtime.aln:1509` |
-| `finish` | `rt_acr_finish_handoff`, `src/xa_acr_runtime.aln:1454`; called at `:1510` (`tryRecvHandoff`), `:1906-1910` (`schedulerReturn`), `:2046` (`parkIOReturn`), `:2415` (`actorEntry`), `:2530` (`yieldReturn`, in `rt_acr_poll_slow`), `:2623` (`recvMboxReturn`), and `src/xa_acr_reactor.aln:2638` (`nodeBackoffReturn`) |
-| `otherWorkerResume`, `enterScheduler`, `resetStreak` | `rt_acr_worker_entry`, `src/xa_acr_runtime.aln:1678` (streak reset at `:1742-1743`) |
+| `startHandoff` | `rt_acr_try_recv_handoff`, `src/xa_acr_runtime.aln:2606-2657` (cap at `:2617`, increment at `:2647`) |
+| `switchDone` | `rt_acr_ctx_switch` call, `src/xa_acr_runtime.aln:2648` |
+| `finish` | `rt_acr_finish_handoff`, `src/xa_acr_runtime.aln:2591-2599`; called or inlined at `:2649-2656` (`tryRecvHandoff`), `:3211-3216` (`schedulerReturn`), `:3371` (`parkIOReturn`), `:3849` (`actorEntry`), `:3971` (`yieldReturn`, in `rt_acr_poll_slow`), `:4391` (`recvMboxReturn`), and `src/xa_acr_reactor.aln:4746` (`nodeBackoffReturn`); the direct handoff in `rt_acr_recv` inlines it at `:5095-5102` |
+| `otherWorkerResume`, `enterScheduler`, `resetStreak` | `rt_acr_worker_entry`, `src/xa_acr_runtime.aln:2871` (streak reset at `:2946-2947`) |
 
 - `Handoff.reachable_inv`: no actor is claimed by two workers at once. A claimed actor is not runnable, `prev` differs from `next`, and every streak is at most 64.
 - `Handoff.handoff_no_concurrent_stack_exec`: no two workers execute the same actor's stack at once, even though the peer worker can resume any runnable actor.
@@ -104,11 +104,11 @@ The workers move through repeated epochs: publish idle intent, recheck, then `fu
 
 | Model step | Source |
 | --- | --- |
-| `publishIdle`, `recheckEmpty`, `recheckFoundWork`, `futexSleep`, `futexEagain`, `futexReturn` | `rt_acr_worker_entry` sleep path, `src/xa_acr_runtime.aln:1801-1866` |
-| `enqueue` (claim of the own worker, `head != tail` peer notification) | `rt_acr_deliver_msg` push path, `src/xa_acr_runtime.aln:1435-1449` (same pattern in `rt_acr_wake_from_io` at `:2077-2093`) |
-| `claim` | `rt_acr_claim_worker_wake`, `src/xa_acr_runtime.aln:1165-1174` |
-| `wakeSleepingPeer` | `rt_acr_wake_sleeping_peer`, `src/xa_acr_runtime.aln:1048-1075` (steal gate at `:1050`) |
-| `dequeue` (steal case) | `rt_acr_try_steal`, `src/xa_acr_runtime.aln:1083-1162` |
+| `publishIdle`, `recheckEmpty`, `recheckFoundWork`, `futexSleep`, `futexEagain`, `futexReturn` | `rt_acr_worker_entry` sleep path, `src/xa_acr_runtime.aln:3027-3146` |
+| `enqueue` (claim of the own worker, `head != tail` peer notification) | `rt_acr_deliver_msg` push path, `src/xa_acr_runtime.aln:2570-2585` (same pattern in `rt_acr_wake_from_io` at `:3398-3418`) |
+| `claim` | `rt_acr_claim_worker_wake_ex` and its wrapper `rt_acr_claim_worker_wake`, `src/xa_acr_runtime.aln:2005-2028` |
+| `wakeSleepingPeer` | `rt_acr_wake_sleeping_peer`, `src/xa_acr_runtime.aln:1786-1798` (steal gate at `:1788`), claiming through `rt_acr_signal_sleeping_peer` at `:1822-1841` |
+| `dequeue` (steal case) | `rt_acr_try_steal`, `src/xa_acr_runtime.aln:1881-2001` |
 
 - `Dekker.reachable_inv`: the claim count and sequence obligations hold on both workers across any number of empty and non-empty cycles. A worker in `checked` or `sleeping` whose sequence is unchanged has an empty queue. With stealing enabled, such a worker also has an owed peer wake whenever its peer holds two or more entries.
 - `Dekker.local_work_not_asleep`: queued work never coexists with its owner blocked in `futex_wait`.
@@ -131,11 +131,11 @@ Separately, it models the `act.mlk`-serialized race between `rt_acr_dio_publish_
 
 | Model step | Source |
 | --- | --- |
-| `acquireRef`, `releaseRef`, `borrowerPublish`, `borrowerUnpublish` | `src/xa_acr_dirty_io.aln:1134-1138`, `:1189-1195`, `:1234-1240` |
-| `retireHandle` | `rt_acr_dio_exec_proc_wait`, `src/xa_acr_dirty_io.aln:1303-1307` (under `rt_w1s_proc_lock`) |
-| `publishChild` | `rt_acr_dio_publish_child`, `src/xa_acr_dirty_io.aln:1308` (routine at `:969-979`) |
-| `waitidWnowait`, `reaperUnpublish`, `wait4` | `rt_acr_dio_reap_child`, `src/xa_acr_dirty_io.aln:1000` |
-| `KillStep.forceExit` | `rt_acr_otp_force_exit`, `src/xa_acr_links.aln:112-167` (gates at `:124`, `:133`, `:135`, `:137`) |
+| `acquireRef`, `releaseRef`, `borrowerPublish`, `borrowerUnpublish` | `src/xa_acr_dirty_io.aln:1370-1374`, `:1425-1431`, `:1470-1476` |
+| `retireHandle` | `rt_acr_dio_exec_proc_wait`, `src/xa_acr_dirty_io.aln:1553-1556` (under `rt_w1s_proc_lock`, `:1543-1557`) |
+| `publishChild` | `rt_acr_dio_publish_child`, `src/xa_acr_dirty_io.aln:1558` (routine at `:1177-1187`) |
+| `waitidWnowait`, `reaperUnpublish`, `wait4` | `rt_acr_dio_reap_child`, `src/xa_acr_dirty_io.aln:1210-1247` (called at `:1574`) |
+| `KillStep.forceExit` | `rt_acr_otp_force_exit`, `src/xa_acr_links.aln:112-169` (gates at `:124`, `:133`, `:135`, `:137`) |
 
 - `DirtyIO.reachable_inv`: published borrowers never exceed refs. The PID stays pinned until `wait4`, and a reaped slot has no refs and no publications.
 - `DirtyIO.wait4_implies_zero_published`: observing zero refs while draining implies that no job advertises the PID.
@@ -148,7 +148,7 @@ Separately, it models the `act.mlk`-serialized race between `rt_acr_dio_publish_
 
 [`SlabDetachment.lean`](SlabDetachment.lean) adds three core-only models (no imports) for the Wave 3E/3F runtime. Each has an inductive invariant (`reachable_inv`) and a non-vacuity trace.
 
-- `TC` models `act+16` states, `act+32` (`Some tc` or `None` after a yield-kind-6 detach), the TC pool, chunk allocation, and the per-worker reserve TC (`sched TC+124104`) for any number of actors, TCs and workers. `tc_single_owner`, `tc_pool_disjoint` and `tc_conservation`: every chunk TC is pooled or owned by exactly one actor. `detach_returns_tc` and `pool_gain_from_owner`: a TC enters the pool exactly when its owner's `act+32` goes `Some -> None`. `attach_source`, `reserve_only_for_teardown` and `reserve_returned_on_reap`: re-attachment claims a pooled or fresh TC, or the reserve, which only a killed actor running on its own worker holds and which the reap never pools. Witness: `detach_oom_teardown_reachable`. Source: `rt_acr_tc_get`/`rt_acr_tc_put` (`src/xa_acr_runtime.aln:536-576`), re-attach (`:1737-1754`), detach (`:1800-1849`), reap (`:1478-1481`).
+- `TC` models `act+16` states, `act+32` (`Some tc` or `None` after a yield-kind-6 detach), the TC pool, chunk allocation, and the per-worker reserve TC (`sched TC+124104`) for any number of actors, TCs and workers. `tc_single_owner`, `tc_pool_disjoint` and `tc_conservation`: every chunk TC is pooled or owned by exactly one actor. `detach_returns_tc` and `pool_gain_from_owner`: a TC enters the pool exactly when its owner's `act+32` goes `Some -> None`. `attach_source`, `reserve_only_for_teardown` and `reserve_returned_on_reap`: re-attachment claims a pooled or fresh TC, or the reserve, which only a killed actor running on its own worker holds and which the reap never pools. Witness: `detach_oom_teardown_reachable`. Source: `rt_acr_tc_get`/`rt_acr_tc_put` (`src/xa_acr_runtime.aln:868-955`), re-attach (`:3169-3186`), detach (`:3237-3307`), reap (`:2810-2813`).
 - `Wake` models a receiver that publishes `ST_WAITING`, fences and rechecks mailbox and kill flag, producers (`rt_acr_deliver_msg`, `rt_acr_otp_force_exit`) that publish and then load the state, and a single-use wake token. `no_lost_wakeup` and `missed_check_observes_waiting`: a committed park with pending work always has a producer whose load observes `ST_WAITING` and wakes it. `single_use_token` and `wakes_bounded`: at most one wake per park epoch. `no_fence_loses_wakeup` is a negative control showing the lost wakeup when the recheck may read pre-store values.
 - `Linear` models affine `!T` buffers across isolated heaps (`OwnedBy -> InTransit -> OwnedBy | Reclaimed`). `single_owner`, `dead_owns_nothing`, `dead_pid_send_reclaims`, `crash_reclaims` (the `rt_acr_reap_actor` mailbox drain) and `reclaimed_final`. Witness: `linear_transfer_reachable`.
 
@@ -156,12 +156,12 @@ The same assumptions apply as below. In addition, `Wake` lets a producer's publi
 
 ## Wave 6 direct handoff, immediate slot, destination cache and multishot `io_uring` (`DirectHandoff.lean`)
 
-[`DirectHandoff.lean`](DirectHandoff.lean) adds a sixth core-only proof file (zero imports, 27 public theorems audited with `#print axioms`) covering four Wave 6 ACR mechanisms:
+[`DirectHandoff.lean`](DirectHandoff.lean) adds a sixth core-only proof file (zero imports, 63 theorems, every one audited with `#print axioms`) covering four Wave 6 ACR mechanisms:
 
-1. **`DekkerRunnext` (lock-free `w+80` runnext publish vs idle-worker sleep, `src/xa_acr_runtime.aln:1780-1800, 2278-2318, 2990-3082`)**: models Sender S publishing `W0.runnext := some A` with `xchg` (full StoreLoad fence) before reading `nappers` then `sleepers` (fast path) or `sleepers` then `nappers` (slow locked path), interleaved with idle worker W1 splitting sleep entry into two atomic RMWs (`w1IncSleepers` leaving an intermediate state counted in both `nappers` and `sleepers`, then `w1DecNappers`) before `rt_acr_peer_runnext_locked`, plus background nappers both joining and departing (`extraNapperLeaveToRun` / `extraNapperLeaveToSleep`, draining `extraNappers` down to `0` with the last napper probing `peer_runnext` and signaling). `dekker_no_stranded_actor` and `dekker_zero_nappers_must_signal` prove `A` can never sit stranded in `W0.runnext` while W1 sleeps unnotified with no remaining napper. `dekker_both_outcomes_reachable` witnesses the split two-RMW intermediate state, the sleep-then-signal path, and `extraNappers` draining `1 -> 0` to signal. `broken_no_fence_counterexample` constructs the pre-fix Wave 6 H1 deadlock trace when `nappers`/`sleepers` are read before `runnext` is visible.
-2. **`DirectSlot` (direct immediate delivery slot `TC+122960`, `src/xa_acr_runtime.aln:2262-2310, 2412-2455, 4817-4880`)**: models `{ directSlot, queue, cap, tcAttached, parkedUntimed }` with the lazy `tot + 1 >= cap` check (`runtimeHasRoom_iff_exact`). `direct_slot_fifo_equivalence` and `direct_slot_trace_fifo` prove `toList s = directSlot.toList ++ queue` commutes with every enqueue and dequeue step across arbitrary traces. `direct_slot_gc_safe` proves every value in `directSlot` is an immediate word (never a heap pointer). `direct_slot_exact_mbox_bound` proves `(toList s).length <= cap` across all transitions.
-3. **`KillAndDestCache` (kill-under-`mlk` liveness & per-actor destination cache, `src/xa_acr_runtime.aln:2696-2712, 3182-3188, 4450-4481, 4825-4871`, `src/xa_acr_links.aln:112-167`)**: `kill_under_mlk_no_lost_kill` proves that once `rt_acr_otp_force_exit` completes under `mlk`, the actor can never remain parked with `killFlag = 2` (with non-vacuity witness `kill_both_interleavings_reachable`). `dest_cache_refcount_conservation` and `dest_cache_pinned_pos` prove across actor cache hits, worker cache hits, misses/swaps, self-sends, TC detach, and actor reap/transfer that each target actor's refcount equals the exact sum of active pins (zero leaks, zero double-releases / UAF).
-4. **`ReactorUring` (multishot `io_uring` 46-bit per-ring generation tokens, owner check, closing bit `131072`, and live `io_uring -> epoll` migration, `src/xa_acr_reactor.aln:641-664, 701-790, 1811-1850, 3644-3655`)**: `mkToken_bounded_inj` and `reachable_tokens_bounded` state explicit 64-bit bounds (`gen < 2^46`, `fd < 2^17 - 1`, covering all `fd < 65536 < 2^18`), proving `mkToken gen fd < 2^64` (and `< 2^63`), injectivity on bounded pairs, and that every reachable token stays below `2^64`. `delFd` preserves the slot's generation while clearing `owner` and `watchToken`; generation advances only per-ring (`ringGen`) in `rt_acr_uring_watch_locked`, and CQE dispatch validates both `slot.owner == some ring` and `slot.watchToken == some tok` (`stale_cqe_rejected_on_rehome_or_reuse`, `delFd_then_rehome_or_reuse_rejects_stale_cqe`). `close_then_zero_read_is_closed` connects `ReactorStep.markClosing` (setting bit `131072` in `slotWord`) directly to `classifyRead`, proving 0-byte read maps to `Closed (nil)` while an open watch maps peer FIN to `EOF ("")`. `migration_no_dropped_waiters`, `migration_clears_uring_waiters`, `migration_heap_synced`, `migration_deadline_preservation`, and `migrateToEpoll_sound` prove by induction over the per-waiter `migrateWaiters` loop (wired into `ReactorStep.migrateToEpoll`, matching `rt_acr_uring_migrate_locked`) that every original waiter either stays parked in epoll with its exact original deadline in both the waiter list and timer heap or is woken with its non-zero error code in `wokenWithErr`, with zero remaining `uring` waiters.
+1. **`DekkerRunnext` (lock-free `w+80` runnext publish vs idle-worker sleep, `src/xa_acr_runtime.aln:1843-1864, 2341-2381, 3065-3157`)**: models Sender S publishing `W0.runnext := some A` with `xchg` (full StoreLoad fence) before reading `nappers` then `sleepers` (fast path) or `sleepers` then `nappers` (slow locked path), interleaved with idle worker W1 splitting sleep entry into two atomic RMWs (`w1IncSleepers` leaving an intermediate state counted in both `nappers` and `sleepers`, then `w1DecNappers`) before `rt_acr_peer_runnext_locked`, plus background nappers both joining and departing (`extraNapperLeaveToRun` / `extraNapperLeaveToSleep`, draining `extraNappers` down to `0` with the last napper probing `peer_runnext` and signaling). `dekker_no_stranded_actor` and `dekker_zero_nappers_must_signal` prove `A` can never sit stranded in `W0.runnext` while W1 sleeps unnotified with no remaining napper. `dekker_both_outcomes_reachable` witnesses the split two-RMW intermediate state, the sleep-then-signal path, and `extraNappers` draining `1 -> 0` to signal. `broken_no_fence_counterexample` constructs the pre-fix Wave 6 H1 deadlock trace when `nappers`/`sleepers` are read before `runnext` is visible.
+2. **`DirectSlot` (direct immediate delivery slot `TC+122960`, `src/xa_acr_runtime.aln:2325-2381, 2472-2521, 5047-5110`)**: models `{ directSlot, queue, cap, tcAttached, parkedUntimed }` with the lazy `tot + 1 >= cap` check (`runtimeHasRoom_iff_exact`). `direct_slot_fifo_equivalence` and `direct_slot_trace_fifo` prove `toList s = directSlot.toList ++ queue` commutes with every enqueue and dequeue step across arbitrary traces. `direct_slot_gc_safe` proves every value in `directSlot` is an immediate word (never a heap pointer). `direct_slot_exact_mbox_bound` proves `(toList s).length <= cap` across all transitions.
+3. **`KillAndDestCache` (kill-under-`mlk` liveness & per-actor destination cache, `src/xa_acr_runtime.aln:2761-2776, 3255-3262, 4680-4711, 5054-5102`, `src/xa_acr_links.aln:112-169`)**: `kill_under_mlk_no_lost_kill` proves that once `rt_acr_otp_force_exit` completes under `mlk`, the actor can never remain parked with `killFlag = 2` (with non-vacuity witness `kill_both_interleavings_reachable`). `dest_cache_refcount_conservation` and `dest_cache_pinned_pos` prove across actor cache hits, worker cache hits, misses/swaps, self-sends, TC detach, and actor reap/transfer that each target actor's refcount equals the exact sum of active pins (zero leaks, zero double-releases / UAF).
+4. **`ReactorUring` (multishot `io_uring` 46-bit per-ring generation tokens, owner check, closing bit `131072`, and live `io_uring -> epoll` migration, `src/xa_acr_reactor.aln:763-795, 828-915, 2029-2066, 3870-3880`)**: `mkToken_bounded_inj` and `reachable_tokens_bounded` state explicit 64-bit bounds (`gen < 2^46`, `fd < 2^17 - 1`, covering all `fd < 65536 < 2^18`), proving `mkToken gen fd < 2^64` (and `< 2^63`), injectivity on bounded pairs, and that every reachable token stays below `2^64`. `delFd` preserves the slot's generation while clearing `owner` and `watchToken`; generation advances only per-ring (`ringGen`) in `rt_acr_uring_watch_locked`, and CQE dispatch validates both `slot.owner == some ring` and `slot.watchToken == some tok` (`stale_cqe_rejected_on_rehome_or_reuse`, `delFd_then_rehome_or_reuse_rejects_stale_cqe`). `close_then_zero_read_is_closed` connects `ReactorStep.markClosing` (setting bit `131072` in `slotWord`) directly to `classifyRead`, proving 0-byte read maps to `Closed (nil)` while an open watch maps peer FIN to `EOF ("")`. `migration_no_dropped_waiters`, `migration_clears_uring_waiters`, `migration_heap_synced`, `migration_deadline_preservation`, and `migrateToEpoll_sound` prove by induction over the per-waiter `migrateWaiters` loop (wired into `ReactorStep.migrateToEpoll`, matching `rt_acr_uring_migrate_locked`) that every original waiter either stays parked in epoll with its exact original deadline in both the waiter list and timer heap or is woken with its non-zero error code in `wokenWithErr`, with zero remaining `uring` waiters.
 
 ## Model assumptions
 

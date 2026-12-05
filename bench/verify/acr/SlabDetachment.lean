@@ -4,17 +4,17 @@
    What is proved (0 sorry, 0 axiom, 0 admit, 0 native_decide):
    1. `TC` (pooled 128 KiB thread contexts, `src/xa_acr_runtime.aln`): for every reachable state of
       an unbounded set of actors, TCs and workers, every TC carved from a pool chunk
-      (`rt_acr_tc_get:536`) is either pooled (`rt_acr_tc_put:562`) or published at `act+32` by exactly
+      (`rt_acr_tc_get:868`) is either pooled (`rt_acr_tc_put:928`) or published at `act+32` by exactly
       one actor (`tc_single_owner`, `tc_pool_disjoint`, `tc_conservation`); reaped actors hold no TC
-      (`dead_holds_no_tc`); a yield-kind-6 detach (`:1800-1849`) returns the TC to the pool exactly
+      (`dead_holds_no_tc`); a yield-kind-6 detach (`:3237-3307`) returns the TC to the pool exactly
       when `act+32` goes `Some -> None` on a live actor, and the pool gains a TC only that way
-      (`detach_returns_tc`, `pool_gain_from_owner`); re-attachment (`:1737-1754`) claims a pooled TC,
-      a fresh chunk TC, or the worker reserve (`sched TC+124104`, `:1746`), which is loaned only to an
+      (`detach_returns_tc`, `pool_gain_from_owner`); re-attachment (`:3169-3186`) claims a pooled TC,
+      a fresh chunk TC, or the worker reserve (`sched TC+124104`, `:3178`), which is loaned only to an
       actor marked for forced teardown, never pooled, and released by the reap on its own worker
-      (`:1480`) (`attach_source`, `reserve_only_for_teardown`, `reserve_returned_on_reap`).
+      (`:2812`) (`attach_source`, `reserve_only_for_teardown`, `reserve_returned_on_reap`).
    2. `Wake` (park/wake with a StoreLoad fence and a single-use wake token): after the receiver
       publishes `ST_WAITING` and rechecks mailbox and kill flag, a park that commits with mail or a
-      kill pending always has a producer (`rt_acr_deliver_msg:1223`, `rt_acr_otp_force_exit`) that
+      kill pending always has a producer (`rt_acr_deliver_msg:2447`, `rt_acr_otp_force_exit`) that
       has not yet loaded the state; that load observes `ST_WAITING` and wakes it
       (`no_lost_wakeup`, `missed_check_observes_waiting`). At most one wake is granted per park
       epoch (`single_use_token`, `wakes_bounded`). The negative control `no_fence_loses_wakeup`
@@ -23,7 +23,7 @@
       OwnedBy receiver | Reclaimed`; a buffer never has two owners nor is both owned and queued
       (`single_owner`), dead actors own or are sent nothing (`dead_owns_nothing`), send to a dead
       PID and receiver crash reclaim (`dead_pid_send_reclaims`, `crash_reclaims`, matching the
-      `rt_acr_reap_actor:1429` mailbox drain), and reclamation is final (`reclaimed_final`).
+      `rt_acr_reap_actor:2820-2827` mailbox drain), and reclamation is final (`reclaimed_final`).
    Each model has an inductive invariant (`reachable_inv`) and a non-vacuity trace.
 
    Model assumptions (honest scope): steps are atomic under sequential consistency (the source's
