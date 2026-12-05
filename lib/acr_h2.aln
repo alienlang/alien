@@ -106,8 +106,10 @@
     acr-h2-request
     acr-h2-request-timeout
     acr-h2-request-async
+    acr-h2-request-async-within
     acr-h2-await
     acr-h2-reset-stream
+    acr-h2-cancel-stream
     acr-h2-ping
     acr-h2-close)
   (import acr_net :as net)
@@ -1188,11 +1190,12 @@
     (let ((used1 (fx+ used (hpack-entry-size name val))))
       (if (fx> used1 (acr-h2-max-header-list))
         (HpackErr (hpack-list-err))
-        (hpack-decode-loop ctx block pos blen nil (cons (cons name val) acc) used1))))
+        (hpack-decode-loop ctx block pos blen -1 (cons (cons name val) acc) used1))))
 
-  ;; Decode an HPACK header block byte-by-byte, enforcing RFC 7541 rules, size update placement, and
-  ;; the acr-h2-max-header-list budget (used) that bounds dynamic-table bombs before they allocate.
-  (def- hpack-decode-loop ((ctx HpackCtx) (block str) (pos i64) (blen i64) (allow-size-upd bool)
+  ;; Decode an HPACK header block byte-by-byte, enforcing RFC 7541 rules, size update placement, a bound
+  ;; on consecutive leading dynamic table size updates (upds-left: -1 after any field), and the
+  ;; acr-h2-max-header-list budget (used) that bounds dynamic-table bombs before they allocate.
+  (def- hpack-decode-loop ((ctx HpackCtx) (block str) (pos i64) (blen i64) (upds-left i64)
                            (acc (list (pair str str))) (used i64)) -> HpackDecodeRes
     (if (fx>= pos blen)
       (HpackOk (reverse acc) ctx)
@@ -1212,21 +1215,23 @@
            (hpack-decode-literal ctx block pos 6 t acc used))
           ;; Dynamic Table Size Update (001xxxxx)
           ((not (fx= (fxand b 32) 0))
-           (if (not allow-size-upd)
-             (HpackErr "HPACK dynamic table size update after header field")
-             (match (acr-h2-hpack-int-decode block pos 5)
-               ((HpackIntErr detail) (HpackErr detail))
-               ((HpackIntOk nsz p1)
-                (if (fx> nsz (hpackctx-proto-max-size ctx))
-                  (HpackErr "HPACK dynamic table size update exceeds protocol max")
-                  (hpack-decode-loop (acr-h2-hpack-set-max-size ctx nsz) block p1 blen t acc used))))))
+           (cond
+             ((fx< upds-left 0) (HpackErr "HPACK dynamic table size update after header field"))
+             ((fx= upds-left 0) (HpackErr "too many HPACK dynamic table size updates"))
+             (t
+              (match (acr-h2-hpack-int-decode block pos 5)
+                ((HpackIntErr detail) (HpackErr detail))
+                ((HpackIntOk nsz p1)
+                 (if (fx> nsz (hpackctx-proto-max-size ctx))
+                   (HpackErr "HPACK dynamic table size update exceeds protocol max")
+                   (hpack-decode-loop (acr-h2-hpack-set-max-size ctx nsz) block p1 blen (fx- upds-left 1) acc used)))))))
           ;; Literal Header Field Never Indexed (0001xxxx) or Without Indexing (0000xxxx)
           (t
            (hpack-decode-literal ctx block pos 4 nil acc used))))))
 
   ;; Decode an RFC 7541 HPACK header block, returning HpackOk(headers, updated-ctx) or HpackErr.
   (def acr-h2-hpack-decode ((ctx HpackCtx) (block str)) -> HpackDecodeRes
-    (hpack-decode-loop ctx block 0 (len block) t nil 0))
+    (hpack-decode-loop ctx block 0 (len block) 32 nil 0))
 
   ;; ---------------------------------------------------------------------------
   ;; 7. Pluggable Transport & Request/Response Map Helpers
@@ -2960,13 +2965,13 @@
         ((H2CliClose reply-to)
          (monitor writer)
          (send writer (H2WGoAwayAndClose 0 0 "client close" nil))
-         (recv-match
-           ((list 'down p _) :when (equal p writer) t)
-           ((:after 2000) nil))
-         (cli-wake-reader cs)
-         (cli-fail-everything cs (H2Err "client closed"))
-         (send reply-to (H2CloseAns cself t))
-         'closed)
+         (let ((closed-ok (recv-match
+                            ((list 'down p _) :when (equal p writer) t)
+                            ((:after 2000) nil))))
+           (cli-wake-reader cs)
+           (cli-fail-everything cs (H2Err "client closed"))
+           (send reply-to (H2CloseAns cself closed-ok))
+           'closed))
         ((H2CliInEof)
          (send writer (H2WStop nil))
          (cli-wake-reader cs)
@@ -3026,15 +3031,23 @@
   (def acr-h2-connect ((host str) (port i64)) -> (? H2Client) (!io !actors)
     (acr-h2-connect-opts host port (acr-h2-default-max-body)))
 
-  ;; Start an asynchronous HTTP/2 request on client, returning an H2StreamHandle immediately.
+  ;; Start an asynchronous HTTP/2 request on client, returning its H2StreamHandle once the coordinator has
+  ;; assigned a stream ID (queued requests get one at once), or a handle with stream ID -1 after 10 s.
   (def acr-h2-request-async ((client H2Client) (method str) (path str)
                              (headers (map str str)) (body str)) -> H2StreamHandle !actors
+    (acr-h2-request-async-within client method path headers body 10000))
+
+  ;; acr-h2-request-async waiting at most admit-ms for the stream ID, so a caller with a deadline is never held past
+  ;; it by a slow or dead coordinator (stream ID -1 then). A late ID only leaves a stale reply in this actor's mailbox:
+  ;; call it from a short-lived actor when that matters.
+  (def acr-h2-request-async-within ((client H2Client) (method str) (path str)
+                                    (headers (map str str)) (body str) (admit-ms i64)) -> H2StreamHandle !actors
     (let ((me (self))
           (coord (h2client-coord client)))
       (send coord (H2CliReq me method path headers body))
       (let ((sid (recv-match
                    ((H2StreamStarted from s) :when (equal from coord) s)
-                   ((:after 10000) -1))))
+                   ((:after (fx-max admit-ms 0)) -1))))
         (make-h2streamhandle sid coord))))
 
   ;; Wait up to timeout-ms for an asynchronous HTTP/2 stream handle to complete (the handle stays usable).
@@ -3076,6 +3089,12 @@
         ((H2ResetAns from ok) :when (equal from coord) ok)
         ((:after 5000) nil))))
 
+  ;; Cancel a client stream like acr-h2-reset-stream with CANCEL (8), without waiting for (or ever receiving) an
+  ;; answer, so a caller past its deadline never blocks on the coordinator. t once the request was queued.
+  (def acr-h2-cancel-stream ((client H2Client) (stream-id i64)) -> bool !actors
+    (send (h2client-coord client) (H2CliCancel stream-id))
+    t)
+
   ;; Send an HTTP/2 PING with an 8-byte opaque payload and wait up to timeout-ms for its ACK; returns
   ;; nil on timeout (the waiter is then marked stale), when the same payload is still outstanding, or
   ;; when 64 pings are already outstanding.
@@ -3097,13 +3116,16 @@
                nil)))))))
 
   ;; Gracefully close an HTTP/2 client connection by sending GOAWAY(NO_ERROR) and closing transport;
-  ;; returns nil at once when the connection already ended (coordinator down).
+  ;; returns nil at once when the connection already ended (coordinator down). The coordinator exits right after
+  ;; answering, and its down notice is consumed too, so connect/close cycles leave nothing in the caller's mailbox.
   (def acr-h2-close ((client H2Client)) -> bool !actors
     (let ((me (self))
           (coord (h2client-coord client)))
       (monitor coord)
       (send coord (H2CliClose me))
       (recv-match
-        ((H2CloseAns from ok) :when (equal from coord) ok)
+        ((H2CloseAns from ok) :when (equal from coord)
+         (recv-match ((list 'down p _) :when (equal p coord) t) ((:after 5000) nil))
+         ok)
         ((list 'down p _) :when (equal p coord) nil)
         ((:after 5000) nil)))))

@@ -2525,6 +2525,7 @@
 
 ;; Emit the function entry label(s), gs:[504] stack overflow guard (unless noguard), the sandbox frame-size cap and
 ;; fuel tick (sandbox JIT units), counted/uncounted/frameless frame setup, callee-root saves, and optional profiler hook.
+;; A counted frame whose GC slot count the GC walkers could not scan fails the compile (`xa-frame-slots-check`).
 (def xa-be-x64-emit-prologue-opts (fn-lbl aliases noguard-p fr st)
   (let* ((counted-p (xa-be-x64-fr-counted-p fr))
          (frameless-p (xa-be-x64-fr-frameless-p fr))
@@ -2537,6 +2538,7 @@
          (_sb-fchk (if (and sb-p (fx> tot-bytes 32768))
                      (error "Sandbox frame size limit exceeded")
                      t))
+         (_gc-fchk (if counted-p (xa-frame-slots-check n-tot) 0))
          (st0 (xa-be-x64-emit-entry-aliases aliases (xa-be-x64-emit (list 0 fn-lbl) st)))
          (st1a (if noguard-p
                  st0
@@ -17600,7 +17602,8 @@
 ;; Hardened sandbox front end (AST shape/cost budget, purity, no defmacro, no std redefinition, static caps) that
 ;; compiles untrusted forms into a fuel-ticked x86-64 AIR W^X JIT package. Macros expand once, under the node
 ;; budget, and the scan takes that output as is: a second expansion would rerun trait Pass A over its own
-;; `__xat_` helpers and reject them.
+;; `__xat_` helpers and reject them. The defmacro expander's scratch unit compiles only the functions its walker and
+;; user macros reach (`xa-umac-scratch-shake`).
 (def xa-be-x64-compile-jit-sandbox (forms0 symalist jitvbase caps) !io
   (let* ((forms (xa-norm-vec-lits forms0))
          (mscratch (xa-macro-scratch-caps-p caps))
@@ -17616,14 +17619,15 @@
          (expanded (xa-expand-macros-lim mforms (if mscratch 0 20000)))
          (_dchk2 (if mscratch t (xa-sbx-check-depth expanded)))
          (_nstd (xa-sb-check-no-std-redef expanded))
-         (pforms (xa-append-fast (xa-prep-std-forms expanded) expanded))
+         (stdforms (xa-prep-std-forms expanded))
+         (pforms (xa-append-fast stdforms expanded))
          (cspec (xa-sandbox-caps-spec caps))
          (cf (xa-cflags-with-tc (list nil cspec t) (xa-cli-no-typecheck-direct-p) (xa-cli-strict-types-direct-p)))
          (mod0a (xa-cmod-new))
          (mod0 (xa-be-x64-cmod-set-pure-o2 mod0a (list nil nil nil cf)))
          (mod1 (xa-rstl-lower-cmod (xa-scan-top-loop-pre pforms mod0)))
          (mod1u (xa-check-unique-mod (xa-check-fn-caps-mod (xa-check-jit-export-uniq mod1) t)))
-         (mod1s (xa-shake-mod mod1u nil))
+         (mod1s (if mscratch (xa-umac-scratch-shake mod1u expanded stdforms) (xa-shake-mod mod1u nil)))
          (mod1c (xa-check-caps-mod (xa-check-fn-caps-mod mod1s t)))
          (mod1f (xa-infer-fixparams mod1c))
          (mod1ty (xa-infer-types-mod mod1f)))
