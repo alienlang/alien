@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 152 fns, 0 structs | 79 effectful]
+// [Alien pure view (go) | 158 fns, 0 structs | 82 effectful]
 // effects: spawn=1
 package alien
 
@@ -1816,6 +1816,18 @@ func xrtAssembleMakeChecks(repoRoot string, d string, out string, expected strin
 	}
 }
 
+// Return the final element of a non-empty list, or nil if empty.
+// local
+func xrtLastItem(xs any) any {
+	if (xs == nil) {
+		return nil
+	} else if (alTail(xs) == nil) {
+		return alHead(xs)
+	} else {
+		return xrtLastItem(alTail(xs))
+	}
+}
+
 // Port of assemble_atomicity_check: test build/alien --assemble atomicity + optional make assemble checks.
 // !caps: (!fs !exec)
 func xrtAssembleAtomicityCheck(repoRoot string, makeCmd any, augPath string) XrtCmdRes {
@@ -1827,14 +1839,16 @@ func xrtAssembleAtomicityCheck(repoRoot string, makeCmd any, augPath string) Xrt
 		alienBin := sh.pathJoin(repoRoot, "build/alien")
 		out := sh.pathJoin(d, "src/xa_compiler_all.aln")
 		expected := sh.pathJoin(d, "expected")
-		last := sh.pathJoin(d, "src/xa_acr_compile_a64.aln")
+		mods := xrtCompilerModules()
+		lastMod := xrtLastItem(mods)
+		last := sh.pathJoin(d, lastMod)
 		lastBak := sh.pathJoin(d, "last-module")
 		oldLink := sh.pathJoin(d, "old")
 		if (!alTruthy(sysMkdir(srcDir))) {
 			sh.rmRf(d)
 			return []any{1, "", "assemble-atomicity: failed to create src dir\n"}
 		} else {
-			xrtWriteStubModules(d, xrtCompilerModules())
+			xrtWriteStubModules(d, mods)
 			r0 := xrtAsCmdRes(sh.execCmd([]any{alienBin, "--assemble", srcDir}, ""))
 			if (!(alAt(r0, 0) == 0)) {
 				sh.rmRf(d)
@@ -2155,6 +2169,49 @@ func xrtCmdJob(label string, logSave string, argv XrtStrList, envPairs any, cwd 
 	return xrtMkJob(alSym("cmd"), label, logSave, []any{argv, envPairs, cwd, timeoutSecs})
 }
 
+// Return the first n elements of xs in order.
+// local
+func xrtTakeN(xs any, n int64, acc any) any {
+	if ((xs == nil) || (n <= 0)) {
+		return reverse(acc)
+	} else {
+		return xrtTakeN(alTail(xs), alWrap((n - 1)), alCons(alHead(xs), acc))
+	}
+}
+
+// Drop the first n elements of xs and return the remaining tail.
+// local
+func xrtDropN(xs any, n int64) any {
+	if ((xs == nil) || (n <= 0)) {
+		return xs
+	} else {
+		return xrtDropN(alTail(xs), alWrap((n - 1)))
+	}
+}
+
+// Run build/alien-fmt --check in bounded argv batches so large shard counts never overflow sys-exec argv limits.
+// local
+// !caps: !exec
+func xrtFmtCheckBatched(files any, envp any, dir any, outAcc string, errAcc string, rcAcc int64) XrtCmdRes {
+	if (files == nil) {
+		return []any{rcAcc, outAcc, errAcc}
+	} else {
+		batch := xrtTakeN(files, 100, nil)
+		rest := xrtDropN(files, 100)
+		argv := alCons("build/alien-fmt", alCons("--check", batch))
+		r := xrtAsCmdRes(func() any { if (dir == nil) { return sh.execEnv(envp, argv, "") }; return sh.execInDir(dir, envp, argv, "") }())
+		rc2 := func() any { if (!(alAt(r, 0) == 0)) { return alAt(r, 0) }; return rcAcc }()
+		return xrtFmtCheckBatched(
+			rest,
+			envp,
+			dir,
+			xrtCombineOutput(outAcc, alAt(r, 1)),
+			xrtCombineOutput(errAcc, alAt(r, 2)),
+			rc2,
+		)
+	}
+}
+
 // Execute one tagged job; the caller owns the outer error boundary for reporting unhandled failures.
 // !caps: (!io !fs !exec !try)
 func xrtExecJob(job XrtJob) XrtJobRes {
@@ -2191,6 +2248,8 @@ func xrtExecJob(job XrtJob) XrtJobRes {
 			return xrtStage0VmSelftest(alAt(pay, 0), alAt(pay, 1), alAt(pay, 2))
 		} else if alEq(kind, alSym("assemble-atomicity")) {
 			return xrtAssembleAtomicityCheck(alAt(pay, 0), alAt(pay, 1), alAt(pay, 2))
+		} else if alEq(kind, alSym("fmt-check")) {
+			return xrtFmtCheckBatched(alAt(pay, 0), alAt(pay, 1), alAt(pay, 2), "", "", 0)
 		} else if alEq(kind, alSym("verify-selftest")) {
 			return xrtVerifySummarySelftest(alAt(pay, 0), alAt(pay, 1), alAt(pay, 2))
 		} else if alEq(kind, alSym("verify-cmd")) {
@@ -2576,57 +2635,60 @@ func xrtRunWave(st XrtState, maxJobs any, jobs []XrtJob) XrtState {
 	}
 }
 
+// Collect xa_*.aln files from tool shard subdirectories under tools/ (excluding cli, scripts, bootstrap, ci).
+// local
+// !caps: !fs-ro
+func xrtToolShardFilesLoop(repoRoot any, toolsAbs any, entries any, acc any) any {
+	if (entries == nil) {
+		return acc
+	} else {
+		e := alHead(entries)
+		if (alEqual(e, ".") ||
+			alEqual(e, "..") ||
+			alTruthy(s.startsWith(e, ".")) ||
+			alEqual(e, "cli") ||
+			alEqual(e, "scripts") ||
+			alEqual(e, "bootstrap") ||
+			alEqual(e, "ci")) {
+			return xrtToolShardFilesLoop(repoRoot, toolsAbs, alTail(entries), acc)
+		} else {
+			subAbs := sh.pathJoin(toolsAbs, e)
+			if alTruthy(sh.dirP(subAbs)) {
+				relDir := alCat("tools/", e)
+				return xrtToolShardFilesLoop(
+					repoRoot,
+					toolsAbs,
+					alTail(entries),
+					append(acc, xrtListMatchingFiles(repoRoot, relDir, "xa_", ".aln", nil)),
+				)
+			} else {
+				return xrtToolShardFilesLoop(repoRoot, toolsAbs, alTail(entries), acc)
+			}
+		}
+	}
+}
+
+// Discover all xa_*.aln tool shard files across tools/<subdir>/ (excluding tools/cli/).
+// local
+// !caps: !fs-ro
+func xrtToolShardFiles(repoRoot any) any {
+	toolsAbs := sh.pathJoin(repoRoot, "tools")
+	if (!alTruthy(sh.dirP(toolsAbs))) {
+		return nil
+	} else {
+		return xrtToolShardFilesLoop(repoRoot, toolsAbs, s.sortStrings(sysReaddir(toolsAbs)), nil)
+	}
+}
+
 // Collect all source files checked by alien-fmt --check (excluding the generated src/xa_compiler_all.aln).
 // !caps: !fs-ro
 func xrtFmtCheckFiles(repoRoot any) any {
 	srcFs := xrtListMatchingFiles(repoRoot, "src", "xa_", ".aln", "xa_compiler_all.aln")
 	toolFs := xrtListMatchingFiles(repoRoot, "tools", "xa_", ".aln", nil)
+	toolShardFs := xrtToolShardFiles(repoRoot)
 	libFs := xrtListMatchingFiles(repoRoot, "lib", "", ".aln", nil)
-	expFs := []any{
-		"lib/exp/str.aln",
-		"lib/exp/sjson.aln",
-		"lib/exp/cli.aln",
-		"lib/exp/sh.aln",
-		"lib/exp/bench.aln",
-		"lib/exp/testkit.aln",
-		"lib/exp/json.aln",
-		"lib/exp/jsonl.aln",
-		"lib/exp/sse.aln",
-		"lib/exp/jsonrpc.aln",
-		"lib/exp/fs_safe.aln",
-		"lib/exp/path.aln",
-		"lib/exp/lsp.aln",
-		"lib/exp/prop.aln",
-		"lib/exp/prop_json.aln",
-		"lib/exp/prop_try.aln",
-		"lib/exp/regex.aln",
-		"lib/exp/deflate.aln",
-		"lib/exp/crypto.aln",
-		"lib/exp/webauth.aln",
-		"lib/exp/wasm.aln",
-		"lib/exp/archive.aln",
-		"lib/exp/sat.aln",
-		"lib/exp/sql.aln",
-		"lib/exp/toml.aln",
-		"lib/exp/graph.aln",
-		"lib/exp/diff.aln",
-		"lib/exp/datetime.aln",
-		"lib/exp/markdown.aln",
-		"lib/exp/semver.aln",
-		"lib/exp/http1.aln",
-		"lib/exp/csv.aln",
-		"lib/exp/template.aln",
-		"lib/exp/glob.aln",
-		"lib/exp/cbor.aln",
-		"lib/exp/xml.aln",
-		"lib/exp/cidr.aln",
-		"lib/exp/jsonpath.aln",
-		"lib/exp/yaml.aln",
-		"lib/exp/uri.aln",
-		"lib/exp/protobuf.aln",
-		"lib/exp/dns.aln",
-		"lib/exp/graphql.aln",
-	}
+	expFs := xrtListMatchingFiles(repoRoot, "lib/exp", "", ".aln", nil)
+	mlFs := xrtListMatchingFiles(repoRoot, "lib/exp/ml", "", ".aln", nil)
 	exFs := xrtListMatchingFiles(repoRoot, "examples", "", ".aln", nil)
 	benchFs := []any{
 		"bench/mini_alien.aln",
@@ -2639,14 +2701,7 @@ func xrtFmtCheckFiles(repoRoot any) any {
 		"bench/verify/audit_verif.aln",
 		"bench/verify/run_verify.aln",
 	}
-	scriptFs := []any{
-		"tools/scripts/render-src.aln",
-		"tools/scripts/update-bench-docs.aln",
-		"tools/scripts/sync-doc-links.aln",
-		"tools/scripts/alien-flamegraph.aln",
-		"tools/scripts/alien-lsp.aln",
-		"tools/scripts/alien-prop.aln",
-	}
+	scriptFs := xrtListMatchingFiles(repoRoot, "tools/scripts", "", ".aln", nil)
 	testFs := []any{
 		"tests/tooling_harness_check.aln",
 		"tests/t2_cli_flags.aln",
@@ -2738,7 +2793,13 @@ func xrtFmtCheckFiles(repoRoot any) any {
 		srcFs,
 		append(
 			toolFs,
-			append(libFs, append(expFs, append(exFs, append(benchFs, append(scriptFs, testFs))))),
+			append(
+				toolShardFs,
+				append(
+					libFs,
+					append(expFs, append(mlFs, append(exFs, append(benchFs, append(scriptFs, testFs))))),
+				),
+			),
 		),
 	)
 }
@@ -3291,14 +3352,7 @@ func xrtWave1Jobs(cfg any, irvLog any) any {
 			nil,
 		),
 		xrtCmdJob("alien-fmt --self-test", "", []any{"build/alien-fmt", "--self-test"}, envS, wd, nil),
-		xrtCmdJob(
-			"alien-fmt --check",
-			"",
-			alCons("build/alien-fmt", alCons("--check", fmtFiles)),
-			envS,
-			wd,
-			nil,
-		),
+		xrtMkJob(alSym("fmt-check"), "alien-fmt --check", "", []any{fmtFiles, envS, wd}),
 		xrtCmdJob(
 			"sync-doc-links --check",
 			"",
