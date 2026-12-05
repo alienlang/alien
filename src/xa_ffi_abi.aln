@@ -452,6 +452,17 @@
         (error (cat "FFI error in export-c "
                  (cat csym (cat ": parameter " (cat (str idx) (cat " of " (cat afn (cat " is incompatible with FFI type " fty))))))))))))
 
+;; Detect optional-arity markers even when parsed as ordinary parameter names.
+(def xa-ffi-optional-param-p (ps)
+  (and (pairp ps)
+       (or (equal (string-downcase (str (car ps))) "&optional")
+           (xa-ffi-optional-param-p (cdr ps)))))
+
+;; Use scanner metadata to detect variadic functions even after &rest was normalized to a list parameter.
+(def xa-ffi-fixed-target-p (afn frec stypes)
+  (and (null (xa-sb-get (cat " ?rest:" afn) stypes))
+       (not (xa-ffi-optional-param-p (nth 2 frec)))))
+
 ;; Validate all `(export-c ...)` declarations against target functions, ABI limits, and linker symbol uniqueness.
 (def xa-ffi-validate-exports-loop (exps mod isa sym-pfx funs ftypes stypes utbl tbl)
   (if (null exps)
@@ -471,6 +482,8 @@
           (cond
             ((null frec)
              (error (cat "FFI error in export-c " (cat csym (cat ": undefined target function " afn)))))
+            ((not (xa-ffi-fixed-target-p afn frec stypes))
+             (error (cat "FFI error in export-c " (cat csym (cat ": target must have fixed arity (no &rest or &optional): " afn)))))
             ((or (not (null (xa-sb-get-val (cat " ?gfntp:" afn) stypes)))
                  (not (null (xa-sb-get-val (cat " ?gfneff:" afn) stypes))))
              (error (cat "FFI error in export-c " (cat csym (cat ": target function " (cat afn " cannot be generic"))))))
@@ -804,6 +817,8 @@
       (cond
         ((null frec)
          (error (cat "FFI error in ffi-callback: target must be a defined top-level def function: " afn)))
+        ((not (xa-ffi-fixed-target-p afn frec stypes))
+         (error (cat "FFI error in ffi-callback: target must have fixed arity (no &rest or &optional): " afn)))
         ((or (not (null (xa-sb-get-val (cat " ?gfntp:" afn) stypes)))
              (not (null (xa-sb-get-val (cat " ?gfneff:" afn) stypes))))
          (error (cat "FFI error in ffi-callback: target function " (cat afn " cannot be generic"))))
