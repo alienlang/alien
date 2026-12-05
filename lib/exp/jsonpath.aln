@@ -249,7 +249,7 @@
         ((fx= n -3) (res/Err "jsonpath: malformed JBig digits"))
         ((fx= n -4) (res/Err "jsonpath: string is not valid UTF-8"))
         ((or (fx< n 0) (fx> n (max-text-bytes))) (res/Err "jsonpath: JSON text exceeds 64 MiB"))
-        (t (res/Ok (bytes-concat (reverse (emit-json v nil))))))))
+        (t (res/Ok (strbuf-to-str (emit-json v (strbuf-new n))))))))
 
   ;; JSON text size of v added to acc, or -1 (nesting), -2 (non-finite), -3 (bad JBig), -4 (bad UTF-8), -5 (> 64 MiB).
   (def- json-size ((v JVal) (depth i64) (acc i64)) -> i64
@@ -305,38 +305,54 @@
       ((fx= b 9) "\\t")
       (t (cat "\\u00" (hex-digit (fxshr b 4)) (hex-digit (fxand b 15))))))
 
-  ;; Appends the JSON text of v onto the reversed chunk list acc (sizes and validity already checked).
-  (def- emit-json ((v JVal) (acc (list str))) -> (list str)
+  ;; Writes esc-byte's escape of b into out without allocating: the named escapes are literals and every other byte
+  ;; becomes \u00 and two lowercase hex digits.
+  (def- push-esc ((out !strbuf) (b i64)) -> !strbuf
+    (if (or (fx= b 34) (fx= b 92) (fx= b 8) (fx= b 12) (fx= b 10) (fx= b 13) (fx= b 9))
+      (strbuf-push-str! out (esc-byte b))
+      (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-str! out "\\u00") (hex-code (fxshr b 4))) (hex-code (fxand b 15)))))
+
+  ;; Writes the JSON text of v into out (sizes and validity already checked), so the text is built in the one buffer
+  ;; jval-stringify sized exactly instead of one list cell per string run and escape (299-580 MB live for 5-16 MB).
+  ;; A helper's result is rebound as !strbuf before the next append, so that append stays in place (FBIP).
+  (def- emit-json ((v JVal) (out !strbuf)) -> !strbuf
     (match v
-      ((JNull) (cons "null" acc))
-      ((JBool b) (cons (if b "true" "false") acc))
-      ((JInt n) (cons (str n) acc))
-      ((JBig d) (cons d acc))
-      ((JFloat x) (cons (f64->str x) acc))
-      ((JStr x) (emit-str x acc))
-      ((JArr xs) (if (fx= (len xs) 0) (cons "[]" acc) (cons "]" (emit-elems xs 0 (len xs) (cons "[" acc)))))
-      ((JObj m) (if (fx= (len m) 0) (cons "{}" acc) (cons "}" (emit-members-json m (map-keys m) t (cons "{" acc)))))))
+      ((JNull) (strbuf-push-str! out "null"))
+      ((JBool b) (strbuf-push-str! out (if b "true" "false")))
+      ((JInt n) (strbuf-push-str! out (str n)))
+      ((JBig d) (strbuf-push-str! out d))
+      ((JFloat x) (strbuf-push-str! out (f64->str x)))
+      ((JStr x) (emit-str x out))
+      ((JArr xs)
+       (if (fx= (len xs) 0) (strbuf-push-str! out "[]")
+         (let (((elems !strbuf) (emit-elems xs 0 (len xs) (strbuf-push-byte! out 91))))
+           (strbuf-push-byte! elems 93))))
+      ((JObj m)
+       (if (fx= (len m) 0) (strbuf-push-str! out "{}")
+         (let (((members !strbuf) (emit-members-json m (map-keys m) t (strbuf-push-byte! out 123))))
+           (strbuf-push-byte! members 125))))))
 
-  ;; Appends the elements xs[i, n) separated by commas.
-  (def- emit-elems ((xs (vec JVal)) (i i64) (n i64) (acc (list str))) -> (list str)
-    (if (fx>= i n) acc (emit-elems xs (fx+ i 1) n (emit-json (at xs i) (if (fx= i 0) acc (cons "," acc))))))
+  ;; Writes the elements xs[i, n) separated by commas.
+  (def- emit-elems ((xs (vec JVal)) (i i64) (n i64) (out !strbuf)) -> !strbuf
+    (if (fx>= i n) out (emit-elems xs (fx+ i 1) n (emit-json (at xs i) (if (fx= i 0) out (strbuf-push-byte! out 44))))))
 
-  ;; Appends "name":value members separated by commas.
-  (def- emit-members-json ((m (map str JVal)) (ks (list str)) (first bool) (acc (list str))) -> (list str)
+  ;; Writes "name":value members separated by commas.
+  (def- emit-members-json ((m (map str JVal)) (ks (list str)) (first bool) (out !strbuf)) -> !strbuf
     (if (null ks)
-      acc
-      (emit-members-json m (cdr ks) nil
-                         (emit-json (get m (car ks)) (cons ":" (emit-str (car ks) (if first acc (cons "," acc))))))))
+      out
+      (let (((name !strbuf) (emit-str (car ks) (if first out (strbuf-push-byte! out 44)))))
+        (emit-members-json m (cdr ks) nil (emit-json (get m (car ks)) (strbuf-push-byte! name 58))))))
 
-  ;; Appends a quoted JSON string.
-  (def- emit-str ((x str) (acc (list str))) -> (list str)
-    (cons "\"" (emit-str-run x 0 (len x) (cons "\"" acc))))
+  ;; Writes a quoted JSON string.
+  (def- emit-str ((x str) (out !strbuf)) -> !strbuf
+    (let (((body !strbuf) (emit-str-run x 0 (len x) (strbuf-push-byte! out 34))))
+      (strbuf-push-byte! body 34)))
 
-  ;; Appends x[i, n) with specials escaped.
-  (def- emit-str-run ((x str) (i i64) (n i64) (acc (list str))) -> (list str)
+  ;; Writes x[i, n) with specials escaped, copying each plain run in one slice.
+  (def- emit-str-run ((x str) (i i64) (n i64) (out !strbuf)) -> !strbuf
     (let* ((j (scan/scan-plain x i n))
-           (a1 (if (fx> j i) (cons (sub x i j) acc) acc)))
-      (if (fx>= j n) a1 (emit-str-run x (fx+ j 1) n (cons (esc-byte (byte x j)) a1)))))
+           ((run !strbuf) (strbuf-push-slice! out x i j)))
+      (if (fx>= j n) run (emit-str-run x (fx+ j 1) n (push-esc run (byte x j))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Equality and ordering
@@ -583,53 +599,61 @@
         ((fx< k 0) (res/Ok (reverse (cons tok acc))))
         (t (ptr-split ptr (fx+ k 1) n (cons tok acc))))))
 
-  ;; Decodes ~0 and ~1 in one token, or nil when a "~" is not followed by "0" or "1".
+  ;; Decodes ~0 and ~1 in one token, or nil when a "~" is not followed by "0" or "1". Decoding only shrinks a token,
+  ;; so it writes into one buffer of the token's size (two list cells per escape held 788 MB live for a 16 MB pointer).
   (def- ptr-unescape ((tok str)) -> (? str)
     (let ((k (string-find tok "~" 0)))
-      (if (fx< k 0) tok (ptr-unescape-loop tok 0 k (len tok) nil))))
+      (if (fx< k 0) tok (ptr-unescape-loop tok 0 k (len tok) (strbuf-new (len tok))))))
 
   ;; Copies tok[st, k) and decodes the escape at k, then continues at the next "~".
-  (def- ptr-unescape-loop ((tok str) (st i64) (k i64) (n i64) (acc (list str))) -> (? str)
+  (def- ptr-unescape-loop ((tok str) (st i64) (k i64) (n i64) (out !strbuf)) -> (? str)
     (cond
-      ((fx< k 0) (bytes-concat (reverse (cons (sub tok st n) acc))))
+      ((fx< k 0) (strbuf-to-str (strbuf-push-slice! out tok st n)))
       ((fx>= (fx+ k 1) n) nil)
       (t
        (let ((c (byte tok (fx+ k 1))))
          (if (or (fx= c 48) (fx= c 49))
            (ptr-unescape-loop tok (fx+ k 2) (string-find tok "~" (fx+ k 2)) n
-                              (cons (if (fx= c 48) "~" "/") (cons (sub tok st k) acc)))
+                              (strbuf-push-byte! (strbuf-push-slice! out tok st k) (if (fx= c 48) 126 47)))
            nil)))))
 
-  ;; Escapes one reference token ("~" becomes "~0" and "/" becomes "~1"), or Err when the result would pass 64 MiB.
+  ;; Escapes one reference token ("~" becomes "~0" and "/" becomes "~1"), or Err when the result would pass 64 MiB. The
+  ;; escaped size is counted once, both for that check and to size the one output buffer; a token needing no escape is
+  ;; returned as is.
   (def jptr-escape ((tok str)) -> (res/Result str str)
-    (if (fx> (esc-len tok 0 (len tok) 0) (max-text-bytes)) (res/Err "jsonpath: pointer exceeds 64 MiB") (res/Ok (tok-escape tok))))
+    (let* ((n (len tok)) (m (esc-len tok 0 n 0)))
+      (cond
+        ((fx> m (max-text-bytes)) (res/Err "jsonpath: pointer exceeds 64 MiB"))
+        ((fx= m n) (res/Ok tok))
+        (t (res/Ok (strbuf-to-str (escape-tok tok 0 0 n (strbuf-new m))))))))
 
-  ;; Escapes one reference token whose escaped size is known to fit.
-  (def- tok-escape ((tok str)) -> str
-    (if (and (fx< (string-find tok "~" 0) 0) (fx< (string-find tok "/" 0) 0))
-      tok
-      (bytes-concat (reverse (escape-tok tok 0 0 (len tok) nil)))))
-
-  ;; Copies tok[st, i) runs and escapes each "~" and "/" from byte i on.
-  (def- escape-tok ((tok str) (st i64) (i i64) (n i64) (acc (list str))) -> (list str)
+  ;; Copies tok[st, i) runs into out and escapes each "~" and "/" from byte i on.
+  (def- escape-tok ((tok str) (st i64) (i i64) (n i64) (out !strbuf)) -> !strbuf
     (if (fx>= i n)
-      (cons (sub tok st n) acc)
+      (strbuf-push-slice! out tok st n)
       (let ((b (byte tok i)))
         (if (or (fx= b 126) (fx= b 47))
-          (escape-tok tok (fx+ i 1) (fx+ i 1) n (cons (if (fx= b 126) "~0" "~1") (cons (sub tok st i) acc)))
-          (escape-tok tok st (fx+ i 1) n acc)))))
+          (escape-tok tok (fx+ i 1) (fx+ i 1) n (strbuf-push-str! (strbuf-push-slice! out tok st i) (if (fx= b 126) "~0" "~1")))
+          (escape-tok tok st (fx+ i 1) n out)))))
 
   ;; Joins reference tokens into an RFC 6901 pointer string, or Err when it would pass 64 MiB.
   (def jptr-format ((toks (list str))) -> (res/Result str str)
     (if (fx> (loc-len toks 0 (max-text-bytes)) (max-text-bytes)) (res/Err "jsonpath: pointer exceeds 64 MiB") (res/Ok (ptr-join toks))))
 
-  ;; Joins reference tokens whose pointer is known to fit.
+  ;; Joins reference tokens whose pointer is known to fit, escaping them straight into one buffer of the exact length.
   (def- ptr-join ((toks (list str))) -> str
-    (bytes-concat (format-toks toks nil)))
+    (strbuf-to-str (format-toks toks (strbuf-new (loc-len toks 0 (max-text-bytes))))))
 
-  ;; Collects "/" and each escaped token in reverse order.
-  (def- format-toks ((toks (list str)) (acc (list str))) -> (list str)
-    (if (null toks) (reverse acc) (format-toks (cdr toks) (cons (tok-escape (car toks)) (cons "/" acc)))))
+  ;; Writes "/" and each escaped token in order; a token without "~" or "/" is copied whole.
+  (def- format-toks ((toks (list str)) (out !strbuf)) -> !strbuf
+    (if (null toks)
+      out
+      (let* ((tok (car toks))
+             ((sep !strbuf) (strbuf-push-byte! out 47)))
+        (format-toks (cdr toks)
+                     (if (and (fx< (string-find tok "~" 0) 0) (fx< (string-find tok "/" 0) 0))
+                       (strbuf-push-str! sep tok)
+                       (escape-tok tok 0 0 (len tok) sep))))))
 
   ;; Resolves an RFC 6901 pointer against doc. Object tokens are exact member names; array tokens must be "0" or a
   ;; decimal without leading zeros below the length ("-" names the missing element after the last and is an error).
@@ -1868,37 +1892,52 @@
 
   ;; Parses a single- or double-quoted string literal at i into its decoded UTF-8 text.
   (def- parse-string ((s str) (i i64) (n i64)) -> (Pr str)
-    (str-loop s (byte s i) (fx+ i 1) (fx+ i 1) n nil))
+    (str-loop s (byte s i) (fx+ i 1) (fx+ i 1) n))
 
-  ;; Scans string bytes from j (the current plain run began at st) up to the closing quote q.
-  (def- str-loop ((s str) (q i64) (st i64) (j i64) (n i64) (acc (list str))) -> (Pr str)
+  ;; Scans an escape-free literal body (begun at st) from j up to the closing quote q and returns it as one slice; the
+  ;; first backslash moves decoding into one growing buffer, so escapes cost no list cells (16 MB held 784 MB live).
+  (def- str-loop ((s str) (q i64) (st i64) (j i64) (n i64)) -> (Pr str)
     (if (fx>= j n)
       (PFail "unterminated string literal" j)
       (let ((c (byte s j)))
         (cond
-          ((fx= c q) (POk (bytes-concat (reverse (cons (sub s st j) acc))) (fx+ j 1)))
-          ((fx= c 92) (str-escape s q j n (cons (sub s st j) acc)))
+          ((fx= c q) (POk (sub s st j) (fx+ j 1)))
+          ((fx= c 92) (str-escape s q j n (strbuf-push-slice! (strbuf-new 64) s st j)))
           ((fx< c 32) (PFail "control character in string literal" j))
-          ((fx< c 128) (str-loop s q st (fx+ j 1) n acc))
+          ((fx< c 128) (str-loop s q st (fx+ j 1) n))
           (t
            (let ((k (utf8-seq s j n)))
-             (if (fx= k 0) (PFail "invalid UTF-8 in string literal" j) (str-loop s q st (fx+ j k) n acc))))))))
+             (if (fx= k 0) (PFail "invalid UTF-8 in string literal" j) (str-loop s q st (fx+ j k) n))))))))
 
-  ;; Decodes the escape sequence at j (a backslash) inside a string quoted by q.
-  (def- str-escape ((s str) (q i64) (j i64) (n i64) (acc (list str))) -> (Pr str)
+  ;; Continues a literal after an escape: out holds the decoded text before st, and s[st, j) is plain.
+  (def- str-buf-loop ((s str) (q i64) (st i64) (j i64) (n i64) (out !strbuf)) -> (Pr str)
+    (if (fx>= j n)
+      (PFail "unterminated string literal" j)
+      (let ((c (byte s j)))
+        (cond
+          ((fx= c q) (POk (strbuf-to-str (strbuf-push-slice! out s st j)) (fx+ j 1)))
+          ((fx= c 92) (str-escape s q j n (strbuf-push-slice! out s st j)))
+          ((fx< c 32) (PFail "control character in string literal" j))
+          ((fx< c 128) (str-buf-loop s q st (fx+ j 1) n out))
+          (t
+           (let ((k (utf8-seq s j n)))
+             (if (fx= k 0) (PFail "invalid UTF-8 in string literal" j) (str-buf-loop s q st (fx+ j k) n out))))))))
+
+  ;; Decodes the escape sequence at j (a backslash) inside a string quoted by q into out.
+  (def- str-escape ((s str) (q i64) (j i64) (n i64) (out !strbuf)) -> (Pr str)
     (if (fx>= (fx+ j 1) n)
       (PFail "unterminated string literal" j)
       (let ((e (byte s (fx+ j 1)))
             (k (fx+ j 2)))
         (cond
-          ((fx= e q) (str-loop s q k k n (cons (bytes-byte q) acc)))
-          ((fx= e 98) (str-loop s q k k n (cons (bytes-byte 8) acc)))
-          ((fx= e 102) (str-loop s q k k n (cons (bytes-byte 12) acc)))
-          ((fx= e 110) (str-loop s q k k n (cons "\n" acc)))
-          ((fx= e 114) (str-loop s q k k n (cons "\r" acc)))
-          ((fx= e 116) (str-loop s q k k n (cons "\t" acc)))
-          ((fx= e 47) (str-loop s q k k n (cons "/" acc)))
-          ((fx= e 92) (str-loop s q k k n (cons "\\" acc)))
+          ((fx= e q) (str-buf-loop s q k k n (strbuf-push-byte! out q)))
+          ((fx= e 98) (str-buf-loop s q k k n (strbuf-push-byte! out 8)))
+          ((fx= e 102) (str-buf-loop s q k k n (strbuf-push-byte! out 12)))
+          ((fx= e 110) (str-buf-loop s q k k n (strbuf-push-byte! out 10)))
+          ((fx= e 114) (str-buf-loop s q k k n (strbuf-push-byte! out 13)))
+          ((fx= e 116) (str-buf-loop s q k k n (strbuf-push-byte! out 9)))
+          ((fx= e 47) (str-buf-loop s q k k n (strbuf-push-byte! out 47)))
+          ((fx= e 92) (str-buf-loop s q k k n (strbuf-push-byte! out 92)))
           ((fx= e 117)
            (let ((u (hex4 s k n)))
              (cond
@@ -1907,10 +1946,10 @@
                ((and (fx>= u 55296) (fx<= u 56319))
                 (let ((lo (if (and (byte-is? s (fx+ k 4) n 92) (byte-is? s (fx+ k 5) n 117)) (hex4 s (fx+ k 6) n) -1)))
                   (if (and (fx>= lo 56320) (fx<= lo 57343))
-                    (str-loop s q (fx+ k 10) (fx+ k 10) n
-                              (cons (utf8-encode (fx+ 65536 (fx+ (fx* (fx- u 55296) 1024) (fx- lo 56320)))) acc))
+                    (str-buf-loop s q (fx+ k 10) (fx+ k 10) n
+                                  (strbuf-push-str! out (utf8-encode (fx+ 65536 (fx+ (fx* (fx- u 55296) 1024) (fx- lo 56320))))))
                     (PFail "unpaired high surrogate escape" j))))
-               (t (str-loop s q (fx+ k 4) (fx+ k 4) n (cons (utf8-encode u) acc))))))
+               (t (str-buf-loop s q (fx+ k 4) (fx+ k 4) n (strbuf-push-str! out (utf8-encode u)))))))
           (t (PFail "invalid escape in string literal" j))))))
 
   ;; Parses a number literal at i: an exact integer (JInt or JBig) without fraction or exponent, otherwise a double.
@@ -2825,46 +2864,49 @@
       (res/Err "jsonpath: normalized path exceeds 64 MiB")
       (res/Ok (path-join steps))))
 
-  ;; Renders path steps whose normalized path is known to fit.
+  ;; Renders path steps whose normalized path is known to fit, writing every piece into one buffer of the exact size
+  ;; (a list of pieces per escaped byte held 400 MB live for a 5 MB control-byte member name).
   (def- path-join ((steps (list JStep))) -> str
-    (bytes-concat (cons "$" (path-pieces steps nil))))
+    (strbuf-to-str (path-pieces steps (strbuf-push-byte! (strbuf-new (steps-bytes steps 1 (max-path-bytes))) 36))))
 
-  ;; Collects the bracketed pieces of steps in order.
-  (def- path-pieces ((steps (list JStep)) (acc (list str))) -> (list str)
+  ;; Writes the bracketed piece of each step in order.
+  (def- path-pieces ((steps (list JStep)) (out !strbuf)) -> !strbuf
     (if (null steps)
-      (reverse acc)
+      out
       (let ((k (car steps)))
-        (path-pieces (cdr steps)
-                     (if (stringp k)
-                       (cons "']" (cons (norm-name k) (cons "['" acc)))
-                       (cons "]" (cons (str k) (cons "[" acc))))))))
+        (if (stringp k)
+          (let (((name !strbuf) (norm-name-run k 0 0 (len k) (strbuf-push-str! out "['"))))
+            (path-pieces (cdr steps) (strbuf-push-str! name "']")))
+          (path-pieces (cdr steps) (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! out 91) (str k)) 93))))))
+
+  ;; Byte code of the lowercase hex digit of a nibble.
+  (def- hex-code ((v i64)) -> i64
+    (if (fx< v 10) (fx+ 48 v) (fx+ 87 v)))
 
   ;; Hex digit of a nibble in lowercase.
   (def- hex-digit ((v i64)) -> str
-    (bytes-byte (if (fx< v 10) (fx+ 48 v) (fx+ 87 v))))
+    (bytes-byte (hex-code v)))
 
-  ;; Normalized-path escape of byte b, or nil when it stands for itself.
-  (def- norm-escape ((b i64)) -> (? str)
+  ;; True for the bytes a normalized-path member name escapes: ', \ and control characters (see norm-len).
+  (def- norm-special? ((b i64)) -> bool
+    (or (fx= b 39) (fx= b 92) (fx< b 32)))
+
+  ;; Writes the normalized-path escape of special byte b: \' \\ \b \t \n \f \r, or lowercase \u00XX.
+  (def- push-norm-esc ((out !strbuf) (b i64)) -> !strbuf
     (cond
-      ((fx= b 39) "\\'")
-      ((fx= b 92) "\\\\")
-      ((fx= b 8) "\\b")
-      ((fx= b 9) "\\t")
-      ((fx= b 10) "\\n")
-      ((fx= b 12) "\\f")
-      ((fx= b 13) "\\r")
-      ((fx< b 32) (cat "\\u00" (hex-digit (fxshr b 4)) (hex-digit (fxand b 15))))
-      (t nil)))
+      ((fx= b 39) (strbuf-push-str! out "\\'"))
+      ((fx= b 92) (strbuf-push-str! out "\\\\"))
+      ((fx= b 8) (strbuf-push-str! out "\\b"))
+      ((fx= b 9) (strbuf-push-str! out "\\t"))
+      ((fx= b 10) (strbuf-push-str! out "\\n"))
+      ((fx= b 12) (strbuf-push-str! out "\\f"))
+      ((fx= b 13) (strbuf-push-str! out "\\r"))
+      (t (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-str! out "\\u00") (hex-code (fxshr b 4))) (hex-code (fxand b 15))))))
 
-  ;; Escapes a member name for a normalized path.
-  (def- norm-name ((k str)) -> str
-    (bytes-concat (reverse (norm-name-loop k 0 0 (len k) nil))))
-
-  ;; Copies plain runs of k and escapes the bytes that need it, from byte i on.
-  (def- norm-name-loop ((k str) (st i64) (i i64) (n i64) (acc (list str))) -> (list str)
-    (if (fx>= i n)
-      (cons (sub k st n) acc)
-      (let ((e (norm-escape (byte k i))))
-        (if (null e)
-          (norm-name-loop k st (fx+ i 1) n acc)
-          (norm-name-loop k (fx+ i 1) (fx+ i 1) n (cons e (cons (sub k st i) acc))))))))
+  ;; Copies the plain run of member name k that began at st and escapes each special byte, from byte i on.
+  (def- norm-name-run ((k str) (st i64) (i i64) (n i64) (out !strbuf)) -> !strbuf
+    (cond
+      ((fx>= i n) (strbuf-push-slice! out k st n))
+      ((norm-special? (byte k i))
+       (norm-name-run k (fx+ i 1) (fx+ i 1) n (push-norm-esc (strbuf-push-slice! out k st i) (byte k i))))
+      (t (norm-name-run k st (fx+ i 1) n out)))))
