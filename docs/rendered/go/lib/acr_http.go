@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 175 fns, 9 structs | 92 effectful]
+// [Alien pure view (go) | 178 fns, 9 structs | 94 effectful]
 // effects: spawn=7
 package acr_http
 
@@ -3211,11 +3211,24 @@ func readHttpRequest[V any](fd int64, buf string, start int64, cfg map[AlSym]int
 }
 
 // Invokes the handler on every request, including cache hits, and reports whether to read again.
-// An informational response ends the connection: it cannot be followed by another final response.
 // local
 // !caps: (!io !actors !e)
 func serveTcpRequest[V any, W any](fd int64, handler func(map[AlSym]V) map[AlSym]W, req map[AlSym]V, ka bool, headP bool, wrTmo int64) bool {
-	resp := func() any { if (0 == 1) { return alSym("resp") }; return handler(req) }()
+	return serveResponse(
+		fd,
+		func() any { if (0 == 1) { return alSym("resp") }; return handler(req) }(),
+		ka,
+		headP,
+		wrTmo,
+	)
+}
+
+// Writes one handler response and reports whether to read again.
+// An informational response ends the connection: it cannot be followed by another final response.
+// local
+// !caps: !io
+func serveResponse[W any](fd int64, resp0 map[AlSym]W, ka bool, headP bool, wrTmo int64) bool {
+	resp := func() any { if (0 == 1) { return alSym("resp") }; return resp0 }()
 	if (!mapp(resp)) {
 		writeHttpResponse(fd, acrHttpText(500, "Invalid Handler Response"), nil, wrTmo, nil)
 		return nil
@@ -3263,21 +3276,105 @@ func serveTcpRequest[V any, W any](fd int64, handler func(map[AlSym]V) map[AlSym
 	}
 }
 
+// Last canonical keep-alive response of a repeated request: #(status body content-type wire), where body and
+// content-type are the exact string objects the handler returned and wire their framed bytes ("" = none).
+type WireCache = []any
+
+// Placeholder cache that never matches: an empty wire marks it unused.
+// local
+func emptyWireCache() WireCache {
+	return []any{0, "", "", ""}
+}
+
+// Runs the handler for a repeated keep-alive request (every request still reaches it) and writes the response.
+// A response with the identical status, body string and content-type objects as the cached one reuses its wire
+// bytes: strings are immutable, so the framing is byte-identical. Returns the next cache, or nil to stop.
+// local
+// !caps: (!io !actors !e)
+func serveRepeatRequest[V any, W any](fd int64, handler func(map[AlSym]V) map[AlSym]W, req map[AlSym]V, headP bool, wrTmo int64, cache WireCache) *WireCache {
+	resp := func() any { if (0 == 1) { return alSym("resp") }; return handler(req) }()
+	if ((!mapp(resp)) || alTruthy(alGet(resp, alSym(":streamed")))) {
+		if alTruthy(serveResponse(fd, resp, true, headP, wrTmo)) {
+			return cache
+		} else {
+			panic("non-exhaustive")
+		}
+	} else {
+		status := alGet(resp, alSym(":status"))
+		hdrs := alGet(resp, alSym(":headers"))
+		body0 := alGet(resp, alSym(":body"))
+		ct := func() any { if (mapp(hdrs) && (alLen(hdrs) == 1)) { return alGet(hdrs, "content-type") }; return nil }()
+		if ((alLen(alAt(cache, 3)) > 0) &&
+			alEq(status, alAt(cache, 0)) &&
+			alEq(body0, alAt(cache, 1)) &&
+			alEq(ct, alAt(cache, 2))) {
+			if alTruthy(writeHttpWire(fd, alAt(cache, 3), wrTmo)) {
+				return cache
+			} else {
+				panic("non-exhaustive")
+			}
+		} else {
+			line := func() any {
+				if alEq(status, 200) {
+					return "HTTP/1.1 200 OK\r\n"
+				} else if alEq(status, 404) {
+					return "HTTP/1.1 404 Not Found\r\n"
+				} else {
+					return nil
+				}
+			}()
+			typeLine := func() any { if ((!(line == nil)) && (!(ct == nil))) { return canonicalContentTypeLine(ct) }; return nil }()
+			if ((!(line == nil)) && (!(typeLine == nil)) && stringp(body0) && stringp(ct)) {
+				wire := formatSimpleResponse(
+					line,
+					typeLine,
+					"connection: keep-alive\r\n\r\n",
+					func() any { if alTruthy(headP) { return "" }; return body0 }(),
+					alLen(body0),
+					nil,
+				)
+				if alTruthy(writeHttpWire(fd, wire, wrTmo)) {
+					return []any{func() any { if alEq(status, 200) { return 200 }; return 404 }(), body0, ct, wire}
+				} else {
+					panic("non-exhaustive")
+				}
+			} else if alTruthy(serveResponse(fd, resp, true, headP, wrTmo)) {
+				return cache
+			} else {
+				return nil
+			}
+		}
+	}
+}
+
 // Byte-identical, standalone GET/HEAD heads need no reparsing. On a miss the entire read falls
 // back to the cursor loop, including pipelined requests and partial headers, without discarding bytes.
 // local
 // !caps: (!io !actors !e)
-func connServeRepeated[V any, W any](fd int64, handler func(map[AlSym]V) map[AlSym]W, cfg map[AlSym]int64, remReqs int64, wire string, req map[AlSym]V, headP bool, want int64, rdTmo int64, wrTmo int64) AlSym {
+func connServeRepeated[V any, W any](fd int64, handler func(map[AlSym]V) map[AlSym]W, cfg map[AlSym]int64, remReqs int64, wire string, req map[AlSym]V, headP bool, want int64, rdTmo int64, wrTmo int64, cache WireCache) AlSym {
 	chunk := net.acrTcpReadOpt(fd, want, rdTmo)
 	if (chunk == nil) {
 		return alSym("timeout")
 	} else if (alLen(chunk) == 0) {
 		return alSym("eof")
 	} else if ((remReqs > 1) && alEqual(chunk, wire)) {
-		if alTruthy(serveTcpRequest(fd, handler, req, true, headP, wrTmo)) {
-			return connServeRepeated(fd, handler, cfg, alWrap((remReqs - 1)), wire, req, headP, want, rdTmo, wrTmo)
-		} else {
+		next := serveRepeatRequest(fd, handler, req, headP, wrTmo, cache)
+		if (next == nil) {
 			return alSym("done")
+		} else {
+			return connServeRepeated(
+				fd,
+				handler,
+				cfg,
+				alWrap((remReqs - 1)),
+				wire,
+				req,
+				headP,
+				want,
+				rdTmo,
+				wrTmo,
+				next,
+			)
 		}
 	} else {
 		return connServeLoop(fd, chunk, 0, handler, cfg, remReqs)
@@ -3330,6 +3427,7 @@ func connServeLoop[V any, W any](fd int64, buf string, start int64, handler func
 					func() any { if (lim < 4096) { return lim }; return 4096 }(),
 					alGet(cfg, alSym(":read-timeout-ms")),
 					wrTmo,
+					emptyWireCache(),
 				)
 			} else {
 				return connServeLoop(fd, nextBuf, nextStart, handler, cfg, alWrap((remReqs - 1)))

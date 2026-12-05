@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 89 fns, 16 structs | 16 effectful]
+% [Alien pure view (erlang) | 91 fns, 16 structs | 16 effectful]
 % effects: spawn=1
 -module(acr_chaos).
 -export([chaos_rng_new/1, chaos_rng_splitmix/1, chaos_rng_next64/1, chaos_rng_next/1, chaos_rng_range/3, chaos_rng_prob/2, chaos_rng_chance/2, sim_clock_new/1, sim_clock_now/1, sim_clock_pending/1, sim_clock_schedule_at/5, sim_clock_schedule/5, sim_clock_pop/1, chaos_clock_cancel/2, sim_clock_advance/2, fault_config_default/0, fault_config_make/5, sim_world_new/2, sim_world_now/1, sim_world_step_count/1, sim_world_pending/1, sim_world_trace/1, sim_world_set_skew/3, sim_world_node_time/2, chaos_partition_oneway/3, chaos_partition/3, chaos_heal_oneway/3, chaos_heal/3, chaos_heal_all/1, chaos_is_partitioned/3, chaos_crash/2, chaos_restart/2, chaos_is_crashed/2, sim_world_send/4, sim_world_schedule_timer/4, sim_world_step/1, sim_trace_equal/2, sim_trace_format/1, chaos_check_seeds/7, chaos_apply_fault/2, chaos_schedule_step/2, chaos_shrink/2, chaos_proxy_start/2, chaos_proxy_register/3, chaos_proxy_send/4, chaos_proxy_partition/3, chaos_proxy_partition_oneway/3, chaos_proxy_heal/3, chaos_proxy_heal_oneway/3, chaos_proxy_stats/1, chaos_proxy_stop/1]).
@@ -245,6 +245,24 @@ timer_insert(Item, Q, Acc) ->
         end
     end.
 
+%% Add two nonnegative 61-bit fixnums, saturating at i64 max (2^60 - 1) so virtual clocks never overflow.
+% local
+% -spec sat_add_nonneg(integer(), integer()) -> integer().
+sat_add_nonneg(A, B) ->
+    case (B > al_wrap((1152921504606846975 - A))) of
+        true -> 1152921504606846975;
+        false -> al_wrap((A + B))
+    end.
+
+%% Add a nonnegative virtual clock and a signed skew, saturating at i64 max without BigInt promotion.
+% local
+% -spec sat_add_signed(integer(), integer()) -> integer().
+sat_add_signed(A, B) ->
+    case (B >= 0) of
+        true -> sat_add_nonneg(A, B);
+        false -> al_wrap((A + B))
+    end.
+
 %% Start at a nonnegative virtual millisecond timestamp.
 % -spec sim_clock_new(integer()) -> simclock().
 sim_clock_new(Start) ->
@@ -282,15 +300,18 @@ sim_clock_schedule_at(Clk, AtMs, Node, Tag, Payload) ->
         timer_insert(make_simtimer(Fire, Seq, Node, Tag, Payload), simclock_queue(Clk), nil)
     ).
 
-%% Schedule relative to now; negative delays are immediate.
+%% Schedule relative to now; negative delays are immediate and huge delays saturate at i64 max.
 % -spec sim_clock_schedule(simclock(), integer(), string(), atom(), string()) -> simclock().
 sim_clock_schedule(Clk, Delay, Node, Tag, Payload) ->
     sim_clock_schedule_at(
         Clk,
-        (sim_clock_now(Clk) + case (Delay < 0) of
-            true -> 0;
-            false -> Delay
-        end),
+        sat_add_nonneg(
+            sim_clock_now(Clk),
+            case (Delay < 0) of
+                true -> 0;
+                false -> Delay
+            end
+        ),
         Node,
         Tag,
         Payload
@@ -336,14 +357,17 @@ chaos_clock_cancel(Clk, Seq) ->
         timer_remove_seq(Seq, simclock_queue(Clk), nil)
     ).
 
-%% Advance monotonically without discarding overdue timers.
+%% Advance monotonically without discarding overdue timers, saturating at i64 max.
 % -spec sim_clock_advance(simclock(), integer()) -> simclock().
 sim_clock_advance(Clk, Delta) ->
     make_simclock(
-        (sim_clock_now(Clk) + case (Delta < 0) of
-            true -> 0;
-            false -> Delta
-        end),
+        sat_add_nonneg(
+            sim_clock_now(Clk),
+            case (Delta < 0) of
+                true -> 0;
+                false -> Delta
+            end
+        ),
         simclock_next_seq(Clk),
         simclock_queue(Clk)
     ).
@@ -549,10 +573,10 @@ sim_world_set_skew(W, Node, Skew) ->
         al_str(Skew)
     ).
 
-%% Local perceived time may be negative; only the global clock is monotonic.
+%% Local perceived time may be negative; positive overflow saturates at i64 max.
 % -spec sim_world_node_time(simworld(), string()) -> integer().
 sim_world_node_time(W, Node) ->
-    (sim_world_now(W) + al_map_get_or(simworld_clock_skew(W), Node, 0)).
+    sat_add_signed(sim_world_now(W), al_map_get_or(simworld_clock_skew(W), Node, 0)).
 
 %% Block a directed link, without blocking reverse traffic.
 % -spec chaos_partition_oneway(simworld(), string(), string()) -> simworld().
@@ -697,17 +721,28 @@ set_queue(W, Q, Rng, Seq) ->
         simworld_trace_rev(W)
     ).
 
-%% Sample transport jitter; reorder extends a subset of deadlines by up to four jitter spans.
+%% Sample transport jitter; reorder extends a subset of deadlines by up to four jitter spans,
+%% clamping span products and sums to 61-bit i64 max so extreme FaultConfigs never overflow.
 % local
 % -spec sample_delay(chaosrng(), faultconfig()) -> {integer(), chaosrng()}.
 sample_delay(Rng, Cfg) ->
-    P = chaos_rng_range(Rng, faultconfig_min_delay_ms(Cfg), faultconfig_max_delay_ms(Cfg)),
+    Lo = faultconfig_min_delay_ms(Cfg),
+    Hi0 = faultconfig_max_delay_ms(Cfg),
+    Hi = case (al_wrap((Hi0 - Lo)) >= 1152921504606846975) of
+        true -> al_wrap((Hi0 - 1));
+        false -> Hi0
+    end,
+    P = chaos_rng_range(Rng, Lo, Hi),
     R = chaos_rng_prob(al_cdr(P), faultconfig_reorder_pct(Cfg)),
     case al_truthy(al_car(R)) of
         true ->
-            Span = ((faultconfig_max_delay_ms(Cfg) - faultconfig_min_delay_ms(Cfg)) + 1),
-            Extra = chaos_rng_range(al_cdr(R), Span, (Span * 4)),
-            al_cons((al_car(P) + al_car(Extra)), al_cdr(Extra));
+            Span = al_wrap((al_wrap((Hi - Lo)) + 1)),
+            ExtraHi = case (Span > 288230376151711743) of
+                true -> 1152921504606846975;
+                false -> al_wrap((Span * 4))
+            end,
+            Extra = chaos_rng_range(al_cdr(R), Span, ExtraHi),
+            al_cons(sat_add_nonneg(al_car(P), al_car(Extra)), al_cdr(Extra));
         false -> al_cons(al_car(P), al_cdr(R))
     end.
 
@@ -719,7 +754,20 @@ enqueue_msg(W, A, B, Payload, Delay, Rng) ->
     set_queue(
         W,
         event_insert(
-            make_simevent((sim_world_now(W) + Delay), Seq, msg, A, B, Payload),
+            make_simevent(
+                sat_add_nonneg(
+                    sim_world_now(W),
+                    case (Delay < 0) of
+                        true -> 0;
+                        false -> Delay
+                    end
+                ),
+                Seq,
+                msg,
+                A,
+                B,
+                Payload
+            ),
             simworld_queue(W),
             nil
         ),
@@ -763,10 +811,13 @@ sim_world_schedule_timer(W, Delay, Node, Payload) ->
                 W,
                 event_insert(
                     make_simevent(
-                        (sim_world_now(W) + case (Delay < 0) of
-                            true -> 0;
-                            false -> Delay
-                        end),
+                        sat_add_nonneg(
+                            sim_world_now(W),
+                            case (Delay < 0) of
+                                true -> 0;
+                                false -> Delay
+                            end
+                        ),
                         Seq,
                         timer,
                         Node,
@@ -874,8 +925,12 @@ seeds_loop(Seed, N, Steps, Cfg, Init, StepFn, Inv) ->
         false ->
             P = Init(Seed, sim_world_new(Seed, Cfg)),
             Fail = run_seed(Seed, Steps, al_car(P), al_cdr(P), StepFn, Inv),
+            NextSeed = case (Seed =:= 1152921504606846975) of
+                true -> -1152921504606846976;
+                false -> al_wrap((Seed + 1))
+            end,
             case (Fail =:= nil orelse Fail =:= []) of
-                true -> seeds_loop((Seed + 1), (N - 1), Steps, Cfg, Init, StepFn, Inv);
+                true -> seeds_loop(NextSeed, (N - 1), Steps, Cfg, Init, StepFn, Inv);
                 false -> Fail
             end
     end.
@@ -931,10 +986,13 @@ fault_queue(Q, Op, Out) ->
                         Op,
                         event_insert(
                             make_simevent(
-                                (simevent_deliver_ms(Ev) + case (D < 0) of
-                                    true -> 0;
-                                    false -> D
-                                end),
+                                sat_add_nonneg(
+                                    simevent_deliver_ms(Ev),
+                                    case (D < 0) of
+                                        true -> 0;
+                                        false -> D
+                                    end
+                                ),
                                 simevent_seq(Ev),
                                 simevent_kind(Ev),
                                 simevent_src(Ev),
@@ -1314,7 +1372,10 @@ proxy_loop(Rng, Cfg, Nodes, Dead, Parts, Q, Seq, Stats) ->
             D = (proxypending_due_ms(al_car(Pending)) - Now),
             case (D =< 0) of
                 true -> 1;
-                false -> D
+                false -> case (D > 5000) of
+                    true -> 5000;
+                    false -> D
+                end
             end
     end,
     receive
@@ -1425,7 +1486,11 @@ proxy_loop(Rng, Cfg, Nodes, Dead, Parts, Q, Seq, Stats) ->
                                 LiveNodes,
                                 DeadNodes,
                                 Parts,
-                                pending_insert(make_proxypending((wall_ms() + al_car(Delay)), Seq, A_4, B_4, Payload), Pending, nil),
+                                pending_insert(
+                                    make_proxypending(sat_add_nonneg(wall_ms(), al_car(Delay)), Seq, A_4, B_4, Payload),
+                                    Pending,
+                                    nil
+                                ),
                                 (Seq + 1),
                                 make_chaosproxystats(
                                     chaosproxystats_delivered(St),

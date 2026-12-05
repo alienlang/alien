@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 175 fns, 9 structs | 92 effectful]
+# [Alien pure view (python) | 178 fns, 9 structs | 94 effectful]
 # effects: spawn=7
 from __future__ import annotations
 from dataclasses import dataclass
@@ -2454,11 +2454,17 @@ def acr_http__read_http_request[V](fd: int, buf: str, start: int, cfg: dict[str,
         return acr_http__tcp_req_error(al_at(hr, 0), al_at(hr, 1))
 
 # Invokes the handler on every request, including cache hits, and reports whether to read again.
-# An informational response ends the connection: it cannot be followed by another final response.
 # local
 # !caps: (!io !actors !e)
 def acr_http__serve_tcp_request[V, W](fd: int, handler: Callable[[dict[str, V]], dict[str, W]], req: dict[str, V], ka: bool, head_p: bool, wr_tmo: int) -> bool:
-    resp = (sym("resp") if al_num_eq(0, 1) else handler(req))
+    return acr_http__serve_response(fd, (sym("resp") if al_num_eq(0, 1) else handler(req)), ka, head_p, wr_tmo)
+
+# Writes one handler response and reports whether to read again.
+# An informational response ends the connection: it cannot be followed by another final response.
+# local
+# !caps: !io
+def acr_http__serve_response[W](fd: int, resp0: dict[str, W], ka: bool, head_p: bool, wr_tmo: int) -> bool:
+    resp = (sym("resp") if al_num_eq(0, 1) else resp0)
     if (not mapp(resp)):
         acr_http__write_http_response(fd, acr_http__acr_http_text(500, "Invalid Handler Response"), None, wr_tmo, None)
         return None
@@ -2493,21 +2499,74 @@ def acr_http__serve_tcp_request[V, W](fd: int, handler: Callable[[dict[str, V]],
             )
             return (keep if al_truthy(acr_http__write_http_response(fd, resp, keep, wr_tmo, head_p)) else None)
 
+# Last canonical keep-alive response of a repeated request: #(status body content-type wire), where body and
+# content-type are the exact string objects the handler returned and wire their framed bytes ("" = none).
+type AcrHttp__WireCache = tuple[int, str, str, str]
+
+# Placeholder cache that never matches: an empty wire marks it unused.
+# local
+def acr_http__empty_wire_cache() -> AcrHttp__WireCache:
+    return [0, "", "", ""]
+
+# Runs the handler for a repeated keep-alive request (every request still reaches it) and writes the response.
+# A response with the identical status, body string and content-type objects as the cached one reuses its wire
+# bytes: strings are immutable, so the framing is byte-identical. Returns the next cache, or nil to stop.
+# local
+# !caps: (!io !actors !e)
+def acr_http__serve_repeat_request[V, W](fd: int, handler: Callable[[dict[str, V]], dict[str, W]], req: dict[str, V], head_p: bool, wr_tmo: int, cache: AcrHttp__WireCache) -> AcrHttp__WireCache | None:
+    resp = (sym("resp") if al_num_eq(0, 1) else handler(req))
+    if ((not mapp(resp)) or al_truthy(resp.get(sym(":streamed")))):
+        if al_truthy(acr_http__serve_response(fd, resp, True, head_p, wr_tmo)):
+            return cache
+        else:
+            return None
+    else:
+        status = resp.get(sym(":status"))
+        hdrs = resp.get(sym(":headers"))
+        body0 = resp.get(sym(":body"))
+        ct = (hdrs.get("content-type") if (mapp(hdrs) and al_num_eq(al_len(hdrs), 1)) else None)
+        if ((al_len(al_at(cache, 3)) > 0) and
+            al_eq(status, al_at(cache, 0)) and
+            al_eq(body0, al_at(cache, 1)) and
+            al_eq(ct, al_at(cache, 2))):
+            if al_truthy(acr_http__write_http_wire(fd, al_at(cache, 3), wr_tmo)):
+                return cache
+            else:
+                return None
+        else:
+            line = ("HTTP/1.1 200 OK\r\n" if al_eq(status, 200) else ("HTTP/1.1 404 Not Found\r\n" if al_eq(status, 404) else None))
+            type_line = (
+                acr_http__canonical_content_type_line(ct)
+                if ((not (line is None)) and (not (ct is None)))
+                else None
+            )
+            if ((not (line is None)) and (not (type_line is None)) and stringp(body0) and stringp(ct)):
+                wire = acr_http__format_simple_response(line, type_line, "connection: keep-alive\r\n\r\n", ("" if al_truthy(head_p) else body0), al_len(body0), None)
+                if al_truthy(acr_http__write_http_wire(fd, wire, wr_tmo)):
+                    return [(200 if al_eq(status, 200) else 404), body0, ct, wire]
+                else:
+                    return None
+            elif al_truthy(acr_http__serve_response(fd, resp, True, head_p, wr_tmo)):
+                return cache
+            else:
+                return None
+
 # Byte-identical, standalone GET/HEAD heads need no reparsing. On a miss the entire read falls
 # back to the cursor loop, including pipelined requests and partial headers, without discarding bytes.
 # local
 # !caps: (!io !actors !e)
-def acr_http__conn_serve_repeated[V, W](fd: int, handler: Callable[[dict[str, V]], dict[str, W]], cfg: dict[str, int], rem_reqs: int, wire: str, req: dict[str, V], head_p: bool, want: int, rd_tmo: int, wr_tmo: int) -> str:
+def acr_http__conn_serve_repeated[V, W](fd: int, handler: Callable[[dict[str, V]], dict[str, W]], cfg: dict[str, int], rem_reqs: int, wire: str, req: dict[str, V], head_p: bool, want: int, rd_tmo: int, wr_tmo: int, cache: AcrHttp__WireCache) -> str:
     chunk = net.acr_tcp_read_opt(fd, want, rd_tmo)
     if (chunk is None):
         return sym("timeout")
     elif al_num_eq(al_len(chunk), 0):
         return sym("eof")
     elif ((rem_reqs > 1) and al_equal(chunk, wire)):
-        if al_truthy(acr_http__serve_tcp_request(fd, handler, req, True, head_p, wr_tmo)):
-            return acr_http__conn_serve_repeated(fd, handler, cfg, al_wrap((rem_reqs - 1)), wire, req, head_p, want, rd_tmo, wr_tmo)
-        else:
+        next = acr_http__serve_repeat_request(fd, handler, req, head_p, wr_tmo, cache)
+        if (next is None):
             return sym("done")
+        else:
+            return acr_http__conn_serve_repeated(fd, handler, cfg, al_wrap((rem_reqs - 1)), wire, req, head_p, want, rd_tmo, wr_tmo, next)
     else:
         return acr_http__conn_serve_loop(fd, chunk, 0, handler, cfg, rem_reqs)
 
@@ -2545,7 +2604,7 @@ def acr_http__conn_serve_loop[V, W](fd: int, buf: str, start: int, handler: Call
                 return sym("done")
             elif al_truthy(al_at(rr, 5)):
                 lim = al_wrap((cfg.get(sym(":max-header-bytes")) + 4))
-                return acr_http__conn_serve_repeated(fd, handler, cfg, al_wrap((rem_reqs - 1)), next_buf, req, head_p, (lim if (lim < 4096) else 4096), cfg.get(sym(":read-timeout-ms")), wr_tmo)
+                return acr_http__conn_serve_repeated(fd, handler, cfg, al_wrap((rem_reqs - 1)), next_buf, req, head_p, (lim if (lim < 4096) else 4096), cfg.get(sym(":read-timeout-ms")), wr_tmo, acr_http__empty_wire_cache())
             else:
                 return acr_http__conn_serve_loop(fd, next_buf, next_start, handler, cfg, al_wrap((rem_reqs - 1)))
 

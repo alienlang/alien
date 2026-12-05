@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 29 fns, 12 structs | 20 effectful]
+// [Alien pure view (ts) | 34 fns, 13 structs | 24 effectful]
 // effects: spawn=4
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -79,10 +79,11 @@ export namespace acr_session {
   export type ReplyChan<A> = Pid<ReplyFrame<A>>;
 
   /** Wire protocol for a credited binary conversation (excluding runtime DOWN notices). */
-  export type SessionWire<A> = { tag: "SessionData"; from: Pid<string>; value: A } | { tag: "Select"; from: Pid<string>; right: boolean } | { tag: "SessionAck"; from: Pid<string>; count: bigint } | { tag: "SessionPeerDown"; from: Pid<string>; reason: string };
+  export type SessionWire<A> = { tag: "SessionData"; from: Pid<string>; value: A } | { tag: "Select"; from: Pid<string>; right: boolean } | { tag: "SessionAck"; from: Pid<string>; count: bigint } | { tag: "SessionPending"; from: Pid<string>; count: bigint } | { tag: "SessionPeerDown"; from: Pid<string>; reason: string };
   export function SessionData<A>(from: Pid<string>, value: A): SessionWire<A> { return { tag: "SessionData", from, value }; }
   export function Select<A>(from: Pid<string>, right: boolean): SessionWire<A> { return { tag: "Select", from, right }; }
   export function SessionAck<A>(from: Pid<string>, count: bigint): SessionWire<A> { return { tag: "SessionAck", from, count }; }
+  export function SessionPending<A>(from: Pid<string>, count: bigint): SessionWire<A> { return { tag: "SessionPending", from, count }; }
   export function SessionPeerDown<A>(from: Pid<string>, reason: string): SessionWire<A> { return { tag: "SessionPeerDown", from, reason }; }
 
   /** The accepted arm of an external choice. */
@@ -97,6 +98,8 @@ export namespace acr_session {
   export interface SessionPeer<Incoming, Outgoing> {
     readonly local: Pid<SessionWire<Incoming>>;
     readonly remote: Pid<SessionWire<Outgoing>>;
+    readonly remoteId: Pid<string>;
+    readonly capacity: bigint;
   }
 
   /**
@@ -115,7 +118,7 @@ export namespace acr_session {
           monitor(owner);
           const local: Pid<SessionWire<Outgoing>> = self();
           send(local, SessionAck(ownerId, capacity));
-          return worker(makeSessionpeer(local, owner));
+          return worker(makeSessionpeer(local, owner, ownerId, capacity));
         }),
         null
       );
@@ -123,7 +126,7 @@ export namespace acr_session {
       const peer: Pid<SessionWire<Outgoing>> = rawPeer;
       monitor(peer);
       send(owner, SessionAck(peerId, capacity));
-      return makeSessionpeer(owner, peer);
+      return makeSessionpeer(owner, peer, peerId, capacity);
     }
   }
 
@@ -202,7 +205,7 @@ export namespace acr_session {
     return null;
   }
 
-  /** Drain any queued credit acks from peer without blocking. */
+  /** Drain any queued credit acks and local pending credit counters from peer without blocking. */
   // local
   /** @caps !actors */
   function sessionDrainAcks<M>(peer: Pid<M>): boolean {
@@ -217,7 +220,55 @@ export namespace acr_session {
           return sessionDrainAcks(peer);
         }
       }
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "SessionPending")) {
+        const from = __xar_m.from;
+        if (al_equal(from, peer)) {
+          return sessionDrainAcks(peer);
+        }
+      }
       return null;
+    }
+  }
+
+  /** Pop any local unacknowledged receive count for peer without blocking. */
+  // local
+  /** @caps !actors */
+  function sessionPopPending<M>(peer: Pid<M>): bigint {
+    const __xar_msg = recvTimeout(0n); // recv-match
+    if (__xar_msg === null) {
+      return 0n;
+    } else {
+      const __xar_m = __xar_msg[1];
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "SessionPending")) {
+        const from = __xar_m.from;
+        const count = __xar_m.count;
+        if (al_equal(from, peer)) {
+          return count;
+        }
+      }
+      return null;
+    }
+  }
+
+  /**
+   * Batch returned credits by the lane capacity so at most one SessionAck is ever in flight per lane
+   * and endpoint mailbox occupancy never exceeds capacity + 2 (so capacity 2 fits ALIEN_ACR_MAX_MBOX=4).
+   */
+  // local
+  /** @caps !actors */
+  function sessionReturnCredit<A, B>(owner: Pid<SessionWire<A>>, peer: Pid<SessionWire<B>>, peerId: Pid<string>, cap: bigint): boolean {
+    if ((cap <= 1n)) {
+      send(peer, SessionAck(self(), 1n));
+      return true;
+    } else {
+      const n = al_wrap((sessionPopPending(peer) + 1n));
+      if ((n >= cap)) {
+        send(peer, SessionAck(self(), n));
+        return true;
+      } else {
+        send(owner, SessionPending(peerId, n));
+        return true;
+      }
     }
   }
 
@@ -304,13 +355,16 @@ export namespace acr_session {
   }
 
   /**
-   * Receive the next frame from a monitored peer, returning one credit. A choice
+   * Receive the next frame from a monitored peer, returning batched credit. A choice
    * in a data step is an error, rather than a message to skip past.
    */
   /** @caps !actors */
   export function sessionRecv<A, B>(endpoint: SessionPeer<A, B>): SessionResult<A> {
+    const owner = sessionpeerLocal(endpoint);
     const peer = sessionpeerRemote(endpoint);
-    if ((!(al_equal(self(), sessionpeerLocal(endpoint))))) {
+    const peerId = sessionpeerRemoteId(endpoint);
+    const cap = sessionpeerCapacity(endpoint);
+    if ((!(al_equal(self(), owner)))) {
       return makeSessionclosed(sym("not-owner"));
     } else {
       const __xar_msg = recv(); // recv-match
@@ -318,14 +372,14 @@ export namespace acr_session {
         const from = __xar_msg.from;
         const value = __xar_msg.value;
         if (al_equal(from, peer)) {
-          send(peer, SessionAck(self(), 1n));
+          sessionReturnCredit(owner, peer, peerId, cap);
           return makeSessionreply(value);
         }
       }
       if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "Select")) {
         const from = __xar_msg.from;
         if (al_equal(from, peer)) {
-          send(peer, SessionAck(self(), 1n));
+          sessionReturnCredit(owner, peer, peerId, cap);
           return makeSessionclosed(sym("protocol"));
         }
       }
@@ -360,11 +414,14 @@ export namespace acr_session {
     }
   }
 
-  /** Accept the peer's choice, returning one credit, or report a wrong step or peer exit. */
+  /** Accept the peer's choice, returning batched credit, or report a wrong step or peer exit. */
   /** @caps !actors */
   export function sessionOffer<A, B>(endpoint: SessionPeer<A, B>): Offer | SessionClosed {
+    const owner = sessionpeerLocal(endpoint);
     const peer = sessionpeerRemote(endpoint);
-    if ((!(al_equal(self(), sessionpeerLocal(endpoint))))) {
+    const peerId = sessionpeerRemoteId(endpoint);
+    const cap = sessionpeerCapacity(endpoint);
+    if ((!(al_equal(self(), owner)))) {
       return makeSessionclosed(sym("not-owner"));
     } else {
       const __xar_msg = recv(); // recv-match
@@ -372,14 +429,14 @@ export namespace acr_session {
         const from = __xar_msg.from;
         const right = __xar_msg.right;
         if (al_equal(from, peer)) {
-          send(peer, SessionAck(self(), 1n));
+          sessionReturnCredit(owner, peer, peerId, cap);
           return makeOffer(right);
         }
       }
       if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "SessionData")) {
         const from = __xar_msg.from;
         if (al_equal(from, peer)) {
-          send(peer, SessionAck(self(), 1n));
+          sessionReturnCredit(owner, peer, peerId, cap);
           return makeSessionclosed(sym("protocol"));
         }
       }
@@ -438,6 +495,12 @@ export namespace acr_session {
         return sessionJoinPeer(peer);
       }
     }
+    if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "SessionPending")) {
+      const from = __xar_msg.from;
+      if (al_equal(from, peer)) {
+        return sessionJoinPeer(peer);
+      }
+    }
     if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "SessionData")) {
       const from = __xar_msg.from;
       if (al_equal(from, peer)) {
@@ -467,38 +530,89 @@ export namespace acr_session {
     }
   }
 
-  /** The private consumer inbox holds only credited data, EOF, and local batch count. */
-  export type BoundedFrame<A> = { tag: "BoundedItem"; value: A } | { tag: "BoundedEnd" } | { tag: "BoundedPending"; count: bigint };
+  /** The private consumer inbox holds only credited data, EOF, producer abort, and local batch count. */
+  export type BoundedFrame<A> = { tag: "BoundedItem"; value: A } | { tag: "BoundedEnd" } | { tag: "BoundedAbort"; reason: string } | { tag: "BoundedPending"; count: bigint };
   export function BoundedItem<A>(value: A): BoundedFrame<A> { return { tag: "BoundedItem", value }; }
   export function BoundedEnd<A>(): BoundedFrame<A> { return { tag: "BoundedEnd" }; }
+  export function BoundedAbort<A>(reason: string): BoundedFrame<A> { return { tag: "BoundedAbort", reason }; }
   export function BoundedPending<A>(count: bigint): BoundedFrame<A> { return { tag: "BoundedPending", count }; }
 
   /** Single-shot acknowledgement from the coordinator to the producer. */
   export type ChanReply = { tag: "ChanAck"; from: Pid<string>; result: boolean | SessionClosed };
   export function ChanAck(from: Pid<string>, result: boolean | SessionClosed): ChanReply { return { tag: "ChanAck", from, result }; }
 
-  /** Messages delivered to the per-channel credit and lifecycle coordinator. */
-  export type ChanCtrlMsg = { tag: "ChanBind"; worker: Pid<string> } | { tag: "ChanSendReq"; reply: Pid<ChanReply> } | { tag: "ChanCloseReq"; reply: Pid<ChanReply> } | { tag: "ChanJoinReq"; reply: Pid<ChanReply> } | { tag: "ChanCredit"; from: Pid<string>; count: bigint } | { tag: "ChanDrained"; from: Pid<string> };
-  export function ChanBind(worker: Pid<string>): ChanCtrlMsg { return { tag: "ChanBind", worker }; }
-  export function ChanSendReq(reply: Pid<ChanReply>): ChanCtrlMsg { return { tag: "ChanSendReq", reply }; }
-  export function ChanCloseReq(reply: Pid<ChanReply>): ChanCtrlMsg { return { tag: "ChanCloseReq", reply }; }
-  export function ChanJoinReq(reply: Pid<ChanReply>): ChanCtrlMsg { return { tag: "ChanJoinReq", reply }; }
-  export function ChanCredit(from: Pid<string>, count: bigint): ChanCtrlMsg { return { tag: "ChanCredit", from, count }; }
-  export function ChanDrained(from: Pid<string>): ChanCtrlMsg { return { tag: "ChanDrained", from }; }
+  /** Pending producer payload parked at the coordinator while credits == 0 (supports nil payloads). */
+  export type PendingSend<A> = { tag: "NoPendingSend" } | { tag: "HasPendingSend"; value: A };
+  export function NoPendingSend<A>(): PendingSend<A> { return { tag: "NoPendingSend" }; }
+  export function HasPendingSend<A>(value: A): PendingSend<A> { return { tag: "HasPendingSend", value }; }
 
-  /** An actor-local SPSC writer backed by a monitored credit coordinator. */
+  /** Messages delivered to the per-channel credit and atomic handoff coordinator. */
+  export type ChanCtrlMsg<A> = { tag: "ChanBind"; worker: Pid<BoundedFrame<A>> } | { tag: "ChanSendReq"; reply: Pid<ChanReply>; value: A } | { tag: "ChanCloseReq"; reply: Pid<ChanReply> } | { tag: "ChanCredit"; from: Pid<string>; count: bigint } | { tag: "ChanDrained"; from: Pid<string> };
+  export function ChanBind<A>(worker: Pid<BoundedFrame<A>>): ChanCtrlMsg<A> { return { tag: "ChanBind", worker }; }
+  export function ChanSendReq<A>(reply: Pid<ChanReply>, value: A): ChanCtrlMsg<A> { return { tag: "ChanSendReq", reply, value }; }
+  export function ChanCloseReq<A>(reply: Pid<ChanReply>): ChanCtrlMsg<A> { return { tag: "ChanCloseReq", reply }; }
+  export function ChanCredit<A>(from: Pid<string>, count: bigint): ChanCtrlMsg<A> { return { tag: "ChanCredit", from, count }; }
+  export function ChanDrained<A>(from: Pid<string>): ChanCtrlMsg<A> { return { tag: "ChanDrained", from }; }
+
+  /** An actor-local SPSC writer backed by a monitored credit and handoff coordinator. */
   export interface BoundedChan<A> {
     readonly owner: Pid<ChanReply>;
-    readonly peer: Pid<BoundedFrame<A>>;
-    readonly ctrl: Pid<ChanCtrlMsg>;
+    readonly ctrl: Pid<ChanCtrlMsg<A>>;
     readonly capacity: bigint;
   }
 
   /** The read capability belongs to the private consumer worker. */
   export interface BoundedReceiver<A> {
     readonly reader: Pid<BoundedFrame<A>>;
-    readonly ctrl: Pid<ChanCtrlMsg>;
+    readonly ctrl: Pid<ChanCtrlMsg<A>>;
     readonly batch: bigint;
+  }
+
+  /** Return t iff the coordinator holds an unacknowledged producer send waiting for credit. */
+  // local
+  function pendingSendP<A>(ps: PendingSend<A>): boolean {
+    const __xar_m = ps;
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "HasPendingSend")) {
+      return true;
+    }
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "NoPendingSend")) {
+      return null;
+    }
+    return null;
+  }
+
+  /**
+   * After the producer exits without completing EOF, wait until a free slot is guaranteed (via credit
+   * return if sent is nil), deliver BoundedAbort once, and exit once the consumer exits.
+   */
+  // local
+  /** @caps !actors */
+  function chanCtrlOwnerDead<A>(worker: Pid<BoundedFrame<A>>, reason: string, sent: boolean): boolean {
+    const __xar_msg = recv(); // recv-match
+    if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "ChanCredit")) {
+      const from = __xar_msg.from;
+      if (al_equal(from, worker)) {
+        if (al_truthy(sent)) {
+          return chanCtrlOwnerDead(worker, reason, true);
+        } else {
+          send(worker, BoundedAbort(reason));
+          return chanCtrlOwnerDead(worker, reason, true);
+        }
+      }
+    }
+    if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "ChanDrained")) {
+      const from = __xar_msg.from;
+      if (al_equal(from, worker)) {
+        return chanCtrlOwnerDead(worker, reason, true);
+      }
+    }
+    if ((isPair(__xar_msg) && (head(__xar_msg) === sym("down")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (tail(tail(tail(__xar_msg))) === null))))) {
+      const from = head(tail(__xar_msg));
+      if (al_equal(from, worker)) {
+        return true;
+      }
+    }
+    return null;
   }
 
   /**
@@ -534,114 +648,136 @@ export namespace acr_session {
     return null;
   }
 
-  /** Wait for both consumer EOF acknowledgement and exit before answering close. */
-  // local
-  /** @caps !actors */
-  function chanCtrlJoining(owner: Pid<ChanReply>, worker: Pid<string>, drained: boolean, downReason: string | null, joinWaiting: boolean): boolean {
-    if ((al_truthy(joinWaiting) && (!(downReason === null)))) {
-      if ((al_truthy(drained) && al_eq(downReason, sym("normal")))) {
-        send(owner, ChanAck(self(), true));
-      } else {
-        send(owner, ChanAck(self(), makeSessionclosed(downReason)));
-      }
-      return true;
-    } else {
-      const __xar_msg = recv(); // recv-match
-      if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "ChanJoinReq")) {
-        return chanCtrlJoining(owner, worker, drained, downReason, true);
-      }
-      if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "ChanCredit")) {
-        const from = __xar_msg.from;
-        if (al_equal(from, worker)) {
-          return chanCtrlJoining(owner, worker, drained, downReason, joinWaiting);
-        }
-      }
-      if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "ChanDrained")) {
-        const from = __xar_msg.from;
-        if (al_equal(from, worker)) {
-          return chanCtrlJoining(owner, worker, true, downReason, joinWaiting);
-        }
-      }
-      if ((isPair(__xar_msg) && (head(__xar_msg) === sym("down")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (tail(tail(tail(__xar_msg))) === null))))) {
-        const from = head(tail(__xar_msg));
-        const reason = head(tail(tail(__xar_msg)));
-        if (al_equal(from, worker)) {
-          return chanCtrlJoining(owner, worker, drained, reason, joinWaiting);
-        }
-      }
-      if ((isPair(__xar_msg) && (head(__xar_msg) === sym("down")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (tail(tail(tail(__xar_msg))) === null))))) {
-        const from = head(tail(__xar_msg));
-        if (al_equal(from, owner)) {
-          return true;
-        }
-      }
-      return null;
-    }
-  }
-
   /**
-   * Coordinate bounded channel credits and consumer failure notifications so the
-   * producer mailbox never fills with credit messages and never loses DOWN.
+   * Wait for consumer exit after BoundedEnd has already been delivered atomically by the coordinator.
+   * If the producer dies first, the consumer already has BoundedEnd in its mailbox and exits cleanly.
    */
   // local
   /** @caps !actors */
-  function chanCtrlLoop(owner: Pid<ChanReply>, worker: Pid<string>, credits: bigint, waitingSend: boolean, waitingClose: boolean): boolean {
-    if ((al_truthy(waitingSend) && (credits > 0n))) {
-      send(owner, ChanAck(self(), true));
-      return chanCtrlLoop(owner, worker, al_wrap((credits - 1n)), null, null);
-    } else if ((al_truthy(waitingClose) && (credits > 0n))) {
-      send(owner, ChanAck(self(), true));
-      return chanCtrlJoining(owner, worker, null, null, null);
-    } else {
-      const __xar_msg = recv(); // recv-match
-      if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "ChanSendReq")) {
-        const reply = __xar_msg.reply;
-        if ((credits > 0n)) {
-          send(reply, ChanAck(self(), true));
-          return chanCtrlLoop(owner, worker, al_wrap((credits - 1n)), null, null);
-        } else {
-          return chanCtrlLoop(owner, worker, credits, true, null);
-        }
+  function chanCtrlJoining<A>(owner: Pid<ChanReply>, worker: Pid<BoundedFrame<A>>, drained: boolean): boolean {
+    const __xar_msg = recv(); // recv-match
+    if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "ChanCredit")) {
+      const from = __xar_msg.from;
+      if (al_equal(from, worker)) {
+        return chanCtrlJoining(owner, worker, drained);
       }
-      if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "ChanCloseReq")) {
-        const reply = __xar_msg.reply;
-        if ((credits > 0n)) {
-          send(reply, ChanAck(self(), true));
-          return chanCtrlJoining(owner, worker, null, null, null);
-        } else {
-          return chanCtrlLoop(owner, worker, credits, null, true);
-        }
-      }
-      if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "ChanCredit")) {
-        const from = __xar_msg.from;
-        const count = __xar_msg.count;
-        if (al_equal(from, worker)) {
-          return chanCtrlLoop(owner, worker, al_wrap((credits + count)), waitingSend, waitingClose);
-        }
-      }
-      if ((isPair(__xar_msg) && (head(__xar_msg) === sym("down")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (tail(tail(tail(__xar_msg))) === null))))) {
-        const from = head(tail(__xar_msg));
-        const reason = head(tail(tail(__xar_msg)));
-        if (al_equal(from, worker)) {
-          if (al_truthy(waitingClose)) {
-            send(owner, ChanAck(self(), makeSessionclosed(reason)));
-            return true;
-          } else if (al_truthy(waitingSend)) {
-            send(owner, ChanAck(self(), makeSessionclosed(reason)));
-            return chanCtrlDead(owner, reason);
-          } else {
-            return chanCtrlDead(owner, reason);
-          }
-        }
-      }
-      if ((isPair(__xar_msg) && (head(__xar_msg) === sym("down")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (tail(tail(tail(__xar_msg))) === null))))) {
-        const from = head(tail(__xar_msg));
-        if (al_equal(from, owner)) {
-          return true;
-        }
-      }
-      return null;
     }
+    if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "ChanDrained")) {
+      const from = __xar_msg.from;
+      if (al_equal(from, worker)) {
+        return chanCtrlJoining(owner, worker, true);
+      }
+    }
+    if ((isPair(__xar_msg) && (head(__xar_msg) === sym("down")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (tail(tail(tail(__xar_msg))) === null))))) {
+      const from = head(tail(__xar_msg));
+      const reason = head(tail(tail(__xar_msg)));
+      if (al_equal(from, worker)) {
+        if ((al_truthy(drained) && al_eq(reason, sym("normal")))) {
+          send(owner, ChanAck(self(), true));
+        } else {
+          send(owner, ChanAck(self(), makeSessionclosed(reason)));
+        }
+        return true;
+      }
+    }
+    if ((isPair(__xar_msg) && (head(__xar_msg) === sym("down")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (tail(tail(tail(__xar_msg))) === null))))) {
+      const from = head(tail(__xar_msg));
+      if (al_equal(from, owner)) {
+        return true;
+      }
+    }
+    return null;
+  }
+
+  /** Receive the next control or lifecycle event for the bounded channel coordinator. */
+  // local
+  /** @caps !actors */
+  function chanCtrlRecv<A>(owner: Pid<ChanReply>, worker: Pid<BoundedFrame<A>>, credits: bigint, pendingSend: PendingSend<A>, waitingClose: boolean): boolean {
+    const __xar_msg = recv(); // recv-match
+    if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "ChanSendReq")) {
+      const reply = __xar_msg.reply;
+      const value = __xar_msg.value;
+      if ((credits > 0n)) {
+        send(worker, BoundedItem(value));
+        send(reply, ChanAck(self(), true));
+        return chanCtrlLoop(owner, worker, al_wrap((credits - 1n)), NoPendingSend(), null);
+      } else {
+        return chanCtrlLoop(owner, worker, credits, HasPendingSend(value), null);
+      }
+    }
+    if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "ChanCloseReq")) {
+      const _reply = __xar_msg.reply;
+      if ((credits > 0n)) {
+        send(worker, BoundedEnd());
+        return chanCtrlJoining(owner, worker, null);
+      } else {
+        return chanCtrlLoop(owner, worker, credits, NoPendingSend(), true);
+      }
+    }
+    if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "ChanCredit")) {
+      const from = __xar_msg.from;
+      const count = __xar_msg.count;
+      if (al_equal(from, worker)) {
+        return chanCtrlLoop(owner, worker, al_wrap((credits + count)), pendingSend, waitingClose);
+      }
+    }
+    if ((isPair(__xar_msg) && (head(__xar_msg) === sym("down")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (tail(tail(tail(__xar_msg))) === null))))) {
+      const from = head(tail(__xar_msg));
+      const reason = head(tail(tail(__xar_msg)));
+      if (al_equal(from, worker)) {
+        if (al_truthy(waitingClose)) {
+          send(owner, ChanAck(self(), makeSessionclosed(reason)));
+          return true;
+        } else if (al_truthy(pendingSendP(pendingSend))) {
+          send(owner, ChanAck(self(), makeSessionclosed(reason)));
+          return chanCtrlDead(owner, reason);
+        } else {
+          return chanCtrlDead(owner, reason);
+        }
+      }
+    }
+    if ((isPair(__xar_msg) && (head(__xar_msg) === sym("down")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (tail(tail(tail(__xar_msg))) === null))))) {
+      const from = head(tail(__xar_msg));
+      const reason = head(tail(tail(__xar_msg)));
+      if (al_equal(from, owner)) {
+        if ((credits > 0n)) {
+          send(worker, BoundedAbort(reason));
+          return chanCtrlOwnerDead(worker, reason, true);
+        } else {
+          return chanCtrlOwnerDead(worker, reason, null);
+        }
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Coordinate bounded channel credits and atomic frame/EOF handoff so credits never leak when a
+   * producer raises or dies, consumer mailboxes never exceed capacity, and neither side is orphaned.
+   */
+  // local
+  /** @caps !actors */
+  function chanCtrlLoop<A>(owner: Pid<ChanReply>, worker: Pid<BoundedFrame<A>>, credits: bigint, pendingSend: PendingSend<A>, waitingClose: boolean): boolean {
+    const __xar_m = pendingSend;
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "HasPendingSend")) {
+      const value = __xar_m.value;
+      if ((credits > 0n)) {
+        send(worker, BoundedItem(value));
+        send(owner, ChanAck(self(), true));
+        return chanCtrlLoop(owner, worker, al_wrap((credits - 1n)), NoPendingSend(), null);
+      } else {
+        return chanCtrlRecv(owner, worker, credits, pendingSend, null);
+      }
+    }
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "NoPendingSend")) {
+      if ((al_truthy(waitingClose) && (credits > 0n))) {
+        send(worker, BoundedEnd());
+        return chanCtrlJoining(owner, worker, null);
+      } else {
+        return chanCtrlRecv(owner, worker, credits, pendingSend, waitingClose);
+      }
+    }
+    return null;
   }
 
   /**
@@ -656,14 +792,14 @@ export namespace acr_session {
     } else {
       const owner: Pid<ChanReply> = self();
       const batch = al_wrap(al_div(al_wrap((capacity + 1n)), 2n));
-      const ctrl: Pid<ChanCtrlMsg> = spawn(
+      const ctrl: Pid<ChanCtrlMsg<A>> = spawn(
         (() => {
           monitor(owner);
           const __xar_msg = recv(); // recv-match
           if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "ChanBind")) {
             const worker = __xar_msg.worker;
             monitor(worker);
-            return chanCtrlLoop(owner, worker, capacity, null, null);
+            return chanCtrlLoop(owner, worker, capacity, NoPendingSend(), null);
           }
           if ((isPair(__xar_msg) && (head(__xar_msg) === sym("down")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (tail(tail(tail(__xar_msg))) === null))))) {
             const from = head(tail(__xar_msg));
@@ -684,14 +820,14 @@ export namespace acr_session {
       );
       const peer: Pid<BoundedFrame<A>> = worker;
       monitor(ctrl);
-      send(ctrl, ChanBind(worker));
-      return makeBoundedchan(owner, peer, ctrl, capacity);
+      send(ctrl, ChanBind(peer));
+      return makeBoundedchan(owner, ctrl, capacity);
     }
   }
 
   /**
-   * Enqueue an item, blocking only when no credit is available. Repeated sends
-   * after SessionClosed return SessionClosed immediately without blocking.
+   * Atomically enqueue an item through the coordinator, blocking only when no credit is available.
+   * Repeated sends after SessionClosed return SessionClosed immediately without blocking.
    */
   /** @caps !actors */
   export function boundedChanSend<A>(ch: BoundedChan<A>, value: A): boolean | SessionClosed {
@@ -700,31 +836,23 @@ export namespace acr_session {
     if ((!(al_equal(self(), owner)))) {
       return makeSessionclosed(sym("not-owner"));
     } else {
-      send(ctrl, ChanSendReq(owner));
-      const res = (() => {
-        const __xar_msg = recv(); // recv-match
-        if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "ChanAck")) {
-          const from = __xar_msg.from;
-          const result = __xar_msg.result;
-          if (al_equal(from, ctrl)) {
-            return result;
-          }
+      send(ctrl, ChanSendReq(owner, value));
+      const __xar_msg = recv(); // recv-match
+      if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "ChanAck")) {
+        const from = __xar_msg.from;
+        const result = __xar_msg.result;
+        if (al_equal(from, ctrl)) {
+          return result;
         }
-        if ((isPair(__xar_msg) && (head(__xar_msg) === sym("down")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (tail(tail(tail(__xar_msg))) === null))))) {
-          const from = head(tail(__xar_msg));
-          const reason = head(tail(tail(__xar_msg)));
-          if (al_equal(from, ctrl)) {
-            return makeSessionclosed(reason);
-          }
-        }
-        return null;
-      })();
-      if (al_truthy(sessionclosedP(res))) {
-        return res;
-      } else {
-        send(boundedchanPeer(ch), BoundedItem(value));
-        return true;
       }
+      if ((isPair(__xar_msg) && (head(__xar_msg) === sym("down")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (tail(tail(tail(__xar_msg))) === null))))) {
+        const from = head(tail(__xar_msg));
+        const reason = head(tail(tail(__xar_msg)));
+        if (al_equal(from, ctrl)) {
+          return makeSessionclosed(reason);
+        }
+      }
+      return null;
     }
   }
 
@@ -747,7 +875,7 @@ export namespace acr_session {
 
   /**
    * Consume the next item in FIFO order, batching credit returns so at most
-   * two credit messages can be in flight at once. EOF is final.
+   * two credit messages can be in flight at once. EOF and producer abort are final.
    */
   /** @caps !actors */
   export function boundedChanRecv<A>(receiver: BoundedReceiver<A>): SessionResult<A> {
@@ -777,13 +905,18 @@ export namespace acr_session {
         send(ctrl, ChanDrained(self()));
         return makeSessionclosed(sym("closed"));
       }
+      if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "BoundedAbort")) {
+        const reason = __xar_msg.reason;
+        boundedPopPending();
+        return makeSessionclosed(reason);
+      }
       return null;
     }
   }
 
   /**
-   * Send credited EOF and join the consumer. Closing after SessionClosed
-   * returns SessionClosed immediately without blocking and cleans up the coordinator.
+   * Atomically send credited EOF through the coordinator and join the consumer. Closing after
+   * SessionClosed returns SessionClosed immediately without blocking and cleans up the coordinator.
    */
   /** @caps !actors */
   export function boundedChanClose<A>(ch: BoundedChan<A>): boolean | SessionClosed {
@@ -798,30 +931,8 @@ export namespace acr_session {
         const from = __xar_msg.from;
         const res = __xar_msg.result;
         if (al_equal(from, ctrl)) {
-          if (al_truthy(sessionclosedP(res))) {
-            awaitDown(ctrl);
-            return res;
-          } else {
-            send(boundedchanPeer(ch), BoundedEnd());
-            send(ctrl, ChanJoinReq(owner));
-            const __xar_msg_2 = recv(); // recv-match
-            if ((__xar_msg_2 !== null && typeof __xar_msg_2 === "object" && __xar_msg_2.tag === "ChanAck")) {
-              const jfrom = __xar_msg_2.from;
-              const done = __xar_msg_2.result;
-              if (al_equal(jfrom, ctrl)) {
-                awaitDown(ctrl);
-                return done;
-              }
-            }
-            if ((isPair(__xar_msg_2) && (head(__xar_msg_2) === sym("down")) && (isPair(tail(__xar_msg_2)) && true && (isPair(tail(tail(__xar_msg_2))) && true && (tail(tail(tail(__xar_msg_2))) === null))))) {
-              const jfrom = head(tail(__xar_msg_2));
-              const reason = head(tail(tail(__xar_msg_2)));
-              if (al_equal(jfrom, ctrl)) {
-                return makeSessionclosed(reason);
-              }
-            }
-            return null;
-          }
+          awaitDown(ctrl);
+          return res;
         }
       }
       if ((isPair(__xar_msg) && (head(__xar_msg) === sym("down")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (tail(tail(tail(__xar_msg))) === null))))) {

@@ -3,8 +3,8 @@
 ;; uniqueness, name/arity, shape, capability-annotation, macro-expansion and lowering-time (`values` arity, odd `map`
 ;; literal) errors in functions the entry never reaches fail the compile with the same first diagnostic line as the
 ;; whole-program compile (no --call). So do codegen/link/init failures the shaken compile would skip: unreachable FFI
-;; calls (the JIT links no FFI runtime; 7-GPR / 9-FPR calls overflow the register ABI) and malformed quoted
-;; `__xa_vec_lit` / `__xa_map_lit` literals. The demand compile is selected out of band by the runtime, so a source form
+;; calls (the JIT links no FFI runtime, including FFI v2 7-GPR / 9-FPR stack-arg calls; 17-param `extern-c` and
+;; `ffi-callback` fail in the front end) and malformed quoted `__xa_vec_lit` / `__xa_map_lit` literals. The demand compile is selected out of band by the runtime, so a source form
 ;; or nested `xa-jit-call` shaped like the retired `(81678806633550 . "entry")` marker is rejected as ordinary
 ;; malformed code. Clean files with unreachable helpers or well-formed literals still run.
 
@@ -59,7 +59,8 @@
         (okq (r15c-run "okq" (r15c-src "(def- dead () (quote #(1 2 3)))\n(def- dead2 () '(__xa_map_lit (a . 1) (b . 2)))") t))
         (ext "(extern-c c-abs \"labs\" ((x i64)) -> i64)\n")
         (ext7 "(extern-c c7 \"labs\" ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64)) -> i64)\n")
-        (ext9 "(extern-c f9 \"labs\" ((a f64) (b f64) (c f64) (d f64) (e f64) (f f64) (g f64) (h f64) (i f64)) -> f64)\n"))
+        (ext9 "(extern-c f9 \"labs\" ((a f64) (b f64) (c f64) (d f64) (e f64) (f f64) (g f64) (h f64) (i f64)) -> f64)\n")
+        (ext17 "(extern-c c17 \"labs\" ((a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64) (a8 i64) (a9 i64) (a10 i64) (a11 i64) (a12 i64) (a13 i64) (a14 i64) (a15 i64) (a16 i64) (a17 i64)) -> i64)\n"))
     (list
       (r15c-same-err "ty" "(def dead ((s str)) -> i64 (+ s 1))" "Type error in dead")
       (r15c-same-err "cap" "(def- dead () -> i64 (progn (print \"x\") 1))\n(def dead-pub () (dead))" "Capability error in dead")
@@ -74,8 +75,10 @@
       (r15c-same-err "v9t" "(type R15cV9 (values i64 i64 i64 i64 i64 i64 i64 i64 i64))\n(def unused () !dyn (lambda ((f any)) -> R15cV9 (funcall f)))" "values: more than 8 return values")
       (r15c-same-err "map" "(def- dead (x) (map 1 2 3))" "map literal requires even number of args")
       (r15c-same-err "ffi" (cat ext "(def- dead () !ffi (c-abs -5))") "Unknown x86-64 JIT symbol: rt_ffi_val_to_i64")
-      (r15c-same-err "ffi7" (cat ext7 "(def- dead () !ffi (c7 1 2 3 4 5 6 7))") "exceeds v1 register-only C-ABI limit")
-      (r15c-same-err "ffi9" (cat ext9 "(def- dead () !ffi (f9 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0))") "exceeds v1 register-only C-ABI limit")
+      (r15c-same-err "ffi7" (cat ext7 "(def- dead () !ffi (c7 1 2 3 4 5 6 7))") "Unknown x86-64 JIT symbol: rt_ffi_val_to_i64")
+      (r15c-same-err "ffi9" (cat ext9 "(def- dead () !ffi (f9 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0))") "Unknown x86-64 JIT symbol: rt_ffi_val_to_f64")
+      (r15c-same-err "ffi17" (cat ext17 "(def- dead () !ffi (c17 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17))") "too many parameters (17, max 16)")
+      (r15c-same-err "fficb" "(def cb ((x i64)) -> i64 (+ x 1))\n(def- dead () !ffi (ffi-callback cb ((x i64)) -> i64))" "ffi-callback requires --out-obj")
       (r15c-same-err "qvec" "(def- dead () '(__xa_vec_lit 1 . 2))" "Malformed vector literal: improper argument list")
       (r15c-same-err "qcdr" "(def- dead () '(a __xa_vec_lit 1 . 2))" "Malformed vector literal: improper argument list")
       (r15c-same-err "qmap" "(def- dead () '(__xa_map_lit 1 . 2))" "Expected pair")

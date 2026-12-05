@@ -107,19 +107,22 @@
     ((not (f64< (abs-f64 (car advs)) 1.0e-10)) (any-nonfinite-p (cdr advs)))
     (t (all-zero-advs-p (cdr advs)))))
 
-;; Formats f64 to 3 decimal places.
+;; Formats f64 to 3 decimal places. Non-finite values print as "nan"/"inf"/"-inf", and magnitudes of 1e15 or more
+;; (where the integer part would leave the exact f64 range and f64->int raises past 2^61) print through str.
 (def- format-f64-3 ((x f64)) -> str
-  (let* ((sign (if (f64< x 0.0) "-" ""))
-         (ax (abs-f64 x))
-         (int-part (f64->int (num/f64-trunc ax)))
-         (frac (f64- ax (f64 int-part)))
-         (frac-k (f64->int (num/f64-trunc (f64+ (f64* frac 1000.0) 0.5))))
-         (carry (if (fx>= frac-k 1000) 1 0))
-         (ip2 (fx+ int-part carry))
-         (fk2 (if (fx>= frac-k 1000) (fx- frac-k 1000) frac-k))
-         (fs (str fk2))
-         (pad (cond ((fx< fk2 10) "00") ((fx< fk2 100) "0") (t ""))))
-    (cat sign (str ip2) "." pad fs)))
+  (if (or (not (num/f64-finite-p x)) (not (f64< (abs-f64 x) 1.0e15)))
+    (str x)
+    (let* ((sign (if (f64< x 0.0) "-" ""))
+           (ax (abs-f64 x))
+           (int-part (f64->int (num/f64-trunc ax)))
+           (frac (f64- ax (f64 int-part)))
+           (frac-k (f64->int (num/f64-trunc (f64+ (f64* frac 1000.0) 0.5))))
+           (carry (if (fx>= frac-k 1000) 1 0))
+           (ip2 (fx+ int-part carry))
+           (fk2 (if (fx>= frac-k 1000) (fx- frac-k 1000) frac-k))
+           (fs (str fk2))
+           (pad (cond ((fx< fk2 10) "00") ((fx< fk2 100) "0") (t ""))))
+      (cat (if (and (fx= ip2 0) (fx= fk2 0)) "" sign) (str ip2) "." pad fs))))
 
 ;; ---------------------------------------------------------------------------
 ;; Model configuration: Compact Llama (d=16, heads=2, kv=2, hd=8, ff=32, L=1, V=16)

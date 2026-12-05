@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 89 fns, 7 structs | 14 effectful]
+// [Alien pure view (go) | 92 fns, 7 structs | 14 effectful]
 // effects: spawn=1
 package acr_pg
 
@@ -14,6 +14,47 @@ type AlPair struct {
 
 func alSym(s string) AlSym { return AlSym(s) }
 func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, "", [] are true)
+func alEq(a, b any) (eq bool) {
+	switch a.(type) {
+	case []any, map[any]any:
+		return false
+	}
+	defer func() {
+		if recover() != nil {
+			eq = false
+		}
+	}()
+	return a == b
+}
+func alEqual(a, b any) bool { // structural equality
+	switch x := a.(type) {
+	case []any:
+		y, ok := b.([]any)
+		if !ok || len(x) != len(y) {
+			return false
+		}
+		for i := range x {
+			if !alEqual(x[i], y[i]) {
+				return false
+			}
+		}
+		return true
+	case map[any]any:
+		y, ok := b.(map[any]any)
+		if !ok || len(x) != len(y) {
+			return false
+		}
+		for k, v := range x {
+			yv, exists := y[k]
+			if !exists || !alEqual(v, yv) {
+				return false
+			}
+		}
+		return true
+	default:
+		return alEq(a, b)
+	}
+}
 func alDiv(a, b int64) int64 { q := a / b; if a%b != 0 && (a < 0) != (b < 0) { return q - 1 }; return q } // floored
 func alMod(a, b int64) int64 { m := a % b; if m != 0 && (m < 0) != (b < 0) { return m + b }; return m } // floored
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
@@ -89,7 +130,7 @@ func alRecvTimeout(ms int64) any { _ = ms; return nil }
 
 // module acr_pg
 
-// export: pg-protocol-v3, pg-max-msg-len, pg-max-cols, pg-max-rows, pg-max-result-bytes, pg-max-startup-msgs, pg-max-query-msgs, pg-max-startup-len, pg-max-timeout-ms, pgcoldesc, make-pgcoldesc, pgcoldesc-p, pgcoldesc-name, pgcoldesc-table-oid, pgcoldesc-attr-num, pgcoldesc-type-oid, pgcoldesc-type-size, pgcoldesc-type-mod, pgcoldesc-fmt-code, pgmsg, pgauthok, pgauthcleartext, pgauthmd5, pgauthunsupported, pgparamstatus, pgbackendkey, pgreadyforquery, pgrowdesc, pgdatarow, pgcmdcomplete, pgemptyquery, pgerrorresp, pgnoticeresp, pgunknown, pgqueryresult, make-pgqueryresult, pgqueryresult-p, pgqueryresult-cols, pgqueryresult-rows, pgqueryresult-command-tag, pgconn, make-pgconn, pgconn-p, pgconn-actor, pgconn-backend-pid, pgconn-backend-secret, pgconn-params, pgconn-timeout-ms, pgconnmsg, pgreqquery, pgreqclose, pgconnreply, pgqueryreply, pgclosereply, pg-md5-hex, pg-md5-password, pg-error-message, pg-encode-startup, pg-encode-password, pg-encode-query, pg-encode-terminate, pg-encode-copy-fail, pg-encode-auth-ok, pg-encode-auth-cleartext, pg-encode-auth-md5, pg-encode-param-status, pg-encode-backend-key, pg-encode-ready, pg-encode-row-desc, pg-encode-data-row, pg-encode-cmd-complete, pg-encode-error, pg-decode-msg-at, pg-decode-msg, pg-connect, pg-query, pg-close
+// export: pg-protocol-v3, pg-max-msg-len, pg-max-cols, pg-max-rows, pg-max-result-bytes, pg-max-startup-msgs, pg-max-query-msgs, pg-max-startup-len, pg-max-err-fields, pg-max-timeout-ms, pgcoldesc, make-pgcoldesc, pgcoldesc-p, pgcoldesc-name, pgcoldesc-table-oid, pgcoldesc-attr-num, pgcoldesc-type-oid, pgcoldesc-type-size, pgcoldesc-type-mod, pgcoldesc-fmt-code, pgmsg, pgauthok, pgauthcleartext, pgauthmd5, pgauthunsupported, pgparamstatus, pgbackendkey, pgreadyforquery, pgrowdesc, pgdatarow, pgcmdcomplete, pgemptyquery, pgerrorresp, pgnoticeresp, pgunknown, pgqueryresult, make-pgqueryresult, pgqueryresult-p, pgqueryresult-cols, pgqueryresult-rows, pgqueryresult-command-tag, pgconn, make-pgconn, pgconn-p, pgconn-actor, pgconn-backend-pid, pgconn-backend-secret, pgconn-params, pgconn-timeout-ms, pgconnmsg, pgreqquery, pgreqclose, pgconnreply, pgqueryreply, pgclosereply, pg-md5-hex, pg-md5-password, pg-error-message, pg-encode-startup, pg-encode-password, pg-encode-query, pg-encode-terminate, pg-encode-copy-fail, pg-encode-auth-ok, pg-encode-auth-cleartext, pg-encode-auth-md5, pg-encode-param-status, pg-encode-backend-key, pg-encode-ready, pg-encode-row-desc, pg-encode-data-row, pg-encode-cmd-complete, pg-encode-error, pg-decode-msg-at, pg-decode-msg, pg-connect, pg-query, pg-close
 
 // import acr_net as net
 
@@ -133,6 +174,11 @@ func pgMaxQueryMsgs() int64 {
 // Maximum StartupMessage length (the PostgreSQL server's own MAX_STARTUP_PACKET_LENGTH).
 func pgMaxStartupLen() int64 {
 	return 10000
+}
+
+// Maximum field pairs accepted in a single ErrorResponse or NoticeResponse message.
+func pgMaxErrFields() int64 {
+	return 256
 }
 
 // Largest accepted per-request timeout-ms for PostgreSQL connections (1 hour); timeouts must be >= 1.
@@ -685,18 +731,42 @@ func u32P(v int64) bool {
 	return ((v >= 0) && (v <= 4294967295))
 }
 
-// Validate (key . val) startup parameters: non-empty NUL-free keys (an empty key would end the
-// parameter list early) and NUL-free values.
+// Validate extra startup parameters: reject empty keys, NUL bytes, and keys overriding user/database.
 // local
-func startupParamsOkP(ps []struct{ Head string; Tail string }) bool {
+func extraStartupParamsOkP(ps []struct{ Head string; Tail string }, hasDb bool) bool {
 	if (ps == nil) {
 		return true
-	} else if ((alLen(alHead(alHead(ps))) == 0) ||
-		alTruthy(hasNul(alHead(alHead(ps)))) ||
-		alTruthy(hasNul(alTail(alHead(ps))))) {
-		return nil
 	} else {
-		return startupParamsOkP(alTail(ps))
+		k := alHead(alHead(ps))
+		v := alTail(alHead(ps))
+		if ((alLen(k) == 0) || alTruthy(hasNul(k)) || alTruthy(hasNul(v))) {
+			return nil
+		} else if alEqual(k, "user") {
+			return nil
+		} else if (alTruthy(hasDb) && alEqual(k, "database")) {
+			return nil
+		} else {
+			return extraStartupParamsOkP(alTail(ps), hasDb)
+		}
+	}
+}
+
+// Compute exact wire size of startup parameters, stopping early once acc exceeds limit.
+// local
+func startupParamsSize(ps []struct{ Head string; Tail string }, acc int64, limit int64) int64 {
+	if (acc > limit) {
+		return acc
+	} else if (ps == nil) {
+		return acc
+	} else {
+		kv := alHead(ps)
+		klen := alLen(alHead(kv))
+		vlen := alLen(alTail(kv))
+		if ((klen > limit) || (vlen > limit)) {
+			return alWrap((limit + 1))
+		} else {
+			return startupParamsSize(alTail(ps), alWrap((alWrap((alWrap((acc + klen)) + vlen)) + 2)), limit)
+		}
 	}
 }
 
@@ -715,19 +785,22 @@ func encodeStartupParams(ps []struct{ Head string; Tail string }, acc []string) 
 }
 
 // Encode a PostgreSQL v3.0 StartupMessage frame (int32 len + int32 version + params + NUL), failing
-// closed on an empty user, any NUL byte, an empty parameter key, or a frame above PG-MAX-STARTUP-LEN.
+// closed on an empty user, NUL bytes, empty/override parameter keys, or frames above PG-MAX-STARTUP-LEN.
 func pgEncodeStartup(user string, database string, params []struct{ Head string; Tail string }) Result[string, string] {
-	base := alCons(alCons("user", user), func() any { if (alLen(database) > 0) { return alCons(alCons("database", database), params) }; return params }())
+	hasDb := (alLen(database) > 0)
 	if (alLen(user) == 0) {
 		return err("protocol: empty Postgres user")
-	} else if (!alTruthy(startupParamsOkP(base))) {
-		return err("protocol: NUL byte or empty key in Postgres startup parameters")
+	} else if (alTruthy(hasNul(user)) || alTruthy(hasNul(database))) {
+		return err("protocol: NUL byte in Postgres user or database")
+	} else if (!(alTruthy(extraStartupParamsOkP(params, hasDb)))) {
+		return err("protocol: invalid, NUL, or reserved key in Postgres startup parameters")
 	} else {
-		pbytes := alCat(encodeStartupParams(base, nil), bytesByte(0))
-		total := alWrap((8 + alLen(pbytes)))
+		base := alCons(alCons("user", user), func() any { if alTruthy(hasDb) { return alCons(alCons("database", database), params) }; return params }())
+		total := startupParamsSize(base, 9, 10000)
 		if (total > 10000) {
 			return err("limit: Postgres StartupMessage exceeds 10000 bytes")
 		} else {
+			pbytes := alCat(encodeStartupParams(base, nil), bytesByte(0))
 			return ok(bytesConcat([]any{encodeI32Be(total), encodeI32Be(196608), pbytes}))
 		}
 	}
@@ -843,10 +916,11 @@ func colDescsMeasure(cols []PgColDesc, cnt int64, blen int64) struct{ Head int64
 			alTruthy(i16P(pgcoldescTypeSize(c))) &&
 			alTruthy(i32P(pgcoldescTypeMod(c))) &&
 			alTruthy(i16P(pgcoldescFmtCode(c)))) {
+			nlen := alLen(pgcoldescName(c))
 			return colDescsMeasure(
 				alTail(cols),
 				alWrap((cnt + 1)),
-				alWrap((blen + alWrap((alLen(pgcoldescName(c)) + 19)))),
+				func() any { if ((blen > 16777212) || (nlen > 16777212)) { return 16777213 }; return alWrap((blen + alWrap((nlen + 19)))) }(),
 			)
 		} else {
 			return alCons(-1, 0)
@@ -900,10 +974,11 @@ func dataRowMeasure(fields []*string, cnt int64, blen int64) struct{ Head int64;
 		return alCons(cnt, blen)
 	} else {
 		f := alHead(fields)
+		flen := func() any { if (f == nil) { return 0 }; return alLen(f) }()
 		return dataRowMeasure(
 			alTail(fields),
 			alWrap((cnt + 1)),
-			alWrap((blen + alWrap((4 + func() any { if (f == nil) { return 0 }; return alLen(f) }())))),
+			func() any { if ((blen > 16777212) || (flen > 16777212)) { return 16777213 }; return alWrap((blen + alWrap((4 + flen)))) }(),
 		)
 	}
 }
@@ -956,6 +1031,23 @@ func errFieldsOkP(fields []struct{ Head int64; Tail string }) bool {
 	}
 }
 
+// Compute exact ErrorResponse body byte length, stopping early once acc exceeds limit.
+// local
+func errFieldsBodySize(fields []struct{ Head int64; Tail string }, acc int64, limit int64) int64 {
+	if (acc > limit) {
+		return acc
+	} else if (fields == nil) {
+		return acc
+	} else {
+		vlen := alLen(alTail(alHead(fields)))
+		if (vlen > limit) {
+			return alWrap((limit + 1))
+		} else {
+			return errFieldsBodySize(alTail(fields), alWrap((alWrap((acc + 2)) + vlen)), limit)
+		}
+	}
+}
+
 // Encode error/notice field pairs followed by a terminating NUL byte.
 // local
 func encodeErrFields(fields []struct{ Head int64; Tail string }, acc []string) string {
@@ -970,12 +1062,16 @@ func encodeErrFields(fields []struct{ Head int64; Tail string }, acc []string) s
 	}
 }
 
-// Encode a backend ErrorResponse ('E') message from (field-code . text) pairs.
+// Encode a backend ErrorResponse ('E') message from at most PG-MAX-ERR-FIELDS (code . text) pairs.
 func pgEncodeError(fields []struct{ Head int64; Tail string }) Result[string, string] {
-	if alTruthy(errFieldsOkP(fields)) {
-		return encodeTaggedMsg(69, encodeErrFields(fields, nil))
-	} else {
+	if (alLen(fields) > 256) {
+		return err("limit: ErrorResponse exceeds 256 fields")
+	} else if (!alTruthy(errFieldsOkP(fields))) {
 		return err("protocol: invalid ErrorResponse field code or NUL in text")
+	} else if (errFieldsBodySize(fields, 1, 16777212) > 16777212) {
+		return err("limit: Postgres message body exceeds 16 MiB")
+	} else {
+		return encodeTaggedMsg(69, encodeErrFields(fields, nil))
 	}
 }
 
@@ -1061,10 +1157,9 @@ func decodeDataRowFields(buf string, pos int64, end int64, rem int64, acc []*str
 	}
 }
 
-// Decode (code . text) pairs from an ErrorResponse or NoticeResponse body whose terminating NUL
-// must be its last byte.
+// Decode at most PG-MAX-ERR-FIELDS (code . text) pairs from an ErrorResponse or NoticeResponse body.
 // local
-func decodeErrFields(buf string, pos int64, end int64, acc []struct{ Head int64; Tail string }) Result[[]struct{ Head int64; Tail string }, string] {
+func decodeErrFields(buf string, pos int64, end int64, count int64, acc []struct{ Head int64; Tail string }) Result[[]struct{ Head int64; Tail string }, string] {
 	if (pos >= end) {
 		return err("protocol: ErrorResponse missing terminating NUL byte")
 	} else {
@@ -1075,13 +1170,21 @@ func decodeErrFields(buf string, pos int64, end int64, acc []struct{ Head int64;
 			} else {
 				return err("protocol: trailing bytes in ErrorResponse")
 			}
+		} else if (count >= 256) {
+			return err("limit: ErrorResponse exceeds 256 fields")
 		} else {
 			_ = readCstr(buf, alWrap((pos + 1)), end)
 			if false {
 				return err(e)
 			}
 			if false {
-				return decodeErrFields(buf, alTail(sp), end, alCons(alCons(code, alHead(sp)), acc))
+				return decodeErrFields(
+					buf,
+					alTail(sp),
+					end,
+					alWrap((count + 1)),
+					alCons(alCons(code, alHead(sp)), acc),
+				)
 			}
 			panic("non-exhaustive")
 		}
@@ -1213,7 +1316,7 @@ func decodePgBody(tag int64, buf string, bstart int64, bend int64) Result[PgMsg,
 			return err("protocol: EmptyQueryResponse must be empty")
 		}
 	} else if (tag == 69) {
-		_ = decodeErrFields(buf, bstart, bend, nil)
+		_ = decodeErrFields(buf, bstart, bend, 0, nil)
 		if false {
 			return err(e)
 		}
@@ -1222,7 +1325,7 @@ func decodePgBody(tag int64, buf string, bstart int64, bend int64) Result[PgMsg,
 		}
 		panic("non-exhaustive")
 	} else if (tag == 78) {
-		_ = decodeErrFields(buf, bstart, bend, nil)
+		_ = decodeErrFields(buf, bstart, bend, 0, nil)
 		if false {
 			return err(e)
 		}
@@ -1294,9 +1397,11 @@ func findErrField(fields []struct{ Head int64; Tail string }, code int64) *strin
 	}
 }
 
-// Format a PostgreSQL ErrorResponse field list into a human-readable diagnostic string.
+// Format a PostgreSQL ErrorResponse field list into a human-readable diagnostic string, falling back
+// to the non-localized 'V' severity field when localized 'S' is absent.
 func pgErrorMessage(fields []struct{ Head int64; Tail string }) string {
-	sev := findErrField(fields, 83)
+	sevS := findErrField(fields, 83)
+	sev := func() any { if (sevS == nil) { return findErrField(fields, 86) }; return sevS }()
 	sqlstate := findErrField(fields, 67)
 	msg := findErrField(fields, 77)
 	return alCat(func() any { if (sev == nil) { return "ERROR" }; return sev }(), func() any { if (sqlstate == nil) { return "" }; return alCat(" [", sqlstate, "]") }(), ": ", func() any { if (msg == nil) { return "unknown Postgres error" }; return msg }())
@@ -1534,6 +1639,9 @@ func pgStartupLoop(fd int64, cur struct{ Head string; Tail int64 }, user string,
 			_ = fs
 			return err(pgErrorMessage(fs))
 		}
+		if _, ok := __xar_m_2.(PgNoticeResp); ok {
+			return pgStartupLoop(fd, nbuf, user, password, deadline, bpid, bsec, params, next, authSt)
+		}
 		if _, ok := __xar_m_2.(PgReadyForQuery); ok {
 			if (authSt == 2) {
 				return ok(makePgstartupstate(bpid, bsec, reverse(params), curRest(nbuf)))
@@ -1541,7 +1649,16 @@ func pgStartupLoop(fd int64, cur struct{ Head string; Tail int64 }, user string,
 				return err("auth: ReadyForQuery before AuthenticationOk")
 			}
 		}
-		return pgStartupLoop(fd, nbuf, user, password, deadline, bpid, bsec, params, next, authSt)
+		if __xar_v, ok := __xar_m_2.(PgUnknown); ok {
+			utag := __xar_v.Tag
+			_ = utag
+			if (utag == 118) {
+				return pgStartupLoop(fd, nbuf, user, password, deadline, bpid, bsec, params, next, authSt)
+			} else {
+				return err("protocol: unexpected backend message during Postgres startup")
+			}
+		}
+		return err("protocol: unexpected backend message during Postgres startup")
 	}
 	panic("non-exhaustive")
 }
@@ -1562,13 +1679,12 @@ func rowBytes(fs []*string, acc int64) int64 {
 
 // Collect RowDescription, DataRow*, CommandComplete, and ErrorResponse until ReadyForQuery.
 // Rows of a multi-statement query are concatenated (cols and tag come from the last statement).
-// Results are bounded by PG-MAX-ROWS rows, PG-MAX-RESULT-BYTES payload bytes, and PG-MAX-QUERY-MSGS
-// other messages. One CopyIn/CopyBoth request is refused with CopyFail; CopyOut (COPY TO STDOUT),
-// stray CopyData/CopyDone, or a repeated CopyIn fail closed. If the server closes the socket after an
-// ErrorResponse (e.g. FATAL), that diagnostic is kept in the returned error.
+// Each DataRow must match the active RowDescription column count. Results are bounded by PG-MAX-ROWS,
+// PG-MAX-RESULT-BYTES, and PG-MAX-QUERY-MSGS. One CopyIn/CopyBoth request is refused with CopyFail;
+// CopyOut, stray CopyData/CopyDone, or repeated CopyIn fail closed.
 // local
 // !caps: !io
-func pgQueryLoop(fd int64, cur struct{ Head string; Tail int64 }, deadline int64, cols []PgColDesc, rows [][]*string, nrows int64, nbytes int64, tag string, errMsg *string, steps int64, copyFailed bool) Result[struct{ Head Result[PgQueryResult, string]; Tail struct{ Head string; Tail int64 } }, string] {
+func pgQueryLoop(fd int64, cur struct{ Head string; Tail int64 }, deadline int64, cols []PgColDesc, hasRd bool, ncols int64, rows [][]*string, nrows int64, nbytes int64, tag string, errMsg *string, steps int64, copyFailed bool) Result[struct{ Head Result[PgQueryResult, string]; Tail struct{ Head string; Tail int64 } }, string] {
 	__xar_m := func() any { if (steps >= 65536) { return err("limit: Postgres query exceeded 65536 non-DataRow messages") }; return readOnePgMsg(fd, cur, deadline) }()
 	if false {
 		if (errMsg == nil) {
@@ -1585,13 +1701,29 @@ func pgQueryLoop(fd int64, cur struct{ Head string; Tail int64 }, deadline int64
 		if __xar_v, ok := __xar_m_2.(PgRowDesc); ok {
 			cs := __xar_v.Cols
 			_ = cs
-			return pgQueryLoop(fd, nbuf, deadline, cs, rows, nrows, nbytes, tag, errMsg, next, copyFailed)
+			return pgQueryLoop(
+				fd,
+				nbuf,
+				deadline,
+				cs,
+				true,
+				alLen(cs),
+				rows,
+				nrows,
+				nbytes,
+				tag,
+				errMsg,
+				next,
+				copyFailed,
+			)
 		}
 		if __xar_v, ok := __xar_m_2.(PgDataRow); ok {
 			fs := __xar_v.Fields
 			_ = fs
 			nb := rowBytes(fs, nbytes)
-			if (nrows >= 100000) {
+			if ((!alTruthy(hasRd)) || (!(alLen(fs) == ncols))) {
+				return err("protocol: DataRow column count does not match RowDescription")
+			} else if (nrows >= 100000) {
 				return err("limit: Postgres query result exceeded 100000 rows")
 			} else if (nb > 67108864) {
 				return err("limit: Postgres query result exceeded 64 MiB")
@@ -1601,6 +1733,8 @@ func pgQueryLoop(fd int64, cur struct{ Head string; Tail int64 }, deadline int64
 					nbuf,
 					deadline,
 					cols,
+					hasRd,
+					ncols,
 					alCons(fs, rows),
 					alWrap((nrows + 1)),
 					nb,
@@ -1614,24 +1748,41 @@ func pgQueryLoop(fd int64, cur struct{ Head string; Tail int64 }, deadline int64
 		if __xar_v, ok := __xar_m_2.(PgCmdComplete); ok {
 			ctag := __xar_v.Tag
 			_ = ctag
-			return pgQueryLoop(fd, nbuf, deadline, cols, rows, nrows, nbytes, ctag, errMsg, next, copyFailed)
-		}
-		if _, ok := __xar_m_2.(PgEmptyQuery); ok {
-			return pgQueryLoop(fd, nbuf, deadline, cols, rows, nrows, nbytes, "", errMsg, next, copyFailed)
-		}
-		if __xar_v, ok := __xar_m_2.(PgErrorResp); ok {
-			fs := __xar_v.Fields
-			_ = fs
 			return pgQueryLoop(
 				fd,
 				nbuf,
 				deadline,
 				cols,
+				nil,
+				0,
+				rows,
+				nrows,
+				nbytes,
+				ctag,
+				errMsg,
+				next,
+				copyFailed,
+			)
+		}
+		if _, ok := __xar_m_2.(PgEmptyQuery); ok {
+			return pgQueryLoop(fd, nbuf, deadline, cols, nil, 0, rows, nrows, nbytes, "", errMsg, next, copyFailed)
+		}
+		if __xar_v, ok := __xar_m_2.(PgErrorResp); ok {
+			fs := __xar_v.Fields
+			_ = fs
+			firstErr := func() any { if (errMsg == nil) { return pgErrorMessage(fs) }; return errMsg }()
+			return pgQueryLoop(
+				fd,
+				nbuf,
+				deadline,
+				cols,
+				nil,
+				0,
 				rows,
 				nrows,
 				nbytes,
 				tag,
-				pgErrorMessage(fs),
+				firstErr,
 				next,
 				copyFailed,
 			)
@@ -1650,7 +1801,21 @@ func pgQueryLoop(fd int64, cur struct{ Head string; Tail int64 }, deadline int64
 				if alTruthy(copyFailed) {
 					return err("protocol: repeated CopyInResponse after CopyFail")
 				} else if alTruthy(writeMsg(fd, pgEncodeCopyFail("COPY is not supported by acr_pg"), deadline)) {
-					return pgQueryLoop(fd, nbuf, deadline, cols, rows, nrows, nbytes, tag, errMsg, next, true)
+					return pgQueryLoop(
+						fd,
+						nbuf,
+						deadline,
+						cols,
+						hasRd,
+						ncols,
+						rows,
+						nrows,
+						nbytes,
+						tag,
+						errMsg,
+						next,
+						true,
+					)
 				} else {
 					return err("io: failed sending CopyFail")
 				}
@@ -1659,10 +1824,38 @@ func pgQueryLoop(fd int64, cur struct{ Head string; Tail int64 }, deadline int64
 			} else if ((utag == 100) || (utag == 99)) {
 				return err("protocol: unexpected CopyData/CopyDone outside COPY")
 			} else {
-				return pgQueryLoop(fd, nbuf, deadline, cols, rows, nrows, nbytes, tag, errMsg, next, copyFailed)
+				return pgQueryLoop(
+					fd,
+					nbuf,
+					deadline,
+					cols,
+					hasRd,
+					ncols,
+					rows,
+					nrows,
+					nbytes,
+					tag,
+					errMsg,
+					next,
+					copyFailed,
+				)
 			}
 		}
-		return pgQueryLoop(fd, nbuf, deadline, cols, rows, nrows, nbytes, tag, errMsg, next, copyFailed)
+		return pgQueryLoop(
+			fd,
+			nbuf,
+			deadline,
+			cols,
+			hasRd,
+			ncols,
+			rows,
+			nrows,
+			nbytes,
+			tag,
+			errMsg,
+			next,
+			copyFailed,
+		)
 	}
 	panic("non-exhaustive")
 }
@@ -1680,28 +1873,34 @@ func pgConnLoop(fd int64, buf string, timeoutMs int64, closed bool) AlSym {
 		_ = ref
 		sql := __xar_v.Sql
 		_ = sql
-		deadline := deadlineAfter(timeoutMs)
-		wire := pgEncodeQuery(sql)
 		if alTruthy(closed) {
 			send(reply, PgQueryReply{Ref: ref, Res: err("io: Postgres connection closed")})
 			return pgConnLoop(fd, buf, timeoutMs, true)
-		} else if alTruthy(isErrP(wire)) {
-			send(reply, PgQueryReply{Ref: ref, Res: err("protocol: NUL byte in Postgres simple-query SQL")})
-			return pgConnLoop(fd, buf, timeoutMs, nil)
-		} else if (!(alTruthy(writeMsg(fd, wire, deadline)))) {
-			net.acrTcpClose(fd)
-			send(reply, PgQueryReply{Ref: ref, Res: err("io: failed writing Query message")})
-			return pgConnLoop(fd, "", timeoutMs, true)
 		} else {
-			_ = pgQueryLoop(fd, alCons(buf, 0), deadline, nil, nil, 0, 0, "", nil, 0, nil)
+			_ = pgEncodeQuery(sql)
 			if false {
-				send(reply, PgQueryReply{Ref: ref, Res: alHead(p)})
-				return pgConnLoop(fd, curRest(alTail(p)), timeoutMs, nil)
+				send(reply, PgQueryReply{Ref: ref, Res: err(e)})
+				return pgConnLoop(fd, buf, timeoutMs, nil)
 			}
 			if false {
-				net.acrTcpClose(fd)
-				send(reply, PgQueryReply{Ref: ref, Res: err(e)})
-				return pgConnLoop(fd, "", timeoutMs, true)
+				deadline := deadlineAfter(timeoutMs)
+				if (!(alTruthy(tcpWriteAll(fd, wbytes, deadline)))) {
+					net.acrTcpClose(fd)
+					send(reply, PgQueryReply{Ref: ref, Res: err("io: failed writing Query message")})
+					return pgConnLoop(fd, "", timeoutMs, true)
+				} else {
+					_ = pgQueryLoop(fd, alCons(buf, 0), deadline, nil, nil, 0, nil, 0, 0, "", nil, 0, nil)
+					if false {
+						send(reply, PgQueryReply{Ref: ref, Res: alHead(p)})
+						return pgConnLoop(fd, curRest(alTail(p)), timeoutMs, nil)
+					}
+					if false {
+						net.acrTcpClose(fd)
+						send(reply, PgQueryReply{Ref: ref, Res: err(e)})
+						return pgConnLoop(fd, "", timeoutMs, true)
+					}
+					panic("non-exhaustive")
+				}
 			}
 			panic("non-exhaustive")
 		}
@@ -1825,6 +2024,8 @@ func drainPgReplies() bool {
 func pgQuery(conn PgConn, sql string) Result[PgQueryResult, string] {
 	if alTruthy(hasNul(sql)) {
 		return err("protocol: NUL byte in Postgres simple-query SQL")
+	} else if (alLen(sql) > 16777211) {
+		return err("limit: Postgres message body exceeds 16 MiB")
 	} else {
 		drainPgReplies()
 		actor := pgconnActor(conn)
