@@ -3,9 +3,9 @@
 ;;; Alien-ML vs PyTorch/FAISS across ANN, TBE v2, Flash-HSTU, DLRM Dot-Interaction, FeatPrep,
 ;;; and AVX-512 BF16 GEMM, emitting a clean Markdown table and structured JSON scorecard.
 ;;;
-;;; Run from repo root:
-;;;   build/alien -O2 --lib-dir lib --file bench/ml/bench_recsys_cpu_suite.aln --run xa-cli-main -- \
-;;;     --threads 8 --python /path/to/python3 --json /tmp/recsys_suite.json [--quick]
+;;; Compile and run from repo root:
+;;;   build/alien -O2 --lib-dir lib --file bench/ml/bench_recsys_cpu_suite.aln --bin /tmp/bench_recsys_cpu_suite && \
+;;;   /tmp/bench_recsys_cpu_suite -- --threads 8 --python /path/to/python3 --json /tmp/recsys_suite.json [--quick]
 
 (import exp.str :as strx)
 (import exp.sjson :as sjson)
@@ -94,11 +94,11 @@
 ;; Python + package discovery (zero hardcoded paths, avoids /usr/local/bin/python3)
 ;; ---------------------------------------------------------------------------
 
-;; Checks whether py-bin can import the requested Python module.
+;; Checks whether py-bin can import the requested Python module under a 15s timeout.
 (def- py-has-mod-p ((py-bin str) (mod-name str)) -> bool (!fs-ro !exec)
   (if (or (fx= (len py-bin) 0) (not (sh/exec-p py-bin)))
     nil
-    (let ((r (sh/exec-cmd (list py-bin "-c" (cat "import " mod-name)) "")))
+    (let ((r (sh/exec-timeout 15 nil (list py-bin "-c" (cat "import " mod-name)) "")))
       (fx= (at r 0) 0))))
 
 ;; Searches PATH for python3 able to import mod-name, skipping /usr/local/bin/python3.
@@ -256,17 +256,22 @@
                (reps (if quick "3" "5"))
                (cmd (list bin "--" "--scale" scale "--reps" reps "--threads" (str threads)
                           "--py" py-faiss "--dir" dir))
-               (r (sh/exec-cmd cmd "")))
+               (r (sh/exec-timeout 300 nil cmd "")))
           (if (not (fx= (at r 0) 0))
             (progn
               (print (cat "[FAIL] ann: rc=" (str (at r 0)) " " (at r 2)))
               (make-fail-suite "ann" (cat "rc=" (str (at r 0)))))
             (let* ((md-rows (extract-md-rows (strx/split-str (at r 1) "\n") nil))
                    (parsed (parse-ann-rows md-rows nil)))
-              (print (cat "[PASS] ann (scale=" scale ", " (str (length parsed)) " configs vs FAISS)"))
-              (put (put (put (put (make-map) "suite" "ann") "status" "PASS")
-                        "scale" scale)
-                   "rows" (list-to-jvec parsed)))))))))
+              (if (fx= (length parsed) 0)
+                (progn
+                  (print "[FAIL] ann: parsed 0 rows from benchmark output")
+                  (make-fail-suite "ann" "parsed 0 rows from benchmark output"))
+                (progn
+                  (print (cat "[PASS] ann (scale=" scale ", " (str (length parsed)) " configs vs FAISS)"))
+                  (put (put (put (put (make-map) "suite" "ann") "status" "PASS")
+                            "scale" scale)
+                       "rows" (list-to-jvec parsed)))))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Suite 2: TBE v2 + DLRM (bench_tbe_v2.aln vs PyTorch)
@@ -330,21 +335,29 @@
 ;; Runs bench/ml/cpu_recsys/bench_tbe_v2.aln and extracts TBE/DLRM vs PyTorch speedups.
 (def- run-suite-tbe! ((alien str) (tmp str) (rt-bin str) (py-torch (? str)) (threads i64) (quick bool))
   -> (map str any) (!io !fs !fs-ro !exec)
-  (let ((bin (sh/path-join tmp "bench_tbe_bin")))
-    (if (not (compile-bench! alien "bench/ml/cpu_recsys/bench_tbe_v2.aln" bin))
-      (make-fail-suite "tbe_v2" "compile failed")
-      (let* ((base-cmd (list bin "--" "--new-rt" rt-bin "--base-rt" rt-bin "--threads" (str threads)
-                             "--skip-large" (if quick "1" "0")))
-             (cmd (if (null py-torch) base-cmd (append base-cmd (list "--pt-python" py-torch))))
-             (r (sh/exec-cmd cmd "")))
-        (if (not (fx= (at r 0) 0))
-          (progn
-            (print (cat "[FAIL] tbe_v2: rc=" (str (at r 0)) " " (at r 2)))
-            (make-fail-suite "tbe_v2" (cat "rc=" (str (at r 0)))))
-          (let ((parsed (parse-tbe-lines (strx/split-str (at r 1) "\n") "" nil nil)))
-            (print (cat "[PASS] tbe_v2 (" (str (length parsed)) " DLRM/TBE workloads vs PyTorch)"))
-            (put (put (put (make-map) "suite" "tbe_v2") "status" "PASS")
-                 "rows" (list-to-jvec parsed))))))))
+  (if (null py-torch)
+    (progn
+      (print "[SKIP] tbe_v2: python3 with torch not found")
+      (make-skip-suite "tbe_v2" "torch not found"))
+    (let ((bin (sh/path-join tmp "bench_tbe_bin")))
+      (if (not (compile-bench! alien "bench/ml/cpu_recsys/bench_tbe_v2.aln" bin))
+        (make-fail-suite "tbe_v2" "compile failed")
+        (let* ((cmd (list bin "--" "--new-rt" rt-bin "--base-rt" rt-bin "--threads" (str threads)
+                          "--skip-large" (if quick "1" "0") "--pt-python" py-torch))
+               (r (sh/exec-timeout 300 nil cmd "")))
+          (if (not (fx= (at r 0) 0))
+            (progn
+              (print (cat "[FAIL] tbe_v2: rc=" (str (at r 0)) " " (at r 2)))
+              (make-fail-suite "tbe_v2" (cat "rc=" (str (at r 0)))))
+            (let ((parsed (parse-tbe-lines (strx/split-str (at r 1) "\n") "" nil nil)))
+              (if (fx= (length parsed) 0)
+                (progn
+                  (print "[FAIL] tbe_v2: parsed 0 rows from benchmark output")
+                  (make-fail-suite "tbe_v2" "parsed 0 rows from benchmark output"))
+                (progn
+                  (print (cat "[PASS] tbe_v2 (" (str (length parsed)) " DLRM/TBE workloads vs PyTorch)"))
+                  (put (put (put (make-map) "suite" "tbe_v2") "status" "PASS")
+                       "rows" (list-to-jvec parsed)))))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Suite 3 & 4: HSTU Attention + Fused DLRM Dot-Interaction (bench_recsys_perf_c1.aln)
@@ -375,22 +388,31 @@
 ;; Runs bench/ml/cpu_recsys/bench_recsys_perf_c1.aln (HSTU Attention + DLRM Dot-Interaction vs PyTorch).
 (def- run-suite-c1! ((alien str) (tmp str) (rt-bin str) (py-torch (? str)) (threads i64) (quick bool))
   -> (map str any) (!io !fs !fs-ro !exec)
-  (let ((bin (sh/path-join tmp "bench_c1_bin")))
-    (if (not (compile-bench! alien "bench/ml/cpu_recsys/bench_recsys_perf_c1.aln" bin))
-      (make-fail-suite "hstu_and_dlrm_dot" "compile failed")
-      (let* ((reps (if quick "3" "5"))
-             (cmd (list bin "--" "--base-rt" rt-bin "--new-rt" rt-bin
-                        "--py" (if (null py-torch) "" py-torch)
-                        "--reps" reps "--threads" (str threads)))
-             (r (sh/exec-cmd cmd "")))
-        (if (not (fx= (at r 0) 0))
-          (progn
-            (print (cat "[FAIL] hstu_and_dlrm_dot: rc=" (str (at r 0)) " " (at r 2)))
-            (make-fail-suite "hstu_and_dlrm_dot" (cat "rc=" (str (at r 0)))))
-          (let ((parsed (parse-c1-rows (strx/split-str (at r 1) "\n") "ms" nil)))
-            (print (cat "[PASS] hstu_and_dlrm_dot (" (str (length parsed)) " HSTU + DLRM Dot-Interaction ops vs PyTorch)"))
-            (put (put (put (make-map) "suite" "hstu_and_dlrm_dot") "status" "PASS")
-                 "rows" (list-to-jvec parsed))))))))
+  (if (null py-torch)
+    (progn
+      (print "[SKIP] hstu_and_dlrm_dot: python3 with torch not found")
+      (make-skip-suite "hstu_and_dlrm_dot" "torch not found"))
+    (let ((bin (sh/path-join tmp "bench_c1_bin")))
+      (if (not (compile-bench! alien "bench/ml/cpu_recsys/bench_recsys_perf_c1.aln" bin))
+        (make-fail-suite "hstu_and_dlrm_dot" "compile failed")
+        (let* ((reps (if quick "3" "5"))
+               (cmd (list bin "--" "--base-rt" rt-bin "--new-rt" rt-bin
+                          "--py" py-torch "--reps" reps "--threads" (str threads)))
+               (r (sh/exec-timeout 300 nil cmd "")))
+          (if (not (fx= (at r 0) 0))
+            (progn
+              (print (cat "[FAIL] hstu_and_dlrm_dot: rc=" (str (at r 0)) " " (at r 2)))
+              (make-fail-suite "hstu_and_dlrm_dot" (cat "rc=" (str (at r 0)))))
+            (let ((parsed (parse-c1-rows (strx/split-str (at r 1) "\n") "ms" nil)))
+              (if (fx= (length parsed) 0)
+                (progn
+                  (print "[FAIL] hstu_and_dlrm_dot: parsed 0 rows from benchmark output")
+                  (make-fail-suite "hstu_and_dlrm_dot" "parsed 0 rows from benchmark output"))
+                (progn
+                  (print (cat "[PASS] hstu_and_dlrm_dot (" (str (length parsed))
+                              " HSTU + DLRM Dot-Interaction ops vs PyTorch)"))
+                  (put (put (put (make-map) "suite" "hstu_and_dlrm_dot") "status" "PASS")
+                       "rows" (list-to-jvec parsed)))))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Suite 5: End-to-End Flash-HSTU Ranker (bench_hstu_cpu.aln vs PyTorch)
@@ -441,23 +463,31 @@
 ;; Runs bench/ml/cpu_recsys/bench_hstu_cpu.aln (end-to-end 2-layer HSTU ranker vs PyTorch).
 (def- run-suite-hstu-ranker! ((alien str) (tmp str) (py-torch (? str)) (threads i64) (quick bool))
   -> (map str any) (!io !fs !fs-ro !exec)
-  (let ((bin (sh/path-join tmp "bench_hstu_bin")))
-    (if (not (compile-bench! alien "bench/ml/cpu_recsys/bench_hstu_cpu.aln" bin))
-      (make-fail-suite "flash_hstu_ranker" "compile failed")
-      (let* ((cfg (if quick "small" "all"))
-             (reps (if quick "3" "5"))
-             (base-cmd (list bin "--cfg" cfg "--threads" (str threads)
-                             "--reps" reps "--warmup" "2" "--alien" alien))
-             (cmd (if (null py-torch) base-cmd (append base-cmd (list "--python" py-torch))))
-             (r (sh/exec-cmd cmd "")))
-        (if (not (fx= (at r 0) 0))
-          (progn
-            (print (cat "[FAIL] flash_hstu_ranker: rc=" (str (at r 0)) " " (at r 2)))
-            (make-fail-suite "flash_hstu_ranker" (cat "rc=" (str (at r 0)))))
-          (let ((parsed (parse-hstu-ranker-lines (strx/split-str (at r 1) "\n") "" nil nil nil)))
-            (print (cat "[PASS] flash_hstu_ranker (" (str (length parsed)) " ranker configs vs PyTorch)"))
-            (put (put (put (make-map) "suite" "flash_hstu_ranker") "status" "PASS")
-                 "rows" (list-to-jvec parsed))))))))
+  (if (null py-torch)
+    (progn
+      (print "[SKIP] flash_hstu_ranker: python3 with torch not found")
+      (make-skip-suite "flash_hstu_ranker" "torch not found"))
+    (let ((bin (sh/path-join tmp "bench_hstu_bin")))
+      (if (not (compile-bench! alien "bench/ml/cpu_recsys/bench_hstu_cpu.aln" bin))
+        (make-fail-suite "flash_hstu_ranker" "compile failed")
+        (let* ((cfg (if quick "small" "all"))
+               (reps (if quick "3" "5"))
+               (cmd (list bin "--cfg" cfg "--threads" (str threads)
+                          "--reps" reps "--warmup" "2" "--alien" alien "--python" py-torch))
+               (r (sh/exec-timeout 300 nil cmd "")))
+          (if (not (fx= (at r 0) 0))
+            (progn
+              (print (cat "[FAIL] flash_hstu_ranker: rc=" (str (at r 0)) " " (at r 2)))
+              (make-fail-suite "flash_hstu_ranker" (cat "rc=" (str (at r 0)))))
+            (let ((parsed (parse-hstu-ranker-lines (strx/split-str (at r 1) "\n") "" nil nil nil)))
+              (if (fx= (length parsed) 0)
+                (progn
+                  (print "[FAIL] flash_hstu_ranker: parsed 0 rows from benchmark output")
+                  (make-fail-suite "flash_hstu_ranker" "parsed 0 rows from benchmark output"))
+                (progn
+                  (print (cat "[PASS] flash_hstu_ranker (" (str (length parsed)) " ranker configs vs PyTorch)"))
+                  (put (put (put (make-map) "suite" "flash_hstu_ranker") "status" "PASS")
+                       "rows" (list-to-jvec parsed)))))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Suite 6: FeatPrep (bench_featprep.aln vs NumPy/Python)
@@ -624,8 +654,10 @@
            (_w (xa-try (lambda () (proc-wait py-ph))))
            (_st (assert-ok "bf16 rt-stop" (rt/rt-stop sess)))
            (rows (list r1 r2 r3 r4)))
-      (print (cat "[PASS] bf16_gemm (" (str (length rows)) " AVX-512 BF16 RecSys MLP GEMM shapes vs PyTorch)"))
-      (put (put (put (make-map) "suite" "bf16_gemm") "status" "PASS")
+      (print (cat "[PASS] bf16_gemm (" (str (length rows))
+                  " AVX-512 BF16 RecSys MLP GEMM shapes vs PyTorch; note: Alien includes 1 daemon RPC, PyTorch is in-process)"))
+      (put (put (put (put (make-map) "suite" "bf16_gemm") "status" "PASS")
+                "timing_note" "Alien samples include one rt-batch-run daemon IPC round trip; PyTorch samples time in-process torch.matmul.")
            "rows" (list-to-jvec rows)))))
 
 ;; ---------------------------------------------------------------------------
@@ -662,7 +694,7 @@
                     " |                 |                 |              |          |")))
       (print-unified-summary! (cdr suites)))))
 
-;; CLI entrypoint for bench/ml/bench_recsys_cpu_suite.aln.
+;; CLI entrypoint for bench/ml/bench_recsys_cpu_suite.aln with guaranteed temp-dir cleanup.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
   (let* ((argv (cli-args))
          (threads (cli-int argv "--threads" 8))
@@ -676,40 +708,47 @@
          (py-np (resolve-python-with cli-py "numpy"))
          (tmp (sh/mktemp-dir "recsys_cpu_suite_"))
          (rt-cli (cli-opt argv "--rt-bin" ""))
-         (rt-bin (if (and (fx> (len rt-cli) 0) (sh/exec-p rt-cli))
-                   rt-cli
-                   (assert-ok "rt-build-daemon" (rt/rt-build-daemon (sh/path-join tmp "alien-ml-rt") nil))))
-         (_p0 (print (cat "=== Unified CPU RecSys Benchmark Suite (threads=" (str threads)
-                          (if quick ", mode=quick" ", mode=full") ") ===")))
-         (_p1 (print (cat "  daemon  : " rt-bin)))
-         (_p2 (print (cat "  torch py: " (if (null py-torch) "[not found]" py-torch))))
-         (_p3 (print (cat "  faiss py: " (if (null py-faiss) "[not found]" py-faiss))))
-         (acc nil)
-         (acc (if (str-member-p "ann" suites-req)
-                (cons (run-suite-ann! alien tmp py-faiss threads quick) acc) acc))
-         (acc (if (str-member-p "tbe_v2" suites-req)
-                (cons (run-suite-tbe! alien tmp rt-bin py-torch threads quick) acc) acc))
-         (acc (if (str-member-p "hstu_dot" suites-req)
-                (cons (run-suite-c1! alien tmp rt-bin py-torch threads quick) acc) acc))
-         (acc (if (str-member-p "hstu_ranker" suites-req)
-                (cons (run-suite-hstu-ranker! alien tmp py-torch threads quick) acc) acc))
-         (acc (if (str-member-p "featprep" suites-req)
-                (cons (run-suite-featprep! alien tmp rt-bin py-np threads quick) acc) acc))
-         (acc (if (str-member-p "bf16_gemm" suites-req)
-                (cons (run-suite-bf16! alien tmp rt-bin py-torch threads) acc) acc))
-         (suites-list (reverse acc))
-         (_h1 (print "\n| Suite              | Workload                     | Alien           | Reference       | Baseline     | Speedup  |"))
-         (_h2 (print "|--------------------|------------------------------|-----------------|-----------------|--------------|----------|"))
-         (_pr (print-unified-summary! suites-list))
-         (doc (put (put (put (put (make-map)
-                                  "benchmark" "recsys_cpu_suite")
-                             "threads" threads)
-                        "mode" (if quick "quick" "full"))
-                   "suites" (list-to-jvec suites-list)))
-         (_wr (if (fx> (len json-out) 0)
-                (let ((_mk (sh/mkdir-p (sh/dirname json-out))))
-                  (write-file json-out (cat (sjson/encode-pretty doc) "\n"))
-                  (print (cat "\nWrote unified RecSys JSON scorecard to " json-out)))
-                nil))
+         (run-res
+           (xa-try
+             (lambda ()
+               (let* ((rt-bin (if (and (fx> (len rt-cli) 0) (sh/exec-p rt-cli))
+                                rt-cli
+                                (assert-ok "rt-build-daemon"
+                                           (rt/rt-build-daemon (sh/path-join tmp "alien-ml-rt") nil))))
+                      (_p0 (print (cat "=== Unified CPU RecSys Benchmark Suite (threads=" (str threads)
+                                       (if quick ", mode=quick" ", mode=full") ") ===")))
+                      (_p1 (print (cat "  daemon  : " rt-bin)))
+                      (_p2 (print (cat "  torch py: " (if (null py-torch) "[not found]" py-torch))))
+                      (_p3 (print (cat "  faiss py: " (if (null py-faiss) "[not found]" py-faiss))))
+                      (acc nil)
+                      (acc (if (str-member-p "ann" suites-req)
+                             (cons (run-suite-ann! alien tmp py-faiss threads quick) acc) acc))
+                      (acc (if (str-member-p "tbe_v2" suites-req)
+                             (cons (run-suite-tbe! alien tmp rt-bin py-torch threads quick) acc) acc))
+                      (acc (if (str-member-p "hstu_dot" suites-req)
+                             (cons (run-suite-c1! alien tmp rt-bin py-torch threads quick) acc) acc))
+                      (acc (if (str-member-p "hstu_ranker" suites-req)
+                             (cons (run-suite-hstu-ranker! alien tmp py-torch threads quick) acc) acc))
+                      (acc (if (str-member-p "featprep" suites-req)
+                             (cons (run-suite-featprep! alien tmp rt-bin py-np threads quick) acc) acc))
+                      (acc (if (str-member-p "bf16_gemm" suites-req)
+                             (cons (run-suite-bf16! alien tmp rt-bin py-torch threads) acc) acc))
+                      (suites-list (reverse acc))
+                      (_h1 (print "\n| Suite              | Workload                     | Alien           | Reference       | Baseline     | Speedup  |"))
+                      (_h2 (print "|--------------------|------------------------------|-----------------|-----------------|--------------|----------|"))
+                      (_pr (print-unified-summary! suites-list))
+                      (doc (put (put (put (put (make-map)
+                                               "benchmark" "recsys_cpu_suite")
+                                          "threads" threads)
+                                     "mode" (if quick "quick" "full"))
+                                "suites" (list-to-jvec suites-list))))
+                 (if (fx> (len json-out) 0)
+                   (let ((_mk (sh/mkdir-p (sh/dirname json-out))))
+                     (write-file json-out (cat (sjson/encode-pretty doc) "\n"))
+                     (print (cat "\nWrote unified RecSys JSON scorecard to " json-out)))
+                   nil)
+                 t))))
          (_rm (sh/rm-rf tmp)))
-    0))
+    (if (and (vecp run-res) (eq (at run-res 0) 'ok))
+      0
+      (error (cat "bench_recsys_cpu_suite FAILED: " (format-sexp run-res))))))
