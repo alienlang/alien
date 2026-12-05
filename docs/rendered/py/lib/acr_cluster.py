@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 62 fns, 3 structs | 47 effectful]
+# [Alien pure view (python) | 62 fns, 3 structs | 46 effectful]
 # effects: spawn=4
 from __future__ import annotations
 from dataclasses import dataclass
@@ -131,7 +131,7 @@ def acr_cluster__names_to_alist(names: dict[str, AcrCluster__ServicePid]) -> Acr
 
 # Preserve the existing heterogeneous wire lists at the gradual mailbox boundary.
 # local
-# !caps: (!actors !dyn)
+# !caps: !actors
 def acr_cluster__send_wire[M, N](p: Pid[M], msg: N) -> bool:
     wire = (sym("wire") if al_num_eq(0, 1) else msg)
     send(p, wire)
@@ -139,14 +139,14 @@ def acr_cluster__send_wire[M, N](p: Pid[M], msg: N) -> bool:
 
 # Keep a failed asynchronous reply or gossip send from taking down the registry.
 # local
-# !caps: (!actors !try !dyn)
+# !caps: (!actors !try)
 def acr_cluster__reg_send[M, N](p: Pid[M], msg: N) -> bool:
     res = xa_try((lambda : acr_cluster__send_wire(p, msg)))
     return al_eq(al_at(res, 0), sym("ok"))
 
 # Broadcast a wire message to every connected peer registry actor in peers.
 # local
-# !caps: (!actors !try !dyn)
+# !caps: (!actors !try)
 def acr_cluster__broadcast_peers_loop[M](ks: list[int], peers: dict[int, AcrCluster__RegistryPid], msg: M) -> bool:
     if (ks is None):
         return True
@@ -158,7 +158,7 @@ def acr_cluster__broadcast_peers_loop[M](ks: list[int], peers: dict[int, AcrClus
 
 # Best-effort broadcast to all peer registry actors without failing on a racing disconnect.
 # local
-# !caps: (!actors !try !dyn)
+# !caps: (!actors !try)
 def acr_cluster__broadcast_peers[M](peers: dict[int, AcrCluster__RegistryPid], msg: M) -> bool:
     return acr_cluster__broadcast_peers_loop(map_keys(peers), peers, msg)
 
@@ -223,7 +223,7 @@ def acr_cluster__reg_unbind_name(name: str, state: AcrCluster__RegistryNames) ->
 
 # Retire all bindings for an exited local actor, including any monitor index entries.
 # local
-# !caps: (!actors !try !dyn)
+# !caps: (!actors !try)
 def acr_cluster__evict_names_loop(ks: list[str], state: AcrCluster__RegistryNames, peers: dict[int, AcrCluster__RegistryPid]) -> AcrCluster__RegistryNames:
     if (ks is None):
         return state
@@ -234,7 +234,7 @@ def acr_cluster__evict_names_loop(ks: list[str], state: AcrCluster__RegistryName
 
 # Rearm remote monitors across reconnects, but reuse local watchers until their actors exit.
 # local
-# !caps: (!actors !dyn)
+# !caps: !actors
 def acr_cluster__reg_bind_name(name: str, target: AcrCluster__ServicePid, nid: int, state: AcrCluster__RegistryNames) -> AcrCluster__RegistryNames:
     rmon_names = al_at(state, 1)
     name_rmons = al_at(state, 2)
@@ -257,7 +257,7 @@ def acr_cluster__reg_bind_name(name: str, target: AcrCluster__ServicePid, nid: i
 
 # Merge the peer's snapshot through the same monitor bookkeeping as a local bind.
 # local
-# !caps: (!actors !dyn)
+# !caps: !actors
 def acr_cluster__reg_merge_alist(entries: AcrCluster__NameSnapshot, nid: int, state: AcrCluster__RegistryNames) -> AcrCluster__RegistryNames:
     if (not pairp(entries)):
         return state
@@ -275,7 +275,7 @@ def acr_cluster__reg_merge_alist(entries: AcrCluster__NameSnapshot, nid: int, st
 # Add or replace a peer registry actor entry, installing a remote monitor on peer-reg-pid.
 # Returns (vec peers2 peer-rmons2 node-rmons2).
 # local
-# !caps: (!actors !dyn)
+# !caps: !actors
 def acr_cluster__reg_track_peer(peer_nid: int, peer_reg: AcrCluster__RegistryPid, peers: dict[int, AcrCluster__RegistryPid], peer_rmons: dict[int, int], node_rmons: dict[int, int]) -> tuple[dict[int, AcrCluster__RegistryPid], dict[int, int], dict[int, int]]:
     had_old = al_bool((peer_nid in node_rmons))
     old_ref = (node_rmons.get(peer_nid) if al_truthy(had_old) else 0)
@@ -292,7 +292,6 @@ def acr_cluster__reg_track_peer(peer_nid: int, peer_reg: AcrCluster__RegistryPid
 
 # Bound dynamic wire integers before passing them to fixnum operations.
 # local
-# !caps: !dyn
 def acr_cluster__wire_id_ok[A](field: A, min_val: int, max_val: int) -> bool:
     n = (sym("wire") if al_num_eq(0, 1) else field)
     return (numberp(n) and (al_bool((n >= min_val)) and al_bool((n <= max_val))))
@@ -304,7 +303,7 @@ def acr_cluster__pid_on_node[M](p: Pid[M], nid: int) -> bool:
 
 # Main registry actor event loop handling local commands, peer gossip, and :DOWN eviction.
 # local
-# !caps: (!net !actors !try !dyn)
+# !caps: (!net !actors !try)
 def acr_cluster__reg_loop(my_nid: int, my_port: int, state: AcrCluster__RegistryNames, peers: dict[int, AcrCluster__RegistryPid], peer_rmons: dict[int, int], node_rmons: dict[int, int], pending: dict[str, AcrCluster__PendingPeer]) -> str:
     names = al_at(state, 0)
     match recv():
@@ -436,7 +435,7 @@ def acr_cluster__reg_loop(my_nid: int, my_port: int, state: AcrCluster__Registry
             return acr_cluster__reg_loop(my_nid, my_port, state, peers, peer_rmons, node_rmons, pending)
 
 # Start a local ACR distributed node listener on (node-id, port) and spawn its registry actor.
-# !caps: (!net !actors !try !dyn)
+# !caps: (!net !actors !try)
 def acr_cluster__cluster_start(node_id: int, port: int) -> AcrCluster__ClusterNode:
     node_listen(node_id, port)
     names: dict[str, AcrCluster__ServicePid] = {}
@@ -463,7 +462,7 @@ def acr_cluster__cluster_reg_pid(cluster: AcrCluster__ClusterNode) -> AcrCluster
 
 # A private wire waiter bounds ACK delivery and isolates responses from later attempts.
 # local
-# !caps: (!actors !dyn)
+# !caps: !actors
 def acr_cluster__await_peer[M](caller: Pid[M]) -> bool:
     ok = (
         lambda __xar_msg:
@@ -483,7 +482,7 @@ def acr_cluster__await_peer[M](caller: Pid[M]) -> bool:
     return acr_cluster__send_wire(caller, [sym("connect-result"), self(), ok])
 
 # Connect a remote registry, publishing it only after its matching handshake ack.
-# !caps: (!net !actors !dyn)
+# !caps: (!net !actors)
 def acr_cluster__cluster_connect(cluster: AcrCluster__ClusterNode, peer_node_id: int, host: str, peer_port: int, peer_reg_pid: AcrCluster__RegistryPid) -> bool:
     reg = acr_cluster__clusternode_reg_pid(cluster)
     if ((peer_node_id < 1) or
@@ -516,7 +515,7 @@ def acr_cluster__cluster_connect(cluster: AcrCluster__ClusterNode, peer_node_id:
         return ok
 
 # Register target-pid under global cluster name, replicating to peers and monitoring target-pid for exit.
-# !caps: (!actors !dyn)
+# !caps: !actors
 def acr_cluster__cluster_register[M](cluster: AcrCluster__ClusterNode, name: str, target_pid: Pid[M]) -> bool:
     acr_cluster__send_wire(acr_cluster__clusternode_reg_pid(cluster), [sym("cmd-register"), self(), name, target_pid])
     __xar_msg = recv_timeout(5000)  # recv-match
@@ -529,7 +528,7 @@ def acr_cluster__cluster_register[M](cluster: AcrCluster__ClusterNode, name: str
                 return al_bool((not (ok is None)))
 
 # Look up the live pid (local or remote) registered under name across the cluster, or return nil.
-# !caps: (!actors !dyn)
+# !caps: !actors
 def acr_cluster__cluster_whereis[M](cluster: AcrCluster__ClusterNode, name: str) -> Pid[M] | None:
     acr_cluster__send_wire(acr_cluster__clusternode_reg_pid(cluster), [sym("cmd-whereis"), self(), name])
     __xar_msg = recv_timeout(5000)  # recv-match
@@ -545,7 +544,7 @@ def acr_cluster__cluster_whereis[M](cluster: AcrCluster__ClusterNode, name: str)
                     return None
 
 # Remove name from the cluster registry and propagate unregistration to connected peers.
-# !caps: (!actors !dyn)
+# !caps: !actors
 def acr_cluster__cluster_unregister(cluster: AcrCluster__ClusterNode, name: str) -> bool:
     acr_cluster__send_wire(acr_cluster__clusternode_reg_pid(cluster), [sym("cmd-unregister"), self(), name])
     __xar_msg = recv_timeout(5000)  # recv-match
@@ -558,7 +557,7 @@ def acr_cluster__cluster_unregister(cluster: AcrCluster__ClusterNode, name: str)
                 return al_bool((not (ok is None)))
 
 # Return the list of currently connected live cluster node IDs (including this node).
-# !caps: (!actors !dyn)
+# !caps: !actors
 def acr_cluster__cluster_nodes(cluster: AcrCluster__ClusterNode) -> list[int]:
     acr_cluster__send_wire(acr_cluster__clusternode_reg_pid(cluster), [sym("cmd-nodes"), self()])
     __xar_msg = recv_timeout(5000)  # recv-match
@@ -571,7 +570,7 @@ def acr_cluster__cluster_nodes(cluster: AcrCluster__ClusterNode) -> list[int]:
                 return ns
 
 # Cleanly stop the local cluster registry actor and cancel its active remote monitors.
-# !caps: (!actors !dyn)
+# !caps: !actors
 def acr_cluster__cluster_stop(cluster: AcrCluster__ClusterNode) -> bool:
     acr_cluster__send_wire(acr_cluster__clusternode_reg_pid(cluster), [sym("cmd-stop"), self()])
     __xar_msg = recv_timeout(5000)  # recv-match
@@ -719,7 +718,7 @@ def acr_cluster__tls_write_frame(conn: tls.Tlsconnection, payload: str) -> tls.T
 # Serve persistent length-prefixed encrypted RPC frames on one accepted TLS 1.3 connection.
 # Closes the accepted socket on EOF, read/frame errors, handler exceptions, and >4 MiB replies.
 # local
-# !caps: (!io !try !dyn)
+# !caps: (!io !try !e)
 def acr_cluster__tls_conn_loop(conn: tls.Tlsconnection, handler: Callable[[str], str], cursor: AcrCluster__TlsCursor) -> bool:
     fr = acr_cluster__tls_read_frame(conn, 30000, cursor)
     if (fr is None):
@@ -779,7 +778,7 @@ class AcrCluster__TlsAccState:
 # Complete one accepted socket's TLS 1.3 handshake off the accept loop, report completion to the
 # accept actor, then serve its frames (a failed handshake or an unreportable completion closes the fd).
 # local
-# !caps: (!io !fs-ro !actors !try !dyn)
+# !caps: (!io !fs-ro !actors !try !e)
 def acr_cluster__tls_handshake_conn(fd: int, cert_der: str, priv_seed: str, handler: Callable[[str], str], acceptor: Pid[AcrCluster__TlsAccMsg]) -> bool:
     xa_try(
         (lambda : (
@@ -885,7 +884,7 @@ def acr_cluster__tls_acc_shutdown(conns: dict[int, Pid[str]], ks: list[int]) -> 
 # Admit one accepted socket: close it when at the handshake cap or when spawning or monitoring its
 # worker fails, otherwise start a gated, monitored handshake actor and record it.
 # local
-# !caps: (!io !fs-ro !actors !try !dyn)
+# !caps: (!io !fs-ro !actors !try !e)
 def acr_cluster__tls_admit(st: AcrCluster__TlsAccState, fd: int, cert_der: str, priv_seed: str, handler: Callable[[str], str]) -> AcrCluster__TlsAccState:
     if (al_len(acr_cluster__tlsaccstate_hs(st)) >= acr_cluster__tls_max_handshakes()):
         net.acr_tcp_close(fd)
@@ -930,7 +929,7 @@ def acr_cluster__tls_stop_acceptor(lfd: int, st: AcrCluster__TlsAccState) -> boo
 # 'stop or a closed lfd after killing every connection; transient accept failures (EMFILE) back off
 # after 8 fast errors, and a 'stop arriving during that backoff is never lost.
 # local
-# !caps: (!io !fs-ro !actors !try !dyn)
+# !caps: (!io !fs-ro !actors !try !e)
 def acr_cluster__tls_accept_loop(lfd: int, cert_der: str, priv_seed: str, handler: Callable[[str], str], fast_errs: int, st0: AcrCluster__TlsAccState) -> bool:
     st = acr_cluster__tls_acc_drain(st0, 0)
     if al_truthy(acr_cluster__tlsaccstate_stop(st)):
@@ -958,7 +957,7 @@ def acr_cluster__tls_accept_loop(lfd: int, cert_der: str, priv_seed: str, handle
 
 # Start a TLS 1.3 encrypted inter-node RPC listener (port=0 picks an ephemeral port).
 # Validates certificate, 32-byte Ed25519 private seed, and listener bind synchronously before spawning.
-# !caps: (!io !fs-ro !actors !try !dyn)
+# !caps: (!io !fs-ro !actors !try !e)
 def acr_cluster__cluster_tls_listen(port: int, cert_der: str, priv_seed: str, handler: Callable[[str], str]) -> AcrCluster__ClusterTlsListener:
     pub = tls.acr_tls_cert_pubkey(cert_der)
     if ((al_len(cert_der) > 262131) or (pub is None) or (not al_num_eq(al_len(pub), 32))):
