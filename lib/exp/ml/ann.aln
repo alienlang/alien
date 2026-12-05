@@ -326,13 +326,22 @@
       best
       (argmax-loop cnt (fx+ b 1) k (if (fx> (i64-vec-ref cnt b) (i64-vec-ref cnt best)) b best))))
 
+  ;; Clamps a binary32-rounded float to [-FLT_MAX, FLT_MAX] so empty-cluster splits stay finite.
+  (def- clamp-f32-finite ((x f64)) -> f64
+    (let ((fmax 3.4028234663852886e+38)
+          (nfmax -3.4028234663852886e+38))
+      (cond
+        ((f64> x fmax) fmax)
+        ((f64< x nfmax) nfmax)
+        (t x))))
+
   ;; Splits centroid big into (c, big) with the +/- 1/1024 alternating perturbation.
   (def- split-dim-loop ((cent !f32-vec) (cb i64) (cc i64) (j i64) (d i64)) -> !f32-vec
     (if (fx>= j d)
       cent
       (let* ((v (f32-vec-ref cent (fx+ cb j)))
-             (up (f32r (f64* v 1.0009765625)))
-             (dn (f32r (f64* v 0.9990234375)))
+             (up (clamp-f32-finite (f32r (f64* v 1.0009765625))))
+             (dn (clamp-f32-finite (f32r (f64* v 0.9990234375))))
              (even (fx= (fxand j 1) 0))
              ((c1 !f32-vec) (f32-vec-set cent (fx+ cc j) (if even up dn)))
              ((c2 !f32-vec) (f32-vec-set c1 (fx+ cb j) (if even dn up))))
@@ -615,8 +624,10 @@
 
   ;; Builds an allowed-id bitmap (FAISS IDSelectorBitmap layout) covering ids [0, nbits).
   (def ann-bitmap-from-ids ((ids (list i64)) (nbits i64)) -> u8-vec
-    (let (((bm !u8-vec) (u8-vec-make (fx/ (fx+ nbits 7) 8) 0)))
-      (bitmap-loop ids nbits bm)))
+    (if (fx< nbits 0)
+      (error "ann-bitmap-from-ids: nbits must be non-negative")
+      (let (((bm !u8-vec) (u8-vec-make (fx/ (fx+ nbits 7) 8) 0)))
+        (bitmap-loop ids nbits bm))))
 
   ;; True when v appears in row [ro, ro+k) of labels.
   (def- row-contains ((labels i64-vec) (ro i64) (j i64) (k i64) (v i64)) -> bool
