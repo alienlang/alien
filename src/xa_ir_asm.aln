@@ -4666,6 +4666,15 @@
     ((and (pairp (car opts)) (equal (car (car opts)) key)) (cdr (car opts)))
     (t (xa-obj-x64-opt-get (cdr opts) key defval))))
 
+;; Attach optional human-readable display names (6th tuple element) to local symbol definitions for .symtab profiling.
+(def xa-obj-x64-apply-sym-names (syms name-m acc)
+  (if (null syms)
+    (reverse acc)
+    (let* ((s (car syms))
+           (hit (if (null name-m) nil (get name-m (nth 0 s)))))
+      (xa-obj-x64-apply-sym-names (cdr syms) name-m
+        (cons (if (stringp hit) (list (nth 0 s) (nth 1 s) (nth 2 s) (nth 3 s) (nth 4 s) hit) s) acc)))))
+
 ;; Assemble x86-64 code/data IR into a relocatable ObjBundle ready for xa-obj-elf-emit.
 (def xa-emit-x64-obj-bundle (code-insts data-insts bss-size global-defs ext-syms opts)
   (let* ((ncode (xa-norm-insts code-insts))
@@ -4688,7 +4697,9 @@
          (bss-syms (xa-append-fast (cdr bss-r)
                      (xa-obj-x64-mk-sec-syms rt-bss-labels 'bss bss-size 'obj nil)))
          (ext-m (xa-obj-x64-str-set ext-syms (map)))
-         (text-syms (xa-obj-x64-mk-sec-syms text-ord 'text text-sz 'func nil))
+         (sym-names (xa-obj-x64-opt-get opts 'sym-names nil))
+         (text-syms0 (xa-obj-x64-mk-sec-syms text-ord 'text text-sz 'func nil))
+         (text-syms (if (null sym-names) text-syms0 (xa-obj-x64-apply-sym-names text-syms0 sym-names nil)))
          (data-syms (xa-obj-x64-mk-sec-syms data-ord 'data data-sz 'obj nil))
          (local-defs (append text-syms (append data-syms bss-syms)))
          (sym-m (xa-obj-x64-sym-map local-defs (map)))
