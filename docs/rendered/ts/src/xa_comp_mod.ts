@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 1070 fns, 0 structs | 117 effectful]
+// [Alien pure view (ts) | 1085 fns, 0 structs | 117 effectful]
 // effects: sys-exec=2, xa-jit-call=3, io=5
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -1590,8 +1590,101 @@ export function xaEmitDataProfTable(mod: unknown, acc: unknown): unknown {
   }
 }
 
-/** Assemble the entire user `.data` IR section: GC-root global ranges, strings, jump tables, closures, exports, and prof table. */
-export function xaBuildUserData(mod: unknown): unknown {
+/** Read whole literal qword records; a relocation or any other directive ends the run. */
+export function xaAirPoolQwords(xs: unknown, words: unknown): unknown {
+  if ((pairp(xs) && al_eq(caar(xs), 46n) && numberp(head(tail(head(xs)))))) {
+    return xaAirPoolQwords(tail(xs), cons(head(tail(head(xs))), words));
+  } else {
+    return cons(words, xs);
+  }
+}
+
+/** Compare full payloads after the first-word lookup: distinct tables can share the same first word. */
+export function xaAirPoolQwordsFind(words: unknown, bucket: unknown): unknown {
+  if ((bucket === null)) {
+    return null;
+  } else if (al_equal(words, caar(bucket))) {
+    return cdar(bucket);
+  } else {
+    return xaAirPoolQwordsFind(words, tail(bucket));
+  }
+}
+
+/** Move one already-validated literal run onto the reversed output. */
+export function xaAirPoolQwordsCopy(xs: unknown, end: unknown, acc: unknown): unknown {
+  if (al_eq(xs, end)) {
+    return acc;
+  } else {
+    return xaAirPoolQwordsCopy(tail(xs), end, cons(head(xs), acc));
+  }
+}
+
+/**
+ * Pool large backend-generated numeric constants, leaving addresses, strings, boxed data and mutable globals alone.
+ * Both native backends emit an align8/xb*_dr_ label/qword run for an address of an immutable raw data literal.
+ */
+export function xaAirPoolRawDataLoop(xs: unknown, table: unknown, aliases: unknown, acc: unknown): unknown {
+  if ((xs === null)) {
+    return cons(aliases, acc);
+  } else {
+    const f = head(xs);
+    const lab = head(tail(xs));
+    const nm = (al_eq(head(lab), 0n) ? head(tail(lab)) : null);
+    const body = tail(tail(xs));
+    if ((al_eq(head(f), 50n) &&
+      stringp(nm) &&
+      (al_truthy(stringEqAt(nm, 0n, "xbx_dr_")) || al_truthy(stringEqAt(nm, 0n, "xba_dr_"))) &&
+      al_eq(caar(body), 46n))) {
+      const run = xaAirPoolQwords(body, null);
+      const words = head(run);
+      const rest = tail(run);
+      const acc1 = cons(lab, cons(f, acc));
+      if (((xaListLen(words) >= 16n) &&
+        ((rest === null) || al_eq(caar(rest), 50n) || al_eq(caar(rest), 0n)))) {
+        const key = head(tail(head(body)));
+        const bucket = table.get(key);
+        const canon = xaAirPoolQwordsFind(words, bucket);
+        if ((canon === null)) {
+          return xaAirPoolRawDataLoop(rest, mapPut(table, key, cons(cons(words, nm), bucket)), aliases, xaAirPoolQwordsCopy(body, rest, acc1));
+        } else {
+          return xaAirPoolRawDataLoop(rest, table, mapPut(aliases, canon, cons(lab, aliases.get(canon))), cons(f, acc));
+        }
+      } else {
+        return xaAirPoolRawDataLoop(rest, table, aliases, xaAirPoolQwordsCopy(body, rest, acc1));
+      }
+    } else {
+      return xaAirPoolRawDataLoop(tail(xs), table, aliases, cons(f, acc));
+    }
+  }
+}
+
+/**
+ * Bind every original relocation target at its canonical payload. Put aliases before the canonical label so the
+ * canonical symbol still spans the full record in object symbol tables.
+ */
+export function xaAirPoolRawDataAliases(xs: unknown, aliases: unknown, acc: unknown): unknown {
+  if ((xs === null)) {
+    return acc;
+  } else {
+    const f = head(xs);
+    const more = (al_eq(head(f), 0n) ? aliases.get(head(tail(f))) : null);
+    return xaAirPoolRawDataAliases(tail(xs), aliases, xaRevPrepend(more, cons(f, acc)));
+  }
+}
+
+/** Convert reversed data IR to forward order, sharing raw runtime constants without changing code or relocations. */
+export function xaAirPoolRawData(xs: unknown): unknown {
+  const r = xaAirPoolRawDataLoop(reverse(xs), new Map(), new Map(), null);
+  const aliases = head(r);
+  if ((al_len(aliases) === 0n)) {
+    return reverse(xs);
+  } else {
+    return xaAirPoolRawDataAliases(tail(r), aliases, null);
+  }
+}
+
+/** Assemble user data, optionally pooling native AOT runtime constants before relocation layout. */
+export function xaBuildUserDataOpts(mod: unknown, poolP: unknown): unknown {
   const rbigs = reverse(xaCmodXcmbigord(mod));
   const rsyms = reverse(xaCmodXcmsymord(mod));
   const d0 = xaAsm(null, label("xa_user_globals_start"));
@@ -1607,7 +1700,10 @@ export function xaBuildUserData(mod: unknown): unknown {
   const d6 = xaEmitDataSymstrs(rsyms, mod, d5);
   const d7 = xaEmitDataBigstrs(rbigs, mod, d6);
   const d8 = xaEmitDataStrs(reverse(xaCmodXcmstrord(mod)), mod, d7);
-  const d8b = xaRevPrepend(reverse(xaCmodXcmdata(mod)), d8);
+  const d8b = xaRevPrepend(
+    (al_truthy(poolP) ? xaAirPoolRawData(xaCmodXcmdata(mod)) : reverse(xaCmodXcmdata(mod))),
+    d8
+  );
   const d9 = xaEmitDataFnclos(xaCmodXcmfunord(mod), mod, d8b);
   const d10 = xaAsm(d9, label("xa_exports_table"));
   const expnames = xaExportNamesFor(mod);
@@ -1619,6 +1715,16 @@ export function xaBuildUserData(mod: unknown): unknown {
   const __th_6 = xaEmitExportsTermOnto(__th_5);
   const __th_7 = xaEmitDataProfTable(mod, __th_6);
   return reverse(__th_7);
+}
+
+/** Preserve the original data layout for JIT and other emitters not using the portable AOT constant pool. */
+export function xaBuildUserData(mod: unknown): unknown {
+  return xaBuildUserDataOpts(mod, null);
+}
+
+/** Select pooling only for native AOT finalization; code and labels have all been collected at this point. */
+export function xaBuildUserDataPooled(mod: unknown): unknown {
+  return xaBuildUserDataOpts(mod, true);
 }
 
 /** Run either `-O2` or standard `-O1` IR peephole optimization on a function's instruction list. */
@@ -12409,6 +12515,32 @@ export function xaAirShakeAllStd(mod: unknown): unknown {
 }
 
 /**
+ * Root user exports and implicit trait dispatch, but not compiler-injected stdlib helpers merely because
+ * their definitions are public. A user override of a public stdlib name remains a normal export.
+ */
+export function xaAirShakePubRoots(names: unknown, locals: unknown, st: unknown, acc: unknown): unknown {
+  if ((names === null)) {
+    return reverse(acc);
+  } else {
+    const nm = head(names);
+    const localP = xaSbGetVal(nm, locals);
+    const keep = al_or(
+      xaTrmImplFnP(nm),
+      () => (
+        (localP === null)
+          ? (
+            (!(al_truthy(xaAirEmbeddedStdFnP(nm, locals))))
+              ? true
+              : (al_truthy(xaPubStdNameP(nm)) ? xaSbGetVal((" ?user_std:" + nm), st) : null)
+          )
+          : null
+      )
+    );
+    return xaAirShakePubRoots(tail(names), locals, st, (al_truthy(keep) ? cons(nm, acc) : acc));
+  }
+}
+
+/**
  * Tree-shake a scanned module for AIR compilation, retaining user roots (or explicit exports) plus required
  * stdlib hook roots, and every lowered Wave-T9C impl method the unit defines.
  */
@@ -12431,7 +12563,10 @@ export function xaAirShakeMod(mod: unknown, force_2: unknown, stdRoots: unknown,
         r0
       );
     } else if ((exps === null)) {
-      return xaShakeModFinish(mod1, xaTrmPubImplRoots(mod1), r0);
+      const tt = xaCmodTyptbl(mod1);
+      const st = ((tt === null) ? null : head(tail(tt)));
+      const pubs = xaAirShakePubRoots(xaCmodXcmfunord(mod1), xaCmodXcmlocals(mod1), st, null);
+      return xaShakeModFinish(mod1, pubs, r0);
     } else {
       return xaShakeModFinish(mod1, exps, r0);
     }
@@ -12439,18 +12574,19 @@ export function xaAirShakeMod(mod: unknown, force_2: unknown, stdRoots: unknown,
 }
 
 /**
- * Collect, in source order, the user (non-embedded-stdlib) functions of `names` missing from `kept`, the
- * order-preserving subsequence of `names` that tree-shaking retained.
+ * Collect, in source order, user functions missing from the retained subsequence. A user override of a
+ * prelude name is still user code and must go through the same dead-definition checking.
  */
-export function xaAirDroppedUserFns(names: unknown, kept: unknown, locals: unknown, acc: unknown): unknown {
+export function xaAirDroppedUserFns(names: unknown, kept: unknown, locals: unknown, st: unknown, acc: unknown): unknown {
   if ((names === null)) {
     return reverse(acc);
   } else if ((pairp(kept) && al_equal(head(names), head(kept)))) {
-    return xaAirDroppedUserFns(tail(names), tail(kept), locals, acc);
-  } else if (al_truthy(xaAirEmbeddedStdFnP(head(names), locals))) {
-    return xaAirDroppedUserFns(tail(names), kept, locals, acc);
+    return xaAirDroppedUserFns(tail(names), tail(kept), locals, st, acc);
+  } else if ((al_truthy(xaAirEmbeddedStdFnP(head(names), locals)) &&
+    (!(al_truthy(xaSbGetVal((" ?user_std:" + head(names)), st)))))) {
+    return xaAirDroppedUserFns(tail(names), kept, locals, st, acc);
   } else {
-    return xaAirDroppedUserFns(tail(names), kept, locals, cons(head(names), acc));
+    return xaAirDroppedUserFns(tail(names), kept, locals, st, cons(head(names), acc));
   }
 }
 
@@ -12464,7 +12600,9 @@ export function xaAirCheckDroppedUserFns(mod1u: unknown, mod1s: unknown): unknow
   if ((al_eq(names, kept) || (!(xaCmodXcmexports(mod1u) === null)))) {
     return true;
   } else {
-    const dead = xaAirDroppedUserFns(names, kept, xaCmodXcmlocals(mod1u), null);
+    const tt = xaCmodTyptbl(mod1u);
+    const st = ((tt === null) ? null : head(tail(tt)));
+    const dead = xaAirDroppedUserFns(names, kept, xaCmodXcmlocals(mod1u), st, null);
     if ((dead === null)) {
       return true;
     } else {
@@ -12565,7 +12703,7 @@ export function xaAirPrepCmodHead(forms: unknown, capsStr: unknown, shk: unknown
       )
   );
   const pforms = xaPrepFormsOpts(uforms, needEmbed, allowStash);
-  const stdRoots0 = xaAirStdRoots(noStdHooksP, hmask, tfn);
+  const stdRoots0 = xaAirStdRoots(noStdHooksP, ((al_truthy(shk) && al_truthy(noStdHooksP)) ? 0n : hmask), tfn);
   const stdRoots = (al_truthy(needsPlp) ? cons("xa-std-proper-list-p", stdRoots0) : stdRoots0);
   const mod0a = xaCmodNew();
   const xcmo2 = ((al_truthy(o2) || (!(cflags === null))) ? [o2, null, null, cflags] : null);
@@ -14514,8 +14652,8 @@ export function xaAirM4bRtDataPalFor(td: unknown): unknown {
   }
 }
 
-/** Emit the M4b `_start` entry: pre-scan GC/worker flags, mmap TC+nursery, detect CPU features, run init, dispatch `xa-cli-main` or `--call`. */
-export function xaAirM4bTrampStartIr(acc: unknown): unknown {
+/** Set up the native thread/heap and find xa-cli-main in the finished export table. */
+export function xaAirM4bTrampStartPrefixIr(acc: unknown): unknown {
   return xaAsm(
     acc,
     label("_start"),
@@ -14684,8 +14822,14 @@ export function xaAirM4bTrampStartIr(acc: unknown): unknown {
     leaRip(7n, "xa_exports_table"),
     leaRip(6n, "m4b_cstr_xa_cli_main"),
     call("rt_find_export"),
-    cmpRi(0n, 0n),
-    jcc("e", ".Lm4b_nocli"),
+    cmpRi(0n, 0n)
+  );
+}
+
+/** Call the custom CLI and preserve its exit status, profiling and GC-stat epilogue. */
+export function xaAirM4bTrampStartCustomIr(acc: unknown): unknown {
+  return xaAsm(
+    acc,
     movRr(7n, 0n),
     movRi(6n, 0n),
     movRr(2n, 4n),
@@ -14709,7 +14853,14 @@ export function xaAirM4bTrampStartIr(acc: unknown): unknown {
     jcc("ne", ".Lm4b_do_exit"),
     movRr(7n, 14n),
     sarRi(7n, 3n),
-    jmp(".Lm4b_do_exit"),
+    jmp(".Lm4b_do_exit")
+  );
+}
+
+/** Validate generic runtime flags and dispatch --call, --jit-aln, the REPL or compile daemon. */
+export function xaAirM4bTrampStartGenericIr(acc: unknown): unknown {
+  return xaAsm(
+    acc,
     label(".Lm4b_nocli"),
     call("rt_cli_validate_flags"),
     call("m4b_run_cli_call"),
@@ -14724,7 +14875,14 @@ export function xaAirM4bTrampStartIr(acc: unknown): unknown {
     movRrip(0n, "m4b_opt_gcstats"),
     cmpRi(0n, 0n),
     jcc("e", ".Lm4b_exit0"),
-    call("m4b_print_gc_stats"),
+    call("m4b_print_gc_stats")
+  );
+}
+
+/** Terminate with the selected status, or report startup heap mapping failure. */
+export function xaAirM4bTrampStartExitIr(acc: unknown): unknown {
+  return xaAsm(
+    acc,
     label(".Lm4b_exit0"),
     movRi(7n, 0n),
     label(".Lm4b_do_exit"),
@@ -16618,20 +16776,28 @@ export function xaAirM4bTrampShaniIr(acc: unknown): unknown {
   );
 }
 
-/** Concatenate all seven M4b x86-64 assembly trampoline blocks into a single forward IR list. */
-export function xaAirM4bTrampolineIr(): unknown {
+/** Assemble the startup path, leaving out the generic dispatcher only for a proven custom CLI export. */
+export function xaAirM4bTrampolineIrOpts(cliMainP: unknown): unknown {
+  const a0 = xaAirM4bTrampStartPrefixIr(null);
+  const a1 = xaAsm(a0, jcc("e", (al_truthy(cliMainP) ? ".Lm4b_exit0" : ".Lm4b_nocli")));
+  const a2 = xaAirM4bTrampStartCustomIr(a1);
+  const a3 = (al_truthy(cliMainP) ? a2 : xaAirM4bTrampStartGenericIr(a2));
+  const a4 = xaAirM4bTrampCliHelpersIr(xaAirM4bTrampStartExitIr(a3));
+  const a5 = (al_truthy(cliMainP) ? a4 : xaAirM4bTrampCliCallIr(a4));
   return reverse(
     (() => {
-      const __th_1 = null;
-      const __th_2 = xaAirM4bTrampStartIr(__th_1);
-      const __th_3 = xaAirM4bTrampCliHelpersIr(__th_2);
-      const __th_4 = xaAirM4bTrampCliCallIr(__th_3);
-      const __th_5 = xaAirM4bTrampCloIr(__th_4);
-      const __th_6 = xaAirM4bTrampTryUnwindIr(__th_5);
-      const __th_7 = xaAirM4bTrampParSbIr(__th_6);
-      return xaAirM4bTrampShaniIr(__th_7);
+      const __th_1 = a5;
+      const __th_2 = xaAirM4bTrampCloIr(__th_1);
+      const __th_3 = xaAirM4bTrampTryUnwindIr(__th_2);
+      const __th_4 = xaAirM4bTrampParSbIr(__th_3);
+      return xaAirM4bTrampShaniIr(__th_4);
     })()
   );
+}
+
+/** General-purpose trampoline layout used by JIT hosts and by template/self-test tooling. */
+export function xaAirM4bTrampolineIr(): unknown {
+  return xaAirM4bTrampolineIrOpts(null);
 }
 
 /**
@@ -17157,12 +17323,13 @@ export function xaAirM4bCompileInitProgramQs(cmod: unknown, topFn: unknown, sst:
   }
 }
 
-/** `xa-build-user-data` followed by the static image records `qsd` (nil when the module has none). */
+/** Build pooled AOT data, then append the separately laid-out static quote images when present. */
 export function xaAirM4bUserDataQs(mod: unknown, qsd: unknown): unknown {
+  const data = xaBuildUserDataPooled(mod);
   if ((qsd === null)) {
-    return xaBuildUserData(mod);
+    return data;
   } else {
-    return xaAppendFast(xaBuildUserData(mod), qsd);
+    return xaAppendFast(data, qsd);
   }
 }
 
@@ -17284,41 +17451,70 @@ export function xaAirM4bStaticRtRoots(): unknown {
     "rt_w1s_init_heap",
     "rt_freeze_const_globals",
     "rt_find_export",
-    "rt_b_format_sexp",
     "rt_write_cstr",
     "rt_write_all",
-    "rt_b_string_to_number",
-    "rt_b_number_to_string",
     "rt_w1s_str_from_cstr",
     "rt_b_cons",
     "rt_b_reverse",
-    "rt_b_parse_lisp",
-    "rt_cli_args_list",
-    "rt_b_car",
-    "rt_apply_list",
     "rt_cstr_to_num",
-    "rt_w2s_cstr_len",
+    "rt_b_f64",
     "rt_prim_oob",
     "rt_sb_stack_err",
     "rt_alloc",
     "rt_alloc_slow",
     "rt_rem_slot",
     "rt_w2p_alloc_vec_nil",
-    "rt_cli_file_arg",
-    "rt_cli_aln_file_arg",
-    "rt_cli_aln_manifest",
     "rt_cli_env_telemetry",
-    "rt_cli_validate_flags",
-    "rt_cli_run_repl",
-    "rt_cli_run_comp_daemon",
-    "rt_cli_emit_result",
     "rt_print_profile"
   ];
 }
 
+/** Runtime calls only the generic startup dispatcher emits; an exported xa-cli-main already owns argument handling. */
+export function xaAirM4bGenericCliRoots(): unknown {
+  return [
+    "rt_b_format_sexp",
+    "rt_b_string_to_number",
+    "rt_b_number_to_string",
+    "rt_b_parse_lisp",
+    "rt_cli_args_list",
+    "rt_b_car",
+    "rt_apply_list",
+    "rt_w2s_cstr_len",
+    "rt_cli_file_arg",
+    "rt_cli_aln_file_arg",
+    "rt_cli_aln_manifest",
+    "rt_cli_validate_flags",
+    "rt_cli_run_repl",
+    "rt_cli_run_comp_daemon",
+    "rt_cli_emit_result"
+  ];
+}
+
+/** Prove the startup lookup succeeds using the same export rules as xa-build-user-data, not mere name presence. */
+export function xaAirM4bMainExportP(cmod: unknown): unknown {
+  const nm = "xa-cli-main";
+  return (
+    al_truthy(xaSbHasP(nm, xaCmodXcmfuns(cmod)))
+      ? (
+        al_truthy(xaStrInListP(nm, xaCmodXcmfunord(cmod)))
+          ? (() => {
+            const exps = xaCmodXcmexports(cmod);
+            if ((exps === null)) {
+              return al_bool((xaSbGetVal(nm, xaCmodXcmlocals(cmod)) === null));
+            } else {
+              return xaStrInListP(nm, exps);
+            }
+          })()
+          : null
+      )
+      : null
+  );
+}
+
 /** Build the set of runtime functions directly called by M4b trampolines, quote/bignum init, and builtin closures for RT tree-shaking. */
 export function xaAirM4bExtraRootsOpts(cmod: unknown, bcloRefs: unknown, bcloTbl: unknown, usesJitP: unknown): unknown {
-  const r0a = xaAirM4bStaticRtRoots();
+  const base = xaAirM4bStaticRtRoots();
+  const r0a = (al_truthy(xaAirM4bMainExportP(cmod)) ? base : xaRevPrepend(xaAirM4bGenericCliRoots(), base));
   const r0 = (
     al_truthy(usesJitP)
       ? cons("rt_sandbox_worker_main", cons("rt_w2s_jit_cli_exec", cons("rt_w2s_jit_cli_cleanup", r0a)))
@@ -18298,7 +18494,11 @@ export function xaAirM4bSelectRtRawPrep(uRefs: unknown, cmod0b: unknown, usesJit
         ? cons("rt_b_cons", cons("rt_b_map_from_pairs", cons("rt_b_f64", cons("rt_cstr_to_num", er0))))
         : er0
     );
-    const roots = xaAirM4bUnbackedJitRoots(uRefs, bcloRefs0, extraRoots);
+    const roots = (
+      al_truthy(xaAirM4bMainExportP(cmod0b))
+        ? extraRoots
+        : xaAirM4bUnbackedJitRoots(uRefs, bcloRefs0, extraRoots)
+    );
     const fast = (
       ((index === null) || al_truthy(xaCmodSandboxP(cmod0b)))
         ? null
@@ -18393,11 +18593,12 @@ export function xaAirM4bStage2RtPrep(uRefs: unknown, cmod0b: unknown, usesJitP: 
   const rtData = nth(0n, raw);
   const rtRforms = nth(1n, raw);
   const rtFnLblMap = nth(3n, raw);
+  const cliMainP = ((!al_truthy(usesJitP)) ? xaAirM4bMainExportP(cmod0b) : null);
   const sst1a = (
-    ((!(prep === null)) && (!al_truthy(jitNoteP)))
+    ((!(prep === null)) && (!al_truthy(jitNoteP)) && al_equal(cliMainP, al_at(prep, 6n)))
       ? al_at(prep, 0n)
       : xaStreamAddIr(
-        xaAirM4bTrampolineIr(),
+        xaAirM4bTrampolineIrOpts(cliMainP),
         4194304n,
         xaStreamNew((al_truthy(jitNoteP) ? xaElfAirJitCodeOff() : 176n), null)
       )
@@ -19075,8 +19276,8 @@ export function xaAirM4bChkWaveWorker(task: unknown): unknown {
  * after the wave: the trampoline stream at the static code offset, the parsed non-PAL portable data records with their
  * builtin closures, the builtin closures of a module's data and quotes and of AIR data, the template index and the
  * template reachability closure of the roots every static ELF keeps (nil without complete templates). Transferring
- * them back costs the main thread far less than building them. `task` is (cmodp-or-nil ir-data-or-nil).
- * Returns #(trampoline-sst data-items cmod-bclos data-bclos visited index).
+ * them back costs the main thread far less than building them. `task` is (cmodp-or-nil ir-data-or-nil cli-main-p).
+ * Returns #(trampoline-sst data-items cmod-bclos data-bclos visited index cli-main-p).
  */
 export function xaAirM4bRtPrep(task: unknown): unknown {
   return xaAirM4bRtPrepIndex(task, xaCompTmplIndex(xaAirM4bTmplTexts()));
@@ -19086,11 +19287,12 @@ export function xaAirM4bRtPrep(task: unknown): unknown {
 export function xaAirM4bRtPrepIndex(task: unknown, index: unknown): unknown {
   const cmodp = nth(0n, task);
   const md = nth(1n, task);
+  const cliMainP = nth(2n, task);
   const bcloTbl = xaAirRtBcloTable();
   const pal = xaAirRtPalData();
   const li = xaAirM4bTmplLinkInfo(index, 0n, null, new Map());
   return [
-    xaStreamAddIr(xaAirM4bTrampolineIr(), 4194304n, xaStreamNew(176n, null)),
+    xaStreamAddIr(xaAirM4bTrampolineIrOpts(cliMainP), 4194304n, xaStreamNew(176n, null)),
     xaAirRtStaticDataItems(xaAirRtFullDataFormsPal(pal), xaAirM4bStaticPalLabels(pal), bcloTbl, null),
     ((cmodp === null) ? null : xaAirRtCollectBcloRefs(null, cmodp)),
     ((md === null) ? null : reverse(tail(xaAirRtScanSexpBclos(md, bcloTbl, new Map(), null)))),
@@ -19106,7 +19308,8 @@ export function xaAirM4bRtPrepIndex(task: unknown, index: unknown): unknown {
           index
         )
     ),
-    index
+    index,
+    cliMainP
   ];
 }
 
@@ -19261,7 +19464,7 @@ export function xaAirM4bFinishHmodPar(cmod0: unknown, topFn: unknown, prof: unkn
           : uTasks
       )
     );
-    const wave = xaAirM4bPmapFused(allTasks, sym("hfn"), chk, [null, modData]);
+    const wave = xaAirM4bPmapFused(allTasks, sym("hfn"), chk, [null, modData, xaAirM4bMainExportP(cmodp)]);
     const rawVec = head(wave);
     const prep = tail(wave);
     const topRaw = (al_truthy(hasTop) ? al_at(rawVec, kUser) : null);
@@ -19484,7 +19687,7 @@ export function xaCompileAirM4bCmodElfPlan(cmod0: unknown, prof: unknown, chk: u
               : uTasks
           )
         );
-        const wave = xaAirM4bPmapFused(allTasks, sym("def"), chk, [cmodp, null]);
+        const wave = xaAirM4bPmapFused(allTasks, sym("def"), chk, [cmodp, null, xaAirM4bMainExportP(cmodp)]);
         const rawVec = head(wave);
         const prep = tail(wave);
         const topRaw = (al_truthy(hasTop) ? al_at(rawVec, kUser) : null);
@@ -19599,7 +19802,7 @@ export function xaAirM4bFinishHmod(cmod0: unknown, topFn: unknown, prof: unknown
       : xaAirM4bMergeBclos(bcloRefs, xaAirRtCollectBcloRefs(null, modf))
   );
   const rtdata = xaAirM4bRtDataOpts(bcloRefsF, jitSyms);
-  const udata = xaBuildUserData(modf);
+  const udata = xaBuildUserDataPooled(modf);
   return xaStreamFinishElfOpts(
     sstf,
     rtdata,
@@ -19756,7 +19959,7 @@ export function xaAirPrepCmodMt(forms: unknown, capsStr: unknown, shk: unknown, 
       : (al_truthy(needsPlp) ? needsPlp : al_bool((!((hmask & 96n) === 0n))))
   );
   const pforms = xaPrepFormsOpts(uforms, needEmbed, null);
-  const stdRoots0a = xaAirStdRoots(true, hmask, null);
+  const stdRoots0a = xaAirStdRoots(true, (al_truthy(shk) ? 0n : hmask), null);
   const stdRoots0 = (al_truthy(needsPlp) ? cons("xa-std-proper-list-p", stdRoots0a) : stdRoots0a);
   const mod0a = xaCmodNew();
   const xcmo2 = [o2, null, null, cflags];
@@ -19815,7 +20018,7 @@ export function xaObjRtExtraRoots(libP: unknown, hasFfiP: unknown, bcloFlbls: un
     "rt_pal_exit"
   ];
   const ffiRoots = (
-    (al_truthy(libP) || al_truthy(hasFfiP))
+    al_truthy(hasFfiP)
       ? [
         "rt_ffi_i64_to_val",
         "rt_ffi_u64_to_val",
@@ -19846,7 +20049,9 @@ export function xaObjRtExtraRoots(libP: unknown, hasFfiP: unknown, bcloFlbls: un
         "rt_lib_shutdown",
         "rt_lib_last_error",
         "rt_lib_init_globals_on_tc",
-        "rt_lib_tc_destroy"
+        "rt_lib_tc_destroy",
+        "rt_ffi_cleanup_unwind",
+        "rt_ffi_set_last_err_val"
       ]
       : ["rt_init_main_tc"]
   );
@@ -20390,7 +20595,7 @@ export function xaObjFinishX64(cmod0: unknown, lmod: unknown, topFn: unknown, fn
   const bcloRefs1 = xaAirM4bMergeBclos(bcloRefs0, xaAirRtCollectBcloRefs(rtMod, cmod0));
   const rtModData = xaAirModData(rtMod);
   const rtDm = xaAirBuildDataMapLoop(rtModData, new Map());
-  const cmod1 = xaAirPreinternDataLoop(rtModData, cmod0);
+  const cmod1 = cmod0;
   const ur = xaObjX64CompileFnsTd(xaAirModFuncs(lmod), fnLblMap, dataMap, cmod1, raTgt, tgtDesc, null);
   const cmod2 = head(ur);
   const uIrs = tail(ur);
@@ -20434,7 +20639,7 @@ export function xaObjFinishX64(cmod0: unknown, lmod: unknown, topFn: unknown, fn
     49n
   );
   const rtBssLabels = tail(tail(rtSplit));
-  const udata0 = xaBuildUserData(modf);
+  const udata0 = xaBuildUserDataPooled(modf);
   const udata = (al_truthy(saSlotsP) ? xaAppendFast(udata0, xaObjX64SaAnchorData()) : udata0);
   const ncode = xaNormInsts(codeAll);
   const ndata = xaNormInsts(xaAppendFast(head(rtSplit), udata));
@@ -20525,7 +20730,7 @@ export function xaObjFinishA64(cmod0: unknown, lmod: unknown, topFn: unknown, fn
   const bcloFlbls = xaBeA64CollectBcloFlbls(bcloRefs0, bcloTbl, null);
   const cbs = xaFfiCollectCallbacks(cmod0);
   const hasFfi = (al_bool((!(exps === null))) || (al_bool((!(exts === null))) || al_bool((!(cbs === null)))));
-  const usesJitP = xaAirRtModUsesJitP(lmod);
+  const usesJitP = xaAirM4bModUsesJitP(lmod, bcloRefs0);
   const extraRoots = xaObjA64JitRoots(usesJitP, xaObjA64DarwinMainRoots(appleP, libP, xaObjRtRootsFor(cmod0, libP, hasFfi, bcloFlbls)));
   const rtPr = xaAirRtShakenModAndLblMapOpts(tgtDesc, lmod, extraRoots, null);
   const rtMod = head(rtPr);
@@ -20533,7 +20738,7 @@ export function xaObjFinishA64(cmod0: unknown, lmod: unknown, topFn: unknown, fn
   const bcloRefs1 = xaBeA64MergeBclos(bcloRefs0, xaAirRtCollectBcloRefs(rtMod, cmod0));
   const rtModData = xaAirModData(rtMod);
   const rtDm = xaBeA64BuildDataMapLoop(rtModData, new Map());
-  const cmod1 = xaAirPreinternDataLoop(rtModData, cmod0);
+  const cmod1 = cmod0;
   const raTgt = xaAirRaTargetA64();
   const ur = xaObjA64CompileFns(xaAirModFuncs(lmod), fnLblMap, dataMap, cmod1, raTgt, null);
   const cmod2 = head(ur);
@@ -20574,7 +20779,7 @@ export function xaObjFinishA64(cmod0: unknown, lmod: unknown, topFn: unknown, fn
     xaObjFlattenIrsRev(uIrs, null),
     initIr
   ], null);
-  const udata0 = xaBeA64X86dataToA64Loop(xaBuildUserData(modf), null);
+  const udata0 = xaBeA64X86dataToA64Loop(xaBuildUserDataPooled(modf), null);
   const udata = (al_truthy(saP) ? xaAppendFast(udata0, xaObjA64SaAnchorData()) : udata0);
   const rtDataPal = xaBeA64RtDataPal(appleP);
   const jitSyms = xaObjA64JitSyms(usesJitP, rtLblMap, trampIr, rtIrs, xaAppendFast(xaBeA64RtDataForOpts(bcloRefs, null), rtDataPal));
