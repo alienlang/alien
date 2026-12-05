@@ -530,7 +530,8 @@ xa_air_rt_w2s_guard_routines() ->
                 'let',
                 [[sb, i64, ['tc-load', sandbox]]],
                 ['if', ['==', sb, 0], [tailcall, "rt_w2s_error_uncaught", argc, argv]],
-                ['if', ['<=', argc, 0], [tailcall, "rt_fatal_str", [data, "rt_d_w2s_msg_sb_err"]]],
+                ['if', ['<=', argc, 0], [tailcall, "rt_fatal_str", [data, "rt_d_msg_error"]]],
+                ['if', ['>', argc, 1], [tailcall, "rt_w2s_error_join_fatal", argc, argv]],
                 [
                     'let*',
                     [[msg, val, [load, val, argv, 0]], [tg, i64, ['and', ['val->i64', msg], 7]]],
@@ -555,6 +556,72 @@ xa_air_rt_w2s_guard_routines() ->
         ],
         [
             routine,
+            "rt_w2s_error_join_fatal",
+            [[argc, i64], [argv, ptr]],
+            '->',
+            nil,
+            [attrs, noguard, noreturn],
+            ['let', [[s, val, [call, "rt_w2s_error_join", argc, argv]]], [tailcall, "rt_fatal_str", s]]
+        ],
+        [
+            routine,
+            "rt_w2s_error_join",
+            [[argc, i64], [argv, ptr]],
+            '->',
+            [val],
+            ['if', ['<=', argc, 0], [ret, [data, "rt_d_msg_error"]]],
+            [
+                'let',
+                [[av, i64, ['ptr->i64', argv]], [i, i64, 0]],
+                [
+                    'if',
+                    ['==', ['tc-load', sandbox], 2],
+                    [
+                        while,
+                        ['<', i, argc],
+                        [
+                            'let',
+                            [[tg, i64, ['and', ['val->i64', [loadx, val, ['i64->ptr', av], i, 8, 0]], 7]]],
+                            [
+                                'if',
+                                ['and', ['!=', tg, 0], ['!=', tg, 2], ['!=', tg, 3], ['!=', tg, 7]],
+                                [ret, [data, "rt_d_w2s_msg_sb_err"]]
+                            ]
+                        ],
+                        ['set!', i, ['+', i, 1]]
+                    ]
+                ],
+                [
+                    'let',
+                    [[acc, val, [call, "rt_w2s_error_part", [load, val, ['i64->ptr', av], 0]]], [j, i64, 1]],
+                    [
+                        while,
+                        ['<', j, argc],
+                        [
+                            'let*',
+                            [
+                                [sp, val, [call, "rt_str_append2", acc, [data, "rt_d_sp"]]],
+                                [part, val, [call, "rt_w2s_error_part", [loadx, val, ['i64->ptr', av], j, 8, 0]]]
+                            ],
+                            ['set!', acc, [call, "rt_str_append2", sp, part]]
+                        ],
+                        ['set!', j, ['+', j, 1]]
+                    ],
+                    [ret, acc]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_w2s_error_part",
+            [[x, val]],
+            '->',
+            [val],
+            ['if', ['==', ['and', ['val->i64', x], 7], 2], [ret, x]],
+            [tailcall, "rt_b_format_sexp", x]
+        ],
+        [
+            routine,
             "rt_w2s_error_uncaught",
             [[argc, i64], [argv, ptr]],
             '->',
@@ -569,21 +636,7 @@ xa_air_rt_w2s_guard_routines() ->
                     ['!=', act_catch, 0],
                     [
                         'let',
-                        [[msg, val, [data, "rt_d_msg_user"]]],
-                        [
-                            'if',
-                            ['>', argc, 0],
-                            [
-                                'let',
-                                [[a0, val, [load, val, argv, 0]]],
-                                [
-                                    'if',
-                                    ['==', ['and', ['val->i64', a0], 7], 2],
-                                    ['set!', msg, a0],
-                                    ['set!', msg, [call, "rt_b_format_sexp", a0]]
-                                ]
-                            ]
-                        ],
+                        [[msg, val, [call, "rt_w2s_error_join", argc, argv]]],
                         [
                             'let',
                             [[av, ptr, [alloca, 8]]],
@@ -602,6 +655,7 @@ xa_air_rt_w2s_guard_routines() ->
                 'let',
                 [[av_i, i64, ['ptr->i64', argv]], [i, i64, 0]],
                 ['call-void', "rt_write_cstr", 2, [data, "rt_d_err_pfx"]],
+                ['if', ['<=', argc, 0], ['call-void', "rt_write_cstr", 2, [data, "rt_d_msg_error"]]],
                 [
                     while,
                     ['<', i, argc],

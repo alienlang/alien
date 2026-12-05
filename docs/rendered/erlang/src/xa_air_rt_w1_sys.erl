@@ -10168,6 +10168,61 @@ xa_air_rt_w1s_unix_routines() ->
         ],
         [
             routine,
+            "rt_w1s_shm_wait_resp",
+            [[base, i64], [old, i64], [deadline, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'let',
+                [[bp, ptr, ['i64->ptr', base]], [ts, ptr, [alloca, 16]], [spin, i64, 0]],
+                [
+                    while,
+                    ['<', spin, 4000],
+                    ['if', ['!=', [zext, i64, ['load-acq', i32, bp, 44]], old], [ret, 1]],
+                    [
+                        'if',
+                        ['!=', ['and', [zext, i64, ['load-acq', i32, bp, 12]], 1], 0],
+                        [ret, ['if', ['!=', [zext, i64, ['load-acq', i32, bp, 44]], old], 1, 2]]
+                    ],
+                    ['spin-hint'],
+                    ['set!', spin, ['+', spin, 1]]
+                ],
+                ['if', ['<=', deadline, 0], [ret, 0]],
+                [
+                    while,
+                    ['==', 1, 1],
+                    ['store-rel', i32, bp, 52, [trunc, i32, 1]],
+                    [fence],
+                    [
+                        'if',
+                        ['!=', [zext, i64, ['load-acq', i32, bp, 44]], old],
+                        [progn, ['store-rel', i32, bp, 52, [trunc, i32, 0]], [ret, 1]]
+                    ],
+                    [
+                        'if',
+                        ['!=', ['and', [zext, i64, ['load-acq', i32, bp, 12]], 1], 0],
+                        [
+                            progn,
+                            ['store-rel', i32, bp, 52, [trunc, i32, 0]],
+                            [ret, ['if', ['!=', [zext, i64, ['load-acq', i32, bp, 44]], old], 1, 2]]
+                        ]
+                    ],
+                    [
+                        'let',
+                        [[left, i64, ['-', deadline, [call, "rt_w1s_now_ns"]]]],
+                        ['if', ['<=', left, 0], [progn, ['store-rel', i32, bp, 52, [trunc, i32, 0]], [ret, 0]]],
+                        [store, i64, ts, 0, [sdiv, left, 1000000000]],
+                        [store, i64, ts, 8, [srem, left, 1000000000]],
+                        ['sys-void', futex, ['+', base, 44], 0, old, ['ptr->i64', ts], 0, 0],
+                        ['store-rel', i32, bp, 52, [trunc, i32, 0]]
+                    ]
+                ],
+                [ret, 0]
+            ]
+        ],
+        [
+            routine,
             "rt_b_shm_ring_call",
             [[h, val], [req, val], [timeout_ms, val]],
             '->',
@@ -10175,12 +10230,7 @@ xa_air_rt_w1s_unix_routines() ->
             ['call-void', "rt_w1s_shm_sb_chk"],
             [
                 'let',
-                [
-                    [hw, i64, ['val->i64', h]],
-                    [rw, i64, ['val->i64', req]],
-                    [tw, i64, ['val->i64', timeout_ms]],
-                    [ts, ptr, [alloca, 16]]
-                ],
+                [[hw, i64, ['val->i64', h]], [rw, i64, ['val->i64', req]], [tw, i64, ['val->i64', timeout_ms]]],
                 [
                     'if',
                     ['or', ['!=', ['and', hw, 7], 0], ['!=', ['and', tw, 7], 0]],
@@ -10193,7 +10243,25 @@ xa_air_rt_w1s_unix_routines() ->
                     ['if', ['or', ['<', hi, 64], ['<', tmo, 0], ['>', tmo, 3600000]], [ret, [nil]]],
                     [
                         'let',
-                        [[slot, i64, ['and', hi, 63]], [base, i64, 0], [msize, i64, 0]],
+                        [[slot, i64, ['and', hi, 63]], [base, i64, 0], [msize, i64, 0], [deadline, i64, 0]],
+                        [
+                            'if',
+                            ['>', tmo, 0],
+                            [
+                                'let',
+                                [[now, i64, [call, "rt_w1s_now_ns"]]],
+                                [
+                                    'if',
+                                    ['>=', now, 0],
+                                    [
+                                        'let-mv',
+                                        [[dl, i64], [ovf, b1]],
+                                        ['add-ovf', now, ['*', tmo, 1000000]],
+                                        ['if', ovf, ['set!', deadline, 0], ['set!', deadline, dl]]
+                                    ]
+                                ]
+                            ]
+                        ],
                         ['call-void', "rt_w1s_ux_lock"],
                         [
                             'let',
@@ -10217,8 +10285,7 @@ xa_air_rt_w1s_unix_routines() ->
                                 [req_cap, i64, [zext, i64, [load, i32, bp, 20]]],
                                 [resp_off, i64, [zext, i64, [load, i32, bp, 24]]],
                                 [resp_cap, i64, [zext, i64, [load, i32, bp, 28]]],
-                                [ro, i64, ['-', rw, 2]],
-                                [rlen, i64, [load, i64, ['i64->ptr', ro], 8]]
+                                [rlen, i64, [load, i64, ['i64->ptr', ['-', ['val->i64', req], 2]], 8]]
                             ],
                             [
                                 'if',
@@ -10234,128 +10301,64 @@ xa_air_rt_w1s_unix_routines() ->
                                 [progn, ['call-void', "rt_w1s_shm_release", slot], [ret, [nil]]]
                             ],
                             [
-                                'if',
-                                ['>', rlen, 0],
-                                [memcpy, ['i64->ptr', ['+', base, req_off]], ['i64->ptr', ['+', ro, 16]], rlen]
-                            ],
-                            [store, i32, bp, 36, [trunc, i32, rlen]],
-                            [
-                                'let*',
+                                'let',
                                 [
-                                    [expected_resp, i64, [zext, i64, ['load-acq', i32, bp, 44]]],
                                     [cur_req, i64, [zext, i64, [load, i32, bp, 32]]],
-                                    [new_req, i64, ['and', ['+', cur_req, 1], 4294967295]],
-                                    [got, i64, 0],
-                                    [closed, i64, 0]
-                                ],
-                                ['store-rel', i32, bp, 32, [trunc, i32, new_req]],
-                                [fence],
-                                [
-                                    'if',
-                                    ['!=', [zext, i64, ['load-acq', i32, bp, 40]], 0],
-                                    ['sys-void', futex, ['+', base, 32], 1, 1, 0, 0, 0]
-                                ],
-                                [
-                                    'let',
-                                    [[spin, i64, 0]],
-                                    [
-                                        while,
-                                        ['<', spin, 4000],
-                                        [
-                                            'if',
-                                            ['!=', [zext, i64, ['load-acq', i32, bp, 44]], expected_resp],
-                                            [progn, ['set!', got, 1], [break]]
-                                        ],
-                                        [
-                                            'if',
-                                            ['!=', ['and', [zext, i64, ['load-acq', i32, bp, 12]], 1], 0],
-                                            [
-                                                progn,
-                                                [
-                                                    'if',
-                                                    ['!=', [zext, i64, ['load-acq', i32, bp, 44]], expected_resp],
-                                                    ['set!', got, 1],
-                                                    ['set!', closed, 1]
-                                                ],
-                                                [break]
-                                            ]
-                                        ],
-                                        ['spin-hint'],
-                                        ['set!', spin, ['+', spin, 1]]
-                                    ]
+                                    [cur_resp, i64, [zext, i64, ['load-acq', i32, bp, 44]]]
                                 ],
                                 [
                                     'if',
-                                    ['and', ['==', got, 0], ['==', closed, 0], ['>', tmo, 0]],
+                                    ['!=', cur_resp, cur_req],
                                     [
                                         'let',
-                                        [[now, i64, [call, "rt_w1s_now_ns"]]],
+                                        [[wd, i64, [call, "rt_w1s_shm_wait_resp", base, cur_resp, deadline]]],
                                         [
                                             'if',
-                                            ['>=', now, 0],
-                                            [
-                                                'let',
-                                                [[deadline, i64, 0], [dl_ok, i64, 1]],
-                                                [
-                                                    'let-mv',
-                                                    [[dl, i64], [ovf, b1]],
-                                                    ['add-ovf', now, ['*', tmo, 1000000]],
-                                                    ['if', ovf, ['set!', dl_ok, 0], ['set!', deadline, dl]]
-                                                ],
-                                                [
-                                                    'if',
-                                                    ['!=', dl_ok, 0],
-                                                    [
-                                                        while,
-                                                        ['==', 1, 1],
-                                                        ['store-rel', i32, bp, 52, [trunc, i32, 1]],
-                                                        [fence],
-                                                        [
-                                                            'if',
-                                                            ['!=', [zext, i64, ['load-acq', i32, bp, 44]], expected_resp],
-                                                            [progn, ['store-rel', i32, bp, 52, [trunc, i32, 0]], ['set!', got, 1], [break]]
-                                                        ],
-                                                        [
-                                                            'if',
-                                                            ['!=', ['and', [zext, i64, ['load-acq', i32, bp, 12]], 1], 0],
-                                                            [
-                                                                progn,
-                                                                ['store-rel', i32, bp, 52, [trunc, i32, 0]],
-                                                                ['if', ['!=', [zext, i64, ['load-acq', i32, bp, 44]], expected_resp], ['set!', got, 1]],
-                                                                [break]
-                                                            ]
-                                                        ],
-                                                        [
-                                                            'let',
-                                                            [[left, i64, ['-', deadline, [call, "rt_w1s_now_ns"]]]],
-                                                            ['if', ['<=', left, 0], [progn, ['store-rel', i32, bp, 52, [trunc, i32, 0]], [break]]],
-                                                            [store, i64, ts, 0, [sdiv, left, 1000000000]],
-                                                            [store, i64, ts, 8, [srem, left, 1000000000]],
-                                                            ['sys-void', futex, ['+', base, 44], 0, expected_resp, ['ptr->i64', ts], 0, 0],
-                                                            ['store-rel', i32, bp, 52, [trunc, i32, 0]],
-                                                            [
-                                                                'if',
-                                                                ['!=', [zext, i64, ['load-acq', i32, bp, 44]], expected_resp],
-                                                                [progn, ['set!', got, 1], [break]]
-                                                            ],
-                                                            ['if', ['!=', ['and', [zext, i64, ['load-acq', i32, bp, 12]], 1], 0], [break]]
-                                                        ]
-                                                    ]
-                                                ]
-                                            ]
+                                            ['or', ['!=', wd, 1], ['!=', [zext, i64, ['load-acq', i32, bp, 44]], cur_req]],
+                                            [progn, ['call-void', "rt_w1s_shm_release", slot], [ret, [nil]]]
                                         ]
                                     ]
                                 ],
-                                ['if', ['==', got, 0], [progn, ['call-void', "rt_w1s_shm_release", slot], [ret, [nil]]]],
+                                [
+                                    'if',
+                                    ['>', rlen, 0],
+                                    [
+                                        memcpy,
+                                        ['i64->ptr', ['+', base, req_off]],
+                                        ['i64->ptr', ['+', ['-', ['val->i64', req], 2], 16]],
+                                        rlen
+                                    ]
+                                ],
+                                [store, i32, bp, 36, [trunc, i32, rlen]],
                                 [
                                     'let',
-                                    [[resp_len, i64, [zext, i64, ['load-acq', i32, bp, 48]]]],
-                                    ['if', ['u>', resp_len, resp_cap], [progn, ['call-void', "rt_w1s_shm_release", slot], [ret, [nil]]]],
+                                    [[new_req, i64, ['and', ['+', cur_req, 1], 4294967295]]],
+                                    ['store-rel', i32, bp, 32, [trunc, i32, new_req]],
+                                    [fence],
+                                    [
+                                        'if',
+                                        ['!=', [zext, i64, ['load-acq', i32, bp, 40]], 0],
+                                        ['sys-void', futex, ['+', base, 32], 1, 1, 0, 0, 0]
+                                    ],
                                     [
                                         'let',
-                                        [[out, val, [call, "rt_w1s_str_from_buf", ['+', base, resp_off], resp_len]]],
-                                        ['call-void', "rt_w1s_shm_release", slot],
-                                        [ret, out]
+                                        [[wr, i64, [call, "rt_w1s_shm_wait_resp", base, cur_req, deadline]]],
+                                        [
+                                            'if',
+                                            ['or', ['!=', wr, 1], ['!=', [zext, i64, ['load-acq', i32, bp, 44]], new_req]],
+                                            [progn, ['call-void', "rt_w1s_shm_release", slot], [ret, [nil]]]
+                                        ],
+                                        [
+                                            'let',
+                                            [[resp_len, i64, [zext, i64, ['load-acq', i32, bp, 48]]]],
+                                            ['if', ['u>', resp_len, resp_cap], [progn, ['call-void', "rt_w1s_shm_release", slot], [ret, [nil]]]],
+                                            [
+                                                'let',
+                                                [[out, val, [call, "rt_w1s_str_from_buf", ['+', base, resp_off], resp_len]]],
+                                                ['call-void', "rt_w1s_shm_release", slot],
+                                                [ret, out]
+                                            ]
+                                        ]
                                     ]
                                 ]
                             ]

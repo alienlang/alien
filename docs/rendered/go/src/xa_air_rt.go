@@ -5256,6 +5256,7 @@ func xaAirRtCoreData() any {
 		[]any{alSym("data"), "rt_d_type_pid", "string", "pid"},
 		[]any{alSym("data"), "rt_d_type_struct", "string", "struct"},
 		[]any{alSym("data"), "rt_d_msg_user", "string", "Runtime error"},
+		[]any{alSym("data"), "rt_d_msg_error", "string", "error"},
 		[]any{alSym("data"), "rt_d_msg_type", "string", "Runtime type error\n"},
 		[]any{
 			alSym("data"),
@@ -8916,6 +8917,87 @@ func xaAirRtCoreNumRoutines() any {
 					[]any{alSym("ret"), alSym("acc")},
 				},
 			},
+		},
+		[]any{
+			alSym("routine"),
+			"rt_add2_fold",
+			[]any{[]any{alSym("a"), alSym("val")}, []any{alSym("b"), alSym("val")}},
+			alSym("->"),
+			[]any{alSym("val")},
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("if"),
+				[]any{
+					alSym("and"),
+					[]any{alSym("!="), []any{alSym("call"), "rt_variadic_f64p", alSym("a")}, 0},
+					[]any{alSym("=="), []any{alSym("call"), "rt_variadic_f64p", alSym("b")}, 0},
+				},
+				[]any{
+					alSym("progn"),
+					[]any{
+						alSym("call-void"),
+						"rt_err_expects",
+						[]any{alSym("data"), "rt_d_ef_f64"},
+						[]any{alSym("val->i64"), alSym("b")},
+					},
+					[]any{alSym("ret"), []any{nil}},
+				},
+			},
+			[]any{alSym("tailcall"), "rt_add2", alSym("a"), alSym("b")},
+		},
+		[]any{
+			alSym("routine"),
+			"rt_sub2_fold",
+			[]any{[]any{alSym("a"), alSym("val")}, []any{alSym("b"), alSym("val")}},
+			alSym("->"),
+			[]any{alSym("val")},
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("if"),
+				[]any{
+					alSym("and"),
+					[]any{alSym("!="), []any{alSym("call"), "rt_variadic_f64p", alSym("a")}, 0},
+					[]any{alSym("=="), []any{alSym("call"), "rt_variadic_f64p", alSym("b")}, 0},
+				},
+				[]any{
+					alSym("progn"),
+					[]any{
+						alSym("call-void"),
+						"rt_err_expects",
+						[]any{alSym("data"), "rt_d_ef_f64"},
+						[]any{alSym("val->i64"), alSym("b")},
+					},
+					[]any{alSym("ret"), []any{nil}},
+				},
+			},
+			[]any{alSym("tailcall"), "rt_sub2", alSym("a"), alSym("b")},
+		},
+		[]any{
+			alSym("routine"),
+			"rt_mul2_fold",
+			[]any{[]any{alSym("a"), alSym("val")}, []any{alSym("b"), alSym("val")}},
+			alSym("->"),
+			[]any{alSym("val")},
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("if"),
+				[]any{
+					alSym("and"),
+					[]any{alSym("!="), []any{alSym("call"), "rt_variadic_f64p", alSym("a")}, 0},
+					[]any{alSym("=="), []any{alSym("call"), "rt_variadic_f64p", alSym("b")}, 0},
+				},
+				[]any{
+					alSym("progn"),
+					[]any{
+						alSym("call-void"),
+						"rt_err_expects",
+						[]any{alSym("data"), "rt_d_ef_f64"},
+						[]any{alSym("val->i64"), alSym("b")},
+					},
+					[]any{alSym("ret"), []any{nil}},
+				},
+			},
+			[]any{alSym("tailcall"), "rt_mul2", alSym("a"), alSym("b")},
 		},
 	}
 }
@@ -17018,6 +17100,11 @@ func xaAirRtCoreVecIoRoutines() any {
 				},
 				[]any{alSym("call-void"), "rt_write_cstr", 2, []any{alSym("data"), "rt_d_err_pfx"}},
 				[]any{
+					alSym("if"),
+					[]any{alSym("<="), alSym("argc"), 0},
+					[]any{alSym("call-void"), "rt_write_cstr", 2, []any{alSym("data"), "rt_d_msg_error"}},
+				},
+				[]any{
 					alSym("while"),
 					[]any{alSym("<"), alSym("i"), alSym("argc")},
 					[]any{
@@ -17886,6 +17973,7 @@ func xaAirRtVariadicRtP(nm any) any {
 		alEqual(nm, "rt_b_funcall") ||
 		alEqual(nm, "rt_b_apply") ||
 		alEqual(nm, "rt_b_fx_sub_v") ||
+		alEqual(nm, "rt_b_map_new") ||
 		alEqual(nm, "rt_b_xa_jit_sandbox") ||
 		alEqual(nm, "rt_b_xa_jit_sandbox_stats") ||
 		alEqual(nm, "rt_b_xa_jit_sandbox_isolated"))
@@ -18098,6 +18186,7 @@ func xaAirRtBcloTable() any {
 			[]any{"vec_len", 1},
 			[]any{"vecp", 1},
 			[]any{"make_map", 0},
+			[]any{"map", -1, "rt_b_map_new"},
 			[]any{"map_get", 2},
 			[]any{"map_put", 3},
 			[]any{"map_has", 2},

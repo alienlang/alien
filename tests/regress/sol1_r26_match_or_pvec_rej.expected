@@ -1,0 +1,1 @@
+COMPILE-ERROR: argument to vec-len expected vec, got (or (opt i64) (pvec i64))

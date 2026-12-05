@@ -1714,11 +1714,13 @@
 ;; Task boundary (pmap, pmap-vec, pfold, force, par-let): like the compiled runtime's task barrier a (return-val ...) inside a task body
 ;; cannot unwind into the caller's catch-return; it raises "return-val outside catch-return" (a plain error) instead. This is a flag in
 ;; the evaluator state (not a native catch-return record, so deep pmap recursion does not use up the catch-return table): set while a
-;; task body runs, cleared inside a catch-return of that body, checked by return-val.
+;; task body runs, cleared inside a catch-return of that body, checked by return-val. Like a compiled task, the body also starts with
+;; a fresh with-arena budget (the 64-level limit is per task, not inherited from the caller's open scopes).
 (def xae-apply-task (fn args genv) (!io !fs !net !exec !actors !jit !try)
-  (let ((b0 (xae-genv-barrier genv)))
-    (bind (v ng) (xae-apply-tail fn args (xae-genv-with-barrier genv t))
-      (values v (xae-genv-with-barrier ng b0)))))
+  (let ((b0 (xae-genv-barrier genv))
+        (a0 (xae-genv-arena-depth genv)))
+    (bind (v ng) (xae-apply-tail fn args (xae-genv-with-arena-depth (xae-genv-with-barrier genv t) 0))
+      (values v (xae-genv-with-arena-depth (xae-genv-with-barrier ng b0) a0)))))
 
 ;; Applies a parallel-task body in non-tail position under both the recursion-depth cap and task barrier.
 (def xae-apply-task-nt (fn args genv) (!io !fs !net !exec !actors !jit !try)
@@ -1873,11 +1875,13 @@
           (not (has (xae-genv-bindings genv) tst))))
     (t nil)))
 
-;; Preserve the task barrier for par-let and use the same parallel lexical binding rules as let.
+;; Preserve the task barrier for par-let and use the same parallel lexical binding rules as let; each binding runs as a
+;; task with a fresh with-arena budget.
 (def xae-eval-par-let-bnds-d (bnds lenv genv (d i64)) (!io !fs !net !exec !actors !jit !try)
-  (let ((b0 (xae-genv-barrier genv)))
-    (bind (body-env ng) (xae-eval-let-bnds-d bnds lenv (xae-genv-with-barrier genv t) d lenv nil "par-let")
-      (values body-env (xae-genv-with-barrier ng b0)))))
+  (let ((b0 (xae-genv-barrier genv))
+        (a0 (xae-genv-arena-depth genv)))
+    (bind (body-env ng) (xae-eval-let-bnds-d bnds lenv (xae-genv-with-arena-depth (xae-genv-with-barrier genv t) 0) d lenv nil "par-let")
+      (values body-env (xae-genv-with-arena-depth (xae-genv-with-barrier ng b0) a0)))))
 
 ;; Evaluates a catch-return block, clearing the task barrier inside and restoring depth/type-check/barrier/arena state on exit.
 (def xae-eval-catch (body lenv genv) (!io !fs !net !exec !actors !jit !try)
@@ -2814,9 +2818,10 @@
               (xae-raise "Type error: pid expects 1 type argument")
               (xae-validate-type-expr-list args nil)))
            ((equal s "or")
-            (if (fx< n 2)
-              (xae-raise "Type error: or expects at least 2 type arguments")
-              (xae-validate-union-members-shape args)))
+            (cond
+              ((fx< n 2) (xae-raise "Type error: or expects at least 2 type arguments"))
+              ((not (xae-union-has-nonnil-p args)) (xae-raise "Type error: union type or cannot contain only nil"))
+              (t (xae-validate-union-members-shape args))))
            ((equal s "values")
             (cond
               ((not allow-val)
@@ -3152,6 +3157,22 @@
     done
     (xae-alias-check-all (cdr names) (xae-alias-check-dfs (car names) (map) done smap) smap)))
 
+;; True when a closed union's member list has a non-nil member: `nil` only spells nullability, so the
+;; all-nil `(or nil nil)` names no type and is rejected exactly as the compiler rejects it.
+(def xae-union-has-nonnil-p (xs) -> bool
+  (cond
+    ((not (pairp xs)) nil)
+    ((not (null (car xs))) t)
+    (t (xae-union-has-nonnil-p (cdr xs)))))
+
+;; Non-nil members of a closed union's member list, in order: a `nil` member only marks the union nullable, so a
+;; type-shape test checks the other members alone (`(or nil i64)` is a type, exactly as in the compiler).
+(def xae-union-nonnil-members (xs acc) -> list
+  (cond
+    ((not (pairp xs)) (reverse acc))
+    ((null (car xs)) (xae-union-nonnil-members (cdr xs) acc))
+    (t (xae-union-nonnil-members (cdr xs) (cons (car xs) acc)))))
+
 ;; Validates closed-union members: the nullable `nil` member is allowed, every other member is an ordinary
 ;; type argument (so a !unique member is rejected like any other nested uniqueness annotation).
 (def xae-validate-union-members (xs smap tpset effset)
@@ -3263,9 +3284,10 @@
               (xae-raise "Type error: pid expects 1 type argument")
               (xae-validate-type-expr (car args) smap tpset effset t nil)))
            ((equal s "or")
-            (if (fx< n 2)
-              (xae-raise "Type error: or expects at least 2 type arguments")
-              (xae-validate-union-members args smap tpset effset)))
+            (cond
+              ((fx< n 2) (xae-raise "Type error: or expects at least 2 type arguments"))
+              ((not (xae-union-has-nonnil-p args)) (xae-raise "Type error: union type or cannot contain only nil"))
+              (t (xae-validate-union-members args smap tpset effset))))
            ((equal s "values")
             (cond
               ((not allow-val)
@@ -3696,7 +3718,8 @@
          ((equal s "pid")
           (and (fx= n 1) (xae-type-expr-p (car args) smap tpset)))
          ((equal s "or")
-          (and (fx>= n 2) (xae-type-expr-list-p args smap tpset)))
+          (and (fx>= n 2) (xae-union-has-nonnil-p args)
+               (xae-type-expr-list-p (xae-union-nonnil-members args nil) smap tpset)))
          ((or (equal s "values") (equal s "tuple"))
           (and (fx>= n 1) (xae-type-expr-list-p args smap tpset)))
          ((equal s "struct")
@@ -3757,12 +3780,30 @@
              (equal s "pairp") (equal s "vecp") (equal s "pvecp") (equal s "mapp")
              (equal s "numberp") (equal s "stringp") (equal s "symbolp")))))
 
-;; True for a well-formed closed-union type expression, so a `-> (list (or i64 str))` annotation is never mistaken
-;; for a `(T pred)` return refinement just because `or` also heads refinement predicates.
-(def xae-or-type-expr-p (p0 smap tpset) -> bool
+;; True when a form is headed by the symbol `or`, which spells both a closed union type and a predicate disjunction.
+(def xae-or-head-p (p0) -> bool
   (and (pairp p0) (symbolp (car p0)) (not (null (car p0)))
-       (equal (string-downcase (str (car p0))) "or")
-       (xae-type-expr-p p0 smap tpset)))
+       (equal (string-downcase (str (car p0))) "or")))
+
+;; True when every member of a closed union's member list reads as a union member type: `nil` (nullability), a
+;; nested closed union per `xae-or-type-expr-p`, or a well-formed type expression.
+(def xae-or-members-type-p (xs smap tpset) -> bool
+  (cond
+    ((null xs) t)
+    ((not (pairp xs)) nil)
+    ((null (car xs)) (xae-or-members-type-p (cdr xs) smap tpset))
+    ((xae-or-head-p (car xs))
+     (and (xae-or-type-expr-p (car xs) smap tpset) (xae-or-members-type-p (cdr xs) smap tpset)))
+    ((xae-type-expr-p (car xs) smap tpset) (xae-or-members-type-p (cdr xs) smap tpset))
+    (t nil)))
+
+;; True for a closed-union type expression, so a `-> (list (or i64 str))` annotation is never mistaken for a
+;; `(T pred)` return refinement just because `or` also heads refinement predicates. As in the compiler, `nil` members
+;; count, so an all-`nil` union such as `(or nil nil)` reads as a union type and type validation rejects it.
+(def xae-or-type-expr-p (p0 smap tpset) -> bool
+  (and (xae-or-head-p p0)
+       (fx>= (xae-proper-list-len-loop (cdr p0) 0) 2)
+       (xae-or-members-type-p (cdr p0) smap tpset)))
 
 ;; Separates a declared return type from an optional refinement predicate (T pred) attached to -> annotations.
 (def xae-split-ret-refinement (rawret smap tpset)
@@ -6675,10 +6716,13 @@
     (print-err (car res))
     (cdr res)))
 
-;; Builtin handler for user (error ...) raising a no-trailing-newline error matching compiled runtime output.
+;; Builtin handler for user (error ...) raising a no-trailing-newline error matching compiled runtime output: every
+;; argument joined by spaces (strings verbatim), or "error" when called with no arguments.
 (def xae-b-error (args genv)
-  (let ((res (xae-fmt-print-items args nil nil)))
-    (xae-raise-nonl (car res))))
+  (if (null args)
+    (xae-raise-nonl "error")
+    (let ((res (xae-fmt-print-items args nil nil)))
+      (xae-raise-nonl (car res)))))
 
 ;; --- 8e. Flat Immutable Vectors ---
 
@@ -16840,6 +16884,23 @@
        (list (len (f '(1 2))) (pidp (g 1)))"
       (list 2 t)
       (xae-make-env-ct))
+    ;; So is a union with a `nil` member or a nested union there (rev-1 R42 HIGH-1 / MED-1), while a predicate
+    ;; disjunction stays a refinement that --check-contracts still enforces
+    (xae-assert-run "r42-nil-nested-union-in-ret-type-not-refinement"
+      "(def f () -> (list (or nil i64)) (list 1 nil))
+       (def g () -> (vec (or nil (or nil i64))) (vec 2 nil))
+       (def h () -> (list (or (or i64 str) bool)) (list 1 \"a\" t))
+       (list (len (f)) (vec-len (g)) (len (h)))"
+      (list 2 2 3)
+      (xae-make-env-ct))
+    (xae-assert-err-msg "r42-or-refinement-still-checked"
+      "(def f ((n i64)) -> (list (or nil (= n 1))) (list n)) (f 2)"
+      "Contract violation (ensures) in f"
+      (xae-make-env-ct))
+    (xae-assert-err-msg "r42-all-nil-union-in-ret-type-rejected"
+      "(def f () -> (list (or nil nil)) (list nil)) 1"
+      "Type error: union type or cannot contain only nil"
+      (xae-make-env))
     (xae-assert-err-msg "t9a-union-param-guard"
       "(def f ((x (or i64 str))) -> (or i64 str) x) (f 'sym)"
       "Type error: expected i64 | str, got symbol"

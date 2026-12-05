@@ -59,13 +59,25 @@
 (def num-to-f64 (v)
   (if (f64p v) v (f64 v)))
 
+;; Computes |x - y| for a tolerance check, NaN-aware: a finite vs non-finite pair (or differing infinities)
+;; counts as +Inf, while two NaNs or two equal infinities count as 0. A plain f64 diff would be NaN, and
+;; (f64> NaN tol) is false, so a spurious NaN could otherwise pass every tolerance assertion.
+(def nf-abs-diff (x y)
+  (let ((a (num-to-f64 x))
+        (b (num-to-f64 y)))
+    (cond
+      ((and (num/f64-finite-p a) (num/f64-finite-p b)) (f64-abs (f64- a b)))
+      ((and (num/f64-nan-p a) (num/f64-nan-p b)) 0.0)
+      ((and (num/f64-inf-p a) (num/f64-inf-p b) (f64= a b)) 0.0)
+      (t (num/f64-inf)))))
+
 ;; Computes max absolute difference between two equal-length float lists.
 (def max-abs-diff-loop (xs ys acc)
   (cond
     ((and (null xs) (null ys)) acc)
     ((or (null xs) (null ys)) (error "max-abs-diff: list length mismatch"))
     (t
-     (let* ((d (f64-abs (f64- (num-to-f64 (car xs)) (num-to-f64 (car ys)))))
+     (let* ((d (nf-abs-diff (car xs) (car ys)))
             (m (if (f64> d acc) d acc)))
        (max-abs-diff-loop (cdr xs) (cdr ys) m)))))
 
@@ -453,6 +465,110 @@
     (print (cat "  [OK] M10-2c: recsys/hstu-layer-fwd == flash_hstu/hstu-flash-layer-fwd (max_diff=" (str diff) ")"))
     t))
 
+;; Runs one causal case with a single non-finite input entry and checks daemon O and dQ/dK/dV against the
+;; pure reference (which only visits unmasked pairs), NaN-aware, so rows that cannot see the value stay finite.
+(def check-causal-nonfinite-case! (sess label which tok) (!io !fs !fs-ro !net !try)
+  (let* ((l 40) (h 1) (d 8) (max-s 40) (scale 0.3)
+         (qsh (list l h d))
+         (n (fx* (fx* l h) d))
+         (poison (lambda (xs tag)
+                   (if (equal which tag)
+                     (list-set-at xs (fx* tok d) (num/f64-inf))
+                     xs)))
+         (q-xs (poison (det-f32-list n 611 0.5) "Q"))
+         (k-xs (poison (det-f32-list n 613 0.5) "K"))
+         (v-xs (poison (det-f32-list n 617 0.5) "V"))
+         (do-xs (poison (det-f32-list n 619 0.5) "dO"))
+         (q (ten/tensor-from-f32-list qsh q-xs))
+         (k (ten/tensor-from-f32-list qsh k-xs))
+         (v (ten/tensor-from-f32-list qsh v-xs))
+         (dout (ten/tensor-from-f32-list qsh do-xs))
+         (offs (ten/tensor-from-i64-list '(2) (list 0 l)))
+         (y (fh/hstu-flash-attn-fwd q k v offs nil scale 0 t max-s))
+         (packed (ops/t-hstu-attn-bwd dout q k v offs nil scale 0 t max-s))
+         (rt-res (run-and-fetch-all! sess (list y packed)))
+         (rt-o (car rt-res))
+         (rt-g (car (cdr rt-res)))
+         (po (ten/tensor-to-list (fh/eval-hstu-attn-fwd q k v offs nil scale 0 t max-s)))
+         (pb (fh/eval-hstu-attn-bwd dout q k v offs nil scale 0 t max-s))
+         (pg (append (ten/tensor-to-list (car pb))
+                     (append (ten/tensor-to-list (car (cdr pb))) (ten/tensor-to-list (car (cdr (cdr pb)))))))
+         (d-o (assert-close-list (cat label " O daemon vs pure") rt-o po 2.0e-5))
+         (d-g (assert-close-list (cat label " dQ|dK|dV daemon vs pure") rt-g pg 2.0e-5)))
+    (print (cat "  [OK] " label ": causally unreachable rows stay finite (O diff=" (str d-o) ", grad diff=" (str d-g) ")"))
+    t))
+
+;; Regression: on the causal diagonal tile the daemon multiplied masked (zero) weights by Inf/NaN inputs of
+;; future tokens (0 * Inf = NaN), poisoning O rows that cannot see token j and the mirrored dQ/dK/dV rows.
+(def check-causal-nonfinite! (sess) (!io !fs !fs-ro !net !try)
+  (check-causal-nonfinite-case! sess "M10-2d causal +Inf in V[last]" "V" 39)
+  (check-causal-nonfinite-case! sess "M10-2d causal +Inf in K[last]" "K" 39)
+  (check-causal-nonfinite-case! sess "M10-2d causal +Inf in Q[0]" "Q" 0)
+  (check-causal-nonfinite-case! sess "M10-2d causal +Inf in dO[0]" "dO" 0)
+  t)
+
+;; Regression: d_rel_bias of a shared (bias_H = 1) bias was summed from per-thread partials filled by a dynamic
+;; (b, h) schedule, so repeated identical HSTU_ATTN_BWD calls returned different bits. Three runs must match.
+(def check-bias-grad-determinism! (sess) (!io !fs !fs-ro !net !try)
+  (let* ((b 24) (l 48) (h 4) (d 16) (max-s 48)
+         (total-l (fx* b l))
+         (qsh (list total-l h d))
+         (n (fx* (fx* total-l h) d))
+         (blen (fx- (fx* 2 max-s) 1))
+         (q (det-f32-tensor qsh 701 0.8))
+         (k (det-f32-tensor qsh 709 0.8))
+         (v (det-f32-tensor qsh 719 0.8))
+         (dout (det-f32-tensor qsh 727 0.8))
+         (bias (det-f32-tensor (list 1 blen) 733 0.3))
+         (offs (fh/make-uniform-offsets b l))
+         (run (lambda ()
+                (let* ((packed (ops/t-hstu-attn-bwd dout q k v offs bias 0.25 0 t max-s))
+                       (db (ten/t-slice packed 0 (fx* 3 n) (fx+ (fx* 3 n) blen))))
+                  (car (run-and-fetch-all! sess (list db))))))
+         (r1 (run))
+         (r2 (run))
+         (r3 (run))
+         (_n (assert-eq "d_rel_bias length" blen (length r1)))
+         (_e2 (assert-true "d_rel_bias run 2 bit-identical to run 1" (equal r1 r2)))
+         (_e3 (assert-true "d_rel_bias run 3 bit-identical to run 1" (equal r1 r3))))
+    (print "  [OK] M10-2e: shared-bias d_rel_bias is bit-identical across repeated HSTU_ATTN_BWD runs")
+    t))
+
+;; Uploads a realized Tensor and returns its daemon handle.
+(def upload-handle! (sess tn) (!io !fs !net !try)
+  (ten/tensor-rt-handle (assert-ok "upload tensor" (ex/ml-upload-tensor! sess tn))))
+
+;; Asserts that a raw daemon reply is an ERR line (the request was rejected, not computed).
+(def assert-raw-err (name res)
+  (let ((line (assert-ok name res)))
+    (assert-true (cat name ": expected ERR, got " line) (strx/starts-with line "ERR "))))
+
+;; Regression: B = INT64_MAX made validation compute B + 1 (signed overflow, aborting UBSan builds) and a finite
+;; scale beyond FLT_MAX became (float)Inf in the kernel (undefined conversion); both must be rejected cleanly.
+(def check-hstu-validation! (sess) (!io !fs !fs-ro !net !try)
+  (let* ((q (det-f32-tensor '(4 1 4) 801 0.5))
+         (hq (upload-handle! sess q))
+         (ho (upload-handle! sess (ten/tensor-from-i64-list '(2) '(0 4))))
+         (pre (cat "HSTU_ATTN_FWD " (str hq) " " (str hq) " " (str hq) " " (str ho) " none "))
+         (_b (assert-raw-err "HSTU_ATTN_FWD B=INT64_MAX"
+                             (rt/rt-raw-rpc sess (cat "V1 8801 " pre "9223372036854775807 4 1 4 4 0 0.5 0 1"))))
+         (_s (assert-raw-err "HSTU_ATTN_FWD scale=1e39"
+                             (rt/rt-raw-rpc sess (cat "V1 8802 " pre "1 4 1 4 4 0 1e39 0 1"))))
+         (_s2 (assert-raw-err "HSTU_ATTN_BWD scale=-1e300"
+                              (rt/rt-raw-rpc sess (cat "V1 8803 HSTU_ATTN_BWD " (str hq) " " (str hq) " " (str hq) " "
+                                                       (str hq) " " (str ho) " none 1 4 1 4 4 0 -1e300 0 1"))))
+         (_ok (assert-true "HSTU_ATTN_FWD valid args still succeed"
+                           (strx/starts-with (assert-ok "raw valid fwd"
+                                                        (rt/rt-raw-rpc sess (cat "V1 8804 " pre "1 4 1 4 4 0 0.5 0 1")))
+                                             "OK 8804 ")))
+         (offs (ten/tensor-from-i64-list '(2) '(0 4)))
+         (op (xa-try (lambda () (fh/hstu-flash-attn-fwd q q q offs nil 1.0e39 0 t 4))))
+         (_op (assert-true "t-hstu-attn rejects a scale beyond f32 range" (not (eq (at op 0) 'ok))))
+         (opb (xa-try (lambda () (ops/t-hstu-attn-bwd q q q q offs nil -1.0e300 0 t 4))))
+         (_opb (assert-true "t-hstu-attn-bwd rejects a scale beyond f32 range" (not (eq (at opb 0) 'ok)))))
+    (print "  [OK] M10-2f: B=INT64_MAX and out-of-f32-range scale rejected (daemon + op validation)")
+    t))
+
 ;; ---------------------------------------------------------------------------
 ;; 3. Long-sequence O(S)-memory test (B=2, H=4, S=512, D=32)
 ;; ---------------------------------------------------------------------------
@@ -532,8 +648,15 @@
            ((sh/exec-p "/usr/local/cuda/bin/ptxas") "/usr/local/cuda/bin/ptxas")
            (t nil)))))))
 
-;; Assembles ptx-str with ptxas --gpu-name=<gpu-name> --verbose and asserts 0 register spills.
-(def run-ptxas-check! (ptxas-bin gpu-name tmpdir tag ptx-str) (!fs !exec)
+;; Counts non-overlapping occurrences of needle in hay starting at pos.
+(def count-substr (hay needle pos acc)
+  (let ((i (string-find hay needle pos)))
+    (if (fx< i 0) acc (count-substr hay needle (fx+ i (len needle)) (fx+ acc 1)))))
+
+;; Assembles ptx-str with ptxas --gpu-name=<gpu-name> --verbose and asserts 0 errors, 0 warnings and 0 spills
+;; (every "bytes spill" report must read ", 0 bytes ...": a bare "0 bytes spill" substring also matched "10 bytes").
+;; Returns t, or nil after printing [SKIP] when this ptxas does not know gpu-name (e.g. sm_100 before CUDA 12.8).
+(def run-ptxas-check! (ptxas-bin gpu-name tmpdir tag ptx-str) (!io !fs !exec)
   (let* ((ptx-path (sh/path-join tmpdir (cat tag "_" gpu-name ".ptx")))
          (cubin-path (sh/path-join tmpdir (cat tag "_" gpu-name ".cubin")))
          (_w (write-file ptx-path ptx-str))
@@ -541,17 +664,21 @@
          (rc (at r 0))
          (out (cat (at r 1) "\n" (at r 2))))
     (cond
+      ((and (not (fx= rc 0)) (strx/contains out "is not defined for option 'gpu-name'"))
+       (progn
+         (print (cat "[SKIP] ptxas " gpu-name " check for " tag ": " gpu-name " not supported by " ptxas-bin))
+         nil))
       ((not (fx= rc 0))
        (error (cat "ptxas FAILED for " tag " (" gpu-name "): " out)))
-      ((or (strx/contains out "bytes spill stores")
-           (strx/contains out "bytes spill loads"))
-       (if (and (strx/contains out "0 bytes spill stores")
-                (strx/contains out "0 bytes spill loads"))
-         t
-         (error (cat "ptxas SPILL DETECTED for " tag " (" gpu-name "):\n" out))))
+      ((strx/contains out "warning")
+       (error (cat "ptxas WARNING for " tag " (" gpu-name "):\n" out)))
+      ((or (fx= (count-substr out "bytes spill stores" 0 0) 0)
+           (not (fx= (count-substr out "bytes spill stores" 0 0) (count-substr out ", 0 bytes spill stores" 0 0)))
+           (not (fx= (count-substr out "bytes spill loads" 0 0) (count-substr out ", 0 bytes spill loads" 0 0))))
+       (error (cat "ptxas SPILL DETECTED (or no spill report) for " tag " (" gpu-name "):\n" out)))
       (t t))))
 
-;; Verifies kernel-jagged-flash-hstu-f32 via gpu_verify, simt_sim == ptx_interp, and ptxas sm_80/sm_90.
+;; Verifies kernel-jagged-flash-hstu-f32 via gpu_verify, simt_sim == ptx_interp, and ptxas sm_80/sm_86/sm_90/sm_100.
 (def test-gpu-ptx-kernel! (tmpdir) (!io !fs !fs-ro !exec)
   ;; 1. Verify default full-size kernel (br=16, bc=16, D=32) parse + gpu_verify + PTX emit + ptx-parse
   (let* ((ast-full (fh/kernel-jagged-flash-hstu-f32))
@@ -626,18 +753,34 @@
                      (ten/tensor-from-i64-list '(4) offs-xs)
                      nil scale 0 nil max-s)))
          (diff-nc (assert-close-list "GPU non-causal vs pure ref" out-sim-nc ref-nc 2.0e-5))
+         ;; Regression: a grid narrower than ceil(L_b / br) (max-seq-len underestimating a sequence) used to leave
+         ;; the uncovered q-tiles unwritten; the grid-stride loop must still produce every row.
+         (grid-1 (list 1 h b))
+         (r-sim-g1 (assert-ok "simt_sim causal grid.x=1" (sim/sim-launch k-sm grid-1 (mk-args 1) 4000000)))
+         (r-p80-g1 (assert-ok "ptx_interp sm_80 causal grid.x=1"
+                              (pi/ptx-launch-for-kernel ptx-sm-80 k-sm grid-1 (mk-args 1) 4000000)))
+         (_ef6 (assert-eq "simt_sim grid.x=1 err-flag" 0 (car r-sim-g1)))
+         (_ef7 (assert-eq "ptx80 grid.x=1 err-flag" 0 (car r-p80-g1)))
+         (out-sim-g1 (pvec-to-list (sim/simbuf-data (get (car (cdr r-sim-g1)) "out"))))
+         (out-p80-g1 (pvec-to-list (sim/simbuf-data (get (car (cdr r-p80-g1)) "out"))))
+         (_eq4 (assert-eq "simt_sim == ptx_interp sm_80 (grid.x=1)" out-sim-g1 out-p80-g1))
+         (diff-g1 (assert-close-list "GPU causal grid.x=1 vs pure ref" out-sim-g1 ref-c 2.0e-5))
          ;; 3. Real NVIDIA ptxas sm_80 & sm_90 0-spill check
          (ptxas-bin (find-ptxas-bin)))
     (print (cat "  [OK] M10-4a: kernel-jagged-flash-hstu-f32 gpu_verify + simt_sim == ptx_interp (sm_80/sm_90) PASSED"
-                " (causal_diff=" (str diff-c) ", noncausal_diff=" (str diff-nc) ")"))
+                " (causal_diff=" (str diff-c) ", noncausal_diff=" (str diff-nc) ", grid.x=1 diff=" (str diff-g1) ")"))
     (if (null ptxas-bin)
-      (print "[SKIP] M10-4b ptxas sm_80/sm_90 0-spill check: ptxas not found")
+      (print "[SKIP] M10-4b ptxas sm_80/sm_86/sm_90/sm_100 0-spill check: ptxas not found")
       (progn
         (run-ptxas-check! ptxas-bin "sm_80" tmpdir "jagged_flash_hstu_16x16x32" ptx-full-80)
+        (run-ptxas-check! ptxas-bin "sm_86" tmpdir "jagged_flash_hstu_16x16x32" ptx-full-80)
         (run-ptxas-check! ptxas-bin "sm_90" tmpdir "jagged_flash_hstu_16x16x32" ptx-full-90)
+        (run-ptxas-check! ptxas-bin "sm_100" tmpdir "jagged_flash_hstu_16x16x32" ptx-full-90)
         (run-ptxas-check! ptxas-bin "sm_80" tmpdir "jagged_flash_hstu_4x4x4" ptx-sm-80)
+        (run-ptxas-check! ptxas-bin "sm_86" tmpdir "jagged_flash_hstu_4x4x4" ptx-sm-80)
         (run-ptxas-check! ptxas-bin "sm_90" tmpdir "jagged_flash_hstu_4x4x4" ptx-sm-90)
-        (print (cat "  [OK] M10-4b: ptxas sm_80 & sm_90 assembled with 0 register spills (" ptxas-bin ")"))))
+        (run-ptxas-check! ptxas-bin "sm_100" tmpdir "jagged_flash_hstu_4x4x4" ptx-sm-90)
+        (print (cat "  [OK] M10-4b: ptxas sm_80/sm_86/sm_90/sm_100 assembled with 0 errors, 0 warnings, 0 spills (" ptxas-bin ")"))))
     t))
 
 ;; ---------------------------------------------------------------------------
@@ -800,6 +943,10 @@
                                       (check-finite-diff! sess)
                                       ;; Fused recsys/hstu-layer-fwd vs flash_hstu/hstu-flash-layer-fwd
                                       (check-hstu-layer-parity! sess)
+                                      ;; Regressions: causal non-finite hermeticity, d_rel_bias determinism, validation
+                                      (check-causal-nonfinite! sess)
+                                      (check-bias-grad-determinism! sess)
+                                      (check-hstu-validation! sess)
                                       ;; 3. Long-sequence O(S)-memory test (B=2, H=4, S=512, D=32)
                                       (print "M10-3: Long-sequence O(S)-memory parity (B=2, H=4, S=512, D=32)...")
                                       (test-long-seq! sess py-bin ref-py)
