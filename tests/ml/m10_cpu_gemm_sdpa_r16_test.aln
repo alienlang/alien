@@ -1,0 +1,352 @@
+;;; tests/ml/m10_cpu_gemm_sdpa_r16_test.aln -- FP32 GEMM engine & SDPA row-block bitwise parity
+;;; The GEMM/BMM verbs' 2-D tiled f32 engine (ext/ml/rt_gemm.h) must reproduce the existing
+;;; kernels bit for bit: every shape here (row tails 1..5, partial last column panels, K block
+;;; edges, single-thread and pooled, skinny and square, batches below and above the worker
+;;; count) compares the engine against the B^T layouts and CPU_LINEAR_BIAS, which keep
+;;; rt_gemm_dispatch and rt_op_bmm's per-batch kernels, then small cases against the pure
+;;; reference. The AVX-512 CPU_SDPA_FWD forward scores 16 keys per reduction
+;;; tree and forms P @ V for up to four rows of a head at once; every row must equal the same
+;;; row computed alone (Sq = 1 over its visible keys), including masked, NaN and heap-scratch
+;;; rows. Finishes with zero leaked handles.
+;;;
+;;; Run from repo root (ALIEN_ML_FUSED_ASAN=1 runs the ASan+UBSan daemon; ALIEN_ML_FUSED_RT=<path>
+;;; tests a prebuilt daemon such as a -mno-avx512f scalar build):
+;;;   build/alien -O1 --lib-dir lib --file tests/ml/m10_cpu_gemm_sdpa_r16_test.aln --run main
+
+(import exp.str :as strx)
+(import exp.sh :as sh)
+(import exp.ml.num :as num)
+(import exp.ml.bin_codec :as bc)
+(import exp.ml.tensor :as ten)
+(import exp.ml.ops :as ops)
+(import exp.ml.runtime :as rt)
+
+;; ---------------------------------------------------------------------------
+;; Assertions and pure helpers
+;; ---------------------------------------------------------------------------
+
+;; Raises a descriptive error unless cond-val holds.
+(def- assert-true ((name str) (cond-val bool)) -> bool
+  (if cond-val
+    t
+    (error (cat "ASSERTION FAILED (expected true): " name))))
+
+;; Returns the payload of an (ok . val) result, raising otherwise.
+(def- assert-ok ((name str) (res any)) -> any
+  (if (and (pairp res) (eq (car res) 'ok))
+    (cdr res)
+    (error (cat "ASSERTION FAILED in " name ": expected ok, got " (format-sexp res)))))
+
+;; Absolute value for f64.
+(def- fabs ((x f64)) -> f64
+  (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Generates n deterministic f32-representable values in [-scale, scale] from an LCG.
+(def- gen-loop ((i i64) (n i64) (seed i64) (scale f64) (acc (list f64))) -> (list f64)
+  (if (fx>= i n)
+    (reverse acc)
+    (let* ((s (fxmod (fx+ (fx* seed 1103515245) 12345) 2147483648))
+           (u (f64/ (f64 (fxmod (fxshr s 4) 1000003)) 1000003.0))
+           (v (num/f32-round (f64* scale (f64- (f64* 2.0 u) 1.0)))))
+      (gen-loop (fx+ i 1) n s scale (cons v acc)))))
+
+;; Deterministic pseudo-random values for test tensors.
+(def- gen ((n i64) (seed i64) (scale f64)) -> (list f64)
+  (gen-loop 0 n (fx+ (fx* seed 7919) 17) scale nil))
+
+;; Builds the list [lo, hi).
+(def- range-list ((lo i64) (hi i64)) -> (list i64)
+  (range-list-loop (fx- hi 1) lo nil))
+
+;; Accumulates integers from hi down to lo.
+(def- range-list-loop ((i i64) (lo i64) (acc (list i64))) -> (list i64)
+  (if (fx< i lo) acc (range-list-loop (fx- i 1) lo (cons i acc))))
+
+;; Elements [lo, hi) of f32 vector v as a list.
+(def- vec-slice ((v any) (lo i64) (hi i64)) -> (list f64)
+  (vec-slice-loop v (fx- hi 1) lo nil))
+
+;; Accumulates v[i] for i from hi down to lo.
+(def- vec-slice-loop ((v any) (i i64) (lo i64) (acc (list f64))) -> (list f64)
+  (if (fx< i lo) acc (vec-slice-loop v (fx- i 1) lo (cons (f32-vec-ref v i) acc))))
+
+;; Row-major (cols, rows) transpose of the (rows, cols) f32 vector v as a list.
+(def- transpose-list ((v any) (rows i64) (cols i64)) -> (list f64)
+  (transpose-loop v rows cols (fx- (fx* rows cols) 1) nil))
+
+;; Accumulates transposed element idx = c * rows + r (reading v[r * cols + c]) downward.
+(def- transpose-loop ((v any) (rows i64) (cols i64) (idx i64) (acc (list f64))) -> (list f64)
+  (if (fx< idx 0)
+    acc
+    (let ((c (fx/ idx rows))
+          (r (fxmod idx rows)))
+      (transpose-loop v rows cols (fx- idx 1) (cons (f32-vec-ref v (fx+ (fx* r cols) c)) acc)))))
+
+;; First index where f32 vectors a (from offset ao) and b disagree in bits over n elements, or -1.
+;; NaN matches NaN (the kernels write canonical NaN rows).
+(def- bits-diff-loop ((a any) (ao i64) (b any) (i i64) (n i64)) -> i64
+  (if (fx>= i n)
+    -1
+    (let ((x (f32-vec-ref a (fx+ ao i)))
+          (y (f32-vec-ref b i)))
+      (if (or (and (num/f64-nan-p x) (num/f64-nan-p y))
+              (fx= (bc/f32-to-bits x) (bc/f32-to-bits y)))
+        (bits-diff-loop a ao b (fx+ i 1) n)
+        i))))
+
+;; Asserts b equals a[ao, ao + len(b)) bit for bit.
+(def- assert-bits-at ((name str) (a any) (ao i64) (b any)) -> bool
+  (let ((d (bits-diff-loop a ao b 0 (f32-vec-len b))))
+    (if (fx< d 0)
+      t
+      (error (cat "ASSERTION FAILED in " name ": bit mismatch at " (str d) ": "
+                  (str (f32-vec-ref a (fx+ ao d))) " vs " (str (f32-vec-ref b d)))))))
+
+;; Asserts two whole f32 vectors are bit-identical.
+(def- assert-bits ((name str) (a any) (b any)) -> bool
+  (progn
+    (assert-true (cat name ": length " (str (f32-vec-len a)) " vs " (str (f32-vec-len b)))
+                 (fx= (f32-vec-len a) (f32-vec-len b)))
+    (assert-bits-at name a 0 b)))
+
+;; ---------------------------------------------------------------------------
+;; Runtime helpers
+;; ---------------------------------------------------------------------------
+
+;; Uploads values as an f32 tensor and returns the handle.
+(def- up! ((sess rt/RtSession) (vals (list f64))) -> i64 (!io !fs !net !try)
+  (assert-ok "upload f32" (rt/rt-upload-f32 sess (f32-vec-from-list vals))))
+
+;; Formats a handle reference for batch op lines.
+(def- hr ((h i64)) -> str
+  (cat "h:" (str h)))
+
+;; Frees every handle in hs.
+(def- free-all! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
+  (if (null hs)
+    t
+    (let ((_f (assert-ok "free" (rt/rt-free sess (car hs)))))
+      (free-all! sess (cdr hs)))))
+
+;; Runs one batch op line, downloads its single f32 output as a vector, and frees it.
+(def- run1! ((sess rt/RtSession) (line str)) -> any (!io !fs !fs-ro !net !try)
+  (let* ((hs (assert-ok line (rt/rt-batch-run sess nil (list 0) (list line))))
+         (v (assert-ok "download f32" (rt/rt-download-f32 sess (car hs))))
+         (_f (free-all! sess hs)))
+    v))
+
+;; Reads active_handles from INFO.
+(def- active-handles! ((sess rt/RtSession)) -> i64 (!io !net !try)
+  (let ((info (assert-ok "rt-info" (rt/rt-info sess))))
+    (strx/parse-int-strict (get-or info "active_handles" "-1"))))
+
+;; ---------------------------------------------------------------------------
+;; GEMM engine
+;; ---------------------------------------------------------------------------
+
+;; GEMM (engine) == GEMM over B^T == CPU_LINEAR_BIAS over B^T (both rt_gemm_dispatch) == BMM
+;; with one batch (the engine's batched entry), bit for bit, for one (M, N, K).
+(def- test-gemm-shape! ((sess rt/RtSession) (m i64) (n i64) (k i64) (seed i64)) -> bool
+  (!io !fs !fs-ro !net !try)
+  (let* ((as (gen (fx* m k) seed 1.0))
+         (bs (gen (fx* k n) (fx+ seed 1) 1.0))
+         (bv (f32-vec-from-list bs))
+         (ha (up! sess as))
+         (hb (up! sess bs))
+         (hbt (up! sess (transpose-list bv k n)))
+         (dims (cat (str m) " " (str n) " " (str k)))
+         (tag (cat "gemm M=" (str m) " N=" (str n) " K=" (str k)))
+         (g (run1! sess (cat "GEMM " (hr ha) " " (hr hb) " " dims " 0 0")))
+         (gt (run1! sess (cat "GEMM " (hr ha) " " (hr hbt) " " dims " 0 1")))
+         (lb (run1! sess (cat "CPU_LINEAR_BIAS " (hr ha) " " (hr hbt) " 0 " dims)))
+         (b1 (run1! sess (cat "BMM " (hr ha) " " (hr hb) " 1 " dims " 0 0"))))
+    (assert-bits (cat tag " engine == B^T path") g gt)
+    (assert-bits (cat tag " engine == CPU_LINEAR_BIAS") g lb)
+    (assert-bits (cat tag " engine == BMM(1)") g b1)
+    (free-all! sess (list ha hb hbt))))
+
+;; Per-batch transposes of nb stacked (rows, cols) matrices in v, as one list.
+(def- batch-transpose-list ((v any) (nb i64) (rows i64) (cols i64)) -> (list f64)
+  (batch-transpose-loop v (fx- nb 1) rows cols nil))
+
+;; Prepends the transposes of batches bi, bi - 1, ..., 0 onto acc.
+(def- batch-transpose-loop ((v any) (bi i64) (rows i64) (cols i64) (acc (list f64))) -> (list f64)
+  (if (fx< bi 0)
+    acc
+    (let* ((sz (fx* rows cols))
+           (one (transpose-list (f32-vec-from-list (vec-slice v (fx* bi sz) (fx* (fx+ bi 1) sz))) rows cols)))
+      (batch-transpose-loop v (fx- bi 1) rows cols (append one acc)))))
+
+;; BMM (engine) == BMM over per-batch B^T (rt_op_bmm's per-batch kernels), bit for bit.
+(def- test-bmm-shape! ((sess rt/RtSession) (nb i64) (m i64) (n i64) (k i64) (seed i64)) -> bool
+  (!io !fs !fs-ro !net !try)
+  (let* ((as (gen (fx* nb (fx* m k)) seed 1.0))
+         (bs (gen (fx* nb (fx* k n)) (fx+ seed 1) 1.0))
+         (ha (up! sess as))
+         (hb (up! sess bs))
+         (hbt (up! sess (batch-transpose-list (f32-vec-from-list bs) nb k n)))
+         (dims (cat (str nb) " " (str m) " " (str n) " " (str k)))
+         (tag (cat "bmm B=" (str nb) " M=" (str m) " N=" (str n) " K=" (str k)))
+         (g (run1! sess (cat "BMM " (hr ha) " " (hr hb) " " dims " 0 0")))
+         (gt (run1! sess (cat "BMM " (hr ha) " " (hr hbt) " " dims " 0 1"))))
+    (assert-bits (cat tag " engine == B^T path") g gt)
+    (free-all! sess (list ha hb hbt))))
+
+;; Small engine products against the pure f64-accumulated reference (f32 rounding tolerance).
+(def- test-gemm-reference! ((sess rt/RtSession) (m i64) (n i64) (k i64) (seed i64)) -> bool
+  (!io !fs !fs-ro !net !try)
+  (let* ((as (gen (fx* m k) seed 1.0))
+         (bs (gen (fx* k n) (fx+ seed 1) 1.0))
+         (ha (up! sess as))
+         (hb (up! sess bs))
+         (g (run1! sess (cat "GEMM " (hr ha) " " (hr hb) " " (str m) " " (str n) " " (str k) " 0 0")))
+         (ref (ten/tensor-to-list (ops/t-matmul (ten/tensor-from-f64-list (list m k) as)
+                                                (ten/tensor-from-f64-list (list k n) bs))))
+         (bad (ref-diff-loop g ref 0 (f64* 2.0e-7 (f64 k)))))
+    (assert-true (cat "gemm M=" (str m) " N=" (str n) " K=" (str k) " vs pure reference (idx "
+                      (str bad) ")") (fx< bad 0))
+    (free-all! sess (list ha hb))))
+
+;; First index where g[i] differs from ref by more than tol * max(1, |ref|), or -1.
+(def- ref-diff-loop ((g any) (ref (list any)) (i i64) (tol f64)) -> i64
+  (cond
+    ((null ref) -1)
+    ((num/f64-le (fabs (f64- (f32-vec-ref g i) (f64 (car ref))))
+                 (f64* tol (if (f64> (fabs (f64 (car ref))) 1.0) (fabs (f64 (car ref))) 1.0)))
+     (ref-diff-loop g (cdr ref) (fx+ i 1) tol))
+    (t i)))
+
+;; ---------------------------------------------------------------------------
+;; SDPA row blocks
+;; ---------------------------------------------------------------------------
+
+;; Visible keys for query row i (causal offset Sk - Sq, clamped to [0, Sk]).
+(def- visible ((i i64) (sq i64) (sk i64) (causal bool)) -> i64
+  (if (not causal)
+    sk
+    (let ((jn (fx+ i (fx+ (fx- sk sq) 1))))
+      (cond ((fx< jn 0) 0) ((fx> jn sk) sk) (t jn)))))
+
+;; Checks rows (b, i) for i in [i, sq) of the batched forward against single-row calls.
+(def- sdpa-rows-loop ((sess rt/RtSession) (full any) (qv any) (kv any) (vv any)
+                      (b i64) (i i64) (sq i64) (sk i64) (d i64) (causal bool) (scale str) (tag str)) -> bool
+  (!io !fs !fs-ro !net !try)
+  (if (fx>= i sq)
+    t
+    (let* ((row (fx+ (fx* b sq) i))
+           (jn (visible i sq sk causal))
+           (rtag (cat tag " row (" (str b) "," (str i) ") jn=" (str jn))))
+      (if (fx= jn 0)
+        (assert-bits-at (cat rtag " masked row is +0") full (fx* row d)
+                        (f32-vec-from-list (lmap-idx (lambda (idx x) 0.0) (range-list 0 d) 0 nil)))
+        (let* ((hq (up! sess (vec-slice qv (fx* row d) (fx* (fx+ row 1) d))))
+               (k0 (fx* (fx* b sk) d))
+               (hk (up! sess (vec-slice kv k0 (fx+ k0 (fx* jn d)))))
+               (hv (up! sess (vec-slice vv k0 (fx+ k0 (fx* jn d)))))
+               (one (run1! sess (cat "CPU_SDPA_FWD " (hr hq) " " (hr hk) " " (hr hv) " 1 1 "
+                                     (str jn) " " (str d) " 0 " scale))))
+          (assert-bits-at (cat rtag " == single-row forward") full (fx* row d) one)
+          (free-all! sess (list hq hk hv))))
+      (sdpa-rows-loop sess full qv kv vv b (fx+ i 1) sq sk d causal scale tag))))
+
+;; Every (head, row) of one forward equals the row computed alone over its visible keys.
+(def- test-sdpa-rows! ((sess rt/RtSession) (bh i64) (sq i64) (sk i64) (d i64) (causal bool)
+                       (nan-row i64) (seed i64)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((scale "0.25")
+         (qs0 (gen (fx* (fx* bh sq) d) seed 1.5))
+         (qs (if (fx< nan-row 0)
+               qs0
+               (lmap-idx (lambda (idx x) (if (fx= (fx/ idx d) nan-row) (num/f64-nan) x)) qs0 0 nil)))
+         (qv (f32-vec-from-list qs))
+         (kv (f32-vec-from-list (gen (fx* (fx* bh sk) d) (fx+ seed 1) 1.5)))
+         (vv (f32-vec-from-list (gen (fx* (fx* bh sk) d) (fx+ seed 2) 1.0)))
+         (hq (assert-ok "upload q" (rt/rt-upload-f32 sess qv)))
+         (hk (assert-ok "upload k" (rt/rt-upload-f32 sess kv)))
+         (hv (assert-ok "upload v" (rt/rt-upload-f32 sess vv)))
+         (tag (cat "sdpa BH=" (str bh) " Sq=" (str sq) " Sk=" (str sk) " D=" (str d)
+                   (if causal " causal" "") (if (fx< nan-row 0) "" (cat " NaN row " (str nan-row)))))
+         (full (run1! sess (cat "CPU_SDPA_FWD " (hr hq) " " (hr hk) " " (hr hv) " " (str bh) " "
+                                (str sq) " " (str sk) " " (str d) " " (if causal "1" "0") " " scale))))
+    (sdpa-heads-loop sess full qv kv vv 0 bh sq sk d causal scale tag)
+    (free-all! sess (list hq hk hv))))
+
+;; Runs sdpa-rows-loop for heads [b, bh).
+(def- sdpa-heads-loop ((sess rt/RtSession) (full any) (qv any) (kv any) (vv any)
+                       (b i64) (bh i64) (sq i64) (sk i64) (d i64) (causal bool) (scale str) (tag str)) -> bool
+  (!io !fs !fs-ro !net !try)
+  (if (fx>= b bh)
+    t
+    (progn
+      (sdpa-rows-loop sess full qv kv vv b 0 sq sk d causal scale tag)
+      (sdpa-heads-loop sess full qv kv vv (fx+ b 1) bh sq sk d causal scale tag))))
+
+;; Maps f over (index, element) pairs of xs.
+(def- lmap-idx ((f any) (xs (list any)) (i i64) (acc (list any))) -> (list any)
+  (if (null xs) (reverse acc) (lmap-idx f (cdr xs) (fx+ i 1) (cons (funcall f i (car xs)) acc))))
+
+;; ---------------------------------------------------------------------------
+;; Driver
+;; ---------------------------------------------------------------------------
+
+;; Entry point: builds the daemon (ASan+UBSan when ALIEN_ML_FUSED_ASAN=1), runs every case, checks leaks.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((asan (equal (sh/getenv-or "ALIEN_ML_FUSED_ASAN" "0") "1"))
+         (rt-override (sh/getenv-or "ALIEN_ML_FUSED_RT" ""))
+         (rt-bin (if (fx> (len rt-override) 0)
+                   rt-override
+                   (assert-ok "rt-build-daemon" (rt/rt-build-daemon "." asan))))
+         (sess (assert-ok "rt-start cpu" (rt/rt-start rt-bin "cpu")))
+         (h0 (active-handles! sess)))
+    (print (cat "=== M10 CPU GEMM engine & SDPA row blocks (" (if asan "ASan+UBSan" "release")
+                " daemon " rt-bin ") ==="))
+    ;; Row tails 1..5, partial last panels, K block edges (128), single-thread and pooled shapes.
+    (test-gemm-shape! sess 4 64 1 11)
+    (test-gemm-shape! sess 5 65 7 12)
+    (test-gemm-shape! sess 6 71 128 13)
+    (test-gemm-shape! sess 7 96 129 14)
+    (test-gemm-shape! sess 13 100 33 15)
+    (test-gemm-shape! sess 23 192 64 16)
+    (test-gemm-shape! sess 17 129 300 17)
+    (test-gemm-shape! sess 64 256 257 18)
+    (test-gemm-shape! sess 100 300 140 19)
+    (test-gemm-shape! sess 256 256 256 20)
+    (test-gemm-shape! sess 130 513 70 21)
+    (test-gemm-shape! sess 40 1000 120 22)
+    (test-gemm-shape! sess 300 64 300 23)
+    (test-gemm-shape! sess 9 557 900 24)
+    (test-gemm-shape! sess 1000 100 50 25)
+    (test-gemm-shape! sess 2048 64 8 26)
+    ;; Whole 6-row strips ending the tile in a second K block and a second column panel.
+    (test-gemm-shape! sess 12 100 200 34)
+    (print "  [PASS] GEMM engine == B^T path == CPU_LINEAR_BIAS == BMM(1) bitwise (17 shapes)")
+    ;; Batches fewer than workers (grid per batch), more than workers, serial and tails.
+    (test-bmm-shape! sess 2 256 256 256 27)
+    (test-bmm-shape! sess 3 100 300 140 28)
+    (test-bmm-shape! sess 9 37 70 64 29)
+    (test-bmm-shape! sess 4 5 65 3 30)
+    (print "  [PASS] BMM engine == per-batch B^T path bitwise (4 shapes)")
+    (test-gemm-reference! sess 5 65 7 31)
+    (test-gemm-reference! sess 13 100 33 32)
+    (test-gemm-reference! sess 23 70 40 33)
+    (print "  [PASS] GEMM engine vs pure reference")
+    ;; Four-row blocks across head boundaries, causal windows, > 64 keys, wide D and heap scratch.
+    (test-sdpa-rows! sess 3 7 7 16 t -1 41)
+    (test-sdpa-rows! sess 2 9 13 24 t -1 42)
+    (test-sdpa-rows! sess 2 6 4 16 t -1 43)
+    (test-sdpa-rows! sess 2 6 70 80 nil -1 44)
+    (test-sdpa-rows! sess 1 5 40 130 nil -1 45)
+    (test-sdpa-rows! sess 1 5 33 7 t -1 46)
+    (test-sdpa-rows! sess 2 3 600 16 nil -1 47)
+    (test-sdpa-rows! sess 1 6 9 16 nil 2 48)
+    (test-sdpa-rows! sess 1 6 21 48 t 4 49)
+    ;; Pooled forward (BH * Sq * Sk * D >= RT_CFO_SDPA_PAR_WORK): worker spans start mid-head.
+    (test-sdpa-rows! sess 7 37 64 32 t -1 50)
+    ;; Seven-vector single-row pass (D = 112) and its four-row counterpart.
+    (test-sdpa-rows! sess 1 5 9 112 nil -1 51)
+    (print "  [PASS] SDPA forward rows == single-row forward bitwise (11 shapes)")
+    (let ((h1 (active-handles! sess)))
+      (assert-true (cat "zero leaked handles (" (str h0) " -> " (str h1) ")") (fx= h0 h1))
+      (print "  [PASS] active_handles unchanged (zero leaked handles)"))
+    (assert-ok "rt-stop" (rt/rt-stop sess))
+    (print "M10_CPU_GEMM_SDPA_R16_PASSED")
+    0))

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 226 fns, 39 structs | 96 effectful]
+// [Alien pure view (js) | 228 fns, 39 structs | 98 effectful]
 // effects: spawn=12
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -73,7 +73,7 @@ const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigI
 
 // module acr_h2
 
-// export: h2transport, h2tcptransport, h2actortransport, h2transportcmd, h2trread, h2trwrite, h2trclose, h2transportreply, h2trreadres, h2trwriteres, h2trcloseres, h2frame, h2framedecoderes, h2frameok, h2frameneedmore, h2frameerr, hpackintres, hpackintok, hpackinterr, hpackctx, hpackdecoderes, hpackok, hpackerr, h2val, h2vint, h2vstr, h2vhdrs, h2reqmap, h2respmap, h2result, h2ok, h2streamreset, h2goawayerr, h2err, h2client, h2streamhandle, h2server, make-h2frame, h2frame-ftype, h2frame-flags, h2frame-stream-id, h2frame-payload, h2streamhandle-stream-id, hpackctx-entries, hpackctx-size, hpackctx-max-size, acr-h2-preface, acr-h2-encode-frame, acr-h2-decode-frame, acr-h2-frame-settings, acr-h2-frame-settings-ack, acr-h2-frame-ping, acr-h2-frame-goaway, acr-h2-frame-rst-stream, acr-h2-frame-window-update, acr-h2-hpack-int-encode, acr-h2-hpack-int-decode, acr-h2-huffman-encode, acr-h2-huffman-decode, acr-h2-hpack-new, acr-h2-hpack-set-max-size, acr-h2-hpack-set-proto-max, acr-h2-hpack-encode, acr-h2-hpack-decode, acr-h2-tcp-transport, acr-h2-make-transport, acr-h2-response, acr-h2-req-method, acr-h2-req-path, acr-h2-req-scheme, acr-h2-req-authority, acr-h2-req-headers, acr-h2-req-body, acr-h2-req-trailers, acr-h2-default-max-body, acr-h2-max-header-list, acr-h2-max-conn-buffer, acr-h2-max-pending-ctl, acr-h2-max-ctl-frames, acr-h2-reader-window, acr-h2-resp-status, acr-h2-resp-headers, acr-h2-resp-body, acr-h2-serve-transport, acr-h2-serve-transport-opts, acr-h2-start, acr-h2-start-opts, acr-h2-serve, acr-h2-port, acr-h2-stop, acr-h2-connect-transport, acr-h2-connect-transport-opts, acr-h2-connect, acr-h2-connect-opts, acr-h2-request, acr-h2-request-timeout, acr-h2-request-async, acr-h2-await, acr-h2-reset-stream, acr-h2-ping, acr-h2-close
+// export: h2transport, h2tcptransport, h2actortransport, h2transportcmd, h2trread, h2trwrite, h2trclose, h2transportreply, h2trreadres, h2trwriteres, h2trcloseres, h2frame, h2framedecoderes, h2frameok, h2frameneedmore, h2frameerr, hpackintres, hpackintok, hpackinterr, hpackctx, hpackdecoderes, hpackok, hpackerr, h2val, h2vint, h2vstr, h2vhdrs, h2reqmap, h2respmap, h2result, h2ok, h2streamreset, h2goawayerr, h2err, h2client, h2streamhandle, h2server, make-h2frame, h2frame-ftype, h2frame-flags, h2frame-stream-id, h2frame-payload, h2streamhandle-stream-id, hpackctx-entries, hpackctx-size, hpackctx-max-size, acr-h2-preface, acr-h2-encode-frame, acr-h2-decode-frame, acr-h2-frame-settings, acr-h2-frame-settings-ack, acr-h2-frame-ping, acr-h2-frame-goaway, acr-h2-frame-rst-stream, acr-h2-frame-window-update, acr-h2-hpack-int-encode, acr-h2-hpack-int-decode, acr-h2-huffman-encode, acr-h2-huffman-decode, acr-h2-hpack-new, acr-h2-hpack-set-max-size, acr-h2-hpack-set-proto-max, acr-h2-hpack-encode, acr-h2-hpack-decode, acr-h2-tcp-transport, acr-h2-make-transport, acr-h2-response, acr-h2-req-method, acr-h2-req-path, acr-h2-req-scheme, acr-h2-req-authority, acr-h2-req-headers, acr-h2-req-body, acr-h2-req-trailers, acr-h2-default-max-body, acr-h2-max-header-list, acr-h2-max-conn-buffer, acr-h2-max-pending-ctl, acr-h2-max-ctl-frames, acr-h2-reader-window, acr-h2-resp-status, acr-h2-resp-headers, acr-h2-resp-body, acr-h2-serve-transport, acr-h2-serve-transport-opts, acr-h2-start, acr-h2-start-opts, acr-h2-serve, acr-h2-port, acr-h2-stop, acr-h2-connect-transport, acr-h2-connect-transport-opts, acr-h2-connect, acr-h2-connect-opts, acr-h2-request, acr-h2-request-timeout, acr-h2-request-async, acr-h2-request-async-within, acr-h2-await, acr-h2-reset-stream, acr-h2-cancel-stream, acr-h2-ping, acr-h2-close
 
 // import acr_net as net
 
@@ -1910,17 +1910,18 @@ function acr_h2__hpackDecodeEmit(ctx, block, pos, blen, name, val, acc, used) {
   if ((used1 > acr_h2__acrH2MaxHeaderList())) {
     return AcrH2__HpackErr(acr_h2__hpackListErr());
   } else {
-    return acr_h2__hpackDecodeLoop(ctx, block, pos, blen, null, cons(cons(name, val), acc), used1);
+    return acr_h2__hpackDecodeLoop(ctx, block, pos, blen, -1n, cons(cons(name, val), acc), used1);
   }
 }
 
 /**
- * Decode an HPACK header block byte-by-byte, enforcing RFC 7541 rules, size update placement, and
- * the acr-h2-max-header-list budget (used) that bounds dynamic-table bombs before they allocate.
+ * Decode an HPACK header block byte-by-byte, enforcing RFC 7541 rules, size update placement, a bound
+ * on consecutive leading dynamic table size updates (upds-left: -1 after any field), and the
+ * acr-h2-max-header-list budget (used) that bounds dynamic-table bombs before they allocate.
  */
 // local
-/** @param {AcrH2__HpackCtx} ctx @param {string} block @param {bigint} pos @param {bigint} blen @param {boolean} allowSizeUpd @param {readonly [string, string][]} acc @param {bigint} used @returns {AcrH2__HpackDecodeRes} */
-function acr_h2__hpackDecodeLoop(ctx, block, pos, blen, allowSizeUpd, acc, used) {
+/** @param {AcrH2__HpackCtx} ctx @param {string} block @param {bigint} pos @param {bigint} blen @param {bigint} updsLeft @param {readonly [string, string][]} acc @param {bigint} used @returns {AcrH2__HpackDecodeRes} */
+function acr_h2__hpackDecodeLoop(ctx, block, pos, blen, updsLeft, acc, used) {
   if ((pos >= blen)) {
     return AcrH2__HpackOk(reverse(acc), ctx);
   } else {
@@ -1945,8 +1946,10 @@ function acr_h2__hpackDecodeLoop(ctx, block, pos, blen, allowSizeUpd, acc, used)
     } else if ((!((b & 64n) === 0n))) {
       return acr_h2__hpackDecodeLiteral(ctx, block, pos, 6n, true, acc, used);
     } else if ((!((b & 32n) === 0n))) {
-      if ((!al_truthy(allowSizeUpd))) {
+      if ((updsLeft < 0n)) {
         return AcrH2__HpackErr("HPACK dynamic table size update after header field");
+      } else if ((updsLeft === 0n)) {
+        return AcrH2__HpackErr("too many HPACK dynamic table size updates");
       } else {
         const __xar_m = acr_h2__acrH2HpackIntDecode(block, pos, 5n);
         if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrH2__HpackIntErr")) {
@@ -1959,7 +1962,7 @@ function acr_h2__hpackDecodeLoop(ctx, block, pos, blen, allowSizeUpd, acc, used)
           if ((nsz > acr_h2__hpackctxProtoMaxSize(ctx))) {
             return AcrH2__HpackErr("HPACK dynamic table size update exceeds protocol max");
           } else {
-            return acr_h2__hpackDecodeLoop(acr_h2__acrH2HpackSetMaxSize(ctx, nsz), block, p1, blen, true, acc, used);
+            return acr_h2__hpackDecodeLoop(acr_h2__acrH2HpackSetMaxSize(ctx, nsz), block, p1, blen, al_wrap((updsLeft - 1n)), acc, used);
           }
         }
         return null;
@@ -1973,7 +1976,7 @@ function acr_h2__hpackDecodeLoop(ctx, block, pos, blen, allowSizeUpd, acc, used)
 /** Decode an RFC 7541 HPACK header block, returning HpackOk(headers, updated-ctx) or HpackErr. */
 /** @param {AcrH2__HpackCtx} ctx @param {string} block @returns {AcrH2__HpackDecodeRes} */
 function acr_h2__acrH2HpackDecode(ctx, block) {
-  return acr_h2__hpackDecodeLoop(ctx, block, 0n, al_len(block), true, null, 0n);
+  return acr_h2__hpackDecodeLoop(ctx, block, 0n, al_len(block), 32n, null, 0n);
 }
 
 /** Wrap a lib/acr_net.aln TCP socket descriptor in a pluggable H2Transport. */
@@ -1985,9 +1988,10 @@ function acr_h2__acrH2TcpTransport(fd) {
 /**
  * Actor loop backing a closure-based pluggable H2Transport; only the owns-close actor invokes cfn
  * so the underlying descriptor is closed exactly once.
+ * The !e parameter publishes the closures' capabilities, so each call is statically effect-checked.
  */
 // local
-/** @param {((a0: bigint, a1: bigint) => (string | null))} rfn @param {((a0: string, a1: bigint) => (bigint | null))} wfn @param {(() => boolean)} cfn @param {boolean} ownsClose @caps (!io !actors !dyn) @returns {string} */
+/** @param {((a0: bigint, a1: bigint) => (string | null))} rfn @param {((a0: string, a1: bigint) => (bigint | null))} wfn @param {(() => boolean)} cfn @param {boolean} ownsClose @caps (!io !actors !e) @returns {string} */
 function acr_h2__h2ClosureTrLoop(rfn, wfn, cfn, ownsClose) {
   const tself = self();
   const __xar_msg = recv(); // recv-match
@@ -2014,7 +2018,7 @@ function acr_h2__h2ClosureTrLoop(rfn, wfn, cfn, ownsClose) {
 }
 
 /** Construct a full-duplex pluggable H2Transport from read, write, and close closures (e.g. TLS 1.3 ALPN h2). */
-/** @param {((a0: bigint, a1: bigint) => (string | null))} rfn @param {((a0: string, a1: bigint) => (bigint | null))} wfn @param {(() => boolean)} cfn @caps (!io !actors !dyn) @returns {AcrH2__H2Transport} */
+/** @param {((a0: bigint, a1: bigint) => (string | null))} rfn @param {((a0: string, a1: bigint) => (bigint | null))} wfn @param {(() => boolean)} cfn @caps (!io !actors !e) @returns {AcrH2__H2Transport} */
 function acr_h2__acrH2MakeTransport(rfn, wfn, cfn) {
   const rActor = spawn(
     (() => {
@@ -4970,22 +4974,24 @@ function acr_h2__h2CliCoordLoop(cs) {
     const replyTo = __xar_msg.replyTo;
     monitor(writer);
     send(writer, AcrH2__H2WGoAwayAndClose(0n, 0n, "client close", null));
-    {
+    const closedOk = (() => {
       const __xar_msg_2 = recvTimeout(2000n); // recv-match
       if (__xar_msg_2 === null) {
-        null;
+        return null;
       } else {
         const __xar_m = __xar_msg_2[1];
-        if (((isPair(__xar_m) && (head(__xar_m) === sym("down")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null)))) &&
-          ((p) => al_equal(p, writer))(head(tail(__xar_m))))) {
+        if ((isPair(__xar_m) && (head(__xar_m) === sym("down")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
           const p = head(tail(__xar_m));
-          true;
+          if (al_equal(p, writer)) {
+            return true;
+          }
         }
+        return null;
       }
-    }
+    })();
     acr_h2__cliWakeReader(cs);
     acr_h2__cliFailEverything(cs, AcrH2__H2Err("client closed"));
-    send(replyTo, AcrH2__H2CloseAns(cself, true));
+    send(replyTo, AcrH2__H2CloseAns(cself, closedOk));
     return sym("closed");
   }
   if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrH2__H2CliInEof")) {
@@ -5111,14 +5117,27 @@ function acr_h2__acrH2Connect(host, port) {
   return acr_h2__acrH2ConnectOpts(host, port, acr_h2__acrH2DefaultMaxBody());
 }
 
-/** Start an asynchronous HTTP/2 request on client, returning an H2StreamHandle immediately. */
+/**
+ * Start an asynchronous HTTP/2 request on client, returning its H2StreamHandle once the coordinator has
+ * assigned a stream ID (queued requests get one at once), or a handle with stream ID -1 after 10 s.
+ */
 /** @param {AcrH2__H2Client} client @param {string} method @param {string} path @param {ReadonlyMap<string, string>} headers @param {string} body @caps !actors @returns {AcrH2__H2StreamHandle} */
 function acr_h2__acrH2RequestAsync(client, method, path, headers, body) {
+  return acr_h2__acrH2RequestAsyncWithin(client, method, path, headers, body, 10000n);
+}
+
+/**
+ * acr-h2-request-async waiting at most admit-ms for the stream ID, so a caller with a deadline is never held past
+ * it by a slow or dead coordinator (stream ID -1 then). A late ID only leaves a stale reply in this actor's mailbox:
+ * call it from a short-lived actor when that matters.
+ */
+/** @param {AcrH2__H2Client} client @param {string} method @param {string} path @param {ReadonlyMap<string, string>} headers @param {string} body @param {bigint} admitMs @caps !actors @returns {AcrH2__H2StreamHandle} */
+function acr_h2__acrH2RequestAsyncWithin(client, method, path, headers, body, admitMs) {
   const me = self();
   const coord = acr_h2__h2clientCoord(client);
   send(coord, AcrH2__H2CliReq(me, method, path, headers, body));
   const sid = (() => {
-    const __xar_msg = recvTimeout(10000n); // recv-match
+    const __xar_msg = recvTimeout(acr_h2__fxMax(admitMs, 0n)); // recv-match
     if (__xar_msg === null) {
       return -1n;
     } else {
@@ -5213,6 +5232,16 @@ function acr_h2__acrH2ResetStream(client, streamId, errCode) {
 }
 
 /**
+ * Cancel a client stream like acr-h2-reset-stream with CANCEL (8), without waiting for (or ever receiving) an
+ * answer, so a caller past its deadline never blocks on the coordinator. t once the request was queued.
+ */
+/** @param {AcrH2__H2Client} client @param {bigint} streamId @caps !actors @returns {boolean} */
+function acr_h2__acrH2CancelStream(client, streamId) {
+  send(acr_h2__h2clientCoord(client), AcrH2__H2CliCancel(streamId));
+  return true;
+}
+
+/**
  * Send an HTTP/2 PING with an 8-byte opaque payload and wait up to timeout-ms for its ACK; returns
  * nil on timeout (the waiter is then marked stale), when the same payload is still outstanding, or
  * when 64 pings are already outstanding.
@@ -5266,7 +5295,8 @@ function acr_h2__acrH2Ping(client, opaque8, timeoutMs) {
 
 /**
  * Gracefully close an HTTP/2 client connection by sending GOAWAY(NO_ERROR) and closing transport;
- * returns nil at once when the connection already ended (coordinator down).
+ * returns nil at once when the connection already ended (coordinator down). The coordinator exits right after
+ * answering, and its down notice is consumed too, so connect/close cycles leave nothing in the caller's mailbox.
  */
 /** @param {AcrH2__H2Client} client @caps !actors @returns {boolean} */
 function acr_h2__acrH2Close(client) {
@@ -5283,6 +5313,19 @@ function acr_h2__acrH2Close(client) {
       const from = __xar_m.from;
       const ok = __xar_m.ok;
       if (al_equal(from, coord)) {
+        {
+          const __xar_msg_2 = recvTimeout(5000n); // recv-match
+          if (__xar_msg_2 === null) {
+            null;
+          } else {
+            const __xar_m_2 = __xar_msg_2[1];
+            if (((isPair(__xar_m_2) && (head(__xar_m_2) === sym("down")) && (isPair(tail(__xar_m_2)) && true && (isPair(tail(tail(__xar_m_2))) && true && (tail(tail(tail(__xar_m_2))) === null)))) &&
+              ((p) => al_equal(p, coord))(head(tail(__xar_m_2))))) {
+              const p = head(tail(__xar_m_2));
+              true;
+            }
+          }
+        }
         return ok;
       }
     }

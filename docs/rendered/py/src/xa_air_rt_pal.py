@@ -5280,6 +5280,37 @@ def xa_air_rt_pal_compat_routines():
         ],
         [
             sym("routine"),
+            "rt_pal_waitid_exited_nowait_nohang",
+            [[sym("pid"), sym("i64")], [sym("si"), sym("i64")]],
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("impl"),
+                [
+                    sym("apple"),
+                    [
+                        sym("let"),
+                        [
+                            [
+                                sym("rc"),
+                                sym("i64"),
+                                [
+                                    sym("sext"),
+                                    sym("i64"),
+                                    [sym("trunc"), sym("i32"), [sym("call-ext-raw"), "waitid", 0, 1, sym("pid"), sym("si"), 37]]
+                                ]
+                            ]
+                        ],
+                        [sym("if"), [sym("<"), sym("rc"), 0], [sym("tailcall"), "rt_pal_neg_errno"]],
+                        [sym("ret"), 0]
+                    ]
+                ],
+                [sym("portable"), [sym("ret"), -38]]
+            ]
+        ],
+        [
+            sym("routine"),
             "rt_pal_sys_kill",
             [[sym("pid"), sym("i64")], [sym("sig"), sym("i64")]],
             sym("->"),
@@ -6909,6 +6940,7 @@ def xa_air_rt_pal_ffi_routines():
                         [sym("ret"), [None]]
                     ]
                 ],
+                [sym("if"), [sym(">"), sym("n"), 0], [sym("call"), "rt_ffi_ptr_add_raw", sym("p"), sym("n")]],
                 [
                     sym("let*"),
                     [
@@ -6998,10 +7030,14 @@ def xa_air_rt_pal_ffi_routines():
                                     sym("if"),
                                     [sym(">"), sym("n"), 0],
                                     [
-                                        sym("memcpy"),
-                                        [sym("i64->ptr"), sym("p")],
-                                        [sym("i64->ptr"), [sym("+"), sym("obj"), 16]],
-                                        sym("n")
+                                        sym("progn"),
+                                        [sym("call"), "rt_ffi_ptr_add_raw", sym("p"), sym("n")],
+                                        [
+                                            sym("memcpy"),
+                                            [sym("i64->ptr"), sym("p")],
+                                            [sym("i64->ptr"), [sym("+"), sym("obj"), 16]],
+                                            sym("n")
+                                        ]
                                     ]
                                 ],
                                 [sym("tailcall"), "rt_ffi_i64_to_val", sym("n")]
@@ -7036,10 +7072,14 @@ def xa_air_rt_pal_ffi_routines():
                             sym("if"),
                             [sym(">"), sym("n"), 0],
                             [
-                                sym("memcpy"),
-                                [sym("i64->ptr"), sym("p")],
-                                [sym("i64->ptr"), [sym("+"), sym("obj"), 16]],
-                                sym("n")
+                                sym("progn"),
+                                [sym("call"), "rt_ffi_ptr_add_raw", sym("p"), sym("n")],
+                                [
+                                    sym("memcpy"),
+                                    [sym("i64->ptr"), sym("p")],
+                                    [sym("i64->ptr"), [sym("+"), sym("obj"), 16]],
+                                    sym("n")
+                                ]
                             ]
                         ],
                         [sym("tailcall"), "rt_ffi_i64_to_val", sym("n")]
@@ -7078,6 +7118,7 @@ def xa_air_rt_pal_ffi_routines():
                         [sym("ret"), [None]]
                     ]
                 ],
+                [sym("if"), [sym(">"), sym("n"), 0], [sym("call"), "rt_ffi_ptr_add_raw", sym("p"), sym("n")]],
                 [
                     sym("let*"),
                     [
@@ -7127,17 +7168,26 @@ def xa_air_rt_pal_ffi_routines():
                         sym("while"),
                         [sym("<"), sym("n"), sym("lim")],
                         [
-                            sym("if"),
+                            sym("let"),
+                            [[sym("addr"), sym("i64"), [sym("+"), sym("p"), sym("n")]]],
                             [
-                                sym("=="),
+                                sym("if"),
+                                [sym("and"), [sym(">"), sym("n"), 0], [sym("u<"), sym("addr"), sym("p")]],
                                 [
-                                    sym("zext"),
-                                    sym("i64"),
-                                    [sym("load"), sym("i8"), [sym("i64->ptr"), [sym("+"), sym("p"), sym("n")]], 0]
-                                ],
-                                0
+                                    sym("progn"),
+                                    [sym("call-void"), "rt_ffi_trap_msg", [sym("data"), "rt_d_ffi_ptr_ovf"]],
+                                    [sym("ret"), [None]]
+                                ]
                             ],
-                            [sym("progn"), [sym("set!"), sym("found"), 1], [sym("break")]]
+                            [
+                                sym("if"),
+                                [
+                                    sym("=="),
+                                    [sym("zext"), sym("i64"), [sym("load"), sym("i8"), [sym("i64->ptr"), sym("addr")], 0]],
+                                    0
+                                ],
+                                [sym("progn"), [sym("set!"), sym("found"), 1], [sym("break")]]
+                            ]
                         ],
                         [sym("set!"), sym("n"), [sym("+"), sym("n"), 1]]
                     ],
@@ -7642,7 +7692,12 @@ def xa_air_rt_pal_ffi_routines():
                 [
                     sym("if"),
                     [sym(">"), sym("n"), 0],
-                    [sym("memcpy"), [sym("i64->ptr"), sym("d")], [sym("i64->ptr"), sym("s")], sym("n")]
+                    [
+                        sym("progn"),
+                        [sym("call"), "rt_ffi_ptr_add_raw", sym("d"), sym("n")],
+                        [sym("call"), "rt_ffi_ptr_add_raw", sym("s"), sym("n")],
+                        [sym("memcpy"), [sym("i64->ptr"), sym("d")], [sym("i64->ptr"), sym("s")], sym("n")]
+                    ]
                 ],
                 [sym("tailcall"), "rt_ffi_i64_to_val", sym("n")]
             ]
@@ -7692,17 +7747,21 @@ def xa_air_rt_pal_ffi_routines():
                     sym("if"),
                     [sym(">"), sym("n"), 0],
                     [
-                        sym("let"),
+                        sym("progn"),
+                        [sym("call"), "rt_ffi_ptr_add_raw", sym("d"), sym("n")],
                         [
-                            [sym("i"), sym("i64"), 0],
-                            [sym("dp"), sym("ptr"), [sym("i64->ptr"), sym("d")]],
-                            [sym("bb"), sym("i8"), [sym("trunc"), sym("i8"), sym("bi")]]
-                        ],
-                        [
-                            sym("while"),
-                            [sym("<"), sym("i"), sym("n")],
-                            [sym("store"), sym("i8"), sym("dp"), sym("i"), sym("bb")],
-                            [sym("set!"), sym("i"), [sym("+"), sym("i"), 1]]
+                            sym("let"),
+                            [
+                                [sym("i"), sym("i64"), 0],
+                                [sym("dp"), sym("ptr"), [sym("i64->ptr"), sym("d")]],
+                                [sym("bb"), sym("i8"), [sym("trunc"), sym("i8"), sym("bi")]]
+                            ],
+                            [
+                                sym("while"),
+                                [sym("<"), sym("i"), sym("n")],
+                                [sym("store"), sym("i8"), sym("dp"), sym("i"), sym("bb")],
+                                [sym("set!"), sym("i"), [sym("+"), sym("i"), 1]]
+                            ]
                         ]
                     ]
                 ],
@@ -7740,6 +7799,11 @@ def xa_air_rt_pal_ffi_routines():
                         [sym("call-void"), "rt_ffi_trap_msg", [sym("data"), "rt_d_ffi_oob"]],
                         [sym("ret"), [None]]
                     ]
+                ],
+                [
+                    sym("if"),
+                    [sym(">"), sym("n"), 0],
+                    [sym("call"), "rt_ffi_ptr_add_raw", sym("p"), [sym("shl"), sym("n"), 3]]
                 ],
                 [
                     sym("let*"),
@@ -7916,10 +7980,14 @@ def xa_air_rt_pal_ffi_routines():
                             sym("if"),
                             [sym(">"), sym("n"), 0],
                             [
-                                sym("memcpy"),
-                                [sym("i64->ptr"), [sym("+"), sym("ov"), 16]],
-                                [sym("i64->ptr"), sym("p")],
-                                [sym("shl"), sym("n"), 3]
+                                sym("progn"),
+                                [sym("call"), "rt_ffi_ptr_add_raw", sym("p"), [sym("shl"), sym("n"), 3]],
+                                [
+                                    sym("memcpy"),
+                                    [sym("i64->ptr"), [sym("+"), sym("ov"), 16]],
+                                    [sym("i64->ptr"), sym("p")],
+                                    [sym("shl"), sym("n"), 3]
+                                ]
                             ]
                         ],
                         [sym("ret"), sym("dstv")]
@@ -7984,10 +8052,14 @@ def xa_air_rt_pal_ffi_routines():
                                 sym("if"),
                                 [sym(">"), sym("n"), 0],
                                 [
-                                    sym("memcpy"),
-                                    [sym("i64->ptr"), sym("p")],
-                                    [sym("i64->ptr"), [sym("+"), sym("ov"), 16]],
-                                    [sym("shl"), sym("n"), 3]
+                                    sym("progn"),
+                                    [sym("call"), "rt_ffi_ptr_add_raw", sym("p"), [sym("shl"), sym("n"), 3]],
+                                    [
+                                        sym("memcpy"),
+                                        [sym("i64->ptr"), sym("p")],
+                                        [sym("i64->ptr"), [sym("+"), sym("ov"), 16]],
+                                        [sym("shl"), sym("n"), 3]
+                                    ]
                                 ]
                             ],
                             [sym("tailcall"), "rt_ffi_i64_to_val", sym("n")]
@@ -8026,6 +8098,11 @@ def xa_air_rt_pal_ffi_routines():
                         [sym("call-void"), "rt_ffi_trap_msg", [sym("data"), "rt_d_ffi_oob"]],
                         [sym("ret"), [None]]
                     ]
+                ],
+                [
+                    sym("if"),
+                    [sym(">"), sym("n"), 0],
+                    [sym("call"), "rt_ffi_ptr_add_raw", sym("p"), [sym("shl"), sym("n"), 3]]
                 ],
                 [
                     sym("if"),
@@ -8112,10 +8189,14 @@ def xa_air_rt_pal_ffi_routines():
                                 sym("if"),
                                 [sym(">"), sym("n"), 0],
                                 [
-                                    sym("memcpy"),
-                                    [sym("i64->ptr"), sym("p")],
-                                    [sym("i64->ptr"), [sym("+"), sym("ov"), 16]],
-                                    [sym("shl"), sym("n"), 3]
+                                    sym("progn"),
+                                    [sym("call"), "rt_ffi_ptr_add_raw", sym("p"), [sym("shl"), sym("n"), 3]],
+                                    [
+                                        sym("memcpy"),
+                                        [sym("i64->ptr"), sym("p")],
+                                        [sym("i64->ptr"), [sym("+"), sym("ov"), 16]],
+                                        [sym("shl"), sym("n"), 3]
+                                    ]
                                 ]
                             ],
                             [sym("tailcall"), "rt_ffi_i64_to_val", sym("n")]
@@ -8192,6 +8273,7 @@ def xa_air_rt_pal_ffi_routines():
                 [
                     sym("let"),
                     [[sym("sz"), sym("i64"), [sym("and"), [sym("+"), sym("n"), 4095], -4096]]],
+                    [sym("call"), "rt_ffi_ptr_add_raw", sym("p"), sym("sz")],
                     [sym("call"), "rt_pal_munmap", sym("p"), sym("sz")],
                     [sym("ret"), [None]]
                 ]
@@ -8230,7 +8312,11 @@ def xa_air_rt_pal_ffi_routines():
                         [sym("ret"), [None]]
                     ]
                 ],
-                [sym("if"), [sym("<"), sym("fd"), 0], [sym("tailcall"), "rt_ffi_i64_to_val", -9]],
+                [
+                    sym("if"),
+                    [sym("or"), [sym("<"), sym("fd"), 0], [sym(">"), sym("fd"), 2147483647]],
+                    [sym("tailcall"), "rt_ffi_i64_to_val", -9]
+                ],
                 [sym("if"), [sym("=="), sym("n"), 0], [sym("tailcall"), "rt_ffi_i64_to_val", 0]],
                 [sym("call"), "rt_ffi_ptr_add_raw", sym("p"), sym("n")],
                 [
@@ -8278,7 +8364,11 @@ def xa_air_rt_pal_ffi_routines():
                         [sym("ret"), [None]]
                     ]
                 ],
-                [sym("if"), [sym("<"), sym("fd"), 0], [sym("tailcall"), "rt_ffi_i64_to_val", -9]],
+                [
+                    sym("if"),
+                    [sym("or"), [sym("<"), sym("fd"), 0], [sym(">"), sym("fd"), 2147483647]],
+                    [sym("tailcall"), "rt_ffi_i64_to_val", -9]
+                ],
                 [sym("if"), [sym("=="), sym("n"), 0], [sym("tailcall"), "rt_ffi_i64_to_val", 0]],
                 [sym("call"), "rt_ffi_ptr_add_raw", sym("p"), sym("n")],
                 [
@@ -8354,7 +8444,11 @@ def xa_air_rt_pal_ffi_routines():
                         [sym("ret"), [None]]
                     ]
                 ],
-                [sym("if"), [sym("<"), sym("fd"), 0], [sym("tailcall"), "rt_ffi_i64_to_val", -9]],
+                [
+                    sym("if"),
+                    [sym("or"), [sym("<"), sym("fd"), 0], [sym(">"), sym("fd"), 2147483647]],
+                    [sym("tailcall"), "rt_ffi_i64_to_val", -9]
+                ],
                 [sym("if"), [sym("=="), sym("n"), 0], [sym("tailcall"), "rt_ffi_i64_to_val", 0]],
                 [sym("call"), "rt_ffi_ptr_add_raw", sym("p"), sym("n")],
                 [

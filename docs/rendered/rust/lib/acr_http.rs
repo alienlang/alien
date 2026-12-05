@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 178 fns, 9 structs | 94 effectful]
+// [Alien pure view (rust) | 180 fns, 9 structs | 96 effectful]
 // effects: spawn=7
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -59,11 +59,14 @@ pub mod acr_http {
     /// caller's mailbox the moment it hands that connection's TLSConnection to a stream writer actor.
     /// From then on the caller's own copy of the TLS state is stale: encrypting with it would reuse an
     /// AEAD sequence number, so https-conn-serve-loop checks for this marker before writing a response.
+    /// TlsStreamGone is the self-addressed stand-in for the stream writer's one down notice (the writer is monitored
+    /// once, at stream start), left by whichever stream wait consumed that notice.
     #[derive(Debug, Clone, PartialEq)]
     pub enum TlsStreamAns {
         TlsStreamWriteRes(Pid<TlsStreamCmd>, bool),
         TlsStreamFinishRes(Pid<TlsStreamCmd>, bool, Option<tls::Tlsconnection>),
         TlsStreamTaken(Pid<TlsStreamCmd>),
+        TlsStreamGone(Pid<TlsStreamCmd>),
     }
 
     /// Mailbox protocol of a per-connection HTTP/HTTPS actor: the reaper only monitors and kills it, so no
@@ -2116,8 +2119,46 @@ pub mod acr_http {
         }
     }
 
+    /// A stream wait consumed writer wpid's one down notice: leave a TlsStreamGone marker in its place so every later
+    /// wait on this stream fails at once instead of timing out, and fail this one (nil).
+    // local
+    // !caps: !actors
+    fn tls_writer_gone(me: Pid<TlsStreamAns>, wpid: Pid<TlsStreamCmd>) -> bool {
+        send(me, acr_http::TlsStreamAns::TlsStreamGone(wpid));
+        None
+    }
+
+    /// Consume writer wpid's down notice (or the TlsStreamGone marker standing in for it) once the writer is exiting,
+    /// so a finished or cancelled stream leaves nothing behind in the connection actor's mailbox.
+    // local
+    // !caps: !actors
+    fn tls_writer_reap(wpid: Pid<TlsStreamCmd>) -> bool {
+        let __xar_msg = recv_timeout(2000); // recv-match
+        match __xar_msg {
+            None => {
+                None
+            }
+            Some(__xar_m) => {
+                if ((is_pair(__xar_m) && (head(__xar_m) == sym("down")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) &&
+                    (|p| (p == wpid))(head(tail(__xar_m)))) {
+                    let p = head(tail(__xar_m));
+                    true
+                } else if (matches!(__xar_m, acr_http::TlsStreamAns::TlsStreamGone(..)) &&
+                    (|w| (w == wpid))(__xar_m.writer)) {
+                    let w = __xar_m.writer;
+                    true
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
     /// Start a chunked/SSE response, or a header-only response when the method or status forbids a body.
     /// Handler framing fields are replaced; an informational status never keeps the connection alive.
+    /// For HTTPS requests, only the connection actor may call acr-http-stream-start, passing the unmodified
+    /// map of the current request (missing or mismatched :tls-owner is refused fail-closed without writing);
+    /// the returned stream handle may then be written and ended from another actor.
     // !caps: (!io !actors)
     pub fn acr_http_stream_start<A, K, U, V>(req_or_fd: A, status: i64, headers: Option<HashMap<K, U>>) -> HashMap<Symbol, V> {
         let rq = (if (0 == 1) { sym("req") } else { req_or_fd });
@@ -2153,62 +2194,99 @@ pub mod acr_http {
         };
         let wire = bytes_concat(reverse(cons("\r\n", h3)));
         if (al_truthy(is_req) && rq.contains_key(sym(":tls-conn"))) {
-            let me = self_();
-            let tls_conn = rq.get(sym(":tls-conn"));
-            let reaper_opt = if (rq.contains_key(sym(":tls-reaper")) && al_truthy(pidp(rq.get(sym(":tls-reaper"))))) {
-                rq.get(sym(":tls-reaper"))
+            let me: Pid<TlsStreamAns> = self_();
+            if ((!rq.contains_key(sym(":tls-owner"))) || (!(me == rq.get(sym(":tls-owner"))))) {
+                hrec(HashMap::from([
+                    (sym(":fd"), fd),
+                    (sym(":keep-alive"), None),
+                    (sym(":timeout-ms"), tmo),
+                    (sym(":ok"), None),
+                    (sym(":no-body"), no_body)
+                ]))
             } else {
-                None
-            };
-            let reaper_owned = (!reaper_opt.is_none());
-            let wait_ms = (if (tmo > 0) { tmo } else { 15000 });
-            let wpid = spawn(
-                (|| {
-                    monitor(me);
-                    tls_stream_writer_loop(tls_conn, me, reaper_owned)
-                }),
-                None
-            );
-            let _reg = (if al_truthy(reaper_owned) { send(reaper_opt, vec![sym("track-writer"), wpid]) } else { None });
-            let _m = monitor(wpid);
-            let _taken = send(me, acr_http::TlsStreamAns::TlsStreamTaken(wpid));
-            let _s = send(wpid, acr_http::TlsStreamCmd::TlsStreamWrite(me, wire));
-            let ok = {
-                let __xar_msg = recv_timeout(wait_ms); // recv-match
-                match __xar_msg {
-                    None => {
-                        send(wpid, acr_http::TlsStreamCmd::TlsStreamCancel);
-                        None
+                let prior = {
+                    let __xar_msg = recv_timeout(0); // recv-match
+                    match __xar_msg {
+                        None => {
+                            None
+                        }
+                        Some(__xar_m) => {
+                            match __xar_m {
+                                acr_http::TlsStreamAns::TlsStreamTaken(w) => {
+                                    w
+                                }
+                            }
+                        }
                     }
-                    Some(__xar_m) => {
-                        if (matches!(__xar_m, acr_http::TlsStreamAns::TlsStreamWriteRes(..)) &&
-                            (|from, wok| (from == wpid))(__xar_m.from, __xar_m.ok)) {
-                            let from = __xar_m.from;
-                            let wok = __xar_m.ok;
-                            if al_truthy(wok) {
-                                true
-                            } else {
+                };
+                if (!prior.is_none()) {
+                    send(me, acr_http::TlsStreamAns::TlsStreamTaken(prior));
+                    hrec(HashMap::from([
+                        (sym(":fd"), fd),
+                        (sym(":keep-alive"), None),
+                        (sym(":timeout-ms"), tmo),
+                        (sym(":ok"), None),
+                        (sym(":no-body"), no_body)
+                    ]))
+                } else {
+                    let tls_conn = rq.get(sym(":tls-conn"));
+                    let reaper_opt = if (rq.contains_key(sym(":tls-reaper")) && al_truthy(pidp(rq.get(sym(":tls-reaper"))))) {
+                        rq.get(sym(":tls-reaper"))
+                    } else {
+                        None
+                    };
+                    let reaper_owned = (!reaper_opt.is_none());
+                    let wait_ms = (if (tmo > 0) { tmo } else { 15000 });
+                    let wpid = spawn(
+                        (|| {
+                            monitor(me);
+                            tls_stream_writer_loop(tls_conn, me, reaper_owned)
+                        }),
+                        None
+                    );
+                    let _reg = (if al_truthy(reaper_owned) { send(reaper_opt, vec![sym("track-writer"), wpid]) } else { None });
+                    let _m = monitor(wpid);
+                    let _taken = send(me, acr_http::TlsStreamAns::TlsStreamTaken(wpid));
+                    let _s = send(wpid, acr_http::TlsStreamCmd::TlsStreamWrite(me, wire));
+                    let ok = {
+                        let __xar_msg = recv_timeout(wait_ms); // recv-match
+                        match __xar_msg {
+                            None => {
                                 send(wpid, acr_http::TlsStreamCmd::TlsStreamCancel);
                                 None
                             }
-                        } else if ((is_pair(__xar_m) && (head(__xar_m) == sym("down")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) &&
-                            (|p| (p == wpid))(head(tail(__xar_m)))) {
-                            let p = head(tail(__xar_m));
-                            None
-                        } else {
-                            None
+                            Some(__xar_m) => {
+                                if (matches!(__xar_m, acr_http::TlsStreamAns::TlsStreamWriteRes(..)) &&
+                                    (|from, wok| (from == wpid))(__xar_m.from, __xar_m.ok)) {
+                                    let from = __xar_m.from;
+                                    let wok = __xar_m.ok;
+                                    if al_truthy(wok) {
+                                        true
+                                    } else {
+                                        send(wpid, acr_http::TlsStreamCmd::TlsStreamCancel);
+                                        None
+                                    }
+                                } else if ((is_pair(__xar_m) && (head(__xar_m) == sym("down")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) &&
+                                    (|p| (p == wpid))(head(tail(__xar_m)))) {
+                                    let p = head(tail(__xar_m));
+                                    tls_writer_gone(me, wpid)
+                                } else {
+                                    None
+                                }
+                            }
                         }
-                    }
+                    };
+                    hrec(HashMap::from([
+                        (sym(":fd"), fd),
+                        (sym(":keep-alive"), ka_eff),
+                        (sym(":timeout-ms"), tmo),
+                        (sym(":ok"), ok),
+                        (sym(":no-body"), no_body),
+                        (sym(":tls-writer"), wpid),
+                        (sym(":tls-starter"), me)
+                    ]))
                 }
-            };
-            hrec(HashMap::from([
-                (sym(":fd"), fd),
-                (sym(":keep-alive"), ka_eff),
-                (sym(":timeout-ms"), tmo),
-                (sym(":ok"), ok),
-                (sym(":no-body"), no_body),
-                (sym(":tls-writer"), wpid)
-            ]))
+            }
         } else {
             let nw = net::acr_tcp_write_opt(fd, wire, tmo);
             let ok = ((!nw.is_none()) && (nw == wire.len()));
@@ -2236,10 +2314,11 @@ pub mod acr_http {
                 let tmo = st.get(sym(":timeout-ms"));
                 let frame = concat(int_to_hex(n), "\r\n", data, "\r\n");
                 if st.contains_key(sym(":tls-writer")) {
-                    let me = self_();
+                    let me: Pid<TlsStreamAns> = self_();
                     let wpid = st.get(sym(":tls-writer"));
+                    let own = (st.contains_key(sym(":tls-starter")) && (me == st.get(sym(":tls-starter"))));
+                    let _m = (if al_truthy(own) { None } else { monitor(wpid) });
                     let wait_ms = (if (tmo > 0) { tmo } else { 15000 });
-                    monitor(wpid);
                     send(wpid, acr_http::TlsStreamCmd::TlsStreamWrite(me, frame));
                     let __xar_msg = recv_timeout(wait_ms); // recv-match
                     match __xar_msg {
@@ -2261,7 +2340,15 @@ pub mod acr_http {
                             } else if ((is_pair(__xar_m) && (head(__xar_m) == sym("down")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) &&
                                 (|p| (p == wpid))(head(tail(__xar_m)))) {
                                 let p = head(tail(__xar_m));
-                                None
+                                if al_truthy(own) {
+                                    tls_writer_gone(me, wpid)
+                                } else {
+                                    None
+                                }
+                            } else if (matches!(__xar_m, acr_http::TlsStreamAns::TlsStreamGone(..)) &&
+                                (|w| (al_truthy(own) && (w == wpid)))(__xar_m.writer)) {
+                                let w = __xar_m.writer;
+                                tls_writer_gone(me, wpid)
                             } else {
                                 None
                             }
@@ -2282,11 +2369,14 @@ pub mod acr_http {
     pub fn acr_http_stream_end<U, V>(st0: HashMap<Symbol, U>) -> HashMap<Symbol, V> {
         let st = (if (0 == 1) { sym("stream") } else { st0 });
         if st.contains_key(sym(":tls-writer")) {
-            let me = self_();
+            let me: Pid<TlsStreamAns> = self_();
             let wpid = st.get(sym(":tls-writer"));
+            let own = (st.contains_key(sym(":tls-starter")) && (me == st.get(sym(":tls-starter"))));
+            let _m = (if al_truthy(own) { None } else { monitor(wpid) });
             let tmo = st.get(sym(":timeout-ms"));
             if (!al_truthy(st.get(sym(":ok")))) {
                 send(wpid, acr_http::TlsStreamCmd::TlsStreamCancel);
+                tls_writer_reap(wpid);
                 hrec(HashMap::from([
                     (sym(":streamed"), true),
                     (sym(":keep-alive"), None),
@@ -2295,7 +2385,6 @@ pub mod acr_http {
                 ]))
             } else {
                 let wait_ms = (if (tmo > 0) { tmo } else { 15000 });
-                monitor(wpid);
                 send(
                     wpid,
                     acr_http::TlsStreamCmd::TlsStreamFinish(
@@ -2307,6 +2396,7 @@ pub mod acr_http {
                 match __xar_msg {
                     None => {
                         send(wpid, acr_http::TlsStreamCmd::TlsStreamCancel);
+                        tls_writer_reap(wpid);
                         hrec(HashMap::from([
                             (sym(":streamed"), true),
                             (sym(":keep-alive"), None),
@@ -2323,30 +2413,26 @@ pub mod acr_http {
                             if (!final_conn.is_none()) {
                                 send(wpid, acr_http::TlsStreamCmd::TlsStreamFinishAck);
                             }
-                            {
-                                let __xar_msg_2 = recv_timeout(200); // recv-match
-                                match __xar_msg_2 {
-                                    None => {
-                                        None;
-                                    }
-                                    Some(__xar_m_2) => {
-                                        if ((is_pair(__xar_m_2) && (head(__xar_m_2) == sym("down")) && (is_pair(tail(__xar_m_2)) && (is_pair(tail(tail(__xar_m_2))) && tail(tail(tail(__xar_m_2))).is_none()))) &&
-                                            (|p| (p == wpid))(head(tail(__xar_m_2)))) {
-                                            let p = head(tail(__xar_m_2));
-                                            true;
-                                        }
-                                    }
-                                }
-                            }
+                            tls_writer_reap(wpid);
                             hrec(HashMap::from([
                                 (sym(":streamed"), true),
                                 (sym(":keep-alive"), (if al_truthy(ok) { st.get(sym(":keep-alive")) } else { None })),
                                 (sym(":ok"), ok),
-                                (sym(":tls-conn"), final_conn)
+                                (sym(":tls-conn"), final_conn),
+                                (sym(":tls-reaped"), own)
                             ]))
                         } else if ((is_pair(__xar_m) && (head(__xar_m) == sym("down")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) &&
                             (|p| (p == wpid))(head(tail(__xar_m)))) {
                             let p = head(tail(__xar_m));
+                            hrec(HashMap::from([
+                                (sym(":streamed"), true),
+                                (sym(":keep-alive"), None),
+                                (sym(":ok"), None),
+                                (sym(":tls-conn"), None)
+                            ]))
+                        } else if (matches!(__xar_m, acr_http::TlsStreamAns::TlsStreamGone(..)) &&
+                            (|w| (al_truthy(own) && (w == wpid)))(__xar_m.writer)) {
+                            let w = __xar_m.writer;
                             hrec(HashMap::from([
                                 (sym(":streamed"), true),
                                 (sym(":keep-alive"), None),
@@ -3500,16 +3586,25 @@ pub mod acr_http {
                 } else {
                     map_put(req1, sym(":keep-alive"), ka)
                 };
-                let req = map_put(req2, sym(":tls-reaper"), reaper);
+                let req = map_put(map_put(req2, sym(":tls-reaper"), reaper), sym(":tls-owner"), self_());
                 let head_p = (req.get(sym(":method")) == "HEAD");
                 let resp = (if (0 == 1) { sym("resp") } else { handler(req) });
                 let taken = tls_drain_taken(None);
                 if (mapp(resp) && al_truthy(resp.get(sym(":streamed")))) {
                     let c2 = (if resp.contains_key(sym(":tls-conn")) { resp.get(sym(":tls-conn")) } else { None });
                     if (al_truthy(ka) && al_truthy(resp.get(sym(":keep-alive"))) && (!c2.is_none())) {
+                        if ((!taken.is_none()) &&
+                            (!(resp.contains_key(sym(":tls-reaped")) && al_truthy(resp.get(sym(":tls-reaped")))))) {
+                            tls_writer_reap(taken);
+                        }
                         https_conn_serve_loop(c2, next_buf, handler, cfg, al_wrap((rem_reqs - 1)), reaper)
-                    } else {
+                    } else if (!c2.is_none()) {
                         c2
+                    } else {
+                        if (!taken.is_none()) {
+                            send(taken, acr_http::TlsStreamCmd::TlsStreamCancel);
+                        }
+                        None
                     }
                 } else if (!taken.is_none()) {
                     send(taken, acr_http::TlsStreamCmd::TlsStreamCancel);
@@ -3546,12 +3641,15 @@ pub mod acr_http {
     fn https_conn_actor<V, W>(cfd: i64, cert_der: String, priv_seed: String, handler: impl Fn(HashMap<Symbol, V>) -> HashMap<Symbol, W>, cfg: HashMap<Symbol, i64>, reaper: Pid<HttpsReaperMsg>) -> Symbol {
         let conn = tls::acr_tls_accept_fd(cfd, cert_der, priv_seed, cfg.get(sym(":handshake-timeout-ms")));
         if conn.is_none() {
+            net::acr_tcp_close(cfd);
             send(reaper, cons(sym("closed"), cons(self_(), None)));
             sym("bad-handshake")
         } else {
             let final_conn = https_conn_serve_loop(conn, "", handler, cfg, cfg.get(sym(":max-keep-alive-requests")), reaper);
             if (!final_conn.is_none()) {
                 tls::acr_tls_close(final_conn);
+            } else {
+                net::acr_tcp_close(cfd);
             }
             send(reaper, cons(sym("closed"), cons(self_(), None)));
             sym("ok")

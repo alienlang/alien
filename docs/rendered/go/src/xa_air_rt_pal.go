@@ -6982,6 +6982,45 @@ func xaAirRtPalCompatRoutines() any {
 		},
 		[]any{
 			alSym("routine"),
+			"rt_pal_waitid_exited_nowait_nohang",
+			[]any{[]any{alSym("pid"), alSym("i64")}, []any{alSym("si"), alSym("i64")}},
+			alSym("->"),
+			[]any{alSym("i64")},
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("impl"),
+				[]any{
+					alSym("apple"),
+					[]any{
+						alSym("let"),
+						[]any{
+							[]any{
+								alSym("rc"),
+								alSym("i64"),
+								[]any{
+									alSym("sext"),
+									alSym("i64"),
+									[]any{
+										alSym("trunc"),
+										alSym("i32"),
+										[]any{alSym("call-ext-raw"), "waitid", 0, 1, alSym("pid"), alSym("si"), 37},
+									},
+								},
+							},
+						},
+						[]any{
+							alSym("if"),
+							[]any{alSym("<"), alSym("rc"), 0},
+							[]any{alSym("tailcall"), "rt_pal_neg_errno"},
+						},
+						[]any{alSym("ret"), 0},
+					},
+				},
+				[]any{alSym("portable"), []any{alSym("ret"), -38}},
+			},
+		},
+		[]any{
+			alSym("routine"),
 			"rt_pal_sys_kill",
 			[]any{[]any{alSym("pid"), alSym("i64")}, []any{alSym("sig"), alSym("i64")}},
 			alSym("->"),
@@ -9098,6 +9137,11 @@ func xaAirRtPalFfiRoutines() any {
 					},
 				},
 				[]any{
+					alSym("if"),
+					[]any{alSym(">"), alSym("n"), 0},
+					[]any{alSym("call"), "rt_ffi_ptr_add_raw", alSym("p"), alSym("n")},
+				},
+				[]any{
 					alSym("let*"),
 					[]any{
 						[]any{
@@ -9214,10 +9258,14 @@ func xaAirRtPalFfiRoutines() any {
 									alSym("if"),
 									[]any{alSym(">"), alSym("n"), 0},
 									[]any{
-										alSym("memcpy"),
-										[]any{alSym("i64->ptr"), alSym("p")},
-										[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("obj"), 16}},
-										alSym("n"),
+										alSym("progn"),
+										[]any{alSym("call"), "rt_ffi_ptr_add_raw", alSym("p"), alSym("n")},
+										[]any{
+											alSym("memcpy"),
+											[]any{alSym("i64->ptr"), alSym("p")},
+											[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("obj"), 16}},
+											alSym("n"),
+										},
 									},
 								},
 								[]any{alSym("tailcall"), "rt_ffi_i64_to_val", alSym("n")},
@@ -9260,10 +9308,14 @@ func xaAirRtPalFfiRoutines() any {
 							alSym("if"),
 							[]any{alSym(">"), alSym("n"), 0},
 							[]any{
-								alSym("memcpy"),
-								[]any{alSym("i64->ptr"), alSym("p")},
-								[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("obj"), 16}},
-								alSym("n"),
+								alSym("progn"),
+								[]any{alSym("call"), "rt_ffi_ptr_add_raw", alSym("p"), alSym("n")},
+								[]any{
+									alSym("memcpy"),
+									[]any{alSym("i64->ptr"), alSym("p")},
+									[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("obj"), 16}},
+									alSym("n"),
+								},
 							},
 						},
 						[]any{alSym("tailcall"), "rt_ffi_i64_to_val", alSym("n")},
@@ -9301,6 +9353,11 @@ func xaAirRtPalFfiRoutines() any {
 						[]any{alSym("call-void"), "rt_ffi_trap_msg", []any{alSym("data"), "rt_d_ffi_oob"}},
 						[]any{alSym("ret"), []any{nil}},
 					},
+				},
+				[]any{
+					alSym("if"),
+					[]any{alSym(">"), alSym("n"), 0},
+					[]any{alSym("call"), "rt_ffi_ptr_add_raw", alSym("p"), alSym("n")},
 				},
 				[]any{
 					alSym("let*"),
@@ -9364,22 +9421,34 @@ func xaAirRtPalFfiRoutines() any {
 						alSym("while"),
 						[]any{alSym("<"), alSym("n"), alSym("lim")},
 						[]any{
-							alSym("if"),
+							alSym("let"),
+							[]any{[]any{alSym("addr"), alSym("i64"), []any{alSym("+"), alSym("p"), alSym("n")}}},
 							[]any{
-								alSym("=="),
+								alSym("if"),
 								[]any{
-									alSym("zext"),
-									alSym("i64"),
-									[]any{
-										alSym("load"),
-										alSym("i8"),
-										[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("p"), alSym("n")}},
-										0,
-									},
+									alSym("and"),
+									[]any{alSym(">"), alSym("n"), 0},
+									[]any{alSym("u<"), alSym("addr"), alSym("p")},
 								},
-								0,
+								[]any{
+									alSym("progn"),
+									[]any{alSym("call-void"), "rt_ffi_trap_msg", []any{alSym("data"), "rt_d_ffi_ptr_ovf"}},
+									[]any{alSym("ret"), []any{nil}},
+								},
 							},
-							[]any{alSym("progn"), []any{alSym("set!"), alSym("found"), 1}, []any{alSym("break")}},
+							[]any{
+								alSym("if"),
+								[]any{
+									alSym("=="),
+									[]any{
+										alSym("zext"),
+										alSym("i64"),
+										[]any{alSym("load"), alSym("i8"), []any{alSym("i64->ptr"), alSym("addr")}, 0},
+									},
+									0,
+								},
+								[]any{alSym("progn"), []any{alSym("set!"), alSym("found"), 1}, []any{alSym("break")}},
+							},
 						},
 						[]any{alSym("set!"), alSym("n"), []any{alSym("+"), alSym("n"), 1}},
 					},
@@ -10011,10 +10080,15 @@ func xaAirRtPalFfiRoutines() any {
 					alSym("if"),
 					[]any{alSym(">"), alSym("n"), 0},
 					[]any{
-						alSym("memcpy"),
-						[]any{alSym("i64->ptr"), alSym("d")},
-						[]any{alSym("i64->ptr"), alSym("s")},
-						alSym("n"),
+						alSym("progn"),
+						[]any{alSym("call"), "rt_ffi_ptr_add_raw", alSym("d"), alSym("n")},
+						[]any{alSym("call"), "rt_ffi_ptr_add_raw", alSym("s"), alSym("n")},
+						[]any{
+							alSym("memcpy"),
+							[]any{alSym("i64->ptr"), alSym("d")},
+							[]any{alSym("i64->ptr"), alSym("s")},
+							alSym("n"),
+						},
 					},
 				},
 				[]any{alSym("tailcall"), "rt_ffi_i64_to_val", alSym("n")},
@@ -10069,17 +10143,21 @@ func xaAirRtPalFfiRoutines() any {
 					alSym("if"),
 					[]any{alSym(">"), alSym("n"), 0},
 					[]any{
-						alSym("let"),
+						alSym("progn"),
+						[]any{alSym("call"), "rt_ffi_ptr_add_raw", alSym("d"), alSym("n")},
 						[]any{
-							[]any{alSym("i"), alSym("i64"), 0},
-							[]any{alSym("dp"), alSym("ptr"), []any{alSym("i64->ptr"), alSym("d")}},
-							[]any{alSym("bb"), alSym("i8"), []any{alSym("trunc"), alSym("i8"), alSym("bi")}},
-						},
-						[]any{
-							alSym("while"),
-							[]any{alSym("<"), alSym("i"), alSym("n")},
-							[]any{alSym("store"), alSym("i8"), alSym("dp"), alSym("i"), alSym("bb")},
-							[]any{alSym("set!"), alSym("i"), []any{alSym("+"), alSym("i"), 1}},
+							alSym("let"),
+							[]any{
+								[]any{alSym("i"), alSym("i64"), 0},
+								[]any{alSym("dp"), alSym("ptr"), []any{alSym("i64->ptr"), alSym("d")}},
+								[]any{alSym("bb"), alSym("i8"), []any{alSym("trunc"), alSym("i8"), alSym("bi")}},
+							},
+							[]any{
+								alSym("while"),
+								[]any{alSym("<"), alSym("i"), alSym("n")},
+								[]any{alSym("store"), alSym("i8"), alSym("dp"), alSym("i"), alSym("bb")},
+								[]any{alSym("set!"), alSym("i"), []any{alSym("+"), alSym("i"), 1}},
+							},
 						},
 					},
 				},
@@ -10117,6 +10195,11 @@ func xaAirRtPalFfiRoutines() any {
 						[]any{alSym("call-void"), "rt_ffi_trap_msg", []any{alSym("data"), "rt_d_ffi_oob"}},
 						[]any{alSym("ret"), []any{nil}},
 					},
+				},
+				[]any{
+					alSym("if"),
+					[]any{alSym(">"), alSym("n"), 0},
+					[]any{alSym("call"), "rt_ffi_ptr_add_raw", alSym("p"), []any{alSym("shl"), alSym("n"), 3}},
 				},
 				[]any{
 					alSym("let*"),
@@ -10348,10 +10431,14 @@ func xaAirRtPalFfiRoutines() any {
 							alSym("if"),
 							[]any{alSym(">"), alSym("n"), 0},
 							[]any{
-								alSym("memcpy"),
-								[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("ov"), 16}},
-								[]any{alSym("i64->ptr"), alSym("p")},
-								[]any{alSym("shl"), alSym("n"), 3},
+								alSym("progn"),
+								[]any{alSym("call"), "rt_ffi_ptr_add_raw", alSym("p"), []any{alSym("shl"), alSym("n"), 3}},
+								[]any{
+									alSym("memcpy"),
+									[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("ov"), 16}},
+									[]any{alSym("i64->ptr"), alSym("p")},
+									[]any{alSym("shl"), alSym("n"), 3},
+								},
 							},
 						},
 						[]any{alSym("ret"), alSym("dstv")},
@@ -10434,10 +10521,14 @@ func xaAirRtPalFfiRoutines() any {
 								alSym("if"),
 								[]any{alSym(">"), alSym("n"), 0},
 								[]any{
-									alSym("memcpy"),
-									[]any{alSym("i64->ptr"), alSym("p")},
-									[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("ov"), 16}},
-									[]any{alSym("shl"), alSym("n"), 3},
+									alSym("progn"),
+									[]any{alSym("call"), "rt_ffi_ptr_add_raw", alSym("p"), []any{alSym("shl"), alSym("n"), 3}},
+									[]any{
+										alSym("memcpy"),
+										[]any{alSym("i64->ptr"), alSym("p")},
+										[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("ov"), 16}},
+										[]any{alSym("shl"), alSym("n"), 3},
+									},
 								},
 							},
 							[]any{alSym("tailcall"), "rt_ffi_i64_to_val", alSym("n")},
@@ -10476,6 +10567,11 @@ func xaAirRtPalFfiRoutines() any {
 						[]any{alSym("call-void"), "rt_ffi_trap_msg", []any{alSym("data"), "rt_d_ffi_oob"}},
 						[]any{alSym("ret"), []any{nil}},
 					},
+				},
+				[]any{
+					alSym("if"),
+					[]any{alSym(">"), alSym("n"), 0},
+					[]any{alSym("call"), "rt_ffi_ptr_add_raw", alSym("p"), []any{alSym("shl"), alSym("n"), 3}},
 				},
 				[]any{
 					alSym("if"),
@@ -10590,10 +10686,14 @@ func xaAirRtPalFfiRoutines() any {
 								alSym("if"),
 								[]any{alSym(">"), alSym("n"), 0},
 								[]any{
-									alSym("memcpy"),
-									[]any{alSym("i64->ptr"), alSym("p")},
-									[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("ov"), 16}},
-									[]any{alSym("shl"), alSym("n"), 3},
+									alSym("progn"),
+									[]any{alSym("call"), "rt_ffi_ptr_add_raw", alSym("p"), []any{alSym("shl"), alSym("n"), 3}},
+									[]any{
+										alSym("memcpy"),
+										[]any{alSym("i64->ptr"), alSym("p")},
+										[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("ov"), 16}},
+										[]any{alSym("shl"), alSym("n"), 3},
+									},
 								},
 							},
 							[]any{alSym("tailcall"), "rt_ffi_i64_to_val", alSym("n")},
@@ -10680,6 +10780,7 @@ func xaAirRtPalFfiRoutines() any {
 							[]any{alSym("and"), []any{alSym("+"), alSym("n"), 4095}, -4096},
 						},
 					},
+					[]any{alSym("call"), "rt_ffi_ptr_add_raw", alSym("p"), alSym("sz")},
 					[]any{alSym("call"), "rt_pal_munmap", alSym("p"), alSym("sz")},
 					[]any{alSym("ret"), []any{nil}},
 				},
@@ -10724,7 +10825,11 @@ func xaAirRtPalFfiRoutines() any {
 				},
 				[]any{
 					alSym("if"),
-					[]any{alSym("<"), alSym("fd"), 0},
+					[]any{
+						alSym("or"),
+						[]any{alSym("<"), alSym("fd"), 0},
+						[]any{alSym(">"), alSym("fd"), 2147483647},
+					},
 					[]any{alSym("tailcall"), "rt_ffi_i64_to_val", -9},
 				},
 				[]any{
@@ -10788,7 +10893,11 @@ func xaAirRtPalFfiRoutines() any {
 				},
 				[]any{
 					alSym("if"),
-					[]any{alSym("<"), alSym("fd"), 0},
+					[]any{
+						alSym("or"),
+						[]any{alSym("<"), alSym("fd"), 0},
+						[]any{alSym(">"), alSym("fd"), 2147483647},
+					},
 					[]any{alSym("tailcall"), "rt_ffi_i64_to_val", -9},
 				},
 				[]any{
@@ -10880,7 +10989,11 @@ func xaAirRtPalFfiRoutines() any {
 				},
 				[]any{
 					alSym("if"),
-					[]any{alSym("<"), alSym("fd"), 0},
+					[]any{
+						alSym("or"),
+						[]any{alSym("<"), alSym("fd"), 0},
+						[]any{alSym(">"), alSym("fd"), 2147483647},
+					},
 					[]any{alSym("tailcall"), "rt_ffi_i64_to_val", -9},
 				},
 				[]any{

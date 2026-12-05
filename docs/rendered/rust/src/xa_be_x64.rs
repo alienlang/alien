@@ -1032,7 +1032,9 @@ pub fn xa_be_x64_rt_fixed_arity_2(rt_name: Val) -> Val {
                 1
             } else if (rt_name == "rt_ffi_free_buf") {
                 2
-            } else if ((rt_name == "rt_fbip_vec_set") || (rt_name == "rt_fbip_map_put")) {
+            } else if ((rt_name == "rt_fbip_vec_set") ||
+                (rt_name == "rt_fbip_map_put") ||
+                (rt_name == "rt_fbip_ffi_read_f64_vec_into")) {
                 3
             } else {
                 -1
@@ -4168,6 +4170,7 @@ pub fn xa_be_x64_emit_stack_guard(frame_bytes: Val, st: Val) -> Val {
 
 /// Emit the function entry label(s), gs:[504] stack overflow guard (unless noguard), the sandbox frame-size cap and
 /// fuel tick (sandbox JIT units), counted/uncounted/frameless frame setup, callee-root saves, and optional profiler hook.
+/// A counted frame whose GC slot count the GC walkers could not scan fails the compile (`xa-frame-slots-check`).
 pub fn xa_be_x64_emit_prologue_opts(fn_lbl: Val, aliases: Val, noguard_p: Val, fr: Val, st: Val) -> Val {
     let counted_p = xa_be_x64_fr_counted_p(fr);
     let frameless_p = xa_be_x64_fr_frameless_p(fr);
@@ -4182,6 +4185,7 @@ pub fn xa_be_x64_emit_prologue_opts(fn_lbl: Val, aliases: Val, noguard_p: Val, f
     } else {
         true
     };
+    let _gc_fchk = (if al_truthy(counted_p) { xa_frame_slots_check(n_tot) } else { 0 });
     let st0 = xa_be_x64_emit_entry_aliases(aliases, xa_be_x64_emit(vec![0, fn_lbl], st));
     let st1a = if al_truthy(noguard_p) {
         st0
@@ -26370,7 +26374,8 @@ pub fn xa_be_x64_compile_jit(forms: Val, symalist: Val, jitvbase: Val) -> Val {
 /// Hardened sandbox front end (AST shape/cost budget, purity, no defmacro, no std redefinition, static caps) that
 /// compiles untrusted forms into a fuel-ticked x86-64 AIR W^X JIT package. Macros expand once, under the node
 /// budget, and the scan takes that output as is: a second expansion would rerun trait Pass A over its own
-/// `__xat_` helpers and reject them.
+/// `__xat_` helpers and reject them. The defmacro expander's scratch unit compiles only the functions its walker and
+/// user macros reach (`xa-umac-scratch-shake`).
 // !caps: !io
 pub fn xa_be_x64_compile_jit_sandbox(forms0: Val, symalist: Val, jitvbase: Val, caps: Val) -> Val {
     let forms = xa_norm_vec_lits(forms0);
@@ -26389,7 +26394,8 @@ pub fn xa_be_x64_compile_jit_sandbox(forms0: Val, symalist: Val, jitvbase: Val, 
     let expanded = xa_expand_macros_lim(mforms, (if al_truthy(mscratch) { 0 } else { 20000 }));
     let _dchk2 = (if al_truthy(mscratch) { true } else { xa_sbx_check_depth(expanded) });
     let _nstd = xa_sb_check_no_std_redef(expanded);
-    let pforms = xa_append_fast(xa_prep_std_forms(expanded), expanded);
+    let stdforms = xa_prep_std_forms(expanded);
+    let pforms = xa_append_fast(stdforms, expanded);
     let cspec = xa_sandbox_caps_spec(caps);
     let cf = xa_cflags_with_tc(
         vec![None, cspec, true],
@@ -26400,7 +26406,11 @@ pub fn xa_be_x64_compile_jit_sandbox(forms0: Val, symalist: Val, jitvbase: Val, 
     let mod0 = xa_be_x64_cmod_set_pure_o2(mod0a, vec![None, None, None, cf]);
     let mod1 = xa_rstl_lower_cmod(xa_scan_top_loop_pre(pforms, mod0));
     let mod1u = xa_check_unique_mod(xa_check_fn_caps_mod(xa_check_jit_export_uniq(mod1), true));
-    let mod1s = xa_shake_mod(mod1u, None);
+    let mod1s = if al_truthy(mscratch) {
+        xa_umac_scratch_shake(mod1u, expanded, stdforms)
+    } else {
+        xa_shake_mod(mod1u, None)
+    };
     let mod1c = xa_check_caps_mod(xa_check_fn_caps_mod(mod1s, true));
     let mod1f = xa_infer_fixparams(mod1c);
     let mod1ty = xa_infer_types_mod(mod1f);
@@ -32067,6 +32077,8 @@ pub fn xa_be_x64_emit_export_c_tramp_win64(c_sym: Val, alien_fn: Val, params: Va
     let tc_offs = vec![208, 63392, 320, 504, 344, 352, 360, 376, 384, 392, 65496, 200, 216, 224, 70064];
     let l_fail = concat(".Ltramp_fail_", c_sym);
     let l_catch = concat(".Ltramp_catch_", c_sym);
+    let l_clr_in = concat(".Ltramp_clrin_", c_sym);
+    let l_clr_ex = concat(".Ltramp_clrex_", c_sym);
     let a0 = xa_be_x64_win64_save_xmms(6, vec![
         vec![12, 4, 264],
         vec![18, 15],
@@ -32120,12 +32132,16 @@ pub fn xa_be_x64_emit_export_c_tramp_win64(c_sym: Val, alien_fn: Val, params: Va
         let __th_3 = cons(vec![150, 320, 3], __th_2);
         let __th_4 = cons(vec![150, 200, 0], __th_3);
         let __th_5 = cons(vec![150, 224, 0], __th_4);
-        let __th_6 = cons(vec![150, 70048, 0], __th_5);
-        let __th_7 = cons(vec![71, 344, 5], __th_6);
-        let __th_8 = cons(vec![71, 352, 4], __th_7);
-        let __th_9 = cons(vec![15, 11, l_catch], __th_8);
-        let __th_10 = cons(vec![71, 360, 11], __th_9);
-        xa_be_x64_tramp_catch_barrier_onto(c_sym, __th_10)
+        let __th_6 = cons(vec![70, 11, 70048], __th_5);
+        let __th_7 = cons(vec![28, 11, 11], __th_6);
+        let __th_8 = cons(vec![5, "e", l_clr_in], __th_7);
+        let __th_9 = cons(vec![9, "rt_ffi_clear_last_err"], __th_8);
+        let __th_10 = cons(vec![0, l_clr_in], __th_9);
+        let __th_11 = cons(vec![71, 344, 5], __th_10);
+        let __th_12 = cons(vec![71, 352, 4], __th_11);
+        let __th_13 = cons(vec![15, 11, l_catch], __th_12);
+        let __th_14 = cons(vec![71, 360, 11], __th_13);
+        xa_be_x64_tramp_catch_barrier_onto(c_sym, __th_14)
     };
     let a5 = xa_be_x64_tramp_marshal_args_win64(params, 0, outer_off, a4);
     let a6 = xa_be_x64_tramp_load_alien_args(0, nparams, a5);
@@ -32143,13 +32159,17 @@ pub fn xa_be_x64_emit_export_c_tramp_win64(c_sym: Val, alien_fn: Val, params: Va
     let a10 = xa_be_x64_tramp_restore_tc(tc_offs, 0, base_off, a9);
     let a11 = {
         let __th_1 = a10;
-        let __th_2 = cons(vec![150, 70048, 0], __th_1);
-        let __th_3 = cons(vec![71, 70016, 12], __th_2);
-        let __th_4 = cons(vec![71, 70024, 13], __th_3);
-        let __th_5 = cons(vec![70, 11, 70040], __th_4);
-        let __th_6 = cons(vec![12, 11, 1], __th_5);
-        let __th_7 = cons(vec![71, 70040, 11], __th_6);
-        cons(vec![2, 10, 5, outer_off], __th_7)
+        let __th_2 = cons(vec![70, 11, 70048], __th_1);
+        let __th_3 = cons(vec![28, 11, 11], __th_2);
+        let __th_4 = cons(vec![5, "e", l_clr_ex], __th_3);
+        let __th_5 = cons(vec![9, "rt_ffi_clear_last_err"], __th_4);
+        let __th_6 = cons(vec![0, l_clr_ex], __th_5);
+        let __th_7 = cons(vec![71, 70016, 12], __th_6);
+        let __th_8 = cons(vec![71, 70024, 13], __th_7);
+        let __th_9 = cons(vec![70, 11, 70040], __th_8);
+        let __th_10 = cons(vec![12, 11, 1], __th_9);
+        let __th_11 = cons(vec![71, 70040, 11], __th_10);
+        cons(vec![2, 10, 5, outer_off], __th_11)
     };
     let a12 = (if (ret_ty == "void") { a11 } else { (if (ret_ty == "f64") { cons(vec![95, 0, 10, 192], a11) } else { (if (ret_ty == "f32") { cons(vec![114, 0, 10, 192], a11) } else { cons(vec![2, 0, 10, 192], a11) }) }) });
     let a13 = xa_be_x64_win64_restore_xmms(6, cons(vec![1, 4, 10], a12));
