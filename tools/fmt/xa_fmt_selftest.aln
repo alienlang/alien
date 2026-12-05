@@ -764,14 +764,12 @@
          (parts (build build defs "" "")))
     `(xaf-st-case-with-prefix ,name (cat ,prelude ,steps) ,(car parts) ,(cadr parts) ,flags)))
 
-;; Self-test suite covering Wave-T9A typing features: closed unions `(or ...)`, typed actors `(pid M)`,
-;; and typed `&rest` parameters across idempotent formatting, folding, discovery, and Tier-2 safety.
-(def xaf-run-wave-t9a-self-tests () (!io !fs !exec)
+;; Wave-T9A part 1: unions, typed pids and typed `&rest` stay idempotent, value `or` still flattens,
+;; and repeated type syntax is never folded into a user or discovered macro.
+(def- xaf-st-t9a-format-fold () (!io !fs !exec)
   (let ((all (vec t t t t nil nil))
         (all-fold (vec t t t t t nil))
-        (fold-disc (vec nil nil nil nil t t))
-        (dcfg-low (vec t "auto-mac-" 1 15 nil))
-        (dcfg-ho (vec t "auto-mac-" 1 15 t)))
+        (fold-disc (vec nil nil nil nil t t)))
     (xaf-all-pass
       (xaf-st-cmt-ok "t9a-idempotent-unions-pids-rest"
         (cat
@@ -862,7 +860,16 @@
           "        (lambda ((k (or i64 (or str bool))) &rest (rs (list (or i64 str)))) -> (pid (or i64 str))\n"
           "          q)\n"
           "        z))))\n")
-        fold-disc)
+        fold-disc))))
+
+;; Wave-T9A part 2: discovery skips type syntax, Tier-2 rejects unquoted or module-local types and bad
+;; `&rest` positions, valid static types still fold, and typed params never thread unsafely.
+(def- xaf-st-t9a-discover-t2 () (!io !fs !exec)
+  (let ((all (vec t t t t nil nil))
+        (all-fold (vec t t t t t nil))
+        (dcfg-low (vec t "auto-mac-" 1 15 nil))
+        (dcfg-ho (vec t "auto-mac-" 1 15 t)))
+    (xaf-all-pass
       (let ((s-disc
               (cat
                 "(type U1 (or i64 (or str (pid (or bool i64)))))\n"
@@ -964,15 +971,19 @@
           "    (if a 1 (if b 2 (len t)))))\n")
         all))))
 
-;; Self-test suite covering Wave-T9B typing features: effect-parameterized `struct`/`data`/`type`
-;; headers and their `!io` applications, plus length-indexed vectors `(vec T N)` and
-;; `(f64-vec N)`..`(u8-vec N)`, across idempotent formatting, folding, discovery, and Tier-2 safety.
-(def xaf-run-wave-t9b-self-tests () (!io !fs !exec)
+;; Self-test suite covering Wave-T9A typing features: closed unions `(or ...)`, typed actors `(pid M)`,
+;; and typed `&rest` parameters across idempotent formatting, folding, discovery, and Tier-2 safety.
+(def xaf-run-wave-t9a-self-tests () (!io !fs !exec)
+  (xaf-all-pass
+    (xaf-st-t9a-format-fold)
+    (xaf-st-t9a-discover-t2)))
+
+;; Wave-T9B part 1: effect-parameterized headers and sized vectors stay idempotent, value forms
+;; still flatten, and sized vector types are never folded into user or discovered macros.
+(def- xaf-st-t9b-format-fold () (!io !fs !exec)
   (let ((all (vec t t t t nil nil))
         (all-fold (vec t t t t t nil))
-        (fold-disc (vec nil nil nil nil t t))
-        (dcfg-low (vec t "auto-mac-" 1 15 nil))
-        (dcfg-ho (vec t "auto-mac-" 1 15 t)))
+        (fold-disc (vec nil nil nil nil t t)))
     (xaf-all-pass
       (xaf-st-cmt-ok "t9b-idempotent-effect-params-sized-vecs"
         (cat
@@ -1056,7 +1067,16 @@
           "(def f ((cs (f64-vec 4)) (ts (vec str 3)) (r (Router !io))) -> i64\n"
           "  (let (((a (f64-vec 4)) cs))\n"
           "    (+ (len a) (len ts))))\n")
-        fold-disc)
+        fold-disc))))
+
+;; Wave-T9B part 2: discovery skips sized and effect types, Tier-2 folds valid static forms but rejects
+;; unquoted lengths and module-local types, and effect-variable params never count as unique.
+(def- xaf-st-t9b-discover-t2 () (!io !fs !exec)
+  (let ((all (vec t t t t nil nil))
+        (all-fold (vec t t t t t nil))
+        (dcfg-low (vec t "auto-mac-" 1 15 nil))
+        (dcfg-ho (vec t "auto-mac-" 1 15 t)))
+    (xaf-all-pass
       (let ((s-disc
               (cat
                 "(struct (Router !e) (id i64))\n"
@@ -1131,14 +1151,20 @@
         ("(def f-alias ((r (RouteOf str !io))) -> (RouteOf str !io)" "r" "a" "b" nil)
         ("(def f-uniq ((v (!vec i64))) -> (!vec i64)" "v" "a" "b" t)))))
 
-;; Wave T9C self-tests: `trait`/`impl` declarations and constrained generic headers stay byte-exact,
-;; lay out one member per line when rebuilt, and are never folded or discovered as macro call sites.
-(def xaf-run-wave-t9c-self-tests () (!io !fs !exec)
+
+;; Self-test suite covering Wave-T9B typing features: effect-parameterized `struct`/`data`/`type`
+;; headers and their `!io` applications, plus length-indexed vectors `(vec T N)` and
+;; `(f64-vec N)`..`(u8-vec N)`, across idempotent formatting, folding, discovery, and Tier-2 safety.
+(def xaf-run-wave-t9b-self-tests () (!io !fs !exec)
+  (xaf-all-pass
+    (xaf-st-t9b-format-fold)
+    (xaf-st-t9b-discover-t2)))
+
+;; Wave-T9C part 1: canonical trait/impl and constrained headers stay byte-exact, rebuilt members
+;; lay out one per line, long headers stay on the head line, and formatting twice equals once.
+(def- xaf-st-t9c-layout () (!io !fs !exec)
   (let ((all (vec t t t t nil nil))
         (all-fold (vec t t t t t nil))
-        (fold-disc (vec nil nil nil nil t t))
-        (dcfg-low (vec t "auto-mac-" 1 15 nil))
-        (dcfg-ho (vec t "auto-mac-" 1 15 t))
         (s-canon
           (cat
             ";; Total ordering over one type.\n"
@@ -1183,48 +1209,7 @@
             "      ((fx< x y) -1)\n"
             "      ((fx> x y) 1)\n"
             "      (t 0)))\n"
-            "  (def eqv ((x i64) (y i64)) -> bool (fx= x y)))\n"))
-        (s-trait-impl-macros
-          (cat
-            "(defmacro cmp-sig (r)\n"
-            "  `(cmp ((x a) (y a)) -> ,r))\n"
-            "(defmacro ord-of (k)\n"
-            "  `(Ord (map ,k i64)))\n"
-            "(trait (Ord a)\n"
-            "  (cmp ((x a) (y a)) -> i64)\n"
-            "  (eqv ((x a) (y a)) -> bool))\n"
-            "(impl (Ord (map str i64))\n"
-            "  (def cmp ((x i64) (y i64)) -> i64 (fx- x y)))\n"
-            "(def mirror (f)\n"
-            "  (list (f (cmp ((x a) (y a)) -> i64)) (f (Ord (map str i64)))))\n"))
-        (s-trait-impl-macros-out
-          (cat
-            "(defmacro cmp-sig (r)\n"
-            "  `(cmp ((x a) (y a)) -> ,r))\n"
-            "(defmacro ord-of (k)\n"
-            "  `(Ord (map ,k i64)))\n"
-            "(trait (Ord a)\n"
-            "  (cmp ((x a) (y a)) -> i64)\n"
-            "  (eqv ((x a) (y a)) -> bool))\n"
-            "(impl (Ord (map str i64))\n"
-            "  (def cmp ((x i64) (y i64)) -> i64 (fx- x y)))\n"
-            "(def mirror (f)\n"
-            "  (list (f (cmp-sig i64)) (f (ord-of str))))\n"))
-        (s-disc-trait
-          (cat
-            "(trait (Ord a)\n"
-            "  (cmp ((x a) (y a)) -> i64)\n"
-            "  (eqv ((x a) (y a)) -> bool))\n"
-            "(trait (Eq a)\n"
-            "  (cmp ((x a) (y a)) -> i64)\n"
-            "  (eqv ((x a) (y a)) -> bool))\n"
-            "(impl (Ord i64)\n"
-            "  (def c1 ((x i64) (y i64)) -> i64 (list (+ (* x 7) 3) (+ (* y 7) 3) (+ (* x 7) 3)))\n"
-            "  (def c2 ((x i64) (y i64)) -> i64 (list (+ (* x 7) 3) (+ (* y 7) 3) (+ (* x 7) 3))))\n"))
-        (s-disc-def
-          (cat
-            "(def c1 ((x i64) (y i64)) -> i64 (list (+ (* x 7) 3) (+ (* y 7) 3) (+ (* x 7) 3)))\n"
-            "(def c2 ((x i64) (y i64)) -> i64 (list (+ (* x 7) 3) (+ (* y 7) 3) (+ (* x 7) 3)))\n")))
+            "  (def eqv ((x i64) (y i64)) -> bool (fx= x y)))\n")))
     (xaf-all-pass
       (xaf-st-unchanged "t9c-trait-impl-constrained-headers-stable" s-canon all)
       (xaf-st-unchanged "t9c-trait-impl-constrained-headers-stable-fold" s-canon all-fold)
@@ -1288,7 +1273,58 @@
                      (equal outf2 outf1)
                      (equal outf3 outf1))
               (progn (print "  [PASS] t9c-format-twice-equals-once") t)
-              (progn (print (cat "[FAIL] t9c-format-twice-equals-once:\n" outf1 "\n--\n" outf2)) nil)))))
+              (progn (print (cat "[FAIL] t9c-format-twice-equals-once:\n" outf1 "\n--\n" outf2)) nil))))))))
+
+;; Wave-T9C part 2: trait/impl syntax is never folded or discovered as a macro call site, while impl
+;; member bodies still fold and constrained type params never count as unique.
+(def- xaf-st-t9c-fold-discover () (!io !fs !exec)
+  (let ((all (vec t t t t nil nil))
+        (all-fold (vec t t t t t nil))
+        (fold-disc (vec nil nil nil nil t t))
+        (dcfg-low (vec t "auto-mac-" 1 15 nil))
+        (dcfg-ho (vec t "auto-mac-" 1 15 t))
+        (s-trait-impl-macros
+          (cat
+            "(defmacro cmp-sig (r)\n"
+            "  `(cmp ((x a) (y a)) -> ,r))\n"
+            "(defmacro ord-of (k)\n"
+            "  `(Ord (map ,k i64)))\n"
+            "(trait (Ord a)\n"
+            "  (cmp ((x a) (y a)) -> i64)\n"
+            "  (eqv ((x a) (y a)) -> bool))\n"
+            "(impl (Ord (map str i64))\n"
+            "  (def cmp ((x i64) (y i64)) -> i64 (fx- x y)))\n"
+            "(def mirror (f)\n"
+            "  (list (f (cmp ((x a) (y a)) -> i64)) (f (Ord (map str i64)))))\n"))
+        (s-trait-impl-macros-out
+          (cat
+            "(defmacro cmp-sig (r)\n"
+            "  `(cmp ((x a) (y a)) -> ,r))\n"
+            "(defmacro ord-of (k)\n"
+            "  `(Ord (map ,k i64)))\n"
+            "(trait (Ord a)\n"
+            "  (cmp ((x a) (y a)) -> i64)\n"
+            "  (eqv ((x a) (y a)) -> bool))\n"
+            "(impl (Ord (map str i64))\n"
+            "  (def cmp ((x i64) (y i64)) -> i64 (fx- x y)))\n"
+            "(def mirror (f)\n"
+            "  (list (f (cmp-sig i64)) (f (ord-of str))))\n"))
+        (s-disc-trait
+          (cat
+            "(trait (Ord a)\n"
+            "  (cmp ((x a) (y a)) -> i64)\n"
+            "  (eqv ((x a) (y a)) -> bool))\n"
+            "(trait (Eq a)\n"
+            "  (cmp ((x a) (y a)) -> i64)\n"
+            "  (eqv ((x a) (y a)) -> bool))\n"
+            "(impl (Ord i64)\n"
+            "  (def c1 ((x i64) (y i64)) -> i64 (list (+ (* x 7) 3) (+ (* y 7) 3) (+ (* x 7) 3)))\n"
+            "  (def c2 ((x i64) (y i64)) -> i64 (list (+ (* x 7) 3) (+ (* y 7) 3) (+ (* x 7) 3))))\n"))
+        (s-disc-def
+          (cat
+            "(def c1 ((x i64) (y i64)) -> i64 (list (+ (* x 7) 3) (+ (* y 7) 3) (+ (* x 7) 3)))\n"
+            "(def c2 ((x i64) (y i64)) -> i64 (list (+ (* x 7) 3) (+ (* y 7) 3) (+ (* x 7) 3)))\n")))
+    (xaf-all-pass
       (xaf-st-case "t9c-no-false-fold-macros-trait-impl"
         s-trait-impl-macros s-trait-impl-macros-out all-fold)
       (xaf-st-case "t9c-no-false-fold-discovered-trait-impl"
@@ -1335,7 +1371,14 @@
               (progn (print (cat "[FAIL] t9c-no-false-discover-macros-and-ho:\n" outd1 "\n" outd2 "\n" outd3)) nil)))))
       (xaf-st-thread-typing "t9c-constrained-tparam-is-not-unique" all "(import other/mod)\n"
         ("(def (f-plain a) ((c a)) -> a" "c" "p" "q" nil)
-        ("(def (f-constrained (a Ord Eq) !e) ((c a)) -> a !e" "c" "p" "q" nil))
+        ("(def (f-constrained (a Ord Eq) !e) ((c a)) -> a !e" "c" "p" "q" nil)))))
+
+;; Wave-T9C part 3: trait and impl methods shadow same-named Tier-1 and Tier-2 macros, while
+;; lexically bound `trait`/`impl` names are still formatted as ordinary calls.
+(def- xaf-st-t9c-shadowing () (!io !fs !exec)
+  (let ((all (vec t t t t nil nil))
+        (all-fold (vec t t t t t nil)))
+    (xaf-all-pass
       (xaf-st-case "t9c-no-fold-t1-shadowed-by-trait-method"
         (cat
           "(import macros)\n"
@@ -1414,7 +1457,14 @@
           "               ((fx> 1 0) 4)\n"
           "               (t 5)))))\n"
           "    (impl a 2)))\n")
-        all)
+        all))))
+
+;; Wave-T9C part 4: every impl member spelling and effect-variable member formats, plus W10 regressions
+;; for nil params, synthetic dotted nodes, and stream-mode prescan parity.
+(def- xaf-st-t9c-members-w10 () (!io !fs !exec)
+  (let ((all (vec t t t t nil nil))
+        (all-fold (vec t t t t t nil)))
+    (xaf-all-pass
       (xaf-st-case "t9c-impl-member-spellings-and-rest-params"
         (cat
           "(impl (Ex i64)\n"
@@ -1495,6 +1545,15 @@
         ;; Pad above the streaming threshold with the original 60 comment lines.
         (xaf-st-repeat 60 ";; xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n" nil)
         ("(def (run-e !e) ((r (fn () i64 !e))) -> i64 !e" "r" "p" "q" nil)))))
+
+;; Wave T9C self-tests: `trait`/`impl` declarations and constrained generic headers stay byte-exact,
+;; lay out one member per line when rebuilt, and are never folded or discovered as macro call sites.
+(def xaf-run-wave-t9c-self-tests () (!io !fs !exec)
+  (xaf-all-pass
+    (xaf-st-t9c-layout)
+    (xaf-st-t9c-fold-discover)
+    (xaf-st-t9c-shadowing)
+    (xaf-st-t9c-members-w10)))
 
 ;; Wave T11 self-tests: `int`/`num` types, `:super` supertraits, default `def` trait methods,
 ;; and parameterized `impl` headers stay clean, idempotent, and free of false folding or discovery.
@@ -2055,241 +2114,261 @@
               (progn (print "  [PASS] t11-param-impl-cons-shape-classified-and-idempotent") t)
               (progn (print (cat "[FAIL] t11-param-impl-cons-shape-classified-and-idempotent:\n" out1)) nil))))))))
 
+;; Core self-test part 1: let/thread/cond/and rewrites, shadowing and quote guards, and comment
+;; preservation across every rewritten form.
+(def- xaf-st-core-rewrites () (!io !fs !exec)
+  (let ((all (vec t t t t nil nil)))
+    (xaf-all-pass
+      (xaf-st-case "nested-let-to-letstar"
+        "(def f (x)\n  (let ((a (+ x 1)))\n    (let ((b (* a 2)))\n      (+ a b))))\n"
+        "(def f (x)\n  (let* ((a (+ x 1))\n         (b (* a 2)))\n    (+ a b)))\n"
+        all)
+      (xaf-st-case "buf-chain-to-thread"
+        "(def emit (acc)\n  (let ((buf (xa-op1 \"label\" \"L1\" acc)))\n    (let ((buf (xa-op2 \"and-ri\" 1 31 buf)))\n      (xa-rt-epi-onto buf))))\n"
+        "(def emit (acc)\n  (->> acc\n    (xa-op1 \"label\" \"L1\")\n    (xa-op2 \"and-ri\" 1 31)\n    xa-rt-epi-onto))\n"
+        all)
+      (xaf-st-case "linear-renamed-chain-to-thread"
+        "(def emit2 (mod)\n  (let ((m1 (xa-cmod-emit (list 1 11 0) mod)))\n    (let ((m2 (xa-cmod-emit (list 2 10 4 0) m1)))\n      (xa-cmod-emit (list 3 4 0 2) m2))))\n"
+        "(def emit2 (mod)\n  (->> mod\n    (xa-cmod-emit (list 1 11 0))\n    (xa-cmod-emit (list 2 10 4 0))\n    (xa-cmod-emit (list 3 4 0 2))))\n"
+        all)
+      (xaf-st-case "preserve-comments-in-thread"
+        "(def emitc (acc)\n  ;; start\n  (let ((buf (xa-op1 \"label\" \"L1\" acc)))\n    ;; middle\n    (let ((buf (xa-op2 \"and-ri\" 1 31 buf)))\n      ;; end\n      (xa-op1 \"jmp\" \"done\" buf))))\n"
+        "(def emitc (acc)\n  ;; start\n  (->> acc\n    (xa-op1 \"label\" \"L1\")\n    ;; middle\n    (xa-op2 \"and-ri\" 1 31)\n    ;; end\n    (xa-op1 \"jmp\" \"done\")))\n"
+        all)
+      (xaf-st-case "elseif-to-cond"
+        "(def g (x)\n  (if (= x 1)\n    10\n    (if (= x 2)\n      20\n      30)))\n"
+        "(def g (x)\n  (cond\n    ((= x 1) 10)\n    ((= x 2) 20)\n    (t 30)))\n"
+        all)
+      (xaf-st-case "then-guard-to-and"
+        "(def h (a b)\n  (if a\n    (if b\n      42\n      nil)\n    nil))\n"
+        "(def h (a b)\n  (if (and a b)\n    42\n    nil))\n"
+        all)
+      (xaf-st-unchanged "no-corrupt-par-let-shadow"
+        "(def s (a)\n  (let ((a 1) (b a))\n    (let ((c (+ a b)))\n      c)))\n"
+        all)
+      (xaf-st-unchanged "no-cond-when-t-shadowed"
+        "(def st (t x)\n  (if (= x 1)\n    10\n    (if (= x 2)\n      20\n      t)))\n"
+        all)
+      (xaf-st-case "no-thread-when-double-use"
+        "(def dbl (acc)\n  (let ((b (f acc)))\n    (let ((b (g b b)))\n      (h b))))\n"
+        "(def dbl (acc)\n  (let* ((b (f acc))\n         (b (g b b)))\n    (h b)))\n"
+        all)
+      (xaf-st-unchanged "skip-quoted-code"
+        "(def q ()\n  '(let ((a 1)) (let ((b 2)) (if a (if b 1 2) 3))))\n"
+        all)
+      (xaf-st-case "no-peel-impure-init-order"
+        "(def ord (a)\n  (let ((b (f (err1 a) (err2 a))))\n    (let ((b (g b)))\n      (h b))))\n"
+        "(def ord (a)\n  (->> (f (err1 a) (err2 a))\n    g\n    h))\n"
+        all)
+      (xaf-st-case "nested-call-unwrap-in-thread"
+        "(def nest (acc)\n  (let ((buf (xa-rt-data-q \"a\" 0 acc)))\n    (let ((buf (xa-rt-data-q \"c\" 0 (xa-rt-data-q \"b\" 0 buf))))\n      (xa-rt-data-q \"d\" 0 buf))))\n"
+        "(def nest (acc)\n  (->> acc\n    (xa-rt-data-q \"a\" 0)\n    (xa-rt-data-q \"b\" 0)\n    (xa-rt-data-q \"c\" 0)\n    (xa-rt-data-q \"d\" 0)))\n"
+        all)
+      (xaf-st-case "flatten-nested-and-or"
+        "(def ao (a b c d)\n  (and a (and b (or c (or d nil)))))\n"
+        "(def ao (a b c d)\n  (and a b (or c d nil)))\n"
+        all)
+      (xaf-st-unchanged "no-splice-empty-and"
+        "(def ea (a)\n  (and a (and)))\n"
+        all)
+      (xaf-st-unchanged "quote-delim-after-atom"
+        "(def q2 (a)\n  (list a'(if c1 (if c2 1 2) 3)))\n"
+        all)
+      (xaf-st-cmt-ok "head-item-comment-preserved"
+        "(def ; head-cmt\n  f (x)\n  (let ((a x))\n    (let ((b a))\n      b)))\n"
+        all)
+      (xaf-st-cmt-ok "elseif-els-eol-and-trail-order"
+        "(def f (x)\n  (if (= x 1)\n    10 ; thn1\n    (if (= x 2)\n      20\n      30 ; inner-els\n      ; inner-trail\n      ) ; els-eol\n    ; outer-trail\n    ))\n"
+        all)
+      (xaf-st-cmt-ok "let-bnds-eol-and-trail-order"
+        "(def f (x)\n  (let ((a x)) ; outer-bnds-eol\n    (let ((b a)) ; inner-bnds-eol\n      (+ a b)\n      ; inner-trail\n      )\n    ; outer-trail\n    ))\n"
+        all)
+      (xaf-st-cmt-ok "thread-bnds-eol-and-trail-preserved"
+        "(def f (acc)\n  (let ((buf (g1 acc))) ; b1-eol\n    (let ((buf (g2 buf))) ; b2-eol\n      (g3 buf)\n      ; t-inner\n      )\n    ; t-outer\n    ))\n"
+        all)
+      (xaf-st-cmt-ok "if-and-andor-comments-preserved"
+        "(def f (a b c)\n  (list\n    (if a ; tst1-eol\n      (if b ; tst2-eol\n        42\n        nil)\n      nil)\n    (and a (and ; spliced-hd\n      b c ; inner-trail\n      ) ; outer-trail\n      )))\n"
+        all)
+      (xaf-all-pass
+        (xaf-st-cmt-ok "nested-quote-comment" "(def nq ()\n  ' ; q1\n  'a)\n" all)
+        (xaf-st-parse-err "reject-dotted-vec" "(def dv () #(1 . 2))\n" all))
+      (xaf-st-cmt-ok "cond-test-leading-comment"
+        "(def f (x)\n  (if\n    ;; tst-lead\n    (= x 1)\n    10\n    (if (= x 2) 20 30)))\n"
+        all)
+      (xaf-st-unchanged "skip-const-vec-literal"
+        "(def main ()\n  #((let ((a 1)) (let ((b 2)) (+ a b))) (if a 1 (if b 2 3))))\n"
+        all))))
+
+;; Core self-test part 2: contracts, unique-ownership peeling, binder and macro shadowing, and
+;; bar-quoted symbols that must survive rewriting verbatim.
+(def- xaf-st-core-scoping () (!io !fs !exec)
+  (let ((all (vec t t t t nil nil)))
+    (xaf-all-pass
+      (xaf-st-case "preserve-contracts-no-cond"
+        "(def f ((x int)) -> int\n  (ensures (if (> x 0) (> result 0) (if (< x 0) (< result 0) (= result 0))))\n  (let ((a x))\n    (let ((b a))\n      b)))\n"
+        "(def f ((x int)) -> int\n  (ensures (if (> x 0) (> result 0) (if (< x 0) (< result 0) (= result 0))))\n  (let* ((a x)\n         (b a))\n    b))\n"
+        all)
+      (xaf-st-case "no-peel-unique-producer"
+        "(def- consume ((v !vec)) -> !vec v)\n(def main ()\n  (let* ((a (consume (vec 1 2 3)))\n         (b (g a)))\n    (h b)))\n"
+        "(def- consume ((v !vec)) -> !vec v)\n(def main ()\n  (->> (consume (vec 1 2 3))\n    g\n    h))\n"
+        all)
+      (xaf-st-case "no-peel-unique-param"
+        "(def- consume ((v !vec)) -> !vec v)\n(def use-v ((v !vec))\n  (let* ((a (consume v))\n         (b (g a)))\n    (h b)))\n"
+        "(def- consume ((v !vec)) -> !vec v)\n(def use-v ((v !vec))\n  (->> (consume v)\n    g\n    h))\n"
+        all)
+      (xaf-st-case "no-thread-when-shadowed"
+        "(def f ((->> i64) (x i64)) -> i64\n  (let ((a (+ x 1)))\n    (let ((b (* a 2)))\n      (- b 3))))\n(def g (x)\n  (let* ((->> 1)\n         (a (g1 x))\n         (b (g2 a)))\n    (g3 b)))\n"
+        "(def f ((->> i64) (x i64)) -> i64\n  (let* ((a (+ x 1))\n         (b (* a 2)))\n    (- b 3)))\n(def g (x)\n  (let* ((->> 1)\n         (a (g1 x))\n         (b (g2 a)))\n    (g3 b)))\n"
+        all)
+      (xaf-st-unchanged "no-letstar-when-shadowed"
+        "(def f (let* x)\n  (let ((a x))\n    (let ((b a))\n      (+ a b))))\n"
+        all)
+      (xaf-st-unchanged "no-cond-and-thread-in-match-shadow"
+        "(def g (x a b y)\n  (list\n    (match x\n      ((Mk cond) (if a 1 (if b 2 3))))\n    (match x\n      ((Mk and) (if a (if b 1 nil) nil)))\n    (match x\n      ((Mk ->>) (let* ((p (g1 y)) (q (g2 p))) (g3 q))))))\n"
+        all)
+      (xaf-st-case "preserve-quasiquote-unquote-splice"
+        "(def qq (x xs)\n  (let ((a x))\n    (let ((b `(1 ,a ,@xs)))\n      b)))\n"
+        "(def qq (x xs)\n  (let* ((a x)\n         (b `(1 ,a ,@xs)))\n    b))\n"
+        all)
+      (xaf-st-unchanged "preserve-defmacro-and-calls"
+        "(defmacro my-let-ok (bnds &rest body)\n  `(let ((r# ,(car bnds))) (if r# (progn ,@body) nil)))\n(def f (x)\n  (my-let-ok (x) (let ((a 1)) (let ((b 2)) (+ a b)))))\n"
+        all)
+      (xaf-st-unchanged "no-thread-user-macro-call"
+        "(defmacro mstep (x) `(+ ,x 1))\n(def f (acc)\n  (let* ((b (g1 acc))\n         (b (mstep b)))\n    (g2 b)))\n"
+        all)
+      (xaf-st-unchanged "no-thread-mod-qualified-and-aliased-macro"
+        "(module mm (export mstep) (defmacro mstep (x) `(+ ,x 1)))\n(import mm :as a)\n(def f (acc)\n  (let* ((b (g1 acc))\n         (b (mm/mstep b)))\n    (g2 b)))\n(def g (acc)\n  (let* ((b (g1 acc))\n         (b (a/mstep b)))\n    (g2 b)))\n"
+        all)
+      (xaf-st-unchanged "no-thread-external-import-call"
+        "(import extmod)\n(def f (acc)\n  (let* ((b (g1 acc))\n         (b (extmod/mstep b)))\n    (g2 b)))\n"
+        all)
+      (xaf-st-case "mod-private-macro-does-not-leak"
+        "(module mm (defmacro step (x) `(+ ,x 1)))\n(def step (x) (+ x 1))\n(def f (acc)\n  (let* ((b (g1 acc))\n         (b (step b)))\n    (g2 b)))\n"
+        "(module mm (defmacro step (x) `(+ ,x 1)))\n(def step (x) (+ x 1))\n(def f (acc)\n  (->> acc\n    g1\n    step\n    g2))\n"
+        all)
+      (xaf-st-case "bar-symbols-with-delimiters-kept-verbatim"
+         "(def f (x)\n  (let ((a |x ; y|))\n    (let ((b (g |)| |\"| a)))\n      (+ a b))))\n"
+         "(def f (x)\n  (let* ((a |x ; y|)\n         (b (g |)| |\"| a)))\n    (+ a b)))\n"
+         all)
+      (xaf-st-case "bar-symbol-mentions-its-plain-name"
+         "(def f (x)\n  (let* ((a (f1 x))\n         (b (g1 |a| a)))\n    (h b)))\n"
+         "(def f (x)\n  (let* ((a (f1 x))\n         (b (g1 |a| a)))\n    (h b)))\n"
+         all)
+      (xaf-st-case "multiline-bar-symbol-never-reindented"
+         "(def f (x)\n  (let ((a |p;\n  q|))\n    (let ((b a))\n      (+ a b))))\n"
+         "(def f (x)\n  (let* ((a |p;\n  q|)\n         (b a))\n    (+ a b)))\n"
+         all)
+      (and (xaf-st-cmt-ok "comment-after-bar-with-quote"
+              "(def f (x)\n  (list |a\"b| x)) ; real\n"
+              all)
+            (let* ((s " \t\r\npre|mid ; first  \r\n|escaped\\|;inside| ; second\n\"escaped\\\";inside\nnext\" ; third\n")
+                   (ok (equal (xaf-collect-cmts-loop s 0 (len s) nil) (list "; first" "; second" "; third"))))
+              (if ok t (progn (print "[FAIL] comment scanner token boundaries") nil)))
+            (xaf-st-parse-err "reject-unterminated-bar" "(def f () |abc)\n" all)
+            (xaf-st-parse-err "reject-dotted-vec-after-bar" "(def f () #(|a| . 2))\n" all)))))
+
+;; Core self-test part 3: dotted-pair and number/bar-symbol reader parity, quasiquote capture guards,
+;; stdlib helper exports, and shebang preservation.
+(def- xaf-st-core-reader () (!io !fs !exec)
+  (let ((all (vec t t t t nil nil)))
+    (xaf-all-pass
+      (and (xaf-st-case "dot-is-ordinary-unless-penultimate-in-list"
+              "(def f () (list '(. a) '(a . b c) #(. 1) '(a . b) '|.| '.))\n"
+              "(def f () (list '(. a) '(a . b c) #(. 1) '(a . b) '|.| '.))\n"
+              all)
+            (xaf-st-cmt-ok "comment-between-dot-and-tail"
+              "(def f () '(a . ; c\n b))\n"
+              all))
+      (let ((ok (and (xaf-atom-is-num-p "1.5") (xaf-atom-is-num-p "+1.5") (xaf-atom-is-num-p "-0.0")
+                      (xaf-atom-is-num-p "1e5") (xaf-atom-is-num-p "2E-3") (xaf-atom-is-num-p "-5") (xaf-atom-is-num-p "5")
+                      (not (xaf-atom-is-num-p "+5")) (not (xaf-atom-is-num-p "1.")) (not (xaf-atom-is-num-p ".5"))
+                      (not (xaf-atom-is-num-p "1abc")) (not (xaf-atom-is-num-p "-")) (not (xaf-atom-is-num-p "1e"))
+                      (not (xaf-atom-is-num-p "1.2.3")) (not (xaf-atom-is-num-p "0x1f")) (not (xaf-atom-is-num-p "1e+")))))
+         (progn (print (cat (if ok "  [PASS] " "[FAIL] ") "number-grammar-matches-reader")) ok))
+      (let ((ok (and (equal (xaf-bar-low "|X|") "x") (equal (xaf-bar-low "|nil|") "|nil") (equal (xaf-bar-low "|T|") "t")
+                      (equal (xaf-bar-low "|12|") "|12") (equal (xaf-bar-low "||") "|") (equal (xaf-bar-low "|.|") "|.")
+                      (equal (xaf-bar-low "|\\|12|") "||12") (equal (xaf-bar-low "|\\|nil|") "||nil")
+                      (equal (xaf-bar-low "|\\|.|") "||.") (equal (xaf-bar-low "|\\||") "||")
+                      (equal (xaf-bar-low "|\"foo\"|") "|\"foo\"") (equal (xaf-bar-low "|\\|\"foo\"|") "||\"foo\"")
+                      (equal (xaf-bar-low "|\"|") "|\"")
+                      (equal (xaf-bar-low "|a\\|b|") "a|b") (equal (xaf-bar-low "|a\\nb|") "a\nb"))))
+         (progn (print (cat (if ok "  [PASS] " "[FAIL] ") "bar-symbol-keys")) ok))
+      (xaf-st-case "no-thread-kw-macro-and-compiler-macros"
+         "(def f (ctx x)\n  (let* ((mx (g1 x))\n         (nctx (xa-fnctx-upd ctx :slot 1 :maxslot mx)))\n    (cons 0 nctx)))\n(def g (obj x)\n  (let* ((v (h1 x))\n         (o2 (ext-upd obj :field v)))\n    (h2 o2)))\n"
+         "(def f (ctx x)\n  (let* ((mx (g1 x))\n         (nctx (xa-fnctx-upd ctx :slot 1 :maxslot mx)))\n    (cons 0 nctx)))\n(def g (obj x)\n  (let* ((v (h1 x))\n         (o2 (ext-upd obj :field v)))\n    (h2 o2)))\n"
+         all)
+      (and (xaf-st-case "no-capture-quasiquote-quote-unquote-let"
+              "(def f (a)\n  (let ((a 1) (b `',a))\n    (let ((c (+ a b)))\n      c)))\n"
+              "(def f (a)\n  (let ((a 1) (b `',a))\n    (let ((c (+ a b)))\n      c)))\n"
+              all)
+            (xaf-st-case "no-capture-nested-quasiquote-quote-unquote"
+              "(def f (a)\n  (let ((a 1) (b ``',,a))\n    (let ((c (+ a b)))\n      c)))\n"
+              "(def f (a)\n  (let ((a 1) (b ``',,a))\n    (let ((c (+ a b)))\n      c)))\n"
+              all)
+            (xaf-st-case "no-capture-explicit-quasiquote-quote-unquote"
+              "(def f (a)\n  (let ((a 1) (b (quasiquote (quote (unquote a)))))\n    (let ((c (+ a b)))\n      c)))\n"
+              "(def f (a)\n  (let ((a 1) (b (quasiquote (quote (unquote a)))))\n    (let ((c (+ a b)))\n      c)))\n"
+              all))
+      (and (xaf-st-case "no-thread-quasiquote-quote-unquote"
+              "(def f (x)\n  (let* ((a (g1 x))\n         (b (g2 a)))\n    (g3 `',a b)))\n"
+              "(def f (x)\n  (let* ((a (g1 x))\n         (b (g2 a)))\n    (g3 `',a b)))\n"
+              all)
+            (xaf-st-case "no-thread-nested-quasiquote-quote-unquote"
+              "(def f (x)\n  (let* ((a (g1 x))\n         (b (g2 a)))\n    (g3 ``',,a b)))\n"
+              "(def f (x)\n  (let* ((a (g1 x))\n         (b (g2 a)))\n    (g3 ``',,a b)))\n"
+              all))
+      (xaf-st-case "param-uniq-containers-no-thread"
+         "(def f ((v (!vec i64)) (m (!map str i64)) (p (pvec i64))) -> (!vec i64)\n  (let* (((u (!vec i64)) (vec-set v 0 (map-get-or m \"a\" 0)))\n         (x (pvec-get-or p 0 (vec-get-or u 0 (list-head-or nil 1)))))\n    (vec-set u 0 x)))\n"
+         "(def f ((v (!vec i64)) (m (!map str i64)) (p (pvec i64))) -> (!vec i64)\n  (let* (((u (!vec i64)) (vec-set v 0 (map-get-or m \"a\" 0)))\n         (x (pvec-get-or p 0 (vec-get-or u 0 (list-head-or nil 1)))))\n    (vec-set u 0 x)))\n"
+         all)
+      (xaf-st-case "stdlib-helpers-and-macros-exports"
+         "(import macros)\n(def f (s m)\n  (let-result ((forms (parse-lisp-result s)))\n    (let-some ((v (map-get-opt m \"k\")))\n      (cons v forms))))\n"
+         "(import macros)\n(def f (s m)\n  (let-result ((forms (parse-lisp-result s)))\n    (let-some ((v (map-get-opt m \"k\")))\n      (cons v forms))))\n"
+         all)
+      (and (xaf-st-case "preserve-shebang-line-on-rewrite"
+             "#!/usr/bin/env alien-run\n;; doc\n(def f (x)\n  (let ((a (+ x 1)))\n    (let ((b (* a 2)))\n      (+ a b))))\n"
+             "#!/usr/bin/env alien-run\n;; doc\n(def f (x)\n  (let* ((a (+ x 1))\n         (b (* a 2)))\n    (+ a b)))\n"
+             all)
+           (xaf-st-case "preserve-shebang-blank-and-weird-chars"
+             "#!/usr/bin/env -S alien-run ; \"quote |bar\n\n; real comment\n(def f (x)\n  (let ((a 1))\n    (let ((b 2))\n      (+ a b))))\n"
+             "#!/usr/bin/env -S alien-run ; \"quote |bar\n\n; real comment\n(def f (x)\n  (let* ((a 1)\n         (b 2))\n    (+ a b)))\n"
+             all)
+           (xaf-st-case "preserve-shebang-only-no-newline"
+             "#!/usr/bin/env alien-run"
+             "#!/usr/bin/env alien-run"
+             all)
+           (xaf-st-case "no-promote-leading-space-hashbang-atom"
+             " #!/bin/sh\n(def f (x)\n  (let ((a 1))\n    (let ((b 2))\n      (+ a b))))\n"
+             "|#!/bin/sh|\n(def f (x)\n  (let* ((a 1)\n         (b 2))\n    (+ a b)))\n"
+             all)
+           (xaf-st-case "no-promote-leading-nl-hashbang-atom-with-bar-bs"
+             "\n#!a|b\\c ; note\n(def f (x)\n  (let ((a 1))\n    (let ((b 2))\n      (+ a b))))\n"
+             "|#!a\\|b\\\\c| ; note\n(def f (x)\n  (let* ((a 1)\n         (b 2))\n    (+ a b)))\n"
+             all)
+           (xaf-st-parse-err "reject-shebang-after-space-with-unclosed"
+             " #!/bin/sh (\n(def f () 1)\n"
+             all)))))
+
 ;; Master `--self-test` suite exercising flattening, comment preservation, reader parity, atomic writes, folding, and discovery.
 (def xaf-run-self-test () (!io !fs !exec !try)
-  (let* ((all (vec t t t t nil nil))
-         (ok
-           (xaf-all-pass
-             (xaf-st-case "nested-let-to-letstar"
-               "(def f (x)\n  (let ((a (+ x 1)))\n    (let ((b (* a 2)))\n      (+ a b))))\n"
-               "(def f (x)\n  (let* ((a (+ x 1))\n         (b (* a 2)))\n    (+ a b)))\n"
-               all)
-             (xaf-st-case "buf-chain-to-thread"
-               "(def emit (acc)\n  (let ((buf (xa-op1 \"label\" \"L1\" acc)))\n    (let ((buf (xa-op2 \"and-ri\" 1 31 buf)))\n      (xa-rt-epi-onto buf))))\n"
-               "(def emit (acc)\n  (->> acc\n    (xa-op1 \"label\" \"L1\")\n    (xa-op2 \"and-ri\" 1 31)\n    xa-rt-epi-onto))\n"
-               all)
-             (xaf-st-case "linear-renamed-chain-to-thread"
-               "(def emit2 (mod)\n  (let ((m1 (xa-cmod-emit (list 1 11 0) mod)))\n    (let ((m2 (xa-cmod-emit (list 2 10 4 0) m1)))\n      (xa-cmod-emit (list 3 4 0 2) m2))))\n"
-               "(def emit2 (mod)\n  (->> mod\n    (xa-cmod-emit (list 1 11 0))\n    (xa-cmod-emit (list 2 10 4 0))\n    (xa-cmod-emit (list 3 4 0 2))))\n"
-               all)
-             (xaf-st-case "preserve-comments-in-thread"
-               "(def emitc (acc)\n  ;; start\n  (let ((buf (xa-op1 \"label\" \"L1\" acc)))\n    ;; middle\n    (let ((buf (xa-op2 \"and-ri\" 1 31 buf)))\n      ;; end\n      (xa-op1 \"jmp\" \"done\" buf))))\n"
-               "(def emitc (acc)\n  ;; start\n  (->> acc\n    (xa-op1 \"label\" \"L1\")\n    ;; middle\n    (xa-op2 \"and-ri\" 1 31)\n    ;; end\n    (xa-op1 \"jmp\" \"done\")))\n"
-               all)
-             (xaf-st-case "elseif-to-cond"
-               "(def g (x)\n  (if (= x 1)\n    10\n    (if (= x 2)\n      20\n      30)))\n"
-               "(def g (x)\n  (cond\n    ((= x 1) 10)\n    ((= x 2) 20)\n    (t 30)))\n"
-               all)
-             (xaf-st-case "then-guard-to-and"
-               "(def h (a b)\n  (if a\n    (if b\n      42\n      nil)\n    nil))\n"
-               "(def h (a b)\n  (if (and a b)\n    42\n    nil))\n"
-               all)
-             (xaf-st-unchanged "no-corrupt-par-let-shadow"
-               "(def s (a)\n  (let ((a 1) (b a))\n    (let ((c (+ a b)))\n      c)))\n"
-               all)
-             (xaf-st-unchanged "no-cond-when-t-shadowed"
-               "(def st (t x)\n  (if (= x 1)\n    10\n    (if (= x 2)\n      20\n      t)))\n"
-               all)
-             (xaf-st-case "no-thread-when-double-use"
-               "(def dbl (acc)\n  (let ((b (f acc)))\n    (let ((b (g b b)))\n      (h b))))\n"
-               "(def dbl (acc)\n  (let* ((b (f acc))\n         (b (g b b)))\n    (h b)))\n"
-               all)
-             (xaf-st-unchanged "skip-quoted-code"
-               "(def q ()\n  '(let ((a 1)) (let ((b 2)) (if a (if b 1 2) 3))))\n"
-               all)
-             (xaf-st-case "no-peel-impure-init-order"
-               "(def ord (a)\n  (let ((b (f (err1 a) (err2 a))))\n    (let ((b (g b)))\n      (h b))))\n"
-               "(def ord (a)\n  (->> (f (err1 a) (err2 a))\n    g\n    h))\n"
-               all)
-             (xaf-st-case "nested-call-unwrap-in-thread"
-               "(def nest (acc)\n  (let ((buf (xa-rt-data-q \"a\" 0 acc)))\n    (let ((buf (xa-rt-data-q \"c\" 0 (xa-rt-data-q \"b\" 0 buf))))\n      (xa-rt-data-q \"d\" 0 buf))))\n"
-               "(def nest (acc)\n  (->> acc\n    (xa-rt-data-q \"a\" 0)\n    (xa-rt-data-q \"b\" 0)\n    (xa-rt-data-q \"c\" 0)\n    (xa-rt-data-q \"d\" 0)))\n"
-               all)
-             (xaf-st-case "flatten-nested-and-or"
-               "(def ao (a b c d)\n  (and a (and b (or c (or d nil)))))\n"
-               "(def ao (a b c d)\n  (and a b (or c d nil)))\n"
-               all)
-             (xaf-st-unchanged "no-splice-empty-and"
-               "(def ea (a)\n  (and a (and)))\n"
-               all)
-             (xaf-st-unchanged "quote-delim-after-atom"
-               "(def q2 (a)\n  (list a'(if c1 (if c2 1 2) 3)))\n"
-               all)
-             (xaf-st-cmt-ok "head-item-comment-preserved"
-               "(def ; head-cmt\n  f (x)\n  (let ((a x))\n    (let ((b a))\n      b)))\n"
-               all)
-             (xaf-st-cmt-ok "elseif-els-eol-and-trail-order"
-               "(def f (x)\n  (if (= x 1)\n    10 ; thn1\n    (if (= x 2)\n      20\n      30 ; inner-els\n      ; inner-trail\n      ) ; els-eol\n    ; outer-trail\n    ))\n"
-               all)
-             (xaf-st-cmt-ok "let-bnds-eol-and-trail-order"
-               "(def f (x)\n  (let ((a x)) ; outer-bnds-eol\n    (let ((b a)) ; inner-bnds-eol\n      (+ a b)\n      ; inner-trail\n      )\n    ; outer-trail\n    ))\n"
-               all)
-             (xaf-st-cmt-ok "thread-bnds-eol-and-trail-preserved"
-               "(def f (acc)\n  (let ((buf (g1 acc))) ; b1-eol\n    (let ((buf (g2 buf))) ; b2-eol\n      (g3 buf)\n      ; t-inner\n      )\n    ; t-outer\n    ))\n"
-               all)
-             (xaf-st-cmt-ok "if-and-andor-comments-preserved"
-               "(def f (a b c)\n  (list\n    (if a ; tst1-eol\n      (if b ; tst2-eol\n        42\n        nil)\n      nil)\n    (and a (and ; spliced-hd\n      b c ; inner-trail\n      ) ; outer-trail\n      )))\n"
-               all)
-             (xaf-all-pass
-               (xaf-st-cmt-ok "nested-quote-comment" "(def nq ()\n  ' ; q1\n  'a)\n" all)
-               (xaf-st-parse-err "reject-dotted-vec" "(def dv () #(1 . 2))\n" all))
-             (xaf-st-cmt-ok "cond-test-leading-comment"
-               "(def f (x)\n  (if\n    ;; tst-lead\n    (= x 1)\n    10\n    (if (= x 2) 20 30)))\n"
-               all)
-             (xaf-st-unchanged "skip-const-vec-literal"
-               "(def main ()\n  #((let ((a 1)) (let ((b 2)) (+ a b))) (if a 1 (if b 2 3))))\n"
-               all)
-             (xaf-st-case "preserve-contracts-no-cond"
-               "(def f ((x int)) -> int\n  (ensures (if (> x 0) (> result 0) (if (< x 0) (< result 0) (= result 0))))\n  (let ((a x))\n    (let ((b a))\n      b)))\n"
-               "(def f ((x int)) -> int\n  (ensures (if (> x 0) (> result 0) (if (< x 0) (< result 0) (= result 0))))\n  (let* ((a x)\n         (b a))\n    b))\n"
-               all)
-             (xaf-st-case "no-peel-unique-producer"
-               "(def- consume ((v !vec)) -> !vec v)\n(def main ()\n  (let* ((a (consume (vec 1 2 3)))\n         (b (g a)))\n    (h b)))\n"
-               "(def- consume ((v !vec)) -> !vec v)\n(def main ()\n  (->> (consume (vec 1 2 3))\n    g\n    h))\n"
-               all)
-             (xaf-st-case "no-peel-unique-param"
-               "(def- consume ((v !vec)) -> !vec v)\n(def use-v ((v !vec))\n  (let* ((a (consume v))\n         (b (g a)))\n    (h b)))\n"
-               "(def- consume ((v !vec)) -> !vec v)\n(def use-v ((v !vec))\n  (->> (consume v)\n    g\n    h))\n"
-               all)
-             (xaf-st-case "no-thread-when-shadowed"
-               "(def f ((->> i64) (x i64)) -> i64\n  (let ((a (+ x 1)))\n    (let ((b (* a 2)))\n      (- b 3))))\n(def g (x)\n  (let* ((->> 1)\n         (a (g1 x))\n         (b (g2 a)))\n    (g3 b)))\n"
-               "(def f ((->> i64) (x i64)) -> i64\n  (let* ((a (+ x 1))\n         (b (* a 2)))\n    (- b 3)))\n(def g (x)\n  (let* ((->> 1)\n         (a (g1 x))\n         (b (g2 a)))\n    (g3 b)))\n"
-               all)
-             (xaf-st-unchanged "no-letstar-when-shadowed"
-               "(def f (let* x)\n  (let ((a x))\n    (let ((b a))\n      (+ a b))))\n"
-               all)
-             (xaf-st-unchanged "no-cond-and-thread-in-match-shadow"
-               "(def g (x a b y)\n  (list\n    (match x\n      ((Mk cond) (if a 1 (if b 2 3))))\n    (match x\n      ((Mk and) (if a (if b 1 nil) nil)))\n    (match x\n      ((Mk ->>) (let* ((p (g1 y)) (q (g2 p))) (g3 q))))))\n"
-               all)
-             (xaf-st-case "preserve-quasiquote-unquote-splice"
-               "(def qq (x xs)\n  (let ((a x))\n    (let ((b `(1 ,a ,@xs)))\n      b)))\n"
-               "(def qq (x xs)\n  (let* ((a x)\n         (b `(1 ,a ,@xs)))\n    b))\n"
-               all)
-             (xaf-st-unchanged "preserve-defmacro-and-calls"
-               "(defmacro my-let-ok (bnds &rest body)\n  `(let ((r# ,(car bnds))) (if r# (progn ,@body) nil)))\n(def f (x)\n  (my-let-ok (x) (let ((a 1)) (let ((b 2)) (+ a b)))))\n"
-               all)
-             (xaf-st-unchanged "no-thread-user-macro-call"
-               "(defmacro mstep (x) `(+ ,x 1))\n(def f (acc)\n  (let* ((b (g1 acc))\n         (b (mstep b)))\n    (g2 b)))\n"
-               all)
-             (xaf-st-unchanged "no-thread-mod-qualified-and-aliased-macro"
-               "(module mm (export mstep) (defmacro mstep (x) `(+ ,x 1)))\n(import mm :as a)\n(def f (acc)\n  (let* ((b (g1 acc))\n         (b (mm/mstep b)))\n    (g2 b)))\n(def g (acc)\n  (let* ((b (g1 acc))\n         (b (a/mstep b)))\n    (g2 b)))\n"
-               all)
-             (xaf-st-unchanged "no-thread-external-import-call"
-               "(import extmod)\n(def f (acc)\n  (let* ((b (g1 acc))\n         (b (extmod/mstep b)))\n    (g2 b)))\n"
-               all)
-             (xaf-st-case "mod-private-macro-does-not-leak"
-               "(module mm (defmacro step (x) `(+ ,x 1)))\n(def step (x) (+ x 1))\n(def f (acc)\n  (let* ((b (g1 acc))\n         (b (step b)))\n    (g2 b)))\n"
-               "(module mm (defmacro step (x) `(+ ,x 1)))\n(def step (x) (+ x 1))\n(def f (acc)\n  (->> acc\n    g1\n    step\n    g2))\n"
-               all)
-             (xaf-st-case "bar-symbols-with-delimiters-kept-verbatim"
-                "(def f (x)\n  (let ((a |x ; y|))\n    (let ((b (g |)| |\"| a)))\n      (+ a b))))\n"
-                "(def f (x)\n  (let* ((a |x ; y|)\n         (b (g |)| |\"| a)))\n    (+ a b)))\n"
-                all)
-             (xaf-st-case "bar-symbol-mentions-its-plain-name"
-                "(def f (x)\n  (let* ((a (f1 x))\n         (b (g1 |a| a)))\n    (h b)))\n"
-                "(def f (x)\n  (let* ((a (f1 x))\n         (b (g1 |a| a)))\n    (h b)))\n"
-                all)
-             (xaf-st-case "multiline-bar-symbol-never-reindented"
-                "(def f (x)\n  (let ((a |p;\n  q|))\n    (let ((b a))\n      (+ a b))))\n"
-                "(def f (x)\n  (let* ((a |p;\n  q|)\n         (b a))\n    (+ a b)))\n"
-                all)
-             (and (xaf-st-cmt-ok "comment-after-bar-with-quote"
-                     "(def f (x)\n  (list |a\"b| x)) ; real\n"
-                     all)
-                   (let* ((s " \t\r\npre|mid ; first  \r\n|escaped\\|;inside| ; second\n\"escaped\\\";inside\nnext\" ; third\n")
-                          (ok (equal (xaf-collect-cmts-loop s 0 (len s) nil) (list "; first" "; second" "; third"))))
-                     (if ok t (progn (print "[FAIL] comment scanner token boundaries") nil)))
-                   (xaf-st-parse-err "reject-unterminated-bar" "(def f () |abc)\n" all)
-                   (xaf-st-parse-err "reject-dotted-vec-after-bar" "(def f () #(|a| . 2))\n" all))
-             (and (xaf-st-case "dot-is-ordinary-unless-penultimate-in-list"
-                     "(def f () (list '(. a) '(a . b c) #(. 1) '(a . b) '|.| '.))\n"
-                     "(def f () (list '(. a) '(a . b c) #(. 1) '(a . b) '|.| '.))\n"
-                     all)
-                   (xaf-st-cmt-ok "comment-between-dot-and-tail"
-                     "(def f () '(a . ; c\n b))\n"
-                     all))
-             (let ((ok (and (xaf-atom-is-num-p "1.5") (xaf-atom-is-num-p "+1.5") (xaf-atom-is-num-p "-0.0")
-                             (xaf-atom-is-num-p "1e5") (xaf-atom-is-num-p "2E-3") (xaf-atom-is-num-p "-5") (xaf-atom-is-num-p "5")
-                             (not (xaf-atom-is-num-p "+5")) (not (xaf-atom-is-num-p "1.")) (not (xaf-atom-is-num-p ".5"))
-                             (not (xaf-atom-is-num-p "1abc")) (not (xaf-atom-is-num-p "-")) (not (xaf-atom-is-num-p "1e"))
-                             (not (xaf-atom-is-num-p "1.2.3")) (not (xaf-atom-is-num-p "0x1f")) (not (xaf-atom-is-num-p "1e+")))))
-                (progn (print (cat (if ok "  [PASS] " "[FAIL] ") "number-grammar-matches-reader")) ok))
-             (let ((ok (and (equal (xaf-bar-low "|X|") "x") (equal (xaf-bar-low "|nil|") "|nil") (equal (xaf-bar-low "|T|") "t")
-                             (equal (xaf-bar-low "|12|") "|12") (equal (xaf-bar-low "||") "|") (equal (xaf-bar-low "|.|") "|.")
-                             (equal (xaf-bar-low "|\\|12|") "||12") (equal (xaf-bar-low "|\\|nil|") "||nil")
-                             (equal (xaf-bar-low "|\\|.|") "||.") (equal (xaf-bar-low "|\\||") "||")
-                             (equal (xaf-bar-low "|\"foo\"|") "|\"foo\"") (equal (xaf-bar-low "|\\|\"foo\"|") "||\"foo\"")
-                             (equal (xaf-bar-low "|\"|") "|\"")
-                             (equal (xaf-bar-low "|a\\|b|") "a|b") (equal (xaf-bar-low "|a\\nb|") "a\nb"))))
-                (progn (print (cat (if ok "  [PASS] " "[FAIL] ") "bar-symbol-keys")) ok))
-             (xaf-st-case "no-thread-kw-macro-and-compiler-macros"
-                "(def f (ctx x)\n  (let* ((mx (g1 x))\n         (nctx (xa-fnctx-upd ctx :slot 1 :maxslot mx)))\n    (cons 0 nctx)))\n(def g (obj x)\n  (let* ((v (h1 x))\n         (o2 (ext-upd obj :field v)))\n    (h2 o2)))\n"
-                "(def f (ctx x)\n  (let* ((mx (g1 x))\n         (nctx (xa-fnctx-upd ctx :slot 1 :maxslot mx)))\n    (cons 0 nctx)))\n(def g (obj x)\n  (let* ((v (h1 x))\n         (o2 (ext-upd obj :field v)))\n    (h2 o2)))\n"
-                all)
-             (and (xaf-st-case "no-capture-quasiquote-quote-unquote-let"
-                     "(def f (a)\n  (let ((a 1) (b `',a))\n    (let ((c (+ a b)))\n      c)))\n"
-                     "(def f (a)\n  (let ((a 1) (b `',a))\n    (let ((c (+ a b)))\n      c)))\n"
-                     all)
-                   (xaf-st-case "no-capture-nested-quasiquote-quote-unquote"
-                     "(def f (a)\n  (let ((a 1) (b ``',,a))\n    (let ((c (+ a b)))\n      c)))\n"
-                     "(def f (a)\n  (let ((a 1) (b ``',,a))\n    (let ((c (+ a b)))\n      c)))\n"
-                     all)
-                   (xaf-st-case "no-capture-explicit-quasiquote-quote-unquote"
-                     "(def f (a)\n  (let ((a 1) (b (quasiquote (quote (unquote a)))))\n    (let ((c (+ a b)))\n      c)))\n"
-                     "(def f (a)\n  (let ((a 1) (b (quasiquote (quote (unquote a)))))\n    (let ((c (+ a b)))\n      c)))\n"
-                     all))
-             (and (xaf-st-case "no-thread-quasiquote-quote-unquote"
-                     "(def f (x)\n  (let* ((a (g1 x))\n         (b (g2 a)))\n    (g3 `',a b)))\n"
-                     "(def f (x)\n  (let* ((a (g1 x))\n         (b (g2 a)))\n    (g3 `',a b)))\n"
-                     all)
-                   (xaf-st-case "no-thread-nested-quasiquote-quote-unquote"
-                     "(def f (x)\n  (let* ((a (g1 x))\n         (b (g2 a)))\n    (g3 ``',,a b)))\n"
-                     "(def f (x)\n  (let* ((a (g1 x))\n         (b (g2 a)))\n    (g3 ``',,a b)))\n"
-                     all))
-             (xaf-st-case "param-uniq-containers-no-thread"
-                "(def f ((v (!vec i64)) (m (!map str i64)) (p (pvec i64))) -> (!vec i64)\n  (let* (((u (!vec i64)) (vec-set v 0 (map-get-or m \"a\" 0)))\n         (x (pvec-get-or p 0 (vec-get-or u 0 (list-head-or nil 1)))))\n    (vec-set u 0 x)))\n"
-                "(def f ((v (!vec i64)) (m (!map str i64)) (p (pvec i64))) -> (!vec i64)\n  (let* (((u (!vec i64)) (vec-set v 0 (map-get-or m \"a\" 0)))\n         (x (pvec-get-or p 0 (vec-get-or u 0 (list-head-or nil 1)))))\n    (vec-set u 0 x)))\n"
-                all)
-             (xaf-st-case "stdlib-helpers-and-macros-exports"
-                "(import macros)\n(def f (s m)\n  (let-result ((forms (parse-lisp-result s)))\n    (let-some ((v (map-get-opt m \"k\")))\n      (cons v forms))))\n"
-                "(import macros)\n(def f (s m)\n  (let-result ((forms (parse-lisp-result s)))\n    (let-some ((v (map-get-opt m \"k\")))\n      (cons v forms))))\n"
-                all)
-             (and (xaf-st-case "preserve-shebang-line-on-rewrite"
-                    "#!/usr/bin/env alien-run\n;; doc\n(def f (x)\n  (let ((a (+ x 1)))\n    (let ((b (* a 2)))\n      (+ a b))))\n"
-                    "#!/usr/bin/env alien-run\n;; doc\n(def f (x)\n  (let* ((a (+ x 1))\n         (b (* a 2)))\n    (+ a b)))\n"
-                    all)
-                  (xaf-st-case "preserve-shebang-blank-and-weird-chars"
-                    "#!/usr/bin/env -S alien-run ; \"quote |bar\n\n; real comment\n(def f (x)\n  (let ((a 1))\n    (let ((b 2))\n      (+ a b))))\n"
-                    "#!/usr/bin/env -S alien-run ; \"quote |bar\n\n; real comment\n(def f (x)\n  (let* ((a 1)\n         (b 2))\n    (+ a b)))\n"
-                    all)
-                  (xaf-st-case "preserve-shebang-only-no-newline"
-                    "#!/usr/bin/env alien-run"
-                    "#!/usr/bin/env alien-run"
-                    all)
-                  (xaf-st-case "no-promote-leading-space-hashbang-atom"
-                    " #!/bin/sh\n(def f (x)\n  (let ((a 1))\n    (let ((b 2))\n      (+ a b))))\n"
-                    "|#!/bin/sh|\n(def f (x)\n  (let* ((a 1)\n         (b 2))\n    (+ a b)))\n"
-                    all)
-                  (xaf-st-case "no-promote-leading-nl-hashbang-atom-with-bar-bs"
-                    "\n#!a|b\\c ; note\n(def f (x)\n  (let ((a 1))\n    (let ((b 2))\n      (+ a b))))\n"
-                    "|#!a\\|b\\\\c| ; note\n(def f (x)\n  (let* ((a 1)\n         (b 2))\n    (+ a b)))\n"
-                    all)
-                  (xaf-st-parse-err "reject-shebang-after-space-with-unclosed"
-                    " #!/bin/sh (\n(def f () 1)\n"
-                    all))
-             (xaf-st-atomic-guards)
-             (xaf-st-shebang-eof-stdout)
-             (xaf-st-cli-discovery-modes)
-             (xaf-run-fold-self-tests)
-             (xaf-run-discover-self-tests)
-             (xaf-run-audit-regression-tests)
-             (xaf-run-wave2-typing-self-tests)
-             (xaf-run-n08-n09-self-tests)
-             (xaf-run-wave-t7-self-tests)
-             (xaf-run-wave-t9a-self-tests)
-             (xaf-run-wave-t9b-self-tests)
-             (xaf-run-wave-t9c-self-tests)
-             (xaf-run-wave-t11-self-tests))))
+  (let ((ok
+         (xaf-all-pass
+           (xaf-st-core-rewrites)
+           (xaf-st-core-scoping)
+           (xaf-st-core-reader)
+           (xaf-st-atomic-guards)
+           (xaf-st-shebang-eof-stdout)
+           (xaf-st-cli-discovery-modes)
+           (xaf-run-fold-self-tests)
+           (xaf-run-discover-self-tests)
+           (xaf-run-audit-regression-tests)
+           (xaf-run-wave2-typing-self-tests)
+           (xaf-run-n08-n09-self-tests)
+           (xaf-run-wave-t7-self-tests)
+           (xaf-run-wave-t9a-self-tests)
+           (xaf-run-wave-t9b-self-tests)
+           (xaf-run-wave-t9c-self-tests)
+           (xaf-run-wave-t11-self-tests))))
     (if ok
       (progn (print "[PASS] alien-fmt self-test: 242/242 cases passed") 0)
       (progn (print "[FAIL] alien-fmt self-test failed") (error "alien-fmt self-test failed")))))
