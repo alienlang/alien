@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 890 fns, 0 structs | 4 effectful]
+// [Alien pure view (rust) | 891 fns, 0 structs | 4 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -15781,6 +15781,36 @@ pub fn xa_be_x64_peep_fold_leasib_load(ins: Val, ins1: Val) -> Val {
     }
 }
 
+/// Return true when register `d` feeds a nearby fixnum tag guard (`or`/`test`/`and` with 7) before being
+/// overwritten or crossing control flow, so `(1 d s)` keeps its copy link for R1 verification.
+// local
+fn xa_be_x64_peep_feeds_fx_guard_p(d: i64, xs: Val, fuel: i64) -> Val {
+    if (xs.is_none() || (fuel <= 0)) {
+        None
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        if ((op == 25) && ((nth(1, ins) == d) || (nth(2, ins) == d))) {
+            true
+        } else if (((op == 13) || (op == 31)) && (nth(1, ins) == d) && (nth(2, ins) == 7)) {
+            true
+        } else if ((op == 0) ||
+            (op == 5) ||
+            (op == 6) ||
+            (op == 7) ||
+            (op == 8) ||
+            (op == 9) ||
+            (op == 21) ||
+            (op == 75)) {
+            None
+        } else if al_truthy(xa_be_x64_peep_overwrites_gpr_p(ins, d)) {
+            None
+        } else {
+            xa_be_x64_peep_feeds_fx_guard_p(d, tail(xs), al_wrap((fuel - 1)))
+        }
+    }
+}
+
 /// Forward streaming x86-64 peephole with constant-reg propagation (`const-m`), copy propagation (including
 /// exact intersection across forward-only local CFG edges via `back-m`/`edge-cm`), redundant cmp/test/mov/reload/store
 /// elimination, 3-op mov+add/lea+add -> lea/lea-sib, lea-sib+load -> SIB load, lea-rip+mov-rm -> mov-rrip, and branch cleanup.
@@ -15920,7 +15950,11 @@ pub fn xa_be_x64_peep_run_ex(xs: Val, ref_m: Val, safe_slot_min: Val, has_jtbl_p
                         (((!c1.is_none()) && (c1 == s)) || ((!c2.is_none()) && (c2 == d)))
                     })) {
                     xa_be_x64_peep_run_ex(r1, ref_m, safe_slot_min, has_jtbl_p, copy_m, and_m, slot_m, const_m, last_flags, back_m, edge_cm, acc)
-                } else if ((!(d == 4)) && (!(d == 5)) && numberp(sc) && al_truthy(xa_be_x64_i32_fits(sc))) {
+                } else if ((!(d == 4)) &&
+                    (!(d == 5)) &&
+                    numberp(sc) &&
+                    al_truthy(xa_be_x64_i32_fits(sc)) &&
+                    (!(al_truthy(xa_be_x64_peep_feeds_fx_guard_p(d, r1, 4))))) {
                     xa_be_x64_peep_run_ex(cons(vec![4, d, sc], r1), ref_m, safe_slot_min, has_jtbl_p, copy_m, and_m, slot_m, const_m, last_flags, back_m, edge_cm, acc)
                 } else if ((!(d == 4)) &&
                     (!(s == 4)) &&
@@ -28945,71 +28979,93 @@ pub fn xa_be_x64_selftest() -> Val {
     ], cons(map_put(HashMap::new(), 10, true), HashMap::new()), -1000000000, None, None, None, None, None, None, vec![HashMap::new(), HashMap::new(), map_put(HashMap::new(), "xjta_0", true), None, true], HashMap::new(), None);
     let p2_ccw_rax = xa_be_x64_ccw_scan_hot(vec![vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]], vec![cons(3, -16)], -16, HashMap::new(), HashMap::new(), 0, HashMap::new(), HashMap::new());
     let p2_ext_tg = xa_be_x64_ext_tail_lbls(vec![vec![0, 10], vec![7, "rt_tail_guard"], vec![0, 20], vec![7, "xfn_other"]], HashMap::new());
+    let p2_fxguard_const = xa_be_x64_peep_run_ex(vec![
+        vec![0, "xfn_fxg_c"],
+        vec![10, 2, 7],
+        vec![5, "ne", 10],
+        vec![1, 1, 2],
+        vec![25, 1, 0],
+        vec![13, 1, 7],
+        vec![5, "ne", 20],
+        vec![148, 6, 2, 0, 0, 0],
+        vec![0, 10],
+        vec![21],
+        vec![0, 20],
+        vec![75]
+    ], cons(map_put(map_put(HashMap::new(), 10, true), 20, true), HashMap::new()), -1000000000, None, None, None, None, None, None, None, HashMap::new(), None);
     let peep2_ok = if (!p2_mod.is_none()) {
         if (!al_truthy(xa_air_err_p(p2_res))) {
-            if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_mv_tcst, vec![150, 224, 0])) {
-                if p2_sw_drop_et.is_none() {
-                    if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_ripr_peep11, vec![1, 0, 11])) {
-                        if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_drop_inv, vec![1, 0, 7])) {
-                            if (!(al_truthy(xa_be_x64_ir_has_exact_op_p(p2_drop_inv, vec![4, 0, 0])))) {
-                                if (!(al_truthy(xa_be_x64_ir_has_exact_op_p(p2_drop_inv, vec![163, 0, 0])))) {
-                                    if al_truthy(xa_be_x64_sw_fc_callee_ok_p("xfn_sv", p2_sv_only_m, None)) {
-                                        if (!(al_truthy(xa_be_x64_sw_fc_callee_ok_p("xfn_mv", p2_sv_only_m, None)))) {
-                                            if al_truthy(xa_be_x64_sw_fc_callee_ok_p("xfn_mv", p2_sv_only_m, true)) {
-                                                if (!(al_truthy(xa_be_x64_sw_fc_callee_ok_p("rt_cmp", p2_sv_only_m, true)))) {
-                                                    if al_truthy(xa_be_x64_sw_fc_callee_ok_p("rt_b_vec_ref", p2_sv_only_m, None)) {
-                                                        if (!(al_truthy(xa_be_x64_ir_has_exact_op_p(p2_ddb_res, vec![0, 99])))) {
-                                                            if (xa_be_x64_drop_dead_blks(p2_ddb_addr, None) == p2_ddb_addr) {
-                                                                if (xa_be_x64_drop_dead_blks(p2_ddb_rip17, None) == p2_ddb_rip17) {
-                                                                    if (xa_be_x64_drop_dead_blks(p2_ddb_quad47, None) == p2_ddb_quad47) {
-                                                                        if (!(al_truthy(xa_be_x64_ir_has_exact_op_p(p2_ddb_cyc3, vec![0, 10])))) {
-                                                                            if (!(al_truthy(xa_be_x64_ir_has_exact_op_p(p2_ddb_cyc3, vec![0, 20])))) {
-                                                                                if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_ddb_cyc3, vec![0, 30])) {
-                                                                                    if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_ddb_cyc3, vec![7, 30])) {
-                                                                                        if (!(al_truthy(xa_be_x64_ir_has_exact_op_p(p2_ddb_align, vec![0, 99])))) {
-                                                                                            if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_ddb_align, vec![51])) {
-                                                                                                if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_ddb_align, vec![0, 10])) {
-                                                                                                    if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_jtbl_nostatic, vec![5, "e", 10])) {
-                                                                                                        if (!p2_ccw_rax.is_none()) {
-                                                                                                            if (!((nth(0, p2_ccw_rax) & 1) == 0)) {
-                                                                                                                if (!p2_ext_tg.contains_key(10)) {
-                                                                                                                    if p2_ext_tg.contains_key(20) {
-                                                                                                                        if al_truthy(xa_be_x64_ir_has_op_p(p2_cs, 76)) {
-                                                                                                                            if (!(al_truthy(xa_be_x64_ir_has_op_p(p2_cs, 140)))) {
-                                                                                                                                if (!(al_truthy(xa_be_x64_ir_has_op_p(p2_cs, 141)))) {
-                                                                                                                                    if al_truthy(xa_be_x64_ir_has_op_p(p2_sl, 44)) {
-                                                                                                                                        if (!(al_truthy(xa_be_x64_ir_has_op_p(p2_sl, 34)))) {
-                                                                                                                                            if al_truthy(xa_be_x64_ir_has_op_p(p2_ng, 61)) {
-                                                                                                                                                if (xa_be_x64_ir_count_op(p2_dup_cmp, 10, 0) == 1) {
-                                                                                                                                                    if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_lr, vec![16, 0, "g_sym"])) {
-                                                                                                                                                        if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_lr, vec![44, 1, 2, 3, 8])) {
-                                                                                                                                                            if (!(al_truthy(xa_be_x64_ir_has_exact_op_p(p2_lv, vec![1, 8, 7])))) {
-                                                                                                                                                                if (!(al_truthy(xa_be_x64_ir_has_op_p(p2_lv, 140)))) {
-                                                                                                                                                                    if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_lv, vec![5, "b", 1])) {
-                                                                                                                                                                        if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_lv, vec![14, 0, 7, 8])) {
-                                                                                                                                                                            if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_lv, vec![163, 0, 0])) {
-                                                                                                                                                                                if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_fwd_ir, vec![10, 7, 7])) {
-                                                                                                                                                                                    if (!(al_truthy(xa_be_x64_ir_has_exact_op_p(p2_fwd_ir, vec![1, 1, 7])))) {
-                                                                                                                                                                                        if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_loop_ir, vec![10, 1, 0])) {
-                                                                                                                                                                                            if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_loop_ir, vec![1, 1, 7])) {
-                                                                                                                                                                                                if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_dbl_mov, vec![148, 0, 8, 7, 0, 0])) {
-                                                                                                                                                                                                    if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_dbl_lea, vec![148, 0, 8, 8, 0, 0])) {
-                                                                                                                                                                                                        if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_boom5, vec![148, 0, 8, 8, 0, 0])) {
-                                                                                                                                                                                                            if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_jmps, vec![1, 0, 1])) {
-                                                                                                                                                                                                                if (!(al_truthy(xa_be_x64_ir_has_op_p(p2_ripr_r11, 17)))) {
-                                                                                                                                                                                                                    if (!(al_truthy(xa_be_x64_ir_has_exact_op_p(p2_ripr_mv11, vec![17, "ext_g", 11])))) {
-                                                                                                                                                                                                                        if (!(al_truthy(xa_be_x64_ir_has_exact_op_p(p2_ripr_chain11, vec![17, "ext_g", 11])))) {
-                                                                                                                                                                                                                            if pairp(nth(0, p2_ripr_jit_mv)) {
-                                                                                                                                                                                                                                if pairp(nth(0, p2_ripr_jit_ch)) {
-                                                                                                                                                                                                                                    if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_setcc_live, vec![140, "l", 8])) {
-                                                                                                                                                                                                                                        if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_setcc_live, vec![141, 8])) {
-                                                                                                                                                                                                                                            if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_setcc_live, vec![6, "ge", 10])) {
-                                                                                                                                                                                                                                                if (!(al_truthy(xa_be_x64_ir_has_op_p(p2_setcc_live, 10)))) {
-                                                                                                                                                                                                                                                    if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_sib_st, vec![2, 0, 5, -16])) {
-                                                                                                                                                                                                                                                        if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_ovl_st, vec![2, 0, 5, -16])) {
-                                                                                                                                                                                                                                                            if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_sib_esc, vec![2, 0, 5, -16])) {
-                                                                                                                                                                                                                                                                if (xa_be_x64_peep_fold_lea_load(vec![14, 8, 5, -16], vec![148, 8, 7, 8, 0, 0])).is_none() {
-                                                                                                                                                                                                                                                                    xa_be_x64_ins_rbp_below_p(vec![148, 8, 7, 5, 0, -16], -8)
+            if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_fxguard_const, vec![1, 1, 2])) {
+                if (!(al_truthy(xa_be_x64_ir_has_exact_op_p(p2_fxguard_const, vec![4, 1, 7])))) {
+                    if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_mv_tcst, vec![150, 224, 0])) {
+                        if p2_sw_drop_et.is_none() {
+                            if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_ripr_peep11, vec![1, 0, 11])) {
+                                if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_drop_inv, vec![1, 0, 7])) {
+                                    if (!(al_truthy(xa_be_x64_ir_has_exact_op_p(p2_drop_inv, vec![4, 0, 0])))) {
+                                        if (!(al_truthy(xa_be_x64_ir_has_exact_op_p(p2_drop_inv, vec![163, 0, 0])))) {
+                                            if al_truthy(xa_be_x64_sw_fc_callee_ok_p("xfn_sv", p2_sv_only_m, None)) {
+                                                if (!(al_truthy(xa_be_x64_sw_fc_callee_ok_p("xfn_mv", p2_sv_only_m, None)))) {
+                                                    if al_truthy(xa_be_x64_sw_fc_callee_ok_p("xfn_mv", p2_sv_only_m, true)) {
+                                                        if (!(al_truthy(xa_be_x64_sw_fc_callee_ok_p("rt_cmp", p2_sv_only_m, true)))) {
+                                                            if al_truthy(xa_be_x64_sw_fc_callee_ok_p("rt_b_vec_ref", p2_sv_only_m, None)) {
+                                                                if (!(al_truthy(xa_be_x64_ir_has_exact_op_p(p2_ddb_res, vec![0, 99])))) {
+                                                                    if (xa_be_x64_drop_dead_blks(p2_ddb_addr, None) == p2_ddb_addr) {
+                                                                        if (xa_be_x64_drop_dead_blks(p2_ddb_rip17, None) == p2_ddb_rip17) {
+                                                                            if (xa_be_x64_drop_dead_blks(p2_ddb_quad47, None) == p2_ddb_quad47) {
+                                                                                if (!(al_truthy(xa_be_x64_ir_has_exact_op_p(p2_ddb_cyc3, vec![0, 10])))) {
+                                                                                    if (!(al_truthy(xa_be_x64_ir_has_exact_op_p(p2_ddb_cyc3, vec![0, 20])))) {
+                                                                                        if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_ddb_cyc3, vec![0, 30])) {
+                                                                                            if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_ddb_cyc3, vec![7, 30])) {
+                                                                                                if (!(al_truthy(xa_be_x64_ir_has_exact_op_p(p2_ddb_align, vec![0, 99])))) {
+                                                                                                    if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_ddb_align, vec![51])) {
+                                                                                                        if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_ddb_align, vec![0, 10])) {
+                                                                                                            if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_jtbl_nostatic, vec![5, "e", 10])) {
+                                                                                                                if (!p2_ccw_rax.is_none()) {
+                                                                                                                    if (!((nth(0, p2_ccw_rax) & 1) == 0)) {
+                                                                                                                        if (!p2_ext_tg.contains_key(10)) {
+                                                                                                                            if p2_ext_tg.contains_key(20) {
+                                                                                                                                if al_truthy(xa_be_x64_ir_has_op_p(p2_cs, 76)) {
+                                                                                                                                    if (!(al_truthy(xa_be_x64_ir_has_op_p(p2_cs, 140)))) {
+                                                                                                                                        if (!(al_truthy(xa_be_x64_ir_has_op_p(p2_cs, 141)))) {
+                                                                                                                                            if al_truthy(xa_be_x64_ir_has_op_p(p2_sl, 44)) {
+                                                                                                                                                if (!(al_truthy(xa_be_x64_ir_has_op_p(p2_sl, 34)))) {
+                                                                                                                                                    if al_truthy(xa_be_x64_ir_has_op_p(p2_ng, 61)) {
+                                                                                                                                                        if (xa_be_x64_ir_count_op(p2_dup_cmp, 10, 0) == 1) {
+                                                                                                                                                            if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_lr, vec![16, 0, "g_sym"])) {
+                                                                                                                                                                if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_lr, vec![44, 1, 2, 3, 8])) {
+                                                                                                                                                                    if (!(al_truthy(xa_be_x64_ir_has_exact_op_p(p2_lv, vec![1, 8, 7])))) {
+                                                                                                                                                                        if (!(al_truthy(xa_be_x64_ir_has_op_p(p2_lv, 140)))) {
+                                                                                                                                                                            if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_lv, vec![5, "b", 1])) {
+                                                                                                                                                                                if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_lv, vec![14, 0, 7, 8])) {
+                                                                                                                                                                                    if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_lv, vec![163, 0, 0])) {
+                                                                                                                                                                                        if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_fwd_ir, vec![10, 7, 7])) {
+                                                                                                                                                                                            if (!(al_truthy(xa_be_x64_ir_has_exact_op_p(p2_fwd_ir, vec![1, 1, 7])))) {
+                                                                                                                                                                                                if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_loop_ir, vec![10, 1, 0])) {
+                                                                                                                                                                                                    if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_loop_ir, vec![1, 1, 7])) {
+                                                                                                                                                                                                        if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_dbl_mov, vec![148, 0, 8, 7, 0, 0])) {
+                                                                                                                                                                                                            if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_dbl_lea, vec![148, 0, 8, 8, 0, 0])) {
+                                                                                                                                                                                                                if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_boom5, vec![148, 0, 8, 8, 0, 0])) {
+                                                                                                                                                                                                                    if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_jmps, vec![1, 0, 1])) {
+                                                                                                                                                                                                                        if (!(al_truthy(xa_be_x64_ir_has_op_p(p2_ripr_r11, 17)))) {
+                                                                                                                                                                                                                            if (!(al_truthy(xa_be_x64_ir_has_exact_op_p(p2_ripr_mv11, vec![17, "ext_g", 11])))) {
+                                                                                                                                                                                                                                if (!(al_truthy(xa_be_x64_ir_has_exact_op_p(p2_ripr_chain11, vec![17, "ext_g", 11])))) {
+                                                                                                                                                                                                                                    if pairp(nth(0, p2_ripr_jit_mv)) {
+                                                                                                                                                                                                                                        if pairp(nth(0, p2_ripr_jit_ch)) {
+                                                                                                                                                                                                                                            if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_setcc_live, vec![140, "l", 8])) {
+                                                                                                                                                                                                                                                if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_setcc_live, vec![141, 8])) {
+                                                                                                                                                                                                                                                    if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_setcc_live, vec![6, "ge", 10])) {
+                                                                                                                                                                                                                                                        if (!(al_truthy(xa_be_x64_ir_has_op_p(p2_setcc_live, 10)))) {
+                                                                                                                                                                                                                                                            if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_sib_st, vec![2, 0, 5, -16])) {
+                                                                                                                                                                                                                                                                if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_ovl_st, vec![2, 0, 5, -16])) {
+                                                                                                                                                                                                                                                                    if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_sib_esc, vec![2, 0, 5, -16])) {
+                                                                                                                                                                                                                                                                        if (xa_be_x64_peep_fold_lea_load(vec![14, 8, 5, -16], vec![148, 8, 7, 8, 0, 0])).is_none() {
+                                                                                                                                                                                                                                                                            xa_be_x64_ins_rbp_below_p(vec![148, 8, 7, 5, 0, -16], -8)
+                                                                                                                                                                                                                                                                        } else {
+                                                                                                                                                                                                                                                                            None
+                                                                                                                                                                                                                                                                        }
+                                                                                                                                                                                                                                                                    } else {
+                                                                                                                                                                                                                                                                        None
+                                                                                                                                                                                                                                                                    }
                                                                                                                                                                                                                                                                 } else {
                                                                                                                                                                                                                                                                     None
                                                                                                                                                                                                                                                                 }

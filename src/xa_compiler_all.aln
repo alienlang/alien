@@ -82392,16 +82392,35 @@ KD U2 ^ !KD0 xA8w
         (t
          (xa-air-opt-blk-succs-args (cdr args) blkidx (cons bid acc) (put seen bid t) (fx+ cnt 1)))))))
 
-;; Scans block instructions for h.catch.enter handler targets without allocating per-block maps.
+;; Scans block instructions for h.catch.enter and h.case targets without allocating per-block maps.
 (def xa-air-opt-blk-succs-insts (insts i n blkidx acc seen cnt)
   (if (fx>= i n)
     acc
     (let* ((ins (vec-ref insts i))
            (op (xa-air-inst-op ins)))
-      (if (or (equal op "h.catch.enter") (eq op 'h.catch.enter))
+      (if (or (equal op "h.catch.enter") (eq op 'h.catch.enter)
+              (equal op "h.case") (eq op 'h.case))
         (let ((res (xa-air-opt-blk-succs-args (xa-air-inst-args ins) blkidx acc seen cnt)))
           (xa-air-opt-blk-succs-insts insts (fx+ i 1) n blkidx (nth 0 res) (nth 1 res) (nth 2 res)))
         (xa-air-opt-blk-succs-insts insts (fx+ i 1) n blkidx acc seen cnt)))))
+
+;; Checks whether any instruction in insts[i..n) is an h.case body-level dispatch.
+(def- xa-air-opt-insts-has-hcase-p ((insts vec) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    nil
+    (let ((op (xa-air-inst-op (vec-ref insts i))))
+      (if (or (equal op "h.case") (eq op 'h.case))
+        t
+        (xa-air-opt-insts-has-hcase-p insts (fx+ i 1) n)))))
+
+;; Checks whether any block in `rpo` contains an h.case instruction whose arm targets must remain live.
+(def- xa-air-opt-rpo-has-hcase-p (rpo (blocks vec)) -> bool
+  (if (null rpo)
+    nil
+    (let ((insts (xa-air-blk-insts (vec-ref blocks (car rpo)))))
+      (if (xa-air-opt-insts-has-hcase-p insts 0 (vec-len insts))
+        t
+        (xa-air-opt-rpo-has-hcase-p (cdr rpo) blocks)))))
 
 ;; Checks in O(B) whether any block carries the "handler" attribute (required for h.catch.enter targets).
 (def xa-air-opt-has-handler-p (blocks b nb)
@@ -82690,7 +82709,12 @@ KD U2 ^ !KD0 xA8w
   (let ((nb (vec-len blocks)))
     (if (fx<= nb 1)
       (list blocks blkidx nil (if (fx= nb 1) (list 0) nil))
-      (let* ((rr (if (null rr-opt) (xa-air-opt-blks-rpo blocks blkidx) rr-opt))
+      (let* ((rr0 (if (null rr-opt) (xa-air-opt-blks-rpo blocks blkidx) rr-opt))
+             ;; If any block appears unreachable and a reachable block has h.case, rescan body targets before pruning.
+             (rr (if (and (fx< (xa-air-opt-rn-count (cdr rr0)) nb)
+                          (xa-air-opt-rpo-has-hcase-p (car rr0) blocks))
+                   (xa-air-opt-blks-rpo-opt blocks blkidx t)
+                   rr0))
              (rpo (car rr))
              (rpo-num (cdr rr)))
         (if (fx= (xa-air-opt-rn-count rpo-num) nb)
@@ -85555,7 +85579,10 @@ KD U2 ^ !KD0 xA8w
          (gv-rr (if pre-chg nil (nth 3 gv)))
          (cr (xa-air-opt-h-cfold-with-rpo pre-blks blkidx1 (if (null gv-rr) nil (car gv-rr))))
          (pr (xa-air-opt-prune-unreachable-with-rpo (car cr) blkidx1 (if (or pre-chg (cdr cr)) nil gv-rr)))
-         (dr (xa-air-opt-dce-after-prune pr has-hnd))
+         (has-hcase (and (not has-hnd) (fx> (vec-len (nth 0 pr)) 1)
+                         (not (eq (nth 3 pr) (if (null gv-rr) nil (car gv-rr))))
+                         (xa-air-opt-rpo-has-hcase-p (nth 3 pr) (nth 0 pr))))
+         (dr (xa-air-opt-dce-after-prune pr (or has-hnd has-hcase)))
          (rf (if (or (cdr pt) (nth 2 gv) pre-chg (cdr cr) (nth 2 pr))
                (xa-air-opt-h-refold-loop (car dr) (nth 1 pr) (fx+ (vec-len (car dr)) 2) nil)
                nil)))
@@ -90167,10 +90194,10 @@ KD U2 ^ !KD0 xA8w
          (sr-rr (nth 2 sr))
          (has-hcase (nth 3 sr))
          (tr (if (fx<= nb 1) (cons sr-blks nil) (xa-air-opt-l-jump-thread-core-opt sr-blks has-hcase)))
-         (rr0 (if (cdr tr) nil sr-rr))
+         (rr0 (if (or (cdr tr) has-hcase) nil sr-rr))
          (sc (if (fx<= nb 1)
                (list (car tr) blkidx0 nil (if (fx= nb 1) (cons (list 0) (put (map) 0 0)) nil))
-               (xa-air-opt-l-simp-cfg-core (car tr) blocks0 blkidx0 valtbl0 rr0 has-hnd has-hcase)))
+               (xa-air-opt-l-simp-cfg-core (car tr) blocks0 blkidx0 valtbl0 rr0 (or has-hnd has-hcase) has-hcase)))
          (sc-blks (nth 0 sc))
          (sc-blkidx (nth 1 sc))
          (sc-chg (nth 2 sc))
@@ -91627,11 +91654,25 @@ KD U2 ^ !KD0 xA8w
                                        (not (null fn-eff-unpriv))
                                        (fx= (xa-air-fn-effects fn-eff-unpriv) 127)) "l-unpriv-callrt-no-eff-forge")
              (xa-air-opt-st-check (let ((er (xa-air-opt-blks-rpo-opt (vec) nil nil)))
-                                    (and (null (car er)) (fx= (xa-air-opt-rn-count (cdr er)) 0))) "rpo-empty-blocks")))
+                                    (and (null (car er)) (fx= (xa-air-opt-rn-count (cdr er)) 0))) "rpo-empty-blocks")
+             (xa-air-opt-st-check (xa-air-opt-st-hcase-kept-p) "h-l-hcase-targets-kept")))
          (fails (xa-air-opt-st-collect-fails checks nil)))
     (if (null fails)
       (list t "xa-air-opt-selftest" (xa-list-len checks))
       (list nil "xa-air-opt-selftest" fails))))
+
+;; Self-test: both AIR-H and AIR-L optimizers preserve h.case arm target blocks and stay verifier-clean.
+(def- xa-air-opt-st-hcase-kept-p ()
+  (let* ((src "(air-module st_hcase (func f ((x val)) -> (val) (attrs (effects trap) (caps)) (block entry ((x val)) (= (r val) (h.case x (foo (b1)) (default (b2)))) (ret r)) (block b1 () (ret x)) (block b2 () (ret x))))")
+         (pr (xa-air-parse-str src))
+         (ho (if (xa-air-err-p pr) pr (xa-air-opt-h-mod (cdr pr))))
+         (hv (if (xa-air-err-p ho) (list nil nil) (xa-air-verify-mod (cdr ho))))
+         (hfn (if (xa-air-err-p ho) nil (xa-air-opt-st-find-fn (cdr ho) "f")))
+         (lo (if (xa-air-err-p pr) pr (xa-air-opt-l-mod (cdr pr))))
+         (lv (if (xa-air-err-p lo) (list nil nil) (xa-air-verify-mod (cdr lo))))
+         (lfn (if (xa-air-err-p lo) nil (xa-air-opt-st-find-fn (cdr lo) "f"))))
+    (and (not (null (car hv))) (not (null hfn)) (fx= (vec-len (xa-air-fn-blocks hfn)) 3)
+         (not (null (car lv))) (not (null lfn)) (fx= (vec-len (xa-air-fn-blocks lfn)) 3))))
 
 ;; Tests AIR-H fixnum-cmp complement + passthrough threading + first-inst read-only PRE, NaN safety for non-fixnum
 ;; comparisons, and AIR-L consecutive same-condition diamond fusion (all verified by xa-air-verify-mod).
@@ -112266,6 +112307,20 @@ KD U2 ^ !KD0 xA8w
           nil))
       nil)))
 
+;; Return true when register `d` feeds a nearby fixnum tag guard (`or`/`test`/`and` with 7) before being
+;; overwritten or crossing control flow, so `(1 d s)` keeps its copy link for R1 verification.
+(def- xa-be-x64-peep-feeds-fx-guard-p ((d i64) xs (fuel i64))
+  (if (or (null xs) (fx<= fuel 0))
+    nil
+    (let* ((ins (car xs))
+           (op (car ins)))
+      (cond
+        ((and (fx= op 25) (or (fx= (nth 1 ins) d) (fx= (nth 2 ins) d))) t)
+        ((and (or (fx= op 13) (fx= op 31)) (fx= (nth 1 ins) d) (equal (nth 2 ins) 7)) t)
+        ((or (fx= op 0) (fx= op 5) (fx= op 6) (fx= op 7) (fx= op 8) (fx= op 9) (fx= op 21) (fx= op 75)) nil)
+        ((xa-be-x64-peep-overwrites-gpr-p ins d) nil)
+        (t (xa-be-x64-peep-feeds-fx-guard-p d (cdr xs) (fx- fuel 1)))))))
+
 ;; Forward streaming x86-64 peephole with constant-reg propagation (`const-m`), copy propagation (including
 ;; exact intersection across forward-only local CFG edges via `back-m`/`edge-cm`), redundant cmp/test/mov/reload/store
 ;; elimination, 3-op mov+add/lea+add -> lea/lea-sib, lea-sib+load -> SIB load, lea-rip+mov-rm -> mov-rrip, and branch cleanup.
@@ -112362,7 +112417,8 @@ KD U2 ^ !KD0 xA8w
                      (or (and (not (null c1)) (fx= c1 s))
                          (and (not (null c2)) (fx= c2 d)))))
               (xa-be-x64-peep-run-ex r1 ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m const-m last-flags back-m edge-cm acc))
-             ((and (not (fx= d 4)) (not (fx= d 5)) (numberp sc) (xa-be-x64-i32-fits sc))
+             ((and (not (fx= d 4)) (not (fx= d 5)) (numberp sc) (xa-be-x64-i32-fits sc)
+                   (not (xa-be-x64-peep-feeds-fx-guard-p d r1 4)))
               (xa-be-x64-peep-run-ex (cons (list 4 d sc) r1) ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m const-m last-flags back-m edge-cm acc))
              ((and (not (fx= d 4)) (not (fx= s 4)) (not (fx= d 5)) (not (fx= s 5))
                    (pairp r1)
@@ -120492,9 +120548,27 @@ KD U2 ^ !KD0 xA8w
            (xa-be-x64-ext-tail-lbls
              (list (list 0 10) (list 7 "rt_tail_guard") (list 0 20) (list 7 "xfn_other"))
              (map)))
+         ;; const-m must NOT replace `(1 d s)` with `(4 d sc)` when `d` feeds a fixnum tag guard `(25 d r2); (13 d 7)`.
+         (p2-fxguard-const
+           (xa-be-x64-peep-run-ex
+             (list (list 0 "xfn_fxg_c")
+                   (list 10 2 7)
+                   (list 5 "ne" 10)
+                   (list 1 1 2)
+                   (list 25 1 0)
+                   (list 13 1 7)
+                   (list 5 "ne" 20)
+                   (list 148 6 2 0 0 0)
+                   (list 0 10)
+                   (list 21)
+                   (list 0 20)
+                   (list 75))
+             (cons (put (put (map) 10 t) 20 t) (map)) -1000000000 nil nil nil nil nil nil nil (map) nil))
          (peep2-ok
            (and (not (null p2-mod))
              (not (xa-air-err-p p2-res))
+             (xa-be-x64-ir-has-exact-op-p p2-fxguard-const (list 1 1 2))
+             (not (xa-be-x64-ir-has-exact-op-p p2-fxguard-const (list 4 1 7)))
              (xa-be-x64-ir-has-exact-op-p p2-mv-tcst (list 150 224 0))
              (null p2-sw-drop-et)
              (xa-be-x64-ir-has-exact-op-p p2-ripr-peep11 (list 1 0 11))
