@@ -628,28 +628,50 @@
   ;; Cap conversion work per arc, without imposing that cap on the wire validator.
   (def- arc-limit () -> i64 64)
 
+  ;; Cap the contents one dotted-decimal conversion reads; a certificate's EKU OIDs share one such budget.
+  (def- oid-limit () -> i64 65536)
+
   ;; Fold a base-128 arc exactly, including values larger than a machine word.
   (def- (read-arc a b) ((s str) (i i64) (end i64) (left i64) (acc a)) -> (values b i64)
     (if (or (fx= left 0) (fx= i end)) (values (cast nil) i)
       (let* ((b (byte s i)) (x (+ (* (int acc) 128) (fxand b 127))) (j (fx+ i 1)))
         (if (fx< b 128) (values (cast x) j) (read-arc s j end (fx- left 1) x)))))
 
-  ;; Format remaining arcs into chunks, bounding the input so decimal expansion stays below the string cap.
-  (def- format-arcs ((s str) (i i64) (end i64) (acc (list str))) -> (? str)
+  ;; Fold an arc in fixnum arithmetic while it stays below 2^52 (at most nine octets, below 2^59). Returns the value
+  ;; and next index, -1 when the arc outgrows that range (the caller rereads it exactly), or -2 when it is truncated.
+  (def- read-small-arc ((s str) (i i64) (end i64) (acc i64)) -> (values i64 i64)
     (cond
-      ((fx= i end) (bytes-concat (reverse acc)))
+      ((fx= i end) (values -2 i))
+      ((fx>= acc 4503599627370496) (values -1 i))
+      (t (let* ((b (byte s i)) (x (fx+ (fxshl acc 7) (fxand b 127))))
+           (if (fx< b 128) (values x (fx+ i 1)) (read-small-arc s (fx+ i 1) end x))))))
+
+  ;; Start the text with the X.690 first-arc split of the fused subidentifier, which may exceed a machine word.
+  (def- (push-first a) ((sb !strbuf) (x a)) -> !strbuf
+    (let ((top (cond ((< (int x) 40) 0) ((< (int x) 80) 1) (else 2))))
+      (strbuf-push-str! (strbuf-push-byte! (strbuf-push-i64! sb top) 46) (str (- (int x) (* top 40))))))
+
+  ;; Append the remaining arcs to one buffer (at most four bytes per input octet), writing machine-word arcs as
+  ;; digits in place; only an arc above 2^52 builds an exact integer and its decimal text.
+  (def- format-arcs ((s str) (i i64) (end i64) (sb !strbuf)) -> (? str)
+    (cond
+      ((fx= i end) (strbuf-to-str sb))
       ((fx= (byte s i) 128) nil)
       (t
-       (bind (arc (j i64)) (read-arc s i end (arc-limit) 0)
-         (if (null arc) nil (format-arcs s j end (cons (str arc) (cons "." acc))))))))
+       (bind ((v i64) (j i64)) (read-small-arc s i end 0)
+         (cond
+           ((fx>= v 0) (format-arcs s j end (strbuf-push-i64! (strbuf-push-byte! sb 46) v)))
+           ((fx= v -2) nil)
+           (else
+            (bind (arc (k i64)) (read-arc s i end (arc-limit) 0)
+              (if (null arc) nil (format-arcs s k end (strbuf-push-str! (strbuf-push-byte! sb 46) (str arc)))))))))))
 
   ;; Convert a canonical binary OID to dotted decimal, undoing the first-two-arc fusion.
   (def (oid-decode a) ((raw a)) -> (r/Option str)
-    (if (and (stringp raw) (fx> (len raw) 0) (fx<= (len raw) 65536) (not (fx= (byte (str raw) 0) 128)))
+    (if (and (stringp raw) (fx> (len raw) 0) (fx<= (len raw) (oid-limit)) (not (fx= (byte (str raw) 0) 128)))
       (bind (x (j i64)) (read-arc (str raw) 0 (len raw) (arc-limit) 0)
         (if (null x) (r/None)
-          (let* ((a (cond ((< (int x) 40) 0) ((< (int x) 80) 1) (else 2)))
-                 (b (- (int x) (* a 40))) (s (format-arcs (str raw) j (len raw) (list (str b) "." (str a)))))
+          (let ((s (format-arcs (str raw) j (len raw) (push-first (strbuf-new (fx+ 4 (fx* 4 (len raw)))) x))))
             (if (stringp s) (r/Some s) (r/None)))))
       (r/None)))
 
@@ -1037,13 +1059,14 @@
         (if (and (between? width 1 9) (not (fx= (fxand (byte s (fx- n 1)) (fxshl 1 unused)) 0)))
           (usage-mask s 0 width 0) nil)) nil))
 
-  ;; Decode each member of ExtendedKeyUsage's nonempty OID sequence.
-  (def- eku-items ((xs (list Der)) (acc (list str))) -> (list str)
+  ;; Decode ExtendedKeyUsage's nonempty OID sequence under one shared conversion budget of left content octets:
+  ;; one-octet arcs expand to four bytes of text, so an unbudgeted 16 MiB list became 64 MiB of OID strings.
+  (def- eku-items ((xs (list Der)) (left i64) (acc (list str))) -> (list str)
     (cond
       ((null xs) (reverse acc))
-      ((is-tag? (car xs) 0 6)
-       (match (oid-decode (slot (car xs) 3))
-         ((r/Some oid) (eku-items (cdr xs) (cons oid acc))) ((r/None) nil)))
+      ((and (is-tag? (car xs) 0 6) (fx<= (len (primitive-body (car xs))) left))
+       (match (oid-decode (primitive-body (car xs)))
+         ((r/Some oid) (eku-items (cdr xs) (fx- left (len (primitive-body (car xs)))) (cons oid acc))) ((r/None) nil)))
       (t nil)))
 
   ;; Assemble an IP address from its canonical network-order AVA octets.
@@ -1125,7 +1148,7 @@
         ((null v) nil)
         ((equal id (extension-oid 19)) (basic-view v))
         ((equal id (extension-oid 15)) (key-usage-view v))
-        ((equal id (extension-oid 37)) (let ((xs (seq-body v))) (if (pairp xs) (eku-items xs nil) nil)))
+        ((equal id (extension-oid 37)) (let ((xs (seq-body v))) (if (pairp xs) (eku-items xs (oid-limit) nil) nil)))
         ((equal id (extension-oid 17)) (let ((xs (seq-body v))) (if (pairp xs) (san-items xs nil nil nil) nil)))
         (critical nil)
         (else t))))
