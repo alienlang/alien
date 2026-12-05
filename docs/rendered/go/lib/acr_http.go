@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 188 fns, 9 structs | 103 effectful]
+// [Alien pure view (go) | 190 fns, 9 structs | 105 effectful]
 // effects: spawn=7
 package acr_http
 
@@ -3581,11 +3581,51 @@ func connServeLoop[V any, W any](fd int64, buf string, start int64, handler func
 	}
 }
 
-// Per-connection green actor: serves requests, closes fd cleanly, and notifies reaper before exiting.
+// RFC 9112 9.6: closing a socket that still holds unread input makes the kernel reset the connection, which drops
+// response bytes still queued for the client. Wait up to first-ms for input (0 only takes what is pending); once
+// some arrives, discard input until the client closes or goes quiet for 100 ms (1 s at most) so the caller's close
+// is graceful. Returns nil only when that budget ran out.
+// local
+// !caps: !io
+func lingerDrain(fd int64, firstMs int64) bool {
+	first := net.acrTcpReadOpt(fd, 65536, firstMs)
+	if ((first == nil) || (alLen(first) == 0)) {
+		return true
+	} else {
+		return lingerDrainLoop(fd, alWrap((sysTimeNs() + 1000000000)))
+	}
+}
+
+// Discard input in 64 KiB reads until EOF, an error, a 100 ms lull or deadline-ns.
+// local
+// !caps: !io
+func lingerDrainLoop(fd int64, deadlineNs int64) bool {
+	leftMs := alWrap(alDiv(alWrap((deadlineNs - sysTimeNs())), 1000000))
+	if (leftMs <= 0) {
+		return nil
+	} else {
+		chunk := net.acrTcpReadOpt(fd, 65536, func() any { if (leftMs < 100) { return leftMs }; return 100 }())
+		if ((chunk == nil) || (alLen(chunk) == 0)) {
+			return true
+		} else {
+			return lingerDrainLoop(fd, deadlineNs)
+		}
+	}
+}
+
+// Per-connection green actor: serves requests, closes fd cleanly (draining pipelined input the server will not
+// answer unless the client already closed), and notifies reaper before exiting.
 // local
 // !caps: (!io !actors !e)
 func connActor[V any, W any](fd int64, handler func(map[AlSym]V) map[AlSym]W, cfg map[AlSym]int64, reaper AlPid[HttpReaperMsg]) AlSym {
-	connServeLoop(fd, "", 0, handler, cfg, alGet(cfg, alSym(":max-keep-alive-requests")))
+	{
+		tag := connServeLoop(fd, "", 0, handler, cfg, alGet(cfg, alSym(":max-keep-alive-requests")))
+		if (alEq(tag, alSym("eof")) || alEq(tag, alSym("eof-partial"))) {
+			_ = nil
+		} else {
+			lingerDrain(fd, 0)
+		}
+	}
 	net.acrTcpClose(fd)
 	send(reaper, alCons(alSym("closed"), alCons(self(), nil)))
 	return alSym("ok")
@@ -4328,7 +4368,7 @@ func httpsConnServeLoop[V any, W any](conn tls.Tlsconnection, buf string, handle
 
 // Per-connection green actor for HTTPS: runs the TLS 1.3 handshake on the raw socket the reaper
 // already tracks (so one slow or idle client blocks only itself, never the accept loop), then serves
-// keep-alive requests, sends close_notify, and notifies the reaper.
+// keep-alive requests, sends close_notify, lingers over unanswered input, closes, and notifies the reaper.
 // local
 // !caps: (!io !fs-ro !actors !e)
 func httpsConnActor[V any, W any](cfd int64, certDer string, privSeed string, handler func(map[AlSym]V) map[AlSym]W, cfg map[AlSym]int64, reaper AlPid[HttpsReaperMsg]) AlSym {
@@ -4348,10 +4388,10 @@ func httpsConnActor[V any, W any](cfd int64, certDer string, privSeed string, ha
 			1,
 		)
 		if (!(finalConn == nil)) {
-			tls.acrTlsClose(finalConn)
-		} else {
-			net.acrTcpClose(cfd)
+			tls.acrTlsCloseNotify(finalConn)
+			lingerDrain(cfd, 20)
 		}
+		net.acrTcpClose(cfd)
 		send(reaper, alCons(alSym("closed"), alCons(self(), nil)))
 		return alSym("ok")
 	}
