@@ -174,6 +174,7 @@
                  ((equal name "t42_acr_sessions") (cons (cons "ALIEN_ACR_MAX_LIVE" "256") env0))
                  (t env0)))
          (t56-p (equal name "t56_acr_io_uring_reactor"))
+         (t61-p (equal name "t61_acr_darwin_kqueue"))
          ;; t_r16_iouring_shutwr_udp_rebind runs its O1/O2 cells on io_uring (DEFER_TASKRUN when available), its
          ;; O2 uring coop cells on cooperative rings, and its O2 epoll cells on epoll.
          (r16-p (equal name "t_r16_iouring_shutwr_udp_rebind"))
@@ -202,9 +203,13 @@
                          base-env))
                 (r16-p (cons (cons "ALIEN_ACR_IO_URING" (if epoll-p "0" "1"))
                              (if coop-p (cons (cons "ALIEN_ACR_IO_URING_DEFER" "0") base-env) base-env)))
+                (t61-p
+                 (append (list (cons "ALIEN_ACR_REACTORS" "4") (cons "ALIEN_ACR_IO_URING" "0")
+                               (cons "ALIEN_ACR_TC_CACHE" "2")) base-env))
                 (t base-env)))
-         (args (if (or budget1-p t56-p) (list "--gc-size" "65536") nil))
-         (tag (cat name " [" tier " W=" (str workers) (if budget1-p " B=1 GC64K" "") (if small-stack-p " STACK=64K" "") "]"))
+         (args (if (or budget1-p t56-p t61-p) (list "--gc-size" "65536") nil))
+         (tag (cat name " [" tier " W=" (str workers) (if budget1-p " B=1" "")
+                   (if (or budget1-p t61-p) " GC64K" "") (if small-stack-p " STACK=64K" "") "]"))
          (key (cat name ":" tier ":" (str workers)))
          (probe-failed (and probe-p (not (fx= (at probe 0) 0))))
          (skip (and t56-p migration-p (not ring-p)
@@ -678,6 +683,7 @@
                                  "t52_acr_timers_mbox_scale"
                                  "t58_acr_http_crown"
                                  "t59_acr_ring_handoff"
+                                 "t61_acr_darwin_kqueue"
                                  "t54_acr_dio_hol_isolation"
                                  "t56_acr_io_uring_reactor"
                                  "t_r16_iouring_shutwr_udp_rebind"
