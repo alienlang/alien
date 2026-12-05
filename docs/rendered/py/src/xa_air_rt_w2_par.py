@@ -1349,7 +1349,7 @@ def xa_air_rt_w2p_lock_codec_routines():
                         [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_multicore_active"]], 0, 1],
                         [sym("call-void"), "rt_w2p_tc_lock_clr", 2],
                         [sym("call-void"), "rt_spin_unlock", sym("slk")],
-                        [sym("ret")]
+                        [sym("tailcall"), "rt_w2s_freeze_chain_gc"]
                     ]
                 ],
                 [
@@ -1560,7 +1560,7 @@ def xa_air_rt_w2p_lock_codec_routines():
                     [sym("call-void"), "rt_spin_unlock", sym("slk")],
                     [
                         sym("if"),
-                        [sym("!="), sym("need_gc"), 0],
+                        [sym("!="), [sym("or"), [sym("call"), "rt_w2s_freeze_chain_roots"], sym("need_gc")], 0],
                         [sym("progn"), [sym("tc-store"), sym("is-major"), 1], [sym("call-void"), "rt_gc_entry"]]
                     ]
                 ]
