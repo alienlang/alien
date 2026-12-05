@@ -343,6 +343,21 @@ Pure UTF-8 XML 1.0 Fifth Edition parser and DOM (`--caps none --strict-types`). 
 
 Run `./tests/run_exp_pkg_test.aln xml` for zero-caps conformance, AArch64, hard size limits and the 100,000-element timing guard.
 
+### `exp.cidr` ([`cidr.aln`](cidr.aln))
+
+- Pure IPv4/IPv6 parsing and RFC 5952 formatting, including dotted IPv4-mapped addresses. No zone IDs, whitespace, or leading-zero IPv4 octets. `ipv4` and `ipv6` construct addresses from unsigned 32-bit words in network order.
+- `cidr-parse` masks host bits; `cidr-parse-strict` rejects them. Subnet and supernet operations take an absolute prefix length. Subnet enumeration is capped at 65,536 results; collapse accepts up to 262,144 CIDRs. IPv6 has no broadcast; exclusion and collapse return IPv4-first, network-order lists.
+- A persistent binary Patricia trie keeps IPv4 and IPv6 separate. `lpm-insert` replaces an exact prefix, `lpm-delete` removes only that prefix, and `lpm-lookup` returns `Some` for a match (even for a `nil` payload) or `None`.
+- Classification uses the IANA special-purpose registries, with mapped addresses inheriting IPv4 policy. `ip-is-private?` means RFC 1918 or ULA, not merely non-global. `ip-is-global?` means globally reachable unicast; multicast, unallocated IPv6 space, and transition ranges without a definite global-reachability assignment are excluded. The well-known NAT64 prefix `64:ff9b::/96` is global only when the embedded IPv4 address is global (RFC 6052).
+
+```lisp
+(import exp.cidr :as cidr)
+(cidr/cidr-parse "2001:DB8::beef/64")       ; Ok with network 2001:db8::/64
+(cidr/cidr-parse-strict "2001:db8::beef/64") ; Err: nonzero host bits
+```
+
+Run `PATH="$PWD/build:$PATH" ./tests/run_exp_pkg_test.aln cidr` to check zero-capability conformance, AArch64 parity, and native lookup throughput.
+
 ## Scripting Extensions (`SCRIPTING.md`)
 
 Six additional opt-in modules support executable Alien scripts (`#!/usr/bin/env alien-run`), test harnesses, benchmarks, and developer tooling without growing the embedded stdlib. See [`SCRIPTING.md`](SCRIPTING.md) for the full `build/alien-run` CLI reference, examples, and exact per-function capability tiers.
