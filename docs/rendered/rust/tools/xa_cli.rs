@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 553 fns, 0 structs | 209 effectful]
+// [Alien pure view (rust) | 555 fns, 0 structs | 209 effectful]
 // effects: sys-exec=64, io=3
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -4699,8 +4699,39 @@ pub fn xac_run_built(opts: XacOpts, bin_path: String, tmp_bin: bool, used_backen
     }
 }
 
+/// Compiler argv for an Apple --acr object: the AArch64 ACR object compiler (Mach-O, kqueue reactor, machine-level
+/// pthread trampoline). iOS targets always build a library, like the stock object path.
+pub fn xac_apple_acr_obj_argv(opts: XacOpts, compiler: String, obj_path: String) -> XacStrList {
+    let r0 = reverse(
+        vec![
+            compiler,
+            "--call",
+            "xa-acr-compile-a64-obj-cli",
+            "--",
+            "--target",
+            xac_target_name(opts),
+            "--out-obj",
+            obj_path
+        ]
+    );
+    let r1 = xac_push_opt_flag(r0, "--lib", xac_effective_lib_p(opts));
+    let r2 = xac_push_opt_kv(r1, "--lib-prefix", opts.get("lib-prefix"));
+    let r3 = cons((if al_truthy(opts.get("o2")) { "-O2" } else { "-O1" }), r2);
+    let r4 = xac_push_opt_kv(r3, "--file", opts.get("file"));
+    reverse(r4)
+}
+
 /// Build deterministic compiler argv for --out-obj compilation (and --link-* temp object emission).
 pub fn xac_obj_compile_argv(opts: XacOpts, compiler: String, obj_path: String) -> XacStrList {
+    if (al_truthy(opts.get("acr")) && al_truthy(xac_apple_target_p(opts))) {
+        xac_apple_acr_obj_argv(opts, compiler, obj_path)
+    } else {
+        xac_stock_obj_compile_argv(opts, compiler, obj_path)
+    }
+}
+
+/// Build the stock-runtime compiler argv for --out-obj compilation.
+pub fn xac_stock_obj_compile_argv(opts: XacOpts, compiler: String, obj_path: String) -> XacStrList {
     let r0 = reverse(
         vec![
             compiler,
@@ -5589,7 +5620,15 @@ fn xac_do_compile_file_ex(opts: XacOpts, file_p: String, compiler: String, self_
             if opts.get("acr-rt-qos").is_none() {
                 if opts.get("acr-workers").is_none() {
                     if opts.get("no-actor-fastpath").is_none() {
-                        (if (!al_truthy(xac_a64_target_p(opts))) { xac_acr_source_actor_free_p(file_p) } else { None })
+                        if (!al_truthy(xac_a64_target_p(opts))) {
+                            if (!al_truthy(xac_apple_target_p(opts))) {
+                                xac_acr_source_actor_free_p(file_p)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
                     } else {
                         None
                     }
@@ -11329,14 +11368,46 @@ pub fn xac_acr_conflict_err(opts: XacOpts) -> Val {
         } else {
             None
         }
-    } else if al_truthy(xac_apple_target_p(opts)) {
-        cons("compile", concat("--acr is not supported on ", opts.get("target"), " (deferred to Phase 2B)"))
-    } else if (!al_truthy(xac_elf_exe_target_p(opts))) {
+    } else if (al_truthy(xac_apple_target_p(opts)) && (!al_truthy(xac_obj_mode_p(opts)))) {
         cons(
             "compile",
-            concat("--acr is not supported on ", opts.get("target"), " (ACR targets: x86-64-linux, aarch64-linux)")
+            concat("--acr on ", opts.get("target"), " builds a Mach-O object: use --out-obj (or --link-*)")
         )
-    } else if (al_truthy(xac_obj_mode_p(opts)) || al_truthy(opts.get("lib"))) {
+    } else if (al_truthy(xac_apple_target_p(opts)) &&
+        (al_truthy(opts.get("acr-coop")) || al_truthy(opts.get("acr-rt-qos")))) {
+        cons(
+            "compile",
+            concat("--acr-coop and --acr-rt-qos are not supported for ", opts.get("target"), " ACR objects")
+        )
+    } else if (al_truthy(xac_apple_target_p(opts)) &&
+        ((!opts.get("acr-workers").is_none()) || al_truthy(opts.get("no-actor-fastpath")))) {
+        cons(
+            "cli",
+            "--acr-workers / --no-actor-fastpath apply to --acr runs; set ALIEN_ACR_WORKERS in the host process"
+        )
+    } else if (al_truthy(xac_apple_target_p(opts)) &&
+        ((!opts.get("manifest").is_none()) ||
+            (!opts.get("emit-header").is_none()) ||
+            (!opts.get("emit-modulemap").is_none()) ||
+            (!opts.get("minos").is_none()) ||
+            (!opts.get("sdk-version").is_none()))) {
+        cons(
+            "compile",
+            concat("--acr on ", opts.get("target"), " supports only --file, --lib, --lib-prefix and -O2 (emit headers with a stock --out-obj build)")
+        )
+    } else if (al_truthy(xac_apple_target_p(opts)) &&
+        (al_truthy(opts.get("strict-types")) || al_truthy(opts.get("no-typecheck")))) {
+        cons(
+            "compile",
+            concat("--acr on ", opts.get("target"), " does not support --strict-types or --no-typecheck")
+        )
+    } else if ((!al_truthy(xac_apple_target_p(opts))) && (!al_truthy(xac_elf_exe_target_p(opts)))) {
+        cons(
+            "compile",
+            concat("--acr is not supported on ", opts.get("target"), " (ACR targets: x86-64-linux, aarch64-linux, and Apple --out-obj objects)")
+        )
+    } else if ((!al_truthy(xac_apple_target_p(opts))) &&
+        (al_truthy(xac_obj_mode_p(opts)) || al_truthy(opts.get("lib")))) {
         cons("compile", "--acr can only be used with ELF compilation (--file or --aln-manifest)")
     } else if (al_truthy(opts.get("acr-coop")) && al_truthy(opts.get("o2"))) {
         cons("compile", "--acr-coop cannot be combined with -O2")
