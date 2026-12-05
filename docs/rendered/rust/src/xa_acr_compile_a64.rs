@@ -252,13 +252,22 @@ pub fn xa_acr_a64_manifest_for(a64_asm_ir: Val, td: Val) -> Val {
                 asm_roots,
                 xa_append_fast(
                     xa_acr_rt_data_ir(),
-                    xa_append_fast(xa_acr_dio_data_ir(), xa_append_fast(xa_acr_reactor_data_ir(), xa_acr_par_data_ir()))
+                    xa_append_fast(
+                        xa_acr_dio_data_ir(),
+                        xa_append_fast(
+                            xa_acr_reactor_data_ir(),
+                            xa_append_fast(xa_acr_par_data_ir(), xa_acr_uring_data_ir())
+                        )
+                    )
                 ),
                 xa_append_fast(
                     xa_acr_rt_data_labels(),
                     xa_append_fast(
                         xa_acr_dio_data_labels(),
-                        xa_append_fast(xa_acr_reactor_data_labels(), xa_acr_par_data_labels())
+                        xa_append_fast(
+                            xa_acr_reactor_data_labels(),
+                            xa_append_fast(xa_acr_par_data_labels(), xa_acr_uring_data_labels())
+                        )
                     )
                 ),
                 xa_append_fast(
@@ -1010,11 +1019,12 @@ pub fn xa_acr_compile_user_forms_a64(forms: Val, o2_p: Val, preempt_p: Val) -> V
                 )
             );
             let rt_data = xa_be_a64_rt_data_for_opts(bclo_refs_f, None);
+            let data_split = xa_acr_uring_split_data(data_norm);
             let acr_data = cons(
                 vec![sym("align8")],
-                xa_be_a64_x86data_to_a64_loop(xa_acr_a64_patch_max_frame(data_norm, mf, None), None)
+                xa_be_a64_x86data_to_a64_loop(xa_acr_a64_patch_max_frame(head(data_split), mf, None), None)
             );
-            let udata = xa_be_a64_x86data_to_a64_loop(xa_build_user_data(modf), None);
+            let udata = xa_be_a64_x86data_to_a64_loop(xa_append_fast(xa_build_user_data(modf), tail(data_split)), None);
             xa_be_a64_link_acr_packed(code_chunks, rt_data, xa_append_fast(acr_data, udata))
         }
     }
@@ -1292,15 +1302,19 @@ pub fn xa_acr_compile_a64_obj_td(forms: Val, td: Val, o2_p: Val, preempt_p: Val,
                 sym("lbl"),
                 sym("zeros")
             );
+            let data_split = xa_acr_uring_split_data(data_norm);
             let acr_data = cons(
                 vec![sym("align8")],
                 xa_be_a64_x86data_to_a64_loop(
-                    xa_acr_a64_patch_max_frame(data_norm, (if (mf > 4096) { mf } else { 4096 }), None),
+                    xa_acr_a64_patch_max_frame(head(data_split), (if (mf > 4096) { mf } else { 4096 }), None),
                     None
                 )
             );
             let udata0 = xa_be_a64_x86data_to_a64_loop(xa_build_user_data(modf), None);
-            let udata = (if al_truthy(sa_p) { xa_append_fast(udata0, xa_obj_a64_sa_anchor_data()) } else { udata0 });
+            let udata = xa_append_fast(
+                (if al_truthy(sa_p) { xa_append_fast(udata0, xa_obj_a64_sa_anchor_data()) } else { udata0 }),
+                xa_be_a64_x86data_to_a64_loop(tail(data_split), None)
+            );
             let data_all = xa_append_fast(head(rt_split), xa_append_fast(acr_data, udata));
             let exp_csyms = xa_obj_export_c_syms(exps, None);
             let gdefs = if al_truthy(lib_p1) {

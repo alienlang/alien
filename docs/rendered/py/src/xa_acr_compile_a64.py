@@ -252,13 +252,22 @@ def xa_acr_a64_manifest_for(a64_asm_ir, td):
                 asm_roots,
                 xa_append_fast(
                     xa_acr_rt_data_ir(),
-                    xa_append_fast(xa_acr_dio_data_ir(), xa_append_fast(xa_acr_reactor_data_ir(), xa_acr_par_data_ir()))
+                    xa_append_fast(
+                        xa_acr_dio_data_ir(),
+                        xa_append_fast(
+                            xa_acr_reactor_data_ir(),
+                            xa_append_fast(xa_acr_par_data_ir(), xa_acr_uring_data_ir())
+                        )
+                    )
                 ),
                 xa_append_fast(
                     xa_acr_rt_data_labels(),
                     xa_append_fast(
                         xa_acr_dio_data_labels(),
-                        xa_append_fast(xa_acr_reactor_data_labels(), xa_acr_par_data_labels())
+                        xa_append_fast(
+                            xa_acr_reactor_data_labels(),
+                            xa_append_fast(xa_acr_par_data_labels(), xa_acr_uring_data_labels())
+                        )
                     )
                 ),
                 xa_append_fast(
@@ -931,11 +940,12 @@ def xa_acr_compile_user_forms_a64(forms, o2_p, preempt_p):
                 )
             )
             rt_data = xa_be_a64_rt_data_for_opts(bclo_refs_f, None)
+            data_split = xa_acr_uring_split_data(data_norm)
             acr_data = cons(
                 [sym("align8")],
-                xa_be_a64_x86data_to_a64_loop(xa_acr_a64_patch_max_frame(data_norm, mf, None), None)
+                xa_be_a64_x86data_to_a64_loop(xa_acr_a64_patch_max_frame(head(data_split), mf, None), None)
             )
-            udata = xa_be_a64_x86data_to_a64_loop(xa_build_user_data(modf), None)
+            udata = xa_be_a64_x86data_to_a64_loop(xa_append_fast(xa_build_user_data(modf), tail(data_split)), None)
             return xa_be_a64_link_acr_packed(code_chunks, rt_data, xa_append_fast(acr_data, udata))
 
 # Compile user Alien forms with the preemptive AArch64 ACR runtime at -O1 into a packed ELF64.
@@ -1193,15 +1203,19 @@ def xa_acr_compile_a64_obj_td(forms, td, o2_p, preempt_p, lib_p, lib_pfx, nurser
                 sym("lbl"),
                 sym("zeros")
             )
+            data_split = xa_acr_uring_split_data(data_norm)
             acr_data = cons(
                 [sym("align8")],
                 xa_be_a64_x86data_to_a64_loop(
-                    xa_acr_a64_patch_max_frame(data_norm, (mf if (mf > 4096) else 4096), None),
+                    xa_acr_a64_patch_max_frame(head(data_split), (mf if (mf > 4096) else 4096), None),
                     None
                 )
             )
             udata0 = xa_be_a64_x86data_to_a64_loop(xa_build_user_data(modf), None)
-            udata = (xa_append_fast(udata0, xa_obj_a64_sa_anchor_data()) if al_truthy(sa_p) else udata0)
+            udata = xa_append_fast(
+                (xa_append_fast(udata0, xa_obj_a64_sa_anchor_data()) if al_truthy(sa_p) else udata0),
+                xa_be_a64_x86data_to_a64_loop(tail(data_split), None)
+            )
             data_all = xa_append_fast(head(rt_split), xa_append_fast(acr_data, udata))
             exp_csyms = xa_obj_export_c_syms(exps, None)
             gdefs = (
