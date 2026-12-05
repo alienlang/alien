@@ -1489,7 +1489,8 @@ static const char RT_CUDA_PLAN_RECSYS_PTX[] =
     "  setp.eq.s32 %p12, %r3, 2; @!%p12 bra HF_BOK;\n"
     "  setp.ne.s32 %p13, %r6, 0; selp.b32 %r21, %r0, 1, %p13; selp.b32 %r23, %r13, 0, %p13;\n"
     "  setp.ne.s32 %p14, %r5, 0; selp.b32 %r24, %r14, 0, %p14;\n"
-    "  mad.lo.s32 %r24, %r24, %r21, %r23; cvt.s64.s32 %rd15, %r24;\n"
+    /* Dense bias block b * H + h in 64 bits: B * H can exceed INT32_MAX. */
+    "  mul.wide.u32 %rd15, %r24, %r21; cvt.u64.u32 %rd16, %r23; add.u64 %rd15, %rd15, %rd16;\n"
     "  mul.lo.s64 %rd16, %rd14, %rd14; mul.lo.s64 %rd15, %rd15, %rd16; shl.b64 %rd15, %rd15, 2;\n"
     "  add.s64 %rd13, %rd4, %rd15; add.s64 %rd42, %rd41, %rd15;\n"
     "HF_BOK:\n"
@@ -2140,7 +2141,8 @@ static const char RT_CUDA_PLAN_RECSYS_PTX[] =
     "  setp.eq.s32 %p12, %r3, 2; @!%p12 bra HQ_BOK;\n"
     "  setp.ne.s32 %p13, %r6, 0; selp.b32 %r21, %r0, 1, %p13; selp.b32 %r23, %r13, 0, %p13;\n"
     "  setp.ne.s32 %p14, %r5, 0; selp.b32 %r24, %r14, 0, %p14;\n"
-    "  mad.lo.s32 %r24, %r24, %r21, %r23; cvt.s64.s32 %rd15, %r24;\n"
+    /* Dense bias block b * H + h in 64 bits: B * H can exceed INT32_MAX. */
+    "  mul.wide.u32 %rd15, %r24, %r21; cvt.u64.u32 %rd16, %r23; add.u64 %rd15, %rd15, %rd16;\n"
     "  mul.lo.s64 %rd16, %rd14, %rd14; mul.lo.s64 %rd15, %rd15, %rd16; shl.b64 %rd15, %rd15, 2;\n"
     "  add.s64 %rd13, %rd4, %rd15; add.s64 %rd42, %rd41, %rd15;\n"
     "HQ_BOK:\n"
@@ -2889,7 +2891,8 @@ static const char RT_CUDA_PLAN_RECSYS_PTX[] =
     "  setp.eq.s32 %p12, %r3, 2; @!%p12 bra HK_BOK;\n"
     "  setp.ne.s32 %p13, %r6, 0; selp.b32 %r21, %r0, 1, %p13; selp.b32 %r23, %r13, 0, %p13;\n"
     "  setp.ne.s32 %p14, %r5, 0; selp.b32 %r24, %r14, 0, %p14;\n"
-    "  mad.lo.s32 %r24, %r24, %r21, %r23; cvt.s64.s32 %rd15, %r24;\n"
+    /* Dense bias block b * H + h in 64 bits: B * H can exceed INT32_MAX. */
+    "  mul.wide.u32 %rd15, %r24, %r21; cvt.u64.u32 %rd16, %r23; add.u64 %rd15, %rd15, %rd16;\n"
     "  mul.lo.s64 %rd16, %rd14, %rd14; mul.lo.s64 %rd15, %rd15, %rd16; shl.b64 %rd15, %rd15, 2;\n"
     "  add.s64 %rd13, %rd4, %rd15; add.s64 %rd42, %rd41, %rd15;\n"
     "HK_BOK:\n"
@@ -4252,6 +4255,10 @@ typedef struct RtCudaScratch {
     CUdeviceptr ptr;
     size_t bytes;
     bool dirty; /* a failed launch may have left nonzero gradient rows: re-zero on next use */
+    /* Gradient window [zoff, zoff + zbytes) the last executed zeroing cleared (zbytes 0: none). The
+     * update kernel keeps it zero, but another index count moves the window onto bytes the hash
+     * keys (-1 fill, read back as NaN gradients), values or row lists used, so it is re-zeroed. */
+    size_t zoff, zbytes;
 } RtCudaScratch;
 
 static void rt_cuda_scratch_release(RtState *st, RtCudaScratch *sc) {
@@ -4262,6 +4269,8 @@ static void rt_cuda_scratch_release(RtState *st, RtCudaScratch *sc) {
     sc->ptr = 0;
     sc->bytes = 0;
     sc->dirty = false;
+    sc->zoff = 0;
+    sc->zbytes = 0;
 }
 
 /* Grows sc to at least need bytes (never during capture). *fresh reports a new allocation. */
@@ -4282,6 +4291,8 @@ static bool rt_cuda_scratch_ensure(RtState *st, RtCudaScratch *sc, size_t need, 
     sc->ptr = p;
     sc->bytes = need ? need : 1;
     sc->dirty = false;
+    sc->zoff = 0;
+    sc->zbytes = 0;
     *fresh = true;
     return true;
 }
@@ -4485,7 +4496,8 @@ static bool rt_cuda_op_tbe_quant_pack(RtState *st, const RtSlot *w, int64_t rows
  * ps != NULL (plan mode) the hash / gradient scratch is plan-owned and persistent so a captured
  * graph replays against stable addresses, and cnt_h receives the i64 active-row count (the
  * plan op's output); with ps == NULL (direct verb) a temporary slot holds scratch and count.
- * The gradient rows are kept zero between calls by the update kernel itself. */
+ * The update kernel keeps the gradient rows zero between calls; a run whose index count moves
+ * the gradient window (ps->zoff / zbytes) clears the new window first. */
 static bool rt_cuda_op_tbe_bwd_adagrad(RtState *st, RtSlot *w, RtSlot *acc, const RtSlot *dout,
                                        const RtSlot *ro, const RtSlot *idx, const RtSlot *bo, const RtSlot *psw,
                                        int64_t B, int64_t T, int64_t D, double lr, double eps, double wd,
@@ -4546,7 +4558,7 @@ static bool rt_cuda_op_tbe_bwd_adagrad(RtState *st, RtSlot *w, RtSlot *acc, cons
         bool fresh = false;
         if (!rt_cuda_scratch_ensure(st, ps, total, &fresh, errcode, errbuf, errsz)) return false;
         base = ps->ptr;
-        need_zero = fresh || ps->dirty;
+        need_zero = fresh || ps->dirty || ps->zoff != a_grads || ps->zbytes != gbytes;
     } else {
         tmp_slot = rt_alloc_slot_ex(st, DT_U8, (int64_t)total, false, &tmp_h, errbuf, errsz);
         if (tmp_slot < 0) return rt_cuda_plan_err(errcode, NULL, 0, "ERR_OOM", "");
@@ -4569,7 +4581,12 @@ static bool rt_cuda_op_tbe_bwd_adagrad(RtState *st, RtSlot *w, RtSlot *acc, cons
               (p_cnt == base + a_cnt || rt_pr_memset32(st, p_cnt, 0u, 2u, errcode, errbuf, errsz));
     if (ok && need_zero) {
         ok = rt_pr_memset32(st, p_grads, 0u, gbytes / 4u, errcode, errbuf, errsz);
-        if (ok && ps) ps->dirty = false;
+        /* Only an executed clear proves the window zero; a recorded one runs with every replay. */
+        if (ok && ps && !st->cu.is_capturing) {
+            ps->dirty = false;
+            ps->zoff = a_grads;
+            ps->zbytes = gbytes;
+        }
     }
     /* The plan's pre-capture warm-up only reserves buffers: the first graph launch applies the update. */
     bool run = ok && !st->plan_warmup_dry && tb > 0 && rows_cap > 0;
@@ -4827,13 +4844,16 @@ static bool rt_cuda_op_gemm_epi(RtState *st, const char *act_str, const RtSlot *
 static bool rt_cuda_op_p2j_bsearch(RtState *st, const RtSlot *dense, const RtSlot *offsets,
                                    int64_t B, int64_t max_len, int64_t D, int64_t L,
                                    uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
-    int64_t bm = 0, bmd = 0, ld = 0;
+    int64_t bm = 0, bmd = 0, ld = 0, lbytes = 0;
+    /* An output beyond the slot byte limit (L = 2^62) is refused before any allocation. */
     if (!dense || !offsets || !dense->is_cuda || !offsets->is_cuda ||
         (dense->dtype != DT_F32 && dense->dtype != DT_F64 && dense->dtype != DT_I32 && dense->dtype != DT_I64) ||
         !rt_pr_idx_dt(offsets->dtype) ||
         B < 0 || max_len < 0 || D <= 0 || L < 0 || B >= offsets->numel ||
         __builtin_mul_overflow(B, max_len, &bm) || __builtin_mul_overflow(bm, D, &bmd) ||
-        __builtin_mul_overflow(L, D, &ld) || dense->numel < bmd)
+        __builtin_mul_overflow(L, D, &ld) || dense->numel < bmd ||
+        __builtin_mul_overflow(ld, (int64_t)rt_dtype_size(dense->dtype), &lbytes) ||
+        (uint64_t)lbytes > RT_MAX_SLOT_BYTES)
         return rt_cuda_plan_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "invalid CUDA padded_to_jagged args");
     if (!rt_cuda_ensure_plan_recsys_mod(st, errcode, errbuf, errsz)) return false;
     int slot = rt_alloc_slot_ex(st, dense->dtype, ld, false, out_h, errbuf, errsz);
