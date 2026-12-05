@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 877 fns, 0 structs | 107 effectful]
+// [Alien pure view (js) | 903 fns, 0 structs | 107 effectful]
 // effects: sys-exec=2, xa-jit-call=3, io=5
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -1757,18 +1757,17 @@ function xaParPreinternCaseCls(cls, mod, stk) {
   }
 }
 
-/** Read a pair head only when its length could match a special literal form. */
+/**
+ * Classify a pair head for pre-interning: 1 for `quote`, 2 for `case`, else 0 (symbols are interned lowercased,
+ * so comparing the head symbol with `eq` matches the downcased-name test without building strings).
+ */
 function xaParPreinternHead(hd) {
-  if (symbolp(hd)) {
-    const s = String(hd);
-    const n = al_len(s);
-    if (((n === 4n) || (n === 5n))) {
-      return stringDowncase(s);
-    } else {
-      return "";
-    }
+  if (al_eq(hd, sym("quote"))) {
+    return 1n;
+  } else if (al_eq(hd, sym("case"))) {
+    return 2n;
   } else {
-    return "";
+    return 0n;
   }
 }
 
@@ -1786,7 +1785,7 @@ function xaParPreinternNode(cur, rem, mod) {
     const hd = head(cur);
     const tl = tail(cur);
     const name = xaParPreinternHead(hd);
-    if (al_equal(name, "quote")) {
+    if ((name === 1n)) {
       return xaParPreinternLoop(rem, (
         pairp(tl)
           ? (() => {
@@ -1807,7 +1806,7 @@ function xaParPreinternNode(cur, rem, mod) {
           })()
           : mod
       ));
-    } else if ((al_equal(name, "case") && pairp(tl))) {
+    } else if (((name === 2n) && pairp(tl))) {
       const pr = xaParPreinternCaseCls(tail(tl), mod, cons(head(tl), rem));
       return xaParPreinternLoop(tail(pr), head(pr));
     } else {
@@ -11665,18 +11664,19 @@ function xaAirHookMaskSym(sn0, mask) {
   }
 }
 
-/** Walk expanded forms only until all requested hooks are found. Keep the active subtree out of the worklist. */
-function xaAirHookMaskWalk(x, stk, mask, want) {
+/** Walk expanded forms until all requested hooks are found, caching each symbol's name-only bits in `memo`. */
+function xaAirHookMaskWalk(x, stk, mask, want, memo) {
   if (((mask & want) === want)) {
     return mask;
   } else if (pairp(x)) {
-    return xaAirHookMaskWalk(head(x), cons(tail(x), stk), mask, want);
+    return xaAirHookMaskWalk(head(x), cons(tail(x), stk), mask, want, memo);
   } else {
-    const next = (symbolp(x) ? xaAirHookMaskSym(stringDowncase(String(x)), mask) : mask);
+    const hit = ((symbolp(x) && (!(x === null))) ? memo.get(x) : 0n);
+    const bits = ((hit === null) ? xaAirHookMaskSym(String(x), 0n) : hit);
     if ((stk === null)) {
-      return next;
+      return (mask | bits);
     } else {
-      return xaAirHookMaskWalk(head(stk), tail(stk), next, want);
+      return xaAirHookMaskWalk(head(stk), tail(stk), (mask | bits), want, ((hit === null) ? mapPut(memo, x, bits) : memo));
     }
   }
 }
@@ -11686,7 +11686,7 @@ function xaAirNeededHookMask(forms, noStdHooksP, hasUserStd) {
   if (al_truthy(hasUserStd)) {
     return 0n;
   } else {
-    return xaAirHookMaskWalk(forms, null, 0n, (al_truthy(noStdHooksP) ? 96n : 117n));
+    return xaAirHookMaskWalk(forms, null, 0n, (al_truthy(noStdHooksP) ? 96n : 117n), new Map());
   }
 }
 
@@ -11702,7 +11702,7 @@ function xaAirHasApplyLoop(stk) {
   } else {
     const e = head(stk);
     const rem = tail(stk);
-    if ((symbolp(e) && al_equal(stringDowncase(String(e)), "apply"))) {
+    if (al_eq(e, sym("apply"))) {
       return true;
     } else if (pairp(e)) {
       return xaAirHasApplyLoop(cons(head(e), cons(tail(e), rem)));
@@ -15779,12 +15779,551 @@ function xaAirM4bTrampolineIr() {
   );
 }
 
+/**
+ * Smallest cons-cell count for which a quoted datum skips startup construction and ships as a lazily fixed static
+ * image; it is far above every quote of the tools and benchmarks, so only compiler-sized runtime ASTs qualify.
+ */
+function xaQsMinCells() {
+  return 1024n;
+}
+
+/** True for the `__xa_vec_lit` / `__xa_map_lit` heads that make a quoted pair a vector or map literal. */
+function xaQsMarkerP(hd) {
+  return (
+    symbolp(hd)
+      ? (
+        (!(hd === null))
+          ? (() => {
+            const s = String(hd);
+            return (al_equal(s, "__xa_vec_lit") || al_equal(s, "__xa_map_lit"));
+          })()
+          : null
+      )
+      : null
+  );
+}
+
+/**
+ * Count the cons cells of the quoted data on the work stack `stk` while every atom has a static encoding (nil,
+ * numbers, strings, symbols); -1 at the first vector or map literal or other value.
+ */
+function xaQsCellsLoop(stk, n) {
+  if ((stk === null)) {
+    return n;
+  } else {
+    const x = head(stk);
+    const rem = tail(stk);
+    if ((x === null)) {
+      return xaQsCellsLoop(rem, n);
+    } else if (pairp(x)) {
+      if (al_truthy(xaQsMarkerP(head(x)))) {
+        return -1n;
+      } else {
+        return xaQsCellsLoop(cons(head(x), cons(tail(x), rem)), al_wrap((n + 1n)));
+      }
+    } else if ((numberp(x) || f64p(x) || stringp(x) || symbolp(x))) {
+      return xaQsCellsLoop(rem, n);
+    } else {
+      return -1n;
+    }
+  }
+}
+
+/**
+ * True when quoted datum `qv` ships as a lazily fixed static image: an encodable pair of at least
+ * `xa-qs-min-cells` cells.
+ */
+function xaQsStaticP(qv) {
+  return (pairp(qv) && al_bool((xaQsCellsLoop([qv], 0n) >= xaQsMinCells())));
+}
+
+/**
+ * `(slot-label . descriptor-label)` pairs for the static quotes one function compile added to the quote list `qs`
+ * (its entries in front of the pre-compile list `old`).
+ */
+function xaQsNewLbls(qs, old, mod, acc) {
+  if (((qs === null) || al_eq(qs, old))) {
+    return acc;
+  } else {
+    const ent = head(qs);
+    return xaQsNewLbls(tail(qs), old, mod, (
+      al_truthy(xaQsStaticP(tail(ent)))
+        ? cons(cons(xaObjSym("xq_", head(ent), mod), xaObjSym("xqd_", head(ent), mod)), acc)
+        : acc
+    ));
+  }
+}
+
+/** Descriptor label paired with static quote slot label `s` in `lbls`, else nil. */
+function xaQsLblDesc(s, lbls) {
+  if ((lbls === null)) {
+    return null;
+  } else if (al_equal(s, head(head(lbls)))) {
+    return tail(head(lbls));
+  } else {
+    return xaQsLblDesc(s, tail(lbls));
+  }
+}
+
+/** Descriptor label of the first static quote slot among an instruction's operands `ops`, else nil. */
+function xaQsInsDesc(ops, lbls) {
+  if ((!pairp(ops))) {
+    return null;
+  } else if (stringp(head(ops))) {
+    const d = xaQsLblDesc(head(ops), lbls);
+    if ((d === null)) {
+      return xaQsInsDesc(tail(ops), lbls);
+    } else {
+      return d;
+    }
+  } else {
+    return xaQsInsDesc(tail(ops), lbls);
+  }
+}
+
+/**
+ * Rewrite one function's final IR so every instruction touching a static quote slot first runs
+ * `push rdi; lea rdi, [descriptor]; call xa_qs_chk; pop rdi`, which leaves the flags and all registers intact.
+ */
+function xaQsRewriteIr(ir, lbls, acc) {
+  if ((ir === null)) {
+    return reverse(acc);
+  } else {
+    const ins = head(ir);
+    const d = (pairp(ins) ? xaQsInsDesc(tail(ins), lbls) : null);
+    return xaQsRewriteIr(tail(ir), lbls, cons(
+      ins,
+      (
+        (d === null)
+          ? acc
+          : cons([19n, 7n], cons([9n, "xa_qs_chk"], cons([15n, 7n, d], cons([18n, 7n], acc))))
+      )
+    ));
+  }
+}
+
+/**
+ * Shared source-table index for `lbl`, returning #(word nidx back st) with the field word `(index << 3) | tag`;
+ * `st` is #(mod src-map src-rev nsrc header-word).
+ */
+function xaQsSrcWord(lbl, tag, nidx, back, st) {
+  const hit = xaSbGetVal(lbl, al_at(st, 1n));
+  if ((hit === null)) {
+    const idx = al_at(st, 3n);
+    return [
+      (al_wrap((idx << 3n)) | tag),
+      nidx,
+      back,
+      [
+        al_at(st, 0n),
+        xaSbPut(lbl, idx, al_at(st, 1n)),
+        cons(lbl, al_at(st, 2n)),
+        al_wrap((idx + 1n)),
+        al_at(st, 4n)
+      ]
+    ];
+  } else {
+    return [(al_wrap((hit << 3n)) | tag), nidx, back, st];
+  }
+}
+
+/**
+ * Encode one image field: a pair takes the next cell index (queued on `back`), nil and fixnums are literal words,
+ * and other atoms become source placeholders (interning symbols, strings and bignums exactly like
+ * `xa-init-preintern-qval`, and adding one eager quote per f64 atom). Returns #(word nidx back st).
+ */
+function xaQsEnc(x, nidx, back, st) {
+  if ((x === null)) {
+    return [7n, nidx, back, st];
+  } else if (pairp(x)) {
+    return [al_wrap((al_wrap((nidx * 24n)) + 1n)), al_wrap((nidx + 1n)), cons(x, back), st];
+  } else if (f64p(x)) {
+    const pr = xaCmodAddQuote(x, al_at(st, 0n));
+    return xaQsSrcWord(xaObjSym("xq_", head(pr), tail(pr)), 2n, nidx, back, mapPut(st, 0n, tail(pr)));
+  } else if (numberp(x)) {
+    if (al_truthy(xaFixnumFits(x))) {
+      return [(x * 8n), nidx, back, st];
+    } else {
+      const pr = xaCmodInternBig(String(x), al_at(st, 0n));
+      return xaQsSrcWord(xaObjSym("xbig_", head(pr), tail(pr)), 2n, nidx, back, mapPut(st, 0n, tail(pr)));
+    }
+  } else if (stringp(x)) {
+    if ((al_len(x) === 0n)) {
+      return xaQsSrcWord("rt_val_empty_str", 2n, nidx, back, st);
+    } else {
+      const pr = xaCmodInternStr(x, al_at(st, 0n));
+      return xaQsSrcWord(xaObjSym("xstr_", head(pr), tail(pr)), 4n, nidx, back, mapPut(st, 0n, tail(pr)));
+    }
+  } else {
+    const low = stringDowncase(String(x));
+    if (al_equal(low, "t")) {
+      return xaQsSrcWord("rt_val_t", 2n, nidx, back, st);
+    } else {
+      const pr = xaCmodInternSym(low, al_at(st, 0n));
+      return xaQsSrcWord(xaObjSym("xsym_", head(pr), tail(pr)), 2n, nidx, back, mapPut(st, 0n, tail(pr)));
+    }
+  }
+}
+
+/**
+ * Little-endian 8-byte image word for `w`; a tagged fixnum word may leave the fixnum range, so wide values are
+ * split into two's-complement 32-bit halves exactly like `xa-push-u64-raw`.
+ */
+function xaQsWordBytes(w) {
+  if (((w >= -1152921504606846976n) && (w <= 1152921504606846975n))) {
+    return bytesU64(w);
+  } else {
+    const lo = al_mod(w, 4294967296n);
+    const hi = al_mod(al_div((w - lo), 4294967296n), 4294967296n);
+    return bytesConcat([bytesU32(lo), bytesU32(hi)]);
+  }
+}
+
+/**
+ * Emit image cells in index order from the FIFO `front` / `back` (back reversed) of queued pairs, returning
+ * #(reversed-8-byte-words next-cell-index st); each cell is the pair header word, its car and its cdr.
+ */
+function xaQsImgLoop(front, back, nidx, acc, st) {
+  if (pairp(front)) {
+    const p = head(front);
+    const rc = xaQsEnc(head(p), nidx, back, st);
+    const rd = xaQsEnc(tail(p), al_at(rc, 1n), al_at(rc, 2n), al_at(rc, 3n));
+    const st2 = al_at(rd, 3n);
+    return xaQsImgLoop(tail(front), al_at(rd, 2n), al_at(rd, 1n), cons(xaQsWordBytes(al_at(rd, 0n)), cons(xaQsWordBytes(al_at(rc, 0n)), cons(al_at(st2, 4n), acc))), st2);
+  } else if (pairp(back)) {
+    return xaQsImgLoop(reverse(back), null, nidx, acc, st);
+  } else {
+    return [acc, nidx, st];
+  }
+}
+
+/**
+ * Encode every static quote of `sq` (`(qid . datum)` entries in emission order, root pair at cell 0), returning
+ * #(image-records st) with forward `(qid bytes ncells)` records.
+ */
+function xaQsImagesLoop(sq, acc, st) {
+  if ((sq === null)) {
+    return [reverse(acc), st];
+  } else {
+    const ent = head(sq);
+    const r = xaQsImgLoop([tail(ent)], null, 1n, null, st);
+    return xaQsImagesLoop(tail(sq), cons([head(ent), bytesConcat(reverse(al_at(r, 0n))), al_at(r, 1n)], acc), al_at(r, 2n));
+  }
+}
+
+/** Static quote entries of the emission-ordered quote list `rquos`, kept in order. */
+function xaQsStaticQuos(rquos, acc) {
+  if ((rquos === null)) {
+    return reverse(acc);
+  } else if (al_truthy(xaQsStaticP(tail(head(rquos))))) {
+    return xaQsStaticQuos(tail(rquos), cons(head(rquos), acc));
+  } else {
+    return xaQsStaticQuos(tail(rquos), acc);
+  }
+}
+
+/** True when quote id `qid` belongs to one of the static entries `sq`. */
+function xaQsQidInP(qid, sq) {
+  if ((sq === null)) {
+    return null;
+  } else if (al_equal(qid, head(head(sq)))) {
+    return true;
+  } else {
+    return xaQsQidInP(qid, tail(sq));
+  }
+}
+
+/** The emission-ordered quote list `rquos` without the static entries `sq`: the quotes `xa_init_program` builds. */
+function xaQsEagerQuos(rquos, sq, acc) {
+  if ((rquos === null)) {
+    return reverse(acc);
+  } else if (al_truthy(xaQsQidInP(head(head(rquos)), sq))) {
+    return xaQsEagerQuos(tail(rquos), sq, acc);
+  } else {
+    return xaQsEagerQuos(tail(rquos), sq, cons(head(rquos), acc));
+  }
+}
+
+/** Prepend the 8-aligned image records of `imgs` onto the reversed data accumulator `acc`. */
+function xaQsImgItems(imgs, mod, acc) {
+  if ((imgs === null)) {
+    return acc;
+  } else {
+    const im = head(imgs);
+    return xaQsImgItems(tail(imgs), mod, cons([48n, nth(1n, im)], cons([0n, xaObjSym("xqi_", head(im), mod)], cons([50n], acc))));
+  }
+}
+
+/** Prepend one 40-byte descriptor per image (flag, spin lock, image address, cell count, quote slot address). */
+function xaQsDescItems(imgs, mod, acc) {
+  if ((imgs === null)) {
+    return acc;
+  } else {
+    const qid = head(head(imgs));
+    return xaQsDescItems(tail(imgs), mod, (() => {
+      const __th_1 = acc;
+      const __th_2 = cons([0n, xaObjSym("xqd_", qid, mod)], __th_1);
+      const __th_3 = cons([46n, 0n], __th_2);
+      const __th_4 = cons([46n, 0n], __th_3);
+      const __th_5 = cons([47n, xaObjSym("xqi_", qid, mod)], __th_4);
+      const __th_6 = cons([46n, nth(2n, head(imgs))], __th_5);
+      return cons([47n, xaObjSym("xq_", qid, mod)], __th_6);
+    })());
+  }
+}
+
+/** Prepend the source table entries (labels in index order) onto `acc`. */
+function xaQsSrcItems(lbls, acc) {
+  if ((lbls === null)) {
+    return acc;
+  } else {
+    return xaQsSrcItems(tail(lbls), cons([47n, head(lbls)], acc));
+  }
+}
+
+/**
+ * User-data records of the static images, appended after the ordinary user data: images, descriptors and the
+ * source table, bracketed by the `xa_qs_lo` / `xa_qs_hi` range that the startup pre-COW helper write-faults.
+ */
+function xaQsData(imgs, srcs, mod) {
+  return reverse(
+    (() => {
+      const __th_1 = [[0n, "xa_qs_lo"], [50n]];
+      const __th_2 = xaQsImgItems(imgs, mod, __th_1);
+      const __th_3 = cons([50n], __th_2);
+      const __th_4 = xaQsDescItems(imgs, mod, __th_3);
+      const __th_5 = cons([0n, "xa_qs_src"], __th_4);
+      const __th_6 = xaQsSrcItems(srcs, __th_5);
+      return cons([0n, "xa_qs_hi"], __th_6);
+    })()
+  );
+}
+
+/**
+ * Append one field fix of `xa_qs_fix` for the word at `[rdx+off]` (rsi = image base, r8 = source table): tag 1
+ * relocates a cell pointer, tag 2 loads the source slot, tag 4 tags the source string address; other words stay.
+ */
+function xaQsFixFieldIr(off, sfx, acc) {
+  const la = (".Lxa_qs_fa" + sfx);
+  const lb = (".Lxa_qs_fb" + sfx);
+  const le = (".Lxa_qs_fe" + sfx);
+  return xaAsm(
+    acc,
+    movRm(0n, 2n, off),
+    movRr(9n, 0n),
+    andRi(9n, 7n),
+    cmpRi(9n, 1n),
+    jcc("ne", la),
+    addRr(0n, 6n),
+    movMr(2n, off, 0n),
+    jmp(le),
+    label(la),
+    cmpRi(9n, 2n),
+    jcc("ne", lb),
+    shrRi(0n, 3n),
+    movRx64(0n, 8n, 0n),
+    movRm(0n, 0n, 0n),
+    movMr(2n, off, 0n),
+    jmp(le),
+    label(lb),
+    cmpRi(9n, 4n),
+    jcc("ne", le),
+    shrRi(0n, 3n),
+    movRx64(0n, 8n, 0n),
+    addRi(0n, 2n),
+    movMr(2n, off, 0n),
+    label(le)
+  );
+}
+
+/**
+ * Raw `xa_qs_chk` / `xa_qs_fix` routines (forward IR). `xa_qs_chk` (rdi = descriptor) returns at once when the
+ * descriptor flag is set; otherwise it takes the descriptor's spin lock, runs `xa_qs_fix` unless another thread
+ * already did, publishes the flag and unlocks, saving the flags and every register it touches. `xa_qs_fix` fixes
+ * every car and cdr of the image, then stores the tagged root (image + 1) into the quote slot.
+ */
+function xaQsRoutinesIr() {
+  const pushfq = bytesByte(156n);
+  const popfq = bytesByte(157n);
+  const a0 = xaAsm(
+    null,
+    label("xa_qs_chk"),
+    ascii(pushfq),
+    push(0n),
+    movRm(0n, 7n, 0n),
+    testRr(0n, 0n),
+    jcc("e", ".Lxa_qs_slow"),
+    pop(0n),
+    ascii(popfq),
+    ret(),
+    label(".Lxa_qs_slow"),
+    push(1n),
+    push(2n),
+    push(6n),
+    push(8n),
+    push(9n),
+    push(10n),
+    push(11n),
+    label(".Lxa_qs_retry"),
+    movRm(0n, 7n, 0n),
+    testRr(0n, 0n),
+    jcc("ne", ".Lxa_qs_out"),
+    movRi(0n, 0n),
+    movRi(1n, 1n),
+    lockCmpxchgMr(7n, 8n, 1n),
+    jcc("ne", ".Lxa_qs_spin"),
+    movRm(0n, 7n, 0n),
+    testRr(0n, 0n),
+    jcc("ne", ".Lxa_qs_unlock"),
+    call("xa_qs_fix"),
+    movRi(0n, 1n),
+    movMr(7n, 0n, 0n),
+    label(".Lxa_qs_unlock"),
+    movRi(0n, 0n),
+    movMr(7n, 8n, 0n),
+    jmp(".Lxa_qs_out"),
+    label(".Lxa_qs_spin"),
+    pause(),
+    jmp(".Lxa_qs_retry"),
+    label(".Lxa_qs_out"),
+    pop(11n),
+    pop(10n),
+    pop(9n),
+    pop(8n),
+    pop(6n),
+    pop(2n),
+    pop(1n),
+    pop(0n),
+    ascii(popfq),
+    ret(),
+    label("xa_qs_fix"),
+    movRm(6n, 7n, 16n),
+    movRm(1n, 7n, 24n),
+    leaRm(2n, 6n, 8n),
+    leaRip(8n, "xa_qs_src"),
+    label(".Lxa_qs_cell"),
+    testRr(1n, 1n),
+    jcc("e", ".Lxa_qs_done")
+  );
+  const a1 = xaQsFixFieldIr(8n, "d", xaQsFixFieldIr(0n, "a", a0));
+  return reverse(
+    xaAsm(
+      a1,
+      addRi(2n, 24n),
+      subRi(1n, 1n),
+      jmp(".Lxa_qs_cell"),
+      label(".Lxa_qs_done"),
+      movRm(0n, 7n, 32n),
+      leaRm(9n, 6n, 1n),
+      movMr(0n, 0n, 9n),
+      ret()
+    )
+  );
+}
+
+/**
+ * Startup IR run first in `xa_init_program` when static images exist (skipped for sandbox workers and under
+ * ALIEN_NO_PREFAULT=1): a kind-1 runtime helper write-faults the image range `[xa_qs_lo, xa_qs_hi)` with
+ * value-preserving CAS, and, because the small init program no longer trips the runtime's own init-time prefault
+ * (`rt_w1s_init_code_span` is 0), a second helper prefaults the fresh nursery the compile allocates into
+ * (`rt_nur_rsv_base` + 512 KiB up to nursery size + 1 MiB, capped at the reservation end and 64 MiB).
+ */
+function xaQsPrefaultIr(envlbl) {
+  return reverse(
+    xaAsm(
+      null,
+      movRrip(0n, "rt_opt_sbworker"),
+      cmpRi(0n, 0n),
+      jcc("ne", ".Lxa_qs_pf_done"),
+      leaRip(7n, envlbl),
+      addRi(7n, 2n),
+      movRi(6n, 18n),
+      call("rt_w1s_env_flag1"),
+      cmpRi(0n, 0n),
+      jcc("ne", ".Lxa_qs_pf_done"),
+      call("rt_w1s_init_code_span"),
+      cmpRi(0n, 0n),
+      jcc("ne", ".Lxa_qs_pf_img"),
+      movRrip(6n, "rt_nur_rsv_base"),
+      cmpRi(6n, 0n),
+      jcc("e", ".Lxa_qs_pf_img"),
+      movRgs(2n, 32n),
+      addRr(2n, 6n),
+      addRi(2n, 1048576n),
+      addRi(6n, 524288n),
+      movRrip(0n, "rt_nur_rsv_end"),
+      cmpRr(2n, 0n),
+      jcc("be", ".Lxa_qs_pf_e1"),
+      movRr(2n, 0n),
+      label(".Lxa_qs_pf_e1"),
+      movRr(0n, 6n),
+      addRi(0n, 67108864n),
+      cmpRr(2n, 0n),
+      jcc("be", ".Lxa_qs_pf_e2"),
+      movRr(2n, 0n),
+      label(".Lxa_qs_pf_e2"),
+      cmpRr(6n, 2n),
+      jcc("ae", ".Lxa_qs_pf_img"),
+      movRi(7n, 1n),
+      call("rt_w1s_helper_spawn"),
+      label(".Lxa_qs_pf_img"),
+      movRi(7n, 1n),
+      leaRip(6n, "xa_qs_lo"),
+      leaRip(2n, "xa_qs_hi"),
+      call("rt_w1s_helper_spawn"),
+      label(".Lxa_qs_pf_done")
+    )
+  );
+}
+
+/**
+ * `xa-air-m4b-compile-init-program` for the par-fused M4b paths, whose workers rewrote every static quote slot load
+ * (`xa-qs-rewrite-ir`). Returns `((cmod . sst) . qs-data)`: static quotes are left out of `xa_init_program` (their
+ * atoms are interned and each f64 atom gets an eager quote), the startup prefault IR and the `xa_qs_*` routines are
+ * added, and `qs-data` holds the image records for `xa-air-m4b-user-data-qs`. Without static quotes the result is
+ * exactly the plain init program with nil data.
+ */
+function xaAirM4bCompileInitProgramQs(cmod, topFn, sst) {
+  const qmod0 = xaCmodUpd(cmod, _code, null, _cold, null);
+  const sq = xaQsStaticQuos(reverse(xaCmodXcmquos(qmod0)), null);
+  if ((sq === null)) {
+    return cons(xaAirM4bInitProgramCore(qmod0, reverse(xaCmodXcmquos(qmod0)), topFn, sst, null), null);
+  } else {
+    const st0 = [qmod0, new Map(), null, 0n, bytesU64(6152n)];
+    const ir = xaQsImagesLoop(sq, null, st0);
+    const st1 = al_at(ir, 1n);
+    const epr = xaCmodInternStr("ALIEN_NO_PREFAULT=", al_at(st1, 0n));
+    const qmod1 = tail(epr);
+    const preIr = xaQsPrefaultIr(xaObjSym("xstr_", head(epr), qmod1));
+    const eager = xaQsEagerQuos(reverse(xaCmodXcmquos(qmod1)), sq, null);
+    const ipr = xaAirM4bInitProgramCore(qmod1, eager, topFn, sst, preIr);
+    const sst2 = xaStreamAddIr(xaQsRoutinesIr(), 4194304n, tail(ipr));
+    return cons(cons(head(ipr), sst2), xaQsData(al_at(ir, 0n), reverse(al_at(st1, 2n)), qmod1));
+  }
+}
+
+/** `xa-build-user-data` followed by the static image records `qsd` (nil when the module has none). */
+function xaAirM4bUserDataQs(mod, qsd) {
+  if ((qsd === null)) {
+    return xaBuildUserData(mod);
+  } else {
+    return xaAppendFast(xaBuildUserData(mod), qsd);
+  }
+}
+
 /** Compile `xa_init_program` for M4b ELF binaries, honoring `rt_opt_sbworker` skip and 16-byte stack alignment. */
 function xaAirM4bCompileInitProgram(cmod, topFn, sst) {
+  const qmod0 = xaCmodUpd(cmod, _code, null, _cold, null);
+  return xaAirM4bInitProgramCore(qmod0, reverse(xaCmodXcmquos(qmod0)), topFn, sst, null);
+}
+
+/**
+ * Init program body over the code-reset module `qmod0`, building the emission-ordered quotes `rquos`; the forward
+ * IR `pre-ir` runs right after the prologue, before symbol interning.
+ */
+function xaAirM4bInitProgramCore(qmod0, rquos, topFn, sst, preIr) {
   const initregs = [3n, 14n, 15n];
   const ctx0 = makeXaFnctx("", "", null, null, 0n, 0n, null, null, null, null, null, initregs, 0n, null);
-  const qmod0 = xaCmodUpd(cmod, _code, null, _cold, null);
-  const rquos = reverse(xaCmodXcmquos(qmod0));
   if ((xaListLen(rquos) >= 16n)) {
     const pi = xaInitPreinternQuotes(rquos, 0n, 0n, 0n, null, qmod0);
     const maxs = nth(0n, pi);
@@ -15796,7 +16335,7 @@ function xaAirM4bCompileInitProgram(cmod, topFn, sst) {
     const objpfx = xaCmodXcmobjpfx(smod2);
     const pbuf0 = xaAsm(null, label("xa_init_program"));
     const pbuf1 = xaRtProWith(nslots, 0n, pbuf0);
-    const pbuf2 = xaInitSymsBuf(reverse(xaCmodXcmsymord(smod2)), objpfx, pbuf1);
+    const pbuf2 = xaInitSymsBuf(reverse(xaCmodXcmsymord(smod2)), objpfx, xaRevPrepend(preIr, pbuf1));
     const pbuf3 = xaInitBigsBuf(reverse(xaCmodXcmbigord(smod2)), objpfx, pbuf2);
     const sst1 = xaStreamAddIr(xaPeepholeForMod(reverse(pbuf3), smod2), 4194304n, sst);
     const sst2 = xaInitStreamParQuotes(wquos, rquos, totw, 0n, xaCmodO2P(smod2), smod2, 4194304n, sst1);
@@ -15819,7 +16358,7 @@ function xaAirM4bCompileInitProgram(cmod, topFn, sst) {
     const nslots = (((nslots0 & 1n) === 0n) ? al_wrap((nslots0 + 1n)) : nslots0);
     const buf = xaAsm(null, label("xa_init_program"));
     const buf_2 = xaRtProWith(nslots, 0n, buf);
-    const buf_3 = xaInitSymsBuf(reverse(xaCmodXcmsymord(smod2)), objpfx, buf_2);
+    const buf_3 = xaInitSymsBuf(reverse(xaCmodXcmsymord(smod2)), objpfx, xaRevPrepend(preIr, buf_2));
     const buf_4 = xaInitBigsBuf(reverse(xaCmodXcmbigord(smod2)), objpfx, buf_3);
     const buf_5 = xaRevPrepend(quocode, buf_4);
     const buf_6 = xaAsm(buf_5, call("rt_freeze_const_globals"));
@@ -16043,7 +16582,9 @@ function xaAirM4bParFusedChunkLoop(hfuncs, dataKinds, fnLblMap, dataMap, bcloTbl
       const payload = tail(res);
       const irList = nth(0n, payload);
       const newMod = nth(1n, payload);
-      const opt = xaPeepholeO2(irList);
+      const opt0 = xaPeepholeO2(irList);
+      const qsl = xaQsNewLbls(xaCmodXcmquos(newMod), xaCmodXcmquos(mod), newMod, null);
+      const opt = ((qsl === null) ? opt0 : xaQsRewriteIr(opt0, qsl, null));
       const streamed = xaParStreamFn(opt, sst, sdefs);
       const nsst = head(streamed);
       const nsdefs = tail(streamed);
@@ -16418,7 +16959,7 @@ function xaAirExprWeightLoop(stk, w, lim) {
     const rem = tail(stk);
     if (pairp(x)) {
       const hd = head(x);
-      if ((symbolp(hd) && al_equal(stringDowncase(String(hd)), "quote"))) {
+      if (al_eq(hd, sym("quote"))) {
         return xaAirExprWeightLoop(rem, al_wrap((w + 2n)), lim);
       } else {
         return xaAirExprWeightLoop(cons(hd, cons(tail(x), rem)), al_wrap((w + 1n)), lim);
@@ -17125,7 +17666,7 @@ function xaAirM4bSexpHasJitBiP(stk) {
     const x = head(stk);
     const rem = tail(stk);
     if (symbolp(x)) {
-      if (al_truthy(xaAirM4bJitBiNameP(stringDowncase(String(x))))) {
+      if (al_truthy(xaAirM4bJitBiNameP(String(x)))) {
         return true;
       } else {
         return xaAirM4bSexpHasJitBiP(rem);
@@ -17215,34 +17756,36 @@ function xaAirM4bExprJitScan(stk, found) {
       const tl = tail(x);
       if ((!symbolp(hd))) {
         return xaAirM4bExprJitScan(cons(hd, xaAirM4bPushElems(tl, rem)), found);
+      } else if (al_eq(hd, sym("quote"))) {
+        return xaAirM4bExprJitScan(rem, found);
+      } else if (((al_eq(hd, sym("let")) || al_eq(hd, sym("let*")) || al_eq(hd, sym("par-let"))) && pairp(tl))) {
+        const br = xaAirM4bScanLetBnds(head(tl), xaAirM4bPushElems(tail(tl), rem));
+        if (al_truthy(head(br))) {
+          return null;
+        } else {
+          return xaAirM4bExprJitScan(tail(br), found);
+        }
+      } else if (((al_eq(hd, sym("lambda")) || al_eq(hd, sym("mv-let")) || al_eq(hd, sym("bind"))) && pairp(tl))) {
+        if (al_truthy(xaAirM4bSexpHasJitBiP([head(tl)]))) {
+          return null;
+        } else {
+          return xaAirM4bExprJitScan(xaAirM4bPushElems(tail(tl), rem), found);
+        }
+      } else if ((al_eq(hd, sym("match")) && pairp(tl))) {
+        const mr = xaAirM4bScanMatchArms(tail(tl), cons(head(tl), rem));
+        if (al_truthy(head(mr))) {
+          return null;
+        } else {
+          return xaAirM4bExprJitScan(tail(mr), found);
+        }
+      } else if (al_eq(hd, sym("cond"))) {
+        return xaAirM4bExprJitScan(xaAirM4bPushCondCls(tl, rem), found);
+      } else if ((al_eq(hd, sym("case")) && pairp(tl))) {
+        return xaAirM4bExprJitScan(xaAirM4bPushCaseCls(tail(tl), cons(head(tl), rem)), found);
       } else {
-        const hn = stringDowncase(String(hd));
-        if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit"))) {
+        const hn = String(hd);
+        if (al_equal(hn, "__xa_vec_lit")) {
           return xaAirM4bExprJitScan(rem, found);
-        } else if (((al_equal(hn, "let") || al_equal(hn, "let*") || al_equal(hn, "par-let")) && pairp(tl))) {
-          const br = xaAirM4bScanLetBnds(head(tl), xaAirM4bPushElems(tail(tl), rem));
-          if (al_truthy(head(br))) {
-            return null;
-          } else {
-            return xaAirM4bExprJitScan(tail(br), found);
-          }
-        } else if (((al_equal(hn, "lambda") || al_equal(hn, "mv-let") || al_equal(hn, "bind")) && pairp(tl))) {
-          if (al_truthy(xaAirM4bSexpHasJitBiP([head(tl)]))) {
-            return null;
-          } else {
-            return xaAirM4bExprJitScan(xaAirM4bPushElems(tail(tl), rem), found);
-          }
-        } else if ((al_equal(hn, "match") && pairp(tl))) {
-          const mr = xaAirM4bScanMatchArms(tail(tl), cons(head(tl), rem));
-          if (al_truthy(head(mr))) {
-            return null;
-          } else {
-            return xaAirM4bExprJitScan(tail(mr), found);
-          }
-        } else if (al_equal(hn, "cond")) {
-          return xaAirM4bExprJitScan(xaAirM4bPushCondCls(tl, rem), found);
-        } else if ((al_equal(hn, "case") && pairp(tl))) {
-          return xaAirM4bExprJitScan(xaAirM4bPushCaseCls(tail(tl), cons(head(tl), rem)), found);
         } else if (al_truthy(xaAirM4bJitBiNameP(hn))) {
           return xaAirM4bExprJitScan(xaAirM4bPushElems(tl, rem), true);
         } else {
@@ -17634,12 +18177,13 @@ function xaAirM4bFinishUnifiedJit(cmodp, topFn, userTasks, topTask, kUser, idBas
   const cmod1b = ((topCres === null) ? cmod1a : xaAirMergeChunkCmod(topCres, cmod1a));
   const cmod1 = xaCmodUpd(cmod1b, _id, (idBase + ((rtOff + 5n) * 10000000n)));
   const sst3 = tail(fpr);
-  const ipr = xaAirM4bCompileInitProgram(cmod1, topFn, sst3);
+  const iq = xaAirM4bCompileInitProgramQs(cmod1, topFn, sst3);
+  const ipr = head(iq);
   const modf = head(ipr);
   const sstf0 = tail(ipr);
   const sstf = ((topCres === null) ? sstf0 : xaAirAppendChunkCode(topCres, 4194304n, sstf0));
   const rtdata = xaAirM4bRtDataOpts(bcloRefs, jitSyms);
-  const udata = xaBuildUserData(modf);
+  const udata = xaAirM4bUserDataQs(modf, tail(iq));
   return xaStreamFinishElfOpts(
     sstf,
     rtdata,
@@ -17742,7 +18286,8 @@ function xaAirM4bFinishHmodPar(cmod0, topFn, prof, hfuncs, modData, chk) {
     const cmod1a = xaCmodUpd(head(fpr), _code, null);
     const cmod1 = ((topCres === null) ? cmod1a : xaAirMergeChunkCmod(topCres, cmod1a));
     const sst3 = tail(fpr);
-    const ipr = xaAirM4bCompileInitProgram(cmod1, topFn, sst3);
+    const iq = xaAirM4bCompileInitProgramQs(cmod1, topFn, sst3);
+    const ipr = head(iq);
     const modf = head(ipr);
     const sstf0 = tail(ipr);
     const sstf = ((topCres === null) ? sstf0 : xaAirAppendChunkCode(topCres, 4194304n, sstf0));
@@ -17752,7 +18297,7 @@ function xaAirM4bFinishHmodPar(cmod0, topFn, prof, hfuncs, modData, chk) {
         : xaAirM4bMergeBclos(bcloRefs, xaAirRtCollectBcloRefs(null, modf))
     );
     const rtdata = xaAirM4bRtDataOpts(bcloRefsF, jitSyms);
-    const udata = xaBuildUserData(modf);
+    const udata = xaAirM4bUserDataQs(modf, tail(iq));
     return xaStreamFinishElfOpts(
       sstf,
       rtdata,
@@ -17957,7 +18502,8 @@ function xaCompileAirM4bCmodElfPlan(cmod0, prof, chk) {
         const cmod1a = xaCmodUpd(head(fpr), _code, null);
         const cmod1 = ((topCres === null) ? cmod1a : xaAirMergeChunkCmod(topCres, cmod1a));
         const sst3 = tail(fpr);
-        const ipr = xaAirM4bCompileInitProgram(cmod1, topFn, sst3);
+        const iq = xaAirM4bCompileInitProgramQs(cmod1, topFn, sst3);
+        const ipr = head(iq);
         const modf = head(ipr);
         const sstf0 = tail(ipr);
         const sstf = ((topCres === null) ? sstf0 : xaAirAppendChunkCode(topCres, 4194304n, sstf0));
@@ -17967,7 +18513,7 @@ function xaCompileAirM4bCmodElfPlan(cmod0, prof, chk) {
             : xaAirM4bMergeBclos(bcloRefs, xaAirRtCollectBcloRefs(null, modf))
         );
         const rtdata = xaAirM4bRtDataOpts(bcloRefsF, jitSyms);
-        const udata = xaBuildUserData(modf);
+        const udata = xaAirM4bUserDataQs(modf, tail(iq));
         return xaStreamFinishElfOpts(
           sstf,
           rtdata,
