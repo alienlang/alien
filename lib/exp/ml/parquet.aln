@@ -155,6 +155,8 @@
              (dense-p (or (eq mode 'dense) (eq mode 'prep))))
         (cond
           ((null src) (cons 'err (cat "unknown source column: " (columnprojection-source p))))
+          ((eq (columnschema-dtype (cdr src)) 'unsupported)
+           (cons 'err (cat "unsupported column type: " (columnprojection-source p))))
           ((and (not dense-p) (or (not (valid-name-p alias)) (has names alias)))
            (cons 'err (cat "invalid or duplicate output column: " alias)))
           (t
