@@ -3976,9 +3976,22 @@ xa_air_rt_pal_compat_routines() ->
         ]
     ].
 
-%% Return FFI value marshaling, cleanup unwind, error buffer, and foreign-memory builtins (§3.2).
+%% Return FFI value marshaling, cleanup unwind, error buffer, and foreign-memory builtins (§3.2). Every builtin that
+%% reads, writes, copies, allocates or frees foreign memory (and the raw-pointer sys-fd-*-ptr ones) starts with the
+%% Tier-1 gate (sandbox == 2 tail-calls rt_ffi_sb_cap_val): a host closure handed to a sandbox reaches these entries
+%% past every static check. ffi-ptr-add, ffi-null-ptr and ffi-ptr-null? only compute or compare integers.
 xa_air_rt_pal_ffi_routines() ->
     [
+        [
+            routine,
+            "rt_ffi_sb_cap_val",
+            nil,
+            '->',
+            [val],
+            [attrs, noguard, noreturn],
+            ['call-void', "rt_sb_cap_err"],
+            [ret, [nil]]
+        ],
         [
             routine,
             "rt_ffi_trap_msg",
@@ -4490,6 +4503,7 @@ xa_air_rt_pal_ffi_routines() ->
             '->',
             [val],
             [attrs, noguard],
+            ['if', ['==', ['tc-load', sandbox], 2], [tailcall, "rt_ffi_sb_cap_val"]],
             [
                 'let*',
                 [[p, i64, [call, "rt_ffi_val_to_u64", pv]], [n, i64, [call, "rt_ffi_val_to_i64", nv]]],
@@ -4533,6 +4547,7 @@ xa_air_rt_pal_ffi_routines() ->
             '->',
             [val],
             [attrs, noguard],
+            ['if', ['==', ['tc-load', sandbox], 2], [tailcall, "rt_ffi_sb_cap_val"]],
             [
                 'let*',
                 [[p, i64, [call, "rt_ffi_val_to_u64", pv]], [cap, i64, [call, "rt_ffi_val_to_i64", capv]]],
@@ -4610,6 +4625,7 @@ xa_air_rt_pal_ffi_routines() ->
             '->',
             [val],
             [attrs, noguard],
+            ['if', ['==', ['tc-load', sandbox], 2], [tailcall, "rt_ffi_sb_cap_val"]],
             [
                 'let*',
                 [[p, i64, [call, "rt_ffi_val_to_u64", pv]], [n, i64, [call, "rt_ffi_val_to_i64", nv]]],
@@ -4639,6 +4655,7 @@ xa_air_rt_pal_ffi_routines() ->
             '->',
             [val],
             [attrs, noguard],
+            ['if', ['==', ['tc-load', sandbox], 2], [tailcall, "rt_ffi_sb_cap_val"]],
             [
                 'let*',
                 [[p, i64, [call, "rt_ffi_val_to_u64", pv]], [max_n, i64, [call, "rt_ffi_val_to_i64", maxv]]],
@@ -4691,6 +4708,7 @@ xa_air_rt_pal_ffi_routines() ->
             '->',
             [val],
             [attrs, noguard],
+            ['if', ['==', ['tc-load', sandbox], 2], [tailcall, "rt_ffi_sb_cap_val"]],
             [
                 'let',
                 [[wp, i64, ['val->i64', pv]], [wo, i64, ['val->i64', offv]]],
@@ -4735,6 +4753,7 @@ xa_air_rt_pal_ffi_routines() ->
             '->',
             [val],
             [attrs, noguard],
+            ['if', ['==', ['tc-load', sandbox], 2], [tailcall, "rt_ffi_sb_cap_val"]],
             [
                 'let',
                 [[wp, i64, ['val->i64', pv]], [wo, i64, ['val->i64', offv]], [wv, i64, ['val->i64', v]]],
@@ -4779,6 +4798,7 @@ xa_air_rt_pal_ffi_routines() ->
             '->',
             [val],
             [attrs, noguard],
+            ['if', ['==', ['tc-load', sandbox], 2], [tailcall, "rt_ffi_sb_cap_val"]],
             [
                 'let',
                 [[wp, i64, ['val->i64', pv]], [wo, i64, ['val->i64', offv]]],
@@ -4818,6 +4838,7 @@ xa_air_rt_pal_ffi_routines() ->
             '->',
             [val],
             [attrs, noguard],
+            ['if', ['==', ['tc-load', sandbox], 2], [tailcall, "rt_ffi_sb_cap_val"]],
             [
                 'let',
                 [[wp, i64, ['val->i64', pv]], [wo, i64, ['val->i64', offv]]],
@@ -4862,6 +4883,7 @@ xa_air_rt_pal_ffi_routines() ->
             '->',
             [val],
             [attrs, noguard],
+            ['if', ['==', ['tc-load', sandbox], 2], [tailcall, "rt_ffi_sb_cap_val"]],
             [
                 'let',
                 [[wp, i64, ['val->i64', pv]], [wo, i64, ['val->i64', offv]]],
@@ -4905,6 +4927,7 @@ xa_air_rt_pal_ffi_routines() ->
             '->',
             [val],
             [attrs, noguard],
+            ['if', ['==', ['tc-load', sandbox], 2], [tailcall, "rt_ffi_sb_cap_val"]],
             [
                 'let',
                 [[wp, i64, ['val->i64', pv]], [wo, i64, ['val->i64', offv]], [wb, i64, ['val->i64', bv]]],
@@ -4955,6 +4978,7 @@ xa_air_rt_pal_ffi_routines() ->
             '->',
             [val],
             [attrs, noguard],
+            ['if', ['==', ['tc-load', sandbox], 2], [tailcall, "rt_ffi_sb_cap_val"]],
             [
                 'let*',
                 [
@@ -4992,6 +5016,7 @@ xa_air_rt_pal_ffi_routines() ->
             '->',
             [val],
             [attrs, noguard],
+            ['if', ['==', ['tc-load', sandbox], 2], [tailcall, "rt_ffi_sb_cap_val"]],
             [
                 'let*',
                 [
@@ -5037,7 +5062,7 @@ xa_air_rt_pal_ffi_routines() ->
             '->',
             [val],
             [attrs, noguard],
-            ['call-void', "rt_w1s_chk_cap", 512],
+            ['if', ['==', ['tc-load', sandbox], 2], [tailcall, "rt_ffi_sb_cap_val"]],
             [
                 'let*',
                 [[p, i64, [call, "rt_ffi_val_to_u64", pv]], [n, i64, [call, "rt_ffi_val_to_i64", nv]]],
@@ -5073,7 +5098,7 @@ xa_air_rt_pal_ffi_routines() ->
             '->',
             [val],
             [attrs, noguard],
-            ['call-void', "rt_w1s_chk_cap", 512],
+            ['if', ['==', ['tc-load', sandbox], 2], [tailcall, "rt_ffi_sb_cap_val"]],
             [
                 'let',
                 [[wd, i64, ['val->i64', dstv]]],
@@ -5102,7 +5127,7 @@ xa_air_rt_pal_ffi_routines() ->
             '->',
             [val],
             [attrs, noguard],
-            ['call-void', "rt_w1s_chk_cap", 512],
+            ['if', ['==', ['tc-load', sandbox], 2], [tailcall, "rt_ffi_sb_cap_val"]],
             [
                 'let',
                 [[wd, i64, ['val->i64', dstv]]],
@@ -5186,6 +5211,7 @@ xa_air_rt_pal_ffi_routines() ->
             '->',
             [val],
             [attrs, noguard],
+            ['if', ['==', ['tc-load', sandbox], 2], [tailcall, "rt_ffi_sb_cap_val"]],
             [
                 'let*',
                 [[p, i64, [call, "rt_ffi_val_to_u64", pv]], [cap, i64, [call, "rt_ffi_val_to_i64", capv]]],
@@ -5232,6 +5258,7 @@ xa_air_rt_pal_ffi_routines() ->
             '->',
             [val],
             [attrs, noguard],
+            ['if', ['==', ['tc-load', sandbox], 2], [tailcall, "rt_ffi_sb_cap_val"]],
             [
                 'let*',
                 [[p, i64, [call, "rt_ffi_val_to_u64", pv]], [n, i64, [call, "rt_ffi_val_to_i64", nv]]],
@@ -5246,7 +5273,6 @@ xa_air_rt_pal_ffi_routines() ->
                     [progn, ['call-void', "rt_ffi_trap_msg", [data, "rt_d_ffi_oob"]], [ret, [nil]]]
                 ],
                 ['if', ['>', n, 0], [call, "rt_ffi_ptr_add_raw", p, [shl, n, 3]]],
-                ['if', ['==', ['tc-load', sandbox], 2], ['call-void', "rt_w1d_sb_charge", ['+', [shr, n, 6], 1]]],
                 [
                     'let*',
                     [
@@ -5268,6 +5294,7 @@ xa_air_rt_pal_ffi_routines() ->
             '->',
             [val],
             [attrs, noguard],
+            ['if', ['==', ['tc-load', sandbox], 2], [tailcall, "rt_ffi_sb_cap_val"]],
             [
                 'let*',
                 [[p, i64, [call, "rt_ffi_val_to_u64", pv]], [cap, i64, [call, "rt_ffi_val_to_i64", capv]]],
@@ -5314,6 +5341,7 @@ xa_air_rt_pal_ffi_routines() ->
             '->',
             [val],
             [attrs, noguard],
+            ['if', ['==', ['tc-load', sandbox], 2], [tailcall, "rt_ffi_sb_cap_val"]],
             [
                 'let',
                 [[n, i64, [call, "rt_ffi_val_to_i64", nv]]],
@@ -5337,6 +5365,7 @@ xa_air_rt_pal_ffi_routines() ->
             '->',
             [val],
             [attrs, noguard],
+            ['if', ['==', ['tc-load', sandbox], 2], [tailcall, "rt_ffi_sb_cap_val"]],
             [
                 'let*',
                 [[p, i64, [call, "rt_ffi_val_to_u64", pv]], [n, i64, [call, "rt_ffi_val_to_i64", nv]]],
@@ -5366,7 +5395,7 @@ xa_air_rt_pal_ffi_routines() ->
             '->',
             [val],
             [attrs, noguard],
-            ['call-void', "rt_w1s_chk_cap", 513],
+            ['if', ['==', ['tc-load', sandbox], 2], [tailcall, "rt_ffi_sb_cap_val"]],
             [
                 'let*',
                 [
@@ -5402,7 +5431,7 @@ xa_air_rt_pal_ffi_routines() ->
             '->',
             [val],
             [attrs, noguard],
-            ['call-void', "rt_w1s_chk_cap", 513],
+            ['if', ['==', ['tc-load', sandbox], 2], [tailcall, "rt_ffi_sb_cap_val"]],
             [
                 'let*',
                 [
@@ -5453,7 +5482,7 @@ xa_air_rt_pal_ffi_routines() ->
             '->',
             [val],
             [attrs, noguard],
-            ['call-void', "rt_w1s_chk_cap", 513],
+            ['if', ['==', ['tc-load', sandbox], 2], [tailcall, "rt_ffi_sb_cap_val"]],
             [
                 'let*',
                 [
