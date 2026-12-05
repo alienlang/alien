@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 581 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 584 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -796,18 +796,45 @@ def xa_air_opt_blk_succs_args(args, blkidx, acc, seen, cnt):
         else:
             return xa_air_opt_blk_succs_args(tail(args), blkidx, cons(bid, acc), map_put(seen, bid, True), al_wrap((cnt + 1)))
 
-# Scans block instructions for h.catch.enter handler targets without allocating per-block maps.
+# Scans block instructions for h.catch.enter and h.case targets without allocating per-block maps.
 def xa_air_opt_blk_succs_insts(insts, i, n, blkidx, acc, seen, cnt):
     if (i >= n):
         return acc
     else:
         ins = al_vec_ref(insts, i)
         op = xa_air_inst_op(ins)
-        if (al_equal(op, "h.catch.enter") or al_eq(op, sym("h.catch.enter"))):
+        if (al_equal(op, "h.catch.enter") or
+            al_eq(op, sym("h.catch.enter")) or
+            al_equal(op, "h.case") or
+            al_eq(op, sym("h.case"))):
             res = xa_air_opt_blk_succs_args(xa_air_inst_args(ins), blkidx, acc, seen, cnt)
             return xa_air_opt_blk_succs_insts(insts, al_wrap((i + 1)), n, blkidx, nth(0, res), nth(1, res), nth(2, res))
         else:
             return xa_air_opt_blk_succs_insts(insts, al_wrap((i + 1)), n, blkidx, acc, seen, cnt)
+
+# Checks whether any instruction in insts[i..n) is an h.case body-level dispatch.
+# local
+def xa_air_opt_insts_has_hcase_p(insts: list[Any], i: int, n: int) -> bool:
+    if (i >= n):
+        return None
+    else:
+        op = xa_air_inst_op(al_vec_ref(insts, i))
+        if (al_equal(op, "h.case") or al_eq(op, sym("h.case"))):
+            return True
+        else:
+            return xa_air_opt_insts_has_hcase_p(insts, al_wrap((i + 1)), n)
+
+# Checks whether any block in `rpo` contains an h.case instruction whose arm targets must remain live.
+# local
+def xa_air_opt_rpo_has_hcase_p(rpo, blocks: list[Any]) -> bool:
+    if (rpo is None):
+        return None
+    else:
+        insts = xa_air_blk_insts(al_vec_ref(blocks, head(rpo)))
+        if al_truthy(xa_air_opt_insts_has_hcase_p(insts, 0, al_len(insts))):
+            return True
+        else:
+            return xa_air_opt_rpo_has_hcase_p(tail(rpo), blocks)
 
 # Checks in O(B) whether any block carries the "handler" attribute (required for h.catch.enter targets).
 def xa_air_opt_has_handler_p(blocks, b, nb):
@@ -1174,7 +1201,13 @@ def xa_air_opt_prune_unreachable_with_rpo(blocks, blkidx, rr_opt):
     if (nb <= 1):
         return [blocks, blkidx, None, ([0] if al_num_eq(nb, 1) else None)]
     else:
-        rr = (xa_air_opt_blks_rpo(blocks, blkidx) if (rr_opt is None) else rr_opt)
+        rr0 = (xa_air_opt_blks_rpo(blocks, blkidx) if (rr_opt is None) else rr_opt)
+        rr = (
+            xa_air_opt_blks_rpo_opt(blocks, blkidx, True)
+            if ((xa_air_opt_rn_count(tail(rr0)) < nb) and
+                al_truthy(xa_air_opt_rpo_has_hcase_p(head(rr0), blocks)))
+            else rr0
+        )
         rpo = head(rr)
         rpo_num = tail(rr)
         if al_num_eq(xa_air_opt_rn_count(rpo_num), nb):
@@ -4828,7 +4861,20 @@ def xa_air_opt_h_fn(fn):
     gv_rr = (None if al_truthy(pre_chg) else nth(3, gv))
     cr = xa_air_opt_h_cfold_with_rpo(pre_blks, blkidx1, (None if (gv_rr is None) else head(gv_rr)))
     pr = xa_air_opt_prune_unreachable_with_rpo(head(cr), blkidx1, (None if (al_truthy(pre_chg) or al_truthy(tail(cr))) else gv_rr))
-    dr = xa_air_opt_dce_after_prune(pr, has_hnd)
+    has_hcase = (
+        (
+            (
+                xa_air_opt_rpo_has_hcase_p(nth(3, pr), nth(0, pr))
+                if (not al_eq(nth(3, pr), (None if (gv_rr is None) else head(gv_rr))))
+                else None
+            )
+            if (al_len(nth(0, pr)) > 1)
+            else None
+        )
+        if (not al_truthy(has_hnd))
+        else None
+    )
+    dr = xa_air_opt_dce_after_prune(pr, (has_hnd if al_truthy(has_hnd) else has_hcase))
     rf = (
         xa_air_opt_h_refold_loop(head(dr), nth(1, pr), al_wrap((al_len(head(dr)) + 2)), None)
         if (al_truthy(tail(pt)) or
@@ -10832,11 +10878,11 @@ def xa_air_opt_l_fn(fn0):
     sr_rr = nth(2, sr)
     has_hcase = nth(3, sr)
     tr = (cons(sr_blks, None) if (nb <= 1) else xa_air_opt_l_jump_thread_core_opt(sr_blks, has_hcase))
-    rr0 = (None if al_truthy(tail(tr)) else sr_rr)
+    rr0 = (None if (al_truthy(tail(tr)) or al_truthy(has_hcase)) else sr_rr)
     sc = (
         [head(tr), blkidx0, None, (cons([0], map_put({}, 0, 0)) if al_num_eq(nb, 1) else None)]
         if (nb <= 1)
-        else xa_air_opt_l_simp_cfg_core(head(tr), blocks0, blkidx0, valtbl0, rr0, has_hnd, has_hcase)
+        else xa_air_opt_l_simp_cfg_core(head(tr), blocks0, blkidx0, valtbl0, rr0, (has_hnd if al_truthy(has_hnd) else has_hcase), has_hcase)
     )
     sc_blks = nth(0, sc)
     sc_blkidx = nth(1, sc)
@@ -12087,13 +12133,39 @@ def xa_air_opt_selftest():
         xa_air_opt_st_check((
             lambda er:
                 (al_bool((head(er) is None)) and al_bool(al_num_eq(xa_air_opt_rn_count(tail(er)), 0)))
-        )(xa_air_opt_blks_rpo_opt([], None, None)), "rpo-empty-blocks")
+        )(xa_air_opt_blks_rpo_opt([], None, None)), "rpo-empty-blocks"),
+        xa_air_opt_st_check(xa_air_opt_st_hcase_kept_p(), "h-l-hcase-targets-kept")
     ]
     fails = xa_air_opt_st_collect_fails(checks, None)
     if (fails is None):
         return [True, "xa-air-opt-selftest", xa_list_len(checks)]
     else:
         return [None, "xa-air-opt-selftest", fails]
+
+# Self-test: both AIR-H and AIR-L optimizers preserve h.case arm target blocks and stay verifier-clean.
+# local
+def xa_air_opt_st_hcase_kept_p():
+    src = "(air-module st_hcase (func f ((x val)) -> (val) (attrs (effects trap) (caps)) (block entry ((x val)) (= (r val) (h.case x (foo (b1)) (default (b2)))) (ret r)) (block b1 () (ret x)) (block b2 () (ret x))))"
+    pr = xa_air_parse_str(src)
+    ho = (pr if al_truthy(xa_air_err_p(pr)) else xa_air_opt_h_mod(tail(pr)))
+    hv = ([None, None] if al_truthy(xa_air_err_p(ho)) else xa_air_verify_mod(tail(ho)))
+    hfn = (None if al_truthy(xa_air_err_p(ho)) else xa_air_opt_st_find_fn(tail(ho), "f"))
+    lo = (pr if al_truthy(xa_air_err_p(pr)) else xa_air_opt_l_mod(tail(pr)))
+    lv = ([None, None] if al_truthy(xa_air_err_p(lo)) else xa_air_verify_mod(tail(lo)))
+    lfn = (None if al_truthy(xa_air_err_p(lo)) else xa_air_opt_st_find_fn(tail(lo), "f"))
+    return (
+        al_bool((not (head(hv) is None))) and
+        (
+            al_bool((not (hfn is None))) and
+            (
+                al_bool(al_num_eq(al_len(xa_air_fn_blocks(hfn)), 3)) and
+                (
+                    al_bool((not (head(lv) is None))) and
+                    (al_bool((not (lfn is None))) and al_bool(al_num_eq(al_len(xa_air_fn_blocks(lfn)), 3)))
+                )
+            )
+        )
+    )
 
 # Tests AIR-H fixnum-cmp complement + passthrough threading + first-inst read-only PRE, NaN safety for non-fixnum
 # comparisons, and AIR-L consecutive same-condition diamond fusion (all verified by xa-air-verify-mod).

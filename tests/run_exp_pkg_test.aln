@@ -1,6 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_exp_pkg_test.aln -- Test runner for the lib/exp experimental package tier
-;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex]   (default: all)
+;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate]
+;;;   (default: all)
 ;;;   pkg   exp.json/exp.path/exp.jsonl and exp.sse/exp.jsonrpc suites (--caps none) + Lean 4 extraction of exp.path
 ;;;   fs    exp.fs_safe live suite and the round-18 exp.sh/exp.testkit fail-closed and env-order regressions
 ;;;   pure  exp.str/exp.sjson/exp.cli suite (--caps none), their raising-path regressions, the round-24
@@ -16,6 +17,9 @@
 ;;;         test (tests/exp_prop_cli_test.aln).
 ;;;   regex exp.regex suite (--strict-types --caps none), its AArch64 -O2 build under qemu-aarch64 ([SKIP] without it)
 ;;;         and the ReDoS wall-clock guard (tests/exp_regex_redos_test.aln, --caps io)
+;;;   deflate  exp.deflate zlib/DEFLATE/gzip suite (--strict-types --caps none; also aarch64-linux -O2 under
+;;;         qemu-aarch64), a zero-caps compile check of exp.deflate, compression ratios on real files passed with
+;;;         --file-arg, and the 100 MiB decompression bomb timing check (tests/exp_deflate_bomb_time.aln, < 5 ms).
 ;;; Every suite runs at -O1, -O2 and GC64K (-O1/-O2; os: the -O1 binary). [SKIP] lines printed by a suite
 ;;; (missing optional tools) are passed through and never counted as passes.
 
@@ -520,7 +524,48 @@
     (run-modes repo-dir alien "exp_regex_redos --strict-types --caps io" "tests/exp_regex_redos_test.aln"
       (list "--strict-types" "--caps" "io") "REDOS_OK" (all-modes))))
 
-;; Runs the requested section (all, pkg, fs, pure, os, fastpaths, lsp, prop or regex), returning the (pass . fail) tally.
+;; Builds tests/exp_deflate_test.aln for aarch64-linux at -O2 and runs it under qemu-aarch64, or prints [SKIP] when
+;; qemu-aarch64 is missing (a skip is never counted as a pass).
+(def run-deflate-a64 (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
+  (let ((qemu (sh/find-qemu-aarch64))
+        (bin (sh/path-join tmp-dir "exp_deflate_a64")))
+    (if (null qemu)
+      (progn
+        (print "[SKIP] exp_deflate --strict-types --caps none aarch64-linux -O2: qemu-aarch64 not found")
+        tally)
+      (let ((t1 (run-marker-check repo-dir "exp_deflate build aarch64-linux -O2"
+                  (list alien "-O2" "--strict-types" "--caps" "none" "--target" "aarch64-linux" "--lib-dir" "lib"
+                        "--file" "tests/exp_deflate_test.aln" "--bin" bin)
+                  nil nil tally)))
+        (if (sh/file-p bin)
+          (run-marker-check repo-dir "exp_deflate --strict-types --caps none aarch64-linux -O2 (qemu)"
+            (list qemu bin "--call" "main") nil "ALL_TESTS_PASSED" t1)
+          t1)))))
+
+;; Checks one real file's round trips and level 6 compression ratio through an entry of tests/exp_deflate_test.aln.
+(def run-deflate-ratio (repo-dir alien label fn path tally) (!io !exec)
+  (run-modes-call repo-dir alien (cat "exp_deflate " label " " path) "tests/exp_deflate_test.aln"
+    (list "--strict-types" "--caps" "none") fn (list "--file-arg" path) "ALL_TESTS_PASSED" (list 'o2 'o1gc) tally))
+
+;; Section deflate: zero-caps compile check of exp.deflate, its pure suite in every mode and on AArch64, ratios on
+;; real source, JSON and prose files, and the 100 MiB bomb rejected at a 64 KiB cap in under 5 ms.
+(def run-deflate (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
+  (->> tally
+    (run-marker-check repo-dir "exp.deflate compiles with --caps none --strict-types -O2"
+      (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/exp/deflate.aln"
+            "--bin" (sh/path-join tmp-dir "deflate_core"))
+      nil nil)
+    (run-modes repo-dir alien "exp_deflate --strict-types --caps none" "tests/exp_deflate_test.aln"
+      (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
+    (run-deflate-ratio repo-dir alien "ratio >= 3x (Alien source)" "ratio-file" "lib/exp/deflate.aln")
+    (run-deflate-ratio repo-dir alien "ratio >= 3x (JSON)" "ratio-file" "bench/ml/results.json")
+    (run-deflate-ratio repo-dir alien "ratio >= 2.5x (English prose)" "ratio-prose" "docs/language-guide.md")
+    (run-deflate-a64 repo-dir alien tmp-dir)
+    (run-modes repo-dir alien "exp_deflate 100 MiB bomb rejected in < 5 ms" "tests/exp_deflate_bomb_time.aln"
+      (list "--strict-types" "--caps" "io") "BOMB_OK" (list 'o1 'o2))))
+
+;; Runs the requested section (all, pkg, fs, pure, os, fastpaths, lsp, prop, regex or deflate), returning the
+;; (pass . fail) tally.
 (def run-suite (repo-dir alien tmp-dir section) (!io !fs !exec)
   (let* ((all-p (equal section "all"))
          (t0 (cons 0 0))
@@ -530,8 +575,9 @@
          (t4 (if (or all-p (equal section "os")) (run-os repo-dir alien tmp-dir t3) t3))
          (t5 (if (or all-p (equal section "fastpaths")) (run-fastpaths repo-dir alien tmp-dir t4) t4))
          (t6 (if (or all-p (equal section "lsp")) (run-lsp repo-dir alien t5) t5))
-         (t7 (if (or all-p (equal section "prop")) (run-prop repo-dir alien tmp-dir t6) t6)))
-    (if (or all-p (equal section "regex")) (run-regex repo-dir alien tmp-dir t7) t7)))
+         (t7 (if (or all-p (equal section "prop")) (run-prop repo-dir alien tmp-dir t6) t6))
+         (t8 (if (or all-p (equal section "regex")) (run-regex repo-dir alien tmp-dir t7) t7)))
+    (if (or all-p (equal section "deflate")) (run-deflate repo-dir alien tmp-dir t8) t8)))
 
 ;; Entry point locating alien, running the requested exp suite section, cleaning up temp files, and printing the summary.
 (def xa-cli-main () (!io !fs !exec)
@@ -539,9 +585,9 @@
          (section (if (pairp args) (car args) "all"))
          (repo-dir (resolve-repo-dir)))
     (cond
-      ((not (member section (list "all" "pkg" "fs" "pure" "os" "fastpaths" "lsp" "prop" "regex")))
+      ((not (member section (list "all" "pkg" "fs" "pure" "os" "fastpaths" "lsp" "prop" "regex" "deflate")))
        (progn
-         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex]")
+         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate]")
          2))
       ((or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/exp_pkg_test.aln"))))
        (progn

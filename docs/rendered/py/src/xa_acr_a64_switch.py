@@ -369,7 +369,7 @@ def xa_acr_a64_clear_pairs(reg, n, tail_2):
 # local
 def xa_acr_a64_clear_ir():
     __th_1 = [[sym("ret")]]
-    __th_2 = xa_acr_a64_clear_pairs(1, 7, __th_1)
+    __th_2 = xa_acr_a64_clear_pairs(1, 8, __th_1)
     __th_3 = cons([sym("add-i12"), 1, 0, 30], __th_2)
     __th_4 = cons([sym("str-x"), 31, 1, 160], __th_3)
     __th_5 = xa_acr_a64_clear_pairs(1, 10, __th_4)
