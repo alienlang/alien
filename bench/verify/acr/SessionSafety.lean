@@ -19,16 +19,23 @@
       `ChanPostCloseOp`) with `batch = (cap + 1) / 2`, atomic coordinator
       frame/EOF handoff, buffered-item draining during `.closing`, drain/join,
       consumer crash, producer crash (`BoundedAbort` gated on explicit
-      `abortSent`), non-blocking post-crash and post-close `sendAfterClose` /
-      `closeAfterClose` answered immediately by `chan-ctrl-closed` with the
-      exact `SessionClosed` reason (`closed` or `peerDown reason`), and
-      `ownerExit` coordinator termination to `.terminated` (zero leaked
-      actors): exact credit conservation, at-most-2 in-flight credit-batch
-      message bound (`3 * batch > cap` for all `0 < cap`), `≤ cap` consumer
-      mailbox bound for both immediate and credit-triggered `BoundedAbort`,
-      closing-phase progress, non-vacuous producer-crash progress requiring
-      `abortSent = true` for `consumerAbort`, non-blocking repeated post-close
-      send/close safety, and coordinator termination on owner exit.
+      `abortSent`), post-crash `send` answered by the live `chan-ctrl-dead`
+      coordinator with the exact `peerDown reason`, coordinator exit as soon
+      as a close finishes (`ctrlAlive = false` in `closedClean` and
+      `closedError`, so a long-lived producer holds zero coordinators for any
+      number of finished channels, `liveCoordinators`), non-blocking
+      post-close `sendAfterClose` / `closeAfterClose` answered by the
+      producer's own liveness check (`__acr_rt_pid_alive`) with
+      `SessionClosed closed`, and `ownerExit` coordinator termination to
+      `.terminated` for unfinished channels: exact credit conservation,
+      at-most-2 in-flight credit-batch message bound (`3 * batch > cap` for
+      all `0 < cap`), `≤ cap` consumer mailbox bound for both immediate and
+      credit-triggered `BoundedAbort`, closing-phase progress, non-vacuous
+      producer-crash progress requiring `abortSent = true` for
+      `consumerAbort`, non-blocking repeated post-close send/close safety,
+      and orphan-free start-up (`ChanStart`): the coordinator spawns and
+      monitors the consumer before reporting ready, so a consumer never runs
+      without a live coordinator and a failed consumer spawn leaves no actor.
    4. One-shot `session-call` (`CallState`): orphan freedom and exact exit
       reason preservation under early exit, unanswered crash, or normal reply.
 
@@ -662,10 +669,11 @@ theorem batch_credit_msgs_bound (cap : Nat) (pos : 0 < cap) :
 
 /-- Lifecycle state of a bounded SPSC channel with atomic-handoff coordinator.
     `ownerDead reason abortSent` tracks explicitly whether the coordinator has
-    already delivered `BoundedAbort reason` to the consumer. In `closedClean` and
-    `closedError reason`, the coordinator remains in `chan-ctrl-closed` answering
-    repeated `send` and `close` calls immediately with `SessionClosed` until
-    `ownerExit` transitions it to `terminated` (zero leaked actors). -/
+    already delivered `BoundedAbort reason` to the consumer. In `dead reason` the
+    consumer has died before close and `chan-ctrl-dead` keeps answering sends until
+    the close. In `closedClean` and `closedError reason` the coordinator has already
+    exited (it exits right after answering the close and the producer consumes its
+    DOWN), so a finished channel holds no actor even while the producer lives on. -/
 inductive ChanPhase where
   | open
   | closing (eofSent : Bool) (drained : Bool)
@@ -681,8 +689,11 @@ def ChanPhase.isClosed : ChanPhase → Prop
   | .closedError _ => True
   | _ => False
 
-/-- Whether the coordinator actor is still live (monitoring owner or servicing requests). -/
+/-- Whether the coordinator actor is still live (monitoring owner or servicing requests). It exits
+    as soon as a close finishes, so both closed phases, like `terminated`, hold no coordinator. -/
 def ChanPhase.ctrlAlive : ChanPhase → Bool
+  | .closedClean => false
+  | .closedError _ => false
   | .terminated => false
   | _ => true
 
@@ -692,10 +703,12 @@ inductive ChanClosedReason where
   | peerDown (reason : DownReason)
   deriving DecidableEq
 
-/-- Exact `SessionClosed` reason answered by `chan-ctrl-closed` for a closed or dead phase. -/
+/-- Exact `SessionClosed` reason a producer operation receives in a dead or closed phase: the live
+    `chan-ctrl-dead` coordinator answers `peerDown reason` after a consumer crash or early exit, and
+    after a finished close the producer's own liveness check answers `closed` with no coordinator. -/
 def ChanPhase.closedReason : ChanPhase → Option ChanClosedReason
   | .closedClean => some .closed
-  | .closedError r => some (.peerDown r)
+  | .closedError _ => some .closed
   | .dead r => some (.peerDown r)
   | _ => none
 
@@ -1090,93 +1103,100 @@ theorem chan_crash_close_nonblocking (hph : s.phase = .dead reason) :
     (∃ t, ChanStep cap s t ∧ t.phase = .closedError reason ∧ t.inFlightCreditMsgs = 0) :=
   ⟨⟨s, .sendAfterCrash hph, hph⟩, ⟨_, .closeAfterCrash hph, rfl, rfl⟩⟩
 
-/-- Result-bearing post-close producer operation answered by `chan-ctrl-closed`:
-    both `sendAfterClose` and `closeAfterClose` are immediately answered without
-    blocking and return `SessionClosed` with the exact closure reason (`closed`
-    after a clean close, `peerDown reason` after a consumer crash or early exit). -/
+/-- Result-bearing post-close producer operation. The coordinator has exited, so
+    `bounded-chan-send` and `bounded-chan-close` see `__acr_rt_pid_alive` fail and
+    answer immediately without blocking or messaging any actor, returning
+    `SessionClosed closed` after both a clean close and an error close (the first
+    close already reported the consumer's crash or early-exit reason). -/
 inductive ChanPostCloseOp (cap : Nat) : ChanState → ChanOp → ChanState → ChanOpResult → Prop where
   | sendAfterCloseClean (hph : s.phase = .closedClean) :
       ChanPostCloseOp cap s .send s (.closed .closed)
   | closeAfterCloseClean (hph : s.phase = .closedClean) :
       ChanPostCloseOp cap s .close s (.closed .closed)
   | sendAfterCloseError (hph : s.phase = .closedError reason) :
-      ChanPostCloseOp cap s .send s (.closed (.peerDown reason))
+      ChanPostCloseOp cap s .send s (.closed .closed)
   | closeAfterCloseError (hph : s.phase = .closedError reason) :
-      ChanPostCloseOp cap s .close s (.closed (.peerDown reason))
+      ChanPostCloseOp cap s .close s (.closed .closed)
 
 /-- Every post-close producer operation induces a valid `ChanStep`, leaves the
-    channel state unchanged, and returns `SessionClosed` with the phase's exact
-    closure reason. -/
+    channel state unchanged, needs no live coordinator, and returns `SessionClosed`
+    with the phase's closure reason (`closed`). -/
 theorem chan_post_close_step (hop : ChanPostCloseOp cap s op t res) :
-    ChanStep cap s t ∧ t = s ∧ ∃ r, s.phase.closedReason = some r ∧ res = .closed r := by
+    ChanStep cap s t ∧ t = s ∧ s.phase.ctrlAlive = false ∧
+      ∃ r, s.phase.closedReason = some r ∧ res = .closed r := by
   cases hop with
   | sendAfterCloseClean hph =>
     have hcl : s.phase.isClosed := by simp [ChanPhase.isClosed, hph]
-    exact ⟨.sendAfterClose hcl, rfl, .closed, by simp [ChanPhase.closedReason, hph], rfl⟩
+    exact ⟨.sendAfterClose hcl, rfl, by simp [ChanPhase.ctrlAlive, hph], .closed,
+           by simp [ChanPhase.closedReason, hph], rfl⟩
   | closeAfterCloseClean hph =>
     have hcl : s.phase.isClosed := by simp [ChanPhase.isClosed, hph]
-    exact ⟨.closeAfterClose hcl, rfl, .closed, by simp [ChanPhase.closedReason, hph], rfl⟩
-  | @sendAfterCloseError reason hph =>
+    exact ⟨.closeAfterClose hcl, rfl, by simp [ChanPhase.ctrlAlive, hph], .closed,
+           by simp [ChanPhase.closedReason, hph], rfl⟩
+  | sendAfterCloseError hph =>
     have hcl : s.phase.isClosed := by simp [ChanPhase.isClosed, hph]
-    exact ⟨.sendAfterClose hcl, rfl, .peerDown reason, by simp [ChanPhase.closedReason, hph], rfl⟩
-  | @closeAfterCloseError reason hph =>
+    exact ⟨.sendAfterClose hcl, rfl, by simp [ChanPhase.ctrlAlive, hph], .closed,
+           by simp [ChanPhase.closedReason, hph], rfl⟩
+  | closeAfterCloseError hph =>
     have hcl : s.phase.isClosed := by simp [ChanPhase.isClosed, hph]
-    exact ⟨.closeAfterClose hcl, rfl, .peerDown reason, by simp [ChanPhase.closedReason, hph], rfl⟩
+    exact ⟨.closeAfterClose hcl, rfl, by simp [ChanPhase.ctrlAlive, hph], .closed,
+           by simp [ChanPhase.closedReason, hph], rfl⟩
 
-/-- After a finished clean close (`closedClean`), both `send` and `close` are
-    immediately enabled without blocking, return `SessionClosed .closed`,
-    preserve `closedClean`, `items = 0`, `inFlightCreditMsgs = 0`, and validity,
-    and `ownerExitClosed` terminates the coordinator (`ctrlAlive = false`). -/
+/-- After a finished clean close (`closedClean`) the coordinator has already exited
+    (`ctrlAlive = false`, whatever the producer's lifetime), and both `send` and
+    `close` are immediately enabled without blocking, return `SessionClosed .closed`,
+    and preserve `closedClean`, `items = 0`, `inFlightCreditMsgs = 0`, and validity. -/
 theorem chan_closed_clean_nonblocking (hv : s.Valid cap) (hph : s.phase = .closedClean) :
+    s.phase.ctrlAlive = false ∧
     (∃ t res, ChanPostCloseOp cap s .send t res ∧ ChanStep cap s t ∧
       res = .closed .closed ∧ t.phase = .closedClean ∧
       t.items = 0 ∧ t.inFlightCreditMsgs = 0 ∧ t.Valid cap) ∧
     (∃ t res, ChanPostCloseOp cap s .close t res ∧ ChanStep cap s t ∧
       res = .closed .closed ∧ t.phase = .closedClean ∧
-      t.items = 0 ∧ t.inFlightCreditMsgs = 0 ∧ t.Valid cap) ∧
-    (∃ t, ChanStep cap s t ∧ t.phase = .terminated ∧ t.phase.ctrlAlive = false ∧ t.Valid cap) := by
+      t.items = 0 ∧ t.inFlightCreditMsgs = 0 ∧ t.Valid cap) := by
   have hcl : s.phase.isClosed := by simp [ChanPhase.isClosed, hph]
   have hclean : s.items = 0 ∧ s.inFlightCreditMsgs = 0 := by simpa [ChanState.Valid, hph] using hv
-  exact ⟨⟨s, .closed .closed, .sendAfterCloseClean hph, .sendAfterClose hcl, rfl, hph, hclean.1, hclean.2, hv⟩,
-         ⟨s, .closed .closed, .closeAfterCloseClean hph, .closeAfterClose hcl, rfl, hph, hclean.1, hclean.2, hv⟩,
-         ⟨_, .ownerExitClosed hcl, rfl, rfl, ⟨rfl, rfl⟩⟩⟩
+  exact ⟨by simp [ChanPhase.ctrlAlive, hph],
+         ⟨s, .closed .closed, .sendAfterCloseClean hph, .sendAfterClose hcl, rfl, hph, hclean.1, hclean.2, hv⟩,
+         ⟨s, .closed .closed, .closeAfterCloseClean hph, .closeAfterClose hcl, rfl, hph, hclean.1, hclean.2, hv⟩⟩
 
-/-- After a finished error close (`closedError reason`), both `send` and `close` are
-    immediately enabled without blocking, return `SessionClosed (.peerDown reason)`,
-    preserve `closedError reason`, `inFlightCreditMsgs = 0`, and validity, and
-    `ownerExitClosed` terminates the coordinator (`ctrlAlive = false`). -/
+/-- After a finished error close (`closedError reason`, whose close already reported
+    `peerDown reason`) the coordinator has already exited (`ctrlAlive = false`), and
+    both `send` and `close` are immediately enabled without blocking, return
+    `SessionClosed .closed`, and preserve `closedError reason`,
+    `inFlightCreditMsgs = 0`, and validity. -/
 theorem chan_closed_error_nonblocking (hv : s.Valid cap) (hph : s.phase = .closedError reason) :
+    s.phase.ctrlAlive = false ∧
     (∃ t res, ChanPostCloseOp cap s .send t res ∧ ChanStep cap s t ∧
-      res = .closed (.peerDown reason) ∧ t.phase = .closedError reason ∧
+      res = .closed .closed ∧ t.phase = .closedError reason ∧
       t.inFlightCreditMsgs = 0 ∧ t.Valid cap) ∧
     (∃ t res, ChanPostCloseOp cap s .close t res ∧ ChanStep cap s t ∧
-      res = .closed (.peerDown reason) ∧ t.phase = .closedError reason ∧
-      t.inFlightCreditMsgs = 0 ∧ t.Valid cap) ∧
-    (∃ t, ChanStep cap s t ∧ t.phase = .terminated ∧ t.phase.ctrlAlive = false ∧ t.Valid cap) := by
+      res = .closed .closed ∧ t.phase = .closedError reason ∧
+      t.inFlightCreditMsgs = 0 ∧ t.Valid cap) := by
   have hcl : s.phase.isClosed := by simp [ChanPhase.isClosed, hph]
   have herr : s.inFlightCreditMsgs = 0 := by simpa [ChanState.Valid, hph] using hv
-  exact ⟨⟨s, .closed (.peerDown reason), .sendAfterCloseError hph, .sendAfterClose hcl, rfl, hph, herr, hv⟩,
-         ⟨s, .closed (.peerDown reason), .closeAfterCloseError hph, .closeAfterClose hcl, rfl, hph, herr, hv⟩,
-         ⟨_, .ownerExitClosed hcl, rfl, rfl, ⟨rfl, rfl⟩⟩⟩
+  exact ⟨by simp [ChanPhase.ctrlAlive, hph],
+         ⟨s, .closed .closed, .sendAfterCloseError hph, .sendAfterClose hcl, rfl, hph, herr, hv⟩,
+         ⟨s, .closed .closed, .closeAfterCloseError hph, .closeAfterClose hcl, rfl, hph, herr, hv⟩⟩
 
 /-- Unified post-close non-blocking theorem: in any closed channel state (`closedClean`
-    or `closedError reason`), every `send` or `close` operation is immediately enabled
-    without blocking, returns `SessionClosed` with the exact closure reason, and
-    preserves `ChanState.Valid`. -/
+    or `closedError reason`), the coordinator has exited and every `send` or `close`
+    operation is immediately enabled without blocking, returns `SessionClosed` with
+    the phase's closure reason, and preserves `ChanState.Valid`. -/
 theorem chan_after_close_nonblocking (hv : s.Valid cap) (hcl : s.phase.isClosed) (op : ChanOp) :
     ∃ t r, ChanPostCloseOp cap s op t (.closed r) ∧ ChanStep cap s t ∧
-      s.phase.closedReason = some r ∧ t.phase = s.phase ∧ t.Valid cap := by
+      s.phase.closedReason = some r ∧ s.phase.ctrlAlive = false ∧ t.phase = s.phase ∧ t.Valid cap := by
   match hph : s.phase with
   | .open | .closing _ _ | .dead _ | .ownerDead _ _ | .terminated =>
     simp [ChanPhase.isClosed, hph] at hcl
   | .closedClean =>
     cases op with
-    | send => exact ⟨s, .closed, .sendAfterCloseClean hph, .sendAfterClose hcl, rfl, hph, hv⟩
-    | close => exact ⟨s, .closed, .closeAfterCloseClean hph, .closeAfterClose hcl, rfl, hph, hv⟩
+    | send => exact ⟨s, .closed, .sendAfterCloseClean hph, .sendAfterClose hcl, rfl, rfl, hph, hv⟩
+    | close => exact ⟨s, .closed, .closeAfterCloseClean hph, .closeAfterClose hcl, rfl, rfl, hph, hv⟩
   | .closedError reason =>
     cases op with
-    | send => exact ⟨s, .peerDown reason, .sendAfterCloseError hph, .sendAfterClose hcl, rfl, hph, hv⟩
-    | close => exact ⟨s, .peerDown reason, .closeAfterCloseError hph, .closeAfterClose hcl, rfl, hph, hv⟩
+    | send => exact ⟨s, .closed, .sendAfterCloseError hph, .sendAfterClose hcl, rfl, rfl, hph, hv⟩
+    | close => exact ⟨s, .closed, .closeAfterCloseError hph, .closeAfterClose hcl, rfl, rfl, hph, hv⟩
 
 /-- Multi-step execution of a sequence of post-close `send`/`close` operations. -/
 inductive ChanPostCloseTrace (cap : Nat) : ChanState → List ChanOp → ChanState → List ChanOpResult → Prop where
@@ -1186,19 +1206,18 @@ inductive ChanPostCloseTrace (cap : Nat) : ChanState → List ChanOp → ChanSta
 
 /-- Arbitrary repeated `send`/`close` sequences after a finished close (double-close,
     send-after-close, close-after-send-after-close, or `N` repeated operations) all
-    complete without blocking, return `SessionClosed` with the exact closure reason
-    for every operation, preserve `ChanState.Valid`, and afterwards `ownerExitClosed`
-    terminates the coordinator cleanly (`ctrlAlive = false`). -/
+    complete without blocking, return `SessionClosed` with the phase's closure reason
+    for every operation, preserve `ChanState.Valid`, and run with no live coordinator
+    before, during, and after the sequence (`ctrlAlive = false`). -/
 theorem chan_repeated_after_close_nonblocking (hv : s.Valid cap) (hcl : s.phase.isClosed)
     (ops : List ChanOp) :
-    ∃ r t ress term,
+    ∃ r t ress,
       s.phase.closedReason = some r ∧
       ChanPostCloseTrace cap s ops t ress ∧
       t = s ∧ t.Valid cap ∧
       ress.length = ops.length ∧
       (∀ res, res ∈ ress → res = .closed r) ∧
-      ChanStep cap t term ∧ term.phase = .terminated ∧
-      term.phase.ctrlAlive = false ∧ term.Valid cap := by
+      t.phase.ctrlAlive = false := by
   have hr : ∃ r, s.phase.closedReason = some r ∧
       ∀ op, ChanPostCloseOp cap s op s (.closed r) := by
     match hph : s.phase with
@@ -1210,7 +1229,7 @@ theorem chan_repeated_after_close_nonblocking (hv : s.Valid cap) (hcl : s.phase.
       | send => exact .sendAfterCloseClean hph
       | close => exact .closeAfterCloseClean hph
     | .closedError reason =>
-      refine ⟨.peerDown reason, rfl, fun op => ?_⟩
+      refine ⟨.closed, rfl, fun op => ?_⟩
       cases op with
       | send => exact .sendAfterCloseError hph
       | close => exact .closeAfterCloseError hph
@@ -1227,11 +1246,18 @@ theorem chan_repeated_after_close_nonblocking (hv : s.Valid cap) (hcl : s.phase.
       | head => rfl
       | tail _ ht => exact hall res ht
   obtain ⟨ress, htrace, hlen, hall⟩ := htr
-  exact ⟨r, s, ress, _, hcr, htrace, rfl, hv, hlen, hall, .ownerExitClosed hcl, rfl, rfl, ⟨rfl, rfl⟩⟩
+  have hdead : s.phase.ctrlAlive = false := by
+    match hph : s.phase with
+    | .open | .closing _ _ | .dead _ | .ownerDead _ _ | .terminated =>
+      simp [ChanPhase.isClosed, hph] at hcl
+    | .closedClean => rfl
+    | .closedError _ => rfl
+  exact ⟨r, s, ress, hcr, htrace, rfl, hv, hlen, hall, hdead⟩
 
-/-- When the owner exits after close (`closedClean`/`closedError`), after consumer crash
-    (`dead`), or after `BoundedEnd` has already been handed off (`closing true d`), the
-    coordinator exits immediately on the owner's `DOWN` notice with zero leaked actors. -/
+/-- When the owner exits after close (`closedClean`/`closedError`, whose coordinator is
+    already gone), after consumer crash (`dead`), or after `BoundedEnd` has already been
+    handed off (`closing true d`), the channel reaches `terminated` with zero leaked actors
+    (the `dead` and `closing` coordinators exit on the owner's `DOWN` notice). -/
 theorem chan_owner_exit_terminates_closed {s : ChanState}
     (hph : s.phase.isClosed ∨ (∃ r, s.phase = .dead r) ∨ (∃ d, s.phase = .closing true d)) :
     ∃ t, ChanStep cap s t ∧ t.phase = .terminated ∧ t.phase.ctrlAlive = false ∧
@@ -1240,6 +1266,125 @@ theorem chan_owner_exit_terminates_closed {s : ChanState}
   · exact ⟨_, .ownerExitClosed hcl, rfl, rfl, rfl, rfl, ⟨rfl, rfl⟩⟩
   · exact ⟨_, .ownerExitDead hd, rfl, rfl, rfl, rfl, ⟨rfl, rfl⟩⟩
   · exact ⟨_, .ownerExitClosing hclg, rfl, rfl, rfl, rfl, ⟨rfl, rfl⟩⟩
+
+/-- Live coordinators a producer holds across any number of channels it has opened. -/
+def liveCoordinators : List ChanState → Nat
+  | [] => 0
+  | c :: cs => (if c.phase.ctrlAlive then 1 else 0) + liveCoordinators cs
+
+/-- A long-lived producer that has finished (`closedClean`/`closedError`) or abandoned by
+    exiting (`terminated`) every channel it opened holds zero live coordinators, for any
+    number of open/close cycles: a finished close releases its coordinator immediately
+    instead of keeping it until the producer exits, so `ALIEN_ACR_MAX_LIVE` cannot be
+    exhausted by repeated open/close cycles in one actor. -/
+theorem chan_finished_channels_hold_no_coordinator (chans : List ChanState)
+    (h : ∀ c, c ∈ chans → c.phase.isClosed ∨ c.phase = .terminated) :
+    liveCoordinators chans = 0 := by
+  induction chans with
+  | nil => rfl
+  | cons c cs ih =>
+    have hc : c.phase.ctrlAlive = false := by
+      rcases h c (.head cs) with hcl | ht
+      · match hph : c.phase with
+        | .open | .closing _ _ | .dead _ | .ownerDead _ _ | .terminated =>
+          simp [ChanPhase.isClosed, hph] at hcl
+        | .closedClean => rfl
+        | .closedError _ => rfl
+      · simp [ChanPhase.ctrlAlive, ht]
+    have hrest : liveCoordinators cs = 0 := ih (fun c' hm => h c' (.tail c hm))
+    simp [liveCoordinators, hc, hrest]
+
+/-- Every step that finishes a channel is `joinNormal` after `BoundedEnd`, `closeAfterCrash`
+    after a consumer crash, or `consumerAbort` after a producer crash, and it leaves no live
+    coordinator in the resulting state. -/
+theorem chan_finishing_step_releases_coordinator (step : ChanStep cap s t)
+    (hopen : ¬ s.phase.isClosed) (hfin : t.phase.isClosed) :
+    t.phase.ctrlAlive = false ∧
+    (s.phase = .closing true true ∨ (∃ r, s.phase = .dead r) ∨ (∃ r, s.phase = .ownerDead r true)) := by
+  cases step with
+  | joinNormal hph _ => exact ⟨rfl, Or.inl hph⟩
+  | closeAfterCrash hph => exact ⟨rfl, Or.inr (Or.inl ⟨_, hph⟩)⟩
+  | consumerAbort hph _ => exact ⟨rfl, Or.inr (Or.inr ⟨_, hph⟩)⟩
+  | sendAfterClose hcl => exact absurd hcl hopen
+  | closeAfterClose hcl => exact absurd hcl hopen
+  | _ => simp_all [ChanPhase.isClosed]
+
+/-! ### Orphan-Free `bounded-chan-new` Start-Up (`ChanStart`) -/
+
+/-- Start-up state of `bounded-chan-new`: which actors are alive, whether the coordinator
+    monitors the consumer, whether it has sent its ready `ChanAck`, and whether the producer
+    still lives. The producer returns a handle only after ready and raises if the coordinator
+    exits first. -/
+structure ChanStart where
+  ctrlAlive : Bool
+  consumerAlive : Bool
+  watched : Bool
+  ready : Bool
+  ownerAlive : Bool
+
+/-- Start-up transitions before ready. Only the coordinator spawns the consumer and it
+    monitors it in the same step (monitoring an already-exited consumer still yields its
+    DOWN); a consumer spawn that raises (for example at `ALIEN_ACR_MAX_LIVE`) ends the
+    coordinator; ready is reported only for a watched consumer; and the producer may crash
+    at any point, which the coordinator answers with `producerCrashOpen`. -/
+inductive ChanStartStep : ChanStart → ChanStart → Prop where
+  | spawnConsumer (hc : s.ctrlAlive = true) (hn : s.consumerAlive = false) :
+      ChanStartStep s { s with consumerAlive := true, watched := true }
+  | spawnFails (hc : s.ctrlAlive = true) (hn : s.consumerAlive = false) :
+      ChanStartStep s { s with ctrlAlive := false }
+  | reportReady (hc : s.ctrlAlive = true) (hw : s.watched = true) :
+      ChanStartStep s { s with ready := true }
+  | ownerCrash (ho : s.ownerAlive = true) :
+      ChanStartStep s { s with ownerAlive := false }
+
+/-- States reachable from a freshly spawned coordinator with a live producer. -/
+inductive ChanStartReachable : ChanStart → Prop where
+  | init : ChanStartReachable ⟨true, false, false, false, true⟩
+  | step (hr : ChanStartReachable s) (hs : ChanStartStep s t) : ChanStartReachable t
+
+/-- No orphan at start-up, whatever the producer does: a running consumer always has a live
+    coordinator that monitors it (so a producer crash at any point is answered with
+    `BoundedAbort`), a coordinator that exited (failed consumer spawn) leaves no consumer
+    behind, and a ready report implies both actors are alive. -/
+theorem chan_start_no_orphan (hr : ChanStartReachable s) :
+    (s.consumerAlive = true → s.ctrlAlive = true ∧ s.watched = true) ∧
+    (s.watched = true → s.consumerAlive = true) ∧
+    (s.ctrlAlive = false → s.consumerAlive = false) ∧
+    (s.ready = true → s.ctrlAlive = true ∧ s.consumerAlive = true) := by
+  induction hr with
+  | init => simp
+  | step _ hs ih =>
+    obtain ⟨h1, h2, h3, h4⟩ := ih
+    cases hs with
+    | spawnConsumer hc hn =>
+      refine ⟨fun _ => ⟨hc, rfl⟩, fun _ => rfl, fun h => by simp_all, fun h => ?_⟩
+      have := h4 h
+      simp_all
+    | spawnFails hc hn =>
+      refine ⟨fun h => by simp_all, fun h => by simp_all, fun _ => hn, fun h => ?_⟩
+      have := h4 h
+      simp_all
+    | reportReady hc hw =>
+      exact ⟨fun h => h1 h, fun h => h2 h, fun h => by simp_all, fun _ => ⟨hc, h2 hw⟩⟩
+    | ownerCrash _ =>
+      exact ⟨fun h => h1 h, fun h => h2 h, fun h => h3 h, fun h => h4 h⟩
+
+/-- `bounded-chan-new` returns a handle only after the ready report, so every returned
+    channel starts with a live coordinator monitoring a live consumer, and a start whose
+    coordinator exited first (reported as an error) leaves no actor at all. -/
+theorem chan_start_ready_handle (hr : ChanStartReachable s) :
+    (s.ready = true → s.ctrlAlive = true ∧ s.consumerAlive = true ∧ s.watched = true) ∧
+    (s.ctrlAlive = false → s.consumerAlive = false ∧ s.ready = false) := by
+  obtain ⟨h1, _, h3, h4⟩ := chan_start_no_orphan hr
+  constructor
+  · intro h
+    obtain ⟨hc, hcons⟩ := h4 h
+    exact ⟨hc, hcons, (h1 hcons).2⟩
+  · intro hd
+    refine ⟨h3 hd, ?_⟩
+    cases hready : s.ready with
+    | false => rfl
+    | true => simp_all
 
 /-- Whenever the coordinator holds at least one unspent credit (`0 < s.credits`)
     in an `.open`, `.closing`, or `.ownerDead` phase, the consumer mailbox
@@ -1495,6 +1640,10 @@ theorem unanswered_exit_closes (exit : ServerExit (α := α) .waiting reason que
 #print axioms chan_after_close_nonblocking
 #print axioms chan_repeated_after_close_nonblocking
 #print axioms chan_owner_exit_terminates_closed
+#print axioms chan_finished_channels_hold_no_coordinator
+#print axioms chan_finishing_step_releases_coordinator
+#print axioms chan_start_no_orphan
+#print axioms chan_start_ready_handle
 #print axioms chan_abort_slot_when_credit_pos
 #print axioms chan_abort_slot_when_credit_delivered
 #print axioms chan_producer_crash_progress
