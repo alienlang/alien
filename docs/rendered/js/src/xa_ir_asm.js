@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 387 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 395 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -9364,7 +9364,10 @@ function xaObjDotLblP(s) {
   return (stringp(s) && (al_bool((al_len(s) > 0n)) && al_bool((al_at(s, 0n) === 46n))));
 }
 
-/** Pass 1 for relocatable .text/.data: compute section size, label map (name -> off), and ordered (name . off) list. */
+/**
+ * Pass 1 for relocatable .text/.data: compute section size, label map (name -> off), and ordered (name . off) list;
+ * a label defined twice is a hard error (it would silently alias two symbols, e.g. an export and a trampoline).
+ */
 function xaObjX64Pass1(insts, pos, lmap, revOrd) {
   if ((insts === null)) {
     return [pos, lmap, reverse(revOrd)];
@@ -9373,7 +9376,11 @@ function xaObjX64Pass1(insts, pos, lmap, revOrd) {
     const op = head(ins);
     if ((op === 0n)) {
       const lbl = nth(1n, ins);
-      return xaObjX64Pass1(tail(insts), pos, mapPut(lmap, lbl, pos), cons(cons(lbl, pos), revOrd));
+      if (lmap.has(lbl)) {
+        throw new Error(("xa-emit-x64-obj-bundle: duplicate label definition: " + String(lbl)));
+      } else {
+        return xaObjX64Pass1(tail(insts), pos, mapPut(lmap, lbl, pos), cons(cons(lbl, pos), revOrd));
+      }
     } else {
       return xaObjX64Pass1(tail(insts), al_wrap((pos + xaInstSize(ins, pos))), lmap, revOrd);
     }
@@ -9423,7 +9430,10 @@ function xaObjX64ClassifyLbl(lbl, textM, dataM, bssM, extM) {
   }
 }
 
-/** Pass 2 for relocatable .text: resolve intra-.text branches directly, record cross-section RIP and external PLT32 relocs. */
+/**
+ * Pass 2 for relocatable .text: resolve intra-.text branches and RIP refs to gensym labels directly, record cross-section
+ * RIP and external PLT32 relocs.
+ */
 function xaObjX64Pass2Code(insts, pos, textM, dataM, bssM, extM, bytesAcc, relsAcc) {
   if ((insts === null)) {
     return cons(reverse(bytesAcc), reverse(relsAcc));
@@ -9499,8 +9509,14 @@ function xaObjX64Pass2Code(insts, pos, textM, dataM, bssM, extM, bytesAcc, relsA
           }
         })();
         const skind = xaObjX64ClassifyLbl(lbl, textM, dataM, bssM, extM);
-        const nb = cons(xaPk3U32(xaRexW1(xaRegHi(r), 0n), opc, xaModrm(0n, xaRegLo(r), 5n), 0n), bytesAcc);
-        const nr = cons([al_wrap((pos + 3n)), sym("x64-pc32"), skind, lbl, 0n, al_wrap((pos + 7n))], relsAcc);
+        const localP = (al_eq(skind, sym("text")) && al_bool((!stringp(lbl))));
+        const disp = (al_truthy(localP) ? al_wrap((textM.get(lbl) - al_wrap((pos + 7n)))) : 0n);
+        const nb = cons(xaPk3U32(xaRexW1(xaRegHi(r), 0n), opc, xaModrm(0n, xaRegLo(r), 5n), disp), bytesAcc);
+        const nr = (
+          al_truthy(localP)
+            ? relsAcc
+            : cons([al_wrap((pos + 3n)), sym("x64-pc32"), skind, lbl, 0n, al_wrap((pos + 7n))], relsAcc)
+        );
         return xaObjX64Pass2Code(tail(insts), al_wrap((pos + sz)), textM, dataM, bssM, extM, nb, nr);
       }
       case 47n:
@@ -9706,6 +9722,8 @@ function xaInstSizeOpts(ins, pos, tcR15P) {
       return 7n;
     } else if ((op === 150n)) {
       return 11n;
+    } else if ((op === 179n)) {
+      return 8n;
     } else {
       return xaInstSize(ins, pos);
     }
@@ -9727,12 +9745,14 @@ function xaEncInstRawOpts(ins, vaddr, lbls, acc, tcR15P, win64P) {
     return xaEncR15opRaw(137n, nth(2n, ins), nth(1n, ins), acc);
   } else if ((al_truthy(tcR15P) && (op === 150n))) {
     return xaEncMovR15i64Raw(nth(1n, ins), nth(2n, ins), acc);
+  } else if ((al_truthy(win64P) && (op === 179n))) {
+    return cons(xaPkU32(xaChkI32(nth(1n, ins), "win64-probe")), cons(xaPk4(72n, 133n, 164n, 36n), acc));
   } else {
     return xaEncInstRaw(ins, vaddr, lbls, acc);
   }
 }
 
-/** Pass 1 for relocatable .text/.data with optional tc-r15 instruction sizing. */
+/** Pass 1 for relocatable .text/.data with optional tc-r15 instruction sizing (duplicate labels are a hard error). */
 function xaObjX64Pass1Opts(insts, pos, lmap, revOrd, tcR15P) {
   if ((insts === null)) {
     return [pos, lmap, reverse(revOrd)];
@@ -9741,14 +9761,21 @@ function xaObjX64Pass1Opts(insts, pos, lmap, revOrd, tcR15P) {
     const op = head(ins);
     if ((op === 0n)) {
       const lbl = nth(1n, ins);
-      return xaObjX64Pass1Opts(tail(insts), pos, mapPut(lmap, lbl, pos), cons(cons(lbl, pos), revOrd), tcR15P);
+      if (lmap.has(lbl)) {
+        throw new Error(("xa-emit-x64-obj-bundle-opts: duplicate label definition: " + String(lbl)));
+      } else {
+        return xaObjX64Pass1Opts(tail(insts), pos, mapPut(lmap, lbl, pos), cons(cons(lbl, pos), revOrd), tcR15P);
+      }
     } else {
       return xaObjX64Pass1Opts(tail(insts), al_wrap((pos + xaInstSizeOpts(ins, pos, tcR15P))), lmap, revOrd, tcR15P);
     }
   }
 }
 
-/** Pass 2 for relocatable .text honoring tc-r15 encoding and Win64 fail-closed checks. */
+/**
+ * Pass 2 for relocatable .text honoring tc-r15 encoding, Win64 page probes and fail-closed checks (RIP refs to gensym labels
+ * are resolved in place).
+ */
 function xaObjX64Pass2CodeOpts(insts, pos, textM, dataM, bssM, extM, bytesAcc, relsAcc, tcR15P, win64P) {
   if ((insts === null)) {
     return cons(reverse(bytesAcc), reverse(relsAcc));
@@ -9824,8 +9851,14 @@ function xaObjX64Pass2CodeOpts(insts, pos, textM, dataM, bssM, extM, bytesAcc, r
           }
         })();
         const skind = xaObjX64ClassifyLbl(lbl, textM, dataM, bssM, extM);
-        const nb = cons(xaPk3U32(xaRexW1(xaRegHi(r), 0n), opc, xaModrm(0n, xaRegLo(r), 5n), 0n), bytesAcc);
-        const nr = cons([al_wrap((pos + 3n)), sym("x64-pc32"), skind, lbl, 0n, al_wrap((pos + 7n))], relsAcc);
+        const localP = (al_eq(skind, sym("text")) && al_bool((!stringp(lbl))));
+        const disp = (al_truthy(localP) ? al_wrap((textM.get(lbl) - al_wrap((pos + 7n)))) : 0n);
+        const nb = cons(xaPk3U32(xaRexW1(xaRegHi(r), 0n), opc, xaModrm(0n, xaRegLo(r), 5n), disp), bytesAcc);
+        const nr = (
+          al_truthy(localP)
+            ? relsAcc
+            : cons([al_wrap((pos + 3n)), sym("x64-pc32"), skind, lbl, 0n, al_wrap((pos + 7n))], relsAcc)
+        );
         return xaObjX64Pass2CodeOpts(tail(insts), al_wrap((pos + sz)), textM, dataM, bssM, extM, nb, nr, tcR15P, win64P);
       }
       case 47n:
@@ -9861,74 +9894,256 @@ function xaObjX64Win64NonvolP(r) {
 }
 
 /**
- * Collect per-function Win64 SEH prologue unwind records from normalized .text IR.
- * Each record is (fn-name start-off end-off prolog-size ops-list) in ascending function order.
+ * Return true when an IR instruction outside a frame (before the prologue) leaves rsp and rbp untouched: GPR-destination
+ * ops must not target rsp/rbp, pop is rejected; stores, compares, branches, calls and SSE ops never write them.
  */
-function xaObjX64CollectUnwind(insts, pos, tcR15P, curFn, curStart, inPro, proSz, ops, acc) {
+function xaObjX64UnwPreOkP(ins) {
+  const op = head(ins);
+  switch (op) {
+    case 19n:
+    {
+      return null;
+    }
+    case 1n:
+    case 2n:
+    case 4n:
+    case 11n:
+    case 12n:
+    case 14n:
+    case 15n:
+    case 16n:
+    case 23n:
+    case 24n:
+    case 25n:
+    case 26n:
+    case 27n:
+    case 29n:
+    case 30n:
+    case 31n:
+    case 32n:
+    case 33n:
+    case 34n:
+    case 35n:
+    case 36n:
+    case 37n:
+    case 38n:
+    case 40n:
+    case 42n:
+    case 44n:
+    case 52n:
+    case 56n:
+    case 57n:
+    case 58n:
+    case 61n:
+    case 62n:
+    case 63n:
+    case 64n:
+    case 65n:
+    case 66n:
+    case 67n:
+    case 69n:
+    case 70n:
+    case 77n:
+    case 78n:
+    case 80n:
+    case 84n:
+    case 93n:
+    case 120n:
+    case 132n:
+    case 135n:
+    case 138n:
+    case 139n:
+    case 141n:
+    case 143n:
+    case 145n:
+    case 148n:
+    case 163n:
+    {
+      const d = nth(1n, ins);
+      return al_bool((!(al_equal(d, 4n) || al_equal(d, 5n))));
+    }
+    case 76n:
+    {
+      const d = nth(2n, ins);
+      return al_bool((!(al_equal(d, 4n) || al_equal(d, 5n))));
+    }
+    default:
+    {
+      return true;
+    }
+  }
+}
+
+/**
+ * Close a push-rbp / mov-rbp-rsp prologue followed by nk pushes: pad with a virtual 8-byte alloc when nk is odd so
+ * rbp == described rsp + 16*F, then append SET_FPREG(rbp, F) so later rsp moves in the body never affect unwinding.
+ * Returns the reversed op list, or nil when F would exceed the 4-bit FrameOffset field.
+ */
+function xaObjX64UnwFpClose(ops, pro, nk) {
+  const pad = (((nk & 1n) === 1n) ? 8n : 0n);
+  const f = (al_wrap((al_wrap((nk * 8n)) + pad)) >> 4n);
+  const ops1 = ((pad === 8n) ? cons([sym("alloc"), pro, 8n], ops) : ops);
+  if ((f > 15n)) {
+    return null;
+  } else {
+    return cons([sym("set-fpreg"), pro, 5n, f], ops1);
+  }
+}
+
+/** Finish the reversed op list of the current collection mode (only an open rbp frame needs closing). */
+function xaObjX64UnwFinal(mode, ops, pro, nk) {
+  if (al_eq(mode, sym("fppush"))) {
+    return xaObjX64UnwFpClose(ops, pro, nk);
+  } else {
+    return ops;
+  }
+}
+
+/** Append a finished unwind entry (fn-name start end prolog-size ops-asc) when the function described any op. */
+function xaObjX64UnwEmit(fn, start, pos, pro, ops, acc) {
+  if (((!(fn === null)) && pairp(ops))) {
+    return cons([fn, start, pos, pro, reverse(ops)], acc);
+  } else {
+    return acc;
+  }
+}
+
+/**
+ * Rewrite a reversed op list so every op applies from offset 0 (a continuation label entered with the frame of the
+ * preceding function already established, e.g. rt_try_catch inside rt_b_xa_try's frame after rt_sb_longjmp).
+ */
+function xaObjX64UnwZeroOffs(ops, acc) {
+  if ((ops === null)) {
+    return reverse(acc);
+  } else {
+    const o = head(ops);
+    return xaObjX64UnwZeroOffs(tail(ops), cons(cons(head(o), cons(0n, tail(tail(o)))), acc));
+  }
+}
+
+/** Return the unwind op for a push of GPR r (PUSH_NONVOL for Win64 nonvolatile registers, else an 8-byte alloc). */
+function xaObjX64UnwPushOp(r, rel) {
+  if (al_truthy(xaObjX64Win64NonvolP(r))) {
+    return [sym("push-nonvol"), rel, r];
+  } else {
+    return [sym("alloc"), rel, 8n];
+  }
+}
+
+/**
+ * Collect per-function Win64 SEH unwind records from normalized .text IR (design 5.3).
+ * Modes: pre (stack check / tests before the frame), fpwait (after push rbp), fppush (rbp frame established; pushes
+ * follow), nofp (rsp-only prologue: pushes, sub rsp, xmm saves, optional SET_FPREG last), done.
+ * rbp frames are described with SET_FPREG so body pushes and call.ext areas stay unwindable; the continuation labels
+ * rt_tail_guard_ret and rt_try_catch run inside an already established rbp frame and get offset-0 records.
+ * Each record is (fn-name start-off end-off prolog-size ops-asc) in ascending function order.
+ */
+function xaObjX64CollectUnwind(insts, pos, tcR15P, fn, start, mode, pro, ops, nk, acc) {
   if ((insts === null)) {
-    const acc1 = (
-      ((!(curFn === null)) && pairp(ops))
-        ? cons([curFn, curStart, pos, proSz, reverse(ops)], acc)
-        : acc
-    );
-    return reverse(acc1);
+    return reverse(xaObjX64UnwEmit(fn, start, pos, pro, xaObjX64UnwFinal(mode, ops, pro, nk), acc));
   } else {
     const ins = head(insts);
     const op = head(ins);
     if ((op === 0n)) {
       const lbl = nth(1n, ins);
-      if ((stringp(lbl) && (!al_truthy(xaObjDotLblP(lbl))))) {
-        const acc1 = (
-          ((!(curFn === null)) && pairp(ops))
-            ? cons([curFn, curStart, pos, proSz, reverse(ops)], acc)
-            : acc
-        );
-        return xaObjX64CollectUnwind(tail(insts), pos, tcR15P, lbl, pos, true, 0n, null, acc1);
+      if (al_equal(lbl, "rt_tail_guard_ret")) {
+        return xaObjX64CollectUnwind(tail(insts), pos, tcR15P, lbl, pos, sym("done"), 0n, [[sym("set-fpreg"), 0n, 5n, 1n], [sym("alloc"), 0n, 16n], [sym("push-nonvol"), 0n, 5n]], 0n, xaObjX64UnwEmit(fn, start, pos, pro, xaObjX64UnwFinal(mode, ops, pro, nk), acc));
+      } else if (al_equal(lbl, "rt_try_catch")) {
+        return xaObjX64CollectUnwind(tail(insts), pos, tcR15P, lbl, pos, sym("done"), 0n, xaObjX64UnwZeroOffs(xaObjX64UnwFinal(mode, ops, pro, nk), null), 0n, xaObjX64UnwEmit(fn, start, pos, pro, xaObjX64UnwFinal(mode, ops, pro, nk), acc));
+      } else if ((stringp(lbl) && (!al_truthy(xaObjDotLblP(lbl))))) {
+        return xaObjX64CollectUnwind(tail(insts), pos, tcR15P, lbl, pos, sym("pre"), 0n, null, 0n, xaObjX64UnwEmit(fn, start, pos, pro, xaObjX64UnwFinal(mode, ops, pro, nk), acc));
+      } else if (al_eq(mode, sym("pre"))) {
+        return xaObjX64CollectUnwind(tail(insts), pos, tcR15P, fn, start, mode, pro, ops, nk, acc);
       } else {
-        return xaObjX64CollectUnwind(tail(insts), pos, tcR15P, curFn, curStart, null, proSz, ops, acc);
+        return xaObjX64CollectUnwind(tail(insts), pos, tcR15P, fn, start, sym("done"), pro, xaObjX64UnwFinal(mode, ops, pro, nk), 0n, acc);
       }
     } else {
-      const sz = xaInstSizeOpts(ins, pos, tcR15P);
-      const npos = al_wrap((pos + sz));
-      if ((!al_truthy(inPro))) {
-        return xaObjX64CollectUnwind(tail(insts), npos, tcR15P, curFn, curStart, null, proSz, ops, acc);
-      } else {
-        const relEnd = al_wrap((npos - curStart));
-        if ((relEnd > 255n)) {
-          return xaObjX64CollectUnwind(tail(insts), npos, tcR15P, curFn, curStart, null, proSz, ops, acc);
+      const npos = al_wrap((pos + xaInstSizeOpts(ins, pos, tcR15P)));
+      const rel = al_wrap((npos - start));
+      if ((al_eq(mode, sym("done")) || ((!(al_eq(mode, sym("pre")))) && (rel > 255n)))) {
+        return xaObjX64CollectUnwind(tail(insts), npos, tcR15P, fn, start, sym("done"), pro, xaObjX64UnwFinal(mode, ops, pro, nk), 0n, acc);
+      } else if (al_eq(mode, sym("pre"))) {
+        if (((op === 18n) && (nth(1n, ins) === 5n))) {
+          return xaObjX64CollectUnwind(tail(insts), npos, tcR15P, fn, pos, sym("fpwait"), al_wrap((npos - pos)), [[sym("push-nonvol"), al_wrap((npos - pos)), 5n]], 0n, acc);
+        } else if (((op === 18n) || (op === 20n) || ((op === 12n) && (nth(1n, ins) === 4n)))) {
+          return xaObjX64CollectUnwind(insts, pos, tcR15P, fn, pos, sym("nofp"), 0n, ops, nk, acc);
+        } else if (al_truthy(xaObjX64UnwPreOkP(ins))) {
+          return xaObjX64CollectUnwind(tail(insts), npos, tcR15P, fn, start, sym("pre"), pro, ops, nk, acc);
         } else {
-          if ((op === 18n)) {
-            const r = nth(1n, ins);
-            const uop = (
-              al_truthy(xaObjX64Win64NonvolP(r))
-                ? [sym("push-nonvol"), relEnd, r]
-                : [sym("alloc"), relEnd, 8n]
-            );
-            return xaObjX64CollectUnwind(tail(insts), npos, tcR15P, curFn, curStart, true, relEnd, cons(uop, ops), acc);
-          } else if ((op === 20n)) {
-            return xaObjX64CollectUnwind(tail(insts), npos, tcR15P, curFn, curStart, true, relEnd, cons([sym("alloc"), relEnd, 8n], ops), acc);
-          } else if (((op === 1n) && (nth(1n, ins) === 5n) && (nth(2n, ins) === 4n))) {
-            return xaObjX64CollectUnwind(tail(insts), npos, tcR15P, curFn, curStart, true, relEnd, cons([sym("set-fpreg"), relEnd, 5n, 0n], ops), acc);
-          } else if (((op === 12n) && (nth(1n, ins) === 4n) && (nth(2n, ins) > 0n) && ((nth(2n, ins) & 7n) === 0n))) {
-            return xaObjX64CollectUnwind(tail(insts), npos, tcR15P, curFn, curStart, true, relEnd, cons([sym("alloc"), relEnd, nth(2n, ins)], ops), acc);
-          } else if (((op === 14n) &&
-            (nth(1n, ins) === 5n) &&
-            (nth(2n, ins) === 4n) &&
-            (nth(3n, ins) >= 0n) &&
-            (nth(3n, ins) <= 240n) &&
-            ((nth(3n, ins) & 15n) === 0n))) {
-            return xaObjX64CollectUnwind(tail(insts), npos, tcR15P, curFn, curStart, true, relEnd, cons([sym("set-fpreg"), relEnd, 5n, (nth(3n, ins) >> 4n)], ops), acc);
-          } else if ((((op === 151n) || (op === 98n)) &&
-            (nth(1n, ins) === 4n) &&
-            (nth(3n, ins) >= 6n) &&
-            (nth(2n, ins) >= 0n) &&
-            ((nth(2n, ins) & 15n) === 0n))) {
-            return xaObjX64CollectUnwind(tail(insts), npos, tcR15P, curFn, curStart, true, relEnd, cons([sym("save-xmm128"), relEnd, nth(3n, ins), nth(2n, ins)], ops), acc);
-          } else {
-            return xaObjX64CollectUnwind(tail(insts), npos, tcR15P, curFn, curStart, null, proSz, ops, acc);
-          }
+          return xaObjX64CollectUnwind(tail(insts), npos, tcR15P, fn, start, sym("done"), pro, ops, 0n, acc);
+        }
+      } else if (al_eq(mode, sym("fpwait"))) {
+        if (((op === 1n) && (nth(1n, ins) === 5n) && (nth(2n, ins) === 4n))) {
+          return xaObjX64CollectUnwind(tail(insts), npos, tcR15P, fn, start, sym("fppush"), rel, ops, 0n, acc);
+        } else {
+          return xaObjX64CollectUnwind(insts, pos, tcR15P, fn, start, sym("nofp"), pro, ops, nk, acc);
+        }
+      } else if (al_eq(mode, sym("fppush"))) {
+        if ((op === 18n)) {
+          return xaObjX64CollectUnwind(tail(insts), npos, tcR15P, fn, start, sym("fppush"), rel, cons(xaObjX64UnwPushOp(nth(1n, ins), rel), ops), al_wrap((nk + 1n)), acc);
+        } else if ((op === 20n)) {
+          return xaObjX64CollectUnwind(tail(insts), npos, tcR15P, fn, start, sym("fppush"), rel, cons([sym("alloc"), rel, 8n], ops), al_wrap((nk + 1n)), acc);
+        } else {
+          return xaObjX64CollectUnwind(tail(insts), npos, tcR15P, fn, start, sym("done"), pro, xaObjX64UnwFpClose(ops, pro, nk), 0n, acc);
+        }
+      } else {
+        if ((op === 18n)) {
+          return xaObjX64CollectUnwind(tail(insts), npos, tcR15P, fn, start, sym("nofp"), rel, cons(xaObjX64UnwPushOp(nth(1n, ins), rel), ops), nk, acc);
+        } else if ((op === 20n)) {
+          return xaObjX64CollectUnwind(tail(insts), npos, tcR15P, fn, start, sym("nofp"), rel, cons([sym("alloc"), rel, 8n], ops), nk, acc);
+        } else if ((op === 179n)) {
+          return xaObjX64CollectUnwind(tail(insts), npos, tcR15P, fn, start, sym("nofp"), pro, ops, nk, acc);
+        } else if (((op === 1n) && (nth(1n, ins) === 5n) && (nth(2n, ins) === 4n))) {
+          return xaObjX64CollectUnwind(tail(insts), npos, tcR15P, fn, start, sym("done"), rel, cons([sym("set-fpreg"), rel, 5n, 0n], ops), 0n, acc);
+        } else if (((op === 12n) && (nth(1n, ins) === 4n) && (nth(2n, ins) > 0n) && ((nth(2n, ins) & 7n) === 0n))) {
+          return xaObjX64CollectUnwind(tail(insts), npos, tcR15P, fn, start, sym("nofp"), rel, cons([sym("alloc"), rel, nth(2n, ins)], ops), nk, acc);
+        } else if (((op === 14n) &&
+          (nth(1n, ins) === 5n) &&
+          (nth(2n, ins) === 4n) &&
+          (nth(3n, ins) >= 0n) &&
+          (nth(3n, ins) <= 240n) &&
+          ((nth(3n, ins) & 15n) === 0n))) {
+          return xaObjX64CollectUnwind(tail(insts), npos, tcR15P, fn, start, sym("done"), rel, cons([sym("set-fpreg"), rel, 5n, (nth(3n, ins) >> 4n)], ops), 0n, acc);
+        } else if ((((op === 151n) || (op === 98n)) &&
+          (nth(1n, ins) === 4n) &&
+          (nth(3n, ins) >= 6n) &&
+          (nth(2n, ins) >= 0n) &&
+          ((nth(2n, ins) & 15n) === 0n))) {
+          return xaObjX64CollectUnwind(tail(insts), npos, tcR15P, fn, start, sym("nofp"), rel, cons([sym("save-xmm128"), rel, nth(3n, ins), nth(2n, ins)], ops), nk, acc);
+        } else {
+          return xaObjX64CollectUnwind(tail(insts), npos, tcR15P, fn, start, sym("done"), pro, ops, 0n, acc);
         }
       }
+    }
+  }
+}
+
+/** Emit Win64 page probes (op 179 = test [rsp+d], rsp) for every 4 KiB page from rsp-4096 down to rsp-n. */
+function xaObjX64Win64Probes(k, n, acc) {
+  if ((k > n)) {
+    if (((n & 4095n) === 0n)) {
+      return acc;
+    } else {
+      return cons([179n, al_wrap((0n - n))], acc);
+    }
+  } else {
+    return xaObjX64Win64Probes(al_wrap((k + 4096n)), n, cons([179n, al_wrap((0n - k))], acc));
+  }
+}
+
+/**
+ * Precede each Win64 `sub rsp, N` with N >= 4096 by page probes (the __chkstk rule) so a large frame can never
+ * skip the thread's guard page on a partially committed stack.
+ */
+function xaObjX64Win64ProbeExpand(insts, acc) {
+  if ((insts === null)) {
+    return reverse(acc);
+  } else {
+    const ins = head(insts);
+    if (((head(ins) === 12n) && (nth(1n, ins) === 4n) && (nth(2n, ins) >= 4096n))) {
+      return xaObjX64Win64ProbeExpand(tail(insts), cons(ins, xaObjX64Win64Probes(4096n, nth(2n, ins), acc)));
+    } else {
+      return xaObjX64Win64ProbeExpand(tail(insts), cons(ins, acc));
     }
   }
 }
@@ -9940,7 +10155,8 @@ function xaEmitX64ObjBundleOpts(codeInsts, dataInsts, bssSize, globalDefs, extSy
   if (((!al_truthy(tcR15P)) && (!al_truthy(win64P)))) {
     return xaEmitX64ObjBundle(codeInsts, dataInsts, bssSize, globalDefs, extSyms, opts);
   } else {
-    const ncode = xaNormInsts(codeInsts);
+    const ncode0 = xaNormInsts(codeInsts);
+    const ncode = (al_truthy(win64P) ? xaObjX64Win64ProbeExpand(ncode0, null) : ncode0);
     const ndata = xaNormInsts(dataInsts);
     const cp1 = xaObjX64Pass1Opts(ncode, 0n, new Map(), null, tcR15P);
     const textSz = nth(0n, cp1);
@@ -9977,7 +10193,7 @@ function xaEmitX64ObjBundleOpts(codeInsts, dataInsts, bssSize, globalDefs, extSy
     const osName = (al_truthy(win64P) ? "windows" : "android");
     const objFmt = (al_truthy(win64P) ? "coff64" : "elf64");
     if (al_truthy(win64P)) {
-      const unw = xaObjX64CollectUnwind(ncode, 0n, tcR15P, null, 0n, null, 0n, null, null);
+      const unw = xaObjX64CollectUnwind(ncode, 0n, tcR15P, null, 0n, sym("pre"), 0n, null, 0n, null);
       return [
         "x86-64",
         osName,

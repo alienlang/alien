@@ -38485,8 +38485,9 @@ def xa_o2_pre_check_call(hn, args, argc, lex, rem, funs, globs, cspec, intop):
     if (al_equal(hn, "__xa_par_vec") or
         al_equal(hn, "__xa_par_ref") or
         al_equal(hn, "__xa_par_run") or
-        al_equal(hn, "__xa_future")):
-        _ac = (True if al_equal(hn, "__xa_par_vec") else (xa_arity_check(hn, cons(2, 2), argc) if al_equal(hn, "__xa_par_ref") else xa_arity_check(hn, cons(1, 1), argc)))
+        al_equal(hn, "__xa_future") or
+        al_equal(hn, "__xa_ffi_cb")):
+        _ac = (True if al_equal(hn, "__xa_par_vec") else (xa_arity_check(hn, cons(2, 2), argc) if al_equal(hn, "__xa_par_ref") else ((xa_o2_pre_cap_guard(hn, cspec), xa_arity_check(hn, cons(3, 3), argc))[-1] if al_equal(hn, "__xa_ffi_cb") else xa_arity_check(hn, cons(1, 1), argc))))
         return xa_o2_pre_loop(xa_push_exprs_with(lex, rem, args), funs, globs, cspec, intop)
     elif (not (xa_sb_has_p(hn, lex) is None)):
         return xa_o2_pre_loop(xa_push_exprs_with(lex, rem, args), funs, globs, cspec, intop)

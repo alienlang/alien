@@ -44305,8 +44305,12 @@ pub fn xa_o2_pre_check_call(hn: Val, args: Val, argc: Val, lex: Val, rem: Val, f
     if ((hn == "__xa_par_vec") ||
         (hn == "__xa_par_ref") ||
         (hn == "__xa_par_run") ||
-        (hn == "__xa_future")) {
-        let _ac = (if (hn == "__xa_par_vec") { true } else { (if (hn == "__xa_par_ref") { xa_arity_check(hn, cons(2, 2), argc) } else { xa_arity_check(hn, cons(1, 1), argc) }) });
+        (hn == "__xa_future") ||
+        (hn == "__xa_ffi_cb")) {
+        let _ac = (if (hn == "__xa_par_vec") { true } else { (if (hn == "__xa_par_ref") { xa_arity_check(hn, cons(2, 2), argc) } else { (if (hn == "__xa_ffi_cb") { {
+            xa_o2_pre_cap_guard(hn, cspec);
+            xa_arity_check(hn, cons(3, 3), argc)
+        } } else { xa_arity_check(hn, cons(1, 1), argc) }) }) });
         xa_o2_pre_loop(xa_push_exprs_with(lex, rem, args), funs, globs, cspec, intop)
     } else if (!(xa_sb_has_p(hn, lex)).is_none()) {
         xa_o2_pre_loop(xa_push_exprs_with(lex, rem, args), funs, globs, cspec, intop)

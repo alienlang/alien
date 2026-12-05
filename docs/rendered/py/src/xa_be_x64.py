@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 794 fns, 0 structs | 3 effectful]
+# [Alien pure view (python) | 795 fns, 0 structs | 3 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -26803,34 +26803,40 @@ def xa_be_x64_emit_export_c_tramp_win64(c_sym, alien_fn, params, ret_ty):
                                                                                                                                                                                                                         lambda __th_27:
                                                                                                                                                                                                                             (
                                                                                                                                                                                                                                 lambda __th_28:
-                                                                                                                                                                                                                                    (lambda __th_29: cons([3, 5, outer_off, 10], __th_29))(cons([12, 4, frame_sz], __th_28))
-                                                                                                                                                                                                                            )(cons([20, m_slots], __th_27))
-                                                                                                                                                                                                                    )(cons([1, 5, 4], __th_26))
-                                                                                                                                                                                                            )(cons([20, 0], __th_25))
-                                                                                                                                                                                                    )(cons([1, 10, 4], __th_24))
-                                                                                                                                                                                            )(cons([4, 14, 7], __th_23))
-                                                                                                                                                                                    )(cons([4, 3, 7], __th_22))
-                                                                                                                                                                            )(cons([71, 70040, 11], __th_21))
-                                                                                                                                                                    )(cons([11, 11, 1], __th_20))
-                                                                                                                                                            )(cons([70, 11, 70040], __th_19))
-                                                                                                                                                    )(cons([70, 13, 70024], __th_18))
-                                                                                                                                            )(cons([70, 12, 70016], __th_17))
-                                                                                                                                    )(cons([5, "e", l_fail], __th_16))
-                                                                                                                            )(cons([10, 15, 0], __th_15))
-                                                                                                                    )(cons([9, "SetLastError"], __th_14))
-                                                                                                            )(cons([2, 1, 4, 256], __th_13))
-                                                                                                    )(cons([1, 15, 0], __th_12))
-                                                                                            )(cons([9, "rt_lib_enter"], __th_11))
-                                                                                    )(cons([3, 4, 256, 0], __th_10))
-                                                                            )(cons([9, "GetLastError"], __th_9))
-                                                                    )(cons([96, 4, 248, 3], __th_8))
-                                                            )(cons([96, 4, 240, 2], __th_7))
-                                                    )(cons([96, 4, 232, 1], __th_6))
-                                            )(cons([96, 4, 224, 0], __th_5))
-                                    )(cons([3, 4, 216, 9], __th_4))
-                            )(cons([3, 4, 208, 8], __th_3))
-                    )(cons([3, 4, 200, 2], __th_2))
-            )(cons([3, 4, 192, 1], __th_1))
+                                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                                        lambda __th_29:
+                                                                                                                                                                                                                                            (
+                                                                                                                                                                                                                                                lambda __th_30:
+                                                                                                                                                                                                                                                    cons([3, 5, outer_off, 10], __th_30)
+                                                                                                                                                                                                                                            )(cons([12, 4, al_wrap((frame_sz + 8))], __th_29))
+                                                                                                                                                                                                                                    )(cons([20, m_slots], __th_28))
+                                                                                                                                                                                                                            )(cons([3, 4, 0, 11], __th_27))
+                                                                                                                                                                                                                    )(cons([4, 11, 0], __th_26))
+                                                                                                                                                                                                            )(cons([1, 10, 4], __th_25))
+                                                                                                                                                                                                    )(cons([4, 14, 7], __th_24))
+                                                                                                                                                                                            )(cons([4, 3, 7], __th_23))
+                                                                                                                                                                                    )(cons([71, 70040, 11], __th_22))
+                                                                                                                                                                            )(cons([11, 11, 1], __th_21))
+                                                                                                                                                                    )(cons([70, 11, 70040], __th_20))
+                                                                                                                                                            )(cons([70, 13, 70024], __th_19))
+                                                                                                                                                    )(cons([70, 12, 70016], __th_18))
+                                                                                                                                            )(cons([5, "e", l_fail], __th_17))
+                                                                                                                                    )(cons([10, 15, 0], __th_16))
+                                                                                                                            )(cons([9, "SetLastError"], __th_15))
+                                                                                                                    )(cons([2, 1, 4, 256], __th_14))
+                                                                                                            )(cons([1, 15, 0], __th_13))
+                                                                                                    )(cons([9, "rt_lib_enter"], __th_12))
+                                                                                            )(cons([3, 4, 256, 0], __th_11))
+                                                                                    )(cons([9, "GetLastError"], __th_10))
+                                                                            )(cons([96, 4, 248, 3], __th_9))
+                                                                    )(cons([96, 4, 240, 2], __th_8))
+                                                            )(cons([96, 4, 232, 1], __th_7))
+                                                    )(cons([96, 4, 224, 0], __th_6))
+                                            )(cons([3, 4, 216, 9], __th_5))
+                                    )(cons([3, 4, 208, 8], __th_4))
+                            )(cons([3, 4, 200, 2], __th_3))
+                    )(cons([3, 4, 192, 1], __th_2))
+            )(cons([1, 5, 4], __th_1))
     )(a0)
     a2 = xa_be_x64_tramp_nil_slots(0, m_slots, a1)
     a3 = xa_be_x64_tramp_save_tc(tc_offs, 0, base_off, a2)
@@ -27378,10 +27384,11 @@ def xa_be_x64_emit_export_c_tramp_lbl_td(export_decl, lib_pfx, flbl, td):
         else:
             return xa_be_x64_emit_export_c_tramp_sysv_v2(c_sym, alien_fn, params, ret_ty, None)
 
-# Emit a Win64 C-ABI 0-arg lifecycle wrapper saving all Win64 nonvol GPRs + xmm6..15 around call target.
+# Emit a Win64 C-ABI 0-arg lifecycle wrapper saving all Win64 nonvol GPRs + xmm6..15 around call target and
+# preserving the caller's GetLastError value across the runtime call (design 5.2: every C-callable entrypoint).
 def xa_be_x64_win64_life_wrap0(c_sym, rt_sym):
     a0 = xa_be_x64_win64_save_xmms(6, [
-        [12, 4, 200],
+        [12, 4, 216],
         [18, 15],
         [18, 14],
         [18, 13],
@@ -27392,7 +27399,25 @@ def xa_be_x64_win64_life_wrap0(c_sym, rt_sym):
         [18, 3],
         [0, c_sym]
     ])
-    a1 = cons([9, rt_sym], a0)
+    a1 = (
+        lambda __th_1:
+            (
+                lambda __th_2:
+                    (
+                        lambda __th_3:
+                            (
+                                lambda __th_4:
+                                    (
+                                        lambda __th_5:
+                                            (
+                                                lambda __th_6:
+                                                    (lambda __th_7: cons([2, 0, 4, 200], __th_7))(cons([9, "SetLastError"], __th_6))
+                                            )(cons([2, 1, 4, 192], __th_5))
+                                    )(cons([3, 4, 200, 0], __th_4))
+                            )(cons([9, rt_sym], __th_3))
+                    )(cons([3, 4, 192, 0], __th_2))
+            )(cons([9, "GetLastError"], __th_1))
+    )(a0)
     a2 = xa_be_x64_win64_restore_xmms(6, a1)
     a3 = (
         lambda __th_1:
@@ -27420,7 +27445,7 @@ def xa_be_x64_win64_life_wrap0(c_sym, rt_sym):
                                     )(cons([19, 13], __th_4))
                             )(cons([19, 14], __th_3))
                     )(cons([19, 15], __th_2))
-            )(cons([11, 4, 200], __th_1))
+            )(cons([11, 4, 216], __th_1))
     )(a2)
     return reverse(a3)
 
@@ -27437,16 +27462,17 @@ def xa_be_x64_emit_tc_r15_lib_helpers():
         [18, 14],
         [18, 15],
         [12, 4, 8],
+        [1, 5, 4],
         [1, 15, 7],
         [70, 12, 70016],
         [70, 13, 70024],
         [4, 3, 7],
         [4, 14, 7],
         [1, 10, 4],
+        [4, 11, 0],
+        [3, 4, 0, 11],
         [20, 0],
-        [1, 5, 4],
-        [20, 0],
-        [12, 4, 16],
+        [12, 4, 24],
         [3, 5, -16, 10],
         [71, 344, 5],
         [71, 352, 4],
@@ -27545,6 +27571,7 @@ def xa_be_x64_emit_x64_c_main_td(entry_fn_lbl, td):
         a0 = xa_append_fast(
             reverse(pro),
             [
+                [1, 5, 4],
                 [3, 4, 192, 1],
                 [3, 4, 200, 2],
                 [4, 7, 131072],
@@ -27553,8 +27580,7 @@ def xa_be_x64_emit_x64_c_main_td(entry_fn_lbl, td):
                 [5, "le", ".Lx64_cmain_fail"],
                 [1, 15, 0],
                 [3, 15, 0, 15],
-                [1, 0, 4],
-                [12, 0, 6291456],
+                [9, "rt_pal_stack_limit_raw"],
                 [71, 504, 0],
                 [2, 7, 4, 192],
                 [2, 6, 4, 200],
@@ -27563,8 +27589,9 @@ def xa_be_x64_emit_x64_c_main_td(entry_fn_lbl, td):
                 [70, 13, 70024],
                 [4, 3, 7],
                 [4, 14, 7],
+                [4, 11, 0],
+                [3, 4, 0, 11],
                 [20, 0],
-                [1, 5, 4],
                 [20, 0],
                 [9, "xa_init_program"]
             ]
@@ -27699,6 +27726,14 @@ def xa_be_x64_resolve_cb_lbl(fn_name, fn_lbl_map):
         else:
             return s2
 
+# Normalize frozen ffi-callback params shaped (name ty) or (name . ty) into (name . ty) pairs for every marshaller.
+def xa_be_x64_cb_norm_params(params, acc):
+    if (params is None):
+        return reverse(acc)
+    else:
+        p = head(params)
+        return xa_be_x64_cb_norm_params(tail(params), cons((cons(head(p), string_to_symbol(xa_be_x64_param_fty(p))) if pairp(p) else p), acc))
+
 # Emit x86-64 static C-ABI callback trampolines for ffi-callback descriptors ((cb-label alien-fn params ret-ty) ...).
 def xa_be_x64_emit_callback_tramps_loop(cbs, tgt_desc, fn_lbl_map, acc):
     if (cbs is None):
@@ -27707,7 +27742,7 @@ def xa_be_x64_emit_callback_tramps_loop(cbs, tgt_desc, fn_lbl_map, acc):
         cb = head(cbs)
         cb_lbl = str(nth(0, cb))
         afn = nth(1, cb)
-        params = nth(2, cb)
+        params = xa_be_x64_cb_norm_params(nth(2, cb), None)
         ret_ty = str(nth(3, cb))
         flbl = xa_be_x64_resolve_cb_lbl(afn, fn_lbl_map)
         decl = [sym("export-c"), cb_lbl, afn, params, ret_ty]

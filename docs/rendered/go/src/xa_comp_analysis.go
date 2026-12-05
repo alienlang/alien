@@ -50462,12 +50462,16 @@ func xaO2PreCheckCall(hn any, args any, argc any, lex any, rem any, funs any, gl
 	if (alEqual(hn, "__xa_par_vec") ||
 		alEqual(hn, "__xa_par_ref") ||
 		alEqual(hn, "__xa_par_run") ||
-		alEqual(hn, "__xa_future")) {
+		alEqual(hn, "__xa_future") ||
+		alEqual(hn, "__xa_ffi_cb")) {
 		_ac := func() any {
 			if alEqual(hn, "__xa_par_vec") {
 				return true
 			} else if alEqual(hn, "__xa_par_ref") {
 				return xaArityCheck(hn, alCons(2, 2), argc)
+			} else if alEqual(hn, "__xa_ffi_cb") {
+				xaO2PreCapGuard(hn, cspec)
+				return xaArityCheck(hn, alCons(3, 3), argc)
 			} else {
 				return xaArityCheck(hn, alCons(1, 1), argc)
 			}
