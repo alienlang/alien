@@ -6598,20 +6598,24 @@ xa_fe_scan_form_b(Hd, Hn, Args, Istop, Rem, Flags) ->
                                             ),
                                             xa_fe_scan_loop(Rem, F2_2);
                                             false -> case (al_truthy(Istop) andalso (Hn =:= "trait")) of
-                                                true -> _Dok_1 = xa_chk_decl_loop(xa_chk_push_list(Args, nil)),
-                                                F1_6 = xa_fe_flag_set(Flags, 4, true),
-                                                xa_fe_scan_loop(Rem, F1_6);
+                                                true -> F1_6 = xa_fe_flag_set(Flags, 4, true),
+                                                F2_3 = xa_fe_flag_set(
+                                                    F1_6,
+                                                    1,
+                                                    case ((F1_6 band 1) =:= 0) of true -> xa_nvl_has_vec(Args); false -> nil end
+                                                ),
+                                                xa_fe_scan_loop(xa_chk_trait_args(Args, Rem), F2_3);
                                                 false -> case (al_truthy(Istop) andalso (Hn =:= "impl")) of
                                                     true -> case (is_list(Args) andalso Args =/= []) of
                                                         true ->
-                                                            _Dok_2 = xa_chk_decl_loop([al_car(Args)]),
+                                                            _Dok_1 = xa_chk_decl_loop([al_car(Args)]),
                                                             F1_7 = xa_fe_flag_set(Flags, 4, true),
-                                                            F2_3 = xa_fe_flag_set(
+                                                            F2_4 = xa_fe_flag_set(
                                                                 F1_7,
                                                                 1,
                                                                 case ((F1_7 band 1) =:= 0) of true -> xa_nvl_has_vec(Args); false -> nil end
                                                             ),
-                                                            xa_fe_scan_loop(xa_chk_push_exprs(al_cdr(Args), true, Rem), F2_3);
+                                                            xa_fe_scan_loop(xa_chk_push_exprs(al_cdr(Args), true, Rem), F2_4);
                                                         false -> error("Impl error: expected (impl (Trait Type) (def method ((x T) ...) -> R body) ...)")
                                                     end;
                                                     false -> case (al_truthy(Istop) andalso (Hn =:= "export")) of
@@ -6622,7 +6626,7 @@ xa_fe_scan_form_b(Hd, Hn, Args, Istop, Rem, Flags) ->
                                                         ),
                                                         xa_fe_scan_loop(xa_chk_syms_or_exprs(Args, nil, Rem), F1_8);
                                                         false -> case (al_truthy(Istop) andalso ((Hn =:= "extern-c") orelse (Hn =:= "export-c"))) of
-                                                            true -> _Dok_3 = xa_chk_decl_loop(xa_chk_push_list(Args, nil)),
+                                                            true -> _Dok_2 = xa_chk_decl_loop(xa_chk_push_list(Args, nil)),
                                                             xa_fe_scan_loop(Rem, Flags);
                                                             false -> case (al_truthy(Istop) andalso
                                                                 ((Hn =:= "defun") orelse (Hn =:= "defun-local") orelse (Hn =:= "def") orelse (Hn =:= "def-"))) of
@@ -6639,12 +6643,12 @@ xa_fe_scan_form_b(Hd, Hn, Args, Istop, Rem, Flags) ->
                                                                                         xa_mac_bnds_typed_p(al_car(Args))
                                                                                 end
                                                                             ),
-                                                                            F2_4 = xa_fe_flag_set(
+                                                                            F2_5 = xa_fe_flag_set(
                                                                                 F1_9,
                                                                                 1,
                                                                                 case ((F1_9 band 1) =:= 0) of true -> xa_nvl_has_vec(al_car(Args)); false -> nil end
                                                                             ),
-                                                                            xa_fe_scan_loop(xa_chk_push_exprs(al_cdr(Args), nil, xa_chk_let_bnds(al_car(Args), Rem)), F2_4);
+                                                                            xa_fe_scan_loop(xa_chk_push_exprs(al_cdr(Args), nil, xa_chk_let_bnds(al_car(Args), Rem)), F2_5);
                                                                         false -> xa_fe_scan_loop(xa_chk_push_exprs(Args, nil, Rem), xa_fe_flag_set(Flags, 4, (Hn =:= "par-let")))
                                                                     end;
                                                                     false -> case (Hn =:= "cond") of
@@ -6660,8 +6664,8 @@ xa_fe_scan_form_b(Hd, Hn, Args, Istop, Rem, Flags) ->
                                                                                 true -> F1_11 = xa_fe_flag_set(Flags, 4, true),
                                                                                 case (is_list(Args) andalso Args =/= []) of
                                                                                     true ->
-                                                                                        F2_5 = xa_fe_match_pats_has_vec(al_cdr(Args), F1_11),
-                                                                                        xa_fe_scan_loop(al_cons([al_car(Args)], xa_chk_match_cls(al_cdr(Args), Rem)), F2_5);
+                                                                                        F2_6 = xa_fe_match_pats_has_vec(al_cdr(Args), F1_11),
+                                                                                        xa_fe_scan_loop(al_cons([al_car(Args)], xa_chk_match_cls(al_cdr(Args), Rem)), F2_6);
                                                                                     false -> xa_fe_scan_loop(xa_chk_push_exprs(Args, nil, Rem), F1_11)
                                                                                 end;
                                                                                 false -> case (Hn =:= "recv-match") of
@@ -6697,12 +6701,12 @@ xa_fe_scan_form_b(Hd, Hn, Args, Istop, Rem, Flags) ->
                                                                                                 true ->
                                                                                                     _Idok_1 = xa_pure_id_chk(al_car(Args)),
                                                                                                     _Pok_2 = xa_chk_typed_params(al_car(Args)),
-                                                                                                    F2_6 = xa_fe_flag_set(
+                                                                                                    F2_7 = xa_fe_flag_set(
                                                                                                         F1_13,
                                                                                                         1,
                                                                                                         case ((F1_13 band 1) =:= 0) of true -> xa_nvl_has_vec([al_car(Args)]); false -> nil end
                                                                                                     ),
-                                                                                                    xa_fe_scan_loop(xa_chk_push_exprs(al_cdr(Args), nil, Rem), F2_6);
+                                                                                                    xa_fe_scan_loop(xa_chk_push_exprs(al_cdr(Args), nil, Rem), F2_7);
                                                                                                 false -> xa_fe_scan_loop(xa_chk_push_exprs(Args, nil, Rem), F1_13)
                                                                                             end;
                                                                                             false -> case ((Hn =:= "future") orelse
