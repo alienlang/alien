@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 868 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 889 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3747,6 +3747,55 @@ func xaAirLEmitTupRetguard(v any, n any, bok0 any, bfail any, st any) any {
 	return alCons(alHead(vvr), __th_2)
 }
 
+// Emit a runtime return guard validating a Wave-T9B length-indexed typed vector (`f64-vec` .. `u8-vec`) of
+// exact length `n`: the AIR kind test, then the element count the header stores at +3. The count load runs on
+// the refined value, so its offset stays inside that kind's layout window for `xa-air-verify-mod`.
+// `bok0`/`bfail` are nil for a standalone guard and name the chain's blocks inside a `(or ...)` union guard.
+func xaAirLEmitTvecRetguard(v any, kind any, n any, bok0 any, bfail any, st any) any {
+	bl := xaAirLFreshBlk("tvl_", st)
+	okr := xaAirLGuardOkBlk("tvok_", bok0, alTail(bl))
+	trr := xaAirLGuardFailBlk("tvtr_", bfail, alTail(okr))
+	bok := alHead(okr)
+	btr := alHead(trr)
+	kr := xaAirLEmit1(
+		"tvk",
+		"b1",
+		"h.is",
+		[]any{[]any{alSym("imm-kind"), kind}, []any{alSym("var"), v}},
+		alTail(trr),
+	)
+	st1 := xaAirLCloseBlk(xaAirLEmitBrPlain(alHead(kr), alHead(bl), btr), alTail(kr))
+	st2 := xaAirLOpenBlk(alHead(bl), nil, nil, st1)
+	vvr := xaAirLEmit1(
+		"tvv",
+		"val",
+		"h.refine",
+		[]any{[]any{alSym("var"), v}, []any{alSym("imm-fact"), []any{"kind", kind}}},
+		st2,
+	)
+	lnr := xaAirLEmit1(
+		"tvln",
+		"i64",
+		"l.load",
+		[]any{
+			[]any{alSym("imm-type"), "i64"},
+			[]any{alSym("var"), alHead(vvr)},
+			[]any{alSym("imm-i"), 3},
+		},
+		alTail(vvr),
+	)
+	lck := xaAirLEmit1(
+		"tvlk",
+		"b1",
+		"l.eq",
+		[]any{[]any{alSym("var"), alHead(lnr)}, []any{alSym("imm-i"), n}},
+		alTail(lnr),
+	)
+	__th_1 := xaAirLCloseBlk(xaAirLEmitBrPlain(alHead(lck), bok, btr), alTail(lck))
+	__th_2 := xaAirLFinishGuardBlks(bok, btr, bfail, __th_1)
+	return alCons(alHead(vvr), __th_2)
+}
+
 // Emit a runtime guard validating an ADT value: a plain boxed vector whose slot-0 fixnum tag lies in
 // `[base, base + nvars)`. Returns the `vec`-refined value so field reads inside the guarded region stay in bounds.
 func xaAirLEmitAdtRetguard(v any, base any, nvars any, bok0 any, bfail any, st any) any {
@@ -3976,6 +4025,8 @@ func xaAirLEmitOneRetguardNonopt(v any, gk any, st any) any {
 		return xaAirLEmitPvecRetguard(v, nil, nil, st)
 	} else if (pairp(gk) && alEq(alHead(gk), alSym("tup"))) {
 		return xaAirLEmitTupRetguard(v, nth(1, gk), nil, nil, st)
+	} else if alTruthy(xaAirLGkTvecP(gk)) {
+		return xaAirLEmitTvecRetguard(v, nth(1, gk), nth(2, gk), nil, nil, st)
 	} else {
 		return alCons(v, st)
 	}
@@ -3994,6 +4045,7 @@ func xaAirLGkHeadP(h any) any {
 		alEq(h, alSym("pvec")) ||
 		alEq(h, alSym("tup")) ||
 		alEq(h, alSym("adt")) ||
+		alEq(h, alSym("tvec")) ||
 		alEq(h, alSym("struct")) ||
 		alEq(h, alSym("raw-f64-struct")) ||
 		alEq(h, alSym("raw-i64-struct")))
@@ -4066,6 +4118,8 @@ func xaAirLEmitGuardTestBr(v any, gk any, bok any, bfail any, st any) any {
 		return xaAirLEmitPvecRetguard(v, bok, bfail, st)
 	} else if alEq(alHead(gk), alSym("tup")) {
 		return xaAirLEmitTupRetguard(v, nth(1, gk), bok, bfail, st)
+	} else if alEq(alHead(gk), alSym("tvec")) {
+		return xaAirLEmitTvecRetguard(v, nth(1, gk), nth(2, gk), bok, bfail, st)
 	} else {
 		return xaAirLEmitGuardJump(v, bok, st)
 	}
@@ -5611,6 +5665,8 @@ func xaAirLFinishArgs(tag any, data any, vnames any, env any, kstk any, st any) 
 						alEq(alHead(rg0), alSym("adt")) ||
 						alEq(alHead(rg0), alSym("pvec"))) {
 						return []any{"kind", "vec"}
+					} else if alEq(alHead(rg0), alSym("tvec")) {
+						return []any{"kind", nth(1, rg0)}
 					} else if alEq(alHead(rg0), alSym("raw-f64-struct")) {
 						return []any{"kind", "raw-f64-struct"}
 					} else if alEq(alHead(rg0), alSym("raw-i64-struct")) {
@@ -12629,6 +12685,50 @@ func xaAirLStripOptPfx(s any) any {
 	}
 }
 
+// True when string `s` starts with prefix `p` and carries at least one byte after it.
+func xaAirLVnPfxP(s any, p any) any {
+	return ((alLen(s) > alLen(p)) && alEqual(alSub(s, 0, alLen(p)), p))
+}
+
+// Pair a length-indexed descriptor's AIR kind with the fixed length parsed from its `<N>` suffix, or nil
+// when the suffix is not a decimal count.
+func xaAirLVnMk(kind any, ns any) any {
+	n := xaAirLParseUint(ns)
+	if (n == nil) {
+		return nil
+	} else {
+		return alCons(kind, n)
+	}
+}
+
+// Split a Wave-T9B length-indexed vector descriptor (`"vecn:4"`, `"f64vn:16"`, `"i64vn:15"`, `"f32vn:8"`,
+// `"i32vn:4"`, `"u8vn:16"`) into `(air-kind . N)`; nil for every other normalized type code. `"vecn:<N>"` is a
+// plain boxed vector (subtag 104) of exactly `N` elements, exactly the shape `"tup:<N>"` already describes.
+func xaAirLVnSpec(pt any) any {
+	if (!stringp(pt)) {
+		return nil
+	} else if alTruthy(xaAirLVnPfxP(pt, "vecn:")) {
+		return xaAirLVnMk("vec", alSub(pt, 5, alLen(pt)))
+	} else if alTruthy(xaAirLVnPfxP(pt, "f64vn:")) {
+		return xaAirLVnMk("f64-vec", alSub(pt, 6, alLen(pt)))
+	} else if alTruthy(xaAirLVnPfxP(pt, "i64vn:")) {
+		return xaAirLVnMk("i64-vec", alSub(pt, 6, alLen(pt)))
+	} else if alTruthy(xaAirLVnPfxP(pt, "f32vn:")) {
+		return xaAirLVnMk("f32-vec", alSub(pt, 6, alLen(pt)))
+	} else if alTruthy(xaAirLVnPfxP(pt, "i32vn:")) {
+		return xaAirLVnMk("i32-vec", alSub(pt, 6, alLen(pt)))
+	} else if alTruthy(xaAirLVnPfxP(pt, "u8vn:")) {
+		return xaAirLVnMk("u8-vec", alSub(pt, 5, alLen(pt)))
+	} else {
+		return nil
+	}
+}
+
+// True for a typed (non plain-vector) length-indexed guard descriptor `(tvec <air-kind> N)`.
+func xaAirLGkTvecP(gk any) any {
+	return (pairp(gk) && alEq(alHead(gk), alSym("tvec")))
+}
+
 // Synthesize an inline primitive predicate expression for the inner type of an `"opt:<inner>"` guard.
 func xaAirLCmodPrimGuardExpr(varSym any, pt any) any {
 	if alEqual(pt, "i64") {
@@ -12671,10 +12771,26 @@ func xaAirLCmodPrimGuardExpr(varSym any, pt any) any {
 }
 
 // Synthesize a source-level runtime guard expression for non-optional complex types (`pvec`, `tup:<N>`,
-// boxed/raw structs, and ADTs; non-optional `future` uses scalar `h.check`).
+// the Wave-T9B length-indexed vector descriptors, boxed/raw structs, and ADTs; non-optional `future` uses
+// scalar `h.check`).
 func xaAirLCmodStructGuardNonopt(varSym any, pt any, cmod any) any {
 	if (!stringp(pt)) {
 		return nil
+	} else if (!(xaAirLVnSpec(pt) == nil)) {
+		sp := xaAirLVnSpec(pt)
+		if alEqual(alHead(sp), "vec") {
+			return []any{
+				alSym("and"),
+				[]any{alSym("__xa_plain_vec_p"), varSym},
+				[]any{alSym("__xa_b_fx="), []any{alSym("__xa_b_vec-len"), varSym}, alTail(sp)},
+			}
+		} else {
+			return []any{
+				alSym("and"),
+				xaAirLCmodPrimGuardExpr(varSym, alHead(sp)),
+				[]any{alSym("__xa_b_fx="), []any{alSym("__xa_b_len"), varSym}, alTail(sp)},
+			}
+		}
 	} else if ((alLen(pt) >= 5) && alEqual(alSub(pt, 0, 4), "tup:")) {
 		n := xaAirLParseUint(alSub(pt, 4, alLen(pt)))
 		if (n == nil) {
@@ -13032,6 +13148,7 @@ func xaAirLCmodGuardReservedNames() XaAirLStrList {
 		"__xa_b_f32-vecp",
 		"__xa_b_i32-vecp",
 		"__xa_b_u8-vecp",
+		"__xa_b_len",
 		"__xa_b_error",
 		"and",
 		"or",
@@ -13098,7 +13215,7 @@ func xaAirLCmodRawI64CtorP(fname string, rtype any, body any, cmod any) any {
 }
 
 // Map a compiler-module type code (`1` -> `i64`, primitive type string) to a scalar AIR guard name,
-// excluding `any`/`bool`/struct/ADT/`pvec`/`tup:`/`opt:` types (`future` uses scalar `h.check`).
+// excluding `any`/`bool`/struct/ADT/`pvec`/`tup:`/`opt:`/length-indexed types (`future` uses scalar `h.check`).
 func xaAirLCmodTypeSymName(tc any, allowbig any) any {
 	if (alTruthy(allowbig) && alEqual(tc, 1)) {
 		return nil
@@ -13106,6 +13223,8 @@ func xaAirLCmodTypeSymName(tc any, allowbig any) any {
 		return nil
 	} else if alEqual(tc, 1) {
 		return "i64"
+	} else if (!(xaAirLVnSpec(tc) == nil)) {
+		return nil
 	} else if stringp(tc) {
 		if (((alLen(tc) >= 7) && alEqual(alSub(tc, 0, 7), "struct:")) ||
 			((alLen(tc) >= 4) && alEqual(alSub(tc, 0, 4), "adt:")) ||
@@ -13178,7 +13297,8 @@ func xaAirLCmodCapsMask(dcaps any, mask any) any {
 	}
 }
 
-// Build a non-optional structured return-guard descriptor for structs, `pvec`, `future`, `tup:<N>`, or ADTs.
+// Build a non-optional structured return-guard descriptor for structs, `pvec`, `future`, `tup:<N>`, the
+// Wave-T9B length-indexed vector descriptors, or ADTs.
 func xaAirLCmodStructRetGuardNonopt(pt any, cmod any) any {
 	if (!stringp(pt)) {
 		return nil
@@ -13186,6 +13306,13 @@ func xaAirLCmodStructRetGuardNonopt(pt any, cmod any) any {
 		return []any{alSym("pvec")}
 	} else if alEqual(pt, "future") {
 		return "future"
+	} else if (!(xaAirLVnSpec(pt) == nil)) {
+		sp := xaAirLVnSpec(pt)
+		if alEqual(alHead(sp), "vec") {
+			return []any{alSym("tup"), alTail(sp)}
+		} else {
+			return []any{alSym("tvec"), alHead(sp), alTail(sp)}
+		}
 	} else if ((alLen(pt) >= 5) && alEqual(alSub(pt, 0, 4), "tup:")) {
 		n := xaAirLParseUint(alSub(pt, 4, alLen(pt)))
 		if (n == nil) {
@@ -13596,20 +13723,23 @@ func xaAirLCwStPlainLen(k any) any {
 	}
 }
 
-// AIR kind every value of struct/tuple kind `k` has: raw structs keep their subtag kind, the others are plain vectors.
+// AIR kind every value of struct/tuple kind `k` has: raw structs and length-indexed typed vectors keep their
+// own subtag kind, the others are plain vectors.
 func xaAirLCwStBase(k any) any {
 	if (alEq(alHead(k), alSym("s")) && alEq(nth(1, k), alSym("raw-f64-struct"))) {
 		return "raw-f64-struct"
 	} else if (alEq(alHead(k), alSym("s")) && alEq(nth(1, k), alSym("raw-i64-struct"))) {
 		return "raw-i64-struct"
+	} else if (alEq(alHead(k), alSym("s")) && alEq(nth(1, k), alSym("tvec"))) {
+		return nth(2, k)
 	} else {
 		return "vec"
 	}
 }
 
-// Closed-world kind of a non-optional structured guard descriptor (`struct`, `raw-*`, `adt`, `pvec`, `tup`), else
-// `'none`. A `(or ...)` union admits values of several kinds at once, so it is deliberately unknown here: no
-// caller may read one concrete kind out of it, and no guard of it is ever proven redundant.
+// Closed-world kind of a non-optional structured guard descriptor (`struct`, `raw-*`, `adt`, `pvec`, `tup`,
+// `tvec`), else `'none`. A `(or ...)` union admits values of several kinds at once, so it is deliberately
+// unknown here: no caller may read one concrete kind out of it, and no guard of it is ever proven redundant.
 func xaAirLCwDescKindNonopt(d any) any {
 	if stringp(d) {
 		return d
@@ -13621,14 +13751,16 @@ func xaAirLCwDescKindNonopt(d any) any {
 			alEq(alHead(d), alSym("struct")) ||
 			alEq(alHead(d), alSym("adt")) ||
 			alEq(alHead(d), alSym("pvec")) ||
-			alEq(alHead(d), alSym("tup")))) {
+			alEq(alHead(d), alSym("tup")) ||
+			alEq(alHead(d), alSym("tvec")))) {
 		return alCons(alSym("s"), d)
 	} else {
 		return alSym("none")
 	}
 }
 
-// Closed-world kind of a structured guard descriptor (`struct`, `raw-*`, `adt`, `pvec`, `tup`, `opt`), else `'none`.
+// Closed-world kind of a structured guard descriptor (`struct`, `raw-*`, `adt`, `pvec`, `tup`, `tvec`, `opt`),
+// else `'none`.
 func xaAirLCwDescKind(d any) any {
 	if (pairp(d) && alEq(alHead(d), alSym("opt"))) {
 		ik := xaAirLCwDescKindNonopt(xaAirLGkOptInner(d))
@@ -13691,7 +13823,8 @@ func xaAirLCwStJoin(a any, b any) any {
 }
 
 // True for the members of the AIR `vec` family a `vec` guard accepts (plain vectors, raw f64/i64 structs and the
-// struct kinds).
+// struct kinds). A length-indexed typed vector (`(S tvec "f64-vec" N)`) is NOT one: `f64-vec` .. `u8-vec` carry
+// their own header subtags and fail a plain `vec` check.
 func xaAirLCwVecKP(k any) any {
 	return alOr(
 		alEqual(k, "vec"),
@@ -13699,7 +13832,17 @@ func xaAirLCwVecKP(k any) any {
 			return alOr(
 				alEqual(k, "raw-f64-struct"),
 				func() any {
-					return alOr(alEqual(k, "raw-i64-struct"), func() any { return xaAirLCwStP(k) })
+					return alOr(
+						alEqual(k, "raw-i64-struct"),
+						func() any {
+							return alAnd(
+								xaAirLCwStP(k),
+								func() any {
+									return (!(alEq(alHead(k), alSym("s")) && alEq(nth(1, k), alSym("tvec"))))
+								},
+							)
+						},
+					)
 				},
 			)
 		},
@@ -13969,6 +14112,8 @@ func xaAirLCwBiKind(bn any, argc any, kinds any) any {
 			return alSym("bot")
 		} else if numberp(xaAirLCwStPlainLen(k0)) {
 			return []any{alSym("s"), alSym("tup"), xaAirLCwStPlainLen(k0)}
+		} else if (alTruthy(xaAirLCwStP(k0)) && alEq(alHead(k0), alSym("s")) && alEq(nth(1, k0), alSym("tvec"))) {
+			return k0
 		} else if alTruthy(xaAirLCwVecKP(k0)) {
 			return "vec"
 		} else if (alEqual(k0, "map") ||
@@ -19637,6 +19782,13 @@ func xaAirH2lEmitFixGuard(iOp any, failBlk any, src any, st any) any {
 	return xaAirH2lOpenBlk(alHead(bri), nil, nil, __th_2)
 }
 
+// Lower a length read whose exact value a dominating fact proved (a `len == N` guard edge, or an
+// `h.vec.new` of `N` elements) as that fixnum constant: no header load at all. Alien vectors never change
+// length, so the fact holds for every later read of the same value.
+func xaAirH2lEmitConstLen(nlen any, dst any, st any) any {
+	return xaAirH2lEmitDst(dst, "val", "h.const", []any{[]any{alSym("imm-i"), nlen}}, nil, st)
+}
+
 // Lower the length of a typed vector or map (`rt_b_len` on a known one, `rt_b_i64_vec_len`, `rt_b_f64_vec_len`) inline
 // as the element count at +3, the runtime's own formula. Unless `known`, the tag-5/subtag-`sub` check comes first and a
 // mismatch calls `rtn` (cold) for its result or error.
@@ -19700,7 +19852,26 @@ func xaAirH2lEmitTvecLen(xOp any, sub any, known any, rtn any, dst any, st any) 
 // against the count at +3, raw element load at +11 (the runtime routines' fast path). Every other case calls `rtn`
 // (cold): an unproven kind (`known` nil) failing the subtag check, a negative or out-of-range index, and an i64 element
 // outside the fixnum range. An f64 element joins unboxed into `f64-unbox-map`, boxed unless the box is elided.
-func xaAirH2lEmitTvecRef(ek any, rtn any, xOp any, iOp any, known any, constK any, knownFix any, dst any, facts any, attrs any, st any) any {
+// `inb` (a constant index the vector-shape pass proved below a dominating exact or minimum length, see
+// `xa-air-h2l-vs-inb-p`) drops the bounds check entirely; with a proven kind and an f64 element that leaves a
+// single raw load with no cold path at all.
+func xaAirH2lEmitTvecRef(ek any, rtn any, xOp any, iOp any, known any, constK any, knownFix any, inb any, dst any, facts any, attrs any, st any) any {
+	if (alTruthy(inb) && alTruthy(known) && (!(constK == nil)) && alEq(ek, alSym("f64"))) {
+		er := xaAirH2lEmitFresh(
+			"f64",
+			"l.load",
+			[]any{[]any{alSym("imm-type"), "f64"}, xOp, []any{alSym("imm-i"), (11 + (8 * constK))}},
+			st,
+		)
+		return alTail(xaAirH2lBoxF64To(alHead(er), dst, facts, attrs, alTail(er)))
+	} else {
+		return xaAirH2lEmitTvecRefChk(ek, rtn, xOp, iOp, known, constK, knownFix, inb, dst, facts, attrs, st)
+	}
+}
+
+// Emit the checked form of a typed element read (see `xa-air-h2l-emit-tvec-ref`), skipping only the bounds
+// comparison when `inb` proves the constant index is inside the vector's length.
+func xaAirH2lEmitTvecRefChk(ek any, rtn any, xOp any, iOp any, known any, constK any, knownFix any, inb any, dst any, facts any, attrs any, st any) any {
 	src := xaAirH2lStSrc(st)
 	brs := xaAirH2lFreshBlk(st)
 	sblk := alHead(brs)
@@ -19735,18 +19906,23 @@ func xaAirH2lEmitTvecRef(ek any, rtn any, xOp any, iOp any, known any, constK an
 		}
 	}()
 	uiOp := alHead(uir)
-	lr := xaAirH2lEmitFresh(
-		"i64",
-		"l.load",
-		[]any{[]any{alSym("imm-type"), "i64"}, xOp, []any{alSym("imm-i"), 3}},
-		alTail(uir),
-	)
-	bndr := xaAirH2lEmitFresh("b1", "l.ult", []any{uiOp, []any{alSym("var"), alHead(lr)}}, alTail(lr))
-	brf := xaAirH2lFreshBlk(alTail(bndr))
+	bce := alAnd(inb, func() any { return (!(constK == nil)) })
 	st3 := func() any {
-		__th_1 := alTail(brf)
-		__th_2 := xaAirH2lCloseBlk(xaAirH2lBrTerm(alHead(bndr), alHead(brf), nil, sblk, nil, src), __th_1)
-		return xaAirH2lOpenBlk(alHead(brf), nil, nil, __th_2)
+		if alTruthy(bce) {
+			return alTail(uir)
+		} else {
+			lr := xaAirH2lEmitFresh(
+				"i64",
+				"l.load",
+				[]any{[]any{alSym("imm-type"), "i64"}, xOp, []any{alSym("imm-i"), 3}},
+				alTail(uir),
+			)
+			bndr := xaAirH2lEmitFresh("b1", "l.ult", []any{uiOp, []any{alSym("var"), alHead(lr)}}, alTail(lr))
+			brf := xaAirH2lFreshBlk(alTail(bndr))
+			__th_1 := alTail(brf)
+			__th_2 := xaAirH2lCloseBlk(xaAirH2lBrTerm(alHead(bndr), alHead(brf), nil, sblk, nil, src), __th_1)
+			return xaAirH2lOpenBlk(alHead(brf), nil, nil, __th_2)
+		}
 	}()
 	ety := func() any { if alEq(ek, alSym("f64")) { return "f64" }; return "i64" }()
 	er := func() any {
@@ -22195,7 +22371,9 @@ func xaAirH2lInstSlow(ins any, op any, dsts any, origArgs any, args any, facts a
 	ak1 := func() any { if (ak1h == nil) { return nil }; return alTail(ak1h) }()
 	ak2h := xaAirVGetAttr(attrs, "k2")
 	ak2 := func() any { if (ak2h == nil) { return nil }; return alTail(ak2h) }()
-	if (alEqual(op, "h.vec.len") &&
+	if (alEqual(op, "h.vec.len") && (!(xaAirH2lVsLenKnown(dst, st0) == nil))) {
+		return xaAirH2lEmitConstLen(xaAirH2lVsLenKnown(dst, st0), dst, st0)
+	} else if (alEqual(op, "h.vec.len") &&
 		alTruthy(hasA0) &&
 		alTruthy(xaAirH2lOpMayBeKindP(nth(0, args), kmap, valtbl, blocks, "vec"))) {
 		kvn := alOr(
@@ -22264,7 +22442,8 @@ func xaAirH2lInstSlow(ins any, op any, dsts any, origArgs any, args any, facts a
 				)
 			},
 		)
-		ck := xaAirH2lConstNonnegIdx(nth(1, args), isI64, bConst, 268435454)
+		ck0 := xaAirH2lConstNonnegIdx(nth(1, args), isI64, bConst, 268435454)
+		ck := func() any { if (ck0 == nil) { return xaAirH2lVsNegk(dst, st0) }; return ck0 }()
 		return xaAirH2lEmitVecRef(nth(0, args), nth(1, args), isI64, kfix1, kvn, kv, ck, dst, st0)
 	} else if (alEqual(op, "h.str.len") &&
 		alTruthy(hasA0) &&
@@ -22427,6 +22606,11 @@ func xaAirH2lInstSlow(ins any, op any, dsts any, origArgs any, args any, facts a
 			(xaListLen(args) == 2) &&
 			alEqual(xaAirVOpType(nth(1, args), valtbl), "val")) {
 			return xaAirH2lEmitNumberp(nth(1, args), dst, st0)
+		} else if ((!(dst == nil)) &&
+			(!(xaAirH2lVsLenKnown(dst, st0) == nil)) &&
+			(alTruthy(xaAirH2lVsTlenRtP(cname)) || alEqual(cname, "rt_b_len")) &&
+			(xaListLen(args) == 2)) {
+			return xaAirH2lEmitConstLen(xaAirH2lVsLenKnown(dst, st0), dst, st0)
 		} else if ((alEqual(cname, "rt_b_i64_vec_len") || alEqual(cname, "rt_b_f64_vec_len")) &&
 			(xaListLen(args) == 2) &&
 			alEq(xaAirVOpTag(nth(1, args)), alSym("var")) &&
@@ -22475,7 +22659,8 @@ func xaAirH2lInstSlow(ins any, op any, dsts any, origArgs any, args any, facts a
 					)
 				},
 			)
-			ck := xaAirH2lConstNonnegIdx(a1, nil, c2, 268435454)
+			ck1 := xaAirH2lConstNonnegIdx(a1, nil, c2, 268435454)
+			ck := func() any { if (ck1 == nil) { return xaAirH2lVsNegk(dst, st0) }; return ck1 }()
 			known := func() any {
 				if alEqual(cname, "rt_b_at") {
 					return (!(tvk0 == nil))
@@ -22490,7 +22675,8 @@ func xaAirH2lInstSlow(ins any, op any, dsts any, origArgs any, args any, facts a
 					)
 				}
 			}()
-			return xaAirH2lEmitTvecRef(tvk, cname, nth(1, args), a1, known, ck, kf2, dst, facts, attrs, st0)
+			inb := alAnd((!(ck == nil)), func() any { return xaAirH2lVsInbP(dst, st0) })
+			return xaAirH2lEmitTvecRef(tvk, cname, nth(1, args), a1, known, ck, kf2, inb, dst, facts, attrs, st0)
 		} else if (alEqual(cname, "rt_b_len") &&
 			(xaListLen(args) == 2) &&
 			alEqual(xaAirVOpType(nth(1, args), valtbl), "val")) {
@@ -24087,8 +24273,111 @@ func xaAirH2lVsConstIdx(io any, valtbl any, blocks any) any {
 	)
 }
 
-// Vector-read descriptor `(tag root k)` of a single-destination AIR-H instruction: "L" `h.vec.len`, "N" `rt_b_len`,
-// "R" constant-index `h.vec.ref`, "A" constant-index `rt_b_at`, "V" `h.vec.new` (root = its result, k = its length).
+// True for the runtime length routines of a vector family whose result is the element count the header stores at
+// +3: exactly the quantity `vec-len`/`len` return and every element bounds check compares against.
+func xaAirH2lVsTlenRtP(cn any) any {
+	return (alEqual(cn, "rt_b_vec_len") ||
+		alEqual(cn, "rt_b_f64_vec_len") ||
+		alEqual(cn, "rt_b_i64_vec_len") ||
+		alEqual(cn, "rt_b_f32_vec_len") ||
+		alEqual(cn, "rt_b_i32_vec_len") ||
+		alEqual(cn, "rt_b_u8_vec_len"))
+}
+
+// Kind a length routine verifies before returning the count, as the short tag the length keys carry: "gen" for
+// polymorphic `len` (which accepts strings, lists and maps and verifies no vector kind at all) and one tag per
+// vector family. Nil for anything that is not a length routine. Keys are partitioned by this tag so a length a
+// dominating read produced under one kind never stands in for a read that must still verify a different one.
+func xaAirH2lVsLenKt(cn any) any {
+	if alEqual(cn, "rt_b_len") {
+		return "gen"
+	} else if alEqual(cn, "rt_b_vec_len") {
+		return "vec"
+	} else if alEqual(cn, "rt_b_f64_vec_len") {
+		return "f64v"
+	} else if alEqual(cn, "rt_b_i64_vec_len") {
+		return "i64v"
+	} else if alEqual(cn, "rt_b_f32_vec_len") {
+		return "f32v"
+	} else if alEqual(cn, "rt_b_i32_vec_len") {
+		return "i32v"
+	} else if alEqual(cn, "rt_b_u8_vec_len") {
+		return "u8v"
+	} else {
+		return nil
+	}
+}
+
+// Verified kind of a length-read descriptor tag, else nil for the element-read and `h.vec.new` tags. `h.vec.len`
+// ("L") verifies the plain vector kind exactly as `rt_b_vec_len` ("Nvec") does, so both carry "vec".
+func xaAirH2lVsTagKt(tag any) any {
+	if alEqual(tag, "L") {
+		return "vec"
+	} else if alEqual(tag, "Ngen") {
+		return "gen"
+	} else if alEqual(tag, "Nvec") {
+		return "vec"
+	} else if alEqual(tag, "Nf64v") {
+		return "f64v"
+	} else if alEqual(tag, "Ni64v") {
+		return "i64v"
+	} else if alEqual(tag, "Nf32v") {
+		return "f32v"
+	} else if alEqual(tag, "Ni32v") {
+		return "i32v"
+	} else if alEqual(tag, "Nu8v") {
+		return "u8v"
+	} else {
+		return nil
+	}
+}
+
+// Kind tags of the typed length families, in key order: the facts a polymorphic `len` may soundly reuse, since
+// each one was established by a routine that proved its vector kind before returning the element count.
+func xaAirH2lVsKindTags() any {
+	return []any{"vec", "f64v", "i64v", "f32v", "i32v", "u8v"}
+}
+
+// True for the runtime element-read routines of a typed vector: a completed read proves the stored count
+// exceeds the index (unlike `rt_b_at` on a list, which yields nil past the end).
+func xaAirH2lVsTrefRtP(cn any) any {
+	return (alEqual(cn, "rt_b_f64_vec_ref") ||
+		alEqual(cn, "rt_b_i64_vec_ref") ||
+		alEqual(cn, "rt_b_f32_vec_ref") ||
+		alEqual(cn, "rt_b_i32_vec_ref") ||
+		alEqual(cn, "rt_b_u8_vec_ref"))
+}
+
+// Constant negative index `k` (`-1` = last element) of an element-read index operand, else nil. Only `vec-ref`
+// and the typed `*-vec-ref` routines resolve a negative index against the length, so only they use this.
+func xaAirH2lVsNegIdx(io any, valtbl any, blocks any) any {
+	isI64 := alEqual(xaAirVOpType(io, valtbl), "i64")
+	k := func() any {
+		if (alTruthy(isI64) && alEq(xaAirVOpTag(io), alSym("imm-i"))) {
+			return xaAirVOpArg1(io)
+		} else if alTruthy(isI64) {
+			return nil
+		} else {
+			c := xaAirH2lConstFixnum(io, valtbl, blocks)
+			if pairp(c) {
+				return alTail(c)
+			} else {
+				return nil
+			}
+		}
+	}()
+	if (numberp(k) && (f64p(k) == nil) && (k < 0) && (k > -268435454)) {
+		return k
+	} else {
+		return nil
+	}
+}
+
+// Vector-read descriptor `(tag root k)` of a single-destination AIR-H instruction: "L" `h.vec.len`, "N<kind>" a
+// length routine tagged with the kind it verifies ("Ngen" polymorphic `rt_b_len`, "Nvec", "Nf64v", "Ni64v",
+// "Nf32v", "Ni32v", "Nu8v"), "R" constant-index `h.vec.ref`, "A" constant-index `rt_b_at`, "T" constant-index
+// typed `rt_b_*_vec_ref`, "G" negative constant-index `vec-ref` / typed `*-vec-ref`, "V" `h.vec.new`
+// (root = its result, k = its length).
 func xaAirH2lVsDesc(op any, ins any, subst any, valtbl any, blocks any) any {
 	if (!(alEqual(op, "call.rt") || alTruthy(stringEqAt(op, 0, "h.vec.")))) {
 		return nil
@@ -24108,10 +24397,17 @@ func xaAirH2lVsDesc(op any, ins any, subst any, valtbl any, blocks any) any {
 			if (pairp(args) && pairp(alTail(args))) {
 				r := xaAirH2lVsRoot(alHead(args), subst)
 				k := xaAirH2lVsConstIdx(nth(1, args), valtbl, blocks)
-				if ((r == nil) || (k == nil)) {
+				if (r == nil) {
 					return nil
-				} else {
+				} else if (!(k == nil)) {
 					return []any{"R", r, k}
+				} else {
+					nk := xaAirH2lVsNegIdx(nth(1, args), valtbl, blocks)
+					if (nk == nil) {
+						return nil
+					} else {
+						return []any{"G", r, nk}
+					}
 				}
 			} else {
 				return nil
@@ -24120,12 +24416,12 @@ func xaAirH2lVsDesc(op any, ins any, subst any, valtbl any, blocks any) any {
 			return []any{"V", alHead(alHead(dsts)), xaListLen(args)}
 		} else if (alEqual(op, "call.rt") && pairp(args) && alEq(xaAirVOpTag(alHead(args)), alSym("imm-sym"))) {
 			cn := alStr(xaAirVOpArg1(alHead(args)))
-			if (alEqual(cn, "rt_b_len") && (xaListLen(args) == 2)) {
+			if ((!(xaAirH2lVsLenKt(cn) == nil)) && (xaListLen(args) == 2)) {
 				r := xaAirH2lVsRoot(nth(1, args), subst)
 				if (r == nil) {
 					return nil
 				} else {
-					return []any{"N", r, nil}
+					return []any{alCat("N", xaAirH2lVsLenKt(cn)), r, nil}
 				}
 			} else if (alEqual(cn, "rt_b_at") && (xaListLen(args) == 3)) {
 				r := xaAirH2lVsRoot(nth(1, args), subst)
@@ -24134,6 +24430,21 @@ func xaAirH2lVsDesc(op any, ins any, subst any, valtbl any, blocks any) any {
 					return nil
 				} else {
 					return []any{"A", r, k}
+				}
+			} else if (alTruthy(xaAirH2lVsTrefRtP(cn)) && (xaListLen(args) == 3)) {
+				r := xaAirH2lVsRoot(nth(1, args), subst)
+				k := xaAirH2lVsConstIdx(nth(2, args), valtbl, blocks)
+				if (r == nil) {
+					return nil
+				} else if (!(k == nil)) {
+					return []any{"T", r, k}
+				} else {
+					nk := xaAirH2lVsNegIdx(nth(2, args), valtbl, blocks)
+					if (nk == nil) {
+						return nil
+					} else {
+						return []any{"G", r, nk}
+					}
 				}
 			} else {
 				return nil
@@ -24242,6 +24553,64 @@ func xaAirH2lVsRaise(root any, n any, ml any) any {
 	}
 }
 
+// Key of the exact-length fact of `root` under verified kind `kt` in the length-fact map (`E|<kt>|<root>`): the
+// length read of `root` on this edge is exactly `N`, not merely at least `N`, and the routine that proved it
+// verified kind `kt`. Partitioning by kind keeps a fact a polymorphic `len` (or one vector family) established
+// from folding a read that must still verify a different kind. `P|` and `A|` (`at` reads) share the same map.
+func xaAirH2lVsExactKey(root any, kt any) any {
+	return xaCat4("E|", kt, "|", root)
+}
+
+// Record `length(root) == n` as verified under kind `kt` (a `len == N` branch edge, or the exact size of an
+// `h.vec.new`). A later contradictory fact of the same kind simply replaces this one: it dominates, and two
+// different exact lengths of one value make the code holding both unreachable.
+func xaAirH2lVsSetExact(root any, kt any, n any, ml any) any {
+	if ((root == nil) || (kt == nil) || (n < 0)) {
+		return ml
+	} else {
+		return xaSbPut(xaAirH2lVsExactKey(root, kt), n, ml)
+	}
+}
+
+// Exact length proven for `root` under verified kind `kt`, else nil.
+func xaAirH2lVsExactGet(root any, kt any, ml any) any {
+	if ((root == nil) || (kt == nil)) {
+		return nil
+	} else {
+		return xaSbGetVal(xaAirH2lVsExactKey(root, kt), ml)
+	}
+}
+
+// Exact length proven for `root` under any kind in `kts`, else nil. Only a read whose own verification is implied
+// by the fact's kind may use this: a fact of any vector family proves both the kind and the element count a
+// polymorphic `len` would return, and every negative constant index resolves against that same count once the
+// read's own kind check has passed.
+func xaAirH2lVsExactAny(root any, kts any, ml any) any {
+	if ((root == nil) || (kts == nil)) {
+		return nil
+	} else {
+		v := xaAirH2lVsExactGet(root, alHead(kts), ml)
+		if (v == nil) {
+			return xaAirH2lVsExactAny(root, alTail(kts), ml)
+		} else {
+			return v
+		}
+	}
+}
+
+// Exact length of `root` proven under any kind: the polymorphic fact first, then each vector family's. Only a read
+// whose own verification the fact's kind implies may use it: every family's fact proves both the kind and the
+// element count `len` returns, and a negative constant index resolves against that count once the read's own kind
+// check has passed.
+func xaAirH2lVsExactAnyKind(root any, ml any) any {
+	g := xaAirH2lVsExactGet(root, "gen", ml)
+	if (g == nil) {
+		return xaAirH2lVsExactAny(root, xaAirH2lVsKindTags(), ml)
+	} else {
+		return g
+	}
+}
+
 // Minimum length implied by `len REL k` having truth value `truth` (nil when it bounds nothing from below).
 func xaAirH2lVsBound(rel any, truth any, k any) any {
 	if (alTruthy(truth) && (alEq(rel, alSym("ge")) || alEq(rel, alSym("eq")))) {
@@ -24257,8 +24626,10 @@ func xaAirH2lVsBound(rel any, truth any, k any) any {
 	}
 }
 
-// Add the length fact of branch condition `c-op` taking value `truth`: a comparison of a length read (`lenof` maps
-// length-read results to their roots) with a fixnum constant.
+// Add the length facts of branch condition `c-op` taking value `truth`: a comparison of a length read (`lenof` maps
+// length-read results to `(root . kind)`, the value read and the kind that read verified) with a fixnum constant
+// raises the minimum length, and a true `len == N` edge also pins the exact length under that kind (which folds
+// later length reads verifying the same kind, and proves constant indices in bounds).
 func xaAirH2lVsCondFact(cOp any, truth any, valtbl any, blocks any, lenof any, ml any) any {
 	ins := func() any { if alEq(xaAirVOpTag(cOp), alSym("var")) { return xaAirH2lVsDefInst(xaAirVOpArg1(cOp), valtbl, blocks) }; return nil }()
 	if (ins == nil) {
@@ -24275,19 +24646,18 @@ func xaAirH2lVsCondFact(cOp any, truth any, valtbl any, blocks any, lenof any, m
 			rb := func() any { if alEq(xaAirVOpTag(b), alSym("var")) { return xaSbGetVal(xaAirVOpArg1(b), lenof) }; return nil }()
 			kb := func() any { if (ra == nil) { return nil }; return xaAirH2lConstFixnum(b, valtbl, blocks) }()
 			ka := func() any { if ((!(ra == nil)) || (rb == nil)) { return nil }; return xaAirH2lConstFixnum(a, valtbl, blocks) }()
-			n := func() any {
-				if (!(kb == nil)) {
-					return xaAirH2lVsBound(rel, truth, alTail(kb))
-				} else if (!(ka == nil)) {
-					return xaAirH2lVsBound(xaAirH2lVsFlip(rel), truth, alTail(ka))
-				} else {
-					return nil
-				}
-			}()
-			if (n == nil) {
-				return ml
+			rp := func() any { if (kb == nil) { return rb }; return ra }()
+			root := func() any { if (rp == nil) { return nil }; return alHead(rp) }()
+			kt := func() any { if (rp == nil) { return nil }; return alTail(rp) }()
+			rel2 := func() any { if (kb == nil) { return xaAirH2lVsFlip(rel) }; return rel }()
+			kc := func() any { if (kb == nil) { return ka }; return kb }()
+			k := func() any { if (kc == nil) { return nil }; return alTail(kc) }()
+			n := func() any { if (k == nil) { return nil }; return xaAirH2lVsBound(rel2, truth, k) }()
+			ml1 := func() any { if ((n == nil) || (root == nil)) { return ml }; return xaAirH2lVsRaise(root, n, ml) }()
+			if (alTruthy(truth) && alEq(rel2, alSym("eq")) && (!(k == nil)) && (k >= 0)) {
+				return xaAirH2lVsSetExact(root, kt, k, ml1)
 			} else {
-				return xaAirH2lVsRaise(func() any { if (kb == nil) { return rb }; return ra }(), n, ml)
+				return ml1
 			}
 		}
 	}
@@ -24348,7 +24718,7 @@ func xaAirH2lVsCmpTruth(op any, ins any, valtbl any, blocks any, lenof any, ml a
 			return nil
 		} else {
 			r := func() any { if (ra == nil) { return xaAirH2lVsFlip(rel) }; return rel }()
-			m0 := xaSbGetVal(func() any { if (ra == nil) { return rb }; return ra }(), ml)
+			m0 := xaSbGetVal(alHead(func() any { if (ra == nil) { return rb }; return ra }()), ml)
 			m := func() any { if (m0 == nil) { return 0 }; return m0 }()
 			k := alTail(kc)
 			if (alEq(r, alSym("ge")) && (m >= k)) {
@@ -24562,6 +24932,22 @@ func xaAirH2lVsReuseP(tag any, root any, ml any) any {
 	return (alEqual(tag, "R") && (!(xaSbGetVal(alCat("P|", root), ml) == nil)))
 }
 
+// Result of a dominating length read of `root` that a polymorphic `len` read may stand down for: any typed
+// family's read, which verified its kind and returned the same element count `len` would. The reverse never
+// holds, so a typed read only ever reuses its own kind's key.
+func xaAirH2lVsGenPrev(root any, kts any, avail any) any {
+	if (kts == nil) {
+		return nil
+	} else {
+		v := xaSbGetVal(xaAirH2lVsKey(alCat("N", alHead(kts)), root, nil), avail)
+		if (v == nil) {
+			return xaAirH2lVsGenPrev(root, alTail(kts), avail)
+		} else {
+			return v
+		}
+	}
+}
+
 func xaAirH2lVsInsts(insts any, i any, n any, subst any, valtbl any, blocks any, dataMap any, cseOk any, avail any, ml any, plain any, vne any, acc any) any {
 	if (i >= n) {
 		return alCons([]any{avail, ml, plain}, acc)
@@ -24593,6 +24979,8 @@ func xaAirH2lVsInsts(insts any, i any, n any, subst any, valtbl any, blocks any,
 						alVecRef(acc, 2),
 						alVecRef(acc, 3),
 						alVecRef(acc, 4),
+						alVecRef(acc, 5),
+						alVecRef(acc, 6),
 					},
 				)
 			} else {
@@ -24620,6 +25008,8 @@ func xaAirH2lVsInsts(insts any, i any, n any, subst any, valtbl any, blocks any,
 							alVecRef(acc, 2),
 							func() any { if (ct == nil) { return alVecRef(acc, 3) }; return xaSbPut(alHead(alHead(dsts)), ct, alVecRef(acc, 3)) }(),
 							pi,
+							alVecRef(acc, 5),
+							alVecRef(acc, 6),
 						}
 					}
 				}()
@@ -24643,6 +25033,7 @@ func xaAirH2lVsInsts(insts any, i any, n any, subst any, valtbl any, blocks any,
 			tag := nth(0, d)
 			root := nth(1, d)
 			k := nth(2, d)
+			kt := xaAirH2lVsTagKt(tag)
 			dst := alHead(alHead(xaAirInstDsts(ins)))
 			key := xaAirH2lVsKey(tag, root, k)
 			fwd := func() any { if (alTruthy(cseOk) && (alEqual(tag, "R") || alEqual(tag, "A"))) { return xaAirH2lVsVneGet(root, k, vne) }; return nil }()
@@ -24652,13 +25043,19 @@ func xaAirH2lVsInsts(insts any, i any, n any, subst any, valtbl any, blocks any,
 				} else if ((!alTruthy(cseOk)) ||
 					alEqual(tag, "V") ||
 					alEqual(tag, "A") ||
+					alEqual(tag, "T") ||
+					alEqual(tag, "G") ||
 					(alEqual(tag, "R") && (!(alTruthy(xaAirH2lVsReuseP(tag, root, ml)))))) {
 					return nil
-				} else {
+				} else if (!(xaSbGetVal(key, avail) == nil)) {
 					return xaSbGetVal(key, avail)
+				} else if alEqual(tag, "Ngen") {
+					return xaAirH2lVsGenPrev(root, xaAirH2lVsKindTags(), avail)
+				} else {
+					return nil
 				}
 			}()
-			lenof := func() any { if (alEqual(tag, "L") || alEqual(tag, "N")) { return xaSbPut(dst, root, alVecRef(acc, 2)) }; return alVecRef(acc, 2) }()
+			lenof := func() any { if (kt == nil) { return alVecRef(acc, 2) }; return xaSbPut(dst, alCons(root, kt), alVecRef(acc, 2)) }()
 			pi := func() any { if ((!(alEqual(tag, "V"))) && alTruthy(xaSbHasP(root, plain))) { return xaSbPut(dst, true, alVecRef(acc, 4)) }; return alVecRef(acc, 4) }()
 			if alEqual(tag, "V") {
 				vargs := xaAirInstArgs(ins)
@@ -24674,7 +25071,7 @@ func xaAirH2lVsInsts(insts any, i any, n any, subst any, valtbl any, blocks any,
 					dataMap,
 					cseOk,
 					avail,
-					xaSbPut(alCat("P|", root), 1, xaAirH2lVsRaise(root, k, ml)),
+					xaSbPut(alCat("P|", root), 1, xaAirH2lVsSetExact(root, "vec", k, xaAirH2lVsRaise(root, k, ml))),
 					xaSbPut(root, true, plain),
 					nvne,
 					acc,
@@ -24693,9 +25090,19 @@ func xaAirH2lVsInsts(insts any, i any, n any, subst any, valtbl any, blocks any,
 					ml,
 					plain,
 					vne,
-					[]any{xaSbPut(dst, prev, alVecRef(acc, 0)), alVecRef(acc, 1), lenof, alVecRef(acc, 3), pi},
+					[]any{
+						xaSbPut(dst, prev, alVecRef(acc, 0)),
+						alVecRef(acc, 1),
+						lenof,
+						alVecRef(acc, 3),
+						pi,
+						alVecRef(acc, 5),
+						alVecRef(acc, 6),
+					},
 				)
-			} else if (alEqual(tag, "L") || alEqual(tag, "N")) {
+			} else if (!(kt == nil)) {
+				ex := func() any { if alEqual(kt, "gen") { return xaAirH2lVsExactAnyKind(root, ml) }; return xaAirH2lVsExactGet(root, kt, ml) }()
+				lenk := func() any { if (ex == nil) { return alVecRef(acc, 5) }; return xaSbPut(dst, ex, alVecRef(acc, 5)) }()
 				return xaAirH2lVsInsts(
 					insts,
 					alWrap((i + 1)),
@@ -24709,7 +25116,28 @@ func xaAirH2lVsInsts(insts any, i any, n any, subst any, valtbl any, blocks any,
 					ml,
 					plain,
 					vne,
-					[]any{alVecRef(acc, 0), alVecRef(acc, 1), lenof, alVecRef(acc, 3), pi},
+					[]any{alVecRef(acc, 0), alVecRef(acc, 1), lenof, alVecRef(acc, 3), pi, lenk, alVecRef(acc, 6)},
+				)
+			} else if alEqual(tag, "G") {
+				ex := xaAirH2lVsExactAnyKind(root, ml)
+				nk := func() any { if (ex == nil) { return nil }; return alWrap((ex + k)) }()
+				ok := ((!(nk == nil)) && (nk >= 0))
+				inb := func() any { if alTruthy(ok) { return xaSbPut(dst, true, alVecRef(acc, 1)) }; return alVecRef(acc, 1) }()
+				negk := func() any { if alTruthy(ok) { return xaSbPut(dst, nk, alVecRef(acc, 6)) }; return alVecRef(acc, 6) }()
+				return xaAirH2lVsInsts(
+					insts,
+					alWrap((i + 1)),
+					n,
+					subst,
+					valtbl,
+					blocks,
+					dataMap,
+					cseOk,
+					avail,
+					ml,
+					plain,
+					vne,
+					[]any{alVecRef(acc, 0), inb, lenof, alVecRef(acc, 3), pi, alVecRef(acc, 5), negk},
 				)
 			} else {
 				akey := alCat("A|", root)
@@ -24744,7 +25172,7 @@ func xaAirH2lVsInsts(insts any, i any, n any, subst any, valtbl any, blocks any,
 					),
 					plain,
 					vne,
-					[]any{alVecRef(acc, 0), inb, lenof, alVecRef(acc, 3), pi},
+					[]any{alVecRef(acc, 0), inb, lenof, alVecRef(acc, 3), pi, alVecRef(acc, 5), alVecRef(acc, 6)},
 				)
 			}
 		}
@@ -24819,7 +25247,15 @@ func xaAirH2lVsAnalyze(fn any, subst any, valtbl any, dataMap any, cls any) any 
 			dataMap,
 			alEq(cls, alSym("ok")),
 			map[any]any{},
-			[]any{map[any]any{}, map[any]any{}, map[any]any{}, map[any]any{}, map[any]any{}},
+			[]any{
+				map[any]any{},
+				map[any]any{},
+				map[any]any{},
+				map[any]any{},
+				map[any]any{},
+				map[any]any{},
+				map[any]any{},
+			},
 		)
 		cse := alVecRef(acc, 0)
 		return alCons(cse, []any{
@@ -24832,6 +25268,8 @@ func xaAirH2lVsAnalyze(fn any, subst any, valtbl any, dataMap any, cls any) any 
 			map[any]any{},
 			map[any]any{},
 			alVecRef(acc, 4),
+			alVecRef(acc, 5),
+			alVecRef(acc, 6),
 		})
 	}
 }
@@ -24888,6 +25326,28 @@ func xaAirH2lVsHdr(vOp any, st any) any {
 				)
 			}
 		}())
+	}
+}
+
+// Exact constant length a dominating fact proved for the vector whose length read produced `dst`, else nil:
+// the length folds to that constant instead of reloading the header count.
+func xaAirH2lVsLenKnown(dst any, st any) any {
+	vs := xaAirH2lStVs(st)
+	if ((vs == nil) || (dst == nil)) {
+		return nil
+	} else {
+		return xaSbGetVal(dst, alVecRef(vs, 9))
+	}
+}
+
+// Non-negative index a negative constant index normalized to (`E + k` for a value of proven exact length
+// `E`), else nil: the read lowers as that constant index, with no runtime index resolution.
+func xaAirH2lVsNegk(dst any, st any) any {
+	vs := xaAirH2lStVs(st)
+	if ((vs == nil) || (dst == nil)) {
+		return nil
+	} else {
+		return xaSbGetVal(dst, alVecRef(vs, 10))
 	}
 }
 
@@ -25225,6 +25685,8 @@ func xaAirH2lVsWith(vs any, i any, v any) any {
 		func() any { if (i == 6) { return v }; return alVecRef(vs, 6) }(),
 		func() any { if (i == 7) { return v }; return alVecRef(vs, 7) }(),
 		func() any { if (i == 8) { return v }; return alVecRef(vs, 8) }(),
+		func() any { if (i == 9) { return v }; return alVecRef(vs, 9) }(),
+		func() any { if (i == 10) { return v }; return alVecRef(vs, 10) }(),
 	}
 }
 
