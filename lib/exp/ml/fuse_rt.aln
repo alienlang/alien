@@ -577,7 +577,8 @@
                            (final-kids (reverse (cdr opair))))
                       (cons 'ok (make-compiledgraph plan final-sk final-kids))))))))))))
 
-  ;; Returns daemon PLAN_INFO payload ("ops=N cgraph=0|1 replays=R captures=C") for a CompiledGraph, or nil when no daemon plan is attached.
+  ;; Returns (ok . PLAN_INFO payload "ops=N cgraph=0|1 replays=R captures=C") for a CompiledGraph's daemon plan,
+  ;; or (ok . "") when no daemon plan is attached (the BATCH_RUN fallback).
   (def ml-plan-info ((sess rt/RtSession) (cg CompiledGraph)) -> (pair sym any) (!io !net !try)
     (let ((pid (map-get-or (compiledgraph-step-kids cg) "__plan:id" 0)))
       (if (fx> pid 0) (rt/rt-plan-info sess pid) (cons 'ok ""))))

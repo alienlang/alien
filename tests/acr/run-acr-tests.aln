@@ -139,8 +139,9 @@
      (let ((t1 (run-one-model-tier tly alien-run stock-comp stock-cli nil)))
        (run-one-model-tier t1 alien-run stock-comp stock-cli t)))))
 
-;; Run one compiled ACR fixture under a worker count (stress flags for t03, the 64 KiB minimum stack for
-;; t15_small_stack_deep_equal, t27_large_frame_stack_guard, and W=1 cells of t16_guard_headroom), recording pass/fail and stdout.
+;; Run one compiled ACR fixture under a worker count (stress flags when budget1-p: every t03 cell and the W=4 cells
+;; of t_r13_acr_switch_par; the 64 KiB minimum stack for t15_small_stack_deep_equal, t27_large_frame_stack_guard,
+;; and W=1 cells of t16_guard_headroom), recording pass/fail and stdout.
 (def- run-acr-matrix-cell ((tly Tally) (name str) (tier str) (bin str) (workers i64) (budget1-p bool) (verbose bool) (outputs (map str str))) (!io !fs-ro !exec)
   (let* ((small-stack-p (or (equal name "t15_small_stack_deep_equal")
                             (equal name "t27_large_frame_stack_guard")
@@ -174,17 +175,19 @@
          (bin-o1 (sh/path-join work-dir (cat name "_acr_o1")))
          (bin-o2 (sh/path-join work-dir (cat name "_acr_o2")))
          (is-t03 (equal name "t03_forced_budget1_stress"))
+         ;; t_r13_acr_switch_par asks for ALIEN_ACR_BUDGET=1 plus --gc-size 65536 coverage: its W=4 cells use both.
+         (b1-w4 (or is-t03 (equal name "t_r13_acr_switch_par")))
          (c1 (acr-compile-fixture acr-comp "xa-acr-compile-elf-packed" src bin-o1))
          (r1 (if (fx= (at c1 0) 0)
                (let* ((a (run-acr-matrix-cell tly name "O1" bin-o1 1 is-t03 verbose outputs)))
-                 (run-acr-matrix-cell (car a) name "O1" bin-o1 4 is-t03 verbose (cdr a)))
+                 (run-acr-matrix-cell (car a) name "O1" bin-o1 4 b1-w4 verbose (cdr a)))
                (cons (record-fail tly (cat "compile " name " [O1]")
                        (cat "rc=" (str (at c1 0)) " " (short-diag (at c1 1) (at c1 2))))
                      outputs)))
          (c2 (acr-compile-fixture acr-comp "xa-acr-compile-elf-o2-packed" src bin-o2)))
     (if (fx= (at c2 0) 0)
       (let* ((b (run-acr-matrix-cell (car r1) name "O2" bin-o2 1 is-t03 verbose (cdr r1))))
-        (run-acr-matrix-cell (car b) name "O2" bin-o2 4 is-t03 verbose (cdr b)))
+        (run-acr-matrix-cell (car b) name "O2" bin-o2 4 b1-w4 verbose (cdr b)))
       (cons (record-fail (car r1) (cat "compile " name " [O2]")
               (cat "rc=" (str (at c2 0)) " " (short-diag (at c2 1) (at c2 2))))
             (cdr r1)))))
@@ -572,7 +575,8 @@
                                   "t11_dirty_io_nonblocking"
                                   "t15_small_stack_deep_equal"
                                   "t16_guard_headroom"
-                                  "t27_large_frame_stack_guard"))
+                                  "t27_large_frame_stack_guard"
+                                  "t_r13_acr_switch_par"))
              (parity-fixtures (list "t01_basic_ping_pong"
                                     "t03_forced_budget1_stress"
                                     "t04_recv_match_timers"
@@ -640,7 +644,9 @@
                                     "t45_acr_hot_reload"
                                     "t47_acr_grpc_h2_tls"
                                     "t_hunt_acr_cluster"
-                                    "t_hunt_acr_libs_w2"))
+                                    "t_hunt_acr_libs_w2"
+                                    "t_r23_wss_ping_flood"
+                                    "t_r23_pubsub_monitor_churn"))
              (strict-p (get opts "strict"))
              (t0 (mk-tally))
              (t1 (run-stage-selftests t0 acr-comp stock-cli work-dir verbose))

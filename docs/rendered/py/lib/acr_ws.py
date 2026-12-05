@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 143 fns, 21 structs | 70 effectful]
+# [Alien pure view (python) | 146 fns, 21 structs | 72 effectful]
 # effects: spawn=9
 from __future__ import annotations
 from dataclasses import dataclass
@@ -2033,7 +2033,8 @@ class AcrWs__WssPumpCredit:
 AcrWs__WssPumpCmd = AcrWs__WssPumpCredit
 
 # WSS reader buffering state: plaintext buf from off, unjoined chunks (newest first) with their byte
-# count, bytes needed for progress, fragmented-message reassembly, and pump EOF / terminal flags.
+# count, bytes needed for progress, fragmented-message reassembly, pump EOF / terminal flags, and the
+# auto-Pong window: whether a Pong awaits the writer's acknowledgement, and the latest unanswered Ping.
 @dataclass(frozen=True)
 class AcrWs__WssRd:
     buf: str
@@ -2047,6 +2048,8 @@ class AcrWs__WssRd:
     frag_count: int
     eof: bool
     closed: bool
+    pong_out: bool
+    pong_pend: str | None
 
 # One reader step: the updated buffering state and the message to deliver (nil on timeout or EOF).
 @dataclass(frozen=True)
@@ -2235,7 +2238,7 @@ def acr_ws__wss_pump_window() -> int:
 # Fresh reader state holding the plaintext left over from the HTTP upgrade.
 # local
 def acr_ws__wss_rd_init(leftover: str) -> AcrWs__WssRd:
-    return acr_ws__make_wssrd(leftover, 0, None, 0, 2, 0, 0, None, 0, None, None)
+    return acr_ws__make_wssrd(leftover, 0, None, 0, 2, 0, 0, None, 0, None, None, None, None)
 
 # Copy a reader state with new buffer position, need, and fragment state.
 # local
@@ -2251,13 +2254,15 @@ def acr_ws__wss_rd_with(st: AcrWs__WssRd, buf: str, off: int, need: int, frag_op
         frag_parts,
         frag_count,
         acr_ws__wssrd_eof(st),
-        acr_ws__wssrd_closed(st)
+        acr_ws__wssrd_closed(st),
+        acr_ws__wssrd_pong_out(st),
+        acr_ws__wssrd_pong_pend(st)
     )
 
 # Terminal reader state: every buffer released and further reads answered with nil.
 # local
 def acr_ws__wss_rd_closed(st: AcrWs__WssRd) -> AcrWs__WssRd:
-    return acr_ws__make_wssrd("", 0, None, 0, 2, 0, 0, None, 0, True, True)
+    return acr_ws__make_wssrd("", 0, None, 0, 2, 0, 0, None, 0, True, True, None, None)
 
 # Join pending chunks onto the unread tail of buf in one copy.
 # local
@@ -2275,7 +2280,9 @@ def acr_ws__wss_rd_compact(st: AcrWs__WssRd) -> AcrWs__WssRd:
         acr_ws__wssrd_frag_parts(st),
         acr_ws__wssrd_frag_count(st),
         acr_ws__wssrd_eof(st),
-        acr_ws__wssrd_closed(st)
+        acr_ws__wssrd_closed(st),
+        acr_ws__wssrd_pong_out(st),
+        acr_ws__wssrd_pong_pend(st)
     )
 
 # Queue one plaintext chunk from the pump without copying the buffer.
@@ -2292,7 +2299,9 @@ def acr_ws__wss_rd_add_chunk(st: AcrWs__WssRd, chunk: str) -> AcrWs__WssRd:
         acr_ws__wssrd_frag_parts(st),
         acr_ws__wssrd_frag_count(st),
         acr_ws__wssrd_eof(st),
-        acr_ws__wssrd_closed(st)
+        acr_ws__wssrd_closed(st),
+        acr_ws__wssrd_pong_out(st),
+        acr_ws__wssrd_pong_pend(st)
     )
 
 # Record that the pump finished (TLS EOF, close_notify, or a terminal TLS error).
@@ -2309,16 +2318,63 @@ def acr_ws__wss_rd_set_eof(st: AcrWs__WssRd) -> AcrWs__WssRd:
         acr_ws__wssrd_frag_parts(st),
         acr_ws__wssrd_frag_count(st),
         True,
-        acr_ws__wssrd_closed(st)
+        acr_ws__wssrd_closed(st),
+        acr_ws__wssrd_pong_out(st),
+        acr_ws__wssrd_pong_pend(st)
     )
 
-# Queue a frame on the writer without waiting for its acknowledgement (the reader drops the acks), so
-# a backpressured writer cannot stretch a receive past its deadline.
+# Copy a reader state with a new auto-Pong window (in-flight flag and pending Ping payload).
+# local
+def acr_ws__wss_rd_pong(st: AcrWs__WssRd, out: bool, pending: str | None) -> AcrWs__WssRd:
+    return acr_ws__make_wssrd(
+        acr_ws__wssrd_buf(st),
+        acr_ws__wssrd_off(st),
+        acr_ws__wssrd_pend(st),
+        acr_ws__wssrd_pend_len(st),
+        acr_ws__wssrd_need(st),
+        acr_ws__wssrd_frag_op(st),
+        acr_ws__wssrd_frag_len(st),
+        acr_ws__wssrd_frag_parts(st),
+        acr_ws__wssrd_frag_count(st),
+        acr_ws__wssrd_eof(st),
+        acr_ws__wssrd_closed(st),
+        out,
+        pending
+    )
+
+# Queue a frame on the writer without waiting for its acknowledgement, so a backpressured writer cannot
+# stretch a receive past its deadline; the acknowledgement comes back to this reader.
 # local
 # !caps: !actors
 def acr_ws__wss_post_frame(writer: Pid[AcrWs__WsWriterCmd], opcode: int, payload: str) -> bool:
     me: Pid[AcrWs__WsWriterReply] = self()
     return send(writer, AcrWs__WsWriteFrame(me, opcode, True, payload))
+
+# Answer a Ping. At most one Pong is in flight: while the writer has not acknowledged it, only the
+# latest Ping payload is remembered (RFC 6455 5.5.3), so a Ping flood cannot queue unbounded Pong
+# records on the writer or acknowledgements on this reader.
+# local
+# !caps: !actors
+def acr_ws__wss_rd_queue_pong(st: AcrWs__WssRd, writer: Pid[AcrWs__WsWriterCmd], payload: str) -> AcrWs__WssRd:
+    if al_truthy(acr_ws__wssrd_pong_out(st)):
+        return acr_ws__wss_rd_pong(st, True, payload)
+    else:
+        acr_ws__wss_post_frame(writer, 10, payload)
+        return acr_ws__wss_rd_pong(st, True, None)
+
+# A writer acknowledgement retires the in-flight Pong: send the latest pending Ping's Pong, if any,
+# or leave the window empty. Terminal states ignore it (only the Close acknowledgement remains).
+# local
+# !caps: !actors
+def acr_ws__wss_rd_pong_acked(st: AcrWs__WssRd, writer: Pid[AcrWs__WsWriterCmd]) -> AcrWs__WssRd:
+    pending = acr_ws__wssrd_pong_pend(st)
+    if al_truthy(acr_ws__wssrd_closed(st)):
+        return st
+    elif (pending is None):
+        return acr_ws__wss_rd_pong(st, None, None)
+    else:
+        acr_ws__wss_post_frame(writer, 10, pending)
+        return acr_ws__wss_rd_pong(st, True, None)
 
 # Queue a Close frame (at most once per connection) on the writer, optionally closing the transport.
 # local
@@ -2360,7 +2416,8 @@ def acr_ws__wss_rd_close_frame(writer: Pid[AcrWs__WsWriterCmd], payload: str) ->
             return acr_ws__make_wssrdout(done, acr_ws__make_wsmessage(sym("close"), reason, code))
 
 # Wait (until the deadline, -1 = forever) for the pump's next chunk or EOF, returning credit for each
-# chunk consumed; on timeout the state is returned unchanged with a nil message.
+# chunk consumed and retiring the in-flight Pong on each writer acknowledgement; on timeout the state is
+# returned with a nil message.
 # local
 # !caps: (!io !actors)
 def acr_ws__wss_rd_wait(st: AcrWs__WssRd, is_client: bool, max_frame_bytes: int, writer: Pid[AcrWs__WsWriterCmd], pump: Pid[AcrWs__WssPumpCmd] | None, deadline_ns: int) -> AcrWs__WssRdOut:
@@ -2378,6 +2435,8 @@ def acr_ws__wss_rd_wait(st: AcrWs__WssRd, is_client: bool, max_frame_bytes: int,
                 return acr_ws__wss_rd_next(acr_ws__wss_rd_add_chunk(st, chunk), is_client, max_frame_bytes, writer, pump, deadline_ns)
             case AcrWs__WsReaderPumpEof():
                 return acr_ws__wss_rd_next(acr_ws__wss_rd_set_eof(st), is_client, max_frame_bytes, writer, pump, deadline_ns)
+            case AcrWs__WsWriteAck(_, _, _):
+                return acr_ws__wss_rd_wait(acr_ws__wss_rd_pong_acked(st, writer), is_client, max_frame_bytes, writer, pump, deadline_ns)
     else:
         __xar_msg = recv_timeout(ms)  # recv-match
         if __xar_msg is None:
@@ -2393,9 +2452,11 @@ def acr_ws__wss_rd_wait(st: AcrWs__WssRd, is_client: bool, max_frame_bytes: int,
                     return acr_ws__wss_rd_next(acr_ws__wss_rd_add_chunk(st, chunk), is_client, max_frame_bytes, writer, pump, deadline_ns)
                 case AcrWs__WsReaderPumpEof():
                     return acr_ws__wss_rd_next(acr_ws__wss_rd_set_eof(st), is_client, max_frame_bytes, writer, pump, deadline_ns)
+                case AcrWs__WsWriteAck(_, _, _):
+                    return acr_ws__wss_rd_wait(acr_ws__wss_rd_pong_acked(st, writer), is_client, max_frame_bytes, writer, pump, deadline_ns)
 
-# Apply one parsed frame: auto-Pong Pings, deliver Pongs outside fragmentation, finish on Close, and
-# reassemble data/continuation frames with size, fragment-count, and UTF-8 checks.
+# Apply one parsed frame: answer Pings through the one-Pong window, deliver Pongs outside fragmentation,
+# finish on Close, and reassemble data/continuation frames with size, fragment-count, and UTF-8 checks.
 # local
 # !caps: (!io !actors)
 def acr_ws__wss_rd_frame(st: AcrWs__WssRd, fin: bool, opcode: int, payload: str, used: int, is_client: bool, max_frame_bytes: int, writer: Pid[AcrWs__WsWriterCmd], pump: Pid[AcrWs__WssPumpCmd] | None, deadline_ns: int) -> AcrWs__WssRdOut:
@@ -2407,8 +2468,7 @@ def acr_ws__wss_rd_frame(st: AcrWs__WssRd, fin: bool, opcode: int, payload: str,
     off1 = al_wrap((acr_ws__wssrd_off(st) + used))
     plen = al_len(payload)
     if al_num_eq(opcode, 9):
-        acr_ws__wss_post_frame(writer, 10, payload)
-        return acr_ws__wss_rd_next(acr_ws__wss_rd_with(st, buf, off1, 2, frag_op, frag_len, parts, fcount), is_client, max_frame_bytes, writer, pump, deadline_ns)
+        return acr_ws__wss_rd_next(acr_ws__wss_rd_queue_pong(acr_ws__wss_rd_with(st, buf, off1, 2, frag_op, frag_len, parts, fcount), writer, payload), is_client, max_frame_bytes, writer, pump, deadline_ns)
     elif al_num_eq(opcode, 10):
         st1 = acr_ws__wss_rd_with(st, buf, off1, 2, frag_op, frag_len, parts, fcount)
         if (frag_op > 0):
@@ -2681,7 +2741,7 @@ def acr_ws__wss_reader_loop(st: AcrWs__WssRd, is_client: bool, max_frame_bytes: 
             send(reply_to, AcrWs__WsReadAns(rself, None))
             return sym("stopped")
         case AcrWs__WsWriteAck(_, _, _):
-            return acr_ws__wss_reader_loop(st, is_client, max_frame_bytes, writer, pump, owner)
+            return acr_ws__wss_reader_loop(acr_ws__wss_rd_pong_acked(st, writer), is_client, max_frame_bytes, writer, pump, owner)
         case [_xa_m0, _, _] if _xa_m0 == sym("down"):
             return acr_ws__wss_reader_loop(st, is_client, max_frame_bytes, writer, pump, owner)
 

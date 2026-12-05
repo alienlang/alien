@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 56 fns, 14 structs | 45 effectful]
+% [Alien pure view (erlang) | 57 fns, 14 structs | 46 effectful]
 % effects: spawn=7
 -module(acr_otp).
--export([gen_start/3, gen_call/3, gen_cast/2, gen_stop/2, dyn_sup_start/3, dyn_sup_start_child/2, dyn_sup_terminate_child/2, dyn_sup_which_children/1, dyn_sup_stop/1, task_pool_start_opts/3, task_pool_start/2, task_pool_submit/3, task_pool_stop/1, pubsub_start/0, pubsub_subscribe/3, pubsub_unsubscribe/3, pubsub_publish/3, pubsub_stop/1]).
+-export([gen_start/3, gen_call/3, gen_cast/2, gen_stop/2, dyn_sup_start/3, dyn_sup_start_child/2, dyn_sup_terminate_child/2, dyn_sup_which_children/1, dyn_sup_stop/1, task_pool_start_opts/3, task_pool_start/2, task_pool_submit/3, task_pool_stop/1, acr_otp_self_check/0, pubsub_start/0, pubsub_subscribe/3, pubsub_unsubscribe/3, pubsub_publish/3, pubsub_stop/1]).
 
 %% Supervisor bookkeeping: live children by id, children whose kill was not yet confirmed, and
 %% the restart timestamps inside the sliding intensity window.
@@ -957,19 +957,18 @@ ps_fanout(Ks, Topic, Payload) ->
             ps_fanout(al_cdr(Ks), Topic, Payload)
     end.
 
-%% Drop a subscriber that left its last topic from the monitored set, cancelling a remote monitor.
+%% Cancel and forget the remote monitor of a subscriber that left its last topic. A local monitor (ref 0)
+%% cannot be cancelled, so its entry stays until the subscriber's 'down and a re-subscribe reuses it
+%% instead of stacking one more uncancellable monitor per subscribe/unsubscribe cycle.
 % local
 % !caps: !actors
 % -spec ps_prune(#{atom() => #{pid() => boolean()}}, #{pid() => integer()}, pid()) -> #{pid() => integer()}.
 ps_prune(Topics, Monitored, Who) ->
     case (maps:is_key(Who, Monitored) andalso
+        (maps:get(Who, Monitored, nil) > 0) andalso
         (not al_truthy(ps_subscribed_p(Topics, maps:keys(Topics), Who)))) of
         true ->
-            Mref = maps:get(Who, Monitored, nil),
-            case (Mref > 0) of
-                true -> otp_demonitor(Mref);
-                false -> nil
-            end,
+            otp_demonitor(maps:get(Who, Monitored, nil)),
             maps:remove(Who, Monitored);
         false -> Monitored
     end.
@@ -991,9 +990,25 @@ ps_ack_stop(To, Reply, Retries) ->
         end
     end.
 
-%% Manage subscriptions and evict on down notices. Runtime monitor delivery is best effort when
-%% the broker mailbox fills; an explicit unsubscribe does not depend on a monitor notice.
-%% monitored stores remote refs, or 0 for local subscribers.
+%% Pub-sub monitor bookkeeping without spawning an actor: a local subscriber (monitor ref 0) stays in the
+%% monitored set after leaving its last topic, since its runtime monitor cannot be cancelled and a new one
+%% per re-subscribe would leak, and a subscriber still in another topic keeps its local or remote entry.
+% !caps: !actors
+% -spec acr_otp_self_check() -> boolean().
+acr_otp_self_check() ->
+    Who = self(),
+    Topics = al_put(#{}, other, al_put(#{}, Who, true)),
+    Local = al_put(#{}, Who, 0),
+    Remote = al_put(#{}, Who, 7),
+    (maps:is_key(Who, ps_prune(#{}, Local, Who)) andalso
+        maps:is_key(Who, ps_prune(Topics, Local, Who)) andalso
+        maps:is_key(Who, ps_prune(Topics, Remote, Who))).
+
+%% Pub-sub actor main recv-match TCO loop managing topics, subscribers, and monitors; monitored maps each
+%% watched subscriber to its remote monitor ref (pruned on its last unsubscribe) or 0 for a local monitor
+%% (kept until its 'down, since the runtime cannot cancel it).
+%%   Runtime monitor delivery is best effort when the broker mailbox fills;
+%%   an explicit unsubscribe does not depend on a monitor notice.
 % local
 % !caps: (!actors !try)
 % -spec ps_loop(#{atom() => #{pid() => boolean()}}, #{pid() => integer()}) -> atom().

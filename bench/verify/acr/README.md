@@ -20,10 +20,10 @@ Models slot word `+0` (48-bit generation), the packed `+8` word (fd number, `CLO
 
 | Model step | Source |
 | --- | --- |
-| `publish` | `rt_acr_tcp_fd_publish`, `src/xa_acr_reactor.aln:1216-1252` (generation wrap at `:1242-1243`) |
-| `casBump`, `validate`, `reject`, `rollbackPut` | `rt_acr_tcp_fd_get`, `src/xa_acr_reactor.aln:1287-1315` (cap at `:1300`, CAS at `:1305`, rollback at `:1313`) |
-| `take` | `rt_acr_tcp_fd_take`, `src/xa_acr_reactor.aln:1319-1338` |
-| `borrowerPut`, `closerPut`, `drop` | `rt_acr_tcp_fd_put`, `src/xa_acr_reactor.aln:1342-1384` |
+| `publish` | `rt_acr_tcp_fd_publish`, `src/xa_acr_reactor.aln:1230-1266` (generation wrap at `:1256-1257`) |
+| `casBump`, `validate`, `reject`, `rollbackPut` | `rt_acr_tcp_fd_get`, `src/xa_acr_reactor.aln:1301-1329` (cap at `:1314`, CAS at `:1319`, rollback at `:1327`) |
+| `take` | `rt_acr_tcp_fd_take`, `src/xa_acr_reactor.aln:1333-1352` |
+| `borrowerPut`, `closerPut`, `drop` | `rt_acr_tcp_fd_put`, `src/xa_acr_reactor.aln:1356-1398` |
 
 - `Handle.reachable_inv`: the count equals active borrows plus in-flight bumps plus pending rollbacks plus the closer. It stays at or below `2^32 - 1`, and at or below `2^32 - 2` while the slot is open. A live count implies a live fd, every active borrow names the current generation, and the close history has no duplicates.
 - `Handle.handle_no_refcount_overflow`: projection of the count bounds.
@@ -43,11 +43,11 @@ Models one actor across any number of re-armed I/O operations, for both reactor 
 
 | Model step | Source |
 | --- | --- |
-| `park`, `returnFrame` (reactor) | `rt_acr_reactor_wait_impl`, `src/xa_acr_reactor.aln:792-796` |
+| `park`, `returnFrame` (reactor) | `rt_acr_reactor_wait_impl`, `src/xa_acr_reactor.aln:806-810` |
 | `park`, `returnFrame` (dirty I/O) | dirty job submit loop, `src/xa_acr_dirty_io.aln:1563-1564` |
 | `consume`, `parkCommit`, `dispatch` | `rt_acr_park_wait_io`, `src/xa_acr_runtime.aln:1100-1114` |
 | `completed`, `deliver` | waiter `+56` / job `+120` publication, then `rt_acr_wake_from_io`, `src/xa_acr_runtime.aln:1117` |
-| `cancelReactor` | `rt_acr_reactor_cancel_actor`, `src/xa_acr_reactor.aln:443-446` |
+| `cancelReactor` | `rt_acr_reactor_cancel_actor`, `src/xa_acr_reactor.aln:461-464` |
 | `markDirty` | `act+192 = 2` in `rt_acr_otp_force_exit`, `src/xa_acr_links.aln:64-66` |
 
 - `IO.reachable_inv`: a completer owns the waiter frame exactly while the completion is unpublished, and an owned frame is live. A parked actor is inside `park_wait_io` with no token. If the actor is inside `park_wait_io`, its completion is published, and no token is present, then a wake is still in flight.
@@ -73,7 +73,7 @@ Models two workers and unboundedly many actors. Roles rotate along any handoff c
 | --- | --- |
 | `startHandoff` | `rt_acr_try_recv_handoff`, `src/xa_acr_runtime.aln:702-739` (cap at `:707`, increment at `:735`) |
 | `switchDone` | `rt_acr_ctx_switch` call, `src/xa_acr_runtime.aln:737` |
-| `finish` | `rt_acr_finish_handoff`, `src/xa_acr_runtime.aln:688`; called at `:738` (`tryRecvHandoff`), `:1000-1004` (`schedulerReturn`), `:1111` (`parkIOReturn`), `:1423` (`actorEntry`), `:1518` (`yieldReturn`, in `rt_acr_poll_slow`), `:1592` (`recvMboxReturn`), and `src/xa_acr_reactor.aln:2200` (`nodeBackoffReturn`) |
+| `finish` | `rt_acr_finish_handoff`, `src/xa_acr_runtime.aln:688`; called at `:738` (`tryRecvHandoff`), `:1000-1004` (`schedulerReturn`), `:1111` (`parkIOReturn`), `:1423` (`actorEntry`), `:1518` (`yieldReturn`, in `rt_acr_poll_slow`), `:1592` (`recvMboxReturn`), and `src/xa_acr_reactor.aln:2300` (`nodeBackoffReturn`) |
 | `otherWorkerResume`, `enterScheduler`, `resetStreak` | `rt_acr_worker_entry`, `src/xa_acr_runtime.aln:857` (streak reset at `:906-907`) |
 
 - `Handoff.reachable_inv`: no actor is claimed by two workers at once. A claimed actor is not runnable, `prev` differs from `next`, and every streak is at most 64.
@@ -143,7 +143,8 @@ Separately, it models the `act.mlk`-serialized race between `rt_acr_dio_publish_
 - **Abstract resume and receiver wake.** `finish` nondeterministically chooses whether a sender makes `prev` runnable. `Handoff` omits mailbox contents and the forced-exit reduction-budget transfer.
 - **Single slot, single job.** `DirtyIO` models one process-table slot. The kill model treats the TC and job attachments as fixed per trace.
 - **Progress, not fairness.** Liveness results show that an enabled step exists. They do not prove that a fair scheduler eventually takes it.
-- **No gate wiring.** This file is not yet run by `make verify` or `bench/verify/run_verify.aln`. Check it by hand with the commands below.
+- **One reactor shard per waiter.** The reactor is sharded by fd number. A waiter is linked only in its fd's shard, and `rt_acr_reactor_cancel_where` visits every shard under that shard's lock, so cancelling one waiter is still the single atomic `cancelReactor` step.
+- **Gate wiring.** `make verify` depends on `make verify-acr`, which rejects `sorry`, `axiom`, `admit` and `native_decide` and checks every `bench/verify/acr/*.lean` with `lean -DwarningAsError=true`. `bench/verify/run_verify.aln` does not run these files.
 
 ## Reproduce
 

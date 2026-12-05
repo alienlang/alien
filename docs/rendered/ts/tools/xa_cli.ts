@@ -5976,7 +5976,10 @@ export function xacLeanSkipChar(s: string, i: bigint, n: bigint): bigint {
   }
 }
 
-/** Identify Lean 4 soundness-bypassing tokens (sorry, admit, sorryAx, axiom, unsafe, extern, partial, native_decide). */
+/**
+ * Identify Lean 4 soundness-bypassing tokens (sorry, admit, sorryAx, axiom, opaque, unsafe, extern, partial, native_decide).
+ * Extraction leaves unmodelled results to an explicit AValModel, so no `opaque` constant is ever legitimate output.
+ */
 export function xacLeanForbiddenTokP(tok: string): boolean {
   return (
     al_equal(tok, "sorry") ||
@@ -5987,10 +5990,13 @@ export function xacLeanForbiddenTokP(tok: string): boolean {
         (
           al_equal(tok, "axiom") ||
           (
-            al_equal(tok, "unsafe") ||
+            al_equal(tok, "opaque") ||
             (
-              al_equal(tok, "implemented_by") ||
-              (al_equal(tok, "extern") || (al_equal(tok, "partial") || al_equal(tok, "native_decide")))
+              al_equal(tok, "unsafe") ||
+              (
+                al_equal(tok, "implemented_by") ||
+                (al_equal(tok, "extern") || (al_equal(tok, "partial") || al_equal(tok, "native_decide")))
+              )
             )
           )
         )
@@ -9305,20 +9311,29 @@ export function xacPreludeThmP(tname: string): boolean {
               (
                 al_equal(tname, "aMapGetOrList_remove_ne") ||
                 (
-                  al_equal(tname, "aMapHasList_put_eq") ||
+                  al_equal(tname, "aMapAnyDataTagCmp_sym") ||
                   (
-                    al_equal(tname, "aMapHasList_put_ne") ||
+                    al_equal(tname, "aMapAnyDataTagCmp_str") ||
                     (
-                      al_equal(tname, "aMapHasList_remove_eq") ||
+                      al_equal(tname, "aMapAnyDataTagCmp_nil") ||
                       (
-                        al_equal(tname, "aMapHasList_remove_ne") ||
+                        al_equal(tname, "aMapHasList_put_eq") ||
                         (
-                          al_equal(tname, "aI64VecLenTyped_set") ||
+                          al_equal(tname, "aMapHasList_put_ne") ||
                           (
-                            al_equal(tname, "aI32VecLenTyped_set") ||
+                            al_equal(tname, "aMapHasList_remove_eq") ||
                             (
-                              al_equal(tname, "aU8VecLenTyped_set") ||
-                              (al_equal(tname, "aF32VecLenTyped_set") || al_equal(tname, "aF32VecLenTyped_scale"))
+                              al_equal(tname, "aMapHasList_remove_ne") ||
+                              (
+                                al_equal(tname, "aI64VecLenTyped_set") ||
+                                (
+                                  al_equal(tname, "aI32VecLenTyped_set") ||
+                                  (
+                                    al_equal(tname, "aU8VecLenTyped_set") ||
+                                    (al_equal(tname, "aF32VecLenTyped_set") || al_equal(tname, "aF32VecLenTyped_scale"))
+                                  )
+                                )
+                              )
                             )
                           )
                         )
@@ -9646,7 +9661,7 @@ export function xacVerifyLeanKernel(opts: XacOpts, fileP: string, leanBin: strin
       const leanLines = xacCountLines(leanTxt);
       if ((!(forb === null))) {
         xacRmTempDir(leanDir);
-        return xacErrOpts(opts, "verify", ("Lean proof contains forbidden construct (" + head(forb) + "): sorry/admit/sorryAx/axiom/unsafe/implemented_by/extern/partial/native_decide are disallowed"), 1n, t0);
+        return xacErrOpts(opts, "verify", ("Lean proof contains forbidden construct (" + head(forb) + "): sorry/admit/sorryAx/axiom/opaque/unsafe/implemented_by/extern/partial/native_decide are disallowed"), 1n, t0);
       } else if ((specTheorems < contractsCnt)) {
         xacRmTempDir(leanDir);
         return xacErrOpts(opts, "verify", ("Lean proof count (" + String(specTheorems) + ") < declared contracts (" + String(contractsCnt) + ")"), 1n, t0);

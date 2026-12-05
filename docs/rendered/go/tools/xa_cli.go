@@ -6461,12 +6461,14 @@ func xacLeanSkipChar(s string, i int64, n int64) int64 {
 	}
 }
 
-// Identify Lean 4 soundness-bypassing tokens (sorry, admit, sorryAx, axiom, unsafe, extern, partial, native_decide).
+// Identify Lean 4 soundness-bypassing tokens (sorry, admit, sorryAx, axiom, opaque, unsafe, extern, partial, native_decide).
+// Extraction leaves unmodelled results to an explicit AValModel, so no `opaque` constant is ever legitimate output.
 func xacLeanForbiddenTokP(tok string) bool {
 	return (alEqual(tok, "sorry") ||
 		alEqual(tok, "admit") ||
 		alEqual(tok, "sorryAx") ||
 		alEqual(tok, "axiom") ||
+		alEqual(tok, "opaque") ||
 		alEqual(tok, "unsafe") ||
 		alEqual(tok, "implemented_by") ||
 		alEqual(tok, "extern") ||
@@ -9920,6 +9922,9 @@ func xacPreludeThmP(tname string) bool {
 						func() any {
 							return (alEqual(tname, "aMapGetList_remove_ne") ||
 								alEqual(tname, "aMapGetOrList_remove_ne") ||
+								alEqual(tname, "aMapAnyDataTagCmp_sym") ||
+								alEqual(tname, "aMapAnyDataTagCmp_str") ||
+								alEqual(tname, "aMapAnyDataTagCmp_nil") ||
 								alEqual(tname, "aMapHasList_put_eq") ||
 								alEqual(tname, "aMapHasList_put_ne") ||
 								alEqual(tname, "aMapHasList_remove_eq") ||
@@ -10271,7 +10276,7 @@ func xacVerifyLeanKernel(opts XacOpts, fileP string, leanBin string, leanExe str
 					return xacErrOpts(
 						opts,
 						"verify",
-						alCat("Lean proof contains forbidden construct (", alHead(forb), "): sorry/admit/sorryAx/axiom/unsafe/implemented_by/extern/partial/native_decide are disallowed"),
+						alCat("Lean proof contains forbidden construct (", alHead(forb), "): sorry/admit/sorryAx/axiom/opaque/unsafe/implemented_by/extern/partial/native_decide are disallowed"),
 						1,
 						t0,
 					)
