@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 257 fns, 23 structs | 46 effectful]
+# [Alien pure view (python) | 263 fns, 23 structs | 46 effectful]
 # effects: spawn=5
 from __future__ import annotations
 from dataclasses import dataclass
@@ -494,6 +494,12 @@ def acr_quic__enc_frames_loop(fs: list[AcrQuic__QFrame], acc: list[str]) -> str:
 def acr_quic__quic_encode_frames(fs: list[AcrQuic__QFrame]) -> str:
     return acr_quic__enc_frames_loop(fs, None)
 
+# Largest stream count we open or grant (index n has ID 4n+3, so more would pass the fixnum ceiling 2^60-1);
+# received counts up to the RFC 9000 maximum 2^60 are legal and are clamped to it.
+# local
+def acr_quic__max_stream_count() -> int:
+    return 288230376151711744
+
 # Count a run of zero bytes (consecutive PADDING frames).
 # local
 def acr_quic__zero_run(s: str, i: int, end: int) -> int:
@@ -501,6 +507,20 @@ def acr_quic__zero_run(s: str, i: int, end: int) -> int:
         return acr_quic__zero_run(s, al_wrap((i + 1)), end)
     else:
         return i
+
+# Stream count at off as (count . next-offset), nil when truncated or above the RFC 9000 maximum 2^60 (Sections
+# 4.6, 18.2, 19.11, 19.14); 2^60's only encoding (d0 00 .. 00) exceeds the fixnum ceiling and reads as 2^60-1.
+# local
+def acr_quic__stream_count_at(s: str, off: int, end: int) -> tuple[int, int] | None:
+    if al_truthy(acr_quic__vlq_ok(s, off, end)):
+        return cons(acr_quic__vlq_at(s, off), al_wrap((off + acr_quic__vlq_size_at(s, off))))
+    elif ((off >= 0) and
+        (al_wrap((off + 8)) <= end) and
+        al_num_eq(al_at(s, off), 208) and
+        al_num_eq(acr_quic__zero_run(s, al_wrap((off + 1)), al_wrap((off + 8))), al_wrap((off + 8)))):
+        return cons(acr_quic__vlq_ceiling(), al_wrap((off + 8)))
+    else:
+        return None
 
 # Decode additional ACK ranges, rejecting any that would go below packet number zero.
 # local
@@ -648,11 +668,21 @@ def acr_quic__dec_frame(s: str, p: int, end: int, ft: int) -> tuple[AcrQuic__QFr
     elif al_num_eq(ft, 17):
         return acr_quic__dec_ints(s, p, end, 2, (lambda v: AcrQuic__FMaxStreamData(nth(0, v), nth(1, v))))
     elif (al_num_eq(ft, 18) or al_num_eq(ft, 19)):
-        return acr_quic__dec_ints(s, p, end, 1, (lambda v: AcrQuic__FMaxStreams(al_bool(al_num_eq(ft, 18)), nth(0, v))))
+        r = acr_quic__stream_count_at(s, p, end)
+        if (r is None):
+            return None
+        else:
+            return cons(AcrQuic__FMaxStreams(al_bool(al_num_eq(ft, 18)), head(r)), tail(r))
     elif al_num_eq(ft, 21):
         return acr_quic__dec_ints(s, p, end, 2, (lambda v: AcrQuic__FBlocked(21, nth(0, v), nth(1, v))))
-    elif (al_num_eq(ft, 20) or al_num_eq(ft, 22) or al_num_eq(ft, 23)):
-        return acr_quic__dec_ints(s, p, end, 1, (lambda v: AcrQuic__FBlocked(ft, 0, nth(0, v))))
+    elif al_num_eq(ft, 20):
+        return acr_quic__dec_ints(s, p, end, 1, (lambda v: AcrQuic__FBlocked(20, 0, nth(0, v))))
+    elif (al_num_eq(ft, 22) or al_num_eq(ft, 23)):
+        r = acr_quic__stream_count_at(s, p, end)
+        if (r is None):
+            return None
+        else:
+            return cons(AcrQuic__FBlocked(ft, 0, head(r)), tail(r))
     elif (al_num_eq(ft, 26) or al_num_eq(ft, 27)):
         if (al_wrap((p + 8)) > end):
             return None
@@ -832,7 +862,7 @@ def acr_quic__quic_parse_header(s: str, short_dcid_len: int) -> AcrQuic__QHdr | 
     elif al_num_eq((al_at(s, 0) & 64), 0):
         return None
     elif al_num_eq((al_at(s, 0) & 128), 0):
-        if (n < al_wrap((1 + short_dcid_len))):
+        if ((short_dcid_len < 0) or (short_dcid_len > 20) or (n < al_wrap((1 + short_dcid_len)))):
             return None
         else:
             return acr_quic__make_qhdr(
@@ -1767,17 +1797,37 @@ def acr_quic__tp_get(m: dict[int, str], id: int, dflt: int) -> int:
         else:
             return -1
 
+# Stream-count transport parameter (initial_max_streams_bidi/uni) clamped to max-stream-count, dflt when
+# absent, or -1 when malformed or above the RFC 9000 Section 18.2 maximum 2^60.
+# local
+def acr_quic__tp_stream_count(m: dict[int, str], id: int, dflt: int) -> int:
+    if (not (id in m)):
+        return dflt
+    else:
+        raw = m.get(id)
+        r = acr_quic__stream_count_at(raw, 0, al_len(raw))
+        if ((not (r is None)) and al_num_eq(tail(r), al_len(raw))):
+            return acr_quic__imin(head(r), acr_quic__max_stream_count())
+        else:
+            return -1
+
 # Apply and authenticate the peer's transport parameters (RFC 9000 Sections 7.3, 18.2): a client must
 # not send server-only parameters (0x00, 0x02, 0x0d, 0x10) and, without Retry, neither side sends 0x10.
 # local
 def acr_quic__apply_peer_tp(c: AcrQuic__QConn, m: dict[int, str]) -> AcrQuic__QConn:
     fl = acr_quic__qconn_flow(c)
+    idle = acr_quic__tp_get(m, 1, 0)
+    udp = acr_quic__tp_get(m, 3, 65527)
     md = acr_quic__tp_get(m, 4, 0)
     bl = acr_quic__tp_get(m, 5, 0)
     br = acr_quic__tp_get(m, 6, 0)
     uni = acr_quic__tp_get(m, 7, 0)
-    mb = acr_quic__tp_get(m, 8, 0)
-    mu = acr_quic__tp_get(m, 9, 0)
+    mb = acr_quic__tp_stream_count(m, 8, 0)
+    mu = acr_quic__tp_stream_count(m, 9, 0)
+    ade = acr_quic__tp_get(m, 10, 3)
+    mad = acr_quic__tp_get(m, 11, 25)
+    acl = acr_quic__tp_get(m, 14, 2)
+    mig_bad = (al_bool((12 in m)) and al_bool((not al_num_eq(al_len(m.get(12)), 0))))
     cid_ok = (al_bool((15 in m)) and al_equal(m.get(15), acr_quic__qconn_dcid(c)))
     odcid_ok = (
         al_bool((not al_truthy(acr_quic__qconn_client(c)))) or
@@ -1789,10 +1839,35 @@ def acr_quic__apply_peer_tp(c: AcrQuic__QConn, m: dict[int, str]) -> AcrQuic__QC
         else al_bool((not ((0 in m) or (2 in m) or (13 in m) or (16 in m))))
     )
     bad = (
-        al_bool((md < 0)) or
-        (
-            al_bool((bl < 0)) or
-            (al_bool((br < 0)) or (al_bool((uni < 0)) or (al_bool((mb < 0)) or al_bool((mu < 0)))))
+        mig_bad
+        if al_truthy(mig_bad)
+        else (
+            al_bool((idle < 0)) or
+            (
+                al_bool((udp < 1200)) or
+                (
+                    al_bool((md < 0)) or
+                    (
+                        al_bool((bl < 0)) or
+                        (
+                            al_bool((br < 0)) or
+                            (
+                                al_bool((uni < 0)) or
+                                (
+                                    al_bool((mb < 0)) or
+                                    (
+                                        al_bool((mu < 0)) or
+                                        (
+                                            al_bool((ade < 0)) or
+                                            (al_bool((ade > 20)) or (al_bool((mad < 0)) or (al_bool((mad >= 16384)) or al_bool((acl < 2)))))
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
         )
     )
     if (al_truthy(bad) or
@@ -2283,6 +2358,14 @@ def acr_quic__detect_loss(c: AcrQuic__QConn, i: int, now: int) -> AcrQuic__QConn
 # Handle an ACK frame for space i: release acked packets, sample RTT, then detect losses.
 # local
 def acr_quic__on_ack(c: AcrQuic__QConn, i: int, rs: list[tuple[int, int]], now: int) -> AcrQuic__QConn:
+    if (rs is None):
+        return acr_quic__fail(c, 7, "empty ACK ranges")
+    else:
+        return acr_quic__on_ack_ne(c, i, rs, now)
+
+# on-ack body for a non-empty range list.
+# local
+def acr_quic__on_ack_ne(c: AcrQuic__QConn, i: int, rs: list[tuple[int, int]], now: int) -> AcrQuic__QConn:
     sp = acr_quic__cspace(c, i)
     largest = head(head(rs))
     if (largest >= acr_quic__qspace_next_pn(sp)):
@@ -2526,7 +2609,7 @@ def acr_quic__credit_streams(c: AcrQuic__QConn, uni: bool) -> AcrQuic__QConn:
         if al_truthy(uni)
         else acr_quic__qflow_with_peer_bidi_closed(fl, closed)
     )
-    if (al_wrap((lim - closed)) >= al_wrap((w // 2))):
+    if (al_wrap((lim - closed)) >= acr_quic__imax(1, al_wrap((w // 2)))):
         return acr_quic__qconn_with_flow(c, fl1)
     else:
         nl = al_wrap((closed + w))
@@ -2762,6 +2845,38 @@ def acr_quic__count_path_resps(fs: list[AcrQuic__QFrame], acc: int) -> int:
     else:
         return acr_quic__count_path_resps(tail(fs), (lambda __xar_m: (al_wrap((acc + 1)) if isinstance(__xar_m, AcrQuic__FPathResponse) else acc))(head(fs)))
 
+# Validate DATA_BLOCKED, STREAM_DATA_BLOCKED and STREAMS_BLOCKED (RFC 9000 Sections 19.12..19.14); only the
+# stream states of STREAM_DATA_BLOCKED can fail, as STREAMS_BLOCKED counts above 2^60 already fail decoding.
+# local
+def acr_quic__on_blocked(c: AcrQuic__QConn, kind: int, sid: int) -> AcrQuic__QConn:
+    if (al_num_eq(kind, 20) or al_num_eq(kind, 22) or al_num_eq(kind, 23)):
+        return c
+    elif al_num_eq(kind, 21):
+        local = acr_quic__local_sid(c, sid)
+        uni = acr_quic__uni_sid(sid)
+        fl = acr_quic__qconn_flow(c)
+        idx = (sid >> 2)
+        if (al_truthy(local) and al_truthy(uni)):
+            return acr_quic__fail(c, 5, "STREAM_DATA_BLOCKED on send-only stream")
+        elif (sid in acr_quic__qconn_streams(c)):
+            return c
+        elif al_truthy(local):
+            if (idx < acr_quic__qflow_next_bidi(fl)):
+                return c
+            else:
+                return acr_quic__fail(c, 5, "STREAM_DATA_BLOCKED on unopened stream")
+        else:
+            cnt = (acr_quic__qflow_peer_uni_count(fl) if al_truthy(uni) else acr_quic__qflow_peer_bidi_count(fl))
+            mlim = (acr_quic__qflow_our_max_uni(fl) if al_truthy(uni) else acr_quic__qflow_our_max_bidi(fl))
+            if (idx < cnt):
+                return c
+            elif (idx >= mlim):
+                return acr_quic__fail(c, 4, "stream limit exceeded")
+            else:
+                return acr_quic__open_peer_streams(c, uni, cnt, idx)
+    else:
+        return c
+
 # Process an application-space-only frame.
 # local
 def acr_quic__on_app_frame(c: AcrQuic__QConn, f: AcrQuic__QFrame) -> AcrQuic__QConn:
@@ -2790,14 +2905,17 @@ def acr_quic__on_app_frame(c: AcrQuic__QConn, f: AcrQuic__QFrame) -> AcrQuic__QC
                 return acr_quic__on_max_stream_data(c1, sid, n)
         case AcrQuic__FMaxStreams(bidi, n):
             fl = acr_quic__qconn_flow(c)
+            lim = acr_quic__imin(n, acr_quic__max_stream_count())
             return acr_quic__qconn_with_flow(
                 c,
                 (
-                    acr_quic__qflow_with_peer_max_bidi(fl, acr_quic__imax(n, acr_quic__qflow_peer_max_bidi(fl)))
+                    acr_quic__qflow_with_peer_max_bidi(fl, acr_quic__imax(lim, acr_quic__qflow_peer_max_bidi(fl)))
                     if al_truthy(bidi)
-                    else acr_quic__qflow_with_peer_max_uni(fl, acr_quic__imax(n, acr_quic__qflow_peer_max_uni(fl)))
+                    else acr_quic__qflow_with_peer_max_uni(fl, acr_quic__imax(lim, acr_quic__qflow_peer_max_uni(fl)))
                 )
             )
+        case AcrQuic__FBlocked(kind, sid, _):
+            return acr_quic__on_blocked(c, kind, sid)
         case AcrQuic__FPathChallenge(d):
             return acr_quic__on_path_challenge(c, d)
         case AcrQuic__FNewToken(_):
@@ -3331,7 +3449,7 @@ def acr_quic__consume_credit(c: AcrQuic__QConn, st: AcrQuic__QStream, n: int) ->
     read = al_wrap((acr_quic__qstream_rx_read(st) + n))
     bump = (
         al_bool((acr_quic__qstream_rx_fin(st) < 0)) and
-        al_bool((al_wrap((acr_quic__qstream_rx_max(st) - read)) < al_wrap((w // 2))))
+        al_bool((al_wrap((acr_quic__qstream_rx_max(st) - read)) < acr_quic__imax(1, al_wrap((w // 2)))))
     )
     st2 = acr_quic__qstream_with_rx_max(
         acr_quic__qstream_with_rx_read(st, read),
@@ -3344,7 +3462,7 @@ def acr_quic__consume_credit(c: AcrQuic__QConn, st: AcrQuic__QStream, n: int) ->
     )
     fl = acr_quic__qconn_flow(c1)
     tot = al_wrap((acr_quic__qflow_rx_read(fl) + n))
-    cbump = al_bool((al_wrap((acr_quic__qflow_rx_max_data(fl) - tot)) < al_wrap((cw // 2))))
+    cbump = al_bool((al_wrap((acr_quic__qflow_rx_max_data(fl) - tot)) < acr_quic__imax(1, al_wrap((cw // 2)))))
     fl2 = acr_quic__qflow_with_rx_max_data(
         acr_quic__qflow_with_rx_read(fl, tot),
         (al_wrap((tot + cw)) if al_truthy(cbump) else acr_quic__qflow_rx_max_data(fl))
@@ -3612,7 +3730,16 @@ def acr_quic__check_close(c: AcrQuic__QConn, now: int) -> AcrQuic__QConn:
         if (ep is None):
             None
         else:
-            send(ep, AcrQuic__QConnDown([acr_quic__qconn_scid(c2), acr_quic__qconn_odcid(c2)]))
+            send(
+                ep,
+                AcrQuic__QConnDown(
+                    (
+                        [acr_quic__qconn_odcid(c2)]
+                        if al_num_eq(acr_quic__qconn_state(c2), 2)
+                        else [acr_quic__qconn_scid(c2), acr_quic__qconn_odcid(c2)]
+                    )
+                )
+            )
         return acr_quic__qconn_with_linger(
             c2,
             al_wrap((now + (3000000000 if al_truthy(acr_quic__qconn_client(c2)) else 1000000000)))
@@ -3711,7 +3838,10 @@ def acr_quic__conn_loop(c: AcrQuic__QConn) -> str:
             case AcrQuic__QReset(reply, tag, sid, code):
                 ok = (
                     al_bool(al_num_eq(acr_quic__qconn_state(c), 1)) and
-                    al_bool((sid in acr_quic__qconn_streams(c)))
+                    (
+                        al_bool((sid in acr_quic__qconn_streams(c))) and
+                        al_bool((not (al_truthy(acr_quic__uni_sid(sid)) and (not al_truthy(acr_quic__local_sid(c, sid))))))
+                    )
                 )
                 send(reply, AcrQuic__QRBool(tag, ok))
                 return acr_quic__conn_step((acr_quic__reset_local(c, sid, code) if al_truthy(ok) else c))
@@ -3926,17 +4056,30 @@ def acr_quic__keys_of(conns: dict[str, Pid[AcrQuic__QMsg]], ks: list[str], p: Pi
     else:
         return acr_quic__keys_of(conns, tail(ks), p, acc)
 
-# A server connection actor exited: forget it and every routing entry still pointing at it.
+# Remove a dead server connection pid from the pending accept queue.
+# local
+def acr_quic__drop_pid(ps: list[Pid[AcrQuic__QMsg]], p: Pid[AcrQuic__QMsg], acc: list[Pid[AcrQuic__QMsg]]) -> list[Pid[AcrQuic__QMsg]]:
+    if (ps is None):
+        return reverse(acc)
+    elif al_equal(head(ps), p):
+        return acr_quic__drop_pid(tail(ps), p, acc)
+    else:
+        return acr_quic__drop_pid(tail(ps), p, cons(head(ps), acc))
+
+# A server connection actor exited: forget it, remove it from the ready queue and drop its routing keys.
 # local
 def acr_quic__ep_down(ep: AcrQuic__QEp, p: Pid[AcrQuic__QMsg]) -> AcrQuic__QEp:
     conns = acr_quic__qep_conns(ep)
     live = acr_quic__qep_live(ep)
-    return acr_quic__qep_with_live(
-        acr_quic__qep_with_conns(
-            ep,
-            acr_quic__ep_forget(conns, acr_quic__keys_of(conns, map_keys(conns), p, None))
+    return acr_quic__qep_with_ready(
+        acr_quic__qep_with_live(
+            acr_quic__qep_with_conns(
+                ep,
+                acr_quic__ep_forget(conns, acr_quic__keys_of(conns, map_keys(conns), p, None))
+            ),
+            (map_del(live, p) if (p in live) else live)
         ),
-        (map_del(live, p) if (p in live) else live)
+        acr_quic__drop_pid(acr_quic__qep_ready(ep), p, None)
     )
 
 # Remove routing entries of a closed connection.
@@ -4049,11 +4192,15 @@ def acr_quic__ep_loop(ep: AcrQuic__QEp, rd: Pid[AcrQuic__QMsg]) -> str:
                         [acr_quic__make_qpend(reply, tag, -1, acr_quic__deadline_after(t1, tmo))]
                     ), None, t1), rd)
                 case AcrQuic__QStop(reply, tag):
-                    acr_quic__ep_close_all(map_keys(acr_quic__qep_live(ep)), None)
-                    return acr_quic__ep_loop(acr_quic__qep_with_stopping(
-                        ep,
-                        acr_quic__make_qpend(reply, tag, -1, acr_quic__deadline_after(sys_time_ns(), 3000))
-                    ), rd)
+                    if (not (acr_quic__qep_stopping(ep) is None)):
+                        send(reply, AcrQuic__QRBool(tag, None))
+                        return acr_quic__ep_loop(ep, rd)
+                    else:
+                        acr_quic__ep_close_all(map_keys(acr_quic__qep_live(ep)), None)
+                        return acr_quic__ep_loop(acr_quic__qep_with_stopping(
+                            ep,
+                            acr_quic__make_qpend(reply, tag, -1, acr_quic__deadline_after(sys_time_ns(), 3000))
+                        ), rd)
                 case _:
                     return acr_quic__ep_loop(ep, rd)
 

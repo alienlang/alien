@@ -362,7 +362,7 @@ xa_acr_a64_clear_pairs(Reg, N, Tail) ->
 % local
 xa_acr_a64_clear_ir() ->
     _Th1 = [[ret]],
-    _Th2 = xa_acr_a64_clear_pairs(1, 7, _Th1),
+    _Th2 = xa_acr_a64_clear_pairs(1, 8, _Th1),
     _Th3 = al_cons(['add-i12', 1, 0, 30], _Th2),
     _Th4 = al_cons(['str-x', 31, 1, 160], _Th3),
     _Th5 = xa_acr_a64_clear_pairs(1, 10, _Th4),

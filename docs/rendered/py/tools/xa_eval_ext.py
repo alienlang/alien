@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 1213 fns, 0 structs | 148 effectful]
+# [Alien pure view (python) | 1216 fns, 0 structs | 148 effectful]
 # effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=2, io=9
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -3960,9 +3960,9 @@ def xae_vec_len_form_p(args, n: int, disp: str) -> bool:
 def xae_typed_vec_len_form_p(args, n: int, disp: str) -> bool:
     return (xae_vec_len_index_p(head(args), disp) if al_num_eq(n, 1) else None)
 
-# Recognizes a !-prefixed symbol that names an effect rather than a uniqueness annotation, so it can be told apart
-# from `!vec`/`!map` container sigils wherever an effect argument is legal.
-def xae_eff_arg_shape_p(x) -> bool:
+# Recognizes a single !-prefixed symbol that names an effect rather than a uniqueness annotation, so it can be told
+# apart from `!vec`/`!map` container sigils wherever an effect argument is legal.
+def xae_eff_sym_shape_p(x) -> bool:
     return (
         (
             lambda base:
@@ -3972,24 +3972,58 @@ def xae_eff_arg_shape_p(x) -> bool:
         else None
     )
 
-# Accepts an effect type argument (`(Router !io)`, `(Router !pure)`, `(Router !e)`): a concrete capability,
-# `!pure`, or an effect parameter declared by the enclosing header.
+# True when every element of a proper list `xs` is a non-`!pure` effect symbol (shape of `(!io !actors)`).
+def xae_eff_list_elems_shape_p(xs) -> bool:
+    if (xs is None):
+        return True
+    elif pairp(xs):
+        h = head(xs)
+        return (
+            (
+                xae_eff_list_elems_shape_p(tail(xs))
+                if (not al_equal(xae_unbang_type_str(h), "pure"))
+                else None
+            )
+            if al_truthy(xae_eff_sym_shape_p(h))
+            else None
+        )
+    else:
+        return None
+
+# Recognizes an effect type argument shape: a single `!`-effect symbol or a non-empty list `(!io !actors)`.
+def xae_eff_arg_shape_p(x) -> bool:
+    return al_or(xae_eff_sym_shape_p(x), lambda: (xae_eff_list_elems_shape_p(x) if pairp(x) else None))
+
+# Validates every element of an effect-list type argument against concrete capabilities and enclosing effect params.
+def xae_eff_list_type_arg_p(xs, effset) -> bool:
+    if (xs is None):
+        return True
+    elif pairp(xs):
+        low = string_downcase(str(head(xs)))
+        base = al_sub(low, 1, al_len(low))
+        return (
+            xae_eff_list_type_arg_p(tail(xs), effset)
+            if al_truthy(al_or(xae_cap_name_valid_p(base), lambda: al_bool((low in effset))))
+            else None
+        )
+    else:
+        return None
+
+# Accepts an effect type argument (`(Router !io)`, `(Router !pure)`, `(Router !e)`, or `(Router (!io !fs))`):
+# a concrete capability, `!pure`, a declared effect parameter, or a non-empty list of capabilities/effect vars.
 def xae_eff_type_arg_p(x, effset) -> bool:
-    return (
-        (
-            lambda low:
-                (
-                    lambda base:
-                        (
-                            True
-                            if al_equal(base, "pure")
-                            else al_or(xae_cap_name_valid_p(base), lambda: al_bool((low in effset)))
-                        )
-                )(al_sub(low, 1, al_len(low)))
-        )(string_downcase(str(x)))
-        if al_truthy(xae_eff_arg_shape_p(x))
-        else None
-    )
+    if al_truthy(xae_eff_sym_shape_p(x)):
+        low = string_downcase(str(x))
+        base = al_sub(low, 1, al_len(low))
+        return (
+            True
+            if al_equal(base, "pure")
+            else al_or(xae_cap_name_valid_p(base), lambda: al_bool((low in effset)))
+        )
+    elif (pairp(x) and al_truthy(xae_eff_list_elems_shape_p(x))):
+        return xae_eff_list_type_arg_p(x, effset)
+    else:
+        return None
 
 # Validates one argument of a user-declared parameterized type, allowing an effect argument where an
 # effect-parameterized header binds one and rejecting an undeclared effect variable.
