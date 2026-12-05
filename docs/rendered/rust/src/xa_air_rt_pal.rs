@@ -6676,9 +6676,22 @@ pub fn xa_air_rt_pal_compat_routines() -> Val {
     ]
 }
 
-/// Return FFI value marshaling, cleanup unwind, error buffer, and foreign-memory builtins (§3.2).
+/// Return FFI value marshaling, cleanup unwind, error buffer, and foreign-memory builtins (§3.2). Every builtin that
+/// reads, writes, copies, allocates or frees foreign memory (and the raw-pointer sys-fd-*-ptr ones) starts with the
+/// Tier-1 gate (sandbox == 2 tail-calls rt_ffi_sb_cap_val): a host closure handed to a sandbox reaches these entries
+/// past every static check. ffi-ptr-add, ffi-null-ptr and ffi-ptr-null? only compute or compare integers.
 pub fn xa_air_rt_pal_ffi_routines() -> Val {
     vec![
+        vec![
+            sym("routine"),
+            "rt_ffi_sb_cap_val",
+            None,
+            sym("->"),
+            vec![sym("val")],
+            vec![sym("attrs"), sym("noguard"), sym("noreturn")],
+            vec![sym("call-void"), "rt_sb_cap_err"],
+            vec![sym("ret"), vec![None]]
+        ],
         vec![
             sym("routine"),
             "rt_ffi_trap_msg",
@@ -7466,6 +7479,11 @@ pub fn xa_air_rt_pal_ffi_routines() -> Val {
             vec![sym("val")],
             vec![sym("attrs"), sym("noguard")],
             vec![
+                sym("if"),
+                vec![sym("=="), vec![sym("tc-load"), sym("sandbox")], 2],
+                vec![sym("tailcall"), "rt_ffi_sb_cap_val"]
+            ],
+            vec![
                 sym("let*"),
                 vec![
                     vec![sym("p"), sym("i64"), vec![sym("call"), "rt_ffi_val_to_u64", sym("pv")]],
@@ -7528,6 +7546,11 @@ pub fn xa_air_rt_pal_ffi_routines() -> Val {
             sym("->"),
             vec![sym("val")],
             vec![sym("attrs"), sym("noguard")],
+            vec![
+                sym("if"),
+                vec![sym("=="), vec![sym("tc-load"), sym("sandbox")], 2],
+                vec![sym("tailcall"), "rt_ffi_sb_cap_val"]
+            ],
             vec![
                 sym("let*"),
                 vec![
@@ -7648,6 +7671,11 @@ pub fn xa_air_rt_pal_ffi_routines() -> Val {
             vec![sym("val")],
             vec![sym("attrs"), sym("noguard")],
             vec![
+                sym("if"),
+                vec![sym("=="), vec![sym("tc-load"), sym("sandbox")], 2],
+                vec![sym("tailcall"), "rt_ffi_sb_cap_val"]
+            ],
+            vec![
                 sym("let*"),
                 vec![
                     vec![sym("p"), sym("i64"), vec![sym("call"), "rt_ffi_val_to_u64", sym("pv")]],
@@ -7698,6 +7726,11 @@ pub fn xa_air_rt_pal_ffi_routines() -> Val {
             sym("->"),
             vec![sym("val")],
             vec![sym("attrs"), sym("noguard")],
+            vec![
+                sym("if"),
+                vec![sym("=="), vec![sym("tc-load"), sym("sandbox")], 2],
+                vec![sym("tailcall"), "rt_ffi_sb_cap_val"]
+            ],
             vec![
                 sym("let*"),
                 vec![
@@ -7785,6 +7818,11 @@ pub fn xa_air_rt_pal_ffi_routines() -> Val {
             vec![sym("val")],
             vec![sym("attrs"), sym("noguard")],
             vec![
+                sym("if"),
+                vec![sym("=="), vec![sym("tc-load"), sym("sandbox")], 2],
+                vec![sym("tailcall"), "rt_ffi_sb_cap_val"]
+            ],
+            vec![
                 sym("let"),
                 vec![
                     vec![sym("wp"), sym("i64"), vec![sym("val->i64"), sym("pv")]],
@@ -7863,6 +7901,11 @@ pub fn xa_air_rt_pal_ffi_routines() -> Val {
             sym("->"),
             vec![sym("val")],
             vec![sym("attrs"), sym("noguard")],
+            vec![
+                sym("if"),
+                vec![sym("=="), vec![sym("tc-load"), sym("sandbox")], 2],
+                vec![sym("tailcall"), "rt_ffi_sb_cap_val"]
+            ],
             vec![
                 sym("let"),
                 vec![
@@ -7943,6 +7986,11 @@ pub fn xa_air_rt_pal_ffi_routines() -> Val {
             vec![sym("val")],
             vec![sym("attrs"), sym("noguard")],
             vec![
+                sym("if"),
+                vec![sym("=="), vec![sym("tc-load"), sym("sandbox")], 2],
+                vec![sym("tailcall"), "rt_ffi_sb_cap_val"]
+            ],
+            vec![
                 sym("let"),
                 vec![
                     vec![sym("wp"), sym("i64"), vec![sym("val->i64"), sym("pv")]],
@@ -8009,6 +8057,11 @@ pub fn xa_air_rt_pal_ffi_routines() -> Val {
             sym("->"),
             vec![sym("val")],
             vec![sym("attrs"), sym("noguard")],
+            vec![
+                sym("if"),
+                vec![sym("=="), vec![sym("tc-load"), sym("sandbox")], 2],
+                vec![sym("tailcall"), "rt_ffi_sb_cap_val"]
+            ],
             vec![
                 sym("let"),
                 vec![
@@ -8078,6 +8131,11 @@ pub fn xa_air_rt_pal_ffi_routines() -> Val {
             sym("->"),
             vec![sym("val")],
             vec![sym("attrs"), sym("noguard")],
+            vec![
+                sym("if"),
+                vec![sym("=="), vec![sym("tc-load"), sym("sandbox")], 2],
+                vec![sym("tailcall"), "rt_ffi_sb_cap_val"]
+            ],
             vec![
                 sym("let"),
                 vec![
@@ -8157,6 +8215,11 @@ pub fn xa_air_rt_pal_ffi_routines() -> Val {
             sym("->"),
             vec![sym("val")],
             vec![sym("attrs"), sym("noguard")],
+            vec![
+                sym("if"),
+                vec![sym("=="), vec![sym("tc-load"), sym("sandbox")], 2],
+                vec![sym("tailcall"), "rt_ffi_sb_cap_val"]
+            ],
             vec![
                 sym("let"),
                 vec![
@@ -8256,6 +8319,11 @@ pub fn xa_air_rt_pal_ffi_routines() -> Val {
             vec![sym("val")],
             vec![sym("attrs"), sym("noguard")],
             vec![
+                sym("if"),
+                vec![sym("=="), vec![sym("tc-load"), sym("sandbox")], 2],
+                vec![sym("tailcall"), "rt_ffi_sb_cap_val"]
+            ],
+            vec![
                 sym("let*"),
                 vec![
                     vec![sym("d"), sym("i64"), vec![sym("call"), "rt_ffi_val_to_u64", sym("dstv")]],
@@ -8300,6 +8368,11 @@ pub fn xa_air_rt_pal_ffi_routines() -> Val {
             sym("->"),
             vec![sym("val")],
             vec![sym("attrs"), sym("noguard")],
+            vec![
+                sym("if"),
+                vec![sym("=="), vec![sym("tc-load"), sym("sandbox")], 2],
+                vec![sym("tailcall"), "rt_ffi_sb_cap_val"]
+            ],
             vec![
                 sym("let*"),
                 vec![
@@ -8366,7 +8439,11 @@ pub fn xa_air_rt_pal_ffi_routines() -> Val {
             sym("->"),
             vec![sym("val")],
             vec![sym("attrs"), sym("noguard")],
-            vec![sym("call-void"), "rt_w1s_chk_cap", 512],
+            vec![
+                sym("if"),
+                vec![sym("=="), vec![sym("tc-load"), sym("sandbox")], 2],
+                vec![sym("tailcall"), "rt_ffi_sb_cap_val"]
+            ],
             vec![
                 sym("let*"),
                 vec![
@@ -8426,7 +8503,11 @@ pub fn xa_air_rt_pal_ffi_routines() -> Val {
             sym("->"),
             vec![sym("val")],
             vec![sym("attrs"), sym("noguard")],
-            vec![sym("call-void"), "rt_w1s_chk_cap", 512],
+            vec![
+                sym("if"),
+                vec![sym("=="), vec![sym("tc-load"), sym("sandbox")], 2],
+                vec![sym("tailcall"), "rt_ffi_sb_cap_val"]
+            ],
             vec![
                 sym("let"),
                 vec![vec![sym("wd"), sym("i64"), vec![sym("val->i64"), sym("dstv")]]],
@@ -8473,7 +8554,11 @@ pub fn xa_air_rt_pal_ffi_routines() -> Val {
             sym("->"),
             vec![sym("val")],
             vec![sym("attrs"), sym("noguard")],
-            vec![sym("call-void"), "rt_w1s_chk_cap", 512],
+            vec![
+                sym("if"),
+                vec![sym("=="), vec![sym("tc-load"), sym("sandbox")], 2],
+                vec![sym("tailcall"), "rt_ffi_sb_cap_val"]
+            ],
             vec![
                 sym("let"),
                 vec![vec![sym("wd"), sym("i64"), vec![sym("val->i64"), sym("dstv")]]],
@@ -8598,6 +8683,11 @@ pub fn xa_air_rt_pal_ffi_routines() -> Val {
             vec![sym("val")],
             vec![sym("attrs"), sym("noguard")],
             vec![
+                sym("if"),
+                vec![sym("=="), vec![sym("tc-load"), sym("sandbox")], 2],
+                vec![sym("tailcall"), "rt_ffi_sb_cap_val"]
+            ],
+            vec![
                 sym("let*"),
                 vec![
                     vec![sym("p"), sym("i64"), vec![sym("call"), "rt_ffi_val_to_u64", sym("pv")]],
@@ -8671,6 +8761,11 @@ pub fn xa_air_rt_pal_ffi_routines() -> Val {
             vec![sym("val")],
             vec![sym("attrs"), sym("noguard")],
             vec![
+                sym("if"),
+                vec![sym("=="), vec![sym("tc-load"), sym("sandbox")], 2],
+                vec![sym("tailcall"), "rt_ffi_sb_cap_val"]
+            ],
+            vec![
                 sym("let*"),
                 vec![
                     vec![sym("p"), sym("i64"), vec![sym("call"), "rt_ffi_val_to_u64", sym("pv")]],
@@ -8698,11 +8793,6 @@ pub fn xa_air_rt_pal_ffi_routines() -> Val {
                     sym("if"),
                     vec![sym(">"), sym("n"), 0],
                     vec![sym("call"), "rt_ffi_ptr_add_raw", sym("p"), vec![sym("shl"), sym("n"), 3]]
-                ],
-                vec![
-                    sym("if"),
-                    vec![sym("=="), vec![sym("tc-load"), sym("sandbox")], 2],
-                    vec![sym("call-void"), "rt_w1d_sb_charge", vec![sym("+"), vec![sym("shr"), sym("n"), 6], 1]]
                 ],
                 vec![
                     sym("let*"),
@@ -8734,6 +8824,11 @@ pub fn xa_air_rt_pal_ffi_routines() -> Val {
             sym("->"),
             vec![sym("val")],
             vec![sym("attrs"), sym("noguard")],
+            vec![
+                sym("if"),
+                vec![sym("=="), vec![sym("tc-load"), sym("sandbox")], 2],
+                vec![sym("tailcall"), "rt_ffi_sb_cap_val"]
+            ],
             vec![
                 sym("let*"),
                 vec![
@@ -8808,6 +8903,11 @@ pub fn xa_air_rt_pal_ffi_routines() -> Val {
             vec![sym("val")],
             vec![sym("attrs"), sym("noguard")],
             vec![
+                sym("if"),
+                vec![sym("=="), vec![sym("tc-load"), sym("sandbox")], 2],
+                vec![sym("tailcall"), "rt_ffi_sb_cap_val"]
+            ],
+            vec![
                 sym("let"),
                 vec![vec![sym("n"), sym("i64"), vec![sym("call"), "rt_ffi_val_to_i64", sym("nv")]]],
                 vec![
@@ -8841,6 +8941,11 @@ pub fn xa_air_rt_pal_ffi_routines() -> Val {
             sym("->"),
             vec![sym("val")],
             vec![sym("attrs"), sym("noguard")],
+            vec![
+                sym("if"),
+                vec![sym("=="), vec![sym("tc-load"), sym("sandbox")], 2],
+                vec![sym("tailcall"), "rt_ffi_sb_cap_val"]
+            ],
             vec![
                 sym("let*"),
                 vec![
@@ -8881,7 +8986,11 @@ pub fn xa_air_rt_pal_ffi_routines() -> Val {
             sym("->"),
             vec![sym("val")],
             vec![sym("attrs"), sym("noguard")],
-            vec![sym("call-void"), "rt_w1s_chk_cap", 513],
+            vec![
+                sym("if"),
+                vec![sym("=="), vec![sym("tc-load"), sym("sandbox")], 2],
+                vec![sym("tailcall"), "rt_ffi_sb_cap_val"]
+            ],
             vec![
                 sym("let*"),
                 vec![
@@ -8933,7 +9042,11 @@ pub fn xa_air_rt_pal_ffi_routines() -> Val {
             sym("->"),
             vec![sym("val")],
             vec![sym("attrs"), sym("noguard")],
-            vec![sym("call-void"), "rt_w1s_chk_cap", 513],
+            vec![
+                sym("if"),
+                vec![sym("=="), vec![sym("tc-load"), sym("sandbox")], 2],
+                vec![sym("tailcall"), "rt_ffi_sb_cap_val"]
+            ],
             vec![
                 sym("let*"),
                 vec![
@@ -9013,7 +9126,11 @@ pub fn xa_air_rt_pal_ffi_routines() -> Val {
             sym("->"),
             vec![sym("val")],
             vec![sym("attrs"), sym("noguard")],
-            vec![sym("call-void"), "rt_w1s_chk_cap", 513],
+            vec![
+                sym("if"),
+                vec![sym("=="), vec![sym("tc-load"), sym("sandbox")], 2],
+                vec![sym("tailcall"), "rt_ffi_sb_cap_val"]
+            ],
             vec![
                 sym("let*"),
                 vec![
