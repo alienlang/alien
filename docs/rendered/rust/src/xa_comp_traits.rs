@@ -8397,7 +8397,11 @@ pub fn xa_op_required_cap(hname0: Val) -> Val {
                     (nm == "ffi-read-u8") ||
                     (nm == "ffi-write-u8") ||
                     (nm == "ffi-memcpy") ||
+                    (nm == "ffi-copy-at") ||
                     (nm == "ffi-memset") ||
+                    (nm == "ffi-find-json-special") ||
+                    (nm == "ffi-skip-json-ws") ||
+                    (nm == "ffi-span-eq") ||
                     (nm == "ffi-read-f64-vec") ||
                     (nm == "ffi-read-f64-vec-into!") ||
                     (nm == "ffi-write-f64-vec") ||
@@ -8406,6 +8410,18 @@ pub fn xa_op_required_cap(hname0: Val) -> Val {
                     (nm == "ffi-f64-dot-ptr") ||
                     (nm == "ffi-f64-dot-norm-ptr")) {
                     "ffi"
+                } else if ((nm == "fd-pread") || (nm == "fd-pread-u8") || (nm == "fd-size")) {
+                    "fs-ro"
+                } else if ((nm == "fd-open") ||
+                    (nm == "fd-close") ||
+                    (nm == "fd-pwrite") ||
+                    (nm == "fd-write-append") ||
+                    (nm == "fd-pwrite-u8") ||
+                    (nm == "fd-fdatasync") ||
+                    (nm == "fd-ftruncate") ||
+                    (nm == "fd-fsync-dir") ||
+                    (nm == "fd-flock")) {
+                    "fs-rw"
                 } else {
                     None
                 }

@@ -1333,8 +1333,11 @@
                                        (fx= (xa-air-opt-st-count-op fn-inlc "call") 1)
                                        (fx>= (vec-len (xa-air-fn-blocks fn-inlc)) 5)
                                        (fx= (xa-air-opt-st-count-op fn-inlc "h.fx.add") 1)) "h-inline-leaf-multiblk")
-             (xa-air-opt-st-check (and (not (null fn-inlrj))
-                                       (fx= (xa-air-opt-st-count-op fn-inlrj "call") 2)) "h-inline-reject-loop-mv")
+             (xa-air-opt-st-check (and fn-inlrj
+                                       (fx= (xa-air-opt-st-count-op fn-inlrj "call") 1)
+                                       (equal (xa-air-v-op-arg1 (car (xa-air-inst-args
+                                                (xa-air-opt-st-find-inst fn-inlrj "call")))) "h_inl_loop"))
+               "h-inline-reject-loop-accept-mv")
              (xa-air-opt-st-check (and (not (null fn-fxshr))
                                        (fx= (xa-air-opt-st-count-op fn-fxshr "h.check") 1)) "h-fxshr-add-fix")
              (xa-air-opt-st-check (and (not (null fn-inls))
@@ -1433,6 +1436,123 @@
                                     (and (null (car er)) (fx= (xa-air-opt-rn-count (cdr er)) 0))) "rpo-empty-blocks")
              (xa-air-opt-st-check (xa-air-opt-st-hcase-kept-p) "h-l-hcase-targets-kept"))))
 
+;; Check that known runtime returns lose their guards without misclassifying byte strings or wide integers.
+(def- xa-air-opt-st-ffi-facts-p ()
+  (let* ((p (xa-air-parse-str
+              (cat "(air-module ffi_facts (func f ((p val) (q val) (n val)) -> (val val val val) "
+                   "(attrs (effects read write alloc move hp trap div sync)) (block entry ((p val) (q val) (n val)) "
+                   "(= (a val) (call.rt (sym rt_b_bytes_find_json_special) p q n)) (= (aa val) (h.check (kind fix) a)) "
+                   "(= (b val) (call.rt (sym rt_ffi_read_u8) p q)) (= (bb val) (h.check (kind fix) b)) "
+                   "(= (c val) (call.rt (sym rt_ffi_memcpy) p q n)) (= (cc val) (h.check (kind fix) c)) "
+                   "(= (d val) (call.rt (sym rt_b_bytes_byte) n)) (= (dd val) (h.check (kind string) d)) "
+                   "(ret aa bb cc dd))))")))
+         (r (if (xa-air-err-p p) p (xa-air-opt-h-mod (cdr p))))
+         (fn (if (xa-air-err-p r) nil (xa-air-opt-st-find-fn (cdr r) "f"))))
+    (and fn (fx= (xa-air-opt-st-count-op fn "h.check") 0)
+         (equal (xa-air-opt-h-rt-proven-fact "rt_b_bytes_byte") '("kind" "string"))
+         (null (xa-air-opt-h-rt-proven-fact "rt_ffi_read_i64"))
+         (null (xa-air-opt-h-rt-proven-fact "rt_ffi_ptr_add"))
+         (null (xa-air-opt-h-rt-proven-fact "rt_ffi_read_cstr"))
+         (null (xa-air-opt-h-rt-proven-fact "rt_b_bytes_i64_at"))
+         (null (xa-air-opt-h-rt-proven-fact "rt_b_bytes_u64_at")))))
+
+;; Test tag-mask and comparison elimination through bitwise operations and dynamic left shifts.
+(def- xa-air-opt-st-ffi-tag0-p ()
+  (let* ((p (xa-air-parse-str
+              (cat "(air-module tag0_bits (func f ((x i64) (y i64)) -> (i64) (block entry ((x i64) (y i64)) "
+                   "(= (a i64) (l.shl x (i 3))) (= (b i64) (l.shl y (i 4))) "
+                   "(= (c i64) (l.or a b)) (= (d i64) (l.xor c b)) "
+                   "(= (e i64) (l.and d y)) (= (f0 i64) (l.mul e x)) (= (g i64) (l.shl f0 y)) "
+                   "(= (mask i64) (l.and g (i 7))) (= (ok b1) (l.eq mask (i 0))) "
+                   "(br ok good bad)) (block good () (ret g)) (block bad () (ret y))))")))
+         (r (if (xa-air-err-p p) p (xa-air-opt-l-mod (cdr p))))
+         (fn (if (xa-air-err-p r) nil (xa-air-opt-st-find-fn (cdr r) "f"))))
+    (and fn (fx= (xa-air-opt-st-count-op fn "l.and") 1)
+         (fx= (xa-air-opt-st-count-op fn "l.eq") 0))))
+
+;; Run the same guard diamond with or without an intervening effect on one arm.
+(def- xa-air-opt-st-ffi-sandbox-p (cmp arm loads)
+  (let* ((p (xa-air-parse-str
+              (cat "(air-module sb_guard " (if (string-eq-at arm 0 "(l.tc.store") "(attrs privileged) " "")
+                   "(func f ((x i64) (flag b1) (ptr0 ptr)) -> (i64) "
+                   "(attrs (effects read write alloc move hp trap div sync)) (block entry ((x i64) (flag b1) (ptr0 ptr)) "
+                   "(= (sb i64) (l.tc.load (type i64) (sym sandbox))) (= (s b1) (l.eq sb (i 2))) (br s cold fast)) "
+                   "(block fast () (= (p b1) (" cmp " x (i 0))) (br p split cold)) "
+                   "(block split () (br flag dirty clean)) (block dirty () " arm " (jump join)) "
+                   "(block clean () (jump join)) (block join () "
+                   "(= (p2 b1) (" cmp " x (i 0))) (br p2 check cold)) "
+                   "(block check () (= (sb2 i64) (l.tc.load (type i64) (sym sandbox))) "
+                   "(= (s2 b1) (l.eq sb2 (i 2))) (br s2 cold done)) "
+                   "(block cold () (ret (i 0))) (block done () (ret (i 1)))))")))
+         (r (if (xa-air-err-p p) p (xa-air-opt-l-mod (cdr p))))
+         (fn (if (xa-air-err-p r) nil (xa-air-opt-st-find-fn (cdr r) "f"))))
+    (and fn (fx= (xa-air-opt-st-count-op fn "l.tc.load") loads)
+         (fx= (xa-air-opt-st-count-op fn "l.eq") loads)
+         (or (fx= loads 2) (fx= (xa-air-opt-st-count-op fn cmp) 1))
+         (car (xa-air-verify-mod-opts (cdr r) t)))))
+
+;; A catch handler and a loop header reached after a call both need a fresh sandbox read.
+(def- xa-air-opt-st-ffi-sandbox-abnormal-p ()
+  (let* ((p (xa-air-parse-str
+              (cat "(air-module sb_paths "
+                   "(func catches () -> (i64) (attrs (effects read write alloc move hp trap div sync)) "
+                   "(block entry () (= (s i64) (l.tc.load (type i64) (sym sandbox))) "
+                   "(h.catch.enter (blk handler0)) (call.rt (sym rt_sandbox_tick)) (h.catch.exit) (ret s)) "
+                   "(block handler0 ((err val)) (attrs handler) "
+                   "(= (s2 i64) (l.tc.load (type i64) (sym sandbox))) (ret s2))) "
+                   "(func loops ((again b1)) -> (i64) (attrs (effects read write alloc move hp trap div sync)) "
+                   "(block entry ((again b1)) (= (s i64) (l.tc.load (type i64) (sym sandbox))) "
+                   "(= (c b1) (l.eq s (i 2))) (br c cold loop)) "
+                   "(block loop () (= (s2 i64) (l.tc.load (type i64) (sym sandbox))) "
+                   "(= (d b1) (l.eq s2 (i 2))) (br d cold go)) "
+                   "(block go () (br again back done)) (block back () (call.rt (sym rt_sandbox_tick)) (jump loop)) "
+                   "(block cold () (ret (i 2))) (block done () (ret (i 0)))))")))
+         (r (if (xa-air-err-p p) p (xa-air-opt-l-mod (cdr p))))
+         (h (if (xa-air-err-p r) nil (xa-air-opt-st-find-fn (cdr r) "catches")))
+         (l (if (xa-air-err-p r) nil (xa-air-opt-st-find-fn (cdr r) "loops"))))
+    (and h l (fx= (xa-air-opt-st-count-op h "l.tc.load") 2)
+         (fx= (xa-air-opt-st-count-op l "l.tc.load") 2))))
+
+;; Only the canonical one-slot access can share the sandbox key, never an explicit base or another slot/type.
+(def- xa-air-opt-st-ffi-sandbox-key-p ()
+  (and (xa-air-opt-gvn-sandbox-key '((imm-type "i64") (imm-sym "sandbox")) nil)
+       (null (xa-air-opt-gvn-sandbox-key '((imm-type "i64") (imm-sym "sandbox") (var "p")) nil))
+       (null (xa-air-opt-gvn-sandbox-key '((imm-type "i32") (imm-sym "sandbox")) nil))
+       (null (xa-air-opt-gvn-sandbox-key '((imm-type "i64") (imm-sym "fuel")) nil))))
+
+;; Check full result binding for valid calls and defensive rejection of malformed guard/arity shapes.
+(def- xa-air-opt-st-mv-inline-p (rets dests guard calls)
+  (let* ((p (xa-air-parse-str
+              (cat "(air-module mv_inline (func callee ((c b1) (a val) (b val) (v val)) -> (" rets ") "
+                   "(block entry ((c b1) (a val) (b val) (v val)) (br c lhs rhs)) "
+                   "(block lhs () (ret a b" (if (equal rets "val val") "" " v") ")) "
+                   "(block rhs () (ret b a" (if (equal rets "val val") "" " a") "))) "
+                   "(func caller ((c b1) (a val) (b val) (v val)) -> (val val) "
+                   "(attrs (effects read write alloc move hp trap div sync)) (block entry ((c b1) (a val) (b val) (v val)) "
+                   "(= (" dests ") (call (sym callee) c a b v) " guard ") (ret r s))))")))
+         (r (if (xa-air-err-p p) p (xa-air-opt-h-mod (cdr p))))
+         (fn (if (xa-air-err-p r) nil (xa-air-opt-st-find-fn (cdr r) "caller"))))
+    (and fn (fx= (xa-air-opt-st-count-op fn "call") calls)
+         (or (fx= calls 1) (car (xa-air-verify-mod (cdr r)))))))
+
+;; Collect optimizer regressions for correctly classified runtime returns, FFI guards, and multi-value calls.
+(def- xa-air-opt-st-ffi-mv-checks ()
+  (list (xa-air-opt-st-check (xa-air-opt-st-ffi-facts-p) "ffi-rt-facts")
+        (xa-air-opt-st-check (xa-air-opt-st-ffi-tag0-p) "ffi-bitwise-tag0")
+        (xa-air-opt-st-check (xa-air-opt-st-ffi-sandbox-p "l.gt" "" 1) "ffi-guards-clean-diamond")
+        (xa-air-opt-st-check (xa-air-opt-st-ffi-sandbox-p "l.ge" "" 1) "ffi-guards-nonnegative")
+        (xa-air-opt-st-check (xa-air-opt-st-ffi-sandbox-p "l.gt" "(call.rt (sym rt_sandbox_tick))" 2) "ffi-guard-call-diamond")
+        (xa-air-opt-st-check (xa-air-opt-st-ffi-sandbox-p "l.gt" "(l.store (type i64) ptr0 (i 0) x)" 2) "ffi-guard-store-diamond")
+        (xa-air-opt-st-check (xa-air-opt-st-ffi-sandbox-p "l.gt" "(l.tc.store (type i64) (sym sandbox) x)" 2)
+          "ffi-guard-tc-store-diamond")
+        (xa-air-opt-st-check (xa-air-opt-st-ffi-sandbox-abnormal-p) "ffi-guard-handler-loop")
+        (xa-air-opt-st-check (xa-air-opt-st-ffi-sandbox-key-p) "ffi-guard-canonical-key")
+        (xa-air-opt-st-check (xa-air-opt-st-mv-inline-p "val val" "(r val) (s val)" "" 0) "inline-two-results")
+        (xa-air-opt-st-check (xa-air-opt-st-mv-inline-p "val val val" "(r val) (s val) (t0 val)" "" 0) "inline-three-results")
+        (xa-air-opt-st-check (xa-air-opt-st-mv-inline-p "val val" "(r val) (s val)" "(attr ret-guard fix)" 1)
+          "inline-ret-guard-kept")
+        (xa-air-opt-st-check (xa-air-opt-st-mv-inline-p "val val val" "(r val) (s val)" "" 1) "inline-arity-mismatch")))
+
 ;; Run the AIR-H, AIR-L, and H-to-L optimizer regressions and report the count or failed labels.
 (def xa-air-opt-selftest ()
   (let* ((h-src (xa-air-opt-st-h-src))
@@ -1527,7 +1647,7 @@
          (cfg-checks (xa-air-opt-st-cfg-checks fn-zb fn-invp fn-mch fn-mcs lenof-ld))
          (e2e-checks (xa-air-opt-st-e2e-checks e2e-hv e2e-lv eff-results))
          (checks (append h-checks (append l-checks (append inline-checks (append numeric-checks
-                   (append edge-checks (append cfg-checks e2e-checks)))))))
+                   (append edge-checks (append cfg-checks (append e2e-checks (xa-air-opt-st-ffi-mv-checks)))))))))
          (fails (xa-air-opt-st-collect-fails checks nil)))
     (if (null fails)
       (list t "xa-air-opt-selftest" (xa-list-len checks))

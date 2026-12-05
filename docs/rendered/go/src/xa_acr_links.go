@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 3 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 12 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -16,9 +16,9 @@ func xaAcrLinksDataForms() any {
 	}
 }
 
-// Return Alien-S v2 runtime routines implementing actor links, trap-exit, exit signals,
-// and reap-time link propagation.
-func xaAcrLinksRoutines() any {
+// Collect the locked link-list operations that manage peer pins and in-flight nodes.
+// local
+func xaAcrLinksLinkNodes() any {
 	return []any{
 		[]any{
 			alSym("routine"),
@@ -292,6 +292,13 @@ func xaAcrLinksRoutines() any {
 				[]any{alSym("ret"), 0},
 			},
 		},
+	}
+}
+
+// Collect helpers to force a local exit or deliver a detached exit message.
+// local
+func xaAcrLinksExitDelivery() any {
+	return []any{
 		[]any{
 			alSym("routine"),
 			"rt_acr_otp_force_exit",
@@ -577,6 +584,13 @@ func xaAcrLinksRoutines() any {
 				},
 			},
 		},
+	}
+}
+
+// Collect local link, unlink, liveness and trap-exit entry points.
+// local
+func xaAcrLinksLinkApi() any {
+	return []any{
 		[]any{
 			alSym("routine"),
 			"rt_acr_link",
@@ -1132,6 +1146,13 @@ func xaAcrLinksRoutines() any {
 				},
 			},
 		},
+	}
+}
+
+// Collect the explicit exit-signal entry point and the reaper propagation hook.
+// local
+func xaAcrLinksExitPropagation() any {
+	return []any{
 		[]any{
 			alSym("routine"),
 			"rt_acr_exit_signal",
@@ -1591,6 +1612,13 @@ func xaAcrLinksRoutines() any {
 				},
 			},
 		},
+	}
+}
+
+// Collect connection lifecycle and outgoing remote-monitor bookkeeping routines.
+// local
+func xaAcrLinksRemoteMonitorNodes() any {
+	return []any{
 		[]any{
 			alSym("routine"),
 			"rt_acr_conn_alloc",
@@ -1923,6 +1951,13 @@ func xaAcrLinksRoutines() any {
 				[]any{alSym("ret"), alSym("node")},
 			},
 		},
+	}
+}
+
+// Collect the encoding and authenticated delivery routines for remote DOWN messages.
+// local
+func xaAcrLinksRemoteMonitorDelivery() any {
+	return []any{
 		[]any{
 			alSym("routine"),
 			"rt_acr_deliver_rmon_down",
@@ -2153,6 +2188,13 @@ func xaAcrLinksRoutines() any {
 				},
 			},
 		},
+	}
+}
+
+// Collect generation-scoped remote-monitor cleanup and incoming watcher allocation.
+// local
+func xaAcrLinksRemoteMonitorCleanup() any {
+	return []any{
 		[]any{
 			alSym("routine"),
 			"rt_acr_rmon_flush_node_gen",
@@ -2468,6 +2510,13 @@ func xaAcrLinksRoutines() any {
 				[]any{alSym("call-void"), "rt_spin_unlock", alSym("lk")},
 			},
 		},
+	}
+}
+
+// Collect the operations that attach, remove and purge incoming watchers.
+// local
+func xaAcrLinksRemoteWatcherRegistry() any {
+	return []any{
 		[]any{
 			alSym("routine"),
 			"rt_acr_rwatch_attach",
@@ -2922,6 +2971,13 @@ func xaAcrLinksRoutines() any {
 				},
 			},
 		},
+	}
+}
+
+// Collect the reaper notification and outgoing demonitor routines.
+// local
+func xaAcrLinksRemoteWatchExit() any {
+	return []any{
 		[]any{
 			alSym("routine"),
 			"rt_acr_rwatch_on_exit",
@@ -3157,6 +3213,32 @@ func xaAcrLinksRoutines() any {
 			},
 		},
 	}
+}
+
+// Return the ACR supervision and remote-monitor runtime routines in manifest order.
+func xaAcrLinksRoutines() any {
+	return xaAppendFast(
+		xaAcrLinksLinkNodes(),
+		xaAppendFast(
+			xaAcrLinksExitDelivery(),
+			xaAppendFast(
+				xaAcrLinksLinkApi(),
+				xaAppendFast(
+					xaAcrLinksExitPropagation(),
+					xaAppendFast(
+						xaAcrLinksRemoteMonitorNodes(),
+						xaAppendFast(
+							xaAcrLinksRemoteMonitorDelivery(),
+							xaAppendFast(
+								xaAcrLinksRemoteMonitorCleanup(),
+								xaAppendFast(xaAcrLinksRemoteWatcherRegistry(), xaAcrLinksRemoteWatchExit()),
+							),
+						),
+					),
+				),
+			),
+		),
+	)
 }
 
 // Return the exact signature allowlist matching every (routine ...) in xa-acr-links-routines.

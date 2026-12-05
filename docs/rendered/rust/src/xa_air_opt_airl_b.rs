@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 185 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 186 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -277,7 +277,7 @@ pub fn xa_air_opt_gvn_op_p(op: Val, hi: Val) -> Val {
             }
         } else {
             if (c0 == 108) {
-                (if (c2 == 97) { (op == "l.and") } else { (if (c2 == 101) { (op == "l.eq") } else { (if (c2 == 102) { (op == "l.fix.word") } else { (if (c2 == 108) { ((op == "l.load.imm") || (op == "l.load")) } else { (if (c2 == 110) { (op == "l.ne") } else { (if (c2 == 117) { (op == "l.ult") } else { (if (c2 == 118) { (op == "l.val.bits") } else { None }) }) }) }) }) }) })
+                (if (c2 == 97) { (op == "l.and") } else { (if (c2 == 101) { (op == "l.eq") } else { (if (c2 == 102) { (op == "l.fix.word") } else { (if (c2 == 103) { ((op == "l.gt") || (op == "l.ge")) } else { (if (c2 == 108) { ((op == "l.load.imm") || (op == "l.load")) } else { (if (c2 == 110) { (op == "l.ne") } else { (if (c2 == 117) { (op == "l.ult") } else { (if (c2 == 118) { (op == "l.val.bits") } else { None }) }) }) }) }) }) }) })
             } else {
                 None
             }
@@ -355,6 +355,12 @@ pub fn xa_air_opt_gvn_key(op: Val, args: Val, attrs: Val, hi: Val, valtbl: Val) 
         }
     } else if ((!al_truthy(&(hi))) && ((op == "l.eq") || (op == "l.ne") || (op == "l.ult"))) {
         xa_air_opt_gvn_test_key(op, a, b)
+    } else if ((!al_truthy(&(hi))) &&
+        ((op == "l.gt") || (op == "l.ge")) &&
+        al_eq(atag, sym("var")) &&
+        al_eq(btag, sym("imm-i")) &&
+        (xa_air_v_op_arg1(b) == 0)) {
+        concat(op, ":i0:", xa_air_v_op_arg1(a))
     } else if ((!al_truthy(&(hi))) &&
         ((op == "l.load.imm") || (op == "l.load")) &&
         al_eq(atag, sym("imm-type")) &&
@@ -491,6 +497,23 @@ pub fn xa_air_opt_gvn_prefix(insts: Val, i: Val, end: Val, acc: Val) -> Val {
     }
 }
 
+/// Give only the unindexed, plain i64 sandbox load a canonical key. Ordinary GVN barriers
+/// invalidate it (including raw stores that may alias TC), and joins require a common definition.
+pub fn xa_air_opt_gvn_sandbox_key(args: Val, attrs: Val) -> Val {
+    let a = head(args);
+    let b = head(tail(args));
+    if (attrs.is_none() &&
+        tail(tail(args)).is_none() &&
+        al_eq(xa_air_v_op_tag(a), sym("imm-type")) &&
+        (xa_air_v_op_arg1(a) == "i64") &&
+        al_eq(xa_air_v_op_tag(b), sym("imm-sym")) &&
+        (xa_air_v_op_arg1(b) == "sandbox")) {
+        "l.tc.load:sandbox"
+    } else {
+        None
+    }
+}
+
 /// Reuses an available definition or materializes a predicate whose outcome is known on this path.
 // local
 fn xa_air_opt_gvn_insts(insts: Vec<Val>, i: i64, n: i64, av: Val, subst: Val, tests: Val, acc: Val, chg: Val, hi: Val, valtbl: Val) -> Val {
@@ -514,7 +537,8 @@ fn xa_air_opt_gvn_insts(insts: Vec<Val>, i: i64, n: i64, av: Val, subst: Val, te
         let id = (if pairp(ic) { tail(ic) } else { None });
         let ie = (if pairp(id) { tail(id) } else { None });
         let op = (if stringp(op0) { op0 } else { op0.to_string() });
-        let eligible = xa_air_opt_gvn_op_p(op, hi);
+        let sb_load = ((!al_truthy(&(hi))) && (op == "l.tc.load"));
+        let eligible = (if al_truthy(&(sb_load)) { sb_load } else { xa_air_opt_gvn_op_p(op, hi) });
         let dsts = (if al_truthy(&(eligible)) { dsts0 } else { None });
         let one = (pairp(dsts) && tail(dsts).is_none());
         let facts = (if (al_truthy(&(one)) && pairp(id)) { head(id) } else { None });
@@ -537,7 +561,11 @@ fn xa_air_opt_gvn_insts(insts: Vec<Val>, i: i64, n: i64, av: Val, subst: Val, te
                     (!(al_truthy(&(xa_air_opt_tags_has_p(facts, "unique"))) ||
                         al_truthy(&(xa_air_opt_tags_has_p(facts, "young")))))) &&
                 (!al_truthy(&(xa_air_opt_gvn_special_attrs_p(attrs))))) {
-            xa_air_opt_gvn_key(op, iargs, attrs, hi, valtbl)
+            if al_truthy(&(sb_load)) {
+                xa_air_opt_gvn_sandbox_key(iargs, attrs)
+            } else {
+                xa_air_opt_gvn_key(op, iargs, attrs, hi, valtbl)
+            }
         } else {
             None
         };
@@ -561,7 +589,7 @@ fn xa_air_opt_gvn_insts(insts: Vec<Val>, i: i64, n: i64, av: Val, subst: Val, te
                     (if (op == "h.null?") { true } else { xa_air_opt_h_fix2_cmp_p(op) })
                 }
             } else {
-                ((op == "l.eq") || ((op == "l.ne") || (op == "l.ult")))
+                ((op == "l.eq") || ((op == "l.ne") || ((op == "l.ult") || ((op == "l.gt") || (op == "l.ge")))))
             };
             let known = if (al_truthy(&(pred)) && al_truthy(&(av_nonempty))) {
                 nth(3, av_m.get(concat("?", key)))
