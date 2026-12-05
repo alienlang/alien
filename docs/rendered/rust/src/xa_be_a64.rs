@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 1186 fns, 0 structs | 6 effectful]
+// [Alien pure view (rust) | 1187 fns, 0 structs | 6 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -13649,8 +13649,8 @@ pub fn xa_be_a64_load_const_reg(op: Val, reg: Val, box_int_p: Val, data_map: Val
                 let __th_2 = vec![nth(0, st1), nth(1, st1), __th_1];
                 xa_be_a64_emit(vec![sym("adr-lbl-add"), reg, lbl, 5], __th_2)
             } else if ((kind == "pair") || (kind == "vec") || (kind == "map")) {
-                let qv = xa_be_a64_norm_qval(payload);
-                let pair = xa_cmod_add_quote(qv, nth(2, st));
+                let cm = nth(2, st);
+                let pair = xa_be_a64_data_quote(kind, a1, payload, cm);
                 let lbl = xa_obj_sym("xq_", head(pair), tail(pair));
                 let st1 = vec![nth(0, st), nth(1, st), tail(pair)];
                 xa_be_a64_emit(vec![sym("adr-ldr-x"), reg, lbl], st1)
@@ -29847,9 +29847,10 @@ pub fn xa_be_a64_par_merge_res(res_vec: Val, idx: Val, nchunks: Val, cmod: Val, 
     }
 }
 
-/// Compile an AIR-L function list using 8 parallel `pmap-vec` workers when `nfuncs >= 32`, else sequentially.
-pub fn xa_be_a64_compile_mod_par(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, fast_ra_p: Val, check_p: Val) -> Val {
+/// Compile AIR-L functions on 8 `pmap-vec` workers when `nfuncs >= 32` (quote labels pre-registered), else sequentially.
+pub fn xa_be_a64_compile_mod_par(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod0: Val, fast_ra_p: Val, check_p: Val) -> Val {
     let nfuncs = xa_list_len(funcs);
+    let cmod = (if (nfuncs < 32) { cmod0 } else { xa_cmod_prereg_quote_dm(data_map, cmod0) });
     if (nfuncs < 32) {
         xa_be_a64_compile_mod_loop_opts(funcs, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, None)
     } else {
@@ -34696,6 +34697,21 @@ pub fn xa_be_a64_emit_jit(code_forms: Val, data_forms: Val, ext_tbl: Val, jitvba
     let chunks = reverse(r3);
     let totbytes = (dataoff + datasz);
     vec![totbytes, dataoff, initaddr, expaddr, gsaddr, geaddr, chunks]
+}
+
+/// `(qid . cm)` for the quote of data label `lbl`: one shared quote per `vec` label, normalized and registered on its first
+/// reference so the out-of-line and every inlined `h.const` load the same object; `pair`/`map` data get one per reference.
+pub fn xa_be_a64_data_quote(kind: Val, lbl: Val, payload: Val, cm: Val) -> Val {
+    if (kind == "vec") {
+        let hit = xa_cmod_quote_lbl_get(lbl, payload, cm);
+        if hit.is_none() {
+            xa_cmod_add_quote_lbl(lbl, payload, xa_be_a64_norm_qval(payload), cm)
+        } else {
+            cons(hit, cm)
+        }
+    } else {
+        xa_cmod_add_quote(xa_be_a64_norm_qval(payload), cm)
+    }
 }
 
 /// Lower a prepared `cmod` through AIR to AArch64 IR and emit a relocated in-process W^X JIT image.

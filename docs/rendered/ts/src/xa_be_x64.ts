@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 989 fns, 0 structs | 4 effectful]
+// [Alien pure view (ts) | 990 fns, 0 structs | 4 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3283,8 +3283,8 @@ export function xaBeX64LoadConstReg(op: unknown, reg: unknown, boxIntP: unknown,
         const __th_3 = xaBeX64Emit([15n, reg, lbl], __th_2);
         return xaBeX64Emit([11n, reg, 5n], __th_3);
       } else if ((al_equal(kind, "pair") || al_equal(kind, "vec") || al_equal(kind, "map"))) {
-        const qv = xaBeX64NormQval(payload);
-        const pair = xaCmodAddQuote(qv, nth(2n, st));
+        const cm = nth(2n, st);
+        const pair = xaBeX64DataQuote(kind, a1, payload, cm);
         const lbl = xaObjSym("xq_", head(pair), tail(pair));
         const st1 = [nth(0n, st), nth(1n, st), tail(pair)];
         return xaBeX64Emit([16n, reg, lbl], st1);
@@ -27915,6 +27915,23 @@ export function xaBeX64BuildDataMapLoop(entries: unknown, dm: unknown): unknown 
   }
 }
 
+/**
+ * `(qid . cm)` for the quote of data label `lbl`: one shared quote per `vec` label, normalized and registered on its first
+ * reference so the out-of-line and every inlined `h.const` load the same object; `pair`/`map` data get one per reference.
+ */
+export function xaBeX64DataQuote(kind: unknown, lbl: unknown, payload: unknown, cm: unknown): unknown {
+  if (al_equal(kind, "vec")) {
+    const hit = xaCmodQuoteLblGet(lbl, payload, cm);
+    if ((hit === null)) {
+      return xaCmodAddQuoteLbl(lbl, payload, xaBeX64NormQval(payload), cm);
+    } else {
+      return cons(hit, cm);
+    }
+  } else {
+    return xaCmodAddQuote(xaBeX64NormQval(payload), cm);
+  }
+}
+
 /** Compile every function in an AIR-L module sequentially using a hoisted target descriptor and optional `sv-m`. */
 export function xaBeX64CompileModLoopTgtSv(funcs: unknown, fnLblMap: unknown, dataMap: unknown, cmod: unknown, fastRaP: unknown, checkP: unknown, target: unknown, svM: unknown, acc: unknown): unknown {
   if ((funcs === null)) {
@@ -28651,9 +28668,11 @@ export function xaBeX64JitParMerge(resVec: unknown, idx: unknown, mod: unknown, 
 /**
  * Compile `n` (>= the parallel threshold) non-sandbox functions as up to `k` weight-balanced contiguous chunks over
  * `pmap-vec` (the pool claims chunks dynamically; the runtime runs them inline inside an `xa-jit-call`, a sandbox or a
- * non-main thread), then merge them deterministically.
+ * non-main thread), then merge them deterministically. Quoted data labels are registered on the parent module first,
+ * so chunks never build a second quote object for a label another chunk also references.
  */
-export function xaBeX64JitParCompileIrs(funcs: unknown, n: unknown, fnLblMap: unknown, dataMap: unknown, cmod: unknown, fastRaP: unknown, checkP: unknown, o2PeepP: unknown): unknown {
+export function xaBeX64JitParCompileIrs(funcs: unknown, n: unknown, fnLblMap: unknown, dataMap: unknown, cmod0: unknown, fastRaP: unknown, checkP: unknown, o2PeepP: unknown): unknown {
+  const cmod = xaCmodPreregQuoteDm(dataMap, cmod0);
   const ws = xaBeX64JitFnWeights(funcs, null);
   const k = xaBeX64JitParNchunks(n);
   const chunks = xaBeX64JitParSplit(funcs, ws, k, xaBeX64JitSum(ws, 0n), 0n, 1n, null, null);
@@ -31111,7 +31130,8 @@ export function xaBeX64Selftest(): unknown {
     xaCmodXcmprof(cmod0),
     "_p2_",
     xaCmodXcmpure(cmod0),
-    xaCmodXcmo2(cmod0)
+    xaCmodXcmo2(cmod0),
+    xaCmodXcmqlbls(cmod0)
   );
   const parLblOk = al_equal(head(xaBeX64NewDataLbl("xjtbl_", [null, null, parCmod])), "_p2_xjtbl_1");
   const negChk = xaBeX64CheckIr([[0n, "xfn_bad"], [21n]], true, 2n);

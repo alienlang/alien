@@ -6061,14 +6061,14 @@
                 (tailcall "rt_str_append2" acc (data "rt_d_rparen"))))))
         (ret (data "rt_d_obj_str"))))
 
-    ;; Shared body of print (fd 1) and print-err (fd 2). Tier-1 gate first, as write-stdout's rt_w1s_chk_cap 1: a host
-    ;; closure or the first-class builtin run inside a sandbox that was not granted `io` is a capability violation.
+    ;; Shared body of print (fd 1) and print-err (fd 2): a host closure or first-class builtin run in a sandbox without `io`
+    ;; fails the Tier-1 gate before any output; argv is taken as an i64 first, so no raw ptr is live across that call (P1).
     (routine "rt_print_fd" ((fd i64) (argc i64) (argv ptr)) -> (val)
-      (if (and (== (tc-load sandbox) 2) (== (and (tc-load caps-mask) 1) 0))
-        (call-void "rt_sb_cap_err"))
       (let ((av i64 (ptr->i64 argv))
             (last val (nil))
             (i i64 0))
+        (if (and (== (tc-load sandbox) 2) (== (and (tc-load caps-mask) 1) 0))
+          (call-void "rt_sb_cap_err"))
         (while (< i argc)
           (if (> i 0) (call-void "rt_write_cstr" fd (data "rt_d_sp")))
           (let ((arg val (loadx val (i64->ptr av) i 8 0)))

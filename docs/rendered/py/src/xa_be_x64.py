@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 989 fns, 0 structs | 4 effectful]
+# [Alien pure view (python) | 990 fns, 0 structs | 4 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2722,8 +2722,8 @@ def xa_be_x64_load_const_reg(op, reg, box_int_p, data_map, st):
                 __th_3 = xa_be_x64_emit([15, reg, lbl], __th_2)
                 return xa_be_x64_emit([11, reg, 5], __th_3)
             elif (al_equal(kind, "pair") or al_equal(kind, "vec") or al_equal(kind, "map")):
-                qv = xa_be_x64_norm_qval(payload)
-                pair = xa_cmod_add_quote(qv, nth(2, st))
+                cm = nth(2, st)
+                pair = xa_be_x64_data_quote(kind, a1, payload, cm)
                 lbl = xa_obj_sym("xq_", head(pair), tail(pair))
                 st1 = [nth(0, st), nth(1, st), tail(pair)]
                 return xa_be_x64_emit([16, reg, lbl], st1)
@@ -23972,6 +23972,18 @@ def xa_be_x64_build_data_map_loop(entries, dm):
         d = head(entries)
         return xa_be_x64_build_data_map_loop(tail(entries), map_put(dm, str(nth(0, d)), [str(nth(1, d)), nth(2, d)]))
 
+# `(qid . cm)` for the quote of data label `lbl`: one shared quote per `vec` label, normalized and registered on its first
+# reference so the out-of-line and every inlined `h.const` load the same object; `pair`/`map` data get one per reference.
+def xa_be_x64_data_quote(kind, lbl, payload, cm):
+    if al_equal(kind, "vec"):
+        hit = xa_cmod_quote_lbl_get(lbl, payload, cm)
+        if (hit is None):
+            return xa_cmod_add_quote_lbl(lbl, payload, xa_be_x64_norm_qval(payload), cm)
+        else:
+            return cons(hit, cm)
+    else:
+        return xa_cmod_add_quote(xa_be_x64_norm_qval(payload), cm)
+
 # Compile every function in an AIR-L module sequentially using a hoisted target descriptor and optional `sv-m`.
 def xa_be_x64_compile_mod_loop_tgt_sv(funcs, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, sv_m, acc):
     if (funcs is None):
@@ -24544,8 +24556,10 @@ def xa_be_x64_jit_par_merge(res_vec, idx, mod, syms, symord, strs, strord, bigs,
 
 # Compile `n` (>= the parallel threshold) non-sandbox functions as up to `k` weight-balanced contiguous chunks over
 # `pmap-vec` (the pool claims chunks dynamically; the runtime runs them inline inside an `xa-jit-call`, a sandbox or a
-# non-main thread), then merge them deterministically.
-def xa_be_x64_jit_par_compile_irs(funcs, n, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, o2_peep_p):
+# non-main thread), then merge them deterministically. Quoted data labels are registered on the parent module first,
+# so chunks never build a second quote object for a label another chunk also references.
+def xa_be_x64_jit_par_compile_irs(funcs, n, fn_lbl_map, data_map, cmod0, fast_ra_p, check_p, o2_peep_p):
+    cmod = xa_cmod_prereg_quote_dm(data_map, cmod0)
     ws = xa_be_x64_jit_fn_weights(funcs, None)
     k = xa_be_x64_jit_par_nchunks(n)
     chunks = xa_be_x64_jit_par_split(funcs, ws, k, xa_be_x64_jit_sum(ws, 0), 0, 1, None, None)
@@ -26950,7 +26964,8 @@ def xa_be_x64_selftest():
         xa_cmod_xcmprof(cmod0),
         "_p2_",
         xa_cmod_xcmpure(cmod0),
-        xa_cmod_xcmo2(cmod0)
+        xa_cmod_xcmo2(cmod0),
+        xa_cmod_xcmqlbls(cmod0)
     )
     par_lbl_ok = al_equal(head(xa_be_x64_new_data_lbl("xjtbl_", [None, None, par_cmod])), "_p2_xjtbl_1")
     neg_chk = xa_be_x64_check_ir([[0, "xfn_bad"], [21]], True, 2)

@@ -1448,8 +1448,7 @@ pub fn xa_be_wasm_data_const(lbl: Val, boxed: Val, fx: Val, mc: Val, acc: Val) -
         } else if ((kind == "u8-vec") || (kind == "i32-vec") || (kind == "i64-vec")) {
             xa_be_wasm_tvec_const(kind, payload, mc, acc)
         } else if ((kind == "pair") || (kind == "vec") || (kind == "map")) {
-            let qv = xa_be_a64_norm_qval(payload);
-            let pr = xa_cmod_add_quote(qv, mc.get("cmod"));
+            let pr = xa_be_a64_data_quote(kind, lbl, payload, mc.get("cmod"));
             let cm = tail(pr);
             cons(xa_be_wasm_load_cell(xa_obj_sym("xq_", head(pr), cm), acc), map_put(mc, "cmod", cm))
         } else {

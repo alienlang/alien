@@ -3130,9 +3130,15 @@
 
     ;; Single-pass AVX2+FMA3 (x86-64) / NEON (AArch64) fused dot(a,b) and norm2(b) kernel (m >= 4).
     ;; Loads b[i] once into vector registers and drives 4 independent FMA chains for dot and 4 for norm2.
+    ;; Win64 allocates only xmm0..xmm5, too few for those eight live 256-bit accumulators, so it runs the 4-chain
+    ;; rt_pal_f64_dot_avx twice (dot(a,b), then dot(b,b)): same lane split and summation order, bit-identical results.
     (routine "rt_pal_f64_dot_norm_avx" ((pa ptr) (pb ptr) (m i64)) -> (f64 f64)
       (attrs noguard)
       (impl
+        (x86-64-pc-windows-msvc
+          (let ((dres f64 (call "rt_pal_f64_dot_avx" pa pb m))
+                (nres f64 (call "rt_pal_f64_dot_avx" pb pb m)))
+            (ret dres nres)))
         (x86-64
           (let ((d0 (vec f64 4) (vzero (vec f64 4)))
                 (d1 (vec f64 4) (vzero (vec f64 4)))

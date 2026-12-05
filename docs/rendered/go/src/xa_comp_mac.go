@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 866 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 874 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -144,8 +144,8 @@ type XaCompAnaStrPair = struct{ Head string; Tail string }
 // Generic list of `(a . b)` pairs for compiler-analysis association tables.
 type XaCompAnaPairList[A any, B any] = []struct{ Head A; Tail B }
 
-// Constructs the 25-field compiler module state (hot/cold code streams, label counter, and 22-slot metadata vector).
-func makeXaCmod(xcmcode any, xcmcold any, xcmid any, xcmfuns any, xcmfunord any, xcmglobs any, xcmglobord any, xcmtops any, xcmlams any, xcmsyms any, xcmsymord any, xcmstrs any, xcmstrord any, xcmbigs any, xcmbigord any, xcmquos any, xcmdata any, xcminline any, xcmlocals any, xcmexports any, xcmfixparams any, xcmprof any, xcmobjpfx any, xcmpure any, xcmo2 any) any {
+// Constructs the 26-field compiler module state (hot/cold code streams, label counter, and 23-slot metadata vector).
+func makeXaCmod(xcmcode any, xcmcold any, xcmid any, xcmfuns any, xcmfunord any, xcmglobs any, xcmglobord any, xcmtops any, xcmlams any, xcmsyms any, xcmsymord any, xcmstrs any, xcmstrord any, xcmbigs any, xcmbigord any, xcmquos any, xcmdata any, xcminline any, xcmlocals any, xcmexports any, xcmfixparams any, xcmprof any, xcmobjpfx any, xcmpure any, xcmo2 any, xcmqlbls any) any {
 	return alCons(xcmcode, alCons(xcmcold, alCons(xcmid, []any{
 		xcmfuns,
 		xcmfunord,
@@ -169,10 +169,11 @@ func makeXaCmod(xcmcode any, xcmcold any, xcmid any, xcmfuns any, xcmfunord any,
 		xcmobjpfx,
 		xcmpure,
 		xcmo2,
+		xcmqlbls,
 	})))
 }
 
-// Functionally replaces the 22-slot metadata vector of an xa-cmod while keeping its hot/cold code lists and id counter.
+// Functionally replaces the 23-slot metadata vector of an xa-cmod while keeping its hot/cold code lists and id counter.
 func xaCmodWithV(mod any, nv any) any {
 	r1 := alTail(mod)
 	r2 := alTail(r1)
@@ -701,7 +702,7 @@ func xaUpdBuildArgs(fields any, mvar any, kvmap any, acc any) any {
 	}
 }
 
-// Canonical ordered keyword-to-accessor table for all 25 `xa-cmod` fields, driving `xa-cmod-upd`.
+// Canonical ordered keyword-to-accessor table for all 26 `xa-cmod` fields, driving `xa-cmod-upd`.
 func xaCmodFieldsAlist() any {
 	return []any{
 		alCons(":code", alSym("xa-cmod-xcmcode")),
@@ -729,6 +730,7 @@ func xaCmodFieldsAlist() any {
 		alCons(":objpfx", alSym("xa-cmod-xcmobjpfx")),
 		alCons(":pure", alSym("xa-cmod-xcmpure")),
 		alCons(":o2", alSym("xa-cmod-xcmo2")),
+		alCons(":qlbls", alSym("xa-cmod-xcmqlbls")),
 	}
 }
 
@@ -893,10 +895,11 @@ func xaCmodNew() any {
 		"",
 		true,
 		nil,
+		nil,
 	)
 }
 
-// Allocates the next monotonic integer id from `xa-cmod` in O(1) without copying the 22-slot metadata vector.
+// Allocates the next monotonic integer id from `xa-cmod` in O(1) without copying the 23-slot metadata vector.
 func xaCmodNextId(mod any) any {
 	r1 := alTail(mod)
 	r2 := alTail(r1)
@@ -19786,5 +19789,91 @@ func xaExpandMacrosLim(forms any, nodelim any) any {
 // Unbounded macro-expansion entry point used by whole-program AOT and JIT compilation.
 func xaExpandMacros(forms any) any {
 	return xaExpandMacrosLim(forms, 0)
+}
+
+// Returns the module's AIR quote-label table (metadata slot 22): `vec` data label -> list of `(payload . quote-id)`.
+func xaCmodXcmqlbls(item any) any {
+	return alAt(alTail(alTail(alTail(item))), 22)
+}
+
+// Finds the quote id recorded for the data entry whose payload object is `payload` (identity, not contents).
+func xaCmodQlblFind(ents any, payload any) any {
+	if (ents == nil) {
+		return nil
+	} else if alEq(alHead(alHead(ents)), payload) {
+		return alTail(alHead(ents))
+	} else {
+		return xaCmodQlblFind(alTail(ents), payload)
+	}
+}
+
+// Quote id already registered for `vec` data label `lbl` with this payload, or nil; matching the payload object too
+// keeps two data namespaces that reuse one label name inside a module apart.
+func xaCmodQuoteLblGet(lbl any, payload any, mod any) any {
+	tbl := xaCmodXcmqlbls(mod)
+	if (tbl == nil) {
+		return nil
+	} else {
+		return xaCmodQlblFind(xaSbGetVal(alStr(lbl), tbl), payload)
+	}
+}
+
+// Registers normalized datum `qval` of `vec` data label `lbl` once per module, returning `(quote-id . mod)`: inlined
+// copies, the out-of-line copy and other functions' references to the label share one `xq_` object, so `eq` holds.
+func xaCmodAddQuoteLbl(lbl any, payload any, qval any, mod any) any {
+	hit := xaCmodQuoteLblGet(lbl, payload, mod)
+	if (!(hit == nil)) {
+		return alCons(hit, mod)
+	} else {
+		key := alStr(lbl)
+		pr := xaCmodAddQuote(qval, mod)
+		mod2 := alTail(pr)
+		v := alTail(alTail(alTail(mod2)))
+		tbl := alAt(v, 22)
+		return alCons(alHead(pr), xaCmodWithV(
+			mod2,
+			alPut(v, 22, xaSbPut(key, alCons(alCons(payload, alHead(pr)), xaSbGetVal(key, tbl)), tbl)),
+		))
+	}
+}
+
+// Pre-registers the quote of one `vec` data entry (both backends normalize data identically); other kinds and labels
+// already registered leave `mod` unchanged.
+func xaCmodPreregQuote(lbl any, kind any, payload any, mod any) any {
+	if (alEqual(kind, "vec") && (xaCmodQuoteLblGet(lbl, payload, mod) == nil)) {
+		return alTail(xaCmodAddQuoteLbl(lbl, payload, xaBeX64NormQval(payload), mod))
+	} else {
+		return mod
+	}
+}
+
+// `xa-cmod-prereg-quote` for one AIR module data item `(label kind payload)`, run on the parent module before
+// parallel codegen workers fork so every worker resolves the label to the parent's single quote.
+func xaCmodPreregQuoteItem(it any, mod any) any {
+	return xaCmodPreregQuote(nth(0, it), alStr(nth(1, it)), nth(2, it), mod)
+}
+
+// Pre-registers the `vec` entries among labels `ks` of `data-map` (label -> `(kind payload)`) in list order.
+func xaCmodPreregQuoteKeys(ks any, dataMap any, mod any) any {
+	if (ks == nil) {
+		return mod
+	} else {
+		e := alGet(dataMap, alHead(ks))
+		return xaCmodPreregQuoteKeys(
+			alTail(ks),
+			dataMap,
+			func() any { if pairp(e) { return xaCmodPreregQuote(alHead(ks), alStr(nth(0, e)), nth(1, e), mod) }; return mod }(),
+		)
+	}
+}
+
+// Data-map form of `xa-cmod-prereg-quote-item` (canonical `map-keys` order) for parallel codegen paths whose caller
+// holds no module data list.
+func xaCmodPreregQuoteDm(dataMap any, mod any) any {
+	if (dataMap == nil) {
+		return mod
+	} else {
+		return xaCmodPreregQuoteKeys(mapKeys(dataMap), dataMap, mod)
+	}
 }
 
