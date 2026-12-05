@@ -17,6 +17,7 @@
           acr-http-stream-start
           acr-http-stream-chunk
           acr-http-stream-end
+          acr-http-send-file
           acr-http-router
           acr-http-router-typed
           acr-http-route
@@ -1239,6 +1240,72 @@
                 (nw (net/acr-tcp-write-opt fd "0\r\n\r\n" tmo))
                 (ok (and (not (null nw)) (fx= nw 5))))
            (hrec (map ':streamed t ':keep-alive (and ok (get st ':keep-alive)) ':ok ok)))))))
+
+  ;; Drops Content-Length, Transfer-Encoding and every Connection header variant from handler headers
+  ;; hdrs, so a send-file response emits one canonical Connection value across plain TCP and HTTPS.
+  (def- (strip-framing-loop k u) ((hdrs (map k u)) (keys (list k))) -> (map k u)
+    (if (null keys)
+      hdrs
+      (let* ((k0 (car keys))
+             (name (trim-ows (str k0)))
+             (n (len name))
+             (drop (or (and (fx= n 14) (eq-ci-slice-p name 0 14 "content-length"))
+                       (and (fx= n 17) (eq-ci-slice-p name 0 17 "transfer-encoding"))
+                       (and (fx= n 10) (eq-ci-slice-p name 0 10 "connection")))))
+        (strip-framing-loop (if drop (del hdrs k0) hdrs) (cdr keys)))))
+
+  ;; Copy headers into a canonical (map str str) so HTTPS fallback can attach canonical framing headers.
+  (def- (copy-str-headers k u) ((hdrs (map k u)) (keys (list k)) (acc (map str str))) -> (map str str)
+    (if (null keys)
+      acc
+      (let ((k0 (car keys)))
+        (copy-str-headers hdrs (cdr keys) (put acc (str k0) (str (get hdrs k0)))))))
+
+  ;; Serves regular file path as a complete response from inside a handler. Handler Content-Length,
+  ;; Transfer-Encoding and Connection entries are normalized (one canonical Connection: close is emitted
+  ;; if closing), on both transports. Over plain TCP (including HEAD/304) the runtime reopens path
+  ;; non-blocking and validates regular-file mode & size before writing headers + zero-copy body; over
+  ;; HTTPS the fallback catches open/read failures cleanly as 404. A missing, unreadable, or non-regular
+  ;; path (directory, FIFO, socket, device) yields a 404 map; a size beyond the fixnum range yields 500.
+  (def (acr-http-send-file k u v) ((req (map sym v)) (status i64) (headers (? (map k u))) (path str))
+                                 -> (map sym v) (!io !actors !fs-ro !try)
+    (let* ((rq (if (fx= 0 1) 'req req))
+           (st (sys-stat path))
+           (hdrs0 (if (mapp headers) headers (map)))
+           (closes (headers-closes-conn-p hdrs0))
+           (hdrs (strip-framing-loop hdrs0 (map-keys hdrs0))))
+      (cond
+        ((or (null st) (not (fx= (fxand (nth 2 st) 61440) 32768))) (acr-http-text 404 "Not Found"))
+        ((> (car st) 1152921504606846975) (acr-http-text 500 "Internal Server Error"))
+        ((or (has rq ':tls-conn) (not (has rq ':fd)))
+         (let ((rd (xa-try (lambda () -> str (read-file path))))
+               (hdrs-tls (copy-str-headers hdrs (map-keys hdrs)
+                           (if closes (map "connection" "close") (map)))))
+           (if (and (vecp rd) (eq (at rd 0) 'ok) (stringp (at rd 1)))
+             (acr-http-response status hdrs-tls (at rd 1))
+             (acr-http-text 404 "Not Found"))))
+        (t
+         (let* ((size (car st))
+                (fd (get rq ':fd))
+                (bodyless (or (status-no-body-p status) (equal (get rq ':method) "HEAD")))
+                (ka (if (and (has rq ':keep-alive) (not (status-interim-p status))) (get rq ':keep-alive) nil))
+                (tmo (if (has rq ':write-timeout-ms) (get rq ':write-timeout-ms) 15000))
+                (ka-eff (and ka (not closes)))
+                (ft (format-headers-tracked hdrs (map-keys hdrs) (list (format-status-line status))
+                      nil nil nil nil t t))
+                (h1 (at ft 0))
+                (h2 (if (status-no-body-p status) h1 (cons (cat "content-length: " (str size) "\r\n") h1)))
+                (h3 (cons (if ka-eff "connection: keep-alive\r\n" "connection: close\r\n") h2))
+                (wire (bytes-concat (reverse (cons "\r\n" h3))))
+                (body-cnt (if bodyless 0 size)))
+           (if (> (+ body-cnt (len wire)) 1152921504606846975)
+             (acr-http-text 500 "Internal Server Error")
+             (let ((nw (net/acr-net-sendfile-status fd wire path 0 body-cnt tmo)))
+               (if (and (not (null nw)) (fx< nw 0))
+                 ;; Nothing was written: the file vanished, became unreadable, or shrank, so answer 404.
+                 (acr-http-text 404 "Not Found")
+                 (let ((ok (and (not (null nw)) (fx= nw (fx+ (len wire) body-cnt)))))
+                   (hrec (map ':streamed t ':keep-alive (and ok ka-eff) ':ok ok)))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Route Dispatcher (Exact & Prefix Matching)
