@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 66 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 73 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_opt_st_find_fn/2, xa_air_opt_st_find_fn_loop/2, xa_air_opt_st_count_op_insts/5, xa_air_opt_st_count_op/2, xa_air_opt_st_count_op_blks/5, xa_air_opt_st_find_inst_op_loop/4, xa_air_opt_st_find_inst/2, xa_air_opt_st_find_inst_blks/4, xa_air_opt_st_count_attr_insts/7, xa_air_opt_st_count_attr/4, xa_air_opt_st_count_attr_blks/7, xa_air_opt_st_has_const_i_p/2, xa_air_opt_st_has_const_blks/4, xa_air_opt_st_has_const_insts/4, xa_air_opt_st_all_heq_true_p/3, xa_air_opt_st_jump_target/2, xa_air_opt_st_jt_bigint_p/0, xa_air_opt_st_jt_fix_word_p/0, xa_air_opt_st_jt_narrow_p/0, xa_air_opt_st_wide_blks/3, xa_air_opt_st_jt_dom/6, xa_air_opt_st_jt_wide_join_p/0, xa_air_opt_st_jt_merge_use_p/0, xa_air_opt_st_refold_e2e_p/0, xa_air_opt_st_src_folds_p/3, xa_air_opt_st_cascade_lets/3, xa_air_opt_st_repeat_str/3, xa_air_opt_st_cascade_src/1, xa_air_opt_st_refold_cascade_p/0, xa_air_opt_st_facts_dead_edge_p/0, xa_air_opt_st_refold_repeat_p/0, xa_air_opt_st_jt_entry_other_p/0, xa_air_opt_st_check/2, xa_air_opt_st_chain_blks/3, xa_air_opt_st_long_chain_p/0, xa_air_opt_st_call_specialization_p/0, xa_air_opt_st_dce_vector_p/0, xa_air_opt_st_shortcuts_p/1, xa_air_opt_st_op_shortcuts_p/0, xa_air_opt_st_gvn_precomputed_complement_p/0, xa_air_opt_st_fd_chain_p/0, xa_air_opt_selftest/0, xa_air_opt_st_w8_opt_p/0, xa_air_opt_st_w8_fd_gates_p/0, xa_air_opt_st_w8_fd_joins_kept_p/2, xa_air_opt_st_collect_fails/2]).
 
@@ -1219,9 +1219,13 @@ xa_air_opt_st_h_inline_checks(FnInlc, FnInlrj, FnFxshr, FnInls, FnInlio, FnCapRe
             "h-inline-leaf-multiblk"
         ),
         xa_air_opt_st_check(
-            ((not (FnInlrj =:= nil orelse FnInlrj =:= [])) andalso
-                (xa_air_opt_st_count_op(FnInlrj, "call") =:= 2)),
-            "h-inline-reject-loop-mv"
+            case al_truthy(FnInlrj) of
+                true ->
+                    ((xa_air_opt_st_count_op(FnInlrj, "call") =:= 1) andalso
+                        (xa_air_v_op_arg1(al_car(xa_air_inst_args(xa_air_opt_st_find_inst(FnInlrj, "call")))) =:= "h_inl_loop"));
+                false -> nil
+            end,
+            "h-inline-reject-loop-accept-mv"
         ),
         xa_air_opt_st_check(
             ((not (FnFxshr =:= nil orelse FnFxshr =:= [])) andalso
@@ -1489,6 +1493,195 @@ xa_air_opt_st_e2e_checks(E2eHv, E2eLv, EffResults) ->
             "rpo-empty-blocks"
         ),
         xa_air_opt_st_check(xa_air_opt_st_hcase_kept_p(), "h-l-hcase-targets-kept")
+    ].
+
+%% Check that known runtime returns lose their guards without misclassifying byte strings or wide integers.
+% local
+xa_air_opt_st_ffi_facts_p() ->
+    P = xa_air_parse_str(("(air-module ffi_facts (func f ((p val) (q val) (n val)) -> (val val val val) " ++ "(attrs (effects read write alloc move hp trap div sync)) (block entry ((p val) (q val) (n val)) " ++ "(= (a val) (call.rt (sym rt_b_bytes_find_json_special) p q n)) (= (aa val) (h.check (kind fix) a)) " ++ "(= (b val) (call.rt (sym rt_ffi_read_u8) p q)) (= (bb val) (h.check (kind fix) b)) " ++ "(= (c val) (call.rt (sym rt_ffi_memcpy) p q n)) (= (cc val) (h.check (kind fix) c)) " ++ "(= (d val) (call.rt (sym rt_b_bytes_byte) n)) (= (dd val) (h.check (kind string) d)) " ++ "(ret aa bb cc dd))))")),
+    R = case al_truthy(xa_air_err_p(P)) of
+        true -> P;
+        false -> xa_air_opt_h_mod(al_cdr(P))
+    end,
+    Fn = case al_truthy(xa_air_err_p(R)) of
+        true -> nil;
+        false -> xa_air_opt_st_find_fn(al_cdr(R), "f")
+    end,
+    case al_truthy(Fn) of
+        true ->
+            ((xa_air_opt_st_count_op(Fn, "h.check") =:= 0) andalso
+                (xa_air_opt_h_rt_proven_fact("rt_b_bytes_byte") =:= ["kind", "string"]) andalso
+                al_null(xa_air_opt_h_rt_proven_fact("rt_ffi_read_i64")) andalso
+                al_null(xa_air_opt_h_rt_proven_fact("rt_ffi_ptr_add")) andalso
+                al_null(xa_air_opt_h_rt_proven_fact("rt_ffi_read_cstr")) andalso
+                al_null(xa_air_opt_h_rt_proven_fact("rt_b_bytes_i64_at")) andalso
+                al_null(xa_air_opt_h_rt_proven_fact("rt_b_bytes_u64_at")));
+        false -> nil
+    end.
+
+%% Test tag-mask and comparison elimination through bitwise operations and dynamic left shifts.
+% local
+xa_air_opt_st_ffi_tag0_p() ->
+    P = xa_air_parse_str(("(air-module tag0_bits (func f ((x i64) (y i64)) -> (i64) (block entry ((x i64) (y i64)) " ++ "(= (a i64) (l.shl x (i 3))) (= (b i64) (l.shl y (i 4))) " ++ "(= (c i64) (l.or a b)) (= (d i64) (l.xor c b)) " ++ "(= (e i64) (l.and d y)) (= (f0 i64) (l.mul e x)) (= (g i64) (l.shl f0 y)) " ++ "(= (mask i64) (l.and g (i 7))) (= (ok b1) (l.eq mask (i 0))) " ++ "(br ok good bad)) (block good () (ret g)) (block bad () (ret y))))")),
+    R = case al_truthy(xa_air_err_p(P)) of
+        true -> P;
+        false -> xa_air_opt_l_mod(al_cdr(P))
+    end,
+    Fn = case al_truthy(xa_air_err_p(R)) of
+        true -> nil;
+        false -> xa_air_opt_st_find_fn(al_cdr(R), "f")
+    end,
+    case al_truthy(Fn) of
+        true ->
+            ((xa_air_opt_st_count_op(Fn, "l.and") =:= 1) andalso (xa_air_opt_st_count_op(Fn, "l.eq") =:= 0));
+        false -> nil
+    end.
+
+%% Run the same guard diamond with or without an intervening effect on one arm.
+% local
+xa_air_opt_st_ffi_sandbox_p(Cmp, Arm, Loads) ->
+    P = xa_air_parse_str(
+        ("(air-module sb_guard " ++ case al_truthy(string_eq_at(Arm, 0, "(l.tc.store")) of
+            true -> "(attrs privileged) ";
+            false -> ""
+        end ++ "(func f ((x i64) (flag b1) (ptr0 ptr)) -> (i64) " ++ "(attrs (effects read write alloc move hp trap div sync)) (block entry ((x i64) (flag b1) (ptr0 ptr)) " ++ "(= (sb i64) (l.tc.load (type i64) (sym sandbox))) (= (s b1) (l.eq sb (i 2))) (br s cold fast)) " ++ "(block fast () (= (p b1) (" ++ Cmp ++ " x (i 0))) (br p split cold)) " ++ "(block split () (br flag dirty clean)) (block dirty () " ++ Arm ++ " (jump join)) " ++ "(block clean () (jump join)) (block join () " ++ "(= (p2 b1) (" ++ Cmp ++ " x (i 0))) (br p2 check cold)) " ++ "(block check () (= (sb2 i64) (l.tc.load (type i64) (sym sandbox))) " ++ "(= (s2 b1) (l.eq sb2 (i 2))) (br s2 cold done)) " ++ "(block cold () (ret (i 0))) (block done () (ret (i 1)))))")
+    ),
+    R = case al_truthy(xa_air_err_p(P)) of
+        true -> P;
+        false -> xa_air_opt_l_mod(al_cdr(P))
+    end,
+    Fn = case al_truthy(xa_air_err_p(R)) of
+        true -> nil;
+        false -> xa_air_opt_st_find_fn(al_cdr(R), "f")
+    end,
+    case al_truthy(Fn) of
+        true ->
+            case (xa_air_opt_st_count_op(Fn, "l.tc.load") =:= Loads) of
+                true ->
+                    case (xa_air_opt_st_count_op(Fn, "l.eq") =:= Loads) of
+                        true ->
+                            case ((Loads =:= 2) orelse (xa_air_opt_st_count_op(Fn, Cmp) =:= 1)) of
+                                true ->
+                                    al_car(xa_air_verify_mod_opts(al_cdr(R), true));
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% A catch handler and a loop header reached after a call both need a fresh sandbox read.
+% local
+xa_air_opt_st_ffi_sandbox_abnormal_p() ->
+    P = xa_air_parse_str(("(air-module sb_paths " ++ "(func catches () -> (i64) (attrs (effects read write alloc move hp trap div sync)) " ++ "(block entry () (= (s i64) (l.tc.load (type i64) (sym sandbox))) " ++ "(h.catch.enter (blk handler0)) (call.rt (sym rt_sandbox_tick)) (h.catch.exit) (ret s)) " ++ "(block handler0 ((err val)) (attrs handler) " ++ "(= (s2 i64) (l.tc.load (type i64) (sym sandbox))) (ret s2))) " ++ "(func loops ((again b1)) -> (i64) (attrs (effects read write alloc move hp trap div sync)) " ++ "(block entry ((again b1)) (= (s i64) (l.tc.load (type i64) (sym sandbox))) " ++ "(= (c b1) (l.eq s (i 2))) (br c cold loop)) " ++ "(block loop () (= (s2 i64) (l.tc.load (type i64) (sym sandbox))) " ++ "(= (d b1) (l.eq s2 (i 2))) (br d cold go)) " ++ "(block go () (br again back done)) (block back () (call.rt (sym rt_sandbox_tick)) (jump loop)) " ++ "(block cold () (ret (i 2))) (block done () (ret (i 0)))))")),
+    R = case al_truthy(xa_air_err_p(P)) of
+        true -> P;
+        false -> xa_air_opt_l_mod(al_cdr(P))
+    end,
+    H = case al_truthy(xa_air_err_p(R)) of
+        true -> nil;
+        false -> xa_air_opt_st_find_fn(al_cdr(R), "catches")
+    end,
+    L = case al_truthy(xa_air_err_p(R)) of
+        true -> nil;
+        false -> xa_air_opt_st_find_fn(al_cdr(R), "loops")
+    end,
+    case al_truthy(H) of
+        true ->
+            case al_truthy(L) of
+                true ->
+                    ((xa_air_opt_st_count_op(H, "l.tc.load") =:= 2) andalso
+                        (xa_air_opt_st_count_op(L, "l.tc.load") =:= 2));
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Only the canonical one-slot access can share the sandbox key, never an explicit base or another slot/type.
+% local
+xa_air_opt_st_ffi_sandbox_key_p() ->
+    case al_truthy(xa_air_opt_gvn_sandbox_key([['imm-type', "i64"], ['imm-sym', "sandbox"]], nil)) of
+        true ->
+            (al_null(xa_air_opt_gvn_sandbox_key([['imm-type', "i64"], ['imm-sym', "sandbox"], [var, "p"]], nil)) andalso
+                al_null(xa_air_opt_gvn_sandbox_key([['imm-type', "i32"], ['imm-sym', "sandbox"]], nil)) andalso
+                al_null(xa_air_opt_gvn_sandbox_key([['imm-type', "i64"], ['imm-sym', "fuel"]], nil)));
+        false -> nil
+    end.
+
+%% Check full result binding for valid calls and defensive rejection of malformed guard/arity shapes.
+% local
+xa_air_opt_st_mv_inline_p(Rets, Dests, Guard, Calls) ->
+    P = xa_air_parse_str(
+        ("(air-module mv_inline (func callee ((c b1) (a val) (b val) (v val)) -> (" ++ Rets ++ ") " ++ "(block entry ((c b1) (a val) (b val) (v val)) (br c lhs rhs)) " ++ "(block lhs () (ret a b" ++ case (Rets =:= "val val") of
+            true -> "";
+            false -> " v"
+        end ++ ")) " ++ "(block rhs () (ret b a" ++ case (Rets =:= "val val") of
+            true -> "";
+            false -> " a"
+        end ++ "))) " ++ "(func caller ((c b1) (a val) (b val) (v val)) -> (val val) " ++ "(attrs (effects read write alloc move hp trap div sync)) (block entry ((c b1) (a val) (b val) (v val)) " ++ "(= (" ++ Dests ++ ") (call (sym callee) c a b v) " ++ Guard ++ ") (ret r s))))")
+    ),
+    R = case al_truthy(xa_air_err_p(P)) of
+        true -> P;
+        false -> xa_air_opt_h_mod(al_cdr(P))
+    end,
+    Fn = case al_truthy(xa_air_err_p(R)) of
+        true -> nil;
+        false -> xa_air_opt_st_find_fn(al_cdr(R), "caller")
+    end,
+    case al_truthy(Fn) of
+        true ->
+            case (xa_air_opt_st_count_op(Fn, "call") =:= Calls) of
+                true ->
+                    case (Calls =:= 1) of
+                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                        _ ->
+                            al_car(xa_air_verify_mod(al_cdr(R)))
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Collect optimizer regressions for correctly classified runtime returns, FFI guards, and multi-value calls.
+% local
+xa_air_opt_st_ffi_mv_checks() ->
+    [
+        xa_air_opt_st_check(xa_air_opt_st_ffi_facts_p(), "ffi-rt-facts"),
+        xa_air_opt_st_check(xa_air_opt_st_ffi_tag0_p(), "ffi-bitwise-tag0"),
+        xa_air_opt_st_check(xa_air_opt_st_ffi_sandbox_p("l.gt", "", 1), "ffi-guards-clean-diamond"),
+        xa_air_opt_st_check(xa_air_opt_st_ffi_sandbox_p("l.ge", "", 1), "ffi-guards-nonnegative"),
+        xa_air_opt_st_check(
+            xa_air_opt_st_ffi_sandbox_p("l.gt", "(call.rt (sym rt_sandbox_tick))", 2),
+            "ffi-guard-call-diamond"
+        ),
+        xa_air_opt_st_check(
+            xa_air_opt_st_ffi_sandbox_p("l.gt", "(l.store (type i64) ptr0 (i 0) x)", 2),
+            "ffi-guard-store-diamond"
+        ),
+        xa_air_opt_st_check(
+            xa_air_opt_st_ffi_sandbox_p("l.gt", "(l.tc.store (type i64) (sym sandbox) x)", 2),
+            "ffi-guard-tc-store-diamond"
+        ),
+        xa_air_opt_st_check(xa_air_opt_st_ffi_sandbox_abnormal_p(), "ffi-guard-handler-loop"),
+        xa_air_opt_st_check(xa_air_opt_st_ffi_sandbox_key_p(), "ffi-guard-canonical-key"),
+        xa_air_opt_st_check(
+            xa_air_opt_st_mv_inline_p("val val", "(r val) (s val)", "", 0),
+            "inline-two-results"
+        ),
+        xa_air_opt_st_check(
+            xa_air_opt_st_mv_inline_p("val val val", "(r val) (s val) (t0 val)", "", 0),
+            "inline-three-results"
+        ),
+        xa_air_opt_st_check(
+            xa_air_opt_st_mv_inline_p("val val", "(r val) (s val)", "(attr ret-guard fix)", 1),
+            "inline-ret-guard-kept"
+        ),
+        xa_air_opt_st_check(
+            xa_air_opt_st_mv_inline_p("val val val", "(r val) (s val)", "", 1),
+            "inline-arity-mismatch"
+        )
     ].
 
 %% Run the AIR-H, AIR-L, and H-to-L optimizer regressions and report the count or failed labels.
@@ -1812,7 +2005,7 @@ xa_air_opt_selftest() ->
     ),
     CfgChecks = xa_air_opt_st_cfg_checks(FnZb, FnInvp, FnMch, FnMcs, LenofLd),
     E2eChecks = xa_air_opt_st_e2e_checks(E2eHv, E2eLv, EffResults),
-    Checks = (HChecks ++ (LChecks ++ (InlineChecks ++ (NumericChecks ++ (EdgeChecks ++ (CfgChecks ++ E2eChecks)))))),
+    Checks = (HChecks ++ (LChecks ++ (InlineChecks ++ (NumericChecks ++ (EdgeChecks ++ (CfgChecks ++ (E2eChecks ++ xa_air_opt_st_ffi_mv_checks()))))))),
     Fails = xa_air_opt_st_collect_fails(Checks, nil),
     case (Fails =:= nil orelse Fails =:= []) of
         true -> [true, "xa-air-opt-selftest", xa_list_len(Checks)];

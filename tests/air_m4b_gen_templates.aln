@@ -547,7 +547,7 @@
   (list (cons "core" (xa-air-rt-core-routines))
         (cons "num" (xa-air-rt-w1n-routines))
         (cons "data" (xa-air-rt-w1d-routines))
-        (cons "sys" (xa-air-rt-w1s-routines))
+        (cons "sys" (append (xa-air-rt-w1s-routines) (xa-air-rt-w1f-routines)))
         (cons "sb" (xa-air-rt-w2s-routines))
         (cons "par" (xa-air-rt-w2p-routines))
         (cons "pal" (xa-air-rt-pal-routines))))

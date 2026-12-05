@@ -1401,7 +1401,8 @@
   ;; bound. User names can never start with the reserved `__` prefix
   ;; (check-user-ident), so no user binding can capture or be captured by a
   ;; temporary (R15 H-4); a name repeated within one `let` is rejected exactly
-  ;; like native Alien's "Duplicate binding" check.
+  ;; like native Alien's "Duplicate binding" check. A single-binding `let` has
+  ;; no cross-RHS visibility to preserve and binds directly without a temp.
   (def- lower-let-par ((bs (list SExpr)) (body (list SExpr)) (env FeEnv)
                        (outer-locals (list str)) (new-locals (list str))
                        (in-tail bool) (idx i64)
@@ -1425,11 +1426,16 @@
                    (match (lower-expr (car (cdr pair)) env outer-locals nil)
                      ((ExErr c m) (ExErr c m))
                      ((ExOk ve)
-                      (let ((tnm (cat "__let_tmp_" (str idx) "_" vnm)))
+                      (if (and (null (cdr bs)) (= idx 0))
                         (lower-let-par (cdr bs) body env outer-locals (cons vnm new-locals)
                                        in-tail (+ idx 1)
-                                       (cons (make-mirbind tnm ve) tmp-binds)
-                                       (cons (make-mirbind vnm (MEVar tnm)) var-binds)))))))))
+                                       tmp-binds
+                                       (cons (make-mirbind vnm ve) var-binds))
+                        (let ((tnm (cat "__let_tmp_" (str idx) "_" vnm)))
+                          (lower-let-par (cdr bs) body env outer-locals (cons vnm new-locals)
+                                         in-tail (+ idx 1)
+                                         (cons (make-mirbind tnm ve) tmp-binds)
+                                         (cons (make-mirbind vnm (MEVar tnm)) var-binds))))))))))
              (_ (ExErr (p/AM-ERR-INVALID) "let binding name must be a symbol")))))
         (_ (ExErr (p/AM-ERR-INVALID) "let binding must be a list")))))
 

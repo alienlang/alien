@@ -1,0 +1,782 @@
+;;; lib/acr_tls_crypto.aln -- Macro-free TLS 1.3 crypto primitives shared by lib/acr_tls.aln
+;;; Byte helpers, field encoding for X25519, Poly1305, AES-128 key schedule and GHASH helpers, HKDF-SHA256 and the
+;;; TLS 1.3 key schedule, SHA-512, Ed25519 table helpers, NIST P-256 ECDSA, RSA-PSS/PKCS1-SHA256 and DER builders.
+;;; Internal sub-module: import lib/acr_tls.aln (whose forwarding wrappers keep the public API) rather than this file.
+
+(module acr_tls_crypto
+  (export
+    bytes-ct-eq ascii-lower-byte random32 bytes-xor bytes-u16-be bytes-u24-be bytes-u32-be Word64 make-word64
+    word64-hi word64-lo word64-be u16-be-at u24-be-at decimal-to-le32 le32-decimal u32 zero-bytes Field
+    fp-small fp-load fp-to-bytes fp-eq fp-select-limb scalar-bit x25519-clamp-scalar tls-cipher-key-len
+    hkdf-extract-impl hkdf-expand-impl hkdf-expand-label-impl derive-secret-impl zero-key
+    tls13-derive-hs-secrets tls13-derive-app-secrets tls13-finished-verify word64-add sha512-impl ed-d2 ed-d
+    ed-By ed-sqrt-minus-one ed-Bx ed-identity ed-table-store ed-table-entry ed-expand-secret
+    ed-hash-to-scalar p256-decode-public ecdsa-p256-verify-impl p256-scalar-ok ecdsa-p256-public-key-impl
+    ecdsa-p256-sign-impl rsa-pss-sha256-verify-impl rsa-pkcs1-sha256-verify-impl der-wrap der-seq
+    der-bitstring ed25519-oid P256Point)
+  (import acr_net)
+
+  ;; ============================================================
+  ;; 1. Byte helpers and constant-time comparison
+  ;; ============================================================
+
+  ;; Accumulate differences in four lanes where possible; the trip count depends only on length.
+  (def- bytes-ct-eq-loop ((a str) (b str) (i i64) (n i64) (diff i64)) -> bool
+    (cond
+      ((fx>= i n) (fx= diff 0))
+      ((fx<= (fx+ i 4) n)
+       (bytes-ct-eq-loop a b (fx+ i 4) n (fxor diff (fxxor (bytes-u32-at a i) (bytes-u32-at b i)))))
+      (t
+       (bytes-ct-eq-loop a b (fx+ i 1) n (fxor diff (fxxor (byte a i) (byte b i)))))))
+
+  ;; Constant-time byte-string equality comparison for MAC/Finished verification.
+  (def bytes-ct-eq ((a str) (b str)) -> bool
+    (let ((na (len a))
+          (nb (len b)))
+      (if (not (fx= na nb))
+        nil
+        (bytes-ct-eq-loop a b 0 na 0))))
+
+  ;; Lowercase one ASCII byte while leaving nonletters unchanged.
+  (def ascii-lower-byte ((c i64)) -> i64
+    (if (and (fx>= c 65) (fx<= c 90)) (fx+ c 32) c))
+
+  ;; Read a fresh Linux CSPRNG UUID; do not substitute a predictable fallback on failure.
+  (def- random-uuid () -> str !fs-ro
+    (let ((u (read-file "/proc/sys/kernel/random/uuid")))
+      (if (fx= (len u) 37) u (error "Could not read kernel random UUID"))))
+
+  ;; Hash independent kernel UUIDs so a 32-byte seed is not limited to one UUID's 122 random bits.
+  (def random32 () -> str !fs-ro
+    (sha256 (cat (random-uuid) (random-uuid) (random-uuid))))
+
+  ;; XOR equal-length byte strings from end to front to produce a forward byte list.
+  (def- bytes-xor-loop ((a str) (b str) (i i64) (acc (list str))) -> str
+    (if (fx< i 0) (bytes-concat acc)
+      (bytes-xor-loop a b (fx- i 1) (cons (bytes-byte (fxxor (byte a i) (byte b i))) acc))))
+
+  ;; XOR equal-length byte strings for the per-record nonce.
+  (def bytes-xor ((a str) (b str)) -> str (bytes-xor-loop a b (fx- (len a) 1) nil))
+
+  ;; Encode 16-bit big-endian.
+  (def bytes-u16-be ((v i64)) -> str
+    (cat (bytes-byte (fxand (fxshr v 8) 255))
+         (bytes-byte (fxand v 255))))
+
+  ;; Encode 24-bit big-endian.
+  (def bytes-u24-be ((v i64)) -> str
+    (cat (bytes-byte (fxand (fxshr v 16) 255))
+         (bytes-byte (fxand (fxshr v 8) 255))
+         (bytes-byte (fxand v 255))))
+
+  ;; Serialize an unsigned 32-bit word without shifting BigInts.
+  (def bytes-u32-be ((v i64)) -> str
+    (cat (bytes-byte (fxshr v 24)) (bytes-byte (fxshr v 16))
+         (bytes-byte (fxshr v 8)) (bytes-byte v)))
+
+  ;; Represent an unsigned 64-bit word as two independent fixnum lanes.
+  (struct Word64 (hi i64) (lo i64))
+
+  ;; Serialize the two lanes most-significant first, including values beyond the fixnum range.
+  (def word64-be ((v Word64)) -> str
+    (cat (bytes-u32-be (word64-hi v)) (bytes-u32-be (word64-lo v))))
+
+  ;; Read 16-bit big-endian from string.
+  (def u16-be-at ((s str) (i i64)) -> i64
+    (fxor (fxshl (byte s i) 8) (byte s (fx+ i 1))))
+
+  ;; Read 24-bit big-endian from string.
+  (def u24-be-at ((s str) (i i64)) -> i64
+    (fxor (fxshl (byte s i) 16) (fxor (fxshl (byte s (fx+ i 1)) 8) (byte s (fx+ i 2)))))
+
+  ;; Encode the exact integer written in decimal text as 32 little-endian bytes. Ed25519 scalar reduction uses exact
+  ;; local arithmetic and crosses function boundaries as decimal text or bytes (strict typing has no BigInt type).
+  (def decimal-to-le32 ((dec str)) -> str
+    (let* ((number (int dec))
+           (radix 18446744073709551616)
+           (hi (/ number radix))
+           (hi2 (/ hi radix)))
+      (cat (bytes-u64 (mod number radix)) (bytes-u64 (mod hi radix))
+           (bytes-u64 (mod hi2 radix)) (bytes-u64 (/ hi2 radix)))))
+
+  ;; Decode four exact little-endian words as decimal text, without introducing a fixnum guard on the value.
+  (def le32-decimal ((input str)) -> str
+    (let ((radix 18446744073709551616))
+      (str (+ (bytes-u64-at input 0)
+              (* radix (+ (bytes-u64-at input 8)
+                          (* radix (+ (bytes-u64-at input 16) (* radix (bytes-u64-at input 24))))))))))
+
+  ;; Mask a fixnum to the low 32 bits.
+  (def u32 ((x i64)) -> i64 (fxand x 4294967295))
+
+  ;; Build n zero bytes eight at a time; private so its recursion skips the exported entry checks.
+  (def- zero-bytes-run ((n i64)) -> str
+    (if (fx<= n 8) (sub (bytes-u64 0) 0 n)
+      (cat (bytes-u64 0) (zero-bytes-run (fx- n 8)))))
+
+  ;; Build the few zero padding bytes needed by HKDF, SHA-512 and AEAD.
+  (def zero-bytes ((n i64)) -> str (zero-bytes-run n))
+
+  ;; ============================================================
+  ;; 2. RFC 7748 X25519 field encoding
+  ;; ============================================================
+
+  ;; Fifteen radix-2^17 limbs span exactly 255 bits. 2^255 folds to 19 modulo p.
+  (type Field (i64-vec 15))
+
+  ;; Build the public field constants smaller than one limb.
+  (def fp-small ((x i64)) -> Field (put (i64-vec-make 15 0) 0 x))
+
+  ;; Load successive 17-bit little-endian digits, ignoring bit 255.
+  (def fp-load ((s str) (i i64) (v (!i64-vec 15))) -> Field
+    (if (fx= i 15) v
+      (let* ((bit (fx* i 17)) (off (fxshr bit 3))
+             (x (fxor (byte s off) (fxor (fxshl (byte s (fx+ off 1)) 8) (fxshl (byte s (fx+ off 2)) 16))))
+             ((v (!i64-vec 15)) (put v i (fxand (fxshr x (fxand bit 7)) 131071))))
+        (fp-load s (fx+ i 1) v))))
+
+  ;; Evaluate whether every limb above limb zero is all ones, without early exits.
+  (def- fp-high-difference ((v Field) (i i64) (d i64)) -> i64
+    (if (fx= i 15) d (fp-high-difference v (fx+ i 1) (fxor d (fxxor (i64-vec-ref v i) 131071)))))
+
+  ;; Serialize the field value one byte at a time; the subtraction mask selects v or v-p.
+  (def- fp-store ((v Field) (low i64) (high-mask i64) (i i64) (acc (list str))) -> str
+    (if (fx< i 0) (bytes-concat acc)
+      (let* ((bit (fx* i 8)) (j (fx/ bit 17)) (shift (fxmod bit 17))
+             (a (if (fx= j 0) low (fxand high-mask (i64-vec-ref v j))))
+             (b (if (fx= j 14) 0 (fxand high-mask (i64-vec-ref v (fx+ j 1)))))
+             (x (fxor a (fxshl b 17))))
+        (fp-store v low high-mask (fx- i 1) (cons (bytes-byte (fxshr x shift)) acc)))))
+
+  ;; Canonicalize [0, 2^255) by subtracting p precisely when all high limbs are full and low >= p mod 2^17.
+  (def fp-to-bytes ((v Field)) -> str
+    (let* ((lo (i64-vec-ref v 0))
+           (sub-mask (fxand (fxshr (fx- (fp-high-difference v 1 0) 1) 17) (fx- (fxshr (fx+ lo 19) 17))))
+           (low (fx- lo (fxand sub-mask 131053))))
+      (fp-store v low (fxxor sub-mask -1) 31 nil)))
+
+  ;; Public curve-point validation compares canonical field encodings.
+  (def fp-eq ((a Field) (b Field)) -> bool (equal (fp-to-bytes a) (fp-to-bytes b)))
+
+  ;; One limb of a masked coordinate selection.
+  (def fp-select-limb ((a Field) (b Field) (mask i64) (i i64)) -> i64
+    (let ((x (i64-vec-ref a i))) (fxxor x (fxand mask (fxxor x (i64-vec-ref b i))))))
+
+  ;; Read a scalar bit directly from a byte rather than repeatedly dividing a BigInt.
+  (def scalar-bit ((s str) (i i64)) -> i64
+    (fxand (fxshr (byte s (fxshr i 3)) (fxand i 7)) 1))
+
+  ;; Clear the low three bits and top bit, then set bit 254 (RFC 7748).
+  (def x25519-clamp-scalar ((k str)) -> str
+    (cat (bytes-byte (fxand (byte k 0) 248)) (sub k 1 31)
+         (bytes-byte (fxor (fxand (byte k 31) 127) 64))))
+
+  ;; ============================================================
+  ;; 3. TLS 1.3 AEAD suite parameters
+  ;; ============================================================
+
+  ;; AEAD key length of a supported TLS 1.3 suite: 16 for TLS_AES_128_GCM_SHA256 (0x1301), else 32.
+  (def tls-cipher-key-len ((cipher i64)) -> i64
+    (if (fx= cipher 4865) 16 32))
+
+  ;; ============================================================
+  ;; 4. RFC 5869 HKDF-SHA256 & TLS 1.3 Key Schedule
+  ;; ============================================================
+
+  ;; HKDF-Extract(salt, ikm) = HMAC-SHA256(salt, ikm).
+  (def hkdf-extract-impl ((salt str) (ikm str)) -> str
+    (hmac-sha256 salt ikm))
+
+  ;; Derive HKDF blocks with a one-byte counter that terminates before it can wrap.
+  (def- hkdf-expand-loop ((prk str) (info str) (n i64) (i i64) (prev str) (acc str)) -> str
+    (if (fx>= (len acc) n) (sub acc 0 n)
+      (let ((block (hmac-sha256 prk (cat prev info (bytes-byte i)))))
+        (hkdf-expand-loop prk info n (fx+ i 1) block (cat acc block)))))
+
+  ;; Expand up to 255 SHA-256 blocks as required by RFC 5869.
+  (def hkdf-expand-impl ((prk str) (info str) (length i64)) -> str
+    (if (or (< length 0) (> length 8160)) (error "Invalid HKDF output length")
+      (hkdf-expand-loop prk info length 1 "" "")))
+
+  ;; Apply the TLS 1.3 namespace using the bounded HkdfLabel encoding.
+  (def hkdf-expand-label-impl ((secret str) (label str) (context str) (length i64)) -> str
+    (let ((tls-label (cat "tls13 " label)))
+      (if (or (equal label "") (fx> (len tls-label) 255) (fx> (len context) 255)
+              (< length 0) (> length 8160)) (error "Invalid TLS HKDF label or length")
+        (hkdf-expand-impl secret (cat (bytes-u16-be length) (bytes-byte (len tls-label))
+                                 tls-label (bytes-byte (len context)) context) length))))
+
+  ;; Derive-Secret for TLS 1.3 key schedule.
+  (def derive-secret-impl ((secret str) (label str) (messages str)) -> str
+    (hkdf-expand-label-impl secret label (sha256 messages) 32))
+
+  ;; 32 zero bytes for HKDF inputs.
+  (def zero-key () -> str (zero-bytes 32))
+
+  ;; Derive TLS 1.3 handshake secrets; key-len is the suite AEAD key size (16 AES-128-GCM, 32 ChaCha20).
+  (def tls13-derive-hs-secrets ((shared-secret str) (hello-hash str) (key-len i64)) -> (map sym str)
+    (let* ((early-secret (hkdf-extract-impl (zero-key) (zero-key)))
+           (derived (derive-secret-impl early-secret "derived" ""))
+           (hs-secret (hkdf-extract-impl derived shared-secret))
+           (c-hs (hkdf-expand-label-impl hs-secret "c hs traffic" hello-hash 32))
+           (s-hs (hkdf-expand-label-impl hs-secret "s hs traffic" hello-hash 32))
+           (c-key (hkdf-expand-label-impl c-hs "key" "" key-len))
+           (c-iv (hkdf-expand-label-impl c-hs "iv" "" 12))
+           (s-key (hkdf-expand-label-impl s-hs "key" "" key-len))
+           (s-iv (hkdf-expand-label-impl s-hs "iv" "" 12)))
+      (map 'hs-secret hs-secret
+           'c-hs c-hs 's-hs s-hs
+           'c-key c-key 'c-iv c-iv
+           's-key s-key 's-iv s-iv)))
+
+  ;; Derive TLS 1.3 application secrets from the hash through server Finished, with suite key-len.
+  (def tls13-derive-app-secrets ((hs-secret str) (full-hash str) (key-len i64)) -> (map sym str)
+    (let* ((derived (derive-secret-impl hs-secret "derived" ""))
+           (master (hkdf-extract-impl derived (zero-key)))
+           (c-ap (hkdf-expand-label-impl master "c ap traffic" full-hash 32))
+           (s-ap (hkdf-expand-label-impl master "s ap traffic" full-hash 32))
+           (c-key (hkdf-expand-label-impl c-ap "key" "" key-len))
+           (c-iv (hkdf-expand-label-impl c-ap "iv" "" 12))
+           (s-key (hkdf-expand-label-impl s-ap "key" "" key-len))
+           (s-iv (hkdf-expand-label-impl s-ap "iv" "" 12)))
+      (map 'c-key c-key 'c-iv c-iv 's-key s-key 's-iv s-iv
+           'c-ap c-ap 's-ap s-ap)))
+
+  ;; Compute finished verify data.
+  (def tls13-finished-verify ((base-key str) (th str)) -> str
+    (let ((fk (hkdf-expand-label-impl base-key "finished" "" 32)))
+      (hmac-sha256 fk th)))
+
+  ;; ============================================================
+  ;; 5. Pure-Alien SHA-512 & Ed25519 helpers
+  ;; ============================================================
+
+  ;; Add two SHA-512 words, propagating the low-lane carry before truncating.
+  (def word64-add ((a Word64) (b Word64)) -> Word64
+    (let ((lo (fx+ (word64-lo a) (word64-lo b))))
+      (make-word64 (u32 (fx+ (fx+ (word64-hi a) (word64-hi b)) (fxshr lo 32))) (u32 lo))))
+
+  ;; Rotate right across the two lanes; SHA-512 never requests a multiple of 32.
+  (def- word64-rotr ((v Word64) (n i64)) -> Word64
+    (let* ((lo (word64-lo v)) (hi (word64-hi v))
+           (a (if (fx< n 32) hi lo)) (b (if (fx< n 32) lo hi)) (k (fxand n 31)))
+      (make-word64 (u32 (fxor (fxshr a k) (fxshl b (fx- 32 k))))
+                   (u32 (fxor (fxshr b k) (fxshl a (fx- 32 k)))))))
+
+  ;; Shift by the public schedule count, which is always strictly between zero and 32.
+  (def- word64-shr ((v Word64) (n i64)) -> Word64
+    (make-word64 (fxshr (word64-hi v) n)
+      (u32 (fxor (fxshr (word64-lo v) n) (fxshl (word64-hi v) (fx- 32 n))))))
+
+  ;; XOR the three outputs of a SHA-512 sigma function without extra intermediate words.
+  (def- word64-xor3 ((a Word64) (b Word64) (c Word64)) -> Word64
+    (make-word64 (fxxor (fxxor (word64-hi a) (word64-hi b)) (word64-hi c))
+                 (fxxor (fxxor (word64-lo a) (word64-lo b)) (word64-lo c))))
+
+  ;; Select y or z bitwise with x as the per-lane mask.
+  (def- choose32 ((x i64) (y i64) (z i64)) -> i64 (fxxor z (fxand x (fxxor y z))))
+
+  ;; Apply SHA-512's choose operation independently to the two lanes.
+  (def- sha512-ch ((x Word64) (y Word64) (z Word64)) -> Word64
+    (make-word64 (choose32 (word64-hi x) (word64-hi y) (word64-hi z))
+                 (choose32 (word64-lo x) (word64-lo y) (word64-lo z))))
+
+  ;; Take the majority of three bits in parallel across a lane.
+  (def- majority32 ((x i64) (y i64) (z i64)) -> i64 (fxor (fxand x y) (fxand (fxor x y) z)))
+
+  ;; Apply SHA-512's majority operation independently to the two lanes.
+  (def- sha512-maj ((x Word64) (y Word64) (z Word64)) -> Word64
+    (make-word64 (majority32 (word64-hi x) (word64-hi y) (word64-hi z))
+                 (majority32 (word64-lo x) (word64-lo y) (word64-lo z))))
+
+  ;; SHA-512 lowercase sigma0 combines shifts used by the message schedule.
+  (def- sha512-s0 ((x Word64)) -> Word64
+    (word64-xor3 (word64-rotr x 1) (word64-rotr x 8) (word64-shr x 7)))
+
+  ;; SHA-512 lowercase sigma1 combines shifts used by the message schedule.
+  (def- sha512-s1 ((x Word64)) -> Word64
+    (word64-xor3 (word64-rotr x 19) (word64-rotr x 61) (word64-shr x 6)))
+
+  ;; SHA-512 uppercase Sigma0 mixes the a lane of the compressor.
+  (def- sha512-cap-s0 ((x Word64)) -> Word64
+    (word64-xor3 (word64-rotr x 28) (word64-rotr x 34) (word64-rotr x 39)))
+
+  ;; SHA-512 uppercase Sigma1 mixes the e lane of the compressor.
+  (def- sha512-cap-s1 ((x Word64)) -> Word64
+    (word64-xor3 (word64-rotr x 14) (word64-rotr x 18) (word64-rotr x 41)))
+
+  ;; Read a 32-bit word in SHA-512's big-endian wire order.
+  (def- u32-be-at ((s str) (i i64)) -> i64
+    (fxor (fxshl (u16-be-at s i) 16) (u16-be-at s (fx+ i 2))))
+
+  ;; Read a full packed word without needing an unsigned integer type.
+  (def- get-u64-be ((s str) (i i64)) -> Word64
+    (make-word64 (u32-be-at s i) (u32-be-at s (fx+ i 4))))
+
+  ;; SHA-512 round constants.
+  (def- sha512-k () -> (vec Word64 80) (vec
+    (make-word64 1116352408 3609767458) (make-word64 1899447441 602891725) (make-word64 3049323471 3964484399) (make-word64 3921009573 2173295548)
+    (make-word64 961987163 4081628472) (make-word64 1508970993 3053834265) (make-word64 2453635748 2937671579) (make-word64 2870763221 3664609560)
+    (make-word64 3624381080 2734883394) (make-word64 310598401 1164996542) (make-word64 607225278 1323610764) (make-word64 1426881987 3590304994)
+    (make-word64 1925078388 4068182383) (make-word64 2162078206 991336113) (make-word64 2614888103 633803317) (make-word64 3248222580 3479774868)
+    (make-word64 3835390401 2666613458) (make-word64 4022224774 944711139) (make-word64 264347078 2341262773) (make-word64 604807628 2007800933)
+    (make-word64 770255983 1495990901) (make-word64 1249150122 1856431235) (make-word64 1555081692 3175218132) (make-word64 1996064986 2198950837)
+    (make-word64 2554220882 3999719339) (make-word64 2821834349 766784016) (make-word64 2952996808 2566594879) (make-word64 3210313671 3203337956)
+    (make-word64 3336571891 1034457026) (make-word64 3584528711 2466948901) (make-word64 113926993 3758326383) (make-word64 338241895 168717936)
+    (make-word64 666307205 1188179964) (make-word64 773529912 1546045734) (make-word64 1294757372 1522805485) (make-word64 1396182291 2643833823)
+    (make-word64 1695183700 2343527390) (make-word64 1986661051 1014477480) (make-word64 2177026350 1206759142) (make-word64 2456956037 344077627)
+    (make-word64 2730485921 1290863460) (make-word64 2820302411 3158454273) (make-word64 3259730800 3505952657) (make-word64 3345764771 106217008)
+    (make-word64 3516065817 3606008344) (make-word64 3600352804 1432725776) (make-word64 4094571909 1467031594) (make-word64 275423344 851169720)
+    (make-word64 430227734 3100823752) (make-word64 506948616 1363258195) (make-word64 659060556 3750685593) (make-word64 883997877 3785050280)
+    (make-word64 958139571 3318307427) (make-word64 1322822218 3812723403) (make-word64 1537002063 2003034995) (make-word64 1747873779 3602036899)
+    (make-word64 1955562222 1575990012) (make-word64 2024104815 1125592928) (make-word64 2227730452 2716904306) (make-word64 2361852424 442776044)
+    (make-word64 2428436474 593698344) (make-word64 2756734187 3733110249) (make-word64 3204031479 2999351573) (make-word64 3329325298 3815920427)
+    (make-word64 3391569614 3928383900) (make-word64 3515267271 566280711) (make-word64 3940187606 3454069534) (make-word64 4118630271 4000239992)
+    (make-word64 116418474 1914138554) (make-word64 174292421 2731055270) (make-word64 289380356 3203993006) (make-word64 460393269 320620315)
+    (make-word64 685471733 587496836) (make-word64 852142971 1086792851) (make-word64 1017036298 365543100) (make-word64 1126000580 2618297676)
+    (make-word64 1288033470 3409855158) (make-word64 1501505948 4234509866) (make-word64 1607167915 987167468) (make-word64 1816402316 1246189591)))
+
+  ;; SHA-512 initial hash values.
+  (def- sha512-h0 () -> (vec Word64 8) (vec
+    (make-word64 1779033703 4089235720) (make-word64 3144134277 2227873595) (make-word64 1013904242 4271175723) (make-word64 2773480762 1595750129)
+    (make-word64 1359893119 2917565137) (make-word64 2600822924 725511199) (make-word64 528734635 4215389547) (make-word64 1541459225 327033209)))
+
+  ;; Pad message for SHA-512.
+  (def- sha512-pad ((msg str)) -> str
+    (let* ((ml (len msg))
+           (ml-bits (* ml 8))
+           (padded (cat msg (bytes-byte 128)))
+           (pl (len padded))
+           (rem (mod pl 128))
+           (zeros-needed (if (fx> (int rem) 112) (fx- 240 (int rem)) (fx- 112 (int rem))))
+           (padded (cat padded (zero-bytes zeros-needed)))
+           (padded (cat padded (bytes-u64 0) (bytes-u32-be (/ ml-bits 4294967296)) (bytes-u32-be (mod ml-bits 4294967296)))))
+      padded))
+
+  ;; Fill the 80-word message schedule, with the first 16 words loaded from the block.
+  (def- sha512-schedule ((msg str) (off i64) (i i64) (w (vec Word64 80))) -> (vec Word64 80)
+    (if (fx= i 80) w
+      (let ((x (if (fx< i 16) (get-u64-be msg (fx+ off (fx* i 8)))
+                 (word64-add (word64-add (sha512-s1 (at w (fx- i 2))) (at w (fx- i 7)))
+                             (word64-add (sha512-s0 (at w (fx- i 15))) (at w (fx- i 16)))))))
+        (sha512-schedule msg off (fx+ i 1) (put w i x)))))
+
+  ;; Compress 80 rounds, then add the chaining state modulo 2^64.
+  (def- sha512-rounds ((k (vec Word64 80)) (w (vec Word64 80)) (h (vec Word64 8)) (i i64)
+                       (a Word64) (b Word64) (c Word64) (d Word64) (e Word64) (f Word64) (g Word64) (hh Word64)) -> (vec Word64 8)
+    (if (fx= i 80)
+      (vec (word64-add (at h 0) a) (word64-add (at h 1) b) (word64-add (at h 2) c) (word64-add (at h 3) d)
+           (word64-add (at h 4) e) (word64-add (at h 5) f) (word64-add (at h 6) g) (word64-add (at h 7) hh))
+      (let* ((t1 (word64-add (word64-add (word64-add hh (sha512-cap-s1 e)) (sha512-ch e f g))
+                            (word64-add (at k i) (at w i))))
+             (t2 (word64-add (sha512-cap-s0 a) (sha512-maj a b c))))
+        (sha512-rounds k w h (fx+ i 1) (word64-add t1 t2) a b c (word64-add d t1) e f g))))
+
+  ;; Walk SHA-512 blocks without copying a block or rebuilding round constants.
+  (def- sha512-loop ((msg str) (off i64) (k (vec Word64 80)) (h (vec Word64 8))) -> str
+    (if (fx>= off (len msg))
+      (cat (word64-be (at h 0)) (word64-be (at h 1)) (word64-be (at h 2)) (word64-be (at h 3))
+           (word64-be (at h 4)) (word64-be (at h 5)) (word64-be (at h 6)) (word64-be (at h 7)))
+      (let* ((z (make-word64 0 0))
+             (w (sha512-schedule msg off 0 (vec z z z z z z z z z z z z z z z z z z z z
+                      z z z z z z z z z z z z z z z z z z z z
+                      z z z z z z z z z z z z z z z z z z z z
+                      z z z z z z z z z z z z z z z z z z z z))))
+        (sha512-loop msg (fx+ off 128) k
+          (sha512-rounds k w h 0 (at h 0) (at h 1) (at h 2) (at h 3) (at h 4) (at h 5) (at h 6) (at h 7))))))
+
+  ;; Compute the raw, 64-byte SHA-512 digest.
+  (def sha512-impl ((msg str)) -> str
+    (sha512-loop (sha512-pad msg) 0 (sha512-k) (sha512-h0)))
+
+  ;; Twice the Edwards constant, used in the extended-coordinate addition formula.
+  (def ed-d2 () -> Field (i64-vec-from-list (list 61785 4953 108261 56698 15125 54292 98386 24577 62417 31095 25504 105699 93695 52962 36891)))
+
+  ;; Ed25519 curve constant d = -121665 / 121666 mod p.
+  (def ed-d () -> Field (i64-vec-from-list (list 96419 68012 54130 93885 7562 27146 114729 77824 96744 15547 78288 118385 46847 92017 83981)))
+
+  ;; Ed25519 base point y coordinate (4/5 mod p).
+  (def ed-By () -> Field (i64-vec-from-list (list 26200 78643 104857 52428 26214 78643 104857 52428 26214 78643 104857 52428 26214 78643 104857)))
+
+  ;; RFC 8032 square root of -1, used when the first root candidate has the opposite square.
+  (def ed-sqrt-minus-one () -> Field
+    (i64-vec-from-list (list 41136 107783 100041 71837 65095 13673 68704 85598 130007 19614 54080 123237 64541 74754 44556)))
+
+  ;; Ed25519 base point x coordinate.
+  (def ed-Bx () -> Field (i64-vec-from-list (list 120090 18322 101208 22826 23163 66729 45853 47314 120540 71934 10552 32728 55013 112286 34212)))
+
+  ;; Ed25519 identity point.
+  (def ed-identity () -> (list Field) (list (fp-small 0) (fp-small 1) (fp-small 1) (fp-small 0)))
+
+  ;; Copy the four 15-limb coordinates of one point into its 60-limb slot of a flat table.
+  (def ed-table-store ((tbl (!i64-vec 960)) (pt (list Field)) (base i64) (i i64)) -> (!i64-vec 960)
+    (if (fx= i 60) tbl
+      (let (((tbl (!i64-vec 960)) (put tbl (fx+ base i) (i64-vec-ref (nth (fx/ i 15) pt) (fxmod i 15)))))
+        (ed-table-store tbl pt base (fx+ i 1)))))
+
+  ;; Build all-ones/all-zero masks for a secret digit with arithmetic only, so no entry choice branches.
+  (def- ed-digit-masks ((digit i64) (m (!i64-vec 16)) (j i64)) -> (i64-vec 16)
+    (if (fx= j 16) m
+      (let (((m (!i64-vec 16)) (put m j (fx- 0 (fxand (fxshr (fx- (fxxor j digit) 1) 8) 1)))))
+        (ed-digit-masks digit m (fx+ j 1)))))
+
+  ;; OR one limb of every table entry under its mask; all sixteen entries are read for every digit.
+  (def- ed-table-limb ((tbl (i64-vec 960)) (masks (i64-vec 16)) (off i64) (j i64) (acc i64)) -> i64
+    (if (fx= j 16) acc
+      (ed-table-limb tbl masks (fx+ off 60) (fx+ j 1)
+        (fxor acc (fxand (i64-vec-ref masks j) (i64-vec-ref tbl off))))))
+
+  ;; Materialize coordinate c of the selected entry, either under masks or (masks nil) by direct index.
+  (def- ed-table-coord ((tbl (i64-vec 960)) (masks (? (i64-vec 16))) (digit i64) (c i64) (v (!i64-vec 15)) (i i64)) -> Field
+    (if (fx= i 15) v
+      (let* ((off (fx+ (fx* c 15) i))
+             (x (if (null masks) (i64-vec-ref tbl (fx+ (fx* digit 60) off)) (ed-table-limb tbl masks off 0 0)))
+             ((v (!i64-vec 15)) (put v i x)))
+        (ed-table-coord tbl masks digit c v (fx+ i 1)))))
+
+  ;; Read [digit]P; secret digits use the constant-time masked scan, public ones a direct index.
+  (def ed-table-entry ((tbl (i64-vec 960)) (digit i64) (secret bool)) -> (list Field)
+    (let ((masks (if secret (ed-digit-masks digit (i64-vec-make 16 0) 0) nil)))
+      (list (ed-table-coord tbl masks digit 0 (i64-vec-make 15 0) 0) (ed-table-coord tbl masks digit 1 (i64-vec-make 15 0) 0)
+            (ed-table-coord tbl masks digit 2 (i64-vec-make 15 0) 0) (ed-table-coord tbl masks digit 3 (i64-vec-make 15 0) 0))))
+
+  ;; Expand Ed25519 secret: returns (cons scalar prefix).
+  (def ed-expand-secret ((seed str)) -> (pair str str)
+    (let* ((h (sha512-impl seed))
+           (a-bytes (sub h 0 32))
+           (b0 (fxand (byte a-bytes 0) 248))
+           (b31 (fxor (fxand (byte a-bytes 31) 63) 64))
+           (a (cat (bytes-byte b0) (sub a-bytes 1 31) (bytes-byte b31))))
+      (cons a (sub h 32 64))))
+
+  ;; Reduce the 64-byte little-endian hash modulo the group order.
+  (def ed-hash-to-scalar ((h str)) -> str
+    (decimal-to-le32
+      (str (mod (+ (int (le32-decimal (sub h 0 32)))
+                   (* 115792089237316195423570985008687907853269984665640564039457584007913129639936
+                      (int (le32-decimal (sub h 32 64)))))
+                7237005577332262213973186563042994240857116359379907606001950938285454250989))))
+
+  ;; ============================================================
+  ;; 6. Public-key verification: NIST P-256 and RSA
+  ;; ============================================================
+
+  ;; Multiply a nonnegative decimal string by 256 and add one byte using fixnum digits.
+  (def- decimal-mul-byte-loop ((s str) (i i64) (carry i64) (acc str)) -> str
+    (if (fx< i 0) (if (fx= carry 0) acc (cat (str carry) acc))
+      (let* ((v (fx+ (fx* (fx- (byte s i) 48) 256) carry))
+             (digit (fxmod v 10)))
+        (decimal-mul-byte-loop s (fx- i 1) (fx/ v 10)
+          (cat (bytes-byte (fx+ 48 digit)) acc)))))
+
+  ;; Decode bytes to a decimal string so arbitrary integers never cross a typed boundary.
+  (def- be-to-decimal-loop ((s str) (i i64) (v str)) -> str
+    (if (fx>= i (len s)) v
+      (be-to-decimal-loop s (fx+ i 1) (decimal-mul-byte-loop v (fx- (len v) 1) (byte s i) ""))))
+
+  ;; Emit fixed-width bytes while carrying the exact value as a decimal string.
+  (def- int-string-to-be-loop ((v str) (n i64) (acc (list str))) -> str
+    (if (fx= n 0) (bytes-concat acc)
+      (let ((number (int v)))
+        (int-string-to-be-loop (str (/ number 256)) (fx- n 1)
+          (cons (bytes-byte (int (mod number 256))) acc)))))
+
+  ;; Count significant bits while carrying the exact value as decimal text.
+  (def- int-bit-length ((v str) (n i64)) -> i64
+    (let ((number (int v)))
+      (if (= number 0) n (int-bit-length (str (/ number 2)) (fx+ n 1)))))
+
+  ;; Binary modular exponentiation with exact state serialized across recursive calls.
+  (def- mod-pow-loop ((base-str str) (exp-str str) (m-str str) (acc-str str)) -> str
+    (let ((base (int base-str)) (exp (int exp-str)) (m (int m-str)) (acc (int acc-str)))
+      (if (= exp 0) acc-str
+        (mod-pow-loop (str (mod (* base base) m)) (str (/ exp 2)) m-str
+          (str (if (= (mod exp 2) 1) (mod (* acc base) m) acc))))))
+
+  ;; Jacobian P-256 point. Decimal coordinates keep BigInts out of typed fields: each function parses the coordinates
+  ;; it needs into local exact integers and binds the field prime p (115792...) or the group order n locally.
+  (struct P256Point (x str) (y str) (z str))
+
+  ;; Return the P-256 identity point.
+  (def- p256-infinity () -> P256Point (make-p256point "0" "1" "0"))
+
+  ;; Double a Jacobian point using the a=-3 formulas from SEC 1.
+  (def- p256-double ((p P256Point)) -> P256Point
+    (let ((y (int (p256point-y p)))
+          (z (int (p256point-z p))))
+      (if (or (= z 0) (= y 0)) (p256-infinity)
+        (let* ((pp 115792089210356248762697446949407573530086143415290314195533631308867097853951)
+               (x (int (p256point-x p)))
+               (yy (mod (* y y) pp)) (yyyy (mod (* yy yy) pp))
+               (zz (mod (* z z) pp)) (s (mod (* 4 (* x yy)) pp))
+               (m (mod (* 3 (* (mod (- x zz) pp) (mod (+ x zz) pp))) pp))
+               (nx (mod (- (* m m) (* 2 s)) pp))
+               (ny (mod (- (* m (mod (- s nx) pp)) (* 8 yyyy)) pp))
+               (nz (mod (* 2 (* y z)) pp)))
+          (make-p256point (str nx) (str ny) (str nz))))))
+
+  ;; Add two Jacobian points, handling identity, equality and opposite points explicitly.
+  (def- p256-add ((p P256Point) (q P256Point)) -> P256Point
+    (let ((pz (int (p256point-z p)))
+          (qz (int (p256point-z q))))
+      (cond
+        ((= pz 0) q)
+        ((= qz 0) p)
+        (t
+         (let* ((pp 115792089210356248762697446949407573530086143415290314195533631308867097853951)
+                (z1z1 (mod (* pz pz) pp))
+                (z2z2 (mod (* qz qz) pp))
+                (u1 (mod (* (int (p256point-x p)) z2z2) pp)) (u2 (mod (* (int (p256point-x q)) z1z1) pp))
+                (s1 (mod (* (int (p256point-y p)) (* qz z2z2)) pp))
+                (s2 (mod (* (int (p256point-y q)) (* pz z1z1)) pp)))
+           (if (= u1 u2) (if (= s1 s2) (p256-double p) (p256-infinity))
+             (let* ((h (mod (- u2 u1) pp)) (r (mod (- s2 s1) pp))
+                    (hh (mod (* h h) pp)) (hhh (mod (* h hh) pp))
+                    (v (mod (* u1 hh) pp))
+                    (nx (mod (- (- (* r r) hhh) (* 2 v)) pp))
+                    (ny (mod (- (* r (mod (- v nx) pp)) (* s1 hhh)) pp))
+                    (nz (mod (* h (* pz qz)) pp)))
+               (make-p256point (str nx) (str ny) (str nz)))))))))
+
+  ;; Multiply a public P-256 point with double-and-add using a serialized scalar.
+  (def- p256-mul-loop ((k-str str) (p P256Point) (acc P256Point)) -> P256Point
+    (let ((k (int k-str)))
+      (if (= k 0) acc
+        (p256-mul-loop (str (/ k 2)) (p256-double p)
+          (if (= (mod k 2) 1) (p256-add acc p) acc)))))
+
+  ;; Convert a non-infinity Jacobian x coordinate to serialized affine form.
+  (def- p256-affine-x ((p P256Point)) -> str
+    (let* ((pp 115792089210356248762697446949407573530086143415290314195533631308867097853951)
+           (zi (int (mod-pow-loop (str (mod (int (p256point-z p)) pp)) (str (- pp 2)) (str pp) "1")))
+           (zi2 (mod (* zi zi) pp)))
+      (str (mod (* (int (p256point-x p)) zi2) pp))))
+
+  ;; Validate and decode an uncompressed SEC1 P-256 public point.
+  (def p256-decode-public ((wire str)) -> (? P256Point)
+    (if (or (not (fx= (len wire) 65)) (not (fx= (byte wire 0) 4))) nil
+      (let* ((pp 115792089210356248762697446949407573530086143415290314195533631308867097853951)
+             (x (int (be-to-decimal-loop (sub wire 1 33) 0 "0")))
+             (y (int (be-to-decimal-loop (sub wire 33 65) 0 "0"))))
+        (if (or (>= x pp) (>= y pp)
+                (not (= (mod (* y y) pp)
+                        (mod (+ (- (* (* x x) x) (* 3 x))
+                                41058363725152142129326129780047268409114441015993725554835256314039467401291)
+                             pp))))
+          nil (make-p256point (str x) (str y) "1")))))
+
+  ;; Parse one canonical positive DER INTEGER and return its value and next offset.
+  (def- der-positive-integer ((s str) (off i64) (end i64)) -> (? (pair str i64))
+    (if (or (fx> (fx+ off 2) end) (not (fx= (byte s off) 2))) nil
+      (let* ((n (byte s (fx+ off 1))) (start (fx+ off 2)) (next (fx+ start n)))
+        (if (or (fx= n 0) (fx>= n 128) (fx> next end)
+                (not (fx= (fxand (byte s start) 128) 0))
+                (and (fx> n 1) (fx= (byte s start) 0)
+                     (fx= (fxand (byte s (fx+ start 1)) 128) 0)))
+          nil (cons (str (int (be-to-decimal-loop (sub s start next) 0 "0"))) next)))))
+
+  ;; Parse a strict ECDSA-Sig-Value SEQUENCE containing exactly canonical r and s.
+  (def- ecdsa-der-rs ((sig str)) -> (? (pair str str))
+    (if (or (fx< (len sig) 6) (not (fx= (byte sig 0) 48))
+            (not (fx= (byte sig 1) (fx- (len sig) 2))) (fx>= (len sig) 128)) nil
+      (let ((r (der-positive-integer sig 2 (len sig))))
+        (if (null r) nil
+          (let ((s (der-positive-integer sig (cdr r) (len sig))))
+            (if (or (null s) (not (fx= (cdr s) (len sig)))) nil
+              (cons (car r) (car s))))))))
+
+  ;; Verify ASN.1 DER ECDSA-P256-SHA256 with strict point, scalar and integer validation (n is the group order).
+  (def ecdsa-p256-verify-impl ((public-key str) (msg str) (signature str)) -> bool
+    (let ((q (p256-decode-public public-key)) (rs (ecdsa-der-rs signature)))
+      (if (or (null q) (null rs)) nil
+        (let ((pn 115792089210356248762697446949407573529996955224135760342422259061068512044369)
+              (r (int (car rs)))
+              (s (int (cdr rs))))
+          (if (or (<= r 0) (>= r pn) (<= s 0) (>= s pn)) nil
+            (let* ((w (int (mod-pow-loop (str (mod s pn)) (str (- pn 2)) (str pn) "1")))
+                   (z (int (be-to-decimal-loop (sha256 msg) 0 "0")))
+                   (u1 (mod (* z w) pn)) (u2 (mod (* r w) pn))
+                   (g (make-p256point
+                        "48439561293906451759052585252797914202762949526041747995844080717082404635286"
+                        "36134250956749795798585127919587881956611106672985015071877198253568414405109" "1"))
+                   (rpoint (p256-add (p256-mul-loop (str u1) g (p256-infinity))
+                             (p256-mul-loop (str u2) q (p256-infinity)))))
+              (and (not (= (int (p256point-z rpoint)) 0))
+                   (= (mod (int (p256-affine-x rpoint)) pn) r))))))))
+
+  ;; The NIST P-256 base point G in Jacobian form.
+  (def- p256-generator () -> P256Point
+    (make-p256point
+      "48439561293906451759052585252797914202762949526041747995844080717082404635286"
+      "36134250956749795798585127919587881956611106672985015071877198253568414405109" "1"))
+
+  ;; Montgomery ladder over the 33-byte big-endian scalar kb from bit i down to 0, keeping r1 = r0 + G.
+  ;; Each step performs exactly one add and one double whatever the bit, so the step sequence is fixed.
+  (def- p256-ladder ((kb str) (i i64) (r0 P256Point) (r1 P256Point)) -> P256Point
+    (if (fx< i 0) r0
+      (let* ((bit (fxand (fxshr (byte kb (fx- 32 (fxshr i 3))) (fxand i 7)) 1))
+             (sum (p256-add r0 r1))
+             (dbl (p256-double (if (fx= bit 1) r1 r0))))
+        (if (fx= bit 1)
+          (p256-ladder kb (fx- i 1) sum dbl)
+          (p256-ladder kb (fx- i 1) dbl sum)))))
+
+  ;; Multiply G by a secret scalar 1 <= k < n given as 32 bytes. k + n (or k + 2n) lies in [2^256, 2^257) and is
+  ;; congruent to k, so every signature runs 257 ladder steps whatever the leading zero bits of k (n is the order).
+  (def- p256-mul-base-secret ((kb str)) -> P256Point
+    (let* ((pn 115792089210356248762697446949407573529996955224135760342422259061068512044369)
+           (k1 (+ (int (be-to-decimal-loop kb 0 "0")) pn))
+           (k2 (if (< k1 115792089237316195423570985008687907853269984665640564039457584007913129639936) (+ k1 pn) k1)))
+      (p256-ladder (int-string-to-be-loop (str k2) 33 nil) 255 (p256-generator) (p256-double (p256-generator)))))
+
+  ;; Encode a non-infinity Jacobian point as an uncompressed 65-byte SEC1 point (p is the field prime).
+  (def- p256-encode-affine ((p P256Point)) -> str
+    (let* ((pp 115792089210356248762697446949407573530086143415290314195533631308867097853951)
+           (zi (int (mod-pow-loop (str (mod (int (p256point-z p)) pp)) (str (- pp 2)) (str pp) "1")))
+           (zi2 (mod (* zi zi) pp)) (zi3 (mod (* zi2 zi) pp)))
+      (cat (bytes-byte 4) (int-string-to-be-loop (str (mod (* (int (p256point-x p)) zi2) pp)) 32 nil)
+           (int-string-to-be-loop (str (mod (* (int (p256point-y p)) zi3) pp)) 32 nil))))
+
+  ;; A usable P-256 private scalar is exactly 32 big-endian bytes encoding 1 <= d < n.
+  (def p256-scalar-ok ((d str)) -> bool
+    (and (fx= (len d) 32)
+         (let ((v (int (be-to-decimal-loop d 0 "0"))))
+           (and (> v 0) (< v 115792089210356248762697446949407573529996955224135760342422259061068512044369)))))
+
+  ;; Derive the uncompressed SEC1 public point d*G for a 32-byte P-256 private key, or nil if d is out of range.
+  (def ecdsa-p256-public-key-impl ((private-key str)) -> (? str)
+    (if (not (p256-scalar-ok private-key)) nil
+      (p256-encode-affine (p256-mul-base-secret private-key))))
+
+  ;; Minimal positive DER INTEGER for a 32-byte unsigned big-endian value (zero bytes stripped from i).
+  (def- der-uint32-bytes ((v str) (i i64)) -> str
+    (cond
+      ((and (fx< i 31) (fx= (byte v i) 0)) (der-uint32-bytes v (fx+ i 1)))
+      ((fx>= (byte v i) 128) (der-wrap 2 (cat (bytes-byte 0) (sub v i 32))))
+      (t (der-wrap 2 (sub v i 32)))))
+
+  ;; One ECDSA attempt with nonce bytes kb (1 <= k < n): DER ECDSA-Sig-Value, or nil if r or s is zero.
+  (def- ecdsa-p256-sign-with ((d-bytes str) (z-bytes str) (kb str)) -> (? str)
+    (let* ((pn 115792089210356248762697446949407573529996955224135760342422259061068512044369)
+           (d (int (be-to-decimal-loop d-bytes 0 "0")))
+           (z (int (be-to-decimal-loop z-bytes 0 "0")))
+           (k (int (be-to-decimal-loop kb 0 "0")))
+           (r (mod (int (p256-affine-x (p256-mul-base-secret kb))) pn))
+           (s (mod (* (int (mod-pow-loop (str (mod k pn)) (str (- pn 2)) (str pn) "1")) (+ z (* r d))) pn)))
+      (if (or (= r 0) (= s 0)) nil
+        (der-seq (cat (der-uint32-bytes (int-string-to-be-loop (str r) 32 nil) 0)
+                      (der-uint32-bytes (int-string-to-be-loop (str s) 32 nil) 0))))))
+
+  ;; RFC 6979 3.2 step h for qlen = hlen = 256: T = V = HMAC_K(V); sign when 1 <= T < n and r, s are
+  ;; nonzero, else K = HMAC_K(V || 0x00), V = HMAC_K(V) and retry (bounded; failure is astronomically rare).
+  (def- ecdsa-rfc6979-loop ((d str) (z str) (kk str) (v0 str) (tries i64)) -> (? str)
+    (if (fx<= tries 0) nil
+      (let* ((v (hmac-sha256 kk v0))
+             (sig (if (p256-scalar-ok v) (ecdsa-p256-sign-with d z v) nil)))
+        (if (not (null sig)) sig
+          (let ((kk2 (hmac-sha256 kk (cat v (bytes-byte 0)))))
+            (ecdsa-rfc6979-loop d z kk2 (hmac-sha256 kk2 v) (fx- tries 1)))))))
+
+  ;; Deterministic ECDSA-P256-SHA256 (RFC 6979) returning a DER signature, or nil for a private key
+  ;; outside 1 <= d < n. The hash is reduced mod n (bits2octets) before seeding HMAC-DRBG.
+  (def ecdsa-p256-sign-impl ((private-key str) (msg str)) -> (? str)
+    (if (not (p256-scalar-ok private-key)) nil
+      (let* ((h1 (int-string-to-be-loop
+                   (str (mod (int (be-to-decimal-loop (sha256 msg) 0 "0"))
+                             115792089210356248762697446949407573529996955224135760342422259061068512044369))
+                   32 nil))
+             (one (bytes-u64 72340172838076673))
+             (v0 (cat one one one one))
+             (k1 (hmac-sha256 (zero-bytes 32) (cat v0 (bytes-byte 0) private-key h1)))
+             (v1 (hmac-sha256 k1 v0))
+             (k2 (hmac-sha256 k1 (cat v1 (bytes-byte 1) private-key h1))))
+        (ecdsa-rfc6979-loop private-key h1 k2 (hmac-sha256 k2 v1) 64))))
+
+  ;; Expand MGF1-SHA256 blocks until exactly mask-len bytes have been produced.
+  (def- mgf1-loop ((seed str) (mask-len i64) (counter i64) (acc str)) -> str
+    (if (fx>= (len acc) mask-len) (sub acc 0 mask-len)
+      (mgf1-loop seed mask-len (fx+ counter 1)
+        (cat acc (sha256 (cat seed (bytes-u32-be counter)))))))
+
+  ;; MGF1 with SHA-256.
+  (def- mgf1-sha256 ((seed str) (mask-len i64)) -> str
+    (mgf1-loop seed mask-len 0 ""))
+
+  ;; Require a run of zero bytes followed by the PSS 0x01 delimiter.
+  (def- pss-db-prefix-ok ((db str) (i i64) (one i64)) -> bool
+    (cond ((fx= i one) (fx= (byte db i) 1))
+          ((not (fx= (byte db i) 0)) nil)
+          (t (pss-db-prefix-ok db (fx+ i 1) one))))
+
+  ;; Recover a fixed-width RSA encoded message after checking signature range.
+  (def- rsa-recover ((modulus str) (exponent i64) (signature str)) -> (? str)
+    (let* ((n (int (be-to-decimal-loop modulus 0 "0")))
+           (s (int (be-to-decimal-loop signature 0 "0")))
+           (k (len modulus)))
+      (if (or (fx< k 256) (fx> k 512) (not (fx= (len signature) k))
+              (<= exponent 1) (fx= (fxand exponent 1) 0) (>= s n) (= n 0)
+              (= (mod n 2) 0) (not (fx= (fxand (byte modulus 0) 128) 128))) nil
+        (int-string-to-be-loop (mod-pow-loop (str (mod s n)) (str exponent) (str n) "1") k nil))))
+
+  ;; Verify RSA-PSS-SHA256 with MGF1-SHA256 and the TLS-required 32-byte salt.
+  (def rsa-pss-sha256-verify-impl ((modulus str) (exponent i64) (msg str) (signature str)) -> bool
+    (let ((em (rsa-recover modulus exponent signature)))
+      (if (null em) nil
+        (let* ((em-len (len em)) (em-bits (fx- (int-bit-length (be-to-decimal-loop modulus 0 "0") 0) 1))
+               (unused (fx- (fx* em-len 8) em-bits)) (db-len (fx- em-len 33)))
+          (if (or (fx<= db-len 32) (fx< unused 1) (fx> unused 8)
+                  (not (fx= (byte em (fx- em-len 1)) 188))) nil
+            (let* ((masked (sub em 0 db-len)) (h (sub em db-len (fx- em-len 1)))
+                   (mask (mgf1-sha256 h db-len)) (db0 (bytes-xor masked mask))
+                   (top-mask (fxshr 255 unused))
+                   (db (cat (bytes-byte (fxand (byte db0 0) top-mask)) (sub db0 1 db-len)))
+                   (one (fx- db-len 33)) (salt (sub db (fx- db-len 32) db-len))
+                   (hp (sha256 (cat (zero-bytes 8) (sha256 msg) salt))))
+              (and (fx= (fxand (byte masked 0) (fxxor top-mask 255)) 0)
+                   (pss-db-prefix-ok db 0 one) (bytes-ct-eq h hp))))))))
+
+  ;; Verify the exact SHA-256 DigestInfo tail of an EMSA-PKCS1-v1_5 block.
+  (def rsa-pkcs1-sha256-verify-impl ((modulus str) (exponent i64) (msg str) (signature str)) -> bool
+    (let ((em (rsa-recover modulus exponent signature))
+          (prefix (cat (bytes-byte 48) (bytes-byte 49) (bytes-byte 48) (bytes-byte 13)
+                       (bytes-byte 6) (bytes-byte 9) (bytes-byte 96) (bytes-byte 134)
+                       (bytes-byte 72) (bytes-byte 1) (bytes-byte 101) (bytes-byte 3)
+                       (bytes-byte 4) (bytes-byte 2) (bytes-byte 1) (bytes-byte 5)
+                       (bytes-byte 0) (bytes-byte 4) (bytes-byte 32))))
+      (if (null em) nil
+        (let* ((tail (cat prefix (sha256 msg))) (sep (fx- (len em) (len tail)))
+               (ps-end (fx- sep 1)))
+          (and (fx>= ps-end 10) (fx= (byte em 0) 0) (fx= (byte em 1) 1)
+               (rsa-pkcs-padding-ok em 2 ps-end)
+               (fx= (byte em ps-end) 0)
+               (bytes-ct-eq (sub em sep (len em)) tail))))))
+
+  ;; Check every PKCS1 v1.5 padding byte is 0xff.
+  (def- rsa-pkcs-padding-ok ((em str) (i i64) (end i64)) -> bool
+    (or (fx>= i end)
+        (and (fx= (byte em i) 255) (rsa-pkcs-padding-ok em (fx+ i 1) end))))
+
+  ;; ============================================================
+  ;; 7. DER builders for the self-signed X.509v3 Ed25519 certificate
+  ;; ============================================================
+
+  ;; DER encode length.
+  (def- der-length ((n i64)) -> str
+    (cond
+      ((fx< n 128) (bytes-byte n))
+      ((fx< n 256) (cat (bytes-byte 129) (bytes-byte n)))
+      (t (cat (bytes-byte 130) (bytes-u16-be n)))))
+
+  ;; DER wrap content with tag.
+  (def der-wrap ((tag i64) (content str)) -> str
+    (cat (bytes-byte tag) (der-length (len content)) content))
+
+  ;; DER SEQUENCE.
+  (def der-seq ((content str)) -> str (der-wrap 48 content))
+
+  ;; DER BIT STRING with 0 unused bits.
+  (def der-bitstring ((content str)) -> str
+    (der-wrap 3 (cat (bytes-byte 0) content)))
+
+  ;; Ed25519 OID: 1.3.101.112.
+  (def ed25519-oid () -> str (cat (bytes-byte 6) (bytes-byte 3) (bytes-byte 43) (bytes-byte 101) (bytes-byte 112))))

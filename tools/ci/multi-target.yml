@@ -8,7 +8,8 @@
 #   linux-x64      cold `make bootstrap` (Stage-0 C VM -> Stage-2 == Stage-3), core gates, every executable
 #                  tests/multi_target/*_test.aln suite (Apple Phase 2B, Android NDK, macOS host, and the Wasm /
 #                  Win64 / FFI suites as they land), then cross-builds the AArch64 Linux and Apple artifacts
-#                  (including the Mach-O Stage-1 compiler object stage1_macos.o). Kept fast: no ACR suite here.
+#                  (including the Mach-O Stage-1 compiler object stage1_macos.o), and runs the NEON parity harness
+#                  and the Metal MSL kernels on a CPU emulator (IEEE + flush-to-zero). Kept fast: no ACR suite here.
 #   linux-acr      independent ubuntu-24.04 job: its own cold `make bootstrap`, then the 431-test x86-64 ACR suite
 #                  (`make test-acr`) and the AArch64 ACR subset under qemu-aarch64 (`make test-acr-a64`). It starts
 #                  with linux-x64 and gates nothing, so an ACR failure never blocks the cross-target jobs.
@@ -16,7 +17,8 @@
 #                  --lib object into C99 and C++ hosts with the native gcc/g++.
 #   macos-arm64    macos-15: real SDK layout and live Darwin PAL/kqueue and iOS simulator link checks;
 #                  native bootstrap, Mach-O fixed point and verified cached rebuild; SwiftPM XCFramework tests;
-#                  native NEON/SDOT parity and offline Metal shader compilation; `make test-mt` with the real SDK.
+#                  native NEON/SDOT parity, the 11-kernel live Metal driver (skips without a GPU) and offline
+#                  Metal shader compilation; `make test-mt` with the real SDK.
 # The linux-aarch64 job consumes artifacts built by linux-x64. The macOS job links the Stage-1 compiler object that
 # linux-x64 cross-builds (the stage0_vm cold path also works on macOS but is slower). linux-aarch64, macos-arm64
 # and linux-acr therefore all run in parallel once linux-x64's (fast) bootstrap, gates and cross-builds pass.
@@ -111,6 +113,13 @@ jobs:
           build/alien-run --lib-dir lib tests/ml/m13_aarch64_neon_metal_test.aln | tee m13-linux.txt
           grep -F '[PASS] qemu-aarch64 live execution' m13-linux.txt
           grep -Fx M13_AARCH64_NEON_METAL_PASSED m13-linux.txt
+
+      - name: Metal MSL kernels on the CPU emulator (IEEE + flush-to-zero)
+        run: |
+          set -o pipefail
+          command -v timeout && command -v c++
+          build/alien-run --lib-dir lib tests/ml/m13_metal_msl_emu_test.aln | tee m13-msl-emu.txt
+          grep -Fx M13_METAL_MSL_EMU_PASSED m13-msl-emu.txt
 
       - name: Cross-build AArch64 Linux and Apple artifacts
         run: |
@@ -388,6 +397,13 @@ jobs:
           build/m13-metal-live | tee m13-macos.txt
           grep -Fx 'M13 NEON parity driver: target=aarch64 dotprod=1' m13-macos.txt
           grep -Fx M13_NEON_PARITY_DRIVER_PASSED m13-macos.txt
+          # All 11 kernels vs FP64 references and NEON, pool/handle contracts; METAL_SKIP_NO_DEVICE without a GPU.
+          xcrun -sdk macosx clang -arch arm64 -fobjc-arc -O2 -ffp-contract=off -fno-fast-math \
+            -Wall -Wextra -Werror -I. -Iext/ml tests/ml/fixtures/m13_metal_full_driver.m ext/ml/rt_metal_ops.m \
+            -framework Metal -framework Foundation -lm -o build/m13-metal-full
+          build/m13-metal-full | tee m13-metal-full.txt
+          grep -F 'failures=0' m13-metal-full.txt
+          grep -Fx M13_METAL_FULL_DRIVER_PASSED m13-metal-full.txt || grep -F METAL_SKIP_NO_DEVICE m13-metal-full.txt
           cat > build/m13-emit-msl.c <<'EOF'
           #include <stdio.h>
           #include "ext/ml/rt_metal_ops.h"

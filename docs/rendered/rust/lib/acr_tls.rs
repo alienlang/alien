@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 423 fns, 12 structs | 64 effectful]
+// [Alien pure view (rust) | 157 fns, 2 structs | 50 effectful]
 // effects: spawn=3
 // Alien `int` is an exact integer; this Rust view spells it i128 (AlienInt): int arithmetic is checked and
 // panics past the i128 range, and an integer literal outside it is a compile error.
@@ -117,703 +117,27 @@ pub mod acr_tls {
 
     use acr_net::*;
 
-    /// Accumulate differences in four lanes where possible; the trip count depends only on length.
-    // local
-    fn bytes_ct_eq_loop(a: String, b: String, i: i64, n: i64, diff: i64) -> bool {
-        if (i >= n) {
-            (diff == 0)
-        } else if (al_wrap((i + 4)) <= n) {
-            bytes_ct_eq_loop(a, b, al_wrap((i + 4)), n, (diff | (bytes_u32_at(a, i) ^ bytes_u32_at(b, i))))
-        } else {
-            bytes_ct_eq_loop(a, b, al_wrap((i + 1)), n, (diff | (al_at(a, i) ^ al_at(b, i))))
-        }
-    }
+    use acr_tls_crypto::*;
 
-    /// Constant-time byte-string equality comparison for MAC/Finished verification.
-    // local
-    fn bytes_ct_eq(a: String, b: String) -> bool {
-        let na = a.len();
-        let nb = b.len();
-        if (!(na == nb)) {
-            None
-        } else {
-            bytes_ct_eq_loop(a, b, 0, na, 0)
-        }
-    }
+    use acr_tls_asn1::*;
 
-    /// Format a decimal length or HTTP status on the wire.
-    // local
-    fn number_to_string(n: i64) -> String {
-        n.to_string()
-    }
-
-    /// Lowercase one ASCII byte while leaving nonletters unchanged.
-    // local
-    fn ascii_lower_byte(c: i64) -> i64 {
-        if ((c >= 65) && (c <= 90)) {
-            al_wrap((c + 32))
-        } else {
-            c
-        }
-    }
-
-    /// Compare ASCII DNS names case-insensitively without allocating normalized copies.
-    // local
-    fn dns_equal_loop(a: String, b: String, i: i64) -> bool {
-        if (i == a.len()) {
-            true
-        } else {
-            if (ascii_lower_byte(al_at(a, i)) == ascii_lower_byte(al_at(b, i))) {
-                dns_equal_loop(a, b, al_wrap((i + 1)))
-            } else {
-                None
-            }
-        }
-    }
-
-    /// Compare complete ASCII DNS names case-insensitively and reject embedded NUL bytes.
-    // local
-    fn dns_equal(a: String, b: String) -> bool {
-        if (a.len() == b.len()) {
-            if (bytes_find_byte(a, 0, 0) < 0) {
-                (if (bytes_find_byte(b, 0, 0) < 0) { dns_equal_loop(a, b, 0) } else { None })
-            } else {
-                None
-            }
-        } else {
-            None
-        }
-    }
-
-    /// Parse one canonical IPv4 decimal octet (0..255, no leading zeros) at s[off..end).
-    // local
-    fn parse_ipv4_octet(s: String, off: i64, end: i64, val: i64, digits: i64) -> Option<(i64, i64)> {
-        if (off >= end) {
-            if (digits > 0) {
-                cons(val, off)
-            } else {
-                None
-            }
-        } else {
-            let c = al_at(s, off);
-            if (c == 46) {
-                if (digits > 0) {
-                    cons(val, off)
-                } else {
-                    None
-                }
-            } else if ((c >= 48) && (c <= 57)) {
-                if ((digits >= 3) || ((digits > 0) && (val == 0))) {
-                    None
-                } else {
-                    let next = al_wrap((al_wrap((val * 10)) + al_wrap((c - 48))));
-                    if (next > 255) {
-                        None
-                    } else {
-                        parse_ipv4_octet(s, al_wrap((off + 1)), end, next, al_wrap((digits + 1)))
-                    }
-                }
-            } else {
-                None
-            }
-        }
-    }
-
-    /// Parse dotted-quad IPv4 literal into its 4-byte binary representation, or nil if not IPv4.
-    // local
-    fn parse_ipv4_bytes(s: String) -> Option<String> {
-        let n = s.len();
-        let o1 = parse_ipv4_octet(s, 0, n, 0, 0);
-        if (o1.is_none() || (tail(o1) >= n) || (!(al_at(s, tail(o1)) == 46))) {
-            None
-        } else {
-            let o2 = parse_ipv4_octet(s, al_wrap((tail(o1) + 1)), n, 0, 0);
-            if (o2.is_none() || (tail(o2) >= n) || (!(al_at(s, tail(o2)) == 46))) {
-                None
-            } else {
-                let o3 = parse_ipv4_octet(s, al_wrap((tail(o2) + 1)), n, 0, 0);
-                if (o3.is_none() || (tail(o3) >= n) || (!(al_at(s, tail(o3)) == 46))) {
-                    None
-                } else {
-                    let o4 = parse_ipv4_octet(s, al_wrap((tail(o3) + 1)), n, 0, 0);
-                    if (o4.is_none() || (!(tail(o4) == n))) {
-                        None
-                    } else {
-                        concat(bytes_byte(head(o1)), bytes_byte(head(o2)), bytes_byte(head(o3)), bytes_byte(head(o4)))
-                    }
-                }
-            }
-        }
-    }
-
-    /// Decode one ASCII hexadecimal digit to 0..15, or -1 on invalid input.
-    // local
-    fn ipv6_hex_nibble(c: i64) -> i64 {
-        if ((c >= 48) && (c <= 57)) {
-            al_wrap((c - 48))
-        } else if ((c >= 65) && (c <= 70)) {
-            al_wrap((c - 55))
-        } else if ((c >= 97) && (c <= 102)) {
-            al_wrap((c - 87))
-        } else {
-            -1
-        }
-    }
-
-    /// Format one nibble 0..15 as a lowercase ASCII hex byte.
-    // local
-    fn ipv6_nibble_char(n: i64) -> String {
-        bytes_byte((if (n < 10) { al_wrap((48 + n)) } else { al_wrap((87 + n)) }))
-    }
-
-    /// Format a 16-byte binary IPv6 address as eight colon-separated 4-hex-digit groups.
-    // local
-    fn format_ipv6_hex(raw: String, i: i64, acc: Vec<String>) -> String {
-        if (i >= 16) {
-            bytes_concat(reverse(acc))
-        } else {
-            let hi = al_at(raw, i);
-            let lo = al_at(raw, al_wrap((i + 1)));
-            let grp = concat(ipv6_nibble_char((hi >> 4)), ipv6_nibble_char((hi & 15)), ipv6_nibble_char((lo >> 4)), ipv6_nibble_char((lo & 15)));
-            let acc2 = (if (i == 0) { cons(grp, acc) } else { cons(grp, cons(":", acc)) });
-            format_ipv6_hex(raw, al_wrap((i + 2)), acc2)
-        }
-    }
-
-    /// Parse one 1..4 hex-digit IPv6 group at s[off..end), returning (cons val next-off) or nil.
-    // local
-    fn parse_ipv6_group(s: String, off: i64, end: i64, val: i64, digits: i64) -> Option<(i64, i64)> {
-        if (off >= end) {
-            if (digits > 0) {
-                cons(val, off)
-            } else {
-                None
-            }
-        } else {
-            let c = al_at(s, off);
-            if (c == 58) {
-                if (digits > 0) {
-                    cons(val, off)
-                } else {
-                    None
-                }
-            } else {
-                let d = ipv6_hex_nibble(c);
-                if ((d < 0) || (digits >= 4)) {
-                    None
-                } else {
-                    parse_ipv6_group(s, al_wrap((off + 1)), end, (al_wrap((val << 4)) | d), al_wrap((digits + 1)))
-                }
-            }
-        }
-    }
-
-    /// Parse colon-separated 16-bit IPv6 groups in non-empty slice s[off..end), returning nil on syntax error.
-    // local
-    fn parse_ipv6_groups(s: String, off: i64, end: i64, acc: Vec<i64>) -> Option<Vec<i64>> {
-        let g = parse_ipv6_group(s, off, end, 0, 0);
-        if g.is_none() {
-            None
-        } else {
-            let next = tail(g);
-            let acc2 = cons(head(g), acc);
-            if (next == end) {
-                reverse(acc2)
-            } else if ((al_at(s, next) == 58) && (al_wrap((next + 1)) < end)) {
-                parse_ipv6_groups(s, al_wrap((next + 1)), end, acc2)
-            } else {
-                None
-            }
-        }
-    }
-
-    /// Prepend count zero 16-bit groups onto acc.
-    // local
-    fn prepend_zeros(count: i64, acc: Vec<i64>) -> Vec<i64> {
-        if (count <= 0) {
-            acc
-        } else {
-            prepend_zeros(al_wrap((count - 1)), cons(0, acc))
-        }
-    }
-
-    /// Serialize a list of 16-bit big-endian IPv6 groups into a binary string.
-    // local
-    fn encode_ipv6_groups(gs: Vec<i64>, acc: Vec<String>) -> String {
-        if gs.is_none() {
-            bytes_concat(reverse(acc))
-        } else {
-            encode_ipv6_groups(tail(gs), cons(bytes_u16_be(head(gs)), acc))
-        }
-    }
-
-    /// Format a 16-bit value as four lowercase hex digits (one IPv6 group).
-    // local
-    fn ipv6_hex16(v: i64) -> String {
-        concat(ipv6_nibble_char(((v >> 12) & 15)), ipv6_nibble_char(((v >> 8) & 15)), ipv6_nibble_char(((v >> 4) & 15)), ipv6_nibble_char((v & 15)))
-    }
-
-    /// Index of the last ":" in s at or before byte i, or -1.
-    // local
-    fn ipv6_last_colon(s: String, i: i64) -> i64 {
-        if (i < 0) {
-            -1
-        } else if (al_at(s, i) == 58) {
-            i
-        } else {
-            ipv6_last_colon(s, al_wrap((i - 1)))
-        }
-    }
-
-    /// Rewrite the RFC 4291 section 2.2 trailing dotted quad (x:x:x:x:x:x:d.d.d.d, e.g. ::ffff:127.0.0.1) as its two
-    /// 16-bit groups. Returns s unchanged when it has no dot, and "" (never a valid literal) when the text after the
-    /// last colon is not a canonical IPv4 literal.
-    // local
-    fn ipv6_expand_dotted_tail(s: String) -> String {
-        if (bytes_find_byte(s, 0, 46) < 0) {
-            s
-        } else {
-            let c = ipv6_last_colon(s, al_wrap((s.len() - 1)));
-            let v4 = if (c < 0) {
-                None
-            } else {
-                parse_ipv4_bytes((&s[al_wrap((c + 1))..s.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
-            };
-            if v4.is_none() {
-                ""
-            } else {
-                concat((&s[0..al_wrap((c + 1))] /* approximate: byte-string sub, panics off a UTF-8 boundary */), ipv6_hex16((al_wrap((al_at(v4, 0) << 8)) | al_at(v4, 1))), ":", ipv6_hex16((al_wrap((al_at(v4, 2) << 8)) | al_at(v4, 3))))
-            }
-        }
-    }
-
-    /// Parse an RFC 4291 IPv6 literal (supporting :: compression, a trailing dotted-quad IPv4 part and optional
-    /// brackets) to 16 bytes, or nil.
-    // local
-    fn parse_ipv6_bytes(s0: String) -> Option<String> {
-        let n0 = s0.len();
-        let s = ipv6_expand_dotted_tail(if ((n0 >= 2) && (al_at(s0, 0) == 91) && (al_at(s0, al_wrap((n0 - 1))) == 93)) {
-            (&s0[1..al_wrap((n0 - 1))] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
-        } else {
-            s0
-        });
-        let n = s.len();
-        let dpos = string_find(s, "::", 0);
-        if (dpos < 0) {
-            let gs = (if (n == 0) { None } else { parse_ipv6_groups(s, 0, n, None) });
-            if (gs.is_none() || (!(gs.len() == 8))) {
-                None
-            } else {
-                encode_ipv6_groups(gs, None)
-            }
-        } else if (string_find(s, "::", al_wrap((dpos + 2))) >= 0) {
-            None
-        } else {
-            let rstart = al_wrap((dpos + 2));
-            let left_ok = (dpos == 0);
-            let right_ok = (rstart == n);
-            let left = (if al_truthy(&(left_ok)) { None } else { parse_ipv6_groups(s, 0, dpos, None) });
-            let right = (if al_truthy(&(right_ok)) { None } else { parse_ipv6_groups(s, rstart, n, None) });
-            if (((!al_truthy(&(left_ok))) && left.is_none()) || ((!al_truthy(&(right_ok))) && right.is_none())) {
-                None
-            } else {
-                let missing = al_wrap((8 - al_wrap((left.len() + right.len()))));
-                if (missing <= 0) {
-                    None
-                } else {
-                    encode_ipv6_groups(append(left, prepend_zeros(missing, right)), None)
-                }
-            }
-        }
-    }
-
-    /// Return t if s is a valid IPv4 or IPv6 literal (or contains a colon), never misclassifying digit-leading DNS names.
-    // local
-    fn hostname_ip_literal(s: String) -> bool {
-        (
-            (bytes_find_byte(s, 0, 58) >= 0) ||
-            ((!parse_ipv4_bytes(s).is_none()) || (!parse_ipv6_bytes(s).is_none()))
-        )
-    }
-
-    /// Drop one trailing root dot from an absolute DNS name; RFC 6125 compares names without it.
-    // local
-    fn dns_strip_root_dot(s: String) -> String {
-        if ((s.len() > 0) && (al_at(s, al_wrap((s.len() - 1))) == 46)) {
-            (&s[0..al_wrap((s.len() - 1))] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
-        } else {
-            s
-        }
-    }
-
-    /// Return t if DNS name s is empty or has an empty label (a leading or trailing dot, or two adjacent dots).
-    // local
-    fn dns_empty_label_p(s: String) -> bool {
-        (
-            (s.len() == 0) ||
-            (
-                (al_at(s, 0) == 46) ||
-                ((al_at(s, al_wrap((s.len() - 1))) == 46) || (string_find(s, "..", 0) >= 0))
-            )
-        )
-    }
-
-    /// Match one RFC 6125 DNS identity after dropping one trailing root dot from each side: an exact name, or a
-    /// single left-most "*" label standing for one non-empty host label over a suffix of at least two labels.
-    /// Empty labels, NULs, IP literals (as host or pattern), a "*" in the host and any other "*" never match.
-    // local
-    fn hostname_dns_pattern_match(host0: String, pattern0: String) -> bool {
-        let host = dns_strip_root_dot(host0);
-        let pattern = dns_strip_root_dot(pattern0);
-        if (al_truthy(&(dns_empty_label_p(host))) ||
-            al_truthy(&(dns_empty_label_p(pattern))) ||
-            (bytes_find_byte(host, 0, 0) >= 0) ||
-            (bytes_find_byte(pattern, 0, 0) >= 0) ||
-            (bytes_find_byte(host, 0, 42) >= 0) ||
-            al_truthy(&(hostname_ip_literal(host))) ||
-            al_truthy(&(hostname_ip_literal(pattern)))) {
-            None
-        } else if (!((pattern.len() > 2) && (al_at(pattern, 0) == 42) && (al_at(pattern, 1) == 46))) {
-            (if (bytes_find_byte(pattern, 0, 42) < 0) { dns_equal(host, pattern) } else { None })
-        } else {
-            let suffix = (&pattern[1..pattern.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-            let dot2 = bytes_find_byte(suffix, 1, 46);
-            let split = bytes_find_byte(host, 0, 46);
-            if (bytes_find_byte(suffix, 0, 42) < 0) {
-                if (dot2 >= 0) {
-                    if (split > 0) {
-                        if (al_wrap((host.len() - split)) == suffix.len()) {
-                            dns_equal((&host[split..host.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */), suffix)
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        }
-    }
-
-    /// Match one IPv4 or IPv6 literal against a presented iPAddress SAN string.
-    // local
-    fn hostname_ip_pattern_match(host: String, pattern: String) -> bool {
-        if ((host.len() == 0) ||
-            (pattern.len() == 0) ||
-            (bytes_find_byte(host, 0, 0) >= 0) ||
-            (bytes_find_byte(pattern, 0, 0) >= 0)) {
-            None
-        } else if (!parse_ipv6_bytes(host).is_none()) {
-            let hb = parse_ipv6_bytes(host);
-            let pb = parse_ipv6_bytes(pattern);
-            ((!hb.is_none()) && ((!pb.is_none()) && (hb == pb)))
-        } else if (!parse_ipv4_bytes(host).is_none()) {
-            let hb = parse_ipv4_bytes(host);
-            let pb = parse_ipv4_bytes(pattern);
-            ((!hb.is_none()) && ((!pb.is_none()) && (hb == pb)))
-        } else {
-            None
-        }
-    }
-
-    /// Match one RFC 6125 DNS or IP identity, allowing wildcards only on non-IP DNS names.
-    // local
-    fn hostname_pattern_match(host: String, pattern: String) -> bool {
-        if al_truthy(&(hostname_ip_literal(host))) {
-            hostname_ip_pattern_match(host, pattern)
-        } else {
-            hostname_dns_pattern_match(host, pattern)
-        }
-    }
-
-    /// Match an endpoint against typed SAN dNSName and iPAddress lists per RFC 6125 section 6.4.4.
-    // local
-    fn x509_endpoint_match(host: String, san_dns: Vec<String>, san_ips: Vec<String>, common_name: String, san_present: bool) -> bool {
-        if al_truthy(&(hostname_ip_literal(host))) {
-            hostname_ip_any_match(host, san_ips)
-        } else if al_truthy(&(san_present)) {
-            hostname_dns_any_match(host, san_dns)
-        } else {
-            hostname_dns_pattern_match(host, common_name)
-        }
-    }
+    use acr_tls_msg::*;
 
     /// Match a host against SAN identities, falling back to CN only when SAN is absent.
     pub fn acr_tls_hostname_match(host: String, san_names: Vec<String>, common_name: String, san_present: bool) -> bool {
-        if al_truthy(&(hostname_ip_literal(host))) {
-            (if al_truthy(&(san_present)) { hostname_ip_any_match(host, san_names) } else { None })
-        } else if al_truthy(&(san_present)) {
-            hostname_dns_any_match(host, san_names)
-        } else {
-            hostname_dns_pattern_match(host, common_name)
-        }
-    }
-
-    /// Match a DNS host against any presented dNSName SAN identity.
-    // local
-    fn hostname_dns_any_match(host: String, names: Vec<String>) -> bool {
-        if (!names.is_none()) {
-            al_or(
-                hostname_dns_pattern_match(host, head(names)),
-                || hostname_dns_any_match(host, tail(names))
-            )
-        } else {
-            None
-        }
-    }
-
-    /// Match an IP literal against any presented iPAddress SAN identity.
-    // local
-    fn hostname_ip_any_match(host: String, names: Vec<String>) -> bool {
-        if (!names.is_none()) {
-            al_or(hostname_ip_pattern_match(host, head(names)), || hostname_ip_any_match(host, tail(names)))
-        } else {
-            None
-        }
-    }
-
-    /// Decode one Base64 character, returning -1 for whitespace and -2 for invalid input.
-    // local
-    fn base64_value(c: i64) -> i64 {
-        if ((c >= 65) && (c <= 90)) {
-            al_wrap((c - 65))
-        } else if ((c >= 97) && (c <= 122)) {
-            al_wrap((c - 71))
-        } else if ((c >= 48) && (c <= 57)) {
-            al_wrap((al_wrap((c - 48)) + 52))
-        } else if (c == 43) {
-            62
-        } else if (c == 47) {
-            63
-        } else if ((c == 9) || (c == 10) || (c == 13) || (c == 32)) {
-            -1
-        } else {
-            -2
-        }
-    }
-
-    /// Decode strict padded Base64 while ignoring ASCII whitespace.
-    // local
-    fn base64_decode_loop(s: String, i: i64, bits: i64, nbits: i64, padded: bool, acc: Vec<String>) -> Option<String> {
-        if (i >= s.len()) {
-            if ((nbits >= 6) ||
-                ((nbits > 0) && (!((bits & al_wrap((al_wrap((1 << (nbits & 63))) - 1))) == 0)))) {
-                None
-            } else {
-                bytes_concat(reverse(acc))
-            }
-        } else {
-            let c = al_at(s, i);
-            if (c == 61) {
-                base64_padding_only(s, al_wrap((i + 1)), bits, nbits, acc)
-            } else {
-                let v = base64_value(c);
-                if (v == -1) {
-                    base64_decode_loop(s, al_wrap((i + 1)), bits, nbits, padded, acc)
-                } else if ((v < 0) || al_truthy(&(padded))) {
-                    None
-                } else {
-                    let next = (al_wrap((bits << 6)) | v);
-                    let count = al_wrap((nbits + 6));
-                    if (count >= 8) {
-                        base64_decode_loop(s, al_wrap((i + 1)), next, al_wrap((count - 8)), None, cons(bytes_byte(((next >> (al_wrap((count - 8)) & 63)) & 255)), acc))
-                    } else {
-                        base64_decode_loop(s, al_wrap((i + 1)), next, count, None, acc)
-                    }
-                }
-            }
-        }
-    }
-
-    /// Accept only padding and whitespace after the first Base64 equals sign.
-    // local
-    fn base64_padding_only(s: String, i: i64, bits: i64, nbits: i64, acc: Vec<String>) -> Option<String> {
-        if (i >= s.len()) {
-            if ((nbits == 0) || (nbits >= 6) || (!((bits & al_wrap((al_wrap((1 << (nbits & 63))) - 1))) == 0))) {
-                None
-            } else {
-                bytes_concat(reverse(acc))
-            }
-        } else {
-            let c = al_at(s, i);
-            if ((c == 61) || (base64_value(c) == -1)) {
-                base64_padding_only(s, al_wrap((i + 1)), bits, nbits, acc)
-            } else {
-                None
-            }
-        }
+        x509_hostname_match(host, san_names, common_name, san_present)
     }
 
     /// Extract every CERTIFICATE block from a PEM bundle and Base64-decode its DER body.
     pub fn acr_tls_parse_pem(pem: String) -> Vec<String> {
-        pem_cert_loop(pem, 0, None)
-    }
-
-    /// Scan a PEM bundle without accepting unterminated or mislabeled blocks.
-    // local
-    fn pem_cert_loop(pem: String, off: i64, acc: Vec<String>) -> Vec<String> {
-        let begin = "-----BEGIN CERTIFICATE-----";
-        let finish = "-----END CERTIFICATE-----";
-        let start = string_find(pem, begin, off);
-        if (start < 0) {
-            reverse(acc)
-        } else {
-            let body = al_wrap((start + begin.len()));
-            let end = string_find(pem, finish, body);
-            if (end < 0) {
-                reverse(acc)
-            } else {
-                let der = base64_decode_loop((&pem[body..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */), 0, 0, 0, None, None);
-                pem_cert_loop(pem, al_wrap((end + finish.len())), (if der.is_none() { acc } else { cons(der, acc) }))
-            }
-        }
+        pem_parse_certs(pem)
     }
 
     /// Load the conventional system CA bundle, preferring Debian-style then Red Hat-style paths.
     // !caps: (!fs-ro !try)
     pub fn acr_tls_load_system_ca() -> String {
-        let first = xa_try(
-            (|| {
-                read_file("/etc/ssl/certs/ca-certificates.crt")
-            })
-        );
-        if al_eq(al_at(first, 0), sym("ok")) {
-            al_at(first, 1)
-        } else {
-            let second = xa_try(
-                (|| {
-                    read_file("/etc/pki/tls/certs/ca-bundle.crt")
-                })
-            );
-            if al_eq(al_at(second, 0), sym("ok")) {
-                al_at(second, 1)
-            } else {
-                ""
-            }
-        }
+        pem_load_system_ca()
     }
-
-    /// Read a fresh Linux CSPRNG UUID; do not substitute a predictable fallback on failure.
-    // local
-    // !caps: !fs-ro
-    fn random_uuid() -> String {
-        let u = read_file("/proc/sys/kernel/random/uuid");
-        if (u.len() == 37) {
-            u
-        } else {
-            panic!("{}", "Could not read kernel random UUID");
-        }
-    }
-
-    /// Hash independent kernel UUIDs so a 32-byte seed is not limited to one UUID's 122 random bits.
-    // local
-    // !caps: !fs-ro
-    fn random32() -> String {
-        sha256(concat(random_uuid(), random_uuid(), random_uuid()))
-    }
-
-    /// XOR equal-length byte strings from end to front to produce a forward byte list.
-    // local
-    fn bytes_xor_loop(a: String, b: String, i: i64, acc: Vec<String>) -> String {
-        if (i < 0) {
-            bytes_concat(acc)
-        } else {
-            bytes_xor_loop(a, b, al_wrap((i - 1)), cons(bytes_byte((al_at(a, i) ^ al_at(b, i))), acc))
-        }
-    }
-
-    /// XOR equal-length byte strings for the per-record nonce.
-    // local
-    fn bytes_xor(a: String, b: String) -> String {
-        bytes_xor_loop(a, b, al_wrap((a.len() - 1)), None)
-    }
-
-    /// Encode 16-bit big-endian.
-    // local
-    fn bytes_u16_be(v: i64) -> String {
-        concat(bytes_byte(((v >> 8) & 255)), bytes_byte((v & 255)))
-    }
-
-    /// Encode 24-bit big-endian.
-    // local
-    fn bytes_u24_be(v: i64) -> String {
-        concat(bytes_byte(((v >> 16) & 255)), bytes_byte(((v >> 8) & 255)), bytes_byte((v & 255)))
-    }
-
-    /// Serialize an unsigned 32-bit word without shifting BigInts.
-    // local
-    fn bytes_u32_be(v: i64) -> String {
-        concat(bytes_byte((v >> 24)), bytes_byte((v >> 16)), bytes_byte((v >> 8)), bytes_byte(v))
-    }
-
-    /// Represent an unsigned 64-bit word as two independent fixnum lanes.
-    pub struct Word64 {
-        pub hi: i64,
-        pub lo: i64,
-    }
-
-    pub fn make_word64(hi: i64, lo: i64) -> Word64 {
-        Word64 { hi, lo }
-    }
-
-    /// Serialize the two lanes most-significant first, including values beyond the fixnum range.
-    // local
-    fn word64_be(v: Word64) -> String {
-        concat(bytes_u32_be(word64_hi(v)), bytes_u32_be(word64_lo(v)))
-    }
-
-    /// Read 16-bit big-endian from string.
-    // local
-    fn u16_be_at(s: String, i: i64) -> i64 {
-        (al_wrap((al_at(s, i) << 8)) | al_at(s, al_wrap((i + 1))))
-    }
-
-    /// Read 24-bit big-endian from string.
-    // local
-    fn u24_be_at(s: String, i: i64) -> i64 {
-        (al_wrap((al_at(s, i) << 16)) | (al_wrap((al_at(s, al_wrap((i + 1))) << 8)) | al_at(s, al_wrap((i + 2)))))
-    }
-
-    /// Encode the exact integer written in decimal text as 32 little-endian bytes. Ed25519 scalar reduction uses exact
-    /// local arithmetic and crosses function boundaries as decimal text or bytes (strict typing has no BigInt type).
-    // local
-    fn decimal_to_le32(dec: String) -> String {
-        let number = (dec as i64);
-        let radix = 18446744073709551616i128;
-        let hi = al_div(number, radix);
-        let hi2 = al_div(hi, radix);
-        concat(bytes_u64(al_mod(number, radix)), bytes_u64(al_mod(hi, radix)), bytes_u64(al_mod(hi2, radix)), bytes_u64(al_div(hi2, radix)))
-    }
-
-    /// Decode four exact little-endian words as decimal text, without introducing a fixnum guard on the value.
-    // local
-    fn le32_decimal(input: String) -> String {
-        let radix = 18446744073709551616i128;
-        (bytes_u64_at(input, 0) + (radix * (bytes_u64_at(input, 8) + (radix * (bytes_u64_at(input, 16) + (radix * bytes_u64_at(input, 24))))))).to_string()
-    }
-
-    /// Mask a fixnum to the low 32 bits.
-    // local
-    fn u32(x: i64) -> i64 {
-        (x & 4294967295)
-    }
-
-    /// Build the few zero padding bytes needed by HKDF, SHA-512 and AEAD.
-    // local
-    fn zero_bytes(n: i64) -> String {
-        if (n <= 8) {
-            (&bytes_u64(0)[0..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
-        } else {
-            concat(bytes_u64(0), zero_bytes(al_wrap((n - 8))))
-        }
-    }
-
-    /// Fifteen radix-2^17 limbs span exactly 255 bits. 2^255 folds to 19 modulo p.
-    pub type Field = [i64; 15];
 
     /// Emit n unrolled 15-limb radix-2^17 carry passes folding 2^255 -> 19, then pack into a Field vector.
     // macro
@@ -1051,74 +375,6 @@ pub mod acr_tls {
         fp_scale_reduce(a, k)
     }
 
-    /// Build the public field constants smaller than one limb.
-    // local
-    fn fp_small(x: i64) -> Field {
-        map_put(vec![0; (15) as usize], 0, x)
-    }
-
-    /// Load successive 17-bit little-endian digits, ignoring bit 255.
-    // local
-    fn fp_load(s: String, i: i64, v: [i64; 15]) -> Field {
-        if (i == 15) {
-            v
-        } else {
-            let bit = al_wrap((i * 17));
-            let off = (bit >> 3);
-            let x = (al_at(s, off) | (al_wrap((al_at(s, al_wrap((off + 1))) << 8)) | al_wrap((al_at(s, al_wrap((off + 2))) << 16))));
-            let v_2: [i64; 15] = map_put(v, i, ((x >> ((bit & 7) & 63)) & 131071));
-            fp_load(s, al_wrap((i + 1)), v_2)
-        }
-    }
-
-    /// Evaluate whether every limb above limb zero is all ones, without early exits.
-    // local
-    fn fp_high_difference(v: Field, i: i64, d: i64) -> i64 {
-        if (i == 15) {
-            d
-        } else {
-            fp_high_difference(v, al_wrap((i + 1)), (d | (al_vec_ref(v, i) ^ 131071)))
-        }
-    }
-
-    /// Serialize the field value one byte at a time; the subtraction mask selects v or v-p.
-    // local
-    fn fp_store(v: Field, low: i64, high_mask: i64, i: i64, acc: Vec<String>) -> String {
-        if (i < 0) {
-            bytes_concat(acc)
-        } else {
-            let bit = al_wrap((i * 8));
-            let j = al_wrap(al_div(bit, 17));
-            let shift = al_mod(bit, 17);
-            let a = (if (j == 0) { low } else { (high_mask & al_vec_ref(v, j)) });
-            let b = (if (j == 14) { 0 } else { (high_mask & al_vec_ref(v, al_wrap((j + 1)))) });
-            let x = (a | al_wrap((b << 17)));
-            fp_store(v, low, high_mask, al_wrap((i - 1)), cons(bytes_byte((x >> (shift & 63))), acc))
-        }
-    }
-
-    /// Canonicalize [0, 2^255) by subtracting p precisely when all high limbs are full and low >= p mod 2^17.
-    // local
-    fn fp_to_bytes(v: Field) -> String {
-        let lo = v[0];
-        let sub_mask = ((al_wrap((fp_high_difference(v, 1, 0) - 1)) >> 17) & al_wrap((-(al_wrap((lo + 19)) >> 17))));
-        let low = al_wrap((lo - (sub_mask & 131053)));
-        fp_store(v, low, (sub_mask ^ -1), 31, None)
-    }
-
-    /// Public curve-point validation compares canonical field encodings.
-    // local
-    fn fp_eq(a: Field, b: Field) -> bool {
-        (fp_to_bytes(a) == fp_to_bytes(b))
-    }
-
-    /// One limb of a masked coordinate selection.
-    // local
-    fn fp_select_limb(a: Field, b: Field, mask: i64, i: i64) -> i64 {
-        let x = al_vec_ref(a, i);
-        (x ^ (mask & (x ^ al_vec_ref(b, i))))
-    }
-
     /// Keep the first coordinate for bit zero or the second for bit one, with a mask rather than a branch on
     /// an X25519 scalar bit.
     // local
@@ -1168,18 +424,6 @@ pub mod acr_tls {
     fn fp_inv(z: Field) -> Field {
         let chain = fp_chain250(z);
         fp_mul(fp_squares(head(chain), 5), tail(chain))
-    }
-
-    /// Read a scalar bit directly from a byte rather than repeatedly dividing a BigInt.
-    // local
-    fn scalar_bit(s: String, i: i64) -> i64 {
-        ((al_at(s, (i >> 3)) >> ((i & 7) & 63)) & 1)
-    }
-
-    /// Clear the low three bits and top bit, then set bit 254 (RFC 7748).
-    // local
-    fn x25519_clamp_scalar(k: String) -> String {
-        concat(bytes_byte((al_at(k, 0) & 248)), (&k[1..31] /* approximate: byte-string sub, panics off a UTF-8 boundary */), bytes_byte(((al_at(k, 31) & 127) | 64)))
     }
 
     /// Advance the RFC 7748 Montgomery ladder in projective coordinates.
@@ -1379,7 +623,10 @@ pub mod acr_tls {
             bytes_concat(
                 reverse(
                     cons(
-                        bytes_xor((&data[off..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */), (&(chacha20_block_core(key, ctr, nonce))[0..rem] /* approximate: byte-string sub, panics off a UTF-8 boundary */)),
+                        bytes_xor(
+                            (&data[off..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
+                            (&(chacha20_block_core(key, ctr, nonce))[0..rem] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+                        ),
                         acc
                     )
                 )
@@ -1508,7 +755,10 @@ pub mod acr_tls {
             let ct_len = al_wrap((total - 16));
             let poly_key = (&(chacha20_block(key, 0, nonce))[0..32] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
             let expected = aead_tag(poly_key, aad, ciphertext_tag, ct_len);
-            if al_truthy(&(bytes_ct_eq((&ciphertext_tag[ct_len..total] /* approximate: byte-string sub, panics off a UTF-8 boundary */), expected))) {
+            if al_truthy(&(bytes_ct_eq(
+                (&ciphertext_tag[ct_len..total] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
+                expected
+            ))) {
                 chacha20_stream(key, 1, nonce, ciphertext_tag, 0, ct_len, None)
             } else {
                 None
@@ -2015,7 +1265,10 @@ pub mod acr_tls {
             bytes_concat(
                 reverse(
                     cons(
-                        bytes_xor((&data[off..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */), (&(aes_xor_block(sbox, ks, n0, n1, n2, bswap32(ctr), zero_bytes(16), 0))[0..rem] /* approximate: byte-string sub, panics off a UTF-8 boundary */)),
+                        bytes_xor(
+                            (&data[off..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
+                            (&(aes_xor_block(sbox, ks, n0, n1, n2, bswap32(ctr), zero_bytes(16), 0))[0..rem] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+                        ),
                         acc
                     )
                 )
@@ -2057,7 +1310,10 @@ pub mod acr_tls {
             let ct_len = al_wrap((total - 16));
             let sbox = aes_sbox();
             let ks = aes128_key_schedule(sbox, key);
-            if al_truthy(&(bytes_ct_eq((&ciphertext_tag[ct_len..total] /* approximate: byte-string sub, panics off a UTF-8 boundary */), aes_gcm_tag(sbox, ks, nonce, aad, ciphertext_tag, ct_len)))) {
+            if al_truthy(&(bytes_ct_eq(
+                (&ciphertext_tag[ct_len..total] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
+                aes_gcm_tag(sbox, ks, nonce, aad, ciphertext_tag, ct_len)
+            ))) {
                 aes_gcm_ctr(sbox, ks, bytes_u32_at(nonce, 0), bytes_u32_at(nonce, 4), bytes_u32_at(nonce, 8), ciphertext_tag, 0, ct_len, 2, None)
             } else {
                 None
@@ -2085,562 +1341,29 @@ pub mod acr_tls {
         }
     }
 
-    /// AEAD key length of a supported TLS 1.3 suite: 16 for TLS_AES_128_GCM_SHA256 (0x1301), else 32.
-    // local
-    fn tls_cipher_key_len(cipher: i64) -> i64 {
-        if (cipher == 4865) {
-            16
-        } else {
-            32
-        }
-    }
-
     /// HKDF-Extract(salt, ikm) = HMAC-SHA256(salt, ikm).
     pub fn hkdf_extract(salt: String, ikm: String) -> String {
-        hmac_sha256(salt, ikm)
-    }
-
-    /// Derive HKDF blocks with a one-byte counter that terminates before it can wrap.
-    // local
-    fn hkdf_expand_loop(prk: String, info: String, n: i64, i: i64, prev: String, acc: String) -> String {
-        if (acc.len() >= n) {
-            (&acc[0..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
-        } else {
-            let block = hmac_sha256(prk, concat(prev, info, bytes_byte(i)));
-            hkdf_expand_loop(prk, info, n, al_wrap((i + 1)), block, concat(acc, block))
-        }
+        hkdf_extract_impl(salt, ikm)
     }
 
     /// Expand up to 255 SHA-256 blocks as required by RFC 5869.
     pub fn hkdf_expand(prk: String, info: String, length: i64) -> String {
-        if ((length < 0) || (length > 8160)) {
-            panic!("{}", "Invalid HKDF output length");
-        } else {
-            hkdf_expand_loop(prk, info, length, 1, "", "")
-        }
+        hkdf_expand_impl(prk, info, length)
     }
 
     /// Apply the TLS 1.3 namespace using the bounded HkdfLabel encoding.
     pub fn hkdf_expand_label(secret: String, label: String, context: String, length: i64) -> String {
-        let tls_label = concat("tls13 ", label);
-        if ((label == "") ||
-            (tls_label.len() > 255) ||
-            (context.len() > 255) ||
-            (length < 0) ||
-            (length > 8160)) {
-            panic!("{}", "Invalid TLS HKDF label or length");
-        } else {
-            hkdf_expand(secret, concat(bytes_u16_be(length), bytes_byte(tls_label.len()), tls_label, bytes_byte(context.len()), context), length)
-        }
+        hkdf_expand_label_impl(secret, label, context, length)
     }
 
     /// Derive-Secret for TLS 1.3 key schedule.
     pub fn derive_secret(secret: String, label: String, messages: String) -> String {
-        hkdf_expand_label(secret, label, sha256(messages), 32)
-    }
-
-    /// 32 zero bytes for HKDF inputs.
-    // local
-    fn zero_key() -> String {
-        zero_bytes(32)
-    }
-
-    /// Derive TLS 1.3 handshake secrets; key-len is the suite AEAD key size (16 AES-128-GCM, 32 ChaCha20).
-    // local
-    fn tls13_derive_hs_secrets(shared_secret: String, hello_hash: String, key_len: i64) -> HashMap<Symbol, String> {
-        let early_secret = hkdf_extract(zero_key(), zero_key());
-        let derived = derive_secret(early_secret, "derived", "");
-        let hs_secret = hkdf_extract(derived, shared_secret);
-        let c_hs = hkdf_expand_label(hs_secret, "c hs traffic", hello_hash, 32);
-        let s_hs = hkdf_expand_label(hs_secret, "s hs traffic", hello_hash, 32);
-        let c_key = hkdf_expand_label(c_hs, "key", "", key_len);
-        let c_iv = hkdf_expand_label(c_hs, "iv", "", 12);
-        let s_key = hkdf_expand_label(s_hs, "key", "", key_len);
-        let s_iv = hkdf_expand_label(s_hs, "iv", "", 12);
-        HashMap::from([
-            (sym("hs-secret"), hs_secret),
-            (sym("c-hs"), c_hs),
-            (sym("s-hs"), s_hs),
-            (sym("c-key"), c_key),
-            (sym("c-iv"), c_iv),
-            (sym("s-key"), s_key),
-            (sym("s-iv"), s_iv)
-        ])
-    }
-
-    /// Derive TLS 1.3 application secrets from the hash through server Finished, with suite key-len.
-    // local
-    fn tls13_derive_app_secrets(hs_secret: String, full_hash: String, key_len: i64) -> HashMap<Symbol, String> {
-        let derived = derive_secret(hs_secret, "derived", "");
-        let master = hkdf_extract(derived, zero_key());
-        let c_ap = hkdf_expand_label(master, "c ap traffic", full_hash, 32);
-        let s_ap = hkdf_expand_label(master, "s ap traffic", full_hash, 32);
-        let c_key = hkdf_expand_label(c_ap, "key", "", key_len);
-        let c_iv = hkdf_expand_label(c_ap, "iv", "", 12);
-        let s_key = hkdf_expand_label(s_ap, "key", "", key_len);
-        let s_iv = hkdf_expand_label(s_ap, "iv", "", 12);
-        HashMap::from([
-            (sym("c-key"), c_key),
-            (sym("c-iv"), c_iv),
-            (sym("s-key"), s_key),
-            (sym("s-iv"), s_iv),
-            (sym("c-ap"), c_ap),
-            (sym("s-ap"), s_ap)
-        ])
-    }
-
-    /// Compute finished verify data.
-    // local
-    fn tls13_finished_verify(base_key: String, th: String) -> String {
-        let fk = hkdf_expand_label(base_key, "finished", "", 32);
-        hmac_sha256(fk, th)
-    }
-
-    /// Add two SHA-512 words, propagating the low-lane carry before truncating.
-    // local
-    fn word64_add(a: Word64, b: Word64) -> Word64 {
-        let lo = al_wrap((word64_lo(a) + word64_lo(b)));
-        make_word64(u32(al_wrap((al_wrap((word64_hi(a) + word64_hi(b))) + (lo >> 32)))), u32(lo))
-    }
-
-    /// Rotate right across the two lanes; SHA-512 never requests a multiple of 32.
-    // local
-    fn word64_rotr(v: Word64, n: i64) -> Word64 {
-        let lo = word64_lo(v);
-        let hi = word64_hi(v);
-        let a = (if (n < 32) { hi } else { lo });
-        let b = (if (n < 32) { lo } else { hi });
-        let k = (n & 31);
-        make_word64(
-            u32(((a >> (k & 63)) | al_wrap((b << (al_wrap((32 - k)) & 63))))),
-            u32(((b >> (k & 63)) | al_wrap((a << (al_wrap((32 - k)) & 63)))))
-        )
-    }
-
-    /// Shift by the public schedule count, which is always strictly between zero and 32.
-    // local
-    fn word64_shr(v: Word64, n: i64) -> Word64 {
-        make_word64(
-            (word64_hi(v) >> (n & 63)),
-            u32(((word64_lo(v) >> (n & 63)) | al_wrap((word64_hi(v) << (al_wrap((32 - n)) & 63)))))
-        )
-    }
-
-    /// XOR the three outputs of a SHA-512 sigma function without extra intermediate words.
-    // local
-    fn word64_xor3(a: Word64, b: Word64, c: Word64) -> Word64 {
-        make_word64(
-            ((word64_hi(a) ^ word64_hi(b)) ^ word64_hi(c)),
-            ((word64_lo(a) ^ word64_lo(b)) ^ word64_lo(c))
-        )
-    }
-
-    /// Select y or z bitwise with x as the per-lane mask.
-    // local
-    fn choose32(x: i64, y: i64, z: i64) -> i64 {
-        (z ^ (x & (y ^ z)))
-    }
-
-    /// Apply SHA-512's choose operation independently to the two lanes.
-    // local
-    fn sha512_ch(x: Word64, y: Word64, z: Word64) -> Word64 {
-        make_word64(
-            choose32(word64_hi(x), word64_hi(y), word64_hi(z)),
-            choose32(word64_lo(x), word64_lo(y), word64_lo(z))
-        )
-    }
-
-    /// Take the majority of three bits in parallel across a lane.
-    // local
-    fn majority32(x: i64, y: i64, z: i64) -> i64 {
-        ((x & y) | ((x | y) & z))
-    }
-
-    /// Apply SHA-512's majority operation independently to the two lanes.
-    // local
-    fn sha512_maj(x: Word64, y: Word64, z: Word64) -> Word64 {
-        make_word64(
-            majority32(word64_hi(x), word64_hi(y), word64_hi(z)),
-            majority32(word64_lo(x), word64_lo(y), word64_lo(z))
-        )
-    }
-
-    /// SHA-512 lowercase sigma0 combines shifts used by the message schedule.
-    // local
-    fn sha512_s0(x: Word64) -> Word64 {
-        word64_xor3(word64_rotr(x, 1), word64_rotr(x, 8), word64_shr(x, 7))
-    }
-
-    /// SHA-512 lowercase sigma1 combines shifts used by the message schedule.
-    // local
-    fn sha512_s1(x: Word64) -> Word64 {
-        word64_xor3(word64_rotr(x, 19), word64_rotr(x, 61), word64_shr(x, 6))
-    }
-
-    /// SHA-512 uppercase Sigma0 mixes the a lane of the compressor.
-    // local
-    fn sha512_cap_s0(x: Word64) -> Word64 {
-        word64_xor3(word64_rotr(x, 28), word64_rotr(x, 34), word64_rotr(x, 39))
-    }
-
-    /// SHA-512 uppercase Sigma1 mixes the e lane of the compressor.
-    // local
-    fn sha512_cap_s1(x: Word64) -> Word64 {
-        word64_xor3(word64_rotr(x, 14), word64_rotr(x, 18), word64_rotr(x, 41))
-    }
-
-    /// Read a 32-bit word in SHA-512's big-endian wire order.
-    // local
-    fn u32_be_at(s: String, i: i64) -> i64 {
-        (al_wrap((u16_be_at(s, i) << 16)) | u16_be_at(s, al_wrap((i + 2))))
-    }
-
-    /// Read a full packed word without needing an unsigned integer type.
-    // local
-    fn get_u64_be(s: String, i: i64) -> Word64 {
-        make_word64(u32_be_at(s, i), u32_be_at(s, al_wrap((i + 4))))
-    }
-
-    /// SHA-512 round constants.
-    // local
-    fn sha512_k() -> [Word64; 80] {
-        vec![
-            make_word64(1116352408, 3609767458),
-            make_word64(1899447441, 602891725),
-            make_word64(3049323471, 3964484399),
-            make_word64(3921009573, 2173295548),
-            make_word64(961987163, 4081628472),
-            make_word64(1508970993, 3053834265),
-            make_word64(2453635748, 2937671579),
-            make_word64(2870763221, 3664609560),
-            make_word64(3624381080, 2734883394),
-            make_word64(310598401, 1164996542),
-            make_word64(607225278, 1323610764),
-            make_word64(1426881987, 3590304994),
-            make_word64(1925078388, 4068182383),
-            make_word64(2162078206, 991336113),
-            make_word64(2614888103, 633803317),
-            make_word64(3248222580, 3479774868),
-            make_word64(3835390401, 2666613458),
-            make_word64(4022224774, 944711139),
-            make_word64(264347078, 2341262773),
-            make_word64(604807628, 2007800933),
-            make_word64(770255983, 1495990901),
-            make_word64(1249150122, 1856431235),
-            make_word64(1555081692, 3175218132),
-            make_word64(1996064986, 2198950837),
-            make_word64(2554220882, 3999719339),
-            make_word64(2821834349, 766784016),
-            make_word64(2952996808, 2566594879),
-            make_word64(3210313671, 3203337956),
-            make_word64(3336571891, 1034457026),
-            make_word64(3584528711, 2466948901),
-            make_word64(113926993, 3758326383),
-            make_word64(338241895, 168717936),
-            make_word64(666307205, 1188179964),
-            make_word64(773529912, 1546045734),
-            make_word64(1294757372, 1522805485),
-            make_word64(1396182291, 2643833823),
-            make_word64(1695183700, 2343527390),
-            make_word64(1986661051, 1014477480),
-            make_word64(2177026350, 1206759142),
-            make_word64(2456956037, 344077627),
-            make_word64(2730485921, 1290863460),
-            make_word64(2820302411, 3158454273),
-            make_word64(3259730800, 3505952657),
-            make_word64(3345764771, 106217008),
-            make_word64(3516065817, 3606008344),
-            make_word64(3600352804, 1432725776),
-            make_word64(4094571909, 1467031594),
-            make_word64(275423344, 851169720),
-            make_word64(430227734, 3100823752),
-            make_word64(506948616, 1363258195),
-            make_word64(659060556, 3750685593),
-            make_word64(883997877, 3785050280),
-            make_word64(958139571, 3318307427),
-            make_word64(1322822218, 3812723403),
-            make_word64(1537002063, 2003034995),
-            make_word64(1747873779, 3602036899),
-            make_word64(1955562222, 1575990012),
-            make_word64(2024104815, 1125592928),
-            make_word64(2227730452, 2716904306),
-            make_word64(2361852424, 442776044),
-            make_word64(2428436474, 593698344),
-            make_word64(2756734187, 3733110249),
-            make_word64(3204031479, 2999351573),
-            make_word64(3329325298, 3815920427),
-            make_word64(3391569614, 3928383900),
-            make_word64(3515267271, 566280711),
-            make_word64(3940187606, 3454069534),
-            make_word64(4118630271, 4000239992),
-            make_word64(116418474, 1914138554),
-            make_word64(174292421, 2731055270),
-            make_word64(289380356, 3203993006),
-            make_word64(460393269, 320620315),
-            make_word64(685471733, 587496836),
-            make_word64(852142971, 1086792851),
-            make_word64(1017036298, 365543100),
-            make_word64(1126000580, 2618297676),
-            make_word64(1288033470, 3409855158),
-            make_word64(1501505948, 4234509866),
-            make_word64(1607167915, 987167468),
-            make_word64(1816402316, 1246189591)
-        ]
-    }
-
-    /// SHA-512 initial hash values.
-    // local
-    fn sha512_h0() -> [Word64; 8] {
-        vec![
-            make_word64(1779033703, 4089235720),
-            make_word64(3144134277, 2227873595),
-            make_word64(1013904242, 4271175723),
-            make_word64(2773480762, 1595750129),
-            make_word64(1359893119, 2917565137),
-            make_word64(2600822924, 725511199),
-            make_word64(528734635, 4215389547),
-            make_word64(1541459225, 327033209)
-        ]
-    }
-
-    /// Pad message for SHA-512.
-    // local
-    fn sha512_pad(msg: String) -> String {
-        let ml = msg.len();
-        let ml_bits = (ml * 8);
-        let padded = concat(msg, bytes_byte(128));
-        let pl = padded.len();
-        let rem = al_mod(pl, 128);
-        let zeros_needed = if ((rem as i64) > 112) {
-            al_wrap((240 - (rem as i64)))
-        } else {
-            al_wrap((112 - (rem as i64)))
-        };
-        let padded_2 = concat(padded, zero_bytes(zeros_needed));
-        let padded_3 = concat(padded_2, bytes_u64(0), bytes_u32_be(al_div(ml_bits, 4294967296)), bytes_u32_be(al_mod(ml_bits, 4294967296)));
-        padded_3
-    }
-
-    /// Fill the 80-word message schedule, with the first 16 words loaded from the block.
-    // local
-    fn sha512_schedule(msg: String, off: i64, i: i64, w: [Word64; 80]) -> [Word64; 80] {
-        if (i == 80) {
-            w
-        } else {
-            let x = if (i < 16) {
-                get_u64_be(msg, al_wrap((off + al_wrap((i * 8)))))
-            } else {
-                word64_add(word64_add(sha512_s1(al_at(w, al_wrap((i - 2)))), al_at(w, al_wrap((i - 7)))), word64_add(sha512_s0(al_at(w, al_wrap((i - 15)))), al_at(w, al_wrap((i - 16)))))
-            };
-            sha512_schedule(msg, off, al_wrap((i + 1)), map_put(w, i, x))
-        }
-    }
-
-    /// Compress 80 rounds, then add the chaining state modulo 2^64.
-    // local
-    fn sha512_rounds(k: [Word64; 80], w: [Word64; 80], h: [Word64; 8], i: i64, a: Word64, b: Word64, c: Word64, d: Word64, e: Word64, f: Word64, g: Word64, hh: Word64) -> [Word64; 8] {
-        if (i == 80) {
-            vec![
-                word64_add(al_at(h, 0), a),
-                word64_add(al_at(h, 1), b),
-                word64_add(al_at(h, 2), c),
-                word64_add(al_at(h, 3), d),
-                word64_add(al_at(h, 4), e),
-                word64_add(al_at(h, 5), f),
-                word64_add(al_at(h, 6), g),
-                word64_add(al_at(h, 7), hh)
-            ]
-        } else {
-            let t1 = word64_add(word64_add(word64_add(hh, sha512_cap_s1(e)), sha512_ch(e, f, g)), word64_add(al_at(k, i), al_at(w, i)));
-            let t2 = word64_add(sha512_cap_s0(a), sha512_maj(a, b, c));
-            sha512_rounds(k, w, h, al_wrap((i + 1)), word64_add(t1, t2), a, b, c, word64_add(d, t1), e, f, g)
-        }
-    }
-
-    /// Walk SHA-512 blocks without copying a block or rebuilding round constants.
-    // local
-    fn sha512_loop(msg: String, off: i64, k: [Word64; 80], h: [Word64; 8]) -> String {
-        if (off >= msg.len()) {
-            concat(word64_be(al_at(h, 0)), word64_be(al_at(h, 1)), word64_be(al_at(h, 2)), word64_be(al_at(h, 3)), word64_be(al_at(h, 4)), word64_be(al_at(h, 5)), word64_be(al_at(h, 6)), word64_be(al_at(h, 7)))
-        } else {
-            let z = make_word64(0, 0);
-            let w = sha512_schedule(msg, off, 0, vec![
-                z,
-                z,
-                z,
-                z,
-                z,
-                z,
-                z,
-                z,
-                z,
-                z,
-                z,
-                z,
-                z,
-                z,
-                z,
-                z,
-                z,
-                z,
-                z,
-                z,
-                z,
-                z,
-                z,
-                z,
-                z,
-                z,
-                z,
-                z,
-                z,
-                z,
-                z,
-                z,
-                z,
-                z,
-                z,
-                z,
-                z,
-                z,
-                z,
-                z,
-                z,
-                z,
-                z,
-                z,
-                z,
-                z,
-                z,
-                z,
-                z,
-                z,
-                z,
-                z,
-                z,
-                z,
-                z,
-                z,
-                z,
-                z,
-                z,
-                z,
-                z,
-                z,
-                z,
-                z,
-                z,
-                z,
-                z,
-                z,
-                z,
-                z,
-                z,
-                z,
-                z,
-                z,
-                z,
-                z,
-                z,
-                z,
-                z,
-                z
-            ]);
-            sha512_loop(msg, al_wrap((off + 128)), k, sha512_rounds(k, w, h, 0, al_at(h, 0), al_at(h, 1), al_at(h, 2), al_at(h, 3), al_at(h, 4), al_at(h, 5), al_at(h, 6), al_at(h, 7)))
-        }
+        derive_secret_impl(secret, label, messages)
     }
 
     /// Compute the raw, 64-byte SHA-512 digest.
     pub fn sha512(msg: String) -> String {
-        sha512_loop(sha512_pad(msg), 0, sha512_k(), sha512_h0())
-    }
-
-    /// Twice the Edwards constant, used in the extended-coordinate addition formula.
-    // local
-    fn ed_d2() -> Field {
-        (vec![
-            61785,
-            4953,
-            108261,
-            56698,
-            15125,
-            54292,
-            98386,
-            24577,
-            62417,
-            31095,
-            25504,
-            105699,
-            93695,
-            52962,
-            36891
-        ]).clone()
-    }
-
-    /// Ed25519 curve constant d = -121665 / 121666 mod p.
-    // local
-    fn ed_d() -> Field {
-        (vec![
-            96419,
-            68012,
-            54130,
-            93885,
-            7562,
-            27146,
-            114729,
-            77824,
-            96744,
-            15547,
-            78288,
-            118385,
-            46847,
-            92017,
-            83981
-        ]).clone()
-    }
-
-    /// Ed25519 base point y coordinate (4/5 mod p).
-    // local
-    fn ed_by() -> Field {
-        (vec![
-            26200,
-            78643,
-            104857,
-            52428,
-            26214,
-            78643,
-            104857,
-            52428,
-            26214,
-            78643,
-            104857,
-            52428,
-            26214,
-            78643,
-            104857
-        ]).clone()
-    }
-
-    /// RFC 8032 square root of -1, used when the first root candidate has the opposite square.
-    // local
-    fn ed_sqrt_minus_one() -> Field {
-        (vec![
-            41136,
-            107783,
-            100041,
-            71837,
-            65095,
-            13673,
-            68704,
-            85598,
-            130007,
-            19614,
-            54080,
-            123237,
-            64541,
-            74754,
-            44556
-        ]).clone()
+        sha512_impl(msg)
     }
 
     /// Compute v^((p-5)/8) using 251 squares and 11 general products.
@@ -2649,38 +1372,10 @@ pub mod acr_tls {
         fp_mul(fp_squares(head(fp_chain250(v)), 2), v)
     }
 
-    /// Ed25519 base point x coordinate.
-    // local
-    fn ed_bx() -> Field {
-        (vec![
-            120090,
-            18322,
-            101208,
-            22826,
-            23163,
-            66729,
-            45853,
-            47314,
-            120540,
-            71934,
-            10552,
-            32728,
-            55013,
-            112286,
-            34212
-        ]).clone()
-    }
-
     /// Ed25519 base point in extended coordinates (x, y, z, t).
     // local
     fn ed_b() -> Vec<Field> {
         vec![ed_bx(), ed_by(), fp_small(1), fp_mul(ed_bx(), ed_by())]
-    }
-
-    /// Ed25519 identity point.
-    // local
-    fn ed_identity() -> Vec<Field> {
-        vec![fp_small(0), fp_small(1), fp_small(1), fp_small(0)]
     }
 
     /// Ed25519 extended point addition.
@@ -2728,17 +1423,6 @@ pub mod acr_tls {
         vec![fp_mul(e, f), fp_mul(g, h), fp_mul(f, g), fp_mul(e, h)]
     }
 
-    /// Copy the four 15-limb coordinates of one point into its 60-limb slot of a flat table.
-    // local
-    fn ed_table_store(tbl: [i64; 960], pt: Vec<Field>, base: i64, i: i64) -> [i64; 960] {
-        if (i == 60) {
-            tbl
-        } else {
-            let tbl_2: [i64; 960] = map_put(tbl, al_wrap((base + i)), al_vec_ref(nth(al_wrap(al_div(i, 15)), pt), al_mod(i, 15)));
-            ed_table_store(tbl_2, pt, base, al_wrap((i + 1)))
-        }
-    }
-
     /// Append [j]P for j = 2..15, doubling once and then adding the base point to the previous entry.
     // local
     fn ed_table_fill(tbl: [i64; 960], p: Vec<Field>, prev: Vec<Field>, j: i64) -> [i64; 960] {
@@ -2757,56 +1441,6 @@ pub mod acr_tls {
         let tbl: [i64; 960] = ed_table_store(vec![0; (960) as usize], ed_identity(), 0, 0);
         let tbl_2: [i64; 960] = ed_table_store(tbl, p, 60, 0);
         ed_table_fill(tbl_2, p, p, 2)
-    }
-
-    /// Build all-ones/all-zero masks for a secret digit with arithmetic only, so no entry choice branches.
-    // local
-    fn ed_digit_masks(digit: i64, m: [i64; 16], j: i64) -> [i64; 16] {
-        if (j == 16) {
-            m
-        } else {
-            let m_2: [i64; 16] = map_put(m, j, al_wrap((0 - ((al_wrap(((j ^ digit) - 1)) >> 8) & 1))));
-            ed_digit_masks(digit, m_2, al_wrap((j + 1)))
-        }
-    }
-
-    /// OR one limb of every table entry under its mask; all sixteen entries are read for every digit.
-    // local
-    fn ed_table_limb(tbl: [i64; 960], masks: [i64; 16], off: i64, j: i64, acc: i64) -> i64 {
-        if (j == 16) {
-            acc
-        } else {
-            ed_table_limb(tbl, masks, al_wrap((off + 60)), al_wrap((j + 1)), (acc | (al_vec_ref(masks, j) & al_vec_ref(tbl, off))))
-        }
-    }
-
-    /// Materialize coordinate c of the selected entry, either under masks or (masks nil) by direct index.
-    // local
-    fn ed_table_coord(tbl: [i64; 960], masks: Option<[i64; 16]>, digit: i64, c: i64, v: [i64; 15], i: i64) -> Field {
-        if (i == 15) {
-            v
-        } else {
-            let off = al_wrap((al_wrap((c * 15)) + i));
-            let x = if masks.is_none() {
-                al_vec_ref(tbl, al_wrap((al_wrap((digit * 60)) + off)))
-            } else {
-                ed_table_limb(tbl, masks, off, 0, 0)
-            };
-            let v_2: [i64; 15] = map_put(v, i, x);
-            ed_table_coord(tbl, masks, digit, c, v_2, al_wrap((i + 1)))
-        }
-    }
-
-    /// Read [digit]P; secret digits use the constant-time masked scan, public ones a direct index.
-    // local
-    fn ed_table_entry(tbl: [i64; 960], digit: i64, secret: bool) -> Vec<Field> {
-        let masks = (if al_truthy(&(secret)) { ed_digit_masks(digit, vec![0; (16) as usize], 0) } else { None });
-        vec![
-            ed_table_coord(tbl, masks, digit, 0, vec![0; (15) as usize], 0),
-            ed_table_coord(tbl, masks, digit, 1, vec![0; (15) as usize], 0),
-            ed_table_coord(tbl, masks, digit, 2, vec![0; (15) as usize], 0),
-            ed_table_coord(tbl, masks, digit, 3, vec![0; (15) as usize], 0)
-        ]
     }
 
     /// Four dedicated doublings and one complete addition per nibble, from the top nibble down, for every scalar.
@@ -2869,42 +1503,35 @@ pub mod acr_tls {
 
     /// Decode 32-byte compressed Ed25519 point; returns nil on invalid encoding.
     // local
-    fn ed_decode_point(s: String) -> Option<Vec<Field>> {
-        let raw_y = concat((&s[0..31] /* approximate: byte-string sub, panics off a UTF-8 boundary */), bytes_byte((al_at(s, 31) & 127)));
-        let y = fp_load(raw_y, 0, vec![0; (15) as usize]);
-        let x_sign = (al_at(s, 31) & 128);
-        if (!(raw_y == fp_to_bytes(y))) {
-            None
-        } else {
-            let y2 = fp_mul(y, y);
-            let num = fp_sub(y2, fp_small(1));
-            let den = fp_add(fp_mul(ed_d(), y2), fp_small(1));
-            let v2 = fp_mul(den, den);
-            let v3 = fp_mul(v2, den);
-            let v7 = fp_mul(fp_mul(v3, v3), den);
-            let x = fp_mul(fp_mul(num, v3), ed_pow22523(fp_mul(num, v7)));
-            let check = fp_mul(den, fp_mul(x, x));
-            let x_2 = (if al_truthy(&(fp_eq(check, num))) { x } else { (if al_truthy(&(fp_eq(check, fp_sub(fp_small(0), num)))) { fp_mul(x, ed_sqrt_minus_one()) } else { None }) });
-            if x_2.is_none() {
-                None
-            } else if (al_truthy(&(fp_eq(x_2, fp_small(0)))) && (!(x_sign == 0))) {
+    fn ed_decode_point(s: String) -> P {
+        let result = {
+            let raw_y = concat((&s[0..31] /* approximate: byte-string sub, panics off a UTF-8 boundary */), bytes_byte((al_at(s, 31) & 127)));
+            let y = fp_load(raw_y, 0, vec![0; (15) as usize]);
+            let x_sign = (al_at(s, 31) & 128);
+            if (!(raw_y == fp_to_bytes(y))) {
                 None
             } else {
-                let x_3 = (if (((al_at(fp_to_bytes(x_2), 0) & 1) == 0) && (!(x_sign == 0))) { fp_sub(fp_small(0), x_2) } else { (if (((al_at(fp_to_bytes(x_2), 0) & 1) == 1) && (x_sign == 0)) { fp_sub(fp_small(0), x_2) } else { x_2 }) });
-                vec![x_3, y, fp_small(1), fp_mul(x_3, y)]
+                let y2 = fp_mul(y, y);
+                let num = fp_sub(y2, fp_small(1));
+                let den = fp_add(fp_mul(ed_d(), y2), fp_small(1));
+                let v2 = fp_mul(den, den);
+                let v3 = fp_mul(v2, den);
+                let v7 = fp_mul(fp_mul(v3, v3), den);
+                let x = fp_mul(fp_mul(num, v3), ed_pow22523(fp_mul(num, v7)));
+                let check = fp_mul(den, fp_mul(x, x));
+                let x_2 = (if al_truthy(&(fp_eq(check, num))) { x } else { (if al_truthy(&(fp_eq(check, fp_sub(fp_small(0), num)))) { fp_mul(x, ed_sqrt_minus_one()) } else { None }) });
+                if x_2.is_none() {
+                    None
+                } else if (al_truthy(&(fp_eq(x_2, fp_small(0)))) && (!(x_sign == 0))) {
+                    None
+                } else {
+                    let x_3 = (if (((al_at(fp_to_bytes(x_2), 0) & 1) == 0) && (!(x_sign == 0))) { fp_sub(fp_small(0), x_2) } else { (if (((al_at(fp_to_bytes(x_2), 0) & 1) == 1) && (x_sign == 0)) { fp_sub(fp_small(0), x_2) } else { x_2 }) });
+                    vec![x_3, y, fp_small(1), fp_mul(x_3, y)]
+                }
             }
-        }
-    }
-
-    /// Expand Ed25519 secret: returns (cons scalar prefix).
-    // local
-    fn ed_expand_secret(seed: String) -> (String, String) {
-        let h = sha512(seed);
-        let a_bytes = (&h[0..32] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-        let b0 = (al_at(a_bytes, 0) & 248);
-        let b31 = ((al_at(a_bytes, 31) & 63) | 64);
-        let a = concat(bytes_byte(b0), (&a_bytes[1..31] /* approximate: byte-string sub, panics off a UTF-8 boundary */), bytes_byte(b31));
-        cons(a, (&h[32..64] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
+        };
+        debug_assert!(al_truthy(&(vec![field])));
+        result
     }
 
     /// Compute Ed25519 public key from seed with the constant-time base-point multiplication.
@@ -2913,12 +1540,6 @@ pub mod acr_tls {
         let expanded = ed_expand_secret(seed);
         let a = head(expanded);
         ed_encode_point(ed_scalarmult(a, ed_table(ed_b()), true))
-    }
-
-    /// Reduce the 64-byte little-endian hash modulo the group order.
-    // local
-    fn ed_hash_to_scalar(h: String) -> String {
-        decimal_to_le32((al_mod((((le32_decimal((&h[0..32] /* approximate: byte-string sub, panics off a UTF-8 boundary */))) as i64) + (compile_error!("Alien integer literal 115792089237316195423570985008687907853269984665640564039457584007913129639936 exceeds the Rust view's i128 range") * ((le32_decimal((&h[32..64] /* approximate: byte-string sub, panics off a UTF-8 boundary */))) as i64))), compile_error!("Alien integer literal 7237005577332262213973186563042994240857116359379907606001950938285454250989 exceeds the Rust view's i128 range"))).to_string())
     }
 
     /// Sign a message with Ed25519 (returns 64-byte signature). Both secret scalar multiplications
@@ -2994,747 +1615,36 @@ pub mod acr_tls {
         }
     }
 
-    /// Multiply a nonnegative decimal string by 256 and add one byte using fixnum digits.
-    // local
-    fn decimal_mul_byte_loop(s: String, i: i64, carry: i64, acc: String) -> String {
-        if (i < 0) {
-            if (carry == 0) {
-                acc
-            } else {
-                concat(carry.to_string(), acc)
-            }
-        } else {
-            let v = al_wrap((al_wrap((al_wrap((al_at(s, i) - 48)) * 256)) + carry));
-            let digit = al_mod(v, 10);
-            decimal_mul_byte_loop(s, al_wrap((i - 1)), al_wrap(al_div(v, 10)), concat(bytes_byte(al_wrap((48 + digit))), acc))
-        }
-    }
-
-    /// Decode bytes to a decimal string so arbitrary integers never cross a typed boundary.
-    // local
-    fn be_to_decimal_loop(s: String, i: i64, v: String) -> String {
-        if (i >= s.len()) {
-            v
-        } else {
-            be_to_decimal_loop(s, al_wrap((i + 1)), decimal_mul_byte_loop(v, al_wrap((v.len() - 1)), al_at(s, i), ""))
-        }
-    }
-
-    /// Emit fixed-width bytes while carrying the exact value as a decimal string.
-    // local
-    fn int_string_to_be_loop(v: String, n: i64, acc: Vec<String>) -> String {
-        if (n == 0) {
-            bytes_concat(acc)
-        } else {
-            let number = (v as i64);
-            int_string_to_be_loop((al_div(number, 256)).to_string(), al_wrap((n - 1)), cons(bytes_byte(((al_mod(number, 256)) as i64)), acc))
-        }
-    }
-
-    /// Count significant bits while carrying the exact value as decimal text.
-    // local
-    fn int_bit_length(v: String, n: i64) -> i64 {
-        let number = (v as i64);
-        if (number == 0) {
-            n
-        } else {
-            int_bit_length((al_div(number, 2)).to_string(), al_wrap((n + 1)))
-        }
-    }
-
-    /// Binary modular exponentiation with exact state serialized across recursive calls.
-    // local
-    fn mod_pow_loop(base_str: String, exp_str: String, m_str: String, acc_str: String) -> String {
-        let base = (base_str as i64);
-        let exp = (exp_str as i64);
-        let m = (m_str as i64);
-        let acc = (acc_str as i64);
-        if (exp == 0) {
-            acc_str
-        } else {
-            mod_pow_loop((al_mod((base * base), m)).to_string(), (al_div(exp, 2)).to_string(), m_str, (if (al_mod(exp, 2) == 1) { al_mod((acc * base), m) } else { acc }).to_string())
-        }
-    }
-
-    /// Jacobian P-256 point. Decimal coordinates keep BigInts out of typed fields: each function parses the coordinates
-    /// it needs into local exact integers and binds the field prime p (115792...) or the group order n locally.
-    pub struct P256Point {
-        pub x: String,
-        pub y: String,
-        pub z: String,
-    }
-
-    pub fn make_p256point(x: String, y: String, z: String) -> P256Point {
-        P256Point { x, y, z }
-    }
-
-    /// Return the P-256 identity point.
-    // local
-    fn p256_infinity() -> P256Point {
-        make_p256point("0", "1", "0")
-    }
-
-    /// Double a Jacobian point using the a=-3 formulas from SEC 1.
-    // local
-    fn p256_double(p: P256Point) -> P256Point {
-        let y = (p256point_y(p) as i64);
-        let z = (p256point_z(p) as i64);
-        if ((z == 0) || (y == 0)) {
-            p256_infinity()
-        } else {
-            let pp = compile_error!("Alien integer literal 115792089210356248762697446949407573530086143415290314195533631308867097853951 exceeds the Rust view's i128 range");
-            let x = (p256point_x(p) as i64);
-            let yy = al_mod((y * y), pp);
-            let yyyy = al_mod((yy * yy), pp);
-            let zz = al_mod((z * z), pp);
-            let s = al_mod((4 * (x * yy)), pp);
-            let m = al_mod((3 * (al_mod((x - zz), pp) * al_mod((x + zz), pp))), pp);
-            let nx = al_mod(((m * m) - (2 * s)), pp);
-            let ny = al_mod(((m * al_mod((s - nx), pp)) - (8 * yyyy)), pp);
-            let nz = al_mod((2 * (y * z)), pp);
-            make_p256point(nx.to_string(), ny.to_string(), nz.to_string())
-        }
-    }
-
-    /// Add two Jacobian points, handling identity, equality and opposite points explicitly.
-    // local
-    fn p256_add(p: P256Point, q: P256Point) -> P256Point {
-        let pz = (p256point_z(p) as i64);
-        let qz = (p256point_z(q) as i64);
-        if (pz == 0) {
-            q
-        } else if (qz == 0) {
-            p
-        } else {
-            let pp = compile_error!("Alien integer literal 115792089210356248762697446949407573530086143415290314195533631308867097853951 exceeds the Rust view's i128 range");
-            let z1z1 = al_mod((pz * pz), pp);
-            let z2z2 = al_mod((qz * qz), pp);
-            let u1 = al_mod(((p256point_x(p) as i64) * z2z2), pp);
-            let u2 = al_mod(((p256point_x(q) as i64) * z1z1), pp);
-            let s1 = al_mod(((p256point_y(p) as i64) * (qz * z2z2)), pp);
-            let s2 = al_mod(((p256point_y(q) as i64) * (pz * z1z1)), pp);
-            if (u1 == u2) {
-                if (s1 == s2) {
-                    p256_double(p)
-                } else {
-                    p256_infinity()
-                }
-            } else {
-                let h = al_mod((u2 - u1), pp);
-                let r = al_mod((s2 - s1), pp);
-                let hh = al_mod((h * h), pp);
-                let hhh = al_mod((h * hh), pp);
-                let v = al_mod((u1 * hh), pp);
-                let nx = al_mod((((r * r) - hhh) - (2 * v)), pp);
-                let ny = al_mod(((r * al_mod((v - nx), pp)) - (s1 * hhh)), pp);
-                let nz = al_mod((h * (pz * qz)), pp);
-                make_p256point(nx.to_string(), ny.to_string(), nz.to_string())
-            }
-        }
-    }
-
-    /// Multiply a public P-256 point with double-and-add using a serialized scalar.
-    // local
-    fn p256_mul_loop(k_str: String, p: P256Point, acc: P256Point) -> P256Point {
-        let k = (k_str as i64);
-        if (k == 0) {
-            acc
-        } else {
-            p256_mul_loop((al_div(k, 2)).to_string(), p256_double(p), (if (al_mod(k, 2) == 1) { p256_add(acc, p) } else { acc }))
-        }
-    }
-
-    /// Convert a non-infinity Jacobian x coordinate to serialized affine form.
-    // local
-    fn p256_affine_x(p: P256Point) -> String {
-        let pp = compile_error!("Alien integer literal 115792089210356248762697446949407573530086143415290314195533631308867097853951 exceeds the Rust view's i128 range");
-        let zi = ((mod_pow_loop((al_mod((p256point_z(p) as i64), pp)).to_string(), (pp - 2).to_string(), pp.to_string(), "1")) as i64);
-        let zi2 = al_mod((zi * zi), pp);
-        (al_mod(((p256point_x(p) as i64) * zi2), pp)).to_string()
-    }
-
-    /// Validate and decode an uncompressed SEC1 P-256 public point.
-    // local
-    fn p256_decode_public(wire: String) -> Option<P256Point> {
-        if ((!(wire.len() == 65)) || (!(al_at(wire, 0) == 4))) {
-            None
-        } else {
-            let pp = compile_error!("Alien integer literal 115792089210356248762697446949407573530086143415290314195533631308867097853951 exceeds the Rust view's i128 range");
-            let x = ((be_to_decimal_loop((&wire[1..33] /* approximate: byte-string sub, panics off a UTF-8 boundary */), 0, "0")) as i64);
-            let y = ((be_to_decimal_loop((&wire[33..65] /* approximate: byte-string sub, panics off a UTF-8 boundary */), 0, "0")) as i64);
-            if ((x >= pp) ||
-                (y >= pp) ||
-                (!(al_mod((y * y), pp) == al_mod(((((x * x) * x) - (3 * x)) + compile_error!("Alien integer literal 41058363725152142129326129780047268409114441015993725554835256314039467401291 exceeds the Rust view's i128 range")), pp)))) {
-                None
-            } else {
-                make_p256point(x.to_string(), y.to_string(), "1")
-            }
-        }
-    }
-
-    /// Parse one canonical positive DER INTEGER and return its value and next offset.
-    // local
-    fn der_positive_integer(s: String, off: i64, end: i64) -> Option<(String, i64)> {
-        if ((al_wrap((off + 2)) > end) || (!(al_at(s, off) == 2))) {
-            None
-        } else {
-            let n = al_at(s, al_wrap((off + 1)));
-            let start = al_wrap((off + 2));
-            let next = al_wrap((start + n));
-            if ((n == 0) ||
-                (n >= 128) ||
-                (next > end) ||
-                (!((al_at(s, start) & 128) == 0)) ||
-                ((n > 1) && (al_at(s, start) == 0) && ((al_at(s, al_wrap((start + 1))) & 128) == 0))) {
-                None
-            } else {
-                cons(
-                    ((be_to_decimal_loop((&s[start..next] /* approximate: byte-string sub, panics off a UTF-8 boundary */), 0, "0")) as i64).to_string(),
-                    next
-                )
-            }
-        }
-    }
-
-    /// Parse a strict ECDSA-Sig-Value SEQUENCE containing exactly canonical r and s.
-    // local
-    fn ecdsa_der_rs(sig: String) -> Option<(String, String)> {
-        if ((sig.len() < 6) ||
-            (!(al_at(sig, 0) == 48)) ||
-            (!(al_at(sig, 1) == al_wrap((sig.len() - 2)))) ||
-            (sig.len() >= 128)) {
-            None
-        } else {
-            let r = der_positive_integer(sig, 2, sig.len());
-            if r.is_none() {
-                None
-            } else {
-                let s = der_positive_integer(sig, tail(r), sig.len());
-                if (s.is_none() || (!(tail(s) == sig.len()))) {
-                    None
-                } else {
-                    cons(head(r), head(s))
-                }
-            }
-        }
-    }
-
     /// Verify ASN.1 DER ECDSA-P256-SHA256 with strict point, scalar and integer validation (n is the group order).
     pub fn ecdsa_p256_verify(public_key: String, msg: String, signature: String) -> bool {
-        let q = p256_decode_public(public_key);
-        let rs = ecdsa_der_rs(signature);
-        if (q.is_none() || rs.is_none()) {
-            None
-        } else {
-            let pn = compile_error!("Alien integer literal 115792089210356248762697446949407573529996955224135760342422259061068512044369 exceeds the Rust view's i128 range");
-            let r = (head(rs) as i64);
-            let s = (tail(rs) as i64);
-            if ((r <= 0) || (r >= pn) || (s <= 0) || (s >= pn)) {
-                None
-            } else {
-                let w = ((mod_pow_loop((al_mod(s, pn)).to_string(), (pn - 2).to_string(), pn.to_string(), "1")) as i64);
-                let z = ((be_to_decimal_loop(sha256(msg), 0, "0")) as i64);
-                let u1 = al_mod((z * w), pn);
-                let u2 = al_mod((r * w), pn);
-                let g = make_p256point(
-                    "48439561293906451759052585252797914202762949526041747995844080717082404635286",
-                    "36134250956749795798585127919587881956611106672985015071877198253568414405109",
-                    "1"
-                );
-                let rpoint = p256_add(p256_mul_loop(u1.to_string(), g, p256_infinity()), p256_mul_loop(u2.to_string(), q, p256_infinity()));
-                ((!((p256point_z(rpoint) as i64) == 0)) && (al_mod((p256_affine_x(rpoint) as i64), pn) == r))
-            }
-        }
-    }
-
-    /// The NIST P-256 base point G in Jacobian form.
-    // local
-    fn p256_generator() -> P256Point {
-        make_p256point(
-            "48439561293906451759052585252797914202762949526041747995844080717082404635286",
-            "36134250956749795798585127919587881956611106672985015071877198253568414405109",
-            "1"
-        )
-    }
-
-    /// Montgomery ladder over the 33-byte big-endian scalar kb from bit i down to 0, keeping r1 = r0 + G.
-    /// Each step performs exactly one add and one double whatever the bit, so the step sequence is fixed.
-    // local
-    fn p256_ladder(kb: String, i: i64, r0: P256Point, r1: P256Point) -> P256Point {
-        if (i < 0) {
-            r0
-        } else {
-            let bit = ((al_at(kb, al_wrap((32 - (i >> 3)))) >> ((i & 7) & 63)) & 1);
-            let sum_2 = p256_add(r0, r1);
-            let dbl = p256_double((if (bit == 1) { r1 } else { r0 }));
-            if (bit == 1) {
-                p256_ladder(kb, al_wrap((i - 1)), sum_2, dbl)
-            } else {
-                p256_ladder(kb, al_wrap((i - 1)), dbl, sum_2)
-            }
-        }
-    }
-
-    /// Multiply G by a secret scalar 1 <= k < n given as 32 bytes. k + n (or k + 2n) lies in [2^256, 2^257) and is
-    /// congruent to k, so every signature runs 257 ladder steps whatever the leading zero bits of k (n is the order).
-    // local
-    fn p256_mul_base_secret(kb: String) -> P256Point {
-        let pn = compile_error!("Alien integer literal 115792089210356248762697446949407573529996955224135760342422259061068512044369 exceeds the Rust view's i128 range");
-        let k1 = (((be_to_decimal_loop(kb, 0, "0")) as i64) + pn);
-        let k2 = if (k1 < compile_error!("Alien integer literal 115792089237316195423570985008687907853269984665640564039457584007913129639936 exceeds the Rust view's i128 range")) {
-            (k1 + pn)
-        } else {
-            k1
-        };
-        p256_ladder(int_string_to_be_loop(k2.to_string(), 33, None), 255, p256_generator(), p256_double(p256_generator()))
-    }
-
-    /// Encode a non-infinity Jacobian point as an uncompressed 65-byte SEC1 point (p is the field prime).
-    // local
-    fn p256_encode_affine(p: P256Point) -> String {
-        let pp = compile_error!("Alien integer literal 115792089210356248762697446949407573530086143415290314195533631308867097853951 exceeds the Rust view's i128 range");
-        let zi = ((mod_pow_loop((al_mod((p256point_z(p) as i64), pp)).to_string(), (pp - 2).to_string(), pp.to_string(), "1")) as i64);
-        let zi2 = al_mod((zi * zi), pp);
-        let zi3 = al_mod((zi2 * zi), pp);
-        concat(bytes_byte(4), int_string_to_be_loop((al_mod(((p256point_x(p) as i64) * zi2), pp)).to_string(), 32, None), int_string_to_be_loop((al_mod(((p256point_y(p) as i64) * zi3), pp)).to_string(), 32, None))
-    }
-
-    /// A usable P-256 private scalar is exactly 32 big-endian bytes encoding 1 <= d < n.
-    // local
-    fn p256_scalar_ok(d: String) -> bool {
-        if (d.len() == 32) {
-            {
-                let v = ((be_to_decimal_loop(d, 0, "0")) as i64);
-                (
-                    (v > 0) &&
-                    (v < compile_error!("Alien integer literal 115792089210356248762697446949407573529996955224135760342422259061068512044369 exceeds the Rust view's i128 range"))
-                )
-            }
-        } else {
-            None
-        }
+        ecdsa_p256_verify_impl(public_key, msg, signature)
     }
 
     /// Derive the uncompressed SEC1 public point d*G for a 32-byte P-256 private key, or nil if d is out of range.
     pub fn ecdsa_p256_public_key(private_key: String) -> Option<String> {
-        if (!al_truthy(&(p256_scalar_ok(private_key)))) {
-            None
-        } else {
-            p256_encode_affine(p256_mul_base_secret(private_key))
-        }
-    }
-
-    /// Minimal positive DER INTEGER for a 32-byte unsigned big-endian value (zero bytes stripped from i).
-    // local
-    fn der_uint32_bytes(v: String, i: i64) -> String {
-        if ((i < 31) && (al_at(v, i) == 0)) {
-            der_uint32_bytes(v, al_wrap((i + 1)))
-        } else if (al_at(v, i) >= 128) {
-            der_wrap(2, concat(bytes_byte(0), (&v[i..32] /* approximate: byte-string sub, panics off a UTF-8 boundary */)))
-        } else {
-            der_wrap(2, (&v[i..32] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
-        }
-    }
-
-    /// One ECDSA attempt with nonce bytes kb (1 <= k < n): DER ECDSA-Sig-Value, or nil if r or s is zero.
-    // local
-    fn ecdsa_p256_sign_with(d_bytes: String, z_bytes: String, kb: String) -> Option<String> {
-        let pn = compile_error!("Alien integer literal 115792089210356248762697446949407573529996955224135760342422259061068512044369 exceeds the Rust view's i128 range");
-        let d = ((be_to_decimal_loop(d_bytes, 0, "0")) as i64);
-        let z = ((be_to_decimal_loop(z_bytes, 0, "0")) as i64);
-        let k = ((be_to_decimal_loop(kb, 0, "0")) as i64);
-        let r = al_mod((p256_affine_x(p256_mul_base_secret(kb)) as i64), pn);
-        let s = al_mod((((mod_pow_loop((al_mod(k, pn)).to_string(), (pn - 2).to_string(), pn.to_string(), "1")) as i64) * (z + (r * d))), pn);
-        if ((r == 0) || (s == 0)) {
-            None
-        } else {
-            der_seq(concat(der_uint32_bytes(int_string_to_be_loop(r.to_string(), 32, None), 0), der_uint32_bytes(int_string_to_be_loop(s.to_string(), 32, None), 0)))
-        }
-    }
-
-    /// RFC 6979 3.2 step h for qlen = hlen = 256: T = V = HMAC_K(V); sign when 1 <= T < n and r, s are
-    /// nonzero, else K = HMAC_K(V || 0x00), V = HMAC_K(V) and retry (bounded; failure is astronomically rare).
-    // local
-    fn ecdsa_rfc6979_loop(d: String, z: String, kk: String, v0: String, tries: i64) -> Option<String> {
-        if (tries <= 0) {
-            None
-        } else {
-            let v = hmac_sha256(kk, v0);
-            let sig = (if al_truthy(&(p256_scalar_ok(v))) { ecdsa_p256_sign_with(d, z, v) } else { None });
-            if (!sig.is_none()) {
-                sig
-            } else {
-                let kk2 = hmac_sha256(kk, concat(v, bytes_byte(0)));
-                ecdsa_rfc6979_loop(d, z, kk2, hmac_sha256(kk2, v), al_wrap((tries - 1)))
-            }
-        }
+        ecdsa_p256_public_key_impl(private_key)
     }
 
     /// Deterministic ECDSA-P256-SHA256 (RFC 6979) returning a DER signature, or nil for a private key
     /// outside 1 <= d < n. The hash is reduced mod n (bits2octets) before seeding HMAC-DRBG.
     pub fn ecdsa_p256_sign(private_key: String, msg: String) -> Option<String> {
-        if (!al_truthy(&(p256_scalar_ok(private_key)))) {
-            None
-        } else {
-            let h1 = int_string_to_be_loop((al_mod(((be_to_decimal_loop(sha256(msg), 0, "0")) as i64), compile_error!("Alien integer literal 115792089210356248762697446949407573529996955224135760342422259061068512044369 exceeds the Rust view's i128 range"))).to_string(), 32, None);
-            let one = bytes_u64(72340172838076673);
-            let v0 = concat(one, one, one, one);
-            let k1 = hmac_sha256(zero_bytes(32), concat(v0, bytes_byte(0), private_key, h1));
-            let v1 = hmac_sha256(k1, v0);
-            let k2 = hmac_sha256(k1, concat(v1, bytes_byte(1), private_key, h1));
-            ecdsa_rfc6979_loop(private_key, h1, k2, hmac_sha256(k2, v1), 64)
-        }
-    }
-
-    /// DER OID value octets for id-ecPublicKey (1.2.840.10045.2.1).
-    // local
-    fn oid_ec_public_key() -> String {
-        concat(bytes_byte(42), bytes_byte(134), bytes_byte(72), bytes_byte(206), bytes_byte(61), bytes_byte(2), bytes_byte(1))
-    }
-
-    /// DER OID value octets for prime256v1 / secp256r1 (1.2.840.10045.3.1.7).
-    // local
-    fn oid_prime256v1() -> String {
-        concat(bytes_byte(42), bytes_byte(134), bytes_byte(72), bytes_byte(206), bytes_byte(61), bytes_byte(3), bytes_byte(1), bytes_byte(7))
-    }
-
-    /// True when tlv is an OID TLV whose value octets equal oid.
-    // local
-    fn der_tlv_oid_is(der: String, tlv: Option<Vec<i64>>, oid: String) -> bool {
-        (
-            (!tlv.is_none()) &&
-            (
-                (nth(0, tlv) == 6) &&
-                ((&der[nth(1, tlv)..nth(2, tlv)] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == oid)
-            )
-        )
-    }
-
-    /// Check optional ECPrivateKey [1] publicKey: absent, or a BIT STRING holding exactly d*G.
-    // local
-    fn sec1_public_ok(der: String, tlv: Option<Vec<i64>>, end: i64, d: String) -> bool {
-        if tlv.is_none() {
-            true
-        } else if ((!(nth(0, tlv) == 161)) || (!(nth(3, tlv) == end))) {
-            None
-        } else {
-            let bits = der_read_tlv(der, nth(1, tlv), nth(2, tlv));
-            (
-                (!bits.is_none()) &&
-                (
-                    (nth(0, bits) == 3) &&
-                    (
-                        (nth(3, bits) == nth(2, tlv)) &&
-                        (
-                            (al_wrap((nth(2, bits) - nth(1, bits))) == 66) &&
-                            (
-                                (al_at(der, nth(1, bits)) == 0) &&
-                                ((&der[al_wrap((nth(1, bits) + 1))..nth(2, bits)] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == ecdsa_p256_public_key(d))
-                            )
-                        )
-                    )
-                )
-            )
-        }
-    }
-
-    /// Parse a SEC 1 ECPrivateKey spanning der[start..end) on prime256v1: version 1, a 32-byte scalar in
-    /// [1, n), optional [0] curve (required unless curve-known) and optional [1] matching public key.
-    // local
-    fn parse_sec1_p256(der: String, start: i64, end: i64, curve_known: bool) -> Option<String> {
-        let seq = der_read_tlv(der, start, end);
-        let ok_seq = ((!seq.is_none()) && ((nth(0, seq) == 48) && (nth(3, seq) == end)));
-        let ver = (if al_truthy(&(ok_seq)) { der_read_tlv(der, nth(1, seq), nth(2, seq)) } else { None });
-        let ok_ver = (
-            (!ver.is_none()) &&
-            (
-                (nth(0, ver) == 2) &&
-                ((al_wrap((nth(2, ver) - nth(1, ver))) == 1) && (al_at(der, nth(1, ver)) == 1))
-            )
-        );
-        let key = (if al_truthy(&(ok_ver)) { der_read_tlv(der, nth(3, ver), nth(2, seq)) } else { None });
-        if (key.is_none() || (!(nth(0, key) == 4)) || (!(al_wrap((nth(2, key) - nth(1, key))) == 32))) {
-            None
-        } else {
-            let d = (&der[nth(1, key)..nth(2, key)] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-            let stop = nth(2, seq);
-            let after_key = nth(3, key);
-            let t0 = (if (after_key == stop) { None } else { der_read_tlv(der, after_key, stop) });
-            let params = (if ((!t0.is_none()) && (nth(0, t0) == 160)) { t0 } else { None });
-            let after_params = (if params.is_none() { after_key } else { nth(3, params) });
-            let t1 = (if (after_params == stop) { None } else { der_read_tlv(der, after_params, stop) });
-            let curve = (if params.is_none() { None } else { der_read_tlv(der, nth(1, params), nth(2, params)) });
-            let curve_ok = if params.is_none() {
-                curve_known
-            } else {
-                if al_truthy(&(der_tlv_oid_is(der, curve, oid_prime256v1()))) {
-                    (nth(3, curve) == nth(2, params))
-                } else {
-                    None
-                }
-            };
-            if (((after_params == stop) || (!t1.is_none())) &&
-                al_truthy(&(curve_ok)) &&
-                al_truthy(&(p256_scalar_ok(d))) &&
-                al_truthy(&(sec1_public_ok(der, t1, stop, d)))) {
-                d
-            } else {
-                None
-            }
-        }
-    }
-
-    /// Parse a PKCS #8 PrivateKeyInfo for Ed25519 (32-byte CurvePrivateKey) or id-ecPublicKey on prime256v1.
-    // local
-    fn parse_pkcs8_key(der: String) -> Option<(Symbol, String)> {
-        let seq = der_read_tlv(der, 0, der.len());
-        let ok_seq = ((!seq.is_none()) && ((nth(0, seq) == 48) && (nth(3, seq) == der.len())));
-        let ver = (if al_truthy(&(ok_seq)) { der_read_tlv(der, nth(1, seq), nth(2, seq)) } else { None });
-        let ok_ver = (
-            (!ver.is_none()) &&
-            (
-                (nth(0, ver) == 2) &&
-                ((al_wrap((nth(2, ver) - nth(1, ver))) == 1) && (al_at(der, nth(1, ver)) <= 1))
-            )
-        );
-        let alg = (if al_truthy(&(ok_ver)) { der_read_tlv(der, nth(3, ver), nth(2, seq)) } else { None });
-        let oid = if (alg.is_none() || (!(nth(0, alg) == 48))) {
-            None
-        } else {
-            der_read_tlv(der, nth(1, alg), nth(2, alg))
-        };
-        let key = (if oid.is_none() { None } else { der_read_tlv(der, nth(3, alg), nth(2, seq)) });
-        if (key.is_none() || (!(nth(0, key) == 4))) {
-            None
-        } else if (al_truthy(&(der_tlv_oid_is(der, oid, concat(bytes_byte(43), bytes_byte(101), bytes_byte(112))))) &&
-            (nth(3, oid) == nth(2, alg))) {
-            let inner = der_read_tlv(der, nth(1, key), nth(2, key));
-            if ((!inner.is_none()) &&
-                (nth(0, inner) == 4) &&
-                (nth(3, inner) == nth(2, key)) &&
-                (al_wrap((nth(2, inner) - nth(1, inner))) == 32)) {
-                cons(
-                    sym("ed25519"),
-                    (&der[nth(1, inner)..nth(2, inner)] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
-                )
-            } else {
-                None
-            }
-        } else if al_truthy(&(der_tlv_oid_is(der, oid, oid_ec_public_key()))) {
-            let curve = (if (nth(3, oid) == nth(2, alg)) { None } else { der_read_tlv(der, nth(3, oid), nth(2, alg)) });
-            if (al_truthy(&(der_tlv_oid_is(der, curve, oid_prime256v1()))) && (nth(3, curve) == nth(2, alg))) {
-                let d = parse_sec1_p256(der, nth(1, key), nth(2, key), true);
-                if d.is_none() {
-                    None
-                } else {
-                    cons(sym("p256"), d)
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        }
-    }
-
-    /// Base64-decode the body of the first PEM block labelled label, or nil if absent, unterminated or malformed.
-    // local
-    fn pem_block(pem: String, label: String) -> Option<String> {
-        let begin = concat("-----BEGIN ", label, "-----");
-        let finish = concat("-----END ", label, "-----");
-        let at = string_find(pem, begin, 0);
-        if (at < 0) {
-            None
-        } else {
-            let body = al_wrap((at + begin.len()));
-            let stop = string_find(pem, finish, body);
-            if (stop < 0) {
-                None
-            } else {
-                base64_decode_loop((&pem[body..stop] /* approximate: byte-string sub, panics off a UTF-8 boundary */), 0, 0, 0, None, None)
-            }
-        }
+        ecdsa_p256_sign_impl(private_key, msg)
     }
 
     /// Parse an unencrypted PEM private key: SEC 1 "EC PRIVATE KEY" (P-256) or PKCS #8 "PRIVATE KEY"
     /// (P-256 or Ed25519). Returns (cons 'p256 d) or (cons 'ed25519 seed), or nil for anything else.
     pub fn acr_tls_parse_ec_key(pem: String) -> Option<(Symbol, String)> {
-        let sec1 = pem_block(pem, "EC PRIVATE KEY");
-        if (!sec1.is_none()) {
-            let d = parse_sec1_p256(sec1, 0, sec1.len(), None);
-            if d.is_none() {
-                None
-            } else {
-                cons(sym("p256"), d)
-            }
-        } else {
-            let pk8 = pem_block(pem, "PRIVATE KEY");
-            if pk8.is_none() {
-                None
-            } else {
-                parse_pkcs8_key(pk8)
-            }
-        }
-    }
-
-    /// Expand MGF1-SHA256 blocks until exactly mask-len bytes have been produced.
-    // local
-    fn mgf1_loop(seed: String, mask_len: i64, counter: i64, acc: String) -> String {
-        if (acc.len() >= mask_len) {
-            (&acc[0..mask_len] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
-        } else {
-            mgf1_loop(seed, mask_len, al_wrap((counter + 1)), concat(acc, sha256(concat(seed, bytes_u32_be(counter)))))
-        }
-    }
-
-    /// MGF1 with SHA-256.
-    // local
-    fn mgf1_sha256(seed: String, mask_len: i64) -> String {
-        mgf1_loop(seed, mask_len, 0, "")
-    }
-
-    /// Require a run of zero bytes followed by the PSS 0x01 delimiter.
-    // local
-    fn pss_db_prefix_ok(db: String, i: i64, one: i64) -> bool {
-        if (i == one) {
-            (al_at(db, i) == 1)
-        } else if (!(al_at(db, i) == 0)) {
-            None
-        } else {
-            pss_db_prefix_ok(db, al_wrap((i + 1)), one)
-        }
-    }
-
-    /// Recover a fixed-width RSA encoded message after checking signature range.
-    // local
-    fn rsa_recover(modulus: String, exponent: i64, signature: String) -> Option<String> {
-        let n = ((be_to_decimal_loop(modulus, 0, "0")) as i64);
-        let s = ((be_to_decimal_loop(signature, 0, "0")) as i64);
-        let k = modulus.len();
-        if ((k < 256) ||
-            (k > 512) ||
-            (!(signature.len() == k)) ||
-            (exponent <= 1) ||
-            ((exponent & 1) == 0) ||
-            (s >= n) ||
-            (n == 0) ||
-            (al_mod(n, 2) == 0) ||
-            (!((al_at(modulus, 0) & 128) == 128))) {
-            None
-        } else {
-            int_string_to_be_loop(mod_pow_loop((al_mod(s, n)).to_string(), exponent.to_string(), n.to_string(), "1"), k, None)
-        }
+        pem_parse_ec_key(pem)
     }
 
     /// Verify RSA-PSS-SHA256 with MGF1-SHA256 and the TLS-required 32-byte salt.
     pub fn rsa_pss_sha256_verify(modulus: String, exponent: i64, msg: String, signature: String) -> bool {
-        let em = rsa_recover(modulus, exponent, signature);
-        if em.is_none() {
-            None
-        } else {
-            let em_len = em.len();
-            let em_bits = al_wrap((int_bit_length(be_to_decimal_loop(modulus, 0, "0"), 0) - 1));
-            let unused = al_wrap((al_wrap((em_len * 8)) - em_bits));
-            let db_len = al_wrap((em_len - 33));
-            if ((db_len <= 32) || (unused < 1) || (unused > 8) || (!(al_at(em, al_wrap((em_len - 1))) == 188))) {
-                None
-            } else {
-                let masked = (&em[0..db_len] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-                let h = (&em[db_len..al_wrap((em_len - 1))] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-                let mask = mgf1_sha256(h, db_len);
-                let db0 = bytes_xor(masked, mask);
-                let top_mask = (255 >> (unused & 63));
-                let db = concat(bytes_byte((al_at(db0, 0) & top_mask)), (&db0[1..db_len] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
-                let one = al_wrap((db_len - 33));
-                let salt = (&db[al_wrap((db_len - 32))..db_len] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-                let hp = sha256(concat(zero_bytes(8), sha256(msg), salt));
-                if ((al_at(masked, 0) & (top_mask ^ 255)) == 0) {
-                    (if al_truthy(&(pss_db_prefix_ok(db, 0, one))) { bytes_ct_eq(h, hp) } else { None })
-                } else {
-                    None
-                }
-            }
-        }
+        rsa_pss_sha256_verify_impl(modulus, exponent, msg, signature)
     }
 
     /// Verify the exact SHA-256 DigestInfo tail of an EMSA-PKCS1-v1_5 block.
     pub fn rsa_pkcs1_sha256_verify(modulus: String, exponent: i64, msg: String, signature: String) -> bool {
-        let em = rsa_recover(modulus, exponent, signature);
-        let prefix = concat(bytes_byte(48), bytes_byte(49), bytes_byte(48), bytes_byte(13), bytes_byte(6), bytes_byte(9), bytes_byte(96), bytes_byte(134), bytes_byte(72), bytes_byte(1), bytes_byte(101), bytes_byte(3), bytes_byte(4), bytes_byte(2), bytes_byte(1), bytes_byte(5), bytes_byte(0), bytes_byte(4), bytes_byte(32));
-        if em.is_none() {
-            None
-        } else {
-            let tail_2 = concat(prefix, sha256(msg));
-            let sep = al_wrap((em.len() - tail_2.len()));
-            let ps_end = al_wrap((sep - 1));
-            if (ps_end >= 10) {
-                if (al_at(em, 0) == 0) {
-                    if (al_at(em, 1) == 1) {
-                        if al_truthy(&(rsa_pkcs_padding_ok(em, 2, ps_end))) {
-                            if (al_at(em, ps_end) == 0) {
-                                bytes_ct_eq((&em[sep..em.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */), tail_2)
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        }
-    }
-
-    /// Check every PKCS1 v1.5 padding byte is 0xff.
-    // local
-    fn rsa_pkcs_padding_ok(em: String, i: i64, end: i64) -> bool {
-        if (i >= end) {
-            true
-        } else {
-            (if (al_at(em, i) == 255) { rsa_pkcs_padding_ok(em, al_wrap((i + 1)), end) } else { None })
-        }
-    }
-
-    /// DER encode length.
-    // local
-    fn der_length(n: i64) -> String {
-        if (n < 128) {
-            bytes_byte(n)
-        } else if (n < 256) {
-            concat(bytes_byte(129), bytes_byte(n))
-        } else {
-            concat(bytes_byte(130), bytes_u16_be(n))
-        }
-    }
-
-    /// DER wrap content with tag.
-    // local
-    fn der_wrap(tag: i64, content: String) -> String {
-        concat(bytes_byte(tag), der_length(content.len()), content)
-    }
-
-    /// DER SEQUENCE.
-    // local
-    fn der_seq(content: String) -> String {
-        der_wrap(48, content)
-    }
-
-    /// DER BIT STRING with 0 unused bits.
-    // local
-    fn der_bitstring(content: String) -> String {
-        der_wrap(3, concat(bytes_byte(0), content))
-    }
-
-    /// Ed25519 OID: 1.3.101.112.
-    // local
-    fn ed25519_oid() -> String {
-        concat(bytes_byte(6), bytes_byte(3), bytes_byte(43), bytes_byte(101), bytes_byte(112))
+        rsa_pkcs1_sha256_verify_impl(modulus, exponent, msg, signature)
     }
 
     /// Build self-signed Ed25519 X.509v3 cert. Returns (cons cert-der priv-seed).
@@ -3755,22 +1665,6 @@ pub mod acr_tls {
         cons(cert, seed)
     }
 
-    /// Record tuple preserves the exact transmitted header for AEAD additional data.
-    pub type TLSRecord = (i64, String, String);
-
-    /// Per-connection metadata: whether this side owes the peer a KeyUpdate, the negotiated suite (4865 or
-    /// 4867), the ALPN protocol ("" for none) and the authenticated peer leaf DER ("" when none was sent).
-    pub struct TLSMeta {
-        pub update_owed: bool,
-        pub cipher: i64,
-        pub alpn: String,
-        pub peer_cert: String,
-    }
-
-    pub fn make_tlsmeta(update_owed: bool, cipher: i64, alpn: String, peer_cert: String) -> TLSMeta {
-        TLSMeta { update_owed, cipher, alpn, peer_cert }
-    }
-
     /// Opaque application traffic state; use only the latest returned state for each socket. It keeps
     /// both traffic secrets for KeyUpdate and per-connection metadata. The field count is a stable
     /// interface: lib/acr_http.aln and tests match all 11 positions to read fd.
@@ -3785,29 +1679,11 @@ pub mod acr_tls {
         pub s_seq: Word64,
         pub c_secret: String,
         pub s_secret: String,
-        pub meta: TLSMeta,
+        pub meta: Tlsmeta,
     }
 
-    pub fn make_tlsconnection(fd: i64, client: bool, c_key: String, c_iv: String, s_key: String, s_iv: String, c_seq: Word64, s_seq: Word64, c_secret: String, s_secret: String, meta: TLSMeta) -> TLSConnection {
+    pub fn make_tlsconnection(fd: i64, client: bool, c_key: String, c_iv: String, s_key: String, s_iv: String, c_seq: Word64, s_seq: Word64, c_secret: String, s_secret: String, meta: Tlsmeta) -> TLSConnection {
         TLSConnection { fd, client, c_key, c_iv, s_key, s_iv, c_seq, s_seq, c_secret, s_secret, meta }
-    }
-
-    /// Client handshake profile: SNI, optional Ed25519 pin, CA bundle and whether it is enforced, offered
-    /// suites in preference order, offered ALPN protocols, and the optional mTLS chain and signing key.
-    pub struct TLSClientCfg {
-        pub sni: String,
-        pub pin: String,
-        pub ca_pem: String,
-        pub require_ca: bool,
-        pub ciphers: Vec<i64>,
-        pub alpn: Vec<String>,
-        pub cert_chain: Vec<String>,
-        pub key: String,
-        pub key_kind: Symbol,
-    }
-
-    pub fn make_tlsclientcfg(sni: String, pin: String, ca_pem: String, require_ca: bool, ciphers: Vec<i64>, alpn: Vec<String>, cert_chain: Vec<String>, key: String, key_kind: Symbol) -> TLSClientCfg {
-        TLSClientCfg { sni, pin, ca_pem, require_ca, ciphers, alpn, cert_chain, key, key_kind }
     }
 
     /// Server handshake profile: certificate chain, signing key and kind ('ed25519 or 'p256), ALPN protocols in
@@ -3818,64 +1694,13 @@ pub mod acr_tls {
         pub key: String,
         pub key_kind: Symbol,
         pub alpn: Vec<String>,
-        pub client_roots: Vec<X509Certificate>,
+        pub client_roots: Vec<X509certificate>,
         pub require_client: bool,
         pub cipher_pref: i64,
     }
 
-    pub fn make_tlsservercfg(chain: Vec<String>, key: String, key_kind: Symbol, alpn: Vec<String>, client_roots: Vec<X509Certificate>, require_client: bool, cipher_pref: i64) -> TLSServerCfg {
+    pub fn make_tlsservercfg(chain: Vec<String>, key: String, key_kind: Symbol, alpn: Vec<String>, client_roots: Vec<X509certificate>, require_client: bool, cipher_pref: i64) -> TLSServerCfg {
         TLSServerCfg { chain, key, key_kind, alpn, client_roots, require_client, cipher_pref }
-    }
-
-    /// Parsed ClientHello: X25519 share ("" asks for a retry), legacy session ID, supported offered suites in
-    /// client order, offered ALPN protocols, and the raw signature_algorithms extension.
-    pub type TLSHello = (String, String, Vec<i64>, Vec<String>, String);
-
-    /// One reassembled handshake message, unconsumed data, and the next record sequence number.
-    pub type TLSHandshake = (String, String, Word64);
-
-    /// Post-handshake reassembly result: complete messages, held fragments, bytes held, full length or -1.
-    pub type TLSPostHs = (Vec<String>, Vec<String>, i64, i64);
-
-    /// Build one record header, shared by framing and AEAD.
-    // local
-    fn tls_header(ct: i64, n: i64) -> String {
-        concat(bytes_byte(ct), bytes_byte(3), bytes_byte(3), bytes_u16_be(n))
-    }
-
-    /// Write a bounded nonempty TLSPlaintext record.
-    // local
-    // !caps: !io
-    fn tls_write_record(fd: i64, ct: i64, body: String) -> Option<i64> {
-        if ((body.len() == 0) || (body.len() > 16384)) {
-            None
-        } else {
-            acr_tcp_write(fd, concat(tls_header(ct, body.len()), body), 10000)
-        }
-    }
-
-    /// Leave the final sequence number unused, so a direction that reaches it fails closed instead of wrapping.
-    // local
-    fn tls_seq_ok(seq: Word64) -> bool {
-        (!((word64_hi(seq) == 4294967295) && (word64_lo(seq) == 4294967295)))
-    }
-
-    /// Advance one record after checking the sequence is not exhausted.
-    // local
-    fn tls_seq_next(seq: Word64) -> Word64 {
-        word64_add(seq, make_word64(0, 1))
-    }
-
-    /// The first record at each encryption level uses the all-zero sequence number.
-    // local
-    fn tls_seq_zero() -> Word64 {
-        make_word64(0, 0)
-    }
-
-    /// XOR the 96-bit IV with four zero bytes followed by the network-order sequence number.
-    // local
-    fn tls_nonce(iv: String, seq: Word64) -> String {
-        bytes_xor(iv, concat(bytes_u32(0), word64_be(seq)))
     }
 
     /// Encrypt a bounded TLSInnerPlaintext and authenticate the exact outer header.
@@ -3892,114 +1717,11 @@ pub mod acr_tls {
         }
     }
 
-    /// Convert a caller timeout into an absolute sys-time-ns deadline (-1 waits forever, capped at one day).
-    // local
-    // !caps: !io
-    fn tls_deadline(timeout_ms: i64) -> i64 {
-        if (timeout_ms < 0) {
-            -1
-        } else {
-            al_wrap((sys_time_ns() + al_wrap(((if (timeout_ms > 86400000) { 86400000 } else { timeout_ms }) * 1000000))))
-        }
-    }
-
-    /// Milliseconds left before deadline for one socket wait: -1 forever, 0 once expired (a non-blocking
-    /// attempt that only consumes bytes already received), otherwise at least 1.
-    // local
-    // !caps: !io
-    fn tls_ms_left(deadline: i64) -> i64 {
-        if (deadline < 0) {
-            -1
-        } else {
-            let left = al_wrap((deadline - sys_time_ns()));
-            if (left <= 0) {
-                0
-            } else {
-                al_wrap((al_wrap(al_div(left, 1000000)) + 1))
-            }
-        }
-    }
-
-    /// Collect exact bytes without repeatedly copying partial reads. Every wait shares one deadline, so a
-    /// peer that trickles bytes cannot keep the read alive past it.
-    // local
-    // !caps: !io
-    fn tcp_read_exact_loop(fd: i64, remaining: i64, deadline: i64, acc: Vec<String>) -> Option<String> {
-        if (remaining <= 0) {
-            bytes_concat(reverse(acc))
-        } else {
-            let chunk = acr_tcp_read(fd, remaining, tls_ms_left(deadline));
-            if (chunk.is_none() || (chunk == "")) {
-                None
-            } else {
-                tcp_read_exact_loop(fd, al_wrap((remaining - chunk.len())), deadline, cons(chunk, acc))
-            }
-        }
-    }
-
-    /// Check the framing bounds before allocating or reading an untrusted record body.
-    // local
-    fn tls_record_header_ok(hdr: String) -> bool {
-        if (!(hdr.len() == 5)) {
-            None
-        } else {
-            let ct = al_at(hdr, 0);
-            let n = u16_be_at(hdr, 3);
-            if (ct == 20) {
-                (n == 1)
-            } else if (ct == 21) {
-                (n == 2)
-            } else if (ct == 22) {
-                ((n > 0) && (n <= 16384))
-            } else if (ct == 23) {
-                ((u16_be_at(hdr, 1) == 771) && ((n >= 17) && (n <= 16640)))
-            } else {
-                None
-            }
-        }
-    }
-
-    /// Read exactly one bounded record before deadline, retaining the original five header bytes.
-    // local
-    // !caps: !io
-    fn tls_read_record(fd: i64, deadline: i64) -> Option<TLSRecord> {
-        let hdr = tcp_read_exact_loop(fd, 5, deadline, None);
-        if (hdr.is_none() || (!al_truthy(&(tls_record_header_ok(hdr))))) {
-            None
-        } else {
-            let body = tcp_read_exact_loop(fd, u16_be_at(hdr, 3), deadline, None);
-            if body.is_none() {
-                None
-            } else {
-                vec![al_at(hdr, 0), hdr, body]
-            }
-        }
-    }
-
-    /// Search only the padding suffix for the nonzero inner type; all-zero inner records are invalid.
-    // local
-    fn tls_strip_inner(inner: String, i: i64) -> Option<(i64, String)> {
-        if (i < 0) {
-            None
-        } else {
-            let ct = al_at(inner, i);
-            if (ct == 0) {
-                tls_strip_inner(inner, al_wrap((i - 1)))
-            } else if ((i > 16384) || ((!(ct == 23)) && (i == 0))) {
-                None
-            } else if ((ct == 21) || (ct == 22) || (ct == 23)) {
-                cons(ct, (&inner[0..i] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
-            } else {
-                None
-            }
-        }
-    }
-
     /// Authenticate and decode one encrypted record, including its exact wire header.
     /// Accepts RFC 8446 §5.2/§5.4 padded TLSInnerPlaintext up to 16624 bytes (16640 - 16-byte tag);
     /// tls-strip-inner enforces that unpadded content length is at most 16384 bytes.
     // local
-    fn tls_decrypt_record(rec: TLSRecord, key: String, iv: String, seq: Word64) -> Option<(i64, String)> {
+    fn tls_decrypt_record(rec: Tlsrecord, key: String, iv: String, seq: Word64) -> Option<(i64, String)> {
         if ((!(al_at(rec, 0) == 23)) || (!al_truthy(&(tls_seq_ok(seq))))) {
             None
         } else {
@@ -4012,43 +1734,41 @@ pub mod acr_tls {
         }
     }
 
-    /// Drop exactly the compatibility-mode CCS defined by RFC 8446, during the handshake only.
-    // local
-    fn tls_dummy_ccs(rec: TLSRecord) -> bool {
-        ((al_at(rec, 0) == 20) && (al_at(al_at(rec, 2), 0) == 1))
-    }
-
     /// Read one handshake fragment under the current traffic keys (empty key means plaintext).
     /// When allow-ccs is true, consumes at most one RFC 8446 middlebox compatibility CCS record.
     // local
     // !caps: !io
-    fn tls_read_hs_fragment(fd: i64, deadline: i64, key: String, iv: String, seq: Word64, allow_ccs: bool) -> Option<(Word64, String)> {
-        let rec = tls_read_record(fd, deadline);
-        if rec.is_none() {
-            None
-        } else if (al_truthy(&(allow_ccs)) && al_truthy(&(tls_dummy_ccs(rec)))) {
-            tls_read_hs_fragment(fd, deadline, key, iv, seq, None)
-        } else if (key == "") {
-            if (al_at(rec, 0) == 22) {
-                cons(seq, al_at(rec, 2))
-            } else {
+    fn tls_read_hs_fragment(fd: i64, deadline: i64, key: String, iv: String, seq: Word64, allow_ccs: bool) -> P {
+        let result = {
+            let rec = tls_read_record(fd, deadline);
+            if rec.is_none() {
                 None
-            }
-        } else {
-            let dec = tls_decrypt_record(rec, key, iv, seq);
-            if ((!dec.is_none()) && (head(dec) == 22)) {
-                cons(tls_seq_next(seq), tail(dec))
+            } else if (al_truthy(&(allow_ccs)) && al_truthy(&(tls_dummy_ccs(rec)))) {
+                tls_read_hs_fragment(fd, deadline, key, iv, seq, None)
+            } else if (key == "") {
+                if (al_at(rec, 0) == 22) {
+                    cons(seq, al_at(rec, 2))
+                } else {
+                    None
+                }
             } else {
-                None
+                let dec = tls_decrypt_record(rec, key, iv, seq);
+                if ((!dec.is_none()) && (head(dec) == 22)) {
+                    cons(tls_seq_next(seq), tail(dec))
+                } else {
+                    None
+                }
             }
-        }
+        };
+        debug_assert!(al_truthy(&(pair(word64, str))));
+        result
     }
 
     /// Gather a known-length handshake body, copying all fragments only once at completion.
     /// Disallows interleaved CCS records mid-message.
     // local
     // !caps: !io
-    fn tls_gather_hs(fd: i64, deadline: i64, key: String, iv: String, seq: Word64, want: i64, acc: Vec<String>) -> Option<TLSHandshake> {
+    fn tls_gather_hs(fd: i64, deadline: i64, key: String, iv: String, seq: Word64, want: i64, acc: Vec<String>) -> Option<Tlshandshake> {
         let part = tls_read_hs_fragment(fd, deadline, key, iv, seq, None);
         if part.is_none() {
             None
@@ -4068,17 +1788,11 @@ pub mod acr_tls {
         }
     }
 
-    /// Match a handshake type against an expectation; 1311 admits CertificateRequest (13) or Certificate (11).
-    // local
-    fn tls_hs_type_ok(got: i64, want: i64) -> bool {
-        ((got == want) || ((want == 1311) && ((got == 13) || (got == 11))))
-    }
-
     /// Reassemble one expected message across record boundaries before deadline, with a 256 KiB message cap.
     /// Only allows a single dummy CCS before the first byte of the expected message.
     // local
     // !caps: !io
-    fn tls_read_hs(fd: i64, deadline: i64, key: String, iv: String, seq: Word64, buf: String, expected_type: i64, allow_ccs: bool) -> Option<TLSHandshake> {
+    fn tls_read_hs(fd: i64, deadline: i64, key: String, iv: String, seq: Word64, buf: String, expected_type: i64, allow_ccs: bool) -> Option<Tlshandshake> {
         let n = buf.len();
         if ((n > 0) && (!(al_truthy(&(tls_hs_type_ok(al_at(buf, 0), expected_type)))))) {
             None
@@ -4105,17 +1819,6 @@ pub mod acr_tls {
         }
     }
 
-    /// Bound an outgoing record to at most 16 KiB of source bytes.
-    // local
-    fn tls_chunk_end(data: String, off: i64) -> i64 {
-        let end = al_wrap((off + 16384));
-        if (end < data.len()) {
-            end
-        } else {
-            data.len()
-        }
-    }
-
     /// Send a handshake message in one or more encrypted TLS records, returning the next sequence.
     // local
     // !caps: !io
@@ -4128,450 +1831,6 @@ pub mod acr_tls {
                 None
             } else {
                 tls_write_hs(fd, key, iv, tls_seq_next(seq), msg, end)
-            }
-        }
-    }
-
-    /// Close an unsuccessful handshake exactly once and return failure to its owner.
-    // local
-    // !caps: !io
-    fn tls_abort<R>(fd: i64) -> Option<R> {
-        acr_tcp_close(fd);
-        None
-    }
-
-    /// Encode u16 identifiers in order.
-    // local
-    fn tls_u16_list(ids: Vec<i64>, acc: Vec<String>) -> String {
-        if ids.is_none() {
-            bytes_concat(reverse(acc))
-        } else {
-            tls_u16_list(tail(ids), cons(bytes_u16_be(head(ids)), acc))
-        }
-    }
-
-    /// A comma-separated ALPN option is "" (no ALPN) or names of 1..255 bytes with no empty entries.
-    // local
-    fn tls_alpn_csv_ok(s: String, off: i64) -> bool {
-        if (s.len() == 0) {
-            true
-        } else {
-            {
-                let comma = bytes_find_byte(s, off, 44);
-                let stop = (if (comma < 0) { s.len() } else { comma });
-                let n = al_wrap((stop - off));
-                if (n > 0) {
-                    if (n <= 255) {
-                        (if (comma < 0) { true } else { tls_alpn_csv_ok(s, al_wrap((comma + 1))) })
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            }
-        }
-    }
-
-    /// Split a validated comma-separated ALPN option into protocol names in order.
-    // local
-    fn tls_alpn_csv(s: String, off: i64, acc: Vec<String>) -> Vec<String> {
-        if (s.len() == 0) {
-            None
-        } else {
-            let comma = bytes_find_byte(s, off, 44);
-            if (comma < 0) {
-                reverse(cons((&s[off..s.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc))
-            } else {
-                tls_alpn_csv(s, al_wrap((comma + 1)), cons((&s[off..comma] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc))
-            }
-        }
-    }
-
-    /// RFC 7301 ProtocolNameList body: each name as a u8 length and its bytes.
-    // local
-    fn tls_alpn_wire(names: Vec<String>, acc: Vec<String>) -> String {
-        if names.is_none() {
-            bytes_concat(reverse(acc))
-        } else {
-            tls_alpn_wire(tail(names), cons(concat(bytes_byte(head(names).len()), head(names)), acc))
-        }
-    }
-
-    /// The application_layer_protocol_negotiation extension (type 16) for names, or "" when names is empty.
-    // local
-    fn tls_alpn_ext(names: Vec<String>) -> String {
-        if names.is_none() {
-            ""
-        } else {
-            let body = tls_alpn_wire(names, None);
-            concat(bytes_u16_be(16), bytes_u16_be(al_wrap((2 + body.len()))), bytes_u16_be(body.len()), body)
-        }
-    }
-
-    /// Decode ProtocolNameList entries in s[off..end); nil when a name is empty or overruns the vector.
-    // local
-    fn tls_alpn_names(s: String, off: i64, end: i64, acc: Vec<String>) -> Option<Vec<String>> {
-        if (off == end) {
-            reverse(acc)
-        } else {
-            let n = al_at(s, off);
-            let next = al_wrap((al_wrap((off + 1)) + n));
-            if ((n == 0) || (next > end)) {
-                None
-            } else {
-                tls_alpn_names(s, next, end, cons(
-                    (&s[al_wrap((off + 1))..next] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
-                    acc
-                ))
-            }
-        }
-    }
-
-    /// Decode an ALPN extension body: a u16-length vector covering the body with at least one name, else nil.
-    // local
-    fn tls_alpn_parse(body: String) -> Option<Vec<String>> {
-        let n = body.len();
-        if ((n < 3) || (!(u16_be_at(body, 0) == al_wrap((n - 2))))) {
-            None
-        } else {
-            tls_alpn_names(body, 2, n, None)
-        }
-    }
-
-    /// Exact string membership.
-    // local
-    fn str_member(x: String, xs: Vec<String>) -> bool {
-        if (!xs.is_none()) {
-            (if (x == head(xs)) { true } else { str_member(x, tail(xs)) })
-        } else {
-            None
-        }
-    }
-
-    /// RFC 7301 server selection: the first server protocol the client also offered, else "".
-    // local
-    fn tls_alpn_select(server: Vec<String>, client: Vec<String>) -> String {
-        if server.is_none() {
-            ""
-        } else if al_truthy(&(str_member(head(server), client))) {
-            head(server)
-        } else {
-            tls_alpn_select(tail(server), client)
-        }
-    }
-
-    /// Build ClientHello offering ciphers in preference order and ALPN names, omitting RFC 6066 SNI for
-    /// empty or IP-literal hosts.
-    // local
-    fn tls_build_client_hello(random: String, pub_key: String, sni_host: String, cipher_ids: Vec<i64>, alpn: Vec<String>) -> String {
-        let ciphers = concat(bytes_u16_be(al_wrap((2 * cipher_ids.len()))), tls_u16_list(cipher_ids, None));
-        let comp = concat(bytes_byte(1), bytes_byte(0));
-        let ext_ver = concat(bytes_u16_be(43), bytes_u16_be(3), bytes_byte(2), bytes_byte(3), bytes_byte(4));
-        let ext_grp = concat(bytes_u16_be(10), bytes_u16_be(4), bytes_u16_be(2), bytes_u16_be(29));
-        let ext_sig = concat(bytes_u16_be(13), bytes_u16_be(8), bytes_u16_be(6), bytes_byte(8), bytes_byte(7), bytes_byte(4), bytes_byte(3), bytes_byte(8), bytes_byte(4));
-        let ke = concat(bytes_u16_be(29), bytes_u16_be(32), pub_key);
-        let ext_ks = concat(bytes_u16_be(51), bytes_u16_be(al_wrap((2 + ke.len()))), bytes_u16_be(ke.len()), ke);
-        let ext_sni = if ((sni_host.len() == 0) || al_truthy(&(hostname_ip_literal(sni_host)))) {
-            ""
-        } else {
-            {
-                let sni_e = concat(bytes_byte(0), bytes_u16_be(sni_host.len()), sni_host);
-                concat(bytes_u16_be(0), bytes_u16_be(al_wrap((2 + sni_e.len()))), bytes_u16_be(sni_e.len()), sni_e)
-            }
-        };
-        let exts = concat(ext_sni, ext_ver, ext_grp, ext_sig, ext_ks, tls_alpn_ext(alpn));
-        let ch_body = concat(bytes_byte(3), bytes_byte(3), random, bytes_byte(0), ciphers, comp, bytes_u16_be(exts.len()), exts);
-        concat(bytes_byte(1), bytes_u24_be(ch_body.len()), ch_body)
-    }
-
-    /// Build ServerHello selecting cipher.
-    // local
-    fn tls_build_server_hello(random: String, pub_key: String, session_id: String, cipher: i64) -> String {
-        let ext_ver = concat(bytes_u16_be(43), bytes_u16_be(2), bytes_byte(3), bytes_byte(4));
-        let ext_ks = concat(bytes_u16_be(51), bytes_u16_be(36), bytes_u16_be(29), bytes_u16_be(32), pub_key);
-        let exts = concat(ext_ver, ext_ks);
-        let sh_body = concat(bytes_byte(3), bytes_byte(3), random, bytes_byte(session_id.len()), session_id, bytes_u16_be(cipher), bytes_byte(0), bytes_u16_be(exts.len()), exts);
-        concat(bytes_byte(2), bytes_u24_be(sh_body.len()), sh_body)
-    }
-
-    /// Parse a vector of TLS extensions into a duplicate-free map of its raw contents.
-    // local
-    fn tls_extensions(s: String, off: i64, end: i64, out: HashMap<i64, String>) -> Option<HashMap<i64, String>> {
-        if (off == end) {
-            out
-        } else if (al_wrap((off + 4)) > end) {
-            None
-        } else {
-            let tag = u16_be_at(s, off);
-            let start = al_wrap((off + 4));
-            let next = al_wrap((start + u16_be_at(s, al_wrap((off + 2)))));
-            if ((next > end) || out.contains_key(tag)) {
-                None
-            } else {
-                tls_extensions(s, next, end, map_put(out, tag, (&s[start..next] /* approximate: byte-string sub, panics off a UTF-8 boundary */)))
-            }
-        }
-    }
-
-    /// Read the extension vector only when it consumes the remainder of the enclosing message.
-    // local
-    fn tls_ext_at(s: String, off: i64) -> Option<HashMap<i64, String>> {
-        let start = al_wrap((off + 2));
-        if ((start > s.len()) || (!(u16_be_at(s, off) == al_wrap((s.len() - start))))) {
-            None
-        } else {
-            tls_extensions(s, start, s.len(), HashMap::new())
-        }
-    }
-
-    /// Scan aligned big-endian identifiers in a vector that has already been bounds checked.
-    // local
-    fn tls_u16_member(s: String, off: i64, end: i64, code: i64) -> bool {
-        if (off < end) {
-            if (u16_be_at(s, off) == code) {
-                true
-            } else {
-                tls_u16_member(s, al_wrap((off + 2)), end, code)
-            }
-        } else {
-            None
-        }
-    }
-
-    /// Validate a one- or two-byte length prefixed vector of identifiers and check membership.
-    // local
-    fn tls_id_offered(wire: String, prefix: i64, id: i64) -> bool {
-        let n = wire.len();
-        if (n >= al_wrap((prefix + 2))) {
-            if ((al_wrap((n - prefix)) & 1) == 0) {
-                if ((if (prefix == 1) { al_at(wire, 0) } else { u16_be_at(wire, 0) }) == al_wrap((n - prefix))) {
-                    tls_u16_member(wire, prefix, n, id)
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        }
-    }
-
-    /// Select a correctly sized X25519 share only after validating the entire key_share vector.
-    /// A well-formed vector without an X25519 entry yields "", which the server answers with HelloRetryRequest.
-    // local
-    fn tls_ch_share(s: String, off: i64, pub_: String, seen: HashMap<i64, bool>) -> Option<String> {
-        let end = s.len();
-        let start = al_wrap((off + 4));
-        if (off == end) {
-            pub_
-        } else if (start > end) {
-            None
-        } else {
-            let group = u16_be_at(s, off);
-            let n = u16_be_at(s, al_wrap((off + 2)));
-            let next = al_wrap((start + n));
-            if ((next > end) || (n == 0) || seen.contains_key(group) || ((group == 29) && (!(n == 32)))) {
-                None
-            } else {
-                tls_ch_share(s, next, if (group == 29) {
-                    (&s[start..next] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
-                } else {
-                    pub_
-                }, map_put(seen, group, true))
-            }
-        }
-    }
-
-    /// Collect the supported suites (0x1301 AES-128-GCM, 0x1303 ChaCha20-Poly1305) in client order.
-    // local
-    fn tls_supported_suites(s: String, off: i64, end: i64, acc: Vec<i64>) -> Vec<i64> {
-        if (off >= end) {
-            reverse(acc)
-        } else {
-            let id = u16_be_at(s, off);
-            tls_supported_suites(s, al_wrap((off + 2)), end, if (((id == 4865) || (id == 4867)) && (!(al_truthy(&(i64_member(id, acc)))))) {
-                cons(id, acc)
-            } else {
-                acc
-            })
-        }
-    }
-
-    /// Fixnum membership.
-    // local
-    fn i64_member(x: i64, xs: Vec<i64>) -> bool {
-        if (!xs.is_none()) {
-            (if (x == head(xs)) { true } else { i64_member(x, tail(xs)) })
-        } else {
-            None
-        }
-    }
-
-    /// Parse the TLS 1.3 ClientHello profile and retain its compatibility-mode session ID.
-    /// The share is "" when X25519 is offered in supported_groups without a key share (retry needed).
-    /// A present but malformed ALPN extension, or a signature_algorithms list that is not a well-formed
-    /// vector, rejects the hello; the caller checks the offered schemes against its key.
-    // local
-    fn tls_parse_client_hello(ch: String) -> Option<TLSHello> {
-        if ((ch.len() < 45) || (!(u16_be_at(ch, 4) == 771))) {
-            None
-        } else {
-            let sid_len = al_at(ch, 38);
-            let off = al_wrap((39 + sid_len));
-            let cs_start = al_wrap((off + 2));
-            if ((sid_len > 32) || (cs_start > ch.len())) {
-                None
-            } else {
-                let cs_len = u16_be_at(ch, off);
-                let cm = al_wrap((cs_start + cs_len));
-                let suites = (if (cm > ch.len()) { None } else { tls_supported_suites(ch, cs_start, cm, None) });
-                if ((cs_len < 2) ||
-                    ((cs_len & 1) == 1) ||
-                    (al_wrap((cm + 4)) > ch.len()) ||
-                    suites.is_none() ||
-                    (!(u16_be_at(ch, cm) == 256))) {
-                    None
-                } else {
-                    let ext = tls_ext_at(ch, al_wrap((cm + 2)));
-                    if (ext.is_none() ||
-                        (!(al_truthy(&(tls_id_offered(al_map_get_or(ext, 43, ""), 1, 772))))) ||
-                        (!(al_truthy(&(tls_id_offered(al_map_get_or(ext, 10, ""), 2, 29))))) ||
-                        (!(al_truthy(&(tls_sigalgs_ok(al_map_get_or(ext, 13, ""))))))) {
-                        None
-                    } else {
-                        let shares = al_map_get_or(ext, 51, "");
-                        let pub_ = if ((shares.len() >= 2) && (u16_be_at(shares, 0) == al_wrap((shares.len() - 2)))) {
-                            tls_ch_share(shares, 2, "", HashMap::new())
-                        } else {
-                            None
-                        };
-                        let alpn = (if ext.contains_key(16) { tls_alpn_parse(ext.get(16)) } else { None });
-                        if (pub_.is_none() || (ext.contains_key(16) && alpn.is_none())) {
-                            None
-                        } else {
-                            vec![
-                                pub_,
-                                (&ch[39..off] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
-                                suites,
-                                alpn,
-                                ext.get(13)
-                            ]
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    /// A signature_algorithms body: a u16-length vector of at least one u16 scheme covering the body.
-    // local
-    fn tls_sigalgs_ok(body: String) -> bool {
-        let n = body.len();
-        ((n >= 4) && (((n & 1) == 0) && (u16_be_at(body, 0) == al_wrap((n - 2)))))
-    }
-
-    /// The TLS 1.3 SignatureScheme this endpoint uses for a key kind: ecdsa_secp256r1_sha256 or ed25519.
-    // local
-    fn tls_key_scheme(kind: Symbol) -> i64 {
-        if al_eq(kind, sym("p256")) {
-            1027
-        } else {
-            2055
-        }
-    }
-
-    /// RFC 8446 §4.1.3 HelloRetryRequest magic random value (SHA-256 of "HelloRetryRequest").
-    // local
-    fn tls_hrr_random() -> String {
-        bytes_concat(
-            vec![
-                bytes_byte(207),
-                bytes_byte(33),
-                bytes_byte(173),
-                bytes_byte(116),
-                bytes_byte(229),
-                bytes_byte(154),
-                bytes_byte(97),
-                bytes_byte(17),
-                bytes_byte(190),
-                bytes_byte(29),
-                bytes_byte(140),
-                bytes_byte(2),
-                bytes_byte(30),
-                bytes_byte(101),
-                bytes_byte(184),
-                bytes_byte(145),
-                bytes_byte(194),
-                bytes_byte(162),
-                bytes_byte(17),
-                bytes_byte(22),
-                bytes_byte(122),
-                bytes_byte(187),
-                bytes_byte(140),
-                bytes_byte(94),
-                bytes_byte(7),
-                bytes_byte(158),
-                bytes_byte(9),
-                bytes_byte(226),
-                bytes_byte(200),
-                bytes_byte(168),
-                bytes_byte(51),
-                bytes_byte(156)
-            ]
-        )
-    }
-
-    /// Build a HelloRetryRequest (RFC 8446 4.1.4) that selects X25519 and echoes the legacy session ID.
-    /// Its random is the fixed SHA-256("HelloRetryRequest") value that marks a retry.
-    /// The suite is the one the ServerHello will repeat.
-    // local
-    fn tls_build_hrr(session_id: String, cipher: i64) -> String {
-        let exts = concat(bytes_u16_be(43), bytes_u16_be(2), bytes_u16_be(772), bytes_u16_be(51), bytes_u16_be(2), bytes_u16_be(29));
-        let body = concat(bytes_u16_be(771), tls_hrr_random(), bytes_byte(session_id.len()), session_id, bytes_u16_be(cipher), bytes_byte(0), bytes_u16_be(exts.len()), exts);
-        concat(bytes_byte(2), bytes_u24_be(body.len()), body)
-    }
-
-    /// Reject ServerHello randoms carrying the HelloRetryRequest magic or TLS 1.2/1.1 downgrade sentinels.
-    // local
-    fn tls_sh_random_ok(sh: String) -> bool {
-        let rand = (&sh[6..38] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-        let tail8 = (&sh[30..38] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-        (
-            (!(rand == tls_hrr_random())) &&
-            (
-                (!(tail8 == concat("DOWNGRD", bytes_byte(1)))) &&
-                (!(tail8 == concat("DOWNGRD", bytes_byte(0))))
-            )
-        )
-    }
-
-    /// Require the offered TLS version, one of the offered suites, group, and valid random; this client sent
-    /// an empty legacy session ID. Returns (cons suite server-share).
-    // local
-    fn tls_parse_server_hello(sh: String, offered: Vec<i64>) -> Option<(i64, String)> {
-        if ((sh.len() < 44) ||
-            (!(u16_be_at(sh, 4) == 771)) ||
-            (!(al_at(sh, 38) == 0)) ||
-            (!(al_truthy(&(i64_member(u16_be_at(sh, 39), offered))))) ||
-            (!(al_at(sh, 41) == 0)) ||
-            (!al_truthy(&(tls_sh_random_ok(sh))))) {
-            None
-        } else {
-            let ext = tls_ext_at(sh, 42);
-            if (ext.is_none() || (!(ext.len() == 2)) || (!(al_map_get_or(ext, 43, "") == bytes_u16_be(772)))) {
-                None
-            } else {
-                let share = al_map_get_or(ext, 51, "");
-                if ((share.len() == 36) && (u16_be_at(share, 0) == 29) && (u16_be_at(share, 2) == 32)) {
-                    cons(
-                        u16_be_at(sh, 39),
-                        (&share[4..36] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
-                    )
-                } else {
-                    None
-                }
             }
         }
     }
@@ -4702,12 +1961,6 @@ pub mod acr_tls {
         }
     }
 
-    /// Pack four big-endian 32-bit words, for fixed test vectors.
-    // local
-    fn be_words(a: i64, b: i64, c: i64, d: i64) -> String {
-        concat(bytes_u32_be(a), bytes_u32_be(b), bytes_u32_be(c), bytes_u32_be(d))
-    }
-
     /// NIST GCM test cases 1 and 2 (all-zero key and IV), tag tamper rejection, and ALPN option and wire rules.
     // local
     fn tls_aes_alpn_self_check() -> bool {
@@ -4788,303 +2041,6 @@ pub mod acr_tls {
         }
     }
 
-    /// Client-side negotiation guards: EncryptedExtensions may only select one offered ALPN protocol, the
-    /// ServerHello suite must be one this client offered, and CertificateRequest/empty Certificate framing.
-    // local
-    fn tls_negotiation_self_check() -> bool {
-        let h2 = tls_alpn_ext(vec!["h2"]);
-        let h2_body = (&h2[4..h2.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-        let two = tls_alpn_ext(vec!["h2", "http/1.1"]);
-        let two_body = (&two[4..two.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-        let sh = tls_build_server_hello(zero_bytes(32), zero_bytes(32), "", 4865);
-        let cr = tls_build_cert_request();
-        if (tls_ee_alpn(HashMap::new(), None) == "") {
-            if (tls_ee_alpn(HashMap::new(), vec!["h2"]) == "") {
-                if (tls_ee_alpn(HashMap::from([(16, h2_body)]), vec!["http/1.1", "h2"]) == "h2") {
-                    if (tls_ee_alpn(HashMap::from([(16, h2_body)]), vec!["http/1.1"])).is_none() {
-                        if (tls_ee_alpn(HashMap::from([(16, h2_body)]), None)).is_none() {
-                            if (tls_ee_alpn(HashMap::from([(16, two_body)]), vec!["h2", "http/1.1"])).is_none() {
-                                if (tls_ee_alpn(HashMap::from([(5, "")]), None)).is_none() {
-                                    if (!(tls_parse_server_hello(sh, vec![4867, 4865])).is_none()) {
-                                        if (tls_parse_server_hello(sh, vec![4867])).is_none() {
-                                            if (tls_parse_cert_request(cr) == (&cr[11..cr.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)) {
-                                                if (tls_parse_cert_request(concat((&cr[0..4] /* approximate: byte-string sub, panics off a UTF-8 boundary */), bytes_byte(1), (&cr[5..cr.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)))).is_none() {
-                                                    if (tls_parse_cert_request(concat(bytes_byte(13), bytes_u24_be(3), bytes_byte(0), bytes_u16_be(0)))).is_none() {
-                                                        if al_truthy(&(tls_empty_cert_msg(tls_build_cert(None)))) {
-                                                            (!al_truthy(&(tls_empty_cert_msg(tls_build_cert(vec!["x"])))))
-                                                        } else {
-                                                            None
-                                                        }
-                                                    } else {
-                                                        None
-                                                    }
-                                                } else {
-                                                    None
-                                                }
-                                            } else {
-                                                None
-                                            }
-                                        } else {
-                                            None
-                                        }
-                                    } else {
-                                        None
-                                    }
-                                } else {
-                                    None
-                                }
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        }
-    }
-
-    /// Frame one Certificate message around a fixed leaf DER and the given CertificateEntry extension vector.
-    // local
-    fn tls_cert_msg_fixture(der: String, ext: String) -> String {
-        let entry = concat(bytes_u24_be(der.len()), der, bytes_u16_be(ext.len()), ext);
-        let body = concat(bytes_byte(0), bytes_u24_be(entry.len()), entry);
-        concat(bytes_byte(11), bytes_u24_be(body.len()), body)
-    }
-
-    /// A Certificate entry may not carry extensions this client never requested; an empty vector is accepted.
-    // local
-    fn tls_cert_msg_self_check() -> bool {
-        let der = concat(bytes_byte(48), bytes_byte(1), bytes_byte(0));
-        (
-            (tls_extract_leaf_cert(tls_cert_msg_fixture(der, "")) == der) &&
-            (
-                (tls_extract_leaf_cert(tls_cert_msg_fixture(der, concat(bytes_u16_be(18), bytes_u16_be(0))))).is_none() &&
-                (tls_extract_cert_chain(tls_cert_msg_fixture(der, concat(bytes_u16_be(5), bytes_u16_be(0))))).is_none()
-            )
-        )
-    }
-
-    /// Decode a BasicConstraints extnValue given as a byte list, or nil when x509-parse-basic-constraints rejects it.
-    // local
-    fn x509_bc_probe(bytes: Vec<i64>, acc: Vec<String>) -> Option<X509Extensions> {
-        if bytes.is_none() {
-            let der = bytes_concat(reverse(acc));
-            x509_parse_basic_constraints(der, 0, der.len(), x509_extension_defaults())
-        } else {
-            x509_bc_probe(tail(bytes), cons(bytes_byte(head(bytes)), acc))
-        }
-    }
-
-    /// A CA certificate stub valid from nb through na, for validity-window checks.
-    // local
-    fn x509_window_cert(nb: i64, na: i64) -> X509Certificate {
-        make_x509certificate(
-            "",
-            "",
-            sym("none"),
-            "",
-            "",
-            "",
-            nb,
-            na,
-            "",
-            None,
-            None,
-            None,
-            true,
-            -1,
-            None,
-            None,
-            None,
-            true,
-            make_x509publickey(sym("none"), "", 0),
-            true
-        )
-    }
-
-    /// Regression checks for strict BasicConstraints DER, RFC 6125 DNS identities, dotted-quad IPv6 literals and the
-    /// certificate validity window under the trailing epoch clock.
-    // local
-    fn x509_self_check() -> bool {
-        let empty = x509_bc_probe(vec![48, 0], None);
-        let ca = x509_bc_probe(vec![48, 3, 1, 1, 255], None);
-        let ca0 = x509_bc_probe(vec![48, 6, 1, 1, 255, 2, 1, 0], None);
-        let v6 = parse_ipv6_bytes("::ffff:127.0.0.1");
-        if (!empty.is_none()) {
-            if (!al_truthy(&(x509extensions_is_ca(empty)))) {
-                if (x509extensions_path_len(empty) == -1) {
-                    if (!ca.is_none()) {
-                        if al_truthy(&(x509extensions_is_ca(ca))) {
-                            if (x509extensions_path_len(ca) == -1) {
-                                if (!ca0.is_none()) {
-                                    if al_truthy(&(x509extensions_is_ca(ca0))) {
-                                        if (x509extensions_path_len(ca0) == 0) {
-                                            if (x509_bc_probe(vec![48, 2, 255, 255], None)).is_none() {
-                                                if (x509_bc_probe(vec![48, 3, 1, 1, 1], None)).is_none() {
-                                                    if (x509_bc_probe(vec![48, 4, 1, 2, 255, 255], None)).is_none() {
-                                                        if (x509_bc_probe(vec![48, 5, 1, 1, 255, 255, 255], None)).is_none() {
-                                                            if (x509_bc_probe(vec![48, 8, 1, 1, 255, 2, 1, 0, 5, 0], None)).is_none() {
-                                                                if (x509_bc_probe(vec![48, 3, 4, 1, 0], None)).is_none() {
-                                                                    if (!(al_truthy(&(hostname_dns_pattern_match("bank.com.", "*.com."))))) {
-                                                                        if (!(al_truthy(&(hostname_dns_pattern_match("bank.com", "*.com"))))) {
-                                                                            if (!(al_truthy(&(hostname_dns_pattern_match("a..com", "*..com"))))) {
-                                                                                if (!(al_truthy(&(hostname_dns_pattern_match("a.b.com", "*.*.com"))))) {
-                                                                                    if (!(al_truthy(&(hostname_dns_pattern_match("127.0.0.1.", "127.0.0.1."))))) {
-                                                                                        if (!(al_truthy(&(hostname_dns_pattern_match("www.example.com..", "www.example.com"))))) {
-                                                                                            if al_truthy(&(hostname_dns_pattern_match("www.example.com.", "www.example.com"))) {
-                                                                                                if al_truthy(&(hostname_dns_pattern_match("a.example.com", "*.example.com."))) {
-                                                                                                    if (!v6.is_none()) {
-                                                                                                        if (v6 == parse_ipv6_bytes("0:0:0:0:0:ffff:7f00:1")) {
-                                                                                                            if (!parse_ipv6_bytes("[::1.2.3.4]").is_none()) {
-                                                                                                                if (parse_ipv6_bytes("[::1.2.3.4]") == parse_ipv6_bytes("::102:304")) {
-                                                                                                                    if parse_ipv6_bytes("::ffff:127.0.0.256").is_none() {
-                                                                                                                        if parse_ipv6_bytes("1:2:3:4:5:6:7:1.2.3.4").is_none() {
-                                                                                                                            if parse_ipv6_bytes("::ffff:1.2.3.4:5").is_none() {
-                                                                                                                                if parse_ipv6_bytes("1.2.3.4").is_none() {
-                                                                                                                                    if al_truthy(&(x509_issuer_valid(x509_window_cert(1001, 2000), 1000))) {
-                                                                                                                                        if (!(al_truthy(&(x509_issuer_valid(x509_window_cert(1002, 2000), 1000))))) {
-                                                                                                                                            if al_truthy(&(x509_issuer_valid(x509_window_cert(0, 1000), 1000))) {
-                                                                                                                                                (!(al_truthy(&(x509_issuer_valid(x509_window_cert(0, 999), 1000)))))
-                                                                                                                                            } else {
-                                                                                                                                                None
-                                                                                                                                            }
-                                                                                                                                        } else {
-                                                                                                                                            None
-                                                                                                                                        }
-                                                                                                                                    } else {
-                                                                                                                                        None
-                                                                                                                                    }
-                                                                                                                                } else {
-                                                                                                                                    None
-                                                                                                                                }
-                                                                                                                            } else {
-                                                                                                                                None
-                                                                                                                            }
-                                                                                                                        } else {
-                                                                                                                            None
-                                                                                                                        }
-                                                                                                                    } else {
-                                                                                                                        None
-                                                                                                                    }
-                                                                                                                } else {
-                                                                                                                    None
-                                                                                                                }
-                                                                                                            } else {
-                                                                                                                None
-                                                                                                            }
-                                                                                                        } else {
-                                                                                                            None
-                                                                                                        }
-                                                                                                    } else {
-                                                                                                        None
-                                                                                                    }
-                                                                                                } else {
-                                                                                                    None
-                                                                                                }
-                                                                                            } else {
-                                                                                                None
-                                                                                            }
-                                                                                        } else {
-                                                                                            None
-                                                                                        }
-                                                                                    } else {
-                                                                                        None
-                                                                                    }
-                                                                                } else {
-                                                                                    None
-                                                                                }
-                                                                            } else {
-                                                                                None
-                                                                            }
-                                                                        } else {
-                                                                            None
-                                                                        }
-                                                                    } else {
-                                                                        None
-                                                                    }
-                                                                } else {
-                                                                    None
-                                                                }
-                                                            } else {
-                                                                None
-                                                            }
-                                                        } else {
-                                                            None
-                                                        }
-                                                    } else {
-                                                        None
-                                                    }
-                                                } else {
-                                                    None
-                                                }
-                                            } else {
-                                                None
-                                            }
-                                        } else {
-                                            None
-                                        }
-                                    } else {
-                                        None
-                                    }
-                                } else {
-                                    None
-                                }
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        }
-    }
-
-    /// Build EncryptedExtensions carrying only the selected ALPN protocol, if any.
-    // local
-    fn tls_build_ee(alpn: String) -> String {
-        let exts = (if (alpn == "") { "" } else { tls_alpn_ext(vec![alpn]) });
-        let body = concat(bytes_u16_be(exts.len()), exts);
-        concat(bytes_byte(8), bytes_u24_be(body.len()), body)
-    }
-
-    /// CertificateEntry list for a leaf-first DER chain, each with an empty extension vector.
-    // local
-    fn tls_cert_entries(ders: Vec<String>, acc: Vec<String>) -> String {
-        if ders.is_none() {
-            bytes_concat(reverse(acc))
-        } else {
-            tls_cert_entries(tail(ders), cons(concat(bytes_u24_be(head(ders).len()), head(ders), bytes_u16_be(0)), acc))
-        }
-    }
-
-    /// Build a Certificate message with an empty request context; an empty chain is the mTLS "no certificate".
-    // local
-    fn tls_build_cert(ders: Vec<String>) -> String {
-        let entries = tls_cert_entries(ders, None);
-        let clist = concat(bytes_byte(0), bytes_u24_be(entries.len()), entries);
-        concat(bytes_byte(11), bytes_u24_be(clist.len()), clist)
-    }
-
     /// Build CertificateVerify with the server or client RFC 8446 context, signing with Ed25519 or
     /// ECDSA-P256-SHA256; nil when the signing key is unusable.
     // local
@@ -5099,29 +2055,12 @@ pub mod acr_tls {
         }
     }
 
-    /// CertificateRequest with an empty context and the schemes this server verifies: ed25519,
-    /// ecdsa_secp256r1_sha256 and rsa_pss_rsae_sha256.
-    // local
-    fn tls_build_cert_request() -> String {
-        let algs = concat(bytes_u16_be(6), bytes_u16_be(2055), bytes_u16_be(1027), bytes_u16_be(2052));
-        let exts = concat(bytes_u16_be(13), bytes_u16_be(algs.len()), algs);
-        let body = concat(bytes_byte(0), bytes_u16_be(exts.len()), exts);
-        concat(bytes_byte(13), bytes_u24_be(body.len()), body)
-    }
-
-    /// Build Finished message.
-    // local
-    fn tls_build_finished(base_key: String, th: String) -> String {
-        let verify = tls13_finished_verify(base_key, th);
-        concat(bytes_byte(20), bytes_u24_be(verify.len()), verify)
-    }
-
     /// Connect, reassemble ServerHello without extra plaintext messages, then establish handshake keys.
     /// Fails closed before connecting when require-ca is true and sni or the CA trust store is invalid/empty.
     /// timeout-ms bounds the TCP connect and the whole handshake together, not each record read.
     // local
     // !caps: (!io !fs-ro)
-    fn tls_connect_impl(host: String, port: i64, cfg: TLSClientCfg, timeout_ms: i64) -> Option<TLSConnection> {
+    fn tls_connect_impl(host: String, port: i64, cfg: Tlsclientcfg, timeout_ms: i64) -> Option<TLSConnection> {
         if (al_truthy(&(tlsclientcfg_require_ca(cfg))) &&
             ((!al_truthy(&(https_wire_atom_p(tlsclientcfg_sni(cfg))))) ||
                 (tlsclientcfg_ca_pem(cfg) == "") ||
@@ -5135,7 +2074,13 @@ pub mod acr_tls {
             } else {
                 let priv_ = random32();
                 let pub_ = x25519_base(priv_);
-                let ch = tls_build_client_hello(random32(), pub_, tlsclientcfg_sni(cfg), tlsclientcfg_ciphers(cfg), tlsclientcfg_alpn(cfg));
+                let ch = tls_build_client_hello(
+                    random32(),
+                    pub_,
+                    tlsclientcfg_sni(cfg),
+                    tlsclientcfg_ciphers(cfg),
+                    tlsclientcfg_alpn(cfg)
+                );
                 let wr = tls_write_record(fd, 22, ch);
                 let rec = if wr.is_none() {
                     None
@@ -5165,12 +2110,6 @@ pub mod acr_tls {
         }
     }
 
-    /// Default client profile: both suites (ChaCha20-Poly1305 preferred), no ALPN and no client certificate.
-    // local
-    fn tls_client_cfg(sni: String, pin: String, ca_pem: String, require_ca: bool) -> TLSClientCfg {
-        make_tlsclientcfg(sni, pin, ca_pem, require_ca, vec![4867, 4865], None, None, "", sym("none"))
-    }
-
     /// Establish TLS 1.3 connection pinning server identity to an expected 32-byte Ed25519 public key.
     /// Verifies X.509 SPKI key equality against expected-pub AND RFC 8446 CertificateVerify + Finished.
     // !caps: (!io !fs-ro)
@@ -5198,88 +2137,6 @@ pub mod acr_tls {
         } else {
             let pem = x509_load_ca_argument(ca_pem_or_path);
             tls_connect_impl(host, port, tls_client_cfg(sni, "", pem, true), 15000)
-        }
-    }
-
-    /// Parse a millisecond option: default when absent, -2 when it is not a plain decimal of at most 9 digits.
-    // local
-    fn tls_opt_ms(opts: HashMap<Symbol, String>, key: Symbol, default: i64) -> i64 {
-        let s = al_map_get_or(opts, key, "");
-        if (s.len() == 0) {
-            default
-        } else if ((s.len() > 9) || (!(al_truthy(&(http_digits_ok(s, 0)))))) {
-            -2
-        } else {
-            decimal_at(s, 0, 0)
-        }
-    }
-
-    /// Read a PEM option that is inline text (contains "-----BEGIN ") or else a file path; "" stays "".
-    // local
-    // !caps: !fs-ro
-    fn tls_load_pem_argument(pem_or_path: String) -> String {
-        if (pem_or_path.len() == 0) {
-            ""
-        } else if (string_find(pem_or_path, "-----BEGIN ", 0) >= 0) {
-            pem_or_path
-        } else {
-            read_file(pem_or_path)
-        }
-    }
-
-    /// Client suite option: "" offers both (ChaCha20 first), "aes128gcm" or "chacha20" offer one; nil if unknown.
-    // local
-    fn tls_client_suites(s: String) -> Option<Vec<i64>> {
-        if (s == "") {
-            vec![4867, 4865]
-        } else if (s == "aes128gcm") {
-            vec![4865]
-        } else if (s == "chacha20") {
-            vec![4867]
-        } else {
-            None
-        }
-    }
-
-    /// Server suite option: 0 follows the client's order, else the only permitted suite; -1 if unknown.
-    // local
-    fn tls_server_suite(s: String) -> i64 {
-        if (s == "") {
-            0
-        } else if (s == "aes128gcm") {
-            4865
-        } else if (s == "chacha20") {
-            4867
-        } else {
-            -1
-        }
-    }
-
-    /// Client mTLS identity from options as (cons (cons kind key) chain): 'client-cert-pem / 'client-key-pem
-    /// (PEM text or paths), or raw 'client-cert-der / 'client-key / 'client-key-kind. Kind 'none means no
-    /// identity is configured; nil means it is incomplete, unparsable or holds an out-of-range key.
-    // local
-    // !caps: !fs-ro
-    fn tls_client_identity(opts: HashMap<Symbol, String>) -> Option<((Symbol, String), Vec<String>)> {
-        let cert_pem = tls_load_pem_argument(al_map_get_or(opts, sym("client-cert-pem"), ""));
-        let key_pem = tls_load_pem_argument(al_map_get_or(opts, sym("client-key-pem"), ""));
-        let cert_der = al_map_get_or(opts, sym("client-cert-der"), "");
-        let raw_key = al_map_get_or(opts, sym("client-key"), "");
-        let kind_s = al_map_get_or(opts, sym("client-key-kind"), "");
-        let chain = if (cert_pem == "") {
-            (if (cert_der == "") { None } else { vec![cert_der] })
-        } else {
-            acr_tls_parse_pem(cert_pem)
-        };
-        let key = (if (!(key_pem == "")) { acr_tls_parse_ec_key(key_pem) } else { (if (raw_key == "") { None } else { (if (kind_s == "p256") { cons(sym("p256"), raw_key) } else { (if ((kind_s == "") || (kind_s == "ed25519")) { cons(sym("ed25519"), raw_key) } else { None }) }) }) });
-        if (chain.is_none() && (key_pem == "") && (raw_key == "")) {
-            cons(cons(sym("none"), ""), None)
-        } else if (chain.is_none() || key.is_none() || (!(tail(key).len() == 32))) {
-            None
-        } else if (al_eq(head(key), sym("p256")) && (!al_truthy(&(p256_scalar_ok(tail(key)))))) {
-            None
-        } else {
-            cons(key, chain)
         }
     }
 
@@ -5320,889 +2177,14 @@ pub mod acr_tls {
         }
     }
 
-    /// Parse one ASN.1 DER TLV at buf[off..end), returning (list tag val-start val-end next-off) or nil.
-    // local
-    fn der_read_tlv(buf: String, off: i64, end: i64) -> Option<Vec<i64>> {
-        if (al_wrap((off + 2)) > end) {
-            None
-        } else {
-            let tag = al_at(buf, off);
-            let l0 = al_at(buf, al_wrap((off + 1)));
-            if (l0 < 128) {
-                let vstart = al_wrap((off + 2));
-                let vend = al_wrap((al_wrap((off + 2)) + l0));
-                if (vend > end) {
-                    None
-                } else {
-                    vec![tag, vstart, vend, vend]
-                }
-            } else if (l0 == 129) {
-                if (al_wrap((off + 3)) > end) {
-                    None
-                } else {
-                    let vlen = al_at(buf, al_wrap((off + 2)));
-                    let vstart = al_wrap((off + 3));
-                    let vend = al_wrap((vstart + vlen));
-                    if ((vlen < 128) || (vend > end)) {
-                        None
-                    } else {
-                        vec![tag, vstart, vend, vend]
-                    }
-                }
-            } else if (l0 == 130) {
-                if (al_wrap((off + 4)) > end) {
-                    None
-                } else {
-                    let vlen = (al_wrap((al_at(buf, al_wrap((off + 2))) << 8)) | al_at(buf, al_wrap((off + 3))));
-                    let vstart = al_wrap((off + 4));
-                    let vend = al_wrap((vstart + vlen));
-                    if ((vlen < 256) || (vend > end)) {
-                        None
-                    } else {
-                        vec![tag, vstart, vend, vend]
-                    }
-                }
-            } else {
-                None
-            }
-        }
-    }
-
-    /// Skip n ASN.1 DER TLVs in buf[off..end), returning the next offset or -1 on malformed DER.
-    // local
-    fn der_skip_n(buf: String, off: i64, end: i64, n: i64) -> i64 {
-        if (n <= 0) {
-            off
-        } else {
-            let tlv = der_read_tlv(buf, off, end);
-            if tlv.is_none() {
-                -1
-            } else {
-                der_skip_n(buf, nth(3, tlv), end, al_wrap((n - 1)))
-            }
-        }
-    }
-
-    /// Public-key material decoded from SubjectPublicKeyInfo.
-    pub struct X509PublicKey {
-        pub kind: Symbol,
-        pub key: String,
-        pub exponent: i64,
-    }
-
-    pub fn make_x509publickey(kind: Symbol, key: String, exponent: i64) -> X509PublicKey {
-        X509PublicKey { kind, key, exponent }
-    }
-
-    /// Parsed extension state accumulated while walking an Extensions sequence.
-    pub struct X509Extensions {
-        pub san_dns_names: Vec<String>,
-        pub san_ip_names: Vec<String>,
-        pub san_present: bool,
-        pub is_ca: bool,
-        pub path_len: i64,
-        pub key_usage_present: bool,
-        pub key_cert_sign: bool,
-        pub digital_signature: bool,
-        pub eku_server_auth: bool,
-        pub eku_client_auth: bool,
-    }
-
-    pub fn make_x509extensions(san_dns_names: Vec<String>, san_ip_names: Vec<String>, san_present: bool, is_ca: bool, path_len: i64, key_usage_present: bool, key_cert_sign: bool, digital_signature: bool, eku_server_auth: bool, eku_client_auth: bool) -> X509Extensions {
-        X509Extensions { san_dns_names, san_ip_names, san_present, is_ca, path_len, key_usage_present, key_cert_sign, digital_signature, eku_server_auth, eku_client_auth }
-    }
-
-    /// Parsed certificate fields required by path and endpoint validation.
-    pub struct X509Certificate {
-        pub der: String,
-        pub tbs: String,
-        pub sig_alg: Symbol,
-        pub signature: String,
-        pub issuer: String,
-        pub subject: String,
-        pub not_before: i64,
-        pub not_after: i64,
-        pub common_name: String,
-        pub san_dns_names: Vec<String>,
-        pub san_ip_names: Vec<String>,
-        pub san_present: bool,
-        pub is_ca: bool,
-        pub path_len: i64,
-        pub key_usage_present: bool,
-        pub key_cert_sign: bool,
-        pub digital_signature: bool,
-        pub eku_server_auth: bool,
-        pub public_key: X509PublicKey,
-        pub eku_client_auth: bool,
-    }
-
-    pub fn make_x509certificate(der: String, tbs: String, sig_alg: Symbol, signature: String, issuer: String, subject: String, not_before: i64, not_after: i64, common_name: String, san_dns_names: Vec<String>, san_ip_names: Vec<String>, san_present: bool, is_ca: bool, path_len: i64, key_usage_present: bool, key_cert_sign: bool, digital_signature: bool, eku_server_auth: bool, public_key: X509PublicKey, eku_client_auth: bool) -> X509Certificate {
-        X509Certificate { der, tbs, sig_alg, signature, issuer, subject, not_before, not_after, common_name, san_dns_names, san_ip_names, san_present, is_ca, path_len, key_usage_present, key_cert_sign, digital_signature, eku_server_auth, public_key, eku_client_auth }
-    }
-
-    /// Compare an OID value against its compact DER value octets.
-    // local
-    fn der_oid_equal(buf: String, tlv: Vec<i64>, value: String) -> bool {
-        (
-            (nth(0, tlv) == 6) &&
-            ((&buf[nth(1, tlv)..nth(2, tlv)] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == value)
-        )
-    }
-
-    /// Map supported X.509 signature OIDs to internal names.
-    // local
-    fn x509_signature_kind(buf: String, alg: Vec<i64>) -> Option<Symbol> {
-        let oid = der_read_tlv(buf, nth(1, alg), nth(2, alg));
-        if oid.is_none() {
-            None
-        } else {
-            let v = (&buf[nth(1, oid)..nth(2, oid)] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-            if (v == concat(bytes_byte(43), bytes_byte(101), bytes_byte(112))) {
-                sym("ed25519")
-            } else if (v == concat(bytes_byte(42), bytes_byte(134), bytes_byte(72), bytes_byte(206), bytes_byte(61), bytes_byte(4), bytes_byte(3), bytes_byte(2))) {
-                sym("ecdsa-sha256")
-            } else if (v == concat(bytes_byte(42), bytes_byte(134), bytes_byte(72), bytes_byte(134), bytes_byte(247), bytes_byte(13), bytes_byte(1), bytes_byte(1), bytes_byte(11))) {
-                sym("rsa-sha256")
-            } else if (v == concat(bytes_byte(42), bytes_byte(134), bytes_byte(72), bytes_byte(134), bytes_byte(247), bytes_byte(13), bytes_byte(1), bytes_byte(1), bytes_byte(10))) {
-                sym("rsa-pss-sha256")
-            } else {
-                None
-            }
-        }
-    }
-
-    /// Read a small nonnegative DER INTEGER, rejecting values outside fixnum range.
-    // local
-    fn der_small_uint_loop(buf: String, off: i64, end: i64, v: i64) -> Option<i64> {
-        if (off == end) {
-            v
-        } else if (v > 4503599627370495) {
-            None
-        } else {
-            der_small_uint_loop(buf, al_wrap((off + 1)), end, al_wrap((al_wrap((v * 256)) + al_at(buf, off))))
-        }
-    }
-
-    /// Decode one canonical DER INTEGER used for exponents and path lengths.
-    // local
-    fn der_unsigned_value(buf: String, tlv: Vec<i64>) -> Option<i64> {
-        let start = nth(1, tlv);
-        let end = nth(2, tlv);
-        let n = al_wrap((end - start));
-        if ((!(nth(0, tlv) == 2)) ||
-            (n == 0) ||
-            (!((al_at(buf, start) & 128) == 0)) ||
-            ((n > 1) && (al_at(buf, start) == 0) && ((al_at(buf, al_wrap((start + 1))) & 128) == 0))) {
-            None
-        } else {
-            der_small_uint_loop(buf, start, end, 0)
-        }
-    }
-
-    /// Decode Ed25519, P-256 or RSA SubjectPublicKeyInfo.
-    // local
-    fn x509_parse_spki(buf: String, spki: Vec<i64>) -> Option<X509PublicKey> {
-        let alg = der_read_tlv(buf, nth(1, spki), nth(2, spki));
-        let bits = (if alg.is_none() { None } else { der_read_tlv(buf, nth(3, alg), nth(2, spki)) });
-        if (alg.is_none() ||
-            bits.is_none() ||
-            (!(nth(0, alg) == 48)) ||
-            (!(nth(0, bits) == 3)) ||
-            (nth(2, bits) <= nth(1, bits)) ||
-            (!(al_at(buf, nth(1, bits)) == 0)) ||
-            (!(nth(3, bits) == nth(2, spki)))) {
-            None
-        } else {
-            let oid = der_read_tlv(buf, nth(1, alg), nth(2, alg));
-            let key = (&buf[al_wrap((nth(1, bits) + 1))..nth(2, bits)] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-            if oid.is_none() {
-                None
-            } else {
-                let ov = (&buf[nth(1, oid)..nth(2, oid)] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-                if (ov == concat(bytes_byte(43), bytes_byte(101), bytes_byte(112))) {
-                    if ((key.len() == 32) && (nth(3, oid) == nth(2, alg))) {
-                        make_x509publickey(sym("ed25519"), key, 0)
-                    } else {
-                        None
-                    }
-                } else if (ov == concat(bytes_byte(42), bytes_byte(134), bytes_byte(72), bytes_byte(206), bytes_byte(61), bytes_byte(2), bytes_byte(1))) {
-                    let curve = der_read_tlv(buf, nth(3, oid), nth(2, alg));
-                    if ((!curve.is_none()) &&
-                        al_truthy(&(der_oid_equal(buf, curve, concat(bytes_byte(42), bytes_byte(134), bytes_byte(72), bytes_byte(206), bytes_byte(61), bytes_byte(3), bytes_byte(1), bytes_byte(7))))) &&
-                        (!p256_decode_public(key).is_none())) {
-                        make_x509publickey(sym("p256"), key, 0)
-                    } else {
-                        None
-                    }
-                } else if (ov == concat(bytes_byte(42), bytes_byte(134), bytes_byte(72), bytes_byte(134), bytes_byte(247), bytes_byte(13), bytes_byte(1), bytes_byte(1), bytes_byte(1))) {
-                    x509_parse_rsa_key(key)
-                } else {
-                    None
-                }
-            }
-        }
-    }
-
-    /// Decode the RSAPublicKey SEQUENCE nested in an RSA SPKI bit string.
-    // local
-    fn x509_parse_rsa_key(wire: String) -> Option<X509PublicKey> {
-        let seq = der_read_tlv(wire, 0, wire.len());
-        if (seq.is_none() || (!(nth(0, seq) == 48)) || (!(nth(3, seq) == wire.len()))) {
-            None
-        } else {
-            let nt = der_read_tlv(wire, nth(1, seq), nth(2, seq));
-            let et = (if nt.is_none() { None } else { der_read_tlv(wire, nth(3, nt), nth(2, seq)) });
-            if (nt.is_none() || et.is_none() || (!(nth(3, et) == nth(2, seq)))) {
-                None
-            } else {
-                let e = der_unsigned_value(wire, et);
-                let n_start = nth(1, nt);
-                let n_start_2 = if ((nth(2, nt) > n_start) && (al_at(wire, n_start) == 0)) {
-                    al_wrap((n_start + 1))
-                } else {
-                    n_start
-                };
-                let n_len = al_wrap((nth(2, nt) - n_start_2));
-                if (e.is_none() ||
-                    (!(nth(0, nt) == 2)) ||
-                    (n_len < 256) ||
-                    (n_len > 512) ||
-                    (al_wrap((nth(2, nt) - nth(1, nt))) <= 1) ||
-                    (!(al_at(wire, nth(1, nt)) == 0)) ||
-                    (!((al_at(wire, n_start_2) & 128) == 128)) ||
-                    ((al_at(wire, al_wrap((nth(1, nt) + 1))) & 128) == 0) ||
-                    (e <= 1) ||
-                    ((e & 1) == 0)) {
-                    None
-                } else {
-                    make_x509publickey(
-                        sym("rsa"),
-                        (&wire[n_start_2..nth(2, nt)] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
-                        e
-                    )
-                }
-            }
-        }
-    }
-
-    /// Parse two decimal digits at a fixed offset, returning -1 on malformed input.
-    // local
-    fn decimal_2(s: String, off: i64) -> i64 {
-        if ((al_wrap((off + 2)) > s.len()) ||
-            (al_at(s, off) < 48) ||
-            (al_at(s, off) > 57) ||
-            (al_at(s, al_wrap((off + 1))) < 48) ||
-            (al_at(s, al_wrap((off + 1))) > 57)) {
-            -1
-        } else {
-            al_wrap((al_wrap((al_wrap((al_at(s, off) - 48)) * 10)) + al_wrap((al_at(s, al_wrap((off + 1))) - 48))))
-        }
-    }
-
-    /// Gregorian leap-year predicate.
-    // local
-    fn leap_year(year: i64) -> bool {
-        ((al_mod(year, 400) == 0) || ((!(al_mod(year, 100) == 0)) && (al_mod(year, 4) == 0)))
-    }
-
-    /// Count complete days before a year from the Unix epoch.
-    // local
-    fn days_before_year(year: i64, cur: i64, days: i64) -> i64 {
-        if (cur >= year) {
-            days
-        } else {
-            days_before_year(year, al_wrap((cur + 1)), al_wrap((days + (if al_truthy(&(leap_year(cur))) { 366 } else { 365 }))))
-        }
-    }
-
-    /// Days in one Gregorian month.
-    // local
-    fn month_days(year: i64, month: i64) -> i64 {
-        if ((month == 1) ||
-            (month == 3) ||
-            (month == 5) ||
-            (month == 7) ||
-            (month == 8) ||
-            (month == 10) ||
-            (month == 12)) {
-            31
-        } else if (month == 2) {
-            if al_truthy(&(leap_year(year))) {
-                29
-            } else {
-                28
-            }
-        } else {
-            30
-        }
-    }
-
-    /// Count complete days before a month.
-    // local
-    fn days_before_month(year: i64, month: i64, cur: i64, days: i64) -> i64 {
-        if (cur >= month) {
-            days
-        } else {
-            days_before_month(year, month, al_wrap((cur + 1)), al_wrap((days + month_days(year, cur))))
-        }
-    }
-
-    /// Convert a validated UTC calendar tuple to Unix seconds.
-    // local
-    fn calendar_to_epoch(year: i64, month: i64, day: i64, hour: i64, minute: i64, second: i64) -> i64 {
-        if ((year < 1970) ||
-            (year > 9999) ||
-            (month < 1) ||
-            (month > 12) ||
-            (day < 1) ||
-            (day > month_days(year, month)) ||
-            (hour < 0) ||
-            (hour > 23) ||
-            (minute < 0) ||
-            (minute > 59) ||
-            (second < 0) ||
-            (second > 59)) {
-            -1
-        } else {
-            al_wrap((al_wrap((al_wrap((days_before_year(year, 1970, 0) + al_wrap((days_before_month(year, month, 1, 0) + al_wrap((day - 1)))))) * 86400)) + al_wrap((al_wrap((hour * 3600)) + al_wrap((al_wrap((minute * 60)) + second))))))
-        }
-    }
-
-    /// Decode canonical Zulu UTCTime or GeneralizedTime to Unix seconds, rejecting non-digit years.
-    // local
-    fn x509_time(buf: String, tlv: Vec<i64>) -> i64 {
-        let s = (&buf[nth(1, tlv)..nth(2, tlv)] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-        let tag = nth(0, tlv);
-        let general = (tag == 24);
-        let want = (if al_truthy(&(general)) { 15 } else { 13 });
-        if ((!(al_truthy(&(general)) || (tag == 23))) ||
-            (!(s.len() == want)) ||
-            (!(al_at(s, al_wrap((want - 1))) == 90))) {
-            -1
-        } else {
-            let yy = decimal_2(s, 0);
-            let ylo = (if al_truthy(&(general)) { decimal_2(s, 2) } else { 0 });
-            if ((yy < 0) || (ylo < 0)) {
-                -1
-            } else {
-                let year = (if al_truthy(&(general)) { al_wrap((al_wrap((yy * 100)) + ylo)) } else { (if (yy >= 50) { al_wrap((1900 + yy)) } else { al_wrap((2000 + yy)) }) });
-                let off = (if al_truthy(&(general)) { 4 } else { 2 });
-                calendar_to_epoch(year, decimal_2(s, off), decimal_2(s, al_wrap((off + 2))), decimal_2(s, al_wrap((off + 4))), decimal_2(s, al_wrap((off + 6))), decimal_2(s, al_wrap((off + 8))))
-            }
-        }
-    }
-
-    /// Extract the first commonName value from a Name.
-    // local
-    fn x509_name_cn(buf: String, name: Vec<i64>, off: i64) -> String {
-        if (off >= nth(2, name)) {
-            ""
-        } else {
-            let setv = der_read_tlv(buf, off, nth(2, name));
-            if (setv.is_none() || (!(nth(0, setv) == 49))) {
-                ""
-            } else {
-                let seq = der_read_tlv(buf, nth(1, setv), nth(2, setv));
-                if (seq.is_none() || (!(nth(0, seq) == 48))) {
-                    x509_name_cn(buf, name, nth(3, setv))
-                } else {
-                    let oid = der_read_tlv(buf, nth(1, seq), nth(2, seq));
-                    let val = (if oid.is_none() { None } else { der_read_tlv(buf, nth(3, oid), nth(2, seq)) });
-                    if ((!oid.is_none()) &&
-                        (!val.is_none()) &&
-                        al_truthy(&(der_oid_equal(buf, oid, concat(bytes_byte(85), bytes_byte(4), bytes_byte(3)))))) {
-                        (&buf[nth(1, val)..nth(2, val)] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
-                    } else {
-                        x509_name_cn(buf, name, nth(3, setv))
-                    }
-                }
-            }
-        }
-    }
-
-    /// Default extension state: DNS/IP SANs, SAN-presence, CA, pathLen, KU, keyCertSign, digitalSignature,
-    /// EKU serverAuth and EKU clientAuth (an absent EKU permits every purpose).
-    // local
-    fn x509_extension_defaults() -> X509Extensions {
-        make_x509extensions(None, None, None, None, -1, None, None, None, true, true)
-    }
-
-    /// Decode dNSName and IPv4/IPv6 iPAddress GeneralNames into typed lists, or nil on malformed SAN DER.
-    // local
-    fn x509_san_loop(buf: String, off: i64, end: i64, dns_acc: Vec<String>, ip_acc: Vec<String>) -> Option<(Vec<String>, Vec<String>)> {
-        if (off == end) {
-            cons(reverse(dns_acc), reverse(ip_acc))
-        } else {
-            let name = der_read_tlv(buf, off, end);
-            if name.is_none() {
-                None
-            } else if (nth(0, name) == 130) {
-                x509_san_loop(buf, nth(3, name), end, cons(
-                    (&buf[nth(1, name)..nth(2, name)] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
-                    dns_acc
-                ), ip_acc)
-            } else if (nth(0, name) == 135) {
-                let n = al_wrap((nth(2, name) - nth(1, name)));
-                if (n == 4) {
-                    x509_san_loop(buf, nth(3, name), end, dns_acc, cons(
-                        concat((al_at(buf, nth(1, name))).to_string(), ".", (al_at(buf, al_wrap((nth(1, name) + 1)))).to_string(), ".", (al_at(buf, al_wrap((nth(1, name) + 2)))).to_string(), ".", (al_at(buf, al_wrap((nth(1, name) + 3)))).to_string()),
-                        ip_acc
-                    ))
-                } else if (n == 16) {
-                    x509_san_loop(buf, nth(3, name), end, dns_acc, cons(
-                        format_ipv6_hex((&buf[nth(1, name)..nth(2, name)] /* approximate: byte-string sub, panics off a UTF-8 boundary */), 0, None),
-                        ip_acc
-                    ))
-                } else {
-                    None
-                }
-            } else {
-                x509_san_loop(buf, nth(3, name), end, dns_acc, ip_acc)
-            }
-        }
-    }
-
-    /// Validate X.690 DER OID value octets: non-empty, terminated, no leading 0x80 subidentifier padding.
-    // local
-    fn der_oid_valid_loop(buf: String, off: i64, end: i64, at_start: bool) -> bool {
-        if (off >= end) {
-            at_start
-        } else {
-            let b = al_at(buf, off);
-            if (al_truthy(&(at_start)) && (b == 128)) {
-                None
-            } else if (b >= 128) {
-                der_oid_valid_loop(buf, al_wrap((off + 1)), end, None)
-            } else {
-                der_oid_valid_loop(buf, al_wrap((off + 1)), end, true)
-            }
-        }
-    }
-
-    /// Validate all EKU OID TLVs in a SEQUENCE and return (cons has-server-auth has-client-auth), where
-    /// anyExtendedKeyUsage grants both, or nil on malformed DER.
-    // local
-    fn x509_eku_walk(buf: String, off: i64, end: i64, server: bool, client: bool) -> Option<(bool, bool)> {
-        if (off >= end) {
-            cons(server, client)
-        } else {
-            let tlv = der_read_tlv(buf, off, end);
-            if (tlv.is_none() ||
-                (!(nth(0, tlv) == 6)) ||
-                (nth(1, tlv) >= nth(2, tlv)) ||
-                (!(al_truthy(&(der_oid_valid_loop(buf, nth(1, tlv), nth(2, tlv), true)))))) {
-                None
-            } else {
-                let ov = (&buf[nth(1, tlv)..nth(2, tlv)] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-                let kp = concat(bytes_byte(43), bytes_byte(6), bytes_byte(1), bytes_byte(5), bytes_byte(5), bytes_byte(7), bytes_byte(3));
-                let any = (ov == concat(bytes_byte(85), bytes_byte(29), bytes_byte(37), bytes_byte(0)));
-                x509_eku_walk(buf, nth(3, tlv), end, if al_truthy(&(server)) {
-                    server
-                } else {
-                    (if al_truthy(&(any)) { any } else { (ov == concat(kp, bytes_byte(1))) })
-                }, if al_truthy(&(client)) {
-                    client
-                } else {
-                    (if al_truthy(&(any)) { any } else { (ov == concat(kp, bytes_byte(2))) })
-                })
-            }
-        }
-    }
-
-    /// Apply one recognized X.509 extension to the path-validation state.
-    // local
-    fn x509_apply_extension(buf: String, ext: Vec<i64>, state: X509Extensions) -> Option<X509Extensions> {
-        let oid = der_read_tlv(buf, nth(1, ext), nth(2, ext));
-        let next0 = (if oid.is_none() { None } else { der_read_tlv(buf, nth(3, oid), nth(2, ext)) });
-        let critical = ((!next0.is_none()) && (nth(0, next0) == 1));
-        let value = (if al_truthy(&(critical)) { der_read_tlv(buf, nth(3, next0), nth(2, ext)) } else { next0 });
-        if (oid.is_none() ||
-            value.is_none() ||
-            (!(nth(0, value) == 4)) ||
-            (!(nth(3, value) == nth(2, ext)))) {
-            None
-        } else {
-            let ov = (&buf[nth(1, oid)..nth(2, oid)] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-            let inner_start = nth(1, value);
-            let inner_end = nth(2, value);
-            if (ov == concat(bytes_byte(85), bytes_byte(29), bytes_byte(17))) {
-                let seq = der_read_tlv(buf, inner_start, inner_end);
-                if (seq.is_none() || (!(nth(0, seq) == 48)) || (!(nth(3, seq) == inner_end))) {
-                    None
-                } else {
-                    let parsed = x509_san_loop(buf, nth(1, seq), nth(2, seq), None, None);
-                    if parsed.is_none() {
-                        None
-                    } else {
-                        make_x509extensions(
-                            head(parsed),
-                            tail(parsed),
-                            true,
-                            x509extensions_is_ca(state),
-                            x509extensions_path_len(state),
-                            x509extensions_key_usage_present(state),
-                            x509extensions_key_cert_sign(state),
-                            x509extensions_digital_signature(state),
-                            x509extensions_eku_server_auth(state),
-                            x509extensions_eku_client_auth(state)
-                        )
-                    }
-                }
-            } else if (ov == concat(bytes_byte(85), bytes_byte(29), bytes_byte(19))) {
-                x509_parse_basic_constraints(buf, inner_start, inner_end, state)
-            } else if (ov == concat(bytes_byte(85), bytes_byte(29), bytes_byte(30))) {
-                None
-            } else if (ov == concat(bytes_byte(85), bytes_byte(29), bytes_byte(15))) {
-                let bits = der_read_tlv(buf, inner_start, inner_end);
-                if (bits.is_none() ||
-                    (!(nth(0, bits) == 3)) ||
-                    (!(nth(3, bits) == inner_end)) ||
-                    (al_wrap((nth(2, bits) - nth(1, bits))) < 2)) {
-                    None
-                } else {
-                    let unused = al_at(buf, nth(1, bits));
-                    let last = al_at(buf, al_wrap((nth(2, bits) - 1)));
-                    let b0 = al_at(buf, al_wrap((nth(1, bits) + 1)));
-                    if ((unused > 7) ||
-                        (!((last & al_wrap((al_wrap((1 << (unused & 63))) - 1))) == 0)) ||
-                        ((last & al_wrap((1 << (unused & 63)))) == 0)) {
-                        None
-                    } else {
-                        make_x509extensions(
-                            x509extensions_san_dns_names(state),
-                            x509extensions_san_ip_names(state),
-                            x509extensions_san_present(state),
-                            x509extensions_is_ca(state),
-                            x509extensions_path_len(state),
-                            true,
-                            (!((b0 & 4) == 0)),
-                            (!((b0 & 128) == 0)),
-                            x509extensions_eku_server_auth(state),
-                            x509extensions_eku_client_auth(state)
-                        )
-                    }
-                }
-            } else if (ov == concat(bytes_byte(85), bytes_byte(29), bytes_byte(37))) {
-                let seq = der_read_tlv(buf, inner_start, inner_end);
-                if (seq.is_none() ||
-                    (!(nth(0, seq) == 48)) ||
-                    (!(nth(3, seq) == inner_end)) ||
-                    (nth(1, seq) >= nth(2, seq))) {
-                    None
-                } else {
-                    let ek = x509_eku_walk(buf, nth(1, seq), nth(2, seq), None, None);
-                    if ek.is_none() {
-                        None
-                    } else {
-                        make_x509extensions(
-                            x509extensions_san_dns_names(state),
-                            x509extensions_san_ip_names(state),
-                            x509extensions_san_present(state),
-                            x509extensions_is_ca(state),
-                            x509extensions_path_len(state),
-                            x509extensions_key_usage_present(state),
-                            x509extensions_key_cert_sign(state),
-                            x509extensions_digital_signature(state),
-                            head(ek),
-                            tail(ek)
-                        )
-                    }
-                }
-            } else if al_truthy(&(critical)) {
-                None
-            } else {
-                state
-            }
-        }
-    }
-
-    /// Decode BasicConstraints strictly: the SEQUENCE holds an optional cA BOOLEAN (exactly one 0x00 or 0xFF octet)
-    /// and then an optional canonical pathLenConstraint INTEGER, nothing else; any other or trailing content is nil.
-    // local
-    fn x509_parse_basic_constraints(buf: String, start: i64, end: i64, state: X509Extensions) -> Option<X509Extensions> {
-        let seq = der_read_tlv(buf, start, end);
-        if (seq.is_none() || (!(nth(0, seq) == 48)) || (!(nth(3, seq) == end))) {
-            None
-        } else {
-            let cend = nth(2, seq);
-            let first = (if (nth(1, seq) == cend) { None } else { der_read_tlv(buf, nth(1, seq), cend) });
-            let bool_p = ((!first.is_none()) && (nth(0, first) == 1));
-            let bval = if (al_truthy(&(bool_p)) && (al_wrap((nth(2, first) - nth(1, first))) == 1)) {
-                al_at(buf, nth(1, first))
-            } else {
-                -1
-            };
-            let poff = (if al_truthy(&(bool_p)) { nth(3, first) } else { nth(1, seq) });
-            let pt = (if (poff == cend) { None } else { der_read_tlv(buf, poff, cend) });
-            let pv = (if pt.is_none() { -1 } else { der_unsigned_value(buf, pt) });
-            if ((first.is_none() && (!(nth(1, seq) == cend))) ||
-                (al_truthy(&(bool_p)) && (!(bval == 0)) && (!(bval == 255))) ||
-                (pt.is_none() && (!(poff == cend))) ||
-                ((!pt.is_none()) && (pv.is_none() || (!(nth(3, pt) == cend))))) {
-                None
-            } else {
-                make_x509extensions(
-                    x509extensions_san_dns_names(state),
-                    x509extensions_san_ip_names(state),
-                    x509extensions_san_present(state),
-                    (bval == 255),
-                    (if pt.is_none() { -1 } else { (pv as i64) }),
-                    x509extensions_key_usage_present(state),
-                    x509extensions_key_cert_sign(state),
-                    x509extensions_digital_signature(state),
-                    x509extensions_eku_server_auth(state),
-                    x509extensions_eku_client_auth(state)
-                )
-            }
-        }
-    }
-
-    /// Walk the Extensions SEQUENCE and reject duplicates.
-    // local
-    fn x509_extensions_loop(buf: String, off: i64, end: i64, seen: HashMap<String, bool>, state: X509Extensions) -> Option<X509Extensions> {
-        if (off == end) {
-            state
-        } else {
-            let ext = der_read_tlv(buf, off, end);
-            if (ext.is_none() || (!(nth(0, ext) == 48))) {
-                None
-            } else {
-                let oid = der_read_tlv(buf, nth(1, ext), nth(2, ext));
-                if oid.is_none() {
-                    None
-                } else {
-                    let ov = (&buf[nth(1, oid)..nth(2, oid)] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-                    if seen.contains_key(ov) {
-                        None
-                    } else {
-                        let next = x509_apply_extension(buf, ext, state);
-                        if next.is_none() {
-                            None
-                        } else {
-                            x509_extensions_loop(buf, nth(3, ext), end, map_put(seen, ov, true), next)
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    /// Decode the optional v3 Extensions wrapper.
-    // local
-    fn x509_parse_extensions(buf: String, off: i64, end: i64) -> Option<X509Extensions> {
-        if (off == end) {
-            x509_extension_defaults()
-        } else {
-            let wrap = der_read_tlv(buf, off, end);
-            if (wrap.is_none() || (!(nth(0, wrap) == 163)) || (!(nth(3, wrap) == end))) {
-                None
-            } else {
-                let seq = der_read_tlv(buf, nth(1, wrap), nth(2, wrap));
-                if (seq.is_none() || (!(nth(0, seq) == 48)) || (!(nth(3, seq) == nth(2, wrap)))) {
-                    None
-                } else {
-                    x509_extensions_loop(buf, nth(1, seq), nth(2, seq), HashMap::new(), x509_extension_defaults())
-                }
-            }
-        }
-    }
-
-    /// Parse the X.509 fields needed for TLS authentication and path validation.
-    // local
-    fn x509_parse_certificate(der: String) -> Option<X509Certificate> {
-        let cert = der_read_tlv(der, 0, der.len());
-        if (cert.is_none() || (!(nth(0, cert) == 48)) || (!(nth(3, cert) == der.len()))) {
-            None
-        } else {
-            let tbs = der_read_tlv(der, nth(1, cert), nth(2, cert));
-            let outer_alg = (if tbs.is_none() { None } else { der_read_tlv(der, nth(3, tbs), nth(2, cert)) });
-            let sigbits = (if outer_alg.is_none() { None } else { der_read_tlv(der, nth(3, outer_alg), nth(2, cert)) });
-            if (tbs.is_none() ||
-                outer_alg.is_none() ||
-                sigbits.is_none() ||
-                (!(nth(0, tbs) == 48)) ||
-                (!(nth(0, outer_alg) == 48)) ||
-                (!(nth(0, sigbits) == 3)) ||
-                (nth(2, sigbits) <= nth(1, sigbits)) ||
-                (!(nth(3, sigbits) == nth(2, cert))) ||
-                (!(al_at(der, nth(1, sigbits)) == 0))) {
-                None
-            } else {
-                let first = der_read_tlv(der, nth(1, tbs), nth(2, tbs));
-                let base = (if ((!first.is_none()) && (nth(0, first) == 160)) { nth(3, first) } else { nth(1, tbs) });
-                let serial = der_read_tlv(der, base, nth(2, tbs));
-                let inner_alg = (if serial.is_none() { None } else { der_read_tlv(der, nth(3, serial), nth(2, tbs)) });
-                let issuer = (if inner_alg.is_none() { None } else { der_read_tlv(der, nth(3, inner_alg), nth(2, tbs)) });
-                let validity = (if issuer.is_none() { None } else { der_read_tlv(der, nth(3, issuer), nth(2, tbs)) });
-                let subject = (if validity.is_none() { None } else { der_read_tlv(der, nth(3, validity), nth(2, tbs)) });
-                let spki = (if subject.is_none() { None } else { der_read_tlv(der, nth(3, subject), nth(2, tbs)) });
-                if (serial.is_none() ||
-                    inner_alg.is_none() ||
-                    issuer.is_none() ||
-                    validity.is_none() ||
-                    subject.is_none() ||
-                    spki.is_none() ||
-                    (!(nth(0, issuer) == 48)) ||
-                    (!(nth(0, validity) == 48)) ||
-                    (!(nth(0, subject) == 48)) ||
-                    (!(nth(0, spki) == 48)) ||
-                    (!((&der[nth(3, serial)..nth(3, inner_alg)] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == (&der[nth(3, tbs)..nth(3, outer_alg)] /* approximate: byte-string sub, panics off a UTF-8 boundary */)))) {
-                    None
-                } else {
-                    let nb = der_read_tlv(der, nth(1, validity), nth(2, validity));
-                    let na = (if nb.is_none() { None } else { der_read_tlv(der, nth(3, nb), nth(2, validity)) });
-                    let key = x509_parse_spki(der, spki);
-                    let ext = x509_parse_extensions(der, nth(3, spki), nth(2, tbs));
-                    let kind = x509_signature_kind(der, outer_alg);
-                    let nb_sec = (if nb.is_none() { -1 } else { x509_time(der, nb) });
-                    let na_sec = (if na.is_none() { -1 } else { x509_time(der, na) });
-                    if (nb.is_none() ||
-                        na.is_none() ||
-                        key.is_none() ||
-                        ext.is_none() ||
-                        kind.is_none() ||
-                        (nb_sec < 0) ||
-                        (na_sec < 0) ||
-                        (nb_sec > na_sec) ||
-                        (!(nth(3, na) == nth(2, validity)))) {
-                        None
-                    } else {
-                        make_x509certificate(
-                            der,
-                            (&der[nth(1, cert)..nth(3, tbs)] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
-                            kind,
-                            (&der[al_wrap((nth(1, sigbits) + 1))..nth(2, sigbits)] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
-                            (&der[nth(3, inner_alg)..nth(3, issuer)] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
-                            (&der[nth(3, validity)..nth(3, subject)] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
-                            nb_sec,
-                            na_sec,
-                            x509_name_cn(der, subject, nth(1, subject)),
-                            x509extensions_san_dns_names(ext),
-                            x509extensions_san_ip_names(ext),
-                            x509extensions_san_present(ext),
-                            x509extensions_is_ca(ext),
-                            x509extensions_path_len(ext),
-                            x509extensions_key_usage_present(ext),
-                            x509extensions_key_cert_sign(ext),
-                            x509extensions_digital_signature(ext),
-                            x509extensions_eku_server_auth(ext),
-                            key,
-                            x509extensions_eku_client_auth(ext)
-                        )
-                    }
-                }
-            }
-        }
-    }
-
-    /// Extract Ed25519 32-byte public key structurally from X.509 Certificate -> TBSCertificate -> SubjectPublicKeyInfo.
-    // local
-    fn tls_extract_cert_ed25519_pub(cert_der: String) -> Option<String> {
-        let n = cert_der.len();
-        let c_tlv = der_read_tlv(cert_der, 0, n);
-        if (c_tlv.is_none() || (!(nth(0, c_tlv) == 48)) || (!(nth(3, c_tlv) == n))) {
-            None
-        } else {
-            let tbs = der_read_tlv(cert_der, nth(1, c_tlv), nth(2, c_tlv));
-            if (tbs.is_none() || (!(nth(0, tbs) == 48))) {
-                None
-            } else {
-                let tstart = nth(1, tbs);
-                let tend = nth(2, tbs);
-                let first = der_read_tlv(cert_der, tstart, tend);
-                if first.is_none() {
-                    None
-                } else {
-                    let after_ver = (if (nth(0, first) == 160) { nth(3, first) } else { tstart });
-                    let spki_off = der_skip_n(cert_der, after_ver, tend, 5);
-                    if (spki_off < 0) {
-                        None
-                    } else {
-                        let spki = der_read_tlv(cert_der, spki_off, tend);
-                        if (spki.is_none() || (!(nth(0, spki) == 48))) {
-                            None
-                        } else {
-                            let alg = der_read_tlv(cert_der, nth(1, spki), nth(2, spki));
-                            let bs = (if alg.is_none() { None } else { der_read_tlv(cert_der, nth(3, alg), nth(2, spki)) });
-                            if (alg.is_none() || (!(nth(0, alg) == 48)) || bs.is_none() || (!(nth(0, bs) == 3))) {
-                                None
-                            } else {
-                                let oid_tlv = der_read_tlv(cert_der, nth(1, alg), nth(2, alg));
-                                let bs_start = nth(1, bs);
-                                let bs_end = nth(2, bs);
-                                if (oid_tlv.is_none() ||
-                                    (!(nth(0, oid_tlv) == 6)) ||
-                                    (!(nth(3, oid_tlv) == nth(2, alg))) ||
-                                    (!(nth(3, bs) == nth(2, spki))) ||
-                                    (!((&cert_der[nth(1, oid_tlv)..nth(2, oid_tlv)] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == bytes_concat(vec![bytes_byte(43), bytes_byte(101), bytes_byte(112)]))) ||
-                                    (!(al_wrap((bs_end - bs_start)) == 33)) ||
-                                    (!(al_at(cert_der, bs_start) == 0))) {
-                                    None
-                                } else {
-                                    (&cert_der[al_wrap((bs_start + 1))..bs_end] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     /// Public helper returning the 32-byte Ed25519 SPKI public key from an X.509 DER certificate (or nil).
     pub fn acr_tls_cert_pubkey(cert_der: String) -> Option<String> {
-        tls_extract_cert_ed25519_pub(cert_der)
-    }
-
-    /// Parse a decimal integer beginning at off, stopping at the first nondigit.
-    // local
-    fn decimal_at(s: String, off: i64, v: i64) -> i64 {
-        if (off >= s.len()) {
-            v
-        } else {
-            let c = al_at(s, off);
-            if ((c >= 48) && (c <= 57)) {
-                decimal_at(s, al_wrap((off + 1)), al_wrap((al_wrap((v * 10)) + al_wrap((c - 48)))))
-            } else {
-                v
-            }
-        }
-    }
-
-    /// Obtain current Unix epoch seconds: combines /proc/stat btime + /proc/uptime and refines with
-    /// /sys/class/rtc/rtc0/since_epoch when present and within 2s (eliminating floor(btime)+floor(uptime)
-    /// 0..1.99s truncation lag without trusting an unsynced or local-time hardware RTC).
-    // local
-    // !caps: !fs-ro
-    fn x509_now_seconds() -> i64 {
-        let stat = read_file("/proc/stat");
-        let at = string_find(stat, "btime ", 0);
-        let uptime = read_file("/proc/uptime");
-        let proc_now = if (at < 0) {
-            -1
-        } else {
-            al_wrap((decimal_at(stat, al_wrap((at + 6)), 0) + decimal_at(uptime, 0, 0)))
-        };
-        if ((proc_now < 0) || sys_stat("/sys/class/rtc/rtc0/since_epoch").is_none()) {
-            proc_now
-        } else {
-            let rtc_s = read_file("/sys/class/rtc/rtc0/since_epoch");
-            if ((rtc_s.len() > 0) && (al_at(rtc_s, 0) >= 48) && (al_at(rtc_s, 0) <= 57)) {
-                let rtc = decimal_at(rtc_s, 0, 0);
-                if ((rtc >= proc_now) && (al_wrap((rtc - proc_now)) <= 2)) {
-                    rtc
-                } else {
-                    proc_now
-                }
-            } else {
-                proc_now
-            }
-        }
+        x509_cert_pubkey(cert_der)
     }
 
     /// Verify one certificate signature with the issuer public key.
     // local
-    fn x509_verify_signature(cert: X509Certificate, issuer: X509Certificate) -> bool {
+    fn x509_verify_signature(cert: X509certificate, issuer: X509certificate) -> bool {
         let key = x509certificate_public_key(issuer);
         let kind = x509certificate_sig_alg(cert);
         let msg = x509certificate_tbs(cert);
@@ -6220,87 +2202,10 @@ pub mod acr_tls {
         }
     }
 
-    /// Whole seconds the true time may exceed x509-now-seconds: that clock is floor(btime) + floor(uptime), trailing
-    /// true time by under 2 s, so a certificate whose notBefore is the next second may already be valid.
-    // local
-    fn x509_clock_slack() -> i64 {
-        1
-    }
-
-    /// Return t if cert's validity period can contain the true time, which lies in [now, now + 2) seconds: a
-    /// certificate issued within the last 2 s is never read as not yet valid (notAfter keeps the lower bound).
-    // local
-    fn x509_time_valid(cert: X509Certificate, now: i64) -> bool {
-        (
-            (al_wrap((now + x509_clock_slack())) >= x509certificate_not_before(cert)) &&
-            (now <= x509certificate_not_after(cert))
-        )
-    }
-
-    /// Require current validity and CA/keyCertSign constraints for an issuing certificate.
-    // local
-    fn x509_issuer_valid(cert: X509Certificate, now: i64) -> bool {
-        if al_truthy(&(x509_time_valid(cert, now))) {
-            if al_truthy(&(x509certificate_is_ca(cert))) {
-                if (!al_truthy(&(x509certificate_key_usage_present(cert)))) {
-                    true
-                } else {
-                    x509certificate_key_cert_sign(cert)
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        }
-    }
-
-    /// Outcome of one path search: ok when a trusted path was found, budget the signature-verification
-    /// allowance left, so an exhaustive search can never cost more checks than it started with.
-    pub struct X509PathRes {
-        pub ok: bool,
-        pub budget: i64,
-    }
-
-    pub fn make_x509pathres(ok: bool, budget: i64) -> X509PathRes {
-        X509PathRes { ok, budget }
-    }
-
-    /// Signature verifications one chain validation may spend in total (matching Go's crypto/x509 budget).
-    /// Colliding CA candidates would otherwise make path building factorial in the chain length.
-    // local
-    fn x509_max_sig_checks() -> i64 {
-        100
-    }
-
-    /// Signature-free issuer preconditions: name chaining, validity, CA role and pathLenConstraint.
-    // local
-    fn x509_issuer_eligible(cert: X509Certificate, issuer: X509Certificate, now: i64, ca_below: i64) -> bool {
-        if (x509certificate_issuer(cert) == x509certificate_subject(issuer)) {
-            if al_truthy(&(x509_issuer_valid(issuer, now))) {
-                ((x509certificate_path_len(issuer) < 0) || (ca_below <= x509certificate_path_len(issuer)))
-            } else {
-                None
-            }
-        } else {
-            None
-        }
-    }
-
-    /// EKU permits purpose: clientAuth when client-auth, else serverAuth (both hold when EKU is absent).
-    // local
-    fn x509_eku_permits(cert: X509Certificate, client_auth: bool) -> bool {
-        if al_truthy(&(client_auth)) {
-            x509certificate_eku_client_auth(cert)
-        } else {
-            x509certificate_eku_server_auth(cert)
-        }
-    }
-
     /// Try every matching trust anchor in roots so key-rotated bundles with duplicate Subject DNs succeed,
     /// enforcing purpose EKU (serverAuth or clientAuth) and charging each signature check against budget.
     // local
-    fn x509_try_roots(cert: X509Certificate, roots: Vec<X509Certificate>, now: i64, ca_below: i64, client_auth: bool, budget: i64) -> X509PathRes {
+    fn x509_try_roots(cert: X509certificate, roots: Vec<X509certificate>, now: i64, ca_below: i64, client_auth: bool, budget: i64) -> X509pathres {
         if roots.is_none() {
             make_x509pathres(None, budget)
         } else if (budget <= 0) {
@@ -6315,18 +2220,6 @@ pub mod acr_tls {
         }
     }
 
-    /// Drop every intermediate whose DER equals used, so a path never revisits a certificate.
-    // local
-    fn x509_without(certs: Vec<X509Certificate>, used: X509Certificate, acc: Vec<X509Certificate>) -> Vec<X509Certificate> {
-        if certs.is_none() {
-            reverse(acc)
-        } else if (x509certificate_der(head(certs)) == x509certificate_der(used)) {
-            x509_without(tail(certs), used, acc)
-        } else {
-            x509_without(tail(certs), used, cons(head(certs), acc))
-        }
-    }
-
     /// Try every matching intermediate candidate in cands and continue path building toward roots; each
     /// intermediate's EKU, when present, must permit the leaf's purpose. A used intermediate is removed
     /// from the remaining pool, so cross-signing peer-supplied CAs cannot loop, and every signature check
@@ -6334,7 +2227,7 @@ pub mod acr_tls {
     /// rather than exploring its orderings. Candidates are never skipped on identity, so a cross-signed
     /// or renewed intermediate sharing a subject and key with a rejected one is still tried.
     // local
-    fn x509_try_intermediates(cert: X509Certificate, cands: Vec<X509Certificate>, all_inter: Vec<X509Certificate>, roots: Vec<X509Certificate>, now: i64, ca_below: i64, depth: i64, client_auth: bool, budget: i64) -> X509PathRes {
+    fn x509_try_intermediates(cert: X509certificate, cands: Vec<X509certificate>, all_inter: Vec<X509certificate>, roots: Vec<X509certificate>, now: i64, ca_below: i64, depth: i64, client_auth: bool, budget: i64) -> X509pathres {
         if cands.is_none() {
             make_x509pathres(None, budget)
         } else if (budget <= 0) {
@@ -6360,7 +2253,7 @@ pub mod acr_tls {
     /// Validate a leaf-to-anchor path across all matching roots and intermediates with CA and pathLen
     /// constraints, bounded by the depth limit and the shared signature-verification budget.
     // local
-    fn x509_validate_path_loop(cert: X509Certificate, intermediates: Vec<X509Certificate>, roots: Vec<X509Certificate>, now: i64, ca_below: i64, depth: i64, client_auth: bool, budget: i64) -> X509PathRes {
+    fn x509_validate_path_loop(cert: X509certificate, intermediates: Vec<X509certificate>, roots: Vec<X509certificate>, now: i64, ca_below: i64, depth: i64, client_auth: bool, budget: i64) -> X509pathres {
         if ((depth > 16) || (budget <= 0)) {
             make_x509pathres(None, (if (budget <= 0) { 0 } else { budget }))
         } else {
@@ -6373,24 +2266,10 @@ pub mod acr_tls {
         }
     }
 
-    /// Require leaf digitalSignature when keyUsage is present and the purpose EKU when EKU is present.
-    // local
-    fn x509_leaf_usage_ok(cert: X509Certificate, client_auth: bool) -> bool {
-        if al_truthy(&(if (!al_truthy(&(x509certificate_key_usage_present(cert)))) {
-                true
-            } else {
-                x509certificate_digital_signature(cert)
-            })) {
-            x509_eku_permits(cert, client_auth)
-        } else {
-            None
-        }
-    }
-
     /// Validate endpoint identity, validity, usage constraints and its path to one PEM trust anchor,
     /// spending at most x509-max-sig-checks signature verifications on the whole search.
     // local
-    fn x509_validate_chain(chain: Vec<X509Certificate>, roots: Vec<X509Certificate>, hostname: String, now: i64) -> bool {
+    fn x509_validate_chain(chain: Vec<X509certificate>, roots: Vec<X509certificate>, hostname: String, now: i64) -> bool {
         if (!chain.is_none()) {
             if (!roots.is_none()) {
                 if (now >= 0) {
@@ -6399,7 +2278,13 @@ pub mod acr_tls {
                             let leaf = head(chain);
                             if al_truthy(&(x509_time_valid(leaf, now))) {
                                 if al_truthy(&(x509_leaf_usage_ok(leaf, None))) {
-                                    if al_truthy(&(x509_endpoint_match(hostname, x509certificate_san_dns_names(leaf), x509certificate_san_ip_names(leaf), x509certificate_common_name(leaf), x509certificate_san_present(leaf)))) {
+                                    if al_truthy(&(x509_endpoint_match(
+                                            hostname,
+                                            x509certificate_san_dns_names(leaf),
+                                            x509certificate_san_ip_names(leaf),
+                                            x509certificate_common_name(leaf),
+                                            x509certificate_san_present(leaf)
+                                        ))) {
                                         x509pathres_ok(x509_validate_path_loop(leaf, tail(chain), roots, now, 0, 0, None, x509_max_sig_checks()))
                                     } else {
                                         None
@@ -6428,7 +2313,7 @@ pub mod acr_tls {
     /// Validate an mTLS client chain (no endpoint name): leaf validity, digitalSignature and clientAuth usage,
     /// and a path to one client trust anchor whose intermediates also permit clientAuth.
     // local
-    fn x509_validate_client_chain(chain: Vec<X509Certificate>, roots: Vec<X509Certificate>, now: i64) -> bool {
+    fn x509_validate_client_chain(chain: Vec<X509certificate>, roots: Vec<X509certificate>, now: i64) -> bool {
         if (!chain.is_none()) {
             if (!roots.is_none()) {
                 if (now >= 0) {
@@ -6459,132 +2344,10 @@ pub mod acr_tls {
         }
     }
 
-    /// Parse all certificates in a DER list, failing closed if any is malformed.
-    // local
-    fn x509_parse_list(ders: Vec<String>, acc: Vec<X509Certificate>) -> Option<Vec<X509Certificate>> {
-        if ders.is_none() {
-            reverse(acc)
-        } else {
-            let cert = x509_parse_certificate(head(ders));
-            if cert.is_none() {
-                None
-            } else {
-                x509_parse_list(tail(ders), cons(cert, acc))
-            }
-        }
-    }
-
-    /// Parse usable anchors from a heterogeneous system bundle, skipping unsupported algorithms.
-    // local
-    fn x509_parse_roots(ders: Vec<String>, acc: Vec<X509Certificate>) -> Vec<X509Certificate> {
-        if ders.is_none() {
-            reverse(acc)
-        } else {
-            let cert = x509_parse_certificate(head(ders));
-            x509_parse_roots(tail(ders), (if cert.is_none() { acc } else { cons(cert, acc) }))
-        }
-    }
-
-    /// Read a CA argument as inline PEM when marked, empty string as empty, otherwise as a filesystem path.
-    // local
-    // !caps: !fs-ro
-    fn x509_load_ca_argument(pem_or_path: String) -> String {
-        if (pem_or_path.len() == 0) {
-            ""
-        } else if (string_find(pem_or_path, "-----BEGIN CERTIFICATE-----", 0) >= 0) {
-            pem_or_path
-        } else {
-            read_file(pem_or_path)
-        }
-    }
-
-    /// Check each CertificateEntry length without treating the chain as PKI trust. This client requests
-    /// no status_request or SCT, so any CertificateEntry extension is unsolicited and rejected (RFC 8446 4.4.2).
-    // local
-    fn tls_cert_entries_ok(msg: String, i: i64, end: i64) -> bool {
-        if (i == end) {
-            true
-        } else if (al_wrap((i + 5)) > end) {
-            None
-        } else {
-            let n = u24_be_at(msg, i);
-            let ext = al_wrap((al_wrap((i + 3)) + n));
-            let off = al_wrap((ext + 2));
-            if (n > 0) {
-                if (off <= end) {
-                    (if (u16_be_at(msg, ext) == 0) { tls_cert_entries_ok(msg, off, end) } else { None })
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        }
-    }
-
-    /// Extract leaf DER only from a well-framed server Certificate with an empty request context.
-    // local
-    fn tls_extract_leaf_cert(msg: String) -> Option<String> {
-        let n = msg.len();
-        if ((n >= 14) &&
-            (al_at(msg, 4) == 0) &&
-            (u24_be_at(msg, 5) == al_wrap((n - 8))) &&
-            al_truthy(&(tls_cert_entries_ok(msg, 8, n)))) {
-            (&msg[11..al_wrap((11 + u24_be_at(msg, 8)))] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
-        } else {
-            None
-        }
-    }
-
-    /// Collect every DER certificate from a validated TLS Certificate list.
-    // local
-    fn tls_cert_list_loop(msg: String, i: i64, end: i64, acc: Vec<String>) -> Vec<String> {
-        if (i == end) {
-            reverse(acc)
-        } else {
-            let n = u24_be_at(msg, i);
-            let cert_end = al_wrap((al_wrap((i + 3)) + n));
-            let next = al_wrap((al_wrap((cert_end + 2)) + u16_be_at(msg, cert_end)));
-            tls_cert_list_loop(msg, next, end, cons(
-                (&msg[al_wrap((i + 3))..cert_end] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
-                acc
-            ))
-        }
-    }
-
-    /// Extract a complete, nonempty DER chain from a framed TLS Certificate message.
-    // local
-    fn tls_extract_cert_chain(msg: String) -> Option<Vec<String>> {
-        let n = msg.len();
-        if ((n >= 14) &&
-            (al_at(msg, 4) == 0) &&
-            (u24_be_at(msg, 5) == al_wrap((n - 8))) &&
-            al_truthy(&(tls_cert_entries_ok(msg, 8, n)))) {
-            let out = tls_cert_list_loop(msg, 8, n, None);
-            if out.is_none() {
-                None
-            } else {
-                out
-            }
-        } else {
-            None
-        }
-    }
-
-    /// Bind the signature to the RFC 8446 server or client CertificateVerify context and handshake hash.
-    // local
-    fn tls_cv_context(th_hash: String, client: bool) -> String {
-        concat("                                                                ", if al_truthy(&(client)) {
-            "TLS 1.3, client CertificateVerify"
-        } else {
-            "TLS 1.3, server CertificateVerify"
-        }, bytes_byte(0), th_hash)
-    }
-
     /// Parse and verify a supported TLS 1.3 CertificateVerify signature over the transcript, using the client
     /// context when client is true (mTLS) and the server context otherwise.
     // local
-    fn tls_verify_cv(msg: String, cert_pub: X509PublicKey, transcript: String, client: bool) -> bool {
+    fn tls_verify_cv(msg: String, cert_pub: X509publickey, transcript: String, client: bool) -> bool {
         if (msg.len() < 8) {
             None
         } else {
@@ -6616,7 +2379,7 @@ pub mod acr_tls {
     /// and peer the server leaf DER.
     // local
     // !caps: (!io !fs-ro)
-    fn tls_client_flight(fd: i64, hk: HashMap<Symbol, String>, tr: String, cfg: TLSClientCfg, deadline: i64, expected: i64, seq: Word64, buf: String, pub_: X509PublicKey, cipher: i64, alpn: String, creq: String, peer: String) -> Option<TLSConnection> {
+    fn tls_client_flight(fd: i64, hk: HashMap<Symbol, String>, tr: String, cfg: Tlsclientcfg, deadline: i64, expected: i64, seq: Word64, buf: String, pub_: X509publickey, cipher: i64, alpn: String, creq: String, peer: String) -> Option<TLSConnection> {
         let allow_ccs = ((expected == 8) && ((word64_hi(seq) == 0) && ((word64_lo(seq) == 0) && (buf == ""))));
         let part = tls_read_hs(fd, deadline, hk.get(sym("s-key")), hk.get(sym("s-iv")), seq, buf, expected, allow_ccs);
         if part.is_none() {
@@ -6708,67 +2471,10 @@ pub mod acr_tls {
         }
     }
 
-    /// Validate EncryptedExtensions for this ClientHello: only the empty SNI acknowledgement, a well-formed
-    /// supported_groups hint and, when ALPN was offered, exactly one offered protocol. Returns the selected
-    /// protocol ("" when none) or nil to reject.
-    // local
-    fn tls_ee_alpn(ext: HashMap<i64, String>, offered: Vec<String>) -> Option<String> {
-        let sni = ext.contains_key(0);
-        let groups = ext.contains_key(10);
-        let alpn = ext.contains_key(16);
-        if ((ext.len() == al_wrap((al_wrap(((if al_truthy(&(sni)) { 1 } else { 0 }) + (if al_truthy(&(groups)) { 1 } else { 0 }))) + (if al_truthy(&(alpn)) { 1 } else { 0 })))) &&
-            ((!al_truthy(&(sni))) || (ext.get(0) == "")) &&
-            ((!al_truthy(&(groups))) ||
-                al_truthy(&({
-                    let ids = ext.get(10);
-                    let n = ids.len();
-                    ((n >= 4) && (((n & 1) == 0) && (u16_be_at(ids, 0) == al_wrap((n - 2)))))
-                })))) {
-            if (!al_truthy(&(alpn))) {
-                ""
-            } else {
-                let names = tls_alpn_parse(ext.get(16));
-                if ((!names.is_none()) && tail(names).is_none() && al_truthy(&(str_member(head(names), offered)))) {
-                    head(names)
-                } else {
-                    None
-                }
-            }
-        } else {
-            None
-        }
-    }
-
-    /// Parse an in-handshake CertificateRequest: empty context and a well-formed extension vector holding
-    /// signature_algorithms. Returns that extension body, or nil to reject.
-    // local
-    fn tls_parse_cert_request(msg: String) -> Option<String> {
-        if ((msg.len() < 7) || (!(al_at(msg, 4) == 0))) {
-            None
-        } else {
-            let ext = tls_ext_at(msg, 5);
-            if ((!ext.is_none()) && ext.contains_key(13) && al_truthy(&(tls_sigalgs_ok(ext.get(13))))) {
-                ext.get(13)
-            } else {
-                None
-            }
-        }
-    }
-
-    /// Finished is exactly one SHA-256 HMAC. Comparison always scans all 32 verify bytes.
-    // local
-    fn tls_finished_ok(msg: String, key: String, th: String) -> bool {
-        if (msg.len() == 36) {
-            bytes_ct_eq((&msg[4..36] /* approximate: byte-string sub, panics off a UTF-8 boundary */), tls13_finished_verify(key, th))
-        } else {
-            None
-        }
-    }
-
     /// Start the authenticated server flight with EncryptedExtensions, before accepting any certificate.
     // local
     // !caps: (!io !fs-ro)
-    fn tls_client_process_hs(fd: i64, hk: HashMap<Symbol, String>, tr: String, cfg: TLSClientCfg, deadline: i64, cipher: i64) -> Option<TLSConnection> {
+    fn tls_client_process_hs(fd: i64, hk: HashMap<Symbol, String>, tr: String, cfg: Tlsclientcfg, deadline: i64, cipher: i64) -> Option<TLSConnection> {
         tls_client_flight(fd, hk, tr, cfg, deadline, 8, tls_seq_zero(), "", make_x509publickey(sym("none"), "", 0), cipher, "", "", "")
     }
 
@@ -6795,7 +2501,7 @@ pub mod acr_tls {
     /// configured or the server did not offer this key's scheme) and, with a certificate, CertificateVerify.
     // local
     // !caps: !io
-    fn tls_client_send_finished(fd: i64, hk: HashMap<Symbol, String>, cfg: TLSClientCfg, tr: String, cipher: i64, alpn: String, creq: String, peer: String) -> Option<TLSConnection> {
+    fn tls_client_send_finished(fd: i64, hk: HashMap<Symbol, String>, cfg: Tlsclientcfg, tr: String, cipher: i64, alpn: String, creq: String, peer: String) -> Option<TLSConnection> {
         let kind = tlsclientcfg_key_kind(cfg);
         let asked = (!(creq == ""));
         let use_cert = if al_truthy(&(asked)) {
@@ -6847,13 +2553,6 @@ pub mod acr_tls {
         } else {
             tls_server_hs(fd, tls_server_cfg(cert_der, priv_seed), tls_deadline(timeout_ms))
         }
-    }
-
-    /// A boolean option is set unless absent, "0", "false" or "no".
-    // local
-    fn tls_opt_flag(opts: HashMap<Symbol, String>, key: Symbol) -> bool {
-        let s = al_map_get_or(opts, key, "");
-        (!((s == "") || (s == "0") || (s == "false") || (s == "no")))
     }
 
     /// Accept with an options map (all values strings): 'key-kind ("ed25519" default, or "p256" with a
@@ -6921,7 +2620,7 @@ pub mod acr_tls {
     /// configured one if offered), provided it offers this key's signature scheme and, when both sides list
     /// ALPN protocols, at least one is shared (RFC 7301 no_application_protocol otherwise).
     // local
-    fn tls_server_pick(hello: TLSHello, cfg: TLSServerCfg) -> i64 {
+    fn tls_server_pick(hello: Tlshello, cfg: TLSServerCfg) -> i64 {
         let suites = al_at(hello, 2);
         let pref = tlsservercfg_cipher_pref(cfg);
         let cipher = (if (pref == 0) { head(suites) } else { (if al_truthy(&(i64_member(pref, suites))) { pref } else { 0 }) });
@@ -6978,7 +2677,7 @@ pub mod acr_tls {
     /// X25519 share, the same session ID and the retry's suite. The transcript restarts with message_hash(ClientHello1).
     // local
     // !caps: (!io !fs-ro)
-    fn tls_server_retry(fd: i64, cfg: TLSServerCfg, deadline: i64, ch1: String, hello1: TLSHello, cipher: i64) -> Option<TLSConnection> {
+    fn tls_server_retry(fd: i64, cfg: TLSServerCfg, deadline: i64, ch1: String, hello1: Tlshello, cipher: i64) -> Option<TLSConnection> {
         let sid = al_at(hello1, 1);
         let hrr = tls_build_hrr(sid, cipher);
         let sent = (
@@ -7012,7 +2711,7 @@ pub mod acr_tls {
     /// retry already did) for a nonempty legacy session ID, then write the encrypted server flight.
     // local
     // !caps: (!io !fs-ro)
-    fn tls_server_hello(fd: i64, cfg: TLSServerCfg, deadline: i64, prefix: String, hello: TLSHello, cipher: i64, ccs_sent: bool) -> Option<TLSConnection> {
+    fn tls_server_hello(fd: i64, cfg: TLSServerCfg, deadline: i64, prefix: String, hello: Tlshello, cipher: i64, ccs_sent: bool) -> Option<TLSConnection> {
         let priv_ = random32();
         let shared = tls_shared_secret(priv_, al_at(hello, 0));
         let sid = al_at(hello, 1);
@@ -7063,12 +2762,6 @@ pub mod acr_tls {
         }
     }
 
-    /// True for the mTLS "no certificate" Certificate: empty context and empty certificate_list.
-    // local
-    fn tls_empty_cert_msg(msg: String) -> bool {
-        ((msg.len() == 8) && ((al_at(msg, 4) == 0) && (u24_be_at(msg, 5) == 0)))
-    }
-
     /// Read the client's second flight. Without client authentication only Finished is expected; otherwise
     /// Certificate comes first, and an empty one is accepted only when a client certificate is optional.
     /// tr runs through server Finished and keys the application secrets.
@@ -7093,25 +2786,11 @@ pub mod acr_tls {
         }
     }
 
-    /// Most certificates (leaf plus intermediates) an unauthenticated mTLS client may present; this bounds
-    /// path-building work done before any client signature is checked.
-    // local
-    fn tls_max_client_chain() -> i64 {
-        5
-    }
-
-    /// Most certificates any peer chain (server or client) may carry before it is rejected unparsed, so a
-    /// chain of colliding CA candidates cannot drive path building at all.
-    // local
-    fn tls_max_peer_chain() -> i64 {
-        16
-    }
-
     /// Authenticate a client Certificate: the chain must validate to a client root for clientAuth, then its
     /// CertificateVerify must sign the transcript through that Certificate with the client context.
     // local
     // !caps: (!io !fs-ro)
-    fn tls_server_client_cert(fd: i64, cfg: TLSServerCfg, hk: HashMap<Symbol, String>, tr: String, deadline: i64, cm: TLSHandshake, cipher: i64, alpn: String) -> Option<TLSConnection> {
+    fn tls_server_client_cert(fd: i64, cfg: TLSServerCfg, hk: HashMap<Symbol, String>, tr: String, deadline: i64, cm: Tlshandshake, cipher: i64, alpn: String) -> Option<TLSConnection> {
         let msg = al_at(cm, 0);
         let ders = tls_extract_cert_chain(msg);
         let chain = if (ders.is_none() || (ders.len() > tls_max_client_chain())) {
@@ -7261,72 +2940,6 @@ pub mod acr_tls {
         }
     }
 
-    /// Validate one NewSessionTicket's vectors. This profile intentionally discards tickets.
-    // local
-    fn tls_ticket_ok(msg: String) -> bool {
-        let n = msg.len();
-        if (n >= 17) {
-            {
-                let ticket = al_wrap((13 + al_at(msg, 12)));
-                if (al_wrap((ticket + 2)) <= n) {
-                    {
-                        let size = u16_be_at(msg, ticket);
-                        ((size > 0) && (!(tls_ext_at(msg, al_wrap((al_wrap((ticket + 2)) + size)))).is_none()))
-                    }
-                } else {
-                    None
-                }
-            }
-        } else {
-            None
-        }
-    }
-
-    /// Split one post-handshake record into complete messages, holding at most one partial message as
-    /// fragments joined once, so reassembly stays linear. Only NewSessionTicket (clients) and 5-byte
-    /// KeyUpdate types are accepted, checked as soon as the 4-byte header is known.
-    // local
-    fn tls_ph_split(body: String, off: i64, pend: Vec<String>, have: i64, want: i64, msgs: Vec<String>, client: bool) -> Option<TLSPostHs> {
-        let n = body.len();
-        if (off == n) {
-            vec![reverse(msgs), pend, have, want]
-        } else if (want < 0) {
-            let take = if (al_wrap((n - off)) < al_wrap((4 - have))) {
-                al_wrap((n - off))
-            } else {
-                al_wrap((4 - have))
-            };
-            let hdr = concat(bytes_concat(reverse(pend)), (&body[off..al_wrap((off + take))] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
-            if (hdr.len() < 4) {
-                vec![reverse(msgs), vec![hdr], hdr.len(), -1]
-            } else {
-                let typ = al_at(hdr, 0);
-                let total = al_wrap((4 + u24_be_at(hdr, 1)));
-                if (((typ == 4) && al_truthy(&(client)) && (total <= 131850)) || ((typ == 24) && (total == 5))) {
-                    tls_ph_split(body, al_wrap((off + take)), vec![hdr], 4, total, msgs, client)
-                } else {
-                    None
-                }
-            }
-        } else {
-            let take = if (al_wrap((n - off)) < al_wrap((want - have))) {
-                al_wrap((n - off))
-            } else {
-                al_wrap((want - have))
-            };
-            let pend_2 = cons(
-                (&body[off..al_wrap((off + take))] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
-                pend
-            );
-            let have_2 = al_wrap((have + take));
-            if (have_2 < want) {
-                vec![reverse(msgs), pend_2, have_2, want]
-            } else {
-                tls_ph_split(body, al_wrap((off + take)), None, 0, -1, cons(bytes_concat(reverse(pend_2)), msgs), client)
-            }
-        }
-    }
-
     /// Apply complete post-handshake messages in order. A KeyUpdate must be the last message of its record
     /// with nothing held (it changes keys); it installs the peer's next secret, and update_requested makes
     /// this side owe its own KeyUpdate before its next application data.
@@ -7420,11 +3033,27 @@ pub mod acr_tls {
         let nst = concat(bytes_byte(4), bytes_u24_be(15), bytes_u32_be(3600), bytes_u32_be(0), bytes_byte(1), "a", bytes_u16_be(1), "b", bytes_u16_be(0));
         let both = tls_ph_split(concat(nst, ku), 0, None, 0, -1, None, true);
         let rot = (if both.is_none() { None } else { tls_ph_apply(conn, al_at(both, 0), (al_at(both, 2) == 0)) });
-        let half = tls_ph_split((&ku[0..2] /* approximate: byte-string sub, panics off a UTF-8 boundary */), 0, None, 0, -1, None, true);
+        let half = tls_ph_split(
+            (&ku[0..2] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
+            0,
+            None,
+            0,
+            -1,
+            None,
+            true
+        );
         let rest = if half.is_none() {
             None
         } else {
-            tls_ph_split((&ku[2..5] /* approximate: byte-string sub, panics off a UTF-8 boundary */), 0, al_at(half, 1), al_at(half, 2), al_at(half, 3), None, true)
+            tls_ph_split(
+                (&ku[2..5] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
+                0,
+                al_at(half, 1),
+                al_at(half, 2),
+                al_at(half, 3),
+                None,
+                true
+            )
         };
         let late = tls_ph_split(concat(ku, nst), 0, None, 0, -1, None, true);
         if (!rot.is_none()) {
@@ -7524,28 +3153,13 @@ pub mod acr_tls {
         tlsmeta_peer_cert(tlsconnection_meta(conn))
     }
 
-    /// Bytes allowed before the blank line ending an HTTP header block (the lib/acr_http.aln default).
-    // local
-    fn https_max_header() -> i64 {
-        65536
-    }
-
-    /// Empty mailbox marker for an HTTPS worker actor monitored by https-reaper.
-    #[derive(Debug, Clone, PartialEq)]
-    pub enum HttpsWorkerMsg {
-        HttpsWorkerUnused,
-    }
-
-    /// Reaper commands for the legacy HTTPS accept loop: 'stop, (list 'accept fd), or (list 'closed worker-pid).
-    pub type TlsHttpsReaperMsg = AlienVal<(Symbol, Vec<AlienVal<(Symbol, i64, Pid<HttpsWorkerMsg>)>>)>;
-
     /// Serve one accepted socket, then tell the reaper it finished normally; a crash leaves that to the reaper.
     // local
     // !caps: (!io !fs-ro !actors !e)
-    fn https_conn_actor<R>(fd: i64, cert_der: String, priv_seed: String, handler: impl Fn(HashMap<Symbol, String>) -> HashMap<Symbol, R>, reaper: Pid<TlsHttpsReaperMsg>) -> bool {
+    fn https_conn_actor<R>(fd: i64, cert_der: String, priv_seed: String, handler: impl Fn(HashMap<Symbol, String>) -> HashMap<Symbol, R>, reaper: Pid<Tlshttpsreapermsg>) -> bool {
         acr_https_handle_conn(fd, cert_der, priv_seed, handler);
         {
-            let me: Pid<HttpsWorkerMsg> = self_();
+            let me: Pid<Httpsworkermsg> = self_();
             send(reaper, cons(sym("closed"), cons(me, None)));
         }
         true
@@ -7556,15 +3170,15 @@ pub mod acr_tls {
     /// After 'stop it exits once every worker has finished.
     // local
     // !caps: (!io !fs-ro !actors !e)
-    fn https_reaper<R>(cert_der: String, priv_seed: String, handler: impl Fn(HashMap<Symbol, String>) -> HashMap<Symbol, R>, active: HashMap<Pid<HttpsWorkerMsg>, i64>, stopping: bool) -> bool {
+    fn https_reaper<R>(cert_der: String, priv_seed: String, handler: impl Fn(HashMap<Symbol, String>) -> HashMap<Symbol, R>, active: HashMap<Pid<Httpsworkermsg>, i64>, stopping: bool) -> bool {
         if (al_truthy(&(stopping)) && (active.len() == 0)) {
             true
         } else {
             let msg = recv();
             if (pairp(msg) && al_eq(head(msg), sym("accept"))) {
                 let fd = nth(1, msg);
-                let me: Pid<TlsHttpsReaperMsg> = self_();
-                let w: Pid<HttpsWorkerMsg> = spawn(
+                let me: Pid<Tlshttpsreapermsg> = self_();
+                let w: Pid<Httpsworkermsg> = spawn(
                     (|| {
                         https_conn_actor(fd, cert_der, priv_seed, handler, me)
                     }),
@@ -7584,34 +3198,6 @@ pub mod acr_tls {
             } else {
                 https_reaper(cert_der, priv_seed, handler, active, stopping)
             }
-        }
-    }
-
-    /// Accept until acr-https-stop closes the listener. A zero-byte read reports whether the listener handle is
-    /// still open, so transient accept failures (EMFILE, a full handle table) back off and retry instead of
-    /// silently ending the server; accept itself waits indefinitely, so idle periods are harmless.
-    // local
-    // !caps: (!io !actors)
-    fn acr_https_accept_loop(lfd: i64, reaper: Pid<TlsHttpsReaperMsg>) -> bool {
-        let fd = acr_tcp_accept(lfd, -1);
-        if (!fd.is_none()) {
-            send(reaper, cons(sym("accept"), cons(fd, None)));
-            acr_https_accept_loop(lfd, reaper)
-        } else if (acr_tcp_read(lfd, 0, 0)).is_none() {
-            send(reaper, sym("stop"));
-            true
-        } else {
-            {
-                let __xar_msg = recv_timeout(20); // recv-match
-                match __xar_msg {
-                    None => {
-                        None;
-                    }
-                    Some(__xar_m) => {
-                                        }
-                }
-            }
-            acr_https_accept_loop(lfd, reaper)
         }
     }
 
@@ -7668,113 +3254,12 @@ pub mod acr_tls {
         true
     }
 
-    /// Incremental HTTP message reader: reversed chunks, byte count, last three bytes, header end (-1 until
-    /// seen) and message length (-1 unknown, -2 without Content-Length, else header end plus Content-Length).
-    pub struct HttpAcc {
-        pub chunks: Vec<String>,
-        pub total: i64,
-        pub tail: String,
-        pub body_start: i64,
-        pub want: i64,
-    }
-
-    pub fn make_httpacc(chunks: Vec<String>, total: i64, tail: String, body_start: i64, want: i64) -> HttpAcc {
-        HttpAcc { chunks, total, tail, body_start, want }
-    }
-
-    /// An empty reader.
-    // local
-    fn http_acc_new() -> HttpAcc {
-        make_httpacc(None, 0, "", -1, -1)
-    }
-
-    /// Offset just past the first CRLFCRLF that ends in data appended at stream offset base, or -1.
-    /// Only the three bytes before data need rescanning, so every byte is searched a bounded number of times.
-    // local
-    fn http_acc_find_end(tail_2: String, data: String, base: i64) -> i64 {
-        let j = string_find(
-            concat(tail_2, (&data[0..(if (data.len() < 3) { data.len() } else { 3 })] /* approximate: byte-string sub, panics off a UTF-8 boundary */)),
-            "\r\n\r\n",
-            0
-        );
-        if (j >= 0) {
-            al_wrap((al_wrap((base - tail_2.len())) + al_wrap((j + 4))))
-        } else {
-            let k = string_find(data, "\r\n\r\n", 0);
-            if (k < 0) {
-                -1
-            } else {
-                al_wrap((base + al_wrap((k + 4))))
-            }
-        }
-    }
-
-    /// The last three stream bytes after appending data.
-    // local
-    fn http_acc_tail(tail_2: String, data: String) -> String {
-        if (data.len() >= 3) {
-            (&data[al_wrap((data.len() - 3))..data.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
-        } else {
-            let j = concat(tail_2, data);
-            (&j[(if (j.len() > 3) { al_wrap((j.len() - 3)) } else { 0 })..j.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
-        }
-    }
-
-    /// Join the received chunks once.
-    // local
-    fn http_acc_bytes(a: HttpAcc) -> String {
-        bytes_concat(reverse(httpacc_chunks(a)))
-    }
-
-    /// Append one decrypted chunk in linear time, parsing Content-Length once when the header block ends.
-    /// An empty chunk (a zero-length RFC 8446 Application Data record) leaves the reader unchanged. nil
-    /// rejects an oversized header block or message, or a malformed/duplicate Content-Length or any
-    /// Transfer-Encoding.
-    // local
-    fn http_acc_push(a: HttpAcc, data: String, max_len: i64) -> Option<HttpAcc> {
-        if (data.len() == 0) {
-            a
-        } else {
-            let base = httpacc_total(a);
-            let total = al_wrap((base + data.len()));
-            let chunks = cons(data, httpacc_chunks(a));
-            if (total > max_len) {
-                None
-            } else if (httpacc_body_start(a) >= 0) {
-                make_httpacc(chunks, total, "", httpacc_body_start(a), httpacc_want(a))
-            } else {
-                let bs = http_acc_find_end(httpacc_tail(a), data, base);
-                if (bs < 0) {
-                    if (total > https_max_header()) {
-                        None
-                    } else {
-                        make_httpacc(chunks, total, http_acc_tail(httpacc_tail(a), data), -1, -1)
-                    }
-                } else if (bs > https_max_header()) {
-                    None
-                } else {
-                    let buf = bytes_concat(reverse(chunks));
-                    let cl = parse_http_content_length(buf, 0, bs, -2);
-                    if (cl == -1) {
-                        None
-                    } else if (cl == -2) {
-                        make_httpacc(vec![buf], total, "", bs, -2)
-                    } else if (al_wrap((bs + cl)) > max_len) {
-                        None
-                    } else {
-                        make_httpacc(vec![buf], total, "", bs, al_wrap((bs + cl)))
-                    }
-                }
-            }
-        }
-    }
-
     /// Read one complete HTTP request over TLS before dispatch, under one deadline for the whole request.
     /// Without Content-Length the request ends at its header block. At most rem-empty consecutive zero-length
     /// Application Data records are tolerated, so an empty-record peer fails fast.
     // local
     // !caps: !io
-    fn acr_https_read_req_loop(conn: TLSConnection, deadline: i64, acc: HttpAcc, max_len: i64, rem_empty: i64) -> Option<(TLSConnection, String)> {
+    fn acr_https_read_req_loop(conn: TLSConnection, deadline: i64, acc: Httpacc, max_len: i64, rem_empty: i64) -> Option<(TLSConnection, String)> {
         if (httpacc_want(acc) == -2) {
             cons(conn, http_acc_bytes(acc))
         } else if ((httpacc_want(acc) >= 0) && (httpacc_total(acc) >= httpacc_want(acc))) {
@@ -7827,153 +3312,6 @@ pub mod acr_tls {
         }
     }
 
-    /// Dispatch a simple HTTP/1.1 request as a string-valued map; headers are not exposed by this profile.
-    // local
-    // !caps: !e
-    fn call_http_handler<R>(handler: impl Fn(HashMap<Symbol, String>) -> HashMap<Symbol, R>, data: String) -> HashMap<Symbol, R> {
-        let nl = string_find(data, "\r\n", 0);
-        let line = if (nl < 0) {
-            ""
-        } else {
-            (&data[0..nl] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
-        };
-        let sp1 = bytes_find_byte(line, 0, 32);
-        let sp2 = (if (sp1 < 0) { -1 } else { bytes_find_byte(line, al_wrap((sp1 + 1)), 32) });
-        let method = if (sp1 < 0) {
-            ""
-        } else {
-            (&line[0..sp1] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
-        };
-        let fpath = if (sp2 < 0) {
-            ""
-        } else {
-            (&line[al_wrap((sp1 + 1))..sp2] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
-        };
-        let qpos = bytes_find_byte(fpath, 0, 63);
-        let path = if (qpos < 0) {
-            fpath
-        } else {
-            (&fpath[0..qpos] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
-        };
-        let query = if (qpos < 0) {
-            ""
-        } else {
-            (&fpath[al_wrap((qpos + 1))..fpath.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
-        };
-        let start = find_http_body_start(data, 0);
-        let body = if (start < 0) {
-            ""
-        } else {
-            (&data[start..data.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
-        };
-        handler(HashMap::from([
-            (sym(":method"), method),
-            (sym(":path"), path),
-            (sym(":query"), query),
-            (sym(":body"), body)
-        ]))
-    }
-
-    /// Accept a header field value only if it is field-vchar, SP or HTAB throughout (RFC 9110 5.5): no CR or LF.
-    // local
-    fn http_value_ok(s: String, i: i64) -> bool {
-        if (i >= s.len()) {
-            true
-        } else {
-            {
-                let c = al_at(s, i);
-                if ((c == 9) || ((c >= 32) && (!(c == 127)))) {
-                    http_value_ok(s, al_wrap((i + 1)))
-                } else {
-                    None
-                }
-            }
-        }
-    }
-
-    /// True when s[i..) is all ASCII digits.
-    // local
-    fn http_digits_ok(s: String, i: i64) -> bool {
-        if (i >= s.len()) {
-            true
-        } else {
-            if (al_at(s, i) >= 48) {
-                (if (al_at(s, i) <= 57) { http_digits_ok(s, al_wrap((i + 1))) } else { None })
-            } else {
-                None
-            }
-        }
-    }
-
-    /// Standard reason phrases for common codes; other valid codes get a neutral phrase.
-    // local
-    fn http_reason(code: i64) -> String {
-        if (code == 200) {
-            "OK"
-        } else if (code == 201) {
-            "Created"
-        } else if (code == 204) {
-            "No Content"
-        } else if (code == 301) {
-            "Moved Permanently"
-        } else if (code == 302) {
-            "Found"
-        } else if (code == 304) {
-            "Not Modified"
-        } else if (code == 400) {
-            "Bad Request"
-        } else if (code == 401) {
-            "Unauthorized"
-        } else if (code == 403) {
-            "Forbidden"
-        } else if (code == 404) {
-            "Not Found"
-        } else if (code == 405) {
-            "Method Not Allowed"
-        } else if (code == 413) {
-            "Content Too Large"
-        } else if (code == 500) {
-            "Internal Server Error"
-        } else if (code == 503) {
-            "Service Unavailable"
-        } else {
-            "Status"
-        }
-    }
-
-    /// Serialize a validated status line, Content-Type, exact Content-Length and body.
-    // local
-    fn http_resp_wire(code: i64, ct: String, body: String) -> String {
-        concat("HTTP/1.1 ", number_to_string(code), " ", http_reason(code), "\r\n", "Content-Type: ", ct, "\r\n", "Content-Length: ", number_to_string(body.len()), "\r\n", "Connection: close\r\n\r\n", body)
-    }
-
-    /// Build the HTTP/1.1 response. A status outside 100..999 (integer or three-digit string), a Content-Type
-    /// that is not one header field value, or a non-string body becomes a 500, so handler output that echoes
-    /// request data can never split the response or inject headers.
-    // local
-    fn build_http_resp<V>(resp: HashMap<Symbol, V>) -> String {
-        let status = (if resp.contains_key(sym(":status")) { resp.get(sym(":status")) } else { 200 });
-        let body = (if resp.contains_key(sym(":body")) { resp.get(sym(":body")) } else { "" });
-        let ct = if resp.contains_key(sym(":content-type")) {
-            resp.get(sym(":content-type"))
-        } else {
-            "text/plain"
-        };
-        let code = (if (numberp(status) && (status >= 100) && (status <= 999)) { (status as i64) } else { (if (stringp(status) &&
-            (status.len() == 3) &&
-            al_truthy(&(http_digits_ok(status, 0))) &&
-            (!(al_at(status, 0) == 48))) { (status as i64) } else { -1 }) });
-        if ((code > 0) &&
-            stringp(body) &&
-            stringp(ct) &&
-            (ct.len() > 0) &&
-            al_truthy(&(http_value_ok(ct, 0)))) {
-            http_resp_wire(code, ct, body)
-        } else {
-            http_resp_wire(500, "text/plain", "Internal Server Error")
-        }
-    }
-
     /// Make HTTPS GET request (unpinned).
     // !caps: (!io !fs-ro)
     pub fn acr_https_get(host: String, port: i64, path: String) -> Option<String> {
@@ -7996,144 +3334,11 @@ pub mod acr_tls {
         acr_https_request_ca(host, port, host, "GET", path, "", ca_pem_or_path, 10000)
     }
 
-    /// Find the offset after the HTTP header terminator, or -1 when incomplete.
-    // local
-    fn find_http_body_start(resp: String, i: i64) -> i64 {
-        let end = string_find(resp, "\r\n\r\n", i);
-        if (end < 0) {
-            -1
-        } else {
-            al_wrap((end + 4))
-        }
-    }
-
-    /// Accept only trailing spaces/tabs after the decimal header value.
-    // local
-    fn http_ows_only(s: String, i: i64, end: i64) -> bool {
-        if (i == end) {
-            true
-        } else {
-            {
-                let c = al_at(s, i);
-                (if ((c == 32) || (c == 9)) { http_ows_only(s, al_wrap((i + 1)), end) } else { None })
-            }
-        }
-    }
-
-    /// Parse a bounded decimal Content-Length with optional whitespace on either side.
-    // local
-    fn parse_cl_digits(s: String, i: i64, end: i64, acc: i64, seen: bool) -> i64 {
-        if (i >= end) {
-            if al_truthy(&(seen)) {
-                acc
-            } else {
-                -1
-            }
-        } else {
-            let c = al_at(s, i);
-            if ((c >= 48) && (c <= 57)) {
-                if (acc > 419430) {
-                    -1
-                } else {
-                    let v = al_wrap((al_wrap((acc * 10)) + al_wrap((c - 48))));
-                    if (v > 4194304) {
-                        -1
-                    } else {
-                        parse_cl_digits(s, al_wrap((i + 1)), end, v, true)
-                    }
-                }
-            } else if ((c == 32) || (c == 9)) {
-                if al_truthy(&(seen)) {
-                    if al_truthy(&(http_ows_only(s, al_wrap((i + 1)), end))) {
-                        acc
-                    } else {
-                        -1
-                    }
-                } else {
-                    parse_cl_digits(s, al_wrap((i + 1)), end, acc, None)
-                }
-            } else {
-                -1
-            }
-        }
-    }
-
-    /// Case-insensitive prefix check for "content-length:" at s[i..end).
-    // local
-    fn is_cl_header_at(s: String, i: i64, end: i64, pat: String, j: i64) -> bool {
-        if (j >= pat.len()) {
-            true
-        } else if (al_wrap((i + j)) >= end) {
-            None
-        } else {
-            let c = al_at(s, al_wrap((i + j)));
-            let lc = (if ((c >= 65) && (c <= 90)) { al_wrap((c + 32)) } else { c });
-            if (lc == al_at(pat, j)) {
-                is_cl_header_at(s, i, end, pat, al_wrap((j + 1)))
-            } else {
-                None
-            }
-        }
-    }
-
-    /// Scan ALL HTTP headers for Content-Length / Transfer-Encoding conflicts.
-    /// Returns -2 if absent, -1 if malformed/duplicate Content-Length/Transfer-Encoding present, >=0 exact value.
-    // local
-    fn parse_http_content_length(hdrs: String, i: i64, end: i64, found: i64) -> i64 {
-        if (i >= end) {
-            found
-        } else {
-            let nl0 = bytes_find_byte(hdrs, i, 10);
-            let next_i = (if ((nl0 < 0) || (nl0 >= end)) { end } else { al_wrap((nl0 + 1)) });
-            if al_truthy(&(is_cl_header_at(hdrs, i, end, "transfer-encoding:", 0))) {
-                -1
-            } else if al_truthy(&(is_cl_header_at(hdrs, i, end, "content-length:", 0))) {
-                if (!(found == -2)) {
-                    -1
-                } else {
-                    let v = if ((nl0 < al_wrap((i + 16))) || (!(al_at(hdrs, al_wrap((nl0 - 1))) == 13))) {
-                        -1
-                    } else {
-                        parse_cl_digits(hdrs, al_wrap((i + 15)), al_wrap((nl0 - 1)), 0, None)
-                    };
-                    if (v < 0) {
-                        -1
-                    } else {
-                        parse_http_content_length(hdrs, next_i, end, v)
-                    }
-                }
-            } else {
-                parse_http_content_length(hdrs, next_i, end, found)
-            }
-        }
-    }
-
-    /// Return t if every byte of s[i..n) is printable non-whitespace ASCII (safe for HTTP request line/Host).
-    // local
-    fn https_wire_atom_loop(s: String, i: i64, n: i64) -> bool {
-        if (i >= n) {
-            true
-        } else if al_truthy(&({
-            let b = al_at(s, i);
-            ((b <= 32) || (b == 127))
-        })) {
-            None
-        } else {
-            https_wire_atom_loop(s, al_wrap((i + 1)), n)
-        }
-    }
-
-    /// Validate that s is non-empty and free of spaces, CR, LF, NUL, and control bytes.
-    // local
-    fn https_wire_atom_p(s: String) -> bool {
-        (if (s.len() > 0) { https_wire_atom_loop(s, 0, s.len()) } else { None })
-    }
-
     /// Read the HTTPS response until its Content-Length is satisfied or close_notify arrives, with the same
     /// linear-time reader, one deadline and the same consecutive zero-length record bound as the server.
     // local
     // !caps: !io
-    fn acr_https_read_loop(conn: TLSConnection, deadline: i64, acc: HttpAcc, max_len: i64, rem_empty: i64) -> Option<(TLSConnection, String)> {
+    fn acr_https_read_loop(conn: TLSConnection, deadline: i64, acc: Httpacc, max_len: i64, rem_empty: i64) -> Option<(TLSConnection, String)> {
         if ((httpacc_want(acc) >= 0) && (httpacc_total(acc) >= httpacc_want(acc))) {
             cons(conn, http_acc_bytes(acc))
         } else {
@@ -8156,108 +3361,6 @@ pub mod acr_tls {
                     acr_https_read_loop(head(rd), deadline, next, max_len, 16)
                 }
             }
-        }
-    }
-
-    /// A header terminator split across byte-sized chunks is found once, Content-Length completes the request,
-    /// empty chunks change nothing, oversized or smuggling-shaped headers fail, and CR/LF never reaches a
-    /// request or response line.
-    // local
-    fn https_self_check() -> bool {
-        let a1 = http_acc_push(http_acc_new(), "GET / HTTP/1.1\r\nContent-Length: 3\r", 4194304);
-        let a2 = (if a1.is_none() { None } else { http_acc_push(a1, "\n\r", 4194304) });
-        let a3 = (if a2.is_none() { None } else { http_acc_push(a2, "\nab", 4194304) });
-        let a4 = (if a3.is_none() { None } else { http_acc_push(a3, "c", 4194304) });
-        let a5 = (if a4.is_none() { None } else { http_acc_push(a4, "", 4194304) });
-        let bad_ct = build_http_resp(HashMap::from([
-            (sym(":status"), "200"),
-            (sym(":content-type"), "text/html\r\nSet-Cookie: a=b"),
-            (sym(":body"), "x")
-        ]));
-        let ok = build_http_resp(HashMap::from([(sym(":status"), "404"), (sym(":body"), "none")]));
-        if (!a2.is_none()) {
-            if (httpacc_body_start(a2) < 0) {
-                if (!a3.is_none()) {
-                    if (httpacc_body_start(a3) == 37) {
-                        if (httpacc_want(a3) == 40) {
-                            if (httpacc_total(a3) == 39) {
-                                if (!a4.is_none()) {
-                                    if ((&http_acc_bytes(a4)[0..40] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "GET / HTTP/1.1\r\nContent-Length: 3\r\n\r\nabc") {
-                                        if (!a5.is_none()) {
-                                            if (httpacc_total(a5) == 40) {
-                                                if (httpacc_chunks(a5).len() == httpacc_chunks(a4).len()) {
-                                                    if (http_acc_push(http_acc_new(), zero_bytes(65537), 4194304)).is_none() {
-                                                        if (http_acc_push(http_acc_new(), "POST / HTTP/1.1\r\nContent-Length: 2305843009213693957\r\n\r\n", 4194304)).is_none() {
-                                                            if (http_acc_push(http_acc_new(), "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n", 4194304)).is_none() {
-                                                                if (string_find(bad_ct, "HTTP/1.1 500 ", 0) == 0) {
-                                                                    if (string_find(bad_ct, "Set-Cookie", 0) < 0) {
-                                                                        if (string_find(ok, "HTTP/1.1 404 Not Found\r\n", 0) == 0) {
-                                                                            if (string_find(
-                                                                                    build_http_resp(HashMap::from([(sym(":status"), "2x0"), (sym(":body"), "")])),
-                                                                                    "HTTP/1.1 500 ",
-                                                                                    0
-                                                                                ) == 0) {
-                                                                                if al_truthy(&(https_wire_atom_p("/ok?x=1"))) {
-                                                                                    (
-                                                                                        (!(al_truthy(&(https_wire_atom_p("/a\r\nX: y"))))) &&
-                                                                                        (!(al_truthy(&(https_wire_atom_p("GE T")))))
-                                                                                    )
-                                                                                } else {
-                                                                                    None
-                                                                                }
-                                                                            } else {
-                                                                                None
-                                                                            }
-                                                                        } else {
-                                                                            None
-                                                                        }
-                                                                    } else {
-                                                                        None
-                                                                    }
-                                                                } else {
-                                                                    None
-                                                                }
-                                                            } else {
-                                                                None
-                                                            }
-                                                        } else {
-                                                            None
-                                                        }
-                                                    } else {
-                                                        None
-                                                    }
-                                                } else {
-                                                    None
-                                                }
-                                            } else {
-                                                None
-                                            }
-                                        } else {
-                                            None
-                                        }
-                                    } else {
-                                        None
-                                    }
-                                } else {
-                                    None
-                                }
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        } else {
-            None
         }
     }
 
@@ -8343,17 +3446,6 @@ pub mod acr_tls {
             None
         } else {
             acr_https_request_impl(host, port, method, path, body, expected_pub, timeout_ms)
-        }
-    }
-
-    /// Format an HTTP Host header value from sni, wrapping bare IPv6 literals in brackets per RFC 9110.
-    // local
-    fn https_host_header(sni: String) -> String {
-        if ((bytes_find_byte(sni, 0, 58) >= 0) &&
-            (!((sni.len() >= 2) && (al_at(sni, 0) == 91) && (al_at(sni, al_wrap((sni.len() - 1))) == 93)))) {
-            concat("[", sni, "]")
-        } else {
-            sni
         }
     }
 

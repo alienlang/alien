@@ -816,6 +816,18 @@ pub fn xa_air_rt_sys_pal_name(sname: Val) -> Val {
         "rt_pal_sys_fstatat"
     } else if (sname == "getdents64") {
         "rt_pal_sys_enosys3"
+    } else if (sname == "pread64") {
+        "rt_pal_sys_enosys4"
+    } else if (sname == "pwrite64") {
+        "rt_pal_sys_enosys4"
+    } else if (sname == "fdatasync") {
+        "rt_pal_sys_enosys1"
+    } else if (sname == "ftruncate") {
+        "rt_pal_sys_enosys2"
+    } else if (sname == "fsync") {
+        "rt_pal_sys_enosys1"
+    } else if (sname == "flock") {
+        "rt_pal_sys_enosys2"
     } else {
         "rt_pal_sys_enosys0"
     }

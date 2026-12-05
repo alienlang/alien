@@ -1,9 +1,9 @@
 {
   "environment": {
     "alien_pool_max_threads": 16,
-    "host": "devvm53963.knd0.facebook.com",
+    "host": "x86_64-linux-192vcpu",
     "logical_cpus": 192,
-    "pytorch_python": "/home/yariv/alien-recsys-cr2/venv/bin/python3",
+    "pytorch_python": "python3",
     "uptime_snapshot": "10:42:41 up 15:21,  0 users,  load average: 13.51, 12.04, 11.64"
   },
   "generated_utc": "2026-12-05T18:42:41Z",
@@ -237,7 +237,7 @@
           "mode": "fp32_onednn",
           "omp_num_threads": "8",
           "openblas_num_threads": "8",
-          "python_executable": "/home/yariv/alien-recsys-cr2/venv/bin/python3",
+          "python_executable": "python3",
           "ready": true,
           "threads": 8,
           "torch_version": "2.15.0+cpu"
@@ -560,7 +560,7 @@
           "mode": "fp32_onednn",
           "omp_num_threads": "16",
           "openblas_num_threads": "16",
-          "python_executable": "/home/yariv/alien-recsys-cr2/venv/bin/python3",
+          "python_executable": "python3",
           "ready": true,
           "threads": 16,
           "torch_version": "2.15.0+cpu"
@@ -883,7 +883,7 @@
           "mode": "fp32_onednn",
           "omp_num_threads": "8",
           "openblas_num_threads": "8",
-          "python_executable": "/home/yariv/alien-recsys-cr2/venv/bin/python3",
+          "python_executable": "python3",
           "ready": true,
           "threads": 8,
           "torch_version": "2.15.0+cpu"
@@ -1206,7 +1206,7 @@
           "mode": "fp32_onednn",
           "omp_num_threads": "16",
           "openblas_num_threads": "16",
-          "python_executable": "/home/yariv/alien-recsys-cr2/venv/bin/python3",
+          "python_executable": "python3",
           "ready": true,
           "threads": 16,
           "torch_version": "2.15.0+cpu"

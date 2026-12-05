@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 95 fns, 21 structs | 71 effectful]
+// [Alien pure view (rust) | 97 fns, 21 structs | 73 effectful]
 // effects: spawn=9
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -211,20 +211,40 @@ pub mod acr_ws {
         wire::acr_ws_rand_bytes(n)
     }
 
-    /// Read HTTP headers until "\r\n\r\n" (bounded by max-bytes), returning WsHdrReadRes.
+    /// Read HTTP headers until "\r\n\r\n" (bounded by max-bytes and one deadline of timeout-ms across all reads,
+    /// like the WSS handshake, so a 1-byte trickle cannot hold the handshake open), returning WsHdrReadRes.
     // local
     // !caps: !io
     fn read_http_hdr_block(fd: i64, buf: String, max_bytes: i64, timeout_ms: i64, scan_from: i64) -> WsHdrReadRes {
+        read_http_hdr_loop(fd, buf, max_bytes, wss_deadline(timeout_ms), scan_from)
+    }
+
+    /// Timeout for the next header read: -1 (wait forever) for the infinite deadline -1, 0 once it expired.
+    // local
+    // !caps: !io
+    fn ws_hdr_ms_left(deadline_ns: i64) -> i64 {
+        if (deadline_ns < 0) {
+            -1
+        } else {
+            wss_ms_left(deadline_ns)
+        }
+    }
+
+    /// Header-read loop behind read-http-hdr-block; every read waits at most until deadline-ns.
+    // local
+    // !caps: !io
+    fn read_http_hdr_loop(fd: i64, buf: String, max_bytes: i64, deadline_ns: i64, scan_from: i64) -> WsHdrReadRes {
         let blen = buf.len();
+        let ms = ws_hdr_ms_left(deadline_ns);
         if (blen == 0) {
             let want = (if (max_bytes < 4096) { al_wrap((max_bytes + 4)) } else { 4096 });
-            let chunk = net::acr_tcp_read_opt(fd, want, timeout_ms);
+            let chunk = (if (ms == 0) { None } else { net::acr_tcp_read_opt(fd, want, ms) });
             if chunk.is_none() {
                 acr_ws::WsHdrReadRes::WsHdrErr(sym("timeout"), "header read timeout")
             } else if (chunk.len() == 0) {
                 acr_ws::WsHdrReadRes::WsHdrErr(sym("eof"), "unexpected eof")
             } else {
-                read_http_hdr_block(fd, chunk, max_bytes, timeout_ms, 0)
+                read_http_hdr_loop(fd, chunk, max_bytes, deadline_ns, 0)
             }
         } else {
             let idx = string_find(buf, "\r\n\r\n", scan_from);
@@ -244,10 +264,12 @@ pub mod acr_ws {
                 }
             } else if (blen >= al_wrap((max_bytes + 4))) {
                 acr_ws::WsHdrReadRes::WsHdrErr(sym("too-large"), "header too large")
+            } else if (ms == 0) {
+                acr_ws::WsHdrReadRes::WsHdrErr(sym("timeout"), "header read timeout")
             } else {
                 let rem = al_wrap((al_wrap((max_bytes + 4)) - blen));
                 let want = (if (rem < 4096) { rem } else { 4096 });
-                let chunk = net::acr_tcp_read_opt(fd, want, timeout_ms);
+                let chunk = net::acr_tcp_read_opt(fd, want, ms);
                 if chunk.is_none() {
                     acr_ws::WsHdrReadRes::WsHdrErr(sym("timeout"), "header read timeout")
                 } else if (chunk.len() == 0) {
@@ -255,7 +277,7 @@ pub mod acr_ws {
                 } else {
                     let next_buf = concat(buf, chunk);
                     let next_scan = (if (blen > 3) { al_wrap((blen - 3)) } else { 0 });
-                    read_http_hdr_block(fd, next_buf, max_bytes, timeout_ms, next_scan)
+                    read_http_hdr_loop(fd, next_buf, max_bytes, deadline_ns, next_scan)
                 }
             }
         }
@@ -662,9 +684,10 @@ pub mod acr_ws {
     }
 
     /// Read one complete WebSocket message (handling fragmentation, auto-Pong on Ping, and Close reply).
+    /// frag-count counts the frames of an open fragmented message, capped like WSS by wss-max-fragments.
     // local
     // !caps: (!io !actors)
-    fn ws_read_message_loop(fd: i64, buf: String, is_client: bool, max_frame_bytes: i64, timeout_ms: i64, writer: Pid<WsWriterCmd>, frag_op: i64, frag_len: i64, frag_parts: Vec<String>) -> WsReadStep {
+    fn ws_read_message_loop(fd: i64, buf: String, is_client: bool, max_frame_bytes: i64, timeout_ms: i64, writer: Pid<WsWriterCmd>, frag_op: i64, frag_len: i64, frag_parts: Vec<String>, frag_count: i64) -> WsReadStep {
         match read_one_frame(fd, buf, is_client, max_frame_bytes, timeout_ms) {
             acr_ws::WsFrameRes::WsFrameTimeout => {
                 if (frag_op == 0) {
@@ -683,10 +706,10 @@ pub mod acr_ws {
             acr_ws::WsFrameRes::WsFrameOk(fin, _rsv, opcode, _masked, payload, buf1) => {
                 if (opcode == 9) {
                     writer_send_frame(writer, 10, true, payload);
-                    ws_read_message_loop(fd, buf1, is_client, max_frame_bytes, timeout_ms, writer, frag_op, frag_len, frag_parts)
+                    ws_read_message_loop(fd, buf1, is_client, max_frame_bytes, timeout_ms, writer, frag_op, frag_len, frag_parts, frag_count)
                 } else if (opcode == 10) {
                     if (frag_op > 0) {
-                        ws_read_message_loop(fd, buf1, is_client, max_frame_bytes, timeout_ms, writer, frag_op, frag_len, frag_parts)
+                        ws_read_message_loop(fd, buf1, is_client, max_frame_bytes, timeout_ms, writer, frag_op, frag_len, frag_parts, frag_count)
                     } else {
                         make_wsreadstep(make_wsmessage(sym("pong"), payload, 0), buf1, None)
                     }
@@ -727,6 +750,13 @@ pub mod acr_ws {
                             buf1,
                             true
                         )
+                    } else if (frag_count >= wss_max_fragments()) {
+                        writer_send_close(writer, 1009, "fragmented message has too many frames", None);
+                        make_wsreadstep(
+                            make_wsmessage(sym("error"), "fragmented message has too many frames", 1009),
+                            buf1,
+                            true
+                        )
                     } else {
                         let parts1 = (if (payload.len() == 0) { frag_parts } else { cons(payload, frag_parts) });
                         if al_truthy(&(fin)) {
@@ -739,7 +769,7 @@ pub mod acr_ws {
                                 make_wsreadstep(make_wsmessage(kind, full, 0), buf1, None)
                             }
                         } else {
-                            ws_read_message_loop(fd, buf1, is_client, max_frame_bytes, timeout_ms, writer, frag_op, al_wrap((frag_len + payload.len())), parts1)
+                            ws_read_message_loop(fd, buf1, is_client, max_frame_bytes, timeout_ms, writer, frag_op, al_wrap((frag_len + payload.len())), parts1, al_wrap((frag_count + 1)))
                         }
                     }
                 } else {
@@ -759,7 +789,7 @@ pub mod acr_ws {
                             make_wsreadstep(make_wsmessage(kind, payload, 0), buf1, None)
                         }
                     } else {
-                        ws_read_message_loop(fd, buf1, is_client, max_frame_bytes, timeout_ms, writer, opcode, payload.len(), (if (payload.len() == 0) { None } else { vec![payload] }))
+                        ws_read_message_loop(fd, buf1, is_client, max_frame_bytes, timeout_ms, writer, opcode, payload.len(), (if (payload.len() == 0) { None } else { vec![payload] }), 1)
                     }
                 }
             }
@@ -775,7 +805,7 @@ pub mod acr_ws {
         if (rem_ms <= 0) {
             None
         } else {
-            let step = ws_read_message_loop(fd, buf, is_client, max_frame_bytes, rem_ms, writer, 0, 0, None);
+            let step = ws_read_message_loop(fd, buf, is_client, max_frame_bytes, rem_ms, writer, 0, 0, None, 0);
             let msg = wsreadstep_msg(step);
             if (msg.is_none() || al_truthy(&(wsreadstep_terminal(step)))) {
                 msg
@@ -805,7 +835,7 @@ pub mod acr_ws {
                 send(reply_to, acr_ws::WsReaderReply::WsReadAns(rself, None));
                 ws_reader_loop(fd, "", is_client, max_frame_bytes, writer, true, owner)
             } else {
-                let step = ws_read_message_loop(fd, buf, is_client, max_frame_bytes, timeout_ms, writer, 0, 0, None);
+                let step = ws_read_message_loop(fd, buf, is_client, max_frame_bytes, timeout_ms, writer, 0, 0, None, 0);
                 let msg = wsreadstep_msg(step);
                 let buf1 = wsreadstep_next_buf(step);
                 let is_term = wsreadstep_terminal(step);
@@ -1889,7 +1919,7 @@ pub mod acr_ws {
         }
     }
 
-    /// Maximum frames (including empty continuations) in one fragmented message.
+    /// Maximum frames (including empty continuations) in one fragmented message, for ws:// and wss://.
     // local
     fn wss_max_fragments() -> i64 {
         65536
