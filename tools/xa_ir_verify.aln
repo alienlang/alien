@@ -1203,27 +1203,32 @@
   (let ((p (get-or fpm (fx+ r 16) nil)))
     (if (and (pairp p) (equal (cdr p) 0)) (car p) nil)))
 
-;; Canonical TC provenance: the free catch slot reached as `ctop + 32` is 'cslot at offset 0, and an offset that left
-;; the bounded range (see xav-fpm-add-off) makes the pointer 'raw (`tcb + 8704` needs a proof, xav-tc-canon-fpm).
+;; Canonical TC provenance: an offset that left the bounded range (see xav-fpm-add-off) makes the pointer 'raw (the
+;; free catch slot is made canonical by xav-tc-canon-fpm, which needs the state's catch-chain facts).
 (def xav-tc-canon (p)
-  (cond
-    ((not (pairp p)) p)
-    ((not (numberp (cdr p))) 'raw)
-    ((and (eq (car p) 'ctop) (equal (cdr p) 32)) (cons 'cslot 0))
-    (t p)))
+  (if (and (pairp p) (not (numberp (cdr p)))) 'raw p))
 
-;; TC provenance `p` that `lea`/`add`/`sub` computed in state `fpm`: `tcb + 8704`, the first catch-record slot, is the
-;; free 'cslot only while the catch chain is proven empty (key 32 'cempty, set on the zero edge of a gs:[208] test by
-;; xav-amir-mark-cempty); otherwise it stays a catch-stack pointer that can neither be written through nor become
-;; gs:[208].
+;; TC provenance `p` that `lea`/`add`/`sub` computed in state `fpm`, with the free catch-record slot made canonical:
+;; `ctop + 32` is the free 'cslot unless the chain is proven empty (key 32 'cempty, set on the zero edge of a gs:[208]
+;; test by xav-amir-mark-cempty: gs:[208] is 0 there, so `ctop + 32` is no slot and stays a TC pointer of unknown
+;; offset), and `tcb + 8704`, the first catch-record slot, is the free 'cslot only while the chain is proven empty;
+;; otherwise it stays a catch-stack pointer that can neither be written through nor become gs:[208].
 (def xav-tc-canon-fpm ((fpm xai-fp-map) p)
-  (if (and (pairp p) (eq (car p) 'tcb) (equal (cdr p) 8704) (eq (get-or fpm 32 nil) 'cempty))
-    (cons 'cslot 0)
-    p))
+  (let ((ce (eq (get-or fpm 32 nil) 'cempty)))
+    (cond
+      ((not (pairp p)) p)
+      ((and (eq (car p) 'ctop) (equal (cdr p) 32)) (if ce 'raw (cons 'cslot 0)))
+      ((and ce (eq (car p) 'tcb) (equal (cdr p) 8704)) (cons 'cslot 0))
+      (t p))))
 
-;; Drop the proven-empty catch chain marker (key 32) from `fpm` where gs:[208] may change (calls, unwinds, gs: stores).
-(def xav-fpm-drop-cempty ((fpm xai-fp-map)) -> xai-fp-map
-  (if (has fpm 32) (del fpm 32) fpm))
+;; Drop the catch-chain facts of `fpm` where gs:[208] may change (calls, unwinds, gs: stores), since each describes the
+;; current chain top or its free slot: the proven-empty marker (key 32 'cempty), the fill state of the free record
+;; (key 33, xav-amir-cslot-fill-step) and the proof that the free slot lies inside the catch-record stack (key 34
+;; 'cbound, xav-amir-cbound-blk).
+(def xav-fpm-drop-catch-facts ((fpm xai-fp-map)) -> xai-fp-map
+  (let* ((f1 (if (has fpm 32) (del fpm 32) fpm))
+         (f2 (if (has f1 33) (del f1 33) f1)))
+    (if (has f2 34) (del f2 34) f2)))
 
 ;; Move TC provenance `p` by the immediate `imm` (`lea`, `add`, `sub`): nil stays nil, and 'raw, an unbounded immediate
 ;; or an overflowing offset give 'raw, so no arithmetic launders a TC pointer.
@@ -1255,26 +1260,47 @@
     ((or (fx= (fxand mask (xav-bit r)) 0) (fx= r 4) (fx= r 5)) (xav-fpm-tc-taint-mask fpm mask (fx+ r 1)))
     (t (xav-fpm-tc-taint-mask (put fpm (fx+ r 16) 'raw) mask (fx+ r 1)))))
 
-;; Thread-context words holding a stack address, whose load yields a frame address of unknown offset: the multi-value
-;; marker gs:[224] (a callee's post-return rsp), the stack limits gs:[504] and gs:[65472], and the FFI frame-segment
-;; chain head gs:[70056].
+;; Thread-context qword at `off` that may hold a stack address, whose load yields a frame address of unknown offset (see
+;; xav-tc-stack-overlap-p).
 (def xav-tc-stack-off-p ((off i64)) -> bool
-  (or (fx= off 224) (fx= off 504) (fx= off 65472) (fx= off 70056)))
+  (xav-tc-stack-overlap-p off 8))
 
-;; True when `[off, off+w)` overlaps any thread-context stack-address word (`224`, `504`, `65472`, `70056`) or any
-;; slot in the catch-record stack (`[8704..63392)`), which saves `rbp` and `rsp`.
+;; True when `[off, off+w)` overlaps either catch-record stack: the primary one at `[8704..63392)` that h.catch.enter
+;; fills and the overflow records the runtime's closure call barrier places at `[66624..69632)`; both hold prev links
+;; (TC pointers) and saved rbp/rsp words.
+(def- xav-tc-catch-stack-overlap-p ((off i64) (w i64)) -> bool
+  (let ((end (fx+ off w)))
+    (or (and (fx< off 63392) (fx> end 8704))
+        (and (fx< off 69632) (fx> end 66624)))))
+
+;; True when `[off, off+w)` may hold a TC pointer: the self-pointer gs:[0], the catch chain gs:[208], a catch record's
+;; prev link (xav-tc-catch-stack-overlap-p), or bytes outside the 128 KiB TC block.
+(def- xav-tc-ptr-overlap-p ((off i64) (w i64)) -> bool
+  (let ((end (fx+ off w)))
+    (or (fx< off 0) (fx> end 131072)
+        (and (fx< off 8) (fx> end 0))
+        (and (fx< off 216) (fx> end 208))
+        (xav-tc-catch-stack-overlap-p off w))))
+
+;; True when `[off, off+w)` overlaps a thread-context word that may hold a stack address: the multi-value marker
+;; gs:[224] (a callee's post-return rsp), the xa-try / Tier-1 sandbox unwind record gs:[344..400) (rt_sb_longjmp
+;; restores rbp, rsp, rip, rbx, r14 and r15 from it), the stack limits gs:[504] and gs:[65472], the FFI frame-segment
+;; chain head gs:[70056], either catch-record stack (saved rbp/rsp), or bytes outside the 128 KiB TC block.
 (def- xav-tc-stack-overlap-p ((off i64) (w i64)) -> bool
   (let ((end (fx+ off w)))
-    (or (and (fx< off 232) (fx> end 224))
+    (or (fx< off 0) (fx> end 131072)
+        (and (fx< off 232) (fx> end 224))
+        (and (fx< off 400) (fx> end 344))
         (and (fx< off 512) (fx> end 504))
-        (and (fx< off 63392) (fx> end 8704))
         (and (fx< off 65480) (fx> end 65472))
-        (and (fx< off 70064) (fx> end 70056)))))
+        (and (fx< off 70064) (fx> end 70056))
+        (xav-tc-catch-stack-overlap-p off w))))
 
-;; Taint mask of loading `[disp, disp + w)` through TC provenance `p`: bit 1 when the bytes may hold a TC pointer (the
-;; self-pointer gs:[0], the catch chain gs:[208], a catch record's prev link), bit 2 when they may hold a stack address
-;; (a stack-address TC word, a record's saved rbp/rsp), both for an unknown base, offset or displacement and for bytes
-;; outside the TC block (tcb, 128 KiB) or outside the record (ctop/cslot/cprev, 32 bytes); 0 when `p` is nil.
+;; Taint mask of loading `[disp, disp + w)` through TC provenance `p`: bit 1 when the bytes may hold a TC pointer
+;; (xav-tc-ptr-overlap-p: gs:[0], gs:[208], a catch record's prev link), bit 2 when they may hold a stack address
+;; (xav-tc-stack-overlap-p: a stack-address TC word, a record's saved rbp/rsp), both for an unknown base, offset or
+;; displacement and for bytes outside the TC block (tcb, 128 KiB) or outside the record (ctop/cslot/cprev, 32 bytes);
+;; 0 when `p` is nil.
 (def xav-tc-load-taint (p disp (w i64)) -> i64
   (cond
     ((null p) 0)
@@ -1288,10 +1314,7 @@
          ((eq (car p) 'tcb)
           (if (or (fx< e 0) (fx> end 131072))
             3
-            (fxor (if (or (and (fx< e 8) (fx> end 0)) (and (fx< e 216) (fx> end 208))
-                          (and (fx< e 63392) (fx> end 8704)))
-                    1
-                    0)
+            (fxor (if (xav-tc-ptr-overlap-p e w) 1 0)
                   (if (xav-tc-stack-overlap-p e w) 2 0))))
          ((or (fx< e 0) (fx> end 32)) 3)
          (t (fxor (if (fx< e 8) 1 0) (if (and (fx< e 24) (fx> end 8)) 2 0))))))))
@@ -1313,15 +1336,14 @@
     (if (fx= (fxand tm 1) 0) f1 (put f1 (fx+ d 16) 'raw))))
 
 ;; TC provenance of a `gs:[off]` load of `w` bytes: the TC base gs:[0] and the catch chain gs:[208] read exactly, 'raw
-;; for any other read overlapping them or the catch-record stack (prev links), else nil.
+;; for any other read that may hold a TC pointer (xav-tc-ptr-overlap-p: partial or unaligned reads of them, a catch
+;; record's prev link in either catch-record stack, bytes outside the TC block), else nil.
 (def xav-tc-gs-load-prov (off (w i64))
   (cond
     ((not (and (numberp off) (>= off -1000000000) (<= off 1000000000))) 'raw)
     ((and (fx= off 0) (fx= w 8)) (cons 'tcb 0))
     ((and (fx= off 208) (fx= w 8)) (cons 'ctop 0))
-    ((or (and (fx< off 8) (fx> (fx+ off w) 0)) (and (fx< off 216) (fx> (fx+ off w) 208))
-         (and (fx< off 63392) (fx> (fx+ off w) 8704)))
-     'raw)
+    ((xav-tc-ptr-overlap-p off w) 'raw)
     (t nil)))
 
 ;; Add a bounded integer displacement `imm` to a tracked stack-pointer offset `base-ea`, yielding `'raw` on overflow or unknown base.
@@ -1474,7 +1496,7 @@
 ;; still holding a pointer relative to the old chain top ('ctop, 'cslot or 'cprev, any offset) becomes a TC pointer of
 ;; unknown offset, so no stale record pointer proves the chain empty, fills a record or becomes gs:[208] again.
 (def xav-fpm-catch-changed ((fpm xai-fp-map)) -> xai-fp-map
-  (if (fx= (map-len fpm) 0) fpm (xav-fpm-catch-changed-loop (xav-fpm-drop-cempty fpm) 0)))
+  (if (fx= (map-len fpm) 0) fpm (xav-fpm-catch-changed-loop (xav-fpm-drop-catch-facts fpm) 0)))
 
 ;; Turn the catch-record provenance ('ctop, 'cslot, 'cprev) of every register from `r` up to 15 into 'raw.
 (def xav-fpm-catch-changed-loop ((fpm xai-fp-map) (r i64)) -> xai-fp-map
@@ -1486,7 +1508,7 @@
 
 ;; Join two rbp/rsp- and TC-derived pointer maps at a CFG merge: identical values survive, and any disagreement, a key
 ;; present on one side only included, widens to `'raw` (a frame address or TC pointer of unknown offset, fail closed);
-;; the proven-empty catch chain marker (key 32) survives only when both sides carry it.
+;; the catch-chain facts (keys 32..34, xav-fpm-drop-catch-facts) survive only when both sides carry the same one.
 (def xav-fpm-merge-keys ((ks xai-int-list) (a xai-fp-map) (b xai-fp-map) (acc xai-fp-map)) -> xai-fp-map
   (if (null ks)
     acc
@@ -1495,7 +1517,7 @@
       (xav-fpm-merge-keys (cdr ks) a b
         (cond
           (same (put acc k (get a k)))
-          ((fx= k 32) acc)
+          ((fx>= k 32) acc)
           (t (put acc k 'raw)))))))
 
 ;; Merge two `fp-map` instances monotonically across a CFG join (lattice height 2 per register: absent < offset < `'raw`).
@@ -1583,7 +1605,9 @@
       (52 (values 1 4 0 0))                 ;; cqo: reads rax, writes rdx
       (53 (values 1 2051 0 0))              ;; syscall: reads rax, writes rax/rcx/r11
       ((54 55) (values 194 194 0 0))        ;; rep movs: rcx(1), rsi(6), rdi(7) = 2+64+128=194
-      ((56 69 78 139) (values (xav-bit (nth 2 ins)) (xav-bit (nth 1 ins)) 0 0))
+      ((56 69) (values (xav-bit (nth 2 ins)) (xav-bit (nth 1 ins)) 0 0))
+      ;; bsf/bsr leave the destination unchanged for a zero source (ZF=1), so they read it too
+      ((78 139) (values (fxor (xav-bit (nth 1 ins)) (xav-bit (nth 2 ins))) (xav-bit (nth 1 ins)) 0 0))
       ((57 58 67) (values (fxor (xav-bit (nth 1 ins)) 2) (xav-bit (nth 1 ins)) 0 0))
       ((59 60) (values (xav-bit (nth 1 ins)) 0 0 0))
       ((63 64) (values (fxor 1 (xav-bit (nth 1 ins))) 5 0 0))
@@ -4309,40 +4333,40 @@
     ((equal (car (car rows)) name) (car rows))
     (t (xav-air-tc-slot-row name (cdr rows)))))
 
-;; Static builtin closure names mirrored from xa-builtin-info (src/xa_comp_analysis.aln) and
-;; xa-air-l-builtin-sym-p plus its lo/mid/hi helper tables (src/xa_air_lower.aln); every entry is a
-;; 0-capture runtime closure taking and returning tagged vals.
+;; Static builtin closure names: every xa-builtin-info entry with a closure label (src/xa_comp_analysis.aln, the
+;; ffi-* and shm-ring-* builtins included) plus the xa-air-l-builtin-sym-p helper tables (src/xa_air_lower.aln);
+;; every entry is a 0-capture runtime closure taking and returning tagged vals.
 (def xav-air-builtin-clo-names () -> xai-str-list
   '(
-    "*" "+" "-" "/" "<" "<=" "=" ">" ">=" "__xa_contract_fail" "__xa_contract_nonnegative" "__xa_fixp"
-    "__xa_future" "__xa_map_get_str_range" "__xa_par_ref" "__xa_par_run" "__xa_par_vec" "__xa_recv_deadline"
-    "__xa_recv_mbox_raw" "__xa_recv_stash_put" "__xa_recv_stash_take" "__xa_slice_chk" "__xa_str_range_eq"
-    "__xa_str_range_to_str" "__xa_str_range_to_sym" "append" "append-file" "apply" "assoc" "at" "byte"
-    "bytes-byte" "bytes-concat" "bytes-find-byte" "bytes-i64-at" "bytes-patch-u32" "bytes-scan-atom"
-    "bytes-skip-ws" "bytes-u32" "bytes-u32-at" "bytes-u64" "bytes-u64-at" "bytes-write-file" "caar" "cadr"
-    "car" "cat" "cdar" "cddr" "cdr" "char-code" "char-code-at" "cli-args" "cons" "del" "elt" "eq" "equal"
-    "error" "f32-vec-add" "f32-vec-dot" "f32-vec-from-list" "f32-vec-len" "f32-vec-make" "f32-vec-ref"
-    "f32-vec-scale" "f32-vec-set" "f32-vec-sum" "f32-vecp" "f64" "f64*" "f64+" "f64-" "f64->int" "f64->str"
-    "f64-vec-add" "f64-vec-axpy" "f64-vec-dot" "f64-vec-from-list" "f64-vec-len" "f64-vec-mul" "f64-vec-ref"
-    "f64-vec-scale" "f64-vec-set" "f64-vec-sum" "f64-vecp" "f64/" "f64<" "f64=" "f64>" "f64p" "f64sqrt"
-    "force" "format-program" "format-sexp" "funcall" "functionp" "futurep" "fx*" "fx+" "fx-" "fx/" "fx<"
-    "fx<=" "fx=" "fx>" "fx>=" "fxand" "fxmod" "fxor" "fxshl" "fxshr" "fxxor" "get" "has" "hmac-sha256"
-    "i32-vec-add" "i32-vec-dot" "i32-vec-from-list" "i32-vec-len" "i32-vec-make" "i32-vec-ref" "i32-vec-set"
-    "i32-vec-sum" "i32-vecp" "i64-vec-from-list" "i64-vec-len" "i64-vec-make" "i64-vec-ref" "i64-vec-set"
-    "i64-vec-sum" "i64-vecp" "int" "len" "length" "list" "make-map" "make-pid" "map" "map-del"
-    "map-from-pairs" "map-get" "map-has" "map-keys" "map-len" "map-merge" "map-put" "mapp" "member"
-    "mmap-file" "mod" "monitor" "node-connect" "node-listen" "not" "nth" "null" "number-to-string" "numberp"
-    "pairp" "parse-lisp" "pfold" "pidp" "pmap" "pmap-vec" "print" "print-err" "proc-read-line" "proc-spawn"
-    "proc-wait" "proc-write" "put" "read-file" "read-line" "recv" "recv-timeout" "reverse" "self" "send"
-    "sha256" "slice" "slice-eq" "slice-len" "slice-ref" "slice-to-string" "slice-to-symbol" "slicep" "spawn"
-    "str" "string-append" "string-downcase" "string-eq-at" "string-find" "string-join" "string-length"
-    "string-ref" "string-to-number" "string-to-symbol" "stringp" "sub" "substring" "sym" "symbol-to-string"
-    "symbolp" "sys-argv" "sys-exec" "sys-getcwd" "sys-lstat" "sys-mkdir" "sys-readdir" "sys-readlink"
-    "sys-rename" "sys-stat" "sys-time-ns" "sys-unlink" "u8-vec-find" "u8-vec-from-list" "u8-vec-len"
-    "u8-vec-make" "u8-vec-ref" "u8-vec-set" "u8-vec-sum" "u8-vecp" "unix-accept" "unix-close" "unix-connect"
-    "unix-listen" "unix-read-line" "unix-read-line-bounded" "unix-write" "unix-write-bounded" "vec"
-    "vec-len" "vec-ref" "vec-set" "vecp" "write-file" "write-stdout" "xa-jit-call" "xa-jit-sandbox"
-    "xa-jit-sandbox-isolated" "xa-jit-sandbox-stats" "xa-try" "xa-write-elf-raw")
+    "*" "+" "-" "/" "<" "<=" "=" ">" ">=" "__xa_contract_fail" "__xa_contract_nonnegative" "__xa_fixp" "__xa_future"
+    "__xa_map_get_str_range" "__xa_par_ref" "__xa_par_run" "__xa_par_vec" "__xa_recv_deadline" "__xa_recv_mbox_raw"
+    "__xa_recv_stash_put" "__xa_recv_stash_take" "__xa_slice_chk" "__xa_str_range_eq" "__xa_str_range_to_str"
+    "__xa_str_range_to_sym" "append" "append-file" "apply" "assoc" "at" "byte" "bytes-byte" "bytes-concat"
+    "bytes-find-byte" "bytes-i64-at" "bytes-patch-u32" "bytes-scan-atom" "bytes-skip-ws" "bytes-u32" "bytes-u32-at"
+    "bytes-u64" "bytes-u64-at" "bytes-write-file" "caar" "cadr" "car" "cat" "cdar" "cddr" "cdr" "char-code"
+    "char-code-at" "cli-args" "cons" "del" "elt" "eq" "equal" "error" "f32-vec-add" "f32-vec-dot" "f32-vec-from-list"
+    "f32-vec-len" "f32-vec-make" "f32-vec-ref" "f32-vec-scale" "f32-vec-set" "f32-vec-sum" "f32-vecp" "f64" "f64*"
+    "f64+" "f64-" "f64->int" "f64->str" "f64-vec-add" "f64-vec-axpy" "f64-vec-dot" "f64-vec-from-list" "f64-vec-len"
+    "f64-vec-mul" "f64-vec-ref" "f64-vec-scale" "f64-vec-set" "f64-vec-sum" "f64-vecp" "f64/" "f64<" "f64=" "f64>"
+    "f64p" "f64sqrt" "ffi-null-ptr" "ffi-ptr-add" "ffi-ptr-null?" "ffi-read-bytes" "ffi-read-cstr" "ffi-read-f64"
+    "ffi-read-i64" "ffi-read-str" "ffi-write-bytes" "ffi-write-f64" "ffi-write-i64" "force" "format-program"
+    "format-sexp" "funcall" "functionp" "futurep" "fx*" "fx+" "fx-" "fx/" "fx<" "fx<=" "fx=" "fx>" "fx>=" "fxand"
+    "fxmod" "fxor" "fxshl" "fxshr" "fxxor" "get" "has" "hmac-sha256" "i32-vec-add" "i32-vec-dot" "i32-vec-from-list"
+    "i32-vec-len" "i32-vec-make" "i32-vec-ref" "i32-vec-set" "i32-vec-sum" "i32-vecp" "i64-vec-from-list"
+    "i64-vec-len" "i64-vec-make" "i64-vec-ref" "i64-vec-set" "i64-vec-sum" "i64-vecp" "int" "len" "length" "list"
+    "make-map" "make-pid" "map" "map-del" "map-from-pairs" "map-get" "map-has" "map-keys" "map-len" "map-merge"
+    "map-put" "mapp" "member" "mmap-file" "mod" "monitor" "node-connect" "node-listen" "not" "nth" "null"
+    "number-to-string" "numberp" "pairp" "parse-lisp" "pfold" "pidp" "pmap" "pmap-vec" "print" "print-err"
+    "proc-read-line" "proc-spawn" "proc-wait" "proc-write" "put" "read-file" "read-line" "recv" "recv-timeout"
+    "reverse" "self" "send" "sha256" "shm-ring-attach" "shm-ring-call" "shm-ring-close" "slice" "slice-eq" "slice-len"
+    "slice-ref" "slice-to-string" "slice-to-symbol" "slicep" "spawn" "str" "string-append" "string-downcase"
+    "string-eq-at" "string-find" "string-join" "string-length" "string-ref" "string-to-number" "string-to-symbol"
+    "stringp" "sub" "substring" "sym" "symbol-to-string" "symbolp" "sys-argv" "sys-exec" "sys-getcwd" "sys-lstat"
+    "sys-mkdir" "sys-readdir" "sys-readlink" "sys-rename" "sys-stat" "sys-time-ns" "sys-unlink" "u8-vec-find"
+    "u8-vec-from-list" "u8-vec-len" "u8-vec-make" "u8-vec-ref" "u8-vec-set" "u8-vec-sum" "u8-vecp" "unix-accept"
+    "unix-close" "unix-connect" "unix-listen" "unix-read-line" "unix-read-line-bounded" "unix-write"
+    "unix-write-bounded" "vec" "vec-len" "vec-ref" "vec-set" "vecp" "write-file" "write-stdout" "xa-jit-call"
+    "xa-jit-sandbox" "xa-jit-sandbox-isolated" "xa-jit-sandbox-stats" "xa-try" "xa-write-elf-raw")
 )
 
 ;; Build a string lookup set from a list of names.
@@ -5599,11 +5623,12 @@
         e
         (xav-amir-check-bounds-loop (cdr insts) (fx+ idx 1) fn-name local-lbls fn-entries)))))
 
-;; RW masks extending xav-inst-rw-masks for R5 opcodes 140..150
+;; RW masks extending xav-inst-rw-masks for R5 opcodes 140..150: setcc (140) writes only the low byte of its register
+;; and keeps bits 8..63, so it reads that register as well (like movzx-rb 141).
 (def xav-amir-rw-masks (ins)
   (let ((op (car ins)))
     (case op
-      (140 (values 0 (xav-bit (nth 2 ins)) 0 0))
+      (140 (let ((b (xav-bit (nth 2 ins)))) (values b b 0 0)))
       (141 (let ((b (xav-bit (nth 1 ins)))) (values b b 0 0)))
       (142 (values (xav-bit (nth 1 ins)) 0 0 0))
       (143 (values (xav-bit (nth 2 ins)) (xav-bit (nth 1 ins)) 0 0))
@@ -6236,11 +6261,36 @@
       ((or (fx= op 79) (fx= op 92)) "thread-context address escapes into an XMM register")
       (t "thread-context address escapes through a memory store"))))
 
+;; True when unprivileged MIR store `ins` (through a 'tcb base, or directly with `gs:` op 71/150) may write the
+;; thread-context bytes `[off, off+w)`: mv-count and mv-marker gs:[216..232) (a write there forgets the multi-value
+;; proofs, xav-amir-step-inst), mv-roots gs:[232..264), the sandbox fuel gs:[328], extra-args gs:[512..8704),
+;; extra-argc gs:[200] only as an immediate qword count in 0..1024 (every collection scans gs:[512 .. 512 + 8*count) as
+;; roots, so a larger count would make it scan the catch records, the arena stack and memory past the TC block), and,
+;; as the direct qword stores of exactly r12 / r13 that `call.ext` makes, the FFI heap pointer and limit gs:[70016] /
+;; gs:[70024]. Every other byte is runtime state no unprivileged code may write: the TC base, the GC heap words, the
+;; sandbox mode, budgets and xa-try / rt_sb_longjmp unwind record gs:[320..512) (saved rbp, rsp, rip, rbx, r14, r15),
+;; the capability mask, the stack limits, the actor hook and arena words, both catch-record stacks and the FFI frame
+;; chain; gs:[208] has its own catch-record rules.
+(def xav-tc-writable-p ((ins list) (off i64) (w i64)) -> bool
+  (let* ((op (car ins))
+         (end (fx+ off w))
+         (imm (cond ((fx= op 150) (nth 2 ins)) ((fx= op 142) (nth 3 ins)) (t nil))))
+    (or (and (fx>= off 216) (fx<= end 264))
+        (and (fx>= off 328) (fx<= end 336))
+        (and (fx>= off 512) (fx<= end 8704))
+        (and (fx= off 200) (fx= w 8) (numberp imm) (>= imm 0) (<= imm 1024))
+        (and (fx= op 71) (fx= off 70016) (equal (nth 2 ins) 12))
+        (and (fx= op 71) (fx= off 70024) (equal (nth 2 ins) 13)))))
+
+;; True when the `w` thread-context bytes at `off` overlap extra-argc gs:[200], the GC root count of extra-args.
+(def- xav-tc-argc-overlap-p ((off i64) (w i64)) -> bool
+  (and (fx< off 208) (fx> (fx+ off w) 200)))
+
 ;; Write check for a `w`-byte store at `[base+disp]` through a TC-derived base: "" or why it is refused. An unknown
 ;; base, offset or displacement fails closed, and so does any write into an active catch record ('ctop, 'cprev);
-;; through 'tcb a write may not touch gs:[0], the catch chain gs:[208], the catch-record stack or bytes outside the
-;; 128 KiB TC block; through 'cslot it must fill one field of the free record as h.catch.enter does
-;; (xav-amir-cslot-write-err).
+;; through 'tcb a write may not touch gs:[0], the catch chain gs:[208], either catch-record stack, bytes outside the
+;; 128 KiB TC block or any other word outside xav-tc-writable-p; through 'cslot it must fill one field of the free
+;; record as h.catch.enter does (xav-amir-cslot-write-err).
 (def xav-amir-tc-write-err ((ins list) (base i64) disp (w i64) (fpm xai-fp-map) (hlbl-p bool)) -> str
   (let ((p (xav-fpm-tc-prov fpm base)))
     (cond
@@ -6256,25 +6306,68 @@
             (cond
               ((and (fx< e 8) (fx> end 0)) "forbidden write to thread-context base gs:[0]")
               ((and (fx< e 216) (fx> end 208)) "catch chain gs:[208] set to a value that is not a catch record")
-              ((and (fx< e 63392) (fx> end 8704)) "forbidden write into the catch-record stack through gs:[0]")
+              ((xav-tc-catch-stack-overlap-p e w) "forbidden write into the catch-record stack through gs:[0]")
               ((or (fx< e 0) (fx> end 131072)) "store through thread-context address outside the TC block")
-              (t "")))
+              ((xav-tc-writable-p ins e w) "")
+              ((xav-tc-argc-overlap-p e w) "extra-argc gs:[200] set to anything but an immediate count in 0..1024")
+              (t (cat "forbidden write to private thread-context slot gs:[" (str e) "] through gs:[0]"))))
            ((eq (car p) 'cslot) (xav-amir-cslot-write-err ins e w fpm hlbl-p))
            (t "forbidden write into an active catch record")))))))
 
 ;; Free catch-record write check at record offset `e` (`w` bytes) through 'cslot: only a qword `mov` filling one of the
 ;; four h.catch.enter fields with its value, the prev link (an exact 'ctop), rbp, rsp or the handler (`hlbl-p`: a local
 ;; code label materialized by lea-rip earlier in the block, which xav-amir-exec-blk gives a catch edge), so an unwind
-;; can neither restore a forged rbp/rsp nor resume at an unverified address on this frame's stack.
+;; can neither restore a forged rbp/rsp nor resume at an unverified address on this frame's stack; and only once the
+;; free slot is proven inside the catch-record stack (fpm key 34 'cbound: the chain is empty, or the h.catch.enter
+;; depth check passed, xav-amir-cbound-blk), so a record never lands on the TC words past the stack's end.
 (def xav-amir-cslot-write-err ((ins list) (e i64) (w i64) (fpm xai-fp-map) (hlbl-p bool)) -> str
   (let ((src (if (fx= (car ins) 3) (nth 3 ins) -1)))
     (cond
       ((or (fx< src 0) (not (fx= w 8))) "malformed write into the free catch record")
-      ((fx= e 0) (if (eq (xav-fpm-tc-kind fpm src) 'ctop) "" "catch record prev link is not the catch chain top"))
-      ((fx= e 8) (if (fx= src 5) "" "catch record saved rbp is not rbp"))
-      ((fx= e 16) (if (fx= src 4) "" "catch record saved rsp is not rsp"))
-      ((fx= e 24) (if hlbl-p "" "catch record handler is not a local code label"))
-      (t "malformed write into the free catch record"))))
+      ((and (fx= e 0) (not (eq (xav-fpm-tc-kind fpm src) 'ctop))) "catch record prev link is not the catch chain top")
+      ((and (fx= e 8) (not (fx= src 5))) "catch record saved rbp is not rbp")
+      ((and (fx= e 16) (not (fx= src 4))) "catch record saved rsp is not rsp")
+      ((and (fx= e 24) (not hlbl-p)) "catch record handler is not a local code label")
+      ((not (or (fx= e 0) (fx= e 8) (fx= e 16) (fx= e 24))) "malformed write into the free catch record")
+      ((not (eq (get-or fpm 34 nil) 'cbound))
+       "catch record slot not proven inside the catch-record stack (missing catch depth check)")
+      (t ""))))
+
+;; Install check for gs:[208] := the free 'cslot: "" when all four h.catch.enter fields of this record were written
+;; since gs:[208] last changed (fpm key 33, xav-amir-cslot-fill-step) and its saved rsp is the rsp at the lea-rip of
+;; its handler, whose catch edge (xav-amir-exec-blk) is the state the handler is verified in; else why not, since an
+;; unwind would restore a stale rbp/rsp/handler or an rsp no catch edge verified.
+(def xav-amir-cslot-install-err ((fpm xai-fp-map)) -> str
+  (let ((fs (get-or fpm 33 nil)))
+    (cond
+      ((not (and (pairp fs) (equal (nth 0 fs) 15)))
+       "catch record installed before its four h.catch.enter fields were written")
+      ((not (equal (nth 1 fs) (nth 2 fs)))
+       "catch record saved rsp differs from the rsp of its handler's catch edge")
+      (t ""))))
+
+;; Fill state of the free catch record after `ins` (fpm key 33, `(mask saved-rsp handler-rsp)`), from the state `fpm`
+;; before it into `fpm1`: a `mov` through a 'cslot base (already checked by xav-amir-cslot-write-err) records the
+;; h.catch.enter field it filled (bit 1 prev link, 2 rbp, 4 rsp, 8 handler), the rsp it saved, and the rsp at the
+;; lea-rip of the handler it stored (the 4th element of the synthetic lea-rip `prev-ins`, xav-amir-lrip-prev).
+(def xav-amir-cslot-fill-step ((ins list) prev-ins (rsp i64) (fpm xai-fp-map) (fpm1 xai-fp-map)) -> xai-fp-map
+  (let ((p (if (fx= (car ins) 3) (xav-fpm-tc-prov fpm (nth 1 ins)) nil))
+        (disp (nth 2 ins)))
+    (if (not (and (pairp p) (eq (car p) 'cslot) (numberp (cdr p)) (numberp disp)
+                  (>= disp -1000000000) (<= disp 1000000000)))
+      fpm1
+      (let* ((e (fx+ (cdr p) disp))
+             (old (get-or fpm 33 nil))
+             (fs (if (pairp old) old (list 0 nil nil)))
+             (mask (nth 0 fs)))
+        (cond
+          ((fx= e 0) (put fpm1 33 (list (fxor mask 1) (nth 1 fs) (nth 2 fs))))
+          ((fx= e 8) (put fpm1 33 (list (fxor mask 2) (nth 1 fs) (nth 2 fs))))
+          ((fx= e 16) (put fpm1 33 (list (fxor mask 4) rsp (nth 2 fs))))
+          ((fx= e 24)
+           (put fpm1 33 (list (fxor mask 8) (nth 1 fs)
+                              (if (and (pairp prev-ins) (fx>= (xav-list-len prev-ins) 4)) (nth 3 prev-ins) rsp))))
+          (t fpm1))))))
 
 ;; True when mov-mr `ins` stores the register that `prev-ins` (the same-block lea-rip provenance, xav-amir-lrip-prev)
 ;; just loaded with the address of a local label: the only handler a catch record may name.
@@ -6282,11 +6375,26 @@
   (and (fx= (car ins) 3) (pairp prev-ins) (equal (car prev-ins) 15) (equal (nth 1 prev-ins) (nth 3 ins))
        (or (stringp (nth 2 prev-ins)) (numberp (nth 2 prev-ins))) (has l2b (xav-lbl-key (nth 2 prev-ins)))))
 
+;; Direct `gs:` store check (op 71/150) at an offset outside gs:[0..8) and the catch chain gs:[201..216), which
+;; xav-amir-implicit-mem-err checks first: "" or why it is refused (either catch-record stack, bytes outside the TC
+;; block, or any word outside xav-tc-writable-p).
+(def xav-amir-gs-store-err ((ins list)) -> str
+  (let ((off (nth 1 ins)))
+    (cond
+      ((not (numberp off)) "direct gs: write at a non-constant offset")
+      ((xav-tc-catch-stack-overlap-p off 8) "forbidden direct gs: write into the catch-record stack")
+      ((or (fx< off 0) (fx> (fx+ off 8) 131072)) "direct gs: write outside the 128 KiB thread-context block")
+      ((xav-tc-writable-p ins off 8) "")
+      ((xav-tc-argc-overlap-p off 8) "extra-argc gs:[200] set to anything but an immediate count in 0..1024")
+      (t (cat "forbidden direct gs: write to private thread-context slot gs:[" (str off) "]")))))
+
 ;; Memory written behind the frame checks' back: a frame or thread-context address handed to an instruction that copies
 ;; or writes through it on its own (`rep movs` via rsi and rdi; `syscall` via the pointer arguments rdi, rsi, rdx, r10,
-;; r8 and r9), direct writes overlapping the thread-context self-pointer `gs:[0]`, and a catch chain `gs:[208]` written
-;; unaligned or set directly to anything but a catch record ('cslot or 'cprev, or 0 for none), which would turn the
-;; catch-record save of rbp/rsp into a store anywhere. "", or why.
+;; r8 and r9), and direct `gs:` stores (op 71/150), checked like stores through 'tcb: never the thread-context
+;; self-pointer `gs:[0]`, a catch chain `gs:[208]` written unaligned or set to anything but a catch record ('cprev, 0
+;; for none, or a 'cslot record whose four fields are written and consistent, xav-amir-cslot-install-err), which would
+;; turn the catch-record save of rbp/rsp into a store anywhere, and no other word outside xav-tc-writable-p
+;; (xav-amir-gs-store-err). "", or why.
 (def xav-amir-implicit-mem-err ((ins list) (fpm xai-fp-map)) -> str
   (let ((op (car ins)))
     (cond
@@ -6298,8 +6406,8 @@
        "rep movs through a thread-context rsi/rdi")
       ((and (fx= op 53) (xav-tc-any-p fpm 1988 0))
        "thread-context address passed to syscall")
-      ((and (or (fx= op 71) (fx= op 150))
-            (let ((off (nth 1 ins))) (and (numberp off) (> off -8) (< off 8))))
+      ((not (or (fx= op 71) (fx= op 150))) "")
+      ((let ((off (nth 1 ins))) (and (numberp off) (> off -8) (< off 8)))
        "forbidden write to thread-context base gs:[0]")
       ((and (fx= op 71)
             (let ((off (nth 1 ins))) (and (numberp off) (> off 200) (< off 216)))
@@ -6311,7 +6419,10 @@
             (let ((off (nth 1 ins))) (and (numberp off) (> off 200) (< off 216)))
             (or (not (equal (nth 1 ins) 208)) (not (equal (nth 2 ins) 0))))
        "catch chain gs:[208] set to a value that is not a catch record")
-      (t ""))))
+      ((and (fx= op 71) (equal (nth 1 ins) 208) (eq (xav-fpm-tc-kind fpm (nth 2 ins)) 'cslot))
+       (xav-amir-cslot-install-err fpm))
+      ((equal (nth 1 ins) 208) "")
+      (t (xav-amir-gs-store-err ins)))))
 
 ;; Running-count frames: return the rbp-relative offset if `ins` computes an address inside an uncounted GC slot
 ;; `[-8*(meta-ngc+1) .. gc-lo)` in a non-rbp/rsp GPR via `lea` (14), `add` (11), `sub` (12), `mov` (1), or `cmovcc` (76).
@@ -6375,6 +6486,38 @@
                " escapes at GC call outside the counted window (nslots=" (str nslots) ")"))
          (t (xav-amir-fpm-uncounted-gc-err fpm (fx+ r 1) nslots meta-ngc gc-lo)))))
     (t (xav-amir-fpm-uncounted-gc-err fpm (fx+ r 1) nslots meta-ngc gc-lo))))
+
+;; True when a `w`-byte store at `[base+disp]` goes through a 'tcb base into the multi-value words gs:[208..232)
+;; (mv-count gs:[216], mv-marker gs:[224]), whose proofs (flags 4096/8192/16384) assume only a callee's return set
+;; them, so the store must forget them like a direct `gs:` store does.
+(def xav-amir-tcb-mv-write-p ((fpm xai-fp-map) (base i64) disp (w i64)) -> bool
+  (let ((p (xav-fpm-tc-prov fpm base)))
+    (and (pairp p) (eq (car p) 'tcb) (numberp (cdr p)) (numberp disp)
+         (>= disp -1000000000) (<= disp 1000000000)
+         (let ((e (fx+ (cdr p) disp)))
+           (and (fx< e 232) (fx> (fx+ e w) 208))))))
+
+;; Provenance state in which `ins` is stepped when it completes a pair whose result never depends on the old value of
+;; its destination `d`: `setcc d` + `movzx d` (0 or 1), and `bsf`/`bsr d, s` + `cmove d, t` with `s` and `t` both
+;; distinct from `d` (a zero source, the only case where bsf/bsr keep `d`, takes `t`). `d` then carries only what the
+;; first instruction derived from `s` ('raw of each kind `s` has), so the destination read of xav-amir-rw-masks taints
+;; only where the old value can survive; any other instruction is stepped in `fpm` itself.
+(def xav-amir-pair-fpm ((ins list) prev-ins (fpm xai-fp-map)) -> xai-fp-map
+  (let ((op (car ins)))
+    (cond
+      ((not (pairp prev-ins)) fpm)
+      ((and (fx= op 141) (equal (car prev-ins) 140) (equal (nth 2 prev-ins) (nth 1 ins)))
+       (xav-fpm-del-mask fpm (xav-bit (nth 1 ins))))
+      ((and (fx= op 76) (equal (nth 1 ins) "e")
+            (or (equal (car prev-ins) 78) (equal (car prev-ins) 139))
+            (equal (nth 1 prev-ins) (nth 2 ins)) (not (equal (nth 2 prev-ins) (nth 1 prev-ins)))
+            (not (equal (nth 3 ins) (nth 2 ins))))
+       (let* ((d (nth 2 ins))
+              (s (nth 2 prev-ins))
+              (f0 (xav-fpm-del-mask fpm (xav-bit d)))
+              (f1 (if (fx= (fxand (xav-fp-mask fpm) (xav-bit s)) 0) f0 (put f0 d 'raw))))
+         (if (has fpm (fx+ s 16)) (put f1 (fx+ d 16) 'raw) f1)))
+      (t fpm))))
 
 ;; Step one AIR MIR instruction; enforces CFG, stack balance, and R1-R4 invariants!
 (def xav-amir-step-inst ((ins list) prev-ins (prev-vk i64) (prev-aux i64) (prev-nfx i64) (st list) (fn-name str) (idx i64) meta-ngc (is-jtbl-last bool) (l2b xai-str-int-map) (rt-tbls list) (code-lbls xai-str-set))
@@ -6534,7 +6677,8 @@
                                ((or (fx= op 18) (fx= op 19) (fx= op 20)
                                     (not (fx= (fxand wmask 16) 0))
                                     (and (or (fx= op 71) (fx= op 150))
-                                         (let ((off (nth 1 ins))) (and (numberp off) (> off 208) (< off 232)))))
+                                         (let ((off (nth 1 ins))) (and (numberp off) (> off 208) (< off 232))))
+                                    (and is-bd is-wr (xav-amir-tcb-mv-write-p fpm base disp width)))
                                 (xav-flag-clr f3b 28672))
                                ((and (fx= op 70) (fx= (nth 1 ins) 11) (fx= (nth 2 ins) 216) (xav-flag-p f3b 4096))
                                 (xav-flag-set f3b 8192))
@@ -6574,7 +6718,8 @@
                                   (t b0)))))
                         (aux1 (xav-amir-fx-slot-load (xav-amir-step-aux ins prev-ins prev-aux aux vk amask wmask)
                                 ins rsp framed rslots fpm))
-                        (fpm1 (xav-step-fpm ins rsp framed fpm rmask wmask)))
+                        (fpm1 (xav-amir-cslot-fill-step ins prev-ins rsp fpm
+                                (xav-step-fpm ins rsp framed (xav-amir-pair-fpm ins prev-ins fpm) rmask wmask))))
                    ;; 3. Opcode-specific transfers
                    (cond
                      ;; push r (18)
@@ -6971,12 +7116,13 @@
     ((eq (get rslots (car ks)) 'fx) (xav-rslots-drop-fx-loop (cdr ks) (del rslots (car ks))))
     (t (xav-rslots-drop-fx-loop (cdr ks) rslots))))
 
-;; Static data label whose raw address register `r` still holds from an earlier same-block `lea-rip`, or nil.
-(def xav-amir-lrip-get ((lrip list) (r i64))
+;; Lea-rip entry `(r L rsp)` of register `r` in `lrip`: `r` still holds label L's raw address from an earlier same-block
+;; `lea-rip` executed at entry_rsp-relative `rsp`, or nil.
+(def xav-amir-lrip-ent ((lrip list) (r i64))
   (cond
     ((null lrip) nil)
-    ((fx= (car (car lrip)) r) (cdr (car lrip)))
-    (t (xav-amir-lrip-get (cdr lrip) r))))
+    ((fx= (car (car lrip)) r) (car lrip))
+    (t (xav-amir-lrip-ent (cdr lrip) r))))
 
 ;; Keep the lea-rip provenance entries whose register is outside the write mask `wm`.
 (def xav-amir-lrip-kill ((lrip list) (wm i64) (acc list)) -> list
@@ -6985,27 +7131,28 @@
     ((fx= (fxand wm (xav-bit (car (car lrip)))) 0) (xav-amir-lrip-kill (cdr lrip) wm (cons (car lrip) acc)))
     (t (xav-amir-lrip-kill (cdr lrip) wm acc))))
 
-;; Advance same-block lea-rip provenance across `ins`: drop every register `ins` may write (fail-closed superset, all
-;; registers on calls and unknown ops), then record `(15 r L)` as `r` holding label L's raw address (a named label or a
-;; numbered local code label).
-(def xav-amir-lrip-step ((ins list) (lrip list)) -> list
+;; Advance same-block lea-rip provenance across `ins`, executed at entry_rsp-relative `rsp`: drop every register `ins`
+;; may write (fail-closed superset, all registers on calls and unknown ops), then record `(15 r L)` as `(r L rsp)`: `r`
+;; holds label L's raw address (a named label or a numbered local code label), materialized where rsp was `rsp`.
+(def xav-amir-lrip-step ((ins list) (lrip list) (rsp i64)) -> list
   (let* ((wm (xav-gpr-write-superset ins))
          (kept (if (or (null lrip) (fx= wm 0)) lrip (xav-amir-lrip-kill lrip wm nil))))
     (if (and (fx= (car ins) 15) (numberp (nth 1 ins)) (or (stringp (nth 2 ins)) (numberp (nth 2 ins))))
-      (cons (cons (nth 1 ins) (nth 2 ins)) kept)
+      (cons (list (nth 1 ins) (nth 2 ins) rsp) kept)
       kept)))
 
 ;; Previous instruction handed to the static-object tagging rules and the catch-record handler check: when `ins` tags
 ;; (lea-rm 14 / add-ri 11) or stores (mov-mr 3) a register that still holds a lea-rip raw address from earlier in the
 ;; block (a scheduler or the Rule-5d move commute may slot independent instructions in between), the synthetic adjacent
-;; `(15 r L)`; otherwise the real previous instruction.
+;; `(15 r L rsp)`, whose 4th element is the rsp at that lea-rip (the rsp of the catch edge it emitted); otherwise the
+;; real previous instruction.
 (def xav-amir-lrip-prev ((ins list) prev-ins (lrip list))
   (if (null lrip)
     prev-ins
     (let* ((op (car ins))
            (r (cond ((fx= op 14) (nth 2 ins)) ((fx= op 11) (nth 1 ins)) ((fx= op 3) (nth 3 ins)) (t -1)))
-           (lbl (if (fx< r 0) nil (xav-amir-lrip-get lrip r))))
-      (if (null lbl) prev-ins (list 15 r lbl)))))
+           (ent (if (fx< r 0) nil (xav-amir-lrip-ent lrip r))))
+      (if (null ent) prev-ins (list 15 r (nth 1 ent) (nth 2 ent))))))
 
 ;; Abstractly execute all MIR instructions in basic block `[idx, end)`, also emitting conservative exception-catch edges whenever a local handler address is loaded via `lea`.
 ;; `lrip` tracks registers still holding a same-block lea-rip address (see xav-amir-lrip-step); it starts empty per block.
@@ -7059,16 +7206,22 @@
            (values nil st catch-edges err)
            (let ((ce2 (if (and (fx= (car ins) 15) (has l2b (xav-lbl-key (nth 2 ins))))
                         (let* ((hblk (get l2b (xav-lbl-key (nth 2 ins))))
-                               (hvk (xav-vk-set (xav-vk-clobber-mask-loop (nth 5 nst) 4038 0) 0 1))
-                               (hst (xav-amir-mk-st (nth 0 nst) (nth 1 nst) (xav-flag-set (xav-flag-clr (nth 2 nst) 14848) 16384)
+                               ;; An unwind keeps rbx/r14/r15 as the thrower left them (rt_unwind_return and the inline
+                               ;; catch-ret restore only rbp and rsp), so the handler sees them raw, dirty (R3: restore
+                               ;; them before ret), without fixnum or non-fixnum facts, and as frame and TC pointers of
+                               ;; unknown offset, never with this lea's state; the caller-saved GPRs are clobbered too.
+                               (hvk (xav-vk-set (xav-vk-clobber-mask-loop (nth 5 nst) 53198 0) 0 1))
+                               (hfpm (xav-fpm-catch-changed (xav-fpm-del-mask (nth 10 nst) 4039)))
+                               (hst (xav-amir-mk-st (nth 0 nst) (nth 1 nst)
+                                      (xav-flag-set (xav-flag-set (xav-flag-clr (nth 2 nst) 14848) 16384) 448)
                                       4096 0 hvk (xav-rslots-drop-fx (nth 6 nst)) (nth 7 nst)
-                                      (xav-amir-pack-aux 0 (fxand (fxshr (nth 8 nst) 16) 49160) 0)
-                                      (fxand (nth 9 nst) 53256)
-                                      (xav-fpm-catch-changed (xav-fpm-del-mask (nth 10 nst) 4039)))))
+                                      (xav-amir-pack-aux 0 0 0)
+                                      (fxand (nth 9 nst) 4096)
+                                      (xav-fpm-tc-taint-mask (xav-fpm-taint-mask hfpm 49160 0) 49160 0))))
                           (cons (cons hblk hst) catch-edges))
                         catch-edges)))
              (xav-amir-exec-blk (fx+ idx 1) end imap nst fn-name meta-ngc is-jtbl l2b rt-tbls code-lbls ce2 ins cur-vk cur-aux cur-nfx
-               (xav-amir-lrip-step ins lrip)))))))))
+               (xav-amir-lrip-step ins lrip (nth 0 st))))))))))
 
 ;; Merge outgoing MIR abstract states into target blocks and push any block whose entry state widened onto the worklist.
 (def xav-amir-prop-edges ((edges xai-edge-list) (in-states xai-state-map) (wl xai-int-list) (fn-name str))
@@ -7249,9 +7402,39 @@
       (let ((r (xav-first-bit-loop zm 0)))
         (if (and (fx>= r 0) (eq (xav-fpm-tc-kind (nth 10 st) r) 'ctop)) zb -1)))))
 
-;; Mark the edges of `edges` that enter block `cb`, the zero edge of a gs:[208] test (xav-amir-cempty-blk), with the
-;; proven-empty catch chain marker (fpm key 32 'cempty), keeping the edge order.
-(def xav-amir-mark-cempty ((edges xai-edge-list) (cb i64) (acc xai-edge-list)) -> xai-edge-list
+;; Target block of the in-bounds edge of the h.catch.enter depth check ending block `[s, e)` (`cmp slot, lim` with
+;; `slot` exactly the free 'cslot and `lim` exactly `tcb + 63392`, the end of the primary catch-record stack, in `st`,
+;; then `jae`, whose fall edge is in bounds, or `jb`, whose taken edge is, between two distinct blocks), else -1.
+;; Records are 32-byte aligned from gs:[0] + 8704, so `slot < tcb + 63392` keeps all 32 bytes of the free record
+;; inside the stack.
+(def xav-amir-cbound-blk ((imap xai-inst-vec) (s i64) (e i64) (l2b xai-str-int-map) (fall-blk i64) (st list)) -> i64
+  (if (fx< (fx- e s) 2)
+    -1
+    (let ((i1 (at imap (fx- e 2)))
+          (i0 (at imap (fx- e 1)))
+          (fpm (nth 10 st)))
+      (if (not (and (equal (car i1) 22) (or (equal (car i0) 5) (equal (car i0) 6))
+                    (eq (xav-fpm-tc-kind fpm (nth 1 i1)) 'cslot)
+                    (equal (xav-fpm-tc-prov fpm (nth 2 i1)) (cons 'tcb 63392))))
+        -1
+        (let* ((cc (nth 1 i0))
+               (tk (xav-lbl-key (nth 2 i0)))
+               (tb (if (has l2b tk) (get l2b tk) -1)))
+          (cond
+            ((fx= tb fall-blk) -1)
+            ((equal cc "ae") fall-blk)
+            ((and (equal cc "b") (fx>= tb 0)) tb)
+            (t -1)))))))
+
+;; `fpm` with each catch-chain fact `(key . value)` of `facts` set (see xav-fpm-drop-catch-facts).
+(def xav-fpm-put-facts ((fpm xai-fp-map) (facts list)) -> xai-fp-map
+  (if (null facts) fpm (xav-fpm-put-facts (put fpm (car (car facts)) (cdr (car facts))) (cdr facts))))
+
+;; Mark the edges of `edges` that enter block `cb` with the catch-chain facts `facts`: on the zero edge of a gs:[208]
+;; test (xav-amir-cempty-blk) the proven-empty chain (key 32 'cempty), whose free slot gs:[0] + 8704 is inside the
+;; catch-record stack (key 34 'cbound), and on the in-bounds edge of the depth check (xav-amir-cbound-blk) 'cbound
+;; alone; the edge order is kept.
+(def xav-amir-mark-facts ((edges xai-edge-list) (cb i64) (facts list) (acc xai-edge-list)) -> xai-edge-list
   (if (null edges)
     (reverse acc)
     (let* ((ed (car edges))
@@ -7259,9 +7442,9 @@
            (ned (if (fx= (car ed) cb)
                   (cons (car ed)
                         (xav-amir-mk-st (nth 0 st) (nth 1 st) (nth 2 st) (nth 3 st) (nth 4 st) (nth 5 st) (nth 6 st)
-                          (nth 7 st) (nth 8 st) (nth 9 st) (put (nth 10 st) 32 'cempty)))
+                          (nth 7 st) (nth 8 st) (nth 9 st) (xav-fpm-put-facts (nth 10 st) facts)))
                   ed)))
-      (xav-amir-mark-cempty (cdr edges) cb (cons ned acc)))))
+      (xav-amir-mark-facts (cdr edges) cb facts (cons ned acc)))))
 
 ;; Worklist fixed-point verifier for one lowered x86-64 AIR MIR function, checking CFG safety, R1-R4 GC/ABI invariants, fixnum edges, catch-ret unwinds, and catch edges.
 (def xav-amir-wl-loop ((wl xai-int-list) (nb i64) (bmap xai-int-list-map) (imap xai-inst-vec) (llist list) (l2b xai-str-int-map) (in-states xai-state-map) (fn-name str) meta-ngc (rt-tbls list) (code-lbls xai-str-set) (has-jtbl-meta bool) (jtbl-map xai-jtbl-map) (seen-jtbls xai-str-set) (steps i64) (eq-m map))
@@ -7300,10 +7483,14 @@
                           (mv-fall-p (xav-amir-fallthrough-mv-marker-p imap s e l2b (fx+ b 1)))
                           (fx-slot (if (fx< fx-blk 0) nil (xav-fx-guard-slot imap s e)))
                           (ce-blk (xav-amir-cempty-blk imap s e l2b (fx+ b 1) out-st))
+                          (cb-blk (xav-amir-cbound-blk imap s e l2b (fx+ b 1) out-st))
                           (fx-edges (xav-amir-make-edges-fx succs out-st (fx+ b 1) fx-blk fx-mask fx-slot z-blk z-mask
                                       catch-fall-p mv-fall-p nil))
+                          (ce-edges (if (fx< ce-blk 0)
+                                      fx-edges
+                                      (xav-amir-mark-facts fx-edges ce-blk (list (cons 32 'cempty) (cons 34 'cbound)) nil)))
                           (all-edges (xav-append-fast
-                                       (if (fx< ce-blk 0) fx-edges (xav-amir-mark-cempty fx-edges ce-blk nil))
+                                       (if (fx< cb-blk 0) ce-edges (xav-amir-mark-facts ce-edges cb-blk (list (cons 34 'cbound)) nil))
                                        cedges)))
                      (bind (ok-p is2 wl2 err-p) (xav-amir-prop-edges all-edges in-states rem fn-name)
                        (if (null ok-p)
@@ -8676,22 +8863,22 @@
     ;; path makes into rax does not survive the handler's path to the join
     (xav-amir-neg "air-mir-neg-copy-eq-handler-path" "xfn_aneg148" 2 t
       (list 0 "xfn_aneg148")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 1 2 7) (list 4 11 3) (list 37 2 11) (list 15 1 77) (list 1 0 2) (list 7 2) (list 0 77) (list 4 11 3) (list 37 0 11) (list 7 2) (list 0 2) (list 13 2 7) (list 5 "ne" 9) (list 3 5 -24 0) (list 9 "rt_b_cons")
-      (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+      (list 18 5) (list 1 5 4) (list 20 4) (list 18 3) (list 18 14) (list 18 15) (list 20 7) (list 12 4 48)
+      (list 1 2 7) (list 4 11 3) (list 37 2 11) (list 15 1 77) (list 1 0 2) (list 7 2) (list 0 77) (list 4 11 3) (list 37 0 11) (list 7 2) (list 0 2) (list 13 2 7) (list 5 "ne" 9) (list 3 5 -40 0) (list 9 "rt_b_cons")
+      (list 0 9) (list 2 3 5 -16) (list 2 14 5 -24) (list 2 15 5 -32) (list 1 4 5) (list 19 5) (list 21))
     ;; 149. ... nor does a fixnum-test flag whose witness the handler path overwrites
     (xav-amir-neg "air-mir-neg-fx-flag-handler-path" "xfn_aneg149" 2 t
       (list 0 "xfn_aneg149")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 1 0 7) (list 1 1 0) (list 31 1 7) (list 140 "e" 2) (list 141 2) (list 15 1 77) (list 7 2) (list 0 77) (list 4 11 3) (list 37 0 11) (list 7 2) (list 0 2) (list 28 2 2) (list 5 "e" 9) (list 4 11 3) (list 37 0 11) (list 3 5 -24 0) (list 9 "rt_b_cons")
-      (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+      (list 18 5) (list 1 5 4) (list 20 4) (list 18 3) (list 18 14) (list 18 15) (list 20 7) (list 12 4 48)
+      (list 1 0 7) (list 1 1 0) (list 31 1 7) (list 140 "e" 2) (list 141 2) (list 15 1 77) (list 7 2) (list 0 77) (list 4 11 3) (list 37 0 11) (list 7 2) (list 0 2) (list 28 2 2) (list 5 "e" 9) (list 4 11 3) (list 37 0 11) (list 3 5 -40 0) (list 9 "rt_b_cons")
+      (list 0 9) (list 2 3 5 -16) (list 2 14 5 -24) (list 2 15 5 -32) (list 1 4 5) (list 19 5) (list 21))
     ;; 150. A catch handler gets no 'fx slot proof from its registration point: the protected region may store a
     ;; non-fixnum there before the throw
     (xav-amir-neg "air-mir-neg-fx-slot-stale-at-handler" "xfn_aneg150" 2 t
       (list 0 "xfn_aneg150")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 1 2 7) (list 4 11 3) (list 37 2 11) (list 13 2 7) (list 5 "ne" 9) (list 3 5 -56 2) (list 15 1 77) (list 3 5 -56 7) (list 9 "rt_b_cons") (list 7 9) (list 0 77) (list 2 0 5 -56) (list 4 11 4) (list 37 0 11) (list 3 5 -24 0) (list 9 "rt_b_cons")
-      (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+      (list 18 5) (list 1 5 4) (list 20 4) (list 18 3) (list 18 14) (list 18 15) (list 20 7) (list 12 4 48)
+      (list 1 2 7) (list 4 11 3) (list 37 2 11) (list 13 2 7) (list 5 "ne" 9) (list 3 5 -56 2) (list 15 1 77) (list 3 5 -56 7) (list 9 "rt_b_cons") (list 7 9) (list 0 77) (list 2 0 5 -56) (list 4 11 4) (list 37 0 11) (list 3 5 -40 0) (list 9 "rt_b_cons")
+      (list 0 9) (list 2 3 5 -16) (list 2 14 5 -24) (list 2 15 5 -32) (list 1 4 5) (list 19 5) (list 21))
     ;; 151. R2-03 keeps aux.fx masked too: a fixnum guard on an rbp copy cannot launder it through imul into a tagged root
     ;;      (imul keeps the frame provenance, so the store is an escape; 268 pins the aux.fx mask through rbx)
     (xav-amir-neg "air-mir-neg-fx-guard-rbp-imul-launder" "xfn_aneg151" 2 t
@@ -9896,17 +10083,17 @@
       (list 0 "xfn_r33_323")
       (list 18 5) (list 1 5 4) (list 20 0)
       (list 70 1 208) (list 10 1 0) (list 5 "e" 9) (list 1 4 5) (list 19 5) (list 21) (list 0 9)
-      (list 70 2 0) (list 11 2 8704) (list 3 2 0 1) (list 3 2 8 5) (list 3 2 16 4) (list 71 208 2)
-      (list 14 8 1 32) (list 71 208 8)
-      (list 1 4 5) (list 19 5) (list 21))
+      (list 70 2 0) (list 11 2 8704) (list 3 2 0 1) (list 3 2 8 5) (list 3 2 16 4) (list 15 0 12) (list 3 2 24 0)
+      (list 71 208 2) (list 14 8 1 32) (list 71 208 8)
+      (list 1 4 5) (list 19 5) (list 21) (list 0 12) (list 9 "rt_type_err"))
     ;; 324. after gs:[208] changes, a zero test of the old chain top no longer proves the chain empty
     (xav-amir-neg "air-mir-neg-r33-stale-cempty-proof" "xfn_r33_324" 0 t
       (list 0 "xfn_r33_324")
       (list 18 5) (list 1 5 4) (list 20 0)
       (list 70 1 208) (list 10 1 0) (list 5 "e" 9) (list 1 4 5) (list 19 5) (list 21) (list 0 9)
-      (list 70 2 0) (list 11 2 8704) (list 3 2 0 1) (list 3 2 8 5) (list 3 2 16 4) (list 71 208 2)
-      (list 10 1 0) (list 5 "e" 10) (list 1 4 5) (list 19 5) (list 21) (list 0 10) (list 70 2 0) (list 11 2 8704) (list 71 208 2)
-      (list 1 4 5) (list 19 5) (list 21))
+      (list 70 2 0) (list 11 2 8704) (list 3 2 0 1) (list 3 2 8 5) (list 3 2 16 4) (list 15 0 12) (list 3 2 24 0)
+      (list 71 208 2) (list 10 1 0) (list 5 "e" 10) (list 1 4 5) (list 19 5) (list 21) (list 0 10) (list 70 2 0)
+      (list 11 2 8704) (list 71 208 2) (list 1 4 5) (list 19 5) (list 21) (list 0 12) (list 9 "rt_type_err"))
     ;; 325. ... and only a local code label (lea-rip in the block) as its handler, never an arbitrary word
     (xav-amir-neg "air-mir-neg-r33-cslot-forged-handler" "xfn_r33_325" 0 t
       (list 0 "xfn_r33_325")
@@ -9920,7 +10107,264 @@
       (list 18 5) (list 1 5 4) (list 20 0)
       (list 70 1 208) (list 10 1 0) (list 5 "e" 9) (list 1 4 5) (list 19 5) (list 21) (list 0 9)
       (list 70 2 0) (list 11 2 8704) (list 15 0 "xfn_other") (list 3 2 24 0) (list 71 208 2)
-      (list 1 4 5) (list 19 5) (list 21))))
+      (list 1 4 5) (list 19 5) (list 21))
+    ;; 327. rev-1 R48 HIGH-1: `sete dl` keeps bits 8..63 of a TC base (page aligned, so the value is unchanged), which
+    ;;      stays a TC pointer: no gs:[0] forgery, rbp escape or return-address overwrite
+    (xav-amir-neg "air-mir-neg-r48-h1-setcc-tc-retaddr" "xfn_r48_327" 0 t
+      (list 0 "xfn_r48_327")
+      (list 18 5) (list 1 5 4) (list 20 0) (list 70 2 0) (list 28 2 2) (list 140 "e" 2) (list 3 2 0 7) (list 70 1 208)
+      (list 10 1 0) (list 5 "e" 9) (list 1 4 5) (list 19 5) (list 21) (list 0 9) (list 70 2 0) (list 11 2 8704)
+      (list 3 2 8 5) (list 2 1 7 8712) (list 3 1 8 7) (list 1 4 5) (list 19 5) (list 21))
+    ;; 328. ... nor does `sete dl` on an rbp copy plus bit tests and immediate adds rebuild an untracked rbp
+    (xav-amir-neg "air-mir-neg-r48-h1-setcc-frame-bits" "xfn_r48_328" 0 t
+      (list 0 "xfn_r48_328")
+      (list 18 5) (list 1 5 4) (list 20 0) (list 1 2 5) (list 28 2 2) (list 140 "e" 2) (list 13 5 16) (list 5 "e" 10)
+      (list 11 2 16) (list 0 10) (list 13 5 32) (list 5 "e" 11) (list 11 2 32) (list 0 11) (list 13 5 64)
+      (list 5 "e" 12) (list 11 2 64) (list 0 12) (list 13 5 128) (list 5 "e" 13) (list 11 2 128) (list 0 13)
+      (list 3 2 8 7) (list 1 4 5) (list 19 5) (list 21))
+    ;; 329. ... nor launder the saved rbp reloaded from the free catch record
+    (xav-amir-neg "air-mir-neg-r48-h1-setcc-cslot-reload" "xfn_r48_329" 0 t
+      (list 0 "xfn_r48_329")
+      (list 18 5) (list 1 5 4) (list 20 0) (list 70 1 208) (list 10 1 0) (list 5 "e" 9) (list 1 4 5) (list 19 5)
+      (list 21) (list 0 9) (list 70 2 0) (list 11 2 8704) (list 3 2 8 5) (list 2 1 2 8) (list 28 1 1) (list 140 "e" 1)
+      (list 3 1 8 7) (list 1 4 5) (list 19 5) (list 21))
+    ;; 330. setcc without the movzx of the same register leaves a TC pointer, so it cannot be spilled
+    (xav-amir-neg "air-mir-neg-r48-h1-setcc-tc-spill" "xfn_r48_330" 0 t
+      (list 0 "xfn_r48_330")
+      (list 18 5) (list 1 5 4) (list 20 0) (list 20 7) (list 70 2 0) (list 10 7 0) (list 140 "e" 2) (list 3 5 -16 2)
+      (list 1 4 5) (list 19 5) (list 21))
+    ;; 331. ... and only an adjacent same-block `movzx` makes it 0/1 (a label in between keeps the TC provenance)
+    (xav-amir-neg "air-mir-neg-r48-h1-setcc-movzx-split" "xfn_r48_331" 0 t
+      (list 0 "xfn_r48_331")
+      (list 18 5) (list 1 5 4) (list 20 0) (list 20 7) (list 70 2 0) (list 10 7 0) (list 140 "e" 2) (list 0 10)
+      (list 141 2) (list 3 5 -16 2) (list 1 4 5) (list 19 5) (list 21))
+    ;; 332. bsf with a zero source leaves its destination unchanged: a TC base survives it
+    (xav-amir-neg "air-mir-neg-r48-h1-bsf-zero-keeps-tc" "xfn_r48_332" 0 t
+      (list 0 "xfn_r48_332")
+      (list 18 5) (list 1 5 4) (list 20 0) (list 70 2 0) (list 163 1 1) (list 78 2 1) (list 3 2 0 7) (list 1 4 5)
+      (list 19 5) (list 21))
+    ;; 333. ... and so does an rbp copy through bsr
+    (xav-amir-neg "air-mir-neg-r48-h1-bsr-zero-keeps-rbp" "xfn_r48_333" 0 t
+      (list 0 "xfn_r48_333")
+      (list 18 5) (list 1 5 4) (list 20 0) (list 1 2 5) (list 163 1 1) (list 139 2 1) (list 3 2 8 7) (list 1 4 5)
+      (list 19 5) (list 21))
+    ;; 334. ... and `cmove d, d` after bsr overwrites nothing
+    (xav-amir-neg "air-mir-neg-r48-h1-bsr-cmove-self" "xfn_r48_334" 0 t
+      (list 0 "xfn_r48_334")
+      (list 18 5) (list 1 5 4) (list 20 0) (list 70 2 0) (list 163 1 1) (list 139 2 1) (list 76 "e" 2 2)
+      (list 3 2 0 7) (list 1 4 5) (list 19 5) (list 21))
+    ;; 335. ... nor does `cmovne` (it moves only when bsf/bsr wrote)
+    (xav-amir-neg "air-mir-neg-r48-h1-bsr-cmovne" "xfn_r48_335" 0 t
+      (list 0 "xfn_r48_335")
+      (list 18 5) (list 1 5 4) (list 20 0) (list 70 2 0) (list 163 1 1) (list 4 11 1) (list 139 2 1)
+      (list 76 "ne" 2 11) (list 3 2 0 7) (list 1 4 5) (list 19 5) (list 21))
+    ;; 336. rev-1 R48 HIGH-2: a direct gs: store into the catch-record stack cannot forge a prev link and then
+    ;;      gs:[208]
+    (xav-amir-neg "air-mir-neg-r48-h2-gs-catch-stack-chain" "xfn_r48_336" 0 t
+      (list 0 "xfn_r48_336")
+      (list 18 5) (list 1 5 4) (list 20 0) (list 70 1 208) (list 10 1 0) (list 5 "e" 9) (list 1 4 5) (list 19 5)
+      (list 21) (list 0 9) (list 70 2 0) (list 11 2 8704) (list 71 8704 7) (list 71 208 2) (list 70 1 208)
+      (list 2 1 1 0) (list 71 208 1) (list 70 1 208) (list 14 2 1 32) (list 3 2 8 5) (list 2 0 7 40) (list 3 0 8 7)
+      (list 1 4 5) (list 19 5) (list 21))
+    ;; 337. ... nor overwrite an active record's saved rbp, rsp and handler
+    (xav-amir-neg "air-mir-neg-r48-h2-gs-catch-frame-hijack" "xfn_r48_337" 0 t
+      (list 0 "xfn_r48_337")
+      (list 18 5) (list 1 5 4) (list 20 0) (list 71 8712 7) (list 71 8720 7) (list 71 8728 7) (list 1 4 5) (list 19 5)
+      (list 21))
+    ;; 338. ... nor write below the TC block
+    (xav-amir-neg "air-mir-neg-r48-h2-gs-below-tc" "xfn_r48_338" 0 t
+      (list 0 "xfn_r48_338")
+      (list 18 5) (list 1 5 4) (list 20 0) (list 71 -16 7) (list 1 4 5) (list 19 5) (list 21))
+    ;; 339. ... nor (op 150) above it
+    (xav-amir-neg "air-mir-neg-r48-h2-gsi-above-tc" "xfn_r48_339" 0 t
+      (list 0 "xfn_r48_339")
+      (list 18 5) (list 1 5 4) (list 20 0) (list 150 200000 0) (list 1 4 5) (list 19 5) (list 21))
+    ;; 340. ... nor into the runtime's overflow catch records gs:[66624..69632)
+    (xav-amir-neg "air-mir-neg-r48-h2-gs-overflow-records" "xfn_r48_340" 0 t
+      (list 0 "xfn_r48_340")
+      (list 18 5) (list 1 5 4) (list 20 0) (list 71 66632 7) (list 1 4 5) (list 19 5) (list 21))
+    ;; 341. rev-1 R48 HIGH-3: the saved rsp must be the rsp of the handler lea-rip whose catch edge verifies the
+    ;;      handler
+    (xav-amir-neg "air-mir-neg-r48-h3-catch-rsp-desync" "xfn_r48_341" 0 t
+      (list 0 "xfn_r48_341")
+      (list 18 5) (list 1 5 4) (list 20 0) (list 70 1 208) (list 10 1 0) (list 5 "e" 9) (list 1 4 5) (list 19 5)
+      (list 21) (list 0 9) (list 70 2 0) (list 11 2 8704) (list 12 4 64) (list 15 0 12) (list 11 4 64) (list 3 2 0 1)
+      (list 3 2 8 5) (list 3 2 16 4) (list 3 2 24 0) (list 71 208 2) (list 9 "rt_error") (list 1 4 5) (list 19 5)
+      (list 21) (list 0 12) (list 3 4 16 7) (list 1 4 5) (list 19 5) (list 21))
+    ;; 342. ... also when rsp moves between the rsp field and an adjacent lea-rip + handler store
+    (xav-amir-neg "air-mir-neg-r48-h3-catch-rsp-desync-adj" "xfn_r48_342" 0 t
+      (list 0 "xfn_r48_342")
+      (list 18 5) (list 1 5 4) (list 20 0) (list 70 1 208) (list 10 1 0) (list 5 "e" 9) (list 1 4 5) (list 19 5)
+      (list 21) (list 0 9) (list 70 2 0) (list 11 2 8704) (list 3 2 0 1) (list 3 2 8 5) (list 3 2 16 4) (list 12 4 64)
+      (list 15 0 12) (list 3 2 24 0) (list 71 208 2) (list 9 "rt_error") (list 1 4 5) (list 19 5) (list 21)
+      (list 0 12) (list 3 4 16 7) (list 1 4 5) (list 19 5) (list 21))
+    ;; 343. ... and gs:[208] takes the free record only after its four fields were written
+    (xav-amir-neg "air-mir-neg-r48-h3-uninit-record-install" "xfn_r48_343" 0 t
+      (list 0 "xfn_r48_343")
+      (list 18 5) (list 1 5 4) (list 20 0) (list 70 1 208) (list 10 1 0) (list 5 "e" 9) (list 1 4 5) (list 19 5)
+      (list 21) (list 0 9) (list 70 2 0) (list 11 2 8704) (list 71 208 2) (list 1 4 5) (list 19 5) (list 21))
+    ;; 344. ... the handler included
+    (xav-amir-neg "air-mir-neg-r48-h3-record-no-handler" "xfn_r48_344" 0 t
+      (list 0 "xfn_r48_344")
+      (list 18 5) (list 1 5 4) (list 20 0) (list 70 1 208) (list 10 1 0) (list 5 "e" 9) (list 1 4 5) (list 19 5)
+      (list 21) (list 0 9) (list 70 2 0) (list 11 2 8704) (list 3 2 0 1) (list 3 2 8 5) (list 3 2 16 4)
+      (list 71 208 2) (list 1 4 5) (list 19 5) (list 21))
+    ;; 345. a record may be written only into a slot proven inside the catch-record stack: a push loop without the
+    ;;      depth check would run into gs:[63392..)
+    (xav-amir-neg "air-mir-neg-r48-h3-catch-depth-loop" "xfn_r48_345" 0 t
+      (list 0 "xfn_r48_345")
+      (list 18 5) (list 1 5 4) (list 20 0) (list 0 10) (list 70 1 208) (list 10 1 0) (list 5 "e" 11) (list 14 2 1 32)
+      (list 7 12) (list 0 11) (list 70 2 0) (list 11 2 8704) (list 0 12) (list 3 2 0 1) (list 3 2 8 5) (list 3 2 16 4)
+      (list 15 0 13) (list 3 2 24 0) (list 71 208 2) (list 7 10) (list 0 13) (list 9 "rt_type_err"))
+    ;; 346. ... and so would one push from inside an actor (gs:[208] at the stack end)
+    (xav-amir-neg "air-mir-neg-r48-h3-catch-depth-single" "xfn_r48_346" 0 t
+      (list 0 "xfn_r48_346")
+      (list 18 5) (list 1 5 4) (list 20 0) (list 70 1 208) (list 14 2 1 32) (list 3 2 0 1) (list 3 2 8 5)
+      (list 3 2 16 4) (list 15 0 13) (list 3 2 24 0) (list 71 208 2) (list 1 4 5) (list 19 5) (list 21) (list 0 13)
+      (list 9 "rt_type_err"))
+    ;; 347. `ctop + 32` on the proven-empty edge is no free slot
+    (xav-amir-neg "air-mir-neg-r48-h3-ctop32-empty-chain" "xfn_r48_347" 0 t
+      (list 0 "xfn_r48_347")
+      (list 18 5) (list 1 5 4) (list 20 0) (list 70 1 208) (list 10 1 0) (list 5 "ne" 9) (list 14 2 1 32)
+      (list 3 2 0 1) (list 1 4 5) (list 19 5) (list 21) (list 0 9) (list 1 4 5) (list 19 5) (list 21))
+    ;; 348. an unwind keeps rbx as the thrower left it: a TC base copied into rbx after the handler lea-rip is no
+    ;;      untracked register in the handler
+    (xav-amir-neg "air-mir-neg-r48-h3-handler-rbx-tc" "xfn_r48_348" 1 t
+      (list 0 "xfn_r48_348")
+      (list 18 5) (list 1 5 4) (list 20 1) (list 18 3) (list 70 1 208) (list 10 1 0) (list 5 "e" 9) (list 2 3 5 -16)
+      (list 1 4 5) (list 19 5) (list 21) (list 0 9) (list 70 2 0) (list 11 2 8704) (list 3 2 0 1) (list 3 2 8 5)
+      (list 3 2 16 4) (list 15 0 12) (list 3 2 24 0) (list 71 208 2) (list 70 3 0) (list 9 "rt_type_err") (list 0 12)
+      (list 3 3 0 7) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; 349. ... nor an rbp copy
+    (xav-amir-neg "air-mir-neg-r48-h3-handler-rbx-rbp" "xfn_r48_349" 1 t
+      (list 0 "xfn_r48_349")
+      (list 18 5) (list 1 5 4) (list 20 1) (list 18 3) (list 70 1 208) (list 10 1 0) (list 5 "e" 9) (list 2 3 5 -16)
+      (list 1 4 5) (list 19 5) (list 21) (list 0 9) (list 70 2 0) (list 11 2 8704) (list 3 2 0 1) (list 3 2 8 5)
+      (list 3 2 16 4) (list 15 0 12) (list 3 2 24 0) (list 71 208 2) (list 1 3 5) (list 9 "rt_type_err") (list 0 12)
+      (list 3 3 8 7) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; 350. ... and the handler may not root it across a GC call before reloading it
+    (xav-amir-neg "air-mir-neg-r48-h3-handler-rbx-root" "xfn_r48_350" 3 t
+      (list 0 "xfn_r48_350")
+      (list 18 5) (list 1 5 4) (list 20 3) (list 18 3) (list 18 14) (list 18 15) (list 70 1 208) (list 10 1 0)
+      (list 5 "e" 9) (list 2 3 5 -16) (list 2 14 5 -24) (list 2 15 5 -32) (list 1 4 5) (list 19 5) (list 21)
+      (list 0 9) (list 70 2 0) (list 11 2 8704) (list 3 2 0 1) (list 3 2 8 5) (list 3 2 16 4) (list 15 0 12)
+      (list 3 2 24 0) (list 71 208 2) (list 9 "rt_b_cons") (list 2 3 5 -16) (list 2 14 5 -24) (list 2 15 5 -32)
+      (list 1 4 5) (list 19 5) (list 21) (list 0 12) (list 9 "rt_b_cons") (list 2 3 5 -16) (list 2 14 5 -24)
+      (list 2 15 5 -32) (list 1 4 5) (list 19 5) (list 21))
+    ;; 351. ... nor return without restoring rbx/r14/r15
+    (xav-amir-neg "air-mir-neg-r48-h3-handler-ret-dirty" "xfn_r48_351" 3 t
+      (list 0 "xfn_r48_351")
+      (list 18 5) (list 1 5 4) (list 20 3) (list 18 3) (list 18 14) (list 18 15) (list 70 1 208) (list 10 1 0)
+      (list 5 "e" 9) (list 2 3 5 -16) (list 2 14 5 -24) (list 2 15 5 -32) (list 1 4 5) (list 19 5) (list 21)
+      (list 0 9) (list 70 2 0) (list 11 2 8704) (list 3 2 0 1) (list 3 2 8 5) (list 3 2 16 4) (list 15 0 12)
+      (list 3 2 24 0) (list 71 208 2) (list 9 "rt_b_cons") (list 2 3 5 -16) (list 2 14 5 -24) (list 2 15 5 -32)
+      (list 1 4 5) (list 19 5) (list 21) (list 0 12) (list 1 4 5) (list 19 5) (list 21))
+    ;; 352. rev-1 R48 HIGH-4: a mv-count write through the TC base forgets the multi-value proofs, so the cmovle clamp
+    ;;      cannot retag raw rdx
+    (xav-amir-neg "air-mir-neg-r48-h4-tcb-mv-count" "xfn_r48_352" 2 t
+      (list 0 "xfn_r48_352")
+      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64) (list 9 "rt_b_funcall") (list 4 6 7)
+      (list 70 10 0) (list 142 10 216 4) (list 70 10 224) (list 22 10 4) (list 5 "ne" 9) (list 70 11 216)
+      (list 10 11 1) (list 76 "le" 2 6) (list 1 3 2) (list 9 "rt_b_cons") (list 0 9) (list 2 3 5 -16) (list 1 4 5)
+      (list 19 5) (list 21))
+    ;; 353. ... and so does an xchg into it
+    (xav-amir-neg "air-mir-neg-r48-h4-tcb-mv-xchg" "xfn_r48_353" 2 t
+      (list 0 "xfn_r48_353")
+      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64) (list 9 "rt_b_funcall") (list 4 6 7)
+      (list 70 10 0) (list 4 9 4) (list 73 10 216 9) (list 70 10 224) (list 22 10 4) (list 5 "ne" 9) (list 70 11 216)
+      (list 10 11 1) (list 76 "le" 2 6) (list 1 3 2) (list 9 "rt_b_cons") (list 0 9) (list 2 3 5 -16) (list 1 4 5)
+      (list 19 5) (list 21))
+    ;; 354. rev-1 R48 HIGH-5: the xa-try / sandbox unwind record gs:[344..400) holds stack addresses: a loaded saved
+    ;;      rbp is a frame address
+    (xav-amir-neg "air-mir-neg-r48-h5-load-sb-rbp" "xfn_r48_354" 0 t
+      (list 0 "xfn_r48_354")
+      (list 18 5) (list 1 5 4) (list 20 0) (list 70 1 344) (list 3 1 8 7) (list 1 4 5) (list 19 5) (list 21))
+    ;; 355. ... and so is the saved rsp read through the TC base
+    (xav-amir-neg "air-mir-neg-r48-h5-load-sb-rsp-tcb" "xfn_r48_355" 0 t
+      (list 0 "xfn_r48_355")
+      (list 18 5) (list 1 5 4) (list 20 0) (list 70 2 0) (list 2 1 2 352) (list 3 1 0 7) (list 1 4 5) (list 19 5)
+      (list 21))
+    ;; 356. ... which no TC-base store may overwrite
+    (xav-amir-neg "air-mir-neg-r48-h5-tcb-sb-record" "xfn_r48_356" 0 t
+      (list 0 "xfn_r48_356")
+      (list 18 5) (list 1 5 4) (list 20 0) (list 70 2 0) (list 3 2 344 7) (list 3 2 352 7) (list 3 2 360 7)
+      (list 1 4 5) (list 19 5) (list 21))
+    ;; 357. ... nor a direct gs: store (the rt_sb_longjmp handler rip)
+    (xav-amir-neg "air-mir-neg-r48-h5-gs-sb-handler" "xfn_r48_357" 0 t
+      (list 0 "xfn_r48_357")
+      (list 18 5) (list 1 5 4) (list 20 0) (list 71 360 7) (list 1 4 5) (list 19 5) (list 21))
+    ;; 358. ... whose saved rbx may hold a frame address too
+    (xav-amir-neg "air-mir-neg-r48-h5-load-sb-rbx" "xfn_r48_358" 0 t
+      (list 0 "xfn_r48_358")
+      (list 18 5) (list 1 5 4) (list 20 0) (list 70 1 376) (list 3 1 0 7) (list 1 4 5) (list 19 5) (list 21))
+    ;; 359. ... nor an XMM store through the TC base
+    (xav-amir-neg "air-mir-neg-r48-h5-tcb-xmm-sb" "xfn_r48_359" 0 t
+      (list 0 "xfn_r48_359")
+      (list 18 5) (list 1 5 4) (list 20 0) (list 70 2 0) (list 96 2 344 0) (list 1 4 5) (list 19 5) (list 21))
+    ;; 360. the capability mask gs:[496] is runtime state
+    (xav-amir-neg "air-mir-neg-r48-h5-gs-caps-mask" "xfn_r48_360" 0 t
+      (list 0 "xfn_r48_360")
+      (list 18 5) (list 1 5 4) (list 20 0) (list 150 496 -1) (list 1 4 5) (list 19 5) (list 21))
+    ;; 361. the stack limit gs:[504] is runtime state
+    (xav-amir-neg "air-mir-neg-r48-h5-gs-stack-limit" "xfn_r48_361" 0 t
+      (list 0 "xfn_r48_361")
+      (list 18 5) (list 1 5 4) (list 20 0) (list 150 504 0) (list 1 4 5) (list 19 5) (list 21))
+    ;; 362. the sandbox mode gs:[320] is runtime state
+    (xav-amir-neg "air-mir-neg-r48-h5-tcb-sandbox-mode" "xfn_r48_362" 0 t
+      (list 0 "xfn_r48_362")
+      (list 18 5) (list 1 5 4) (list 20 0) (list 70 2 0) (list 142 2 320 0) (list 1 4 5) (list 19 5) (list 21))
+    ;; 363. the GC heap words are runtime state
+    (xav-amir-neg "air-mir-neg-r48-h5-tcb-nursery-start" "xfn_r48_363" 0 t
+      (list 0 "xfn_r48_363")
+      (list 18 5) (list 1 5 4) (list 20 0) (list 70 2 0) (list 3 2 16 7) (list 1 4 5) (list 19 5) (list 21))
+    ;; 364. the actor error hook gs:[63392] is runtime state
+    (xav-amir-neg "air-mir-neg-r48-h5-gs-actor-hook" "xfn_r48_364" 0 t
+      (list 0 "xfn_r48_364")
+      (list 18 5) (list 1 5 4) (list 20 0) (list 71 63392 7) (list 1 4 5) (list 19 5) (list 21))
+    ;; 365. gs:[264], just past mv-roots, is runtime state
+    (xav-amir-neg "air-mir-neg-r48-h5-gs-past-mv-roots" "xfn_r48_365" 0 t
+      (list 0 "xfn_r48_365")
+      (list 18 5) (list 1 5 4) (list 20 0) (list 71 264 7) (list 1 4 5) (list 19 5) (list 21))
+    ;; 366. the FFI heap pointer gs:[70016] takes only r12
+    (xav-amir-neg "air-mir-neg-r48-h5-gs-ffi-hp" "xfn_r48_366" 0 t
+      (list 0 "xfn_r48_366")
+      (list 18 5) (list 1 5 4) (list 20 0) (list 71 70016 7) (list 1 4 5) (list 19 5) (list 21))
+    ;; 367. ... and only as a direct gs: store
+    (xav-amir-neg "air-mir-neg-r48-h5-tcb-ffi-hp" "xfn_r48_367" 0 t
+      (list 0 "xfn_r48_367")
+      (list 18 5) (list 1 5 4) (list 20 0) (list 70 2 0) (list 3 2 70016 12) (list 1 4 5) (list 19 5) (list 21))
+    ;; 368. an overflow catch record's words (prev link, saved rbp and rsp) load as TC pointers and frame addresses of
+    ;;      unknown offset
+    (xav-amir-neg "air-mir-neg-r48-h5-load-overflow-prev" "xfn_r48_368" 0 t
+      (list 0 "xfn_r48_368")
+      (list 18 5) (list 1 5 4) (list 20 0) (list 70 1 66624) (list 3 1 0 7) (list 1 4 5) (list 19 5) (list 21))
+    ;; 369. ... its saved rbp included
+    (xav-amir-neg "air-mir-neg-r48-h5-load-overflow-rbp" "xfn_r48_369" 0 t
+      (list 0 "xfn_r48_369")
+      (list 18 5) (list 1 5 4) (list 20 0) (list 70 1 66632) (list 3 1 0 7) (list 1 4 5) (list 19 5) (list 21))
+    ;; 370. a gs: load past the TC block may read a stack address
+    (xav-amir-neg "air-mir-neg-r48-h5-load-past-tc" "xfn_r48_370" 0 t
+      (list 0 "xfn_r48_370")
+      (list 18 5) (list 1 5 4) (list 20 0) (list 70 1 140000) (list 3 1 0 7) (list 1 4 5) (list 19 5) (list 21))
+    ;; 371. extra-argc gs:[200] bounds the GC scan of gs:[512..): a count past 1024 would scan the catch records and
+    ;;      beyond
+    (xav-amir-neg "air-mir-neg-r48-h5-gs-argc-too-big" "xfn_r48_371" 0 t
+      (list 0 "xfn_r48_371")
+      (list 18 5) (list 1 5 4) (list 20 0) (list 150 200 1025) (list 9 "rt_b_cons") (list 1 4 5) (list 19 5) (list 21))
+    ;; 372. ... so only an immediate count may set it, never a register
+    (xav-amir-neg "air-mir-neg-r48-h5-gs-argc-register" "xfn_r48_372" 0 t
+      (list 0 "xfn_r48_372")
+      (list 18 5) (list 1 5 4) (list 20 0) (list 4 7 100000) (list 71 200 7) (list 9 "rt_b_cons") (list 1 4 5)
+      (list 19 5) (list 21))
+    ;; 373. ... also through the TC base
+    (xav-amir-neg "air-mir-neg-r48-h5-tcb-argc-register" "xfn_r48_373" 0 t
+      (list 0 "xfn_r48_373")
+      (list 18 5) (list 1 5 4) (list 20 0) (list 70 2 0) (list 4 7 100000) (list 3 2 200 7) (list 9 "rt_b_cons")
+      (list 1 4 5) (list 19 5) (list 21))
+    ;; 374. ... and never a negative one
+    (xav-amir-neg "air-mir-neg-r48-h5-tcb-argc-negative" "xfn_r48_374" 0 t
+      (list 0 "xfn_r48_374")
+      (list 18 5) (list 1 5 4) (list 20 0) (list 70 2 0) (list 142 2 200 -1) (list 1 4 5) (list 19 5) (list 21))))
 
 ;; Two dump forms in one file: the first verifies, the second (never checked before) violates Rule P1.
 (def xav-air-trailing-form-case () -> list
@@ -9999,14 +10443,14 @@
     ;; h.catch.enter shape: rbp and rsp saved into the free catch record at either slot source (negatives 256..259)
     (xav-amir-pos "air-mir-pos-frame-catch-enter" "xfn_frame_catch_enter" 0 t
       (list 0 "xfn_frame_catch_enter")
-      (list 18 5) (list 1 5 4) (list 20 0)
+      (list 18 5) (list 1 5 4) (list 20 3) (list 18 3) (list 18 14) (list 18 15)
       (list 70 1 208) (list 10 1 0) (list 5 "e" 10)
       (list 14 2 1 32) (list 70 0 0) (list 11 0 63392) (list 22 2 0) (list 5 "ae" "rt_err_catch_depth") (list 7 11)
       (list 0 10) (list 70 2 0) (list 11 2 8704)
       (list 0 11) (list 3 2 0 1) (list 3 2 8 5) (list 3 2 16 4) (list 15 0 12) (list 3 2 24 0) (list 71 208 2)
       (list 70 11 208) (list 2 11 11 0) (list 71 208 11) (list 7 13)
       (list 0 12) (list 7 13)
-      (list 0 13) (list 1 4 5) (list 19 5) (list 21))
+      (list 0 13) (list 2 3 5 -16) (list 2 14 5 -24) (list 2 15 5 -32) (list 1 4 5) (list 19 5) (list 21))
     ;; Extra-args shape: TC-base stores and loads of public slots at exact offsets (negatives 294..326 stay rejected)
     (xav-amir-pos "air-mir-pos-tc-extra-args" "xfn_tc_extra_args" 0 t
       (list 0 "xfn_tc_extra_args")
@@ -10016,14 +10460,14 @@
     ;; ... and h.catch.enter with its handler lea-rip scheduled ahead of the record stores (negatives 315..317, 325)
     (xav-amir-pos "air-mir-pos-catch-enter-sched" "xfn_catch_enter_sched" 0 t
       (list 0 "xfn_catch_enter_sched")
-      (list 18 5) (list 1 5 4) (list 20 0)
+      (list 18 5) (list 1 5 4) (list 20 3) (list 18 3) (list 18 14) (list 18 15)
       (list 70 1 208) (list 10 1 0) (list 5 "e" 10)
       (list 14 2 1 32) (list 70 0 0) (list 11 0 63392) (list 22 2 0) (list 5 "ae" "rt_err_catch_depth") (list 7 11)
       (list 0 10) (list 70 2 0) (list 11 2 8704)
       (list 0 11) (list 15 0 12) (list 3 2 0 1) (list 3 2 8 5) (list 3 2 16 4) (list 3 2 24 0) (list 71 208 2)
       (list 70 11 208) (list 2 11 11 0) (list 71 208 11) (list 7 13)
       (list 0 12) (list 7 13)
-      (list 0 13) (list 1 4 5) (list 19 5) (list 21))
+      (list 0 13) (list 2 3 5 -16) (list 2 14 5 -24) (list 2 15 5 -32) (list 1 4 5) (list 19 5) (list 21))
     ;; Multi-value return shape: the caller's post-return rsp published in gs:[224] by a framed callee (negatives 260, 261)
     (xav-amir-pos "air-mir-pos-frame-mv-marker" "xfn_frame_mv_marker" 0 t
       (list 0 "xfn_frame_mv_marker")
@@ -10031,7 +10475,72 @@
       (list 4 11 2) (list 71 216 11) (list 14 11 5 16) (list 71 224 11) (list 1 4 5) (list 19 5) (list 21))
     ;; ... and by an unframed one
     (xav-amir-pos "air-mir-pos-frame-mv-marker-unframed" "xfn_frame_mv_marker_unframed" 0 t
-      (list 0 "xfn_frame_mv_marker_unframed") (list 4 11 2) (list 71 216 11) (list 14 11 4 8) (list 71 224 11) (list 21))))
+      (list 0 "xfn_frame_mv_marker_unframed") (list 4 11 2) (list 71 216 11) (list 14 11 4 8) (list 71 224 11) (list 21))
+    ;; setcc + movzx of the same register is 0 or 1, whatever it held (negatives 327..331)
+    (xav-amir-pos "air-mir-pos-r48-setcc-movzx-tc" "xfn_r48_pos_setcc_movzx_tc" 0 t
+      (list 0 "xfn_r48_pos_setcc_movzx_tc")
+      (list 18 5) (list 1 5 4) (list 20 0) (list 20 7) (list 70 2 0) (list 10 7 0) (list 140 "e" 2) (list 141 2)
+      (list 3 5 -16 2) (list 1 4 5) (list 19 5) (list 21))
+    ;; ... an rbp copy included
+    (xav-amir-pos "air-mir-pos-r48-setcc-movzx-rbp" "xfn_r48_pos_setcc_movzx_rbp" 0 t
+      (list 0 "xfn_r48_pos_setcc_movzx_rbp")
+      (list 18 5) (list 1 5 4) (list 20 0) (list 20 7) (list 1 2 5) (list 10 7 0) (list 140 "e" 2) (list 141 2)
+      (list 3 5 -16 2) (list 1 4 5) (list 19 5) (list 21))
+    ;; l.ctz shape: bsf + cmove of a clean register leaves no trace of the old destination (negatives 332..335)
+    (xav-amir-pos "air-mir-pos-r48-bsf-cmove" "xfn_r48_pos_bsf_cmove" 0 t
+      (list 0 "xfn_r48_pos_bsf_cmove")
+      (list 18 5) (list 1 5 4) (list 20 0) (list 20 7) (list 70 2 0) (list 163 1 1) (list 4 11 64) (list 78 2 1)
+      (list 76 "e" 2 11) (list 3 5 -16 2) (list 1 4 5) (list 19 5) (list 21))
+    ;; sandbox fuel tick: gs:[328] is writable (the other private TC words stay rejected, negatives 356..367)
+    (xav-amir-pos "air-mir-pos-r48-sandbox-fuel" "xfn_r48_pos_sandbox_fuel" 0 t
+      (list 0 "xfn_r48_pos_sandbox_fuel")
+      (list 18 5) (list 1 5 4) (list 20 0) (list 70 11 328) (list 12 11 1) (list 71 328 11) (list 1 4 5) (list 19 5)
+      (list 21))
+    ;; call.ext shape: r12 / r13 stored into gs:[70016] / gs:[70024]
+    (xav-amir-pos "air-mir-pos-r48-ffi-hp-hl" "xfn_r48_pos_ffi_hp_hl" 0 t
+      (list 0 "xfn_r48_pos_ffi_hp_hl")
+      (list 18 5) (list 1 5 4) (list 20 0) (list 71 70016 12) (list 71 70024 13) (list 1 4 5) (list 19 5) (list 21))
+    ;; TC-base stores into extra-args, extra-argc and mv-roots
+    (xav-amir-pos "air-mir-pos-r48-tcb-public-slots" "xfn_r48_pos_tcb_public_slots" 0 t
+      (list 0 "xfn_r48_pos_tcb_public_slots")
+      (list 18 5) (list 1 5 4) (list 20 0) (list 70 2 0) (list 98 2 520 0) (list 3 2 8696 7) (list 142 2 200 3)
+      (list 3 2 232 7) (list 1 4 5) (list 19 5) (list 21))
+    ;; call shape: immediate extra-argc counts 0..1024, directly and through the TC base (negatives 371..374)
+    (xav-amir-pos "air-mir-pos-r48-extra-argc-counts" "xfn_r48_pos_extra_argc_counts" 0 t
+      (list 0 "xfn_r48_pos_extra_argc_counts")
+      (list 18 5) (list 1 5 4) (list 20 0) (list 150 200 1024) (list 70 2 0) (list 142 2 200 5) (list 150 200 0)
+      (list 1 4 5) (list 19 5) (list 21))
+    ;; h.catch.enter in a frame saving rbx/r14/r15: the handler reloads them (negatives 348..351)
+    (xav-amir-pos "air-mir-pos-r48-handler-reload" "xfn_r48_pos_handler_reload" 3 t
+      (list 0 "xfn_r48_pos_handler_reload")
+      (list 18 5) (list 1 5 4) (list 20 3) (list 18 3) (list 18 14) (list 18 15) (list 70 1 208) (list 10 1 0)
+      (list 5 "e" 9) (list 2 3 5 -16) (list 2 14 5 -24) (list 2 15 5 -32) (list 1 4 5) (list 19 5) (list 21)
+      (list 0 9) (list 70 2 0) (list 11 2 8704) (list 3 2 0 1) (list 3 2 8 5) (list 3 2 16 4) (list 15 0 12)
+      (list 3 2 24 0) (list 71 208 2) (list 9 "rt_b_cons") (list 2 3 5 -16) (list 2 14 5 -24) (list 2 15 5 -32)
+      (list 1 4 5) (list 19 5) (list 21) (list 0 12) (list 2 3 5 -16) (list 2 14 5 -24) (list 2 15 5 -32) (list 1 4 5)
+      (list 19 5) (list 21))
+    ;; ... and rsp may move between the handler lea-rip and its store as long as the saved rsp is the lea-rip's
+    (xav-amir-pos "air-mir-pos-r48-handler-rsp-scheduled" "xfn_r48_pos_handler_rsp_scheduled" 3 t
+      (list 0 "xfn_r48_pos_handler_rsp_scheduled")
+      (list 18 5) (list 1 5 4) (list 20 3) (list 18 3) (list 18 14) (list 18 15) (list 70 1 208) (list 10 1 0)
+      (list 5 "e" 9) (list 2 3 5 -16) (list 2 14 5 -24) (list 2 15 5 -32) (list 1 4 5) (list 19 5) (list 21)
+      (list 0 9) (list 70 2 0) (list 11 2 8704) (list 3 2 0 1) (list 3 2 8 5) (list 3 2 16 4) (list 15 0 12)
+      (list 12 4 16) (list 3 2 24 0) (list 11 4 16) (list 71 208 2) (list 9 "rt_b_cons") (list 2 3 5 -16)
+      (list 2 14 5 -24) (list 2 15 5 -32) (list 1 4 5) (list 19 5) (list 21) (list 0 12) (list 2 3 5 -16)
+      (list 2 14 5 -24) (list 2 15 5 -32) (list 1 4 5) (list 19 5) (list 21))
+    ;; Builtins added after the closure mirror was written (shm-ring IPC, every ffi-* accessor) are valid 0-capture
+    ;; h.clo.new targets, as first-class uses compile them (tests/regress/shm_ring_r15_firstclass.aln).
+    (cons "air-pos-r48-builtin-clo-shm-ffi"
+      '(air-module m
+         (func f () -> (val)
+           (block entry ()
+             (= (a val) (h.clo.new (sym shm-ring-attach)))
+             (= (b val) (h.clo.new (sym shm-ring-call)))
+             (= (c val) (h.clo.new (sym shm-ring-close)))
+             (= (d val) (h.clo.new (sym ffi-read-i64)))
+             (= (e val) (h.clo.new (sym ffi-write-bytes)))
+             (= (g val) (h.clo.new (sym ffi-ptr-null?)))
+             (ret a)))))))
 
 ;; Verify every positive MIR fixture, failing on the first false rejection.
 (def xav-run-air-pos-rt-loop ((tests xai-neg-case-list) (rt-tbls list) verbose (logs-rev xai-str-list))
@@ -10200,9 +10709,9 @@
     (cons "air-mir-neg-fx-guard-alloc-copy" "xfn_aneg145@11: R1 violation: raw/uninit value live in GC-root slot")
     (cons "air-mir-neg-fx-slot-rbp-copy" "xfn_aneg146@10: frame-derived address escapes through a memory store")
     (cons "air-mir-neg-fx-guard-slot-raw-slot" "xfn_aneg147@16: R1 violation: raw/uninit value live in GC-root slot")
-    (cons "air-mir-neg-copy-eq-handler-path" "xfn_aneg148@21: R1 violation: raw/uninit value live in GC-root slot")
-    (cons "air-mir-neg-fx-flag-handler-path" "xfn_aneg149@24: R1 violation: raw/uninit value live in GC-root slot")
-    (cons "air-mir-neg-fx-slot-stale-at-handler" "xfn_aneg150@22: R1 violation: raw/uninit value live in GC-root slot")
+    (cons "air-mir-neg-copy-eq-handler-path" "xfn_aneg148@23: R1 violation: raw/uninit value live in GC-root slot")
+    (cons "air-mir-neg-fx-flag-handler-path" "xfn_aneg149@26: R1 violation: raw/uninit value live in GC-root slot")
+    (cons "air-mir-neg-fx-slot-stale-at-handler" "xfn_aneg150@24: R1 violation: raw/uninit value live in GC-root slot")
     (cons "air-mir-neg-fx-guard-rbp-imul-launder" "xfn_aneg151@12: frame-derived address escapes through a memory store")
     (cons "air-mir-neg-fx-guard-alloc-imul-launder" "xfn_aneg152@13: R1 violation: raw/uninit value live in GC-root slot")
     (cons "air-mir-neg-fx-slot-rbp-imul-launder" "xfn_aneg153@12: frame-derived address escapes through a memory store")
@@ -10380,10 +10889,58 @@
     (cons "air-mir-neg-r33-tcb-catch-stack-write" "xfn_r33_320@5: forbidden write into the catch-record stack through gs:[0]")
     (cons "air-mir-neg-r33-unproven-slot-install" "xfn_r33_321@6: catch chain gs:[208] set to a value that is not a catch record")
     (cons "air-mir-neg-r33-ctop-saved-rbp-reload" "xfn_r33_322@6: store through frame-derived address of unknown offset")
-    (cons "air-mir-neg-r33-stale-ctop-slot" "xfn_r33_323@18: catch chain gs:[208] set to a value that is not a catch record")
-    (cons "air-mir-neg-r33-stale-cempty-proof" "xfn_r33_324@25: catch chain gs:[208] set to a value that is not a catch record")
+    (cons "air-mir-neg-r33-stale-ctop-slot" "xfn_r33_323@20: catch chain gs:[208] set to a value that is not a catch record")
+    (cons "air-mir-neg-r33-stale-cempty-proof" "xfn_r33_324@27: catch chain gs:[208] set to a value that is not a catch record")
     (cons "air-mir-neg-r33-cslot-forged-handler" "xfn_r33_325@13: catch record handler is not a local code label")
-    (cons "air-mir-neg-r33-cslot-handler-not-local" "xfn_r33_326@14: catch record handler is not a local code label")))
+    (cons "air-mir-neg-r33-cslot-handler-not-local" "xfn_r33_326@14: catch record handler is not a local code label")
+    (cons "air-mir-neg-r48-h1-setcc-tc-retaddr" "xfn_r48_327@7: store through thread-context address of unknown offset")
+    (cons "air-mir-neg-r48-h1-setcc-frame-bits" "xfn_r48_328@23: store through frame-derived address of unknown offset")
+    (cons "air-mir-neg-r48-h1-setcc-cslot-reload" "xfn_r48_329@17: store through frame-derived address of unknown offset")
+    (cons "air-mir-neg-r48-h1-setcc-tc-spill" "xfn_r48_330@8: thread-context address escapes through a memory store")
+    (cons "air-mir-neg-r48-h1-setcc-movzx-split" "xfn_r48_331@10: thread-context address escapes through a memory store")
+    (cons "air-mir-neg-r48-h1-bsf-zero-keeps-tc" "xfn_r48_332@7: store through thread-context address of unknown offset")
+    (cons "air-mir-neg-r48-h1-bsr-zero-keeps-rbp" "xfn_r48_333@7: store through frame-derived address of unknown offset")
+    (cons "air-mir-neg-r48-h1-bsr-cmove-self" "xfn_r48_334@8: store through thread-context address of unknown offset")
+    (cons "air-mir-neg-r48-h1-bsr-cmovne" "xfn_r48_335@9: store through thread-context address of unknown offset")
+    (cons "air-mir-neg-r48-h2-gs-catch-stack-chain" "xfn_r48_336@13: forbidden direct gs: write into the catch-record stack")
+    (cons "air-mir-neg-r48-h2-gs-catch-frame-hijack" "xfn_r48_337@4: forbidden direct gs: write into the catch-record stack")
+    (cons "air-mir-neg-r48-h2-gs-below-tc" "xfn_r48_338@4: direct gs: write outside the 128 KiB thread-context block")
+    (cons "air-mir-neg-r48-h2-gsi-above-tc" "xfn_r48_339@4: direct gs: write outside the 128 KiB thread-context block")
+    (cons "air-mir-neg-r48-h2-gs-overflow-records" "xfn_r48_340@4: forbidden direct gs: write into the catch-record stack")
+    (cons "air-mir-neg-r48-h3-catch-rsp-desync" "xfn_r48_341@20: catch record saved rsp differs from the rsp of its handler's catch edge")
+    (cons "air-mir-neg-r48-h3-catch-rsp-desync-adj" "xfn_r48_342@19: catch record saved rsp differs from the rsp of its handler's catch edge")
+    (cons "air-mir-neg-r48-h3-uninit-record-install" "xfn_r48_343@13: catch record installed before its four h.catch.enter fields were written")
+    (cons "air-mir-neg-r48-h3-record-no-handler" "xfn_r48_344@16: catch record installed before its four h.catch.enter fields were written")
+    (cons "air-mir-neg-r48-h3-catch-depth-loop" "xfn_r48_345@14: catch record slot not proven inside the catch-record stack (missing catch depth check)")
+    (cons "air-mir-neg-r48-h3-catch-depth-single" "xfn_r48_346@6: catch record slot not proven inside the catch-record stack (missing catch depth check)")
+    (cons "air-mir-neg-r48-h3-ctop32-empty-chain" "xfn_r48_347@8: thread-context address escapes through a memory store")
+    (cons "air-mir-neg-r48-h3-handler-rbx-tc" "xfn_r48_348@24: store through frame-derived address of unknown offset")
+    (cons "air-mir-neg-r48-h3-handler-rbx-rbp" "xfn_r48_349@24: store through frame-derived address of unknown offset")
+    (cons "air-mir-neg-r48-h3-handler-rbx-root" "xfn_r48_350@33: R1 violation: raw unboxed value in callee-saved GC root reg at call rt_b_cons")
+    (cons "air-mir-neg-r48-h3-handler-ret-dirty" "xfn_r48_351@35: R3 violation: ret with unrestored callee-saved reg")
+    (cons "air-mir-neg-r48-h4-tcb-mv-count" "xfn_r48_352@18: R1 violation: raw unboxed value in callee-saved GC root reg at call rt_b_cons")
+    (cons "air-mir-neg-r48-h4-tcb-mv-xchg" "xfn_r48_353@19: R1 violation: raw unboxed value in callee-saved GC root reg at call rt_b_cons")
+    (cons "air-mir-neg-r48-h5-load-sb-rbp" "xfn_r48_354@5: store through frame-derived address of unknown offset")
+    (cons "air-mir-neg-r48-h5-load-sb-rsp-tcb" "xfn_r48_355@6: store through frame-derived address of unknown offset")
+    (cons "air-mir-neg-r48-h5-tcb-sb-record" "xfn_r48_356@5: forbidden write to private thread-context slot gs:[344] through gs:[0]")
+    (cons "air-mir-neg-r48-h5-gs-sb-handler" "xfn_r48_357@4: forbidden direct gs: write to private thread-context slot gs:[360]")
+    (cons "air-mir-neg-r48-h5-load-sb-rbx" "xfn_r48_358@5: store through frame-derived address of unknown offset")
+    (cons "air-mir-neg-r48-h5-tcb-xmm-sb" "xfn_r48_359@5: forbidden write to private thread-context slot gs:[344] through gs:[0]")
+    (cons "air-mir-neg-r48-h5-gs-caps-mask" "xfn_r48_360@4: forbidden direct gs: write to private thread-context slot gs:[496]")
+    (cons "air-mir-neg-r48-h5-gs-stack-limit" "xfn_r48_361@4: forbidden direct gs: write to private thread-context slot gs:[504]")
+    (cons "air-mir-neg-r48-h5-tcb-sandbox-mode" "xfn_r48_362@5: forbidden write to private thread-context slot gs:[320] through gs:[0]")
+    (cons "air-mir-neg-r48-h5-tcb-nursery-start" "xfn_r48_363@5: forbidden write to private thread-context slot gs:[16] through gs:[0]")
+    (cons "air-mir-neg-r48-h5-gs-actor-hook" "xfn_r48_364@4: forbidden direct gs: write to private thread-context slot gs:[63392]")
+    (cons "air-mir-neg-r48-h5-gs-past-mv-roots" "xfn_r48_365@4: forbidden direct gs: write to private thread-context slot gs:[264]")
+    (cons "air-mir-neg-r48-h5-gs-ffi-hp" "xfn_r48_366@4: forbidden direct gs: write to private thread-context slot gs:[70016]")
+    (cons "air-mir-neg-r48-h5-tcb-ffi-hp" "xfn_r48_367@5: forbidden write to private thread-context slot gs:[70016] through gs:[0]")
+    (cons "air-mir-neg-r48-h5-load-overflow-prev" "xfn_r48_368@5: store through frame-derived address of unknown offset")
+    (cons "air-mir-neg-r48-h5-load-overflow-rbp" "xfn_r48_369@5: store through frame-derived address of unknown offset")
+    (cons "air-mir-neg-r48-h5-load-past-tc" "xfn_r48_370@5: store through frame-derived address of unknown offset")
+    (cons "air-mir-neg-r48-h5-gs-argc-too-big" "xfn_r48_371@4: extra-argc gs:[200] set to anything but an immediate count in 0..1024")
+    (cons "air-mir-neg-r48-h5-gs-argc-register" "xfn_r48_372@5: extra-argc gs:[200] set to anything but an immediate count in 0..1024")
+    (cons "air-mir-neg-r48-h5-tcb-argc-register" "xfn_r48_373@6: extra-argc gs:[200] set to anything but an immediate count in 0..1024")
+    (cons "air-mir-neg-r48-h5-tcb-argc-negative" "xfn_r48_374@5: extra-argc gs:[200] set to anything but an immediate count in 0..1024")))
 
 ;; Look up the value paired with string key K in a (str . str) alist, or nil.
 (def xav-alist-str-get ((xs xai-str-pair-list) (k str))
