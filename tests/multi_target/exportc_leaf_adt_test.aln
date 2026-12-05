@@ -3,8 +3,8 @@
 ;;; return-guard elision + tailcall-devirt + multi-ret inliner fixes, a pure fixnum decision
 ;;; tree that goes through nullary ADT variant constructors (`(Public)` / `(Private)` / `(Unknown)`)
 ;;; inlines all the way into its caller. The caller itself still falls back to the general
-;;; trampoline on x86-64 --lib exports (its result passes through `verdict-p`, whose body uses
-;;; `call.rt (sym rt_b_numberp)` and therefore stays non-leaf), but the AIR-L shows:
+;;; trampoline on x86-64 --lib exports: it calls `verdict-p`, which still has cold generic
+;;; numeric comparisons for a dynamically loaded tag. The AIR-L shows:
 ;;;   D1 no `call (sym eval-policy)`, `call (sym public)`, `call (sym private)` or
 ;;;      `call (sym unknown)` left anywhere in `direct` / `which_direct` (eval-policy and its
 ;;;      3 variant-returning tailcall targets fully inlined + constant-folded), and
@@ -137,7 +137,7 @@
             (adt-leaf-prefix-ok-p rows "ctrl_add1" 100000 nil))
           (adt-check "which_direct (pure-fixnum control) hits #267 leaf fast path"
             (adt-leaf-prefix-ok-p rows "which_direct" 100000 nil))
-          (adt-check "test_direct (ADT path) currently uses the general trampoline (verdict-p calls rt_b_numberp)"
+          (adt-check "test_direct (ADT path) currently uses the general trampoline"
             (adt-uses-general-p rows "test_direct" 100000 nil))
           (adt-check "test_direct body contains no `call <eval-policy>`"
             (adt-no-call-needle-p rows "test_direct" "<eval-policy>" nil))
@@ -152,6 +152,8 @@
         "(def xa-cli-main () -> i64 !io (print (direct 11)) 0)\n"))
     (adt-run (list alien "-O2" "--emit-air-l" "--out" airl "--file" airl-src))
     (let ((text (read-file airl)))
+      (adt-check "AIR-L numberp uses tag checks without `call.rt`"
+        (not (s/contains text "(call.rt (sym rt_b_numberp)")))
       (adt-check "AIR-L direct has no `call (sym eval-policy)`"
         (not (adt-airl-has-call-p text "eval-policy")))
       (adt-check "AIR-L direct has no `call (sym public)` / <private> / <unknown>"
