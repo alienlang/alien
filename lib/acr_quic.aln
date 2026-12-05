@@ -37,7 +37,7 @@
     quic-parse-header quic-unprotect
     quic-new-identity quic-server-config quic-client-config quic-config-with-drop quic-config-with-windows
     quic-listen quic-listener-port quic-listener-conns quic-accept quic-accept-async quic-listener-close
-    quic-pn-window-add quic-pn-window-dup quic-debug-frames quic-debug-dgrams
+    quic-pn-window-add quic-pn-window-dup quic-debug-frames quic-debug-dgrams quic-debug-acks
     quic-connect quic-open-stream quic-stream-send quic-stream-recv quic-stream-reset
     quic-accept-stream quic-accept-stream-async quic-close quic-stats)
   (import acr_net)
@@ -646,11 +646,17 @@
     (CkTip)
     (CkNode (l ChunkTree) (k i64) (v str) (r ChunkTree) (h i64) (n i64)))
 
+  ;; In-flight packets of one packet number space, ordered by packet number: an AVL tree whose nodes cache
+  ;; their height, packet count and latest send time (SnTip is the empty tree).
+  (data SentTree
+    (SnTip)
+    (SnNode (l SentTree) (p QSent) (r SentTree) (h i64) (n i64) (tmax i64)))
+
   ;; One packet number space: numbering, received ranges and replay floor, sent packets, queued frames, CRYPTO
   ;; stream state (reassembly chunks, contiguous offset, unparsed handshake bytes) and keys.
   (struct QSpace
     (next-pn i64) (largest-rx i64) (rx-ranges (list (pair i64 i64))) (rx-floor i64) (ack-pending bool)
-    (largest-acked i64) (sent (map i64 QSent)) (pending (list QFrame))
+    (largest-acked i64) (sent SentTree) (pending (list QFrame))
     (crypto-tx i64) (crypto-rx ChunkTree) (crypto-rx-off i64) (crypto-buf str)
     (tx QKeys) (rx QKeys))
 
@@ -701,7 +707,7 @@
 
   ;; Fresh packet number space with the given keys.
   (def- new-space ((tx QKeys) (rx QKeys)) -> QSpace
-    (make-qspace 0 -1 nil 0 nil -1 (map) nil 0 (CkTip) 0 "" tx rx))
+    (make-qspace 0 -1 nil 0 nil -1 (SnTip) nil 0 (CkTip) 0 "" tx rx))
 
   ;; Fresh stream with the given send and receive limits.
   (def- new-stream ((sid i64) (tx-max i64) (rx-max i64)) -> QStream
@@ -783,18 +789,18 @@
     (cset c i (qspace-with-rx (qspace-with-tx (cspace c i) tx) rx)))
 
   ;; Sum the in-flight bytes of sent packets.
-  (def- sent-bytes ((ks (list i64)) (sent (map i64 QSent)) (acc i64)) -> i64
-    (if (null ks) acc (sent-bytes (cdr ks) sent (fx+ acc (qsent-size (get sent (car ks)))))))
+  (def- sent-bytes ((ps (list QSent)) (acc i64)) -> i64
+    (if (null ps) acc (sent-bytes (cdr ps) (fx+ acc (qsent-size (car ps))))))
 
   ;; Discard space i (RFC 9001 Section 4.9): drop keys, queued frames and in-flight accounting.
   (def- discard-space ((c QConn) (i i64)) -> QConn
     (let* ((sp (cspace c i))
            (sent (qspace-sent sp))
            (cc (qconn-cc c))
-           (freed (sent-bytes (map-keys sent) sent 0)))
+           (freed (sent-bytes (sn-all sent nil) 0)))
       (qconn-with-cc
         (cset c i (qspace-with-ack-pending (qspace-with-pending (qspace-with-sent
-                    (qspace-with-rx (qspace-with-tx sp (no-keys)) (no-keys)) (map)) nil) nil))
+                    (qspace-with-rx (qspace-with-tx sp (no-keys)) (no-keys)) (SnTip)) nil) nil))
         (qcong-with-bif cc (imax 0 (fx- (qcong-bif cc) freed))))))
 
   ;; ==========================================================================
@@ -1266,6 +1272,108 @@
   ;; 10. Loss detection and congestion control (RFC 9002)
   ;; ==========================================================================
 
+  ;; Height of a sent-packet tree (0 when empty).
+  (def- sn-height ((st SentTree)) -> i64
+    (match st ((SnNode _ _ _ h _ _) h) (_ 0)))
+
+  ;; Number of in-flight packets in a sent-packet tree, cached in every node.
+  (def- sn-count ((st SentTree)) -> i64
+    (match st ((SnNode _ _ _ _ n _) n) (_ 0)))
+
+  ;; Latest send time in a sent-packet tree, cached in every node; never below -1, the empty tree's value.
+  (def- sn-tmax ((st SentTree)) -> i64
+    (match st ((SnNode _ _ _ _ _ tm) tm) (_ -1)))
+
+  ;; Node over two subtrees with its cached height, packet count and latest send time.
+  (def- sn-node ((l SentTree) (p QSent) (r SentTree)) -> SentTree
+    (SnNode l p r (fx+ 1 (imax (sn-height l) (sn-height r))) (fx+ 1 (fx+ (sn-count l) (sn-count r)))
+            (imax (qsent-time p) (imax (sn-tmax l) (sn-tmax r)))))
+
+  ;; Node over subtrees whose heights differ by at most 2, rotated back into AVL balance.
+  (def- sn-balance ((l SentTree) (p QSent) (r SentTree)) -> SentTree
+    (let ((hl (sn-height l))
+          (hr (sn-height r)))
+      (cond
+        ((fx> hl (fx+ hr 1))
+         (match l
+           ((SnNode ll lp lr _ _ _)
+            (if (fx>= (sn-height ll) (sn-height lr))
+              (sn-node ll lp (sn-node lr p r))
+              (match lr
+                ((SnNode ml mp mr _ _ _) (sn-node (sn-node ll lp ml) mp (sn-node mr p r)))
+                (_ (sn-node l p r)))))
+           (_ (sn-node l p r))))
+        ((fx> hr (fx+ hl 1))
+         (match r
+           ((SnNode rl rp rr _ _ _)
+            (if (fx>= (sn-height rr) (sn-height rl))
+              (sn-node (sn-node l p rl) rp rr)
+              (match rl
+                ((SnNode ml mp mr _ _ _) (sn-node (sn-node l p ml) mp (sn-node mr rp rr)))
+                (_ (sn-node l p r)))))
+           (_ (sn-node l p r))))
+        (t (sn-node l p r)))))
+
+  ;; Insert packet p (replacing an entry with the same packet number).
+  (def- sn-put ((st SentTree) (p QSent)) -> SentTree
+    (match st
+      ((SnNode l q r _ _ _)
+       (cond
+         ((fx< (qsent-pn p) (qsent-pn q)) (sn-balance (sn-put l p) q r))
+         ((fx> (qsent-pn p) (qsent-pn q)) (sn-balance l q (sn-put r p)))
+         (t (sn-node l p r))))
+      (_ (sn-node (SnTip) p (SnTip)))))
+
+  ;; In-flight packet pn, or nil.
+  (def- sn-get ((st SentTree) (pn i64)) -> (? QSent)
+    (match st
+      ((SnNode l q r _ _ _)
+       (cond
+         ((fx< pn (qsent-pn q)) (sn-get l pn))
+         ((fx> pn (qsent-pn q)) (sn-get r pn))
+         (t q)))
+      (_ nil)))
+
+  ;; Oldest (lowest numbered) in-flight packet, or nil when the tree is empty.
+  (def- sn-min ((st SentTree)) -> (? QSent)
+    (match st
+      ((SnNode l q _ _ _ _) (if (fx= (sn-count l) 0) q (sn-min l)))
+      (_ nil)))
+
+  ;; Tree without its lowest numbered packet.
+  (def- sn-drop-min ((st SentTree)) -> SentTree
+    (match st
+      ((SnNode l q r _ _ _) (if (fx= (sn-count l) 0) r (sn-balance (sn-drop-min l) q r)))
+      (_ st)))
+
+  ;; Tree without packet pn (unchanged when pn is not in flight).
+  (def- sn-del ((st SentTree) (pn i64)) -> SentTree
+    (match st
+      ((SnNode l q r _ _ _)
+       (cond
+         ((fx< pn (qsent-pn q)) (sn-balance (sn-del l pn) q r))
+         ((fx> pn (qsent-pn q)) (sn-balance l q (sn-del r pn)))
+         (t (let ((m (sn-min r)))
+              (if (null m) l (sn-balance l m (sn-drop-min r)))))))
+      (_ st)))
+
+  ;; Packets numbered in [lo, hi] in descending packet number order, prepended to acc: O(log n) plus the
+  ;; packets returned.
+  (def- sn-range-desc ((st SentTree) (lo i64) (hi i64) (acc (list QSent))) -> (list QSent)
+    (match st
+      ((SnNode l q r _ _ _)
+       (let* ((k (qsent-pn q))
+              (acc1 (if (fx> k lo) (sn-range-desc l lo hi acc) acc))
+              (acc2 (if (and (fx>= k lo) (fx<= k hi)) (cons q acc1) acc1)))
+         (if (fx< k hi) (sn-range-desc r lo hi acc2) acc2)))
+      (_ acc)))
+
+  ;; Every in-flight packet in descending packet number order, prepended to acc.
+  (def- sn-all ((st SentTree) (acc (list QSent))) -> (list QSent)
+    (match st
+      ((SnNode l q r _ _ _) (sn-all r (cons q (sn-all l acc))))
+      (_ acc)))
+
   ;; Time-threshold loss delay: 9/8 of the larger RTT estimate, at least 1 ms.
   (def- loss-delay ((c QConn)) -> i64
     (let ((cc (qconn-cc c)))
@@ -1330,43 +1438,76 @@
       (qconn-with-cnt (cset c i (qspace-with-pending sp (append fs (qspace-pending sp))))
         (qcnt-with-retx cnt (fx+ (qcnt-retx cnt) (len fs))))))
 
-  ;; Process each newly acknowledged packet number of space i.
-  (def- ack-each ((c QConn) (i i64) (pns (list i64))) -> QConn
-    (if (null pns) c
+  ;; Process each newly acknowledged packet of space i, in descending packet number order.
+  (def- ack-each ((c QConn) (i i64) (ps (list QSent))) -> QConn
+    (if (null ps) c
       (let* ((sp (cspace c i))
-             (p (get (qspace-sent sp) (car pns)))
-             (c1 (cset c i (qspace-with-sent sp (del (qspace-sent sp) (car pns))))))
-        (ack-each (qconn-with-cc c1 (cc-on-ack (qconn-cc c1) p)) i (cdr pns)))))
+             (p (car ps))
+             (c1 (cset c i (qspace-with-sent sp (sn-del (qspace-sent sp) (qsent-pn p))))))
+        (ack-each (qconn-with-cc c1 (cc-on-ack (qconn-cc c1) p)) i (cdr ps)))))
 
-  ;; Sent packet numbers covered by the ACK ranges.
-  (def- acked-pns ((ks (list i64)) (rs (list (pair i64 i64))) (acc (list i64))) -> (list i64)
-    (if (null ks) acc (acked-pns (cdr ks) rs (if (in-ranges rs (car ks)) (cons (car ks) acc) acc))))
+  ;; True when every range of rs is non-empty and lies strictly below the range before it, as in every
+  ;; decoded ACK frame, so no packet number falls in two ranges.
+  (def- ranges-descending ((rs (list (pair i64 i64)))) -> bool
+    (if (null rs) t (ranges-desc-loop (cdr rs) (car rs))))
 
-  ;; Packets older than the largest acknowledged that cross the packet or time threshold.
-  (def- lost-pns ((ks (list i64)) (sent (map i64 QSent)) (la i64) (cutoff i64) (acc (list i64))) -> (list i64)
-    (if (null ks) acc
-      (let* ((pn (car ks))
-             (lost (and (fx< pn la) (or (fx>= (fx- la pn) 3) (fx<= (qsent-time (get sent pn)) cutoff)))))
-        (lost-pns (cdr ks) sent la cutoff (if lost (cons pn acc) acc)))))
+  ;; ranges-descending step: prev is the range before rs.
+  (def- ranges-desc-loop ((rs (list (pair i64 i64))) (prev (pair i64 i64))) -> bool
+    (cond
+      ((fx> (cdr prev) (car prev)) nil)
+      ((null rs) t)
+      ((fx>= (car (car rs)) (cdr prev)) nil)
+      (t (ranges-desc-loop (cdr rs) (car rs)))))
+
+  ;; In-flight packets of ps (ascending) inside any range of rs, prepended to acc (so in descending order).
+  (def- acked-scan ((ps (list QSent)) (rs (list (pair i64 i64))) (acc (list QSent))) -> (list QSent)
+    (if (null ps) acc
+      (acked-scan (cdr ps) rs (if (in-ranges rs (qsent-pn (car ps))) (cons (car ps) acc) acc))))
+
+  ;; In-flight packets of the ascending disjoint ranges rs, each range prepended to acc in descending order.
+  (def- acked-ranges-loop ((sent SentTree) (rs (list (pair i64 i64))) (acc (list QSent))) -> (list QSent)
+    (if (null rs) acc
+      (acked-ranges-loop sent (cdr rs) (sn-range-desc sent (cdr (car rs)) (car (car rs)) acc))))
+
+  ;; In-flight packets the ACK ranges cover, in descending packet number order. Decoded ranges are disjoint
+  ;; and descending, so each costs one O(log n) range query plus the packets it acknowledges, never a pass
+  ;; over every packet in flight; any other range list (built only by local callers) is scanned in full.
+  (def- acked-packets ((sent SentTree) (rs (list (pair i64 i64)))) -> (list QSent)
+    (if (ranges-descending rs)
+      (acked-ranges-loop sent (reverse rs) nil)
+      (acked-scan (reverse (sn-all sent nil)) rs nil)))
+
+  ;; Packets of ps (in flight, numbered below la, descending) that cross the packet or time threshold, in
+  ;; the same order.
+  (def- lost-packets ((ps (list QSent)) (la i64) (cutoff i64) (acc (list QSent))) -> (list QSent)
+    (if (null ps) (reverse acc)
+      (let ((p (car ps)))
+        (lost-packets (cdr ps) la cutoff
+          (if (or (fx>= (fx- la (qsent-pn p)) 3) (fx<= (qsent-time p) cutoff)) (cons p acc) acc)))))
 
   ;; Declare packets lost: release in-flight bytes, requeue their frames and react once to congestion.
-  (def- declare-lost ((c QConn) (i i64) (pns (list i64)) (latest i64) (now i64)) -> QConn
-    (if (null pns) (qconn-with-cc c (cc-on-loss (qconn-cc c) latest now))
+  (def- declare-lost ((c QConn) (i i64) (ps (list QSent)) (latest i64) (now i64)) -> QConn
+    (if (null ps) (qconn-with-cc c (cc-on-loss (qconn-cc c) latest now))
       (let* ((sp (cspace c i))
-             (p (get (qspace-sent sp) (car pns)))
-             (c1 (cset c i (qspace-with-sent sp (del (qspace-sent sp) (car pns)))))
+             (p (car ps))
+             (c1 (cset c i (qspace-with-sent sp (sn-del (qspace-sent sp) (qsent-pn p)))))
              (cc (qconn-cc c1))
              (cnt (qconn-cnt c1))
              (c2 (qconn-with-cnt (qconn-with-cc c1 (qcong-with-bif cc (imax 0 (fx- (qcong-bif cc) (qsent-size p)))))
                    (qcnt-with-lost cnt (fx+ (qcnt-lost cnt) 1)))))
-        (declare-lost (requeue c2 i p) i (cdr pns) (imax latest (qsent-time p)) now))))
+        (declare-lost (requeue c2 i p) i (cdr ps) (imax latest (qsent-time p)) now))))
+
+  ;; In-flight packets of space i numbered below its largest acknowledged packet, descending: the only
+  ;; candidates for loss and time-threshold deadlines.
+  (def- below-largest-acked ((sp QSpace)) -> (list QSent)
+    (sn-range-desc (qspace-sent sp) -1 (fx- (qspace-largest-acked sp) 1) nil))
 
   ;; Run packet- and time-threshold loss detection on space i.
   (def- detect-loss ((c QConn) (i i64) (now i64)) -> QConn
     (let* ((sp (cspace c i))
            (la (qspace-largest-acked sp)))
       (if (fx< la 0) c
-        (let ((lost (lost-pns (map-keys (qspace-sent sp)) (qspace-sent sp) la (fx- now (loss-delay c)) nil)))
+        (let ((lost (lost-packets (below-largest-acked sp) la (fx- now (loss-delay c)) nil)))
           (if (null lost) c (declare-lost c i lost 0 now))))))
 
   ;; Handle an ACK frame for space i: release acked packets, sample RTT, then detect losses.
@@ -1379,32 +1520,30 @@
            (largest (car (car rs))))
       (if (fx>= largest (qspace-next-pn sp)) (fail c 10 "ACK of unsent packet")
         (let* ((sent (qspace-sent sp))
-               (acked (acked-pns (map-keys sent) rs nil)))
+               (acked (acked-packets sent rs)))
           (if (null acked) c
             (let* ((c1 (ack-each c i acked))
-                   (c2 (if (has sent largest) (rtt-update c1 (fx- now (qsent-time (get sent largest)))) c1))
+                   (lp (sn-get sent largest))
+                   (c2 (if (null lp) c1 (rtt-update c1 (fx- now (qsent-time lp)))))
                    (sp2 (cspace c2 i))
                    (c3 (cset c2 i (qspace-with-largest-acked sp2 (imax largest (qspace-largest-acked sp2)))))
                    (c4 (qconn-with-cc c3 (qcong-with-pto-count (qconn-cc c3) 0))))
               (detect-loss c4 i now)))))))
 
-  ;; Earliest time-threshold loss deadline for space i, or -1.
-  (def- loss-deadline ((c QConn) (i i64) (ks (list i64)) (best i64)) -> i64
-    (if (null ks) best
-      (let* ((sp (cspace c i))
-             (p (get (qspace-sent sp) (car ks)))
-             (dl (fx+ (qsent-time p) (loss-delay c)))
-             (cand (if (fx< (car ks) (qspace-largest-acked sp)) dl -1)))
-        (loss-deadline c i (cdr ks) (if (and (fx>= cand 0) (or (fx< best 0) (fx< cand best))) cand best)))))
+  ;; Earliest non-negative deadline of ps (send time plus delay), else best.
+  (def- loss-deadline-loop ((ps (list QSent)) (delay i64) (best i64)) -> i64
+    (if (null ps) best
+      (let ((dl (fx+ (qsent-time (car ps)) delay)))
+        (loss-deadline-loop (cdr ps) delay (if (and (fx>= dl 0) (or (fx< best 0) (fx< dl best))) dl best)))))
 
-  ;; Latest send time among in-flight packets of a space, or -1.
-  (def- last-sent-time ((ks (list i64)) (sent (map i64 QSent)) (best i64)) -> i64
-    (if (null ks) best (last-sent-time (cdr ks) sent (imax best (qsent-time (get sent (car ks)))))))
+  ;; Earliest time-threshold loss deadline for space i, or -1.
+  (def- loss-deadline ((c QConn) (i i64)) -> i64
+    (loss-deadline-loop (below-largest-acked (cspace c i)) (loss-delay c) -1))
 
   ;; PTO deadline for space i (backoff 2^pto-count), or -1 when nothing is in flight.
   (def- pto-deadline ((c QConn) (i i64)) -> i64
     (let* ((sp (cspace c i))
-           (ls (last-sent-time (map-keys (qspace-sent sp)) (qspace-sent sp) -1)))
+           (ls (sn-tmax (qspace-sent sp))))
       (if (or (fx< ls 0) (not (keys-ok (qspace-tx sp)))) -1
         (fx+ ls (fx* (pto-period c i) (fxshl 1 (imin 10 (qcong-pto-count (qconn-cc c)))))))))
 
@@ -1419,10 +1558,9 @@
   ;; Requeue the oldest in-flight packet of space i as a probe (counted as lost, without a cwnd cut).
   (def- probe-space ((c QConn) (i i64)) -> QConn
     (let* ((sp (cspace c i))
-           (ks (map-keys (qspace-sent sp))))
-      (if (or (null ks) (not (keys-ok (qspace-tx sp)))) c
-        (let* ((p (get (qspace-sent sp) (car ks)))
-               (c1 (cset c i (qspace-with-sent sp (del (qspace-sent sp) (car ks)))))
+           (p (sn-min (qspace-sent sp))))
+      (if (or (null p) (not (keys-ok (qspace-tx sp)))) c
+        (let* ((c1 (cset c i (qspace-with-sent sp (sn-drop-min (qspace-sent sp)))))
                (cc (qconn-cc c1)))
           (requeue (qconn-with-cc c1 (qcong-with-bif cc (imax 0 (fx- (qcong-bif cc) (qsent-size p))))) i p)))))
 
@@ -1815,6 +1953,47 @@
   (def quic-debug-dgrams ((cfg QuicConfig) (client bool) (i i64) (ds (list str))) -> (list (list i64))
     (debug-dgrams-loop (new-conn client -1 "" 0 "peerscid" "ourscid1" "origdcid" cfg (sha256 "acr_quic debug") 0 nil) i ds nil))
 
+  ;; Packets pn, pn+step, ... below hi added to st: packet pn has 1000 + 50 * (pn mod 5) bytes, was sent at
+  ;; time 10 + pn and carries MAX_DATA pn.
+  (def- debug-sent ((pn i64) (hi i64) (step i64) (st SentTree)) -> SentTree
+    (if (fx>= pn hi) st
+      (debug-sent (fx+ pn step) hi step
+        (sn-put st (make-qsent pn (fx+ 10 pn) (fx+ 1000 (fx* 50 (fxmod pn 5))) (list (FMaxData pn)))))))
+
+  ;; Sum of the packet numbers of ps.
+  (def- pn-sum ((ps (list QSent)) (acc i64)) -> i64
+    (if (null ps) acc (pn-sum (cdr ps) (fx+ acc (qsent-pn (car ps))))))
+
+  ;; Order-sensitive digest of queued MAX_DATA frames: the sum of (position + 1) * limit.
+  (def- pending-digest ((fs (list QFrame)) (i i64) (acc i64)) -> i64
+    (if (null fs) acc
+      (pending-digest (cdr fs) (fx+ i 1) (match (car fs) ((FMaxData v) (fx+ acc (fx* (fx+ i 1) v))) (_ acc)))))
+
+  ;; Run k PTO expiries.
+  (def- debug-ptos ((c QConn) (k i64)) -> QConn
+    (if (fx<= k 0) c (debug-ptos (on-pto c) (fx- k 1))))
+
+  ;; Test hook: an established connection with application keys whose application space has packets 0,
+  ;; step, 2*step, ... below n in flight (see debug-sent; the next packet number is n) processes frames as
+  ;; the payload of one packet at time now, then runs ptos PTO expiries. Reports (err-code in-flight
+  ;; bytes-in-flight largest-acked cwnd lost queued-frames pn-sum loss-deadline pto-deadline queued-digest)
+  ;; of that space, pn-sum being the sum of the packet numbers still in flight.
+  (def quic-debug-acks ((cfg QuicConfig) (n i64) (step i64) (fs (list QFrame)) (now i64) (ptos i64)) -> (list i64)
+    (let* ((k (quic-derive-keys (sha256 "acr_quic debug acks")))
+           (c0 (install-keys (qconn-with-state (new-conn nil -1 "" 0 "peerscid" "ourscid1" "origdcid" cfg
+                                                         (sha256 "acr_quic debug") 0 nil) 1)
+                 2 k k))
+           (sp (cspace c0 2))
+           (sent (debug-sent 0 n (imax step 1) (SnTip)))
+           (c1 (qconn-with-cc (cset c0 2 (qspace-with-next-pn (qspace-with-sent sp sent) n))
+                 (qcong-with-bif (qconn-cc c0) (sent-bytes (sn-all sent nil) 0))))
+           (c (debug-ptos (frames-loop c1 2 fs now) ptos))
+           (sp2 (cspace c 2))
+           (left (sn-all (qspace-sent sp2) nil)))
+      (list (qconn-err-code c) (len left) (qcong-bif (qconn-cc c)) (qspace-largest-acked sp2) (qcong-cwnd (qconn-cc c))
+            (qcnt-lost (qconn-cnt c)) (len (qspace-pending sp2)) (pn-sum left 0) (loss-deadline c 2) (pto-deadline c 2)
+            (pending-digest (qspace-pending sp2) 0 0))))
+
   ;; ==========================================================================
   ;; 13. Send path
   ;; ==========================================================================
@@ -1892,7 +2071,7 @@
            (drop (and app (fx> every 0) (fx= (fxmod (qcnt-app-elic cnt) every) (fx- every 1))))
            (_s (if drop nil (acr_net/acr-udp-send-to-opt (qconn-fd c) (qconn-ip c) (qconn-port c) pkt 0)))
            (cc (qconn-cc c))
-           (sp2 (qspace-with-next-pn (if elic (qspace-with-sent sp (put (qspace-sent sp) pn (make-qsent pn now (len pkt) fs))) sp)
+           (sp2 (qspace-with-next-pn (if elic (qspace-with-sent sp (sn-put (qspace-sent sp) (make-qsent pn now (len pkt) fs))) sp)
                   (fx+ pn 1)))
            (cc2 (if elic (qcong-with-probes (qcong-with-bif cc (fx+ (qcong-bif cc) (len pkt))) (imax 0 (fx- (qcong-probes cc) 1))) cc))
            (cnt2 (qcnt-with-dropped (qcnt-with-app-elic (qcnt-with-sent cnt (fx+ (qcnt-sent cnt) 1))
@@ -2056,7 +2235,7 @@
   ;; True when every byte queued on every stream was sent and acknowledged.
   (def- all-acked ((c QConn)) -> bool
     (and (null (qconn-sendq c)) (null (qspace-pending (qconn-sp2 c)))
-         (fx= (len (map-keys (qspace-sent (qconn-sp2 c)))) 0)))
+         (fx= (sn-count (qspace-sent (qconn-sp2 c))) 0)))
 
   ;; Number of open streams.
   (def- stream-count ((c QConn)) -> i64 (len (map-keys (qconn-streams c))))
@@ -2110,9 +2289,7 @@
           (dl-min (if (or (qconn-client c) (not (fx= (qconn-state c) 0))) -1 (fx+ (qconn-born c) (hs-timeout-ns c)))
             (dl-min (fx+ (qconn-last-rx c) (fx* (quicconfig-idle-ms (qconn-cfg c)) 1000000))
               (dl-min (pto-any c)
-                (dl-min (loss-deadline c 0 (map-keys (qspace-sent (qconn-sp0 c))) -1)
-                  (dl-min (loss-deadline c 1 (map-keys (qspace-sent (qconn-sp1 c))) -1)
-                    (loss-deadline c 2 (map-keys (qspace-sent (qconn-sp2 c))) -1))))))))))
+                (dl-min (loss-deadline c 0) (dl-min (loss-deadline c 1) (loss-deadline c 2))))))))))
 
   ;; Timer expiry: time-threshold losses, PTO probes, idle timeout and the server handshake timeout.
   (def- on-timer ((c QConn) (now i64)) -> QConn

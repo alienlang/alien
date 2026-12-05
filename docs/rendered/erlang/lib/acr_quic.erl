@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 270 fns, 24 structs | 46 effectful]
+% [Alien pure view (erlang) | 292 fns, 25 structs | 46 effectful]
 % effects: spawn=5
 -module(acr_quic).
--export([quic_hex/1, quic_unhex/1, quic_vlq_len/1, quic_vlq_encode/1, quic_vlq_decode/2, quic_vlq_decode_min/2, quic_pn_encode_len/2, quic_pn_decode/3, quic_encode_frame/1, quic_encode_frames/1, quic_decode_frames/1, quic_derive_keys/1, quic_initial_secrets/1, quic_protect_short/5, quic_protect_long/8, quic_parse_header/2, quic_unprotect/4, quic_new_identity/0, quic_server_config/2, quic_client_config/2, quic_config_with_drop/2, quic_config_with_windows/3, quic_pn_window_add/3, quic_pn_window_dup/3, quic_debug_frames/4, quic_debug_dgrams/4, quic_listen/3, quic_listener_port/1, quic_accept_async/3, quic_accept/2, quic_listener_conns/1, quic_listener_close/1, quic_connect/4, quic_open_stream/2, quic_stream_send/4, quic_stream_recv/3, quic_stream_reset/3, quic_accept_stream_async/3, quic_accept_stream/2, quic_close/3, quic_stats/1]).
+-export([quic_hex/1, quic_unhex/1, quic_vlq_len/1, quic_vlq_encode/1, quic_vlq_decode/2, quic_vlq_decode_min/2, quic_pn_encode_len/2, quic_pn_decode/3, quic_encode_frame/1, quic_encode_frames/1, quic_decode_frames/1, quic_derive_keys/1, quic_initial_secrets/1, quic_protect_short/5, quic_protect_long/8, quic_parse_header/2, quic_unprotect/4, quic_new_identity/0, quic_server_config/2, quic_client_config/2, quic_config_with_drop/2, quic_config_with_windows/3, quic_pn_window_add/3, quic_pn_window_dup/3, quic_debug_frames/4, quic_debug_dgrams/4, quic_debug_acks/6, quic_listen/3, quic_listener_port/1, quic_accept_async/3, quic_accept/2, quic_listener_conns/1, quic_listener_close/1, quic_connect/4, quic_open_stream/2, quic_stream_send/4, quic_stream_recv/3, quic_stream_reset/3, quic_accept_stream_async/3, quic_accept_stream/2, quic_close/3, quic_stats/1]).
 
 %% Packet protection material for one direction of one packet number space ("" key = absent).
 -record(qkeys, {key, iv, hp}).
@@ -86,6 +86,10 @@
 %% Out-of-order reassembly chunks of one CRYPTO or STREAM receive side, ordered by start offset: an AVL
 %% tree whose nodes cache their height and chunk count (CkTip is the empty tree).
 %% -type chunktree() :: {cktip} | {cknode, chunktree(), integer(), string(), chunktree(), integer(), integer()}.
+
+%% In-flight packets of one packet number space, ordered by packet number: an AVL tree whose nodes cache
+%% their height, packet count and latest send time (SnTip is the empty tree).
+%% -type senttree() :: {sntip} | {snnode, senttree(), qsent(), senttree(), integer(), integer(), integer()}.
 
 % module acr_quic
 
@@ -1456,7 +1460,7 @@ qconn_with_path_resps(Rec, Val) -> Rec#qconn{path_resps = Val}.
 % local
 % -spec new_space(qkeys(), qkeys()) -> qspace().
 new_space(Tx, Rx) ->
-    make_qspace(0, -1, nil, 0, nil, -1, #{}, nil, 0, {cktip}, 0, "", Tx, Rx).
+    make_qspace(0, -1, nil, 0, nil, -1, {sntip}, nil, 0, {cktip}, 0, "", Tx, Rx).
 
 %% Fresh stream with the given send and receive limits.
 % local
@@ -1659,11 +1663,11 @@ install_keys(C, I, Tx, Rx) ->
 
 %% Sum the in-flight bytes of sent packets.
 % local
-% -spec sent_bytes(list(integer()), #{integer() => qsent()}, integer()) -> integer().
-sent_bytes(Ks, Sent, Acc) ->
-    case (Ks =:= nil orelse Ks =:= []) of
+% -spec sent_bytes(list(qsent()), integer()) -> integer().
+sent_bytes(Ps, Acc) ->
+    case (Ps =:= nil orelse Ps =:= []) of
         true -> Acc;
-        false -> sent_bytes(al_cdr(Ks), Sent, al_wrap((Acc + qsent_size(maps:get(al_car(Ks), Sent, nil)))))
+        false -> sent_bytes(al_cdr(Ps), al_wrap((Acc + qsent_size(al_car(Ps)))))
     end.
 
 %% Discard space i (RFC 9001 Section 4.9): drop keys, queued frames and in-flight accounting.
@@ -1673,14 +1677,14 @@ discard_space(C, I) ->
     Sp = cspace(C, I),
     Sent = qspace_sent(Sp),
     Cc = qconn_cc(C),
-    Freed = sent_bytes(maps:keys(Sent), Sent, 0),
+    Freed = sent_bytes(sn_all(Sent, nil), 0),
     qconn_with_cc(
         cset(
             C,
             I,
             qspace_with_ack_pending(
                 qspace_with_pending(
-                    qspace_with_sent(qspace_with_rx(qspace_with_tx(Sp, no_keys()), no_keys()), #{}),
+                    qspace_with_sent(qspace_with_rx(qspace_with_tx(Sp, no_keys()), no_keys()), {sntip}),
                     nil
                 ),
                 nil
@@ -2506,6 +2510,177 @@ on_crypto(C, I, Off, D) ->
         end
     end.
 
+%% Height of a sent-packet tree (0 when empty).
+% local
+% -spec sn_height(senttree()) -> integer().
+sn_height(St) ->
+    case St of
+        {snnode, _, _, _, H, _, _} -> H;
+        _ -> 0
+    end.
+
+%% Number of in-flight packets in a sent-packet tree, cached in every node.
+% local
+% -spec sn_count(senttree()) -> integer().
+sn_count(St) ->
+    case St of
+        {snnode, _, _, _, _, N, _} -> N;
+        _ -> 0
+    end.
+
+%% Latest send time in a sent-packet tree, cached in every node; never below -1, the empty tree's value.
+% local
+% -spec sn_tmax(senttree()) -> integer().
+sn_tmax(St) ->
+    case St of
+        {snnode, _, _, _, _, _, Tm} -> Tm;
+        _ -> -1
+    end.
+
+%% Node over two subtrees with its cached height, packet count and latest send time.
+% local
+% -spec sn_node(senttree(), qsent(), senttree()) -> senttree().
+sn_node(L, P, R) ->
+    {snnode, L, P, R, al_wrap((1 + imax(sn_height(L), sn_height(R)))), al_wrap((1 + al_wrap((sn_count(L) + sn_count(R))))), imax(qsent_time(P), imax(sn_tmax(L), sn_tmax(R)))}.
+
+%% Node over subtrees whose heights differ by at most 2, rotated back into AVL balance.
+% local
+% -spec sn_balance(senttree(), qsent(), senttree()) -> senttree().
+sn_balance(L, P, R) ->
+    Hl = sn_height(L),
+    Hr = sn_height(R),
+    case (Hl > al_wrap((Hr + 1))) of
+        true -> case L of
+            {snnode, Ll, Lp, Lr, _, _, _} -> case (sn_height(Ll) >= sn_height(Lr)) of
+                true -> sn_node(Ll, Lp, sn_node(Lr, P, R));
+                false ->
+                    case Lr of
+                        {snnode, Ml, Mp, Mr, _, _, _} -> sn_node(sn_node(Ll, Lp, Ml), Mp, sn_node(Mr, P, R));
+                        _ -> sn_node(L, P, R)
+                    end
+            end;
+            _ -> sn_node(L, P, R)
+        end;
+        false -> case (Hr > al_wrap((Hl + 1))) of
+            true -> case R of
+                {snnode, Rl, Rp, Rr, _, _, _} -> case (sn_height(Rr) >= sn_height(Rl)) of
+                    true -> sn_node(sn_node(L, P, Rl), Rp, Rr);
+                    false ->
+                        case Rl of
+                            {snnode, Ml_1, Mp_1, Mr_1, _, _, _} -> sn_node(sn_node(L, P, Ml_1), Mp_1, sn_node(Mr_1, Rp, Rr));
+                            _ -> sn_node(L, P, R)
+                        end
+                end;
+                _ -> sn_node(L, P, R)
+            end;
+            false -> sn_node(L, P, R)
+        end
+    end.
+
+%% Insert packet p (replacing an entry with the same packet number).
+% local
+% -spec sn_put(senttree(), qsent()) -> senttree().
+sn_put(St, P) ->
+    case St of
+        {snnode, L, Q, R, _, _, _} -> case (qsent_pn(P) < qsent_pn(Q)) of
+            true -> sn_balance(sn_put(L, P), Q, R);
+            false -> case (qsent_pn(P) > qsent_pn(Q)) of
+                true -> sn_balance(L, Q, sn_put(R, P));
+                false -> sn_node(L, P, R)
+            end
+        end;
+        _ -> sn_node({sntip}, P, {sntip})
+    end.
+
+%% In-flight packet pn, or nil.
+% local
+% -spec sn_get(senttree(), integer()) -> qsent() | nil.
+sn_get(St, Pn) ->
+    case St of
+        {snnode, L, Q, R, _, _, _} -> case (Pn < qsent_pn(Q)) of
+            true -> sn_get(L, Pn);
+            false -> case (Pn > qsent_pn(Q)) of
+                true -> sn_get(R, Pn);
+                false -> Q
+            end
+        end;
+        _ -> nil
+    end.
+
+%% Oldest (lowest numbered) in-flight packet, or nil when the tree is empty.
+% local
+% -spec sn_min(senttree()) -> qsent() | nil.
+sn_min(St) ->
+    case St of
+        {snnode, L, Q, _, _, _, _} -> case (sn_count(L) =:= 0) of
+            true -> Q;
+            false -> sn_min(L)
+        end;
+        _ -> nil
+    end.
+
+%% Tree without its lowest numbered packet.
+% local
+% -spec sn_drop_min(senttree()) -> senttree().
+sn_drop_min(St) ->
+    case St of
+        {snnode, L, Q, R, _, _, _} -> case (sn_count(L) =:= 0) of
+            true -> R;
+            false -> sn_balance(sn_drop_min(L), Q, R)
+        end;
+        _ -> St
+    end.
+
+%% Tree without packet pn (unchanged when pn is not in flight).
+% local
+% -spec sn_del(senttree(), integer()) -> senttree().
+sn_del(St, Pn) ->
+    case St of
+        {snnode, L, Q, R, _, _, _} -> case (Pn < qsent_pn(Q)) of
+            true -> sn_balance(sn_del(L, Pn), Q, R);
+            false -> case (Pn > qsent_pn(Q)) of
+                true -> sn_balance(L, Q, sn_del(R, Pn));
+                false -> M = sn_min(R),
+                case (M =:= nil orelse M =:= []) of
+                    true -> L;
+                    false -> sn_balance(L, M, sn_drop_min(R))
+                end
+            end
+        end;
+        _ -> St
+    end.
+
+%% Packets numbered in [lo, hi] in descending packet number order, prepended to acc: O(log n) plus the
+%% packets returned.
+% local
+% -spec sn_range_desc(senttree(), integer(), integer(), list(qsent())) -> list(qsent()).
+sn_range_desc(St, Lo, Hi, Acc) ->
+    case St of
+        {snnode, L, Q, R, _, _, _} -> K = qsent_pn(Q),
+        Acc1 = case (K > Lo) of
+            true -> sn_range_desc(L, Lo, Hi, Acc);
+            false -> Acc
+        end,
+        Acc2 = case ((K >= Lo) andalso (K =< Hi)) of
+            true -> al_cons(Q, Acc1);
+            false -> Acc1
+        end,
+        case (K < Hi) of
+            true -> sn_range_desc(R, Lo, Hi, Acc2);
+            false -> Acc2
+        end;
+        _ -> Acc
+    end.
+
+%% Every in-flight packet in descending packet number order, prepended to acc.
+% local
+% -spec sn_all(senttree(), list(qsent())) -> list(qsent()).
+sn_all(St, Acc) ->
+    case St of
+        {snnode, L, Q, R, _, _, _} -> sn_all(R, al_cons(Q, sn_all(L, Acc)));
+        _ -> Acc
+    end.
+
 %% Time-threshold loss delay: 9/8 of the larger RTT estimate, at least 1 ms.
 % local
 % -spec loss_delay(qconn()) -> integer().
@@ -2622,53 +2797,101 @@ requeue(C, I, P) ->
         qcnt_with_retx(Cnt, al_wrap((qcnt_retx(Cnt) + al_len(Fs))))
     ).
 
-%% Process each newly acknowledged packet number of space i.
+%% Process each newly acknowledged packet of space i, in descending packet number order.
 % local
-% -spec ack_each(qconn(), integer(), list(integer())) -> qconn().
-ack_each(C, I, Pns) ->
-    case (Pns =:= nil orelse Pns =:= []) of
+% -spec ack_each(qconn(), integer(), list(qsent())) -> qconn().
+ack_each(C, I, Ps) ->
+    case (Ps =:= nil orelse Ps =:= []) of
         true -> C;
         false ->
             Sp = cspace(C, I),
-            P = maps:get(al_car(Pns), qspace_sent(Sp), nil),
-            C1 = cset(C, I, qspace_with_sent(Sp, maps:remove(al_car(Pns), qspace_sent(Sp)))),
-            ack_each(qconn_with_cc(C1, cc_on_ack(qconn_cc(C1), P)), I, al_cdr(Pns))
+            P = al_car(Ps),
+            C1 = cset(C, I, qspace_with_sent(Sp, sn_del(qspace_sent(Sp), qsent_pn(P)))),
+            ack_each(qconn_with_cc(C1, cc_on_ack(qconn_cc(C1), P)), I, al_cdr(Ps))
     end.
 
-%% Sent packet numbers covered by the ACK ranges.
+%% True when every range of rs is non-empty and lies strictly below the range before it, as in every
+%% decoded ACK frame, so no packet number falls in two ranges.
 % local
-% -spec acked_pns(list(integer()), list({integer(), integer()}), list(integer())) -> list(integer()).
-acked_pns(Ks, Rs, Acc) ->
-    case (Ks =:= nil orelse Ks =:= []) of
+% -spec ranges_descending(list({integer(), integer()})) -> boolean().
+ranges_descending(Rs) ->
+    case (Rs =:= nil orelse Rs =:= []) of
+        true -> true;
+        false -> ranges_desc_loop(al_cdr(Rs), al_car(Rs))
+    end.
+
+%% ranges-descending step: prev is the range before rs.
+% local
+% -spec ranges_desc_loop(list({integer(), integer()}), {integer(), integer()}) -> boolean().
+ranges_desc_loop(Rs, Prev) ->
+    case (al_cdr(Prev) > al_car(Prev)) of
+        true -> nil;
+        false -> case (Rs =:= nil orelse Rs =:= []) of
+            true -> true;
+            false -> case (al_car(al_car(Rs)) >= al_cdr(Prev)) of
+                true -> nil;
+                false -> ranges_desc_loop(al_cdr(Rs), al_car(Rs))
+            end
+        end
+    end.
+
+%% In-flight packets of ps (ascending) inside any range of rs, prepended to acc (so in descending order).
+% local
+% -spec acked_scan(list(qsent()), list({integer(), integer()}), list(qsent())) -> list(qsent()).
+acked_scan(Ps, Rs, Acc) ->
+    case (Ps =:= nil orelse Ps =:= []) of
         true -> Acc;
         false ->
-            acked_pns(
-                al_cdr(Ks),
+            acked_scan(
+                al_cdr(Ps),
                 Rs,
-                case al_truthy(in_ranges(Rs, al_car(Ks))) of
-                    true -> al_cons(al_car(Ks), Acc);
+                case al_truthy(in_ranges(Rs, qsent_pn(al_car(Ps)))) of
+                    true -> al_cons(al_car(Ps), Acc);
                     false -> Acc
                 end
             )
     end.
 
-%% Packets older than the largest acknowledged that cross the packet or time threshold.
+%% In-flight packets of the ascending disjoint ranges rs, each range prepended to acc in descending order.
 % local
-% -spec lost_pns(list(integer()), #{integer() => qsent()}, integer(), integer(), list(integer())) -> list(integer()).
-lost_pns(Ks, Sent, La, Cutoff, Acc) ->
-    case (Ks =:= nil orelse Ks =:= []) of
+% -spec acked_ranges_loop(senttree(), list({integer(), integer()}), list(qsent())) -> list(qsent()).
+acked_ranges_loop(Sent, Rs, Acc) ->
+    case (Rs =:= nil orelse Rs =:= []) of
         true -> Acc;
         false ->
-            Pn = al_car(Ks),
-            Lost = ((Pn < La) andalso
-                ((al_wrap((La - Pn)) >= 3) orelse (qsent_time(maps:get(Pn, Sent, nil)) =< Cutoff))),
-            lost_pns(
-                al_cdr(Ks),
+            acked_ranges_loop(
                 Sent,
+                al_cdr(Rs),
+                sn_range_desc(Sent, al_cdr(al_car(Rs)), al_car(al_car(Rs)), Acc)
+            )
+    end.
+
+%% In-flight packets the ACK ranges cover, in descending packet number order. Decoded ranges are disjoint
+%% and descending, so each costs one O(log n) range query plus the packets it acknowledges, never a pass
+%% over every packet in flight; any other range list (built only by local callers) is scanned in full.
+% local
+% -spec acked_packets(senttree(), list({integer(), integer()})) -> list(qsent()).
+acked_packets(Sent, Rs) ->
+    case al_truthy(ranges_descending(Rs)) of
+        true -> acked_ranges_loop(Sent, lists:reverse(Rs), nil);
+        false -> acked_scan(lists:reverse(sn_all(Sent, nil)), Rs, nil)
+    end.
+
+%% Packets of ps (in flight, numbered below la, descending) that cross the packet or time threshold, in
+%% the same order.
+% local
+% -spec lost_packets(list(qsent()), integer(), integer(), list(qsent())) -> list(qsent()).
+lost_packets(Ps, La, Cutoff, Acc) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            P = al_car(Ps),
+            lost_packets(
+                al_cdr(Ps),
                 La,
                 Cutoff,
-                case al_truthy(Lost) of
-                    true -> al_cons(Pn, Acc);
+                case ((al_wrap((La - qsent_pn(P))) >= 3) orelse (qsent_time(P) =< Cutoff)) of
+                    true -> al_cons(P, Acc);
                     false -> Acc
                 end
             )
@@ -2676,22 +2899,29 @@ lost_pns(Ks, Sent, La, Cutoff, Acc) ->
 
 %% Declare packets lost: release in-flight bytes, requeue their frames and react once to congestion.
 % local
-% -spec declare_lost(qconn(), integer(), list(integer()), integer(), integer()) -> qconn().
-declare_lost(C, I, Pns, Latest, Now) ->
-    case (Pns =:= nil orelse Pns =:= []) of
+% -spec declare_lost(qconn(), integer(), list(qsent()), integer(), integer()) -> qconn().
+declare_lost(C, I, Ps, Latest, Now) ->
+    case (Ps =:= nil orelse Ps =:= []) of
         true -> qconn_with_cc(C, cc_on_loss(qconn_cc(C), Latest, Now));
         false ->
             Sp = cspace(C, I),
-            P = maps:get(al_car(Pns), qspace_sent(Sp), nil),
-            C1 = cset(C, I, qspace_with_sent(Sp, maps:remove(al_car(Pns), qspace_sent(Sp)))),
+            P = al_car(Ps),
+            C1 = cset(C, I, qspace_with_sent(Sp, sn_del(qspace_sent(Sp), qsent_pn(P)))),
             Cc = qconn_cc(C1),
             Cnt = qconn_cnt(C1),
             C2 = qconn_with_cnt(
                 qconn_with_cc(C1, qcong_with_bif(Cc, imax(0, al_wrap((qcong_bif(Cc) - qsent_size(P)))))),
                 qcnt_with_lost(Cnt, al_wrap((qcnt_lost(Cnt) + 1)))
             ),
-            declare_lost(requeue(C2, I, P), I, al_cdr(Pns), imax(Latest, qsent_time(P)), Now)
+            declare_lost(requeue(C2, I, P), I, al_cdr(Ps), imax(Latest, qsent_time(P)), Now)
     end.
+
+%% In-flight packets of space i numbered below its largest acknowledged packet, descending: the only
+%% candidates for loss and time-threshold deadlines.
+% local
+% -spec below_largest_acked(qspace()) -> list(qsent()).
+below_largest_acked(Sp) ->
+    sn_range_desc(qspace_sent(Sp), -1, al_wrap((qspace_largest_acked(Sp) - 1)), nil).
 
 %% Run packet- and time-threshold loss detection on space i.
 % local
@@ -2702,7 +2932,7 @@ detect_loss(C, I, Now) ->
     case (La < 0) of
         true -> C;
         false ->
-            Lost = lost_pns(maps:keys(qspace_sent(Sp)), qspace_sent(Sp), La, al_wrap((Now - loss_delay(C))), nil),
+            Lost = lost_packets(below_largest_acked(Sp), La, al_wrap((Now - loss_delay(C))), nil),
             case (Lost =:= nil orelse Lost =:= []) of
                 true -> C;
                 false -> declare_lost(C, I, Lost, 0, Now)
@@ -2728,14 +2958,15 @@ on_ack_ne(C, I, Rs, Now) ->
         true -> fail(C, 10, "ACK of unsent packet");
         false ->
             Sent = qspace_sent(Sp),
-            Acked = acked_pns(maps:keys(Sent), Rs, nil),
+            Acked = acked_packets(Sent, Rs),
             case (Acked =:= nil orelse Acked =:= []) of
                 true -> C;
                 false ->
                     C1 = ack_each(C, I, Acked),
-                    C2 = case maps:is_key(Largest, Sent) of
-                        true -> rtt_update(C1, al_wrap((Now - qsent_time(maps:get(Largest, Sent, nil)))));
-                        false -> C1
+                    Lp = sn_get(Sent, Largest),
+                    C2 = case (Lp =:= nil orelse Lp =:= []) of
+                        true -> C1;
+                        false -> rtt_update(C1, al_wrap((Now - qsent_time(Lp))))
                     end,
                     Sp2 = cspace(C2, I),
                     C3 = cset(C2, I, qspace_with_largest_acked(Sp2, imax(Largest, qspace_largest_acked(Sp2)))),
@@ -2744,46 +2975,36 @@ on_ack_ne(C, I, Rs, Now) ->
             end
     end.
 
-%% Earliest time-threshold loss deadline for space i, or -1.
+%% Earliest non-negative deadline of ps (send time plus delay), else best.
 % local
-% -spec loss_deadline(qconn(), integer(), list(integer()), integer()) -> integer().
-loss_deadline(C, I, Ks, Best) ->
-    case (Ks =:= nil orelse Ks =:= []) of
+% -spec loss_deadline_loop(list(qsent()), integer(), integer()) -> integer().
+loss_deadline_loop(Ps, Delay, Best) ->
+    case (Ps =:= nil orelse Ps =:= []) of
         true -> Best;
         false ->
-            Sp = cspace(C, I),
-            P = maps:get(al_car(Ks), qspace_sent(Sp), nil),
-            Dl = al_wrap((qsent_time(P) + loss_delay(C))),
-            Cand = case (al_car(Ks) < qspace_largest_acked(Sp)) of
-                true -> Dl;
-                false -> -1
-            end,
-            loss_deadline(
-                C,
-                I,
-                al_cdr(Ks),
-                case ((Cand >= 0) andalso ((Best < 0) orelse (Cand < Best))) of
-                    true -> Cand;
+            Dl = al_wrap((qsent_time(al_car(Ps)) + Delay)),
+            loss_deadline_loop(
+                al_cdr(Ps),
+                Delay,
+                case ((Dl >= 0) andalso ((Best < 0) orelse (Dl < Best))) of
+                    true -> Dl;
                     false -> Best
                 end
             )
     end.
 
-%% Latest send time among in-flight packets of a space, or -1.
+%% Earliest time-threshold loss deadline for space i, or -1.
 % local
-% -spec last_sent_time(list(integer()), #{integer() => qsent()}, integer()) -> integer().
-last_sent_time(Ks, Sent, Best) ->
-    case (Ks =:= nil orelse Ks =:= []) of
-        true -> Best;
-        false -> last_sent_time(al_cdr(Ks), Sent, imax(Best, qsent_time(maps:get(al_car(Ks), Sent, nil))))
-    end.
+% -spec loss_deadline(qconn(), integer()) -> integer().
+loss_deadline(C, I) ->
+    loss_deadline_loop(below_largest_acked(cspace(C, I)), loss_delay(C), -1).
 
 %% PTO deadline for space i (backoff 2^pto-count), or -1 when nothing is in flight.
 % local
 % -spec pto_deadline(qconn(), integer()) -> integer().
 pto_deadline(C, I) ->
     Sp = cspace(C, I),
-    Ls = last_sent_time(maps:keys(qspace_sent(Sp)), qspace_sent(Sp), -1),
+    Ls = sn_tmax(qspace_sent(Sp)),
     case ((Ls < 0) orelse (not al_truthy(keys_ok(qspace_tx(Sp))))) of
         true -> -1;
         false -> al_wrap((Ls + al_wrap((pto_period(C, I) * al_wrap((1 bsl (imin(10, qcong_pto_count(qconn_cc(C))) band 63)))))))
@@ -2815,12 +3036,11 @@ pto_any(C) ->
 % -spec probe_space(qconn(), integer()) -> qconn().
 probe_space(C, I) ->
     Sp = cspace(C, I),
-    Ks = maps:keys(qspace_sent(Sp)),
-    case ((Ks =:= nil orelse Ks =:= []) orelse (not al_truthy(keys_ok(qspace_tx(Sp))))) of
+    P = sn_min(qspace_sent(Sp)),
+    case ((P =:= nil orelse P =:= []) orelse (not al_truthy(keys_ok(qspace_tx(Sp))))) of
         true -> C;
         false ->
-            P = maps:get(al_car(Ks), qspace_sent(Sp), nil),
-            C1 = cset(C, I, qspace_with_sent(Sp, maps:remove(al_car(Ks), qspace_sent(Sp)))),
+            C1 = cset(C, I, qspace_with_sent(Sp, sn_drop_min(qspace_sent(Sp)))),
             Cc = qconn_cc(C1),
             requeue(
                 qconn_with_cc(C1, qcong_with_bif(Cc, imax(0, al_wrap((qcong_bif(Cc) - qsent_size(P)))))),
@@ -3711,6 +3931,105 @@ quic_debug_dgrams(Cfg, Client, I, Ds) ->
         nil
     ).
 
+%% Packets pn, pn+step, ... below hi added to st: packet pn has 1000 + 50 * (pn mod 5) bytes, was sent at
+%% time 10 + pn and carries MAX_DATA pn.
+% local
+% -spec debug_sent(integer(), integer(), integer(), senttree()) -> senttree().
+debug_sent(Pn, Hi, Step, St) ->
+    case (Pn >= Hi) of
+        true -> St;
+        false ->
+            debug_sent(
+                al_wrap((Pn + Step)),
+                Hi,
+                Step,
+                sn_put(
+                    St,
+                    make_qsent(
+                        Pn,
+                        al_wrap((10 + Pn)),
+                        al_wrap((1000 + al_wrap((50 * al_mod(Pn, 5))))),
+                        [{fmaxdata, Pn}]
+                    )
+                )
+            )
+    end.
+
+%% Sum of the packet numbers of ps.
+% local
+% -spec pn_sum(list(qsent()), integer()) -> integer().
+pn_sum(Ps, Acc) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> Acc;
+        false -> pn_sum(al_cdr(Ps), al_wrap((Acc + qsent_pn(al_car(Ps)))))
+    end.
+
+%% Order-sensitive digest of queued MAX_DATA frames: the sum of (position + 1) * limit.
+% local
+% -spec pending_digest(list(qframe()), integer(), integer()) -> integer().
+pending_digest(Fs, I, Acc) ->
+    case (Fs =:= nil orelse Fs =:= []) of
+        true -> Acc;
+        false ->
+            pending_digest(
+                al_cdr(Fs),
+                al_wrap((I + 1)),
+                case al_car(Fs) of
+                    {fmaxdata, V} -> al_wrap((Acc + al_wrap((al_wrap((I + 1)) * V))));
+                    _ -> Acc
+                end
+            )
+    end.
+
+%% Run k PTO expiries.
+% local
+% -spec debug_ptos(qconn(), integer()) -> qconn().
+debug_ptos(C, K) ->
+    case (K =< 0) of
+        true -> C;
+        false -> debug_ptos(on_pto(C), al_wrap((K - 1)))
+    end.
+
+%% Test hook: an established connection with application keys whose application space has packets 0,
+%% step, 2*step, ... below n in flight (see debug-sent; the next packet number is n) processes frames as
+%% the payload of one packet at time now, then runs ptos PTO expiries. Reports (err-code in-flight
+%% bytes-in-flight largest-acked cwnd lost queued-frames pn-sum loss-deadline pto-deadline queued-digest)
+%% of that space, pn-sum being the sum of the packet numbers still in flight.
+% -spec quic_debug_acks(quicconfig(), integer(), integer(), list(qframe()), integer(), integer()) -> list(integer()).
+quic_debug_acks(Cfg, N, Step, Fs, Now, Ptos) ->
+    K = quic_derive_keys(sha256("acr_quic debug acks")),
+    C0 = install_keys(
+        qconn_with_state(
+            new_conn(nil, -1, "", 0, "peerscid", "ourscid1", "origdcid", Cfg, sha256("acr_quic debug"), 0, nil),
+            1
+        ),
+        2,
+        K,
+        K
+    ),
+    Sp = cspace(C0, 2),
+    Sent = debug_sent(0, N, imax(Step, 1), {sntip}),
+    C1 = qconn_with_cc(
+        cset(C0, 2, qspace_with_next_pn(qspace_with_sent(Sp, Sent), N)),
+        qcong_with_bif(qconn_cc(C0), sent_bytes(sn_all(Sent, nil), 0))
+    ),
+    C = debug_ptos(frames_loop(C1, 2, Fs, Now), Ptos),
+    Sp2 = cspace(C, 2),
+    Left = sn_all(qspace_sent(Sp2), nil),
+    [
+        qconn_err_code(C),
+        al_len(Left),
+        qcong_bif(qconn_cc(C)),
+        qspace_largest_acked(Sp2),
+        qcong_cwnd(qconn_cc(C)),
+        qcnt_lost(qconn_cnt(C)),
+        al_len(qspace_pending(Sp2)),
+        pn_sum(Left, 0),
+        loss_deadline(C, 2),
+        pto_deadline(C, 2),
+        pending_digest(qspace_pending(Sp2), 0, 0)
+    ].
+
 %% ACK frame for the received ranges of a space.
 % local
 % -spec make_ack(qspace()) -> qframe().
@@ -3876,7 +4195,7 @@ send_packet(C, I, Fs, Now) ->
     Cc = qconn_cc(C),
     Sp2 = qspace_with_next_pn(
         case al_truthy(Elic) of
-            true -> qspace_with_sent(Sp, al_put(qspace_sent(Sp), Pn, make_qsent(Pn, Now, al_len(Pkt), Fs)));
+            true -> qspace_with_sent(Sp, sn_put(qspace_sent(Sp), make_qsent(Pn, Now, al_len(Pkt), Fs)));
             false -> Sp
         end,
         al_wrap((Pn + 1))
@@ -4213,7 +4532,7 @@ service(C, Now) ->
 all_acked(C) ->
     (al_null(qconn_sendq(C)) andalso
         al_null(qspace_pending(qconn_sp2(C))) andalso
-        (al_len(maps:keys(qspace_sent(qconn_sp2(C)))) =:= 0)).
+        (sn_count(qspace_sent(qconn_sp2(C))) =:= 0)).
 
 %% Number of open streams.
 % local
@@ -4343,16 +4662,7 @@ next_deadline(C) ->
                     end,
                     dl_min(
                         al_wrap((qconn_last_rx(C) + al_wrap((quicconfig_idle_ms(qconn_cfg(C)) * 1000000)))),
-                        dl_min(
-                            pto_any(C),
-                            dl_min(
-                                loss_deadline(C, 0, maps:keys(qspace_sent(qconn_sp0(C))), -1),
-                                dl_min(
-                                    loss_deadline(C, 1, maps:keys(qspace_sent(qconn_sp1(C))), -1),
-                                    loss_deadline(C, 2, maps:keys(qspace_sent(qconn_sp2(C))), -1)
-                                )
-                            )
-                        )
+                        dl_min(pto_any(C), dl_min(loss_deadline(C, 0), dl_min(loss_deadline(C, 1), loss_deadline(C, 2))))
                     )
                 )
             )

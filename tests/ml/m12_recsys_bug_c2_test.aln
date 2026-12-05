@@ -59,9 +59,10 @@
     (same "recall with an extreme k stays finite" t (f64< r 1.0e-15))
     (same "recall with an extreme k keeps the nq*k ratio" (f64/ 4.0 (f64* 4.0 (f64 k))) r)))
 
-;; A 0-layer Llama config: only embed_tokens [3, 2], model.norm [2] and an optional lm_head [3, 2].
-(def- tiny-cfg () -> mdl/InferModelConfig
-  (mdl/make-infermodelconfig 'llama 0 1 1 2 2 4 3 8 1.0e-5 10000.0 0 (list 1) nil))
+;; A 0-layer Llama config: only embed_tokens [3, 2], model.norm [2] and lm_head [3, 2], which only an untied
+;; (tied nil) model requires.
+(def- tiny-cfg ((tied bool)) -> mdl/InferModelConfig
+  (mdl/make-infermodelconfig 'llama 0 1 1 2 2 4 3 8 1.0e-5 10000.0 0 (list 1) tied))
 
 ;; Model weights given as daemon views or non-f32 daemon buffers must be bound as exactly the viewed
 ;; f32 elements. The pre-fix binder borrowed the parent handle of any resident tensor: a row-prefix
@@ -76,7 +77,7 @@
                                "lm_head.weight" (ten/t-transpose head-parent 0 1))
                       "model.norm.weight" norm))
          (n0 (live sess))
-         (mw (ok (mdl/infer-bind-weights! sess (tiny-cfg) params 'none nil)))
+         (mw (ok (mdl/infer-bind-weights! sess (tiny-cfg nil) params 'none nil)))
          (n1 (live sess))
          (fp (mdl/modelweights-fp-handles mw)))
     (same "row-prefix slice binds only its rows" (list 0.0 1.0 2.0 3.0 4.0 5.0)
@@ -97,14 +98,14 @@
                                 "model.embed_tokens.weight" (ten/t-slice emb-parent 0 0 3))
                           "model.norm.weight" (ten/t-reshape stale (list 2))))
            (m0 (live sess))
-           (r (mdl/infer-bind-weights! sess (tiny-cfg) params2 'none nil)))
+           (r (mdl/infer-bind-weights! sess (tiny-cfg nil) params2 'none nil)))
       (same "binding a stale view fails" 'err (car r))
       (same "a failed binding frees every materialized copy" m0 (live sess)))
     (let* ((full (f32-arange sess 2 (list 2)))
            (params3 (put (put (map) "model.embed_tokens.weight" (ten/t-slice emb-parent 0 1 4))
                           "model.norm.weight" full))
            (m0 (live sess))
-           (mw3 (ok (mdl/infer-bind-weights! sess (tiny-cfg) params3 'none t)))
+           (mw3 (ok (mdl/infer-bind-weights! sess (tiny-cfg t) params3 'none t)))
            (fp3 (mdl/modelweights-fp-handles mw3)))
       (same "a whole f32 buffer is still borrowed" (ten/tensor-rt-handle full) (get fp3 "model.norm.weight"))
       (same "an offset slice binds only its rows" (list 2.0 3.0 4.0 5.0 6.0 7.0)
