@@ -2107,6 +2107,8 @@ function xaAirRtSysPalName(sname) {
     return "rt_pal_munmap";
   } else if (al_equal(sname, "mprotect")) {
     return "rt_pal_mprotect";
+  } else if (al_equal(sname, "madvise")) {
+    return "rt_pal_madvise";
   } else if (al_equal(sname, "close")) {
     return "rt_pal_close";
   } else if (al_equal(sname, "read")) {

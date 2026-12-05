@@ -1,0 +1,1290 @@
+;;; lib/exp/mobile/codec.aln -- Byte-exact LE wire codecs for AMBP, AMEV, AMEF, AMMQ, AMMR, AMST
+;;; and strict RFC 3629 UTF-8 validation supporting embedded NUL.
+;;; 100% pure (--caps none), --strict-types, 0 !dyn.
+
+(module exp.mobile.codec
+  (import exp.mobile.proto_ids :as p)
+  (import result :as res)
+  (export utf8-valid? utf8-codepoints u32-bits
+          BpPresentEntry make-bppresententry bppresententry-p
+          bppresententry-screen-id bppresententry-root-node-id
+          bppresententry-pres-kind bppresententry-title
+          BpOp BpCreate BpSetRoot BpPresentStack BpRemoveChild BpDestroy
+          BpMoveChild BpInsertChild BpSetPropI32 BpSetPropStr BpUnsetProp
+          BpBindEvent BpSetFrame BpListWindow BpScrollTo BpScrollRestore
+          AmbpPacket make-ambppacket ambppacket-p
+          ambppacket-flags ambppacket-view-epoch ambppacket-frame-seq ambppacket-ops
+          encode-ambp decode-ambp
+          AmevRecord make-amevrecord amevrecord-p
+          amevrecord-kind amevrecord-target-node-id amevrecord-handler-id
+          amevrecord-timestamp-ms amevrecord-arg0 amevrecord-arg1 amevrecord-arg2
+          amevrecord-arg3 amevrecord-arg4 amevrecord-aux-seq amevrecord-text
+          AmevPacket make-amevpacket amevpacket-p
+          amevpacket-flags amevpacket-view-epoch amevpacket-last-applied-frame-seq
+          amevpacket-events
+          encode-amev decode-amev
+          AmefRecord make-amefrecord amefrecord-p
+          amefrecord-effect-id amefrecord-kind amefrecord-payload
+          AmefPacket make-amefpacket amefpacket-p
+          amefpacket-code-epoch amefpacket-effects
+          encode-amef decode-amef
+          AmmqReq make-ammqreq ammqreq-p
+          ammqreq-req-id ammqreq-font-id ammqreq-font-weight ammqreq-font-size-q4
+          ammqreq-max-w-q4 ammqreq-max-lines ammqreq-text
+          AmmqPacket make-ammqpacket ammqpacket-p
+          ammqpacket-round ammqpacket-pending-token ammqpacket-measure-env-gen
+          ammqpacket-reqs
+          encode-ammq decode-ammq
+          AmmrRes make-ammrres ammrres-p
+          ammrres-req-id ammrres-w-q4 ammrres-h-q4
+          AmmrPacket make-ammrpacket ammrpacket-p
+          ammrpacket-round ammrpacket-pending-token ammrpacket-measure-env-gen
+          ammrpacket-results
+          encode-ammr decode-ammr
+          AmstVal AmstNil AmstBool AmstI59 AmstUtf8 AmstList AmstVec AmstStruct AmstAdt
+          AmstPacket make-amstpacket amstpacket-p
+          amstpacket-schema-hash amstpacket-schema-desc amstpacket-val
+          encode-amst decode-amst)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Strict RFC 3629 UTF-8 validation and codepoint counting (allows U+0000)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Validate UTF-8 bytes starting at offset i in byte string s of byte length n.
+  (def- utf8-valid-loop ((s str) (i i64) (n i64)) -> bool
+    (if (>= i n)
+      t
+      (let ((b0 (byte s i)))
+        (cond
+          ((<= b0 127)
+           (utf8-valid-loop s (+ i 1) n))
+          ((and (>= b0 194) (<= b0 223))
+           (if (>= (+ i 1) n)
+             nil
+             (let ((b1 (byte s (+ i 1))))
+               (if (= (fxand b1 192) 128)
+                 (utf8-valid-loop s (+ i 2) n)
+                 nil))))
+          ((and (>= b0 224) (<= b0 239))
+           (if (>= (+ i 2) n)
+             nil
+             (let ((b1 (byte s (+ i 1)))
+                   (b2 (byte s (+ i 2))))
+               (cond
+                 ((or (not (= (fxand b1 192) 128)) (not (= (fxand b2 192) 128))) nil)
+                 ((and (= b0 224) (< b1 160)) nil)
+                 ((and (= b0 237) (>= b1 160)) nil)
+                 (t (utf8-valid-loop s (+ i 3) n))))))
+          ((and (>= b0 240) (<= b0 244))
+           (if (>= (+ i 3) n)
+             nil
+             (let ((b1 (byte s (+ i 1)))
+                   (b2 (byte s (+ i 2)))
+                   (b3 (byte s (+ i 3))))
+               (cond
+                 ((or (not (= (fxand b1 192) 128))
+                      (not (= (fxand b2 192) 128))
+                      (not (= (fxand b3 192) 128)))
+                  nil)
+                 ((and (= b0 240) (< b1 144)) nil)
+                 ((and (= b0 244) (> b1 143)) nil)
+                 (t (utf8-valid-loop s (+ i 4) n))))))
+          (t nil)))))
+
+  ;; Return true iff byte string s is valid RFC 3629 UTF-8 (embedded NUL permitted).
+  (def utf8-valid? ((s str)) -> bool
+    (utf8-valid-loop s 0 (len s)))
+
+  ;; Count non-continuation UTF-8 lead bytes in s from i to n.
+  (def- utf8-cp-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (if (>= i n)
+      acc
+      (let ((b (byte s i)))
+        (utf8-cp-loop s (+ i 1) n (if (= (fxand b 192) 128) acc (+ acc 1))))))
+
+  ;; Count Unicode scalar codepoints in valid UTF-8 byte string s (embedded NUL counts as 1).
+  (def utf8-codepoints ((s str)) -> i64
+    (utf8-cp-loop s 0 (len s) 0))
+
+  ;; Interpret a signed or unsigned 32-bit integer as unsigned u32 bits in [0, 2^32 - 1].
+  (def u32-bits ((x i64)) -> i64
+    (if (< x 0) (+ x 4294967296) (mod x 4294967296)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Explicit little-endian byte encoders and decoders
+  ;; ---------------------------------------------------------------------------
+
+  ;; Encode unsigned 8-bit integer as 1-byte string.
+  (def- wr-u8 ((v i64)) -> str
+    (bytes-byte (fxand v 255)))
+
+  ;; Encode unsigned 16-bit integer as 2-byte little-endian string.
+  (def- wr-u16 ((v i64)) -> str
+    (cat (bytes-byte (fxand v 255))
+         (bytes-byte (fxand (fxshr v 8) 255))))
+
+  ;; Encode unsigned 32-bit integer as 4-byte little-endian string.
+  (def- wr-u32 ((v i64)) -> str
+    (let ((u (u32-bits v)))
+      (bytes-u32 u)))
+
+  ;; Encode signed 32-bit integer as 4-byte little-endian two's-complement string.
+  (def- wr-i32 ((v i64)) -> str
+    (wr-u32 v))
+
+  ;; Encode unsigned 64-bit integer (in 61-bit i64 range) as 8-byte little-endian string.
+  (def- wr-u64 ((v i64)) -> str
+    (let* ((lo (mod v 4294967296))
+           (hi (mod (/ v 4294967296) 4294967296)))
+      (cat (bytes-u32 lo) (bytes-u32 hi))))
+
+  ;; Encode signed 64-bit integer (including all I_MOB values) as 8-byte LE two's-complement string.
+  (def- wr-i64 ((v i64)) -> str
+    (let* ((lo (mod v 4294967296))
+           (hi (mod (/ v 4294967296) 4294967296)))
+      (cat (bytes-u32 lo) (bytes-u32 hi))))
+
+  ;; Decode unsigned 8-bit integer at offset pos in buf.
+  (def- rd-u8 ((buf str) (pos i64)) -> i64
+    (byte buf pos))
+
+  ;; Decode unsigned 16-bit little-endian integer at offset pos in buf.
+  (def- rd-u16 ((buf str) (pos i64)) -> i64
+    (+ (byte buf pos) (* (byte buf (+ pos 1)) 256)))
+
+  ;; Decode unsigned 32-bit little-endian integer at offset pos in buf.
+  (def- rd-u32 ((buf str) (pos i64)) -> i64
+    (bytes-u32-at buf pos))
+
+  ;; Decode signed 32-bit little-endian integer at offset pos in buf.
+  (def- rd-i32 ((buf str) (pos i64)) -> i64
+    (let ((u (rd-u32 buf pos)))
+      (if (>= u 2147483648) (- u 4294967296) u)))
+
+  ;; Decode unsigned 64-bit little-endian integer at offset pos in buf (within 60-bit range).
+  (def- rd-u64 ((buf str) (pos i64)) -> i64
+    (let ((lo (rd-u32 buf pos))
+          (hi (rd-u32 buf (+ pos 4))))
+      (+ lo (* (fxand hi 268435455) 4294967296))))
+
+  ;; Decode signed 64-bit LE integer into I_MOB, returning Err AM-ERR-OVERFLOW if out of range.
+  (def- rd-i64-mob ((buf str) (pos i64)) -> (res/Result i64 i64)
+    (let ((lo (rd-u32 buf pos))
+          (hi (rd-i32 buf (+ pos 4))))
+      (if (or (< hi -67108864) (> hi 67108863))
+        (res/Err (p/AM-ERR-OVERFLOW))
+        (res/Ok (+ lo (* hi 4294967296))))))
+
+  ;; Decode signed 64-bit little-endian integer at offset pos in buf (clamped out-of-range to overflow sentinel).
+  (def- rd-i64 ((buf str) (pos i64)) -> i64
+    (match (rd-i64-mob buf pos)
+      ((res/Ok v) v)
+      ((res/Err _) (+ (p/AM-I-MOB-MAX) 1))))
+
+  ;; Check whether x fits in signed 32-bit integer range.
+  (def- i32-in-range? ((x i64)) -> bool
+    (and (>= x -2147483648) (<= x 2147483647)))
+
+  ;; Check whether x fits in unsigned 32-bit integer range.
+  (def- u32-in-range? ((x i64)) -> bool
+    (and (>= x 0) (<= x 4294967295)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; AMBP v1 wire types, encoder, and decoder
+  ;; ---------------------------------------------------------------------------
+
+  ;; Presentation stack entry encoded inside OP_PRESENT_STACK.
+  (struct BpPresentEntry
+    (screen-id i64)
+    (root-node-id i64)
+    (pres-kind i64)
+    (title str))
+
+  ;; Algebraic representation of all 15 AMBP v1 patch opcodes.
+  (data BpOp
+    (BpCreate (node-id i64) (kind i64))
+    (BpSetRoot (node-id i64))
+    (BpPresentStack (entries (list BpPresentEntry)))
+    (BpRemoveChild (parent-id i64) (child-id i64))
+    (BpDestroy (node-id i64))
+    (BpMoveChild (parent-id i64) (child-id i64) (target-index i64))
+    (BpInsertChild (parent-id i64) (child-id i64) (index i64))
+    (BpSetPropI32 (node-id i64) (prop-id i64) (val i64))
+    (BpSetPropStr (node-id i64) (prop-id i64) (val str))
+    (BpUnsetProp (node-id i64) (prop-id i64))
+    (BpBindEvent (node-id i64) (ev-kind i64) (handler-id i64))
+    (BpSetFrame (node-id i64) (x-q4 i64) (y-q4 i64) (w-q4 i64) (h-q4 i64))
+    (BpListWindow (node-id i64) (list-id i64) (total-items i64)
+                  (first-idx i64) (end-idx i64) (item-h-q4 i64)
+                  (content-h-q4 i64) (window-origin-y-q4 i64)
+                  (restore-scroll-y-q4 i64) (scroll-gen i64) (jump-seq i64))
+    (BpScrollTo (node-id i64) (target-y-q4 i64) (jump-seq i64))
+    (BpScrollRestore (node-id i64) (restore-scroll-y-q4 i64) (jump-seq i64)))
+
+  ;; Complete AMBP v1 binary patch packet.
+  (struct AmbpPacket
+    (flags i64)
+    (view-epoch i64)
+    (frame-seq i64)
+    (ops (list BpOp)))
+
+  ;; Encode presentation stack entries for OP_PRESENT_STACK.
+  (def- enc-bp-pres-entries ((es (list BpPresentEntry)) (acc (list str))) -> (res/Result (list str) i64)
+    (if (null es)
+      (res/Ok (reverse acc))
+      (let* ((e (car es))
+             (title (bppresententry-title e))
+             (tlen (len title))
+             (pk (bppresententry-pres-kind e)))
+        (cond
+          ((or (< pk 1) (> pk 3)) (res/Err (p/AM-ERR-INVALID)))
+          ((> tlen 65535) (res/Err (p/AM-ERR-PAYLOAD-TOO-LARGE)))
+          ((not (utf8-valid? title)) (res/Err (p/AM-ERR-UTF8)))
+          (t
+           (let ((chunk (bytes-concat
+                          (list (wr-u32 (bppresententry-screen-id e))
+                                (wr-u32 (bppresententry-root-node-id e))
+                                (wr-u8 pk)
+                                (wr-u16 tlen)
+                                title))))
+             (enc-bp-pres-entries (cdr es) (cons chunk acc))))))))
+
+  ;; Encode a single AMBP v1 opcode to bytes.
+  (def- enc-bp-op ((op BpOp)) -> (res/Result str i64)
+    (match op
+      ((BpCreate nid kind)
+       (if (or (= nid 0) (< kind 0) (> kind 11))
+         (res/Err (p/AM-ERR-INVALID))
+         (res/Ok (bytes-concat (list (wr-u8 (p/AM-BP-CREATE)) (wr-u32 nid) (wr-u8 kind))))))
+      ((BpSetRoot nid)
+       (res/Ok (bytes-concat (list (wr-u8 (p/AM-BP-SET-ROOT)) (wr-u32 nid)))))
+      ((BpPresentStack entries)
+       (let ((d (len entries)))
+         (if (> d 255)
+           (res/Err (p/AM-ERR-INVALID))
+           (match (enc-bp-pres-entries entries nil)
+             ((res/Err e) (res/Err e))
+             ((res/Ok parts)
+              (res/Ok (bytes-concat
+                        (cons (wr-u8 (p/AM-BP-PRESENT-STACK))
+                              (cons (wr-u8 d) parts)))))))))
+      ((BpRemoveChild pid cid)
+       (res/Ok (bytes-concat (list (wr-u8 (p/AM-BP-REMOVE-CHILD)) (wr-u32 pid) (wr-u32 cid)))))
+      ((BpDestroy nid)
+       (res/Ok (bytes-concat (list (wr-u8 (p/AM-BP-DESTROY)) (wr-u32 nid)))))
+      ((BpMoveChild pid cid tidx)
+       (res/Ok (bytes-concat (list (wr-u8 (p/AM-BP-MOVE-CHILD))
+                                   (wr-u32 pid) (wr-u32 cid) (wr-u32 tidx)))))
+      ((BpInsertChild pid cid idx)
+       (res/Ok (bytes-concat (list (wr-u8 (p/AM-BP-INSERT-CHILD))
+                                   (wr-u32 pid) (wr-u32 cid) (wr-u32 idx)))))
+      ((BpSetPropI32 nid pid val)
+       (if (not (p/am-prop-is-i32 pid))
+         (res/Err (p/AM-ERR-INVALID))
+         (res/Ok (bytes-concat (list (wr-u8 (p/AM-BP-SET-PROP-I32))
+                                     (wr-u32 nid) (wr-u16 pid) (wr-i32 val))))))
+      ((BpSetPropStr nid pid val)
+       (let ((slen (len val)))
+         (cond
+           ((not (p/am-prop-is-str pid)) (res/Err (p/AM-ERR-INVALID)))
+           ((> slen 65535) (res/Err (p/AM-ERR-PAYLOAD-TOO-LARGE)))
+           ((not (utf8-valid? val)) (res/Err (p/AM-ERR-UTF8)))
+           (t
+            (res/Ok (bytes-concat (list (wr-u8 (p/AM-BP-SET-PROP-STR))
+                                        (wr-u32 nid) (wr-u16 pid) (wr-u16 slen) val)))))))
+      ((BpUnsetProp nid pid)
+       (if (not (or (p/am-prop-is-i32 pid) (p/am-prop-is-str pid)))
+         (res/Err (p/AM-ERR-INVALID))
+         (res/Ok (bytes-concat (list (wr-u8 (p/AM-BP-UNSET-PROP))
+                                     (wr-u32 nid) (wr-u16 pid))))))
+      ((BpBindEvent nid evk hid)
+       (if (or (< evk 1) (> evk 9))
+         (res/Err (p/AM-ERR-INVALID))
+         (res/Ok (bytes-concat (list (wr-u8 (p/AM-BP-BIND-EVENT))
+                                     (wr-u32 nid) (wr-u8 evk) (wr-u32 hid))))))
+      ((BpSetFrame nid x y w h)
+       (if (or (< w 0) (< h 0)
+               (< x (p/AM-Q4-COORD-MIN)) (> x (p/AM-Q4-COORD-MAX))
+               (< y (p/AM-Q4-COORD-MIN)) (> y (p/AM-Q4-COORD-MAX))
+               (> w (p/AM-Q4-COORD-MAX)) (> h (p/AM-Q4-COORD-MAX)))
+         (res/Err (p/AM-ERR-OVERFLOW))
+         (res/Ok (bytes-concat (list (wr-u8 (p/AM-BP-SET-FRAME))
+                                     (wr-u32 nid) (wr-i32 x) (wr-i32 y)
+                                     (wr-i32 w) (wr-i32 h))))))
+      ((BpListWindow nid lid tot fi ei ih ch woy rsy sgen jseq)
+       (if (or (= lid 0) (< fi 0) (< ei fi) (> (- ei fi) (p/AM-MAX-LAZY-ROWS))
+               (< rsy 0) (< ch 0) (< woy 0))
+         (res/Err (p/AM-ERR-INVALID))
+         (res/Ok (bytes-concat (list (wr-u8 (p/AM-BP-LIST-WINDOW))
+                                     (wr-u32 nid) (wr-u32 lid) (wr-u32 tot)
+                                     (wr-u32 fi) (wr-u32 ei) (wr-i32 ih)
+                                     (wr-i64 ch) (wr-i64 woy) (wr-i64 rsy)
+                                     (wr-u32 sgen) (wr-u32 jseq))))))
+      ((BpScrollTo nid ty jseq)
+       (if (< ty 0)
+         (res/Err (p/AM-ERR-INVALID))
+         (res/Ok (bytes-concat (list (wr-u8 (p/AM-BP-SCROLL-TO))
+                                     (wr-u32 nid) (wr-i64 ty) (wr-u32 jseq))))))
+      ((BpScrollRestore nid rsy jseq)
+       (if (< rsy 0)
+         (res/Err (p/AM-ERR-INVALID))
+         (res/Ok (bytes-concat (list (wr-u8 (p/AM-BP-SCROLL-RESTORE))
+                                     (wr-u32 nid) (wr-i64 rsy) (wr-u32 jseq))))))))
+
+  ;; Encode a list of AMBP opcodes while enforcing the 4 MiB byte cap.
+  (def- enc-bp-ops-loop ((ops (list BpOp)) (acc (list str)) (total-bytes i64)) -> (res/Result (list str) i64)
+    (if (null ops)
+      (res/Ok (reverse acc))
+      (match (enc-bp-op (car ops))
+        ((res/Err e) (res/Err e))
+        ((res/Ok chunk)
+         (let ((nb (+ total-bytes (len chunk))))
+           (if (> nb 4194304)
+             (res/Err (p/AM-ERR-FRAME-LIMIT))
+             (enc-bp-ops-loop (cdr ops) (cons chunk acc) nb)))))))
+
+  ;; Encode an AmbpPacket into a byte-exact AMBP v1 buffer.
+  (def encode-ambp ((pkt AmbpPacket)) -> (res/Result str i64)
+    (let* ((flags (ambppacket-flags pkt))
+           (ops (ambppacket-ops pkt))
+           (n (len ops)))
+      (cond
+        ((not (= (fxand flags (fx- 0 2)) 0)) (res/Err (p/AM-ERR-INVALID)))
+        ((> n (p/AM-MAX-PATCH-OPS)) (res/Err (p/AM-ERR-FRAME-LIMIT)))
+        (t
+         (let ((hdr (bytes-concat (list (wr-u32 (p/AM-MAGIC-AMBP))
+                                        (wr-u16 (p/AM-PROTO-VERSION))
+                                        (wr-u16 flags)
+                                        (wr-u32 (ambppacket-view-epoch pkt))
+                                        (wr-u32 (ambppacket-frame-seq pkt))
+                                        (wr-u32 n)))))
+           (match (enc-bp-ops-loop ops nil (p/AM-AMBP-HDR-SIZE))
+             ((res/Err e) (res/Err e))
+             ((res/Ok parts) (res/Ok (bytes-concat (cons hdr parts))))))))))
+
+  ;; Decode count presentation entries from buf starting at pos.
+  (def- dec-bp-pres-loop ((buf str) (pos i64) (blen i64) (rem i64)
+                          (acc (list BpPresentEntry))) -> (res/Result (pair (list BpPresentEntry) i64) i64)
+    (cond
+      ((<= rem 0) (res/Ok (cons (reverse acc) pos)))
+      ((> (+ pos 11) blen) (res/Err (p/AM-ERR-INVALID)))
+      (t
+       (let* ((sid (rd-u32 buf pos))
+              (rnid (rd-u32 buf (+ pos 4)))
+              (pk (rd-u8 buf (+ pos 8)))
+              (tlen (rd-u16 buf (+ pos 9)))
+              (end (+ pos 11 tlen)))
+         (cond
+           ((or (< pk 1) (> pk 3)) (res/Err (p/AM-ERR-INVALID)))
+           ((> end blen) (res/Err (p/AM-ERR-INVALID)))
+           (t
+            (let ((title (sub buf (+ pos 11) end)))
+              (if (not (utf8-valid? title))
+                (res/Err (p/AM-ERR-UTF8))
+                (dec-bp-pres-loop buf end blen (- rem 1)
+                                  (cons (make-bppresententry sid rnid pk title) acc))))))))))
+
+  ;; Decode one AMBP v1 opcode at pos in buf, returning (op . next-pos).
+  (def- dec-bp-op ((buf str) (pos i64) (blen i64)) -> (res/Result (pair BpOp i64) i64)
+    (if (>= pos blen)
+      (res/Err (p/AM-ERR-INVALID))
+      (let ((opc (rd-u8 buf pos))
+            (p1 (+ pos 1)))
+        (cond
+          ((= opc (p/AM-BP-CREATE))
+           (if (> (+ p1 5) blen)
+             (res/Err (p/AM-ERR-INVALID))
+             (let ((nid (rd-u32 buf p1))
+                   (kind (rd-u8 buf (+ p1 4))))
+               (if (or (= nid 0) (> kind 11))
+                 (res/Err (p/AM-ERR-INVALID))
+                 (res/Ok (cons (BpCreate nid kind) (+ p1 5)))))))
+          ((= opc (p/AM-BP-SET-ROOT))
+           (if (> (+ p1 4) blen)
+             (res/Err (p/AM-ERR-INVALID))
+             (res/Ok (cons (BpSetRoot (rd-u32 buf p1)) (+ p1 4)))))
+          ((= opc (p/AM-BP-PRESENT-STACK))
+           (if (> (+ p1 1) blen)
+             (res/Err (p/AM-ERR-INVALID))
+             (let ((d (rd-u8 buf p1)))
+               (match (dec-bp-pres-loop buf (+ p1 1) blen d nil)
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok pr) (res/Ok (cons (BpPresentStack (car pr)) (cdr pr))))))))
+          ((= opc (p/AM-BP-REMOVE-CHILD))
+           (if (> (+ p1 8) blen)
+             (res/Err (p/AM-ERR-INVALID))
+             (res/Ok (cons (BpRemoveChild (rd-u32 buf p1) (rd-u32 buf (+ p1 4))) (+ p1 8)))))
+          ((= opc (p/AM-BP-DESTROY))
+           (if (> (+ p1 4) blen)
+             (res/Err (p/AM-ERR-INVALID))
+             (res/Ok (cons (BpDestroy (rd-u32 buf p1)) (+ p1 4)))))
+          ((= opc (p/AM-BP-MOVE-CHILD))
+           (if (> (+ p1 12) blen)
+             (res/Err (p/AM-ERR-INVALID))
+             (res/Ok (cons (BpMoveChild (rd-u32 buf p1) (rd-u32 buf (+ p1 4))
+                                        (rd-u32 buf (+ p1 8))) (+ p1 12)))))
+          ((= opc (p/AM-BP-INSERT-CHILD))
+           (if (> (+ p1 12) blen)
+             (res/Err (p/AM-ERR-INVALID))
+             (res/Ok (cons (BpInsertChild (rd-u32 buf p1) (rd-u32 buf (+ p1 4))
+                                          (rd-u32 buf (+ p1 8))) (+ p1 12)))))
+          ((= opc (p/AM-BP-SET-PROP-I32))
+           (if (> (+ p1 10) blen)
+             (res/Err (p/AM-ERR-INVALID))
+             (let ((nid (rd-u32 buf p1))
+                   (pid (rd-u16 buf (+ p1 4)))
+                   (val (rd-i32 buf (+ p1 6))))
+               (if (not (p/am-prop-is-i32 pid))
+                 (res/Err (p/AM-ERR-INVALID))
+                 (res/Ok (cons (BpSetPropI32 nid pid val) (+ p1 10)))))))
+          ((= opc (p/AM-BP-SET-PROP-STR))
+           (if (> (+ p1 8) blen)
+             (res/Err (p/AM-ERR-INVALID))
+             (let* ((nid (rd-u32 buf p1))
+                    (pid (rd-u16 buf (+ p1 4)))
+                    (slen (rd-u16 buf (+ p1 6)))
+                    (end (+ p1 8 slen)))
+               (cond
+                 ((not (p/am-prop-is-str pid)) (res/Err (p/AM-ERR-INVALID)))
+                 ((> end blen) (res/Err (p/AM-ERR-INVALID)))
+                 (t
+                  (let ((s (sub buf (+ p1 8) end)))
+                    (if (not (utf8-valid? s))
+                      (res/Err (p/AM-ERR-UTF8))
+                      (res/Ok (cons (BpSetPropStr nid pid s) end)))))))))
+          ((= opc (p/AM-BP-UNSET-PROP))
+           (if (> (+ p1 6) blen)
+             (res/Err (p/AM-ERR-INVALID))
+             (let ((nid (rd-u32 buf p1))
+                   (pid (rd-u16 buf (+ p1 4))))
+               (if (not (or (p/am-prop-is-i32 pid) (p/am-prop-is-str pid)))
+                 (res/Err (p/AM-ERR-INVALID))
+                 (res/Ok (cons (BpUnsetProp nid pid) (+ p1 6)))))))
+          ((= opc (p/AM-BP-BIND-EVENT))
+           (if (> (+ p1 9) blen)
+             (res/Err (p/AM-ERR-INVALID))
+             (let ((nid (rd-u32 buf p1))
+                   (evk (rd-u8 buf (+ p1 4)))
+                   (hid (rd-u32 buf (+ p1 5))))
+               (if (or (< evk 1) (> evk 9))
+                 (res/Err (p/AM-ERR-INVALID))
+                 (res/Ok (cons (BpBindEvent nid evk hid) (+ p1 9)))))))
+          ((= opc (p/AM-BP-SET-FRAME))
+           (if (> (+ p1 20) blen)
+             (res/Err (p/AM-ERR-INVALID))
+             (let ((nid (rd-u32 buf p1))
+                   (x (rd-i32 buf (+ p1 4)))
+                   (y (rd-i32 buf (+ p1 8)))
+                   (w (rd-i32 buf (+ p1 12)))
+                   (h (rd-i32 buf (+ p1 16))))
+               (if (or (< w 0) (< h 0)
+                       (< x (p/AM-Q4-COORD-MIN)) (> x (p/AM-Q4-COORD-MAX))
+                       (< y (p/AM-Q4-COORD-MIN)) (> y (p/AM-Q4-COORD-MAX))
+                       (> w (p/AM-Q4-COORD-MAX)) (> h (p/AM-Q4-COORD-MAX)))
+                 (res/Err (p/AM-ERR-OVERFLOW))
+                 (res/Ok (cons (BpSetFrame nid x y w h) (+ p1 20)))))))
+          ((= opc (p/AM-BP-LIST-WINDOW))
+           (if (> (+ p1 56) blen)
+             (res/Err (p/AM-ERR-INVALID))
+             (let ((nid (rd-u32 buf p1))
+                   (lid (rd-u32 buf (+ p1 4)))
+                   (tot (rd-u32 buf (+ p1 8)))
+                   (fi (rd-u32 buf (+ p1 12)))
+                   (ei (rd-u32 buf (+ p1 16)))
+                   (ih (rd-i32 buf (+ p1 20)))
+                   (ch (rd-i64 buf (+ p1 24)))
+                   (woy (rd-i64 buf (+ p1 32)))
+                   (rsy (rd-i64 buf (+ p1 40)))
+                   (sgen (rd-u32 buf (+ p1 48)))
+                   (jseq (rd-u32 buf (+ p1 52))))
+               (if (or (= lid 0) (< ei fi) (> (- ei fi) (p/AM-MAX-LAZY-ROWS))
+                       (< ch 0) (< woy 0) (< rsy 0)
+                       (not (p/am-i-mob-in-range ch))
+                       (not (p/am-i-mob-in-range woy))
+                       (not (p/am-i-mob-in-range rsy)))
+                 (res/Err (p/AM-ERR-INVALID))
+                 (res/Ok (cons (BpListWindow nid lid tot fi ei ih ch woy rsy sgen jseq)
+                               (+ p1 56)))))))
+          ((= opc (p/AM-BP-SCROLL-TO))
+           (if (> (+ p1 16) blen)
+             (res/Err (p/AM-ERR-INVALID))
+             (let ((nid (rd-u32 buf p1))
+                   (ty (rd-i64 buf (+ p1 4)))
+                   (jseq (rd-u32 buf (+ p1 12))))
+               (if (or (< ty 0) (not (p/am-i-mob-in-range ty)))
+                 (res/Err (p/AM-ERR-INVALID))
+                 (res/Ok (cons (BpScrollTo nid ty jseq) (+ p1 16)))))))
+          ((= opc (p/AM-BP-SCROLL-RESTORE))
+           (if (> (+ p1 16) blen)
+             (res/Err (p/AM-ERR-INVALID))
+             (let ((nid (rd-u32 buf p1))
+                   (rsy (rd-i64 buf (+ p1 4)))
+                   (jseq (rd-u32 buf (+ p1 12))))
+               (if (or (< rsy 0) (not (p/am-i-mob-in-range rsy)))
+                 (res/Err (p/AM-ERR-INVALID))
+                 (res/Ok (cons (BpScrollRestore nid rsy jseq) (+ p1 16)))))))
+          (t (res/Err (p/AM-ERR-INVALID)))))))
+
+  ;; Decode rem AMBP opcodes and verify exact buffer consumption.
+  (def- dec-bp-ops-loop ((buf str) (pos i64) (blen i64) (rem i64)
+                        (acc (list BpOp))) -> (res/Result (list BpOp) i64)
+    (if (<= rem 0)
+      (if (= pos blen)
+        (res/Ok (reverse acc))
+        (res/Err (p/AM-ERR-INVALID)))
+      (match (dec-bp-op buf pos blen)
+        ((res/Err e) (res/Err e))
+        ((res/Ok pr) (dec-bp-ops-loop buf (cdr pr) blen (- rem 1) (cons (car pr) acc))))))
+
+  ;; Decode and strictly validate an AMBP v1 wire buffer.
+  (def decode-ambp ((buf str)) -> (res/Result AmbpPacket i64)
+    (let ((blen (len buf)))
+      (if (or (< blen (p/AM-AMBP-HDR-SIZE)) (> blen 4194304))
+        (res/Err (p/AM-ERR-INVALID))
+        (let ((magic (rd-u32 buf 0))
+              (ver (rd-u16 buf 4))
+              (flags (rd-u16 buf 6))
+              (vep (rd-u32 buf 8))
+              (fseq (rd-u32 buf 12))
+              (cnt (rd-u32 buf 16)))
+          (cond
+            ((not (= magic (p/AM-MAGIC-AMBP))) (res/Err (p/AM-ERR-INVALID)))
+            ((not (= ver (p/AM-PROTO-VERSION))) (res/Err (p/AM-ERR-INVALID)))
+            ((not (= (fxand flags (fx- 0 2)) 0)) (res/Err (p/AM-ERR-INVALID)))
+            ((> cnt (p/AM-MAX-PATCH-OPS)) (res/Err (p/AM-ERR-FRAME-LIMIT)))
+            (t
+             (match (dec-bp-ops-loop buf (p/AM-AMBP-HDR-SIZE) blen cnt nil)
+               ((res/Err e) (res/Err e))
+               ((res/Ok ops) (res/Ok (make-ambppacket flags vep fseq ops))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; AMEV v1 wire types, encoder, and decoder (20-byte header + 44-byte records)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Single AMEV v1 event record (44-byte fixed header + UTF-8 payload).
+  (struct AmevRecord
+    (kind i64)
+    (target-node-id i64)
+    (handler-id i64)
+    (timestamp-ms i64)
+    (arg0 i64)
+    (arg1 i64)
+    (arg2 i64)
+    (arg3 i64)
+    (arg4 i64)
+    (aux-seq i64)
+    (text str))
+
+  ;; Complete AMEV v1 event batch packet.
+  (struct AmevPacket
+    (flags i64)
+    (view-epoch i64)
+    (last-applied-frame-seq i64)
+    (events (list AmevRecord)))
+
+  ;; Validate per-kind AMEV record slot ranges.
+  (def- validate-amev-rec ((ev AmevRecord)) -> (res/Result i64 i64)
+    (let ((k (amevrecord-kind ev))
+          (a0 (amevrecord-arg0 ev))
+          (a1 (amevrecord-arg1 ev))
+          (a2 (amevrecord-arg2 ev))
+          (a3 (amevrecord-arg3 ev))
+          (a4 (amevrecord-arg4 ev))
+          (ax (amevrecord-aux-seq ev))
+          (txt (amevrecord-text ev)))
+      (cond
+        ((or (< k 1) (> k 9)) (res/Err (p/AM-ERR-INVALID)))
+        ((not (p/am-i-mob-in-range a0)) (res/Err (p/AM-ERR-OVERFLOW)))
+        ((> (len txt) 65535) (res/Err (p/AM-ERR-PAYLOAD-TOO-LARGE)))
+        ((not (utf8-valid? txt)) (res/Err (p/AM-ERR-UTF8)))
+        ((= k (p/AM-EV-VIEWPORT))
+         (if (or (< a0 (p/AM-SCALE-Q4-MIN)) (> a0 (p/AM-SCALE-Q4-MAX))
+                 (< a1 0) (< a2 0) (< a3 0) (< a4 0)
+                 (< ax 1) (>= ax (p/AM-ROLLOVER-LIMIT)))
+           (res/Err (p/AM-ERR-MEASURE-ENV))
+           (res/Ok 0)))
+        ((= k (p/AM-EV-SCROLL))
+         (if (< a1 0) (res/Err (p/AM-ERR-INVALID)) (res/Ok 0)))
+        ((= k (p/AM-EV-TOGGLE))
+         (if (or (= a1 0) (= a1 1)) (res/Ok 0) (res/Err (p/AM-ERR-INVALID))))
+        (t (res/Ok 0)))))
+
+  ;; Encode a list of AMEV records enforcing the 1 MiB batch size cap.
+  (def- enc-amev-recs ((evs (list AmevRecord)) (acc (list str)) (tot i64)) -> (res/Result (list str) i64)
+    (if (null evs)
+      (res/Ok (reverse acc))
+      (let ((ev (car evs)))
+        (match (validate-amev-rec ev)
+          ((res/Err e) (res/Err e))
+          ((res/Ok _)
+           (let* ((txt (amevrecord-text ev))
+                  (slen (len txt))
+                  (rec (bytes-concat (list (wr-u8 (amevrecord-kind ev))
+                                           (wr-u8 0)
+                                           (wr-u16 slen)
+                                           (wr-u32 (amevrecord-target-node-id ev))
+                                           (wr-u32 (amevrecord-handler-id ev))
+                                           (wr-u32 (amevrecord-timestamp-ms ev))
+                                           (wr-i64 (amevrecord-arg0 ev))
+                                           (wr-i32 (amevrecord-arg1 ev))
+                                           (wr-i32 (amevrecord-arg2 ev))
+                                           (wr-i32 (amevrecord-arg3 ev))
+                                           (wr-i32 (amevrecord-arg4 ev))
+                                           (wr-u32 (amevrecord-aux-seq ev))
+                                           txt)))
+                  (nb (+ tot (len rec))))
+             (if (> nb 1048576)
+               (res/Err (p/AM-ERR-PAYLOAD-TOO-LARGE))
+               (enc-amev-recs (cdr evs) (cons rec acc) nb))))))))
+
+  ;; Encode an AmevPacket into a byte-exact AMEV v1 buffer.
+  (def encode-amev ((pkt AmevPacket)) -> (res/Result str i64)
+    (let* ((flags (amevpacket-flags pkt))
+           (evs (amevpacket-events pkt))
+           (n (len evs)))
+      (cond
+        ((not (= (fxand flags (fx- 0 4)) 0)) (res/Err (p/AM-ERR-INVALID)))
+        ((> n (p/AM-MAX-EVENTS-PER-BATCH)) (res/Err (p/AM-ERR-INVALID)))
+        (t
+         (let ((hdr (bytes-concat (list (wr-u32 (p/AM-MAGIC-AMEV))
+                                        (wr-u16 (p/AM-PROTO-VERSION))
+                                        (wr-u16 flags)
+                                        (wr-u32 (amevpacket-view-epoch pkt))
+                                        (wr-u32 (amevpacket-last-applied-frame-seq pkt))
+                                        (wr-u32 n)))))
+           (match (enc-amev-recs evs nil (p/AM-AMEV-HDR-SIZE))
+             ((res/Err e) (res/Err e))
+             ((res/Ok parts) (res/Ok (bytes-concat (cons hdr parts))))))))))
+
+  ;; Decode rem AMEV records from buf and enforce exact consumption.
+  (def- dec-amev-recs ((buf str) (pos i64) (blen i64) (rem i64)
+                       (acc (list AmevRecord))) -> (res/Result (list AmevRecord) i64)
+    (cond
+      ((<= rem 0)
+       (if (= pos blen)
+         (res/Ok (reverse acc))
+         (res/Err (p/AM-ERR-INVALID))))
+      ((> (+ pos (p/AM-AMEV-REC-HDR-SIZE)) blen) (res/Err (p/AM-ERR-INVALID)))
+      (t
+       (let* ((kind (rd-u8 buf pos))
+              (rsv (rd-u8 buf (+ pos 1)))
+              (slen (rd-u16 buf (+ pos 2)))
+              (end (+ pos (p/AM-AMEV-REC-HDR-SIZE) slen)))
+         (cond
+           ((not (= rsv 0)) (res/Err (p/AM-ERR-INVALID)))
+           ((> end blen) (res/Err (p/AM-ERR-INVALID)))
+           (t
+            (let* ((txt (sub buf (+ pos (p/AM-AMEV-REC-HDR-SIZE)) end))
+                   (rec (make-amevrecord kind
+                                         (rd-u32 buf (+ pos 4))
+                                         (rd-u32 buf (+ pos 8))
+                                         (rd-u32 buf (+ pos 12))
+                                         (rd-i64 buf (+ pos 16))
+                                         (rd-i32 buf (+ pos 24))
+                                         (rd-i32 buf (+ pos 28))
+                                         (rd-i32 buf (+ pos 32))
+                                         (rd-i32 buf (+ pos 36))
+                                         (rd-u32 buf (+ pos 40))
+                                         txt)))
+              (match (validate-amev-rec rec)
+                ((res/Err e) (res/Err e))
+                ((res/Ok _) (dec-amev-recs buf end blen (- rem 1) (cons rec acc)))))))))))
+
+  ;; Decode and strictly validate an AMEV v1 wire buffer.
+  (def decode-amev ((buf str)) -> (res/Result AmevPacket i64)
+    (let ((blen (len buf)))
+      (if (or (< blen (p/AM-AMEV-HDR-SIZE)) (> blen 1048576))
+        (res/Err (p/AM-ERR-INVALID))
+        (let ((magic (rd-u32 buf 0))
+              (ver (rd-u16 buf 4))
+              (flags (rd-u16 buf 6))
+              (vep (rd-u32 buf 8))
+              (fseq (rd-u32 buf 12))
+              (cnt (rd-u32 buf 16)))
+          (cond
+            ((not (= magic (p/AM-MAGIC-AMEV))) (res/Err (p/AM-ERR-INVALID)))
+            ((not (= ver (p/AM-PROTO-VERSION))) (res/Err (p/AM-ERR-INVALID)))
+            ((not (= (fxand flags (fx- 0 4)) 0)) (res/Err (p/AM-ERR-INVALID)))
+            ((> cnt (p/AM-MAX-EVENTS-PER-BATCH)) (res/Err (p/AM-ERR-INVALID)))
+            (t
+             (match (dec-amev-recs buf (p/AM-AMEV-HDR-SIZE) blen cnt nil)
+               ((res/Err e) (res/Err e))
+               ((res/Ok evs) (res/Ok (make-amevpacket flags vep fseq evs))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; AMEF v1 wire types, encoder, and decoder (16-byte header + effect records)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Single AMEF v1 effect record.
+  (struct AmefRecord
+    (effect-id i64)
+    (kind i64)
+    (payload str))
+
+  ;; Complete AMEF v1 post-commit effect buffer packet.
+  (struct AmefPacket
+    (code-epoch i64)
+    (effects (list AmefRecord)))
+
+  ;; Encode AMEF records while enforcing the 256 KiB cap.
+  (def- enc-amef-recs ((es (list AmefRecord)) (acc (list str)) (tot i64)) -> (res/Result (list str) i64)
+    (if (null es)
+      (res/Ok (reverse acc))
+      (let* ((e (car es))
+             (k (amefrecord-kind e))
+             (pay (amefrecord-payload e))
+             (plen (len pay)))
+        (cond
+          ((or (< k 1) (> k 5)) (res/Err (p/AM-ERR-INVALID)))
+          ((> plen 65535) (res/Err (p/AM-ERR-PAYLOAD-TOO-LARGE)))
+          (t
+           (let* ((rec (bytes-concat (list (wr-u32 (amefrecord-effect-id e))
+                                           (wr-u8 k)
+                                           (wr-u8 0)
+                                           (wr-u16 plen)
+                                           pay)))
+                  (nb (+ tot (len rec))))
+             (if (> nb 262144)
+               (res/Err (p/AM-ERR-PAYLOAD-TOO-LARGE))
+               (enc-amef-recs (cdr es) (cons rec acc) nb))))))))
+
+  ;; Encode an AmefPacket into a byte-exact AMEF v1 buffer.
+  (def encode-amef ((pkt AmefPacket)) -> (res/Result str i64)
+    (let* ((es (amefpacket-effects pkt))
+           (n (len es)))
+      (if (> n (p/AM-MAX-EFFECTS-LIVE))
+        (res/Err (p/AM-ERR-EFFECT-CAP))
+        (let ((hdr (bytes-concat (list (wr-u32 (p/AM-MAGIC-AMEF))
+                                       (wr-u16 (p/AM-PROTO-VERSION))
+                                       (wr-u16 0)
+                                       (wr-u32 (amefpacket-code-epoch pkt))
+                                       (wr-u32 n)))))
+          (match (enc-amef-recs es nil (p/AM-AMEF-HDR-SIZE))
+            ((res/Err e) (res/Err e))
+            ((res/Ok parts) (res/Ok (bytes-concat (cons hdr parts)))))))))
+
+  ;; Decode rem AMEF records from buf and enforce exact consumption.
+  (def- dec-amef-recs ((buf str) (pos i64) (blen i64) (rem i64)
+                       (acc (list AmefRecord))) -> (res/Result (list AmefRecord) i64)
+    (cond
+      ((<= rem 0)
+       (if (= pos blen) (res/Ok (reverse acc)) (res/Err (p/AM-ERR-INVALID))))
+      ((> (+ pos 8) blen) (res/Err (p/AM-ERR-INVALID)))
+      (t
+       (let* ((eid (rd-u32 buf pos))
+              (k (rd-u8 buf (+ pos 4)))
+              (rsv (rd-u8 buf (+ pos 5)))
+              (plen (rd-u16 buf (+ pos 6)))
+              (end (+ pos 8 plen)))
+         (cond
+           ((or (< k 1) (> k 5) (not (= rsv 0)) (> end blen)) (res/Err (p/AM-ERR-INVALID)))
+           (t
+            (dec-amef-recs buf end blen (- rem 1)
+                           (cons (make-amefrecord eid k (sub buf (+ pos 8) end)) acc))))))))
+
+  ;; Decode and strictly validate an AMEF v1 wire buffer.
+  (def decode-amef ((buf str)) -> (res/Result AmefPacket i64)
+    (let ((blen (len buf)))
+      (if (or (< blen (p/AM-AMEF-HDR-SIZE)) (> blen 262144))
+        (res/Err (p/AM-ERR-INVALID))
+        (let ((magic (rd-u32 buf 0))
+              (ver (rd-u16 buf 4))
+              (flags (rd-u16 buf 6))
+              (cep (rd-u32 buf 8))
+              (cnt (rd-u32 buf 12)))
+          (cond
+            ((not (= magic (p/AM-MAGIC-AMEF))) (res/Err (p/AM-ERR-INVALID)))
+            ((not (= ver (p/AM-PROTO-VERSION))) (res/Err (p/AM-ERR-INVALID)))
+            ((not (= flags 0)) (res/Err (p/AM-ERR-INVALID)))
+            ((> cnt (p/AM-MAX-EFFECTS-LIVE)) (res/Err (p/AM-ERR-EFFECT-CAP)))
+            (t
+             (match (dec-amef-recs buf (p/AM-AMEF-HDR-SIZE) blen cnt nil)
+               ((res/Err e) (res/Err e))
+               ((res/Ok es) (res/Ok (make-amefpacket cep es))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; AMMQ v1 and AMMR v1 wire types, encoders, and decoders (24-byte header)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Single synchronous text measurement request in AMMQ v1.
+  (struct AmmqReq
+    (req-id i64)
+    (font-id i64)
+    (font-weight i64)
+    (font-size-q4 i64)
+    (max-w-q4 i64)
+    (max-lines i64)
+    (text str))
+
+  ;; Complete AMMQ v1 measurement request batch.
+  (struct AmmqPacket
+    (round i64)
+    (pending-token i64)
+    (measure-env-gen i64)
+    (reqs (list AmmqReq)))
+
+  ;; Single synchronous text measurement result in AMMR v1.
+  (struct AmmrRes
+    (req-id i64)
+    (w-q4 i64)
+    (h-q4 i64))
+
+  ;; Complete AMMR v1 measurement response batch.
+  (struct AmmrPacket
+    (round i64)
+    (pending-token i64)
+    (measure-env-gen i64)
+    (results (list AmmrRes)))
+
+  ;; Encode AMMQ request records.
+  (def- enc-ammq-reqs ((rs (list AmmqReq)) (acc (list str))) -> (res/Result (list str) i64)
+    (if (null rs)
+      (res/Ok (reverse acc))
+      (let* ((r (car rs))
+             (txt (ammqreq-text r))
+             (tlen (len txt)))
+        (cond
+          ((> tlen 65535) (res/Err (p/AM-ERR-PAYLOAD-TOO-LARGE)))
+          ((not (utf8-valid? txt)) (res/Err (p/AM-ERR-UTF8)))
+          (t
+           (let ((chunk (bytes-concat (list (wr-u32 (ammqreq-req-id r))
+                                            (wr-u16 (ammqreq-font-id r))
+                                            (wr-u16 (ammqreq-font-weight r))
+                                            (wr-i32 (ammqreq-font-size-q4 r))
+                                            (wr-i32 (ammqreq-max-w-q4 r))
+                                            (wr-u16 (ammqreq-max-lines r))
+                                            (wr-u16 tlen)
+                                            txt))))
+             (enc-ammq-reqs (cdr rs) (cons chunk acc))))))))
+
+  ;; Encode an AmmqPacket into a byte-exact AMMQ v1 buffer (24-byte aligned header).
+  (def encode-ammq ((pkt AmmqPacket)) -> (res/Result str i64)
+    (let* ((rs (ammqpacket-reqs pkt))
+           (n (len rs)))
+      (if (> n (p/AM-MAX-MEASURE-BATCH))
+        (res/Err (p/AM-ERR-MEASURE-LIMIT))
+        (let ((hdr (bytes-concat (list (wr-u32 (p/AM-MAGIC-AMMQ))
+                                       (wr-u16 (p/AM-PROTO-VERSION))
+                                       (wr-u16 (ammqpacket-round pkt))
+                                       (wr-u64 (ammqpacket-pending-token pkt))
+                                       (wr-u32 (ammqpacket-measure-env-gen pkt))
+                                       (wr-u32 n)))))
+          (match (enc-ammq-reqs rs nil)
+            ((res/Err e) (res/Err e))
+            ((res/Ok parts) (res/Ok (bytes-concat (cons hdr parts)))))))))
+
+  ;; Decode rem AMMQ records from buf and enforce exact consumption.
+  (def- dec-ammq-reqs ((buf str) (pos i64) (blen i64) (rem i64)
+                       (acc (list AmmqReq))) -> (res/Result (list AmmqReq) i64)
+    (cond
+      ((<= rem 0)
+       (if (= pos blen) (res/Ok (reverse acc)) (res/Err (p/AM-ERR-INVALID))))
+      ((> (+ pos 20) blen) (res/Err (p/AM-ERR-INVALID)))
+      (t
+       (let* ((rid (rd-u32 buf pos))
+              (fid (rd-u16 buf (+ pos 4)))
+              (fw (rd-u16 buf (+ pos 6)))
+              (fsz (rd-i32 buf (+ pos 8)))
+              (mw (rd-i32 buf (+ pos 12)))
+              (ml (rd-u16 buf (+ pos 16)))
+              (tlen (rd-u16 buf (+ pos 18)))
+              (end (+ pos 20 tlen)))
+         (if (> end blen)
+           (res/Err (p/AM-ERR-INVALID))
+           (let ((txt (sub buf (+ pos 20) end)))
+             (if (not (utf8-valid? txt))
+               (res/Err (p/AM-ERR-UTF8))
+               (dec-ammq-reqs buf end blen (- rem 1)
+                              (cons (make-ammqreq rid fid fw fsz mw ml txt) acc)))))))))
+
+  ;; Decode and strictly validate an AMMQ v1 wire buffer.
+  (def decode-ammq ((buf str)) -> (res/Result AmmqPacket i64)
+    (let ((blen (len buf)))
+      (if (< blen (p/AM-AMMQ-HDR-SIZE))
+        (res/Err (p/AM-ERR-INVALID))
+        (let ((magic (rd-u32 buf 0))
+              (ver (rd-u16 buf 4))
+              (rnd (rd-u16 buf 6))
+              (tok (rd-u64 buf 8))
+              (gen (rd-u32 buf 16))
+              (cnt (rd-u32 buf 20)))
+          (cond
+            ((not (= magic (p/AM-MAGIC-AMMQ))) (res/Err (p/AM-ERR-INVALID)))
+            ((not (= ver (p/AM-PROTO-VERSION))) (res/Err (p/AM-ERR-INVALID)))
+            ((> cnt (p/AM-MAX-MEASURE-BATCH)) (res/Err (p/AM-ERR-MEASURE-LIMIT)))
+            (t
+             (match (dec-ammq-reqs buf (p/AM-AMMQ-HDR-SIZE) blen cnt nil)
+               ((res/Err e) (res/Err e))
+               ((res/Ok rs) (res/Ok (make-ammqpacket rnd tok gen rs))))))))))
+
+  ;; Encode AMMR result records.
+  (def- enc-ammr-res ((rs (list AmmrRes)) (acc (list str))) -> (res/Result (list str) i64)
+    (if (null rs)
+      (res/Ok (reverse acc))
+      (let* ((r (car rs))
+             (w (ammrres-w-q4 r))
+             (h (ammrres-h-q4 r)))
+        (if (or (< w 0) (< h 0) (> w (p/AM-Q4-COORD-MAX)) (> h (p/AM-Q4-COORD-MAX)))
+          (res/Err (p/AM-ERR-OVERFLOW))
+          (enc-ammr-res (cdr rs)
+                        (cons (bytes-concat (list (wr-u32 (ammrres-req-id r))
+                                                  (wr-i32 w) (wr-i32 h)))
+                              acc))))))
+
+  ;; Encode an AmmrPacket into a byte-exact AMMR v1 buffer (24-byte aligned header).
+  (def encode-ammr ((pkt AmmrPacket)) -> (res/Result str i64)
+    (let* ((rs (ammrpacket-results pkt))
+           (n (len rs)))
+      (if (> n (p/AM-MAX-MEASURE-BATCH))
+        (res/Err (p/AM-ERR-MEASURE-LIMIT))
+        (let ((hdr (bytes-concat (list (wr-u32 (p/AM-MAGIC-AMMR))
+                                       (wr-u16 (p/AM-PROTO-VERSION))
+                                       (wr-u16 (ammrpacket-round pkt))
+                                       (wr-u64 (ammrpacket-pending-token pkt))
+                                       (wr-u32 (ammrpacket-measure-env-gen pkt))
+                                       (wr-u32 n)))))
+          (match (enc-ammr-res rs nil)
+            ((res/Err e) (res/Err e))
+            ((res/Ok parts) (res/Ok (bytes-concat (cons hdr parts)))))))))
+
+  ;; Decode rem AMMR records from buf and enforce exact consumption.
+  (def- dec-ammr-res ((buf str) (pos i64) (blen i64) (rem i64)
+                      (acc (list AmmrRes))) -> (res/Result (list AmmrRes) i64)
+    (cond
+      ((<= rem 0)
+       (if (= pos blen) (res/Ok (reverse acc)) (res/Err (p/AM-ERR-INVALID))))
+      ((> (+ pos 12) blen) (res/Err (p/AM-ERR-INVALID)))
+      (t
+       (let ((rid (rd-u32 buf pos))
+             (w (rd-i32 buf (+ pos 4)))
+             (h (rd-i32 buf (+ pos 8))))
+         (if (or (< w 0) (< h 0) (> w (p/AM-Q4-COORD-MAX)) (> h (p/AM-Q4-COORD-MAX)))
+           (res/Err (p/AM-ERR-OVERFLOW))
+           (dec-ammr-res buf (+ pos 12) blen (- rem 1)
+                         (cons (make-ammrres rid w h) acc)))))))
+
+  ;; Decode and strictly validate an AMMR v1 wire buffer.
+  (def decode-ammr ((buf str)) -> (res/Result AmmrPacket i64)
+    (let ((blen (len buf)))
+      (if (< blen (p/AM-AMMR-HDR-SIZE))
+        (res/Err (p/AM-ERR-INVALID))
+        (let ((magic (rd-u32 buf 0))
+              (ver (rd-u16 buf 4))
+              (rnd (rd-u16 buf 6))
+              (tok (rd-u64 buf 8))
+              (gen (rd-u32 buf 16))
+              (cnt (rd-u32 buf 20)))
+          (cond
+            ((not (= magic (p/AM-MAGIC-AMMR))) (res/Err (p/AM-ERR-INVALID)))
+            ((not (= ver (p/AM-PROTO-VERSION))) (res/Err (p/AM-ERR-INVALID)))
+            ((> cnt (p/AM-MAX-MEASURE-BATCH)) (res/Err (p/AM-ERR-MEASURE-LIMIT)))
+            (t
+             (match (dec-ammr-res buf (p/AM-AMMR-HDR-SIZE) blen cnt nil)
+               ((res/Err e) (res/Err e))
+               ((res/Ok rs) (res/Ok (make-ammrpacket rnd tok gen rs))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; AMST v1 canonical closure-free state serialization (bounded depth/nodes)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Tagged value tree covering all 8 AMST v1 state value shapes.
+  (data AmstVal
+    (AmstNil)
+    (AmstBool (v bool))
+    (AmstI59 (v i64))
+    (AmstUtf8 (v str))
+    (AmstList (items (list AmstVal)))
+    (AmstVec (items (list AmstVal)))
+    (AmstStruct (type-name str) (fields (list (pair str AmstVal))))
+    (AmstAdt (type-name str) (ctor-name str) (fields (list AmstVal))))
+
+  ;; Complete AMST v1 state packet.
+  (struct AmstPacket
+    (schema-hash i64)
+    (schema-desc str)
+    (val AmstVal))
+
+  ;; Encode a list of AmstVal elements while threading node and byte counters.
+  (def- enc-amst-list ((xs (list AmstVal)) (depth i64) (nodes i64) (bytes i64)
+                      (acc (list str))) -> (res/Result (tuple (list str) i64 i64) i64)
+    (if (null xs)
+      (res/Ok (vec (reverse acc) nodes bytes))
+      (match (enc-amst-val (car xs) depth nodes bytes)
+        ((res/Err e) (res/Err e))
+        ((res/Ok tup)
+         (enc-amst-list (cdr xs) depth (at tup 1) (at tup 2) (cons (at tup 0) acc))))))
+
+  ;; Encode struct (name . val) fields while threading node and byte counters.
+  (def- enc-amst-fields ((fs (list (pair str AmstVal))) (depth i64) (nodes i64) (bytes i64)
+                        (acc (list str))) -> (res/Result (tuple (list str) i64 i64) i64)
+    (if (null fs)
+      (res/Ok (vec (reverse acc) nodes bytes))
+      (let* ((f (car fs))
+             (fname (car f))
+             (flen (len fname)))
+        (cond
+          ((> flen 65535) (res/Err (p/AM-ERR-STATE-TOO-LARGE)))
+          ((not (utf8-valid? fname)) (res/Err (p/AM-ERR-UTF8)))
+          ((> (+ bytes 2 flen) 4194304) (res/Err (p/AM-ERR-STATE-TOO-LARGE)))
+          (t
+           (match (enc-amst-val (cdr f) depth nodes (+ bytes 2 flen))
+             ((res/Err e) (res/Err e))
+             ((res/Ok tup)
+              (let ((chunk (bytes-concat (list (wr-u16 flen) fname (at tup 0)))))
+                (enc-amst-fields (cdr fs) depth (at tup 1) (at tup 2) (cons chunk acc))))))))))
+
+  ;; Encode one AmstVal with bounded depth <= 64, nodes <= 100000, bytes <= 4 MiB.
+  (def- enc-amst-val ((v AmstVal) (depth i64) (nodes i64) (bytes i64)) -> (res/Result (tuple str i64 i64) i64)
+    (let ((n1 (+ nodes 1)))
+      (cond
+        ((> depth 64) (res/Err (p/AM-ERR-STATE-TOO-LARGE)))
+        ((> n1 100000) (res/Err (p/AM-ERR-STATE-TOO-LARGE)))
+        (t
+         (match v
+           ((AmstNil)
+            (if (> (+ bytes 1) 4194304)
+              (res/Err (p/AM-ERR-STATE-TOO-LARGE))
+              (res/Ok (vec (wr-u8 (p/AMST-TAG-NIL)) n1 (+ bytes 1)))))
+           ((AmstBool b)
+            (if (> (+ bytes 2) 4194304)
+              (res/Err (p/AM-ERR-STATE-TOO-LARGE))
+              (res/Ok (vec (cat (wr-u8 (p/AMST-TAG-BOOL)) (wr-u8 (if b 1 0))) n1 (+ bytes 2)))))
+           ((AmstI59 x)
+            (cond
+              ((not (p/am-i-mob-in-range x)) (res/Err (p/AM-ERR-OVERFLOW)))
+              ((> (+ bytes 9) 4194304) (res/Err (p/AM-ERR-STATE-TOO-LARGE)))
+              (t (res/Ok (vec (cat (wr-u8 (p/AMST-TAG-I59)) (wr-i64 x)) n1 (+ bytes 9))))))
+           ((AmstUtf8 s)
+            (let ((slen (len s)))
+              (cond
+                ((not (utf8-valid? s)) (res/Err (p/AM-ERR-UTF8)))
+                ((> (+ bytes 5 slen) 4194304) (res/Err (p/AM-ERR-STATE-TOO-LARGE)))
+                (t (res/Ok (vec (bytes-concat (list (wr-u8 (p/AMST-TAG-UTF8)) (wr-u32 slen) s))
+                                n1 (+ bytes 5 slen)))))))
+           ((AmstList items)
+            (let ((cnt (len items)))
+              (if (> (+ bytes 5) 4194304)
+                (res/Err (p/AM-ERR-STATE-TOO-LARGE))
+                (match (enc-amst-list items (+ depth 1) n1 (+ bytes 5) nil)
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok tup)
+                   (res/Ok (vec (bytes-concat (cons (wr-u8 (p/AMST-TAG-LIST))
+                                                    (cons (wr-u32 cnt) (at tup 0))))
+                                (at tup 1) (at tup 2))))))))
+           ((AmstVec items)
+            (let ((cnt (len items)))
+              (if (> (+ bytes 5) 4194304)
+                (res/Err (p/AM-ERR-STATE-TOO-LARGE))
+                (match (enc-amst-list items (+ depth 1) n1 (+ bytes 5) nil)
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok tup)
+                   (res/Ok (vec (bytes-concat (cons (wr-u8 (p/AMST-TAG-VEC))
+                                                    (cons (wr-u32 cnt) (at tup 0))))
+                                (at tup 1) (at tup 2))))))))
+           ((AmstStruct tname fields)
+            (let ((tlen (len tname))
+                  (fcnt (len fields)))
+              (cond
+                ((or (> tlen 65535) (> fcnt 65535)) (res/Err (p/AM-ERR-STATE-TOO-LARGE)))
+                ((not (utf8-valid? tname)) (res/Err (p/AM-ERR-UTF8)))
+                ((> (+ bytes 5 tlen) 4194304) (res/Err (p/AM-ERR-STATE-TOO-LARGE)))
+                (t
+                 (match (enc-amst-fields fields (+ depth 1) n1 (+ bytes 5 tlen) nil)
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok tup)
+                    (res/Ok (vec (bytes-concat
+                                   (cons (wr-u8 (p/AMST-TAG-STRUCT))
+                                         (cons (wr-u16 tlen)
+                                               (cons tname
+                                                     (cons (wr-u16 fcnt) (at tup 0))))))
+                                 (at tup 1) (at tup 2)))))))))
+           ((AmstAdt tname cname fields)
+            (let ((tlen (len tname))
+                  (clen (len cname))
+                  (fcnt (len fields)))
+              (cond
+                ((or (> tlen 65535) (> clen 65535) (> fcnt 65535))
+                 (res/Err (p/AM-ERR-STATE-TOO-LARGE)))
+                ((or (not (utf8-valid? tname)) (not (utf8-valid? cname)))
+                 (res/Err (p/AM-ERR-UTF8)))
+                ((> (+ bytes 7 tlen clen) 4194304) (res/Err (p/AM-ERR-STATE-TOO-LARGE)))
+                (t
+                 (match (enc-amst-list fields (+ depth 1) n1 (+ bytes 7 tlen clen) nil)
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok tup)
+                    (res/Ok (vec (bytes-concat
+                                   (cons (wr-u8 (p/AMST-TAG-ADT))
+                                         (cons (wr-u16 tlen)
+                                               (cons tname
+                                                     (cons (wr-u16 clen)
+                                                           (cons cname
+                                                                 (cons (wr-u16 fcnt) (at tup 0))))))))
+                                 (at tup 1) (at tup 2))))))))))))))
+
+  ;; Encode an AmstPacket into a byte-exact AMST v1 buffer with bounded traversal.
+  (def encode-amst ((pkt AmstPacket)) -> (res/Result str i64)
+    (let* ((desc (amstpacket-schema-desc pkt))
+           (dlen (len desc))
+           (base (+ (p/AM-AMST-HDR-SIZE) 4 dlen)))
+      (cond
+        ((not (utf8-valid? desc)) (res/Err (p/AM-ERR-UTF8)))
+        ((> base 4194304) (res/Err (p/AM-ERR-STATE-TOO-LARGE)))
+        (t
+         (match (enc-amst-val (amstpacket-val pkt) 0 0 base)
+           ((res/Err e) (res/Err e))
+           ((res/Ok tup)
+            (res/Ok (bytes-concat (list (wr-u32 (p/AM-MAGIC-AMST))
+                                        (wr-u16 (p/AM-PROTO-VERSION))
+                                        (wr-u16 0)
+                                        (wr-u64 (amstpacket-schema-hash pkt))
+                                        (wr-u32 dlen)
+                                        desc
+                                        (at tup 0))))))))))
+
+  ;; Decode rem AmstVal items from buf while tracking depth and node count.
+  (def- dec-amst-list ((buf str) (pos i64) (blen i64) (rem i64) (depth i64) (nodes i64)
+                      (acc (list AmstVal))) -> (res/Result (tuple (list AmstVal) i64 i64) i64)
+    (if (<= rem 0)
+      (res/Ok (vec (reverse acc) pos nodes))
+      (match (dec-amst-val buf pos blen depth nodes)
+        ((res/Err e) (res/Err e))
+        ((res/Ok tup)
+         (dec-amst-list buf (at tup 1) blen (- rem 1) depth (at tup 2) (cons (at tup 0) acc))))))
+
+  ;; Decode rem struct (name . val) fields from buf.
+  (def- dec-amst-fields ((buf str) (pos i64) (blen i64) (rem i64) (depth i64) (nodes i64)
+                        (acc (list (pair str AmstVal)))) -> (res/Result (tuple (list (pair str AmstVal)) i64 i64) i64)
+    (cond
+      ((<= rem 0) (res/Ok (vec (reverse acc) pos nodes)))
+      ((> (+ pos 2) blen) (res/Err (p/AM-ERR-INVALID)))
+      (t
+       (let* ((flen (rd-u16 buf pos))
+              (nend (+ pos 2 flen)))
+         (if (> nend blen)
+           (res/Err (p/AM-ERR-INVALID))
+           (let ((fname (sub buf (+ pos 2) nend)))
+             (if (not (utf8-valid? fname))
+               (res/Err (p/AM-ERR-UTF8))
+               (match (dec-amst-val buf nend blen depth nodes)
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok tup)
+                  (dec-amst-fields buf (at tup 1) blen (- rem 1) depth (at tup 2)
+                                   (cons (cons fname (at tup 0)) acc)))))))))))
+
+  ;; Decode one AmstVal from buf at pos enforcing depth <= 64 and nodes <= 100000.
+  (def- dec-amst-val ((buf str) (pos i64) (blen i64) (depth i64) (nodes i64)) -> (res/Result (tuple AmstVal i64 i64) i64)
+    (let ((n1 (+ nodes 1)))
+      (cond
+        ((> depth 64) (res/Err (p/AM-ERR-STATE-TOO-LARGE)))
+        ((> n1 100000) (res/Err (p/AM-ERR-STATE-TOO-LARGE)))
+        ((>= pos blen) (res/Err (p/AM-ERR-INVALID)))
+        (t
+         (let ((tag (rd-u8 buf pos))
+               (p1 (+ pos 1)))
+           (cond
+             ((= tag (p/AMST-TAG-NIL))
+              (res/Ok (vec (AmstNil) p1 n1)))
+             ((= tag (p/AMST-TAG-BOOL))
+              (if (>= p1 blen)
+                (res/Err (p/AM-ERR-INVALID))
+                (let ((b (rd-u8 buf p1)))
+                  (if (or (= b 0) (= b 1))
+                    (res/Ok (vec (AmstBool (= b 1)) (+ p1 1) n1))
+                    (res/Err (p/AM-ERR-INVALID))))))
+             ((= tag (p/AMST-TAG-I59))
+              (if (> (+ p1 8) blen)
+                (res/Err (p/AM-ERR-INVALID))
+                (let ((x (rd-i64 buf p1)))
+                  (if (not (p/am-i-mob-in-range x))
+                    (res/Err (p/AM-ERR-OVERFLOW))
+                    (res/Ok (vec (AmstI59 x) (+ p1 8) n1))))))
+             ((= tag (p/AMST-TAG-UTF8))
+              (if (> (+ p1 4) blen)
+                (res/Err (p/AM-ERR-INVALID))
+                (let* ((slen (rd-u32 buf p1))
+                       (end (+ p1 4 slen)))
+                  (if (> end blen)
+                    (res/Err (p/AM-ERR-INVALID))
+                    (let ((s (sub buf (+ p1 4) end)))
+                      (if (not (utf8-valid? s))
+                        (res/Err (p/AM-ERR-UTF8))
+                        (res/Ok (vec (AmstUtf8 s) end n1))))))))
+             ((= tag (p/AMST-TAG-LIST))
+              (if (> (+ p1 4) blen)
+                (res/Err (p/AM-ERR-INVALID))
+                (let ((cnt (rd-u32 buf p1)))
+                  (match (dec-amst-list buf (+ p1 4) blen cnt (+ depth 1) n1 nil)
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok tup) (res/Ok (vec (AmstList (at tup 0)) (at tup 1) (at tup 2))))))))
+             ((= tag (p/AMST-TAG-VEC))
+              (if (> (+ p1 4) blen)
+                (res/Err (p/AM-ERR-INVALID))
+                (let ((cnt (rd-u32 buf p1)))
+                  (match (dec-amst-list buf (+ p1 4) blen cnt (+ depth 1) n1 nil)
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok tup) (res/Ok (vec (AmstVec (at tup 0)) (at tup 1) (at tup 2))))))))
+             ((= tag (p/AMST-TAG-STRUCT))
+              (if (> (+ p1 2) blen)
+                (res/Err (p/AM-ERR-INVALID))
+                (let* ((tlen (rd-u16 buf p1))
+                       (tend (+ p1 2 tlen)))
+                  (if (> (+ tend 2) blen)
+                    (res/Err (p/AM-ERR-INVALID))
+                    (let ((tname (sub buf (+ p1 2) tend))
+                          (fcnt (rd-u16 buf tend)))
+                      (if (not (utf8-valid? tname))
+                        (res/Err (p/AM-ERR-UTF8))
+                        (match (dec-amst-fields buf (+ tend 2) blen fcnt (+ depth 1) n1 nil)
+                          ((res/Err e) (res/Err e))
+                          ((res/Ok tup)
+                           (res/Ok (vec (AmstStruct tname (at tup 0))
+                                        (at tup 1) (at tup 2)))))))))))
+             ((= tag (p/AMST-TAG-ADT))
+              (if (> (+ p1 2) blen)
+                (res/Err (p/AM-ERR-INVALID))
+                (let* ((tlen (rd-u16 buf p1))
+                       (tend (+ p1 2 tlen)))
+                  (if (> (+ tend 2) blen)
+                    (res/Err (p/AM-ERR-INVALID))
+                    (let* ((tname (sub buf (+ p1 2) tend))
+                           (clen (rd-u16 buf tend))
+                           (cend (+ tend 2 clen)))
+                      (if (> (+ cend 2) blen)
+                        (res/Err (p/AM-ERR-INVALID))
+                        (let ((cname (sub buf (+ tend 2) cend))
+                              (fcnt (rd-u16 buf cend)))
+                          (if (or (not (utf8-valid? tname)) (not (utf8-valid? cname)))
+                            (res/Err (p/AM-ERR-UTF8))
+                            (match (dec-amst-list buf (+ cend 2) blen fcnt (+ depth 1) n1 nil)
+                              ((res/Err e) (res/Err e))
+                              ((res/Ok tup)
+                               (res/Ok (vec (AmstAdt tname cname (at tup 0))
+                                            (at tup 1) (at tup 2)))))))))))))
+             (t (res/Err (p/AM-ERR-INVALID)))))))))
+
+  ;; Decode and strictly validate an AMST v1 wire buffer.
+  (def decode-amst ((buf str)) -> (res/Result AmstPacket i64)
+    (let ((blen (len buf)))
+      (if (or (< blen (+ (p/AM-AMST-HDR-SIZE) 4)) (> blen 4194304))
+        (res/Err (p/AM-ERR-INVALID))
+        (let* ((magic (rd-u32 buf 0))
+               (ver (rd-u16 buf 4))
+               (rsv (rd-u16 buf 6))
+               (shash (rd-u64 buf 8))
+               (dlen (rd-u32 buf 16))
+               (dend (+ 20 dlen)))
+          (cond
+            ((not (= magic (p/AM-MAGIC-AMST))) (res/Err (p/AM-ERR-INVALID)))
+            ((not (= ver (p/AM-PROTO-VERSION))) (res/Err (p/AM-ERR-INVALID)))
+            ((not (= rsv 0)) (res/Err (p/AM-ERR-INVALID)))
+            ((> dend blen) (res/Err (p/AM-ERR-INVALID)))
+            (t
+             (let ((desc (sub buf 20 dend)))
+               (if (not (utf8-valid? desc))
+                 (res/Err (p/AM-ERR-UTF8))
+                 (match (dec-amst-val buf dend blen 0 0)
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok tup)
+                    (if (= (at tup 1) blen)
+                      (res/Ok (make-amstpacket shash desc (at tup 0)))
+                      (res/Err (p/AM-ERR-INVALID))))))))))))))

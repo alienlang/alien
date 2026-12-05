@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 654 fns, 0 structs | 317 effectful]
+// [Alien pure view (rust) | 660 fns, 0 structs | 317 effectful]
 // effects: sys-exec=118, spawn=14, io=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -1239,29 +1239,57 @@ pub fn xat_eff_param_valid_p(nm: Val) -> Val {
 }
 
 /// Validate that a generic header tail is a proper list of distinct non-reserved type (and optionally effect) parameters.
-pub fn xat_tparams_valid_p(tps: Val, seen: Val, allow_eff: Val) -> Val {
+/// Validate a generic header's type-parameter list: plain names, `!eff` variables when enabled, and Wave-T9C
+/// `(a Trait ...)` trait-constraint entries when `allow-con` is set (never on struct/data/type headers).
+pub fn xat_tparams_valid_p(tps: Val, seen: Val, allow_eff: Val, allow_con: Val) -> Val {
     if tps.is_none() {
         true
+    } else if (pairp(tps) && pairp(head(tps)) && al_truthy(allow_con)) {
+        let ent = head(tps);
+        if (xat_proper_list_p(ent).is_none() ||
+            pairp(tail(ent)).is_none() ||
+            xat_syms_nonempty_p(ent).is_none()) {
+            None
+        } else {
+            let nm = string_downcase(head(ent).to_string());
+            if ((nm == "t") || seen.contains_key(nm) || (al_at(nm, 0) == 33)) {
+                None
+            } else {
+                xat_tparams_valid_p(tail(tps), map_put(seen, nm, true), allow_eff, allow_con)
+            }
+        }
     } else if (pairp(tps) && (!head(tps).is_none()) && symbolp(head(tps))) {
         let nm = string_downcase(head(tps).to_string());
         if ((nm == "t") || seen.contains_key(nm)) {
             None
         } else if ((nm.len() > 0) && (al_at(nm, 0) == 33)) {
             if (al_truthy(allow_eff) && al_truthy(xat_eff_param_valid_p(nm))) {
-                xat_tparams_valid_p(tail(tps), map_put(seen, nm, true), allow_eff)
+                xat_tparams_valid_p(tail(tps), map_put(seen, nm, true), allow_eff, allow_con)
             } else {
                 None
             }
         } else {
-            xat_tparams_valid_p(tail(tps), map_put(seen, nm, true), allow_eff)
+            xat_tparams_valid_p(tail(tps), map_put(seen, nm, true), allow_eff, allow_con)
         }
     } else {
         None
     }
 }
 
-/// Extract the defined symbol from a plain `name` or generic `(name tp1 ...)` header, allowing `!eff` vars when enabled.
-pub fn xat_hdr_sym(hdr: Val, allow_eff: Val) -> Val {
+/// Check that every element of a list is a non-nil symbol (a trait-constraint entry carries only names).
+pub fn xat_syms_nonempty_p(xs: Val) -> Val {
+    if xs.is_none() {
+        true
+    } else if (pairp(xs) && (!head(xs).is_none()) && symbolp(head(xs))) {
+        xat_syms_nonempty_p(tail(xs))
+    } else {
+        None
+    }
+}
+
+/// Extract the defined symbol from a plain `name` or generic `(name tp1 ...)` header, allowing `!eff` vars and
+/// trait constraints when enabled.
+pub fn xat_hdr_sym(hdr: Val, allow_eff: Val, allow_con: Val) -> Val {
     if ((!hdr.is_none()) && symbolp(hdr) && (!(string_downcase(hdr.to_string()) == "t"))) {
         hdr
     } else if (pairp(hdr) &&
@@ -1269,22 +1297,23 @@ pub fn xat_hdr_sym(hdr: Val, allow_eff: Val) -> Val {
         symbolp(head(hdr)) &&
         (!(string_downcase(head(hdr).to_string()) == "t")) &&
         pairp(tail(hdr)) &&
-        al_truthy(xat_tparams_valid_p(tail(hdr), HashMap::new(), allow_eff))) {
+        al_truthy(xat_tparams_valid_p(tail(hdr), HashMap::new(), allow_eff, allow_con))) {
         head(hdr)
     } else {
         None
     }
 }
 
-/// Extract the defined symbol from a `def`/`defun` header, allowing valid `!`-prefixed effect parameters.
+/// Extract the defined symbol from a `def`/`defun` header, allowing valid `!`-prefixed effect parameters and
+/// Wave-T9C `(a Trait ...)` constrained type parameters.
 pub fn xat_def_hdr_sym(hdr: Val) -> Val {
-    xat_hdr_sym(hdr, true)
+    xat_hdr_sym(hdr, true, true)
 }
 
-/// Extract the defined symbol from a `type`/`struct`/`data` header, allowing Wave-T9B `!e` effect parameters
-/// (concrete capability and uniqueness sigils stay rejected by xat-eff-param-valid-p).
+/// Extract the defined symbol from a `type`/`struct`/`data`/`trait` header, allowing Wave-T9B `!e` effect parameters
+/// (concrete capability and uniqueness sigils stay rejected by xat-eff-param-valid-p; constraints are def-only).
 pub fn xat_type_hdr_sym(hdr: Val) -> Val {
-    xat_hdr_sym(hdr, true)
+    xat_hdr_sym(hdr, true, None)
 }
 
 /// Collect type-parameter names from a generic `(name tp1 ...)` header into a lookup map for struct-field disambiguation.
@@ -1292,11 +1321,7 @@ pub fn xat_hdr_tparams_map_loop(tps: Val, acc: Val) -> Val {
     if pairp(tps).is_none() {
         acc
     } else {
-        xat_hdr_tparams_map_loop(tail(tps), if ((!head(tps).is_none()) && symbolp(head(tps))) {
-            map_put(acc, string_downcase(head(tps).to_string()), true)
-        } else {
-            acc
-        })
+        xat_hdr_tparams_map_loop(tail(tps), (if ((!head(tps).is_none()) && symbolp(head(tps))) { map_put(acc, string_downcase(head(tps).to_string()), true) } else { (if (pairp(head(tps)) && (!head(head(tps)).is_none()) && symbolp(head(head(tps)))) { map_put(acc, string_downcase(head(head(tps)).to_string()), true) } else { acc }) }))
     }
 }
 
@@ -1656,6 +1681,22 @@ pub fn xat_defun_body(f: Val) -> Val {
     xat_strip_contracts(xat_strip_cap(body0))
 }
 
+/// Register each Wave-T9C trait method signature `(m ((x a) ...) -> T)` as a callable name with its arity, so
+/// calls that dispatch through the trait are neither unbound nor mis-arity in the static audit.
+pub fn xat_add_trait_methods(sigs: Val, arities: Val, names: Val) -> Val {
+    if pairp(sigs).is_none() {
+        (arities, names)
+    } else {
+        let sg = head(sigs);
+        if (pairp(sg) && (!head(sg).is_none()) && symbolp(head(sg)) && pairp(tail(sg))) {
+            let (ar, _var) = xat_params_fixed_arity(head(tail(sg)), 0);
+            xat_add_trait_methods(tail(sigs), map_put(arities, head(sg).to_string(), ar), cons(head(sg).to_string(), names))
+        } else {
+            xat_add_trait_methods(tail(sigs), arities, names)
+        }
+    }
+}
+
 /// Collect declared arities and symbol names for all top-level functions and structs in the compiler source.
 pub fn xat_collect_arities_loop(forms: Val, arities: Val, names: Val, tdecls: Val) -> Val {
     if pairp(forms).is_none() {
@@ -1674,6 +1715,12 @@ pub fn xat_collect_arities_loop(forms: Val, arities: Val, names: Val, tdecls: Va
                 } else {
                     xat_collect_arities_loop(tail(forms), arities, names, tdecls)
                 }
+            } else if (al_eq(head(f), sym("trait")) &&
+                pairp(tail(f)) &&
+                pairp(tail(tail(f))) &&
+                (!xat_type_hdr_sym(head(tail(f))).is_none())) {
+                let (a1, n1) = xat_add_trait_methods(tail(tail(f)), arities, names);
+                xat_collect_arities_loop(tail(forms), a1, n1, tdecls)
             } else if (al_truthy(xat_is_struct_head(head(f))) && pairp(tail(f))) {
                 let hsym = xat_type_hdr_sym(head(tail(f)));
                 if (!hsym.is_none()) {
@@ -1716,6 +1763,13 @@ pub fn xat_collect_type_names_loop(forms: Val, acc: Val) -> Val {
                     xat_collect_type_names_loop(tail(forms), acc)
                 }
             } else if (al_truthy(xat_is_struct_head(head(f))) && pairp(tail(f))) {
+                let hsym = xat_type_hdr_sym(head(tail(f)));
+                if (!hsym.is_none()) {
+                    xat_collect_type_names_loop(tail(forms), cons(string_downcase(hsym.to_string()), acc))
+                } else {
+                    xat_collect_type_names_loop(tail(forms), acc)
+                }
+            } else if (al_eq(head(f), sym("trait")) && pairp(tail(f))) {
                 let hsym = xat_type_hdr_sym(head(tail(f)));
                 if (!hsym.is_none()) {
                     xat_collect_type_names_loop(tail(forms), cons(string_downcase(hsym.to_string()), acc))
@@ -2230,11 +2284,100 @@ pub fn xat_static_audit_loop(forms: Val, arities: Val, builtins: Val, specials: 
                 } else {
                     xat_static_audit_loop(tail(forms), arities, builtins, specials, cons("data:bad_hdr", issues))
                 }
+            } else if al_eq(head(f), sym("trait")) {
+                if (pairp(tail(f)) &&
+                    pairp(head(tail(f))) &&
+                    (!xat_type_hdr_sym(head(tail(f))).is_none()) &&
+                    pairp(tail(tail(f))) &&
+                    al_truthy(xat_trait_sigs_ok_p(tail(tail(f))))) {
+                    xat_static_audit_loop(tail(forms), arities, builtins, specials, issues)
+                } else {
+                    xat_static_audit_loop(tail(forms), arities, builtins, specials, cons("trait:bad_hdr", issues))
+                }
+            } else if al_eq(head(f), sym("impl")) {
+                if (pairp(tail(f)) &&
+                    pairp(head(tail(f))) &&
+                    (xat_list_len(head(tail(f))) == 2) &&
+                    (!head(head(tail(f))).is_none()) &&
+                    symbolp(head(head(tail(f)))) &&
+                    (!head(tail(head(tail(f)))).is_none()) &&
+                    symbolp(head(tail(head(tail(f))))) &&
+                    pairp(tail(tail(f)))) {
+                    xat_static_audit_loop(tail(forms), arities, builtins, specials, xat_audit_impl_clauses(tail(tail(f)), arities, builtins, specials, issues))
+                } else {
+                    xat_static_audit_loop(tail(forms), arities, builtins, specials, cons("impl:bad_hdr", issues))
+                }
             } else {
                 xat_static_audit_loop(tail(forms), arities, builtins, specials, issues)
             }
         } else {
             xat_static_audit_loop(tail(forms), arities, builtins, specials, issues)
+        }
+    }
+}
+
+/// Audit the method clauses of a Wave-T9C impl declaration exactly like top-level defs: typed parameters bind the
+/// body scope, bodies must be proper lists, and every callee must be a known definition or builtin.
+pub fn xat_audit_impl_clauses(cls: Val, arities: Val, builtins: Val, specials: Val, issues: Val) -> Val {
+    if pairp(cls).is_none() {
+        issues
+    } else {
+        let f = head(cls);
+        if (pairp(f) &&
+            symbolp(head(f)) &&
+            al_truthy(xat_is_defun_head(head(f))) &&
+            pairp(tail(f)) &&
+            pairp(tail(tail(f))) &&
+            pairp(tail(tail(tail(f)))) &&
+            (!xat_def_hdr_sym(head(tail(f))).is_none())) {
+            let fn_ = xat_def_hdr_sym(head(tail(f))).to_string();
+            let (b0, iss0) = xat_audit_params(nth(2, f), HashMap::new(), fn_, issues);
+            let body = xat_defun_body(f);
+            let iss0b = (if al_truthy(xat_proper_list_p(body)) { iss0 } else { cons(concat(fn_, ":bad_body"), iss0) });
+            let stk = xat_push_same_bound(body, b0, None);
+            xat_audit_impl_clauses(tail(cls), arities, builtins, specials, xat_audit_walk(fn_, stk, arities, builtins, specials, iss0b))
+        } else {
+            xat_audit_impl_clauses(tail(cls), arities, builtins, specials, cons("impl:bad_method", issues))
+        }
+    }
+}
+
+/// Validate the `(m ((x a) ...) -> T [!eff])` shape of every trait method signature.
+pub fn xat_trait_sigs_ok_p(sigs: Val) -> Val {
+    if sigs.is_none() {
+        true
+    } else if (!pairp(sigs)) {
+        None
+    } else {
+        let sg = head(sigs);
+        if pairp(sg) {
+            if al_truthy(xat_proper_list_p(sg)) {
+                if (!head(sg).is_none()) {
+                    if symbolp(head(sg)) {
+                        if pairp(tail(sg)) {
+                            if al_truthy(xat_proper_list_p(head(tail(sg)))) {
+                                if pairp(head(tail(sg))) {
+                                    (if (xat_list_len(sg) >= 4) { xat_trait_sigs_ok_p(tail(sigs)) } else { None })
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
         }
     }
 }
@@ -2389,12 +2532,43 @@ pub fn xat_tr_walk(fn_: Val, stk: Val) -> Val {
 }
 
 /// Collect all compiler functions that violate the 100% self-tail-recursion Stage-0 invariant.
+/// Audit the method clauses of an impl declaration for direct non-tail self-recursion, like any top-level def.
+pub fn xat_tr_impl_clauses(cls: Val, bad: Val) -> Val {
+    if pairp(cls).is_none() {
+        bad
+    } else {
+        let f = head(cls);
+        if (pairp(f) &&
+            symbolp(head(f)) &&
+            al_truthy(xat_is_defun_head(head(f))) &&
+            pairp(tail(f)) &&
+            (!xat_def_hdr_sym(head(tail(f))).is_none())) {
+            let fn_ = xat_def_hdr_sym(head(tail(f))).to_string();
+            let body = xat_defun_body(f);
+            xat_tr_impl_clauses(tail(cls), if al_truthy(xat_tr_walk(fn_, xat_tr_push_seq(body, true, None))) {
+                cons(fn_, bad)
+            } else {
+                bad
+            })
+        } else {
+            xat_tr_impl_clauses(tail(cls), bad)
+        }
+    }
+}
+
+/// Collect all compiler functions that violate the 100% self-tail-recursion Stage-0 invariant, impl methods included.
 pub fn xat_audit_tail_rec_loop(forms: Val, bad: Val) -> Val {
     if forms.is_none() {
         reverse(bad)
     } else {
         let f = head(forms);
-        if (pairp(f) && symbolp(head(f)) && al_truthy(xat_is_defun_head(head(f))) && pairp(tail(f))) {
+        if (pairp(f) &&
+            symbolp(head(f)) &&
+            al_eq(head(f), sym("impl")) &&
+            pairp(tail(f)) &&
+            pairp(tail(tail(f)))) {
+            xat_audit_tail_rec_loop(tail(forms), xat_tr_impl_clauses(tail(tail(f)), bad))
+        } else if (pairp(f) && symbolp(head(f)) && al_truthy(xat_is_defun_head(head(f))) && pairp(tail(f))) {
             let hsym = xat_def_hdr_sym(head(tail(f)));
             if hsym.is_none() {
                 xat_audit_tail_rec_loop(tail(forms), bad)
@@ -2925,6 +3099,55 @@ pub fn xat_phase0_t9b_selfcheck() -> Val {
     }
 }
 
+/// Verify the Phase 0 auditor handles Wave-T9C forms (trait declarations, impl method clauses, and
+/// trait-constrained generic def headers) while still catching body bugs, non-tail impl recursion, and
+/// malformed trait/impl declarations.
+pub fn xat_phase0_t9c_selfcheck() -> Val {
+    let ok_src = concat("(trait (xa-t9c-ord a) (xa-t9c-cmp ((x a) (y a)) -> i64))\n", "(trait (xa-t9c-show b) (xa-t9c-shw ((x b)) -> str))\n", "(impl (xa-t9c-ord i64)\n", "  (def xa-t9c-cmp ((x i64) (y i64)) -> i64 (if (fx< x y) -1 1)))\n", "(impl (xa-t9c-show sym)\n", "  (def xa-t9c-shw ((x sym)) -> str (str x)))\n", "(def (xa-t9c-max (a xa-t9c-ord) (b xa-t9c-show) !e) ((x a) (y a) (tg b)) -> str !e\n", "  (cat (xa-t9c-shw tg) (str (if (fx> (xa-t9c-cmp x y) 0) x y))))\n");
+    let ok_forms = xa_std_parse_lisp(ok_src);
+    let ok_tnames = xat_collect_type_names_loop(ok_forms, None);
+    let ok_tdecls = xat_map_put_list(HashMap::new(), ok_tnames);
+    let bad_body_forms = xa_std_parse_lisp(concat("(trait (xa-t9c-ord a) (xa-t9c-cmp ((x a) (y a)) -> i64))\n", "(impl (xa-t9c-ord i64)\n", "  (def xa-t9c-cmp ((x i64) (y i64)) -> i64 (fx+ x qq)))\n", "(def xa-t9c-call ((x i64)) -> i64 (xa-t9c-cmp x))\n"));
+    let bad_tr_forms = xa_std_parse_lisp(concat("(trait (xa-t9c-num a) (xa-t9c-dbl ((x a)) -> a))\n", "(impl (xa-t9c-num i64)\n", "  (def xa-t9c-dbl ((x i64)) -> i64 (if (fx= x 0) 0 (fx+ 1 (xa-t9c-dbl (fx- x 1))))))\n"));
+    let bad_decl_forms = xa_std_parse_lisp(concat("(trait xa-t9c-flat (xa-t9c-m ((x a)) -> i64))\n", "(impl xa-t9c-ord (def xa-t9c-m ((x i64)) -> i64 1))\n"));
+    let (ok_ar, ok_names) = xat_collect_arities_loop(ok_forms, HashMap::new(), None, ok_tdecls);
+    let (bad_ar, _bn) = xat_collect_arities_loop(bad_body_forms, HashMap::new(), None, HashMap::new());
+    let (bad_decl_ar, _dn) = xat_collect_arities_loop(bad_decl_forms, HashMap::new(), None, HashMap::new());
+    let ok_iss = xat_static_audit(ok_forms, ok_ar);
+    let ok_tr = xat_audit_tail_rec(ok_forms);
+    let ok_ns = xat_append_list(xat_check_ns_loop(ok_names, None), xat_check_type_ns_loop(ok_tnames, None));
+    let bad_iss = xat_static_audit(bad_body_forms, bad_ar);
+    let bad_tr = xat_audit_tail_rec(bad_tr_forms);
+    let bad_decl_iss = xat_static_audit(bad_decl_forms, bad_decl_ar);
+    if (!ok_iss.is_none()) {
+        concat("t9c positive static issues: ", string_join(ok_iss, ", "))
+    } else if (!ok_tr.is_none()) {
+        concat("t9c positive false non-tail: ", head(ok_tr))
+    } else if (!ok_ns.is_none()) {
+        concat("t9c positive false ns: ", head(ok_ns))
+    } else if (member("xa-t9c-ord", ok_tnames)).is_none() {
+        "t9c dropped a trait declaration type name"
+    } else if (!(al_map_get_or(ok_ar, "xa-t9c-cmp", -1) == 2)) {
+        "t9c miscounted the declared arity of a trait method"
+    } else if (!(al_map_get_or(ok_ar, "xa-t9c-max", -1) == 3)) {
+        "t9c miscounted the arity of a trait-constrained generic def"
+    } else if (member("xa-t9c-cmp", ok_names)).is_none() {
+        "t9c dropped a trait method from the namespace audit"
+    } else if (member("xa-t9c-cmp:unbound:qq", bad_iss)).is_none() {
+        "t9c missed an unbound variable in an impl method body"
+    } else if (member("xa-t9c-call:arity:xa-t9c-cmp", bad_iss)).is_none() {
+        "t9c missed an under-applied call to a trait method"
+    } else if (member("xa-t9c-dbl", bad_tr)).is_none() {
+        "t9c missed non-tail direct self-recursion in an impl method body"
+    } else if (member("trait:bad_hdr", bad_decl_iss)).is_none() {
+        "t9c accepted a trait declaration without a (Name a) header"
+    } else if (member("impl:bad_hdr", bad_decl_iss)).is_none() {
+        "t9c accepted an impl declaration without a (Trait Type) header"
+    } else {
+        None
+    }
+}
+
 /// Phase 0: verify 29-module assembly, embedded-stdlib parity, static/tail-rec/namespace audits, objdump self-check, and 0 src/tools collisions.
 // !caps: (!io !fs-ro !exec)
 pub fn xat_run_phase0(cfg: Val) -> Val {
@@ -2996,11 +3219,13 @@ pub fn xat_run_phase0(cfg: Val) -> Val {
                     let t7_sc = xat_phase0_t7_selfcheck();
                     let t9a_sc = xat_phase0_t9a_selfcheck();
                     let t9b_sc = xat_phase0_t9b_selfcheck();
+                    let t9c_sc = xat_phase0_t9c_selfcheck();
                     let obj_err = if (al_truthy(dups) ||
                             al_truthy(w12_sc) ||
                             al_truthy(t7_sc) ||
                             al_truthy(t9a_sc) ||
-                            al_truthy(t9b_sc)) {
+                            al_truthy(t9b_sc) ||
+                            al_truthy(t9c_sc)) {
                         None
                     } else {
                         xat_objdump_selfcheck()
@@ -3010,6 +3235,7 @@ pub fn xat_run_phase0(cfg: Val) -> Val {
                             al_truthy(t7_sc) ||
                             al_truthy(t9a_sc) ||
                             al_truthy(t9b_sc) ||
+                            al_truthy(t9c_sc) ||
                             al_truthy(obj_err)) {
                         None
                     } else {
@@ -3026,6 +3252,8 @@ pub fn xat_run_phase0(cfg: Val) -> Val {
                         concat("Phase 0 Wave T9A auditor self-check: ", t9a_sc)
                     } else if (!t9b_sc.is_none()) {
                         concat("Phase 0 Wave T9B auditor self-check: ", t9b_sc)
+                    } else if (!t9c_sc.is_none()) {
+                        concat("Phase 0 Wave T9C auditor self-check: ", t9c_sc)
                     } else if al_truthy(obj_err) {
                         concat("Phase 0 objdump sanity self-check: ", obj_err)
                     } else if al_truthy(embed_err) {

@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 36 fns, 1 structs | 26 effectful]
+% [Alien pure view (erlang) | 34 fns, 1 structs | 25 effectful]
 % effects: spawn=2
 -module(acr_supervisor).
 -export([link_2/1, unlink_2/1, trap_exit/1, exit_actor/2, acr_child_spec/2, start_supervisor_typed_opts/4, start_supervisor_typed/3, start_supervisor_opts/4, start_supervisor/3]).
@@ -22,7 +22,7 @@
 %% Child summary pair (list id pid) sent in sup-ready, children, and children-restarted notices.
 -type childsummaryitem() :: {childid(), list(suppid())}.
 
-%% Split result around a crashed child: #(prefix-entries crashed-entry suffix-entries).
+%% Split result around a crashed child: #(reversed-prefix-entries crashed-entry suffix-entries).
 %% -type childsplit(I, R) :: {list(childentry(I, R)), childentry(I, R), list(childentry(I, R))}.
 
 %% Parent notice protocol: the (list tag ...) notices a supervisor sends to the actor that started it
@@ -140,28 +140,74 @@ sup_proper_list_p(Xs0) ->
         end
     end.
 
-%% A child spec is exactly three fields, with a callable and proper argument list.
+%% Return t iff child id cid already appears in seen (by structural equality).
 % local
-% -spec sup_child_spec_p(A) -> boolean().
-sup_child_spec_p(Spec0) ->
-    Spec = case (0 =:= 1) of
-        true -> spec;
-        false -> Spec0
-    end,
-    case Spec of
-        [_, Fn, Args] -> case al_truthy(functionp(Fn)) of true -> sup_proper_list_p(Args); false -> nil end;
-        _ -> nil
+% -spec sup_id_mem_p(A, list(A)) -> boolean().
+sup_id_mem_p(Cid, Seen) ->
+    case (Seen =:= nil orelse Seen =:= []) of
+        true -> nil;
+        false -> case (Cid =:= al_car(Seen)) of
+            true -> true;
+            false -> sup_id_mem_p(Cid, al_cdr(Seen))
+        end
     end.
 
-%% Reject a malformed child spec before starting the supervisor or any of its children.
+%% Validate every legacy child spec synchronously before spawning: proper spec list, exact
+%% (list id fn args) shape, callable fn, proper args list, and unique child ids across the supervisor.
 % local
-% -spec sup_check_child_specs(list(E)) -> boolean().
-sup_check_child_specs(Specs) ->
+% !caps: !dyn
+% -spec sup_validate_specs(list(E), list(E)) -> boolean().
+sup_validate_specs(Specs, Seen) ->
     case (Specs =:= nil orelse Specs =:= []) of
         true -> true;
-        false -> case al_truthy(sup_child_spec_p(al_car(Specs))) of
-            true -> sup_check_child_specs(al_cdr(Specs));
-            false -> error("supervisor: child spec must be (list id fn args)")
+        false -> case (not (is_list(Specs) andalso Specs =/= [])) of
+            true -> error("supervisor: child-specs must be a proper list");
+            false -> Sp0 = al_car(Specs),
+            Sp = case (0 =:= 1) of
+                true -> spec;
+                false -> Sp0
+            end,
+            case (not ((is_list(Sp) andalso Sp =/= []) andalso
+                al_pairp(al_cdr(Sp)) andalso
+                al_pairp(al_cdr(al_cdr(Sp))) andalso
+                al_null(al_cdr(al_cdr(al_cdr(Sp)))))) of
+                true -> error("supervisor: child spec must be (list id fn args)");
+                false -> case (not al_truthy(functionp(al_nth(1, Sp)))) of
+                    true -> error(("supervisor: child fn must be callable for id: " ++ al_str(al_nth(0, Sp))));
+                    false -> case (not al_truthy(sup_proper_list_p(al_nth(2, Sp)))) of
+                        true -> error(("supervisor: child args must be a proper list for id: " ++ al_str(al_nth(0, Sp))));
+                        false -> case al_truthy(sup_id_mem_p(al_nth(0, Sp), Seen)) of
+                            true -> error(("supervisor: duplicate child id: " ++ al_str(al_nth(0, Sp))));
+                            false -> sup_validate_specs(al_cdr(Specs), al_cons(al_nth(0, Sp), Seen))
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Reject duplicate child ids among typed child specs (by structural equality) before spawning anything.
+% local
+% !caps: !e
+% -spec sup_check_typed_ids(list(childspec(I, R)), list(I)) -> boolean().
+sup_check_typed_ids(Specs, Seen) ->
+    case (Specs =:= nil orelse Specs =:= []) of
+        true -> true;
+        false -> case al_truthy(sup_id_mem_p(childspec_id(al_car(Specs)), Seen)) of
+            true -> error(("supervisor: duplicate child id: " ++ al_str(childspec_id(al_car(Specs)))));
+            false -> sup_check_typed_ids(al_cdr(Specs), al_cons(childspec_id(al_car(Specs)), Seen))
+        end
+    end.
+
+%% Validate restart-intensity bounds: max-restarts >= 0 and max-seconds >= 1.
+% local
+% -spec sup_check_intensity(integer(), integer()) -> boolean().
+sup_check_intensity(MaxRestarts, MaxSeconds) ->
+    case (MaxRestarts < 0) of
+        true -> error(("supervisor: max-restarts must be >= 0, got: " ++ al_str(MaxRestarts)));
+        false -> case (MaxSeconds < 1) of
+            true -> error(("supervisor: max-seconds must be >= 1, got: " ++ al_str(MaxSeconds)));
+            false -> true
         end
     end.
 
@@ -204,60 +250,47 @@ sup_child_summary(Children, Acc) ->
             sup_child_summary(al_cdr(Children), al_cons([al_at(Ent, 1) | [al_at(Ent, 0)]], Acc))
     end.
 
-%% Look up a child entry by pid, or return nil.
+%% Reverse child entry list xs onto acc without allocating an intermediate reversed list.
 % local
 % !caps: !e
-% -spec sup_find_child(list(childentry(I, R)), suppid()) -> childentry(I, R) | nil.
-sup_find_child(Children, TargetPid) ->
-    case (Children =:= nil orelse Children =:= []) of
-        true -> nil;
-        false -> case (al_at(al_car(Children), 0) =:= TargetPid) of
-            true -> al_car(Children);
-            false -> sup_find_child(al_cdr(Children), TargetPid)
-        end
+% -spec sup_rev_append(list(childentry(I, R)), list(childentry(I, R))) -> list(childentry(I, R)).
+sup_rev_append(Xs, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> Acc;
+        false -> sup_rev_append(al_cdr(Xs), al_cons(al_car(Xs), Acc))
     end.
 
-%% Remove the child entry matching dead-pid from children.
-% local
-% !caps: !e
-% -spec sup_remove_child(list(childentry(I, R)), suppid(), list(childentry(I, R))) -> list(childentry(I, R)).
-sup_remove_child(Children, DeadPid, Acc) ->
-    case (Children =:= nil orelse Children =:= []) of
-        true -> lists:reverse(Acc);
-        false ->
-            Ent = al_car(Children),
-            case (al_at(Ent, 0) =:= DeadPid) of
-                true -> sup_remove_child(al_cdr(Children), DeadPid, Acc);
-                false -> sup_remove_child(al_cdr(Children), DeadPid, al_cons(Ent, Acc))
-            end
-    end.
-
-%% Replace the pid of the child entry matching dead-pid with new-pid.
-% local
-% !caps: !e
-% -spec sup_replace_child(list(childentry(I, R)), suppid(), suppid(), list(childentry(I, R))) -> list(childentry(I, R)).
-sup_replace_child(Children, DeadPid, NewPid, Acc) ->
-    case (Children =:= nil orelse Children =:= []) of
-        true -> lists:reverse(Acc);
-        false ->
-            Ent = al_car(Children),
-            case (al_at(Ent, 0) =:= DeadPid) of
-                true ->
-                    sup_replace_child(
-                        al_cdr(Children),
-                        DeadPid,
-                        NewPid,
-                        al_cons(al_vec([NewPid, al_at(Ent, 1), al_at(Ent, 2)]), Acc)
-                    );
-                false -> sup_replace_child(al_cdr(Children), DeadPid, NewPid, al_cons(Ent, Acc))
-            end
-    end.
-
-%% Monitor, unlink, and send untrappable 'kill to every child in children order before awaiting exits.
+%% Block until a 'down notice arrives for cpid, re-sending untrappable 'kill every 250ms,
+%% then drain any stale (exit cpid _) signal already queued in the supervisor mailbox.
 % local
 % !caps: !actors
-% -spec sup_send_kills(list(childentry(I, R))) -> boolean().
-sup_send_kills(Children) ->
+% -spec sup_await_down(suppid()) -> boolean().
+sup_await_down(Cpid) ->
+    Done = receive
+        [down, P, _] when (P =:= Cpid) -> true
+    after 250 ->
+        nil
+    end,
+    case al_truthy(Done) of
+        true ->
+            receive
+                [exit, P_1, _] when (P_1 =:= Cpid) -> true
+            after 0 ->
+                nil
+            end,
+            true;
+        false ->
+            exit_actor(Cpid, kill),
+            sup_await_down(Cpid)
+    end.
+
+%% Terminate children sequentially in list order (callers pass reversed spec order): monitor, unlink,
+%% send untrappable 'kill, and await 'down for each child before stopping the next, so old children are
+%% dead before replacements spawn or stop confirmation is sent.
+% local
+% !caps: !actors
+% -spec sup_kill_all(list(childentry(I, R))) -> boolean().
+sup_kill_all(Children) ->
     case (Children =:= nil orelse Children =:= []) of
         true -> true;
         false ->
@@ -265,48 +298,11 @@ sup_send_kills(Children) ->
             erlang:monitor(process, Cpid),
             unlink_2(Cpid),
             exit_actor(Cpid, kill),
-            sup_send_kills(al_cdr(Children))
+            sup_await_down(Cpid),
+            sup_kill_all(al_cdr(Children))
     end.
 
-%% Block until a 'down notice arrives for cpid, re-sending 'kill every 5s until it terminates.
-% local
-% !caps: !actors
-% -spec sup_await_down(suppid()) -> boolean().
-sup_await_down(Cpid) ->
-    Done = receive
-        [down, P, _] when (P =:= Cpid) -> true
-    after 5000 ->
-        nil
-    end,
-    case al_truthy(Done) of
-        true -> true;
-        false ->
-            exit_actor(Cpid, kill),
-            sup_await_down(Cpid)
-    end.
-
-%% Wait for every child in children to deliver its 'down notice.
-% local
-% !caps: !actors
-% -spec sup_await_all(list(childentry(I, R))) -> boolean().
-sup_await_all(Children) ->
-    case (Children =:= nil orelse Children =:= []) of
-        true -> true;
-        false ->
-            sup_await_down(al_at(al_car(Children), 0)),
-            sup_await_all(al_cdr(Children))
-    end.
-
-%% Monitor, unlink, and send untrappable 'kill to all children first, then await every 'down
-%% notice so old children are dead before replacements spawn or stop confirmation is sent.
-% local
-% !caps: !actors
-% -spec sup_kill_all(list(childentry(I, R))) -> boolean().
-sup_kill_all(Children) ->
-    sup_send_kills(Children),
-    sup_await_all(Children).
-
-%% Split children around target-pid into #(prefix entry suffix) preserving spec order, or nil if absent.
+%% Split children around target-pid into #(prefix-rev entry suffix) in a single pass, or nil if absent.
 % local
 % !caps: !e
 % -spec sup_split_at(list(childentry(I, R)), suppid(), list(childentry(I, R))) -> childsplit(I, R) | nil.
@@ -314,22 +310,23 @@ sup_split_at(Children, TargetPid, PrefixRev) ->
     case (Children =:= nil orelse Children =:= []) of
         true -> nil;
         false -> case (al_at(al_car(Children), 0) =:= TargetPid) of
-            true -> al_vec([lists:reverse(PrefixRev), al_car(Children), al_cdr(Children)]);
+            true -> al_vec([PrefixRev, al_car(Children), al_cdr(Children)]);
             false -> sup_split_at(al_cdr(Children), TargetPid, al_cons(al_car(Children), PrefixRev))
         end
     end.
 
-%% Prune restart timestamps strictly older than cutoff (now - window_ns).
+%% Prune newest-first restart timestamps strictly older than window-ns relative to now,
+%% using overflow-proof age comparison (now - t0 <= window-ns) and stopping at the first expired entry.
 % local
-% -spec sup_prune_ts(list(integer()), integer(), list(integer())) -> list(integer()).
-sup_prune_ts(TsList, Cutoff, Acc) ->
+% -spec sup_prune_ts(list(integer()), integer(), integer(), list(integer())) -> list(integer()).
+sup_prune_ts(TsList, Now, WindowNs, Acc) ->
     case (TsList =:= nil orelse TsList =:= []) of
         true -> lists:reverse(Acc);
         false ->
             T0 = al_car(TsList),
-            case (T0 >= Cutoff) of
-                true -> sup_prune_ts(al_cdr(TsList), Cutoff, al_cons(T0, Acc));
-                false -> sup_prune_ts(al_cdr(TsList), Cutoff, Acc)
+            case (al_wrap((Now - T0)) =< WindowNs) of
+                true -> sup_prune_ts(al_cdr(TsList), Now, WindowNs, al_cons(T0, Acc));
+                false -> lists:reverse(Acc)
             end
     end.
 
@@ -349,124 +346,116 @@ sup_check_strategy(Strategy) ->
 % local
 % !caps: (!io !actors !e)
 % -spec sup_loop(pid(), atom(), list(childentry(I, R)), list(integer()), integer(), integer()) -> atom().
-sup_loop(Parent, Strategy, Children, RestartTs, MaxRestarts, MaxSeconds) ->
+sup_loop(Parent, Strategy, Children, RestartTs, MaxRestarts, WindowNs) ->
     Msg = receive AlMsg_1 -> AlMsg_1 end,
     case (Msg =:= stop) of
         true -> sup_kill_all(lists:reverse(Children)),
         (Parent ! ['sup-stopped' | [self()]]),
         stopped;
-        false -> case ((is_list(Msg) andalso Msg =/= []) andalso (al_car(Msg) =:= stop) andalso al_pairp(al_cdr(Msg))) of
-            true -> sup_kill_all(lists:reverse(Children)),
-            begin
-                ReplyTo = al_nth(1, Msg),
-                case is_pid(ReplyTo) of
-                    true -> (ReplyTo ! ['sup-stopped', self()]);
-                    false -> (Parent ! ['sup-stopped' | [self()]])
-                end
-            end,
-            stopped;
-            false -> case ((is_list(Msg) andalso Msg =/= []) andalso
-                (al_car(Msg) =:= 'which-children') andalso
-                al_pairp(al_cdr(Msg))) of
-                true -> begin
-                    ReplyTo_1 = al_nth(1, Msg),
-                    case is_pid(ReplyTo_1) of
-                        true -> (ReplyTo_1 ! [children, sup_child_summary(Children, nil)]);
-                        false -> nil
-                    end
-                end,
-                sup_loop(Parent, Strategy, Children, RestartTs, MaxRestarts, MaxSeconds);
-                false -> case ((is_list(Msg) andalso Msg =/= []) andalso
-                    (al_car(Msg) =:= exit) andalso
-                    al_pairp(al_cdr(Msg)) andalso
-                    al_pairp(al_cdr(al_cdr(Msg)))) of
-                    true -> DeadPid = al_nth(1, Msg),
-                    Reason = al_nth(2, Msg),
-                    Entry = case is_pid(DeadPid) of
-                        true -> sup_find_child(Children, DeadPid);
-                        false -> nil
-                    end,
-                    case (is_pid(DeadPid) andalso (DeadPid =:= Parent)) of
+        false -> case (not (is_list(Msg) andalso Msg =/= [])) of
+            true -> sup_loop(Parent, Strategy, Children, RestartTs, MaxRestarts, WindowNs);
+            false -> Tag = al_car(Msg),
+            Rest1 = al_cdr(Msg),
+            case ((Tag =:= exit) andalso (is_list(Rest1) andalso Rest1 =/= []) andalso al_pairp(al_cdr(Rest1))) of
+                true -> DeadPid = al_car(Rest1),
+                Reason = al_car(al_cdr(Rest1)),
+                case (not is_pid(DeadPid)) of
+                    true -> sup_loop(Parent, Strategy, Children, RestartTs, MaxRestarts, WindowNs);
+                    false -> case (DeadPid =:= Parent) of
                         true -> sup_kill_all(lists:reverse(Children)),
                         case (Reason =:= normal) of
                             true -> 'parent-exit';
                             false -> error(("supervisor: parent exited: " ++ al_str(Reason)))
                         end;
-                        false -> case ((Entry =:= nil orelse Entry =:= []) orelse (not is_pid(DeadPid))) of
-                            true -> sup_loop(Parent, Strategy, Children, RestartTs, MaxRestarts, MaxSeconds);
-                            false -> case (Reason =:= normal) of
-                                true -> (Parent ! ['child-done' | [al_at(Entry, 1) | [DeadPid]]]),
-                                sup_loop(
-                                    Parent,
-                                    Strategy,
-                                    sup_remove_child(Children, DeadPid, nil),
-                                    RestartTs,
-                                    MaxRestarts,
-                                    MaxSeconds
-                                );
-                                false -> Now = sys_time_ns(),
-                                WinSec = case (MaxSeconds < 1) of
-                                    true -> 1;
-                                    false -> case (MaxSeconds > 1000000000) of
-                                        true -> 1000000000;
-                                        false -> MaxSeconds
-                                    end
-                                end,
-                                WindowNs = (WinSec * 1000000000),
-                                Cutoff = (Now - WindowNs),
-                                Recent = al_cons(Now, sup_prune_ts(RestartTs, Cutoff, nil)),
-                                RecentCount = al_len(Recent),
+                        false -> Sp = sup_split_at(Children, DeadPid, nil),
+                        case (Sp =:= nil orelse Sp =:= []) of
+                            true -> sup_loop(Parent, Strategy, Children, RestartTs, MaxRestarts, WindowNs);
+                            false ->
+                                PrefixRev = al_at(Sp, 0),
+                                Entry = al_at(Sp, 1),
+                                Suffix = al_at(Sp, 2),
+                                ChildPid = al_at(Entry, 0),
                                 Cid = al_at(Entry, 1),
-                                case (RecentCount > MaxRestarts) of
-                                    true -> sup_kill_all(lists:reverse(sup_remove_child(Children, DeadPid, nil))),
-                                    (Parent ! ['sup-max-restarts' | [Cid | [DeadPid | [al_wrap((RecentCount - 1))]]]]),
-                                    'max-restarts';
-                                    false -> case (Strategy =:= 'one-for-all') of
-                                        true -> Others = sup_remove_child(Children, DeadPid, nil),
-                                        _Kill = sup_kill_all(lists:reverse(Others)),
-                                        NextChildren = sup_respawn_all(Children, nil),
-                                        (Parent ! ['children-restarted' | [Strategy | [Cid | [DeadPid | [sup_child_summary(NextChildren, nil) | [RecentCount]]]]]]),
-                                        sup_loop(Parent, Strategy, NextChildren, Recent, MaxRestarts, MaxSeconds);
-                                        false -> case (Strategy =:= 'rest-for-one') of
-                                            true -> Sp = sup_split_at(Children, DeadPid, nil),
-                                            case (Sp =:= nil orelse Sp =:= []) of
-                                                true -> sup_loop(Parent, Strategy, Children, Recent, MaxRestarts, MaxSeconds);
-                                                false ->
-                                                    Prefix = al_at(Sp, 0),
-                                                    Crashed = al_at(Sp, 1),
-                                                    Suffix = al_at(Sp, 2),
-                                                    _Kill_1 = sup_kill_all(lists:reverse(Suffix)),
-                                                    Restarted = sup_respawn_all(al_cons(Crashed, Suffix), nil),
-                                                    NextChildren_1 = (Prefix ++ Restarted),
-                                                    (Parent ! ['children-restarted' | [Strategy | [Cid | [DeadPid | [sup_child_summary(NextChildren_1, nil) | [RecentCount]]]]]]),
-                                                    sup_loop(Parent, Strategy, NextChildren_1, Recent, MaxRestarts, MaxSeconds)
-                                            end;
-                                            false -> Sp_1 = al_at(Entry, 2),
-                                            NewPid = sup_spawn_child(Sp_1),
-                                            NextChildren_2 = sup_replace_child(Children, DeadPid, NewPid, nil),
-                                            (Parent ! ['child-restarted' | [Cid | [DeadPid | [NewPid | [RecentCount]]]]]),
-                                            sup_loop(Parent, Strategy, NextChildren_2, Recent, MaxRestarts, MaxSeconds)
+                                case (Reason =:= normal) of
+                                    true ->
+                                        (Parent ! ['child-done' | [Cid | [ChildPid]]]),
+                                        sup_loop(Parent, Strategy, sup_rev_append(PrefixRev, Suffix), RestartTs, MaxRestarts, WindowNs);
+                                    false ->
+                                        Now = sys_time_ns(),
+                                        Recent = al_cons(Now, sup_prune_ts(RestartTs, Now, WindowNs, nil)),
+                                        RecentCount = al_len(Recent),
+                                        case (RecentCount > MaxRestarts) of
+                                            true -> sup_kill_all(sup_rev_append(Suffix, PrefixRev)),
+                                            (Parent ! ['sup-max-restarts' | [Cid | [ChildPid | [al_wrap((RecentCount - 1))]]]]),
+                                            'max-restarts';
+                                            false -> case (Strategy =:= 'one-for-all') of
+                                                true -> _Kill = sup_kill_all(sup_rev_append(Suffix, PrefixRev)),
+                                                NextChildren = sup_respawn_all(Children, nil),
+                                                (Parent ! ['children-restarted' | [Strategy | [Cid | [ChildPid | [sup_child_summary(NextChildren, nil) | [RecentCount]]]]]]),
+                                                sup_loop(Parent, Strategy, NextChildren, Recent, MaxRestarts, WindowNs);
+                                                false -> case (Strategy =:= 'rest-for-one') of
+                                                    true -> _Kill_1 = sup_kill_all(lists:reverse(Suffix)),
+                                                    Restarted = sup_respawn_all(al_cons(Entry, Suffix), nil),
+                                                    NextChildren_1 = sup_rev_append(PrefixRev, Restarted),
+                                                    (Parent ! ['children-restarted' | [Strategy | [Cid | [ChildPid | [sup_child_summary(NextChildren_1, nil) | [RecentCount]]]]]]),
+                                                    sup_loop(Parent, Strategy, NextChildren_1, Recent, MaxRestarts, WindowNs);
+                                                    false -> Spec = al_at(Entry, 2),
+                                                    NewPid = sup_spawn_child(Spec),
+                                                    NewEntry = al_vec([NewPid, Cid, Spec]),
+                                                    NextChildren_2 = sup_rev_append(PrefixRev, al_cons(NewEntry, Suffix)),
+                                                    (Parent ! ['child-restarted' | [Cid | [ChildPid | [NewPid | [RecentCount]]]]]),
+                                                    sup_loop(Parent, Strategy, NextChildren_2, Recent, MaxRestarts, WindowNs)
+                                                end
+                                            end
                                         end
-                                    end
                                 end
-                            end
                         end
-                    end;
-                    false -> sup_loop(Parent, Strategy, Children, RestartTs, MaxRestarts, MaxSeconds)
+                    end
+                end;
+                false -> case ((Tag =:= 'which-children') andalso (is_list(Rest1) andalso Rest1 =/= [])) of
+                    true -> begin
+                        ReplyTo = al_car(Rest1),
+                        case is_pid(ReplyTo) of
+                            true -> (ReplyTo ! [children, sup_child_summary(Children, nil)]);
+                            false -> nil
+                        end
+                    end,
+                    sup_loop(Parent, Strategy, Children, RestartTs, MaxRestarts, WindowNs);
+                    false -> case ((Tag =:= stop) andalso (is_list(Rest1) andalso Rest1 =/= [])) of
+                        true -> sup_kill_all(lists:reverse(Children)),
+                        begin
+                            ReplyTo_1 = al_car(Rest1),
+                            case is_pid(ReplyTo_1) of
+                                true -> (ReplyTo_1 ! ['sup-stopped', self()]);
+                                false -> (Parent ! ['sup-stopped' | [self()]])
+                            end
+                        end,
+                        stopped;
+                        false -> sup_loop(Parent, Strategy, Children, RestartTs, MaxRestarts, WindowNs)
+                    end
                 end
             end
         end
     end.
 
-%% Supervisor actor entry: enables trap-exit, spawns/links children, notifies parent, and loops.
+%% Supervisor actor entry: enables trap-exit, precomputes the clamped restart window, spawns/links
+%% children, notifies parent, and loops.
 % local
 % !caps: (!io !actors !e)
 % -spec sup_entry(pid(), atom(), list(childspec(I, R)), integer(), integer()) -> atom().
 sup_entry(Parent, Strategy, ChildSpecs, MaxRestarts, MaxSeconds) ->
     trap_exit(true),
+    WinSec = case (MaxSeconds < 1) of
+        true -> 1;
+        false -> case (MaxSeconds > 1000000000) of
+            true -> 1000000000;
+            false -> MaxSeconds
+        end
+    end,
+    WindowNs = al_wrap((WinSec * 1000000000)),
     Children = sup_spawn_all(ChildSpecs, nil),
     (Parent ! ['sup-ready' | [self() | [sup_child_summary(Children, nil)]]]),
-    sup_loop(Parent, Strategy, Children, nil, MaxRestarts, MaxSeconds).
+    sup_loop(Parent, Strategy, Children, nil, MaxRestarts, WindowNs).
 
 %% Spawn the supervisor actor itself, which owns starting and restarting the given specs.
 % local
@@ -487,6 +476,8 @@ acr_child_spec(Id, Start) ->
 % !caps: (!io !actors !e)
 % -spec start_supervisor_typed_opts(atom(), list(childspec(I, R)), integer(), integer()) -> pid().
 start_supervisor_typed_opts(Strategy, ChildSpecs, MaxRestarts, MaxSeconds) ->
+    sup_check_intensity(MaxRestarts, MaxSeconds),
+    sup_check_typed_ids(ChildSpecs, nil),
     sup_start(self(), sup_check_strategy(Strategy), ChildSpecs, MaxRestarts, MaxSeconds).
 
 %% Start a supervisor over typed child specs with the default 60-second restart-intensity window.
@@ -515,12 +506,14 @@ legacy_child_specs(Specs, Acc) ->
         false -> legacy_child_specs(al_cdr(Specs), al_cons(legacy_child_spec(al_car(Specs)), Acc))
     end.
 
-%% Validate the complete legacy child list in the caller, then start the supervisor on typed specs.
+%% Validate restart limits and the complete legacy child list in the caller, then start the supervisor on
+%% typed specs.
 % local
 % !caps: (!io !actors !dyn)
 % -spec sup_start_legacy(pid(), atom(), list(E), integer(), integer()) -> pid().
 sup_start_legacy(Parent, Strategy, ChildSpecs, MaxRestarts, MaxSeconds) ->
-    sup_check_child_specs(ChildSpecs),
+    sup_check_intensity(MaxRestarts, MaxSeconds),
+    sup_validate_specs(ChildSpecs, nil),
     sup_start(Parent, Strategy, legacy_child_specs(ChildSpecs, nil), MaxRestarts, MaxSeconds).
 
 %% Start a supervisor actor with strategy ('one-for-one, 'one-for-all, or 'rest-for-one),
@@ -606,4 +599,8 @@ al_apply(F, Args) when is_function(F) -> erlang:apply(F, Args).
 
 al_pairp([_ | _]) -> true;
 al_pairp(_) -> false.
+
+al_null(nil) -> true;
+al_null([]) -> true;
+al_null(_) -> false.
 

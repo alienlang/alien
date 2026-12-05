@@ -379,7 +379,7 @@ export namespace acr_cluster {
       if ((al_truthy(pidp(replyTo)) && stringp(nm) && al_truthy(pidp(tp)))) {
         const upd = regBindName(nm, tp, myNid, state);
         broadcastPeers(peers, [sym("peer-reg"), nm, tp]);
-        regSend(replyTo, [sym("reg-ok"), true]);
+        regSend(replyTo, [sym("reg-ok"), nm, true]);
         return regLoop(myNid, myPort, upd, peers, peerRmons, nodeRmons, pending);
       }
     }
@@ -388,7 +388,7 @@ export namespace acr_cluster {
       const nm = head(tail(tail(__xar_m)));
       if ((al_truthy(pidp(replyTo)) && stringp(nm))) {
         const res = al_map_get_or(names, nm, null);
-        regSend(replyTo, [sym("whereis-reply"), res]);
+        regSend(replyTo, [sym("whereis-reply"), nm, res]);
         return regLoop(myNid, myPort, state, peers, peerRmons, nodeRmons, pending);
       }
     }
@@ -401,7 +401,7 @@ export namespace acr_cluster {
         if (al_truthy(pidp(oldPid))) {
           broadcastPeers(peers, [sym("peer-unreg"), nm, oldPid]);
         }
-        regSend(replyTo, [sym("unreg-ok"), pidp(oldPid)]);
+        regSend(replyTo, [sym("unreg-ok"), nm, pidp(oldPid)]);
         return regLoop(myNid, myPort, upd, peers, peerRmons, nodeRmons, pending);
       }
     }
@@ -679,9 +679,12 @@ export namespace acr_cluster {
       return null;
     } else {
       const __xar_m = __xar_msg[1];
-      if ((isPair(__xar_m) && (head(__xar_m) === sym("reg-ok")) && (isPair(tail(__xar_m)) && true && (tail(tail(__xar_m)) === null)))) {
-        const ok = head(tail(__xar_m));
-        return al_bool((!(ok === null)));
+      if ((isPair(__xar_m) && (head(__xar_m) === sym("reg-ok")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
+        const nm = head(tail(__xar_m));
+        const ok = head(tail(tail(__xar_m)));
+        if (al_equal(nm, name)) {
+          return al_bool((!(ok === null)));
+        }
       }
       return null;
     }
@@ -696,12 +699,15 @@ export namespace acr_cluster {
       return null;
     } else {
       const __xar_m = __xar_msg[1];
-      if ((isPair(__xar_m) && (head(__xar_m) === sym("whereis-reply")) && (isPair(tail(__xar_m)) && true && (tail(tail(__xar_m)) === null)))) {
-        const res = head(tail(__xar_m));
-        if (al_truthy(pidp(res))) {
-          return res;
-        } else {
-          return null;
+      if ((isPair(__xar_m) && (head(__xar_m) === sym("whereis-reply")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
+        const nm = head(tail(__xar_m));
+        const res = head(tail(tail(__xar_m)));
+        if (al_equal(nm, name)) {
+          if (al_truthy(pidp(res))) {
+            return res;
+          } else {
+            return null;
+          }
         }
       }
       return null;
@@ -717,9 +723,12 @@ export namespace acr_cluster {
       return null;
     } else {
       const __xar_m = __xar_msg[1];
-      if ((isPair(__xar_m) && (head(__xar_m) === sym("unreg-ok")) && (isPair(tail(__xar_m)) && true && (tail(tail(__xar_m)) === null)))) {
-        const ok = head(tail(__xar_m));
-        return al_bool((!(ok === null)));
+      if ((isPair(__xar_m) && (head(__xar_m) === sym("unreg-ok")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
+        const nm = head(tail(__xar_m));
+        const ok = head(tail(tail(__xar_m)));
+        if (al_equal(nm, name)) {
+          return al_bool((!(ok === null)));
+        }
       }
       return null;
     }
@@ -899,13 +908,14 @@ export namespace acr_cluster {
 
   /**
    * Write one length-prefixed frame ([u32-be len][payload], max 4 MiB) over TLS 1.3.
+   * Packs header and payload into minimum TLS records so each frame avoids extra record crypto/syscalls.
    * Returning nil is always terminal and closes the underlying socket (including >4 MiB errors).
    */
   // local
   /** @caps !io */
   function tlsWriteFrame(conn: tls.Tlsconnection, payload: string): tls.Tlsconnection | null {
     const plen = al_len(payload);
-    if ((plen > 4194304n)) {
+    if (((plen < 0n) || (plen > 4194304n))) {
       tls.acrTlsClose(conn);
       return null;
     } else {
@@ -1216,32 +1226,38 @@ export namespace acr_cluster {
 
   /**
    * Start a TLS 1.3 encrypted inter-node RPC listener (port=0 picks an ephemeral port).
-   * handler maps each decrypted request payload string to its response payload string.
+   * Validates certificate, 32-byte Ed25519 private seed, and listener bind synchronously before spawning.
    */
   /** @caps (!io !fs-ro !actors !try !dyn) */
   export function clusterTlsListen(port: bigint, certDer: string, privSeed: string, handler: ((a0: string) => string)): ClusterTlsListener {
     const pub = tls.acrTlsCertPubkey(certDer);
-    if (((pub === null) || (!(al_len(pub) === 32n)))) {
+    if (((al_len(certDer) > 262131n) || (pub === null) || (!(al_len(pub) === 32n)))) {
       throw new Error("cluster-tls-listen: invalid Ed25519 certificate");
+    } else if ((!(al_len(privSeed) === 32n))) {
+      throw new Error("cluster-tls-listen: invalid Ed25519 private seed");
     } else {
-      const lr = net.acrTcpListen(port);
-      const lfd = head(lr);
-      const actualPort = tail(lr);
-      const sr = xaTry(
-        (() => {
-          return spawn(
-            (() => {
-              return tlsAcceptLoop(lfd, certDer, privSeed, handler, 0n, makeTlsaccstate(null, new Map(), new Map(), new Map(), 0n));
-            }),
-            null
-          );
-        })
-      );
-      if (al_eq(al_at(sr, 0n), sym("ok"))) {
-        return makeClustertlslistener(lfd, actualPort, certDer, pub, al_at(sr, 1n));
+      const lr = net.acrTcpListenOpt(port);
+      if ((lr === null)) {
+        throw new Error(("cluster-tls-listen: failed to listen on port " + String(port)));
       } else {
-        net.acrTcpClose(lfd);
-        throw new Error("cluster-tls-listen: could not spawn acceptor");
+        const lfd = head(lr);
+        const actualPort = tail(lr);
+        const sr = xaTry(
+          (() => {
+            return spawn(
+              (() => {
+                return tlsAcceptLoop(lfd, certDer, privSeed, handler, 0n, makeTlsaccstate(null, new Map(), new Map(), new Map(), 0n));
+              }),
+              null
+            );
+          })
+        );
+        if (al_eq(al_at(sr, 0n), sym("ok"))) {
+          return makeClustertlslistener(lfd, actualPort, certDer, pub, al_at(sr, 1n));
+        } else {
+          net.acrTcpClose(lfd);
+          throw new Error("cluster-tls-listen: could not spawn acceptor");
+        }
       }
     }
   }
@@ -1293,7 +1309,7 @@ export namespace acr_cluster {
 
   /**
    * Send an encrypted length-prefixed payload over a TLS 1.3 tunnel and await its encrypted reply.
-   * Returns (cons updated-conn reply-str); nil is terminal and closes the socket cleanly on all errors/timeouts.
+   * Rejects unexpected trailing bytes after the reply frame; nil is terminal and closes the socket cleanly.
    */
   /** @caps !io @ensures al_truthy(pair(tls.tlsconnection, str)) */
   export function clusterTlsSend(conn: tls.Tlsconnection, payload: string, timeoutMs: bigint): P {

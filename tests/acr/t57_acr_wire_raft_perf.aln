@@ -1,0 +1,295 @@
+;;; tests/acr/t57_acr_wire_raft_perf.aln -- Correctness & throughput benchmark for
+;;; lib/acr_proto.aln, lib/acr_redis.aln, lib/acr_pg.aln, and lib/acr_raft.aln.
+;;; Exercises:
+;;;   1. 50,000 Protobuf v3 message encode+decode cycles (varint, sint64, fixed32/64, string, nested, packed repeated)
+;;;   2. 20,000 RESP3 command + aggregate encode+decode and pipelined batch cycles
+;;;   3. 20,000 PGv3 wire frame encode+decode cycles (Query, RowDescription, DataRow, CommandComplete, ReadyForQuery)
+;;;   4. 5-node Raft replicated KV commit throughput (300 commits including auto-compaction + ReadIndex verification)
+
+(import acr_proto :as pb)
+(import acr_redis :as redis)
+(import acr_pg :as pg)
+(import acr_raft :as raft)
+(import result)
+
+;; Abort immediately with a diagnostic message if cond-ok is nil.
+(def- check ((label str) (cond-ok bool)) -> bool
+  (if cond-ok
+    t
+    (error (cat "t57_acr_wire_raft_perf FAIL: " label))))
+
+;; Unwrap a fallible byte-encoding result, aborting with label on error.
+(def- ok-str ((label str) (r (Result str str))) -> str
+  (match r
+    ((Ok s) s)
+    ((Err e) (error (cat "t57_acr_wire_raft_perf FAIL (" label "): " e)))))
+
+;; Compute integer operations per second from count and elapsed nanoseconds.
+(def- ops-per-sec ((count i64) (ns i64)) -> i64
+  (let ((safe-ns (if (fx<= ns 0) 1 ns)))
+    (fx/ (fx* count 1000000000) safe-ns)))
+
+;; ============================================================================
+;; 1. Protobuf v3 Correctness & 50,000-Cycle Encode+Decode Benchmark
+;; ============================================================================
+
+;; Verify varint round-trip for a signed 61-bit i64 value.
+(def- check-varint-rt ((label str) (v i64)) -> bool
+  (let ((enc (pb/proto-encode-varint v)))
+    (match (pb/proto-decode-varint enc 0)
+      ((Err _) (check label nil))
+      ((Ok p) (check label (and (fx= (car p) v) (fx= (cdr p) (len enc))))))))
+
+;; Verify sint64 ZigZag round-trip for a signed 61-bit i64 value.
+(def- check-sint64-rt ((label str) (v i64)) -> bool
+  (let ((enc (pb/proto-encode-sint64 v)))
+    (match (pb/proto-decode-sint64 enc 0)
+      ((Err _) (check label nil))
+      ((Ok p) (check label (and (fx= (car p) v) (fx= (cdr p) (len enc))))))))
+
+;; Verify Protobuf varint/sint64/fixed64/fields edge cases before benchmarking.
+(def- verify-proto-edges () -> bool
+  (check-varint-rt "pb varint 0" 0)
+  (check-varint-rt "pb varint 1" 1)
+  (check-varint-rt "pb varint 127" 127)
+  (check-varint-rt "pb varint 128" 128)
+  (check-varint-rt "pb varint 16383" 16383)
+  (check-varint-rt "pb varint 16384" 16384)
+  (check-varint-rt "pb varint 2097151" 2097151)
+  (check-varint-rt "pb varint 2097152" 2097152)
+  (check-varint-rt "pb varint 268435455" 268435455)
+  (check-varint-rt "pb varint 268435456" 268435456)
+  (check-varint-rt "pb varint 34359738367" 34359738367)
+  (check-varint-rt "pb varint 34359738368" 34359738368)
+  (check-varint-rt "pb varint -1" -1)
+  (check-varint-rt "pb varint -42" -42)
+  (check-varint-rt "pb varint -128" -128)
+  (check-varint-rt "pb varint 2^59" (fxshl 1 59))
+  (check-varint-rt "pb varint -2^59" (fx- 0 (fxshl 1 59)))
+  (check-sint64-rt "pb sint64 0" 0)
+  (check-sint64-rt "pb sint64 -1" -1)
+  (check-sint64-rt "pb sint64 1" 1)
+  (check-sint64-rt "pb sint64 -100000" -100000)
+  (check-sint64-rt "pb sint64 100000" 100000)
+  (check-sint64-rt "pb sint64 -2^58" (fx- 0 (fxshl 1 58)))
+  (check-sint64-rt "pb sint64 2^58" (fxshl 1 58))
+  (let* ((umax (pb/make-protou64 4294967295 4294967295))
+         (enc (pb/proto-encode-varint-u64 umax)))
+    (check "pb u64 max len 10" (fx= (len enc) 10))
+    (match (pb/proto-decode-varint-u64 enc 0)
+      ((Err _) (check "pb u64 max decode" nil))
+      ((Ok p)
+       (check "pb u64 max roundtrip"
+         (and (fx= (pb/protou64-hi (car p)) 4294967295)
+              (fx= (pb/protou64-lo (car p)) 4294967295)
+              (fx= (cdr p) 10))))))
+  (let* ((fields (list
+                   (pb/make-protofield 1 0 (pb/PbVarint (pb/proto-i64-to-u64 42)))
+                   (pb/make-protofield 2 2 (pb/PbBytes "hello-proto"))
+                   (pb/make-protofield 3 5 (pb/PbFixed32 305419896))
+                   (pb/make-protofield 4 1 (pb/PbFixed64 (pb/proto-i64-to-u64 9876543210)))))
+         (wire (ok-str "pb fields enc" (pb/proto-encode-fields fields))))
+    (match (pb/proto-decode-message wire)
+      ((Err _) (check "pb fields decode" nil))
+      ((Ok decoded)
+       (check "pb fields count" (fx= (len decoded) 4))))))
+
+;; Run one Protobuf encode+decode cycle with varint, sint64, string, fixed32/64, nested, and packed fields.
+(def- proto-cycle ((i i64)) -> i64
+  (let* ((sub-wire (ok-str "sub"
+                     (pb/proto-concat
+                       (list (pb/proto-field-varint 1 i)
+                             (pb/proto-field-varint 2 (fx+ i 1000))
+                             (pb/proto-field-string 3 "nested-ok")))))
+         (msg-wire (ok-str "msg"
+                     (pb/proto-concat
+                       (list (pb/proto-field-varint 1 i)
+                             (pb/proto-field-varint 2 (fx+ (fx* i 1000) 12345))
+                             (pb/proto-field-sint64 3 (fx- 0 (fx+ i 1)))
+                             (pb/proto-field-string 4 "user-service/v1/request")
+                             (pb/proto-field-fixed32 5 (fx+ 100000 i))
+                             (pb/proto-field-fixed64 6 (fx+ 1000000000 i))
+                             (pb/proto-field-submsg 7 sub-wire)
+                             (pb/proto-encode-packed-varint 8 (list 1 2 127 128 16384 i)))))))
+    (match (pb/proto-decode-message msg-wire)
+      ((Err e) (error (cat "proto decode failed: " e)))
+      ((Ok fs)
+       (let ((f7 (pb/proto-find-field fs 7))
+             (f8 (pb/proto-find-field fs 8)))
+         (if (or (null f7) (null f8))
+           (error "proto missing nested/packed field")
+           (let ((sub-ok (match (pb/protofield-val f7)
+                           ((pb/PbBytes bs)
+                            (match (pb/proto-decode-submessage bs 1)
+                              ((Ok sfs) (len sfs))
+                              ((Err e) (error e))))
+                           (_ (error "proto bad f7"))))
+                 (pack-ok (match (pb/protofield-val f8)
+                            ((pb/PbBytes bs)
+                             (match (pb/proto-decode-packed-varint bs)
+                               ((Ok xs) (len xs))
+                               ((Err e) (error e))))
+                            (_ (error "proto bad f8")))))
+             (fx+ (len fs) (fx+ sub-ok pack-ok)))))))))
+
+;; Run n Protobuf encode+decode cycles and return checksum.
+(def- bench-proto-loop ((i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (bench-proto-loop (fx+ i 1) n (fx+ acc (proto-cycle i)))))
+
+;; ============================================================================
+;; 2. RESP3 Correctness & 20,000-Cycle Command + Pipelined Batch Benchmark
+;; ============================================================================
+
+;; Decode rem consecutive RESP frames from buf starting at pos, returning final cursor offset.
+(def- decode-resp-batch ((buf str) (pos i64) (rem i64)) -> i64
+  (if (fx<= rem 0)
+    pos
+    (match (redis/resp-decode-at buf pos)
+      ((Err e) (error (cat "resp batch decode failed: " e)))
+      ((Ok p) (decode-resp-batch buf (cdr p) (fx- rem 1))))))
+
+;; Run one RESP3 cycle: encode 4 pipelined commands + 1 nested RESP3 map/array reply, decode all 5.
+(def- resp-cycle ((i i64)) -> i64
+  (let* ((k (cat "user:" (str (fxand i 255))))
+         (c1 (redis/resp-encode-cmd (list "SET" k "value-payload-12345")))
+         (c2 (redis/resp-encode-cmd (list "GET" k)))
+         (c3 (redis/resp-encode-cmd (list "INCR" "counter:global")))
+         (c4 (redis/resp-encode-cmd (list "HSET" "session:42" "token" "abcdef0123456789")))
+         (rep (ok-str "resp rep"
+                (redis/resp-encode
+                  (redis/RespMap
+                    (list (cons (redis/RespBulk "ok") (redis/RespBool t))
+                          (cons (redis/RespBulk "id") (redis/RespInt i))
+                          (cons (redis/RespBulk "items")
+                            (redis/RespArray
+                              (list (redis/RespSimple "OK")
+                                    (redis/RespBulk "value-payload-12345")
+                                    (redis/RespNull)
+                                    (redis/RespInt (fx+ i 1))))))))))
+         (batch (bytes-concat (list c1 c2 c3 c4 rep)))
+         (end-pos (decode-resp-batch batch 0 5)))
+    (if (not (fx= end-pos (len batch)))
+      (error "resp batch trailing bytes")
+      end-pos)))
+
+;; Run n RESP3 cycles and return total bytes processed.
+(def- bench-resp-loop ((i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (bench-resp-loop (fx+ i 1) n (fx+ acc (resp-cycle i)))))
+
+;; ============================================================================
+;; 3. PGv3 Correctness & 20,000-Cycle Wire Frame Encode+Decode Benchmark
+;; ============================================================================
+
+;; Decode rem consecutive PGv3 backend frames from buf starting at pos, returning final offset.
+(def- decode-pg-batch ((buf str) (pos i64) (rem i64)) -> i64
+  (if (fx<= rem 0)
+    pos
+    (match (pg/pg-decode-msg-at buf pos)
+      ((Err e) (error (cat "pg batch decode failed: " e)))
+      ((Ok p) (decode-pg-batch buf (cdr p) (fx- rem 1))))))
+
+;; Run one PGv3 wire cycle: encode Query + RowDescription + DataRow + CommandComplete + ReadyForQuery, decode all 4 backend frames.
+(def- pg-cycle ((i i64) (cols (list pg/PgColDesc))) -> i64
+  (let* ((q (ok-str "pg q" (pg/pg-encode-query "SELECT id, name, email, note FROM users WHERE id = 42")))
+         (rd (ok-str "pg rd" (pg/pg-encode-row-desc cols)))
+         (dr (ok-str "pg dr"
+               (pg/pg-encode-data-row
+                 (list (str i) "alice" "alice@example.com" nil))))
+         (cc (ok-str "pg cc" (pg/pg-encode-cmd-complete "SELECT 1")))
+         (rfq (ok-str "pg rfq" (pg/pg-encode-ready 73)))
+         (stream (bytes-concat (list rd dr cc rfq)))
+         (end-pos (decode-pg-batch stream 0 4)))
+    (if (not (fx= end-pos (len stream)))
+      (error "pg batch trailing bytes")
+      (fx+ (len q) end-pos))))
+
+;; Run n PGv3 cycles and return total bytes processed.
+(def- bench-pg-loop ((i i64) (n i64) (cols (list pg/PgColDesc)) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (bench-pg-loop (fx+ i 1) n cols (fx+ acc (pg-cycle i cols)))))
+
+;; ============================================================================
+;; 4. 5-Node Raft Replicated KV Commit Throughput Benchmark
+;; ============================================================================
+
+;; Execute n sequential replicated KV puts on cluster, asserting each commits.
+(def- raft-put-loop ((cluster raft/RaftCluster) (i i64) (n i64)) -> i64 !actors
+  (if (fx>= i n)
+    i
+    (let ((ok (raft/raft-kv-put cluster (cat "k" (str (fxand i 63))) (cat "v" (str i)) 5000)))
+      (if ok
+        (raft-put-loop cluster (fx+ i 1) n)
+        (error (cat "raft put failed at " (str i)))))))
+
+;; Verify sample keys via linearizable ReadIndex reads after bulk puts.
+(def- verify-raft-reads ((cluster raft/RaftCluster) (n i64)) -> bool !actors
+  (let ((v0 (raft/raft-kv-get cluster "k0" 5000))
+        (vlast (raft/raft-kv-get cluster (cat "k" (str (fxand (fx- n 1) 63))) 5000)))
+    (check "raft read k0 non-null" (not (null v0)))
+    (check "raft read last matches" (equal vlast (cat "v" (str (fx- n 1)))))))
+
+;; Entry point: run all 4 correctness + throughput benchmarks and print summary.
+(def xa-cli-main () -> i64 (!io !actors)
+  (verify-proto-edges)
+
+  ;; 1. Protobuf 50,000 cycles (baseline on 6019fe75: 129 ms, 387,487 ops/s)
+  (let* ((pb-n 50000)
+         (t0 (sys-time-ns))
+         (pb-sum (bench-proto-loop 0 pb-n 0))
+         (pb-ns (fx- (sys-time-ns) t0))
+         (pb-ms (fx/ pb-ns 1000000))
+         (pb-ops (ops-per-sec pb-n pb-ns)))
+    (check "proto checksum" (fx= pb-sum (fx* pb-n 17)))
+    (print (cat "BENCH proto_50k: before=387487 ops/s (129 ms) -> after="
+                (str pb-ops) " ops/s (" (str pb-ms) " ms)")))
+
+  ;; 2. RESP3 20,000 cycles (baseline on 6019fe75: 32 ms, 617,319 ops/s)
+  (let* ((resp-n 20000)
+         (t1 (sys-time-ns))
+         (resp-bytes (bench-resp-loop 0 resp-n 0))
+         (resp-ns (fx- (sys-time-ns) t1))
+         (resp-ms (fx/ resp-ns 1000000))
+         (resp-ops (ops-per-sec resp-n resp-ns)))
+    (check "resp bytes > 0" (fx> resp-bytes 0))
+    (print (cat "BENCH resp3_20k: before=617319 ops/s (32 ms) -> after="
+                (str resp-ops) " ops/s (" (str resp-ms) " ms)")))
+
+  ;; 3. PGv3 20,000 cycles (baseline on 6019fe75: 33 ms, 588,799 ops/s)
+  (let* ((pg-n 20000)
+         (cols (list
+                 (pg/make-pgcoldesc "id" 16384 1 23 4 -1 0)
+                 (pg/make-pgcoldesc "name" 16384 2 25 -1 -1 0)
+                 (pg/make-pgcoldesc "email" 16384 3 25 -1 -1 0)
+                 (pg/make-pgcoldesc "note" 16384 4 25 -1 -1 0)))
+         (t2 (sys-time-ns))
+         (pg-bytes (bench-pg-loop 0 pg-n cols 0))
+         (pg-ns (fx- (sys-time-ns) t2))
+         (pg-ms (fx/ pg-ns 1000000))
+         (pg-ops (ops-per-sec pg-n pg-ns)))
+    (check "pg bytes > 0" (fx> pg-bytes 0))
+    (print (cat "BENCH pgv3_20k: before=588799 ops/s (33 ms) -> after="
+                (str pg-ops) " ops/s (" (str pg-ms) " ms)")))
+
+  ;; 4. 5-node Raft replicated KV commit throughput (baseline on 6019fe75: 11 ms, 25,383 ops/s)
+  (let* ((cluster (raft/raft-cluster-start 5))
+         (lid (raft/raft-await-leader cluster 5000)))
+    (check "raft 5-node leader elected" (fx>= lid 0))
+    (let* ((raft-n 300)
+           (t3 (sys-time-ns))
+           (done (raft-put-loop cluster 0 raft-n))
+           (raft-ns (fx- (sys-time-ns) t3))
+           (raft-ms (fx/ raft-ns 1000000))
+           (raft-ops (ops-per-sec raft-n raft-ns)))
+      (check "raft puts completed" (fx= done raft-n))
+      (verify-raft-reads cluster raft-n)
+      (raft/raft-cluster-stop cluster)
+      (print (cat "BENCH raft_5node_300: before=25383 ops/s (11 ms) -> after="
+                  (str raft-ops) " ops/s (" (str raft-ms) " ms)"))))
+
+  (print "PASS t57_acr_wire_raft_perf: proto=ok resp3=ok pgv3=ok raft5=ok")
+  0)

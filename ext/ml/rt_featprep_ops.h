@@ -1,6 +1,10 @@
 #ifndef ALIEN_ML_RT_FEATPREP_OPS_H
 #define ALIEN_ML_RT_FEATPREP_OPS_H
 
+#if defined(__AVX512F__) || defined(__AVX2__)
+#include <immintrin.h>
+#endif
+
 /* CPU feature preprocessing. All results use ordinary generation-tagged tensor
  * handles, including the vocabulary table, so FREE and epoch cleanup apply.
  * Hash bytes are interpreted in little-endian order on every host. */
@@ -105,7 +109,7 @@ static uint64_t fp_hash_bytes(FpHash alg, const uint8_t *p, size_t n, uint64_t s
 }
 
 #if defined(__AVX512F__)
-/* One qword per ID. Murmur32 operates on the low dword of each lane. */
+/* One qword per ID for the 64-bit hashes. */
 static inline __m512i fp_v64(uint64_t x) {
     int64_t bits;
     memcpy(&bits, &x, sizeof(bits));
@@ -129,22 +133,45 @@ static inline __m512i fp_vmix64(__m512i h) {
     return _mm512_xor_si512(h, _mm512_srli_epi64(h, 33));
 }
 
+static inline __m512i fp_v32(uint32_t x) {
+    int32_t bits;
+    memcpy(&bits, &x, sizeof(bits));
+    return _mm512_set1_epi32(bits);
+}
+
 static inline __m512i fp_vm32block(__m512i h, __m512i x) {
-    x = _mm512_mullo_epi32(x, fp_v64(UINT32_C(0xcc9e2d51)));
-    x = _mm512_mullo_epi32(_mm512_rol_epi32(x, 15), fp_v64(UINT32_C(0x1b873593)));
+    x = _mm512_mullo_epi32(x, fp_v32(UINT32_C(0xcc9e2d51)));
+    x = _mm512_mullo_epi32(_mm512_rol_epi32(x, 15), fp_v32(UINT32_C(0x1b873593)));
     h = _mm512_rol_epi32(_mm512_xor_si512(h, x), 13);
-    return _mm512_add_epi32(_mm512_mullo_epi32(h, fp_v64(5)), fp_v64(UINT32_C(0xe6546b64)));
+    return _mm512_add_epi32(_mm512_add_epi32(h, _mm512_slli_epi32(h, 2)), fp_v32(UINT32_C(0xe6546b64)));
+}
+
+/* Deinterleave the low/high halves of 16 IDs, then run one hash per dword. */
+static inline __m512i fp_hash_m32x16(const uint64_t *in, uint32_t seed) {
+    __m512i a = _mm512_loadu_si512(in), b = _mm512_loadu_si512(in + 8);
+    __m512i even = _mm512_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30);
+    __m512i odd = _mm512_add_epi32(even, fp_v32(1));
+    __m512i lo = _mm512_permutex2var_epi32(a, even, b);
+    __m512i hi = _mm512_permutex2var_epi32(a, odd, b);
+    __m512i h = fp_vm32block(fp_vm32block(fp_v32(seed), lo), hi);
+    h = _mm512_xor_si512(h, fp_v32(8));
+    h = _mm512_mullo_epi32(_mm512_xor_si512(h, _mm512_srli_epi32(h, 16)), fp_v32(UINT32_C(0x85ebca6b)));
+    h = _mm512_mullo_epi32(_mm512_xor_si512(h, _mm512_srli_epi32(h, 13)), fp_v32(UINT32_C(0xc2b2ae35)));
+    return _mm512_xor_si512(h, _mm512_srli_epi32(h, 16));
+}
+
+/* For fixed d, floor(h * floor(2^32/d) / 2^32) is at most one below
+ * floor(h/d) for every u32 hash. One unsigned correction gives exact h % d. */
+static inline __m512i fp_m32_rem(__m512i h, __m512i d, __m512i reciprocal) {
+    __m512i even = _mm512_srli_epi64(_mm512_mul_epu32(h, reciprocal), 32);
+    __m512i odd = _mm512_mul_epu32(_mm512_srli_epi64(h, 32), reciprocal);
+    __m512i q = _mm512_mask_blend_epi32(0xaaaa, even, odd);
+    __m512i r = _mm512_sub_epi32(h, _mm512_mullo_epi32(q, d));
+    return _mm512_mask_sub_epi32(r, _mm512_cmp_epu32_mask(r, d, _MM_CMPINT_GE), r, d);
 }
 
 static __m512i fp_hash8(FpHash alg, const uint64_t *in, uint64_t seed) {
-    __m512i x = _mm512_loadu_si512(in), h = fp_v64(seed);
-    if (alg == FP_MUR32) {
-        h = fp_vm32block(fp_vm32block(h, x), _mm512_srli_epi64(x, 32));
-        h = _mm512_xor_si512(h, fp_v64(8));
-        h = _mm512_mullo_epi32(_mm512_xor_si512(h, _mm512_srli_epi32(h, 16)), fp_v64(UINT32_C(0x85ebca6b)));
-        h = _mm512_mullo_epi32(_mm512_xor_si512(h, _mm512_srli_epi32(h, 13)), fp_v64(UINT32_C(0xc2b2ae35)));
-        return _mm512_and_si512(_mm512_xor_si512(h, _mm512_srli_epi32(h, 16)), fp_v64(UINT32_MAX));
-    }
+    __m512i x = _mm512_loadu_si512(in), h;
     if (alg == FP_MUR128) {
         __m512i k = fp_vmul64(_mm512_rol_epi64(fp_vmul64(x, FP_M1), 31), FP_M2);
         __m512i b = fp_v64(seed ^ 8);
@@ -157,6 +184,45 @@ static __m512i fp_hash8(FpHash alg, const uint64_t *in, uint64_t seed) {
     h = fp_vmul64(_mm512_xor_si512(h, _mm512_srli_epi64(h, 33)), FP_P2);
     h = fp_vmul64(_mm512_xor_si512(h, _mm512_srli_epi64(h, 29)), FP_P3);
     return _mm512_xor_si512(h, _mm512_srli_epi64(h, 32));
+}
+#elif defined(__AVX2__)
+static inline __m256i fp_v32(uint32_t x) {
+    int32_t bits;
+    memcpy(&bits, &x, sizeof(bits));
+    return _mm256_set1_epi32(bits);
+}
+
+static inline __m256i fp_vm32block(__m256i h, __m256i x) {
+    x = _mm256_mullo_epi32(x, fp_v32(UINT32_C(0xcc9e2d51)));
+    x = _mm256_or_si256(_mm256_slli_epi32(x, 15), _mm256_srli_epi32(x, 17));
+    x = _mm256_mullo_epi32(x, fp_v32(UINT32_C(0x1b873593)));
+    h = _mm256_xor_si256(h, x);
+    h = _mm256_or_si256(_mm256_slli_epi32(h, 13), _mm256_srli_epi32(h, 19));
+    return _mm256_add_epi32(_mm256_add_epi32(h, _mm256_slli_epi32(h, 2)), fp_v32(UINT32_C(0xe6546b64)));
+}
+
+static inline __m256i fp_hash_m32x8(const uint64_t *in, uint32_t seed) {
+    __m256 a = _mm256_castsi256_ps(_mm256_loadu_si256((const __m256i *)(const void *)in));
+    __m256 b = _mm256_castsi256_ps(_mm256_loadu_si256((const __m256i *)(const void *)(in + 4)));
+    /* Shuffle within 128-bit halves, then restore the original ID order. */
+    __m256i lo = _mm256_permute4x64_epi64(_mm256_castps_si256(_mm256_shuffle_ps(a, b, 0x88)), 0xd8);
+    __m256i hi = _mm256_permute4x64_epi64(_mm256_castps_si256(_mm256_shuffle_ps(a, b, 0xdd)), 0xd8);
+    __m256i h = fp_vm32block(fp_vm32block(fp_v32(seed), lo), hi);
+    h = _mm256_xor_si256(h, fp_v32(8));
+    h = _mm256_mullo_epi32(_mm256_xor_si256(h, _mm256_srli_epi32(h, 16)), fp_v32(UINT32_C(0x85ebca6b)));
+    h = _mm256_mullo_epi32(_mm256_xor_si256(h, _mm256_srli_epi32(h, 13)), fp_v32(UINT32_C(0xc2b2ae35)));
+    return _mm256_xor_si256(h, _mm256_srli_epi32(h, 16));
+}
+
+static inline __m256i fp_m32_rem(__m256i h, __m256i d, __m256i reciprocal) {
+    __m256i even = _mm256_srli_epi64(_mm256_mul_epu32(h, reciprocal), 32);
+    __m256i odd = _mm256_mul_epu32(_mm256_srli_epi64(h, 32), reciprocal);
+    __m256i q = _mm256_blend_epi32(even, odd, 0xaa);
+    __m256i r = _mm256_sub_epi32(h, _mm256_mullo_epi32(q, d));
+    __m256i sign = fp_v32(UINT32_C(0x80000000));
+    __m256i dm1 = _mm256_sub_epi32(d, fp_v32(1));
+    __m256i ge = _mm256_cmpgt_epi32(_mm256_xor_si256(r, sign), _mm256_xor_si256(dm1, sign));
+    return _mm256_sub_epi32(r, _mm256_and_si256(ge, d));
 }
 #endif
 
@@ -212,8 +278,39 @@ static void fp_hash_worker(void *ctx, int tid, int nt) {
             t->out[i] = fp_bucket(fp_xfinal(h), t->buckets);
         }
     } else {
+#if defined(__AVX512F__) || defined(__AVX2__)
+        if (t->alg == FP_MUR32) {
+            /* The hash is at most UINT32_MAX; buckets larger than that are
+             * a no-op. Widen after masking to keep two sets of dword lanes. */
+            uint32_t seed = (uint32_t)t->seed, mask = (uint32_t)(t->buckets - 1);
+            bool use_mask = t->buckets > UINT32_MAX || !t->buckets || fp_pow2(t->buckets);
+            uint32_t d = (uint32_t)t->buckets;
+            uint32_t reciprocal = use_mask ? 0 : (uint32_t)((UINT64_C(1) << 32) / d);
 #if defined(__AVX512F__)
-        if (t->buckets == 0 || fp_pow2(t->buckets)) {
+            const size_t lanes = 16;
+            __m512i vm = fp_v32(t->buckets > UINT32_MAX ? UINT32_MAX : mask);
+            __m512i vd = fp_v32(d), vr = fp_v32(reciprocal);
+            for (; end - i >= lanes; i += lanes) {
+                __m512i h = fp_hash_m32x16(t->ids[0] + i, seed);
+                h = use_mask ? _mm512_and_si512(h, vm) : fp_m32_rem(h, vd, vr);
+                _mm512_storeu_si512(t->out + i, _mm512_cvtepu32_epi64(_mm512_castsi512_si256(h)));
+                _mm512_storeu_si512(t->out + i + 8, _mm512_cvtepu32_epi64(_mm512_extracti64x4_epi64(h, 1)));
+            }
+#else
+            const size_t lanes = 8;
+            __m256i vm = fp_v32(t->buckets > UINT32_MAX ? UINT32_MAX : mask);
+            __m256i vd = fp_v32(d), vr = fp_v32(reciprocal);
+            for (; end - i >= lanes; i += lanes) {
+                __m256i h = fp_hash_m32x8(t->ids[0] + i, seed);
+                h = use_mask ? _mm256_and_si256(h, vm) : fp_m32_rem(h, vd, vr);
+                _mm256_storeu_si256((__m256i *)(void *)(t->out + i), _mm256_cvtepu32_epi64(_mm256_castsi256_si128(h)));
+                _mm256_storeu_si256((__m256i *)(void *)(t->out + i + 4), _mm256_cvtepu32_epi64(_mm256_extracti128_si256(h, 1)));
+            }
+#endif
+        }
+#endif
+#if defined(__AVX512F__)
+        else if (t->buckets == 0 || fp_pow2(t->buckets)) {
             __m512i mask = fp_v64(t->buckets - 1);
             for (; end - i >= 8; i += 8) {
                 __m512i h = fp_hash8(t->alg, t->ids[0] + i, t->seed);
@@ -317,7 +414,14 @@ static void fp_vocab_worker(void *ctx, int tid, int nt) {
 typedef struct { uint64_t count; double mean, m2, min, max; } FpStats;
 typedef struct { const float *in; FpStats *chunks; size_t n, nchunks; } FpStatsTask;
 
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC push_options
+#pragma GCC optimize ("fp-contract=off")
+#endif
 static void fp_stats_worker(void *ctx, int tid, int nt) {
+#if defined(__clang__)
+#pragma STDC FP_CONTRACT OFF
+#endif
     const FpStatsTask *t = ctx;
     for (size_t c = (size_t)tid; c < t->nchunks; c += (size_t)nt) {
         FpStats s = {0, 0, 0, INFINITY, -INFINITY};
@@ -337,6 +441,9 @@ static void fp_stats_worker(void *ctx, int tid, int nt) {
 }
 
 static bool fp_stats(RtState *st, const RtSlot *in, uint64_t *out, char *code, char *err, size_t errsz) {
+#if defined(__clang__)
+#pragma STDC FP_CONTRACT OFF
+#endif
     size_t n = (size_t)in->numel, nc = (n + FP_STATS_CHUNK - 1) / FP_STATS_CHUNK;
     FpStats *chunks = nc ? calloc(nc, sizeof(*chunks)) : NULL;
     if (nc && !chunks) return rt_op_err(code, err, errsz, "ERR_ALLOC", "stats scratch allocation failed");
@@ -362,6 +469,9 @@ static bool fp_stats(RtState *st, const RtSlot *in, uint64_t *out, char *code, c
     memcpy(st->slots[slot].host_ptr, vals, sizeof(vals));
     return true;
 }
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC pop_options
+#endif
 
 /* Per-column config: fill, lo, hi, log flag, norm mode, a, b, epsilon.
  * Mode 1: a=mean, b=std. Mode 2: a=min, b=max. Clip then log1p(max(x,0)). */

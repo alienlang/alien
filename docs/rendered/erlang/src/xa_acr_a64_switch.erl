@@ -367,7 +367,7 @@ xa_acr_a64_clear_ir() ->
     _Th13 = xa_acr_a64_clear_pairs(0, 32, _Th12),
     _Th14 = al_cons([lbl, "rt_acr_clear_tc"], _Th13),
     _Th15 = al_cons([ret], _Th14),
-    _Th16 = xa_acr_a64_clear_pairs(0, 14, _Th15),
+    _Th16 = xa_acr_a64_clear_pairs(0, 16, _Th15),
     al_cons([lbl, "rt_acr_clear_desc"], _Th16).
 
 %% Combine switch, polling, descriptor lifetime, and legacy syscall stubs for the native backend.

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 36 fns, 1 structs | 26 effectful]
+# [Alien pure view (python) | 34 fns, 1 structs | 25 effectful]
 # effects: spawn=2
 from __future__ import annotations
 from dataclasses import dataclass
@@ -65,7 +65,7 @@ type AcrSupervisor__ChildEntry[I, R] = tuple[AcrSupervisor__SupPid, AcrSuperviso
 # Child summary pair (list id pid) sent in sup-ready, children, and children-restarted notices.
 type AcrSupervisor__ChildSummaryItem = tuple[AcrSupervisor__ChildId, list[AcrSupervisor__SupPid]]
 
-# Split result around a crashed child: #(prefix-entries crashed-entry suffix-entries).
+# Split result around a crashed child: #(reversed-prefix-entries crashed-entry suffix-entries).
 type AcrSupervisor__ChildSplit[I, R] = tuple[list[AcrSupervisor__ChildEntry[I, R]], AcrSupervisor__ChildEntry[I, R], list[AcrSupervisor__ChildEntry[I, R]]]
 
 # Parent notice protocol: the (list tag ...) notices a supervisor sends to the actor that started it
@@ -155,25 +155,59 @@ def acr_supervisor__sup_proper_list_p[A](xs0: A) -> bool:
     else:
         return None
 
-# A child spec is exactly three fields, with a callable and proper argument list.
+# Return t iff child id cid already appears in seen (by structural equality).
 # local
-def acr_supervisor__sup_child_spec_p[A](spec0: A) -> bool:
-    spec = (sym("spec") if al_num_eq(0, 1) else spec0)
-    match spec:
-        case [_, fn, args]:
-            return (acr_supervisor__sup_proper_list_p(args) if al_truthy(functionp(fn)) else None)
-        case _:
-            return None
+def acr_supervisor__sup_id_mem_p[A](cid: A, seen: list[A]) -> bool:
+    if (seen is None):
+        return None
+    elif al_equal(cid, head(seen)):
+        return True
+    else:
+        return acr_supervisor__sup_id_mem_p(cid, tail(seen))
 
-# Reject a malformed child spec before starting the supervisor or any of its children.
+# Validate every legacy child spec synchronously before spawning: proper spec list, exact
+# (list id fn args) shape, callable fn, proper args list, and unique child ids across the supervisor.
 # local
-def acr_supervisor__sup_check_child_specs[E](specs: list[E]) -> bool:
+# !caps: !dyn
+def acr_supervisor__sup_validate_specs[E](specs: list[E], seen: list[E]) -> bool:
     if (specs is None):
         return True
-    elif al_truthy(acr_supervisor__sup_child_spec_p(head(specs))):
-        return acr_supervisor__sup_check_child_specs(tail(specs))
+    elif (not pairp(specs)):
+        raise RuntimeError("supervisor: child-specs must be a proper list")
     else:
-        raise RuntimeError("supervisor: child spec must be (list id fn args)")
+        sp0 = head(specs)
+        sp = (sym("spec") if al_num_eq(0, 1) else sp0)
+        if (not (pairp(sp) and pairp(tail(sp)) and pairp(tail(tail(sp))) and (tail(tail(tail(sp))) is None))):
+            raise RuntimeError("supervisor: child spec must be (list id fn args)")
+        elif (not al_truthy(functionp(nth(1, sp)))):
+            raise RuntimeError(("supervisor: child fn must be callable for id: " + str(nth(0, sp))))
+        elif (not al_truthy(acr_supervisor__sup_proper_list_p(nth(2, sp)))):
+            raise RuntimeError(("supervisor: child args must be a proper list for id: " + str(nth(0, sp))))
+        elif al_truthy(acr_supervisor__sup_id_mem_p(nth(0, sp), seen)):
+            raise RuntimeError(("supervisor: duplicate child id: " + str(nth(0, sp))))
+        else:
+            return acr_supervisor__sup_validate_specs(tail(specs), cons(nth(0, sp), seen))
+
+# Reject duplicate child ids among typed child specs (by structural equality) before spawning anything.
+# local
+# !caps: !e
+def acr_supervisor__sup_check_typed_ids[I, R](specs: list[AcrSupervisor__ChildSpec[I, R]], seen: list[I]) -> bool:
+    if (specs is None):
+        return True
+    elif al_truthy(acr_supervisor__sup_id_mem_p(acr_supervisor__childspec_id(head(specs)), seen)):
+        raise RuntimeError(("supervisor: duplicate child id: " + str(acr_supervisor__childspec_id(head(specs)))))
+    else:
+        return acr_supervisor__sup_check_typed_ids(tail(specs), cons(acr_supervisor__childspec_id(head(specs)), seen))
+
+# Validate restart-intensity bounds: max-restarts >= 0 and max-seconds >= 1.
+# local
+def acr_supervisor__sup_check_intensity(max_restarts: int, max_seconds: int) -> bool:
+    if (max_restarts < 0):
+        raise RuntimeError(("supervisor: max-restarts must be >= 0, got: " + str(max_restarts)))
+    elif (max_seconds < 1):
+        raise RuntimeError(("supervisor: max-seconds must be >= 1, got: " + str(max_seconds)))
+    else:
+        return True
 
 # Spawn and link every validated child spec, preserving declaration order.
 # local
@@ -208,57 +242,17 @@ def acr_supervisor__sup_child_summary[I, R](children: list[AcrSupervisor__ChildE
         ent = head(children)
         return acr_supervisor__sup_child_summary(tail(children), cons(cons(al_at(ent, 1), cons(al_at(ent, 0), None)), acc))
 
-# Look up a child entry by pid, or return nil.
+# Reverse child entry list xs onto acc without allocating an intermediate reversed list.
 # local
 # !caps: !e
-def acr_supervisor__sup_find_child[I, R](children: list[AcrSupervisor__ChildEntry[I, R]], target_pid: AcrSupervisor__SupPid) -> AcrSupervisor__ChildEntry[I, R] | None:
-    if (children is None):
-        return None
-    elif al_equal(al_at(head(children), 0), target_pid):
-        return head(children)
+def acr_supervisor__sup_rev_append[I, R](xs: list[AcrSupervisor__ChildEntry[I, R]], acc: list[AcrSupervisor__ChildEntry[I, R]]) -> list[AcrSupervisor__ChildEntry[I, R]]:
+    if (xs is None):
+        return acc
     else:
-        return acr_supervisor__sup_find_child(tail(children), target_pid)
+        return acr_supervisor__sup_rev_append(tail(xs), cons(head(xs), acc))
 
-# Remove the child entry matching dead-pid from children.
-# local
-# !caps: !e
-def acr_supervisor__sup_remove_child[I, R](children: list[AcrSupervisor__ChildEntry[I, R]], dead_pid: AcrSupervisor__SupPid, acc: list[AcrSupervisor__ChildEntry[I, R]]) -> list[AcrSupervisor__ChildEntry[I, R]]:
-    if (children is None):
-        return reverse(acc)
-    else:
-        ent = head(children)
-        if al_equal(al_at(ent, 0), dead_pid):
-            return acr_supervisor__sup_remove_child(tail(children), dead_pid, acc)
-        else:
-            return acr_supervisor__sup_remove_child(tail(children), dead_pid, cons(ent, acc))
-
-# Replace the pid of the child entry matching dead-pid with new-pid.
-# local
-# !caps: !e
-def acr_supervisor__sup_replace_child[I, R](children: list[AcrSupervisor__ChildEntry[I, R]], dead_pid: AcrSupervisor__SupPid, new_pid: AcrSupervisor__SupPid, acc: list[AcrSupervisor__ChildEntry[I, R]]) -> list[AcrSupervisor__ChildEntry[I, R]]:
-    if (children is None):
-        return reverse(acc)
-    else:
-        ent = head(children)
-        if al_equal(al_at(ent, 0), dead_pid):
-            return acr_supervisor__sup_replace_child(tail(children), dead_pid, new_pid, cons([new_pid, al_at(ent, 1), al_at(ent, 2)], acc))
-        else:
-            return acr_supervisor__sup_replace_child(tail(children), dead_pid, new_pid, cons(ent, acc))
-
-# Monitor, unlink, and send untrappable 'kill to every child in children order before awaiting exits.
-# local
-# !caps: !actors
-def acr_supervisor__sup_send_kills[I, R](children: list[AcrSupervisor__ChildEntry[I, R]]) -> bool:
-    if (children is None):
-        return True
-    else:
-        cpid = al_at(head(children), 0)
-        monitor(cpid)
-        acr_supervisor__unlink(cpid)
-        acr_supervisor__exit_actor(cpid, sym("kill"))
-        return acr_supervisor__sup_send_kills(tail(children))
-
-# Block until a 'down notice arrives for cpid, re-sending 'kill every 5s until it terminates.
+# Block until a 'down notice arrives for cpid, re-sending untrappable 'kill every 250ms,
+# then drain any stale (exit cpid _) signal already queued in the supervisor mailbox.
 # local
 # !caps: !actors
 def acr_supervisor__sup_await_down(cpid: AcrSupervisor__SupPid) -> bool:
@@ -276,53 +270,60 @@ def acr_supervisor__sup_await_down(cpid: AcrSupervisor__SupPid) -> bool:
                         )
                 )(__xar_msg[1])
             )
-    )(recv_timeout(5000))
+    )(recv_timeout(250))
     if al_truthy(done):
+        __xar_msg = recv_timeout(0)  # recv-match
+        if __xar_msg is None:
+            None
+        else:
+            __xar_m = __xar_msg[1]
+            match __xar_m:
+                case [_xa_m0, p, _] if (_xa_m0 == sym("exit") and al_equal(p, cpid)):
+                    True
         return True
     else:
         acr_supervisor__exit_actor(cpid, sym("kill"))
         return acr_supervisor__sup_await_down(cpid)
 
-# Wait for every child in children to deliver its 'down notice.
-# local
-# !caps: !actors
-def acr_supervisor__sup_await_all[I, R](children: list[AcrSupervisor__ChildEntry[I, R]]) -> bool:
-    if (children is None):
-        return True
-    else:
-        acr_supervisor__sup_await_down(al_at(head(children), 0))
-        return acr_supervisor__sup_await_all(tail(children))
-
-# Monitor, unlink, and send untrappable 'kill to all children first, then await every 'down
-# notice so old children are dead before replacements spawn or stop confirmation is sent.
+# Terminate children sequentially in list order (callers pass reversed spec order): monitor, unlink,
+# send untrappable 'kill, and await 'down for each child before stopping the next, so old children are
+# dead before replacements spawn or stop confirmation is sent.
 # local
 # !caps: !actors
 def acr_supervisor__sup_kill_all[I, R](children: list[AcrSupervisor__ChildEntry[I, R]]) -> bool:
-    acr_supervisor__sup_send_kills(children)
-    return acr_supervisor__sup_await_all(children)
+    if (children is None):
+        return True
+    else:
+        cpid = al_at(head(children), 0)
+        monitor(cpid)
+        acr_supervisor__unlink(cpid)
+        acr_supervisor__exit_actor(cpid, sym("kill"))
+        acr_supervisor__sup_await_down(cpid)
+        return acr_supervisor__sup_kill_all(tail(children))
 
-# Split children around target-pid into #(prefix entry suffix) preserving spec order, or nil if absent.
+# Split children around target-pid into #(prefix-rev entry suffix) in a single pass, or nil if absent.
 # local
 # !caps: !e
 def acr_supervisor__sup_split_at[I, R](children: list[AcrSupervisor__ChildEntry[I, R]], target_pid: AcrSupervisor__SupPid, prefix_rev: list[AcrSupervisor__ChildEntry[I, R]]) -> AcrSupervisor__ChildSplit[I, R] | None:
     if (children is None):
         return None
     elif al_equal(al_at(head(children), 0), target_pid):
-        return [reverse(prefix_rev), head(children), tail(children)]
+        return [prefix_rev, head(children), tail(children)]
     else:
         return acr_supervisor__sup_split_at(tail(children), target_pid, cons(head(children), prefix_rev))
 
-# Prune restart timestamps strictly older than cutoff (now - window_ns).
+# Prune newest-first restart timestamps strictly older than window-ns relative to now,
+# using overflow-proof age comparison (now - t0 <= window-ns) and stopping at the first expired entry.
 # local
-def acr_supervisor__sup_prune_ts(ts_list: list[int], cutoff: int, acc: list[int]) -> list[int]:
+def acr_supervisor__sup_prune_ts(ts_list: list[int], now: int, window_ns: int, acc: list[int]) -> list[int]:
     if (ts_list is None):
         return reverse(acc)
     else:
         t0 = head(ts_list)
-        if (t0 >= cutoff):
-            return acr_supervisor__sup_prune_ts(tail(ts_list), cutoff, cons(t0, acc))
+        if (al_wrap((now - t0)) <= window_ns):
+            return acr_supervisor__sup_prune_ts(tail(ts_list), now, window_ns, cons(t0, acc))
         else:
-            return acr_supervisor__sup_prune_ts(tail(ts_list), cutoff, acc)
+            return reverse(acc)
 
 # Validate supervision restart strategy symbol, aborting on unsupported strategy names.
 # local
@@ -338,127 +339,133 @@ def acr_supervisor__sup_check_strategy(strategy: str) -> str:
 # Parent notices are consed so every element checks against the typed SupNotice handle protocol.
 # local
 # !caps: (!io !actors !e)
-def acr_supervisor__sup_loop[I, R](parent: Pid[AcrSupervisor__SupNotice], strategy: str, children: list[AcrSupervisor__ChildEntry[I, R]], restart_ts: list[int], max_restarts: int, max_seconds: int) -> str:
+def acr_supervisor__sup_loop[I, R](parent: Pid[AcrSupervisor__SupNotice], strategy: str, children: list[AcrSupervisor__ChildEntry[I, R]], restart_ts: list[int], max_restarts: int, window_ns: int) -> str:
     msg = recv()
     if al_eq(msg, sym("stop")):
         acr_supervisor__sup_kill_all(reverse(children))
         send(parent, cons(sym("sup-stopped"), cons(self(), None)))
         return sym("stopped")
-    elif (pairp(msg) and al_eq(head(msg), sym("stop")) and pairp(tail(msg))):
-        acr_supervisor__sup_kill_all(reverse(children))
-        reply_to = nth(1, msg)
-        if al_truthy(pidp(reply_to)):
-            send(reply_to, [sym("sup-stopped"), self()])
-        else:
-            send(parent, cons(sym("sup-stopped"), cons(self(), None)))
-        return sym("stopped")
-    elif (pairp(msg) and al_eq(head(msg), sym("which-children")) and pairp(tail(msg))):
-        reply_to = nth(1, msg)
-        if al_truthy(pidp(reply_to)):
-            send(reply_to, [sym("children"), acr_supervisor__sup_child_summary(children, None)])
-        return acr_supervisor__sup_loop(parent, strategy, children, restart_ts, max_restarts, max_seconds)
-    elif (pairp(msg) and al_eq(head(msg), sym("exit")) and pairp(tail(msg)) and pairp(tail(tail(msg)))):
-        dead_pid = nth(1, msg)
-        reason = nth(2, msg)
-        entry = (acr_supervisor__sup_find_child(children, dead_pid) if al_truthy(pidp(dead_pid)) else None)
-        if (al_truthy(pidp(dead_pid)) and al_equal(dead_pid, parent)):
-            acr_supervisor__sup_kill_all(reverse(children))
-            if al_eq(reason, sym("normal")):
-                return sym("parent-exit")
+    elif (not pairp(msg)):
+        return acr_supervisor__sup_loop(parent, strategy, children, restart_ts, max_restarts, window_ns)
+    else:
+        tag = head(msg)
+        rest1 = tail(msg)
+        if (al_eq(tag, sym("exit")) and pairp(rest1) and pairp(tail(rest1))):
+            dead_pid = head(rest1)
+            reason = head(tail(rest1))
+            if (not al_truthy(pidp(dead_pid))):
+                return acr_supervisor__sup_loop(parent, strategy, children, restart_ts, max_restarts, window_ns)
+            elif al_equal(dead_pid, parent):
+                acr_supervisor__sup_kill_all(reverse(children))
+                if al_eq(reason, sym("normal")):
+                    return sym("parent-exit")
+                else:
+                    raise RuntimeError(("supervisor: parent exited: " + str(reason)))
             else:
-                raise RuntimeError(("supervisor: parent exited: " + str(reason)))
-        elif ((entry is None) or (not al_truthy(pidp(dead_pid)))):
-            return acr_supervisor__sup_loop(parent, strategy, children, restart_ts, max_restarts, max_seconds)
-        elif al_eq(reason, sym("normal")):
-            send(parent, cons(sym("child-done"), cons(al_at(entry, 1), cons(dead_pid, None))))
-            return acr_supervisor__sup_loop(parent, strategy, acr_supervisor__sup_remove_child(children, dead_pid, None), restart_ts, max_restarts, max_seconds)
-        else:
-            now = sys_time_ns()
-            win_sec = (1 if (max_seconds < 1) else (1000000000 if (max_seconds > 1000000000) else max_seconds))
-            window_ns = (win_sec * 1000000000)
-            cutoff = (now - window_ns)
-            recent = cons(now, acr_supervisor__sup_prune_ts(restart_ts, cutoff, None))
-            recent_count = al_len(recent)
-            cid = al_at(entry, 1)
-            if (recent_count > max_restarts):
-                acr_supervisor__sup_kill_all(reverse(acr_supervisor__sup_remove_child(children, dead_pid, None)))
-                send(
-                    parent,
-                    cons(sym("sup-max-restarts"), cons(cid, cons(dead_pid, cons(al_wrap((recent_count - 1)), None))))
-                )
-                return sym("max-restarts")
-            elif al_eq(strategy, sym("one-for-all")):
-                others = acr_supervisor__sup_remove_child(children, dead_pid, None)
-                _kill = acr_supervisor__sup_kill_all(reverse(others))
-                next_children = acr_supervisor__sup_respawn_all(children, None)
-                send(
-                    parent,
-                    cons(
-                        sym("children-restarted"),
-                        cons(
-                            strategy,
-                            cons(
-                                cid,
-                                cons(
-                                    dead_pid,
-                                    cons(acr_supervisor__sup_child_summary(next_children, None), cons(recent_count, None))
-                                )
-                            )
-                        )
-                    )
-                )
-                return acr_supervisor__sup_loop(parent, strategy, next_children, recent, max_restarts, max_seconds)
-            elif al_eq(strategy, sym("rest-for-one")):
                 sp = acr_supervisor__sup_split_at(children, dead_pid, None)
                 if (sp is None):
-                    return acr_supervisor__sup_loop(parent, strategy, children, recent, max_restarts, max_seconds)
+                    return acr_supervisor__sup_loop(parent, strategy, children, restart_ts, max_restarts, window_ns)
                 else:
-                    prefix = al_at(sp, 0)
-                    crashed = al_at(sp, 1)
+                    prefix_rev = al_at(sp, 0)
+                    entry = al_at(sp, 1)
                     suffix = al_at(sp, 2)
-                    _kill = acr_supervisor__sup_kill_all(reverse(suffix))
-                    restarted = acr_supervisor__sup_respawn_all(cons(crashed, suffix), None)
-                    next_children = append(prefix, restarted)
-                    send(
-                        parent,
-                        cons(
-                            sym("children-restarted"),
-                            cons(
-                                strategy,
+                    child_pid = al_at(entry, 0)
+                    cid = al_at(entry, 1)
+                    if al_eq(reason, sym("normal")):
+                        send(parent, cons(sym("child-done"), cons(cid, cons(child_pid, None))))
+                        return acr_supervisor__sup_loop(parent, strategy, acr_supervisor__sup_rev_append(prefix_rev, suffix), restart_ts, max_restarts, window_ns)
+                    else:
+                        now = sys_time_ns()
+                        recent = cons(now, acr_supervisor__sup_prune_ts(restart_ts, now, window_ns, None))
+                        recent_count = al_len(recent)
+                        if (recent_count > max_restarts):
+                            acr_supervisor__sup_kill_all(acr_supervisor__sup_rev_append(suffix, prefix_rev))
+                            send(
+                                parent,
+                                cons(sym("sup-max-restarts"), cons(cid, cons(child_pid, cons(al_wrap((recent_count - 1)), None))))
+                            )
+                            return sym("max-restarts")
+                        elif al_eq(strategy, sym("one-for-all")):
+                            _kill = acr_supervisor__sup_kill_all(acr_supervisor__sup_rev_append(suffix, prefix_rev))
+                            next_children = acr_supervisor__sup_respawn_all(children, None)
+                            send(
+                                parent,
                                 cons(
-                                    cid,
+                                    sym("children-restarted"),
                                     cons(
-                                        dead_pid,
-                                        cons(acr_supervisor__sup_child_summary(next_children, None), cons(recent_count, None))
+                                        strategy,
+                                        cons(
+                                            cid,
+                                            cons(
+                                                child_pid,
+                                                cons(acr_supervisor__sup_child_summary(next_children, None), cons(recent_count, None))
+                                            )
+                                        )
                                     )
                                 )
                             )
-                        )
-                    )
-                    return acr_supervisor__sup_loop(parent, strategy, next_children, recent, max_restarts, max_seconds)
+                            return acr_supervisor__sup_loop(parent, strategy, next_children, recent, max_restarts, window_ns)
+                        elif al_eq(strategy, sym("rest-for-one")):
+                            _kill = acr_supervisor__sup_kill_all(reverse(suffix))
+                            restarted = acr_supervisor__sup_respawn_all(cons(entry, suffix), None)
+                            next_children = acr_supervisor__sup_rev_append(prefix_rev, restarted)
+                            send(
+                                parent,
+                                cons(
+                                    sym("children-restarted"),
+                                    cons(
+                                        strategy,
+                                        cons(
+                                            cid,
+                                            cons(
+                                                child_pid,
+                                                cons(acr_supervisor__sup_child_summary(next_children, None), cons(recent_count, None))
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                            return acr_supervisor__sup_loop(parent, strategy, next_children, recent, max_restarts, window_ns)
+                        else:
+                            spec = al_at(entry, 2)
+                            new_pid = acr_supervisor__sup_spawn_child(spec)
+                            new_entry = [new_pid, cid, spec]
+                            next_children = acr_supervisor__sup_rev_append(prefix_rev, cons(new_entry, suffix))
+                            send(
+                                parent,
+                                cons(sym("child-restarted"), cons(cid, cons(child_pid, cons(new_pid, cons(recent_count, None)))))
+                            )
+                            return acr_supervisor__sup_loop(parent, strategy, next_children, recent, max_restarts, window_ns)
+        elif (al_eq(tag, sym("which-children")) and pairp(rest1)):
+            reply_to = head(rest1)
+            if al_truthy(pidp(reply_to)):
+                send(reply_to, [sym("children"), acr_supervisor__sup_child_summary(children, None)])
+            return acr_supervisor__sup_loop(parent, strategy, children, restart_ts, max_restarts, window_ns)
+        elif (al_eq(tag, sym("stop")) and pairp(rest1)):
+            acr_supervisor__sup_kill_all(reverse(children))
+            reply_to = head(rest1)
+            if al_truthy(pidp(reply_to)):
+                send(reply_to, [sym("sup-stopped"), self()])
             else:
-                sp = al_at(entry, 2)
-                new_pid = acr_supervisor__sup_spawn_child(sp)
-                next_children = acr_supervisor__sup_replace_child(children, dead_pid, new_pid, None)
-                send(
-                    parent,
-                    cons(sym("child-restarted"), cons(cid, cons(dead_pid, cons(new_pid, cons(recent_count, None)))))
-                )
-                return acr_supervisor__sup_loop(parent, strategy, next_children, recent, max_restarts, max_seconds)
-    else:
-        return acr_supervisor__sup_loop(parent, strategy, children, restart_ts, max_restarts, max_seconds)
+                send(parent, cons(sym("sup-stopped"), cons(self(), None)))
+            return sym("stopped")
+        else:
+            return acr_supervisor__sup_loop(parent, strategy, children, restart_ts, max_restarts, window_ns)
 
-# Supervisor actor entry: enables trap-exit, spawns/links children, notifies parent, and loops.
+# Supervisor actor entry: enables trap-exit, precomputes the clamped restart window, spawns/links
+# children, notifies parent, and loops.
 # local
 # !caps: (!io !actors !e)
 def acr_supervisor__sup_entry[I, R](parent: Pid[AcrSupervisor__SupNotice], strategy: str, child_specs: list[AcrSupervisor__ChildSpec[I, R]], max_restarts: int, max_seconds: int) -> str:
     acr_supervisor__trap_exit(True)
+    win_sec = (1 if (max_seconds < 1) else (1000000000 if (max_seconds > 1000000000) else max_seconds))
+    window_ns = al_wrap((win_sec * 1000000000))
     children = acr_supervisor__sup_spawn_all(child_specs, None)
     send(
         parent,
         cons(sym("sup-ready"), cons(self(), cons(acr_supervisor__sup_child_summary(children, None), None)))
     )
-    return acr_supervisor__sup_loop(parent, strategy, children, None, max_restarts, max_seconds)
+    return acr_supervisor__sup_loop(parent, strategy, children, None, max_restarts, window_ns)
 
 # Spawn the supervisor actor itself, which owns starting and restarting the given specs.
 # local
@@ -479,6 +486,8 @@ def acr_supervisor__acr_child_spec[I, R](id: I, start: Callable[[], R]) -> AcrSu
 # (max-restarts in max-seconds). Every child start is checked through !e, so nothing here is dynamic.
 # !caps: (!io !actors !e)
 def acr_supervisor__start_supervisor_typed_opts[I, R](strategy: str, child_specs: list[AcrSupervisor__ChildSpec[I, R]], max_restarts: int, max_seconds: int) -> Pid[AcrSupervisor__SupCtl]:
+    acr_supervisor__sup_check_intensity(max_restarts, max_seconds)
+    acr_supervisor__sup_check_typed_ids(child_specs, None)
     return acr_supervisor__sup_start(self(), acr_supervisor__sup_check_strategy(strategy), child_specs, max_restarts, max_seconds)
 
 # Start a supervisor over typed child specs with the default 60-second restart-intensity window.
@@ -508,11 +517,13 @@ def acr_supervisor__legacy_child_specs[E, I, R](specs: list[E], acc: list[AcrSup
     else:
         return acr_supervisor__legacy_child_specs(tail(specs), cons(acr_supervisor__legacy_child_spec(head(specs)), acc))
 
-# Validate the complete legacy child list in the caller, then start the supervisor on typed specs.
+# Validate restart limits and the complete legacy child list in the caller, then start the supervisor on
+# typed specs.
 # local
 # !caps: (!io !actors !dyn)
 def acr_supervisor__sup_start_legacy[E](parent: Pid[AcrSupervisor__SupNotice], strategy: str, child_specs: list[E], max_restarts: int, max_seconds: int) -> Pid[AcrSupervisor__SupCtl]:
-    acr_supervisor__sup_check_child_specs(child_specs)
+    acr_supervisor__sup_check_intensity(max_restarts, max_seconds)
+    acr_supervisor__sup_validate_specs(child_specs, None)
     return acr_supervisor__sup_start(parent, strategy, acr_supervisor__legacy_child_specs(child_specs, None), max_restarts, max_seconds)
 
 # Start a supervisor actor with strategy ('one-for-one, 'one-for-all, or 'rest-for-one),

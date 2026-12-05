@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 2285 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 2430 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 package alien
 
@@ -405,12 +405,13 @@ func xaCmodTraceFn(mod any) any {
 	}
 }
 
-// Returns t when `fname` is an internal embedded stdlib helper excluded from `--trace "*"`
-// (preventing recursive tracing when the tracer calls `xa-std-json-str` -> `xa-json-plain-*`).
+// Returns t when `fname` is an internal embedded stdlib helper excluded from `--trace "*"` (preventing recursive
+// tracing when the tracer calls `xa-std-json-str` -> `xa-json-*` escapers, or traced key sorts reach `xa-u32-cmp`).
 func xaTraceStdHelperP(fname string) bool {
 	n := alLen(fname)
 	return (((n >= 7) && alEqual(alSub(fname, 0, 7), "xa-std-")) ||
-		((n >= 14) && alEqual(alSub(fname, 0, 14), "xa-json-plain-")) ||
+		((n >= 8) && alEqual(alSub(fname, 0, 8), "xa-json-")) ||
+		((n >= 7) && alEqual(alSub(fname, 0, 7), "xa-u32-")) ||
 		((n >= 8) && alEqual(alSub(fname, 0, 8), "xa-kcmp-")) ||
 		((n >= 8) && alEqual(alSub(fname, 0, 8), "xa-pvec-")))
 }
@@ -2287,12 +2288,42 @@ func xaParseTypeHdr(hdr any, errpfx any) any {
 	}
 }
 
+// Tests whether a `(a Trait1 Trait2)` constraint list names only plain trait symbols.
+func xaTrCnamesOkP(xs any) any {
+	if (xs == nil) {
+		return true
+	} else if (pairp(xs) == nil) {
+		return nil
+	} else if (symbolp(alHead(xs)) && ((alHead(xs) == nil) == nil) && (xaSymBangP(alHead(xs)) == nil)) {
+		return xaTrCnamesOkP(alTail(xs))
+	} else {
+		return nil
+	}
+}
+
+// Unwraps a trait-constrained header parameter `(a Ord)` to its bare type-parameter symbol so every
+// existing header consumer keeps seeing a plain parameter list; plain parameters pass through.
+func xaTrHdrParamSym(p any, nstr any) any {
+	if (pairp(p) == nil) {
+		return p
+	} else if (alTruthy(xaProperListP(p)) &&
+		symbolp(alHead(p)) &&
+		((alHead(p) == nil) == nil) &&
+		(xaSymBangP(alHead(p)) == nil) &&
+		pairp(alTail(p)) &&
+		alTruthy(xaTrCnamesOkP(alTail(p)))) {
+		return alHead(p)
+	} else {
+		panic(alCat("Type error: invalid type parameter ", alCat(formatSexp(p), alCat(" in ", nstr))))
+	}
+}
+
 // Validates generic type parameters and `!e` effect parameters on a `def`/`defun` header, separating them into `(tparams effparams)`.
 func xaParseFnTparamsLoop(ps any, nstr any, seen_tp any, seen_eff any, tp_acc any, eff_acc any) any {
 	if (ps == nil) {
 		return []any{reverse(tp_acc), reverse(eff_acc)}
 	} else {
-		p := alHead(ps)
+		p := xaTrHdrParamSym(alHead(ps), nstr)
 		if (symbolp(p) == nil) {
 			panic(alCat("Type error: invalid type parameter ", alCat(alStr(p), alCat(" in ", nstr))))
 		} else {
@@ -5312,6 +5343,8 @@ func xaMacTopNeedsP(forms any) any {
 				alEqual(hn, "struct") ||
 				alEqual(hn, "data") ||
 				alEqual(hn, "type") ||
+				alEqual(hn, "trait") ||
+				alEqual(hn, "impl") ||
 				alEqual(hn, "__xa_type_meta") ||
 				alEqual(hn, "def") ||
 				alEqual(hn, "def-") ||
@@ -11326,6 +11359,16 @@ func xaChkInternalFormB(hd any, hn any, args any, istop any, rem any, allowStash
 		}
 	} else if alTruthy(xaChkBadOpHeadOpts(hn, allowStash)) {
 		panic(alCat("Forbidden internal compiler op in user code: ", alStr(hd)))
+	} else if (alTruthy(istop) && alEqual(hn, "trait")) {
+		_dok := xaChkDeclLoop(xaChkPushList(args, nil))
+		return xaCheckInternalLoop(rem, allowStash)
+	} else if (alTruthy(istop) && alEqual(hn, "impl")) {
+		if pairp(args) {
+			_dok := xaChkDeclLoop([]any{alHead(args)})
+			return xaCheckInternalLoop(xaChkPushExprs(alTail(args), true, rem), allowStash)
+		} else {
+			return xaCheckInternalLoop(rem, allowStash)
+		}
 	} else if (alEqual(hn, "let") || alEqual(hn, "par-let") || alEqual(hn, "let*")) {
 		if pairp(args) {
 			return xaCheckInternalLoop(
@@ -16182,6 +16225,12 @@ func xaModRwTopList(globalDecls any, partial any, forms any, env any, stk any, a
 					stk,
 					func() any { if (cp == nil) { return alCons(xaModRwDefForm(f, env), acc) }; return alCons(cp, alCons(xaModRwDefForm(f, env), acc)) }(),
 				)
+			} else if (alEqual(hn, "trait") || alEqual(hn, "impl")) {
+				if (curmod == nil) {
+					return xaModRwTopList(globalDecls, partial, alTail(forms), env, stk, alCons(f, acc))
+				} else {
+					panic("Trait error: trait and impl declarations must appear outside (module ...)")
+				}
 			} else if alEqual(hn, "defmacro") {
 				return xaModRwTopList(
 					globalDecls,
@@ -18965,10 +19014,17 @@ func xaTaXifExpandIf(forms any, ifm any) any {
 // enforces privacy.
 func xaExpandMacrosBody(forms0 any, nodelim any) any {
 	_pre := xaModChkPrivsPre(forms0)
-	forms := xaExpandTypeAliasesLim(forms0, nil, nodelim)
+	need := xaTrNeedsP(forms0)
+	pa := func() any { if alTruthy(need) { return xaTrPassA(forms0, nil) }; return nil }()
+	forms := xaExpandTypeAliasesLim(
+		func() any { if alTruthy(need) { return alHead(pa) }; return forms0 }(),
+		nil,
+		nodelim,
+	)
 	stbl0 := xaMacCollectStructs(forms, nil)
 	stbl := func() any { if (nodelim > 0) { return xaAvlPut("__sbx_nodelim", nodelim, stbl0) }; return stbl0 }()
-	res := xaMacExpandTopLoop(forms, stbl, alCons(1, xaMacUsedNames(forms, nil)), nil)
+	res0 := xaMacExpandTopLoop(forms, stbl, alCons(1, xaMacUsedNames(forms, nil)), nil)
+	res := func() any { if alTruthy(need) { return xaTrPassB(res0, alTail(pa)) }; return res0 }()
 	_chk := func() any { if (nodelim > 0) { return xaMacSbxChk(res, stbl) }; return true }()
 	return xaModEnforcePrivsOpts(res, nil)
 }
@@ -18985,6 +19041,2336 @@ func xaExpandMacrosLim(forms any, nodelim any) any {
 // Unbounded macro-expansion entry point used by whole-program AOT and JIT compilation.
 func xaExpandMacros(forms any) any {
 	return xaExpandMacrosLim(forms, 0)
+}
+
+// Caps the monomorphization chain so mutually instantiating constrained generics fail closed instead of
+// specializing forever.
+func xaTrDepthCap() any {
+	return 16
+}
+
+// Tests whether a character code is ASCII lowercase or a digit, the only bytes a mangled name keeps.
+func xaTrMangleOkP(c any) any {
+	return (((c >= 97) && (c <= 122)) || ((c >= 48) && (c <= 57)))
+}
+
+// Rewrites every character outside `[a-z0-9]` to `_` so the shared mangling contract stays deterministic.
+func xaTrSanitizeLoop(s any, i any, n any, acc any) any {
+	if (i >= n) {
+		return acc
+	} else {
+		return xaTrSanitizeLoop(
+			s,
+			(i + 1),
+			n,
+			alCat(acc, func() any { if alTruthy(xaTrMangleOkP(alAt(s, i))) { return alSub(s, i, (i + 1)) }; return "_" }()),
+		)
+	}
+}
+
+// Lowercases a trait, type or method component and sanitizes it for use inside a generated name.
+func xaTrSanitize(s any) any {
+	low := stringDowncase(s)
+	return xaTrSanitizeLoop(low, 0, alLen(low), "")
+}
+
+// Builds the impl helper name `__xat_impl_<trait>_<type>_<method>` of the shared naming contract.
+func xaTrImplName(tr any, ty any, m any) any {
+	return alCat("__xat_impl_", alCat(xaTrSanitize(tr), alCat("_", alCat(xaTrSanitize(ty), alCat("_", xaTrSanitize(m))))))
+}
+
+// Appends one `_<type>` component per concrete type argument of a monomorphized instance.
+func xaTrSpecSfx(tys any, acc any) any {
+	if (tys == nil) {
+		return acc
+	} else {
+		return xaTrSpecSfx(alTail(tys), alCat(acc, alCat("_", xaTrSanitize(alHead(tys)))))
+	}
+}
+
+// Builds the specialization name `<fn>__xat_<type>...` of the shared naming contract.
+func xaTrSpecName(fn any, tys any) any {
+	return alCat(stringDowncase(fn), alCat("__xat", xaTrSpecSfx(tys, "")))
+}
+
+// Primitive types a trait may be implemented for, alongside named struct and ADT types.
+func xaTrPrimTypeP(s any) any {
+	return xaStrIn(s, "i64", "f64", "str", "sym", "bool")
+}
+
+// Returns the lowercase name of a named type expression, or nil for compound and non-type shapes.
+func xaTrTyname(ty any) any {
+	if (ty == nil) {
+		return nil
+	} else if symbolp(ty) {
+		return stringDowncase(alStr(ty))
+	} else {
+		return nil
+	}
+}
+
+// Renders a type expression for an error message or for structural type comparison.
+func xaTrTyShow(ty any) any {
+	if (ty == nil) {
+		return "?"
+	} else if symbolp(ty) {
+		return alStr(ty)
+	} else if stringp(ty) {
+		return ty
+	} else {
+		return formatSexp(ty)
+	}
+}
+
+// Case-insensitive structural key of a type expression, the comparison used by every signature check.
+func xaTrTyKey(ty any) any {
+	return stringDowncase(xaTrTyShow(ty))
+}
+
+// Tests whether any `!`-prefixed uniqueness or effect token appears inside a type expression.
+func xaTrHasBangLoop(stk any) any {
+	if (stk == nil) {
+		return nil
+	} else {
+		x := alHead(stk)
+		rem := alTail(stk)
+		if (x == nil) {
+			return xaTrHasBangLoop(rem)
+		} else if symbolp(x) {
+			if alTruthy(xaSymBangP(x)) {
+				return true
+			} else {
+				return xaTrHasBangLoop(rem)
+			}
+		} else if pairp(x) {
+			return xaTrHasBangLoop(alCons(alHead(x), alCons(alTail(x), rem)))
+		} else {
+			return xaTrHasBangLoop(rem)
+		}
+	}
+}
+
+// Entry point of the `!unique` / `!effect` ban inside trait method parameter and return types.
+func xaTrHasBangP(x any) any {
+	return xaTrHasBangLoop([]any{x})
+}
+
+// Substitutes one type-parameter name with a concrete type inside a declared type expression.
+func xaTrSubstTp(ty any, tp any, tysym any) any {
+	if (ty == nil) {
+		return ty
+	} else if symbolp(ty) {
+		if alEqual(stringDowncase(alStr(ty)), tp) {
+			return tysym
+		} else {
+			return ty
+		}
+	} else if pairp(ty) {
+		return alCons(xaTrSubstTp1(alHead(ty), tp, tysym), xaTrSubstTp1(alTail(ty), tp, tysym))
+	} else {
+		return ty
+	}
+}
+
+// Indirection keeping `xa-tr-subst-tp` free of non-tail direct self-recursion.
+func xaTrSubstTp1(ty any, tp any, tysym any) any {
+	return xaTrSubstTp(ty, tp, tysym)
+}
+
+// Substitutes a whole type-parameter environment inside a declared type expression.
+func xaTrSubstEnv(ty any, tyenv any) any {
+	if (ty == nil) {
+		return ty
+	} else if symbolp(ty) {
+		hit := xaAvlGet(stringDowncase(alStr(ty)), tyenv)
+		if (hit == nil) {
+			return ty
+		} else {
+			return alTail(hit)
+		}
+	} else if pairp(ty) {
+		return alCons(xaTrSubstOne(alHead(ty), tyenv), xaTrSubstOne(alTail(ty), tyenv))
+	} else {
+		return ty
+	}
+}
+
+// Indirection keeping `xa-tr-subst-env` free of non-tail direct self-recursion.
+func xaTrSubstOne(ty any, tyenv any) any {
+	return xaTrSubstEnv(ty, tyenv)
+}
+
+// Flattens a `(!io !fs)` capability list into lowercase names for order-insensitive comparison.
+func xaTrNormEffsLoop(xs any, acc any) any {
+	if (xs == nil) {
+		return reverse(acc)
+	} else if pairp(xs) {
+		return xaTrNormEffsLoop(alTail(xs), alCons(stringDowncase(alStr(alHead(xs))), acc))
+	} else {
+		return reverse(acc)
+	}
+}
+
+// Normalizes the optional effect clause of a trait or impl method into a comparable name list.
+func xaTrNormEffs(has any, raw any) any {
+	if (has == nil) {
+		return nil
+	} else if symbolp(raw) {
+		return []any{stringDowncase(alStr(raw))}
+	} else {
+		return xaTrNormEffsLoop(raw, nil)
+	}
+}
+
+// Tests membership of one effect name inside a normalized clause.
+func xaTrEffMemberP(e any, xs any) any {
+	if (xs == nil) {
+		return nil
+	} else if alEqual(e, alHead(xs)) {
+		return true
+	} else {
+		return xaTrEffMemberP(e, alTail(xs))
+	}
+}
+
+// Tests that every effect of the first clause appears in the second.
+func xaTrEffSubsetP(as any, bs any) any {
+	if (as == nil) {
+		return true
+	} else if alTruthy(xaTrEffMemberP(alHead(as), bs)) {
+		return xaTrEffSubsetP(alTail(as), bs)
+	} else {
+		return nil
+	}
+}
+
+// Compares two effect clauses as sets so declaration order never changes acceptance.
+func xaTrEffSameP(as any, bs any) any {
+	return alAnd(xaTrEffSubsetP(as, bs), func() any { return xaTrEffSubsetP(bs, as) })
+}
+
+// Validates one typed trait method parameter, returning `(name . type)`.
+func xaTrParseParam(p any, mdisp any, tdisp any) any {
+	if (pairp(p) &&
+		alTruthy(xaProperListP(p)) &&
+		symbolp(alHead(p)) &&
+		pairp(alTail(p)) &&
+		(alTail(alTail(p)) == nil)) {
+		return alCons(stringDowncase(alStr(alHead(p))), nth(1, p))
+	} else {
+		panic(alCat("Trait error: method ", alCat(mdisp, alCat(" of trait ", alCat(tdisp, " requires typed parameters ((x a) ...)")))))
+	}
+}
+
+// Collects and validates the typed parameter list of one trait method.
+func xaTrParseParams(ps any, mdisp any, tdisp any, seen any, acc any) any {
+	if (ps == nil) {
+		return reverse(acc)
+	} else if (pairp(ps) == nil) {
+		panic(alCat("Trait error: method ", alCat(mdisp, alCat(" of trait ", alCat(tdisp, " has a malformed parameter list")))))
+	} else {
+		pr := xaTrParseParam(alHead(ps), mdisp, tdisp)
+		_dup := func() any { if alTruthy(xaSbHasP(alHead(pr), seen)) { return func() any { panic(alCat("Trait error: duplicate parameter ", alCat(alHead(pr), alCat(" in method ", alCat(mdisp, alCat(" of trait ", tdisp)))))) }() }; return true }()
+		return xaTrParseParams(alTail(ps), mdisp, tdisp, xaAvlPut(alHead(pr), true, seen), alCons(pr, acc))
+	}
+}
+
+// Index of the first parameter declared with the trait's own type parameter: the dispatch position.
+func xaTrDispIdx(ps any, tp any, i any) any {
+	if (ps == nil) {
+		return -1
+	} else if alEqual(xaTrTyname(alTail(alHead(ps))), tp) {
+		return i
+	} else {
+		return xaTrDispIdx(alTail(ps), tp, (i + 1))
+	}
+}
+
+// Validates one trait method form into `(mlow mdisp params ret effs dispatch-index)`.
+func xaTrParseMethod(m any, tdisp any, tp any) any {
+	_sh := func() any { if (pairp(m) && alTruthy(xaProperListP(m)) && symbolp(alHead(m)) && pairp(alTail(m))) { return true }; return func() any { panic(alCat("Trait error: malformed method in trait ", tdisp)) }() }()
+	mdisp := alStr(alHead(m))
+	mlow := stringDowncase(mdisp)
+	ps := nth(1, m)
+	rest := alTail(alTail(m))
+	_ret := func() any {
+		if (pairp(rest) &&
+			symbolp(alHead(rest)) &&
+			alEqual(alStr(alHead(rest)), "->") &&
+			pairp(alTail(rest))) {
+			return true
+		} else {
+			panic(alCat("Trait error: method ", alCat(mdisp, alCat(" of trait ", alCat(tdisp, " must declare a return type")))))
+		}
+	}()
+	ret := nth(1, rest)
+	effraw := alTail(alTail(rest))
+	_eok := func() any { if ((effraw == nil) || (alTail(effraw) == nil)) { return true }; return func() any { panic(alCat("Trait error: method ", alCat(mdisp, alCat(" of trait ", alCat(tdisp, " has a malformed effect clause"))))) }() }()
+	has := (!(effraw == nil))
+	effs := xaTrNormEffs(has, func() any { if alTruthy(has) { return alHead(effraw) }; return nil }())
+	_bang := func() any { if (alTruthy(xaTrHasBangP(ps)) || alTruthy(xaTrHasBangP(ret))) { return func() any { panic(alCat("Trait error: uniqueness annotation ! is not supported in the signature of method ", alCat(mdisp, alCat(" of trait ", tdisp)))) }() }; return true }()
+	params := xaTrParseParams(ps, mdisp, tdisp, nil, nil)
+	idx := xaTrDispIdx(params, tp, 0)
+	_idx := func() any { if (idx < 0) { return func() any { panic(alCat("Trait error: method ", alCat(mdisp, alCat(" of trait ", alCat(tdisp, alCat(" must take a parameter of type ", tp)))))) }() }; return true }()
+	return []any{mlow, mdisp, params, ret, effs, idx}
+}
+
+// Validates every method of one trait, rejecting duplicates and collisions with other traits in scope.
+func xaTrParseMethods(ms any, tdisp any, tp any, ctx any, seen any, acc any) any {
+	if (ms == nil) {
+		return reverse(acc)
+	} else if (pairp(ms) == nil) {
+		panic(alCat("Trait error: malformed trait ", tdisp))
+	} else {
+		rec := xaTrParseMethod(alHead(ms), tdisp, tp)
+		mlow := nth(0, rec)
+		_dup := func() any { if alTruthy(xaSbHasP(mlow, seen)) { return func() any { panic(alCat("Trait error: duplicate method ", alCat(nth(1, rec), alCat(" in trait ", tdisp)))) }() }; return true }()
+		hit := xaAvlGet(alCat("m:", mlow), ctx)
+		_col := func() any { if (hit == nil) { return true }; return func() any { panic(alCat("Trait error: method ", alCat(nth(1, rec), alCat(" of trait ", alCat(tdisp, alCat(" collides with trait ", alTail(hit))))))) }() }()
+		return xaTrParseMethods(alTail(ms), tdisp, tp, ctx, xaAvlPut(mlow, true, seen), alCons(rec, acc))
+	}
+}
+
+// Registers each method of a trait in the global method-to-trait index.
+func xaTrAddMethods(recs any, tlow any, ctx any) any {
+	if (recs == nil) {
+		return ctx
+	} else {
+		return xaTrAddMethods(alTail(recs), tlow, xaAvlPut(alCat("m:", nth(0, alHead(recs))), tlow, ctx))
+	}
+}
+
+// Validates one `(trait (Name a) (method ...) ...)` declaration into the shared trait table.
+func xaTrAddTrait(f any, ctx any) any {
+	hdr := func() any { if pairp(alTail(f)) { return nth(1, f) }; return nil }()
+	_sh := func() any {
+		if (alTruthy(xaProperListP(f)) &&
+			pairp(hdr) &&
+			alTruthy(xaProperListP(hdr)) &&
+			symbolp(alHead(hdr))) {
+			return true
+		} else {
+			panic("Trait error: expected (trait (Name a) (method ((x a) ...) -> R) ...)")
+		}
+	}()
+	disp := alStr(alHead(hdr))
+	low := stringDowncase(disp)
+	tps := alTail(hdr)
+	_np := func() any { if (pairp(tps) && (alTail(tps) == nil) && symbolp(alHead(tps))) { return true }; return func() any { panic(alCat("Trait error: trait ", alCat(disp, " expects exactly 1 type parameter"))) }() }()
+	_eff := func() any { if alTruthy(xaSymBangP(alHead(tps))) { return func() any { panic(alCat("Trait error: effect parameters are not supported in the header of trait ", disp)) }() }; return true }()
+	tpraw := alStr(alHead(tps))
+	tp := stringDowncase(tpraw)
+	_tpok := func() any { if (alTruthy(xaBuiltinTypeNameP(tp)) || (stringFind(tpraw, "/", 0) >= 0)) { return func() any { panic(alCat("Trait error: invalid type parameter ", alCat(tpraw, alCat(" in trait ", disp)))) }() }; return true }()
+	_nmok := func() any { if (alTruthy(xaBuiltinTypeNameP(low)) || (stringFind(disp, "/", 0) >= 0)) { return func() any { panic(alCat("Trait error: invalid trait name ", disp)) }() }; return true }()
+	_dup := func() any { if alTruthy(xaSbHasP(alCat("t:", low), ctx)) { return func() any { panic(alCat("Trait error: duplicate trait ", disp)) }() }; return true }()
+	ms := alTail(alTail(f))
+	_m0 := func() any { if pairp(ms) { return true }; return func() any { panic(alCat("Trait error: trait ", alCat(disp, " declares no methods"))) }() }()
+	recs := xaTrParseMethods(ms, disp, tp, ctx, nil, nil)
+	ctx1 := xaAvlPut(alCat("t:", low), []any{disp, tp, recs}, ctx)
+	return xaTrAddMethods(recs, low, ctx1)
+}
+
+// Records a struct or variant field accessor so monomorphization can infer the type it reads back.
+func xaTrAddFields(owner any, fields any, ctx any) any {
+	if (pairp(fields) == nil) {
+		return ctx
+	} else {
+		fl := alHead(fields)
+		fname := func() any {
+			if symbolp(fl) {
+				return stringDowncase(alStr(fl))
+			} else if (pairp(fl) && symbolp(alHead(fl))) {
+				return stringDowncase(alStr(alHead(fl)))
+			} else {
+				return nil
+			}
+		}()
+		fty := func() any { if (pairp(fl) && pairp(alTail(fl))) { return nth(1, fl) }; return nil }()
+		ctx1 := func() any { if (fname == nil) { return ctx }; return xaAvlPut(alCat("acc:", alCat(owner, alCat("-", fname))), fty, ctx) }()
+		return xaTrAddFields(owner, alTail(fields), ctx1)
+	}
+}
+
+// Records every ADT variant constructor and its accessors under the owning data type.
+func xaTrAddVariants(tlow any, vars any, ctx any) any {
+	if (pairp(vars) == nil) {
+		return ctx
+	} else {
+		v := alHead(vars)
+		vlow := func() any {
+			if symbolp(v) {
+				return stringDowncase(alStr(v))
+			} else if (pairp(v) && symbolp(alHead(v))) {
+				return stringDowncase(alStr(alHead(v)))
+			} else {
+				return nil
+			}
+		}()
+		ctx1 := func() any { if (vlow == nil) { return ctx }; return xaAvlPut(alCat("var:", vlow), tlow, ctx) }()
+		ctx2 := func() any { if (alTruthy(vlow) && pairp(v)) { return xaTrAddFields(vlow, alTail(v), ctx1) }; return ctx1 }()
+		return xaTrAddVariants(tlow, alTail(vars), ctx2)
+	}
+}
+
+// Display name of a user type header, or nil when the header is malformed.
+func xaTrHdrDisp(hdr any) any {
+	if (hdr == nil) {
+		return nil
+	} else if symbolp(hdr) {
+		return alStr(hdr)
+	} else if (pairp(hdr) && symbolp(alHead(hdr))) {
+		return alStr(alHead(hdr))
+	} else {
+		return nil
+	}
+}
+
+// Collects every user type name, constructor and accessor a trait impl or type inference may name.
+func xaTrCollectTypes(forms any, ctx any) any {
+	if (forms == nil) {
+		return ctx
+	} else {
+		f := alHead(forms)
+		if (pairp(f) && symbolp(alHead(f)) && pairp(alTail(f))) {
+			hn := stringDowncase(alStr(alHead(f)))
+			disp := xaTrHdrDisp(nth(1, f))
+			if (alTruthy(disp) && (alEqual(hn, "struct") || alEqual(hn, "defstruct"))) {
+				low := stringDowncase(disp)
+				c1 := xaAvlPut(alCat("ty:", low), disp, ctx)
+				c2 := xaAvlPut(alCat("mk:make-", low), low, c1)
+				return xaTrCollectTypes(alTail(forms), xaTrAddFields(low, alTail(alTail(f)), c2))
+			} else if (alTruthy(disp) && alEqual(hn, "data")) {
+				low := stringDowncase(disp)
+				c1 := xaAvlPut(alCat("ty:", low), disp, ctx)
+				return xaTrCollectTypes(alTail(forms), xaTrAddVariants(low, alTail(alTail(f)), c1))
+			} else if (alEqual(hn, "__xa_struct_meta") && stringp(nth(1, f))) {
+				low := stringDowncase(nth(1, f))
+				return xaTrCollectTypes(
+					alTail(forms),
+					xaAvlPut(alCat("mk:make-", low), low, xaAvlPut(alCat("ty:", low), low, ctx)),
+				)
+			} else if (alEqual(hn, "__xa_data_meta") && stringp(nth(1, f))) {
+				low := stringDowncase(nth(1, f))
+				return xaTrCollectTypes(alTail(forms), xaAvlPut(alCat("ty:", low), low, ctx))
+			} else {
+				return xaTrCollectTypes(alTail(forms), ctx)
+			}
+		} else {
+			return xaTrCollectTypes(alTail(forms), ctx)
+		}
+	}
+}
+
+// Collects and validates every `(trait ...)` declaration of the program.
+func xaTrCollectTraits(forms any, ctx any) any {
+	if (forms == nil) {
+		return ctx
+	} else {
+		f := alHead(forms)
+		if (pairp(f) && symbolp(alHead(f)) && alEqual(stringDowncase(alStr(alHead(f))), "trait")) {
+			return xaTrCollectTraits(alTail(forms), xaTrAddTrait(f, ctx))
+		} else {
+			return xaTrCollectTraits(alTail(forms), ctx)
+		}
+	}
+}
+
+// Display name of an impl target type, falling back to the lowercase name for primitives.
+func xaTrTypeDisp(tylow any, ctx any) any {
+	hit := func() any { if (tylow == nil) { return nil }; return xaAvlGet(alCat("ty:", tylow), ctx) }()
+	if (hit == nil) {
+		if (tylow == nil) {
+			return "?"
+		} else {
+			return tylow
+		}
+	} else {
+		return alTail(hit)
+	}
+}
+
+// Looks up one declared method of a trait by its lowercase name.
+func xaTrFindMethod(recs any, mlow any) any {
+	if (recs == nil) {
+		return nil
+	} else if alEqual(nth(0, alHead(recs)), mlow) {
+		return alHead(recs)
+	} else {
+		return xaTrFindMethod(alTail(recs), mlow)
+	}
+}
+
+// Validates that an impl method's declared parameters match the trait signature at the target type.
+func xaTrChkParams(ips any, tps any, tp any, tysym any, mdisp any, tdisp any, tydisp any, i any) any {
+	if ((ips == nil) && (tps == nil)) {
+		return true
+	} else if ((ips == nil) || (tps == nil)) {
+		panic(alCat("Impl error: method ", alCat(mdisp, alCat(" of trait ", alCat(tdisp, alCat(" for ", alCat(tydisp, " has the wrong parameter count")))))))
+	} else {
+		ip := alHead(ips)
+		want := xaTrSubstTp(alTail(alHead(tps)), tp, tysym)
+		_sh := func() any { if (pairp(ip) && alTruthy(xaProperListP(ip)) && symbolp(alHead(ip)) && pairp(alTail(ip))) { return true }; return func() any { panic(alCat("Impl error: method ", alCat(mdisp, alCat(" of trait ", alCat(tdisp, alCat(" for ", alCat(tydisp, " requires typed parameters"))))))) }() }()
+		_ty := func() any { if alEqual(xaTrTyKey(nth(1, ip)), xaTrTyKey(want)) { return true }; return func() any { panic(alCat("Impl error: parameter ", alCat(alStr(alHead(ip)), alCat(" of method ", alCat(mdisp, alCat(" of trait ", alCat(tdisp, alCat(" for ", alCat(tydisp, alCat(" must have type ", xaTrTyShow(want))))))))))) }() }()
+		return xaTrChkParams(alTail(ips), alTail(tps), tp, tysym, mdisp, tdisp, tydisp, (i + 1))
+	}
+}
+
+// Lowers one impl method `def` to its mangled definition after checking it against the trait signature.
+func xaTrLowerMethod(d any, trec any, tlow any, tdisp any, tylow any, tydisp any, tysym any, seen any) any {
+	_sh := func() any {
+		if (pairp(d) &&
+			symbolp(alHead(d)) &&
+			alTruthy(xaProperListP(d)) &&
+			alTruthy(xaStrIn(stringDowncase(alStr(alHead(d))), "def", "defun")) &&
+			pairp(alTail(d)) &&
+			symbolp(nth(1, d)) &&
+			pairp(alTail(alTail(d)))) {
+			return true
+		} else {
+			panic(alCat("Impl error: expected (def method ((x T) ...) -> R body) in impl of trait ", alCat(tdisp, alCat(" for ", tydisp))))
+		}
+	}()
+	mdisp := alStr(nth(1, d))
+	mlow := stringDowncase(mdisp)
+	tp := nth(1, trec)
+	mrec := xaTrFindMethod(nth(2, trec), mlow)
+	_known := func() any { if (mrec == nil) { return func() any { panic(alCat("Impl error: trait ", alCat(tdisp, alCat(" has no method ", mdisp)))) }() }; return true }()
+	_dup := func() any { if alTruthy(xaSbHasP(mlow, seen)) { return func() any { panic(alCat("Impl error: duplicate method ", alCat(mdisp, alCat(" in impl of trait ", alCat(tdisp, alCat(" for ", tydisp)))))) }() }; return true }()
+	ips := nth(2, d)
+	sig := xaSplitDefunSig(alTail(alTail(alTail(d))))
+	hasret := nth(0, sig)
+	rawret := nth(1, sig)
+	hascap := nth(2, sig)
+	rawcap := nth(3, sig)
+	body := nth(4, sig)
+	_r := func() any { if alTruthy(hasret) { return true }; return func() any { panic(alCat("Impl error: method ", alCat(mdisp, alCat(" of trait ", alCat(tdisp, alCat(" for ", alCat(tydisp, " must declare a return type"))))))) }() }()
+	_b := func() any { if pairp(body) { return true }; return func() any { panic(alCat("Impl error: method ", alCat(mdisp, alCat(" of trait ", alCat(tdisp, alCat(" for ", alCat(tydisp, " has no body"))))))) }() }()
+	_p := xaTrChkParams(ips, nth(2, mrec), tp, tysym, mdisp, tdisp, tydisp, 0)
+	want := xaTrSubstTp(nth(3, mrec), tp, tysym)
+	_rt := func() any { if alEqual(xaTrTyKey(rawret), xaTrTyKey(want)) { return true }; return func() any { panic(alCat("Impl error: method ", alCat(mdisp, alCat(" of trait ", alCat(tdisp, alCat(" for ", alCat(tydisp, alCat(" must return ", xaTrTyShow(want))))))))) }() }()
+	_ef := func() any { if alTruthy(xaTrEffSameP(xaTrNormEffs(hascap, rawcap), nth(4, mrec))) { return true }; return func() any { panic(alCat("Impl error: method ", alCat(mdisp, alCat(" of trait ", alCat(tdisp, alCat(" for ", alCat(tydisp, " declares effects that differ from the trait"))))))) }() }()
+	nm := alSym(xaTrImplName(tlow, tylow, mlow))
+	tail := func() any { if alTruthy(hascap) { return alCons(rawcap, body) }; return body }()
+	return alCons(mlow, alCons(alSym("def"), alCons(nm, alCons(ips, alCons(alSym("->"), alCons(rawret, tail))))))
+}
+
+// Lowers each method of one impl, returning `(lowered-defs . implemented-method-set)`.
+func xaTrLowerMethods(ds any, trec any, tlow any, tdisp any, tylow any, tydisp any, tysym any, seen any, acc any) any {
+	if (ds == nil) {
+		return alCons(reverse(acc), seen)
+	} else {
+		r := xaTrLowerMethod(alHead(ds), trec, tlow, tdisp, tylow, tydisp, tysym, seen)
+		return xaTrLowerMethods(
+			alTail(ds),
+			trec,
+			tlow,
+			tdisp,
+			tylow,
+			tydisp,
+			tysym,
+			xaAvlPut(alHead(r), true, seen),
+			alCons(alTail(r), acc),
+		)
+	}
+}
+
+// Fails closed when an impl leaves any declared trait method unimplemented.
+func xaTrChkComplete(recs any, seen any, tdisp any, tydisp any) any {
+	if (recs == nil) {
+		return true
+	} else if alTruthy(xaSbHasP(nth(0, alHead(recs)), seen)) {
+		return xaTrChkComplete(alTail(recs), seen, tdisp, tydisp)
+	} else {
+		panic(alCat("Impl error: impl of trait ", alCat(tdisp, alCat(" for ", alCat(tydisp, alCat(" is missing method ", nth(1, alHead(recs))))))))
+	}
+}
+
+// Registers each lowered impl method under its `(trait, type, method)` dispatch key.
+func xaTrRegImplMethods(recs any, tlow any, tylow any, ctx any) any {
+	if (recs == nil) {
+		return ctx
+	} else {
+		return xaTrRegImplMethods(
+			alTail(recs),
+			tlow,
+			tylow,
+			xaAvlPut(
+				alCat("im:", alCat(tlow, alCat("|", alCat(tylow, alCat("|", nth(0, alHead(recs))))))),
+				xaTrImplName(tlow, tylow, nth(0, alHead(recs))),
+				ctx,
+			),
+		)
+	}
+}
+
+// Validates one `(impl (Trait Type) (def method ...) ...)` and returns `(lowered-defs . ctx)`.
+func xaTrLowerImpl(f any, ctx any) any {
+	hdr := func() any { if pairp(alTail(f)) { return nth(1, f) }; return nil }()
+	_sh := func() any {
+		if (alTruthy(xaProperListP(f)) &&
+			pairp(hdr) &&
+			alTruthy(xaProperListP(hdr)) &&
+			symbolp(alHead(hdr)) &&
+			pairp(alTail(hdr)) &&
+			(alTail(alTail(hdr)) == nil)) {
+			return true
+		} else {
+			panic("Impl error: expected (impl (Trait Type) (def method ((x T) ...) -> R body) ...)")
+		}
+	}()
+	tdisp := alStr(alHead(hdr))
+	tlow := stringDowncase(tdisp)
+	trhit := xaAvlGet(alCat("t:", tlow), ctx)
+	_tk := func() any { if (trhit == nil) { return func() any { panic(alCat("Impl error: unknown trait ", tdisp)) }() }; return true }()
+	trec := alTail(trhit)
+	tysym := nth(1, hdr)
+	tydisp := xaTrTyShow(tysym)
+	tylow := xaTrTyname(tysym)
+	tyhit := func() any { if (tylow == nil) { return nil }; return xaAvlGet(alCat("ty:", tylow), ctx) }()
+	_tyk := func() any { if ((alTruthy(tylow) && alTruthy(xaTrPrimTypeP(tylow))) || (!(tyhit == nil))) { return true }; return func() any { panic(alCat("Impl error: invalid target type ", alCat(tydisp, alCat(" for trait ", tdisp)))) }() }()
+	ikey := alCat("i:", alCat(tlow, alCat("|", tylow)))
+	_dup := func() any { if alTruthy(xaSbHasP(ikey, ctx)) { return func() any { panic(alCat("Impl error: duplicate impl of trait ", alCat(tdisp, alCat(" for ", tydisp)))) }() }; return true }()
+	ds := alTail(alTail(f))
+	_d0 := func() any { if pairp(ds) { return true }; return func() any { panic(alCat("Impl error: impl of trait ", alCat(tdisp, alCat(" for ", alCat(tydisp, " has no methods"))))) }() }()
+	lr := xaTrLowerMethods(ds, trec, tlow, tdisp, tylow, tydisp, tysym, nil, nil)
+	_cc := xaTrChkComplete(nth(2, trec), alTail(lr), tdisp, tydisp)
+	ctx1 := xaAvlPut(ikey, tydisp, ctx)
+	return alCons(alHead(lr), xaTrRegImplMethods(nth(2, trec), tlow, tylow, ctx1))
+}
+
+// Tests whether any header parameter carries a `(a Trait ...)` constraint list.
+func xaTrCparamListP(ps any) any {
+	if (ps == nil) {
+		return nil
+	} else if (pairp(ps) == nil) {
+		return nil
+	} else if pairp(alHead(ps)) {
+		return true
+	} else {
+		return xaTrCparamListP(alTail(ps))
+	}
+}
+
+// Tests whether a `def` header declares at least one trait-constrained type parameter.
+func xaTrCparamHdrP(hdr any) any {
+	if (pairp(hdr) && alTruthy(xaProperListP(hdr))) {
+		return xaTrCparamListP(alTail(hdr))
+	} else {
+		return nil
+	}
+}
+
+// Lowercase name a `def`/`def-`/`defun`/`defun-local` header declares, or nil for a malformed header; both the
+// plain `(def f ...)` and the generic `(def (f a) ...)` spellings are accepted without validating them yet.
+func xaTrDefName(f any) any {
+	nm := xaDefHdrName(nth(1, f))
+	if ((nm == nil) || (symbolp(nm) == nil)) {
+		return nil
+	} else {
+		return stringDowncase(alStr(nm))
+	}
+}
+
+// Tests whether a definition name intrudes on the `__xat_` namespace the trait lowering owns (impl helpers
+// `__xat_impl_<trait>_<type>_<method>` and specializations `<fn>__xat_<type>...`).
+func xaTrReservedNameP(nm any) any {
+	if (nm == nil) {
+		return nil
+	} else {
+		return (stringFind(nm, "__xat_", 0) >= 0)
+	}
+}
+
+// Tests whether a top-level form is a definition taking a reserved `__xat_` name.
+func xaTrReservedDefP(f any) any {
+	return alAnd(
+		pairp(f),
+		func() any {
+			return alAnd(
+				symbolp(alHead(f)),
+				func() any {
+					return alAnd(
+						pairp(alTail(f)),
+						func() any {
+							return alAnd(
+								xaStrIn(stringDowncase(alStr(alHead(f))), "def", "def-", "defun", "defun-local"),
+								func() any {
+									return xaTrReservedNameP(xaTrDefName(f))
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// Fails closed before the trait passes lower anything when user source defines a `__xat_` name: such a
+// definition would otherwise silently take the place of a generated impl helper or specialization. Only
+// definitions are rejected, so a program may still call a generated name by the shared naming contract.
+func xaTrChkReserved(forms any) any {
+	if (forms == nil) {
+		return true
+	} else if alTruthy(xaTrReservedDefP(alHead(forms))) {
+		panic(alCat("Trait error: forbidden internal compiler name ", alCat(xaTrDefName(alHead(forms)), ": the __xat_ prefix is reserved for trait lowering")))
+	} else {
+		return xaTrChkReserved(alTail(forms))
+	}
+}
+
+// Whole-program gate: both trait passes are skipped unless the program uses the feature at all. A definition
+// taking a reserved `__xat_` name counts, so Pass A reaches it and rejects it even in a trait-free program.
+func xaTrNeedsP(forms any) any {
+	if (forms == nil) {
+		return nil
+	} else {
+		f := alHead(forms)
+		if (pairp(f) && symbolp(alHead(f)) && pairp(alTail(f))) {
+			hn := stringDowncase(alStr(alHead(f)))
+			if (alEqual(hn, "trait") || alEqual(hn, "impl")) {
+				return true
+			} else if (alTruthy(xaStrIn(hn, "def", "def-", "defun", "defun-local")) &&
+				(alTruthy(xaTrCparamHdrP(nth(1, f))) || alTruthy(xaTrReservedNameP(xaTrDefName(f))))) {
+				return true
+			} else {
+				return xaTrNeedsP(alTail(forms))
+			}
+		} else {
+			return xaTrNeedsP(alTail(forms))
+		}
+	}
+}
+
+// Separate-compilation gate: a unit with no trait syntax of its own still needs both passes when a sibling's
+// XIF1 preamble carries trait or impl metadata, which is the only way its trait-method calls resolve.
+func xaTrIfmNeedsP(ifm any) any {
+	if (ifm == nil) {
+		return nil
+	} else {
+		f := alHead(ifm)
+		if (pairp(f) &&
+			symbolp(alHead(f)) &&
+			alTruthy(xaStrIn(stringDowncase(alStr(alHead(f))), "__xa_trait_meta", "__xa_impl_meta"))) {
+			return true
+		} else {
+			return xaTrIfmNeedsP(alTail(ifm))
+		}
+	}
+}
+
+// Rewrites the program, dropping trait declarations and replacing each impl with its lowered methods.
+func xaTrLowerLoop(forms any, ctx any, acc any) any {
+	if (forms == nil) {
+		return alCons(reverse(acc), ctx)
+	} else {
+		f := alHead(forms)
+		if (pairp(f) && symbolp(alHead(f))) {
+			hn := stringDowncase(alStr(alHead(f)))
+			if alEqual(hn, "trait") {
+				return xaTrLowerLoop(alTail(forms), ctx, acc)
+			} else if alEqual(hn, "impl") {
+				r := xaTrLowerImpl(f, ctx)
+				return xaTrLowerLoop(alTail(forms), alTail(r), xaAppendFast(reverse(alHead(r)), acc))
+			} else {
+				return xaTrLowerLoop(alTail(forms), ctx, alCons(f, acc))
+			}
+		} else {
+			return xaTrLowerLoop(alTail(forms), ctx, alCons(f, acc))
+		}
+	}
+}
+
+// Pass A entry point: `(forms . ctx)` with traits validated, impls lowered and declarations removed.
+func xaTrPassA(forms any, seedctx any) any {
+	_rsv := xaTrChkReserved(forms)
+	return xaTrLowerLoop(forms, xaTrCollectTraits(forms, xaTrCollectTypes(forms, seedctx)), nil)
+}
+
+// Renders one trait method as its metadata tuple `(<method> ((<param> <type>) ...) <ret> (<effect> ...))`.
+func xaTrMetaMethods(recs any, acc any) any {
+	if (recs == nil) {
+		return reverse(acc)
+	} else {
+		r := alHead(recs)
+		return xaTrMetaMethods(
+			alTail(recs),
+			alCons([]any{nth(1, r), xaTrMetaParams(nth(2, r), nil), nth(3, r), nth(4, r)}, acc),
+		)
+	}
+}
+
+// Renders a trait method's parameters as `(<name> <type>)` lists, the one shape the XIF1 line protocol, the
+// linker's validator and `xa-tr-seed-params` all agree on (the trait table's own `(name . type)` pairs never
+// cross a unit boundary).
+func xaTrMetaParams(ps any, acc any) any {
+	if (pairp(ps) == nil) {
+		return reverse(acc)
+	} else {
+		return xaTrMetaParams(alTail(ps), alCons([]any{alHead(alHead(ps)), alTail(alHead(ps))}, acc))
+	}
+}
+
+// Rebuilds the `(name . type)` parameter pairs of a seeded trait method from its metadata tuple.
+func xaTrSeedParams(ps any, acc any) any {
+	if (pairp(ps) == nil) {
+		return reverse(acc)
+	} else {
+		return xaTrSeedParams(alTail(ps), alCons(alCons(nth(0, alHead(ps)), nth(1, alHead(ps))), acc))
+	}
+}
+
+// Metadata record of one trait the unit declares itself, read back from the validated trait table.
+func xaTrTraitMeta(tlow any, ctx any) any {
+	hit := xaAvlGet(alCat("t:", tlow), ctx)
+	if (hit == nil) {
+		return nil
+	} else {
+		v := alTail(hit)
+		return []any{alSym("__xa_trait_meta"), tlow, nth(0, v), nth(1, v), xaTrMetaMethods(nth(2, v), nil)}
+	}
+}
+
+// Metadata record of one impl the unit provides, naming each method it defines under the shared mangling
+// contract. It is read from the impl block itself, never from the trait table, so a unit that implements a
+// trait another unit declares still publishes its impl in its own isolated interface pass.
+func xaTrImplMeta(f any, tlow any, tylow any) any {
+	ms := func() any { if (tylow == nil) { return nil }; return xaTrImplMetaMethods(alTail(alTail(f)), tlow, tylow, nil) }()
+	if (ms == nil) {
+		return nil
+	} else {
+		return []any{alSym("__xa_impl_meta"), tlow, tylow, ms}
+	}
+}
+
+// Collects the `(<method> <mangled>)` pairs of the methods one impl block defines.
+func xaTrImplMetaMethods(ds any, tlow any, tylow any, acc any) any {
+	if (pairp(ds) == nil) {
+		return reverse(acc)
+	} else {
+		d := alHead(ds)
+		nm := func() any {
+			if (pairp(d) &&
+				symbolp(alHead(d)) &&
+				pairp(alTail(d)) &&
+				symbolp(nth(1, d)) &&
+				alTruthy(xaStrIn(stringDowncase(alStr(alHead(d))), "def", "defun"))) {
+				return stringDowncase(alStr(nth(1, d)))
+			} else {
+				return nil
+			}
+		}()
+		return xaTrImplMetaMethods(
+			alTail(ds),
+			tlow,
+			tylow,
+			func() any { if (nm == nil) { return acc }; return alCons([]any{nm, xaTrImplName(tlow, tylow, nm)}, acc) }(),
+		)
+	}
+}
+
+// Walks the unit's own top level, emitting one metadata record per `trait` and per `impl` it declares. A trait
+// or impl seeded from a sibling's interface is deliberately not re-emitted: exactly one unit owns each, which
+// is what lets the linker reject a duplicate across units.
+func xaTrMetasLoop(forms any, ctx any, acc any) any {
+	if (forms == nil) {
+		return reverse(acc)
+	} else {
+		f := alHead(forms)
+		if (pairp(f) && symbolp(alHead(f)) && pairp(alTail(f))) {
+			hn := stringDowncase(alStr(alHead(f)))
+			hdr := nth(1, f)
+			hok := (pairp(hdr) && symbolp(alHead(hdr)))
+			tlow := func() any { if alTruthy(hok) { return stringDowncase(alStr(alHead(hdr))) }; return nil }()
+			if (alEqual(hn, "trait") && alTruthy(hok)) {
+				return xaTrMetasLoop(alTail(forms), ctx, xaTrConsMeta(xaTrTraitMeta(tlow, ctx), acc))
+			} else if (alEqual(hn, "impl") && alTruthy(hok) && pairp(alTail(hdr))) {
+				return xaTrMetasLoop(
+					alTail(forms),
+					ctx,
+					xaTrConsMeta(xaTrImplMeta(f, tlow, xaTrTyname(nth(1, hdr))), acc),
+				)
+			} else {
+				return xaTrMetasLoop(alTail(forms), ctx, acc)
+			}
+		} else {
+			return xaTrMetasLoop(alTail(forms), ctx, acc)
+		}
+	}
+}
+
+// Accumulates one metadata record, dropping the nil a malformed declaration yields (the unit's own compile
+// reports it; interface derivation never turns a diagnostic into a crash).
+func xaTrConsMeta(m any, acc any) any {
+	if (m == nil) {
+		return acc
+	} else {
+		return alCons(m, acc)
+	}
+}
+
+// Exposes a unit's own trait and impl metadata for cross-unit seeding, nil for the common unit that declares
+// neither. `xa-xao-iface` emits each record as an XIF1 `M` line.
+func xaTrMetas(forms any) any {
+	if (xaTrDeclP(forms) == nil) {
+		return nil
+	} else {
+		return xaTrMetasLoop(forms, xaTrCollectTraits(forms, nil), nil)
+	}
+}
+
+// Cheap gate: does the unit declare any `trait` or `impl` of its own?
+func xaTrDeclP(forms any) any {
+	if (forms == nil) {
+		return nil
+	} else if (pairp(alHead(forms)) &&
+		symbolp(alHead(alHead(forms))) &&
+		pairp(alTail(alHead(forms))) &&
+		alTruthy(xaStrIn(stringDowncase(alStr(alHead(alHead(forms)))), "trait", "impl"))) {
+		return true
+	} else {
+		return xaTrDeclP(alTail(forms))
+	}
+}
+
+// Rebuilds the trait table of a sibling unit from its `__xa_trait_meta` records.
+func xaTrSeedTrait(f any, ctx any) any {
+	tlow := nth(1, f)
+	recs := xaTrSeedMethods(nth(4, f), nth(3, f), nil)
+	ctx1 := xaAvlPut(alCat("t:", tlow), []any{nth(2, f), nth(3, f), recs}, ctx)
+	return xaTrAddMethods(recs, tlow, ctx1)
+}
+
+// Rebuilds the method records of a seeded trait, recomputing each dispatch index.
+func xaTrSeedMethods(ms any, tp any, acc any) any {
+	if (ms == nil) {
+		return reverse(acc)
+	} else {
+		m := alHead(ms)
+		ps := xaTrSeedParams(nth(1, m), nil)
+		return xaTrSeedMethods(
+			alTail(ms),
+			tp,
+			alCons([]any{stringDowncase(nth(0, m)), nth(0, m), ps, nth(2, m), nth(3, m), xaTrDispIdx(ps, tp, 0)}, acc),
+		)
+	}
+}
+
+// Registers one seeded `__xa_impl_meta` record so its methods dispatch like a local impl.
+func xaTrSeedImpl(f any, ctx any) any {
+	trhit := xaAvlGet(alCat("t:", nth(1, f)), ctx)
+	if (trhit == nil) {
+		return ctx
+	} else {
+		return xaTrRegImplMethods(
+			nth(2, alTail(trhit)),
+			nth(1, f),
+			nth(2, f),
+			xaAvlPut(alCat("i:", alCat(nth(1, f), alCat("|", nth(2, f)))), nth(2, f), ctx),
+		)
+	}
+}
+
+// Tests whether a metadata slot holds a non-empty string, the shape every name slot of a trait or impl record
+// must take before it may seed this unit's trait table.
+func xaTrMetaStrP(x any) any {
+	return (stringp(x) && (alLen(x) > 0))
+}
+
+// Validates the `(("<param>" <type>) ...)` parameter list of one seeded trait method.
+func xaTrValidParamsP(ps any) any {
+	if (ps == nil) {
+		return true
+	} else if (pairp(ps) == nil) {
+		return nil
+	} else if (pairp(alHead(ps)) &&
+		alTruthy(xaProperListP(alHead(ps))) &&
+		alEqual(xaListLen(alHead(ps)), 2) &&
+		alTruthy(xaTrMetaStrP(alHead(alHead(ps))))) {
+		return xaTrValidParamsP(alTail(ps))
+	} else {
+		return nil
+	}
+}
+
+// Validates the effect clause of one seeded trait method: a list of lowercase effect names.
+func xaTrValidEffsP(es any) any {
+	if (es == nil) {
+		return true
+	} else if (pairp(es) == nil) {
+		return nil
+	} else if alTruthy(xaTrMetaStrP(alHead(es))) {
+		return xaTrValidEffsP(alTail(es))
+	} else {
+		return nil
+	}
+}
+
+// Validates the method list of a seeded `__xa_trait_meta` record.
+func xaTrValidMethodsP(ms any) any {
+	if (ms == nil) {
+		return true
+	} else if (pairp(ms) == nil) {
+		return nil
+	} else if (pairp(alHead(ms)) &&
+		alTruthy(xaProperListP(alHead(ms))) &&
+		alEqual(xaListLen(alHead(ms)), 4) &&
+		alTruthy(xaTrMetaStrP(nth(0, alHead(ms)))) &&
+		alTruthy(xaTrValidParamsP(nth(1, alHead(ms)))) &&
+		(!(nth(2, alHead(ms)) == nil)) &&
+		alTruthy(xaTrValidEffsP(nth(3, alHead(ms))))) {
+		return xaTrValidMethodsP(alTail(ms))
+	} else {
+		return nil
+	}
+}
+
+// Validates the `(("<method>" "<mangled>") ...)` list of a seeded `__xa_impl_meta` record.
+func xaTrValidImplMethodsP(ms any) any {
+	if (ms == nil) {
+		return true
+	} else if (pairp(ms) == nil) {
+		return nil
+	} else if (pairp(alHead(ms)) &&
+		alTruthy(xaProperListP(alHead(ms))) &&
+		alEqual(xaListLen(alHead(ms)), 2) &&
+		alTruthy(xaTrMetaStrP(nth(0, alHead(ms)))) &&
+		alTruthy(xaTrMetaStrP(nth(1, alHead(ms))))) {
+		return xaTrValidImplMethodsP(alTail(ms))
+	} else {
+		return nil
+	}
+}
+
+// Tests whether a sibling unit's interface record is a well-formed trait or impl record; `xa-xao-chk-ifitems`
+// fails closed on anything else, so `xa-tr-seed-ctx` only ever walks shapes it can trust. The checks mirror
+// `xal-xif-valid-meta-p` in `tools/xa_xao_linker.aln` exactly, so both ends accept the same records.
+func xaTrValidMetaP(m any) any {
+	h := stringDowncase(alStr(alHead(m)))
+	if alEqual(h, "__xa_trait_meta") {
+		return alAnd(
+			xaProperListP(m),
+			func() any {
+				return alAnd(
+					alEqual(xaListLen(m), 5),
+					func() any {
+						return alAnd(
+							xaTrMetaStrP(nth(1, m)),
+							func() any {
+								return alAnd(
+									xaTrMetaStrP(nth(2, m)),
+									func() any {
+										return alAnd(
+											xaTrMetaStrP(nth(3, m)),
+											func() any {
+												return alAnd(
+													pairp(nth(4, m)),
+													func() any {
+														return alAnd(xaProperListP(nth(4, m)), func() any { return xaTrValidMethodsP(nth(4, m)) })
+													},
+												)
+											},
+										)
+									},
+								)
+							},
+						)
+					},
+				)
+			},
+		)
+	} else if alEqual(h, "__xa_impl_meta") {
+		return alAnd(
+			xaProperListP(m),
+			func() any {
+				return alAnd(
+					alEqual(xaListLen(m), 4),
+					func() any {
+						return alAnd(
+							xaTrMetaStrP(nth(1, m)),
+							func() any {
+								return alAnd(
+									xaTrMetaStrP(nth(2, m)),
+									func() any {
+										return alAnd(
+											pairp(nth(3, m)),
+											func() any {
+												return alAnd(xaProperListP(nth(3, m)), func() any { return xaTrValidImplMethodsP(nth(3, m)) })
+											},
+										)
+									},
+								)
+							},
+						)
+					},
+				)
+			},
+		)
+	} else {
+		return nil
+	}
+}
+
+// Seeds the trait table from a sibling unit's interface metadata before Pass A validates this unit.
+func xaTrSeedCtx(forms any, ctx any) any {
+	if (forms == nil) {
+		return ctx
+	} else {
+		f := alHead(forms)
+		if (pairp(f) && symbolp(alHead(f)) && pairp(alTail(f))) {
+			hn := stringDowncase(alStr(alHead(f)))
+			if alEqual(hn, "__xa_trait_meta") {
+				return xaTrSeedCtx(alTail(forms), xaTrSeedTrait(f, ctx))
+			} else if alEqual(hn, "__xa_impl_meta") {
+				return xaTrSeedCtx(alTail(forms), xaTrSeedImpl(f, ctx))
+			} else {
+				return xaTrSeedCtx(alTail(forms), ctx)
+			}
+		} else {
+			return xaTrSeedCtx(alTail(forms), ctx)
+		}
+	}
+}
+
+// Returns the recorded gradual type of a local binding, or nil when it is unknown.
+func xaTrEnvTy(nm any, env any) any {
+	hit := xaAvlGet(nm, env)
+	if (hit == nil) {
+		return nil
+	} else {
+		return alTail(hit)
+	}
+}
+
+// Tests whether a name is bound by an enclosing parameter, `let` or `lambda` binder, which shadows
+// both trait methods and constrained generics in head position.
+func xaTrEnvHasP(nm any, env any) any {
+	return (!(xaAvlGet(nm, env) == nil))
+}
+
+// Binds every parameter of a definition or lambda to its declared type for call-site inference.
+func xaTrParamsEnv(ps any, env any) any {
+	if (pairp(ps) == nil) {
+		return env
+	} else {
+		p := alHead(ps)
+		nm := func() any {
+			if symbolp(p) {
+				return stringDowncase(alStr(p))
+			} else if (pairp(p) && symbolp(alHead(p))) {
+				return stringDowncase(alStr(alHead(p)))
+			} else {
+				return nil
+			}
+		}()
+		ty := func() any { if (pairp(p) && pairp(alTail(p))) { return nth(1, p) }; return nil }()
+		return xaTrParamsEnv(
+			alTail(ps),
+			func() any { if (nm == nil) { return env }; return xaAvlPut(nm, ty, env) }(),
+		)
+	}
+}
+
+// Binds every symbol of a `match` pattern as an unknown local so pattern binders shadow trait methods.
+func xaTrPatEnv(stk any, env any) any {
+	if (stk == nil) {
+		return env
+	} else {
+		x := alHead(stk)
+		rem := alTail(stk)
+		if (x == nil) {
+			return xaTrPatEnv(rem, env)
+		} else if symbolp(x) {
+			return xaTrPatEnv(rem, xaAvlPut(stringDowncase(alStr(x)), nil, env))
+		} else if pairp(x) {
+			return xaTrPatEnv(alCons(alHead(x), alCons(alTail(x), rem)), env)
+		} else {
+			return xaTrPatEnv(rem, env)
+		}
+	}
+}
+
+// Type arguments a scrutinee type supplies to its own declared type parameters: `(Box i64)` at owner `box`
+// yields `(i64)`, a bare `Box` or an unrelated type yields nil, leaving every parameter unbound.
+func xaTrTyArgs(ty any, owner any) any {
+	if (pairp(ty) &&
+		alTruthy(xaProperListP(ty)) &&
+		symbolp(alHead(ty)) &&
+		alEqual(stringDowncase(alStr(alHead(ty))), owner)) {
+		return alTail(ty)
+	} else {
+		return nil
+	}
+}
+
+// Binds a user type's declared parameters to the scrutinee's type arguments, stopping at the shorter list.
+func xaTrBindTyArgs(tps any, tys any, acc any) any {
+	if ((pairp(tps) == nil) || (pairp(tys) == nil)) {
+		return acc
+	} else {
+		return xaTrBindTyArgs(alTail(tps), alTail(tys), xaAvlPut(alHead(tps), alHead(tys), acc))
+	}
+}
+
+// Tests whether a call head reads a vector slot, the shape the ADT `match` expansion emits for a field.
+func xaTrVecrefHeadP(hn any) any {
+	return xaStrIn(hn, "vec-ref", "__xa_b_vec-ref")
+}
+
+// Lowercase name of the variable a constant-index vector read targets, or nil for any other expression.
+func xaTrVecrefVar(e any) any {
+	if (pairp(e) &&
+		symbolp(alHead(e)) &&
+		alTruthy(xaProperListP(e)) &&
+		alTruthy(xaTrVecrefHeadP(stringDowncase(alStr(alHead(e))))) &&
+		pairp(alTail(e)) &&
+		symbolp(nth(1, e)) &&
+		(!(nth(1, e) == nil)) &&
+		pairp(alTail(alTail(e))) &&
+		numberp(nth(2, e)) &&
+		(f64p(nth(2, e)) == nil)) {
+		return stringDowncase(alStr(nth(1, e)))
+	} else {
+		return nil
+	}
+}
+
+// Scrutinee variable of the tag-extraction expression the ADT `match` expansion puts in `case` key position
+// (`(if (and (vecp v) ...) (vec-ref v 0) -1)`), or nil for an ordinary `case`.
+func xaTrCaseTagVar(e any) any {
+	if (pairp(e) &&
+		symbolp(alHead(e)) &&
+		alEqual(stringDowncase(alStr(alHead(e))), "if") &&
+		pairp(alTail(e)) &&
+		pairp(alTail(alTail(e)))) {
+		v := xaTrVecrefVar(nth(2, e))
+		if (alTruthy(v) && alEqual(nth(2, nth(2, e)), 0)) {
+			return v
+		} else {
+			return nil
+		}
+	} else {
+		return nil
+	}
+}
+
+// Extends a `case` arm's environment with the single ADT tag it selects, under a key no source name can take.
+func xaTrCaseArmEnv(sv any, keys any, env any) any {
+	if (alTruthy(sv) &&
+		pairp(keys) &&
+		alTruthy(xaProperListP(keys)) &&
+		numberp(alHead(keys)) &&
+		(f64p(alHead(keys)) == nil) &&
+		(alTail(keys) == nil)) {
+		return xaAvlPut(alCat(" ?tag:", sv), alHead(keys), env)
+	} else {
+		return env
+	}
+}
+
+// Lowercase name of a metadata entry's variant, which arrives as a string or a symbol.
+func xaTrNameLow(x any) any {
+	if (x == nil) {
+		return nil
+	} else if stringp(x) {
+		return stringDowncase(x)
+	} else if symbolp(x) {
+		return stringDowncase(alStr(x))
+	} else {
+		return nil
+	}
+}
+
+// Declared field types of one variant of an expanded `__xa_data_meta`, by variant name.
+func xaTrRawvarTys(vname any, rvs any) any {
+	if (pairp(rvs) == nil) {
+		return nil
+	} else if (pairp(alHead(rvs)) && alEqual(xaTrNameLow(alHead(alHead(rvs))), vname)) {
+		return alTail(alHead(rvs))
+	} else {
+		return xaTrRawvarTys(vname, alTail(rvs))
+	}
+}
+
+// Normalizes a metadata type-parameter list into lowercase names.
+func xaTrMetaTps(xs any, acc any) any {
+	if (pairp(xs) == nil) {
+		return reverse(acc)
+	} else {
+		return xaTrMetaTps(alTail(xs), alCons(xaTrNameLow(alHead(xs)), acc))
+	}
+}
+
+// Records `(owner tparams field-types)` under each variant's runtime tag.
+func xaTrAddVtags(vm any, rvs any, owner any, tps any, ctx any) any {
+	if (pairp(vm) == nil) {
+		return ctx
+	} else {
+		ve := alHead(vm)
+		vname := func() any { if pairp(ve) { return xaTrNameLow(nth(0, ve)) }; return nil }()
+		tag := func() any { if (pairp(ve) && pairp(alTail(ve)) && numberp(nth(1, ve)) && (f64p(nth(1, ve)) == nil)) { return nth(1, ve) }; return nil }()
+		return xaTrAddVtags(
+			alTail(vm),
+			rvs,
+			owner,
+			tps,
+			func() any { if ((vname == nil) || (tag == nil)) { return ctx }; return xaAvlPut(alCat("vtag:", alStr(tag)), []any{owner, tps, xaTrRawvarTys(vname, rvs)}, ctx) }(),
+		)
+	}
+}
+
+// Indexes one expanded `__xa_data_meta` by variant tag, the only handle Pass B has on a lowered ADT pattern,
+// and by owning type so a field read the arm's tag does not cover can still resolve when every variant
+// declares the same type there (always so for the single-variant ADTs a nested pattern leaves untagged).
+func xaTrCollectDmeta(f any, ctx any) any {
+	owner := xaTrNameLow(nth(1, f))
+	tps := xaTrMetaTps(
+		func() any { if pairp(alTail(alTail(alTail(alTail(alTail(f)))))) { return nth(5, f) }; return nil }(),
+		nil,
+	)
+	rvs := func() any { if pairp(alTail(alTail(alTail(alTail(alTail(alTail(f))))))) { return nth(6, f) }; return nil }()
+	if (owner == nil) {
+		return ctx
+	} else {
+		return xaTrAddVtags(
+			nth(3, f),
+			rvs,
+			owner,
+			tps,
+			xaAvlPut(alCat("dv:", owner), []any{tps, xaTrRawvarList(rvs, nil)}, ctx),
+		)
+	}
+}
+
+// Field-type lists of every variant of an expanded `__xa_data_meta`, in declaration order.
+func xaTrRawvarList(rvs any, acc any) any {
+	if (pairp(rvs) == nil) {
+		return reverse(acc)
+	} else {
+		return xaTrRawvarList(
+			alTail(rvs),
+			alCons(func() any { if pairp(alHead(rvs)) { return alTail(alHead(rvs)) }; return nil }(), acc),
+		)
+	}
+}
+
+// Collects every expanded ADT's variant tags before Pass B rewrites the program.
+func xaTrCollectDmetas(forms any, ctx any) any {
+	if (forms == nil) {
+		return ctx
+	} else {
+		f := alHead(forms)
+		if (pairp(f) &&
+			symbolp(alHead(f)) &&
+			pairp(alTail(f)) &&
+			stringp(nth(1, f)) &&
+			alEqual(stringDowncase(alStr(alHead(f))), "__xa_data_meta") &&
+			pairp(alTail(alTail(alTail(f))))) {
+			return xaTrCollectDmetas(alTail(forms), xaTrCollectDmeta(f, ctx))
+		} else {
+			return xaTrCollectDmetas(alTail(forms), ctx)
+		}
+	}
+}
+
+// Lowercase head name of a type expression: `box` for both `Box` and `(Box i64)`.
+func xaTrTyHead(ty any) any {
+	if (ty == nil) {
+		return nil
+	} else if symbolp(ty) {
+		return stringDowncase(alStr(ty))
+	} else if (pairp(ty) && symbolp(alHead(ty)) && (!(alHead(ty) == nil))) {
+		return stringDowncase(alStr(alHead(ty)))
+	} else {
+		return nil
+	}
+}
+
+// Field type every variant declares at index `i`, or nil when one lacks that field or they disagree.
+func xaTrCommonFieldTy(vs any, i any, cur any, first any) any {
+	if (pairp(vs) == nil) {
+		if alTruthy(first) {
+			return nil
+		} else {
+			return cur
+		}
+	} else {
+		fty := xaNthSafe(i, alHead(vs))
+		if (fty == nil) {
+			return nil
+		} else if ((first == nil) && (alEqual(xaTrTyKey(fty), xaTrTyKey(cur)) == nil)) {
+			return nil
+		} else {
+			return xaTrCommonFieldTy(alTail(vs), i, fty, nil)
+		}
+	}
+}
+
+// `(owner tparams field-type)` of the field at index `i` of the variant the arm's tag selected.
+func xaTrVtagField(vt any, i any) any {
+	fty := xaNthSafe(i, nth(2, vt))
+	if (fty == nil) {
+		return nil
+	} else {
+		return []any{nth(0, vt), nth(1, vt), fty}
+	}
+}
+
+// The same, resolved from the scrutinee's own ADT type when every variant agrees at index `i`.
+func xaTrDvField(owner any, i any, ctx any) any {
+	h := func() any { if (owner == nil) { return nil }; return xaAvlGet(alCat("dv:", owner), ctx) }()
+	if (h == nil) {
+		return nil
+	} else {
+		fty := xaTrCommonFieldTy(nth(1, alTail(h)), i, nil, true)
+		if (fty == nil) {
+			return nil
+		} else {
+			return []any{owner, nth(0, alTail(h)), fty}
+		}
+	}
+}
+
+// Type of the ADT field a lowered `match` arm reads with `(vec-ref <scrutinee> <k>)`: the arm's tag names the
+// variant and the scrutinee's own type supplies its type arguments. nil whenever the shape, the variant or
+// the instantiation is unknown, which leaves the binding untyped exactly as before.
+func xaTrAdtFieldTy(e any, env any, ctx any) any {
+	v := xaTrVecrefVar(e)
+	i := func() any { if (v == nil) { return -1 }; return (nth(2, e) - 1) }()
+	if (i < 0) {
+		return nil
+	} else {
+		vty := xaTrEnvTy(v, env)
+		th := xaAvlGet(alCat(" ?tag:", v), env)
+		vt := func() any { if (th == nil) { return nil }; return xaAvlGet(alCat("vtag:", alStr(alTail(th))), ctx) }()
+		fr := func() any { if (vt == nil) { return xaTrDvField(xaTrTyHead(vty), i, ctx) }; return xaTrVtagField(alTail(vt), i) }()
+		if (fr == nil) {
+			return nil
+		} else {
+			tps := nth(1, fr)
+			s := xaTrSubstEnv(nth(2, fr), xaTrBindTyArgs(tps, xaTrTyArgs(vty, nth(0, fr)), nil))
+			if alTruthy(xaTrTyOpenP(s, xaStrListToAvl(tps, nil))) {
+				return nil
+			} else {
+				return s
+			}
+		}
+	}
+}
+
+// Joins the result types of two branches: identical types survive, anything else widens to unknown.
+func xaTrJoinTy(a any, b any) any {
+	if (a == nil) {
+		return nil
+	} else if (b == nil) {
+		return nil
+	} else if alEqual(xaTrTyKey(a), xaTrTyKey(b)) {
+		return a
+	} else {
+		return nil
+	}
+}
+
+// Type of a quoted datum, so dispatch resolves on quoted literal arguments too.
+func xaTrQuoteTy(args any) any {
+	if (pairp(args) == nil) {
+		return nil
+	} else {
+		q := alHead(args)
+		if (q == nil) {
+			return nil
+		} else if stringp(q) {
+			return alSym("str")
+		} else if f64p(q) {
+			return alSym("f64")
+		} else if numberp(q) {
+			if alTruthy(xaFixnumFits(q)) {
+				return alSym("i64")
+			} else {
+				return nil
+			}
+		} else if symbolp(q) {
+			return alSym("sym")
+		} else {
+			return nil
+		}
+	}
+}
+
+// Element type of a `(list T)` / `(vec T)` container, used to see through `car`.
+func xaTrElemTy(ty any) any {
+	if (pairp(ty) &&
+		alTruthy(xaProperListP(ty)) &&
+		symbolp(alHead(ty)) &&
+		alTruthy(xaStrIn(stringDowncase(alStr(alHead(ty))), "list", "vec", "pvec")) &&
+		alEqual(xaListLen(ty), 2)) {
+		return nth(1, ty)
+	} else {
+		return nil
+	}
+}
+
+// Tests whether a type expression is a `(list T)` spine that `cdr` preserves.
+func xaTrListTyP(ty any) any {
+	return (pairp(ty) && symbolp(alHead(ty)) && alEqual(stringDowncase(alStr(alHead(ty))), "list"))
+}
+
+// Tests whether every type of a list equals `want`, used by the numeric builtin rules.
+func xaTrAllTyP(tys any, want any) any {
+	if (tys == nil) {
+		return true
+	} else if (alTruthy(alHead(tys)) && alEqual(xaTrTyKey(alHead(tys)), want)) {
+		return xaTrAllTyP(alTail(tys), want)
+	} else {
+		return nil
+	}
+}
+
+// Conservative result types of the builtins monomorphization must see through to resolve dispatch.
+func xaTrBuiltinTy(hn any, tys any) any {
+	if alTruthy(xaStrIn(hn, "len", "fx+", "fx-", "fx*", "fx/", "string-find", "int", "byte")) {
+		return alSym("i64")
+	} else if alTruthy(xaStrIn(hn, "cat", "str", "sub", "string-downcase", "string-upcase", "format-sexp")) {
+		return alSym("str")
+	} else if alEqual(hn, "sym") {
+		return alSym("sym")
+	} else if alTruthy(xaStrIn(
+		hn,
+		"null",
+		"pairp",
+		"vecp",
+		"mapp",
+		"numberp",
+		"stringp",
+		"symbolp",
+		"f64p",
+		"not",
+		"equal",
+		"eq",
+		"<",
+		">",
+		"<=",
+		">=",
+		"=",
+		"fx<",
+		"fx>",
+		"fx<=",
+		"fx>=",
+		"fx=",
+		"f64<",
+		"f64>",
+		"f64=",
+	)) {
+		return alSym("bool")
+	} else if alTruthy(xaStrIn(hn, "f64+", "f64-", "f64*", "f64/", "float")) {
+		return alSym("f64")
+	} else if alTruthy(xaStrIn(hn, "+", "-", "*")) {
+		if alTruthy(xaTrAllTyP(tys, "i64")) {
+			return alSym("i64")
+		} else if alTruthy(xaTrAllTyP(tys, "f64")) {
+			return alSym("f64")
+		} else {
+			return nil
+		}
+	} else {
+		return nil
+	}
+}
+
+// Result type of an ordinary call: a declared return type, a constructor, an accessor or a builtin. A plain
+// generic's open return type (an ADT accessor's `a`) is instantiated from the argument types at this call
+// site, so reading a field of a `(Box i64)` yields `i64` and a trait method can dispatch on it.
+func xaTrCallTy(hn any, tys any, ctx any) any {
+	fh := xaAvlGet(alCat("f:", hn), ctx)
+	mk := xaAvlGet(alCat("mk:", hn), ctx)
+	vr := xaAvlGet(alCat("var:", hn), ctx)
+	ac := xaAvlGet(alCat("acc:", hn), ctx)
+	if (!(fh == nil)) {
+		rec := alTail(fh)
+		if (nth(2, rec) == nil) {
+			return nth(1, rec)
+		} else {
+			return xaTrInstRet(nth(3, rec), nth(0, rec), tys, nth(2, rec))
+		}
+	} else if (!(mk == nil)) {
+		return alSym(alTail(mk))
+	} else if (!(vr == nil)) {
+		return alSym(alTail(vr))
+	} else if (!(ac == nil)) {
+		return alTail(ac)
+	} else if (alEqual(hn, "car") && pairp(tys)) {
+		return xaTrElemTy(alHead(tys))
+	} else if (alEqual(hn, "cdr") && pairp(tys)) {
+		if alTruthy(xaTrListTyP(alHead(tys))) {
+			return alHead(tys)
+		} else {
+			return nil
+		}
+	} else {
+		return xaTrBuiltinTy(hn, tys)
+	}
+}
+
+// Instantiates a generic function's declared return type from one call site's argument types; nil when the
+// result still mentions an unbound type parameter, exactly as an unannotated return does.
+func xaTrInstRet(rawret any, ps any, tys any, tpset any) any {
+	if (rawret == nil) {
+		return nil
+	} else {
+		s := xaTrSubstEnv(rawret, xaTrUnifyParams(ps, tys, tpset, nil))
+		if alTruthy(xaTrTyOpenP(s, tpset)) {
+			return nil
+		} else {
+			return s
+		}
+	}
+}
+
+// Binds a type parameter to the first concrete argument type that reaches its declared position.
+func xaTrUnify(pat any, ty any, tpset any, tyenv any) any {
+	if (pat == nil) {
+		return tyenv
+	} else if (ty == nil) {
+		return tyenv
+	} else if symbolp(pat) {
+		s := stringDowncase(alStr(pat))
+		if (alTruthy(xaSbHasP(s, tpset)) && (xaAvlGet(s, tyenv) == nil)) {
+			return xaAvlPut(s, ty, tyenv)
+		} else {
+			return tyenv
+		}
+	} else if (pairp(pat) && pairp(ty)) {
+		return xaTrUnifyL(alTail(pat), alTail(ty), tpset, xaTrUnify1(alHead(pat), alHead(ty), tpset, tyenv))
+	} else {
+		return tyenv
+	}
+}
+
+// Indirection keeping `xa-tr-unify` free of non-tail direct self-recursion.
+func xaTrUnify1(pat any, ty any, tpset any, tyenv any) any {
+	return xaTrUnify(pat, ty, tpset, tyenv)
+}
+
+// Unifies the tails of two type expressions position by position.
+func xaTrUnifyL(ps any, ts any, tpset any, tyenv any) any {
+	if (pairp(ps) && pairp(ts)) {
+		return xaTrUnifyL(alTail(ps), alTail(ts), tpset, xaTrUnify1(alHead(ps), alHead(ts), tpset, tyenv))
+	} else {
+		return tyenv
+	}
+}
+
+// Unifies every declared parameter type of a constrained generic with its inferred argument type.
+func xaTrUnifyParams(ps any, tys any, tpset any, tyenv any) any {
+	if (pairp(ps) == nil) {
+		return tyenv
+	} else {
+		pty := func() any { if (pairp(alHead(ps)) && pairp(alTail(alHead(ps)))) { return nth(1, alHead(ps)) }; return nil }()
+		aty := func() any { if pairp(tys) { return alHead(tys) }; return nil }()
+		return xaTrUnifyParams(
+			alTail(ps),
+			func() any { if pairp(tys) { return alTail(tys) }; return nil }(),
+			tpset,
+			xaTrUnify(pty, aty, tpset, tyenv),
+		)
+	}
+}
+
+// Resolves each constrained type parameter to the concrete type the call site inferred.
+func xaTrCpTypes(cps any, tyenv any, fname any, acc any) any {
+	if (cps == nil) {
+		return reverse(acc)
+	} else {
+		nm := alHead(alHead(cps))
+		hit := xaAvlGet(nm, tyenv)
+		if (hit == nil) {
+			panic(alCat("Type error: cannot infer type argument ", alCat(nm, alCat(" of constrained generic ", fname))))
+		} else {
+			return xaTrCpTypes(alTail(cps), tyenv, fname, alCons(alTail(hit), acc))
+		}
+	}
+}
+
+// Rejects a type argument that is not a named type, the only shape a trait may be implemented for.
+func xaTrCpNames(tys any, cps any, fname any, acc any) any {
+	if (tys == nil) {
+		return reverse(acc)
+	} else {
+		nm := xaTrTyname(alHead(tys))
+		if (nm == nil) {
+			panic(alCat("Type error: type ", alCat(xaTrTyShow(alHead(tys)), alCat(" cannot instantiate type parameter ", alCat(alHead(alHead(cps)), alCat(" of ", fname))))))
+		} else {
+			return xaTrCpNames(alTail(tys), alTail(cps), fname, alCons(nm, acc))
+		}
+	}
+}
+
+// Enforces every trait constraint of one type parameter against the registered impls.
+func xaTrChkOneImpl(traits any, tylow any, ctx any) any {
+	if (traits == nil) {
+		return true
+	} else {
+		tlow := stringDowncase(alHead(traits))
+		if alTruthy(xaSbHasP(alCat("i:", alCat(tlow, alCat("|", tylow))), ctx)) {
+			return xaTrChkOneImpl(alTail(traits), tylow, ctx)
+		} else {
+			panic(alCat("Type error: type ", alCat(xaTrTypeDisp(tylow, ctx), alCat(" does not implement trait ", alHead(traits)))))
+		}
+	}
+}
+
+// Enforces the trait constraints of every type parameter of one instantiation.
+func xaTrChkImpls(cps any, names any, ctx any) any {
+	if (cps == nil) {
+		return true
+	} else {
+		_c := xaTrChkOneImpl(alTail(alHead(cps)), alHead(names), ctx)
+		return xaTrChkImpls(alTail(cps), alTail(names), ctx)
+	}
+}
+
+// Binds the constrained type parameters of a specialization to their concrete type arguments.
+func xaTrBindCps(cps any, tys any, tyenv any) any {
+	if (cps == nil) {
+		return tyenv
+	} else {
+		return xaTrBindCps(alTail(cps), alTail(tys), xaAvlPut(alHead(alHead(cps)), alHead(tys), tyenv))
+	}
+}
+
+// Tests whether one type parameter carries a trait constraint on this generic.
+func xaTrCpMemberP(nm any, cps any) any {
+	if (cps == nil) {
+		return nil
+	} else if alEqual(nm, alHead(alHead(cps))) {
+		return true
+	} else {
+		return xaTrCpMemberP(nm, alTail(cps))
+	}
+}
+
+// Keeps the unconstrained type parameters of a generic, which survive into the specialized header.
+func xaTrFreeTps(alltp any, cps any, acc any) any {
+	if (alltp == nil) {
+		return reverse(acc)
+	} else if alTruthy(xaTrCpMemberP(alHead(alltp), cps)) {
+		return xaTrFreeTps(alTail(alltp), cps, acc)
+	} else {
+		return xaTrFreeTps(alTail(alltp), cps, alCons(alHead(alltp), acc))
+	}
+}
+
+// Converts a list of type-parameter names back into header symbols.
+func xaTrSyms(xs any, acc any) any {
+	if (xs == nil) {
+		return reverse(acc)
+	} else {
+		return xaTrSyms(alTail(xs), alCons(alSym(alHead(xs)), acc))
+	}
+}
+
+// Converts effect-parameter names back into `!e` header symbols, so a specialization re-declares every effect
+// parameter its inherited capability spec still mentions.
+func xaTrEffSyms(xs any, acc any) any {
+	if (xs == nil) {
+		return reverse(acc)
+	} else {
+		return xaTrEffSyms(alTail(xs), alCons(alSym(alCat("!", alHead(xs))), acc))
+	}
+}
+
+// Substitutes the concrete type arguments into the declared parameter list of a specialization.
+func xaTrSubstParams(ps any, tyenv any, acc any) any {
+	if (pairp(ps) == nil) {
+		return reverse(acc)
+	} else {
+		p := alHead(ps)
+		return xaTrSubstParams(
+			alTail(ps),
+			tyenv,
+			alCons(func() any { if (pairp(p) && pairp(alTail(p))) { return alCons(alHead(p), alCons(xaTrSubstEnv(nth(1, p), tyenv), alTail(alTail(p)))) }; return p }(), acc),
+		)
+	}
+}
+
+// Queues one monomorphized instance, failing closed past the specialization depth cap.
+func xaTrEnqueue(fnlow any, spec any, tyargs any, st any) any {
+	if alTruthy(xaSbHasP(alCat("s:", spec), nth(0, st))) {
+		return st
+	} else {
+		d := (nth(2, st) + 1)
+		if (d > xaTrDepthCap()) {
+			panic(alCat("Type error: trait specialization depth exceeded while instantiating ", fnlow))
+		} else {
+			return []any{
+				xaAvlPut(alCat("s:", spec), true, nth(0, st)),
+				alCons([]any{fnlow, spec, tyargs, d}, nth(1, st)),
+				nth(2, st),
+			}
+		}
+	}
+}
+
+// Rewrites a list of argument expressions, returning `(arguments types state)`.
+func xaTrRwArgs(xs any, env any, tps any, ctx any, st any, acc any, tacc any) any {
+	if (pairp(xs) == nil) {
+		return []any{reverse(acc), reverse(tacc), st}
+	} else {
+		r := xaTrRwExpr(alHead(xs), env, tps, ctx, st)
+		return xaTrRwArgs(
+			alTail(xs),
+			env,
+			tps,
+			ctx,
+			nth(2, r),
+			alCons(nth(0, r), acc),
+			alCons(nth(1, r), tacc),
+		)
+	}
+}
+
+// Rewrites a body form list, returning `(forms type-of-last state)`.
+func xaTrRwBody(xs any, env any, tps any, ctx any, st any, acc any) any {
+	if (pairp(xs) == nil) {
+		return []any{reverse(acc), nil, st}
+	} else {
+		r := xaTrRwExpr(alHead(xs), env, tps, ctx, st)
+		if pairp(alTail(xs)) {
+			return xaTrRwBody(alTail(xs), env, tps, ctx, nth(2, r), alCons(nth(0, r), acc))
+		} else {
+			return []any{reverse(alCons(nth(0, r), acc)), nth(1, r), nth(2, r)}
+		}
+	}
+}
+
+// Rewrites `let` / `let*` / `par-let` bindings, extending the inference environment as it goes.
+func xaTrRwBnds(bnds any, ienv any, benv any, seq any, tps any, ctx any, st any, acc any) any {
+	if (pairp(bnds) == nil) {
+		return []any{reverse(acc), benv, st}
+	} else {
+		b := alHead(bnds)
+		v := func() any { if pairp(b) { return alHead(b) }; return b }()
+		init := func() any { if (pairp(b) && pairp(alTail(b))) { return nth(1, b) }; return nil }()
+		nm := func() any {
+			if symbolp(v) {
+				return stringDowncase(alStr(v))
+			} else if (pairp(v) && symbolp(alHead(v))) {
+				return stringDowncase(alStr(alHead(v)))
+			} else {
+				return nil
+			}
+		}()
+		dty := func() any {
+			if (pairp(v) == nil) {
+				return nil
+			} else if pairp(alTail(v)) {
+				return nth(1, v)
+			} else if (alTail(v) == nil) {
+				return nil
+			} else {
+				return alTail(v)
+			}
+		}()
+		r := xaTrRwExpr(init, ienv, tps, ctx, st)
+		ity := func() any { if (nth(1, r) == nil) { return xaTrAdtFieldTy(init, ienv, ctx) }; return nth(1, r) }()
+		ty := func() any { if (dty == nil) { return ity }; return dty }()
+		benv2 := func() any { if (nm == nil) { return benv }; return xaAvlPut(nm, ty, benv) }()
+		nb := func() any { if pairp(b) { return alCons(v, alCons(nth(0, r), alTail(alTail(b)))) }; return b }()
+		return xaTrRwBnds(
+			alTail(bnds),
+			func() any { if alTruthy(seq) { return benv2 }; return ienv }(),
+			benv2,
+			seq,
+			tps,
+			ctx,
+			nth(2, r),
+			alCons(nb, acc),
+		)
+	}
+}
+
+// Rewrites `cond` clauses, joining the result types of every arm.
+func xaTrRwCls(cls any, env any, tps any, ctx any, st any, acc any, ty any, first any) any {
+	if (pairp(cls) == nil) {
+		return []any{reverse(acc), ty, st}
+	} else {
+		c := alHead(cls)
+		r := xaTrRwBody(func() any { if pairp(c) { return c }; return nil }(), env, tps, ctx, st, nil)
+		return xaTrRwCls(
+			alTail(cls),
+			env,
+			tps,
+			ctx,
+			nth(2, r),
+			alCons(func() any { if pairp(c) { return nth(0, r) }; return c }(), acc),
+			func() any { if alTruthy(first) { return nth(1, r) }; return xaTrJoinTy(ty, nth(1, r)) }(),
+			nil,
+		)
+	}
+}
+
+// Rewrites `case` clause bodies while leaving the key datums of each clause intact; `sv` names the scrutinee
+// variable when this `case` is a lowered ADT `match`, so each arm knows the variant its tag selects.
+func xaTrRwCaseCls(cls any, sv any, env any, tps any, ctx any, st any, acc any) any {
+	if (pairp(cls) == nil) {
+		return []any{reverse(acc), st}
+	} else {
+		c := alHead(cls)
+		benv := func() any { if pairp(c) { return xaTrCaseArmEnv(sv, alHead(c), env) }; return env }()
+		r := xaTrRwBody(
+			func() any { if pairp(c) { return alTail(c) }; return nil }(),
+			benv,
+			tps,
+			ctx,
+			st,
+			nil,
+		)
+		return xaTrRwCaseCls(
+			alTail(cls),
+			sv,
+			env,
+			tps,
+			ctx,
+			nth(2, r),
+			alCons(func() any { if pairp(c) { return alCons(alHead(c), nth(0, r)) }; return c }(), acc),
+		)
+	}
+}
+
+// Rewrites `match` clause bodies with every pattern binder bound as an unknown local.
+func xaTrRwMatchCls(cls any, env any, tps any, ctx any, st any, acc any) any {
+	if (pairp(cls) == nil) {
+		return []any{reverse(acc), st}
+	} else {
+		c := alHead(cls)
+		benv := func() any { if pairp(c) { return xaTrPatEnv([]any{alHead(c)}, env) }; return env }()
+		r := xaTrRwBody(
+			func() any { if pairp(c) { return alTail(c) }; return nil }(),
+			benv,
+			tps,
+			ctx,
+			st,
+			nil,
+		)
+		return xaTrRwMatchCls(
+			alTail(cls),
+			env,
+			tps,
+			ctx,
+			nth(2, r),
+			alCons(func() any { if pairp(c) { return alCons(alHead(c), nth(0, r)) }; return c }(), acc),
+		)
+	}
+}
+
+// Checks every argument of a resolved trait method call against the instantiated signature.
+func xaTrChkArgs(ps any, tys any, tp any, dty any, mdisp any, i any) any {
+	if (ps == nil) {
+		return true
+	} else {
+		want := xaTrSubstTp(alTail(alHead(ps)), tp, dty)
+		got := func() any { if pairp(tys) { return alHead(tys) }; return nil }()
+		if ((got == nil) || alEqual(xaTrTyKey(want), "any") || alEqual(xaTrTyKey(got), xaTrTyKey(want))) {
+			return xaTrChkArgs(
+				alTail(ps),
+				func() any { if pairp(tys) { return alTail(tys) }; return nil }(),
+				tp,
+				dty,
+				mdisp,
+				(i + 1),
+			)
+		} else {
+			panic(alCat("Type error: argument ", alCat(alStr((i + 1)), alCat(" of trait method ", alCat(mdisp, alCat(" expects ", alCat(xaTrTyShow(want), alCat(" but got ", xaTrTyShow(got)))))))))
+		}
+	}
+}
+
+// Resolves a concrete trait-method call directly to its impl helper, with zero runtime dispatch.
+func xaTrRwMethod(hn any, args any, tys any, tps any, ctx any, st any) any {
+	tlow := alTail(xaAvlGet(alCat("m:", hn), ctx))
+	trec := alTail(xaAvlGet(alCat("t:", tlow), ctx))
+	tdisp := nth(0, trec)
+	tp := nth(1, trec)
+	mrec := xaTrFindMethod(nth(2, trec), hn)
+	ps := nth(2, mrec)
+	mdisp := nth(1, mrec)
+	_ar := func() any { if alEqual(xaListLen(args), xaListLen(ps)) { return true }; return func() any { panic(alCat("Type error: trait method ", alCat(mdisp, alCat(" expects ", alCat(alStr(xaListLen(ps)), " arguments"))))) }() }()
+	dty := nth(nth(5, mrec), tys)
+	dname := xaTrTyname(dty)
+	_u := func() any { if (dty == nil) { return func() any { panic(alCat("Type error: cannot infer the receiver type of trait method ", mdisp)) }() }; return true }()
+	_tv := func() any { if (alTruthy(dname) && alTruthy(xaSbHasP(dname, tps))) { return func() any { panic(alCat("Type error: type parameter ", alCat(dname, alCat(" lacks required trait constraint ", tdisp)))) }() }; return true }()
+	impl := func() any { if (dname == nil) { return nil }; return xaAvlGet(alCat("im:", alCat(tlow, alCat("|", alCat(dname, alCat("|", hn))))), ctx) }()
+	_im := func() any { if (impl == nil) { return func() any { panic(alCat("Type error: type ", alCat(func() any { if (dname == nil) { return xaTrTyShow(dty) }; return xaTrTypeDisp(dname, ctx) }(), alCat(" does not implement trait ", tdisp)))) }() }; return true }()
+	_ck := xaTrChkArgs(ps, tys, tp, dty, mdisp, 0)
+	return []any{alCons(alSym(alTail(impl)), args), xaTrSubstTp(nth(3, mrec), tp, dty), st}
+}
+
+// Rewrites a call of a constrained generic to its monomorphized instance, queueing the instance.
+func xaTrRwGeneric(hn any, args any, tys any, ctx any, st any) any {
+	g := alTail(xaAvlGet(alCat("g:", hn), ctx))
+	ps := nth(2, g)
+	cps := nth(8, g)
+	tpset := nth(9, g)
+	_ar := func() any { if alEqual(xaListLen(args), xaListLen(ps)) { return true }; return func() any { panic(alCat("Type error: constrained generic ", alCat(hn, alCat(" expects ", alCat(alStr(xaListLen(ps)), " arguments"))))) }() }()
+	tyenv := xaTrUnifyParams(ps, tys, tpset, nil)
+	tyargs := xaTrCpTypes(cps, tyenv, hn, nil)
+	names := xaTrCpNames(tyargs, cps, hn, nil)
+	_im := xaTrChkImpls(cps, names, ctx)
+	spec := xaTrSpecName(hn, names)
+	st1 := xaTrEnqueue(hn, spec, tyargs, st)
+	rty := func() any { if alTruthy(nth(3, g)) { return xaTrSubstEnv(nth(4, g), tyenv) }; return nil }()
+	return []any{
+		alCons(alSym(spec), args),
+		func() any { if alTruthy(xaTrTyOpenP(rty, tpset)) { return nil }; return rty }(),
+		st1,
+	}
+}
+
+// Tests whether a substituted type still mentions an unbound type parameter, making it unusable.
+func xaTrTyOpenP(ty any, tpset any) any {
+	return xaTrTyOpenLoop([]any{ty}, tpset)
+}
+
+// Explicit-stack scan for leftover type parameters inside a substituted type expression.
+func xaTrTyOpenLoop(stk any, tpset any) any {
+	if (stk == nil) {
+		return nil
+	} else {
+		x := alHead(stk)
+		rem := alTail(stk)
+		if (x == nil) {
+			return xaTrTyOpenLoop(rem, tpset)
+		} else if symbolp(x) {
+			if alTruthy(xaSbHasP(stringDowncase(alStr(x)), tpset)) {
+				return true
+			} else {
+				return xaTrTyOpenLoop(rem, tpset)
+			}
+		} else if pairp(x) {
+			return xaTrTyOpenLoop(alCons(alHead(x), alCons(alTail(x), rem)), tpset)
+		} else {
+			return xaTrTyOpenLoop(rem, tpset)
+		}
+	}
+}
+
+// Rewrites one call form, resolving trait methods and constrained generics by their argument types.
+func xaTrRwCall(hn any, e any, env any, tps any, ctx any, st any) any {
+	r := xaTrRwArgs(alTail(e), env, tps, ctx, st, nil, nil)
+	if alTruthy(xaTrEnvHasP(hn, env)) {
+		return []any{alCons(alHead(e), nth(0, r)), nil, nth(2, r)}
+	} else if alTruthy(xaSbHasP(alCat("m:", hn), ctx)) {
+		return xaTrRwMethod(hn, nth(0, r), nth(1, r), tps, ctx, nth(2, r))
+	} else if alTruthy(xaSbHasP(alCat("g:", hn), ctx)) {
+		return xaTrRwGeneric(hn, nth(0, r), nth(1, r), ctx, nth(2, r))
+	} else {
+		return []any{alCons(alHead(e), nth(0, r)), xaTrCallTy(hn, nth(1, r), ctx), nth(2, r)}
+	}
+}
+
+// Rewrites a `lambda`, binding its parameters before walking the body.
+func xaTrRwLambda(hd any, args any, env any, tps any, ctx any, st any) any {
+	lh := xaParseLambdaHdr(args)
+	benv := xaTrParamsEnv(nth(0, lh), env)
+	r := xaTrRwBody(nth(4, lh), benv, tps, ctx, st, nil)
+	pfx := func() any { if alTruthy(nth(2, lh)) { return []any{hd, nth(0, lh), alSym("->"), nth(3, lh)} }; return []any{hd, nth(0, lh)} }()
+	return []any{xaAppendFast(pfx, nth(0, r)), nil, nth(2, r)}
+}
+
+// Rewrites one compound form, dispatching the binding forms before ordinary calls.
+func xaTrRwForm(hd any, hn any, args any, e any, env any, tps any, ctx any, st any) any {
+	if alTruthy(xaStrIn(hn, "quote", "__xa_vec_lit")) {
+		return []any{
+			e,
+			func() any { if alEqual(hn, "quote") { return xaTrQuoteTy(args) }; return alSym("vec") }(),
+			st,
+		}
+	} else if alTruthy(xaStrIn(hn, "let", "let*", "par-let")) {
+		seq := alEqual(hn, "let*")
+		rb := xaTrRwBnds(alHead(args), env, env, seq, tps, ctx, st, nil)
+		r := xaTrRwBody(alTail(args), nth(1, rb), tps, ctx, nth(2, rb), nil)
+		return []any{alCons(hd, alCons(nth(0, rb), nth(0, r))), nth(1, r), nth(2, r)}
+	} else if alEqual(hn, "lambda") {
+		return xaTrRwLambda(hd, args, env, tps, ctx, st)
+	} else if alTruthy(xaStrIn(hn, "mv-let", "bind")) {
+		benv := xaTrPatEnv([]any{alHead(args)}, env)
+		r := xaTrRwBody(alTail(args), benv, tps, ctx, st, nil)
+		return []any{alCons(hd, alCons(alHead(args), nth(0, r))), nil, nth(2, r)}
+	} else if alEqual(hn, "if") {
+		r := xaTrRwArgs(args, env, tps, ctx, st, nil, nil)
+		return []any{
+			alCons(hd, nth(0, r)),
+			func() any { if alEqual(xaListLen(args), 3) { return xaTrJoinTy(nth(1, nth(1, r)), nth(2, nth(1, r))) }; return nil }(),
+			nth(2, r),
+		}
+	} else if alEqual(hn, "cond") {
+		r := xaTrRwCls(args, env, tps, ctx, st, nil, nil, true)
+		return []any{alCons(hd, nth(0, r)), nth(1, r), nth(2, r)}
+	} else if alEqual(hn, "case") {
+		rk := xaTrRwExpr(alHead(args), env, tps, ctx, st)
+		r := xaTrRwCaseCls(alTail(args), xaTrCaseTagVar(alHead(args)), env, tps, ctx, nth(2, rk), nil)
+		return []any{alCons(hd, alCons(nth(0, rk), nth(0, r))), nil, nth(1, r)}
+	} else if alEqual(hn, "match") {
+		rk := xaTrRwExpr(alHead(args), env, tps, ctx, st)
+		r := xaTrRwMatchCls(alTail(args), env, tps, ctx, nth(2, rk), nil)
+		return []any{alCons(hd, alCons(nth(0, rk), nth(0, r))), nil, nth(1, r)}
+	} else if alEqual(hn, "recv-match") {
+		r := xaTrRwMatchCls(args, env, tps, ctx, st, nil)
+		return []any{alCons(hd, nth(0, r)), nil, nth(1, r)}
+	} else if alTruthy(xaStrIn(hn, "progn", "with-arena", "catch-return")) {
+		r := xaTrRwBody(args, env, tps, ctx, st, nil)
+		return []any{alCons(hd, nth(0, r)), nth(1, r), nth(2, r)}
+	} else if alEqual(hn, "__xa_uniq") {
+		r := xaTrRwArgs(args, env, tps, ctx, st, nil, nil)
+		q := xaNthSafe(2, args)
+		return []any{
+			alCons(hd, nth(0, r)),
+			func() any { if (pairp(q) && symbolp(alHead(q)) && alEqual(alStr(alHead(q)), "quote") && pairp(alTail(q))) { return nth(1, q) }; return xaNthSafe(1, nth(1, r)) }(),
+			nth(2, r),
+		}
+	} else {
+		return xaTrRwCall(hn, e, env, tps, ctx, st)
+	}
+}
+
+// Rewrites one expression, returning `(expression inferred-type state)`.
+func xaTrRwExpr(e any, env any, tps any, ctx any, st any) any {
+	if (e == nil) {
+		return []any{e, nil, st}
+	} else if stringp(e) {
+		return []any{e, alSym("str"), st}
+	} else if f64p(e) {
+		return []any{e, alSym("f64"), st}
+	} else if numberp(e) {
+		return []any{e, func() any { if alTruthy(xaFixnumFits(e)) { return alSym("i64") }; return nil }(), st}
+	} else if symbolp(e) {
+		s := stringDowncase(alStr(e))
+		return []any{
+			e,
+			func() any { if alEqual(s, "t") { return alSym("bool") }; return xaTrEnvTy(s, env) }(),
+			st,
+		}
+	} else if (pairp(e) == nil) {
+		return []any{e, nil, st}
+	} else if (symbolp(alHead(e)) == nil) {
+		r := xaTrRwArgs(e, env, tps, ctx, st, nil, nil)
+		return []any{nth(0, r), nil, nth(2, r)}
+	} else {
+		return xaTrRwForm(alHead(e), stringDowncase(alStr(alHead(e))), alTail(e), e, env, tps, ctx, st)
+	}
+}
+
+// Validates a `(a Trait ...)` constraint list and returns its trait names.
+func xaTrCnames(xs any, fname any, nm any, acc any) any {
+	if (xs == nil) {
+		return reverse(acc)
+	} else if (pairp(xs) && symbolp(alHead(xs)) && ((alHead(xs) == nil) == nil)) {
+		return xaTrCnames(alTail(xs), fname, nm, alCons(alStr(alHead(xs)), acc))
+	} else {
+		panic(alCat("Type error: invalid trait constraint on type parameter ", alCat(nm, alCat(" of ", fname))))
+	}
+}
+
+// Collects the trait-constrained type parameters of one `def` header in declaration order.
+func xaTrHdrCparams(ps any, fname any, acc any) any {
+	if (pairp(ps) == nil) {
+		return reverse(acc)
+	} else if pairp(alHead(ps)) {
+		return xaTrHdrCparams(
+			alTail(ps),
+			fname,
+			alCons(alCons(stringDowncase(alStr(alHead(alHead(ps)))), xaTrCnames(alTail(alHead(ps)), fname, alStr(alHead(alHead(ps))), nil)), acc),
+		)
+	} else {
+		return xaTrHdrCparams(alTail(ps), fname, acc)
+	}
+}
+
+// Fails closed when a constraint names a trait the program never declared.
+func xaTrChkTraits(traits any, nm any, fname any, ctx any) any {
+	if (traits == nil) {
+		return true
+	} else if alTruthy(xaSbHasP(alCat("t:", stringDowncase(alHead(traits))), ctx)) {
+		return xaTrChkTraits(alTail(traits), nm, fname, ctx)
+	} else {
+		panic(alCat("Type error: unknown trait ", alCat(alHead(traits), alCat(" in constraint on type parameter ", alCat(nm, alCat(" of ", fname))))))
+	}
+}
+
+// Validates every constraint of one constrained generic header.
+func xaTrChkCparams(cps any, fname any, ctx any) any {
+	if (cps == nil) {
+		return true
+	} else {
+		_c := xaTrChkTraits(alTail(alHead(cps)), alHead(alHead(cps)), fname, ctx)
+		return xaTrChkCparams(alTail(cps), fname, ctx)
+	}
+}
+
+// Records one definition as either a constrained generic template or a plain callable signature. Slot 11 keeps
+// the header's effect parameters, which `xa-parse-fn-hdr` reports apart from the type parameters of slot 10 and
+// which every specialization must re-declare for its own `!e` capability spec to parse.
+func xaTrAddSig(f any, ctx any) any {
+	hdr := nth(1, f)
+	hi := xaParseFnHdr(hdr, "Function error")
+	fname := nth(0, hi)
+	alltp := nth(2, hi)
+	eps := nth(3, hi)
+	tpset := xaStrListToAvl(alltp, nil)
+	cps := func() any { if pairp(hdr) { return xaTrHdrCparams(alTail(hdr), fname, nil) }; return nil }()
+	sig := xaSplitDefunSig(alTail(alTail(alTail(f))))
+	ret := func() any { if alTruthy(nth(0, sig)) { return nth(1, sig) }; return nil }()
+	if (cps == nil) {
+		return xaAvlPut(
+			alCat("f:", fname),
+			[]any{
+				nth(2, f),
+				func() any { if alTruthy(xaTrTyOpenP(ret, tpset)) { return nil }; return ret }(),
+				tpset,
+				ret,
+			},
+			ctx,
+		)
+	} else {
+		_c := xaTrChkCparams(cps, fname, ctx)
+		return xaAvlPut(
+			alCat("g:", fname),
+			[]any{
+				alHead(f),
+				hdr,
+				nth(2, f),
+				nth(0, sig),
+				nth(1, sig),
+				nth(2, sig),
+				nth(3, sig),
+				nth(4, sig),
+				cps,
+				tpset,
+				alltp,
+				eps,
+			},
+			ctx,
+		)
+	}
+}
+
+// Collects every definition signature of the expanded program before monomorphization runs.
+func xaTrCollectSigs(forms any, ctx any) any {
+	if (forms == nil) {
+		return ctx
+	} else {
+		f := alHead(forms)
+		if (pairp(f) &&
+			symbolp(alHead(f)) &&
+			pairp(alTail(f)) &&
+			pairp(alTail(alTail(f))) &&
+			alTruthy(xaStrIn(stringDowncase(alStr(alHead(f))), "defun", "defun-local", "def", "def-"))) {
+			return xaTrCollectSigs(alTail(forms), xaTrAddSig(f, ctx))
+		} else {
+			return xaTrCollectSigs(alTail(forms), ctx)
+		}
+	}
+}
+
+// Rewrites the body of one ordinary definition under its parameter environment.
+func xaTrRwDef(f any, hi any, ctx any, st any) any {
+	ps := nth(2, f)
+	sig := xaSplitDefunSig(alTail(alTail(alTail(f))))
+	r := xaTrRwBody(nth(4, sig), xaTrParamsEnv(ps, nil), xaStrListToAvl(nth(2, hi), nil), ctx, st, nil)
+	tail := func() any { if alTruthy(nth(2, sig)) { return alCons(nth(3, sig), nth(0, r)) }; return nth(0, r) }()
+	full := func() any { if alTruthy(nth(0, sig)) { return alCons(alSym("->"), alCons(nth(1, sig), tail)) }; return tail }()
+	return []any{alCons(alHead(f), alCons(nth(1, f), alCons(ps, full))), nth(2, r)}
+}
+
+// Builds one monomorphized instance of a constrained generic, rewriting its body at the bound types. The
+// specialized header keeps the unconstrained type parameters and every effect parameter of the template, so a
+// `!e` capability spec carried over from the template still names a declared effect variable.
+func xaTrMakeSpec(it any, ctx any, st any) any {
+	fnlow := nth(0, it)
+	g := alTail(xaAvlGet(alCat("g:", fnlow), ctx))
+	cps := nth(8, g)
+	tyenv := xaTrBindCps(cps, nth(2, it), nil)
+	rest := xaTrFreeTps(nth(10, g), cps, nil)
+	hps := xaAppendFast(xaTrSyms(rest, nil), xaTrEffSyms(nth(11, g), nil))
+	nps := xaTrSubstParams(nth(2, g), tyenv, nil)
+	nhdr := func() any { if (hps == nil) { return alSym(nth(1, it)) }; return alCons(alSym(nth(1, it)), hps) }()
+	r := xaTrRwBody(
+		nth(7, g),
+		xaTrParamsEnv(nps, nil),
+		xaStrListToAvl(rest, nil),
+		ctx,
+		[]any{nth(0, st), nth(1, st), nth(3, it)},
+		nil,
+	)
+	tail := func() any { if alTruthy(nth(5, g)) { return alCons(nth(6, g), nth(0, r)) }; return nth(0, r) }()
+	full := func() any { if alTruthy(nth(3, g)) { return alCons(alSym("->"), alCons(xaTrSubstEnv(nth(4, g), tyenv), tail)) }; return tail }()
+	st2 := nth(2, r)
+	return alCons(alCons(nth(0, g), alCons(nhdr, alCons(nps, full))), []any{nth(0, st2), nth(1, st2), nth(2, st)})
+}
+
+// Drains the specialization worklist, emitting each instance and queueing the ones it reaches.
+func xaTrDrain(st any, ctx any, acc any) any {
+	if (nth(1, st) == nil) {
+		return alCons(reverse(acc), st)
+	} else {
+		it := alHead(nth(1, st))
+		r := xaTrMakeSpec(it, ctx, []any{nth(0, st), alTail(nth(1, st)), nth(2, st)})
+		return xaTrDrain(alTail(r), ctx, alCons(alHead(r), acc))
+	}
+}
+
+// Walks the top level, dropping constrained generic templates and rewriting every other definition.
+func xaTrRwTop(forms any, ctx any, st any, acc any) any {
+	if (forms == nil) {
+		return []any{reverse(acc), st}
+	} else {
+		f := alHead(forms)
+		if (pairp(f) && symbolp(alHead(f)) && pairp(alTail(f))) {
+			hn := stringDowncase(alStr(alHead(f)))
+			if (alTruthy(xaStrIn(hn, "defun", "defun-local", "def", "def-")) && pairp(alTail(alTail(f)))) {
+				hi := xaParseFnHdr(nth(1, f), "Function error")
+				if alTruthy(xaSbHasP(alCat("g:", nth(0, hi)), ctx)) {
+					return xaTrRwTop(alTail(forms), ctx, st, acc)
+				} else {
+					r := xaTrRwDef(f, hi, ctx, st)
+					return xaTrRwTop(alTail(forms), ctx, nth(1, r), alCons(nth(0, r), acc))
+				}
+			} else if alTruthy(xaStrIn(
+				hn,
+				"export",
+				"extern-c",
+				"export-c",
+				"defmacro",
+				"__xa_mod_priv_meta",
+				"__xa_type_meta",
+				"__xa_struct_meta",
+				"__xa_data_meta",
+			)) {
+				return xaTrRwTop(alTail(forms), ctx, st, alCons(f, acc))
+			} else if (alEqual(hn, "__xa_mod_top") && pairp(alTail(alTail(f)))) {
+				r := xaTrRwExpr(nth(2, f), nil, nil, ctx, st)
+				return xaTrRwTop(
+					alTail(forms),
+					ctx,
+					nth(2, r),
+					alCons([]any{alSym("__xa_mod_top"), nth(1, f), nth(0, r)}, acc),
+				)
+			} else {
+				r := xaTrRwExpr(f, nil, nil, ctx, st)
+				return xaTrRwTop(alTail(forms), ctx, nth(2, r), alCons(nth(0, r), acc))
+			}
+		} else {
+			return xaTrRwTop(alTail(forms), ctx, st, alCons(f, acc))
+		}
+	}
+}
+
+// Pass B entry point: direct dispatch plus every reachable monomorphized instance, appended in order.
+func xaTrPassB(forms any, ctx0 any) any {
+	ctx := xaTrCollectSigs(forms, xaTrCollectDmetas(forms, ctx0))
+	r := xaTrRwTop(forms, ctx, []any{nil, nil, 0}, nil)
+	d := xaTrDrain(nth(1, r), ctx, nil)
+	return xaAppendFast(nth(0, r), alHead(d))
 }
 
 // Seeds the macro table with a sibling module's `__xa_struct_meta` declaration for separate `.xao` compilation.
@@ -19160,11 +21546,19 @@ func xaMacSeedMetas(ms any, stbl any, alltp any) any {
 func xaExpandMacrosSeeded(forms0 any, ifm any) any {
 	if (ifm == nil) {
 		return xaExpandMacros(forms0)
-	} else if ((xaMacTopNeedsP(forms0) == nil) && (xaTaHasAliasP(forms0, ifm) == nil)) {
+	} else if ((xaMacTopNeedsP(forms0) == nil) &&
+		(xaTaHasAliasP(forms0, ifm) == nil) &&
+		(xaTrNeedsP(forms0) == nil) &&
+		(xaTrIfmNeedsP(ifm) == nil)) {
 		return forms0
 	} else {
 		_pre := xaModChkPrivsPre(forms0)
-		forms := xaExpandTypeAliasesIf(forms0, ifm)
+		need := alOr(xaTrNeedsP(forms0), func() any { return xaTrIfmNeedsP(ifm) })
+		pa := func() any { if alTruthy(need) { return xaTrPassA(forms0, xaTrSeedCtx(ifm, nil)) }; return nil }()
+		forms := xaExpandTypeAliasesIf(
+			func() any { if alTruthy(need) { return alHead(pa) }; return forms0 }(),
+			ifm,
+		)
 		seed := xaMacSeedMetas(ifm, nil, nil)
 		alltp := func() any {
 			h := xaAvlGet("__all_tparams", seed)
@@ -19176,8 +21570,9 @@ func xaExpandMacrosSeeded(forms0 any, ifm any) any {
 		}()
 		st1 := xaMacCollectHdrs(forms, seed, alltp)
 		stbl := xaMacCollectBodies(forms, st1)
+		res0 := xaMacExpandTopLoop(forms, stbl, alCons(1, xaMacUsedNames(forms, nil)), nil)
 		return xaModEnforcePrivsOpts(
-			xaMacExpandTopLoop(forms, stbl, alCons(1, xaMacUsedNames(forms, nil)), nil),
+			func() any { if alTruthy(need) { return xaTrPassB(res0, alTail(pa)) }; return res0 }(),
 			nil,
 		)
 	}
@@ -20176,6 +22571,19 @@ func xaFeScanFormB(hd any, hn any, args any, istop any, rem any, flags any) any 
 		f1 := xaFeFlagSet(flags, 4, true)
 		f2 := xaFeFlagSet(f1, 1, alAnd(alEqual((f1 & 1), 0), func() any { return xaNvlHasVec(args) }))
 		return xaFeScanLoop(rem, f2)
+	} else if (alTruthy(istop) && alEqual(hn, "trait")) {
+		_dok := xaChkDeclLoop(xaChkPushList(args, nil))
+		f1 := xaFeFlagSet(flags, 4, true)
+		return xaFeScanLoop(rem, f1)
+	} else if (alTruthy(istop) && alEqual(hn, "impl")) {
+		if pairp(args) {
+			_dok := xaChkDeclLoop([]any{alHead(args)})
+			f1 := xaFeFlagSet(flags, 4, true)
+			f2 := xaFeFlagSet(f1, 1, alAnd(alEqual((f1 & 1), 0), func() any { return xaNvlHasVec(args) }))
+			return xaFeScanLoop(xaChkPushExprs(alTail(args), true, rem), f2)
+		} else {
+			panic("Impl error: expected (impl (Trait Type) (def method ((x T) ...) -> R body) ...)")
+		}
 	} else if (alTruthy(istop) && alEqual(hn, "export")) {
 		f1 := xaFeFlagSet(flags, 1, alAnd(alEqual((flags & 1), 0), func() any { return xaNvlHasVec(args) }))
 		return xaFeScanLoop(xaChkSymsOrExprs(args, nil, rem), f1)
@@ -20349,7 +22757,7 @@ func xaFeScanLoop(stk any, flags any) any {
 					} else {
 						return xaFeScanLoop(xaChkPushExprs(args, nil, rem), flags)
 					}
-				case alSym("quote"), alSym("quasiquote"), alSym("defmacro"), alSym("defvar"), alSym("setq"), alSym("while"), alSym("module"), alSym("import"), alSym("defstruct"), alSym("struct"), alSym("data"), alSym("type"), alSym("export"), alSym("defun"), alSym("defun-local"), alSym("def"), alSym("def-"), alSym("let"), alSym("par-let"), alSym("let*"), alSym("cond"), alSym("case"), alSym("match"), alSym("recv-match"), alSym("lambda"), alSym("mv-let"), alSym("bind"), alSym("future"), alSym("->>"), alSym("unquote"), alSym("unquote-splicing"), alSym("map"), alSym("with-arena"), alSym("return-val"):
+				case alSym("quote"), alSym("quasiquote"), alSym("defmacro"), alSym("defvar"), alSym("setq"), alSym("while"), alSym("module"), alSym("import"), alSym("defstruct"), alSym("struct"), alSym("data"), alSym("type"), alSym("export"), alSym("defun"), alSym("defun-local"), alSym("def"), alSym("def-"), alSym("trait"), alSym("impl"), alSym("let"), alSym("par-let"), alSym("let*"), alSym("cond"), alSym("case"), alSym("match"), alSym("recv-match"), alSym("lambda"), alSym("mv-let"), alSym("bind"), alSym("future"), alSym("->>"), alSym("unquote"), alSym("unquote-splicing"), alSym("map"), alSym("with-arena"), alSym("return-val"):
 					return xaFeScanForm(hd, alStr(hd), args, istop, rem, flags)
 				default:
 					raw := alStr(hd)

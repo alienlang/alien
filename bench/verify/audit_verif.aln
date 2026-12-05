@@ -2575,7 +2575,7 @@
                 ((not (null d)) d)
                 (t "."))))))))
 
-  ;; Core entrypoint for audit_verif: audits all 6 languages + Lean 4 metrics, writes JSON, prints tables.
+  ;; Core entrypoint for audit_verif: audits all 7 languages + Lean 4 metrics, writes JSON, prints tables.
   (def audit-main (argv) (!io !fs !exec !try)
     (let* ((specs (list
                     (list "root" 'str nil nil "Repository root directory")
