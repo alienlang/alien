@@ -1708,7 +1708,7 @@
                         "tests/exp_sat_test.aln"
                         "tests/exp_sql_test.aln"
                         "tests/exp_toml_test.aln" "tests/exp_toml_dos_time.aln"
-                        "tests/exp_graph_test.aln" "tests/exp_diff_test.aln" "tests/exp_diff_scale_test.aln" "tests/exp_datetime_test.aln")))
+                        "tests/exp_graph_test.aln" "tests/exp_diff_test.aln" "tests/exp_diff_scale_test.aln" "tests/exp_datetime_test.aln" "tests/exp_datetime_cron_time.aln")))
     (append src-fs
       (append tool-fs
         (append lib-fs
