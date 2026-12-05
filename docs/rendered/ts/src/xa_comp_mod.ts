@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 1007 fns, 0 structs | 112 effectful]
+// [Alien pure view (ts) | 1010 fns, 0 structs | 112 effectful]
 // effects: sys-exec=2, xa-jit-call=3, io=5
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -20346,6 +20346,56 @@ export function xaObjFinishX64(cmod0: unknown, lmod: unknown, topFn: unknown, fn
   }
 }
 
+/**
+ * Shaker roots for a JIT host object: the JIT CLI entry points, every `rt_jit_symtab` candidate and the target of
+ * every builtin closure (all `rt_clo_*` are emitted), so JIT-compiled units, which link against the host runtime by
+ * name, find the full runtime, matching the `--out-elf` JIT build.
+ */
+export function xaObjA64JitRoots(usesJitP: unknown, roots: unknown): unknown {
+  if (al_truthy(usesJitP)) {
+    const bcloTbl = xaAirRtBcloTable();
+    return cons(
+      "rt_sandbox_worker_main",
+      cons(
+        "rt_w2s_jit_cli_exec",
+        cons(
+          "rt_w2s_jit_cli_cleanup",
+          xaBeA64CollectBcloFlbls(mapKeys(bcloTbl), bcloTbl, xaRevPrepend(xaAirRtJitSyms(), roots))
+        )
+      )
+    );
+  } else {
+    return roots;
+  }
+}
+
+/** Add the labels of every IR list in `irs` to a membership map. */
+export function xaObjA64IrsLabelSet(irs: unknown, m: unknown): unknown {
+  if ((irs === null)) {
+    return m;
+  } else {
+    return xaObjA64IrsLabelSet(tail(irs), xaObjA64LabelSet(head(irs), m));
+  }
+}
+
+/**
+ * `rt_jit_symtab` entries for a JIT host object: every JIT candidate symbol defined by the runtime trampolines, runtime
+ * code, runtime data or .bss (the `--out-elf` rule), or nil for non-JIT objects, which keep the empty `(0, 0)` table.
+ */
+export function xaObjA64JitSyms(usesJitP: unknown, rtLblMap: unknown, trampIr: unknown, rtIrs: unknown, rtData0: unknown): unknown {
+  if (al_truthy(usesJitP)) {
+    const defLbls = (() => {
+      const __th_1 = mapPut(new Map(), "xa_bss_base", true);
+      const __th_2 = xaObjA64LabelSet(trampIr, __th_1);
+      const __th_3 = xaObjA64IrsLabelSet(rtIrs, __th_2);
+      return xaObjA64LabelSet(rtData0, __th_3);
+    })();
+    return xaAirRtFilterDefinedSyms(xaAirRtJitSymsFrom(rtLblMap), defLbls, null);
+  } else {
+    return null;
+  }
+}
+
 /** Emit AArch64 relocatable ELF64 or Apple Mach-O .o bytes from prepared cmod, user lmod, and target options. */
 export function xaObjFinishA64(cmod0: unknown, lmod: unknown, topFn: unknown, fnLblMap: unknown, dataMap: unknown, libP: unknown, libPfx: unknown, minos: unknown, sdk: unknown, exps: unknown, exts: unknown, tgtDesc: unknown, nurseryBytes: unknown): unknown {
   const appleP = xaTgtAppleP(tgtDesc);
@@ -20354,7 +20404,8 @@ export function xaObjFinishA64(cmod0: unknown, lmod: unknown, topFn: unknown, fn
   const bcloFlbls = xaBeA64CollectBcloFlbls(bcloRefs0, bcloTbl, null);
   const cbs = xaFfiCollectCallbacks(cmod0);
   const hasFfi = (al_bool((!(exps === null))) || (al_bool((!(exts === null))) || al_bool((!(cbs === null)))));
-  const extraRoots = xaObjA64DarwinMainRoots(appleP, libP, xaObjRtRootsFor(cmod0, libP, hasFfi, bcloFlbls));
+  const usesJitP = xaAirRtModUsesJitP(lmod);
+  const extraRoots = xaObjA64JitRoots(usesJitP, xaObjA64DarwinMainRoots(appleP, libP, xaObjRtRootsFor(cmod0, libP, hasFfi, bcloFlbls)));
   const rtPr = xaAirRtShakenModAndLblMapOpts(tgtDesc, lmod, extraRoots, null);
   const rtMod = head(rtPr);
   const rtLblMap = tail(rtPr);
@@ -20373,7 +20424,11 @@ export function xaObjFinishA64(cmod0: unknown, lmod: unknown, topFn: unknown, fn
   const ipr = xaBeA64InitProgramIr(cmod3, topFn, fnLblMap);
   const modf = head(ipr);
   const initIr = tail(ipr);
-  const bcloRefs = xaBeA64MergeBclos(bcloRefs1, xaAirRtCollectBcloRefs(null, modf));
+  const bcloRefs = (
+    al_truthy(usesJitP)
+      ? mapKeys(bcloTbl)
+      : xaBeA64MergeBclos(bcloRefs1, xaAirRtCollectBcloRefs(null, modf))
+  );
   const trampIr = xaAppendFast(
     xaObjA64RtTramps((al_truthy(appleP) ? appleP : xaTgtAndroidP(tgtDesc)), (al_truthy(libP) ? libP : hasFfi)),
     tail(pswap)
@@ -20395,8 +20450,10 @@ export function xaObjFinishA64(cmod0: unknown, lmod: unknown, topFn: unknown, fn
   ], null);
   const udata0 = xaBeA64X86dataToA64Loop(xaBuildUserData(modf), null);
   const udata = (al_truthy(saP) ? xaAppendFast(udata0, xaObjA64SaAnchorData()) : udata0);
+  const rtDataPal = xaBeA64RtDataPal(appleP);
+  const jitSyms = xaObjA64JitSyms(usesJitP, rtLblMap, trampIr, rtIrs, xaAppendFast(xaBeA64RtDataForOpts(bcloRefs, null), rtDataPal));
   const rtSplit = xaRtBssSplit(
-    xaAppendFast(xaBeA64RtDataForOpts(bcloRefs, null), xaBeA64RtDataPal(appleP)),
+    xaAppendFast(xaBeA64RtDataForOpts(bcloRefs, jitSyms), rtDataPal),
     sym("lbl"),
     sym("zeros")
   );
