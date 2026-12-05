@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 875 fns, 0 structs | 107 effectful]
+// [Alien pure view (go) | 877 fns, 0 structs | 107 effectful]
 // effects: sys-exec=2, xa-jit-call=3, io=5
 package alien
 
@@ -5437,18 +5437,43 @@ func xaXifParamsTypedP(ps any) any {
 	}
 }
 
+// True for the head of a Wave-T9B length-indexed typed vector type (`(f64-vec N)` .. `(u8-vec N)`), including
+// its `!`-unique spelling. The plain `(vec T N)` form is headed by `vec`, which every caller already treats as
+// a parameterized container.
+func xaXifLenvecHeadP(hs any) any {
+	return (alEqual(hs, "f64-vec") ||
+		alEqual(hs, "i64-vec") ||
+		alEqual(hs, "f32-vec") ||
+		alEqual(hs, "i32-vec") ||
+		alEqual(hs, "u8-vec") ||
+		alEqual(hs, "!f64-vec") ||
+		alEqual(hs, "!i64-vec") ||
+		alEqual(hs, "!f32-vec") ||
+		alEqual(hs, "!i32-vec") ||
+		alEqual(hs, "!u8-vec"))
+}
+
+// True for a fixed length index inside a type application: a non-negative integer literal, never a refinement
+// predicate, so `-> (f64-vec 16)` and `-> (vec i64 4)` survive an XIF1 round trip with their length intact.
+func xaXifLenIndexP(x any) any {
+	return (numberp(x) && (f64p(x) == nil) && (x >= 0))
+}
+
 // Syntactically strip a `(Type (pred ...))` return refinement without validating unknown sibling type names.
 // `(or ...)` joins the compound type heads that are never a refinement, so a union return type survives the
 // round trip; `(pid M)` needs no entry because its module argument is a bare symbol, and adding one would stop
 // a genuine `(pid (not (null result)))` refinement from being stripped. A nested union argument
 // (`(list (or i64 str))`, `(pid (or i64 str))`) is a type too: `or` heads both a union and a refinement
-// predicate, and only the predicate mentions `result`.
+// predicate, and only the predicate mentions `result`. A length-indexed `(f64-vec 16)` .. `(u8-vec 16)` is a
+// type as well: its argument is a fixed-length integer literal, so it is never read as a refinement, while a
+// genuine refinement on such a return (`((f64-vec 16) (pred result))`) still strips to `(f64-vec 16)`.
 func xaXifStripRetRef(rawret any, fntpset any) any {
 	if (pairp(rawret) &&
 		alTruthy(xaProperListP(rawret)) &&
 		pairp(alTail(rawret)) &&
 		(alTail(alTail(rawret)) == nil) &&
-		pairp(nth(1, rawret))) {
+		pairp(nth(1, rawret)) &&
+		(xaXifLenIndexP(nth(1, rawret)) == nil)) {
 		t0 := alHead(rawret)
 		p0 := nth(1, rawret)
 		resIsTp := ((!(fntpset == nil)) && (!(xaSbHasP("result", fntpset) == nil)))
@@ -6068,6 +6093,9 @@ func xaXifRecordXu(name any, pu any, mod any) any {
 }
 
 // Check whether any raw type expression in worklist `stk` uses a parameterized container or generic type.
+// A Wave-T9B length-indexed vector (`(f64-vec 16)` .. `(u8-vec 16)`, and their `!`-unique spellings) counts:
+// its fixed length is part of the signature a sibling unit must see, so the raw form has to be recorded.
+// `(vec T N)` needs no entry of its own, as `vec` is already a parameterized head.
 func xaXifRawHasParamP(stk any, stypes any) any {
 	if (stk == nil) {
 		return nil
@@ -6089,6 +6117,8 @@ func xaXifRawHasParamP(stk any, stypes any) any {
 				alEqual(hs, "tuple") ||
 				alEqual(hs, "future") ||
 				alEqual(hs, "values")) {
+				return true
+			} else if alTruthy(xaXifLenvecHeadP(hs)) {
 				return true
 			} else if alEqual(hs, "struct") {
 				return xaXifRawHasParamP(rem, stypes)

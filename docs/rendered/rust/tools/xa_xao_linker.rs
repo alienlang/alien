@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 696 fns, 0 structs | 195 effectful]
+// [Alien pure view (rust) | 697 fns, 0 structs | 195 effectful]
 // effects: sys-exec=37, spawn=7, pmap=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -3681,7 +3681,14 @@ pub fn xal_scan_loop(s: String, i: i64, n: i64, depth: i64, tq: bool, hst: i64, 
                         map_put(map_put(mst_tr, 7, um1), 8, al_wrap((ptok + 1)))
                     } } else { (if ((depth == al_wrap((bdepth + 4))) &&
                         al_truthy(is_sym) &&
-                        ((tok == "!unique") || (tok == "!vec") || (tok == "!map")) &&
+                        ((tok == "!unique") ||
+                            (tok == "!vec") ||
+                            (tok == "!map") ||
+                            (tok == "!i64-vec") ||
+                            (tok == "!f64-vec") ||
+                            (tok == "!f32-vec") ||
+                            (tok == "!i32-vec") ||
+                            (tok == "!u8-vec")) &&
                         (al_at(mst_tr, 8) == 2)) { {
                         let k = al_wrap((pc - 1));
                         let um0 = al_at(mst_tr, 7);
@@ -8517,6 +8524,9 @@ pub fn xal_xif_typ_list_p(xs: Val) -> bool {
 }
 
 /// Validate that an unescaped XIF1 'M' payload parses as one well-formed __xa_struct_meta, __xa_data_meta, __xa_data_base, __xa_type_meta, or __xa_mod_meta form.
+/// A __xa_type_meta record must carry its type-parameter list (effect parameters included, as "!e") in slot
+/// 3 with exactly `arity` entries, so a record with tparams and target swapped is rejected here rather than
+/// reaching the compiler's own interface validation.
 pub fn xal_xif_valid_meta_p(m: String) -> bool {
     let r = try_parse_lisp(m);
     if (!(al_eq(al_at(r, 0), sym("ok")))) {
@@ -8593,13 +8603,35 @@ pub fn xal_xif_valid_meta_p(m: String) -> bool {
                                             )
                                         )
                                     } else if (h == "__xa_type_meta") {
-                                        (
-                                            (xal_list_len(f) == 5) &&
-                                            (
-                                                stringp(nth(1, f)) &&
-                                                (((nth(1, f)).len() > 0) && (numberp(nth(2, f)) && ((!(f64p(nth(2, f)))) && (nth(2, f) >= 0))))
-                                            )
-                                        )
+                                        if (xal_list_len(f) == 5) {
+                                            if stringp(nth(1, f)) {
+                                                if ((nth(1, f)).len() > 0) {
+                                                    if numberp(nth(2, f)) {
+                                                        if (!(f64p(nth(2, f)))) {
+                                                            if (nth(2, f) >= 0) {
+                                                                if al_truthy(xal_xif_str_list_p(nth(3, f))) {
+                                                                    (xal_list_len(nth(3, f)) == nth(2, f))
+                                                                } else {
+                                                                    None
+                                                                }
+                                                            } else {
+                                                                None
+                                                            }
+                                                        } else {
+                                                            None
+                                                        }
+                                                    } else {
+                                                        None
+                                                    }
+                                                } else {
+                                                    None
+                                                }
+                                            } else {
+                                                None
+                                            }
+                                        } else {
+                                            None
+                                        }
                                     } else if (h == "__xa_mod_meta") {
                                         if (xal_list_len(f) == 6) {
                                             if stringp(nth(1, f)) {
@@ -13055,7 +13087,7 @@ pub fn xal_run_self_test_t9a_types() -> Val {
     let stub_bare = "(def bare-rest (a &rest xs) nil)";
     let stub_pid = "(def ping ((p (pid Msg)) (x (or i64 str))) -> (pid Msg) nil)";
     let stub_union = "(def pick ((x (? (or i64 str)))) -> (or i64 str (list i64)) nil)";
-    let meta_union = "(__xa_type_meta \"u\" 0 (or i64 str) nil)";
+    let meta_union = "(__xa_type_meta \"u\" 0 nil (or i64 str))";
     let src_rest = "(def rest-sum ((a i64) &rest (xs (list i64))) -> i64 (+ a (len xs)))\n";
     let src_rest2 = "(def rest-sum ((a i64) &rest (xs (list i64))) -> i64 (+ a (len xs) 1))\n";
     let src_rest3 = "(def rest-sum ((a i64) &rest (xs (list str))) -> i64 (+ a (len xs)))\n";
@@ -13112,6 +13144,82 @@ pub fn xal_run_self_test_t9a_types() -> Val {
             "Self-test failed: xal-iface-header-key missed (or i64 str) -> (or i64 sym) change"
         } else if ((!al_truthy(mp1)) || (!al_truthy(mp2)) || (kp1 == kp2)) {
             "Self-test failed: xal-iface-header-key missed (pid i64) -> (pid str) change"
+        } else {
+            xal_run_self_test_t9b_types()
+        }
+    }
+}
+
+/// Verify XIF1 stub validation/serialization, XSG8 arity and uniqueness scanning, and header-key invalidation for the
+/// Wave-T9B surface types: effect-parameterized struct/data/type headers and length-indexed vectors, plus a
+/// real cross-unit `(type (Handler !e) ...)` alias pulled through the XIF closure by a sibling stub.
+pub fn xal_run_self_test_t9b_types() -> Val {
+    let stub_eff = "(def (route !e) ((r (Router !e)) (x i64)) -> (Router !e) nil)";
+    let stub_vecn = "(def lanes ((v (f64-vec 4)) (w (vec i64 3))) -> (u8-vec 2) nil)";
+    let stub_uvecn = "(def mut ((v (!f64-vec 4)) (w (!vec i64 3))) -> (!u8-vec 2) nil)";
+    let meta_eff = "(__xa_type_meta \"handler\" 1 (\"!e\") (fn (i64) i64 !e))";
+    let meta_eff_bad = "(__xa_type_meta \"handler\" 1 (fn (i64) i64 !e) nil)";
+    let meta_struct = "(__xa_struct_meta \"router\" 1 ((h (fn (i64) i64 !e))))";
+    let src_eff = "(def (route !e) ((r (Router !e)) (x i64)) -> (Router !e) !e r)\n";
+    let src_eff2 = "(def (route !e) ((r (Router !io)) (x i64)) -> (Router !e) !e r)\n";
+    let src_vecn = "(def lanes ((v (f64-vec 4)) (w (vec i64 3))) -> i64 (f64-vec-len v))\n";
+    let src_vecn2 = "(def lanes ((v (f64-vec 8)) (w (vec i64 3))) -> i64 (f64-vec-len v))\n";
+    let src_vecn3 = "(def lanes ((v (f64-vec 4)) (w (vec i64 3))) -> i64 (fx+ 1 (f64-vec-len v)))\n";
+    let src_uvecn = "(def mut ((v (!f64-vec 4)) (x i64)) -> i64 (f64-vec-len v))\n";
+    let src_struct = "(struct (Router !e) (h (fn (i64) i64 !e)))\n";
+    let src_struct2 = "(struct (Router !e) (h (fn (i64) i64 !e)) (nm str))\n";
+    let xif_txt = concat("XIF1\nT route lanes mut\n", "M ", meta_eff, "\n", "M ", meta_struct, "\n", "S route 2 ", stub_eff, "\n", "S lanes 2 ", stub_vecn, "\n", "S mut 2 ", stub_uvecn, "\n");
+    let df_eff = al_at(xal_scan_sigs(src_eff), 0);
+    let df_vecn = al_at(xal_scan_sigs(src_vecn), 0);
+    let imap_h = map_put(map_put(map_put(HashMap::new(), 0, vec![vec!["handler"], vec![meta_eff], None]), 1, vec![
+        None,
+        None,
+        vec![vec!["use-h", 2, "(def (use-h !e) ((f (Handler !e)) (x i64)) -> i64 !e nil)"]]
+    ]), 2, vec![None, None, None]);
+    let ictx_h = xal_xif_context(imap_h, 3, HashMap::new());
+    let txt_h = xal_xif_text_for(2, bytes_concat(vec![bytes_u32(5), "use-h"]), "", "", ictx_h);
+    let uq_uvecn = al_at(xal_scan_sigs(src_uvecn), 8);
+    let (rec, perr) = xal_xif_parse(xif_txt);
+    if al_truthy(perr) {
+        concat("Self-test failed: T9B interface parse: ", perr)
+    } else if (!(al_truthy(xal_xif_valid_stub_p("route", stub_eff)) &&
+        al_truthy(xal_xif_valid_stub_p("lanes", stub_vecn)) &&
+        al_truthy(xal_xif_valid_stub_p("mut", stub_uvecn)) &&
+        al_truthy(xal_xif_valid_meta_p(meta_eff)) &&
+        al_truthy(xal_xif_valid_meta_p(meta_struct)))) {
+        "Self-test failed: XIF1 rejected a T9B effect-parameterized / length-indexed stub or meta"
+    } else if al_truthy(xal_xif_valid_meta_p(meta_eff_bad)) {
+        "Self-test failed: XIF1 accepted a __xa_type_meta with tparams and target swapped"
+    } else if ((string_find(txt_h, concat("(xif-meta ", concat(meta_eff, ")")), 0) < 0) ||
+        (string_find(txt_h, "(xif-sig \"use-h\" 2 ", 0) < 0)) {
+        "Self-test failed: XIF closure did not pull the cross-unit (type (Handler !e) ...) alias meta"
+    } else if (!((xal_list_len(al_at(rec, 2)) == 3) &&
+        (al_at(head(al_at(rec, 2)), 0) == "route") &&
+        (al_at(head(al_at(rec, 2)), 1) == 2) &&
+        (al_at(head(al_at(rec, 2)), 2) == stub_eff))) {
+        "Self-test failed: XIF1 did not round-trip the T9B effect-parameterized stub"
+    } else if (!((al_map_get_or(df_eff, "route", -1) == 2) && (al_map_get_or(df_vecn, "lanes", -1) == 2))) {
+        "Self-test failed: XSG8 sig scan miscounted (Router !e) / (f64-vec N) parameters"
+    } else if (!(al_map_get_or(uq_uvecn, "mut", -1) == 1)) {
+        "Self-test failed: XSG8 sig scan lost the unique mask of a (!f64-vec N) parameter"
+    } else {
+        let (ke1, me1) = xal_iface_header_key(src_eff, "e1");
+        let (ke2, me2) = xal_iface_header_key(src_eff2, "e2");
+        let (kv1, mv1) = xal_iface_header_key(src_vecn, "v1");
+        let (kv2, mv2) = xal_iface_header_key(src_vecn2, "v2");
+        let (kv3, mv3) = xal_iface_header_key(src_vecn3, "v3");
+        let (ks1, ms1) = xal_iface_header_key(src_struct, "s1");
+        let (ks2, ms2) = xal_iface_header_key(src_struct2, "s2");
+        if ((!al_truthy(me1)) || (!al_truthy(me2)) || (ke1 == ke2)) {
+            "Self-test failed: xal-iface-header-key missed (Router !e) -> (Router !io) change"
+        } else if ((!al_truthy(mv1)) || (!al_truthy(mv2)) || (kv1 == kv2)) {
+            "Self-test failed: xal-iface-header-key missed (f64-vec 4) -> (f64-vec 8) change"
+        } else if (!(al_truthy(mv3) && (kv1 == kv3) && (!(kv1 == "v1")))) {
+            "Self-test failed: xal-iface-header-key changed on a length-indexed body-only edit"
+        } else if (!al_truthy(ms1)) {
+            "Self-test failed: xal-iface-header-key treated an (struct (Name !e) ...) unit as interface-free"
+        } else if ((!al_truthy(ms2)) || (ks1 == ks2)) {
+            "Self-test failed: xal-iface-header-key missed an effect-parameterized struct field change"
         } else {
             None
         }

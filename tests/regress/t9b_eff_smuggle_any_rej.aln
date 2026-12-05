@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T9B Feature 1: an effect-polymorphic callback may not escape into an `any` return, which would
+;; hide its effect from every caller; publishing it in the return type is what makes an escape legal.
+(def (smuggle !e) ((f (fn (i64) i64 !e))) -> any !e f)
+
+(def main () -> i64 0)

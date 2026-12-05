@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 517 fns, 0 structs | 199 effectful]
+// [Alien pure view (go) | 521 fns, 0 structs | 199 effectful]
 // effects: sys-exec=62, io=3
 package alien
 
@@ -8459,6 +8459,38 @@ func xacFnEffSyntaxP(eff any) bool {
 	}
 }
 
+// Largest element count a length-indexed vector type may declare, matching the compiler's static bound.
+func xacVecLenMax() int64 {
+	return 1048576
+}
+
+// Check whether an AST node is a usable length index of `(vec T N)` / `(f64-vec N)`: an integer in `0..1048576`.
+func xacVecLenOkP(x any) bool {
+	return (numberp(x) && (!f64p(x)) && (x >= 0) && (x <= xacVecLenMax()))
+}
+
+// Recognize the five unboxed typed-array heads that accept a length index, e.g. `(f64-vec 4)`.
+func xacTypedVecHeadP(s string) bool {
+	return (alEqual(s, "f64-vec") ||
+		alEqual(s, "i64-vec") ||
+		alEqual(s, "f32-vec") ||
+		alEqual(s, "i32-vec") ||
+		alEqual(s, "u8-vec"))
+}
+
+// Check whether every argument of a user-declared parameterized type parses, allowing an effect argument
+// (`(Router !io)`, `(Router !pure)`, `(Router !e)`) wherever the declaration binds an effect parameter.
+func xacTargListP(xs any, tmap XacStrIntMap) bool {
+	if (xs == nil) {
+		return true
+	} else if (pairp(xs) &&
+		(alTruthy(xacFnEffSymP(alHead(xs), true)) || alTruthy(xacTypeExprP(alHead(xs), tmap)))) {
+		return xacTargListP(alTail(xs), tmap)
+	} else {
+		return nil
+	}
+}
+
 // Validate whether an AST form is a recognized primitive, compound, or declared user type expression.
 func xacTypeExprP(expr any, tmap XacStrIntMap) bool {
 	if symbolp(expr) {
@@ -8474,11 +8506,21 @@ func xacTypeExprP(expr any, tmap XacStrIntMap) bool {
 		hs := stringDowncase(alStr(hd))
 		s := xacUnbangStr(hd)
 		n := xacProperListLenLoop(args, 0)
-		if (alEqual(hs, "list") ||
-			alEqual(hs, "pvec") ||
-			alEqual(hs, "?") ||
-			alEqual(hs, "future") ||
-			alEqual(s, "vec")) {
+		if alEqual(s, "vec") {
+			return alAnd(
+				alOr(
+					(n == 1),
+					func() any {
+						return alAnd((n == 2), func() any { return xacVecLenOkP(alHead(alTail(args))) })
+					},
+				),
+				func() any {
+					return xacTypeExprP(alHead(args), tmap)
+				},
+			)
+		} else if alTruthy(xacTypedVecHeadP(s)) {
+			return alAnd((n == 1), func() any { return xacVecLenOkP(alHead(args)) })
+		} else if (alEqual(hs, "list") || alEqual(hs, "pvec") || alEqual(hs, "?") || alEqual(hs, "future")) {
 			return alAnd((n == 1), func() any { return xacTypeExprP(alHead(args), tmap) })
 		} else if (alEqual(hs, "pair") || alEqual(s, "map")) {
 			return alAnd((n == 2), func() any { return xacTypeExprListP(args, tmap) })
@@ -8519,7 +8561,7 @@ func xacTypeExprP(expr any, tmap XacStrIntMap) bool {
 			return alAnd(
 				(nt > 0),
 				func() any {
-					return alAnd((n == nt), func() any { return xacTypeExprListP(args, tmap) })
+					return alAnd((n == nt), func() any { return xacTargListP(args, tmap) })
 				},
 			)
 		}
@@ -9742,19 +9784,32 @@ func xacLeanScanLoop(s string, i int64, n int64, thm int64, thmNames XacStrList,
 
 // Identify built-in extracted Lean 4 prelude helper theorems excluded from user theorem counts.
 func xacPreludeThmP(tname string) bool {
-	return (alEqual(tname, "aTruth_aBool") ||
-		alEqual(tname, "aTruth_if_true_nil") ||
-		alEqual(tname, "aMapGetList_remove_ne") ||
-		alEqual(tname, "aMapGetOrList_remove_ne") ||
-		alEqual(tname, "aMapHasList_put_eq") ||
-		alEqual(tname, "aMapHasList_put_ne") ||
-		alEqual(tname, "aMapHasList_remove_eq") ||
-		alEqual(tname, "aMapHasList_remove_ne") ||
-		alEqual(tname, "aI64VecLenTyped_set") ||
-		alEqual(tname, "aI32VecLenTyped_set") ||
-		alEqual(tname, "aU8VecLenTyped_set") ||
-		alEqual(tname, "aF32VecLenTyped_set") ||
-		alEqual(tname, "aF32VecLenTyped_scale"))
+	return alOr(
+		alEqual(tname, "aTruth_aBool"),
+		func() any {
+			return alOr(
+				alEqual(tname, "aTruth_if_true_nil"),
+				func() any {
+					return alOr(
+						xacStrStartsWithP(tname, "__xal_vlen_"),
+						func() any {
+							return (alEqual(tname, "aMapGetList_remove_ne") ||
+								alEqual(tname, "aMapGetOrList_remove_ne") ||
+								alEqual(tname, "aMapHasList_put_eq") ||
+								alEqual(tname, "aMapHasList_put_ne") ||
+								alEqual(tname, "aMapHasList_remove_eq") ||
+								alEqual(tname, "aMapHasList_remove_ne") ||
+								alEqual(tname, "aI64VecLenTyped_set") ||
+								alEqual(tname, "aI32VecLenTyped_set") ||
+								alEqual(tname, "aU8VecLenTyped_set") ||
+								alEqual(tname, "aF32VecLenTyped_set") ||
+								alEqual(tname, "aF32VecLenTyped_scale"))
+						},
+					)
+				},
+			)
+		},
+	)
 }
 
 // Identify non-prelude extracted Lean 4 contract specification theorems ending in '_spec'.
