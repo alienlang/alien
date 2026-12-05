@@ -11195,7 +11195,10 @@ pub fn xa_be_a64_rt_nogc_p(rt_name: String) -> bool {
                 (rt_name == "rt_b_char_code_at") ||
                 (
                     (rt_name == "rt_b_string_eq_at") ||
-                    ((rt_name == "rt_b_bytes_u32_at") || (rt_name == "rt_val_to_raw_i64"))
+                    (
+                        (rt_name == "rt_b_bytes_u32_at") ||
+                        ((rt_name == "rt_val_to_raw_i64") || (rt_name == "rt_w1d_in_nursery"))
+                    )
                 )
             )
         }
@@ -11231,6 +11234,9 @@ pub fn xa_be_a64_rt_nogc_p(rt_name: String) -> bool {
         }
         24 => {
             (rt_name == "rt_arena_unwind_to_depth")
+        }
+        25 => {
+            (rt_name == "rt_b_bytes_find_non_ascii")
         }
         _ => {
             None
@@ -11538,6 +11544,7 @@ pub fn xa_be_a64_rt_fixed_arity_1(rt_name: Val) -> Val {
             } else if ((rt_name == "rt_b_bytes_i64_at") ||
                 (rt_name == "rt_b_bytes_u32_at") ||
                 (rt_name == "rt_b_bytes_u64_at") ||
+                (rt_name == "rt_b_bytes_find_non_ascii") ||
                 (rt_name == "rt_b_char_code_at") ||
                 (rt_name == "rt_b_f32_vec_make") ||
                 (rt_name == "rt_b_i32_vec_make") ||
