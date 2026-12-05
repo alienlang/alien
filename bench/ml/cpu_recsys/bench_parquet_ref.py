@@ -6,6 +6,7 @@ independent reference and fixture generator for the two Alien drivers.
 """
 
 import argparse
+from decimal import Decimal
 from functools import lru_cache
 import math
 import os
@@ -101,6 +102,142 @@ def oracle(dirpath, source):
             np.asarray([0, *np.cumsum([len(v) for v in lists])], dtype="<i8").tofile(p(f"{key}-off"))
 
 
+def arrow_record_vector(raw, frame, slot):
+    """Locate a RecordBatch metadata vector in a standard Arrow stream frame."""
+    def field(table, index):
+        vtable = table - struct.unpack_from("<i", raw, table)[0]
+        return table + struct.unpack_from("<H", raw, vtable + 4 + 2 * index)[0]
+
+    def target(at):
+        return at + struct.unpack_from("<I", raw, at)[0]
+
+    message = target(frame + 8)
+    batch = target(field(message, 2))
+    return target(field(batch, slot)) + 4
+
+
+def edit_parquet_footer(path, dest, edit):
+    """Rewrite metadata while keeping stable in-file page offsets."""
+    raw = path.read_bytes()
+    meta_size = struct.unpack_from("<I", raw, len(raw) - 8)[0]
+    meta_at = len(raw) - 8 - meta_size
+    footer = edit(raw[meta_at:-8])
+    dest.write_bytes(raw[:meta_at] + footer + struct.pack("<I", len(footer)) + b"PAR1")
+
+
+def compat_fixtures(root):
+    """Write focused type, cache recovery, and legacy writer fixtures."""
+    mixed = pa.table({
+        "u8": pa.array([255, 7], type=pa.uint8()),
+        "u16": pa.array([65535, 7], type=pa.uint16()),
+        "u32": pa.array([3000000000, 4294967295], type=pa.uint32()),
+        "u64": pa.array([2**63 + 5, 2**64 - 1], type=pa.uint64()),
+        "flag": pa.array([True, None]),
+        "ts": pa.array([1, 2], type=pa.timestamp("ns")),
+        "day": pa.array([1, 2], type=pa.date32()),
+        "date": pa.array([0, 86400000], type=pa.date64()),
+        "decimal": pa.array([Decimal("1.25"), Decimal("-2.50")], type=pa.decimal128(8, 2)),
+        "x": pa.array([2**60 + 2**36 + 1, -(2**60 + 2**36 + 1)], type=pa.int64()),
+    })
+    path = root / "types.parquet"
+    pq.write_table(mixed, path)
+
+    def independent_integer_annotations(footer):
+        # Exercise each annotation without the other masking a parsing bug.
+        # UINT32: omit converted_type (field 6), update the delta to field 10.
+        both32 = b"\x18\x03u32\x25\x1a\x4c\xac\x13\x20\x12\x00\x00\x00"
+        logical32 = b"\x18\x03u32\x6c\xac\x13\x20\x12\x00\x00\x00"
+        # UINT64: retain only converted_type, as in a legacy schema.
+        both64 = b"\x18\x03u64\x25\x1c\x4c\xac\x13\x40\x12\x00\x00\x00"
+        converted64 = b"\x18\x03u64\x25\x1c\x00"
+        assert footer.count(both32) == footer.count(both64) == 1
+        return footer.replace(both32, logical32).replace(both64, converted64)
+
+    edit_parquet_footer(path, path, independent_integer_annotations)
+    with ipc.new_file(root / "types.arrow", mixed.schema) as w:
+        w.write_table(mixed)
+    mixed["x"].to_numpy().astype("<f4").tofile(root / "want-dense-round")
+    nulls = pa.table({"x": pa.array([1, None], type=pa.int32())})
+    pq.write_table(nulls, root / "null.parquet")
+    with ipc.new_file(root / "null.arrow", nulls.schema) as w:
+        w.write_table(nulls)
+
+    # Use equal-size batches and reject the second column's short data extent.
+    # The first column must still be read from the first batch after the error.
+    table = pa.table({"x": np.arange(8, dtype="<i8") + 1000, "y": np.arange(8, dtype="<i8")})
+    sink = pa.BufferOutputStream()
+    with ipc.new_stream(sink, table.schema) as w:
+        w.write_table(table, max_chunksize=4)
+    data = sink.getvalue()
+    source = pa.BufferReader(data)
+    ipc.read_message(source)
+    first = source.tell()
+    ipc.read_message(source)
+    second = source.tell()
+    raw = bytearray(data)
+    struct.pack_into("<q", raw, arrow_record_vector(raw, second, 2) + 3 * 16 + 8, 8)
+    (root / "cache-retry.arrow").write_bytes(raw)
+    table["x"].to_numpy()[:4].tofile(root / "want-cache-first")
+    raw = bytearray(data)
+    struct.pack_into("<q", raw, arrow_record_vector(raw, first, 2) + 2 * 16, 0)
+    (root / "empty-buffer.arrow").write_bytes(raw)
+    table["y"].to_numpy()[:4].tofile(root / "want-empty-buffer")
+
+    def compact_offset(n):
+        n *= 2  # Parquet metadata uses zigzag-encoded signed offsets.
+        out = bytearray()
+        while n >= 128:
+            out.append(128 | (n & 127))
+            n >>= 7
+        return bytes(out) + bytes((n,))
+
+    path = root / "dict-source.parquet"
+    pq.write_table(table.select(["x"]), path)
+    col = pq.ParquetFile(path).metadata.row_group(0).column(0)
+    dict_at = compact_offset(col.dictionary_page_offset)
+    needle = b"\x26" + compact_offset(col.data_page_offset) + b"\x26" + dict_at
+
+    def legacy_offsets(footer):
+        assert footer.count(needle) == 1 and footer[-1] == 0
+        # Field 9 points directly at the dictionary; field 11 uses legacy absent=0.
+        footer = footer.replace(needle, b"\x26" + dict_at + b"\x26\x00")
+        # Unknown field 99: a compact list of bools using the legacy false=0 byte.
+        return footer[:-1] + b"\x09\xc6\x01\x11\x00\x00"
+
+    edit_parquet_footer(path, root / "inline-dict.parquet", legacy_offsets)
+
+
+def large_fixtures(root):
+    """Exercise PyArrow-default wide groups and a group beyond the old row limit."""
+    n = 1048576
+    ids = np.arange(n, dtype="<i8") - n // 2
+    dense = ids.astype("<f4")
+    table = pa.table({**{f"d{i}": dense for i in range(13)}, **{f"c{i}": ids for i in range(26)}})
+    path = root / "wide-default.parquet"
+    pq.write_table(table, path)
+    assert pq.ParquetFile(path).metadata.row_group(0).num_rows == n
+    (root / "want-wide-seek").write_bytes(np.tile(dense[65536:65540, None], (1, 13)).astype("<f4").tobytes())
+    (root / "want-wide-id").write_bytes(ids[65536:65540].tobytes())
+    n = 9000000
+    values = np.arange(n, dtype="<i4")
+    path = root / "large-group.parquet"
+    pq.write_table(pa.table({"x": values}), path, row_group_size=n)
+    assert pq.ParquetFile(path).metadata.row_group(0).num_rows == n
+    values[-4:].tofile(root / "want-large-tail")
+
+    # Mixed list lengths, null lists and tails on both sides of a window edge.
+    n = 65540
+    lists = pa.table({"l": pa.array([None if i % 7 == 0 else list(range(i % 5)) for i in range(n)],
+                                    type=pa.list_(pa.int64()))})
+    for version in ("1.0", "2.0"):
+        pq.write_table(lists, root / f"large-lists-{version}.parquet", data_page_version=version,
+                       use_dictionary=version == "1.0", data_page_size=1792, write_batch_size=41)
+    for row, length in ((65532, 4), (65536, 4), (0, 4)):
+        vals = [v or [] for v in lists["l"].slice(row, length).to_pylist()]
+        np.asarray([x for v in vals for x in v], dtype="<i8").tofile(root / f"want-l{row}-l-val")
+        np.asarray([0, *np.cumsum([len(v) for v in vals])], dtype="<i8").tofile(root / f"want-l{row}-l-off")
+
+
 def fixtures(root):
     """Write multiple physical encodings, adversarial inputs, and byte-exact oracles."""
     n = 23
@@ -191,6 +328,8 @@ def fixtures(root):
             i = rng.randrange(4, len(raw) - 10)
             raw[i] ^= 1 << rng.randrange(8)
         (root / f"fuzz-{j}.{key}").write_bytes(raw)
+    compat_fixtures(root)
+    large_fixtures(root)
 
 
 def generate(root, rows):
