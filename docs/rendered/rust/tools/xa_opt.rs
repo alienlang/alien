@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 818 fns, 0 structs | 73 effectful]
+// [Alien pure view (rust) | 823 fns, 0 structs | 74 effectful]
 // effects: sys-exec=25
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -6339,9 +6339,7 @@ pub fn xao_total_expr_ctx_p(expr: Val, shadow: Val, int_vars: Val, tctx: Val) ->
         let op = head(expr);
         let args = tail(expr);
         if al_eq(op, sym("quote")) {
-            true
-        } else if al_eq(op, sym("lambda")) {
-            xao_valid_lambda_form_with_p(expr, tctx)
+            xao_list_len_eq(args, 1)
         } else if al_eq(op, sym("if")) {
             let alen = xao_proper_list_len(args);
             if ((alen == 2) || (alen == 3)) {
@@ -6821,7 +6819,7 @@ pub fn xao_push_ni_cond(clauses: Val, sh: Val, iv: Val, stk: Val, has_ca: Val) -
     }
 }
 
-/// Push result-position case clause tails onto the non-int worklist and report whether an else/otherwise clause was seen.
+/// Push result-position case clause tails onto the non-int worklist and report whether an else/t catch-all clause was seen.
 pub fn xao_push_ni_case(clauses: Val, sh: Val, iv: Val, stk: Val, has_ca: Val) -> Val {
     if clauses.is_none() {
         cons(has_ca, stk)
@@ -6833,7 +6831,7 @@ pub fn xao_push_ni_case(clauses: Val, sh: Val, iv: Val, stk: Val, has_ca: Val) -
             let ca = if al_truthy(has_ca) {
                 has_ca
             } else {
-                (al_eq(head(cl), sym("else")) || al_eq(head(cl), sym("otherwise")))
+                (al_eq(head(cl), sym("else")) || al_eq(head(cl), true))
             };
             xao_push_ni_case(tail(clauses), sh, iv, cons(vec![xao_last_elem(tail(cl)), sh, iv], stk), ca)
         }
@@ -10790,16 +10788,48 @@ pub fn xao_collect_top_shadow(forms: Vec<Val>, acc: XaoUniqShadowSet) -> XaoUniq
     }
 }
 
-/// Add module-qualified (mod/sym) entries for every symbol exported or defined inside a module.
-/// Each entry keeps its source kind, so a module's type names stay type-only rather than becoming value bindings.
+/// Add module-qualified (mod/sym) shadow-only entries for every symbol defined inside a module.
+/// Marked `'type` (non-`t`) so unexported/unimported qualified names block builtin rewrites without becoming droppable total values.
 pub fn xao_shadow_prefix_all(ks: Vec<Val>, sub: Val, mpfx: String, acc: XaoUniqShadowSet) -> XaoUniqShadowSet {
     if ks.is_none() {
         acc
     } else {
         let s = head(ks);
         let q = string_to_symbol(concat(mpfx, "/", string_downcase(s.to_string())));
-        xao_shadow_prefix_all(tail(ks), sub, mpfx, map_put(acc, q, (if al_eq(al_map_get_or(sub, s, None), sym("type")) { sym("type") } else { true })))
+        xao_shadow_prefix_all(tail(ks), sub, mpfx, map_put(acc, q, sym("type")))
     }
+}
+
+/// Insert shadow-only (`'type`) entries from `ks` into `dst` without downgrading existing proven value bindings (`t`).
+pub fn xao_shadow_merge_op_only_loop(ks: Vec<Val>, dst: XaoShadowSet) -> XaoShadowSet {
+    if ks.is_none() {
+        dst
+    } else {
+        let k = head(ks);
+        xao_shadow_merge_op_only_loop(tail(ks), (if al_eq(al_map_get_or(dst, k, None), true) { dst } else { map_put(dst, k, sym("type")) }))
+    }
+}
+
+/// Merge operator-shadowing entries from `extra` into `base` without claiming imported/external symbols are droppable values.
+pub fn xao_shadow_merge_op_only(base: XaoShadowSet, extra: XaoShadowSet) -> XaoShadowSet {
+    xao_shadow_merge_op_only_loop(map_keys(extra), base)
+}
+
+/// Insert entries from `src` into `dst`, setting `t` for value bindings and `'type` for shadow-only entries without downgrading existing `t` bindings.
+pub fn xao_shadow_merge_preserve_loop(ks: Vec<Val>, src: XaoShadowSet, dst: XaoShadowSet) -> XaoShadowSet {
+    if ks.is_none() {
+        dst
+    } else {
+        let k = head(ks);
+        let v = src.get(k);
+        let ndst = (if al_eq(v, true) { map_put(dst, k, true) } else { (if al_eq(al_map_get_or(dst, k, None), true) { dst } else { map_put(dst, k, sym("type")) }) });
+        xao_shadow_merge_preserve_loop(tail(ks), src, ndst)
+    }
+}
+
+/// Merge shadow entries from `extra` into `base`, preserving existing `t` value bindings while keeping shadow-only `'type` entries non-`t`.
+pub fn xao_shadow_merge_preserve_val(base: XaoShadowSet, extra: XaoShadowSet) -> XaoShadowSet {
+    xao_shadow_merge_preserve_loop(map_keys(extra), extra, base)
 }
 
 /// Copy all entries from one map into another over an explicit key list.
@@ -10883,14 +10913,14 @@ pub fn xao_append_syms_to_map(xs: Vec<Val>, acc: XaoShadowSet) -> XaoShadowSet {
     }
 }
 
-/// Re-kind one explicit export/import name against the defining module's own shadow map, so a struct/ADT type name
-/// stays type-only ('type) and everything else keeps its value binding (t).
+/// Re-kind one explicit export/import name against the defining module's own shadow map, returning `t` only for
+/// genuine defined value bindings and `'type` (shadow-only) for types or missing names.
 pub fn xao_export_kind(s: Val, own: Val) -> Val {
-    if (al_eq(al_map_get_or(own, s, None), sym("type")) ||
-        al_eq(al_map_get_or(own, string_to_symbol(string_downcase(s.to_string())), None), sym("type"))) {
-        sym("type")
-    } else {
+    if (al_eq(al_map_get_or(own, s, None), true) ||
+        al_eq(al_map_get_or(own, string_to_symbol(string_downcase(s.to_string())), None), true)) {
         true
+    } else {
+        sym("type")
     }
 }
 
@@ -10910,21 +10940,24 @@ pub fn xao_rekind_exports(exps: Val, own: Val) -> XaoShadowSet {
     xao_rekind_exports_loop(map_keys(exps), own, HashMap::new())
 }
 
-/// Insert an (import ... :only (...)) name list into a shadow map, taking each name's kind from the module's export
-/// table so a type-only export never becomes a bound value at the import site.
+/// Insert an (import ... :only (...)) name list into a shadow map, marking a symbol as a bound value (`t`) only
+/// when the module explicitly exports it as a value; otherwise adding a shadow-only `'type` entry.
 pub fn xao_append_only_syms(xs: Vec<Val>, emap: Val, acc: XaoShadowSet) -> XaoShadowSet {
     if xs.is_none() {
         acc
     } else if symbolp(head(xs)) {
         let s = head(xs);
-        let kind = (if emap.is_none() { true } else { xao_export_kind(s, emap) });
-        xao_append_only_syms(tail(xs), emap, map_put(map_put(acc, s, kind), string_to_symbol(string_downcase(s.to_string())), kind))
+        let low = string_to_symbol(string_downcase(s.to_string()));
+        let is_val = ((!emap.is_none()) && al_eq(xao_export_kind(s, emap), true));
+        let a1 = (if al_truthy(is_val) { map_put(acc, s, true) } else { (if al_eq(al_map_get_or(acc, s, None), true) { acc } else { map_put(acc, s, sym("type")) }) });
+        let a2 = (if al_truthy(is_val) { map_put(a1, low, true) } else { (if al_eq(al_map_get_or(a1, low, None), true) { a1 } else { map_put(a1, low, sym("type")) }) });
+        xao_append_only_syms(tail(xs), emap, a2)
     } else {
         xao_append_only_syms(tail(xs), emap, acc)
     }
 }
 
-/// Collect per-module exported symbol sets while applying imports in modules without an explicit export list.
+/// Collect per-module exported symbol sets while keeping exportless modules shadow-only (`'type`).
 pub fn xao_collect_mod_exports_with_imps(forms: Vec<Val>, acc: XaoModExports) -> XaoModExports {
     if forms.is_none() {
         acc
@@ -10939,7 +10972,7 @@ pub fn xao_collect_mod_exports_with_imps(forms: Vec<Val>, acc: XaoModExports) ->
             let emap = if al_truthy(head(er)) {
                 xao_rekind_exports(tail(er), xao_collect_top_shadow(tail(tail(f)), HashMap::new()))
             } else {
-                xao_apply_imports_in_body(tail(tail(f)), acc, xao_collect_top_shadow(tail(tail(f)), HashMap::new()))
+                xao_shadow_merge_op_only(HashMap::new(), xao_apply_imports_in_body(tail(tail(f)), acc, xao_collect_top_shadow(tail(tail(f)), HashMap::new())))
             };
             xao_collect_mod_exports_with_imps(tail(forms), map_put(acc, mname, emap))
         } else {
@@ -10974,13 +11007,13 @@ pub fn xao_collect_ext_mod_exports(ext_forms: Vec<Val>, mname: String, mod_exps:
         let emap = if al_truthy(head(er)) {
             xao_rekind_exports(tail(er), xao_collect_top_shadow(ext_forms, HashMap::new()))
         } else {
-            xao_apply_imports_in_body(ext_forms, me1, xao_collect_top_shadow(ext_forms, HashMap::new()))
+            xao_shadow_merge_op_only(HashMap::new(), xao_apply_imports_in_body(ext_forms, me1, xao_collect_top_shadow(ext_forms, HashMap::new())))
         };
         map_put(me1, mname, emap)
     }
 }
 
-/// Map each in-file module name to its exported symbol table (defaulting to all module definitions if no export form).
+/// Map each in-file module name to its exported symbol table (keeping exportless modules shadow-only `'type`).
 pub fn xao_collect_mod_exports(forms: Vec<Val>, acc: XaoModExports) -> XaoModExports {
     if forms.is_none() {
         acc
@@ -10993,7 +11026,11 @@ pub fn xao_collect_mod_exports(forms: Vec<Val>, acc: XaoModExports) -> XaoModExp
             let mname = string_downcase(head(tail(f)).to_string());
             let er = xao_collect_mod_body_exps(tail(tail(f)), HashMap::new(), None);
             let own = xao_collect_top_shadow(tail(tail(f)), HashMap::new());
-            let emap = (if al_truthy(head(er)) { xao_rekind_exports(tail(er), own) } else { own });
+            let emap = if al_truthy(head(er)) {
+                xao_rekind_exports(tail(er), own)
+            } else {
+                xao_shadow_merge_op_only(HashMap::new(), own)
+            };
             xao_collect_mod_exports(tail(forms), map_put(acc, mname, emap))
         } else {
             xao_collect_mod_exports(tail(forms), acc)
@@ -11169,7 +11206,7 @@ pub fn xao_apply_import_shadow(imp_form: Val, mod_exps: XaoModExports, shadow: X
             if emap.is_none() {
                 shadow
             } else {
-                xao_shadow_merge(shadow, emap)
+                xao_shadow_merge_preserve_val(shadow, emap)
             }
         }
     }
@@ -11421,8 +11458,7 @@ pub fn xao_opt_one_top_form_a(f: Val, laws: Val, max_iters: Val, node_cap: Val, 
         if (al_at(mar, 0)).is_none() {
             (f, xao_count_defuns(tail(tail(f)), 0), 0, 0, None)
         } else {
-            let mod_shadow0 = xao_shadow_merge(top_shadow, xao_collect_top_shadow(tail(tail(f)), HashMap::new()));
-            let mod_shadow = xao_apply_imports_in_body(tail(tail(f)), mod_exps, mod_shadow0);
+            let mod_shadow = xao_shadow_merge(top_shadow, xao_collect_top_shadow(tail(tail(f)), HashMap::new()));
             let (mobody, mcnts, mcrecs) = xao_opt_program_loop_ex_a(tail(tail(f)), laws, max_iters, node_cap, impure_fns, mod_shadow, mod_exps, require_lean_cert, bmap, allow_par, xao_pack_tdecls(al_at(mar, 1), al_at(mar, 2)));
             (cons(sym("module"), cons(head(tail(f)), mobody)), al_at(mcnts, 0), al_at(mcnts, 1), al_at(mcnts, 2), mcrecs)
         }
@@ -12604,11 +12640,14 @@ pub fn xao_cert_infer_pred(expr: Val, pmap: XaoSymAnyMap, shadow: XaoShadowSet) 
             }
         } else if (al_eq(op, sym("+")) || al_eq(op, sym("-")) || al_eq(op, sym("*"))) {
             if al_truthy(xao_list_len_eq(args, 2)) {
-                if (al_truthy(xao_pred_is_tint_p(xao_cert_infer_pred(nth(0, args), pmap, shadow))) &&
-                    al_truthy(xao_pred_is_tint_p(xao_cert_infer_pred(nth(1, args), pmap, shadow)))) {
+                let p0 = xao_cert_infer_pred(nth(0, args), pmap, shadow);
+                let p1 = xao_cert_infer_pred(nth(1, args), pmap, shadow);
+                if (al_truthy(xao_pred_is_tint_p(p0)) && al_truthy(xao_pred_is_tint_p(p1))) {
                     sym("tint")
-                } else {
+                } else if (al_truthy(xao_pred_is_int_p(p0)) && al_truthy(xao_pred_is_int_p(p1))) {
                     sym("int")
+                } else {
+                    None
                 }
             } else {
                 None
@@ -20954,6 +20993,72 @@ pub fn xao_st_test_t9b(laws: Val, tmp_dir: Val, rules_result: Val) -> Val {
     }
 }
 
+/// R29 adversarial soundness regressions: quote arity, lambda totality, module/import visibility, case catch-all, and cert float arith.
+// !caps: (!io !fs !try)
+pub fn xao_st_test_r29_soundness(laws: Val, tmp_dir: Val) -> Val {
+    let _wext = write_file(
+        xao_path_join(tmp_dir, "r29ext.aln"),
+        "(module r29ext (export pub) (def pub () 1) (def priv () 2))\n"
+    );
+    let ok_q2 = xao_st_kept_guarded("r29-quote-2arg-kept", "(def f () (if (quote 1 2) 1 1))", tmp_dir, laws);
+    let ok_q0 = xao_st_kept_guarded("r29-quote-0arg-kept", "(def f () (if (quote) 1 1))", tmp_dir, laws);
+    let ok_lam_tot = (xao_total_expr_p(vec![sym("lambda"), vec![sym("x")], sym("unbound-r29")], HashMap::new(), HashMap::new())).is_none();
+    let ok_lam_ver = (xao_verify_rewrite(vec![sym("if"), vec![sym("lambda"), vec![sym("x")], sym("unbound-r29")], 1, 1], 1, vec![
+        vec![
+            vec![sym("if"), vec![sym("lambda"), vec![sym("x")], sym("unbound-r29")], 1, 1],
+            1,
+            sym("if-same"),
+            sym("fwd")
+        ]
+    ], laws)).is_none();
+    let ok_mod_priv = xao_st_kept_guarded("r29-mod-private-kept", "(module m (export a) (def a () 1) (def secret () 2)) (def f () (if m/secret 1 1))", tmp_dir, laws);
+    let ok_ext_as = xao_st_kept_guarded("r29-ext-alias-kept", "(import r29ext :as em) (def f () (if r29ext/priv 1 1)) (def g () (if r29ext/pub 1 1))", tmp_dir, laws);
+    let ok_imp_ord = xao_st_kept_guarded("r29-forward-import-kept", "(module m (export a) (def a () 1)) (def f () (if a 1 1)) (import m)", tmp_dir, laws);
+    let ok_no_exp = xao_st_kept_guarded("r29-no-export-mod-kept", "(module m (def secret () 2)) (import m) (def f () (if secret 1 1))", tmp_dir, laws);
+    let ok_case_ni = if al_truthy(xao_expr_may_be_non_int_p(vec![sym("case"), sym("x"), vec![1, 5], vec![sym("otherwise"), 6]], HashMap::new(), map_put(HashMap::new(), sym("x"), sym("fix")))) {
+        (!(al_truthy(xao_expr_may_be_non_int_p(vec![sym("case"), sym("x"), vec![1, 5], vec![true, 6]], HashMap::new(), map_put(HashMap::new(), sym("x"), sym("fix"))))))
+    } else {
+        None
+    };
+    let ok_cert_fl = (
+        (xao_cert_infer_pred(vec![sym("+"), sym("a"), sym("b")], map_put(map_put(HashMap::new(), sym("a"), sym("total")), sym("b"), sym("total")), HashMap::new())).is_none() &&
+        (
+            al_eq(xao_cert_infer_pred(vec![sym("+"), sym("a"), sym("b")], map_put(map_put(HashMap::new(), sym("a"), sym("int")), sym("b"), sym("int")), HashMap::new()), sym("int")) &&
+            al_eq(xao_cert_infer_pred(vec![sym("+"), sym("a"), sym("b")], map_put(map_put(HashMap::new(), sym("a"), sym("tint")), sym("b"), sym("tint")), HashMap::new()), sym("tint"))
+        )
+    );
+    let ok_extra = xao_st_report("r29-totality-case-cert-guards", if al_truthy(ok_lam_tot) {
+        if al_truthy(ok_lam_ver) {
+            (if al_truthy(ok_case_ni) { ok_cert_fl } else { None })
+        } else {
+            None
+        }
+    } else {
+        None
+    }, "lambda totality/verifier, case otherwise vs t non-int, and cert float + guard verified");
+    if al_truthy(ok_q2) {
+        if al_truthy(ok_q0) {
+            if al_truthy(ok_mod_priv) {
+                if al_truthy(ok_ext_as) {
+                    if al_truthy(ok_imp_ord) {
+                        (if al_truthy(ok_no_exp) { ok_extra } else { None })
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
 /// Execute the full internal optimizer self-test suite inside a pre-validated private scratch directory.
 // !caps: (!io !fs !exec !try)
 pub fn xao_run_self_test_in(tmp_dir: Val) -> Val {
@@ -21113,7 +21218,7 @@ pub fn xao_run_self_test_in(tmp_dir: Val) -> Val {
                 vec![sym("quote"), vec![sym("setq"), sym("x"), "boom"], vec![sym("+"), sym("x"), 0]]
             ]
         ]
-    ], laws), xao_st_test_macro_guard_and_laws(laws), xao_st_test_r5_r4_soundness(laws, tmp_dir), xao_st_test_w2c(laws, tmp_dir), xao_st_test_n07_import_soundness(laws, tmp_dir), xao_st_test_t7(laws, tmp_dir), xao_st_test_syntax_slots(laws, tmp_dir), xao_st_test_macro_guard_2(laws, tmp_dir), xao_st_test_redteam_fixes(laws, tmp_dir), xao_st_test_r2_fixes(laws, tmp_dir), xao_st_test_r3_root(laws, tmp_dir, rules_result), xao_st_test_opt_e2e(laws, tmp_dir), xao_st_test_opt_e2e_lean(laws, tmp_dir, rules_result), xao_st_test_w8_fixes(laws, tmp_dir), xao_st_test_t9a(laws, tmp_dir), xao_st_test_t9b(laws, tmp_dir, rules_result), {
+    ], laws), xao_st_test_macro_guard_and_laws(laws), xao_st_test_r5_r4_soundness(laws, tmp_dir), xao_st_test_w2c(laws, tmp_dir), xao_st_test_n07_import_soundness(laws, tmp_dir), xao_st_test_t7(laws, tmp_dir), xao_st_test_syntax_slots(laws, tmp_dir), xao_st_test_macro_guard_2(laws, tmp_dir), xao_st_test_redteam_fixes(laws, tmp_dir), xao_st_test_r2_fixes(laws, tmp_dir), xao_st_test_r3_root(laws, tmp_dir, rules_result), xao_st_test_opt_e2e(laws, tmp_dir), xao_st_test_opt_e2e_lean(laws, tmp_dir, rules_result), xao_st_test_w8_fixes(laws, tmp_dir), xao_st_test_t9a(laws, tmp_dir), xao_st_test_t9b(laws, tmp_dir, rules_result), xao_st_test_r29_soundness(laws, tmp_dir), {
         let bad_ver = xao_verify_one_step_ctx(vec![sym("->>"), 5, vec![sym("-"), sym("x"), 0]], vec![sym("->>"), 5, sym("x")], "sub_zero_r", 0, xao_build_law_map(laws), HashMap::new(), HashMap::new(), map_put(HashMap::new(), sym("x"), true));
         print(concat("  [", (if bad_ver.is_none() { "PASS" } else { "FAIL" }), "] thread-last-verify-reject"));
         bad_ver.is_none()
@@ -21577,7 +21682,7 @@ fn xao_mg_import_loop_t(imps: Vec<Val>, forms: Vec<Val>, search_roots: XaoStrLis
                             let es3 = al_or(head(sc_ext), || head(mtr).is_none());
                             let m3 = tail(sc_ext);
                             let et_local = xao_apply_imports_in_body(ext_forms, me3, xao_collect_top_shadow(ext_forms, HashMap::new()));
-                            let et3 = xao_shadow_merge(et2, et_local);
+                            let et3 = xao_shadow_merge_op_only(et2, et_local);
                             xao_mg_import_loop_t(tail(imps), forms, search_roots, m3, unres2, me3, et3, es3, vis2, tail(mtr))
                         }
                     }
@@ -21851,8 +21956,7 @@ pub fn xao_optimize_program_guarded_res(forms: Vec<Val>, laws: Val, max_iters: i
         } else {
             let mod_exps1 = xao_collect_mod_exports_with_imps(forms, al_at(res, 2));
             let mod_tdecls = (if (res.len() > 5) { al_at(res, 5) } else { HashMap::new() });
-            let top0 = xao_shadow_merge(al_at(res, 3), xao_collect_top_shadow(forms, HashMap::new()));
-            let shadow = xao_apply_imports_in_body(forms, mod_exps1, top0);
+            let shadow = xao_shadow_merge(al_at(res, 3), xao_collect_top_shadow(forms, HashMap::new()));
             if (macros.len() == 0) {
                 xao_optimize_program_cert_with_shadow_ex_t(forms, laws, max_iters, node_cap, require_lean_cert, shadow, mod_exps1, mod_tdecls)
             } else {

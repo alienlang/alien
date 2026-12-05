@@ -6832,13 +6832,15 @@ xac_lean_skip_char(S, I, N) ->
             end
     end.
 
-%% Identify Lean 4 soundness-bypassing tokens (sorry, admit, sorryAx, axiom, unsafe, extern, partial, native_decide).
+%% Identify Lean 4 soundness-bypassing tokens (sorry, admit, sorryAx, axiom, opaque, unsafe, extern, partial, native_decide).
+%% Extraction leaves unmodelled results to an explicit AValModel, so no `opaque` constant is ever legitimate output.
 % -spec xac_lean_forbidden_tok_p(string()) -> boolean().
 xac_lean_forbidden_tok_p(Tok) ->
     ((Tok =:= "sorry") orelse
         (Tok =:= "admit") orelse
         (Tok =:= "sorryAx") orelse
         (Tok =:= "axiom") orelse
+        (Tok =:= "opaque") orelse
         (Tok =:= "unsafe") orelse
         (Tok =:= "implemented_by") orelse
         (Tok =:= "extern") orelse
@@ -10495,6 +10497,9 @@ xac_prelude_thm_p(Tname) ->
                         _ ->
                             ((Tname =:= "aMapGetList_remove_ne") orelse
                                 (Tname =:= "aMapGetOrList_remove_ne") orelse
+                                (Tname =:= "aMapAnyDataTagCmp_sym") orelse
+                                (Tname =:= "aMapAnyDataTagCmp_str") orelse
+                                (Tname =:= "aMapAnyDataTagCmp_nil") orelse
                                 (Tname =:= "aMapHasList_put_eq") orelse
                                 (Tname =:= "aMapHasList_put_ne") orelse
                                 (Tname =:= "aMapHasList_remove_eq") orelse
@@ -10865,7 +10870,7 @@ xac_verify_lean_kernel(Opts, FileP, LeanBin, LeanExe, WorkSrc, ContractsCnt, Law
                         xac_err_opts(
                             Opts,
                             "verify",
-                            ("Lean proof contains forbidden construct (" ++ al_car(Forb) ++ "): sorry/admit/sorryAx/axiom/unsafe/implemented_by/extern/partial/native_decide are disallowed"),
+                            ("Lean proof contains forbidden construct (" ++ al_car(Forb) ++ "): sorry/admit/sorryAx/axiom/opaque/unsafe/implemented_by/extern/partial/native_decide are disallowed"),
                             1,
                             T0
                         );
