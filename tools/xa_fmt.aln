@@ -4135,6 +4135,19 @@
     (bind (chg xs2) (xaf-xform-items items bound flags)
       (xaf-finish-list-node chg xs2 (at nd 2) nd bound flags))))
 
+;; Recognize a `def` or `lambda` parameter-list node: a parenthesized list, `nil`, or a bare rest symbol.
+(def- xaf-param-spec-node-p (nd)
+  (or (eq (at nd 0) 'list) (xaf-is-sym-node nd)))
+
+;; Extend `bmap` with all parameter names from a list, empty `nil`, or bare rest-symbol parameter spec.
+(def- xaf-bind-param-spec (nd bmap)
+  (cond
+    ((eq (at nd 0) 'list) (xaf-bind-params-map (at nd 1) bmap))
+    ((xaf-is-sym-node nd)
+     (let ((s (at nd 2)))
+       (if (equal s "nil") bmap (put bmap s t))))
+    (t bmap)))
+
 ;; Dispatch lexical-scope-aware AST transformations across all Alien special forms and function calls.
 (def xaf-xform-node-inner (nd bound flags)
   (let ((k (at nd 0)))
@@ -4159,13 +4172,13 @@
                      (100
                       (if (and (xaf-defun-head-p hn)
                                (fx>= (xaf-list-len items) 4)
-                               (eq (at (xaf-item-node (nth 2 items)) 0) 'list))
+                               (xaf-param-spec-node-p (xaf-item-node (nth 2 items))))
                         (let* ((hdr-nd (xaf-item-node (cadr items)))
-                               (pitems (at (xaf-item-node (nth 2 items)) 1))
+                               (p-nd (xaf-item-node (nth 2 items)))
                                (b1 (if (eq (at hdr-nd 0) 'list)
                                      (put bound "__xaf_fn_tparams__" (xaf-type-hdr-tparams hdr-nd))
                                      bound))
-                               (b2 (xaf-bind-params-map pitems b1)))
+                               (b2 (xaf-bind-param-spec p-nd b1)))
                           (bind (hdr rest1) (xaf-skip-defun-header (cdr (cddr items)))
                             (bind (ctrs body) (xaf-skip-defun-contracts rest1 nil)
                               (bind (chg body2) (xaf-xform-items body b2 flags)
@@ -4224,8 +4237,8 @@
                         ((and (or (equal hn "let") (equal hn "let*")) (fx>= (xaf-list-len items) 3))
                          (xaf-xform-let-form nd hn bound flags))
                         ((and (equal hn "lambda") (fx>= (xaf-list-len items) 3)
-                              (eq (at (xaf-item-node (cadr items)) 0) 'list))
-                         (let ((b2 (xaf-bind-params-map (at (xaf-item-node (cadr items)) 1) bound)))
+                              (xaf-param-spec-node-p (xaf-item-node (cadr items))))
+                         (let ((b2 (xaf-bind-param-spec (xaf-item-node (cadr items)) bound)))
                            (bind (lhdr lbody) (xaf-skip-lambda-header (cddr items))
                              (bind (chg bd2) (xaf-xform-items lbody b2 flags)
                                (xaf-finish-list-node chg
@@ -4539,6 +4552,24 @@
              (if (null qtr)
                (cat (at nd 1) (xaf-emit-item-body src qi (fx+ col (len (at nd 1)))))
                (cat (at nd 1) "\n" (xaf-emit-triv qtr col nil) (xaf-spaces col) (xaf-emit-item-body src qi col)))))
+          ((eq k 'dot)
+           (let* ((items (at nd 1))
+                  (tail-it (at nd 2))
+                  (trail (at nd 3))
+                  (inl-hd (if (null trail) (xaf-emit-inline-args src items (fx+ col 1) nil) nil))
+                  (t-tr (xaf-item-triv tail-it))
+                  (t-eol (xaf-item-eol tail-it))
+                  (t-s (if (and (not (null inl-hd)) (null t-tr) (fx= (len t-eol) 0))
+                         (xaf-emit-node src (xaf-item-node tail-it) (+ col 4 (len inl-hd)))
+                         nil)))
+             (if (and (not (null inl-hd)) (not (null t-s)) (not (xaf-has-nl t-s))
+                      (fx<= (+ col 5 (len inl-hd) (len t-s)) 80))
+               (cat "(" (sub inl-hd 1 (len inl-hd)) " . " t-s ")")
+               (let* ((bcol (fx+ col 2))
+                      (hd-s (xaf-emit-lines-loop src items bcol nil))
+                      (t-tr-s (xaf-emit-triv t-tr bcol nil))
+                      (t-bs (xaf-emit-item-body src tail-it (fx+ bcol 2))))
+                 (xaf-emit-close (cat "(\n" hd-s "\n" t-tr-s (xaf-spaces bcol) ". " t-bs) trail bcol)))))
           ((eq k 'vec)
            (let ((items (at nd 1))
                  (trail (at nd 2)))
@@ -4980,23 +5011,31 @@
                                   (xaf-stream-prescan src end2 n (cons it decls) ldefs has-uq)
                                   (values 'err nil ldefs has-uq)))))))
                         ((or (equal hn "defmacro") (equal hn "import") (equal hn "type")
-                             (equal hn "struct") (equal hn "defstruct") (equal hn "data"))
+                             (equal hn "struct") (equal hn "defstruct") (equal hn "data")
+                             (equal hn "trait") (equal hn "impl"))
                          (bind (st it end _ls) (xaf-parse-one-loop src p n 0 nil nil nil)
                            (if (eq st 'ok)
                              (xaf-stream-prescan src end n (cons it decls) ldefs has-uq)
                              (values 'err nil ldefs has-uq))))
                         ((xaf-defun-head-p hn)
-                         (let* ((fn (xaf-raw-peek-defun-name src hend n))
+                         (let* ((hp2 (xaf-raw-skip-ws src hend n))
+                                (poly-hdr (and (fx< hp2 n) (fx= (byte src hp2) 40)))
+                                (fn (xaf-raw-peek-defun-name src hend n))
                                 (ldefs2 (if (null fn) ldefs (put ldefs fn t))))
-                           (bind (ok end nuq) (xaf-scan-uq-and-skip src hend n 1 nil has-uq)
-                             (cond
-                               ((null ok) (values 'err nil ldefs2 has-uq))
-                               ((and (not has-uq) nuq)
-                                (let ((cf (xaf-stream-confirm-uq src p n)))
-                                  (if (eq cf 'err)
-                                    (values 'err nil ldefs2 has-uq)
-                                    (xaf-stream-prescan src end n decls ldefs2 (eq cf 'yes)))))
-                               (t (xaf-stream-prescan src end n decls ldefs2 has-uq))))))
+                           (if poly-hdr
+                             (bind (st it end _ls) (xaf-parse-one-loop src p n 0 nil nil nil)
+                               (if (eq st 'ok)
+                                 (xaf-stream-prescan src end n (cons it decls) ldefs2 has-uq)
+                                 (values 'err nil ldefs2 has-uq)))
+                             (bind (ok end nuq) (xaf-scan-uq-and-skip src hend n 1 nil has-uq)
+                               (cond
+                                 ((null ok) (values 'err nil ldefs2 has-uq))
+                                 ((and (not has-uq) nuq)
+                                  (let ((cf (xaf-stream-confirm-uq src p n)))
+                                    (if (eq cf 'err)
+                                      (values 'err nil ldefs2 has-uq)
+                                      (xaf-stream-prescan src end n decls ldefs2 (eq cf 'yes)))))
+                                 (t (xaf-stream-prescan src end n decls ldefs2 has-uq)))))))
                         (t
                          (let ((nuq0 (or has-uq (and (fx= hc 33) (fx> hlen 1) (not (xaf-cap-sym-p hn))))))
                            (bind (ok end nuq) (xaf-scan-uq-and-skip src hend n 1 nil nuq0)
@@ -5695,12 +5734,13 @@
                (xaf-disc-collect-top-forms (cdr items) b2 fctx2 mmods mexports aconf file-idx seq sites-rev out-map)))
             ((and (xaf-defun-head-p hn)
                   (fx>= (xaf-list-len xs) 4)
-                  (eq (at (xaf-item-node (nth 2 xs)) 0) 'list))
+                  (xaf-param-spec-node-p (xaf-item-node (nth 2 xs))))
              (let* ((hdr-nd (xaf-item-node (cadr xs)))
+                    (p-nd (xaf-item-node (nth 2 xs)))
                     (b1 (if (eq (at hdr-nd 0) 'list)
                           (put bound "__xaf_fn_tparams__" (xaf-type-hdr-tparams hdr-nd))
                           bound))
-                    (b2 (xaf-bind-params-map (at (xaf-item-node (nth 2 xs)) 1) b1))
+                    (b2 (xaf-bind-param-spec p-nd b1))
                     (fn-has-cmts (xaf-cst-has-cmts-p nd))
                     (fn-has-int (xaf-has-internal-sym-loop (list nd))))
                (bind (hdr rest1) (xaf-skip-defun-header (cdr (cddr xs)))
@@ -8651,7 +8691,71 @@
           "      step1\n"
           "      step2\n"
           "      step3)))\n")
-        all))))
+        all)
+      (xaf-st-case "w10-def-nil-params-preserves-return-type-and-contracts"
+        (cat
+          "(defmacro my-vec (a) `(or ,a (vec ,a 4)))\n"
+          "(def f nil -> (or i64 (vec i64 4))\n"
+          "  (ensures (if (> result 0) t (if (= result 0) t nil)))\n"
+          "  (vec 1 2 3 4))\n"
+          "(def g () -> (fn () (or i64 (vec i64 4)))\n"
+          "  (lambda nil -> (or i64 (vec i64 4))\n"
+          "    (vec 1 2 3 4)))\n")
+        (cat
+          "(defmacro my-vec (a) `(or ,a (vec ,a 4)))\n"
+          "(def f nil -> (or i64 (vec i64 4))\n"
+          "  (ensures (if (> result 0) t (if (= result 0) t nil)))\n"
+          "  (vec 1 2 3 4))\n"
+          "(def g () -> (fn () (or i64 (vec i64 4)))\n"
+          "  (lambda nil -> (or i64 (vec i64 4))\n"
+          "    (vec 1 2 3 4)))\n")
+        all-fold)
+      (xaf-st-case "w10-def-nil-params-still-formats-body"
+        (cat
+          "(def f nil -> (or i64 (or str bool))\n"
+          "  (requires (and (> 1 0) (and (> 2 0) t)))\n"
+          "  (let ((a 1))\n"
+          "    (let ((b 2))\n"
+          "      (+ a b))))\n")
+        (cat
+          "(def f nil -> (or i64 (or str bool))\n"
+          "  (requires (and (> 1 0) (and (> 2 0) t)))\n"
+          "  (let* ((a 1)\n"
+          "         (b 2))\n"
+          "    (+ a b)))\n")
+        all)
+      (bind (_ok items _tr) (xaf-parse-cst "(a b . c)")
+        (let* ((dot-nd (xaf-disc-strip-spans (xaf-item-node (car items))))
+               (emitted (xaf-emit-node "" dot-nd 0))
+               (ok (equal emitted "(a b . c)")))
+          (if ok
+            (progn (print "  [PASS] w10-emit-synthetic-dot-node") t)
+            (progn (print (cat "[FAIL] w10-emit-synthetic-dot-node: got=" emitted)) nil))))
+      (let* ((pad-line ";; xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n")
+             (pad (cat pad-line pad-line pad-line pad-line pad-line pad-line pad-line pad-line
+                       pad-line pad-line pad-line pad-line pad-line pad-line pad-line pad-line
+                       pad-line pad-line pad-line pad-line pad-line pad-line pad-line pad-line
+                       pad-line pad-line pad-line pad-line pad-line pad-line pad-line pad-line
+                       pad-line pad-line pad-line pad-line pad-line pad-line pad-line pad-line
+                       pad-line pad-line pad-line pad-line pad-line pad-line pad-line pad-line
+                       pad-line pad-line pad-line pad-line pad-line pad-line pad-line pad-line
+                       pad-line pad-line pad-line pad-line))
+             (body-in
+               (cat "(def step1 (x) x)\n"
+                    "(def step2 (x) x)\n"
+                    "(def step3 (x) x)\n"
+                    "(def (run-e !e) ((r (fn () i64 !e))) -> i64 !e\n"
+                    "  (let* ((p (step1 r)) (q (step2 p))) (step3 q)))\n"))
+             (body-out
+               (cat "(def step1 (x) x)\n"
+                    "(def step2 (x) x)\n"
+                    "(def step3 (x) x)\n"
+                    "(def (run-e !e) ((r (fn () i64 !e))) -> i64 !e\n"
+                    "  (->> r\n"
+                    "    step1\n"
+                    "    step2\n"
+                    "    step3))\n")))
+        (xaf-st-case "w10-stream-prescan-def-evar-parity" (cat pad body-in) (cat pad body-out) all)))))
 
 ;; Master `--self-test` suite exercising flattening, comment preservation, reader parity, atomic writes, folding, and discovery.
 (def xaf-run-self-test () (!io !fs !exec !try)
@@ -8888,7 +8992,7 @@
              (xaf-run-wave-t9b-self-tests)
              (xaf-run-wave-t9c-self-tests))))
     (if ok
-      (progn (print "[PASS] alien-fmt self-test: 220/220 cases passed") 0)
+      (progn (print "[PASS] alien-fmt self-test: 224/224 cases passed") 0)
       (progn (print "[FAIL] alien-fmt self-test failed") (error "alien-fmt self-test failed")))))
 
 ;;; ============================================================================

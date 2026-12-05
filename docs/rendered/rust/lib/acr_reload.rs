@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 125 fns, 22 structs | 76 effectful]
+// [Alien pure view (rust) | 125 fns, 22 structs | 77 effectful]
 // effects: spawn=5
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -1166,8 +1166,10 @@ pub mod acr_reload {
         __acr_rt_monotonic_ns(0)
     }
 
-    /// Interpret an invocation inside the worker's exception boundary.
+    /// Interpret an invocation inside the worker's exception boundary. Callbacks are dynamic user code, so this
+    /// carries !dyn: the module then composes with programs or libraries holding escaping effectful closures.
     // local
+    // !caps: !dyn
     fn run_work<S, Q, R, K, X>(spec: VersionSpec<S, Q, R, K, X>, op: WorkOp<S, Q, K, X>) -> res::Result<WorkValue<S, R>, String> {
         match op {
             acr_reload::WorkOp::DoCall(st, req) => {
@@ -1219,7 +1221,7 @@ pub mod acr_reload {
 
     /// Run the operation once the server sent 'run, unless its exit was already queued, and report back.
     // local
-    // !caps: (!io !actors !try)
+    // !caps: (!io !actors !try !dyn)
     fn work_run<S, Q, R, K, X>(spec: VersionSpec<S, Q, R, K, X>, op: WorkOp<S, Q, K, X>, to: ReloadSrvPid<S, Q, R, K, X>, ref_: i64, deadline: i64) -> Symbol {
         let __xar_msg = recv_timeout(0); // recv-match
         match __xar_msg {
@@ -1257,7 +1259,7 @@ pub mod acr_reload {
     /// (noproc) or dies before sending 'run ends it at once instead of leaving it parked until the deadline;
     /// once running, the untrapped link kills it with its server.
     // local
-    // !caps: (!io !actors !try)
+    // !caps: (!io !actors !try !dyn)
     fn work_loop<S, Q, R, K, X>(spec: VersionSpec<S, Q, R, K, X>, op: WorkOp<S, Q, K, X>, to: ReloadSrvPid<S, Q, R, K, X>, ref_: i64, deadline: i64) -> Symbol {
         sup::trap_exit(true);
         sup::link(to);
@@ -1285,7 +1287,7 @@ pub mod acr_reload {
     /// caught by the worker's own link); a failed spawn or send never escapes, since every server of this
     /// version shares the dispatcher.
     // local
-    // !caps: (!io !actors !try)
+    // !caps: (!io !actors !try !dyn)
     fn mod_dispatch<S, Q, R, K, X>(spec: VersionSpec<S, Q, R, K, X>, op: WorkOp<S, Q, K, X>, to: ReloadSrvPid<S, Q, R, K, X>, ref_: i64, deadline: i64) -> bool {
         let r = xa_try(
             (|| -> bool {
@@ -1307,7 +1309,7 @@ pub mod acr_reload {
 
     /// Dispatch without invoking user code or waiting for another server's worker.
     // local
-    // !caps: (!io !actors !try)
+    // !caps: (!io !actors !try !dyn)
     fn mod_actor_loop<S, Q, R, K, X>(spec: VersionSpec<S, Q, R, K, X>) -> Symbol {
         let __xar_msg = recv(); // recv-match
         match __xar_msg {
@@ -1330,7 +1332,7 @@ pub mod acr_reload {
     /// servers link it while they dispatch, and a server killed mid-dispatch must not take the shared
     /// dispatcher (and with it every other server on the version) down; the exit notices are discarded.
     // local
-    // !caps: (!io !actors !try)
+    // !caps: (!io !actors !try !dyn)
     fn spawn_mod_actor<S, Q, R, K, X>(spec: VersionSpec<S, Q, R, K, X>) -> ModActorPid<S, Q, R, K, X> {
         spawn(
             (|| {
@@ -1548,7 +1550,8 @@ pub mod acr_reload {
     }
 
     /// Register an immutable version identity. Reusing a version name would invalidate saved entries.
-    // !caps: (!io !actors !try)
+    /// Installing the spec's callbacks as dynamic code requires !dyn (as with grpc-route-unary).
+    // !caps: (!io !actors !try !dyn)
     pub fn reload_register_version<S, Q, R, K, X>(reg: ReloadRegPid<S, Q, R, K, X>, spec: VersionSpec<S, Q, R, K, X>) -> res::Result<Symbol, String> {
         let vsn = versionspec_version(spec);
         let mpid = spawn_mod_actor(spec);
@@ -1576,7 +1579,7 @@ pub mod acr_reload {
 
     /// Verify the compiled artifact manifest/checksum alongside the registered in-process behavior.
     /// This neither loads the XAO's code nor proves that the behavior was built from the artifact.
-    // !caps: (!io !fs-ro !actors !try)
+    // !caps: (!io !fs-ro !actors !try !dyn)
     pub fn reload_load_xao_version<S, Q, R, K, X>(reg: ReloadRegPid<S, Q, R, K, X>, spec: VersionSpec<S, Q, R, K, X>, xao_path: String, expected_sha256: Option<String>, expected_arch: Option<Symbol>) -> res::Result<XaoInfo, String> {
         let vsn = versionspec_version(spec);
         let __xar_m = reload_validate_xao_file(xao_path, expected_sha256, expected_arch);

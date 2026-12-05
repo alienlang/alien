@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 452 fns, 0 structs | 26 effectful]
+// [Alien pure view (js) | 454 fns, 0 structs | 26 effectful]
 // effects: sys-exec=24, pmap=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -6720,6 +6720,29 @@ function xafXformCallDefault(nd, items, bound, flags) {
   }
 }
 
+/** Recognize a `def` or `lambda` parameter-list node: a parenthesized list, `nil`, or a bare rest symbol. */
+// local
+function xafParamSpecNodeP(nd) {
+  return (al_eq(al_at(nd, 0n), sym("list")) ? true : xafIsSymNode(nd));
+}
+
+/** Extend `bmap` with all parameter names from a list, empty `nil`, or bare rest-symbol parameter spec. */
+// local
+function xafBindParamSpec(nd, bmap) {
+  if (al_eq(al_at(nd, 0n), sym("list"))) {
+    return xafBindParamsMap(al_at(nd, 1n), bmap);
+  } else if (al_truthy(xafIsSymNode(nd))) {
+    const s = al_at(nd, 2n);
+    if (al_equal(s, "nil")) {
+      return bmap;
+    } else {
+      return mapPut(bmap, s, true);
+    }
+  } else {
+    return bmap;
+  }
+}
+
 /** Dispatch lexical-scope-aware AST transformations across all Alien special forms and function calls. */
 function xafXformNodeInner(nd, bound, flags) {
   const k = al_at(nd, 0n);
@@ -6750,15 +6773,15 @@ function xafXformNodeInner(nd, bound, flags) {
             {
               if ((al_truthy(xafDefunHeadP(hn)) &&
                 (xafListLen(items) >= 4n) &&
-                al_eq(al_at(xafItemNode(nth(2n, items)), 0n), sym("list")))) {
+                al_truthy(xafParamSpecNodeP(xafItemNode(nth(2n, items)))))) {
                 const hdrNd = xafItemNode(head(tail(items)));
-                const pitems = al_at(xafItemNode(nth(2n, items)), 1n);
+                const pNd = xafItemNode(nth(2n, items));
                 const b1 = (
                   al_eq(al_at(hdrNd, 0n), sym("list"))
                     ? mapPut(bound, "__xaf_fn_tparams__", xafTypeHdrTparams(hdrNd))
                     : bound
                 );
-                const b2 = xafBindParamsMap(pitems, b1);
+                const b2 = xafBindParamSpec(pNd, b1);
                 const [hdr, rest1] = xafSkipDefunHeader(tail(tail(tail(items))));
                 const [ctrs, body] = xafSkipDefunContracts(rest1, null);
                 const [chg, body2] = xafXformItems(body, b2, flags);
@@ -6817,8 +6840,8 @@ function xafXformNodeInner(nd, bound, flags) {
                 return xafXformLetForm(nd, hn, bound, flags);
               } else if ((al_equal(hn, "lambda") &&
                 (xafListLen(items) >= 3n) &&
-                al_eq(al_at(xafItemNode(head(tail(items))), 0n), sym("list")))) {
-                const b2 = xafBindParamsMap(al_at(xafItemNode(head(tail(items))), 1n), bound);
+                al_truthy(xafParamSpecNodeP(xafItemNode(head(tail(items))))))) {
+                const b2 = xafBindParamSpec(xafItemNode(head(tail(items))), bound);
                 const [lhdr, lbody] = xafSkipLambdaHeader(tail(tail(items)));
                 const [chg, bd2] = xafXformItems(lbody, b2, flags);
                 return xafFinishListNode(chg, cons(head(items), cons(head(tail(items)), xafAppend(lhdr, bd2))), al_at(nd, 2n), nd, bound, flags);
@@ -7252,6 +7275,30 @@ function xafEmitNode(src, nd, col) {
         return (al_at(nd, 1n) + xafEmitItemBody(src, qi, al_wrap((col + al_len(al_at(nd, 1n))))));
       } else {
         return (al_at(nd, 1n) + "\n" + xafEmitTriv(qtr, col, null) + xafSpaces(col) + xafEmitItemBody(src, qi, col));
+      }
+    } else if (al_eq(k, sym("dot"))) {
+      const items = al_at(nd, 1n);
+      const tailIt = al_at(nd, 2n);
+      const trail = al_at(nd, 3n);
+      const inlHd = ((trail === null) ? xafEmitInlineArgs(src, items, al_wrap((col + 1n)), null) : null);
+      const tTr = xafItemTriv(tailIt);
+      const tEol = xafItemEol(tailIt);
+      const tS = (
+        ((!(inlHd === null)) && (tTr === null) && (al_len(tEol) === 0n))
+          ? xafEmitNode(src, xafItemNode(tailIt), (col + 4n + al_len(inlHd)))
+          : null
+      );
+      if (((!(inlHd === null)) &&
+        (!(tS === null)) &&
+        (!al_truthy(xafHasNl(tS))) &&
+        ((col + 5n + al_len(inlHd) + al_len(tS)) <= 80n))) {
+        return ("(" + al_sub(inlHd, 1n, al_len(inlHd)) + " . " + tS + ")");
+      } else {
+        const bcol = al_wrap((col + 2n));
+        const hdS = xafEmitLinesLoop(src, items, bcol, null);
+        const tTrS = xafEmitTriv(tTr, bcol, null);
+        const tBs = xafEmitItemBody(src, tailIt, al_wrap((bcol + 2n)));
+        return xafEmitClose(("(\n" + hdS + "\n" + tTrS + xafSpaces(bcol) + ". " + tBs), trail, bcol);
       }
     } else if (al_eq(k, sym("vec"))) {
       const items = al_at(nd, 1n);
@@ -7887,7 +7934,9 @@ function xafStreamPrescan(src, i, n, decls, ldefs, hasUq) {
             al_equal(hn, "type") ||
             al_equal(hn, "struct") ||
             al_equal(hn, "defstruct") ||
-            al_equal(hn, "data"))) {
+            al_equal(hn, "data") ||
+            al_equal(hn, "trait") ||
+            al_equal(hn, "impl"))) {
             const [st, it, end, _ls] = xafParseOneLoop(src, p, n, 0n, null, null, null);
             if (al_eq(st, sym("ok"))) {
               return xafStreamPrescan(src, end, n, cons(it, decls), ldefs, hasUq);
@@ -7895,20 +7944,31 @@ function xafStreamPrescan(src, i, n, decls, ldefs, hasUq) {
               return [sym("err"), null, ldefs, hasUq];
             }
           } else if (al_truthy(xafDefunHeadP(hn))) {
+            const hp2 = xafRawSkipWs(src, hend, n);
+            const polyHdr = (al_bool((hp2 < n)) && al_bool((al_at(src, hp2) === 40n)));
             const fn = xafRawPeekDefunName(src, hend, n);
             const ldefs2 = ((fn === null) ? ldefs : mapPut(ldefs, fn, true));
-            const [ok, end, nuq] = xafScanUqAndSkip(src, hend, n, 1n, null, hasUq);
-            if ((ok === null)) {
-              return [sym("err"), null, ldefs2, hasUq];
-            } else if (((!al_truthy(hasUq)) && al_truthy(nuq))) {
-              const cf = xafStreamConfirmUq(src, p, n);
-              if (al_eq(cf, sym("err"))) {
-                return [sym("err"), null, ldefs2, hasUq];
+            if (al_truthy(polyHdr)) {
+              const [st, it, end, _ls] = xafParseOneLoop(src, p, n, 0n, null, null, null);
+              if (al_eq(st, sym("ok"))) {
+                return xafStreamPrescan(src, end, n, cons(it, decls), ldefs2, hasUq);
               } else {
-                return xafStreamPrescan(src, end, n, decls, ldefs2, al_eq(cf, sym("yes")));
+                return [sym("err"), null, ldefs2, hasUq];
               }
             } else {
-              return xafStreamPrescan(src, end, n, decls, ldefs2, hasUq);
+              const [ok, end, nuq] = xafScanUqAndSkip(src, hend, n, 1n, null, hasUq);
+              if ((ok === null)) {
+                return [sym("err"), null, ldefs2, hasUq];
+              } else if (((!al_truthy(hasUq)) && al_truthy(nuq))) {
+                const cf = xafStreamConfirmUq(src, p, n);
+                if (al_eq(cf, sym("err"))) {
+                  return [sym("err"), null, ldefs2, hasUq];
+                } else {
+                  return xafStreamPrescan(src, end, n, decls, ldefs2, al_eq(cf, sym("yes")));
+                }
+              } else {
+                return xafStreamPrescan(src, end, n, decls, ldefs2, hasUq);
+              }
             }
           } else {
             const nuq0 = (
@@ -8895,14 +8955,15 @@ function xafDiscCollectTopForms(items, bound, fctx, mmods, mexports, aconf, file
         return xafDiscCollectTopForms(tail(items), b2, fctx2, mmods, mexports, aconf, fileIdx, seq, sitesRev, outMap);
       } else if ((al_truthy(xafDefunHeadP(hn)) &&
         (xafListLen(xs) >= 4n) &&
-        al_eq(al_at(xafItemNode(nth(2n, xs)), 0n), sym("list")))) {
+        al_truthy(xafParamSpecNodeP(xafItemNode(nth(2n, xs)))))) {
         const hdrNd = xafItemNode(head(tail(xs)));
+        const pNd = xafItemNode(nth(2n, xs));
         const b1 = (
           al_eq(al_at(hdrNd, 0n), sym("list"))
             ? mapPut(bound, "__xaf_fn_tparams__", xafTypeHdrTparams(hdrNd))
             : bound
         );
-        const b2 = xafBindParamsMap(al_at(xafItemNode(nth(2n, xs)), 1n), b1);
+        const b2 = xafBindParamSpec(pNd, b1);
         const fnHasCmts = xafCstHasCmtsP(nd);
         const fnHasInt = xafHasInternalSymLoop([nd]);
         const [hdr, rest1] = xafSkipDefunHeader(tail(tail(tail(xs))));
@@ -11419,7 +11480,25 @@ function xafRunWaveT9cSelfTests() {
       print(("[FAIL] t9c-no-false-discover-macros-and-ho:\n" + outd1 + "\n" + outd2 + "\n" + outd3));
       return null;
     }
-  })(), xafStCase("t9c-constrained-tparam-is-not-unique", ("(import other/mod)\n" + "(def step1 (x) x)\n" + "(def step2 (x) x)\n" + "(def step3 (x) x)\n" + "(def (f-plain a) ((c a)) -> a\n" + "  (let* ((p (step1 c)) (q (step2 p))) (step3 q)))\n" + "(def (f-constrained (a Ord Eq) !e) ((c a)) -> a !e\n" + "  (let* ((p (step1 c)) (q (step2 p))) (step3 q)))\n"), ("(import other/mod)\n" + "(def step1 (x) x)\n" + "(def step2 (x) x)\n" + "(def step3 (x) x)\n" + "(def (f-plain a) ((c a)) -> a\n" + "  (->> c\n" + "    step1\n" + "    step2\n" + "    step3))\n" + "(def (f-constrained (a Ord Eq) !e) ((c a)) -> a !e\n" + "  (->> c\n" + "    step1\n" + "    step2\n" + "    step3))\n"), all), xafStCase("t9c-no-fold-t1-shadowed-by-trait-method", ("(import macros)\n" + "(trait (Guard a) (when ((x a)) -> a))\n" + "(impl (Guard i64) (def when ((x i64)) -> i64 x))\n" + "(def (use-it (a Guard)) ((x a)) -> a\n" + "  (if (fx> 1 0) (when x) nil))\n" + "(def (other (a Guard)) ((x a)) -> a\n" + "  (let ((v (lookup x)))\n" + "    (if v (+ v 1) 0)))\n"), ("(import macros)\n" + "(trait (Guard a) (when ((x a)) -> a))\n" + "(impl (Guard i64) (def when ((x i64)) -> i64 x))\n" + "(def (use-it (a Guard)) ((x a)) -> a\n" + "  (if (fx> 1 0) (when x) nil))\n" + "(def (other (a Guard)) ((x a)) -> a\n" + "  (if-let (v (lookup x))\n" + "    (+ v 1)\n" + "    0))\n"), allFold), xafStCase("t9c-fold-t1-when-no-trait-shadow", ("(import macros)\n" + "(trait (Guard a) (grd ((x a)) -> a))\n" + "(impl (Guard i64) (def grd ((x i64)) -> i64 x))\n" + "(def (use-it (a Guard)) ((x a)) -> a\n" + "  (if (fx> 1 0) (grd x) nil))\n"), ("(import macros)\n" + "(trait (Guard a) (grd ((x a)) -> a))\n" + "(impl (Guard i64) (def grd ((x i64)) -> i64 x))\n" + "(def (use-it (a Guard)) ((x a)) -> a\n" + "  (when (fx> 1 0) (grd x)))\n"), allFold), xafStCase("t9c-no-fold-t2-macro-shadowed-by-impl-method", ("(defmacro cmp (x y)\n" + "  `(+ (* ,x 2) ,y))\n" + "(defmacro inc1 (x)\n" + "  `(+ (* ,x 3) 1))\n" + "(trait (Ord a)\n" + "  (cmp ((x a) (y a)) -> i64))\n" + "(impl (Ord i64)\n" + "  (def cmp ((x i64) (y i64)) -> i64 (fx- x y)))\n" + "(def (use-it (a Ord)) ((x i64) (y i64)) -> i64\n" + "  (list (+ (* x 2) y) (+ (* y 3) 1)))\n"), ("(defmacro cmp (x y)\n" + "  `(+ (* ,x 2) ,y))\n" + "(defmacro inc1 (x)\n" + "  `(+ (* ,x 3) 1))\n" + "(trait (Ord a)\n" + "  (cmp ((x a) (y a)) -> i64))\n" + "(impl (Ord i64)\n" + "  (def cmp ((x i64) (y i64)) -> i64 (fx- x y)))\n" + "(def (use-it (a Ord)) ((x i64) (y i64)) -> i64\n" + "  (list (+ (* x 2) y) (inc1 y)))\n"), allFold), xafStUnchanged("t9c-no-fold-t2-shadowed-by-module-trait-method", ("(defmacro cmp (x y)\n" + "  `(+ (* ,x 2) ,y))\n" + "(module m\n" + "  (trait (Ord a)\n" + "    (cmp ((x a) (y a)) -> i64))\n" + "  (def use-m ((x i64) (y i64)) -> i64\n" + "    (+ (* x 2) y)))\n" + "(def use-top ((x i64) (y i64)) -> i64\n" + "  (+ (* x 2) y))\n"), allFold), xafStCase("t9c-lexically-bound-trait-impl-names-still-formatted", ("(def uses-trait-var () -> i64\n" + "  (let ((trait (lambda (x y) (fx+ x y)))\n" + "        (impl (lambda (x y) (fx* x y))))\n" + "    (let ((a (trait 1 (if (fx> 2 1) 3 (if (fx> 1 0) 4 5)))))\n" + "      (impl a 2))))\n"), ("(def uses-trait-var () -> i64\n" + "  (let* ((trait (lambda (x y) (fx+ x y)))\n" + "         (impl (lambda (x y) (fx* x y)))\n" + "         (a\n" + "           (trait 1\n" + "             (cond\n" + "               ((fx> 2 1) 3)\n" + "               ((fx> 1 0) 4)\n" + "               (t 5)))))\n" + "    (impl a 2)))\n"), all), xafStCase("t9c-impl-member-spellings-and-rest-params", ("(impl (Ex i64)\n" + "  (def m1 ((x i64)) -> i64 (let ((p (f1 x))) (let ((q (f2 p))) (f3 q))))\n" + "  (def- m2 ((x i64)) -> i64 (let ((p (f1 x))) (let ((q (f2 p))) (f3 q))))\n" + "  (defun m3 ((x i64)) -> i64 (let ((p (f1 x))) (let ((q (f2 p))) (f3 q))))\n" + "  (defun-local m4 ((x i64)) -> i64 (let ((p (f1 x))) (let ((q (f2 p))) (f3 q))))\n" + "  (def m5 args (let ((p (f1 args))) (let ((q (f2 p))) (f3 q)))))\n"), ("(impl (Ex i64)\n" + "  (def m1 ((x i64)) -> i64\n" + "    (->> x\n" + "      f1\n" + "      f2\n" + "      f3))\n" + "  (def- m2 ((x i64)) -> i64\n" + "    (->> x\n" + "      f1\n" + "      f2\n" + "      f3))\n" + "  (defun m3 ((x i64)) -> i64\n" + "    (->> x\n" + "      f1\n" + "      f2\n" + "      f3))\n" + "  (defun-local m4 ((x i64)) -> i64\n" + "    (->> x\n" + "      f1\n" + "      f2\n" + "      f3))\n" + "  (def m5 args\n" + "    (->> args\n" + "      f1\n" + "      f2\n" + "      f3)))\n"), all), xafStCase("t9c-impl-member-effect-var-not-unique", ("(def step1 (x) x)\n" + "(def step2 (x) x)\n" + "(def step3 (x) x)\n" + "(impl (Ord i64)\n" + "  (def (cmp !e) ((r (Box !e))) -> (Box !e) !e\n" + "    (let* ((p (step1 r)) (q (step2 p))) (step3 q))))\n"), ("(def step1 (x) x)\n" + "(def step2 (x) x)\n" + "(def step3 (x) x)\n" + "(impl (Ord i64)\n" + "  (def (cmp !e) ((r (Box !e))) -> (Box !e) !e\n" + "    (->> r\n" + "      step1\n" + "      step2\n" + "      step3)))\n"), all));
+  })(), xafStCase("t9c-constrained-tparam-is-not-unique", ("(import other/mod)\n" + "(def step1 (x) x)\n" + "(def step2 (x) x)\n" + "(def step3 (x) x)\n" + "(def (f-plain a) ((c a)) -> a\n" + "  (let* ((p (step1 c)) (q (step2 p))) (step3 q)))\n" + "(def (f-constrained (a Ord Eq) !e) ((c a)) -> a !e\n" + "  (let* ((p (step1 c)) (q (step2 p))) (step3 q)))\n"), ("(import other/mod)\n" + "(def step1 (x) x)\n" + "(def step2 (x) x)\n" + "(def step3 (x) x)\n" + "(def (f-plain a) ((c a)) -> a\n" + "  (->> c\n" + "    step1\n" + "    step2\n" + "    step3))\n" + "(def (f-constrained (a Ord Eq) !e) ((c a)) -> a !e\n" + "  (->> c\n" + "    step1\n" + "    step2\n" + "    step3))\n"), all), xafStCase("t9c-no-fold-t1-shadowed-by-trait-method", ("(import macros)\n" + "(trait (Guard a) (when ((x a)) -> a))\n" + "(impl (Guard i64) (def when ((x i64)) -> i64 x))\n" + "(def (use-it (a Guard)) ((x a)) -> a\n" + "  (if (fx> 1 0) (when x) nil))\n" + "(def (other (a Guard)) ((x a)) -> a\n" + "  (let ((v (lookup x)))\n" + "    (if v (+ v 1) 0)))\n"), ("(import macros)\n" + "(trait (Guard a) (when ((x a)) -> a))\n" + "(impl (Guard i64) (def when ((x i64)) -> i64 x))\n" + "(def (use-it (a Guard)) ((x a)) -> a\n" + "  (if (fx> 1 0) (when x) nil))\n" + "(def (other (a Guard)) ((x a)) -> a\n" + "  (if-let (v (lookup x))\n" + "    (+ v 1)\n" + "    0))\n"), allFold), xafStCase("t9c-fold-t1-when-no-trait-shadow", ("(import macros)\n" + "(trait (Guard a) (grd ((x a)) -> a))\n" + "(impl (Guard i64) (def grd ((x i64)) -> i64 x))\n" + "(def (use-it (a Guard)) ((x a)) -> a\n" + "  (if (fx> 1 0) (grd x) nil))\n"), ("(import macros)\n" + "(trait (Guard a) (grd ((x a)) -> a))\n" + "(impl (Guard i64) (def grd ((x i64)) -> i64 x))\n" + "(def (use-it (a Guard)) ((x a)) -> a\n" + "  (when (fx> 1 0) (grd x)))\n"), allFold), xafStCase("t9c-no-fold-t2-macro-shadowed-by-impl-method", ("(defmacro cmp (x y)\n" + "  `(+ (* ,x 2) ,y))\n" + "(defmacro inc1 (x)\n" + "  `(+ (* ,x 3) 1))\n" + "(trait (Ord a)\n" + "  (cmp ((x a) (y a)) -> i64))\n" + "(impl (Ord i64)\n" + "  (def cmp ((x i64) (y i64)) -> i64 (fx- x y)))\n" + "(def (use-it (a Ord)) ((x i64) (y i64)) -> i64\n" + "  (list (+ (* x 2) y) (+ (* y 3) 1)))\n"), ("(defmacro cmp (x y)\n" + "  `(+ (* ,x 2) ,y))\n" + "(defmacro inc1 (x)\n" + "  `(+ (* ,x 3) 1))\n" + "(trait (Ord a)\n" + "  (cmp ((x a) (y a)) -> i64))\n" + "(impl (Ord i64)\n" + "  (def cmp ((x i64) (y i64)) -> i64 (fx- x y)))\n" + "(def (use-it (a Ord)) ((x i64) (y i64)) -> i64\n" + "  (list (+ (* x 2) y) (inc1 y)))\n"), allFold), xafStUnchanged("t9c-no-fold-t2-shadowed-by-module-trait-method", ("(defmacro cmp (x y)\n" + "  `(+ (* ,x 2) ,y))\n" + "(module m\n" + "  (trait (Ord a)\n" + "    (cmp ((x a) (y a)) -> i64))\n" + "  (def use-m ((x i64) (y i64)) -> i64\n" + "    (+ (* x 2) y)))\n" + "(def use-top ((x i64) (y i64)) -> i64\n" + "  (+ (* x 2) y))\n"), allFold), xafStCase("t9c-lexically-bound-trait-impl-names-still-formatted", ("(def uses-trait-var () -> i64\n" + "  (let ((trait (lambda (x y) (fx+ x y)))\n" + "        (impl (lambda (x y) (fx* x y))))\n" + "    (let ((a (trait 1 (if (fx> 2 1) 3 (if (fx> 1 0) 4 5)))))\n" + "      (impl a 2))))\n"), ("(def uses-trait-var () -> i64\n" + "  (let* ((trait (lambda (x y) (fx+ x y)))\n" + "         (impl (lambda (x y) (fx* x y)))\n" + "         (a\n" + "           (trait 1\n" + "             (cond\n" + "               ((fx> 2 1) 3)\n" + "               ((fx> 1 0) 4)\n" + "               (t 5)))))\n" + "    (impl a 2)))\n"), all), xafStCase("t9c-impl-member-spellings-and-rest-params", ("(impl (Ex i64)\n" + "  (def m1 ((x i64)) -> i64 (let ((p (f1 x))) (let ((q (f2 p))) (f3 q))))\n" + "  (def- m2 ((x i64)) -> i64 (let ((p (f1 x))) (let ((q (f2 p))) (f3 q))))\n" + "  (defun m3 ((x i64)) -> i64 (let ((p (f1 x))) (let ((q (f2 p))) (f3 q))))\n" + "  (defun-local m4 ((x i64)) -> i64 (let ((p (f1 x))) (let ((q (f2 p))) (f3 q))))\n" + "  (def m5 args (let ((p (f1 args))) (let ((q (f2 p))) (f3 q)))))\n"), ("(impl (Ex i64)\n" + "  (def m1 ((x i64)) -> i64\n" + "    (->> x\n" + "      f1\n" + "      f2\n" + "      f3))\n" + "  (def- m2 ((x i64)) -> i64\n" + "    (->> x\n" + "      f1\n" + "      f2\n" + "      f3))\n" + "  (defun m3 ((x i64)) -> i64\n" + "    (->> x\n" + "      f1\n" + "      f2\n" + "      f3))\n" + "  (defun-local m4 ((x i64)) -> i64\n" + "    (->> x\n" + "      f1\n" + "      f2\n" + "      f3))\n" + "  (def m5 args\n" + "    (->> args\n" + "      f1\n" + "      f2\n" + "      f3)))\n"), all), xafStCase("t9c-impl-member-effect-var-not-unique", ("(def step1 (x) x)\n" + "(def step2 (x) x)\n" + "(def step3 (x) x)\n" + "(impl (Ord i64)\n" + "  (def (cmp !e) ((r (Box !e))) -> (Box !e) !e\n" + "    (let* ((p (step1 r)) (q (step2 p))) (step3 q))))\n"), ("(def step1 (x) x)\n" + "(def step2 (x) x)\n" + "(def step3 (x) x)\n" + "(impl (Ord i64)\n" + "  (def (cmp !e) ((r (Box !e))) -> (Box !e) !e\n" + "    (->> r\n" + "      step1\n" + "      step2\n" + "      step3)))\n"), all), xafStCase("w10-def-nil-params-preserves-return-type-and-contracts", ("(defmacro my-vec (a) `(or ,a (vec ,a 4)))\n" + "(def f nil -> (or i64 (vec i64 4))\n" + "  (ensures (if (> result 0) t (if (= result 0) t nil)))\n" + "  (vec 1 2 3 4))\n" + "(def g () -> (fn () (or i64 (vec i64 4)))\n" + "  (lambda nil -> (or i64 (vec i64 4))\n" + "    (vec 1 2 3 4)))\n"), ("(defmacro my-vec (a) `(or ,a (vec ,a 4)))\n" + "(def f nil -> (or i64 (vec i64 4))\n" + "  (ensures (if (> result 0) t (if (= result 0) t nil)))\n" + "  (vec 1 2 3 4))\n" + "(def g () -> (fn () (or i64 (vec i64 4)))\n" + "  (lambda nil -> (or i64 (vec i64 4))\n" + "    (vec 1 2 3 4)))\n"), allFold), xafStCase("w10-def-nil-params-still-formats-body", ("(def f nil -> (or i64 (or str bool))\n" + "  (requires (and (> 1 0) (and (> 2 0) t)))\n" + "  (let ((a 1))\n" + "    (let ((b 2))\n" + "      (+ a b))))\n"), ("(def f nil -> (or i64 (or str bool))\n" + "  (requires (and (> 1 0) (and (> 2 0) t)))\n" + "  (let* ((a 1)\n" + "         (b 2))\n" + "    (+ a b)))\n"), all), (() => {
+    const [_ok, items, _tr] = xafParseCst("(a b . c)");
+    const dotNd = xafDiscStripSpans(xafItemNode(head(items)));
+    const emitted = xafEmitNode("", dotNd, 0n);
+    const ok = al_equal(emitted, "(a b . c)");
+    if (al_truthy(ok)) {
+      print("  [PASS] w10-emit-synthetic-dot-node");
+      return true;
+    } else {
+      print(("[FAIL] w10-emit-synthetic-dot-node: got=" + emitted));
+      return null;
+    }
+  })(), (() => {
+    const padLine = ";; xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n";
+    const pad = (padLine + padLine + padLine + padLine + padLine + padLine + padLine + padLine + padLine + padLine + padLine + padLine + padLine + padLine + padLine + padLine + padLine + padLine + padLine + padLine + padLine + padLine + padLine + padLine + padLine + padLine + padLine + padLine + padLine + padLine + padLine + padLine + padLine + padLine + padLine + padLine + padLine + padLine + padLine + padLine + padLine + padLine + padLine + padLine + padLine + padLine + padLine + padLine + padLine + padLine + padLine + padLine + padLine + padLine + padLine + padLine + padLine + padLine + padLine + padLine);
+    const bodyIn = ("(def step1 (x) x)\n" + "(def step2 (x) x)\n" + "(def step3 (x) x)\n" + "(def (run-e !e) ((r (fn () i64 !e))) -> i64 !e\n" + "  (let* ((p (step1 r)) (q (step2 p))) (step3 q)))\n");
+    const bodyOut = ("(def step1 (x) x)\n" + "(def step2 (x) x)\n" + "(def step3 (x) x)\n" + "(def (run-e !e) ((r (fn () i64 !e))) -> i64 !e\n" + "  (->> r\n" + "    step1\n" + "    step2\n" + "    step3))\n");
+    return xafStCase("w10-stream-prescan-def-evar-parity", (pad + bodyIn), (pad + bodyOut), all);
+  })());
 }
 
 /** Master `--self-test` suite exercising flattening, comment preservation, reader parity, atomic writes, folding, and discovery. */
@@ -11581,7 +11660,7 @@ function xafRunSelfTest() {
       : null
   ), xafStAtomicGuards(), xafStShebangEofStdout(), xafStCliDiscoveryModes(), xafRunFoldSelfTests(), xafRunDiscoverSelfTests(), xafRunAuditRegressionTests(), xafRunWave2TypingSelfTests(), xafRunN08N09SelfTests(), xafRunWaveT7SelfTests(), xafRunWaveT9aSelfTests(), xafRunWaveT9bSelfTests(), xafRunWaveT9cSelfTests());
   if (al_truthy(ok)) {
-    print("[PASS] alien-fmt self-test: 220/220 cases passed");
+    print("[PASS] alien-fmt self-test: 224/224 cases passed");
     return 0n;
   } else {
     print("[FAIL] alien-fmt self-test failed");

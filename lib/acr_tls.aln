@@ -4,8 +4,11 @@
 ;;; EC/PKCS8 private key parsing, ALPN, mutual TLS client authentication, TLS 1.3 records and HTTPS.
 ;;; Secret X25519 and Ed25519 scalar multiplications use masked selection; Ed25519 scalar reduction,
 ;;; ECDSA-P256 signing (a fixed-length Montgomery ladder over exact BigInts) and public signature
-;;; verification use variable-time BigInt arithmetic. AES uses S-box table lookups (not cache-timing
-;;; hardened); GHASH and every tag/Finished comparison are branch-free over secret data.
+;;; verification use variable-time BigInt arithmetic. AES uses bounds-checked 256-byte S-box lookups (not
+;;; cache-timing hardened) with arithmetic MixColumns; GHASH (masked integer-multiply carry-less products),
+;;; ChaCha20, Poly1305 and every tag/Finished comparison are table-free and branch-free over secret data.
+;;; Record ciphers keep their state in unrolled locals and read inputs in place, so a block allocates only
+;;; its output words and an AEAD call never copies the whole record.
 ;;; Built on lib/acr_net.aln (epoll reactor) and lib/acr_supervisor.aln.
 
 (module acr_tls
@@ -412,13 +415,6 @@
   ;; Mask a fixnum to the low 32 bits.
   (def- u32 ((x i64)) -> i64 (fxand x 4294967295))
 
-  ;; Add words modulo 2^32 while staying in the fixnum range.
-  (def- u32+ ((a i64) (b i64)) -> i64 (u32 (fx+ a b)))
-
-  ;; Rotate the 32-bit ChaCha word within the fixnum range.
-  (def- u32-rotl ((v i64) (n i64)) -> i64
-    (u32 (fxor (fxshl v n) (fxshr v (fx- 32 n)))))
-
   ;; Build the few zero padding bytes needed by HKDF, SHA-512 and AEAD.
   (def- zero-bytes ((n i64)) -> str
     (if (fx<= n 8) (sub (bytes-u64 0) 0 n)
@@ -431,29 +427,82 @@
   ;; Fifteen radix-2^17 limbs span exactly 255 bits. 2^255 folds to 19 modulo p.
   (type Field (i64-vec 15))
 
-  ;; Carry base-2^17 digits toward the high limb, wrapping the final carry at coefficient 19.
-  (def- fp-carry ((v (!i64-vec 15)) (i i64) (c i64)) -> (!i64-vec 15)
-    (if (fx= i 15) (put v 0 (fx+ (i64-vec-ref v 0) (fx* c 19)))
-      (let* ((x (fx+ (i64-vec-ref v i) c)) ((v (!i64-vec 15)) (put v i (fxand x 131071))))
-        (fp-carry v (fx+ i 1) (fxshr x 17)))))
-
-  ;; Normalize a convolution without any secret-dependent carry termination.
-  (def- fp-normalize ((v (!i64-vec 15))) -> Field
-    (let* (((v (!i64-vec 15)) (fp-carry v 0 0)) ((v (!i64-vec 15)) (fp-carry v 0 0)))
-      (fp-carry v 0 0)))
-
-  ;; Add or subtract limbs, keeping the intermediate within the fixed carry-pass bounds.
-  (def- fp-addsub ((a Field) (b Field) (sign i64) (v (!i64-vec 15)) (i i64)) -> Field
-    (if (fx= i 15) (fp-normalize v)
-      (let* ((x (fx+ (i64-vec-ref a i) (fx* sign (i64-vec-ref b i))))
-             ((v (!i64-vec 15)) (put v i x)))
-        (fp-addsub a b sign v (fx+ i 1)))))
+  ;; Reduce fifteen unreduced limb sums through three unrolled carry passes and materialize one Field vector.
+  (def- fp-reduce ((v0 i64) (v1 i64) (v2 i64) (v3 i64) (v4 i64) (v5 i64) (v6 i64) (v7 i64)
+                   (v8 i64) (v9 i64) (v10 i64) (v11 i64) (v12 i64) (v13 i64) (v14 i64)) -> Field
+    (let* (
+           (c (fxshr v0 17)) (v0 (fxand v0 131071))
+           (v1 (fx+ v1 c)) (c (fxshr v1 17)) (v1 (fxand v1 131071))
+           (v2 (fx+ v2 c)) (c (fxshr v2 17)) (v2 (fxand v2 131071))
+           (v3 (fx+ v3 c)) (c (fxshr v3 17)) (v3 (fxand v3 131071))
+           (v4 (fx+ v4 c)) (c (fxshr v4 17)) (v4 (fxand v4 131071))
+           (v5 (fx+ v5 c)) (c (fxshr v5 17)) (v5 (fxand v5 131071))
+           (v6 (fx+ v6 c)) (c (fxshr v6 17)) (v6 (fxand v6 131071))
+           (v7 (fx+ v7 c)) (c (fxshr v7 17)) (v7 (fxand v7 131071))
+           (v8 (fx+ v8 c)) (c (fxshr v8 17)) (v8 (fxand v8 131071))
+           (v9 (fx+ v9 c)) (c (fxshr v9 17)) (v9 (fxand v9 131071))
+           (v10 (fx+ v10 c)) (c (fxshr v10 17)) (v10 (fxand v10 131071))
+           (v11 (fx+ v11 c)) (c (fxshr v11 17)) (v11 (fxand v11 131071))
+           (v12 (fx+ v12 c)) (c (fxshr v12 17)) (v12 (fxand v12 131071))
+           (v13 (fx+ v13 c)) (c (fxshr v13 17)) (v13 (fxand v13 131071))
+           (v14 (fx+ v14 c)) (c (fxshr v14 17)) (v14 (fxand v14 131071))
+           (v0 (fx+ v0 (fx* c 19)))
+           (c (fxshr v0 17)) (v0 (fxand v0 131071))
+           (v1 (fx+ v1 c)) (c (fxshr v1 17)) (v1 (fxand v1 131071))
+           (v2 (fx+ v2 c)) (c (fxshr v2 17)) (v2 (fxand v2 131071))
+           (v3 (fx+ v3 c)) (c (fxshr v3 17)) (v3 (fxand v3 131071))
+           (v4 (fx+ v4 c)) (c (fxshr v4 17)) (v4 (fxand v4 131071))
+           (v5 (fx+ v5 c)) (c (fxshr v5 17)) (v5 (fxand v5 131071))
+           (v6 (fx+ v6 c)) (c (fxshr v6 17)) (v6 (fxand v6 131071))
+           (v7 (fx+ v7 c)) (c (fxshr v7 17)) (v7 (fxand v7 131071))
+           (v8 (fx+ v8 c)) (c (fxshr v8 17)) (v8 (fxand v8 131071))
+           (v9 (fx+ v9 c)) (c (fxshr v9 17)) (v9 (fxand v9 131071))
+           (v10 (fx+ v10 c)) (c (fxshr v10 17)) (v10 (fxand v10 131071))
+           (v11 (fx+ v11 c)) (c (fxshr v11 17)) (v11 (fxand v11 131071))
+           (v12 (fx+ v12 c)) (c (fxshr v12 17)) (v12 (fxand v12 131071))
+           (v13 (fx+ v13 c)) (c (fxshr v13 17)) (v13 (fxand v13 131071))
+           (v14 (fx+ v14 c)) (c (fxshr v14 17)) (v14 (fxand v14 131071))
+           (v0 (fx+ v0 (fx* c 19)))
+           (c (fxshr v0 17)) (v0 (fxand v0 131071))
+           (v1 (fx+ v1 c)) (c (fxshr v1 17)) (v1 (fxand v1 131071))
+           (v2 (fx+ v2 c)) (c (fxshr v2 17)) (v2 (fxand v2 131071))
+           (v3 (fx+ v3 c)) (c (fxshr v3 17)) (v3 (fxand v3 131071))
+           (v4 (fx+ v4 c)) (c (fxshr v4 17)) (v4 (fxand v4 131071))
+           (v5 (fx+ v5 c)) (c (fxshr v5 17)) (v5 (fxand v5 131071))
+           (v6 (fx+ v6 c)) (c (fxshr v6 17)) (v6 (fxand v6 131071))
+           (v7 (fx+ v7 c)) (c (fxshr v7 17)) (v7 (fxand v7 131071))
+           (v8 (fx+ v8 c)) (c (fxshr v8 17)) (v8 (fxand v8 131071))
+           (v9 (fx+ v9 c)) (c (fxshr v9 17)) (v9 (fxand v9 131071))
+           (v10 (fx+ v10 c)) (c (fxshr v10 17)) (v10 (fxand v10 131071))
+           (v11 (fx+ v11 c)) (c (fxshr v11 17)) (v11 (fxand v11 131071))
+           (v12 (fx+ v12 c)) (c (fxshr v12 17)) (v12 (fxand v12 131071))
+           (v13 (fx+ v13 c)) (c (fxshr v13 17)) (v13 (fxand v13 131071))
+           (v14 (fx+ v14 c)) (c (fxshr v14 17)) (v14 (fxand v14 131071))
+           (v0 (fx+ v0 (fx* c 19)))
+           ((r (!i64-vec 15)) (i64-vec-from-list (list v0 v1 v2 v3 v4 v5 v6 v7 v8 v9 v10 v11 v12 v13 v14))))
+      r))
 
   ;; Add two field elements modulo p.
-  (def- fp-add ((a Field) (b Field)) -> Field (fp-addsub a b 1 (i64-vec-make 15 0) 0))
+  (def- fp-add ((a Field) (b Field)) -> Field
+    (fp-reduce (fx+ (i64-vec-ref a 0) (i64-vec-ref b 0)) (fx+ (i64-vec-ref a 1) (i64-vec-ref b 1))
+               (fx+ (i64-vec-ref a 2) (i64-vec-ref b 2)) (fx+ (i64-vec-ref a 3) (i64-vec-ref b 3))
+               (fx+ (i64-vec-ref a 4) (i64-vec-ref b 4)) (fx+ (i64-vec-ref a 5) (i64-vec-ref b 5))
+               (fx+ (i64-vec-ref a 6) (i64-vec-ref b 6)) (fx+ (i64-vec-ref a 7) (i64-vec-ref b 7))
+               (fx+ (i64-vec-ref a 8) (i64-vec-ref b 8)) (fx+ (i64-vec-ref a 9) (i64-vec-ref b 9))
+               (fx+ (i64-vec-ref a 10) (i64-vec-ref b 10)) (fx+ (i64-vec-ref a 11) (i64-vec-ref b 11))
+               (fx+ (i64-vec-ref a 12) (i64-vec-ref b 12)) (fx+ (i64-vec-ref a 13) (i64-vec-ref b 13))
+               (fx+ (i64-vec-ref a 14) (i64-vec-ref b 14))))
 
-  ;; Subtract two field elements modulo p.
-  (def- fp-sub ((a Field) (b Field)) -> Field (fp-addsub a b -1 (i64-vec-make 15 0) 0))
+  ;; Subtract two field elements modulo p; negative limbs are carried with arithmetic shifts.
+  (def- fp-sub ((a Field) (b Field)) -> Field
+    (fp-reduce (fx- (i64-vec-ref a 0) (i64-vec-ref b 0)) (fx- (i64-vec-ref a 1) (i64-vec-ref b 1))
+               (fx- (i64-vec-ref a 2) (i64-vec-ref b 2)) (fx- (i64-vec-ref a 3) (i64-vec-ref b 3))
+               (fx- (i64-vec-ref a 4) (i64-vec-ref b 4)) (fx- (i64-vec-ref a 5) (i64-vec-ref b 5))
+               (fx- (i64-vec-ref a 6) (i64-vec-ref b 6)) (fx- (i64-vec-ref a 7) (i64-vec-ref b 7))
+               (fx- (i64-vec-ref a 8) (i64-vec-ref b 8)) (fx- (i64-vec-ref a 9) (i64-vec-ref b 9))
+               (fx- (i64-vec-ref a 10) (i64-vec-ref b 10)) (fx- (i64-vec-ref a 11) (i64-vec-ref b 11))
+               (fx- (i64-vec-ref a 12) (i64-vec-ref b 12)) (fx- (i64-vec-ref a 13) (i64-vec-ref b 13))
+               (fx- (i64-vec-ref a 14) (i64-vec-ref b 14))))
 
   ;; Reduced schoolbook product. In coefficient k, terms with i+j=k+15 contribute 19*a[i]*b[j].
   ;; Each coefficient is below 15*19*2^34 < 2^43, well within signed fixnums.
@@ -467,8 +516,8 @@
            (b3 (i64-vec-ref b 3)) (b4 (i64-vec-ref b 4)) (b5 (i64-vec-ref b 5))
            (b6 (i64-vec-ref b 6)) (b7 (i64-vec-ref b 7)) (b8 (i64-vec-ref b 8))
            (b9 (i64-vec-ref b 9)) (b10 (i64-vec-ref b 10)) (b11 (i64-vec-ref b 11))
-           (b12 (i64-vec-ref b 12)) (b13 (i64-vec-ref b 13)) (b14 (i64-vec-ref b 14))
-           ((v (!i64-vec 15)) (i64-vec-from-list (list
+           (b12 (i64-vec-ref b 12)) (b13 (i64-vec-ref b 13)) (b14 (i64-vec-ref b 14)))
+      (fp-reduce
              (fx+ (fx* a0 b0)
                       (fx* 19 (fx+ (fx+ (fx+ (fx* a1 b14) (fx+ (fx* a2 b13) (fx* a3 b12))) (fx+ (fx+ (fx* a4 b11) (fx* a5 b10)) (fx+ (fx* a6 b9) (fx* a7 b8)))) (fx+ (fx+ (fx* a8 b7) (fx+ (fx* a9 b6) (fx* a10 b5))) (fx+ (fx+ (fx* a11 b4) (fx* a12 b3)) (fx+ (fx* a13 b2) (fx* a14 b1)))))))
              (fx+ (fx+ (fx* a0 b1) (fx* a1 b0))
@@ -497,14 +546,14 @@
                       (fx* 19 (fx+ (fx* a13 b14) (fx* a14 b13))))
              (fx+ (fx+ (fx+ (fx+ (fx* a0 b13) (fx+ (fx* a1 b12) (fx* a2 b11))) (fx+ (fx+ (fx* a3 b10) (fx* a4 b9)) (fx+ (fx* a5 b8) (fx* a6 b7)))) (fx+ (fx+ (fx* a7 b6) (fx+ (fx* a8 b5) (fx* a9 b4))) (fx+ (fx+ (fx* a10 b3) (fx* a11 b2)) (fx+ (fx* a12 b1) (fx* a13 b0)))))
                       (fx* 19 (fx* a14 b14)))
-             (fx+ (fx+ (fx+ (fx* a0 b14) (fx+ (fx* a1 b13) (fx* a2 b12))) (fx+ (fx+ (fx* a3 b11) (fx* a4 b10)) (fx+ (fx* a5 b9) (fx* a6 b8)))) (fx+ (fx+ (fx+ (fx* a7 b7) (fx* a8 b6)) (fx+ (fx* a9 b5) (fx* a10 b4))) (fx+ (fx+ (fx* a11 b3) (fx* a12 b2)) (fx+ (fx* a13 b1) (fx* a14 b0)))))))))
-      (fp-normalize v)))
+             (fx+ (fx+ (fx+ (fx* a0 b14) (fx+ (fx* a1 b13) (fx* a2 b12))) (fx+ (fx+ (fx* a3 b11) (fx* a4 b10)) (fx+ (fx* a5 b9) (fx* a6 b8)))) (fx+ (fx+ (fx+ (fx* a7 b7) (fx* a8 b6)) (fx+ (fx* a9 b5) (fx* a10 b4))) (fx+ (fx+ (fx* a11 b3) (fx* a12 b2)) (fx+ (fx* a13 b1) (fx* a14 b0))))))))
 
   ;; Multiply by the public Montgomery coefficient without a full convolution.
-  (def- fp-scale-loop ((a Field) (k i64) (v (!i64-vec 15)) (i i64)) -> Field
-    (if (fx= i 15) (fp-normalize v)
-      (let (((v (!i64-vec 15)) (put v i (fx* k (i64-vec-ref a i)))))
-        (fp-scale-loop a k v (fx+ i 1)))))
+  (def- fp-scale ((a Field) (k i64)) -> Field
+    (fp-reduce (fx* k (i64-vec-ref a 0)) (fx* k (i64-vec-ref a 1)) (fx* k (i64-vec-ref a 2)) (fx* k (i64-vec-ref a 3))
+               (fx* k (i64-vec-ref a 4)) (fx* k (i64-vec-ref a 5)) (fx* k (i64-vec-ref a 6)) (fx* k (i64-vec-ref a 7))
+               (fx* k (i64-vec-ref a 8)) (fx* k (i64-vec-ref a 9)) (fx* k (i64-vec-ref a 10)) (fx* k (i64-vec-ref a 11))
+               (fx* k (i64-vec-ref a 12)) (fx* k (i64-vec-ref a 13)) (fx* k (i64-vec-ref a 14))))
 
   ;; Build the public field constants smaller than one limb.
   (def- fp-small ((x i64)) -> Field (put (i64-vec-make 15 0) 0 x))
@@ -540,16 +589,22 @@
   ;; Public curve-point validation compares canonical field encodings.
   (def- fp-eq ((a Field) (b Field)) -> bool (equal (fp-to-bytes a) (fp-to-bytes b)))
 
-  ;; Select complete field coordinates with a mask, not a branch on an X25519 scalar bit.
-  (def- fp-select-loop ((a Field) (b Field) (mask i64) (v (!i64-vec 15)) (i i64)) -> Field
-    (if (fx= i 15) v
-      (let* ((x (i64-vec-ref a i)) (y (i64-vec-ref b i))
-             ((v (!i64-vec 15)) (put v i (fxxor x (fxand mask (fxxor x y))))))
-        (fp-select-loop a b mask v (fx+ i 1)))))
+  ;; One limb of a masked coordinate selection.
+  (def- fp-select-limb ((a Field) (b Field) (mask i64) (i i64)) -> i64
+    (let ((x (i64-vec-ref a i))) (fxxor x (fxand mask (fxxor x (i64-vec-ref b i))))))
 
-  ;; Keep the first coordinate for bit zero or the second for bit one.
+  ;; Keep the first coordinate for bit zero or the second for bit one, with a mask rather than a branch on
+  ;; an X25519 scalar bit.
   (def- fp-select ((a Field) (b Field) (bit i64)) -> Field
-    (fp-select-loop a b (fx- bit) (i64-vec-make 15 0) 0))
+    (let* ((mask (fx- bit))
+           ((r (!i64-vec 15))
+            (i64-vec-from-list
+              (list (fp-select-limb a b mask 0) (fp-select-limb a b mask 1) (fp-select-limb a b mask 2)
+                    (fp-select-limb a b mask 3) (fp-select-limb a b mask 4) (fp-select-limb a b mask 5)
+                    (fp-select-limb a b mask 6) (fp-select-limb a b mask 7) (fp-select-limb a b mask 8)
+                    (fp-select-limb a b mask 9) (fp-select-limb a b mask 10) (fp-select-limb a b mask 11)
+                    (fp-select-limb a b mask 12) (fp-select-limb a b mask 13) (fp-select-limb a b mask 14)))))
+      r))
 
   ;; Square in radix 2^17. Off-diagonal terms occur twice; terms beyond limb 14 fold by 19.
   ;; The access pattern is fixed and the coefficient bound matches fp-mul.
@@ -558,8 +613,8 @@
            (a3 (i64-vec-ref a 3)) (a4 (i64-vec-ref a 4)) (a5 (i64-vec-ref a 5))
            (a6 (i64-vec-ref a 6)) (a7 (i64-vec-ref a 7)) (a8 (i64-vec-ref a 8))
            (a9 (i64-vec-ref a 9)) (a10 (i64-vec-ref a 10)) (a11 (i64-vec-ref a 11))
-           (a12 (i64-vec-ref a 12)) (a13 (i64-vec-ref a 13)) (a14 (i64-vec-ref a 14))
-           ((v (!i64-vec 15)) (i64-vec-from-list (list
+           (a12 (i64-vec-ref a 12)) (a13 (i64-vec-ref a 13)) (a14 (i64-vec-ref a 14)))
+      (fp-reduce
              (fx+ (fx* a0 a0) (fx* 38 (fx+ (fx+ (fx* a1 a14) (fx+ (fx* a2 a13) (fx* a3 a12))) (fx+ (fx+ (fx* a4 a11) (fx* a5 a10)) (fx+ (fx* a6 a9) (fx* a7 a8))))))
              (fx+ (fx* 2 (fx* a0 a1)) (fx+ (fx* 19 (fx* a8 a8)) (fx* 38 (fx+ (fx+ (fx* a2 a14) (fx+ (fx* a3 a13) (fx* a4 a12))) (fx+ (fx* a5 a11) (fx+ (fx* a6 a10) (fx* a7 a9)))))))
              (fx+ (fx* a1 a1) (fx+ (fx* 2 (fx* a0 a2)) (fx* 38 (fx+ (fx+ (fx* a3 a14) (fx+ (fx* a4 a13) (fx* a5 a12))) (fx+ (fx* a6 a11) (fx+ (fx* a7 a10) (fx* a8 a9)))))))
@@ -574,8 +629,7 @@
              (fx+ (fx* 2 (fx+ (fx+ (fx* a0 a11) (fx+ (fx* a1 a10) (fx* a2 a9))) (fx+ (fx* a3 a8) (fx+ (fx* a4 a7) (fx* a5 a6))))) (fx+ (fx* 19 (fx* a13 a13)) (fx* 38 (fx* a12 a14))))
              (fx+ (fx* a6 a6) (fx+ (fx* 2 (fx+ (fx+ (fx* a0 a12) (fx+ (fx* a1 a11) (fx* a2 a10))) (fx+ (fx* a3 a9) (fx+ (fx* a4 a8) (fx* a5 a7))))) (fx* 38 (fx* a13 a14))))
              (fx+ (fx* 2 (fx+ (fx+ (fx* a0 a13) (fx+ (fx* a1 a12) (fx* a2 a11))) (fx+ (fx+ (fx* a3 a10) (fx* a4 a9)) (fx+ (fx* a5 a8) (fx* a6 a7))))) (fx* 19 (fx* a14 a14)))
-             (fx+ (fx* a7 a7) (fx* 2 (fx+ (fx+ (fx* a0 a14) (fx+ (fx* a1 a13) (fx* a2 a12))) (fx+ (fx+ (fx* a3 a11) (fx* a4 a10)) (fx+ (fx* a5 a9) (fx* a6 a8))))))))))
-      (fp-normalize v)))
+             (fx+ (fx* a7 a7) (fx* 2 (fx+ (fx+ (fx* a0 a14) (fx+ (fx* a1 a13) (fx* a2 a12))) (fx+ (fx+ (fx* a3 a11) (fx* a4 a10)) (fx+ (fx* a5 a9) (fx* a6 a8)))))))))
 
   ;; Repeated squares over a fixed field exponent or addition-chain segment.
   (def- fp-squares ((a Field) (count i64)) -> Field
@@ -621,7 +675,7 @@
              (e (fp-sub aa bb)) (c (fp-add nx3 nz3)) (d (fp-sub nx3 nz3))
              (da (fp-mul d a)) (cb (fp-mul c b)) (sum (fp-add da cb)) (diff (fp-sub da cb)))
         (x25519-ladder scalar u (fx- i 1) (fp-mul aa bb)
-          (fp-mul e (fp-add aa (fp-scale-loop e 121665 (i64-vec-make 15 0) 0))) (fp-square sum)
+          (fp-mul e (fp-add aa (fp-scale e 121665))) (fp-square sum)
           (fp-mul u (fp-square diff)) bit))))
 
   ;; Return the RFC 7748 raw value, possibly zero. TLS must reject zero before deriving keys.
@@ -640,106 +694,356 @@
   ;; 2. RFC 8439 ChaCha20-Poly1305 AEAD
   ;; ============================================================
 
-  ;; Run the remaining ChaCha20 double rounds (r of 10 done) on the sixteen state words held in locals, then return
-  ;; the mixed words as one vector. Every quarter-round step is inline word arithmetic (a + b mod 2^32, then the
-  ;; xor and the 32-bit rotation of u32-rotl), with no calls or state-vector updates.
-  (def- cc20-rounds ((r i64) (x0 i64) (x1 i64) (x2 i64) (x3 i64) (x4 i64) (x5 i64) (x6 i64) (x7 i64)
-                     (x8 i64) (x9 i64) (x10 i64) (x11 i64) (x12 i64) (x13 i64) (x14 i64) (x15 i64)) -> (vec i64 16)
-    (if (fx= r 10)
-      (vec x0 x1 x2 x3 x4 x5 x6 x7 x8 x9 x10 x11 x12 x13 x14 x15)
-      (let* (;; Column rounds: (0 4 8 12) (1 5 9 13) (2 6 10 14) (3 7 11 15).
-             (x0 (fxand (fx+ x0 x4) 4294967295)) (x12 (fxxor x12 x0)) (x12 (fxand (fxor (fxshl x12 16) (fxshr x12 16)) 4294967295))
-             (x8 (fxand (fx+ x8 x12) 4294967295)) (x4 (fxxor x4 x8)) (x4 (fxand (fxor (fxshl x4 12) (fxshr x4 20)) 4294967295))
-             (x0 (fxand (fx+ x0 x4) 4294967295)) (x12 (fxxor x12 x0)) (x12 (fxand (fxor (fxshl x12 8) (fxshr x12 24)) 4294967295))
-             (x8 (fxand (fx+ x8 x12) 4294967295)) (x4 (fxxor x4 x8)) (x4 (fxand (fxor (fxshl x4 7) (fxshr x4 25)) 4294967295))
-             (x1 (fxand (fx+ x1 x5) 4294967295)) (x13 (fxxor x13 x1)) (x13 (fxand (fxor (fxshl x13 16) (fxshr x13 16)) 4294967295))
-             (x9 (fxand (fx+ x9 x13) 4294967295)) (x5 (fxxor x5 x9)) (x5 (fxand (fxor (fxshl x5 12) (fxshr x5 20)) 4294967295))
-             (x1 (fxand (fx+ x1 x5) 4294967295)) (x13 (fxxor x13 x1)) (x13 (fxand (fxor (fxshl x13 8) (fxshr x13 24)) 4294967295))
-             (x9 (fxand (fx+ x9 x13) 4294967295)) (x5 (fxxor x5 x9)) (x5 (fxand (fxor (fxshl x5 7) (fxshr x5 25)) 4294967295))
-             (x2 (fxand (fx+ x2 x6) 4294967295)) (x14 (fxxor x14 x2)) (x14 (fxand (fxor (fxshl x14 16) (fxshr x14 16)) 4294967295))
-             (x10 (fxand (fx+ x10 x14) 4294967295)) (x6 (fxxor x6 x10)) (x6 (fxand (fxor (fxshl x6 12) (fxshr x6 20)) 4294967295))
-             (x2 (fxand (fx+ x2 x6) 4294967295)) (x14 (fxxor x14 x2)) (x14 (fxand (fxor (fxshl x14 8) (fxshr x14 24)) 4294967295))
-             (x10 (fxand (fx+ x10 x14) 4294967295)) (x6 (fxxor x6 x10)) (x6 (fxand (fxor (fxshl x6 7) (fxshr x6 25)) 4294967295))
-             (x3 (fxand (fx+ x3 x7) 4294967295)) (x15 (fxxor x15 x3)) (x15 (fxand (fxor (fxshl x15 16) (fxshr x15 16)) 4294967295))
-             (x11 (fxand (fx+ x11 x15) 4294967295)) (x7 (fxxor x7 x11)) (x7 (fxand (fxor (fxshl x7 12) (fxshr x7 20)) 4294967295))
-             (x3 (fxand (fx+ x3 x7) 4294967295)) (x15 (fxxor x15 x3)) (x15 (fxand (fxor (fxshl x15 8) (fxshr x15 24)) 4294967295))
-             (x11 (fxand (fx+ x11 x15) 4294967295)) (x7 (fxxor x7 x11)) (x7 (fxand (fxor (fxshl x7 7) (fxshr x7 25)) 4294967295))
-             ;; Diagonal rounds: (0 5 10 15) (1 6 11 12) (2 7 8 13) (3 4 9 14).
-             (x0 (fxand (fx+ x0 x5) 4294967295)) (x15 (fxxor x15 x0)) (x15 (fxand (fxor (fxshl x15 16) (fxshr x15 16)) 4294967295))
-             (x10 (fxand (fx+ x10 x15) 4294967295)) (x5 (fxxor x5 x10)) (x5 (fxand (fxor (fxshl x5 12) (fxshr x5 20)) 4294967295))
-             (x0 (fxand (fx+ x0 x5) 4294967295)) (x15 (fxxor x15 x0)) (x15 (fxand (fxor (fxshl x15 8) (fxshr x15 24)) 4294967295))
-             (x10 (fxand (fx+ x10 x15) 4294967295)) (x5 (fxxor x5 x10)) (x5 (fxand (fxor (fxshl x5 7) (fxshr x5 25)) 4294967295))
-             (x1 (fxand (fx+ x1 x6) 4294967295)) (x12 (fxxor x12 x1)) (x12 (fxand (fxor (fxshl x12 16) (fxshr x12 16)) 4294967295))
-             (x11 (fxand (fx+ x11 x12) 4294967295)) (x6 (fxxor x6 x11)) (x6 (fxand (fxor (fxshl x6 12) (fxshr x6 20)) 4294967295))
-             (x1 (fxand (fx+ x1 x6) 4294967295)) (x12 (fxxor x12 x1)) (x12 (fxand (fxor (fxshl x12 8) (fxshr x12 24)) 4294967295))
-             (x11 (fxand (fx+ x11 x12) 4294967295)) (x6 (fxxor x6 x11)) (x6 (fxand (fxor (fxshl x6 7) (fxshr x6 25)) 4294967295))
-             (x2 (fxand (fx+ x2 x7) 4294967295)) (x13 (fxxor x13 x2)) (x13 (fxand (fxor (fxshl x13 16) (fxshr x13 16)) 4294967295))
-             (x8 (fxand (fx+ x8 x13) 4294967295)) (x7 (fxxor x7 x8)) (x7 (fxand (fxor (fxshl x7 12) (fxshr x7 20)) 4294967295))
-             (x2 (fxand (fx+ x2 x7) 4294967295)) (x13 (fxxor x13 x2)) (x13 (fxand (fxor (fxshl x13 8) (fxshr x13 24)) 4294967295))
-             (x8 (fxand (fx+ x8 x13) 4294967295)) (x7 (fxxor x7 x8)) (x7 (fxand (fxor (fxshl x7 7) (fxshr x7 25)) 4294967295))
-             (x3 (fxand (fx+ x3 x4) 4294967295)) (x14 (fxxor x14 x3)) (x14 (fxand (fxor (fxshl x14 16) (fxshr x14 16)) 4294967295))
-             (x9 (fxand (fx+ x9 x14) 4294967295)) (x4 (fxxor x4 x9)) (x4 (fxand (fxor (fxshl x4 12) (fxshr x4 20)) 4294967295))
-             (x3 (fxand (fx+ x3 x4) 4294967295)) (x14 (fxxor x14 x3)) (x14 (fxand (fxor (fxshl x14 8) (fxshr x14 24)) 4294967295))
-             (x9 (fxand (fx+ x9 x14) 4294967295)) (x4 (fxxor x4 x9)) (x4 (fxand (fxor (fxshl x4 7) (fxshr x4 25)) 4294967295)))
-        (cc20-rounds (fx+ r 1) x0 x1 x2 x3 x4 x5 x6 x7 x8 x9 x10 x11 x12 x13 x14 x15))))
-
-  ;; Pack the eight key words and three nonce words of an RFC 8439 block input once per message.
-  (def- cc20-key-words ((key str) (nonce str)) -> (vec i64 11)
-    (vec (bytes-u32-at key 0) (bytes-u32-at key 4) (bytes-u32-at key 8) (bytes-u32-at key 12)
-         (bytes-u32-at key 16) (bytes-u32-at key 20) (bytes-u32-at key 24) (bytes-u32-at key 28)
-         (bytes-u32-at nonce 0) (bytes-u32-at nonce 4) (bytes-u32-at nonce 8)))
-
-  ;; Mix block ctr of the packed key/nonce words kn through the 20 rounds (constants, key, counter, nonce layout).
-  (def- cc20-mix ((kn (vec i64 11)) (ctr i64)) -> (vec i64 16)
-    (cc20-rounds 0 1634760805 857760878 2036477234 1797285236
-      (at kn 0) (at kn 1) (at kn 2) (at kn 3) (at kn 4) (at kn 5) (at kn 6) (at kn 7)
-      ctr (at kn 8) (at kn 9) (at kn 10)))
-
-  ;; Serialize one keystream block little-endian: every mixed word m[i] plus its input word (the feed-forward).
-  (def- cc20-block-bytes ((m (vec i64 16)) (kn (vec i64 11)) (ctr i64)) -> str
-    (bytes-concat
-      (list (bytes-u32 (fxand (fx+ (at m 0) 1634760805) 4294967295))
-            (bytes-u32 (fxand (fx+ (at m 1) 857760878) 4294967295))
-            (bytes-u32 (fxand (fx+ (at m 2) 2036477234) 4294967295))
-            (bytes-u32 (fxand (fx+ (at m 3) 1797285236) 4294967295))
-            (bytes-u32 (fxand (fx+ (at m 4) (at kn 0)) 4294967295))
-            (bytes-u32 (fxand (fx+ (at m 5) (at kn 1)) 4294967295))
-            (bytes-u32 (fxand (fx+ (at m 6) (at kn 2)) 4294967295))
-            (bytes-u32 (fxand (fx+ (at m 7) (at kn 3)) 4294967295))
-            (bytes-u32 (fxand (fx+ (at m 8) (at kn 4)) 4294967295))
-            (bytes-u32 (fxand (fx+ (at m 9) (at kn 5)) 4294967295))
-            (bytes-u32 (fxand (fx+ (at m 10) (at kn 6)) 4294967295))
-            (bytes-u32 (fxand (fx+ (at m 11) (at kn 7)) 4294967295))
-            (bytes-u32 (fxand (fx+ (at m 12) ctr) 4294967295))
-            (bytes-u32 (fxand (fx+ (at m 13) (at kn 8)) 4294967295))
-            (bytes-u32 (fxand (fx+ (at m 14) (at kn 9)) 4294967295))
-            (bytes-u32 (fxand (fx+ (at m 15) (at kn 10)) 4294967295)))))
-
-  ;; XOR the full 64-byte block of data at off with the keystream of mixed words m, pushing the 16 output words onto
-  ;; the reversed chunk list acc in wire order (the same words chacha20-xor-block emits for a full block).
-  (def- cc20-xor-full ((data str) (off i64) (m (vec i64 16)) (kn (vec i64 11)) (ctr i64) (acc (list str))) -> (list str)
-    (->> acc
-      (cons (bytes-u32 (fxxor (bytes-u32-at data off) (fxand (fx+ (at m 0) 1634760805) 4294967295))))
-      (cons (bytes-u32 (fxxor (bytes-u32-at data (fx+ off 4)) (fxand (fx+ (at m 1) 857760878) 4294967295))))
-      (cons (bytes-u32 (fxxor (bytes-u32-at data (fx+ off 8)) (fxand (fx+ (at m 2) 2036477234) 4294967295))))
-      (cons (bytes-u32 (fxxor (bytes-u32-at data (fx+ off 12)) (fxand (fx+ (at m 3) 1797285236) 4294967295))))
-      (cons (bytes-u32 (fxxor (bytes-u32-at data (fx+ off 16)) (fxand (fx+ (at m 4) (at kn 0)) 4294967295))))
-      (cons (bytes-u32 (fxxor (bytes-u32-at data (fx+ off 20)) (fxand (fx+ (at m 5) (at kn 1)) 4294967295))))
-      (cons (bytes-u32 (fxxor (bytes-u32-at data (fx+ off 24)) (fxand (fx+ (at m 6) (at kn 2)) 4294967295))))
-      (cons (bytes-u32 (fxxor (bytes-u32-at data (fx+ off 28)) (fxand (fx+ (at m 7) (at kn 3)) 4294967295))))
-      (cons (bytes-u32 (fxxor (bytes-u32-at data (fx+ off 32)) (fxand (fx+ (at m 8) (at kn 4)) 4294967295))))
-      (cons (bytes-u32 (fxxor (bytes-u32-at data (fx+ off 36)) (fxand (fx+ (at m 9) (at kn 5)) 4294967295))))
-      (cons (bytes-u32 (fxxor (bytes-u32-at data (fx+ off 40)) (fxand (fx+ (at m 10) (at kn 6)) 4294967295))))
-      (cons (bytes-u32 (fxxor (bytes-u32-at data (fx+ off 44)) (fxand (fx+ (at m 11) (at kn 7)) 4294967295))))
-      (cons (bytes-u32 (fxxor (bytes-u32-at data (fx+ off 48)) (fxand (fx+ (at m 12) ctr) 4294967295))))
-      (cons (bytes-u32 (fxxor (bytes-u32-at data (fx+ off 52)) (fxand (fx+ (at m 13) (at kn 8)) 4294967295))))
-      (cons (bytes-u32 (fxxor (bytes-u32-at data (fx+ off 56)) (fxand (fx+ (at m 14) (at kn 9)) 4294967295))))
-      (cons (bytes-u32 (fxxor (bytes-u32-at data (fx+ off 60)) (fxand (fx+ (at m 15) (at kn 10)) 4294967295))))))
+  ;; XOR the 64 bytes at data[off..off+64) with the keystream block for counter ctr. All twenty rounds
+  ;; are unrolled directly in locals (zero defmacro overhead) so the state stays in registers/frame.
+  (def- chacha20-xor64 ((key str) (ctr i64) (nonce str) (data str) (off i64)) -> str
+    (let* ((k0 (bytes-u32-at key 0)) (k1 (bytes-u32-at key 4)) (k2 (bytes-u32-at key 8)) (k3 (bytes-u32-at key 12))
+           (k4 (bytes-u32-at key 16)) (k5 (bytes-u32-at key 20)) (k6 (bytes-u32-at key 24)) (k7 (bytes-u32-at key 28))
+           (n0 (bytes-u32-at nonce 0)) (n1 (bytes-u32-at nonce 4)) (n2 (bytes-u32-at nonce 8))
+           (x0 1634760805) (x1 857760878) (x2 2036477234) (x3 1797285236)
+           (x4 k0) (x5 k1) (x6 k2) (x7 k3) (x8 k4) (x9 k5) (x10 k6) (x11 k7)
+           (x12 ctr) (x13 n0) (x14 n1) (x15 n2)
+           (x0 (fxand (fx+ x0 x4) 4294967295)) (x12 (fxxor x12 x0)) (x12 (fxand (fxor (fxshl x12 16) (fxshr x12 16)) 4294967295))
+           (x8 (fxand (fx+ x8 x12) 4294967295)) (x4 (fxxor x4 x8)) (x4 (fxand (fxor (fxshl x4 12) (fxshr x4 20)) 4294967295))
+           (x0 (fxand (fx+ x0 x4) 4294967295)) (x12 (fxxor x12 x0)) (x12 (fxand (fxor (fxshl x12 8) (fxshr x12 24)) 4294967295))
+           (x8 (fxand (fx+ x8 x12) 4294967295)) (x4 (fxxor x4 x8)) (x4 (fxand (fxor (fxshl x4 7) (fxshr x4 25)) 4294967295))
+           (x1 (fxand (fx+ x1 x5) 4294967295)) (x13 (fxxor x13 x1)) (x13 (fxand (fxor (fxshl x13 16) (fxshr x13 16)) 4294967295))
+           (x9 (fxand (fx+ x9 x13) 4294967295)) (x5 (fxxor x5 x9)) (x5 (fxand (fxor (fxshl x5 12) (fxshr x5 20)) 4294967295))
+           (x1 (fxand (fx+ x1 x5) 4294967295)) (x13 (fxxor x13 x1)) (x13 (fxand (fxor (fxshl x13 8) (fxshr x13 24)) 4294967295))
+           (x9 (fxand (fx+ x9 x13) 4294967295)) (x5 (fxxor x5 x9)) (x5 (fxand (fxor (fxshl x5 7) (fxshr x5 25)) 4294967295))
+           (x2 (fxand (fx+ x2 x6) 4294967295)) (x14 (fxxor x14 x2)) (x14 (fxand (fxor (fxshl x14 16) (fxshr x14 16)) 4294967295))
+           (x10 (fxand (fx+ x10 x14) 4294967295)) (x6 (fxxor x6 x10)) (x6 (fxand (fxor (fxshl x6 12) (fxshr x6 20)) 4294967295))
+           (x2 (fxand (fx+ x2 x6) 4294967295)) (x14 (fxxor x14 x2)) (x14 (fxand (fxor (fxshl x14 8) (fxshr x14 24)) 4294967295))
+           (x10 (fxand (fx+ x10 x14) 4294967295)) (x6 (fxxor x6 x10)) (x6 (fxand (fxor (fxshl x6 7) (fxshr x6 25)) 4294967295))
+           (x3 (fxand (fx+ x3 x7) 4294967295)) (x15 (fxxor x15 x3)) (x15 (fxand (fxor (fxshl x15 16) (fxshr x15 16)) 4294967295))
+           (x11 (fxand (fx+ x11 x15) 4294967295)) (x7 (fxxor x7 x11)) (x7 (fxand (fxor (fxshl x7 12) (fxshr x7 20)) 4294967295))
+           (x3 (fxand (fx+ x3 x7) 4294967295)) (x15 (fxxor x15 x3)) (x15 (fxand (fxor (fxshl x15 8) (fxshr x15 24)) 4294967295))
+           (x11 (fxand (fx+ x11 x15) 4294967295)) (x7 (fxxor x7 x11)) (x7 (fxand (fxor (fxshl x7 7) (fxshr x7 25)) 4294967295))
+           (x0 (fxand (fx+ x0 x5) 4294967295)) (x15 (fxxor x15 x0)) (x15 (fxand (fxor (fxshl x15 16) (fxshr x15 16)) 4294967295))
+           (x10 (fxand (fx+ x10 x15) 4294967295)) (x5 (fxxor x5 x10)) (x5 (fxand (fxor (fxshl x5 12) (fxshr x5 20)) 4294967295))
+           (x0 (fxand (fx+ x0 x5) 4294967295)) (x15 (fxxor x15 x0)) (x15 (fxand (fxor (fxshl x15 8) (fxshr x15 24)) 4294967295))
+           (x10 (fxand (fx+ x10 x15) 4294967295)) (x5 (fxxor x5 x10)) (x5 (fxand (fxor (fxshl x5 7) (fxshr x5 25)) 4294967295))
+           (x1 (fxand (fx+ x1 x6) 4294967295)) (x12 (fxxor x12 x1)) (x12 (fxand (fxor (fxshl x12 16) (fxshr x12 16)) 4294967295))
+           (x11 (fxand (fx+ x11 x12) 4294967295)) (x6 (fxxor x6 x11)) (x6 (fxand (fxor (fxshl x6 12) (fxshr x6 20)) 4294967295))
+           (x1 (fxand (fx+ x1 x6) 4294967295)) (x12 (fxxor x12 x1)) (x12 (fxand (fxor (fxshl x12 8) (fxshr x12 24)) 4294967295))
+           (x11 (fxand (fx+ x11 x12) 4294967295)) (x6 (fxxor x6 x11)) (x6 (fxand (fxor (fxshl x6 7) (fxshr x6 25)) 4294967295))
+           (x2 (fxand (fx+ x2 x7) 4294967295)) (x13 (fxxor x13 x2)) (x13 (fxand (fxor (fxshl x13 16) (fxshr x13 16)) 4294967295))
+           (x8 (fxand (fx+ x8 x13) 4294967295)) (x7 (fxxor x7 x8)) (x7 (fxand (fxor (fxshl x7 12) (fxshr x7 20)) 4294967295))
+           (x2 (fxand (fx+ x2 x7) 4294967295)) (x13 (fxxor x13 x2)) (x13 (fxand (fxor (fxshl x13 8) (fxshr x13 24)) 4294967295))
+           (x8 (fxand (fx+ x8 x13) 4294967295)) (x7 (fxxor x7 x8)) (x7 (fxand (fxor (fxshl x7 7) (fxshr x7 25)) 4294967295))
+           (x3 (fxand (fx+ x3 x4) 4294967295)) (x14 (fxxor x14 x3)) (x14 (fxand (fxor (fxshl x14 16) (fxshr x14 16)) 4294967295))
+           (x9 (fxand (fx+ x9 x14) 4294967295)) (x4 (fxxor x4 x9)) (x4 (fxand (fxor (fxshl x4 12) (fxshr x4 20)) 4294967295))
+           (x3 (fxand (fx+ x3 x4) 4294967295)) (x14 (fxxor x14 x3)) (x14 (fxand (fxor (fxshl x14 8) (fxshr x14 24)) 4294967295))
+           (x9 (fxand (fx+ x9 x14) 4294967295)) (x4 (fxxor x4 x9)) (x4 (fxand (fxor (fxshl x4 7) (fxshr x4 25)) 4294967295))
+           (x0 (fxand (fx+ x0 x4) 4294967295)) (x12 (fxxor x12 x0)) (x12 (fxand (fxor (fxshl x12 16) (fxshr x12 16)) 4294967295))
+           (x8 (fxand (fx+ x8 x12) 4294967295)) (x4 (fxxor x4 x8)) (x4 (fxand (fxor (fxshl x4 12) (fxshr x4 20)) 4294967295))
+           (x0 (fxand (fx+ x0 x4) 4294967295)) (x12 (fxxor x12 x0)) (x12 (fxand (fxor (fxshl x12 8) (fxshr x12 24)) 4294967295))
+           (x8 (fxand (fx+ x8 x12) 4294967295)) (x4 (fxxor x4 x8)) (x4 (fxand (fxor (fxshl x4 7) (fxshr x4 25)) 4294967295))
+           (x1 (fxand (fx+ x1 x5) 4294967295)) (x13 (fxxor x13 x1)) (x13 (fxand (fxor (fxshl x13 16) (fxshr x13 16)) 4294967295))
+           (x9 (fxand (fx+ x9 x13) 4294967295)) (x5 (fxxor x5 x9)) (x5 (fxand (fxor (fxshl x5 12) (fxshr x5 20)) 4294967295))
+           (x1 (fxand (fx+ x1 x5) 4294967295)) (x13 (fxxor x13 x1)) (x13 (fxand (fxor (fxshl x13 8) (fxshr x13 24)) 4294967295))
+           (x9 (fxand (fx+ x9 x13) 4294967295)) (x5 (fxxor x5 x9)) (x5 (fxand (fxor (fxshl x5 7) (fxshr x5 25)) 4294967295))
+           (x2 (fxand (fx+ x2 x6) 4294967295)) (x14 (fxxor x14 x2)) (x14 (fxand (fxor (fxshl x14 16) (fxshr x14 16)) 4294967295))
+           (x10 (fxand (fx+ x10 x14) 4294967295)) (x6 (fxxor x6 x10)) (x6 (fxand (fxor (fxshl x6 12) (fxshr x6 20)) 4294967295))
+           (x2 (fxand (fx+ x2 x6) 4294967295)) (x14 (fxxor x14 x2)) (x14 (fxand (fxor (fxshl x14 8) (fxshr x14 24)) 4294967295))
+           (x10 (fxand (fx+ x10 x14) 4294967295)) (x6 (fxxor x6 x10)) (x6 (fxand (fxor (fxshl x6 7) (fxshr x6 25)) 4294967295))
+           (x3 (fxand (fx+ x3 x7) 4294967295)) (x15 (fxxor x15 x3)) (x15 (fxand (fxor (fxshl x15 16) (fxshr x15 16)) 4294967295))
+           (x11 (fxand (fx+ x11 x15) 4294967295)) (x7 (fxxor x7 x11)) (x7 (fxand (fxor (fxshl x7 12) (fxshr x7 20)) 4294967295))
+           (x3 (fxand (fx+ x3 x7) 4294967295)) (x15 (fxxor x15 x3)) (x15 (fxand (fxor (fxshl x15 8) (fxshr x15 24)) 4294967295))
+           (x11 (fxand (fx+ x11 x15) 4294967295)) (x7 (fxxor x7 x11)) (x7 (fxand (fxor (fxshl x7 7) (fxshr x7 25)) 4294967295))
+           (x0 (fxand (fx+ x0 x5) 4294967295)) (x15 (fxxor x15 x0)) (x15 (fxand (fxor (fxshl x15 16) (fxshr x15 16)) 4294967295))
+           (x10 (fxand (fx+ x10 x15) 4294967295)) (x5 (fxxor x5 x10)) (x5 (fxand (fxor (fxshl x5 12) (fxshr x5 20)) 4294967295))
+           (x0 (fxand (fx+ x0 x5) 4294967295)) (x15 (fxxor x15 x0)) (x15 (fxand (fxor (fxshl x15 8) (fxshr x15 24)) 4294967295))
+           (x10 (fxand (fx+ x10 x15) 4294967295)) (x5 (fxxor x5 x10)) (x5 (fxand (fxor (fxshl x5 7) (fxshr x5 25)) 4294967295))
+           (x1 (fxand (fx+ x1 x6) 4294967295)) (x12 (fxxor x12 x1)) (x12 (fxand (fxor (fxshl x12 16) (fxshr x12 16)) 4294967295))
+           (x11 (fxand (fx+ x11 x12) 4294967295)) (x6 (fxxor x6 x11)) (x6 (fxand (fxor (fxshl x6 12) (fxshr x6 20)) 4294967295))
+           (x1 (fxand (fx+ x1 x6) 4294967295)) (x12 (fxxor x12 x1)) (x12 (fxand (fxor (fxshl x12 8) (fxshr x12 24)) 4294967295))
+           (x11 (fxand (fx+ x11 x12) 4294967295)) (x6 (fxxor x6 x11)) (x6 (fxand (fxor (fxshl x6 7) (fxshr x6 25)) 4294967295))
+           (x2 (fxand (fx+ x2 x7) 4294967295)) (x13 (fxxor x13 x2)) (x13 (fxand (fxor (fxshl x13 16) (fxshr x13 16)) 4294967295))
+           (x8 (fxand (fx+ x8 x13) 4294967295)) (x7 (fxxor x7 x8)) (x7 (fxand (fxor (fxshl x7 12) (fxshr x7 20)) 4294967295))
+           (x2 (fxand (fx+ x2 x7) 4294967295)) (x13 (fxxor x13 x2)) (x13 (fxand (fxor (fxshl x13 8) (fxshr x13 24)) 4294967295))
+           (x8 (fxand (fx+ x8 x13) 4294967295)) (x7 (fxxor x7 x8)) (x7 (fxand (fxor (fxshl x7 7) (fxshr x7 25)) 4294967295))
+           (x3 (fxand (fx+ x3 x4) 4294967295)) (x14 (fxxor x14 x3)) (x14 (fxand (fxor (fxshl x14 16) (fxshr x14 16)) 4294967295))
+           (x9 (fxand (fx+ x9 x14) 4294967295)) (x4 (fxxor x4 x9)) (x4 (fxand (fxor (fxshl x4 12) (fxshr x4 20)) 4294967295))
+           (x3 (fxand (fx+ x3 x4) 4294967295)) (x14 (fxxor x14 x3)) (x14 (fxand (fxor (fxshl x14 8) (fxshr x14 24)) 4294967295))
+           (x9 (fxand (fx+ x9 x14) 4294967295)) (x4 (fxxor x4 x9)) (x4 (fxand (fxor (fxshl x4 7) (fxshr x4 25)) 4294967295))
+           (x0 (fxand (fx+ x0 x4) 4294967295)) (x12 (fxxor x12 x0)) (x12 (fxand (fxor (fxshl x12 16) (fxshr x12 16)) 4294967295))
+           (x8 (fxand (fx+ x8 x12) 4294967295)) (x4 (fxxor x4 x8)) (x4 (fxand (fxor (fxshl x4 12) (fxshr x4 20)) 4294967295))
+           (x0 (fxand (fx+ x0 x4) 4294967295)) (x12 (fxxor x12 x0)) (x12 (fxand (fxor (fxshl x12 8) (fxshr x12 24)) 4294967295))
+           (x8 (fxand (fx+ x8 x12) 4294967295)) (x4 (fxxor x4 x8)) (x4 (fxand (fxor (fxshl x4 7) (fxshr x4 25)) 4294967295))
+           (x1 (fxand (fx+ x1 x5) 4294967295)) (x13 (fxxor x13 x1)) (x13 (fxand (fxor (fxshl x13 16) (fxshr x13 16)) 4294967295))
+           (x9 (fxand (fx+ x9 x13) 4294967295)) (x5 (fxxor x5 x9)) (x5 (fxand (fxor (fxshl x5 12) (fxshr x5 20)) 4294967295))
+           (x1 (fxand (fx+ x1 x5) 4294967295)) (x13 (fxxor x13 x1)) (x13 (fxand (fxor (fxshl x13 8) (fxshr x13 24)) 4294967295))
+           (x9 (fxand (fx+ x9 x13) 4294967295)) (x5 (fxxor x5 x9)) (x5 (fxand (fxor (fxshl x5 7) (fxshr x5 25)) 4294967295))
+           (x2 (fxand (fx+ x2 x6) 4294967295)) (x14 (fxxor x14 x2)) (x14 (fxand (fxor (fxshl x14 16) (fxshr x14 16)) 4294967295))
+           (x10 (fxand (fx+ x10 x14) 4294967295)) (x6 (fxxor x6 x10)) (x6 (fxand (fxor (fxshl x6 12) (fxshr x6 20)) 4294967295))
+           (x2 (fxand (fx+ x2 x6) 4294967295)) (x14 (fxxor x14 x2)) (x14 (fxand (fxor (fxshl x14 8) (fxshr x14 24)) 4294967295))
+           (x10 (fxand (fx+ x10 x14) 4294967295)) (x6 (fxxor x6 x10)) (x6 (fxand (fxor (fxshl x6 7) (fxshr x6 25)) 4294967295))
+           (x3 (fxand (fx+ x3 x7) 4294967295)) (x15 (fxxor x15 x3)) (x15 (fxand (fxor (fxshl x15 16) (fxshr x15 16)) 4294967295))
+           (x11 (fxand (fx+ x11 x15) 4294967295)) (x7 (fxxor x7 x11)) (x7 (fxand (fxor (fxshl x7 12) (fxshr x7 20)) 4294967295))
+           (x3 (fxand (fx+ x3 x7) 4294967295)) (x15 (fxxor x15 x3)) (x15 (fxand (fxor (fxshl x15 8) (fxshr x15 24)) 4294967295))
+           (x11 (fxand (fx+ x11 x15) 4294967295)) (x7 (fxxor x7 x11)) (x7 (fxand (fxor (fxshl x7 7) (fxshr x7 25)) 4294967295))
+           (x0 (fxand (fx+ x0 x5) 4294967295)) (x15 (fxxor x15 x0)) (x15 (fxand (fxor (fxshl x15 16) (fxshr x15 16)) 4294967295))
+           (x10 (fxand (fx+ x10 x15) 4294967295)) (x5 (fxxor x5 x10)) (x5 (fxand (fxor (fxshl x5 12) (fxshr x5 20)) 4294967295))
+           (x0 (fxand (fx+ x0 x5) 4294967295)) (x15 (fxxor x15 x0)) (x15 (fxand (fxor (fxshl x15 8) (fxshr x15 24)) 4294967295))
+           (x10 (fxand (fx+ x10 x15) 4294967295)) (x5 (fxxor x5 x10)) (x5 (fxand (fxor (fxshl x5 7) (fxshr x5 25)) 4294967295))
+           (x1 (fxand (fx+ x1 x6) 4294967295)) (x12 (fxxor x12 x1)) (x12 (fxand (fxor (fxshl x12 16) (fxshr x12 16)) 4294967295))
+           (x11 (fxand (fx+ x11 x12) 4294967295)) (x6 (fxxor x6 x11)) (x6 (fxand (fxor (fxshl x6 12) (fxshr x6 20)) 4294967295))
+           (x1 (fxand (fx+ x1 x6) 4294967295)) (x12 (fxxor x12 x1)) (x12 (fxand (fxor (fxshl x12 8) (fxshr x12 24)) 4294967295))
+           (x11 (fxand (fx+ x11 x12) 4294967295)) (x6 (fxxor x6 x11)) (x6 (fxand (fxor (fxshl x6 7) (fxshr x6 25)) 4294967295))
+           (x2 (fxand (fx+ x2 x7) 4294967295)) (x13 (fxxor x13 x2)) (x13 (fxand (fxor (fxshl x13 16) (fxshr x13 16)) 4294967295))
+           (x8 (fxand (fx+ x8 x13) 4294967295)) (x7 (fxxor x7 x8)) (x7 (fxand (fxor (fxshl x7 12) (fxshr x7 20)) 4294967295))
+           (x2 (fxand (fx+ x2 x7) 4294967295)) (x13 (fxxor x13 x2)) (x13 (fxand (fxor (fxshl x13 8) (fxshr x13 24)) 4294967295))
+           (x8 (fxand (fx+ x8 x13) 4294967295)) (x7 (fxxor x7 x8)) (x7 (fxand (fxor (fxshl x7 7) (fxshr x7 25)) 4294967295))
+           (x3 (fxand (fx+ x3 x4) 4294967295)) (x14 (fxxor x14 x3)) (x14 (fxand (fxor (fxshl x14 16) (fxshr x14 16)) 4294967295))
+           (x9 (fxand (fx+ x9 x14) 4294967295)) (x4 (fxxor x4 x9)) (x4 (fxand (fxor (fxshl x4 12) (fxshr x4 20)) 4294967295))
+           (x3 (fxand (fx+ x3 x4) 4294967295)) (x14 (fxxor x14 x3)) (x14 (fxand (fxor (fxshl x14 8) (fxshr x14 24)) 4294967295))
+           (x9 (fxand (fx+ x9 x14) 4294967295)) (x4 (fxxor x4 x9)) (x4 (fxand (fxor (fxshl x4 7) (fxshr x4 25)) 4294967295))
+           (x0 (fxand (fx+ x0 x4) 4294967295)) (x12 (fxxor x12 x0)) (x12 (fxand (fxor (fxshl x12 16) (fxshr x12 16)) 4294967295))
+           (x8 (fxand (fx+ x8 x12) 4294967295)) (x4 (fxxor x4 x8)) (x4 (fxand (fxor (fxshl x4 12) (fxshr x4 20)) 4294967295))
+           (x0 (fxand (fx+ x0 x4) 4294967295)) (x12 (fxxor x12 x0)) (x12 (fxand (fxor (fxshl x12 8) (fxshr x12 24)) 4294967295))
+           (x8 (fxand (fx+ x8 x12) 4294967295)) (x4 (fxxor x4 x8)) (x4 (fxand (fxor (fxshl x4 7) (fxshr x4 25)) 4294967295))
+           (x1 (fxand (fx+ x1 x5) 4294967295)) (x13 (fxxor x13 x1)) (x13 (fxand (fxor (fxshl x13 16) (fxshr x13 16)) 4294967295))
+           (x9 (fxand (fx+ x9 x13) 4294967295)) (x5 (fxxor x5 x9)) (x5 (fxand (fxor (fxshl x5 12) (fxshr x5 20)) 4294967295))
+           (x1 (fxand (fx+ x1 x5) 4294967295)) (x13 (fxxor x13 x1)) (x13 (fxand (fxor (fxshl x13 8) (fxshr x13 24)) 4294967295))
+           (x9 (fxand (fx+ x9 x13) 4294967295)) (x5 (fxxor x5 x9)) (x5 (fxand (fxor (fxshl x5 7) (fxshr x5 25)) 4294967295))
+           (x2 (fxand (fx+ x2 x6) 4294967295)) (x14 (fxxor x14 x2)) (x14 (fxand (fxor (fxshl x14 16) (fxshr x14 16)) 4294967295))
+           (x10 (fxand (fx+ x10 x14) 4294967295)) (x6 (fxxor x6 x10)) (x6 (fxand (fxor (fxshl x6 12) (fxshr x6 20)) 4294967295))
+           (x2 (fxand (fx+ x2 x6) 4294967295)) (x14 (fxxor x14 x2)) (x14 (fxand (fxor (fxshl x14 8) (fxshr x14 24)) 4294967295))
+           (x10 (fxand (fx+ x10 x14) 4294967295)) (x6 (fxxor x6 x10)) (x6 (fxand (fxor (fxshl x6 7) (fxshr x6 25)) 4294967295))
+           (x3 (fxand (fx+ x3 x7) 4294967295)) (x15 (fxxor x15 x3)) (x15 (fxand (fxor (fxshl x15 16) (fxshr x15 16)) 4294967295))
+           (x11 (fxand (fx+ x11 x15) 4294967295)) (x7 (fxxor x7 x11)) (x7 (fxand (fxor (fxshl x7 12) (fxshr x7 20)) 4294967295))
+           (x3 (fxand (fx+ x3 x7) 4294967295)) (x15 (fxxor x15 x3)) (x15 (fxand (fxor (fxshl x15 8) (fxshr x15 24)) 4294967295))
+           (x11 (fxand (fx+ x11 x15) 4294967295)) (x7 (fxxor x7 x11)) (x7 (fxand (fxor (fxshl x7 7) (fxshr x7 25)) 4294967295))
+           (x0 (fxand (fx+ x0 x5) 4294967295)) (x15 (fxxor x15 x0)) (x15 (fxand (fxor (fxshl x15 16) (fxshr x15 16)) 4294967295))
+           (x10 (fxand (fx+ x10 x15) 4294967295)) (x5 (fxxor x5 x10)) (x5 (fxand (fxor (fxshl x5 12) (fxshr x5 20)) 4294967295))
+           (x0 (fxand (fx+ x0 x5) 4294967295)) (x15 (fxxor x15 x0)) (x15 (fxand (fxor (fxshl x15 8) (fxshr x15 24)) 4294967295))
+           (x10 (fxand (fx+ x10 x15) 4294967295)) (x5 (fxxor x5 x10)) (x5 (fxand (fxor (fxshl x5 7) (fxshr x5 25)) 4294967295))
+           (x1 (fxand (fx+ x1 x6) 4294967295)) (x12 (fxxor x12 x1)) (x12 (fxand (fxor (fxshl x12 16) (fxshr x12 16)) 4294967295))
+           (x11 (fxand (fx+ x11 x12) 4294967295)) (x6 (fxxor x6 x11)) (x6 (fxand (fxor (fxshl x6 12) (fxshr x6 20)) 4294967295))
+           (x1 (fxand (fx+ x1 x6) 4294967295)) (x12 (fxxor x12 x1)) (x12 (fxand (fxor (fxshl x12 8) (fxshr x12 24)) 4294967295))
+           (x11 (fxand (fx+ x11 x12) 4294967295)) (x6 (fxxor x6 x11)) (x6 (fxand (fxor (fxshl x6 7) (fxshr x6 25)) 4294967295))
+           (x2 (fxand (fx+ x2 x7) 4294967295)) (x13 (fxxor x13 x2)) (x13 (fxand (fxor (fxshl x13 16) (fxshr x13 16)) 4294967295))
+           (x8 (fxand (fx+ x8 x13) 4294967295)) (x7 (fxxor x7 x8)) (x7 (fxand (fxor (fxshl x7 12) (fxshr x7 20)) 4294967295))
+           (x2 (fxand (fx+ x2 x7) 4294967295)) (x13 (fxxor x13 x2)) (x13 (fxand (fxor (fxshl x13 8) (fxshr x13 24)) 4294967295))
+           (x8 (fxand (fx+ x8 x13) 4294967295)) (x7 (fxxor x7 x8)) (x7 (fxand (fxor (fxshl x7 7) (fxshr x7 25)) 4294967295))
+           (x3 (fxand (fx+ x3 x4) 4294967295)) (x14 (fxxor x14 x3)) (x14 (fxand (fxor (fxshl x14 16) (fxshr x14 16)) 4294967295))
+           (x9 (fxand (fx+ x9 x14) 4294967295)) (x4 (fxxor x4 x9)) (x4 (fxand (fxor (fxshl x4 12) (fxshr x4 20)) 4294967295))
+           (x3 (fxand (fx+ x3 x4) 4294967295)) (x14 (fxxor x14 x3)) (x14 (fxand (fxor (fxshl x14 8) (fxshr x14 24)) 4294967295))
+           (x9 (fxand (fx+ x9 x14) 4294967295)) (x4 (fxxor x4 x9)) (x4 (fxand (fxor (fxshl x4 7) (fxshr x4 25)) 4294967295))
+           (x0 (fxand (fx+ x0 x4) 4294967295)) (x12 (fxxor x12 x0)) (x12 (fxand (fxor (fxshl x12 16) (fxshr x12 16)) 4294967295))
+           (x8 (fxand (fx+ x8 x12) 4294967295)) (x4 (fxxor x4 x8)) (x4 (fxand (fxor (fxshl x4 12) (fxshr x4 20)) 4294967295))
+           (x0 (fxand (fx+ x0 x4) 4294967295)) (x12 (fxxor x12 x0)) (x12 (fxand (fxor (fxshl x12 8) (fxshr x12 24)) 4294967295))
+           (x8 (fxand (fx+ x8 x12) 4294967295)) (x4 (fxxor x4 x8)) (x4 (fxand (fxor (fxshl x4 7) (fxshr x4 25)) 4294967295))
+           (x1 (fxand (fx+ x1 x5) 4294967295)) (x13 (fxxor x13 x1)) (x13 (fxand (fxor (fxshl x13 16) (fxshr x13 16)) 4294967295))
+           (x9 (fxand (fx+ x9 x13) 4294967295)) (x5 (fxxor x5 x9)) (x5 (fxand (fxor (fxshl x5 12) (fxshr x5 20)) 4294967295))
+           (x1 (fxand (fx+ x1 x5) 4294967295)) (x13 (fxxor x13 x1)) (x13 (fxand (fxor (fxshl x13 8) (fxshr x13 24)) 4294967295))
+           (x9 (fxand (fx+ x9 x13) 4294967295)) (x5 (fxxor x5 x9)) (x5 (fxand (fxor (fxshl x5 7) (fxshr x5 25)) 4294967295))
+           (x2 (fxand (fx+ x2 x6) 4294967295)) (x14 (fxxor x14 x2)) (x14 (fxand (fxor (fxshl x14 16) (fxshr x14 16)) 4294967295))
+           (x10 (fxand (fx+ x10 x14) 4294967295)) (x6 (fxxor x6 x10)) (x6 (fxand (fxor (fxshl x6 12) (fxshr x6 20)) 4294967295))
+           (x2 (fxand (fx+ x2 x6) 4294967295)) (x14 (fxxor x14 x2)) (x14 (fxand (fxor (fxshl x14 8) (fxshr x14 24)) 4294967295))
+           (x10 (fxand (fx+ x10 x14) 4294967295)) (x6 (fxxor x6 x10)) (x6 (fxand (fxor (fxshl x6 7) (fxshr x6 25)) 4294967295))
+           (x3 (fxand (fx+ x3 x7) 4294967295)) (x15 (fxxor x15 x3)) (x15 (fxand (fxor (fxshl x15 16) (fxshr x15 16)) 4294967295))
+           (x11 (fxand (fx+ x11 x15) 4294967295)) (x7 (fxxor x7 x11)) (x7 (fxand (fxor (fxshl x7 12) (fxshr x7 20)) 4294967295))
+           (x3 (fxand (fx+ x3 x7) 4294967295)) (x15 (fxxor x15 x3)) (x15 (fxand (fxor (fxshl x15 8) (fxshr x15 24)) 4294967295))
+           (x11 (fxand (fx+ x11 x15) 4294967295)) (x7 (fxxor x7 x11)) (x7 (fxand (fxor (fxshl x7 7) (fxshr x7 25)) 4294967295))
+           (x0 (fxand (fx+ x0 x5) 4294967295)) (x15 (fxxor x15 x0)) (x15 (fxand (fxor (fxshl x15 16) (fxshr x15 16)) 4294967295))
+           (x10 (fxand (fx+ x10 x15) 4294967295)) (x5 (fxxor x5 x10)) (x5 (fxand (fxor (fxshl x5 12) (fxshr x5 20)) 4294967295))
+           (x0 (fxand (fx+ x0 x5) 4294967295)) (x15 (fxxor x15 x0)) (x15 (fxand (fxor (fxshl x15 8) (fxshr x15 24)) 4294967295))
+           (x10 (fxand (fx+ x10 x15) 4294967295)) (x5 (fxxor x5 x10)) (x5 (fxand (fxor (fxshl x5 7) (fxshr x5 25)) 4294967295))
+           (x1 (fxand (fx+ x1 x6) 4294967295)) (x12 (fxxor x12 x1)) (x12 (fxand (fxor (fxshl x12 16) (fxshr x12 16)) 4294967295))
+           (x11 (fxand (fx+ x11 x12) 4294967295)) (x6 (fxxor x6 x11)) (x6 (fxand (fxor (fxshl x6 12) (fxshr x6 20)) 4294967295))
+           (x1 (fxand (fx+ x1 x6) 4294967295)) (x12 (fxxor x12 x1)) (x12 (fxand (fxor (fxshl x12 8) (fxshr x12 24)) 4294967295))
+           (x11 (fxand (fx+ x11 x12) 4294967295)) (x6 (fxxor x6 x11)) (x6 (fxand (fxor (fxshl x6 7) (fxshr x6 25)) 4294967295))
+           (x2 (fxand (fx+ x2 x7) 4294967295)) (x13 (fxxor x13 x2)) (x13 (fxand (fxor (fxshl x13 16) (fxshr x13 16)) 4294967295))
+           (x8 (fxand (fx+ x8 x13) 4294967295)) (x7 (fxxor x7 x8)) (x7 (fxand (fxor (fxshl x7 12) (fxshr x7 20)) 4294967295))
+           (x2 (fxand (fx+ x2 x7) 4294967295)) (x13 (fxxor x13 x2)) (x13 (fxand (fxor (fxshl x13 8) (fxshr x13 24)) 4294967295))
+           (x8 (fxand (fx+ x8 x13) 4294967295)) (x7 (fxxor x7 x8)) (x7 (fxand (fxor (fxshl x7 7) (fxshr x7 25)) 4294967295))
+           (x3 (fxand (fx+ x3 x4) 4294967295)) (x14 (fxxor x14 x3)) (x14 (fxand (fxor (fxshl x14 16) (fxshr x14 16)) 4294967295))
+           (x9 (fxand (fx+ x9 x14) 4294967295)) (x4 (fxxor x4 x9)) (x4 (fxand (fxor (fxshl x4 12) (fxshr x4 20)) 4294967295))
+           (x3 (fxand (fx+ x3 x4) 4294967295)) (x14 (fxxor x14 x3)) (x14 (fxand (fxor (fxshl x14 8) (fxshr x14 24)) 4294967295))
+           (x9 (fxand (fx+ x9 x14) 4294967295)) (x4 (fxxor x4 x9)) (x4 (fxand (fxor (fxshl x4 7) (fxshr x4 25)) 4294967295))
+           (x0 (fxand (fx+ x0 x4) 4294967295)) (x12 (fxxor x12 x0)) (x12 (fxand (fxor (fxshl x12 16) (fxshr x12 16)) 4294967295))
+           (x8 (fxand (fx+ x8 x12) 4294967295)) (x4 (fxxor x4 x8)) (x4 (fxand (fxor (fxshl x4 12) (fxshr x4 20)) 4294967295))
+           (x0 (fxand (fx+ x0 x4) 4294967295)) (x12 (fxxor x12 x0)) (x12 (fxand (fxor (fxshl x12 8) (fxshr x12 24)) 4294967295))
+           (x8 (fxand (fx+ x8 x12) 4294967295)) (x4 (fxxor x4 x8)) (x4 (fxand (fxor (fxshl x4 7) (fxshr x4 25)) 4294967295))
+           (x1 (fxand (fx+ x1 x5) 4294967295)) (x13 (fxxor x13 x1)) (x13 (fxand (fxor (fxshl x13 16) (fxshr x13 16)) 4294967295))
+           (x9 (fxand (fx+ x9 x13) 4294967295)) (x5 (fxxor x5 x9)) (x5 (fxand (fxor (fxshl x5 12) (fxshr x5 20)) 4294967295))
+           (x1 (fxand (fx+ x1 x5) 4294967295)) (x13 (fxxor x13 x1)) (x13 (fxand (fxor (fxshl x13 8) (fxshr x13 24)) 4294967295))
+           (x9 (fxand (fx+ x9 x13) 4294967295)) (x5 (fxxor x5 x9)) (x5 (fxand (fxor (fxshl x5 7) (fxshr x5 25)) 4294967295))
+           (x2 (fxand (fx+ x2 x6) 4294967295)) (x14 (fxxor x14 x2)) (x14 (fxand (fxor (fxshl x14 16) (fxshr x14 16)) 4294967295))
+           (x10 (fxand (fx+ x10 x14) 4294967295)) (x6 (fxxor x6 x10)) (x6 (fxand (fxor (fxshl x6 12) (fxshr x6 20)) 4294967295))
+           (x2 (fxand (fx+ x2 x6) 4294967295)) (x14 (fxxor x14 x2)) (x14 (fxand (fxor (fxshl x14 8) (fxshr x14 24)) 4294967295))
+           (x10 (fxand (fx+ x10 x14) 4294967295)) (x6 (fxxor x6 x10)) (x6 (fxand (fxor (fxshl x6 7) (fxshr x6 25)) 4294967295))
+           (x3 (fxand (fx+ x3 x7) 4294967295)) (x15 (fxxor x15 x3)) (x15 (fxand (fxor (fxshl x15 16) (fxshr x15 16)) 4294967295))
+           (x11 (fxand (fx+ x11 x15) 4294967295)) (x7 (fxxor x7 x11)) (x7 (fxand (fxor (fxshl x7 12) (fxshr x7 20)) 4294967295))
+           (x3 (fxand (fx+ x3 x7) 4294967295)) (x15 (fxxor x15 x3)) (x15 (fxand (fxor (fxshl x15 8) (fxshr x15 24)) 4294967295))
+           (x11 (fxand (fx+ x11 x15) 4294967295)) (x7 (fxxor x7 x11)) (x7 (fxand (fxor (fxshl x7 7) (fxshr x7 25)) 4294967295))
+           (x0 (fxand (fx+ x0 x5) 4294967295)) (x15 (fxxor x15 x0)) (x15 (fxand (fxor (fxshl x15 16) (fxshr x15 16)) 4294967295))
+           (x10 (fxand (fx+ x10 x15) 4294967295)) (x5 (fxxor x5 x10)) (x5 (fxand (fxor (fxshl x5 12) (fxshr x5 20)) 4294967295))
+           (x0 (fxand (fx+ x0 x5) 4294967295)) (x15 (fxxor x15 x0)) (x15 (fxand (fxor (fxshl x15 8) (fxshr x15 24)) 4294967295))
+           (x10 (fxand (fx+ x10 x15) 4294967295)) (x5 (fxxor x5 x10)) (x5 (fxand (fxor (fxshl x5 7) (fxshr x5 25)) 4294967295))
+           (x1 (fxand (fx+ x1 x6) 4294967295)) (x12 (fxxor x12 x1)) (x12 (fxand (fxor (fxshl x12 16) (fxshr x12 16)) 4294967295))
+           (x11 (fxand (fx+ x11 x12) 4294967295)) (x6 (fxxor x6 x11)) (x6 (fxand (fxor (fxshl x6 12) (fxshr x6 20)) 4294967295))
+           (x1 (fxand (fx+ x1 x6) 4294967295)) (x12 (fxxor x12 x1)) (x12 (fxand (fxor (fxshl x12 8) (fxshr x12 24)) 4294967295))
+           (x11 (fxand (fx+ x11 x12) 4294967295)) (x6 (fxxor x6 x11)) (x6 (fxand (fxor (fxshl x6 7) (fxshr x6 25)) 4294967295))
+           (x2 (fxand (fx+ x2 x7) 4294967295)) (x13 (fxxor x13 x2)) (x13 (fxand (fxor (fxshl x13 16) (fxshr x13 16)) 4294967295))
+           (x8 (fxand (fx+ x8 x13) 4294967295)) (x7 (fxxor x7 x8)) (x7 (fxand (fxor (fxshl x7 12) (fxshr x7 20)) 4294967295))
+           (x2 (fxand (fx+ x2 x7) 4294967295)) (x13 (fxxor x13 x2)) (x13 (fxand (fxor (fxshl x13 8) (fxshr x13 24)) 4294967295))
+           (x8 (fxand (fx+ x8 x13) 4294967295)) (x7 (fxxor x7 x8)) (x7 (fxand (fxor (fxshl x7 7) (fxshr x7 25)) 4294967295))
+           (x3 (fxand (fx+ x3 x4) 4294967295)) (x14 (fxxor x14 x3)) (x14 (fxand (fxor (fxshl x14 16) (fxshr x14 16)) 4294967295))
+           (x9 (fxand (fx+ x9 x14) 4294967295)) (x4 (fxxor x4 x9)) (x4 (fxand (fxor (fxshl x4 12) (fxshr x4 20)) 4294967295))
+           (x3 (fxand (fx+ x3 x4) 4294967295)) (x14 (fxxor x14 x3)) (x14 (fxand (fxor (fxshl x14 8) (fxshr x14 24)) 4294967295))
+           (x9 (fxand (fx+ x9 x14) 4294967295)) (x4 (fxxor x4 x9)) (x4 (fxand (fxor (fxshl x4 7) (fxshr x4 25)) 4294967295))
+           (x0 (fxand (fx+ x0 x4) 4294967295)) (x12 (fxxor x12 x0)) (x12 (fxand (fxor (fxshl x12 16) (fxshr x12 16)) 4294967295))
+           (x8 (fxand (fx+ x8 x12) 4294967295)) (x4 (fxxor x4 x8)) (x4 (fxand (fxor (fxshl x4 12) (fxshr x4 20)) 4294967295))
+           (x0 (fxand (fx+ x0 x4) 4294967295)) (x12 (fxxor x12 x0)) (x12 (fxand (fxor (fxshl x12 8) (fxshr x12 24)) 4294967295))
+           (x8 (fxand (fx+ x8 x12) 4294967295)) (x4 (fxxor x4 x8)) (x4 (fxand (fxor (fxshl x4 7) (fxshr x4 25)) 4294967295))
+           (x1 (fxand (fx+ x1 x5) 4294967295)) (x13 (fxxor x13 x1)) (x13 (fxand (fxor (fxshl x13 16) (fxshr x13 16)) 4294967295))
+           (x9 (fxand (fx+ x9 x13) 4294967295)) (x5 (fxxor x5 x9)) (x5 (fxand (fxor (fxshl x5 12) (fxshr x5 20)) 4294967295))
+           (x1 (fxand (fx+ x1 x5) 4294967295)) (x13 (fxxor x13 x1)) (x13 (fxand (fxor (fxshl x13 8) (fxshr x13 24)) 4294967295))
+           (x9 (fxand (fx+ x9 x13) 4294967295)) (x5 (fxxor x5 x9)) (x5 (fxand (fxor (fxshl x5 7) (fxshr x5 25)) 4294967295))
+           (x2 (fxand (fx+ x2 x6) 4294967295)) (x14 (fxxor x14 x2)) (x14 (fxand (fxor (fxshl x14 16) (fxshr x14 16)) 4294967295))
+           (x10 (fxand (fx+ x10 x14) 4294967295)) (x6 (fxxor x6 x10)) (x6 (fxand (fxor (fxshl x6 12) (fxshr x6 20)) 4294967295))
+           (x2 (fxand (fx+ x2 x6) 4294967295)) (x14 (fxxor x14 x2)) (x14 (fxand (fxor (fxshl x14 8) (fxshr x14 24)) 4294967295))
+           (x10 (fxand (fx+ x10 x14) 4294967295)) (x6 (fxxor x6 x10)) (x6 (fxand (fxor (fxshl x6 7) (fxshr x6 25)) 4294967295))
+           (x3 (fxand (fx+ x3 x7) 4294967295)) (x15 (fxxor x15 x3)) (x15 (fxand (fxor (fxshl x15 16) (fxshr x15 16)) 4294967295))
+           (x11 (fxand (fx+ x11 x15) 4294967295)) (x7 (fxxor x7 x11)) (x7 (fxand (fxor (fxshl x7 12) (fxshr x7 20)) 4294967295))
+           (x3 (fxand (fx+ x3 x7) 4294967295)) (x15 (fxxor x15 x3)) (x15 (fxand (fxor (fxshl x15 8) (fxshr x15 24)) 4294967295))
+           (x11 (fxand (fx+ x11 x15) 4294967295)) (x7 (fxxor x7 x11)) (x7 (fxand (fxor (fxshl x7 7) (fxshr x7 25)) 4294967295))
+           (x0 (fxand (fx+ x0 x5) 4294967295)) (x15 (fxxor x15 x0)) (x15 (fxand (fxor (fxshl x15 16) (fxshr x15 16)) 4294967295))
+           (x10 (fxand (fx+ x10 x15) 4294967295)) (x5 (fxxor x5 x10)) (x5 (fxand (fxor (fxshl x5 12) (fxshr x5 20)) 4294967295))
+           (x0 (fxand (fx+ x0 x5) 4294967295)) (x15 (fxxor x15 x0)) (x15 (fxand (fxor (fxshl x15 8) (fxshr x15 24)) 4294967295))
+           (x10 (fxand (fx+ x10 x15) 4294967295)) (x5 (fxxor x5 x10)) (x5 (fxand (fxor (fxshl x5 7) (fxshr x5 25)) 4294967295))
+           (x1 (fxand (fx+ x1 x6) 4294967295)) (x12 (fxxor x12 x1)) (x12 (fxand (fxor (fxshl x12 16) (fxshr x12 16)) 4294967295))
+           (x11 (fxand (fx+ x11 x12) 4294967295)) (x6 (fxxor x6 x11)) (x6 (fxand (fxor (fxshl x6 12) (fxshr x6 20)) 4294967295))
+           (x1 (fxand (fx+ x1 x6) 4294967295)) (x12 (fxxor x12 x1)) (x12 (fxand (fxor (fxshl x12 8) (fxshr x12 24)) 4294967295))
+           (x11 (fxand (fx+ x11 x12) 4294967295)) (x6 (fxxor x6 x11)) (x6 (fxand (fxor (fxshl x6 7) (fxshr x6 25)) 4294967295))
+           (x2 (fxand (fx+ x2 x7) 4294967295)) (x13 (fxxor x13 x2)) (x13 (fxand (fxor (fxshl x13 16) (fxshr x13 16)) 4294967295))
+           (x8 (fxand (fx+ x8 x13) 4294967295)) (x7 (fxxor x7 x8)) (x7 (fxand (fxor (fxshl x7 12) (fxshr x7 20)) 4294967295))
+           (x2 (fxand (fx+ x2 x7) 4294967295)) (x13 (fxxor x13 x2)) (x13 (fxand (fxor (fxshl x13 8) (fxshr x13 24)) 4294967295))
+           (x8 (fxand (fx+ x8 x13) 4294967295)) (x7 (fxxor x7 x8)) (x7 (fxand (fxor (fxshl x7 7) (fxshr x7 25)) 4294967295))
+           (x3 (fxand (fx+ x3 x4) 4294967295)) (x14 (fxxor x14 x3)) (x14 (fxand (fxor (fxshl x14 16) (fxshr x14 16)) 4294967295))
+           (x9 (fxand (fx+ x9 x14) 4294967295)) (x4 (fxxor x4 x9)) (x4 (fxand (fxor (fxshl x4 12) (fxshr x4 20)) 4294967295))
+           (x3 (fxand (fx+ x3 x4) 4294967295)) (x14 (fxxor x14 x3)) (x14 (fxand (fxor (fxshl x14 8) (fxshr x14 24)) 4294967295))
+           (x9 (fxand (fx+ x9 x14) 4294967295)) (x4 (fxxor x4 x9)) (x4 (fxand (fxor (fxshl x4 7) (fxshr x4 25)) 4294967295))
+           (x0 (fxand (fx+ x0 x4) 4294967295)) (x12 (fxxor x12 x0)) (x12 (fxand (fxor (fxshl x12 16) (fxshr x12 16)) 4294967295))
+           (x8 (fxand (fx+ x8 x12) 4294967295)) (x4 (fxxor x4 x8)) (x4 (fxand (fxor (fxshl x4 12) (fxshr x4 20)) 4294967295))
+           (x0 (fxand (fx+ x0 x4) 4294967295)) (x12 (fxxor x12 x0)) (x12 (fxand (fxor (fxshl x12 8) (fxshr x12 24)) 4294967295))
+           (x8 (fxand (fx+ x8 x12) 4294967295)) (x4 (fxxor x4 x8)) (x4 (fxand (fxor (fxshl x4 7) (fxshr x4 25)) 4294967295))
+           (x1 (fxand (fx+ x1 x5) 4294967295)) (x13 (fxxor x13 x1)) (x13 (fxand (fxor (fxshl x13 16) (fxshr x13 16)) 4294967295))
+           (x9 (fxand (fx+ x9 x13) 4294967295)) (x5 (fxxor x5 x9)) (x5 (fxand (fxor (fxshl x5 12) (fxshr x5 20)) 4294967295))
+           (x1 (fxand (fx+ x1 x5) 4294967295)) (x13 (fxxor x13 x1)) (x13 (fxand (fxor (fxshl x13 8) (fxshr x13 24)) 4294967295))
+           (x9 (fxand (fx+ x9 x13) 4294967295)) (x5 (fxxor x5 x9)) (x5 (fxand (fxor (fxshl x5 7) (fxshr x5 25)) 4294967295))
+           (x2 (fxand (fx+ x2 x6) 4294967295)) (x14 (fxxor x14 x2)) (x14 (fxand (fxor (fxshl x14 16) (fxshr x14 16)) 4294967295))
+           (x10 (fxand (fx+ x10 x14) 4294967295)) (x6 (fxxor x6 x10)) (x6 (fxand (fxor (fxshl x6 12) (fxshr x6 20)) 4294967295))
+           (x2 (fxand (fx+ x2 x6) 4294967295)) (x14 (fxxor x14 x2)) (x14 (fxand (fxor (fxshl x14 8) (fxshr x14 24)) 4294967295))
+           (x10 (fxand (fx+ x10 x14) 4294967295)) (x6 (fxxor x6 x10)) (x6 (fxand (fxor (fxshl x6 7) (fxshr x6 25)) 4294967295))
+           (x3 (fxand (fx+ x3 x7) 4294967295)) (x15 (fxxor x15 x3)) (x15 (fxand (fxor (fxshl x15 16) (fxshr x15 16)) 4294967295))
+           (x11 (fxand (fx+ x11 x15) 4294967295)) (x7 (fxxor x7 x11)) (x7 (fxand (fxor (fxshl x7 12) (fxshr x7 20)) 4294967295))
+           (x3 (fxand (fx+ x3 x7) 4294967295)) (x15 (fxxor x15 x3)) (x15 (fxand (fxor (fxshl x15 8) (fxshr x15 24)) 4294967295))
+           (x11 (fxand (fx+ x11 x15) 4294967295)) (x7 (fxxor x7 x11)) (x7 (fxand (fxor (fxshl x7 7) (fxshr x7 25)) 4294967295))
+           (x0 (fxand (fx+ x0 x5) 4294967295)) (x15 (fxxor x15 x0)) (x15 (fxand (fxor (fxshl x15 16) (fxshr x15 16)) 4294967295))
+           (x10 (fxand (fx+ x10 x15) 4294967295)) (x5 (fxxor x5 x10)) (x5 (fxand (fxor (fxshl x5 12) (fxshr x5 20)) 4294967295))
+           (x0 (fxand (fx+ x0 x5) 4294967295)) (x15 (fxxor x15 x0)) (x15 (fxand (fxor (fxshl x15 8) (fxshr x15 24)) 4294967295))
+           (x10 (fxand (fx+ x10 x15) 4294967295)) (x5 (fxxor x5 x10)) (x5 (fxand (fxor (fxshl x5 7) (fxshr x5 25)) 4294967295))
+           (x1 (fxand (fx+ x1 x6) 4294967295)) (x12 (fxxor x12 x1)) (x12 (fxand (fxor (fxshl x12 16) (fxshr x12 16)) 4294967295))
+           (x11 (fxand (fx+ x11 x12) 4294967295)) (x6 (fxxor x6 x11)) (x6 (fxand (fxor (fxshl x6 12) (fxshr x6 20)) 4294967295))
+           (x1 (fxand (fx+ x1 x6) 4294967295)) (x12 (fxxor x12 x1)) (x12 (fxand (fxor (fxshl x12 8) (fxshr x12 24)) 4294967295))
+           (x11 (fxand (fx+ x11 x12) 4294967295)) (x6 (fxxor x6 x11)) (x6 (fxand (fxor (fxshl x6 7) (fxshr x6 25)) 4294967295))
+           (x2 (fxand (fx+ x2 x7) 4294967295)) (x13 (fxxor x13 x2)) (x13 (fxand (fxor (fxshl x13 16) (fxshr x13 16)) 4294967295))
+           (x8 (fxand (fx+ x8 x13) 4294967295)) (x7 (fxxor x7 x8)) (x7 (fxand (fxor (fxshl x7 12) (fxshr x7 20)) 4294967295))
+           (x2 (fxand (fx+ x2 x7) 4294967295)) (x13 (fxxor x13 x2)) (x13 (fxand (fxor (fxshl x13 8) (fxshr x13 24)) 4294967295))
+           (x8 (fxand (fx+ x8 x13) 4294967295)) (x7 (fxxor x7 x8)) (x7 (fxand (fxor (fxshl x7 7) (fxshr x7 25)) 4294967295))
+           (x3 (fxand (fx+ x3 x4) 4294967295)) (x14 (fxxor x14 x3)) (x14 (fxand (fxor (fxshl x14 16) (fxshr x14 16)) 4294967295))
+           (x9 (fxand (fx+ x9 x14) 4294967295)) (x4 (fxxor x4 x9)) (x4 (fxand (fxor (fxshl x4 12) (fxshr x4 20)) 4294967295))
+           (x3 (fxand (fx+ x3 x4) 4294967295)) (x14 (fxxor x14 x3)) (x14 (fxand (fxor (fxshl x14 8) (fxshr x14 24)) 4294967295))
+           (x9 (fxand (fx+ x9 x14) 4294967295)) (x4 (fxxor x4 x9)) (x4 (fxand (fxor (fxshl x4 7) (fxshr x4 25)) 4294967295))
+           (x0 (fxand (fx+ x0 x4) 4294967295)) (x12 (fxxor x12 x0)) (x12 (fxand (fxor (fxshl x12 16) (fxshr x12 16)) 4294967295))
+           (x8 (fxand (fx+ x8 x12) 4294967295)) (x4 (fxxor x4 x8)) (x4 (fxand (fxor (fxshl x4 12) (fxshr x4 20)) 4294967295))
+           (x0 (fxand (fx+ x0 x4) 4294967295)) (x12 (fxxor x12 x0)) (x12 (fxand (fxor (fxshl x12 8) (fxshr x12 24)) 4294967295))
+           (x8 (fxand (fx+ x8 x12) 4294967295)) (x4 (fxxor x4 x8)) (x4 (fxand (fxor (fxshl x4 7) (fxshr x4 25)) 4294967295))
+           (x1 (fxand (fx+ x1 x5) 4294967295)) (x13 (fxxor x13 x1)) (x13 (fxand (fxor (fxshl x13 16) (fxshr x13 16)) 4294967295))
+           (x9 (fxand (fx+ x9 x13) 4294967295)) (x5 (fxxor x5 x9)) (x5 (fxand (fxor (fxshl x5 12) (fxshr x5 20)) 4294967295))
+           (x1 (fxand (fx+ x1 x5) 4294967295)) (x13 (fxxor x13 x1)) (x13 (fxand (fxor (fxshl x13 8) (fxshr x13 24)) 4294967295))
+           (x9 (fxand (fx+ x9 x13) 4294967295)) (x5 (fxxor x5 x9)) (x5 (fxand (fxor (fxshl x5 7) (fxshr x5 25)) 4294967295))
+           (x2 (fxand (fx+ x2 x6) 4294967295)) (x14 (fxxor x14 x2)) (x14 (fxand (fxor (fxshl x14 16) (fxshr x14 16)) 4294967295))
+           (x10 (fxand (fx+ x10 x14) 4294967295)) (x6 (fxxor x6 x10)) (x6 (fxand (fxor (fxshl x6 12) (fxshr x6 20)) 4294967295))
+           (x2 (fxand (fx+ x2 x6) 4294967295)) (x14 (fxxor x14 x2)) (x14 (fxand (fxor (fxshl x14 8) (fxshr x14 24)) 4294967295))
+           (x10 (fxand (fx+ x10 x14) 4294967295)) (x6 (fxxor x6 x10)) (x6 (fxand (fxor (fxshl x6 7) (fxshr x6 25)) 4294967295))
+           (x3 (fxand (fx+ x3 x7) 4294967295)) (x15 (fxxor x15 x3)) (x15 (fxand (fxor (fxshl x15 16) (fxshr x15 16)) 4294967295))
+           (x11 (fxand (fx+ x11 x15) 4294967295)) (x7 (fxxor x7 x11)) (x7 (fxand (fxor (fxshl x7 12) (fxshr x7 20)) 4294967295))
+           (x3 (fxand (fx+ x3 x7) 4294967295)) (x15 (fxxor x15 x3)) (x15 (fxand (fxor (fxshl x15 8) (fxshr x15 24)) 4294967295))
+           (x11 (fxand (fx+ x11 x15) 4294967295)) (x7 (fxxor x7 x11)) (x7 (fxand (fxor (fxshl x7 7) (fxshr x7 25)) 4294967295))
+           (x0 (fxand (fx+ x0 x5) 4294967295)) (x15 (fxxor x15 x0)) (x15 (fxand (fxor (fxshl x15 16) (fxshr x15 16)) 4294967295))
+           (x10 (fxand (fx+ x10 x15) 4294967295)) (x5 (fxxor x5 x10)) (x5 (fxand (fxor (fxshl x5 12) (fxshr x5 20)) 4294967295))
+           (x0 (fxand (fx+ x0 x5) 4294967295)) (x15 (fxxor x15 x0)) (x15 (fxand (fxor (fxshl x15 8) (fxshr x15 24)) 4294967295))
+           (x10 (fxand (fx+ x10 x15) 4294967295)) (x5 (fxxor x5 x10)) (x5 (fxand (fxor (fxshl x5 7) (fxshr x5 25)) 4294967295))
+           (x1 (fxand (fx+ x1 x6) 4294967295)) (x12 (fxxor x12 x1)) (x12 (fxand (fxor (fxshl x12 16) (fxshr x12 16)) 4294967295))
+           (x11 (fxand (fx+ x11 x12) 4294967295)) (x6 (fxxor x6 x11)) (x6 (fxand (fxor (fxshl x6 12) (fxshr x6 20)) 4294967295))
+           (x1 (fxand (fx+ x1 x6) 4294967295)) (x12 (fxxor x12 x1)) (x12 (fxand (fxor (fxshl x12 8) (fxshr x12 24)) 4294967295))
+           (x11 (fxand (fx+ x11 x12) 4294967295)) (x6 (fxxor x6 x11)) (x6 (fxand (fxor (fxshl x6 7) (fxshr x6 25)) 4294967295))
+           (x2 (fxand (fx+ x2 x7) 4294967295)) (x13 (fxxor x13 x2)) (x13 (fxand (fxor (fxshl x13 16) (fxshr x13 16)) 4294967295))
+           (x8 (fxand (fx+ x8 x13) 4294967295)) (x7 (fxxor x7 x8)) (x7 (fxand (fxor (fxshl x7 12) (fxshr x7 20)) 4294967295))
+           (x2 (fxand (fx+ x2 x7) 4294967295)) (x13 (fxxor x13 x2)) (x13 (fxand (fxor (fxshl x13 8) (fxshr x13 24)) 4294967295))
+           (x8 (fxand (fx+ x8 x13) 4294967295)) (x7 (fxxor x7 x8)) (x7 (fxand (fxor (fxshl x7 7) (fxshr x7 25)) 4294967295))
+           (x3 (fxand (fx+ x3 x4) 4294967295)) (x14 (fxxor x14 x3)) (x14 (fxand (fxor (fxshl x14 16) (fxshr x14 16)) 4294967295))
+           (x9 (fxand (fx+ x9 x14) 4294967295)) (x4 (fxxor x4 x9)) (x4 (fxand (fxor (fxshl x4 12) (fxshr x4 20)) 4294967295))
+           (x3 (fxand (fx+ x3 x4) 4294967295)) (x14 (fxxor x14 x3)) (x14 (fxand (fxor (fxshl x14 8) (fxshr x14 24)) 4294967295))
+           (x9 (fxand (fx+ x9 x14) 4294967295)) (x4 (fxxor x4 x9)) (x4 (fxand (fxor (fxshl x4 7) (fxshr x4 25)) 4294967295))
+           (x0 (fxand (fx+ x0 x4) 4294967295)) (x12 (fxxor x12 x0)) (x12 (fxand (fxor (fxshl x12 16) (fxshr x12 16)) 4294967295))
+           (x8 (fxand (fx+ x8 x12) 4294967295)) (x4 (fxxor x4 x8)) (x4 (fxand (fxor (fxshl x4 12) (fxshr x4 20)) 4294967295))
+           (x0 (fxand (fx+ x0 x4) 4294967295)) (x12 (fxxor x12 x0)) (x12 (fxand (fxor (fxshl x12 8) (fxshr x12 24)) 4294967295))
+           (x8 (fxand (fx+ x8 x12) 4294967295)) (x4 (fxxor x4 x8)) (x4 (fxand (fxor (fxshl x4 7) (fxshr x4 25)) 4294967295))
+           (x1 (fxand (fx+ x1 x5) 4294967295)) (x13 (fxxor x13 x1)) (x13 (fxand (fxor (fxshl x13 16) (fxshr x13 16)) 4294967295))
+           (x9 (fxand (fx+ x9 x13) 4294967295)) (x5 (fxxor x5 x9)) (x5 (fxand (fxor (fxshl x5 12) (fxshr x5 20)) 4294967295))
+           (x1 (fxand (fx+ x1 x5) 4294967295)) (x13 (fxxor x13 x1)) (x13 (fxand (fxor (fxshl x13 8) (fxshr x13 24)) 4294967295))
+           (x9 (fxand (fx+ x9 x13) 4294967295)) (x5 (fxxor x5 x9)) (x5 (fxand (fxor (fxshl x5 7) (fxshr x5 25)) 4294967295))
+           (x2 (fxand (fx+ x2 x6) 4294967295)) (x14 (fxxor x14 x2)) (x14 (fxand (fxor (fxshl x14 16) (fxshr x14 16)) 4294967295))
+           (x10 (fxand (fx+ x10 x14) 4294967295)) (x6 (fxxor x6 x10)) (x6 (fxand (fxor (fxshl x6 12) (fxshr x6 20)) 4294967295))
+           (x2 (fxand (fx+ x2 x6) 4294967295)) (x14 (fxxor x14 x2)) (x14 (fxand (fxor (fxshl x14 8) (fxshr x14 24)) 4294967295))
+           (x10 (fxand (fx+ x10 x14) 4294967295)) (x6 (fxxor x6 x10)) (x6 (fxand (fxor (fxshl x6 7) (fxshr x6 25)) 4294967295))
+           (x3 (fxand (fx+ x3 x7) 4294967295)) (x15 (fxxor x15 x3)) (x15 (fxand (fxor (fxshl x15 16) (fxshr x15 16)) 4294967295))
+           (x11 (fxand (fx+ x11 x15) 4294967295)) (x7 (fxxor x7 x11)) (x7 (fxand (fxor (fxshl x7 12) (fxshr x7 20)) 4294967295))
+           (x3 (fxand (fx+ x3 x7) 4294967295)) (x15 (fxxor x15 x3)) (x15 (fxand (fxor (fxshl x15 8) (fxshr x15 24)) 4294967295))
+           (x11 (fxand (fx+ x11 x15) 4294967295)) (x7 (fxxor x7 x11)) (x7 (fxand (fxor (fxshl x7 7) (fxshr x7 25)) 4294967295))
+           (x0 (fxand (fx+ x0 x5) 4294967295)) (x15 (fxxor x15 x0)) (x15 (fxand (fxor (fxshl x15 16) (fxshr x15 16)) 4294967295))
+           (x10 (fxand (fx+ x10 x15) 4294967295)) (x5 (fxxor x5 x10)) (x5 (fxand (fxor (fxshl x5 12) (fxshr x5 20)) 4294967295))
+           (x0 (fxand (fx+ x0 x5) 4294967295)) (x15 (fxxor x15 x0)) (x15 (fxand (fxor (fxshl x15 8) (fxshr x15 24)) 4294967295))
+           (x10 (fxand (fx+ x10 x15) 4294967295)) (x5 (fxxor x5 x10)) (x5 (fxand (fxor (fxshl x5 7) (fxshr x5 25)) 4294967295))
+           (x1 (fxand (fx+ x1 x6) 4294967295)) (x12 (fxxor x12 x1)) (x12 (fxand (fxor (fxshl x12 16) (fxshr x12 16)) 4294967295))
+           (x11 (fxand (fx+ x11 x12) 4294967295)) (x6 (fxxor x6 x11)) (x6 (fxand (fxor (fxshl x6 12) (fxshr x6 20)) 4294967295))
+           (x1 (fxand (fx+ x1 x6) 4294967295)) (x12 (fxxor x12 x1)) (x12 (fxand (fxor (fxshl x12 8) (fxshr x12 24)) 4294967295))
+           (x11 (fxand (fx+ x11 x12) 4294967295)) (x6 (fxxor x6 x11)) (x6 (fxand (fxor (fxshl x6 7) (fxshr x6 25)) 4294967295))
+           (x2 (fxand (fx+ x2 x7) 4294967295)) (x13 (fxxor x13 x2)) (x13 (fxand (fxor (fxshl x13 16) (fxshr x13 16)) 4294967295))
+           (x8 (fxand (fx+ x8 x13) 4294967295)) (x7 (fxxor x7 x8)) (x7 (fxand (fxor (fxshl x7 12) (fxshr x7 20)) 4294967295))
+           (x2 (fxand (fx+ x2 x7) 4294967295)) (x13 (fxxor x13 x2)) (x13 (fxand (fxor (fxshl x13 8) (fxshr x13 24)) 4294967295))
+           (x8 (fxand (fx+ x8 x13) 4294967295)) (x7 (fxxor x7 x8)) (x7 (fxand (fxor (fxshl x7 7) (fxshr x7 25)) 4294967295))
+           (x3 (fxand (fx+ x3 x4) 4294967295)) (x14 (fxxor x14 x3)) (x14 (fxand (fxor (fxshl x14 16) (fxshr x14 16)) 4294967295))
+           (x9 (fxand (fx+ x9 x14) 4294967295)) (x4 (fxxor x4 x9)) (x4 (fxand (fxor (fxshl x4 12) (fxshr x4 20)) 4294967295))
+           (x3 (fxand (fx+ x3 x4) 4294967295)) (x14 (fxxor x14 x3)) (x14 (fxand (fxor (fxshl x14 8) (fxshr x14 24)) 4294967295))
+           (x9 (fxand (fx+ x9 x14) 4294967295)) (x4 (fxxor x4 x9)) (x4 (fxand (fxor (fxshl x4 7) (fxshr x4 25)) 4294967295))
+           )
+      (cat (bytes-u32 (fxxor (fx+ x0 1634760805) (bytes-u32-at data off)))
+           (bytes-u32 (fxxor (fx+ x1 857760878) (bytes-u32-at data (fx+ off 4))))
+           (bytes-u32 (fxxor (fx+ x2 2036477234) (bytes-u32-at data (fx+ off 8))))
+           (bytes-u32 (fxxor (fx+ x3 1797285236) (bytes-u32-at data (fx+ off 12))))
+           (bytes-u32 (fxxor (fx+ x4 k0) (bytes-u32-at data (fx+ off 16))))
+           (bytes-u32 (fxxor (fx+ x5 k1) (bytes-u32-at data (fx+ off 20))))
+           (bytes-u32 (fxxor (fx+ x6 k2) (bytes-u32-at data (fx+ off 24))))
+           (bytes-u32 (fxxor (fx+ x7 k3) (bytes-u32-at data (fx+ off 28))))
+           (bytes-u32 (fxxor (fx+ x8 k4) (bytes-u32-at data (fx+ off 32))))
+           (bytes-u32 (fxxor (fx+ x9 k5) (bytes-u32-at data (fx+ off 36))))
+           (bytes-u32 (fxxor (fx+ x10 k6) (bytes-u32-at data (fx+ off 40))))
+           (bytes-u32 (fxxor (fx+ x11 k7) (bytes-u32-at data (fx+ off 44))))
+           (bytes-u32 (fxxor (fx+ x12 ctr) (bytes-u32-at data (fx+ off 48))))
+           (bytes-u32 (fxxor (fx+ x13 n0) (bytes-u32-at data (fx+ off 52))))
+           (bytes-u32 (fxxor (fx+ x14 n1) (bytes-u32-at data (fx+ off 56))))
+           (bytes-u32 (fxxor (fx+ x15 n2) (bytes-u32-at data (fx+ off 60)))))))
 
   ;; Produce a block after the caller has checked key, nonce and counter bounds.
   (def- chacha20-block-core ((key str) (counter i64) (nonce str)) -> str
-    (let ((kn (cc20-key-words key nonce)))
-      (cc20-block-bytes (cc20-mix kn counter) kn counter)))
+    (chacha20-xor64 key counter nonce (zero-bytes 64) 0))
 
   ;; Check the IETF key and nonce sizes and that the last block cannot wrap the 32-bit counter.
   (def- chacha20-inputs-ok ((key str) (ctr i64) (nonce str) (n i64)) -> bool
@@ -751,31 +1055,20 @@
     (if (chacha20-inputs-ok key counter nonce 64) (chacha20-block-core key counter nonce)
       (error "Invalid ChaCha20 key, nonce or counter")))
 
-  ;; XOR four stream bytes at a time, using byte-sized work only for the final short word.
-  (def- chacha20-xor-block ((data str) (block str) (off i64) (i i64) (n i64) (acc (list str))) -> (list str)
-    (cond
-      ((fx>= i n) acc)
-      ((fx<= (fx+ i 4) n)
-       (chacha20-xor-block data block (fx+ off 4) (fx+ i 4) n
-         (cons (bytes-u32 (fxxor (bytes-u32-at data off) (bytes-u32-at block i))) acc)))
-      (t (chacha20-xor-block data block (fx+ off 1) (fx+ i 1) n
-           (cons (bytes-byte (fxxor (byte data off) (byte block i))) acc)))))
-
-  ;; Encrypt/decrypt without slicing or copying each input block: full blocks XOR straight from the mixed words,
-  ;; and only a short final block is serialized first.
-  (def- chacha20-stream ((kn (vec i64 11)) (ctr i64) (data str) (off i64) (acc (list str))) -> str
-    (let ((rem (fx- (len data) off)))
+  ;; Encrypt/decrypt data[off..end) in place-read 64-byte blocks, one output string per block, joined once.
+  ;; Only a final partial block slices its input and keystream.
+  (def- chacha20-stream ((key str) (ctr i64) (nonce str) (data str) (off i64) (end i64) (acc (list str))) -> str
+    (let ((rem (fx- end off)))
       (cond
         ((fx<= rem 0) (bytes-concat (reverse acc)))
         ((fx>= rem 64)
-         (chacha20-stream kn (fx+ ctr 1) data (fx+ off 64) (cc20-xor-full data off (cc20-mix kn ctr) kn ctr acc)))
-        (t
-         (bytes-concat (reverse (chacha20-xor-block data (cc20-block-bytes (cc20-mix kn ctr) kn ctr) off 0 rem acc)))))))
+         (chacha20-stream key (fx+ ctr 1) nonce data (fx+ off 64) end (cons (chacha20-xor64 key ctr nonce data off) acc)))
+        (t (bytes-concat (reverse (cons (bytes-xor (sub data off end) (sub (chacha20-block-core key ctr nonce) 0 rem)) acc)))))))
 
   ;; Encrypt/decrypt a stream without ever reusing block counter zero on overflow.
   (def chacha20-encrypt ((key str) (counter i64) (nonce str) (plaintext str)) -> str
     (if (chacha20-inputs-ok key counter nonce (len plaintext))
-      (chacha20-stream (cc20-key-words key nonce) counter plaintext 0 nil)
+      (chacha20-stream key counter nonce plaintext 0 (len plaintext) nil)
       (error "Invalid ChaCha20 key, nonce or counter range")))
 
   ;; Finish Poly1305 by fully carrying, selecting h or h-p without a branch, and adding s.
@@ -800,80 +1093,84 @@
            (f3 (fx+ (fx+ (u32 (fxor (fxshr h3 18) (fxshl h4 8))) (bytes-u32-at key 28)) (fxshr f2 32))))
       (cat (bytes-u32 f0) (bytes-u32 f1) (bytes-u32 f2) (bytes-u32 f3))))
 
-  ;; Multiply and carry five 26-bit limbs; folding 2^130 to 5 bounds all sums below 2^58.
-  (def- poly1305-loop ((key str) (msg str) (i i64) (r0 i64) (r1 i64) (r2 i64) (r3 i64) (r4 i64)
+  ;; Multiply and carry five 26-bit limbs; folding 2^130 to 5 bounds all sums below 2^58. Absorbs msg[i..n),
+  ;; then each (bytes . end) segment, reading full blocks in place. A short final block gets the 0x01
+  ;; terminator, or in padded mode (the RFC 8439 AEAD layout) zero fill as a full 16-byte block.
+  (def- poly1305-loop ((key str) (msg str) (i i64) (n i64) (segs (list (pair str i64))) (padded bool)
+                       (r0 i64) (r1 i64) (r2 i64) (r3 i64) (r4 i64)
                        (h0 i64) (h1 i64) (h2 i64) (h3 i64) (h4 i64)) -> str
-    (let ((remaining (fx- (len msg) i)))
-      (if (fx<= remaining 0) (poly1305-finish key h0 h1 h2 h3 h4)
-        (let* ((mask 67108863) (full (fx>= remaining 16))
-               (block (if full msg (cat (sub msg i (len msg)) (bytes-u64 1) (bytes-u64 0))))
-               (off (if full i 0)) (hibit (if full 16777216 0))
-               (h0 (fx+ h0 (fxand (bytes-u32-at block off) mask)))
-               (h1 (fx+ h1 (fxand (fxshr (bytes-u32-at block (fx+ off 3)) 2) mask)))
-               (h2 (fx+ h2 (fxand (fxshr (bytes-u32-at block (fx+ off 6)) 4) mask)))
-               (h3 (fx+ h3 (fxand (fxshr (bytes-u32-at block (fx+ off 9)) 6) mask)))
-               (h4 (fx+ h4 (fx+ (fxshr (bytes-u32-at block (fx+ off 12)) 8) hibit)))
-               (s1 (fx* r1 5)) (s2 (fx* r2 5)) (s3 (fx* r3 5)) (s4 (fx* r4 5))
-               (d0 (fx+ (fx+ (fx* h0 r0) (fx* h1 s4)) (fx+ (fx* h2 s3) (fx+ (fx* h3 s2) (fx* h4 s1)))))
-               (d1 (fx+ (fx+ (fx* h0 r1) (fx* h1 r0)) (fx+ (fx* h2 s4) (fx+ (fx* h3 s3) (fx* h4 s2)))))
-               (d2 (fx+ (fx+ (fx* h0 r2) (fx* h1 r1)) (fx+ (fx* h2 r0) (fx+ (fx* h3 s4) (fx* h4 s3)))))
-               (d3 (fx+ (fx+ (fx* h0 r3) (fx* h1 r2)) (fx+ (fx* h2 r1) (fx+ (fx* h3 r0) (fx* h4 s4)))))
-               (d4 (fx+ (fx+ (fx* h0 r4) (fx* h1 r3)) (fx+ (fx* h2 r2) (fx+ (fx* h3 r1) (fx* h4 r0)))))
-               (d1 (fx+ d1 (fxshr d0 26))) (d2 (fx+ d2 (fxshr d1 26)))
-               (d3 (fx+ d3 (fxshr d2 26))) (d4 (fx+ d4 (fxshr d3 26)))
-               (a0 (fx+ (fxand d0 mask) (fx* (fxshr d4 26) 5))))
-          (poly1305-loop key msg (fx+ i 16) r0 r1 r2 r3 r4
-            (fxand a0 mask) (fx+ (fxand d1 mask) (fxshr a0 26))
-            (fxand d2 mask) (fxand d3 mask) (fxand d4 mask))))))
+    (let ((remaining (fx- n i)))
+      (cond
+        ((fx> remaining 0)
+         (let* ((mask 67108863) (full (or padded (fx>= remaining 16)))
+                (block (cond ((fx>= remaining 16) msg)
+                             (padded (cat (sub msg i n) (zero-bytes 16)))
+                             (t (cat (sub msg i n) (bytes-u64 1) (bytes-u64 0)))))
+                (off (if (fx>= remaining 16) i 0)) (hibit (if full 16777216 0))
+                (h0 (fx+ h0 (fxand (bytes-u32-at block off) mask)))
+                (h1 (fx+ h1 (fxand (fxshr (bytes-u32-at block (fx+ off 3)) 2) mask)))
+                (h2 (fx+ h2 (fxand (fxshr (bytes-u32-at block (fx+ off 6)) 4) mask)))
+                (h3 (fx+ h3 (fxand (fxshr (bytes-u32-at block (fx+ off 9)) 6) mask)))
+                (h4 (fx+ h4 (fx+ (fxshr (bytes-u32-at block (fx+ off 12)) 8) hibit)))
+                (s1 (fx* r1 5)) (s2 (fx* r2 5)) (s3 (fx* r3 5)) (s4 (fx* r4 5))
+                (d0 (fx+ (fx+ (fx* h0 r0) (fx* h1 s4)) (fx+ (fx* h2 s3) (fx+ (fx* h3 s2) (fx* h4 s1)))))
+                (d1 (fx+ (fx+ (fx* h0 r1) (fx* h1 r0)) (fx+ (fx* h2 s4) (fx+ (fx* h3 s3) (fx* h4 s2)))))
+                (d2 (fx+ (fx+ (fx* h0 r2) (fx* h1 r1)) (fx+ (fx* h2 r0) (fx+ (fx* h3 s4) (fx* h4 s3)))))
+                (d3 (fx+ (fx+ (fx* h0 r3) (fx* h1 r2)) (fx+ (fx* h2 r1) (fx+ (fx* h3 r0) (fx* h4 s4)))))
+                (d4 (fx+ (fx+ (fx* h0 r4) (fx* h1 r3)) (fx+ (fx* h2 r2) (fx+ (fx* h3 r1) (fx* h4 r0)))))
+                (d1 (fx+ d1 (fxshr d0 26))) (d2 (fx+ d2 (fxshr d1 26)))
+                (d3 (fx+ d3 (fxshr d2 26))) (d4 (fx+ d4 (fxshr d3 26)))
+                (a0 (fx+ (fxand d0 mask) (fx* (fxshr d4 26) 5))))
+           (poly1305-loop key msg (fx+ i 16) n segs padded r0 r1 r2 r3 r4
+             (fxand a0 mask) (fx+ (fxand d1 mask) (fxshr a0 26))
+             (fxand d2 mask) (fxand d3 mask) (fxand d4 mask))))
+        ((null segs) (poly1305-finish key h0 h1 h2 h3 h4))
+        (t (let ((seg (car segs)))
+             (poly1305-loop key (car seg) 0 (cdr seg) (cdr segs) padded r0 r1 r2 r3 r4 h0 h1 h2 h3 h4))))))
+
+  ;; Clamp r from a 32-byte one-time key and authenticate msg[0..n) followed by segs.
+  (def- poly1305-run ((key str) (msg str) (n i64) (segs (list (pair str i64))) (padded bool)) -> str
+    (poly1305-loop key msg 0 n segs padded
+      (fxand (bytes-u32-at key 0) 67108863)
+      (fxand (fxshr (bytes-u32-at key 3) 2) 67108611)
+      (fxand (fxshr (bytes-u32-at key 6) 4) 67092735)
+      (fxand (fxshr (bytes-u32-at key 9) 6) 66076671)
+      (fxand (fxshr (bytes-u32-at key 12) 8) 1048575) 0 0 0 0 0))
 
   ;; Clamp r as five limbs and authenticate msg with a 32-byte one-time key.
   (def poly1305-mac ((key str) (msg str)) -> str
     (if (not (fx= (len key) 32)) (error "Poly1305 requires a 32-byte key")
-      (poly1305-loop key msg 0
-        (fxand (bytes-u32-at key 0) 67108863)
-        (fxand (fxshr (bytes-u32-at key 3) 2) 67108611)
-        (fxand (fxshr (bytes-u32-at key 6) 4) 67092735)
-        (fxand (fxshr (bytes-u32-at key 9) 6) 66076671)
-        (fxand (fxshr (bytes-u32-at key 12) 8) 1048575) 0 0 0 0 0)))
+      (poly1305-run key msg (len msg) nil nil)))
 
-  ;; Pad to 16-byte boundary.
-  (def- aead-pad16 ((data str)) -> str
-    (let ((rem (mod (len data) 16)))
-      (if (= rem 0) "" (zero-bytes (fx- 16 (int rem))))))
-
-  ;; Build AEAD construction: pad(aad) || pad(ct) || len(aad) || len(ct).
-  (def- aead-construct ((aad str) (ct str)) -> str
-    (cat aad (aead-pad16 aad) ct (aead-pad16 ct)
-         (bytes-u64 (len aad)) (bytes-u64 (len ct))))
+  ;; RFC 8439 2.8 tag over pad16(aad) || pad16(ct[0..ct-len)) || len(aad) || len(ct), absorbing every part
+  ;; in place instead of first concatenating the whole construction.
+  (def- aead-tag ((poly-key str) (aad str) (ct str) (ct-len i64)) -> str
+    (poly1305-run poly-key aad (len aad)
+      (list (cons ct ct-len) (cons (cat (bytes-u64 (len aad)) (bytes-u64 ct-len)) 16)) t))
 
   ;; AEAD ChaCha20-Poly1305 encrypt: returns ciphertext || 16-byte tag.
   (def aead-encrypt ((key str) (nonce str) (aad str) (plaintext str)) -> str
     (let* ((poly-key (sub (chacha20-block key 0 nonce) 0 32))
            (ct (chacha20-encrypt key 1 nonce plaintext)))
-      (->> ct
-        (aead-construct aad)
-        (poly1305-mac poly-key)
-        (cat ct))))
+      (cat ct (aead-tag poly-key aad ct (len ct)))))
 
-  ;; AEAD ChaCha20-Poly1305 decrypt: returns plaintext or nil on tag mismatch.
+  ;; AEAD ChaCha20-Poly1305 decrypt: returns plaintext or nil on tag mismatch. The tag is checked in constant
+  ;; time over the ciphertext prefix in place, before any plaintext is produced.
   (def aead-decrypt ((key str) (nonce str) (aad str) (ciphertext-tag str)) -> (? str)
     (let* ((total (len ciphertext-tag)))
       (if (or (fx< total 16) (not (chacha20-inputs-ok key 1 nonce (fx- total 16)))) nil
         (let* ((ct-len (fx- total 16))
-               (ct (sub ciphertext-tag 0 ct-len))
-               (tag (sub ciphertext-tag ct-len total))
                (poly-key (sub (chacha20-block key 0 nonce) 0 32))
-               (mac-data (aead-construct aad ct))
-               (expected (poly1305-mac poly-key mac-data)))
-          (if (bytes-ct-eq tag expected)
-            (chacha20-encrypt key 1 nonce ct)
+               (expected (aead-tag poly-key aad ciphertext-tag ct-len)))
+          (if (bytes-ct-eq (sub ciphertext-tag ct-len total) expected)
+            (chacha20-stream key 1 nonce ciphertext-tag 0 ct-len nil)
             nil)))))
 
   ;; ============================================================
   ;; 2b. FIPS 197 AES-128 & NIST SP 800-38D AES-128-GCM AEAD
   ;; ============================================================
 
-  ;; Concatenate 16 byte values into one AES state, round key or S-box row.
+  ;; Concatenate 16 byte values into one S-box row.
   (def- bytes16 ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64)
                  (i i64) (j i64) (k i64) (l i64) (m i64) (n i64) (o i64) (p i64)) -> str
     (cat (bytes-byte a) (bytes-byte b) (bytes-byte c) (bytes-byte d)
@@ -906,60 +1203,102 @@
   (def- aes-xtime ((a i64)) -> i64
     (fxxor (fxand (fxshl a 1) 255) (fxand 27 (fx- 0 (fxshr a 7)))))
 
-  ;; Expand a 16-byte AES-128 key into the 176-byte schedule of 11 round keys.
-  (def- aes128-key-schedule ((key str) (sbox str)) -> str
-    (aes128-ks-round key sbox 1 1))
+  ;; Eleven AES-128 round keys as 44 little-endian 32-bit words.
+  (type AesKeys i64-vec)
 
-  ;; Append one round key derived from the previous one with RotWord, SubWord and Rcon.
-  (def- aes128-ks-round ((ks str) (sbox str) (round i64) (rcon i64)) -> str
-    (if (fx> round 10) ks
-      (let* ((p (fx* (fx- round 1) 16))
-             (a (byte ks (fx+ p 12))) (b (byte ks (fx+ p 13)))
-             (c (byte ks (fx+ p 14))) (d (byte ks (fx+ p 15)))
-             (w00 (fxxor (fxxor (byte sbox b) rcon) (byte ks p)))
-             (w01 (fxxor (byte sbox c) (byte ks (fx+ p 1))))
-             (w02 (fxxor (byte sbox d) (byte ks (fx+ p 2))))
-             (w03 (fxxor (byte sbox a) (byte ks (fx+ p 3))))
-             (w10 (fxxor w00 (byte ks (fx+ p 4)))) (w11 (fxxor w01 (byte ks (fx+ p 5))))
-             (w12 (fxxor w02 (byte ks (fx+ p 6)))) (w13 (fxxor w03 (byte ks (fx+ p 7))))
-             (w20 (fxxor w10 (byte ks (fx+ p 8)))) (w21 (fxxor w11 (byte ks (fx+ p 9))))
-             (w22 (fxxor w12 (byte ks (fx+ p 10)))) (w23 (fxxor w13 (byte ks (fx+ p 11))))
-             (w30 (fxxor w20 (byte ks (fx+ p 12)))) (w31 (fxxor w21 (byte ks (fx+ p 13))))
-             (w32 (fxxor w22 (byte ks (fx+ p 14)))) (w33 (fxxor w23 (byte ks (fx+ p 15)))))
-        (aes128-ks-round (cat ks (bytes16 w00 w01 w02 w03 w10 w11 w12 w13 w20 w21 w22 w23 w30 w31 w32 w33))
-          sbox (fx+ round 1) (aes-xtime rcon)))))
+  ;; S-box lookup of byte (w >> sh), placed back at bit sh. Bounds-checked byte indexing into the table.
+  (def- aes-sub-shift ((sbox str) (a i64) (b i64) (c i64) (d i64)) -> i64
+    (fxor (fxor (byte sbox (fxand a 255)) (fxshl (byte sbox (fxand (fxshr b 8) 255)) 8))
+          (fxor (fxshl (byte sbox (fxand (fxshr c 16) 255)) 16) (fxshl (byte sbox (fxshr d 24)) 24))))
 
-  ;; MixColumns one column whose four bytes already went through SubBytes and ShiftRows.
-  (def- aes-mix-column ((s0 i64) (s1 i64) (s2 i64) (s3 i64) (ks str) (rk i64)) -> str
-    (let ((x0 (aes-xtime s0)) (x1 (aes-xtime s1)) (x2 (aes-xtime s2)) (x3 (aes-xtime s3)))
-      (cat (bytes-byte (fxxor (fxxor (fxxor x0 (fxxor x1 s1)) (fxxor s2 s3)) (byte ks rk)))
-           (bytes-byte (fxxor (fxxor (fxxor s0 (fxxor x1 (fxxor x2 s2))) s3) (byte ks (fx+ rk 1))))
-           (bytes-byte (fxxor (fxxor (fxxor s0 s1) (fxxor x2 (fxxor x3 s3))) (byte ks (fx+ rk 2))))
-           (bytes-byte (fxxor (fxxor (fxxor (fxxor x0 s0) s1) (fxxor s2 x3)) (byte ks (fx+ rk 3)))))))
+  ;; MixColumns of one little-endian packed column u, then AddRoundKey rk.
+  (def- aes-mix-column ((u i64) (rk i64)) -> i64
+    (let* ((r1 (fxand (fxor (fxshr u 8) (fxshl u 24)) 4294967295))
+           (t0 (fxxor u r1))
+           (xt (fxxor (fxshl (fxand t0 2139062143) 1) (fx* (fxand (fxshr t0 7) 16843009) 27)))
+           (r2 (fxand (fxor (fxshr t0 16) (fxshl t0 16)) 4294967295)))
+      (fxxor (fxxor xt r1) (fxxor r2 rk))))
 
-  ;; One middle AES round: SubBytes, ShiftRows, MixColumns and AddRoundKey.
-  (def- aes-round ((st str) (ks str) (sbox str) (round i64)) -> str
-    (let ((rk (fx* round 16)))
-      (cat (aes-mix-column (byte sbox (byte st 0)) (byte sbox (byte st 5))
-             (byte sbox (byte st 10)) (byte sbox (byte st 15)) ks rk)
-           (aes-mix-column (byte sbox (byte st 4)) (byte sbox (byte st 9))
-             (byte sbox (byte st 14)) (byte sbox (byte st 3)) ks (fx+ rk 4))
-           (aes-mix-column (byte sbox (byte st 8)) (byte sbox (byte st 13))
-             (byte sbox (byte st 2)) (byte sbox (byte st 7)) ks (fx+ rk 8))
-           (aes-mix-column (byte sbox (byte st 12)) (byte sbox (byte st 1))
-             (byte sbox (byte st 6)) (byte sbox (byte st 11)) ks (fx+ rk 12)))))
+  ;; FIPS 197 5.2 key expansion in little-endian words, carrying the previous four words: RotWord is a
+  ;; one-byte right rotation and Rcon lands in the low byte. Branches depend only on the public index.
+  (def- aes128-expand ((sbox str) (i i64) (rcon i64) (w0 i64) (w1 i64) (w2 i64) (w3 i64) (acc (list i64))) -> (list i64)
+    (if (fx= i 44) (reverse acc)
+      (let* ((word0 (fx= (fxand i 3) 0))
+             (rot (fxor (fxshr w3 8) (fxshl (fxand w3 255) 24)))
+             (w (if word0 (fxxor (fxxor w0 rcon) (aes-sub-shift sbox rot rot rot rot)) (fxxor w0 w3))))
+        (aes128-expand sbox (fx+ i 1) (if word0 (aes-xtime rcon) rcon) w1 w2 w3 w (cons w acc)))))
 
-  ;; Final AES-128 round (no MixColumns) keyed by round key 10 at offset 160.
-  (def- aes-last-round ((st str) (ks str) (sbox str)) -> str
-    (bytes16
-      (fxxor (byte sbox (byte st 0)) (byte ks 160)) (fxxor (byte sbox (byte st 5)) (byte ks 161))
-      (fxxor (byte sbox (byte st 10)) (byte ks 162)) (fxxor (byte sbox (byte st 15)) (byte ks 163))
-      (fxxor (byte sbox (byte st 4)) (byte ks 164)) (fxxor (byte sbox (byte st 9)) (byte ks 165))
-      (fxxor (byte sbox (byte st 14)) (byte ks 166)) (fxxor (byte sbox (byte st 3)) (byte ks 167))
-      (fxxor (byte sbox (byte st 8)) (byte ks 168)) (fxxor (byte sbox (byte st 13)) (byte ks 169))
-      (fxxor (byte sbox (byte st 2)) (byte ks 170)) (fxxor (byte sbox (byte st 7)) (byte ks 171))
-      (fxxor (byte sbox (byte st 12)) (byte ks 172)) (fxxor (byte sbox (byte st 1)) (byte ks 173))
-      (fxxor (byte sbox (byte st 6)) (byte ks 174)) (fxxor (byte sbox (byte st 11)) (byte ks 175))))
+  ;; Load the 16-byte key as round key 0 and expand the remaining ten round keys into one packed vector.
+  (def- aes128-key-schedule ((sbox str) (key str)) -> AesKeys
+    (let* ((k0 (bytes-u32-at key 0)) (k1 (bytes-u32-at key 4)) (k2 (bytes-u32-at key 8)) (k3 (bytes-u32-at key 12))
+           (ks (i64-vec-from-list (aes128-expand sbox 4 1 k0 k1 k2 k3 (list k3 k2 k1 k0)))))
+      ks))
+
+  ;; Encrypt the little-endian input words w0..w3 under ks and XOR the result with data[off..off+16).
+  ;; All ten rounds are unrolled directly in locals (zero defmacro overhead).
+  (def- aes-xor-block ((sbox str) (ks AesKeys) (w0 i64) (w1 i64) (w2 i64) (w3 i64) (data str) (off i64)) -> str
+    (let* ((s0 (fxxor w0 (i64-vec-ref ks 0))) (s1 (fxxor w1 (i64-vec-ref ks 1)))
+           (s2 (fxxor w2 (i64-vec-ref ks 2))) (s3 (fxxor w3 (i64-vec-ref ks 3)))
+           (t0 (aes-mix-column (aes-sub-shift sbox s0 s1 s2 s3) (i64-vec-ref ks 4)))
+           (t1 (aes-mix-column (aes-sub-shift sbox s1 s2 s3 s0) (i64-vec-ref ks 5)))
+           (t2 (aes-mix-column (aes-sub-shift sbox s2 s3 s0 s1) (i64-vec-ref ks 6)))
+           (t3 (aes-mix-column (aes-sub-shift sbox s3 s0 s1 s2) (i64-vec-ref ks 7)))
+           (s0 t0) (s1 t1) (s2 t2) (s3 t3)
+           (t0 (aes-mix-column (aes-sub-shift sbox s0 s1 s2 s3) (i64-vec-ref ks 8)))
+           (t1 (aes-mix-column (aes-sub-shift sbox s1 s2 s3 s0) (i64-vec-ref ks 9)))
+           (t2 (aes-mix-column (aes-sub-shift sbox s2 s3 s0 s1) (i64-vec-ref ks 10)))
+           (t3 (aes-mix-column (aes-sub-shift sbox s3 s0 s1 s2) (i64-vec-ref ks 11)))
+           (s0 t0) (s1 t1) (s2 t2) (s3 t3)
+           (t0 (aes-mix-column (aes-sub-shift sbox s0 s1 s2 s3) (i64-vec-ref ks 12)))
+           (t1 (aes-mix-column (aes-sub-shift sbox s1 s2 s3 s0) (i64-vec-ref ks 13)))
+           (t2 (aes-mix-column (aes-sub-shift sbox s2 s3 s0 s1) (i64-vec-ref ks 14)))
+           (t3 (aes-mix-column (aes-sub-shift sbox s3 s0 s1 s2) (i64-vec-ref ks 15)))
+           (s0 t0) (s1 t1) (s2 t2) (s3 t3)
+           (t0 (aes-mix-column (aes-sub-shift sbox s0 s1 s2 s3) (i64-vec-ref ks 16)))
+           (t1 (aes-mix-column (aes-sub-shift sbox s1 s2 s3 s0) (i64-vec-ref ks 17)))
+           (t2 (aes-mix-column (aes-sub-shift sbox s2 s3 s0 s1) (i64-vec-ref ks 18)))
+           (t3 (aes-mix-column (aes-sub-shift sbox s3 s0 s1 s2) (i64-vec-ref ks 19)))
+           (s0 t0) (s1 t1) (s2 t2) (s3 t3)
+           (t0 (aes-mix-column (aes-sub-shift sbox s0 s1 s2 s3) (i64-vec-ref ks 20)))
+           (t1 (aes-mix-column (aes-sub-shift sbox s1 s2 s3 s0) (i64-vec-ref ks 21)))
+           (t2 (aes-mix-column (aes-sub-shift sbox s2 s3 s0 s1) (i64-vec-ref ks 22)))
+           (t3 (aes-mix-column (aes-sub-shift sbox s3 s0 s1 s2) (i64-vec-ref ks 23)))
+           (s0 t0) (s1 t1) (s2 t2) (s3 t3)
+           (t0 (aes-mix-column (aes-sub-shift sbox s0 s1 s2 s3) (i64-vec-ref ks 24)))
+           (t1 (aes-mix-column (aes-sub-shift sbox s1 s2 s3 s0) (i64-vec-ref ks 25)))
+           (t2 (aes-mix-column (aes-sub-shift sbox s2 s3 s0 s1) (i64-vec-ref ks 26)))
+           (t3 (aes-mix-column (aes-sub-shift sbox s3 s0 s1 s2) (i64-vec-ref ks 27)))
+           (s0 t0) (s1 t1) (s2 t2) (s3 t3)
+           (t0 (aes-mix-column (aes-sub-shift sbox s0 s1 s2 s3) (i64-vec-ref ks 28)))
+           (t1 (aes-mix-column (aes-sub-shift sbox s1 s2 s3 s0) (i64-vec-ref ks 29)))
+           (t2 (aes-mix-column (aes-sub-shift sbox s2 s3 s0 s1) (i64-vec-ref ks 30)))
+           (t3 (aes-mix-column (aes-sub-shift sbox s3 s0 s1 s2) (i64-vec-ref ks 31)))
+           (s0 t0) (s1 t1) (s2 t2) (s3 t3)
+           (t0 (aes-mix-column (aes-sub-shift sbox s0 s1 s2 s3) (i64-vec-ref ks 32)))
+           (t1 (aes-mix-column (aes-sub-shift sbox s1 s2 s3 s0) (i64-vec-ref ks 33)))
+           (t2 (aes-mix-column (aes-sub-shift sbox s2 s3 s0 s1) (i64-vec-ref ks 34)))
+           (t3 (aes-mix-column (aes-sub-shift sbox s3 s0 s1 s2) (i64-vec-ref ks 35)))
+           (s0 t0) (s1 t1) (s2 t2) (s3 t3)
+           (t0 (aes-mix-column (aes-sub-shift sbox s0 s1 s2 s3) (i64-vec-ref ks 36)))
+           (t1 (aes-mix-column (aes-sub-shift sbox s1 s2 s3 s0) (i64-vec-ref ks 37)))
+           (t2 (aes-mix-column (aes-sub-shift sbox s2 s3 s0 s1) (i64-vec-ref ks 38)))
+           (t3 (aes-mix-column (aes-sub-shift sbox s3 s0 s1 s2) (i64-vec-ref ks 39)))
+           (s0 t0) (s1 t1) (s2 t2) (s3 t3)
+           )
+      (cat (bytes-u32 (fxxor (fxxor (aes-sub-shift sbox s0 s1 s2 s3) (i64-vec-ref ks 40)) (bytes-u32-at data off)))
+           (bytes-u32 (fxxor (fxxor (aes-sub-shift sbox s1 s2 s3 s0) (i64-vec-ref ks 41)) (bytes-u32-at data (fx+ off 4))))
+           (bytes-u32 (fxxor (fxxor (aes-sub-shift sbox s2 s3 s0 s1) (i64-vec-ref ks 42)) (bytes-u32-at data (fx+ off 8))))
+           (bytes-u32 (fxxor (fxxor (aes-sub-shift sbox s3 s0 s1 s2) (i64-vec-ref ks 43)) (bytes-u32-at data (fx+ off 12)))))))
+
+  ;; Encrypt one 16-byte block.
+  (def- aes128-block ((sbox str) (ks AesKeys) (input str)) -> str
+    (aes-xor-block sbox ks (bytes-u32-at input 0) (bytes-u32-at input 4) (bytes-u32-at input 8)
+      (bytes-u32-at input 12) (zero-bytes 16) 0))
+
+  ;; Reverse the byte order of a 32-bit word, converting between little-endian loads and GHASH lanes.
+  (def- bswap32 ((v i64)) -> i64
+    (fxor (fxor (fxshl (fxand v 255) 24) (fxshl (fxand v 65280) 8))
+          (fxor (fxand (fxshr v 8) 65280) (fxshr v 24))))
 
   ;; XOR two 16-byte blocks in four 32-bit lanes.
   (def- block16-xor ((a str) (b str)) -> str
@@ -968,65 +1307,145 @@
          (bytes-u32 (fxxor (bytes-u32-at a 8) (bytes-u32-at b 8)))
          (bytes-u32 (fxxor (bytes-u32-at a 12) (bytes-u32-at b 12)))))
 
-  ;; Run AES-128 rounds 1..9, then the final round.
-  (def- aes128-rounds ((st str) (ks str) (sbox str) (round i64)) -> str
-    (if (fx= round 10) (aes-last-round st ks sbox)
-      (aes128-rounds (aes-round st ks sbox round) ks sbox (fx+ round 1))))
+  ;; Carry-less 32x16-bit product (48 bits) of x (split into 3 bit classes mod 3) and y. Branch-free.
+  (def- clmul-32x16 ((xa i64) (xb i64) (xc i64) (y i64)) -> i64
+    (let ((ya (fxand y 37449)) (yb (fxand y 9362)) (yc (fxand y 18724)))
+      (fxor (fxor (fxand (fxxor (fxxor (fx* xa ya) (fx* xb yc)) (fx* xc yb)) 40210710958665)
+                  (fxand (fxxor (fxxor (fx* xa yb) (fx* xb ya)) (fx* xc yc)) 80421421917330))
+            (fxand (fxxor (fxxor (fx* xa yc) (fx* xb yb)) (fx* xc ya)) 160842843834660))))
 
-  ;; Encrypt one 16-byte block with an expanded AES-128 key schedule.
-  (def- aes128-block ((input str) (ks str) (sbox str)) -> str
-    (aes128-rounds (block16-xor input (sub ks 0 16)) ks sbox 1))
+  ;; Right shift of a 128-bit value by s, for the word whose next higher word is hi.
+  (def- shr128-word ((hi i64) (lo i64) (s i64)) -> i64
+    (fxand (fxor (fxshr lo s) (fxshl hi (fx- 32 s))) 4294967295))
 
-  ;; Multiply the 16-byte block x by H=(h0,h1,h2,h3) in GF(2^128) (SP 800-38D Algorithm 1). Big-endian
-  ;; 32-bit lanes and all-ones masks keep every step branch-free in the secret bits of x and H.
-  (def- gf128-mul-loop ((x str) (i i64) (v0 i64) (v1 i64) (v2 i64) (v3 i64)
-                        (z0 i64) (z1 i64) (z2 i64) (z3 i64)) -> str
-    (if (fx= i 128) (cat (bytes-u32-be z0) (bytes-u32-be z1) (bytes-u32-be z2) (bytes-u32-be z3))
-      (let* ((m (fx- 0 (fxand (fxshr (byte x (fxshr i 3)) (fx- 7 (fxand i 7))) 1)))
-             (r (fxand (fx- 0 (fxand v3 1)) 3774873600)))
-        (gf128-mul-loop x (fx+ i 1)
-          (fxxor (fxshr v0 1) r)
-          (fxor (fxshr v1 1) (fxshl (fxand v0 1) 31))
-          (fxor (fxshr v2 1) (fxshl (fxand v1 1) 31))
-          (fxor (fxshr v3 1) (fxshl (fxand v2 1) 31))
-          (fxxor z0 (fxand v0 m)) (fxxor z1 (fxand v1 m))
-          (fxxor z2 (fxand v2 m)) (fxxor z3 (fxand v3 m))))))
-
-  ;; Multiply a 16-byte block by the 16-byte hash subkey h.
-  (def- gf128-mul ((x str) (h str)) -> str
-    (gf128-mul-loop x 0 (u32-be-at h 0) (u32-be-at h 4) (u32-be-at h 8) (u32-be-at h 12) 0 0 0 0))
-
-  ;; Absorb data into the GHASH state y, zero-padding the final partial block.
-  (def- ghash-blocks ((h str) (data str) (y str) (off i64)) -> str
-    (let ((n (len data)))
-      (if (fx>= off n) y
-        (let ((block (if (fx<= (fx+ off 16) n) (sub data off (fx+ off 16))
-                       (cat (sub data off n) (zero-bytes (fx- (fx+ off 16) n))))))
-          (ghash-blocks h data (gf128-mul (block16-xor y block) h) (fx+ off 16))))))
+  ;; Absorb data[off..end), then each (bytes . end) segment, into the GHASH state y0..y3 with hash subkey
+  ;; h0..h3, using branch-free table-free Karatsuba carry-less multiplication (zero defmacro overhead).
+  (def- ghash-loop ((data str) (off i64) (end i64) (segs (list (pair str i64)))
+                    (h0 i64) (h1 i64) (h2 i64) (h3 i64) (y0 i64) (y1 i64) (y2 i64) (y3 i64)) -> str
+    (let ((rem (fx- end off)))
+      (cond
+        ((fx>= rem 16)
+         (let* ((a0 (fxxor y0 (bswap32 (bytes-u32-at data off))))
+                (a1 (fxxor y1 (bswap32 (bytes-u32-at data (fx+ off 4)))))
+                (a2 (fxxor y2 (bswap32 (bytes-u32-at data (fx+ off 8)))))
+                (a3 (fxxor y3 (bswap32 (bytes-u32-at data (fx+ off 12)))))
+           (pl_u1 a2) (pl_u0 a3) (pl_v1 h2) (pl_v0 h3)
+           (pl_l_x pl_u0) (pl_l_y pl_v0)
+           (pl_l_xa (fxand pl_l_x 1227133513)) (pl_l_xb (fxand pl_l_x 2454267026)) (pl_l_xc (fxand pl_l_x 613566756))
+           (pl_l_rl (clmul-32x16 pl_l_xa pl_l_xb pl_l_xc (fxand pl_l_y 65535)))
+           (pl_l_rh (clmul-32x16 pl_l_xa pl_l_xb pl_l_xc (fxshr pl_l_y 16)))
+           (pl_l0 (fxand (fxxor pl_l_rl (fxshl pl_l_rh 16)) 4294967295))
+           (pl_l1 (fxxor (fxshr pl_l_rh 16) (fxshr pl_l_rl 32)))
+           (pl_h_x pl_u1) (pl_h_y pl_v1)
+           (pl_h_xa (fxand pl_h_x 1227133513)) (pl_h_xb (fxand pl_h_x 2454267026)) (pl_h_xc (fxand pl_h_x 613566756))
+           (pl_h_rl (clmul-32x16 pl_h_xa pl_h_xb pl_h_xc (fxand pl_h_y 65535)))
+           (pl_h_rh (clmul-32x16 pl_h_xa pl_h_xb pl_h_xc (fxshr pl_h_y 16)))
+           (pl_h0 (fxand (fxxor pl_h_rl (fxshl pl_h_rh 16)) 4294967295))
+           (pl_h1 (fxxor (fxshr pl_h_rh 16) (fxshr pl_h_rl 32)))
+           (pl_m_x (fxxor pl_u0 pl_u1)) (pl_m_y (fxxor pl_v0 pl_v1))
+           (pl_m_xa (fxand pl_m_x 1227133513)) (pl_m_xb (fxand pl_m_x 2454267026)) (pl_m_xc (fxand pl_m_x 613566756))
+           (pl_m_rl (clmul-32x16 pl_m_xa pl_m_xb pl_m_xc (fxand pl_m_y 65535)))
+           (pl_m_rh (clmul-32x16 pl_m_xa pl_m_xb pl_m_xc (fxshr pl_m_y 16)))
+           (pl_m0 (fxand (fxxor pl_m_rl (fxshl pl_m_rh 16)) 4294967295))
+           (pl_m1 (fxxor (fxshr pl_m_rh 16) (fxshr pl_m_rl 32)))
+           (pl3 pl_h1) (pl2 (fxxor pl_h0 (fxxor pl_m1 (fxxor pl_l1 pl_h1))))
+           (pl1 (fxxor pl_l1 (fxxor pl_m0 (fxxor pl_l0 pl_h0)))) (pl0 pl_l0)
+           (ph_u1 a0) (ph_u0 a1) (ph_v1 h0) (ph_v0 h1)
+           (ph_l_x ph_u0) (ph_l_y ph_v0)
+           (ph_l_xa (fxand ph_l_x 1227133513)) (ph_l_xb (fxand ph_l_x 2454267026)) (ph_l_xc (fxand ph_l_x 613566756))
+           (ph_l_rl (clmul-32x16 ph_l_xa ph_l_xb ph_l_xc (fxand ph_l_y 65535)))
+           (ph_l_rh (clmul-32x16 ph_l_xa ph_l_xb ph_l_xc (fxshr ph_l_y 16)))
+           (ph_l0 (fxand (fxxor ph_l_rl (fxshl ph_l_rh 16)) 4294967295))
+           (ph_l1 (fxxor (fxshr ph_l_rh 16) (fxshr ph_l_rl 32)))
+           (ph_h_x ph_u1) (ph_h_y ph_v1)
+           (ph_h_xa (fxand ph_h_x 1227133513)) (ph_h_xb (fxand ph_h_x 2454267026)) (ph_h_xc (fxand ph_h_x 613566756))
+           (ph_h_rl (clmul-32x16 ph_h_xa ph_h_xb ph_h_xc (fxand ph_h_y 65535)))
+           (ph_h_rh (clmul-32x16 ph_h_xa ph_h_xb ph_h_xc (fxshr ph_h_y 16)))
+           (ph_h0 (fxand (fxxor ph_h_rl (fxshl ph_h_rh 16)) 4294967295))
+           (ph_h1 (fxxor (fxshr ph_h_rh 16) (fxshr ph_h_rl 32)))
+           (ph_m_x (fxxor ph_u0 ph_u1)) (ph_m_y (fxxor ph_v0 ph_v1))
+           (ph_m_xa (fxand ph_m_x 1227133513)) (ph_m_xb (fxand ph_m_x 2454267026)) (ph_m_xc (fxand ph_m_x 613566756))
+           (ph_m_rl (clmul-32x16 ph_m_xa ph_m_xb ph_m_xc (fxand ph_m_y 65535)))
+           (ph_m_rh (clmul-32x16 ph_m_xa ph_m_xb ph_m_xc (fxshr ph_m_y 16)))
+           (ph_m0 (fxand (fxxor ph_m_rl (fxshl ph_m_rh 16)) 4294967295))
+           (ph_m1 (fxxor (fxshr ph_m_rh 16) (fxshr ph_m_rl 32)))
+           (ph3 ph_h1) (ph2 (fxxor ph_h0 (fxxor ph_m1 (fxxor ph_l1 ph_h1))))
+           (ph1 (fxxor ph_l1 (fxxor ph_m0 (fxxor ph_l0 ph_h0)))) (ph0 ph_l0)
+           (pm_u1 (fxxor a0 a2)) (pm_u0 (fxxor a1 a3)) (pm_v1 (fxxor h0 h2)) (pm_v0 (fxxor h1 h3))
+           (pm_l_x pm_u0) (pm_l_y pm_v0)
+           (pm_l_xa (fxand pm_l_x 1227133513)) (pm_l_xb (fxand pm_l_x 2454267026)) (pm_l_xc (fxand pm_l_x 613566756))
+           (pm_l_rl (clmul-32x16 pm_l_xa pm_l_xb pm_l_xc (fxand pm_l_y 65535)))
+           (pm_l_rh (clmul-32x16 pm_l_xa pm_l_xb pm_l_xc (fxshr pm_l_y 16)))
+           (pm_l0 (fxand (fxxor pm_l_rl (fxshl pm_l_rh 16)) 4294967295))
+           (pm_l1 (fxxor (fxshr pm_l_rh 16) (fxshr pm_l_rl 32)))
+           (pm_h_x pm_u1) (pm_h_y pm_v1)
+           (pm_h_xa (fxand pm_h_x 1227133513)) (pm_h_xb (fxand pm_h_x 2454267026)) (pm_h_xc (fxand pm_h_x 613566756))
+           (pm_h_rl (clmul-32x16 pm_h_xa pm_h_xb pm_h_xc (fxand pm_h_y 65535)))
+           (pm_h_rh (clmul-32x16 pm_h_xa pm_h_xb pm_h_xc (fxshr pm_h_y 16)))
+           (pm_h0 (fxand (fxxor pm_h_rl (fxshl pm_h_rh 16)) 4294967295))
+           (pm_h1 (fxxor (fxshr pm_h_rh 16) (fxshr pm_h_rl 32)))
+           (pm_m_x (fxxor pm_u0 pm_u1)) (pm_m_y (fxxor pm_v0 pm_v1))
+           (pm_m_xa (fxand pm_m_x 1227133513)) (pm_m_xb (fxand pm_m_x 2454267026)) (pm_m_xc (fxand pm_m_x 613566756))
+           (pm_m_rl (clmul-32x16 pm_m_xa pm_m_xb pm_m_xc (fxand pm_m_y 65535)))
+           (pm_m_rh (clmul-32x16 pm_m_xa pm_m_xb pm_m_xc (fxshr pm_m_y 16)))
+           (pm_m0 (fxand (fxxor pm_m_rl (fxshl pm_m_rh 16)) 4294967295))
+           (pm_m1 (fxxor (fxshr pm_m_rh 16) (fxshr pm_m_rl 32)))
+           (pm3 pm_h1) (pm2 (fxxor pm_h0 (fxxor pm_m1 (fxxor pm_l1 pm_h1))))
+           (pm1 (fxxor pm_l1 (fxxor pm_m0 (fxxor pm_l0 pm_h0)))) (pm0 pm_l0)
+           (p2 (fxxor pl2 (fxxor pm0 (fxxor pl0 ph0))))
+           (p3 (fxxor pl3 (fxxor pm1 (fxxor pl1 ph1))))
+           (p4 (fxxor ph0 (fxxor pm2 (fxxor pl2 ph2))))
+           (p5 (fxxor ph1 (fxxor pm3 (fxxor pl3 ph3))))
+           (d0 (fxand (fxshl pl0 1) 4294967295))
+           (d1 (fxand (fxor (fxshl pl1 1) (fxshr pl0 31)) 4294967295))
+           (d2 (fxand (fxor (fxshl p2 1) (fxshr pl1 31)) 4294967295))
+           (d3 (fxand (fxor (fxshl p3 1) (fxshr p2 31)) 4294967295))
+           (e3 (fxand (fxxor (fxxor (fxshl d0 31) (fxshl d0 30)) (fxshl d0 25)) 4294967295))
+           (f0 (fxxor (fxxor e3 (fxshr e3 1)) (fxxor (fxshr e3 2) (fxshr e3 7))))
+           (z0 (fxxor (fxxor (fxand (fxor (fxshl ph3 1) (fxshr ph2 31)) 4294967295) f0)
+                      (fxxor (fxxor d3 (fxshr d3 1)) (fxxor (fxshr d3 2) (fxshr d3 7)))))
+           (z1 (fxxor (fxand (fxor (fxshl ph2 1) (fxshr p5 31)) 4294967295)
+                      (fxxor (fxxor d2 (shr128-word d3 d2 1)) (fxxor (shr128-word d3 d2 2) (shr128-word d3 d2 7)))))
+           (z2 (fxxor (fxand (fxor (fxshl p5 1) (fxshr p4 31)) 4294967295)
+                      (fxxor (fxxor d1 (shr128-word d2 d1 1)) (fxxor (shr128-word d2 d1 2) (shr128-word d2 d1 7)))))
+           (z3 (fxxor (fxand (fxor (fxshl p4 1) (fxshr p3 31)) 4294967295)
+                      (fxxor (fxxor d0 (shr128-word d1 d0 1)) (fxxor (shr128-word d1 d0 2) (shr128-word d1 d0 7))))))
+           (ghash-loop data (fx+ off 16) end segs h0 h1 h2 h3 z0 z1 z2 z3)))
+        ((fx> rem 0)
+         (ghash-loop (cat (sub data off end) (zero-bytes (fx- 16 rem))) 0 16 segs h0 h1 h2 h3 y0 y1 y2 y3))
+        ((null segs) (cat (bytes-u32 (bswap32 y0)) (bytes-u32 (bswap32 y1)) (bytes-u32 (bswap32 y2)) (bytes-u32 (bswap32 y3))))
+        (t (let ((seg (car segs)))
+             (ghash-loop (car seg) 0 (cdr seg) (cdr segs) h0 h1 h2 h3 y0 y1 y2 y3))))))
 
   ;; Encode a byte length as the 64-bit big-endian bit count used by the GHASH length block.
   (def- ghash-bit-length ((n i64)) -> str
     (cat (bytes-u32-be (fxshr n 29)) (bytes-u32-be (fxand (fxshl n 3) 4294967295))))
 
-  ;; GHASH_H(A, C) over the AAD, the ciphertext and their bit lengths.
-  (def- ghash ((h str) (aad str) (ct str)) -> str
-    (let* ((y (ghash-blocks h aad (zero-bytes 16) 0))
-           (y (ghash-blocks h ct y 0)))
-      (gf128-mul (block16-xor y (cat (ghash-bit-length (len aad)) (ghash-bit-length (len ct)))) h)))
+  ;; GHASH_H(A, C) over the AAD, the ciphertext prefix ct[0..ct-len) and their bit lengths.
+  (def- ghash ((h str) (aad str) (ct str) (ct-len i64)) -> str
+    (ghash-loop aad 0 (len aad)
+      (list (cons ct ct-len) (cons (cat (ghash-bit-length (len aad)) (ghash-bit-length ct-len)) 16))
+      (bswap32 (bytes-u32-at h 0)) (bswap32 (bytes-u32-at h 4)) (bswap32 (bytes-u32-at h 8)) (bswap32 (bytes-u32-at h 12))
+      0 0 0 0))
 
-  ;; CTR keystream XOR from counter block nonce||ctr, incrementing only the low 32 bits (inc32).
-  (def- aes-gcm-ctr ((data str) (ks str) (sbox str) (nonce str) (ctr i64) (off i64) (acc (list str))) -> str
-    (let ((n (len data)))
-      (if (fx>= off n) (bytes-concat (reverse acc))
-        (let* ((pad (aes128-block (cat nonce (bytes-u32-be ctr)) ks sbox))
-               (out (if (fx<= (fx+ off 16) n) (block16-xor (sub data off (fx+ off 16)) pad)
-                      (bytes-xor (sub data off n) (sub pad 0 (fx- n off))))))
-          (aes-gcm-ctr data ks sbox nonce (fxand (fx+ ctr 1) 4294967295) (fx+ off 16) (cons out acc))))))
+  ;; CTR keystream XOR over data[off..end) from counter block nonce||ctr (n0..n2 are the nonce words),
+  ;; incrementing only the low 32 bits (inc32). Only a final partial block slices its input.
+  (def- aes-gcm-ctr ((sbox str) (ks AesKeys) (n0 i64) (n1 i64) (n2 i64) (data str) (off i64) (end i64)
+                     (ctr i64) (acc (list str))) -> str
+    (let ((rem (fx- end off)))
+      (cond
+        ((fx<= rem 0) (bytes-concat (reverse acc)))
+        ((fx>= rem 16)
+         (aes-gcm-ctr sbox ks n0 n1 n2 data (fx+ off 16) end (fxand (fx+ ctr 1) 4294967295)
+           (cons (aes-xor-block sbox ks n0 n1 n2 (bswap32 ctr) data off) acc)))
+        (t (bytes-concat (reverse (cons (bytes-xor (sub data off end)
+                                          (sub (aes-xor-block sbox ks n0 n1 n2 (bswap32 ctr) (zero-bytes 16) 0) 0 rem))
+                                        acc)))))))
 
-  ;; Tag for ciphertext ct: GHASH xor E(K, J0) with J0 = nonce||1 for 96-bit nonces.
-  (def- aes-gcm-tag ((ks str) (sbox str) (nonce str) (aad str) (ct str)) -> str
-    (block16-xor (ghash (aes128-block (zero-bytes 16) ks sbox) aad ct)
-                 (aes128-block (cat nonce (bytes-u32-be 1)) ks sbox)))
+  ;; Tag for ciphertext ct[0..ct-len): GHASH xor E(K, J0) with J0 = nonce||1 for 96-bit nonces.
+  (def- aes-gcm-tag ((sbox str) (ks AesKeys) (nonce str) (aad str) (ct str) (ct-len i64)) -> str
+    (block16-xor (ghash (aes128-block sbox ks (zero-bytes 16)) aad ct ct-len)
+                 (aes128-block sbox ks (cat (sub nonce 0 12) (bytes-u32-be 1)))))
 
   ;; Inputs inside SP 800-38D limits: 16-byte key, 12-byte nonce, plaintext under 2^32-2 blocks.
   (def- aes-gcm-inputs-ok ((key str) (nonce str) (n i64)) -> bool
@@ -1036,20 +1455,21 @@
   (def aes128-gcm-encrypt ((key str) (nonce str) (aad str) (plaintext str)) -> str
     (if (not (aes-gcm-inputs-ok key nonce (len plaintext)))
       (error "AES-128-GCM requires a 16-byte key and a 12-byte nonce")
-      (let* ((sbox (aes-sbox)) (ks (aes128-key-schedule key sbox))
-             (ct (aes-gcm-ctr plaintext ks sbox nonce 2 0 nil)))
-        (cat ct (aes-gcm-tag ks sbox nonce aad ct)))))
+      (let* ((sbox (aes-sbox)) (ks (aes128-key-schedule sbox key))
+             (ct (aes-gcm-ctr sbox ks (bytes-u32-at nonce 0) (bytes-u32-at nonce 4) (bytes-u32-at nonce 8)
+                   plaintext 0 (len plaintext) 2 nil)))
+        (cat ct (aes-gcm-tag sbox ks nonce aad ct (len ct))))))
 
   ;; AES-128-GCM decrypt: returns plaintext, or nil on malformed input or a tag mismatch (checked in
-  ;; constant time before any plaintext is produced).
+  ;; constant time over the ciphertext prefix in place, before any plaintext is produced).
   (def aes128-gcm-decrypt ((key str) (nonce str) (aad str) (ciphertext-tag str)) -> (? str)
     (let ((total (len ciphertext-tag)))
       (if (or (fx< total 16) (not (aes-gcm-inputs-ok key nonce (fx- total 16)))) nil
-        (let* ((ct (sub ciphertext-tag 0 (fx- total 16)))
-               (tag (sub ciphertext-tag (fx- total 16) total))
-               (sbox (aes-sbox)) (ks (aes128-key-schedule key sbox)))
-          (if (bytes-ct-eq tag (aes-gcm-tag ks sbox nonce aad ct))
-            (aes-gcm-ctr ct ks sbox nonce 2 0 nil)
+        (let* ((ct-len (fx- total 16))
+               (sbox (aes-sbox)) (ks (aes128-key-schedule sbox key)))
+          (if (bytes-ct-eq (sub ciphertext-tag ct-len total) (aes-gcm-tag sbox ks nonce aad ciphertext-tag ct-len))
+            (aes-gcm-ctr sbox ks (bytes-u32-at nonce 0) (bytes-u32-at nonce 4) (bytes-u32-at nonce 8)
+              ciphertext-tag 0 ct-len 2 nil)
             nil)))))
 
   ;; Record protection by negotiated suite: 16-byte keys are AES-128-GCM, 32-byte keys ChaCha20-Poly1305.
