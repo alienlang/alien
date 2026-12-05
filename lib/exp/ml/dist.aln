@@ -21,8 +21,10 @@
           distgroup-world-size distgroup-backend
           dist-init! dist-destroy! dist-barrier! dist-chunk-bounds
           dist-all-reduce! dist-all-gather! dist-reduce-scatter! dist-broadcast!
-          dist-all-to-all! dist-all-to-all-v! sharded-embedding-bag-fwd!
-          sharded-embedding-bag-fwd-bwd!
+          dist-all-to-all! dist-all-to-all-v! dist-all-to-all-v-quant!
+          dist-all-to-all-v-quant-with-bytes! qcomms-wire-bytes
+          sharded-embedding-bag-fwd! sharded-embedding-bag-fwd-quant!
+          sharded-embedding-bag-fwd-bwd! sharded-embedding-bag-fwd-bwd-quant!
           ddp-sync-grads! ddp-bucket-plan ddp-sync-grads-bucketed! ddp-minigpt-step!
           zero1-init! zero1-step!
           fsdp-shard-layer! fsdp-mlp-step!
@@ -1952,4 +1954,542 @@
             gv-r
             (let* ((global-valid (cdr gv-r))
                    (scale (if (num/f64-le global-valid 0.0) 0.0 (f64/ 1.0 global-valid))))
-              (ddp-sync-buckets-loop! pg seq1 buckets local-grads scale (map)))))))))
+              (ddp-sync-buckets-loop! pg seq1 buckets local-grads scale (map))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Quantized AllToAllv (QComms: bf16 / f16 / row-wise affine int8)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Returns t iff qdt is a supported QComms wire quantization dtype symbol.
+  (def- valid-qcomms-dtype-p ((qdt sym)) -> bool
+    (or (eq qdt 'bf16) (eq qdt 'f16) (eq qdt 'int8) (eq qdt 'f32)))
+
+  ;; Computes exact compressed payload bytes for one split of nelem f32 elements.
+  (def- qcomms-split-bytes ((nelem i64) (qdt sym) (row-dim i64)) -> i64
+    (cond
+      ((fx<= nelem 0) 0)
+      ((eq qdt 'f32) (fx* nelem 4))
+      ((or (eq qdt 'bf16) (eq qdt 'f16)) (fx* nelem 2))
+      ((eq qdt 'int8) (fx* (fx/ nelem row-dim) (fx+ row-dim 8)))
+      (t -1)))
+
+  ;; Sums compressed wire bytes for all peer splits (skipping self rank) in splits.
+  (def- qcomms-wire-bytes-loop ((splits (list i64)) (idx i64) (my-rank i64)
+                                (qdt sym) (row-dim i64) (acc i64)) -> i64
+    (if (null splits)
+      acc
+      (let ((b (if (and (not (eq qdt 'f32)) (fx= idx my-rank))
+                 0
+                 (qcomms-split-bytes (car splits) qdt row-dim))))
+        (qcomms-wire-bytes-loop (cdr splits) (fx+ idx 1) my-rank qdt row-dim (fx+ acc b)))))
+
+  ;; Pure helper returning expected wire payload bytes sent by my-rank for send-splits.
+  (def qcomms-wire-bytes ((send-splits (list i64))
+                          (my-rank i64)
+                          (quant-dtype sym)
+                          (row-dim i64)) -> i64
+    (if (fx<= (length send-splits) 1)
+      0
+      (qcomms-wire-bytes-loop send-splits 0 my-rank quant-dtype row-dim 0)))
+
+  ;; Returns t iff every element in xs is divisible by row-dim.
+  (def- splits-divisible-p ((xs (list i64)) (row-dim i64)) -> bool
+    (if (null xs)
+      t
+      (and (fx= (fxmod (car xs) row-dim) 0) (splits-divisible-p (cdr xs) row-dim))))
+
+  ;; Computes positive GCD of two non-negative integers via Euclid's algorithm.
+  (def- i64-gcd ((a i64) (b i64)) -> i64
+    (if (fx= b 0) a (i64-gcd b (fxmod a b))))
+
+  ;; Computes GCD across all positive column counts so every split is row-dim aligned.
+  (def- col-counts-gcd-loop ((xs (list i64)) (acc i64)) -> i64
+    (if (null xs)
+      (if (fx<= acc 0) 1 acc)
+      (let ((c (car xs)))
+        (col-counts-gcd-loop (cdr xs)
+                             (if (fx<= c 0)
+                               acc
+                               (if (fx= acc 0) c (i64-gcd acc c)))))))
+
+  ;; Quantized variable-split AllToAllv returning (ok . (list out-tensor next-seq wire-bytes)).
+  (def dist-all-to-all-v-quant-with-bytes! ((pg DistGroup)
+                                            (seq i64)
+                                            (t ten/Tensor)
+                                            (quant-dtype sym)
+                                            (row-dim i64)
+                                            (send-splits (list i64))
+                                            (recv-splits (list i64))
+                                            (out-shape (list i64))) -> (pair sym any) (!io !fs !net !try)
+    (let* ((sess (distgroup-sess pg))
+           (pg-id (distgroup-pg-id pg))
+           (w (distgroup-world-size pg))
+           (dt (ten/tensor-dtype t)))
+      (cond
+        ((not (valid-dist-rank-p w (distgroup-rank pg)))
+         (cons 'err "dist-all-to-all-v-quant!: invalid rank/world-size"))
+        ((not (valid-qcomms-dtype-p quant-dtype))
+         (cons 'err "dist-all-to-all-v-quant!: quant-dtype must be 'bf16, 'f16, 'int8, or 'f32"))
+        ((fx<= row-dim 0)
+         (cons 'err "dist-all-to-all-v-quant!: row-dim must be positive"))
+        ((and (not (eq quant-dtype 'f32)) (not (eq dt 'f32)))
+         (cons 'err "dist-all-to-all-v-quant!: quantized modes require f32 input tensor"))
+        ((not (splits-match-p send-splits w (ten/tensor-numel t)))
+         (cons 'err "dist-all-to-all-v-quant!: invalid send-splits for world-size and input numel"))
+        ((not (and (sh/shape-valid-p out-shape)
+                   (splits-match-p recv-splits w (sh/shape-numel out-shape))))
+         (cons 'err "dist-all-to-all-v-quant!: invalid out-shape or recv-splits"))
+        ((and (eq quant-dtype 'int8)
+              (not (and (splits-divisible-p send-splits row-dim)
+                        (splits-divisible-p recv-splits row-dim))))
+         (cons 'err "dist-all-to-all-v-quant!: int8 splits must be divisible by row-dim"))
+        (t
+         (let ((rh (ensure-rt-handle! sess t)))
+           (if (eq (car rh) 'err)
+             rh
+             (let* ((in-h (car (cdr rh)))
+                    (owned (cdr (cdr rh)))
+                    (r (rt/rt-dist-all-to-all-v-quant sess pg-id seq in-h
+                                                      (symbol-to-string quant-dtype)
+                                                      row-dim send-splits recv-splits))
+                    (_df (free-if-owned! sess in-h owned)))
+               (if (eq (car r) 'err)
+                 r
+                 (let* ((pair-res (cdr r))
+                        (out-h (car pair-res))
+                        (wire-b (cdr pair-res)))
+                   (cons 'ok (list (ten/tensor-from-rt-handle out-h dt out-shape)
+                                   (fx+ seq 1)
+                                   wire-b)))))))))))
+
+  ;; Quantized variable-split AllToAllv (bf16/f16/int8/f32), returning (ok . (cons out-tensor next-seq)).
+  (def dist-all-to-all-v-quant! ((pg DistGroup)
+                                 (seq i64)
+                                 (t ten/Tensor)
+                                 (quant-dtype sym)
+                                 (row-dim i64)
+                                 (send-splits (list i64))
+                                 (recv-splits (list i64))
+                                 (out-shape (list i64))) -> (pair sym any) (!io !fs !net !try)
+    (let ((r (dist-all-to-all-v-quant-with-bytes! pg seq t quant-dtype row-dim
+                                                  send-splits recv-splits out-shape)))
+      (if (eq (car r) 'err)
+        r
+        (let ((d (cdr r)))
+          (cons 'ok (cons (car d) (car (cdr d))))))))
+
+  ;; Table-wise sharded EmbeddingBagCollection forward over QComms AllToAllv.
+  (def sharded-embedding-bag-fwd-quant! ((pg DistGroup)
+                                         (seq i64)
+                                         (local-tables (list ten/Tensor))
+                                         (global-vals (list ten/Tensor))
+                                         (global-offs (list ten/Tensor))
+                                         (rank-table-counts (list i64))
+                                         (local-b i64)
+                                         (emb-dim i64)
+                                         (mode sym)
+                                         (quant-dtype sym)) -> (pair sym any) (!io !fs !net !try)
+    (let* ((sess (distgroup-sess pg))
+           (w (distgroup-world-size pg))
+           (my-rank (distgroup-rank pg))
+           (total-t (if (valid-dist-rank-p w my-rank)
+                      (sum-bounded-counts rank-table-counts w 1125899906842623 0)
+                      -1)))
+      (cond
+        ((not (valid-dist-rank-p w my-rank))
+         (cons 'err "sharded-embedding-bag-fwd-quant!: invalid rank/world-size"))
+        ((not (valid-qcomms-dtype-p quant-dtype))
+         (cons 'err "sharded-embedding-bag-fwd-quant!: quant-dtype must be 'bf16, 'f16, 'int8, or 'f32"))
+        ((fx< total-t 0)
+         (cons 'err "sharded-embedding-bag-fwd-quant!: rank-table-counts must have world-size bounded non-negative counts"))
+        ((or (fx<= local-b 0) (fx<= emb-dim 0)
+             (not (sh/shape-valid-p (list w local-b emb-dim)))
+             (not (sh/shape-valid-p (list local-b total-t emb-dim))))
+         (cons 'err "sharded-embedding-bag-fwd-quant!: local-b/emb-dim must be positive and within shape bounds"))
+        ((not (or (eq mode 'sum) (eq mode 'mean)))
+         (cons 'err "sharded-embedding-bag-fwd-quant!: mode must be 'sum or 'mean"))
+        (t
+         (let ((local-t (nth-i64 rank-table-counts my-rank)))
+           (cond
+             ((not (fx= (length local-tables) local-t))
+              (cons 'err "sharded-embedding-bag-fwd-quant!: local-tables count mismatch"))
+             ((or (not (fx= (length global-vals) local-t)) (not (fx= (length global-offs) local-t)))
+              (cons 'err "sharded-embedding-bag-fwd-quant!: global-vals/global-offs count mismatch"))
+             ((not (validate-sharded-tables-loop local-tables global-offs emb-dim (fx* w local-b)))
+              (cons 'err "sharded-embedding-bag-fwd-quant!: table dim or offsets batch length mismatch"))
+             (t
+              (let* ((local-cols (fx* local-t emb-dim))
+                     (send-chunk (fx* local-b local-cols))
+                     (send-splits (repeat-i64-loop send-chunk w '()))
+                     (recv-splits (scale-i64-list rank-table-counts (fx* local-b emb-dim)))
+                     (recv-total (fx* local-b (fx* total-t emb-dim)))
+                     (dt (if (null local-tables) 'f32 (ten/tensor-dtype (car local-tables))))
+                     (local-pooled (if (fx= local-t 0)
+                                     (ten/tensor-zeros (list 0) dt)
+                                     (let* ((outs (eval-local-eb-list local-tables global-vals global-offs mode '()))
+                                            (cat-t (if (null (cdr outs)) (car outs) (ops/t-concat outs 1))))
+                                       (ten/t-reshape cat-t (list (fx* w send-chunk))))))
+                     (r-loc (ex/ml-run! sess (list local-pooled) nil)))
+                (if (eq (car r-loc) 'err)
+                  r-loc
+                  (let* ((loc-real (car (cdr r-loc)))
+                         (a2a (dist-all-to-all-v-quant! pg seq loc-real quant-dtype emb-dim
+                                                        send-splits recv-splits (list recv-total)))
+                         (_fl (free-tensor! sess loc-real)))
+                    (if (eq (car a2a) 'err)
+                      a2a
+                      (let* ((flat-recv (car (cdr a2a)))
+                             (seq1 (cdr (cdr a2a)))
+                             (blocks (unpack-rank-blocks-loop flat-recv rank-table-counts local-b emb-dim 0 '()))
+                             (combined
+                               (cond
+                                 ((null blocks)
+                                  (ten/tensor-zeros (list local-b 0) dt))
+                                 ((null (cdr blocks)) (car blocks))
+                                 (t (ops/t-concat blocks 1))))
+                             (r-out (ex/ml-run! sess (list combined) (list flat-recv))))
+                        (if (eq (car r-out) 'err)
+                          (let ((_ff (free-tensor! sess flat-recv))) r-out)
+                          (cons 'ok (cons (car (cdr r-out)) seq1)))))))))))))))
+
+  ;; Table-wise sharded EmbeddingBag forward + backward over QComms AllToAllv.
+  (def- sharded-eb-table-wise-quant! ((pg DistGroup) (seq i64)
+                                      (local-tables (list ten/Tensor))
+                                      (global-vals (list ten/Tensor))
+                                      (global-offs (list ten/Tensor))
+                                      (local-dout ten/Tensor)
+                                      (rank-table-counts (list i64))
+                                      (local-b i64) (emb-dim i64)
+                                      (mode sym) (quant-dtype sym)) -> (pair sym any) (!io !fs !net !try)
+    (let* ((sess (distgroup-sess pg))
+           (w (distgroup-world-size pg))
+           (my-rank (distgroup-rank pg))
+           (local-t (if (fx= (length rank-table-counts) w) (nth-i64 rank-table-counts my-rank) -1))
+           (total-t (sum-i64-list rank-table-counts 0))
+           (dout-sh (ten/tensor-shape local-dout)))
+      (cond
+        ((not (and (fx= (ten/tensor-rank local-dout) 2)
+                   (fx= (car dout-sh) local-b)
+                   (fx= (car (cdr dout-sh)) (fx* total-t emb-dim))))
+         (cons 'err "sharded-embedding-bag-fwd-bwd-quant!: table-wise local-dout shape mismatch"))
+        (t
+         (let ((fwd-r (sharded-embedding-bag-fwd-quant! pg seq local-tables global-vals global-offs
+                                                        rank-table-counts local-b emb-dim mode quant-dtype)))
+           (if (eq (car fwd-r) 'err)
+             fwd-r
+             (let* ((out-t (car (cdr fwd-r)))
+                    (seq1 (cdr (cdr fwd-r)))
+                    (dt (ten/tensor-dtype local-dout))
+                    (col-counts (scale-i64-list rank-table-counts emb-dim))
+                    (send-splits (scale-i64-list col-counts local-b))
+                    (recv-chunk (fx* local-b (fx* local-t emb-dim)))
+                    (recv-splits (repeat-i64-loop recv-chunk w '()))
+                    (recv-total (fx* w recv-chunk))
+                    (send-blks (pack-cols-for-a2a-loop local-dout col-counts local-b 0 '()))
+                    (send-flat
+                      (cond
+                        ((null send-blks) (ten/tensor-zeros '(0) dt))
+                        ((null (cdr send-blks)) (car send-blks))
+                        (t (ops/t-concat send-blks 0))))
+                    (r-send (ex/ml-run! sess (list send-flat) nil)))
+               (if (eq (car r-send) 'err)
+                 (let ((_fo (free-tensor! sess out-t))) r-send)
+                 (let* ((send-real (car (cdr r-send)))
+                        (a2a (dist-all-to-all-v-quant! pg seq1 send-real quant-dtype emb-dim
+                                                       send-splits recv-splits (list recv-total)))
+                        (_fs (free-tensor! sess send-real)))
+                   (if (eq (car a2a) 'err)
+                     (let ((_fo (free-tensor! sess out-t))) a2a)
+                     (let* ((flat-gd (car (cdr a2a)))
+                            (seq2 (cdr (cdr a2a))))
+                       (if (fx= local-t 0)
+                         (let ((_fg (free-tensor! sess flat-gd)))
+                           (cons 'ok (list out-t '() seq2)))
+                         (let* ((gd-2d (ten/t-reshape flat-gd (list (fx* w local-b) (fx* local-t emb-dim))))
+                                (grad-lazy (eval-local-eb-bwd-loop gd-2d local-tables global-vals global-offs
+                                                                   emb-dim 0 mode '()))
+                                (r-grads (ex/ml-run! sess grad-lazy (list flat-gd))))
+                           (if (eq (car r-grads) 'err)
+                             (let ((_fo (free-tensor! sess out-t))
+                                   (_fg (free-tensor! sess flat-gd)))
+                               r-grads)
+                             (cons 'ok (list out-t (cdr r-grads) seq2))))))))))))))))
+
+  ;; Repeats tensor t w times into a list for QComms AllGather-via-AllToAllv.
+  (def- repeat-tensor-list ((t ten/Tensor) (n i64) (acc (list ten/Tensor))) -> (list ten/Tensor)
+    (if (fx<= n 0) acc (repeat-tensor-list t (fx- n 1) (cons t acc))))
+
+  ;; Row-wise sharded EmbeddingBag forward + backward over QComms AllToAllv.
+  (def- sharded-eb-row-wise-quant! ((pg DistGroup) (seq i64)
+                                    (local-tables (list ten/Tensor))
+                                    (global-vals (list ten/Tensor))
+                                    (global-offs (list ten/Tensor))
+                                    (local-dout ten/Tensor)
+                                    (rank-row-counts (list i64))
+                                    (local-b i64) (emb-dim i64)
+                                    (mode sym) (quant-dtype sym)) -> (pair sym any) (!io !fs !net !try)
+    (let* ((sess (distgroup-sess pg))
+           (w (distgroup-world-size pg))
+           (my-rank (distgroup-rank pg))
+           (global-b (fx* w local-b))
+           (total-v (sum-bounded-counts rank-row-counts w 1125899906842623 0))
+           (r-start (prefix-sum-i64 rank-row-counts my-rank 0))
+           (r-count (nth-i64 rank-row-counts my-rank))
+           (r-end (fx+ r-start r-count))
+           (dout-sh (ten/tensor-shape local-dout)))
+      (cond
+        ((fx< total-v 0)
+         (cons 'err "sharded-embedding-bag-fwd-bwd-quant!: row-wise rank-row-counts overflow or invalid"))
+        ((or (not (fx= (length local-tables) 1))
+             (not (fx= (length global-vals) 1))
+             (not (fx= (length global-offs) 1)))
+         (cons 'err "sharded-embedding-bag-fwd-bwd-quant!: row-wise expects 1 table shard, 1 vals, 1 offs"))
+        ((not (and (fx= (ten/tensor-rank (car local-tables)) 2)
+                   (emb-float-dtype-p (ten/tensor-dtype (car local-tables)))
+                   (fx= (car (ten/tensor-shape (car local-tables))) r-count)
+                   (fx= (car (cdr (ten/tensor-shape (car local-tables)))) emb-dim)))
+         (cons 'err "sharded-embedding-bag-fwd-bwd-quant!: row-wise local table shape or dtype mismatch"))
+        ((not (and (fx= (ten/tensor-rank local-dout) 2)
+                   (eq (ten/tensor-dtype local-dout) (ten/tensor-dtype (car local-tables)))
+                   (fx= (car dout-sh) local-b)
+                   (fx= (car (cdr dout-sh)) emb-dim)))
+         (cons 'err "sharded-embedding-bag-fwd-bwd-quant!: row-wise local-dout shape or dtype mismatch"))
+        ((not (and (fx= (ten/tensor-rank (car global-vals)) 1)
+                   (csr-idx-dtype-p (ten/tensor-dtype (car global-vals)))))
+         (cons 'err "sharded-embedding-bag-fwd-bwd-quant!: row-wise global-vals must be 1D i32/i64"))
+        ((not (and (fx= (ten/tensor-rank (car global-offs)) 1)
+                   (csr-idx-dtype-p (ten/tensor-dtype (car global-offs)))
+                   (fx= (car (ten/tensor-shape (car global-offs))) (fx+ global-b 1))))
+         (cons 'err "sharded-embedding-bag-fwd-bwd-quant!: row-wise global-offs length mismatch"))
+        (t
+         (let* ((tbl (car local-tables))
+                (dt (ten/tensor-dtype tbl))
+                (vr (tensor-to-host-list-any! sess (car global-vals)))
+                (or-r (tensor-to-host-list-any! sess (car global-offs))))
+           (cond
+             ((eq (car vr) 'err) vr)
+             ((eq (car or-r) 'err) or-r)
+             ((not (fx= (length (cdr or-r)) (fx+ global-b 1)))
+              (cons 'err "sharded-embedding-bag-fwd-bwd-quant!: row-wise global-offs length mismatch"))
+             (t
+              (let ((filt-r (filter-csr-for-rows "row-wise" (cdr vr) (cdr or-r) total-v r-start r-end)))
+                (if (eq (car filt-r) 'err)
+                  filt-r
+                  (let* ((filt (cdr filt-r))
+                         (l-vals (car filt))
+                         (l-offs (car (cdr filt)))
+                         (g-lens (car (cdr (cdr filt))))
+                         (local-nnz (car (cdr (cdr (cdr filt)))))
+                         (lv-t (ten/tensor-from-i64-list (list local-nnz) l-vals))
+                         (lo-t (ten/tensor-from-i64-list (list (fx+ global-b 1)) l-offs))
+                         (local-partial (if (fx= r-count 0)
+                                          (ten/tensor-zeros (list global-b emb-dim) dt)
+                                          (ops/t-embedding-bag tbl lv-t lo-t nil 'sum)))
+                         (chunk (fx* local-b emb-dim))
+                         (splits (repeat-i64-loop chunk w '()))
+                         (flat-send (ten/t-reshape local-partial (list (fx* w chunk))))
+                         (r-loc (ex/ml-run! sess (list flat-send) nil)))
+                    (if (eq (car r-loc) 'err)
+                      r-loc
+                      (let* ((loc-real (car (cdr r-loc)))
+                             (a2a-fwd (dist-all-to-all-v-quant! pg seq loc-real quant-dtype emb-dim
+                                                                splits splits (list w local-b emb-dim)))
+                             (_fl (free-tensor! sess loc-real)))
+                        (if (eq (car a2a-fwd) 'err)
+                          a2a-fwd
+                          (let* ((recv-3d (car (cdr a2a-fwd)))
+                                 (seq1 (cdr (cdr a2a-fwd)))
+                                 (summed-2d (ops/t-sum recv-3d 0 nil))
+                                 (inv-scale (if (eq mode 'mean)
+                                              (let ((invs (inv-bag-lens-slice g-lens (fx* my-rank local-b) local-b '())))
+                                                (if (eq dt 'f64)
+                                                  (ten/tensor-from-f64-list (list local-b 1) invs)
+                                                  (ten/tensor-from-f32-list (list local-b 1) invs)))
+                                              nil))
+                                 (out-lazy (if (eq mode 'mean) (ops/t-mul summed-2d inv-scale) summed-2d))
+                                 (r-out (ex/ml-run! sess (list out-lazy) (list recv-3d))))
+                            (if (eq (car r-out) 'err)
+                              (let ((_fr (free-tensor! sess recv-3d))) r-out)
+                              (let* ((out-t (car (cdr r-out)))
+                                     (scaled-dout (if (eq mode 'mean)
+                                                    (ops/t-mul local-dout inv-scale)
+                                                    local-dout))
+                                     (sd-flat (ten/t-reshape (ten/t-contiguous scaled-dout) (list chunk)))
+                                     (tiled (if (fx= w 1)
+                                              sd-flat
+                                              (ops/t-concat (repeat-tensor-list sd-flat w '()) 0)))
+                                     (r-sd (ex/ml-run! sess (list tiled) nil)))
+                                (if (eq (car r-sd) 'err)
+                                  (let ((_fo (free-tensor! sess out-t))) r-sd)
+                                  (let* ((sd-real (car (cdr r-sd)))
+                                         (a2a-bwd (dist-all-to-all-v-quant! pg seq1 sd-real quant-dtype emb-dim
+                                                                            splits splits (list global-b emb-dim)))
+                                         (_fsd (free-tensor! sess sd-real)))
+                                    (if (eq (car a2a-bwd) 'err)
+                                      (let ((_fo (free-tensor! sess out-t))) a2a-bwd)
+                                      (let* ((gd-global (car (cdr a2a-bwd)))
+                                             (seq2 (cdr (cdr a2a-bwd)))
+                                             (dw-lazy (if (fx= r-count 0)
+                                                        (ten/tensor-zeros (list 0 emb-dim) dt)
+                                                        (ops/t-embedding-bag-bwd gd-global lv-t lo-t nil r-count 'sum)))
+                                             (r-dw (ex/ml-run! sess (list dw-lazy) (list gd-global))))
+                                        (if (eq (car r-dw) 'err)
+                                          (let ((_fo (free-tensor! sess out-t))
+                                                (_fgd (free-tensor! sess gd-global)))
+                                            r-dw)
+                                          (cons 'ok (list out-t (list (car (cdr r-dw))) seq2)))))))))))))))))))))))
+
+  ;; Column-wise sharded EmbeddingBag forward + backward over QComms AllToAllv.
+  (def- sharded-eb-col-wise-quant! ((pg DistGroup) (seq i64)
+                                    (local-tables (list ten/Tensor))
+                                    (global-vals (list ten/Tensor))
+                                    (global-offs (list ten/Tensor))
+                                    (local-dout ten/Tensor)
+                                    (rank-col-counts (list i64))
+                                    (local-b i64) (emb-dim i64)
+                                    (mode sym) (quant-dtype sym)) -> (pair sym any) (!io !fs !net !try)
+    (let* ((sess (distgroup-sess pg))
+           (w (distgroup-world-size pg))
+           (my-rank (distgroup-rank pg))
+           (global-b (fx* w local-b))
+           (c-count (nth-i64 rank-col-counts my-rank))
+           (total-d (sum-i64-list rank-col-counts 0))
+           (row-dim (col-counts-gcd-loop rank-col-counts 0))
+           (dout-sh (ten/tensor-shape local-dout)))
+      (cond
+        ((or (not (fx= (length local-tables) 1))
+             (not (fx= (length global-vals) 1))
+             (not (fx= (length global-offs) 1)))
+         (cons 'err "sharded-embedding-bag-fwd-bwd-quant!: column-wise expects 1 table shard, 1 vals, 1 offs"))
+        ((not (fx= total-d emb-dim))
+         (cons 'err "sharded-embedding-bag-fwd-bwd-quant!: sum(rank-col-counts) must equal emb-dim"))
+        ((not (and (fx= (ten/tensor-rank (car local-tables)) 2)
+                   (emb-float-dtype-p (ten/tensor-dtype (car local-tables)))
+                   (fx= (car (cdr (ten/tensor-shape (car local-tables)))) c-count)))
+         (cons 'err "sharded-embedding-bag-fwd-bwd-quant!: column-wise local table shape or dtype mismatch"))
+        ((not (and (fx= (ten/tensor-rank local-dout) 2)
+                   (eq (ten/tensor-dtype local-dout) (ten/tensor-dtype (car local-tables)))
+                   (fx= (car dout-sh) local-b)
+                   (fx= (car (cdr dout-sh)) emb-dim)))
+         (cons 'err "sharded-embedding-bag-fwd-bwd-quant!: column-wise local-dout shape or dtype mismatch"))
+        ((not (and (fx= (ten/tensor-rank (car global-vals)) 1)
+                   (csr-idx-dtype-p (ten/tensor-dtype (car global-vals)))))
+         (cons 'err "sharded-embedding-bag-fwd-bwd-quant!: column-wise global-vals must be 1D i32/i64"))
+        ((not (and (fx= (ten/tensor-rank (car global-offs)) 1)
+                   (csr-idx-dtype-p (ten/tensor-dtype (car global-offs)))
+                   (fx= (car (ten/tensor-shape (car global-offs))) (fx+ global-b 1))))
+         (cons 'err "sharded-embedding-bag-fwd-bwd-quant!: column-wise global-offs length mismatch"))
+        (t
+         (let* ((tbl (car local-tables))
+                (v (car (ten/tensor-shape tbl)))
+                (dt (ten/tensor-dtype tbl))
+                (g-vals (car global-vals))
+                (g-offs (car global-offs))
+                (zero-chk (if (fx= c-count 0)
+                            (let ((vr (tensor-to-host-list-any! sess g-vals))
+                                  (or-r (tensor-to-host-list-any! sess g-offs)))
+                              (cond
+                                ((eq (car vr) 'err) vr)
+                                ((eq (car or-r) 'err) or-r)
+                                (t (filter-csr-for-rows "column-wise" (cdr vr) (cdr or-r) v 0 0))))
+                            (cons 'ok nil))))
+           (if (eq (car zero-chk) 'err)
+             zero-chk
+             (let* ((local-pooled (if (fx= c-count 0)
+                                    (ten/tensor-zeros '(0) dt)
+                                    (ten/t-reshape (ops/t-embedding-bag tbl g-vals g-offs nil mode)
+                                                   (list (fx* global-b c-count)))))
+                    (r-loc (ex/ml-run! sess (list local-pooled) nil)))
+               (if (eq (car r-loc) 'err)
+                 r-loc
+                 (let* ((loc-real (car (cdr r-loc)))
+                        (send-splits (repeat-i64-loop (fx* local-b c-count) w '()))
+                        (recv-splits (scale-i64-list rank-col-counts local-b))
+                        (recv-total (fx* local-b total-d))
+                        (a2a-fwd (dist-all-to-all-v-quant! pg seq loc-real quant-dtype row-dim
+                                                           send-splits recv-splits (list recv-total)))
+                        (_fl (free-tensor! sess loc-real)))
+                   (if (eq (car a2a-fwd) 'err)
+                     a2a-fwd
+                     (let* ((flat-recv (car (cdr a2a-fwd)))
+                            (seq1 (cdr (cdr a2a-fwd)))
+                            (blks (unpack-col-blocks-loop flat-recv rank-col-counts local-b 0 '()))
+                            (combined
+                              (cond
+                                ((null blks) (ten/tensor-zeros (list local-b 0) dt))
+                                ((null (cdr blks)) (car blks))
+                                (t (ops/t-concat blks 1))))
+                            (r-out (ex/ml-run! sess (list combined) (list flat-recv))))
+                       (if (eq (car r-out) 'err)
+                         (let ((_ff (free-tensor! sess flat-recv))) r-out)
+                         (let* ((out-t (car (cdr r-out)))
+                                (bwd-blks (pack-cols-for-a2a-loop local-dout rank-col-counts local-b 0 '()))
+                                (bwd-send
+                                  (cond
+                                    ((null bwd-blks) (ten/tensor-zeros '(0) dt))
+                                    ((null (cdr bwd-blks)) (car bwd-blks))
+                                    (t (ops/t-concat bwd-blks 0))))
+                                (r-bs (ex/ml-run! sess (list bwd-send) nil)))
+                           (if (eq (car r-bs) 'err)
+                             (let ((_fo (free-tensor! sess out-t))) r-bs)
+                             (let* ((bs-real (car (cdr r-bs)))
+                                    (bwd-recv-total (fx* global-b c-count))
+                                    (a2a-bwd (dist-all-to-all-v-quant! pg seq1 bs-real quant-dtype row-dim
+                                                                       recv-splits send-splits
+                                                                       (list bwd-recv-total)))
+                                    (_fbs (free-tensor! sess bs-real)))
+                               (if (eq (car a2a-bwd) 'err)
+                                 (let ((_fo (free-tensor! sess out-t))) a2a-bwd)
+                                 (let* ((flat-gd (car (cdr a2a-bwd)))
+                                        (seq2 (cdr (cdr a2a-bwd)))
+                                        (dw-lazy (if (fx= c-count 0)
+                                                   (ten/tensor-zeros (list v 0) dt)
+                                                   (ops/t-embedding-bag-bwd
+                                                     (ten/t-reshape flat-gd (list global-b c-count))
+                                                     g-vals g-offs nil v mode)))
+                                        (r-dw (ex/ml-run! sess (list dw-lazy) (list flat-gd))))
+                                   (if (eq (car r-dw) 'err)
+                                     (let ((_fo (free-tensor! sess out-t))
+                                           (_fg (free-tensor! sess flat-gd)))
+                                       r-dw)
+                                     (cons 'ok (list out-t (list (car (cdr r-dw))) seq2))))))))))))))))))))
+
+  ;; Unified multi-rank sharded EmbeddingBag forward + backward with QComms wire compression
+  ;; (quant-dtype in 'bf16, 'f16, 'int8, 'f32) supporting 'table-wise, 'row-wise, and 'column-wise.
+  (def sharded-embedding-bag-fwd-bwd-quant! ((pg DistGroup)
+                                             (seq i64)
+                                             (strategy sym)
+                                             (local-tables (list ten/Tensor))
+                                             (global-vals (list ten/Tensor))
+                                             (global-offs (list ten/Tensor))
+                                             (local-dout ten/Tensor)
+                                             (rank-counts (list i64))
+                                             (local-b i64)
+                                             (emb-dim i64)
+                                             (mode sym)
+                                             (quant-dtype sym)) -> (pair sym any) (!io !fs !net !try)
+    (let ((w (distgroup-world-size pg)))
+      (cond
+        ((not (valid-dist-rank-p w (distgroup-rank pg)))
+         (cons 'err "sharded-embedding-bag-fwd-bwd-quant!: invalid rank/world-size"))
+        ((not (valid-qcomms-dtype-p quant-dtype))
+         (cons 'err "sharded-embedding-bag-fwd-bwd-quant!: quant-dtype must be 'bf16, 'f16, 'int8, or 'f32"))
+        ((not (fx= (length rank-counts) w))
+         (cons 'err "sharded-embedding-bag-fwd-bwd-quant!: rank-counts length must equal world-size"))
+        ((or (fx<= local-b 0) (fx<= emb-dim 0)
+             (not (all-nonneg-i64-p rank-counts))
+             (not (sh/shape-valid-p (list w local-b emb-dim))))
+         (cons 'err "sharded-embedding-bag-fwd-bwd-quant!: local-b/emb-dim must be positive and counts non-negative"))
+        ((not (or (eq mode 'sum) (eq mode 'mean)))
+         (cons 'err "sharded-embedding-bag-fwd-bwd-quant!: mode must be 'sum or 'mean"))
+        ((eq strategy 'table-wise)
+         (sharded-eb-table-wise-quant! pg seq local-tables global-vals global-offs local-dout
+                                       rank-counts local-b emb-dim mode quant-dtype))
+        ((eq strategy 'row-wise)
+         (sharded-eb-row-wise-quant! pg seq local-tables global-vals global-offs local-dout
+                                     rank-counts local-b emb-dim mode quant-dtype))
+        ((eq strategy 'column-wise)
+         (sharded-eb-col-wise-quant! pg seq local-tables global-vals global-offs local-dout
+                                     rank-counts local-b emb-dim mode quant-dtype))
+        (t
+         (cons 'err "sharded-embedding-bag-fwd-bwd-quant!: strategy must be 'table-wise, 'row-wise, or 'column-wise"))))))
