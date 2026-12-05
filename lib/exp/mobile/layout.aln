@@ -120,19 +120,6 @@
     (height-basis i64)
     (children (list NodePlan)))
 
-  ;; Internal per-child state during the frozen integer Flexbox freeze loop.
-  (struct FlexItem
-    (idx i64)
-    (child ui/VNode)
-    (base i64)
-    (min-sz i64)
-    (max-sz i64)
-    (grow i64)
-    (shrink i64)
-    (frozen bool)
-    (size i64)
-    (in-e bool))
-
   ;; ---------------------------------------------------------------------------
   ;; Default monospace text measurement and context constructor
   ;; ---------------------------------------------------------------------------
@@ -228,21 +215,35 @@
 
   ;; Plan intrinsic widths bottom-up; height measurement does not participate in this pass.
   (def- width-plan ((n ui/VNode) (ctx LayoutCtx) (depth i64)) -> (res/Result WidthPlan i64)
-    (if (> depth (p/AM-MAX-TREE-DEPTH)) (res/Err (p/AM-ERR-STACK))
+    (if (> depth (p/AM-MAX-TREE-DEPTH))
+      (res/Err (p/AM-ERR-STACK))
       (let* ((st (ui/vnode-style n))
              (kind (ui/vnode-kind n))
-             (gap (ui/style-gap-q4 st))
-             (measure (if (text-kind-p kind) (text-metrics n (p/AM-Q4-COORD-MAX) ctx) (cons 0 0))))
-        (match (plan-child-widths (ui/vnode-children n) (= kind (p/AM-VIEW-HSTACK)) gap ctx (+ depth 1) 0 nil)
-          ((res/Err e) (res/Err e))
-          ((res/Ok data)
-           (let* ((w (ui/style-w-q4 st))
-                  (content (cond ((text-kind-p kind) (car measure))
-                                 ((= kind (p/AM-VIEW-TOGGLE)) 816)
-                                 (t (cdr data))))
-                  (basis (if (>= w 0) w (+ content (ui/style-pad-left-q4 st) (ui/style-pad-right-q4 st)))))
-             (if (or (< basis 0) (> basis (p/AM-Q4-COORD-MAX))) (res/Err (p/AM-ERR-OVERFLOW))
-               (res/Ok (make-widthplan n basis (car measure) (cdr measure) (car data))))))))))
+             (w (ui/style-w-q4 st))
+             (h (ui/style-h-q4 st))
+             (is-txt (text-kind-p kind))
+             (need-m (and is-txt (or (< w 0) (< h 0))))
+             (measure (if need-m (text-metrics n (p/AM-Q4-COORD-MAX) ctx) (cons 0 0)))
+             (cs (ui/vnode-children n)))
+        (if (null cs)
+          (let* ((content (cond (is-txt (car measure))
+                                ((= kind (p/AM-VIEW-TOGGLE)) 816)
+                                (t 0)))
+                 (basis (if (>= w 0) w (+ content (ui/style-pad-left-q4 st) (ui/style-pad-right-q4 st)))))
+            (if (or (< basis 0) (> basis (p/AM-Q4-COORD-MAX)))
+              (res/Err (p/AM-ERR-OVERFLOW))
+              (res/Ok (make-widthplan n basis (car measure) (cdr measure) nil))))
+          (let ((gap (ui/style-gap-q4 st)))
+            (match (plan-child-widths cs (= kind (p/AM-VIEW-HSTACK)) gap ctx (+ depth 1) 0 nil)
+              ((res/Err e) (res/Err e))
+              ((res/Ok data)
+               (let* ((content (cond (is-txt (car measure))
+                                     ((= kind (p/AM-VIEW-TOGGLE)) 816)
+                                     (t (cdr data))))
+                      (basis (if (>= w 0) w (+ content (ui/style-pad-left-q4 st) (ui/style-pad-right-q4 st)))))
+                 (if (or (< basis 0) (> basis (p/AM-Q4-COORD-MAX)))
+                   (res/Err (p/AM-ERR-OVERFLOW))
+                   (res/Ok (make-widthplan n basis (car measure) (cdr measure) (car data))))))))))))
 
   ;; Order child plans by occurrence, not by sibling or ancestor keys.
   (def- plan-child-widths ((cs (list ui/VNode)) (row bool) (gap i64) (ctx LayoutCtx)
@@ -261,54 +262,53 @@
                  (next (if row (+ acc cw (if (null plans) 0 gap)) (max2 acc cw))))
             (plan-child-widths (cdr cs) row gap ctx depth next (cons wp plans))))))))
 
-  ;; Use raw width bases for horizontal flex, which will clamp them in the solver.
-  (def- flex-width-bases ((ps (list WidthPlan)) (acc (list (pair ui/VNode i64)))) -> (list (pair ui/VNode i64))
-    (if (null ps) (reverse acc)
-      (let ((wp (car ps)))
-        (flex-width-bases (cdr ps) (cons (cons (widthplan-node wp) (widthplan-basis wp)) acc)))))
-
-  ;; Feed raw height bases into the vertical flex solver.
-  (def- flex-height-bases ((ps (list NodePlan)) (acc (list (pair ui/VNode i64)))) -> (list (pair ui/VNode i64))
-    (if (null ps) (reverse acc)
-      (let ((np (car ps)))
-        (flex-height-bases (cdr ps) (cons (cons (widthplan-node (nodeplan-width-plan np))
-                                                (nodeplan-height-basis np)) acc)))))
-
-  ;; Row widths are already resolved. Copy them into the placement stream without another solve.
-  (def- placed-row-items ((ps (list NodePlan)) (idx i64) (acc (list FlexItem))) -> (list FlexItem)
-    (if (null ps) (reverse acc)
-      (let* ((np (car ps))
-             (n (widthplan-node (nodeplan-width-plan np)))
-             (w (nodeplan-width np)))
-        (placed-row-items (cdr ps) (+ idx 1) (cons (make-flexitem idx n w w w 0 0 t w nil) acc)))))
-
   ;; Resolve horizontal sizes top-down, then build wrapped height bases bottom-up.
   (def- plan-heights ((wp WidthPlan) (w i64) (ctx LayoutCtx)) -> (res/Result NodePlan i64)
     (let* ((n (widthplan-node wp))
            (st (ui/vnode-style n))
            (ps (widthplan-children wp))
            (kind (ui/vnode-kind n))
-           (row (= kind (p/AM-VIEW-HSTACK)))
-           (column (or (= kind (p/AM-VIEW-VSTACK)) (= kind (p/AM-VIEW-SCROLL-VIEW))))
-           (inner (max2 0 (- w (+ (ui/style-pad-left-q4 st) (ui/style-pad-right-q4 st)))))
-           (gap (ui/style-gap-q4 st))
-           (align (ui/style-align-items st))
-           (widths (if row (resolve-flex-items (flex-width-bases ps nil) t inner (* gap (max2 0 (- (len ps) 1))))
-                     (res/Ok nil))))
-      (match widths
-        ((res/Err e) (res/Err e))
-        ((res/Ok items)
-         (match (plan-child-heights ps items column inner align gap ctx 0 nil)
-           ((res/Err e) (res/Err e))
-           ((res/Ok data)
-            (let* ((h (ui/style-h-q4 st))
-                   (content (cond ((text-kind-p kind)
-                                   (if (< inner (widthplan-text-w wp)) (cdr (text-metrics n inner ctx)) (widthplan-text-h wp)))
-                                  ((= kind (p/AM-VIEW-TOGGLE)) 496)
-                                  (t (cdr data))))
-                   (basis (if (>= h 0) h (+ content (ui/style-pad-top-q4 st) (ui/style-pad-bot-q4 st)))))
-              (if (or (< basis 0) (> basis (p/AM-Q4-COORD-MAX))) (res/Err (p/AM-ERR-OVERFLOW))
-                (res/Ok (make-nodeplan w wp basis (car data)))))))))))
+           (h (ui/style-h-q4 st)))
+      (if (null ps)
+        (let ((basis (if (>= h 0)
+                       h
+                       (let* ((inner (max2 0 (- w (+ (ui/style-pad-left-q4 st) (ui/style-pad-right-q4 st)))))
+                              (content (cond ((text-kind-p kind)
+                                              (if (< inner (widthplan-text-w wp))
+                                                (cdr (text-metrics n inner ctx))
+                                                (widthplan-text-h wp)))
+                                             ((= kind (p/AM-VIEW-TOGGLE)) 496)
+                                             (t 0))))
+                         (+ content (ui/style-pad-top-q4 st) (ui/style-pad-bot-q4 st))))))
+          (if (or (< basis 0) (> basis (p/AM-Q4-COORD-MAX)))
+            (res/Err (p/AM-ERR-OVERFLOW))
+            (res/Ok (make-nodeplan w wp basis nil))))
+        (let* ((row (= kind (p/AM-VIEW-HSTACK)))
+               (column (or (= kind (p/AM-VIEW-VSTACK)) (= kind (p/AM-VIEW-SCROLL-VIEW))))
+               (inner (max2 0 (- w (+ (ui/style-pad-left-q4 st) (ui/style-pad-right-q4 st)))))
+               (gap (ui/style-gap-q4 st))
+               (align (ui/style-align-items st))
+               (widths (if row
+                         (solve-flex-row ps inner (* gap (max2 0 (- (len ps) 1))))
+                         (res/Ok (i64-vec-make 0 0)))))
+          (match widths
+            ((res/Err e) (res/Err e))
+            ((res/Ok fv)
+             (match (plan-child-heights ps fv row 0 column inner align gap ctx 0 nil)
+               ((res/Err e) (res/Err e))
+               ((res/Ok data)
+                (let ((basis (if (>= h 0)
+                               h
+                               (let ((content (cond ((text-kind-p kind)
+                                                     (if (< inner (widthplan-text-w wp))
+                                                       (cdr (text-metrics n inner ctx))
+                                                       (widthplan-text-h wp)))
+                                                    ((= kind (p/AM-VIEW-TOGGLE)) 496)
+                                                    (t (cdr data)))))
+                                 (+ content (ui/style-pad-top-q4 st) (ui/style-pad-bot-q4 st))))))
+                  (if (or (< basis 0) (> basis (p/AM-Q4-COORD-MAX)))
+                    (res/Err (p/AM-ERR-OVERFLOW))
+                    (res/Ok (make-nodeplan w wp basis (car data)))))))))))))
 
   ;; Clamp a finished height basis before adding it to the parent's content height.
   (def- clamped-plan-height ((np NodePlan)) -> i64
@@ -316,24 +316,24 @@
            (mn (ui/style-min-h-q4 st)))
       (p/am-clamp-i64 (nodeplan-height-basis np) mn (max2 mn (ui/style-max-h-q4 st)))))
 
-  ;; One pass over children using either solved row widths or cross-axis sizes.
-  (def- plan-child-heights ((ps (list WidthPlan)) (items (list FlexItem)) (column bool)
-                            (inner i64) (align i64) (gap i64) (ctx LayoutCtx)
+  ;; One pass over children using either solved row widths (from fv) or cross-axis sizes.
+  (def- plan-child-heights ((ps (list WidthPlan)) (fv i64-vec) (use-fv bool) (idx i64)
+                            (column bool) (inner i64) (align i64) (gap i64) (ctx LayoutCtx)
                             (acc i64) (plans (list NodePlan))) -> (res/Result (pair (list NodePlan) i64) i64)
     (cond
       ((> acc (p/AM-Q4-COORD-MAX)) (res/Err (p/AM-ERR-OVERFLOW)))
       ((null ps) (res/Ok (cons (reverse plans) acc)))
       (t
        (let* ((wp (car ps))
-              (w (if (null items)
-                   (child-width (ui/vnode-style (widthplan-node wp)) (widthplan-basis wp) inner align)
-                   (flexitem-size (car items)))))
+              (w (if use-fv
+                   (i64-vec-ref fv (+ (* idx 8) 6))
+                   (child-width (ui/vnode-style (widthplan-node wp)) (widthplan-basis wp) inner align))))
          (match (plan-heights wp w ctx)
            ((res/Err e) (res/Err e))
            ((res/Ok np)
             (let* ((ch (clamped-plan-height np))
                    (next (if column (+ acc ch (if (null plans) 0 gap)) (max2 acc ch))))
-              (plan-child-heights (cdr ps) (if (null items) nil (cdr items)) column inner align gap ctx next (cons np plans)))))))))
+              (plan-child-heights (cdr ps) fv use-fv (+ idx 1) column inner align gap ctx next (cons np plans)))))))))
 
   ;; Resolve explicit align-self (0..3) or inherit parent-align on auto (255 or -1).
   (def- effective-align ((aself i64) (parent-align i64)) -> i64
@@ -346,221 +346,272 @@
                           (ui/style-min-w-q4 st) (ui/style-max-w-q4 st) align)))
 
   ;; ---------------------------------------------------------------------------
-  ;; Frozen integer Flexbox solver (EXP-MOBILE.md section 4.1)
+  ;; Frozen integer Flexbox solver (EXP-MOBILE.md section 4.1) on packed !i64-vec
+  ;; Layout: stride 8 per item [base min max grow shrink frozen size in_e] + 4 scratch slots.
   ;; ---------------------------------------------------------------------------
 
-  ;; Build initial FlexItem list and validate flex weight bounds and base sum.
-  (def- build-flex-items ((cs (list (pair ui/VNode i64))) (is-row bool) (idx i64)
-                          (sum-base i64) (acc (list FlexItem))) -> (res/Result (pair (list FlexItem) i64) i64)
-    (if (null cs)
-      (if (> sum-base (p/AM-Q4-COORD-MAX))
-        (res/Err (p/AM-ERR-OVERFLOW))
-        (res/Ok (cons (reverse acc) sum-base)))
-      (let* ((c (car (car cs)))
-             (st (ui/vnode-style c))
-             (gr (ui/style-flex-grow st))
-             (sh (ui/style-flex-shrink st)))
-        (if (or (< gr 0) (> gr (p/AM-FLEX-WEIGHT-MAX))
-                (< sh 0) (> sh (p/AM-FLEX-WEIGHT-MAX)))
-          (res/Err (p/AM-ERR-INVALID))
-          (let* ((basis (ui/style-flex-basis-q4 st))
-                 (min-raw (if is-row (ui/style-min-w-q4 st) (ui/style-min-h-q4 st)))
-                 (max-raw (if is-row (ui/style-max-w-q4 st) (ui/style-max-h-q4 st)))
-                 (min-sz (p/am-clamp-i64 min-raw 0 (p/AM-Q4-COORD-MAX)))
-                 (max-sz (max2 min-sz (p/am-clamp-i64 max-raw 0 (p/AM-Q4-COORD-MAX))))
-                 (base (if (>= basis 0) basis (cdr (car cs))))
-                 (nsum (+ sum-base base)))
-            (if (or (< base 0) (> base (p/AM-Q4-COORD-MAX)) (> nsum (p/AM-Q4-COORD-MAX)))
-              (res/Err (p/AM-ERR-OVERFLOW))
-              (let ((item (make-flexitem idx c base min-sz max-sz gr sh nil 0 nil)))
-                (build-flex-items (cdr cs) is-row (+ idx 1) nsum (cons item acc)))))))))
+  ;; Populate one item slot i in fv and return updated fv (setting err slot on invalid/overflow).
+  (def- fv-set-item ((fv !i64-vec) (i i64) (n i64) (st ui/Style) (nat i64) (is-row bool)) -> !i64-vec
+    (let ((gr (ui/style-flex-grow st))
+          (sh (ui/style-flex-shrink st))
+          (sbase (* n 8)))
+      (if (or (< gr 0) (> gr (p/AM-FLEX-WEIGHT-MAX))
+              (< sh 0) (> sh (p/AM-FLEX-WEIGHT-MAX)))
+        (i64-vec-set fv (+ sbase 3) (p/AM-ERR-INVALID))
+        (let* ((basis (ui/style-flex-basis-q4 st))
+               (min-raw (if is-row (ui/style-min-w-q4 st) (ui/style-min-h-q4 st)))
+               (max-raw (if is-row (ui/style-max-w-q4 st) (ui/style-max-h-q4 st)))
+               (min-sz (p/am-clamp-i64 min-raw 0 (p/AM-Q4-COORD-MAX)))
+               (max-sz (max2 min-sz (p/am-clamp-i64 max-raw 0 (p/AM-Q4-COORD-MAX))))
+               (base (if (>= basis 0) basis nat))
+               (prev-sum (i64-vec-ref fv sbase))
+               (nsum (+ prev-sum base)))
+          (if (or (< base 0) (> base (p/AM-Q4-COORD-MAX)) (> nsum (p/AM-Q4-COORD-MAX)))
+            (i64-vec-set fv (+ sbase 3) (p/AM-ERR-OVERFLOW))
+            (let* ((off (* i 8))
+                   (hyp (+ (i64-vec-ref fv (+ sbase 1)) (p/am-clamp-i64 base min-sz max-sz)))
+                   ((v1 !i64-vec) (i64-vec-set fv off base))
+                   ((v2 !i64-vec) (i64-vec-set v1 (+ off 1) min-sz))
+                   ((v3 !i64-vec) (i64-vec-set v2 (+ off 2) max-sz))
+                   ((v4 !i64-vec) (i64-vec-set v3 (+ off 3) gr))
+                   ((v5 !i64-vec) (i64-vec-set v4 (+ off 4) sh))
+                   ((v6 !i64-vec) (i64-vec-set v5 sbase nsum)))
+              (i64-vec-set v6 (+ sbase 1) hyp)))))))
 
-  ;; Choose the initial grow/shrink direction using hypothetical clamped sizes.
-  (def- flex-hypothetical-sum ((items (list FlexItem)) (acc i64)) -> i64
-    (if (null items) acc
-      (let ((it (car items)))
-        (flex-hypothetical-sum (cdr items)
-                              (+ acc (p/am-clamp-i64 (flexitem-base it) (flexitem-min-sz it) (flexitem-max-sz it)))))))
+  ;; Fill packed flex vector from WidthPlan list (horizontal flex).
+  (def- fv-fill-row ((ps (list WidthPlan)) (i i64) (n i64) (fv !i64-vec)) -> !i64-vec
+    (if (or (null ps) (not (= (i64-vec-ref fv (+ (* n 8) 3)) 0)))
+      fv
+      (let* ((wp (car ps))
+             (st (ui/vnode-style (widthplan-node wp))))
+        (fv-fill-row (cdr ps) (+ i 1) n (fv-set-item fv i n st (widthplan-basis wp) t)))))
 
-  ;; Apply step 2 initial freeze to FlexItems based on initial-free sign.
-  (def- flex-initial-freeze ((items (list FlexItem)) (init-free i64)
-                             (acc (list FlexItem))) -> (list FlexItem)
-    (if (null items)
-      (reverse acc)
-      (let* ((it (car items))
-             (min-sz (flexitem-min-sz it))
-             (max-sz (flexitem-max-sz it))
-             (gr (flexitem-grow it))
-             (sh (flexitem-shrink it))
+  ;; Fill packed flex vector from NodePlan list (vertical flex).
+  (def- fv-fill-col ((ps (list NodePlan)) (i i64) (n i64) (fv !i64-vec)) -> !i64-vec
+    (if (or (null ps) (not (= (i64-vec-ref fv (+ (* n 8) 3)) 0)))
+      fv
+      (let* ((np (car ps))
+             (st (ui/vnode-style (widthplan-node (nodeplan-width-plan np)))))
+        (fv-fill-col (cdr ps) (+ i 1) n (fv-set-item fv i n st (nodeplan-height-basis np) nil)))))
+
+  ;; Apply step 2 initial freeze in-place and write [s-frozen, s-unfrozen, unfrozen-cnt] into scratch.
+  (def- fv-initial-freeze ((fv !i64-vec) (i i64) (n i64) (init-free i64)
+                           (sf i64) (su i64) (uc i64)) -> !i64-vec
+    (if (>= i n)
+      (let* ((sb (* n 8))
+             ((v1 !i64-vec) (i64-vec-set fv sb sf))
+             ((v2 !i64-vec) (i64-vec-set v1 (+ sb 1) su)))
+        (i64-vec-set v2 (+ sb 2) uc))
+      (let* ((off (* i 8))
+             (base (i64-vec-ref fv off))
+             (min-sz (i64-vec-ref fv (+ off 1)))
+             (max-sz (i64-vec-ref fv (+ off 2)))
+             (gr (i64-vec-ref fv (+ off 3)))
+             (sh (i64-vec-ref fv (+ off 4)))
              (should-freeze (or (= min-sz max-sz)
                                 (= init-free 0)
                                 (and (> init-free 0) (= gr 0))
-                                (and (< init-free 0) (= sh 0))))
-             (clamped (p/am-clamp-i64 (flexitem-base it) min-sz max-sz))
-             (nit (if should-freeze
-                    (make-flexitem (flexitem-idx it) (flexitem-child it)
-                                   (flexitem-base it) min-sz max-sz gr sh t clamped nil)
-                    it)))
-        (flex-initial-freeze (cdr items) init-free (cons nit acc)))))
+                                (and (< init-free 0) (= sh 0)))))
+        (if should-freeze
+          (let* ((clamped (p/am-clamp-i64 base min-sz max-sz))
+                 ((v1 !i64-vec) (i64-vec-set fv (+ off 5) 1))
+                 ((v2 !i64-vec) (i64-vec-set v1 (+ off 6) clamped)))
+            (fv-initial-freeze v2 (+ i 1) n init-free (+ sf clamped) su uc))
+          (fv-initial-freeze fv (+ i 1) n init-free sf (+ su base) (+ uc 1))))))
 
-  ;; Accumulate frozen sizes, unfrozen bases, and unfrozen count in a single pass.
-  (def- flex-scan-sums ((items (list FlexItem)) (s-frozen i64) (s-unfrozen-base i64)
-                        (unfrozen-cnt i64)) -> (tuple i64 i64 i64)
-    (if (null items)
-      (vec s-frozen s-unfrozen-base unfrozen-cnt)
-      (let ((it (car items)))
-        (if (flexitem-frozen it)
-          (flex-scan-sums (cdr items) (+ s-frozen (flexitem-size it)) s-unfrozen-base unfrozen-cnt)
-          (flex-scan-sums (cdr items) s-frozen (+ s-unfrozen-base (flexitem-base it))
-                          (+ unfrozen-cnt 1))))))
-
-  ;; Sum active flex weights over unfrozen items for grow (rem-free > 0) or shrink (rem-free < 0).
-  (def- flex-sum-weights ((items (list FlexItem)) (rem-free i64) (acc i64)) -> i64
-    (if (null items)
-      acc
-      (let ((it (car items)))
-        (if (flexitem-frozen it)
-          (flex-sum-weights (cdr items) rem-free acc)
+  ;; Sum active flex weights over unfrozen items, storing sum-w in scratch slot sbase+2.
+  (def- fv-sum-weights ((fv !i64-vec) (i i64) (n i64) (rem-free i64) (acc i64)) -> !i64-vec
+    (if (>= i n)
+      (i64-vec-set fv (+ (* n 8) 2) acc)
+      (let ((off (* i 8)))
+        (if (= (i64-vec-ref fv (+ off 5)) 1)
+          (fv-sum-weights fv (+ i 1) n rem-free acc)
           (let ((w (if (> rem-free 0)
-                     (flexitem-grow it)
-                     (* (flexitem-shrink it) (flexitem-base it)))))
-            (flex-sum-weights (cdr items) rem-free (+ acc w)))))))
+                     (i64-vec-ref fv (+ off 3))
+                     (* (i64-vec-ref fv (+ off 4)) (i64-vec-ref fv off)))))
+            (fv-sum-weights fv (+ i 1) n rem-free (+ acc w)))))))
 
-  ;; Freeze all remaining unfrozen items at clamped base with E = empty.
-  (def- flex-freeze-all-base ((items (list FlexItem)) (acc (list FlexItem))) -> (list FlexItem)
-    (if (null items)
-      (reverse acc)
-      (let* ((it (car items))
-             (nit (if (flexitem-frozen it)
-                    it
-                    (make-flexitem (flexitem-idx it) (flexitem-child it)
-                                   (flexitem-base it) (flexitem-min-sz it) (flexitem-max-sz it)
-                                   (flexitem-grow it) (flexitem-shrink it) t
-                                   (p/am-clamp-i64 (flexitem-base it)
-                                                   (flexitem-min-sz it)
-                                                   (flexitem-max-sz it))
-                                   nil))))
-        (flex-freeze-all-base (cdr items) (cons nit acc)))))
+  ;; Freeze all remaining unfrozen items at clamped base with in_e=0, updating s-frozen in scratch.
+  (def- fv-freeze-all-base ((fv !i64-vec) (i i64) (n i64) (sf i64)) -> !i64-vec
+    (if (>= i n)
+      (i64-vec-set fv (* n 8) sf)
+      (let ((off (* i 8)))
+        (if (= (i64-vec-ref fv (+ off 5)) 1)
+          (let ((sz (i64-vec-ref fv (+ off 6))))
+            (fv-freeze-all-base fv (+ i 1) n (+ sf sz)))
+          (let* ((clamped (p/am-clamp-i64 (i64-vec-ref fv off)
+                                          (i64-vec-ref fv (+ off 1))
+                                          (i64-vec-ref fv (+ off 2))))
+                 ((v1 !i64-vec) (i64-vec-set fv (+ off 5) 1))
+                 ((v2 !i64-vec) (i64-vec-set v1 (+ off 6) clamped))
+                 ((v3 !i64-vec) (i64-vec-set v2 (+ off 7) 0)))
+            (fv-freeze-all-base v3 (+ i 1) n (+ sf clamped)))))))
 
-  ;; Compute (target . clamped) per unfrozen item and sum total-violation.
-  (def- flex-eval-pass ((items (list FlexItem)) (rem-free i64) (sum-w i64)
-                        (tot-viol i64) (acc (list (pair i64 i64)))) -> (pair i64 (list (pair i64 i64)))
-    (if (null items)
-      (cons tot-viol (reverse acc))
-      (let ((it (car items)))
-        (if (flexitem-frozen it)
-          (flex-eval-pass (cdr items) rem-free sum-w tot-viol (cons (cons 0 0) acc))
-          (let* ((w (if (> rem-free 0)
-                      (flexitem-grow it)
-                      (* (flexitem-shrink it) (flexitem-base it))))
-                 (delta (match (ui/mob-muldiv-floor (abs-i64 rem-free) w sum-w)
-                          ((res/Ok x) x)
-                          ((res/Err _) 0)))
-                 (target (if (> rem-free 0)
-                           (+ (flexitem-base it) delta)
-                           (- (flexitem-base it) delta)))
-                 (clamped (p/am-clamp-i64 target (flexitem-min-sz it) (flexitem-max-sz it)))
-                 (viol (- clamped target)))
-            (flex-eval-pass (cdr items) rem-free sum-w (+ tot-viol viol)
-                            (cons (cons target clamped) acc)))))))
+  ;; Evaluate all unfrozen items, storing clamped in size slot, target in in_e slot, and tot-viol in sbase+0.
+  (def- fv-eval-pass ((fv !i64-vec) (i i64) (n i64) (rem-free i64) (abs-rem i64)
+                      (sum-w i64) (tot-viol i64)) -> !i64-vec
+    (if (>= i n)
+      (i64-vec-set fv (* n 8) tot-viol)
+      (let ((off (* i 8)))
+        (if (= (i64-vec-ref fv (+ off 5)) 1)
+          (fv-eval-pass fv (+ i 1) n rem-free abs-rem sum-w tot-viol)
+          (let* ((base (i64-vec-ref fv off))
+                 (min-sz (i64-vec-ref fv (+ off 1)))
+                 (max-sz (i64-vec-ref fv (+ off 2)))
+                 (w (if (> rem-free 0)
+                      (i64-vec-ref fv (+ off 3))
+                      (* (i64-vec-ref fv (+ off 4)) base)))
+                 (delta (/ (* abs-rem w) sum-w))
+                 (target (if (> rem-free 0) (+ base delta) (- base delta)))
+                 (clamped (p/am-clamp-i64 target min-sz max-sz))
+                 (viol (- clamped target))
+                 ((v1 !i64-vec) (i64-vec-set fv (+ off 6) clamped))
+                 ((v2 !i64-vec) (i64-vec-set v1 (+ off 7) target)))
+            (fv-eval-pass v2 (+ i 1) n rem-free abs-rem sum-w (+ tot-viol viol)))))))
 
-  ;; Apply freeze decisions after an evaluation pass based on sign of total-violation.
-  (def- flex-apply-freeze ((items (list FlexItem)) (evals (list (pair i64 i64)))
-                           (tot-viol i64) (acc (list FlexItem))) -> (list FlexItem)
-    (if (null items)
-      (reverse acc)
-      (let* ((it (car items))
-             (ev (car evals))
-             (target (car ev))
-             (clamped (cdr ev))
-             (nit (cond
-                    ((flexitem-frozen it) it)
-                    ((= tot-viol 0)
-                     (make-flexitem (flexitem-idx it) (flexitem-child it)
-                                    (flexitem-base it) (flexitem-min-sz it) (flexitem-max-sz it)
-                                    (flexitem-grow it) (flexitem-shrink it) t clamped t))
-                    ((and (> tot-viol 0) (> clamped target))
-                     (make-flexitem (flexitem-idx it) (flexitem-child it)
-                                    (flexitem-base it) (flexitem-min-sz it) (flexitem-max-sz it)
-                                    (flexitem-grow it) (flexitem-shrink it) t clamped nil))
-                    ((and (< tot-viol 0) (< clamped target))
-                     (make-flexitem (flexitem-idx it) (flexitem-child it)
-                                    (flexitem-base it) (flexitem-min-sz it) (flexitem-max-sz it)
-                                    (flexitem-grow it) (flexitem-shrink it) t clamped nil))
-                    (t it))))
-        (flex-apply-freeze (cdr items) (cdr evals) tot-viol (cons nit acc)))))
+  ;; Apply freeze decisions after eval pass and update [s-frozen, s-unfrozen, unfrozen-cnt] in scratch.
+  (def- fv-apply-freeze ((fv !i64-vec) (i i64) (n i64) (tot-viol i64)
+                         (sf i64) (su i64) (uc i64)) -> !i64-vec
+    (if (>= i n)
+      (let* ((sb (* n 8))
+             ((v1 !i64-vec) (i64-vec-set fv sb sf))
+             ((v2 !i64-vec) (i64-vec-set v1 (+ sb 1) su)))
+        (i64-vec-set v2 (+ sb 2) uc))
+      (let ((off (* i 8)))
+        (if (= (i64-vec-ref fv (+ off 5)) 1)
+          (let ((sz (i64-vec-ref fv (+ off 6))))
+            (fv-apply-freeze fv (+ i 1) n tot-viol (+ sf sz) su uc))
+          (let ((clamped (i64-vec-ref fv (+ off 6)))
+                (target (i64-vec-ref fv (+ off 7))))
+            (cond
+              ((= tot-viol 0)
+               (let* (((v1 !i64-vec) (i64-vec-set fv (+ off 5) 1))
+                      ((v2 !i64-vec) (i64-vec-set v1 (+ off 7) 1)))
+                 (fv-apply-freeze v2 (+ i 1) n tot-viol (+ sf clamped) su uc)))
+              ((or (and (> tot-viol 0) (> clamped target))
+                   (and (< tot-viol 0) (< clamped target)))
+               (let* (((v1 !i64-vec) (i64-vec-set fv (+ off 5) 1))
+                      ((v2 !i64-vec) (i64-vec-set v1 (+ off 7) 0)))
+                 (fv-apply-freeze v2 (+ i 1) n tot-viol (+ sf clamped) su uc)))
+              (t
+               (let* ((base (i64-vec-ref fv off))
+                      ((v1 !i64-vec) (i64-vec-set fv (+ off 7) 0)))
+                 (fv-apply-freeze v1 (+ i 1) n tot-viol sf (+ su base) (+ uc 1))))))))))
 
-  ;; Run the iterative frozen Flexbox loop until all items converge or freeze.
-  (def- flex-freeze-loop ((items (list FlexItem)) (inner-main i64) (total-gaps i64)
-                          (iters-left i64)) -> (list FlexItem)
-    (let* ((sums (flex-scan-sums items 0 0 0))
-           (s-frozen (at sums 0))
-           (s-unfrozen (at sums 1))
-           (unfrozen-cnt (at sums 2)))
-      (if (or (<= unfrozen-cnt 0) (<= iters-left 0))
-        (flex-freeze-all-base items nil)
-        (let* ((rem-free (- inner-main (+ s-frozen s-unfrozen total-gaps)))
-               (sum-w (if (= rem-free 0) 0 (flex-sum-weights items rem-free 0))))
-          (if (= sum-w 0)
-            (flex-freeze-all-base items nil)
-            (let* ((ep (flex-eval-pass items rem-free sum-w 0 nil))
-                   (tot-viol (car ep))
-                   (evals (cdr ep))
-                   (next-items (flex-apply-freeze items evals tot-viol nil)))
-              (if (= tot-viol 0)
-                next-items
-                (flex-freeze-loop next-items inner-main total-gaps (- iters-left 1)))))))))
+  ;; Run the iterative frozen Flexbox loop in-place until all items converge or freeze.
+  ;; Sets scratch[3] to 1 iff any item entered E (requiring remainder distribution).
+  (def- fv-freeze-loop ((fv !i64-vec) (n i64) (inner-main i64) (gaps i64) (iters-left i64)) -> !i64-vec
+    (let* ((sb (* n 8))
+           (sf (i64-vec-ref fv sb))
+           (su (i64-vec-ref fv (+ sb 1)))
+           (uc (i64-vec-ref fv (+ sb 2))))
+      (if (or (<= uc 0) (<= iters-left 0))
+        (fv-freeze-all-base fv 0 n 0)
+        (let ((rem-free (- inner-main (+ sf su gaps))))
+          (if (= rem-free 0)
+            (fv-freeze-all-base fv 0 n 0)
+            (let* (((v1 !i64-vec) (fv-sum-weights fv 0 n rem-free 0))
+                   (sum-w (i64-vec-ref v1 (+ sb 2))))
+              (if (= sum-w 0)
+                (fv-freeze-all-base v1 0 n 0)
+                (let* (((v2 !i64-vec) (fv-eval-pass v1 0 n rem-free (abs-i64 rem-free) sum-w 0))
+                       (tot-viol (i64-vec-ref v2 sb))
+                       ((v3 !i64-vec) (fv-apply-freeze v2 0 n tot-viol 0 0 0)))
+                  (if (= tot-viol 0)
+                    (i64-vec-set v3 (+ sb 3) 1)
+                    (fv-freeze-loop v3 n inner-main gaps (- iters-left 1)))))))))))
 
-  ;; Sum final sizes of all FlexItems.
-  (def- flex-sum-sizes ((items (list FlexItem)) (acc i64)) -> i64
-    (if (null items)
-      acc
-      (flex-sum-sizes (cdr items) (+ acc (flexitem-size (car items))))))
+  ;; One DOM-order remainder sweep in-place; writes [rem, changed] into scratch[0..1].
+  (def- fv-rem-sweep ((fv !i64-vec) (i i64) (n i64) (rem i64) (changed i64)) -> !i64-vec
+    (if (or (>= i n) (= rem 0))
+      (let* ((sb (* n 8))
+             ((v1 !i64-vec) (i64-vec-set fv sb rem)))
+        (i64-vec-set v1 (+ sb 1) changed))
+      (let* ((off (* i 8))
+             (in-e (i64-vec-ref fv (+ off 7))))
+        (if (= in-e 0)
+          (fv-rem-sweep fv (+ i 1) n rem changed)
+          (let ((sz (i64-vec-ref fv (+ off 6))))
+            (cond
+              ((and (> rem 0) (< sz (i64-vec-ref fv (+ off 2))))
+               (fv-rem-sweep (i64-vec-set fv (+ off 6) (+ sz 1)) (+ i 1) n (- rem 1) 1))
+              ((and (< rem 0) (> sz (i64-vec-ref fv (+ off 1))))
+               (fv-rem-sweep (i64-vec-set fv (+ off 6) (- sz 1)) (+ i 1) n (+ rem 1) 1))
+              (t (fv-rem-sweep fv (+ i 1) n rem changed))))))))
 
-  ;; One DOM-order sweep distributing +1 or -1 remainder q4 over items in E with slack.
-  (def- flex-rem-sweep ((items (list FlexItem)) (rem i64) (changed bool)
-                        (acc (list FlexItem))) -> (tuple (list FlexItem) i64 bool)
-    (if (null items)
-      (vec (reverse acc) rem changed)
-      (let* ((it (car items))
-             (sz (flexitem-size it)))
-        (cond
-          ((and (> rem 0) (flexitem-in-e it) (< sz (flexitem-max-sz it)))
-           (let ((nit (make-flexitem (flexitem-idx it) (flexitem-child it)
-                                     (flexitem-base it) (flexitem-min-sz it) (flexitem-max-sz it)
-                                     (flexitem-grow it) (flexitem-shrink it) t (+ sz 1) t)))
-             (flex-rem-sweep (cdr items) (- rem 1) t (cons nit acc))))
-          ((and (< rem 0) (flexitem-in-e it) (> sz (flexitem-min-sz it)))
-           (let ((nit (make-flexitem (flexitem-idx it) (flexitem-child it)
-                                     (flexitem-base it) (flexitem-min-sz it) (flexitem-max-sz it)
-                                     (flexitem-grow it) (flexitem-shrink it) t (- sz 1) t)))
-             (flex-rem-sweep (cdr items) (+ rem 1) t (cons nit acc))))
-          (t
-           (flex-rem-sweep (cdr items) rem changed (cons it acc)))))))
-
-  ;; Repeat remainder sweeps over E until rem == 0 or no item in E has remaining slack.
-  (def- flex-distribute-rem ((items (list FlexItem)) (rem i64)) -> (list FlexItem)
+  ;; Repeat remainder sweeps over E until rem == 0 or no item in E has slack.
+  (def- fv-distribute-rem ((fv !i64-vec) (n i64) (rem i64)) -> !i64-vec
     (if (= rem 0)
-      items
-      (let ((sw (flex-rem-sweep items rem nil nil)))
-        (if (or (= (at sw 1) 0) (not (at sw 2)))
-          (at sw 0)
-          (flex-distribute-rem (at sw 0) (at sw 1))))))
+      fv
+      (let* ((sb (* n 8))
+             ((v1 !i64-vec) (fv-rem-sweep fv 0 n rem 0))
+             (nrem (i64-vec-ref v1 sb))
+             (chg (i64-vec-ref v1 (+ sb 1))))
+        (if (or (= nrem 0) (= chg 0))
+          v1
+          (fv-distribute-rem v1 n nrem)))))
+
+  ;; Sum final item sizes in packed flex vector.
+  (def- fv-sum-sizes ((fv i64-vec) (i i64) (n i64) (acc i64)) -> i64
+    (if (>= i n)
+      acc
+      (fv-sum-sizes fv (+ i 1) n (+ acc (i64-vec-ref fv (+ (* i 8) 6))))))
+
+  ;; Sum resolved widths of NodePlans for horizontal flex justify-content.
+  (def- sum-nodeplan-widths ((ps (list NodePlan)) (acc i64)) -> i64
+    (if (null ps)
+      acc
+      (sum-nodeplan-widths (cdr ps) (+ acc (nodeplan-width (car ps))))))
+
+  ;; Run initial freeze, freeze loop, and remainder distribution on an initialized fv.
+  (def- fv-solve ((fv !i64-vec) (n i64) (inner-main i64) (gaps i64)) -> (res/Result i64-vec i64)
+    (let* ((sb (* n 8))
+           (err (i64-vec-ref fv (+ sb 3))))
+      (if (not (= err 0))
+        (res/Err err)
+        (let* ((hyp-sum (i64-vec-ref fv (+ sb 1)))
+               (init-free (- inner-main (+ hyp-sum gaps)))
+               ((v1 !i64-vec) (fv-initial-freeze fv 0 n init-free 0 0 0))
+               (uc (i64-vec-ref v1 (+ sb 2))))
+          (if (= uc 0)
+            (res/Ok v1)
+            (let* (((v2 !i64-vec) (fv-freeze-loop v1 n inner-main gaps n))
+                   (any-e (i64-vec-ref v2 (+ sb 3))))
+              (if (= any-e 0)
+                (res/Ok v2)
+                (let* ((sum-sz (i64-vec-ref v2 sb))
+                       (rem (- inner-main (+ sum-sz gaps))))
+                  (res/Ok (fv-distribute-rem v2 n rem))))))))))
+
+  ;; Solve horizontal flex item widths directly from WidthPlan list in a single !i64-vec.
+  (def- solve-flex-row ((ps (list WidthPlan)) (inner-main i64) (gaps i64)) -> (res/Result i64-vec i64)
+    (let ((n (len ps)))
+      (if (= n 0)
+        (res/Ok (i64-vec-make 0 0))
+        (let (((fv0 !i64-vec) (fv-fill-row ps 0 n (i64-vec-make (+ (* n 8) 4) 0))))
+          (fv-solve fv0 n inner-main gaps)))))
+
+  ;; Solve vertical flex item heights directly from NodePlan list in a single !i64-vec.
+  (def- solve-flex-col ((ps (list NodePlan)) (inner-main i64) (gaps i64)) -> (res/Result i64-vec i64)
+    (let ((n (len ps)))
+      (if (= n 0)
+        (res/Ok (i64-vec-make 0 0))
+        (let (((fv0 !i64-vec) (fv-fill-col ps 0 n (i64-vec-make (+ (* n 8) 4) 0))))
+          (fv-solve fv0 n inner-main gaps)))))
 
   ;; Position and recursively lay out flex children along main and cross axes.
-  (def- flex-layout-children ((items (list FlexItem)) (plans (list NodePlan)) (is-row bool) (inner-cross i64)
-                              (pad-cross-start i64) (parent-align i64)
+  (def- flex-layout-children ((plans (list NodePlan)) (fv i64-vec) (idx i64) (is-row bool)
+                              (inner-cross i64) (pad-cross-start i64) (parent-align i64)
                               (pos-main i64) (base-gap i64) (extra-gap i64)
                               (gap-rem i64) (gap-idx i64) (around bool)
                               (ctx LayoutCtx) (depth i64)
                               (acc (list LayoutNode))) -> (res/Result (list LayoutNode) i64)
-    (if (null items)
+    (if (null plans)
       (res/Ok (reverse acc))
-      (let* ((it (car items))
-             (np (car plans))
-             (c (flexitem-child it))
+      (let* ((np (car plans))
+             (c (widthplan-node (nodeplan-width-plan np)))
              (cst (ui/vnode-style c))
-             (main-sz (flexitem-size it))
+             (main-sz (if is-row (nodeplan-width np) (i64-vec-ref fv (+ (* idx 8) 6))))
              (aself (ui/style-align-self cst))
              (align (effective-align aself parent-align))
              (exp-cross (if is-row (ui/style-h-q4 cst) (ui/style-w-q4 cst)))
@@ -580,22 +631,9 @@
                   (next-slot (+ extra-gap (if (< (+ gap-idx 1) gap-rem) 1 0)))
                   (spacing (if around (+ (- slot (/ slot 2)) (/ next-slot 2)) slot))
                   (next-pos (+ pos-main main-sz base-gap spacing)))
-             (flex-layout-children (cdr items) (cdr plans) is-row inner-cross pad-cross-start
+             (flex-layout-children (cdr plans) fv (+ idx 1) is-row inner-cross pad-cross-start
                                    parent-align next-pos base-gap extra-gap
                                    gap-rem (+ gap-idx 1) around ctx depth (cons lnode acc))))))))
-
-  ;; Resolve main-axis sizes identically during width measurement and frame layout.
-  (def- resolve-flex-items ((cs (list (pair ui/VNode i64))) (row bool) (inner-main i64)
-                            (gaps i64)) -> (res/Result (list FlexItem) i64)
-    (match (build-flex-items cs row 0 0 nil)
-      ((res/Err e) (res/Err e))
-      ((res/Ok bp)
-       (let* ((initial (car bp))
-              (free (- inner-main (+ (flex-hypothetical-sum initial 0) gaps)))
-              (frozen (flex-initial-freeze initial free nil))
-              (sizes (flex-freeze-loop frozen inner-main gaps (len cs)))
-              (rem (- inner-main (+ (flex-sum-sizes sizes 0) gaps))))
-         (res/Ok (flex-distribute-rem sizes rem))))))
 
   ;; Lay out a VSTACK or HSTACK Flexbox container.
   (def- layout-flex-container ((plan NodePlan) (x i64) (y i64) (w i64) (h i64)
@@ -616,11 +654,12 @@
                (total-gaps (if (> n 1) (* (- n 1) gap) 0)))
           (if (or (< gap 0) (> total-gaps (p/AM-Q4-COORD-MAX)))
             (res/Err (p/AM-ERR-OVERFLOW))
-            (match (if is-row (res/Ok (placed-row-items cs 0 nil))
-                     (resolve-flex-items (flex-height-bases cs nil) nil inner-main total-gaps))
+            (match (if is-row
+                     (res/Ok (i64-vec-make 0 0))
+                     (solve-flex-col cs inner-main total-gaps))
               ((res/Err e) (res/Err e))
-              ((res/Ok items3)
-               (let* ((sum-sz3 (flex-sum-sizes items3 0))
+              ((res/Ok fv)
+               (let* ((sum-sz3 (if is-row (sum-nodeplan-widths cs 0) (fv-sum-sizes fv 0 n 0)))
                       (leftover (max2 0 (- inner-main (+ sum-sz3 total-gaps))))
                       (just (ui/style-justify-content st))
                       (jp (cond
@@ -642,7 +681,7 @@
                                     (st0 (+ pad-main-s q (if (> r 0) 1 0))))
                                (vec st0 q r 1)))
                             (t (vec pad-main-s 0 0 0)))))
-                 (match (flex-layout-children items3 cs is-row inner-cross pad-cross-s
+                 (match (flex-layout-children cs fv 0 is-row inner-cross pad-cross-s
                                               (ui/style-align-items st)
                                               (at jp 0) gap (at jp 1) (at jp 2) (at jp 3)
                                               (= just (p/AM-JUSTIFY-AROUND)) ctx depth nil)
