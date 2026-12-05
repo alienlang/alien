@@ -3883,7 +3883,10 @@
         (let ((tv val (call "rt_intern_buf" (+ (- (val->i64 (data "rt_d_sym_t")) 2) 16) 1)))
           (store val (i64->ptr (sym-addr "rt_val_t")) 0 tv))
         (tc-store ffi-saved-hp (hp-get))
-        (tc-store ffi-saved-hl (hl-get))))
+        (tc-store ffi-saved-hl (hl-get))
+        ;; Standalone main TC is runtime-owned (matches rt_pal_pthread_trampoline_prep / rt_lib_thr_key_set):
+        ;; export-c / callback trampolines must use the reentrant path that preserves outer frames and sets TC[320]=3.
+        (tc-store ffi-tramp-prev 1)))
 
     ;; Run library one-time global initialization on an active Alien TC (called via rt_lib_run_init_on_tc under a catch frame).
     (routine "rt_lib_init_globals_on_tc" () -> ()
