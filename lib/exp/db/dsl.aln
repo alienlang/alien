@@ -139,7 +139,7 @@
          (def ,put-fn ((tbl (map i64 ,tname)) (r ,tname)) -> (map i64 ,tname)
            (put tbl (,pk-acc r) r))
          (def ,get-fn ((tbl (map i64 ,tname)) (k i64)) -> (? ,tname)
-           (if (has tbl k) (get tbl k) nil))
+           (get tbl k))
          (def ,del-fn ((tbl (map i64 ,tname)) (k i64)) -> (map i64 ,tname)
            (del tbl k)))))
 
@@ -153,8 +153,8 @@
            (ast-fn (mksym (string-downcase (str qname)) "-ast"))
            (qstr (string-downcase (str qname))))
       `(progn
-         (def ,qname ((tbl (map i64 ,tname)) (pk i64)) -> (? ,tname)
-           (if (has tbl pk) (get tbl pk) nil))
+         (defmacro ,qname (tbl pk)
+           (list 'get tbl pk))
          (def ,ast-fn ((pk i64)) -> exp.db.sql_render/QueryAst
            (exp.db.sql_render/make-queryast
              ,qstr ,tlow nil
@@ -169,10 +169,21 @@
            (qstr (string-downcase (str qname))))
       `(progn
          (def- ,loop-fn ((v i64-vec) (i i64) (n i64) (thresh i64) (acc i64)) -> i64
-           (if (fx>= i n)
-             acc
-             (let ((x (i64-vec-ref v i)))
-               (,loop-fn v (fx+ i 1) n thresh (if (fx>= x thresh) (fx+ acc x) acc)))))
+           (cond
+             ((fx<= (fx+ i 4) n)
+              (let* ((x0 (i64-vec-ref v i))
+                     (x1 (i64-vec-ref v (fx+ i 1)))
+                     (x2 (i64-vec-ref v (fx+ i 2)))
+                     (x3 (i64-vec-ref v (fx+ i 3)))
+                     (a0 (if (fx>= x0 thresh) (fx+ acc x0) acc))
+                     (a1 (if (fx>= x1 thresh) (fx+ a0 x1) a0))
+                     (a2 (if (fx>= x2 thresh) (fx+ a1 x2) a1))
+                     (a3 (if (fx>= x3 thresh) (fx+ a2 x3) a2)))
+                (,loop-fn v (fx+ i 4) n thresh a3)))
+             ((fx>= i n) acc)
+             (t
+              (let ((x (i64-vec-ref v i)))
+                (,loop-fn v (fx+ i 1) n thresh (if (fx>= x thresh) (fx+ acc x) acc))))))
          (def ,qname ((col-v i64-vec) (thresh i64)) -> i64
            (,loop-fn col-v 0 (i64-vec-len col-v) thresh 0))
          (def ,ast-fn ((thresh i64)) -> exp.db.sql_render/QueryAst
