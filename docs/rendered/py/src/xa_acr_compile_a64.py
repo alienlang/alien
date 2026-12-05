@@ -233,7 +233,10 @@ def xa_acr_a64_manifest_for(a64_asm_ir, td):
                         dio_forms,
                         xa_append_fast(
                             xa_acr_reactor_forms(),
-                            xa_append_fast(xa_acr_reactor_apple_forms_for(td), xa_acr_par_forms())
+                            xa_append_fast(
+                                xa_acr_reactor_apple_forms_for(td),
+                                xa_append_fast(xa_acr_par_forms(), xa_acr_lib_forms())
+                            )
                         )
                     )
                 ),
@@ -243,7 +246,10 @@ def xa_acr_a64_manifest_for(a64_asm_ir, td):
                         dio_sigs,
                         xa_append_fast(
                             xa_acr_reactor_expected_sigs(),
-                            xa_append_fast(xa_acr_reactor_apple_sigs_for(td), xa_acr_par_expected_sigs())
+                            xa_append_fast(
+                                xa_acr_reactor_apple_sigs_for(td),
+                                xa_append_fast(xa_acr_par_expected_sigs(), xa_acr_lib_expected_sigs())
+                            )
                         )
                     )
                 ),
@@ -1033,8 +1039,8 @@ def xa_acr_a64_obj_compile_user(funcs, fn_lbl_map, data_map, cmod, preempt_p, ra
             xa_acr_a64_verify_user_ir(fname, ir_list, jtbl_map, preempt_p)
             return xa_acr_a64_obj_compile_user(tail(funcs), fn_lbl_map, data_map, xa_be_a64_cmod_reset_code(new_cmod), preempt_p, ra_tgt, sv_m, cons(ir_list, irs), xa_acr_a64_max_frame(mf, ir_list))
 
-# Point the AArch64 `<pfx>alien_lib_shutdown` lifecycle wrapper at rt_acr_lib_shutdown on Android (gate-p), which
-# fails closed with -1 once detached ACR threads started; other targets keep the wrapper IR unchanged.
+# Point the AArch64 `<pfx>alien_lib_shutdown` lifecycle wrapper at rt_acr_lib_shutdown when gate-p (every ACR library),
+# which stops and joins every ACR thread before the stock teardown (or fails closed with -1).
 def xa_acr_lib_shutdown_gate_a64(gate_p, ir, acc):
     if (not al_truthy(gate_p)):
         return ir
@@ -1066,7 +1072,8 @@ def xa_acr_a64_check_obj_target(td):
 # nursery-bytes (--gc-size, xa-obj-main-nursery-bytes-td) sizes the main TC nursery of a non-library entry point.
 # !caps: (!jit !io !try)
 def xa_acr_compile_a64_obj_td(forms, td, o2_p, preempt_p, lib_p, lib_pfx, nursery_bytes):
-    td1 = xa_acr_a64_check_obj_target(td)
+    td0 = xa_acr_a64_check_obj_target(td)
+    td1 = xa_acr_lib_td(td0, (lib_p if al_truthy(lib_p) else xa_tgt_ios_p(td0)))
     apple_p = xa_tgt_apple_p(td1)
     android_p = xa_tgt_android_p(td1)
     pthread_p = (apple_p if al_truthy(apple_p) else android_p)
@@ -1093,7 +1100,7 @@ def xa_acr_compile_a64_obj_td(forms, td, o2_p, preempt_p, lib_p, lib_pfx, nurser
         pass_res = xa_acr_audit_and_rewrite_mod(lmod0, cmod0b, bclo_refs0, preempt_p)
         lmod1 = nth(0, pass_res)
         bclo_refs1 = nth(1, pass_res)
-        fn_lbl_map = xa_acr_par_bclo_fn_lbls(xa_acr_reactor_bclo_fn_lbls(xa_acr_dio_bclo_fn_lbls(xa_acr_rt_bclo_fn_lbls(fn_lbl_map0))))
+        fn_lbl_map = xa_acr_all_bclo_fn_lbls(fn_lbl_map0)
         a64_asm_ir = xa_acr_a64_full_asm_ir_for(td1)
         man = xa_acr_a64_manifest_for(a64_asm_ir, td1)
         manifest = xa_acr_prepare_manifest(man)
@@ -1113,17 +1120,13 @@ def xa_acr_compile_a64_obj_td(forms, td, o2_p, preempt_p, lib_p, lib_pfx, nurser
             user_lfuncs = xa_air_mod_funcs(lmod1)
             u_refs0 = xa_air_rt_shake_scan_mod_fns(user_lfuncs, None)
             opt_user_refs0 = (u_refs0 if (bclo_refs1 is None) else xa_rev_prepend(bclo_refs1, u_refs0))
-            opt_user_refs = (
-                cons("rt_acr_lib_shutdown", opt_user_refs0)
-                if (al_truthy(android_p) and al_truthy(lib_p1))
-                else opt_user_refs0
-            )
+            opt_user_refs = xa_acr_lib_user_refs(lib_p1, opt_user_refs0)
             asm_opt_refs = xa_acr_scan_a64_asm_refs(a64_asm_ir, None)
             shaken = xa_acr_shake_opt_bundle(opt_rforms0, data_norm0, asm_opt_refs, opt_user_refs, fn_lbl_map, td1)
             opt_rforms = nth(0, shaken)
             data_norm = nth(1, shaken)
             merged_sigs = xa_acr_merge_map(opt_sigs, nth(2, stock_raw))
-            merged_lbls = xa_acr_merge_map(opt_lbls, nth(3, stock_raw))
+            merged_lbls = xa_acr_lib_lbls(lib_p1, xa_acr_merge_map(opt_lbls, nth(3, stock_raw)))
             lv_pr = xa_acr_a64_lower_and_verify_opt(man, opt_data, opt_rforms, merged_sigs, td1)
             opt_fns = head(lv_pr)
             opt_lmod = tail(lv_pr)
@@ -1182,7 +1185,7 @@ def xa_acr_compile_a64_obj_td(forms, td, o2_p, preempt_p, lib_p, lib_pfx, nurser
             cb_ir = xa_be_a64_emit_callback_tramps(cbs, lib_p1, td1, fn_lbl_map)
             sa_p = xa_obj_sa_anchor_p(lib_p1, exps, cbs)
             main_ir0 = (None if al_truthy(lib_p1) else (xa_be_a64_emit_darwin_main_sized(xa_obj_pick_entry_lbl(fn_lbl_map), td1, nursery_bytes) if al_truthy(apple_p) else xa_be_a64_emit_linux_c_main(xa_obj_pick_entry_lbl(fn_lbl_map), nursery_bytes)))
-            entry_ir = (xa_acr_lib_shutdown_gate_a64(android_p, xa_be_a64_emit_lib_lifecycle_wrappers(pfx), None) if al_truthy(lib_p1) else (xa_obj_a64_sa_anchor_main(main_ir0) if al_truthy(sa_p) else main_ir0))
+            entry_ir = (xa_acr_lib_shutdown_gate_a64(True, xa_be_a64_emit_lib_lifecycle_wrappers(pfx), None) if al_truthy(lib_p1) else (xa_obj_a64_sa_anchor_main(main_ir0) if al_truthy(sa_p) else main_ir0))
             code_all = xa_obj_flatten_irs_rev(
                 [
                     entry_ir,
@@ -1236,10 +1239,7 @@ def xa_acr_compile_a64_obj_td(forms, td, o2_p, preempt_p, lib_p, lib_pfx, nurser
                 xa_obj_b_exts(bundle),
                 xa_obj_str_set_loop(acr_exts, xa_obj_allowed_exts_td(exts, td1))
             )
-            if al_truthy(apple_p):
-                return xa_obj_macho_emit(bundle)
-            else:
-                return xa_obj_elf_emit(bundle)
+            return cons((xa_obj_macho_emit(bundle) if al_truthy(apple_p) else xa_obj_elf_emit(bundle)), ffi)
 
 # CLI entrypoint compiling an AArch64 ACR source file to a relocatable .o (e.g. Apple Mach-O with kqueue reactor);
 # --gc-size sets the entry point's main nursery (16 KiB aligned on Apple).
@@ -1266,10 +1266,10 @@ def xa_acr_compile_a64_obj_cli():
     )
     _chk3 = xa_acr_a64_check_obj_target(tgt)
     forms = xa_obj_read_forms_loop([file_path], None)
-    nursery_bytes = xa_obj_main_nursery_bytes_td(opts.get("gc-size"), _chk3)
-    bytes = xa_acr_compile_a64_obj_td(forms, _chk3, o2, True, lib_p, lib_pfx, nursery_bytes)
-    xa_obj_write_file(out_obj, bytes)
-    return out_obj
+    __th_1 = _chk3
+    __th_2 = xa_obj_main_nursery_bytes_td(opts.get("gc-size"), __th_1)
+    __th_3 = xa_acr_compile_a64_obj_td(forms, _chk3, o2, True, lib_p, lib_pfx, __th_2)
+    return xa_acr_obj_write_outputs(opts, out_obj, __th_3)
 
 # Check that an AArch64 ASM IR list contains zero raw svc instructions.
 # local

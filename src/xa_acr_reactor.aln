@@ -2332,6 +2332,8 @@
             (spin i64 0)
             (rspin i64 (load-acq i64 (i64->ptr (sym-addr "acr_reactor_rspin")) 0)))
         (while (== 1 1)
+          ;; --acr --lib shutdown: rt_acr_lib_stop_threads raises the stop flag, then kicks the eventfd / kqueue.
+          (impl (acr-lib (if (!= (load-acq i64 (i64->ptr (sym-addr "acr_lib_stopping")) 0) 0) (break))))
           (if (!= need_drain 0)
             (progn
               (let ((rc i64 (sys read evfd drain_buf 8)))
@@ -2791,7 +2793,11 @@
                 (store i64 one 0 1)
                 (let ((rc i64 (sys write fd (ptr->i64 one) 8)))
                   (while (== rc -4) (set! rc (sys write fd (ptr->i64 one) 8))))))))))
+   ))
 
+;; Return the reactor park and wait-fd routines (kept right after xa-acr-reactor-core-routines in the forms order).
+(def- xa-acr-reactor-wait-routines ()
+  '(
     ;; Link a stack-pinned waiter on its routed shard and consume its completion before returning.
     ;; persist0 bit 0 selects the permanent owned-handle registration; bits 1.. carry an optional drain
     ;; token (readiness epoch + 1 seen before a short read emptied fd): if fd's epoch has moved since,
@@ -5175,6 +5181,7 @@
             (call-void "rt_spin_unlock" qlk)
             (if (== job 0)
               (progn
+                (impl (acr-lib (if (!= (load-acq i64 (i64->ptr (sym-addr "acr_lib_stopping")) 0) 0) (break))))
                 (sys-void futex qft 128 seq 0 0 0)
                 (continue)))
             (let* ((jp ptr (i64->ptr job))
@@ -5398,6 +5405,7 @@
     ;; close(my_fd), and flushes ONLY (peer_nid, my_gen) remote monitors on disconnect.
     (routine "rt_acr_peer_watch_loop" ((ctx i64)) -> ()
       (attrs noguard)
+      (impl (acr-lib (call-void "rt_acr_lib_thr_forget")))
       (let* ((my_fd i64 (load i64 (i64->ptr ctx) 0))
              (peer i64 (load i64 (i64->ptr ctx) 8))
              (peer_nid i64 (load i64 (i64->ptr ctx) 24))
@@ -5478,6 +5486,7 @@
     ;; remote sends failed); a stall inside a frame still ends the connection after 30 s.
     (routine "rt_acr_node_conn_loop" ((fd i64)) -> ()
       (attrs noguard)
+      (impl (acr-lib (call-void "rt_acr_lib_thr_forget")))
       (let ((hs_ok i64 0)
             (tok i64 0)
             (claimed i64 0)
@@ -5637,6 +5646,7 @@
     ;; ACR TCP listener accept loop thread entry.
     (routine "rt_acr_node_accept_loop" ((lfd i64)) -> ()
       (attrs noguard)
+      (impl (acr-lib (call-void "rt_acr_lib_thr_forget")))
       (let ((one_i i64 (ptr->i64 (alloca 4)))
             (ts_i i64 (ptr->i64 (alloca 16))))
         (store i32 (i64->ptr one_i) 0 (trunc i32 1))
@@ -6369,6 +6379,7 @@
     (list (xa-acr-reactor-data-forms)
       (xa-acr-reactor-uring-routines)
       (xa-acr-reactor-core-routines)
+      (xa-acr-reactor-wait-routines)
       (xa-acr-reactor-unix-routines)
       (xa-acr-reactor-tcp-routines)
       (xa-acr-reactor-v6-udp-routines)
