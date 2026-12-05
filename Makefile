@@ -24,7 +24,7 @@ DARWIN_LINK = "$(DARWIN_CC)" -arch arm64 -mmacosx-version-min=$(MACOS_MINOS)
 DARWIN_OBJ_CLI = --call xa-compile-air-obj-cli -- --target aarch64-apple-darwin --minos $(MACOS_MINOS)
 # tools/cli/xa_compiler_main.aln gives the object-built compiler the `--call <fn>` dispatcher of the Linux ELF runtime.
 COMPILER_MAIN := tools/cli/xa_compiler_main.aln
-TIMEOUT_120 := $(shell command -v timeout >/dev/null 2>&1 && echo 'timeout 120')
+TIMEOUT_120 := $(shell for t in timeout gtimeout; do if command -v $$t >/dev/null 2>&1; then echo "$$t 120"; break; fi; done)
 else
 BOOTSTRAP_BIN ?= build/alien-compiler
 TIMEOUT_120 := timeout 120
@@ -681,12 +681,22 @@ test: all
 ifdef DARWIN_HOST
 # On a macOS Apple Silicon host: the native host checks, then the Apple Phase 2B suite with --no-skip against the real
 # SDK (SDKROOT defaults to `xcrun --show-sdk-path`).
-test-mt: build/alien-compiler build/alien build/alien-run build/alien-link
+test-mt: build/alien-compiler build/alien build/alien-run build/alien-link build/alien-test
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" $(TIMEOUT_120) build/alien-run --lib-dir lib tests/multi_target/macos_host_test.aln --no-skip
 	@set -eu; $(SCRIPT_CACHE_SH); if [ -z "$${SDKROOT:-}" ]; then SDKROOT=$$(xcrun --show-sdk-path 2>/dev/null || true); export SDKROOT; fi; \
 	PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/multi_target/phase2b_apple_test.aln --no-skip
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" $(TIMEOUT_120) build/alien-run --lib-dir lib tests/multi_target/acr_lib_mobile_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/multi_target/xcframework_test.aln
+
+# Cold bootstrap includes an uncached byte-for-byte Stage-2/Stage-3 Mach-O object comparison.
+.PHONY: test-darwin-full
+test-darwin-full:
+	@for t in "$(CC)" "$(DARWIN_CC)" cmp shasum; do \
+		command -v "$$t" >/dev/null || { echo "test-darwin-full: $$t not found" >&2; exit 1; }; done
+	$(MAKE) bootstrap
+	build/alien-test --only 0
+	$(MAKE) render-src
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-test
 else
 test-mt: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 120 build/alien-run --lib-dir lib tools/scripts/mt-swarm.aln selftest

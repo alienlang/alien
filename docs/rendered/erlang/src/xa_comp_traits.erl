@@ -9395,7 +9395,21 @@ xa_op_required_cap(Hname0) ->
                     (Nm =:= "ffi-f64-dot-ptr") orelse
                     (Nm =:= "ffi-f64-dot-norm-ptr")) of
                     true -> "ffi";
-                    false -> nil
+                    false -> case ((Nm =:= "fd-pread") orelse (Nm =:= "fd-pread-u8") orelse (Nm =:= "fd-size")) of
+                        true -> "fs-ro";
+                        false -> case ((Nm =:= "fd-open") orelse
+                            (Nm =:= "fd-close") orelse
+                            (Nm =:= "fd-pwrite") orelse
+                            (Nm =:= "fd-write-append") orelse
+                            (Nm =:= "fd-pwrite-u8") orelse
+                            (Nm =:= "fd-fdatasync") orelse
+                            (Nm =:= "fd-ftruncate") orelse
+                            (Nm =:= "fd-fsync-dir") orelse
+                            (Nm =:= "fd-flock")) of
+                            true -> "fs-rw";
+                            false -> nil
+                        end
+                    end
                 end;
                 109 -> case (Nm =:= "mmap-file") of
                     true -> "fs-ro";
@@ -9448,7 +9462,8 @@ xa_op_required_cap(Hname0) ->
                                     (Nm =:= "sys-readdir") orelse
                                     (Nm =:= "sys-lstat") orelse
                                     (Nm =:= "sys-readlink") orelse
-                                    (Nm =:= "sys-getcwd")) of
+                                    (Nm =:= "sys-getcwd") orelse
+                                    (Nm =:= "sys-random-bytes")) of
                                     true -> "fs-ro";
                                     false -> case ((Nm =:= "sys-mkdir") orelse (Nm =:= "sys-rename") orelse (Nm =:= "sys-unlink")) of
                                         true -> "fs-rw";
