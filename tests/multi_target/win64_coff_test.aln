@@ -25,8 +25,35 @@
 
 ;; Check whether an executable file exists at the given absolute path.
 (def w4-tool-exists-p ((path str)) -> bool !fs-ro
-  (let ((st (sys-stat path)))
-    (and (not (null st)) (fx> (nth 0 st) 0))))
+  (if (fx= (len path) 0)
+    nil
+    (let ((st (sys-stat path)))
+      (and (not (null st)) (fx> (nth 0 st) 0)))))
+
+;; Return the first existing path dir/name in dirs, or "".
+(def w4-find-in-dirs ((name str) (dirs (list str))) -> str !fs-ro
+  (if (null dirs)
+    ""
+    (let ((p (cat (car dirs) (cat "/" name))))
+      (if (w4-tool-exists-p p) p (w4-find-in-dirs name (cdr dirs))))))
+
+;; Resolve the first candidate tool on PATH or in standard LLVM/system directories ("" when missing).
+(def w4-find-tool ((names (list str))) -> str (!fs-ro !exec)
+  (if (null names)
+    ""
+    (let* ((w (sh/which (car names)))
+           (hit (if (and (stringp w) (fx> (len w) 0))
+                  w
+                  (w4-find-in-dirs (car names) (list "/opt/llvm/bin" "/usr/local/bin" "/usr/bin")))))
+      (if (fx> (len hit) 0) hit (w4-find-tool (cdr names))))))
+
+;; Resolve llvm-readobj, llvm-objdump, llvm-nm, clang, gcc and gdb across devserver and CI layouts.
+(def w4-readobj () -> str (!fs-ro !exec) (w4-find-tool (list "llvm-readobj" "llvm-readobj-19" "llvm-readobj-18" "llvm-readobj-17")))
+(def w4-objdump () -> str (!fs-ro !exec) (w4-find-tool (list "llvm-objdump" "llvm-objdump-19" "llvm-objdump-18" "llvm-objdump-17")))
+(def w4-nm () -> str (!fs-ro !exec) (w4-find-tool (list "llvm-nm" "llvm-nm-19" "llvm-nm-18" "llvm-nm-17")))
+(def w4-clang () -> str (!fs-ro !exec) (w4-find-tool (list "clang" "clang-19" "clang-18" "clang-17")))
+(def w4-gcc () -> str (!fs-ro !exec) (w4-find-tool (list "gcc")))
+(def w4-gdb () -> str (!fs-ro !exec) (w4-find-tool (list "gdb")))
 
 ;; Return true if needle occurs anywhere inside haystack.
 (def w4-contains-p ((hay str) (needle str)) -> bool
@@ -169,14 +196,18 @@
                       "(((\"__alien_cb_0_sum16\" \"sum16\" ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64) (a8 i64) (a9 i64) (a10 i64) (a11 i64) (f0 f64) (f1 f64) (f2 f64) (f3 f64)) \"i64\")) (\"x86-64-pc-windows-msvc\" \"x86-64\" \"windows\" \"coff64\" \"\" 0 64 (\"x86-64-pc-windows-msvc\" \"windows\" \"x86-64\" \"portable\")) nil)"))
          (st3 (w4-check st2 "win64 COFF: xa-be-x64-emit-callback-tramps 16-arg IR"
                 (and (fx= (nth 0 cb-ir-res) 0) (w4-contains-p (nth 1 cb-ir-res) "__alien_cb_0_sum16"))))
-         (has-readobj (w4-tool-exists-p "/opt/llvm/bin/llvm-readobj"))
-         (has-objdump (w4-tool-exists-p "/opt/llvm/bin/llvm-objdump"))
-         (has-nm (w4-tool-exists-p "/opt/llvm/bin/llvm-nm"))
-         (has-clang (w4-tool-exists-p "/usr/bin/clang"))
+         (ro-bin (w4-readobj))
+         (od-bin (w4-objdump))
+         (nm-bin (w4-nm))
+         (clang-bin (w4-clang))
+         (has-readobj (w4-tool-exists-p ro-bin))
+         (has-objdump (w4-tool-exists-p od-bin))
+         (has-nm (w4-tool-exists-p nm-bin))
+         (has-clang (w4-tool-exists-p clang-bin))
          ;; 4. Validate COFF headers, sections, relocations, symbols, and SEH unwind via llvm-readobj
          (st4 (if (not has-readobj)
-                (w4-skip st3 "win64 COFF llvm-readobj structural + unwind validation" "/opt/llvm/bin/llvm-readobj")
-                (let* ((ro (w4-exec (list "/opt/llvm/bin/llvm-readobj" "--file-header" "--sections" "--unwind" "--relocations" "--symbols" lib-obj)))
+                (w4-skip st3 "win64 COFF llvm-readobj structural + unwind validation" "llvm-readobj")
+                (let* ((ro (w4-exec (list ro-bin "--file-header" "--sections" "--unwind" "--relocations" "--symbols" lib-obj)))
                        (out (nth 1 ro))
                        (ok-hdr (and (fx= (nth 0 ro) 0)
                                     (w4-contains-p out "IMAGE_FILE_MACHINE_AMD64 (0x8664)")
@@ -195,7 +226,7 @@
                                     (w4-contains-p out "IMAGE_REL_AMD64_REL32")
                                     (w4-contains-p out "IMAGE_REL_AMD64_ADDR32NB")
                                     (w4-contains-p out "IMAGE_REL_AMD64_ADDR64")))
-                       (ro-p (w4-exec (list "/opt/llvm/bin/llvm-readobj" "--file-header" "--unwind" plain-obj)))
+                       (ro-p (w4-exec (list ro-bin "--file-header" "--unwind" plain-obj)))
                        (ok-p (and (fx= (nth 0 ro-p) 0)
                                   (w4-contains-p (nth 1 ro-p) "StartAddress: main")))
                        (s-a (w4-check st3 "win64 COFF: headers/sections/@feat.00/TimeDateStamp=0" ok-hdr))
@@ -203,8 +234,8 @@
                   (w4-check s-b "win64 COFF: standalone main .pdata/.xdata unwind valid" ok-p))))
          ;; 5. Validate disassembly via llvm-objdump (zero gs:/syscall/rdgsbase/wrgsbase, r15 TC, shadow space)
          (st5 (if (not has-objdump)
-                (w4-skip st4 "win64 COFF llvm-objdump disassembly audit" "/opt/llvm/bin/llvm-objdump")
-                (let* ((od (w4-exec (list "/opt/llvm/bin/llvm-objdump" "-d" "-r" lib-obj)))
+                (w4-skip st4 "win64 COFF llvm-objdump disassembly audit" "llvm-objdump")
+                (let* ((od (w4-exec (list od-bin "-d" "-r" lib-obj)))
                        (out (nth 1 od))
                        (no-bad (and (fx= (nth 0 od) 0)
                                     (not (w4-contains-p out "%gs:"))
@@ -226,8 +257,8 @@
                     (and (not (null thp-body)) (not (w4-any-branch-p thp-body)))))))
          ;; 6. Validate undefined symbols via llvm-nm -u (pure kernel32, zero pthread_*, zero Synchronization.lib)
          (st6 (if (not has-nm)
-                (w4-skip st5 "win64 COFF llvm-nm -u symbol audit" "/opt/llvm/bin/llvm-nm")
-                (let* ((nm (w4-exec (list "/opt/llvm/bin/llvm-nm" "-u" lib-obj)))
+                (w4-skip st5 "win64 COFF llvm-nm -u symbol audit" "llvm-nm")
+                (let* ((nm (w4-exec (list nm-bin "-u" lib-obj)))
                        (out (nth 1 nm))
                        (ok-nm (and (fx= (nth 0 nm) 0)
                                    (w4-contains-p out "VirtualAlloc")
@@ -247,8 +278,8 @@
                                  "int64_t ref_fn(int64_t a, int64_t b) {\n"
                                  "  return ext_f(a, b, 3, 4, a + b);\n"
                                  "}\n")))
-                       (cr (w4-exec (list "/usr/bin/clang" "--target=x86_64-pc-windows-msvc" "-O2" "-c" clang-c "-o" clang-obj)))
-                       (ro-c (w4-exec (list "/opt/llvm/bin/llvm-readobj" "--file-header" "--unwind" "--relocations" clang-obj)))
+                       (cr (w4-exec (list clang-bin "--target=x86_64-pc-windows-msvc" "-O2" "-c" clang-c "-o" clang-obj)))
+                       (ro-c (w4-exec (list ro-bin "--file-header" "--unwind" "--relocations" clang-obj)))
                        (co (nth 1 ro-c))
                        (ok-ref (and (fx= (nth 0 cr) 0)
                                     (fx= (nth 0 ro-c) 0)
@@ -270,13 +301,15 @@
 
 ;; True when gdb exists and can actually trace a child here (ptrace may be denied in sandboxes).
 (def w4-gdb-usable-p () -> bool (!fs-ro !exec)
-  (and (w4-tool-exists-p "/usr/local/bin/gdb")
-       (w4-contains-p (nth 1 (w4-exec (list "/usr/local/bin/gdb" "-nx" "-batch" "-ex" "run" "--args" "/bin/true")))
-         "exited normally")))
+  (let ((gdb (w4-gdb)))
+    (and (w4-tool-exists-p gdb)
+         (w4-contains-p (nth 1 (w4-exec (list gdb "-nx" "-batch" "-ex" "run" "--args" "/bin/true")))
+           "exited normally"))))
 
 ;; Return the hit count gdb reports for a breakpoint on rt_gc_run while running argv, or -1 when it never fired.
-(def w4-gdb-gc-hits ((argv (list str))) -> i64 !exec
-  (let* ((r (w4-exec (append (list "/usr/local/bin/gdb" "-nx" "-batch" "-ex" "break rt_gc_run" "-ex" "ignore 1 100000000"
+(def w4-gdb-gc-hits ((argv (list str))) -> i64 (!fs-ro !exec)
+  (let* ((gdb (w4-gdb))
+         (r (w4-exec (append (list gdb "-nx" "-batch" "-ex" "break rt_gc_run" "-ex" "ignore 1 100000000"
                                    "-ex" "run" "-ex" "info breakpoints" "--args")
                              argv)))
          (out (nth 1 r))
@@ -328,12 +361,14 @@
                (cat lib-src o2-obj "\" t \"\" \"\" 0 0 \"all\" t t nil \"auto\")")))
          (st1 (w4-check st "tc-r15 live: compile Android-x64 --lib -O1 and -O2 .o"
                 (and (fx= (nth 0 r1) 0) (fx= (nth 0 r2) 0))))
-         (has-objdump (w4-tool-exists-p "/opt/llvm/bin/llvm-objdump"))
-         (has-gcc (w4-tool-exists-p "/usr/bin/gcc"))
+         (od-bin (w4-objdump))
+         (gcc-bin (w4-gcc))
+         (has-objdump (w4-tool-exists-p od-bin))
+         (has-gcc (w4-tool-exists-p gcc-bin))
          (has-gdb (w4-gdb-usable-p))
          (st2 (if (not has-objdump)
-                (w4-skip st1 "tc-r15 live: zero %gs:/rdgsbase/wrgsbase audit" "/opt/llvm/bin/llvm-objdump")
-                (let* ((od (w4-exec (list "/opt/llvm/bin/llvm-objdump" "-d" o2-obj)))
+                (w4-skip st1 "tc-r15 live: zero %gs:/rdgsbase/wrgsbase audit" "llvm-objdump")
+                (let* ((od (w4-exec (list od-bin "-d" o2-obj)))
                        (out (nth 1 od))
                        (ok (and (fx= (nth 0 od) 0)
                                 (not (w4-contains-p out "%gs:"))
@@ -342,7 +377,7 @@
                                 (w4-contains-p out "(%r15)"))))
                   (w4-check st1 "tc-r15 live: Android-x64 has zero %gs:/FSGSBASE and uses (%r15)" ok)))))
     (if (not has-gcc)
-      (w4-skip st2 "tc-r15 live: gcc link + -O1 == -O2 execution" "/usr/bin/gcc")
+      (w4-skip st2 "tc-r15 live: gcc link + -O1 == -O2 execution" "gcc")
       (let* ((_ (write-file drv-c
                   (cat "#include <stdio.h>\n"
                        "#include <stdint.h>\n"
@@ -364,15 +399,15 @@
                        "  if (alien_lib_shutdown() != 0) return 3;\n"
                        "  return (a == 12503110 && b == 200002024400LL) ? 0 : 4;\n"
                        "}\n")))
-             (g1 (w4-exec (list "/usr/bin/gcc" "-O2" "-fomit-frame-pointer" "-Wall" "-Wextra" "-Werror" drv-c o1-obj "-lpthread" "-o" o1-bin)))
-             (g2 (w4-exec (list "/usr/bin/gcc" "-O2" "-fomit-frame-pointer" "-Wall" "-Wextra" "-Werror" drv-c o2-obj "-lpthread" "-o" o2-bin)))
+             (g1 (w4-exec (list gcc-bin "-O2" "-fomit-frame-pointer" "-Wall" "-Wextra" "-Werror" drv-c o1-obj "-lpthread" "-o" o1-bin)))
+             (g2 (w4-exec (list gcc-bin "-O2" "-fomit-frame-pointer" "-Wall" "-Wextra" "-Werror" drv-c o2-obj "-lpthread" "-o" o2-bin)))
              (e1 (if (fx= (nth 0 g1) 0) (w4-exec (list o1-bin)) (list 99 "" "")))
              (e2 (if (fx= (nth 0 g2) 0) (w4-exec (list o2-bin)) (list 99 "" "")))
              (st3 (w4-check st2 "tc-r15 live: -O1 == -O2 parity on 2-root GC stress (--lib)"
                     (and (fx= (nth 0 e1) 0) (fx= (nth 0 e2) 0) (equal (nth 1 e1) (nth 1 e2))
                          (w4-contains-p (nth 1 e1) "12503110,200002024400"))))
              (st4 (if (not has-gdb)
-                    (w4-skip st3 "tc-r15 live: --lib GC stress really collects (gdb rt_gc_run count)" "/usr/local/bin/gdb (usable, ptrace allowed)")
+                    (w4-skip st3 "tc-r15 live: --lib GC stress really collects (gdb rt_gc_run count)" "gdb (usable, ptrace allowed)")
                     (let ((h1 (w4-gdb-gc-hits (list o1-bin)))
                           (h2 (w4-gdb-gc-hits (list o2-bin))))
                       (w4-check st3 (cat "tc-r15 live: --lib GC stress ran >= 8 collections at -O1 and -O2 ("
@@ -383,7 +418,8 @@
 ;; Run the xa-try/nested-try GC program as a standalone tc-r15 object at -O1 and -O2 and compare it against the
 ;; x86-64-linux (gs:) build: catches the reversed try/unwind trampoline and proves the try frame survives GC.
 (def w4-test-tc-r15-try ((st (list i64)) (dir str) (has-gdb bool)) -> (list i64) (!io !fs !exec)
-  (let* ((src (w4-trygc-src))
+  (let* ((gcc-bin (w4-gcc))
+         (src (w4-trygc-src))
          (ref-o (cat dir "/try_ref.o"))
          (a1-o (cat dir "/try_a1.o"))
          (a2-o (cat dir "/try_a2.o"))
@@ -396,9 +432,9 @@
                  (cat "(" (cat src (cat " \"x86-64-linux-android\" \"" (cat a1-o "\" nil \"\" \"\" 0 0 \"all\" t nil nil \"auto\")"))))))
          (c-a2 (w4-compiler-call "xa-compile-air-obj"
                  (cat "(" (cat src (cat " \"x86-64-linux-android\" \"" (cat a2-o "\" nil \"\" \"\" 0 0 \"all\" t t nil \"auto\")"))))))
-         (g-ref (w4-exec (list "/usr/bin/gcc" ref-o "-o" ref-b)))
-         (g-a1 (w4-exec (list "/usr/bin/gcc" a1-o "-o" a1-b)))
-         (g-a2 (w4-exec (list "/usr/bin/gcc" a2-o "-o" a2-b)))
+         (g-ref (w4-exec (list gcc-bin ref-o "-o" ref-b)))
+         (g-a1 (w4-exec (list gcc-bin a1-o "-o" a1-b)))
+         (g-a2 (w4-exec (list gcc-bin a2-o "-o" a2-b)))
          (built (and (fx= (nth 0 c-ref) 0) (fx= (nth 0 c-a1) 0) (fx= (nth 0 c-a2) 0)
                      (fx= (nth 0 g-ref) 0) (fx= (nth 0 g-a1) 0) (fx= (nth 0 g-a2) 0)))
          (st1 (w4-check st "tc-r15 try: compile + link x86-64-linux reference and Android-x64 -O1/-O2 xa-try programs" built))
@@ -413,7 +449,7 @@
          (st4 (w4-check st3 "tc-r15 try: Android-x64 -O2 xa-try/nested-try output == x86-64-linux"
                 (and (fx= (nth 0 e-a2) 0) (equal (nth 1 e-a2) want)))))
     (if (not has-gdb)
-      (w4-skip st4 "tc-r15 try: collections happen inside xa-try (gdb rt_gc_run count)" "/usr/local/bin/gdb (usable, ptrace allowed)")
+      (w4-skip st4 "tc-r15 try: collections happen inside xa-try (gdb rt_gc_run count)" "gdb (usable, ptrace allowed)")
       (let ((h1 (if built (w4-gdb-gc-hits (list a1-b)) -1))
             (h2 (if built (w4-gdb-gc-hits (list a2-b)) -1)))
         (w4-check st4 (cat "tc-r15 try: >= 20 collections inside xa-try frames at -O1 and -O2 ("
@@ -424,9 +460,10 @@
 ;; 14-arg mixed extern-c/export-c + reentrant C->Alien->C->Alien with GC + 16-arg GPR/FPR stack-spill export-c
 ;; & callback trampoline.
 (def w4-test-sysv-ffi2-live ((st (list i64)) (dir str)) -> (list i64) (!io !fs !exec)
-  (let* ((has-gcc (w4-tool-exists-p "/usr/bin/gcc")))
+  (let* ((gcc-bin (w4-gcc))
+         (has-gcc (w4-tool-exists-p gcc-bin)))
     (if (not has-gcc)
-      (w4-skip st "SysV FFI v2 live E2E (14/16-arg + reentrant GC + callbacks)" "/usr/bin/gcc")
+      (w4-skip st "SysV FFI v2 live E2E (14/16-arg + reentrant GC + callbacks)" "gcc")
       (let* ((lib-obj (cat dir "/sysv_ffi2.o"))
              (drv-c (cat dir "/sysv_ffi2_drv.c"))
              (drv-bin (cat dir "/sysv_ffi2_bin"))
@@ -483,7 +520,7 @@
                        "  /* s14 = 21 + 360 = 381; sum(1..500) = 125250, depth 4 => 5 levels => 626250 */\n"
                        "  return (s14 == 381 && re == 626250) ? 0 : 4;\n"
                        "}\n")))
-             (g1 (w4-exec (list "/usr/bin/gcc" "-O2" "-fomit-frame-pointer" "-Wall" "-Wextra" "-Werror" drv-c lib-obj "-lpthread" "-o" drv-bin)))
+             (g1 (w4-exec (list gcc-bin "-O2" "-fomit-frame-pointer" "-Wall" "-Wextra" "-Werror" drv-c lib-obj "-lpthread" "-o" drv-bin)))
              (e1 (if (fx= (nth 0 g1) 0) (w4-exec (list drv-bin)) (list 99 "" (nth 2 g1)))))
         (w4-check st2 "SysV FFI v2 live: gcc -O2 -fomit-frame-pointer -Wall -Wextra -Werror 14-arg + 5-deep reentrant GC"
           (and (fx= (nth 0 g1) 0) (fx= (nth 0 e1) 0) (w4-contains-p (nth 1 e1) "s14=381 re=626250")))))))
@@ -757,18 +794,22 @@
                     "\"x86-64-pc-windows-msvc\" \"" biggc-obj "\" t \"\" \"\" 0 0 \"all\" t nil nil \"auto\")")))
          (st2 (w4-check st1 "win64 SEH: compile standalone xa-try/GC, pmap-vec, and >30-slot GC .obj files"
                 (and (fx= (nth 0 r) 0) (fx= (nth 0 r2) 0) (fx= (nth 0 r3) 0))))
-         (has-tools (and (w4-tool-exists-p "/opt/llvm/bin/llvm-readobj") (w4-tool-exists-p "/opt/llvm/bin/llvm-objdump"))))
+         (ro-bin (w4-readobj))
+         (od-bin (w4-objdump))
+         (has-tools (and (w4-tool-exists-p ro-bin) (w4-tool-exists-p od-bin))))
     (if (not has-tools)
-      (w4-skip st2 "win64 SEH: every call site covered by a verified unwind record" "/opt/llvm/bin/llvm-readobj+objdump")
+      (w4-skip st2 "win64 SEH: every call site covered by a verified unwind record" "llvm-readobj+objdump")
       (w4-seh-objs st2 (list src-obj lib-obj par-obj biggc-obj)))))
 
 ;; Run the SEH checker over each object, one PASS/FAIL line per object with call-site and record counts.
-(def w4-seh-objs ((st (list i64)) (objs (list str))) -> (list i64) (!io !exec)
+(def w4-seh-objs ((st (list i64)) (objs (list str))) -> (list i64) (!io !fs-ro !exec)
   (if (null objs)
     st
     (let* ((o (car objs))
-           (d (w4-exec (list "/opt/llvm/bin/llvm-objdump" "-d" "--no-show-raw-insn" o)))
-           (u (w4-exec (list "/opt/llvm/bin/llvm-readobj" "--unwind" o)))
+           (od-bin (w4-objdump))
+           (ro-bin (w4-readobj))
+           (d (w4-exec (list od-bin "-d" "--no-show-raw-insn" o)))
+           (u (w4-exec (list ro-bin "--unwind" o)))
            (res (w4-seh-check (nth 1 d) (nth 1 u)))
            (errs (nth 0 res))
            (_ (if (pairp errs) (print (cat "    first SEH error: " (car errs))) nil))
@@ -824,56 +865,58 @@
                    "(print (sys-getcwd)) (print (unix-listen \"x.sock\")) (print (unix-connect \"x.sock\")) 0)) "
                    "\"x86-64-pc-windows-msvc\" \"" obj "\" nil \"\" \"\" 0 0 \"all\" t t nil \"auto\")")))
          (st1 (w4-check st "win32 PAL: compile Win64 .obj using append-file, sys-time-ns, sys-getcwd, unix sockets"
-                (fx= (nth 0 r) 0))))
-    (if (not (and (w4-tool-exists-p "/opt/llvm/bin/llvm-objdump") (w4-tool-exists-p "/opt/llvm/bin/llvm-nm")))
-      (w4-skip st1 "win32 PAL: disassembly audit" "/opt/llvm/bin/llvm-objdump+nm")
-      (let* ((od (w4-exec (list "/opt/llvm/bin/llvm-objdump" "-d" "--no-show-raw-insn" "-r" obj)))
-             (lines (s/split-lines (nth 1 od)))
-             (ints (w4-pal-ret-scan lines
-                     (list "bind" "listen" "connect" "sendto" "recvfrom" "setsockopt" "getsockopt" "getsockname"
-                           "shutdown" "WSAPoll" "closesocket" "ioctlsocket" "WSAStartup" "WSAGetLastError" "GetLastError"
-                           "CloseHandle" "WriteFile" "ReadFile" "VirtualFree" "SetFilePointerEx" "CreateDirectoryA"
-                           "DeleteFileA" "SleepConditionVariableSRW" "GetCurrentDirectoryA" "GetProcessTimes"
-                           "GetThreadTimes" "TlsAlloc" "TlsSetValue" "BCryptGenRandom" "GetFileAttributesExA")
-                     t 0 nil))
-             (ptrs (w4-pal-ret-scan lines (list "VirtualAlloc" "socket" "accept" "CreateFileA" "GetStdHandle" "TlsGetValue")
-                     nil 0 nil))
-             (_ (if (pairp (cdr ints)) (print (cat "    un-narrowed 32-bit results: " (str (cdr ints)))) nil))
-             (_ (if (pairp (cdr ptrs)) (print (cat "    truncated pointer results: " (str (cdr ptrs)))) nil))
-             (st2 (w4-check st1 (cat "win32 PAL: all " (cat (str (car ints)) " int/BOOL/DWORD Win32+Winsock results sign/zero-extended from 32 bits"))
-                    (and (fx= (nth 0 od) 0) (fx>= (car ints) 15) (null (cdr ints)))))
-             (st3 (w4-check st2 (cat "win32 PAL: " (cat (str (car ptrs)) " pointer/HANDLE/SOCKET results kept 64-bit"))
-                    (and (fx>= (car ptrs) 4) (null (cdr ptrs)))))
-             (lib-obj (cat dir "/win_lib.obj"))
-             (od-lib (w4-exec (list "/opt/llvm/bin/llvm-objdump" "-d" "--no-show-raw-insn" "-r" lib-obj)))
-             (lib-lines (s/split-lines (nth 1 od-lib)))
-             (tls-alloc (w4-pal-ret-scan lib-lines (list "TlsAlloc") t 0 nil))
-             (lib-ints (w4-pal-ret-scan lib-lines (list "TlsAlloc" "TlsSetValue") t 0 nil))
-             (lib-ptrs (w4-pal-ret-scan lib-lines (list "TlsGetValue") nil 0 nil))
-             (_ (if (pairp (cdr lib-ints)) (print (cat "    un-narrowed lib 32-bit results: " (str (cdr lib-ints)))) nil))
-             (_ (if (pairp (cdr lib-ptrs)) (print (cat "    truncated lib pointer results: " (str (cdr lib-ptrs)))) nil))
-             (st3b (w4-check st3
-                     (cat "win32 PAL (--lib): "
-                       (cat (str (car tls-alloc))
-                         (cat " TlsAlloc + "
-                           (cat (str (car lib-ints))
-                             (cat " TLS int/BOOL narrowed, " (cat (str (car lib-ptrs)) " TlsGetValue kept 64-bit"))))))
-                     (and (fx= (nth 0 od-lib) 0) (fx>= (car tls-alloc) 1) (null (cdr lib-ints))
-                          (fx>= (car lib-ptrs) 1) (null (cdr lib-ptrs)))))
-             (nm (nth 1 (w4-exec (list "/opt/llvm/bin/llvm-nm" "-u" obj))))
-             (out (nth 1 od))
-             (st4 (w4-check st3b "win32 PAL: sockets closed with closesocket; futex wakes whole bucket; no lazy SRW/CV init"
-                    (and (w4-contains-p nm "closesocket") (w4-contains-p nm "WakeAllConditionVariable")
-                         (not (w4-contains-p nm "WakeConditionVariable\n")) (not (w4-contains-p nm " WakeConditionVariable"))
-                         (not (w4-contains-p nm "InitializeSRWLock")) (not (w4-contains-p nm "InitializeConditionVariable")))))
-             (st5 (w4-check st4 "win32 PAL: append opens FILE_APPEND_DATA|SYNCHRONIZE (0x100004), append+trunc seeks to EOF"
-                    (and (w4-contains-p out "$0x100004") (w4-contains-p nm "SetFilePointerEx"))))
-             (main-dis (w4-after out "<main>:"))
-             (main-end (string-find main-dis ">:" 0))
-             (main-body (if (fx> main-end 0) (sub main-dis 0 main-end) main-dis)))
-        (w4-check st5 "win64 C main: TC stack limit from rt_pal_stack_limit_raw (no fixed rsp-6MiB)"
-          (and (w4-contains-p main-body "<rt_pal_stack_limit_raw>") (not (w4-contains-p main-body "$0x600000"))
-               (w4-contains-p nm "GetCurrentThreadStackLimits")))))))
+                (fx= (nth 0 r) 0)))
+         (od-bin (w4-objdump))
+         (nm-bin (w4-nm)))
+    (if (not (and (w4-tool-exists-p od-bin) (w4-tool-exists-p nm-bin)))
+      (w4-skip st1 "win32 PAL: disassembly audit" "llvm-objdump+nm")
+      (let* ((od (w4-exec (list od-bin "-d" "--no-show-raw-insn" "-r" obj)))
+           (lines (s/split-lines (nth 1 od)))
+           (ints (w4-pal-ret-scan lines
+                   (list "bind" "listen" "connect" "sendto" "recvfrom" "setsockopt" "getsockopt" "getsockname"
+                         "shutdown" "WSAPoll" "closesocket" "ioctlsocket" "WSAStartup" "WSAGetLastError" "GetLastError"
+                         "CloseHandle" "WriteFile" "ReadFile" "VirtualFree" "SetFilePointerEx" "CreateDirectoryA"
+                         "DeleteFileA" "SleepConditionVariableSRW" "GetCurrentDirectoryA" "GetProcessTimes"
+                         "GetThreadTimes" "TlsAlloc" "TlsSetValue" "BCryptGenRandom" "GetFileAttributesExA")
+                   t 0 nil))
+           (ptrs (w4-pal-ret-scan lines (list "VirtualAlloc" "socket" "accept" "CreateFileA" "GetStdHandle" "TlsGetValue")
+                   nil 0 nil))
+           (_ (if (pairp (cdr ints)) (print (cat "    un-narrowed 32-bit results: " (str (cdr ints)))) nil))
+           (_ (if (pairp (cdr ptrs)) (print (cat "    truncated pointer results: " (str (cdr ptrs)))) nil))
+           (st2 (w4-check st1 (cat "win32 PAL: all " (cat (str (car ints)) " int/BOOL/DWORD Win32+Winsock results sign/zero-extended from 32 bits"))
+                  (and (fx= (nth 0 od) 0) (fx>= (car ints) 15) (null (cdr ints)))))
+           (st3 (w4-check st2 (cat "win32 PAL: " (cat (str (car ptrs)) " pointer/HANDLE/SOCKET results kept 64-bit"))
+                  (and (fx>= (car ptrs) 4) (null (cdr ptrs)))))
+           (lib-obj (cat dir "/win_lib.obj"))
+           (od-lib (w4-exec (list od-bin "-d" "--no-show-raw-insn" "-r" lib-obj)))
+           (lib-lines (s/split-lines (nth 1 od-lib)))
+           (tls-alloc (w4-pal-ret-scan lib-lines (list "TlsAlloc") t 0 nil))
+           (lib-ints (w4-pal-ret-scan lib-lines (list "TlsAlloc" "TlsSetValue") t 0 nil))
+           (lib-ptrs (w4-pal-ret-scan lib-lines (list "TlsGetValue") nil 0 nil))
+           (_ (if (pairp (cdr lib-ints)) (print (cat "    un-narrowed lib 32-bit results: " (str (cdr lib-ints)))) nil))
+           (_ (if (pairp (cdr lib-ptrs)) (print (cat "    truncated lib pointer results: " (str (cdr lib-ptrs)))) nil))
+           (st3b (w4-check st3
+                   (cat "win32 PAL (--lib): "
+                     (cat (str (car tls-alloc))
+                       (cat " TlsAlloc + "
+                         (cat (str (car lib-ints))
+                           (cat " TLS int/BOOL narrowed, " (cat (str (car lib-ptrs)) " TlsGetValue kept 64-bit"))))))
+                   (and (fx= (nth 0 od-lib) 0) (fx>= (car tls-alloc) 1) (null (cdr lib-ints))
+                        (fx>= (car lib-ptrs) 1) (null (cdr lib-ptrs)))))
+           (nm (nth 1 (w4-exec (list nm-bin "-u" obj))))
+           (out (nth 1 od))
+           (st4 (w4-check st3b "win32 PAL: sockets closed with closesocket; futex wakes whole bucket; no lazy SRW/CV init"
+                  (and (w4-contains-p nm "closesocket") (w4-contains-p nm "WakeAllConditionVariable")
+                       (not (w4-contains-p nm "WakeConditionVariable\n")) (not (w4-contains-p nm " WakeConditionVariable"))
+                       (not (w4-contains-p nm "InitializeSRWLock")) (not (w4-contains-p nm "InitializeConditionVariable")))))
+           (st5 (w4-check st4 "win32 PAL: append opens FILE_APPEND_DATA|SYNCHRONIZE (0x100004), append+trunc seeks to EOF"
+                  (and (w4-contains-p out "$0x100004") (w4-contains-p nm "SetFilePointerEx"))))
+           (main-dis (w4-after out "<main>:"))
+           (main-end (string-find main-dis ">:" 0))
+           (main-body (if (fx> main-end 0) (sub main-dis 0 main-end) main-dis)))
+      (w4-check st5 "win64 C main: TC stack limit from rt_pal_stack_limit_raw (no fixed rsp-6MiB)"
+        (and (w4-contains-p main-body "<rt_pal_stack_limit_raw>") (not (w4-contains-p main-body "$0x600000"))
+             (w4-contains-p nm "GetCurrentThreadStackLimits")))))))
 
 ;; Assemble IR through the object path and return the compiler result (rc out err).
 (def w4-bundle ((ir str) (opts str)) -> (list any) !exec
@@ -948,8 +991,10 @@
            (obj (cat dir "/big" (str n) ".obj"))
            (_w (write-file src (w4-big-frame-src n)))
            (c (w4-exec (list "./build/alien" "--target" "x86-64-pc-windows-msvc" "--lib" "-O1" "--file" src "--out-obj" obj)))
-           (d (if (fx= (nth 0 c) 0) (w4-exec (list "/opt/llvm/bin/llvm-objdump" "-d" "--no-show-raw-insn" obj)) c))
-           (u (if (fx= (nth 0 c) 0) (w4-exec (list "/opt/llvm/bin/llvm-readobj" "--unwind" obj)) c))
+           (od-bin (w4-objdump))
+           (ro-bin (w4-readobj))
+           (d (if (fx= (nth 0 c) 0) (w4-exec (list od-bin "-d" "--no-show-raw-insn" obj)) c))
+           (u (if (fx= (nth 0 c) 0) (w4-exec (list ro-bin "--unwind" obj)) c))
            (res (w4-seh-check (nth 1 d) (nth 1 u)))
            (errs (nth 0 res))
            (_ (if (pairp errs) (print (cat "    first SEH error: " (car errs))) nil))
@@ -989,8 +1034,8 @@
                      (fx= (nth 0 bvol) 0) (w4-contains-p (nth 1 bvol) "(alloc 62 8) (alloc 64 8) (set-fpreg 64 5 15)))"))))
          (st5 (w4-check st4 "win64 unwind: an rsp-only prologue longer than 255 bytes fails closed"
                 (and (not (fx= (nth 0 bnofp) 0)) (w4-contains-p (nth 2 bnofp) "prologue longer than 255 bytes")))))
-    (if (not (and (w4-tool-exists-p "/opt/llvm/bin/llvm-readobj") (w4-tool-exists-p "/opt/llvm/bin/llvm-objdump")))
-      (w4-skip st5 "win64 SEH: big counted frames keep verified .pdata/.xdata" "/opt/llvm/bin/llvm-readobj+objdump")
+    (if (not (and (w4-tool-exists-p (w4-readobj)) (w4-tool-exists-p (w4-objdump))))
+      (w4-skip st5 "win64 SEH: big counted frames keep verified .pdata/.xdata" "llvm-readobj+objdump")
       (w4-big-frame-objs st5 dir (list 27 28 29 30 31 130)))))
 
 ;; Text of function fname in objdump output dis, up to the next function header ("" when absent).
@@ -1012,22 +1057,23 @@
          (c1 (w4-exec (list "./build/alien" "--target" "x86-64-pc-windows-msvc" "-O1" "--file" act-src "--out-obj" act-obj)))
          (c2 (w4-exec (list "./build/alien" "--target" "x86-64-pc-windows-msvc" "--lib" "-O1" "--file" lib-src "--out-obj" lib-obj)))
          (st1 (w4-check st "win64 PAL: compile an actor program and a --lib export to Win64 .obj files"
-                (and (fx= (nth 0 c1) 0) (fx= (nth 0 c2) 0)))))
-    (if (not (w4-tool-exists-p "/opt/llvm/bin/llvm-objdump"))
-      (w4-skip st1 "win64 PAL: thread routine disassembly audit" "/opt/llvm/bin/llvm-objdump")
-      (let* ((dis (nth 1 (w4-exec (list "/opt/llvm/bin/llvm-objdump" "-d" "--no-show-raw-insn" "-r" act-obj))))
+                (and (fx= (nth 0 c1) 0) (fx= (nth 0 c2) 0))))
+         (od-bin (w4-objdump)))
+    (if (not (w4-tool-exists-p od-bin))
+      (w4-skip st1 "win64 PAL: thread routine disassembly audit" "llvm-objdump")
+      (let* ((dis (nth 1 (w4-exec (list od-bin "-d" "--no-show-raw-insn" "-r" act-obj))))
              (th (w4-fn-text dis "rt_pal_thread_handle"))
              (sp (w4-fn-text dis "rt_pal_spawn_thread"))
-             (dt (w4-fn-text (nth 1 (w4-exec (list "/opt/llvm/bin/llvm-objdump" "-d" "--no-show-raw-insn" lib-obj)))
-                   "rt_lib_thread_detach"))
-             (st2 (w4-check st1 "win64 PAL: rt_pal_thread_handle calls GetCurrentThreadId and zero-extends the DWORD"
-                    (and (w4-contains-p th "GetCurrentThreadId") (w4-contains-p th "movl\t%eax, %eax")
-                         (not (w4-contains-p th "rt_pal_tid")))))
-             (st3 (w4-check st2 "win64 PAL: rt_pal_spawn_thread fails closed with -ENOSYS (-38), never rt_clone_thread/CreateThread"
-                    (and (w4-contains-p sp "$-0x26") (not (w4-contains-p sp "rt_clone_thread"))
-                         (not (w4-contains-p sp "CreateThread"))))))
-        (w4-check st3 "win64 PAL: rt_lib_thread_detach refuses TC+70040 export-c frames and TC+70072 runtime-owned threads"
-          (and (w4-contains-p dt "0x11198(") (w4-contains-p dt "0x111b8(")))))))
+             (dt (w4-fn-text (nth 1 (w4-exec (list od-bin "-d" "--no-show-raw-insn" lib-obj)))
+                 "rt_lib_thread_detach"))
+           (st2 (w4-check st1 "win64 PAL: rt_pal_thread_handle calls GetCurrentThreadId and zero-extends the DWORD"
+                  (and (w4-contains-p th "GetCurrentThreadId") (w4-contains-p th "movl\t%eax, %eax")
+                       (not (w4-contains-p th "rt_pal_tid")))))
+           (st3 (w4-check st2 "win64 PAL: rt_pal_spawn_thread fails closed with -ENOSYS (-38), never rt_clone_thread/CreateThread"
+                  (and (w4-contains-p sp "$-0x26") (not (w4-contains-p sp "rt_clone_thread"))
+                       (not (w4-contains-p sp "CreateThread"))))))
+      (w4-check st3 "win64 PAL: rt_lib_thread_detach refuses TC+70040 export-c frames and TC+70072 runtime-owned threads"
+        (and (w4-contains-p dt "0x11198(") (w4-contains-p dt "0x111b8(")))))))
 
 ;; Deterministic LCG step for signature generation.
 (def w4-lcg ((x i64)) -> i64

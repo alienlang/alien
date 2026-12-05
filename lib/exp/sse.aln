@@ -1,6 +1,6 @@
 ;;; lib/exp/sse.aln -- Pure WHATWG SSE parser & OpenAI streaming accumulator
 ;;;
-;;; 100% pure, --caps none compatible, depends on (import exp.json :as json).
+;;; 100% pure, --caps none compatible, depends on (import exp.json :as json) and (import exp.str :as s).
 ;;; Provides incremental single-line SSE classification (parse-chunk-line),
 ;;; incremental line- and byte-chunk WHATWG SSE state machines (sse-feed-line,
 ;;; sse-feed-chunk), full-stream WHATWG SSE event parsing (parse-events), and
@@ -36,6 +36,7 @@
           accumulate-openai-event
           parse-openai-stream)
   (import exp.json :as json)
+  (import exp.str :as s)
   (import exp.json_scan :as scan)
 
   ;; ---------------------------------------------------------------------------
@@ -192,12 +193,6 @@
         -1
         (parse-retry-ms-loop val 0 n 0))))
 
-  ;; Reverses a prefix list onto a tail list in O(1) stack space.
-  (def- rev-append ((rev list) (tail list)) -> list
-    (if (null rev)
-      tail
-      (rev-append (cdr rev) (cons (car rev) tail))))
-
   ;; Checks in O(K) with zero allocations whether a list of integers is already in non-decreasing ascending order.
   (def- int-list-sorted-p ((xs list)) -> bool
     (cond
@@ -205,42 +200,11 @@
       ((<= (car xs) (cadr xs)) (int-list-sorted-p (cdr xs)))
       (t nil)))
 
-  ;; Tail-recursively merges two ascending integer lists into a single ascending list in O(1) stack space.
-  (def- merge-sorted-ints-loop ((a list) (b list) (rev-acc list)) -> list
-    (cond
-      ((null a) (rev-append rev-acc b))
-      ((null b) (rev-append rev-acc a))
-      ((<= (car a) (car b))
-       (merge-sorted-ints-loop (cdr a) b (cons (car a) rev-acc)))
-      (t
-       (merge-sorted-ints-loop a (cdr b) (cons (car b) rev-acc)))))
-
-  ;; Wraps each integer element into a singleton sorted run for bottom-up O(K log K) merge sort.
-  (def- singleton-runs-loop ((xs list) (acc list)) -> list
-    (if (null xs)
-      (reverse acc)
-      (singleton-runs-loop (cdr xs) (cons (list (car xs)) acc))))
-
-  ;; Performs one pairwise merge pass over sorted integer runs in O(1) stack space.
-  (def- merge-runs-pass ((runs list) (acc list)) -> list
-    (cond
-      ((null runs) (reverse acc))
-      ((null (cdr runs)) (reverse (cons (car runs) acc)))
-      (t
-       (merge-runs-pass (cddr runs)
-                        (cons (merge-sorted-ints-loop (car runs) (cadr runs) nil) acc)))))
-
-  ;; Repeatedly merges adjacent sorted runs until one fully sorted list remains.
-  (def- merge-runs-all ((runs list)) -> list
-    (if (null (cdr runs))
-      (car runs)
-      (merge-runs-all (merge-runs-pass runs nil))))
-
-  ;; Returns a list of integer keys sorted in ascending numeric order: O(K) zero-alloc when already sorted, else O(K log K) merge sort.
+  ;; Returns a list of integer keys sorted in ascending numeric order: O(K) zero-alloc when already sorted, else the shared exp.str O(K log K) merge sort.
   (def- sort-int-keys ((xs list)) -> list
     (if (int-list-sorted-p xs)
       xs
-      (merge-runs-all (singleton-runs-loop xs nil))))
+      (s/sort-ints xs)))
 
   ;; Validates that value is a non-negative 61-bit fixnum suitable for a tool-call index.
   (def- nonneg-fixnum-p (v) -> bool
