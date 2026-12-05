@@ -376,6 +376,7 @@ static bool rt_cgraph_park_free(RtState *st, CUdeviceptr p, size_t alloc_bytes);
 static CUresult rt_cuda_mem_alloc_cap_safe(RtState *st, CUdeviceptr *p, size_t bytes);
 static bool rt_streams_drain_all(RtState *st, bool teardown); /* rt_cuda_streams.h */
 static void rt_streams_release_dev(RtState *st, CUdeviceptr p); /* rt_cuda_streams.h */
+static bool rt_streams_has_parked(const RtState *st); /* rt_cuda_streams.h */
 
 static bool rt_cuda_alloc_dev(RtState *st, size_t nbytes, CUdeviceptr *out_ptr, size_t *out_alloc) {
     size_t alloc = rt_cuda_align_alloc(nbytes);
@@ -396,7 +397,8 @@ static bool rt_cuda_alloc_dev(RtState *st, size_t nbytes, CUdeviceptr *out_ptr, 
     CUdeviceptr p = 0;
     if (rt_cuda_mem_alloc_cap_safe(st, &p, alloc) != CUDA_SUCCESS) {
         /* Never drain the pool mid-capture: its blocks may back captured work. */
-        if (st->cu_pool_len > 0 && !st->cu.is_capturing) {
+        /* Parked pool-full frees (rt_cuda_streams.h) are reclaimable VRAM too. */
+        if ((st->cu_pool_len > 0 || rt_streams_has_parked(st)) && !st->cu.is_capturing) {
             /* A pooled block may last have been used on any stream (STREAM_SET, comm stream),
              * not just the selected one: drain all of them before cuMemFree. */
             if (!rt_streams_drain_all(st, false)) return false;
