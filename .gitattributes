@@ -1,2 +1,3 @@
 *.aln linguist-language=Common-Lisp
 src/xa_compiler_all.aln linguist-generated=true
+docs/rendered/*/** linguist-generated=true

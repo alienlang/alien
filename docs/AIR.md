@@ -65,7 +65,7 @@ This page specifies the IR: the pipeline around it, the value model, both IR lev
 4. **Nothing implicit.** Traps, effects, safepoints, memory ordering, overflow, shift, division and conversion semantics are explicit and fully defined. No target behaviour leaks (§5.3).
 5. **Facts travel with values, pinned to their proofs.** Type, range and uniqueness facts live on SSA values, so guard elision, BCE, unboxing and FBIP are IR passes. A fact can never move above the check that justifies it (§4.2).
 6. **Backends are small.** Instruction selection produces target MIR with explicit register constraints; liveness, register allocation, frame layout, spilling and parallel-copy resolution are shared (§7.3).
-7. **Stage-0 friendly.** Build-once vectors, persistent side tables, worklists instead of recursion and deterministic iteration order, so the compiler stays cold-bootstrappable through `bootstrap/stage0_vm.c` and Stage-2 == Stage-3 holds.
+7. **Stage-0 friendly.** Build-once vectors, persistent side tables, worklists instead of recursion and deterministic iteration order, so the compiler stays cold-bootstrappable through `tools/bootstrap/stage0_vm.c` and Stage-2 == Stage-3 holds.
 8. **One Reader.** The text form is plain S-expressions read by the builtin [`parse-lisp`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15).
 
 ---
@@ -150,7 +150,7 @@ The self tail call is a `jump` back to the entry block. `--emit-air-l` prints th
 
 ### 3.2 In-memory representation (Stage-0)
 
-- [`vec-set`](api-reference.md#flat-vectors--vec--fixed-arity-tuples-tuple-t1-t2-) copies in [`stage0_vm.c`](../bootstrap/stage0_vm.c) and is in-place natively only under FBIP, so AIR **never updates vectors per instruction**. Each pass builds new instruction vectors once (from lists) and keeps mutable-looking state in persistent side tables (AVL/HAMT).
+- [`vec-set`](api-reference.md#flat-vectors--vec--fixed-arity-tuples-tuple-t1-t2-) copies in [`stage0_vm.c`](../tools/bootstrap/stage0_vm.c) and is in-place natively only under FBIP, so AIR **never updates vectors per instruction**. Each pass builds new instruction vectors once (from lists) and keeps mutable-looking state in persistent side tables (AVL/HAMT).
 - Values are dense per-function ids with a side table `id -> (type facts def-site)`.
 - Passes are worklist loops; there is no non-tail recursion.
 - All iteration is in id/block order, never hash order.

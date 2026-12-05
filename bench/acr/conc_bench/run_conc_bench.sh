@@ -539,8 +539,8 @@ echo "Saved structured JSON results to: $OUT_JSON"
 if [ "$HAVE_NODE" -eq 0 ]; then
   echo "[SKIP] PARTIAL RUN: Node.js arm skipped; committed results.json and benchmark docs left untouched"
 elif [ "${UPDATE_BENCH_DOCS:-1}" = "1" ] && [ "$OUT_JSON" -ef "$SCRIPT_DIR/results.json" ] \
-  && [ -x "$REPO_ROOT/build/alien-run" ] && [ -x "$REPO_ROOT/scripts/update-bench-docs.aln" ]; then
+  && [ -x "$REPO_ROOT/build/alien-run" ] && [ -x "$REPO_ROOT/tools/scripts/update-bench-docs.aln" ]; then
   echo ""
-  echo "=== Updating benchmark charts & docs via scripts/update-bench-docs.aln ==="
-  PATH="$REPO_ROOT/build:$PATH" "$REPO_ROOT/build/alien-run" "$REPO_ROOT/scripts/update-bench-docs.aln" --root "$REPO_ROOT"
+  echo "=== Updating benchmark charts & docs via tools/scripts/update-bench-docs.aln ==="
+  PATH="$REPO_ROOT/build:$PATH" "$REPO_ROOT/build/alien-run" "$REPO_ROOT/tools/scripts/update-bench-docs.aln" --root "$REPO_ROOT"
 fi

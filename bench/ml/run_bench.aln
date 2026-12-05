@@ -662,13 +662,13 @@
                        nil)))
         (if (not (null in-path)) in-path (sh/which "alien-run"))))))
 
-;; Auto-invokes scripts/update-bench-docs.aln after writing the canonical bench/ml/results.json, unless disabled.
+;; Auto-invokes tools/scripts/update-bench-docs.aln after writing the canonical bench/ml/results.json, unless disabled.
 (def- maybe-update-bench-docs ((repo-dir str) (out-json str)) -> i64 (!io !fs-ro !exec)
   (let* ((upd-env (sh/getenv-or "UPDATE_BENCH_DOCS" "1"))
          (default-out (sh/path-join repo-dir "bench/ml/results.json"))
          (out-canon (canonical-path out-json))
          (default-canon (canonical-path default-out))
-         (aln-script (sh/path-join repo-dir "scripts/update-bench-docs.aln")))
+         (aln-script (sh/path-join repo-dir "tools/scripts/update-bench-docs.aln")))
     (cond
       ((equal upd-env "0")
        (print "[SKIP] Update Benchmark Charts & Docs: skipped via UPDATE_BENCH_DOCS=0")
@@ -677,7 +677,7 @@
        (print (cat "[SKIP] Update Benchmark Charts & Docs: non-default --out-json path (" out-json ")"))
        0)
       ((not (sh/file-p aln-script))
-       (print "[SKIP] Update Benchmark Charts & Docs: scripts/update-bench-docs.aln not found")
+       (print "[SKIP] Update Benchmark Charts & Docs: tools/scripts/update-bench-docs.aln not found")
        0)
       (t
        (let* ((cur-path (sh/getenv-or "PATH" ""))

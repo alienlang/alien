@@ -5,7 +5,7 @@
 ;;; ranks hotspots, diffs two profiles, and renders an interactive SVG whose symbol names are always XML-escaped.
 ;;; Alien `--profile-json` reports inclusive cycles for the top 25 functions only (no call edges, no self time),
 ;;; so it renders as a flat hotspot chart; folded stacks and perf samples render as a true flamegraph.
-;;; The imperative shell is scripts/alien-flamegraph.aln.
+;;; The imperative shell is tools/scripts/alien-flamegraph.aln.
 
 (module exp.prof
   (import result :as r)
@@ -33,7 +33,7 @@
   (struct Profile (src str) (unit str) (hier bool) (stacks (map str i64)) (rows (list Row))
     (gc (list (pair str i64))) (notes (list str)))
 
-  ;; Parsed command line of scripts/alien-flamegraph.aln (mode is help, in, diff, run or check).
+  ;; Parsed command line of tools/scripts/alien-flamegraph.aln (mode is help, in, diff, run or check).
   (struct Opts (mode str) (inputs (list str)) (out str) (title str) (fmt str) (top i64) (json bool) (width i64)
     (normalize bool) (js bool) (o2 bool) (perf bool) (save str) (prog (list str)))
 
@@ -778,7 +778,7 @@
       (t (non-gc-text (cdr lines) (cons (car lines) acc)))))
 
   ;; True for a stderr line the profiler consumes: the runtime's exact {"profile": document header or a --gc-stats
-  ;; line (scripts/alien-flamegraph.aln forwards every other line to the user).
+  ;; line (tools/scripts/alien-flamegraph.aln forwards every other line to the user).
   (def profile-line-p ((line str)) -> bool
     (let ((t0 (trim line)))
       (or (starts-p t0 "{\"profile\":") (starts-p t0 "GC_COLLECTIONS="))))
@@ -2026,10 +2026,10 @@
         (xc-loop s 0 n nil 0 0))))
 
   ;; ---------------------------------------------------------------------------
-  ;; Command line (pure part of scripts/alien-flamegraph.aln)
+  ;; Command line (pure part of tools/scripts/alien-flamegraph.aln)
   ;; ---------------------------------------------------------------------------
 
-  ;; Usage text of scripts/alien-flamegraph.aln.
+  ;; Usage text of tools/scripts/alien-flamegraph.aln.
   (def usage-text () -> str
     (string-join
       (list "Usage: alien-flamegraph.aln (--in FILE | --diff BEFORE AFTER | --run [OPTIONS] -- PROG [ARGS...] | --check SVG) [OPTIONS]"
@@ -2045,7 +2045,7 @@
             "  --check SVG          Verify that a file is well-formed XML and count its script elements"
             ""
             "'--in -' reads stdin (alien-run gives its scripts an empty stdin: pipe into the binary printed by"
-            "'alien-run --build-only scripts/alien-flamegraph.aln'). With '--out -' the SVG is the only stdout output."
+            "'alien-run --build-only tools/scripts/alien-flamegraph.aln'). With '--out -' the SVG is the only stdout output."
             "ALIEN_PERF=PATH selects the perf binary for --perf; without perf, --perf falls back to instrumentation."
             ""
             "Options:"

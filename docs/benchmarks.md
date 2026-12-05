@@ -24,7 +24,7 @@ Head-to-head benchmark charts and auto-updated tables comparing **7 languages** 
 
 > **Note:** Alien's compiler, optimizer, and runtime are undergoing active, ongoing optimization, so the numbers on this page are a point-in-time snapshot and may continue to improve as optimizations land.
 
-All 7 charts and all tables in Sections 2–7 are generated automatically from [`bench/results.json`](../bench/results.json), [`bench/acr/conc_bench/results.json`](../bench/acr/conc_bench/results.json), [`bench/ml/results.json`](../bench/ml/results.json), and [`bench/verify/verif_results.json`](../bench/verify/verif_results.json) by [`scripts/update-bench-docs.aln`](../scripts/update-bench-docs.aln) (pure Alien, zero Python).
+All 7 charts and all tables in Sections 2–7 are generated automatically from [`bench/results.json`](../bench/results.json), [`bench/acr/conc_bench/results.json`](../bench/acr/conc_bench/results.json), [`bench/ml/results.json`](../bench/ml/results.json), and [`bench/verify/verif_results.json`](../bench/verify/verif_results.json) by [`tools/scripts/update-bench-docs.aln`](../tools/scripts/update-bench-docs.aln) (pure Alien, zero Python).
 
 - **Bit-for-bit output parity**: Every execution arm (`Alien -O1`, `Alien -O2`, `C -O0`, `C -O2`, `Rust -O0`, `Rust -O`, `Go`, `Node.js`, `Erlang`, `Python`) implements the exact same Mini-Alien parser, static auditor, TCO symbolic evaluator with closures and persistent maps, 4-core parallel batch parser, and dynamic codegen workload, asserted to emit **100% identical stdout**.
 - **No artificial handicaps**: C uses chunked bump arenas, FNV-1a interning, persistent 32-way HAMT, `pthreads`, and `dlopen`; Rust uses `SymInterner`, rerootable persistent `HashMap`, `std::thread::scope`, and `cdylib` + `dlopen`; Go uses native slices, `sync.WaitGroup` + `GOMAXPROCS=4`, and `go build -buildmode=plugin`; Node.js uses a persistent 32-way HAMT, `node:worker_threads`, and `new Function`; Erlang uses BEAM OTP persistent maps, `spawn_link` with `+S 4:4`, and `compile:forms` + `code:load_binary`; Python uses iterative regex parsing, `ProcessPoolExecutor`, and `exec`; Alien uses 1-token defaults with gradual type hints, 32-way HAMT, [`pmap`](api-reference.md#os-thread-actors--distributed-tcp-nodes), scoped [`with-arena`](language-guide.md#scoped-pure-bump-arenas-with-arena), and static zero-libc ELF64 emission.
@@ -238,7 +238,7 @@ Interleaved A/B harnesses compare two compiler builds on focused runtime routine
 
 ## 9. Reproducing & Auto-Updating
 
-Running `make bench`, `./bench/acr/conc_bench/run_conc_bench.sh`, or `make verify` automatically refreshes all 7 SVG charts and delimited Markdown tables whenever full results are written (unless `UPDATE_BENCH_DOCS=0`). For Alien-ML, after `./bench/ml/run_bench.aln` successfully writes `--out-json`, if that path resolves to `<repo>/bench/ml/results.json` and `UPDATE_BENCH_DOCS` is not `0`, it runs `scripts/update-bench-docs.aln --root <repo>`; otherwise it prints a skip message:
+Running `make bench`, `./bench/acr/conc_bench/run_conc_bench.sh`, or `make verify` automatically refreshes all 7 SVG charts and delimited Markdown tables whenever full results are written (unless `UPDATE_BENCH_DOCS=0`). For Alien-ML, after `./bench/ml/run_bench.aln` successfully writes `--out-json`, if that path resolves to `<repo>/bench/ml/results.json` and `UPDATE_BENCH_DOCS` is not `0`, it runs `tools/scripts/update-bench-docs.aln --root <repo>`; otherwise it prints a skip message:
 
 ```bash
 make all                                                               # Build self-hosted compiler + all 14 native tools
@@ -252,7 +252,7 @@ make update-bench-docs                                                 # Regener
 Check whether committed charts and tables match the latest JSON data (pure Alien, zero Python):
 
 ```bash
-PATH="$PWD/build:$PATH" ./scripts/update-bench-docs.aln --check
+PATH="$PWD/build:$PATH" ./tools/scripts/update-bench-docs.aln --check
 ```
 
 To run [`./bench/run_bench.aln`](../bench/run_bench.aln), [`./bench/acr/conc_bench/run_conc_bench.sh`](../bench/acr/conc_bench/run_conc_bench.sh), [`./bench/ml/run_bench.aln`](../bench/ml/run_bench.aln), or [`./bench/verify/run_verify.aln`](../bench/verify/run_verify.aln) without modifying documentation files, pass `UPDATE_BENCH_DOCS=0`.

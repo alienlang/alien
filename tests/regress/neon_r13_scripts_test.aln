@@ -1,6 +1,6 @@
 ;; regress: modes=o1,o2,gc64k,noa64
-;;; Regression suite for scripts/setup-deps.sh, scripts/sync-doc-links.aln,
-;;; scripts/update-bench-docs.aln, scripts/render-src.aln, and tests/ml/run_ml_tests.aln.
+;;; Regression suite for tools/scripts/setup-deps.sh, tools/scripts/sync-doc-links.aln,
+;;; tools/scripts/update-bench-docs.aln, tools/scripts/render-src.aln, and tests/ml/run_ml_tests.aln.
 
 ;; Assert cond-p is truthy or raise a descriptive error naming label and detail.
 (def- r13-assert ((cond-p bool) (label str) (detail str)) -> bool
@@ -27,9 +27,9 @@
       (r13-rstrip-nl (sub s 0 (fx- n 1)))
       s)))
 
-;; Verify scripts/setup-deps.sh syntax, --check exit, curl -o ordering before --, proxy sync, and ELAN/CARGO_HOME.
+;; Verify tools/scripts/setup-deps.sh syntax, --check exit, curl -o ordering before --, proxy sync, and ELAN/CARGO_HOME.
 (def- test-setup-deps ((root str) (work str)) -> bool (!fs !exec)
-  (let* ((script (cat root "/scripts/setup-deps.sh"))
+  (let* ((script (cat root "/tools/scripts/setup-deps.sh"))
          (r-syn (r13-exec (list "bash" "-n" script)))
          (_1 (r13-assert (fx= (nth 0 r-syn) 0) "setup-deps bash -n" (nth 2 r-syn)))
          (r-chk (r13-sh "PATH=\"$HOME/.local/bin:$PATH\" \"$1\" --check" (list script)))
@@ -108,10 +108,10 @@
                (cat "rc=" (str (nth 0 r-apt)) " log=" slog " err=" (nth 2 r-apt)))))
     t))
 
-;; Verify scripts/sync-doc-links.aln on both the live repo and a synthetic fixture covering strings, bar symbols, quotes, Lean, C, and drift sync.
+;; Verify tools/scripts/sync-doc-links.aln on both the live repo and a synthetic fixture covering strings, bar symbols, quotes, Lean, C, and drift sync.
 (def- test-sync-doc-links ((root str) (work str)) -> bool (!fs !exec)
   (let* ((runner (cat root "/build/alien-run"))
-         (script (cat root "/scripts/sync-doc-links.aln"))
+         (script (cat root "/tools/scripts/sync-doc-links.aln"))
          (r-live (r13-exec (list runner script "--root" root "--check")))
          (_1 (r13-assert (and (fx= (nth 0 r-live) 0)
                               (r13-contains (nth 1 r-live) "(0 errors, 0 drift)"))
@@ -206,10 +206,10 @@
                (cat (nth 1 r-fake) (nth 2 r-fake)))))
     t))
 
-;; Verify scripts/update-bench-docs.aln --check and byte-for-byte regeneration parity in a scratch copy.
+;; Verify tools/scripts/update-bench-docs.aln --check and byte-for-byte regeneration parity in a scratch copy.
 (def- test-update-bench-docs ((root str) (work str)) -> bool (!fs !exec)
   (let* ((runner (cat root "/build/alien-run"))
-         (script (cat root "/scripts/update-bench-docs.aln"))
+         (script (cat root "/tools/scripts/update-bench-docs.aln"))
          (r-chk (r13-exec (list runner script "--root" root "--check")))
          (_1 (r13-assert (and (fx= (nth 0 r-chk) 0)
                               (r13-contains (nth 1 r-chk) "9 benchmark output files"))
@@ -252,10 +252,10 @@
                (cat (nth 1 r-stale) (nth 2 r-stale)))))
     t))
 
-;; Verify scripts/render-src.aln cold render, byte parity, incremental skip, racy-git same-second same-size edit, and pruning.
+;; Verify tools/scripts/render-src.aln cold render, byte parity, incremental skip, racy-git same-second same-size edit, and pruning.
 (def- test-render-src ((root str) (work str)) -> bool (!fs !exec)
   (let* ((runner (cat root "/build/alien-run"))
-         (script (cat root "/scripts/render-src.aln"))
+         (script (cat root "/tools/scripts/render-src.aln"))
          (rbin (cat root "/build/alien-render"))
          (mini (cat work "/mini_render"))
          (out-dir (cat mini "/out"))

@@ -627,7 +627,7 @@
     (let ((p (xat-path-join dir (cat (car mods) ".aln"))))
       (xat-read-mods-loop dir (cdr mods) (cons (read-file p) acc)))))
 
-;; Names the compiler source may call that bootstrap/stage0_vm.c MUST provide: the cold Stage-0 VM evaluates
+;; Names the compiler source may call that tools/bootstrap/stage0_vm.c MUST provide: the cold Stage-0 VM evaluates
 ;; the compiler source, so a name missing from the VM only fails ~minutes into `make bootstrap`.
 ;; build/alien-runner (stage0-map-vs-vm) checks every name in this list is a key of the VM primitives table.
 (def xat-stage0-vm-names ()
