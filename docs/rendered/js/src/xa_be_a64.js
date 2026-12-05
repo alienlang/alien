@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 1159 fns, 0 structs | 6 effectful]
+// [Alien pure view (js) | 1186 fns, 0 structs | 6 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -41125,6 +41125,28 @@ function xaBeA64TrampSaTcOnto(cSym, failLbl, acc) {
 }
 
 /**
+ * Clear the TC's pending error and release-decrement the aggregate only on
+ * its 1 -> 0 transition. Use baseline Armv8 exclusives, not optional LSE.
+ */
+function xaBeA64TrampClearErrOnto(libP, done, retry, acc) {
+  if ((!al_truthy(libP))) {
+    return xaBeA64EmitStoreOffOnto(sym("x"), 31n, 28n, 70048n, 17n, acc);
+  } else {
+    const __th_1 = acc;
+    const __th_2 = xaBeA64EmitLoadOffOnto(sym("x"), 16n, 28n, 70048n, 17n, __th_1);
+    const __th_3 = cons([sym("cbz"), 16n, done], __th_2);
+    const __th_4 = xaBeA64EmitStoreOffOnto(sym("x"), 31n, 28n, 70048n, 17n, __th_3);
+    const __th_5 = cons([sym("adr-lbl"), 17n, "rt_lib_err_active"], __th_4);
+    const __th_6 = cons([sym("lbl"), retry], __th_5);
+    const __th_7 = cons([sym("ldaxr-x"), 16n, 17n], __th_6);
+    const __th_8 = cons([sym("sub-i"), 16n, 16n, 1n], __th_7);
+    const __th_9 = cons([sym("stlxr-x"), 9n, 16n, 17n], __th_8);
+    const __th_10 = cons([sym("cbnz"), 9n, retry], __th_9);
+    return cons([sym("lbl"), done], __th_10);
+  }
+}
+
+/**
  * Emit an AArch64 C-ABI entry trampoline (shared by export-c and static ffi-callback thunks) for 0..16 params.
  * Preserves x18; uses rt_lib_attach_tc (pthread_getspecific) in --lib mode or the main-thread stack anchor standalone.
  */
@@ -41171,7 +41193,7 @@ function xaBeA64EmitCTrampCore(cSym, alienFn, params, retTy, libP, tgtDesc) {
   const a7 = (() => {
     const __th_1 = a6;
     const __th_2 = xaBeA64TrampSaveTcLoop(tcSpecs, base, __th_1);
-    const __th_3 = xaBeA64EmitStoreOffOnto(sym("x"), 31n, 28n, 70048n, 17n, __th_2);
+    const __th_3 = xaBeA64TrampClearErrOnto(libP, (".Ltramp_clre_" + cSym), (".Ltramp_retre_" + cSym), __th_2);
     const __th_4 = xaBeA64EmitLoadOffOnto(sym("x"), 16n, 28n, 70040n, 17n, __th_3);
     const __th_5 = cons([sym("add-i"), 16n, 16n, 1n], __th_4);
     return xaBeA64EmitStoreOffOnto(sym("x"), 16n, 28n, 70040n, 17n, __th_5);
@@ -41236,7 +41258,7 @@ function xaBeA64EmitCTrampCore(cSym, alienFn, params, retTy, libP, tgtDesc) {
     const __th_2 = xaBeA64EmitLoadOffOnto(sym("x"), 0n, 31n, al_wrap((base + 400n)), 17n, __th_1);
     const __th_3 = cons([sym("bl"), "rt_ffi_cleanup_unwind"], __th_2);
     const __th_4 = xaBeA64TrampRestoreTcLoop(tcSpecs, base, __th_3);
-    const __th_5 = xaBeA64EmitStoreOffOnto(sym("x"), 31n, 28n, 70048n, 17n, __th_4);
+    const __th_5 = xaBeA64TrampClearErrOnto(libP, (".Ltramp_clrx_" + cSym), (".Ltramp_retrx_" + cSym), __th_4);
     const __th_6 = xaBeA64EmitStoreOffOnto(sym("x"), 27n, 28n, 70016n, 17n, __th_5);
     const __th_7 = xaBeA64EmitStoreOffOnto(sym("x"), 26n, 28n, 70024n, 17n, __th_6);
     const __th_8 = xaBeA64EmitLoadOffOnto(sym("x"), 16n, 28n, 70040n, 17n, __th_7);
@@ -41283,6 +41305,948 @@ function xaBeA64EmitCTrampCore(cSym, alienFn, params, retTy, libP, tgtDesc) {
     return cons([sym("ret")], __th_7);
   })();
   return reverse(a15);
+}
+
+/**
+ * Qualify register-only FFI signatures. Checked/narrow/unsigned returns still
+ * need the general conversion unless we can prove their range, not just their tag.
+ */
+function xaBeA64LeafSigOkP(params, retTy, n) {
+  if ((params === null)) {
+    return xaBeA64InListP(retTy, ["i64", "bool", "void"]);
+  } else {
+    const fty = xaBeX64ParamFty(head(params));
+    return (
+      (n < 8n)
+        ? (
+          al_truthy(al_or(xaBeX64LeafIntFtyP(fty), () => al_equal(fty, "bool")))
+            ? xaBeA64LeafSigOkP(tail(params), retTy, al_wrap((n + 1n)))
+            : null
+        )
+        : null
+    );
+  }
+}
+
+/**
+ * Share the architecture-independent AIR-L proof with x64: strict val/SSA
+ * shape, scalar allowlist, unique blocks and a greatest fixpoint for fixnum returns.
+ */
+function xaBeA64LeafAirOkP(fn, params, retTy) {
+  return (al_truthy(xaBeA64LeafSigOkP(params, retTy, 0n)) ? xaBeX64LeafAirOkP(fn, params, retTy) : null);
+}
+
+/** Record which argument registers the C entry will initialize to tagged fixnums. */
+function xaBeA64LeafFixRegs(params, i, acc) {
+  if ((params === null)) {
+    return acc;
+  } else {
+    return xaBeA64LeafFixRegs(tail(params), al_wrap((i + 1n)), (al_truthy(xaBeX64LeafIntFtyP(xaBeX64ParamFty(head(params)))) ? cons(i, acc) : acc));
+  }
+}
+
+/**
+ * Identify the only removable stack check: the canonical frameless check, at
+ * entry. A sized guard, or this sequence anywhere else, remains a proof failure.
+ */
+function xaBeA64LeafStackTail(xs) {
+  if ((al_equal(head(xs), [sym("ldr-x"), 16n, 28n, 504n]) &&
+    al_equal(nth(1n, xs), [sym("cmp-sp"), 31n, 16n]) &&
+    al_equal(nth(2n, xs), [sym("bcond"), "ls", "rt_sb_stack_err"]))) {
+    return tail(tail(tail(xs)));
+  } else {
+    return xs;
+  }
+}
+
+/**
+ * Remove only entry tag-check branches on proven fixnum arguments/copies.
+ * Do not carry facts beyond the straight-line prefix. The MIR walk below
+ * starts with *no* valid NZCV or scratch values, including any from a removed guard.
+ */
+function xaBeA64LeafStripHead(xs, fixr, acc) {
+  const ins = head(xs);
+  const op = head(ins);
+  const r = nth(1n, ins);
+  const next = nth(1n, xs);
+  if ((al_eq(op, sym("tst-bm")) &&
+    al_equal(ins, [sym("tst-bm"), r, 0n, 2n]) &&
+    al_truthy(xaBeA64InListP(r, fixr)) &&
+    al_eq(head(next), sym("bcond")) &&
+    al_equal(nth(1n, next), "ne"))) {
+    return xaBeA64LeafStripHead(tail(tail(xs)), fixr, acc);
+  } else if (al_eq(op, sym("mov-rr"))) {
+    const new_ = xaBeX64LeafDropReg(r, fixr, null);
+    return xaBeA64LeafStripHead(tail(xs), (al_truthy(xaBeA64InListP(nth(2n, ins), fixr)) ? cons(r, new_) : new_), cons(ins, acc));
+  } else {
+    return xaRevPrepend(acc, xs);
+  }
+}
+
+/**
+ * Index actual branch targets and reject duplicate label spellings even when
+ * their underlying IR atoms differ. The removed function entry is never a target.
+ */
+function xaBeA64LeafLabels(xs, i, lm, spellings) {
+  if ((xs === null)) {
+    return lm;
+  } else if (al_eq(head(head(xs)), sym("lbl"))) {
+    const l = nth(1n, head(xs));
+    const s = al_str(l);
+    if (((l === null) || spellings.has(s) || (!(al_equal(head(xs), [sym("lbl"), l]))))) {
+      return sym("fail");
+    } else {
+      return xaBeA64LeafLabels(tail(xs), al_wrap((i + 1n)), mapPut(lm, l, i), mapPut(spellings, s, true));
+    }
+  } else {
+    return xaBeA64LeafLabels(tail(xs), al_wrap((i + 1n)), lm, spellings);
+  }
+}
+
+/**
+ * Map A64 condition codes to the NZCV bits they can observe (bits 19..16).
+ * Treat unsupported conditions as proof failures, not as flag-preserving ops.
+ */
+function xaBeA64LeafCcMask(cc) {
+  if ((al_equal(cc, "eq") || al_equal(cc, "ne"))) {
+    return 262144n;
+  } else if (al_truthy(xaBeA64InListP(cc, ["cs", "hs", "cc", "lo"]))) {
+    return 131072n;
+  } else if ((al_equal(cc, "mi") || al_equal(cc, "pl"))) {
+    return 524288n;
+  } else if ((al_equal(cc, "vs") || al_equal(cc, "vc"))) {
+    return 65536n;
+  } else if ((al_equal(cc, "hi") || al_equal(cc, "ls"))) {
+    return 393216n;
+  } else if ((al_equal(cc, "ge") || al_equal(cc, "lt"))) {
+    return 589824n;
+  } else if ((al_equal(cc, "gt") || al_equal(cc, "le"))) {
+    return 851968n;
+  } else {
+    return -1n;
+  }
+}
+
+/**
+ * Prove a read uses an initialized x0..x15, or the zero register only in an
+ * encoding field that cannot denote SP. A64 position 31 is not uniformly XZR.
+ */
+function xaBeA64LeafReadP(r, defs, zrP) {
+  return al_or(
+    (al_truthy(zrP) ? al_equal(r, 31n) : null),
+    () => (
+      numberp(r) &&
+      (
+        al_bool((r >= 0n)) &&
+        (al_bool((r <= 15n)) && al_bool((!((defs & al_wrap((1n << (r & 63n)))) === 0n))))
+      )
+    )
+  );
+}
+
+/** Check the read operands of a whitelist entry, each identified by MIR position. */
+function xaBeA64LeafReadsP(ins, positions, defs, zrP) {
+  return (
+    (positions === null)
+      ? true
+      : (
+        al_truthy(xaBeA64LeafReadP(nth(head(positions), ins), defs, zrP))
+          ? xaBeA64LeafReadsP(ins, tail(positions), defs, zrP)
+          : null
+      )
+  );
+}
+
+/**
+ * Check one opcode's exact shape and operand positions, and generate its
+ * definite writes. Reading flags is checked before, never after, defining them.
+ */
+function xaBeA64LeafTransfer(ins, defs, arity, reads, zrP, writeP, ccPos, flagsDef) {
+  const dst = nth(1n, ins);
+  const cc = (al_truthy(ccPos) ? xaBeA64LeafCcMask(nth(ccPos, ins)) : 0n);
+  if (((xaListLen(ins) === arity) &&
+    ((!al_truthy(writeP)) || (numberp(dst) && (dst >= 0n) && (dst <= 15n))) &&
+    (cc >= 0n) &&
+    ((cc & defs) === cc) &&
+    al_truthy(xaBeA64LeafReadsP(ins, reads, defs, zrP)))) {
+    return (defs | al_wrap((flagsDef + (al_truthy(writeP) ? al_wrap((1n << (dst & 63n))) : 0n))));
+  } else {
+    return sym("fail");
+  }
+}
+
+/**
+ * MIR allowlist, with explicit architectural read/write fields. No framing,
+ * SP, IP0/IP1, platform register, TC, memory (except rt_val_t), FP, call,
+ * indirect control flow, division, or syscall may reach the clone.
+ */
+function xaBeA64LeafMins(ins, defs) {
+  switch (head(ins)) {
+    case sym("lbl"):
+    {
+      return defs;
+    }
+    case sym("nop"):
+    case sym("ret"):
+    {
+      return xaBeA64LeafTransfer(ins, defs, 1n, null, null, null, null, 0n);
+    }
+    case sym("b"):
+    {
+      return xaBeA64LeafTransfer(ins, defs, 2n, null, null, null, null, 0n);
+    }
+    case sym("bcond"):
+    case sym("bcond-far"):
+    {
+      return xaBeA64LeafTransfer(ins, defs, 3n, null, null, null, 1n, 0n);
+    }
+    case sym("cbz"):
+    case sym("cbnz"):
+    case sym("cbz-far"):
+    case sym("cbnz-far"):
+    {
+      return xaBeA64LeafTransfer(ins, defs, 3n, [1n], null, null, null, 0n);
+    }
+    case sym("tbz"):
+    case sym("tbnz"):
+    case sym("tbz-far"):
+    case sym("tbnz-far"):
+    {
+      return xaBeA64LeafTransfer(ins, defs, 4n, [1n], null, null, null, 0n);
+    }
+    case sym("movz"):
+    case sym("movn"):
+    {
+      return xaBeA64LeafTransfer(ins, defs, 4n, null, null, true, null, 0n);
+    }
+    case sym("movk"):
+    {
+      return xaBeA64LeafTransfer(ins, defs, 4n, [1n], null, true, null, 0n);
+    }
+    case sym("mov-rr"):
+    case sym("neg-r"):
+    case sym("mvn-r"):
+    case sym("clz"):
+    case sym("rbit"):
+    case sym("rev"):
+    case sym("rev32"):
+    {
+      return xaBeA64LeafTransfer(ins, defs, 3n, [2n], null, true, null, 0n);
+    }
+    case sym("add-i"):
+    case sym("sub-i"):
+    case sym("add-i12"):
+    case sym("sub-i12"):
+    case sym("ror-i32"):
+    {
+      return xaBeA64LeafTransfer(ins, defs, 4n, [2n], null, true, null, 0n);
+    }
+    case sym("ubfm"):
+    case sym("sbfm"):
+    case sym("and-bm"):
+    case sym("orr-bm"):
+    case sym("eor-bm"):
+    case sym("and-bm0"):
+    case sym("orr-bm0"):
+    case sym("eor-bm0"):
+    {
+      return xaBeA64LeafTransfer(ins, defs, 5n, [2n], null, true, null, 0n);
+    }
+    case sym("add-r"):
+    case sym("sub-r"):
+    case sym("and-r"):
+    case sym("bic-r"):
+    case sym("orr-r"):
+    case sym("orn-r"):
+    case sym("eor-r"):
+    case sym("mul"):
+    case sym("smulh"):
+    case sym("umulh"):
+    case sym("lslv"):
+    case sym("lsrv"):
+    case sym("asrv"):
+    case sym("rorv"):
+    case sym("rorv32"):
+    {
+      return xaBeA64LeafTransfer(ins, defs, 4n, [2n, 3n], true, true, null, 0n);
+    }
+    case sym("madd"):
+    case sym("msub"):
+    {
+      return xaBeA64LeafTransfer(ins, defs, 5n, [2n, 3n, 4n], true, true, null, 0n);
+    }
+    case sym("add-r-lsl"):
+    case sym("add-r-lsr"):
+    case sym("add-r-asr"):
+    case sym("sub-r-lsl"):
+    case sym("sub-r-lsr"):
+    case sym("sub-r-asr"):
+    case sym("and-r-lsl"):
+    case sym("and-r-lsr"):
+    case sym("and-r-asr"):
+    case sym("orr-r-lsl"):
+    case sym("orr-r-lsr"):
+    case sym("orr-r-asr"):
+    case sym("eor-r-lsl"):
+    case sym("eor-r-lsr"):
+    case sym("eor-r-asr"):
+    {
+      return xaBeA64LeafTransfer(ins, defs, 5n, [2n, 3n], true, true, null, 0n);
+    }
+    case sym("adds-r"):
+    case sym("subs-r"):
+    {
+      return xaBeA64LeafTransfer(ins, defs, 4n, [2n, 3n], true, true, null, 983040n);
+    }
+    case sym("adds-i"):
+    case sym("subs-i"):
+    case sym("adds-i12"):
+    case sym("subs-i12"):
+    {
+      return xaBeA64LeafTransfer(ins, defs, 4n, [2n], null, true, null, 983040n);
+    }
+    case sym("cmp-i"):
+    case sym("cmn-i"):
+    case sym("cmp-i12"):
+    case sym("cmn-i12"):
+    case sym("tst-bm"):
+    case sym("tst-bm0"):
+    {
+      return xaBeA64LeafTransfer(ins, defs, (al_truthy(xaBeA64InListP(head(ins), [sym("tst-bm"), sym("tst-bm0")])) ? 4n : 3n), [1n], null, null, null, 983040n);
+    }
+    case sym("cmp-r"):
+    case sym("cmp-r-asr63"):
+    case sym("tst-r"):
+    {
+      return xaBeA64LeafTransfer(ins, defs, 3n, [1n, 2n], true, null, null, 983040n);
+    }
+    case sym("cmp-r-lsl"):
+    case sym("cmp-r-lsr"):
+    case sym("cmp-r-asr"):
+    case sym("tst-r-lsl"):
+    case sym("tst-r-lsr"):
+    case sym("tst-r-asr"):
+    {
+      return xaBeA64LeafTransfer(ins, defs, 4n, [1n, 2n], true, null, null, 983040n);
+    }
+    case sym("ccmp-i"):
+    {
+      return xaBeA64LeafTransfer(ins, defs, 5n, [1n], true, null, 4n, 983040n);
+    }
+    case sym("csel"):
+    case sym("csinc"):
+    case sym("csinv"):
+    case sym("csneg"):
+    {
+      return xaBeA64LeafTransfer(ins, defs, 5n, [2n, 3n], true, true, 4n, 0n);
+    }
+    case sym("cset"):
+    {
+      return xaBeA64LeafTransfer(ins, defs, 3n, null, null, true, 2n, 0n);
+    }
+    case sym("adr-ldr-x"):
+    {
+      if (al_equal(nth(2n, ins), "rt_val_t")) {
+        return xaBeA64LeafTransfer(ins, defs, 3n, null, null, true, null, 0n);
+      } else {
+        return sym("fail");
+      }
+    }
+    default:
+    {
+      return sym("fail");
+    }
+  }
+}
+
+/** Locate the direct branch label; all other instructions fall through or return. */
+function xaBeA64LeafBranchPos(op) {
+  switch (op) {
+    case sym("b"):
+    {
+      return 1n;
+    }
+    case sym("bcond"):
+    case sym("bcond-far"):
+    case sym("cbz"):
+    case sym("cbnz"):
+    case sym("cbz-far"):
+    case sym("cbnz-far"):
+    {
+      return 2n;
+    }
+    case sym("tbz"):
+    case sym("tbnz"):
+    case sym("tbz-far"):
+    case sym("tbnz-far"):
+    {
+      return 3n;
+    }
+    default:
+    {
+      return null;
+    }
+  }
+}
+
+/**
+ * Prove reachable instructions and join their definitely initialized GPRs and
+ * individual NZCV bits by intersection. Flags and scratch cannot come from C,
+ * a removed check, or only one predecessor. Back edges must satisfy the same
+ * proof; a branch outside the clone or a reachable falloff fails closed.
+ */
+function xaBeA64LeafMirOkP(code, labels, wl, seen, retTy) {
+  if ((wl === null)) {
+    return seen;
+  } else {
+    const pc = head(head(wl));
+    const incoming = tail(head(wl));
+    const old = seen.get(pc);
+    const defs = ((old === null) ? incoming : (old & incoming));
+    if (((pc === null) || (pc >= al_len(code)))) {
+      return sym("fail");
+    } else if (al_equal(defs, old)) {
+      return xaBeA64LeafMirOkP(code, labels, tail(wl), seen, retTy);
+    } else {
+      const ins = al_at(code, pc);
+      const op = head(ins);
+      const dst = xaBeA64LeafBranchPos(op);
+      const next = xaBeA64LeafMins(ins, defs);
+      const target = (al_truthy(dst) ? labels.get(nth(dst, ins)) : null);
+      const seen1 = mapPut(seen, pc, defs);
+      if ((al_eq(next, sym("fail")) || (al_truthy(dst) && (target === null)))) {
+        return sym("fail");
+      } else if (al_eq(op, sym("ret"))) {
+        if ((al_equal(retTy, "void") || al_truthy(xaBeA64LeafReadP(0n, defs, null)))) {
+          return xaBeA64LeafMirOkP(code, labels, tail(wl), seen1, retTy);
+        } else {
+          return sym("fail");
+        }
+      } else {
+        return xaBeA64LeafMirOkP(code, labels, (() => {
+          const fall = (al_eq(op, sym("b")) ? tail(wl) : cons(cons(al_wrap((pc + 1n)), next), tail(wl)));
+          if (al_truthy(dst)) {
+            return cons(cons(target, next), fall);
+          } else {
+            return fall;
+          }
+        })(), seen1, retTy);
+      }
+    }
+  }
+}
+
+/** Allocate private labels by instruction index, independent of source spelling. */
+function xaBeA64LeafLabel(pfx, pc) {
+  return (pfx + al_str(pc));
+}
+
+/**
+ * Copy only verified instructions. Short local branches are in range by the
+ * clone size cap; no linker veneers or encoder scratch operands are needed.
+ */
+function xaBeA64LeafEmit(code, i, labels, seen, pfx, retTy, acc) {
+  if ((i >= al_len(code))) {
+    return reverse(acc);
+  } else {
+    const ins = al_at(code, i);
+    const op = head(ins);
+    const pos = xaBeA64LeafBranchPos(op);
+    const l = (al_truthy(pos) ? xaBeA64LeafLabel(pfx, labels.get(nth(pos, ins))) : null);
+    const a = ((!seen.has(i)) ? acc : (al_eq(op, sym("lbl")) ? cons([sym("lbl"), xaBeA64LeafLabel(pfx, i)], acc) : (al_eq(op, sym("b")) ? cons([sym("b"), l], acc) : (al_truthy(xaBeA64InListP(op, [sym("bcond"), sym("bcond-far"), sym("cbz"), sym("cbnz"), sym("cbz-far"), sym("cbnz-far")])) ? cons(
+      [
+        (() => {
+          switch (op) {
+            case sym("bcond-far"):
+            {
+              return sym("bcond");
+            }
+            case sym("cbz-far"):
+            {
+              return sym("cbz");
+            }
+            case sym("cbnz-far"):
+            {
+              return sym("cbnz");
+            }
+            default:
+            {
+              return op;
+            }
+          }
+        })(),
+        nth(1n, ins),
+        l
+      ],
+      acc
+    ) : ((!(pos === null)) ? cons(
+      [
+        (al_truthy(xaBeA64InListP(op, [sym("tbz"), sym("tbz-far")])) ? sym("tbz") : sym("tbnz")),
+        nth(1n, ins),
+        nth(2n, ins),
+        l
+      ],
+      acc
+    ) : (al_eq(op, sym("ret")) ? cons(
+      ins,
+      (al_equal(retTy, "i64") ? cons([sym("sbfm"), 0n, 0n, 3n, 63n], acc) : (al_equal(retTy, "bool") ? cons([sym("cset"), 0n, "ne"], cons([sym("cmp-i"), 0n, 7n], acc)) : acc))
+    ) : cons(ins, acc)))))));
+    return xaBeA64LeafEmit(code, al_wrap((i + 1n)), labels, seen, pfx, retTy, a);
+  }
+}
+
+/**
+ * Omit only the exact single-value return bookkeeping, which the C ABI cannot
+ * observe. Its reads and all other TC stores remain forbidden.
+ */
+function xaBeA64LeafStripMv(xs, acc) {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else if (al_equal(head(xs), [sym("str-x"), 31n, 28n, 224n])) {
+    return xaBeA64LeafStripMv(tail(xs), acc);
+  } else {
+    return xaBeA64LeafStripMv(tail(xs), cons(head(xs), acc));
+  }
+}
+
+/** Verify and clone the compiled body or decline without changing the export. */
+function xaBeA64LeafClone(ir, flbl, cSym, fixr, nargs, retTy) {
+  if ((al_equal(head(ir), [sym("lbl"), flbl]) && (xaListLen(ir) <= 2048n))) {
+    const body = xaBeA64LeafStripHead(xaBeA64LeafStripMv(xaBeA64LeafStackTail(tail(ir)), null), fixr, null);
+    const labels = xaBeA64LeafLabels(body, 0n, new Map(), mapPut(new Map(), al_str(flbl), true));
+    const code = xaAirListToVec(body);
+    const seen = (
+      al_eq(labels, sym("fail"))
+        ? sym("fail")
+        : xaBeA64LeafMirOkP(code, labels, [cons(0n, al_wrap((al_wrap((1n << (nargs & 63n))) - 1n)))], new Map(), retTy)
+    );
+    if (al_eq(seen, sym("fail"))) {
+      return null;
+    } else {
+      return xaBeA64LeafEmit(code, 0n, labels, seen, (".Llf_a64_" + al_str(al_len(cSym)) + "_" + cSym + "_"), retTy, [[sym("lbl"), (".Lleaf_a64_" + cSym)]]);
+    }
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Reject out-of-range integer/pointer args before touching any incoming C
+ * register. Compare an i64 against its sign-extended low 61 bits; unsigned
+ * arguments (including c-ptr) must have all of bits 63:60 clear.
+ */
+function xaBeA64LeafCheckArgs(ps, i, slow, acc) {
+  if ((ps === null)) {
+    return acc;
+  } else {
+    const fty = xaBeX64ParamFty(head(ps));
+    const a = (al_equal(fty, "i64") ? cons(
+      [sym("bcond"), "ne", slow],
+      cons([sym("cmp-r"), i, 9n], cons([sym("sbfm"), 9n, i, 0n, 60n], acc))
+    ) : ((al_equal(fty, "u64") || al_equal(fty, "c-ptr")) ? cons([sym("cbnz"), 9n, slow], cons([sym("ubfm"), 9n, i, 60n, 63n], acc)) : acc));
+    return xaBeA64LeafCheckArgs(tail(ps), al_wrap((i + 1n)), slow, a);
+  }
+}
+
+/**
+ * Tag the scalars after the last possible fallback. Ignore the unspecified
+ * upper bits of bool/i32/u32 exactly as the general trampoline's narrow loads do.
+ */
+function xaBeA64LeafTagArgs(ps, i, acc) {
+  if ((ps === null)) {
+    return acc;
+  } else {
+    const fty = xaBeX64ParamFty(head(ps));
+    const a = (al_equal(fty, "bool") ? (() => {
+      const __th_1 = acc;
+      const __th_2 = cons([sym("adr-ldr-x"), 9n, "rt_val_t"], __th_1);
+      const __th_3 = cons([sym("movz"), 10n, 7n, 0n], __th_2);
+      const __th_4 = cons([sym("tst-bm"), i, 0n, 7n], __th_3);
+      return cons([sym("csel"), i, 9n, 10n, "ne"], __th_4);
+    })() : (al_equal(fty, "i32") ? cons([sym("ubfm"), i, i, 61n, 60n], cons([sym("sbfm"), i, i, 0n, 31n], acc)) : (al_equal(fty, "u32") ? cons([sym("ubfm"), i, i, 61n, 31n], acc) : cons([sym("ubfm"), i, i, 61n, 60n], acc))));
+    return xaBeA64LeafTagArgs(tail(ps), al_wrap((i + 1n)), a);
+  }
+}
+
+/**
+ * Acquire publication of the lifecycle state before observing library globals.
+ * All fallback branches precede argument changes; the original C ABI frame and
+ * argument registers are untouched. Use direct page relocations to local data.
+ */
+function xaBeA64LeafEntry(cSym, params, clone, general) {
+  const slow = (".Ltramp_slow_a64_" + cSym);
+  const guards = (() => {
+    const __th_1 = [[sym("lbl"), cSym]];
+    const __th_2 = cons([sym("adr-lbl"), 9n, "rt_lib_init_state"], __th_1);
+    const __th_3 = cons([sym("ldar-x"), 9n, 9n], __th_2);
+    const __th_4 = cons([sym("cmp-i"), 9n, 1n], __th_3);
+    const __th_5 = cons([sym("bcond"), "ne", slow], __th_4);
+    const __th_6 = cons([sym("adr-lbl"), 9n, "rt_lib_err_active"], __th_5);
+    const __th_7 = cons([sym("ldar-x"), 9n, 9n], __th_6);
+    const __th_8 = cons([sym("cbnz"), 9n, slow], __th_7);
+    const __th_9 = cons([sym("adr-lbl"), 9n, "rt_lib_init_errbuf"], __th_8);
+    const __th_10 = cons([sym("ldar-b"), 9n, 9n], __th_9);
+    return cons([sym("cbnz"), 9n, slow], __th_10);
+  })();
+  const entry = xaBeA64LeafTagArgs(params, 0n, xaBeA64LeafCheckArgs(params, 0n, slow, guards));
+  return xaRevPrepend(entry, xaAppendFast(clone, cons([sym("lbl"), slow], tail(general))));
+}
+
+/**
+ * Pair each AIR function with its emitted AArch64 body, keyed by the backend
+ * entry label so the C declaration cannot pick a different implementation.
+ */
+function xaBeA64LeafIndex(funcs, irs, idx) {
+  if (((funcs === null) || (irs === null))) {
+    return idx;
+  } else {
+    const ir = head(irs);
+    const first = head(ir);
+    const l = nth(1n, first);
+    return xaBeA64LeafIndex(tail(funcs), tail(irs), (
+      (al_eq(head(first), sym("lbl")) && stringp(l))
+        ? mapPut(idx, l, (idx.has(l) ? null : cons(head(funcs), ir)))
+        : idx
+    ));
+  }
+}
+
+/**
+ * Keep the ordinary trampoline unless both independent proofs pass. Only
+ * --lib object callers supply an index; static callbacks never use this path.
+ */
+function xaBeA64LeafTramp(d, flbl, idx, general) {
+  const hit = ((idx === null) ? null : idx.get(flbl));
+  const cSym = xaFfiExpCSym(d);
+  const ps = xaFfiExpParams(d);
+  const rt = xaFfiExpRet(d);
+  const clone = (
+    (pairp(hit) &&
+      al_equal(head(general), [sym("lbl"), cSym]) &&
+      al_equal(stringDowncase(al_str(xaAirFnName(head(hit)))), stringDowncase(al_str(xaFfiExpAlienFn(d)))) &&
+      al_truthy(xaBeA64LeafAirOkP(head(hit), ps, rt)))
+      ? xaBeA64LeafClone(tail(hit), flbl, cSym, xaBeA64LeafFixRegs(ps, 0n, null), xaListLen(ps), rt)
+      : null
+  );
+  if ((clone === null)) {
+    return general;
+  } else {
+    return xaBeA64LeafEntry(cSym, ps, clone, general);
+  }
+}
+
+/** Common entry shape for MIR mutation cases, with a genuinely dead failure block. */
+function xaBeA64LeafStIr(mid) {
+  return xaAppendFast(
+    [
+      [sym("lbl"), "f"],
+      [sym("ldr-x"), 16n, 28n, 504n],
+      [sym("cmp-sp"), 31n, 16n],
+      [sym("bcond"), "ls", "rt_sb_stack_err"],
+      [sym("tst-bm"), 0n, 0n, 2n],
+      [sym("bcond"), "ne", 91n]
+    ],
+    xaAppendFast(
+      mid,
+      [
+        [sym("lbl"), 91n],
+        [sym("stp-pre"), 29n, 30n, 31n, -2n],
+        [sym("bl"), "rt_err_i64_val"],
+        [sym("brk"), 0n]
+      ]
+    )
+  );
+}
+
+/** Assert a table of expected clone decisions without ever assembling illicit IR. */
+function xaBeA64LeafStMir(cases, n) {
+  if ((cases === null)) {
+    return n;
+  } else {
+    const row = head(cases);
+    const body = nth(2n, row);
+    const ir = (al_eq(head(head(body)), sym("lbl")) ? body : xaBeA64LeafStIr(body));
+    const out = xaBeA64LeafClone(ir, "f", "test", [0n], 2n, "i64");
+    const ok = al_bool((!(out === null)));
+    if (al_equal(ok, nth(1n, row))) {
+      return xaBeA64LeafStMir(tail(cases), al_wrap((n + 1n)));
+    } else {
+      throw new Error(("A64 leaf MIR selftest: " + al_str(head(row)) + " got " + al_str(out)));
+    }
+  }
+}
+
+/** Parse an AIR-L mutation with the native reader and apply the A64 proof. */
+function xaBeA64LeafStAir(source, params, rt) {
+  const pr = xaAirParseStr(source);
+  if (al_truthy(xaAirErrP(pr))) {
+    throw new Error(("A64 leaf AIR selftest parse failed: " + al_str(tail(pr))));
+  } else {
+    return xaBeA64LeafAirOkP(head(xaAirModFuncs(tail(pr))), params, rt);
+  }
+}
+
+/**
+ * Exercise invalid ABI reads, frame and memory effects, label collisions, and
+ * stale NZCV/scratch across branches, as well as the shared AIR fixnum proof.
+ */
+function xaBeA64LeafSelftest() {
+  const nm = xaBeA64LeafStMir([
+    [sym("add"), true, [[sym("add-i"), 0n, 0n, 8n], [sym("str-x"), 31n, 28n, 224n], [sym("ret")]]],
+    [sym("ret"), true, [[sym("ret")]]],
+    [sym("safe-t-load"), true, [[sym("adr-ldr-x"), 0n, "rt_val_t"], [sym("ret")]]],
+    [sym("wrong-pc-load"), null, [[sym("adr-ldr-x"), 0n, "some_data"], [sym("ret")]]],
+    [sym("other-t-load"), null, [[sym("adrp-ldr-lbl"), 0n, "rt_val_t", 64n, 1n], [sym("ret")]]],
+    [sym("call"), null, [[sym("bl"), "rt_f"], [sym("ret")]]],
+    [sym("blr"), null, [[sym("blr"), 0n], [sym("ret")]]],
+    [sym("indirect"), null, [[sym("br"), 0n]]],
+    [sym("syscall"), null, [[sym("svc"), 0n], [sym("ret")]]],
+    [sym("break"), null, [[sym("brk"), 0n]]],
+    [sym("divide"), null, [[sym("udiv"), 0n, 0n, 1n], [sym("ret")]]],
+    [sym("fp"), null, [[sym("fmov-dx"), 0n, 1n], [sym("ret")]]],
+    [sym("tls"), null, [[sym("mrs-tpidr"), 0n], [sym("ret")]]],
+    [sym("store"), null, [[sym("str-x"), 0n, 1n, 0n], [sym("ret")]]],
+    [sym("load"), null, [[sym("ldr-x"), 0n, 1n, 0n], [sym("ret")]]],
+    [sym("atomic"), null, [[sym("ldar-x"), 0n, 1n], [sym("ret")]]],
+    [sym("mv-load"), null, [[sym("ldr-x"), 0n, 28n, 224n], [sym("ret")]]],
+    [sym("mv-write"), null, [[sym("str-x"), 0n, 28n, 224n], [sym("ret")]]],
+    [sym("callee-save"), null, [[sym("mov-rr"), 19n, 0n], [sym("ret")]]],
+    [sym("callee-read"), null, [[sym("mov-rr"), 0n, 27n], [sym("ret")]]],
+    [sym("tc"), null, [[sym("mov-rr"), 0n, 28n], [sym("ret")]]],
+    [sym("x18"), null, [[sym("mov-rr"), 0n, 18n], [sym("ret")]]],
+    [sym("x18-write"), null, [[sym("movz"), 18n, 0n, 0n], [sym("ret")]]],
+    [sym("x29"), null, [[sym("mov-rr"), 0n, 29n], [sym("ret")]]],
+    [sym("x30"), null, [[sym("mov-rr"), 0n, 30n], [sym("ret")]]],
+    [sym("sp-src"), null, [[sym("add-i"), 0n, 31n, 0n], [sym("ret")]]],
+    [sym("sp-dst"), null, [[sym("sub-i"), 31n, 0n, 0n], [sym("ret")]]],
+    [sym("sp-cmp"), null, [[sym("cmp-i"), 31n, 0n], [sym("ret")]]],
+    [sym("zr-select"), true, [[sym("cmp-i"), 0n, 0n], [sym("csel"), 0n, 1n, 31n, "ne"], [sym("ret")]]],
+    [sym("stack-scratch-read"), null, [[sym("mov-rr"), 0n, 16n], [sym("ret")]]],
+    [sym("ip1-read"), null, [[sym("mov-rr"), 0n, 17n], [sym("ret")]]],
+    [sym("caller-scratch-read"), null, [[sym("mov-rr"), 0n, 9n], [sym("ret")]]],
+    [sym("partial-write"), null, [[sym("movk"), 2n, 12n, 0n], [sym("mov-rr"), 0n, 2n], [sym("ret")]]],
+    [
+      sym("scratch-defined"),
+      true,
+      [[sym("movz"), 9n, 12n, 0n], [sym("movk"), 9n, 4n, 16n], [sym("mov-rr"), 0n, 9n], [sym("ret")]]
+    ],
+    [
+      sym("scratch-join"),
+      null,
+      [
+        [sym("cbz"), 0n, 10n],
+        [sym("movz"), 9n, 12n, 0n],
+        [sym("lbl"), 10n],
+        [sym("mov-rr"), 0n, 9n],
+        [sym("ret")]
+      ]
+    ],
+    [
+      sym("flags-label"),
+      null,
+      [[sym("mov-rr"), 1n, 0n], [sym("lbl"), 2n], [sym("cset"), 0n, "eq"], [sym("ret")]]
+    ],
+    [sym("flags-shift"), null, [[sym("ubfm"), 0n, 0n, 61n, 60n], [sym("cset"), 0n, "cs"], [sym("ret")]]],
+    [
+      sym("flags-carry"),
+      null,
+      [[sym("add-i"), 1n, 0n, 8n], [sym("csel"), 0n, 0n, 1n, "cs"], [sym("ret")]]
+    ],
+    [sym("flags-nv"), null, [[sym("cset"), 0n, "ge"], [sym("ret")]]],
+    [sym("flags-v"), null, [[sym("cset"), 0n, "vs"], [sym("ret")]]],
+    [
+      sym("flags-jump"),
+      null,
+      [[sym("b"), 2n], [sym("lbl"), 2n], [sym("csinc"), 0n, 0n, 1n, "le"], [sym("ret")]]
+    ],
+    [
+      sym("flags-cbz-taken"),
+      null,
+      [[sym("cbz"), 0n, 2n], [sym("ret")], [sym("lbl"), 2n], [sym("cset"), 0n, "hi"], [sym("ret")]]
+    ],
+    [
+      sym("flags-tbz-fallthrough"),
+      null,
+      [[sym("tbz"), 0n, 0n, 2n], [sym("cset"), 0n, "ls"], [sym("ret")], [sym("lbl"), 2n], [sym("ret")]]
+    ],
+    [
+      sym("flags-join"),
+      null,
+      [
+        [sym("cbnz"), 0n, 2n],
+        [sym("cmp-i"), 0n, 0n],
+        [sym("lbl"), 2n],
+        [sym("cset"), 0n, "ne"],
+        [sym("ret")]
+      ]
+    ],
+    [
+      sym("flags-loop"),
+      null,
+      [[sym("nop")], [sym("lbl"), 2n], [sym("cset"), 0n, "mi"], [sym("cmp-i"), 0n, 0n], [sym("b"), 2n]]
+    ],
+    [
+      sym("flags-branch"),
+      null,
+      [[sym("bcond"), "ne", 2n], [sym("ret")], [sym("lbl"), 2n], [sym("ret")]]
+    ],
+    [sym("flags-ccmp"), null, [[sym("ccmp-i"), 0n, 0n, 4n, "eq"], [sym("ret")]]],
+    [
+      sym("flags-new"),
+      true,
+      [
+        [sym("cmp-i"), 0n, 0n],
+        [sym("b"), 2n],
+        [sym("lbl"), 2n],
+        [sym("ccmp-i"), 1n, 0n, 4n, "eq"],
+        [sym("cset"), 0n, "vs"],
+        [sym("ret")]
+      ]
+    ],
+    [sym("tst-defines-cv"), true, [[sym("tst-bm"), 0n, 0n, 1n], [sym("cset"), 0n, "hs"], [sym("ret")]]],
+    [sym("reach-trap"), null, [[sym("cbz"), 0n, 91n], [sym("ret")]]],
+    [sym("branch-ext"), null, [[sym("b"), "elsewhere"]]],
+    [sym("branch-entry"), null, [[sym("b"), "f"]]],
+    [sym("branch-entry-alias"), null, [[sym("b"), sym("f")]]],
+    [sym("branch-missing"), null, [[sym("tbz"), 0n, 0n, 77n], [sym("ret")]]],
+    [
+      sym("branch-local"),
+      true,
+      [
+        [sym("tbnz-far"), 0n, 63n, 2n],
+        [sym("ret")],
+        [sym("lbl"), 2n],
+        [sym("neg-r"), 0n, 0n],
+        [sym("ret")]
+      ]
+    ],
+    [
+      sym("loop"),
+      true,
+      [
+        [sym("nop")],
+        [sym("lbl"), "loop"],
+        [sym("sub-i"), 0n, 0n, 1n],
+        [sym("cbnz"), 0n, "loop"],
+        [sym("ret")]
+      ]
+    ],
+    [sym("dup-label"), null, [[sym("ret")], [sym("lbl"), 91n], [sym("ret")]]],
+    [sym("dup-spelling"), null, [[sym("ret")], [sym("lbl"), "91"], [sym("ret")]]],
+    [sym("dup-entry"), null, [[sym("ret")], [sym("lbl"), sym("f")], [sym("ret")]]],
+    [sym("wrong-entry"), null, [[sym("lbl"), "g"], [sym("ret")]]],
+    [sym("no-return"), null, [[sym("lbl"), "f"], [sym("movz"), 0n, 0n, 0n]]],
+    [
+      sym("flag-after-stack"),
+      null,
+      [
+        [sym("lbl"), "f"],
+        [sym("ldr-x"), 16n, 28n, 504n],
+        [sym("cmp-sp"), 31n, 16n],
+        [sym("bcond"), "ls", "rt_sb_stack_err"],
+        [sym("cset"), 0n, "eq"],
+        [sym("ret")]
+      ]
+    ],
+    [
+      sym("stack-late"),
+      null,
+      [
+        [sym("lbl"), "f"],
+        [sym("mov-rr"), 0n, 1n],
+        [sym("ldr-x"), 16n, 28n, 504n],
+        [sym("cmp-sp"), 31n, 16n],
+        [sym("bcond"), "ls", "rt_sb_stack_err"],
+        [sym("ret")]
+      ]
+    ],
+    [
+      sym("tag-copy"),
+      true,
+      [
+        [sym("lbl"), "f"],
+        [sym("mov-rr"), 1n, 0n],
+        [sym("tst-bm"), 1n, 0n, 2n],
+        [sym("bcond"), "ne", 91n],
+        [sym("ret")],
+        [sym("lbl"), 91n],
+        [sym("brk"), 0n]
+      ]
+    ],
+    [
+      sym("tag-killed"),
+      null,
+      [
+        [sym("lbl"), "f"],
+        [sym("mov-rr"), 0n, 1n],
+        [sym("tst-bm"), 0n, 0n, 2n],
+        [sym("bcond"), "ne", 91n],
+        [sym("ret")],
+        [sym("lbl"), 91n],
+        [sym("brk"), 0n]
+      ]
+    ],
+    [
+      sym("tag-late"),
+      null,
+      [
+        [sym("lbl"), "f"],
+        [sym("lbl"), 2n],
+        [sym("tst-bm"), 0n, 0n, 2n],
+        [sym("bcond"), "ne", 91n],
+        [sym("ret")],
+        [sym("lbl"), 91n],
+        [sym("brk"), 0n]
+      ]
+    ],
+    [
+      sym("tag-other-mask"),
+      null,
+      [
+        [sym("lbl"), "f"],
+        [sym("tst-bm"), 0n, 0n, 3n],
+        [sym("bcond"), "ne", 91n],
+        [sym("ret")],
+        [sym("lbl"), 91n],
+        [sym("brk"), 0n]
+      ]
+    ]
+  ], 0n);
+  const ip = [cons("x", "i64")];
+  const bp = [cons("x", "bool")];
+  const ii = [cons("n", "i64"), cons("a", "i64")];
+  const ib = [cons("n", "i64"), cons("a", "bool")];
+  const id = "(air-module m (func f ((x val)) -> (val) (block entry ((x val)) (ret x))))";
+  const retnil = "(air-module m (func f ((x val)) -> (val) (block entry ((x val)) (= (v val) (h.const nil)) (ret v))))";
+  const loop = xaBeX64LeafStLoopSrc("(jump hd n2 ba)", "n a");
+  const na = xaBeX64LeafStLoop(
+    [
+      ["A-id", xaBeA64LeafStAir(id, ip, "i64"), true],
+      ["A-bool", xaBeA64LeafStAir(id, bp, "bool"), true],
+      ["A-bool-not-fix", xaBeA64LeafStAir(id, bp, "i64"), null],
+      ["A-nil-not-fix", xaBeA64LeafStAir(retnil, ip, "i64"), null],
+      ["A-nil-void", xaBeA64LeafStAir(retnil, ip, "void"), true],
+      ["A-loop-fix", xaBeA64LeafStAir(loop, ii, "i64"), true],
+      ["A-loop-unproven", xaBeA64LeafStAir(loop, ib, "i64"), null],
+      [
+        "A-unboxed",
+        xaBeA64LeafStAir("(air-module m (func f ((x i64)) -> (i64) (block entry ((x i64)) (ret x))))", ip, "i64"),
+        null
+      ],
+      ["A-duplicate-block", xaBeA64LeafAirOkP(xaBeX64LeafStDupBlkFn(), ip, "i64"), null],
+      ["A-duplicate-ssa", xaBeA64LeafAirOkP(xaBeX64LeafStRedefFn(), ip, "i64"), null],
+      [
+        "A-eight-parameters",
+        xaBeA64LeafSigOkP([head(ip), head(ip), head(ip), head(ip), head(ip), head(ip), head(ip), head(ip)], "i64", 0n),
+        true
+      ],
+      ["A-stack-parameter", xaBeA64LeafSigOkP(ip, "i64", 8n), null],
+      ["A-range-checked-return", xaBeA64LeafSigOkP(ip, "u32", 0n), null],
+      ["A-fp-parameter", xaBeA64LeafSigOkP([cons("x", "f64")], "void", 0n), null]
+    ],
+    0n
+  );
+  return ("OK " + al_str(al_wrap((nm + na))));
 }
 
 /** Emit an AArch64 C-ABI export trampoline with explicit lib-p mode and resolved AIR function label. */

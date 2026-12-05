@@ -14339,14 +14339,19 @@
                (ncmod (xa-be-a64-cmod-reset-code (nth 1 pl))))
           (xa-obj-a64-compile-fns (cdr funcs) fn-lbl-map data-map ncmod ra-tgt (cons ir acc)))))))
 
-;; Emit AArch64 export-c trampolines with explicit lib-p mode and resolved AIR function labels.
-(def xa-obj-a64-emit-tramps-opts (exps lib-pfx tgt-desc fn-lbl-map lib-p acc)
+;; Emit AArch64 export-c trampolines, optionally replacing the entry with a verified leaf.
+(def xa-obj-a64-emit-tramps-indexed (exps lib-pfx tgt-desc fn-lbl-map lib-p idx acc)
   (if (null exps)
     (xa-obj-flatten-irs-rev (reverse acc) nil)
     (let* ((d (car exps))
            (flbl (xa-obj-resolve-fn-lbl (xa-ffi-exp-alien-fn d) fn-lbl-map))
            (tir (xa-be-a64-emit-export-c-tramp-lbl-opts d lib-pfx tgt-desc flbl lib-p)))
-      (xa-obj-a64-emit-tramps-opts (cdr exps) lib-pfx tgt-desc fn-lbl-map lib-p (cons tir acc)))))
+      (xa-obj-a64-emit-tramps-indexed (cdr exps) lib-pfx tgt-desc fn-lbl-map lib-p idx
+        (cons (xa-be-a64-leaf-tramp d flbl idx tir) acc)))))
+
+;; Preserve the general entry at call sites without matched AIR and MIR bodies.
+(def xa-obj-a64-emit-tramps-opts (exps lib-pfx tgt-desc fn-lbl-map lib-p acc)
+  (xa-obj-a64-emit-tramps-indexed exps lib-pfx tgt-desc fn-lbl-map lib-p nil acc))
 
 ;; Emit AArch64 export-c trampolines for all exports using resolved AIR function labels from fn-lbl-map.
 (def xa-obj-a64-emit-tramps (exps lib-pfx tgt-desc fn-lbl-map acc)
@@ -14616,7 +14621,8 @@
          ;; Apple and Android drop the raw clone trampoline (Android: its msr TPIDR_EL0 would clobber Bionic's TLS).
          (tramp-ir (xa-append-fast (xa-obj-a64-rt-tramps (or apple-p (xa-tgt-android-p tgt-desc)) (or lib-p has-ffi))
                      (cdr pswap)))
-         (exp-ir (xa-obj-a64-emit-tramps-opts exps lib-pfx tgt-desc fn-lbl-map lib-p nil))
+         (exp-idx (if (and lib-p (pairp exps)) (xa-be-a64-leaf-index (xa-air-mod-funcs lmod) u-irs (map)) nil))
+         (exp-ir (xa-obj-a64-emit-tramps-indexed exps lib-pfx tgt-desc fn-lbl-map lib-p exp-idx nil))
          (cb-ir (xa-be-a64-emit-callback-tramps cbs lib-p tgt-desc fn-lbl-map))
          (sa-p (xa-obj-sa-anchor-p lib-p exps cbs))
          (main-ir0 (cond
