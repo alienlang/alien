@@ -1,0 +1,10 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Wave-T11 traits v2: on-demand monomorphization is bounded. Resolving cmp at a 17-deep nested list drives
+;; one instance per nesting level, which passes the depth cap of 16 and fails closed.
+(trait (Ord a) (cmp ((x a) (y a)) -> i64))
+(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))
+(impl ((a Ord)) (Ord (list a))
+  (def cmp ((x (list a)) (y (list a))) -> i64
+    (if (or (null x) (null y)) 0 (cmp (car x) (car y)))))
+(def deep ((v (list (list (list (list (list (list (list (list (list (list (list (list (list (list (list (list (list i64))))))))))))))))))) -> i64 (cmp v v))
+(def main () -> i64 (deep nil))

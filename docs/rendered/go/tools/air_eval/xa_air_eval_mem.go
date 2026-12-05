@@ -162,7 +162,7 @@ func alDel(m map[any]any, k any) map[any]any {
 	return out
 }
 func alApply(fn any, args any) any { _ = args; return fn }
-func alBigInt(s string) any { return s } // arbitrary-precision Alien integer
+func alBigInt(s string) any { panic("Alien integer literal " + s + " exceeds the Go view's 64-bit range") }
 func alQuasiquote(x any) any { return x }
 func alUnquote(x any) any { return x }
 func alValues(xs ...any) []any { return xs }
@@ -1033,17 +1033,8 @@ func xaireOpTakesSym0P(op string) bool {
 
 // Tests whether a raw S-expression form is an explicit `(type ...)` wrapper or valid bare AIR type.
 func xaireTypeFormP(x any) bool {
-	return alOr(
-		alAnd(
-			pairp(x),
-			func() any {
-				return alAnd(xaireProperListP(x), func() any { return alEqual(xaireIdentStr(alHead(x)), "type") })
-			},
-		),
-		func() any {
-			return (!alTruthy(xaireErrP(xaireParseType(x))))
-		},
-	)
+	return ((pairp(x) && alTruthy(xaireProperListP(x)) && alEqual(xaireIdentStr(alHead(x)), "type")) ||
+		(!alTruthy(xaireErrP(xaireParseType(x)))))
 }
 
 // Parses a leading type operand (explicit `(type T)` or bare `T`) into an `imm-type` node.
@@ -1143,25 +1134,13 @@ func xaireParseSwKey(k any) XaaeParseRes {
 
 // Distinguishes a single tagged switch key `(i|sym|str V)` from a grouped list of multiple keys sharing one arm.
 func xaireSwKeyTagListP(k any) bool {
-	return alAnd(
-		pairp(k),
-		func() any {
-			return alAnd(
-				xaireProperListP(k),
-				func() any {
-					return alAnd(
-						(xaireListLen(k) == 2),
-						func() any {
-							return func() any {
-								hd := xaireIdentStr(alHead(k))
-								return (alEqual(hd, "i") || alEqual(hd, "sym") || alEqual(hd, "str"))
-							}()
-						},
-					)
-				},
-			)
-		},
-	)
+	return (pairp(k) &&
+		alTruthy(xaireProperListP(k)) &&
+		(xaireListLen(k) == 2) &&
+		alTruthy(func() any {
+			hd := xaireIdentStr(alHead(k))
+			return (alEqual(hd, "i") || alEqual(hd, "sym") || alEqual(hd, "str"))
+		}()))
 }
 
 // Expands a multi-key arm `((k1 k2 ...) target)` into individual `sw-arm` nodes targeting the same block.
@@ -1218,12 +1197,7 @@ func xaireParseSwArms(xs XaaeAnyList, revArms XaaeAnyList) XaaeParseRes {
 func xaireAllSwArmsP(xs XaaeAnyList) bool {
 	return xaireListEvery(
 		func(x any) bool {
-			return alAnd(
-				pairp(x),
-				func() any {
-					return alAnd(xaireProperListP(x), func() any { return (xaireListLen(x) == 2) })
-				},
-			)
+			return (pairp(x) && alTruthy(xaireProperListP(x)) && (xaireListLen(x) == 2))
 		},
 		xs,
 	)
@@ -1245,17 +1219,10 @@ func xaireGroupedSwArmsP(r1 any) bool {
 
 // Recognizes a `(default target)` clause in `switch` and `h.case`.
 func xaireDefaultClauseP(x any) bool {
-	return alAnd(
-		pairp(x),
-		func() any {
-			return alAnd(
-				xaireProperListP(x),
-				func() any {
-					return ((xaireListLen(x) == 2) && alEqual(xaireIdentStr(alHead(x)), "default"))
-				},
-			)
-		},
-	)
+	return (pairp(x) &&
+		alTruthy(xaireProperListP(x)) &&
+		(xaireListLen(x) == 2) &&
+		alEqual(xaireIdentStr(alHead(x)), "default"))
 }
 
 // Recognizes head tags of structured operands (i, f, sym, str, data, type, kind, fact, blk) to disambiguate flat `h.case` arms.
@@ -1598,19 +1565,11 @@ func xaireParseDstsLoop(xs XaaeAnyList, acc XaaeAnyList) XaaeParseRes {
 
 // Disambiguates a single typed destination `(x i64)` from a 2-destination list `(x y)` where `y` is not a type.
 func xaireSingleTypedDstP(dstForm any) bool {
-	return alAnd(
-		pairp(dstForm),
-		func() any {
-			return alAnd(
-				xaireProperListP(dstForm),
-				func() any {
-					return ((xaireListLen(dstForm) == 2) &&
-						(!(xaireValIdentStr(alHead(dstForm)) == nil)) &&
-						(!(alTruthy(xaireErrP(xaireParseType(nth(1, dstForm)))))))
-				},
-			)
-		},
-	)
+	return (pairp(dstForm) &&
+		alTruthy(xaireProperListP(dstForm)) &&
+		(xaireListLen(dstForm) == 2) &&
+		(!(xaireValIdentStr(alHead(dstForm)) == nil)) &&
+		(!(alTruthy(xaireErrP(xaireParseType(nth(1, dstForm)))))))
 }
 
 // Parses the LHS destination specification of `(= dsts (op ...))` (empty, single bare/typed, or multi-result list).

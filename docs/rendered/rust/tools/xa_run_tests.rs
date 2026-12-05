@@ -5,6 +5,15 @@
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
 // al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
+impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
+impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
+impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien
+impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }
+macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
+alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
+fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
+fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
 fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
@@ -107,7 +116,7 @@ pub fn xrt_safe_home_p(home: Val) -> Val {
                         (bytes_find_byte(home, 0, 10) < 0) &&
                         (
                             (bytes_find_byte(home, 0, 13) < 0) &&
-                            ((!(al_truthy(s::ends_with(home, "/..")))) && (!(al_truthy(s::contains(home, "/../")))))
+                            ((!(al_truthy(&(s::ends_with(home, "/.."))))) && (!(al_truthy(&(s::contains(home, "/../"))))))
                         )
                     )
                 )
@@ -119,7 +128,7 @@ pub fn xrt_safe_home_p(home: Val) -> Val {
 /// Build the augmented PATH including rootless user tool directories.
 pub fn xrt_augment_path(home: Val, base_path: Val) -> Val {
     let base = (if stringp(base_path) { base_path } else { "/usr/bin:/bin" });
-    if (!al_truthy(xrt_safe_home_p(home))) {
+    if (!al_truthy(&(xrt_safe_home_p(home)))) {
         base
     } else {
         s::join_nonempty(
@@ -140,7 +149,7 @@ pub fn xrt_augment_path(home: Val, base_path: Val) -> Val {
 pub fn xrt_repo_root_p(dir: Val) -> Val {
     if stringp(dir) {
         if (dir.len() > 0) {
-            if al_truthy(sh::file_p(sh::path_join(dir, "src/xa_ir_asm.aln"))) {
+            if al_truthy(&(sh::file_p(sh::path_join(dir, "src/xa_ir_asm.aln")))) {
                 sh::file_p(sh::path_join(dir, "tools/xa_cli.aln"))
             } else {
                 None
@@ -158,7 +167,7 @@ pub fn xrt_repo_root_p(dir: Val) -> Val {
 pub fn xrt_walk_up_repo(dir: Option<String>, depth: i64) -> Option<String> {
     if (dir.is_none() || (depth <= 0)) {
         None
-    } else if al_truthy(xrt_repo_root_p(dir)) {
+    } else if al_truthy(&(xrt_repo_root_p(dir))) {
         dir
     } else {
         let parent = sh::dirname(dir);
@@ -181,7 +190,7 @@ pub fn xrt_which_in_dirs(name: String, dirs: XrtStrList) -> Option<String> {
             xrt_which_in_dirs(name, tail(dirs))
         } else {
             let p = sh::path_join(d, name);
-            if (al_truthy(sh::file_p(p)) && al_truthy(sh::exec_p(p))) {
+            if (al_truthy(&(sh::file_p(p))) && al_truthy(&(sh::exec_p(p)))) {
                 p
             } else {
                 xrt_which_in_dirs(name, tail(dirs))
@@ -197,7 +206,7 @@ pub fn xrt_which_in_path(name: Val, search_path: Val) -> Option<String> {
         (name.len() == 0) ||
         (name == ".") ||
         (name == "..") ||
-        al_truthy(s::contains(name, "/"))) {
+        al_truthy(&(s::contains(name, "/")))) {
         None
     } else if ((!stringp(search_path)) || (search_path.len() == 0)) {
         None
@@ -210,11 +219,11 @@ pub fn xrt_which_in_path(name: Val, search_path: Val) -> Option<String> {
 // !caps: (!fs-ro !exec)
 pub fn xrt_self_exe(argv0: String, base_path: String) -> String {
     let lnk = sys_readlink("/proc/self/exe");
-    if (stringp(lnk) && (lnk.len() > 1) && (al_at(lnk, 0) == 47) && al_truthy(sh::file_p(lnk))) {
+    if (stringp(lnk) && (lnk.len() > 1) && (al_at(lnk, 0) == 47) && al_truthy(&(sh::file_p(lnk)))) {
         lnk
-    } else if ((argv0.len() > 0) && al_truthy(s::contains(argv0, "/"))) {
+    } else if ((argv0.len() > 0) && al_truthy(&(s::contains(argv0, "/")))) {
         let rp = sh::realpath(argv0);
-        if (stringp(rp) && al_truthy(sh::file_p(rp))) {
+        if (stringp(rp) && al_truthy(&(sh::file_p(rp)))) {
             rp
         } else {
             ""
@@ -236,9 +245,9 @@ pub fn xrt_self_exe(argv0: String, base_path: String) -> String {
 pub fn xrt_detect_repo_root(env_repo: Option<String>, cur_dir: String, self_exe: String, env_script: Option<String>) -> String {
     let d_sp = (if ((!env_script.is_none()) && (env_script.len() > 0)) { sh::dirname(env_script) } else { "" });
     let d1 = (if (self_exe.len() > 0) { sh::dirname(self_exe) } else { "" });
-    if ((!env_repo.is_none()) && (env_repo.len() > 0) && al_truthy(xrt_repo_root_p(env_repo))) {
+    if ((!env_repo.is_none()) && (env_repo.len() > 0) && al_truthy(&(xrt_repo_root_p(env_repo)))) {
         env_repo
-    } else if al_truthy(xrt_repo_root_p(cur_dir)) {
+    } else if al_truthy(&(xrt_repo_root_p(cur_dir))) {
         cur_dir
     } else {
         let from_sp = (if (d_sp.len() > 0) { xrt_walk_up_repo(d_sp, 16) } else { None });
@@ -270,7 +279,7 @@ pub fn xrt_plain_reg_file_p(path: Val) -> Val {
         (
             (!st.is_none()) &&
             (
-                (!(al_truthy(nth(3, st)))) &&
+                (!(al_truthy(&(nth(3, st))))) &&
                 (((nth(2, st) & 61440) == 32768) && (!((nth(2, st) & 292) == 0)))
             )
         )
@@ -286,10 +295,10 @@ pub fn xrt_filter_dir_files(abs_dir: Val, rel_dir: Val, entries: Val, pfx: Val, 
         let nm = head(entries);
         if ((nm.len() > 0) &&
             (!(al_at(nm, 0) == 46)) &&
-            ((pfx.len() == 0) || al_truthy(s::starts_with(nm, pfx))) &&
-            ((sfx.len() == 0) || al_truthy(s::ends_with(nm, sfx))) &&
+            ((pfx.len() == 0) || al_truthy(&(s::starts_with(nm, pfx)))) &&
+            ((sfx.len() == 0) || al_truthy(&(s::ends_with(nm, sfx)))) &&
             (excl.is_none() || (!(nm == excl))) &&
-            al_truthy(sh::file_p(sh::path_join(abs_dir, nm)))) {
+            al_truthy(&(sh::file_p(sh::path_join(abs_dir, nm))))) {
             xrt_filter_dir_files(abs_dir, rel_dir, tail(entries), pfx, sfx, excl, cons(sh::path_join(rel_dir, nm), acc))
         } else {
             xrt_filter_dir_files(abs_dir, rel_dir, tail(entries), pfx, sfx, excl, acc)
@@ -301,7 +310,7 @@ pub fn xrt_filter_dir_files(abs_dir: Val, rel_dir: Val, entries: Val, pfx: Val, 
 // !caps: !fs-ro
 pub fn xrt_list_matching_files(repo_root: Val, rel_dir: Val, pfx: Val, sfx: Val, excl: Val) -> Val {
     let abs_dir = sh::path_join(repo_root, rel_dir);
-    if (!al_truthy(sh::dir_p(abs_dir))) {
+    if (!al_truthy(&(sh::dir_p(abs_dir)))) {
         None
     } else {
         xrt_filter_dir_files(abs_dir, rel_dir, sys_readdir(abs_dir), pfx, sfx, excl, None)
@@ -391,7 +400,7 @@ pub fn xrt_build_config(argv0: Val) -> Val {
     };
     let deps_done = (envm.contains_key("ALIEN_DEPS_DONE") && (envm.get("ALIEN_DEPS_DONE").len() > 0));
     let has_env_jobs = envm.contains_key("ALIEN_TEST_JOBS");
-    let env_jobs = (if al_truthy(has_env_jobs) { envm.get("ALIEN_TEST_JOBS") } else { None });
+    let env_jobs = (if al_truthy(&(has_env_jobs)) { envm.get("ALIEN_TEST_JOBS") } else { None });
     let has_omp_env = (
         (envm.contains_key("OMP_NUM_THREADS") && (envm.get("OMP_NUM_THREADS").len() > 0)) ||
         (envm.contains_key("OMP_THREAD_LIMIT") && (envm.get("OMP_THREAD_LIMIT").len() > 0))
@@ -443,7 +452,7 @@ pub fn xrt_skip_zeros(raw: Val, i: Val, n: Val) -> Val {
 
 /// Strictly validate a jobs string (digits only, 1..9999 after stripping leading zeros) without huge-int noise.
 pub fn xrt_validate_jobs(raw: Val) -> Val {
-    if ((!stringp(raw)) || (!al_truthy(s::digits_p(raw)))) {
+    if ((!stringp(raw)) || (!al_truthy(&(s::digits_p(raw))))) {
         cli::err(concat("ERROR: invalid jobs value '", (if stringp(raw) { raw } else { "" }), "' (expected positive integer >= 1)"))
     } else {
         let n = raw.len();
@@ -469,7 +478,7 @@ pub fn xrt_validate_jobs(raw: Val) -> Val {
 pub fn xrt_validate_gc_opt(flag: Val, raw: Val) -> Val {
     if raw.is_none() {
         cli::ok(None)
-    } else if ((!stringp(raw)) || (!al_truthy(s::digits_p(raw)))) {
+    } else if ((!stringp(raw)) || (!al_truthy(&(s::digits_p(raw))))) {
         cli::err(concat("ERROR: invalid value '", (if stringp(raw) { raw } else { "" }), "' for '", flag, "' (expected integer 0..4294967296)"))
     } else {
         let n = raw.len();
@@ -496,8 +505,8 @@ pub fn xrt_check_raw_gc_eq(args: Val) -> Val {
         cli::ok(true)
     } else if (head(args) == "--") {
         cli::ok(true)
-    } else if (al_truthy(s::starts_with(head(args), "--gc-size=")) ||
-        al_truthy(s::starts_with(head(args), "--gc-thresh="))) {
+    } else if (al_truthy(&(s::starts_with(head(args), "--gc-size="))) ||
+        al_truthy(&(s::starts_with(head(args), "--gc-thresh=")))) {
         cli::err(concat("ERROR: unsupported syntax '", head(args), "' (use space-separated --gc-size N / --gc-thresh N)"))
     } else {
         xrt_check_raw_gc_eq(tail(args))
@@ -519,7 +528,7 @@ fn xrt_parse_cpu_range_list(parts: XrtStrList, prev_hi: i64, acc: Vec<(i64, i64)
         if (seg.len() == 0) {
             None
         } else if (dash < 0) {
-            if al_truthy(s::digits_p(seg)) {
+            if al_truthy(&(s::digits_p(seg))) {
                 let v = string_to_number(seg);
                 if ((v >= 0) && (v <= 65536) && (v > prev_hi)) {
                     xrt_parse_cpu_range_list(tail(parts), v, cons(cons(v, v), acc))
@@ -534,8 +543,8 @@ fn xrt_parse_cpu_range_list(parts: XrtStrList, prev_hi: i64, acc: Vec<(i64, i64)
             let hi_s = (&seg[al_wrap((dash + 1))..seg.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
             if ((lo_s.len() > 0) &&
                 (hi_s.len() > 0) &&
-                al_truthy(s::digits_p(lo_s)) &&
-                al_truthy(s::digits_p(hi_s))) {
+                al_truthy(&(s::digits_p(lo_s))) &&
+                al_truthy(&(s::digits_p(hi_s)))) {
                 let lo = string_to_number(lo_s);
                 let hi = string_to_number(hi_s);
                 if ((lo >= 0) && (hi >= lo) && (hi <= 65536) && (lo > prev_hi)) {
@@ -589,7 +598,7 @@ fn xrt_intersect_cpu_ranges(a: Vec<(i64, i64)>, b: Vec<(i64, i64)>, acc: i64) ->
 fn xrt_extract_cpus_allowed(txt: String) -> Option<String> {
     let key = "\nCpus_allowed_list:";
     let klen = key.len();
-    let p0 = if al_truthy(s::starts_with(txt, "Cpus_allowed_list:")) {
+    let p0 = if al_truthy(&(s::starts_with(txt, "Cpus_allowed_list:"))) {
         18
     } else {
         {
@@ -666,7 +675,7 @@ fn xrt_detect_affinity_cpus() -> i64 {
 // local
 // !caps: (!fs-ro !exec !try)
 fn xrt_detect_jobs_with(has_omp_env: bool) -> i64 {
-    let fast_n = (if al_truthy(has_omp_env) { -1 } else { xrt_detect_affinity_cpus() });
+    let fast_n = (if al_truthy(&(has_omp_env)) { -1 } else { xrt_detect_affinity_cpus() });
     let n = (if (fast_n > 0) { fast_n } else { sh::nproc() });
     if (n < 1) {
         4
@@ -794,7 +803,7 @@ pub fn xrt_deps_bins_loop(repo_root: Val, bins: Val, missing_rev: Val) -> Val {
     } else {
         let b = head(bins);
         let p = sh::path_join(repo_root, concat("build/", b));
-        if (al_truthy(sh::file_p(p)) && al_truthy(sh::exec_p(p))) {
+        if (al_truthy(&(sh::file_p(p))) && al_truthy(&(sh::exec_p(p)))) {
             xrt_deps_bins_loop(repo_root, tail(bins), missing_rev)
         } else {
             print(concat("  MISSING  build/", b, " (REQUIRED: build it first, see Makefile)"));
@@ -827,7 +836,7 @@ pub fn xrt_new_state(capture_p: bool) -> XrtState {
 /// Emit one line either directly to stdout (normal mode) or into the state capture buffer (selftest mode).
 // !caps: !io
 pub fn xrt_emit_line(st: XrtState, line: String) -> XrtState {
-    if al_truthy(al_at(st, 3)) {
+    if al_truthy(&(al_at(st, 3))) {
         vec![al_at(st, 0), al_at(st, 1), al_at(st, 2), true, cons(line, al_at(st, 4))]
     } else {
         print(line);
@@ -849,7 +858,7 @@ pub fn xrt_emit_output_lines(lines: XrtStrList, cap_rev: XrtStrList) -> XrtStrLi
 pub fn xrt_emit_output(st: XrtState, text: String) -> XrtState {
     if (text.len() == 0) {
         st
-    } else if al_truthy(al_at(st, 3)) {
+    } else if al_truthy(&(al_at(st, 3))) {
         vec![
             al_at(st, 0),
             al_at(st, 1),
@@ -893,7 +902,7 @@ pub fn xrt_symlink_p(path: Val) -> bool {
 pub fn xrt_save_log(log_save: String, text: String, rc: i64) -> Val {
     if (log_save.len() > 0) {
         let rc_path = concat(log_save, ".rc");
-        if (al_truthy(xrt_symlink_p(log_save)) || al_truthy(xrt_symlink_p(rc_path))) {
+        if (al_truthy(&(xrt_symlink_p(log_save))) || al_truthy(&(xrt_symlink_p(rc_path)))) {
             print_err(concat("WARNING: refusing to write log through symlink: ", log_save));
             None
         } else {
@@ -1022,7 +1031,7 @@ pub fn xrt_def_dash_byte_p(c: Val) -> Val {
 pub fn xrt_all_def_dash_p(kw: Val, i: Val, n: Val) -> Val {
     if (i >= n) {
         true
-    } else if al_truthy(xrt_def_dash_byte_p(al_at(kw, i))) {
+    } else if al_truthy(&(xrt_def_dash_byte_p(al_at(kw, i)))) {
         xrt_all_def_dash_p(kw, al_wrap((i + 1)), n)
     } else {
         None
@@ -1056,7 +1065,11 @@ pub fn xrt_def_keyword_p(kw: Val) -> Val {
                                     true
                                 } else {
                                     if (kw.len() >= 4) {
-                                        (if al_truthy(s::starts_with(kw, "def-")) { xrt_all_def_dash_p(kw, 4, kw.len()) } else { None })
+                                        if al_truthy(&(s::starts_with(kw, "def-"))) {
+                                            xrt_all_def_dash_p(kw, 4, kw.len())
+                                        } else {
+                                            None
+                                        }
                                     } else {
                                         None
                                     }
@@ -1081,7 +1094,7 @@ pub fn xrt_name_delim_p(c: Val) -> Val {
 /// Scan forward over non-whitespace bytes to find the end of a column-0 form keyword.
 pub fn xrt_scan_kw_end(ln: Val, i: Val, n: Val) -> Val {
     if ((i < n) &&
-        (!(al_truthy(xrt_hws_byte_p(al_at(ln, i))))) &&
+        (!(al_truthy(&(xrt_hws_byte_p(al_at(ln, i)))))) &&
         (!(al_at(ln, i) == 40)) &&
         (!(al_at(ln, i) == 41)) &&
         (!(al_at(ln, i) == 91)) &&
@@ -1094,7 +1107,7 @@ pub fn xrt_scan_kw_end(ln: Val, i: Val, n: Val) -> Val {
 
 /// Scan forward past horizontal whitespace bytes.
 pub fn xrt_skip_hws(ln: Val, i: Val, n: Val) -> Val {
-    if ((i < n) && al_truthy(xrt_hws_byte_p(al_at(ln, i)))) {
+    if ((i < n) && al_truthy(&(xrt_hws_byte_p(al_at(ln, i))))) {
         xrt_skip_hws(ln, al_wrap((i + 1)), n)
     } else {
         i
@@ -1103,7 +1116,7 @@ pub fn xrt_skip_hws(ln: Val, i: Val, n: Val) -> Val {
 
 /// Scan forward over name token bytes (anything except whitespace, '[', ']', '(', ')').
 pub fn xrt_scan_name_end(ln: Val, i: Val, n: Val) -> Val {
-    if ((i < n) && (!(al_truthy(xrt_name_delim_p(al_at(ln, i)))))) {
+    if ((i < n) && (!(al_truthy(&(xrt_name_delim_p(al_at(ln, i))))))) {
         xrt_scan_name_end(ln, al_wrap((i + 1)), n)
     } else {
         i
@@ -1118,9 +1131,9 @@ pub fn xrt_extract_def_name(ln: String) -> Option<String> {
     } else {
         let kw_end = xrt_scan_kw_end(ln, 1, n);
         let kw = (&ln[1..kw_end] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-        if ((!al_truthy(xrt_def_keyword_p(kw))) ||
+        if ((!al_truthy(&(xrt_def_keyword_p(kw)))) ||
             (kw_end >= n) ||
-            (!(al_truthy(xrt_hws_byte_p(al_at(ln, kw_end)))))) {
+            (!(al_truthy(&(xrt_hws_byte_p(al_at(ln, kw_end))))))) {
             None
         } else {
             let nm0 = xrt_skip_hws(ln, kw_end, n);
@@ -1180,8 +1193,8 @@ pub fn xrt_lex_line_state(ln: String, i: i64, n: i64, st: i64, at_tok: bool) -> 
             } else {
                 xrt_lex_line_state(ln, al_wrap((i + 1)), n, st, None)
             }
-        } else if (!al_truthy(at_tok)) {
-            if al_truthy(xrt_reader_delim_p(c)) {
+        } else if (!al_truthy(&(at_tok))) {
+            if al_truthy(&(xrt_reader_delim_p(c))) {
                 xrt_lex_line_state(ln, i, n, 0, true)
             } else {
                 xrt_lex_line_state(ln, al_wrap((i + 1)), n, 0, None)
@@ -1190,10 +1203,10 @@ pub fn xrt_lex_line_state(ln: String, i: i64, n: i64, st: i64, at_tok: bool) -> 
             0
         } else if ((c == 34) || (c == 124)) {
             xrt_lex_line_state(ln, al_wrap((i + 1)), n, c, None)
-        } else if (((c == 44) && al_truthy(xrt_byte_at_p(ln, al_wrap((i + 1)), n, 64))) ||
-            ((c == 35) && al_truthy(xrt_byte_at_p(ln, al_wrap((i + 1)), n, 40)))) {
+        } else if (((c == 44) && al_truthy(&(xrt_byte_at_p(ln, al_wrap((i + 1)), n, 64)))) ||
+            ((c == 35) && al_truthy(&(xrt_byte_at_p(ln, al_wrap((i + 1)), n, 40))))) {
             xrt_lex_line_state(ln, al_wrap((i + 2)), n, 0, true)
-        } else if al_truthy(xrt_reader_delim_p(c)) {
+        } else if al_truthy(&(xrt_reader_delim_p(c))) {
             xrt_lex_line_state(ln, al_wrap((i + 1)), n, 0, true)
         } else {
             xrt_lex_line_state(ln, al_wrap((i + 1)), n, 0, None)
@@ -1230,7 +1243,7 @@ pub fn xrt_collect_def_names_lines(lines: XrtStrList, st: i64, acc: XrtStrList) 
 
 /// Drop a line-0 `#!` shebang, which the builtin reader skips as a comment.
 pub fn xrt_drop_shebang(lines: XrtStrList) -> XrtStrList {
-    if ((!lines.is_none()) && al_truthy(s::starts_with(head(lines), "#!"))) {
+    if ((!lines.is_none()) && al_truthy(&(s::starts_with(head(lines), "#!")))) {
         tail(lines)
     } else {
         lines
@@ -1246,7 +1259,7 @@ pub fn xrt_collect_def_names_files(root_dir: String, rel_files: XrtStrList, acc:
     } else {
         let rel = head(rel_files);
         let full = sh::path_join(root_dir, rel);
-        let src = (if al_truthy(sh::file_p(full)) { read_file(full) } else { "" });
+        let src = (if al_truthy(&(sh::file_p(full))) { read_file(full) } else { "" });
         let (acc2, st): (XrtStrList, i64) = xrt_collect_def_names_lines(xrt_drop_shebang(s::split_lines(src)), 0, acc);
         xrt_collect_def_names_files(root_dir, tail(rel_files), acc2, (if (st == 0) { bad } else { cons(rel, bad) }))
     }
@@ -1264,7 +1277,7 @@ pub fn xrt_find_sorted_dups(xs: XrtStrList, prev: Option<String>, prev_dup: bool
     } else {
         let cur = head(xs);
         if ((!prev.is_none()) && (cur == prev)) {
-            if (al_truthy(prev_dup) || (!(member(cur, allow)).is_none())) {
+            if (al_truthy(&(prev_dup)) || (!(member(cur, allow)).is_none())) {
                 xrt_find_sorted_dups(tail(xs), cur, true, allow, acc)
             } else {
                 xrt_find_sorted_dups(tail(xs), cur, true, allow, cons(cur, acc))
@@ -1295,7 +1308,7 @@ pub fn xrt_dup_defs_tools_loop(root_dir: String, files: XrtStrList, out_rev: Xrt
         } else {
             cons(concat("duplicate top-level definition in ", rel, ":\n", string_join(dups, "\n"), "\n"), out1)
         };
-        xrt_dup_defs_tools_loop(root_dir, tail(files), out2, (if al_truthy(fail_p) { fail_p } else { ((!bad.is_none()) || (!dups.is_none())) }))
+        xrt_dup_defs_tools_loop(root_dir, tail(files), out2, (if al_truthy(&(fail_p)) { fail_p } else { ((!bad.is_none()) || (!dups.is_none())) }))
     }
 }
 
@@ -1308,7 +1321,7 @@ pub fn xrt_dup_defs_check(root_dir: String) -> XrtCmdRes {
     let (src_names, src_bad): (XrtStrList, XrtStrList) = xrt_collect_def_names_files(root_dir, src_files, None, None);
     let src_dups = xrt_dup_names_only(src_names);
     let out1b = (if src_bad.is_none() { out1 } else { cons(xrt_unterminated_msg(src_bad), out1) });
-    let fail2 = (if al_truthy(fail1) { fail1 } else { ((!src_bad.is_none()) || (!src_dups.is_none())) });
+    let fail2 = (if al_truthy(&(fail1)) { fail1 } else { ((!src_bad.is_none()) || (!src_dups.is_none())) });
     let out2 = if src_dups.is_none() {
         out1b
     } else {
@@ -1317,7 +1330,7 @@ pub fn xrt_dup_defs_check(root_dir: String) -> XrtCmdRes {
             out1b
         )
     };
-    vec![(if al_truthy(fail2) { 1 } else { 0 }), bytes_concat(reverse(out2)), ""]
+    vec![(if al_truthy(&(fail2)) { 1 } else { 0 }), bytes_concat(reverse(out2)), ""]
 }
 
 /// Scan one line of tools/bootstrap/stage0_vm.c for every `reg_builtin(vm, "<nonempty>"` registration.
@@ -1359,8 +1372,8 @@ pub fn xrt_lisp_comment_cut(ln: Val, i: Val, n: Val, in_str: Val, esc: Val) -> V
         n
     } else {
         let c = al_at(ln, i);
-        if al_truthy(in_str) {
-            if al_truthy(esc) {
+        if al_truthy(&(in_str)) {
+            if al_truthy(&(esc)) {
                 xrt_lisp_comment_cut(ln, al_wrap((i + 1)), n, true, None)
             } else if (c == 92) {
                 xrt_lisp_comment_cut(ln, al_wrap((i + 1)), n, true, true)
@@ -1405,7 +1418,7 @@ pub fn xrt_parse_stage0_lists(lines: XrtStrList, sec: i64, seen_v: XrtStrSet, vm
         (reverse(vmn_rev), reverse(nat_rev))
     } else {
         let ln = head(lines);
-        let sec2 = (if al_truthy(s::contains(ln, "(def xat-stage0-vm-names")) { 1 } else { (if al_truthy(s::contains(ln, "(def xat-stage0-native-only-names")) { 2 } else { (if al_truthy(s::contains(ln, "(def xat-stage0-builtins-map")) { 0 } else { sec }) }) });
+        let sec2 = (if al_truthy(&(s::contains(ln, "(def xat-stage0-vm-names"))) { 1 } else { (if al_truthy(&(s::contains(ln, "(def xat-stage0-native-only-names"))) { 2 } else { (if al_truthy(&(s::contains(ln, "(def xat-stage0-builtins-map"))) { 0 } else { sec }) }) });
         if ((sec2 == 1) || (sec2 == 2)) {
             let n = ln.len();
             let cut = xrt_lisp_comment_cut(ln, 0, n, None, None);
@@ -1434,7 +1447,7 @@ pub fn xrt_filter_have(names: XrtStrList, have: XrtStrSet, want_present: bool, a
     } else {
         let nm = head(names);
         let in_h = have.contains_key(nm);
-        if al_truthy((if al_truthy(want_present) { in_h } else { (!al_truthy(in_h)) })) {
+        if al_truthy(&((if al_truthy(&(want_present)) { in_h } else { (!al_truthy(&(in_h))) }))) {
             xrt_filter_have(tail(names), have, want_present, cons(nm, acc))
         } else {
             xrt_filter_have(tail(names), have, want_present, acc)
@@ -1447,9 +1460,9 @@ pub fn xrt_filter_have(names: XrtStrList, have: XrtStrSet, want_present: bool, a
 pub fn xrt_stage0_map_check(repo_root: String) -> XrtCmdRes {
     let vm_path = sh::path_join(repo_root, "tools/bootstrap/stage0_vm.c");
     let st_path = sh::path_join(repo_root, "tools/xa_self_test.aln");
-    if (!al_truthy(sh::file_p(vm_path))) {
+    if (!al_truthy(&(sh::file_p(vm_path)))) {
         vec![1, "", concat("missing ", vm_path, "\n")]
-    } else if (!al_truthy(sh::file_p(st_path))) {
+    } else if (!al_truthy(&(sh::file_p(st_path)))) {
         vec![1, "", concat("missing ", st_path, "\n")]
     } else {
         let vm_src = read_file(vm_path);
@@ -1489,8 +1502,8 @@ pub fn xrt_stage0_map_check(repo_root: String) -> XrtCmdRes {
 pub fn xrt_resolve_bin_in_path(bin: Val, search_path: String) -> Option<String> {
     if ((!stringp(bin)) || (bin.len() == 0)) {
         None
-    } else if al_truthy(s::contains(bin, "/")) {
-        if (al_truthy(sh::file_p(bin)) && al_truthy(sh::exec_p(bin))) {
+    } else if al_truthy(&(s::contains(bin, "/"))) {
+        if (al_truthy(&(sh::file_p(bin))) && al_truthy(&(sh::exec_p(bin)))) {
             bin
         } else {
             None
@@ -1568,10 +1581,18 @@ pub fn xrt_compiler_modules() -> Val {
         "src/xa_air_rt_x64_tmpl_par.aln",
         "src/xa_air_rt_x64_tmpl_pal.aln",
         "src/xa_air_opt.aln",
+        "src/xa_air_opt_airh.aln",
+        "src/xa_air_opt_airl_a.aln",
+        "src/xa_air_opt_airl_b.aln",
+        "src/xa_air_opt_selftest.aln",
         "src/xa_air_ra.aln",
+        "src/xa_air_ra_live.aln",
+        "src/xa_air_ra_alloc.aln",
+        "src/xa_air_ra_emit.aln",
         "src/xa_be_x64.aln",
         "src/xa_be_a64.aln",
         "src/xa_be_wasm.aln",
+        "src/xa_be_wasm_isel.aln",
         "src/xa_comp_mac.aln",
         "src/xa_comp_traits.aln",
         "src/xa_comp_types.aln",
@@ -1584,6 +1605,7 @@ pub fn xrt_compiler_modules() -> Val {
         "src/xa_acr_links.aln",
         "src/xa_acr_runtime.aln",
         "src/xa_acr_dirty_io.aln",
+        "src/xa_acr_dirty_io_pool.aln",
         "src/xa_acr_reactor.aln",
         "src/xa_acr_par.aln",
         "src/xa_acr_pass.aln",
@@ -1607,8 +1629,8 @@ pub fn xrt_write_stub_modules(dir: Val, mods: Val) -> Val {
 /// Compare two regular files byte-for-byte without nesting xa-try (caller provides error boundary).
 // !caps: !fs-ro
 pub fn xrt_files_eq_raw(p1: Val, p2: Val) -> Val {
-    if al_truthy(sh::file_p(p1)) {
-        (if al_truthy(sh::file_p(p2)) { (read_file(p1) == read_file(p2)) } else { None })
+    if al_truthy(&(sh::file_p(p1))) {
+        (if al_truthy(&(sh::file_p(p2))) { (read_file(p1) == read_file(p2)) } else { None })
     } else {
         None
     }
@@ -1623,30 +1645,30 @@ pub fn xrt_assemble_make_checks(repo_root: String, d: String, out: String, expec
         vec!["--no-print-directory", "-s", "-C", d, "assemble"]
     );
     let cp_ok = sh::cp_file(sh::path_join(repo_root, "Makefile"), sh::path_join(d, "Makefile"));
-    if (!al_truthy(cp_ok)) {
+    if (!al_truthy(&(cp_ok))) {
         vec![1, "", "assemble-atomicity: failed to copy Makefile\n"]
     } else {
         let r1 = xrt_as_cmd_res(sh::exec_env(envp, mk_argv, ""));
         if (!(al_at(r1, 0) == 0)) {
             r1
-        } else if (!(al_truthy(xrt_files_eq_raw(out, expected)))) {
+        } else if (!(al_truthy(&(xrt_files_eq_raw(out, expected))))) {
             vec![1, "", "assemble-atomicity: make assemble output mismatch\n"]
         } else {
             write_file(out, "stale\n");
             let r2 = xrt_as_cmd_res(sh::exec_env(envp, mk_argv, ""));
             if (!(al_at(r2, 0) == 0)) {
                 r2
-            } else if (!(al_truthy(xrt_files_eq_raw(out, expected)))) {
+            } else if (!(al_truthy(&(xrt_files_eq_raw(out, expected))))) {
                 vec![1, "", "assemble-atomicity: make assemble failed to rebuild stale output\n"]
             } else {
                 let last_bak = sh::path_join(d, "last-module");
-                if (!(al_truthy(sys_rename(last, last_bak)) && al_truthy(sys_mkdir(last)))) {
+                if (!(al_truthy(&(sys_rename(last, last_bak))) && al_truthy(&(sys_mkdir(last))))) {
                     vec![1, "", "assemble-atomicity: failed to replace last module with directory\n"]
                 } else {
                     let r3 = xrt_as_cmd_res(sh::exec_env(envp, mk_argv, ""));
                     if (al_at(r3, 0) == 0) {
                         vec![1, "", "make assemble unexpectedly succeeded on directory module\n"]
-                    } else if (!(al_truthy(xrt_files_eq_raw(out, expected)))) {
+                    } else if (!(al_truthy(&(xrt_files_eq_raw(out, expected))))) {
                         vec![1, "", "assemble-atomicity: make assemble clobbered output on error\n"]
                     } else {
                         sh::rm_rf(last);
@@ -1690,7 +1712,7 @@ pub fn xrt_assemble_atomicity_check(repo_root: String, make_cmd: Val, aug_path: 
         let last = sh::path_join(d, last_mod);
         let last_bak = sh::path_join(d, "last-module");
         let old_link = sh::path_join(d, "old");
-        if (!al_truthy(sys_mkdir(src_dir))) {
+        if (!al_truthy(&(sys_mkdir(src_dir)))) {
             sh::rm_rf(d);
             vec![1, "", "assemble-atomicity: failed to create src dir\n"]
         } else {
@@ -1699,12 +1721,12 @@ pub fn xrt_assemble_atomicity_check(repo_root: String, make_cmd: Val, aug_path: 
             if (!(al_at(r0, 0) == 0)) {
                 sh::rm_rf(d);
                 r0
-            } else if (!al_truthy(sh::file_p(out))) {
+            } else if (!al_truthy(&(sh::file_p(out)))) {
                 sh::rm_rf(d);
                 vec![1, "", "assemble-atomicity: build/alien --assemble produced no output\n"]
             } else {
                 write_file(expected, read_file(out));
-                if (!(al_truthy(sys_rename(last, last_bak)) && al_truthy(sys_mkdir(last)))) {
+                if (!(al_truthy(&(sys_rename(last, last_bak))) && al_truthy(&(sys_mkdir(last))))) {
                     sh::rm_rf(d);
                     vec![1, "", "assemble-atomicity: failed to stage directory module\n"]
                 } else {
@@ -1712,18 +1734,18 @@ pub fn xrt_assemble_atomicity_check(repo_root: String, make_cmd: Val, aug_path: 
                     if (al_at(r1, 0) == 0) {
                         sh::rm_rf(d);
                         vec![1, "", "build/alien --assemble unexpectedly succeeded on directory module\n"]
-                    } else if (!(al_truthy(xrt_files_eq_raw(out, expected)))) {
+                    } else if (!(al_truthy(&(xrt_files_eq_raw(out, expected))))) {
                         sh::rm_rf(d);
                         vec![1, "", "assemble-atomicity: build/alien --assemble clobbered output on error\n"]
                     } else {
                         sh::rm_rf(last);
-                        if (!(al_truthy(sys_rename(last_bak, last)))) {
+                        if (!(al_truthy(&(sys_rename(last_bak, last))))) {
                             sh::rm_rf(d);
                             vec![1, "", "assemble-atomicity: failed to restore last module\n"]
                         } else {
                             write_file(out, "previous\n");
                             let hl_ok = sh::hardlink(out, old_link);
-                            let r2 = if al_truthy(hl_ok) {
+                            let r2 = if al_truthy(&(hl_ok)) {
                                 xrt_as_cmd_res(sh::exec_cmd(vec![alien_bin, "--assemble", src_dir], ""))
                             } else {
                                 vec![1, "", "assemble-atomicity: hardlink failed\n"]
@@ -1731,10 +1753,10 @@ pub fn xrt_assemble_atomicity_check(repo_root: String, make_cmd: Val, aug_path: 
                             if (!(al_at(r2, 0) == 0)) {
                                 sh::rm_rf(d);
                                 r2
-                            } else if ((!al_truthy(sh::file_p(old_link))) || (!(read_file(old_link) == "previous\n"))) {
+                            } else if ((!al_truthy(&(sh::file_p(old_link)))) || (!(read_file(old_link) == "previous\n"))) {
                                 sh::rm_rf(d);
                                 vec![1, "", "assemble-atomicity: build/alien --assemble overwrote hardlink in place\n"]
-                            } else if (!(al_truthy(xrt_files_eq_raw(out, expected)))) {
+                            } else if (!(al_truthy(&(xrt_files_eq_raw(out, expected))))) {
                                 sh::rm_rf(d);
                                 vec![1, "", "assemble-atomicity: hardlink replacement output mismatch\n"]
                             } else {
@@ -1782,7 +1804,7 @@ pub fn xrt_sh_script(sh_rel: Val, extra_args: Val) -> Val {
 /// Execute argv inside repo-root with env-pairs, skipping the cd shell wrapper when already in repo-root.
 // !caps: !exec
 pub fn xrt_exec_in_repo(repo_root: String, need_cd: bool, env_pairs: Val, argv: XrtStrList) -> XrtCmdRes {
-    xrt_as_cmd_res(if al_truthy(need_cd) {
+    xrt_as_cmd_res(if al_truthy(&(need_cd)) {
         sh::exec_in_dir(repo_root, env_pairs, argv, "")
     } else {
         sh::exec_env(env_pairs, argv, "")
@@ -1794,7 +1816,7 @@ pub fn xrt_exec_in_repo(repo_root: String, need_cd: bool, env_pairs: Val, argv: 
 pub fn xrt_verify_summary_selftest(repo_root: String, need_cd: bool, script_path: String) -> XrtCmdRes {
     let aln_abs = sh::path_join(repo_root, "bench/verify/run_verify.aln");
     let envp = vec![cons("PATH", script_path)];
-    if (!al_truthy(sh::file_p(aln_abs))) {
+    if (!al_truthy(&(sh::file_p(aln_abs)))) {
         vec![1, "", "[FAIL] bench/verify/run_verify.aln: file not found\n"]
     } else {
         xrt_exec_in_repo(repo_root, need_cd, envp, xrt_aln_script(repo_root, "bench/verify/run_verify.aln", vec!["--summary-selftest"]))
@@ -1806,7 +1828,7 @@ pub fn xrt_verify_summary_selftest(repo_root: String, need_cd: bool, script_path
 pub fn xrt_run_verify_cmd(repo_root: String, need_cd: bool, script_path: String, extra_args: XrtStrList) -> XrtCmdRes {
     let aln_abs = sh::path_join(repo_root, "bench/verify/run_verify.aln");
     let envp = vec![cons("PATH", script_path)];
-    if (!al_truthy(sh::file_p(aln_abs))) {
+    if (!al_truthy(&(sh::file_p(aln_abs)))) {
         vec![1, "", "[FAIL] bench/verify/run_verify.aln: file not found\n"]
     } else {
         xrt_exec_in_repo(repo_root, need_cd, envp, xrt_aln_script(repo_root, "bench/verify/run_verify.aln", extra_args))
@@ -1817,9 +1839,9 @@ pub fn xrt_run_verify_cmd(repo_root: String, need_cd: bool, script_path: String,
 // !caps: (!fs-ro !exec)
 pub fn xrt_tcp_check(repo_root: String, need_cd: bool, script_path: String, kind: String, be: String) -> XrtCmdRes {
     let is_wire = (kind == "wire");
-    let label_base = (if al_truthy(is_wire) { "tcp-wire-and-mailbox-cap" } else { "tcp-handshake-negative-auth" });
-    let sh_rel = (if al_truthy(is_wire) { "tests/act_tcp_check.sh" } else { "tests/act_auth_check.sh" });
-    let pfx = (if al_truthy(is_wire) { "acttcp" } else { "actauth" });
+    let label_base = (if al_truthy(&(is_wire)) { "tcp-wire-and-mailbox-cap" } else { "tcp-handshake-negative-auth" });
+    let sh_rel = (if al_truthy(&(is_wire)) { "tests/act_tcp_check.sh" } else { "tests/act_auth_check.sh" });
+    let pfx = (if al_truthy(&(is_wire)) { "acttcp" } else { "actauth" });
     if ((!(be == "aarch64")) && (xrt_which_in_path("python3", script_path)).is_none()) {
         vec![0, concat("[SKIP] ", label_base, " (", be, "): python3 not found\n"), ""]
     } else {
@@ -1863,7 +1885,7 @@ pub fn xrt_run_remote_jit_elf(repo_root: String, need_cd: bool, script_path: Str
     } else {
         let comp = sh::path_join(work, "remote_jit_delayed_compiler");
         let wrapper = concat("#!/bin/sh\n", sleep_bin, " 1 || exit $?\nexec build/alien-compiler \"$@\"\n");
-        if al_truthy(sh::write_atomic(comp, wrapper, 448)) {
+        if al_truthy(&(sh::write_atomic(comp, wrapper, 448))) {
             xrt_exec_in_repo(repo_root, need_cd, env, vec![bin, "--call", "demo", "--args", format_sexp(vec![comp])])
         } else {
             vec![1, "", "remote_jit_tcp: failed to stage delayed compiler\n"]
@@ -1888,13 +1910,13 @@ pub fn xrt_ex_remote_jit_cleanup(repo_root: String, need_cd: bool, script_path: 
         let left = sys_readdir(td);
         let cleaned = sh::rm_rf(td);
         if (!((al_at(r, 0) == 1) &&
-            al_truthy(s::contains(al_at(r, 2), "Remote JIT server exited (rc=127):")))) {
+            al_truthy(&(s::contains(al_at(r, 2), "Remote JIT server exited (rc=127):"))))) {
             vec![
                 1,
                 al_at(r, 1),
                 concat("remote_jit_tcp cleanup: expected the server's launch failure: ", al_at(r, 2))
             ]
-        } else if al_truthy(left) {
+        } else if al_truthy(&(left)) {
             vec![1, "", concat("remote_jit_tcp cleanup: staging directory leaked: ", format_sexp(left))]
         } else if cleaned.is_none() {
             vec![1, "", "remote_jit_tcp cleanup: failed to remove test temp dir"]
@@ -1921,7 +1943,7 @@ pub fn xrt_ex_remote_jit(repo_root: String, need_cd: bool, script_path: String, 
         let base_err = xrt_combine_output(al_at(r1, 2), al_at(r2, 2));
         if (!(al_at(r2, 0) == 0)) {
             vec![al_at(r2, 0), xrt_combine_output(al_at(r1, 1), al_at(r2, 1)), base_err]
-        } else if (!(al_truthy(s::ends_with(out2, want)))) {
+        } else if (!(al_truthy(&(s::ends_with(out2, want))))) {
             vec![
                 1,
                 xrt_combine_output(al_at(r1, 1), concat("FAIL: remote_jit_tcp unexpected output: ", out2, "\n")),
@@ -2395,7 +2417,7 @@ fn xrt_prioritize_items(items: Vec<XrtIdxJob>, heavy: Vec<XrtIdxJob>, light: Vec
     } else {
         let it = head(items);
         let lbl = al_at(al_at(it, 1), 1);
-        if al_truthy(xrt_heavy_job_p(lbl)) {
+        if al_truthy(&(xrt_heavy_job_p(lbl))) {
             xrt_prioritize_items(tail(items), cons(it, heavy), light)
         } else {
             xrt_prioritize_items(tail(items), heavy, cons(it, light))
@@ -2427,7 +2449,7 @@ pub fn xrt_run_wave_actors(st: XrtState, max_jobs: Val, jobs: Vec<XrtJob>) -> Xr
 pub fn xrt_run_wave(st: XrtState, max_jobs: Val, jobs: Vec<XrtJob>) -> XrtState {
     if jobs.is_none() {
         st
-    } else if al_truthy(xrt_all_cmd_jobs_p(jobs)) {
+    } else if al_truthy(&(xrt_all_cmd_jobs_p(jobs))) {
         let mj = xrt_cap16((if numberp(max_jobs) { max_jobs } else { 1 }));
         let specs = xrt_jobs_to_sh_specs(jobs, None);
         let results = sh::run_parallel(mj, specs);
@@ -2447,7 +2469,7 @@ fn xrt_tool_shard_files_loop(repo_root: Val, tools_abs: Val, entries: Val, acc: 
         let e = head(entries);
         if ((e == ".") ||
             (e == "..") ||
-            al_truthy(s::starts_with(e, ".")) ||
+            al_truthy(&(s::starts_with(e, "."))) ||
             (e == "cli") ||
             (e == "scripts") ||
             (e == "bootstrap") ||
@@ -2455,7 +2477,7 @@ fn xrt_tool_shard_files_loop(repo_root: Val, tools_abs: Val, entries: Val, acc: 
             xrt_tool_shard_files_loop(repo_root, tools_abs, tail(entries), acc)
         } else {
             let sub_abs = sh::path_join(tools_abs, e);
-            if al_truthy(sh::dir_p(sub_abs)) {
+            if al_truthy(&(sh::dir_p(sub_abs))) {
                 let rel_dir = concat("tools/", e);
                 xrt_tool_shard_files_loop(repo_root, tools_abs, tail(entries), append(acc, xrt_list_matching_files(repo_root, rel_dir, "xa_", ".aln", None)))
             } else {
@@ -2470,7 +2492,7 @@ fn xrt_tool_shard_files_loop(repo_root: Val, tools_abs: Val, entries: Val, acc: 
 // !caps: !fs-ro
 fn xrt_tool_shard_files(repo_root: Val) -> Val {
     let tools_abs = sh::path_join(repo_root, "tools");
-    if (!al_truthy(sh::dir_p(tools_abs))) {
+    if (!al_truthy(&(sh::dir_p(tools_abs)))) {
         None
     } else {
         xrt_tool_shard_files_loop(repo_root, tools_abs, s::sort_strings(sys_readdir(tools_abs)), None)
@@ -2552,6 +2574,7 @@ pub fn xrt_fmt_check_files(repo_root: Val) -> Val {
         "tests/exp_toml_test.aln",
         "tests/exp_toml_dos_time.aln",
         "tests/exp_toml_mem_test.aln",
+        "tests/exp_cbor_scale_test.aln",
         "tests/exp_graph_test.aln",
         "tests/exp_diff_test.aln",
         "tests/exp_diff_scale_test.aln",
@@ -2586,7 +2609,9 @@ pub fn xrt_fmt_check_files(repo_root: Val) -> Val {
         "tests/exp_graphql_test.aln",
         "tests/exp_graphql_dos_time.aln",
         "tests/exp_asn1_test.aln",
-        "tests/exp_asn1_scale_test.aln"
+        "tests/exp_asn1_scale_test.aln",
+        "tests/exp_sketch_test.aln",
+        "tests/exp_sketch_scale_test.aln"
     ];
     append(
         src_fs,
@@ -2608,7 +2633,7 @@ pub fn xrt_fmt_check_files(repo_root: Val) -> Val {
 pub fn xrt_wave1_jobs(cfg: Val, irv_log: Val) -> Val {
     let repo = cfg.get("repo");
     let need_cd = cfg.get("need-cd");
-    let wd = (if al_truthy(need_cd) { repo } else { None });
+    let wd = (if al_truthy(&(need_cd)) { repo } else { None });
     let self_exe = cfg.get("self-exe");
     let aug_path = cfg.get("aug-path");
     let script_path = cfg.get("script-path");
@@ -2699,6 +2724,7 @@ pub fn xrt_wave1_jobs(cfg: Val, irv_log: Val) -> Val {
         xrt_cmd_job("exp-dns-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["dns"]), env_s, wd, None),
         xrt_cmd_job("exp-graphql-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["graphql"]), env_s, wd, None),
         xrt_cmd_job("exp-asn1-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["asn1"]), env_s, wd, None),
+        xrt_cmd_job("exp-sketch-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["sketch"]), env_s, wd, None),
         xrt_cmd_job("alien-run --self-test", "", vec!["build/alien-run", "--self-test"], env_s, wd, None),
         xrt_cmd_job("alien-air-eval --self-test", "", vec!["build/alien-air-eval", "--self-test"], env_s, wd, None),
         xrt_cmd_job("tooling-harness-check", "", xrt_aln_script(repo, "tests/tooling_harness_check.aln", None), env_s, wd, None),
@@ -2734,7 +2760,7 @@ pub fn xrt_wave1_jobs(cfg: Val, irv_log: Val) -> Val {
 // !caps: !fs-ro
 pub fn xrt_wave2_jobs(cfg: Val, test_config: Val, test_jobs: Val, lean_jobs: Val, fuzz_jobs: Val, lean_log: Val) -> Val {
     let repo = cfg.get("repo");
-    let wd = (if al_truthy(cfg.get("need-cd")) { repo } else { None });
+    let wd = (if al_truthy(&(cfg.get("need-cd"))) { repo } else { None });
     let script_path = cfg.get("script-path");
     let tj_str = xrt_cap16(test_jobs).to_string();
     let lj_str = xrt_cap16(lean_jobs).to_string();
@@ -2797,7 +2823,7 @@ pub fn xrt_do_test_body(st: Val, cfg: Val, jobs: Val, lean_log: Val, irv_log: Va
 pub fn xrt_run_examples_work(st: Val, cfg: Val, work: Val, jobs: Val) -> Val {
     let repo = cfg.get("repo");
     let need_cd = cfg.get("need-cd");
-    let wd = (if al_truthy(need_cd) { repo } else { None });
+    let wd = (if al_truthy(&(need_cd)) { repo } else { None });
     let script_path = cfg.get("script-path");
     let env_s = vec![cons("PATH", script_path)];
     let ex_jobs = vec![
@@ -2832,7 +2858,7 @@ pub fn xrt_do_examples_body(st: Val, cfg: Val, jobs: Val) -> Val {
         xrt_record_step(st, "examples workspace", "failed to create temp dir", 1, "", "")
     } else {
         let out = xrt_run_examples_work(st, cfg, work, jobs);
-        if al_truthy(sh::rm_rf(work)) {
+        if al_truthy(&(sh::rm_rf(work))) {
             out
         } else {
             xrt_record_step(out, "examples workspace", concat("could not clean ", work), 1, "", "")
@@ -2846,7 +2872,7 @@ pub fn xrt_dec_num_str_p(txt: Val) -> Val {
     if (dot < 0) {
         s::digits_p(txt)
     } else {
-        if al_truthy(s::digits_p((&txt[0..dot] /* approximate: byte-string sub, panics off a UTF-8 boundary */))) {
+        if al_truthy(&(s::digits_p((&txt[0..dot] /* approximate: byte-string sub, panics off a UTF-8 boundary */)))) {
             s::digits_p((&txt[al_wrap((dot + 1))..txt.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
         } else {
             None
@@ -2858,8 +2884,8 @@ pub fn xrt_dec_num_str_p(txt: Val) -> Val {
 pub fn xrt_lean_all_passed_line_p(ln: Val) -> Val {
     let pfx = "SELF-TEST ALL PASSED in ";
     let sfx = " ms";
-    if al_truthy(s::starts_with(ln, pfx)) {
-        if al_truthy(s::ends_with(ln, sfx)) {
+    if al_truthy(&(s::starts_with(ln, pfx))) {
+        if al_truthy(&(s::ends_with(ln, sfx))) {
             {
                 let start = pfx.len();
                 let end = al_wrap((ln.len() - sfx.len()));
@@ -2881,7 +2907,7 @@ pub fn xrt_lean_all_passed_line_p(ln: Val) -> Val {
 pub fn xrt_any_lean_all_passed_p(lines: Val) -> Val {
     if lines.is_none() {
         None
-    } else if al_truthy(xrt_lean_all_passed_line_p(head(lines))) {
+    } else if al_truthy(&(xrt_lean_all_passed_line_p(head(lines)))) {
         true
     } else {
         xrt_any_lean_all_passed_p(tail(lines))
@@ -2892,7 +2918,7 @@ pub fn xrt_any_lean_all_passed_p(lines: Val) -> Val {
 // !caps: (!fs-ro !try)
 pub fn xrt_lean_log_reusable_p(log_path: Val) -> Val {
     let rc_path = concat(log_path, ".rc");
-    if (!(al_truthy(xrt_plain_reg_file_p(log_path)) && al_truthy(xrt_plain_reg_file_p(rc_path)))) {
+    if (!(al_truthy(&(xrt_plain_reg_file_p(log_path))) && al_truthy(&(xrt_plain_reg_file_p(rc_path))))) {
         None
     } else {
         let rc_raw = sh::read_file_or(rc_path, None);
@@ -2901,14 +2927,14 @@ pub fn xrt_lean_log_reusable_p(log_path: Val) -> Val {
         } else {
             let body = sh::read_file_or(log_path, None);
             if stringp(body) {
-                if al_truthy(xrt_any_lean_all_passed_p(s::split_lines(body))) {
+                if al_truthy(&(xrt_any_lean_all_passed_p(s::split_lines(body)))) {
                     (
-                        (!(al_truthy(s::contains(body, "[SKIP]")))) &&
+                        (!(al_truthy(&(s::contains(body, "[SKIP]"))))) &&
                         (
-                            (!(al_truthy(s::contains(body, "[FAIL]")))) &&
+                            (!(al_truthy(&(s::contains(body, "[FAIL]"))))) &&
                             (
-                                (!(al_truthy(s::contains(body, "SELF-TEST FAILED")))) &&
-                                (!(al_truthy(s::contains(body, "SKIPPED CHECKS"))))
+                                (!(al_truthy(&(s::contains(body, "SELF-TEST FAILED"))))) &&
+                                (!(al_truthy(&(s::contains(body, "SKIPPED CHECKS")))))
                             )
                         )
                     )
@@ -2926,7 +2952,7 @@ pub fn xrt_lean_log_reusable_p(log_path: Val) -> Val {
 // !caps: (!fs-ro !try)
 pub fn xrt_irv_log_reusable_p(log_path: Val) -> Val {
     let rc_path = concat(log_path, ".rc");
-    if (!(al_truthy(xrt_plain_reg_file_p(log_path)) && al_truthy(xrt_plain_reg_file_p(rc_path)))) {
+    if (!(al_truthy(&(xrt_plain_reg_file_p(log_path))) && al_truthy(&(xrt_plain_reg_file_p(rc_path))))) {
         None
     } else {
         let rc_raw = sh::read_file_or(rc_path, None);
@@ -2937,8 +2963,8 @@ pub fn xrt_irv_log_reusable_p(log_path: Val) -> Val {
             (
                 stringp(body) &&
                 (
-                    (!(al_truthy(s::contains(body, "IR-VERIFY FAIL")))) &&
-                    (!(al_truthy(s::contains(body, "[FAIL]"))))
+                    (!(al_truthy(&(s::contains(body, "IR-VERIFY FAIL"))))) &&
+                    (!(al_truthy(&(s::contains(body, "[FAIL]")))))
                 )
             )
         }
@@ -2948,7 +2974,7 @@ pub fn xrt_irv_log_reusable_p(log_path: Val) -> Val {
 /// Run deps preflight unless ALIEN_DEPS_DONE is set, returning 0 on success or 1 on fatal missing binaries.
 // !caps: (!io !fs-ro !exec)
 pub fn xrt_ensure_deps(cfg: Val) -> Val {
-    if al_truthy(cfg.get("deps-done")) {
+    if al_truthy(&(cfg.get("deps-done"))) {
         0
     } else {
         xrt_run_deps(cfg.get("repo"), cfg.get("aug-path"))
@@ -3008,12 +3034,12 @@ pub fn xrt_cmd_all(cfg: Val, jobs: Val) -> Val {
             let irv_log = sh::path_join(vdir, "alien_ir_verify_selftest.log");
             let st1 = xrt_do_test_body(xrt_new_state(None), cfg, jobs, lean_log, irv_log);
             let st2 = xrt_do_examples_body(st1, cfg, jobs);
-            let vargs1 = if al_truthy(xrt_lean_log_reusable_p(lean_log)) {
+            let vargs1 = if al_truthy(&(xrt_lean_log_reusable_p(lean_log))) {
                 vec!["--lean-selftest-log", lean_log]
             } else {
                 None
             };
-            let vargs2 = if al_truthy(xrt_irv_log_reusable_p(irv_log)) {
+            let vargs2 = if al_truthy(&(xrt_irv_log_reusable_p(irv_log))) {
                 append(vargs1, vec!["--ir-verify-log", irv_log])
             } else {
                 vargs1
@@ -3033,7 +3059,7 @@ pub fn xrt_cmd_fuzz(cfg: Val, jobs: Val) -> Val {
     if (!(drc == 0)) {
         drc
     } else {
-        let wd = (if al_truthy(cfg.get("need-cd")) { cfg.get("repo") } else { None });
+        let wd = (if al_truthy(&(cfg.get("need-cd"))) { cfg.get("repo") } else { None });
         let env_s = vec![cons("PATH", cfg.get("script-path"))];
         let job = xrt_cmd_job("alien-fuzz --self-test --lean-oracle --ir-verify", "", vec![
             "build/alien-fuzz",
@@ -3063,7 +3089,7 @@ pub fn xrt_has_exact_line_p(lines: Val, exact_str: Val) -> Val {
 pub fn xrt_has_prefix_line_p(lines: Val, pfx: Val) -> Val {
     if lines.is_none() {
         None
-    } else if al_truthy(s::starts_with(head(lines), pfx)) {
+    } else if al_truthy(&(s::starts_with(head(lines), pfx))) {
         true
     } else {
         xrt_has_prefix_line_p(tail(lines), pfx)
@@ -3073,8 +3099,8 @@ pub fn xrt_has_prefix_line_p(lines: Val, pfx: Val) -> Val {
 /// Test whether line matches `[PASS] <label> (<digits>s)`.
 pub fn xrt_pass_dur_line_p(ln: Val, label: Val) -> Val {
     let pfx = concat("[PASS] ", label, " (");
-    if al_truthy(s::starts_with(ln, pfx)) {
-        if al_truthy(s::ends_with(ln, "s)")) {
+    if al_truthy(&(s::starts_with(ln, pfx))) {
+        if al_truthy(&(s::ends_with(ln, "s)"))) {
             {
                 let mid = (&ln[pfx.len()..al_wrap((ln.len() - 2))] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
                 s::digits_p(mid)
@@ -3091,7 +3117,7 @@ pub fn xrt_pass_dur_line_p(ln: Val, label: Val) -> Val {
 pub fn xrt_has_pass_dur_line_p(lines: Val, label: Val) -> Val {
     if lines.is_none() {
         None
-    } else if al_truthy(xrt_pass_dur_line_p(head(lines), label)) {
+    } else if al_truthy(&(xrt_pass_dur_line_p(head(lines), label))) {
         true
     } else {
         xrt_has_pass_dur_line_p(tail(lines), label)
@@ -3101,8 +3127,8 @@ pub fn xrt_has_pass_dur_line_p(lines: Val, label: Val) -> Val {
 /// Test whether line matches `[FAIL] <label> (rc=<positive-int>)`.
 pub fn xrt_fail_pos_rc_line_p(ln: Val, label: Val) -> Val {
     let pfx = concat("[FAIL] ", label, " (rc=");
-    if al_truthy(s::starts_with(ln, pfx)) {
-        if al_truthy(s::ends_with(ln, ")")) {
+    if al_truthy(&(s::starts_with(ln, pfx))) {
+        if al_truthy(&(s::ends_with(ln, ")"))) {
             {
                 let mid = (&ln[pfx.len()..al_wrap((ln.len() - 1))] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
                 let v = s::parse_pos_int(mid);
@@ -3120,7 +3146,7 @@ pub fn xrt_fail_pos_rc_line_p(ln: Val, label: Val) -> Val {
 pub fn xrt_has_fail_pos_rc_line_p(lines: Val, label: Val) -> Val {
     if lines.is_none() {
         None
-    } else if al_truthy(xrt_fail_pos_rc_line_p(head(lines), label)) {
+    } else if al_truthy(&(xrt_fail_pos_rc_line_p(head(lines), label))) {
         true
     } else {
         xrt_has_fail_pos_rc_line_p(tail(lines), label)
@@ -3141,7 +3167,7 @@ pub fn xrt_line_index(lines: Val, exact_str: Val, idx: Val) -> Val {
 /// Assert condition ok in summary-selftest, printing a [FAIL] line on mismatch and returning updated fail count.
 // !caps: !io
 pub fn xrt_st_check(ok: Val, desc: Val, fail: Val) -> Val {
-    if al_truthy(ok) {
+    if al_truthy(&(ok)) {
         fail
     } else {
         print(concat("[FAIL] summary-selftest: ", desc));
@@ -3164,8 +3190,8 @@ pub fn xrt_st_bad_cli_loop(self_exe: Val, cases: Val, fail: Val) -> Val {
         let __th_1 = fail;
         let __th_2 = xrt_st_check((rc == 2), concat("'", desc, "' must exit 2 (got ", rc.to_string(), ")"), __th_1);
         let __th_3 = xrt_st_check((
-            (!(al_truthy(s::contains(comb, "Illegal number")))) &&
-            (!(al_truthy(s::contains(comb, "integer expression"))))
+            (!(al_truthy(&(s::contains(comb, "Illegal number"))))) &&
+            (!(al_truthy(&(s::contains(comb, "integer expression")))))
         ), concat("no arithmetic noise for '", desc, "'"), __th_2);
         xrt_st_bad_cli_loop(self_exe, tail(cases), __th_3)
     }
@@ -3195,11 +3221,11 @@ pub fn xrt_cmd_summary_selftest(cfg: Val) -> Val {
         let r2 = xrt_summary(s2b);
         let l2 = s::split_lines(xrt_captured_text(tail(r2)));
         let f3 = xrt_st_check(xrt_has_prefix_line_p(l2, "[PASS-WITH-SKIPS] fake-ir (1 skipped: objdump"), "case2 ir skip not PASS", f2);
-        let f4 = xrt_st_check((!(al_truthy(xrt_has_prefix_line_p(l2, "[PASS] fake-ir")))), "case2 ir plain PASS absent", f3);
+        let f4 = xrt_st_check((!(al_truthy(&(xrt_has_prefix_line_p(l2, "[PASS] fake-ir"))))), "case2 ir plain PASS absent", f3);
         let f5 = xrt_st_check(xrt_has_prefix_line_p(l2, "[PASS-WITH-SKIPS] fake-skip (2 skipped: as, node"), "case2 count and tools", f4);
         let f6 = xrt_st_check(xrt_has_prefix_line_p(l2, "SKIPPED: 3 skipped check(s) in 2 step(s)"), "case2 SKIPPED list", f5);
         let f7 = xrt_st_check(xrt_has_prefix_line_p(l2, "PASSED-WITH-SKIPS: "), "case2 final headline", f6);
-        let f8 = xrt_st_check((!(al_truthy(xrt_has_prefix_line_p(l2, "all steps passed")))), "case2 no plain all-passed", f7);
+        let f8 = xrt_st_check((!(al_truthy(&(xrt_has_prefix_line_p(l2, "all steps passed"))))), "case2 no plain all-passed", f7);
         let f9 = xrt_st_check((head(r2) == 0), "case2 skip rc must stay 0", f8);
         let s3a = xrt_run_serial_step(xrt_new_state(true), xrt_cmd_job("fake-bad", "", vec!["/bin/sh", "-c", "exit 3"], None, None, None));
         let r3 = xrt_summary(s3a);
@@ -3273,14 +3299,14 @@ pub fn xrt_cmd_summary_selftest(cfg: Val) -> Val {
         let f18 = xrt_st_check(xrt_has_pass_dur_line_p(l4, "fake-p4"), "case4 wave throttled 4th job", f17);
         let f19 = xrt_st_check(xrt_has_prefix_line_p(l4, "SKIPPED: 3 skipped check(s) in 2 step(s)"), "case4 wave SKIPPED list", f18);
         let f20 = xrt_st_check(xrt_has_prefix_line_p(l4, "PASSED-WITH-SKIPS: "), "case4 wave final headline", f19);
-        let f21 = xrt_st_check((!(al_truthy(xrt_has_prefix_line_p(l4, "all steps passed")))), "case4 wave no plain all-passed", f20);
+        let f21 = xrt_st_check((!(al_truthy(&(xrt_has_prefix_line_p(l4, "all steps passed"))))), "case4 wave no plain all-passed", f20);
         let f22 = xrt_st_check((head(r4) == 0), "case4 wave skip rc must stay 0", f21);
         let f23 = xrt_st_check(((i4a >= 0) && ((i4b > i4a) && ((i4c > i4b) && (i4d > i4c)))), "case4 wave ordering broken", f22);
         let p4_body = sh::read_file_or(p4_log, None);
         let p4_rc = sh::read_file_or(concat(p4_log, ".rc"), None);
         let p4_ok = if stringp(p4_body) {
             if stringp(p4_rc) {
-                if al_truthy(xrt_has_exact_line_p(s::split_lines(p4_body), "saved-line")) {
+                if al_truthy(&(xrt_has_exact_line_p(s::split_lines(p4_body), "saved-line"))) {
                     (s::trim(p4_rc) == "0")
                 } else {
                     None
@@ -3329,7 +3355,7 @@ pub fn xrt_cmd_summary_selftest(cfg: Val) -> Val {
         let i6b = xrt_line_index(l6b, ">>> actor-dup-clean", 0);
         let i6c = xrt_line_index(l6b, ">>> actor-cmd2", 0);
         let f34 = xrt_st_check(if (head(r6b) == 0) {
-            if al_truthy(xrt_has_pass_dur_line_p(l6b, "actor-dup-clean")) {
+            if al_truthy(&(xrt_has_pass_dur_line_p(l6b, "actor-dup-clean"))) {
                 ((i6a >= 0) && ((i6b > i6a) && (i6c > i6b)))
             } else {
                 None
@@ -3386,28 +3412,28 @@ pub fn xa_cli_main() -> Val {
     let prog = (if argv.is_none() { "alien-runner" } else { head(argv) });
     let args = (if argv.is_none() { None } else { tail(argv) });
     let gc_eq_res = xrt_check_raw_gc_eq(args);
-    if (!al_truthy(cli::ok_p(gc_eq_res))) {
+    if (!al_truthy(&(cli::ok_p(gc_eq_res)))) {
         print_err(tail(gc_eq_res));
         print_err(xrt_usage_text(prog));
         2
     } else {
         let parsed = cli::parse_args(args, xrt_cli_specs());
-        if (!al_truthy(cli::ok_p(parsed))) {
+        if (!al_truthy(&(cli::ok_p(parsed)))) {
             print_err(concat("ERROR: ", tail(parsed)));
             print_err(xrt_usage_text(prog));
             2
         } else {
             let opts = tail(parsed);
-            if al_truthy(opts.get("help")) {
+            if al_truthy(&(opts.get("help"))) {
                 print(xrt_usage_text(prog));
                 0
             } else {
                 let gc_sz_res = xrt_validate_gc_opt("--gc-size", opts.get("gc-size"));
                 let gc_th_res = xrt_validate_gc_opt("--gc-thresh", opts.get("gc-thresh"));
-                if (!al_truthy(cli::ok_p(gc_sz_res))) {
+                if (!al_truthy(&(cli::ok_p(gc_sz_res)))) {
                     print_err(tail(gc_sz_res));
                     2
-                } else if (!al_truthy(cli::ok_p(gc_th_res))) {
+                } else if (!al_truthy(&(cli::ok_p(gc_th_res)))) {
                     print_err(tail(gc_th_res));
                     2
                 } else {
@@ -3418,15 +3444,15 @@ pub fn xa_cli_main() -> Val {
                         2
                     } else {
                         let cmd = (if pos.is_none() { "test" } else { head(pos) });
-                        if (!al_truthy(xrt_valid_cmd_p(cmd))) {
+                        if (!al_truthy(&(xrt_valid_cmd_p(cmd)))) {
                             print_err(concat("ERROR: unknown command '", cmd, "'"));
                             print_err(xrt_usage_text(prog));
                             2
                         } else {
                             let cfg = xrt_build_config(prog);
                             let cli_jobs = opts.get("jobs");
-                            let jobs_res = (if (!cli_jobs.is_none()) { xrt_validate_jobs(cli_jobs) } else { (if al_truthy(cfg.get("has-env-jobs")) { xrt_validate_jobs(cfg.get("env-jobs")) } else { cli::ok(xrt_detect_jobs_with(cfg.get("has-omp-env"))) }) });
-                            if (!al_truthy(cli::ok_p(jobs_res))) {
+                            let jobs_res = (if (!cli_jobs.is_none()) { xrt_validate_jobs(cli_jobs) } else { (if al_truthy(&(cfg.get("has-env-jobs"))) { xrt_validate_jobs(cfg.get("env-jobs")) } else { cli::ok(xrt_detect_jobs_with(cfg.get("has-omp-env"))) }) });
+                            if (!al_truthy(&(cli::ok_p(jobs_res)))) {
                                 print_err(tail(jobs_res));
                                 2
                             } else {

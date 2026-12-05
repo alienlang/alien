@@ -234,11 +234,20 @@ struct RtCompiledPlan {
     /* CR1-W3 end */
 };
 
+/* A failed or aborted run (graph launch / replay, capture or eager op) may have stopped between the
+ * TBE gradient accumulate and the update kernel that re-zeroes those rows: force a re-zero. */
+static void rt_plan_scratch_mark_dirty(RtCompiledPlan *pl) {
+    for (int i = 0; pl && pl->ops && i < pl->n_ops; ++i)
+        if (pl->ops[i].dscratch) pl->ops[i].dscratch->dirty = true;
+}
+
 /* Releases every persistent CUDA Graph buffer + exec owned by `pl`. Safe to call
- * even when no capture ever succeeded (all fields are zero-initialized). */
+ * even when no capture ever succeeded (all fields are zero-initialized). Marks the
+ * plan scratch dirty: a destroyed graph may have been aborted mid-run. */
 static void rt_plan_cg_destroy(RtState *st, RtCompiledPlan *pl) {
     if (!pl || !st) return;
     bool had_exec = pl->cg_exec != NULL;
+    rt_plan_scratch_mark_dirty(pl);
     if (st->is_cuda && st->cu.loaded) {
         if (pl->cg_exec && st->cu.cuGraphExecDestroy) {
             (void)st->cu.cuGraphExecDestroy(pl->cg_exec);
@@ -272,13 +281,6 @@ static void rt_plan_cg_destroy(RtState *st, RtCompiledPlan *pl) {
  * captured cuBLASLt matmul against any stream's workspace (rt_lt_graphs_live). */
 static bool rt_plan_graph_live(const RtCompiledPlan *pl) {
     return pl && pl->cg_exec != NULL;
-}
-
-/* A failed graph launch may have run part of a TBE backward and left gradient rows nonzero:
- * the next eager run of each TBE op re-zeroes its window. */
-static void rt_plan_scratch_mark_dirty(RtCompiledPlan *pl) {
-    for (int i = 0; pl->ops && i < pl->n_ops; ++i)
-        if (pl->ops[i].dscratch) pl->ops[i].dscratch->dirty = true;
 }
 
 /* CR1-W3 begin */
@@ -3415,6 +3417,7 @@ plan_exec:
     return;
 
 plan_failed:
+    rt_plan_scratch_mark_dirty(pl);
     /* CPU scatter is synchronous. Pools survive expiry and cannot be donated. */
     while (kv_txn.used) rt_plan_kv_copy(&kv_txn.entries[--kv_txn.used], true);
     st->pool.plan_entry_parked = 0;

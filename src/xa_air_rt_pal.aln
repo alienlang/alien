@@ -3883,7 +3883,10 @@
         (let ((tv val (call "rt_intern_buf" (+ (- (val->i64 (data "rt_d_sym_t")) 2) 16) 1)))
           (store val (i64->ptr (sym-addr "rt_val_t")) 0 tv))
         (tc-store ffi-saved-hp (hp-get))
-        (tc-store ffi-saved-hl (hl-get))))
+        (tc-store ffi-saved-hl (hl-get))
+        ;; Standalone main TC is runtime-owned (matches rt_pal_pthread_trampoline_prep / rt_lib_thr_key_set):
+        ;; export-c / callback trampolines must use the reentrant path that preserves outer frames and sets TC[320]=3.
+        (tc-store ffi-tramp-prev 1)))
 
     ;; Run library one-time global initialization on an active Alien TC (called via rt_lib_run_init_on_tc under a catch frame).
     (routine "rt_lib_init_globals_on_tc" () -> ()
@@ -3921,10 +3924,12 @@
     ;; node threads, the work-steal pool) BEFORE freeing anything they use, free the temporary init TC (itc, or 0),
     ;; then release the shared globals. Returns -1, or -3 when a runtime thread did not stop in time: the globals stay
     ;; mapped (no use-after-free by the live thread) and alien_lib_shutdown retries the stop before releasing them.
+    ;; --acr --lib libraries roll back through rt_acr_lib_init_rollback, which joins every ACR thread first.
     (routine "rt_lib_init_rollback" ((itc i64)) -> (i64)
       (attrs noguard no-tc)
       (impl
         (static (ret -1))
+        (acr-lib (tailcall "rt_acr_lib_init_rollback" itc))
         (portable
           (let ((src i64 (call "rt_lib_stop_threads")))
             (if (!= itc 0) (call-void "rt_lib_tc_free" itc))

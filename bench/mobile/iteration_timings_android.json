@@ -1,23 +1,27 @@
 {
   "platform": "Android 15 Cuttlefish (SDK 35, 720x1280 @ 320dpi)",
+  "app": "AlienGram 10,000-Photo Feed (Scroll + Pinch-to-Zoom + Pan + Heart Burst + Hot Reload)",
   "alien": {
-    "rc": 0,
-    "compile_ambc_ms": 18.12,
-    "device_apply_ms": 4.63,
-    "edit_to_patch_ms": 22.75,
-    "adb_push_broadcast_ms": 254.79,
-    "total_over_adb_ms": 272.91,
-    "ambc_bytes": 1991,
+    "compile_ambc_ms": 7.0,
+    "device_apply_ms": 6.11,
+    "edit_to_patch_ms": 13.11,
+    "adb_push_broadcast_ms": 237.91,
+    "total_over_adb_ms": 244.91,
+    "scroll_p50_us": 3690.0,
+    "scroll_max_us": 21071.0,
+    "gesture_p50_us": 754.5,
+    "gesture_max_us": 4785.0,
+    "ambc_bytes": 5067,
     "state_preserved": true
   },
   "native": {
-    "javac_ms": 1065.1,
-    "d8_ms": 1371.6,
-    "apk_sign_ms": 754.7,
-    "build_only_ms": 3191.4,
-    "adb_install_ms": 321.7,
-    "cold_launch_ms": 1171.2,
-    "total_ms": 4684.3,
+    "javac_ms": 1365.7,
+    "d8_ms": 1843.1,
+    "apk_sign_ms": 678.2,
+    "build_only_ms": 3887.0,
+    "adb_install_ms": 374.1,
+    "cold_launch_ms": 2682.5,
+    "total_ms": 6943.5,
     "state_preserved": false
   }
 }
