@@ -878,6 +878,65 @@
 ;; Entry point
 ;; ---------------------------------------------------------------------------
 
+;; Checks that packed f64 row sums keep their strict order, including the scalar tail.
+(def- test-packed-cpu-ops! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((inf (num/f64-inf))
+         (ninf (num/f64-ninf))
+         (x (ten/tensor-from-f64-list '(5 4)
+              (append '(1e20 1.0 -1e20 2.0 -0.0 -0.0 -0.0 -0.0)
+                 (list inf 1.0 2.0 3.0 ninf 1.0 2.0 3.0 (num/f64-nan) 1.0 2.0 3.0))))
+         (a (ten/tensor-from-f32-list '(2 2 3) '(1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0 11.0 12.0)))
+         (w (ten/tensor-from-f32-list '(3 2) '(1.0 2.0 3.0 4.0 5.0 6.0)))
+         (outs (assert-ok "packed CPU ops" (xrt/ml-run! sess (list (ops/t-sum x -1 nil) (ops/t-matmul a w)) nil)))
+         (sums (assert-ok "download row sums" (xrt/ml-to-host-list! sess (car outs))))
+         (mul (assert-ok "download shared-weight matmul" (xrt/ml-to-host-list! sess (cadr outs)))))
+    (free-tensor-list! sess outs)
+    (assert-eq "sequential row cancellation" 2.0 (at sums 0))
+    (assert-true "all -0 row sums to +0" (f64= (f64/ 1.0 (at sums 1)) inf))
+    (assert-true "non-finite row sums stay isolated"
+      (and (f64= (at sums 2) inf) (f64= (at sums 3) ninf) (num/f64-nan-p (at sums 4))))
+    (assert-eq "shared weight applies to every packed row" '(22.0 28.0 49.0 64.0 76.0 100.0 103.0 136.0) mul)))
+
+;; Retains bitwise row-count parity for ordinary B. The fast B^T decoder
+;; reassociates K, so both transposed paths are checked against a wide reference.
+(def- check-gemv! ((sess rt/RtSession) (row (list f64)) (weights (list f64)) (n i64) (trans-b bool)) -> bool (!io !fs !net !try)
+  (let* ((k (len row))
+         (rows (append row (append row (append row row))))
+         (a (assert-ok "upload one row" (rt/rt-upload-f32 sess (f32-vec-from-list row))))
+         (aa (assert-ok "upload four rows" (rt/rt-upload-f32 sess (f32-vec-from-list rows))))
+         (w (assert-ok "upload GEMM weight" (rt/rt-upload-f32 sess (f32-vec-from-list weights))))
+         (y (assert-ok "GEMV" (rt/rt-gemm sess a w 1 n k nil trans-b)))
+         (yy (assert-ok "GEMM" (rt/rt-gemm sess aa w 4 n k nil trans-b)))
+         (checked (if trans-b
+                    (let* ((a64 (ops/t-cast (ten/tensor-from-f32-list (list 1 k) row) 'f64))
+                           (b64 (ops/t-cast (ten/tensor-from-f32-list (list n k) weights) 'f64))
+                           (ref (ten/tensor-to-list (ops/t-matmul a64 (ten/t-transpose b64 0 1))))
+                           (one (assert-ok "GEMV values" (xrt/ml-to-host-list! sess (ten/tensor-from-rt-handle y 'f32 (list 1 n)))))
+                           (four (assert-ok "GEMM values" (xrt/ml-to-host-list! sess (ten/tensor-from-rt-handle yy 'f32 (list 4 n))))))
+                      (assert-allclose-rtol "transposed GEMV vs f64" one ref 1e-5 1e-6)
+                      (assert-allclose-rtol "transposed GEMM vs f64" four (append ref (append ref (append ref ref))) 1e-5 1e-6))
+                    (let ((one (assert-ok "download GEMV bits" (rt/rt-download-bytes sess y)))
+                          (four (assert-ok "download GEMM bits" (rt/rt-download-bytes sess yy))))
+                      (assert-eq "non-transposed GEMV shares GEMM rounding" (cat one one one one) four)))))
+    (assert-ok "free GEMV input" (rt/rt-free sess a))
+    (assert-ok "free GEMM input" (rt/rt-free sess aa))
+    (assert-ok "free weight" (rt/rt-free sess w))
+    (assert-ok "free GEMV output" (rt/rt-free sess y))
+    (assert-ok "free GEMM output" (rt/rt-free sess yy))
+    checked))
+
+;; Generates small mixed-sign inputs that expose differences in FP32 rounding.
+(def- gemv-fixture ((n i64) (acc (list f64))) -> (list f64)
+  (if (fx= n 0)
+    acc
+    (gemv-fixture (fx- n 1) (cons (f64/ (f64 (fx- (fxmod (fx* n 13) 19) 9)) 13.0) acc))))
+
+;; Exercises short and full K vectors for transposed B and masked N tails for ordinary B.
+(def- test-gemv-numerics! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (check-gemv! sess '(-1.0 1.00000011920928955078125) '(1.0 0.99999988079071044921875) 1 t)
+  (check-gemv! sess (gemv-fixture 33 nil) (gemv-fixture 165 nil) 5 t)
+  (check-gemv! sess (gemv-fixture 33 nil) (gemv-fixture 2145 nil) 65 nil))
+
 ;; Runs the complete M4 hard-gate test suite and returns 0 on success.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try !dyn)
   (let* ((ptxas-bin (find-ptxas))
@@ -885,6 +944,8 @@
          (sess (assert-ok "rt-start" (rt/rt-start rt-bin "cpu")))
          (tmpdir (sh/mktemp-dir "m4-test"))
          (tr (xa-try (lambda ()
+                       (test-packed-cpu-ops! sess)
+                       (test-gemv-numerics! sess)
                        (test-gate1-pytorch-parity! sess)
                        (test-gate2-convergence-and-ckpt! sess tmpdir)
                        (test-gate3-render-and-fusion! ptxas-bin tmpdir)
