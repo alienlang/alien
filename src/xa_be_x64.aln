@@ -1285,6 +1285,10 @@
 (def xa-be-x64-emit (ins st)
   (cons (cons ins (car st)) (cdr st)))
 
+;; Prepend `ins` onto the hot code accumulator only when `p` holds (an optional step of an `->>` emission chain).
+(def xa-be-x64-emit-if (p ins st)
+  (if p (xa-be-x64-emit ins st) st))
+
 ;; Prepend one x86-64 IR instruction onto the out-of-line cold code accumulator.
 (def xa-be-x64-emit-cold (ins st)
   (list (nth 0 st) (cons ins (nth 1 st)) (nth 2 st)))
@@ -4799,7 +4803,8 @@
   (xa-be-x64-emit-call-ext-raw-td dsts args loc-map vmap fr valtbl data-map nil st))
 
 ;; Lower call.ext for target descriptor td: combined 16B frame (shadow + stack args + FP-segment node),
-;; bypassing gs: save/restore under tc-r15 (Win64 and Android x86-64).
+;; bypassing gs: save/restore under tc-r15 (Win64 and Android x86-64). Standalone --out-obj SysV skips both swaps
+;; while the startup host gs: (TC[70032]) is 0 and swaps whenever it is non-zero, matching xa-be-x64-emit-call-ext.
 (def xa-be-x64-emit-call-ext-td (dsts args loc-map vmap fr valtbl data-map td st)
   (let* ((c-name (xa-air-v-callee-name args))
          (nfixed (xa-air-v-op-arg1 (nth 1 args)))
@@ -4813,7 +4818,9 @@
          (spill-bytes (nth 2 meta))
          (cmod (nth 2 st))
          (lib-p (and (not (null cmod)) (xa-cmod-lib-mode-p cmod)))
-         (swap-gs-p (and lib-p (not tc-r15-p))))
+         (out-obj-p (and (not (null cmod)) (xa-cmod-out-obj-p cmod)))
+         (swap-gs-p (and (or lib-p out-obj-p) (not tc-r15-p)))
+         (zero-skip-p (and swap-gs-p (not lib-p))))
     (cond
       ((fx> (xa-list-len cargs) 16)
        (error (cat "x64 call.ext exceeds 16-parameter FFI v2 limit: " c-name)))
@@ -4848,6 +4855,10 @@
                          (xa-be-x64-emit (list 70 11 0))
                          (xa-be-x64-emit (list 3 4 (fx+ fp-off 16) 11))
                          (xa-be-x64-emit (list 70 10 70032))
+                         ;; --out-obj: [rsp+fp-off+24] = host gs; 0 keeps the Alien TC in gs: for the call
+                         (xa-be-x64-emit-if zero-skip-p (list 3 4 (fx+ fp-off 24) 10))
+                         (xa-be-x64-emit-if zero-skip-p (list 28 10 10))
+                         (xa-be-x64-emit-if zero-skip-p (list 5 "e" lcall))
                          (xa-be-x64-emit (list 16 11 "rt_has_fsgsbase"))
                          (xa-be-x64-emit (list 10 11 0))
                          (xa-be-x64-emit (list 5 "e" lpre))
@@ -4870,6 +4881,10 @@
                   (st5 (if (fx> nfixed 0) (xa-be-x64-emit (list 4 0 nf) st4) st4))
                   (st6 (->> st5
                          (xa-be-x64-emit (list 9 c-name))
+                         ;; --out-obj with host gs 0: gs: was never swapped, so there is nothing to restore
+                         (xa-be-x64-emit-if zero-skip-p (list 2 10 4 (fx+ fp-off 24)))
+                         (xa-be-x64-emit-if zero-skip-p (list 28 10 10))
+                         (xa-be-x64-emit-if zero-skip-p (list 5 "e" ldone))
                          (xa-be-x64-emit (list 2 10 4 (fx+ fp-off 16)))
                          (xa-be-x64-emit (list 16 11 "rt_has_fsgsbase"))
                          (xa-be-x64-emit (list 10 11 0))
@@ -4909,8 +4924,10 @@
                          (xa-be-x64-emit (list 11 4 tot)))))
              (xa-be-x64-emit-recv-c-ret dsts loc-map vmap fr st6))))))))
 
-;; Lower call.ext: flush hp/hl, chain FP-segment node on stack into TC[70056], swap host gs: in --lib mode,
-;; call external C symbol with SysV 16B alignment, then restore gs:, hp/hl, and TC[70056].
+;; Lower call.ext: flush hp/hl, chain FP-segment node on stack into TC[70056], swap host gs: in --out-obj/--lib mode,
+;; call external C symbol with SysV 16B alignment, then restore gs:, hp/hl, and TC[70056]. A standalone --out-obj
+;; skips both swaps while the host gs saved at startup (TC[70032]) is 0, the glibc default: C code that never set gs
+;; does not read it, and the two wrgsbase (or arch_prctl syscalls) would otherwise cost every call 35 to 500 ns.
 (def xa-be-x64-emit-call-ext (dsts args loc-map vmap fr valtbl data-map st)
   (let* ((c-name (xa-air-v-callee-name args))
          (nfixed (xa-air-v-op-arg1 (nth 1 args)))
@@ -4919,11 +4936,13 @@
          (ng (car cnts))
          (nf (cdr cnts))
          (cmod (nth 2 st))
-         (lib-p (and (not (null cmod)) (xa-cmod-lib-mode-p cmod))))
+         (lib-p (and (not (null cmod)) (xa-cmod-lib-mode-p cmod)))
+         (swap-gs-p (or lib-p (and (not (null cmod)) (xa-cmod-out-obj-p cmod))))
+         (zero-skip-p (and swap-gs-p (not lib-p))))
     (if (or (fx> ng 6) (fx> nf 8))
       (error (cat "x64 call.ext exceeds v1 register-only C-ABI limit (max 6 GPR, 8 FPR): " c-name))
       (let* ((st1 (xa-be-x64-emit-fixed-args-setup cargs nil valtbl loc-map vmap fr data-map st)))
-        (if lib-p
+        (if swap-gs-p
           (let* ((lpre-r (xa-be-x64-new-lbl ".Lext_prctl_pre_" st1))
                  (lpre (car lpre-r))
                  (lcall-r (xa-be-x64-new-lbl ".Lext_call_" (cdr lpre-r)))
@@ -4944,6 +4963,10 @@
                         (xa-be-x64-emit (list 70 11 0))
                         (xa-be-x64-emit (list 3 4 16 11))
                         (xa-be-x64-emit (list 70 10 70032))
+                        ;; --out-obj: [rsp+24] = host gs; 0 (never set) keeps the Alien TC in gs: for the call
+                        (xa-be-x64-emit-if zero-skip-p (list 3 4 24 10))
+                        (xa-be-x64-emit-if zero-skip-p (list 28 10 10))
+                        (xa-be-x64-emit-if zero-skip-p (list 5 "e" lcall))
                         ;; Restore host gs: = old_gs (r10) via wrgsbase or clobber-safe arch_prctl
                         (xa-be-x64-emit (list 16 11 "rt_has_fsgsbase"))
                         (xa-be-x64-emit (list 10 11 0))
@@ -4967,6 +4990,10 @@
                  (st3 (if (fx> nfixed 0) (xa-be-x64-emit (list 4 0 nf) st2) st2))
                  (st4 (->> st3
                         (xa-be-x64-emit (list 9 c-name))
+                        ;; --out-obj with host gs 0: gs: was never swapped, so there is nothing to restore
+                        (xa-be-x64-emit-if zero-skip-p (list 2 10 4 24))
+                        (xa-be-x64-emit-if zero-skip-p (list 28 10 10))
+                        (xa-be-x64-emit-if zero-skip-p (list 5 "e" ldone))
                         ;; Restore Alien gs: = my_tc ([rsp+16]) while preserving rax and xmm0
                         (xa-be-x64-emit (list 2 10 4 16))
                         (xa-be-x64-emit (list 16 11 "rt_has_fsgsbase"))
@@ -19922,13 +19949,17 @@
         (cons (list 71 tc-off 11))
         (xa-be-x64-tramp-restore-tc (cdr offs) (fx+ idx 1) base-off)))))
 
-;; Emit host gs: restoration sequence (restoring previous TC[70032] and host old_gs) using r10 = outer_c_rsp.
+;; Emit host gs: restoration sequence (restoring previous TC[70032] and host old_gs) using r10 = outer_c_rsp;
+;; skips wrgsbase / arch_prctl when old_gs == tc (already installed).
 (def xa-be-x64-tramp-emit-gs-restore (lprctl ldone acc)
   (->> acc
     (cons (list 2 11 10 128))
     (cons (list 71 70032 11))
     (cons (list 2 6 10 112))
-    ;; rsi = old_gs
+    ;; rsi = old_gs; skip restore when old_gs == tc
+    (cons (list 2 11 10 120))
+    (cons (list 22 6 11))
+    (cons (list 5 "e" ldone))
     (cons (list 16 11 "rt_has_fsgsbase"))
     (cons (list 10 11 0))
     (cons (list 5 "e" lprctl))
@@ -20240,6 +20271,7 @@
          (l-cb-zero (cat ".Ltramp_cbz_" c-sym))
          (l-cb-chk (cat ".Ltramp_cbc_" c-sym))
          (l-cb-push (cat ".Ltramp_cbp_" c-sym))
+         (l-gs-keep (cat ".Ltramp_gsk_" c-sym))
          ;; General C prologue: save callee-saved regs + only used C arg regs, acquire TC via rt_lib_enter
          (a0-pre (->> (list (list 0 c-sym))
                    (cons (list 18 3)) (cons (list 18 5)) (cons (list 18 12))
@@ -20251,14 +20283,18 @@
          (a1 (->> a0
                (cons (list 10 0 0))
                (cons (list 5 "e" l-fail))
-               ;; Save old_gs (rdx), tc (rax), prev TC[70032], install new TC[70032], load hp/hl.
+               ;; Save old_gs (rdx), tc (rax), prev TC[70032]; install new TC[70032] only when old_gs != tc so
+               ;; zero-skip (host_gs==0) and nested re-entry never alias TC[70032] to the Alien TC.
                ;; Outer C save frame [outer_c_rsp + 0..151]: 0..47 GPR args, 48..111 XMM args,
                ;; 112 old_gs, 120 tc, 128 prev TC[70032], 136 reent-marker (0=fast, 1=reent), 144 pad.
                (cons (list 3 4 112 2))
                (cons (list 3 4 120 0))
                (cons (list 70 11 70032))
                (cons (list 3 4 128 11))
+               (cons (list 22 2 0))
+               (cons (list 5 "e" l-gs-keep))
                (cons (list 71 70032 2))
+               (cons (list 0 l-gs-keep))
                (cons (list 70 12 70016))
                (cons (list 70 13 70024))
                ;; Scrub root registers before any safepoint
@@ -20665,60 +20701,117 @@
 ;; wrote at the top of the thread's stack mapping. Saves the C callee-saved registers, records the creator's real
 ;; host gs: base (desc+24; the gs: inherited through clone is the creator's Alien TC) in TC[70032], which call.ext
 ;; restores around C calls, installs gs: = tc (wrgsbase or arch_prctl), loads hp/hl, defaults the stack guard,
-;; scrubs the root registers, runs entry(arg), restores the host gs:, and returns NULL to glibc so the thread exits
-;; through glibc (TLS destructors, stack accounting) and stays joinable.
-(def xa-be-x64-emit-pthread-start-tramp ()
-  (list
-    (list 0 "rt_thr_pthread_start")
-    (list 18 3) (list 18 5) (list 18 12) (list 18 13) (list 18 14) (list 18 15)
-    (list 12 4 24)
-    (list 3 4 8 7)
-    (list 2 3 7 16)
-    (list 3 3 0 3)
-    (list 2 0 7 24)
-    (list 3 3 70032 0)
-    (list 16 11 "rt_has_fsgsbase")
-    (list 10 11 0)
-    (list 5 "e" ".Lrt_thr_start_prctl")
-    (list 178 3)
-    (list 7 ".Lrt_thr_start_gs")
-    (list 0 ".Lrt_thr_start_prctl")
-    (list 4 0 158)
-    (list 4 7 4097)
-    (list 1 6 3)
-    (list 53)
-    (list 0 ".Lrt_thr_start_gs")
-    (list 70 12 16)
-    (list 70 13 24)
-    (list 70 0 504)
-    (list 10 0 0)
-    (list 5 "ne" ".Lrt_thr_start_slok")
-    (list 1 0 4)
-    (list 12 0 262144)
-    (list 71 504 0)
-    (list 0 ".Lrt_thr_start_slok")
-    (list 2 10 4 8)
-    (list 2 0 10 0)
-    (list 2 7 10 8)
-    (list 4 5 0)
-    (list 4 3 7) (list 4 14 7) (list 4 15 7)
-    (list 59 0)
-    (list 70 3 0)
-    (list 2 6 3 70032)
-    (list 16 11 "rt_has_fsgsbase")
-    (list 10 11 0)
-    (list 5 "e" ".Lrt_thr_end_prctl")
-    (list 178 6)
-    (list 7 ".Lrt_thr_end_gs")
-    (list 0 ".Lrt_thr_end_prctl")
-    (list 4 0 158)
-    (list 4 7 4097)
-    (list 53)
-    (list 0 ".Lrt_thr_end_gs")
-    (list 11 4 24)
-    (list 19 15) (list 19 14) (list 19 13) (list 19 12) (list 19 5) (list 19 3)
-    (list 163 0 0)
-    (list 21)))
+;; registers the thread in `rt_sa_thr_head` when `sa-p` (standalone object with export-c/ffi-callback) so standalone
+;; `rt_lib_enter` finds spawned actor TCs by stack range, scrubs the root registers, runs entry(arg), unlinks on exit,
+;; restores the host gs:, and returns NULL to glibc so the thread exits through glibc and stays joinable.
+(def xa-be-x64-emit-pthread-start-tramp (sa-p)
+  (let ((sa-in (if sa-p
+                 (list
+                   (list 3 3 70088 4)
+                   (list 15 11 "rt_sa_thr_lock")
+                   (list 0 ".Lrt_thr_sa_lk1")
+                   (list 4 0 1)
+                   (list 73 11 0 0)
+                   (list 28 0 0)
+                   (list 5 "e" ".Lrt_thr_sa_in")
+                   (list 75)
+                   (list 7 ".Lrt_thr_sa_lk1")
+                   (list 0 ".Lrt_thr_sa_in")
+                   (list 16 10 "rt_sa_thr_head")
+                   (list 3 3 70096 10)
+                   (list 142 3 70104 0)
+                   (list 28 10 10)
+                   (list 5 "e" ".Lrt_thr_sa_h1")
+                   (list 3 10 70104 3)
+                   (list 0 ".Lrt_thr_sa_h1")
+                   (list 17 "rt_sa_thr_head" 3)
+                   (list 142 11 0 0))
+                 nil))
+        (sa-out (if sa-p
+                  (list
+                    (list 15 11 "rt_sa_thr_lock")
+                    (list 0 ".Lrt_thr_sa_lk2")
+                    (list 4 0 1)
+                    (list 73 11 0 0)
+                    (list 28 0 0)
+                    (list 5 "e" ".Lrt_thr_sa_out")
+                    (list 75)
+                    (list 7 ".Lrt_thr_sa_lk2")
+                    (list 0 ".Lrt_thr_sa_out")
+                    (list 2 10 3 70104)
+                    (list 2 9 3 70096)
+                    (list 28 10 10)
+                    (list 5 "e" ".Lrt_thr_sa_unh")
+                    (list 3 10 70096 9)
+                    (list 7 ".Lrt_thr_sa_unn")
+                    (list 0 ".Lrt_thr_sa_unh")
+                    (list 17 "rt_sa_thr_head" 9)
+                    (list 0 ".Lrt_thr_sa_unn")
+                    (list 28 9 9)
+                    (list 5 "e" ".Lrt_thr_sa_done")
+                    (list 3 9 70104 10)
+                    (list 0 ".Lrt_thr_sa_done")
+                    (list 142 3 70096 0)
+                    (list 142 3 70104 0)
+                    (list 142 11 0 0))
+                  nil)))
+    (xa-append-fast
+      (list
+        (list 0 "rt_thr_pthread_start")
+        (list 18 3) (list 18 5) (list 18 12) (list 18 13) (list 18 14) (list 18 15)
+        (list 12 4 24)
+        (list 3 4 8 7)
+        (list 2 3 7 16)
+        (list 3 3 0 3)
+        (list 2 0 7 24)
+        (list 3 3 70032 0)
+        (list 16 11 "rt_has_fsgsbase")
+        (list 10 11 0)
+        (list 5 "e" ".Lrt_thr_start_prctl")
+        (list 178 3)
+        (list 7 ".Lrt_thr_start_gs")
+        (list 0 ".Lrt_thr_start_prctl")
+        (list 4 0 158)
+        (list 4 7 4097)
+        (list 1 6 3)
+        (list 53)
+        (list 0 ".Lrt_thr_start_gs")
+        (list 70 12 16)
+        (list 70 13 24)
+        (list 70 0 504)
+        (list 10 0 0)
+        (list 5 "ne" ".Lrt_thr_start_slok")
+        (list 1 0 4)
+        (list 12 0 262144)
+        (list 71 504 0)
+        (list 0 ".Lrt_thr_start_slok"))
+      (xa-append-fast sa-in
+        (xa-append-fast
+          (list
+            (list 2 10 4 8)
+            (list 2 0 10 0)
+            (list 2 7 10 8)
+            (list 4 5 0)
+            (list 4 3 7) (list 4 14 7) (list 4 15 7)
+            (list 59 0)
+            (list 70 3 0))
+          (xa-append-fast sa-out
+            (list
+              (list 2 6 3 70032)
+              (list 16 11 "rt_has_fsgsbase")
+              (list 10 11 0)
+              (list 5 "e" ".Lrt_thr_end_prctl")
+              (list 178 6)
+              (list 7 ".Lrt_thr_end_gs")
+              (list 0 ".Lrt_thr_end_prctl")
+              (list 4 0 158)
+              (list 4 7 4097)
+              (list 53)
+              (list 0 ".Lrt_thr_end_gs")
+              (list 11 4 24)
+              (list 19 15) (list 19 14) (list 19 13) (list 19 12) (list 19 5) (list 19 3)
+              (list 163 0 0)
+              (list 21))))))))
 
 ;; Emit C-ABI main(argc, argv) wrapper for x86-64-linux --out-obj standalone (non---lib) executables.
 (def xa-be-x64-emit-x64-c-main (entry-fn-lbl nursery-bytes)
@@ -20753,6 +20846,8 @@
                (list 2 6 4 24)
                (list 53)
                (list 0 ".Lx64_cmain_gs_ok")
+               (list 2 2 4 16)
+               (list 71 70032 2)
                (list 1 0 4)
                (list 12 0 6291456)
                (list 71 504 0)
@@ -21248,6 +21343,7 @@
          (l-dn-ok (cat ".Ltramp_dnok_" c-sym))
          (l-pr-er (cat ".Ltramp_prer_" c-sym))
          (l-dn-er (cat ".Ltramp_dner_" c-sym))
+         (l-gs-keep (cat ".Ltramp_gsk_" c-sym))
          (a0 (list
                (list 9 "rt_lib_enter")
                (list 96 4 104 7) (list 96 4 96 6) (list 96 4 88 5) (list 96 4 80 4)
@@ -21274,7 +21370,10 @@
                   (cons (list 3 4 120 0))
                   (cons (list 70 11 70032))
                   (cons (list 3 4 128 11))
+                  (cons (list 22 2 0))
+                  (cons (list 5 "e" l-gs-keep))
                   (cons (list 71 70032 2))
+                  (cons (list 0 l-gs-keep))
                   (cons (list 70 12 70016))
                   (cons (list 70 13 70024))
                   (cons (list 70 11 70040))
