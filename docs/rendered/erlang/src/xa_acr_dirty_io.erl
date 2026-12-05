@@ -2851,7 +2851,7 @@ xa_acr_dio_abi_routines() ->
                         ],
                         [
                             'let*',
-                            [[out, val, [call, "rt_w1s_str_alloc_large", rlen]], [oo, i64, ['-', ['val->i64', out], 2]]],
+                            [[out, val, [call, "rt_w1s_str_alloc_large", rlen, 0]], [oo, i64, ['-', ['val->i64', out], 2]]],
                             ['call-void', "rt_acr_dio_memcpy", ['+', oo, 16], rbuf, rlen],
                             [store, i64, ['i64->ptr', oo], 8, rlen],
                             [store, i8, ['i64->ptr', ['+', oo, 16]], rlen, [trunc, i8, 0]],
