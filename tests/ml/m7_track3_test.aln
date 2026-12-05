@@ -664,9 +664,9 @@
       (xa-try (lambda () (gpt/gpt2-prefill cfg params empty))))
     (assert-trapped "empty batch has no valid cache" "batch size must be positive"
       (xa-try (lambda () (gpt/gpt2-prefill cfg params zero-batch))))
-    (assert-trapped "empty vocabulary has no greedy token" "vocabulary size must be positive"
+    (assert-trapped "empty vocabulary has no greedy token" "sequence length and vocabulary size must be positive"
       (xa-try (lambda () (gpt/gpt2-logits-argmax (ten/tensor-zeros '(1 2 0) 'f32)))))
-    (assert-trapped "empty logits sequence has no greedy token" "sequence length and vocabulary"
+    (assert-trapped "empty logits sequence has no greedy token" "sequence length and vocabulary size must be positive"
       (xa-try (lambda () (gpt/gpt2-logits-argmax (ten/tensor-zeros '(1 0 2) 'f32)))))))
 
 ;; Ensures alpha zero is an exact no-op even when finite factors would overflow matmul.

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 697 fns, 0 structs | 195 effectful]
+# [Alien pure view (python) | 696 fns, 0 structs | 195 effectful]
 # effects: sys-exec=37, spawn=7, pmap=2
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -3257,14 +3257,7 @@ def xal_scan_loop(s: str, i: int, n: int, depth: int, tq: bool, hst: int, hkind:
                             )(al_at(mst_tr, 7))
                     )(al_wrap((pc - 1))) if (al_num_eq(depth, al_wrap((bdepth + 4))) and
                         al_truthy(is_sym) and
-                        (al_equal(tok, "!unique") or
-                            al_equal(tok, "!vec") or
-                            al_equal(tok, "!map") or
-                            al_equal(tok, "!i64-vec") or
-                            al_equal(tok, "!f64-vec") or
-                            al_equal(tok, "!f32-vec") or
-                            al_equal(tok, "!i32-vec") or
-                            al_equal(tok, "!u8-vec")) and
+                        (al_equal(tok, "!unique") or al_equal(tok, "!vec") or al_equal(tok, "!map")) and
                         al_num_eq(al_at(mst_tr, 8), 2)) else mst_tr))
                     return xal_scan_loop(s, e, n, depth, None, 4, hkind, hname, pc, defuns, ldefuns, top_ord, nrefs, nmst)
             elif al_num_eq(hst, 5):
@@ -7335,9 +7328,6 @@ def xal_xif_typ_list_p(xs) -> bool:
         return None
 
 # Validate that an unescaped XIF1 'M' payload parses as one well-formed __xa_struct_meta, __xa_data_meta, __xa_data_base, __xa_type_meta, or __xa_mod_meta form.
-# A __xa_type_meta record must carry its type-parameter list (effect parameters included, as "!e") in slot
-# 3 with exactly `arity` entries, so a record with tparams and target swapped is rejected here rather than
-# reaching the compiler's own interface validation.
 def xal_xif_valid_meta_p(m: str) -> bool:
     r = try_parse_lisp(m)
     if (not al_eq(al_at(r, 0), sym("ok"))):
@@ -7408,33 +7398,14 @@ def xal_xif_valid_meta_p(m: str) -> bool:
                                                     )
                                                 )
                                             ) if al_equal(h, "__xa_data_base") else ((
+                                                al_bool(al_num_eq(xal_list_len(f), 5)) and
                                                 (
+                                                    stringp(nth(1, f)) and
                                                     (
-                                                        (
-                                                            (
-                                                                (
-                                                                    (
-                                                                        al_bool(al_num_eq(xal_list_len(nth(3, f)), nth(2, f)))
-                                                                        if al_truthy(xal_xif_str_list_p(nth(3, f)))
-                                                                        else None
-                                                                    )
-                                                                    if (nth(2, f) >= 0)
-                                                                    else None
-                                                                )
-                                                                if (not f64p(nth(2, f)))
-                                                                else None
-                                                            )
-                                                            if numberp(nth(2, f))
-                                                            else None
-                                                        )
-                                                        if (al_len(nth(1, f)) > 0)
-                                                        else None
+                                                        al_bool((al_len(nth(1, f)) > 0)) and
+                                                        (numberp(nth(2, f)) and (al_bool((not f64p(nth(2, f)))) and al_bool((nth(2, f) >= 0))))
                                                     )
-                                                    if stringp(nth(1, f))
-                                                    else None
                                                 )
-                                                if al_num_eq(xal_list_len(f), 5)
-                                                else None
                                             ) if al_equal(h, "__xa_type_meta") else ((
                                                 (
                                                     (
@@ -11286,7 +11257,7 @@ def xal_run_self_test_t9a_types():
     stub_bare = "(def bare-rest (a &rest xs) nil)"
     stub_pid = "(def ping ((p (pid Msg)) (x (or i64 str))) -> (pid Msg) nil)"
     stub_union = "(def pick ((x (? (or i64 str)))) -> (or i64 str (list i64)) nil)"
-    meta_union = "(__xa_type_meta \"u\" 0 nil (or i64 str))"
+    meta_union = "(__xa_type_meta \"u\" 0 (or i64 str) nil)"
     src_rest = "(def rest-sum ((a i64) &rest (xs (list i64))) -> i64 (+ a (len xs)))\n"
     src_rest2 = "(def rest-sum ((a i64) &rest (xs (list i64))) -> i64 (+ a (len xs) 1))\n"
     src_rest3 = "(def rest-sum ((a i64) &rest (xs (list str))) -> i64 (+ a (len xs)))\n"
@@ -11344,76 +11315,6 @@ def xal_run_self_test_t9a_types():
             return "Self-test failed: xal-iface-header-key missed (or i64 str) -> (or i64 sym) change"
         elif ((not al_truthy(mp1)) or (not al_truthy(mp2)) or al_equal(kp1, kp2)):
             return "Self-test failed: xal-iface-header-key missed (pid i64) -> (pid str) change"
-        else:
-            return xal_run_self_test_t9b_types()
-
-# Verify XIF1 stub validation/serialization, XSG8 arity and uniqueness scanning, and header-key invalidation for the
-# Wave-T9B surface types: effect-parameterized struct/data/type headers and length-indexed vectors, plus a
-# real cross-unit `(type (Handler !e) ...)` alias pulled through the XIF closure by a sibling stub.
-def xal_run_self_test_t9b_types():
-    stub_eff = "(def (route !e) ((r (Router !e)) (x i64)) -> (Router !e) nil)"
-    stub_vecn = "(def lanes ((v (f64-vec 4)) (w (vec i64 3))) -> (u8-vec 2) nil)"
-    stub_uvecn = "(def mut ((v (!f64-vec 4)) (w (!vec i64 3))) -> (!u8-vec 2) nil)"
-    meta_eff = "(__xa_type_meta \"handler\" 1 (\"!e\") (fn (i64) i64 !e))"
-    meta_eff_bad = "(__xa_type_meta \"handler\" 1 (fn (i64) i64 !e) nil)"
-    meta_struct = "(__xa_struct_meta \"router\" 1 ((h (fn (i64) i64 !e))))"
-    src_eff = "(def (route !e) ((r (Router !e)) (x i64)) -> (Router !e) !e r)\n"
-    src_eff2 = "(def (route !e) ((r (Router !io)) (x i64)) -> (Router !e) !e r)\n"
-    src_vecn = "(def lanes ((v (f64-vec 4)) (w (vec i64 3))) -> i64 (f64-vec-len v))\n"
-    src_vecn2 = "(def lanes ((v (f64-vec 8)) (w (vec i64 3))) -> i64 (f64-vec-len v))\n"
-    src_vecn3 = "(def lanes ((v (f64-vec 4)) (w (vec i64 3))) -> i64 (fx+ 1 (f64-vec-len v)))\n"
-    src_uvecn = "(def mut ((v (!f64-vec 4)) (x i64)) -> i64 (f64-vec-len v))\n"
-    src_struct = "(struct (Router !e) (h (fn (i64) i64 !e)))\n"
-    src_struct2 = "(struct (Router !e) (h (fn (i64) i64 !e)) (nm str))\n"
-    xif_txt = ("XIF1\nT route lanes mut\n" + "M " + meta_eff + "\n" + "M " + meta_struct + "\n" + "S route 2 " + stub_eff + "\n" + "S lanes 2 " + stub_vecn + "\n" + "S mut 2 " + stub_uvecn + "\n")
-    df_eff = al_at(xal_scan_sigs(src_eff), 0)
-    df_vecn = al_at(xal_scan_sigs(src_vecn), 0)
-    imap_h = map_put(map_put(map_put({}, 0, [["handler"], [meta_eff], None]), 1, [None, None, [["use-h", 2, "(def (use-h !e) ((f (Handler !e)) (x i64)) -> i64 !e nil)"]]]), 2, [None, None, None])
-    ictx_h = xal_xif_context(imap_h, 3, {})
-    txt_h = xal_xif_text_for(2, bytes_concat([bytes_u32(5), "use-h"]), "", "", ictx_h)
-    uq_uvecn = al_at(xal_scan_sigs(src_uvecn), 8)
-    rec, perr = xal_xif_parse(xif_txt)
-    if al_truthy(perr):
-        return ("Self-test failed: T9B interface parse: " + perr)
-    elif (not (al_truthy(xal_xif_valid_stub_p("route", stub_eff)) and
-        al_truthy(xal_xif_valid_stub_p("lanes", stub_vecn)) and
-        al_truthy(xal_xif_valid_stub_p("mut", stub_uvecn)) and
-        al_truthy(xal_xif_valid_meta_p(meta_eff)) and
-        al_truthy(xal_xif_valid_meta_p(meta_struct)))):
-        return "Self-test failed: XIF1 rejected a T9B effect-parameterized / length-indexed stub or meta"
-    elif al_truthy(xal_xif_valid_meta_p(meta_eff_bad)):
-        return "Self-test failed: XIF1 accepted a __xa_type_meta with tparams and target swapped"
-    elif ((string_find(txt_h, ("(xif-meta " + (meta_eff + ")")), 0) < 0) or
-        (string_find(txt_h, "(xif-sig \"use-h\" 2 ", 0) < 0)):
-        return "Self-test failed: XIF closure did not pull the cross-unit (type (Handler !e) ...) alias meta"
-    elif (not (al_num_eq(xal_list_len(al_at(rec, 2)), 3) and
-        al_equal(al_at(head(al_at(rec, 2)), 0), "route") and
-        al_num_eq(al_at(head(al_at(rec, 2)), 1), 2) and
-        al_equal(al_at(head(al_at(rec, 2)), 2), stub_eff))):
-        return "Self-test failed: XIF1 did not round-trip the T9B effect-parameterized stub"
-    elif (not (al_num_eq(al_map_get_or(df_eff, "route", -1), 2) and
-        al_num_eq(al_map_get_or(df_vecn, "lanes", -1), 2))):
-        return "Self-test failed: XSG8 sig scan miscounted (Router !e) / (f64-vec N) parameters"
-    elif (not al_num_eq(al_map_get_or(uq_uvecn, "mut", -1), 1)):
-        return "Self-test failed: XSG8 sig scan lost the unique mask of a (!f64-vec N) parameter"
-    else:
-        ke1, me1 = xal_iface_header_key(src_eff, "e1")
-        ke2, me2 = xal_iface_header_key(src_eff2, "e2")
-        kv1, mv1 = xal_iface_header_key(src_vecn, "v1")
-        kv2, mv2 = xal_iface_header_key(src_vecn2, "v2")
-        kv3, mv3 = xal_iface_header_key(src_vecn3, "v3")
-        ks1, ms1 = xal_iface_header_key(src_struct, "s1")
-        ks2, ms2 = xal_iface_header_key(src_struct2, "s2")
-        if ((not al_truthy(me1)) or (not al_truthy(me2)) or al_equal(ke1, ke2)):
-            return "Self-test failed: xal-iface-header-key missed (Router !e) -> (Router !io) change"
-        elif ((not al_truthy(mv1)) or (not al_truthy(mv2)) or al_equal(kv1, kv2)):
-            return "Self-test failed: xal-iface-header-key missed (f64-vec 4) -> (f64-vec 8) change"
-        elif (not (al_truthy(mv3) and al_equal(kv1, kv3) and (not al_equal(kv1, "v1")))):
-            return "Self-test failed: xal-iface-header-key changed on a length-indexed body-only edit"
-        elif (not al_truthy(ms1)):
-            return "Self-test failed: xal-iface-header-key treated an (struct (Name !e) ...) unit as interface-free"
-        elif ((not al_truthy(ms2)) or al_equal(ks1, ks2)):
-            return "Self-test failed: xal-iface-header-key missed an effect-parameterized struct field change"
         else:
             return None
 

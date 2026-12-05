@@ -106,11 +106,11 @@
 
   (struct GirKernel
     (name str)
-    (params (list GirParam))
+    (params (list any))
     (bx i64)
     (by i64)
     (bz i64)
-    (smem (list GirSmem))
+    (smem (list any))
     (aliases (list (pair str str)))
     (checked bool)
     (body (list any)))
@@ -124,21 +124,26 @@
   (def smem-align8 ((off i64)) -> i64
     (fxand (fx+ off 7) -8))
 
-  ;; Accumulates the padded shared memory end offset across GirSmem declarations.
-  (def- smem-bytes-loop ((xs (list GirSmem)) (acc i64)) -> i64
+  ;; Accumulates the padded shared memory end offset, or -1 for an invalid layout.
+  (def- smem-bytes-loop ((xs (list any)) (acc i64)) -> i64
     (if (null xs)
       acc
       (let* ((s (car xs))
-             (sz (fx* (girsmem-count s) (ty-bytes (girsmem-elem-ty s)))))
-        (smem-bytes-loop (cdr xs) (fx+ (smem-align8 acc) sz)))))
+             (count (girsmem-count s))
+             (width (ty-bytes (girsmem-elem-ty s))))
+        (if (or (fx<= count 0) (fx<= width 0) (fx> acc 1152921504606846968))
+          -1
+          (let ((end (+ (smem-align8 acc) (* count width))))
+            (if (> end 1152921504606846975)
+              -1
+              (smem-bytes-loop (cdr xs) end)))))))
 
-  ;; Returns the shared memory bytes kernel k occupies, including the padding that
-  ;; aligns each array to 8 bytes (what ptxas reports and the launch must reserve).
+  ;; Returns the aligned `.shared` layout size, or -1 for invalid counts or overflow.
   (def gir-smem-bytes ((k GirKernel)) -> i64
     (smem-bytes-loop (girkernel-smem k) 0))
 
   ;; Searches a parameter list for a GirParam matching name, returning it or nil.
-  (def- find-param-loop ((ps (list GirParam)) (name str)) -> any
+  (def- find-param-loop ((ps (list any)) (name str)) -> any
     (if (null ps)
       nil
       (let ((p (car ps)))
@@ -151,7 +156,7 @@
     (find-param-loop (girkernel-params k) name))
 
   ;; Searches a shared memory list for a GirSmem matching name, returning it or nil.
-  (def- find-smem-loop ((ss (list GirSmem)) (name str)) -> any
+  (def- find-smem-loop ((ss (list any)) (name str)) -> any
     (if (null ss)
       nil
       (let ((s (car ss)))
@@ -337,7 +342,7 @@
       ((pairp val)
         (cat "(u64 " (str (num/u64-lo val)) " " (str (num/u64-hi val)) ")"))
       ((eq ty 'bool)
-        (if (or (eq val t) (and (numberp val) (not (fx= val 0)))) "t" "nil"))
+        (if (or (eq val t) (and (numberp val) (not (= val 0)))) "t" "nil"))
       (t (str val))))
 
   ;; Formats an IR expression node into canonical S-expression text.
@@ -377,9 +382,11 @@
 
   ;; Builds an indentation string of n spaces.
   (def- make-indent ((n i64) (acc str)) -> str
-    (if (fx<= n 0)
-      acc
-      (make-indent (fx- n 1) (cat acc " "))))
+    (let ((pad64 "                                                                "))
+      (cond
+        ((fx<= n 0) acc)
+        ((fx<= n 64) (if (fx= (len acc) 0) (sub pad64 0 n) (cat acc (sub pad64 0 n))))
+        (t (make-indent (fx- n 64) (cat acc pad64))))))
 
   ;; Formats a list of IR statements joined by newlines at the given indentation depth.
   (def- fmt-stmts ((ss (list any)) (indent i64) (acc (list str))) -> str
@@ -441,7 +448,7 @@
         (t (cat pad "(unknown-stmt " (str tag) ")")))))
 
   ;; Formats a list of GirParam declarations into canonical S-expression text.
-  (def- fmt-params ((ps (list GirParam)) (acc (list str))) -> str
+  (def- fmt-params ((ps (list any)) (acc (list str))) -> str
     (if (null ps)
       (cat "(" (string-join (reverse acc) " ") ")")
       (let* ((p (car ps))
@@ -449,7 +456,7 @@
         (fmt-params (cdr ps) (cons s acc)))))
 
   ;; Formats a list of GirSmem declarations into canonical S-expression text.
-  (def- fmt-smems ((ss (list GirSmem)) (acc (list str))) -> str
+  (def- fmt-smems ((ss (list any)) (acc (list str))) -> str
     (if (null ss)
       (cat "(" (string-join (reverse acc) " ") ")")
       (let* ((m (car ss))

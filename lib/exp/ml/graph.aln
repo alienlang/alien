@@ -267,6 +267,13 @@
       ((scalar-eq-f64-p (car xs) target) (list-all-eq-f64-p (cdr xs) target))
       (t nil)))
 
+  ;; Checks directly in a contiguous pvec whether all n elements equal target (early-exits on first mismatch).
+  (def- pvec-all-eq-f64-p ((pv any) (i i64) (n i64) (target f64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((scalar-eq-f64-p (pvec-ref pv i) target) (pvec-all-eq-f64-p pv (fx+ i 1) n target))
+      (t nil)))
+
   ;; Returns t iff node represents a constant tensor whose elements all equal target.
   (def- node-all-const-f64-p ((nd MlNode) (nodes-pv any) (target f64)) -> bool
     (let ((k (mlnode-kind nd))
@@ -275,8 +282,12 @@
         ((eq k 'const)
          (let ((ct (mlnode-const-tensor nd)))
            (if (and (ten/tensor-p ct) (ten/tensor-is-pure-p ct))
-             (let ((vals (ten/tensor-to-list ct)))
-               (and (not (null vals)) (list-all-eq-f64-p vals target)))
+             (if (and (ten/tensor-contiguous-p ct) (fx= (ten/tensor-offset ct) 0))
+               (let* ((pv (car (cdr (ten/tensor-storage ct))))
+                      (n (ten/tensor-numel ct)))
+                 (and (fx> n 0) (pvec-all-eq-f64-p pv 0 n target)))
+               (let ((vals (ten/tensor-to-list ct)))
+                 (and (not (null vals)) (list-all-eq-f64-p vals target))))
              nil)))
         ((and (eq k 'op) (eq op 'fill))
          (let ((attrs (mlnode-attrs nd)))

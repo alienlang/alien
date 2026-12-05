@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T9B review H2/M3: joining (vec i64 4) with (vec i64) keeps the element type i64 and drops only the
-;; length index, so the result is still rejected against an unrelated element type.
-(def bad ((c bool) (v (vec i64 4)) (w (vec i64))) -> (vec str) (let ((x (if c v w))) x))
-
-(def main () -> i64 0)

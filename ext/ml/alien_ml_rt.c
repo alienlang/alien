@@ -2291,7 +2291,7 @@ static bool handle_line(RtState *st, int fd, char *line) {
             return true;
         }
         if (W != pg->world_size) {
-            send_err(fd, req_id, 0, "ERR_INVALID_ARG", "DIST_ALL_TO_ALL_V split count mismatch");
+            send_err(fd, req_id, 0, "ERR_INVALID_ARG", "DIST_ALL_TO_ALL_V split count does not match world_size");
             return true;
         }
         if (!rt_dist_all_to_all_v(st, pg_id, seq_num, in_h, W, ss, rs, &out_h, errcode, errbuf, sizeof(errbuf))) {
@@ -2887,16 +2887,43 @@ static bool handle_line(RtState *st, int fd, char *line) {
             send_err(fd, req_id, 0, "ERR_PARSE", "KERNEL_LIST takes no args");
             return true;
         }
-        static char klist_buf[RT_MAX_KERNELS * 144 + 16];
+        /* Each loaded PTX kernel contributes the legacy `name=kid` token (parsed by
+         * rt-kernel-list) followed by a full signature token
+         *   @kid:nparams:bx:by:bz:smem:aliases:code_sha:name
+         * where nparams counts the .entry params including a checked-mode error flag (-1 when
+         * unknown), aliases is the alias count followed by `,ro.mut` per declared pair, and
+         * code_sha is the sha256 of the loaded PTX text. The name goes last so any non-space
+         * byte in it stays unambiguous. A by-name cache (exec_rt) must match the whole
+         * signature, so a same-named checked, custom, or differently shaped kernel can never
+         * stand in for the kernel it expects. */
+#define RT_KLIST_ENTRY_MAX 640
+        static char klist_buf[RT_MAX_KERNELS * RT_KLIST_ENTRY_MAX + 16];
         size_t pos = 0;
         klist_buf[0] = '\0';
         for (int i = 1; i < RT_MAX_KERNELS; ++i) {
-            if (st->kernels[i].in_use && st->kernels[i].is_ptx && st->kernels[i].name[0] != '\0') {
-                int w = snprintf(klist_buf + pos, sizeof(klist_buf) - pos,
-                                 "%s%s=%d", pos == 0 ? "" : " ", st->kernels[i].name, i);
-                if (w > 0 && pos + (size_t)w < sizeof(klist_buf)) pos += (size_t)w;
+            const RtKernel *k = &st->kernels[i];
+            if (!k->in_use || !k->is_ptx || k->name[0] == '\0') continue;
+            char al[16 + RT_MAX_ALIASES * 24];
+            int ap = snprintf(al, sizeof(al), "%d", k->naliases);
+            for (int a = 0; a < k->naliases && a < RT_MAX_ALIASES && ap > 0 && (size_t)ap < sizeof(al); ++a) {
+                int aw = snprintf(al + ap, sizeof(al) - (size_t)ap, ",%d.%d",
+                                  k->aliases[a].ro_idx, k->aliases[a].mut_idx);
+                if (aw < 0) break;
+                ap += aw;
             }
+            int w = snprintf(klist_buf + pos, sizeof(klist_buf) - pos,
+                             "%s%s=%d @%d:%d:%" PRIu32 ":%" PRIu32 ":%" PRIu32 ":%" PRIu32 ":%s:%s:%s",
+                             pos == 0 ? "" : " ", k->name, i, i, k->ptx_nparams,
+                             k->bx, k->by, k->bz, k->smem_bytes, al, k->code_sha, k->name);
+            if (w < 0 || pos + (size_t)w >= sizeof(klist_buf)) {
+                /* Never send a truncated (and possibly misnumbered) entry. */
+                klist_buf[pos] = '\0';
+                send_err(fd, req_id, 0, "ERR_INTERNAL", "KERNEL_LIST overflow");
+                return true;
+            }
+            pos += (size_t)w;
         }
+#undef RT_KLIST_ENTRY_MAX
         send_ok(fd, req_id, klist_buf);
         return true;
     }

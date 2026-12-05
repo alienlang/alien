@@ -61,11 +61,11 @@
   (def- seen-inc ((seen (map i64 i64)) (tok i64)) -> (map i64 i64)
     (put seen tok (fx+ (map-get-or seen tok 0) 1)))
 
-  ;; Return the idx-th element of an f64 list (0-based), assuming 0 <= idx < len(xs).
-  (def- f64-list-nth ((xs (list f64)) (idx i64)) -> f64
-    (if (fx<= idx 0)
-      (car xs)
-      (f64-list-nth (cdr xs) (fx- idx 1))))
+  ;; Read a drafted token's target and draft masses in a single walk of the equally sized rows.
+  (def- token-prob-pair ((ps (list f64)) (qs (list f64)) (idx i64)) -> (pair f64 f64)
+    (if (fx= idx 0)
+      (cons (car ps) (car qs))
+      (token-prob-pair (cdr ps) (cdr qs) (fx- idx 1))))
 
   ;; Return t iff any non-empty stop string occurs in generated text.
   (def- stop-strings-hit-p ((gen-text str) (stops (list str))) -> bool
@@ -333,8 +333,9 @@
                  (temp (samp/samplingconfig-temperature cfg))
                  (accept-p (if (f64= temp 0.0)
                              (fx= x-i (samp/probs-argmax p-i))
-                             (let ((px (f64-list-nth p-i x-i))
-                                   (qx (f64-list-nth q-i x-i)))
+                             (let* ((pq (token-prob-pair p-i q-i x-i))
+                                    (px (car pq))
+                                    (qx (cdr pq)))
                                (and (f64> px 0.0) (f64> qx 0.0)
                                     (or (num/f64-ge px qx)
                                         (f64< (samp/philox-uniform-key rng 2 i) (f64/ px qx))))))))
@@ -441,13 +442,14 @@
                  (d-toks (at dp 1))
                  (d-probs (at dp 2))
                  (d-cnt (len d-toks))
-                 (drafted-count2 (fx+ drafted-count d-cnt))
-                 (verify-toks (cons cur-tok d-toks))
-                 (verify-pos (iota-range-loop kv-n (fx+ d-cnt 1) nil))
-                 (tr (call-stepper-step target t-st verify-toks verify-pos)))
+                 (tr (if (fx> d-cnt (fx- 1152921504606846975 drafted-count))
+                       (cons 'err "spec-decode: drafted token count exceeds fixnum range")
+                       (call-stepper-step target t-st (cons cur-tok d-toks)
+                                          (iota-range-loop kv-n (fx+ d-cnt 1) nil)))))
             (if (not (eq (car tr) 'ok))
               tr
-              (let* ((t-st1 (car (cdr tr)))
+              (let* ((drafted-count2 (fx+ drafted-count d-cnt))
+                     (t-st1 (car (cdr tr)))
                      (t-logits (cdr (cdr tr)))
                      (vr (verify-draft-loop draft d-st1 target t-st1 cfg rng round kv-n
                                             1 d-toks d-probs t-logits
@@ -493,6 +495,8 @@
          (cons 'err "spec-decode: prompt token id out of range"))
         ((fx< max-new 0)
          (cons 'err "spec-decode: max_new must be >= 0"))
+        ((fx> max-new (fx- 1152921504606846975 (len prompt-ids)))
+         (cons 'err "spec-decode: prompt plus output budget exceeds fixnum KV positions"))
         ((and (not (null gram)) (not (fx= (samp/grammarstate-vocab-size gram) dv)))
          (cons 'err "spec-decode: grammar vocab_size mismatch"))
         ((and (active-stop-strings-p (samp/samplingconfig-stop-strings cfg))
