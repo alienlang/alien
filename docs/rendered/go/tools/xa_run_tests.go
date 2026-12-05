@@ -2807,6 +2807,8 @@ func xrtFmtCheckFiles(repoRoot any) any {
 		"tests/exp_asn1_scale_test.aln",
 		"tests/exp_sketch_test.aln",
 		"tests/exp_sketch_scale_test.aln",
+		"tests/exp_mime_test.aln",
+		"tests/exp_mime_scale_test.aln",
 	}
 	return append(
 		srcFs,
@@ -3295,6 +3297,14 @@ func xrtWave1Jobs(cfg any, irvLog any) any {
 			"exp-sketch-test",
 			"",
 			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"sketch"}),
+			envS,
+			wd,
+			nil,
+		),
+		xrtCmdJob(
+			"exp-mime-test",
+			"",
+			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"mime"}),
 			envS,
 			wd,
 			nil,
