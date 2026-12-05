@@ -1331,6 +1331,17 @@
 (def xa-air-rt-target-apple-p (target)
   (not (null (xa-air-rt-in-list-p "apple" (xa-air-rt-target-chain target)))))
 
+;; True when lowering for AArch64: the ISA string "aarch64", an AArch64 target descriptor (the multi-target --out-obj
+;; path passes descriptors), or an AArch64 triple. Drives `(arch-id)`, so every per-ISA flag picks the right value.
+(def xa-air-rt-target-a64-p (target)
+  (cond
+    ((equal target "aarch64") t)
+    ((and (pairp target) (fx>= (xa-list-len target) 8)) (equal (xa-tgt-isa target) "aarch64"))
+    ((stringp target)
+     (let ((td (xa-tgt-lookup target)))
+       (and (not (null td)) (equal (xa-tgt-isa td) "aarch64"))))
+    (t nil)))
+
 ;; Maps a Linux syscall name to its Apple PAL compatibility bridge routine when lowering for Darwin/iOS.
 (def xa-air-rt-apple-sys-pal-name (sname)
   (cond
@@ -2531,7 +2542,7 @@
               (error (cdr fr))
               (xa-air-rt-apply-k-val (cons (cdr fr) "f64") kstk st))))
          ((equal hd "arch-id")
-          (let ((aid (if (equal (xa-air-rt-st-target st) "aarch64") 1 0)))
+          (let ((aid (if (xa-air-rt-target-a64-p (xa-air-rt-st-target st)) 1 0)))
             (xa-air-rt-apply-k-val (cons (list 'imm-i aid) "i64") kstk st)))
          ((equal hd "alloca")
           (let ((sz (nth 1 form)))

@@ -1,0 +1,302 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/ws6_obj_parity_test.aln -- Static ELF vs --out-obj parity on x86-64 and AArch64 (BigInt
+;;; literal roots, catch-return block labels, Wave-T9A &rest lambdas, runtime-first f64 quote init, (arch-id) under
+;;; target descriptors, quoted constants that differ only by +-inf vs the symbols inf/-inf) plus compiler unit checks
+;;; for numeric-label .o encoding and the AIR data printer (+-inf literals, the NaN `(nan-at ...)` trailer), the Apple
+;;; openat flag bridge evaluated in alien-air-eval for every Apple target, and native vs AIR-text data parity.
+;;; Usage: [BUILD=build] [ALIEN_A64_CC="<aarch64 cc command>"] [ALIEN_A64_SYSROOT=<dir>] \
+;;;        ./tests/multi_target/ws6_obj_parity_test.aln
+
+(import exp.str :as s)
+(import exp.sh :as sh)
+
+;; Return a non-empty environment variable value or fallback when unset or empty.
+(def- env-nonempty ((name str) (fallback any)) -> any !exec
+  (let ((v (sh/getenv name)))
+    (if (and (stringp v) (fx> (len v) 0)) v fallback)))
+
+;; Print [PASS] or [FAIL] for one named check and return the updated failure count.
+(def- chk ((ok any) (label str) (fail i64)) -> i64 !io
+  (if ok
+    (progn (print (cat "[PASS] " label)) fail)
+    (progn (print (cat "[FAIL] " label)) (fx+ fail 1))))
+
+;; Print a [SKIP] line naming the check and the missing tool, leaving the failure count unchanged.
+(def- skip ((label str) (tool str) (fail i64)) -> i64 !io
+  (progn (print (cat "[SKIP] " label ": " tool " not found")) fail))
+
+;; Probe program: every part once broke an --out-obj / --link-exe build while the static ELF build passed (BigInt
+;; literal -> undefined rt_cstr_to_num, catch-return -> numeric block label crash, direct &rest lambda -> arity error,
+;; 17-digit f64 constants -> init-order segfault, AArch64 readdir/append-file O_* flags from the x86-64 arch-id), or
+;; broke every build (p-q: constants differing only by +-inf vs the symbols inf/-inf shared one data label).
+(def- probe-src () -> str
+  (cat
+    "(def p-big ((k i64)) -> any (+ k 18446744073709551615))\n"
+    "(def p-catch () !try\n"
+    "  (list (catch-return (return-val 5))\n"
+    "        (catch-return (let ((r (xa-try (lambda () (catch-return (return-val 5)))))) (return-val 9)))))\n"
+    "(def p-rest ()\n"
+    "  (let ((f (lambda (&rest xs) (len xs))))\n"
+    "    (list ((lambda (&rest xs) (len xs)) 1 2 3) (f 1 2) (apply (lambda (&rest xs) xs) (list 4 5))\n"
+    "          ((lambda (a &rest xs) (list a xs)) 1 2 3))))\n"
+    "(def p-f64 ()\n"
+    "  (list (f64->str (f64 9007199254740993)) (f64->str (f64 18014398509481987))\n"
+    "        (f64->str (f64 -38685626227668137885564929)) (f64->str 0.1)))\n"
+    "(def p-q ()\n"
+    "  (list (symbolp (nth 1 '(1.5 inf))) (f64p (nth 1 '(1.5 1e999))) (f64p (car '(-1e999 y))) (symbolp (car '(-inf y)))\n"
+    "        (symbolp (vec-ref #(1.5 inf) 1)) (f64p (vec-ref #(1.5 1e999) 1))))\n"
+    "(def p-names (xs acc) (if (null xs) acc (p-names (cdr xs) (if (> (len (car xs)) 0) (+ acc 1) acc))))\n"
+    "(def p-dir ((dir str)) (!io !fs-ro !fs-rw !exec !try)\n"
+    "  (let* ((_m (sys-mkdir dir))\n"
+    "         (_a (write-file (cat dir \"/a\") \"1\"))\n"
+    "         (_b (write-file (cat dir \"/b\") \"2\"))\n"
+    "         (_l (sys-exec (list \"/bin/ln\" \"-s\" (cat dir \"/a\") (cat dir \"/lnk\")) \"\"))\n"
+    "         (names (sys-readdir dir))\n"
+    "         (app (vec-ref (xa-try (lambda () (append-file (cat dir \"/lnk\") \"x\"))) 0))\n"
+    "         (body (read-file (cat dir \"/a\")))\n"
+    "         (_r (sys-exec (list \"/bin/rm\" \"-rf\" dir) \"\")))\n"
+    "    (list (len names) (p-names names 0) app body)))\n"
+    "(def main () (!io !fs-ro !fs-rw !exec !try)\n"
+    "  (list (p-big 1) (p-catch) (p-rest) (p-f64) (p-q) (p-dir (cat \"/tmp/ws6_probe_\" (str (sys-time-ns))))))\n"
+    "(def xa-cli-main () (!io !fs-ro !fs-rw !exec !try) (print (main)))\n"))
+
+;; The probe's exact output, identical for the static ELF (`--call main`) and every linked object build.
+(def- probe-expected () -> str
+  (cat "(18446744073709551616 (5 9) (3 2 (4 5) (1 (2 3))) "
+       "(\"9.007199254740992e+15\" \"1.8014398509481988e+16\" \"-3.868562622766814e+25\" \"0.1\") (t t t t t t) "
+       "(3 3 err \"1\"))"))
+
+;; Run argv and return trimmed stdout when it exits 0, else a FAIL marker carrying the exit code and stderr tail.
+(def- run-out ((argv (list str))) -> str (!fs-ro !exec)
+  (let ((r (sh/exec-timeout 300 nil argv "")))
+    (if (fx= (at r 0) 0)
+      (s/trim (at r 1))
+      (cat "<rc=" (str (at r 0)) " " (s/trim (at r 2)) ">"))))
+
+;; Split a whitespace-separated command string from the environment into argv words.
+(def- split-words ((cmd str)) -> (list str)
+  (s/split-ws cmd))
+
+;; Group 1: x86-64 static ELF and --out-obj linked with the host C compiler must print the same probe output.
+(def- run-x64-group ((alien str) (src str) (tdir str) (fail i64)) -> i64 (!io !fs-ro !exec)
+  (let* ((st (sh/path-join tdir "x64_static"))
+         (o (sh/path-join tdir "x64.o"))
+         (exe (sh/path-join tdir "x64_obj_exe"))
+         (rs (sh/exec-cmd (list alien "--out-elf" st "--file" src) ""))
+         (out-s (if (fx= (at rs 0) 0) (run-out (list st "--call" "main")) "<static build failed>"))
+         (f1 (chk (equal out-s (probe-expected)) (cat "x86-64 static ELF probe output (got " out-s ")") fail))
+         (ro (sh/exec-cmd (list alien "--target" "x86-64-linux" "--out-obj" o "--file" src) ""))
+         (f2 (chk (fx= (at ro 0) 0) (cat "x86-64 --out-obj compiles the probe " (s/trim (at ro 2))) f1))
+         (cc (sh/which "cc")))
+    (if (null cc)
+      (skip "x86-64 .o link + run parity" "cc" f2)
+      (let* ((rl (sh/exec-cmd (list cc o "-o" exe "-pthread") ""))
+             (out-o (if (fx= (at rl 0) 0) (run-out (list exe)) (cat "<link failed " (s/trim (at rl 2)) ">"))))
+        (chk (equal out-o (probe-expected)) (cat "x86-64 .o linked exe matches static output (got " out-o ")") f2)))))
+
+;; Group 2: AArch64 static ELF and --out-obj (cross-linked when a toolchain is configured) under qemu-aarch64.
+(def- run-a64-group ((alien str) (src str) (tdir str) (fail i64)) -> i64 (!io !fs-ro !exec)
+  (let* ((st (sh/path-join tdir "a64_static"))
+         (o (sh/path-join tdir "a64.o"))
+         (exe (sh/path-join tdir "a64_obj_exe"))
+         (ro (sh/exec-cmd (list alien "--target" "aarch64-linux" "--out-obj" o "--file" src) ""))
+         (f1 (chk (fx= (at ro 0) 0) (cat "aarch64 --out-obj compiles the probe " (s/trim (at ro 2))) fail))
+         (qemu (sh/find-qemu-aarch64)))
+    (if (null qemu)
+      (skip "aarch64 static + .o probe runs" "qemu-aarch64" f1)
+      (let* ((rs (sh/exec-cmd (list alien "--target" "aarch64-linux" "--out-elf" st "--file" src) ""))
+             (out-s (if (fx= (at rs 0) 0) (run-out (list qemu st "--call" "main")) "<static build failed>"))
+             (f2 (chk (equal out-s (probe-expected)) (cat "aarch64 static ELF probe output (got " out-s ")") f1))
+             (env-cc (env-nonempty "ALIEN_A64_CC" nil))
+             (gnu-cc (if (null env-cc) (sh/which "aarch64-linux-gnu-gcc") nil))
+             (cc-argv (cond ((not (null env-cc)) (split-words env-cc)) ((not (null gnu-cc)) (list gnu-cc)) (t nil)))
+             (sysroot (env-nonempty "ALIEN_A64_SYSROOT" (if (null gnu-cc) nil "/usr/aarch64-linux-gnu"))))
+        (if (null cc-argv)
+          (skip "aarch64 .o cross-link + run parity" "ALIEN_A64_CC / aarch64-linux-gnu-gcc" f2)
+          (let* ((rl (sh/exec-cmd (append cc-argv (list o "-o" exe "-pthread")) ""))
+                 (run-argv (if (null sysroot) (list qemu exe) (list qemu "-L" sysroot exe)))
+                 (out-o (if (fx= (at rl 0) 0) (run-out run-argv) (cat "<link failed " (s/trim (at rl 2)) ">"))))
+            (chk (equal out-o (probe-expected)) (cat "aarch64 .o linked exe matches static output (got " out-o ")")
+              f2)))))))
+
+;; Unit program appended to the assembled compiler: (arch-id) under descriptors, numeric-label .o encodings on both
+;; ISAs (direct PC-relative words, no relocation), the AIR data printer's round-trippable +-inf spelling and NaN
+;; `(nan-at ...)` trailer (print, parse, reject malformed trailers). Before any check it writes the lowered Apple
+;; openat bridge modules into `tdir`, so a failing unit check cannot mask run-apple-group.
+(def- unit-main-src ((tdir str)) -> str
+  (cat
+    "\n(def ws6-u8 (bs i) (if (vecp bs) (vec-ref bs i) (nth i bs)))\n"
+    "(def ws6-req (ok what) (if ok t (error (cat \"WS6 unit check failed: \" what))))\n"
+    "(def ws6-dir () " (format-sexp tdir) ")\n"
+    "(def ws6-nan-p (x) (and (f64p x) (not (f64= x x))))\n"
+    "(def ws6-find-rt (rs nm) (cond ((null rs) nil) ((equal (nth 1 (car rs)) nm) (car rs)) (t (ws6-find-rt (cdr rs) nm))))\n"
+    "(def ws6-apple-mod (tname)\n"
+    "  (let* ((td (xa-tgt-lookup tname))\n"
+    "         (ps (xa-air-rt-pal-routines))\n"
+    "         (stub (car (parse-lisp (cat \"(routine \\\"rt_pal_open\\\" ((path i64) (pal_flags i64) (mode i64)) -> (i64) \"\n"
+    "                                     \"(tailcall \\\"rt_pal_map_open_flags\\\" pal_flags))\"))))\n"
+    "         (fns (list (xa-air-rt-lower-routine (ws6-find-rt ps \"rt_pal_sys_openat\") td)\n"
+    "                    (xa-air-rt-lower-routine stub td)\n"
+    "                    (xa-air-rt-lower-routine (ws6-find-rt ps \"rt_pal_map_open_flags\") td))))\n"
+    "    (xa-air-print-mod (xa-air-mk-mod \"ws6_apple\" nil fns nil))))\n"
+    "(def ws6-bad-p (src) (null (car (xa-air-parse-str src))))\n"
+    "(def main () (!io !try !fs-ro !fs-rw)\n"
+    "  (let* ((_w1 (write-file (cat (ws6-dir) \"/ws6_apple_darwin.air\") (ws6-apple-mod \"aarch64-apple-darwin\")))\n"
+    "         (_w2 (write-file (cat (ws6-dir) \"/ws6_apple_ios.air\") (ws6-apple-mod \"aarch64-apple-ios\")))\n"
+    "         (_w3 (write-file (cat (ws6-dir) \"/ws6_apple_ios_sim.air\") (ws6-apple-mod \"aarch64-apple-ios-sim\")))\n"
+    "         (tl (xa-tgt-lookup \"aarch64-linux\"))\n"
+    "         (td (xa-tgt-lookup \"aarch64-apple-darwin\"))\n"
+    "         (tx (xa-tgt-lookup \"x86-64-linux\"))\n"
+    "         (_1 (ws6-req (and (xa-air-rt-target-a64-p tl) (xa-air-rt-target-a64-p td) (xa-air-rt-target-a64-p \"aarch64\")\n"
+    "                           (xa-air-rt-target-a64-p \"aarch64-linux\") (not (xa-air-rt-target-a64-p tx))\n"
+    "                           (not (xa-air-rt-target-a64-p \"x86-64\")) (not (xa-air-rt-target-a64-p nil)))\n"
+    "               \"xa-air-rt-target-a64-p\"))\n"
+    "         (rf (car (parse-lisp \"(routine \\\"ws6_aid\\\" () -> (i64) (ret (arch-id)))\")))\n"
+    "         (pa (xa-air-print-fn (xa-air-rt-lower-routine rf tl)))\n"
+    "         (px (xa-air-print-fn (xa-air-rt-lower-routine rf tx)))\n"
+    "         (_2 (ws6-req (and (fx>= (string-find pa \"(i 1)\" 0) 0) (fx>= (string-find px \"(i 0)\" 0) 0))\n"
+    "               (cat \"arch-id under descriptors: \" pa \" / \" px)))\n"
+    "         (ab (xa-be-a64-emit-obj-bundle (list (list 'lbl \"f\") (list 'adr-lbl 0 7) (list 'nop) (list 'lbl 7) (list 'ret))\n"
+    "               nil 0 nil nil tl nil))\n"
+    "         (at0 (nth 7 ab))\n"
+    "         (_3 (ws6-req (and (null (nth 10 ab)) (fx= (ws6-u8 at0 0) 96) (fx= (ws6-u8 at0 1) 0) (fx= (ws6-u8 at0 2) 0)\n"
+    "                           (fx= (ws6-u8 at0 3) 16) (fx= (ws6-u8 at0 4) 31) (fx= (ws6-u8 at0 7) 213))\n"
+    "               (cat \"a64 numeric-label adr: \" (str (nth 10 ab)) \" \" (str at0))))\n"
+    "         (xb (xa-emit-x64-obj-bundle (list (list 0 \"f\") (list 15 0 7) (list 21) (list 0 7) (list 21)) nil 0 nil nil nil))\n"
+    "         (xt (nth 7 xb))\n"
+    "         (_4 (ws6-req (and (null (nth 10 xb)) (equal xt (list 72 141 5 1 0 0 0 195 195)))\n"
+    "               (cat \"x64 numeric-label lea-rip: \" (str (nth 10 xb)) \" \" (str xt))))\n"
+    "         (m (xa-air-mk-mod \"ws6m\" (list (list \"ws6_fi\" \"f64\" 1e999) (list \"ws6_fn\" \"f64\" -1e999)\n"
+    "                                         (list \"ws6_fq\" \"pair\" (list 1.5 (cons 1e999 \"s\") (vec -1e999 2.5))))\n"
+    "              nil nil))\n"
+    "         (ps (xa-air-print-mod m))\n"
+    "         (pr (xa-air-parse-str ps))\n"
+    "         (_5 (ws6-req (and (fx>= (string-find ps \"(data ws6_fi f64 1e999)\" 0) 0)\n"
+    "                           (fx>= (string-find ps \"(data ws6_fn f64 -1e999)\" 0) 0)\n"
+    "                           (fx>= (string-find ps \"(1.5 (1e999 . \\\"s\\\") #(-1e999 2.5))\" 0) 0)\n"
+    "                           (car pr) (equal (xa-air-print-mod (cdr pr)) ps)\n"
+    "                           (equal (xa-air-fmt-data-payload (list 1.5 \"inf\" 'inf)) \"(1.5 \\\"inf\\\" inf)\"))\n"
+    "               (cat \"AIR +-inf data printer: \" ps)))\n"
+    "         (nan (f64 \"nan\"))\n"
+    "         (np (list 1.5 nan 1e999 (vec nan 2.5) (cons nan 'nan)))\n"
+    "         (nt (xa-air-fmt-data-payload np))\n"
+    "         (ns (xa-air-print-mod (xa-air-mk-mod \"ws6n\" (list (list \"ws6_nq\" \"pair\" np) (list \"ws6_nf\" \"f64\" nan)) nil nil)))\n"
+    "         (nr (xa-air-parse-str ns))\n"
+    "         (nq (if (car nr) (nth 2 (car (xa-air-mod-data (cdr nr)))) nil))\n"
+    "         (_6 (ws6-req (and (equal nt \"(1.5 0.0 1e999 #(0.0 2.5) (0.0 . nan)) (nan-at 1 3 5)\")\n"
+    "                           (fx>= (string-find ns \"(data ws6_nq pair (1.5 0.0 1e999 #(0.0 2.5) (0.0 . nan)) (nan-at 1 3 5))\" 0) 0)\n"
+    "                           (fx>= (string-find ns \"(data ws6_nf f64 nan)\" 0) 0)\n"
+    "                           (car nr) (equal (xa-air-print-mod (cdr nr)) ns)\n"
+    "                           (f64= (nth 0 nq) 1.5) (ws6-nan-p (nth 1 nq)) (f64= (nth 2 nq) 1e999)\n"
+    "                           (ws6-nan-p (vec-ref (nth 3 nq) 0)) (f64= (vec-ref (nth 3 nq) 1) 2.5)\n"
+    "                           (ws6-nan-p (car (nth 4 nq))) (symbolp (cdr (nth 4 nq)))\n"
+    "                           (car (xa-air-parse-str \"(air-module g (data q pair (0.0 (1 . 0.0)) (nan-at 0 1)))\"))\n"
+    "                           (ws6-bad-p \"(air-module b (data q pair (a 0.0) (nan-at 1)))\")\n"
+    "                           (ws6-bad-p \"(air-module b (data q pair (0.0 0.0) (nan-at 1 0)))\")\n"
+    "                           (ws6-bad-p \"(air-module b (data q pair (0.0 0.0) (nan-at 0 0)))\")\n"
+    "                           (ws6-bad-p \"(air-module b (data q pair (0.0 0.0) (nan-at -1)))\")\n"
+    "                           (ws6-bad-p \"(air-module b (data q pair (0.0 x) (nan-at 1)))\")\n"
+    "                           (ws6-bad-p \"(air-module b (data q pair (0.0) (nan 0)))\")\n"
+    "                           (ws6-bad-p \"(air-module b (data q pair (0.0) (nan-at 0) x))\"))\n"
+    "               (cat \"AIR NaN data trailer: \" nt \" / \" ns))))\n"
+    "    (progn (print \"WS6_UNIT_CHECKS_OK\") 0)))\n"))
+
+;; Group 3: compile the unit program against the assembled compiler source and run its checks (it also writes the
+;; lowered Apple openat bridge modules into `tdir`).
+(def- run-unit-group ((alien str) (tdir str) (fail i64)) -> i64 (!io !fs !exec)
+  (let* ((usrc (sh/path-join tdir "ws6_unit.aln"))
+         (ubin (sh/path-join tdir "ws6_unit_bin"))
+         (_w (write-file usrc (cat (read-file "src/xa_compiler_all.aln") (unit-main-src tdir))))
+         (rc (sh/exec-cmd (list alien "--no-typecheck" "--out-elf" ubin "--file" usrc) ""))
+         (out (if (fx= (at rc 0) 0) (run-out (list ubin "--call" "main")) (cat "<compile failed " (s/trim (at rc 2)) ">"))))
+    (chk (s/contains out "WS6_UNIT_CHECKS_OK") (cat "compiler unit checks (got " out ")") fail)))
+
+;; Linux AArch64 open(2) flag words the runtime passes on Apple targets (`(arch-id)` 1) paired with the Darwin open(2)
+;; flags the bridge must yield: append-file 0x88441 -> O_WRONLY|O_CREAT|O_APPEND|O_NOFOLLOW|O_CLOEXEC 0x1000309,
+;; shm-ring-attach 0x88002 -> O_RDWR|O_NOFOLLOW|O_CLOEXEC 0x1000102, sys-readdir 0x84000 -> O_DIRECTORY|O_CLOEXEC
+;; 0x1100000, and O_DIRECT|O_LARGEFILE 0x30000 (the x86-64 O_NOFOLLOW|O_DIRECTORY bits) -> 0.
+(def- apple-openat-cases () -> (list (pair i64 i64))
+  (list (cons 558145 16777993) (cons 557058 16777474) (cons 540672 17825792) (cons 196608 0)))
+
+;; Evaluate rt_pal_sys_openat of one Apple bridge module on every case, returning the mismatches as text ("" if none).
+(def- apple-case-errs ((eval-bin str) (air str) (cases (list (pair i64 i64))) (acc str)) -> str (!fs-ro !exec)
+  (if (null cases)
+    acc
+    (let* ((c (car cases))
+           (got (run-out (list eval-bin "--file" air "--call" "rt_pal_sys_openat" "--args" (cat "(-100 0 " (str (car c)) " 0)")))))
+      (apple-case-errs eval-bin air (cdr cases)
+        (if (equal got (str (cdr c))) acc (cat acc " " (str (car c)) "->" got "(want " (str (cdr c)) ")"))))))
+
+;; Check each Apple target's lowered bridge module (written by the unit program) against apple-openat-cases.
+(def- apple-targets-loop ((eval-bin str) (tdir str) (names (list str)) (fail i64)) -> i64 (!io !fs-ro !exec)
+  (if (null names)
+    fail
+    (let* ((nm (car names))
+           (air (sh/path-join tdir (cat "ws6_apple_" (cat nm ".air"))))
+           (errs (if (sh/exec-p eval-bin) (apple-case-errs eval-bin air (apple-openat-cases) "") " alien-air-eval missing")))
+      (apple-targets-loop eval-bin tdir (cdr names)
+        (chk (equal errs "") (cat "Apple " nm " openat bridge keeps O_NOFOLLOW/O_DIRECTORY under arch-id 1" errs) fail)))))
+
+;; Group 4: run the real lowered Apple PAL chain (rt_pal_sys_openat -> stub rt_pal_open -> rt_pal_map_open_flags)
+;; in alien-air-eval for macOS, iOS and the iOS Simulator.
+(def- run-apple-group ((eval-bin str) (tdir str) (fail i64)) -> i64 (!io !fs-ro !exec)
+  (apple-targets-loop eval-bin tdir (list "darwin" "ios" "ios_sim") fail))
+
+;; AIR-text data probe: macro-made NaN data next to the symbol nan, and constants that differ only by +-inf or NaN
+;; versus the symbols inf/-inf/nan (which once shared one module-data label), classified the same way everywhere.
+(def- air-probe-src () -> str
+  (cat
+    "(defmacro w6-nanq () (list 'quote (list 1.5 (f64 \"nan\") 'nan (vec (f64 \"nan\") 2.5) (cons (f64 \"nan\") 'nan))))\n"
+    "(defmacro w6-nan2 () (list 'quote (list 2.5 (f64 \"nan\"))))\n"
+    "(def w6-k (x)\n"
+    "  (cond ((f64p x) (if (f64= x x) 'num 'fnan)) ((symbolp x) 'sym)\n"
+    "        ((vecp x) (list 'vec (w6-k (vec-ref x 0)) (w6-k (vec-ref x 1))))\n"
+    "        ((pairp x) (list 'pair (w6-k (car x)) (w6-k (cdr x)))) (t 'other)))\n"
+    "(def w6-ks (xs acc) (if (null xs) (reverse acc) (w6-ks (cdr xs) (cons (w6-k (car xs)) acc))))\n"
+    "(def main ()\n"
+    "  (list (w6-ks (w6-nanq) nil)\n"
+    "        (w6-ks (list (nth 1 '(1.5 inf)) (nth 1 '(1.5 1e999)) (car '(-1e999 y)) (car '(-inf y))\n"
+    "                     (vec-ref #(1.5 inf) 1) (vec-ref #(1.5 1e999) 1) (nth 1 '(2.5 nan)) (nth 1 (w6-nan2))) nil)))\n"
+    "(def xa-cli-main () (!io) (print (main)))\n"))
+
+;; Expected classification of air-probe-src's main, natively and in alien-air-eval on its --emit-air text.
+(def- air-probe-expected () -> str
+  "((num fnan sym (vec fnan num) (pair fnan sym)) (sym num num sym sym num sym fnan))")
+
+;; Group 5: the static ELF and alien-air-eval on the probe's --emit-air text (the data printer + reader round trip)
+;; must both print air-probe-expected.
+(def- run-air-group ((alien str) (eval-bin str) (tdir str) (fail i64)) -> i64 (!io !fs !exec)
+  (let* ((src (sh/path-join tdir "air_probe.aln"))
+         (bin (sh/path-join tdir "air_probe_bin"))
+         (air (sh/path-join tdir "air_probe.air"))
+         (_w (write-file src (air-probe-src)))
+         (rs (sh/exec-cmd (list alien "--out-elf" bin "--file" src) ""))
+         (out-s (if (fx= (at rs 0) 0) (run-out (list bin "--call" "main")) (cat "<static build failed " (s/trim (at rs 2)) ">")))
+         (f1 (chk (equal out-s (air-probe-expected)) (cat "AIR data probe static ELF output (got " out-s ")") fail))
+         (ra (sh/exec-cmd (list alien "--emit-air" "--file" src "--out" air) ""))
+         (out-a (cond
+                  ((not (fx= (at ra 0) 0)) (cat "<--emit-air failed " (s/trim (at ra 2)) ">"))
+                  ((not (sh/exec-p eval-bin)) "<alien-air-eval missing>")
+                  (t (run-out (list eval-bin "--file" air "--call" "main"))))))
+    (chk (equal out-a (air-probe-expected)) (cat "AIR data probe alien-air-eval on --emit-air text (got " out-a ")") f1)))
+
+;; Entry point: runs the x86-64, AArch64, compiler-unit, Apple-bridge and AIR-data groups; non-zero on any failure.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((b-env (env-nonempty "BUILD" "build"))
+         (bin-dir (let ((rp (sh/realpath b-env))) (if (null rp) (sh/abs-path b-env) rp)))
+         (tdir (sh/mktemp-dir "ws6_obj_parity")))
+    (if (or (null bin-dir) (null tdir))
+      (progn (print-err "FAIL: could not initialize build dir or temp dir") 1)
+      (let* ((alien (sh/path-join bin-dir "alien"))
+             (eval-bin (sh/path-join bin-dir "alien-air-eval"))
+             (src (sh/path-join tdir "probe.aln"))
+             (_w (write-file src (probe-src)))
+             (f1 (run-x64-group alien src tdir 0))
+             (f2 (run-a64-group alien src tdir f1))
+             (f3 (run-unit-group alien tdir f2))
+             (f4 (run-apple-group eval-bin tdir f3))
+             (f5 (run-air-group alien eval-bin tdir f4))
+             (_rm (sh/rm-rf tdir)))
+        (if (fx= f5 0)
+          (progn (print "ALL WS-6 OBJ PARITY CHECKS PASSED") 0)
+          (progn (print-err (cat "WS-6 OBJ PARITY CHECKS FAILED: " (str f5) " failure(s)")) 1))))))

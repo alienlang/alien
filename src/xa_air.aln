@@ -2228,21 +2228,83 @@
       (equal k "bytes")
       (equal k "raw")))
 
-;; Parses a module-level (data label kind payload) declaration after validating its kind and payload.
+;; Parses a module-level (data label kind payload) declaration after validating its kind and payload. An optional fifth
+;; `(nan-at I ...)` item (printed by xa-air-fmt-data-payload) turns those pre-order f64 atoms of the payload into NaN.
 (def xa-air-parse-data (form)
-  (if (not (and (pairp form) (xa-air-proper-list-p form) (equal (xa-list-len form) 4)))
-    (xa-air-err "air-parse: (data LABEL KIND PAYLOAD) expects 3 arguments")
+  (if (not (and (pairp form) (xa-air-proper-list-p form)
+                (or (equal (xa-list-len form) 4) (equal (xa-list-len form) 5))))
+    (xa-air-err "air-parse: (data LABEL KIND PAYLOAD [(nan-at I ...)]) expects 3 or 4 arguments")
     (let ((lbl (xa-air-ident-str (nth 1 form)))
           (kind (xa-air-ident-str (nth 2 form)))
-          (payload (nth 3 form)))
+          (pr (if (equal (xa-list-len form) 5)
+                (xa-air-parse-data-nan-at (nth 3 form) (nth 4 form))
+                (xa-air-ok (nth 3 form)))))
       (cond
         ((or (not (stringp lbl)) (not (stringp kind)))
          (xa-air-err "air-parse: data label and kind must be non-empty symbols or strings"))
         ((not (xa-air-data-kind-valid-p kind))
          (xa-air-err (cat "air-parse: invalid data kind " kind)))
-        ((not (xa-air-v-data-payload-ok-p kind payload))
+        ((xa-air-err-p pr) (xa-air-err (xa-cat4 (cdr pr) " (data " lbl ")")))
+        ((not (xa-air-v-data-payload-ok-p kind (cdr pr)))
          (xa-air-err (xa-cat4 "air-parse: invalid " kind " data payload on " lbl)))
-        (t (xa-air-ok (list lbl kind payload)))))))
+        (t (xa-air-ok (list lbl kind (cdr pr))))))))
+
+;; Applies a data item's `(nan-at I ...)` trailer to its payload: the indexes must be strictly ascending non-negative
+;; fixnums that each name an f64 atom of the payload (pre-order, car before cdr, vector elements left to right).
+(def xa-air-parse-data-nan-at (payload tr)
+  (if (not (and (pairp tr) (xa-air-proper-list-p tr) (equal (xa-air-ident-str (car tr)) "nan-at")))
+    (xa-air-err "air-parse: the data item's fifth element must be (nan-at I ...)")
+    (let ((ir (xa-air-parse-nan-at-idx (cdr tr) -1 nil)))
+      (if (xa-air-err-p ir)
+        ir
+        (xa-air-payload-nan-loop (list (cons 0 payload)) nil 0 (cdr ir))))))
+
+;; Collects `(nan-at ...)` indexes, rejecting non-fixnums, negatives and indexes not above their predecessor `prev`.
+(def xa-air-parse-nan-at-idx (xs prev acc)
+  (if (null xs)
+    (xa-air-ok (reverse acc))
+    (let ((i (car xs)))
+      (if (and (numberp i) (xa-fixnum-fits i) (> i prev))
+        (xa-air-parse-nan-at-idx (cdr xs) i (cons i acc))
+        (xa-air-err "air-parse: (nan-at ...) expects strictly ascending non-negative f64 atom indexes")))))
+
+;; Pushes visit items for vector elements i..0 ahead of `stk`, so element 0 is visited first.
+(def xa-air-payload-nan-push-vec (v (i i64) stk)
+  (if (fx< i 0)
+    stk
+    (xa-air-payload-nan-push-vec v (fx- i 1) (cons (cons 0 (vec-ref v i)) stk))))
+
+;; Pops the top `n` rebuilt values into a left-to-right list, returning `(elems . rest-vals)`.
+(def xa-air-payload-nan-pop ((n i64) vals acc)
+  (if (fx<= n 0)
+    (cons acc vals)
+    (xa-air-payload-nan-pop (fx- n 1) (cdr vals) (cons (car vals) acc))))
+
+;; Rebuilds a payload with the f64 atoms at the ascending pre-order indexes `idx` set to NaN. Work items: `(0 . x)`
+;; visits x, `(1)` conses the top two values, `(2 . n)` packs the top n into a vector; `k` counts f64 atoms seen.
+(def xa-air-payload-nan-loop (work vals (k i64) idx)
+  (if (null work)
+    (if (null idx)
+      (xa-air-ok (car vals))
+      (xa-air-err (cat "air-parse: (nan-at ...) index names no f64 atom: " (number-to-string (car idx)))))
+    (let* ((it (car work))
+           (rem (cdr work))
+           (tag (car it))
+           (x (cdr it)))
+      (cond
+        ((fx= tag 1) (xa-air-payload-nan-loop rem (cons (cons (car (cdr vals)) (car vals)) (cdr (cdr vals))) k idx))
+        ((fx= tag 2)
+         (let ((pr (xa-air-payload-nan-pop x vals nil)))
+           (xa-air-payload-nan-loop rem (cons (xa-air-list-to-vec (car pr)) (cdr pr)) k idx)))
+        ((pairp x)
+         (xa-air-payload-nan-loop (cons (cons 0 (car x)) (cons (cons 0 (cdr x)) (cons (list 1) rem))) vals k idx))
+        ((vecp x)
+         (xa-air-payload-nan-loop (xa-air-payload-nan-push-vec x (fx- (vec-len x) 1) (cons (cons 2 (vec-len x)) rem))
+           vals k idx))
+        ((and (f64p x) (pairp idx) (equal (car idx) k))
+         (xa-air-payload-nan-loop rem (cons (f64 "nan") vals) (fx+ k 1) (cdr idx)))
+        ((f64p x) (xa-air-payload-nan-loop rem (cons x vals) (fx+ k 1) idx))
+        (t (xa-air-payload-nan-loop rem (cons x vals) k idx))))))
 
 ;; Partitions top-level module body forms into (attrs ...), (data ...), and (func ...) lists.
 (def xa-air-parse-mod-items (items data-acc fn-acc attr-acc)
@@ -2640,13 +2702,99 @@
 (def xa-air-print-fn (fn)
   (xa-join-rev (xa-air-fmt-fn-into fn nil)))
 
+;; Renders an f64 data atom, spelling +-inf as the reader literals 1e999/-1e999 (format-sexp's inf/-inf re-read
+;; as symbols, so `(data .. f64 inf)` or a quoted `(1.5 inf)` would come back as a symbol, not a float).
+(def xa-air-fmt-payload-f64 (x)
+  (let ((s (xa-std-format-sexp x)))
+    (cond
+      ((equal s "inf") "1e999")
+      ((equal s "-inf") "-1e999")
+      (t s))))
+
+;; True for an f64 atom that format-sexp cannot spell as a reader float literal: +-inf (inf/-inf) or NaN (nan).
+(def xa-air-payload-special-f64-p (x)
+  (or (not (f64= x x)) (f64= x (f64 "inf")) (f64= x (f64 "-inf"))))
+
+;; True when a data payload holds +-inf or NaN anywhere in its pair/vector tree (explicit stack, no recursion).
+(def xa-air-payload-special-loop (stk)
+  (if (null stk)
+    nil
+    (let ((x (car stk))
+          (rem (cdr stk)))
+      (cond
+        ((f64p x) (if (xa-air-payload-special-f64-p x) t (xa-air-payload-special-loop rem)))
+        ((pairp x) (xa-air-payload-special-loop (cons (car x) (cons (cdr x) rem))))
+        ((vecp x) (xa-air-payload-special-loop (xa-air-fmt-vec-items x (fx- (vec-len x) 1) rem nil)))
+        (t (xa-air-payload-special-loop rem))))))
+
+;; Pushes the print items of list `x` (elements, " " separators, a " . " dotted tail and ")") in order onto `rem`;
+;; items are `(0 . value)` to print or `(1 . text)` to emit verbatim.
+(def xa-air-fmt-list-items (x first racc rem)
+  (cond
+    ((null x) (xa-rev-prepend (cons (cons 1 ")") racc) rem))
+    ((pairp x)
+     (xa-air-fmt-list-items (cdr x) nil (cons (cons 0 (car x)) (if first racc (cons (cons 1 " ") racc))) rem))
+    (t (xa-rev-prepend (cons (cons 1 ")") (cons (cons 0 x) (cons (cons 1 " . ") racc))) rem))))
+
+;; Pushes vector elements i..0 ahead of `rem` so they print left to right, wrapping them as print items when
+;; `wrap` (and as bare values for the +-inf/NaN scan otherwise).
+(def xa-air-fmt-vec-items (v i rem wrap)
+  (if (fx< i 0)
+    rem
+    (let ((it (if wrap (cons 0 (vec-ref v i)) (vec-ref v i))))
+      (xa-air-fmt-vec-items v (fx- i 1)
+        (if (or (not wrap) (fx= i (fx- (vec-len v) 1))) (cons it rem) (cons it (cons (cons 1 " ") rem)))
+        wrap))))
+
+;; Appends ` (nan-at I ...)` for the reversed f64 atom indexes `rnans` to the payload text chunks `acc`, joined.
+(def xa-air-fmt-nan-at (rnans acc)
+  (if (null rnans)
+    (xa-join-rev acc)
+    (xa-air-fmt-nan-at-loop (reverse rnans) (cons " (nan-at" acc))))
+
+;; Emits each f64 atom index of `idx` after a space, then closes the `(nan-at ...)` trailer and joins `acc`.
+(def xa-air-fmt-nan-at-loop (idx acc)
+  (if (null idx)
+    (xa-join-rev (cons ")" acc))
+    (xa-air-fmt-nan-at-loop (cdr idx) (cons (number-to-string (car idx)) (cons " " acc)))))
+
+;; Prints a payload holding +-inf or NaN like format-sexp, but round-trippable: +-inf as 1e999/-1e999 and each NaN (no
+;; reader literal) as 0.0, numbering f64 atoms in pre-order (`k`; car before cdr, vector elements left to right) and
+;; listing the NaN ones in a trailing `(nan-at I ...)`.
+(def xa-air-fmt-payload-loop (stk acc (k i64) rnans)
+  (if (null stk)
+    (xa-air-fmt-nan-at rnans acc)
+    (let* ((it (car stk))
+           (rem (cdr stk))
+           (x (cdr it)))
+      (cond
+        ((fx= (car it) 1) (xa-air-fmt-payload-loop rem (cons x acc) k rnans))
+        ((pairp x) (xa-air-fmt-payload-loop (xa-air-fmt-list-items x t nil rem) (cons "(" acc) k rnans))
+        ((vecp x)
+         (xa-air-fmt-payload-loop (xa-air-fmt-vec-items x (fx- (vec-len x) 1) (cons (cons 1 ")") rem) t)
+           (cons "#(" acc) k rnans))
+        ((and (f64p x) (not (f64= x x))) (xa-air-fmt-payload-loop rem (cons "0.0" acc) (fx+ k 1) (cons k rnans)))
+        ((f64p x) (xa-air-fmt-payload-loop rem (cons (xa-air-fmt-payload-f64 x) acc) (fx+ k 1) rnans))
+        (t (xa-air-fmt-payload-loop rem (cons (xa-std-format-sexp x) acc) k rnans))))))
+
+;; Renders a (data ...) payload plus its optional trailer so it re-reads to the same value: format-sexp, except that
+;; +-inf print as the reader literals 1e999/-1e999 (format-sexp's inf/-inf re-read as symbols) and a NaN inside a
+;; pair or vector prints as 0.0 with a `(nan-at I ...)` trailer (a standalone f64 payload keeps `nan`, which f64
+;; items parse). The text is also the module-data intern key, so constants that differ only by such atoms never
+;; share a label.
+(def xa-air-fmt-data-payload (p)
+  (cond
+    ((f64p p) (xa-air-fmt-payload-f64 p))
+    ((xa-air-payload-special-loop (list p)) (xa-air-fmt-payload-loop (list (cons 0 p)) nil 0 nil))
+    (t (xa-std-format-sexp p))))
+
 ;; Appends all formatted (data ...) declarations of a module onto a reversed string accumulator.
 (def xa-air-fmt-mod-data (ds acc)
   (if (null ds)
     acc
     (let* ((d (car ds))
            (line (xa-cat5 "  (data " (xa-air-sym-repr (nth 0 d)) " " (xa-air-sym-repr (nth 1 d))
-                   (cat " " (cat (xa-std-format-sexp (nth 2 d)) ")")))))
+                   (cat " " (cat (xa-air-fmt-data-payload (nth 2 d)) ")")))))
       (xa-air-fmt-mod-data (cdr ds) (cons line (cons "\n" acc))))))
 
 ;; Appends all formatted (func ...) definitions of a module onto a reversed string accumulator.

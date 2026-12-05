@@ -576,22 +576,24 @@
     x))
 
 ;; Intern a quoted cons-list constant in module data (deduplicating compact lists; avoiding megabyte key
-;; formatting on giant literal tables) and emit an `h.const` referencing its label. No `(kind pair)` fact is
-;; attached: speculative tag-5 header reads (`rt_b_at`, `vecp`) inside a branch the optimizer has not yet proven
-;; dead would then be bounds-checked against the pair window `[-1..15]` and rejected by `xa-air-verify-mod`.
+;; formatting on giant literal tables) and emit an `h.const` referencing its label. The key is the round-trippable
+;; data text, so `'(1.5 1e999)` and `'(1.5 inf)` (and NaN versus the symbol `nan`) never share a label. No
+;; `(kind pair)` fact is attached: speculative tag-5 header reads (`rt_b_at`, `vecp`) inside a branch the optimizer has
+;; not yet proven dead would then be bounds-checked against the pair window `[-1..15]` and rejected by
+;; `xa-air-verify-mod`.
 (def xa-air-l-emit-pair-data (p0 st)
   (let* ((p (xa-air-l-materialize-vec-lits p0))
          (dr (if (xa-air-l-small-sexp-p p nil 128)
-               (xa-air-l-intern-data "pair_" "pair" (cat "P:" (xa-std-format-sexp p)) p st)
+               (xa-air-l-intern-data "pair_" "pair" (cat "P:" (xa-air-fmt-data-payload p)) p st)
                (xa-air-l-alloc-data "pair_" "pair" p st))))
     (xa-air-l-emit1 "v" "val" "h.const" (list (list 'imm-data (car dr))) (cdr dr))))
 
-;; Intern a constant vector literal in module data (deduplicating compact vectors) and emit an `h.const`
-;; referencing its label with `(kind vec)` fact.
+;; Intern a constant vector literal in module data (deduplicating compact vectors by their round-trippable data
+;; text, as for pairs) and emit an `h.const` referencing its label with `(kind vec)` fact.
 (def xa-air-l-emit-vec-data (v0 st)
   (let* ((v (xa-air-l-materialize-vec-lits v0))
          (dr (if (xa-air-l-small-sexp-p v nil 128)
-               (xa-air-l-intern-data "vec_" "vec" (cat "V:" (xa-std-format-sexp v)) v st)
+               (xa-air-l-intern-data "vec_" "vec" (cat "V:" (xa-air-fmt-data-payload v)) v st)
                (xa-air-l-alloc-data "vec_" "vec" v st))))
     (xa-air-l-emit1-facts "v" "val" "h.const" (list (list 'imm-data (car dr))) (list (list "kind" "vec")) (cdr dr))))
 

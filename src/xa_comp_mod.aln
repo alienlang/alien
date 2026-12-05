@@ -13394,13 +13394,15 @@
          (uforms (xa-expand-user-macros-opts forms nil))
          (has-user-std (not (null (xa-prep-user-std-defs uforms nil))))
          (hmask (xa-air-needed-hook-mask uforms t has-user-std))
-         (need-embed (or has-user-std (not (fx= (fxand hmask 96) 0))))
+         (needs-plp (xa-air-rest-apply-plp-p uforms))
+         (need-embed (or has-user-std needs-plp (not (fx= (fxand hmask 96) 0))))
          (pforms (xa-prep-forms-opts uforms need-embed nil))
-         (std-roots0 (xa-air-std-roots t hmask nil))
+         (std-roots0a (xa-air-std-roots t hmask nil))
+         (std-roots0 (if needs-plp (cons "xa-std-proper-list-p" std-roots0a) std-roots0a))
          (mod0a (xa-cmod-new))
          (xcmo2 (list o2 nil nil cflags))
          (mod0 (xa-cmod-upd mod0a :prof nil :pure t :o2 xcmo2))
-         (mod1 (xa-scan-top-loop-pre pforms mod0))
+         (mod1 (xa-rstl-lower-cmod (xa-scan-top-loop-pre pforms mod0)))
          (ffi (xa-cmod-ffi mod1))
          (exps (if (pairp ffi) (cdr ffi) nil))
          (exp-roots (xa-obj-export-fn-names exps nil))
@@ -13422,7 +13424,7 @@
 (def xa-obj-rt-extra-roots (lib-p has-ffi-p bclo-flbls)
   (let* ((base (list "rt_gc_run" "rt_alloc_slow" "rt_cons_slow"
                      "rt_err_arity" "rt_err_notfn" "rt_sb_stack_err"
-                     "rt_err_catch_depth" "rt_bad_ret" "rt_arena_unwind_to_depth"
+                     "rt_err_catch_depth" "rt_bad_ret" "rt_arena_unwind_to_depth" "rt_cstr_to_num"
                      "rt_freeze_const_globals" "rt_intern_buf" "rt_b_vec" "rt_b_f64"
                      "rt_pal_init_fsgsbase" "rt_pal_mmap_anon_raw" "rt_pal_munmap_raw"
                      "rt_pal_stack_limit_raw" "rt_pal_futex_table_init"
@@ -13589,12 +13591,15 @@
          (rt-mod-data (xa-air-mod-data rt-mod))
          (rt-dm (xa-air-build-data-map-loop rt-mod-data (map)))
          (cmod1 (xa-air-preintern-data-loop rt-mod-data cmod0))
-         (ur (xa-obj-x64-compile-fns (xa-air-mod-funcs lmod) fn-lbl-map data-map cmod1 nil))
-         (cmod2 (car ur))
-         (u-irs (cdr ur))
-         (rr (xa-obj-x64-compile-fns (xa-air-mod-funcs rt-mod) rt-lbl-map rt-dm cmod2 nil))
-         (cmod3 (car rr))
+         ;; Runtime functions first: their f64 constants become the lowest `xq_*` quote slots, so xa_init_program
+         ;; fills them before any user constant whose decimal parse (rt_b_f64 -> rt_f64_parse_exact -> rt_f64_ldexp)
+         ;; reads them, matching the template path's runtime-first order.
+         (rr (xa-obj-x64-compile-fns (xa-air-mod-funcs rt-mod) rt-lbl-map rt-dm cmod1 nil))
+         (cmod2 (car rr))
          (rt-irs (cdr rr))
+         (ur (xa-obj-x64-compile-fns (xa-air-mod-funcs lmod) fn-lbl-map data-map cmod2 nil))
+         (cmod3 (car ur))
+         (u-irs (cdr ur))
          (ipr (xa-obj-x64-init-program-ir cmod3 top-fn))
          (modf (car ipr))
          (init-ir (cdr ipr))

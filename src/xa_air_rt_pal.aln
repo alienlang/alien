@@ -929,19 +929,24 @@
         (portable
           (ret (sys mmap addr sz prot flags fd off)))))
 
-    ;; Translate Linux openat(dirfd, path, linux_flags, mode) to Apple variadic open(2).
+    ;; Translate Linux openat(dirfd, path, linux_flags, mode) to Apple variadic open(2). Callers pass the Linux O_*
+    ;; bits of the target ISA, as `(arch-id)` selects them: O_NOFOLLOW / O_DIRECTORY are 0x20000 / 0x10000 on x86-64
+    ;; but 0x8000 / 0x4000 on AArch64 (where 0x20000 / 0x10000 mean O_LARGEFILE / O_DIRECT), so both masks follow
+    ;; `(arch-id)`.
     (routine "rt_pal_sys_openat" ((dirfd i64) (path i64) (lfl i64) (mode i64)) -> (i64)
       (attrs noguard)
       (impl
         (apple
-          (let ((pfl i64 (and lfl 3)))
-            (if (!= (and lfl 64) 0)     (set! pfl (or pfl 4)))
-            (if (!= (and lfl 512) 0)    (set! pfl (or pfl 8)))
-            (if (!= (and lfl 1024) 0)   (set! pfl (or pfl 16)))
-            (if (!= (and lfl 2048) 0)   (set! pfl (or pfl 32)))
-            (if (!= (and lfl 524288) 0) (set! pfl (or pfl 64)))
-            (if (!= (and lfl 131072) 0) (set! pfl (or pfl 128)))
-            (if (!= (and lfl 65536) 0)  (set! pfl (or pfl 256)))
+          (let ((pfl i64 (and lfl 3))
+                (l_nofollow i64 (if (== (arch-id) 0) 131072 32768))
+                (l_directory i64 (if (== (arch-id) 0) 65536 16384)))
+            (if (!= (and lfl 64) 0)          (set! pfl (or pfl 4)))
+            (if (!= (and lfl 512) 0)         (set! pfl (or pfl 8)))
+            (if (!= (and lfl 1024) 0)        (set! pfl (or pfl 16)))
+            (if (!= (and lfl 2048) 0)        (set! pfl (or pfl 32)))
+            (if (!= (and lfl 524288) 0)      (set! pfl (or pfl 64)))
+            (if (!= (and lfl l_nofollow) 0)  (set! pfl (or pfl 128)))
+            (if (!= (and lfl l_directory) 0) (set! pfl (or pfl 256)))
             (tailcall "rt_pal_open" path pfl mode)))
         (portable
           (ret (sys openat dirfd path lfl mode)))))

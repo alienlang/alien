@@ -4565,14 +4565,17 @@
                          (6 (xa-enc-jccs-raw (nth 1 ins) lbl pos text-m bytes-acc))
                          (else (xa-enc-jmps-raw-to lbl pos text-m bytes-acc)))))
                (xa-obj-x64-pass2-code (cdr insts) (fx+ pos sz) text-m data-m bss-m ext-m nb rels-acc)))))
-        ((15 16 17) ;; lea-rip, mov-rrip, mov-ripr -> x64-pc32
+        ((15 16 17) ;; lea-rip, mov-rrip, mov-ripr -> x64-pc32 (numeric function-local labels resolve in place)
          (let* ((lbl (if (fx= op 17) (nth 1 ins) (nth 2 ins)))
                 (r (if (fx= op 17) (nth 2 ins) (nth 1 ins)))
-                (opc (case op (15 141) (16 139) (else 137)))
-                (skind (xa-obj-x64-classify-lbl lbl text-m data-m bss-m ext-m))
-                (nb (cons (xa-pk3-u32 (xa-rex-w1 (xa-reg-hi r) 0) opc (xa-modrm 0 (xa-reg-lo r) 5) 0) bytes-acc))
-                (nr (cons (list (fx+ pos 3) 'x64-pc32 skind lbl 0 (fx+ pos 7)) rels-acc)))
-           (xa-obj-x64-pass2-code (cdr insts) (fx+ pos sz) text-m data-m bss-m ext-m nb nr)))
+                (opc (case op (15 141) (16 139) (else 137))))
+           (if (and (numberp lbl) (has text-m lbl))
+             (xa-obj-x64-pass2-code (cdr insts) (fx+ pos sz) text-m data-m bss-m ext-m
+               (xa-enc-ripop-dst opc r lbl (get text-m lbl) pos bytes-acc) rels-acc)
+             (let* ((skind (xa-obj-x64-classify-lbl lbl text-m data-m bss-m ext-m))
+                    (nb (cons (xa-pk3-u32 (xa-rex-w1 (xa-reg-hi r) 0) opc (xa-modrm 0 (xa-reg-lo r) 5) 0) bytes-acc))
+                    (nr (cons (list (fx+ pos 3) 'x64-pc32 skind lbl 0 (fx+ pos 7)) rels-acc)))
+               (xa-obj-x64-pass2-code (cdr insts) (fx+ pos sz) text-m data-m bss-m ext-m nb nr)))))
         (47 (error (cat "xa-emit-x64-obj-bundle: quad-label (op 47) is not permitted in .text: " (str (nth 1 ins)))))
         (else
          (xa-obj-x64-pass2-code (cdr insts) (fx+ pos sz) text-m data-m bss-m ext-m
@@ -10794,21 +10797,83 @@
       (equal k "bytes")
       (equal k "raw")))
 
-;; Parses a module-level (data label kind payload) declaration after validating its kind and payload.
+;; Parses a module-level (data label kind payload) declaration after validating its kind and payload. An optional fifth
+;; `(nan-at I ...)` item (printed by xa-air-fmt-data-payload) turns those pre-order f64 atoms of the payload into NaN.
 (def xa-air-parse-data (form)
-  (if (not (and (pairp form) (xa-air-proper-list-p form) (equal (xa-list-len form) 4)))
-    (xa-air-err "air-parse: (data LABEL KIND PAYLOAD) expects 3 arguments")
+  (if (not (and (pairp form) (xa-air-proper-list-p form)
+                (or (equal (xa-list-len form) 4) (equal (xa-list-len form) 5))))
+    (xa-air-err "air-parse: (data LABEL KIND PAYLOAD [(nan-at I ...)]) expects 3 or 4 arguments")
     (let ((lbl (xa-air-ident-str (nth 1 form)))
           (kind (xa-air-ident-str (nth 2 form)))
-          (payload (nth 3 form)))
+          (pr (if (equal (xa-list-len form) 5)
+                (xa-air-parse-data-nan-at (nth 3 form) (nth 4 form))
+                (xa-air-ok (nth 3 form)))))
       (cond
         ((or (not (stringp lbl)) (not (stringp kind)))
          (xa-air-err "air-parse: data label and kind must be non-empty symbols or strings"))
         ((not (xa-air-data-kind-valid-p kind))
          (xa-air-err (cat "air-parse: invalid data kind " kind)))
-        ((not (xa-air-v-data-payload-ok-p kind payload))
+        ((xa-air-err-p pr) (xa-air-err (xa-cat4 (cdr pr) " (data " lbl ")")))
+        ((not (xa-air-v-data-payload-ok-p kind (cdr pr)))
          (xa-air-err (xa-cat4 "air-parse: invalid " kind " data payload on " lbl)))
-        (t (xa-air-ok (list lbl kind payload)))))))
+        (t (xa-air-ok (list lbl kind (cdr pr))))))))
+
+;; Applies a data item's `(nan-at I ...)` trailer to its payload: the indexes must be strictly ascending non-negative
+;; fixnums that each name an f64 atom of the payload (pre-order, car before cdr, vector elements left to right).
+(def xa-air-parse-data-nan-at (payload tr)
+  (if (not (and (pairp tr) (xa-air-proper-list-p tr) (equal (xa-air-ident-str (car tr)) "nan-at")))
+    (xa-air-err "air-parse: the data item's fifth element must be (nan-at I ...)")
+    (let ((ir (xa-air-parse-nan-at-idx (cdr tr) -1 nil)))
+      (if (xa-air-err-p ir)
+        ir
+        (xa-air-payload-nan-loop (list (cons 0 payload)) nil 0 (cdr ir))))))
+
+;; Collects `(nan-at ...)` indexes, rejecting non-fixnums, negatives and indexes not above their predecessor `prev`.
+(def xa-air-parse-nan-at-idx (xs prev acc)
+  (if (null xs)
+    (xa-air-ok (reverse acc))
+    (let ((i (car xs)))
+      (if (and (numberp i) (xa-fixnum-fits i) (> i prev))
+        (xa-air-parse-nan-at-idx (cdr xs) i (cons i acc))
+        (xa-air-err "air-parse: (nan-at ...) expects strictly ascending non-negative f64 atom indexes")))))
+
+;; Pushes visit items for vector elements i..0 ahead of `stk`, so element 0 is visited first.
+(def xa-air-payload-nan-push-vec (v (i i64) stk)
+  (if (fx< i 0)
+    stk
+    (xa-air-payload-nan-push-vec v (fx- i 1) (cons (cons 0 (vec-ref v i)) stk))))
+
+;; Pops the top `n` rebuilt values into a left-to-right list, returning `(elems . rest-vals)`.
+(def xa-air-payload-nan-pop ((n i64) vals acc)
+  (if (fx<= n 0)
+    (cons acc vals)
+    (xa-air-payload-nan-pop (fx- n 1) (cdr vals) (cons (car vals) acc))))
+
+;; Rebuilds a payload with the f64 atoms at the ascending pre-order indexes `idx` set to NaN. Work items: `(0 . x)`
+;; visits x, `(1)` conses the top two values, `(2 . n)` packs the top n into a vector; `k` counts f64 atoms seen.
+(def xa-air-payload-nan-loop (work vals (k i64) idx)
+  (if (null work)
+    (if (null idx)
+      (xa-air-ok (car vals))
+      (xa-air-err (cat "air-parse: (nan-at ...) index names no f64 atom: " (number-to-string (car idx)))))
+    (let* ((it (car work))
+           (rem (cdr work))
+           (tag (car it))
+           (x (cdr it)))
+      (cond
+        ((fx= tag 1) (xa-air-payload-nan-loop rem (cons (cons (car (cdr vals)) (car vals)) (cdr (cdr vals))) k idx))
+        ((fx= tag 2)
+         (let ((pr (xa-air-payload-nan-pop x vals nil)))
+           (xa-air-payload-nan-loop rem (cons (xa-air-list-to-vec (car pr)) (cdr pr)) k idx)))
+        ((pairp x)
+         (xa-air-payload-nan-loop (cons (cons 0 (car x)) (cons (cons 0 (cdr x)) (cons (list 1) rem))) vals k idx))
+        ((vecp x)
+         (xa-air-payload-nan-loop (xa-air-payload-nan-push-vec x (fx- (vec-len x) 1) (cons (cons 2 (vec-len x)) rem))
+           vals k idx))
+        ((and (f64p x) (pairp idx) (equal (car idx) k))
+         (xa-air-payload-nan-loop rem (cons (f64 "nan") vals) (fx+ k 1) (cdr idx)))
+        ((f64p x) (xa-air-payload-nan-loop rem (cons x vals) (fx+ k 1) idx))
+        (t (xa-air-payload-nan-loop rem (cons x vals) k idx))))))
 
 ;; Partitions top-level module body forms into (attrs ...), (data ...), and (func ...) lists.
 (def xa-air-parse-mod-items (items data-acc fn-acc attr-acc)
@@ -11206,13 +11271,99 @@
 (def xa-air-print-fn (fn)
   (xa-join-rev (xa-air-fmt-fn-into fn nil)))
 
+;; Renders an f64 data atom, spelling +-inf as the reader literals 1e999/-1e999 (format-sexp's inf/-inf re-read
+;; as symbols, so `(data .. f64 inf)` or a quoted `(1.5 inf)` would come back as a symbol, not a float).
+(def xa-air-fmt-payload-f64 (x)
+  (let ((s (xa-std-format-sexp x)))
+    (cond
+      ((equal s "inf") "1e999")
+      ((equal s "-inf") "-1e999")
+      (t s))))
+
+;; True for an f64 atom that format-sexp cannot spell as a reader float literal: +-inf (inf/-inf) or NaN (nan).
+(def xa-air-payload-special-f64-p (x)
+  (or (not (f64= x x)) (f64= x (f64 "inf")) (f64= x (f64 "-inf"))))
+
+;; True when a data payload holds +-inf or NaN anywhere in its pair/vector tree (explicit stack, no recursion).
+(def xa-air-payload-special-loop (stk)
+  (if (null stk)
+    nil
+    (let ((x (car stk))
+          (rem (cdr stk)))
+      (cond
+        ((f64p x) (if (xa-air-payload-special-f64-p x) t (xa-air-payload-special-loop rem)))
+        ((pairp x) (xa-air-payload-special-loop (cons (car x) (cons (cdr x) rem))))
+        ((vecp x) (xa-air-payload-special-loop (xa-air-fmt-vec-items x (fx- (vec-len x) 1) rem nil)))
+        (t (xa-air-payload-special-loop rem))))))
+
+;; Pushes the print items of list `x` (elements, " " separators, a " . " dotted tail and ")") in order onto `rem`;
+;; items are `(0 . value)` to print or `(1 . text)` to emit verbatim.
+(def xa-air-fmt-list-items (x first racc rem)
+  (cond
+    ((null x) (xa-rev-prepend (cons (cons 1 ")") racc) rem))
+    ((pairp x)
+     (xa-air-fmt-list-items (cdr x) nil (cons (cons 0 (car x)) (if first racc (cons (cons 1 " ") racc))) rem))
+    (t (xa-rev-prepend (cons (cons 1 ")") (cons (cons 0 x) (cons (cons 1 " . ") racc))) rem))))
+
+;; Pushes vector elements i..0 ahead of `rem` so they print left to right, wrapping them as print items when
+;; `wrap` (and as bare values for the +-inf/NaN scan otherwise).
+(def xa-air-fmt-vec-items (v i rem wrap)
+  (if (fx< i 0)
+    rem
+    (let ((it (if wrap (cons 0 (vec-ref v i)) (vec-ref v i))))
+      (xa-air-fmt-vec-items v (fx- i 1)
+        (if (or (not wrap) (fx= i (fx- (vec-len v) 1))) (cons it rem) (cons it (cons (cons 1 " ") rem)))
+        wrap))))
+
+;; Appends ` (nan-at I ...)` for the reversed f64 atom indexes `rnans` to the payload text chunks `acc`, joined.
+(def xa-air-fmt-nan-at (rnans acc)
+  (if (null rnans)
+    (xa-join-rev acc)
+    (xa-air-fmt-nan-at-loop (reverse rnans) (cons " (nan-at" acc))))
+
+;; Emits each f64 atom index of `idx` after a space, then closes the `(nan-at ...)` trailer and joins `acc`.
+(def xa-air-fmt-nan-at-loop (idx acc)
+  (if (null idx)
+    (xa-join-rev (cons ")" acc))
+    (xa-air-fmt-nan-at-loop (cdr idx) (cons (number-to-string (car idx)) (cons " " acc)))))
+
+;; Prints a payload holding +-inf or NaN like format-sexp, but round-trippable: +-inf as 1e999/-1e999 and each NaN (no
+;; reader literal) as 0.0, numbering f64 atoms in pre-order (`k`; car before cdr, vector elements left to right) and
+;; listing the NaN ones in a trailing `(nan-at I ...)`.
+(def xa-air-fmt-payload-loop (stk acc (k i64) rnans)
+  (if (null stk)
+    (xa-air-fmt-nan-at rnans acc)
+    (let* ((it (car stk))
+           (rem (cdr stk))
+           (x (cdr it)))
+      (cond
+        ((fx= (car it) 1) (xa-air-fmt-payload-loop rem (cons x acc) k rnans))
+        ((pairp x) (xa-air-fmt-payload-loop (xa-air-fmt-list-items x t nil rem) (cons "(" acc) k rnans))
+        ((vecp x)
+         (xa-air-fmt-payload-loop (xa-air-fmt-vec-items x (fx- (vec-len x) 1) (cons (cons 1 ")") rem) t)
+           (cons "#(" acc) k rnans))
+        ((and (f64p x) (not (f64= x x))) (xa-air-fmt-payload-loop rem (cons "0.0" acc) (fx+ k 1) (cons k rnans)))
+        ((f64p x) (xa-air-fmt-payload-loop rem (cons (xa-air-fmt-payload-f64 x) acc) (fx+ k 1) rnans))
+        (t (xa-air-fmt-payload-loop rem (cons (xa-std-format-sexp x) acc) k rnans))))))
+
+;; Renders a (data ...) payload plus its optional trailer so it re-reads to the same value: format-sexp, except that
+;; +-inf print as the reader literals 1e999/-1e999 (format-sexp's inf/-inf re-read as symbols) and a NaN inside a
+;; pair or vector prints as 0.0 with a `(nan-at I ...)` trailer (a standalone f64 payload keeps `nan`, which f64
+;; items parse). The text is also the module-data intern key, so constants that differ only by such atoms never
+;; share a label.
+(def xa-air-fmt-data-payload (p)
+  (cond
+    ((f64p p) (xa-air-fmt-payload-f64 p))
+    ((xa-air-payload-special-loop (list p)) (xa-air-fmt-payload-loop (list (cons 0 p)) nil 0 nil))
+    (t (xa-std-format-sexp p))))
+
 ;; Appends all formatted (data ...) declarations of a module onto a reversed string accumulator.
 (def xa-air-fmt-mod-data (ds acc)
   (if (null ds)
     acc
     (let* ((d (car ds))
            (line (xa-cat5 "  (data " (xa-air-sym-repr (nth 0 d)) " " (xa-air-sym-repr (nth 1 d))
-                   (cat " " (cat (xa-std-format-sexp (nth 2 d)) ")")))))
+                   (cat " " (cat (xa-air-fmt-data-payload (nth 2 d)) ")")))))
       (xa-air-fmt-mod-data (cdr ds) (cons line (cons "\n" acc))))))
 
 ;; Appends all formatted (func ...) definitions of a module onto a reversed string accumulator.
@@ -17925,22 +18076,24 @@
     x))
 
 ;; Intern a quoted cons-list constant in module data (deduplicating compact lists; avoiding megabyte key
-;; formatting on giant literal tables) and emit an `h.const` referencing its label. No `(kind pair)` fact is
-;; attached: speculative tag-5 header reads (`rt_b_at`, `vecp`) inside a branch the optimizer has not yet proven
-;; dead would then be bounds-checked against the pair window `[-1..15]` and rejected by `xa-air-verify-mod`.
+;; formatting on giant literal tables) and emit an `h.const` referencing its label. The key is the round-trippable
+;; data text, so `'(1.5 1e999)` and `'(1.5 inf)` (and NaN versus the symbol `nan`) never share a label. No
+;; `(kind pair)` fact is attached: speculative tag-5 header reads (`rt_b_at`, `vecp`) inside a branch the optimizer has
+;; not yet proven dead would then be bounds-checked against the pair window `[-1..15]` and rejected by
+;; `xa-air-verify-mod`.
 (def xa-air-l-emit-pair-data (p0 st)
   (let* ((p (xa-air-l-materialize-vec-lits p0))
          (dr (if (xa-air-l-small-sexp-p p nil 128)
-               (xa-air-l-intern-data "pair_" "pair" (cat "P:" (xa-std-format-sexp p)) p st)
+               (xa-air-l-intern-data "pair_" "pair" (cat "P:" (xa-air-fmt-data-payload p)) p st)
                (xa-air-l-alloc-data "pair_" "pair" p st))))
     (xa-air-l-emit1 "v" "val" "h.const" (list (list 'imm-data (car dr))) (cdr dr))))
 
-;; Intern a constant vector literal in module data (deduplicating compact vectors) and emit an `h.const`
-;; referencing its label with `(kind vec)` fact.
+;; Intern a constant vector literal in module data (deduplicating compact vectors by their round-trippable data
+;; text, as for pairs) and emit an `h.const` referencing its label with `(kind vec)` fact.
 (def xa-air-l-emit-vec-data (v0 st)
   (let* ((v (xa-air-l-materialize-vec-lits v0))
          (dr (if (xa-air-l-small-sexp-p v nil 128)
-               (xa-air-l-intern-data "vec_" "vec" (cat "V:" (xa-std-format-sexp v)) v st)
+               (xa-air-l-intern-data "vec_" "vec" (cat "V:" (xa-air-fmt-data-payload v)) v st)
                (xa-air-l-alloc-data "vec_" "vec" v st))))
     (xa-air-l-emit1-facts "v" "val" "h.const" (list (list 'imm-data (car dr))) (list (list "kind" "vec")) (cdr dr))))
 
@@ -33790,6 +33943,17 @@
 (def xa-air-rt-target-apple-p (target)
   (not (null (xa-air-rt-in-list-p "apple" (xa-air-rt-target-chain target)))))
 
+;; True when lowering for AArch64: the ISA string "aarch64", an AArch64 target descriptor (the multi-target --out-obj
+;; path passes descriptors), or an AArch64 triple. Drives `(arch-id)`, so every per-ISA flag picks the right value.
+(def xa-air-rt-target-a64-p (target)
+  (cond
+    ((equal target "aarch64") t)
+    ((and (pairp target) (fx>= (xa-list-len target) 8)) (equal (xa-tgt-isa target) "aarch64"))
+    ((stringp target)
+     (let ((td (xa-tgt-lookup target)))
+       (and (not (null td)) (equal (xa-tgt-isa td) "aarch64"))))
+    (t nil)))
+
 ;; Maps a Linux syscall name to its Apple PAL compatibility bridge routine when lowering for Darwin/iOS.
 (def xa-air-rt-apple-sys-pal-name (sname)
   (cond
@@ -34990,7 +35154,7 @@
               (error (cdr fr))
               (xa-air-rt-apply-k-val (cons (cdr fr) "f64") kstk st))))
          ((equal hd "arch-id")
-          (let ((aid (if (equal (xa-air-rt-st-target st) "aarch64") 1 0)))
+          (let ((aid (if (xa-air-rt-target-a64-p (xa-air-rt-st-target st)) 1 0)))
             (xa-air-rt-apply-k-val (cons (list 'imm-i aid) "i64") kstk st)))
          ((equal hd "alloca")
           (let ((sz (nth 1 form)))
@@ -41107,19 +41271,24 @@
         (portable
           (ret (sys mmap addr sz prot flags fd off)))))
 
-    ;; Translate Linux openat(dirfd, path, linux_flags, mode) to Apple variadic open(2).
+    ;; Translate Linux openat(dirfd, path, linux_flags, mode) to Apple variadic open(2). Callers pass the Linux O_*
+    ;; bits of the target ISA, as `(arch-id)` selects them: O_NOFOLLOW / O_DIRECTORY are 0x20000 / 0x10000 on x86-64
+    ;; but 0x8000 / 0x4000 on AArch64 (where 0x20000 / 0x10000 mean O_LARGEFILE / O_DIRECT), so both masks follow
+    ;; `(arch-id)`.
     (routine "rt_pal_sys_openat" ((dirfd i64) (path i64) (lfl i64) (mode i64)) -> (i64)
       (attrs noguard)
       (impl
         (apple
-          (let ((pfl i64 (and lfl 3)))
-            (if (!= (and lfl 64) 0)     (set! pfl (or pfl 4)))
-            (if (!= (and lfl 512) 0)    (set! pfl (or pfl 8)))
-            (if (!= (and lfl 1024) 0)   (set! pfl (or pfl 16)))
-            (if (!= (and lfl 2048) 0)   (set! pfl (or pfl 32)))
-            (if (!= (and lfl 524288) 0) (set! pfl (or pfl 64)))
-            (if (!= (and lfl 131072) 0) (set! pfl (or pfl 128)))
-            (if (!= (and lfl 65536) 0)  (set! pfl (or pfl 256)))
+          (let ((pfl i64 (and lfl 3))
+                (l_nofollow i64 (if (== (arch-id) 0) 131072 32768))
+                (l_directory i64 (if (== (arch-id) 0) 65536 16384)))
+            (if (!= (and lfl 64) 0)          (set! pfl (or pfl 4)))
+            (if (!= (and lfl 512) 0)         (set! pfl (or pfl 8)))
+            (if (!= (and lfl 1024) 0)        (set! pfl (or pfl 16)))
+            (if (!= (and lfl 2048) 0)        (set! pfl (or pfl 32)))
+            (if (!= (and lfl 524288) 0)      (set! pfl (or pfl 64)))
+            (if (!= (and lfl l_nofollow) 0)  (set! pfl (or pfl 128)))
+            (if (!= (and lfl l_directory) 0) (set! pfl (or pfl 256)))
             (tailcall "rt_pal_open" path pfl mode)))
         (portable
           (ret (sys openat dirfd path lfl mode)))))
@@ -115556,14 +115725,74 @@ kC U2 !kC0 xA8w
                     (t (error (cat "xa-be-a64-emit-obj-bundle: global symbol not defined: " (str lname)))))))
            (xa-be-a64-obj-resolve-globals (cdr gdefs) text-lbls data-lbls bss-lbls (cons sym acc))))))))
 
+;; Encode `ADR rd, #delta` (PC-relative, +-1 MiB): the in-section address form for a relocatable .o, where a
+;; numeric function-local label (a block or handler label, never a symbol) cannot be the target of a relocation.
+(def xa-be-a64-obj-adr-word (rd delta)
+  (let* ((imm (xa-be-a64-chk-s delta -1048576 1048575 "adr imm21 (function-local label)"))
+         (immlo (fxand imm 3))
+         (immhi (fxand (fxshr imm 2) 524287)))
+    (xa-be-a64-u32
+      (fxor 268435456 (fxor (fxshl immlo 29) (fxor (fxshl immhi 5) (xa-be-a64-chk-reg31 rd "adr rd")))))))
+
+;; Return `(w0 . w1)` for an 8-byte `adr*`/`adrp*` label op whose target is a numeric function-local .text label
+;; (`ADR` to the target plus addend, then NOP, LDR or STR through that address), or nil for symbol targets.
+(def xa-be-a64-obj-local-adr-pair (op form pos text-lbls)
+  (let ((lbl (if (or (eq op 'adr-str-x) (eq op 'adr-str-w) (eq op 'adr-str-h) (eq op 'adr-str-b) (eq op 'adrp-str-lbl))
+               (nth 3 form)
+               (nth 2 form))))
+    (if (or (not (numberp lbl)) (null text-lbls) (not (has text-lbls lbl)))
+      nil
+      (let ((tgt (xa-be-a64-lookup-lbl lbl text-lbls nil))
+            (n (xa-list-len form)))
+        (case op
+          ((adr-lbl adrp-lbl adr-lbl-add adrp-add-lbl)
+           (let ((addend (if (fx>= n 4) (nth 3 form) 0)))
+             (cons (xa-be-a64-obj-adr-word (nth 1 form) (fx- (fx+ tgt addend) pos)) 3573751839)))
+          ((adr-ldr-x adr-ldr-w adr-ldr-h adr-ldr-b adrp-ldr-lbl)
+           (let* ((rt (xa-be-a64-chk-reg31 (nth 1 form) "adr-ldr rt"))
+                  (width (cond
+                           ((eq op 'adr-ldr-w) 32)
+                           ((eq op 'adr-ldr-h) 16)
+                           ((eq op 'adr-ldr-b) 8)
+                           ((and (eq op 'adrp-ldr-lbl) (fx>= n 4)) (nth 3 form))
+                           (t 64)))
+                  (addend (if (and (eq op 'adrp-ldr-lbl) (fx>= n 5)) (nth 4 form) 0))
+                  (li (xa-be-a64-obj-ldst-info nil width)))
+             (cons (xa-be-a64-obj-adr-word rt (fx- (fx+ tgt addend) pos))
+               (xa-be-a64-ldst-scaled-word (car li) rt rt 0 (fxshr width 3)))))
+          (else
+           (let* ((rt (xa-be-a64-chk-reg31 (nth 1 form) "adr-str rt"))
+                  (rd (xa-be-a64-chk-reg31 (nth 2 form) "adr-str rd"))
+                  (width (cond
+                           ((eq op 'adr-str-w) 32)
+                           ((eq op 'adr-str-h) 16)
+                           ((eq op 'adr-str-b) 8)
+                           ((and (eq op 'adrp-str-lbl) (fx>= n 5)) (nth 4 form))
+                           (t 64)))
+                  (addend (if (and (eq op 'adrp-str-lbl) (fx>= n 6)) (nth 5 form) 0))
+                  (li (xa-be-a64-obj-ldst-info t width)))
+             (cons (xa-be-a64-obj-adr-word rd (fx- (fx+ tgt addend) pos))
+               (xa-be-a64-ldst-scaled-word (car li) rt rd 0 (fxshr width 3))))))))))
+
 ;; Encode relocatable .text forms, resolving intra-.text branches directly and collecting relocations.
 (def xa-be-a64-obj-encode-code (forms pos text-lbls data-lbls bss-lbls ext-set apple-p bytes-acc trels-acc exts-acc)
   (if (null forms)
     (list (reverse bytes-acc) (reverse trels-acc) (reverse exts-acc))
     (let* ((form (car forms))
-           (op (car form)))
-      (if (and apple-p (eq op 'svc))
-        (error "Apple targets forbid raw Linux svc instruction")
+           (op (car form))
+           (lpair (if (or (eq op 'adr-lbl) (eq op 'adrp-lbl) (eq op 'adr-lbl-add) (eq op 'adrp-add-lbl)
+                          (eq op 'adr-ldr-x) (eq op 'adr-ldr-w) (eq op 'adr-ldr-h) (eq op 'adr-ldr-b)
+                          (eq op 'adrp-ldr-lbl) (eq op 'adr-str-x) (eq op 'adr-str-w) (eq op 'adr-str-h)
+                          (eq op 'adr-str-b) (eq op 'adrp-str-lbl))
+                    (xa-be-a64-obj-local-adr-pair op form pos text-lbls)
+                    nil)))
+      (cond
+        ((and apple-p (eq op 'svc))
+         (error "Apple targets forbid raw Linux svc instruction"))
+        ((not (null lpair))
+         (xa-be-a64-obj-encode-code (cdr forms) (fx+ pos 8) text-lbls data-lbls bss-lbls ext-set apple-p
+           (xa-be-a64-obj-push-u32 (cdr lpair) (xa-be-a64-obj-push-u32 (car lpair) bytes-acc)) trels-acc exts-acc))
+        (t
         (case op
           (lbl
            (xa-be-a64-obj-encode-code (cdr forms) pos text-lbls data-lbls bss-lbls ext-set apple-p
@@ -115668,7 +115897,7 @@ kC U2 !kC0 xA8w
           (else
            (let ((w (xa-be-a64-inst-word form pos text-lbls)))
              (xa-be-a64-obj-encode-code (cdr forms) (fx+ pos 4) text-lbls data-lbls bss-lbls ext-set apple-p
-               (xa-be-a64-obj-push-u32 w bytes-acc) trels-acc exts-acc))))))))
+               (xa-be-a64-obj-push-u32 w bytes-acc) trels-acc exts-acc)))))))))
 
 ;; Encode relocatable .data forms into bytes and collect 64-bit pointer relocations for u64-lbl/addr.
 (def xa-be-a64-obj-encode-data (forms pos text-lbls data-lbls bss-lbls ext-set bytes-acc drels-acc)
@@ -190011,13 +190240,15 @@ kC U2 !kC0 xA8w
          (uforms (xa-expand-user-macros-opts forms nil))
          (has-user-std (not (null (xa-prep-user-std-defs uforms nil))))
          (hmask (xa-air-needed-hook-mask uforms t has-user-std))
-         (need-embed (or has-user-std (not (fx= (fxand hmask 96) 0))))
+         (needs-plp (xa-air-rest-apply-plp-p uforms))
+         (need-embed (or has-user-std needs-plp (not (fx= (fxand hmask 96) 0))))
          (pforms (xa-prep-forms-opts uforms need-embed nil))
-         (std-roots0 (xa-air-std-roots t hmask nil))
+         (std-roots0a (xa-air-std-roots t hmask nil))
+         (std-roots0 (if needs-plp (cons "xa-std-proper-list-p" std-roots0a) std-roots0a))
          (mod0a (xa-cmod-new))
          (xcmo2 (list o2 nil nil cflags))
          (mod0 (xa-cmod-upd mod0a :prof nil :pure t :o2 xcmo2))
-         (mod1 (xa-scan-top-loop-pre pforms mod0))
+         (mod1 (xa-rstl-lower-cmod (xa-scan-top-loop-pre pforms mod0)))
          (ffi (xa-cmod-ffi mod1))
          (exps (if (pairp ffi) (cdr ffi) nil))
          (exp-roots (xa-obj-export-fn-names exps nil))
@@ -190039,7 +190270,7 @@ kC U2 !kC0 xA8w
 (def xa-obj-rt-extra-roots (lib-p has-ffi-p bclo-flbls)
   (let* ((base (list "rt_gc_run" "rt_alloc_slow" "rt_cons_slow"
                      "rt_err_arity" "rt_err_notfn" "rt_sb_stack_err"
-                     "rt_err_catch_depth" "rt_bad_ret" "rt_arena_unwind_to_depth"
+                     "rt_err_catch_depth" "rt_bad_ret" "rt_arena_unwind_to_depth" "rt_cstr_to_num"
                      "rt_freeze_const_globals" "rt_intern_buf" "rt_b_vec" "rt_b_f64"
                      "rt_pal_init_fsgsbase" "rt_pal_mmap_anon_raw" "rt_pal_munmap_raw"
                      "rt_pal_stack_limit_raw" "rt_pal_futex_table_init"
@@ -190206,12 +190437,15 @@ kC U2 !kC0 xA8w
          (rt-mod-data (xa-air-mod-data rt-mod))
          (rt-dm (xa-air-build-data-map-loop rt-mod-data (map)))
          (cmod1 (xa-air-preintern-data-loop rt-mod-data cmod0))
-         (ur (xa-obj-x64-compile-fns (xa-air-mod-funcs lmod) fn-lbl-map data-map cmod1 nil))
-         (cmod2 (car ur))
-         (u-irs (cdr ur))
-         (rr (xa-obj-x64-compile-fns (xa-air-mod-funcs rt-mod) rt-lbl-map rt-dm cmod2 nil))
-         (cmod3 (car rr))
+         ;; Runtime functions first: their f64 constants become the lowest `xq_*` quote slots, so xa_init_program
+         ;; fills them before any user constant whose decimal parse (rt_b_f64 -> rt_f64_parse_exact -> rt_f64_ldexp)
+         ;; reads them, matching the template path's runtime-first order.
+         (rr (xa-obj-x64-compile-fns (xa-air-mod-funcs rt-mod) rt-lbl-map rt-dm cmod1 nil))
+         (cmod2 (car rr))
          (rt-irs (cdr rr))
+         (ur (xa-obj-x64-compile-fns (xa-air-mod-funcs lmod) fn-lbl-map data-map cmod2 nil))
+         (cmod3 (car ur))
+         (u-irs (cdr ur))
          (ipr (xa-obj-x64-init-program-ir cmod3 top-fn))
          (modf (car ipr))
          (init-ir (cdr ipr))

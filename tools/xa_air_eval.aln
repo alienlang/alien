@@ -3306,6 +3306,63 @@
     (reverse (cons 0 acc))
     (xaire-str-to-cbytes-loop s (fx+ i 1) n (cons (char-code-at s i) acc))))
 
+;; Applies a data item's `(nan-at I ...)` trailer, which the AIR printer writes because NaN has no reader literal: the
+;; strictly ascending non-negative indexes name f64 atoms of the payload in pre-order (car before cdr, vector elements
+;; left to right) that the printer spelled 0.0 and that load as NaN.
+(def xaire-apply-nan-at ((payload any) (tr any)) -> xaae-parse-res
+  (if (not (and (pairp tr) (xaire-proper-list-p tr) (equal (xaire-ident-str (car tr)) "nan-at")))
+    (xaire-err "the data item's fifth element must be (nan-at I ...)")
+    (let ((ir (xaire-nan-at-idx (cdr tr) -1 nil)))
+      (if (xaire-err-p ir)
+        ir
+        (xaire-nan-patch-loop (list (cons 0 payload)) nil 0 (cdr ir))))))
+
+;; Collects `(nan-at ...)` indexes, rejecting non-fixnums, negatives and indexes not above their predecessor `prev`.
+(def xaire-nan-at-idx ((xs any) (prev i64) (acc xaae-int-list)) -> xaae-parse-res
+  (if (null xs)
+    (xaire-ok (reverse acc))
+    (let ((i (car xs)))
+      (if (and (not (f64p i)) (xaire-fixnum-p i) (> i prev))
+        (xaire-nan-at-idx (cdr xs) i (cons i acc))
+        (xaire-err "(nan-at ...) expects strictly ascending non-negative f64 atom indexes")))))
+
+;; Pushes visit items for vector elements i..0 ahead of `stk`, so element 0 is visited first.
+(def xaire-nan-push-vec ((v any) (i i64) (stk xaae-any-list)) -> xaae-any-list
+  (if (< i 0)
+    stk
+    (xaire-nan-push-vec v (- i 1) (cons (cons 0 (vec-ref v i)) stk))))
+
+;; Pops the top `n` rebuilt values into a left-to-right list, returning `(elems . rest-vals)`.
+(def xaire-nan-pop ((n i64) (vals xaae-any-list) (acc xaae-any-list))
+  (if (<= n 0)
+    (cons acc vals)
+    (xaire-nan-pop (- n 1) (cdr vals) (cons (car vals) acc))))
+
+;; Rebuilds a payload with the f64 atoms at the ascending pre-order indexes `idx` set to NaN. Work items: `(0 . x)`
+;; visits x, `(1)` conses the top two values, `(2 . n)` packs the top n into a vector; `k` counts f64 atoms seen.
+(def xaire-nan-patch-loop ((work xaae-any-list) (vals xaae-any-list) (k i64) (idx xaae-int-list)) -> xaae-parse-res
+  (if (null work)
+    (if (null idx)
+      (xaire-ok (car vals))
+      (xaire-err (cat "(nan-at ...) index names no f64 atom: " (str (car idx)))))
+    (let* ((it (car work))
+           (rem (cdr work))
+           (tag (car it))
+           (x (cdr it)))
+      (cond
+        ((= tag 1) (xaire-nan-patch-loop rem (cons (cons (car (cdr vals)) (car vals)) (cdr (cdr vals))) k idx))
+        ((= tag 2)
+         (let ((pr (xaire-nan-pop x vals nil)))
+           (xaire-nan-patch-loop rem (cons (xaire-list-to-vec (car pr)) (cdr pr)) k idx)))
+        ((pairp x)
+         (xaire-nan-patch-loop (cons (cons 0 (car x)) (cons (cons 0 (cdr x)) (cons (list 1) rem))) vals k idx))
+        ((vecp x)
+         (xaire-nan-patch-loop (xaire-nan-push-vec x (- (vec-len x) 1) (cons (cons 2 (vec-len x)) rem)) vals k idx))
+        ((and (f64p x) (pairp idx) (= (car idx) k))
+         (xaire-nan-patch-loop rem (cons (xaire-f64-nan) vals) (+ k 1) (cdr idx)))
+        ((f64p x) (xaire-nan-patch-loop rem (cons x vals) (+ k 1) idx))
+        (t (xaire-nan-patch-loop rem (cons x vals) k idx))))))
+
 ;; Resolves a `(data label kind payload)` declaration into its runtime value or deferred `xaire-raw-bytes` buffer.
 (def xaire-resolve-data-val ((kind str) (payload any))
   (cond
@@ -3338,7 +3395,9 @@
        (cond
          ((f64p payload) payload)
          ((numberp payload) (f64 payload))
-         ((stringp payload) (let ((fv (xaire-parse-f64-str payload))) (if (f64p fv) fv (f64 0))))
+         ((or (stringp payload) (symbolp payload))
+          (let ((fv (xaire-parse-f64-str (if (symbolp payload) (symbol-to-string payload) payload))))
+            (if (f64p fv) fv (f64 0))))
          (t (f64 0)))))
     ((equal kind "vec")
      (values t
@@ -3362,19 +3421,23 @@
             ((equal hd "attrs")
              (xaire-parse-mod-items (cdr items) data-map fn-map fn-order))
             ((equal hd "data")
-             (if (not (= (xaire-list-len it) 4))
-               (xaire-err "(data LABEL KIND PAYLOAD) expects 3 args")
+             (if (not (or (= (xaire-list-len it) 4) (= (xaire-list-len it) 5)))
+               (xaire-err "(data LABEL KIND PAYLOAD [(nan-at I ...)]) expects 3 or 4 args")
                (let ((lbl (xaire-ident-str (nth 1 it)))
                      (kind (xaire-ident-str (nth 2 it)))
-                     (pl (nth 3 it)))
-                 (if (or (null lbl) (null kind))
-                   (xaire-err "invalid data label/kind")
-                   (bind (ok dv) (xaire-resolve-data-val kind pl)
-                     (if (null ok)
-                       (xaire-err dv)
-                       (xaire-parse-mod-items (cdr items)
-                         (put data-map lbl dv)
-                         fn-map fn-order)))))))
+                     (plr (if (= (xaire-list-len it) 5)
+                            (xaire-apply-nan-at (nth 3 it) (nth 4 it))
+                            (xaire-ok (nth 3 it)))))
+                 (cond
+                   ((or (null lbl) (null kind)) (xaire-err "invalid data label/kind"))
+                   ((xaire-err-p plr) plr)
+                   (t
+                    (bind (ok dv) (xaire-resolve-data-val kind (cdr plr))
+                      (if (null ok)
+                        (xaire-err dv)
+                        (xaire-parse-mod-items (cdr items)
+                          (put data-map lbl dv)
+                          fn-map fn-order))))))))
             ((equal hd "func")
              (let ((fr (xaire-parse-func it)))
                (if (xaire-err-p fr)
@@ -3675,6 +3738,52 @@
 ;; Computes a deterministic nonzero 56-bit hash for `l.val.bits` and `l.sym.addr` synthetic pointers.
 (def xaire-str-hash56 ((s str)) -> i64
   (xaire-str-hash56-loop s 0 (len s) 2166136261))
+
+;; Reserved `mem` key holding the l.val.bits host-identity table (content-hash address -> objects seen with it). Memory
+;; words live at 8-aligned addresses (byte accesses round down to one), so this odd key never aliases a load or store.
+(def- xaire-identity-key () -> i64 -7)
+
+;; True for host heap values whose content-hash pseudo-address must be split by identity: strings, BigInts, boxed
+;; f64s, pairs and other tagged heap objects. Immediates, interned symbols and closures keep the content hash.
+(def- xaire-identity-val-p ((dv any) (w0 any)) -> bool
+  (and (xaire-fixnum-p w0)
+       (not (fx= w0 0))
+       (not (fx= w0 341))
+       (not (symbolp dv))
+       (not (xaire-tag-head-p dv 'xaire-clo))
+       (or (stringp dv) (f64p dv) (and (numberp dv) (not (xaire-fixnum-p dv))) (vecp dv) (mapp dv)
+           (and (pairp dv) (not (xaire-raw-p dv)) (not (xaire-special-val-p dv))))
+       (not (xaire-tag-head-p dv 'xaire-href))
+       (not (xaire-tag-head-p dv 'xaire-ptr))
+       (not (xaire-tag-head-p dv 'xaire-i64))
+       (not (xaire-tag-head-p dv 'xaire-f64))
+       (not (xaire-tag-head-p dv 'xaire-b1))))
+
+;; Index of the first element of `xs` that is the very object `x` (host `eq`), or -1.
+(def- xaire-eq-index ((xs xaae-any-list) (x any) (i i64)) -> i64
+  (cond
+    ((null xs) -1)
+    ((eq (car xs) x) i)
+    (t (xaire-eq-index (cdr xs) x (fx+ i 1)))))
+
+;; The k-th distinct object sharing content address w0: w0 itself for the first, else a fresh 56-bit hash that keeps
+;; w0's low 3 tag bits.
+(def- xaire-identity-addr ((w0 i64) (k i64)) -> i64
+  (if (fx= k 0)
+    w0
+    (+ (* (xaire-str-hash56 (cat "I:" (cat (str w0) (cat ":" (str k))))) 8) (fxand w0 7))))
+
+;; Splits l.val.bits by host identity so two distinct objects with equal contents get distinct addresses (as two
+;; native allocations do, matching AIR-H h.eq) while one object keeps one address. Returns `(bits . mem)`.
+(def- xaire-identity-bits ((w0 i64) (dv any) (mem xaae-mem-map))
+  (let* ((tbl0 (get mem (xaire-identity-key)))
+         (tbl (if (mapp tbl0) tbl0 (map)))
+         (bucket (get tbl w0))
+         (k (xaire-eq-index bucket dv 0)))
+    (if (fx>= k 0)
+      (cons (xaire-identity-addr w0 k) mem)
+      (cons (xaire-identity-addr w0 (xaire-list-len bucket))
+        (put mem (xaire-identity-key) (put tbl w0 (append bucket (list dv))))))))
 
 ;; Share boxed f64 arithmetic between AIR-H instructions and AIR-L runtime fallbacks.
 (def xaire-boxed-f64-binop ((op str) (a f64) (b f64) (astk xaae-arena-stack))
@@ -8235,37 +8344,46 @@
              (bind (okd dv) (xaire-deref (nth 0 vals) dgen)
                (if (null okd)
                  (values nil dv)
-                 (let ((w64
-                         (cond
-                           ((or (xaire-tag-head-p dv 'xaire-href)
-                                (xaire-tag-head-p dv 'xaire-ptr)
-                                (xaire-tag-head-p dv 'xaire-i64)
-                                (xaire-tag-head-p dv 'xaire-f64)
-                                (xaire-tag-head-p dv 'xaire-b1)
-                                (null dv) (eq dv t) (xaire-fixnum-p dv))
-                            (xaire-val-to-word64 dv))
-                           ((numberp dv)
-                            (+ (* (xaire-str-hash56 (cat "B:" (str dv))) 8) 6))
-                           ((symbolp dv)
-                            (+ (* (xaire-str-hash56 (cat "S:" (symbol-to-string dv))) 8) 3))
-                           ((stringp dv)
-                            (+ (* (xaire-str-hash56 (cat "T:" dv)) 8) 2))
-                           ((xaire-tag-head-p dv 'xaire-clo)
-                            (+ (* (xaire-str-hash56 (cat "C:" (format-sexp dv))) 8) 4))
-                           ((xaire-tag-head-p dv 'xaire-hamt-fallback)
-                            341)
-                           ((f64p dv)
-                            (+ (* (xaire-str-hash56 (cat "F:" (str (xaire-f64-to-bits dv)))) 8) 5))
-                           ((and (pairp dv) (not (xaire-raw-p dv)) (not (xaire-special-val-p dv)))
-                            (+ (* (xaire-str-hash56 (cat "P:" (xaire-format-val dv))) 8) 1))
-                           (t
-                            (bind (okt tg) (xaire-val-tag dv dgen mem)
-                              (if (and okt (numberp tg) (>= tg 1) (<= tg 6))
-                                (+ (* (xaire-str-hash56 (cat "V:" (xaire-format-val dv))) 8) tg)
-                                0))))))
+                 (let* ((w0
+                          (cond
+                            ((or (xaire-tag-head-p dv 'xaire-href)
+                                 (xaire-tag-head-p dv 'xaire-ptr)
+                                 (xaire-tag-head-p dv 'xaire-i64)
+                                 (xaire-tag-head-p dv 'xaire-f64)
+                                 (xaire-tag-head-p dv 'xaire-b1)
+                                 (null dv) (eq dv t) (xaire-fixnum-p dv))
+                             (xaire-val-to-word64 dv))
+                            ((numberp dv)
+                             (+ (* (xaire-str-hash56 (cat "B:" (str dv))) 8) 6))
+                            ((symbolp dv)
+                             (+ (* (xaire-str-hash56 (cat "S:" (symbol-to-string dv))) 8) 3))
+                            ((stringp dv)
+                             (+ (* (xaire-str-hash56 (cat "T:" dv)) 8) 2))
+                            ((xaire-tag-head-p dv 'xaire-clo)
+                             (+ (* (xaire-str-hash56 (cat "C:" (format-sexp dv))) 8) 4))
+                            ((xaire-tag-head-p dv 'xaire-hamt-fallback)
+                             341)
+                            ((f64p dv)
+                             (+ (* (xaire-str-hash56 (cat "F:" (str (xaire-f64-to-bits dv)))) 8) 5))
+                            ((and (pairp dv) (not (xaire-raw-p dv)) (not (xaire-special-val-p dv)))
+                             (+ (* (xaire-str-hash56 (cat "P:" (xaire-format-val dv))) 8) 1))
+                            (t
+                             (bind (okt tg) (xaire-val-tag dv dgen mem)
+                               (if (and okt (numberp tg) (>= tg 1) (<= tg 6))
+                                 (+ (* (xaire-str-hash56 (cat "V:" (xaire-format-val dv))) 8) tg)
+                                 0)))))
+                        (idr (if (xaire-identity-val-p dv w0) (xaire-identity-bits w0 dv mem) (cons w0 mem)))
+                        (w64 (car idr))
+                        (mem2 (cdr idr)))
                    (bind (ok2 nenv)
-                     (xaire-bind-dsts-loop dsts (list (xaire-mk-i64 w64)) env facts chkf dgen mem (nth 1 fn))
-                     (if (null ok2) (values nil nenv) (values t (xaire-st-with-pc st fn blk (fx+ pc 1) nenv)))))))))))
+                     (xaire-bind-dsts-loop dsts (list (xaire-mk-i64 w64)) env facts chkf dgen mem2 (nth 1 fn))
+                     (cond
+                       ((null ok2) (values nil nenv))
+                       ((eq mem2 mem) (values t (xaire-st-with-pc st fn blk (fx+ pc 1) nenv)))
+                       (t
+                        (values t
+                          (xaire-st-with-mem st (fx+ pc 1) nenv (xaire-st-agen st) mem2 (xaire-st-hp st)
+                            (xaire-st-tc st) 1 (xaire-st-asize st)))))))))))))
 
       (l.fix.word
        (if (< (xaire-list-len args) 1)
@@ -10959,6 +11077,80 @@
                       (= t3 (h.clo.new err0_thunk))
                       (= r3 (call.rt (sym rt_b_xa_try) t3))
                       (ret r1 r2 r3))))")
+         ;; 63. Opus-2 R22: AIR-L l.val.bits splits equal-content host heap objects by identity (two rt_b_cons pairs,
+         ;;     two fresh rt_b_add f64 results) like native allocations and AIR-H h.eq; one object keeps one address
+         ;;     and the identity-split address keeps the value's low tag bits.
+         (m63 "(air-module m63
+                  (func xa_main () -> (b1 b1 b1 i64 i64)
+                    (block entry ()
+                      (= c1 (h.const 1))
+                      (= cnil (h.const nil))
+                      (= p1 (call.rt (sym rt_b_cons) c1 cnil))
+                      (= p2 (call.rt (sym rt_b_cons) c1 cnil))
+                      (= (w1 i64) (l.val.bits p1))
+                      (= (w2 i64) (l.val.bits p2))
+                      (= (w1b i64) (l.val.bits p1))
+                      (= (pd b1) (l.eq w1 w2))
+                      (= (ps b1) (l.eq w1 w1b))
+                      (= fa (h.f64.box (f 1.25)))
+                      (= fb (h.f64.box (f 2.5)))
+                      (= s1 (call.rt (sym rt_b_add) fa fb))
+                      (= s2 (call.rt (sym rt_b_add) fa fb))
+                      (= (x1 i64) (l.val.bits s1))
+                      (= (x2 i64) (l.val.bits s2))
+                      (= (fd b1) (l.eq x1 x2))
+                      (= (tp i64) (l.and w2 (i 7)))
+                      (= (tf i64) (l.and x2 (i 7)))
+                      (ret pd ps fd tp tf))))")
+         ;; 64. Opus-2 R22: f64 data payloads spelled as the symbols inf/-inf (older AIR text) or the reader literal
+         ;;     1e999 (the canonical printer's spelling) load as +-inf instead of silently reading 0.0.
+         (m64 "(air-module m64
+                  (data fpi f64 inf)
+                  (data fni f64 -inf)
+                  (data flit f64 1e999)
+                  (data fq pair (1.5 -1e999))
+                  (func xa_main () -> (val val val val)
+                    (block entry ()
+                      (= a (h.const (data fpi)))
+                      (= b (h.const (data fni)))
+                      (= c (h.const (data flit)))
+                      (= q (h.const (data fq)))
+                      (= sa (call.rt (sym rt_b_f64_to_str) a))
+                      (= sb (call.rt (sym rt_b_f64_to_str) b))
+                      (= sc (call.rt (sym rt_b_f64_to_str) c))
+                      (= sq (call.rt (sym rt_b_format_sexp) q))
+                      (ret sa sb sc sq))))")
+         ;; 65. Opus-2 R24: a NaN nested in a pair/vector payload (no reader literal) is printed as 0.0 plus a
+         ;;     `(nan-at I ...)` trailer of pre-order f64 atom indexes; the listed atoms load as NaN, unlisted 0.0 and
+         ;;     2.5 stay numbers, and the genuine symbol `nan` stays a symbol.
+         (m65 "(air-module m65
+                  (data q pair (1.5 0.0 #(0.0 2.5) (0.0 . nan) 0.0) (nan-at 1 2 4))
+                  (func xa_main () -> (val val val val val val val val)
+                    (block entry ()
+                      (= q (h.const (data q)))
+                      (= i0 (h.const 0))
+                      (= a (call.rt (sym rt_b_car) q))
+                      (= r1 (call.rt (sym rt_b_cdr) q))
+                      (= b (call.rt (sym rt_b_car) r1))
+                      (= r2 (call.rt (sym rt_b_cdr) r1))
+                      (= v (call.rt (sym rt_b_car) r2))
+                      (= c (call.rt (sym rt_b_vec_ref) v i0))
+                      (= r3 (call.rt (sym rt_b_cdr) r2))
+                      (= p (call.rt (sym rt_b_car) r3))
+                      (= d (call.rt (sym rt_b_car) p))
+                      (= e (call.rt (sym rt_b_cdr) p))
+                      (= r4 (call.rt (sym rt_b_cdr) r3))
+                      (= z (call.rt (sym rt_b_car) r4))
+                      (= ea (call.rt (sym rt_b_f64_eq) a a))
+                      (= eb (call.rt (sym rt_b_f64_eq) b b))
+                      (= ec (call.rt (sym rt_b_f64_eq) c c))
+                      (= ed (call.rt (sym rt_b_f64_eq) d d))
+                      (= ez (call.rt (sym rt_b_f64_eq) z z))
+                      (= sn (h.const (sym nan)))
+                      (= qb (call.rt (sym rt_b_equal) b sn))
+                      (= qe (call.rt (sym rt_b_equal) e sn))
+                      (= se (call.rt (sym rt_b_format_sexp) e))
+                      (ret ea eb ec ed ez qb qe se))))")
          (exp200 (xaire-repeat-wrap 200 "7")))
     (->> acc
       (xaire-st-check "53a.rt_map_len_href" m53 "heap_count" nil 1000 nil 'done "3")
@@ -11000,6 +11192,12 @@
       (xaire-st-check "62e.first_class_map_clo" m62 "map_clo" nil 10000 nil 'done "(values 2 3 2 0)")
       (xaire-st-check "62f.first_class_map_error_clo_msgs" m62 "clo_errs" nil 10000 nil 'done
         "(values #(err \"map expects even number of key/value arguments\\n\") #(err \"bad 2 y\") #(err \"error\"))")
+      (xaire-st-check "63.l_val_bits_host_identity" m63 "xa_main" nil 1000 nil 'done
+        "(values nil t nil 1 5)")
+      (xaire-st-check "64.f64_data_inf_payloads" m64 "xa_main" nil 1000 nil 'done
+        "(values \"inf\" \"-inf\" \"inf\" \"(1.5 -inf)\")")
+      (xaire-st-check "65.nested_nan_data_trailer" m65 "xa_main" nil 1000 nil 'done
+        "(values t nil nil nil t nil t \"nan\")")
       reverse)))
 
 ;; Wraps `inner` in `n` nested parenthesis pairs for deep-reification self-test expectations.
