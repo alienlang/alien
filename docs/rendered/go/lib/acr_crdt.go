@@ -2,11 +2,14 @@
 package acr_crdt
 
 // Alien semantics helpers used below
+type AlSym string
+
 type AlPair struct {
 	Head any
 	Tail any
 }
 
+func alSym(s string) AlSym { return AlSym(s) }
 func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, "", [] are true)
 func alAnd(a any, b func() any) any { if alTruthy(a) { return b() }; return nil }
 func alOr(a any, b func() any) any { if alTruthy(a) { return a }; return b() }
@@ -117,6 +120,7 @@ func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok 
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
+func alList(xs ...any) []any { return xs }
 func alGet(m map[any]any, k any) any { return m[k] }
 func alMapGetOr(m any, k any, d any) any {
 	mp, ok := m.(map[any]any)
@@ -138,6 +142,9 @@ func alPut(m any, k, v any) any {
 	return m
 }
 func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
+func alQuasiquote(x any) any { return x }
+func alUnquote(x any) any { return x }
+func alUnquoteSplice(x any) any { return x }
 
 // module acr_crdt
 
@@ -1379,66 +1386,34 @@ func crdtSameVariant(a CrdtVal, b CrdtVal) bool {
 	return (crdtTagRank(a) == crdtTagRank(b))
 }
 
+// Generate a typed join arm per variant; an unexpected second tag keeps the original state.
+// macro
+func crdtJoinVariants(a any, b any, variants ...any) any {
+	arms := func(self any, xs any) any {
+		if (xs == nil) {
+			return nil
+		} else {
+			row := alHead(xs)
+			tag := alHead(row)
+			join := alHead(alTail(row))
+			return alCons(alQuasiquote(alList(alList(alUnquote(tag), alSym("left")), alList(alSym("match"), alUnquote(b), alList(alList(alUnquote(tag), alSym("right")), alList(alUnquote(tag), alList(alUnquote(join), alSym("left"), alSym("right")))), alList(alSym("_"), alUnquote(a))))), self(self, alTail(xs)))
+		}
+	}
+	return alQuasiquote(alList(alSym("match"), alUnquote(a), alUnquoteSplice(arms(arms, variants))))
+}
+
 // Merge two states of the same variant with that variant's semilattice join.
 // local
 func crdtMergeSame(a CrdtVal, b CrdtVal) CrdtVal {
-	__xar_m := a
-	if __xar_v, ok := __xar_m.(CrdtGCounter); ok {
-		ga := __xar_v.Gc
-		_ = ga
-		__xar_m_2 := b
-		if __xar_v_2, ok := __xar_m_2.(CrdtGCounter); ok {
-			gb := __xar_v_2.Gc
-			_ = gb
-			return CrdtGCounter{Gc: gcounterMerge(ga, gb)}
-		}
-		return a
-	}
-	if __xar_v, ok := __xar_m.(CrdtPNCounter); ok {
-		pa := __xar_v.Pn
-		_ = pa
-		__xar_m_2 := b
-		if __xar_v_2, ok := __xar_m_2.(CrdtPNCounter); ok {
-			pb := __xar_v_2.Pn
-			_ = pb
-			return CrdtPNCounter{Pn: pncounterMerge(pa, pb)}
-		}
-		return a
-	}
-	if __xar_v, ok := __xar_m.(CrdtLWW); ok {
-		la := __xar_v.Reg
-		_ = la
-		__xar_m_2 := b
-		if __xar_v_2, ok := __xar_m_2.(CrdtLWW); ok {
-			lb := __xar_v_2.Reg
-			_ = lb
-			return CrdtLWW{Reg: lwwMerge(la, lb)}
-		}
-		return a
-	}
-	if __xar_v, ok := __xar_m.(CrdtORSet); ok {
-		oa := __xar_v.Os
-		_ = oa
-		__xar_m_2 := b
-		if __xar_v_2, ok := __xar_m_2.(CrdtORSet); ok {
-			ob := __xar_v_2.Os
-			_ = ob
-			return CrdtORSet{Os: orsetMerge(oa, ob)}
-		}
-		return a
-	}
-	if __xar_v, ok := __xar_m.(CrdtMVReg); ok {
-		ma := __xar_v.Mv
-		_ = ma
-		__xar_m_2 := b
-		if __xar_v_2, ok := __xar_m_2.(CrdtMVReg); ok {
-			mb := __xar_v_2.Mv
-			_ = mb
-			return CrdtMVReg{Mv: mvregMerge(ma, mb)}
-		}
-		return a
-	}
-	panic("non-exhaustive")
+	return crdtJoinVariants(
+		a,
+		b,
+		CrdtGCounter{Gc: gcounterMerge},
+		CrdtPNCounter{Pn: pncounterMerge},
+		CrdtLWW{Reg: lwwMerge},
+		CrdtORSet{Os: orsetMerge},
+		CrdtMVReg{Mv: mvregMerge},
+	)
 }
 
 // Join two tagged CrdtVal states as an ordinal sum: same variants merge, otherwise the higher

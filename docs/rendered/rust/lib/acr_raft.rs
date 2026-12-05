@@ -204,6 +204,50 @@ pub mod acr_raft {
         RaftRouterSt { n, nodes, groups, alive, terms, roles, cached_leader, next_ref, drop_every, dup_every, reorder_every, counter, held_from, held_to, held, stat_fwd, stat_drop, stat_dup, stat_reord }
     }
 
+    /// Thread a struct through a sequence of (setter-fn value) updates in left-to-right order.
+    // macro
+    pub fn set_st(st: Val, updates: Val) -> Val {
+        let go = (|self_, acc, us| {
+            if us.is_none() {
+                acc
+            } else {
+                self_(self_, vec![head(head(us)), acc, head(tail(head(us)))], tail(us))
+            }
+        });
+        go(go, st, updates)
+    }
+
+    /// Emit a correlated router control RPC allocating ref via new-ref and awaiting reply up to 2000 ms.
+    // macro
+    pub fn rcall(cluster: Val, msg_ctor: Val, args: Val) -> Val {
+        vec![
+            sym("let"),
+            vec![vec![sym("__ref"), vec![sym("new-ref"), cluster]]],
+            vec![
+                sym("router-call"),
+                cluster,
+                sym("__ref"),
+                cons(msg_ctor, cons(vec![sym("self")], cons(sym("__ref"), args))),
+                2000
+            ]
+        ]
+    }
+
+    /// Emit a correlated router RPC and extract one RaftResult variant, returning default on nil or mismatch.
+    // macro
+    pub fn rcall_as(cluster: Val, msg_ctor: Val, args: Val, default: Val, pat: Val, expr: Val) -> Val {
+        vec![
+            sym("let"),
+            vec![vec![sym("__res"), cons(sym("rcall"), cons(cluster, cons(msg_ctor, args)))]],
+            vec![
+                sym("if"),
+                vec![sym("null"), sym("__res")],
+                default,
+                vec![sym("match"), sym("__res"), vec![pat, expr], vec![sym("_"), default]]
+            ]
+        ]
+    }
+
     /// Logical clock period in milliseconds: one heartbeat per tick on leaders.
     // local
     fn tick_ms() -> i64 {
@@ -307,29 +351,14 @@ pub mod acr_raft {
     /// Append one entry at last-index + 1 in O(log n), updating the cached tail index and term.
     // local
     fn st_append(st: RaftNodeState, e: RaftLogEntry) -> RaftNodeState {
-        raftnodestate_with_last_term(
-            raftnodestate_with_last_index(
-                raftnodestate_with_log(st, map_put(raftnodestate_log(st), raftlogentry_index(e), e)),
-                raftlogentry_index(e)
-            ),
-            raftlogentry_term(e)
-        )
+        set_st(st, raftnodestate_with_log(map_put(raftnodestate_log(st), raftlogentry_index(e), e)), raftnodestate_with_last_index(raftlogentry_index(e)), raftnodestate_with_last_term(raftlogentry_term(e)))
     }
 
     /// Drop every entry after keep-index (conflict truncation), recomputing the cached tail.
     // local
     fn st_truncate_after(st: RaftNodeState, keep_index: i64) -> RaftNodeState {
         let keep_term = raft_term_at(st, keep_index);
-        raftnodestate_with_last_term(
-            raftnodestate_with_last_index(
-                raftnodestate_with_log(
-                    st,
-                    log_drop_range(raftnodestate_log(st), al_wrap((keep_index + 1)), raftnodestate_last_index(st))
-                ),
-                keep_index
-            ),
-            keep_term
-        )
+        set_st(st, raftnodestate_with_log(log_drop_range(raftnodestate_log(st), al_wrap((keep_index + 1)), raftnodestate_last_index(st))), raftnodestate_with_last_index(keep_index), raftnodestate_with_last_term(keep_term))
     }
 
     /// Insert chronological entries into an indexed log map.
@@ -383,10 +412,7 @@ pub mod acr_raft {
     // local
     fn step_down_if_higher(st: RaftNodeState, rpc_term: i64) -> RaftNodeState {
         if (rpc_term > raftnodestate_term(st)) {
-            raftnodestate_with_voted_for(
-                raftnodestate_with_role(raftnodestate_with_term(st, rpc_term), sym("follower")),
-                None
-            )
+            set_st(st, raftnodestate_with_term(rpc_term), raftnodestate_with_role(sym("follower")), raftnodestate_with_voted_for(None))
         } else {
             st
         }
@@ -1649,16 +1675,7 @@ pub mod acr_raft {
                     al_wrap((raftrouterst_stat_dup(rs1) + 1))
                 ))
             } else if (al_truthy(chaos_hit(raftrouterst_reorder_every(rs1), c)) && raftrouterst_held(rs1).is_none()) {
-                raftrouterst_with_held(
-                    raftrouterst_with_held_to(
-                        raftrouterst_with_held_from(
-                            raftrouterst_with_stat_reord(rs1, al_wrap((raftrouterst_stat_reord(rs1) + 1))),
-                            from
-                        ),
-                        to
-                    ),
-                    rpc
-                )
+                set_st(rs1, raftrouterst_with_stat_reord(al_wrap((raftrouterst_stat_reord(rs1) + 1))), raftrouterst_with_held_from(from), raftrouterst_with_held_to(to), raftrouterst_with_held(rpc))
             } else {
                 router_deliver(rs1, from, to, rpc);
                 release_held(raftrouterst_with_stat_fwd(rs1, al_wrap((raftrouterst_stat_fwd(rs1) + 1))))
@@ -1790,10 +1807,7 @@ pub mod acr_raft {
                 router_loop(rs)
             }
             acr_raft::RaftRouterMsg::RouterChaos(reply_to, ref_, drop_every, dup_every, reorder_every) => {
-                let rs1 = raftrouterst_with_reorder_every(
-                    raftrouterst_with_dup_every(raftrouterst_with_drop_every(rs, drop_every), dup_every),
-                    reorder_every
-                );
+                let rs1 = set_st(rs, raftrouterst_with_drop_every(drop_every), raftrouterst_with_dup_every(dup_every), raftrouterst_with_reorder_every(reorder_every));
                 let rs2 = (if (reorder_every > 0) { rs1 } else { release_held(rs1) });
                 send(reply_to, acr_raft::RaftReplyMsg::RaftReply(ref_, acr_raft::RaftResult::ResBool(true)));
                 router_loop(rs2)
@@ -2081,88 +2095,43 @@ pub mod acr_raft {
     /// Split the transport into group-a, group-b, and a third group of all unlisted nodes.
     // !caps: !actors
     pub fn raft_partition(cluster: RaftCluster, group_a: Vec<i64>, group_b: Vec<i64>) -> bool {
-        result_bool({
-            let ref_ = new_ref(cluster);
-            router_call(cluster, ref_, acr_raft::RaftRouterMsg::RouterPartition(self_(), ref_, group_a, group_b), 2000)
-        })
+        result_bool(rcall(cluster, routerpartition, group_a, group_b))
     }
 
     /// Restore full transport connectivity.
     // !caps: !actors
     pub fn raft_heal(cluster: RaftCluster) -> bool {
-        result_bool({
-            let ref_ = new_ref(cluster);
-            router_call(cluster, ref_, acr_raft::RaftRouterMsg::RouterHeal(self_(), ref_), 2000)
-        })
+        result_bool(rcall(cluster, routerheal))
     }
 
     /// Crash one replica: it stops participating but keeps persistent state for restart.
     // !caps: !actors
     pub fn raft_kill_node(cluster: RaftCluster, id: i64) -> bool {
-        result_bool({
-            let ref_ = new_ref(cluster);
-            router_call(cluster, ref_, acr_raft::RaftRouterMsg::RouterAlive(self_(), ref_, id, None), 2000)
-        })
+        result_bool(rcall(cluster, routeralive, id, None))
     }
 
     /// Restart one replica; it catches up from AppendEntries or an InstallSnapshot.
     // !caps: !actors
     pub fn raft_restart_node(cluster: RaftCluster, id: i64) -> bool {
-        result_bool({
-            let ref_ = new_ref(cluster);
-            router_call(cluster, ref_, acr_raft::RaftRouterMsg::RouterAlive(self_(), ref_, id, true), 2000)
-        })
+        result_bool(rcall(cluster, routeralive, id, true))
     }
 
     /// Enable deterministic transport chaos: drop, duplicate, or reorder every k-th peer RPC (0 = off).
     // !caps: !actors
     pub fn raft_set_chaos(cluster: RaftCluster, drop_every: i64, dup_every: i64, reorder_every: i64) -> bool {
-        result_bool({
-            let ref_ = new_ref(cluster);
-            router_call(cluster, ref_, acr_raft::RaftRouterMsg::RouterChaos(self_(), ref_, drop_every, dup_every, reorder_every), 2000)
-        })
+        result_bool(rcall(cluster, routerchaos, drop_every, dup_every, reorder_every))
     }
 
     /// Return #(forwarded dropped duplicated reordered) peer RPC counters, or nil on timeout.
     // !caps: !actors
     pub fn raft_chaos_stats(cluster: RaftCluster) -> Option<(i64, i64, i64, i64)> {
-        let res = {
-            let ref_ = new_ref(cluster);
-            router_call(cluster, ref_, acr_raft::RaftRouterMsg::RouterStats(self_(), ref_), 2000)
-        };
-        if res.is_none() {
-            None
-        } else {
-            match res {
-                acr_raft::RaftResult::ResStats(f, d, u, r) => {
-                    vec![f, d, u, r]
-                }
-                _ => {
-                    None
-                }
-            }
-        }
+        rcall_as(cluster, routerstats, None, None, acr_raft::RaftResult::ResStats(f, d, u, r), vec![f, d, u, r])
     }
 
     /// Return the discovered majority-backed leader id, or -1 while none is known.
     // !caps: !actors
     pub fn raft_leader(cluster: RaftCluster) -> i64 {
-        let res = {
-            let ref_ = new_ref(cluster);
-            router_call(cluster, ref_, acr_raft::RaftRouterMsg::RouterLeader(self_(), ref_), 2000)
-        };
-        if res.is_none() {
-            -1
-        } else {
-            match res {
-                acr_raft::RaftResult::ResLeader(id) => {
-                    id
-                }
-                _ => {
-                    -1
-                }
-            }
-        }
+        rcall_as(cluster, routerleader, None, -1, acr_raft::RaftResult::ResLeader(id), id)
     }
 
     /// Poll for a majority-backed leader for up to timeout-ms, returning its id or -1.
@@ -2180,40 +2149,19 @@ pub mod acr_raft {
     /// Return a snapshot of one replica's Raft state (alive is nil while crashed), or nil.
     // !caps: !actors
     pub fn raft_node_state(cluster: RaftCluster, id: i64) -> Option<RaftNodeState> {
-        let res = {
-            let ref_ = new_ref(cluster);
-            router_call(cluster, ref_, acr_raft::RaftRouterMsg::RouterInspect(self_(), ref_, id), 2000)
-        };
-        if res.is_none() {
-            None
-        } else {
-            match res {
-                acr_raft::RaftResult::ResState(st) => {
-                    st
-                }
-                _ => {
-                    None
-                }
-            }
-        }
+        rcall_as(cluster, routerinspect, id(), None, acr_raft::RaftResult::ResState(st), st)
     }
 
     /// Compact the discovered leader at lastApplied; lagging peers then receive InstallSnapshot.
     // !caps: !actors
     pub fn raft_snapshot(cluster: RaftCluster) -> bool {
-        result_bool({
-            let ref_ = new_ref(cluster);
-            router_call(cluster, ref_, acr_raft::RaftRouterMsg::RouterSnapshot(self_(), ref_), 2000)
-        })
+        result_bool(rcall(cluster, routersnapshot))
     }
 
     /// Stop the router and every replica actor.
     // !caps: !actors
     pub fn raft_cluster_stop(cluster: RaftCluster) -> bool {
-        result_bool({
-            let ref_ = new_ref(cluster);
-            router_call(cluster, ref_, acr_raft::RaftRouterMsg::RouterStop(self_(), ref_), 2000)
-        })
+        result_bool(rcall(cluster, routerstop))
     }
 
 }

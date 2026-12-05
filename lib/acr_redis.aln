@@ -413,45 +413,72 @@
            (Ok (cons (sub buf body-start end) (fx+ end 2)))
            (Err "protocol: missing CRLF after RESP bulk payload"))))))
 
+  ;; Unwrap Result bindings sequentially, short-circuiting immediately on Err.
+  (defmacro let-ok (bnds &rest body)
+    (let ((go (lambda (self bs)
+                (if (null bs)
+                  (if (null (cdr body)) (car body) (cons 'progn body))
+                  (let ((v (car (car bs)))
+                        (expr (car (cdr (car bs)))))
+                    (list 'match expr
+                      (list (list 'Err '__e) (list 'Err '__e))
+                      (list (list 'Ok v) (self self (cdr bs)))))))))
+      (go go bnds)))
+
+  ;; Find the header CRLF at lstart, binding cr-var on success or returning the standard RESP header Err.
+  (defmacro with-crlf (cr-var buf n lstart body)
+    (list 'let (list (list cr-var (list 'find-crlf buf n lstart 65536)))
+      (list 'cond
+        (list (list 'fx= cr-var -1) (list 'Err "incomplete: header line awaiting CRLF"))
+        (list (list 'fx= cr-var -2) (list 'Err "limit: RESP header line exceeds 64 KiB"))
+        (list (list 'fx= cr-var -3) (list 'Err "protocol: bare CR or LF in RESP header line"))
+        (list 't body))))
+
+  ;; Emit an inline bounds + CRLF check for a fast-path RESP bulk string slice.
+  (defmacro decode-bulk-slice (buf n bstart blen)
+    (list 'let* (list (list '__bl blen)
+                      (list '__bs bstart)
+                      (list '__end '(fx+ __bs __bl)))
+      (list 'cond
+        (list (list 'fx> '(fx+ __end 2) n) (list 'Err "incomplete: bulk payload truncated"))
+        (list (list 'and (list 'fx= (list 'byte buf '__end) 13) (list 'fx= (list 'byte buf '(fx+ __end 1)) 10))
+          (list 'Ok (list 'cons (list 'RespBulk (list 'sub buf '__bs '__end)) '(fx+ __end 2))))
+        (list 't (list 'Err "protocol: missing CRLF after RESP bulk payload")))))
+
+  ;; Decode a length-bounded RESP collection (Map/Set/Push) of items or pairs and wrap with ctor.
+  (defmacro decode-resp-coll (buf n lstart cr next depth label dec-fn ctor)
+    (list 'let-ok (list (list '__cnt (list 'parse-resp-len-range buf lstart cr 'nil)))
+      (list 'if '(or (fx< __cnt 0) (fx> __cnt 65536))
+        (list 'Err (cat "limit: " label " length out of bounds"))
+        (list 'let-ok (list (list '__p (list dec-fn buf n next '__cnt (list 'fx+ depth 1) 'nil)))
+          (list 'Ok (list 'cons (list ctor '(car __p)) '(cdr __p)))))))
+
   ;; Decode count consecutive RESP values at depth+1 into a list.
   (def- decode-n-items ((buf str) (n i64) (pos i64) (rem i64) (depth i64) (acc (list RespVal)))
       -> (Result (pair (list RespVal) i64) str)
     (if (fx= rem 0)
       (Ok (cons (reverse acc) pos))
-      (match (decode-resp-depth buf n pos depth)
-        ((Err e) (Err e))
-        ((Ok p) (decode-n-items buf n (cdr p) (fx- rem 1) depth (cons (car p) acc))))))
+      (let-ok ((p (decode-resp-depth buf n pos depth)))
+        (decode-n-items buf n (cdr p) (fx- rem 1) depth (cons (car p) acc)))))
 
   ;; Decode count consecutive RESP key-value pairs at depth+1 into a list of pairs.
   (def- decode-n-pairs ((buf str) (n i64) (pos i64) (rem i64) (depth i64) (acc (list (pair RespVal RespVal))))
       -> (Result (pair (list (pair RespVal RespVal)) i64) str)
     (if (fx= rem 0)
       (Ok (cons (reverse acc) pos))
-      (match (decode-resp-depth buf n pos depth)
-        ((Err e) (Err e))
-        ((Ok kp)
-         (match (decode-resp-depth buf n (cdr kp) depth)
-           ((Err e) (Err e))
-           ((Ok vp)
-            (decode-n-pairs buf n (cdr vp) (fx- rem 1) depth
-              (cons (cons (car kp) (car vp)) acc))))))))
+      (let-ok ((kp (decode-resp-depth buf n pos depth))
+               (vp (decode-resp-depth buf n (cdr kp) depth)))
+        (decode-n-pairs buf n (cdr vp) (fx- rem 1) depth
+          (cons (cons (car kp) (car vp)) acc)))))
 
   ;; General bulk string decoder fallback after prefix '$' when length is not 1-2 ASCII digits.
   (def- decode-bulk-slow ((buf str) (n i64) (lstart i64)) -> (Result (pair RespVal i64) str)
-    (let ((cr (find-crlf buf n lstart 65536)))
-      (cond
-        ((fx= cr -1) (Err "incomplete: header line awaiting CRLF"))
-        ((fx= cr -2) (Err "limit: RESP header line exceeds 64 KiB"))
-        ((fx= cr -3) (Err "protocol: bare CR or LF in RESP header line"))
-        (t
-         (match (parse-resp-len-range buf lstart cr t)
-           ((Err e) (Err e))
-           ((Ok blen)
-            (if (fx= blen -1)
-              (Ok (cons (RespNull) (fx+ cr 2)))
-              (match (decode-bulk-payload buf n (fx+ cr 2) blen)
-                ((Err e) (Err e))
-                ((Ok p) (Ok (cons (RespBulk (car p)) (cdr p))))))))))))
+    (with-crlf cr buf n lstart
+      (let-ok ((blen (parse-resp-len-range buf lstart cr t)))
+        (if (fx= blen -1)
+          (Ok (cons (RespNull) (fx+ cr 2)))
+          (let-ok ((p (decode-bulk-payload buf n (fx+ cr 2) blen)))
+            (Ok (cons (RespBulk (car p)) (cdr p))))))))
 
   ;; Fast-path bulk string decode after prefix '$': handles 1-digit and 2-digit lengths without
   ;; calling find-crlf or allocating intermediate Result/pair wrappers.
@@ -461,24 +488,10 @@
         (let ((b1 (byte buf (fx+ lstart 1))))
           (cond
             ((and (fx= b1 13) (fx= (byte buf (fx+ lstart 2)) 10))
-             (let* ((blen (fx- b0 48))
-                    (bstart (fx+ lstart 3))
-                    (end (fx+ bstart blen)))
-               (cond
-                 ((fx> (fx+ end 2) n) (Err "incomplete: bulk payload truncated"))
-                 ((and (fx= (byte buf end) 13) (fx= (byte buf (fx+ end 1)) 10))
-                  (Ok (cons (RespBulk (sub buf bstart end)) (fx+ end 2))))
-                 (t (Err "protocol: missing CRLF after RESP bulk payload")))))
+             (decode-bulk-slice buf n (fx+ lstart 3) (fx- b0 48)))
             ((and (fx>= b1 48) (fx<= b1 57) (fx< (fx+ lstart 3) n)
                   (fx= (byte buf (fx+ lstart 2)) 13) (fx= (byte buf (fx+ lstart 3)) 10))
-             (let* ((blen (fx+ (fx* (fx- b0 48) 10) (fx- b1 48)))
-                    (bstart (fx+ lstart 4))
-                    (end (fx+ bstart blen)))
-               (cond
-                 ((fx> (fx+ end 2) n) (Err "incomplete: bulk payload truncated"))
-                 ((and (fx= (byte buf end) 13) (fx= (byte buf (fx+ end 1)) 10))
-                  (Ok (cons (RespBulk (sub buf bstart end)) (fx+ end 2))))
-                 (t (Err "protocol: missing CRLF after RESP bulk payload")))))
+             (decode-bulk-slice buf n (fx+ lstart 4) (fx+ (fx* (fx- b0 48) 10) (fx- b1 48))))
             (t (decode-bulk-slow buf n lstart))))
         (decode-bulk-slow buf n lstart))))
 
@@ -493,124 +506,78 @@
              (lstart (fx+ pos 1)))
          (if (fx= prefix 36)
            (decode-bulk-fast buf n lstart)
-           (let ((cr (find-crlf buf n lstart 65536)))
-             (cond
-               ((fx= cr -1) (Err "incomplete: header line awaiting CRLF"))
-               ((fx= cr -2) (Err "limit: RESP header line exceeds 64 KiB"))
-               ((fx= cr -3) (Err "protocol: bare CR or LF in RESP header line"))
-               (t
-                (let ((next (fx+ cr 2)))
-                  (cond
-                    ;; '*' Array (with RESP2 *-1 null compatibility)
-                    ((fx= prefix 42)
-                     (match (parse-resp-len-range buf lstart cr t)
-                       ((Err e) (Err e))
-                       ((Ok cnt)
-                        (cond
-                          ((fx= cnt -1) (Ok (cons (RespNull) next)))
-                          ((or (fx< cnt 0) (fx> cnt 65536))
-                           (Err "limit: RESP array length out of bounds"))
-                          (t
-                           (match (decode-n-items buf n next cnt (fx+ depth 1) nil)
-                             ((Err e) (Err e))
-                             ((Ok p) (Ok (cons (RespArray (car p)) (cdr p))))))))))
-                    ;; '+' Simple string
-                    ((fx= prefix 43) (Ok (cons (RespSimple (sub buf lstart cr)) next)))
-                    ;; ':' Integer
-                    ((fx= prefix 58)
-                     (match (parse-strict-int-range buf lstart cr)
-                       ((Err e) (Err e))
-                       ((Ok v) (Ok (cons (RespInt v) next)))))
-                    ;; '-' Simple error
-                    ((fx= prefix 45) (Ok (cons (RespError (sub buf lstart cr)) next)))
-                    ;; '_' RESP3 Null
-                    ((fx= prefix 95)
-                     (if (fx= cr lstart)
-                       (Ok (cons (RespNull) next))
-                       (Err "protocol: non-empty RESP3 null frame")))
-                    ;; '#' RESP3 Boolean
-                    ((fx= prefix 35)
-                     (if (fx= (fx- cr lstart) 1)
-                       (let ((bc (byte buf lstart)))
-                         (cond
-                           ((fx= bc 116) (Ok (cons (RespBool t) next)))
-                           ((fx= bc 102) (Ok (cons (RespBool nil) next)))
-                           (t (Err "protocol: invalid RESP3 boolean (expected t or f)"))))
-                       (Err "protocol: invalid RESP3 boolean (expected t or f)")))
-                    ;; '%' RESP3 Map
-                    ((fx= prefix 37)
-                     (match (parse-resp-len-range buf lstart cr nil)
-                       ((Err e) (Err e))
-                       ((Ok cnt)
-                        (if (or (fx< cnt 0) (fx> cnt 65536))
-                          (Err "limit: RESP3 map length out of bounds")
-                          (match (decode-n-pairs buf n next cnt (fx+ depth 1) nil)
-                            ((Err e) (Err e))
-                            ((Ok p) (Ok (cons (RespMap (car p)) (cdr p)))))))))
-                    ;; ',' RESP3 Double
-                    ((fx= prefix 44)
-                     (match (parse-resp-double (sub buf lstart cr))
-                       ((Err e) (Err e))
-                       ((Ok d) (Ok (cons (RespDouble d) next)))))
-                    ;; '(' RESP3 BigNumber
-                    ((fx= prefix 40)
-                     (let ((line (sub buf lstart cr)))
-                       (if (valid-bignum-p line)
-                         (Ok (cons (RespBigNum line) next))
-                         (Err "protocol: invalid RESP3 bignum"))))
-                    ;; '!' RESP3 Blob error
-                    ((fx= prefix 33)
-                     (match (parse-resp-len-range buf lstart cr nil)
-                       ((Err e) (Err e))
-                       ((Ok blen)
-                        (match (decode-bulk-payload buf n next blen)
-                          ((Err e) (Err e))
-                          ((Ok p) (Ok (cons (RespBlobError (car p)) (cdr p))))))))
-                    ;; '=' RESP3 Verbatim string (enc:payload where enc is 3 bytes)
-                    ((fx= prefix 61)
-                     (match (parse-resp-len-range buf lstart cr nil)
-                       ((Err e) (Err e))
-                       ((Ok blen)
-                        (if (fx< blen 4)
-                          (Err "protocol: RESP3 verbatim length < 4")
-                          (match (decode-bulk-payload buf n next blen)
-                            ((Err e) (Err e))
-                            ((Ok p)
-                             (let ((body (car p)))
-                               (if (not (fx= (byte body 3) 58))
-                                 (Err "protocol: RESP3 verbatim missing ':' separator")
-                                 (Ok (cons (RespVerbatim (sub body 0 3) (sub body 4 (len body))) (cdr p)))))))))))
-                    ;; '~' RESP3 Set
-                    ((fx= prefix 126)
-                     (match (parse-resp-len-range buf lstart cr nil)
-                       ((Err e) (Err e))
-                       ((Ok cnt)
-                        (if (or (fx< cnt 0) (fx> cnt 65536))
-                          (Err "limit: RESP3 set length out of bounds")
-                          (match (decode-n-items buf n next cnt (fx+ depth 1) nil)
-                            ((Err e) (Err e))
-                            ((Ok p) (Ok (cons (RespSet (car p)) (cdr p)))))))))
-                    ;; '>' RESP3 Push
-                    ((fx= prefix 62)
-                     (match (parse-resp-len-range buf lstart cr nil)
-                       ((Err e) (Err e))
-                       ((Ok cnt)
-                        (if (or (fx< cnt 0) (fx> cnt 65536))
-                          (Err "limit: RESP3 push length out of bounds")
-                          (match (decode-n-items buf n next cnt (fx+ depth 1) nil)
-                            ((Err e) (Err e))
-                            ((Ok p) (Ok (cons (RespPush (car p)) (cdr p)))))))))
-                    ;; '|' RESP3 Attribute: decode and discard the metadata map, then return the value it annotates
-                    ((fx= prefix 124)
-                     (match (parse-resp-len-range buf lstart cr nil)
-                       ((Err e) (Err e))
-                       ((Ok cnt)
-                        (if (or (fx< cnt 0) (fx> cnt 65536))
-                          (Err "limit: RESP3 attribute length out of bounds")
-                          (match (decode-n-pairs buf n next cnt (fx+ depth 1) nil)
-                            ((Err e) (Err e))
-                            ((Ok p) (decode-resp-depth buf n (cdr p) (fx+ depth 1))))))))
-                    (t (Err "protocol: unknown RESP prefix byte"))))))))))))
+           (with-crlf cr buf n lstart
+             (let ((next (fx+ cr 2)))
+               (cond
+                 ;; '*' Array (with RESP2 *-1 null compatibility)
+                 ((fx= prefix 42)
+                  (let-ok ((cnt (parse-resp-len-range buf lstart cr t)))
+                    (cond
+                      ((fx= cnt -1) (Ok (cons (RespNull) next)))
+                      ((or (fx< cnt 0) (fx> cnt 65536))
+                       (Err "limit: RESP array length out of bounds"))
+                      (t
+                       (let-ok ((p (decode-n-items buf n next cnt (fx+ depth 1) nil)))
+                         (Ok (cons (RespArray (car p)) (cdr p))))))))
+                 ;; '+' Simple string
+                 ((fx= prefix 43) (Ok (cons (RespSimple (sub buf lstart cr)) next)))
+                 ;; ':' Integer
+                 ((fx= prefix 58)
+                  (let-ok ((v (parse-strict-int-range buf lstart cr))) (Ok (cons (RespInt v) next))))
+                 ;; '-' Simple error
+                 ((fx= prefix 45) (Ok (cons (RespError (sub buf lstart cr)) next)))
+                 ;; '_' RESP3 Null
+                 ((fx= prefix 95)
+                  (if (fx= cr lstart)
+                    (Ok (cons (RespNull) next))
+                    (Err "protocol: non-empty RESP3 null frame")))
+                 ;; '#' RESP3 Boolean
+                 ((fx= prefix 35)
+                  (if (fx= (fx- cr lstart) 1)
+                    (let ((bc (byte buf lstart)))
+                      (cond
+                        ((fx= bc 116) (Ok (cons (RespBool t) next)))
+                        ((fx= bc 102) (Ok (cons (RespBool nil) next)))
+                        (t (Err "protocol: invalid RESP3 boolean (expected t or f)"))))
+                    (Err "protocol: invalid RESP3 boolean (expected t or f)")))
+                 ;; '%' RESP3 Map
+                 ((fx= prefix 37) (decode-resp-coll buf n lstart cr next depth "RESP3 map" decode-n-pairs RespMap))
+                 ;; ',' RESP3 Double
+                 ((fx= prefix 44)
+                  (let-ok ((d (parse-resp-double (sub buf lstart cr)))) (Ok (cons (RespDouble d) next))))
+                 ;; '(' RESP3 BigNumber
+                 ((fx= prefix 40)
+                  (let ((line (sub buf lstart cr)))
+                    (if (valid-bignum-p line)
+                      (Ok (cons (RespBigNum line) next))
+                      (Err "protocol: invalid RESP3 bignum"))))
+                 ;; '!' RESP3 Blob error
+                 ((fx= prefix 33)
+                  (let-ok ((blen (parse-resp-len-range buf lstart cr nil))
+                           (p (decode-bulk-payload buf n next blen)))
+                    (Ok (cons (RespBlobError (car p)) (cdr p)))))
+                 ;; '=' RESP3 Verbatim string (enc:payload where enc is 3 bytes)
+                 ((fx= prefix 61)
+                  (let-ok ((blen (parse-resp-len-range buf lstart cr nil)))
+                    (if (fx< blen 4)
+                      (Err "protocol: RESP3 verbatim length < 4")
+                      (let-ok ((p (decode-bulk-payload buf n next blen)))
+                        (let ((body (car p)))
+                          (if (not (fx= (byte body 3) 58))
+                            (Err "protocol: RESP3 verbatim missing ':' separator")
+                            (Ok (cons (RespVerbatim (sub body 0 3) (sub body 4 (len body))) (cdr p)))))))))
+                 ;; '~' RESP3 Set
+                 ((fx= prefix 126) (decode-resp-coll buf n lstart cr next depth "RESP3 set" decode-n-items RespSet))
+                 ;; '>' RESP3 Push
+                 ((fx= prefix 62) (decode-resp-coll buf n lstart cr next depth "RESP3 push" decode-n-items RespPush))
+                 ;; '|' RESP3 Attribute: decode and discard the metadata map, then return the value it annotates
+                 ((fx= prefix 124)
+                  (let-ok ((cnt (parse-resp-len-range buf lstart cr nil)))
+                    (if (or (fx< cnt 0) (fx> cnt 65536))
+                      (Err "limit: RESP3 attribute length out of bounds")
+                      (let-ok ((p (decode-n-pairs buf n next cnt (fx+ depth 1) nil)))
+                        (decode-resp-depth buf n (cdr p) (fx+ depth 1))))))
+                 (t (Err "protocol: unknown RESP prefix byte"))))))))))
 
   ;; Decode one RESP3/RESP2 frame starting at pos, returning (Ok (cons RespVal next-pos)).
   (def resp-decode-at ((buf str) (pos i64)) -> (Result (pair RespVal i64) str)
@@ -620,9 +587,7 @@
 
   ;; Decode a single RESP3/RESP2 frame from buf starting at offset 0.
   (def resp-decode ((buf str)) -> (Result RespVal str)
-    (match (resp-decode-at buf 0)
-      ((Err e) (Err e))
-      ((Ok p) (Ok (car p)))))
+    (let-ok ((p (resp-decode-at buf 0))) (Ok (car p))))
 
 
   ;; ============================================================================
@@ -885,85 +850,60 @@
                  ((:after 0) nil))))
       (if got (drain-conn-replies) t)))
 
+  ;; Emit a synchronous Redis connection-actor RPC: drain stale replies, send req, match reply on ref.
+  (defmacro conn-rpc (conn req-ctor req-args reply-ctor timeout-val)
+    (list 'progn
+      (list 'drain-conn-replies)
+      (list 'let (list (list 'actor (list 'redisconn-actor conn))
+                       (list 'ref (list 'fresh-ref))
+                       (list 'wait (list 'reply-wait-ms conn)))
+        (list 'send 'actor (cons req-ctor (cons '(self) (cons 'ref req-args))))
+        (list 'recv-match
+          (list (list reply-ctor 'r 'val) ':when '(fx= r ref) 'val)
+          (list '(:after wait) timeout-val)))))
+
+  ;; Run a Redis command and match its RespVal against clauses, mapping RespError/RespBlobError/unexpected to Err.
+  (defmacro redis-cmd-match (conn cmd-expr cmd-name &rest clauses)
+    (list 'let-ok (list (list '__v (list 'redis-cmd conn cmd-expr)))
+      (cons 'match
+        (cons '__v
+          (append clauses
+            (list (list (list 'RespError '__msg) (list 'Err '__msg))
+                  (list (list 'RespBlobError '__msg) (list 'Err '__msg))
+                  (list '_ (list 'Err (cat "protocol: unexpected RESP type for " cmd-name)))))))))
+
   ;; Execute a raw Redis command (list of argument strings) and return the decoded RespVal.
   (def redis-cmd ((conn RedisConn) (args (list str))) -> (Result RespVal str) (!io !actors)
-    (drain-conn-replies)
-    (let ((actor (redisconn-actor conn))
-          (ref (fresh-ref))
-          (wait (reply-wait-ms conn)))
-      (send actor (RConnCmd (self) ref args))
-      (recv-match
-        ((RConnValReply r res) :when (fx= r ref) res)
-        ((:after wait) (Err "io: redis-cmd actor reply timeout")))))
+    (conn-rpc conn RConnCmd (args) RConnValReply (Err "io: redis-cmd actor reply timeout")))
 
   ;; Execute GET key, returning (Ok nil) on RESP null, (Ok val) on string, or (Err msg).
   (def redis-get ((conn RedisConn) (key str)) -> (Result (? str) str) (!io !actors)
-    (match (redis-cmd conn (list "GET" key))
-      ((Err e) (Err e))
-      ((Ok v)
-       (match v
-         ((RespNull) (Ok nil))
-         ((RespBulk s) (Ok s))
-         ((RespSimple s) (Ok s))
-         ((RespError msg) (Err msg))
-         ((RespBlobError msg) (Err msg))
-         (_ (Err "protocol: unexpected RESP type for GET"))))))
+    (redis-cmd-match conn (list "GET" key) "GET"
+      ((RespNull) (Ok nil))
+      ((RespBulk s) (Ok s))
+      ((RespSimple s) (Ok s))))
 
   ;; Execute SET key val, returning (Ok t) on success or (Err msg) on error.
   (def redis-set ((conn RedisConn) (key str) (val str)) -> (Result bool str) (!io !actors)
-    (match (redis-cmd conn (list "SET" key val))
-      ((Err e) (Err e))
-      ((Ok v)
-       (match v
-         ((RespSimple s) (if (equal s "OK") (Ok t) (Err s)))
-         ((RespBulk s) (if (equal s "OK") (Ok t) (Err s)))
-         ((RespError msg) (Err msg))
-         ((RespBlobError msg) (Err msg))
-         (_ (Err "protocol: unexpected RESP type for SET"))))))
+    (redis-cmd-match conn (list "SET" key val) "SET"
+      ((RespSimple s) (if (equal s "OK") (Ok t) (Err s)))
+      ((RespBulk s) (if (equal s "OK") (Ok t) (Err s)))))
 
   ;; Execute DEL key, returning the integer count of removed keys.
   (def redis-del ((conn RedisConn) (key str)) -> (Result i64 str) (!io !actors)
-    (match (redis-cmd conn (list "DEL" key))
-      ((Err e) (Err e))
-      ((Ok v)
-       (match v
-         ((RespInt n) (Ok n))
-         ((RespError msg) (Err msg))
-         ((RespBlobError msg) (Err msg))
-         (_ (Err "protocol: unexpected RESP type for DEL"))))))
+    (redis-cmd-match conn (list "DEL" key) "DEL" ((RespInt n) (Ok n))))
 
   ;; Execute INCR key, returning the incremented integer value.
   (def redis-incr ((conn RedisConn) (key str)) -> (Result i64 str) (!io !actors)
-    (match (redis-cmd conn (list "INCR" key))
-      ((Err e) (Err e))
-      ((Ok v)
-       (match v
-         ((RespInt n) (Ok n))
-         ((RespError msg) (Err msg))
-         ((RespBlobError msg) (Err msg))
-         (_ (Err "protocol: unexpected RESP type for INCR"))))))
+    (redis-cmd-match conn (list "INCR" key) "INCR" ((RespInt n) (Ok n))))
 
   ;; Send a batch of Redis commands in a single TCP write and return all RespVal replies in order.
   (def redis-pipeline ((conn RedisConn) (cmds (list (list str)))) -> (Result (list RespVal) str) (!io !actors)
-    (drain-conn-replies)
-    (let ((actor (redisconn-actor conn))
-          (ref (fresh-ref))
-          (wait (reply-wait-ms conn)))
-      (send actor (RConnPipeline (self) ref cmds))
-      (recv-match
-        ((RConnPipeReply r res) :when (fx= r ref) res)
-        ((:after wait) (Err "io: redis-pipeline actor reply timeout")))))
+    (conn-rpc conn RConnPipeline (cmds) RConnPipeReply (Err "io: redis-pipeline actor reply timeout")))
 
   ;; Close the underlying Redis TCP connection and stop its connection actor.
   (def redis-close ((conn RedisConn)) -> bool (!io !actors)
-    (drain-conn-replies)
-    (let ((actor (redisconn-actor conn))
-          (ref (fresh-ref))
-          (wait (reply-wait-ms conn)))
-      (send actor (RConnClose (self) ref))
-      (recv-match
-        ((RConnCloseReply r ok) :when (fx= r ref) ok)
-        ((:after wait) nil))))
+    (conn-rpc conn RConnClose () RConnCloseReply nil))
 
   ;; ============================================================================
   ;; 7. ACR Pooled Async Redis Client
@@ -1304,22 +1244,21 @@
   (def redis-pool-cmd ((pool RedisPool) (args (list str))) -> (Result RespVal str) (!io !actors)
     (redis-pool-cmd-opts pool args 30000))
 
+  ;; Emit a synchronous Redis pool-actor RPC: drain stale replies, send req, match reply on ref.
+  (defmacro pool-rpc (pool req-ctor reply-ctor timeout-ms)
+    (list 'progn
+      (list 'drain-pool-replies)
+      (list 'let (list (list 'ref (list 'fresh-ref)))
+        (list 'send (list 'redispool-actor pool) (list req-ctor '(self) 'ref))
+        (list 'recv-match
+          (list (list reply-ctor 'r 'val) ':when '(fx= r ref) 'val)
+          (list (list ':after timeout-ms) 'nil)))))
+
   ;; Query pool accounting, returning nil if the pool does not answer within 5 seconds.
   (def redis-pool-stats ((pool RedisPool)) -> (? RedisPoolStats) (!io !actors)
-    (drain-pool-replies)
-    (let ((ref (fresh-ref)))
-      (send (redispool-actor pool) (RPoolStats (self) ref))
-      (recv-match
-        ((RPoolStatsReply r s) :when (fx= r ref) s)
-        ((:after 5000) nil))))
+    (pool-rpc pool RPoolStats RPoolStatsReply 5000))
 
   ;; Stop a Redis connection pool: reject new checkouts, fail queued waiters, shut down idle conns now,
   ;; and shut down leased conns as they are returned or their holders exit.
   (def redis-pool-stop ((pool RedisPool)) -> bool (!io !actors)
-    (drain-pool-replies)
-    (let ((pactor (redispool-actor pool))
-          (ref (fresh-ref)))
-      (send pactor (RPoolStop (self) ref))
-      (recv-match
-        ((RPoolStopReply r ok) :when (fx= r ref) ok)
-        ((:after 10000) nil)))))
+    (pool-rpc pool RPoolStop RPoolStopReply 10000)))
