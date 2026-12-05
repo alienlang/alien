@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 871 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 868 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -4428,6 +4428,15 @@ def xa_air_l_push_list_items(xs, item_tag, extra, acc):
     else:
         return xa_air_l_push_list_items(tail(xs), item_tag, extra, cons((head(xs) if (item_tag is None) else [head(xs), extra]), acc))
 
+# Queue only potential assignment-containing children, preserving the scanner's visit order.
+# local
+def xa_air_l_push_setq_forms(xs, acc):
+    if (xs is None):
+        return acc
+    else:
+        e = head(xs)
+        return xa_air_l_push_setq_forms(tail(xs), (cons(e, acc) if pairp(e) else acc))
+
 # Queue all `cond` clause test and body forms onto the `__xa_setq` scanner worklist.
 def xa_air_l_push_cond_scan(cls, acc):
     if (cls is None):
@@ -4437,7 +4446,7 @@ def xa_air_l_push_cond_scan(cls, acc):
         if (not (pairp(cl) and al_truthy(xa_air_proper_list_p(cl)))):
             return xa_air_l_push_cond_scan(tail(cls), acc)
         else:
-            return xa_air_l_push_cond_scan(tail(cls), xa_air_l_push_list_items(tail(cl), None, None, cons(head(cl), acc)))
+            return xa_air_l_push_cond_scan(tail(cls), xa_air_l_push_setq_forms(cl, acc))
 
 # Queue all `case` clause body forms onto the `__xa_setq` scanner worklist.
 def xa_air_l_push_case_scan(cls, acc):
@@ -4448,10 +4457,9 @@ def xa_air_l_push_case_scan(cls, acc):
         if (not (pairp(cl) and al_truthy(xa_air_proper_list_p(cl)))):
             return xa_air_l_push_case_scan(tail(cls), acc)
         else:
-            return xa_air_l_push_case_scan(tail(cls), xa_air_l_push_list_items(tail(cl), None, None, acc))
+            return xa_air_l_push_case_scan(tail(cls), xa_air_l_push_setq_forms(tail(cl), acc))
 
-# Iteratively walk a function body (stopping at `quote` and nested `lambda`) to collect all variable
-# names targeted by `__xa_setq`.
+# Find `__xa_setq` targets without descending into quoted data or nested lambdas.
 def xa_air_l_scan_setq_loop(stk, acc):
     if (stk is None):
         return acc
@@ -4461,33 +4469,28 @@ def xa_air_l_scan_setq_loop(stk, acc):
         if (not (pairp(e) and al_truthy(xa_air_proper_list_p(e)))):
             return xa_air_l_scan_setq_loop(rem, acc)
         elif (not symbolp(head(e))):
-            return xa_air_l_scan_setq_loop(xa_air_l_push_list_items(e, None, None, rem), acc)
+            return xa_air_l_scan_setq_loop(xa_air_l_push_setq_forms(e, rem), acc)
         else:
-            hn = symbol_to_string(head(e))
+            hn = head(e)
             args = tail(e)
-            if (al_equal(hn, "quote") or al_equal(hn, "lambda") or al_equal(hn, "__xa_vec_lit")):
+            if (al_eq(hn, sym("quote")) or al_eq(hn, sym("lambda")) or al_eq(hn, sym("__xa_vec_lit"))):
                 return xa_air_l_scan_setq_loop(rem, acc)
-            elif al_equal(hn, "__xa_setq"):
+            elif al_eq(hn, sym("__xa_setq")):
                 nm = (symbol_to_string(head(args)) if (pairp(args) and symbolp(head(args))) else None)
                 nacc = (acc if (nm is None) else xa_sb_put(nm, True, acc))
-                nstk = (cons(nth(1, args), rem) if pairp(tail(args)) else rem)
-                return xa_air_l_scan_setq_loop(nstk, nacc)
-            elif al_equal(hn, "case"):
-                nstk = (cons(head(args), xa_air_l_push_case_scan(tail(args), rem)) if pairp(args) else rem)
-                return xa_air_l_scan_setq_loop(nstk, acc)
-            elif al_equal(hn, "cond"):
+                rhs = nth(1, args)
+                return xa_air_l_scan_setq_loop((cons(rhs, rem) if pairp(rhs) else rem), nacc)
+            elif al_eq(hn, sym("case")):
+                tail_2 = xa_air_l_push_case_scan(tail(args), rem)
+                return xa_air_l_scan_setq_loop((cons(head(args), tail_2) if pairp(head(args)) else tail_2), acc)
+            elif al_eq(hn, sym("cond")):
                 return xa_air_l_scan_setq_loop(xa_air_l_push_cond_scan(args, rem), acc)
             else:
-                return xa_air_l_scan_setq_loop(xa_air_l_push_list_items(args, None, None, rem), acc)
+                return xa_air_l_scan_setq_loop(xa_air_l_push_setq_forms(args, rem), acc)
 
-# Pre-scan a function or lambda body for `__xa_setq` targets, returning a name set or nil when the body
-# is purely immutable.
+# Pre-scan a function or lambda body (which may be entirely immutable) for `__xa_setq` targets.
 def xa_air_l_scan_setq_names(body):
-    res = xa_air_l_scan_setq_loop(body, {})
-    if al_num_eq(al_len(res), 0):
-        return None
-    else:
-        return res
+    return xa_air_l_scan_setq_loop(body, None)
 
 # Push every expression in a list onto a scope-aware AST worklist paired with the current bound-names set.
 def xa_air_l_push_bound_all(xs, bnd, acc):
@@ -8349,14 +8352,16 @@ def xa_air_l_lower_defs_loop(defs, st, acc):
             return xa_air_l_lower_defs_loop(tail(defs), st1, cons(tail(fres), acc))
 
 # Accumulate the local effect bitmask of one AIR op/terminator (including non-tail call trap bit 32 and
-# self-recursion divergence bit 64) and record intra-module callees. Explicit `(eff ...)` overrides on
-# `call.rt`/`tailcall.rt` are honored only when `priv-p` is true, matching `xa-air-v-check-op-caps-eff`.
+# self-recursion divergence bit 64) and record intra-module callees.
+# Read the effect attribute once: `call.rt`/`tailcall.rt` honor an explicit override only when
+# `priv-p` is true, matching `xa-air-v-check-op-caps-eff`.
 def xa_air_l_op_local_eff(op, args, attrs, fn_name, fn_map, priv_p, acc_eff, callees):
     opstr = str(op)
     info = xa_air_op_info(op)
     op_eff = xa_air_v_op_eff(info)
-    attr_eff = tail(xa_air_v_attr_eff_mask(attrs, 0, None))
-    rg_attr = xa_air_v_get_attr(attrs, "ret-guard")
+    ae = (cons(None, 0) if (attrs is None) else xa_air_v_attr_eff_mask(attrs, 0, None))
+    attr_eff = tail(ae)
+    rg_attr = (None if (attrs is None) else xa_air_v_get_attr(attrs, "ret-guard"))
     rg_trap = (32 if ((not (rg_attr is None)) and (not al_equal(tail(rg_attr), "any"))) else 0)
     if al_truthy(xa_air_v_call_op_p(opstr)):
         cname = xa_air_v_callee_name(args)
@@ -8370,8 +8375,7 @@ def xa_air_l_op_local_eff(op, args, attrs, fn_name, fn_map, priv_p, acc_eff, cal
             return cons((((acc_eff | attr_eff) | call_trap) | rec_div), cons(cname, callees))
     elif (al_equal(opstr, "call.rt") or al_equal(opstr, "tailcall.rt")):
         call_trap = ((32 if al_equal(opstr, "call.rt") else 0) | rg_trap)
-        ae = xa_air_v_attr_eff_mask(attrs, 0, None)
-        use_eff = (tail(ae) if (al_truthy(priv_p) and al_truthy(head(ae))) else (op_eff | tail(ae)))
+        use_eff = (attr_eff if (al_truthy(priv_p) and al_truthy(head(ae))) else (op_eff | attr_eff))
         return cons(((acc_eff | use_eff) | call_trap), callees)
     elif (al_equal(opstr, "call.clo") or al_equal(opstr, "h.mv.call")):
         return cons((((acc_eff | op_eff) | attr_eff) | 32), callees)
@@ -8423,16 +8427,15 @@ def xa_air_l_term_succs(args, blkidx, acc):
         else:
             return xa_air_l_term_succs(tail(args), blkidx, acc)
 
-# Extract exception/handler successor block indices referenced by `h.catch.enter` instructions in a block.
+# Extract exceptional CFG successors from `h.catch.enter` instructions in a block.
+# It is the only instruction that carries the catch-entry flag used by the opcode table.
 def xa_air_l_catch_succs(insts, i, n, blkidx, acc):
     if (i >= n):
         return acc
     else:
         inst = al_vec_ref(insts, i)
         op = xa_air_inst_op(inst)
-        opstr = str(op)
-        flags = xa_air_v_op_flags(xa_air_op_info(op))
-        if ((not al_num_eq((flags & 128), 0)) or al_equal(opstr, "h.catch.enter")):
+        if al_equal((op if stringp(op) else str(op)), "h.catch.enter"):
             args = xa_air_inst_args(inst)
             a0 = (head(args) if pairp(args) else None)
             b = (
@@ -9450,7 +9453,7 @@ def xa_air_l_cmod_build_def(fname, frec, cmod, ftypes, fncaps, tfn):
         body3 = tail(tr)
         body4 = (
             body3
-            if (xa_air_l_cmod_has_struct_param_p(ptypes, cmod) is None)
+            if (not al_truthy(guard_p))
             else (
                 lambda rp:
                     xa_air_l_cmod_wrap_param_guards_rev(head(rp), tail(rp), body3, cmod)
@@ -10993,17 +10996,28 @@ def xa_air_l_cw_cands(defs, locals, exports, tfn, acc):
     else:
         d = head(defs)
         nm = nth(0, d)
-        lhit = (xa_sb_get(nm, locals) if stringp(nm) else None)
+        local_p = (xa_sb_get_val(nm, locals) if stringp(nm) else None)
+        keep = (
+            (
+                al_bool((nth(5, d) is None)) and
+                (
+                    al_bool((not al_equal(nm, tfn))) and
+                    (
+                        al_bool((not al_truthy(xa_air_l_cw_hook_name_p(nm)))) and
+                        (
+                            al_bool((not al_truthy(xa_sb_has_p(nm, exports)))) and
+                            al_bool((not al_truthy(xa_sb_has_p(nm, acc))))
+                        )
+                    )
+                )
+            )
+            if al_truthy(local_p)
+            else None
+        )
+        guards = (xa_air_l_cw_guards(d) if al_truthy(keep) else None)
         return xa_air_l_cw_cands(tail(defs), locals, exports, tfn, (
-            xa_sb_put(nm, xa_air_l_cw_guards(d), acc)
-            if ((not (lhit is None)) and
-                (not (tail(lhit) is None)) and
-                (nth(5, d) is None) and
-                (not al_equal(nm, tfn)) and
-                (not al_truthy(xa_air_l_cw_hook_name_p(nm))) and
-                (not al_truthy(xa_sb_has_p(nm, exports))) and
-                (al_truthy(xa_air_l_has_nonnil_p(xa_air_l_cw_guards(d))) or pairp(nth(7, d))) and
-                (not al_truthy(xa_sb_has_p(nm, acc))))
+            xa_sb_put(nm, guards, acc)
+            if (al_truthy(keep) and (al_truthy(xa_air_l_has_nonnil_p(guards)) or pairp(nth(7, d))))
             else acc
         ))
 
@@ -11807,8 +11821,9 @@ def xa_air_l_cw_apply(sd, cmod, tfn):
             sqs = xa_air_l_cw_setq_sets(defs, None)
             ir = xa_air_l_cw_infer_defs(defs, sqs, {}, None)
             names = tail(ir)
-            ctx0 = [cands, fn_sigs, {}, {}, xa_air_l_cw_bot_kinds(names, {}), {}, None, None]
-            fx = xa_air_l_cw_fix(names, xa_air_l_cw_bot_kinds(names, {}), head(ir), ctx0, al_wrap((al_wrap((8 * xa_list_len(names))) + 64)), {})
+            bottoms = xa_air_l_cw_bot_kinds(names, {})
+            ctx0 = [cands, fn_sigs, {}, {}, bottoms, {}, None, None]
+            fx = xa_air_l_cw_fix(names, bottoms, head(ir), ctx0, al_wrap((al_wrap((8 * xa_list_len(names))) + 64)), {})
             ctx1 = head(fx)
             sctx = [cands, fn_sigs, xa_air_l_cw_init_proofs(map_keys(cands), cands, {}), {}, ctx1[4], {}, None, None]
             sr = (
@@ -12605,24 +12620,44 @@ def xa_air_h2l_mark_inst_blkrefs(ops, acc):
         else:
             return xa_air_h2l_mark_inst_blkrefs(tail(ops), acc)
 
-# Fold xa-air-h2l-mark-inst-blkrefs over a block's instruction vector.
-def xa_air_h2l_scan_inst_blkrefs(insts, i, n, acc):
+# Collect instruction-level edges, region barriers and vector-shape eligibility in one walk.
+# Once an instruction names a block or opens/closes a region, vector analysis is disabled.
+# local
+def xa_air_h2l_scan_inst_meta(insts, i, n, subst, valtbl, blocks, irefs, region, cls):
     if (i >= n):
-        return acc
+        return [irefs, region, cls]
     else:
-        return xa_air_h2l_scan_inst_blkrefs(insts, al_wrap((i + 1)), n, xa_air_h2l_mark_inst_blkrefs(xa_air_inst_args(al_vec_ref(insts, i)), acc))
+        ins = al_vec_ref(insts, i)
+        op0 = xa_air_inst_op(ins)
+        op = (op0 if stringp(op0) else str(op0))
+        args = xa_air_inst_args(ins)
+        next_refs = xa_air_h2l_mark_inst_blkrefs(args, irefs)
+        next_region = (
+            region
+            if al_truthy(region)
+            else (
+                al_equal(op, "h.arena.enter") or
+                (
+                    al_equal(op, "h.arena.exit") or
+                    (al_equal(op, "h.catch.enter") or al_equal(op, "h.catch.exit"))
+                )
+            )
+        )
+        next_cls = (sym("none") if (al_truthy(next_region) or (not (next_refs is None))) else (cls if al_eq(cls, sym("fbip")) else (sym("fbip") if al_truthy(xa_air_h2l_vs_fbip_p(op, args)) else (sym("ok") if (al_eq(cls, sym("none")) and (not (xa_air_h2l_vs_desc(op, ins, subst, valtbl, blocks) is None))) else cls))))
+        return xa_air_h2l_scan_inst_meta(insts, al_wrap((i + 1)), n, subst, valtbl, blocks, next_refs, next_region, next_cls)
 
-# One scan of all blocks: (terminator edge map . set of blocks referenced by instruction operands).
-def xa_air_h2l_scan_edges(blocks, b, nb, emap, irefs):
+# Compute ((terminator edges . instruction edges) region? vector-class) for one AIR-H function.
+# local
+def xa_air_h2l_scan_meta(blocks, b, nb, subst, valtbl, emap, irefs, region, cls):
     if (b >= nb):
-        return cons(emap, irefs)
+        return [cons(emap, ({} if (irefs is None) else irefs)), region, cls]
     else:
         blk = al_vec_ref(blocks, b)
         term = xa_air_blk_term(blk)
         insts = xa_air_blk_insts(blk)
         nemap = (emap if (term is None) else xa_air_h2l_rec_edge_args(xa_air_term_args(term), b, emap))
-        nirefs = xa_air_h2l_scan_inst_blkrefs(insts, 0, al_len(insts), irefs)
-        return xa_air_h2l_scan_edges(blocks, al_wrap((b + 1)), nb, nemap, nirefs)
+        meta = xa_air_h2l_scan_inst_meta(insts, 0, al_len(insts), subst, valtbl, blocks, irefs, (region if al_truthy(region) else xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "handler")), cls)
+        return xa_air_h2l_scan_meta(blocks, al_wrap((b + 1)), nb, subst, valtbl, nemap, head(meta), nth(1, meta), nth(2, meta))
 
 # True iff every recorded edge passes exactly np arguments.
 def xa_air_h2l_mp_edges_arity_p(edges, np):
@@ -12821,7 +12856,7 @@ def xa_air_h2l_mp_merge(ks, pk, kind_map):
 
 # Edge-based kinds for params of multi-predecessor blocks (loop headers, joins): a param gets the join of the kinds
 # every incoming terminator edge passes, with params passed around a cycle optimistically assumed to agree until some
-# edge disagrees (`sc` is the xa-air-h2l-scan-edges result). Lets h2l drop tag checks on loop-carried typed counters,
+# edge disagrees (`sc` is the edge pair from xa-air-h2l-scan-meta). Lets h2l drop tag checks on loop-carried typed counters,
 # accumulators and lists (a `list` param tested non-nil is a pair).
 def xa_air_h2l_prop_multi_pred(blocks, nb, sc, kind_map):
     cands = xa_air_h2l_mp_cands(blocks, 1, nb, head(sc), tail(sc), None)
@@ -16879,34 +16914,6 @@ def xa_air_h2l_blks_loop_term(blocks, b, nb, valtbl, fp, seed, insts, term, st1,
         else xa_air_h2l_fp_close(nterm, nth(0, fp), nth(2, fp), st2)
     ), xa_air_h2l_st_subst(st)))
 
-# Check whether a block contains any arena or catch region enter/exit instruction.
-def xa_air_h2l_insts_has_region_p(insts: list[Any], i: int, n: int) -> bool:
-    if (i >= n):
-        return None
-    else:
-        op = str(xa_air_inst_op(al_vec_ref(insts, i)))
-        if (al_equal(op, "h.arena.enter") or
-            al_equal(op, "h.arena.exit") or
-            al_equal(op, "h.catch.enter") or
-            al_equal(op, "h.catch.exit")):
-            return True
-        else:
-            return xa_air_h2l_insts_has_region_p(insts, al_wrap((i + 1)), n)
-
-# Check whether a function contains any region or handler block (which disables shared trap blocks
-# across region boundaries).
-def xa_air_h2l_fn_has_region_p(blocks: list[Any], b: int, nb: int) -> bool:
-    if (b >= nb):
-        return None
-    else:
-        blk = al_vec_ref(blocks, b)
-        insts = xa_air_blk_insts(blk)
-        if (al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "handler")) or
-            al_truthy(xa_air_h2l_insts_has_region_p(insts, 0, al_len(insts)))):
-            return True
-        else:
-            return xa_air_h2l_fn_has_region_p(blocks, al_wrap((b + 1)), nb)
-
 # Append all deferred per-function shared cold trap blocks at the end of the lowered function.
 def xa_air_h2l_emit_shared_trap_blks(ents, st):
     if (ents is None):
@@ -16993,34 +17000,6 @@ def xa_air_h2l_vs_fbip_p(op, args):
             else None
         )
     )
-
-# Classify the vector-shape analysis: 'none (no vector reads), 'ok, or 'fbip (no read reuse).
-# Callers exclude body-level control transfers using the block-reference set from xa-air-h2l-scan-edges.
-def xa_air_h2l_vs_scan_blks(blocks, b, nb, subst, valtbl, cls):
-    if (b >= nb):
-        return cls
-    else:
-        insts = xa_air_blk_insts(al_vec_ref(blocks, b))
-        r = xa_air_h2l_vs_scan_insts(insts, 0, al_len(insts), subst, valtbl, blocks, cls)
-        if al_eq(r, sym("fbip")):
-            return r
-        else:
-            return xa_air_h2l_vs_scan_blks(blocks, al_wrap((b + 1)), nb, subst, valtbl, r)
-
-# Scan a block for vector reads or FBIP. The latter decides the function's classification immediately.
-def xa_air_h2l_vs_scan_insts(insts, i, n, subst, valtbl, blocks, cls):
-    if (i >= n):
-        return cls
-    else:
-        ins = al_vec_ref(insts, i)
-        op0 = xa_air_inst_op(ins)
-        op = (op0 if stringp(op0) else str(op0))
-        if al_truthy(xa_air_h2l_vs_fbip_p(op, xa_air_inst_args(ins))):
-            return sym("fbip")
-        elif (al_eq(cls, sym("none")) and (not (xa_air_h2l_vs_desc(op, ins, subst, valtbl, blocks) is None))):
-            return xa_air_h2l_vs_scan_insts(insts, al_wrap((i + 1)), n, subst, valtbl, blocks, sym("ok"))
-        else:
-            return xa_air_h2l_vs_scan_insts(insts, al_wrap((i + 1)), n, subst, valtbl, blocks, cls)
 
 # Read-key string of descriptor tag `tag` on `root` (with constant index `k` for element reads).
 def xa_air_h2l_vs_key(tag, root, k):
@@ -17497,17 +17476,11 @@ def xa_air_h2l_vs_walk(rpo, blocks, idom, preds_m, subst, valtbl, data_map, cse_
 # Vector shape facts of a region-free AIR-H function: `(cse . vs)` where `cse` maps each skipped read's result to the
 # reused one (merged into the substitution map) and `vs` is the 9-slot H->L state vector
 # `(vec skip inb hdr-cur hdr-ends idom cmpk edge-hdrs fuse plain-insts)`; nil when the function has no vector reads.
-def xa_air_h2l_vs_analyze(fn, subst, valtbl, data_map):
-    blocks = xa_air_fn_blocks(fn)
-    nb = al_len(blocks)
-    cls = (
-        sym("none")
-        if al_num_eq(nb, 0)
-        else xa_air_h2l_vs_scan_blks(blocks, 0, nb, subst, valtbl, sym("none"))
-    )
+def xa_air_h2l_vs_analyze(fn, subst, valtbl, data_map, cls):
     if al_eq(cls, sym("none")):
         return None
     else:
+        blocks = xa_air_fn_blocks(fn)
         cr = xa_air_opt_blks_pri(blocks, xa_air_fn_blkidx(fn))
         preds_m = nth(0, cr)
         idom = nth(2, cr)
@@ -17801,13 +17774,14 @@ def xa_air_h2l_fn_with_data(fn, data_map):
     valtbl = xa_air_fn_valtbl(fn)
     blkidx = xa_air_fn_blkidx(fn)
     sr = xa_air_h2l_seed_blks(blocks, 0, nb, {}, xa_air_h2l_seed_params(fparams, {}), None, {}, data_map)
-    escan = xa_air_h2l_scan_edges(blocks, 0, nb, {}, {})
+    meta = xa_air_h2l_scan_meta(blocks, 0, nb, head(sr), valtbl, {}, None, None, sym("none"))
+    escan = head(meta)
     kmap1 = xa_air_h2l_prop_multi_pred(blocks, nb, escan, xa_air_h2l_prop_single_pred(blocks, 1, nb, head(escan), tail(escan), nth(1, sr)))
-    has_reg = xa_air_h2l_fn_has_region_p(blocks, 0, nb)
+    has_reg = nth(1, meta)
     vsr = (
         None
         if (al_truthy(has_reg) or (al_len(tail(escan)) > 0))
-        else xa_air_h2l_vs_analyze(fn, head(sr), valtbl, data_map)
+        else xa_air_h2l_vs_analyze(fn, head(sr), valtbl, data_map, nth(2, meta))
     )
     subst0 = (
         head(sr)
