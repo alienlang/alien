@@ -2455,9 +2455,10 @@
               (h2clistate-with-streams (h2clistate-with-queue cs (cdr q)) (put streams sid st))
               sid))))))
 
-  ;; Complete stream sid with res, freeing its slot for queued requests.
+  ;; Complete stream sid with res, dropping any unsent upload body in the writer and freeing its slot.
   (def- cli-stream-done ((cs H2CliState) (sid i64) (res H2Result)) -> H2CliState !actors
     (let ((st (get (h2clistate-streams cs) sid)))
+      (send (h2clistate-writer cs) (H2WCancelStream sid))
       (send (h2clistream-reply-to st) (H2StreamDone (self) sid res))
       (cli-dispatch (h2clistate-with-streams cs (del (h2clistate-streams cs) sid)))))
 
@@ -2478,12 +2479,15 @@
          (not (fx= (h2clistream-status st) 304))))
 
   ;; Finish stream sid with H2Ok after verifying the received body against content-length.
+  ;; Cancel any still-open upload on sid (e.g. early trailers-only rejection) so the writer drops it.
   (def- cli-complete ((cs H2CliState) (sid i64) (st H2CliStream) (trailers (map str str))) -> H2CliState !actors
     (if (and (cli-clen-enforced st) (not (fx= (h2clistream-clen st) (h2clistream-recv-bytes st))))
       (cli-stream-error cs sid 1 "content-length mismatch")
-      (cli-stream-done cs sid
-        (H2Ok (h2clistream-status st) (h2clistream-headers st)
-          (bytes-concat (reverse (h2clistream-body-chunks st))) sid trailers))))
+      (progn
+        (send (h2clistate-writer cs) (H2WResetIfOpen sid 8))
+        (cli-stream-done cs sid
+          (H2Ok (h2clistream-status st) (h2clistream-headers st)
+            (bytes-concat (reverse (h2clistream-body-chunks st))) sid trailers)))))
 
   ;; Handle the response HEADERS block: validate pseudo-headers, skip interim 1xx, and complete or record it.
   (def- cli-on-response-headers ((cs H2CliState) (sid i64) (st H2CliStream)
