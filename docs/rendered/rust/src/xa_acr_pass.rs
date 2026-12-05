@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 90 fns, 0 structs | 6 effectful]
+// [Alien pure view (rust) | 94 fns, 0 structs | 6 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -39,8 +39,9 @@ fn xa_acr_p_base_name(nm: Val) -> Val {
 /// Map a hook stub name to its (rt_acr_* routine, capability, exact arity) triple, or nil. Only a base name
 /// that is exactly `__acr_rt_<hook>` (optionally module-qualified) is a hook: `my__acr_rt_tcp_close` and the
 /// retired raw-i64 `__acr_rt_epoll_wait_fd` stay ordinary functions. The capability is the one the trusted stubs
-/// declare (lib/acr_supervisor.aln: !actors, lib/acr_net.aln: !io) and the arity is the rt_acr_* routine's.
-/// Every routine here takes and returns tagged vals only.
+/// declare (lib/acr_supervisor.aln: !actors, lib/acr_net.aln: !io, or the list ("io" "fs-ro") for the file
+/// transfer hook, which opens paths) and the arity is the rt_acr_* routine's. Every routine here takes and
+/// returns tagged vals only.
 // local
 fn xa_acr_p_hook_info(nm: Val) -> Val {
     if (!stringp(nm)) {
@@ -71,6 +72,8 @@ fn xa_acr_p_hook_info(nm: Val) -> Val {
             vec!["rt_acr_tcp_read", "io", 3]
         } else if (b == "__acr_rt_tcp_write") {
             vec!["rt_acr_tcp_write", "io", 3]
+        } else if (b == "__acr_rt_tcp_sendfile") {
+            vec!["rt_acr_tcp_sendfile", vec!["io", "fs-ro"], 3]
         } else if (b == "__acr_rt_tcp_close") {
             vec!["rt_acr_tcp_close", "io", 1]
         } else if (b == "__acr_rt_tcp6_listen") {
@@ -186,11 +189,60 @@ fn xa_acr_p_check_hook_site(hk: Val, tgt: Val, ops: Val, dsts_ok_p: Val, valtbl:
     }
 }
 
-/// Prefix the hook capability attribute (cap <c>) to a rewritten call.rt/tailcall.rt attribute list, so the
-/// final AIR verification still requires the caller to hold the capability the replaced stub call needed.
+/// Fold the capability bits of hook capability names cs onto acc (tail-recursive).
+// local
+fn xa_acr_p_hook_cap_mask_acc(cs: Val, acc: Val) -> Val {
+    if pairp(cs) {
+        xa_acr_p_hook_cap_mask_acc(tail(cs), (acc | xa_air_cap_bit(head(cs))))
+    } else {
+        acc
+    }
+}
+
+/// Capability bitmask of a hook capability field: one capability name, or a list of names that must all hold.
+// local
+fn xa_acr_p_hook_cap_mask(c: Val) -> Val {
+    if c.is_none() {
+        0
+    } else if pairp(c) {
+        xa_acr_p_hook_cap_mask_acc(c, 0)
+    } else {
+        xa_air_cap_bit(c)
+    }
+}
+
+/// Append " !<name>" for every remaining hook capability name in cs onto acc (tail-recursive).
+// local
+fn xa_acr_p_hook_cap_str_acc(cs: Val, acc: Val) -> Val {
+    if pairp(cs) {
+        xa_acr_p_hook_cap_str_acc(tail(cs), xa_cat3(acc, " !", head(cs)))
+    } else {
+        acc
+    }
+}
+
+/// Display form ("io" or "io !fs-ro") of a hook capability field for diagnostics.
+// local
+fn xa_acr_p_hook_cap_str(c: Val) -> Val {
+    if c.is_none() {
+        ""
+    } else if pairp(c) {
+        xa_acr_p_hook_cap_str_acc(tail(c), head(c))
+    } else {
+        c
+    }
+}
+
+/// Prefix the hook capability attribute ((cap <c>), or (caps <mask>) for a multi-capability hook) to a
+/// rewritten call.rt/tailcall.rt attribute list, so the final AIR verification still requires the caller to
+/// hold every capability the replaced stub call needed.
 // local
 fn xa_acr_p_hook_attrs(attrs: Val, hk: Val) -> Val {
-    cons(vec!["cap", nth(1, hk)], attrs)
+    if pairp(nth(1, hk)) {
+        cons(vec!["caps", xa_acr_p_hook_cap_mask(nth(1, hk))], attrs)
+    } else {
+        cons(vec!["cap", nth(1, hk)], attrs)
+    }
 }
 
 /// Strip the internal __xa_b_ builtin-alias prefix when present.
@@ -745,12 +797,12 @@ fn xa_acr_p_filter_bclo_refs(refs: Val, acc: Val) -> Val {
     }
 }
 
-/// Return t iff AIR function fn declares capability cap (its caps mask, which lowering takes from the
-/// source effect tags of every non-entry function, holds the capability's bit).
+/// Return t iff AIR function fn declares capability cap, or every capability of a cap list (its caps mask,
+/// which lowering takes from the source effect tags of every non-entry function, holds those bits).
 // local
 fn xa_acr_p_fn_declares_cap_p(fn_: Val, cap: Val) -> Val {
     let c = xa_air_fn_caps(fn_);
-    let b = xa_air_cap_bit(cap);
+    let b = xa_acr_p_hook_cap_mask(cap);
     (if numberp(c) { (if (b > 0) { xa_air_cap_allowed_p(b, c) } else { None }) } else { None })
 }
 
@@ -777,7 +829,7 @@ fn xa_acr_p_check_hook_stub(fn_: Val, hk: Val) -> Val {
     let nm = xa_air_fn_name(fn_);
     let params = xa_air_fn_params(fn_);
     if (!(al_truthy(xa_acr_p_fn_declares_cap_p(fn_, nth(1, hk))))) {
-        panic!("{}", xa_cat4("acr-pass: hook stub ", nm, " must declare !", nth(1, hk)));
+        panic!("{}", xa_cat4("acr-pass: hook stub ", nm, " must declare !", xa_acr_p_hook_cap_str(nth(1, hk))));
     } else if (!(xa_list_len(params) == nth(2, hk))) {
         panic!("{}", concat("acr-pass: hook stub ", nm, " takes ", xa_list_len(params).to_string(), " parameter(s), expected ", (nth(2, hk)).to_string()));
     } else if (!al_truthy(xa_acr_p_all_val_params_p(params))) {
@@ -1879,15 +1931,22 @@ fn xa_acr_st_expect_site_msg(label: Val, forms: Val, fname: Val, rets: Val, inst
     xa_acr_st_expect_msg(label, r, needle)
 }
 
-/// Return t iff attribute list attrs carries (cap c).
+/// Return t iff attribute list attrs carries (cap c), or (caps c) when c is a capability bitmask.
 // local
 fn xa_acr_st_attrs_cap_p(attrs: Val, c: Val) -> Val {
     if attrs.is_none() {
         None
-    } else if (pairp(head(attrs)) &&
+    } else if (stringp(c) &&
+        pairp(head(attrs)) &&
         (head(head(attrs)).to_string() == "cap") &&
         pairp(tail(head(attrs))) &&
         ((nth(1, head(attrs))).to_string() == c)) {
+        true
+    } else if (numberp(c) &&
+        pairp(head(attrs)) &&
+        (head(head(attrs)).to_string() == "caps") &&
+        pairp(tail(head(attrs))) &&
+        (nth(1, head(attrs)) == c)) {
         true
     } else {
         xa_acr_st_attrs_cap_p(tail(attrs), c)
@@ -1944,7 +2003,7 @@ fn xa_acr_st_assert_hook_cap(fns: Val, rt_name: Val, c: Val, acc: Val) -> Val {
         if ((head(acc) == 0) && (tail(acc) > 0)) {
             true
         } else {
-            panic!("{}", concat("acr-pass-selftest FAILED: hook sites of ", rt_name, " missing (cap ", c, "): ", format_sexp(acc)));
+            panic!("{}", concat("acr-pass-selftest FAILED: hook sites of ", rt_name, " missing (cap ", c.to_string(), "): ", format_sexp(acc)));
         }
     } else {
         let blks = xa_air_fn_blocks(head(fns));
@@ -2400,6 +2459,57 @@ pub fn xa_acr_selftest_pass() -> Val {
         xa_acr_st_assert_hook_cap(h_fns, "rt_acr_unlink", "actors", cons(0, 0));
         xa_acr_st_assert_hook_cap(a_fns, "rt_acr_exit_signal", "actors", cons(0, 0));
         xa_acr_st_assert_hook_cap(a_fns, "rt_acr_udp_send_to", "io", cons(0, 0));
+    }
+    xa_acr_st_expect_audit_msg("hook-stub-sendfile-io-only", vec![
+        vec![
+            sym("def"),
+            sym("__acr_rt_tcp_sendfile"),
+            vec![sym("fd"), sym("spec"), sym("tmo")],
+            sym("!io"),
+            vec![
+                sym("let"),
+                vec![vec![sym("_t"), vec![sym("sys-time-ns")]]],
+                vec![sym("if"), vec![sym("fx="), sym("_t"), 0], None, sym("fd")]
+            ]
+        ],
+        vec![
+            sym("def"),
+            sym("f"),
+            vec![sym("fd")],
+            sym("!io"),
+            vec![sym("__acr_rt_tcp_sendfile"), sym("fd"), "x", 0]
+        ]
+    ], None, "must declare !io !fs-ro");
+    {
+        let s_f = xa_air_m4b_stage1_user(
+            vec![
+                vec![
+                    sym("def"),
+                    sym("__acr_rt_tcp_sendfile"),
+                    vec![sym("fd"), sym("spec"), sym("tmo")],
+                    vec![sym("!io"), sym("!fs-ro")],
+                    vec![
+                        sym("let"),
+                        vec![vec![sym("_t"), vec![sym("sys-time-ns")]]],
+                        vec![sym("if"), vec![sym("fx="), sym("_t"), 0], None, sym("fd")]
+                    ]
+                ],
+                vec![
+                    sym("def"),
+                    sym("do-sendfile"),
+                    vec![sym("fd")],
+                    vec![sym("!io"), sym("!fs-ro")],
+                    vec![sym("__acr_rt_tcp_sendfile"), sym("fd"), "x", 0]
+                ]
+            ],
+            "all",
+            true,
+            None,
+            None
+        );
+        let f_r = xa_acr_audit_and_rewrite_mod(nth(4, s_f), nth(2, s_f), nth(6, s_f), true);
+        let f_fns = xa_air_mod_funcs(nth(0, f_r));
+        xa_acr_st_assert_hook_cap(f_fns, "rt_acr_tcp_sendfile", 3, cons(0, 0));
     }
     {
         let s_ok = xa_air_m4b_stage1_user(

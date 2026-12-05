@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 90 fns, 0 structs | 6 effectful]
+// [Alien pure view (ts) | 94 fns, 0 structs | 6 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -83,8 +83,9 @@ function xaAcrPBaseName(nm: unknown): unknown {
  * Map a hook stub name to its (rt_acr_* routine, capability, exact arity) triple, or nil. Only a base name
  * that is exactly `__acr_rt_<hook>` (optionally module-qualified) is a hook: `my__acr_rt_tcp_close` and the
  * retired raw-i64 `__acr_rt_epoll_wait_fd` stay ordinary functions. The capability is the one the trusted stubs
- * declare (lib/acr_supervisor.aln: !actors, lib/acr_net.aln: !io) and the arity is the rt_acr_* routine's.
- * Every routine here takes and returns tagged vals only.
+ * declare (lib/acr_supervisor.aln: !actors, lib/acr_net.aln: !io, or the list ("io" "fs-ro") for the file
+ * transfer hook, which opens paths) and the arity is the rt_acr_* routine's. Every routine here takes and
+ * returns tagged vals only.
  */
 // local
 function xaAcrPHookInfo(nm: unknown): unknown {
@@ -116,6 +117,8 @@ function xaAcrPHookInfo(nm: unknown): unknown {
       return ["rt_acr_tcp_read", "io", 3n];
     } else if (al_equal(b, "__acr_rt_tcp_write")) {
       return ["rt_acr_tcp_write", "io", 3n];
+    } else if (al_equal(b, "__acr_rt_tcp_sendfile")) {
+      return ["rt_acr_tcp_sendfile", ["io", "fs-ro"], 3n];
     } else if (al_equal(b, "__acr_rt_tcp_close")) {
       return ["rt_acr_tcp_close", "io", 1n];
     } else if (al_equal(b, "__acr_rt_tcp6_listen")) {
@@ -235,13 +238,62 @@ function xaAcrPCheckHookSite(hk: unknown, tgt: unknown, ops: unknown, dstsOkP: u
   }
 }
 
+/** Fold the capability bits of hook capability names cs onto acc (tail-recursive). */
+// local
+function xaAcrPHookCapMaskAcc(cs: unknown, acc: unknown): unknown {
+  if (pairp(cs)) {
+    return xaAcrPHookCapMaskAcc(tail(cs), (acc | xaAirCapBit(head(cs))));
+  } else {
+    return acc;
+  }
+}
+
+/** Capability bitmask of a hook capability field: one capability name, or a list of names that must all hold. */
+// local
+function xaAcrPHookCapMask(c: unknown): unknown {
+  if ((c === null)) {
+    return 0n;
+  } else if (pairp(c)) {
+    return xaAcrPHookCapMaskAcc(c, 0n);
+  } else {
+    return xaAirCapBit(c);
+  }
+}
+
+/** Append " !<name>" for every remaining hook capability name in cs onto acc (tail-recursive). */
+// local
+function xaAcrPHookCapStrAcc(cs: unknown, acc: unknown): unknown {
+  if (pairp(cs)) {
+    return xaAcrPHookCapStrAcc(tail(cs), xaCat3(acc, " !", head(cs)));
+  } else {
+    return acc;
+  }
+}
+
+/** Display form ("io" or "io !fs-ro") of a hook capability field for diagnostics. */
+// local
+function xaAcrPHookCapStr(c: unknown): unknown {
+  if ((c === null)) {
+    return "";
+  } else if (pairp(c)) {
+    return xaAcrPHookCapStrAcc(tail(c), head(c));
+  } else {
+    return c;
+  }
+}
+
 /**
- * Prefix the hook capability attribute (cap <c>) to a rewritten call.rt/tailcall.rt attribute list, so the
- * final AIR verification still requires the caller to hold the capability the replaced stub call needed.
+ * Prefix the hook capability attribute ((cap <c>), or (caps <mask>) for a multi-capability hook) to a
+ * rewritten call.rt/tailcall.rt attribute list, so the final AIR verification still requires the caller to
+ * hold every capability the replaced stub call needed.
  */
 // local
 function xaAcrPHookAttrs(attrs: unknown, hk: unknown): unknown {
-  return cons(["cap", nth(1n, hk)], attrs);
+  if (pairp(nth(1n, hk))) {
+    return cons(["caps", xaAcrPHookCapMask(nth(1n, hk))], attrs);
+  } else {
+    return cons(["cap", nth(1n, hk)], attrs);
+  }
 }
 
 /** Strip the internal __xa_b_ builtin-alias prefix when present. */
@@ -810,13 +862,13 @@ function xaAcrPFilterBcloRefs(refs: unknown, acc: unknown): unknown {
 }
 
 /**
- * Return t iff AIR function fn declares capability cap (its caps mask, which lowering takes from the
- * source effect tags of every non-entry function, holds the capability's bit).
+ * Return t iff AIR function fn declares capability cap, or every capability of a cap list (its caps mask,
+ * which lowering takes from the source effect tags of every non-entry function, holds those bits).
  */
 // local
 function xaAcrPFnDeclaresCapP(fn: unknown, cap: unknown): unknown {
   const c = xaAirFnCaps(fn);
-  const b = xaAirCapBit(cap);
+  const b = xaAcrPHookCapMask(cap);
   return (numberp(c) ? ((b > 0n) ? xaAirCapAllowedP(b, c) : null) : null);
 }
 
@@ -845,7 +897,7 @@ function xaAcrPCheckHookStub(fn: unknown, hk: unknown): unknown {
   const nm = xaAirFnName(fn);
   const params = xaAirFnParams(fn);
   if ((!(al_truthy(xaAcrPFnDeclaresCapP(fn, nth(1n, hk)))))) {
-    throw new Error(xaCat4("acr-pass: hook stub ", nm, " must declare !", nth(1n, hk)));
+    throw new Error(xaCat4("acr-pass: hook stub ", nm, " must declare !", xaAcrPHookCapStr(nth(1n, hk))));
   } else if ((!(xaListLen(params) === nth(2n, hk)))) {
     throw new Error(("acr-pass: hook stub " + nm + " takes " + String(xaListLen(params)) + " parameter(s), expected " + String(nth(2n, hk))));
   } else if ((!al_truthy(xaAcrPAllValParamsP(params)))) {
@@ -1954,15 +2006,22 @@ function xaAcrStExpectSiteMsg(label: unknown, forms: unknown, fname: unknown, re
   return xaAcrStExpectMsg(label, r, needle);
 }
 
-/** Return t iff attribute list attrs carries (cap c). */
+/** Return t iff attribute list attrs carries (cap c), or (caps c) when c is a capability bitmask. */
 // local
 function xaAcrStAttrsCapP(attrs: unknown, c: unknown): unknown {
   if ((attrs === null)) {
     return null;
-  } else if ((pairp(head(attrs)) &&
+  } else if ((stringp(c) &&
+    pairp(head(attrs)) &&
     al_equal(String(head(head(attrs))), "cap") &&
     pairp(tail(head(attrs))) &&
     al_equal(String(nth(1n, head(attrs))), c))) {
+    return true;
+  } else if ((numberp(c) &&
+    pairp(head(attrs)) &&
+    al_equal(String(head(head(attrs))), "caps") &&
+    pairp(tail(head(attrs))) &&
+    al_equal(nth(1n, head(attrs)), c))) {
     return true;
   } else {
     return xaAcrStAttrsCapP(tail(attrs), c);
@@ -2021,7 +2080,7 @@ function xaAcrStAssertHookCap(fns: unknown, rtName: unknown, c: unknown, acc: un
     if (((head(acc) === 0n) && (tail(acc) > 0n))) {
       return true;
     } else {
-      throw new Error(("acr-pass-selftest FAILED: hook sites of " + rtName + " missing (cap " + c + "): " + formatSexp(acc)));
+      throw new Error(("acr-pass-selftest FAILED: hook sites of " + rtName + " missing (cap " + String(c) + "): " + formatSexp(acc)));
     }
   } else {
     const blks = xaAirFnBlocks(head(fns));
@@ -2426,6 +2485,51 @@ export function xaAcrSelftestPass(): unknown {
     xaAcrStAssertHookCap(hFns, "rt_acr_unlink", "actors", cons(0n, 0n));
     xaAcrStAssertHookCap(aFns, "rt_acr_exit_signal", "actors", cons(0n, 0n));
     xaAcrStAssertHookCap(aFns, "rt_acr_udp_send_to", "io", cons(0n, 0n));
+  }
+  xaAcrStExpectAuditMsg("hook-stub-sendfile-io-only", [
+    [
+      sym("def"),
+      sym("__acr_rt_tcp_sendfile"),
+      [sym("fd"), sym("spec"), sym("tmo")],
+      sym("!io"),
+      [
+        sym("let"),
+        [[sym("_t"), [sym("sys-time-ns")]]],
+        [sym("if"), [sym("fx="), sym("_t"), 0n], null, sym("fd")]
+      ]
+    ],
+    [sym("def"), sym("f"), [sym("fd")], sym("!io"), [sym("__acr_rt_tcp_sendfile"), sym("fd"), "x", 0n]]
+  ], null, "must declare !io !fs-ro");
+  {
+    const sF = xaAirM4bStage1User(
+      [
+        [
+          sym("def"),
+          sym("__acr_rt_tcp_sendfile"),
+          [sym("fd"), sym("spec"), sym("tmo")],
+          [sym("!io"), sym("!fs-ro")],
+          [
+            sym("let"),
+            [[sym("_t"), [sym("sys-time-ns")]]],
+            [sym("if"), [sym("fx="), sym("_t"), 0n], null, sym("fd")]
+          ]
+        ],
+        [
+          sym("def"),
+          sym("do-sendfile"),
+          [sym("fd")],
+          [sym("!io"), sym("!fs-ro")],
+          [sym("__acr_rt_tcp_sendfile"), sym("fd"), "x", 0n]
+        ]
+      ],
+      "all",
+      true,
+      null,
+      null
+    );
+    const fR = xaAcrAuditAndRewriteMod(nth(4n, sF), nth(2n, sF), nth(6n, sF), true);
+    const fFns = xaAirModFuncs(nth(0n, fR));
+    xaAcrStAssertHookCap(fFns, "rt_acr_tcp_sendfile", 3n, cons(0n, 0n));
   }
   {
     const sOk = xaAirM4bStage1User([[sym("def"), sym("id"), [sym("x")], sym("x")]], "all", true, null, null);
