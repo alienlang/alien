@@ -5,7 +5,7 @@
 ;;;      (every row of an m-row product equals that row of the 7-row product), n = 6/37/100, k = 64/1024
 ;;;      (128/1024 for g128, whose groups cannot split k = 64) and ALIEN_ML_THREADS = 1 vs 16; stays within
 ;;;      1e-4 of an f64 A @ dequant(W)^T reference; and gives the same bits from gcc -O3, clang -O3,
-;;;      clang.par ASan+UBSan and clang.par TSan daemons (all -march=native -Werror), with 0 sanitizer reports.
+;;;      clang ASan+UBSan and clang TSan daemons (all -march=native -Werror), with 0 sanitizer reports.
 ;;;   2. alien_fill_u64 grid-strides in 64-bit with vectorized 16B stores: the shipped PTX, run by the PTX
 ;;;      interpreter on an 8-thread grid, writes all of 1..64 even/odd elements; ptxas accepts the unmodified
 ;;;      shipped PTX for sm_80/sm_90 with 0 spills when present; and rt_cuda_fill_u64_async caps gridDim.x via
@@ -142,10 +142,10 @@
         out-bin)
       (error (cat "build failed (" label "): " (at res 2))))))
 
-;; Returns the fbcode clang.par path when present, else nil.
-(def- clang-par () -> (? str) !fs-ro
-  (let ((p "/usr/local/fbcode/platform010/bin/clang.par"))
-    (if (sh/file-p p) p nil)))
+;; Returns the sanitizer clang path (ALIEN_ML_SAN_CC or PATH clang) when present, else nil.
+(def- clang-par () -> (? str) (!fs-ro !exec)
+  (let ((p (sh/getenv-or "ALIEN_ML_SAN_CC" "")))
+    (if (and (fx> (len p) 0) (sh/file-p p)) p (sh/which "clang"))))
 
 ;; Runs the 4 m values of one case on sess; returns their QGEMM output bytes in m order (1 4 5 7).
 (def- q4-run-ms! ((sess rt/RtSession) (scheme sym) (qw any) (a7 f32-vec) (k i64) (ms (list i64)) (acc (list str))) -> (list str) (!io !fs !fs-ro !net !try)
@@ -273,14 +273,14 @@
          (b-gcc (build-rt! "gcc -O3" (list (if (null gcc) (error "gcc not found") gcc) "-O3") (sh/path-join tmpdir "rt_gcc")))
          (extra (if (null cpar)
                   (progn
-                    (print "  [SKIP] clang.par builds (clang -O3, ASan+UBSan, TSan): /usr/local/fbcode/platform010/bin/clang.par not found")
+                    (print "  [SKIP] clang builds (clang -O3, ASan+UBSan, TSan): clang not found")
                     nil)
-                  (let ((b-clang (build-rt! "clang.par -O3" (list cpar "-O3") (sh/path-join tmpdir "rt_clang")))
-                        (b-asan (build-rt! "clang.par ASan+UBSan"
+                  (let ((b-clang (build-rt! "clang -O3" (list cpar "-O3") (sh/path-join tmpdir "rt_clang")))
+                        (b-asan (build-rt! "clang ASan+UBSan"
                                            (list cpar "-O1" "-g" "-fsanitize=address,undefined"
                                                  "-fno-sanitize-recover=undefined" "-fno-omit-frame-pointer")
                                            (sh/path-join tmpdir "rt_asan")))
-                        (b-tsan (build-rt! "clang.par TSan" (list cpar "-O1" "-g" "-fsanitize=thread") (sh/path-join tmpdir "rt_tsan"))))
+                        (b-tsan (build-rt! "clang TSan" (list cpar "-O1" "-g" "-fsanitize=thread") (sh/path-join tmpdir "rt_tsan"))))
                     (list (q4-start! tmpdir "clang" b-clang 16)
                           (q4-start! tmpdir "asan" b-asan 1)
                           (q4-start! tmpdir "asan" b-asan 16)
@@ -418,10 +418,14 @@
        "    return 0;\n"
        "}\n"))
 
-;; Locates ptxas: the pinned CUDA 13.3 toolkit, then PATH; nil when absent.
+;; Locates ptxas via ALIEN_ML_PTXAS, PATH, or /usr/local/cuda/bin/ptxas; nil when absent.
 (def- find-ptxas () -> (? str) (!fs-ro !exec)
-  (let ((pinned "/data/users/yariv/fbsource/third-party/cuda/cuda_13.3.0/x64-linux/bin/ptxas"))
-    (if (sh/file-p pinned) pinned (sh/which "ptxas"))))
+  (let ((pinned (sh/getenv-or "ALIEN_ML_PTXAS" "")))
+    (cond
+      ((and (fx> (len pinned) 0) (sh/file-p pinned)) pinned)
+      ((not (null (sh/which "ptxas"))) (sh/which "ptxas"))
+      ((sh/file-p "/usr/local/cuda/bin/ptxas") "/usr/local/cuda/bin/ptxas")
+      (t nil))))
 
 ;; Checks the shipped fill kernel's grid-stride coverage, its ptxas acceptance, and the host grid clamp.
 (def- test-fill-u64! ((tmpdir str)) -> bool (!io !fs !fs-ro !exec !try)

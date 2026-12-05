@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 209 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 210 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -984,6 +984,11 @@ function xaRtEpiOnto(acc) {
  */
 function xaRtDataCstr(lbl, text, acc) {
   return xaAsm(acc, label(lbl), ascii(text), zeroBytes(1n), align8());
+}
+
+/** Emit a byte-addressed C string without padding; callers must align any following tagged objects. */
+function xaRtDataPackedCstr(lbl, text, acc) {
+  return xaAsm(acc, label(lbl), ascii(text), zeroBytes(1n));
 }
 
 /** Emit a labeled 64-bit integer scalar word into .data. */
@@ -5791,7 +5796,7 @@ function xaEmitGasLoop(insts, acc) {
 /** @param {readonly unknown[]} codeinsts @param {readonly unknown[]} datainsts @param {bigint} bsssize @returns {string} */
 function xaEmitGas(codeinsts, datainsts, bsssize) {
   const hdr = ".intel_syntax noprefix\n.text\n.global _start\n";
-  const ctxt = xaEmitGasLoop(xaNormInsts(codeinsts), null);
+  const ctxt = xaEmitGasLoop(xaX64CompactTcStores(xaNormInsts(codeinsts)), null);
   const dhdr = "\n.data\n.p2align 3\n";
   const dtxt = xaEmitGasLoop(xaNormInsts(datainsts), null);
   const btxt = xaCat3("\n.bss\n.p2align 3\nxa_bss_base:\n  .zero ", al_str(bsssize), "\n");

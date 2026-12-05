@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 190 fns, 9 structs | 105 effectful]
+// [Alien pure view (ts) | 191 fns, 9 structs | 106 effectful]
 // effects: spawn=7
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -146,9 +146,10 @@ export namespace acr_http {
   export type HttpReaperMsg = bigint | readonly (string | bigint | Pid<HttpConnMsg> | Pid<sup.Supnotice> | sup.Suppid)[];
 
   /** The manager transfers idle sockets; callers perform all connect/write/read operations. */
-  export type HttpPoolCmd = { tag: "HttpPoolCheckout"; replyTo: Pid<HttpPoolReply>; nonce: bigint; key: string; deadline: bigint } | { tag: "HttpPoolClaim"; replyTo: Pid<HttpPoolReply> } | { tag: "HttpPoolCheckin"; replyTo: Pid<HttpPoolReply>; nonce: bigint; key: string; fd: bigint | null; hit: boolean; miss: boolean } | { tag: "HttpPoolStats"; replyTo: Pid<HttpPoolReply>; nonce: bigint } | { tag: "HttpPoolStop"; replyTo: Pid<HttpPoolReply>; nonce: bigint };
+  export type HttpPoolCmd = { tag: "HttpPoolCheckout"; replyTo: Pid<HttpPoolReply>; nonce: bigint; key: string; deadline: bigint } | { tag: "HttpPoolClaim"; replyTo: Pid<HttpPoolReply>; claimNonce: bigint } | { tag: "HttpPoolRelease"; replyTo: Pid<HttpPoolReply>; claimNonce: bigint } | { tag: "HttpPoolCheckin"; replyTo: Pid<HttpPoolReply>; nonce: bigint; key: string; fd: bigint | null; hit: boolean; miss: boolean } | { tag: "HttpPoolStats"; replyTo: Pid<HttpPoolReply>; nonce: bigint } | { tag: "HttpPoolStop"; replyTo: Pid<HttpPoolReply>; nonce: bigint };
   export function HttpPoolCheckout(replyTo: Pid<HttpPoolReply>, nonce: bigint, key: string, deadline: bigint): HttpPoolCmd { return { tag: "HttpPoolCheckout", replyTo, nonce, key, deadline }; }
-  export function HttpPoolClaim(replyTo: Pid<HttpPoolReply>): HttpPoolCmd { return { tag: "HttpPoolClaim", replyTo }; }
+  export function HttpPoolClaim(replyTo: Pid<HttpPoolReply>, claimNonce: bigint): HttpPoolCmd { return { tag: "HttpPoolClaim", replyTo, claimNonce }; }
+  export function HttpPoolRelease(replyTo: Pid<HttpPoolReply>, claimNonce: bigint): HttpPoolCmd { return { tag: "HttpPoolRelease", replyTo, claimNonce }; }
   export function HttpPoolCheckin(replyTo: Pid<HttpPoolReply>, nonce: bigint, key: string, fd: bigint | null, hit: boolean, miss: boolean): HttpPoolCmd { return { tag: "HttpPoolCheckin", replyTo, nonce, key, fd, hit, miss }; }
   export function HttpPoolStats(replyTo: Pid<HttpPoolReply>, nonce: bigint): HttpPoolCmd { return { tag: "HttpPoolStats", replyTo, nonce }; }
   export function HttpPoolStop(replyTo: Pid<HttpPoolReply>, nonce: bigint): HttpPoolCmd { return { tag: "HttpPoolStop", replyTo, nonce }; }
@@ -157,8 +158,8 @@ export namespace acr_http {
   export type HttpResponseValue = string | bigint | ReadonlyMap<string, string | readonly string[]>;
 
   /** Replies are correlated with the pool PID so independent pools can share a caller mailbox. */
-  export type HttpPoolReply = { tag: "HttpPoolSocket"; from: Pid<HttpPoolCmd>; nonce: bigint; fd: bigint | null } | { tag: "HttpPoolReturned"; from: Pid<HttpPoolCmd>; nonce: bigint } | { tag: "HttpPoolCounts"; from: Pid<HttpPoolCmd>; nonce: bigint; counts: ReadonlyMap<string, bigint> } | { tag: "HttpPoolStopped"; from: Pid<HttpPoolCmd>; nonce: bigint };
-  export function HttpPoolSocket(from: Pid<HttpPoolCmd>, nonce: bigint, fd: bigint | null): HttpPoolReply { return { tag: "HttpPoolSocket", from, nonce, fd }; }
+  export type HttpPoolReply = { tag: "HttpPoolSocket"; from: Pid<HttpPoolCmd>; nonce: bigint; claimNonce: bigint; fd: bigint | null } | { tag: "HttpPoolReturned"; from: Pid<HttpPoolCmd>; nonce: bigint } | { tag: "HttpPoolCounts"; from: Pid<HttpPoolCmd>; nonce: bigint; counts: ReadonlyMap<string, bigint> } | { tag: "HttpPoolStopped"; from: Pid<HttpPoolCmd>; nonce: bigint };
+  export function HttpPoolSocket(from: Pid<HttpPoolCmd>, nonce: bigint, claimNonce: bigint, fd: bigint | null): HttpPoolReply { return { tag: "HttpPoolSocket", from, nonce, claimNonce, fd }; }
   export function HttpPoolReturned(from: Pid<HttpPoolCmd>, nonce: bigint): HttpPoolReply { return { tag: "HttpPoolReturned", from, nonce }; }
   export function HttpPoolCounts(from: Pid<HttpPoolCmd>, nonce: bigint, counts: ReadonlyMap<string, bigint>): HttpPoolReply { return { tag: "HttpPoolCounts", from, nonce, counts }; }
   export function HttpPoolStopped(from: Pid<HttpPoolCmd>, nonce: bigint): HttpPoolReply { return { tag: "HttpPoolStopped", from, nonce }; }
@@ -4612,10 +4613,16 @@ export namespace acr_http {
     }
   }
 
-  /** Unclaimed checkouts expire so a timed-out or dead caller cannot strand an idle socket. */
-  export type HttpPoolPending = ReadonlyMap<Pid<HttpPoolReply>, [bigint, bigint]>;
+  /**
+   * Unclaimed checkouts are retained until reconciliation, release, or sweep expiry.
+   * Each pending entry stores #(fd deadline claim-nonce) keyed by caller PID.
+   */
+  export type HttpPoolPending = ReadonlyMap<Pid<HttpPoolReply>, [bigint, bigint, bigint]>;
 
-  /** Reclaims unclaimed checkout replies once their monotonic deadline has passed. */
+  /**
+   * Sweeps unclaimed checkouts 30 s after their deadline so queued claims have time to land.
+   * Checkout reconciliation, explicit release and graceful stop still close immediately.
+   */
   // local
   /** @caps !io */
   function poolExpirePending(pending: HttpPoolPending, keys: readonly Pid<HttpPoolReply>[], now: bigint, stop: boolean): HttpPoolPending {
@@ -4623,8 +4630,8 @@ export namespace acr_http {
       return pending;
     } else {
       const entry = pending.get(head(keys));
-      if ((al_truthy(stop) || (tail(entry) <= now))) {
-        net.acrTcpClose(head(entry));
+      if ((al_truthy(stop) || (al_wrap((al_at(entry, 1n) + 30000000000n)) <= now))) {
+        net.acrTcpClose(al_at(entry, 0n));
         return poolExpirePending(mapDel(pending, head(keys)), tail(keys), now, stop);
       } else {
         return poolExpirePending(pending, tail(keys), now, stop);
@@ -4668,14 +4675,42 @@ export namespace acr_http {
     }
   }
 
-  /** Only manages idle ownership and statistics; no connect/read/write can stall other callers. */
+  /** Pops the first non-expired idle socket for an origin, closing any expired entries found. */
+  // local
+  /** @caps !io */
+  function poolPopLive(entries: readonly [bigint, bigint][], now: bigint): [bigint | null, readonly [bigint, bigint][]] {
+    if ((entries === null)) {
+      return cons(null, null);
+    } else if ((tail(head(entries)) <= now)) {
+      net.acrTcpClose(head(head(entries)));
+      return poolPopLive(tail(entries), now);
+    } else {
+      return cons(head(head(entries)), tail(entries));
+    }
+  }
+
+  /**
+   * Only manages idle ownership and statistics; no connect/read/write can stall other callers.
+   * Full map sweeps run on idle timeout, every 64 messages, or on stats/stop; checkout and
+   * full-origin checkin still enforce exact per-entry expiry and pending reconciliation immediately.
+   */
   // local
   /** @caps (!io !actors) */
-  function poolActorLoop(limit: bigint, idleNs: bigint, oldIdle: HttpPoolIdle, oldPending: HttpPoolPending, hits: bigint, misses: bigint): string {
+  function poolActorLoop(limit: bigint, idleNs: bigint, oldIdle: HttpPoolIdle, oldPending: HttpPoolPending, hits: bigint, misses: bigint, sweepCnt: bigint, seq: bigint): string {
     const got = recvTimeout(1000n);
     const now = net.acrMonotonicNs();
-    const idle = poolExpireIdle(oldIdle, mapKeys(oldIdle), now, null);
-    const pending = poolExpirePending(oldPending, mapKeys(oldPending), now, null);
+    const sweepDue = (al_bool((got === null)) || al_bool((sweepCnt >= 63n)));
+    const nextSweep = (al_truthy(sweepDue) ? 0n : al_wrap((sweepCnt + 1n)));
+    const idle = (
+      (al_truthy(sweepDue) && (al_len(oldIdle) > 0n))
+        ? poolExpireIdle(oldIdle, mapKeys(oldIdle), now, null)
+        : oldIdle
+    );
+    const pending = (
+      (al_truthy(sweepDue) && (al_len(oldPending) > 0n))
+        ? poolExpirePending(oldPending, mapKeys(oldPending), now, null)
+        : oldPending
+    );
     const __xar_m = ((got === null) ? null : tail(got));
     if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "HttpPoolCheckout")) {
       const replyTo = __xar_m.replyTo;
@@ -4683,14 +4718,40 @@ export namespace acr_http {
       const key = __xar_m.key;
       const deadline = __xar_m.deadline;
       const entries = al_map_get_or(idle, key, null);
-      const cached = (((entries === null) || (now >= deadline)) ? null : head(entries));
-      const rest = ((cached === null) ? idle : ((tail(entries) === null) ? mapDel(idle, key) : mapPut(idle, key, tail(entries))));
-      send(replyTo, HttpPoolSocket(self(), nonce, ((cached === null) ? null : head(cached))));
-      return poolActorLoop(limit, idleNs, rest, ((cached === null) ? pending : mapPut(pending, replyTo, cons(head(cached), deadline))), hits, misses);
+      const popped = (((entries === null) || (now >= deadline)) ? cons(null, entries) : poolPopLive(entries, now));
+      const cached = head(popped);
+      const remEntries = tail(popped);
+      const rest = ((entries === null) ? idle : ((remEntries === null) ? mapDel(idle, key) : (((cached === null) && (now >= deadline)) ? idle : mapPut(idle, key, remEntries))));
+      const prevPend = al_map_get_or(pending, replyTo, null);
+      const pending1 = (
+        (prevPend === null)
+          ? pending
+          : (() => {
+            net.acrTcpClose(al_at(prevPend, 0n));
+            return mapDel(pending, replyTo);
+          })()
+      );
+      const nextSeq = ((cached === null) ? seq : al_wrap((seq + 1n)));
+      const nextPending = ((cached === null) ? pending1 : mapPut(pending1, replyTo, [cached, deadline, nextSeq]));
+      send(replyTo, HttpPoolSocket(self(), nonce, ((cached === null) ? 0n : nextSeq), cached));
+      return poolActorLoop(limit, idleNs, rest, nextPending, hits, misses, nextSweep, nextSeq);
     }
     if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "HttpPoolClaim")) {
       const replyTo = __xar_m.replyTo;
-      return poolActorLoop(limit, idleNs, idle, mapDel(pending, replyTo), hits, misses);
+      const claimNonce = __xar_m.claimNonce;
+      const cur = al_map_get_or(pending, replyTo, null);
+      return poolActorLoop(limit, idleNs, idle, (((!(cur === null)) && (al_at(cur, 2n) === claimNonce)) ? mapDel(pending, replyTo) : pending), hits, misses, nextSweep, seq);
+    }
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "HttpPoolRelease")) {
+      const replyTo = __xar_m.replyTo;
+      const claimNonce = __xar_m.claimNonce;
+      const cur = al_map_get_or(pending, replyTo, null);
+      if (((!(cur === null)) && (al_at(cur, 2n) === claimNonce))) {
+        net.acrTcpClose(al_at(cur, 0n));
+        return poolActorLoop(limit, idleNs, idle, mapDel(pending, replyTo), hits, misses, nextSweep, seq);
+      } else {
+        return poolActorLoop(limit, idleNs, idle, pending, hits, misses, nextSweep, seq);
+      }
     }
     if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "HttpPoolCheckin")) {
       const replyTo = __xar_m.replyTo;
@@ -4700,17 +4761,32 @@ export namespace acr_http {
       const hit = __xar_m.hit;
       const miss = __xar_m.miss;
       const entries = al_map_get_or(idle, key, null);
-      const retain = (al_bool((!(fd === null))) && (al_bool((idleNs > 0n)) && al_bool((al_len(entries) < limit))));
-      const nextIdle = (al_truthy(retain) ? mapPut(idle, key, cons(cons(fd, al_wrap((now + idleNs))), entries)) : idle);
+      const live = (
+        ((!(fd === null)) && (idleNs > 0n) && (al_len(entries) >= limit))
+          ? poolExpireEntries(entries, now, null)
+          : entries
+      );
+      const retain = (al_bool((!(fd === null))) && (al_bool((idleNs > 0n)) && al_bool((al_len(live) < limit))));
+      const nextIdle = (al_truthy(retain) ? mapPut(idle, key, cons(cons(fd, al_wrap((now + idleNs))), live)) : (((!(entries === null)) && (live === null)) ? mapDel(idle, key) : (((!(entries === null)) && (al_len(live) < al_len(entries))) ? mapPut(idle, key, live) : idle)));
       if (((!(fd === null)) && (!al_truthy(retain)))) {
         net.acrTcpClose(fd);
       }
       send(replyTo, HttpPoolReturned(self(), nonce));
-      return poolActorLoop(limit, idleNs, nextIdle, pending, (al_truthy(hit) ? al_wrap((hits + 1n)) : hits), (al_truthy(miss) ? al_wrap((misses + 1n)) : misses));
+      return poolActorLoop(limit, idleNs, nextIdle, pending, (al_truthy(hit) ? al_wrap((hits + 1n)) : hits), (al_truthy(miss) ? al_wrap((misses + 1n)) : misses), nextSweep, seq);
     }
     if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "HttpPoolStats")) {
       const replyTo = __xar_m.replyTo;
       const nonce = __xar_m.nonce;
+      const sIdle = (
+        ((!al_truthy(sweepDue)) && (al_len(idle) > 0n))
+          ? poolExpireIdle(idle, mapKeys(idle), now, null)
+          : idle
+      );
+      const sPending = (
+        ((!al_truthy(sweepDue)) && (al_len(pending) > 0n))
+          ? poolExpirePending(pending, mapKeys(pending), now, null)
+          : pending
+      );
       send(
         replyTo,
         HttpPoolCounts(
@@ -4719,11 +4795,11 @@ export namespace acr_http {
           new Map([
             [sym("hits"), hits],
             [sym("misses"), misses],
-            [sym("idle"), poolIdleCount(idle, mapKeys(idle))]
+            [sym("idle"), poolIdleCount(sIdle, mapKeys(sIdle))]
           ])
         )
       );
-      return poolActorLoop(limit, idleNs, idle, pending, hits, misses);
+      return poolActorLoop(limit, idleNs, sIdle, sPending, hits, misses, 0n, seq);
     }
     if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "HttpPoolStop")) {
       const replyTo = __xar_m.replyTo;
@@ -4733,7 +4809,7 @@ export namespace acr_http {
       send(replyTo, HttpPoolStopped(self(), nonce));
       return sym("stopped");
     }
-    return poolActorLoop(limit, idleNs, idle, pending, hits, misses);
+    return poolActorLoop(limit, idleNs, idle, pending, hits, misses, nextSweep, seq);
   }
 
   /** Rejects caller-controlled framing and connection headers, including case aliases and lists. */
@@ -4839,7 +4915,7 @@ export namespace acr_http {
     const idleMs = (((maxIdlePerHost <= 0n) || (idleTimeoutMs < 0n)) ? 0n : ((idleTimeoutMs > 86400000n) ? 86400000n : idleTimeoutMs));
     return spawn(
       (() => {
-        return poolActorLoop(maxIdlePerHost, al_wrap((idleMs * 1000000n)), new Map(), new Map(), 0n, 0n);
+        return poolActorLoop(maxIdlePerHost, al_wrap((idleMs * 1000000n)), new Map(), new Map(), 0n, 0n, 0n, 0n);
       }),
       null
     );
@@ -4870,15 +4946,18 @@ export namespace acr_http {
         if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "HttpPoolSocket")) {
           const from = __xar_m.from;
           const tag = __xar_m.nonce;
+          const claimNonce = __xar_m.claimNonce;
           const fd = __xar_m.fd;
           if ((al_equal(from, pool) && (tag === nonce))) {
-            if ((net.acrMonotonicNs() >= deadline)) {
+            if ((net.acrMonotonicNs() >= al_wrap((deadline - 50000000n)))) {
               if ((!(fd === null))) {
-                net.acrTcpClose(fd);
+                send(pool, HttpPoolRelease(self(), claimNonce));
               }
               return null;
             } else {
-              send(pool, HttpPoolClaim(self()));
+              if ((!(fd === null))) {
+                send(pool, HttpPoolClaim(self(), claimNonce));
+              }
               return poolCallerExchange(pool, key, fd, host, port, method, wire, ioMs);
             }
           }

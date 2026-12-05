@@ -10852,8 +10852,7 @@ function xaChkInternalFormB(hd, hn, args, istop, rem, allowStash) {
   } else if (al_truthy(xaChkBadOpHeadOpts(hn, allowStash))) {
     throw new Error(("Forbidden internal compiler op in user code: " + al_str(hd)));
   } else if ((al_truthy(istop) && al_equal(hn, "trait"))) {
-    const _dok = xaChkDeclLoop(xaChkPushList(args, null));
-    return xaCheckInternalLoop(rem, allowStash);
+    return xaCheckInternalLoop(xaChkTraitArgs(args, rem), allowStash);
   } else if ((al_truthy(istop) && al_equal(hn, "impl"))) {
     if (pairp(args)) {
       const _dok = xaChkDeclLoop([head(args)]);
