@@ -2248,10 +2248,11 @@ def xa_tr_stub_tmps(args, i, acc):
         return xa_tr_stub_tmps(tail(args), (i + 1), cons([string_to_symbol(("__xat_a" + str(i))), head(args)], acc))
 
 # Capability clause re-declaring a trait method's normalized effects (lowercase `!cap` names) on its stub type, or
-# nil when it is pure.
+# `!pure` when it is pure (omitting the 3rd `fn` slot would leave the stub unannotated and require `!dyn` in any
+# module that also has escaping effectful closures).
 def xa_tr_stub_caps(effs):
     if (effs is None):
-        return None
+        return sym("!pure")
     elif (tail(effs) is None):
         return string_to_symbol(head(effs))
     else:
@@ -2259,17 +2260,16 @@ def xa_tr_stub_caps(effs):
 
 # Stands in for a trait method call on a template type variable inside the template's abstract check copy:
 #   (let ((__xat_a0 arg0) ...)
-#     (let ((__xat_stub (__xa_uniq nil (lambda ((p0 T0) ...) -> R (error ...)) '(fn (T0 ...) R [!eff]))))
+#     (let ((__xat_stub (__xa_uniq nil (lambda ((p0 T0) ...) -> R (error ...)) '(fn (T0 ...) R !eff))))
 #       (funcall __xat_stub __xat_a0 ...)))
 # (the typed binder in the shape macro expansion gives every annotated `let`). The arguments are evaluated first,
 # outside every generated binder, and the declared function type carries the method's exact signature and
-# effects at that type variable, so the typechecker and the capability checker see the call the trait declares
-# while no impl is chosen. The copy is never called, so the stub body never runs.
+# effects (`!pure` when pure) at that type variable, so the typechecker and capability checker see the call the
+# trait declares while no impl is chosen. The copy is never called, so the stub body never runs.
 def xa_tr_stub_call(mrec, tp, dty, args):
     ptys = xa_tr_stub_ptys(nth(2, mrec), tp, dty, None)
     rty = xa_tr_subst_tp(nth(3, mrec), tp, dty)
-    cap = xa_tr_stub_caps(nth(4, mrec))
-    fty = cons(sym("fn"), cons(ptys, cons(rty, (None if (cap is None) else [cap]))))
+    fty = [sym("fn"), ptys, rty, xa_tr_stub_caps(nth(4, mrec))]
     lam = [
         sym("lambda"),
         xa_tr_stub_params(ptys, 0, None),

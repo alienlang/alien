@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 312 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 314 fns, 0 structs | 0 effectful]
 % effects: pmap=2
 -module(alien_mod).
--export([xa_cap_one_mask/1, xa_caps_to_mask_loop/2, xa_caps_to_mask/1, xa_mask_to_caps/1, xa_fncap_add_cap/2, xa_fncap_cap_member_p/2, xa_fncap_union_caps/2, xa_fncap_split_dyn/3, xa_fncap_ext_lookup/2, xa_fncap_push_cond/3, xa_fncap_push_case/3, xa_fncap_push_let_rhss/3, xa_fncap_push_letstar/3, xa_fncap_st_new/1, xa_fncap_st_cap/2, xa_fncap_st_mask/2, xa_fncap_st_evars/2, xa_fncap_st_targ/2, xa_fncap_st_callee/2, xa_fncap_st_ind/1, xa_fncap_st_ind_tracked/1, xa_fncap_ind_join/2, xa_fncap_st_escbi/3, xa_fncap_st_escpv/3, xa_fncap_st_escfn/2, xa_fncap_st_esclam/3, xa_fncap_st_pmapfn/2, xa_fncap_st_pmaplam/3, xa_fncap_st_uniq_bit/2, xa_fncap_st_uniq/1, xa_fncap_rawt_fn_eff/1, xa_fncap_rawt_or_fn_eff/1, xa_fncap_put_bnd/3, xa_fncap_init_bnd/3, xa_fncap_rawt_cont_eff/1, xa_fncap_bind_lam_params/2, xa_fncap_let_bnd_peff/2, xa_fncap_bind_let_bnds/3, xa_fncap_push_letstar_eff/4, xa_fncap_rawt_arg_eff/1, xa_fncap_rawt_arg_eff_list/2, xa_fncap_param_eff/2, xa_fncap_evars_all_in_p/2, xa_fncap_eff_params_loop/4, xa_fncap_callee_eff_params/2, xa_fncap_eff_param_at/2, xa_fncap_bnd_peff/2, xa_fncap_bnd_peff_any/2, xa_fncap_proj_bi_p/1, xa_fncap_fn_ret_evars_p/2, xa_fncap_rawt_calls_eff_p/1, xa_fncap_rawt_scalar_p/1, xa_fncap_rawt_nom_evars/2, xa_fncap_fn_nom_evars_p/2, xa_fncap_eff_tracked_p/4, xa_fncap_noret/2, xa_fncap_ret_ctor_p/2, xa_fncap_eff_tracked_ctx_p/3, xa_fncap_let_bnd_val/4, xa_fncap_chk_evars_decl/4, xa_fncap_fmt_mask_loop/2, xa_fncap_fmt_mask/1, xa_fncap_any_in_list_p/2, xa_fncap_ho_kind/1, xa_fncap_ho_req/1, xa_fncap_is_inline_lam_p/1, xa_fncap_pure_worker_kind_p/1, xa_fncap_scan_pure_arg/7, xa_fncap_scan_par_vec/7, xa_fncap_scan_ho/7, xa_fncap_scan_eff_args/10, xa_fncap_expand_eff_args/7, xa_fncap_scan_eff_args_loop/10, xa_fncap_cont_kind/2, xa_fncap_container_ctor_p/2, xa_fncap_cont_items/2, xa_fncap_cont_split_loop/5, xa_fncap_cont_split/2, xa_fncap_all_eff_eps/4, xa_fncap_cb_target/4, xa_fncap_dyn_eff_params/4, xa_fncap_scan_ho_cb/8, xa_fncap_push_exprs/3, xa_fncap_mark_uq_name/3, xa_fncap_names_in_up_p/2, xa_fncap_targs_in_up_p/2, xa_fncap_build_upstr_loop/4, xa_fncap_build_upstr/1, xa_fncap_rec_needs_uq_p/2, xa_fncap_scan_call/7, xa_fncap_sym_in_list_p/2, xa_fncap_dup_bnd_p/3, xa_fncap_lam_has_eff_param_p/1, xa_fncap_direct_push_let_rhss/3, xa_fncap_direct_let_shadows_p/2, xa_fncap_direct_push_letstar/5, xa_fncap_direct_push_cond/3, xa_fncap_direct_push_case/3, xa_fncap_var_direct_loop/2, xa_fncap_scan_let_bnds/8, xa_fncap_scan_letstar_bnds/6, xa_fncap_values_comps/1, xa_fncap_push_values_loop/6, xa_fncap_push_values/4, xa_fncap_scan_loop/4, xa_fncap_targs_lams/2, xa_fncap_escbis_mask/3, xa_fncap_analyze_lam_work/15, xa_fncap_analyze_targs_loop/12, xa_fncap_analyze_lams/12, xa_fncap_has_unknown_ext_p/3, xa_fncap_collect_plams_loop/8, xa_fncap_push_body_loop/4, xa_fncap_push_body/3, xa_fncap_scan_exprs/5, xa_fncap_rawt_evars/2, xa_fncap_rawt_has_evar_p/1, xa_fncap_rawps_has_pair_p/1, xa_fncap_index_stypes/5, xa_fncap_build_epm/4, xa_fncap_build_idx/2, xa_fncap_init_one/7, xa_fncap_rec_needs_la_p/2, xa_fncap_init_info_seq/13, xa_fncap_init_chunk_loop/8, xa_fncap_init_chunk_worker/1, xa_fncap_mk_init_tasks/8, xa_fncap_merge_init_items/13, xa_fncap_merge_init_vec/15, xa_fncap_init_info_par/8, xa_fncap_init_info/9, xa_fncap_merge_deps/4, xa_fncap_targ_mask_work/5, xa_fncap_targs_has_dyn_p/1, xa_fncap_targs_has_poly_or_ind_p/5, xa_fncap_merge_targs/6, xa_fncap_check_targs_loop/8, xa_fncap_targs_dyn_ee_p/6, xa_fncap_targs_cont_ee_p/6, xa_fncap_targ_repub_p/6, xa_fncap_ret_pubs_evars_p/3, xa_fncap_any_cont_ee_p/5, xa_fncap_fp_step/6, xa_fncap_fp_loop/5, xa_fncap_chk_decl_allowed/3, xa_fncap_chk_inf_caps/5, xa_fncap_fn_mask/3, xa_fncap_unknown_ext_p/4, xa_fncap_fn_hasdyn_p/4, xa_fncap_check_pmapfns/5, xa_fncap_any_dep_eff_p/6, xa_fncap_targs_has_poly_or_unk_p/4, xa_fncap_lam_eff_p/6, xa_fncap_check_pelams/7, xa_fncap_esc_what/1, xa_fncap_check_escbis/5, xa_fncap_check_escfns/8, xa_fncap_check_elams/10, xa_fncap_deps_ext_dyneff_p/3, xa_fncap_pass1_loop/10, xa_fncap_pelams_ind_p/3, xa_fncap_deps_poly_or_ind_p/3, xa_fncap_dep_poly_or_ind_p/3, xa_fncap_pmapfns_ind_p/3, xa_fncap_check_pmap_ind/7, xa_fncap_param_idx_map/3, xa_fncap_int_in_list_p/2, xa_fncap_param_ind_loop/8, xa_fncap_init_cands/7, xa_fncap_s_push/4, xa_fncap_s_push_let_rhss/4, xa_fncap_s_push_letstar/4, xa_fncap_s_push_cond/4, xa_fncap_s_push_case/4, xa_fncap_pure_ho_arg_p/12, xa_fncap_cand_args_ok_p/12, xa_fncap_verify_sites_loop/9, xa_fncap_verify_all_fns/7, xa_fncap_safe_ind_info/7, xa_fncap_pass2_loop/7, xa_fncap_mark_targs_clo_ok/4, xa_fncap_mark_all_clo_ok/4, xa_fncap_mark_safe/3, xa_check_fn_caps_mod/2, xa_uq_dead_has_p/2, xa_uq_dead_mark/2, xa_uq_dead_join/3, xa_uq_env_vars/1, xa_uq_env_ldepth/1, xa_uq_env_adepth/1, xa_uq_env_lamfloor/1, xa_uq_env_set_vars/2, xa_uq_bind_shared_list/5, xa_uq_bind_params/4, xa_uq_consume_any/4, xa_uq_consume_to_uniq/5, xa_uq_join_vals/2, xa_uq_ro_1arg_p/1, xa_uq_ro_2arg_p/1, xa_uq_fresh_prod_type/2, xa_uq_fresh_ro_p/2, xa_uq_upd_result_base/2, xa_uq_upd_target_idx/2, xa_uq_sym_readable_ent/4, xa_uq_any_nonnull_p/1, xa_uq_utbl_get/2, xa_uq_has_uniq_param_p/2, xa_uq_chk_fn_val/3, xa_uq_chk_quote_fn/3, xa_uq_eval_seq/6, xa_uq_eval/7, xa_uq_par_ref_form_p/1, xa_uq_eval_form/8, xa_uq_eval_let/7, xa_uq_eval_letstar/7, xa_uq_eval_if/6, xa_uq_eval_cond/9, xa_uq_eval_case/6, xa_uq_eval_case_cls/9, xa_uq_eval_andor/8, xa_uq_eval_setq/6, xa_uq_eval_fn_args/9, xa_uq_collect_ro_borrows/3, xa_uq_check_borrows/2, xa_uq_eval_ro_args_loop/6, xa_uq_eval_ro_args/6, xa_uq_eval_call/8, xa_uq_eval_upd/9, xa_uq_cont/5, xa_uq_cont2/7, xa_uq_cont3/7, xa_uq_cont4/7, xa_uq_bind_let_list/5, xa_uq_fn_has_uparam_p/2, xa_uq_upset_add/3, xa_uq_upset_from_list/4, xa_uq_upset_from_keys/4, xa_uq_build_upset/1, xa_uq_sym_in_upset_p/3, xa_uq_mentions_spine/4, xa_uq_mentions_loop/3, xa_uq_check_funs_fast/8, xa_uq_check_chunk_worker/1, xa_uq_mk_check_tasks/9, xa_uq_check_funs_par/6, xa_uq_check_funs_loop/5, xa_uq_check_tops_loop/7, xa_uq_mask_to_pu/4, xa_uq_build_tbl_loop/4, xa_uq_build_tbl/3, xa_uq_utbl_any_nonnil_p/2, xa_uq_utbl_nonempty_p/1, xa_uq_ps_has_uniq_p/1, xa_uq_scan_exprs_p/1, xa_uq_scan_funs_uses_p/2, xa_check_unique_mod/1, xa_rstl_get/2, xa_rstl_k/1, xa_rstl_mask/2, xa_rstl_mask_binder/2, xa_rstl_mask_binders/2, xa_rstl_strip_loop/2, xa_rstl_strip_params/1, xa_rstl_lam_ridx/1, xa_rstl_pack/1, xa_rstl_split/3, xa_rstl_nths/4, xa_rstl_cdrs/2, xa_rstl_rebuild/2, xa_rstl_tail_proper_p/2, xa_rstl_apply_raise/0, xa_rstl_apply_guard/2, xa_rstl_apply_wide/4, xa_rstl_tmp_sym/1, xa_rstl_apply_bnds/3, xa_rstl_apply_names/3, xa_rstl_apply_err/3, xa_rstl_apply_narrow/5, xa_rstl_mk_apply/4, xa_rstl_mk_call/3, xa_rstl_escape_err/0, xa_rstl_list/3, xa_rstl_callee/3, xa_rstl_lambda/3, xa_nth_cdr_safe/2, xa_rstl_let/7, xa_rstl_uniq_inner/1, xa_rstl_init_ridx/1, xa_rstl_init/3, xa_rstl_bind_var/3, xa_rstl_case_cls/5, xa_rstl_cond_cls/5, xa_rstl_callee_k/2, xa_rstl_callee_shape/3, xa_rstl_thread_chk/2, xa_rstl_expr/3, xa_rstl_shadowed_p/2, xa_rstl_form/5, xa_rstl_cont/2, xa_rstl_body/2, xa_rstl_collect/3, xa_rstl_has_rest_loop/1, xa_rstl_has_rest_qq/3, xa_rstl_has_rest_case/2, xa_rstl_push_forms/2, xa_rstl_has_rest_spine/2, xa_rstl_datum_form_p/1, xa_rstl_any_lam_rest_p/3, xa_rstl_fn_loop/3, xa_rstl_mask_user_name/4, xa_rstl_mask_user_builtins/3, xa_rstl_lower_cmod/1]).
+-export([xa_cap_one_mask/1, xa_caps_to_mask_loop/2, xa_caps_to_mask/1, xa_mask_to_caps/1, xa_fncap_add_cap/2, xa_fncap_cap_member_p/2, xa_fncap_union_caps/2, xa_fncap_split_dyn/3, xa_fncap_ext_lookup/2, xa_fncap_push_cond/3, xa_fncap_push_case/3, xa_fncap_push_let_rhss/3, xa_fncap_push_letstar/3, xa_fncap_st_new/1, xa_fncap_st_cap/2, xa_fncap_st_mask/2, xa_fncap_st_evars/2, xa_fncap_st_targ/2, xa_fncap_st_callee/2, xa_fncap_st_ind/1, xa_fncap_st_ind_tracked/1, xa_fncap_ind_join/2, xa_fncap_st_escbi/3, xa_fncap_st_escpv/3, xa_fncap_st_escfn/2, xa_fncap_st_esclam/3, xa_fncap_st_pmapfn/2, xa_fncap_st_pmaplam/3, xa_fncap_st_uniq_bit/2, xa_fncap_st_uniq/1, xa_fncap_rawt_fn_eff/1, xa_fncap_rawt_or_fn_eff/1, xa_fncap_put_bnd/3, xa_fncap_init_bnd/3, xa_fncap_rawt_cont_eff/1, xa_fncap_bind_lam_params/2, xa_fncap_stub_params_ok_p/1, xa_fncap_pure_err_lam_p/3, xa_fncap_let_bnd_peff/4, xa_fncap_bind_let_bnds/3, xa_fncap_push_letstar_eff/4, xa_fncap_rawt_arg_eff/1, xa_fncap_rawt_arg_eff_list/2, xa_fncap_param_eff/2, xa_fncap_evars_all_in_p/2, xa_fncap_eff_params_loop/4, xa_fncap_callee_eff_params/2, xa_fncap_eff_param_at/2, xa_fncap_bnd_peff/2, xa_fncap_bnd_peff_any/2, xa_fncap_proj_bi_p/1, xa_fncap_fn_ret_evars_p/2, xa_fncap_rawt_calls_eff_p/1, xa_fncap_rawt_scalar_p/1, xa_fncap_rawt_nom_evars/2, xa_fncap_fn_nom_evars_p/2, xa_fncap_eff_tracked_p/4, xa_fncap_noret/2, xa_fncap_ret_ctor_p/2, xa_fncap_eff_tracked_ctx_p/3, xa_fncap_let_bnd_val/5, xa_fncap_chk_evars_decl/4, xa_fncap_fmt_mask_loop/2, xa_fncap_fmt_mask/1, xa_fncap_any_in_list_p/2, xa_fncap_ho_kind/1, xa_fncap_ho_req/1, xa_fncap_is_inline_lam_p/1, xa_fncap_pure_worker_kind_p/1, xa_fncap_scan_pure_arg/7, xa_fncap_scan_par_vec/7, xa_fncap_scan_ho/7, xa_fncap_scan_eff_args/10, xa_fncap_expand_eff_args/7, xa_fncap_scan_eff_args_loop/10, xa_fncap_cont_kind/2, xa_fncap_container_ctor_p/2, xa_fncap_cont_items/2, xa_fncap_cont_split_loop/5, xa_fncap_cont_split/2, xa_fncap_all_eff_eps/4, xa_fncap_cb_target/4, xa_fncap_dyn_eff_params/4, xa_fncap_scan_ho_cb/8, xa_fncap_push_exprs/3, xa_fncap_mark_uq_name/3, xa_fncap_names_in_up_p/2, xa_fncap_targs_in_up_p/2, xa_fncap_build_upstr_loop/4, xa_fncap_build_upstr/1, xa_fncap_rec_needs_uq_p/2, xa_fncap_scan_call/7, xa_fncap_sym_in_list_p/2, xa_fncap_dup_bnd_p/3, xa_fncap_lam_has_eff_param_p/1, xa_fncap_direct_push_let_rhss/3, xa_fncap_direct_let_shadows_p/2, xa_fncap_direct_push_letstar/5, xa_fncap_direct_push_cond/3, xa_fncap_direct_push_case/3, xa_fncap_var_direct_loop/2, xa_fncap_scan_let_bnds/9, xa_fncap_scan_letstar_bnds/7, xa_fncap_values_comps/1, xa_fncap_push_values_loop/6, xa_fncap_push_values/4, xa_fncap_scan_loop/4, xa_fncap_targs_lams/2, xa_fncap_escbis_mask/3, xa_fncap_analyze_lam_work/15, xa_fncap_analyze_targs_loop/12, xa_fncap_analyze_lams/12, xa_fncap_has_unknown_ext_p/3, xa_fncap_collect_plams_loop/8, xa_fncap_push_body_loop/4, xa_fncap_push_body/3, xa_fncap_scan_exprs/5, xa_fncap_rawt_evars/2, xa_fncap_rawt_has_evar_p/1, xa_fncap_rawps_has_pair_p/1, xa_fncap_index_stypes/5, xa_fncap_build_epm/4, xa_fncap_build_idx/2, xa_fncap_init_one/7, xa_fncap_rec_needs_la_p/2, xa_fncap_init_info_seq/13, xa_fncap_init_chunk_loop/8, xa_fncap_init_chunk_worker/1, xa_fncap_mk_init_tasks/8, xa_fncap_merge_init_items/13, xa_fncap_merge_init_vec/15, xa_fncap_init_info_par/8, xa_fncap_init_info/9, xa_fncap_merge_deps/4, xa_fncap_targ_mask_work/5, xa_fncap_targs_has_dyn_p/1, xa_fncap_targs_has_poly_or_ind_p/5, xa_fncap_merge_targs/6, xa_fncap_check_targs_loop/8, xa_fncap_targs_dyn_ee_p/6, xa_fncap_targs_cont_ee_p/6, xa_fncap_targ_repub_p/6, xa_fncap_ret_pubs_evars_p/3, xa_fncap_any_cont_ee_p/5, xa_fncap_fp_step/6, xa_fncap_fp_loop/5, xa_fncap_chk_decl_allowed/3, xa_fncap_chk_inf_caps/5, xa_fncap_fn_mask/3, xa_fncap_unknown_ext_p/4, xa_fncap_fn_hasdyn_p/4, xa_fncap_check_pmapfns/5, xa_fncap_any_dep_eff_p/6, xa_fncap_targs_has_poly_or_unk_p/4, xa_fncap_lam_eff_p/6, xa_fncap_check_pelams/7, xa_fncap_esc_what/1, xa_fncap_check_escbis/5, xa_fncap_check_escfns/8, xa_fncap_check_elams/10, xa_fncap_deps_ext_dyneff_p/3, xa_fncap_pass1_loop/10, xa_fncap_pelams_ind_p/3, xa_fncap_deps_poly_or_ind_p/3, xa_fncap_dep_poly_or_ind_p/3, xa_fncap_pmapfns_ind_p/3, xa_fncap_check_pmap_ind/7, xa_fncap_param_idx_map/3, xa_fncap_int_in_list_p/2, xa_fncap_param_ind_loop/8, xa_fncap_init_cands/7, xa_fncap_s_push/4, xa_fncap_s_push_let_rhss/4, xa_fncap_s_push_letstar/4, xa_fncap_s_push_cond/4, xa_fncap_s_push_case/4, xa_fncap_pure_ho_arg_p/12, xa_fncap_cand_args_ok_p/12, xa_fncap_verify_sites_loop/9, xa_fncap_verify_all_fns/7, xa_fncap_safe_ind_info/7, xa_fncap_pass2_loop/7, xa_fncap_mark_targs_clo_ok/4, xa_fncap_mark_all_clo_ok/4, xa_fncap_mark_safe/3, xa_check_fn_caps_mod/2, xa_uq_dead_has_p/2, xa_uq_dead_mark/2, xa_uq_dead_join/3, xa_uq_env_vars/1, xa_uq_env_ldepth/1, xa_uq_env_adepth/1, xa_uq_env_lamfloor/1, xa_uq_env_set_vars/2, xa_uq_bind_shared_list/5, xa_uq_bind_params/4, xa_uq_consume_any/4, xa_uq_consume_to_uniq/5, xa_uq_join_vals/2, xa_uq_ro_1arg_p/1, xa_uq_ro_2arg_p/1, xa_uq_fresh_prod_type/2, xa_uq_fresh_ro_p/2, xa_uq_upd_result_base/2, xa_uq_upd_target_idx/2, xa_uq_sym_readable_ent/4, xa_uq_any_nonnull_p/1, xa_uq_utbl_get/2, xa_uq_has_uniq_param_p/2, xa_uq_chk_fn_val/3, xa_uq_chk_quote_fn/3, xa_uq_eval_seq/6, xa_uq_eval/7, xa_uq_par_ref_form_p/1, xa_uq_eval_form/8, xa_uq_eval_let/7, xa_uq_eval_letstar/7, xa_uq_eval_if/6, xa_uq_eval_cond/9, xa_uq_eval_case/6, xa_uq_eval_case_cls/9, xa_uq_eval_andor/8, xa_uq_eval_setq/6, xa_uq_eval_fn_args/9, xa_uq_collect_ro_borrows/3, xa_uq_check_borrows/2, xa_uq_eval_ro_args_loop/6, xa_uq_eval_ro_args/6, xa_uq_eval_call/8, xa_uq_eval_upd/9, xa_uq_cont/5, xa_uq_cont2/7, xa_uq_cont3/7, xa_uq_cont4/7, xa_uq_bind_let_list/5, xa_uq_fn_has_uparam_p/2, xa_uq_upset_add/3, xa_uq_upset_from_list/4, xa_uq_upset_from_keys/4, xa_uq_build_upset/1, xa_uq_sym_in_upset_p/3, xa_uq_mentions_spine/4, xa_uq_mentions_loop/3, xa_uq_check_funs_fast/8, xa_uq_check_chunk_worker/1, xa_uq_mk_check_tasks/9, xa_uq_check_funs_par/6, xa_uq_check_funs_loop/5, xa_uq_check_tops_loop/7, xa_uq_mask_to_pu/4, xa_uq_build_tbl_loop/4, xa_uq_build_tbl/3, xa_uq_utbl_any_nonnil_p/2, xa_uq_utbl_nonempty_p/1, xa_uq_ps_has_uniq_p/1, xa_uq_scan_exprs_p/1, xa_uq_scan_funs_uses_p/2, xa_check_unique_mod/1, xa_rstl_get/2, xa_rstl_k/1, xa_rstl_mask/2, xa_rstl_mask_binder/2, xa_rstl_mask_binders/2, xa_rstl_strip_loop/2, xa_rstl_strip_params/1, xa_rstl_lam_ridx/1, xa_rstl_pack/1, xa_rstl_split/3, xa_rstl_nths/4, xa_rstl_cdrs/2, xa_rstl_rebuild/2, xa_rstl_tail_proper_p/2, xa_rstl_apply_raise/0, xa_rstl_apply_guard/2, xa_rstl_apply_wide/4, xa_rstl_tmp_sym/1, xa_rstl_apply_bnds/3, xa_rstl_apply_names/3, xa_rstl_apply_err/3, xa_rstl_apply_narrow/5, xa_rstl_mk_apply/4, xa_rstl_mk_call/3, xa_rstl_escape_err/0, xa_rstl_list/3, xa_rstl_callee/3, xa_rstl_lambda/3, xa_nth_cdr_safe/2, xa_rstl_let/7, xa_rstl_uniq_inner/1, xa_rstl_init_ridx/1, xa_rstl_init/3, xa_rstl_bind_var/3, xa_rstl_case_cls/5, xa_rstl_cond_cls/5, xa_rstl_callee_k/2, xa_rstl_callee_shape/3, xa_rstl_thread_chk/2, xa_rstl_expr/3, xa_rstl_shadowed_p/2, xa_rstl_form/5, xa_rstl_cont/2, xa_rstl_body/2, xa_rstl_collect/3, xa_rstl_has_rest_loop/1, xa_rstl_has_rest_qq/3, xa_rstl_has_rest_case/2, xa_rstl_push_forms/2, xa_rstl_has_rest_spine/2, xa_rstl_datum_form_p/1, xa_rstl_any_lam_rest_p/3, xa_rstl_fn_loop/3, xa_rstl_mask_user_name/4, xa_rstl_mask_user_builtins/3, xa_rstl_lower_cmod/1]).
 
 %% Maps one capability name to its bitmask (`io`=1, `fs-ro`=2, `fs-rw`=4, `fs`=6, `net`=8, `exec`=16,
 %% `actors`=32, `jit`=64, `try`=128, `dyn`=256, `ffi`=512; composites `io+ffi`, `io+fs-ro`, `io+fs-rw` OR theirs).
@@ -610,12 +610,91 @@ xa_fncap_bind_lam_params(Rawps, Bnd) ->
             end
     end.
 
+%% True when `ps` is a proper list of plain 2-element `(param type)` pairs with no `&rest`, refinements, or
+%% `error` parameter shadowing the builtin `error`.
+xa_fncap_stub_params_ok_p(Ps) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> true;
+        false -> case al_null((is_list(Ps) andalso Ps =/= [])) of
+            true -> nil;
+            false -> P = al_car(Ps),
+            case ((is_list(P) andalso P =/= []) andalso
+                al_truthy(xa_proper_list_p(P)) andalso
+                (xa_list_len(P) =:= 2) andalso
+                is_atom(al_car(P)) andalso
+                (not (string:lowercase(al_str(al_car(P))) =:= "error")) andalso
+                (not (string:lowercase(al_str(al_car(P))) =:= "&rest"))) of
+                true -> xa_fncap_stub_params_ok_p(al_cdr(Ps));
+                false -> nil
+            end
+        end
+    end.
+
+%% True when `val` is a literal 5-element `(lambda ((p0 T0) ...) -> R (error "<msg>"))` stub with no header
+%% contracts/refinements and unshadowed builtin `error` (not in `bnd`, `funs`, or its own parameters), so its
+%% declared effect annotation stays sound even under `--no-typecheck`.
+xa_fncap_pure_err_lam_p(Val, Bnd, Funs) ->
+    case (is_list(Val) andalso Val =/= []) of
+        true ->
+            case al_truthy(xa_proper_list_p(Val)) of
+                true ->
+                    case (xa_list_len(Val) =:= 5) of
+                        true ->
+                            case is_atom(al_car(Val)) of
+                                true ->
+                                    case (string:lowercase(al_str(al_car(Val))) =:= "lambda") of
+                                        true ->
+                                            case al_truthy(xa_fncap_stub_params_ok_p(al_nth(1, Val))) of
+                                                true ->
+                                                    case is_atom(al_nth(2, Val)) of
+                                                        true ->
+                                                            case (al_str(al_nth(2, Val)) =:= "->") of
+                                                                true ->
+                                                                    case al_null(xa_sb_has_p("error", Bnd)) of
+                                                                        true ->
+                                                                            case al_null(xa_sb_has_p("error", Funs)) of
+                                                                                true ->
+                                                                                    begin
+                                                                                        Body = al_nth(4, Val),
+                                                                                        case (is_list(Body) andalso Body =/= []) of
+                                                                                            true ->
+                                                                                                case al_truthy(xa_proper_list_p(Body)) of
+                                                                                                    true ->
+                                                                                                        ((xa_list_len(Body) =:= 2) andalso
+                                                                                                            is_atom(al_car(Body)) andalso
+                                                                                                            (al_str(al_car(Body)) =:= "error") andalso
+                                                                                                            is_list(al_nth(1, Body)));
+                                                                                                    false -> nil
+                                                                                                end;
+                                                                                            false -> nil
+                                                                                        end
+                                                                                    end;
+                                                                                false -> nil
+                                                                            end;
+                                                                        false -> nil
+                                                                    end;
+                                                                false -> nil
+                                                            end;
+                                                        false -> nil
+                                                    end;
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
 %% Extracts an explicit `(fn ... eff)` effect annotation from a typed `let` binding's 3-arg `(__xa_uniq _ rhs (quote T))`
-%% RHS, trusting it only for a literal lambda whose body the checker itself walks, never for an opaque value.
-xa_fncap_let_bnd_peff(B, Notc) ->
-    case (al_truthy(Notc) orelse
-        al_null((is_list(B) andalso B =/= [])) orelse
-        al_null(al_pairp(al_cdr(B)))) of
+%% RHS, trusting it only for a literal lambda whose body the checker itself walks (or an unshadowed pure
+%% `(error "<msg>")` stub when `--no-typecheck` is set), never for an opaque value.
+xa_fncap_let_bnd_peff(B, Notc, Bnd, Funs) ->
+    case (al_null((is_list(B) andalso B =/= [])) orelse al_null(al_pairp(al_cdr(B)))) of
         true -> nil;
         false ->
             Rhs = al_nth(1, B),
@@ -633,7 +712,9 @@ xa_fncap_let_bnd_peff(B, Notc) ->
                     Val = al_nth(2, Rhs),
                     case ((is_list(Val) andalso Val =/= []) andalso
                         is_atom(al_car(Val)) andalso
-                        (string:lowercase(al_str(al_car(Val))) =:= "lambda")) of
+                        (string:lowercase(al_str(al_car(Val))) =:= "lambda") andalso
+                        ((Notc =:= nil orelse Notc =:= []) orelse
+                            ((not (Funs =:= 'no-funs')) andalso al_truthy(xa_fncap_pure_err_lam_p(Val, Bnd, Funs))))) of
                         true -> Pe;
                         false -> nil
                     end;
@@ -650,7 +731,7 @@ xa_fncap_bind_let_bnds(Bnds, Bnd, Notc) ->
             case ((is_list(B) andalso B =/= []) andalso al_pairp(al_cdr(B))) of
                 true ->
                     Nm = al_str(xa_mac_bnd_var(B)),
-                    Pe = xa_fncap_let_bnd_peff(B, Notc),
+                    Pe = xa_fncap_let_bnd_peff(B, Notc, Bnd, 'no-funs'),
                     xa_fncap_bind_let_bnds(
                         al_cdr(Bnds),
                         xa_fncap_put_bnd(
@@ -678,7 +759,7 @@ xa_fncap_push_letstar_eff(Bnds, Bnd, Stk, Notc) ->
                 false ->
                     S1 = al_cons(al_cons(al_nth(1, B), Bnd), Stk),
                     Nm = al_str(xa_mac_bnd_var(B)),
-                    Pe = xa_fncap_let_bnd_peff(B, Notc),
+                    Pe = xa_fncap_let_bnd_peff(B, Notc, Bnd, 'no-funs'),
                     xa_fncap_push_letstar_eff(
                         al_cdr(Bnds),
                         xa_fncap_put_bnd(
@@ -1073,8 +1154,8 @@ xa_fncap_eff_tracked_ctx_p(Rhs, Bnd, Effctx) ->
 %% Binding value a `let`/`let*` name takes in the capability scanner: a trusted explicit `(fn ... eff)`
 %% annotation when there is one, `'tracked-val` when the initializer is an effect-tracked projection (so
 %% calling the name later stays an accounted dynamic call), else an opaque `t`.
-xa_fncap_let_bnd_val(B, Rhs, Bnd, Effctx) ->
-    Pe = xa_fncap_let_bnd_peff(B, xa_nth_safe(3, Effctx)),
+xa_fncap_let_bnd_val(B, Rhs, Bnd, Funs, Effctx) ->
+    Pe = xa_fncap_let_bnd_peff(B, xa_nth_safe(3, Effctx), Bnd, Funs),
     case (not (Pe =:= nil orelse Pe =:= [])) of
         true -> Pe;
         false -> case al_truthy(xa_fncap_eff_tracked_ctx_p(Rhs, Bnd, Effctx)) of
@@ -2281,13 +2362,13 @@ end),
 %% Processes parallel `let` bindings for `xa-fncap-scan-loop`: inlines non-escaping local lambda bodies directly into
 %% the enclosing scan state (binding `'local-lam` in `nbnd`) so direct calls require no `!dyn`. An initializer is
 %% scanned outside return position, and a name bound to an effect-tracked projection keeps that status.
-xa_fncap_scan_let_bnds(Bnds, Allb, Body, Obnd, Nbnd, St, Stk, Effctx) ->
+xa_fncap_scan_let_bnds(Bnds, Allb, Body, Obnd, Nbnd, Funs, St, Stk, Effctx) ->
     case al_null((is_list(Bnds) andalso Bnds =/= [])) of
         true -> [Nbnd, St, Stk];
         false ->
             B = al_car(Bnds),
             case (al_null((is_list(B) andalso B =/= [])) orelse al_null(al_pairp(al_cdr(B)))) of
-                true -> xa_fncap_scan_let_bnds(al_cdr(Bnds), Allb, Body, Obnd, Nbnd, St, Stk, Effctx);
+                true -> xa_fncap_scan_let_bnds(al_cdr(Bnds), Allb, Body, Obnd, Nbnd, Funs, St, Stk, Effctx);
                 false ->
                     V0 = al_car(B),
                     Rhs = al_nth(1, B),
@@ -2326,6 +2407,7 @@ xa_fncap_scan_let_bnds(Bnds, Allb, Body, Obnd, Nbnd, St, Stk, Effctx) ->
                                 Body,
                                 Obnd,
                                 xa_avl_put(Nm, 'local-lam', Nbnd),
+                                Funs,
                                 St2,
                                 Stk1,
                                 Effctx
@@ -2336,7 +2418,8 @@ xa_fncap_scan_let_bnds(Bnds, Allb, Body, Obnd, Nbnd, St, Stk, Effctx) ->
                                 Allb,
                                 Body,
                                 Obnd,
-                                xa_fncap_put_bnd(Nm, xa_fncap_let_bnd_val(B, Rhs, Obnd, Effctx), Nbnd),
+                                xa_fncap_put_bnd(Nm, xa_fncap_let_bnd_val(B, Rhs, Obnd, Funs, Effctx), Nbnd),
+                                Funs,
                                 St,
                                 al_cons(al_cons(Rhs, xa_fncap_noret(Obnd, Effctx)), Stk),
                                 Effctx
@@ -2347,13 +2430,13 @@ xa_fncap_scan_let_bnds(Bnds, Allb, Body, Obnd, Nbnd, St, Stk, Effctx) ->
 
 %% Processes sequential `let*` bindings for `xa-fncap-scan-loop`, inlining non-escaping local lambda bodies directly
 %% into the enclosing scan state (binding `'local-lam`) when remaining bindings and body only direct-call it.
-xa_fncap_scan_letstar_bnds(Bnds, Body, Cbnd, St, Stk, Effctx) ->
+xa_fncap_scan_letstar_bnds(Bnds, Body, Cbnd, Funs, St, Stk, Effctx) ->
     case al_null((is_list(Bnds) andalso Bnds =/= [])) of
         true -> [Cbnd, St, Stk];
         false ->
             B = al_car(Bnds),
             case (al_null((is_list(B) andalso B =/= [])) orelse al_null(al_pairp(al_cdr(B)))) of
-                true -> xa_fncap_scan_letstar_bnds(al_cdr(Bnds), Body, Cbnd, St, Stk, Effctx);
+                true -> xa_fncap_scan_letstar_bnds(al_cdr(Bnds), Body, Cbnd, Funs, St, Stk, Effctx);
                 false ->
                     V0 = al_car(B),
                     Rhs = al_nth(1, B),
@@ -2389,12 +2472,13 @@ xa_fncap_scan_letstar_bnds(Bnds, Body, Cbnd, St, Stk, Effctx) ->
                                 end
                             ),
                             Stk1 = xa_push_exprs_with(Lbnd, Stk, al_nth(4, Lh_1)),
-                            xa_fncap_scan_letstar_bnds(Tail, Body, xa_avl_put(Nm, 'local-lam', Cbnd), St2, Stk1, Effctx);
+                            xa_fncap_scan_letstar_bnds(Tail, Body, xa_avl_put(Nm, 'local-lam', Cbnd), Funs, St2, Stk1, Effctx);
                         false ->
                             xa_fncap_scan_letstar_bnds(
                                 Tail,
                                 Body,
-                                xa_fncap_put_bnd(Nm, xa_fncap_let_bnd_val(B, Rhs, Cbnd, Effctx), Cbnd),
+                                xa_fncap_put_bnd(Nm, xa_fncap_let_bnd_val(B, Rhs, Cbnd, Funs, Effctx), Cbnd),
+                                Funs,
                                 St,
                                 al_cons(al_cons(Rhs, xa_fncap_noret(Cbnd, Effctx)), Stk),
                                 Effctx
@@ -2528,7 +2612,7 @@ xa_fncap_scan_loop(Stk, Funs, St, Effctx) ->
                                     false ->
                                         Bnds = al_car(Args),
                                         Body = al_cdr(Args),
-                                        Lr = xa_fncap_scan_let_bnds(Bnds, Bnds, Body, Bnd, Bnd, St, Rem, Effctx),
+                                        Lr = xa_fncap_scan_let_bnds(Bnds, Bnds, Body, Bnd, Bnd, Funs, St, Rem, Effctx),
                                         xa_fncap_scan_loop(
                                             xa_push_exprs_with(al_nth(0, Lr), al_nth(2, Lr), Body),
                                             Funs,
@@ -2540,7 +2624,7 @@ xa_fncap_scan_loop(Stk, Funs, St, Effctx) ->
                                     true -> xa_fncap_scan_loop(Rem, Funs, St, Effctx);
                                     false ->
                                         Body_1 = al_cdr(Args),
-                                        Lr_1 = xa_fncap_scan_letstar_bnds(al_car(Args), Body_1, Bnd, St, Rem, Effctx),
+                                        Lr_1 = xa_fncap_scan_letstar_bnds(al_car(Args), Body_1, Bnd, Funs, St, Rem, Effctx),
                                         xa_fncap_scan_loop(
                                             xa_push_exprs_with(al_nth(0, Lr_1), al_nth(2, Lr_1), Body_1),
                                             Funs,

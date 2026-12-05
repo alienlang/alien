@@ -2884,10 +2884,11 @@ func xaTrStubTmps(args any, i any, acc any) any {
 }
 
 // Capability clause re-declaring a trait method's normalized effects (lowercase `!cap` names) on its stub type, or
-// nil when it is pure.
+// `!pure` when it is pure (omitting the 3rd `fn` slot would leave the stub unannotated and require `!dyn` in any
+// module that also has escaping effectful closures).
 func xaTrStubCaps(effs any) any {
 	if (effs == nil) {
-		return nil
+		return alSym("!pure")
 	} else if (alTail(effs) == nil) {
 		return alSym(alHead(effs))
 	} else {
@@ -2897,17 +2898,16 @@ func xaTrStubCaps(effs any) any {
 
 // Stands in for a trait method call on a template type variable inside the template's abstract check copy:
 //   (let ((__xat_a0 arg0) ...)
-//     (let ((__xat_stub (__xa_uniq nil (lambda ((p0 T0) ...) -> R (error ...)) '(fn (T0 ...) R [!eff]))))
+//     (let ((__xat_stub (__xa_uniq nil (lambda ((p0 T0) ...) -> R (error ...)) '(fn (T0 ...) R !eff))))
 //       (funcall __xat_stub __xat_a0 ...)))
 // (the typed binder in the shape macro expansion gives every annotated `let`). The arguments are evaluated first,
 // outside every generated binder, and the declared function type carries the method's exact signature and
-// effects at that type variable, so the typechecker and the capability checker see the call the trait declares
-// while no impl is chosen. The copy is never called, so the stub body never runs.
+// effects (`!pure` when pure) at that type variable, so the typechecker and capability checker see the call the
+// trait declares while no impl is chosen. The copy is never called, so the stub body never runs.
 func xaTrStubCall(mrec any, tp any, dty any, args any) any {
 	ptys := xaTrStubPtys(nth(2, mrec), tp, dty, nil)
 	rty := xaTrSubstTp(nth(3, mrec), tp, dty)
-	cap_2 := xaTrStubCaps(nth(4, mrec))
-	fty := alCons(alSym("fn"), alCons(ptys, alCons(rty, func() any { if (cap_2 == nil) { return nil }; return []any{cap_2} }())))
+	fty := []any{alSym("fn"), ptys, rty, xaTrStubCaps(nth(4, mrec))}
 	lam := []any{
 		alSym("lambda"),
 		xaTrStubParams(ptys, 0, nil),
