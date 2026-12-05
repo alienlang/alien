@@ -4854,9 +4854,19 @@ pub fn xac_run_built(opts: XacOpts, bin_path: String, tmp_bin: bool, used_backen
     }
 }
 
-/// Check whether --acr builds a relocatable object for the selected target (Apple Mach-O or Android ELF64).
+/// Check whether --acr builds an object: Apple Mach-O, Android ELF64, or an x86-64-linux / aarch64-linux library ELF64.
 pub fn xac_acr_obj_target_p(opts: XacOpts) -> bool {
-    al_or(xac_apple_target_p(opts), || xac_android_target_p(opts))
+    al_or(
+        xac_apple_target_p(opts),
+        || al_or(
+            xac_android_target_p(opts),
+            || if al_truthy(xac_effective_lib_p(opts)) {
+                (if (xac_target_name(opts) == "x86-64-linux") { true } else { xac_a64_target_p(opts) })
+            } else {
+                None
+            }
+        )
+    )
 }
 
 /// Object format named in --acr object diagnostics ("a Mach-O" on Apple, "an ELF64" on Android).
@@ -4872,7 +4882,7 @@ pub fn xac_acr_obj_kind(opts: XacOpts) -> String {
 /// Apple, ELF64 with the Linux epoll reactor and Bionic pthreads on aarch64-linux-android) or the tc-r15 x86-64 ACR
 /// object compiler (x86-64-linux-android). iOS targets always build a library, like the stock object path.
 pub fn xac_apple_acr_obj_argv(opts: XacOpts, compiler: String, obj_path: String) -> XacStrList {
-    let entry = if (xac_target_name(opts) == "x86-64-linux-android") {
+    let entry = if ((xac_target_name(opts) == "x86-64-linux-android") || (xac_target_name(opts) == "x86-64-linux")) {
         "xa-acr-compile-x64-obj-cli"
     } else {
         "xa-acr-compile-a64-obj-cli"
@@ -4881,7 +4891,9 @@ pub fn xac_apple_acr_obj_argv(opts: XacOpts, compiler: String, obj_path: String)
     let r1 = xac_push_opt_flag(r0, "--lib", xac_effective_lib_p(opts));
     let r2 = xac_push_opt_kv(r1, "--lib-prefix", opts.get("lib-prefix"));
     let r2a = xac_push_opt_kv(r2, "--gc-size", opts.get("gc-size"));
-    let r3 = cons((if al_truthy(opts.get("o2")) { "-O2" } else { "-O1" }), r2a);
+    let r2b = xac_push_opt_kv(r2a, "--emit-header", opts.get("emit-header"));
+    let r2c = xac_push_opt_kv(r2b, "--emit-modulemap", opts.get("emit-modulemap"));
+    let r3 = cons((if al_truthy(opts.get("o2")) { "-O2" } else { "-O1" }), r2c);
     let r4 = xac_push_opt_kv(r3, "--file", opts.get("file"));
     reverse(r4)
 }
@@ -13758,13 +13770,11 @@ pub fn xac_acr_conflict_err(opts: XacOpts) -> Val {
         )
     } else if (al_truthy(xac_acr_obj_target_p(opts)) &&
         ((!opts.get("manifest").is_none()) ||
-            (!opts.get("emit-header").is_none()) ||
-            (!opts.get("emit-modulemap").is_none()) ||
             (!opts.get("minos").is_none()) ||
             (!opts.get("sdk-version").is_none()))) {
         cons(
             "compile",
-            concat("--acr on ", opts.get("target"), " supports only --file, --lib, --lib-prefix, --gc-size and -O2 (emit headers with a stock", " --out-obj build)")
+            concat("--acr on ", opts.get("target"), " supports only --file, --lib, --lib-prefix, --emit-header, --emit-modulemap, --gc-size and", " -O2")
         )
     } else if (al_truthy(xac_acr_obj_target_p(opts)) &&
         (al_truthy(opts.get("strict-types")) || al_truthy(opts.get("no-typecheck")))) {

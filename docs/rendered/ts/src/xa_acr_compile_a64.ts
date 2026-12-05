@@ -268,7 +268,10 @@ export function xaAcrA64ManifestFor(a64AsmIr: unknown, td: unknown): unknown {
           xaAcrRtForms(),
           xaAppendFast(
             dioForms,
-            xaAppendFast(xaAcrReactorForms(), xaAppendFast(xaAcrReactorAppleFormsFor(td), xaAcrParForms()))
+            xaAppendFast(
+              xaAcrReactorForms(),
+              xaAppendFast(xaAcrReactorAppleFormsFor(td), xaAppendFast(xaAcrParForms(), xaAcrLibForms()))
+            )
           )
         ),
         xaAppendFast(
@@ -277,7 +280,10 @@ export function xaAcrA64ManifestFor(a64AsmIr: unknown, td: unknown): unknown {
             dioSigs,
             xaAppendFast(
               xaAcrReactorExpectedSigs(),
-              xaAppendFast(xaAcrReactorAppleSigsFor(td), xaAcrParExpectedSigs())
+              xaAppendFast(
+                xaAcrReactorAppleSigsFor(td),
+                xaAppendFast(xaAcrParExpectedSigs(), xaAcrLibExpectedSigs())
+              )
             )
           )
         ),
@@ -1194,8 +1200,8 @@ function xaAcrA64ObjCompileUser(funcs: unknown, fnLblMap: unknown, dataMap: unkn
 }
 
 /**
- * Point the AArch64 `<pfx>alien_lib_shutdown` lifecycle wrapper at rt_acr_lib_shutdown on Android (gate-p), which
- * fails closed with -1 once detached ACR threads started; other targets keep the wrapper IR unchanged.
+ * Point the AArch64 `<pfx>alien_lib_shutdown` lifecycle wrapper at rt_acr_lib_shutdown when gate-p (every ACR library),
+ * which stops and joins every ACR thread before the stock teardown (or fails closed with -1).
  */
 export function xaAcrLibShutdownGateA64(gateP: unknown, ir: unknown, acc: unknown): unknown {
   if ((!al_truthy(gateP))) {
@@ -1232,7 +1238,8 @@ export function xaAcrA64CheckObjTarget(td: unknown): unknown {
  */
 /** @caps (!jit !io !try) */
 export function xaAcrCompileA64ObjTd(forms: unknown, td: unknown, o2P: unknown, preemptP: unknown, libP: unknown, libPfx: unknown, nurseryBytes: unknown): unknown {
-  const td1 = xaAcrA64CheckObjTarget(td);
+  const td0 = xaAcrA64CheckObjTarget(td);
+  const td1 = xaAcrLibTd(td0, (al_truthy(libP) ? libP : xaTgtIosP(td0)));
   const appleP = xaTgtAppleP(td1);
   const androidP = xaTgtAndroidP(td1);
   const pthreadP = (al_truthy(appleP) ? appleP : androidP);
@@ -1252,7 +1259,7 @@ export function xaAcrCompileA64ObjTd(forms: unknown, td: unknown, o2P: unknown, 
     const passRes = xaAcrAuditAndRewriteMod(lmod0, cmod0b, bcloRefs0, preemptP);
     const lmod1 = nth(0n, passRes);
     const bcloRefs1 = nth(1n, passRes);
-    const fnLblMap = xaAcrParBcloFnLbls(xaAcrReactorBcloFnLbls(xaAcrDioBcloFnLbls(xaAcrRtBcloFnLbls(fnLblMap0))));
+    const fnLblMap = xaAcrAllBcloFnLbls(fnLblMap0);
     const a64AsmIr = xaAcrA64FullAsmIrFor(td1);
     const man = xaAcrA64ManifestFor(a64AsmIr, td1);
     const manifest = xaAcrPrepareManifest(man);
@@ -1272,17 +1279,13 @@ export function xaAcrCompileA64ObjTd(forms: unknown, td: unknown, o2P: unknown, 
       const userLfuncs = xaAirModFuncs(lmod1);
       const uRefs0 = xaAirRtShakeScanModFns(userLfuncs, null);
       const optUserRefs0 = ((bcloRefs1 === null) ? uRefs0 : xaRevPrepend(bcloRefs1, uRefs0));
-      const optUserRefs = (
-        (al_truthy(androidP) && al_truthy(libP1))
-          ? cons("rt_acr_lib_shutdown", optUserRefs0)
-          : optUserRefs0
-      );
+      const optUserRefs = xaAcrLibUserRefs(libP1, optUserRefs0);
       const asmOptRefs = xaAcrScanA64AsmRefs(a64AsmIr, null);
       const shaken = xaAcrShakeOptBundle(optRforms0, dataNorm0, asmOptRefs, optUserRefs, fnLblMap, td1);
       const optRforms = nth(0n, shaken);
       const dataNorm = nth(1n, shaken);
       const mergedSigs = xaAcrMergeMap(optSigs, nth(2n, stockRaw));
-      const mergedLbls = xaAcrMergeMap(optLbls, nth(3n, stockRaw));
+      const mergedLbls = xaAcrLibLbls(libP1, xaAcrMergeMap(optLbls, nth(3n, stockRaw)));
       const lvPr = xaAcrA64LowerAndVerifyOpt(man, optData, optRforms, mergedSigs, td1);
       const optFns = head(lvPr);
       const optLmod = tail(lvPr);
@@ -1335,7 +1338,7 @@ export function xaAcrCompileA64ObjTd(forms: unknown, td: unknown, o2P: unknown, 
       const cbIr = xaBeA64EmitCallbackTramps(cbs, libP1, td1, fnLblMap);
       const saP = xaObjSaAnchorP(libP1, exps, cbs);
       const mainIr0 = (al_truthy(libP1) ? null : (al_truthy(appleP) ? xaBeA64EmitDarwinMainSized(xaObjPickEntryLbl(fnLblMap), td1, nurseryBytes) : xaBeA64EmitLinuxCMain(xaObjPickEntryLbl(fnLblMap), nurseryBytes)));
-      const entryIr = (al_truthy(libP1) ? xaAcrLibShutdownGateA64(androidP, xaBeA64EmitLibLifecycleWrappers(pfx), null) : (al_truthy(saP) ? xaObjA64SaAnchorMain(mainIr0) : mainIr0));
+      const entryIr = (al_truthy(libP1) ? xaAcrLibShutdownGateA64(true, xaBeA64EmitLibLifecycleWrappers(pfx), null) : (al_truthy(saP) ? xaObjA64SaAnchorMain(mainIr0) : mainIr0));
       const codeAll = xaObjFlattenIrsRev(
         [
           entryIr,
@@ -1382,11 +1385,7 @@ export function xaAcrCompileA64ObjTd(forms: unknown, td: unknown, o2P: unknown, 
       const bundle = xaBeA64EmitObjBundle(codeAll, dataAll, head(tail(rtSplit)), gdefs, null, td1, opts);
       const acrExts = xaAirRtPalExtNamesLoop(optRforms0, ["madvise", "_exit"]);
       const _xchk = xaObjCheckExts(xaObjBExts(bundle), xaObjStrSetLoop(acrExts, xaObjAllowedExtsTd(exts, td1)));
-      if (al_truthy(appleP)) {
-        return xaObjMachoEmit(bundle);
-      } else {
-        return xaObjElfEmit(bundle);
-      }
+      return cons((al_truthy(appleP) ? xaObjMachoEmit(bundle) : xaObjElfEmit(bundle)), ffi);
     }
   }
 }
@@ -1418,10 +1417,10 @@ export function xaAcrCompileA64ObjCli(): unknown {
   );
   const _chk3 = xaAcrA64CheckObjTarget(tgt);
   const forms = xaObjReadFormsLoop([filePath], null);
-  const nurseryBytes = xaObjMainNurseryBytesTd(opts.get("gc-size"), _chk3);
-  const bytes = xaAcrCompileA64ObjTd(forms, _chk3, o2, true, libP, libPfx, nurseryBytes);
-  xaObjWriteFile(outObj, bytes);
-  return outObj;
+  const __th_1 = _chk3;
+  const __th_2 = xaObjMainNurseryBytesTd(opts.get("gc-size"), __th_1);
+  const __th_3 = xaAcrCompileA64ObjTd(forms, _chk3, o2, true, libP, libPfx, __th_2);
+  return xaAcrObjWriteOutputs(opts, outObj, __th_3);
 }
 
 /** Check that an AArch64 ASM IR list contains zero raw svc instructions. */

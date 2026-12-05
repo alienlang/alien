@@ -5887,6 +5887,21 @@ function xaAcrDioPoolRoutines(): unknown {
               [
                 sym("progn"),
                 [
+                  sym("impl"),
+                  [
+                    sym("acr-lib"),
+                    [
+                      sym("if"),
+                      [
+                        sym("!="),
+                        [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_lib_stopping"]], 0n],
+                        0n
+                      ],
+                      [sym("break")]
+                    ]
+                  ]
+                ],
+                [
                   sym("if"),
                   [sym("!="), sym("skipped"), 0n],
                   [

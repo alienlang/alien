@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 38 fns, 0 structs | 10 effectful]
+% [Alien pure view (erlang) | 49 fns, 0 structs | 11 effectful]
 -module(alien_mod).
--export([xa_acr_c_par_compile_user_chunk/1, xa_acr_c_drop_dio_epoll_forms/2, xa_acr_c_drop_dio_epoll_sigs/2, xa_acr_lib_shutdown_gate_x64/2, xa_acr_compile_x64_obj_td/7, xa_acr_compile_x64_obj_cli/0, xa_acr_compile_elf_packed/1, xa_acr_compile_elf_o2_packed/1, xa_acr_compile_elf_coop_packed/1, xa_acr_c_quad_after_p/3, xa_acr_selftest_frame_guard/0, xa_acr_selftest_x64_android/0, xa_acr_selftest_all/0]).
+-export([xa_acr_c_par_compile_user_chunk/1, xa_acr_c_drop_dio_epoll_forms/2, xa_acr_c_drop_dio_epoll_sigs/2, xa_acr_lib_forms/0, xa_acr_lib_expected_sigs/0, xa_acr_lib_td/2, xa_acr_lib_user_refs/2, xa_acr_lib_lbls/2, xa_acr_all_bclo_fn_lbls/1, xa_acr_lib_shutdown_gate_x64/2, xa_acr_compile_x64_obj_td/7, xa_acr_compile_x64_obj_cli/0, xa_acr_obj_write_outputs/3, xa_acr_compile_elf_packed/1, xa_acr_compile_elf_o2_packed/1, xa_acr_compile_elf_coop_packed/1, xa_acr_c_quad_after_p/3, xa_acr_selftest_frame_guard/0, xa_acr_selftest_x64_android/0, xa_acr_selftest_all/0]).
 
 %% Verify lowered SSA argument types match the exact expected native ABI parameter types.
 % local
@@ -499,11 +499,20 @@ xa_acr_c_full_manifest_r15(R15P) ->
     DioSigs = xa_acr_c_drop_dio_epoll_sigs(xa_acr_dio_expected_sigs(), nil),
     AllForms = xa_append_fast(
         xa_acr_rt_forms(),
-        xa_append_fast(DioForms, xa_append_fast(xa_acr_reactor_forms(), xa_acr_par_forms()))
+        xa_append_fast(
+            DioForms,
+            xa_append_fast(xa_acr_reactor_forms(), xa_append_fast(xa_acr_par_forms(), xa_acr_lib_forms()))
+        )
     ),
     AllSigs = xa_append_fast(
         xa_acr_rt_expected_sigs(),
-        xa_append_fast(DioSigs, xa_append_fast(xa_acr_reactor_expected_sigs(), xa_acr_par_expected_sigs()))
+        xa_append_fast(
+            DioSigs,
+            xa_append_fast(
+                xa_acr_reactor_expected_sigs(),
+                xa_append_fast(xa_acr_par_expected_sigs(), xa_acr_lib_expected_sigs())
+            )
+        )
     ),
     AllAsm = xa_append_fast(
         case al_truthy(R15P) of
@@ -679,6 +688,811 @@ xa_acr_compile_user_forms(Forms, O2P, PreemptP) ->
         end
     end.
 
+%% Return the --acr --lib joinable-thread start wrapper and never-unmapped chunk ledger routines.
+% local
+xa_acr_lib_thread_routines() ->
+    [
+        [
+            routine,
+            "rt_acr_lib_spawn_tc",
+            [[entry, i64], [arg, i64], [tc, i64], [out_tid, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                impl,
+                [
+                    'acr-lib',
+                    [
+                        'let',
+                        [
+                            [lk, i64, ['sym-addr', "acr_lib_thr_lock"]],
+                            [tp, i64, ['sym-addr', "acr_lib_thr_tab"]],
+                            [np, i64, ['sym-addr', "acr_lib_thr_n"]]
+                        ],
+                        ['call-void', "rt_spin_lock", lk],
+                        [
+                            'let',
+                            [[tab, i64, [load, i64, ['i64->ptr', tp], 0]], [n, i64, [load, i64, ['i64->ptr', np], 0]]],
+                            [
+                                'if',
+                                ['==', tab, 0],
+                                [
+                                    progn,
+                                    ['set!', tab, [call, "rt_pal_mmap_anon_raw", 4096]],
+                                    [
+                                        'if',
+                                        ['or', ['<=', tab, 0], ['u>', tab, -4096]],
+                                        [progn, ['call-void', "rt_spin_unlock", lk], [ret, -12]]
+                                    ],
+                                    ['store-rel', i64, ['i64->ptr', tp], 0, tab]
+                                ]
+                            ],
+                            ['if', ['>=', n, 256], [progn, ['call-void', "rt_spin_unlock", lk], [ret, -11]]],
+                            [
+                                'let',
+                                [[rc, i64, [call, "rt_pal_thread_spawn_tc_opts", entry, arg, tc, out_tid, 1, 0]]],
+                                ['if', ['<', rc, 0], [progn, ['call-void', "rt_spin_unlock", lk], [ret, rc]]],
+                                [store, i64, ['i64->ptr', ['+', tab, [shl, n, 4]]], 0, [load, i64, ['i64->ptr', out_tid], 0]],
+                                [store, i64, ['i64->ptr', ['+', tab, [shl, n, 4]]], 8, tc],
+                                ['store-rel', i64, ['i64->ptr', np], 0, ['+', n, 1]],
+                                ['call-void', "rt_spin_unlock", lk],
+                                [ret, 0]
+                            ]
+                        ]
+                    ]
+                ],
+                [portable, [tailcall, "rt_pal_thread_spawn_tc", entry, arg, tc, out_tid]]
+            ]
+        ],
+        [
+            routine,
+            "rt_acr_lib_thr_forget",
+            nil,
+            '->',
+            nil,
+            [attrs, noguard],
+            [
+                impl,
+                [
+                    'acr-lib',
+                    [
+                        'let',
+                        [
+                            [tc, i64, ['tc-load', base]],
+                            [lk, i64, ['sym-addr', "acr_lib_thr_lock"]],
+                            [tab, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_lib_thr_tab"]], 0]],
+                            [np, i64, ['sym-addr', "acr_lib_thr_n"]],
+                            [i, i64, 0]
+                        ],
+                        ['call-void', "rt_spin_lock", lk],
+                        [
+                            'let',
+                            [[n, i64, [load, i64, ['i64->ptr', np], 0]]],
+                            [
+                                while,
+                                ['<', i, n],
+                                [
+                                    'if',
+                                    ['==', [load, i64, ['i64->ptr', ['+', tab, [shl, i, 4]]], 8], tc],
+                                    [
+                                        progn,
+                                        [
+                                            store,
+                                            i64,
+                                            ['i64->ptr', ['+', tab, [shl, i, 4]]],
+                                            0,
+                                            [load, i64, ['i64->ptr', ['+', tab, [shl, ['-', n, 1], 4]]], 0]
+                                        ],
+                                        [
+                                            store,
+                                            i64,
+                                            ['i64->ptr', ['+', tab, [shl, i, 4]]],
+                                            8,
+                                            [load, i64, ['i64->ptr', ['+', tab, [shl, ['-', n, 1], 4]]], 8]
+                                        ],
+                                        ['store-rel', i64, ['i64->ptr', np], 0, ['-', n, 1]],
+                                        [break]
+                                    ]
+                                ],
+                                ['set!', i, ['+', i, 1]]
+                            ]
+                        ],
+                        ['call-void', "rt_spin_unlock", lk],
+                        ['call-ext-raw-void', "pthread_detach", 0, ['call-ext-raw', "pthread_self", 0]],
+                        [ret]
+                    ]
+                ],
+                [portable, [ret]]
+            ]
+        ],
+        [
+            routine,
+            "rt_acr_lib_track",
+            [[addr, i64], [len, i64]],
+            '->',
+            nil,
+            [attrs, noguard],
+            [
+                impl,
+                [
+                    'acr-lib',
+                    [
+                        'let',
+                        [[lk, i64, ['sym-addr', "acr_lib_thr_lock"]], [hp, i64, ['sym-addr', "acr_lib_map_tab"]]],
+                        ['call-void', "rt_spin_lock", lk],
+                        [
+                            'let',
+                            [[pg, i64, [load, i64, ['i64->ptr', hp], 0]]],
+                            [
+                                'if',
+                                ['or', ['==', pg, 0], ['>=', [load, i64, ['i64->ptr', pg], 8], 255]],
+                                [
+                                    'let',
+                                    [[nb, i64, [call, "rt_pal_mmap_anon_raw", 4096]]],
+                                    [
+                                        'if',
+                                        ['or', ['<=', nb, 0], ['u>', nb, -4096]],
+                                        [progn, ['call-void', "rt_spin_unlock", lk], [ret]]
+                                    ],
+                                    [store, i64, ['i64->ptr', nb], 0, pg],
+                                    [store, i64, ['i64->ptr', hp], 0, nb],
+                                    ['set!', pg, nb]
+                                ]
+                            ],
+                            [
+                                'let',
+                                [[c, i64, [load, i64, ['i64->ptr', pg], 8]]],
+                                [store, i64, ['i64->ptr', ['+', pg, [shl, c, 4]]], 16, addr],
+                                [store, i64, ['i64->ptr', ['+', pg, [shl, c, 4]]], 24, len],
+                                [store, i64, ['i64->ptr', pg], 8, ['+', c, 1]]
+                            ]
+                        ],
+                        ['call-void', "rt_spin_unlock", lk],
+                        [ret]
+                    ]
+                ],
+                [portable, [ret]]
+            ]
+        ]
+    ].
+
+%% Return the --acr --lib wakeup and stop/join routines: kick every idle ACR thread, then stop, join and free them.
+% local
+xa_acr_lib_stop_routines() ->
+    [
+        [
+            routine,
+            "rt_acr_lib_bump_wake",
+            [[addr, i64]],
+            '->',
+            nil,
+            [attrs, noguard, 'no-tc'],
+            [xadd, i64, ['i64->ptr', addr], 0, 1],
+            [
+                impl,
+                [
+                    apple,
+                    [
+                        'let',
+                        [[b, i64, ['+', ['sym-addr', "rt_pal_futex_table"], [shl, ['and', [shr, addr, 3], 63], 7]]]],
+                        ['call-ext-raw-void', "pthread_mutex_lock", 0, b],
+                        ['call-ext-raw-void', "pthread_cond_broadcast", 0, ['+', b, 64]],
+                        ['call-ext-raw-void', "pthread_mutex_unlock", 0, b]
+                    ]
+                ],
+                [portable, ['sys-void', futex, addr, 129, 2147483647, 0, 0, 0]]
+            ],
+            [ret]
+        ],
+        [
+            routine,
+            "rt_acr_lib_wake_all",
+            nil,
+            '->',
+            nil,
+            [attrs, noguard, 'no-tc'],
+            [
+                'let',
+                [
+                    [warr, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_workers_ptr"]], 0]],
+                    [nw, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_nworkers"]], 0]],
+                    [shs, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_reactor_wshards"]], 0]],
+                    [nsh, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_reactor_nwshards"]], 0]],
+                    [sbase, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_reactor_shard_base"]], 0]],
+                    [ns, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_reactor_nshards"]], 0]],
+                    [one, i64, ['ptr->i64', [alloca, 32]]],
+                    [i, i64, 0]
+                ],
+                [store, i64, ['i64->ptr', one], 0, 1],
+                [
+                    'if',
+                    ['!=', warr, 0],
+                    [
+                        while,
+                        ['<', i, nw],
+                        ['call-void', "rt_acr_lib_bump_wake", ['+', ['+', warr, ['*', i, 192]], 32]],
+                        ['set!', i, ['+', i, 1]]
+                    ]
+                ],
+                ['set!', i, 0],
+                [
+                    'if',
+                    ['!=', shs, 0],
+                    [
+                        while,
+                        ['<', i, nsh],
+                        [
+                            'let',
+                            [[ev, i64, [load, i64, ['i64->ptr', ['+', shs, [shl, i, 7]]], 16]]],
+                            ['if', ['>=', ev, 0], ['sys-void', write, ev, one, 8]]
+                        ],
+                        ['set!', i, ['+', i, 1]]
+                    ]
+                ],
+                ['set!', i, 0],
+                [
+                    'if',
+                    ['!=', sbase, 0],
+                    [
+                        while,
+                        ['<', i, ns],
+                        [
+                            'let',
+                            [[sb, i64, ['+', sbase, [shl, i, 7]]]],
+                            [
+                                impl,
+                                [
+                                    apple,
+                                    [
+                                        'let',
+                                        [[kp, ptr, ['i64->ptr', one]]],
+                                        [store, i64, kp, 0, 1],
+                                        [store, i16, kp, 8, [trunc, i16, -10]],
+                                        [store, i16, kp, 10, [trunc, i16, 0]],
+                                        [store, i32, kp, 12, [trunc, i32, 16777216]],
+                                        [store, i64, kp, 16, 0],
+                                        [store, i64, kp, 24, 0],
+                                        ['call-ext-raw-void', "kevent", 0, [load, i64, ['i64->ptr', sb], 8], one, 1, 0, 0, 0],
+                                        [store, i64, kp, 0, 1]
+                                    ]
+                                ],
+                                [
+                                    portable,
+                                    [
+                                        'let',
+                                        [[ev, i64, [load, i64, ['i64->ptr', sb], 16]]],
+                                        ['if', ['>=', ev, 0], ['sys-void', write, ev, one, 8]]
+                                    ]
+                                ]
+                            ]
+                        ],
+                        ['set!', i, ['+', i, 1]]
+                    ]
+                ],
+                ['call-void', "rt_acr_lib_bump_wake", ['sym-addr', "acr_ctrl_q_futex"]],
+                ['call-void', "rt_acr_lib_bump_wake", ['sym-addr', "acr_dio_q_futex"]],
+                ['call-void', "rt_acr_lib_bump_wake", ['sym-addr', "acr_dio_fast_q_futex"]],
+                [ret]
+            ]
+        ],
+        [
+            routine,
+            "rt_acr_lib_stop_threads",
+            nil,
+            '->',
+            [i64],
+            [attrs, noguard, 'no-tc'],
+            [
+                impl,
+                [
+                    'acr-lib',
+                    [
+                        'let',
+                        [
+                            [tab, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_lib_thr_tab"]], 0]],
+                            [n, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_lib_thr_n"]], 0]],
+                            [ts, i64, ['ptr->i64', [alloca, 16]]],
+                            [waited, i64, 0],
+                            [i, i64, 0]
+                        ],
+                        ['if', ['or', ['==', tab, 0], ['==', n, 0]], [ret, 0]],
+                        ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_lib_stopping"]], 0, 1],
+                        [fence],
+                        [store, i64, ['i64->ptr', ts], 0, 0],
+                        [store, i64, ['i64->ptr', ts], 8, 1000000],
+                        [
+                            while,
+                            ['==', 1, 1],
+                            [
+                                'let',
+                                [[live, i64, 0]],
+                                ['set!', i, 0],
+                                [
+                                    while,
+                                    ['<', i, n],
+                                    [
+                                        'if',
+                                        [
+                                            '==',
+                                            [
+                                                'load-acq',
+                                                i64,
+                                                ['i64->ptr', ['+', [load, i64, ['i64->ptr', ['+', tab, [shl, i, 4]]], 8], 192]],
+                                                0
+                                            ],
+                                            0
+                                        ],
+                                        ['set!', live, ['+', live, 1]]
+                                    ],
+                                    ['set!', i, ['+', i, 1]]
+                                ],
+                                ['if', ['==', live, 0], [break]],
+                                ['if', ['>=', waited, 5000], [ret, -1]],
+                                ['if', ['==', ['and', waited, 15], 0], ['call-void', "rt_acr_lib_wake_all"]],
+                                ['sys-void', nanosleep, ts, 0],
+                                ['set!', waited, ['+', waited, 1]]
+                            ]
+                        ],
+                        ['set!', i, 0],
+                        [
+                            while,
+                            ['<', i, n],
+                            [
+                                'let*',
+                                [
+                                    [ep, i64, ['+', tab, [shl, i, 4]]],
+                                    [tc, i64, [load, i64, ['i64->ptr', ep], 8]],
+                                    [etc, i64, [load, i64, ['i64->ptr', ['+', tc, 124104]], 0]]
+                                ],
+                                ['call-ext-raw-void', "pthread_join", 0, [load, i64, ['i64->ptr', ep], 0], 0],
+                                ['call-void', "rt_lib_tc_free", tc],
+                                ['if', ['!=', etc, 0], ['call-void', "rt_pal_munmap_raw", etc, 131072]]
+                            ],
+                            ['set!', i, ['+', i, 1]]
+                        ],
+                        ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_lib_thr_n"]], 0, 0],
+                        [ret, 0]
+                    ]
+                ],
+                [portable, [ret, -1]]
+            ]
+        ]
+    ].
+
+%% Return the --acr --lib memory teardown routines: reactor shards and fd tables, then scheduler and allocator state.
+% local
+xa_acr_lib_free_routines() ->
+    [
+        [
+            routine,
+            "rt_acr_lib_free_shards",
+            [[base, i64], [n, i64]],
+            '->',
+            nil,
+            [attrs, noguard, 'no-tc'],
+            [
+                'let',
+                [[i, i64, 0]],
+                ['if', ['==', base, 0], [ret]],
+                [
+                    while,
+                    ['<', i, n],
+                    [
+                        'let*',
+                        [
+                            [sb, i64, ['+', base, [shl, i, 7]]],
+                            [ep, i64, [load, i64, ['i64->ptr', sb], 8]],
+                            [ev, i64, [load, i64, ['i64->ptr', sb], 16]],
+                            [hp, i64, [load, i64, ['i64->ptr', sb], 96]],
+                            [cap, i64, [load, i64, ['i64->ptr', sb], 112]]
+                        ],
+                        ['if', ['>=', ep, 0], ['sys-void', close, ep]],
+                        ['if', ['>=', ev, 0], ['sys-void', close, ev]],
+                        ['if', ['and', ['!=', hp, 0], ['>', cap, 0]], ['call-void', "rt_pal_munmap_raw", hp, [shl, cap, 4]]]
+                    ],
+                    ['set!', i, ['+', i, 1]]
+                ],
+                [ret]
+            ]
+        ],
+        [
+            routine,
+            "rt_acr_lib_free_reactor",
+            nil,
+            '->',
+            nil,
+            [attrs, noguard, 'no-tc'],
+            [
+                'let',
+                [
+                    [sbase, i64, [load, i64, ['i64->ptr', ['sym-addr', "acr_reactor_shard_base"]], 0]],
+                    [shs, i64, [load, i64, ['i64->ptr', ['sym-addr', "acr_reactor_wshards"]], 0]],
+                    [nsh, i64, [load, i64, ['i64->ptr', ['sym-addr', "acr_reactor_nwshards"]], 0]],
+                    [fst, i64, [load, i64, ['i64->ptr', ['sym-addr', "acr_reactor_fdst"]], 0]],
+                    [tbl, i64, [load, i64, ['i64->ptr', ['sym-addr', "acr_tcp_fd_tbl"]], 0]],
+                    [i, i64, 0]
+                ],
+                [
+                    'call-void',
+                    "rt_acr_lib_free_shards",
+                    sbase,
+                    [load, i64, ['i64->ptr', ['sym-addr', "acr_reactor_nshards"]], 0]
+                ],
+                ['if', ['!=', sbase, 0], ['call-void', "rt_pal_munmap_raw", sbase, 4096]],
+                ['call-void', "rt_acr_lib_free_shards", shs, nsh],
+                [
+                    'if',
+                    ['!=', shs, 0],
+                    ['call-void', "rt_pal_munmap_raw", shs, ['and', ['+', [shl, nsh, 7], 4095], -4096]]
+                ],
+                ['if', ['!=', fst, 0], ['call-void', "rt_pal_munmap_raw", fst, 4194304]],
+                [
+                    'if',
+                    ['!=', tbl, 0],
+                    [
+                        progn,
+                        [
+                            while,
+                            ['<', i, 4096],
+                            [
+                                'let',
+                                [[fd1, i64, ['and', [load, i64, ['i64->ptr', ['+', tbl, [shl, i, 6]]], 8], 131071]]],
+                                ['if', ['>', fd1, 0], ['sys-void', close, ['-', fd1, 1]]]
+                            ],
+                            ['set!', i, ['+', i, 1]]
+                        ],
+                        ['call-void', "rt_pal_munmap_raw", tbl, 262144]
+                    ]
+                ],
+                ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_reactor_shard_base"]], 0, 0],
+                ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_reactor_nshards"]], 0, 0],
+                ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_reactor_wshards"]], 0, 0],
+                ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_reactor_nwshards"]], 0, 0],
+                ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_reactor_fdst"]], 0, 0],
+                ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_tcp_fd_tbl"]], 0, 0],
+                ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_reactor_inited"]], 0, 0],
+                ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_ctrl_inited"]], 0, 0],
+                ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_dio_inited"]], 0, 0],
+                ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_dio_nworkers"]], 0, 0],
+                ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_dio_fast_inited"]], 0, 0],
+                ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_dio_fast_nworkers"]], 0, 0],
+                [ret]
+            ]
+        ],
+        [
+            routine,
+            "rt_acr_lib_zero_words",
+            [[addr, i64], [n, i64]],
+            '->',
+            nil,
+            [attrs, noguard, 'no-tc'],
+            [
+                'let',
+                [[i, i64, 0]],
+                [
+                    while,
+                    ['<', i, n],
+                    ['store-rel', i64, ['i64->ptr', ['+', addr, [shl, i, 3]]], 0, 0],
+                    ['set!', i, ['+', i, 1]]
+                ],
+                [ret]
+            ]
+        ],
+        [
+            routine,
+            "rt_acr_lib_free_sched",
+            nil,
+            '->',
+            nil,
+            [attrs, noguard, 'no-tc'],
+            [
+                'let',
+                [
+                    [warr, i64, [load, i64, ['i64->ptr', ['sym-addr', "acr_workers_ptr"]], 0]],
+                    [nw, i64, [load, i64, ['i64->ptr', ['sym-addr', "acr_nworkers"]], 0]],
+                    [tbl, i64, [load, i64, ['i64->ptr', ['sym-addr', "acr_tbl_ptr"]], 0]],
+                    [cold, i64, [load, i64, ['i64->ptr', ['sym-addr', "acr_slab_cold_pages"]], 0]],
+                    [pg, i64, [load, i64, ['i64->ptr', ['sym-addr', "acr_lib_map_tab"]], 0]],
+                    [slab, i64, [load, i64, ['i64->ptr', ['sym-addr', "acr_slab_enabled"]], 0]],
+                    [i, i64, 0]
+                ],
+                [
+                    'if',
+                    ['!=', warr, 0],
+                    [
+                        progn,
+                        [
+                            while,
+                            ['<', i, nw],
+                            [
+                                'let',
+                                [[h, i64, [load, i64, ['i64->ptr', ['+', warr, ['*', i, 192]]], 24]]],
+                                [
+                                    'if',
+                                    ['!=', h, 0],
+                                    ['call-void', "rt_pal_munmap_raw", h, [shl, ['+', [load, i64, ['i64->ptr', h], 8], 1], 4]]
+                                ]
+                            ],
+                            ['set!', i, ['+', i, 1]]
+                        ],
+                        ['call-void', "rt_pal_munmap_raw", warr, ['and', ['+', ['*', nw, 192], 4095], -4096]]
+                    ]
+                ],
+                ['if', ['!=', tbl, 0], ['call-void', "rt_pal_munmap_raw", tbl, 540672]],
+                [
+                    while,
+                    ['!=', cold, 0],
+                    [
+                        'let',
+                        [[nx, i64, [load, i64, ['i64->ptr', cold], 0]]],
+                        ['call-void', "rt_pal_munmap_raw", cold, 4096],
+                        ['set!', cold, nx]
+                    ]
+                ],
+                [
+                    while,
+                    ['!=', pg, 0],
+                    [
+                        'let',
+                        [[nx, i64, [load, i64, ['i64->ptr', pg], 0]], [c, i64, [load, i64, ['i64->ptr', pg], 8]]],
+                        ['set!', i, 0],
+                        [
+                            while,
+                            ['<', i, c],
+                            [
+                                'let',
+                                [[len, i64, [load, i64, ['i64->ptr', ['+', pg, [shl, i, 4]]], 24]]],
+                                [
+                                    'if',
+                                    ['or', ['==', ['and', len, [shl, 1, 62]], 0], ['!=', slab, 0]],
+                                    [
+                                        'call-void',
+                                        "rt_pal_munmap_raw",
+                                        [load, i64, ['i64->ptr', ['+', pg, [shl, i, 4]]], 16],
+                                        ['and', len, 4294967295]
+                                    ]
+                                ]
+                            ],
+                            ['set!', i, ['+', i, 1]]
+                        ],
+                        ['call-void', "rt_pal_munmap_raw", pg, 4096],
+                        ['set!', pg, nx]
+                    ]
+                ],
+                [
+                    'let',
+                    [[tab, i64, [load, i64, ['i64->ptr', ['sym-addr', "acr_lib_thr_tab"]], 0]]],
+                    ['if', ['!=', tab, 0], ['call-void', "rt_pal_munmap_raw", tab, 4096]]
+                ],
+                [tailcall, "rt_acr_lib_reset_sched"]
+            ]
+        ]
+    ].
+
+%% Return the --acr --lib lifecycle routines: allocator reset, shutdown preconditions and the shutdown gate.
+% local
+xa_acr_lib_gate_routines() ->
+    [
+        [
+            routine,
+            "rt_acr_lib_reset_sched",
+            nil,
+            '->',
+            nil,
+            [attrs, noguard, 'no-tc'],
+            ['call-void', "rt_acr_lib_zero_words", ['sym-addr', "acr_cblk_free"], 32],
+            ['call-void', "rt_acr_lib_zero_words", ['sym-addr', "acr_cblk_batches"], 32],
+            ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_lib_thr_tab"]], 0, 0],
+            ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_lib_thr_n"]], 0, 0],
+            ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_lib_map_tab"]], 0, 0],
+            ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_workers_ptr"]], 0, 0],
+            ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_nworkers"]], 0, 0],
+            ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_tbl_ptr"]], 0, 0],
+            ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_desc_ptr"]], 0, 0],
+            ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_desc_end"]], 0, 0],
+            ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_desc_free"]], 0, 0],
+            ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_desc_batches"]], 0, 0],
+            ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_main_act"]], 0, 0],
+            ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_slab_free"]], 0, 0],
+            ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_slab_cur"]], 0, 0],
+            ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_slab_end"]], 0, 0],
+            ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_slab_batches"]], 0, 0],
+            ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_slab_cold_pages"]], 0, 0],
+            ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_slab_warm_count"]], 0, 0],
+            ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_sarg_free"]], 0, 0],
+            ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_sarg_ptr"]], 0, 0],
+            ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_sarg_end"]], 0, 0],
+            ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_sarg_batches"]], 0, 0],
+            ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_tcp_free"]], 0, 0],
+            ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_tcp_cur"]], 0, 0],
+            ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_tcp_end"]], 0, 0],
+            ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_tcp_batches"]], 0, 0],
+            ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_tc_attached"]], 0, 0],
+            ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_cblk_ptr"]], 0, 0],
+            ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_cblk_end"]], 0, 0],
+            ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_idle_sleepers"]], 0, 0],
+            ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_idle_nappers"]], 0, 0],
+            ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_lib_stopping"]], 0, 0],
+            ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_inited"]], 0, 0],
+            [ret]
+        ],
+        [
+            routine,
+            "rt_acr_lib_precheck",
+            nil,
+            '->',
+            [i64],
+            [attrs, noguard, 'no-tc'],
+            [
+                'if',
+                ['!=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_node_listen_claimed"]], 0], 0],
+                [ret, -1]
+            ],
+            [
+                'let',
+                [[bk, i64, ['sym-addr', "rt_peer_buckets"]], [ts, i64, ['ptr->i64', [alloca, 16]]], [b, i64, 0]],
+                [
+                    while,
+                    ['<', b, 256],
+                    ['if', ['!=', ['load-acq', i64, ['i64->ptr', ['+', bk, [shl, b, 3]]], 0], 0], [ret, -1]],
+                    ['set!', b, ['+', b, 1]]
+                ],
+                [store, i64, ['i64->ptr', ts], 0, 0],
+                [store, i64, ['i64->ptr', ts], 8, 1000000],
+                ['set!', b, 0],
+                [
+                    while,
+                    ['!=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_live_actors"]], 0], 0],
+                    ['if', ['>=', b, 2000], [ret, -1]],
+                    ['sys-void', nanosleep, ts, 0],
+                    ['set!', b, ['+', b, 1]]
+                ],
+                [ret, 0]
+            ]
+        ],
+        [
+            routine,
+            "rt_acr_lib_shutdown",
+            nil,
+            '->',
+            [i64],
+            [attrs, noguard, 'no-tc'],
+            [
+                impl,
+                [
+                    'acr-lib',
+                    ['call-void', "rt_lib_lock_acquire"],
+                    [
+                        'let',
+                        [[st, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_lib_init_state"]], 0]]],
+                        ['if', ['!=', st, 1], [progn, ['call-void', "rt_lib_lock_release"], [tailcall, "rt_lib_shutdown"]]],
+                        [
+                            'if',
+                            ['!=', [load, i64, ['i64->ptr', ['sym-addr', "rt_lib_tc_count"]], 0], 0],
+                            [progn, ['call-void', "rt_lib_lock_release"], [ret, -1]]
+                        ],
+                        ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_lib_init_state"]], 0, 3],
+                        ['call-void', "rt_lib_lock_release"]
+                    ],
+                    [
+                        'if',
+                        ['!=', [call, "rt_acr_lib_precheck"], 0],
+                        [
+                            progn,
+                            ['call-void', "rt_lib_lock_acquire"],
+                            ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_lib_init_state"]], 0, 1],
+                            ['call-void', "rt_lib_lock_release"],
+                            [ret, -1]
+                        ]
+                    ],
+                    ['if', ['!=', [call, "rt_acr_lib_stop_threads"], 0], [ret, -1]],
+                    ['call-void', "rt_acr_lib_free_reactor"],
+                    ['call-void', "rt_acr_lib_free_sched"],
+                    [
+                        'let',
+                        [[src, i64, [call, "rt_lib_stop_threads"]]],
+                        ['call-void', "rt_lib_lock_acquire"],
+                        [
+                            'if',
+                            ['or', ['!=', src, 0], ['!=', [load, i64, ['i64->ptr', ['sym-addr', "rt_lib_tc_count"]], 0], 0]],
+                            [
+                                progn,
+                                ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_lib_init_state"]], 0, 1],
+                                ['call-void', "rt_lib_lock_release"],
+                                [ret, -1]
+                            ]
+                        ]
+                    ],
+                    ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_lib_init_state"]], 0, -2],
+                    [
+                        'call-ext-raw-void',
+                        "pthread_key_delete",
+                        0,
+                        [load, i64, ['i64->ptr', ['sym-addr', "rt_lib_tc_key"]], 0]
+                    ],
+                    ['call-void', "rt_lib_release_globals"],
+                    ['call-void', "rt_lib_lock_release"],
+                    [ret, 0]
+                ],
+                [portable, [tailcall, "rt_lib_shutdown"]]
+            ]
+        ]
+    ].
+
+%% Return every --acr --lib teardown routine (shaken out of non-library builds, which never reference them).
+xa_acr_lib_forms() ->
+    xa_append_fast(
+        xa_acr_lib_thread_routines(),
+        xa_append_fast(
+            xa_acr_lib_stop_routines(),
+            xa_append_fast(xa_acr_lib_free_routines(), xa_acr_lib_gate_routines())
+        )
+    ).
+
+%% Return the exact signature allowlist matching xa-acr-lib-forms.
+xa_acr_lib_expected_sigs() ->
+    [
+        ["rt_acr_lib_spawn_tc", ["i64", "i64", "i64", "i64"], ["i64"]],
+        ["rt_acr_lib_thr_forget", nil, nil],
+        ["rt_acr_lib_track", ["i64", "i64"], nil],
+        ["rt_acr_lib_bump_wake", ["i64"], nil],
+        ["rt_acr_lib_wake_all", nil, nil],
+        ["rt_acr_lib_stop_threads", nil, ["i64"]],
+        ["rt_acr_lib_free_shards", ["i64", "i64"], nil],
+        ["rt_acr_lib_free_reactor", nil, nil],
+        ["rt_acr_lib_zero_words", ["i64", "i64"], nil],
+        ["rt_acr_lib_free_sched", nil, nil],
+        ["rt_acr_lib_reset_sched", nil, nil],
+        ["rt_acr_lib_precheck", nil, ["i64"]],
+        ["rt_acr_lib_shutdown", nil, ["i64"]]
+    ].
+
+%% Library td: "acr-lib" leads its impl chain; x86-64-linux and aarch64-linux libraries use the Android pthread runtime.
+xa_acr_lib_td(Td, LibP) ->
+    Td0 = case (not al_truthy(LibP)) of
+        true -> Td;
+        false -> case (al_truthy(xa_tgt_linux_p(Td)) andalso al_truthy(xa_tgt_x64_p(Td))) of
+            true -> xa_tgt_lookup("x86-64-linux-android");
+            false -> case al_truthy(xa_tgt_linux_p(Td)) of
+                true -> xa_tgt_lookup("aarch64-linux-android");
+                false -> Td
+            end
+        end
+    end,
+    case (not al_truthy(LibP)) of
+        true -> Td0;
+        false ->
+            [
+                al_nth(0, Td0),
+                al_nth(1, Td0),
+                al_nth(2, Td0),
+                al_nth(3, Td0),
+                al_nth(4, Td0),
+                al_nth(5, Td0),
+                al_nth(6, Td0),
+                al_cons("acr-lib", xa_tgt_impl_chain(Td0))
+            ]
+    end.
+
+%% Optional-routine shake roots of a library: the shutdown gate and the joinable spawn wrapper.
+xa_acr_lib_user_refs(LibP, Refs) ->
+    case al_truthy(LibP) of
+        true -> ["rt_acr_lib_shutdown" | al_cons("rt_acr_lib_spawn_tc", Refs)];
+        false -> Refs
+    end.
+
+%% Library ACR label map: ACR calls of rt_pal_thread_spawn_tc start recorded joinable threads via rt_acr_lib_spawn_tc.
+xa_acr_lib_lbls(LibP, Lbls) ->
+    case al_truthy(LibP) of
+        true -> xa_sb_put("rt_pal_thread_spawn_tc", ["rt_acr_lib_spawn_tc", nil, 4], Lbls);
+        false -> Lbls
+    end.
+
+%% Every ACR builtin-closure label mapping (runtime, dirty I/O, reactor, par) over fn-lbl-map.
+xa_acr_all_bclo_fn_lbls(FnLblMap) ->
+    xa_acr_par_bclo_fn_lbls(xa_acr_reactor_bclo_fn_lbls(xa_acr_dio_bclo_fn_lbls(xa_acr_rt_bclo_fn_lbls(FnLblMap)))).
+
 %% Compile user AIR-L functions to peepholed x86-64 IR lists for target td (tc-r15 register target), verifying the
 %% post-RA preemption CFG when preempt-p is set. Returns (list cmod irs-rev max-frame-bytes).
 % local
@@ -714,8 +1528,8 @@ xa_acr_x64_obj_compile_user(Funcs, FnLblMap, DataMap, Cmod, PreemptP, RaTgt, Td,
             end
     end.
 
-%% Point the tc-r15 x86-64 `<pfx>alien_lib_shutdown` lifecycle wrapper (jmp, op 7) at rt_acr_lib_shutdown, which fails
-%% closed with -1 once detached ACR threads started.
+%% Point the tc-r15 x86-64 `<pfx>alien_lib_shutdown` lifecycle wrapper (jmp, op 7) at rt_acr_lib_shutdown, which
+%% stops and joins every ACR thread before the stock teardown (or fails closed with -1).
 xa_acr_lib_shutdown_gate_x64(Ir, Acc) ->
     case (Ir =:= nil orelse Ir =:= []) of
         true -> lists:reverse(Acc);
@@ -732,14 +1546,15 @@ xa_acr_lib_shutdown_gate_x64(Ir, Acc) ->
 %% xa-obj-finish-x64 (object layout, .bss split); nursery-bytes sizes the main TC nursery of an executable.
 % !caps: (!jit !io !try)
 xa_acr_compile_x64_obj_td(Forms, Td, O2P, PreemptP, LibP, LibPfx, NurseryBytes) ->
-    Td1 = case is_list(Td) of
+    Td0 = case is_list(Td) of
         true -> xa_tgt_lookup(Td);
         false -> Td
     end,
-    _Tchk = case (Td1 =:= nil orelse Td1 =:= []) of
+    _Tchk = case (Td0 =:= nil orelse Td0 =:= []) of
         true -> error(("acr-compile-x64-obj: unknown target: " ++ al_str(Td)));
         false -> true
     end,
+    Td1 = xa_acr_lib_td(Td0, LibP),
     _Achk = case (al_truthy(xa_tgt_x64_p(Td1)) andalso al_truthy(xa_tgt_android_p(Td1))) of
         true -> true;
         false -> error(("acr-compile-x64-obj: not an x86-64 Android target: " ++ al_str(Td)))
@@ -769,7 +1584,7 @@ xa_acr_compile_x64_obj_td(Forms, Td, O2P, PreemptP, LibP, LibPfx, NurseryBytes) 
             PassRes = xa_acr_audit_and_rewrite_mod(Lmod0, Cmod0b, BcloRefs0, PreemptP),
             Lmod1 = al_nth(0, PassRes),
             BcloRefs1 = al_nth(1, PassRes),
-            FnLblMap = xa_acr_par_bclo_fn_lbls(xa_acr_reactor_bclo_fn_lbls(xa_acr_dio_bclo_fn_lbls(xa_acr_rt_bclo_fn_lbls(FnLblMap0)))),
+            FnLblMap = xa_acr_all_bclo_fn_lbls(FnLblMap0),
             Man = xa_acr_c_full_manifest_r15(true),
             Manifest = xa_acr_prepare_manifest(Man),
             StockRaw = al_cdr(Manifest),
@@ -791,16 +1606,13 @@ xa_acr_compile_x64_obj_td(Forms, Td, O2P, PreemptP, LibP, LibPfx, NurseryBytes) 
                         true -> URefs0;
                         false -> xa_rev_prepend(BcloRefs1, URefs0)
                     end,
-                    OptUserRefs = case al_truthy(LibP) of
-                        true -> al_cons("rt_acr_lib_shutdown", OptUserRefs0);
-                        false -> OptUserRefs0
-                    end,
+                    OptUserRefs = xa_acr_lib_user_refs(LibP, OptUserRefs0),
                     AsmOptRefs = xa_acr_scan_x64_asm_refs(AsmNorm, nil),
                     Shaken = xa_acr_shake_opt_bundle(OptRforms0, DataNorm0, AsmOptRefs, OptUserRefs, FnLblMap, Td1),
                     OptRforms = al_nth(0, Shaken),
                     DataNorm = al_nth(1, Shaken),
                     MergedSigs = xa_acr_merge_map(OptSigs, al_nth(2, StockRaw)),
-                    MergedLbls = xa_acr_merge_map(OptLbls, al_nth(3, StockRaw)),
+                    MergedLbls = xa_acr_lib_lbls(LibP, xa_acr_merge_map(OptLbls, al_nth(3, StockRaw))),
                     OptFns0 = xa_air_rt_lower_routines(OptRforms, Td1, MergedSigs),
                     OptFns = xa_air_l_fix_effects_opts(OptFns0, true),
                     _AsmOk = xa_acr_c_check_asm_calls(OptFns, xa_acr_man_asm_roots(Man)),
@@ -948,23 +1760,23 @@ xa_acr_compile_x64_obj_td(Forms, Td, O2P, PreemptP, LibP, LibPfx, NurseryBytes) 
                         true -> xa_append_fast(xa_ffi_lifecycle_names(Pfx), ExpCsyms);
                         false -> al_cons("main", ExpCsyms)
                     end,
-                    xa_obj_elf_emit(
-                        xa_emit_x64_obj_bundle_opts(
-                            Ncode,
-                            Ndata,
-                            al_car(al_cdr(RtSplit)),
-                            Gdefs,
-                            ExtSyms,
-                            [
-                                al_cons('lib-p', LibP),
-                                al_cons('lib-pfx', Pfx),
-                                al_cons('rt-bss-labels', RtBssLabels),
-                                al_cons('tc-r15', true),
-                                [win64],
-                                al_cons(target, Td1)
-                            ]
-                        )
-                    )
+                    al_cons(xa_obj_elf_emit(
+    xa_emit_x64_obj_bundle_opts(
+        Ncode,
+        Ndata,
+        al_car(al_cdr(RtSplit)),
+        Gdefs,
+        ExtSyms,
+        [
+            al_cons('lib-p', LibP),
+            al_cons('lib-pfx', Pfx),
+            al_cons('rt-bss-labels', RtBssLabels),
+            al_cons('tc-r15', true),
+            [win64],
+            al_cons(target, Td1)
+        ]
+    )
+), Ffi)
                 end
             end
     end.
@@ -991,9 +1803,56 @@ xa_acr_compile_x64_obj_cli() ->
         false -> error("xa-acr-compile-x64-obj-cli: missing --file <path.aln>")
     end,
     Forms = xa_obj_read_forms_loop([FilePath], nil),
-    NurseryBytes = xa_obj_main_nursery_bytes_td(maps:get("gc-size", Opts, nil), xa_tgt_lookup(Tgt)),
-    Bytes = xa_acr_compile_x64_obj_td(Forms, Tgt, O2, true, LibP, LibPfx, NurseryBytes),
-    xa_obj_write_file(OutObj, Bytes),
+    _Th1 = xa_obj_main_nursery_bytes_td(maps:get("gc-size", Opts, nil), xa_tgt_lookup(Tgt)),
+    _Th2 = xa_acr_compile_x64_obj_td(Forms, Tgt, O2, true, LibP, LibPfx, _Th1),
+    xa_acr_obj_write_outputs(Opts, OutObj, _Th2).
+
+%% Write an ACR object result (bytes . ffi) plus the optional --emit-header / --emit-modulemap outputs; returns out-obj.
+% !caps: (!io !fs !try)
+xa_acr_obj_write_outputs(Opts, OutObj, Res) ->
+    Hdr = maps:get("emit-header", Opts, nil),
+    Mm = maps:get("emit-modulemap", Opts, nil),
+    HasHdr = (is_list(Hdr) andalso (al_len(Hdr) > 0)),
+    HasMm = (is_list(Mm) andalso (al_len(Mm) > 0)),
+    Ffi = al_cdr(Res),
+    Pfx = case is_list(maps:get("lib-prefix", Opts, nil)) of
+        true -> maps:get("lib-prefix", Opts, nil);
+        false -> ""
+    end,
+    _Mchk = case (al_truthy(HasMm) andalso (not al_truthy(HasHdr))) of
+        true -> error("acr-compile-obj: --emit-modulemap requires --emit-header <path>");
+        false -> true
+    end,
+    xa_obj_write_file(OutObj, al_car(Res)),
+    case al_truthy(HasHdr) of
+        true ->
+            write_file(
+                Hdr,
+                xa_ffi_emit_header_ext(
+                    case (is_list(Ffi) andalso Ffi =/= []) of
+                        true -> al_cdr(Ffi);
+                        false -> nil
+                    end,
+                    case (is_list(Ffi) andalso Ffi =/= []) of
+                        true -> al_car(Ffi);
+                        false -> nil
+                    end,
+                    Pfx
+                )
+            );
+        false -> nil
+    end,
+    case al_truthy(HasMm) of
+        true ->
+            write_file(
+                Mm,
+                xa_ffi_emit_modulemap(
+                    xa_obj_modmap_name(Pfx, Hdr),
+                    xa_obj_modmap_hdr_ref(Mm, Hdr, xa_obj_safe_cwd())
+                )
+            );
+        false -> nil
+    end,
     OutObj.
 
 %% Compile user Alien forms with the preemptive ACR green-actor runtime at -O1 into a packed ELF64.

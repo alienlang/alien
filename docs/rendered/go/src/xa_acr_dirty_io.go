@@ -7508,6 +7508,26 @@ func xaAcrDioPoolRoutines() any {
 							[]any{
 								alSym("progn"),
 								[]any{
+									alSym("impl"),
+									[]any{
+										alSym("acr-lib"),
+										[]any{
+											alSym("if"),
+											[]any{
+												alSym("!="),
+												[]any{
+													alSym("load-acq"),
+													alSym("i64"),
+													[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_lib_stopping"}},
+													0,
+												},
+												0,
+											},
+											[]any{alSym("break")},
+										},
+									},
+								},
+								[]any{
 									alSym("if"),
 									[]any{alSym("!="), alSym("skipped"), 0},
 									[]any{

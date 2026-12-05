@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 40 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 41 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -6870,6 +6870,21 @@ def xa_acr_reactor_core_routines():
                     sym("while"),
                     [sym("=="), 1, 1],
                     [
+                        sym("impl"),
+                        [
+                            sym("acr-lib"),
+                            [
+                                sym("if"),
+                                [
+                                    sym("!="),
+                                    [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_lib_stopping"]], 0],
+                                    0
+                                ],
+                                [sym("break")]
+                            ]
+                        ]
+                    ],
+                    [
                         sym("if"),
                         [sym("!="), sym("need_drain"), 0],
                         [
@@ -8510,7 +8525,13 @@ def xa_acr_reactor_core_routines():
                     ]
                 ]
             ]
-        ],
+        ]
+    ]
+
+# Return the reactor park and wait-fd routines (kept right after xa-acr-reactor-core-routines in the forms order).
+# local
+def xa_acr_reactor_wait_routines():
+    return [
         [
             sym("routine"),
             "rt_acr_reactor_wait_park",
@@ -15088,6 +15109,21 @@ def xa_acr_reactor_node_routines():
                             [sym("=="), sym("job"), 0],
                             [
                                 sym("progn"),
+                                [
+                                    sym("impl"),
+                                    [
+                                        sym("acr-lib"),
+                                        [
+                                            sym("if"),
+                                            [
+                                                sym("!="),
+                                                [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_lib_stopping"]], 0],
+                                                0
+                                            ],
+                                            [sym("break")]
+                                        ]
+                                    ]
+                                ],
                                 [sym("sys-void"), sym("futex"), sym("qft"), 128, sym("seq"), 0, 0, 0],
                                 [sym("continue")]
                             ]
@@ -15669,6 +15705,7 @@ def xa_acr_reactor_node_routines():
             sym("->"),
             None,
             [sym("attrs"), sym("noguard")],
+            [sym("impl"), [sym("acr-lib"), [sym("call-void"), "rt_acr_lib_thr_forget"]]],
             [
                 sym("let*"),
                 [
@@ -15882,6 +15919,7 @@ def xa_acr_reactor_node_routines():
             sym("->"),
             None,
             [sym("attrs"), sym("noguard")],
+            [sym("impl"), [sym("acr-lib"), [sym("call-void"), "rt_acr_lib_thr_forget"]]],
             [
                 sym("let"),
                 [
@@ -16371,6 +16409,7 @@ def xa_acr_reactor_node_routines():
             sym("->"),
             None,
             [sym("attrs"), sym("noguard")],
+            [sym("impl"), [sym("acr-lib"), [sym("call-void"), "rt_acr_lib_thr_forget"]]],
             [
                 sym("let"),
                 [
@@ -18332,6 +18371,7 @@ def xa_acr_reactor_forms():
         xa_acr_reactor_data_forms(),
         xa_acr_reactor_uring_routines(),
         xa_acr_reactor_core_routines(),
+        xa_acr_reactor_wait_routines(),
         xa_acr_reactor_unix_routines(),
         xa_acr_reactor_tcp_routines(),
         xa_acr_reactor_v6_udp_routines(),

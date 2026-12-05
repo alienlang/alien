@@ -4413,9 +4413,19 @@ def xac_run_built(opts: XacOpts, bin_path: str, tmp_bin: bool, used_backend: str
                 xac_safe_unlink(bin_path)
             return nrc
 
-# Check whether --acr builds a relocatable object for the selected target (Apple Mach-O or Android ELF64).
+# Check whether --acr builds an object: Apple Mach-O, Android ELF64, or an x86-64-linux / aarch64-linux library ELF64.
 def xac_acr_obj_target_p(opts: XacOpts) -> bool:
-    return al_or(xac_apple_target_p(opts), lambda: xac_android_target_p(opts))
+    return al_or(
+        xac_apple_target_p(opts),
+        lambda: al_or(
+            xac_android_target_p(opts),
+            lambda: (
+                (True if al_equal(xac_target_name(opts), "x86-64-linux") else xac_a64_target_p(opts))
+                if al_truthy(xac_effective_lib_p(opts))
+                else None
+            )
+        )
+    )
 
 # Object format named in --acr object diagnostics ("a Mach-O" on Apple, "an ELF64" on Android).
 def xac_acr_obj_kind(opts: XacOpts) -> str:
@@ -4430,14 +4440,17 @@ def xac_acr_obj_kind(opts: XacOpts) -> str:
 def xac_apple_acr_obj_argv(opts: XacOpts, compiler: str, obj_path: str) -> XacStrList:
     entry = (
         "xa-acr-compile-x64-obj-cli"
-        if al_equal(xac_target_name(opts), "x86-64-linux-android")
+        if (al_equal(xac_target_name(opts), "x86-64-linux-android") or
+            al_equal(xac_target_name(opts), "x86-64-linux"))
         else "xa-acr-compile-a64-obj-cli"
     )
     r0 = reverse([compiler, "--call", entry, "--", "--target", xac_target_name(opts), "--out-obj", obj_path])
     r1 = xac_push_opt_flag(r0, "--lib", xac_effective_lib_p(opts))
     r2 = xac_push_opt_kv(r1, "--lib-prefix", opts.get("lib-prefix"))
     r2a = xac_push_opt_kv(r2, "--gc-size", opts.get("gc-size"))
-    r3 = cons(("-O2" if al_truthy(opts.get("o2")) else "-O1"), r2a)
+    r2b = xac_push_opt_kv(r2a, "--emit-header", opts.get("emit-header"))
+    r2c = xac_push_opt_kv(r2b, "--emit-modulemap", opts.get("emit-modulemap"))
+    r3 = cons(("-O2" if al_truthy(opts.get("o2")) else "-O1"), r2c)
     r4 = xac_push_opt_kv(r3, "--file", opts.get("file"))
     return reverse(r4)
 
@@ -12316,13 +12329,11 @@ def xac_acr_conflict_err(opts: XacOpts) -> Any:
         )
     elif (al_truthy(xac_acr_obj_target_p(opts)) and
         ((not (opts.get("manifest") is None)) or
-            (not (opts.get("emit-header") is None)) or
-            (not (opts.get("emit-modulemap") is None)) or
             (not (opts.get("minos") is None)) or
             (not (opts.get("sdk-version") is None)))):
         return cons(
             "compile",
-            ("--acr on " + opts.get("target") + " supports only --file, --lib, --lib-prefix, --gc-size and -O2 (emit headers with a stock" + " --out-obj build)")
+            ("--acr on " + opts.get("target") + " supports only --file, --lib, --lib-prefix, --emit-header, --emit-modulemap, --gc-size and" + " -O2")
         )
     elif (al_truthy(xac_acr_obj_target_p(opts)) and
         (al_truthy(opts.get("strict-types")) or al_truthy(opts.get("no-typecheck")))):

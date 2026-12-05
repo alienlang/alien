@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 40 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 41 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -9798,6 +9798,26 @@ func xaAcrReactorCoreRoutines() any {
 					alSym("while"),
 					[]any{alSym("=="), 1, 1},
 					[]any{
+						alSym("impl"),
+						[]any{
+							alSym("acr-lib"),
+							[]any{
+								alSym("if"),
+								[]any{
+									alSym("!="),
+									[]any{
+										alSym("load-acq"),
+										alSym("i64"),
+										[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_lib_stopping"}},
+										0,
+									},
+									0,
+								},
+								[]any{alSym("break")},
+							},
+						},
+					},
+					[]any{
 						alSym("if"),
 						[]any{alSym("!="), alSym("need_drain"), 0},
 						[]any{
@@ -11950,6 +11970,13 @@ func xaAcrReactorCoreRoutines() any {
 				},
 			},
 		},
+	}
+}
+
+// Return the reactor park and wait-fd routines (kept right after xa-acr-reactor-core-routines in the forms order).
+// local
+func xaAcrReactorWaitRoutines() any {
+	return []any{
 		[]any{
 			alSym("routine"),
 			"rt_acr_reactor_wait_park",
@@ -21208,6 +21235,26 @@ func xaAcrReactorNodeRoutines() any {
 							[]any{alSym("=="), alSym("job"), 0},
 							[]any{
 								alSym("progn"),
+								[]any{
+									alSym("impl"),
+									[]any{
+										alSym("acr-lib"),
+										[]any{
+											alSym("if"),
+											[]any{
+												alSym("!="),
+												[]any{
+													alSym("load-acq"),
+													alSym("i64"),
+													[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_lib_stopping"}},
+													0,
+												},
+												0,
+											},
+											[]any{alSym("break")},
+										},
+									},
+								},
 								[]any{alSym("sys-void"), alSym("futex"), alSym("qft"), 128, alSym("seq"), 0, 0, 0},
 								[]any{alSym("continue")},
 							},
@@ -21951,6 +21998,10 @@ func xaAcrReactorNodeRoutines() any {
 			nil,
 			[]any{alSym("attrs"), alSym("noguard")},
 			[]any{
+				alSym("impl"),
+				[]any{alSym("acr-lib"), []any{alSym("call-void"), "rt_acr_lib_thr_forget"}},
+			},
+			[]any{
 				alSym("let*"),
 				[]any{
 					[]any{
@@ -22261,6 +22312,10 @@ func xaAcrReactorNodeRoutines() any {
 			alSym("->"),
 			nil,
 			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("impl"),
+				[]any{alSym("acr-lib"), []any{alSym("call-void"), "rt_acr_lib_thr_forget"}},
+			},
 			[]any{
 				alSym("let"),
 				[]any{
@@ -22906,6 +22961,10 @@ func xaAcrReactorNodeRoutines() any {
 			alSym("->"),
 			nil,
 			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("impl"),
+				[]any{alSym("acr-lib"), []any{alSym("call-void"), "rt_acr_lib_thr_forget"}},
+			},
 			[]any{
 				alSym("let"),
 				[]any{
@@ -25474,6 +25533,7 @@ func xaAcrReactorForms() any {
 			xaAcrReactorDataForms(),
 			xaAcrReactorUringRoutines(),
 			xaAcrReactorCoreRoutines(),
+			xaAcrReactorWaitRoutines(),
 			xaAcrReactorUnixRoutines(),
 			xaAcrReactorTcpRoutines(),
 			xaAcrReactorV6UdpRoutines(),
