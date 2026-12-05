@@ -293,18 +293,18 @@
        (chan-ctrl-owner-dead worker reason t))
       ((list 'down from _) :when (equal from worker) t)))
 
-  ;; After the consumer dies, immediately answer further sends with SessionClosed
-  ;; and exit once the producer closes or terminates.
-  (def- chan-ctrl-dead ((owner (pid ChanReply)) (reason sym)) -> bool !actors
+  ;; After the consumer dies or close completes, keep answering further sends and closes
+  ;; immediately with SessionClosed and exit once the producer terminates.
+  (def- chan-ctrl-closed ((owner (pid ChanReply)) (reason sym)) -> bool !actors
     (recv-match
       ((ChanSendReq reply _)
        (send reply (ChanAck (self) (make-sessionclosed reason)))
-       (chan-ctrl-dead owner reason))
+       (chan-ctrl-closed owner reason))
       ((ChanCloseReq reply)
        (send reply (ChanAck (self) (make-sessionclosed reason)))
-       t)
-      ((ChanCredit _ _) (chan-ctrl-dead owner reason))
-      ((ChanDrained _) (chan-ctrl-dead owner reason))
+       (chan-ctrl-closed owner reason))
+      ((ChanCredit _ _) (chan-ctrl-closed owner reason))
+      ((ChanDrained _) (chan-ctrl-closed owner reason))
       ((list 'down from _) :when (equal from owner) t)))
 
   ;; Wait for consumer exit after BoundedEnd has already been delivered atomically by the coordinator.
@@ -318,9 +318,12 @@
        (chan-ctrl-joining owner worker t))
       ((list 'down from reason) :when (equal from worker)
        (if (and drained (eq reason 'normal))
-         (send owner (ChanAck (self) t))
-         (send owner (ChanAck (self) (make-sessionclosed reason))))
-       t)
+         (progn
+           (send owner (ChanAck (self) t))
+           (chan-ctrl-closed owner 'closed))
+         (progn
+           (send owner (ChanAck (self) (make-sessionclosed reason)))
+           (chan-ctrl-closed owner reason))))
       ((list 'down from _) :when (equal from owner) t)))
 
   ;; Receive the next control or lifecycle event for the bounded channel coordinator.
@@ -343,14 +346,10 @@
       ((ChanCredit from count) :when (equal from worker)
        (chan-ctrl-loop owner worker (fx+ credits count) pending-send waiting-close))
       ((list 'down from reason) :when (equal from worker)
-       (cond
-         (waiting-close
-          (send owner (ChanAck (self) (make-sessionclosed reason)))
-          t)
-         ((pending-send-p pending-send)
-          (send owner (ChanAck (self) (make-sessionclosed reason)))
-          (chan-ctrl-dead owner reason))
-         (t (chan-ctrl-dead owner reason))))
+       (if (or waiting-close (pending-send-p pending-send))
+         (send owner (ChanAck (self) (make-sessionclosed reason)))
+         nil)
+       (chan-ctrl-closed owner reason))
       ((list 'down from reason) :when (equal from owner)
        (if (fx> credits 0)
          (progn
@@ -405,7 +404,7 @@
         (make-boundedchan owner ctrl capacity))))
 
   ;; Atomically enqueue an item through the coordinator, blocking only when no credit is available.
-  ;; Repeated sends after SessionClosed return SessionClosed immediately without blocking.
+  ;; Repeated sends after SessionClosed or after close return SessionClosed immediately without blocking.
   (def (bounded-chan-send a) ((ch (BoundedChan a)) (value a)) -> (or bool SessionClosed) !actors
     (let ((owner (boundedchan-owner ch)) (ctrl (boundedchan-ctrl ch)))
       (if (not (equal (self) owner))
@@ -447,8 +446,9 @@
            (bounded-pop-pending)
            (make-sessionclosed reason))))))
 
-  ;; Atomically send credited EOF through the coordinator and join the consumer. Closing after
-  ;; SessionClosed returns SessionClosed immediately without blocking and cleans up the coordinator.
+  ;; Atomically send credited EOF through the coordinator and join the consumer. Repeated closes
+  ;; or sends after close or SessionClosed return SessionClosed immediately without blocking;
+  ;; the coordinator exits automatically once the owner terminates.
   (def (bounded-chan-close a) ((ch (BoundedChan a))) -> (or bool SessionClosed) !actors
     (let ((owner (boundedchan-owner ch)) (ctrl (boundedchan-ctrl ch)))
       (if (not (equal (self) owner))
@@ -456,11 +456,8 @@
         (progn
           (send ctrl (ChanCloseReq owner))
           (recv-match
-            ((ChanAck from res) :when (equal from ctrl)
-             (await-down ctrl)
-             res)
-            ((list 'down from reason) :when (equal from ctrl)
-             (make-sessionclosed reason)))))))
+            ((ChanAck from res) :when (equal from ctrl) res)
+            ((list 'down from reason) :when (equal from ctrl) (make-sessionclosed reason)))))))
 
   ;; Finite graph node. Payload labels are application-level type names;
   ;; choice edge order is significant (left then right).
