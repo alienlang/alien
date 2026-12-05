@@ -2645,6 +2645,10 @@ static bool handle_line(RtState *st, int fd, char *line) {
         return rt_shm_serve_loop(st, fd, &g_stop, handle_line);
     }
     if (strcmp(verb, "SHM_DETACH") == 0) {
+        if (ntoks != 3) {
+            send_err(fd, req_id, 0, "ERR_PARSE", "SHM_DETACH takes no args");
+            return true;
+        }
         if (!st->shm_active) {
             send_err(fd, req_id, 0, "ERR_INVALID_ARG", "SHM_DETACH requires active SHM session");
             return true;

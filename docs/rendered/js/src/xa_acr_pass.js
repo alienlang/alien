@@ -394,6 +394,8 @@ function xaAcrPRewriteActorRt(nm) {
     return "rt_acr_node_listen";
   } else if (al_equal(nm, "rt_b_node_connect")) {
     return "rt_acr_node_connect";
+  } else if (al_equal(nm, "rt_b_shm_ring_call")) {
+    return "rt_acr_io_shm_ring_call";
   } else {
     return null;
   }
@@ -586,6 +588,11 @@ function xaAcrPRewriteActorClo(nm) {
     al_equal(s, "rt_b_node_connect") ||
     al_equal(s, "rt_clo_node_connect"))) {
     return "__acr_b_node_connect";
+  } else if ((al_equal(s, "shm-ring-call") ||
+    al_equal(s, "shm_ring_call") ||
+    al_equal(s, "rt_b_shm_ring_call") ||
+    al_equal(s, "rt_clo_shm_ring_call"))) {
+    return "__acr_b_shm_ring_call";
   } else {
     return null;
   }
@@ -672,7 +679,10 @@ function xaAcrPActorStockCloP(lbl) {
                                                                               al_equal(lbl, "rt_clo_pfold") ||
                                                                               (
                                                                                 al_equal(lbl, "rt_clo_par_run") ||
-                                                                                (al_equal(lbl, "rt_clo_node_listen") || al_equal(lbl, "rt_clo_node_connect"))
+                                                                                (
+                                                                                  al_equal(lbl, "rt_clo_node_listen") ||
+                                                                                  (al_equal(lbl, "rt_clo_node_connect") || al_equal(lbl, "rt_clo_shm_ring_call"))
+                                                                                )
                                                                               )
                                                                             )
                                                                           )

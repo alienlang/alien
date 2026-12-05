@@ -446,6 +446,8 @@ func xaAcrPRewriteActorRt(nm any) any {
 		return "rt_acr_node_listen"
 	} else if alEqual(nm, "rt_b_node_connect") {
 		return "rt_acr_node_connect"
+	} else if alEqual(nm, "rt_b_shm_ring_call") {
+		return "rt_acr_io_shm_ring_call"
 	} else {
 		return nil
 	}
@@ -638,6 +640,11 @@ func xaAcrPRewriteActorClo(nm any) any {
 		alEqual(s, "rt_b_node_connect") ||
 		alEqual(s, "rt_clo_node_connect")) {
 		return "__acr_b_node_connect"
+	} else if (alEqual(s, "shm-ring-call") ||
+		alEqual(s, "shm_ring_call") ||
+		alEqual(s, "rt_b_shm_ring_call") ||
+		alEqual(s, "rt_clo_shm_ring_call")) {
+		return "__acr_b_shm_ring_call"
 	} else {
 		return nil
 	}
@@ -686,7 +693,8 @@ func xaAcrPActorStockCloP(lbl any) any {
 		alEqual(lbl, "rt_clo_pfold") ||
 		alEqual(lbl, "rt_clo_par_run") ||
 		alEqual(lbl, "rt_clo_node_listen") ||
-		alEqual(lbl, "rt_clo_node_connect"))
+		alEqual(lbl, "rt_clo_node_connect") ||
+		alEqual(lbl, "rt_clo_shm_ring_call"))
 }
 
 // Test whether an h.clo.new target name resolves to a forbidden builtin (respecting user shadowing).

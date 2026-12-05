@@ -1,4 +1,7 @@
 ;;; tests/ml/m10_shm_ipc_test.aln -- M10 POSIX SHM SPSC Ring IPC functional, safety, and latency tests.
+;;; Covers the v2 ring hardening: private request snapshots that reject embedded LF/NUL/CR, SHM_DETACH arity,
+;;; first-class shm-ring-* closures, post-timeout poisoning (no stale response, handle or tensor bytes ever
+;;; returned), RT_SHM_FLAG_CLOSED wakeups and flock-based dead-daemon detection (no full-timeout hang on SIGKILL).
 ;;; Run from repo root:
 ;;;   ./build/alien-run --lib-dir lib tests/ml/m10_shm_ipc_test.aln
 ;;; Options (after --): --daemon <alien-ml-rt>, --no-latency (skip the 10 us bound, e.g. under qemu-aarch64)
@@ -138,11 +141,12 @@
          (_fp (assert-ok "free plan out" (rt/rt-free sess (car pouts)))))
     t))
 
-;; Builds a valid 64-byte XALNSHM1 header followed by zeroed req/resp regions (65536 bytes total).
+;; Builds a valid 64-byte v2 XALNSHM1 header (no liveness flock advertised) followed by zeroed req/resp regions
+;; (65536 bytes total).
 (def- make-valid-shm-file-bytes () -> str
   (let* ((hdr (cat (bytes-u32 1313620312)
                    (bytes-u32 827148371)
-                   (bytes-u32 1)
+                   (bytes-u32 2)
                    (bytes-u32 0)
                    (bytes-u32 64)
                    (bytes-u32 32704)
@@ -191,10 +195,14 @@
          (dt-ms (fx/ (fx- (sys-time-ns) t0) 1000000))
          (_rt (assert-eq "timeout returns nil" nil r-tmo))
          (_dt (assert-true "timeout waited >= 15ms" (fx>= dt-ms 15)))
-         ;; 6. That request is still unanswered: the next call must wait to drain it instead of publishing
-         ;;    over it (the MAP_SHARED file shows the header: req_seq stays 1, req_buf keeps request 1).
-         (r-tmo2 (shm-ring-call h-tmo "V1 2 PING" 25))
-         (_rt2 (assert-eq "call behind an unanswered request returns nil" nil r-tmo2))
+         ;; 6. That request is still unanswered and the handle is now poisoned: the next call fails closed at once
+         ;;    instead of publishing over it (the MAP_SHARED file shows the header: req_seq stays 1 and req_buf
+         ;;    keeps request 1).
+         (t1 (sys-time-ns))
+         (r-poison (shm-ring-call h-tmo "V1 2 PING" 5000))
+         (dt2-ms (fx/ (fx- (sys-time-ns) t1) 1000000))
+         (_rp (assert-eq "poisoned handle returns nil" nil r-poison))
+         (_dp (assert-true (cat "poisoned call fails fast (" (str dt2-ms) " ms)") (fx< dt2-ms 2000)))
          (img (read-file p-tmo))
          (_rm (sh/rm-rf tmpdir))
          (_rs (assert-eq "unanswered request is not republished (req_seq)" 1 (bytes-u32-at img 32)))
@@ -204,37 +212,198 @@
          (_c0 (assert-eq "close invalid handle 0" nil (shm-ring-close 0))))
     t))
 
-;; Regression for the timed-out-call reply desync: a reply that arrives after its call timed out was taken
-;; as the answer to the NEXT call, shifting every later reply by one (binary downloads then returned another
-;; request's bytes). The ring must drain the late reply and hand each call only its own response.
-(def- test-timeout-no-desync ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
-  (let* ((shm-h (rt/rtsession-shm-handle sess))
+;; Returns the daemon PID encoded in an alien-ml-<uid>-<pid>-<nonce> session directory path, or "".
+(def- session-daemon-pid ((dir str)) -> str
+  (let* ((slash (strx/last-index-of dir "/"))
+         (base (if (fx< slash 0) dir (sub dir (fx+ slash 1) (len dir))))
+         (parts (strx/split-char base "-")))
+    (if (and (fx= (len parts) 5) (equal (nth 0 parts) "alien") (equal (nth 1 parts) "ml")
+             (not (null (strx/parse-int-strict (nth 3 parts)))))
+      (nth 3 parts)
+      "")))
+
+;; Sends signal sig (e.g. "-STOP") to pid via /bin/kill, returning t on success.
+(def- send-signal ((sig str) (pid str)) -> bool !exec
+  (fx= (car (sys-exec (list "/bin/kill" sig pid) "")) 0))
+
+;; Verifies the daemon validates each private request snapshot: embedded LF, NUL and CR are rejected (a single
+;; trailing LF is allowed), SHM_DETACH with trailing tokens is refused without leaving SHM mode, and first-class
+;; shm-ring-call closures work on the live ring.
+(def- test-wire-validation ((sess rt/RtSession)) -> bool (!io !net !try !dyn)
+  (let* ((h (rt/rtsession-shm-handle sess))
+         (r-lf (assert-ok "embedded LF rpc" (rt/rt-raw-rpc sess "V1 7001 PING\nV1 7002 SHUTDOWN")))
+         (_lf (assert-true (cat "embedded LF rejected: " r-lf) (strx/contains r-lf "ERR_PARSE embedded LF")))
+         (r-nul (assert-ok "NUL rpc" (rt/rt-raw-rpc sess (cat "V1 7003 PI" (bytes-byte 0) "NG"))))
+         (_nul (assert-true (cat "NUL rejected: " r-nul) (strx/contains r-nul "ERR_PARSE NUL byte")))
+         (r-cr (assert-ok "CR rpc" (rt/rt-raw-rpc sess (cat "V1 7004 PING" (bytes-byte 13)))))
+         (_cr (assert-true (cat "CR rejected: " r-cr) (strx/contains r-cr "ERR_PARSE CR")))
+         (r-crlf (assert-ok "CRLF rpc" (rt/rt-raw-rpc sess (cat "V1 7005 PING" (bytes-byte 13) "\n"))))
+         (_crlf (assert-true (cat "CR before LF rejected: " r-crlf) (strx/contains r-crlf "ERR_PARSE CR")))
+         (r-tl (assert-ok "trailing LF rpc" (rt/rt-raw-rpc sess "V1 7006 PING\n")))
+         (_tl (assert-eq "single trailing LF accepted" "OK 7006 PONG" r-tl))
+         (r-det (assert-ok "SHM_DETACH extra rpc" (rt/rt-raw-rpc sess "V1 7007 SHM_DETACH extra")))
+         (_det (assert-true (cat "SHM_DETACH extra rejected: " r-det)
+                 (and (strx/starts-with r-det "ERR 7007") (strx/contains r-det "SHM_DETACH takes no args"))))
+         (_still (assert-eq "still in SHM mode after rejected SHM_DETACH" "PONG"
+                   (assert-ok "ping after SHM_DETACH extra" (rt/rt-ping sess))))
+         (f shm-ring-call)
+         (r-fc (funcall f h "V1 7008 PING" 5000))
+         (_fc (assert-eq "first-class shm-ring-call (funcall)" "OK 7008 PONG\n" r-fc))
+         (r-ap (apply shm-ring-call (list h "V1 7009 PING" 5000)))
+         (_ap (assert-eq "first-class shm-ring-call (apply)" "OK 7009 PONG\n" r-ap)))
+    (print "[PASS] wire validation: embedded LF/NUL/CR rejected, SHM_DETACH arity, first-class shm-ring-call")
+    t))
+
+;; Starts a fresh SHM session for a fault-injection scenario, returning (sess . daemon-pid).
+(def- start-fault-session ((rt-bin str) (label str)) -> (pair any str) (!io !net !exec !try)
+  (let* ((sess (assert-ok (cat "rt-start " label) (rt/rt-start rt-bin "cpu")))
+         (pid (session-daemon-pid (rt/rtsession-dir sess))))
+    (assert-true (cat label ": SHM active") (fx> (rt/rtsession-shm-handle sess) 0))
+    (assert-true (cat label ": daemon pid from session dir " (rt/rtsession-dir sess)) (fx> (len pid) 0))
+    (cons sess pid)))
+
+;; Post-timeout poison: a call that times out against a stopped daemon poisons the handle, so after the daemon
+;; resumes and publishes its late response, later raw calls fail closed at once and the session's RPC, upload and
+;; download paths return errors instead of a stale response, a mismatched handle or another tensor's bytes.
+(def- test-post-timeout-poison ((rt-bin str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((sp (start-fault-session rt-bin "poison"))
+         (sess (car sp))
+         (pid (cdr sp))
+         (h (rt/rtsession-shm-handle sess))
+         (h-a (assert-ok "poison: upload a" (rt/rt-upload-bytes sess "u8" 4 "abcd")))
+         (_stop (assert-true "poison: SIGSTOP daemon" (send-signal "-STOP" pid)))
+         (r-tmo (shm-ring-call h "V1 8001 PING" 300))
+         (_cont (assert-true "poison: SIGCONT daemon" (send-signal "-CONT" pid)))
+         (_t (assert-eq "poison: call against stopped daemon times out" nil r-tmo))
+         ;; Give the resumed daemon time to publish its now-late response to 8001.
+         (_late (sys-exec (list "/bin/sleep" "0.3") ""))
+         (t0 (sys-time-ns))
+         (r-next (shm-ring-call h "V1 8002 PING" 5000))
+         (dt-ms (fx/ (fx- (sys-time-ns) t0) 1000000))
+         (_n (assert-eq "poison: next raw call fails closed (no stale OK 8001)" nil r-next))
+         (_d (assert-true (cat "poison: poisoned call fails fast (" (str dt-ms) " ms)") (fx< dt-ms 2000)))
+         (r-ping (rt/rt-ping sess))
+         (_p (assert-true (cat "poison: rt-ping errors: " (format-sexp r-ping))
+               (and (pairp r-ping) (eq (car r-ping) 'err))))
+         (r-up (rt/rt-upload-bytes sess "u8" 4 "wxyz"))
+         (_u (assert-true (cat "poison: upload never returns a handle: " (format-sexp r-up))
+               (and (pairp r-up) (eq (car r-up) 'err))))
+         (r-dn (rt/rt-download-bytes sess h-a))
+         (_dn (assert-true (cat "poison: download never returns bytes: " (format-sexp r-dn))
+                (and (pairp r-dn) (eq (car r-dn) 'err))))
+         (_cl (assert-eq "poison: handle already closed by the runtime" nil (shm-ring-close h)))
+         (_st (rt/rt-stop sess)))
+    (print "[PASS] post-timeout poison: stale response, handle and tensor bytes never returned")
+    t))
+
+;; Dead-daemon detection: a call blocked on a stopped daemon that is then SIGKILLed returns within a few hundred
+;; ms (the daemon's rpc.shm flock is released by the kernel) instead of hanging for the full 60 s RPC timeout.
+(def- test-sigkill-detection ((rt-bin str)) -> bool (!io !net !exec !try)
+  (let* ((sp (start-fault-session rt-bin "sigkill"))
+         (sess (car sp))
+         (pid (cdr sp))
+         (_stop (assert-true "sigkill: SIGSTOP daemon" (send-signal "-STOP" pid)))
+         (killer (proc-spawn (list "/bin/sh" "-c" (cat "sleep 0.4; kill -KILL " pid))))
+         (t0 (sys-time-ns))
+         (r (rt/rt-ping sess))
+         (dt-ms (fx/ (fx- (sys-time-ns) t0) 1000000))
+         (_kw (proc-wait killer))
+         (_e (assert-true (cat "sigkill: rt-ping errors: " (format-sexp r)) (and (pairp r) (eq (car r) 'err))))
+         (_d (assert-true (cat "sigkill: dead daemon detected in " (str dt-ms) " ms (< 10000)") (fx< dt-ms 10000)))
+         (_st (rt/rt-stop sess)))
+    (print (cat "[PASS] SIGKILL detection: blocked call returned in " (str dt-ms) " ms (no 60 s hang)"))
+    t))
+
+;; Close wakeup: a call blocked on a stopped daemon with SIGTERM pending returns as soon as the resumed daemon
+;; leaves its serve loop and marks the ring closed (RT_SHM_FLAG_CLOSED plus the resp_seq closed bit and wake),
+;; instead of waiting out its 20 s timeout.
+(def- test-close-wakeup ((rt-bin str)) -> bool (!io !net !exec !try)
+  (let* ((sp (start-fault-session rt-bin "close"))
+         (sess (car sp))
+         (pid (cdr sp))
+         (h (rt/rtsession-shm-handle sess))
+         (_stop (assert-true "close: SIGSTOP daemon" (send-signal "-STOP" pid)))
+         (_term (assert-true "close: queue SIGTERM" (send-signal "-TERM" pid)))
+         (resumer (proc-spawn (list "/bin/sh" "-c" (cat "sleep 0.4; kill -CONT " pid))))
+         (t0 (sys-time-ns))
+         (r (shm-ring-call h "V1 9001 PING" 20000))
+         (dt-ms (fx/ (fx- (sys-time-ns) t0) 1000000))
+         (_rw (proc-wait resumer))
+         (_n (assert-eq "close: call on a closing ring returns nil" nil r))
+         (_d (assert-true (cat "close: woken in " (str dt-ms) " ms (< 10000)") (fx< dt-ms 10000)))
+         (_st (rt/rt-stop sess)))
+    (print (cat "[PASS] RT_SHM_FLAG_CLOSED wakeup: blocked call returned in " (str dt-ms) " ms (no 20 s hang)"))
+    t))
+
+;; Runs the daemon fault-injection scenarios, or reports [SKIP] when /bin/kill, /bin/sh or /bin/sleep is missing.
+(def- test-fault-injection ((rt-bin str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (cond
+    ((not (sh/file-p "/bin/kill")) (progn (print "[SKIP] m10 fault injection: /bin/kill not found") t))
+    ((not (sh/file-p "/bin/sh")) (progn (print "[SKIP] m10 fault injection: /bin/sh not found") t))
+    ((not (sh/file-p "/bin/sleep")) (progn (print "[SKIP] m10 fault injection: /bin/sleep not found") t))
+    (t
+     (let* ((_p (test-post-timeout-poison rt-bin))
+            (_k (test-sigkill-detection rt-bin))
+            (_c (test-close-wakeup rt-bin)))
+       t))))
+
+;; Builds tests/ml/fixtures/m10_shm_ring_stress.c with ThreadSanitizer (fbcode clang.par, else clang) and runs it:
+;; the real daemon serve loop against a C model of the client protocol over one shared mapping, through spin-only
+;; and tiny timeouts, late responses, embedded LF/NUL/CR, binary upload/download, SHUTDOWN and closes landing on a
+;; parked client. Any TSan report fails the run (halt_on_error); a host without clang reports [SKIP].
+(def- test-ring-tsan-stress () -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((fbcl "/usr/local/fbcode/platform010/bin/clang.par")
+         (cc (if (sh/file-p fbcl) fbcl (sh/which "clang"))))
+    (if (null cc)
+      (progn (print "[SKIP] m10 SHM ring TSan stress: clang not found") t)
+      (let* ((tmp (sh/mktemp-dir "m10-shm-tsan"))
+             (bin (sh/path-join tmp "shm_ring_tsan"))
+             (b (sh/exec-cmd (list cc "-std=c11" "-O1" "-g" "-fsanitize=thread" "-Wall" "-Wextra" "-Werror"
+                                   "-Iext/ml" "tests/ml/fixtures/m10_shm_ring_stress.c" "-o" bin
+                                   "-pthread" "-ldl" "-lm")
+                             ""))
+             (_b (assert-eq (cat "TSan stress build: " (at b 2)) 0 (at b 0)))
+             (r (sh/exec-env (list (cons "TSAN_OPTIONS" "halt_on_error=1 exitcode=66"))
+                             (list "/usr/bin/timeout" "600" bin "60")
+                             ""))
+             (_rm (sh/rm-rf tmp)))
+        (assert-eq (cat "TSan stress rc (stderr: " (at r 2) ")") 0 (at r 0))
+        (assert-true "TSan stress PASS line" (strx/contains (at r 1) "[stress] PASS"))
+        (print "[PASS] SHM ring TSan stress: 60 rounds (timeouts, late responses, parked closes), 0 races")
+        t))))
+
+;; Regression for the timed-out-call reply desync: a reply that arrives after its call timed out was taken as the
+;; answer to the NEXT call, shifting every later reply by one (binary downloads then returned another request's
+;; bytes). The timed-out call poisons its handle, so the late reply is never handed to a later call: raw calls fail
+;; closed at once and the session's download and RPC paths error out. Runs on its own session (needs no signals)
+;; so the main session and its benchmark stay usable.
+(def- test-timeout-no-desync ((rt-bin str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((sess (assert-ok "desync: rt-start" (rt/rt-start rt-bin "cpu")))
+         (shm-h (rt/rtsession-shm-handle sess))
          (b-bytes (make-test-bytes 24))
-         (c-bytes (cat "C-tensor:" (make-test-bytes 31)))
          (h-b (assert-ok "desync upload b" (rt/rt-upload-bytes sess "u8" 24 b-bytes)))
-         (h-c (assert-ok "desync upload c" (rt/rt-upload-bytes sess "u8" 40 c-bytes)))
          ;; A 64 MiB FILL cannot finish within the 1 ms budget, so this call times out with its reply pending.
          (r-slow (shm-ring-call shm-h "V1 9101 FILL f32 16777216 1.0" 1))
-         (_slow (if (null r-slow)
+         (poisoned (null r-slow))
+         (_slow (if poisoned
                   t
                   (print "  [NOTE] 64 MiB FILL answered within 1 ms; desync precondition not reached")))
-         ;; The next call must get ITS reply. Before the fix it published while 9101 was still running and took
-         ;; 9101's late reply ("OK 9101 <h>") as its own; a slow second FILL keeps that reply readable.
-         (r-next (shm-ring-call shm-h "V1 9102 FILL f32 4194304 2.0" 30000))
-         (_next (assert-true (cat "call after a timed-out call gets its own reply (got " (format-sexp r-next) ")")
-                             (and (stringp r-next) (strx/starts-with r-next "OK 9102 "))))
-         (next-h (strx/parse-int-strict (strx/trim (sub r-next 8 (len r-next)))))
-         (_fn (assert-ok "free the 9102 FILL output" (rt/rt-free sess next-h)))
-         (d-b (assert-ok "download b after a timed-out call" (rt/rt-download-bytes sess h-b)))
-         (_eq-b (assert-eq "download after a timed-out call returns its own bytes" b-bytes d-b))
-         (_ping (assert-eq "PING after a timed-out call" "PONG" (assert-ok "rt-ping after timeout" (rt/rt-ping sess))))
-         (d-c (assert-ok "download c after a timed-out call" (rt/rt-download-bytes sess h-c)))
-         (_eq-c (assert-eq "second download after a timed-out call returns its own bytes" c-bytes d-c))
-         (raw (assert-ok "raw rpc after a timed-out call" (rt/rt-raw-rpc sess "V1 9102 PING")))
-         (_raw (assert-eq "raw reply carries its own request id" "OK 9102 PONG" raw))
-         (_fb (assert-ok "desync free b" (rt/rt-free sess h-b)))
-         (_fc (assert-ok "desync free c" (rt/rt-free sess h-c))))
-    (print "  [OK] timed-out SHM call: late reply drained, later calls get their own replies")
+         (t0 (sys-time-ns))
+         (r-next (shm-ring-call shm-h "V1 9102 PING" 30000))
+         (dt-ms (fx/ (fx- (sys-time-ns) t0) 1000000))
+         (_next (if poisoned
+                  (progn
+                    (assert-eq "desync: call after a timed-out call fails closed (never OK 9101)" nil r-next)
+                    (assert-true (cat "desync: poisoned call fails fast (" (str dt-ms) " ms)") (fx< dt-ms 2000)))
+                  (assert-eq "desync: call gets its own reply" "OK 9102 PONG\n" r-next)))
+         (d-b (rt/rt-download-bytes sess h-b))
+         (_db (assert-true (cat "desync: download returns its own bytes or fails closed: " (format-sexp d-b))
+                (if (and (pairp d-b) (eq (car d-b) 'ok)) (equal (cdr d-b) b-bytes) poisoned)))
+         (raw (rt/rt-raw-rpc sess "V1 9103 PING"))
+         (_raw (assert-true (cat "desync: raw rpc returns its own reply or fails closed: " (format-sexp raw))
+                 (if (and (pairp raw) (eq (car raw) 'ok)) (equal (cdr raw) "OK 9103 PONG") poisoned)))
+         (_st (rt/rt-stop sess)))
+    (print "  [OK] timed-out SHM call: its late reply never reaches a later call (poisoned handle fails closed)")
     t))
 
 ;; Parses --daemon <path> or --unix-mode from cli-args, returning (daemon-path . unix-mode-p).
@@ -258,7 +427,7 @@
     (t (has-flag-p (cdr args) flag))))
 
 ;; Runs the M10 SHM IPC test suite and AF_UNIX vs SHM Ring latency benchmark.
-(def xa-cli-main () -> any (!io !fs !fs-ro !net !exec !try)
+(def xa-cli-main () -> any (!io !fs !fs-ro !net !exec !try !dyn)
   (let* ((parsed (parse-args-loop (cli-args) "" nil))
          (daemon-arg (car parsed))
          (unix-mode (cdr parsed))
@@ -280,9 +449,12 @@
       (let* ((sess (assert-ok "rt-start shm" (rt/rt-start rt-bin "cpu")))
              (_fp (test-functional-parity sess t))
              (_se (test-safety-and-errors sess))
-             (_ds (test-timeout-no-desync sess))
+             (_wv (test-wire-validation sess))
+             (_ds (test-timeout-no-desync rt-bin))
              (bm-shm (bench-session sess n-ping n-plan))
              (_st (assert-ok "rt-stop shm" (rt/rt-stop sess)))
+             (_fi (test-fault-injection rt-bin))
+             (_ts (test-ring-tsan-stress))
              (shm-ping-ns (car bm-shm))
              (shm-plan-ns (cdr bm-shm))
              (shm-ping-us (fmt-us shm-ping-ns n-ping))

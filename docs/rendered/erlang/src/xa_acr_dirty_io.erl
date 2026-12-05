@@ -138,7 +138,8 @@ xa_acr_dio_data_ir() ->
     _Th16 = xa_rt_data_bclo("rt_acr_clo_io_sys_lstat", "rt_acr_io_sys_lstat", 1, _Th15),
     _Th17 = xa_rt_data_bclo("rt_acr_clo_io_sys_readlink", "rt_acr_io_sys_readlink", 1, _Th16),
     _Th18 = xa_rt_data_bclo("rt_acr_clo_io_sys_getcwd", "rt_acr_io_sys_getcwd", 0, _Th17),
-    xa_rt_data_bclo("rt_acr_clo_io_sys_readdir", "rt_acr_io_sys_readdir", 1, _Th18)
+    _Th19 = xa_rt_data_bclo("rt_acr_clo_io_sys_readdir", "rt_acr_io_sys_readdir", 1, _Th18),
+    xa_rt_data_bclo("rt_acr_clo_io_shm_ring_call", "rt_acr_io_shm_ring_call", 3, _Th19)
 end).
 
 %% Return the exact list of static .data labels defined by xa-acr-dio-data-ir.
@@ -175,7 +176,8 @@ xa_acr_dio_data_labels() ->
         "rt_acr_clo_io_sys_lstat",
         "rt_acr_clo_io_sys_readlink",
         "rt_acr_clo_io_sys_getcwd",
-        "rt_acr_clo_io_sys_readdir"
+        "rt_acr_clo_io_sys_readdir",
+        "rt_acr_clo_io_shm_ring_call"
     ].
 
 %% Return the exact quad-label relocation targets referenced by xa-acr-dio-data-ir.
@@ -198,7 +200,8 @@ xa_acr_dio_reloc_targets() ->
         "rt_acr_io_sys_lstat",
         "rt_acr_io_sys_readlink",
         "rt_acr_io_sys_getcwd",
-        "rt_acr_io_sys_readdir"
+        "rt_acr_io_sys_readdir",
+        "rt_acr_io_shm_ring_call"
     ].
 
 %% Emit forward normalized x86-64 ASM IR for raw Linux epoll and eventfd2 syscalls.
@@ -2456,7 +2459,45 @@ xa_acr_dio_pool_routines() ->
                 ['if', ['==', op, 16], [progn, ['call-void', "rt_acr_dio_exec_proc_spawn", job], [ret]]],
                 ['if', ['==', op, 17], [progn, ['call-void', "rt_acr_dio_exec_proc_write", job], [ret]]],
                 ['if', ['==', op, 18], [progn, ['call-void', "rt_acr_dio_exec_proc_read_line", job], [ret]]],
-                ['if', ['==', op, 19], [progn, ['call-void', "rt_acr_dio_exec_proc_wait", job], [ret]]]
+                ['if', ['==', op, 19], [progn, ['call-void', "rt_acr_dio_exec_proc_wait", job], [ret]]],
+                [
+                    'if',
+                    ['==', op, 20],
+                    [
+                        'let',
+                        [[wst, i64, 0], [spin, i64, 4000], [scnt, i64, ['sym-addr', "acr_dio_slow"]], [blocked, i64, 0]],
+                        [
+                            while,
+                            ['==', 1, 1],
+                            [
+                                'let*',
+                                [
+                                    [now, i64, [call, "rt_w1s_now_ns"]],
+                                    [
+                                        slice_dl,
+                                        i64,
+                                        ['if', ['or', ['<', now, 0], ['<', ['-', arg1, now], 100000000]], arg1, ['+', now, 100000000]]
+                                    ]
+                                ],
+                                ['set!', wst, [call, "rt_w1s_shm_call_wait", arg0, spin, slice_dl]],
+                                ['set!', spin, 0],
+                                ['if', ['!=', wst, 0], [break]],
+                                [
+                                    'let',
+                                    [[now2, i64, [call, "rt_w1s_now_ns"]]],
+                                    ['if', ['or', ['<', now2, 0], ['>=', now2, arg1]], [break]]
+                                ],
+                                ['if', ['!=', [call, "rt_acr_dio_cancelled", job], 0], [break]],
+                                ['if', ['==', blocked, 0], [progn, ['set!', blocked, 1], [xadd, i64, ['i64->ptr', scnt], 0, 1]]],
+                                ['call-void', "rt_acr_dio_maybe_grow"]
+                            ]
+                        ],
+                        ['if', ['!=', blocked, 0], [xadd, i64, ['i64->ptr', scnt], 0, -1]],
+                        [store, i64, ['i64->ptr', job], 56, wst],
+                        [store, i64, ['i64->ptr', job], 88, 0],
+                        [ret]
+                    ]
+                ]
             ]
         ],
         [
@@ -2550,7 +2591,10 @@ xa_acr_dio_pool_routines() ->
             [
                 'let',
                 [[op, i64, [load, i64, ['i64->ptr', job], 16]]],
-                [ret, ['if', ['or', ['==', op, 14], ['or', ['==', op, 18], ['==', op, 19]]], 1, 0]]
+                [
+                    ret,
+                    ['if', ['or', ['==', op, 14], ['or', ['==', op, 18], ['or', ['==', op, 19], ['==', op, 20]]]], 1, 0]
+                ]
             ]
         ],
         [
@@ -3899,6 +3943,46 @@ xa_acr_dio_abi_routines() ->
                     ]
                 ]
             ]
+        ],
+        [
+            routine,
+            "rt_acr_io_shm_ring_call",
+            [[h, val], [req, val], [timeout_ms, val]],
+            '->',
+            [val],
+            [
+                'let*',
+                [
+                    [act, i64, [call, "rt_acr_current_actor"]],
+                    [idx, i64, [call, "rt_w1s_shm_call_begin", h, req, timeout_ms]]
+                ],
+                ['if', ['<', idx, 0], [ret, [nil]]],
+                [
+                    'let*',
+                    [
+                        [dl, i64, [call, "rt_w1s_shm_deadline", [sar, ['val->i64', timeout_ms], 3]]],
+                        [wst, i64, [call, "rt_w1s_shm_call_wait", idx, 256, -1]]
+                    ],
+                    [
+                        'if',
+                        ['and', ['==', wst, 0], ['>=', dl, 0]],
+                        [
+                            'let',
+                            [[job, i64, ['ptr->i64', [alloca, 128]]]],
+                            [store, i64, ['i64->ptr', job], 16, 20],
+                            [store, i64, ['i64->ptr', job], 24, idx],
+                            [store, i64, ['i64->ptr', job], 32, dl],
+                            [store, i64, ['i64->ptr', job], 40, 0],
+                            [store, i64, ['i64->ptr', job], 48, 0],
+                            [store, i64, ['i64->ptr', job], 56, 0],
+                            [store, i64, ['i64->ptr', job], 88, 0],
+                            ['call-void', "rt_acr_dio_submit_and_wait", act, job],
+                            ['set!', wst, [load, i64, ['i64->ptr', job], 56]]
+                        ]
+                    ],
+                    [tailcall, "rt_w1s_shm_call_finish", [sar, ['val->i64', h], 3], idx, wst]
+                ]
+            ]
         ]
     ].
 
@@ -3964,7 +4048,8 @@ xa_acr_dio_expected_sigs() ->
         ["rt_acr_io_proc_spawn", ["val"], ["val"]],
         ["rt_acr_io_proc_write", ["val", "val"], ["val"]],
         ["rt_acr_io_proc_read_line", ["val"], ["val"]],
-        ["rt_acr_io_proc_wait", ["val"], ["val"]]
+        ["rt_acr_io_proc_wait", ["val"], ["val"]],
+        ["rt_acr_io_shm_ring_call", ["val", "val", "val"], ["val"]]
     ].
 
 %% Extend fn-lbl-map with first-class ACR dirty I/O builtin closure mappings.
@@ -3999,7 +4084,12 @@ xa_acr_dio_bclo_fn_lbls(FnLblMap) ->
         _Th16
     ),
     _Th18 = xa_sb_put("__acr_b_sys_getcwd", ["rt_acr_io_sys_getcwd", "rt_acr_clo_io_sys_getcwd", 0], _Th17),
-    xa_sb_put("__acr_b_sys_readdir", ["rt_acr_io_sys_readdir", "rt_acr_clo_io_sys_readdir", 1], _Th18).
+    _Th19 = xa_sb_put("__acr_b_sys_readdir", ["rt_acr_io_sys_readdir", "rt_acr_clo_io_sys_readdir", 1], _Th18),
+    xa_sb_put(
+        "__acr_b_shm_ring_call",
+        ["rt_acr_io_shm_ring_call", "rt_acr_clo_io_shm_ring_call", 3],
+        _Th19
+    ).
 
 %% Construct the combined ACR runtime + dirty I/O manifest for compilation & verification.
 xa_acr_dio_combined_manifest() ->

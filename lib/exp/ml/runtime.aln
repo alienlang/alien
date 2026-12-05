@@ -628,15 +628,30 @@
   (def rt-start ((rt-bin str) (backend str)) -> (pair sym any) (!net !exec !try)
     (rt-start-args rt-bin backend nil))
 
+  ;; Exchanges req over the session's SHM ring, returning (ok . response) or (err . msg). A request over the ring
+  ;; capacity is refused without touching the ring. Any other failure (timeout, closed ring, dead daemon, poisoned
+  ;; handle) closes the ring handle first, so the session's SHM transport fails closed for good: a late response can
+  ;; never be returned as the answer to a later RPC, upload (wrong handle) or download (wrong tensor bytes).
+  (def- shm-call ((sess RtSession) (req str) (timeout-ms i64) (ctx str)) -> (pair sym any) (!net !try)
+    (let ((shm-h (rtsession-shm-handle sess)))
+      (if (fx> (len req) (rtsession-shm-cap sess))
+        (cons 'err (cat ctx ": request exceeds the SHM ring capacity"))
+        (let ((rr (xa-try (lambda () (shm-ring-call shm-h req timeout-ms)))))
+          (if (and (eq (at rr 0) 'ok) (stringp (at rr 1)))
+            (cons 'ok (at rr 1))
+            (let ((_cl (xa-try (lambda () (shm-ring-close shm-h)))))
+              (cons 'err (cat ctx ": shm call failed ("
+                              (if (eq (at rr 0) 'ok) "timeout, closed ring or dead daemon" (str (at rr 1)))
+                              "); SHM channel closed"))))))))
+
   ;; Sends one raw ASCII protocol line over SHM (when active) or AF_UNIX with an explicit timeout in ms.
   (def- rt-raw-rpc-timeout ((sess RtSession) (line str) (timeout-ms i64)) -> (pair sym any) (!net !try)
     (let ((shm-h (rtsession-shm-handle sess)))
       (if (fx> shm-h 0)
-        (let ((rr (xa-try (lambda () (shm-ring-call shm-h line timeout-ms)))))
-          (if (or (not (eq (at rr 0) 'ok)) (null (at rr 1)) (not (stringp (at rr 1))))
-            (cons 'err (cat "rt-raw-rpc: shm call failed: "
-                            (if (eq (at rr 0) 'ok) "timeout/closed" (str (at rr 1)))))
-            (cons 'ok (s/rstrip-nl (at rr 1)))))
+        (let ((rr (shm-call sess line timeout-ms "rt-raw-rpc")))
+          (if (eq (car rr) 'err)
+            rr
+            (cons 'ok (s/rstrip-nl (cdr rr)))))
         (let* ((n (len line))
                (wire (if (and (fx> n 0) (fx= (byte line (fx- n 1)) 10)) line (cat line "\n")))
                (fd (rtsession-sock sess))
@@ -841,15 +856,14 @@
       (cat (bytes-u32 (car u)) (bytes-u32 (cdr u)))))
 
   ;; Uploads raw bytes via binary zero-copy SHM framing (0x01 header), returning (ok . handle) or (err . msg).
-  (def- rt-upload-bytes-shm ((shm-h i64) (dt-code i64) (numel i64) (raw-str str)) -> (pair sym any) (!net !try)
+  (def- rt-upload-bytes-shm ((sess RtSession) (dt-code i64) (numel i64) (raw-str str)) -> (pair sym any) (!net !try)
     (let* ((hdr (cat (bytes-byte 1) (bytes-byte dt-code) (bytes-byte 0) (bytes-byte 0)
                      (shm-encode-u64-le numel)))
            (req (if (fx= (len raw-str) 0) hdr (cat hdr raw-str)))
-           (rr (xa-try (lambda () (shm-ring-call shm-h req 30000)))))
-      (if (or (not (eq (at rr 0) 'ok)) (null (at rr 1)) (not (stringp (at rr 1))))
-        (cons 'err (cat "rt-upload-bytes: shm call failed: "
-                        (if (eq (at rr 0) 'ok) "timeout/closed" (str (at rr 1)))))
-        (let ((resp (s/rstrip-nl (at rr 1))))
+           (rr (shm-call sess req 30000 "rt-upload-bytes")))
+      (if (eq (car rr) 'err)
+        rr
+        (let ((resp (s/rstrip-nl (cdr rr))))
           (cond
             ((s/starts-with resp "OK ")
              (parse-i64-res (sub resp 3 (len resp)) "rt-upload-bytes"))
@@ -876,7 +890,7 @@
                   (fx>= dt-code 0)
                   (fx>= numel 0)
                   (fx<= (fx+ 12 rlen) (fx- shm-cap 64)))
-             (rt-upload-bytes-shm shm-h dt-code numel raw-str))
+             (rt-upload-bytes-shm sess dt-code numel raw-str))
             ((fx<= rlen 256)
              (let ((cmd (if (fx= rlen 0)
                           (cat "UPLOAD_INLINE " dt-s " " (str numel))
@@ -952,11 +966,10 @@
       (if (and (fx> shm-h 0) (fx>= h 0))
         (let* ((req (cat (bytes-byte 2) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)
                          (shm-encode-u64-le h)))
-               (rr (xa-try (lambda () (shm-ring-call shm-h req 30000)))))
-          (if (or (not (eq (at rr 0) 'ok)) (null (at rr 1)) (not (stringp (at rr 1))))
-            (cons 'err (cat "rt-download-bytes: shm call failed: "
-                            (if (eq (at rr 0) 'ok) "timeout/closed" (str (at rr 1)))))
-            (let* ((resp (at rr 1))
+               (rr (shm-call sess req 30000 "rt-download-bytes")))
+          (if (eq (car rr) 'err)
+            rr
+            (let* ((resp (cdr rr))
                    (rlen (len resp)))
               (cond
                 ((and (fx>= rlen 12) (fx= (byte resp 0) 0))
