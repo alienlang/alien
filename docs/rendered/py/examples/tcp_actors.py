@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 10 fns, 1 structs | 7 effectful]
+# [Alien pure view (python) | 9 fns, 1 structs | 7 effectful]
 # effects: sys-exec=1, spawn=1
 from __future__ import annotations
 from dataclasses import dataclass
@@ -9,8 +9,6 @@ class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare sy
     def __repr__(self): return self.name
 _al_syms = {}
 def sym(s): return _al_syms.setdefault(s, _AlSym(s))
-def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
-def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
 def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
 def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float); returns True or None
     if a is b: return True
@@ -40,21 +38,25 @@ type Port = int
 # Integer vector payload transmitted inside TCP actor request messages.
 type PayloadVec = list[int]
 
-# Reply fields keep the doubled arbitrary-precision integer unconstrained by an i64 guard.
-type TcpReplyTuple = tuple[str, Any, int]
+# Reply fields carry the doubled value as an exact `int`, which no 61-bit `i64` guard would admit.
+type TcpReplyTuple = tuple[str, int, int]
+
+# Demo result list of the TcpOk fields. `(or sym int)` closes the union only because `int` is exact at
+# every width: the same union over `i64` would reject the BigInt this exchange carries.
+type TcpReplyList = list[str | int]
 
 # Message protocol ADT exchanged between the TCP server and client actor nodes.
-# The n/doubled payloads stay gradual any: the wire carries arbitrary-precision integers that an
+# The n/doubled payloads are exact `int`: the wire carries arbitrary-precision integers that an
 # i64 guard, and therefore any closed union over i64, would reject.
 @dataclass(frozen=True)
 class TcpReq:
-    n: Any
+    n: int
     values: PayloadVec
 
 @dataclass(frozen=True)
 class TcpOk:
     tag: str
-    doubled: Any
+    doubled: int
     count: int
 
 TcpMsg = TcpReq | TcpOk
@@ -69,14 +71,9 @@ type ExecResult = list[int | str]
 type ExecPid = Pid[ExecResult]
 
 # Pure 0-tag helpers
-# Guards server handling by accepting only exact integers (rejecting f64) paired with a vector payload.
-# local
-def valid_tcp_req_p(n, vals) -> bool:
-    return (numberp(n) and (al_bool((not f64p(n))) and vecp(vals)))
-
 # Builds the TcpOk reply carrying twice the received integer and the vector's element count.
 # local
-def build_tcp_reply(n, vals: PayloadVec) -> TcpMsg:
+def build_tcp_reply(n: int, vals: PayloadVec) -> TcpMsg:
     return TcpOk(sym("tcp-actors-ok"), (n * 2), al_len(vals))
 
 # Derives an adjacent (server-port, client-port) pair from a monotonic nanosecond timestamp.
@@ -87,8 +84,10 @@ def choose_ports(now: int) -> tuple[Port, Port]:
 
 # TCP / Actor shell functions
 # Listens as node 1, validates one TcpReq within 2 seconds, connects to node 2, and replies with TcpOk.
+# The shape test is inline rather than a typed helper: a peer can put any value on the wire (field guards
+# run at construction, not on receive), so a helper's `int` parameter guard would trap where this drops.
 # !caps: (!actors !net)
-def run_server(server_port: Port, client_port: Port):
+def run_server(server_port: Port, client_port: Port) -> bool:
     node_listen(1, server_port)
     __xar_msg = recv_timeout(2000)  # recv-match
     if __xar_msg is None:
@@ -96,10 +95,11 @@ def run_server(server_port: Port, client_port: Port):
     else:
         __xar_m = __xar_msg[1]
         match __xar_m:
-            case TcpReq(n, vals) if al_truthy(valid_tcp_req_p(n, vals)):
+            case TcpReq(n, vals) if (numberp(n) and (not f64p(n)) and vecp(vals)):
                 node_connect(2, "127.0.0.1", client_port)
                 peer: TcpPid = make_pid(2, 1)
-                return send(peer, build_tcp_reply(n, vals))
+                send(peer, build_tcp_reply(n, vals))
+                return True
             case _:
                 raise RuntimeError("Invalid actor request")
 
@@ -139,8 +139,8 @@ def call_client(f: Callable[[Port], TcpReplyTuple], server_port: Port) -> TcpRep
 
 # Background actor that launches a server command and forwards its exit tuple.
 # !caps: (!actors !exec)
-def spawn_server(parent: ExecPid, argv: list[str], server_port: Port, client_port: Port):
-    return send(
+def spawn_server(parent: ExecPid, argv: list[str], server_port: Port, client_port: Port) -> bool:
+    send(
         parent,
         sys_exec(
             append(
@@ -150,10 +150,11 @@ def spawn_server(parent: ExecPid, argv: list[str], server_port: Port, client_por
             ""
         )
     )
+    return True
 
 # Runs the loopback exchange with either a compiled server or an evaluator command prefix.
 # !caps: (!io !net !exec !actors)
-def demo_with_server(argv: list[str]) -> list[Any]:
+def demo_with_server(argv: list[str]) -> TcpReplyList:
     server_port, client_port = choose_ports(sys_time_ns())
     _ = node_listen(2, client_port)
     parent: ExecPid = self()
@@ -173,6 +174,6 @@ def demo_with_server(argv: list[str]) -> list[Any]:
 
 # Re-executes the current native program as the server, preserving the default demo entry point.
 # !caps: (!io !net !exec !actors)
-def demo() -> list[Any]:
+def demo() -> TcpReplyList:
     return demo_with_server([al_list_head_or(sys_argv(), "")])
 
