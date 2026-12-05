@@ -526,20 +526,37 @@ function acr_chaos__simWorldTrace(w) {
   return reverse(acr_chaos__simworldTraceRev(w));
 }
 
+/** Copy a named world with only the specified (:field expression) overrides. */
+// macro
+function acr_chaos__chaosWorldWith(w, ...changes) {
+  const field = ((key, keep) => {
+    const change = assoc(key, changes);
+    if (al_truthy(change)) {
+      return head(tail(change));
+    } else {
+      return keep;
+    }
+  });
+  return [
+    sym("make-simworld"),
+    field(sym(":now-ms"), [sym("simworld-now-ms"), w]),
+    field(sym(":step"), [sym("simworld-step"), w]),
+    field(sym(":next-seq"), [sym("simworld-next-seq"), w]),
+    field(sym(":rng"), [sym("simworld-rng"), w]),
+    field(sym(":cfg"), [sym("simworld-cfg"), w]),
+    field(sym(":queue"), [sym("simworld-queue"), w]),
+    field(sym(":partitions"), [sym("simworld-partitions"), w]),
+    field(sym(":crashed"), [sym("simworld-crashed"), w]),
+    field(sym(":clock-skew"), [sym("simworld-clock-skew"), w]),
+    field(sym(":trace-rev"), [sym("simworld-trace-rev"), w])
+  ];
+}
+
 /** Record control faults and dispatches without advancing the dispatch step. */
 // local
 /** @param {AcrChaos__SimWorld} w @param {string} kind @param {string} a @param {string} b @param {string} payload @returns {AcrChaos__SimWorld} */
 function acr_chaos__record(w, kind, a, b, payload) {
-  return acr_chaos__makeSimworld(
-    acr_chaos__simworldNowMs(w),
-    acr_chaos__simworldStep(w),
-    acr_chaos__simworldNextSeq(w),
-    acr_chaos__simworldRng(w),
-    acr_chaos__simworldCfg(w),
-    acr_chaos__simworldQueue(w),
-    acr_chaos__simworldPartitions(w),
-    acr_chaos__simworldCrashed(w),
-    acr_chaos__simworldClockSkew(w),
+  return acr_chaos__chaosWorldWith(w, _traceRev(
     cons(
       acr_chaos__makeTraceentry(
         acr_chaos__simworldStep(w),
@@ -551,42 +568,20 @@ function acr_chaos__record(w, kind, a, b, payload) {
       ),
       acr_chaos__simworldTraceRev(w)
     )
-  );
+  ));
 }
 
 /** Replace network partitions while retaining every other world component. */
 // local
 /** @param {AcrChaos__SimWorld} w @param {ReadonlyMap<string, boolean>} parts @returns {AcrChaos__SimWorld} */
 function acr_chaos__setParts(w, parts) {
-  return acr_chaos__makeSimworld(
-    acr_chaos__simworldNowMs(w),
-    acr_chaos__simworldStep(w),
-    acr_chaos__simworldNextSeq(w),
-    acr_chaos__simworldRng(w),
-    acr_chaos__simworldCfg(w),
-    acr_chaos__simworldQueue(w),
-    parts,
-    acr_chaos__simworldCrashed(w),
-    acr_chaos__simworldClockSkew(w),
-    acr_chaos__simworldTraceRev(w)
-  );
+  return acr_chaos__chaosWorldWith(w, _partitions(parts));
 }
 
 /** Set and trace local skew; it never changes the global scheduler's monotonic ordering. */
 /** @param {AcrChaos__SimWorld} w @param {string} node @param {bigint} skew @returns {AcrChaos__SimWorld} */
 function acr_chaos__simWorldSetSkew(w, node, skew) {
-  return acr_chaos__record(acr_chaos__makeSimworld(
-    acr_chaos__simworldNowMs(w),
-    acr_chaos__simworldStep(w),
-    acr_chaos__simworldNextSeq(w),
-    acr_chaos__simworldRng(w),
-    acr_chaos__simworldCfg(w),
-    acr_chaos__simworldQueue(w),
-    acr_chaos__simworldPartitions(w),
-    acr_chaos__simworldCrashed(w),
-    mapPut(acr_chaos__simworldClockSkew(w), node, skew),
-    acr_chaos__simworldTraceRev(w)
-  ), sym("skew"), node, node, al_str(skew));
+  return acr_chaos__record(acr_chaos__chaosWorldWith(w, _clockSkew(mapPut(acr_chaos__simworldClockSkew(w), node, skew))), sym("skew"), node, node, al_str(skew));
 }
 
 /** Local perceived time may be negative; positive overflow saturates at i64 max. */
@@ -656,18 +651,7 @@ function acr_chaos__nodeStatus(w, node, down) {
   );
   const seq = acr_chaos__simworldNextSeq(w);
   const kind = (al_truthy(down) ? sym("crash") : sym("restart"));
-  return acr_chaos__record(acr_chaos__makeSimworld(
-    acr_chaos__simworldNowMs(w),
-    acr_chaos__simworldStep(w),
-    (seq + 1n),
-    acr_chaos__simworldRng(w),
-    acr_chaos__simworldCfg(w),
-    acr_chaos__eventInsert(acr_chaos__makeSimevent(acr_chaos__simWorldNow(w), seq, kind, node, node, ""), q, null),
-    acr_chaos__simworldPartitions(w),
-    mapPut(acr_chaos__simworldCrashed(w), node, down),
-    acr_chaos__simworldClockSkew(w),
-    acr_chaos__simworldTraceRev(w)
-  ), kind, node, node, "");
+  return acr_chaos__record(acr_chaos__chaosWorldWith(w, _nextSeq((seq + 1n)), _queue(acr_chaos__eventInsert(acr_chaos__makeSimevent(acr_chaos__simWorldNow(w), seq, kind, node, node, ""), q, null)), _crashed(mapPut(acr_chaos__simworldCrashed(w), node, down))), kind, node, node, "");
 }
 
 /** Crash purges this node's timers; in-flight packets to other nodes retain their transport semantics. */
@@ -718,18 +702,7 @@ function acr_chaos__eventInsert(ev, q, acc) {
 // local
 /** @param {AcrChaos__SimWorld} w @param {readonly AcrChaos__SimEvent[]} q @param {AcrChaos__ChaosRng} rng @param {bigint} seq @returns {AcrChaos__SimWorld} */
 function acr_chaos__setQueue(w, q, rng, seq) {
-  return acr_chaos__makeSimworld(
-    acr_chaos__simworldNowMs(w),
-    acr_chaos__simworldStep(w),
-    seq,
-    rng,
-    acr_chaos__simworldCfg(w),
-    q,
-    acr_chaos__simworldPartitions(w),
-    acr_chaos__simworldCrashed(w),
-    acr_chaos__simworldClockSkew(w),
-    acr_chaos__simworldTraceRev(w)
-  );
+  return acr_chaos__chaosWorldWith(w, _nextSeq(seq), _rng(rng), _queue(q));
 }
 
 /**
@@ -754,19 +727,14 @@ function acr_chaos__sampleDelay(rng, cfg) {
   }
 }
 
-/** Enqueue a message at an absolute deadline with a fresh deterministic identity. */
+/** Queue a transport message or timer with a clamped deadline and a fresh sequence number. */
 // local
-/** @param {AcrChaos__SimWorld} w @param {string} a @param {string} b @param {string} payload @param {bigint} delay @param {AcrChaos__ChaosRng} rng @returns {AcrChaos__SimWorld} */
-function acr_chaos__enqueueMsg(w, a, b, payload, delay, rng) {
+/** @param {AcrChaos__SimWorld} w @param {string} kind @param {string} a @param {string} b @param {string} payload @param {bigint} delay @param {AcrChaos__ChaosRng} rng @returns {AcrChaos__SimWorld} */
+function acr_chaos__enqueueEvent(w, kind, a, b, payload, delay, rng) {
   const seq = acr_chaos__simworldNextSeq(w);
-  return acr_chaos__setQueue(w, acr_chaos__eventInsert(acr_chaos__makeSimevent(
-    acr_chaos__satAddNonneg(acr_chaos__simWorldNow(w), ((delay < 0n) ? 0n : delay)),
-    seq,
-    sym("msg"),
-    a,
-    b,
-    payload
-  ), acr_chaos__simworldQueue(w), null), rng, (seq + 1n));
+  const due = acr_chaos__satAddNonneg(acr_chaos__simWorldNow(w), ((delay < 0n) ? 0n : delay));
+  const ev = acr_chaos__makeSimevent(due, seq, kind, a, b, payload);
+  return acr_chaos__setQueue(w, acr_chaos__eventInsert(ev, acr_chaos__simworldQueue(w), null), rng, (seq + 1n));
 }
 
 /** Apply send-time faults and independently jitter duplicates; blocked sends are traced and consume no RNG draws. */
@@ -784,10 +752,10 @@ function acr_chaos__simWorldSend(w, a, b, payload) {
     } else {
       const delay = acr_chaos__sampleDelay(tail(drop), cfg);
       const dup = acr_chaos__chaosRngProb(tail(delay), acr_chaos__faultconfigDupPct(cfg));
-      const w1 = acr_chaos__enqueueMsg(w, a, b, payload, head(delay), tail(dup));
+      const w1 = acr_chaos__enqueueEvent(w, sym("msg"), a, b, payload, head(delay), tail(dup));
       if (al_truthy(head(dup))) {
         const d2 = acr_chaos__sampleDelay(tail(dup), cfg);
-        return acr_chaos__record(acr_chaos__enqueueMsg(w1, a, b, payload, head(d2), tail(d2)), sym("dup"), a, b, payload);
+        return acr_chaos__record(acr_chaos__enqueueEvent(w1, sym("msg"), a, b, payload, head(d2), tail(d2)), sym("dup"), a, b, payload);
       } else {
         return w1;
       }
@@ -801,15 +769,7 @@ function acr_chaos__simWorldScheduleTimer(w, delay, node, payload) {
   if (al_truthy(acr_chaos__chaosIsCrashed(w, node))) {
     return acr_chaos__record(w, sym("drop"), node, node, payload);
   } else {
-    const seq = acr_chaos__simworldNextSeq(w);
-    return acr_chaos__setQueue(w, acr_chaos__eventInsert(acr_chaos__makeSimevent(
-      acr_chaos__satAddNonneg(acr_chaos__simWorldNow(w), ((delay < 0n) ? 0n : delay)),
-      seq,
-      sym("timer"),
-      node,
-      node,
-      payload
-    ), acr_chaos__simworldQueue(w), null), acr_chaos__simworldRng(w), (seq + 1n));
+    return acr_chaos__enqueueEvent(w, sym("timer"), node, node, payload, delay, acr_chaos__simworldRng(w));
   }
 }
 
@@ -823,18 +783,7 @@ function acr_chaos__simWorldStep(w) {
     const ev = head(q);
     const atMs = acr_chaos__simeventDeliverMs(ev);
     const now = acr_chaos__simWorldNow(w);
-    const w1 = acr_chaos__makeSimworld(
-      ((atMs > now) ? atMs : now),
-      (acr_chaos__simworldStep(w) + 1n),
-      acr_chaos__simworldNextSeq(w),
-      acr_chaos__simworldRng(w),
-      acr_chaos__simworldCfg(w),
-      tail(q),
-      acr_chaos__simworldPartitions(w),
-      acr_chaos__simworldCrashed(w),
-      acr_chaos__simworldClockSkew(w),
-      acr_chaos__simworldTraceRev(w)
-    );
+    const w1 = acr_chaos__chaosWorldWith(w, _nowMs(((atMs > now) ? atMs : now)), _step((acr_chaos__simworldStep(w) + 1n)), _queue(tail(q)));
     const blocked = (
       (!(al_eq(acr_chaos__simeventKind(ev), sym("crash")) ||
         al_eq(acr_chaos__simeventKind(ev), sym("restart"))))
@@ -1514,12 +1463,21 @@ function acr_chaos__awaitAck(ref, expected) {
   }
 }
 
+/** Send a live proxy control command and await its correlated status acknowledgement. */
+// macro
+function acr_chaos__chaosProxyAckCall(proxy, command, status, ...args) {
+  return [
+    sym("let"),
+    [[sym("ref#"), [sym("fresh-ref")]]],
+    [sym("send"), proxy, cons(command, append(args, [sym("ref#"), [sym("self")]]))],
+    [sym("await-ack"), sym("ref#"), status]
+  ];
+}
+
 /** Register or replace a typed target; correlates the reply with a fresh monotonic ref. */
 /** @param {AcrChaos__ChaosProxyPid} proxy @param {string} name @param {AcrChaos__ChaosNodePid} target @caps (!io !actors) @returns {boolean} */
 function acr_chaos__chaosProxyRegister(proxy, name, target) {
-  const ref = acr_chaos__freshRef();
-  send(proxy, AcrChaos__ProxyRegister(name, target, ref, self()));
-  return acr_chaos__awaitAck(ref, sym("ok"));
+  return acr_chaos__chaosProxyAckCall(proxy, acr_chaos__proxyregister, sym("ok"), name, target);
 }
 
 /** Submit an envelope; true reflects runtime send invocation, not proxy liveness or target receipt. */
@@ -1532,33 +1490,25 @@ function acr_chaos__chaosProxySend(proxy, a, b, payload) {
 /** Acknowledge installation of a bidirectional live partition using a correlated ref. */
 /** @param {AcrChaos__ChaosProxyPid} proxy @param {string} a @param {string} b @caps (!io !actors) @returns {boolean} */
 function acr_chaos__chaosProxyPartition(proxy, a, b) {
-  const ref = acr_chaos__freshRef();
-  send(proxy, AcrChaos__ProxyPartition(a, b, ref, self()));
-  return acr_chaos__awaitAck(ref, sym("ok"));
+  return acr_chaos__chaosProxyAckCall(proxy, acr_chaos__proxypartition, sym("ok"), a, b);
 }
 
 /** Acknowledge installation of a one-way live partition (a -> b only) using a correlated ref. */
 /** @param {AcrChaos__ChaosProxyPid} proxy @param {string} a @param {string} b @caps (!io !actors) @returns {boolean} */
 function acr_chaos__chaosProxyPartitionOneway(proxy, a, b) {
-  const ref = acr_chaos__freshRef();
-  send(proxy, AcrChaos__ProxyPartitionOneway(a, b, ref, self()));
-  return acr_chaos__awaitAck(ref, sym("ok"));
+  return acr_chaos__chaosProxyAckCall(proxy, acr_chaos__proxypartitiononeway, sym("ok"), a, b);
 }
 
 /** Acknowledge healing both directed live links using a correlated ref. */
 /** @param {AcrChaos__ChaosProxyPid} proxy @param {string} a @param {string} b @caps (!io !actors) @returns {boolean} */
 function acr_chaos__chaosProxyHeal(proxy, a, b) {
-  const ref = acr_chaos__freshRef();
-  send(proxy, AcrChaos__ProxyHeal(a, b, ref, self()));
-  return acr_chaos__awaitAck(ref, sym("ok"));
+  return acr_chaos__chaosProxyAckCall(proxy, acr_chaos__proxyheal, sym("ok"), a, b);
 }
 
 /** Acknowledge healing a single directed live link (a -> b only) using a correlated ref. */
 /** @param {AcrChaos__ChaosProxyPid} proxy @param {string} a @param {string} b @caps (!io !actors) @returns {boolean} */
 function acr_chaos__chaosProxyHealOneway(proxy, a, b) {
-  const ref = acr_chaos__freshRef();
-  send(proxy, AcrChaos__ProxyHealOneway(a, b, ref, self()));
-  return acr_chaos__awaitAck(ref, sym("ok"));
+  return acr_chaos__chaosProxyAckCall(proxy, acr_chaos__proxyhealoneway, sym("ok"), a, b);
 }
 
 /** Read current counters via correlated ref; negative counters signal a control timeout. */
@@ -1585,8 +1535,6 @@ function acr_chaos__chaosProxyStats(proxy) {
 /** Stop drops outstanding delayed messages and acknowledges loop termination via correlated ref. */
 /** @param {AcrChaos__ChaosProxyPid} proxy @caps (!io !actors) @returns {boolean} */
 function acr_chaos__chaosProxyStop(proxy) {
-  const ref = acr_chaos__freshRef();
-  send(proxy, AcrChaos__ProxyStop(ref, self()));
-  return acr_chaos__awaitAck(ref, sym("stopped"));
+  return acr_chaos__chaosProxyAckCall(proxy, acr_chaos__proxystop, sym("stopped"));
 }
 

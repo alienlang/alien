@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 62 fns, 3 structs | 46 effectful]
+// [Alien pure view (rust) | 61 fns, 3 structs | 45 effectful]
 // effects: spawn=4
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -152,33 +152,18 @@ pub mod acr_cluster {
         broadcast_peers_loop(map_keys(peers), peers, msg)
     }
 
-    /// Demonitor every remote monitor ref stored in a string->ref map.
+    /// Retire monitor refs at shutdown, regardless of whether the index uses names or node IDs.
     // local
     // !caps: !actors
-    fn demonitor_str_refs(ks: Vec<String>, m: HashMap<String, i64>) -> bool {
-        if ks.is_none() {
+    fn demonitor_map_refs<K>(keys: Vec<K>, refs: HashMap<K, i64>) -> bool {
+        if keys.is_none() {
             true
         } else {
-            let k = head(ks);
-            if m.contains_key(k) {
-                demonitor(m.get(k));
+            let key = head(keys);
+            if refs.contains_key(key) {
+                demonitor(refs.get(key));
             }
-            demonitor_str_refs(tail(ks), m)
-        }
-    }
-
-    /// Demonitor every remote monitor ref stored in an i64->ref map.
-    // local
-    // !caps: !actors
-    fn demonitor_i64_refs(ks: Vec<i64>, m: HashMap<i64, i64>) -> bool {
-        if ks.is_none() {
-            true
-        } else {
-            let k = head(ks);
-            if m.contains_key(k) {
-                demonitor(m.get(k));
-            }
-            demonitor_i64_refs(tail(ks), m)
+            demonitor_map_refs(tail(keys), refs)
         }
     }
 
@@ -487,13 +472,24 @@ pub mod acr_cluster {
         } else if ((is_pair(__xar_m) && (head(__xar_m) == sym("cmd-stop")) && (is_pair(tail(__xar_m)) && tail(tail(__xar_m)).is_none())) &&
             (|reply_to| al_truthy(pidp(reply_to)))(head(tail(__xar_m)))) {
             let reply_to = head(tail(__xar_m));
-            demonitor_str_refs(map_keys(al_at(state, 2)), al_at(state, 2));
-            demonitor_i64_refs(map_keys(node_rmons), node_rmons);
+            demonitor_map_refs(map_keys(al_at(state, 2)), al_at(state, 2));
+            demonitor_map_refs(map_keys(node_rmons), node_rmons);
             reg_send(reply_to, vec![sym("stopped"), true]);
             sym("stopped")
         } else {
             reg_loop(my_nid, my_port, state, peers, peer_rmons, node_rmons, pending)
         }
+    }
+
+    /// Emit a registry request followed by a selective receive with the common five-second timeout.
+    /// The caller supplies the reply pattern, guard, and timeout fallback.
+    // macro
+    pub fn cluster_reg_rpc(cluster: Val, msg_form: Val, clause: Val, fallback: Val) -> Val {
+        vec![
+            sym("progn"),
+            vec![sym("send-wire"), vec![sym("clusternode-reg-pid"), cluster], msg_form],
+            vec![sym("recv-match"), clause, vec![vec![sym(":after"), 5000], fallback]]
+        ]
     }
 
     /// Start a local ACR distributed node listener on (node-id, port) and spawn its registry actor.
@@ -602,111 +598,35 @@ pub mod acr_cluster {
     /// Register target-pid under global cluster name, replicating to peers and monitoring target-pid for exit.
     // !caps: !actors
     pub fn cluster_register<M>(cluster: ClusterNode, name: String, target_pid: Pid<M>) -> bool {
-        send_wire(clusternode_reg_pid(cluster), vec![sym("cmd-register"), self_(), name, target_pid]);
-        let __xar_msg = recv_timeout(5000); // recv-match
-        match __xar_msg {
-            None => {
-                None
-            }
-            Some(__xar_m) => {
-                if ((is_pair(__xar_m) && (head(__xar_m) == sym("reg-ok")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) &&
-                    (|nm, ok| (nm == name))(head(tail(__xar_m)), head(tail(tail(__xar_m))))) {
-                    let nm = head(tail(__xar_m));
-                    let ok = head(tail(tail(__xar_m)));
-                    (!ok.is_none())
-                } else {
-                    None
-                }
-            }
-        }
+        cluster_reg_rpc(cluster, vec![sym("cmd-register"), self_(), name, target_pid], (vec![sym("reg-ok"), nm, ok])(_when, (nm == name), (!ok.is_none())), None)
     }
 
     /// Look up the live pid (local or remote) registered under name across the cluster, or return nil.
     // !caps: !actors
     pub fn cluster_whereis<M>(cluster: ClusterNode, name: String) -> Option<Pid<M>> {
-        send_wire(clusternode_reg_pid(cluster), vec![sym("cmd-whereis"), self_(), name]);
-        let __xar_msg = recv_timeout(5000); // recv-match
-        match __xar_msg {
-            None => {
-                None
-            }
-            Some(__xar_m) => {
-                if ((is_pair(__xar_m) && (head(__xar_m) == sym("whereis-reply")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) &&
-                    (|nm, res| (nm == name))(head(tail(__xar_m)), head(tail(tail(__xar_m))))) {
-                    let nm = head(tail(__xar_m));
-                    let res = head(tail(tail(__xar_m)));
-                    if al_truthy(pidp(res)) {
-                        res
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            }
-        }
+        cluster_reg_rpc(cluster, vec![sym("cmd-whereis"), self_(), name], (vec![sym("whereis-reply"), nm, res])(
+            _when,
+            (nm == name),
+            (if al_truthy(pidp(res)) { res } else { None })
+        ), None)
     }
 
     /// Remove name from the cluster registry and propagate unregistration to connected peers.
     // !caps: !actors
     pub fn cluster_unregister(cluster: ClusterNode, name: String) -> bool {
-        send_wire(clusternode_reg_pid(cluster), vec![sym("cmd-unregister"), self_(), name]);
-        let __xar_msg = recv_timeout(5000); // recv-match
-        match __xar_msg {
-            None => {
-                None
-            }
-            Some(__xar_m) => {
-                if ((is_pair(__xar_m) && (head(__xar_m) == sym("unreg-ok")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) &&
-                    (|nm, ok| (nm == name))(head(tail(__xar_m)), head(tail(tail(__xar_m))))) {
-                    let nm = head(tail(__xar_m));
-                    let ok = head(tail(tail(__xar_m)));
-                    (!ok.is_none())
-                } else {
-                    None
-                }
-            }
-        }
+        cluster_reg_rpc(cluster, vec![sym("cmd-unregister"), self_(), name], (vec![sym("unreg-ok"), nm, ok])(_when, (nm == name), (!ok.is_none())), None)
     }
 
     /// Return the list of currently connected live cluster node IDs (including this node).
     // !caps: !actors
     pub fn cluster_nodes(cluster: ClusterNode) -> Vec<i64> {
-        send_wire(clusternode_reg_pid(cluster), vec![sym("cmd-nodes"), self_()]);
-        let __xar_msg = recv_timeout(5000); // recv-match
-        match __xar_msg {
-            None => {
-                vec![clusternode_node_id(cluster)]
-            }
-            Some(__xar_m) => {
-                if (is_pair(__xar_m) && (head(__xar_m) == sym("nodes-reply")) && (is_pair(tail(__xar_m)) && tail(tail(__xar_m)).is_none())) {
-                    let ns = head(tail(__xar_m));
-                    ns
-                } else {
-                    None
-                }
-            }
-        }
+        cluster_reg_rpc(cluster, vec![sym("cmd-nodes"), self_()], (vec![sym("nodes-reply"), ns])(ns), vec![clusternode_node_id(cluster)])
     }
 
     /// Cleanly stop the local cluster registry actor and cancel its active remote monitors.
     // !caps: !actors
     pub fn cluster_stop(cluster: ClusterNode) -> bool {
-        send_wire(clusternode_reg_pid(cluster), vec![sym("cmd-stop"), self_()]);
-        let __xar_msg = recv_timeout(5000); // recv-match
-        match __xar_msg {
-            None => {
-                None
-            }
-            Some(__xar_m) => {
-                if (is_pair(__xar_m) && (head(__xar_m) == sym("stopped")) && (is_pair(tail(__xar_m)) && tail(tail(__xar_m)).is_none())) {
-                    let ok = head(tail(__xar_m));
-                    (!ok.is_none())
-                } else {
-                    None
-                }
-            }
-        }
+        cluster_reg_rpc(cluster, vec![sym("cmd-stop"), self_()], (vec![sym("stopped"), ok])((!ok.is_none())), None)
     }
 
     /// Reverse the low four bytes for big-endian frame lengths using one word read or write.
@@ -867,6 +787,12 @@ pub mod acr_cluster {
         tls_frame_in_buffer(conn, tls_frame_deadline(timeout_ms), head(cursor), tail(cursor), 16)
     }
 
+    /// Close a TLS connection and yield nil on terminal frame or RPC failures.
+    // macro
+    pub fn tls_close_nil(conn: Val) -> Val {
+        vec![sym("progn"), vec![sym("tls/acr-tls-close"), conn], None]
+    }
+
     /// Write one length-prefixed frame ([u32-be len][payload], max 4 MiB) over TLS 1.3.
     /// Packs header and payload into minimum TLS records so each frame avoids extra record crypto/syscalls.
     /// Returning nil is always terminal and closes the underlying socket (including >4 MiB errors).
@@ -875,8 +801,7 @@ pub mod acr_cluster {
     fn tls_write_frame(conn: tls::Tlsconnection, payload: String) -> Option<tls::Tlsconnection> {
         let plen = payload.len();
         if ((plen < 0) || (plen > 4194304)) {
-            tls::acr_tls_close(conn);
-            None
+            tls_close_nil(conn)
         } else {
             tls::acr_tls_write(conn, concat(bytes_u32(tls_swap_u32(plen)), payload))
         }
@@ -900,8 +825,7 @@ pub mod acr_cluster {
                 })
             );
             if (!(vecp(hr) && al_eq(al_at(hr, 0), sym("ok")) && stringp(al_at(hr, 1)))) {
-                tls::acr_tls_close(conn1);
-                None
+                tls_close_nil(conn1)
             } else {
                 let resp: String = al_at(hr, 1);
                 let conn2 = tls_write_frame(conn1, resp);
@@ -1269,16 +1193,14 @@ pub mod acr_cluster {
             } else {
                 let fr = tls_read_frame(conn1, timeout_ms, cons("", 0));
                 if fr.is_none() {
-                    tls::acr_tls_close(conn1);
-                    None
+                    tls_close_nil(conn1)
                 } else {
                     let data = tail(fr);
                     let cursor = tail(data);
                     if (head(cursor) == "") {
                         cons(head(fr), head(data))
                     } else {
-                        tls::acr_tls_close(head(fr));
-                        None
+                        tls_close_nil(head(fr))
                     }
                 }
             }

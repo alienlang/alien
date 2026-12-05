@@ -479,6 +479,19 @@ func supCheckStrategy(strategy AlSym) AlSym {
 	}
 }
 
+// Build a typed parent notice as cons cells, preserving the wire order without a runtime builder.
+// macro
+func supSendNotice(parent any, tag any, fields ...any) any {
+	cells := func(loop any, xs any, acc any) any {
+		if (xs == nil) {
+			return acc
+		} else {
+			return loop(loop, alTail(xs), []any{alSym("cons"), alHead(xs), acc})
+		}
+	}
+	return []any{alSym("send"), parent, []any{alSym("cons"), tag, cells(cells, reverse(fields), nil)}}
+}
+
 // Main supervisor event loop supporting one-for-one, one-for-all, rest-for-one, and sliding restart intensity.
 // Parent notices are consed so every element checks against the typed SupNotice handle protocol.
 // local
@@ -487,7 +500,7 @@ func supLoop[I any, R any](parent AlPid[SupNotice], strategy AlSym, children []C
 	msg := recv()
 	if alEq(msg, alSym("stop")) {
 		supKillAll(reverse(children))
-		send(parent, alCons(alSym("sup-stopped"), alCons(self(), nil)))
+		supSendNotice(parent, alSym("sup-stopped"), self())
 		return alSym("stopped")
 	} else if (!pairp(msg)) {
 		return supLoop(parent, strategy, children, restartTs, maxRestarts, windowNs)
@@ -517,7 +530,7 @@ func supLoop[I any, R any](parent AlPid[SupNotice], strategy AlSym, children []C
 					childPid := alAt(entry, 0)
 					cid := alAt(entry, 1)
 					if alEq(reason, alSym("normal")) {
-						send(parent, alCons(alSym("child-done"), alCons(cid, alCons(childPid, nil))))
+						supSendNotice(parent, alSym("child-done"), cid, childPid)
 						return supLoop(parent, strategy, supRevAppend(prefixRev, suffix), restartTs, maxRestarts, windowNs)
 					} else {
 						now := sysTimeNs()
@@ -525,26 +538,21 @@ func supLoop[I any, R any](parent AlPid[SupNotice], strategy AlSym, children []C
 						recentCount := alLen(recent)
 						if (recentCount > maxRestarts) {
 							supKillAll(supRevAppend(suffix, prefixRev))
-							send(
-								parent,
-								alCons(alSym("sup-max-restarts"), alCons(cid, alCons(childPid, alCons(alWrap((recentCount - 1)), nil)))),
-							)
+							supSendNotice(parent, alSym("sup-max-restarts"), cid, childPid, alWrap((recentCount - 1)))
 							return alSym("max-restarts")
-						} else if alEq(strategy, alSym("one-for-all")) {
-							_kill := supKillAll(supRevAppend(suffix, prefixRev))
-							nextChildren := supRespawnAll(children, nil)
-							send(
+						} else if (alEq(strategy, alSym("one-for-all")) || alEq(strategy, alSym("rest-for-one"))) {
+							wholeP := alEq(strategy, alSym("one-for-all"))
+							victims := func() any { if alTruthy(wholeP) { return supRevAppend(suffix, prefixRev) }; return reverse(suffix) }()
+							_kill := supKillAll(victims)
+							nextChildren := func() any { if alTruthy(wholeP) { return supRespawnAll(children, nil) }; return supRevAppend(prefixRev, supRespawnAll(alCons(entry, suffix), nil)) }()
+							supSendNotice(
 								parent,
-								alCons(alSym("children-restarted"), alCons(strategy, alCons(cid, alCons(childPid, alCons(supChildSummary(nextChildren, nil), alCons(recentCount, nil)))))),
-							)
-							return supLoop(parent, strategy, nextChildren, recent, maxRestarts, windowNs)
-						} else if alEq(strategy, alSym("rest-for-one")) {
-							_kill := supKillAll(reverse(suffix))
-							restarted := supRespawnAll(alCons(entry, suffix), nil)
-							nextChildren := supRevAppend(prefixRev, restarted)
-							send(
-								parent,
-								alCons(alSym("children-restarted"), alCons(strategy, alCons(cid, alCons(childPid, alCons(supChildSummary(nextChildren, nil), alCons(recentCount, nil)))))),
+								alSym("children-restarted"),
+								strategy,
+								cid,
+								childPid,
+								supChildSummary(nextChildren, nil),
+								recentCount,
 							)
 							return supLoop(parent, strategy, nextChildren, recent, maxRestarts, windowNs)
 						} else {
@@ -552,10 +560,7 @@ func supLoop[I any, R any](parent AlPid[SupNotice], strategy AlSym, children []C
 							newPid := supSpawnChild(spec)
 							newEntry := []any{newPid, cid, spec}
 							nextChildren := supRevAppend(prefixRev, alCons(newEntry, suffix))
-							send(
-								parent,
-								alCons(alSym("child-restarted"), alCons(cid, alCons(childPid, alCons(newPid, alCons(recentCount, nil))))),
-							)
+							supSendNotice(parent, alSym("child-restarted"), cid, childPid, newPid, recentCount)
 							return supLoop(parent, strategy, nextChildren, recent, maxRestarts, windowNs)
 						}
 					}
@@ -576,7 +581,7 @@ func supLoop[I any, R any](parent AlPid[SupNotice], strategy AlSym, children []C
 				if alTruthy(pidp(replyTo)) {
 					send(replyTo, []any{alSym("sup-stopped"), self()})
 				} else {
-					send(parent, alCons(alSym("sup-stopped"), alCons(self(), nil)))
+					supSendNotice(parent, alSym("sup-stopped"), self())
 				}
 			}
 			return alSym("stopped")
@@ -603,10 +608,7 @@ func supEntry[I any, R any](parent AlPid[SupNotice], strategy AlSym, childSpecs 
 	}()
 	windowNs := alWrap((winSec * 1000000000))
 	children := supSpawnAll(childSpecs, nil)
-	send(
-		parent,
-		alCons(alSym("sup-ready"), alCons(self(), alCons(supChildSummary(children, nil), nil))),
-	)
+	supSendNotice(parent, alSym("sup-ready"), self(), supChildSummary(children, nil))
 	return supLoop(parent, strategy, children, nil, maxRestarts, windowNs)
 }
 

@@ -388,94 +388,60 @@ def acr_ets__ets_flush_stale() -> bool:
             case AcrEts__EtsReplyErr(_, _):
                 return acr_ets__ets_flush_stale()
 
+# Emit a scalar shard call with a fresh ref, matching only its reply and optional error.
+# macro
+def acr_ets__ets_key_rpc(tbl, key, command, args, reply, field, error_reply):
+    guard = [sym("fx="), sym("r2#"), sym("ref#")]
+    pat = ([reply, sym("r2#"), field] if al_truthy(field) else [reply, sym("r2#")])
+    ok = [pat, sym(":when"), guard, (field if al_truthy(field) else True)]
+    timeout = [[sym(":after"), [sym("ets-wait-ms")]], None]
+    clauses = (
+        [ok, [[error_reply, sym("r2#"), sym("_")], sym(":when"), guard, None], timeout]
+        if al_truthy(error_reply)
+        else [ok, timeout]
+    )
+    return [
+        sym("progn"),
+        [sym("ets-flush-stale")],
+        [
+            sym("let*"),
+            [
+                [[sym("me#"), [sym("pid"), sym("etsshardreply")]], [sym("self")]],
+                [sym("ref#"), [sym("sys-time-ns")]]
+            ],
+            [
+                sym("send"),
+                [sym("ets-shard-for"), tbl, key],
+                cons(command, cons(key, append(args, [sym("me#"), sym("ref#"), [sym("ets-deadline")]])))
+            ],
+            cons(sym("recv-match"), clauses)
+        ]
+    ]
+
 # Insert or update a key-value pair in the sharded ETS table.
 # !caps: (!io !actors)
 def acr_ets__ets_put(tbl: AcrEts__EtsTable, key: str, val: str) -> bool:
-    acr_ets__ets_flush_stale()
-    me: Pid[AcrEts__EtsShardReply] = self()
-    ref = sys_time_ns()
-    send(
-        acr_ets__ets_shard_for(tbl, key),
-        AcrEts__EtsCmdPut(key, val, me, ref, acr_ets__ets_deadline())
-    )
-    __xar_msg = recv_timeout(acr_ets__ets_wait_ms())  # recv-match
-    if __xar_msg is None:
-        return None
-    else:
-        __xar_m = __xar_msg[1]
-        match __xar_m:
-            case AcrEts__EtsReplyOk(r2) if al_num_eq(r2, ref):
-                return True
+    return acr_ets__ets_key_rpc(tbl, key, acr_ets__etscmdput, val(), acr_ets__etsreplyok, None, None)
 
 # Retrieve the value for a key, or nil if absent.
 # !caps: (!io !actors)
 def acr_ets__ets_get(tbl: AcrEts__EtsTable, key: str) -> str | None:
-    acr_ets__ets_flush_stale()
-    me: Pid[AcrEts__EtsShardReply] = self()
-    ref = sys_time_ns()
-    send(acr_ets__ets_shard_for(tbl, key), AcrEts__EtsCmdGet(key, me, ref, acr_ets__ets_deadline()))
-    __xar_msg = recv_timeout(acr_ets__ets_wait_ms())  # recv-match
-    if __xar_msg is None:
-        return None
-    else:
-        __xar_m = __xar_msg[1]
-        match __xar_m:
-            case AcrEts__EtsReplyVal(r2, val) if al_num_eq(r2, ref):
-                return val
+    return acr_ets__ets_key_rpc(tbl, key, acr_ets__etscmdget, None, acr_ets__etsreplyval, val, None)
 
 # Check whether a key exists in the sharded ETS table.
 # !caps: (!io !actors)
 def acr_ets__ets_has(tbl: AcrEts__EtsTable, key: str) -> bool:
-    acr_ets__ets_flush_stale()
-    me: Pid[AcrEts__EtsShardReply] = self()
-    ref = sys_time_ns()
-    send(acr_ets__ets_shard_for(tbl, key), AcrEts__EtsCmdHas(key, me, ref, acr_ets__ets_deadline()))
-    __xar_msg = recv_timeout(acr_ets__ets_wait_ms())  # recv-match
-    if __xar_msg is None:
-        return None
-    else:
-        __xar_m = __xar_msg[1]
-        match __xar_m:
-            case AcrEts__EtsReplyBool(r2, flag) if al_num_eq(r2, ref):
-                return flag
+    return acr_ets__ets_key_rpc(tbl, key, acr_ets__etscmdhas, None, acr_ets__etsreplybool, flag, None)
 
 # Delete a key from the sharded ETS table.
 # !caps: (!io !actors)
 def acr_ets__ets_del(tbl: AcrEts__EtsTable, key: str) -> bool:
-    acr_ets__ets_flush_stale()
-    me: Pid[AcrEts__EtsShardReply] = self()
-    ref = sys_time_ns()
-    send(acr_ets__ets_shard_for(tbl, key), AcrEts__EtsCmdDel(key, me, ref, acr_ets__ets_deadline()))
-    __xar_msg = recv_timeout(acr_ets__ets_wait_ms())  # recv-match
-    if __xar_msg is None:
-        return None
-    else:
-        __xar_m = __xar_msg[1]
-        match __xar_m:
-            case AcrEts__EtsReplyOk(r2) if al_num_eq(r2, ref):
-                return True
+    return acr_ets__ets_key_rpc(tbl, key, acr_ets__etscmddel, None, acr_ets__etsreplyok, None, None)
 
-# Atomically add delta to a decimal counter key, returning the new value, or nil when the stored
-# value is not a decimal fixnum, the result would leave the fixnum range, or the call timed out.
+# Atomically add delta to a decimal counter key, returning nil on invalid input, overflow or timeout.
 # !caps: (!io !actors)
 def acr_ets__ets_update_counter(tbl: AcrEts__EtsTable, key: str, delta: int) -> int | None:
-    acr_ets__ets_flush_stale()
-    me: Pid[AcrEts__EtsShardReply] = self()
-    ref = sys_time_ns()
-    send(
-        acr_ets__ets_shard_for(tbl, key),
-        AcrEts__EtsCmdUpdateCounter(key, delta, me, ref, acr_ets__ets_deadline())
-    )
-    __xar_msg = recv_timeout(acr_ets__ets_wait_ms())  # recv-match
-    if __xar_msg is None:
-        return None
-    else:
-        __xar_m = __xar_msg[1]
-        match __xar_m:
-            case AcrEts__EtsReplyInt(r2, val) if al_num_eq(r2, ref):
-                return val
-            case AcrEts__EtsReplyErr(r2, _) if al_num_eq(r2, ref):
-                return None
+    return acr_ets__ets_key_rpc(tbl, key, acr_ets__etscmdupdatecounter, delta(), acr_ets__etsreplyint, val, acr_ets__etsreplyerr)
 
 # Group keys by shard; a read does not need to preserve input order.
 # local

@@ -426,6 +426,19 @@ function acr_supervisor__supCheckStrategy(strategy) {
   }
 }
 
+/** Build a typed parent notice as cons cells, preserving the wire order without a runtime builder. */
+// macro
+function acr_supervisor__supSendNotice(parent, tag, ...fields) {
+  const cells = ((loop, xs, acc) => {
+    if ((xs === null)) {
+      return acc;
+    } else {
+      return loop(loop, tail(xs), [sym("cons"), head(xs), acc]);
+    }
+  });
+  return [sym("send"), parent, [sym("cons"), tag, cells(cells, reverse(fields), null)]];
+}
+
 /**
  * Main supervisor event loop supporting one-for-one, one-for-all, rest-for-one, and sliding restart intensity.
  * Parent notices are consed so every element checks against the typed SupNotice handle protocol.
@@ -436,7 +449,7 @@ function acr_supervisor__supLoop(parent, strategy, children, restartTs, maxResta
   const msg = recv();
   if (al_eq(msg, sym("stop"))) {
     acr_supervisor__supKillAll(reverse(children));
-    send(parent, cons(sym("sup-stopped"), cons(self(), null)));
+    acr_supervisor__supSendNotice(parent, sym("sup-stopped"), self());
     return sym("stopped");
   } else if ((!pairp(msg))) {
     return acr_supervisor__supLoop(parent, strategy, children, restartTs, maxRestarts, windowNs);
@@ -466,7 +479,7 @@ function acr_supervisor__supLoop(parent, strategy, children, restartTs, maxResta
           const childPid = al_at(entry, 0n);
           const cid = al_at(entry, 1n);
           if (al_eq(reason, sym("normal"))) {
-            send(parent, cons(sym("child-done"), cons(cid, cons(childPid, null))));
+            acr_supervisor__supSendNotice(parent, sym("child-done"), cid, childPid);
             return acr_supervisor__supLoop(parent, strategy, acr_supervisor__supRevAppend(prefixRev, suffix), restartTs, maxRestarts, windowNs);
           } else {
             const now = sysTimeNs();
@@ -474,55 +487,25 @@ function acr_supervisor__supLoop(parent, strategy, children, restartTs, maxResta
             const recentCount = al_len(recent);
             if ((recentCount > maxRestarts)) {
               acr_supervisor__supKillAll(acr_supervisor__supRevAppend(suffix, prefixRev));
-              send(
-                parent,
-                cons(sym("sup-max-restarts"), cons(cid, cons(childPid, cons(al_wrap((recentCount - 1n)), null))))
-              );
+              acr_supervisor__supSendNotice(parent, sym("sup-max-restarts"), cid, childPid, al_wrap((recentCount - 1n)));
               return sym("max-restarts");
-            } else if (al_eq(strategy, sym("one-for-all"))) {
-              const _kill = acr_supervisor__supKillAll(acr_supervisor__supRevAppend(suffix, prefixRev));
-              const nextChildren = acr_supervisor__supRespawnAll(children, null);
-              send(
-                parent,
-                cons(
-                  sym("children-restarted"),
-                  cons(
-                    strategy,
-                    cons(
-                      cid,
-                      cons(childPid, cons(acr_supervisor__supChildSummary(nextChildren, null), cons(recentCount, null)))
-                    )
-                  )
-                )
+            } else if ((al_eq(strategy, sym("one-for-all")) || al_eq(strategy, sym("rest-for-one")))) {
+              const wholeP = al_eq(strategy, sym("one-for-all"));
+              const victims = (al_truthy(wholeP) ? acr_supervisor__supRevAppend(suffix, prefixRev) : reverse(suffix));
+              const _kill = acr_supervisor__supKillAll(victims);
+              const nextChildren = (
+                al_truthy(wholeP)
+                  ? acr_supervisor__supRespawnAll(children, null)
+                  : acr_supervisor__supRevAppend(prefixRev, acr_supervisor__supRespawnAll(cons(entry, suffix), null))
               );
-              return acr_supervisor__supLoop(parent, strategy, nextChildren, recent, maxRestarts, windowNs);
-            } else if (al_eq(strategy, sym("rest-for-one"))) {
-              const _kill = acr_supervisor__supKillAll(reverse(suffix));
-              const restarted = acr_supervisor__supRespawnAll(cons(entry, suffix), null);
-              const nextChildren = acr_supervisor__supRevAppend(prefixRev, restarted);
-              send(
-                parent,
-                cons(
-                  sym("children-restarted"),
-                  cons(
-                    strategy,
-                    cons(
-                      cid,
-                      cons(childPid, cons(acr_supervisor__supChildSummary(nextChildren, null), cons(recentCount, null)))
-                    )
-                  )
-                )
-              );
+              acr_supervisor__supSendNotice(parent, sym("children-restarted"), strategy, cid, childPid, acr_supervisor__supChildSummary(nextChildren, null), recentCount);
               return acr_supervisor__supLoop(parent, strategy, nextChildren, recent, maxRestarts, windowNs);
             } else {
               const spec = al_at(entry, 2n);
               const newPid = acr_supervisor__supSpawnChild(spec);
               const newEntry = [newPid, cid, spec];
               const nextChildren = acr_supervisor__supRevAppend(prefixRev, cons(newEntry, suffix));
-              send(
-                parent,
-                cons(sym("child-restarted"), cons(cid, cons(childPid, cons(newPid, cons(recentCount, null)))))
-              );
+              acr_supervisor__supSendNotice(parent, sym("child-restarted"), cid, childPid, newPid, recentCount);
               return acr_supervisor__supLoop(parent, strategy, nextChildren, recent, maxRestarts, windowNs);
             }
           }
@@ -543,7 +526,7 @@ function acr_supervisor__supLoop(parent, strategy, children, restartTs, maxResta
         if (al_truthy(pidp(replyTo))) {
           send(replyTo, [sym("sup-stopped"), self()]);
         } else {
-          send(parent, cons(sym("sup-stopped"), cons(self(), null)));
+          acr_supervisor__supSendNotice(parent, sym("sup-stopped"), self());
         }
       }
       return sym("stopped");
@@ -564,10 +547,7 @@ function acr_supervisor__supEntry(parent, strategy, childSpecs, maxRestarts, max
   const winSec = ((maxSeconds < 1n) ? 1n : ((maxSeconds > 1000000000n) ? 1000000000n : maxSeconds));
   const windowNs = al_wrap((winSec * 1000000000n));
   const children = acr_supervisor__supSpawnAll(childSpecs, null);
-  send(
-    parent,
-    cons(sym("sup-ready"), cons(self(), cons(acr_supervisor__supChildSummary(children, null), null)))
-  );
+  acr_supervisor__supSendNotice(parent, sym("sup-ready"), self(), acr_supervisor__supChildSummary(children, null));
   return acr_supervisor__supLoop(parent, strategy, children, null, maxRestarts, windowNs);
 }
 
