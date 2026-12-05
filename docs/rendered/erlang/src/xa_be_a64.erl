@@ -40996,8 +40996,9 @@ xa_be_a64_emit_darwin_main(EntryFnLbl, TgtDesc) ->
         _Th11_1 = xa_be_a64_emit_add_off_onto(29, 31, 16, 17, _Th10_2),
         _Th12 = al_cons(['str-x', 31, 29, 0], _Th11_1),
         _Th13 = al_cons(['stur-x', 31, 29, -8], _Th12),
-        _Th14 = al_cons([bl, "xa_init_program"], _Th13),
-        al_cons([bl, "rt_freeze_const_globals"], _Th14)
+        _Th14 = al_cons([bl, "rt_sigaction_ign_pipe"], _Th13),
+        _Th15 = al_cons([bl, "xa_init_program"], _Th14),
+        al_cons([bl, "rt_freeze_const_globals"], _Th15)
     end,
     A5b = case (is_list(EntryFnLbl) andalso (al_len(EntryFnLbl) > 0)) of
         true -> al_cons([bl, EntryFnLbl], A5);

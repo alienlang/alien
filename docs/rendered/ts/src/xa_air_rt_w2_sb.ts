@@ -2251,25 +2251,90 @@ export function xaAirRtW2sJitHelpers(): unknown {
             [sym("ret"), 0n, 0n, 0n, 0n]
           ],
           [
-            sym("let"),
+            sym("impl"),
             [
+              sym("darwin"),
               [
-                sym("chunks"),
-                sym("val"),
-                [sym("load"), sym("val"), [sym("i64->ptr"), [sym("-"), sym("cur"), 1n]], 8n]
+                sym("let"),
+                [
+                  [sym("mj"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("base")], 33554344n]],
+                  [
+                    sym("chunks"),
+                    sym("val"),
+                    [sym("load"), sym("val"), [sym("i64->ptr"), [sym("-"), sym("cur"), 1n]], 8n]
+                  ]
+                ],
+                [
+                  sym("if"),
+                  [sym("and"), [sym("!="), sym("mj"), 0n], [sym("u<"), sym("code"), 33488896n]],
+                  [
+                    sym("if"),
+                    [
+                      sym("!="),
+                      [
+                        sym("sys"),
+                        sym("mmap"),
+                        [sym("+"), sym("base"), sym("code")],
+                        [sym("-"), 33488896n, sym("code")],
+                        3n,
+                        50n,
+                        -1n,
+                        0n
+                      ],
+                      [sym("+"), sym("base"), sym("code")]
+                    ],
+                    [sym("ret"), 0n, 0n, 0n, 0n]
+                  ]
+                ],
+                [sym("call-void"), "rt_pal_jit_write_protect", 1n],
+                [
+                  sym("let"),
+                  [
+                    [
+                      sym("urc"),
+                      sym("i64"),
+                      [sym("call"), "rt_w2s_unpack_chunks", sym("base"), sym("chunks"), sym("end")]
+                    ]
+                  ],
+                  [sym("call-void"), "rt_pal_jit_write_protect", 0n],
+                  [sym("if"), [sym("!="), sym("urc"), 0n], [sym("ret"), 0n, 0n, 0n, 0n]]
+                ],
+                [sym("call-void"), "rt_pal_jit_icache_invalidate", sym("base"), sym("code")],
+                [
+                  sym("if"),
+                  [sym("=="), sym("mj"), 0n],
+                  [
+                    sym("if"),
+                    [sym("<"), [sym("sys"), sym("mprotect"), sym("base"), sym("code"), 5n], 0n],
+                    [sym("ret"), 0n, 0n, 0n, 0n]
+                  ]
+                ]
               ]
             ],
             [
-              sym("if"),
-              [sym("!="), [sym("call"), "rt_w2s_unpack_chunks", sym("base"), sym("chunks"), sym("end")], 0n],
-              [sym("ret"), 0n, 0n, 0n, 0n]
+              sym("portable"),
+              [
+                sym("let"),
+                [
+                  [
+                    sym("chunks"),
+                    sym("val"),
+                    [sym("load"), sym("val"), [sym("i64->ptr"), [sym("-"), sym("cur"), 1n]], 8n]
+                  ]
+                ],
+                [
+                  sym("if"),
+                  [sym("!="), [sym("call"), "rt_w2s_unpack_chunks", sym("base"), sym("chunks"), sym("end")], 0n],
+                  [sym("ret"), 0n, 0n, 0n, 0n]
+                ]
+              ],
+              [sym("icache-flush"), sym("base"), sym("code")],
+              [
+                sym("if"),
+                [sym("<"), [sym("sys"), sym("mprotect"), sym("base"), sym("code"), 5n], 0n],
+                [sym("ret"), 0n, 0n, 0n, 0n]
+              ]
             ]
-          ],
-          [sym("icache-flush"), sym("base"), sym("code")],
-          [
-            sym("if"),
-            [sym("<"), [sym("sys"), sym("mprotect"), sym("base"), sym("code"), 5n], 0n],
-            [sym("ret"), 0n, 0n, 0n, 0n]
           ],
           [sym("store"), sym("i64"), [sym("i64->ptr"), sym("base")], 33554408n, sym("roots_lo")],
           [sym("store"), sym("i64"), [sym("i64->ptr"), sym("base")], 33554416n, sym("roots_hi")],
@@ -2284,6 +2349,38 @@ export function xaAirRtW2sJitHelpers(): unknown {
       sym("->"),
       [sym("i64")],
       [sym("attrs"), sym("noguard")],
+      [
+        sym("impl"),
+        [
+          sym("darwin"),
+          [
+            sym("let"),
+            [[sym("mj"), sym("i64"), [sym("call"), "rt_pal_jit_alloc", 33554432n]]],
+            [
+              sym("if"),
+              [sym("and"), [sym(">"), sym("mj"), 0n], [sym("u<="), sym("mj"), -4096n]],
+              [
+                sym("progn"),
+                [
+                  sym("if"),
+                  [
+                    sym("=="),
+                    [sym("sys"), sym("mmap"), [sym("+"), sym("mj"), 33488896n], 65536n, 3n, 50n, -1n, 0n],
+                    [sym("+"), sym("mj"), 33488896n]
+                  ],
+                  [
+                    sym("progn"),
+                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("mj")], 33554344n, 1n],
+                    [sym("ret"), sym("mj")]
+                  ]
+                ],
+                [sym("sys-void"), sym("munmap"), sym("mj"), 33554432n]
+              ]
+            ]
+          ]
+        ],
+        [sym("portable")]
+      ],
       [
         sym("if"),
         [sym("=="), [sym("arch-id")], 0n],
