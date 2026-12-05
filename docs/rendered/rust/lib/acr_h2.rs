@@ -1791,8 +1791,9 @@ pub mod acr_h2 {
 
     /// Actor loop backing a closure-based pluggable H2Transport; only the owns-close actor invokes cfn
     /// so the underlying descriptor is closed exactly once.
+    /// The !e parameter publishes the closures' capabilities, so each call is statically effect-checked.
     // local
-    // !caps: (!io !actors !dyn)
+    // !caps: (!io !actors !e)
     fn h2_closure_tr_loop(rfn: impl Fn(i64, i64) -> Option<String>, wfn: impl Fn(String, i64) -> Option<i64>, cfn: impl Fn() -> bool, owns_close: bool) -> Symbol {
         let tself = self_();
         let __xar_msg = recv(); // recv-match
@@ -1816,7 +1817,7 @@ pub mod acr_h2 {
     }
 
     /// Construct a full-duplex pluggable H2Transport from read, write, and close closures (e.g. TLS 1.3 ALPN h2).
-    // !caps: (!io !actors !dyn)
+    // !caps: (!io !actors !e)
     pub fn acr_h2_make_transport(rfn: impl Fn(i64, i64) -> Option<String>, wfn: impl Fn(String, i64) -> Option<i64>, cfn: impl Fn() -> bool) -> H2Transport {
         let r_actor = spawn(
             (|| {
