@@ -1,0 +1,21 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+
+;; Give both arms the same typed arithmetic and return guard after the vector read.
+(def- r15-airlower-bump ((x i64)) -> i64
+  (fx+ x 4))
+
+;; Repeated reads and true/false length comparisons coexist with an ordinary branch and join.
+(def- r15-airlower-branch ((pick bool) (x i64)) -> i64
+  (let* ((v (vec x (fx+ x 2) (fx+ x 5)))
+         (n (vec-len v))
+         (a (vec-ref v 0))
+         (b
+           (cond
+             (pick (if (fx>= n 3) (r15-airlower-bump (vec-ref v -1)) 1001))
+             ((fx< n 3) 1002)
+             (t (r15-airlower-bump (vec-ref v 1))))))
+    (fx+ (fx+ a (vec-ref v 0)) b)))
+
+;; Exercise both arms with different fixnum inputs.
+(def main ()
+  (list (r15-airlower-branch t 7) (r15-airlower-branch nil -4)))
