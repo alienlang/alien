@@ -3558,6 +3558,7 @@
 ;;;   - epoll_pwait   -> kevent() decoding 32-byte struct kevent into epoll_event records in place,
 ;;;                      dropping EVFILT_USER wakes (the shard's eventfd slot +16 is -1 on Apple)
 ;;;   - getsockname / sendmsg -> PAL libSystem bridges.
+;;; libSystem int results are sign-extended from 32 bits (AAPCS64 leaves the upper half of x0 unspecified).
 
 ;; Return Alien-S v2 routines that replace the Linux epoll/eventfd/socket ASM stubs on Apple targets.
 (def- xa-acr-reactor-apple-routines ()
@@ -3583,7 +3584,7 @@
             (i i64 0))
         (store i64 ts 0 0)
         (store i64 ts 8 0)
-        (set! rc (call-ext-raw "kevent" 0 kq kevs nch kevs nch (ptr->i64 ts)))
+        (set! rc (sext i64 (trunc i32 (call-ext-raw "kevent" 0 kq kevs nch kevs nch (ptr->i64 ts)))))
         (if (< rc 0) (tailcall "rt_pal_neg_errno"))
         (while (< i rc)
           (let* ((kp i64 (+ kevs (shl i 5)))
@@ -3632,12 +3633,12 @@
     ;; {ident 1, EV_ADD|EV_CLEAR = 0x21}. Returns the kqueue fd or -PAL_errno.
     (routine "rt_acr_sys_epoll_create1" ((flags i64)) -> (i64)
       (attrs noguard)
-      (let ((kq i64 (call-ext-raw "kqueue" 0))
+      (let ((kq i64 (sext i64 (trunc i32 (call-ext-raw "kqueue" 0))))
             (kev i64 (ptr->i64 (alloca 32))))
         (if (< kq 0) (tailcall "rt_pal_neg_errno"))
         (call-void "rt_pal_fcntl_cloexec" kq)
         (call-void "rt_acr_kqueue_pack_ev" kev 1 -10 33 0 0)
-        (if (< (call-ext-raw "kevent" 0 kq kev 1 0 0 0) 0)
+        (if (< (sext i64 (trunc i32 (call-ext-raw "kevent" 0 kq kev 1 0 0 0))) 0)
           (let ((e i64 (call "rt_pal_neg_errno")))
             (sys-void close kq)
             (ret e)))
@@ -3672,7 +3673,7 @@
             (store i64 ts 8 (* (srem tmo 1000) 1000000))
             (set! ts_i (ptr->i64 ts))))
         (if (< nk 1) (set! nk 1))
-        (set! n (call-ext-raw "kevent" 0 kq 0 0 buf nk ts_i))
+        (set! n (sext i64 (trunc i32 (call-ext-raw "kevent" 0 kq 0 0 buf nk ts_i))))
         (if (< n 0) (tailcall "rt_pal_neg_errno"))
         (while (< i n)
           (let* ((kp i64 (+ buf (shl i 5)))
