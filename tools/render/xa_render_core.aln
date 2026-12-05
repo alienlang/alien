@@ -23,6 +23,10 @@
 (defmacro xar-str-eq2 (x a b)
   `(or (equal ,x ,a) (equal ,x ,b)))
 
+;; Flush the pending source span [seg, i) of a byte-slicing scanner onto its reversed output list.
+(defmacro xar-core-m-flush (s seg i acc)
+  `(if (fx> ,i ,seg) (cons (sub ,s ,seg ,i) ,acc) ,acc))
+
 ;; Hygienic multi-substring assertion helper (evaluates hay once).
 (defmacro xar-has-all-in (h &rest needles)
   (if (null needles)
@@ -251,7 +255,7 @@
 (def xar-indent-cont-loop ((s str) (i i64) (n i64) (pad str) (seg i64) (acc xar-StrList)) -> str
   (let ((pos (string-find s "\n" i)))
     (if (fx< pos 0)
-      (bytes-concat (reverse (if (fx< seg n) (cons (sub s seg n) acc) acc)))
+      (bytes-concat (reverse (xar-core-m-flush s seg n acc)))
       (let ((nxt (fx+ pos 1)))
         (if (or (fx>= nxt n) (fx= (at s nxt) 10))
           (xar-indent-cont-loop s nxt n pad nxt (cons (sub s seg nxt) acc))
@@ -364,11 +368,11 @@
 ;; Tail-recursively slice and escape a byte string into a double-quoted host string literal.
 (def xar-escape-str-loop ((s str) (i i64) (n i64) (seg i64) (acc xar-StrList)) -> str
   (if (fx>= i n)
-    (let ((acc2 (if (fx> i seg) (cons (sub s seg i) acc) acc)))
+    (let ((acc2 (xar-core-m-flush s seg i acc)))
       (bytes-concat (cons "\"" (reverse (cons "\"" acc2)))))
     (let ((cc (at s i)))
       (if (or (fx= cc 34) (fx= cc 92) (fx< cc 32) (fx= cc 127))
-        (let ((acc2 (if (fx> i seg) (cons (sub s seg i) acc) acc)))
+        (let ((acc2 (xar-core-m-flush s seg i acc)))
           (xar-escape-str-loop s (fx+ i 1) n (fx+ i 1)
             (cons (xar-escape-ctrl cc) acc2)))
         (xar-escape-str-loop s (fx+ i 1) n seg acc)))))
@@ -438,13 +442,13 @@
   (if (fx>= i n)
     (if (and (null acc) (fx= seg 0))
       s
-      (bytes-concat (reverse (if (fx> n seg) (cons (sub s seg n) acc) acc))))
+      (bytes-concat (reverse (xar-core-m-flush s seg n acc))))
     (let ((c (at s i)))
       (cond
         ((fx= c 0)
          (let ((next (fx+ i 1)))
            (xar-fix-bytes-loop s next n next (xar-find-nul s next n) lang
-             (cons "?" (if (fx> i seg) (cons (sub s seg i) acc) acc)))))
+             (cons "?" (xar-core-m-flush s seg i acc)))))
         ((fx< c 128)
          (xar-fix-bytes-loop s (xar-find-non-ascii s (fx+ i 1) nul) n seg nul lang acc))
         (t
@@ -453,7 +457,7 @@
              (xar-fix-bytes-loop s (fx+ i k) n seg nul lang acc)
              (xar-fix-bytes-loop s (fx+ i 1) n (fx+ i 1) nul lang
                (cons (xar-bad-byte-esc c lang)
-                     (if (fx> i seg) (cons (sub s seg i) acc) acc))))))))))
+                     (xar-core-m-flush s seg i acc))))))))))
 
 ;; Sanitize rendered target source so every non-UTF-8 byte becomes a valid host escape sequence and
 ;; zero raw NUL bytes remain.
@@ -485,36 +489,36 @@
 (def (xar-vec-to-list a) ((v (vec a))) -> (list a)
   (xar-vec-to-list-loop v (fx- (len v) 1) nil))
 
+;; Detect the 3-byte UTF-8 U+2028/U+2029 line/paragraph separators (E2 80 A8/A9) that start at byte I.
+(def- xar-core-m-ls-ps-p (s i n cc) -> bool
+  (and (fx= cc 226)
+       (fx< (fx+ i 2) n)
+       (fx= (at s (fx+ i 1)) 128)
+       (or (fx= (at s (fx+ i 2)) 168) (fx= (at s (fx+ i 2)) 169))))
+
 ;; Collapse whitespace (including UTF-8 U+2028/U+2029), replace NUL and ill-formed UTF-8 bytes, and
 ;; truncate to 120 bytes for `--annotate` comments.
 (def xar-compact-str-loop (s i n seg acc last-ws)
   (if (or (fx>= i n) (fx>= i 120))
-    (let* ((acc2 (if (fx> i seg) (cons (sub s seg i) acc) acc))
+    (let* ((acc2 (xar-core-m-flush s seg i acc))
            (out (if (and (null acc) (fx= seg 0) (fx>= i n)) s (bytes-concat (reverse acc2)))))
       (if (fx< i n) (cat out "...") out))
     (let ((cc (at s i)))
       (cond
         ((fx= cc 0)
-         (let ((acc2 (if (fx> i seg) (cons (sub s seg i) acc) acc)))
+         (let ((acc2 (xar-core-m-flush s seg i acc)))
            (xar-compact-str-loop s (fx+ i 1) n (fx+ i 1) (cons "?" acc2) nil)))
-        ((and (fx= cc 226)
-              (fx< (fx+ i 2) n)
-              (fx= (at s (fx+ i 1)) 128)
-              (or (fx= (at s (fx+ i 2)) 168) (fx= (at s (fx+ i 2)) 169)))
-         (let ((acc2 (if (fx> i seg) (cons (sub s seg i) acc) acc)))
-           (if last-ws
-             (xar-compact-str-loop s (fx+ i 3) n (fx+ i 3) acc2 t)
-             (xar-compact-str-loop s (fx+ i 3) n (fx+ i 3) (cons " " acc2) t))))
+        ((xar-core-m-ls-ps-p s i n cc)
+         (let ((acc2 (xar-core-m-flush s seg i acc)))
+           (xar-compact-str-loop s (fx+ i 3) n (fx+ i 3) (if last-ws acc2 (cons " " acc2)) t)))
         ((or (fx= cc 10) (fx= cc 13) (fx= cc 9) (fx= cc 32))
-         (let ((acc2 (if (fx> i seg) (cons (sub s seg i) acc) acc)))
-           (if last-ws
-             (xar-compact-str-loop s (fx+ i 1) n (fx+ i 1) acc2 t)
-             (xar-compact-str-loop s (fx+ i 1) n (fx+ i 1) (cons " " acc2) t))))
+         (let ((acc2 (xar-core-m-flush s seg i acc)))
+           (xar-compact-str-loop s (fx+ i 1) n (fx+ i 1) (if last-ws acc2 (cons " " acc2)) t)))
         ((fx>= cc 128)
          (let ((k (xar-utf8-seq-len s i n)))
            (if (fx> k 0)
              (xar-compact-str-loop s (fx+ i k) n seg acc nil)
-             (let ((acc2 (if (fx> i seg) (cons (sub s seg i) acc) acc)))
+             (let ((acc2 (xar-core-m-flush s seg i acc)))
                (xar-compact-str-loop s (fx+ i 1) n (fx+ i 1) (cons "?" acc2) nil)))))
         (t
          (xar-compact-str-loop s (fx+ i 1) n seg acc nil))))))
@@ -525,29 +529,26 @@
   (if (fx>= i n)
     (if (and (null acc) (fx= seg 0))
       s
-      (bytes-concat (reverse (if (fx> i seg) (cons (sub s seg i) acc) acc))))
+      (bytes-concat (reverse (xar-core-m-flush s seg i acc))))
     (let ((cc (at s i)))
       (cond
         ((fx= cc 0)
-         (let ((acc2 (if (fx> i seg) (cons (sub s seg i) acc) acc)))
+         (let ((acc2 (xar-core-m-flush s seg i acc)))
            (xar-sanitize-comment-loop s (fx+ i 1) n (fx+ i 1) is-block (cons "?" acc2))))
         ((or (fx= cc 10) (fx= cc 13))
-         (let ((acc2 (if (fx> i seg) (cons (sub s seg i) acc) acc)))
+         (let ((acc2 (xar-core-m-flush s seg i acc)))
            (xar-sanitize-comment-loop s (fx+ i 1) n (fx+ i 1) is-block (cons " " acc2))))
-        ((and (fx= cc 226)
-              (fx< (fx+ i 2) n)
-              (fx= (at s (fx+ i 1)) 128)
-              (or (fx= (at s (fx+ i 2)) 168) (fx= (at s (fx+ i 2)) 169)))
-         (let ((acc2 (if (fx> i seg) (cons (sub s seg i) acc) acc)))
+        ((xar-core-m-ls-ps-p s i n cc)
+         (let ((acc2 (xar-core-m-flush s seg i acc)))
            (xar-sanitize-comment-loop s (fx+ i 3) n (fx+ i 3) is-block (cons " " acc2))))
         ((and is-block (fx= cc 42) (fx< (fx+ i 1) n) (fx= (at s (fx+ i 1)) 47))
-         (let ((acc2 (if (fx> i seg) (cons (sub s seg i) acc) acc)))
+         (let ((acc2 (xar-core-m-flush s seg i acc)))
            (xar-sanitize-comment-loop s (fx+ i 2) n (fx+ i 2) is-block (cons "* /" acc2))))
         ((fx>= cc 128)
          (let ((k (xar-utf8-seq-len s i n)))
            (if (fx> k 0)
              (xar-sanitize-comment-loop s (fx+ i k) n seg is-block acc)
-             (let ((acc2 (if (fx> i seg) (cons (sub s seg i) acc) acc)))
+             (let ((acc2 (xar-core-m-flush s seg i acc)))
                (xar-sanitize-comment-loop s (fx+ i 1) n (fx+ i 1) is-block (cons "?" acc2))))))
         (t
          (xar-sanitize-comment-loop s (fx+ i 1) n seg is-block acc))))))
@@ -780,25 +781,25 @@
   (if (fx>= i n)
     (if (and (null acc) (fx= seg 0))
       s
-      (bytes-concat (reverse (if (fx> i seg) (cons (sub s seg i) acc) acc))))
+      (bytes-concat (reverse (xar-core-m-flush s seg i acc))))
     (let ((cc (at s i)))
       (cond
         ((and (fx= cc 45) (fx< (fx+ i 1) n) (fx= (at s (fx+ i 1)) 62))
-         (let* ((acc2 (if (fx> i seg) (cons (sub s seg i) acc) acc))
+         (let* ((acc2 (xar-core-m-flush s seg i acc))
                 (tok (if camel (if (null acc2) "to" "To") "_to_")))
            (xar-san-loop s (fx+ i 2) n (fx+ i 2) camel camel (cons tok acc2))))
         ((fx= cc 45)
-         (let ((acc2 (if (fx> i seg) (cons (sub s seg i) acc) acc)))
+         (let ((acc2 (xar-core-m-flush s seg i acc)))
            (if camel
              (xar-san-loop s (fx+ i 1) n (fx+ i 1) camel (not (null acc2)) (if (null acc2) (cons "_" acc2) acc2))
              (xar-san-loop s (fx+ i 1) n (fx+ i 1) camel nil (cons "_" acc2)))))
         ((xar-is-alnum-or-under cc)
          (if (and cap-next (fx>= cc 97) (fx<= cc 122))
-           (let ((acc2 (if (fx> i seg) (cons (sub s seg i) acc) acc)))
+           (let ((acc2 (xar-core-m-flush s seg i acc)))
              (xar-san-loop s (fx+ i 1) n (fx+ i 1) camel nil (cons (xar-cap-cc cc) acc2)))
            (xar-san-loop s (fx+ i 1) n seg camel nil acc)))
         (t
-         (let* ((acc2 (if (fx> i seg) (cons (sub s seg i) acc) acc))
+         (let* ((acc2 (xar-core-m-flush s seg i acc))
                 (tok (xar-san-special cc camel (not (null acc2)))))
            (xar-san-loop s (fx+ i 1) n (fx+ i 1) camel nil (cons tok acc2))))))))
 
@@ -815,6 +816,14 @@
   (if (fx>= i n)
     last
     (xar-last-slash-loop s (fx+ i 1) n (if (fx= (at s i) 47) i last))))
+
+;; Return the `mod/member` split index of a symbol name (its last `/`), or -1 for slash-free names and
+;; the division operators `/`, `fx/` and `f64/`.
+(def- xar-core-m-sym-slash (raw n)
+  (if (or (equal raw "/") (equal raw "fx/") (equal raw "f64/")
+          (fx< (bytes-find-byte raw 0 47) 0))
+    -1
+    (xar-last-slash-loop raw 0 n -1)))
 
 ;; Split a dotted module path (e.g. `a.b.c`) into its component segment strings.
 (def xar-split-dot-loop ((s str) (i i64) (n i64) (start i64) (acc xar-StrList)) -> xar-StrList
@@ -879,10 +888,7 @@
   (if (equal raw "_")
     "_"
     (let* ((n (len raw))
-           (sl (if (or (equal raw "/") (equal raw "fx/") (equal raw "f64/")
-                       (fx< (bytes-find-byte raw 0 47) 0))
-                 -1
-                 (xar-last-slash-loop raw 0 n -1))))
+           (sl (xar-core-m-sym-slash raw n)))
       (if (and (fx> sl 0) (fx< (fx+ sl 1) n) (xar-qual-prefix-ok raw (sub raw 0 sl) kw))
         (let* ((pfx (sub raw 0 sl))
                (mem (sub raw (fx+ sl 1) n))
@@ -958,9 +964,7 @@
   (if (or (null env) (null stbl))
     (values nil nil)
     (let* ((n (len raw))
-           (sl (if (or (equal raw "/") (equal raw "fx/") (equal raw "f64/"))
-                 -1
-                 (xar-last-slash-loop raw 0 n -1))))
+           (sl (xar-core-m-sym-slash raw n)))
       (if (and (fx> sl 0) (fx< (fx+ sl 1) n) (not (xar-top-slash-sym-p raw (xar-env-kw env))))
         (let* ((pfx (string-downcase (sub raw 0 sl)))
                (mem (sub raw (fx+ sl 1) n))
@@ -1001,9 +1005,7 @@
       (if (and is-type (xar-mod-has-type-p cm low stbl))
         (values cm raw)
         (let* ((n (len raw))
-               (sl (if (or (equal raw "/") (equal raw "fx/") (equal raw "f64/"))
-                     -1
-                     (xar-last-slash-loop raw 0 n -1))))
+               (sl (xar-core-m-sym-slash raw n)))
           (if (and (fx> sl 0) (fx< (fx+ sl 1) n))
             (let* ((pfx (string-downcase (sub raw 0 sl)))
                    (mem (sub raw (fx+ sl 1) n))
@@ -1027,6 +1029,20 @@
                     (values tm raw)
                     (values nil nil)))))))))))
 
+;; Return the collision-resolved `__pascal_<key>` base recorded by the pre-scan, or NAME's plain
+;; PascalCase spelling when the symbol table has no entry.
+(def- xar-core-m-pascal-base (stbl key name)
+  (let ((hit (if (null stbl) nil (get stbl (cat "__pascal_" key)))))
+    (if (null hit) (xar-pascal-loop name 0 (len name) t nil) hit)))
+
+;; Look up the PascalCase base the enclosing inline module declared for a type name, or nil outside a
+;; module or when the module declares no such type.
+(def- xar-core-m-curmod-pascal (raw env stbl)
+  (let ((cm (if (null env) nil (xar-env-curmod env))))
+    (if (and (not (null cm)) (not (null stbl)))
+      (get stbl (cat "__pascal_" cm "/" (string-downcase raw)))
+      nil)))
+
 ;; Resolve a type/variant name to its collision-free PascalCase identifier, prefixing inline-module
 ;; types in Py/JS and honoring module-local declaration casing and colliding TS namespace aliases.
 (def xar-lookup-pascal-in (raw env stbl kw lang)
@@ -1034,16 +1050,11 @@
     ((xar-str-eq2 lang "py" "js")
      (bind (tmod mem) (xar-resolve-mod-sym raw t env stbl)
        (if (not (null tmod))
-         (let* ((qlow (cat tmod "/" (string-downcase mem)))
-                (hit (if (null stbl) nil (get stbl (cat "__pascal_" qlow))))
-                (mbase (if (null hit) (xar-pascal-loop mem 0 (len mem) t nil) hit)))
+         (let ((mbase (xar-core-m-pascal-base stbl (cat tmod "/" (string-downcase mem)) mem)))
            (xar-fix-ident-head (cat (xar-mod-pascal-pfx tmod kw) "__" mbase) kw))
          (xar-lookup-pascal raw stbl kw))))
     ((equal lang "ts")
-     (let* ((cm (if (null env) nil (xar-env-curmod env)))
-            (hit-cm (if (and (not (null cm)) (not (null stbl)))
-                      (get stbl (cat "__pascal_" cm "/" (string-downcase raw)))
-                      nil)))
+     (let ((hit-cm (xar-core-m-curmod-pascal raw env stbl)))
        (cond
          ((not (null hit-cm)) (xar-fix-ident-head hit-cm kw))
          ((xar-top-type-p raw stbl) (xar-lookup-pascal raw stbl kw))
@@ -1055,15 +1066,11 @@
                      (pfx-low (string-downcase (sub raw 0 sl)))
                      (tm (if (null al) nil (get al pfx-low)))
                      (qlow (if (null tm) (string-downcase mem) (cat tm "/" (string-downcase mem))))
-                     (hit (if (null stbl) nil (get stbl (cat "__pascal_" qlow))))
-                     (mbase (if (null hit) (xar-pascal-loop mem 0 (len mem) t nil) hit)))
+                     (mbase (xar-core-m-pascal-base stbl qlow mem)))
                 (cat tpfx "." (xar-fix-ident-head mbase kw)))
               (xar-lookup-pascal raw stbl kw)))))))
     (t
-     (let* ((cm (if (null env) nil (xar-env-curmod env)))
-            (hit-cm (if (and (not (null cm)) (not (null stbl)))
-                      (get stbl (cat "__pascal_" cm "/" (string-downcase raw)))
-                      nil)))
+     (let ((hit-cm (xar-core-m-curmod-pascal raw env stbl)))
        (if (not (null hit-cm))
          (xar-fix-ident-head hit-cm kw)
          (xar-lookup-pascal raw stbl kw))))))
@@ -1072,9 +1079,7 @@
 ;; `mod/Type` paths only when the prefix is a declared module/alias and the name is not a top-level bare type.
 (def xar-lookup-pascal (raw stbl kw)
   (let* ((n (len raw))
-         (sl (if (or (equal raw "/") (equal raw "fx/") (equal raw "f64/"))
-               -1
-               (xar-last-slash-loop raw 0 n -1))))
+         (sl (xar-core-m-sym-slash raw n)))
     (if (and (fx> sl 0) (fx< (fx+ sl 1) n)
              (xar-qual-prefix-ok raw (sub raw 0 sl) kw)
              (not (xar-top-type-p raw stbl)))
@@ -1082,14 +1087,9 @@
              (mem (sub raw (fx+ sl 1) n))
              (lang (xar-kw-lang-from-map kw))
              (sep (if (equal lang "rust") "::" "."))
-             (low (string-downcase raw))
-             (hit (if (null stbl) nil (get stbl (cat "__pascal_" low))))
-             (mbase (if (null hit) (xar-pascal-loop mem 0 (len mem) t nil) hit)))
+             (mbase (xar-core-m-pascal-base stbl (string-downcase raw) mem)))
         (cat (xar-fmt-mod-path pfx lang kw) sep (xar-fix-ident-head mbase kw)))
-      (let* ((low (string-downcase raw))
-             (hit (if (null stbl) nil (get stbl (cat "__pascal_" low))))
-             (base (if (null hit) (xar-pascal-loop raw 0 (len raw) t nil) hit)))
-        (xar-fix-ident-head base kw)))))
+      (xar-fix-ident-head (xar-core-m-pascal-base stbl (string-downcase raw) raw) kw))))
 
 ;; Scope env: (vec rmap used kw curmod aliases unqual)
 ;; Create a fresh scope environment initialized with the target language's plain keyword map.
@@ -1256,14 +1256,6 @@
           (xar-collect-syms (car stk) (cdr stk) (put seen x t) (cons (str x) acc)))
          (t (xar-collect-syms (car stk) (cdr stk) seen acc)))))))
 
-;; Precompute the set of all base-sanitized identifiers so fresh `_N` suffixes never collide with
-;; another symbol's base.
-(def xar-mangle-bases ((names xar-StrList) (lang str) (kw map) (acc xar-StrSet)) -> xar-StrSet
-  (if (null names)
-    acc
-    (xar-mangle-bases (cdr names) lang kw
-      (put acc (xar-sanitize-ident-base (car names) lang kw) t))))
-
 ;; Find the lowest `base_N` candidate unused by both already-assigned names and every symbol's base
 ;; form.
 (def xar-mangle-fresh ((base str) (k i64) (taken map) (bases xar-StrSet)) -> str
@@ -1271,19 +1263,6 @@
     (if (or (has taken cand) (has bases cand))
       (xar-mangle-fresh base (fx+ k 1) taken bases)
       cand)))
-
-;; Legacy first-occurrence injective mangling pass assigning `_2`/`_3` overrides for colliding
-;; sanitized names.
-(def xar-mangle-assign ((names xar-StrList) (lang str) (kw map) (bases xar-StrSet) (taken map) (ov xar-StrMap))
-  (if (null names)
-    (values taken ov)
-    (let* ((raw (car names))
-           (b (xar-sanitize-ident-base raw lang kw)))
-      (if (or (equal raw "_") (not (has taken b)))
-        (xar-mangle-assign (cdr names) lang kw bases (put taken b raw) ov)
-        (let ((cand (xar-mangle-fresh b 2 taken bases)))
-          (xar-mangle-assign (cdr names) lang kw bases (put taken cand raw)
-            (put ov (cat "mg: " raw) cand)))))))
 
 ;; Seed the taken-name table with all `al_*` runtime helper names so user identifiers never shadow
 ;; emitted helpers.
@@ -1569,18 +1548,6 @@
      (bind (isb hn) (xar-strip-bang (string-downcase (str (car ty))))
        (and isb (xar-str-eq2 hn "vec" "map"))))
     (t nil)))
-
-;; Strip a leading `!` from a unique type symbol or parameterized unique container to recover its underlying base type.
-(def xar-ty-unique-base (ty)
-  (cond
-    ((not (xar-ty-is-unique-p ty)) ty)
-    ((symbolp ty)
-     (let ((s (str ty)))
-       (sym (slice s 1 (len s)))))
-    ((and (pairp ty) (symbolp (car ty)))
-     (let ((s (str (car ty))))
-       (cons (sym (slice s 1 (len s))) (cdr ty))))
-    (t ty)))
 
 ;; Lowercased parameter name of one generic header element: a bare type parameter, or the head of a
 ;; Wave-T9C constrained group `(a Ord Show)`.
@@ -3596,12 +3563,6 @@
                (v1 (xar-tparam-strs-to-set tvars v0)))
           (put (put (put stbl "__all_tparams" m1) "__all_tvar_names" v1) "__has_generics" t))))))
 
-;; Register a list of value/function symbols as members defined inside an inline module.
-(def xar-mod-add-defs-list (mdefs names)
-  (if (null names)
-    mdefs
-    (xar-mod-add-defs-list (put mdefs (string-downcase (str (car names))) t) (cdr names))))
-
 ;; Register generated `<struct>-<field>` getters and `<struct>-with-<field>` updaters in an inline
 ;; module's definition set.
 (def xar-mod-add-struct-def-names (mdefs slow fnames)
@@ -3769,6 +3730,10 @@
        (let ((owner (xar-method-trait mlow stbl)))
          (or (null owner) (equal owner tlow)))))
 
+;; Accept a `struct`/`type`/`data` header that is a bare name symbol or a `(Name tparam ...)` list.
+(def- xar-core-m-type-hdr-p (hdr) -> bool
+  (or (symbolp hdr) (and (pairp hdr) (symbolp (car hdr)))))
+
 ;; Rendered trait name for a target identifier namespace, falling back to the raw spelling when the
 ;; trait is declared in another compilation unit.
 (def xar-trait-pascal (traw stbl kw) -> str
@@ -3807,8 +3772,7 @@
                  (put (xar-mod-put-def stbl mod-pfx (string-downcase fraw))
                    (cat "__def_name_" (string-downcase fraw)) t)
                  cases mod-pfx)))
-            ((and (equal hn "type") (pairp (cdr f)) (pairp (cddr f))
-                  (or (symbolp (cadr f)) (and (pairp (cadr f)) (symbolp (car (cadr f))))))
+            ((and (equal hn "type") (pairp (cdr f)) (pairp (cddr f)) (xar-core-m-type-hdr-p (cadr f)))
              (bind (_tsym traw tps) (xar-split-type-hdr (cadr f))
                (let* ((tlow (string-downcase traw))
                       (tpbase (xar-pascal-base-for traw cases))
@@ -3821,9 +3785,7 @@
                       (st1 (if (null tps) st0 (put st0 (cat "__type_tparams_" key) tps)))
                       (st2 (xar-mod-put-def st1 mod-pfx tlow)))
                  (xar-prescan-type-hdrs-loop rem st2 cases mod-pfx))))
-            ((and (xar-str-eq2 hn "defstruct" "struct")
-               (pairp (cdr f))
-               (or (symbolp (cadr f)) (and (pairp (cadr f)) (symbolp (car (cadr f))))))
+            ((and (xar-str-eq2 hn "defstruct" "struct") (pairp (cdr f)) (xar-core-m-type-hdr-p (cadr f)))
              (bind (_ssym sname tps) (xar-split-type-hdr (cadr f))
                (let* ((slow (string-downcase sname))
                       (pbase (xar-pascal-base-for sname cases))
@@ -3835,8 +3797,7 @@
                       (st1 (if (null tps) st0 (xar-add-tparams-map tps (put st0 (cat "__type_tparams_" key) tps))))
                       (st2 (xar-mod-put-def (xar-mod-put-def (xar-mod-put-def st1 mod-pfx slow) mod-pfx (cat "make-" slow)) mod-pfx (cat slow "-p"))))
                  (xar-prescan-type-hdrs-loop rem st2 cases mod-pfx))))
-            ((and (equal hn "data") (pairp (cdr f))
-                  (or (symbolp (cadr f)) (and (pairp (cadr f)) (symbolp (car (cadr f))))))
+            ((and (equal hn "data") (pairp (cdr f)) (xar-core-m-type-hdr-p (cadr f)))
              (bind (_tsym traw tps) (xar-split-type-hdr (cadr f))
                (let* ((tlow (string-downcase traw))
                       (tpbase (xar-pascal-base-for traw cases))
@@ -3922,9 +3883,7 @@
                (xar-prescan-type-fields-loop rem s1 mod-ctx mod-pfx)))
             ((equal hn "import")
              (xar-prescan-type-fields-loop rem stbl (xar-mod-ctx-apply-import mod-ctx f stbl) mod-pfx))
-            ((and (xar-str-eq2 hn "defstruct" "struct")
-               (pairp (cdr f))
-               (or (symbolp (cadr f)) (and (pairp (cadr f)) (symbolp (car (cadr f))))))
+            ((and (xar-str-eq2 hn "defstruct" "struct") (pairp (cdr f)) (xar-core-m-type-hdr-p (cadr f)))
              (bind (_ssym sname tps) (xar-split-type-hdr (cadr f))
                (let* ((slow (string-downcase sname))
                       (tpset (xar-tparam-strs-to-set tps (map)))
@@ -3972,9 +3931,7 @@
                 ((and (equal hn "module") (pairp (cdr f)) (symbolp (cadr f)))
                  (let* ((mpfx (string-downcase (str (cadr f))))
                         (mres (xar-prescan-top-loop-mod (cddr f) df st ef sx jt sp pm io stbl cases (xar-mod-ctx-empty mpfx) mpfx)))
-                   (xar-prescan-top-loop-mod rem (at mres 0) (at mres 1) (at mres 2)
-                     (at mres 3) (at mres 4) (at mres 5) (at mres 6)
-                     (at mres 8) (at mres 7) cases mod-ctx mod-pfx)))
+                   (xar-core-m-prescan-resume rem mres cases mod-ctx mod-pfx)))
                 ((equal hn "import")
                  (xar-prescan-top-loop-mod rem df st ef sx jt sp pm io stbl cases (xar-mod-ctx-apply-import mod-ctx f stbl) mod-pfx))
                 ((equal hn "export")
@@ -3984,9 +3941,7 @@
                 ((xar-impl-form-p f)
                  (let ((mres (xar-prescan-top-loop-mod (xar-impl-renamed-members f)
                                df st ef sx jt sp pm io stbl cases mod-ctx mod-pfx)))
-                   (xar-prescan-top-loop-mod rem (at mres 0) (at mres 1) (at mres 2)
-                     (at mres 3) (at mres 4) (at mres 5) (at mres 6)
-                     (at mres 8) (at mres 7) cases mod-ctx mod-pfx)))
+                   (xar-core-m-prescan-resume rem mres cases mod-ctx mod-pfx)))
                 ((or (equal hn "defun") (equal hn "defun-local") (equal hn "def") (equal hn "def-"))
                  (let ((tps0 (if (and (pairp (cdr f)) (xar-fn-hdr-p (cadr f)))
                                (bind (_fs _fr ts) (xar-split-fn-hdr (cadr f)) ts)
@@ -4009,14 +3964,19 @@
                 ((and (equal hn "type") (pairp (cdr f)) (pairp (cddr f)))
                  (xar-prescan-top-loop-mod rem df st ef sx jt sp pm io stbl cases mod-ctx mod-pfx))
                 ((or (equal hn "defstruct") (equal hn "struct") (equal hn "data"))
-                 (if (and (pairp (cdr f))
-                          (or (symbolp (cadr f)) (and (pairp (cadr f)) (symbolp (car (cadr f))))))
+                 (if (and (pairp (cdr f)) (xar-core-m-type-hdr-p (cadr f)))
                    (xar-prescan-top-loop-mod rem df (fx+ st 1) ef sx jt sp pm io stbl cases mod-ctx mod-pfx)
                    (xar-prescan-top-loop-mod rem df st ef sx jt sp pm io stbl cases mod-ctx mod-pfx)))
                 (t
                  (bind (nsx njt nsp npm nio)
                      (xar-prescan-expr-loop (list f) sx jt sp pm io)
                    (xar-prescan-top-loop-mod rem df st ef nsx njt nsp npm nio stbl cases mod-ctx mod-pfx)))))))))))
+
+;; Continue the top-level pre-scan over REM from the counters and symbol table a nested module or
+;; impl-body pre-scan returned as #(df st ef sx jt sp pm stbl io).
+(def- xar-core-m-prescan-resume (rem mres cases mod-ctx mod-pfx)
+  (xar-prescan-top-loop-mod rem (at mres 0) (at mres 1) (at mres 2) (at mres 3) (at mres 4) (at mres 5) (at mres 6)
+    (at mres 8) (at mres 7) cases mod-ctx mod-pfx))
 
 ;; Record every variadic `&rest` function as `__varfn_<key>` -> fixed leading parameter count, so a
 ;; target without variadics (Rust) can pack a call's trailing arguments into the single tail argument
@@ -4209,13 +4169,6 @@
     (bytes-concat (reverse acc))
     (let ((tv (car vs)))
       (xar-render-py-tvar-names (cdr vs) (cons (cat tv " = TypeVar(\"" tv "\")\n") acc)))))
-
-;; Emit `T = TypeVar("T")` declarations for all generic type parameters used in a Python rendering.
-(def xar-render-py-tvar-lines ((ks xar-StrList) (kw map) (acc xar-StrList)) -> str
-  (if (null ks)
-    (bytes-concat (reverse acc))
-    (let ((tv (xar-pascal-ident (car ks) kw)))
-      (xar-render-py-tvar-lines (cdr ks) kw (cons (cat tv " = TypeVar(\"" tv "\")\n") acc)))))
 
 ;; Emit the target-language file header banner (summary stats, effects, JS BigInt note, and Python
 ;; dataclass/typing imports).

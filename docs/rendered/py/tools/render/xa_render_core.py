@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 382 fns, 0 structs | 6 effectful]
+# [Alien pure view (python) | 383 fns, 0 structs | 6 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -65,6 +65,11 @@ def xar_lang_case(lang, py_expr, js_expr, rs_expr):
 # macro
 def xar_str_eq2(x, a, b):
     return [sym("or"), [sym("equal"), x, a], [sym("equal"), x, b]]
+
+# Flush the pending source span [seg, i) of a byte-slicing scanner onto its reversed output list.
+# macro
+def xar_core_m_flush(s, seg, i, acc):
+    return [sym("if"), [sym("fx>"), i, seg], [sym("cons"), [sym("sub"), s, seg, i], acc], acc]
 
 # Hygienic multi-substring assertion helper (evaluates hay once).
 # macro
@@ -333,7 +338,7 @@ def xar_lang_unit(lang: str) -> str:
 def xar_indent_cont_loop(s: str, i: int, n: int, pad: str, seg: int, acc: XarStrList) -> str:
     pos = string_find(s, "\n", i)
     if (pos < 0):
-        return bytes_concat(reverse((cons(al_sub(s, seg, n), acc) if (seg < n) else acc)))
+        return bytes_concat(reverse(xar_core_m_flush(s, seg, n, acc)))
     else:
         nxt = al_wrap((pos + 1))
         if ((nxt >= n) or al_num_eq(al_at(s, nxt), 10)):
@@ -466,12 +471,12 @@ def xar_escape_ctrl(cc: int) -> str:
 # Tail-recursively slice and escape a byte string into a double-quoted host string literal.
 def xar_escape_str_loop(s: str, i: int, n: int, seg: int, acc: XarStrList) -> str:
     if (i >= n):
-        acc2 = (cons(al_sub(s, seg, i), acc) if (i > seg) else acc)
+        acc2 = xar_core_m_flush(s, seg, i, acc)
         return bytes_concat(cons("\"", reverse(cons("\"", acc2))))
     else:
         cc = al_at(s, i)
         if (al_num_eq(cc, 34) or al_num_eq(cc, 92) or (cc < 32) or al_num_eq(cc, 127)):
-            acc2 = (cons(al_sub(s, seg, i), acc) if (i > seg) else acc)
+            acc2 = xar_core_m_flush(s, seg, i, acc)
             return xar_escape_str_loop(s, al_wrap((i + 1)), n, al_wrap((i + 1)), cons(xar_escape_ctrl(cc), acc2))
         else:
             return xar_escape_str_loop(s, al_wrap((i + 1)), n, seg, acc)
@@ -589,12 +594,12 @@ def xar_fix_bytes_loop(s: str, i: int, n: int, seg: int, nul: int, lang: str, ac
         if ((acc is None) and al_num_eq(seg, 0)):
             return s
         else:
-            return bytes_concat(reverse((cons(al_sub(s, seg, n), acc) if (n > seg) else acc)))
+            return bytes_concat(reverse(xar_core_m_flush(s, seg, n, acc)))
     else:
         c = al_at(s, i)
         if al_num_eq(c, 0):
             next = al_wrap((i + 1))
-            return xar_fix_bytes_loop(s, next, n, next, xar_find_nul(s, next, n), lang, cons("?", (cons(al_sub(s, seg, i), acc) if (i > seg) else acc)))
+            return xar_fix_bytes_loop(s, next, n, next, xar_find_nul(s, next, n), lang, cons("?", xar_core_m_flush(s, seg, i, acc)))
         elif (c < 128):
             return xar_fix_bytes_loop(s, xar_find_non_ascii(s, al_wrap((i + 1)), nul), n, seg, nul, lang, acc)
         else:
@@ -602,7 +607,7 @@ def xar_fix_bytes_loop(s: str, i: int, n: int, seg: int, nul: int, lang: str, ac
             if (k > 0):
                 return xar_fix_bytes_loop(s, al_wrap((i + k)), n, seg, nul, lang, acc)
             else:
-                return xar_fix_bytes_loop(s, al_wrap((i + 1)), n, al_wrap((i + 1)), nul, lang, cons(xar_bad_byte_esc(c, lang), (cons(al_sub(s, seg, i), acc) if (i > seg) else acc)))
+                return xar_fix_bytes_loop(s, al_wrap((i + 1)), n, al_wrap((i + 1)), nul, lang, cons(xar_bad_byte_esc(c, lang), xar_core_m_flush(s, seg, i, acc)))
 
 # Sanitize rendered target source so every non-UTF-8 byte becomes a valid host escape sequence and
 # zero raw NUL bytes remain.
@@ -638,11 +643,28 @@ def xar_vec_to_list_loop[A](v: list[A], i: int, acc: list[A]) -> list[A]:
 def xar_vec_to_list[A](v: list[A]) -> list[A]:
     return xar_vec_to_list_loop(v, al_wrap((al_len(v) - 1)), None)
 
+# Detect the 3-byte UTF-8 U+2028/U+2029 line/paragraph separators (E2 80 A8/A9) that start at byte I.
+# local
+def xar_core_m_ls_ps_p(s, i, n, cc) -> bool:
+    return (
+        al_bool(al_num_eq(cc, 226)) and
+        (
+            al_bool((al_wrap((i + 2)) < n)) and
+            (
+                al_bool(al_num_eq(al_at(s, al_wrap((i + 1))), 128)) and
+                (
+                    al_bool(al_num_eq(al_at(s, al_wrap((i + 2))), 168)) or
+                    al_bool(al_num_eq(al_at(s, al_wrap((i + 2))), 169))
+                )
+            )
+        )
+    )
+
 # Collapse whitespace (including UTF-8 U+2028/U+2029), replace NUL and ill-formed UTF-8 bytes, and
 # truncate to 120 bytes for `--annotate` comments.
 def xar_compact_str_loop(s, i, n, seg, acc, last_ws):
     if ((i >= n) or (i >= 120)):
-        acc2 = (cons(al_sub(s, seg, i), acc) if (i > seg) else acc)
+        acc2 = xar_core_m_flush(s, seg, i, acc)
         out = (s if ((acc is None) and al_num_eq(seg, 0) and (i >= n)) else bytes_concat(reverse(acc2)))
         if (i < n):
             return (out + "...")
@@ -651,29 +673,20 @@ def xar_compact_str_loop(s, i, n, seg, acc, last_ws):
     else:
         cc = al_at(s, i)
         if al_num_eq(cc, 0):
-            acc2 = (cons(al_sub(s, seg, i), acc) if (i > seg) else acc)
+            acc2 = xar_core_m_flush(s, seg, i, acc)
             return xar_compact_str_loop(s, al_wrap((i + 1)), n, al_wrap((i + 1)), cons("?", acc2), None)
-        elif (al_num_eq(cc, 226) and
-            (al_wrap((i + 2)) < n) and
-            al_num_eq(al_at(s, al_wrap((i + 1))), 128) and
-            (al_num_eq(al_at(s, al_wrap((i + 2))), 168) or al_num_eq(al_at(s, al_wrap((i + 2))), 169))):
-            acc2 = (cons(al_sub(s, seg, i), acc) if (i > seg) else acc)
-            if al_truthy(last_ws):
-                return xar_compact_str_loop(s, al_wrap((i + 3)), n, al_wrap((i + 3)), acc2, True)
-            else:
-                return xar_compact_str_loop(s, al_wrap((i + 3)), n, al_wrap((i + 3)), cons(" ", acc2), True)
+        elif al_truthy(xar_core_m_ls_ps_p(s, i, n, cc)):
+            acc2 = xar_core_m_flush(s, seg, i, acc)
+            return xar_compact_str_loop(s, al_wrap((i + 3)), n, al_wrap((i + 3)), (acc2 if al_truthy(last_ws) else cons(" ", acc2)), True)
         elif (al_num_eq(cc, 10) or al_num_eq(cc, 13) or al_num_eq(cc, 9) or al_num_eq(cc, 32)):
-            acc2 = (cons(al_sub(s, seg, i), acc) if (i > seg) else acc)
-            if al_truthy(last_ws):
-                return xar_compact_str_loop(s, al_wrap((i + 1)), n, al_wrap((i + 1)), acc2, True)
-            else:
-                return xar_compact_str_loop(s, al_wrap((i + 1)), n, al_wrap((i + 1)), cons(" ", acc2), True)
+            acc2 = xar_core_m_flush(s, seg, i, acc)
+            return xar_compact_str_loop(s, al_wrap((i + 1)), n, al_wrap((i + 1)), (acc2 if al_truthy(last_ws) else cons(" ", acc2)), True)
         elif (cc >= 128):
             k = xar_utf8_seq_len(s, i, n)
             if (k > 0):
                 return xar_compact_str_loop(s, al_wrap((i + k)), n, seg, acc, None)
             else:
-                acc2 = (cons(al_sub(s, seg, i), acc) if (i > seg) else acc)
+                acc2 = xar_core_m_flush(s, seg, i, acc)
                 return xar_compact_str_loop(s, al_wrap((i + 1)), n, al_wrap((i + 1)), cons("?", acc2), None)
         else:
             return xar_compact_str_loop(s, al_wrap((i + 1)), n, seg, acc, None)
@@ -685,33 +698,30 @@ def xar_sanitize_comment_loop(s, i, n, seg, is_block, acc):
         if ((acc is None) and al_num_eq(seg, 0)):
             return s
         else:
-            return bytes_concat(reverse((cons(al_sub(s, seg, i), acc) if (i > seg) else acc)))
+            return bytes_concat(reverse(xar_core_m_flush(s, seg, i, acc)))
     else:
         cc = al_at(s, i)
         if al_num_eq(cc, 0):
-            acc2 = (cons(al_sub(s, seg, i), acc) if (i > seg) else acc)
+            acc2 = xar_core_m_flush(s, seg, i, acc)
             return xar_sanitize_comment_loop(s, al_wrap((i + 1)), n, al_wrap((i + 1)), is_block, cons("?", acc2))
         elif (al_num_eq(cc, 10) or al_num_eq(cc, 13)):
-            acc2 = (cons(al_sub(s, seg, i), acc) if (i > seg) else acc)
+            acc2 = xar_core_m_flush(s, seg, i, acc)
             return xar_sanitize_comment_loop(s, al_wrap((i + 1)), n, al_wrap((i + 1)), is_block, cons(" ", acc2))
-        elif (al_num_eq(cc, 226) and
-            (al_wrap((i + 2)) < n) and
-            al_num_eq(al_at(s, al_wrap((i + 1))), 128) and
-            (al_num_eq(al_at(s, al_wrap((i + 2))), 168) or al_num_eq(al_at(s, al_wrap((i + 2))), 169))):
-            acc2 = (cons(al_sub(s, seg, i), acc) if (i > seg) else acc)
+        elif al_truthy(xar_core_m_ls_ps_p(s, i, n, cc)):
+            acc2 = xar_core_m_flush(s, seg, i, acc)
             return xar_sanitize_comment_loop(s, al_wrap((i + 3)), n, al_wrap((i + 3)), is_block, cons(" ", acc2))
         elif (al_truthy(is_block) and
             al_num_eq(cc, 42) and
             (al_wrap((i + 1)) < n) and
             al_num_eq(al_at(s, al_wrap((i + 1))), 47)):
-            acc2 = (cons(al_sub(s, seg, i), acc) if (i > seg) else acc)
+            acc2 = xar_core_m_flush(s, seg, i, acc)
             return xar_sanitize_comment_loop(s, al_wrap((i + 2)), n, al_wrap((i + 2)), is_block, cons("* /", acc2))
         elif (cc >= 128):
             k = xar_utf8_seq_len(s, i, n)
             if (k > 0):
                 return xar_sanitize_comment_loop(s, al_wrap((i + k)), n, seg, is_block, acc)
             else:
-                acc2 = (cons(al_sub(s, seg, i), acc) if (i > seg) else acc)
+                acc2 = xar_core_m_flush(s, seg, i, acc)
                 return xar_sanitize_comment_loop(s, al_wrap((i + 1)), n, al_wrap((i + 1)), is_block, cons("?", acc2))
         else:
             return xar_sanitize_comment_loop(s, al_wrap((i + 1)), n, seg, is_block, acc)
@@ -1134,27 +1144,27 @@ def xar_san_loop(s, i, n, seg, camel, cap_next, acc):
         if ((acc is None) and al_num_eq(seg, 0)):
             return s
         else:
-            return bytes_concat(reverse((cons(al_sub(s, seg, i), acc) if (i > seg) else acc)))
+            return bytes_concat(reverse(xar_core_m_flush(s, seg, i, acc)))
     else:
         cc = al_at(s, i)
         if (al_num_eq(cc, 45) and (al_wrap((i + 1)) < n) and al_num_eq(al_at(s, al_wrap((i + 1))), 62)):
-            acc2 = (cons(al_sub(s, seg, i), acc) if (i > seg) else acc)
+            acc2 = xar_core_m_flush(s, seg, i, acc)
             tok = (("to" if (acc2 is None) else "To") if al_truthy(camel) else "_to_")
             return xar_san_loop(s, al_wrap((i + 2)), n, al_wrap((i + 2)), camel, camel, cons(tok, acc2))
         elif al_num_eq(cc, 45):
-            acc2 = (cons(al_sub(s, seg, i), acc) if (i > seg) else acc)
+            acc2 = xar_core_m_flush(s, seg, i, acc)
             if al_truthy(camel):
                 return xar_san_loop(s, al_wrap((i + 1)), n, al_wrap((i + 1)), camel, al_bool((not (acc2 is None))), (cons("_", acc2) if (acc2 is None) else acc2))
             else:
                 return xar_san_loop(s, al_wrap((i + 1)), n, al_wrap((i + 1)), camel, None, cons("_", acc2))
         elif al_truthy(xar_is_alnum_or_under(cc)):
             if (al_truthy(cap_next) and (cc >= 97) and (cc <= 122)):
-                acc2 = (cons(al_sub(s, seg, i), acc) if (i > seg) else acc)
+                acc2 = xar_core_m_flush(s, seg, i, acc)
                 return xar_san_loop(s, al_wrap((i + 1)), n, al_wrap((i + 1)), camel, None, cons(xar_cap_cc(cc), acc2))
             else:
                 return xar_san_loop(s, al_wrap((i + 1)), n, seg, camel, None, acc)
         else:
-            acc2 = (cons(al_sub(s, seg, i), acc) if (i > seg) else acc)
+            acc2 = xar_core_m_flush(s, seg, i, acc)
             tok = xar_san_special(cc, camel, al_bool((not (acc2 is None))))
             return xar_san_loop(s, al_wrap((i + 1)), n, al_wrap((i + 1)), camel, None, cons(tok, acc2))
 
@@ -1175,6 +1185,18 @@ def xar_last_slash_loop(s, i, n, last):
         return last
     else:
         return xar_last_slash_loop(s, al_wrap((i + 1)), n, (i if al_num_eq(al_at(s, i), 47) else last))
+
+# Return the `mod/member` split index of a symbol name (its last `/`), or -1 for slash-free names and
+# the division operators `/`, `fx/` and `f64/`.
+# local
+def xar_core_m_sym_slash(raw, n):
+    if (al_equal(raw, "/") or
+        al_equal(raw, "fx/") or
+        al_equal(raw, "f64/") or
+        (bytes_find_byte(raw, 0, 47) < 0)):
+        return -1
+    else:
+        return xar_last_slash_loop(raw, 0, n, -1)
 
 # Split a dotted module path (e.g. `a.b.c`) into its component segment strings.
 def xar_split_dot_loop(s: str, i: int, n: int, start: int, acc: XarStrList) -> XarStrList:
@@ -1248,14 +1270,7 @@ def xar_sanitize_ident_base(raw, lang, kw):
         return "_"
     else:
         n = al_len(raw)
-        sl = (
-            -1
-            if (al_equal(raw, "/") or
-                al_equal(raw, "fx/") or
-                al_equal(raw, "f64/") or
-                (bytes_find_byte(raw, 0, 47) < 0))
-            else xar_last_slash_loop(raw, 0, n, -1)
-        )
+        sl = xar_core_m_sym_slash(raw, n)
         if ((sl > 0) and
             (al_wrap((sl + 1)) < n) and
             al_truthy(xar_qual_prefix_ok(raw, al_sub(raw, 0, sl), kw))):
@@ -1343,11 +1358,7 @@ def xar_ts_resolve_alias_pfx(raw, env, stbl):
         return (None, None)
     else:
         n = al_len(raw)
-        sl = (
-            -1
-            if (al_equal(raw, "/") or al_equal(raw, "fx/") or al_equal(raw, "f64/"))
-            else xar_last_slash_loop(raw, 0, n, -1)
-        )
+        sl = xar_core_m_sym_slash(raw, n)
         if ((sl > 0) and
             (al_wrap((sl + 1)) < n) and
             (not al_truthy(xar_top_slash_sym_p(raw, xar_env_kw(env))))):
@@ -1406,11 +1417,7 @@ def xar_resolve_mod_sym(raw, is_type, env, stbl):
             return (cm, raw)
         else:
             n = al_len(raw)
-            sl = (
-                -1
-                if (al_equal(raw, "/") or al_equal(raw, "fx/") or al_equal(raw, "f64/"))
-                else xar_last_slash_loop(raw, 0, n, -1)
-            )
+            sl = xar_core_m_sym_slash(raw, n)
             if ((sl > 0) and (al_wrap((sl + 1)) < n)):
                 pfx = string_downcase(al_sub(raw, 0, sl))
                 mem = al_sub(raw, al_wrap((sl + 1)), n)
@@ -1436,25 +1443,38 @@ def xar_resolve_mod_sym(raw, is_type, env, stbl):
                     else:
                         return (None, None)
 
+# Return the collision-resolved `__pascal_<key>` base recorded by the pre-scan, or NAME's plain
+# PascalCase spelling when the symbol table has no entry.
+# local
+def xar_core_m_pascal_base(stbl, key, name):
+    hit = (None if (stbl is None) else stbl.get(("__pascal_" + key)))
+    if (hit is None):
+        return xar_pascal_loop(name, 0, al_len(name), True, None)
+    else:
+        return hit
+
+# Look up the PascalCase base the enclosing inline module declared for a type name, or nil outside a
+# module or when the module declares no such type.
+# local
+def xar_core_m_curmod_pascal(raw, env, stbl):
+    cm = (None if (env is None) else xar_env_curmod(env))
+    if ((not (cm is None)) and (not (stbl is None))):
+        return stbl.get(("__pascal_" + cm + "/" + string_downcase(raw)))
+    else:
+        return None
+
 # Resolve a type/variant name to its collision-free PascalCase identifier, prefixing inline-module
 # types in Py/JS and honoring module-local declaration casing and colliding TS namespace aliases.
 def xar_lookup_pascal_in(raw, env, stbl, kw, lang):
     if al_truthy(xar_str_eq2(lang, "py", "js")):
         tmod, mem = xar_resolve_mod_sym(raw, True, env, stbl)
         if (not (tmod is None)):
-            qlow = (tmod + "/" + string_downcase(mem))
-            hit = (None if (stbl is None) else stbl.get(("__pascal_" + qlow)))
-            mbase = (xar_pascal_loop(mem, 0, al_len(mem), True, None) if (hit is None) else hit)
+            mbase = xar_core_m_pascal_base(stbl, (tmod + "/" + string_downcase(mem)), mem)
             return xar_fix_ident_head((xar_mod_pascal_pfx(tmod, kw) + "__" + mbase), kw)
         else:
             return xar_lookup_pascal(raw, stbl, kw)
     elif al_equal(lang, "ts"):
-        cm = (None if (env is None) else xar_env_curmod(env))
-        hit_cm = (
-            stbl.get(("__pascal_" + cm + "/" + string_downcase(raw)))
-            if ((not (cm is None)) and (not (stbl is None)))
-            else None
-        )
+        hit_cm = xar_core_m_curmod_pascal(raw, env, stbl)
         if (not (hit_cm is None)):
             return xar_fix_ident_head(hit_cm, kw)
         elif al_truthy(xar_top_type_p(raw, stbl)):
@@ -1467,18 +1487,12 @@ def xar_lookup_pascal_in(raw, env, stbl, kw, lang):
                 pfx_low = string_downcase(al_sub(raw, 0, sl))
                 tm = (None if (al is None) else al.get(pfx_low))
                 qlow = (string_downcase(mem) if (tm is None) else (tm + "/" + string_downcase(mem)))
-                hit = (None if (stbl is None) else stbl.get(("__pascal_" + qlow)))
-                mbase = (xar_pascal_loop(mem, 0, al_len(mem), True, None) if (hit is None) else hit)
+                mbase = xar_core_m_pascal_base(stbl, qlow, mem)
                 return (tpfx + "." + xar_fix_ident_head(mbase, kw))
             else:
                 return xar_lookup_pascal(raw, stbl, kw)
     else:
-        cm = (None if (env is None) else xar_env_curmod(env))
-        hit_cm = (
-            stbl.get(("__pascal_" + cm + "/" + string_downcase(raw)))
-            if ((not (cm is None)) and (not (stbl is None)))
-            else None
-        )
+        hit_cm = xar_core_m_curmod_pascal(raw, env, stbl)
         if (not (hit_cm is None)):
             return xar_fix_ident_head(hit_cm, kw)
         else:
@@ -1488,11 +1502,7 @@ def xar_lookup_pascal_in(raw, env, stbl, kw, lang):
 # `mod/Type` paths only when the prefix is a declared module/alias and the name is not a top-level bare type.
 def xar_lookup_pascal(raw, stbl, kw):
     n = al_len(raw)
-    sl = (
-        -1
-        if (al_equal(raw, "/") or al_equal(raw, "fx/") or al_equal(raw, "f64/"))
-        else xar_last_slash_loop(raw, 0, n, -1)
-    )
+    sl = xar_core_m_sym_slash(raw, n)
     if ((sl > 0) and
         (al_wrap((sl + 1)) < n) and
         al_truthy(xar_qual_prefix_ok(raw, al_sub(raw, 0, sl), kw)) and
@@ -1501,15 +1511,10 @@ def xar_lookup_pascal(raw, stbl, kw):
         mem = al_sub(raw, al_wrap((sl + 1)), n)
         lang = xar_kw_lang_from_map(kw)
         sep = ("::" if al_equal(lang, "rust") else ".")
-        low = string_downcase(raw)
-        hit = (None if (stbl is None) else stbl.get(("__pascal_" + low)))
-        mbase = (xar_pascal_loop(mem, 0, al_len(mem), True, None) if (hit is None) else hit)
+        mbase = xar_core_m_pascal_base(stbl, string_downcase(raw), mem)
         return (xar_fmt_mod_path(pfx, lang, kw) + sep + xar_fix_ident_head(mbase, kw))
     else:
-        low = string_downcase(raw)
-        hit = (None if (stbl is None) else stbl.get(("__pascal_" + low)))
-        base = (xar_pascal_loop(raw, 0, al_len(raw), True, None) if (hit is None) else hit)
-        return xar_fix_ident_head(base, kw)
+        return xar_fix_ident_head(xar_core_m_pascal_base(stbl, string_downcase(raw), raw), kw)
 
 # Scope env: (vec rmap used kw curmod aliases unqual)
 # Create a fresh scope environment initialized with the target language's plain keyword map.
@@ -1702,14 +1707,6 @@ def xar_collect_syms(x, stk: list[Any], seen: dict[Any, bool], acc: XarStrList) 
         else:
             return xar_collect_syms(head(stk), tail(stk), seen, acc)
 
-# Precompute the set of all base-sanitized identifiers so fresh `_N` suffixes never collide with
-# another symbol's base.
-def xar_mangle_bases(names: XarStrList, lang: str, kw: dict[Any, Any], acc: XarStrSet) -> XarStrSet:
-    if (names is None):
-        return acc
-    else:
-        return xar_mangle_bases(tail(names), lang, kw, map_put(acc, xar_sanitize_ident_base(head(names), lang, kw), True))
-
 # Find the lowest `base_N` candidate unused by both already-assigned names and every symbol's base
 # form.
 def xar_mangle_fresh(base: str, k: int, taken: dict[Any, Any], bases: XarStrSet) -> str:
@@ -1718,20 +1715,6 @@ def xar_mangle_fresh(base: str, k: int, taken: dict[Any, Any], bases: XarStrSet)
         return xar_mangle_fresh(base, al_wrap((k + 1)), taken, bases)
     else:
         return cand
-
-# Legacy first-occurrence injective mangling pass assigning `_2`/`_3` overrides for colliding
-# sanitized names.
-def xar_mangle_assign(names: XarStrList, lang: str, kw: dict[Any, Any], bases: XarStrSet, taken: dict[Any, Any], ov: XarStrMap):
-    if (names is None):
-        return (taken, ov)
-    else:
-        raw = head(names)
-        b = xar_sanitize_ident_base(raw, lang, kw)
-        if (al_equal(raw, "_") or (not (b in taken))):
-            return xar_mangle_assign(tail(names), lang, kw, bases, map_put(taken, b, raw), ov)
-        else:
-            cand = xar_mangle_fresh(b, 2, taken, bases)
-            return xar_mangle_assign(tail(names), lang, kw, bases, map_put(taken, cand, raw), map_put(ov, ("mg: " + raw), cand))
 
 # Seed the taken-name table with all `al_*` runtime helper names so user identifiers never shadow
 # emitted helpers.
@@ -2110,19 +2093,6 @@ def xar_ty_is_unique_p(ty):
         return (xar_str_eq2(hn, "vec", "map") if al_truthy(isb) else None)
     else:
         return None
-
-# Strip a leading `!` from a unique type symbol or parameterized unique container to recover its underlying base type.
-def xar_ty_unique_base(ty):
-    if (not al_truthy(xar_ty_is_unique_p(ty))):
-        return ty
-    elif symbolp(ty):
-        s = str(ty)
-        return string_to_symbol(al_sub(s, 1, al_len(s)))
-    elif (pairp(ty) and symbolp(head(ty))):
-        s = str(head(ty))
-        return cons(string_to_symbol(al_sub(s, 1, al_len(s))), tail(ty))
-    else:
-        return ty
 
 # Lowercased parameter name of one generic header element: a bare type parameter, or the head of a
 # Wave-T9C constrained group `(a Ord Show)`.
@@ -4814,13 +4784,6 @@ def xar_add_tparams_map(tps, stbl):
         v1 = xar_tparam_strs_to_set(tvars, v0)
         return map_put(map_put(map_put(stbl, "__all_tparams", m1), "__all_tvar_names", v1), "__has_generics", True)
 
-# Register a list of value/function symbols as members defined inside an inline module.
-def xar_mod_add_defs_list(mdefs, names):
-    if (names is None):
-        return mdefs
-    else:
-        return xar_mod_add_defs_list(map_put(mdefs, string_downcase(str(head(names))), True), tail(names))
-
 # Register generated `<struct>-<field>` getters and `<struct>-with-<field>` updaters in an inline
 # module's definition set.
 def xar_mod_add_struct_def_names(mdefs, slow, fnames):
@@ -4995,6 +4958,11 @@ def xar_trait_owns_method_p(tlow: str, mlow: str, stbl) -> bool:
         else None
     )
 
+# Accept a `struct`/`type`/`data` header that is a bare name symbol or a `(Name tparam ...)` list.
+# local
+def xar_core_m_type_hdr_p(hdr) -> bool:
+    return (symbolp(hdr) or (pairp(hdr) and symbolp(head(hdr))))
+
 # Rendered trait name for a target identifier namespace, falling back to the raw spelling when the
 # trait is declared in another compilation unit.
 def xar_trait_pascal(traw, stbl, kw) -> str:
@@ -5037,7 +5005,7 @@ def xar_prescan_type_hdrs_loop(forms, stbl, cases, mod_pfx):
             elif (al_equal(hn, "type") and
                 pairp(tail(f)) and
                 pairp(tail(tail(f))) and
-                (symbolp(head(tail(f))) or (pairp(head(tail(f))) and symbolp(head(head(tail(f))))))):
+                al_truthy(xar_core_m_type_hdr_p(head(tail(f))))):
                 _tsym, traw, tps = xar_split_type_hdr(head(tail(f)))
                 tlow = string_downcase(traw)
                 tpbase = xar_pascal_base_for(traw, cases)
@@ -5050,7 +5018,7 @@ def xar_prescan_type_hdrs_loop(forms, stbl, cases, mod_pfx):
                 return xar_prescan_type_hdrs_loop(rem, st2, cases, mod_pfx)
             elif (al_truthy(xar_str_eq2(hn, "defstruct", "struct")) and
                 pairp(tail(f)) and
-                (symbolp(head(tail(f))) or (pairp(head(tail(f))) and symbolp(head(head(tail(f))))))):
+                al_truthy(xar_core_m_type_hdr_p(head(tail(f))))):
                 _ssym, sname, tps = xar_split_type_hdr(head(tail(f)))
                 slow = string_downcase(sname)
                 pbase = xar_pascal_base_for(sname, cases)
@@ -5064,9 +5032,7 @@ def xar_prescan_type_hdrs_loop(forms, stbl, cases, mod_pfx):
                 )
                 st2 = xar_mod_put_def(xar_mod_put_def(xar_mod_put_def(st1, mod_pfx, slow), mod_pfx, ("make-" + slow)), mod_pfx, (slow + "-p"))
                 return xar_prescan_type_hdrs_loop(rem, st2, cases, mod_pfx)
-            elif (al_equal(hn, "data") and
-                pairp(tail(f)) and
-                (symbolp(head(tail(f))) or (pairp(head(tail(f))) and symbolp(head(head(tail(f))))))):
+            elif (al_equal(hn, "data") and pairp(tail(f)) and al_truthy(xar_core_m_type_hdr_p(head(tail(f))))):
                 _tsym, traw, tps = xar_split_type_hdr(head(tail(f)))
                 tlow = string_downcase(traw)
                 tpbase = xar_pascal_base_for(traw, cases)
@@ -5162,7 +5128,7 @@ def xar_prescan_type_fields_loop(forms, stbl, mod_ctx, mod_pfx):
                 return xar_prescan_type_fields_loop(rem, stbl, xar_mod_ctx_apply_import(mod_ctx, f, stbl), mod_pfx)
             elif (al_truthy(xar_str_eq2(hn, "defstruct", "struct")) and
                 pairp(tail(f)) and
-                (symbolp(head(tail(f))) or (pairp(head(tail(f))) and symbolp(head(head(tail(f))))))):
+                al_truthy(xar_core_m_type_hdr_p(head(tail(f))))):
                 _ssym, sname, tps = xar_split_type_hdr(head(tail(f)))
                 slow = string_downcase(sname)
                 tpset = xar_tparam_strs_to_set(tps, {})
@@ -5215,7 +5181,7 @@ def xar_prescan_top_loop_mod(forms, df, st, ef, sx, jt, sp, pm, io, stbl, cases,
                 if (al_equal(hn, "module") and pairp(tail(f)) and symbolp(head(tail(f)))):
                     mpfx = string_downcase(str(head(tail(f))))
                     mres = xar_prescan_top_loop_mod(tail(tail(f)), df, st, ef, sx, jt, sp, pm, io, stbl, cases, xar_mod_ctx_empty(mpfx), mpfx)
-                    return xar_prescan_top_loop_mod(rem, al_at(mres, 0), al_at(mres, 1), al_at(mres, 2), al_at(mres, 3), al_at(mres, 4), al_at(mres, 5), al_at(mres, 6), al_at(mres, 8), al_at(mres, 7), cases, mod_ctx, mod_pfx)
+                    return xar_core_m_prescan_resume(rem, mres, cases, mod_ctx, mod_pfx)
                 elif al_equal(hn, "import"):
                     return xar_prescan_top_loop_mod(rem, df, st, ef, sx, jt, sp, pm, io, stbl, cases, xar_mod_ctx_apply_import(mod_ctx, f, stbl), mod_pfx)
                 elif al_equal(hn, "export"):
@@ -5224,7 +5190,7 @@ def xar_prescan_top_loop_mod(forms, df, st, ef, sx, jt, sp, pm, io, stbl, cases,
                     return xar_prescan_top_loop_mod(rem, df, st, ef, sx, jt, sp, pm, io, stbl, cases, mod_ctx, mod_pfx)
                 elif al_truthy(xar_impl_form_p(f)):
                     mres = xar_prescan_top_loop_mod(xar_impl_renamed_members(f), df, st, ef, sx, jt, sp, pm, io, stbl, cases, mod_ctx, mod_pfx)
-                    return xar_prescan_top_loop_mod(rem, al_at(mres, 0), al_at(mres, 1), al_at(mres, 2), al_at(mres, 3), al_at(mres, 4), al_at(mres, 5), al_at(mres, 6), al_at(mres, 8), al_at(mres, 7), cases, mod_ctx, mod_pfx)
+                    return xar_core_m_prescan_resume(rem, mres, cases, mod_ctx, mod_pfx)
                 elif (al_equal(hn, "defun") or
                     al_equal(hn, "defun-local") or
                     al_equal(hn, "def") or
@@ -5257,14 +5223,19 @@ def xar_prescan_top_loop_mod(forms, df, st, ef, sx, jt, sp, pm, io, stbl, cases,
                 elif (al_equal(hn, "type") and pairp(tail(f)) and pairp(tail(tail(f)))):
                     return xar_prescan_top_loop_mod(rem, df, st, ef, sx, jt, sp, pm, io, stbl, cases, mod_ctx, mod_pfx)
                 elif (al_equal(hn, "defstruct") or al_equal(hn, "struct") or al_equal(hn, "data")):
-                    if (pairp(tail(f)) and
-                        (symbolp(head(tail(f))) or (pairp(head(tail(f))) and symbolp(head(head(tail(f))))))):
+                    if (pairp(tail(f)) and al_truthy(xar_core_m_type_hdr_p(head(tail(f))))):
                         return xar_prescan_top_loop_mod(rem, df, al_wrap((st + 1)), ef, sx, jt, sp, pm, io, stbl, cases, mod_ctx, mod_pfx)
                     else:
                         return xar_prescan_top_loop_mod(rem, df, st, ef, sx, jt, sp, pm, io, stbl, cases, mod_ctx, mod_pfx)
                 else:
                     nsx, njt, nsp, npm, nio = xar_prescan_expr_loop([f], sx, jt, sp, pm, io)
                     return xar_prescan_top_loop_mod(rem, df, st, ef, nsx, njt, nsp, npm, nio, stbl, cases, mod_ctx, mod_pfx)
+
+# Continue the top-level pre-scan over REM from the counters and symbol table a nested module or
+# impl-body pre-scan returned as #(df st ef sx jt sp pm stbl io).
+# local
+def xar_core_m_prescan_resume(rem, mres, cases, mod_ctx, mod_pfx):
+    return xar_prescan_top_loop_mod(rem, al_at(mres, 0), al_at(mres, 1), al_at(mres, 2), al_at(mres, 3), al_at(mres, 4), al_at(mres, 5), al_at(mres, 6), al_at(mres, 8), al_at(mres, 7), cases, mod_ctx, mod_pfx)
 
 # Record every variadic `&rest` function as `__varfn_<key>` -> fixed leading parameter count, so a
 # target without variadics (Rust) can pack a call's trailing arguments into the single tail argument
@@ -5499,14 +5470,6 @@ def xar_render_py_tvar_names(vs: XarStrList, acc: XarStrList) -> str:
     else:
         tv = head(vs)
         return xar_render_py_tvar_names(tail(vs), cons((tv + " = TypeVar(\"" + tv + "\")\n"), acc))
-
-# Emit `T = TypeVar("T")` declarations for all generic type parameters used in a Python rendering.
-def xar_render_py_tvar_lines(ks: XarStrList, kw: dict[Any, Any], acc: XarStrList) -> str:
-    if (ks is None):
-        return bytes_concat(reverse(acc))
-    else:
-        tv = xar_pascal_ident(head(ks), kw)
-        return xar_render_py_tvar_lines(tail(ks), kw, cons((tv + " = TypeVar(\"" + tv + "\")\n"), acc))
 
 # Emit the target-language file header banner (summary stats, effects, JS BigInt note, and Python
 # dataclass/typing imports).
