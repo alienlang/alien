@@ -886,7 +886,9 @@
         r
         (cons 'ok (put (cdr r) "__keys__" ks)))))
 
-  ;; Initializes sharded FSDP AdamW moment maps matching shard-params.
+  ;; Initializes sharded FSDP AdamW moment maps matching shard-params.  The zero moments stay pure
+  ;; (no runtime handles): fsdp-mlp-step! creates them internally and never returns them, so uploaded
+  ;; buffers would leak two handles per layer on every nil shard-opt call.
   (def- fsdp-init-opt-loop! ((sess rt/RtSession) (shard-params any) (ks (list str))
                              (acc-m any) (acc-v any)) -> (pair sym any) (!io !fs !net !try)
     (if (null ks)
@@ -895,8 +897,8 @@
              (sh-t (map-get-or shard-params k nil))
              (dt (ten/tensor-dtype sh-t))
              (sh-shape (ten/tensor-shape sh-t))
-             (zm-r (ex/ml-upload-tensor! sess (ten/tensor-zeros sh-shape dt)))
-             (zv-r (ex/ml-upload-tensor! sess (ten/tensor-zeros sh-shape dt))))
+             (zm-r (cons 'ok (ten/tensor-zeros sh-shape dt)))
+             (zv-r (cons 'ok (ten/tensor-zeros sh-shape dt))))
         (cond
           ((eq (car zm-r) 'err)
            (let ((_d20a (free-tensor-map! sess acc-m))
