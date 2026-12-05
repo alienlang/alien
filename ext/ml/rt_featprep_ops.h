@@ -248,7 +248,7 @@ static inline __m512d fp_vlog1p_pd(__m512d x) {
     p = _mm512_add_pd(_mm512_mul_pd(p, s), one);
     __m512d logm = _mm512_mul_pd(_mm512_add_pd(t, t), p);
 
-    __m512d corr = _mm512_mul_pd(c, _mm512_rcp14_pd(u));
+    __m512d corr = _mm512_div_pd(c, u);
     const __m512d ln2_hi = _mm512_set1_pd(0x1.62e42fefa3800p-1);
     const __m512d ln2_lo = _mm512_set1_pd(0x1.ef35793c76730p-45);
     __m512d lo = _mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(kd, ln2_lo), logm), corr);
@@ -707,10 +707,7 @@ static void fp_dense_worker(void *ctx, int tid, int nt) {
             const __m512d vlo = _mm512_set1_pd(c.lo);
             const __m512d vhi = _mm512_set1_pd(c.hi);
             const __m512d vcen = _mm512_set1_pd(c.center);
-            const double inv_den = c.norm ? (1.0 / c.denom) : 0.0;
-            const bool use_mul_inv = c.norm && isfinite(inv_den) && inv_den != 0.0;
             const __m512d vden = _mm512_set1_pd(c.denom);
-            const __m512d vinv = _mm512_set1_pd(inv_den);
             for (size_t r = 0; r < full8; r += 8) {
                 __m512d x = _mm512_cvtps_pd(_mm256_loadu_ps(src + r));
                 __mmask8 fin = _mm512_cmp_pd_mask(_mm512_sub_pd(x, x), vzero, _CMP_EQ_OQ);
@@ -722,8 +719,7 @@ static void fp_dense_worker(void *ctx, int tid, int nt) {
                     x = fp_vlog1p_pd(xpos);
                 }
                 if (c.norm) {
-                    __m512d diff = _mm512_sub_pd(x, vcen);
-                    x = use_mul_inv ? _mm512_mul_pd(diff, vinv) : _mm512_div_pd(diff, vden);
+                    x = _mm512_div_pd(_mm512_sub_pd(x, vcen), vden);
                 }
                 __mmask8 ok = (__mmask8)(_mm512_cmp_pd_mask(x, vflt_neg, _CMP_GE_OQ) &
                                          _mm512_cmp_pd_mask(x, vflt_max, _CMP_LE_OQ));
