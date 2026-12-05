@@ -1,0 +1,50 @@
+#!/usr/bin/env alien-run
+;; Generate deterministic, synthetic input outside the timed processes.
+
+;; Use two whitespace bytes per record so JSON must parse rather than copy its input.
+(def- json-text ((i i64) (out !strbuf)) -> str
+  (if (= i 65536)
+      (strbuf-to-str (strbuf-push-byte! out 93))
+      (let* ((row (cat "\n  {\"active\":true,\"attrs\":{\"color\":\"blue\",\"grade\":7},\"id\":" (str i)
+                       ",\"name\":\"Parcel \\\"Ocean\\\"\",\"notes\":\"Ready for pickup.\\nLeave at receiving desk.\",\"tags\":[\"tracked\",\"fragile\"]}"))
+             ((out !strbuf) (if (= i 0) out (strbuf-push-byte! out 44))))
+        (json-text (+ i 1) (strbuf-push-str! out row)))))
+
+;; Sprinkle sparse hits into otherwise ordinary synthetic service logs.
+(def- logs ((i i64) (out !strbuf)) -> str
+  (if (= i 32768)
+      (strbuf-to-str out)
+      (let* ((row (cat "request=" (str i) " service=dispatch route=/v1/parcels time=12ms region=west worker=17 result=completed"))
+             (extra (if (= (fxand i 127) 0)
+                        (cat " literalneedle status=" (if (= (fxand i 128) 0) "WARN" "ERR") " trace=AZ1234:done") "")))
+        (logs (+ i 1) (strbuf-push-str! out (cat row extra "\n"))))))
+
+;; Exercise plain fields and quoted commas, doubled quotes and embedded newlines.
+(def- csv-text ((i i64) (out !strbuf)) -> str
+  (if (= i 32768)
+      (strbuf-to-str out)
+      (let ((label (if (= (fxand i 3) 0) "\"dock, \"\"north\"\"\nlevel 2\"" "west warehouse")))
+        (csv-text (+ i 1) (strbuf-push-str! out (cat (str i) ",parcel-" (str i) "," label ",arrived\n"))))))
+
+;; Pair an absolute hierarchical base with a query-bearing relative reference.
+(def- url-text ((i i64) (out !strbuf)) -> str
+  (if (= i 32768)
+      (strbuf-to-str out)
+      (url-text (+ i 1)
+                (strbuf-push-str! out (cat "https://example.test:8443/p/" (str i) "/source/index\t../item/./detail?from=queue#top\n")))))
+
+;; Generate opaque data for codecs without borrowing repository or production data.
+(def- binary-text ((i i64) (out !strbuf)) -> str
+  (if (= i 262144)
+      (strbuf-to-str (strbuf-push-byte! out 255))
+      (binary-text (+ i 1) (strbuf-push-str! out (bytes-u64 (fx* (+ i 1) 2654435761))))))
+
+;; Write the common inputs into the caller-owned scratch directory.
+(def xa-cli-main () -> i64 (!io !fs)
+  (let ((dir (cadr (sys-argv))))
+    (write-file (cat dir "/json.txt") (json-text 0 (strbuf-push-byte! (strbuf-new 12582912) 91)))
+    (write-file (cat dir "/regex.txt") (logs 0 (strbuf-new 4194304)))
+    (write-file (cat dir "/raw.bin") (binary-text 0 (strbuf-new 2097153)))
+    (write-file (cat dir "/csv.txt") (csv-text 0 (strbuf-new 2097152)))
+    (write-file (cat dir "/url.txt") (url-text 0 (strbuf-new 3145728)))
+    0))

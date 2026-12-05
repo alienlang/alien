@@ -1,0 +1,82 @@
+#!/usr/bin/env alien-run
+;;; Runs the embedded Metal Shading Language kernels of ext/ml/rt_metal_ops.h on the CPU through
+;;; tests/ml/fixtures/m13_msl_cpu_emu.cpp: all 11 kernels against FP64 references, with IEEE-754
+;;; denormals and with flush-to-zero (which MSL allows GPUs to use), on hosts without an Apple GPU.
+
+(import exp.sh :as sh)
+
+;; Runs a command under timeout and fails with stdout/stderr diagnostics on nonzero exit.
+(def- checked! ((timer str) (seconds str) (args (list str))) -> str !exec
+  (let ((res (sh/exec-cmd (cons timer (cons seconds args)) "")))
+    (if (fx= (at res 0) 0)
+      (at res 1)
+      (error (cat (format-sexp args) " failed (rc=" (str (at res 0)) "): " (at res 1) (at res 2))))))
+
+;; Counts non-overlapping occurrences of needle in hay from offset start.
+(def- count-sub ((hay str) (needle str) (start i64) (acc i64)) -> i64
+  (let ((i (string-find hay needle start)))
+    (if (fx< i 0) acc (count-sub hay needle (fx+ i (len needle)) (fx+ acc 1)))))
+
+;; Fails unless the host source contains needle exactly want times.
+(def- expect-count! ((hay str) (needle str) (want i64)) -> bool
+  (let ((got (count-sub hay needle 0 0)))
+    (if (fx= got want)
+      t
+      (error (cat "ext/ml/rt_metal_ops.m: expected " (str want) "x `" needle "`, found " (str got)
+                  " (update run_* in tests/ml/fixtures/m13_msl_cpu_emu.cpp to the new dispatch geometry)")))))
+
+;; Pins the threadgroup sizes and grids that the emulator mirrors from the Objective-C host code.
+(def- check-dispatch-geometry! () -> bool (!io !fs-ro)
+  (let ((imp (read-file "ext/ml/rt_metal_ops.m")))
+    (expect-count! imp "MTLSize tg = MTLSizeMake(16, 16, 1);" 1)
+    (expect-count! imp "MTLSizeMake((NSUInteger)((N - 1u) / 16u + 1u)," 1)
+    (expect-count! imp "(NSUInteger)((M - 1u) / 16u + 1u), 1);" 1)
+    (expect-count! imp "MTLSize tg = MTLSizeMake(128, 1, 1);" 3)
+    (expect-count! imp "MTLSize grid = MTLSizeMake((NSUInteger)((N - 1u) / 4u + 1u), 1, 1);" 3)
+    (expect-count! imp "MTLSize tg = MTLSizeMake(256, 1, 1);" 4)
+    (expect-count! imp "MTLSize grid = MTLSizeMake(rows, 1, 1);" 2)
+    (expect-count! imp "MTLSize grid = MTLSizeMake((NSUInteger)((total - 1u) / 256u + 1u), 1, 1);" 1)
+    (expect-count! imp "MTLSize grid = MTLSizeMake((NSUInteger)((n - 1u) / 256u + 1u), 1, 1);" 1)
+    (expect-count! imp "MTLSize tg = MTLSizeMake(32, 1, 1);" 1)
+    (expect-count! imp "MTLSize grid = MTLSizeMake(Sq, (NSUInteger)bh, 1);" 1)
+    (print "[PASS] Emulator dispatch geometry matches ext/ml/rt_metal_ops.m (16x16, 128, 256, 32-thread groups)")
+    t))
+
+;; Returns the first C++ compiler found among c++, g++ and clang++, or nil.
+(def- find-cxx ((names (list str))) -> (? str) (!fs-ro !exec)
+  (if (null names)
+    nil
+    (let ((hit (sh/which (car names))))
+      (if (null hit) (find-cxx (cdr names)) hit))))
+
+;; Dumps rt_metal_msl_source(), compiles it as C++ against the emulator shim, and runs both FP modes.
+(def- run-emulator! ((dir str) (cxx str) (timer str)) -> bool (!io !fs !fs-ro !exec)
+  (let ((src "tests/ml/fixtures/m13_msl_cpu_emu.cpp")
+        (dump (sh/path-join dir "m13-msl-dump"))
+        (emu (sh/path-join dir "m13-msl-emu"))
+        (msl (sh/path-join dir "alien_kernels.metal")))
+    (write-file (sh/path-join dir "metal_stdlib") "/* empty stand-in for <metal_stdlib> */\n")
+    (checked! timer "120" (list cxx "-std=c++17" "-Wall" "-Wextra" "-Werror" "-DM13_EMU_DUMP" "-I." src "-o" dump))
+    (checked! timer "30" (list dump msl))
+    (checked! timer "300"
+      (list cxx "-std=c++17" "-O1" "-fsigned-char" "-ffp-contract=off" "-fno-fast-math" "-pthread"
+        "-Wall" "-Wextra" "-Werror" "-Wno-attributes" (cat "-I" dir) (cat "-DMSL_FILE=\"" msl "\"") src "-o" emu))
+    (let ((out (checked! timer "900" (list emu))))
+      (print out)
+      (if (fx>= (string-find out "M13_MSL_CPU_EMU_PASSED" 0) 0)
+        t
+        (error "MSL CPU emulator did not report M13_MSL_CPU_EMU_PASSED")))))
+
+;; Entrypoint: static geometry pin, then the emulator build and run when a C++ compiler is present.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
+  (let ((cxx (find-cxx (list "c++" "g++" "clang++")))
+        (timer (let ((t1 (sh/which "timeout"))) (if (null t1) (sh/which "gtimeout") t1))))
+    (check-dispatch-geometry!)
+    (cond
+      ((null timer) (print "[SKIP] MSL CPU emulator: timeout not found"))
+      ((null cxx) (print "[SKIP] MSL CPU emulator: c++ / g++ / clang++ not found"))
+      (t
+       (sh/with-temp-dir "m13-msl-emu" (lambda ((dir str)) (run-emulator! dir (str cxx) (str timer))))
+       (print "[PASS] MSL CPU emulator: 11 kernels vs FP64 references, IEEE and flush-to-zero")
+       (print "M13_METAL_MSL_EMU_PASSED")))
+    0))

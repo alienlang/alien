@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 156 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 158 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1755,9 +1755,13 @@ export function xavAirBuiltinCloNames(): XaiStrList {
     "f64p",
     "f64sqrt",
     "ffi-alloc-buf",
+    "ffi-copy-at",
+    "ffi-find-json-special",
     "ffi-free-buf",
     "ffi-memcpy",
     "ffi-memset",
+    "ffi-skip-json-ws",
+    "ffi-span-eq",
     "ffi-null-ptr",
     "ffi-ptr-add",
     "ffi-ptr-null?",
@@ -2850,6 +2854,11 @@ export function xavAirLMiscTypingErr(dsts: XaiStrPairList, op: string, args: unk
     );
   } else if (al_equal(op, "l.addr")) {
     return al_or(xavAirDst1Err(dsts, "ptr", op), () => xavAirOpndInErr(a0, "val", valTy, "l.addr operand"));
+  } else if (al_equal(op, "l.i64.to.ptr")) {
+    return al_or(
+      xavAirDst1Err(dsts, "ptr", op),
+      () => xavAirOpndInErr(a0, "i64", valTy, "l.i64.to.ptr operand")
+    );
   } else if ((al_equal(op, "l.alloc") || al_equal(op, "l.alloc.fill"))) {
     return al_or(
       xavAirDst1Err(dsts, "ptr", op),
@@ -3348,36 +3357,87 @@ export function xavAirPtrOpndsErr(op: string, args: unknown, xs: unknown, valTy:
  * Ops that may define a raw ptr destination: l.addr, l.alloc and l.alloc.fill (the privileged producers never
  * verify) and a select or refine of ptrs (each typed above). No call may: xav-air-fn-sig-err bars ptr results.
  */
-export function xavAirPtrDstOkP(op: string): boolean {
+export function xavAirPtrDstOkP(op: string, ffiI2pP: boolean): boolean {
   return (
-    al_equal(op, "l.addr") ||
-    (
-      al_equal(op, "l.alloc") ||
-      (al_equal(op, "l.alloc.fill") || (al_equal(op, "l.select") || al_equal(op, "h.refine")))
-    )
+    al_equal(op, "l.addr")
+      ? true
+      : (
+        al_equal(op, "l.alloc")
+          ? true
+          : (
+            al_equal(op, "l.alloc.fill")
+              ? true
+              : (al_equal(op, "l.select") ? true : (al_equal(op, "h.refine") ? true : ffiI2pP))
+          )
+      )
   );
 }
 
+/** True when clause list carries `(cap ffi)` / `(cap "ffi")` / `(attr cap "ffi")` (inline FFI ptr cast). */
+export function xavAirClausesFfiCapP(cls: unknown): boolean {
+  if ((!pairp(cls))) {
+    return null;
+  } else {
+    const c = head(cls);
+    const h = (pairp(c) ? xavAirId(head(c)) : null);
+    if ((al_equal(h, "cap") && pairp(tail(c)) && al_equal(xavAirId(nth(1n, c)), "ffi"))) {
+      return true;
+    } else if ((al_equal(h, "attr") &&
+      pairp(tail(c)) &&
+      pairp(tail(tail(c))) &&
+      al_equal(xavAirId(nth(1n, c)), "cap") &&
+      al_equal(xavAirId(nth(2n, c)), "ffi"))) {
+      return true;
+    } else if ((al_equal(h, "attrs") && pairp(tail(c)) && al_truthy(xavAirClausesFfiCapP(tail(c))))) {
+      return true;
+    } else {
+      return xavAirClausesFfiCapP(tail(cls));
+    }
+  }
+}
+
+/** True when function attrs carry `(caps ... ffi ...)` allowing inline `(cap ffi)` `l.i64.to.ptr`. */
+export function xavAirFnHasFfiCapP(attrs: unknown): boolean {
+  if ((!pairp(attrs))) {
+    return null;
+  } else {
+    const a = head(attrs);
+    const h = (pairp(a) ? xavAirId(head(a)) : null);
+    if ((al_equal(h, "caps") && al_truthy(xavAirListHasIdP(tail(a), "ffi")))) {
+      return true;
+    } else {
+      return xavAirFnHasFfiCapP(tail(attrs));
+    }
+  }
+}
+
 /**
- * Check one non-terminator instruction: a known non-terminator op of the right arity needing no privilege, no
+ * Check one non-terminator instruction: a known non-terminator op of the right arity needing no privilege
+ * (except `(cap ffi)` `l.i64.to.ptr` inside an `ffi`-capable fn, mirroring `src/xa_air_verify.aln`), no
  * (type ptr) operand, valid destination types, its per-op typing, and the raw ptr operand and destination rules;
- * `env` is (vec op-map sig-map val-ty block-param-types fn-results var-results-p builtin-clo-set).
+ * `env` is (vec op-map sig-map val-ty block-param-types fn-results var-results-p builtin-clo-set fn-ffi-p).
  */
 export function xavAirCheckInstTypes(ins: unknown, env: readonly unknown[], pfx: string): string | null {
   const dsts = nth(0n, ins);
   const op = nth(1n, ins);
   const args = nth(2n, ins);
+  const cls = nth(3n, ins);
   const valTy = al_at(env, 2n);
   const info = al_map_get_or(al_at(env, 0n), op, null);
   const nargs = xavListLen(args);
-  const e = ((info === null) ? ("unknown AIR op '" + op + "'") : (al_truthy(xavAirTermOpP(op)) ? ("terminator '" + op + "' used as an instruction") : (((nargs < al_at(info, 0n)) || ((al_at(info, 1n) >= 0n) && (nargs > al_at(info, 1n)))) ? ("AIR op '" + op + "' arity mismatch (got " + al_str(nargs) + " operands)") : (al_truthy(al_at(info, 2n)) ? ("privileged AIR op '" + op + "' requires a privileged module") : (al_truthy(xavAirHasPtrTypeArgP(args)) ? (op + " moves a raw ptr through memory or the TC block, which Rule P1 cannot track") : al_or(
+  const ffiI2pP = (
+    al_equal(op, "l.i64.to.ptr")
+      ? (al_truthy(al_at(env, 7n)) ? xavAirClausesFfiCapP(cls) : null)
+      : null
+  );
+  const e = ((info === null) ? ("unknown AIR op '" + op + "'") : (al_truthy(xavAirTermOpP(op)) ? ("terminator '" + op + "' used as an instruction") : (((nargs < al_at(info, 0n)) || ((al_at(info, 1n) >= 0n) && (nargs > al_at(info, 1n)))) ? ("AIR op '" + op + "' arity mismatch (got " + al_str(nargs) + " operands)") : ((al_truthy(al_at(info, 2n)) && (!al_truthy(ffiI2pP))) ? ("privileged AIR op '" + op + "' requires a privileged module") : (al_truthy(xavAirHasPtrTypeArgP(args)) ? (op + " moves a raw ptr through memory or the TC block, which Rule P1 cannot track") : al_or(
     xavAirDstsValidErr(dsts, op),
     () => al_or(
       xavAirOpTypingErr(dsts, op, args, valTy, al_at(env, 1n), al_at(env, 6n)),
       () => al_or(
         xavAirPtrOpndsErr(op, args, args, valTy, 0n),
         () => (
-          (al_truthy(xavAirHasPtrDstP(dsts)) && (!al_truthy(xavAirPtrDstOkP(op))))
+          (al_truthy(xavAirHasPtrDstP(dsts)) && (!(al_truthy(xavAirPtrDstOkP(op, ffiI2pP)))))
             ? (op + " cannot define a ptr destination")
             : null
         )
@@ -3814,19 +3874,13 @@ export function xavAirVerifyFnForm(fform: unknown, fnEffMap: XaiStrSet, menv: re
               } else {
                 const domErr = xavAirCheckAllDom(blks, reach, domM, defBlk, defPos, fnName);
                 const frets = xavAirResultTys(nth(4n, fform), null);
-                const vrP = (
-                  pairp(body0)
-                    ? (
-                      pairp(head(body0))
-                        ? (
-                          al_equal(xavAirId(head(head(body0))), "attrs")
-                            ? xavAirListHasIdP(tail(head(body0)), "var-results")
-                            : null
-                        )
-                        : null
-                    )
+                const fnAttrs = (
+                  (pairp(body0) && pairp(head(body0)) && al_equal(xavAirId(head(head(body0))), "attrs"))
+                    ? tail(head(body0))
                     : null
                 );
+                const vrP = xavAirListHasIdP(fnAttrs, "var-results");
+                const fnFfiP = xavAirFnHasFfiCapP(fnAttrs);
                 const tenv = [
                   al_at(menv, 0n),
                   al_at(menv, 1n),
@@ -3834,7 +3888,8 @@ export function xavAirVerifyFnForm(fform: unknown, fnEffMap: XaiStrSet, menv: re
                   xavAirBlkParamTys(blks, new Map()),
                   frets,
                   vrP,
-                  al_at(menv, 2n)
+                  al_at(menv, 2n),
+                  fnFfiP
                 ];
                 const tyErr = (
                   (domErr === null)

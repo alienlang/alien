@@ -7259,7 +7259,11 @@ def xa_op_required_cap(hname0):
                 al_equal(nm, "ffi-read-u8") or
                 al_equal(nm, "ffi-write-u8") or
                 al_equal(nm, "ffi-memcpy") or
+                al_equal(nm, "ffi-copy-at") or
                 al_equal(nm, "ffi-memset") or
+                al_equal(nm, "ffi-find-json-special") or
+                al_equal(nm, "ffi-skip-json-ws") or
+                al_equal(nm, "ffi-span-eq") or
                 al_equal(nm, "ffi-read-f64-vec") or
                 al_equal(nm, "ffi-read-f64-vec-into!") or
                 al_equal(nm, "ffi-write-f64-vec") or
@@ -7268,6 +7272,18 @@ def xa_op_required_cap(hname0):
                 al_equal(nm, "ffi-f64-dot-ptr") or
                 al_equal(nm, "ffi-f64-dot-norm-ptr")):
                 return "ffi"
+            elif (al_equal(nm, "fd-pread") or al_equal(nm, "fd-pread-u8") or al_equal(nm, "fd-size")):
+                return "fs-ro"
+            elif (al_equal(nm, "fd-open") or
+                al_equal(nm, "fd-close") or
+                al_equal(nm, "fd-pwrite") or
+                al_equal(nm, "fd-write-append") or
+                al_equal(nm, "fd-pwrite-u8") or
+                al_equal(nm, "fd-fdatasync") or
+                al_equal(nm, "fd-ftruncate") or
+                al_equal(nm, "fd-fsync-dir") or
+                al_equal(nm, "fd-flock")):
+                return "fs-rw"
             else:
                 return None
         elif al_equal(__xar_case_k, 109):

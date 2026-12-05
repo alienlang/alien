@@ -742,6 +742,7 @@
                                     "t38_acr_quic_h3"
                                     "t_r79_quic_reasm_dos"
                                     "t_r82_quic_ack_dos"
+                                    "t_r76_h3_conn_budget"
                                     "t39_acr_chaos"
                                     "t40_acr_crdt_swim"
                                     "t41_acr_wire_drivers"
@@ -764,6 +765,8 @@
                                     "t_hunt_acr_cluster"
                                     "t_hunt_acr_libs_w2"
                                     "t_r23_wss_ping_flood"
+                                    "t_r72_ws_fragment_flood"
+                                    "t_r72_ws_handshake_deadline"
                                     "t_r23_pubsub_monitor_churn"
                                     "t_r12_acr_perf_ws"
                                     "t_r12_acr_net_sup_cluster"))

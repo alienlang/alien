@@ -555,6 +555,12 @@
     ((equal sname "statx") "rt_pal_sys_statx")
     ((equal sname "newfstatat") "rt_pal_sys_fstatat")
     ((equal sname "getdents64") "rt_pal_sys_enosys3")
+    ((equal sname "pread64") "rt_pal_sys_enosys4")
+    ((equal sname "pwrite64") "rt_pal_sys_enosys4")
+    ((equal sname "fdatasync") "rt_pal_sys_enosys1")
+    ((equal sname "ftruncate") "rt_pal_sys_enosys2")
+    ((equal sname "fsync") "rt_pal_sys_enosys1")
+    ((equal sname "flock") "rt_pal_sys_enosys2")
     (t "rt_pal_sys_enosys0")))
 
 ;; Compatibility alias mapping a Linux syscall name to its PAL bridge routine on Apple or Windows targets.
