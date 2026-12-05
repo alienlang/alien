@@ -77,6 +77,9 @@ RENDER_MODULES := $(addprefix tools/render/xa_render_,core.aln py_js_ts_rust_exp
 # runtime-call/SIMD evaluation, instruction dispatch and step loop, the self-test suite, then the tools/xa_air_eval.aln
 # CLI driver.
 AIR_EVAL_MODULES := $(addprefix tools/air_eval/xa_air_eval_,core.aln mem.aln exec.aln builtins.aln selftest.aln) tools/xa_air_eval.aln
+# alien-run source shards, in concatenation order: utilities/portability/discovery/cache-keys core, binary cache +
+# compile/exec + CLI parsing + self-test suite, then the tools/xa_run.aln CLI driver.
+RUN_MODULES := $(addprefix tools/run/xa_run_,core.aln exec.aln) tools/xa_run.aln
 
 # Cache primitives. Test the host once in Make, rather than probing GNU/BSD options on every cache access.
 ifeq ($(HOST_OS),Darwin)
@@ -462,7 +465,22 @@ build/alien-ir-verify: tools/xa_ir_verify.aln $(compiler-prereq) | build
 build/alien-fmt: tools/xa_fmt.aln $(compiler-prereq) | build
 	@$(call compile-native-tool,xa-compile-air-m4b-elf-packed)
 
-build/alien-run: tools/xa_run.aln $(compiler-prereq) | build
+# alien-run is split across tools/run/*.aln shards plus the tools/xa_run.aln driver (last: every macro a shard uses is
+# defined above it). They are concatenated in RUN_MODULES order, with one newline between shards, into the gitignored
+# build/xa_run_all.aln, which is the first prerequisite so the tool cache key covers all shards.
+build/xa_run_all.aln: $(RUN_MODULES) Makefile | build
+	@set -eu; tmp=$$(mktemp build/.xa_run_all.XXXXXX); \
+	trap 'rm -f -- "$$tmp"' EXIT; \
+	trap 'exit 1' HUP INT TERM; \
+	first=1; for module in $(RUN_MODULES); do \
+		if [ "$$first" = 0 ]; then printf '\n'; fi; \
+		cat -- "$$module"; first=0; \
+	done > "$$tmp"; \
+	if [ "$$(tail -c 1 "$$tmp" | wc -l)" -eq 0 ]; then printf '\n' >> "$$tmp"; fi; \
+	chmod 644 "$$tmp"; \
+	if ! cmp -s "$$tmp" "$@"; then mv -f -- "$$tmp" "$@"; fi
+
+build/alien-run: build/xa_run_all.aln $(compiler-prereq) | build
 	@$(call compile-native-tool,xa-compile-air-m4b-elf-packed)
 
 RUNNER_SRCS := tools/xa_run_tests.aln lib/exp/str.aln lib/exp/cli.aln lib/exp/sh.aln lib/exp/testkit.aln
