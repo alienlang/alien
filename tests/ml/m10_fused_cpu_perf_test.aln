@@ -24,8 +24,9 @@
 ;;;   8. GCC and Clang daemons trapping FE_INVALID | FE_OVERFLOW | FE_DIVBYZERO survive +-Inf, +-FLT_MAX,
 ;;;      NaN, -0.0 and denormals in the 16-lane body and the masked tail of all five ops (EW_UNARY,
 ;;;      CPU_FUSED, EW_CHAIN, GEMM_EPI), with every executor bitwise equal inside the trapping daemon and
-;;;      the build-independent edge lanes equal to the normal daemon; a sqrt(-1) control proves the
-;;;      traps are live. Both builds are cached under ext/ml/build/ by source hash.
+;;;      the build-independent edge lanes equal to the normal daemon; CPU_SDPA_FWD rows with -1e37 scores
+;;;      (5 and 70 keys) and +Inf V survive too; a sqrt(-1) control proves the traps are live. Both
+;;;      builds are cached under ext/ml/build/ by source hash.
 ;;;
 ;;; Usage:
 ;;;   build/alien -O2 --lib-dir lib --file tests/ml/m10_fused_cpu_perf_test.aln --out-elf /tmp/m10_fused_cpu
@@ -1230,6 +1231,47 @@
     (let ((_o (trap-op! ts sess (car ops))))
       (trap-ops-loop! ts sess (cdr ops)))))
 
+;; One CPU_SDPA_FWD (BH = 1, non-causal, scale 1) of sq query rows of width d over sk keys, as raw f32 bytes.
+(def- sdpa-bytes! ((sess rt/RtSession) (q (list f64)) (k (list f64)) (v (list f64)) (sq i64) (sk i64) (d i64)) -> str
+  (!io !fs !fs-ro !net !try)
+  (let* ((hq (up-f32! sess q))
+         (hk (up-f32! sess k))
+         (hv (up-f32! sess v))
+         (line (cat "CPU_SDPA_FWD h:" (str hq) " h:" (str hk) " h:" (str hv) " 1 " (str sq) " " (str sk) " " (str d)
+                    " 0 1.0"))
+         (hs (assert-ok line (rt/rt-batch-run sess nil (list 0) (list line)))))
+    (free-handles! sess (list hq hk hv))
+    (take-bytes! sess (car hs))))
+
+;; True when every f32 in raw bytes b is within ulps of the f32 with bits want (same sign, finite).
+(def- raw-near-loop ((b str) (want i64) (ulps i64) (off i64)) -> bool
+  (cond ((fx>= off (len b)) t)
+        ((fx<= (iabs (fx- (bytes-u32-at b off) want)) ulps) (raw-near-loop b want ulps (fx+ off 4)))
+        (t nil)))
+
+;; Absolute value of an integer.
+(def- iabs ((x i64)) -> i64
+  (if (fx< x 0) (fx- 0 x) x))
+
+;; n copies of x.
+(def- reps ((x f64) (n i64)) -> (list f64)
+  (if (fx<= n 0) nil (cons x (reps x (fx- n 1)))))
+
+;; SDPA rows whose scores sit near -1e37 (a row max m that once turned the masked-off exp lanes into
+;; exp(0 - m) = exp(+1e37), both in the <= 64-key register path and the > 64-key tail helper), and
+;; +Inf in V (an Inf accumulator, once tested as acc - acc = Inf - Inf) must raise no FP exception.
+(def- sdpa-trap-cases! ((ts rt/RtSession) (tag str)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((two-half 1075838976)
+         (pinf 2139095040)
+         (r5 (sdpa-bytes! ts (list 1.0e19) (reps -1.0e18 5) (reps 2.5 5) 1 5 1))
+         (r70 (sdpa-bytes! ts (list 1.0e19 1.0e19) (reps -1.0e18 70) (reps 2.5 70) 2 70 1))
+         (inf1 (sdpa-bytes! ts (list 0.5) (list 0.25 -0.5 1.0) (list (num/f64-inf) 1.0 2.0) 1 3 1))
+         (inf2 (sdpa-bytes! ts (list 0.5 -0.5) (list 0.25 -0.5 1.0) (list (num/f64-inf) 1.0 2.0) 2 3 1)))
+    (assert-true (cat tag " SDPA scores -1e37, 5 keys == 2.5") (raw-near-loop r5 two-half 64 0))
+    (assert-true (cat tag " SDPA scores -1e37, 70 keys, 2 rows == 2.5") (raw-near-loop r70 two-half 64 0))
+    (assert-true (cat tag " SDPA +Inf V, one row == +Inf") (raw-near-loop inf1 pinf 0 0))
+    (assert-true (cat tag " SDPA +Inf V, two rows == +Inf") (raw-near-loop inf2 pinf 0 0))))
+
 ;; Runs the Gate 8 checks on a trapping daemon built with cc, then proves its traps are live.
 (def- trap-cc! ((sess rt/RtSession) (tmpdir str) (cc str) (tag str)) -> bool (!io !fs !fs-ro !net !exec !try)
   (let ((ts (assert-ok (cat "start " tag " trapping daemon") (rt/rt-start (trap-daemon! cc tag tmpdir) "cpu"))))
@@ -1238,6 +1280,7 @@
     (gemm-epi-lane-case! ts 'silu (cat "trap " tag))
     (gemm-epi-lane-case! ts 'gelu (cat "trap " tag))
     (gemm-epi-gelu-tanh-edges! ts (cat "trap " tag))
+    (sdpa-trap-cases! ts (cat "trap " tag))
     (assert-no-leaks! (cat tag " trapping daemon") ts)
     (let* ((h (assert-ok "upload -1" (rt/rt-upload-f32 ts (f32-vec-from-list (list -1.0)))))
            (ctl (xa-try (lambda () (rt/rt-ew-unary ts "sqrt" h))))
@@ -1245,7 +1288,8 @@
       (assert-true (cat "control: sqrt(-1) kills the " tag " trapping daemon (traps are live)")
                    (not (and (vecp ctl) (eq (at ctl 0) 'ok) (pairp (at ctl 1)) (eq (car (at ctl 1)) 'ok)))))
     (print (cat "[PASS] Gate 8 (" tag "): silu/gelu/exp/tanh/sigmoid on +-Inf, +-FLT_MAX, NaN, -0.0, denormals raise no "
-                "FE_INVALID/FE_OVERFLOW/FE_DIVBYZERO in EW_UNARY, CPU_FUSED, EW_CHAIN or GEMM_EPI (16-lane body and tail); "
+                "FE_INVALID/FE_OVERFLOW/FE_DIVBYZERO in EW_UNARY, CPU_FUSED, EW_CHAIN or GEMM_EPI (16-lane body and tail), "
+                "nor CPU_SDPA_FWD on -1e37 scores (5 and 70 keys) or +Inf V; "
                 "executors bitwise equal, exact edge lanes == normal daemon"))
     t))
 
