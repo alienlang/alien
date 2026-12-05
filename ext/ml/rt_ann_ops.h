@@ -23,6 +23,19 @@
 #pragma GCC optimize("fp-contract=off")
 #endif
 
+#if defined(__AVX512F__)
+/* The AVX-512 paths below are guarded by __AVX512F__ alone, so they must not use AVX-512DQ forms
+ * (_mm512_extractf32x8_ps, _mm512_xor_ps): Knights Landing and -mavx512f -mno-avx512dq builds lack
+ * them. These AVX-512F equivalents (vextractf64x4, vpxord) move the same bits. */
+static inline __m256 rt_ann_hi256_ps(__m512 v) {
+    return _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(v), 1));
+}
+
+static inline __m512 rt_ann_xor512_ps(__m512 a, __m512 b) {
+    return _mm512_castsi512_ps(_mm512_xor_si512(_mm512_castps_si512(a), _mm512_castps_si512(b)));
+}
+#endif
+
 /* -------------------------------------------------------------------------
  * CPU Approximate Nearest Neighbor (ANN) retrieval engine
  *
@@ -270,7 +283,7 @@ static float rt_ann_l16_score(const float *a, const float *b, int64_t d, int met
         }
     }
     /* Register-only fixed pairwise tree: exact same additions as the scalar reduction below. */
-    __m256 s8 = _mm256_add_ps(_mm512_castps512_ps256(acc), _mm512_extractf32x8_ps(acc, 1));
+    __m256 s8 = _mm256_add_ps(_mm512_castps512_ps256(acc), rt_ann_hi256_ps(acc));
     __m128 s4 = _mm_add_ps(_mm256_castps256_ps128(s8), _mm256_extractf128_ps(s8, 1));
     __m128 s2 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
     __m128 s1 = _mm_add_ss(s2, _mm_shuffle_ps(s2, s2, 1));
@@ -345,10 +358,10 @@ static inline void rt_ann_l16_score4(const float *q, const float *b0, const floa
             a3 = _mm512_add_ps(a3, _mm512_mul_ps(qv, _mm512_maskz_loadu_ps(m, b3 + j)));
         }
     }
-    __m256 s8_0 = _mm256_add_ps(_mm512_castps512_ps256(a0), _mm512_extractf32x8_ps(a0, 1));
-    __m256 s8_1 = _mm256_add_ps(_mm512_castps512_ps256(a1), _mm512_extractf32x8_ps(a1, 1));
-    __m256 s8_2 = _mm256_add_ps(_mm512_castps512_ps256(a2), _mm512_extractf32x8_ps(a2, 1));
-    __m256 s8_3 = _mm256_add_ps(_mm512_castps512_ps256(a3), _mm512_extractf32x8_ps(a3, 1));
+    __m256 s8_0 = _mm256_add_ps(_mm512_castps512_ps256(a0), rt_ann_hi256_ps(a0));
+    __m256 s8_1 = _mm256_add_ps(_mm512_castps512_ps256(a1), rt_ann_hi256_ps(a1));
+    __m256 s8_2 = _mm256_add_ps(_mm512_castps512_ps256(a2), rt_ann_hi256_ps(a2));
+    __m256 s8_3 = _mm256_add_ps(_mm512_castps512_ps256(a3), rt_ann_hi256_ps(a3));
     __m128 s4_0 = _mm_add_ps(_mm256_castps256_ps128(s8_0), _mm256_extractf128_ps(s8_0, 1));
     __m128 s4_1 = _mm_add_ps(_mm256_castps256_ps128(s8_1), _mm256_extractf128_ps(s8_1, 1));
     __m128 s4_2 = _mm_add_ps(_mm256_castps256_ps128(s8_2), _mm256_extractf128_ps(s8_2, 1));
@@ -404,8 +417,8 @@ static inline void rt_ann_l16_score2(const float *q, const float *b0, const floa
             a1 = _mm512_add_ps(a1, _mm512_mul_ps(qv, _mm512_maskz_loadu_ps(m, b1 + j)));
         }
     }
-    __m256 s8_0 = _mm256_add_ps(_mm512_castps512_ps256(a0), _mm512_extractf32x8_ps(a0, 1));
-    __m256 s8_1 = _mm256_add_ps(_mm512_castps512_ps256(a1), _mm512_extractf32x8_ps(a1, 1));
+    __m256 s8_0 = _mm256_add_ps(_mm512_castps512_ps256(a0), rt_ann_hi256_ps(a0));
+    __m256 s8_1 = _mm256_add_ps(_mm512_castps512_ps256(a1), rt_ann_hi256_ps(a1));
     __m128 s4_0 = _mm_add_ps(_mm256_castps256_ps128(s8_0), _mm256_extractf128_ps(s8_0, 1));
     __m128 s4_1 = _mm_add_ps(_mm256_castps256_ps128(s8_1), _mm256_extractf128_ps(s8_1, 1));
     __m128 s2_0 = _mm_add_ps(s4_0, _mm_movehl_ps(s4_0, s4_0));
@@ -819,7 +832,7 @@ static int32_t rt_ann_best_centroid(const float *xi, const float *ct16, int64_t 
             if (lim <= 0) break;
             __mmask16 vlim = (lim >= 16) ? (__mmask16)0xFFFFu : (__mmask16)((1u << (unsigned)lim) - 1u);
             __m512 vs = _mm512_loadu_ps(tmp + u * 16);
-            if (metric != RT_ANN_L2) vs = _mm512_xor_ps(vs, vsign);
+            if (metric != RT_ANN_L2) vs = rt_ann_xor512_ps(vs, vsign);
             __mmask16 lt = _mm512_mask_cmp_ps_mask(vlim, vs, vbest, _CMP_LT_OQ);
             if (lt) {
                 vbest = _mm512_mask_mov_ps(vbest, lt, vs);
@@ -888,8 +901,8 @@ static void rt_ann_best_centroid_q8(const float *x0, int64_t xstride, const floa
             __m512 s0 = _mm512_loadu_ps(tmp + q * 32);
             __m512 s1 = _mm512_loadu_ps(tmp + q * 32 + 16);
             if (metric != RT_ANN_L2) {
-                s0 = _mm512_xor_ps(s0, vsign);
-                s1 = _mm512_xor_ps(s1, vsign);
+                s0 = rt_ann_xor512_ps(s0, vsign);
+                s1 = rt_ann_xor512_ps(s1, vsign);
             }
             __mmask16 lt0 = _mm512_cmp_ps_mask(s0, vbest[q], _CMP_LT_OQ);
             if (lt0) {
@@ -911,7 +924,7 @@ static void rt_ann_best_centroid_q8(const float *x0, int64_t xstride, const floa
         __m512i cidx0 = _mm512_add_epi32(_mm512_set1_epi32((int)base0), vlanes);
         for (int q = 0; q < 8; ++q) {
             __m512 s0 = _mm512_loadu_ps(tmp + q * 16);
-            if (metric != RT_ANN_L2) s0 = _mm512_xor_ps(s0, vsign);
+            if (metric != RT_ANN_L2) s0 = rt_ann_xor512_ps(s0, vsign);
             __mmask16 lt0 = _mm512_mask_cmp_ps_mask(vlim0, s0, vbest[q], _CMP_LT_OQ);
             if (lt0) {
                 vbest[q] = _mm512_mask_mov_ps(vbest[q], lt0, s0);

@@ -4,7 +4,7 @@
 
    What is proved (0 sorry, 0 axiom, 0 admit, 0 native_decide):
    1. `DekkerRunnext` (lock-free `w+80` runnext publish vs idle-worker sleep,
-      `src/xa_acr_runtime.aln:1780-1800, 2278-2318, 2990-3082`):
+      `src/xa_acr_runtime.aln:1843-1864, 2341-2381, 3065-3157`):
       - `dekker_no_stranded_actor`: after Sender S publishes `A` into `W0.runnext`
         via `xchg` (full StoreLoad barrier) and then reads `nappers` and `sleepers`
         (fast path) or `sleepers` then `nappers` (slow locked path), and idle
@@ -19,7 +19,7 @@
         reading `nappers`/`sleepers` before `W0.runnext` becomes visible (the
         pre-fix Wave 6 H1 bug) reaches a deadlocked stranded state.
    2. `DirectSlot` (direct immediate delivery slot `TC+122960`,
-      `src/xa_acr_runtime.aln:2262-2310, 2412-2455, 4817-4880`):
+      `src/xa_acr_runtime.aln:2325-2381, 2472-2521, 5047-5110`):
       - `direct_slot_fifo_equivalence`: the abstraction
         `toList s = directSlot.toList ++ queue` commutes with every enqueue
         (direct-slot fast path and normal queue push) and every dequeue (draining
@@ -30,8 +30,8 @@
         when `tot + 1 >= cap` preserves `(toList s).length <= cap` across all
         transitions (never `cap + 1`).
    3. `KillAndDestCache` (kill-under-`mlk` liveness & per-actor destination cache,
-      `src/xa_acr_runtime.aln:2696-2712, 3182-3188, 4450-4481, 4825-4871` and
-      `src/xa_acr_links.aln:112-167`):
+      `src/xa_acr_runtime.aln:2761-2776, 3255-3262, 4680-4711, 5054-5102` and
+      `src/xa_acr_links.aln:112-169`):
       - `kill_under_mlk_no_lost_kill`: under `mlk` serialization, once
         `rt_acr_otp_force_exit` completes, the receiver can never remain parked
         with `killFlag = 2`.
@@ -41,7 +41,7 @@
         (0 leaks, 0 double-releases / UAF).
    4. `ReactorUring` (multishot `io_uring` 46-bit per-ring generation tokens,
       owner check, closing bit `131072`, and live `io_uring -> epoll` migration,
-      `src/xa_acr_reactor.aln:641-664, 701-790, 1811-1850, 3644-3655`):
+      `src/xa_acr_reactor.aln:763-795, 828-915, 2029-2066, 3870-3880`):
       - `mkToken_bounded_inj` & `reachable_tokens_bounded`: explicit 64-bit bounds
         (`gen < 2^46`, `fd < 2^17 - 1`, covering `fd < 65536 < 2^18`), proving
         `mkToken gen fd < 2^63 < 2^64`, injectivity on bounded pairs, and that
@@ -87,7 +87,7 @@ namespace DekkerRunnext
 
 /-- Program counter for Sender S on worker W0 (`rt_acr_deliver_msg`).
     Models both the lock-free fast path (`sReadNappers` then `sReadSleepers`,
-    `src/xa_acr_runtime.aln:2305-2307`) and the slow locked path
+    `src/xa_acr_runtime.aln:2370-2377`) and the slow locked path
     (`sReadSleepersFirst` then `sReadNappersSecond`). -/
 inductive SenderPC where
   | init
@@ -98,10 +98,10 @@ inductive SenderPC where
   deriving DecidableEq, Repr
 
 /-- Program counter for idle worker W1 (`rt_acr_worker_entry`,
-    `src/xa_acr_runtime.aln:2990-3030`).
+    `src/xa_acr_runtime.aln:3065-3105`).
     `nappingAndSleeper` is the real two-RMW intermediate state after
-    `xadd(sleepers, +1) + fence` (`:2990-2991`) and before
-    `xadd(nappers, -1)` (`:3027`), counted in BOTH `nappers` and `sleepers`. -/
+    `xadd(sleepers, +1) + fence` (`:3065-3066`) and before
+    `xadd(nappers, -1)` (`:3102`), counted in BOTH `nappers` and `sleepers`. -/
 inductive WorkerPC where
   | napping
   | preSleep
@@ -143,13 +143,13 @@ def Init (s : State) : Prop :=
   s.wakeSignaled = false
 
 /-- Atomic steps matching the fenced `xchg` / `xadd` / `load-acq` ordering in
-    `src/xa_acr_runtime.aln:2278-2318`, `:2990-3028`, `:3076-3082`, and
-    `rt_acr_peer_runnext_locked:1786`. -/
+    `src/xa_acr_runtime.aln:2341-2381`, `:3065-3103`, `:3151-3157`, and
+    `rt_acr_peer_runnext_locked:1849`. -/
 inductive Step (a : Nat) : State → State → Prop where
   /-- Sender publishes `W0.runnext := some a` via `xchg` (full StoreLoad fence). -/
   | sPublish (s : State) (hs : s.sPC = .init) :
       Step a s { s with runnext := some a, sPC := .published }
-  /-- Fast path (`:2305-2307`): read `nappers` first, then `sleepers`. -/
+  /-- Fast path (`:2370-2377`): read `nappers` first, then `sleepers`. -/
   | sReadNappers (s : State) (hs : s.sPC = .published) :
       Step a s { s with sPC := .readNappers s.nappers }
   | sReadSleepers (s : State) (n : Nat) (hs : s.sPC = .readNappers n) :
@@ -163,17 +163,17 @@ inductive Step (a : Nat) : State → State → Prop where
       Step a s { s with
         sPC := .done
         wakeSignaled := s.wakeSignaled || (decide (s.nappers = 0) && decide (sl > 0)) }
-  /-- W1 split RMW step 1 (`:2990-2991`): `xadd(sleepers, +1) + fence` while still
+  /-- W1 split RMW step 1 (`:3065-3066`): `xadd(sleepers, +1) + fence` while still
       counted in `nappers` (intermediate state counted in BOTH `nappers` and `sleepers`). -/
   | w1IncSleepers (s : State) (hw : s.w1PC = .napping) :
       Step a s { s with w1PC := .nappingAndSleeper }
-  /-- W1 split RMW step 2 (`:3027`): `xadd(nappers, -1)` (full barrier) before probing `runnext`. -/
+  /-- W1 split RMW step 2 (`:3102`): `xadd(nappers, -1)` (full barrier) before probing `runnext`. -/
   | w1DecNappers (s : State) (hw : s.w1PC = .nappingAndSleeper) :
       Step a s { s with w1PC := .enteringSleep }
-  /-- W1 non-probing path (`:2990-2991`): `xadd(sleepers, +1) + fence` from `preSleep`. -/
+  /-- W1 non-probing path (`:3065-3066`): `xadd(sleepers, +1) + fence` from `preSleep`. -/
   | w1PreIncSleepers (s : State) (hw : s.w1PC = .preSleep) :
       Step a s { s with w1PC := .enteringSleep }
-  /-- W1 probes `rt_acr_peer_runnext_locked` (`:3028`). -/
+  /-- W1 probes `rt_acr_peer_runnext_locked` (`:3103`). -/
   | w1ProbeRunnext (s : State) (hw : s.w1PC = .enteringSleep) :
       Step a s { s with w1PC := .checked s.runnext }
   /-- W1 commits to unbounded sleep after observing `runnext = none`. -/
@@ -188,7 +188,7 @@ inductive Step (a : Nat) : State → State → Prop where
   /-- Background napper joins `acr_idle_nappers`. -/
   | extraNapperJoin (s : State) :
       Step a s { s with extraNappers := s.extraNappers + 1 }
-  /-- Background napper leaves nap to run an actor (`src/xa_acr_runtime.aln:3076-3082`):
+  /-- Background napper leaves nap to run an actor (`src/xa_acr_runtime.aln:3151-3157`):
       when `xadd(nappers, -1)` sees `old = 1` (`s.nappers = 1`), checks `sleepers > 0`
       and `rt_acr_peer_runnext_locked` (`s.runnext.isSome`), signaling a sleeper if so. -/
   | extraNapperLeaveToRun (s : State) (hn : s.extraNappers > 0) :
@@ -196,7 +196,7 @@ inductive Step (a : Nat) : State → State → Prop where
         extraNappers := s.extraNappers - 1
         wakeSignaled := s.wakeSignaled ||
           (decide (s.nappers = 1) && decide (s.sleepers > 0) && s.runnext.isSome) }
-  /-- Background napper leaves nap to enter unbounded sleep (`:3022-3028`):
+  /-- Background napper leaves nap to enter unbounded sleep (`:3097-3103`):
       increments `sleepers`, decrements `nappers`, and probes `peer_runnext`;
       commits to unbounded sleep only when `runnext = none` (otherwise stays probing). -/
   | extraNapperLeaveToSleep (s : State) (hn : s.extraNappers > 0) (hrn : s.runnext = none) :
@@ -581,7 +581,7 @@ def toList (s : State) : List Msg :=
    | some m => [m]
    | none => []) ++ s.queue
 
-/-- Lazy `MAX_MBOX` occupancy check from `src/xa_acr_runtime.aln:2264-2272`:
+/-- Lazy `MAX_MBOX` occupancy check from `src/xa_acr_runtime.aln:2327-2336`:
     only loads `btc+122960` when `tot + 1 >= cap`. -/
 def runtimeHasRoom (s : State) : Bool :=
   let tot := s.queue.length
@@ -608,7 +608,7 @@ inductive Label where
   deriving DecidableEq, Repr
 
 inductive Step : State → Label → State → Prop where
-  /-- Direct immediate fast path into `TC+122960` (`rt_acr_deliver_msg:2290-2310`). -/
+  /-- Direct immediate fast path into `TC+122960` (`rt_acr_deliver_msg:2352-2381`). -/
   | deliverDirect (s : State) (m : Msg)
       (himm : m.isImmediate = true)
       (hdir : s.directSlot = none)
@@ -617,15 +617,15 @@ inductive Step : State → Label → State → Prop where
       (hpk : s.parkedUntimed = true)
       (hroom : runtimeHasRoom s = true) :
       Step s (.enq m) { s with directSlot := some m, parkedUntimed := false }
-  /-- Normal queue push into `act+200` / `act+72` (`rt_acr_deliver_msg:2320+`). -/
+  /-- Normal queue push into `act+200` / `act+72` (`rt_acr_deliver_msg:2382+`). -/
   | deliverQueue (s : State) (m : Msg)
       (hroom : runtimeHasRoom s = true) :
       Step s (.enq m) { s with queue := s.queue ++ [m], parkedUntimed := false }
-  /-- Lock-free dequeue of `TC+122960` before checking `queue` (`rt_acr_recv:4817-4824`). -/
+  /-- Lock-free dequeue of `TC+122960` before checking `queue` (`rt_acr_recv:5047-5053`). -/
   | recvDirect (s : State) (m : Msg)
       (hdir : s.directSlot = some m) :
       Step s (.deq m) { s with directSlot := none }
-  /-- Queue dequeue when `TC+122960` is empty (`rt_acr_recv:4835+`). -/
+  /-- Queue dequeue when `TC+122960` is empty (`rt_acr_recv:5064+`). -/
   | recvQueue (s : State) (m : Msg) (rest : List Msg)
       (hdir : s.directSlot = none)
       (hq : s.queue = m :: rest) :
@@ -1030,8 +1030,8 @@ def CacheInit {nA nW : Nat} (s : CacheState nA nW) : Prop :=
   (∀ w, s.workerCache w = none) ∧
   (∀ t, s.refcount t = 0)
 
-/-- Transitions modeling `rt_acr_send` (`:4450-4481`), `rt_acr_tc_detach` (`:3182-3188`),
-    and `rt_acr_reap_actor` (`:2696-2712`). -/
+/-- Transitions modeling `rt_acr_send` (`:4680-4711`), `rt_acr_tc_detach` (`:3255-3262`),
+    and `rt_acr_reap_actor` (`:2761-2776`). -/
 inductive CacheStep {nA nW : Nat} : CacheState nA nW → CacheState nA nW → Prop where
   /-- Per-actor cache hit (`ac_hit`): zero refcount traffic. -/
   | actorCacheHit (s : CacheState nA nW) (sender dst : Fin nA)
@@ -1048,12 +1048,12 @@ inductive CacheStep {nA nW : Nat} : CacheState nA nW → CacheState nA nW → Pr
       CacheStep s { s with
         actorCache := upd s.actorCache sender (some dst)
         refcount := decOptRef (incRef s.refcount dst) (s.actorCache sender) }
-  /-- TC detach (`rt_acr_tc_detach:3182-3188`): clears `atc+122944` and releases pin. -/
+  /-- TC detach (`rt_acr_tc_detach:3255-3262`): clears `atc+122944` and releases pin. -/
   | tcDetach (s : CacheState nA nW) (a : Fin nA) :
       CacheStep s { s with
         actorCache := upd s.actorCache a none
         refcount := decOptRef s.refcount (s.actorCache a) }
-  /-- Actor reap, release branch (`rt_acr_reap_actor:2705-2706`): when `sc_act` is
+  /-- Actor reap, release branch (`rt_acr_reap_actor:2771-2772`): when `sc_act` is
       self, already in `w+104`, or dead, clear `atc+122944` and release `sc_act`. -/
   | reapRelease (s : CacheState nA nW) (w : Fin nW) (a sc : Fin nA)
       (hsc : s.actorCache a = some sc)
@@ -1062,7 +1062,7 @@ inductive CacheStep {nA nW : Nat} : CacheState nA nW → CacheState nA nW → Pr
         alive := upd s.alive a false
         actorCache := upd s.actorCache a none
         refcount := decRef s.refcount sc }
-  /-- Actor reap, transfer branch (`rt_acr_reap_actor:2707-2711`): transfers live
+  /-- Actor reap, transfer branch (`rt_acr_reap_actor:2773-2776`): transfers live
       pin from `atc+122944` into `w+104` with zero refcount traffic on `sc`, and
       releases the displaced `old_wc` if non-null. -/
   | reapTransfer (s : CacheState nA nW) (w : Fin nW) (a sc : Fin nA)
@@ -1234,20 +1234,20 @@ namespace ReactorUring
 /-- Reactor ring / shard identifier (`sb+64` owner id). -/
 abbrev RingId := Nat
 
-/-- 46-bit generation ceiling (`2^46 = 70368744177664`, `src/xa_acr_reactor.aln:643`). -/
+/-- 46-bit generation ceiling (`2^46 = 70368744177664`, `src/xa_acr_reactor.aln:773`). -/
 def MAX_GEN : Nat := 70368744177664
 
-/-- Numeric FD table bound (`65536 < 2^17 - 1 < 2^18`, `src/xa_acr_reactor.aln:769`). -/
+/-- Numeric FD table bound (`65536 < 2^17 - 1 < 2^18`, `src/xa_acr_reactor.aln:894`). -/
 def MAX_FD : Nat := 65536
 
-/-- Closing bit in the packed TCP handle word (`1 << 17 = 131072`, `src/xa_acr_reactor.aln:3644`). -/
+/-- Closing bit in the packed TCP handle word (`1 << 17 = 131072`, `src/xa_acr_reactor.aln:3870`). -/
 def CLOSING_BIT : Nat := 131072
 
 /-- 64-bit unsigned ceiling (`2^64`). Positive signed `i64` tokens stay `< 2^63 < 2^64`. -/
 def U64_LIMIT : Nat := 18446744073709551616
 
 /-- Pack `(gen, fd)` into the 64-bit `io_uring` `user_data` token:
-    `(gen << 17) | (fd + 1)` (`src/xa_acr_reactor.aln:642`).
+    `(gen << 17) | (fd + 1)` (`src/xa_acr_reactor.aln:772`).
     With `gen < 2^46` and `fd + 1 < 2^17` (covering all `fd < 65536 < 2^18`),
     the packed token is strictly below `2^63 < 2^64` (never colliding with
     negative `ASYNC_CANCEL` tokens) and injective on `(gen, fd)`. -/
@@ -1266,7 +1266,7 @@ theorem mkToken_bounded_inj {g1 g2 fd1 fd2 : Nat}
   · omega
   · intro heq; omega
 
-/-- Outcome of `rt_acr_tcp_read` (`src/xa_acr_reactor.aln:3644-3655`). -/
+/-- Outcome of `rt_acr_tcp_read` (`src/xa_acr_reactor.aln:3870-3880`). -/
 inductive ReadOutcome where
   | data (n : Nat)
   | eof
@@ -1440,7 +1440,7 @@ structure MigrationAcc where
   deriving DecidableEq, Repr
 
 /-- Per-waiter migration loop matching `rt_acr_uring_migrate_locked`
-    (`src/xa_acr_reactor.aln:713-725`):
+    (`src/xa_acr_reactor.aln:838-853`):
     - `.epoll` waiters stay unchanged in the shard list and timer heap.
     - `.uring` waiters are unlinked (removing any timer entry from `timerHeap`)
       and re-linked into epoll via `epollLink w`:
@@ -1719,7 +1719,7 @@ def ReactorInit (s : ReactorState) : Prop :=
   s.woken = [] ∧
   s.wokenWithErr = []
 
-/-- CQE validation predicate from `rt_acr_uring_harvest_locked` (`src/xa_acr_reactor.aln:770-771`):
+/-- CQE validation predicate from `rt_acr_uring_harvest_locked` (`src/xa_acr_reactor.aln:895-896`):
     requires BOTH the FD slot's home ring (`owner`) AND its `watchToken` to match. -/
 def cqeMatches (s : ReactorState) (r : RingId) (fd tok : Nat) : Prop :=
   (s.slots fd).owner = some r ∧ (s.slots fd).watchToken = some tok
@@ -1781,7 +1781,7 @@ def isUringFdWaiter (fd : Nat) (w : Waiter) : Bool := decide (w.fd = fd ∧ w.ba
 
 /-- Multishot `io_uring`, `delFd`, closing-bit, and live `io_uring -> epoll` migration transitions. -/
 inductive ReactorStep : ReactorState → ReactorState → Prop where
-  /-- Arm a multishot poll watch on `fd` on ring `r` (`rt_acr_uring_watch_locked:641-664`).
+  /-- Arm a multishot poll watch on `fd` on ring `r` (`rt_acr_uring_watch_locked:763-795`).
       Generation advances per-ring (`ringGen r + 1 < MAX_GEN`), setting `owner := some r`. -/
   | armWatch (s : ReactorState) (r : RingId) (fd : Nat)
       (hfd : fd < MAX_FD)
@@ -1802,14 +1802,15 @@ inductive ReactorStep : ReactorState → ReactorState → Prop where
           | some dl => heapPush ⟨w.actor, dl⟩ s.timerHeap
           | none => s.timerHeap }
   /-- Mark TCP handle closing (`CLOSING_BIT = 131072`) after `shutdown(fd, SHUT_RDWR)`
-      (`src/xa_acr_reactor.aln:3644`). -/
+      (`src/xa_acr_reactor.aln:3870`). -/
   | markClosing (s : ReactorState) (fd : Nat) :
       ReactorStep s { s with
         slots := upd s.slots fd {
           (s.slots fd) with slotWord := setClosingBit (s.slots fd).slotWord } }
-  /-- `rt_acr_reactor_del_fd` (`src/xa_acr_reactor.aln:1811-1850`):
-      keeps the slot's `gen` UNCHANGED (`:1823-1824`), clears `owner` (`:1844`)
-      and `watchToken`, does NOT advance `ringGen`, and drains waiters on `fd`. -/
+  /-- `rt_acr_reactor_del_fd` (`src/xa_acr_reactor.aln:2029-2066`):
+      keeps the slot's `gen` UNCHANGED (`:2041-2045`), clears `owner` (`:2061-2062`)
+      and `watchToken` (`rt_acr_uring_forget_locked` at `:2037-2039`), does NOT advance
+      `ringGen`, and drains waiters on `fd`. -/
   | delFd (s : ReactorState) (fd : Nat) (hfd : fd < MAX_FD) :
       ReactorStep s { s with
         slots := upd s.slots fd {
@@ -1817,7 +1818,7 @@ inductive ReactorStep : ReactorState → ReactorState → Prop where
         waiters := s.waiters.filter (fun w => !isFdWaiter fd w)
         timerHeap := removeWaitersFromHeap (s.waiters.filter (isFdWaiter fd)) s.timerHeap
         woken := s.woken ++ wakeWaiters (s.waiters.filter (isFdWaiter fd)) }
-  /-- Harvest a matching CQE `(r, fd, tok, hasMore)` (`rt_acr_uring_harvest_locked:769-790`):
+  /-- Harvest a matching CQE `(r, fd, tok, hasMore)` (`rt_acr_uring_harvest_locked:893-915`):
       requires BOTH `slot.owner == some r` AND `slot.watchToken == some tok`. -/
   | harvestCqeMatch (s : ReactorState) (r : RingId) (fd tok : Nat) (hasMore : Bool)
       (hfd : fd < MAX_FD)
@@ -1834,7 +1835,7 @@ inductive ReactorStep : ReactorState → ReactorState → Prop where
       (hfd : fd < MAX_FD)
       (hmismatch : ¬ cqeMatches s r fd tok) :
       ReactorStep s s
-  /-- Live `io_uring -> epoll` migration (`rt_acr_uring_migrate_locked:701-732`):
+  /-- Live `io_uring -> epoll` migration (`rt_acr_uring_migrate_locked:828-857`):
       disposes ring `r` (clearing `watchToken` on all slots owned by `r`) and
       executes the per-waiter `migrateWaiters` loop over `s.waiters` and `s.timerHeap`. -/
   | migrateToEpoll (s : ReactorState) (r : RingId) (epollLink : Waiter → Nat) :
