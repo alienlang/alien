@@ -9,9 +9,10 @@
 ;;; Implements POSIX/fnmatch + path-aware globs (*, ?, **, [...], POSIX classes, escapes, bounded
 ;;; brace expansion) with O(|pattern| * |path|) worst-case time, O(|path|) fast paths, and zero
 ;;; exponential backtracking, plus exact Git .gitignore semantics (UTF-8 BOM, comments, trailing
-;;; spaces, negation, dir-only, anchoring, **, single-pass hierarchical parent checks, explain,
-;;; filter). Convenience predicates return nil/NoMatch on invalid paths; security-sensitive or
-;;; fail-closed callers should use the *-checked entry points returning (res/Err "glob: ...").
+;;; spaces, negation, dir-only, anchoring, **, git check-ignore path normalization including '..',
+;;; single-pass hierarchical parent checks, explain, filter). Convenience predicates return
+;;; nil/NoMatch on invalid paths; security-sensitive or fail-closed callers should use the *-checked
+;;; entry points returning (res/Err "glob: ...").
 
 (module exp.glob
   (import result :as res)
@@ -1288,35 +1289,49 @@
     (gitignore-parse-opts text (glob-default-opts)))
 
   ;; ---------------------------------------------------------------------------
-  ;; Path normalization and O(rules * |path|) single-pass hierarchical evaluator
+  ;; Path normalization and single-pass hierarchical evaluator (O(total pattern bytes * |path|) worst case)
   ;; ---------------------------------------------------------------------------
 
-  ;; Returns true when path contains leading/trailing '/', repeated '//', or any '.' segment.
-  (def- path-needs-norm-loop ((path str) (i i64) (n i64) (at-seg-start? bool)) -> bool
-    (if (fx>= i n)
-      nil
-      (let ((c (byte path i)))
-        (cond
-          ((fx= c 47)
-           (if (or at-seg-start? (fx= (fx+ i 1) n))
-             t
-             (path-needs-norm-loop path (fx+ i 1) n t)))
-          ((and at-seg-start? (fx= c 46)
-                (or (fx= (fx+ i 1) n) (fx= (byte path (fx+ i 1)) 47)))
-           t)
-          (t (path-needs-norm-loop path (fx+ i 1) n nil))))))
+  ;; Returns true when path[i..j) is "." or "..", the two segment names Git's path normalization removes.
+  (def- dot-segment? ((path str) (i i64) (j i64)) -> bool
+    (and (fx= (byte path i) 46)
+         (or (fx= j (fx+ i 1))
+             (and (fx= j (fx+ i 2)) (fx= (byte path (fx+ i 1)) 46)))))
 
-  ;; Normalizes path into sb by collapsing repeated '/' and removing '.' segments.
-  (def- build-norm-path-loop ((path str) (i i64) (n i64) (sb !strbuf)) -> str
+  ;; Returns true when path[i..n) has a leading, trailing or repeated '/', or any "." or ".." segment.
+  (def- path-needs-norm-loop ((path str) (i i64) (n i64)) -> bool
     (cond
-      ((fx>= i n) (strbuf-to-str sb))
-      ((fx= (byte path i) 47) (build-norm-path-loop path (fx+ i 1) n sb))
+      ((fx>= i n) nil)
+      ((fx= (byte path i) 47) t)
       (t
        (let ((j (find-slash-or-end path i n)))
-         (if (and (fx= (fx- j i) 1) (fx= (byte path i) 46))
-           (build-norm-path-loop path j n sb)
-           (let (((sb1 !strbuf) (if (fx> (strbuf-len sb) 0) (strbuf-push-byte! sb 47) sb)))
-             (build-norm-path-loop path j n (strbuf-push-slice! sb1 path i j))))))))
+         (cond
+           ((dot-segment? path i j) t)
+           ((fx>= j n) nil)
+           ((fx= (fx+ j 1) n) t)
+           (t (path-needs-norm-loop path (fx+ j 1) n)))))))
+
+  ;; Collects surviving segment ranges newest-first, dropping '.' and popping one segment per '..' like
+  ;; Git's normalize_path_copy; a '..' above the repository root is an error, as in git check-ignore.
+  (def- norm-segs-loop ((path str) (i i64) (n i64) (segs (list (pair i64 i64))))
+      -> (res/Result (list (pair i64 i64)) str)
+    (cond
+      ((fx>= i n) (res/Ok segs))
+      ((fx= (byte path i) 47) (norm-segs-loop path (fx+ i 1) n segs))
+      (t
+       (let ((j (find-slash-or-end path i n)))
+         (cond
+           ((not (dot-segment? path i j)) (norm-segs-loop path j n (cons (cons i j) segs)))
+           ((fx= j (fx+ i 1)) (norm-segs-loop path j n segs))
+           ((null segs) (res/Err "path escapes the repository root"))
+           (t (norm-segs-loop path j n (cdr segs))))))))
+
+  ;; Joins the oldest-first segment ranges of path with single '/' separators.
+  (def- join-segs-loop ((path str) (segs (list (pair i64 i64))) (sb !strbuf)) -> str
+    (if (null segs)
+      (strbuf-to-str sb)
+      (let (((sb1 !strbuf) (if (fx> (strbuf-len sb) 0) (strbuf-push-byte! sb 47) sb)))
+        (join-segs-loop path (cdr segs) (strbuf-push-slice! sb1 path (car (car segs)) (cdr (car segs)))))))
 
   ;; Finds the next '/' in path[i..n), or returns n.
   (def- find-slash-or-end ((path str) (i i64) (n i64)) -> i64
@@ -1325,19 +1340,21 @@
       ((fx= (byte path i) 47) i)
       (t (find-slash-or-end path (fx+ i 1) n))))
 
-  ;; Normalizes a repo-relative path for .gitignore evaluation (collapsing '//' and './' segments),
-  ;; returning (values norm-path eff-dir?) with zero allocation when path is already clean.
-  (def- normalize-gi-path ((path str) (is-dir? bool)) -> (values str bool)
+  ;; Normalizes a repo-relative path for .gitignore evaluation exactly like git check-ignore (collapsing
+  ;; '//', dropping '.', resolving '..'; a trailing '/', '.' or '..' names a directory), returning
+  ;; (values norm-path eff-dir? escapes-root?) with zero allocation when path is already clean.
+  (def- normalize-gi-path ((path str) (is-dir? bool)) -> (values str bool bool)
     (let ((n (len path)))
       (if (fx= n 0)
-        (values "" is-dir?)
-        (let* ((trailing-dir? (or (fx= (byte path (fx- n 1)) 47)
-                                  (and (fx= (byte path (fx- n 1)) 46)
-                                       (or (fx= n 1) (fx= (byte path (fx- n 2)) 47)))))
+        (values "" is-dir? nil)
+        (let* ((last-start (basename-start-loop path (fx- n 1)))
+               (trailing-dir? (or (fx= last-start n) (dot-segment? path last-start n)))
                (eff-dir? (or is-dir? trailing-dir?)))
-          (if (not (path-needs-norm-loop path 0 n t))
-            (values path eff-dir?)
-            (values (build-norm-path-loop path 0 n (strbuf-new n)) eff-dir?))))))
+          (if (not (path-needs-norm-loop path 0 n))
+            (values path eff-dir? nil)
+            (match (norm-segs-loop path 0 n nil)
+              ((res/Err _) (values "" eff-dir? t))
+              ((res/Ok segs) (values (join-segs-loop path (reverse segs) (strbuf-new n)) eff-dir? nil))))))))
 
   ;; Counts the number of '/' separators in normalized path[i..n) (segments = slashes + 1).
   (def- count-slashes ((path str) (i i64) (n i64) (acc i64)) -> i64
@@ -1623,33 +1640,35 @@
               (eval-direct-rev rules (fx- idx 1) path base-start end pset is-dir?)))))))
 
   ;; Explains whether path is matched by gi (checking parent directories first), returning
-  ;; (res/Err "glob: ...") on oversized or NUL paths (fail-closed).
+  ;; (res/Err "glob: ...") on oversized, NUL or root-escaping ('..' above the root) paths (fail-closed).
   (def gitignore-explain-checked ((gi GitIgnore) (path str) (is-dir? bool)) -> (res/Result IgnoreMatch str)
     (let ((plen (len path)))
       (cond
         ((fx> plen (gitignore-max-path-bytes gi)) (gerr "path exceeds max-path-bytes"))
         ((has-nul? path) (gerr "path contains NUL byte"))
         (t
-         (bind ((norm-path str) (eff-dir? bool)) (normalize-gi-path path is-dir?)
-           (if (fx= (len norm-path) 0)
-             (res/Ok (NoMatch))
-             (res/Ok (eval-hier-norm gi norm-path eff-dir?))))))))
+         (bind ((norm-path str) (eff-dir? bool) (escapes? bool)) (normalize-gi-path path is-dir?)
+           (cond
+             (escapes? (gerr "path escapes the repository root"))
+             ((fx= (len norm-path) 0) (res/Ok (NoMatch)))
+             (t (res/Ok (eval-hier-norm gi norm-path eff-dir?)))))))))
 
   ;; Convenience wrapper returning (Matched line pattern negated?) or NoMatch with Git parent checks;
-  ;; returns NoMatch on oversized/NUL paths (use gitignore-explain-checked for fail-closed handling).
+  ;; returns NoMatch on oversized/NUL/root-escaping paths (use gitignore-explain-checked to fail closed).
   (def gitignore-explain ((gi GitIgnore) (path str) (is-dir? bool)) -> IgnoreMatch
     (match (gitignore-explain-checked gi path is-dir?)
       ((res/Ok m) m)
       ((res/Err _) (NoMatch))))
 
-  ;; Returns (Matched line pattern negated?) or NoMatch for path alone without checking parents.
+  ;; Returns (Matched line pattern negated?) or NoMatch for path alone without checking parents
+  ;; (NoMatch for oversized, NUL or root-escaping paths).
   (def gitignore-explain-direct ((gi GitIgnore) (path str) (is-dir? bool)) -> IgnoreMatch
     (let ((plen (len path)))
       (if (or (fx> plen (gitignore-max-path-bytes gi)) (has-nul? path))
         (NoMatch)
-        (bind ((norm-path str) (eff-dir? bool)) (normalize-gi-path path is-dir?)
+        (bind ((norm-path str) (eff-dir? bool) (escapes? bool)) (normalize-gi-path path is-dir?)
           (let ((nlen (len norm-path)))
-            (if (fx= nlen 0)
+            (if (or escapes? (fx= nlen 0))
               (NoMatch)
               (let* ((rules (gitignore-rules gi))
                      (pset (build-path-bytes norm-path 0 nlen (gitignore-case-insensitive? gi) (cset-new)))
@@ -1657,7 +1676,7 @@
                 (eval-direct-rev rules (fx- (vec-len rules) 1) norm-path bstart nlen pset eff-dir?))))))))
 
   ;; Evaluates whether path is ignored by gi (including parent directory prefixes), returning
-  ;; (res/Err "glob: ...") on oversized or NUL paths (fail-closed).
+  ;; (res/Err "glob: ...") on oversized, NUL or root-escaping paths (fail-closed).
   (def gitignore-ignored-checked ((gi GitIgnore) (path str) (is-dir? bool)) -> (res/Result bool str)
     (match (gitignore-explain-checked gi path is-dir?)
       ((res/Err m) (res/Err m))
@@ -1667,14 +1686,14 @@
          ((NoMatch) (res/Ok nil))))))
 
   ;; Convenience predicate returning true when path is ignored by gi (checking parent prefixes);
-  ;; returns nil on oversized/NUL paths (use gitignore-ignored-checked for fail-closed handling).
+  ;; returns nil on oversized/NUL/root-escaping paths (use gitignore-ignored-checked to fail closed).
   (def gitignore-ignored-path? ((gi GitIgnore) (path str) (is-dir? bool)) -> bool
     (match (gitignore-explain gi path is-dir?)
       ((Matched _line _pat neg?) (not neg?))
       ((NoMatch) nil)))
 
   ;; Convenience predicate returning true when path is ignored by gi under full Git semantics;
-  ;; returns nil on oversized/NUL paths (use gitignore-ignored-checked for fail-closed handling).
+  ;; returns nil on oversized/NUL/root-escaping paths (use gitignore-ignored-checked to fail closed).
   (def gitignore-ignored? ((gi GitIgnore) (path str) (is-dir? bool)) -> bool
     (gitignore-ignored-path? gi path is-dir?))
 
@@ -1689,8 +1708,8 @@
           (gitignore-filter-loop gi (cdr paths) acc)
           (gitignore-filter-loop gi (cdr paths) (cons p acc))))))
 
-  ;; Convenience filter keeping non-ignored paths (trailing '/' marks dirs); oversized/NUL paths are
-  ;; treated as not-ignored (use gitignore-filter-checked for fail-closed error handling).
+  ;; Convenience filter keeping non-ignored paths (trailing '/' marks dirs); oversized/NUL/root-escaping
+  ;; paths are treated as not-ignored (use gitignore-filter-checked for fail-closed error handling).
   (def gitignore-filter ((gi GitIgnore) (paths (list str))) -> (list str)
     (gitignore-filter-loop gi paths nil))
 
@@ -1708,7 +1727,7 @@
            (gitignore-filter-checked-loop gi (cdr paths) (if ign? acc (cons p acc))))))))
 
   ;; Fail-closed filter returning (res/Ok kept-paths) or (res/Err "glob: ...") if any path is
-  ;; oversized or contains NUL (trailing '/' marks directories).
+  ;; oversized, contains NUL or escapes the root (trailing '/' marks directories).
   (def gitignore-filter-checked ((gi GitIgnore) (paths (list str))) -> (res/Result (list str) str)
     (gitignore-filter-checked-loop gi paths nil))
 
@@ -1722,8 +1741,8 @@
           (gitignore-filter-entries-loop gi (cdr entries) acc)
           (gitignore-filter-entries-loop gi (cdr entries) (cons e acc))))))
 
-  ;; Convenience filter keeping non-ignored (path . is-dir?) entries; oversized/NUL entries are
-  ;; treated as not-ignored (use gitignore-filter-entries-checked for fail-closed handling).
+  ;; Convenience filter keeping non-ignored (path . is-dir?) entries; oversized/NUL/root-escaping
+  ;; entries are treated as not-ignored (use gitignore-filter-entries-checked for fail-closed handling).
   (def gitignore-filter-entries ((gi GitIgnore) (entries (list (pair str bool)))) -> (list (pair str bool))
     (gitignore-filter-entries-loop gi entries nil))
 
@@ -1739,6 +1758,6 @@
            (gitignore-filter-entries-checked-loop gi (cdr entries) (if ign? acc (cons e acc))))))))
 
   ;; Fail-closed filter returning (res/Ok kept-entries) or (res/Err "glob: ...") if any entry path
-  ;; is oversized or contains NUL.
+  ;; is oversized, contains NUL or escapes the root.
   (def gitignore-filter-entries-checked ((gi GitIgnore) (entries (list (pair str bool)))) -> (res/Result (list (pair str bool)) str)
     (gitignore-filter-entries-checked-loop gi entries nil)))
