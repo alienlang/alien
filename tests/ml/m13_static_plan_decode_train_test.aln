@@ -162,6 +162,23 @@
                     (fx+ et (if e-first (fx- t1 t0) (fx- t2 t1)))
                     (fx+ st (if e-first (fx- t2 t1) (fx- t1 t0)))))))
 
+;; Rejects the exact later-layer O projection regression before either live cache can be touched.
+(def- bad-later-weight! ((sess rt/RtSession) (w mdl/ModelWeights) (k i64) (v i64)) -> any (!io !fs !fs-ro !net !try)
+  (let* ((bad-h (ok! "upload 64x128 O projection" (rt/rt-upload-f32 sess (f32-vec-make 8192 0.0))))
+         (fp (put (mdl/modelweights-fp-handles w) "model.layers.1.self_attn.o_proj.weight" bad-h))
+         (bad (mdl/make-modelweights 'llama (mdl/modelweights-cfg w) 'none fp (map) nil (map)))
+         (k0 (ok! "capture initial K bytes" (rt/rt-download-bytes sess k)))
+         (v0 (ok! "capture initial V bytes" (rt/rt-download-bytes sess v)))
+         (live0 (active! sess))
+         (r (sp/capture-decode-plan! sess bad 12 3 4)))
+    (check "64x128 layer-1 O projection must fail at capture (expected 128x128)"
+           (and (eq (car r) 'err) (fx>= (string-find (str (cdr r)) "BAD_SHAPE" 0) 0)))
+    (ok! "daemon remains healthy after rejected weight" (rt/rt-ping sess))
+    (check "rejected capture must not leak slots" (equal live0 (active! sess)))
+    (check "rejected capture changed layer-0 K bytes" (equal k0 (ok! "read K bytes" (rt/rt-download-bytes sess k))))
+    (check "rejected capture changed layer-0 V bytes" (equal v0 (ok! "read V bytes" (rt/rt-download-bytes sess v))))
+    (free! sess bad-h)))
+
 ;; Validates failed captures, bad runtime handles and metadata, and no leaks on successful teardown.
 (def- check-decode! ((sess rt/RtSession) (cfg mdl/InferModelConfig) (params (map str ten/Tensor)) (mode sym) (perf bool))
   -> any (!io !fs !fs-ro !net !try)
@@ -183,6 +200,8 @@
          (small-k (ok! "small K pool" (rt/rt-kv-pool-alloc! sess 'f32 2 nk 4 hd)))
          (small-v (ok! "small V pool" (rt/rt-kv-pool-alloc! sess 'f32 2 nk 4 hd)))
          (baseline (active! sess)))
+    (if (and (eq mode 'none) (eq (mdl/infermodelconfig-arch cfg) 'llama))
+      (bad-later-weight! sess w (car ks) (car vs)) nil)
     (check "wrong page is rejected" (eq (car (sp/run-decode-plan! plan badmeta ks vs)) 'err))
     (check "bad second-layer pool rejected before writing" (eq (car (sp/run-decode-plan! plan meta (list (car ks) badmeta) vs)) 'err))
     (check "mismatched page space rejected before writing" (eq (car (sp/run-decode-plan! plan meta (list (car ks) small-k) (list (car vs) small-v))) 'err))
