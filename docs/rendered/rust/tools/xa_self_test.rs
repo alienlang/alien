@@ -999,6 +999,7 @@ pub fn xat_first_err(errs: Val) -> Val {
 pub fn xat_compiler_modules() -> Val {
     vec![
         "xa_ir_asm",
+        "xa_ir_asm_enc",
         "xa_obj_elf",
         "xa_obj_macho",
         "xa_obj_coff",
@@ -1006,6 +1007,9 @@ pub fn xat_compiler_modules() -> Val {
         "xa_stdlib",
         "xa_stdlib_embed",
         "xa_air",
+        "xa_air_fmt",
+        "xa_air_verify",
+        "xa_air_selftest",
         "xa_air_lower",
         "xa_ffi_abi",
         "xa_air_rt",

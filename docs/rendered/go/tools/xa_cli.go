@@ -2734,6 +2734,7 @@ func xacAppendRunFlags(baseCmd XacStrList, opts XacOpts) XacStrList {
 func xacCompilerModules() XacStrList {
 	return []any{
 		"xa_ir_asm.aln",
+		"xa_ir_asm_enc.aln",
 		"xa_obj_elf.aln",
 		"xa_obj_macho.aln",
 		"xa_obj_coff.aln",
@@ -2741,6 +2742,9 @@ func xacCompilerModules() XacStrList {
 		"xa_stdlib.aln",
 		"xa_stdlib_embed.aln",
 		"xa_air.aln",
+		"xa_air_fmt.aln",
+		"xa_air_verify.aln",
+		"xa_air_selftest.aln",
 		"xa_air_lower.aln",
 		"xa_ffi_abi.aln",
 		"xa_air_rt.aln",
