@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 1186 fns, 0 structs | 6 effectful]
+// [Alien pure view (ts) | 1188 fns, 0 structs | 6 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -19230,6 +19230,7 @@ function xaBeA64SaveCountedGc(savedRoots: unknown, kRoots: unknown, nTot: unknow
 /**
  * Emit AArch64 function prologue: entry label(s), `[x28 + 504]` stack guard, optional sandbox fuel check,
  * counted/uncounted/frameless `stp x29, x30` setup, `[x29 - 8]` GC header, callee saves, and profiler hook.
+ * A counted frame whose GC slot count the GC walkers could not scan fails the compile (`xa-frame-slots-check`).
  */
 export function xaBeA64EmitPrologueOpts(fnLbl: unknown, aliases: unknown, noguardP: unknown, fr: unknown, st: unknown): unknown {
   const countedP = xaBeA64FrCountedP(fr);
@@ -19244,6 +19245,7 @@ export function xaBeA64EmitPrologueOpts(fnLbl: unknown, aliases: unknown, noguar
       ? (() => { throw new Error("Sandbox frame size limit exceeded"); })()
       : true
   );
+  const _gcFchk = (al_truthy(countedP) ? xaFrameSlotsCheck(nTot) : 0n);
   const st0 = xaBeA64EmitEntryAliases(aliases, xaBeA64Emit([sym("lbl"), fnLbl], st));
   const st1a = (
     al_truthy(noguardP)
@@ -39422,6 +39424,44 @@ export function xaBeA64QInitVecLoop(elems: unknown, slot: unknown, subSlot: unkn
   }
 }
 
+/**
+ * Emit startup code building a quoted vector literal too wide for init-frame staging (`xa-init-qvec-staged-p`) in
+ * place: `rt_w2p_alloc_vec_nil` allocates it nil-filled into GC slot `next-slot`, then each element, built above
+ * that slot, is stored through the `rt_rem_slot` barrier at the vector's current (reloaded) address. Leaves it in x0.
+ */
+export function xaBeA64InitQvecHeap(elems: unknown, n: unknown, nextSlot: unknown, maxSlot: unknown, cmod: unknown, acc: unknown): unknown {
+  const voff = xaBeA64GcSlotOff(nextSlot);
+  const a1 = (() => {
+    const __th_1 = acc;
+    const __th_2 = xaBeA64EmitImm64Onto(0n, n, __th_1);
+    const __th_3 = cons([sym("bl"), "rt_w2p_alloc_vec_nil"], __th_2);
+    return xaBeA64EmitStoreOffOnto(sym("x"), 0n, 29n, voff, 17n, __th_3);
+  })();
+  const rv = xaBeA64QInitVecHeapLoop(elems, 0n, voff, al_wrap((nextSlot + 1n)), xaBeA64Max2(maxSlot, al_wrap((nextSlot + 1n))), cmod, a1);
+  return [nth(0n, rv), nth(1n, rv), xaBeA64EmitLoadOffOnto(sym("x"), 0n, 29n, voff, 17n, nth(2n, rv))];
+}
+
+/**
+ * Emit startup code storing quoted vector elements `i..` into the heap vector rooted at `[x29+voff]`: build the element
+ * into x0 (nested data uses slots from `sub-slot`), move it to x1, point x0 at element `i` of the reloaded vector
+ * (tagged address + 16 - 5 + 8i) and call `rt_rem_slot`, which stores it and records an old-to-young slot.
+ */
+export function xaBeA64QInitVecHeapLoop(elems: unknown, i: unknown, voff: unknown, subSlot: unknown, maxSlot: unknown, cmod: unknown, acc: unknown): unknown {
+  if ((elems === null)) {
+    return [maxSlot, cmod, acc];
+  } else {
+    const r0 = xaBeA64InitQval(head(elems), subSlot, maxSlot, cmod, acc);
+    const a1 = (() => {
+      const __th_1 = nth(2n, r0);
+      const __th_2 = cons([sym("mov-rr"), 1n, 0n], __th_1);
+      const __th_3 = xaBeA64EmitLoadOffOnto(sym("x"), 0n, 29n, voff, 17n, __th_2);
+      const __th_4 = xaBeA64EmitAddOffOnto(0n, 0n, al_wrap((11n + al_wrap((8n * i)))), 17n, __th_3);
+      return cons([sym("bl"), "rt_rem_slot"], __th_4);
+    })();
+    return xaBeA64QInitVecHeapLoop(tail(elems), al_wrap((i + 1n)), voff, subSlot, nth(0n, r0), nth(1n, r0), a1);
+  }
+}
+
 /** Emit startup code building a quoted cons list right-to-left via `rt_b_cons` with GC-rooted tail. */
 export function xaBeA64QInitListLoop(revs: unknown, stail: unknown, slot: unknown, maxSlot: unknown, cmod: unknown, acc: unknown): unknown {
   if ((revs === null)) {
@@ -39537,6 +39577,8 @@ export function xaBeA64InitQval(qv: unknown, nextSlot: unknown, maxSlot: unknown
           return cons([sym("bl"), "rt_b_vec"], __th_3);
         })()
       ];
+    } else if ((!(al_truthy(xaInitQvecStagedP(nextSlot, n))))) {
+      return xaBeA64InitQvecHeap(elems, n, nextSlot, maxSlot, cmod, acc);
     } else {
       const subSlot = al_wrap((nextSlot + n));
       const topsl = al_wrap((subSlot - 1n));
@@ -39584,7 +39626,7 @@ export function xaBeA64InitProgramIrAs(initlbl: unknown, allowskip: unknown, cmo
   const nq0 = nth(0n, qr);
   const cmod1 = nth(1n, qr);
   const quocodeRev = nth(2n, qr);
-  const nslots = ((al_mod(al_wrap((1n + nq0)), 2n) === 1n) ? al_wrap((nq0 + 1n)) : nq0);
+  const nslots = xaFrameSlotsCheck(((al_mod(al_wrap((1n + nq0)), 2n) === 1n) ? al_wrap((nq0 + 1n)) : nq0));
   const totBelow = al_wrap((8n * al_wrap((1n + nslots))));
   const sbP = xaCmodSandboxP(cmod1);
   const _sbFchk = (
@@ -39975,7 +40017,10 @@ export function xaBeA64CollectLblsInto(forms: unknown, tbl: unknown): unknown {
   }
 }
 
-/** Assemble the required runtime shaker roots for `_start`/trampolines, builtin closures, quotes/bigints, and optional JIT. */
+/**
+ * Assemble the required runtime shaker roots for `_start`/trampolines, builtin closures, quotes/bigints, and optional JIT
+ * (`rt_w2p_alloc_vec_nil` and `rt_rem_slot` build a quoted vector too wide for init-frame staging in place).
+ */
 export function xaBeA64ExtraRoots(cmod0c: unknown, bcloFlbls: unknown, usesJitP: unknown): unknown {
   const baseRoots = [
     "rt_gc_run",
@@ -39989,6 +40034,8 @@ export function xaBeA64ExtraRoots(cmod0c: unknown, bcloFlbls: unknown, usesJitP:
     "rt_err_not_vec",
     "rt_fatal_str",
     "rt_b_vec",
+    "rt_rem_slot",
+    "rt_w2p_alloc_vec_nil",
     "rt_arena_unwind_to",
     "rt_arena_unwind_to_depth",
     "rt_sigaction_ign_pipe",

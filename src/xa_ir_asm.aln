@@ -489,8 +489,10 @@
     (t (let ((buf (xa-asm acc (mov-ri 0 7)))) (xa-rt-pro-loop extra buf)))))
 
 ;; Emit the standard Alien runtime GC-scannable frame prologue: push rbp, nslots tag, rbx/r14/r15, nil slots, and raw scratch.
+;; A frame needing more GC slots than the walkers scan fails the compile (`xa-frame-slots-check`).
 (def xa-rt-pro-with (nslots rawb acc)
-  (let* ((buf (xa-asm acc (push 5)))
+  (let* ((_n (xa-frame-slots-check nslots))
+         (buf (xa-asm acc (push 5)))
          (buf (xa-asm buf (mov-rr 5 4)))
          (buf (xa-asm buf (push-i nslots)))
          (buf (xa-asm buf (push 3)))
@@ -526,6 +528,30 @@
 ;; Convert a 0-based local frame slot index to its negative rbp byte offset below the saved prologue registers
 ;; (shared by the buffer-based init/quote emitters).
 (def xa-slot-off ((slot i64)) -> i64 (let ((s8 (* slot 8))) (- -40 s8)))
+
+;; Largest GC slot count a counted frame may declare in its `[fp-8]` header: the runtime GC stack walkers scan a frame
+;; only while that header is below 65536, so the slots of a larger frame would never be traced or updated.
+(def xa-frame-max-slots () -> i64 65535)
+
+;; Return `nslots` when a counted frame of that many GC slots stays within `xa-frame-max-slots`; otherwise fail the
+;; compile, since the GC would silently skip the whole frame and leave its objects stale after the first collection.
+(def xa-frame-slots-check ((nslots i64)) -> i64
+  (if (fx> nslots (xa-frame-max-slots))
+    (error (cat "Frame error: a counted GC frame needs " (cat (str nslots)
+             " slots, above the 65535 the GC stack walkers scan (nest quoted literals less deeply or split the function)")))
+    nslots))
+
+;; Highest init-frame GC slot a quoted `#(...)` literal may stage its elements in for one `rt_b_vec` call (16 KiB of
+;; slots, half the 4096-slot sandbox frame cap). A literal whose `n` staging slots would end past it is built in place in
+;; a heap vector instead (one slot), which keeps every startup init frame small and far below `xa-frame-max-slots`
+;; however wide its quoted vectors are.
+(def xa-init-qvec-slot-budget () -> i64 2048)
+
+;; True when a quoted vector literal of `n` elements whose staging slots start at init-frame slot `slot` evaluates its
+;; elements into consecutive GC slots for `rt_b_vec`; nil selects the in-place build (`rt_w2p_alloc_vec_nil`, then one
+;; `rt_rem_slot` barrier store per element). Every x86-64 and AArch64 quote emitter and slot counter uses this test.
+(def xa-init-qvec-staged-p ((slot i64) (n i64)) -> bool
+  (fx<= (fx+ slot n) (xa-init-qvec-slot-budget)))
 
 ;; Emits one static 40-byte first-class builtin closure descriptor (header 10272, entry label, arity, nenv=0, self=nil),
 ;; self-aligned to 8 bytes: its tagged value is address + 4, so an odd start after an unaligned record reads as tag 5.
