@@ -1772,7 +1772,8 @@
                         "tests/exp_protobuf_test.aln" "tests/exp_protobuf_bomb_time.aln"
                         "tests/exp_dns_test.aln" "tests/exp_dns_scale_test.aln"
                         "tests/exp_graphql_test.aln" "tests/exp_graphql_dos_time.aln"
-                        "tests/exp_asn1_test.aln" "tests/exp_asn1_scale_test.aln")))
+                        "tests/exp_asn1_test.aln" "tests/exp_asn1_scale_test.aln"
+                        "tests/exp_sketch_test.aln" "tests/exp_sketch_scale_test.aln")))
     (append src-fs
       (append tool-fs
         (append tool-shard-fs
@@ -1927,6 +1928,8 @@
         (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "graphql")) env-s wd nil)
       (xrt-cmd-job "exp-asn1-test" ""
         (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "asn1")) env-s wd nil)
+      (xrt-cmd-job "exp-sketch-test" ""
+        (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "sketch")) env-s wd nil)
       (xrt-cmd-job "alien-run --self-test" "" (list "build/alien-run" "--self-test") env-s wd nil)
       (xrt-cmd-job "alien-air-eval --self-test" "" (list "build/alien-air-eval" "--self-test") env-s wd nil)
       (xrt-cmd-job "tooling-harness-check" ""
