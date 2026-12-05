@@ -75,6 +75,7 @@ typedef struct {
     uint64_t misses;
     uint64_t inserts;
     uint64_t evictions;
+    size_t total_bytes; /* weights + all metadata allocations */
 } RtDynEmb;
 
 static RtDynEmb g_dyn_emb[RT_DYN_EMB_MAX_TABLES];
@@ -169,6 +170,22 @@ static void rt_dyn_emb_release_all(void) {
             rt_dyn_emb_free_entry(&g_dyn_emb[i]);
         }
     }
+}
+
+static int rt_dyn_emb_active_count(void) {
+    int count = 0;
+    for (int i = 0; i < RT_DYN_EMB_MAX_TABLES; ++i) {
+        if (g_dyn_emb[i].in_use) count++;
+    }
+    return count;
+}
+
+static size_t rt_dyn_emb_active_bytes(void) {
+    size_t total = 0;
+    for (int i = 0; i < RT_DYN_EMB_MAX_TABLES; ++i) {
+        if (g_dyn_emb[i].in_use) total += g_dyn_emb[i].total_bytes;
+    }
+    return total;
 }
 
 /* -------------------------------------------------------------------------
@@ -431,6 +448,21 @@ static bool rt_op_dyn_emb_create(RtState *st, int64_t max_rows, int64_t dim,
     }
     while (ht_cap < min_ht) ht_cap <<= 1;
 
+    size_t w_alloc = (w_bytes + 63u) & ~(size_t)63u;
+    if (w_alloc == 0u) w_alloc = 64u;
+    size_t row_meta_bytes = 0, ht_meta_bytes = 0, meta_bytes = 0, total_bytes = 0;
+    size_t per_row_meta = sizeof(float) + sizeof(int64_t) + 2u * sizeof(uint64_t) + 2u * sizeof(int32_t);
+    size_t per_ht_meta = sizeof(int64_t) + sizeof(int32_t);
+    if (__builtin_mul_overflow((size_t)max_rows, per_row_meta, &row_meta_bytes) ||
+        __builtin_mul_overflow(ht_cap, per_ht_meta, &ht_meta_bytes) ||
+        __builtin_add_overflow(row_meta_bytes, ht_meta_bytes, &meta_bytes) ||
+        __builtin_add_overflow(w_alloc, meta_bytes, &total_bytes) ||
+        meta_bytes > (RT_MAX_SLOT_BYTES / 4u) ||
+        total_bytes > RT_MAX_SLOT_BYTES) {
+        return rt_op_err(errcode, errbuf, errsz, "ERR_RANGE",
+                         "DYN_EMB_CREATE total table + metadata bytes exceed RT_MAX_SLOT_BYTES");
+    }
+
     int free_idx = -1;
     for (int i = 0; i < RT_DYN_EMB_MAX_TABLES; ++i) {
         if (!g_dyn_emb[i].in_use) {
@@ -443,8 +475,6 @@ static bool rt_op_dyn_emb_create(RtState *st, int64_t max_rows, int64_t dim,
     }
 
     void *weights = NULL;
-    size_t w_alloc = (w_bytes + 63u) & ~(size_t)63u;
-    if (w_alloc == 0u) w_alloc = 64u;
     if (posix_memalign(&weights, 64, w_alloc) != 0) {
         return rt_op_err(errcode, errbuf, errsz, "ERR_OOM", "DYN_EMB_CREATE weights OOM");
     }
@@ -522,6 +552,10 @@ static bool rt_op_dyn_emb_create(RtState *st, int64_t max_rows, int64_t dim,
     e->heap_slots = heap_slots;
     e->slot_heap_pos = slot_heap_pos;
     e->heap_size = 0;
+    e->total_bytes = total_bytes;
+
+    size_t combined_bytes = st->active_bytes + rt_dyn_emb_active_bytes();
+    if (combined_bytes > st->peak_bytes) st->peak_bytes = combined_bytes;
 
     *out_h = rt_dyn_emb_make_handle(free_idx, e->gen);
     return true;

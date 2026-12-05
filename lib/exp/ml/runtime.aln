@@ -2035,6 +2035,7 @@
       (t (bad-wire-tok-loop tok (fx+ i 1) n))))
 
   ;; Maps a regular file into an out-of-core RtSlot (f32/bf16/f16/u8) with zero heap copy.
+  ;; Writable maps pre-allocate via posix_fallocate and flush with msync(MS_SYNC) on close.
   (def rt-tbe-mmap-open ((sess RtSession)
                          (path str)
                          (dtype str)
