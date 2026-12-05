@@ -771,6 +771,7 @@ static void ht_stats(RtState *st, const HtTable *t, char *out, size_t n) {
     double total = (double)t->hits + (double)t->misses;
     size_t cache = (size_t)t->cap * t->stride;
     size_t hbm = st->is_cuda ? cache + t->stage_bytes : 0;
+    /* host_bytes includes virtual backing mappings, not resident-set bytes. */
     size_t host = t->weights.bytes + t->accum.bytes + t->stage_bytes + (st->is_cuda ? 0 : cache) +
                   t->cap * sizeof(*t->slots) + t->buckets * sizeof(*t->hash);
     snprintf(out, n, "hits=%" PRIu64 " misses=%" PRIu64 " hit_rate=%.9f evictions=%" PRIu64
@@ -778,39 +779,45 @@ static void ht_stats(RtState *st, const HtTable *t, char *out, size_t n) {
              t->hits, t->misses, total ? (double)t->hits / total : 0.0, t->evictions, t->writes, hbm, host);
 }
 
-static bool ht_batch_op(RtState *st, HtTable *t, int kind, char **a, int n, uint64_t *ret, HtError e) {
+typedef enum {
+    HT_PREFETCH, HT_FWD, HT_BWD_ADAGRAD, HT_FREE, HT_STATS, HT_SYNC, HT_FLUSH,
+    HT_CREATE, HT_DENSE, HT_QCOMMS, HT_UNKNOWN
+} HtVerb;
+
+static bool ht_batch_op(RtState *st, HtTable *t, HtVerb verb, char **a, int n, uint64_t *ret, HtError e) {
     uint64_t ids = 0, off = 0, grad = 0;
     int mean = 0;
     AlienArg lr = {0}, eps = {0};
-    if (n != (kind == 0 ? 1 : kind == 1 ? 3 : 6) || !rt_parse_u64(a[0], &ids) ||
-        (kind && (!rt_parse_u64(a[1], &off) || !off || !rt_parse_int(a[2], &mean) || mean < 0 || mean > 1)))
+    bool compute = verb != HT_PREFETCH, backward = verb == HT_BWD_ADAGRAD;
+    if (n != (backward ? 6 : compute ? 3 : 1) || !rt_parse_u64(a[0], &ids) ||
+        (compute && (!rt_parse_u64(a[1], &off) || !off || !rt_parse_int(a[2], &mean) || mean < 0 || mean > 1)))
         return ht_fail(e, "ERR_PARSE", "invalid hybrid prefetch or CSR arguments");
-    if (kind == 2 && (!rt_parse_u64(a[3], &grad) || !rt_parse_scalar_val(DT_F32, a[4], &lr) ||
-                      !rt_parse_scalar_val(DT_F32, a[5], &eps) || !isfinite(lr.val.f32) ||
-                      !isfinite(eps.val.f32) || lr.val.f32 < 0 || eps.val.f32 <= 0))
+    if (backward && (!rt_parse_u64(a[3], &grad) || !rt_parse_scalar_val(DT_F32, a[4], &lr) ||
+                     !rt_parse_scalar_val(DT_F32, a[5], &eps) || !isfinite(lr.val.f32) ||
+                     !isfinite(eps.val.f32) || lr.val.f32 < 0 || eps.val.f32 <= 0))
         return ht_fail(e, "ERR_INVALID_ARG", "hybrid Adagrad needs finite lr >= 0 and eps > 0");
-    if (kind == 2 && t->readonly)
+    if (backward && t->readonly)
         return ht_fail(e, "ERR_INVALID_ARG", "hybrid backward rejects read-only backing");
     HtBatch b = {0};
     bool ok = ht_prepare(st, t, &b, ids, off, e);
     int os = -1;
     RtSlot *io = NULL;
     int64_t elems = (int64_t)b.bags * t->dim;
-    if (ok && kind == 2) {
+    if (ok && backward) {
         io = rt_lookup_handle(st, grad);
         if (!io || io->is_mmap || io->is_kv_pool || io->is_cuda != st->is_cuda ||
             io->dtype != DT_F32 || io->numel != elems)
             ok = ht_fail(e, "ERR_INVALID_ARG", "hybrid bag gradients must be a matching f32 tensor");
         *ret = b.used;
     }
-    if (ok && kind == 1) {
+    if (ok && verb == HT_FWD) {
         os = rt_alloc_slot_ex(st, DT_F32, elems, false, ret, e.msg, e.size);
         if (os < 0) { strcpy(e.code, "ERR_OOM"); ok = false; }
         else io = &st->slots[os];
     }
     HtState *hs = st->hybrid_tbe_state;
     if (ok) ok = ht_resolve(st, hs, t, &b, e);
-    if (ok && kind) ok = ht_compute(st, hs, t, &b, io, mean, kind == 2, lr.val.f32, eps.val.f32, e);
+    if (ok && compute) ok = ht_compute(st, hs, t, &b, io, mean, backward, lr.val.f32, eps.val.f32, e);
     if (!ok && os >= 0) rt_free_slot_idx(st, os);
     ht_batch_free(&b);
     return ok;
@@ -902,7 +909,7 @@ static bool ht_qschedule(RtState *st, RtDistGroup *pg, int pgid, int64_t seq, in
     }
     for (int from = 0; from < w; ++from) for (int to = 0; to < w; ++to) {
         if (all[from].send[to] != all[to].recv[from]) {
-            rt_nccl_abort_comm(pg);
+            if (w > 1) rt_nccl_abort_comm(pg);
             return ht_fail(e, "ERR_DIST_SCHEDULE_MISMATCH", "QComms send/receive splits disagree");
         }
     }
@@ -985,25 +992,24 @@ static bool ht_qcomms(RtState *st, char **a, int n, HtError e) {
     if (ht_qproducer(st, ss, wait, e) && ht_qexchange(st, pg, ss->comm_stream, in->dev_ptr, out->dev_ptr, so, ro) &&
         (done ? rt_streams_record_event_on(st, ss, ss->comm_stream, done, e.code, e.msg, e.size)
               : rt_streams_wait_comm(st, false))) return true;
-    /* The schedule has been accepted by every rank; even a local launch
-     * failure means peers may already have enqueued a matching transfer. */
-    rt_nccl_abort_comm(pg);
-    if (!rt_streams_wait_comm(st, true)) st->poisoned = true;
+    /* Peers may have enqueued a matching transfer. For a self-copy, just
+     * drain local work without aborting any communicator. */
+    if (w > 1) rt_nccl_abort_comm(pg);
+    if (!rt_streams_wait_comm(st, w > 1)) st->poisoned = true;
     return ht_fail(e, "ERR_DIST_NCCL", "QComms grouped exchange or completion failed");
 }
 
-static bool ht_table_dispatch(RtState *st, const char *verb, char **a, int n, uint64_t *value,
+static bool ht_table_dispatch(RtState *st, HtVerb verb, char **a, int n, uint64_t *value,
                                bool *numeric, char *payload, size_t size, HtError e) {
     uint64_t id = 0;
     if (n < 1 || !rt_parse_u64(a[0], &id)) return ht_fail(e, "ERR_PARSE", "hybrid table id required");
     HtTable *t = ht_lookup(st, id);
     if (!t) return ht_fail(e, "ERR_STALE_HANDLE", "stale hybrid table id");
-    if (strcmp(verb, "FWD") == 0 || strcmp(verb, "BWD_ADAGRAD") == 0 || strcmp(verb, "PREFETCH") == 0) {
-        int kind = verb[0] == 'P' ? 0 : verb[0] == 'F' ? 1 : 2;
-        *numeric = kind != 0;
-        return ht_batch_op(st, t, kind, a + 1, n - 1, value, e);
+    if (verb == HT_PREFETCH || verb == HT_FWD || verb == HT_BWD_ADAGRAD) {
+        *numeric = verb != HT_PREFETCH;
+        return ht_batch_op(st, t, verb, a + 1, n - 1, value, e);
     }
-    if (strcmp(verb, "FREE") == 0) {
+    if (verb == HT_FREE) {
         bool discard = n == 2 && strcmp(a[1], "discard") == 0;
         if (n != 1 && !discard) return ht_fail(e, "ERR_PARSE", "hybrid FREE expects table [discard]");
         if (!(discard ? ht_stage_drain(st, t, e) : ht_flush(st, t, e))) return false;
@@ -1011,10 +1017,21 @@ static bool ht_table_dispatch(RtState *st, const char *verb, char **a, int n, ui
         return true;
     }
     if (n != 1) return ht_fail(e, "ERR_PARSE", "hybrid verb takes one table id");
-    if (strcmp(verb, "STATS") == 0) { ht_stats(st, t, payload, size); return true; }
-    if (strcmp(verb, "SYNC") == 0) return ht_stage_drain(st, t, e);
-    if (strcmp(verb, "FLUSH") == 0) return ht_flush(st, t, e);
+    if (verb == HT_STATS) { ht_stats(st, t, payload, size); return true; }
+    if (verb == HT_SYNC) return ht_stage_drain(st, t, e);
+    if (verb == HT_FLUSH) return ht_flush(st, t, e);
     return ht_fail(e, "ERR_PARSE", "unknown HYBRID_TBE verb");
+}
+
+/* Identify the verb before inspecting its arguments or looking up a table. */
+static HtVerb ht_parse_verb(const char *suffix) {
+    static const char *const names[HT_UNKNOWN] = {
+        [HT_PREFETCH] = "PREFETCH", [HT_FWD] = "FWD", [HT_BWD_ADAGRAD] = "BWD_ADAGRAD",
+        [HT_FREE] = "FREE", [HT_STATS] = "STATS", [HT_SYNC] = "SYNC", [HT_FLUSH] = "FLUSH",
+        [HT_CREATE] = "CREATE", [HT_DENSE] = "DENSE", [HT_QCOMMS] = "QCOMMS"
+    };
+    for (HtVerb v = 0; v < HT_UNKNOWN; ++v) if (names[v] && !strcmp(suffix, names[v])) return v;
+    return HT_UNKNOWN;
 }
 
 static int ht_try_dispatch(RtState *st, const char *verb, char **toks, int ntoks,
@@ -1022,21 +1039,25 @@ static int ht_try_dispatch(RtState *st, const char *verb, char **toks, int ntoks
     static const char prefix[] = "HYBRID_TBE_";
     if (strncmp(verb, prefix, sizeof(prefix) - 1)) return 0;
     HtError e = {code, msg, msg_size};
+    HtVerb op = ht_parse_verb(verb + sizeof(prefix) - 1);
+    if (op == HT_UNKNOWN) {
+        ht_fail(e, "ERR_PARSE", "unknown HYBRID_TBE verb");
+        return -1;
+    }
     if (st->cu.is_capturing) {
         ht_fail(e, "ERR_CAPTURE", "hybrid cache and QComms cannot run during graph capture");
         return -1;
     }
-    verb += sizeof(prefix) - 1;
     uint64_t value = 0;
     bool numeric = false, ok;
     char **args = toks + 3;
     int n = ntoks - 3;
-    if (strcmp(verb, "CREATE") == 0) {
+    if (op == HT_CREATE) {
         numeric = true;
         ok = ht_create(st, args, n, &value, e);
-    } else if (strcmp(verb, "DENSE") == 0) ok = ht_dense(st, args, n, e);
-    else if (strcmp(verb, "QCOMMS") == 0) ok = ht_qcomms(st, args, n, e);
-    else ok = ht_table_dispatch(st, verb, args, n, &value, &numeric, payload, size, e);
+    } else if (op == HT_DENSE) ok = ht_dense(st, args, n, e);
+    else if (op == HT_QCOMMS) ok = ht_qcomms(st, args, n, e);
+    else ok = ht_table_dispatch(st, op, args, n, &value, &numeric, payload, size, e);
     if (!ok) return -1;
     if (numeric) snprintf(payload, size, "%" PRIu64, value);
     return 1;
