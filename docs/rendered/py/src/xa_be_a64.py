@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 1188 fns, 0 structs | 6 effectful]
+# [Alien pure view (python) | 1186 fns, 0 structs | 6 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2020,30 +2020,18 @@ def xa_be_a64_emit_elf(code_forms, data_forms, bss_size):
     tot_bytes = (data_off + data_sz)
     return cons(tot_bytes, reverse(r5))
 
-# Push a 32-bit little-endian instruction word onto a reversed byte-integer list.
+# Push one packed instruction word onto the reversed chunk list shared with the x86-64 encoder.
+# local
 def xa_be_a64_obj_push_u32(w, acc):
-    return cons(((w >> 24) & 255), cons(((w >> 16) & 255), cons(((w >> 8) & 255), cons((w & 255), acc))))
+    return cons(xa_pk_u32(w), acc)
 
-# Push a 64-bit little-endian integer onto a reversed byte-integer list.
+# Keep the existing modulo-2^64 encoding of arbitrary integer data words.
+# local
 def xa_be_a64_obj_push_u64(v, acc):
     u = ((v + 18446744073709551616) if (v < 0) else v)
     lo = (u % 4294967296)
     hi = (al_div(u, 4294967296) % 4294967296)
     return xa_be_a64_obj_push_u32(hi, xa_be_a64_obj_push_u32(lo, acc))
-
-# Push `cnt` zero bytes onto a reversed byte-integer list.
-def xa_be_a64_obj_push_zeros(cnt, acc):
-    if (cnt <= 0):
-        return acc
-    else:
-        return xa_be_a64_obj_push_zeros(al_wrap((cnt - 1)), cons(0, acc))
-
-# Push raw ASCII bytes of string `s` onto a reversed byte-integer list.
-def xa_be_a64_obj_push_str(s, i, n, acc):
-    if (i >= n):
-        return acc
-    else:
-        return xa_be_a64_obj_push_str(s, al_wrap((i + 1)), n, cons((al_at(s, i) & 255), acc))
 
 # Query an option from an opts map or alist, returning `default` when absent.
 def xa_be_a64_obj_opt(opts, key, default):
@@ -2154,7 +2142,7 @@ def xa_be_a64_obj_resolve_globals(gdefs, text_lbls, data_lbls, bss_lbls, acc):
 # local
 def xa_be_a64_obj_encode_code_loop(forms, pos, oenv, bytes_acc, trels_acc, ext_st):
     if (forms is None):
-        return [reverse(bytes_acc), reverse(trels_acc), reverse(tail(ext_st))]
+        return [xa_obj_chunks_str(bytes_acc), reverse(trels_acc), reverse(tail(ext_st))]
     else:
         form = head(forms)
         op = head(form)
@@ -2167,16 +2155,16 @@ def xa_be_a64_obj_encode_code_loop(forms, pos, oenv, bytes_acc, trels_acc, ext_s
                 return xa_be_a64_obj_encode_code_loop(tail(forms), pos, oenv, bytes_acc, trels_acc, ext_st)
             elif al_equal(__xar_case_k, sym("align8")) or al_equal(__xar_case_k, sym("align16")):
                 pad = xa_be_a64_align_pad(pos, (16 if al_eq(op, sym("align16")) else 8))
-                return xa_be_a64_obj_encode_code_loop(tail(forms), al_wrap((pos + pad)), oenv, xa_be_a64_obj_push_zeros(pad, bytes_acc), trels_acc, ext_st)
+                return xa_be_a64_obj_encode_code_loop(tail(forms), al_wrap((pos + pad)), oenv, xa_push_zeros_raw(pad, bytes_acc), trels_acc, ext_st)
             elif al_equal(__xar_case_k, sym("zeros")):
                 cnt = head(tail(form))
                 if (cnt > 0):
-                    return xa_be_a64_obj_encode_code_loop(tail(forms), al_wrap((pos + cnt)), oenv, xa_be_a64_obj_push_zeros(cnt, bytes_acc), trels_acc, ext_st)
+                    return xa_be_a64_obj_encode_code_loop(tail(forms), al_wrap((pos + cnt)), oenv, xa_push_zeros_raw(cnt, bytes_acc), trels_acc, ext_st)
                 else:
                     return xa_be_a64_obj_encode_code_loop(tail(forms), pos, oenv, bytes_acc, trels_acc, ext_st)
             elif al_equal(__xar_case_k, sym("bytes")):
                 s = head(tail(form))
-                return xa_be_a64_obj_encode_code_loop(tail(forms), al_wrap((pos + al_len(s))), oenv, xa_be_a64_obj_push_str(s, 0, al_len(s), bytes_acc), trels_acc, ext_st)
+                return xa_be_a64_obj_encode_code_loop(tail(forms), al_wrap((pos + al_len(s))), oenv, xa_push_ascii_raw(s, bytes_acc), trels_acc, ext_st)
             elif al_equal(__xar_case_k, sym("u64")):
                 return xa_be_a64_obj_encode_code_loop(tail(forms), al_wrap((pos + 8)), oenv, xa_be_a64_obj_push_u64(head(tail(form)), bytes_acc), trels_acc, ext_st)
             elif al_equal(__xar_case_k, sym("bl")) or al_equal(__xar_case_k, sym("b")):
@@ -2247,7 +2235,7 @@ def xa_be_a64_obj_encode_code(forms, pos, text_lbls, data_lbls, bss_lbls, ext_se
 # Encode relocatable .data forms into bytes and collect 64-bit pointer relocations for u64-lbl/addr.
 def xa_be_a64_obj_encode_data(forms, pos, text_lbls, data_lbls, bss_lbls, ext_set, bytes_acc, drels_acc):
     if (forms is None):
-        return cons(reverse(bytes_acc), reverse(drels_acc))
+        return cons(xa_obj_chunks_str(bytes_acc), reverse(drels_acc))
     else:
         form = head(forms)
         op = head(form)
@@ -2256,22 +2244,22 @@ def xa_be_a64_obj_encode_data(forms, pos, text_lbls, data_lbls, bss_lbls, ext_se
             return xa_be_a64_obj_encode_data(tail(forms), pos, text_lbls, data_lbls, bss_lbls, ext_set, bytes_acc, drels_acc)
         elif al_equal(__xar_case_k, sym("align8")) or al_equal(__xar_case_k, sym("align16")):
             pad = xa_be_a64_align_pad(pos, (16 if al_eq(op, sym("align16")) else 8))
-            return xa_be_a64_obj_encode_data(tail(forms), al_wrap((pos + pad)), text_lbls, data_lbls, bss_lbls, ext_set, xa_be_a64_obj_push_zeros(pad, bytes_acc), drels_acc)
+            return xa_be_a64_obj_encode_data(tail(forms), al_wrap((pos + pad)), text_lbls, data_lbls, bss_lbls, ext_set, xa_push_zeros_raw(pad, bytes_acc), drels_acc)
         elif al_equal(__xar_case_k, sym("zeros")):
             cnt = nth(1, form)
             if (cnt > 0):
-                return xa_be_a64_obj_encode_data(tail(forms), al_wrap((pos + cnt)), text_lbls, data_lbls, bss_lbls, ext_set, xa_be_a64_obj_push_zeros(cnt, bytes_acc), drels_acc)
+                return xa_be_a64_obj_encode_data(tail(forms), al_wrap((pos + cnt)), text_lbls, data_lbls, bss_lbls, ext_set, xa_push_zeros_raw(cnt, bytes_acc), drels_acc)
             else:
                 return xa_be_a64_obj_encode_data(tail(forms), pos, text_lbls, data_lbls, bss_lbls, ext_set, bytes_acc, drels_acc)
         elif al_equal(__xar_case_k, sym("bytes")):
             s = nth(1, form)
-            return xa_be_a64_obj_encode_data(tail(forms), al_wrap((pos + al_len(s))), text_lbls, data_lbls, bss_lbls, ext_set, xa_be_a64_obj_push_str(s, 0, al_len(s), bytes_acc), drels_acc)
+            return xa_be_a64_obj_encode_data(tail(forms), al_wrap((pos + al_len(s))), text_lbls, data_lbls, bss_lbls, ext_set, xa_push_ascii_raw(s, bytes_acc), drels_acc)
         elif al_equal(__xar_case_k, sym("u64")):
             v = nth(1, form)
             if stringp(v):
                 sk = xa_be_a64_obj_sym_kind(v, text_lbls, data_lbls, bss_lbls, ext_set)
                 dr = xa_obj_mk_dreloc(pos, sk, v, 0)
-                return xa_be_a64_obj_encode_data(tail(forms), al_wrap((pos + 8)), text_lbls, data_lbls, bss_lbls, ext_set, xa_be_a64_obj_push_zeros(8, bytes_acc), cons(dr, drels_acc))
+                return xa_be_a64_obj_encode_data(tail(forms), al_wrap((pos + 8)), text_lbls, data_lbls, bss_lbls, ext_set, xa_push_zeros_raw(8, bytes_acc), cons(dr, drels_acc))
             else:
                 return xa_be_a64_obj_encode_data(tail(forms), al_wrap((pos + 8)), text_lbls, data_lbls, bss_lbls, ext_set, xa_be_a64_obj_push_u64(v, bytes_acc), drels_acc)
         elif al_equal(__xar_case_k, sym("u64-lbl")) or al_equal(__xar_case_k, sym("addr")):
@@ -2279,7 +2267,7 @@ def xa_be_a64_obj_encode_data(forms, pos, text_lbls, data_lbls, bss_lbls, ext_se
             addend = (nth(2, form) if (xa_list_len(form) >= 3) else 0)
             sk = xa_be_a64_obj_sym_kind(lbl, text_lbls, data_lbls, bss_lbls, ext_set)
             dr = xa_obj_mk_dreloc(pos, sk, lbl, addend)
-            return xa_be_a64_obj_encode_data(tail(forms), al_wrap((pos + 8)), text_lbls, data_lbls, bss_lbls, ext_set, xa_be_a64_obj_push_zeros(8, bytes_acc), cons(dr, drels_acc))
+            return xa_be_a64_obj_encode_data(tail(forms), al_wrap((pos + 8)), text_lbls, data_lbls, bss_lbls, ext_set, xa_push_zeros_raw(8, bytes_acc), cons(dr, drels_acc))
         else:
             raise RuntimeError(("xa-be-a64-emit-obj-bundle: unsupported .data form: " + str(op)))
 

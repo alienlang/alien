@@ -9854,9 +9854,15 @@ export function xaAirRtW2sPoolRoutines(): unknown {
       sym("->"),
       null,
       [
-        sym("if"),
-        [sym("!="), [sym("call"), "rt_w2s_freeze_chain_roots"], 0n],
-        [sym("progn"), [sym("tc-store"), sym("is-major"), 1n], [sym("call-void"), "rt_gc_entry"]]
+        sym("let"),
+        [[sym("sb"), sym("i64"), [sym("tc-load"), sym("sandbox")]]],
+        [sym("if"), [sym("=="), sym("sb"), 3n], [sym("tc-store"), sym("sandbox"), 0n]],
+        [
+          sym("if"),
+          [sym("!="), [sym("call"), "rt_w2s_freeze_chain_roots"], 0n],
+          [sym("progn"), [sym("tc-store"), sym("is-major"), 1n], [sym("call-void"), "rt_gc_entry"]]
+        ],
+        [sym("if"), [sym("=="), sym("sb"), 3n], [sym("tc-store"), sym("sandbox"), 3n]]
       ]
     ],
     [

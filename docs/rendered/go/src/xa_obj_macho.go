@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 48 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 45 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -51,6 +51,8 @@ func alEqual(a, b any) bool { // structural equality
 		return alEq(a, b)
 	}
 }
+func alDiv(a, b int64) int64 { q := a / b; if a%b != 0 && (a < 0) != (b < 0) { return q - 1 }; return q } // floored
+func alMod(a, b int64) int64 { m := a % b; if m != 0 && (m < 0) != (b < 0) { return m + b }; return m } // floored
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
 func alShl(a, b int64) int64 { return int64(uint64(a) << (uint(b) & 63)) }
 func alShr(a, b int64) int64 { return a >> (uint(b) & 63) }
@@ -104,6 +106,16 @@ func alLen(v any) int64 {
 		return 0
 	}
 }
+func alSub(s any, i, j int64) any {
+	switch x := s.(type) {
+	case string:
+		return x[i:j]
+	case []any:
+		return x[i:j]
+	default:
+		return nil
+	}
+}
 func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
@@ -120,6 +132,7 @@ func alPut(m any, k, v any) any {
 	return m
 }
 func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
+func alBigInt(s string) any { return s } // arbitrary-precision Alien integer
 
 // Pack a major.minor.patch Apple version tuple into LC_BUILD_VERSION u32 format.
 func xaMachoPackVer(major any, minor any, patch any) any {
@@ -241,30 +254,6 @@ func xaMachoVecToListLoop(v any, i any, n any, acc any) any {
 	}
 }
 
-// Convert a byte string into a plain list of byte integers.
-func xaMachoStrToListLoop(s any, i any, n any, acc any) any {
-	if (i >= n) {
-		return reverse(acc)
-	} else {
-		return xaMachoStrToListLoop(s, alWrap((i + 1)), n, alCons((alAt(s, i) & 255), acc))
-	}
-}
-
-// Normalize raw section bytes (list of ints, vector of ints, or string) into a list of byte integers.
-func xaMachoNormBytesList(bs any) any {
-	if (bs == nil) {
-		return nil
-	} else if stringp(bs) {
-		return xaMachoStrToListLoop(bs, 0, alLen(bs), nil)
-	} else if vecp(bs) {
-		return xaMachoVecToListLoop(bs, 0, alLen(bs), nil)
-	} else if pairp(bs) {
-		return bs
-	} else {
-		panic("xa-obj-macho-emit: section bytes must be list, vec, or string")
-	}
-}
-
 // Close a reversed block of small byte strings into one string pushed onto the reversed done list (no-op when empty).
 func xaMachoCloseBlk(blk any, done any) any {
 	if (blk == nil) {
@@ -332,58 +321,38 @@ func xaMachoZerosStr(n any) any {
 
 // Return the 8-byte little-endian encoding of a 64-bit value (two's complement for negative addends).
 func xaMachoU64Str(v any) any {
-	return bytesConcat([]any{bytesU32((v & 4294967295)), bytesU32((alShr(v, 32) & 4294967295))})
-}
-
-// Convert __data bytes into a flat string, writing each ascending (off . addend) relocation patch as an 8-byte
-// little-endian addend over the original bytes. Overlapping data relocations fail closed.
-func xaMachoDataStrLoop(bs any, idx any, pats any, blk any, nblk any, done any) any {
-	if ((!(pats == nil)) && (alHead(alHead(pats)) < idx)) {
-		panic(alCat("xa-obj-macho-emit: overlapping .data relocations at offset ", alStr(alHead(alHead(pats)))))
-	} else if (bs == nil) {
-		return xaMachoJoinDone(xaMachoCloseBlk(blk, done))
-	} else if (nblk >= 1024) {
-		return xaMachoDataStrLoop(bs, idx, pats, nil, 0, xaMachoCloseBlk(blk, done))
-	} else if ((!(pats == nil)) && (alHead(alHead(pats)) == idx)) {
-		return xaMachoDataStrLoop(
-			xaMachoListDrop(bs, 8),
-			alWrap((idx + 8)),
-			alTail(pats),
-			alCons(xaMachoU64Str(alTail(alHead(pats))), blk),
-			alWrap((nblk + 1)),
-			done,
-		)
-	} else if (((pats == nil) || (alHead(alHead(pats)) >= alWrap((idx + 4)))) &&
-		(!(alTail(bs) == nil)) &&
-		(!(alTail(alTail(bs)) == nil)) &&
-		(!(alTail(alTail(alTail(bs))) == nil))) {
-		w := ((alHead(bs) & 255) | (alWrap(alShl((alHead(alTail(bs)) & 255), 8)) | (alWrap(alShl((alHead(alTail(alTail(bs))) & 255), 16)) | alWrap(alShl((alHead(alTail(alTail(alTail(bs)))) & 255), 24)))))
-		return xaMachoDataStrLoop(
-			alTail(alTail(alTail(alTail(bs)))),
-			alWrap((idx + 4)),
-			pats,
-			alCons(bytesU32(w), blk),
-			alWrap((nblk + 1)),
-			done,
-		)
+	if ((v >= -1152921504606846976) && (v <= 1152921504606846975)) {
+		return bytesU64(v)
 	} else {
-		return xaMachoDataStrLoop(
-			alTail(bs),
-			alWrap((idx + 1)),
-			pats,
-			alCons(bytesByte((alHead(bs) & 255)), blk),
-			alWrap((nblk + 1)),
-			done,
-		)
+		u := func() any { if (v < 0) { return (v + alBigInt("18446744073709551616")) }; return v }()
+		lo := alMod(u, 4294967296)
+		hi := alMod(alDiv((u - lo), 4294967296), 4294967296)
+		return bytesConcat([]any{bytesU32(lo), bytesU32(hi)})
 	}
 }
 
-// Drop the first n elements of a list (fewer when the list is shorter).
-func xaMachoListDrop(xs any, n any) any {
-	if ((xs == nil) || (n <= 0)) {
-		return xs
+// Apply each ascending .data relocation patch to an already flat payload, copying only the gaps and addends.
+// local
+func xaMachoPatchDataStr(s any, pos any, pats any, acc any) any {
+	if (pats == nil) {
+		if (acc == nil) {
+			return s
+		} else {
+			return bytesConcat(reverse(alCons(alSub(s, pos, alLen(s)), acc)))
+		}
 	} else {
-		return xaMachoListDrop(alTail(xs), alWrap((n - 1)))
+		p := alHead(pats)
+		off := alHead(p)
+		if (off < pos) {
+			panic(alCat("xa-obj-macho-emit: overlapping .data relocations at offset ", alStr(off)))
+		} else {
+			return xaMachoPatchDataStr(
+				s,
+				alWrap((off + 8)),
+				alTail(pats),
+				alCons(xaMachoU64Str(alTail(p)), alCons(alSub(s, pos, off), acc)),
+			)
+		}
 	}
 }
 
@@ -823,9 +792,9 @@ func xaObjMachoEmit(bundle any) any {
 	sdk0 := xaObjBSdk(bundle)
 	sdk := func() any { if (numberp(sdk0) && (sdk0 > 0)) { return sdk0 }; return 0 }()
 	textStr := xaMachoBytesStr(xaObjBText(bundle))
-	dataBs := xaMachoNormBytesList(xaObjBData(bundle))
+	dataStr := xaMachoBytesStr(xaObjBData(bundle))
 	textSz := alLen(textStr)
-	dataSz := xaListLen(dataBs)
+	dataSz := alLen(dataStr)
 	bssSz := func() any {
 		b := xaObjBBss(bundle)
 		if (numberp(b) && (b > 0)) {
@@ -943,7 +912,7 @@ func xaObjMachoEmit(bundle any) any {
 			hdrStr,
 			textStr,
 			xaMachoZerosStr(textPad),
-			xaMachoDataStrLoop(dataBs, 0, dataPats, nil, 0, nil),
+			xaMachoPatchDataStr(dataStr, 0, dataPats, nil),
 			xaMachoZerosStr(relPad),
 			xaMachoRelocsStrLoop(trelEnc, nil, 0, nil),
 			xaMachoRelocsStrLoop(drelEnc, nil, 0, nil),

@@ -23,6 +23,7 @@
           u64-neg u64-not
           u64-shl u64-shr i64-sar
           u64-divmod i64-divmod
+          u64-to-f32 i64-to-f32
           hash120-init hash120-mix-int hash120-mix-str hash120-mix-id hash120-eq)
 
   (type U64 (pair i64 i64))
@@ -504,6 +505,33 @@
              (q (if diff-sign (u64-neg uq) uq))
              (r (if neg-a (u64-neg ur) ur)))
         (cons q r))))
+
+  ;; Counts the significant bits of a non-negative fixnum (0 for 0).
+  (def- bitlen-loop ((x i64) (n i64)) -> i64
+    (if (fx= x 0)
+      n
+      (bitlen-loop (fxshr x 1) (fx+ n 1))))
+
+  ;; Converts an unsigned 64-bit limb pair to the nearest binary32 (ties to even) with one rounding,
+  ;; like PTX cvt.rn.f32.u64 and C (float); a direct f64 detour would double-round above 2^53.
+  (def u64-to-f32 ((x U64)) -> f64
+    (let ((lo (car x))
+          (hi (cdr x)))
+      (if (fx< hi 2097152)
+        (f32-round (f64+ (f64* (f64 hi) 4294967296.0) (f64 lo)))
+        ;; Round to odd onto 53 bits (sticky into bit k) so the f64 sum is exact.
+        (let* ((k (fx- (bitlen-loop hi 0) 21))
+               (m (fx- (fxshl 1 k) 1))
+               (sticky (if (fx= (fxand lo m) 0) 0 (fxshl 1 k)))
+               (lo2 (fxor (fxand lo (fxxor m 4294967295)) sticky)))
+          (f32-round (f64+ (f64* (f64 hi) 4294967296.0) (f64 lo2)))))))
+
+  ;; Converts a signed 64-bit limb pair to the nearest binary32 (ties to even) with one rounding,
+  ;; like PTX cvt.rn.f32.s64 and C (float).
+  (def i64-to-f32 ((x U64)) -> f64
+    (if (fx>= (cdr x) 2147483648)
+      (f64-neg (u64-to-f32 (u64-neg x)))
+      (u64-to-f32 x)))
 
   ;; ---------------------------------------------------------------------------
   ;; 120-bit deterministic hash (two non-negative 60-bit fixnum limbs)

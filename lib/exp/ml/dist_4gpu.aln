@@ -301,6 +301,7 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Uploads this rank's TP shards of a 2-layer MLP: column-parallel W1/b1, row-parallel W2, replicated b2.
+  ;; Daemon-resident inputs are copied, so the returned map never aliases the caller's buffers.
   (def hybrid-mlp-shard! ((m Mesh2D) (w1 ten/Tensor) (b1 ten/Tensor) (w2 ten/Tensor) (b2 ten/Tensor)) -> (pair sym any) (!io !fs !net !try)
     (let* ((tp (mesh2d-tp m))
            (sess (dist/distgroup-sess tp))
@@ -310,11 +311,38 @@
            (vs (list (cdr col) b2 (car col) w2r)))
       (upload-map! sess ks vs (map))))
 
-  ;; Uploads parallel key/tensor lists into a runtime-backed map, freeing partial results on failure.
+  ;; Returns t iff the lazy DAG on the work list reaches a daemon-resident leaf (host evaluation cannot run it).
+  (def- reaches-rt-p ((work (list ten/Tensor)) (seen any)) -> bool
+    (if (null work)
+      nil
+      (let* ((x (car work))
+             (key (ten/tensor-id x))
+             (node (ten/tensor-node x)))
+        (cond
+          ((has seen key) (reaches-rt-p (cdr work) seen))
+          ((ten/tensor-is-rt-p x) t)
+          ((ten/tensor-is-pure-p x) (reaches-rt-p (cdr work) (put seen key t)))
+          ((and (pairp node) (eq (car node) 'op))
+           (reaches-rt-p (append (car (cdr (cdr node))) (cdr work)) (put seen key t)))
+          ((and (pairp node) (eq (car node) 'tag-leaf))
+           (reaches-rt-p (cons (car (cdr node)) (cdr work)) (put seen key t)))
+          (t (reaches-rt-p (cdr work) (put seen key t)))))))
+
+  ;; Copies x into a fresh contiguous runtime buffer the caller owns: host data is uploaded, while a
+  ;; daemon tensor (a whole buffer, a view of one, or a lazy op over one) is copied by ml-run!, so the
+  ;; result never aliases (and freeing it never frees) a caller-owned handle.
+  (def- owned-copy! ((sess rt/RtSession) (x ten/Tensor)) -> (pair sym any) (!io !fs !net !try)
+    (if (reaches-rt-p (list x) (map))
+      (let ((r (ex/ml-run! sess (list (ten/t-contiguous x)) nil)))
+        (if (eq (car r) 'err) r (cons 'ok (car (cdr r)))))
+      (ex/ml-upload-tensor! sess (ten/t-contiguous x))))
+
+  ;; Uploads (or, for daemon inputs, copies) parallel key/tensor lists into a map of fresh owned runtime
+  ;; buffers, freeing partial results on failure. The training step frees these maps every generation.
   (def- upload-map! ((sess rt/RtSession) (ks (list str)) (vs (list any)) (acc any)) -> (pair sym any) (!io !fs !net !try)
     (if (null ks)
       (cons 'ok acc)
-      (let ((r (ex/ml-upload-tensor! sess (ten/t-contiguous (car vs)))))
+      (let ((r (owned-copy! sess (car vs))))
         (if (eq (car r) 'err)
           (let ((_f (free-map! sess acc))) r)
           (upload-map! sess (cdr ks) (cdr vs) (put acc (car ks) (cdr r)))))))

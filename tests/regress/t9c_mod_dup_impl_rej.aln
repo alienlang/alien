@@ -1,0 +1,14 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Wave-T9C module traits: coherence is whole-program under the canonical trait identity, so two modules may
+;; not both implement m/Ord for i64.
+(module m
+  (export Ord cmp)
+  (trait (Ord a) (cmp ((x a) (y a)) -> i64))
+  (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y))))
+(module n
+  (import m)
+  (export go)
+  (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (+ x y)))
+  (def go ((k i64)) -> i64 (cmp k 1)))
+(import n)
+(def main () -> i64 (go 5))

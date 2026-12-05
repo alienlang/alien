@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 1087 fns, 0 structs | 119 effectful]
+# [Alien pure view (python) | 1091 fns, 0 structs | 122 effectful]
 # effects: sys-exec=2, xa-jit-call=3, io=5
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -5243,6 +5243,7 @@ def xa_xif_udefs_sig_types(defs, acc):
 # and `pins` (linker `__xa_data_base` forms) fix the tag bases of the unit's own `data` declarations.
 # !caps: !jit
 def xa_xao_iface_core(forms0, ifm, pins, partial):
+    _pgchk = xa_umac_chk_progn_defmacro_loop(xa_umac_tag_forms(forms0, None, None))
     has_mac = xa_umac_has_defmacro_p(forms0)
     has_mod = (None if al_truthy(has_mac) else xa_mod_has_forms_p(forms0))
     mforms0 = (xa_expand_program_if(forms0, ifm) if al_truthy(has_mac) else (xa_xif_expand_mod_forms(forms0, ifm, partial) if al_truthy(has_mod) else forms0))
@@ -8160,8 +8161,9 @@ def xa_umac_tag_forms(xs, in_pg, stk):
     else:
         return cons(cons(in_pg, xs), stk)
 
-# `defmacro` is collected only at top level or directly in a module body, so one inside a user-written (progn ...)
-# would silently never expand: reject it up front, as alien-eval does (macro-emitted progns are spliced and collected).
+# `defmacro`, `trait`, and `impl` are collected only at top level (or, for `defmacro`, directly in a module body), so
+# one inside a user-written `(progn ...)` would silently be dropped or diverge from `alien-eval`: reject it up front
+# (macro-emitted progns are spliced and collected later).
 def xa_umac_chk_progn_defmacro_loop(stk):
     if (pairp(stk) is None):
         return True
@@ -8173,6 +8175,8 @@ def xa_umac_chk_progn_defmacro_loop(stk):
             hn = string_downcase(str(head(f)))
             if (al_truthy(head(it)) and al_equal(hn, "defmacro")):
                 raise RuntimeError(("defmacro must be a top-level form, not inside (progn ...): " + format_sexp(nth(1, f))))
+            elif (al_truthy(head(it)) and (al_equal(hn, "trait") or al_equal(hn, "impl"))):
+                raise RuntimeError(("Trait error: " + (hn + " must be a top-level form, not inside (progn ...)")))
             elif (al_equal(hn, "module") and pairp(tail(tail(f)))):
                 return xa_umac_chk_progn_defmacro_loop(xa_umac_tag_forms(tail(tail(f)), head(it), rem))
             elif al_equal(hn, "progn"):
@@ -8184,19 +8188,21 @@ def xa_umac_chk_progn_defmacro_loop(stk):
 
 # Pre-validate user forms before macro expansion (normalize vec lits, check reserved symbols, expand modules,
 # check fn/macro clashes and trait-method/macro clashes), optionally allowing host stash ops in trusted evaluator
-# builds.
+# builds; returns `(hasm mforms start-id imp-unqual)`.
 def xa_umac_prep_opts(forms0, allow_stash, ifm):
     forms = xa_norm_vec_lits(forms0)
     _chk = xa_check_no_internal_syms_only_opts(forms, allow_stash)
     _chkx = xa_umac_chk_no_xam_defs(forms)
     _nchk = xa_mod_chk_nested_modimp(forms)
     hasm = xa_mod_has_forms_p(forms)
-    mforms = (xa_expand_modules_if(forms, ifm) if al_truthy(hasm) else forms)
+    mres = (xa_expand_modules_if_ext(forms, ifm) if al_truthy(hasm) else cons(forms, None))
+    mforms = head(mres)
+    imp_unqual = tail(mres)
     _pchk = (xa_mod_enforce_privs(mforms) if al_truthy(hasm) else None)
     _clash = xa_umac_chk_fn_macro_clash(mforms, xa_umac_top_macro_names(mforms, None))
     _tmc = xa_tr_chk_macro_collide(mforms, ifm)
     start_id = (xa_umac_max_mg_loop([mforms], 0) + 1)
-    return [hasm, mforms, start_id]
+    return [hasm, mforms, start_id, imp_unqual]
 
 # Pre-validate user forms before macro expansion (normalize vec lits, check reserved symbols, expand modules, check fn/macro clashes).
 def xa_umac_prep(forms0):
@@ -8419,8 +8425,10 @@ def xa_umac_prune_dead_helpers(forms, hset):
             live = xa_umac_live_priv_loop(seeds, cmap, dups, None)
             return xa_umac_filter_live_privs(forms, cmap, dups, live, None)
 
-# Plan one macro-expansion wave: split ready macros, compile dispatchers+walker bundle, and partition forms into work batches.
-def xa_umac_plan_pass_in(forms, allow_pre):
+# Plan one macro-expansion wave: reject any trait-method/macro collision (catching wave-generated macros), split ready
+# macros, compile dispatchers+walker bundle, and partition forms into work batches.
+def xa_umac_plan_pass_if(forms, allow_pre, ifm):
+    _tmc = (True if al_truthy(allow_pre) else xa_tr_chk_macro_collide(forms, ifm))
     col = xa_umac_collect_macros(forms, None, None)
     all_mset = head(col)
     macs = tail(col)
@@ -8446,24 +8454,32 @@ def xa_umac_plan_pass_in(forms, allow_pre):
         part = xa_umac_partition(forms, rset, 0, None, None)
         return cons(True, [bundle, head(part), tail(part), rset, helpers])
 
+# Plan one macro-expansion wave with no sibling interface metadata.
+def xa_umac_plan_pass_in(forms, allow_pre):
+    return xa_umac_plan_pass_if(forms, allow_pre, None)
+
 # Plan a standard macro-expansion wave with `__xam_p*` placeholder names disallowed.
 def xa_umac_plan_pass(forms):
-    return xa_umac_plan_pass_in(forms, None)
+    return xa_umac_plan_pass_if(forms, None, None)
 
-# Execute iterative macro-expansion waves (up to 16 passes) in sandbox batches, accumulating private macro helper candidates.
+# Execute iterative macro-expansion waves (up to 16 passes) in sandbox batches, tracking every macro name defined
+# in the unit across all waves (`seen-unit`, scanning forms after `__xa_xao_unit_sep__` when `allow-pre`) and
+# rejecting every wave's and final post-expansion traits colliding with cumulative unit macros or unqualified imports
+# (`imp-unqual`); cross-unit prelude macro collisions are reported with exact owner paths by `alien-link`.
+# Returns `(t final-forms hset seen-unit)` or `(nil . err-msg)`.
 # !caps: !jit
-def xa_umac_run_pass_h(forms, start_id, pass_num, allow_pre, hset, left):
+def xa_umac_run_pass_core(forms, start_id, pass_num, allow_pre, hset, left, ifm, seen_unit, imp_unqual):
+    uforms = (xa_xao_after_sep(forms) if al_truthy(allow_pre) else forms)
+    seen_unit2 = xa_tr_macro_names(uforms, seen_unit)
+    _tmc = xa_tr_chk_macro_set(uforms, ifm, seen_unit2)
+    _tic = xa_tr_chk_unqual_imports(uforms, ifm, imp_unqual)
     if (xa_umac_has_defmacro_p(forms) is None):
-        return cons(True, cons(forms, hset))
+        return cons(True, [forms, hset, seen_unit2])
     elif (pass_num >= 16):
         return cons(None, "Macro expansion meta-pass limit exceeded (max 16)")
     else:
-        _pchk = (
-            xa_mod_chk_privs_pre((xa_xao_after_sep(forms) if al_truthy(allow_pre) else forms))
-            if al_equal(pass_num, 0)
-            else True
-        )
-        plan = xa_umac_plan_pass_in(forms, allow_pre)
+        _pchk = (xa_mod_chk_privs_pre(uforms) if al_equal(pass_num, 0) else True)
+        plan = xa_umac_plan_pass_if(forms, allow_pre, ifm)
         if (head(plan) is None):
             return plan
         else:
@@ -8480,22 +8496,47 @@ def xa_umac_run_pass_h(forms, start_id, pass_num, allow_pre, hset, left):
                 bo = tail(bres)
                 nforms = xa_umac_splice_skel(skel, nth(0, bo), None)
                 nid = nth(1, bo)
-                if al_truthy(xa_umac_has_defmacro_p(nforms)):
-                    return xa_umac_run_pass_h(nforms, nid, (pass_num + 1), allow_pre, hset2, nth(3, bo))
-                else:
-                    return cons(True, cons(nforms, hset2))
+                return xa_umac_run_pass_core(nforms, nid, (pass_num + 1), allow_pre, hset2, nth(3, bo), ifm, seen_unit2, imp_unqual)
 
-# Exception-safe (`xa-try`) variant of `xa-umac-run-pass-h` used by the compiler daemon so bad macros never crash the server.
+# Execute iterative macro-expansion waves (up to 16 passes) in sandbox batches, checking trait/macro collisions
+# against both `forms` and sibling metadata `ifm` on every wave and accumulating private macro helper candidates.
+# !caps: !jit
+def xa_umac_run_pass_if(forms, start_id, pass_num, allow_pre, hset, left, ifm):
+    res = xa_umac_run_pass_core(forms, start_id, pass_num, allow_pre, hset, left, ifm, None, None)
+    if (head(res) is None):
+        return res
+    else:
+        return cons(True, cons(nth(0, tail(res)), nth(1, tail(res))))
+
+# Execute iterative macro-expansion waves with no sibling interface metadata.
+# !caps: !jit
+def xa_umac_run_pass_h(forms, start_id, pass_num, allow_pre, hset, left):
+    return xa_umac_run_pass_if(forms, start_id, pass_num, allow_pre, hset, left, None)
+
+# Exception-safe (`xa-try`) iterative wave loop tracking cumulative macros `seen-all` and top-level unqualified
+# imports `imp-unqual` across every wave and on the final post-expansion forms for daemon/JIT builds.
 # !caps: (!try !jit)
-def xa_umac_run_pass_try_h(forms, start_id, pass_num, hset, left):
-    htry = xa_try((lambda : xa_umac_has_defmacro_p(forms)))
+def xa_umac_run_pass_try_core(forms, start_id, pass_num, hset, left, seen_all, imp_unqual):
+    htry = xa_try(
+        (lambda : (
+            lambda seen2:
+                (
+                    lambda _tmc:
+                        (
+                            lambda _tic:
+                                cons(xa_umac_has_defmacro_p(forms), seen2)
+                        )(xa_tr_chk_unqual_imports(forms, None, imp_unqual))
+                )(xa_tr_chk_macro_set(forms, None, seen2))
+        )(xa_tr_macro_names(forms, seen_all)))
+    )
     if (not al_equal(al_at(htry, 0), sym("ok"))):
         return cons(None, (al_at(htry, 1) if stringp(al_at(htry, 1)) else format_sexp(al_at(htry, 1))))
-    elif (al_at(htry, 1) is None):
+    elif (head(al_at(htry, 1)) is None):
         return cons(True, cons(forms, hset))
     elif (pass_num >= 16):
         return cons(None, "Macro expansion meta-pass limit exceeded (max 16)")
     else:
+        seen2 = tail(al_at(htry, 1))
         ptry = xa_try(
             (lambda : (
                 lambda _pchk:
@@ -8526,7 +8567,12 @@ def xa_umac_run_pass_try_h(forms, start_id, pass_num, hset, left):
                     else:
                         nforms = al_at(stry, 1)
                         nid = nth(1, bo)
-                        return xa_umac_run_pass_try_h(nforms, nid, (pass_num + 1), hset2, nth(3, bo))
+                        return xa_umac_run_pass_try_core(nforms, nid, (pass_num + 1), hset2, nth(3, bo), seen2, imp_unqual)
+
+# Exception-safe (`xa-try`) variant of `xa-umac-run-pass-h` used by the compiler daemon so bad macros never crash the server.
+# !caps: (!try !jit)
+def xa_umac_run_pass_try_h(forms, start_id, pass_num, hset, left):
+    return xa_umac_run_pass_try_core(forms, start_id, pass_num, hset, left, None, None)
 
 # macro-time helper copies (`<mod>/__xa_mh_<name>`, see xa-mod-rw-def-copy) only serve the macro program: drop them
 # from the expanded program so the run-time code is exactly the module's own definitions
@@ -8573,12 +8619,13 @@ def xa_expand_user_macros_safe_opts(forms0, allow_stash, ifm):
         hasm = nth(0, pr)
         mforms = nth(1, pr)
         start_id = nth(2, pr)
-        res = xa_umac_run_pass_h(mforms, start_id, 0, None, None, xa_umac_total_fuel())
+        imp_unqual = nth(3, pr)
+        res = xa_umac_run_pass_core(mforms, start_id, 0, None, None, xa_umac_total_fuel(), ifm, None, imp_unqual)
         if (head(res) is None):
             return res
         else:
-            out0 = head(tail(res))
-            hset = tail(tail(res))
+            out0 = nth(0, tail(res))
+            hset = nth(1, tail(res))
             out1 = (xa_mod_enforce_privs(xa_mh_strip(out0)) if al_truthy(hasm) else out0)
             _chk = xa_check_no_internal_ops_opts(out1, allow_stash)
             out = xa_umac_prune_dead_helpers(out1, hset)
@@ -8605,7 +8652,8 @@ def xa_expand_user_macros_try(forms0):
             hasm = nth(0, pr)
             mforms = nth(1, pr)
             start_id = nth(2, pr)
-            res = xa_umac_run_pass_try_h(mforms, start_id, 0, None, xa_umac_total_fuel())
+            imp_unqual = nth(3, pr)
+            res = xa_umac_run_pass_try_core(mforms, start_id, 0, None, xa_umac_total_fuel(), None, imp_unqual)
             if (head(res) is None):
                 return res
             else:
@@ -10201,9 +10249,10 @@ def xa_xao_read_pre_mods(entries, acc):
         else:
             raise RuntimeError("Malformed XAO macro prelude module header")
 
-# Expand all macros in one XAO compilation unit against the shared cross-unit macro prelude and prune dead helpers.
+# Expand all macros in one XAO compilation unit against the shared cross-unit macro prelude, checking per-wave and
+# post-wave trait collisions against all active macros and unqualified imports; returns `(forms mac-names imp-names)`.
 # !caps: !jit
-def xa_xao_expand_unit(unit_forms, prelude_items, unit_idx_str):
+def xa_xao_expand_unit_core(unit_forms, prelude_items, unit_idx_str):
     uforms = xa_norm_vec_lits(unit_forms)
     prelude = xa_norm_vec_lits(prelude_items)
     _chk1 = xa_check_no_internal_syms_only(uforms)
@@ -10242,11 +10291,14 @@ def xa_xao_expand_unit(unit_forms, prelude_items, unit_idx_str):
         if (al_truthy(hasm) and (not (outer_mods is None)))
         else None
     )
-    umforms = (
-        xa_expand_modules_with_mods_opt(uforms, outer_types, seed_mods, None)
+    mres = (
+        xa_expand_modules_with_mods_ext(uforms, outer_types, seed_mods, None, None)
         if al_truthy(hasm)
-        else uforms
+        else cons(uforms, None)
     )
+    umforms = head(mres)
+    top_unqual = tail(mres)
+    imp_names = (None if (top_unqual is None) else xa_avl_keys_stk([top_unqual], None))
     umchk = (xa_mod_enforce_privs(umforms) if al_truthy(hasm) else umforms)
     ufn_names = xa_xao_unit_fn_names(umchk, None)
     other_p = xa_xao_extract_other_prelude(pitems, unit_idx_str, ufn_names, None)
@@ -10255,20 +10307,35 @@ def xa_xao_expand_unit(unit_forms, prelude_items, unit_idx_str):
     if ((xa_umac_has_defmacro_p(uforms) is None) and
         (hasm is None) and
         (xa_umac_mentions_any(uforms, pmset) is None)):
-        return uforms
+        return [uforms, None, None]
     else:
         _clash0 = xa_umac_chk_fn_macro_clash(umforms, xa_umac_top_macro_names(umforms, None))
         start_id = (xa_umac_max_mg_loop([other_p, umforms], 0) + 1)
         combined = xa_append_fast(other_p, cons([sym("__xa_xao_unit_sep__")], umforms))
-        res = xa_umac_run_pass_h(combined, start_id, 0, True, None, xa_umac_total_fuel())
+        res = xa_umac_run_pass_core(combined, start_id, 0, True, None, xa_umac_total_fuel(), None, None, top_unqual)
         if (head(res) is None):
             raise RuntimeError(("Macro expansion error: " + tail(res)))
         else:
-            uout0 = xa_xao_after_sep(head(tail(res)))
-            hset = tail(tail(res))
+            uout0 = xa_xao_after_sep(nth(0, tail(res)))
+            hset = nth(1, tail(res))
+            seen_unit = nth(2, tail(res))
+            mac_names = (None if (seen_unit is None) else xa_avl_keys_stk([seen_unit], None))
             uout1 = (xa_mod_enforce_privs(xa_mh_strip(uout0)) if al_truthy(hasm) else uout0)
             _chk4 = xa_check_no_internal_ops(uout1)
-            return xa_umac_prune_dead_helpers(uout1, hset)
+            return [xa_umac_prune_dead_helpers(uout1, hset), mac_names, imp_names]
+
+# Expand all macros in one XAO compilation unit against the shared cross-unit macro prelude and prune dead helpers.
+# !caps: !jit
+def xa_xao_expand_unit(unit_forms, prelude_items, unit_idx_str):
+    return nth(0, xa_xao_expand_unit_core(unit_forms, prelude_items, unit_idx_str))
+
+# Expand one XAO unit and format its `.xme` cache payload with a leading `;; xao-xme-meta:` line recording every
+# wave-defined macro and unqualified top-level import of the unit for cross-unit linker trait-collision checks.
+# !caps: !jit
+def xa_xao_expand_unit_xme(unit_forms, prelude_items, unit_idx_str):
+    res = xa_xao_expand_unit_core(unit_forms, prelude_items, unit_idx_str)
+    hdr = (";; xao-xme-meta: " + (xa_std_format_sexp([nth(1, res), nth(2, res)]) + "\n"))
+    return (hdr + xa_std_format_program(nth(0, res)))
 
 # Concatenate a list or single AIR verification/lowering error into a semicolon-separated diagnostic string.
 def xa_air_drv_join_errs(errs, acc):
@@ -17498,19 +17565,13 @@ def xa_obj_cb_fn_names(cbs, acc):
 # `-O2` arity precheck and the `apply` proper-list guard prelude is kept, exactly as in `xa-air-prep-cmod-head`.
 # !caps: (!jit !try)
 def xa_air_prep_cmod_mt(forms, caps_str, shk, o2, contracts, tc_mode, mt_opts):
-    return xa_air_prep_cmod_mt_stash(forms, caps_str, shk, o2, contracts, tc_mode, mt_opts, None)
-
-# `xa-air-prep-cmod-mt` with `allow-stash` admitting the host actor stash ops (`__xa_recv_stash_take` /
-# `__xa_recv_stash_put`) like `xa-compile-air-m4b-elf-eval`, for the trusted `tools/xa_eval_ext.aln` evaluator object.
-# !caps: (!jit !try)
-def xa_air_prep_cmod_mt_stash(forms, caps_str, shk, o2, contracts, tc_mode, mt_opts, allow_stash):
     cspec = xa_parse_caps_spec(caps_str)
     cflags0 = ([contracts, cspec, None, None] if (al_truthy(contracts) or (not (cspec is None))) else None)
     strict_tc = al_eq(tc_mode, sym("strict"))
     no_tc = (al_bool((not al_truthy(strict_tc))) and al_bool((not (tc_mode is None))))
     cflags1 = xa_cflags_with_tc(cflags0, no_tc, strict_tc)
     cflags = xa_cflags_with_mt(cflags1, mt_opts)
-    uforms = xa_expand_user_macros_opts(forms, allow_stash)
+    uforms = xa_expand_user_macros_opts(forms, None)
     has_user_std = al_bool((not (xa_prep_user_std_defs(uforms, None) is None)))
     hmask = xa_air_needed_hook_mask(uforms, True, has_user_std)
     needs_plp = xa_air_rest_apply_plp_p(uforms)
@@ -17519,7 +17580,7 @@ def xa_air_prep_cmod_mt_stash(forms, caps_str, shk, o2, contracts, tc_mode, mt_o
         if al_truthy(has_user_std)
         else (needs_plp if al_truthy(needs_plp) else al_bool((not al_num_eq((hmask & 96), 0))))
     )
-    pforms = xa_prep_forms_opts(uforms, need_embed, allow_stash)
+    pforms = xa_prep_forms_opts(uforms, need_embed, None)
     std_roots0a = xa_air_std_roots(True, (0 if al_truthy(shk) else hmask), None)
     std_roots0 = (cons("xa-std-proper-list-p", std_roots0a) if al_truthy(needs_plp) else std_roots0a)
     mod0a = xa_cmod_new()
@@ -17603,6 +17664,7 @@ def xa_obj_rt_extra_roots(lib_p, has_ffi_p, bclo_flbls):
             "rt_ffi_cleanup_unwind",
             "rt_ffi_cleanup_pop_one",
             "rt_ffi_set_last_err",
+            "rt_ffi_clear_last_err",
             "rt_ffi_set_last_err_val"
         ]
         if al_truthy(has_ffi_p)
@@ -18429,12 +18491,6 @@ def xa_obj_modmap_name(lib_pfx, hdr_path):
 # End-to-end multi-target object compiler with optional C99 header and Clang/Swift modulemap emission.
 # !caps: (!io !fs !try !jit)
 def xa_compile_air_obj_opts(forms, tgt_desc, out_obj_path, lib_p, lib_pfx, hdr_path, modmap_path, minos, sdk, caps_str, shk, o2, contracts, tc_mode, nursery_bytes):
-    return xa_compile_air_obj_opts_stash(forms, tgt_desc, out_obj_path, lib_p, lib_pfx, hdr_path, modmap_path, minos, sdk, caps_str, shk, o2, contracts, tc_mode, nursery_bytes, None)
-
-# `xa-compile-air-obj-opts` with `allow-stash` (`--eval-host`): admits the host actor stash ops for the trusted
-# evaluator, the object-build twin of `xa-compile-air-m4b-elf-eval` (native macOS `build/alien-eval`).
-# !caps: (!io !fs !try !jit)
-def xa_compile_air_obj_opts_stash(forms, tgt_desc, out_obj_path, lib_p, lib_pfx, hdr_path, modmap_path, minos, sdk, caps_str, shk, o2, contracts, tc_mode, nursery_bytes, allow_stash):
     td = (xa_tgt_lookup(tgt_desc) if stringp(tgt_desc) else tgt_desc)
     _tchk = (raise_err(("Target error: unknown target: " + str(tgt_desc))) if (td is None) else True)
     _ichk = (
@@ -18451,7 +18507,7 @@ def xa_compile_air_obj_opts_stash(forms, tgt_desc, out_obj_path, lib_p, lib_pfx,
     )
     pfx = (lib_pfx if stringp(lib_pfx) else "")
     mt_opts = xa_mt_opts_mk(td, True, lib_p, pfx, minos, sdk)
-    cmod0 = xa_air_prep_cmod_mt_stash(forms, caps_str, shk, o2, contracts, tc_mode, mt_opts, allow_stash)
+    cmod0 = xa_air_prep_cmod_mt(forms, caps_str, shk, o2, contracts, tc_mode, mt_opts)
     ffi = xa_cmod_ffi(cmod0)
     exts = (head(ffi) if pairp(ffi) else None)
     exps = (tail(ffi) if pairp(ffi) else None)
@@ -18575,8 +18631,6 @@ def xa_obj_cli_parse(av, opts):
             return xa_obj_cli_parse(rest, map_put(opts, "shake", None))
         elif al_equal(a, "--check-contracts"):
             return xa_obj_cli_parse(rest, map_put(opts, "contracts", True))
-        elif al_equal(a, "--eval-host"):
-            return xa_obj_cli_parse(rest, map_put(opts, "eval-host", True))
         elif al_equal(a, "--file"):
             return xa_obj_cli_parse(tail(rest), map_put(opts, "file", head(rest)))
         elif al_equal(a, "--aln-manifest"):
@@ -18637,7 +18691,7 @@ def xa_compile_air_obj_cli():
     contracts = al_bool((not (opts.get("contracts") is None)))
     tc_mode = opts.get("tc")
     nursery_bytes = xa_obj_main_nursery_bytes_td(opts.get("gc-size"), td)
-    xa_compile_air_obj_opts_stash(forms, td, out_obj, lib_p, lib_pfx, hdr, modmap, minos, sdk, caps, shk, o2, contracts, tc_mode, nursery_bytes, al_bool((not (opts.get("eval-host") is None))))
+    xa_compile_air_obj_opts(forms, td, out_obj, lib_p, lib_pfx, hdr, modmap, minos, sdk, caps, shk, o2, contracts, tc_mode, nursery_bytes)
     return 0
 
 # The first cell of `symalist` (or nil) whose entry name is a string with length bit set in `lmask` (lengths of 60

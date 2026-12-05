@@ -24,9 +24,15 @@ public final class AlienJniBridge {
     public static final int META_TEXT_REV_COUNT   = 7;
     public static final int META_SCROLL_ACK_COUNT = 8;
     public static final int META_LEN              = 9;
+    public static final int META_PAYLOAD_LEN      = 9;
+    public static final int META_EXT_LEN          = 10;
 
     /* Scratch capacity for up to 1024 receipts (max 3 ints each). */
     public static final int RECEIPTS_BUF_LEN      = 3072;
+
+    private static final AsyncReceipt[] EMPTY_ASYNC = new AsyncReceipt[0];
+    private static final TextRevReceipt[] EMPTY_TEXT_REV = new TextRevReceipt[0];
+    private static final ScrollAckReceipt[] EMPTY_SCROLL_ACK = new ScrollAckReceipt[0];
 
     private static volatile boolean loaded = false;
 
@@ -109,9 +115,9 @@ public final class AlienJniBridge {
             int textRevCount   = (meta.length > META_TEXT_REV_COUNT) ? (int) meta[META_TEXT_REV_COUNT] : 0;
             int scrollAckCount = (meta.length > META_SCROLL_ACK_COUNT) ? (int) meta[META_SCROLL_ACK_COUNT] : 0;
 
-            this.consumedAsync = new AsyncReceipt[Math.max(0, consumedCount)];
-            this.committedTextRevs = new TextRevReceipt[Math.max(0, textRevCount)];
-            this.committedScrollAcks = new ScrollAckReceipt[Math.max(0, scrollAckCount)];
+            this.consumedAsync = (consumedCount > 0) ? new AsyncReceipt[consumedCount] : EMPTY_ASYNC;
+            this.committedTextRevs = (textRevCount > 0) ? new TextRevReceipt[textRevCount] : EMPTY_TEXT_REV;
+            this.committedScrollAcks = (scrollAckCount > 0) ? new ScrollAckReceipt[scrollAckCount] : EMPTY_SCROLL_ACK;
 
             if (receipts != null) {
                 int pos = 0;
@@ -181,7 +187,15 @@ public final class AlienJniBridge {
     public static native int     nativeAbort(long handle, long token, int reason);
     public static native int     nativeDestroy(long handle);
 
-    /* Auxiliary guard & epoch queries */
+    /* Auxiliary guard, scratch-buffer hot-path, & epoch queries */
+    public static native byte[]  nativeStepInto(long handle, byte[] amev, int amevLen,
+                                                long[] outMeta, int[] outReceipts,
+                                                byte[] outPayload);
+    public static native byte[]  nativeProvideMeasuresInto(long handle, long token,
+                                                           byte[] ammr, int ammrLen,
+                                                           long[] outMeta, int[] outReceipts,
+                                                           byte[] outPayload);
+    public static native int     nativeFinishApplyAndCommit(long handle, long token);
     public static native int     nativeSetApplyInProgress(long handle, boolean inProgress);
     public static native long    nativeCommittedViewEpoch(long handle);
     public static native long    nativeCommittedFrameSeq(long handle);

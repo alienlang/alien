@@ -11275,9 +11275,15 @@ pub fn xa_air_rt_w2s_pool_routines() -> Val {
             sym("->"),
             None,
             vec![
-                sym("if"),
-                vec![sym("!="), vec![sym("call"), "rt_w2s_freeze_chain_roots"], 0],
-                vec![sym("progn"), vec![sym("tc-store"), sym("is-major"), 1], vec![sym("call-void"), "rt_gc_entry"]]
+                sym("let"),
+                vec![vec![sym("sb"), sym("i64"), vec![sym("tc-load"), sym("sandbox")]]],
+                vec![sym("if"), vec![sym("=="), sym("sb"), 3], vec![sym("tc-store"), sym("sandbox"), 0]],
+                vec![
+                    sym("if"),
+                    vec![sym("!="), vec![sym("call"), "rt_w2s_freeze_chain_roots"], 0],
+                    vec![sym("progn"), vec![sym("tc-store"), sym("is-major"), 1], vec![sym("call-void"), "rt_gc_entry"]]
+                ],
+                vec![sym("if"), vec![sym("=="), sym("sb"), 3], vec![sym("tc-store"), sym("sandbox"), 3]]
             ]
         ],
         vec![

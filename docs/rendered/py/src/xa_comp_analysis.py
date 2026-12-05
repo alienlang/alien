@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 2657 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 2704 fns, 0 structs | 0 effectful]
 # effects: pmap=2
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -1880,6 +1880,7 @@ def xa_parse_tparams_ord_loop(ps, nstr, seen_tp, seen_eff, acc):
                 ename = (al_sub(low, 1, al_len(low)) if (al_len(low) > 1) else "")
                 if (al_equal(al_len(ename), 0) or
                     al_equal(ename, "pure") or
+                    al_equal(ename, "unique") or
                     al_truthy(xa_cap_name_valid_p(ename)) or
                     al_truthy(xa_type_fbip_base_p(ename))):
                     raise RuntimeError(("Type error: invalid effect parameter " + (raw + (" in " + nstr))))
@@ -1973,6 +1974,7 @@ def xa_parse_fn_tparams_loop(ps, nstr, seen_tp, seen_eff, tp_acc, eff_acc):
                 ename = (al_sub(low, 1, al_len(low)) if (al_len(low) > 1) else "")
                 if (al_equal(al_len(ename), 0) or
                     al_equal(ename, "pure") or
+                    al_equal(ename, "unique") or
                     al_truthy(xa_cap_name_valid_p(ename)) or
                     al_truthy(xa_type_fbip_base_p(ename))):
                     raise RuntimeError(("Type error: invalid effect parameter " + (raw + (" in " + nstr))))
@@ -10238,6 +10240,65 @@ def xa_mod_check_no_slash_sym(sym_2, what):
         else:
             return string_downcase(s)
 
+# Lowercase name of a `(trait (Name a) ...)` declaration inside a module, rejecting a hand-written `/`.
+def xa_mod_trait_decl_name(f, mname):
+    hdr = (nth(1, f) if pairp(tail(f)) else None)
+    if (pairp(hdr) and symbolp(head(hdr))):
+        return xa_mod_check_no_slash_sym(head(hdr), ("trait in module " + mname))
+    else:
+        raise RuntimeError(("Trait error: expected (trait (Name a) (method ((x a) ...) -> R) ...) in module " + mname))
+
+# Lowercase method names a module trait declares, each a member of the module callable as `m/<method>`; a
+# malformed method is left for the trait validator to report.
+def xa_mod_trait_method_names(ms, mname, acc):
+    if (pairp(ms) is None):
+        return reverse(acc)
+    else:
+        m = head(ms)
+        mh = (head(m) if pairp(m) else None)
+        return xa_mod_trait_method_names(tail(ms), mname, (
+            cons(xa_mod_check_no_slash_sym(mh, ("trait method in module " + mname)), acc)
+            if (symbolp(mh) and (not (mh is None)))
+            else acc
+        ))
+
+# Registers a module trait and its methods in the module definition table, so they are qualified, exported,
+# kept private and imported exactly as the module's functions and types are.
+def xa_mod_add_trait_defs(names, defmap):
+    if (names is None):
+        return defmap
+    else:
+        return xa_mod_add_trait_defs(tail(names), xa_avl_put(head(names), True, defmap))
+
+# Maps each trait a module declares to its method names, so `(export Ord)` exports the trait's methods with it.
+def xa_mod_trait_exp_map(body, mname, acc):
+    if (body is None):
+        return acc
+    else:
+        f = head(body)
+        if (pairp(f) and
+            symbolp(head(f)) and
+            al_equal(string_downcase(str(head(f))), "trait") and
+            pairp(tail(f))):
+            return xa_mod_trait_exp_map(tail(body), mname, xa_avl_put(
+                xa_mod_trait_decl_name(f, mname),
+                xa_mod_trait_method_names(tail(tail(f)), mname, None),
+                acc
+            ))
+        else:
+            return xa_mod_trait_exp_map(tail(body), mname, acc)
+
+# Extends an export list with the methods of every exported trait: exporting a trait exports the interface it
+# declares, while an unexported trait and its methods stay private to the module.
+def xa_mod_add_trait_exports(exps, tmap, acc):
+    if (exps is None):
+        return reverse(acc)
+    else:
+        e = head(exps)
+        hit = xa_avl_get(e, tmap)
+        nacc = (cons(e, acc) if (hit is None) else xa_rev_prepend(tail(hit), cons(e, acc)))
+        return xa_mod_add_trait_exports(tail(exps), tmap, nacc)
+
 # Registers generated `<struct>-<field>` and `<struct>-with-<field>` names in a module's definition table, stopping
 # at an improper tail so the field validator (not a car of a non-pair) reports a malformed field list.
 def xa_mod_add_struct_defs(nstr, fields, defmap):
@@ -10558,6 +10619,8 @@ def xa_mod_scan_body(body, mname, exps, defmap, typmap, adtset, field_decls, mod
                     )
                     _bchk = xa_mod_chk_type_name(tname, mname)
                     return xa_mod_scan_body(tail(body), mname, exps, xa_avl_put(tname, True, defmap), xa_avl_put(tname, nth(1, hinfo), typmap), adtset, field_decls, mod_exptyps)
+            elif al_equal(hn, "trait"):
+                return xa_mod_scan_body(tail(body), mname, exps, xa_mod_add_trait_defs(cons(xa_mod_trait_decl_name(f, mname), xa_mod_trait_method_names(tail(tail(f)), mname, None)), defmap), typmap, adtset, field_decls, mod_exptyps)
             else:
                 return xa_mod_scan_body(tail(body), mname, exps, defmap, typmap, adtset, field_decls, mod_exptyps)
         else:
@@ -10609,7 +10672,7 @@ def xa_mod_collect_loop(forms, modmap, topdefs, toptypes, topadt, global_decls, 
                     else:
                         pretyps = xa_mod_prescan_types(tail(tail(f)), None)
                         sc = xa_mod_scan_body(tail(tail(f)), mname, None, None, pretyps, None, global_decls, mod_exptyps)
-                        exps = nth(0, sc)
+                        exps = xa_mod_add_trait_exports(nth(0, sc), xa_mod_trait_exp_map(tail(tail(f)), mname, None), None)
                         defmap = nth(1, sc)
                         typmap = nth(2, sc)
                         adtset = nth(3, sc)
@@ -12837,6 +12900,39 @@ def xa_mod_env_with_tpset(env, tpset):
         xa_nth_safe(13, env)
     ]
 
+# Resolves the trait names of one `(a Ord ...)` constrained type parameter of a `def` header in the module's
+# scope, so a generic constrained by a module trait names the one canonical trait `m/Ord`.
+def xa_mod_rw_hdr_tnames(ts, env, acc):
+    if (ts is None):
+        return reverse(acc)
+    elif (not pairp(ts)):
+        return xa_rev_prepend(acc, ts)
+    else:
+        return xa_mod_rw_hdr_tnames(tail(ts), env, cons((xa_mod_rw_sym(head(ts), None, None, env) if symbolp(head(ts)) else head(ts)), acc))
+
+# Resolves the trait constraints of one header type parameter, leaving a plain or malformed one untouched.
+def xa_mod_rw_hdr_tcon(p, env):
+    if (pairp(p) and al_truthy(xa_proper_list_p(p)) and symbolp(head(p)) and pairp(tail(p))):
+        return cons(head(p), xa_mod_rw_hdr_tnames(tail(p), env, None))
+    else:
+        return p
+
+# Resolves every trait constraint of a `(f (a Ord) !e)` generic header; a plain `f` header has none.
+def xa_mod_rw_hdr_tcons(ps, env, acc):
+    if (ps is None):
+        return reverse(acc)
+    elif (not pairp(ps)):
+        return xa_rev_prepend(acc, ps)
+    else:
+        return xa_mod_rw_hdr_tcons(tail(ps), env, cons(xa_mod_rw_hdr_tcon(head(ps), env), acc))
+
+# Resolves the trait constraints of a definition header before it is qualified.
+def xa_mod_rw_def_hdr_cons(hdr, env):
+    if (pairp(hdr) and al_truthy(xa_proper_list_p(hdr)) and symbolp(head(hdr))):
+        return cons(head(hdr), xa_mod_rw_hdr_tcons(tail(hdr), env, None))
+    else:
+        return hdr
+
 # Rewrites a `def`/`defun` form: qualifies its name, marks non-exported module defs `defun-local`, and
 # qualifies signature/body.
 def xa_mod_rw_def_form(f, env):
@@ -12846,7 +12942,7 @@ def xa_mod_rw_def_form(f, env):
     isgen = pairp(hdr)
     hinfo = (xa_parse_fn_hdr(hdr, "Function error") if al_truthy(isgen) else None)
     lowfn = (nth(0, hinfo) if al_truthy(isgen) else string_downcase(str(hdr)))
-    nhdr = xa_mod_rw_top_hdr(hdr, curmod)
+    nhdr = xa_mod_rw_top_hdr(xa_mod_rw_def_hdr_cons(hdr, env), curmod)
     env1 = (
         xa_mod_env_with_tpset(env, xa_str_list_to_avl(nth(2, hinfo), None))
         if al_truthy(isgen)
@@ -12977,15 +13073,194 @@ def xa_mod_rw_defmacro_form(f, env):
         nbody = xa_mod_rw_exprs_rev(tail(tail(tail(f))), lex0, env2, None)
         return cons(sym("defmacro"), cons(nfnm, cons(ps, nbody)))
 
-# Explicit-stack Pass 2 of module expansion: flattens `module` bodies, processes `import`s, emits helper
-# copies, and qualifies forms.
-def xa_mod_rw_top_list(global_decls, partial, forms, env, stk, acc):
+# Qualifies the name a `trait` declaration binds inside a module (`Ord` -> `m/Ord`). A declared name is a
+# binder, never a reference, so a `/` written by hand is rejected with the trait pass's own diagnostic: a
+# qualified binder would otherwise claim a name another module owns.
+def xa_mod_rw_trait_name(s, curmod):
+    nm = string_downcase(str(s))
+    if (string_find(nm, "/", 0) >= 0):
+        raise RuntimeError(("Trait error: invalid trait name " + nm))
+    elif (curmod is None):
+        return string_to_symbol(nm)
+    else:
+        return string_to_symbol((curmod + ("/" + nm)))
+
+# Qualifies a method name a `trait` or `impl` block declares inside a module (`cmp` -> `m/cmp`). An impl of
+# another module's trait defines its methods under the module writing it, which is what keeps each impl body
+# with the privacy of its own module; a `/` written by hand is rejected as in a trait declaration.
+def xa_mod_rw_method_name(s, curmod, tdisp):
+    nm = string_downcase(str(s))
+    if (string_find(nm, "/", 0) >= 0):
+        raise RuntimeError(("Trait error: invalid method name " + (nm + (" in trait " + tdisp))))
+    elif (curmod is None):
+        return string_to_symbol(nm)
+    else:
+        return string_to_symbol((curmod + ("/" + nm)))
+
+# Collects the type-parameter names of a `(Name a)` trait header into a lexical set, so the trait's own type
+# parameter stays unqualified in every method signature.
+def xa_mod_tp_set(ps, acc):
+    if (pairp(ps) is None):
+        return acc
+    else:
+        return xa_mod_tp_set(tail(ps), (xa_avl_put(string_downcase(str(head(ps))), True, acc) if symbolp(head(ps)) else acc))
+
+# Qualifies the `requires` / `ensures` / `decreases` clauses that may follow a trait method's signature (no body
+# follows them, so unlike a function's contracts every remaining clause is one).
+def xa_mod_rw_trait_ctrs(cs, lex, env, acc):
+    if (pairp(cs) is None):
+        return reverse(acc)
+    else:
+        c = head(cs)
+        if (pairp(c) and symbolp(head(c)) and al_truthy(xa_proper_list_p(c))):
+            elex = (xa_avl_put("result", True, lex) if al_equal(string_downcase(str(head(c))), "ensures") else lex)
+            return xa_mod_rw_trait_ctrs(tail(cs), lex, env, cons(cons(head(c), xa_mod_rw_exprs(tail(c), elex, env)), acc))
+        else:
+            return xa_mod_rw_trait_ctrs(tail(cs), lex, env, cons(c, acc))
+
+# Qualifies the `-> R [!eff] [contracts ...]` tail of one trait method signature, leaving a malformed tail for
+# the trait validator to report.
+def xa_mod_rw_trait_msig(rest, lex, env):
+    if ((
+        pairp(rest) and
+        (symbolp(head(rest)) and (al_equal(str(head(rest)), "->") and pairp(tail(rest))))
+    ) is None):
+        return rest
+    else:
+        nret = xa_mod_rw_type(nth(1, rest), xa_nth_safe(11, env), env)
+        tail_2 = tail(tail(rest))
+        has = (xa_tr_cap_spec_p(head(tail_2)) if pairp(tail_2) else None)
+        ctrs = xa_mod_rw_trait_ctrs((tail(tail_2) if al_truthy(has) else tail_2), lex, env, None)
+        wcap = (cons(head(tail_2), ctrs) if al_truthy(has) else ctrs)
+        return cons(head(rest), cons(nret, wcap))
+
+# Qualifies one `(m ((x a) ...) -> R ...)` trait method declaration: its name becomes a member of the enclosing
+# module and every type and contract expression is resolved in the module's scope.
+def xa_mod_rw_trait_method(m, curmod, tpset, env, tdisp):
+    if ((
+        (
+            (
+                (pairp(tail(m)) if al_truthy(xa_proper_list_p(m)) else None)
+                if (not (head(m) is None))
+                else None
+            )
+            if symbolp(head(m))
+            else None
+        )
+        if pairp(m)
+        else None
+    ) is None):
+        return m
+    else:
+        nm = xa_mod_rw_method_name(head(m), curmod, tdisp)
+        env1 = xa_mod_env_with_tpset(env, tpset)
+        pr = xa_mod_rw_params(nth(1, m), None, env1)
+        nsig = xa_mod_rw_trait_msig(tail(tail(m)), nth(1, pr), env1)
+        return cons(nm, cons(nth(0, pr), nsig))
+
+# Qualifies every method declaration of one trait.
+def xa_mod_rw_trait_methods(ms, curmod, tpset, env, tdisp, acc):
+    if (pairp(ms) is None):
+        return reverse(acc)
+    else:
+        return xa_mod_rw_trait_methods(tail(ms), curmod, tpset, env, tdisp, cons(xa_mod_rw_trait_method(head(ms), curmod, tpset, env, tdisp), acc))
+
+# Qualifies a `(trait (Name a) ...)` declaration written inside `(module m ...)`: the trait becomes `m/Name` and
+# each method `m/<method>`, the names an importer of `m` reaches them by, so a trait is exported, kept private
+# and aliased exactly as a struct or a function of the same module is.
+def xa_mod_rw_trait_form(f, env):
+    curmod = nth(0, env)
+    hdr = (nth(1, f) if pairp(tail(f)) else None)
+    _sh = (
+        True
+        if (al_truthy(xa_proper_list_p(f)) and
+            pairp(hdr) and
+            al_truthy(xa_proper_list_p(hdr)) and
+            symbolp(head(hdr)))
+        else raise_err("Trait error: expected (trait (Name a) (method ((x a) ...) -> R) ...)")
+    )
+    tdisp = string_downcase(str(head(hdr)))
+    nname = xa_mod_rw_trait_name(head(hdr), curmod)
+    tpset = xa_mod_tp_set(tail(hdr), None)
+    nms = xa_mod_rw_trait_methods(tail(tail(f)), curmod, tpset, env, tdisp, None)
+    return cons(head(f), cons(cons(nname, tail(hdr)), nms))
+
+# Qualifies one `(def method ((x T) ...) -> R body)` of an impl block: the method name is qualified by the
+# module writing the impl, and its signature, contracts and body are resolved in that module's scope.
+def xa_mod_rw_impl_method(d, curmod, env, tdisp):
+    if ((
+        (
+            (
+                (
+                    (
+                        pairp(tail(d)) and
+                        (symbolp(nth(1, d)) and (al_bool((not (nth(1, d) is None))) and pairp(tail(tail(d)))))
+                    )
+                    if al_truthy(xa_str_in(string_downcase(str(head(d))), "def", "defun"))
+                    else None
+                )
+                if al_truthy(xa_proper_list_p(d))
+                else None
+            )
+            if symbolp(head(d))
+            else None
+        )
+        if pairp(d)
+        else None
+    ) is None):
+        return d
+    else:
+        nm = xa_mod_rw_method_name(nth(1, d), curmod, tdisp)
+        pr = xa_mod_rw_params(nth(2, d), None, env)
+        lex = nth(1, pr)
+        sig = xa_split_defun_sig(tail(tail(tail(d))))
+        hasret = nth(0, sig)
+        nret = (xa_mod_rw_ret_sig(nth(1, sig), lex, env) if al_truthy(hasret) else None)
+        hascap = nth(2, sig)
+        nbody = xa_mod_rw_contracts_body(nth(4, sig), lex, env, None)
+        withcap = (cons(nth(3, sig), nbody) if al_truthy(hascap) else nbody)
+        nrest = (cons(sym("->"), cons(nret, withcap)) if al_truthy(hasret) else withcap)
+        return cons(head(d), cons(nm, cons(nth(0, pr), nrest)))
+
+# Qualifies every method of one impl block.
+def xa_mod_rw_impl_methods(ds, curmod, env, tdisp, acc):
+    if (pairp(ds) is None):
+        return reverse(acc)
+    else:
+        return xa_mod_rw_impl_methods(tail(ds), curmod, env, tdisp, cons(xa_mod_rw_impl_method(head(ds), curmod, env, tdisp), acc))
+
+# Qualifies an `(impl (Trait Type) ...)` declaration: the trait name resolves through the module's own
+# declarations and imports to the one canonical identity `m/Trait` (rejecting a trait module `m` keeps private),
+# and the target type through the same type scope every signature uses, so one `(trait, type)` pair names one
+# impl across the whole program wherever either side was declared.
+def xa_mod_rw_impl_form(f, env):
+    curmod = nth(0, env)
+    hdr = (nth(1, f) if pairp(tail(f)) else None)
+    _sh = (
+        True
+        if (al_truthy(xa_proper_list_p(f)) and
+            pairp(hdr) and
+            al_truthy(xa_proper_list_p(hdr)) and
+            symbolp(head(hdr)) and
+            pairp(tail(hdr)) and
+            (tail(tail(hdr)) is None))
+        else raise_err("Impl error: expected (impl (Trait Type) (def method ((x T) ...) -> R body) ...)")
+    )
+    tdisp = string_downcase(str(head(hdr)))
+    ntr = xa_mod_rw_sym(head(hdr), None, None, env)
+    nty = xa_mod_rw_type(nth(1, hdr), None, env)
+    nds = xa_mod_rw_impl_methods(tail(tail(f)), curmod, env, tdisp, None)
+    return cons(head(f), cons([ntr, nty], nds))
+
+# Explicit-stack Pass 2 of module expansion returning `(rewritten-forms . top-unqual)`: flattens `module` bodies,
+# processes `import`s, emits helper copies, and qualifies forms while preserving top-level unqualified imports.
+def xa_mod_rw_top_list_u(global_decls, partial, forms, env, stk, acc):
     if (forms is None):
         if (stk is None):
-            return reverse(acc)
+            return cons(reverse(acc), nth(4, env))
         else:
             top = head(stk)
-            return xa_mod_rw_top_list(global_decls, partial, tail(top), head(top), tail(stk), acc)
+            return xa_mod_rw_top_list_u(global_decls, partial, tail(top), head(top), tail(stk), acc)
     else:
         f = head(forms)
         curmod = nth(0, env)
@@ -13011,7 +13286,7 @@ def xa_mod_rw_top_list(global_decls, partial, forms, env, stk, acc):
                     xa_nth_safe(12, env),
                     xa_nth_safe(13, env)
                 ]
-                return xa_mod_rw_top_list(global_decls, partial, tail(tail(f)), menv, cons(cons(env, tail(forms)), stk), acc)
+                return xa_mod_rw_top_list_u(global_decls, partial, tail(tail(f)), menv, cons(cons(env, tail(forms)), stk), acc)
             elif al_equal(hn, "import"):
                 res = xa_mod_process_import(f, curmod, nth(1, env), nth(4, env), nth(5, env), nth(6, env), partial)
                 nenv = [
@@ -13030,29 +13305,28 @@ def xa_mod_rw_top_list(global_decls, partial, forms, env, stk, acc):
                     xa_nth_safe(12, env),
                     xa_nth_safe(13, env)
                 ]
-                return xa_mod_rw_top_list(global_decls, partial, tail(forms), nenv, stk, acc)
+                return xa_mod_rw_top_list_u(global_decls, partial, tail(forms), nenv, stk, acc)
             elif al_equal(hn, "export"):
                 if (curmod is None):
-                    return xa_mod_rw_top_list(global_decls, partial, tail(forms), env, stk, cons(f, acc))
+                    return xa_mod_rw_top_list_u(global_decls, partial, tail(forms), env, stk, cons(f, acc))
                 else:
-                    return xa_mod_rw_top_list(global_decls, partial, tail(forms), env, stk, acc)
+                    return xa_mod_rw_top_list_u(global_decls, partial, tail(forms), env, stk, acc)
             elif (al_equal(hn, "def") or
                 al_equal(hn, "def-") or
                 al_equal(hn, "defun") or
                 al_equal(hn, "defun-local")):
                 cp = xa_mod_rw_def_copy(f, env)
-                return xa_mod_rw_top_list(global_decls, partial, tail(forms), env, stk, (
+                return xa_mod_rw_top_list_u(global_decls, partial, tail(forms), env, stk, (
                     cons(xa_mod_rw_def_form(f, env), acc)
                     if (cp is None)
                     else cons(cp, cons(xa_mod_rw_def_form(f, env), acc))
                 ))
-            elif (al_equal(hn, "trait") or al_equal(hn, "impl")):
-                if (curmod is None):
-                    return xa_mod_rw_top_list(global_decls, partial, tail(forms), env, stk, cons(f, acc))
-                else:
-                    raise RuntimeError("Trait error: trait and impl declarations must appear outside (module ...)")
+            elif al_equal(hn, "trait"):
+                return xa_mod_rw_top_list_u(global_decls, partial, tail(forms), env, stk, cons(xa_mod_rw_trait_form(f, env), acc))
+            elif al_equal(hn, "impl"):
+                return xa_mod_rw_top_list_u(global_decls, partial, tail(forms), env, stk, cons(xa_mod_rw_impl_form(f, env), acc))
             elif al_equal(hn, "defmacro"):
-                return xa_mod_rw_top_list(global_decls, partial, tail(forms), env, stk, cons(xa_mod_rw_defmacro_form(f, env), acc))
+                return xa_mod_rw_top_list_u(global_decls, partial, tail(forms), env, stk, cons(xa_mod_rw_defmacro_form(f, env), acc))
             elif (al_equal(hn, "struct") or al_equal(hn, "defstruct")):
                 hinfo = xa_parse_type_hdr(nth(1, f), "Struct error")
                 _pchk = (True if al_truthy(xa_proper_list_p(f)) else raise_err("Struct error: malformed struct form"))
@@ -13064,13 +13338,13 @@ def xa_mod_rw_top_list(global_decls, partial, forms, env, stk, acc):
                 _fchk = xa_mac_validate_fields(fields, "Struct error", qname, None)
                 nhdr = xa_mod_rw_top_hdr(nth(1, f), curmod)
                 nfs = xa_mod_rw_struct_fields(fields, tpset, env, None)
-                return xa_mod_rw_top_list(global_decls, partial, tail(forms), env, stk, cons(cons(head(f), cons(nhdr, nfs)), acc))
+                return xa_mod_rw_top_list_u(global_decls, partial, tail(forms), env, stk, cons(cons(head(f), cons(nhdr, nfs)), acc))
             elif al_equal(hn, "data"):
                 hinfo = xa_parse_type_hdr(nth(1, f), "Data error")
                 tpset = xa_str_list_to_avl(nth(2, hinfo), None)
                 nhdr = xa_mod_rw_top_hdr(nth(1, f), curmod)
                 nvs = xa_mod_rw_data_vars(tail(tail(f)), curmod, tpset, env, None)
-                return xa_mod_rw_top_list(global_decls, partial, tail(forms), env, stk, cons(cons(sym("data"), cons(nhdr, nvs)), acc))
+                return xa_mod_rw_top_list_u(global_decls, partial, tail(forms), env, stk, cons(cons(sym("data"), cons(nhdr, nvs)), acc))
             elif al_equal(hn, "type"):
                 if ((xa_proper_list_p(f) is None) or (not al_equal(xa_list_len(f), 3))):
                     raise RuntimeError("Type error: expected (type Name Target)")
@@ -13079,15 +13353,19 @@ def xa_mod_rw_top_list(global_decls, partial, forms, env, stk, acc):
                     tpset = xa_str_list_to_avl(nth(2, hinfo), None)
                     nhdr = xa_mod_rw_top_hdr(nth(1, f), curmod)
                     ntgt = xa_mod_rw_type(nth(2, f), tpset, env)
-                    return xa_mod_rw_top_list(global_decls, partial, tail(forms), env, stk, cons([sym("type"), nhdr, ntgt], acc))
+                    return xa_mod_rw_top_list_u(global_decls, partial, tail(forms), env, stk, cons([sym("type"), nhdr, ntgt], acc))
             else:
                 nf = xa_mod_rw_expr(f, None, env)
                 outf = (nf if (curmod is None) else [sym("__xa_mod_top"), curmod, nf])
-                return xa_mod_rw_top_list(global_decls, partial, tail(forms), env, stk, cons(outf, acc))
+                return xa_mod_rw_top_list_u(global_decls, partial, tail(forms), env, stk, cons(outf, acc))
         else:
             nf = xa_mod_rw_expr(f, None, env)
             outf = (nf if (curmod is None) else [sym("__xa_mod_top"), curmod, nf])
-            return xa_mod_rw_top_list(global_decls, partial, tail(forms), env, stk, cons(outf, acc))
+            return xa_mod_rw_top_list_u(global_decls, partial, tail(forms), env, stk, cons(outf, acc))
+
+# Explicit-stack Pass 2 of module expansion returning only the rewritten forms.
+def xa_mod_rw_top_list(global_decls, partial, forms, env, stk, acc):
+    return head(xa_mod_rw_top_list_u(global_decls, partial, forms, env, stk, acc))
 
 # Records every non-exported `mod/name` symbol of one module into the module-privacy map.
 def xa_mod_priv_keys_loop(ks, mname, expmap, acc):
@@ -13653,17 +13931,21 @@ def xa_mod_ifm_types(ifm, acc):
             arity = (nth(2, m) if al_equal(hn, sym("__xa_type_meta")) else (nth(4, m) if (pairp(tail(tail(tail(tail(m))))) and numberp(nth(4, m))) else 0))
             return xa_mod_ifm_types(tail(ifm), xa_avl_put(nm, arity, acc))
 
+# Module-system expander returning `(expanded-forms . top-unqual)` with optional sibling metadata and trait checks.
+def xa_expand_modules_if_ext(forms, ifm):
+    return xa_expand_modules_with_mods_ext(forms, xa_mod_ifm_types(ifm, None), xa_mod_ifm_mods(ifm, None), ifm, None)
+
 # Module-system expander with optional sibling type and module metadata and Phase-1 XIF partial-discovery flag.
 def xa_expand_modules_if_opt(forms, ifm, partial):
-    return xa_expand_modules_with_mods_opt(forms, xa_mod_ifm_types(ifm, None), xa_mod_ifm_mods(ifm, None), partial)
+    return head(xa_expand_modules_with_mods_ext(forms, xa_mod_ifm_types(ifm, None), xa_mod_ifm_mods(ifm, None), ifm, partial))
 
 # Module-system expander with optional sibling type and module metadata for XAO builds.
 def xa_expand_modules_if(forms, ifm):
     return xa_expand_modules_if_opt(forms, ifm, None)
 
-# Flatten modules with outer types and pre-seeded sibling module interfaces available; `partial` defers unknown
-# sibling imports and local/import collisions only during isolated Phase-1 XIF discovery before sibling metas arrive.
-def xa_expand_modules_with_mods_opt(forms, outer_types, seed_mods, partial):
+# Flatten modules with outer types and pre-seeded sibling interfaces, rejecting unqualified imports that collide with
+# trait methods in `forms` or `tr-ifm`; returns `(expanded-forms . top-unqual)` for macro-wave and XAO checks.
+def xa_expand_modules_with_mods_ext(forms, outer_types, seed_mods, tr_ifm, partial):
     global_types = xa_mod_prescan_types(forms, outer_types)
     global_decls = xa_mod_put_tdecls(xa_avl_keys_stk([global_types], None), global_types, None)
     seed_exptyps = (
@@ -13694,13 +13976,24 @@ def xa_expand_modules_with_mods_opt(forms, outer_types, seed_mods, partial):
         toptypes,
         topadt
     ]
-    rws = xa_mod_rw_top_list(global_decls, partial, forms, env0, None, None)
-    if (modmap is None):
-        return rws
-    else:
-        privmap = xa_mod_build_privmap_loop(xa_avl_keys_stk([modmap], None), modmap, None)
-        authcounts = xa_mod_build_authcounts(global_decls, rws, None)
-        return cons([sym("__xa_mod_priv_meta"), privmap, authcounts], rws)
+    rwp = xa_mod_rw_top_list_u(global_decls, partial, forms, env0, None, None)
+    rws = head(rwp)
+    top_unqual = tail(rwp)
+    _tic = xa_tr_chk_unqual_imports(forms, tr_ifm, top_unqual)
+    out = (
+        rws
+        if (modmap is None)
+        else (
+            lambda privmap, authcounts:
+                cons([sym("__xa_mod_priv_meta"), privmap, authcounts], rws)
+        )(xa_mod_build_privmap_loop(xa_avl_keys_stk([modmap], None), modmap, None), xa_mod_build_authcounts(global_decls, rws, None))
+    )
+    return cons(out, top_unqual)
+
+# Flatten modules with outer types and pre-seeded sibling module interfaces available; `partial` defers unknown
+# sibling imports and local/import collisions only during isolated Phase-1 XIF discovery before sibling metas arrive.
+def xa_expand_modules_with_mods_opt(forms, outer_types, seed_mods, partial):
+    return head(xa_expand_modules_with_mods_ext(forms, outer_types, seed_mods, None, partial))
 
 # Flatten modules with outer and imported types available for field syntax; `partial` defers local/import
 # collisions only during isolated Phase-1 XIF discovery before sibling types arrive.
@@ -14140,6 +14433,37 @@ def xa_mod_xam_mangled_p(nm):
         else None
     )
 
+# Owning module of a definition the enforcement pass walks: the module prefix of a `mod/name` definition, or,
+# for an impl helper the trait lowering generated under the shared global naming contract, the module whose
+# `(impl ...)` wrote it, recorded by Pass B under `__xat_own:<helper>`.
+def xa_mod_own_of_def(lowfn, hassl, privmap):
+    if al_truthy(hassl):
+        return xa_mod_priv_of_fn(lowfn)
+    else:
+        hit = (xa_avl_get(("__xat_own:" + lowfn), privmap) if al_truthy(xa_tr_impl_helper_p(lowfn)) else None)
+        if (hit is None):
+            return None
+        else:
+            return tail(hit)
+
+# Tests whether a name is one of the `__xat_impl_` helpers the trait lowering owns.
+def xa_tr_impl_helper_p(nm):
+    return (stringp(nm) and (al_bool((al_len(nm) >= 11)) and al_equal(al_sub(nm, 0, 11), "__xat_impl_")))
+
+# Module that wrote one surface `(trait ...)` or `(impl ...)` block, read from the names module flattening
+# qualified: a trait declares itself under its module, and an impl defines its methods under the module that
+# wrote it, whichever module declared the trait. A top-level declaration is owned by no module.
+def xa_mod_decl_own(f):
+    hn = string_downcase(str(head(f)))
+    if al_equal(hn, "trait"):
+        hdr = (nth(1, f) if pairp(tail(f)) else None)
+        if (pairp(hdr) and symbolp(head(hdr))):
+            return xa_tr_name_mod(string_downcase(str(head(hdr))))
+        else:
+            return None
+    else:
+        return xa_tr_impl_owner(f)
+
 # Post-expansion module security pass stripping `__xa_mod_*` wrappers, enforcing privacy, and verifying
 # authorized `/` defs (`chk-types-p` enables type-annotation privacy checks before type-alias expansion).
 def xa_mod_enforce_loop(forms, privmap, hasauth, authcounts, chk_types_p, acc):
@@ -14178,7 +14502,7 @@ def xa_mod_enforce_loop(forms, privmap, hasauth, authcounts, chk_types_p, acc):
                         if (head(cr) is None)
                         else True
                     )
-                    ownmod = (xa_mod_priv_of_fn(lowfn) if al_truthy(hassl) else None)
+                    ownmod = xa_mod_own_of_def(lowfn, hassl, privmap)
                     _ok = xa_mod_chk_defun_priv_in_ex(f, privmap, ownmod, chk_types_p)
                     nf = (
                         cons(sym("defun-local"), tail(f))
@@ -14236,6 +14560,9 @@ def xa_mod_enforce_loop(forms, privmap, hasauth, authcounts, chk_types_p, acc):
                     return xa_mod_enforce_loop(tail(forms), privmap, hasauth, authcounts, chk_types_p, cons(f, acc))
             elif al_equal(hn, "export"):
                 _ok = xa_mod_chk_export_priv(tail(f), privmap)
+                return xa_mod_enforce_loop(tail(forms), privmap, hasauth, authcounts, chk_types_p, cons(f, acc))
+            elif (al_equal(hn, "trait") or al_equal(hn, "impl")):
+                _ok = xa_mod_chk_priv_loop_ex([f], privmap, xa_mod_decl_own(f), chk_types_p)
                 return xa_mod_enforce_loop(tail(forms), privmap, hasauth, authcounts, chk_types_p, cons(f, acc))
             elif (al_equal(hn, "__xa_struct_meta") or al_equal(hn, "__xa_data_meta")):
                 if (al_truthy(hasauth) and pairp(tail(f)) and stringp(nth(1, f))):
@@ -15251,9 +15578,47 @@ def xa_tr_zenc(s):
     low = string_downcase(s)
     return xa_tr_zenc_loop(low, 0, al_len(low), "")
 
-# Builds the impl helper name `__xat_impl_<trait>_<type>_<method>` of the shared naming contract.
+# Base name of a possibly module-qualified lowercase name: everything after the last `/`, the name itself when
+# it carries no module prefix.
+def xa_tr_base_name(nm):
+    sl = xa_mod_last_slash(nm, 0, -1)
+    if (sl < 0):
+        return nm
+    else:
+        return al_sub(nm, (sl + 1), al_len(nm))
+
+# Module a qualified lowercase name belongs to, or nil for an unqualified one.
+def xa_tr_name_mod(nm):
+    sl = xa_mod_last_slash(nm, 0, -1)
+    if (sl <= 0):
+        return None
+    else:
+        return al_sub(nm, 0, sl)
+
+# Tests whether a declared trait or trait-method name is a plain name, or the `mod/name` form module flattening
+# gives a declaration written inside `(module ...)`: one `/`, a valid module name before it and a non-empty base
+# name after it. User source can spell neither (`xa-mod-rw-mem-name` rejects a `/` in a declared name), so this
+# keeps a forged qualified name out of the trait table.
+def xa_tr_qual_name_ok_p(nm):
+    sl = xa_mod_last_slash(nm, 0, -1)
+    if al_equal(al_len(nm), 0):
+        return None
+    elif (sl < 0):
+        return True
+    elif (al_equal(sl, 0) or al_equal(sl, (al_len(nm) - 1))):
+        return None
+    elif (string_find(al_sub(nm, 0, sl), "/", 0) >= 0):
+        return None
+    else:
+        return xa_mod_valid_name_p(al_sub(nm, 0, sl))
+
+# Builds the impl helper name `__xat_impl_<trait>_<type>_<method>` of the shared naming contract. The method
+# component is the trait's own base name: a trait declared inside `(module m ...)` names its methods `m/cmp`
+# and an impl written inside another module defines them under its own prefix, while both describe the one
+# method `cmp` of the one trait `m/Ord`, whose qualified name already keeps the helper apart from every other
+# trait's.
 def xa_tr_impl_name(tr, ty, m):
-    return ("__xat_impl_" + (xa_tr_zenc(tr) + ("_" + (xa_tr_zenc(ty) + ("_" + xa_tr_zenc(m))))))
+    return ("__xat_impl_" + (xa_tr_zenc(tr) + ("_" + (xa_tr_zenc(ty) + ("_" + xa_tr_zenc(xa_tr_base_name(m)))))))
 
 # Appends one `_<type>` component per concrete type argument of a monomorphized instance.
 def xa_tr_spec_sfx(tys, acc):
@@ -15643,8 +16008,8 @@ def xa_tr_parse_method(m, tdisp, tp):
     mdisp = str(head(m))
     mlow = string_downcase(mdisp)
     _nm = (raise_err(("Trait error: invalid method name " + (mdisp + (" in trait " + tdisp)))) if (al_equal(al_len(mdisp), 0) or
-        (string_find(mdisp, "/", 0) >= 0) or
-        al_truthy(xa_sym_bang_p(head(m)))) else (raise_err(("Trait error: forbidden internal compiler name " + (mlow + ": the __xat_ prefix is reserved for trait lowering"))) if al_truthy(xa_tr_reserved_name_p(mlow)) else (raise_err(("Trait error: method " + (mdisp + (" of trait " + (tdisp + " may not take the name of a builtin, special form or keyword"))))) if al_truthy(xa_tr_builtin_name_p(mlow)) else True)))
+        (xa_tr_qual_name_ok_p(mlow) is None) or
+        al_truthy(xa_sym_bang_p(head(m)))) else (raise_err(("Trait error: forbidden internal compiler name " + (mlow + ": the __xat_ prefix is reserved for trait lowering"))) if al_truthy(xa_tr_reserved_name_p(mlow)) else (raise_err(("Trait error: method " + (mdisp + (" of trait " + (tdisp + " may not take the name of a builtin, special form or keyword"))))) if al_truthy(xa_tr_builtin_name_p(xa_tr_base_name(mlow))) else True)))
     ps = nth(1, m)
     rest = tail(tail(m))
     _ret = (
@@ -15701,6 +16066,17 @@ def xa_tr_add_methods(recs, tlow, ctx):
     else:
         return xa_tr_add_methods(tail(recs), tlow, xa_avl_put(("m:" + nth(0, head(recs))), tlow, ctx))
 
+# Fails closed when a trait method is not owned by the trait's own module: module flattening qualifies every
+# method of a trait declared inside `(module m ...)` with that module, so a record naming another module (or a
+# qualified method on an unqualified trait) could only come from a forged lowered form.
+def xa_tr_chk_method_mods(recs, tmod, tdisp):
+    if (recs is None):
+        return True
+    elif al_equal(xa_tr_name_mod(nth(0, head(recs))), tmod):
+        return xa_tr_chk_method_mods(tail(recs), tmod, tdisp)
+    else:
+        raise RuntimeError(("Trait error: method " + (nth(1, head(recs)) + (" of trait " + (tdisp + " is not owned by the module declaring the trait")))))
+
 # Validates one `(trait (Name a) (method ...) ...)` declaration into the shared trait table.
 def xa_tr_add_trait(f, ctx):
     hdr = (nth(1, f) if pairp(tail(f)) else None)
@@ -15734,7 +16110,7 @@ def xa_tr_add_trait(f, ctx):
     )
     _nmok = (
         raise_err(("Trait error: invalid trait name " + disp))
-        if (al_truthy(xa_builtin_type_name_p(low)) or (string_find(disp, "/", 0) >= 0))
+        if (al_truthy(xa_builtin_type_name_p(xa_tr_base_name(low))) or (xa_tr_qual_name_ok_p(low) is None))
         else True
     )
     _dup = (
@@ -15745,6 +16121,7 @@ def xa_tr_add_trait(f, ctx):
     ms = tail(tail(f))
     _m0 = (True if pairp(ms) else raise_err(("Trait error: trait " + (disp + " declares no methods"))))
     recs = xa_tr_exp_recs(xa_tr_parse_methods(ms, disp, tp, ctx, None, None), tp, ctx, None)
+    _mm = xa_tr_chk_method_mods(recs, xa_tr_name_mod(low), disp)
     ctx1 = xa_avl_put(("t:" + low), [disp, tp, recs], ctx)
     return xa_tr_add_methods(recs, low, ctx1)
 
@@ -15839,6 +16216,8 @@ def xa_tr_find_method(recs, mlow):
         return None
     elif al_equal(nth(0, head(recs)), mlow):
         return head(recs)
+    elif al_equal(xa_tr_base_name(nth(0, head(recs))), xa_tr_base_name(mlow)):
+        return head(recs)
     else:
         return xa_tr_find_method(tail(recs), mlow)
 
@@ -15878,9 +16257,10 @@ def xa_tr_lower_method(d, trec, tlow, tdisp, tylow, tydisp, tysym, seen, ctx):
         else raise_err(("Impl error: expected (def method ((x T) ...) -> R body) in impl of trait " + (tdisp + (" for " + tydisp))))
     )
     mdisp = str(nth(1, d))
-    mlow = string_downcase(mdisp)
+    mlow0 = string_downcase(mdisp)
     tp = nth(1, trec)
-    mrec = xa_tr_find_method(nth(2, trec), mlow)
+    mrec = xa_tr_find_method(nth(2, trec), mlow0)
+    mlow = (mlow0 if (mrec is None) else nth(0, mrec))
     _known = (
         raise_err(("Impl error: trait " + (tdisp + (" has no method " + mdisp))))
         if (mrec is None)
@@ -16249,6 +16629,34 @@ def xa_tr_ifm_needs_p(ifm):
         else:
             return xa_tr_ifm_needs_p(tail(ifm))
 
+# Module a surface `(impl ...)` block was written in: the prefix module flattening gave its method definitions,
+# or nil for an impl written at the top level. The lowered helpers of a module's impl keep that module's
+# privacy, so its methods may call the module's own private helpers exactly as its functions do.
+def xa_tr_impl_owner(f):
+    if ((pairp(f) and (pairp(tail(f)) and pairp(tail(tail(f))))) is None):
+        return None
+    else:
+        d = nth(2, f)
+        nm = (
+            string_downcase(str(nth(1, d)))
+            if (pairp(d) and pairp(tail(d)) and symbolp(nth(1, d)))
+            else None
+        )
+        if (nm is None):
+            return None
+        else:
+            return xa_tr_name_mod(nm)
+
+# Records the module that wrote one impl against each helper its methods lowered to, under the `io:` keys
+# `xa-tr-own-privs` reads back. The helpers carry the shared global naming contract, so their own names cannot
+# say which module's private helpers their bodies may call.
+def xa_tr_note_owners(ds, owner, ctx):
+    if (ds is None):
+        return ctx
+    else:
+        nm = xa_tr_def_name(head(ds))
+        return xa_tr_note_owners(tail(ds), owner, (ctx if (nm is None) else xa_avl_put(("io:" + nm), owner, ctx)))
+
 # Rewrites the program, dropping trait declarations and replacing each impl with its lowered methods.
 def xa_tr_lower_loop(forms, ctx, acc):
     if (forms is None):
@@ -16261,7 +16669,9 @@ def xa_tr_lower_loop(forms, ctx, acc):
                 return xa_tr_lower_loop(tail(forms), ctx, acc)
             elif al_equal(hn, "impl"):
                 r = xa_tr_lower_impl(f, ctx)
-                return xa_tr_lower_loop(tail(forms), tail(r), xa_append_fast(reverse(head(r)), acc))
+                own = xa_tr_impl_owner(f)
+                ctx1 = (tail(r) if (own is None) else xa_tr_note_owners(head(r), own, tail(r)))
+                return xa_tr_lower_loop(tail(forms), ctx1, xa_append_fast(reverse(head(r)), acc))
             else:
                 return xa_tr_lower_loop(tail(forms), ctx, cons(f, acc))
         else:
@@ -16327,7 +16737,7 @@ def xa_tr_impl_meta_methods(ds, tlow, tylow, acc):
     else:
         d = head(ds)
         nm = (
-            string_downcase(str(nth(1, d)))
+            xa_tr_base_name(string_downcase(str(nth(1, d))))
             if (pairp(d) and
                 symbolp(head(d)) and
                 pairp(tail(d)) and
@@ -17131,17 +17541,29 @@ def xa_tr_subst_params(ps, tyenv, acc):
             acc
         ))
 
-# Queues one monomorphized instance, failing closed past the specialization depth cap.
-def xa_tr_enqueue(fnlow, spec, tyargs, st):
-    if al_truthy(xa_sb_has_p(("s:" + spec), nth(0, st))):
+# Builds the canonical owner key `<fn>|<t1>|<t2>...` of a monomorphized instance so two distinct concrete
+# type-argument tuples whose z-encoded `<fn>__xat_...` symbols ever collide are detected as defense in depth.
+def xa_tr_spec_owner_loop(names, acc):
+    if (names is None):
+        return acc
+    else:
+        return xa_tr_spec_owner_loop(tail(names), (acc + ("|" + head(names))))
+
+# Queues one monomorphized instance, rejecting z-encoded specialization name collisions and depth cap overflow.
+def xa_tr_enqueue(fnlow, spec, names, tyargs, st):
+    owner = xa_tr_spec_owner_loop(names, fnlow)
+    prev = xa_avl_get(("s:" + spec), nth(0, st))
+    if ((not (prev is None)) and al_equal(tail(prev), owner)):
         return st
+    elif (not (prev is None)):
+        raise RuntimeError(("Impl error: trait specializations " + (tail(prev) + (" and " + (owner + (" both generate " + (spec + "; rename one so the generated names stay distinct")))))))
     else:
         d = (nth(2, st) + 1)
         if (d > xa_tr_depth_cap()):
             raise RuntimeError(("Type error: trait specialization depth exceeded while instantiating " + fnlow))
         else:
             return [
-                xa_avl_put(("s:" + spec), True, nth(0, st)),
+                xa_avl_put(("s:" + spec), owner, nth(0, st)),
                 cons([fnlow, spec, tyargs, d], nth(1, st)),
                 nth(2, st)
             ]
@@ -17418,7 +17840,7 @@ def xa_tr_rw_generic(hn, args, tys, tps, ctx, st):
         names = xa_tr_cp_names(tyargs, cps, hn, None)
         _im = xa_tr_chk_impls(cps, names, ctx)
         spec = xa_tr_spec_name(hn, names)
-        st1 = xa_tr_enqueue(hn, spec, tyargs, st)
+        st1 = xa_tr_enqueue(hn, spec, names, tyargs, st)
         return [cons(string_to_symbol(spec), args), rty, st1]
 
 # Tests whether a substituted type still mentions an unbound type parameter, making it unusable.
@@ -17725,19 +18147,36 @@ def xa_tr_macro_hit_ms(ms, tlow, mset, meta):
         else:
             return xa_tr_macro_hit_ms(tail(ms), tlow, mset, meta)
 
-# Rejects a trait method named like a user macro before user macros are expanded and stripped: the macro would
-# silently rewrite every call of the method (and, through a seeded trait, a sibling unit's method) into its
-# expansion. Runs on the forms `xa-expand-user-macros-if` receives, with the sibling interface's metadata.
-def xa_tr_chk_macro_collide(forms, ifm):
-    mset = xa_tr_macro_names(forms, None)
+# Rejects any top-level `trait` in `forms` or seeded `__xa_trait_meta` in `ifm` whose method name is in `mset`.
+def xa_tr_chk_macro_set(forms, ifm, mset):
     if (mset is None):
         return True
     else:
-        hit = xa_tr_macro_hit(xa_append_fast(forms, ifm), mset)
+        hit = xa_tr_macro_hit((forms if (ifm is None) else xa_append_fast(forms, ifm)), mset)
         if (hit is None):
             return True
         else:
             raise RuntimeError(("Trait error: method " + (head(hit) + (" of trait " + (tail(hit) + (" collides with the definition of " + (head(hit) + " in this unit")))))))
+
+# Rejects a trait method named like a user macro before user macros are expanded and stripped: the macro would
+# silently rewrite every call of the method (and, through a seeded trait, a sibling unit's method) into its
+# expansion. Runs on the forms `xa-expand-user-macros-if` receives, with the sibling interface's metadata.
+def xa_tr_chk_macro_collide(forms, ifm):
+    return xa_tr_chk_macro_set(forms, ifm, xa_tr_macro_names(forms, None))
+
+# Rejects any top-level `trait` in `forms` or seeded `__xa_trait_meta` in `ifm` whose method name is bound by an
+# unqualified top-level `(import ...)` in `unqual` (`name -> (mod . "mod/name")`).
+def xa_tr_chk_unqual_imports(forms, ifm, unqual):
+    if (unqual is None):
+        return True
+    else:
+        hit = xa_tr_macro_hit((forms if (ifm is None) else xa_append_fast(forms, ifm)), unqual)
+        if (hit is None):
+            return True
+        else:
+            uhit = xa_avl_get(head(hit), unqual)
+            qn = (head(hit) if (uhit is None) else tail(tail(uhit)))
+            raise RuntimeError(("Trait error: method " + (head(hit) + (" of trait " + (tail(hit) + (" collides with imported " + (qn + " in this unit")))))))
 
 # Fails closed when a trait method takes the name of a definition, macro or FFI import of this unit (generated
 # struct and ADT helpers included), or a builtin, module-qualified or reserved name. A trait seeded from a
@@ -17749,9 +18188,9 @@ def xa_tr_chk_collisions(ks, ctx):
     elif ((al_len(head(ks)) > 2) and al_equal(al_sub(head(ks), 0, 2), "m:")):
         nm = al_sub(head(ks), 2, al_len(head(ks)))
         tlow = tail(xa_avl_get(head(ks), ctx))
-        if ((string_find(nm, "/", 0) >= 0) or
+        if ((xa_tr_qual_name_ok_p(nm) is None) or
             al_truthy(xa_tr_reserved_name_p(nm)) or
-            al_truthy(xa_tr_builtin_name_p(nm))):
+            al_truthy(xa_tr_builtin_name_p(xa_tr_base_name(nm)))):
             raise RuntimeError(("Trait error: invalid method name " + (nm + (" in trait " + tlow))))
         elif (al_truthy(xa_sb_has_p(("f:" + nm), ctx)) or
             al_truthy(xa_sb_has_p(("g:" + nm), ctx)) or
@@ -17987,8 +18426,18 @@ def xa_tr_auth_priv(names, pm):
         tm = xa_avl_get(al_sub(nm, 0, xa_tr_last_xat(nm, 0, 0)), pm)
         return xa_tr_auth_priv(tail(names), (pm if (tm is None) else xa_avl_put(nm, tail(tm), pm)))
 
-# Rewrites the first module privacy record with the generated names authorized.
-def xa_tr_auth_mod_loop(forms, names, done, acc):
+# Carries the owning module of every impl helper Pass A lowered into the module privacy map, under the
+# `__xat_own:<helper>` keys the enforcement pass reads. A key of that shape names no symbol a program can
+# reference, so it extends the map without changing what it says about any name.
+def xa_tr_own_privs(owners, pm):
+    if (owners is None):
+        return pm
+    else:
+        return xa_tr_own_privs(tail(owners), xa_avl_put(("__xat_own:" + head(head(owners))), tail(head(owners)), pm))
+
+# Rewrites the first module privacy record with the generated names authorized and every module impl helper's
+# owning module recorded.
+def xa_tr_auth_mod_loop(forms, names, owners, done, acc):
     if (forms is None):
         return reverse(acc)
     else:
@@ -17997,26 +18446,41 @@ def xa_tr_auth_mod_loop(forms, names, done, acc):
             pairp(f) and
             al_equal(head(f), sym("__xa_mod_priv_meta")) and
             pairp(tail(f))):
-            return xa_tr_auth_mod_loop(tail(forms), names, True, cons(
+            return xa_tr_auth_mod_loop(tail(forms), names, owners, True, cons(
                 [
                     sym("__xa_mod_priv_meta"),
-                    xa_tr_auth_priv(names, nth(1, f)),
+                    xa_tr_auth_priv(names, xa_tr_own_privs(owners, nth(1, f))),
                     xa_tr_auth_counts(names, xa_nth_safe(2, f))
                 ],
                 acc
             ))
         else:
-            return xa_tr_auth_mod_loop(tail(forms), names, done, cons(f, acc))
+            return xa_tr_auth_mod_loop(tail(forms), names, owners, done, cons(f, acc))
 
 # Module flattening authorizes every `mod/name` definition it emits, and the enforcement pass rejects any other
 # one as forged. A constrained generic declared inside a `(module ...)` is specialized under its qualified
-# name, so the generated names are authorized here, keeping each owned by its module for privacy.
-def xa_tr_auth_mod(forms):
+# name, so the generated names are authorized here, keeping each owned by its module for privacy; the impl
+# helpers of a module's `(impl ...)` keep that module's privacy through their recorded owner.
+def xa_tr_auth_mod(forms, ctx):
     names = xa_tr_gen_qual_names(forms, None)
-    if (names is None):
+    owners = xa_tr_own_ks(xa_avl_keys_stk([ctx], None), ctx, None)
+    if ((names is None) and (owners is None)):
         return forms
     else:
-        return xa_tr_auth_mod_loop(forms, names, None, None)
+        return xa_tr_auth_mod_loop(forms, names, owners, None, None)
+
+# The impl helpers a module's impl lowered to, each paired with the module that wrote it, read back from the
+# `io:` keys of the trait table.
+def xa_tr_own_ks(ks, ctx, acc):
+    if (ks is None):
+        return reverse(acc)
+    else:
+        k = head(ks)
+        return xa_tr_own_ks(tail(ks), ctx, (
+            cons(cons(al_sub(k, 3, al_len(k)), tail(xa_avl_get(k, ctx))), acc)
+            if ((al_len(k) > 3) and al_equal(al_sub(k, 0, 3), "io:"))
+            else acc
+        ))
 
 # Pass B entry point: rejects trait methods that would capture an existing name, then direct dispatch, one
 # abstract check copy per template, and every reachable monomorphized instance, appended in order.
@@ -18025,7 +18489,7 @@ def xa_tr_pass_b(forms, ctx0):
     _col = xa_tr_chk_collisions(xa_avl_keys_stk([ctx], None), ctx)
     r = xa_tr_rw_top(forms, ctx, [None, None, 0], None)
     d = xa_tr_drain(nth(1, r), ctx, None)
-    return xa_tr_auth_mod(xa_append_fast(nth(0, r), head(d)))
+    return xa_tr_auth_mod(xa_append_fast(nth(0, r), head(d)), ctx)
 
 # Seeds the macro table with a sibling module's `__xa_struct_meta` declaration for separate `.xao` compilation.
 def xa_mac_seed_struct_meta(f, stbl):
@@ -20149,7 +20613,8 @@ def xa_scan_record_fnmeta(fname, paramu, runiq, cspec, mod):
 def xa_cmod_declared_retcnt(fname, mod):
     return xa_sb_get_val(fname, xa_nth_safe(5, xa_cmod_cflags(mod)))
 
-# Explicit-stack validator checking that every `(fn (A ...) R eff)` inside `stk` only references effect variables declared in `effset`.
+# Explicit-stack validator checking that every `(fn (A ...) R eff)` and effect-list type argument inside `stk`
+# only references effect variables declared in `effset`.
 def xa_validate_fn_type_effs(stk, effset):
     if (stk is None):
         return True
@@ -20164,6 +20629,13 @@ def xa_validate_fn_type_effs(stk, effset):
                 al_truthy(xa_proper_list_p(head(args)))):
                 _eok = xa_parse_fn_type_eff(nth(2, args), effset, True)
                 return xa_validate_fn_type_effs(xa_rev_prepend(head(args), cons(nth(1, args), rem)), effset)
+            elif (al_equal(hs, "fn") and
+                al_equal(xa_list_len(args), 2) and
+                al_truthy(xa_proper_list_p(head(args)))):
+                return xa_validate_fn_type_effs(xa_rev_prepend(head(args), cons(nth(1, args), rem)), effset)
+            elif al_truthy(xa_eff_list_targ_p(x)):
+                _eok = xa_parse_fn_type_eff(x, effset, True)
+                return xa_validate_fn_type_effs(rem, effset)
             else:
                 return xa_validate_fn_type_effs(xa_rev_prepend(args, rem), effset)
         else:
@@ -22400,7 +22872,7 @@ def xa_typ_never_nil_p(tp):
         al_truthy(xa_typ_is_vecn_p(tp))):
         return True
     else:
-        return xa_str_in(tp, "f64", "str", "sym", "slice", "pid", "vec", "pvec", "map", "pair", "fn", "future", "i64-vec", "f64-vec", "f32-vec", "i32-vec", "u8-vec")
+        return xa_str_in(tp, "f64", "str", "sym", "slice", "strbuf", "pid", "vec", "pvec", "map", "pair", "fn", "future", "i64-vec", "f64-vec", "f32-vec", "i32-vec", "u8-vec")
 
 # Tests whether every member of a closed-union descriptor never holds `nil` at runtime.
 def xa_typ_never_nil_all_p(ms):
@@ -24036,7 +24508,7 @@ def xa_gtyp_or_non_vec_p(ms):
     else:
         return xa_gtyp_or_non_vec_p(tail(ms))
 
-# Tests whether a dereferenced type term carries no length or index at all (`pid`, `future`, a function
+# Tests whether a dereferenced type term carries no length or index at all (`pid`, `future`, `strbuf`, a function
 # value), so `len` / `vec-len` / `at` never silently report `i64` for a value that traps at runtime.
 def xa_gtyp_no_len_p(t0):
     return (
@@ -24047,15 +24519,19 @@ def xa_gtyp_no_len_p(t0):
             if al_equal(t0, "future")
             else (
                 True
-                if (pairp(t0) and al_equal(head(t0), "fn"))
+                if al_equal(t0, "strbuf")
                 else (
-                    (
-                        xa_str_in(nth(1, t0), "pid", "future")
-                        if (al_equal(head(t0), "g") or al_equal(head(t0), "m"))
+                    True
+                    if (pairp(t0) and al_equal(head(t0), "fn"))
+                    else (
+                        (
+                            xa_str_in(nth(1, t0), "pid", "future")
+                            if (al_equal(head(t0), "g") or al_equal(head(t0), "m"))
+                            else None
+                        )
+                        if pairp(t0)
                         else None
                     )
-                    if pairp(t0)
-                    else None
                 )
             )
         )
@@ -24150,7 +24626,9 @@ def xa_gtyp_fmt_eff(eff):
 # effect-parameterized type substitutes the effect its use site supplied, else it stays rigid.
 def xa_gtyp_eff_term(x, tmap):
     if al_truthy(xa_eff_list_targ_p(x)):
-        return xa_gtyp_subst_eff(xa_parse_fn_type_eff(x, None, None), tmap)
+        eff = xa_parse_fn_type_eff(x, None, None)
+        _chk = xa_gtyp_chk_eff_var_names(nth(2, eff))
+        return xa_gtyp_subst_eff(eff, tmap)
     else:
         nm = xa_eff_token_name(x)
         if al_eq(nm, sym("cap")):
@@ -24162,6 +24640,24 @@ def xa_gtyp_eff_term(x, tmap):
             else:
                 return ["eff", 0, [nm]]
 
+# Tests whether an effect variable token (string or `("euv" id)`) already appears in `xs`.
+def xa_gtyp_eff_var_mem_p(v, xs):
+    if (xs is None):
+        return None
+    elif al_equal(v, head(xs)):
+        return True
+    else:
+        return xa_gtyp_eff_var_mem_p(v, tail(xs))
+
+# Prepends each effect variable of `xs` not already present in `acc`, keeping substituted effect sets duplicate-free.
+def xa_gtyp_eff_add_uniq(xs, acc):
+    if (xs is None):
+        return acc
+    elif al_truthy(xa_gtyp_eff_var_mem_p(head(xs), acc)):
+        return xa_gtyp_eff_add_uniq(tail(xs), acc)
+    else:
+        return xa_gtyp_eff_add_uniq(tail(xs), cons(head(xs), acc))
+
 # Substitutes effect parameters bound in `tmap` into a parsed `("eff" mask evars)` term, so a field such as
 # `(fn (A) R !e)` of `(Router !io)` is read back with `!io` instead of the formal `!e`.
 def xa_gtyp_subst_eff(eff, tmap):
@@ -24171,7 +24667,7 @@ def xa_gtyp_subst_eff(eff, tmap):
         return xa_gtyp_subst_eff_loop(nth(2, eff), tmap, nth(1, eff), None)
 
 # Tail-recursive worker of `xa-gtyp-subst-eff` folding each formal effect variable into the substituted
-# capability mask and residual effect-variable list.
+# capability mask and deduplicated residual effect-variable list.
 def xa_gtyp_subst_eff_loop(evs, tmap, mask, acc):
     if (evs is None):
         return ["eff", mask, reverse(acc)]
@@ -24179,9 +24675,9 @@ def xa_gtyp_subst_eff_loop(evs, tmap, mask, acc):
         ev = head(evs)
         hit = (xa_avl_get(("!" + ev), tmap) if stringp(ev) else None)
         if ((not (hit is None)) and pairp(tail(hit)) and al_equal(head(tail(hit)), "eff")):
-            return xa_gtyp_subst_eff_loop(tail(evs), tmap, (mask | nth(1, tail(hit))), xa_rev_prepend(nth(2, tail(hit)), acc))
+            return xa_gtyp_subst_eff_loop(tail(evs), tmap, (mask | nth(1, tail(hit))), xa_gtyp_eff_add_uniq(nth(2, tail(hit)), acc))
         else:
-            return xa_gtyp_subst_eff_loop(tail(evs), tmap, mask, cons(ev, acc))
+            return xa_gtyp_subst_eff_loop(tail(evs), tmap, mask, (acc if al_truthy(xa_gtyp_eff_var_mem_p(ev, acc)) else cons(ev, acc)))
 
 # Rejects `!unique` and any other reserved word used as an effect VARIABLE. `!unique` reads as a
 # uniqueness annotation everywhere else in the surface syntax, so binding it as an effect parameter
@@ -24191,6 +24687,14 @@ def xa_gtyp_chk_eff_var_name(nm):
         raise RuntimeError("Type error: !unique is not a valid effect variable")
     else:
         return True
+
+# Validates every effect variable name in an effect-list type argument against `xa-gtyp-chk-eff-var-name`.
+def xa_gtyp_chk_eff_var_names(evs):
+    if (evs is None):
+        return True
+    else:
+        _c = xa_gtyp_chk_eff_var_name(head(evs))
+        return xa_gtyp_chk_eff_var_names(tail(evs))
 
 # Raises the kind mismatch between a declared type parameter and the argument written at a use site:
 # an effect parameter (`!e`) demands an effect argument (`!io`, `!pure`, `!e2`) and a type parameter
@@ -26374,22 +26878,33 @@ def xa_gtyp_inv_arg_ok_p(a, b, subst):
     else:
         return True
 
-# Element-position guard for the immutable containers `(list T)` and `(vec T)`: a narrower actual element
-# may flow into a closed-union expected element (`(list i64)` into `(list (or i64 str))`), and an open type
-# variable binds to an actual union element (`(list-head-or xs d)`), while a wider actual union into a
-# narrower expected element stays rejected. An effect-free union element also flows into gradual `any`
-# (`(list (or i64 str))` into `(list any)`, `xa-gtyp-gradual-union-ok-p`).
+# Element-position guard for the covariant containers `(list T)`, `(vec T)`, `(pvec T)` and `(map K V)` values:
+# a narrower actual element may flow into a wider closed union or a nullable `(? T)` whose inner type accepts it,
+# an open type variable binds to an actual union element, and an effect-free union element also flows into gradual
+# `any` (`xa-gtyp-gradual-union-ok-p`), while narrowing into a smaller union or concrete non-union element stays rejected.
 def xa_gtyp_cov_arg_ok_p(a, b, subst):
     da = xa_gtyp_deref(a, subst)
     db = xa_gtyp_deref(b, subst)
     if al_truthy(xa_gtyp_gradual_union_ok_p(da, db, subst)):
         return True
+    elif (pairp(db) and al_equal(head(db), "?")):
+        return xa_gtyp_cov_arg_ok_p(da, nth(1, db), subst)
     elif (al_truthy(xa_gtyp_or_p(da)) and al_truthy(xa_gtyp_or_p(db))):
         return xa_gtyp_or_subset_p(nth(1, da), nth(1, db))
     elif (al_truthy(xa_gtyp_or_p(da)) and (xa_gtyp_open_uv_p(db) is None)):
         return None
     else:
         return True
+
+# Order-insensitive equality of two optional effect terms (`nil` or `("eff" mask evars)`), used by invariant
+# container comparison (`(pid ...)`) so `(!e1 !e2)` and `(!e2 !e1)` denote the same effect set.
+def xa_gtyp_eff_eq_p(e1, e2):
+    if ((e1 is None) and (e2 is None)):
+        return True
+    elif ((e1 is None) or (e2 is None)):
+        return None
+    else:
+        return (xa_gtyp_eff_sub_p(e2, e1) if al_truthy(xa_gtyp_eff_sub_p(e1, e2)) else None)
 
 # Explicit-stack structural equality for invariant container arguments: `(pid M)` admits exactly one `M`,
 # so every compound (`(? T)`, `(fn ...)` with its effects, `(tuple ...)`, `(vec ...)`, `(pair ...)`,
@@ -26436,9 +26951,14 @@ def xa_gtyp_inv_eq_loop(stk, subst):
                 return xa_gtyp_inv_eq_loop(rem, subst)
             else:
                 return None
+        elif al_equal(head(a), "eff"):
+            if al_truthy(xa_gtyp_eff_eq_p(a, b)):
+                return xa_gtyp_inv_eq_loop(rem, subst)
+            else:
+                return None
         elif al_equal(head(a), "fn"):
             if (al_equal(xa_list_len(nth(1, a)), xa_list_len(nth(1, b))) and
-                al_equal(xa_gtyp_fmt_eff(xa_gtyp_fn_eff(a)), xa_gtyp_fmt_eff(xa_gtyp_fn_eff(b)))):
+                al_truthy(xa_gtyp_eff_eq_p(xa_gtyp_fn_eff(a), xa_gtyp_fn_eff(b)))):
                 return xa_gtyp_inv_eq_loop(xa_gtyp_push_pairs(nth(1, a), nth(1, b), cons(cons(nth(2, a), nth(2, b)), rem)), subst)
             else:
                 return None
@@ -28546,7 +29066,7 @@ def xa_gtyp_packed_vec_str_p(t0):
 # Tests whether a base type string names a non-container scalar type rejected by `vec-set`/`put`.
 def xa_gtyp_scalar_str_p(t0):
     return (
-        xa_str_in(t0, "i64", "f64", "bool", "str", "sym", "slice", "pid", "fn", "future", "nil")
+        xa_str_in(t0, "i64", "f64", "bool", "str", "sym", "slice", "strbuf", "pid", "fn", "future", "nil")
         if stringp(t0)
         else None
     )
@@ -28773,7 +29293,7 @@ def xa_gtyp_nolen_known_p(t0):
     if (pairp(t0) and al_equal(head(t0), "?")):
         return xa_gtyp_nolen_known_p(nth(1, t0))
     elif stringp(t0):
-        return xa_str_in(t0, "i64", "f64", "bool", "sym", "pid", "fn", "future")
+        return xa_str_in(t0, "i64", "f64", "bool", "sym", "strbuf", "pid", "fn", "future")
     elif (pairp(t0) and al_equal(head(t0), "fn")):
         return True
     elif (pairp(t0) and (al_equal(head(t0), "g") or al_equal(head(t0), "m"))):
@@ -28788,7 +29308,7 @@ def xa_gtyp_nolen_known_p(t0):
 # vectors stay legal.
 def xa_gtyp_noidx_known_p(t0):
     if stringp(t0):
-        return xa_str_in(t0, "i64", "f64", "bool", "sym", "pid", "fn", "future", "map")
+        return xa_str_in(t0, "i64", "f64", "bool", "sym", "strbuf", "pid", "fn", "future", "map")
     elif (pairp(t0) and al_equal(head(t0), "fn")):
         return True
     elif (pairp(t0) and (al_equal(head(t0), "g") or al_equal(head(t0), "m"))):
@@ -30943,53 +31463,92 @@ def xa_gtyp_bind_eff_evars_k(pevs, aef, fneff, emap, invp):
         else:
             return xa_gtyp_bind_eff_evars_k(tail(pevs), aef, fneff, emap, invp)
 
-# Rejects a second, different effect bound to the same effect variable at an invariant occurrence; an unbound
-# variable, a dynamic binding, an unknown actual effect, or an identical effect all bind without complaint.
+# Rejects a second, different effect bound to the same effect variable at an invariant occurrence, comparing
+# effect sets order-insensitively and rejecting a definite non-!dyn effect paired with an unknown/dynamic one.
 def xa_gtyp_chk_eff_invariant(ev, hit, aef, invp):
-    if ((not (invp is None)) and
-        (not (hit is None)) and
-        (not al_eq(tail(hit), sym("dyn"))) and
-        (not al_eq(tail(hit), sym("ndyn"))) and
-        (not (aef is None)) and
-        (al_equal(xa_gtyp_fmt_eff(tail(hit)), xa_gtyp_fmt_eff(aef)) is None)):
+    if ((invp is None) or (hit is None) or (aef is None)):
+        return True
+    elif (al_eq(tail(hit), sym("dyn")) or al_eq(tail(hit), sym("ndyn"))):
+        if al_truthy(xa_gtyp_eff_definite_p(aef)):
+            raise RuntimeError(("Type error: effect argument !" + (ev + (" of an invariant type is bound to both !dyn and " + xa_gtyp_fmt_eff(aef)))))
+        else:
+            return True
+    elif (xa_gtyp_eff_eq_p(tail(hit), aef) is None):
         raise RuntimeError(("Type error: effect argument !" + (ev + (" of an invariant type is bound to both " + (xa_gtyp_fmt_eff(tail(hit)) + (" and " + xa_gtyp_fmt_eff(aef)))))))
     else:
         return True
+
+# Marks each effect variable of `fneff` in `evs` as `'ndyn` in invariant map `imap`, rejecting a conflict with an
+# already-pinned definite non-!dyn invariant effect.
+def xa_gtyp_bind_eff_inv_unk(evs, fneff, imap):
+    if (evs is None):
+        return imap
+    else:
+        ev = head(evs)
+        if (stringp(ev) and al_truthy(xa_str_in_list_p(ev, fneff))):
+            hit = xa_avl_get(ev, imap)
+            if ((not (hit is None)) and pairp(tail(hit)) and al_truthy(xa_gtyp_eff_definite_p(tail(hit)))):
+                raise RuntimeError(("Type error: effect argument !" + (ev + (" of an invariant type is bound to both " + (xa_gtyp_fmt_eff(tail(hit)) + " and !dyn")))))
+            else:
+                return xa_gtyp_bind_eff_inv_unk(tail(evs), fneff, xa_avl_put(ev, sym("ndyn"), imap))
+        else:
+            return xa_gtyp_bind_eff_inv_unk(tail(evs), fneff, imap)
 
 # Covariant binding of effect variables, used where a wider effect still accepts a narrower actual one
 # (a callback parameter's own `(fn ... !e)` annotation).
 def xa_gtyp_bind_eff_evars(pevs, aef, fneff, emap):
     return xa_gtyp_bind_eff_evars_k(pevs, aef, fneff, emap, None)
 
-# Pushes parallel `(param-type . actual-type)` pairs onto the effect-binding worklist `stk`.
+# Pushes parallel `(param-type . actual-type)` pairs onto a worklist `stk`.
 def xa_gtyp_push_type_pairs(ps, as_, stk):
     if ((ps is None) or (as_ is None)):
         return stk
     else:
         return xa_gtyp_push_type_pairs(tail(ps), tail(as_), cons(cons(head(ps), head(as_)), stk))
 
+# Pushes parallel `(list param-type actual-type invp)` items onto the effect-binding worklist `stk`.
+def xa_gtyp_push_eff_pairs(ps, as_, invp, stk):
+    if ((ps is None) or (as_ is None)):
+        return stk
+    else:
+        return xa_gtyp_push_eff_pairs(tail(ps), tail(as_), invp, cons([head(ps), head(as_), invp], stk))
+
+# Pushes `(list pt at_i invp)` for every actual type in `ats` onto `stk`.
+def xa_gtyp_push_eff_one_to_all(pt, ats, invp, stk):
+    if (ats is None):
+        return stk
+    else:
+        return xa_gtyp_push_eff_one_to_all(pt, tail(ats), invp, cons([pt, head(ats), invp], stk))
+
+# Pushes `(list pt_i at invp)` for every parameter type in `pts` onto `stk`.
+def xa_gtyp_push_eff_all_to_one(pts, at, invp, stk):
+    if (pts is None):
+        return stk
+    else:
+        return xa_gtyp_push_eff_all_to_one(tail(pts), at, invp, cons([head(pts), at, invp], stk))
+
 # Tests whether a union member has the same head shape as the actual argument type, so only the member
 # that can really be instantiated at this call site contributes effect bindings.
 def xa_gtyp_eff_or_shape_p(m, at):
     return (pairp(m) and (pairp(at) and al_equal(head(m), head(at))))
 
-# Pushes the shape-matching members of a closed union onto the effect-binding worklist, so a
-# union-wrapped callback (`(or (fn (i64) i64 !e) i64)`) still binds `!e` from the actual argument.
-def xa_gtyp_push_eff_or(ms, at, stk):
+# Pushes the shape-matching members of a closed union onto the effect-binding worklist, carrying `invp`
+# so a union-wrapped callback (`(or (fn (i64) i64 !e) i64)`) still binds `!e` from the actual argument.
+def xa_gtyp_push_eff_or(ms, at, invp, stk):
     if (ms is None):
         return stk
     elif al_truthy(xa_gtyp_eff_or_shape_p(head(ms), at)):
-        return xa_gtyp_push_eff_or(tail(ms), at, cons(cons(head(ms), at), stk))
+        return xa_gtyp_push_eff_or(tail(ms), at, invp, cons([head(ms), at, invp], stk))
     else:
-        return xa_gtyp_push_eff_or(tail(ms), at, stk)
+        return xa_gtyp_push_eff_or(tail(ms), at, invp, stk)
 
 # Pushes the shape-matching cross product of a union parameter's members and a union ACTUAL's members, so
 # `(or (Router !e) i64)` still binds `!e` when the argument is itself the union `(or (Router !io) i64)`.
-def xa_gtyp_push_eff_or_ors(ms, ats, stk):
+def xa_gtyp_push_eff_or_ors(ms, ats, invp, stk):
     if (ats is None):
         return stk
     else:
-        return xa_gtyp_push_eff_or_ors(ms, tail(ats), xa_gtyp_push_eff_or(ms, head(ats), stk))
+        return xa_gtyp_push_eff_or_ors(ms, tail(ats), invp, xa_gtyp_push_eff_or(ms, head(ats), invp, stk))
 
 # Element terms an actual vector-like type offers to one parameter element position: `(vec T)` and
 # `(vec T N)` offer their element, a heterogeneous or tuple term offers each slot, so a cross-tag
@@ -31024,15 +31583,23 @@ def xa_gtyp_bind_eff_mark(evs, fneff, emap, val):
         else:
             return xa_gtyp_bind_eff_mark(tail(evs), fneff, emap, val)
 
-# Splits the effect variables a worklist of parameter types mentions into `(fnevs . nomevs)`: those in a
-# function type's own effect slot, where the capability pass checks every callable passed for the effect it
-# instantiates, and those passed as a NOMINAL effect argument (`!e` of `(Router !e)`), which nothing but this
-# checker accounts for. Parameter types are finite trees with no unification variable followed, so the walk ends.
+# Tags every type in `pts` with invariant flag `invp`, prepending `(cons ty invp)` items onto `acc`.
+def xa_gtyp_tag_inv_list(pts, invp, acc):
+    if (pairp(pts) is None):
+        return acc
+    else:
+        return xa_gtyp_tag_inv_list(tail(pts), invp, cons(cons(head(pts), invp), acc))
+
+# Splits the effect variables a worklist of `(type . invp)` items mentions into `(fnevs . nomevs)`:
+# covariant callback effect slots go to `fnevs`, while nominal effect arguments (`!e` of `(Router !e)`)
+# and anything nested inside a strict invariant container (`(pid M)`) go to `nomevs`.
 def xa_gtyp_type_evars_split(stk, fnevs, nomevs):
     if (stk is None):
         return cons(fnevs, nomevs)
     else:
-        t0 = head(stk)
+        it = head(stk)
+        t0 = head(it)
+        invp = tail(it)
         rem = tail(stk)
         if (pairp(t0) is None):
             return xa_gtyp_type_evars_split(rem, fnevs, nomevs)
@@ -31040,30 +31607,67 @@ def xa_gtyp_type_evars_split(stk, fnevs, nomevs):
             return xa_gtyp_type_evars_split(rem, fnevs, xa_fncap_union_caps(nth(2, t0), nomevs))
         elif al_equal(head(t0), "fn"):
             ef = xa_gtyp_fn_eff(t0)
-            r1 = cons(nth(2, t0), xa_rev_prepend(nth(1, t0), rem))
-            return xa_gtyp_type_evars_split(r1, (xa_fncap_union_caps(nth(2, ef), fnevs) if pairp(ef) else fnevs), nomevs)
+            r1 = cons(cons(nth(2, t0), invp), xa_gtyp_tag_inv_list(nth(1, t0), invp, rem))
+            if al_truthy(invp):
+                return xa_gtyp_type_evars_split(r1, fnevs, (xa_fncap_union_caps(nth(2, ef), nomevs) if pairp(ef) else nomevs))
+            else:
+                return xa_gtyp_type_evars_split(r1, (xa_fncap_union_caps(nth(2, ef), fnevs) if pairp(ef) else fnevs), nomevs)
         elif (al_equal(head(t0), "g") or al_equal(head(t0), "m")):
             lits = xa_nth_safe(3, t0)
-            return xa_gtyp_type_evars_split(xa_rev_prepend(nth(2, t0), (xa_rev_prepend(lits, rem) if pairp(lits) else rem)), fnevs, nomevs)
+            ninv = (invp if al_truthy(invp) else al_eq(xa_gtyp_inv_mode(nth(1, t0)), sym("strict")))
+            return xa_gtyp_type_evars_split(xa_gtyp_tag_inv_list(nth(2, t0), ninv, (xa_gtyp_tag_inv_list(lits, ninv, rem) if pairp(lits) else rem)), fnevs, nomevs)
         elif al_equal(head(t0), "h"):
             lits = xa_nth_safe(2, t0)
-            return xa_gtyp_type_evars_split((xa_rev_prepend(lits, rem) if pairp(lits) else rem), fnevs, nomevs)
+            return xa_gtyp_type_evars_split((xa_gtyp_tag_inv_list(lits, invp, rem) if pairp(lits) else rem), fnevs, nomevs)
         elif (al_equal(head(t0), "or") or al_equal(head(t0), "values")):
-            return xa_gtyp_type_evars_split(xa_rev_prepend(nth(1, t0), rem), fnevs, nomevs)
+            return xa_gtyp_type_evars_split(xa_gtyp_tag_inv_list(nth(1, t0), invp, rem), fnevs, nomevs)
         elif al_equal(head(t0), "?"):
-            return xa_gtyp_type_evars_split(cons(nth(1, t0), rem), fnevs, nomevs)
+            return xa_gtyp_type_evars_split(cons(cons(nth(1, t0), invp), rem), fnevs, nomevs)
         elif al_equal(head(t0), "u"):
-            return xa_gtyp_type_evars_split(cons(nth(1, t0), cons(nth(2, t0), rem)), fnevs, nomevs)
+            return xa_gtyp_type_evars_split(cons(cons(nth(1, t0), invp), cons(cons(nth(2, t0), invp), rem)), fnevs, nomevs)
         elif al_equal(head(t0), "vn"):
-            return xa_gtyp_type_evars_split(cons(nth(2, t0), rem), fnevs, nomevs)
+            return xa_gtyp_type_evars_split(cons(cons(nth(2, t0), invp), rem), fnevs, nomevs)
         else:
             return xa_gtyp_type_evars_split(rem, fnevs, nomevs)
 
-# Binds every effect variable of `fneff` the parameter-type worklist `pts` mentions to an unknown effect, as an
-# argument of unknown type demands: `'dyn` in a callback's own effect slot, `'ndyn` everywhere else.
-def xa_gtyp_bind_eff_unknown(pts, fneff, emap):
-    sp = xa_gtyp_type_evars_split(pts, None, None)
-    return xa_gtyp_bind_eff_mark(tail(sp), fneff, xa_gtyp_bind_eff_mark(head(sp), fneff, emap, sym("dyn")), sym("ndyn"))
+# Binds every effect variable of `fneff` mentioned in `pts` (under invariant flag `invp`) to an unknown effect,
+# updating `(emap . imap)`: covariant slots mark `'dyn` in `emap`, nominal/strict invariant slots mark `'ndyn` in `imap`.
+def xa_gtyp_bind_eff_unknown_pair(pts, invp, fneff, emap, imap):
+    sp = xa_gtyp_type_evars_split(xa_gtyp_tag_inv_list(pts, invp, None), None, None)
+    return cons(
+        xa_gtyp_bind_eff_mark(head(sp), fneff, emap, sym("dyn")),
+        xa_gtyp_bind_eff_inv_unk(tail(sp), fneff, imap)
+    )
+
+# Reconciles invariant (`imap`) and covariant (`emap`) effect bindings for every callee effect parameter:
+# each invariant binding pins the parameter's exact effect, and any covariant binding must be a sub-effect of it.
+def xa_gtyp_reconcile_eff_maps(fneff, emap, imap):
+    if (fneff is None):
+        return emap
+    else:
+        ev = head(fneff)
+        ihit = xa_avl_get(ev, imap)
+        chit = xa_avl_get(ev, emap)
+        if (ihit is None):
+            return xa_gtyp_reconcile_eff_maps(tail(fneff), emap, imap)
+        elif (al_eq(tail(ihit), sym("ndyn")) or al_eq(tail(ihit), sym("dyn"))):
+            nval = (
+                sym("ndyn")
+                if (al_eq(tail(ihit), sym("ndyn")) or ((not (chit is None)) and al_eq(tail(chit), sym("ndyn"))))
+                else sym("dyn")
+            )
+            return xa_gtyp_reconcile_eff_maps(tail(fneff), xa_avl_put(ev, nval, emap), imap)
+        elif (chit is None):
+            return xa_gtyp_reconcile_eff_maps(tail(fneff), xa_avl_put(ev, tail(ihit), emap), imap)
+        elif (al_eq(tail(chit), sym("dyn")) or al_eq(tail(chit), sym("ndyn"))):
+            if al_truthy(xa_gtyp_eff_definite_p(tail(ihit))):
+                raise RuntimeError(("Type error: effect argument !" + (ev + (" of an invariant type is bound to both " + (xa_gtyp_fmt_eff(tail(ihit)) + " and !dyn")))))
+            else:
+                return xa_gtyp_reconcile_eff_maps(tail(fneff), xa_avl_put(ev, tail(ihit), emap), imap)
+        elif al_truthy(xa_gtyp_eff_sub_p(tail(chit), tail(ihit))):
+            return xa_gtyp_reconcile_eff_maps(tail(fneff), xa_avl_put(ev, tail(ihit), emap), imap)
+        else:
+            raise RuntimeError(("Type error: effect argument !" + (ev + (" of an invariant type is bound to both " + (xa_gtyp_fmt_eff(tail(ihit)) + (" and " + xa_gtyp_fmt_eff(tail(chit))))))))
 
 # Effect variables of `fneff` that no raw parameter type in `rawps` mentions: only the return type publishes
 # them, so no argument can bind them.
@@ -31147,62 +31751,70 @@ def xa_gtyp_eff_at_unknown_p(pt, at):
         return None
 
 # Explicit-worklist matcher binding callee effect parameters `fneff` from instantiated param types and actual arg
-# types. An argument of unknown type binds the variables it meets to an unknown effect (`xa-gtyp-bind-eff-unknown`),
-# and so does an actual effect that still holds a call-site placeholder; the `nil` literal binds nothing.
-def xa_gtyp_bind_eff_work(stk, fneff, subst, emap):
+# types. Each worklist entry carries `(list pt at invp)` so nominal effect arguments and types nested inside a
+# strict invariant container (`(pid M)`) pin exact bindings in `imap`, while covariant callback occurrences collect
+# lower bounds in `emap` checked as sub-effects by `xa-gtyp-reconcile-eff-maps`.
+def xa_gtyp_bind_eff_work(stk, fneff, subst, emap, imap):
     if (stk is None):
-        return emap
+        return xa_gtyp_reconcile_eff_maps(fneff, emap, imap)
     else:
-        pr = head(stk)
+        it = head(stk)
         rem = tail(stk)
-        pt = head(pr)
-        at = xa_gtyp_deref(tail(pr), subst)
+        pt = nth(0, it)
+        at = xa_gtyp_deref(nth(1, it), subst)
+        invp = nth(2, it)
         if ((pt is None) or (pairp(pt) is None) or al_equal(at, "nil") or al_equal(at, "__err__")):
-            return xa_gtyp_bind_eff_work(rem, fneff, subst, emap)
+            return xa_gtyp_bind_eff_work(rem, fneff, subst, emap, imap)
         else:
             tg = head(pt)
             if ((xa_str_in(tg, "eff", "fn", "?", "or") is None) and
                 al_truthy(xa_gtyp_eff_at_unknown_p(pt, at))):
-                return xa_gtyp_bind_eff_work(rem, fneff, subst, xa_gtyp_bind_eff_unknown([pt], fneff, emap))
+                res = xa_gtyp_bind_eff_unknown_pair([pt], invp, fneff, emap, imap)
+                return xa_gtyp_bind_eff_work(rem, fneff, subst, head(res), tail(res))
             elif (pairp(at) and al_equal(head(at), "u")):
-                return xa_gtyp_bind_eff_work(cons(cons(pt, nth(1, at)), cons(cons(pt, nth(2, at)), rem)), fneff, subst, emap)
+                return xa_gtyp_bind_eff_work(cons([pt, nth(1, at), invp], cons([pt, nth(2, at), invp], rem)), fneff, subst, emap, imap)
             elif ((not al_equal(tg, "or")) and al_truthy(xa_gtyp_or_p(at))):
-                return xa_gtyp_bind_eff_work(xa_gtyp_push_one_to_all(pt, nth(1, at), rem), fneff, subst, emap)
+                return xa_gtyp_bind_eff_work(xa_gtyp_push_eff_one_to_all(pt, nth(1, at), invp, rem), fneff, subst, emap, imap)
             elif ((not al_equal(tg, "?")) and pairp(at) and al_equal(head(at), "?")):
-                return xa_gtyp_bind_eff_work(cons(cons(pt, nth(1, at)), rem), fneff, subst, emap)
+                return xa_gtyp_bind_eff_work(cons([pt, nth(1, at), invp], rem), fneff, subst, emap, imap)
             elif al_equal(tg, "fn"):
                 pef = xa_gtyp_fn_eff(pt)
                 atfn = (pairp(at) and al_equal(head(at), "fn"))
                 aef0 = (xa_gtyp_fn_eff(at) if al_truthy(atfn) else None)
                 aef = (None if (pairp(aef0) and al_truthy(xa_gtyp_evars_has_euv_p(nth(2, aef0)))) else aef0)
+                hasp = (xa_gtyp_evars_any_in_p(nth(2, pef), fneff) if (not (pef is None)) else None)
                 emap1 = (
                     xa_gtyp_bind_eff_evars(nth(2, pef), aef, fneff, emap)
-                    if ((not (pef is None)) and al_truthy(xa_gtyp_evars_any_in_p(nth(2, pef), fneff)))
+                    if ((invp is None) and al_truthy(hasp))
                     else emap
                 )
-                emap2 = (
-                    emap1
-                    if al_truthy(atfn)
-                    else xa_gtyp_bind_eff_unknown(cons(nth(2, pt), nth(1, pt)), fneff, emap1)
+                imap1 = (
+                    (
+                        xa_gtyp_bind_eff_evars_k(nth(2, pef), aef, fneff, imap, True)
+                        if (not (aef is None))
+                        else xa_gtyp_bind_eff_inv_unk(nth(2, pef), fneff, imap)
+                    )
+                    if ((not (invp is None)) and al_truthy(hasp))
+                    else imap
                 )
-                s1 = (
-                    xa_gtyp_push_type_pairs(nth(1, pt), nth(1, at), cons(cons(nth(2, pt), nth(2, at)), rem))
-                    if al_truthy(atfn)
-                    else rem
-                )
-                return xa_gtyp_bind_eff_work(s1, fneff, subst, emap2)
+                if al_truthy(atfn):
+                    return xa_gtyp_bind_eff_work(xa_gtyp_push_eff_pairs(nth(1, pt), nth(1, at), invp, cons([nth(2, pt), nth(2, at), invp], rem)), fneff, subst, emap1, imap1)
+                else:
+                    res = xa_gtyp_bind_eff_unknown_pair(cons(nth(2, pt), nth(1, pt)), invp, fneff, emap1, imap1)
+                    return xa_gtyp_bind_eff_work(rem, fneff, subst, head(res), tail(res))
             elif al_equal(tg, "?"):
                 if (pairp(at) and al_equal(head(at), "?")):
-                    return xa_gtyp_bind_eff_work(cons(cons(nth(1, pt), nth(1, at)), rem), fneff, subst, emap)
+                    return xa_gtyp_bind_eff_work(cons([nth(1, pt), nth(1, at), invp], rem), fneff, subst, emap, imap)
                 elif al_equal(at, "nil"):
-                    return xa_gtyp_bind_eff_work(rem, fneff, subst, emap)
+                    return xa_gtyp_bind_eff_work(rem, fneff, subst, emap, imap)
                 else:
-                    return xa_gtyp_bind_eff_work(cons(cons(nth(1, pt), at), rem), fneff, subst, emap)
+                    return xa_gtyp_bind_eff_work(cons([nth(1, pt), at, invp], rem), fneff, subst, emap, imap)
             elif ((al_equal(tg, "g") or al_equal(tg, "m")) and
                 pairp(at) and
                 (al_equal(head(at), "g") or al_equal(head(at), "m")) and
                 al_equal(nth(1, pt), nth(1, at))):
-                return xa_gtyp_bind_eff_work(xa_gtyp_push_type_pairs(nth(2, pt), nth(2, at), rem), fneff, subst, emap)
+                ninv = (invp if al_truthy(invp) else al_eq(xa_gtyp_inv_mode(nth(1, pt)), sym("strict")))
+                return xa_gtyp_bind_eff_work(xa_gtyp_push_eff_pairs(nth(2, pt), nth(2, at), ninv, rem), fneff, subst, emap, imap)
             elif (al_equal(tg, "g") and
                 al_equal(nth(1, pt), "pair") and
                 al_equal(xa_list_len(nth(2, pt)), 2) and
@@ -31210,7 +31822,7 @@ def xa_gtyp_bind_eff_work(stk, fneff, subst, emap):
                 (al_equal(head(at), "g") or al_equal(head(at), "h")) and
                 al_equal(nth(1, at), "list") and
                 pairp(nth(2, at))):
-                return xa_gtyp_bind_eff_work(cons(cons(nth(0, nth(2, pt)), head(nth(2, at))), cons(cons(nth(1, nth(2, pt)), at), rem)), fneff, subst, emap)
+                return xa_gtyp_bind_eff_work(cons([nth(0, nth(2, pt)), head(nth(2, at)), invp], cons([nth(1, nth(2, pt)), at, invp], rem)), fneff, subst, emap, imap)
             elif (al_equal(tg, "g") and
                 al_equal(nth(1, pt), "list") and
                 al_equal(xa_list_len(nth(2, pt)), 1) and
@@ -31218,35 +31830,39 @@ def xa_gtyp_bind_eff_work(stk, fneff, subst, emap):
                 al_equal(head(at), "g") and
                 al_equal(nth(1, at), "pair") and
                 al_equal(xa_list_len(nth(2, at)), 2)):
-                return xa_gtyp_bind_eff_work(cons(cons(head(nth(2, pt)), nth(0, nth(2, at))), cons(cons(pt, nth(1, nth(2, at))), rem)), fneff, subst, emap)
+                return xa_gtyp_bind_eff_work(cons([head(nth(2, pt)), nth(0, nth(2, at)), invp], cons([pt, nth(1, nth(2, at)), invp], rem)), fneff, subst, emap, imap)
             elif (al_equal(tg, "g") and
                 al_equal(nth(1, pt), "tuple") and
                 pairp(nth(2, pt)) and
                 pairp(xa_gtyp_eff_vec_elems(at))):
                 es = xa_gtyp_eff_vec_elems(at)
                 return xa_gtyp_bind_eff_work((
-                    xa_gtyp_push_type_pairs(nth(2, pt), es, rem)
+                    xa_gtyp_push_eff_pairs(nth(2, pt), es, invp, rem)
                     if al_equal(xa_list_len(es), xa_list_len(nth(2, pt)))
-                    else xa_gtyp_push_all_to_one(nth(2, pt), head(es), rem)
-                ), fneff, subst, emap)
+                    else xa_gtyp_push_eff_all_to_one(nth(2, pt), head(es), invp, rem)
+                ), fneff, subst, emap, imap)
             elif (al_equal(tg, "g") and
                 al_truthy(xa_gtyp_eff_seq_tag_p(nth(1, pt))) and
                 al_equal(xa_list_len(nth(2, pt)), 1) and
                 pairp(xa_gtyp_eff_vec_elems(at))):
-                return xa_gtyp_bind_eff_work(xa_gtyp_push_one_to_all(head(nth(2, pt)), xa_gtyp_eff_vec_elems(at), rem), fneff, subst, emap)
+                return xa_gtyp_bind_eff_work(xa_gtyp_push_eff_one_to_all(head(nth(2, pt)), xa_gtyp_eff_vec_elems(at), invp, rem), fneff, subst, emap, imap)
             elif al_equal(tg, "or"):
                 ats = (nth(1, at) if (pairp(at) and al_equal(head(at), "or")) else [at])
-                sel = xa_gtyp_push_eff_or_ors(nth(1, pt), ats, None)
-                return xa_gtyp_bind_eff_work(xa_rev_prepend((xa_gtyp_push_all_to_one(nth(1, pt), at, None) if (sel is None) else sel), rem), fneff, subst, emap)
+                sel = xa_gtyp_push_eff_or_ors(nth(1, pt), ats, invp, None)
+                return xa_gtyp_bind_eff_work(xa_rev_prepend(
+                    (xa_gtyp_push_eff_all_to_one(nth(1, pt), at, invp, None) if (sel is None) else sel),
+                    rem
+                ), fneff, subst, emap, imap)
             elif (al_equal(tg, "values") and pairp(at) and al_equal(head(at), "values")):
-                return xa_gtyp_bind_eff_work(xa_gtyp_push_type_pairs(nth(1, pt), nth(1, at), rem), fneff, subst, emap)
+                return xa_gtyp_bind_eff_work(xa_gtyp_push_eff_pairs(nth(1, pt), nth(1, at), invp, rem), fneff, subst, emap, imap)
             elif al_equal(tg, "vn"):
                 es = xa_gtyp_eff_vec_elems(at)
-                return xa_gtyp_bind_eff_work((rem if (es is None) else xa_gtyp_push_one_to_all(nth(2, pt), es, rem)), fneff, subst, emap)
+                return xa_gtyp_bind_eff_work((rem if (es is None) else xa_gtyp_push_eff_one_to_all(nth(2, pt), es, invp, rem)), fneff, subst, emap, imap)
             elif al_equal(tg, "eff"):
-                return xa_gtyp_bind_eff_work(rem, fneff, subst, (emap if ((at is None) or (xa_gtyp_evars_any_in_p(nth(2, pt), fneff) is None)) else (xa_gtyp_bind_eff_evars_k(nth(2, pt), at, fneff, emap, True) if (pairp(at) and al_equal(head(at), "eff") and (xa_gtyp_evars_has_euv_p(nth(2, at)) is None)) else xa_gtyp_bind_eff_mark(nth(2, pt), fneff, emap, sym("ndyn")))))
+                return xa_gtyp_bind_eff_work(rem, fneff, subst, emap, (imap if ((at is None) or (xa_gtyp_evars_any_in_p(nth(2, pt), fneff) is None)) else (xa_gtyp_bind_eff_evars_k(nth(2, pt), at, fneff, imap, True) if (pairp(at) and al_equal(head(at), "eff") and (xa_gtyp_evars_has_euv_p(nth(2, at)) is None)) else xa_gtyp_bind_eff_inv_unk(nth(2, pt), fneff, imap))))
             else:
-                return xa_gtyp_bind_eff_work(rem, fneff, subst, xa_gtyp_bind_eff_unknown([pt], fneff, emap))
+                res = xa_gtyp_bind_eff_unknown_pair([pt], invp, fneff, emap, imap)
+                return xa_gtyp_bind_eff_work(rem, fneff, subst, head(res), tail(res))
 
 # Instantiates rigid effect parameters `fneff` inside instantiated callee parameter types `iptypes` at a call site.
 def xa_gtyp_inst_eff_ptypes(pts, fneff, acc):
@@ -31328,6 +31944,8 @@ def xa_gtyp_rawt_has_evar_p(stk, efdecl):
                 al_equal(xa_list_len(as_), 2) and
                 al_truthy(xa_proper_list_p(nth(0, as_)))):
                 return xa_gtyp_rawt_has_evar_p(cons(nth(1, as_), xa_rev_prepend(nth(0, as_), rem)), efdecl)
+            elif al_truthy(xa_eff_list_targ_p(t0)):
+                return xa_gtyp_rawt_has_evar_p(xa_rev_prepend(t0, rem), efdecl)
             else:
                 return xa_gtyp_rawt_has_evar_p(xa_rev_prepend(as_, rem), efdecl)
         else:
@@ -31374,7 +31992,7 @@ def xa_gtyp_lam_eff_ty_fold(stk, efdecl, subst, mask, evs):
             return xa_gtyp_lam_eff_ty_fold(rem, efdecl, subst, mask, evs)
         elif (pairp(vt) and al_equal(head(vt), "u")):
             return xa_gtyp_lam_eff_ty_fold(cons(cons(rawp, nth(1, vt)), cons(cons(rawp, nth(2, vt)), rem)), efdecl, subst, mask, evs)
-        elif (not (xa_eff_token_name(rawp) is None)):
+        elif ((not (xa_eff_token_name(rawp) is None)) or al_truthy(xa_eff_list_targ_p(rawp))):
             if (pairp(vt) and al_equal(head(vt), "eff") and (xa_gtyp_evars_has_euv_p(nth(2, vt)) is None)):
                 return xa_gtyp_lam_eff_ty_fold(rem, efdecl, subst, (mask | nth(1, vt)), xa_fncap_union_caps(nth(2, vt), evs))
             else:
@@ -32109,7 +32727,7 @@ def xa_gtyp_call_fn_type(callee, ftype, arg_vals, args_orig, env, state, dyn):
             _sl = xa_gtyp_chk_strict_lam_args(args_orig, fps1, state, dyn1)
             dyn2 = xa_gtyp_refine_lambda_args(callee, args_orig, arg_vals, fps1, env, state, dyn1)
             emap = (
-                xa_gtyp_bind_eff_work(xa_gtyp_push_type_pairs(fps, arg_vals, None), evs, head(dyn2), None)
+                xa_gtyp_bind_eff_work(xa_gtyp_push_eff_pairs(fps, arg_vals, None, None), evs, head(dyn2), None, None)
                 if al_truthy(has_ev)
                 else None
             )
@@ -33193,7 +33811,7 @@ def xa_gtyp_apply_call_val(hn, args_orig, arg_vals0, env, state, dyn):
                         emap = (
                             None
                             if (fneff is None)
-                            else xa_gtyp_bind_ret_only(hn, rawps, fneff, st0, xa_gtyp_bind_eff_work(xa_gtyp_push_type_pairs(iptypes0, arg_vals, None), fneff, head(dyn2), None))
+                            else xa_gtyp_bind_ret_only(hn, rawps, fneff, st0, xa_gtyp_bind_eff_work(xa_gtyp_push_eff_pairs(iptypes0, arg_vals, None, None), fneff, head(dyn2), None, None))
                         )
                         _effok = (
                             True
@@ -33364,7 +33982,7 @@ def xa_gtyp_never_nil_p(tp):
     if stringp(tp):
         return al_or(
             xa_typ_is_struct_p(tp),
-            lambda: xa_str_in(tp, "i64", "f64", "str", "sym", "slice", "pid", "vec", "pvec", "map", "pair", "fn", "future", "i64-vec", "f64-vec", "f32-vec", "i32-vec", "u8-vec")
+            lambda: xa_str_in(tp, "i64", "f64", "str", "sym", "slice", "strbuf", "pid", "vec", "pvec", "map", "pair", "fn", "future", "i64-vec", "f64-vec", "f32-vec", "i32-vec", "u8-vec")
         )
     elif (pairp(tp) is None):
         return None
@@ -47327,16 +47945,16 @@ def xa_fncap_rawt_calls_eff_p(stk):
             else:
                 return None
 
-# Base type names whose values are never callable (numbers, strings, symbols, actor handles, packed vectors).
+# Base type names whose values are never callable (numbers, strings, symbols, actor handles, strbuf, packed vectors).
 def xa_fncap_rawt_scalar_p(s):
     return al_or(
-        xa_str_in(s, "i64", "f64", "f32", "i32", "u8", "bool", "str", "sym", "nil", "slice", "pid"),
+        xa_str_in(s, "i64", "f64", "f32", "i32", "u8", "bool", "str", "sym", "nil", "slice", "strbuf", "pid"),
         lambda: xa_str_in(s, "i64-vec", "f64-vec", "f32-vec", "i32-vec", "u8-vec")
     )
 
 # Collects the effect variables a worklist of raw types passes as NOMINAL effect arguments (the `!e` of
-# `(r (Router !e))`). A function type's own effect slot is skipped: the typed-effect argument checks already
-# cover a callback passed there, while nothing outside the type checker sees a nominal argument.
+# `(r (Router !e))` or `(r (Router (!e !io)))`). A function type's own effect slot is skipped: the typed-effect
+# argument checks already cover a callback passed there, while nothing outside the type checker sees a nominal arg.
 def xa_fncap_rawt_nom_evars(stk, acc):
     if (stk is None):
         return acc
@@ -47352,6 +47970,8 @@ def xa_fncap_rawt_nom_evars(stk, acc):
             ps = xa_nth_safe(1, x)
             r1 = cons(xa_nth_safe(2, x), rem)
             return xa_fncap_rawt_nom_evars((xa_rev_prepend(ps, r1) if al_truthy(xa_proper_list_p(ps)) else r1), acc)
+        elif al_truthy(xa_eff_list_targ_p(x)):
+            return xa_fncap_rawt_nom_evars(xa_rev_prepend(x, rem), acc)
         else:
             return xa_fncap_rawt_nom_evars(xa_rev_prepend(tail(x), rem), acc)
 
@@ -50305,11 +50925,12 @@ def xa_uq_fresh_prod_type(hn, argc):
         return "vec"
     elif (al_truthy(xa_str_in(hn, "make-map", "map")) and al_equal(argc, 0)):
         return "map"
-    elif ((al_equal(argc, 2) and al_equal(hn, "i64-vec-make")) or
+    elif ((al_equal(argc, 2) and al_truthy(xa_str_in(hn, "i64-vec-make", "ffi-read-i64-vec"))) or
         (al_equal(argc, 1) and al_equal(hn, "i64-vec-from-list"))):
         return "i64-vec"
     elif ((al_equal(argc, 1) and al_equal(hn, "f64-vec-from-list")) or
-        (al_equal(argc, 2) and al_truthy(xa_str_in(hn, "f64-vec-add", "f64-vec-mul", "f64-vec-scale")))):
+        (al_equal(argc, 2) and
+            al_truthy(xa_str_in(hn, "f64-vec-add", "f64-vec-mul", "f64-vec-scale", "ffi-read-f64-vec")))):
         return "f64-vec"
     elif ((al_equal(argc, 1) and al_equal(hn, "f32-vec-from-list")) or
         (al_equal(argc, 2) and al_truthy(xa_str_in(hn, "f32-vec-make", "f32-vec-add", "f32-vec-scale")))):
@@ -50318,7 +50939,8 @@ def xa_uq_fresh_prod_type(hn, argc):
         (al_equal(argc, 2) and al_truthy(xa_str_in(hn, "i32-vec-make", "i32-vec-add")))):
         return "i32-vec"
     elif ((al_equal(argc, 1) and al_equal(hn, "u8-vec-from-list")) or
-        (al_equal(argc, 2) and al_equal(hn, "u8-vec-make"))):
+        (al_equal(argc, 2) and
+            al_truthy(xa_str_in(hn, "u8-vec-make", "ffi-read-bytes", "sys-fd-read-bytes")))):
         return "u8-vec"
     else:
         return None

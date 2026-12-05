@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 1286 fns, 0 structs | 150 effectful]
+// [Alien pure view (go) | 1315 fns, 0 structs | 151 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=2, io=9
 package alien
 
@@ -4867,6 +4867,7 @@ func xaeParseTparamsLoop(ps any, nstr any, seen any, acc any) any {
 				base := func() any { if (alLen(low) > 1) { return alSub(low, 1, alLen(low)) }; return "" }()
 				if ((alLen(base) == 0) ||
 					alEqual(base, "pure") ||
+					alEqual(base, "unique") ||
 					alTruthy(xaeCapNameValidP(base)) ||
 					alTruthy(xaeTypeFbipBaseP(base))) {
 					return xaeRaise(alCat("Type error: invalid effect parameter ", raw, " in ", nstr))
@@ -4958,6 +4959,7 @@ func xaeParseFnTparamsLoop(ps any, nstr any, seen any, tpacc any, epacc any, cac
 				base := func() any { if (alLen(low) > 1) { return alSub(low, 1, alLen(low)) }; return "" }()
 				if ((alLen(base) == 0) ||
 					alEqual(base, "pure") ||
+					alEqual(base, "unique") ||
 					alTruthy(xaeCapNameValidP(base)) ||
 					alTruthy(xaeTypeFbipBaseP(base))) {
 					return xaeRaise(alCat("Type error: invalid effect parameter ", raw, " in ", nstr))
@@ -8175,6 +8177,8 @@ func xaeTraitMethodRec(ms any, nm string) any {
 		return nil
 	} else if alEqual(alAt(alHead(ms), 0), nm) {
 		return alHead(ms)
+	} else if alEqual(xaeBaseName(alAt(alHead(ms), 0)), xaeBaseName(nm)) {
+		return alHead(ms)
 	} else {
 		return xaeTraitMethodRec(alTail(ms), nm)
 	}
@@ -8330,8 +8334,8 @@ func xaeParseTraitHdr(hdr any, smap any) any {
 		} else if alTruthy(xaeKnownTypeSymP(alHead(alTail(hdr)))) {
 			return xaeRaise(alCat("Trait error: invalid type parameter ", tplow, " in trait ", low))
 		} else if (alTruthy(xaeSymBangP(alHead(hdr))) ||
-			alTruthy(xaeKnownTypeSymP(alHead(hdr))) ||
-			(stringFind(raw, "/", 0) >= 0)) {
+			alTruthy(xaeKnownTypeSymP(alSym(xaeBaseName(low)))) ||
+			(!alTruthy(xaeQualNameOkP(low)))) {
 			return xaeRaise(alCat("Trait error: invalid trait name ", low))
 		} else if (!(xaeLookupTrait(low, smap) == nil)) {
 			return xaeRaise(alCat("Trait error: duplicate trait ", low))
@@ -8428,7 +8432,7 @@ func xaeParseTraitMethod(msig any, tname string, tp string, seen any, smap any) 
 		ctrs := func() any { if alTruthy(hasEff) { return alTail(tail) }; return tail }()
 		tpset := xaeTparamSet([]any{tp}, map[any]any{})
 		owner := xaeTraitOfMethod(mlow, smap)
-		if ((alLen(mraw) == 0) || (stringFind(mraw, "/", 0) >= 0) || alTruthy(xaeSymBangP(alHead(msig)))) {
+		if ((alLen(mraw) == 0) || (!alTruthy(xaeQualNameOkP(mlow))) || alTruthy(xaeSymBangP(alHead(msig)))) {
 			return xaeRaise(alCat("Trait error: invalid method name ", mlow, " in trait ", tname))
 		} else if alHas(seen, mlow) {
 			return xaeRaise(alCat("Trait error: duplicate method ", mlow, " in trait ", tname))
@@ -8501,8 +8505,13 @@ func xaeTraitChkFree(ms any, tname string, genv any) any {
 		return true
 	} else {
 		mlow := alAt(alHead(ms), 0)
+		mbase := xaeBaseName(mlow)
 		v := alMapGetOr(xaeGenvBindings(genv), alSym(mlow), xaeUnboundSentinel)
-		if (alTruthy(xaeMacReservedP(mlow)) ||
+		bv := alMapGetOr(xaeGenvBindings(genv), alSym(mbase), xaeUnboundSentinel)
+		if (alTruthy(xaeMacReservedP(mbase)) ||
+			(alTruthy(functionp(bv)) &&
+				(!(alEq(bv, xaeUnboundSentinel))) &&
+				alEq(alAt(bv(), 0), alSym("xae-builtin"))) ||
 			(alTruthy(functionp(v)) &&
 				(!(alEq(v, xaeUnboundSentinel))) &&
 				alEq(alAt(v(), 0), alSym("xae-builtin")))) {
@@ -8512,6 +8521,19 @@ func xaeTraitChkFree(ms any, tname string, genv any) any {
 		} else {
 			return xaeTraitChkFree(alTail(ms), tname, genv)
 		}
+	}
+}
+
+// Fails closed when a trait method is not owned by the module declaring the trait: module flattening qualifies
+// every method of a trait declared inside `(module m ...)` with that module, so a method naming another one
+// could only come from a forged flattened form.
+func xaeTraitChkMethodMods(ms any, tname string) bool {
+	if (!pairp(ms)) {
+		return true
+	} else if alEqual(xaeNameMod(alAt(alHead(ms), 0)), xaeNameMod(tname)) {
+		return xaeTraitChkMethodMods(alTail(ms), tname)
+	} else {
+		return xaeRaise(alCat("Trait error: method ", alAt(alHead(ms), 0), " of trait ", tname, " is not owned by the module declaring the trait"))
 	}
 }
 
@@ -8527,6 +8549,7 @@ func xaeEvalTrait(args any, genv any) (any, any) {
 			return xaeRaise(alCat("Trait error: trait ", tname, " declares no methods"))
 		} else {
 			ms := xaeParseTraitMethods(alTail(args), tname, tp, map[any]any{}, smap, nil)
+			_mm := xaeTraitChkMethodMods(ms, tname)
 			_fr := xaeTraitChkFree(ms, tname, genv)
 			g1 := xaeGenvWithStructs(
 				genv,
@@ -8844,7 +8867,7 @@ func xaeImplBuildMethod(dform any, rec any, tname string, ty string, tysym any, 
 		mlow := alAt(rec, 0)
 		if ((!symbolp(hdr)) || (hdr == nil)) {
 			return xaeRaise(alCat("Impl error: impl method of trait ", tname, " for ", ty, " must have a plain name"))
-		} else if (!(alEqual(stringDowncase(alStr(hdr)), mlow))) {
+		} else if (!(alEqual(xaeBaseName(stringDowncase(alStr(hdr))), xaeBaseName(mlow)))) {
 			return xaeRaise(alCat("Impl error: expected method ", mlow, " of trait ", tname))
 		} else if alTruthy(xaeParamsBindResultP(params)) {
 			return xaeRaise(alCat("Impl error: method ", mlow, " of trait ", tname, " for ", ty, " may not name a parameter result (result names the return value in contracts)"))
@@ -8924,7 +8947,7 @@ func xaeImplMethodsLoop(dfs any, trec any, tname string, ty string, tysym any, t
 		return xaeRaise(alCat("Impl error: malformed impl of trait ", tname, " for ", ty))
 	} else {
 		dform := alHead(dfs)
-		mnm := func() any {
+		mraw := func() any {
 			if (pairp(dform) &&
 				pairp(alTail(dform)) &&
 				symbolp(alHead(alTail(dform))) &&
@@ -8934,11 +8957,12 @@ func xaeImplMethodsLoop(dfs any, trec any, tname string, ty string, tysym any, t
 				return ""
 			}
 		}()
-		rec := func() any { if alEqual(mnm, "") { return nil }; return xaeTraitMethodRec(alAt(trec, 2), mnm) }()
-		if alEqual(mnm, "") {
+		rec := func() any { if alEqual(mraw, "") { return nil }; return xaeTraitMethodRec(alAt(trec, 2), mraw) }()
+		mnm := func() any { if (rec == nil) { return mraw }; return alAt(rec, 0) }()
+		if alEqual(mraw, "") {
 			return xaeRaise(alCat("Impl error: malformed method clause in impl of trait ", tname, " for ", ty))
 		} else if (rec == nil) {
-			return xaeRaise(alCat("Impl error: trait ", tname, " has no method ", mnm))
+			return xaeRaise(alCat("Impl error: trait ", tname, " has no method ", mraw))
 		} else if alHas(acc, alSym(mnm)) {
 			return xaeRaise(alCat("Impl error: duplicate method ", mnm, " in impl of trait ", tname, " for ", ty))
 		} else {
@@ -9515,9 +9539,12 @@ func xaeXatSanitize(s string) string {
 	return xaeXatSanitizeLoop(low, 0, alLen(low), "")
 }
 
-// Builds the impl helper name `__xat_impl_<trait>_<type>_<method>` an impl method is also bound to.
+// Builds the impl helper name `__xat_impl_<trait>_<type>_<method>` an impl method is also bound to. The method
+// component is the trait's base name: a trait declared inside `(module m ...)` names its methods `m/cmp` and an
+// impl written in another module defines them under its own prefix, while both describe the one method `cmp`
+// of the one trait `m/Ord`, whose qualified name already keeps the helper apart from every other trait's.
 func xaeXatImplName(tr string, ty string, m string) string {
-	return alCat("__xat_impl_", xaeXatSanitize(tr), "_", xaeXatSanitize(ty), "_", xaeXatSanitize(m))
+	return alCat("__xat_impl_", xaeXatSanitize(tr), "_", xaeXatSanitize(ty), "_", xaeXatSanitize(xaeBaseName(m)))
 }
 
 // Last start index of `pat` in `s`, or -1: the split point of a `<fn>__xat_<type>` specialization name.
@@ -14367,6 +14394,45 @@ func xaeModLastSlash(s string, i int64, last int64) int64 {
 	}
 }
 
+// Base name of a possibly module-qualified lowercase name: everything after the last `/`. A trait declared
+// inside `(module m ...)` is named `m/Ord` and its methods `m/cmp`, while the one method they describe, and
+// every generated helper name derived from it, keeps the base name `cmp`.
+func xaeBaseName(nm string) string {
+	sl := xaeModLastSlash(nm, 0, -1)
+	if (sl < 0) {
+		return nm
+	} else {
+		return alSub(nm, alWrap((sl + 1)), alLen(nm))
+	}
+}
+
+// Module a qualified lowercase name belongs to, or nil for an unqualified one.
+func xaeNameMod(nm string) any {
+	sl := xaeModLastSlash(nm, 0, -1)
+	if (sl <= 0) {
+		return nil
+	} else {
+		return alSub(nm, 0, sl)
+	}
+}
+
+// Tests whether a declared trait or trait-method name is a plain name, or the `mod/name` form module flattening
+// gives a declaration written inside `(module ...)`: a valid module name, one `/`, and a non-empty base name.
+func xaeQualNameOkP(nm string) bool {
+	sl := xaeModLastSlash(nm, 0, -1)
+	if (alLen(nm) == 0) {
+		return nil
+	} else if (sl < 0) {
+		return true
+	} else if ((sl == 0) || (sl == alWrap((alLen(nm) - 1)))) {
+		return nil
+	} else if (stringFind(alSub(nm, 0, sl), "/", 0) >= 0) {
+		return nil
+	} else {
+		return xaeModValidNameP(alSub(nm, 0, sl))
+	}
+}
+
 // Fast-path check testing whether a top-level form list contains any module or import declarations.
 func xaeModHasFormsP(forms []any) bool {
 	if (forms == nil) {
@@ -14809,8 +14875,22 @@ func xaeModScanBody(fieldTypes any, modExptyps any, body any, mname any, exps an
 				}
 			} else if alEqual(hn, "defvar") {
 				return xaeRaise("Pure error: Alien is strictly pure; defvar is not supported")
-			} else if (alEqual(hn, "trait") || alEqual(hn, "impl")) {
-				return xaeRaise("Trait error: trait and impl declarations must appear outside (module ...)")
+			} else if alEqual(hn, "trait") {
+				return xaeModScanBody(
+					fieldTypes,
+					modExptyps,
+					alTail(body),
+					mname,
+					exps,
+					xaeModAddTraitDefs(
+						alCons(xaeModTraitDeclName(f, mname), xaeModTraitMethodNames(alTail(alTail(f)), mname, nil)),
+						defmap,
+					),
+					typmap,
+					adtset,
+				)
+			} else if alEqual(hn, "impl") {
+				return xaeModScanBody(fieldTypes, modExptyps, alTail(body), mname, exps, defmap, typmap, adtset)
 			} else if (alEqual(hn, "struct") || alEqual(hn, "defstruct")) {
 				if (!pairp(alTail(f))) {
 					return xaeRaise(alCat("Module error: invalid struct in module ", mname))
@@ -14862,6 +14942,79 @@ func xaeModScanBody(fieldTypes any, modExptyps any, body any, mname any, exps an
 		} else {
 			return xaeModScanBody(fieldTypes, modExptyps, alTail(body), mname, exps, defmap, typmap, adtset)
 		}
+	}
+}
+
+// Lowercase name of a `(trait (Name a) ...)` declaration inside a module, rejecting a hand-written `/`.
+func xaeModTraitDeclName(f any, mname string) string {
+	hdr := func() any { if pairp(alTail(f)) { return alHead(alTail(f)) }; return nil }()
+	if (pairp(hdr) && symbolp(alHead(hdr)) && (!(alHead(hdr) == nil))) {
+		return xaeModCheckNoSlashSym(alHead(hdr), alCat("trait in module ", mname))
+	} else {
+		return xaeRaise(alCat("Trait error: expected (trait (Name a) (method ((x a) ...) -> T) ...) in module ", mname))
+	}
+}
+
+// Lowercase method names a module trait declares, each a member of the module callable as `m/<method>`; a
+// malformed method is left for the trait validator to report.
+func xaeModTraitMethodNames(ms any, mname string, acc XaeStrList) XaeStrList {
+	if (!pairp(ms)) {
+		return reverse(acc)
+	} else {
+		m := alHead(ms)
+		mh := func() any { if pairp(m) { return alHead(m) }; return nil }()
+		return xaeModTraitMethodNames(
+			alTail(ms),
+			mname,
+			func() any { if (symbolp(mh) && (!(mh == nil))) { return alCons(xaeModCheckNoSlashSym(mh, alCat("trait method in module ", mname)), acc) }; return acc }(),
+		)
+	}
+}
+
+// Registers a module trait and its methods in the module definition table, so they are qualified, exported,
+// kept private and imported exactly as the module's functions and types are.
+func xaeModAddTraitDefs(names XaeStrList, defmap XaeStrSet) XaeStrSet {
+	if (names == nil) {
+		return defmap
+	} else {
+		return xaeModAddTraitDefs(alTail(names), alPut(defmap, alHead(names), true))
+	}
+}
+
+// Maps each trait a module declares to its method names, so `(export Ord)` exports the trait's methods with it.
+func xaeModTraitExpMap(body []any, mname string, acc any) any {
+	if (body == nil) {
+		return acc
+	} else {
+		f := alHead(body)
+		if (pairp(f) &&
+			symbolp(alHead(f)) &&
+			alEqual(stringDowncase(alStr(alHead(f))), "trait") &&
+			pairp(alTail(f))) {
+			return xaeModTraitExpMap(
+				alTail(body),
+				mname,
+				alPut(acc, xaeModTraitDeclName(f, mname), xaeModTraitMethodNames(alTail(alTail(f)), mname, nil)),
+			)
+		} else {
+			return xaeModTraitExpMap(alTail(body), mname, acc)
+		}
+	}
+}
+
+// Extends an export list with the methods of every exported trait: exporting a trait exports the interface it
+// declares, while an unexported trait and its methods stay private to the module.
+func xaeModAddTraitExports(exps XaeStrList, tmap any, acc XaeStrList) XaeStrList {
+	if (exps == nil) {
+		return reverse(acc)
+	} else {
+		e := alHead(exps)
+		ms := alGet(tmap, e)
+		return xaeModAddTraitExports(
+			alTail(exps),
+			tmap,
+			func() any { if (ms == nil) { return alCons(e, acc) }; return xaeRevOnto(reverse(ms), alCons(e, acc)) }(),
+		)
 	}
 }
 
@@ -14926,7 +15079,12 @@ func xaeModCollectLoop(outerTypes any, modExptyps any, forms any, modmap any, to
 							localTypes,
 							map[any]any{},
 						)
-						expmap := xaeModVerifyExports(alAt(sc, 0), alAt(sc, 1), mname, map[any]any{})
+						exps := xaeModAddTraitExports(
+							alAt(sc, 0),
+							xaeModTraitExpMap(alTail(alTail(f)), mname, map[any]any{}),
+							nil,
+						)
+						expmap := xaeModVerifyExports(exps, alAt(sc, 1), mname, map[any]any{})
 						mrec := []any{
 							expmap,
 							alAt(sc, 1),
@@ -17585,7 +17743,7 @@ func xaeModRwDefForm(f any, env any) any {
 	fnm := alAt(hinfo, 0)
 	tpset := alAt(hinfo, 2)
 	nfnm := func() any { if (curmod == nil) { return fnm }; return alSym(alCat(curmod, "/", stringDowncase(alStr(fnm)))) }()
-	nhdr := func() any { if pairp(hdr) { return alCons(nfnm, alTail(hdr)) }; return nfnm }()
+	nhdr := func() any { if pairp(hdr) { return alCons(nfnm, alTail(xaeModRwDefHdrCons(hdr, env))) }; return nfnm }()
 	env1 := xaeModEnvWithTpset(env, tpset)
 	pr := xaeModRwParams(nth(2, f), map[any]any{}, env1)
 	nparams := alHead(pr)
@@ -17700,14 +17858,280 @@ func xaeModRwDefCopy(f any, env any) any {
 	}
 }
 
-// Flattens modules and imports into top-level qualified forms, emitting macro-time helper copies and __xa_mod_top wrappers.
-func xaeModRwTopList(outerTypes any, forms any, env any, stk any, acc any) any {
+// Qualifies the name a `trait` declaration binds inside a module (`Ord` -> `m/Ord`). A declared name is a
+// binder, never a reference, so a `/` written by hand is rejected with the trait pass's own diagnostic: a
+// qualified binder would otherwise claim a name another module owns.
+func xaeModRwTraitName(s any, curmod any) any {
+	nm := stringDowncase(alStr(s))
+	if (stringFind(nm, "/", 0) >= 0) {
+		return xaeRaise(alCat("Trait error: invalid trait name ", nm))
+	} else if (curmod == nil) {
+		return alSym(nm)
+	} else {
+		return alSym(alCat(curmod, "/", nm))
+	}
+}
+
+// Qualifies a method name a `trait` or `impl` block declares inside a module (`cmp` -> `m/cmp`). An impl of
+// another module's trait defines its methods under the module writing it, which is what keeps each impl body
+// with the privacy of its own module; a `/` written by hand is rejected as in a trait declaration.
+func xaeModRwMethodName(s any, curmod any, tdisp string) any {
+	nm := stringDowncase(alStr(s))
+	if (stringFind(nm, "/", 0) >= 0) {
+		return xaeRaise(alCat("Trait error: invalid method name ", nm, " in trait ", tdisp))
+	} else if (curmod == nil) {
+		return alSym(nm)
+	} else {
+		return alSym(alCat(curmod, "/", nm))
+	}
+}
+
+// Qualifies the `requires` / `ensures` / `decreases` clauses of a trait method signature (no body follows them,
+// so unlike a function's contracts every remaining clause is one).
+func xaeModRwTraitCtrs(cs any, lex any, env any, acc any) any {
+	if (!pairp(cs)) {
+		return reverse(acc)
+	} else {
+		c := alHead(cs)
+		if (pairp(c) && symbolp(alHead(c)) && alTruthy(xaeProperListP(c))) {
+			elex := func() any { if alEqual(stringDowncase(alStr(alHead(c))), "ensures") { return alPut(lex, "result", true) }; return lex }()
+			return xaeModRwTraitCtrs(
+				alTail(cs),
+				lex,
+				env,
+				alCons(alCons(alHead(c), xaeModRwExprs(alTail(c), elex, env)), acc),
+			)
+		} else {
+			return xaeModRwTraitCtrs(alTail(cs), lex, env, alCons(c, acc))
+		}
+	}
+}
+
+// Qualifies the `-> R [!eff] [contracts ...]` tail of one trait method signature, leaving a malformed tail for
+// the trait validator to report.
+func xaeModRwTraitMsig(rest any, lex any, tpset any, env any) any {
+	if (!(pairp(rest) &&
+		symbolp(alHead(rest)) &&
+		(!(alHead(rest) == nil)) &&
+		alEqual(stringDowncase(alStr(alHead(rest))), "->") &&
+		pairp(alTail(rest)))) {
+		return rest
+	} else {
+		nret := xaeModRwType(alHead(alTail(rest)), tpset, env)
+		tail := alTail(alTail(rest))
+		has := alAnd(pairp(tail), func() any { return xaeTraitCapFormP(alHead(tail)) })
+		ctrs := xaeModRwTraitCtrs(
+			func() any { if alTruthy(has) { return alTail(tail) }; return tail }(),
+			lex,
+			env,
+			nil,
+		)
+		wcap := func() any { if alTruthy(has) { return alCons(alHead(tail), ctrs) }; return ctrs }()
+		return alCons(alHead(rest), alCons(nret, wcap))
+	}
+}
+
+// Qualifies one `(m ((x a) ...) -> R ...)` trait method declaration: its name becomes a member of the enclosing
+// module and every type and contract expression is resolved in the module's scope.
+func xaeModRwTraitMethod(m any, curmod any, tpset any, env any, tdisp string) any {
+	if (!(pairp(m) &&
+		symbolp(alHead(m)) &&
+		(!(alHead(m) == nil)) &&
+		alTruthy(xaeProperListP(m)) &&
+		pairp(alTail(m)))) {
+		return m
+	} else {
+		nm := xaeModRwMethodName(alHead(m), curmod, tdisp)
+		env1 := xaeModEnvWithTpset(env, tpset)
+		pr := xaeModRwParams(alHead(alTail(m)), map[any]any{}, env1)
+		nsig := xaeModRwTraitMsig(alTail(alTail(m)), alTail(pr), tpset, env1)
+		return alCons(nm, alCons(alHead(pr), nsig))
+	}
+}
+
+// Qualifies every method declaration of one trait.
+func xaeModRwTraitMethods(ms any, curmod any, tpset any, env any, tdisp string, acc any) any {
+	if (!pairp(ms)) {
+		return reverse(acc)
+	} else {
+		return xaeModRwTraitMethods(
+			alTail(ms),
+			curmod,
+			tpset,
+			env,
+			tdisp,
+			alCons(xaeModRwTraitMethod(alHead(ms), curmod, tpset, env, tdisp), acc),
+		)
+	}
+}
+
+// Qualifies a `(trait (Name a) ...)` declaration written inside `(module m ...)`: the trait becomes `m/Name`
+// and each method `m/<method>`, the names an importer of `m` reaches them by, so a trait is exported, kept
+// private and aliased exactly as a struct or a function of the same module is.
+func xaeModRwTraitForm(f any, env any) any {
+	curmod := alAt(env, 0)
+	hdr := func() any { if pairp(alTail(f)) { return alHead(alTail(f)) }; return nil }()
+	if (!(alTruthy(xaeProperListP(f)) &&
+		pairp(hdr) &&
+		alTruthy(xaeProperListP(hdr)) &&
+		symbolp(alHead(hdr)) &&
+		(!(alHead(hdr) == nil)))) {
+		return xaeRaise("Trait error: expected (trait (Name a) (method ((x a) ...) -> T) ...)")
+	} else {
+		tdisp := stringDowncase(alStr(alHead(hdr)))
+		nname := xaeModRwTraitName(alHead(hdr), curmod)
+		tpset := xaeModTpSet(alTail(hdr), map[any]any{})
+		nms := xaeModRwTraitMethods(alTail(alTail(f)), curmod, tpset, env, tdisp, nil)
+		return alCons(alHead(f), alCons(alCons(nname, alTail(hdr)), nms))
+	}
+}
+
+// Collects the type-parameter names of a `(Name a)` trait header, so the trait's own type parameter stays
+// unqualified in every method signature.
+func xaeModTpSet(ps any, acc XaeStrSet) XaeStrSet {
+	if (!pairp(ps)) {
+		return acc
+	} else {
+		return xaeModTpSet(
+			alTail(ps),
+			func() any { if (symbolp(alHead(ps)) && (!(alHead(ps) == nil))) { return alPut(acc, stringDowncase(alStr(alHead(ps))), true) }; return acc }(),
+		)
+	}
+}
+
+// Qualifies one `(def method ((x T) ...) -> R body)` of an impl block: the method name is qualified by the
+// module writing the impl, and its signature, contracts and body are resolved in that module's scope.
+func xaeModRwImplMethod(d any, curmod any, env any, tdisp string) any {
+	if (!(pairp(d) &&
+		symbolp(alHead(d)) &&
+		alTruthy(xaeProperListP(d)) &&
+		alTruthy(xaeImplDefHeadP(alHead(d))) &&
+		pairp(alTail(d)) &&
+		symbolp(alHead(alTail(d))) &&
+		(!(alHead(alTail(d)) == nil)) &&
+		pairp(alTail(alTail(d))))) {
+		return d
+	} else {
+		nm := xaeModRwMethodName(alHead(alTail(d)), curmod, tdisp)
+		pr := xaeModRwParams(nth(2, d), map[any]any{}, env)
+		lex := alTail(pr)
+		after := alTail(alTail(alTail(d)))
+		hasret := (pairp(after) &&
+			symbolp(alHead(after)) &&
+			(!(alHead(after) == nil)) &&
+			alEqual(stringDowncase(alStr(alHead(after))), "->"))
+		nret := func() any { if alTruthy(hasret) { return xaeModRwRetSig(alHead(alTail(after)), lex, env) }; return nil }()
+		after1 := func() any { if alTruthy(hasret) { return alTail(alTail(after)) }; return after }()
+		hascap := alAnd(
+			pairp(after1),
+			func() any {
+				return alAnd(pairp(alTail(after1)), func() any { return xaeTraitCapFormP(alHead(after1)) })
+			},
+		)
+		rawcap := func() any { if alTruthy(hascap) { return alHead(after1) }; return nil }()
+		rem := func() any { if alTruthy(hascap) { return alTail(after1) }; return after1 }()
+		nbody := xaeModRwContractsBody(rem, lex, env, nil)
+		withcap := func() any { if alTruthy(hascap) { return alCons(rawcap, nbody) }; return nbody }()
+		nrest := func() any { if alTruthy(hasret) { return alCons(alSym("->"), alCons(nret, withcap)) }; return withcap }()
+		return alCons(alHead(d), alCons(nm, alCons(alHead(pr), nrest)))
+	}
+}
+
+// Qualifies every method of one impl block.
+func xaeModRwImplMethods(ds any, curmod any, env any, tdisp string, acc any) any {
+	if (!pairp(ds)) {
+		return reverse(acc)
+	} else {
+		return xaeModRwImplMethods(
+			alTail(ds),
+			curmod,
+			env,
+			tdisp,
+			alCons(xaeModRwImplMethod(alHead(ds), curmod, env, tdisp), acc),
+		)
+	}
+}
+
+// Qualifies an `(impl (Trait Type) ...)` declaration: the trait name resolves through the module's own
+// declarations and imports to the one canonical identity `m/Trait` (rejecting a trait module `m` keeps
+// private), and the target type through the same type scope every signature uses, so one `(trait, type)` pair
+// names one impl across the whole program wherever either side was declared.
+func xaeModRwImplForm(f any, env any) any {
+	curmod := alAt(env, 0)
+	hdr := func() any { if pairp(alTail(f)) { return alHead(alTail(f)) }; return nil }()
+	if (!(alTruthy(xaeProperListP(f)) &&
+		pairp(hdr) &&
+		(xaeProperListLenLoop(hdr, 0) == 2) &&
+		symbolp(alHead(hdr)) &&
+		(!(alHead(hdr) == nil)))) {
+		return xaeRaise("Impl error: expected (impl (Trait Type) (def method ((x Type) ...) -> R body ...) ...)")
+	} else {
+		tdisp := stringDowncase(alStr(alHead(hdr)))
+		ntr := xaeModRwSym(alHead(hdr), map[any]any{}, nil, env)
+		nty := xaeModRwType(alHead(alTail(hdr)), map[any]any{}, env)
+		nds := xaeModRwImplMethods(alTail(alTail(f)), curmod, env, tdisp, nil)
+		return alCons(alHead(f), alCons([]any{ntr, nty}, nds))
+	}
+}
+
+// Resolves the trait names of one `(a Ord ...)` constrained type parameter of a def header in the module's
+// scope, so a generic constrained by a module trait names the one canonical trait `m/Ord`.
+func xaeModRwHdrTnames(ts any, env any, acc any) any {
+	if (ts == nil) {
+		return reverse(acc)
+	} else if (!pairp(ts)) {
+		return xaeRevOnto(acc, ts)
+	} else {
+		return xaeModRwHdrTnames(
+			alTail(ts),
+			env,
+			alCons(func() any { if (symbolp(alHead(ts)) && (!(alHead(ts) == nil))) { return xaeModRwSym(alHead(ts), map[any]any{}, nil, env) }; return alHead(ts) }(), acc),
+		)
+	}
+}
+
+// Resolves the trait constraints of one header type parameter, leaving a plain or malformed one untouched.
+func xaeModRwHdrTcon(p any, env any) any {
+	if (pairp(p) &&
+		alTruthy(xaeProperListP(p)) &&
+		symbolp(alHead(p)) &&
+		(!(alHead(p) == nil)) &&
+		pairp(alTail(p))) {
+		return alCons(alHead(p), xaeModRwHdrTnames(alTail(p), env, nil))
+	} else {
+		return p
+	}
+}
+
+// Resolves every trait constraint of a `(f (a Ord) !e)` generic header; a plain `f` header has none.
+func xaeModRwHdrTcons(ps any, env any, acc any) any {
+	if (ps == nil) {
+		return reverse(acc)
+	} else if (!pairp(ps)) {
+		return xaeRevOnto(acc, ps)
+	} else {
+		return xaeModRwHdrTcons(alTail(ps), env, alCons(xaeModRwHdrTcon(alHead(ps), env), acc))
+	}
+}
+
+// Resolves the trait constraints of a definition header before it is qualified.
+func xaeModRwDefHdrCons(hdr any, env any) any {
+	if (pairp(hdr) && alTruthy(xaeProperListP(hdr)) && symbolp(alHead(hdr)) && (!(alHead(hdr) == nil))) {
+		return alCons(alHead(hdr), xaeModRwHdrTcons(alTail(hdr), env, nil))
+	} else {
+		return hdr
+	}
+}
+
+// Flattens modules and imports into top-level qualified forms, returning `(rewritten-forms . top-unqual)` so trait
+// checks can reject unqualified top-level imports colliding with trait methods (including macro-generated traits).
+func xaeModRwTopListU(outerTypes any, forms any, env any, stk any, acc any) any {
 	if (forms == nil) {
 		if (stk == nil) {
-			return reverse(acc)
+			return alCons(reverse(acc), alAt(env, 4))
 		} else {
 			top := alHead(stk)
-			return xaeModRwTopList(outerTypes, alTail(top), alHead(top), alTail(stk), acc)
+			return xaeModRwTopListU(outerTypes, alTail(top), alHead(top), alTail(stk), acc)
 		}
 	} else {
 		f := alHead(forms)
@@ -17731,7 +18155,7 @@ func xaeModRwTopList(outerTypes any, forms any, env any, stk any, acc any) any {
 					alHead(mfl),
 					func() any { if (alLen(alHead(mfl)) == 0) { return map[any]any{} }; return xaeMflCopyset(alTail(alTail(f)), alHead(mfl), map[any]any{}) }(),
 				}
-				return xaeModRwTopList(
+				return xaeModRwTopListU(
 					outerTypes,
 					alTail(alTail(f)),
 					menv,
@@ -17753,19 +18177,19 @@ func xaeModRwTopList(outerTypes any, forms any, env any, stk any, acc any) any {
 					alAt(env, 9),
 					alAt(env, 10),
 				}
-				return xaeModRwTopList(outerTypes, alTail(forms), nenv, stk, acc)
+				return xaeModRwTopListU(outerTypes, alTail(forms), nenv, stk, acc)
 			} else if alEqual(hn, "export") {
 				if (curmod == nil) {
-					return xaeModRwTopList(outerTypes, alTail(forms), env, stk, alCons(f, acc))
+					return xaeModRwTopListU(outerTypes, alTail(forms), env, stk, alCons(f, acc))
 				} else {
-					return xaeModRwTopList(outerTypes, alTail(forms), env, stk, acc)
+					return xaeModRwTopListU(outerTypes, alTail(forms), env, stk, acc)
 				}
 			} else if (alEqual(hn, "def") ||
 				alEqual(hn, "def-") ||
 				alEqual(hn, "defun") ||
 				alEqual(hn, "defun-local")) {
 				cp := xaeModRwDefCopy(f, env)
-				return xaeModRwTopList(
+				return xaeModRwTopListU(
 					outerTypes,
 					alTail(forms),
 					env,
@@ -17784,7 +18208,7 @@ func xaeModRwTopList(outerTypes any, forms any, env any, stk any, acc any) any {
 					mlex := xaeMacBindPs(ps, map[any]any{})
 					menv2 := func() any { if ((curmod == nil) && (alLen(alAt(env, 4)) == 0) && (alLen(alAt(env, 5)) == 0)) { return env }; return xaeModEnvMt(env) }()
 					nbody := xaeModRwExprs(alTail(alTail(alTail(f))), mlex, menv2)
-					return xaeModRwTopList(
+					return xaeModRwTopListU(
 						outerTypes,
 						alTail(forms),
 						env,
@@ -17802,7 +18226,7 @@ func xaeModRwTopList(outerTypes any, forms any, env any, stk any, acc any) any {
 				_fchk := xaeValidateFields(fields, "Struct error", qname, map[any]any{})
 				nhdr := xaeModRwTopHdr(alHead(alTail(f)), curmod)
 				nfs := xaeModRwStructFields(fields, tpset, env, nil)
-				return xaeModRwTopList(
+				return xaeModRwTopListU(
 					outerTypes,
 					alTail(forms),
 					env,
@@ -17814,7 +18238,7 @@ func xaeModRwTopList(outerTypes any, forms any, env any, stk any, acc any) any {
 				tpset := xaeTparamSet(alAt(hinfo, 2), map[any]any{})
 				nhdr := xaeModRwTopHdr(alHead(alTail(f)), curmod)
 				nvs := xaeModRwDataVars(alTail(alTail(f)), curmod, tpset, env, nil)
-				return xaeModRwTopList(
+				return xaeModRwTopListU(
 					outerTypes,
 					alTail(forms),
 					env,
@@ -17829,7 +18253,7 @@ func xaeModRwTopList(outerTypes any, forms any, env any, stk any, acc any) any {
 					tpset := xaeTparamSet(alAt(hinfo, 2), map[any]any{})
 					nhdr := xaeModRwTopHdr(alHead(alTail(f)), curmod)
 					nrhs := xaeModRwType(nth(2, f), tpset, env)
-					return xaeModRwTopList(
+					return xaeModRwTopListU(
 						outerTypes,
 						alTail(forms),
 						env,
@@ -17839,17 +18263,46 @@ func xaeModRwTopList(outerTypes any, forms any, env any, stk any, acc any) any {
 				}
 			} else if alEqual(hn, "defvar") {
 				return xaeRaise("Pure error: Alien is strictly pure; defvar is not supported")
-			} else if (alEqual(hn, "trait") || alEqual(hn, "impl")) {
-				return xaeModRwTopList(outerTypes, alTail(forms), env, stk, alCons(f, acc))
+			} else if alEqual(hn, "trait") {
+				return xaeModRwTopListU(outerTypes, alTail(forms), env, stk, alCons(xaeModRwTraitForm(f, env), acc))
+			} else if alEqual(hn, "impl") {
+				return xaeModRwTopListU(outerTypes, alTail(forms), env, stk, alCons(xaeModRwImplForm(f, env), acc))
 			} else {
 				rw := xaeModRwExpr(f, map[any]any{}, env)
 				outf := func() any { if (curmod == nil) { return rw }; return []any{alSym("__xa_mod_top"), curmod, rw} }()
-				return xaeModRwTopList(outerTypes, alTail(forms), env, stk, alCons(outf, acc))
+				return xaeModRwTopListU(outerTypes, alTail(forms), env, stk, alCons(outf, acc))
 			}
 		} else {
 			rw := xaeModRwExpr(f, map[any]any{}, env)
 			outf := func() any { if (curmod == nil) { return rw }; return []any{alSym("__xa_mod_top"), curmod, rw} }()
-			return xaeModRwTopList(outerTypes, alTail(forms), env, stk, alCons(outf, acc))
+			return xaeModRwTopListU(outerTypes, alTail(forms), env, stk, alCons(outf, acc))
+		}
+	}
+}
+
+// Flattens modules and imports into top-level qualified forms, returning only the rewritten form list.
+func xaeModRwTopList(outerTypes any, forms any, env any, stk any, acc any) any {
+	return alHead(xaeModRwTopListU(outerTypes, forms, env, stk, acc))
+}
+
+// Module that wrote one surface `(trait ...)` or `(impl ...)` block, read from the names module flattening
+// qualified: a trait declares itself under its module, and an impl defines its methods under the module that
+// wrote it, whichever module declared the trait. A top-level declaration is owned by no module.
+func xaeModDeclOwn(f any) any {
+	hn := stringDowncase(alStr(alHead(f)))
+	if alEqual(hn, "trait") {
+		hdr := func() any { if pairp(alTail(f)) { return alHead(alTail(f)) }; return nil }()
+		if (pairp(hdr) && symbolp(alHead(hdr)) && (!(alHead(hdr) == nil))) {
+			return xaeNameMod(stringDowncase(alStr(alHead(hdr))))
+		} else {
+			return nil
+		}
+	} else {
+		d := func() any { if (pairp(alTail(f)) && pairp(alTail(alTail(f)))) { return nth(2, f) }; return nil }()
+		if (pairp(d) && pairp(alTail(d)) && symbolp(alHead(alTail(d))) && (!(alHead(alTail(d)) == nil))) {
+			return xaeNameMod(stringDowncase(alStr(alHead(alTail(d)))))
+		} else {
+			return nil
 		}
 	}
 }
@@ -17949,6 +18402,9 @@ func xaeModEnforcePrivsLoop(forms []any, privmap XaeStrMap, acc []any) []any {
 				_ok := xaeModChkPrivStk(alTail(alTail(f)), privmap, own)
 				return xaeModEnforcePrivsLoop(alTail(forms), privmap, alCons(f, acc))
 			} else if (alEqual(hn, "struct") || alEqual(hn, "defstruct") || alEqual(hn, "data")) {
+				return xaeModEnforcePrivsLoop(alTail(forms), privmap, alCons(f, acc))
+			} else if (alEqual(hn, "trait") || alEqual(hn, "impl")) {
+				_ok := xaeModChkPrivStk([]any{f}, privmap, xaeModDeclOwn(f))
 				return xaeModEnforcePrivsLoop(alTail(forms), privmap, alCons(f, acc))
 			} else {
 				_ok := xaeModChkPrivStk([]any{f}, privmap, nil)
@@ -18088,8 +18544,8 @@ func xaeModTopDeclDefs(forms any, modmap any, toptypes any, defs any) any {
 	}
 }
 
-// Runs module collection, rewriting, and privacy-map construction, returning (rewritten-forms . privmap).
-func xaeExpandModulesWithPrivs(forms any) any {
+// Runs module collection, rewriting, and privacy-map construction, returning `#(rewritten-forms privmap top-unqual)`.
+func xaeExpandModulesWithPrivsU(forms any) any {
 	outerTypes := xaeModPrescanTypes(forms, map[any]any{})
 	modExptyps := xaeModPrescanModExptyps(forms, map[any]any{})
 	col := xaeModCollectLoop(
@@ -18118,8 +18574,14 @@ func xaeExpandModulesWithPrivs(forms any) any {
 		alHead(topmfl),
 		map[any]any{},
 	}
-	rewritten := xaeModRwTopList(outerTypes, forms, env0, nil, nil)
-	return alCons(rewritten, privmap)
+	rwp := xaeModRwTopListU(outerTypes, forms, env0, nil, nil)
+	return []any{alHead(rwp), privmap, alTail(rwp)}
+}
+
+// Runs module collection, rewriting, and privacy-map construction, returning (rewritten-forms . privmap).
+func xaeExpandModulesWithPrivs(forms any) any {
+	r := xaeExpandModulesWithPrivsU(forms)
+	return alCons(alAt(r, 0), alAt(r, 1))
 }
 
 // Expands all module/import forms and immediately enforces module export privacy.
@@ -19856,8 +20318,8 @@ func xaeMacTagForms(xs any, inPg any, stk any) any {
 	}
 }
 
-// Rejects a user `defmacro` inside a top-level or module-level (progn ...), which macro collection never sees, with the
-// compiler's message (`xa-umac-chk-progn-defmacro-loop`); macro-emitted progns are spliced and collected later.
+// Rejects a user `defmacro`, `trait`, or `impl` inside a top-level or module-level `(progn ...)` with the compiler's
+// diagnostic (`xa-umac-chk-progn-defmacro-loop`); macro-emitted progns are spliced and collected later.
 func xaeMacChkPrognDefmacro(stk any) any {
 	if (!pairp(stk)) {
 		return true
@@ -19869,6 +20331,8 @@ func xaeMacChkPrognDefmacro(stk any) any {
 			hn := stringDowncase(alStr(alHead(f)))
 			if (alTruthy(alHead(it)) && alEqual(hn, "defmacro")) {
 				return xaeRaise(alCat("defmacro must be a top-level form, not inside (progn ...): ", formatSexp(alHead(alTail(f)))))
+			} else if (alTruthy(alHead(it)) && (alEqual(hn, "trait") || alEqual(hn, "impl"))) {
+				return xaeRaise(alCat("Trait error: ", hn, " must be a top-level form, not inside (progn ...)"))
 			} else if (alEqual(hn, "module") && pairp(alTail(alTail(f)))) {
 				return xaeMacChkPrognDefmacro(xaeMacTagForms(alTail(alTail(f)), alHead(it), rem))
 			} else if alEqual(hn, "progn") {
@@ -21199,9 +21663,27 @@ func xaeMacChkFnClash(forms any, mset any) any {
 	}
 }
 
-// Iterates multi-wave macro expansion (up to 16 meta-passes) until no defmacro forms remain or a cycle is detected.
+// Iterates multi-wave macro expansion (up to 16 meta-passes), tracking every macro name defined in any wave and
+// checking every wave's and final post-expansion traits against cumulative macros and unqualified imports.
 // !caps: (!io !fs !net !exec !actors !jit !try)
-func xaeMacRunWaves(forms any, startId any, passNum any) any {
+func xaeMacRunWavesAcc(forms any, startId any, passNum any, seenMacs any, unqual any) any {
+	seen2 := xaeTraitMacroNames(forms, seenMacs)
+	_tchk := func() any {
+		if alTruthy(xaeHasTraitP(forms)) {
+			if (alLen(seen2) > 0) {
+				xaeTraitChkMacros(forms, seen2)
+			} else {
+				_ = true
+			}
+			if (alLen(unqual) > 0) {
+				return xaeTraitChkUnqualImports(forms, unqual)
+			} else {
+				return true
+			}
+		} else {
+			return true
+		}
+	}()
 	if (!alTruthy(xaeHasDefmacroP(forms))) {
 		return forms
 	} else if (passNum >= 16) {
@@ -21224,9 +21706,15 @@ func xaeMacRunWaves(forms any, startId any, passNum any) any {
 	menv,
 	nil,
 )
-			return xaeMacRunWaves(nforms, nid, alWrap((passNum + 1)))
+			return xaeMacRunWavesAcc(nforms, nid, alWrap((passNum + 1)), seen2, unqual)
 		}
 	}
+}
+
+// Iterates multi-wave macro expansion (up to 16 meta-passes) until no defmacro forms remain or a cycle is detected.
+// !caps: (!io !fs !net !exec !actors !jit !try)
+func xaeMacRunWaves(forms any, startId any, passNum any) any {
+	return xaeMacRunWavesAcc(forms, startId, passNum, map[any]any{}, map[any]any{})
 }
 
 // Pre-macro privacy audit checking that no form (including defmacro bodies) references another module's private symbols.
@@ -21264,6 +21752,9 @@ func xaeModChkAllPrivsPre(forms any, privmap any) any {
 				)
 				return xaeModChkAllPrivsPre(alTail(forms), privmap)
 			} else if (alEqual(hn, "struct") || alEqual(hn, "defstruct") || alEqual(hn, "data")) {
+				return xaeModChkAllPrivsPre(alTail(forms), privmap)
+			} else if (alEqual(hn, "trait") || alEqual(hn, "impl")) {
+				xaeModChkPrivStk([]any{f}, privmap, xaeModDeclOwn(f))
 				return xaeModChkAllPrivsPre(alTail(forms), privmap)
 			} else {
 				xaeModChkPrivStk([]any{f}, privmap, nil)
@@ -23887,6 +24378,30 @@ func xaeTraitChkMacros(forms any, mset any) bool {
 	}
 }
 
+// Rejects any top-level `trait` whose method name is bound by an unqualified top-level `(import ...)` in `unqual`.
+func xaeTraitChkUnqualImports(forms any, unqual any) bool {
+	if ((!pairp(forms)) || (alLen(unqual) == 0)) {
+		return true
+	} else if (alEqual(xaeTopHead(alHead(forms)), "trait") &&
+		pairp(alTail(alHead(forms))) &&
+		pairp(alHead(alTail(alHead(forms)))) &&
+		symbolp(alHead(alHead(alTail(alHead(forms)))))) {
+		hit := xaeTraitMacroHitMs(
+			alTail(alTail(alHead(forms))),
+			stringDowncase(alStr(alHead(alHead(alTail(alHead(forms)))))),
+			unqual,
+		)
+		if (hit == nil) {
+			return xaeTraitChkUnqualImports(alTail(forms), unqual)
+		} else {
+			qn := alTail(alGet(unqual, alHead(hit)))
+			return xaeRaise(alCat("Trait error: method ", alHead(hit), " of trait ", alTail(hit), " collides with imported ", qn, " in this unit"))
+		}
+	} else {
+		return xaeTraitChkUnqualImports(alTail(forms), unqual)
+	}
+}
+
 // Full program pipeline: normalize f64 lits, prevalidate, expand modules & macros, enforce privacy, prescan types, run the
 // compiler's static macro-pass checks (match/recv-match/typed binders, dead code included), and eval.
 // !caps: (!io !fs !net !exec !actors !jit !try)
@@ -23897,12 +24412,14 @@ func xaeEvalProgram(forms0 any, genv any) (any, any) {
 	hasmac := xaeHasDefmacroP(forms)
 	_pv0 := func() any { if alTruthy(hasmac) { return xaePviForms(forms) }; return xaePrevalidate(forms) }()
 	hasm := xaeModHasFormsP(forms)
-	mpr := func() any { if alTruthy(hasm) { return xaeExpandModulesWithPrivs(forms) }; return alCons(forms, map[any]any{}) }()
-	expanded0 := alHead(mpr)
-	privmap := alTail(mpr)
+	mres := func() any { if alTruthy(hasm) { return xaeExpandModulesWithPrivsU(forms) }; return []any{forms, map[any]any{}, map[any]any{}} }()
+	expanded0 := alAt(mres, 0)
+	privmap := alAt(mres, 1)
+	unqual := alAt(mres, 2)
 	_pchk0 := func() any { if alTruthy(hasm) { return xaeModChkAllPrivsPre(expanded0, privmap) }; return true }()
+	_tic := func() any { if ((alLen(unqual) > 0) && alTruthy(xaeHasTraitP(expanded0))) { return xaeTraitChkUnqualImports(expanded0, unqual) }; return true }()
 	_tmac := func() any { if (alTruthy(hasmac) && alTruthy(xaeHasTraitP(expanded0))) { return xaeTraitChkMacros(expanded0, xaeTraitMacroNames(expanded0, map[any]any{})) }; return true }()
-	expanded1 := func() any { if alTruthy(xaeHasDefmacroP(expanded0)) { return xaeNormF64Lits(xaeMacRunWaves(expanded0, (xaeMacMaxMg([]any{expanded0}, 0) + 1), 0)) }; return expanded0 }()
+	expanded1 := func() any { if alTruthy(xaeHasDefmacroP(expanded0)) { return xaeNormF64Lits(xaeMacRunWavesAcc(expanded0, (xaeMacMaxMg([]any{expanded0}, 0) + 1), 0, map[any]any{}, unqual)) }; return expanded0 }()
 	expanded := func() any { if alTruthy(hasm) { return xaeModEnforcePrivsLoop(xaeMhStripLoop(expanded1, nil), privmap, nil) }; return expanded1 }()
 	_pv1 := func() any { if alTruthy(hasmac) { return xaePrevalidate(expanded) }; return true }()
 	smap1 := xaePrescanTypeDeclsLoop(expanded, xaeGenvStructs(genv))
@@ -27965,28 +28482,48 @@ func xaeTestT9c() any {
 																																																														),
 																																																														func() any {
 																																																															return alAnd(
-																																																																xaeAssertErr(
+																																																																xaeAssertRun(
 																																																																	"t9c-trait-inside-module",
-																																																																	"(module m (export f) (trait (Ord a) (cmp ((x a) (y a)) -> i64)) (def f () 1))",
+																																																																	"(module m (export Ord cmp f)\n         (trait (Ord a) (cmp ((x a) (y a)) -> i64))\n         (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n         (def f ((n i64)) -> i64 (cmp n 1)))\n       (import m)\n       (+ (f 7) (cmp 10 4))",
+																																																																	12,
 																																																																	xaeMakeEnv(),
 																																																																),
 																																																																func() any {
 																																																																	return alAnd(
-																																																																		xaeAssertErr(
-																																																																			"t9c-impl-inside-module",
-																																																																			"(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (module m (export f) (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 1)) (def f () 1))",
+																																																																		xaeAssertRun(
+																																																																			"t9c-impl-inside-module-of-imported-trait",
+																																																																			"(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (module m (export f)\n         (struct Pt (x i64))\n         (def- scale ((n i64)) -> i64 (* n 10))\n         (impl (Ord Pt) (def cmp ((p Pt) (q Pt)) -> i64 (- (scale (pt-x p)) (scale (pt-x q)))))\n         (def f () -> i64 (cmp (make-pt 3) (make-pt 1))))\n       (import m)\n       (f)",
+																																																																			20,
 																																																																			xaeMakeEnv(),
 																																																																		),
 																																																																		func() any {
 																																																																			return alAnd(
-																																																																				xaeAssertRun(
-																																																																					"t9c-shadowed-param-is-not-an-unconstrained-call",
-																																																																					"(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 5))\n       (def (pick a) ((x a)) -> i64 (let ((x 1)) (cmp x x)))\n       (pick 'anything)",
-																																																																					5,
+																																																																				xaeAssertErr(
+																																																																					"t9c-private-module-trait-rejected-outside",
+																																																																					"(module m (export f)\n         (trait (Ord a) (cmp ((x a) (y a)) -> i64))\n         (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 1))\n         (def f () -> i64 (cmp 2 1)))\n       (import m)\n       (impl (m/Ord str) (def cmp ((x str) (y str)) -> i64 1))",
 																																																																					xaeMakeEnv(),
 																																																																				),
 																																																																				func() any {
-																																																																					return xaeTestT9cXat()
+																																																																					return alAnd(
+																																																																						xaeAssertErr(
+																																																																							"t9c-duplicate-module-impl-across-modules",
+																																																																							"(module m (export Ord cmp)\n         (trait (Ord a) (cmp ((x a) (y a)) -> i64))\n         (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 1)))\n       (module n (import m) (export g)\n         (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 2))\n         (def g () -> i64 (cmp 1 2)))\n       (import n)\n       (g)",
+																																																																							xaeMakeEnv(),
+																																																																						),
+																																																																						func() any {
+																																																																							return alAnd(
+																																																																								xaeAssertRun(
+																																																																									"t9c-shadowed-param-is-not-an-unconstrained-call",
+																																																																									"(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 5))\n       (def (pick a) ((x a)) -> i64 (let ((x 1)) (cmp x x)))\n       (pick 'anything)",
+																																																																									5,
+																																																																									xaeMakeEnv(),
+																																																																								),
+																																																																								func() any {
+																																																																									return xaeTestT9cXat()
+																																																																								},
+																																																																							)
+																																																																						},
+																																																																					)
 																																																																				},
 																																																																			)
 																																																																		},

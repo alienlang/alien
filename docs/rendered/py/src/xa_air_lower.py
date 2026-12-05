@@ -6761,12 +6761,15 @@ def xa_air_l_uniq_fresh_base(bn, argc):
         return "vec"
     elif ((al_equal(bn, "make-map") or al_equal(bn, "map")) and al_num_eq(argc, 0)):
         return "map"
-    elif ((al_num_eq(argc, 2) and al_equal(bn, "i64-vec-make")) or
+    elif ((al_num_eq(argc, 2) and (al_equal(bn, "i64-vec-make") or al_equal(bn, "ffi-read-i64-vec"))) or
         (al_num_eq(argc, 1) and al_equal(bn, "i64-vec-from-list"))):
         return "i64-vec"
     elif ((al_num_eq(argc, 1) and al_equal(bn, "f64-vec-from-list")) or
         (al_num_eq(argc, 2) and
-            (al_equal(bn, "f64-vec-add") or al_equal(bn, "f64-vec-mul") or al_equal(bn, "f64-vec-scale")))):
+            (al_equal(bn, "f64-vec-add") or
+                al_equal(bn, "f64-vec-mul") or
+                al_equal(bn, "f64-vec-scale") or
+                al_equal(bn, "ffi-read-f64-vec")))):
         return "f64-vec"
     elif ((al_num_eq(argc, 1) and al_equal(bn, "f32-vec-from-list")) or
         (al_num_eq(argc, 2) and
@@ -6776,7 +6779,10 @@ def xa_air_l_uniq_fresh_base(bn, argc):
         (al_num_eq(argc, 2) and (al_equal(bn, "i32-vec-make") or al_equal(bn, "i32-vec-add")))):
         return "i32-vec"
     elif ((al_num_eq(argc, 1) and al_equal(bn, "u8-vec-from-list")) or
-        (al_num_eq(argc, 2) and al_equal(bn, "u8-vec-make"))):
+        (al_num_eq(argc, 2) and
+            (al_equal(bn, "u8-vec-make") or
+                al_equal(bn, "ffi-read-bytes") or
+                al_equal(bn, "sys-fd-read-bytes")))):
         return "u8-vec"
     else:
         return None

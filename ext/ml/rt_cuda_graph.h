@@ -267,20 +267,21 @@ static void rt_cgraph_release_pinned_pool(RtState *st, int gid) {
 static bool rt_cgraph_discard(RtState *st, int gid) {
     if (gid <= 0 || gid >= RT_MAX_CGRAPHS) return true;
     RtCudaGraph *cg = &st->cgraphs[gid];
-    bool destroy_ok = true;
     if (cg->exec && st->cu.cuGraphExecDestroy) {
         CUstreamCaptureMode mode = CU_STREAM_CAPTURE_MODE_RELAXED;
-        bool relaxed = st->cu.is_capturing && st->cu.cuThreadExchangeStreamCaptureMode &&
-                       st->cu.cuThreadExchangeStreamCaptureMode(&mode) == CUDA_SUCCESS;
+        if (st->cu.is_capturing && (!st->cu.cuThreadExchangeStreamCaptureMode ||
+            st->cu.cuThreadExchangeStreamCaptureMode(&mode) != CUDA_SUCCESS)) {
+            /* No destroy was attempted. Leave the exec and its storage to shutdown. */
+            st->poisoned = true;
+            return false;
+        }
         CUresult dr = st->cu.cuGraphExecDestroy(cg->exec);
-        if (relaxed) (void)st->cu.cuThreadExchangeStreamCaptureMode(&mode);
-        if (dr != CUDA_SUCCESS) destroy_ok = false;
-    }
-    cg->exec = NULL;
-    if (!destroy_ok) {
-        /* Quarantine pinned VRAM on driver failure; shutdown owns it. */
-        st->poisoned = true;
-        return false;
+        cg->exec = NULL; /* Don't retry a driver destroy whose outcome is unknown. */
+        CUresult restore = st->cu.is_capturing ? st->cu.cuThreadExchangeStreamCaptureMode(&mode) : CUDA_SUCCESS;
+        if (dr != CUDA_SUCCESS || restore != CUDA_SUCCESS) {
+            st->poisoned = true;
+            return false;
+        }
     }
     rt_cgraph_release_pinned_pool(st, gid);
     free(cg->owned);
@@ -293,7 +294,7 @@ static bool rt_cgraph_discard(RtState *st, int gid) {
     return true;
 }
 
-static void rt_streams_drain_all(RtState *st); /* rt_cuda_streams.h */
+static bool rt_streams_drain_all(RtState *st, bool teardown); /* rt_cuda_streams.h */
 
 /* Ends an in-progress capture without instantiating it (failed RPC mid-capture, client
  * disconnect), so the stream never stays wedged in capture mode. */
@@ -327,9 +328,9 @@ static bool rt_cgraph_begin(RtState *st, char *errcode, char *errbuf, size_t err
     if (slot == RT_MAX_CGRAPHS || serial > (INT_MAX - slot) / RT_MAX_CGRAPHS) {
         return rt_cgraph_fail(errcode, errbuf, errsz, "ERR_OOM", "CUDA Graph table or id space exhausted");
     }
-    rt_streams_drain_all(st);
-    if (rt_cuda_sync(st) != CUDA_SUCCESS) {
-        return rt_cgraph_fail(errcode, errbuf, errsz, "ERR_SESSION_POISONED", "CUDA sync before graph capture failed");
+    if (!rt_streams_drain_all(st, false)) {
+        return rt_cgraph_fail(errcode, errbuf, errsz, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_DIST_TIMEOUT",
+                              "CUDA sync before graph capture failed");
     }
     CUresult r = st->cu.cuStreamBeginCapture_v2(st->cu.stream, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL);
     if (r != CUDA_SUCCESS) {
@@ -500,8 +501,11 @@ static bool rt_cgraph_free(RtState *st, int id, char *errcode, char *errbuf, siz
     if (st->poisoned) {
         return rt_cgraph_fail(errcode, errbuf, errsz, "ERR_SESSION_POISONED", "session poisoned; CUDA Graph storage quarantined");
     }
-    if (st->cu.loaded && st->cu.stream && !st->cu.is_capturing && rt_cuda_sync(st) != CUDA_SUCCESS) {
-        return rt_cgraph_fail(errcode, errbuf, errsz, "ERR_SESSION_POISONED", "CUDA Graph sync failed; storage quarantined");
+    /* An async replay may still be running on a stream other than the selected one.
+     * During capture all streams were already drained by CGRAPH_BEGIN and replay is forbidden. */
+    if (!st->cu.is_capturing && !rt_streams_drain_all(st, false)) {
+        return rt_cgraph_fail(errcode, errbuf, errsz, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_DIST_TIMEOUT",
+                              "CUDA Graph sync failed; storage retained");
     }
     if (!rt_cgraph_discard(st, slot)) {
         return rt_cgraph_fail(errcode, errbuf, errsz, "ERR_SESSION_POISONED", "CUDA Graph destroy failed; storage quarantined");
@@ -533,11 +537,11 @@ static bool rt_cuda_copy_into(RtState *st, RtSlot *src, RtSlot *dst,
     return true;
 }
 
-/* Teardown step 0: end any open capture, then drain every side stream (S11) without destroying
- * it, so no graph or engine work is still running when graph blocks and modules are freed. */
+/* Teardown step 0: end any open capture, then drain all streams before freeing graph
+ * blocks and modules. */
 static void rt_cgraph_shutdown_all_prepare(RtState *st) {
     if (st->cu.is_capturing) (void)rt_cgraph_abort_capture(st);
-    rt_streams_drain_all(st);
+    (void)rt_streams_drain_all(st, true);
 }
 
 /* Teardown: destroys every live CUDA Graph exec and frees its pinned/owned/flash-ref state,

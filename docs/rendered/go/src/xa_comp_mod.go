@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 1087 fns, 0 structs | 119 effectful]
+// [Alien pure view (go) | 1091 fns, 0 structs | 122 effectful]
 // effects: sys-exec=2, xa-jit-call=3, io=5
 package alien
 
@@ -6702,6 +6702,7 @@ func xaXifUdefsSigTypes(defs any, acc any) any {
 // and `pins` (linker `__xa_data_base` forms) fix the tag bases of the unit's own `data` declarations.
 // !caps: !jit
 func xaXaoIfaceCore(forms0 any, ifm any, pins any, partial any) any {
+	_pgchk := xaUmacChkPrognDefmacroLoop(xaUmacTagForms(forms0, nil, nil))
 	hasMac := xaUmacHasDefmacroP(forms0)
 	hasMod := func() any { if alTruthy(hasMac) { return nil }; return xaModHasFormsP(forms0) }()
 	mforms0 := func() any {
@@ -9871,8 +9872,9 @@ func xaUmacTagForms(xs any, inPg any, stk any) any {
 	}
 }
 
-// `defmacro` is collected only at top level or directly in a module body, so one inside a user-written (progn ...)
-// would silently never expand: reject it up front, as alien-eval does (macro-emitted progns are spliced and collected).
+// `defmacro`, `trait`, and `impl` are collected only at top level (or, for `defmacro`, directly in a module body), so
+// one inside a user-written `(progn ...)` would silently be dropped or diverge from `alien-eval`: reject it up front
+// (macro-emitted progns are spliced and collected later).
 func xaUmacChkPrognDefmacroLoop(stk any) any {
 	if (pairp(stk) == nil) {
 		return true
@@ -9884,6 +9886,8 @@ func xaUmacChkPrognDefmacroLoop(stk any) any {
 			hn := stringDowncase(alStr(alHead(f)))
 			if (alTruthy(alHead(it)) && alEqual(hn, "defmacro")) {
 				panic(alCat("defmacro must be a top-level form, not inside (progn ...): ", formatSexp(nth(1, f))))
+			} else if (alTruthy(alHead(it)) && (alEqual(hn, "trait") || alEqual(hn, "impl"))) {
+				panic(alCat("Trait error: ", alCat(hn, " must be a top-level form, not inside (progn ...)")))
 			} else if (alEqual(hn, "module") && pairp(alTail(alTail(f)))) {
 				return xaUmacChkPrognDefmacroLoop(xaUmacTagForms(alTail(alTail(f)), alHead(it), rem))
 			} else if alEqual(hn, "progn") {
@@ -9899,19 +9903,21 @@ func xaUmacChkPrognDefmacroLoop(stk any) any {
 
 // Pre-validate user forms before macro expansion (normalize vec lits, check reserved symbols, expand modules,
 // check fn/macro clashes and trait-method/macro clashes), optionally allowing host stash ops in trusted evaluator
-// builds.
+// builds; returns `(hasm mforms start-id imp-unqual)`.
 func xaUmacPrepOpts(forms0 any, allowStash any, ifm any) any {
 	forms := xaNormVecLits(forms0)
 	_chk := xaCheckNoInternalSymsOnlyOpts(forms, allowStash)
 	_chkx := xaUmacChkNoXamDefs(forms)
 	_nchk := xaModChkNestedModimp(forms)
 	hasm := xaModHasFormsP(forms)
-	mforms := func() any { if alTruthy(hasm) { return xaExpandModulesIf(forms, ifm) }; return forms }()
+	mres := func() any { if alTruthy(hasm) { return xaExpandModulesIfExt(forms, ifm) }; return alCons(forms, nil) }()
+	mforms := alHead(mres)
+	impUnqual := alTail(mres)
 	_pchk := func() any { if alTruthy(hasm) { return xaModEnforcePrivs(mforms) }; return nil }()
 	_clash := xaUmacChkFnMacroClash(mforms, xaUmacTopMacroNames(mforms, nil))
 	_tmc := xaTrChkMacroCollide(mforms, ifm)
 	startId := (xaUmacMaxMgLoop([]any{mforms}, 0) + 1)
-	return []any{hasm, mforms, startId}
+	return []any{hasm, mforms, startId, impUnqual}
 }
 
 // Pre-validate user forms before macro expansion (normalize vec lits, check reserved symbols, expand modules, check fn/macro clashes).
@@ -10190,8 +10196,10 @@ func xaUmacPruneDeadHelpers(forms any, hset any) any {
 	}
 }
 
-// Plan one macro-expansion wave: split ready macros, compile dispatchers+walker bundle, and partition forms into work batches.
-func xaUmacPlanPassIn(forms any, allowPre any) any {
+// Plan one macro-expansion wave: reject any trait-method/macro collision (catching wave-generated macros), split ready
+// macros, compile dispatchers+walker bundle, and partition forms into work batches.
+func xaUmacPlanPassIf(forms any, allowPre any, ifm any) any {
+	_tmc := func() any { if alTruthy(allowPre) { return true }; return xaTrChkMacroCollide(forms, ifm) }()
 	col := xaUmacCollectMacros(forms, nil, nil)
 	allMset := alHead(col)
 	macs := alTail(col)
@@ -10216,21 +10224,34 @@ func xaUmacPlanPassIn(forms any, allowPre any) any {
 	}
 }
 
-// Plan a standard macro-expansion wave with `__xam_p*` placeholder names disallowed.
-func xaUmacPlanPass(forms any) any {
-	return xaUmacPlanPassIn(forms, nil)
+// Plan one macro-expansion wave with no sibling interface metadata.
+func xaUmacPlanPassIn(forms any, allowPre any) any {
+	return xaUmacPlanPassIf(forms, allowPre, nil)
 }
 
-// Execute iterative macro-expansion waves (up to 16 passes) in sandbox batches, accumulating private macro helper candidates.
+// Plan a standard macro-expansion wave with `__xam_p*` placeholder names disallowed.
+func xaUmacPlanPass(forms any) any {
+	return xaUmacPlanPassIf(forms, nil, nil)
+}
+
+// Execute iterative macro-expansion waves (up to 16 passes) in sandbox batches, tracking every macro name defined
+// in the unit across all waves (`seen-unit`, scanning forms after `__xa_xao_unit_sep__` when `allow-pre`) and
+// rejecting every wave's and final post-expansion traits colliding with cumulative unit macros or unqualified imports
+// (`imp-unqual`); cross-unit prelude macro collisions are reported with exact owner paths by `alien-link`.
+// Returns `(t final-forms hset seen-unit)` or `(nil . err-msg)`.
 // !caps: !jit
-func xaUmacRunPassH(forms any, startId any, passNum any, allowPre any, hset any, left any) any {
+func xaUmacRunPassCore(forms any, startId any, passNum any, allowPre any, hset any, left any, ifm any, seenUnit any, impUnqual any) any {
+	uforms := func() any { if alTruthy(allowPre) { return xaXaoAfterSep(forms) }; return forms }()
+	seenUnit2 := xaTrMacroNames(uforms, seenUnit)
+	_tmc := xaTrChkMacroSet(uforms, ifm, seenUnit2)
+	_tic := xaTrChkUnqualImports(uforms, ifm, impUnqual)
 	if (xaUmacHasDefmacroP(forms) == nil) {
-		return alCons(true, alCons(forms, hset))
+		return alCons(true, []any{forms, hset, seenUnit2})
 	} else if (passNum >= 16) {
 		return alCons(nil, "Macro expansion meta-pass limit exceeded (max 16)")
 	} else {
-		_pchk := func() any { if alEqual(passNum, 0) { return xaModChkPrivsPre(func() any { if alTruthy(allowPre) { return xaXaoAfterSep(forms) }; return forms }()) }; return true }()
-		plan := xaUmacPlanPassIn(forms, allowPre)
+		_pchk := func() any { if alEqual(passNum, 0) { return xaModChkPrivsPre(uforms) }; return true }()
+		plan := xaUmacPlanPassIf(forms, allowPre, ifm)
 		if (alHead(plan) == nil) {
 			return plan
 		} else {
@@ -10247,31 +10268,60 @@ func xaUmacRunPassH(forms any, startId any, passNum any, allowPre any, hset any,
 				bo := alTail(bres)
 				nforms := xaUmacSpliceSkel(skel, nth(0, bo), nil)
 				nid := nth(1, bo)
-				if alTruthy(xaUmacHasDefmacroP(nforms)) {
-					return xaUmacRunPassH(nforms, nid, (passNum + 1), allowPre, hset2, nth(3, bo))
-				} else {
-					return alCons(true, alCons(nforms, hset2))
-				}
+				return xaUmacRunPassCore(
+					nforms,
+					nid,
+					(passNum + 1),
+					allowPre,
+					hset2,
+					nth(3, bo),
+					ifm,
+					seenUnit2,
+					impUnqual,
+				)
 			}
 		}
 	}
 }
 
-// Exception-safe (`xa-try`) variant of `xa-umac-run-pass-h` used by the compiler daemon so bad macros never crash the server.
+// Execute iterative macro-expansion waves (up to 16 passes) in sandbox batches, checking trait/macro collisions
+// against both `forms` and sibling metadata `ifm` on every wave and accumulating private macro helper candidates.
+// !caps: !jit
+func xaUmacRunPassIf(forms any, startId any, passNum any, allowPre any, hset any, left any, ifm any) any {
+	res := xaUmacRunPassCore(forms, startId, passNum, allowPre, hset, left, ifm, nil, nil)
+	if (alHead(res) == nil) {
+		return res
+	} else {
+		return alCons(true, alCons(nth(0, alTail(res)), nth(1, alTail(res))))
+	}
+}
+
+// Execute iterative macro-expansion waves with no sibling interface metadata.
+// !caps: !jit
+func xaUmacRunPassH(forms any, startId any, passNum any, allowPre any, hset any, left any) any {
+	return xaUmacRunPassIf(forms, startId, passNum, allowPre, hset, left, nil)
+}
+
+// Exception-safe (`xa-try`) iterative wave loop tracking cumulative macros `seen-all` and top-level unqualified
+// imports `imp-unqual` across every wave and on the final post-expansion forms for daemon/JIT builds.
 // !caps: (!try !jit)
-func xaUmacRunPassTryH(forms any, startId any, passNum any, hset any, left any) any {
+func xaUmacRunPassTryCore(forms any, startId any, passNum any, hset any, left any, seenAll any, impUnqual any) any {
 	htry := xaTry(
 		func() any {
-			return xaUmacHasDefmacroP(forms)
+			seen2 := xaTrMacroNames(forms, seenAll)
+			_tmc := xaTrChkMacroSet(forms, nil, seen2)
+			_tic := xaTrChkUnqualImports(forms, nil, impUnqual)
+			return alCons(xaUmacHasDefmacroP(forms), seen2)
 		},
 	)
 	if (!(alEqual(alAt(htry, 0), alSym("ok")))) {
 		return alCons(nil, func() any { if stringp(alAt(htry, 1)) { return alAt(htry, 1) }; return formatSexp(alAt(htry, 1)) }())
-	} else if (alAt(htry, 1) == nil) {
+	} else if (alHead(alAt(htry, 1)) == nil) {
 		return alCons(true, alCons(forms, hset))
 	} else if (passNum >= 16) {
 		return alCons(nil, "Macro expansion meta-pass limit exceeded (max 16)")
 	} else {
+		seen2 := alTail(alAt(htry, 1))
 		ptry := xaTry(
 			func() any {
 				_pchk := func() any { if alEqual(passNum, 0) { return xaModChkPrivsPre(forms) }; return true }()
@@ -10306,12 +10356,18 @@ func xaUmacRunPassTryH(forms any, startId any, passNum any, hset any, left any) 
 					} else {
 						nforms := alAt(stry, 1)
 						nid := nth(1, bo)
-						return xaUmacRunPassTryH(nforms, nid, (passNum + 1), hset2, nth(3, bo))
+						return xaUmacRunPassTryCore(nforms, nid, (passNum + 1), hset2, nth(3, bo), seen2, impUnqual)
 					}
 				}
 			}
 		}
 	}
+}
+
+// Exception-safe (`xa-try`) variant of `xa-umac-run-pass-h` used by the compiler daemon so bad macros never crash the server.
+// !caps: (!try !jit)
+func xaUmacRunPassTryH(forms any, startId any, passNum any, hset any, left any) any {
+	return xaUmacRunPassTryCore(forms, startId, passNum, hset, left, nil, nil)
 }
 
 // macro-time helper copies (`<mod>/__xa_mh_<name>`, see xa-mod-rw-def-copy) only serve the macro program: drop them
@@ -10365,12 +10421,13 @@ func xaExpandUserMacrosSafeOpts(forms0 any, allowStash any, ifm any) any {
 		hasm := nth(0, pr)
 		mforms := nth(1, pr)
 		startId := nth(2, pr)
-		res := xaUmacRunPassH(mforms, startId, 0, nil, nil, xaUmacTotalFuel())
+		impUnqual := nth(3, pr)
+		res := xaUmacRunPassCore(mforms, startId, 0, nil, nil, xaUmacTotalFuel(), ifm, nil, impUnqual)
 		if (alHead(res) == nil) {
 			return res
 		} else {
-			out0 := alHead(alTail(res))
-			hset := alTail(alTail(res))
+			out0 := nth(0, alTail(res))
+			hset := nth(1, alTail(res))
 			out1 := func() any { if alTruthy(hasm) { return xaModEnforcePrivs(xaMhStrip(out0)) }; return out0 }()
 			_chk := xaCheckNoInternalOpsOpts(out1, allowStash)
 			out := xaUmacPruneDeadHelpers(out1, hset)
@@ -10413,7 +10470,8 @@ func xaExpandUserMacrosTry(forms0 any) any {
 			hasm := nth(0, pr)
 			mforms := nth(1, pr)
 			startId := nth(2, pr)
-			res := xaUmacRunPassTryH(mforms, startId, 0, nil, xaUmacTotalFuel())
+			impUnqual := nth(3, pr)
+			res := xaUmacRunPassTryCore(mforms, startId, 0, nil, xaUmacTotalFuel(), nil, impUnqual)
 			if (alHead(res) == nil) {
 				return res
 			} else {
@@ -12483,9 +12541,10 @@ func xaXaoReadPreMods(entries any, acc any) any {
 	}
 }
 
-// Expand all macros in one XAO compilation unit against the shared cross-unit macro prelude and prune dead helpers.
+// Expand all macros in one XAO compilation unit against the shared cross-unit macro prelude, checking per-wave and
+// post-wave trait collisions against all active macros and unqualified imports; returns `(forms mac-names imp-names)`.
 // !caps: !jit
-func xaXaoExpandUnit(unitForms any, preludeItems any, unitIdxStr any) any {
+func xaXaoExpandUnitCore(unitForms any, preludeItems any, unitIdxStr any) any {
 	uforms := xaNormVecLits(unitForms)
 	prelude := xaNormVecLits(preludeItems)
 	_chk1 := xaCheckNoInternalSymsOnly(uforms)
@@ -12522,7 +12581,10 @@ func xaXaoExpandUnit(unitForms any, preludeItems any, unitIdxStr any) any {
 	_nchk := xaModChkNestedModimp(uforms)
 	hasm := xaModHasFormsP(uforms)
 	seedMods := func() any { if (alTruthy(hasm) && (!(outerMods == nil))) { return xaXaoOtherModsForUnit(uforms, outerMods, nil) }; return nil }()
-	umforms := func() any { if alTruthy(hasm) { return xaExpandModulesWithModsOpt(uforms, outerTypes, seedMods, nil) }; return uforms }()
+	mres := func() any { if alTruthy(hasm) { return xaExpandModulesWithModsExt(uforms, outerTypes, seedMods, nil, nil) }; return alCons(uforms, nil) }()
+	umforms := alHead(mres)
+	topUnqual := alTail(mres)
+	impNames := func() any { if (topUnqual == nil) { return nil }; return xaAvlKeysStk([]any{topUnqual}, nil) }()
 	umchk := func() any { if alTruthy(hasm) { return xaModEnforcePrivs(umforms) }; return umforms }()
 	ufnNames := xaXaoUnitFnNames(umchk, nil)
 	otherP := xaXaoExtractOtherPrelude(pitems, unitIdxStr, ufnNames, nil)
@@ -12531,22 +12593,39 @@ func xaXaoExpandUnit(unitForms any, preludeItems any, unitIdxStr any) any {
 	if ((xaUmacHasDefmacroP(uforms) == nil) &&
 		(hasm == nil) &&
 		(xaUmacMentionsAny(uforms, pmset) == nil)) {
-		return uforms
+		return []any{uforms, nil, nil}
 	} else {
 		_clash0 := xaUmacChkFnMacroClash(umforms, xaUmacTopMacroNames(umforms, nil))
 		startId := (xaUmacMaxMgLoop([]any{otherP, umforms}, 0) + 1)
 		combined := xaAppendFast(otherP, alCons([]any{alSym("__xa_xao_unit_sep__")}, umforms))
-		res := xaUmacRunPassH(combined, startId, 0, true, nil, xaUmacTotalFuel())
+		res := xaUmacRunPassCore(combined, startId, 0, true, nil, xaUmacTotalFuel(), nil, nil, topUnqual)
 		if (alHead(res) == nil) {
 			panic(alCat("Macro expansion error: ", alTail(res)))
 		} else {
-			uout0 := xaXaoAfterSep(alHead(alTail(res)))
-			hset := alTail(alTail(res))
+			uout0 := xaXaoAfterSep(nth(0, alTail(res)))
+			hset := nth(1, alTail(res))
+			seenUnit := nth(2, alTail(res))
+			macNames := func() any { if (seenUnit == nil) { return nil }; return xaAvlKeysStk([]any{seenUnit}, nil) }()
 			uout1 := func() any { if alTruthy(hasm) { return xaModEnforcePrivs(xaMhStrip(uout0)) }; return uout0 }()
 			_chk4 := xaCheckNoInternalOps(uout1)
-			return xaUmacPruneDeadHelpers(uout1, hset)
+			return []any{xaUmacPruneDeadHelpers(uout1, hset), macNames, impNames}
 		}
 	}
+}
+
+// Expand all macros in one XAO compilation unit against the shared cross-unit macro prelude and prune dead helpers.
+// !caps: !jit
+func xaXaoExpandUnit(unitForms any, preludeItems any, unitIdxStr any) any {
+	return nth(0, xaXaoExpandUnitCore(unitForms, preludeItems, unitIdxStr))
+}
+
+// Expand one XAO unit and format its `.xme` cache payload with a leading `;; xao-xme-meta:` line recording every
+// wave-defined macro and unqualified top-level import of the unit for cross-unit linker trait-collision checks.
+// !caps: !jit
+func xaXaoExpandUnitXme(unitForms any, preludeItems any, unitIdxStr any) any {
+	res := xaXaoExpandUnitCore(unitForms, preludeItems, unitIdxStr)
+	hdr := alCat(";; xao-xme-meta: ", alCat(xaStdFormatSexp([]any{nth(1, res), nth(2, res)}), "\n"))
+	return alCat(hdr, xaStdFormatProgram(nth(0, res)))
 }
 
 // Concatenate a list or single AIR verification/lowering error into a semicolon-separated diagnostic string.
@@ -20888,20 +20967,13 @@ func xaObjCbFnNames(cbs any, acc any) any {
 // `-O2` arity precheck and the `apply` proper-list guard prelude is kept, exactly as in `xa-air-prep-cmod-head`.
 // !caps: (!jit !try)
 func xaAirPrepCmodMt(forms any, capsStr any, shk any, o2 any, contracts any, tcMode any, mtOpts any) any {
-	return xaAirPrepCmodMtStash(forms, capsStr, shk, o2, contracts, tcMode, mtOpts, nil)
-}
-
-// `xa-air-prep-cmod-mt` with `allow-stash` admitting the host actor stash ops (`__xa_recv_stash_take` /
-// `__xa_recv_stash_put`) like `xa-compile-air-m4b-elf-eval`, for the trusted `tools/xa_eval_ext.aln` evaluator object.
-// !caps: (!jit !try)
-func xaAirPrepCmodMtStash(forms any, capsStr any, shk any, o2 any, contracts any, tcMode any, mtOpts any, allowStash any) any {
 	cspec := xaParseCapsSpec(capsStr)
 	cflags0 := func() any { if (alTruthy(contracts) || (!(cspec == nil))) { return []any{contracts, cspec, nil, nil} }; return nil }()
 	strictTc := alEq(tcMode, alSym("strict"))
 	noTc := ((!alTruthy(strictTc)) && (!(tcMode == nil)))
 	cflags1 := xaCflagsWithTc(cflags0, noTc, strictTc)
 	cflags := xaCflagsWithMt(cflags1, mtOpts)
-	uforms := xaExpandUserMacrosOpts(forms, allowStash)
+	uforms := xaExpandUserMacrosOpts(forms, nil)
 	hasUserStd := (!(xaPrepUserStdDefs(uforms, nil) == nil))
 	hmask := xaAirNeededHookMask(uforms, true, hasUserStd)
 	needsPlp := xaAirRestApplyPlpP(uforms)
@@ -20911,7 +20983,7 @@ func xaAirPrepCmodMtStash(forms any, capsStr any, shk any, o2 any, contracts any
 			return alOr(needsPlp, func() any { return (!((hmask & 96) == 0)) })
 		},
 	)
-	pforms := xaPrepFormsOpts(uforms, needEmbed, allowStash)
+	pforms := xaPrepFormsOpts(uforms, needEmbed, nil)
 	stdRoots0a := xaAirStdRoots(true, func() any { if alTruthy(shk) { return 0 }; return hmask }(), nil)
 	stdRoots0 := func() any { if alTruthy(needsPlp) { return alCons("xa-std-proper-list-p", stdRoots0a) }; return stdRoots0a }()
 	mod0a := xaCmodNew()
@@ -20983,6 +21055,7 @@ func xaObjRtExtraRoots(libP any, hasFfiP any, bcloFlbls any) any {
 				"rt_ffi_cleanup_unwind",
 				"rt_ffi_cleanup_pop_one",
 				"rt_ffi_set_last_err",
+				"rt_ffi_clear_last_err",
 				"rt_ffi_set_last_err_val",
 			}
 		} else {
@@ -21987,30 +22060,6 @@ func xaObjModmapName(libPfx any, hdrPath any) any {
 // End-to-end multi-target object compiler with optional C99 header and Clang/Swift modulemap emission.
 // !caps: (!io !fs !try !jit)
 func xaCompileAirObjOpts(forms any, tgtDesc any, outObjPath any, libP any, libPfx any, hdrPath any, modmapPath any, minos any, sdk any, capsStr any, shk any, o2 any, contracts any, tcMode any, nurseryBytes any) any {
-	return xaCompileAirObjOptsStash(
-		forms,
-		tgtDesc,
-		outObjPath,
-		libP,
-		libPfx,
-		hdrPath,
-		modmapPath,
-		minos,
-		sdk,
-		capsStr,
-		shk,
-		o2,
-		contracts,
-		tcMode,
-		nurseryBytes,
-		nil,
-	)
-}
-
-// `xa-compile-air-obj-opts` with `allow-stash` (`--eval-host`): admits the host actor stash ops for the trusted
-// evaluator, the object-build twin of `xa-compile-air-m4b-elf-eval` (native macOS `build/alien-eval`).
-// !caps: (!io !fs !try !jit)
-func xaCompileAirObjOptsStash(forms any, tgtDesc any, outObjPath any, libP any, libPfx any, hdrPath any, modmapPath any, minos any, sdk any, capsStr any, shk any, o2 any, contracts any, tcMode any, nurseryBytes any, allowStash any) any {
 	td := func() any { if stringp(tgtDesc) { return xaTgtLookup(tgtDesc) }; return tgtDesc }()
 	_tchk := func() any { if (td == nil) { return func() any { panic(alCat("Target error: unknown target: ", alStr(tgtDesc))) }() }; return true }()
 	_ichk := func() any { if (alTruthy(xaTgtIosP(td)) && (!alTruthy(libP))) { return func() any { panic(alCat("Target error: ", alCat(xaTgtName(td), " requires --lib (iOS targets are library-only)"))) }() }; return true }()
@@ -22019,7 +22068,7 @@ func xaCompileAirObjOptsStash(forms any, tgtDesc any, outObjPath any, libP any, 
 	_mchk := func() any { if (alTruthy(hasMm) && (!alTruthy(hasHdr))) { return func() any { panic("Target error: --emit-modulemap requires --emit-header <path>") }() }; return true }()
 	pfx := func() any { if stringp(libPfx) { return libPfx }; return "" }()
 	mtOpts := xaMtOptsMk(td, true, libP, pfx, minos, sdk)
-	cmod0 := xaAirPrepCmodMtStash(forms, capsStr, shk, o2, contracts, tcMode, mtOpts, allowStash)
+	cmod0 := xaAirPrepCmodMt(forms, capsStr, shk, o2, contracts, tcMode, mtOpts)
 	ffi := xaCmodFfi(cmod0)
 	exts := func() any { if pairp(ffi) { return alHead(ffi) }; return nil }()
 	exps := func() any { if pairp(ffi) { return alTail(ffi) }; return nil }()
@@ -22201,8 +22250,6 @@ func xaObjCliParse(av any, opts any) any {
 			return xaObjCliParse(rest, alPut(opts, "shake", nil))
 		} else if alEqual(a, "--check-contracts") {
 			return xaObjCliParse(rest, alPut(opts, "contracts", true))
-		} else if alEqual(a, "--eval-host") {
-			return xaObjCliParse(rest, alPut(opts, "eval-host", true))
 		} else if alEqual(a, "--file") {
 			return xaObjCliParse(alTail(rest), alPut(opts, "file", alHead(rest)))
 		} else if alEqual(a, "--aln-manifest") {
@@ -22283,7 +22330,7 @@ func xaCompileAirObjCli() any {
 	contracts := (!(alGet(opts, "contracts") == nil))
 	tcMode := alGet(opts, "tc")
 	nurseryBytes := xaObjMainNurseryBytesTd(alGet(opts, "gc-size"), td)
-	xaCompileAirObjOptsStash(
+	xaCompileAirObjOpts(
 		forms,
 		td,
 		outObj,
@@ -22299,7 +22346,6 @@ func xaCompileAirObjCli() any {
 		contracts,
 		tcMode,
 		nurseryBytes,
-		(!(alGet(opts, "eval-host") == nil)),
 	)
 	return 0
 }
