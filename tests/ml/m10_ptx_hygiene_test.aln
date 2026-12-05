@@ -1,0 +1,344 @@
+;;; tests/ml/m10_ptx_hygiene_test.aln -- Built-in CUDA PTX 0-spill, --strict-types, and lib/exp/ml hygiene gate
+;;; Pure-Alien (zero Python) verification suite checking:
+;;;   1. Zero non-comment `!dyn` and zero UTF-8 em dashes across all `lib/exp/ml/*.aln`
+;;;   2. Dynamic discovery of all `static const char RT_CUDA_*_PTX[]` modules in `ext/ml/rt_*.h`,
+;;;      faithful C11 preprocessor extraction, kernel count check, and `ptxas` sm_80/sm_90 0-spill check.
+;;;   3. Wave-T9A `--strict-types --caps none` regression gate on all 12 pure foundational ML modules.
+;;; Run from repo root:
+;;;   build/alien -O1 --lib-dir lib --file tests/ml/m10_ptx_hygiene_test.aln --run main
+
+(import exp.str :as s)
+(import exp.sh :as sh)
+
+;; Assert cond-val is truthy, raising a formatted error otherwise.
+(def- assert-true ((name str) (cond-val any)) -> bool
+  (if cond-val
+    t
+    (error (cat "ASSERTION FAILED: " name))))
+
+;; Return t iff byte b is a valid Alien identifier character.
+(def- ident-byte-p ((b i64)) -> bool
+  (or (and (fx>= b 48) (fx<= b 57))
+      (and (fx>= b 65) (fx<= b 90))
+      (and (fx>= b 97) (fx<= b 122))
+      (fx= b 95) (fx= b 45) (fx= b 33) (fx= b 63)
+      (fx= b 47) (fx= b 42) (fx= b 43) (fx= b 60)
+      (fx= b 62) (fx= b 61) (fx= b 46) (fx= b 58)
+      (fx= b 36) (fx= b 37) (fx= b 38)))
+
+;; Scan an entire file buffer outside string literals (including multi-line strings) and `;` comments
+;; for a standalone `!dyn` token, returning the 1-based line number of the first hit or 0 if clean.
+(def- buf-find-code-dyn-loop ((txt str) (i i64) (n i64) (lno i64)
+                              (in-str bool) (esc bool) (in-comment bool)) -> i64
+  (if (fx>= i n)
+    0
+    (let ((b (byte txt i)))
+      (cond
+        (in-comment
+         (if (fx= b 10)
+           (buf-find-code-dyn-loop txt (fx+ i 1) n (fx+ lno 1) nil nil nil)
+           (buf-find-code-dyn-loop txt (fx+ i 1) n lno nil nil t)))
+        (in-str
+         (let ((next-lno (if (fx= b 10) (fx+ lno 1) lno)))
+           (cond
+             (esc (buf-find-code-dyn-loop txt (fx+ i 1) n next-lno t nil nil))
+             ((fx= b 92) (buf-find-code-dyn-loop txt (fx+ i 1) n next-lno t t nil))
+             ((fx= b 34) (buf-find-code-dyn-loop txt (fx+ i 1) n next-lno nil nil nil))
+             (t (buf-find-code-dyn-loop txt (fx+ i 1) n next-lno t nil nil)))))
+        ((fx= b 10)
+         (buf-find-code-dyn-loop txt (fx+ i 1) n (fx+ lno 1) nil nil nil))
+        ((fx= b 59)
+         (buf-find-code-dyn-loop txt (fx+ i 1) n lno nil nil t))
+        ((fx= b 34)
+         (buf-find-code-dyn-loop txt (fx+ i 1) n lno t nil nil))
+        ((and (fx= b 33)
+              (fx<= (fx+ i 4) n)
+              (equal (sub txt i (fx+ i 4)) "!dyn")
+              (or (fx= i 0) (not (ident-byte-p (byte txt (fx- i 1)))))
+              (or (fx= (fx+ i 4) n) (not (ident-byte-p (byte txt (fx+ i 4))))))
+         lno)
+        (t (buf-find-code-dyn-loop txt (fx+ i 1) n lno nil nil nil))))))
+
+;; Return t iff raw bytes contain UTF-8 em dash U+2014 (0xE2 0x80 0x94).
+(def- has-em-dash-loop ((txt str) (i i64) (n i64)) -> bool
+  (cond
+    ((fx> (fx+ i 3) n) nil)
+    ((and (fx= (byte txt i) 226)
+          (fx= (byte txt (fx+ i 1)) 128)
+          (fx= (byte txt (fx+ i 2)) 148))
+     t)
+    (t (has-em-dash-loop txt (fx+ i 1) n))))
+
+;; Check the full file buffer for non-comment, non-string `!dyn` tokens.
+(def- check-file-dyn ((path str) (txt str)) -> bool
+  (let ((hit-lno (buf-find-code-dyn-loop txt 0 (len txt) 1 nil nil nil)))
+    (if (fx> hit-lno 0)
+      (error (cat "HYGIENE FAIL: non-comment !dyn in " path ":" (str hit-lno)))
+      t)))
+
+;; Scan all .aln files in lib/exp/ml/ for zero non-comment `!dyn` and zero em dashes.
+(def- scan-ml-hygiene-loop ((dir str) (entries (list str)) (count i64)) -> i64 (!fs-ro)
+  (if (null entries)
+    count
+    (let ((name (car entries)))
+      (if (s/ends-with name ".aln")
+        (let* ((path (sh/path-join dir name))
+               (txt (read-file path)))
+          (if (has-em-dash-loop txt 0 (len txt))
+            (error (cat "HYGIENE FAIL: UTF-8 em dash found in " path))
+            nil)
+          (check-file-dyn path txt)
+          (scan-ml-hygiene-loop dir (cdr entries) (fx+ count 1)))
+        (scan-ml-hygiene-loop dir (cdr entries) count)))))
+
+;; Gate 1: Verify 0 non-comment `!dyn` and 0 em dashes across all lib/exp/ml/*.aln files.
+(def- test-gate1-ml-hygiene () -> bool (!io !fs-ro)
+  ;; Self-test the !dyn buffer scanner and spill parser against adversarial edge cases
+  (assert-true "multiline string containing !dyn ignored"
+               (fx= (buf-find-code-dyn-loop "(def x \"line1\n!dyn\nline3\")" 0 26 1 nil nil nil) 0))
+  (assert-true "code !dyn after multiline string caught"
+               (fx= (buf-find-code-dyn-loop "(def x \"a\nb\") !dyn" 0 18 1 nil nil nil) 2))
+  (assert-true "identifier !dyn? not false-positive"
+               (fx= (buf-find-code-dyn-loop "(def !dyn? 1)" 0 13 1 nil nil nil) 0))
+  (assert-true "10 bytes spill stores rejected"
+               (not (line-is-zero-spill-p "ptxas info : 10 bytes spill stores, 0 bytes spill loads")))
+  (assert-true "0 bytes spill stores accepted"
+               (line-is-zero-spill-p "ptxas info : 0 bytes gmem, 0 bytes spill stores, 0 bytes spill loads"))
+  (let* ((entries (sys-readdir "lib/exp/ml"))
+         (cnt (scan-ml-hygiene-loop "lib/exp/ml" entries 0)))
+    (assert-true "lib/exp/ml has >= 75 .aln modules" (fx>= cnt 75))
+    (print (cat "[PASS] gate1_hygiene: " (str cnt) " lib/exp/ml/*.aln files (0 !dyn, 0 em dashes)"))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Gate 2: Dynamic discovery of RT_CUDA_*_PTX[] and ptxas sm_80/sm_90 0-spill gate
+;; ---------------------------------------------------------------------------
+
+;; Scan lines of one ext/ml/*.{h,c} file for `static const char RT_CUDA_*_PTX []` declarations.
+(def- extract-ptx-syms-lines ((lines (list str)) (acc (list str))) -> (list str)
+  (if (null lines)
+    acc
+    (let* ((ln (s/trim (car lines)))
+           (pfx "static const char "))
+      (if (s/starts-with ln pfx)
+        (let* ((rest (s/trim (sub ln (len pfx) (len ln))))
+               (br (string-find rest "[]" 0)))
+          (if (fx> br 0)
+            (let ((sym (s/trim (sub rest 0 br))))
+              (if (and (s/starts-with sym "RT_CUDA_")
+                       (s/ends-with sym "_PTX"))
+                (extract-ptx-syms-lines (cdr lines) (cons sym acc))
+                (extract-ptx-syms-lines (cdr lines) acc)))
+            (extract-ptx-syms-lines (cdr lines) acc)))
+        (extract-ptx-syms-lines (cdr lines) acc)))))
+
+;; Scan all ext/ml/*.h and ext/ml/*.c sources and collect every built-in RT_CUDA_*_PTX symbol name.
+(def- discover-ptx-syms-loop ((dir str) (entries (list str)) (acc (list str))) -> (list str) (!fs-ro)
+  (if (null entries)
+    (reverse acc)
+    (let ((name (car entries)))
+      (if (or (s/ends-with name ".h") (s/ends-with name ".c"))
+        (let ((txt (read-file (sh/path-join dir name))))
+          (discover-ptx-syms-loop dir (cdr entries) (extract-ptx-syms-lines (s/split-lines txt) acc)))
+        (discover-ptx-syms-loop dir (cdr entries) acc)))))
+
+;; Format C11 dump_one(...) calls for every discovered RT_CUDA_*_PTX symbol.
+(def- format-dump-calls ((syms (list str)) (acc (list str))) -> str
+  (if (null syms)
+    (string-join (reverse acc) "\n")
+    (let ((sym (car syms)))
+      (format-dump-calls (cdr syms)
+                         (cons (cat "  dump_one(d, \"" sym "\", " sym ");") acc)))))
+
+;; Build the C11 extractor source that includes ext/ml/alien_ml_rt.c and writes each compiled PTX module.
+(def- build-dumper-c-src ((syms (list str))) -> str
+  (cat "#define main alien_ml_rt_disabled_main\n"
+       "#include \"alien_ml_rt.c\"\n"
+       "#undef main\n\n"
+       "static void dump_one(const char *dir, const char *name, const char *ptx) {\n"
+       "  char path[512];\n"
+       "  snprintf(path, sizeof(path), \"%s/%s.ptx\", dir, name);\n"
+       "  FILE *f = fopen(path, \"wb\");\n"
+       "  if (!f) { fprintf(stderr, \"fopen failed: %s\\n\", path); exit(1); }\n"
+       "  fwrite(ptx, 1, strlen(ptx), f);\n"
+       "  fclose(f);\n"
+       "}\n\n"
+       "int main(int argc, char **argv) {\n"
+       "  if (argc < 2) return 2;\n"
+       "  const char *d = argv[1];\n"
+       (format-dump-calls syms nil) "\n"
+       "  return 0;\n"
+       "}\n"))
+
+;; Count `.visible .entry` kernel declarations in PTX text.
+(def- count-ptx-entries ((lines (list str)) (acc i64)) -> i64
+  (if (null lines)
+    acc
+    (let ((ln (s/trim (car lines))))
+      (count-ptx-entries (cdr lines)
+                         (if (and (s/starts-with ln ".visible") (s/contains ln ".entry"))
+                           (fx+ acc 1)
+                           acc)))))
+
+;; Return t iff byte b is an ASCII digit '0'..'9'.
+(def- ascii-digit-p ((b i64)) -> bool
+  (and (fx>= b 48) (fx<= b 57)))
+
+;; Return t iff line ln reports exactly zero spill stores and zero spill loads (guarding leading digit).
+(def- line-is-zero-spill-p ((ln str)) -> bool
+  (let ((idx (string-find ln "0 bytes spill stores, 0 bytes spill loads" 0)))
+    (and (fx>= idx 0)
+         (or (fx= idx 0)
+             (not (ascii-digit-p (byte ln (fx- idx 1))))))))
+
+;; Return the first line reporting non-zero register spills in ptxas -v output, or nil if 0 spills.
+(def- find-nonzero-spill-line ((lines (list str))) -> (? str)
+  (if (null lines)
+    nil
+    (let ((ln (car lines)))
+      (if (and (s/contains ln "spill")
+               (not (line-is-zero-spill-p ln)))
+        ln
+        (find-nonzero-spill-line (cdr lines))))))
+
+;; Locate NVIDIA ptxas via ALIEN_ML_PTXAS or PATH.
+(def- find-ptxas-exe () -> (? str) (!fs-ro !exec)
+  (let ((env-p (sh/getenv "ALIEN_ML_PTXAS")))
+    (if (and (stringp env-p) (fx> (len env-p) 0) (sh/file-p env-p))
+      env-p
+      (sh/which "ptxas"))))
+
+;; Locate a C11 compiler (cc, gcc, or clang).
+(def- find-cc-exe () -> (? str) (!fs-ro !exec)
+  (or (sh/which "cc") (sh/which "gcc") (sh/which "clang")))
+
+;; Verify one dumped PTX module on arch (sm_80 or sm_90) for 0 errors and 0 B spills.
+(def- verify-ptx-arch ((ptxas str) (td str) (sym str) (arch str)) -> bool (!exec)
+  (let* ((ptx-path (sh/path-join td (cat sym ".ptx")))
+         (cubin-path (sh/path-join td (cat sym "_" arch ".cubin")))
+         (res (sh/exec-cmd (list ptxas "--gpu-name" arch "-v" ptx-path "-o" cubin-path) ""))
+         (rc (at res 0))
+         (out (cat (at res 1) "\n" (at res 2))))
+    (if (not (fx= rc 0))
+      (error (cat "PTXAS FAIL (" sym " " arch "): " out))
+      (let ((bad (find-nonzero-spill-line (s/split-lines out))))
+        (if (not (null bad))
+          (error (cat "PTXAS SPILL FAIL (" sym " " arch "): " bad))
+          t)))))
+
+;; Verify all dumped built-in PTX modules, returning total kernel count.
+(def- verify-dumped-modules ((td str) (syms (list str)) (ptxas (? str)) (tot-k i64)) -> i64 (!fs-ro !exec)
+  (if (null syms)
+    tot-k
+    (let* ((sym (car syms))
+           (ptx-path (sh/path-join td (cat sym ".ptx")))
+           (txt (read-file ptx-path))
+           (nk (count-ptx-entries (s/split-lines txt) 0)))
+      (assert-true (cat sym " has >= 1 kernel") (fx>= nk 1))
+      (if (not (null ptxas))
+        (progn
+          (verify-ptx-arch ptxas td sym "sm_80")
+          (verify-ptx-arch ptxas td sym "sm_90"))
+        nil)
+      (verify-dumped-modules td (cdr syms) ptxas (fx+ tot-k nk)))))
+
+;; Gate 2: Extract all built-in RT_CUDA_*_PTX[] modules via C11 and verify sm_80/sm_90 0-spill.
+(def- test-gate2-builtin-ptx () -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((syms (discover-ptx-syms-loop "ext/ml" (sys-readdir "ext/ml") nil))
+         (n-syms (length syms)))
+    (assert-true "discovered >= 13 built-in RT_CUDA_*_PTX modules" (fx>= n-syms 13))
+    (let ((cc (find-cc-exe)))
+      (if (null cc)
+        (progn
+          (print (cat "[SKIP] gate2_builtin_ptx: C11 compiler not found (discovered "
+                      (str n-syms) " modules)"))
+          t)
+        (let* ((td (sh/mktemp-dir "alien_m10_ptx_"))
+               (r (xa-try
+                    (lambda ()
+                      (let* ((c-path (sh/path-join td "dump_ptx.c"))
+                             (bin-path (sh/path-join td "dump_ptx"))
+                             (_w (sh/write-atomic c-path (build-dumper-c-src syms) 384))
+                             (comp (sh/exec-cmd (list cc "-std=c11" "-O0" "-Iext/ml" c-path "-o" bin-path "-lm" "-ldl" "-lpthread") "")))
+                        (if (not (fx= (at comp 0) 0))
+                          (error (cat "C11 dump_ptx compile failed: " (at comp 2)))
+                          nil)
+                        (let ((run (sh/exec-cmd (list bin-path td) "")))
+                          (if (not (fx= (at run 0) 0))
+                            (error (cat "dump_ptx execution failed: " (at run 2)))
+                            nil))
+                        (let* ((ptxas (find-ptxas-exe))
+                               (tot-k (verify-dumped-modules td syms ptxas 0)))
+                          (assert-true "built-in PTX total kernels >= 174" (fx>= tot-k 174))
+                          (if (null ptxas)
+                            (print (cat "[SKIP] gate2_builtin_ptx: ptxas not found (extracted "
+                                        (str n-syms) " modules / " (str tot-k) " kernels)"))
+                            (print (cat "[PASS] gate2_builtin_ptx: " (str n-syms) " modules, "
+                                        (str tot-k) " kernels (sm_80 & sm_90 0 B spill)")))
+                          t)))))
+               (_rm (sh/rm-rf td)))
+          (if (eq (at r 0) 'ok)
+            (at r 1)
+            (error (str (at r 1)))))))))
+
+;; ---------------------------------------------------------------------------
+;; Gate 3: Wave-T9A --strict-types --caps none regression gate (12 pure ML modules)
+;; ---------------------------------------------------------------------------
+
+;; Return the canonical list of pure foundational ML modules certified under --strict-types --caps none.
+(def- strict-ml-modules () -> (list str)
+  (list "lib/exp/ml/shape.aln"
+        "lib/exp/ml/num.aln"
+        "lib/exp/ml/math_pure.aln"
+        "lib/exp/ml/philox.aln"
+        "lib/exp/ml/bin_codec.aln"
+        "lib/exp/ml/verify_gpu.aln"
+        "lib/exp/ml/verify_num.aln"
+        "lib/exp/ml/verify_paged_kv.aln"
+        "lib/exp/ml/verify_pytree.aln"
+        "lib/exp/ml/verify_mem_plan.aln"
+        "lib/exp/ml/verify_checkpoint.aln"
+        "lib/exp/ml/verify_tbe_hstu.aln"))
+
+;; Locate the alien driver executable (prefer repo build/alien, fallback to PATH).
+(def- find-alien-exe () -> (? str) (!fs-ro !exec)
+  (if (sh/exec-p "build/alien")
+    "build/alien"
+    (sh/which "alien")))
+
+;; Compile every strict ML module with --strict-types --caps none into td.
+(def- check-strict-modules-loop ((alien str) (td str) (mods (list str)) (cnt i64)) -> i64 (!exec)
+  (if (null mods)
+    cnt
+    (let* ((m (car mods))
+           (out-elf (sh/path-join td (cat "st_" (str cnt))))
+           (res (sh/exec-cmd (list alien "-O1" "--strict-types" "--caps" "none"
+                                   "--lib-dir" "lib" "--file" m "--out-elf" out-elf) ""))
+           (rc (at res 0)))
+      (if (not (fx= rc 0))
+        (error (cat "STRICT-TYPES FAIL (" m "): " (at res 1) "\n" (at res 2)))
+        (check-strict-modules-loop alien td (cdr mods) (fx+ cnt 1))))))
+
+;; Gate 3: Verify all 12 foundational pure ML modules pass --strict-types --caps none.
+(def- test-gate3-strict-types () -> bool (!io !fs !fs-ro !exec !try)
+  (let ((alien (find-alien-exe)))
+    (if (null alien)
+      (error "ASSERTION FAILED: alien compiler driver not found")
+      (let* ((td (sh/mktemp-dir "alien_m10_strict_"))
+             (r (xa-try
+                  (lambda ()
+                    (let ((cnt (check-strict-modules-loop alien td (strict-ml-modules) 0)))
+                      (assert-true "verified >= 12 strict-typed pure ML modules" (fx>= cnt 12))
+                      (print (cat "[PASS] gate3_strict_types: " (str cnt) " pure ML modules (--strict-types --caps none)"))
+                      t))))
+             (_rm (sh/rm-rf td)))
+        (if (eq (at r 0) 'ok)
+          (at r 1)
+          (error (str (at r 1))))))))
+
+;; Run all 3 M10 hygiene, built-in PTX, and --strict-types verification gates.
+(def main () -> str (!io !fs !fs-ro !exec !try)
+  (test-gate1-ml-hygiene)
+  (test-gate2-builtin-ptx)
+  (test-gate3-strict-types)
+  "M10_PTX_HYGIENE_ALL_PASSED")
