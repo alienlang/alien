@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 832 fns, 0 structs | 75 effectful]
+# [Alien pure view (python) | 833 fns, 0 structs | 75 effectful]
 # effects: sys-exec=25
 from __future__ import annotations
 from typing import Annotated
@@ -366,12 +366,37 @@ def xao_trait_name_p(x) -> bool:
         else None
     )
 
-# Recognize a Wave-T9C constrained generic binder `(tyvar TraitName)` in a def header tail; a 1 or 3+ element list,
-# a non-symbol member, or a builtin type name in trait position is rejected so the whole header stays invalid.
+# Validate every trait name in a constrained generic binder `(tyvar Trait1 Trait2 ...)`, rejecting
+# non-trait names and duplicate trait bounds on the same type variable.
+# local
+def xao_trait_names_valid_loop(xs, seen) -> bool:
+    if (xs is None):
+        return True
+    elif (not pairp(xs)):
+        return None
+    elif (not al_truthy(xao_trait_name_p(head(xs)))):
+        return None
+    else:
+        low = string_downcase(str(head(xs)))
+        if (low in seen):
+            return None
+        else:
+            return xao_trait_names_valid_loop(tail(xs), map_put(seen, low, True))
+
+# Recognize a Wave-T9C constrained generic binder `(tyvar Trait1 ...)` in a def header tail; empty or
+# 1-element lists, non-symbol members, builtin types in trait position, or duplicate trait bounds are rejected.
 def xao_fn_hdr_constraint_p(x) -> bool:
     return (
-        (xao_trait_name_p(head(tail(x))) if al_truthy(xao_non_nil_sym_p(head(x))) else None)
-        if al_truthy(xao_list_len_eq(x, 2))
+        (
+            (
+                (xao_trait_names_valid_loop(tail(x), {}) if al_truthy(xao_non_nil_sym_p(head(x))) else None)
+                if pairp(tail(x))
+                else None
+            )
+            if al_truthy(xao_proper_list_p(x))
+            else None
+        )
+        if pairp(x)
         else None
     )
 
@@ -18885,54 +18910,69 @@ def xao_st_test_t9c(laws, tmp_dir):
                         (
                             (
                                 (
-                                    al_equal(xao_fn_hdr_tparams([sym("mix"), sym("a"), [sym("b"), sym("ord")], sym("!e")]), [sym("a"), sym("b")]) and
                                     (
-                                        al_equal(xao_fn_hdr_eparams([sym("mix"), sym("a"), [sym("b"), sym("ord")], sym("!e")]), [sym("!e")]) and
                                         (
-                                            al_bool((xao_fn_hdr_valid_p([sym("f"), [sym("a"), sym("i64")]]) is None)) and
                                             (
-                                                al_bool((xao_fn_hdr_valid_p([sym("f"), [sym("a"), sym("str")]]) is None)) and
+                                                al_equal(xao_fn_hdr_name([sym("rel"), [sym("a"), sym("eq"), sym("ord")], sym("!e")]), sym("rel")) and
                                                 (
-                                                    al_bool((xao_fn_hdr_valid_p([sym("f"), [sym("a"), sym("bool")]]) is None)) and
+                                                    al_equal(xao_fn_hdr_tparams([sym("rel"), [sym("a"), sym("eq"), sym("ord")], sym("!e")]), [sym("a")]) and
                                                     (
-                                                        al_bool((xao_fn_hdr_valid_p([sym("f"), [sym("a"), sym("vec")]]) is None)) and
+                                                        al_equal(xao_fn_hdr_eparams([sym("rel"), [sym("a"), sym("eq"), sym("ord")], sym("!e")]), [sym("!e")]) and
                                                         (
-                                                            al_bool((xao_fn_hdr_valid_p([sym("f"), [sym("a"), sym("map")]]) is None)) and
+                                                            al_bool((xao_fn_hdr_valid_p([sym("f"), [sym("a"), sym("ord"), sym("ord")]]) is None)) and
                                                             (
-                                                                al_bool((xao_fn_hdr_valid_p([sym("f"), [sym("a"), sym("fn")]]) is None)) and
+                                                                al_bool((xao_fn_hdr_valid_p([sym("f"), [sym("a"), sym("ord"), sym("i64")]]) is None)) and
                                                                 (
-                                                                    al_bool((xao_fn_hdr_valid_p([sym("f"), [sym("a"), sym("type")]]) is None)) and
+                                                                    al_bool((xao_fn_hdr_valid_p([sym("f"), [sym("a"), sym("ord"), 7]]) is None)) and
                                                                     (
-                                                                        al_bool((xao_fn_hdr_valid_p([sym("f"), [sym("a")]]) is None)) and
+                                                                        al_bool((xao_fn_hdr_valid_p([sym("f"), [sym("a"), sym("i64")]]) is None)) and
                                                                         (
-                                                                            al_bool((xao_fn_hdr_valid_p([sym("f"), [sym("a"), sym("ord"), sym("extra")]]) is None)) and
+                                                                            al_bool((xao_fn_hdr_valid_p([sym("f"), [sym("a"), sym("str")]]) is None)) and
                                                                             (
-                                                                                al_bool((xao_fn_hdr_valid_p([sym("f"), None]) is None)) and
+                                                                                al_bool((xao_fn_hdr_valid_p([sym("f"), [sym("a"), sym("bool")]]) is None)) and
                                                                                 (
-                                                                                    al_bool((xao_fn_hdr_valid_p([sym("f"), [sym("a"), "Ord"]]) is None)) and
+                                                                                    al_bool((xao_fn_hdr_valid_p([sym("f"), [sym("a"), sym("vec")]]) is None)) and
                                                                                     (
-                                                                                        al_bool((xao_fn_hdr_valid_p([sym("f"), [sym("a"), 7]]) is None)) and
+                                                                                        al_bool((xao_fn_hdr_valid_p([sym("f"), [sym("a"), sym("map")]]) is None)) and
                                                                                         (
-                                                                                            al_bool((xao_fn_hdr_valid_p([sym("f"), [[sym("a")], sym("ord")]]) is None)) and
+                                                                                            al_bool((xao_fn_hdr_valid_p([sym("f"), [sym("a"), sym("fn")]]) is None)) and
                                                                                             (
-                                                                                                al_bool((xao_fn_hdr_valid_p([sym("f"), [sym("!e"), sym("ord")]]) is None)) and
+                                                                                                al_bool((xao_fn_hdr_valid_p([sym("f"), [sym("a"), sym("type")]]) is None)) and
                                                                                                 (
-                                                                                                    al_bool((xao_fn_hdr_valid_p([sym("f"), [sym("a"), sym("!e")]]) is None)) and
+                                                                                                    al_bool((xao_fn_hdr_valid_p([sym("f"), [sym("a")]]) is None)) and
                                                                                                     (
-                                                                                                        al_bool((xao_fn_hdr_valid_p([sym("f"), [True, sym("ord")]]) is None)) and
+                                                                                                        al_bool((xao_fn_hdr_valid_p([sym("f"), None]) is None)) and
                                                                                                         (
-                                                                                                            al_bool((xao_fn_hdr_valid_p([sym("f"), [sym("i64"), sym("ord")]]) is None)) and
+                                                                                                            al_bool((xao_fn_hdr_valid_p([sym("f"), [sym("a"), "Ord"]]) is None)) and
                                                                                                             (
-                                                                                                                al_bool((xao_fn_hdr_valid_p([sym("f"), [string_to_symbol("a/b"), sym("ord")]]) is None)) and
+                                                                                                                al_bool((xao_fn_hdr_valid_p([sym("f"), [sym("a"), 7]]) is None)) and
                                                                                                                 (
-                                                                                                                    al_bool((xao_fn_hdr_valid_p([sym("f"), [sym("a"), string_to_symbol("m/Ord")]]) is None)) and
+                                                                                                                    al_bool((xao_fn_hdr_valid_p([sym("f"), [[sym("a")], sym("ord")]]) is None)) and
                                                                                                                     (
-                                                                                                                        al_bool((xao_fn_hdr_valid_p([sym("f"), [empty_sym, sym("ord")]]) is None)) and
+                                                                                                                        al_bool((xao_fn_hdr_valid_p([sym("f"), [sym("!e"), sym("ord")]]) is None)) and
                                                                                                                         (
-                                                                                                                            al_bool((xao_fn_hdr_valid_p([sym("f"), [sym("a"), empty_sym]]) is None)) and
+                                                                                                                            al_bool((xao_fn_hdr_valid_p([sym("f"), [sym("a"), sym("!e")]]) is None)) and
                                                                                                                             (
-                                                                                                                                al_bool((xao_fn_hdr_valid_p([sym("f"), [sym("a"), sym("ord")], [sym("a"), sym("show")]]) is None)) and
-                                                                                                                                al_bool((xao_fn_hdr_valid_p([sym("f"), [sym("a"), sym("ord")], sym("a")]) is None))
+                                                                                                                                al_bool((xao_fn_hdr_valid_p([sym("f"), [True, sym("ord")]]) is None)) and
+                                                                                                                                (
+                                                                                                                                    al_bool((xao_fn_hdr_valid_p([sym("f"), [sym("i64"), sym("ord")]]) is None)) and
+                                                                                                                                    (
+                                                                                                                                        al_bool((xao_fn_hdr_valid_p([sym("f"), [string_to_symbol("a/b"), sym("ord")]]) is None)) and
+                                                                                                                                        (
+                                                                                                                                            al_bool((xao_fn_hdr_valid_p([sym("f"), [sym("a"), string_to_symbol("m/Ord")]]) is None)) and
+                                                                                                                                            (
+                                                                                                                                                al_bool((xao_fn_hdr_valid_p([sym("f"), [empty_sym, sym("ord")]]) is None)) and
+                                                                                                                                                (
+                                                                                                                                                    al_bool((xao_fn_hdr_valid_p([sym("f"), [sym("a"), empty_sym]]) is None)) and
+                                                                                                                                                    (
+                                                                                                                                                        al_bool((xao_fn_hdr_valid_p([sym("f"), [sym("a"), sym("ord")], [sym("a"), sym("show")]]) is None)) and
+                                                                                                                                                        al_bool((xao_fn_hdr_valid_p([sym("f"), [sym("a"), sym("ord")], sym("a")]) is None))
+                                                                                                                                                    )
+                                                                                                                                                )
+                                                                                                                                            )
+                                                                                                                                        )
+                                                                                                                                    )
+                                                                                                                                )
                                                                                                                             )
                                                                                                                         )
                                                                                                                     )
@@ -18954,8 +18994,14 @@ def xao_st_test_t9c(laws, tmp_dir):
                                                     )
                                                 )
                                             )
+                                            if al_truthy(xao_fn_hdr_valid_p([sym("rel"), [sym("a"), sym("eq"), sym("ord")]]))
+                                            else None
                                         )
+                                        if al_equal(xao_fn_hdr_eparams([sym("mix"), sym("a"), [sym("b"), sym("ord")], sym("!e")]), [sym("!e")])
+                                        else None
                                     )
+                                    if al_equal(xao_fn_hdr_tparams([sym("mix"), sym("a"), [sym("b"), sym("ord")], sym("!e")]), [sym("a"), sym("b")])
+                                    else None
                                 )
                                 if al_truthy(xao_fn_hdr_valid_p([sym("mix"), sym("a"), [sym("b"), sym("ord")], sym("!e")]))
                                 else None
@@ -19049,7 +19095,7 @@ def xao_st_test_t9c(laws, tmp_dir):
             [sym("progn"), [sym("fxshl"), sym("n"), 3], sym("x")]
         ]
     ], laws)
-    r6 = xao_st_check_prog("t9c-malformed-constraint-kept", ("(def (bad-ty (a i64)) ((n i64)) -> i64 (fx+ n 0))\n" + "(def (bad-arity (a Ord Extra)) ((n i64)) -> i64 (fx+ n 0))\n" + "(def (bad-dup (a Ord) (a Show)) ((n i64)) -> i64 (fx+ n 0))\n"), [
+    r6 = xao_st_check_prog("t9c-malformed-constraint-kept", ("(def (bad-ty (a i64)) ((n i64)) -> i64 (fx+ n 0))\n" + "(def (bad-dup-tr (a Ord Ord)) ((n i64)) -> i64 (fx+ n 0))\n" + "(def (bad-dup (a Ord) (a Show)) ((n i64)) -> i64 (fx+ n 0))\n"), [
         [
             sym("def"),
             [sym("bad-ty"), [sym("a"), sym("i64")]],
@@ -19060,7 +19106,7 @@ def xao_st_test_t9c(laws, tmp_dir):
         ],
         [
             sym("def"),
-            [sym("bad-arity"), [sym("a"), sym("ord"), sym("extra")]],
+            [sym("bad-dup-tr"), [sym("a"), sym("ord"), sym("ord")]],
             [[sym("n"), sym("i64")]],
             sym("->"),
             sym("i64"),
@@ -19073,6 +19119,58 @@ def xao_st_test_t9c(laws, tmp_dir):
             sym("->"),
             sym("i64"),
             [sym("fx+"), sym("n"), 0]
+        ]
+    ], laws)
+    r6b = xao_st_check_prog("w10-t9c-multi-constraint-shadow-and-opt", ("(trait (Eq a) (same ((x a) (y a)) -> bool))\n" + "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n" + "(impl (Eq i64) (def same ((x i64) (y i64)) -> bool (= x y)))\n" + "(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n" + "(def (fx+ (a Eq Ord)) ((x a) (y a)) -> i64 (if (same x y) (fx* 50 2) (cmp x y)))\n" + "(def caller ((x i64)) -> i64 (fx+ x 0))\n"), [
+        [
+            sym("trait"),
+            [sym("eq"), sym("a")],
+            [sym("same"), [[sym("x"), sym("a")], [sym("y"), sym("a")]], sym("->"), sym("bool")]
+        ],
+        [
+            sym("trait"),
+            [sym("ord"), sym("a")],
+            [sym("cmp"), [[sym("x"), sym("a")], [sym("y"), sym("a")]], sym("->"), sym("i64")]
+        ],
+        [
+            sym("impl"),
+            [sym("eq"), sym("i64")],
+            [
+                sym("def"),
+                sym("same"),
+                [[sym("x"), sym("i64")], [sym("y"), sym("i64")]],
+                sym("->"),
+                sym("bool"),
+                [sym("="), sym("x"), sym("y")]
+            ]
+        ],
+        [
+            sym("impl"),
+            [sym("ord"), sym("i64")],
+            [
+                sym("def"),
+                sym("cmp"),
+                [[sym("x"), sym("i64")], [sym("y"), sym("i64")]],
+                sym("->"),
+                sym("i64"),
+                [sym("-"), sym("x"), sym("y")]
+            ]
+        ],
+        [
+            sym("def"),
+            [sym("fx+"), [sym("a"), sym("eq"), sym("ord")]],
+            [[sym("x"), sym("a")], [sym("y"), sym("a")]],
+            sym("->"),
+            sym("i64"),
+            [sym("if"), [sym("same"), sym("x"), sym("y")], 100, [sym("cmp"), sym("x"), sym("y")]]
+        ],
+        [
+            sym("def"),
+            sym("caller"),
+            [[sym("x"), sym("i64")]],
+            sym("->"),
+            sym("i64"),
+            [sym("fx+"), sym("x"), 0]
         ]
     ], laws)
     mg_src = ("(defmacro twice (e) (list 'fx+ e e))\n" + "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n" + "(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (twice (fx+ x 0)))" + " (def eqv ((x i64) (y i64)) -> bool (fx= (fx+ x 0) y)))\n" + "(def plain ((n i64)) -> i64 (fx+ n 0))\n")
@@ -19221,7 +19319,11 @@ def xao_st_test_t9c(laws, tmp_dir):
         (
             (
                 (
-                    (((r8 if al_truthy(r7) else None) if al_truthy(r6) else None) if al_truthy(r5) else None)
+                    (
+                        (((r8 if al_truthy(r7) else None) if al_truthy(r6b) else None) if al_truthy(r6) else None)
+                        if al_truthy(r5)
+                        else None
+                    )
                     if al_truthy(r4)
                     else None
                 )

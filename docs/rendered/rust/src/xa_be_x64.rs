@@ -1,9 +1,10 @@
-// [Alien pure view (rust) | 868 fns, 0 structs | 3 effectful]
+// [Alien pure view (rust) | 890 fns, 0 structs | 4 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
 // al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
 fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
@@ -24888,6 +24889,56 @@ pub fn xa_be_x64_jit_collect_irs_lbls(irs: Val, tbl: Val) -> Val {
     }
 }
 
+/// Add to `need` every string label that a label-referencing opcode in the normalized list `insts` names and the unit
+/// does not define: `jmp`/`jmps`/`call`/`mov-ripr`/`quad-label` keep it in slot 1, `jcc`/`jccs`/`lea-rip`/`mov-rrip`
+/// in slot 2 (exactly the forms `xa-be-x64-jit-rw-ins` and `xa-be-x64-jit-rewrite-data` resolve against the host).
+pub fn xa_be_x64_jit_need_lbls(insts: Val, local_lbls: Val, need: Val) -> Val {
+    if insts.is_none() {
+        need
+    } else {
+        let ins = head(insts);
+        let lbl = {
+            match head(ins) {
+                7 | 8 | 9 | 17 | 47 => {
+                    nth(1, ins)
+                }
+                5 | 6 | 15 | 16 => {
+                    nth(2, ins)
+                }
+                _ => {
+                    None
+                }
+            }
+        };
+        xa_be_x64_jit_need_lbls(tail(insts), local_lbls, if (stringp(lbl) && (!local_lbls.contains_key(lbl)) && (!need.contains_key(lbl))) {
+            map_put(need, lbl, true)
+        } else {
+            need
+        })
+    }
+}
+
+/// Collect the external labels referenced by every normalized function IR in `irs`.
+pub fn xa_be_x64_jit_need_irs(irs: Val, local_lbls: Val, need: Val) -> Val {
+    if irs.is_none() {
+        need
+    } else {
+        xa_be_x64_jit_need_irs(tail(irs), local_lbls, xa_be_x64_jit_need_lbls(head(irs), local_lbls, need))
+    }
+}
+
+/// Bind the host symbols a unit references to their `rt_jit_symtab` addresses in one pass over the alist. Only names in
+/// `need` are inserted (a later duplicate wins, as in a full-table build), so a unit pays one hash probe per host
+/// symbol instead of two full 1,100+ entry map builds; the result is both the external table and the assembler seed.
+pub fn xa_be_x64_jit_ext_need(symalist: Val, need: Val, tbl: Val) -> Val {
+    if symalist.is_none() {
+        tbl
+    } else {
+        let ent = head(symalist);
+        xa_be_x64_jit_ext_need(tail(symalist), need, (if need.contains_key(head(ent)) { map_put(tbl, head(ent), tail(ent)) } else { tbl }))
+    }
+}
+
 /// Normalize every function IR in `irs` to numeric opcodes, preserving order.
 pub fn xa_be_x64_jit_norm_irs(irs: Val, acc: Val) -> Val {
     if irs.is_none() {
@@ -25076,7 +25127,9 @@ pub fn xa_be_x64_jit_stream_irs(irs: Val, jc: Val, next_id: Val, ven_map: Val, v
 }
 
 /// Link user, init, and top-level IR plus data into a W^X JIT package at `jitvbase`: user functions precede
-/// `xa_init_program` (the backtrace symbolization bound), top-level code and far veneers follow it.
+/// `xa_init_program` (the backtrace symbolization bound), top-level code and far veneers follow it. The host-symbol
+/// table holds only the externals the unit references (per call, so nothing is shared or stale across threads or
+/// units); it doubles as the assembler seed since no referenced external is a unit-local label.
 pub fn xa_be_x64_emit_jit(u_irs: Val, init_ir: Val, top_irs: Val, udata: Val, symalist: Val, jitvbase: Val) -> Val {
     let u_n = xa_be_x64_jit_norm_irs(u_irs, None);
     let init_n = xa_norm_insts(init_ir);
@@ -25089,9 +25142,20 @@ pub fn xa_be_x64_emit_jit(u_irs: Val, init_ir: Val, top_irs: Val, udata: Val, sy
         let __th_4 = xa_be_x64_jit_collect_irs_lbls(top_n, __th_3);
         xa_be_x64_jit_collect_lbls(udata_n, __th_4)
     };
-    let ext_tbl = xa_be_x64_jit_ext_tbl(symalist, HashMap::new());
+    let need = {
+        let __th_1 = HashMap::new();
+        let __th_2 = xa_be_x64_jit_need_irs(u_n, local_lbls, __th_1);
+        let __th_3 = xa_be_x64_jit_need_lbls(init_n, local_lbls, __th_2);
+        let __th_4 = xa_be_x64_jit_need_irs(top_n, local_lbls, __th_3);
+        xa_be_x64_jit_need_lbls(udata_n, local_lbls, __th_4)
+    };
+    let ext_tbl = if (need.len() == 0) {
+        HashMap::new()
+    } else {
+        xa_be_x64_jit_ext_need(symalist, need, HashMap::new())
+    };
     let jc = vec![local_lbls, ext_tbl, jitvbase];
-    let sst0 = xa_stream_new(0, xa_be_x64_jit_seed_tbl(symalist, local_lbls, None));
+    let sst0 = xa_stream_new(0, ext_tbl);
     let r1 = xa_be_x64_jit_stream_irs(u_n, jc, 0, HashMap::new(), None, sst0);
     let r2 = xa_be_x64_jit_stream_irs(vec![init_n], jc, nth(1, r1), nth(2, r1), nth(3, r1), nth(0, r1));
     let r3 = xa_be_x64_jit_stream_irs(top_n, jc, nth(1, r2), nth(2, r2), nth(3, r2), nth(0, r2));
@@ -25145,9 +25209,9 @@ pub fn xa_be_x64_jit_init_program_ir(cmod: Val, top_fn: Val, fn_lbl_map: Val) ->
     cons(smod3, xa_peephole_for_mod(reverse(b7), smod3))
 }
 
-/// Compile AIR-L functions to peepholed x86-64 IR lists (`o2-peep-p`: the AOT O2 peephole used for non-sandbox
-/// user code, else the module peephole), threading cmod intern tables; returns (irs . cmod).
-pub fn xa_be_x64_jit_compile_irs(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, fast_ra_p: Val, check_p: Val, o2_peep_p: Val, target: Val, acc: Val) -> Val {
+/// Compile AIR-L functions to peepholed x86-64 IR lists one after another (`o2-peep-p`: the AOT O2 peephole used for
+/// non-sandbox user code, else the module peephole), threading cmod intern tables; returns (irs . cmod).
+pub fn xa_be_x64_jit_compile_irs_seq(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, fast_ra_p: Val, check_p: Val, o2_peep_p: Val, target: Val, acc: Val) -> Val {
     if funcs.is_none() {
         cons(reverse(acc), cmod)
     } else {
@@ -25159,8 +25223,289 @@ pub fn xa_be_x64_jit_compile_irs(funcs: Val, fn_lbl_map: Val, data_map: Val, cmo
             let cmod1 = xa_be_x64_cmod_reset_hot(nth(1, payload));
             let ir = nth(0, payload);
             let opt = (if al_truthy(o2_peep_p) { xa_peephole_o2(ir) } else { xa_peephole_for_mod(ir, cmod1) });
-            xa_be_x64_jit_compile_irs(tail(funcs), fn_lbl_map, data_map, cmod1, fast_ra_p, check_p, o2_peep_p, target, cons(opt, acc))
+            xa_be_x64_jit_compile_irs_seq(tail(funcs), fn_lbl_map, data_map, cmod1, fast_ra_p, check_p, o2_peep_p, target, cons(opt, acc))
         }
+    }
+}
+
+/// Label-id span reserved for each parallel JIT codegen chunk (chunk k counts up from `id0 + (k+1) * span`), so worker
+/// labels never collide; a chunk that would outgrow it fails closed in `xa-be-x64-jit-par-merge`.
+pub fn xa_be_x64_jit_par_span() -> Val {
+    10000000
+}
+
+/// Worker cmod for one chunk: the fork-time module (its intern maps resolve what earlier code interned) with empty code,
+/// cold code, intern order lists, quotes and data, and the chunk's private label-id base.
+pub fn xa_be_x64_jit_par_cmod(mod_: Val, base_id: Val) -> Val {
+    let v = tail(tail(tail(mod_)));
+    cons(
+        None,
+        cons(
+            None,
+            cons(
+                base_id,
+                map_put(map_put(map_put(map_put(map_put(v, 7, None), 9, None), 11, None), 12, None), 13, None)
+            )
+        )
+    )
+}
+
+/// `pmap-vec` worker: compile one contiguous chunk of functions in order, exactly as the sequential loop would from the
+/// fork-time module; returns #(irs symord strord bigord quos data cold base-id final-id), the lists holding only
+/// what the chunk added (newest first).
+pub fn xa_be_x64_jit_par_chunk(task: Val) -> Val {
+    let r = xa_be_x64_jit_compile_irs_seq(al_at(task, 1), al_at(task, 3), al_at(task, 4), al_at(task, 2), al_at(task, 5), al_at(task, 6), al_at(task, 7), xa_air_ra_target_x64(), None);
+    let cm = tail(r);
+    vec![
+        head(r),
+        xa_cmod_xcmsymord(cm),
+        xa_cmod_xcmstrord(cm),
+        xa_cmod_xcmbigord(cm),
+        xa_cmod_xcmquos(cm),
+        xa_cmod_xcmdata(cm),
+        xa_cmod_xcmcold(cm),
+        al_at(task, 0),
+        xa_cmod_xcmid(cm)
+    ]
+}
+
+/// Build the contiguous, order-preserving chunk tasks from the chunk lists of `xa-be-x64-jit-par-split`.
+pub fn xa_be_x64_jit_par_tasks(chunks: Val, k: Val, id0: Val, cmod: Val, fn_lbl_map: Val, data_map: Val, fast_ra_p: Val, check_p: Val, o2_peep_p: Val, acc: Val) -> Val {
+    if chunks.is_none() {
+        xa_air_list_to_vec(reverse(acc))
+    } else {
+        let base = al_wrap((id0 + al_wrap((al_wrap((k + 1)) * xa_be_x64_jit_par_span()))));
+        xa_be_x64_jit_par_tasks(tail(chunks), al_wrap((k + 1)), id0, cmod, fn_lbl_map, data_map, fast_ra_p, check_p, o2_peep_p, cons(
+            vec![
+                base,
+                head(chunks),
+                xa_be_x64_jit_par_cmod(cmod, base),
+                fn_lbl_map,
+                data_map,
+                fast_ra_p,
+                check_p,
+                o2_peep_p
+            ],
+            acc
+        ))
+    }
+}
+
+/// Codegen cost proxy of one AIR-L function: its instruction count plus one per block.
+pub fn xa_be_x64_jit_fn_weight_loop(blks: Val, i: Val, n: Val, acc: Val) -> Val {
+    if (i >= n) {
+        acc
+    } else {
+        xa_be_x64_jit_fn_weight_loop(blks, al_wrap((i + 1)), n, al_wrap((acc + al_wrap((1 + xa_air_v_ninsts(xa_air_blk_insts(xa_air_v_blk_at(blks, i))))))))
+    }
+}
+
+/// Weights of `funcs` in order.
+pub fn xa_be_x64_jit_fn_weights(funcs: Val, acc: Val) -> Val {
+    if funcs.is_none() {
+        reverse(acc)
+    } else {
+        let blks = xa_air_fn_blocks(head(funcs));
+        xa_be_x64_jit_fn_weights(tail(funcs), cons(xa_be_x64_jit_fn_weight_loop(blks, 0, xa_air_v_nblks(blks), 0), acc))
+    }
+}
+
+/// Index of the first chunk boundary `j*wt/k` (j <= k) that cumulative weight `c` has not reached.
+pub fn xa_be_x64_jit_par_next_j(c: Val, k: Val, wt: Val, j: Val) -> Val {
+    if ((j < k) && (al_wrap((c * k)) >= al_wrap((j * wt)))) {
+        xa_be_x64_jit_par_next_j(c, k, wt, al_wrap((j + 1)))
+    } else {
+        j
+    }
+}
+
+/// Cut `funcs` (weights `ws`, total `wt`) into at most `k` contiguous non-empty chunks of about `wt/k` weight each,
+/// closing a chunk once the running weight `c` passes the next boundary; deterministic in the input alone.
+pub fn xa_be_x64_jit_par_split(funcs: Val, ws: Val, k: Val, wt: Val, c: Val, j: Val, cur: Val, acc: Val) -> Val {
+    if funcs.is_none() {
+        reverse((if cur.is_none() { acc } else { cons(reverse(cur), acc) }))
+    } else {
+        let c1 = al_wrap((c + head(ws)));
+        let cur1 = cons(head(funcs), cur);
+        if ((j < k) && (al_wrap((c1 * k)) >= al_wrap((j * wt)))) {
+            xa_be_x64_jit_par_split(tail(funcs), tail(ws), k, wt, c1, xa_be_x64_jit_par_next_j(c1, k, wt, j), None, cons(reverse(cur1), acc))
+        } else {
+            xa_be_x64_jit_par_split(tail(funcs), tail(ws), k, wt, c1, j, cur1, acc)
+        }
+    }
+}
+
+/// Sum of a weight list.
+pub fn xa_be_x64_jit_sum(ws: Val, acc: Val) -> Val {
+    if ws.is_none() {
+        acc
+    } else {
+        xa_be_x64_jit_sum(tail(ws), al_wrap((acc + head(ws))))
+    }
+}
+
+/// Fold one chunk's new intern entries (`fwd`, oldest first) into the module table `tbl` and order list `mord`: a key
+/// that an earlier chunk already interned keeps the module's id, and the chunk's label (`pfx` + id) for it is mapped to
+/// the module label in `ren`, exactly the dedup a sequential compile performs; returns (tbl mord ren).
+pub fn xa_be_x64_jit_par_merge_ord(fwd: Val, pfx: Val, mod_: Val, tbl: Val, mord: Val, ren: Val) -> Val {
+    if fwd.is_none() {
+        vec![tbl, mord, ren]
+    } else {
+        let it = head(fwd);
+        let hit = xa_sb_get_val(tail(it), tbl);
+        if hit.is_none() {
+            xa_be_x64_jit_par_merge_ord(tail(fwd), pfx, mod_, xa_sb_put(tail(it), head(it), tbl), cons(it, mord), ren)
+        } else {
+            xa_be_x64_jit_par_merge_ord(tail(fwd), pfx, mod_, tbl, mord, map_put(ren, xa_obj_sym(pfx, head(it), mod_), xa_obj_sym(pfx, hit, mod_)))
+        }
+    }
+}
+
+/// The renamed label operand of one IR instruction (label-bearing opcodes as in `xa-be-x64-jit-need-lbls`, symbolic or
+/// numeric), or nil when it carries no label from `ren`.
+pub fn xa_be_x64_jit_par_ren_lbl(ins: Val, ren: Val) -> Val {
+    let op = (if numberp(head(ins)) { head(ins) } else { xa_op_id(head(ins)) });
+    match op {
+        7 | 8 | 9 | 17 | 47 => {
+            ren.get(nth(1, ins))
+        }
+        5 | 6 | 15 | 16 => {
+            ren.get(nth(2, ins))
+        }
+        _ => {
+            None
+        }
+    }
+}
+
+/// True when some instruction of `insts` references a label renamed in `ren`.
+pub fn xa_be_x64_jit_par_ren_hit_p(insts: Val, ren: Val) -> Val {
+    if insts.is_none() {
+        None
+    } else if (xa_be_x64_jit_par_ren_lbl(head(insts), ren)).is_none() {
+        xa_be_x64_jit_par_ren_hit_p(tail(insts), ren)
+    } else {
+        true
+    }
+}
+
+/// Rewrite the label operands of `insts` through `ren` (renamed instructions come out in numeric-opcode form).
+pub fn xa_be_x64_jit_par_ren_insts(insts: Val, ren: Val, acc: Val) -> Val {
+    if insts.is_none() {
+        reverse(acc)
+    } else {
+        let ins = head(insts);
+        let nl = xa_be_x64_jit_par_ren_lbl(ins, ren);
+        let op = (if numberp(head(ins)) { head(ins) } else { xa_op_id(head(ins)) });
+        xa_be_x64_jit_par_ren_insts(tail(insts), ren, cons(
+            (if nl.is_none() { ins } else { (if al_truthy({
+                match op {
+                    7 | 8 | 9 | 17 | 47 => {
+                        true
+                    }
+                    _ => {
+                        None
+                    }
+                }
+            }) { cons(op, cons(nl, tail(tail(ins)))) } else { cons(op, cons(nth(1, ins), cons(nl, tail(tail(tail(ins)))))) }) }),
+            acc
+        ))
+    }
+}
+
+/// Apply `ren` to each function IR of a chunk, copying only the IRs that reference a renamed label.
+pub fn xa_be_x64_jit_par_ren_irs(irs: Val, ren: Val, acc: Val) -> Val {
+    if irs.is_none() {
+        reverse(acc)
+    } else {
+        xa_be_x64_jit_par_ren_irs(tail(irs), ren, cons(
+            if al_truthy(xa_be_x64_jit_par_ren_hit_p(head(irs), ren)) {
+                xa_be_x64_jit_par_ren_insts(head(irs), ren, None)
+            } else {
+                head(irs)
+            },
+            acc
+        ))
+    }
+}
+
+/// Merge chunk results in chunk order into the fork-time module `mod`: intern entries are deduplicated and renamed as
+/// above, quotes, data and cold code are prepended chunk by chunk, so the module and every IR match what the
+/// sequential loop produces up to label names; returns (irs . cmod) with the id counter past every chunk's span.
+pub fn xa_be_x64_jit_par_merge(res_vec: Val, idx: Val, mod_: Val, syms: Val, symord: Val, strs: Val, strord: Val, bigs: Val, bigord: Val, quos: Val, data: Val, cold: Val, irs_rev: Val) -> Val {
+    if (idx >= res_vec.len()) {
+        let v = tail(tail(tail(mod_)));
+        cons(
+            reverse(irs_rev),
+            cons(
+                None,
+                cons(
+                    cold,
+                    cons(
+                        al_wrap((xa_cmod_xcmid(mod_) + al_wrap((al_wrap((idx + 1)) * xa_be_x64_jit_par_span())))),
+                        map_put(map_put(map_put(map_put(map_put(map_put(map_put(map_put(v, 6, syms), 7, symord), 8, strs), 9, strord), 10, bigs), 11, bigord), 12, quos), 13, data)
+                    )
+                )
+            )
+        )
+    } else {
+        let res = al_at(res_vec, idx);
+        if (al_at(res, 8) >= al_wrap((al_at(res, 7) + xa_be_x64_jit_par_span()))) {
+            panic!("{}", "x86-64 JIT parallel codegen: chunk label-id span exhausted");
+        } else {
+            let ms = xa_be_x64_jit_par_merge_ord(reverse(al_at(res, 1)), "xsym_", mod_, syms, symord, HashMap::new());
+            let mt = xa_be_x64_jit_par_merge_ord(reverse(al_at(res, 2)), "xstr_", mod_, strs, strord, nth(2, ms));
+            let mb = xa_be_x64_jit_par_merge_ord(reverse(al_at(res, 3)), "xbig_", mod_, bigs, bigord, nth(2, mt));
+            let ren = nth(2, mb);
+            let dup_p = (ren.len() > 0);
+            let cirs = if al_truthy(dup_p) {
+                xa_be_x64_jit_par_ren_irs(al_at(res, 0), ren, None)
+            } else {
+                al_at(res, 0)
+            };
+            let cdata = if al_truthy(dup_p) {
+                xa_be_x64_jit_par_ren_insts(al_at(res, 5), ren, None)
+            } else {
+                al_at(res, 5)
+            };
+            xa_be_x64_jit_par_merge(res_vec, al_wrap((idx + 1)), mod_, nth(0, ms), nth(1, ms), nth(0, mt), nth(1, mt), nth(0, mb), nth(1, mb), xa_append_fast(al_at(res, 4), quos), xa_append_fast(cdata, data), xa_append_fast(al_at(res, 6), cold), xa_rev_prepend(cirs, irs_rev))
+        }
+    }
+}
+
+/// Compile `n` (>= the parallel threshold) non-sandbox functions as up to `k` weight-balanced contiguous chunks over
+/// `pmap-vec` (the pool claims chunks dynamically; the runtime runs them inline inside an `xa-jit-call`, a sandbox or a
+/// non-main thread), then merge them deterministically.
+pub fn xa_be_x64_jit_par_compile_irs(funcs: Val, n: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, fast_ra_p: Val, check_p: Val, o2_peep_p: Val) -> Val {
+    let ws = xa_be_x64_jit_fn_weights(funcs, None);
+    let k = xa_be_x64_jit_par_nchunks(n);
+    let chunks = xa_be_x64_jit_par_split(funcs, ws, k, xa_be_x64_jit_sum(ws, 0), 0, 1, None, None);
+    let tasks = xa_be_x64_jit_par_tasks(chunks, 0, xa_cmod_xcmid(cmod), cmod, fn_lbl_map, data_map, fast_ra_p, check_p, o2_peep_p, None);
+    let res_vec = pmap_vec(xa_be_x64_jit_par_chunk, tasks);
+    xa_be_x64_jit_par_merge(res_vec, 0, cmod, xa_cmod_xcmsyms(cmod), xa_cmod_xcmsymord(cmod), xa_cmod_xcmstrs(cmod), xa_cmod_xcmstrord(cmod), xa_cmod_xcmbigs(cmod), xa_cmod_xcmbigord(cmod), xa_cmod_xcmquos(cmod), xa_cmod_xcmdata(cmod), xa_cmod_xcmcold(cmod), None)
+}
+
+/// Chunk count for `n` functions: about three functions per chunk, between 8 and 24, so the 8-thread pool can balance.
+pub fn xa_be_x64_jit_par_nchunks(n: Val) -> Val {
+    let k = al_wrap(al_div(n, 3));
+    if (k < 8) {
+        8
+    } else if (k > 24) {
+        24
+    } else {
+        k
+    }
+}
+
+/// Compile AIR-L functions to peepholed x86-64 IR lists, returning (irs . cmod). From 24 functions, non-sandbox units
+/// fan out over parallel chunk workers whose deterministic merge yields the sequential loop's IRs and module tables up
+/// to label names (so the linked package bytes are identical); sandbox units and smaller lists stay sequential.
+pub fn xa_be_x64_jit_compile_irs(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, fast_ra_p: Val, check_p: Val, o2_peep_p: Val, target: Val, acc: Val) -> Val {
+    let n = (if (acc.is_none() && xa_cmod_sandbox_p(cmod).is_none()) { xa_list_len(funcs) } else { 0 });
+    if (n >= 24) {
+        xa_be_x64_jit_par_compile_irs(funcs, n, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, o2_peep_p)
+    } else {
+        xa_be_x64_jit_compile_irs_seq(funcs, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, o2_peep_p, target, acc)
     }
 }
 
@@ -25190,10 +25535,11 @@ pub fn xa_be_x64_compile_jit_from_cmod(cmod0: Val, symalist: Val, jitvbase: Val)
     xa_be_x64_emit_jit(head(upr), tail(ipr), head(tpr), xa_build_user_data(head(ipr)), symalist, jitvbase)
 }
 
-/// Compile raw Alien forms (user macros, std prelude, scan, shake, fixparam and type inference) into an x86-64
-/// AIR W^X JIT package linked against the host runtime symbols in `symalist`.
+/// Run the x86-64 JIT front end over raw Alien forms on the whole program (user macros, std prelude, scan, &rest
+/// lowering, export uniqueness, function caps, uniqueness, shake, fixparams and type inference), so every checked
+/// error is raised before any codegen; returns `(cmod . uforms)` with the user-macro-expanded forms.
 // !caps: (!jit !io !try)
-pub fn xa_be_x64_compile_jit(forms: Val, symalist: Val, jitvbase: Val) -> Val {
+pub fn xa_be_x64_jit_frontend(forms: Val) -> Val {
     let uforms = xa_expand_user_macros(forms);
     let mforms = xa_prep_forms_with(
         uforms,
@@ -25212,7 +25558,14 @@ pub fn xa_be_x64_compile_jit(forms: Val, symalist: Val, jitvbase: Val) -> Val {
     let mod1s = xa_shake_mod(xa_check_unique_mod(xa_check_fn_caps_mod(xa_check_jit_export_uniq(mod1), None)), None);
     let mod1f = xa_infer_fixparams(mod1s);
     let mod1ty = xa_infer_types_mod(mod1f);
-    xa_be_x64_compile_jit_from_cmod(mod1ty, symalist, jitvbase)
+    cons(mod1ty, uforms)
+}
+
+/// Compile raw Alien forms (user macros, std prelude, scan, shake, fixparam and type inference) into an x86-64
+/// AIR W^X JIT package linked against the host runtime symbols in `symalist`.
+// !caps: (!jit !io !try)
+pub fn xa_be_x64_compile_jit(forms: Val, symalist: Val, jitvbase: Val) -> Val {
+    xa_be_x64_compile_jit_from_cmod(head(xa_be_x64_jit_frontend(forms)), symalist, jitvbase)
 }
 
 /// Hardened sandbox front end (AST shape/cost budget, purity, no defmacro, no std redefinition, static caps) that
