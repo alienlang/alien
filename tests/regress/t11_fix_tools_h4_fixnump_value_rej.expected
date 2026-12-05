@@ -1,1 +1,1 @@
-COMPILE-ERROR: Builtin fixnump has no first-class value
+(t nil nil nil t)

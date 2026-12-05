@@ -12906,7 +12906,7 @@ def xa_acr_reactor_v6_udp_routines():
                     ],
                     [sym("set!"), sym("oct"), [sym("+"), sym("oct"), 1]]
                 ],
-                [sym("tailcall"), "rt_w1s_str_from_buf", sym("buf"), sym("pos")]
+                [sym("ret"), [sym("call"), "rt_w1s_str_from_buf", sym("buf"), sym("pos")]]
             ]
         ],
         [
@@ -13066,7 +13066,7 @@ def xa_acr_reactor_v6_udp_routines():
                         ],
                         [sym("set!"), sym("i"), [sym("+"), sym("i"), 1]]
                     ],
-                    [sym("tailcall"), "rt_w1s_str_from_buf", sym("buf"), sym("pos")]
+                    [sym("ret"), [sym("call"), "rt_w1s_str_from_buf", sym("buf"), sym("pos")]]
                 ]
             ]
         ],
