@@ -31354,6 +31354,7 @@ def xa_be_a64_compile_jit_from_cmod(cmod0, symalist, jitvbase):
     return xa_be_a64_emit_jit(code_forms, udata, ext_tbl, jitvbase)
 
 # Compile raw Alien AST forms (with macro/std expansion and type inference) into an in-process AArch64 JIT image.
+# The scan takes the already expanded forms as is, like the x86-64 JIT (no second macro expansion).
 # !caps: (!jit !io !try)
 def xa_be_a64_compile_jit(forms, symalist, jitvbase):
     uforms = xa_expand_user_macros(forms)
@@ -31369,13 +31370,14 @@ def xa_be_a64_compile_jit(forms, symalist, jitvbase):
         if (al_truthy(no_tc) or al_truthy(strict_tc))
         else mod0a
     )
-    mod1 = xa_rstl_lower_cmod(xa_scan_top_loop(mforms, mod0))
+    mod1 = xa_rstl_lower_cmod(xa_scan_top_loop_pre(mforms, mod0))
     mod1s = xa_shake_mod(xa_check_unique_mod(xa_check_fn_caps_mod(xa_check_jit_export_uniq(mod1), None)), None)
     mod1f = xa_infer_fixparams(mod1s)
     mod1ty = xa_infer_types_mod(mod1f)
     return xa_be_a64_compile_jit_from_cmod(mod1ty, symalist, jitvbase)
 
 # Validate AST depth/purity/capabilities and compile untrusted forms into a fuel-checked AArch64 sandbox JIT image.
+# Macros expand once, under the node budget, and the scan takes that output as is (as on x86-64).
 # !caps: !io
 def xa_be_a64_compile_jit_sandbox(forms0, symalist, jitvbase, caps):
     forms = xa_norm_vec_lits(forms0)
@@ -31403,7 +31405,7 @@ def xa_be_a64_compile_jit_sandbox(forms0, symalist, jitvbase, caps):
     )
     mod0a = xa_cmod_new()
     mod0 = xa_cmod_upd(mod0a, _pure, True, _o2, [None, None, None, cf])
-    mod1 = xa_rstl_lower_cmod(xa_scan_top_loop(pforms, mod0))
+    mod1 = xa_rstl_lower_cmod(xa_scan_top_loop_pre(pforms, mod0))
     mod1u = xa_check_unique_mod(xa_check_fn_caps_mod(xa_check_jit_export_uniq(mod1), True))
     mod1s = xa_shake_mod(mod1u, None)
     mod1c = xa_check_caps_mod(xa_check_fn_caps_mod(mod1s, True))
