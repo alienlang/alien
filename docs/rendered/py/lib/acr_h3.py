@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 114 fns, 8 structs | 24 effectful]
+# [Alien pure view (python) | 123 fns, 10 structs | 28 effectful]
 # effects: spawn=6
 from __future__ import annotations
 from dataclasses import dataclass
@@ -39,11 +39,14 @@ def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by
 def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
     if not isinstance(s, str): return s[i:j]
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
+def al_map_get_or(m, k, d):  # preserves nil values when key is present
+    if not isinstance(m, dict): raise TypeError("map-get-or: expected map")
+    return m[k] if k in m else d
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
 # module acr_h3
 
-# export: h3frame, h3data, h3headers, h3settings, h3goaway, h3cancelpush, h3maxpushid, h3unknown, h3request, h3response, h3server, h3client, make-h3request, h3request-method, h3request-path, h3request-authority, h3request-headers, h3request-body, make-h3response, h3response-status, h3response-headers, h3response-body, h3client-conn, qpack-static-count, qpack-static-entry, qpack-encode-int, qpack-decode-int, qpack-encode-field-section, qpack-decode-field-section, h3-encode-frame, h3-encode-frames, h3-decode-frames, h3-header-get, h3-parse-request, h3-parse-response, h3-control-check, h3-control-check-client, h3-request-frame-check, h3-uni-check, acr-h3-start, acr-h3-port, acr-h3-stop, acr-h3-connect, acr-h3-request, acr-h3-goaway, acr-h3-client-polling, acr-h3-close
+# export: h3frame, h3data, h3headers, h3settings, h3goaway, h3cancelpush, h3maxpushid, h3unknown, h3request, h3response, h3server, h3client, make-h3request, h3request-method, h3request-path, h3request-authority, h3request-headers, h3request-body, make-h3response, h3response-status, h3response-headers, h3response-body, h3client-conn, qpack-static-count, qpack-static-entry, qpack-encode-int, qpack-decode-int, qpack-encode-field-section, qpack-decode-field-section, h3-encode-frame, h3-encode-frames, h3-decode-frames, h3-header-get, h3-parse-request, h3-parse-response, h3-control-check, h3-control-check-client, h3-request-frame-check, h3-uni-check, acr-h3-start, acr-h3-start-opts, acr-h3-port, acr-h3-stop, acr-h3-connect, acr-h3-request, acr-h3-goaway, acr-h3-client-polling, acr-h3-close
 
 import acr_quic as q
 
@@ -700,7 +703,8 @@ class AcrH3__H3Response:
     headers: list[tuple[str, str]]
     body: str
 
-# Control protocol of HTTP/3 server and client helper actors.
+# Control protocol of HTTP/3 server and client helper actors. H3Charge asks a server connection
+# actor to reserve n buffered request-body bytes for the sending stream (n <= 0 releases, unanswered).
 @dataclass(frozen=True)
 class AcrH3__H3Stop:
     reply: Pid[AcrH3__H3Ack]
@@ -726,9 +730,15 @@ class AcrH3__H3Claim:
     tag: int
     ty: int
 
-AcrH3__H3Ctl = AcrH3__H3Stop | AcrH3__H3GoawaySeen | AcrH3__H3Query | AcrH3__H3Polling | AcrH3__H3Claim
+@dataclass(frozen=True)
+class AcrH3__H3Charge:
+    reply: Pid[AcrH3__H3Ack]
+    tag: int
+    n: int
 
-# Replies to H3Stop, H3Query, H3Polling and H3Claim.
+AcrH3__H3Ctl = AcrH3__H3Stop | AcrH3__H3GoawaySeen | AcrH3__H3Query | AcrH3__H3Polling | AcrH3__H3Claim | AcrH3__H3Charge
+
+# Replies to H3Stop, H3Query, H3Polling, H3Claim and a positive H3Charge (1 granted, 0 refused).
 @dataclass(frozen=True)
 class AcrH3__H3Ok:
     tag: int
@@ -1609,21 +1619,119 @@ def acr_h3__uni_stream(c: q.Quicconn, sid: int, owner: Pid[AcrH3__H3Ctl], buf: s
         else:
             return acr_h3__critical_drain(c, sid)
 
-# Request stream actor: parse, run the handler, write the response with FIN; a frame that may not
-# appear on a request stream closes the connection with its H3 error code.
+# Largest request (frames as received) one stream may buffer before it is refused (16 MiB).
+# local
+def acr_h3__max_request_bytes() -> int:
+    return 16777216
+
+# Default request-body bytes one server connection may buffer across all of its unfinished request
+# streams (16 MiB, the acr_h2 per-connection cap; acr-h3-start-opts sets another); without it a single peer
+# could pin up to 100 streams x 16 MiB, since QUIC keeps granting credit while each stream's reader consumes.
+# local
+def acr_h3__conn_body_budget() -> int:
+    return 16777216
+
+# Bytes each request stream buffers before charging the connection budget, and the reservation step
+# after that, so requests up to 64 KiB never message the connection actor.
+# local
+def acr_h3__body_quantum() -> int:
+    return 65536
+
+# Ask the connection actor to reserve n more buffered request bytes for this stream; nil when the
+# connection budget is exhausted or the actor does not answer.
+# local
+# !caps: (!io !actors)
+def acr_h3__reserve(owner: Pid[AcrH3__H3Ctl], n: int) -> bool:
+    tag = sys_time_ns()
+    send(owner, AcrH3__H3Charge(self(), tag, n))
+    __xar_msg = recv_timeout(5000)  # recv-match
+    if __xar_msg is None:
+        return None
+    else:
+        __xar_m = __xar_msg[1]
+        match __xar_m:
+            case AcrH3__H3Ok(tg, v) if al_num_eq(tg, tag):
+                return al_bool(al_num_eq(v, 1))
+
+# Outcome of reading one request stream: the frames (nil on error, timeout, size limit or refusal),
+# the bytes reserved from the connection budget (to release) and whether the budget refused it.
+@dataclass(frozen=True)
+class AcrH3__H3Body:
+    wire: str | None
+    held: int
+    refused: bool
+
+# Server read-to-fin: past the free first quantum, buffered bytes are reserved from the connection
+# budget one quantum at a time, and a refusal stops buffering at once.
+# local
+# !caps: (!io !actors)
+def acr_h3__read_request(c: q.Quicconn, sid: int, owner: Pid[AcrH3__H3Ctl], acc: list[str], total: int, held: int, deadline: int) -> AcrH3__H3Body:
+    left = al_wrap((al_wrap((deadline - sys_time_ns())) // 1000000))
+    if (left <= 0):
+        return acr_h3__make_h3body(None, held, None)
+    else:
+        r = q.quic_stream_recv(c, sid, (left if (left < 5000) else 5000))
+        if (r is None):
+            return acr_h3__make_h3body(None, held, None)
+        else:
+            n = al_wrap((total + al_len(head(r))))
+            need = al_wrap((n - al_wrap((acr_h3__body_quantum() + held))))
+            grant = (
+                0
+                if (need <= 0)
+                else al_wrap((acr_h3__body_quantum() * al_wrap((al_wrap((need + al_wrap((acr_h3__body_quantum() - 1)))) // acr_h3__body_quantum()))))
+            )
+            if (n > acr_h3__max_request_bytes()):
+                return acr_h3__make_h3body(None, held, None)
+            elif ((grant > 0) and (not al_truthy(acr_h3__reserve(owner, grant)))):
+                return acr_h3__make_h3body(None, held, True)
+            elif al_truthy(tail(r)):
+                return acr_h3__make_h3body(bytes_concat(reverse(cons(head(r), acc))), al_wrap((held + grant)), None)
+            else:
+                return acr_h3__read_request(c, sid, owner, cons(head(r), acc), n, al_wrap((held + grant)), deadline)
+
+# Discard the rest of a refused request stream until FIN, reset or the deadline: without
+# STOP_SENDING the peer keeps sending, and only reading returns that flow-control credit.
+# local
+# !caps: (!io !actors)
+def acr_h3__drain_until(c: q.Quicconn, sid: int, deadline: int) -> str:
+    left = al_wrap((al_wrap((deadline - sys_time_ns())) // 1000000))
+    if (left <= 0):
+        return sym("drained")
+    else:
+        r = q.quic_stream_recv(c, sid, (left if (left < 5000) else 5000))
+        if ((r is None) or al_truthy(tail(r))):
+            return sym("drained")
+        else:
+            return acr_h3__drain_until(c, sid, deadline)
+
+# Request stream actor: read within the connection budget, release the reservation, run the
+# handler and write the response with FIN. A frame that may not appear on a request stream closes the
+# connection with its H3 error code; a malformed or oversized request resets the stream with
+# H3_MESSAGE_ERROR and a budget refusal with H3_EXCESSIVE_LOAD, then the rest is drained.
 # The !e parameter publishes the handler's capabilities, so calling it needs no dynamic dispatch.
 # local
 # !caps: (!io !actors !e)
-def acr_h3__request_actor(c: q.Quicconn, sid: int, handler: Callable[[AcrH3__H3Request], AcrH3__H3Response]) -> str:
-    wire = acr_h3__read_to_fin(c, sid, None, 0, 16777216, al_wrap((sys_time_ns() + 30000000000)))
+def acr_h3__request_actor(c: q.Quicconn, sid: int, owner: Pid[AcrH3__H3Ctl], handler: Callable[[AcrH3__H3Request], AcrH3__H3Response]) -> str:
+    deadline = al_wrap((sys_time_ns() + 30000000000))
+    rd = acr_h3__read_request(c, sid, owner, None, 0, 0, deadline)
+    _rel = (
+        send(owner, AcrH3__H3Charge(self(), 0, al_wrap((0 - acr_h3__h3body_held(rd)))))
+        if (acr_h3__h3body_held(rd) > 0)
+        else None
+    )
+    wire = acr_h3__h3body_wire(rd)
     code = (0 if (wire is None) else acr_h3__request_frame_code(wire, 0, None))
     req = (None if ((wire is None) or (code > 0)) else acr_h3__h3_parse_request(wire))
     if (code > 0):
         q.quic_close(c, code, "frame not allowed on request stream")
         return sym("error")
     elif (req is None):
-        q.quic_stream_reset(c, sid, 270)
-        return sym("malformed")
+        q.quic_stream_reset(c, sid, (263 if al_truthy(acr_h3__h3body_refused(rd)) else 270))
+        if (wire is None):
+            return acr_h3__drain_until(c, sid, deadline)
+        else:
+            return sym("malformed")
     else:
         resp = handler(req)
         q.quic_stream_send(
@@ -1634,6 +1742,45 @@ def acr_h3__request_actor(c: q.Quicconn, sid: int, handler: Callable[[AcrH3__H3R
         )
         return sym("served")
 
+# Per-connection request-body accounting: the byte cap, the bytes currently reserved and each request
+# actor's share (released when its body is complete or the actor exits).
+@dataclass(frozen=True)
+class AcrH3__H3Budget:
+    cap: int
+    held: int
+    charged: dict[Pid[AcrH3__H3Ack], int]
+
+# Apply one H3Charge of n bytes from requester r (n <= 0 releases at most what r holds): returns
+# (reply . budget), reply 1 when granted and 0 when the cap would be exceeded.
+# local
+def acr_h3__budget_step(b: AcrH3__H3Budget, r: Pid[AcrH3__H3Ack], n: int) -> tuple[int, AcrH3__H3Budget]:
+    charged = acr_h3__h3budget_charged(b)
+    held = acr_h3__h3budget_held(b)
+    have = al_map_get_or(charged, r, 0)
+    d = ((n if (al_wrap((held + n)) <= acr_h3__h3budget_cap(b)) else 0) if (n > 0) else (al_wrap((0 - have)) if (have < al_wrap((0 - n))) else n))
+    left = al_wrap((have + d))
+    return cons(
+        (1 if ((n <= 0) or (d > 0)) else 0),
+        acr_h3__make_h3budget(
+            acr_h3__h3budget_cap(b),
+            al_wrap((held + d)),
+            (map_put(charged, r, left) if (left > 0) else (map_del(charged, r) if (r in charged) else charged))
+        )
+    )
+
+# Release whatever an exited request actor p still held.
+# local
+def acr_h3__budget_drop(b: AcrH3__H3Budget, p: Pid[AcrH3__H3Ack]) -> AcrH3__H3Budget:
+    charged = acr_h3__h3budget_charged(b)
+    if (p in charged):
+        return acr_h3__make_h3budget(
+            acr_h3__h3budget_cap(b),
+            al_wrap((acr_h3__h3budget_held(b) - charged.get(p))),
+            map_del(charged, p)
+        )
+    else:
+        return b
+
 # Remove one entry from a request tracking map if present.
 # local
 def acr_h3__untrack(active: dict[Pid[AcrH3__H3Ctl], int], p: Pid[AcrH3__H3Ctl]) -> dict[Pid[AcrH3__H3Ctl], int]:
@@ -1642,30 +1789,36 @@ def acr_h3__untrack(active: dict[Pid[AcrH3__H3Ctl], int], p: Pid[AcrH3__H3Ctl]) 
     else:
         return active
 
-# Wait for in-flight requests to finish (bounded), then close with H3_NO_ERROR.
+# Wait for in-flight requests to finish (bounded), then close with H3_NO_ERROR. Budget requests keep
+# being answered so uploads already in flight can complete during the drain.
 # local
 # !caps: (!io !actors)
-def acr_h3__conn_drain(c: q.Quicconn, active: dict[Pid[AcrH3__H3Ctl], int], deadline: int) -> bool:
+def acr_h3__conn_drain(c: q.Quicconn, active: dict[Pid[AcrH3__H3Ctl], int], deadline: int, bud: AcrH3__H3Budget) -> bool:
     if (al_num_eq(al_len(map_keys(active)), 0) or (sys_time_ns() >= deadline)):
         return q.quic_close(c, 256, "server shutdown")
     else:
         __xar_msg = recv_timeout(50)  # recv-match
         if __xar_msg is None:
-            return acr_h3__conn_drain(c, active, deadline)
+            return acr_h3__conn_drain(c, active, deadline, bud)
         else:
             __xar_m = __xar_msg[1]
             match __xar_m:
                 case [_xa_m0, p, _] if _xa_m0 == sym("down"):
-                    return acr_h3__conn_drain(c, acr_h3__untrack(active, p), deadline)
+                    return acr_h3__conn_drain(c, acr_h3__untrack(active, p), deadline, acr_h3__budget_drop(bud, p))
+                case AcrH3__H3Charge(reply, rtag, n):
+                    r = acr_h3__budget_step(bud, reply, n)
+                    if (n > 0):
+                        send(reply, AcrH3__H3Ok(rtag, head(r)))
+                    return acr_h3__conn_drain(c, active, deadline, tail(r))
 
 # Per-connection server actor: control stream, request dispatch, critical unidirectional stream
-# registration (claimed types) and graceful GOAWAY shutdown.
+# registration (claimed types), the request-body budget and graceful GOAWAY shutdown.
 # local
 # !caps: (!io !actors !e)
-def acr_h3__server_conn(c: q.Quicconn, handler: Callable[[AcrH3__H3Request], AcrH3__H3Response], ctl_sid: int, tag: int, active: dict[Pid[AcrH3__H3Ctl], int], max_bidi: int, claimed: list[int]) -> str:
+def acr_h3__server_conn(c: q.Quicconn, handler: Callable[[AcrH3__H3Request], AcrH3__H3Response], ctl_sid: int, tag: int, active: dict[Pid[AcrH3__H3Ctl], int], max_bidi: int, claimed: list[int], bud: AcrH3__H3Budget) -> str:
     __xar_msg = recv_timeout(60000)  # recv-match
     if __xar_msg is None:
-        return acr_h3__server_conn(c, handler, ctl_sid, tag, active, max_bidi, claimed)
+        return acr_h3__server_conn(c, handler, ctl_sid, tag, active, max_bidi, claimed, bud)
     else:
         __xar_m = __xar_msg[1]
         if (False and al_num_eq(tg, tag)):
@@ -1674,49 +1827,57 @@ def acr_h3__server_conn(c: q.Quicconn, handler: Callable[[AcrH3__H3Request], Acr
                 p = (
                     spawn((lambda : acr_h3__uni_stream(c, sid, me, "", None)), None)
                     if al_num_eq((sid & 2), 2)
-                    else spawn((lambda : acr_h3__request_actor(c, sid, handler)), None)
+                    else spawn((lambda : acr_h3__request_actor(c, sid, me, handler)), None)
                 )
                 ntag = sys_time_ns()
                 monitor(p)
                 q.quic_accept_stream_async(c, ntag, 1000)
-                return acr_h3__server_conn(c, handler, ctl_sid, ntag, (active if al_num_eq((sid & 2), 2) else map_put(active, p, sid)), (max_bidi if al_num_eq((sid & 2), 2) else (sid if (sid > max_bidi) else max_bidi)), claimed)
+                return acr_h3__server_conn(c, handler, ctl_sid, ntag, (active if al_num_eq((sid & 2), 2) else map_put(active, p, sid)), (max_bidi if al_num_eq((sid & 2), 2) else (sid if (sid > max_bidi) else max_bidi)), claimed, bud)
             else:
                 if (not al_truthy(acr_h3__conn_open(c))):
                     return sym("closed")
                 else:
                     ntag = sys_time_ns()
                     q.quic_accept_stream_async(c, ntag, 1000)
-                    return acr_h3__server_conn(c, handler, ctl_sid, ntag, active, max_bidi, claimed)
+                    return acr_h3__server_conn(c, handler, ctl_sid, ntag, active, max_bidi, claimed, bud)
         elif isinstance(__xar_m, AcrH3__H3Claim):
             reply = __xar_m.reply
             rtag = __xar_m.tag
             ty = __xar_m.ty
             code = acr_h3__h3_uni_check(claimed, ty)
             send(reply, AcrH3__H3Ok(rtag, code))
-            return acr_h3__server_conn(c, handler, ctl_sid, tag, active, max_bidi, (cons(ty, claimed) if al_num_eq(code, 0) else claimed))
+            return acr_h3__server_conn(c, handler, ctl_sid, tag, active, max_bidi, (cons(ty, claimed) if al_num_eq(code, 0) else claimed), bud)
+        elif isinstance(__xar_m, AcrH3__H3Charge):
+            reply = __xar_m.reply
+            rtag = __xar_m.tag
+            n = __xar_m.n
+            r = acr_h3__budget_step(bud, reply, n)
+            if (n > 0):
+                send(reply, AcrH3__H3Ok(rtag, head(r)))
+            return acr_h3__server_conn(c, handler, ctl_sid, tag, active, max_bidi, claimed, tail(r))
         elif (is_pair(__xar_m) and al_equal(head(__xar_m), sym("down")) and (is_pair(tail(__xar_m)) and True and (is_pair(tail(tail(__xar_m))) and True and (tail(tail(tail(__xar_m))) is None)))):
             p = head(tail(__xar_m))
             reason = head(tail(tail(__xar_m)))
             if ((p in active) and (not al_eq(reason, sym("normal")))):
                 q.quic_stream_reset(c, active.get(p), 258)
-            return acr_h3__server_conn(c, handler, ctl_sid, tag, acr_h3__untrack(active, p), max_bidi, claimed)
+            return acr_h3__server_conn(c, handler, ctl_sid, tag, acr_h3__untrack(active, p), max_bidi, claimed, acr_h3__budget_drop(bud, p))
         elif isinstance(__xar_m, AcrH3__H3Stop):
             reply = __xar_m.reply
             rtag = __xar_m.tag
             goaway = (0 if (max_bidi < 0) else al_wrap((max_bidi + 4)))
             q.quic_stream_send(c, ctl_sid, acr_h3__h3_encode_frame(AcrH3__H3Goaway(goaway)), None)
-            acr_h3__conn_drain(c, active, al_wrap((sys_time_ns() + 5000000000)))
+            acr_h3__conn_drain(c, active, al_wrap((sys_time_ns() + 5000000000)), bud)
             send(reply, AcrH3__H3Ok(rtag, goaway))
             return sym("stopped")
         elif isinstance(__xar_m, AcrH3__H3GoawaySeen):
-            return acr_h3__server_conn(c, handler, ctl_sid, tag, active, max_bidi, claimed)
+            return acr_h3__server_conn(c, handler, ctl_sid, tag, active, max_bidi, claimed, bud)
         else:
             return None
 
-# Per-connection actor entry: open the control stream, then serve.
+# Per-connection actor entry: open the control stream, then serve with a request-body budget of cap bytes.
 # local
 # !caps: (!io !actors !e)
-def acr_h3__server_conn_start(c: q.Quicconn, handler: Callable[[AcrH3__H3Request], AcrH3__H3Response]) -> str:
+def acr_h3__server_conn_start(c: q.Quicconn, handler: Callable[[AcrH3__H3Request], AcrH3__H3Response], cap: int) -> str:
     ctl = q.quic_open_stream(c, None)
     tag = sys_time_ns()
     if (ctl < 0):
@@ -1725,7 +1886,7 @@ def acr_h3__server_conn_start(c: q.Quicconn, handler: Callable[[AcrH3__H3Request
     else:
         q.quic_stream_send(c, ctl, acr_h3__control_preface(), None)
         q.quic_accept_stream_async(c, tag, 1000)
-        return acr_h3__server_conn(c, handler, ctl, tag, {}, -1, None)
+        return acr_h3__server_conn(c, handler, ctl, tag, {}, -1, None, acr_h3__make_h3budget(cap, 0, {}))
 
 # Ask every connection actor to shut down gracefully, all at once.
 # local
@@ -1766,13 +1927,14 @@ def acr_h3__remove_pid(ps: list[Pid[AcrH3__H3Ctl]], p: Pid[AcrH3__H3Ctl], acc: l
     else:
         return acr_h3__remove_pid(tail(ps), p, cons(head(ps), acc))
 
-# Acceptor actor: accept QUIC connections and spawn a server actor for each until stopped.
+# Acceptor actor: accept QUIC connections and spawn a server actor (request-body budget cap) for each
+# until stopped.
 # local
 # !caps: (!io !actors !e)
-def acr_h3__acceptor(l: q.Quiclistener, handler: Callable[[AcrH3__H3Request], AcrH3__H3Response], tag: int, conns: list[Pid[AcrH3__H3Ctl]]) -> str:
+def acr_h3__acceptor(l: q.Quiclistener, handler: Callable[[AcrH3__H3Request], AcrH3__H3Response], tag: int, conns: list[Pid[AcrH3__H3Ctl]], cap: int) -> str:
     __xar_msg = recv_timeout(60000)  # recv-match
     if __xar_msg is None:
-        return acr_h3__acceptor(l, handler, tag, conns)
+        return acr_h3__acceptor(l, handler, tag, conns, cap)
     else:
         __xar_m = __xar_msg[1]
         if (False and al_num_eq(tg, tag)):
@@ -1780,14 +1942,14 @@ def acr_h3__acceptor(l: q.Quiclistener, handler: Callable[[AcrH3__H3Request], Ac
             q.quic_accept_async(l, ntag, 1000)
             if al_truthy(pidp(p)):
                 qc = q.make_quicconn(p, None)
-                cp = spawn((lambda : acr_h3__server_conn_start(qc, handler)), None)
+                cp = spawn((lambda : acr_h3__server_conn_start(qc, handler, cap)), None)
                 monitor(cp)
-                return acr_h3__acceptor(l, handler, ntag, cons(cp, conns))
+                return acr_h3__acceptor(l, handler, ntag, cons(cp, conns), cap)
             else:
-                return acr_h3__acceptor(l, handler, ntag, conns)
+                return acr_h3__acceptor(l, handler, ntag, conns, cap)
         elif (is_pair(__xar_m) and al_equal(head(__xar_m), sym("down")) and (is_pair(tail(__xar_m)) and True and (is_pair(tail(tail(__xar_m))) and True and (tail(tail(tail(__xar_m))) is None)))):
             p = head(tail(__xar_m))
-            return acr_h3__acceptor(l, handler, tag, acr_h3__remove_pid(conns, p, None))
+            return acr_h3__acceptor(l, handler, tag, acr_h3__remove_pid(conns, p, None), cap)
         elif isinstance(__xar_m, AcrH3__H3Stop):
             reply = __xar_m.reply
             rtag = __xar_m.tag
@@ -1800,21 +1962,29 @@ def acr_h3__acceptor(l: q.Quiclistener, handler: Callable[[AcrH3__H3Request], Ac
         else:
             return None
 
-# Start an HTTP/3 server on 127.0.0.1-or-any host:port with an Ed25519 identity config.
+# Start an HTTP/3 server on 127.0.0.1-or-any host:port with an Ed25519 identity config, holding at most
+# max-buffered bytes of unfinished request bodies per connection (a request past it is refused with
+# H3_EXCESSIVE_LOAD, so it also bounds the largest request body).
 # !caps: (!io !actors !fs-ro !e)
-def acr_h3__acr_h3_start(host: str, port: int, cfg: q.Quicconfig, handler: Callable[[AcrH3__H3Request], AcrH3__H3Response]) -> AcrH3__H3Server | None:
+def acr_h3__acr_h3_start_opts(host: str, port: int, cfg: q.Quicconfig, handler: Callable[[AcrH3__H3Request], AcrH3__H3Response], max_buffered: int) -> AcrH3__H3Server | None:
     l = q.quic_listen(host, port, cfg)
+    cap = (0 if (max_buffered < 0) else max_buffered)
     if (l is None):
         return None
     else:
         p = spawn(
             (lambda : (
                 lambda tag:
-                    (q.quic_accept_async(l, tag, 1000), acr_h3__acceptor(l, handler, tag, None))[-1]
+                    (q.quic_accept_async(l, tag, 1000), acr_h3__acceptor(l, handler, tag, None, cap))[-1]
             )(sys_time_ns())),
             None
         )
         return acr_h3__make_h3server(l, p, q.quic_listener_port(l))
+
+# Start an HTTP/3 server with the default 16 MiB per-connection request-body budget.
+# !caps: (!io !actors !fs-ro !e)
+def acr_h3__acr_h3_start(host: str, port: int, cfg: q.Quicconfig, handler: Callable[[AcrH3__H3Request], AcrH3__H3Response]) -> AcrH3__H3Server | None:
+    return acr_h3__acr_h3_start_opts(host, port, cfg, handler, acr_h3__conn_body_budget())
 
 # Bound UDP port of a server.
 def acr_h3__acr_h3_port(s: AcrH3__H3Server) -> int:
