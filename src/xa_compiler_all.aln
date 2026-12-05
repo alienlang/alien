@@ -198146,7 +198146,8 @@ hE U2 ^ !hE0 xA8w
   (let ((h (xa-sb-get " ?extft" st)))
     (if (null h) ft (xa-xif-merge-extft-loop (cdr h) ft))))
 
-;;; xa_comp_o2.aln -- -O2 free-var/param-order/leaf-loop/inline/deforestation, FBIP linear-ownership, noalloc & f64 dual-entry analyses
+;;; xa_comp_o2.aln -- -O2 free-var/param-order/leaf-loop/inline/peel/deforestation and AST simplification driver
+;;; (SRA/ctor-inline/$f64/mv shards: xa_comp_o2_rewrite.aln; FBIP: xa_comp_o2_fbip.aln; noalloc/total/BCE: xa_comp_o2_noalloc.aln)
 ;;; Pure vanilla Stage-0 English32 Lisp (100% tail-recursive, en_lisp_bijection certified)
 
 ;;; ============================================================================
@@ -200677,6 +200678,9 @@ hE U2 ^ !hE0 xA8w
                 nil))
             nil))))))
 
+;;; xa_comp_o2_rewrite.aln -- -O2 SRA / generated-ctor inline / per-binding rewriter driver + $f64 dual-entry ABI + multi-value producer analyses (split from xa_comp_o2.aln)
+;;; Pure vanilla Stage-0 English32 Lisp (100 0x0p+0il-recursive, en_lisp_bijection certified)
+
 ;; Explicit-stack symbol collector gathering all existing names in scope so SRA temporaries never collide.
 (def xa-o2-sra-used-loop (stk acc)
   (if (null stk)
@@ -201821,6 +201825,782 @@ hE U2 ^ !hE0 xA8w
     (equal (str (car expr)) "cdr")
     (equal (xa-list-len (cdr expr)) 1)
     (xa-o2-is-var-p (nth 1 expr) vname)))
+
+;; Initializes `kenv` (`f64` vs `gpr` register class) and `tenv` from a function's formal parameters.
+(def xa-o2-f64abi-bind-params (params ptypes kenv tenv)
+  (if (null params)
+    (cons kenv tenv)
+    (let* ((p (str (car params)))
+           (pt (if (null ptypes) 0 (car ptypes)))
+           (rpt (if (null ptypes) nil (cdr ptypes))))
+      (xa-o2-f64abi-bind-params
+        (cdr params)
+        rpt
+        (xa-avl-put p (if (equal pt "f64") 'f64 'gpr) kenv)
+        (xa-avl-put p pt tenv)))))
+
+;; Returns the field count (1–6) if a concrete struct uses unboxed raw-f64 layout, else `0`.
+(def xa-o2-f64abi-st-raw-f64-nf (st stypes)
+  (if (xa-typ-stypes-generic-p st stypes)
+    0
+    (let ((rec (xa-typ-stypes-rec st stypes)))
+      (if (null rec)
+        0
+        (let ((nf (car rec)))
+          (if (and (>= nf 1) (<= nf 6) (xa-typ-all-f64-fields-p (cdr rec)))
+            nf
+            0))))))
+
+;; Recognizes 1-arg generated `__xa_raw_f64_ref` struct accessors and returns `(struct-type . field-idx)`
+;; for inline `$f64` lowering.
+(def xa-o2-f64abi-raw-acc-fn-info (hn funs ftypes stypes)
+  (let ((frec (xa-sb-get-val hn funs)))
+    (if (null frec)
+      nil
+      (let ((ps (nth 2 frec))
+            (bd (nth 3 frec)))
+        (if (and (pairp ps) (null (cdr ps)) (pairp bd) (null (cdr bd)))
+          (let ((b0 (car bd)))
+            (if (and (pairp b0)
+                  (symbolp (car b0))
+                  (equal (xa-list-len (cdr b0)) 2))
+              (let* ((bh (str (car b0)))
+                     (ba0 (nth 1 b0))
+                     (ci (nth 2 b0)))
+                (if (and (equal bh "__xa_raw_f64_ref")
+                      (symbolp ba0)
+                      (equal (str ba0) (str (car ps)))
+                      (numberp ci)
+                      (>= ci 1)
+                      (<= ci 6))
+                  (let* ((fthit (xa-sb-get-val hn ftypes))
+                         (pt (if (null fthit) 0 (car fthit))))
+                    (if (and (stringp pt) (>= (xa-o2-f64abi-st-raw-f64-nf pt stypes) ci))
+                      (cons pt ci)
+                      nil))
+                  nil))
+              nil))
+          nil)))))
+
+;; Infers an expression's gradual type during `$f64` dual-entry ABI verification.
+(def xa-o2-f64abi-expr-typ (expr tenv ftypes stypes funs fn)
+  (xa-typ-eval expr tenv nil (list fn ftypes stypes nil 'sound funs)))
+
+;; Verifies an expression evaluates to a tagged fixnum in a GPR during `$f64` ABI checking.
+(def xa-o2-f64abi-fixexpr-p (expr kenv tenv ftypes stypes funs fn)
+  (cond
+    ((and (numberp expr) (xa-fixnum-fits expr)) t)
+    ((symbolp expr)
+     (let ((nm (str expr)))
+       (and (equal (cdr (xa-avl-get nm kenv)) 'gpr)
+            (equal (cdr (xa-avl-get nm tenv)) 1))))
+    (t (equal (xa-o2-f64abi-expr-typ expr tenv ftypes stypes funs fn) 1))))
+
+;; Verifies a GPR argument expression matches a `$f64` callee's non-`f64` parameter type.
+(def xa-o2-f64abi-gpr-arg-ok-p (arg pt kenv tenv ftypes stypes funs fn)
+  (cond
+    ((or (null pt) (equal pt 0) (equal pt "bool")) t)
+    ((equal pt 1)
+     (xa-o2-f64abi-fixexpr-p arg kenv tenv ftypes stypes funs fn))
+    (t
+     (let ((at (xa-o2-f64abi-expr-typ arg tenv ftypes stypes funs fn)))
+       (cond
+         ((equal pt "vec")
+          (or (equal at "vec")
+            (and (xa-typ-is-struct-p at) (not (null (xa-typ-stypes-rec at stypes))))))
+         ((equal pt "list")
+          (or (equal at "list")
+            (equal at "pair")
+            (null arg)
+            (and (pairp arg)
+              (symbolp (car arg))
+              (equal (str (car arg)) "quote")
+              (null (nth 1 arg)))))
+         (t (equal at pt)))))))
+
+;; Pushes a list of subexpressions onto the `$f64` ABI check worklist without native recursion.
+(def xa-o2-f64abi-push-exprs (xs stk)
+  (if (null xs)
+    stk
+    (xa-o2-f64abi-push-exprs (cdr xs) (cons (car xs) stk))))
+
+;; Explicit-stack verifier confirming every queued expression evaluates to an unboxed `f64` under `$f64` ABI rules.
+(def xa-o2-f64abi-all-f64-loop (stk kenv tenv ftypes stypes funs fn curset)
+  (if (null stk)
+    t
+    (let ((expr (car stk))
+          (rem (cdr stk)))
+      (cond
+        ((symbolp expr)
+         (if (eq (cdr (xa-avl-get (str expr) kenv)) 'f64)
+           (xa-o2-f64abi-all-f64-loop rem kenv tenv ftypes stypes funs fn curset)
+           nil))
+        ((or (null (pairp expr)) (null (symbolp (car expr)))) nil)
+        (t
+         (let* ((hn (str (car expr)))
+                (args (cdr expr))
+                (argc (xa-list-len args)))
+           (cond
+             ((not (null (xa-sb-has-p hn kenv))) nil)
+             ((or (equal hn "progn")
+                (equal hn "let")
+                (equal hn "let*")
+                (equal hn "cond"))
+              (if (equal (xa-o2-f64abi-expr-typ expr tenv ftypes stypes funs fn) "f64")
+                (xa-o2-f64abi-all-f64-loop rem kenv tenv ftypes stypes funs fn curset)
+                nil))
+             ((and (equal hn "if") (equal argc 3))
+              (xa-o2-f64abi-all-f64-loop (xa-o2-f64abi-push-exprs (cdr args) rem) kenv tenv ftypes stypes funs fn curset))
+             (t
+              (let ((frec (xa-sb-get-val hn funs)))
+                (cond
+                  ((not (null frec))
+                   (if (and (equal argc (nth 1 frec))
+                         (or (xa-sb-has-p hn curset)
+                           (not (null (xa-o2-f64abi-raw-acc-fn-info hn funs ftypes stypes)))))
+                     (xa-o2-f64abi-all-f64-loop rem kenv tenv ftypes stypes funs fn curset)
+                     nil))
+                  ((and (>= argc 2)
+                     (or (equal hn "+")
+                       (equal hn "-")
+                       (equal hn "*")
+                       (equal hn "/")))
+                   (xa-o2-f64abi-all-f64-loop (xa-o2-f64abi-push-exprs args rem) kenv tenv ftypes stypes funs fn curset))
+                  ((or
+                     (and (equal argc 1) (or (equal hn "f64") (equal hn "f64sqrt")))
+                     (and (equal argc 2)
+                       (or (equal hn "f64+")
+                         (equal hn "f64-")
+                         (equal hn "f64*")
+                         (equal hn "f64/")))
+                     (and (equal argc 2)
+                       (equal hn "__xa_raw_f64_ref")
+                       (numberp (nth 1 args))
+                       (>= (nth 1 args) 1)
+                       (<= (nth 1 args)
+                           (xa-o2-f64abi-st-raw-f64-nf (xa-o2-f64abi-expr-typ (car args) tenv ftypes stypes funs fn) stypes)))
+                     (and (equal argc 2) (or (equal hn "f64-vec-ref") (equal hn "at"))
+                          (equal (xa-o2-f64abi-expr-typ (car args) tenv ftypes stypes funs fn) "f64-vec")))
+                   (xa-o2-f64abi-all-f64-loop rem kenv tenv ftypes stypes funs fn curset))
+                  (t nil)))))))))))
+
+;; Verifies every expression in an argument list evaluates to an unboxed `f64` under `$f64` ABI rules.
+(def xa-o2-f64abi-all-f64-p (args kenv tenv ftypes stypes funs fn curset)
+  (xa-o2-f64abi-all-f64-loop args kenv tenv ftypes stypes funs fn curset))
+
+;; Verifies a vector or struct type is boxed (not a raw-f64/raw-i64 struct) so `vec-ref`/`at` stays
+;; allocation-free in `$f64` bodies.
+(def xa-o2-f64abi-nonraw-vec-p (at stypes hasraw)
+  (cond
+    ((equal at "vec") (null hasraw))
+    ((and (stringp at) (xa-typ-is-struct-p at))
+     (if (xa-typ-stypes-generic-p at stypes)
+       t
+       (let ((rec (xa-typ-stypes-rec at stypes)))
+         (if (null rec)
+           nil
+           (let ((nf (car rec)))
+             (if (< nf 0)
+               t
+               (not
+                 (and (>= nf 1)
+                   (<= nf 6)
+                   (or (xa-typ-all-f64-fields-p (cdr rec))
+                       (xa-typ-all-i64-fields-p (cdr rec)))))))))))
+    (t nil)))
+
+;; Decides whether an expression produces an unboxed `f64` (`xmm`) value under the `$f64` ABI rules.
+(def xa-o2-f64abi-is-f64-expr-p (expr kenv tenv ftypes stypes funs fn curset)
+  (xa-o2-f64abi-all-f64-loop (list expr) kenv tenv ftypes stypes funs fn curset))
+
+;; Builtins that execute strictly in GPRs without boxing or clobbering `$f64` dual-entry invariants.
+(def xa-o2-f64abi-gpr-bi-p (hn args argc kenv tenv ftypes stypes funs fn hasraw)
+  (cond
+    ((equal argc 1)
+     (xa-str-in hn
+       "fx-" "not" "null" "car" "cdr"
+       "pairp" "symbolp" "stringp" "numberp" "vecp" "__xa_plain_vec_p" "mapp" "slicep" "f64p"
+       "i64-vecp" "f64-vecp" "f32-vecp" "i32-vecp" "u8-vecp"
+       "string-length" "vec-len" "f64-vec-len" "i64-vec-len"
+       "f32-vec-len" "i32-vec-len" "u8-vec-len" "u8-vec-sum" "slice-len" "len"))
+    ((equal argc 2)
+     (or (xa-str-in hn
+           "fx+" "fx-" "fx*" "fx/" "fxmod"
+           "fxand" "fxor" "fxxor" "fxshl" "fxshr"
+           "fx<" "fx>" "fx<=" "fx>=" "fx="
+           "eq" "u8-vec-ref" "i32-vec-ref" "char-code-at" "byte")
+         (and (equal hn "vec-ref")
+              (let ((at (xa-o2-f64abi-expr-typ (car args) tenv ftypes stypes funs fn)))
+                (xa-o2-f64abi-nonraw-vec-p at stypes hasraw)))
+         (and (equal hn "at")
+              (let ((at (xa-o2-f64abi-expr-typ (car args) tenv ftypes stypes funs fn)))
+                (or (xa-str-in at "u8-vec" "i32-vec" "str" "slice" "list" "pair")
+                    (xa-o2-f64abi-nonraw-vec-p at stypes hasraw))))))
+    (t (and (equal argc 3) (equal hn "u8-vec-find")))))
+
+;; Pushes expressions with uniform demand (`f64`/`gpr`/`cond`/`stmt`) onto the `$f64` ABI body checker stack.
+(def xa-o2-f64abi-push-all (xs dem tail kenv tenv stk)
+  (if (null xs)
+    stk
+    (xa-o2-f64abi-push-all (cdr xs) dem tail kenv tenv (cons (list (car xs) dem tail kenv tenv) stk))))
+
+;; Pushes a sequence onto the `$f64` ABI stack, demanding `stmt` for intermediate forms and `dem` for the final form.
+(def xa-o2-f64abi-push-seq (xs dem tail kenv tenv stk)
+  (cond
+    ((null xs) stk)
+    ((null (cdr xs)) (cons (list (car xs) dem tail kenv tenv) stk))
+    (t
+     (xa-o2-f64abi-push-seq (cdr xs) dem tail kenv tenv (cons (list (car xs) 'stmt nil kenv tenv) stk)))))
+
+;; Pushes `and`/`or` operands onto the `$f64` ABI stack with `cond` demand on prefix tests.
+(def xa-o2-f64abi-push-andor (xs dem kenv tenv stk)
+  (cond
+    ((null xs) stk)
+    ((null (cdr xs)) (cons (list (car xs) dem nil kenv tenv) stk))
+    (t
+     (xa-o2-f64abi-push-andor (cdr xs) dem kenv tenv (cons (list (car xs) 'cond nil kenv tenv) stk)))))
+
+;; Validates `cond` clauses for `$f64` ABI, requiring an unconditional default clause when `dem` is `f64`.
+(def xa-o2-f64abi-push-cond (cls dem tail kenv tenv stk hasdef)
+  (if (null cls)
+    (if (and (eq dem 'f64) (null hasdef)) nil (cons t stk))
+    (let ((cl (car cls)))
+      (if (or (null (pairp cl)) (null (pairp (cdr cl))))
+        nil
+        (let* ((isdef (xa-cond-is-default-p (car cl) (xa-avl-get "t" kenv)))
+               (s1 (xa-o2-f64abi-push-seq (cdr cl) dem tail kenv tenv stk))
+               (s2 (if isdef s1 (cons (list (car cl) 'cond nil kenv tenv) s1))))
+          (xa-o2-f64abi-push-cond (cdr cls) dem tail kenv tenv s2 (or hasdef (and isdef (null (cdr cls))))))))))
+
+;; Classifies parallel `let` bindings into `f64` vs `gpr` register classes and queues their RHSs for `$f64`
+;; ABI checking.
+(def xa-o2-f64abi-bind-let (bnds okv otenv ckv ctenv stk ftypes stypes funs fn curset)
+  (if (null bnds)
+    (list ckv ctenv stk)
+    (let ((b (car bnds)))
+      (if (or (null (pairp b))
+            (null (symbolp (car b)))
+            (null (pairp (cdr b)))
+            (not (null (cdr (cdr b)))))
+        nil
+        (let ((vnm (str (car b))))
+          (if (or (equal vnm "nil") (equal vnm "t"))
+            nil
+            (let* ((rhs (nth 1 b))
+                   (isf (xa-o2-f64abi-is-f64-expr-p rhs okv otenv ftypes stypes funs fn curset))
+                   (rdem (if isf 'f64 'gpr))
+                   (rt (if isf "f64" (xa-o2-f64abi-expr-typ rhs otenv ftypes stypes funs fn))))
+              (xa-o2-f64abi-bind-let
+                (cdr bnds)
+                okv
+                otenv
+                (xa-avl-put vnm rdem ckv)
+                (xa-avl-put vnm rt ctenv)
+                (cons (list rhs rdem nil okv otenv) stk)
+                ftypes
+                stypes
+                funs
+                fn
+                curset))))))))
+
+;; Sequentially classifies `let*` bindings into `f64` vs `gpr` register classes and queues their RHSs.
+(def xa-o2-f64abi-bind-letstar (bnds ckv ctenv stk ftypes stypes funs fn curset)
+  (if (null bnds)
+    (list ckv ctenv stk)
+    (let ((b (car bnds)))
+      (if (or (null (pairp b))
+            (null (symbolp (car b)))
+            (null (pairp (cdr b)))
+            (not (null (cdr (cdr b)))))
+        nil
+        (let ((vnm (str (car b))))
+          (if (or (equal vnm "nil") (equal vnm "t"))
+            nil
+            (let* ((rhs (nth 1 b))
+                   (isf (xa-o2-f64abi-is-f64-expr-p rhs ckv ctenv ftypes stypes funs fn curset))
+                   (rdem (if isf 'f64 'gpr))
+                   (rt (if isf "f64" (xa-o2-f64abi-expr-typ rhs ctenv ftypes stypes funs fn))))
+              (xa-o2-f64abi-bind-letstar
+                (cdr bnds)
+                (xa-avl-put vnm rdem ckv)
+                (xa-avl-put vnm rt ctenv)
+                (cons (list rhs rdem nil ckv ctenv) stk)
+                ftypes
+                stypes
+                funs
+                fn
+                curset))))))))
+
+;; Validates and queues arguments to a `$f64` ABI callee, demanding `f64` or type-checked `gpr` per parameter.
+(def xa-o2-f64abi-push-call-args (args ptypes kenv tenv stk ftypes stypes funs fn)
+  (if (null args)
+    (cons t stk)
+    (let* ((pt (if (null ptypes) 0 (car ptypes)))
+           (rpt (if (null ptypes) nil (cdr ptypes))))
+      (cond
+        ((equal pt "f64")
+         (xa-o2-f64abi-push-call-args (cdr args) rpt kenv tenv (cons (list (car args) 'f64 nil kenv tenv) stk) ftypes stypes funs fn))
+        ((xa-o2-f64abi-gpr-arg-ok-p (car args) pt kenv tenv ftypes stypes funs fn)
+         (xa-o2-f64abi-push-call-args (cdr args) rpt kenv tenv (cons (list (car args) 'gpr nil kenv tenv) stk) ftypes stypes funs fn))
+        (t nil)))))
+
+;; Dispatches `-O2` `$f64` ABI call-step handling when the callee demands `f64` (no funs entry): recognizes
+;; `f64sqrt`/`f64`/`f64[+-*/]`/polymorphic arith/`__xa_raw_f64_ref`/`f64-vec-ref`/`at` on `f64-vec`. Returns
+;; `(_ . nstk)` to continue, or nil to fail.
+(def xa-o2-f64abi-step-call-f64 (hn args argc rem kenv tenv ftypes stypes funs fn curset)
+  (cond
+    ((and (equal argc 1) (equal hn "f64sqrt"))
+     (cons 'ok (cons (list (car args) 'f64 nil kenv tenv) rem)))
+    ((and (equal argc 1) (equal hn "f64"))
+     (cond
+       ((xa-o2-f64abi-is-f64-expr-p (car args) kenv tenv ftypes stypes funs fn curset)
+        (cons 'ok (cons (list (car args) 'f64 nil kenv tenv) rem)))
+       ((xa-o2-f64abi-fixexpr-p (car args) kenv tenv ftypes stypes funs fn)
+        (cons 'ok (cons (list (car args) 'gpr nil kenv tenv) rem)))
+       (t nil)))
+    ((and (equal argc 2)
+       (or (equal hn "f64+") (equal hn "f64-") (equal hn "f64*") (equal hn "f64/")))
+     (cons 'ok (cons (list (car args) 'f64 nil kenv tenv) (cons (list (nth 1 args) 'f64 nil kenv tenv) rem))))
+    ((and (>= argc 2)
+       (or (equal hn "+") (equal hn "-") (equal hn "*") (equal hn "/")))
+     (if (or (equal argc 2) (equal hn "+") (equal hn "*"))
+       (cons 'ok (xa-o2-f64abi-push-all args 'f64 nil kenv tenv rem))
+       nil))
+    ((and (equal argc 2) (equal hn "__xa_raw_f64_ref"))
+     (let ((ci (nth 1 args)))
+       (if (and (numberp ci) (>= ci 1) (<= ci 6))
+         (let ((at (xa-o2-f64abi-expr-typ (car args) tenv ftypes stypes funs fn)))
+           (if (and (stringp at) (>= (xa-o2-f64abi-st-raw-f64-nf at stypes) ci))
+             (cons 'ok (cons (list (car args) 'gpr nil kenv tenv) rem))
+             nil))
+         nil)))
+    ((and (equal argc 2)
+       (or (equal hn "f64-vec-ref")
+           (and (equal hn "at")
+                (equal (xa-o2-f64abi-expr-typ (car args) tenv ftypes stypes funs fn) "f64-vec")))
+       (equal (xa-o2-f64abi-expr-typ (car args) tenv ftypes stypes funs fn) "f64-vec")
+       (xa-o2-f64abi-fixexpr-p (nth 1 args) kenv tenv ftypes stypes funs fn))
+     (cons 'ok (cons (list (car args) 'gpr nil kenv tenv) (cons (list (nth 1 args) 'gpr nil kenv tenv) rem))))
+    (t nil)))
+
+;; Dispatches `-O2` `$f64` ABI call-step handling when the callee has no funs entry and the demand is not
+;; `f64`: covers polymorphic numeric/boolean comparisons and non-allocating GPR builtins. Returns
+;; `(_ . nstk)` to continue, or nil to fail.
+(def xa-o2-f64abi-step-call-gpr (hn args argc rem kenv tenv ftypes stypes funs fn curset hasraw)
+  (cond
+    ((and (equal argc 2)
+       (or (equal hn "f64<") (equal hn "f64>") (equal hn "f64=")))
+     (cons 'ok (cons (list (car args) 'f64 nil kenv tenv) (cons (list (nth 1 args) 'f64 nil kenv tenv) rem))))
+    ((and (equal argc 2)
+       (or (equal hn "<") (equal hn ">") (equal hn "=")))
+     (cond
+       ((and (xa-o2-f64abi-is-f64-expr-p (car args) kenv tenv ftypes stypes funs fn curset)
+             (xa-o2-f64abi-is-f64-expr-p (nth 1 args) kenv tenv ftypes stypes funs fn curset))
+        (cons 'ok (cons (list (car args) 'f64 nil kenv tenv) (cons (list (nth 1 args) 'f64 nil kenv tenv) rem))))
+       ((and (xa-o2-f64abi-fixexpr-p (car args) kenv tenv ftypes stypes funs fn)
+             (xa-o2-f64abi-fixexpr-p (nth 1 args) kenv tenv ftypes stypes funs fn))
+        (cons 'ok (cons (list (car args) 'gpr nil kenv tenv) (cons (list (nth 1 args) 'gpr nil kenv tenv) rem))))
+       (t nil)))
+    ((and (equal argc 2) (or (equal hn "<=") (equal hn ">=")))
+     (if (and (xa-o2-f64abi-fixexpr-p (car args) kenv tenv ftypes stypes funs fn)
+              (xa-o2-f64abi-fixexpr-p (nth 1 args) kenv tenv ftypes stypes funs fn))
+       (cons 'ok (cons (list (car args) 'gpr nil kenv tenv) (cons (list (nth 1 args) 'gpr nil kenv tenv) rem)))
+       nil))
+    ((xa-o2-f64abi-gpr-bi-p hn args argc kenv tenv ftypes stypes funs fn hasraw)
+     (cons 'ok (xa-o2-f64abi-push-all args 'gpr nil kenv tenv rem)))
+    (t nil)))
+
+;; Explicit-stack verifier confirming a function body can execute completely unboxed under the `$f64`
+;; dual-entry calling convention.
+(def xa-o2-f64abi-body-loop (stk fn arity ftypes stypes funs curset hasraw)
+  (if (null stk)
+    t
+    (let* ((it (car stk))
+           (rem (cdr stk))
+           (expr (nth 0 it))
+           (dem (nth 1 it))
+           (tail (nth 2 it))
+           (kenv (nth 3 it))
+           (tenv (nth 4 it)))
+      (cond
+        ((or (null expr) (eq expr t))
+         (if (eq dem 'f64) nil (xa-o2-f64abi-body-loop rem fn arity ftypes stypes funs curset hasraw)))
+        ((numberp expr)
+         (if (and (not (eq dem 'f64)) (xa-fixnum-fits expr))
+           (xa-o2-f64abi-body-loop rem fn arity ftypes stypes funs curset hasraw)
+           nil))
+        ((symbolp expr)
+         (let* ((nm (str expr))
+                (khit (xa-avl-get nm kenv)))
+           (if (null khit)
+             (if (and (not (eq dem 'f64)) (or (equal nm "t") (equal nm "nil")))
+               (xa-o2-f64abi-body-loop rem fn arity ftypes stypes funs curset hasraw)
+               nil)
+             (let ((kd (cdr khit)))
+               (cond
+                 ((eq kd 'f64)
+                  (if (or (eq dem 'f64) (eq dem 'stmt))
+                    (xa-o2-f64abi-body-loop rem fn arity ftypes stypes funs curset hasraw)
+                    nil))
+                 ((eq dem 'f64) nil)
+                 (t
+                  (xa-o2-f64abi-body-loop rem fn arity ftypes stypes funs curset hasraw)))))))
+        ((or (null (pairp expr)) (null (symbolp (car expr)))) nil)
+        (t
+         (let* ((hn (str (car expr)))
+                (args (cdr expr))
+                (argc (xa-list-len args)))
+           (cond
+             ((equal hn "quote")
+              (if (eq dem 'f64)
+                nil
+                (let ((qv (car args)))
+                  (if (or (null qv)
+                        (symbolp qv)
+                        (and (numberp qv) (xa-fixnum-fits qv)))
+                    (xa-o2-f64abi-body-loop rem fn arity ftypes stypes funs curset hasraw)
+                    nil))))
+             ((equal hn "if")
+              (cond
+                ((and (eq dem 'f64) (not (equal argc 3))) nil)
+                ((or (< argc 2) (> argc 3)) nil)
+                (t
+                 (let* ((s1 (if (equal argc 3) (cons (list (nth 2 args) dem tail kenv tenv) rem) rem))
+                        (s2 (cons (list (nth 1 args) dem tail kenv tenv) s1))
+                        (s3 (cons (list (car args) 'cond nil kenv tenv) s2)))
+                   (xa-o2-f64abi-body-loop s3 fn arity ftypes stypes funs curset hasraw)))))
+             ((equal hn "progn")
+              (if (null args)
+                (if (eq dem 'f64) nil (xa-o2-f64abi-body-loop rem fn arity ftypes stypes funs curset hasraw))
+                (xa-o2-f64abi-body-loop (xa-o2-f64abi-push-seq args dem tail kenv tenv rem) fn arity ftypes stypes funs curset hasraw)))
+             ((or (equal hn "and") (equal hn "or"))
+              (if (eq dem 'f64)
+                nil
+                (let ((ad (if (eq dem 'stmt) 'cond dem)))
+                  (xa-o2-f64abi-body-loop (xa-o2-f64abi-push-andor args ad kenv tenv rem) fn arity ftypes stypes funs curset hasraw))))
+             ((equal hn "cond")
+              (let ((cr (xa-o2-f64abi-push-cond args dem tail kenv tenv rem nil)))
+                (if (null cr) nil (xa-o2-f64abi-body-loop (cdr cr) fn arity ftypes stypes funs curset hasraw))))
+             ((equal hn "let")
+              (if (or (null (pairp args)) (null (pairp (cdr args))))
+                nil
+                (let ((lr (xa-o2-f64abi-bind-let (car args) kenv tenv kenv tenv rem ftypes stypes funs fn curset)))
+                  (if (null lr) nil (xa-o2-f64abi-body-loop (xa-o2-f64abi-push-seq (cdr args) dem tail (nth 0 lr) (nth 1 lr) (nth 2 lr)) fn arity ftypes stypes funs curset hasraw)))))
+             ((equal hn "let*")
+              (if (or (null (pairp args)) (null (pairp (cdr args))))
+                nil
+                (let ((lr (xa-o2-f64abi-bind-letstar (car args) kenv tenv rem ftypes stypes funs fn curset)))
+                  (if (null lr) nil (xa-o2-f64abi-body-loop (xa-o2-f64abi-push-seq (cdr args) dem tail (nth 0 lr) (nth 1 lr) (nth 2 lr)) fn arity ftypes stypes funs curset hasraw)))))
+             ((not (null (xa-sb-has-p hn kenv))) nil)
+             (t
+              (let ((cfrec (xa-sb-get-val hn funs)))
+                (cond
+                  ((not (null cfrec))
+                   (cond
+                     ((not (equal argc (nth 1 cfrec))) nil)
+                     ((and (xa-sb-has-p hn curset)
+                           (or (eq dem 'f64) (eq dem 'stmt)))
+                      (let* ((cfhit (xa-sb-get-val hn ftypes))
+                             (cpt (if (null cfhit) nil (car cfhit)))
+                             (pr (xa-o2-f64abi-push-call-args args cpt kenv tenv rem ftypes stypes funs fn)))
+                        (if (null pr) nil (xa-o2-f64abi-body-loop (cdr pr) fn arity ftypes stypes funs curset hasraw))))
+                       (t
+                        (let ((rai (xa-o2-f64abi-raw-acc-fn-info hn funs ftypes stypes)))
+                          (if (and (eq dem 'f64)
+                                (not (null rai))
+                                (xa-o2-f64abi-gpr-arg-ok-p (car args) (car rai) kenv tenv ftypes stypes funs fn))
+                            (xa-o2-f64abi-body-loop (cons (list (car args) 'gpr nil kenv tenv) rem) fn arity ftypes stypes funs curset hasraw)
+                            nil)))))
+                  ((eq dem 'f64)
+                   (let ((sr (xa-o2-f64abi-step-call-f64 hn args argc rem kenv tenv ftypes stypes funs fn curset)))
+                     (if (null sr) nil (xa-o2-f64abi-body-loop (cdr sr) fn arity ftypes stypes funs curset hasraw))))
+                  (t
+                   (let ((sr (xa-o2-f64abi-step-call-gpr hn args argc rem kenv tenv ftypes stypes funs fn curset hasraw)))
+                     (if (null sr) nil (xa-o2-f64abi-body-loop (cdr sr) fn arity ftypes stypes funs curset hasraw))))))))))))))
+
+;; Checks whether a candidate function body satisfies `$f64` dual-entry ABI rules against `curset`.
+(def xa-o2-f64abi-fn-ok-p (fn ftypes stypes funs curset hasraw)
+  (let* ((frec (xa-sb-get-val fn funs))
+         (arity (nth 1 frec))
+         (params (nth 2 frec))
+         (body (nth 3 frec))
+         (fhit (xa-sb-get-val fn ftypes))
+         (ptypes (if (null fhit) nil (car fhit)))
+         (ep (xa-o2-f64abi-bind-params params ptypes nil nil)))
+    (xa-o2-f64abi-body-loop (xa-o2-f64abi-push-seq body 'f64 t (car ep) (cdr ep) nil) fn arity ftypes stypes funs curset hasraw)))
+
+;; Optimistically seeds unmutated, uncaptured `f64`-returning functions (1–6 params, 1–4 `f64` params) for
+;; `$f64` ABI fixpoint.
+(def xa-o2-f64abi-seed (names funs ftypes cands candlist)
+  (if (null names)
+    (cons cands candlist)
+    (let ((fn (car names)))
+      (if (equal (len fn) 0)
+        (xa-o2-f64abi-seed (cdr names) funs ftypes cands candlist)
+        (let* ((frec (xa-sb-get-val fn funs))
+               (arity (nth 1 frec))
+               (params (nth 2 frec))
+               (body (nth 3 frec))
+               (fhit (xa-sb-get-val fn ftypes)))
+          (cond
+            ((or (equal (car frec) 0)
+               (null body)
+               (< arity 1)
+               (> arity 6)
+               (null fhit)
+               (not (equal (cdr fhit) "f64")))
+             (xa-o2-f64abi-seed (cdr names) funs ftypes cands candlist))
+            ((null (xa-o2-f64abi-count-f64 params (car fhit) nil 0))
+             (xa-o2-f64abi-seed (cdr names) funs ftypes cands candlist))
+            (t
+             (let ((mres (xa-analyze-fn-body-with params body)))
+               (if (and (null (car mres))
+                     (null (nth 1 mres))
+                     (null (nth 2 mres)))
+                 (xa-o2-f64abi-seed (cdr names) funs ftypes (xa-sb-put fn t cands) (cons fn candlist))
+                 (xa-o2-f64abi-seed (cdr names) funs ftypes cands candlist))))))))))
+
+;; Prunes any `$f64` ABI candidate whose body fails verification under the current surviving set.
+(def xa-o2-f64abi-fixpt-step (todo ftypes stypes funs curset hasraw nextset nextlist changed)
+  (if (null todo)
+    (if changed
+      (xa-o2-f64abi-fixpt nextlist ftypes stypes funs nextset hasraw)
+      curset)
+    (let ((fn (car todo)))
+      (if (xa-o2-f64abi-fn-ok-p fn ftypes stypes funs curset hasraw)
+        (xa-o2-f64abi-fixpt-step (cdr todo) ftypes stypes funs curset hasraw (xa-sb-put fn t nextset) (cons fn nextlist) changed)
+        (xa-o2-f64abi-fixpt-step (cdr todo) ftypes stypes funs curset hasraw nextset nextlist t)))))
+
+;; Greatest-fixpoint loop converging on the set of functions eligible for unboxed `$f64` cross-call entry points.
+(def xa-o2-f64abi-fixpt (candlist ftypes stypes funs curset hasraw)
+  (if (null candlist)
+    nil
+    (xa-o2-f64abi-fixpt-step candlist ftypes stypes funs curset hasraw nil nil nil)))
+
+;; Computes the `$f64` dual-entry ABI table (when whole-program `-O2`, untraced, non-sandbox, no
+;; contracts/retguard) and stores it in `lintbl` slot 7.
+(def xa-o2-attach-f64abi (mod)
+  (if (or (null (xa-cmod-o2-p mod))
+        (not (equal (len (xa-cmod-xcmobjpfx mod)) 0))
+        (not (null (xa-cmod-xcmprof mod)))
+        (xa-cmod-sandbox-p mod)
+        (let ((tfn (xa-cmod-trace-fn mod))) (if (null tfn) nil (> (len tfn) 0)))
+        (xa-cmod-contracts-p mod)
+        (not (null (xa-cmod-retguard mod))))
+    mod
+    (let* ((tt (xa-cmod-typtbl mod))
+           (ft (if (null tt) nil (car tt)))
+           (st (if (null tt) nil (car (cdr tt))))
+           (hasraw (xa-o2-mod-has-raw-struct-p mod))
+           (sr (xa-o2-f64abi-seed (xa-cmod-xcmfunord mod) (xa-cmod-xcmfuns mod) ft nil nil))
+           (f64t (xa-o2-f64abi-fixpt (cdr sr) ft st (xa-cmod-xcmfuns mod) (car sr) hasraw)))
+      (if (null f64t)
+        mod
+        (let* ((lt (xa-cmod-lintbl mod))
+               (nlt (list (xa-lintbl-cons lt) (xa-lintbl-vec lt) (xa-lintbl-map lt) (xa-lintbl-rev lt) (xa-lintbl-noalloc lt) (xa-lintbl-total lt) (xa-lintbl-bce lt) f64t)))
+          (xa-cmod-set-lintbl mod nlt))))))
+
+;;; --- -O2 Exact Multi-Value Producer Detector ---
+
+;; Returns the tail (result-producing) expression of a non-empty sequence for multi-value return analysis.
+(def xa-o2-mv-last-expr (xs)
+  (if (null (cdr xs))
+    (car xs)
+    (xa-o2-mv-last-expr (cdr xs))))
+
+;; Recognizes an unshadowed `t` catch-all test in a `cond` clause.
+(def xa-cond-is-default-p (test shadow-t)
+  (and (equal test 't) (null shadow-t)))
+
+;; Recognizes an `else` or `t` default arm head in a `case` form.
+(def xa-case-is-def-head-p (hd)
+  (if (null (symbolp hd))
+    nil
+    (let ((nm (str hd)))
+      (or (equal nm "else") (equal nm "t")))))
+
+;; Queues `cond` clause tail expressions for exact multi-value checking, failing if the final clause lacks a
+;; `t` default.
+(def xa-o2-mv-push-cond (cls curfn depth shad stk)
+  (if (null cls)
+    nil
+    (let ((cl (car cls)))
+      (if (or (null (pairp cl)) (null (pairp (cdr cl))))
+        nil
+        (let ((nstk (cons (list (xa-o2-mv-last-expr (cdr cl)) curfn depth shad) stk)))
+          (if (null (cdr cls))
+            (if (xa-cond-is-default-p (car cl) (xa-avl-get "t" shad)) (cons t nstk) nil)
+            (xa-o2-mv-push-cond (cdr cls) curfn depth shad nstk)))))))
+
+;; Queues `case` clause tail expressions for exact multi-value checking, failing if no `else`/`t` default arm exists.
+(def xa-o2-mv-push-case (cls hasdef curfn depth shad stk)
+  (if (null cls)
+    (if hasdef (cons t stk) nil)
+    (let ((cl (car cls)))
+      (if (or (null (pairp cl)) (null (pairp (cdr cl))))
+        nil
+        (let* ((isdef (or hasdef (xa-case-is-def-head-p (car cl))))
+               (nstk (cons (list (xa-o2-mv-last-expr (cdr cl)) curfn depth shad) stk)))
+          (xa-o2-mv-push-case (cdr cls) isdef curfn depth shad nstk))))))
+
+;; Single-value return inference for undeclared callees: true when every tail
+;; leaf of the (transitively inlined) body yields exactly one value. Forms that
+;; may return several values (funcall, apply, nonlocal returns, ...) and
+;; unknown shapes fail closed.
+;; Forms (`funcall`, `apply`, `catch-return`, `return-val`) treated as opaque/multi-value in single-return inference.
+(def xa-o2-single-ret-opaque-p (hn)
+  (let ((bn (xa-bi-name hn)))
+    (or (equal bn "funcall") (equal bn "apply") (equal bn "catch-return")
+        (equal bn "return-val"))))
+
+;; Checks whether a direct or known-fn indirect call in tail position provably returns 1 value using
+;; declared arity or transitive body inspection with cycle guard.
+(def xa-o2-single-ret-call-target (hn check-arity argc stk seen tables)
+  (let ((frec (xa-sb-get-val hn (car tables)))
+        (declared (xa-sb-get-val hn (nth 2 tables))))
+    (cond
+      ((null frec)
+       (and (not (xa-sb-has-p (string-downcase hn) (nth 1 tables)))
+            (xa-builtin-info (xa-bi-name hn))
+            (xa-o2-single-ret-loop stk seen tables)))
+      ((not (null declared))
+       (if (equal declared 1) (xa-o2-single-ret-loop stk seen tables) nil))
+      ((not (null (xa-sb-has-p hn seen))) (xa-o2-single-ret-loop stk seen tables))
+      ((and (or (null check-arity) (equal argc (nth 1 frec))) (pairp (nth 3 frec)))
+       (xa-o2-single-ret-loop
+         (cons (list (xa-o2-mv-last-expr (nth 3 frec)) hn 0 (xa-sym-set-add-list (nth 2 frec) nil)) stk)
+         (xa-avl-put hn t seen)
+         tables))
+      (t nil))))
+
+;; Checks whether a direct call in tail position provably returns 1 value using declared arity or transitive
+;; body inspection with cycle guard.
+(def xa-o2-single-ret-call (hn args stk seen tables)
+  (xa-o2-single-ret-call-target hn t (xa-list-len args) stk seen tables))
+
+;; Check every operand that short-circuit evaluation may return.
+(def xa-o2-single-ret-push (args curfn shad stk)
+  (if (null args)
+    stk
+    (xa-o2-single-ret-push (cdr args) curfn shad (cons (list (car args) curfn 0 shad) stk))))
+
+;; Explicit-stack verifier proving every tail leaf of an undeclared callee returns exactly one value
+;; (failing closed on opaque ops).
+(def xa-o2-single-ret-loop (stk seen tables)
+  (if (null stk)
+    t
+    (let* ((item (car stk))
+           (rem (cdr stk))
+           (expr (car item))
+           (curfn (nth 1 item))
+           (shad (nth 3 item)))
+      (cond
+        ((null (pairp expr)) (xa-o2-single-ret-loop rem seen tables))
+        ((null (symbolp (car expr))) nil)
+        (t
+         (let* ((hn (str (car expr)))
+                (bn (xa-bi-name hn))
+                (args (cdr expr)))
+           (cond
+             ((not (null (xa-sb-has-p hn shad))) nil)
+             ((or (equal hn "quote") (equal hn "lambda"))
+              (xa-o2-single-ret-loop rem seen tables))
+             ((equal hn "values")
+              (if (equal (xa-list-len args) 1) (xa-o2-single-ret-loop rem seen tables) nil))
+             ((equal hn "__xa_uniq")
+              (if (pairp (cdr args))
+                (xa-o2-single-ret-loop (cons (list (nth 1 args) curfn 0 shad) rem) seen tables)
+                nil))
+             ((and (or (equal bn "funcall") (equal bn "apply"))
+                   (null (xa-sb-has-p hn (car tables))))
+              (if (and (pairp args) (symbolp (car args)) (not (null (car args))) (not (eq (car args) t)))
+                (let* ((tnm (str (car args)))
+                       (ta (xa-bi-alias-p tnm))
+                       (tb (if ta (xa-bi-name tnm) tnm)))
+                  (cond
+                    ((or (equal tb "funcall") (equal tb "apply")) nil)
+                    ((and (not ta) (not (null (xa-sb-has-p tb shad)))) nil)
+                    (ta (if (not (null (xa-builtin-info tb))) (xa-o2-single-ret-loop rem seen tables) nil))
+                    ((xa-sb-has-p tb (car tables))
+                     (xa-o2-single-ret-call-target tb nil 0 rem seen tables))
+                    ((and (not (xa-sb-has-p (string-downcase tb) (nth 1 tables)))
+                          (not (null (xa-builtin-info tb))))
+                     (xa-o2-single-ret-loop rem seen tables))
+                    (t nil)))
+                nil))
+             ((and (xa-o2-single-ret-opaque-p hn)
+                   (null (xa-sb-has-p hn (car tables))))
+              nil)
+             ((equal hn "if")
+              (if (null (pairp (cdr args)))
+                nil
+                (let* ((s1 (if (pairp (cdr (cdr args)))
+                             (cons (list (nth 2 args) curfn 0 shad) rem)
+                             rem))
+                       (s2 (cons (list (nth 1 args) curfn 0 shad) s1)))
+                  (xa-o2-single-ret-loop s2 seen tables))))
+             ((or (equal hn "and") (equal hn "or"))
+              (xa-o2-single-ret-loop (xa-o2-single-ret-push args curfn shad rem) seen tables))
+             ((or (equal hn "progn") (equal hn "with-arena"))
+              (if (null (pairp args))
+                (xa-o2-single-ret-loop rem seen tables)
+                (xa-o2-single-ret-loop (cons (list (xa-o2-mv-last-expr args) curfn 0 shad) rem) seen tables)))
+             ((or (equal hn "let") (equal hn "let*"))
+              (if (or (null (pairp args)) (null (pairp (cdr args))))
+                nil
+                (let ((nshad (xa-sym-set-add-list (xa-o2-let-bnd-names (car args) nil) shad)))
+                  (xa-o2-single-ret-loop (cons (list (xa-o2-mv-last-expr (cdr args)) curfn 0 nshad) rem) seen tables))))
+             ((or (equal hn "mv-let") (equal hn "bind"))
+              (if (or (null (pairp args)) (null (pairp (cdr args))) (null (pairp (cdr (cdr args)))))
+                nil
+                (let ((nshad (xa-sym-set-add-list (car args) shad)))
+                  (xa-o2-single-ret-loop (cons (list (xa-o2-mv-last-expr (cdr (cdr args))) curfn 0 nshad) rem) seen tables))))
+             ((equal hn "cond")
+              (let ((res (xa-o2-mv-push-cond args curfn 0 shad rem)))
+                (if (null res) nil (xa-o2-single-ret-loop (cdr res) seen tables))))
+             ((equal hn "case")
+              (if (or (null (pairp args)) (null (pairp (cdr args))))
+                nil
+                (let ((res (xa-o2-mv-push-case (cdr args) nil curfn 0 shad rem)))
+                  (if (null res) nil (xa-o2-single-ret-loop (cdr res) seen tables)))))
+             ((equal hn "->>")
+              (cond
+                ((null (pairp args)) nil)
+                ((null (cdr args))
+                 (xa-o2-single-ret-loop (cons (list (car args) curfn 0 shad) rem) seen tables))
+                (t
+                 (let ((ls (xa-o2-mv-last-expr (cdr args))))
+                   (cond
+                     ((symbolp ls)
+                      (let ((lhn (str ls)))
+                        (if (or (not (null (xa-sb-has-p lhn shad)))
+                                (and (xa-o2-single-ret-opaque-p lhn) (null (xa-sb-has-p lhn (car tables)))))
+                          nil
+                          (xa-o2-single-ret-call-target lhn nil 0 rem seen tables))))
+                     ((and (pairp ls) (symbolp (car ls)))
+                      (let ((lhn (str (car ls))))
+                        (if (or (not (null (xa-sb-has-p lhn shad)))
+                                (and (xa-o2-single-ret-opaque-p lhn) (null (xa-sb-has-p lhn (car tables)))))
+                          nil
+                          (xa-o2-single-ret-call-target lhn nil 0 rem seen tables))))
+                     (t nil))))))
+             (t (xa-o2-single-ret-call hn args rem seen tables)))))))))
+
+;; Proves a direct call can replace its primary value with a scalar temporary without losing secondary values.
+(def xa-o2-function-single-ret-p (callee funs globs retcnts)
+  (let ((declared (xa-sb-get-val callee retcnts))
+        (frec (xa-sb-get-val callee funs)))
+    (cond
+      ((equal declared 1) t)
+      ((not (null declared)) nil)
+      ((or (null frec) (null (pairp (nth 3 frec)))) nil)
+      (t (xa-o2-single-ret-loop
+           (list (list (xa-o2-mv-last-expr (nth 3 frec)) callee 0 (xa-sym-set-add-list (nth 2 frec) nil)))
+           (xa-avl-put callee t nil)
+           (list funs globs retcnts))))))
+
+;;; xa_comp_o2_fbip.aln -- -O2 FBIP linear-ownership analyses: linear-spine lists, flat-vec, HAMT map, reverse linear (rlin) (split from xa_comp_o2.aln)
+;;; Pure vanilla Stage-0 English32 Lisp (100 0x0p+0il-recursive, en_lisp_bijection certified)
 
 ;; Pushes a sequence onto the FBIP linear-spine verifier stack, passing `tail` only to the final expression.
 (def xa-o2-lin-push-seq (xs tail active shad stk)
@@ -203639,6 +204419,9 @@ hE U2 ^ !hE0 xA8w
            (xa-o2-has-raw-struct-loop rem)
            (xa-o2-has-raw-struct-loop (cons (car e) (cons (cdr e) rem)))))
         (t (xa-o2-has-raw-struct-loop rem))))))
+
+;;; xa_comp_o2_noalloc.aln -- -O2 inter-procedural non-allocating / total-trap-free / def- loop-range BCE analyses (split from xa_comp_o2.aln)
+;;; Pure vanilla Stage-0 English32 Lisp (100 0x0p+0il-recursive, en_lisp_bijection certified)
 
 ;; Scans all module functions to detect whether any raw unboxed struct is constructed.
 (def xa-o2-has-raw-struct-defuns (names funs)
@@ -206038,769 +206821,6 @@ hE U2 ^ !hE0 xA8w
               nil
               (xa-o2-f64abi-count-f64 (cdr params) rpt (xa-avl-put p t seen) (+ nf64 1)))
             (xa-o2-f64abi-count-f64 (cdr params) rpt (xa-avl-put p t seen) nf64)))))))
-
-;; Initializes `kenv` (`f64` vs `gpr` register class) and `tenv` from a function's formal parameters.
-(def xa-o2-f64abi-bind-params (params ptypes kenv tenv)
-  (if (null params)
-    (cons kenv tenv)
-    (let* ((p (str (car params)))
-           (pt (if (null ptypes) 0 (car ptypes)))
-           (rpt (if (null ptypes) nil (cdr ptypes))))
-      (xa-o2-f64abi-bind-params
-        (cdr params)
-        rpt
-        (xa-avl-put p (if (equal pt "f64") 'f64 'gpr) kenv)
-        (xa-avl-put p pt tenv)))))
-
-;; Returns the field count (1–6) if a concrete struct uses unboxed raw-f64 layout, else `0`.
-(def xa-o2-f64abi-st-raw-f64-nf (st stypes)
-  (if (xa-typ-stypes-generic-p st stypes)
-    0
-    (let ((rec (xa-typ-stypes-rec st stypes)))
-      (if (null rec)
-        0
-        (let ((nf (car rec)))
-          (if (and (>= nf 1) (<= nf 6) (xa-typ-all-f64-fields-p (cdr rec)))
-            nf
-            0))))))
-
-;; Recognizes 1-arg generated `__xa_raw_f64_ref` struct accessors and returns `(struct-type . field-idx)`
-;; for inline `$f64` lowering.
-(def xa-o2-f64abi-raw-acc-fn-info (hn funs ftypes stypes)
-  (let ((frec (xa-sb-get-val hn funs)))
-    (if (null frec)
-      nil
-      (let ((ps (nth 2 frec))
-            (bd (nth 3 frec)))
-        (if (and (pairp ps) (null (cdr ps)) (pairp bd) (null (cdr bd)))
-          (let ((b0 (car bd)))
-            (if (and (pairp b0)
-                  (symbolp (car b0))
-                  (equal (xa-list-len (cdr b0)) 2))
-              (let* ((bh (str (car b0)))
-                     (ba0 (nth 1 b0))
-                     (ci (nth 2 b0)))
-                (if (and (equal bh "__xa_raw_f64_ref")
-                      (symbolp ba0)
-                      (equal (str ba0) (str (car ps)))
-                      (numberp ci)
-                      (>= ci 1)
-                      (<= ci 6))
-                  (let* ((fthit (xa-sb-get-val hn ftypes))
-                         (pt (if (null fthit) 0 (car fthit))))
-                    (if (and (stringp pt) (>= (xa-o2-f64abi-st-raw-f64-nf pt stypes) ci))
-                      (cons pt ci)
-                      nil))
-                  nil))
-              nil))
-          nil)))))
-
-;; Infers an expression's gradual type during `$f64` dual-entry ABI verification.
-(def xa-o2-f64abi-expr-typ (expr tenv ftypes stypes funs fn)
-  (xa-typ-eval expr tenv nil (list fn ftypes stypes nil 'sound funs)))
-
-;; Verifies an expression evaluates to a tagged fixnum in a GPR during `$f64` ABI checking.
-(def xa-o2-f64abi-fixexpr-p (expr kenv tenv ftypes stypes funs fn)
-  (cond
-    ((and (numberp expr) (xa-fixnum-fits expr)) t)
-    ((symbolp expr)
-     (let ((nm (str expr)))
-       (and (equal (cdr (xa-avl-get nm kenv)) 'gpr)
-            (equal (cdr (xa-avl-get nm tenv)) 1))))
-    (t (equal (xa-o2-f64abi-expr-typ expr tenv ftypes stypes funs fn) 1))))
-
-;; Verifies a GPR argument expression matches a `$f64` callee's non-`f64` parameter type.
-(def xa-o2-f64abi-gpr-arg-ok-p (arg pt kenv tenv ftypes stypes funs fn)
-  (cond
-    ((or (null pt) (equal pt 0) (equal pt "bool")) t)
-    ((equal pt 1)
-     (xa-o2-f64abi-fixexpr-p arg kenv tenv ftypes stypes funs fn))
-    (t
-     (let ((at (xa-o2-f64abi-expr-typ arg tenv ftypes stypes funs fn)))
-       (cond
-         ((equal pt "vec")
-          (or (equal at "vec")
-            (and (xa-typ-is-struct-p at) (not (null (xa-typ-stypes-rec at stypes))))))
-         ((equal pt "list")
-          (or (equal at "list")
-            (equal at "pair")
-            (null arg)
-            (and (pairp arg)
-              (symbolp (car arg))
-              (equal (str (car arg)) "quote")
-              (null (nth 1 arg)))))
-         (t (equal at pt)))))))
-
-;; Pushes a list of subexpressions onto the `$f64` ABI check worklist without native recursion.
-(def xa-o2-f64abi-push-exprs (xs stk)
-  (if (null xs)
-    stk
-    (xa-o2-f64abi-push-exprs (cdr xs) (cons (car xs) stk))))
-
-;; Explicit-stack verifier confirming every queued expression evaluates to an unboxed `f64` under `$f64` ABI rules.
-(def xa-o2-f64abi-all-f64-loop (stk kenv tenv ftypes stypes funs fn curset)
-  (if (null stk)
-    t
-    (let ((expr (car stk))
-          (rem (cdr stk)))
-      (cond
-        ((symbolp expr)
-         (if (eq (cdr (xa-avl-get (str expr) kenv)) 'f64)
-           (xa-o2-f64abi-all-f64-loop rem kenv tenv ftypes stypes funs fn curset)
-           nil))
-        ((or (null (pairp expr)) (null (symbolp (car expr)))) nil)
-        (t
-         (let* ((hn (str (car expr)))
-                (args (cdr expr))
-                (argc (xa-list-len args)))
-           (cond
-             ((not (null (xa-sb-has-p hn kenv))) nil)
-             ((or (equal hn "progn")
-                (equal hn "let")
-                (equal hn "let*")
-                (equal hn "cond"))
-              (if (equal (xa-o2-f64abi-expr-typ expr tenv ftypes stypes funs fn) "f64")
-                (xa-o2-f64abi-all-f64-loop rem kenv tenv ftypes stypes funs fn curset)
-                nil))
-             ((and (equal hn "if") (equal argc 3))
-              (xa-o2-f64abi-all-f64-loop (xa-o2-f64abi-push-exprs (cdr args) rem) kenv tenv ftypes stypes funs fn curset))
-             (t
-              (let ((frec (xa-sb-get-val hn funs)))
-                (cond
-                  ((not (null frec))
-                   (if (and (equal argc (nth 1 frec))
-                         (or (xa-sb-has-p hn curset)
-                           (not (null (xa-o2-f64abi-raw-acc-fn-info hn funs ftypes stypes)))))
-                     (xa-o2-f64abi-all-f64-loop rem kenv tenv ftypes stypes funs fn curset)
-                     nil))
-                  ((and (>= argc 2)
-                     (or (equal hn "+")
-                       (equal hn "-")
-                       (equal hn "*")
-                       (equal hn "/")))
-                   (xa-o2-f64abi-all-f64-loop (xa-o2-f64abi-push-exprs args rem) kenv tenv ftypes stypes funs fn curset))
-                  ((or
-                     (and (equal argc 1) (or (equal hn "f64") (equal hn "f64sqrt")))
-                     (and (equal argc 2)
-                       (or (equal hn "f64+")
-                         (equal hn "f64-")
-                         (equal hn "f64*")
-                         (equal hn "f64/")))
-                     (and (equal argc 2)
-                       (equal hn "__xa_raw_f64_ref")
-                       (numberp (nth 1 args))
-                       (>= (nth 1 args) 1)
-                       (<= (nth 1 args)
-                           (xa-o2-f64abi-st-raw-f64-nf (xa-o2-f64abi-expr-typ (car args) tenv ftypes stypes funs fn) stypes)))
-                     (and (equal argc 2) (or (equal hn "f64-vec-ref") (equal hn "at"))
-                          (equal (xa-o2-f64abi-expr-typ (car args) tenv ftypes stypes funs fn) "f64-vec")))
-                   (xa-o2-f64abi-all-f64-loop rem kenv tenv ftypes stypes funs fn curset))
-                  (t nil)))))))))))
-
-;; Verifies every expression in an argument list evaluates to an unboxed `f64` under `$f64` ABI rules.
-(def xa-o2-f64abi-all-f64-p (args kenv tenv ftypes stypes funs fn curset)
-  (xa-o2-f64abi-all-f64-loop args kenv tenv ftypes stypes funs fn curset))
-
-;; Verifies a vector or struct type is boxed (not a raw-f64/raw-i64 struct) so `vec-ref`/`at` stays
-;; allocation-free in `$f64` bodies.
-(def xa-o2-f64abi-nonraw-vec-p (at stypes hasraw)
-  (cond
-    ((equal at "vec") (null hasraw))
-    ((and (stringp at) (xa-typ-is-struct-p at))
-     (if (xa-typ-stypes-generic-p at stypes)
-       t
-       (let ((rec (xa-typ-stypes-rec at stypes)))
-         (if (null rec)
-           nil
-           (let ((nf (car rec)))
-             (if (< nf 0)
-               t
-               (not
-                 (and (>= nf 1)
-                   (<= nf 6)
-                   (or (xa-typ-all-f64-fields-p (cdr rec))
-                       (xa-typ-all-i64-fields-p (cdr rec)))))))))))
-    (t nil)))
-
-;; Decides whether an expression produces an unboxed `f64` (`xmm`) value under the `$f64` ABI rules.
-(def xa-o2-f64abi-is-f64-expr-p (expr kenv tenv ftypes stypes funs fn curset)
-  (xa-o2-f64abi-all-f64-loop (list expr) kenv tenv ftypes stypes funs fn curset))
-
-;; Builtins that execute strictly in GPRs without boxing or clobbering `$f64` dual-entry invariants.
-(def xa-o2-f64abi-gpr-bi-p (hn args argc kenv tenv ftypes stypes funs fn hasraw)
-  (cond
-    ((equal argc 1)
-     (xa-str-in hn
-       "fx-" "not" "null" "car" "cdr"
-       "pairp" "symbolp" "stringp" "numberp" "vecp" "__xa_plain_vec_p" "mapp" "slicep" "f64p"
-       "i64-vecp" "f64-vecp" "f32-vecp" "i32-vecp" "u8-vecp"
-       "string-length" "vec-len" "f64-vec-len" "i64-vec-len"
-       "f32-vec-len" "i32-vec-len" "u8-vec-len" "u8-vec-sum" "slice-len" "len"))
-    ((equal argc 2)
-     (or (xa-str-in hn
-           "fx+" "fx-" "fx*" "fx/" "fxmod"
-           "fxand" "fxor" "fxxor" "fxshl" "fxshr"
-           "fx<" "fx>" "fx<=" "fx>=" "fx="
-           "eq" "u8-vec-ref" "i32-vec-ref" "char-code-at" "byte")
-         (and (equal hn "vec-ref")
-              (let ((at (xa-o2-f64abi-expr-typ (car args) tenv ftypes stypes funs fn)))
-                (xa-o2-f64abi-nonraw-vec-p at stypes hasraw)))
-         (and (equal hn "at")
-              (let ((at (xa-o2-f64abi-expr-typ (car args) tenv ftypes stypes funs fn)))
-                (or (xa-str-in at "u8-vec" "i32-vec" "str" "slice" "list" "pair")
-                    (xa-o2-f64abi-nonraw-vec-p at stypes hasraw))))))
-    (t (and (equal argc 3) (equal hn "u8-vec-find")))))
-
-;; Pushes expressions with uniform demand (`f64`/`gpr`/`cond`/`stmt`) onto the `$f64` ABI body checker stack.
-(def xa-o2-f64abi-push-all (xs dem tail kenv tenv stk)
-  (if (null xs)
-    stk
-    (xa-o2-f64abi-push-all (cdr xs) dem tail kenv tenv (cons (list (car xs) dem tail kenv tenv) stk))))
-
-;; Pushes a sequence onto the `$f64` ABI stack, demanding `stmt` for intermediate forms and `dem` for the final form.
-(def xa-o2-f64abi-push-seq (xs dem tail kenv tenv stk)
-  (cond
-    ((null xs) stk)
-    ((null (cdr xs)) (cons (list (car xs) dem tail kenv tenv) stk))
-    (t
-     (xa-o2-f64abi-push-seq (cdr xs) dem tail kenv tenv (cons (list (car xs) 'stmt nil kenv tenv) stk)))))
-
-;; Pushes `and`/`or` operands onto the `$f64` ABI stack with `cond` demand on prefix tests.
-(def xa-o2-f64abi-push-andor (xs dem kenv tenv stk)
-  (cond
-    ((null xs) stk)
-    ((null (cdr xs)) (cons (list (car xs) dem nil kenv tenv) stk))
-    (t
-     (xa-o2-f64abi-push-andor (cdr xs) dem kenv tenv (cons (list (car xs) 'cond nil kenv tenv) stk)))))
-
-;; Validates `cond` clauses for `$f64` ABI, requiring an unconditional default clause when `dem` is `f64`.
-(def xa-o2-f64abi-push-cond (cls dem tail kenv tenv stk hasdef)
-  (if (null cls)
-    (if (and (eq dem 'f64) (null hasdef)) nil (cons t stk))
-    (let ((cl (car cls)))
-      (if (or (null (pairp cl)) (null (pairp (cdr cl))))
-        nil
-        (let* ((isdef (xa-cond-is-default-p (car cl) (xa-avl-get "t" kenv)))
-               (s1 (xa-o2-f64abi-push-seq (cdr cl) dem tail kenv tenv stk))
-               (s2 (if isdef s1 (cons (list (car cl) 'cond nil kenv tenv) s1))))
-          (xa-o2-f64abi-push-cond (cdr cls) dem tail kenv tenv s2 (or hasdef (and isdef (null (cdr cls))))))))))
-
-;; Classifies parallel `let` bindings into `f64` vs `gpr` register classes and queues their RHSs for `$f64`
-;; ABI checking.
-(def xa-o2-f64abi-bind-let (bnds okv otenv ckv ctenv stk ftypes stypes funs fn curset)
-  (if (null bnds)
-    (list ckv ctenv stk)
-    (let ((b (car bnds)))
-      (if (or (null (pairp b))
-            (null (symbolp (car b)))
-            (null (pairp (cdr b)))
-            (not (null (cdr (cdr b)))))
-        nil
-        (let ((vnm (str (car b))))
-          (if (or (equal vnm "nil") (equal vnm "t"))
-            nil
-            (let* ((rhs (nth 1 b))
-                   (isf (xa-o2-f64abi-is-f64-expr-p rhs okv otenv ftypes stypes funs fn curset))
-                   (rdem (if isf 'f64 'gpr))
-                   (rt (if isf "f64" (xa-o2-f64abi-expr-typ rhs otenv ftypes stypes funs fn))))
-              (xa-o2-f64abi-bind-let
-                (cdr bnds)
-                okv
-                otenv
-                (xa-avl-put vnm rdem ckv)
-                (xa-avl-put vnm rt ctenv)
-                (cons (list rhs rdem nil okv otenv) stk)
-                ftypes
-                stypes
-                funs
-                fn
-                curset))))))))
-
-;; Sequentially classifies `let*` bindings into `f64` vs `gpr` register classes and queues their RHSs.
-(def xa-o2-f64abi-bind-letstar (bnds ckv ctenv stk ftypes stypes funs fn curset)
-  (if (null bnds)
-    (list ckv ctenv stk)
-    (let ((b (car bnds)))
-      (if (or (null (pairp b))
-            (null (symbolp (car b)))
-            (null (pairp (cdr b)))
-            (not (null (cdr (cdr b)))))
-        nil
-        (let ((vnm (str (car b))))
-          (if (or (equal vnm "nil") (equal vnm "t"))
-            nil
-            (let* ((rhs (nth 1 b))
-                   (isf (xa-o2-f64abi-is-f64-expr-p rhs ckv ctenv ftypes stypes funs fn curset))
-                   (rdem (if isf 'f64 'gpr))
-                   (rt (if isf "f64" (xa-o2-f64abi-expr-typ rhs ctenv ftypes stypes funs fn))))
-              (xa-o2-f64abi-bind-letstar
-                (cdr bnds)
-                (xa-avl-put vnm rdem ckv)
-                (xa-avl-put vnm rt ctenv)
-                (cons (list rhs rdem nil ckv ctenv) stk)
-                ftypes
-                stypes
-                funs
-                fn
-                curset))))))))
-
-;; Validates and queues arguments to a `$f64` ABI callee, demanding `f64` or type-checked `gpr` per parameter.
-(def xa-o2-f64abi-push-call-args (args ptypes kenv tenv stk ftypes stypes funs fn)
-  (if (null args)
-    (cons t stk)
-    (let* ((pt (if (null ptypes) 0 (car ptypes)))
-           (rpt (if (null ptypes) nil (cdr ptypes))))
-      (cond
-        ((equal pt "f64")
-         (xa-o2-f64abi-push-call-args (cdr args) rpt kenv tenv (cons (list (car args) 'f64 nil kenv tenv) stk) ftypes stypes funs fn))
-        ((xa-o2-f64abi-gpr-arg-ok-p (car args) pt kenv tenv ftypes stypes funs fn)
-         (xa-o2-f64abi-push-call-args (cdr args) rpt kenv tenv (cons (list (car args) 'gpr nil kenv tenv) stk) ftypes stypes funs fn))
-        (t nil)))))
-
-;; Explicit-stack verifier confirming a function body can execute completely unboxed under the `$f64`
-;; dual-entry calling convention.
-(def xa-o2-f64abi-body-loop (stk fn arity ftypes stypes funs curset hasraw)
-  (if (null stk)
-    t
-    (let* ((it (car stk))
-           (rem (cdr stk))
-           (expr (nth 0 it))
-           (dem (nth 1 it))
-           (tail (nth 2 it))
-           (kenv (nth 3 it))
-           (tenv (nth 4 it)))
-      (cond
-        ((or (null expr) (eq expr t))
-         (if (eq dem 'f64) nil (xa-o2-f64abi-body-loop rem fn arity ftypes stypes funs curset hasraw)))
-        ((numberp expr)
-         (if (and (not (eq dem 'f64)) (xa-fixnum-fits expr))
-           (xa-o2-f64abi-body-loop rem fn arity ftypes stypes funs curset hasraw)
-           nil))
-        ((symbolp expr)
-         (let* ((nm (str expr))
-                (khit (xa-avl-get nm kenv)))
-           (if (null khit)
-             (if (and (not (eq dem 'f64)) (or (equal nm "t") (equal nm "nil")))
-               (xa-o2-f64abi-body-loop rem fn arity ftypes stypes funs curset hasraw)
-               nil)
-             (let ((kd (cdr khit)))
-               (cond
-                 ((eq kd 'f64)
-                  (if (or (eq dem 'f64) (eq dem 'stmt))
-                    (xa-o2-f64abi-body-loop rem fn arity ftypes stypes funs curset hasraw)
-                    nil))
-                 ((eq dem 'f64) nil)
-                 (t
-                  (xa-o2-f64abi-body-loop rem fn arity ftypes stypes funs curset hasraw)))))))
-        ((or (null (pairp expr)) (null (symbolp (car expr)))) nil)
-        (t
-         (let* ((hn (str (car expr)))
-                (args (cdr expr))
-                (argc (xa-list-len args)))
-           (cond
-             ((equal hn "quote")
-              (if (eq dem 'f64)
-                nil
-                (let ((qv (car args)))
-                  (if (or (null qv)
-                        (symbolp qv)
-                        (and (numberp qv) (xa-fixnum-fits qv)))
-                    (xa-o2-f64abi-body-loop rem fn arity ftypes stypes funs curset hasraw)
-                    nil))))
-             ((equal hn "if")
-              (cond
-                ((and (eq dem 'f64) (not (equal argc 3))) nil)
-                ((or (< argc 2) (> argc 3)) nil)
-                (t
-                 (let* ((s1 (if (equal argc 3) (cons (list (nth 2 args) dem tail kenv tenv) rem) rem))
-                        (s2 (cons (list (nth 1 args) dem tail kenv tenv) s1))
-                        (s3 (cons (list (car args) 'cond nil kenv tenv) s2)))
-                   (xa-o2-f64abi-body-loop s3 fn arity ftypes stypes funs curset hasraw)))))
-             ((equal hn "progn")
-              (if (null args)
-                (if (eq dem 'f64) nil (xa-o2-f64abi-body-loop rem fn arity ftypes stypes funs curset hasraw))
-                (xa-o2-f64abi-body-loop (xa-o2-f64abi-push-seq args dem tail kenv tenv rem) fn arity ftypes stypes funs curset hasraw)))
-             ((or (equal hn "and") (equal hn "or"))
-              (if (eq dem 'f64)
-                nil
-                (let ((ad (if (eq dem 'stmt) 'cond dem)))
-                  (xa-o2-f64abi-body-loop (xa-o2-f64abi-push-andor args ad kenv tenv rem) fn arity ftypes stypes funs curset hasraw))))
-             ((equal hn "cond")
-              (let ((cr (xa-o2-f64abi-push-cond args dem tail kenv tenv rem nil)))
-                (if (null cr) nil (xa-o2-f64abi-body-loop (cdr cr) fn arity ftypes stypes funs curset hasraw))))
-             ((equal hn "let")
-              (if (or (null (pairp args)) (null (pairp (cdr args))))
-                nil
-                (let ((lr (xa-o2-f64abi-bind-let (car args) kenv tenv kenv tenv rem ftypes stypes funs fn curset)))
-                  (if (null lr) nil (xa-o2-f64abi-body-loop (xa-o2-f64abi-push-seq (cdr args) dem tail (nth 0 lr) (nth 1 lr) (nth 2 lr)) fn arity ftypes stypes funs curset hasraw)))))
-             ((equal hn "let*")
-              (if (or (null (pairp args)) (null (pairp (cdr args))))
-                nil
-                (let ((lr (xa-o2-f64abi-bind-letstar (car args) kenv tenv rem ftypes stypes funs fn curset)))
-                  (if (null lr) nil (xa-o2-f64abi-body-loop (xa-o2-f64abi-push-seq (cdr args) dem tail (nth 0 lr) (nth 1 lr) (nth 2 lr)) fn arity ftypes stypes funs curset hasraw)))))
-             ((not (null (xa-sb-has-p hn kenv))) nil)
-             (t
-              (let ((cfrec (xa-sb-get-val hn funs)))
-                (cond
-                  ((not (null cfrec))
-                   (cond
-                     ((not (equal argc (nth 1 cfrec))) nil)
-                     ((and (xa-sb-has-p hn curset)
-                           (or (eq dem 'f64) (eq dem 'stmt)))
-                      (let* ((cfhit (xa-sb-get-val hn ftypes))
-                             (cpt (if (null cfhit) nil (car cfhit)))
-                             (pr (xa-o2-f64abi-push-call-args args cpt kenv tenv rem ftypes stypes funs fn)))
-                        (if (null pr) nil (xa-o2-f64abi-body-loop (cdr pr) fn arity ftypes stypes funs curset hasraw))))
-                       (t
-                        (let ((rai (xa-o2-f64abi-raw-acc-fn-info hn funs ftypes stypes)))
-                          (if (and (eq dem 'f64)
-                                (not (null rai))
-                                (xa-o2-f64abi-gpr-arg-ok-p (car args) (car rai) kenv tenv ftypes stypes funs fn))
-                            (xa-o2-f64abi-body-loop (cons (list (car args) 'gpr nil kenv tenv) rem) fn arity ftypes stypes funs curset hasraw)
-                            nil)))))
-                  ((eq dem 'f64)
-                   (cond
-                     ((and (equal argc 1) (equal hn "f64sqrt"))
-                      (xa-o2-f64abi-body-loop (cons (list (car args) 'f64 nil kenv tenv) rem) fn arity ftypes stypes funs curset hasraw))
-                     ((and (equal argc 1) (equal hn "f64"))
-                      (cond
-                        ((xa-o2-f64abi-is-f64-expr-p (car args) kenv tenv ftypes stypes funs fn curset)
-                         (xa-o2-f64abi-body-loop (cons (list (car args) 'f64 nil kenv tenv) rem) fn arity ftypes stypes funs curset hasraw))
-                        ((xa-o2-f64abi-fixexpr-p (car args) kenv tenv ftypes stypes funs fn)
-                         (xa-o2-f64abi-body-loop (cons (list (car args) 'gpr nil kenv tenv) rem) fn arity ftypes stypes funs curset hasraw))
-                        (t nil)))
-                     ((and (equal argc 2)
-                        (or (equal hn "f64+")
-                          (equal hn "f64-")
-                          (equal hn "f64*")
-                          (equal hn "f64/")))
-                      (xa-o2-f64abi-body-loop (cons (list (car args) 'f64 nil kenv tenv) (cons (list (nth 1 args) 'f64 nil kenv tenv) rem)) fn arity ftypes stypes funs curset hasraw))
-                     ((and (>= argc 2)
-                        (or (equal hn "+")
-                          (equal hn "-")
-                          (equal hn "*")
-                          (equal hn "/")))
-                      (if (or (equal argc 2) (equal hn "+") (equal hn "*"))
-                        (xa-o2-f64abi-body-loop (xa-o2-f64abi-push-all args 'f64 nil kenv tenv rem) fn arity ftypes stypes funs curset hasraw)
-                        nil))
-                     ((and (equal argc 2) (equal hn "__xa_raw_f64_ref"))
-                      (let ((ci (nth 1 args)))
-                        (if (and (numberp ci) (>= ci 1) (<= ci 6))
-                          (let ((at (xa-o2-f64abi-expr-typ (car args) tenv ftypes stypes funs fn)))
-                            (if (and (stringp at) (>= (xa-o2-f64abi-st-raw-f64-nf at stypes) ci))
-                              (xa-o2-f64abi-body-loop (cons (list (car args) 'gpr nil kenv tenv) rem) fn arity ftypes stypes funs curset hasraw)
-                              nil))
-                          nil)))
-                     ((and (equal argc 2)
-                        (or (equal hn "f64-vec-ref")
-                            (and (equal hn "at")
-                                 (equal (xa-o2-f64abi-expr-typ (car args) tenv ftypes stypes funs fn) "f64-vec")))
-                        (equal (xa-o2-f64abi-expr-typ (car args) tenv ftypes stypes funs fn) "f64-vec")
-                        (xa-o2-f64abi-fixexpr-p (nth 1 args) kenv tenv ftypes stypes funs fn))
-                      (xa-o2-f64abi-body-loop (cons (list (car args) 'gpr nil kenv tenv) (cons (list (nth 1 args) 'gpr nil kenv tenv) rem)) fn arity ftypes stypes funs curset hasraw))
-                     (t nil)))
-                  ((and (equal argc 2)
-                     (or (equal hn "f64<") (equal hn "f64>") (equal hn "f64=")))
-                   (xa-o2-f64abi-body-loop (cons (list (car args) 'f64 nil kenv tenv) (cons (list (nth 1 args) 'f64 nil kenv tenv) rem)) fn arity ftypes stypes funs curset hasraw))
-                  ((and (equal argc 2)
-                     (or (equal hn "<") (equal hn ">") (equal hn "=")))
-                   (cond
-                     ((and (xa-o2-f64abi-is-f64-expr-p (car args) kenv tenv ftypes stypes funs fn curset)
-                           (xa-o2-f64abi-is-f64-expr-p (nth 1 args) kenv tenv ftypes stypes funs fn curset))
-                      (xa-o2-f64abi-body-loop (cons (list (car args) 'f64 nil kenv tenv) (cons (list (nth 1 args) 'f64 nil kenv tenv) rem)) fn arity ftypes stypes funs curset hasraw))
-                     ((and (xa-o2-f64abi-fixexpr-p (car args) kenv tenv ftypes stypes funs fn)
-                           (xa-o2-f64abi-fixexpr-p (nth 1 args) kenv tenv ftypes stypes funs fn))
-                      (xa-o2-f64abi-body-loop (cons (list (car args) 'gpr nil kenv tenv) (cons (list (nth 1 args) 'gpr nil kenv tenv) rem)) fn arity ftypes stypes funs curset hasraw))
-                     (t nil)))
-                  ((and (equal argc 2) (or (equal hn "<=") (equal hn ">=")))
-                   (if (and (xa-o2-f64abi-fixexpr-p (car args) kenv tenv ftypes stypes funs fn)
-                            (xa-o2-f64abi-fixexpr-p (nth 1 args) kenv tenv ftypes stypes funs fn))
-                     (xa-o2-f64abi-body-loop (cons (list (car args) 'gpr nil kenv tenv) (cons (list (nth 1 args) 'gpr nil kenv tenv) rem)) fn arity ftypes stypes funs curset hasraw)
-                     nil))
-                  ((xa-o2-f64abi-gpr-bi-p hn args argc kenv tenv ftypes stypes funs fn hasraw)
-                   (xa-o2-f64abi-body-loop (xa-o2-f64abi-push-all args 'gpr nil kenv tenv rem) fn arity ftypes stypes funs curset hasraw))
-                  (t nil)))))))))))
-
-;; Checks whether a candidate function body satisfies `$f64` dual-entry ABI rules against `curset`.
-(def xa-o2-f64abi-fn-ok-p (fn ftypes stypes funs curset hasraw)
-  (let* ((frec (xa-sb-get-val fn funs))
-         (arity (nth 1 frec))
-         (params (nth 2 frec))
-         (body (nth 3 frec))
-         (fhit (xa-sb-get-val fn ftypes))
-         (ptypes (if (null fhit) nil (car fhit)))
-         (ep (xa-o2-f64abi-bind-params params ptypes nil nil)))
-    (xa-o2-f64abi-body-loop (xa-o2-f64abi-push-seq body 'f64 t (car ep) (cdr ep) nil) fn arity ftypes stypes funs curset hasraw)))
-
-;; Optimistically seeds unmutated, uncaptured `f64`-returning functions (1–6 params, 1–4 `f64` params) for
-;; `$f64` ABI fixpoint.
-(def xa-o2-f64abi-seed (names funs ftypes cands candlist)
-  (if (null names)
-    (cons cands candlist)
-    (let ((fn (car names)))
-      (if (equal (len fn) 0)
-        (xa-o2-f64abi-seed (cdr names) funs ftypes cands candlist)
-        (let* ((frec (xa-sb-get-val fn funs))
-               (arity (nth 1 frec))
-               (params (nth 2 frec))
-               (body (nth 3 frec))
-               (fhit (xa-sb-get-val fn ftypes)))
-          (cond
-            ((or (equal (car frec) 0)
-               (null body)
-               (< arity 1)
-               (> arity 6)
-               (null fhit)
-               (not (equal (cdr fhit) "f64")))
-             (xa-o2-f64abi-seed (cdr names) funs ftypes cands candlist))
-            ((null (xa-o2-f64abi-count-f64 params (car fhit) nil 0))
-             (xa-o2-f64abi-seed (cdr names) funs ftypes cands candlist))
-            (t
-             (let ((mres (xa-analyze-fn-body-with params body)))
-               (if (and (null (car mres))
-                     (null (nth 1 mres))
-                     (null (nth 2 mres)))
-                 (xa-o2-f64abi-seed (cdr names) funs ftypes (xa-sb-put fn t cands) (cons fn candlist))
-                 (xa-o2-f64abi-seed (cdr names) funs ftypes cands candlist))))))))))
-
-;; Prunes any `$f64` ABI candidate whose body fails verification under the current surviving set.
-(def xa-o2-f64abi-fixpt-step (todo ftypes stypes funs curset hasraw nextset nextlist changed)
-  (if (null todo)
-    (if changed
-      (xa-o2-f64abi-fixpt nextlist ftypes stypes funs nextset hasraw)
-      curset)
-    (let ((fn (car todo)))
-      (if (xa-o2-f64abi-fn-ok-p fn ftypes stypes funs curset hasraw)
-        (xa-o2-f64abi-fixpt-step (cdr todo) ftypes stypes funs curset hasraw (xa-sb-put fn t nextset) (cons fn nextlist) changed)
-        (xa-o2-f64abi-fixpt-step (cdr todo) ftypes stypes funs curset hasraw nextset nextlist t)))))
-
-;; Greatest-fixpoint loop converging on the set of functions eligible for unboxed `$f64` cross-call entry points.
-(def xa-o2-f64abi-fixpt (candlist ftypes stypes funs curset hasraw)
-  (if (null candlist)
-    nil
-    (xa-o2-f64abi-fixpt-step candlist ftypes stypes funs curset hasraw nil nil nil)))
-
-;; Computes the `$f64` dual-entry ABI table (when whole-program `-O2`, untraced, non-sandbox, no
-;; contracts/retguard) and stores it in `lintbl` slot 7.
-(def xa-o2-attach-f64abi (mod)
-  (if (or (null (xa-cmod-o2-p mod))
-        (not (equal (len (xa-cmod-xcmobjpfx mod)) 0))
-        (not (null (xa-cmod-xcmprof mod)))
-        (xa-cmod-sandbox-p mod)
-        (let ((tfn (xa-cmod-trace-fn mod))) (if (null tfn) nil (> (len tfn) 0)))
-        (xa-cmod-contracts-p mod)
-        (not (null (xa-cmod-retguard mod))))
-    mod
-    (let* ((tt (xa-cmod-typtbl mod))
-           (ft (if (null tt) nil (car tt)))
-           (st (if (null tt) nil (car (cdr tt))))
-           (hasraw (xa-o2-mod-has-raw-struct-p mod))
-           (sr (xa-o2-f64abi-seed (xa-cmod-xcmfunord mod) (xa-cmod-xcmfuns mod) ft nil nil))
-           (f64t (xa-o2-f64abi-fixpt (cdr sr) ft st (xa-cmod-xcmfuns mod) (car sr) hasraw)))
-      (if (null f64t)
-        mod
-        (let* ((lt (xa-cmod-lintbl mod))
-               (nlt (list (xa-lintbl-cons lt) (xa-lintbl-vec lt) (xa-lintbl-map lt) (xa-lintbl-rev lt) (xa-lintbl-noalloc lt) (xa-lintbl-total lt) (xa-lintbl-bce lt) f64t)))
-          (xa-cmod-set-lintbl mod nlt))))))
-
-;;; --- -O2 Exact Multi-Value Producer Detector ---
-
-;; Returns the tail (result-producing) expression of a non-empty sequence for multi-value return analysis.
-(def xa-o2-mv-last-expr (xs)
-  (if (null (cdr xs))
-    (car xs)
-    (xa-o2-mv-last-expr (cdr xs))))
-
-;; Recognizes an unshadowed `t` catch-all test in a `cond` clause.
-(def xa-cond-is-default-p (test shadow-t)
-  (and (equal test 't) (null shadow-t)))
-
-;; Recognizes an `else` or `t` default arm head in a `case` form.
-(def xa-case-is-def-head-p (hd)
-  (if (null (symbolp hd))
-    nil
-    (let ((nm (str hd)))
-      (or (equal nm "else") (equal nm "t")))))
-
-;; Queues `cond` clause tail expressions for exact multi-value checking, failing if the final clause lacks a
-;; `t` default.
-(def xa-o2-mv-push-cond (cls curfn depth shad stk)
-  (if (null cls)
-    nil
-    (let ((cl (car cls)))
-      (if (or (null (pairp cl)) (null (pairp (cdr cl))))
-        nil
-        (let ((nstk (cons (list (xa-o2-mv-last-expr (cdr cl)) curfn depth shad) stk)))
-          (if (null (cdr cls))
-            (if (xa-cond-is-default-p (car cl) (xa-avl-get "t" shad)) (cons t nstk) nil)
-            (xa-o2-mv-push-cond (cdr cls) curfn depth shad nstk)))))))
-
-;; Queues `case` clause tail expressions for exact multi-value checking, failing if no `else`/`t` default arm exists.
-(def xa-o2-mv-push-case (cls hasdef curfn depth shad stk)
-  (if (null cls)
-    (if hasdef (cons t stk) nil)
-    (let ((cl (car cls)))
-      (if (or (null (pairp cl)) (null (pairp (cdr cl))))
-        nil
-        (let* ((isdef (or hasdef (xa-case-is-def-head-p (car cl))))
-               (nstk (cons (list (xa-o2-mv-last-expr (cdr cl)) curfn depth shad) stk)))
-          (xa-o2-mv-push-case (cdr cls) isdef curfn depth shad nstk))))))
-
-;; Single-value return inference for undeclared callees: true when every tail
-;; leaf of the (transitively inlined) body yields exactly one value. Forms that
-;; may return several values (funcall, apply, nonlocal returns, ...) and
-;; unknown shapes fail closed.
-;; Forms (`funcall`, `apply`, `catch-return`, `return-val`) treated as opaque/multi-value in single-return inference.
-(def xa-o2-single-ret-opaque-p (hn)
-  (let ((bn (xa-bi-name hn)))
-    (or (equal bn "funcall") (equal bn "apply") (equal bn "catch-return")
-        (equal bn "return-val"))))
-
-;; Checks whether a direct or known-fn indirect call in tail position provably returns 1 value using
-;; declared arity or transitive body inspection with cycle guard.
-(def xa-o2-single-ret-call-target (hn check-arity argc stk seen tables)
-  (let ((frec (xa-sb-get-val hn (car tables)))
-        (declared (xa-sb-get-val hn (nth 2 tables))))
-    (cond
-      ((null frec)
-       (and (not (xa-sb-has-p (string-downcase hn) (nth 1 tables)))
-            (xa-builtin-info (xa-bi-name hn))
-            (xa-o2-single-ret-loop stk seen tables)))
-      ((not (null declared))
-       (if (equal declared 1) (xa-o2-single-ret-loop stk seen tables) nil))
-      ((not (null (xa-sb-has-p hn seen))) (xa-o2-single-ret-loop stk seen tables))
-      ((and (or (null check-arity) (equal argc (nth 1 frec))) (pairp (nth 3 frec)))
-       (xa-o2-single-ret-loop
-         (cons (list (xa-o2-mv-last-expr (nth 3 frec)) hn 0 (xa-sym-set-add-list (nth 2 frec) nil)) stk)
-         (xa-avl-put hn t seen)
-         tables))
-      (t nil))))
-
-;; Checks whether a direct call in tail position provably returns 1 value using declared arity or transitive
-;; body inspection with cycle guard.
-(def xa-o2-single-ret-call (hn args stk seen tables)
-  (xa-o2-single-ret-call-target hn t (xa-list-len args) stk seen tables))
-
-;; Check every operand that short-circuit evaluation may return.
-(def xa-o2-single-ret-push (args curfn shad stk)
-  (if (null args)
-    stk
-    (xa-o2-single-ret-push (cdr args) curfn shad (cons (list (car args) curfn 0 shad) stk))))
-
-;; Explicit-stack verifier proving every tail leaf of an undeclared callee returns exactly one value
-;; (failing closed on opaque ops).
-(def xa-o2-single-ret-loop (stk seen tables)
-  (if (null stk)
-    t
-    (let* ((item (car stk))
-           (rem (cdr stk))
-           (expr (car item))
-           (curfn (nth 1 item))
-           (shad (nth 3 item)))
-      (cond
-        ((null (pairp expr)) (xa-o2-single-ret-loop rem seen tables))
-        ((null (symbolp (car expr))) nil)
-        (t
-         (let* ((hn (str (car expr)))
-                (bn (xa-bi-name hn))
-                (args (cdr expr)))
-           (cond
-             ((not (null (xa-sb-has-p hn shad))) nil)
-             ((or (equal hn "quote") (equal hn "lambda"))
-              (xa-o2-single-ret-loop rem seen tables))
-             ((equal hn "values")
-              (if (equal (xa-list-len args) 1) (xa-o2-single-ret-loop rem seen tables) nil))
-             ((equal hn "__xa_uniq")
-              (if (pairp (cdr args))
-                (xa-o2-single-ret-loop (cons (list (nth 1 args) curfn 0 shad) rem) seen tables)
-                nil))
-             ((and (or (equal bn "funcall") (equal bn "apply"))
-                   (null (xa-sb-has-p hn (car tables))))
-              (if (and (pairp args) (symbolp (car args)) (not (null (car args))) (not (eq (car args) t)))
-                (let* ((tnm (str (car args)))
-                       (ta (xa-bi-alias-p tnm))
-                       (tb (if ta (xa-bi-name tnm) tnm)))
-                  (cond
-                    ((or (equal tb "funcall") (equal tb "apply")) nil)
-                    ((and (not ta) (not (null (xa-sb-has-p tb shad)))) nil)
-                    (ta (if (not (null (xa-builtin-info tb))) (xa-o2-single-ret-loop rem seen tables) nil))
-                    ((xa-sb-has-p tb (car tables))
-                     (xa-o2-single-ret-call-target tb nil 0 rem seen tables))
-                    ((and (not (xa-sb-has-p (string-downcase tb) (nth 1 tables)))
-                          (not (null (xa-builtin-info tb))))
-                     (xa-o2-single-ret-loop rem seen tables))
-                    (t nil)))
-                nil))
-             ((and (xa-o2-single-ret-opaque-p hn)
-                   (null (xa-sb-has-p hn (car tables))))
-              nil)
-             ((equal hn "if")
-              (if (null (pairp (cdr args)))
-                nil
-                (let* ((s1 (if (pairp (cdr (cdr args)))
-                             (cons (list (nth 2 args) curfn 0 shad) rem)
-                             rem))
-                       (s2 (cons (list (nth 1 args) curfn 0 shad) s1)))
-                  (xa-o2-single-ret-loop s2 seen tables))))
-             ((or (equal hn "and") (equal hn "or"))
-              (xa-o2-single-ret-loop (xa-o2-single-ret-push args curfn shad rem) seen tables))
-             ((or (equal hn "progn") (equal hn "with-arena"))
-              (if (null (pairp args))
-                (xa-o2-single-ret-loop rem seen tables)
-                (xa-o2-single-ret-loop (cons (list (xa-o2-mv-last-expr args) curfn 0 shad) rem) seen tables)))
-             ((or (equal hn "let") (equal hn "let*"))
-              (if (or (null (pairp args)) (null (pairp (cdr args))))
-                nil
-                (let ((nshad (xa-sym-set-add-list (xa-o2-let-bnd-names (car args) nil) shad)))
-                  (xa-o2-single-ret-loop (cons (list (xa-o2-mv-last-expr (cdr args)) curfn 0 nshad) rem) seen tables))))
-             ((or (equal hn "mv-let") (equal hn "bind"))
-              (if (or (null (pairp args)) (null (pairp (cdr args))) (null (pairp (cdr (cdr args)))))
-                nil
-                (let ((nshad (xa-sym-set-add-list (car args) shad)))
-                  (xa-o2-single-ret-loop (cons (list (xa-o2-mv-last-expr (cdr (cdr args))) curfn 0 nshad) rem) seen tables))))
-             ((equal hn "cond")
-              (let ((res (xa-o2-mv-push-cond args curfn 0 shad rem)))
-                (if (null res) nil (xa-o2-single-ret-loop (cdr res) seen tables))))
-             ((equal hn "case")
-              (if (or (null (pairp args)) (null (pairp (cdr args))))
-                nil
-                (let ((res (xa-o2-mv-push-case (cdr args) nil curfn 0 shad rem)))
-                  (if (null res) nil (xa-o2-single-ret-loop (cdr res) seen tables)))))
-             ((equal hn "->>")
-              (cond
-                ((null (pairp args)) nil)
-                ((null (cdr args))
-                 (xa-o2-single-ret-loop (cons (list (car args) curfn 0 shad) rem) seen tables))
-                (t
-                 (let ((ls (xa-o2-mv-last-expr (cdr args))))
-                   (cond
-                     ((symbolp ls)
-                      (let ((lhn (str ls)))
-                        (if (or (not (null (xa-sb-has-p lhn shad)))
-                                (and (xa-o2-single-ret-opaque-p lhn) (null (xa-sb-has-p lhn (car tables)))))
-                          nil
-                          (xa-o2-single-ret-call-target lhn nil 0 rem seen tables))))
-                     ((and (pairp ls) (symbolp (car ls)))
-                      (let ((lhn (str (car ls))))
-                        (if (or (not (null (xa-sb-has-p lhn shad)))
-                                (and (xa-o2-single-ret-opaque-p lhn) (null (xa-sb-has-p lhn (car tables)))))
-                          nil
-                          (xa-o2-single-ret-call-target lhn nil 0 rem seen tables))))
-                     (t nil))))))
-             (t (xa-o2-single-ret-call hn args rem seen tables)))))))))
-
-;; Proves a direct call can replace its primary value with a scalar temporary without losing secondary values.
-(def xa-o2-function-single-ret-p (callee funs globs retcnts)
-  (let ((declared (xa-sb-get-val callee retcnts))
-        (frec (xa-sb-get-val callee funs)))
-    (cond
-      ((equal declared 1) t)
-      ((not (null declared)) nil)
-      ((or (null frec) (null (pairp (nth 3 frec)))) nil)
-      (t (xa-o2-single-ret-loop
-           (list (list (xa-o2-mv-last-expr (nth 3 frec)) callee 0 (xa-sym-set-add-list (nth 2 frec) nil)))
-           (xa-avl-put callee t nil)
-           (list funs globs retcnts))))))
 
 ;;; xa_comp_caps.aln -- Per-function effect/capability verification, affine uniqueness & with-arena purity, &rest runtime lowering
 ;;; Pure vanilla Stage-0 English32 Lisp (100% tail-recursive, en_lisp_bijection certified)
