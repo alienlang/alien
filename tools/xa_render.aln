@@ -8455,7 +8455,7 @@
 ;; Map an Alien FFI boundary type name to its Rust C-ABI type string.
 (def xar-ffi-rust-ty ((tname str)) -> str
   (cond
-    ((equal tname "i64") "i64")
+    ((or (equal tname "i64") (equal tname "int")) "i64")
     ((equal tname "u64") "u64")
     ((equal tname "i32") "i32")
     ((equal tname "u32") "u32")
