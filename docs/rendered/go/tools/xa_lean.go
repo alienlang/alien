@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 1146 fns, 0 structs | 79 effectful]
+// [Alien pure view (go) | 1150 fns, 0 structs | 79 effectful]
 // effects: sys-exec=5, spawn=1
 package alien
 
@@ -22850,6 +22850,8 @@ func xalT9cParseParams(ps any, what string, seen map[string]bool, acc []any) Xal
 			low := stringDowncase(alStr(alHead(p)))
 			if alHas(seen, low) {
 				return alCons(nil, alCat("Trait error: duplicate parameter ", low, " in ", what))
+			} else if alEqual(low, "result") {
+				return alCons(nil, alCat("Trait error: ", what, " may not name a parameter result (result names the return value in contracts)"))
 			} else {
 				return xalT9cParseParams(alTail(ps), what, alPut(seen, low, true), alCons(p, acc))
 			}
@@ -23664,6 +23666,50 @@ func xalT9cSubstContract(e any, psub map[string]any, tsub map[string]any, target
 	}
 }
 
+// Lowercase hex digit of one nibble, the alphabet of the `z<hh>` escape of the shared naming contract.
+// local
+func xalT9cHex(v int64) string {
+	return alSub("0123456789abcdef", v, alWrap((v + 1)))
+}
+
+// Z-encodes one lowercased name component exactly as the compiler's `xa-tr-zenc` does: `[a-y0-9]` is kept, `z`
+// doubles and every other byte becomes `z<hh>`, so components never contain `_` and the names are injective.
+// local
+func xalT9cZencLoop(s string, i int64, n int64, acc string) string {
+	if (i >= n) {
+		return acc
+	} else {
+		c := alAt(s, i)
+		return xalT9cZencLoop(
+			s,
+			alWrap((i + 1)),
+			n,
+			alCat(acc, func() any {
+				if (c == 122) {
+					return "zz"
+				} else if (((c >= 97) && (c <= 122)) || ((c >= 48) && (c <= 57))) {
+					return alSub(s, i, alWrap((i + 1)))
+				} else {
+					return alCat("z", xalT9cHex(alDiv(c, 16)), xalT9cHex(alMod(c, 16)))
+				}
+			}()),
+		)
+	}
+}
+
+// Z-encoded component of a generated name.
+// local
+func xalT9cZenc(s string) string {
+	return xalT9cZencLoop(s, 0, alLen(s), "")
+}
+
+// The compiler's impl helper name `__xat_impl_<trait>_<type>_<method>`, so an extracted theorem names the very
+// function the compiled binary calls.
+// local
+func xalT9cImplName(tlow string, ty string, mlow string) AlSym {
+	return alSym(alCat("__xat_impl_", xalT9cZenc(tlow), "_", xalT9cZenc(ty), "_", xalT9cZenc(mlow)))
+}
+
 // Checks one impl member against its trait method and lowers it to a concrete `__xat_impl_...` defun whose
 // trait contracts, renamed positionally without variable capture, precede the impl's own contracts and body.
 // local
@@ -23689,7 +23735,7 @@ func xalT9cLowerMember(mem any, trec []any, tlow string, ctys string, what strin
 					psub := xalT9cContractSub(alAt(tm, 1), alAt(mr, 1), map[any]any{})
 					targets := xalT9cContractTargets(alAt(mr, 1), map[any]any{})
 					tcs := alHead(xalT9cScList(alAt(tm, 3), psub, tsub, targets, 0, nil))
-					nm := alSym(alCat("__xat_impl_", tlow, "_", ctys, "_", mlow))
+					nm := xalT9cImplName(tlow, ctys, mlow)
 					return alCons(true, alCons(mlow, alCons(alSym("def"), alCons(nm, alCons(alAt(mr, 1), alCons(alSym("->"), alCons(alAt(mr, 2), xalAppendFast(tcs, xalAppendFast(alAt(mr, 3), alAt(mr, 4))))))))))
 				}
 			}
@@ -23899,7 +23945,7 @@ func xalT9cInstName(fname AlSym, tys []string, acc string) string {
 	if (tys == nil) {
 		return alCat(alStr(fname), "__xat", acc)
 	} else {
-		return xalT9cInstName(fname, alTail(tys), alCat(acc, "_", alHead(tys)))
+		return xalT9cInstName(fname, alTail(tys), alCat(acc, "_", xalT9cZenc(alHead(tys))))
 	}
 }
 
@@ -24686,7 +24732,7 @@ func xalT9cRwTraitCall(e any, hn string, env map[string]any, ctx []any) XalResPa
 				} else if (!(alHas(alAt(ctx, 2), alCat(tlow, "/", rty)))) {
 					return alCons(nil, alCat("Trait error: missing impl of trait ", tlow, " for ", rty))
 				} else {
-					return alCons(true, []any{alCons(alSym(alCat("__xat_impl_", tlow, "_", rty, "_", hn)), alAt(ar, 0)), rt})
+					return alCons(true, []any{alCons(xalT9cImplName(tlow, rty, hn), alAt(ar, 0)), rt})
 				}
 			}(),
 		)
@@ -24743,7 +24789,7 @@ func xalT9cInstSuffix(cs []any, sol map[string]string, impls map[string]bool, ac
 		} else if (!(alTruthy(xalT9cHasAllImplsP(trList, ty, impls)))) {
 			return alCons(nil, alCat("Trait error: missing impl: ", ty, " does not implement trait ", alHead(trList)))
 		} else {
-			return xalT9cInstSuffix(alTail(cs), sol, impls, alCat(acc, "_", ty))
+			return xalT9cInstSuffix(alTail(cs), sol, impls, alCat(acc, "_", xalT9cZenc(ty)))
 		}
 	}
 }

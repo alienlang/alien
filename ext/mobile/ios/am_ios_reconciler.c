@@ -235,7 +235,11 @@ static void classify_frame_roles(ShadowTree *t) {
 
 static int node_copy(const ShadowNode *s, ShadowNode *d) {
   *d = *s;
+  /* The clone owns a buffer of exactly child_count slots (none when empty):
+   * keeping the source's child_cap for an emptied node made the next
+   * INSERT_CHILD skip the realloc and write through a NULL array. */
   d->children = NULL;
+  d->child_cap = 0;
   d->committed_text.bytes = NULL;
   d->committed_text.len = 0;
   for (uint32_t i = 0; i < IOS_STR_PROP_COUNT; ++i) {

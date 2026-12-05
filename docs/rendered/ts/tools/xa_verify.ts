@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 1005 fns, 0 structs | 35 effectful]
+// [Alien pure view (ts) | 1009 fns, 0 structs | 35 effectful]
 // effects: pmap=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -19542,9 +19542,35 @@ export function xanT9cModeledTypeP(ty: unknown): unknown {
   );
 }
 
-/** Mangled name of a lowered impl method, the only entry point through which a trait call is ever verified. */
+/** Lowercase hex digit of one nibble, the alphabet of the `z<hh>` escape of the shared naming contract. */
+export function xanT9cHex(v: unknown): unknown {
+  return al_sub("0123456789abcdef", v, al_wrap((v + 1n)));
+}
+
+/**
+ * Z-encodes one lowercased name component exactly as the compiler's `xa-tr-zenc` does: `[a-y0-9]` is kept, `z`
+ * doubles and every other byte becomes `z<hh>`, so components never contain `_` and the names are injective.
+ */
+export function xanT9cZencLoop(s: unknown, i: unknown, n: unknown, acc: unknown): unknown {
+  if ((i >= n)) {
+    return acc;
+  } else {
+    const c = al_at(s, i);
+    return xanT9cZencLoop(s, al_wrap((i + 1n)), n, (acc + ((c === 122n) ? "zz" : ((((c >= 97n) && (c <= 122n)) || ((c >= 48n) && (c <= 57n))) ? al_sub(s, i, al_wrap((i + 1n))) : ("z" + xanT9cHex(al_div(c, 16n)) + xanT9cHex(al_mod(c, 16n)))))));
+  }
+}
+
+/** Z-encoded component of a generated name. */
+export function xanT9cZenc(s: unknown): unknown {
+  return xanT9cZencLoop(s, 0n, al_len(s), "");
+}
+
+/**
+ * Mangled name of a lowered impl method, the only entry point through which a trait call is ever verified. It is
+ * the compiler's own `__xat_impl_<trait>_<type>_<method>` name, so a verified model names the binary's function.
+ */
 export function xanT9cImplName(trlc: unknown, tylc: unknown, mlc: unknown): unknown {
-  return stringToSymbol(("__xat_impl_" + trlc + "_" + tylc + "_" + mlc));
+  return stringToSymbol(("__xat_impl_" + xanT9cZenc(trlc) + "_" + xanT9cZenc(tylc) + "_" + xanT9cZenc(mlc)));
 }
 
 /** Suffix accumulator naming one monomorphic instance, one `_<type>` per constrained type parameter. */
@@ -19552,7 +19578,7 @@ export function xanT9cInstSfx(tys: unknown, acc: unknown): unknown {
   if ((tys === null)) {
     return acc;
   } else {
-    return xanT9cInstSfx(tail(tys), (acc + "_" + xanT9cLc(head(tys))));
+    return xanT9cInstSfx(tail(tys), (acc + "_" + xanT9cZenc(xanT9cLc(head(tys)))));
   }
 }
 
@@ -19915,6 +19941,8 @@ export function xanT9cParseMparams(ps: unknown, tvlc: unknown, seen: unknown, ac
       return xanErrCat("Every parameter must be a typed (name type) pair in ", ctx);
     } else if (seen.has(xanT9cLc(head(p)))) {
       return xanErrCat("Duplicate parameter in ", ctx);
+    } else if (al_equal(xanT9cLc(head(p)), "result")) {
+      return xanErrCat("A trait method may not name a parameter result (result names the return value in contracts) in ", ctx);
     } else if ((!(al_truthy(xanT9cMtypeOkP(nth(1n, p), tvlc))))) {
       return xanErrCat("Unmodelled trait method parameter type in ", ctx);
     } else {
@@ -20081,6 +20109,22 @@ export function xanT9cSplitImplTail(tail_2: unknown, acc: unknown, ctx: unknown)
   }
 }
 
+/** Tests whether a parameter list binds the name `result`, which a contract reads as the return value. */
+export function xanT9cBindsResultP(ps: unknown): unknown {
+  if ((!pairp(ps))) {
+    return null;
+  } else if ((pairp(head(ps)) &&
+    symbolp(head(head(ps))) &&
+    (!(head(head(ps)) === null)) &&
+    al_equal(xanT9cLc(head(head(ps))), "result"))) {
+    return true;
+  } else if ((symbolp(head(ps)) && (!(head(ps) === null)) && al_equal(xanT9cLc(head(ps)), "result"))) {
+    return true;
+  } else {
+    return xanT9cBindsResultP(tail(ps));
+  }
+}
+
 /** Validate one impl member against its trait method spec and return its lowered record. */
 export function xanT9cParseImplDef(d: unknown, trec: unknown, trlc: unknown, tylc: unknown, tname: unknown): unknown {
   const ctx = ("impl (" + (al_str(tname) + (" " + (tylc + ")"))));
@@ -20101,6 +20145,8 @@ export function xanT9cParseImplDef(d: unknown, trec: unknown, trlc: unknown, tyl
     const tvlc = xanT9cLc(al_at(trec, 1n));
     if ((!al_truthy(xanProperListP(ps)))) {
       return xanErrCat("Malformed parameter list in ", mctx);
+    } else if (al_truthy(xanT9cBindsResultP(ps))) {
+      return xanErrCat("An impl method may not name a parameter result (result names the return value in contracts) in ", mctx);
     } else if ((!(al_truthy(xanT9cParamsMatchP(ps, al_at(mrec, 1n), tvlc, tylc))))) {
       return xanErrCat("Impl method signature does not match its trait method in ", mctx);
     } else if ((!(al_truthy(xanArrowSymP(nth(3n, d)))))) {

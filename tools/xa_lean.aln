@@ -14521,9 +14521,12 @@
                      (symbolp (car p)) (not (null (car p)))))
          (cons nil (cat "Trait error: every parameter of " what " must be a typed (name type) pair"))
          (let ((low (string-downcase (str (car p)))))
-           (if (has seen low)
-             (cons nil (cat "Trait error: duplicate parameter " low " in " what))
-             (xal-t9c-parse-params (cdr ps) what (put seen low t) (cons p acc)))))))))
+           (cond
+             ((has seen low) (cons nil (cat "Trait error: duplicate parameter " low " in " what)))
+             ((equal low "result")
+              (cons nil (cat "Trait error: " what
+                             " may not name a parameter result (result names the return value in contracts)")))
+             (t (xal-t9c-parse-params (cdr ps) what (put seen low t) (cons p acc))))))))))
 
 ;; A trait method spec is bodyless: everything after the return type must be a `requires` or `ensures` contract.
 (def- xal-t9c-only-contracts ((xs any) (what str)) -> xal-ResPair
@@ -14963,6 +14966,30 @@
             (cons (cons (car e) (car ar)) (cdr ar))))
          (t (xal-t9c-sc-list e psub tsub targets seq nil)))))))
 
+;; Lowercase hex digit of one nibble, the alphabet of the `z<hh>` escape of the shared naming contract.
+(def- xal-t9c-hex ((v i64)) -> str (sub "0123456789abcdef" v (fx+ v 1)))
+
+;; Z-encodes one lowercased name component exactly as the compiler's `xa-tr-zenc` does: `[a-y0-9]` is kept, `z`
+;; doubles and every other byte becomes `z<hh>`, so components never contain `_` and the names are injective.
+(def- xal-t9c-zenc-loop ((s str) (i i64) (n i64) (acc str)) -> str
+  (if (fx>= i n)
+    acc
+    (let ((c (at s i)))
+      (xal-t9c-zenc-loop s (fx+ i 1) n
+        (cat acc
+          (cond
+            ((fx= c 122) "zz")
+            ((or (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 48) (fx<= c 57))) (sub s i (fx+ i 1)))
+            (t (cat "z" (xal-t9c-hex (/ c 16)) (xal-t9c-hex (mod c 16))))))))))
+
+;; Z-encoded component of a generated name.
+(def- xal-t9c-zenc ((s str)) -> str (xal-t9c-zenc-loop s 0 (len s) ""))
+
+;; The compiler's impl helper name `__xat_impl_<trait>_<type>_<method>`, so an extracted theorem names the very
+;; function the compiled binary calls.
+(def- xal-t9c-impl-name ((tlow str) (ty str) (mlow str)) -> sym
+  (sym (cat "__xat_impl_" (xal-t9c-zenc tlow) "_" (xal-t9c-zenc ty) "_" (xal-t9c-zenc mlow))))
+
 ;; Checks one impl member against its trait method and lowers it to a concrete `__xat_impl_...` defun whose
 ;; trait contracts, renamed positionally without variable capture, precede the impl's own contracts and body.
 (def- xal-t9c-lower-member ((mem any) (trec (vec any)) (tlow str) (ctys str) (what str)) -> xal-ResPair
@@ -14988,7 +15015,7 @@
               (let* ((psub (xal-t9c-contract-sub (at tm 1) (at mr 1) (map)))
                      (targets (xal-t9c-contract-targets (at mr 1) (map)))
                      (tcs (car (xal-t9c-sc-list (at tm 3) psub tsub targets 0 nil)))
-                     (nm (sym (cat "__xat_impl_" tlow "_" ctys "_" mlow))))
+                     (nm (xal-t9c-impl-name tlow ctys mlow)))
                 (cons t (cons mlow
                   (cons 'def (cons nm (cons (at mr 1) (cons '-> (cons (at mr 2)
                     (xal-append-fast tcs
@@ -15122,7 +15149,7 @@
 (def- xal-t9c-inst-name ((fname sym) (tys (list str)) (acc str)) -> str
   (if (null tys)
     (cat (str fname) "__xat" acc)
-    (xal-t9c-inst-name fname (cdr tys) (cat acc "_" (car tys)))))
+    (xal-t9c-inst-name fname (cdr tys) (cat acc "_" (xal-t9c-zenc (car tys))))))
 
 ;; Rewrites a binder's declared type while leaving the bound name alone (supporting inline-refined params too).
 (def- xal-t9c-subst-binder ((bv any) (sub (map str any))) -> any
@@ -15599,7 +15626,7 @@
              ((not (has (at ctx 2) (cat tlow "/" rty)))
               (cons nil (cat "Trait error: missing impl of trait " tlow " for " rty)))
              (t
-              (cons t (vec (cons (sym (cat "__xat_impl_" tlow "_" rty "_" hn)) (at ar 0))
+              (cons t (vec (cons (xal-t9c-impl-name tlow rty hn) (at ar 0))
                            rt))))))))))
 
 ;; Solves a constrained generic's type variables by matching declared parameter types against argument types,
@@ -15637,7 +15664,7 @@
          (cons nil (cat "Trait error: unsolved type variable " tv " at a constrained generic call")))
         ((not (xal-t9c-has-all-impls-p tr-list ty impls))
          (cons nil (cat "Trait error: missing impl: " ty " does not implement trait " (car tr-list))))
-        (t (xal-t9c-inst-suffix (cdr cs) sol impls (cat acc "_" ty)))))))
+        (t (xal-t9c-inst-suffix (cdr cs) sol impls (cat acc "_" (xal-t9c-zenc ty))))))))
 
 ;; Verifies that each callee constraint solved in `'check` mode is satisfied by either the caller's trait bounds
 ;; (for a caller type variable) or declared impls (for a concrete type).

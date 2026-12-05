@@ -1,0 +1,9 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Opus r15 audit M9: declaration order is free, as in the compiler's whole-program passes: impls may precede the
+;; trait they implement and the struct they target, and a trait may precede the types its methods mention.
+(impl (Ord Pt) (def cmp ((x Pt) (y Pt)) -> i64 (- (pt-a x) (pt-a y))))
+(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))
+(def (max-of (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))
+(trait (Ord a) (cmp ((x a) (y a)) -> i64))
+(struct Pt (a i64))
+(def main () -> (list i64) (list (cmp 9 2) (cmp (make-pt 5) (make-pt 1)) (pt-a (max-of (make-pt 3) (make-pt 8)))))
