@@ -642,9 +642,8 @@ static void test_quant_all(void) {
  * 6. RMSNorm, RoPE, Softmax, SwiGLU
  * ------------------------------------------------------------------------- */
 
-static void test_rmsnorm_shape(size_t rows, size_t D, bool weighted, float mag) {
+static void test_rmsnorm_shape(size_t rows, size_t D, bool weighted, float mag, float eps) {
     char tag[96];
-    const float eps = 1e-5f;
     size_t n = rows * D;
     float *x = (float *)xmalloc(n * 4u), *w = (float *)xmalloc(D * 4u), *y = (float *)xmalloc(n * 4u);
     double *ref = (double *)xmalloc(n * sizeof(double));
@@ -656,11 +655,13 @@ static void test_rmsnorm_shape(size_t rows, size_t D, bool weighted, float mag) 
     }
     ref_rmsnorm(x, weighted ? w : NULL, ref, rows, D, eps);
     rt_neon_rmsnorm_f32(x, weighted ? w : NULL, y, (int64_t)rows, (int64_t)D, eps);
-    snprintf(tag, sizeof(tag), "neon_rmsnorm rows=%zu D=%zu w=%d mag=%g", rows, D, weighted, (double)mag);
+    snprintf(tag, sizeof(tag), "neon_rmsnorm rows=%zu D=%zu w=%d mag=%g eps=%g", rows, D, weighted, (double)mag,
+             (double)eps);
     check_arr(tag, y, ref, NULL, n, 1e-6, 2e-6);
     if (g_ctx) {
         uint64_t hx = gnew(x, n * 4u), hw = weighted ? gnew(w, D * 4u) : 0, hy = gnew(NULL, n * 4u);
-        snprintf(tag, sizeof(tag), "metal_rmsnorm rows=%zu D=%zu w=%d mag=%g", rows, D, weighted, (double)mag);
+        snprintf(tag, sizeof(tag), "metal_rmsnorm rows=%zu D=%zu w=%d mag=%g eps=%g", rows, D, weighted,
+                 (double)mag, (double)eps);
         expect_status(tag, rt_metal_rmsnorm_f32(g_ctx, hx, hw, hy, (uint32_t)rows, (uint32_t)D, eps), RT_METAL_OK);
         gget(hy, y, n * 4u);
         check_arr(tag, y, ref, NULL, n, 1e-6, 1e-5);
@@ -781,12 +782,14 @@ static void test_swiglu_n(size_t n) {
 
 static void test_elementwise_all(void) {
     long mark = g_failures;
-    test_rmsnorm_shape(7, 255, true, 1.0f);
-    test_rmsnorm_shape(7, 513, true, 1.0f);
-    test_rmsnorm_shape(7, 255, false, 1.0f);
-    test_rmsnorm_shape(3, 1, true, 1.0f);
-    test_rmsnorm_shape(4, 300, true, 3e20f); /* FP32 sum of squares overflows: rescaled path */
-    section(mark, "rmsnorm_f32 (rows=7 D=255/513, no-weight, D=1, NaN/Inf rows, |x|~3e20 overflow)");
+    test_rmsnorm_shape(7, 255, true, 1.0f, 1e-5f);
+    test_rmsnorm_shape(7, 513, true, 1.0f, 1e-5f);
+    test_rmsnorm_shape(7, 255, false, 1.0f, 1e-5f);
+    test_rmsnorm_shape(3, 1, true, 1.0f, 1e-5f);
+    test_rmsnorm_shape(4, 300, true, 3e20f, 1e-5f); /* FP32 sum of squares overflows: rescaled path */
+    test_rmsnorm_shape(4, 300, true, 3e38f, 1e-5f); /* 1/max|x| is subnormal: FTZ-safe 2^-64 pre-scale */
+    test_rmsnorm_shape(3, 300, true, 1e-25f, 0.0f); /* eps=0, FP32 squares underflow: 2^64 pre-scale */
+    section(mark, "rmsnorm_f32 (rows=7 D=255/513, no-weight, D=1, NaN/Inf rows, |x|~3e20/3e38, eps=0 |x|~1e-25)");
     mark = g_failures;
     test_rope_shape(15, 5, 34);
     test_rope_shape(7, 3, 130);
@@ -873,8 +876,10 @@ static void test_sdpa_all(void) {
         SdpaShape e = { 1, 2, 1, 4, 9, 16, 0.25f, c != 0 };
         test_sdpa_case(&e, 3e38f, false, c ? "V=3e38 causal (normalized accumulation)" : "V=3e38 full");
         test_sdpa_case(&e, 0.0f, true, c ? "nan query causal" : "nan query full");
+        SdpaShape f = { 1, 2, 1, 6, 33, 40, 2.0f, c != 0 };
+        test_sdpa_case(&f, FLT_MAX, false, c ? "V=FLT_MAX causal (halved accumulation)" : "V=FLT_MAX full");
     }
-    section(mark, "causal_sdpa_f32 (GQA 4/2 Sq=13 Sk=19 D=64, Sq>Sk, MQA D=300, V=3e38, NaN; causal + full)");
+    section(mark, "causal_sdpa_f32 (GQA 4/2 Sq=13 Sk=19 D=64, Sq>Sk, MQA D=300, V=3e38/FLT_MAX, NaN; causal + full)");
 }
 
 /* -------------------------------------------------------------------------
