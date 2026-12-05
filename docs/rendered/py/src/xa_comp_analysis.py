@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 2164 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 2166 fns, 0 structs | 0 effectful]
 # effects: pmap=2
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -1341,6 +1341,8 @@ def xa_builtin_info_under(name):
         return [2, "rt_b_vec_ref", "rt_clo_vec_ref"]
     elif al_equal(name, "__xa_future"):
         return [1, "rt_b_future", "rt_clo_future"]
+    elif al_equal(name, "__xa_ffi_cb"):
+        return [3, "rt_ffi_cb_addr", "rt_clo_ffi_cb_addr"]
     else:
         return None
 
@@ -7584,7 +7586,7 @@ def xa_mac_expand_top_loop(forms, stbl, gid, acc):
 
 # Whitelist of compiler-synthesized `__xa_*` internal ops forbidden in raw user source code.
 def xa_internal_op_name_p(hn):
-    return xa_str_in(hn, "__xa_raw_f64_struct", "__xa_raw_f64_ref", "__xa_raw_i64_struct", "__xa_raw_i64_ref", "__xa_raw_f64_struct_p", "__xa_raw_i64_struct_p", "__xa_plain_vec_p", "__xa_lam_ret", "__xa_recv_stash_take", "__xa_recv_stash_put", "__xa_recv_deadline", "__xa_recv_mbox_raw", "__xa_uniq", "__xa_while", "__xa_setq", "__xa_str_range_to_sym", "__xa_map_get_str_range", "__xa_mod_priv_meta", "__xa_mod_meta", "__xa_mod_top", "__xa_contract_fail", "__xa_contract_nonnegative", "__xa_str_range_eq", "__xa_str_range_to_str", "__xa_slice_chk", "__xa_struct_meta", "__xa_data_meta", "__xa_type_meta", "__xa_par_run", "__xa_future", "__xa_par_vec", "__xa_par_ref")
+    return xa_str_in(hn, "__xa_raw_f64_struct", "__xa_raw_f64_ref", "__xa_raw_i64_struct", "__xa_raw_i64_ref", "__xa_raw_f64_struct_p", "__xa_raw_i64_struct_p", "__xa_plain_vec_p", "__xa_lam_ret", "__xa_recv_stash_take", "__xa_recv_stash_put", "__xa_recv_deadline", "__xa_recv_mbox_raw", "__xa_uniq", "__xa_while", "__xa_setq", "__xa_str_range_to_sym", "__xa_map_get_str_range", "__xa_mod_priv_meta", "__xa_mod_meta", "__xa_mod_top", "__xa_contract_fail", "__xa_contract_nonnegative", "__xa_str_range_eq", "__xa_str_range_to_str", "__xa_slice_chk", "__xa_struct_meta", "__xa_data_meta", "__xa_type_meta", "__xa_par_run", "__xa_future", "__xa_par_vec", "__xa_par_ref", "__xa_ffi_cb")
 
 # Tests whether an identifier uses the `__xa_licm_` prefix exempted for compiler-hoisted LICM bindings.
 def xa_chk_licm_pfx_p(s):
@@ -16236,35 +16238,75 @@ def xa_scan_top_raw(forms, mod):
         mod1 = (xa_cmod_set_ffi(mod0, cons(reverse(head(ffi0)), reverse(tail(ffi0)))) if pairp(ffi0) else mod0)
         return xa_scan_finish_pending_contracts(mod1)
     else:
-        f = head(forms)
-        rem = tail(forms)
-        if (pairp(f) and
-            (al_equal(head(f), sym("__xa_struct_meta")) or
-                al_equal(head(f), sym("__xa_type_meta")) or
-                al_equal(head(f), sym("__xa_mod_priv_meta")) or
-                al_equal(head(f), sym("__xa_std_begin")) or
-                al_equal(head(f), sym("__xa_std_end")))):
-            return xa_scan_top_raw(rem, mod)
-        elif (pairp(f) and al_equal(head(f), sym("__xa_data_meta"))):
-            return xa_scan_top_raw(rem, mod)
-        elif (pairp(f) and al_equal(head(f), sym("__xa_mod_top"))):
-            return xa_scan_top_raw(cons(nth(2, f), rem), mod)
-        elif (pairp(f) and al_equal(head(f), sym("defun"))):
-            return xa_scan_defun(f, None, rem, mod)
-        elif (pairp(f) and al_equal(head(f), sym("defun-local"))):
-            return xa_scan_defun(f, True, rem, mod)
-        elif (pairp(f) and al_equal(head(f), sym("export"))):
-            return xa_scan_export(tail(f), rem, mod)
-        elif (pairp(f) and al_equal(head(f), sym("extern-c"))):
-            return xa_scan_extern_c(f, rem, mod)
-        elif (pairp(f) and al_equal(head(f), sym("export-c"))):
-            return xa_scan_export_c(f, rem, mod)
-        elif (pairp(f) and al_equal(head(f), sym("defvar"))):
-            return xa_scan_defvar(f, rem, mod)
+        rw = xa_scan_cb_rewrite_top(head(forms))
+        if (not (tail(rw) is None)):
+            return xa_scan_top_raw(cons(head(rw), tail(forms)), xa_scan_cb_note(tail(rw), mod))
         else:
-            v = tail(tail(tail(mod)))
-            mod2 = xa_cmod_with_v(mod, map_put(v, 4, cons(f, al_at(v, 4))))
-            return xa_scan_top_raw(rem, mod2)
+            f = head(forms)
+            rem = tail(forms)
+            if (pairp(f) and
+                (al_equal(head(f), sym("__xa_struct_meta")) or
+                    al_equal(head(f), sym("__xa_type_meta")) or
+                    al_equal(head(f), sym("__xa_mod_priv_meta")) or
+                    al_equal(head(f), sym("__xa_std_begin")) or
+                    al_equal(head(f), sym("__xa_std_end")))):
+                return xa_scan_top_raw(rem, mod)
+            elif (pairp(f) and al_equal(head(f), sym("__xa_data_meta"))):
+                return xa_scan_top_raw(rem, mod)
+            elif (pairp(f) and al_equal(head(f), sym("__xa_mod_top"))):
+                return xa_scan_top_raw(cons(nth(2, f), rem), mod)
+            elif (pairp(f) and al_equal(head(f), sym("defun"))):
+                return xa_scan_defun(f, None, rem, mod)
+            elif (pairp(f) and al_equal(head(f), sym("defun-local"))):
+                return xa_scan_defun(f, True, rem, mod)
+            elif (pairp(f) and al_equal(head(f), sym("export"))):
+                return xa_scan_export(tail(f), rem, mod)
+            elif (pairp(f) and al_equal(head(f), sym("extern-c"))):
+                return xa_scan_extern_c(f, rem, mod)
+            elif (pairp(f) and al_equal(head(f), sym("export-c"))):
+                return xa_scan_export_c(f, rem, mod)
+            elif (pairp(f) and al_equal(head(f), sym("defvar"))):
+                return xa_scan_defvar(f, rem, mod)
+            else:
+                v = tail(tail(tail(mod)))
+                mod2 = xa_cmod_with_v(mod, map_put(v, 4, cons(f, al_at(v, 4))))
+                return xa_scan_top_raw(rem, mod2)
+
+# Rewrites raw `(ffi-callback ...)` forms in the code of top-level form `f` into opaque `__xa_ffi_cb` forms,
+# returning `(new-form . callback-target-names)` (names nil when nothing was rewritten).
+def xa_scan_cb_rewrite_top(f):
+    if (pairp(f) is None):
+        return cons(f, None)
+    elif ((al_eq(head(f), sym("defun")) or al_eq(head(f), sym("defun-local"))) and
+        pairp(tail(f)) and
+        pairp(tail(tail(f)))):
+        r = xa_ffi_cb_rewrite_body(tail(tail(tail(f))))
+        if (tail(r) is None):
+            return cons(f, None)
+        else:
+            return cons(cons(head(f), cons(nth(1, f), cons(nth(2, f), head(r)))), tail(r))
+    elif (al_eq(head(f), sym("extern-c")) or
+        al_eq(head(f), sym("export-c")) or
+        al_eq(head(f), sym("export"))):
+        return cons(f, None)
+    elif al_eq(head(f), sym("__xa_mod_top")):
+        return cons(f, None)
+    else:
+        r = xa_ffi_cb_rewrite_body([f])
+        if (tail(r) is None):
+            return cons(f, None)
+        else:
+            return cons(head(head(r)), tail(r))
+
+# Records callback target functions as export roots (kept by tree shaking, excluded from closed-world rewrites)
+# and sets the `" ?ffi_cb_used"` marker in `stypes` so callback collection can skip callback-free modules.
+def xa_scan_cb_note(afns, mod):
+    v = tail(tail(tail(mod)))
+    mod1 = xa_cmod_with_v(mod, map_put(v, 16, xa_rev_prepend(afns, al_at(v, 16))))
+    tt = xa_cmod_typtbl(mod1)
+    ft = (None if (tt is None) else head(tt))
+    st = (None if (tt is None) else head(tail(tt)))
+    return xa_cmod_set_typtbl(mod1, [ft, xa_sb_put(" ?ffi_cb_used", True, st)])
 
 # Maps FFI parameter descriptors `((name . ffi-ty) ...)` into normalized gradual parameter types for `ftypes`.
 def xa_scan_ffi_param_norms(ps, acc):
@@ -17239,6 +17281,8 @@ def xa_op_required_cap(hname0):
                 al_equal(nm, "__xa_recv_deadline") or
                 al_equal(nm, "__xa_recv_mbox_raw")):
                 return "actors"
+            elif al_equal(nm, "__xa_ffi_cb"):
+                return "ffi"
             else:
                 return None
         elif al_equal(__xar_case_k, 97):
@@ -17714,6 +17758,8 @@ def xa_ref_scan_loop(stk, funs, vis, work):
                 hname = str(hd)
                 if (al_equal(hname, "quote") or al_equal(hname, "__xa_vec_lit")):
                     return xa_ref_scan_loop(rem, funs, vis, work)
+                elif (al_equal(hname, "__xa_ffi_cb") and pairp(args) and stringp(head(args))):
+                    return xa_ref_scan_sym(head(args), rem, funs, vis, work)
                 elif al_equal(hname, "__xa_uniq"):
                     return xa_ref_scan_loop((cons(nth(1, args), rem) if pairp(tail(args)) else rem), funs, vis, work)
                 elif al_equal(hname, "case"):
@@ -42098,6 +42144,7 @@ def xa_fncap_mark_all_clo_ok(names, info, globs, acc):
 # bounds, `!dyn` isolation, worker purity, and `.xao2` ` ?xf`/` ?xe`/` ?xi` metadata.
 def xa_check_fn_caps_mod(mod, check_mod_p):
     "Enforce pure-by-default functions, effect-checked closures, !dyn, and cross-XAO2 caps across module."
+    _cbv = xa_ffi_check_callbacks_early(mod)
     names = xa_cmod_xcmfunord(mod)
     funs = xa_cmod_xcmfuns(mod)
     globs0 = xa_cmod_xcmglobs(mod)

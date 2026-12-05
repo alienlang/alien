@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 884 fns, 0 structs | 107 effectful]
+# [Alien pure view (python) | 903 fns, 0 structs | 108 effectful]
 # effects: sys-exec=2, xa-jit-call=3, io=5
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -15989,7 +15989,16 @@ def xa_obj_export_c_syms(exps, acc):
     else:
         return xa_obj_export_c_syms(tail(exps), cons(xa_ffi_exp_c_sym(head(exps)), acc))
 
-# Prepare a cmod for multi-target --out-obj compilation with mt-opts attached and export-c roots preserved.
+# Extract lowercased Alien function names from static ffi-callback descriptors for tree-shaker rooting.
+def xa_obj_cb_fn_names(cbs, acc):
+    if (cbs is None):
+        return reverse(acc)
+    else:
+        afn = string_downcase(str(nth(1, head(cbs))))
+        return xa_obj_cb_fn_names(tail(cbs), cons(afn, acc))
+
+# Prepare a cmod for multi-target --out-obj compilation with mt-opts attached and export-c, callback, and
+# standalone C-main entry (`xa-cli-main`/`main` outside --lib) roots preserved.
 # !caps: (!jit !try)
 def xa_air_prep_cmod_mt(forms, caps_str, shk, o2, contracts, tc_mode, mt_opts):
     cspec = xa_parse_caps_spec(caps_str)
@@ -16010,8 +16019,11 @@ def xa_air_prep_cmod_mt(forms, caps_str, shk, o2, contracts, tc_mode, mt_opts):
     mod1 = xa_scan_top_loop_pre(pforms, mod0)
     ffi = xa_cmod_ffi(mod1)
     exps = (tail(ffi) if pairp(ffi) else None)
+    cbs = xa_ffi_collect_callbacks(mod1)
     exp_roots = xa_obj_export_fn_names(exps, None)
-    std_roots = xa_append_fast(exp_roots, std_roots0)
+    cb_roots = xa_obj_cb_fn_names(cbs, None)
+    ent_roots = (["xa-cli-main", "main"] if (pairp(mt_opts) and (nth(2, mt_opts) is None)) else None)
+    std_roots = xa_append_fast(ent_roots, xa_append_fast(cb_roots, xa_append_fast(exp_roots, std_roots0)))
     mod1u = xa_check_unique_mod(xa_check_fn_caps_mod(mod1, al_bool((shk is None))))
     mod1s = xa_air_shake_mod(mod1u, shk, std_roots, has_user_std)
     _dead = xa_air_check_dropped_user_fns(mod1u, mod1s)
@@ -16241,15 +16253,19 @@ def xa_obj_a64_compile_fns(funcs, fn_lbl_map, data_map, cmod, ra_tgt, acc):
             ncmod = xa_be_a64_cmod_reset_code(nth(1, pl))
             return xa_obj_a64_compile_fns(tail(funcs), fn_lbl_map, data_map, ncmod, ra_tgt, cons(ir, acc))
 
-# Emit AArch64 export-c trampolines for all exports using resolved AIR function labels from fn-lbl-map.
-def xa_obj_a64_emit_tramps(exps, lib_pfx, tgt_desc, fn_lbl_map, acc):
+# Emit AArch64 export-c trampolines with explicit lib-p mode and resolved AIR function labels.
+def xa_obj_a64_emit_tramps_opts(exps, lib_pfx, tgt_desc, fn_lbl_map, lib_p, acc):
     if (exps is None):
         return xa_obj_flatten_irs_rev(reverse(acc), None)
     else:
         d = head(exps)
         flbl = xa_obj_resolve_fn_lbl(xa_ffi_exp_alien_fn(d), fn_lbl_map)
-        tir = xa_be_a64_emit_export_c_tramp_lbl(d, lib_pfx, tgt_desc, flbl)
-        return xa_obj_a64_emit_tramps(tail(exps), lib_pfx, tgt_desc, fn_lbl_map, cons(tir, acc))
+        tir = xa_be_a64_emit_export_c_tramp_lbl_opts(d, lib_pfx, tgt_desc, flbl, lib_p)
+        return xa_obj_a64_emit_tramps_opts(tail(exps), lib_pfx, tgt_desc, fn_lbl_map, lib_p, cons(tir, acc))
+
+# Emit AArch64 export-c trampolines for all exports using resolved AIR function labels from fn-lbl-map.
+def xa_obj_a64_emit_tramps(exps, lib_pfx, tgt_desc, fn_lbl_map, acc):
+    return xa_obj_a64_emit_tramps_opts(exps, lib_pfx, tgt_desc, fn_lbl_map, True, acc)
 
 # Strip Linux-only rt_clone_thread (containing svc 0 and msr-tpidr) from xa-be-a64-tramp-core-ir on Apple targets.
 def xa_obj_a64_strip_clone_loop(ir, acc):
@@ -16269,6 +16285,30 @@ def xa_obj_a64_rt_tramps(apple_p):
     )
     return xa_append_fast(core, xa_append_fast(xa_be_a64_tramp_try_ir(), xa_be_a64_tramp_sb_ir()))
 
+# Convert frozen callback param descriptors `(name ty)` to dotted `(name . ty)` pairs for x86-64 trampolines.
+def xa_obj_norm_cb_params_loop(ps, acc):
+    if (ps is None):
+        return reverse(acc)
+    else:
+        p = head(ps)
+        pair = (cons("a", p) if (not pairp(p)) else (cons(head(p), head(tail(p))) if (pairp(tail(p)) and (tail(tail(p)) is None)) else p))
+        return xa_obj_norm_cb_params_loop(tail(ps), cons(pair, acc))
+
+# Normalize frozen `xa-ffi-collect-callbacks` descriptors so `xa-be-x64-emit-callback-tramps` receives `(name . ty)` params.
+def xa_obj_norm_cbs_for_x64_loop(cbs, acc):
+    if (cbs is None):
+        return reverse(acc)
+    else:
+        cb = head(cbs)
+        return xa_obj_norm_cbs_for_x64_loop(tail(cbs), cons([nth(0, cb), nth(1, cb), xa_obj_norm_cb_params_loop(nth(2, cb), None), nth(3, cb)], acc))
+
+# Emit minimal standalone `rt_lib_enter` stub for x86-64 non-`--lib` objects that define `ffi-callback` thunks.
+def xa_obj_x64_standalone_cb_enter_ir(tc_r15_p):
+    if al_truthy(tc_r15_p):
+        return [[0, "rt_lib_enter"], [1, 0, 15], [21]]
+    else:
+        return [[0, "rt_lib_enter"], [70, 0, 0], [1, 2, 0], [21]]
+
 # Emit x86-64 relocatable ELF64 or PE/COFF .obj bytes from prepared cmod, user lmod, and target options.
 def xa_obj_finish_x64(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx, exps, exts, tgt_desc):
     tc_r15_p = (xa_tgt_tc_r15_p(tgt_desc) if (not (tgt_desc is None)) else None)
@@ -16277,7 +16317,11 @@ def xa_obj_finish_x64(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx,
     bclo_tbl = xa_air_rt_bclo_table()
     bclo_refs0 = xa_air_rt_collect_bclo_refs(lmod, cmod0)
     bclo_flbls = xa_be_a64_collect_bclo_flbls(bclo_refs0, bclo_tbl, None)
-    has_ffi = (al_bool((not (exps is None))) or al_bool((not (exts is None))))
+    cbs = xa_ffi_collect_callbacks(cmod0)
+    has_ffi = (
+        al_bool((not (exps is None))) or
+        (al_bool((not (exts is None))) or al_bool((not (cbs is None))))
+    )
     extra_roots = xa_obj_rt_extra_roots(lib_p, has_ffi, bclo_flbls)
     rt_pr = xa_air_rt_shaken_mod_and_lbl_map_opts(tgt_desc, lmod, extra_roots, None)
     rt_mod = head(rt_pr)
@@ -16301,7 +16345,12 @@ def xa_obj_finish_x64(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx,
     t2 = xa_air_m4b_tramp_par_sb_ir_opts(t1, tc_r15_p)
     tramp_ir = reverse(xa_air_m4b_tramp_shani_ir(t2))
     exp_ir = xa_obj_x64_emit_tramps_td(exps, lib_pfx, tgt_desc, fn_lbl_map, None)
-    cb_ir = xa_be_x64_emit_callback_tramps(xa_ffi_collect_callbacks(cmod0), tgt_desc, fn_lbl_map)
+    cb_ir = xa_be_x64_emit_callback_tramps(xa_obj_norm_cbs_for_x64_loop(cbs, None), tgt_desc, fn_lbl_map)
+    cb_enter_ir = (
+        xa_obj_x64_standalone_cb_enter_ir(tc_r15_p)
+        if ((not al_truthy(lib_p)) and pairp(cbs))
+        else None
+    )
     entry_ir = (
         xa_be_x64_emit_lib_lifecycle_wrappers_td(lib_pfx, tgt_desc)
         if al_truthy(lib_p)
@@ -16309,6 +16358,7 @@ def xa_obj_finish_x64(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx,
     )
     code_all = xa_obj_flatten_irs_rev([
         entry_ir,
+        cb_enter_ir,
         exp_ir,
         cb_ir,
         tramp_ir,
@@ -16355,7 +16405,11 @@ def xa_obj_finish_a64(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx,
     bclo_tbl = xa_air_rt_bclo_table()
     bclo_refs0 = xa_air_rt_collect_bclo_refs(lmod, cmod0)
     bclo_flbls = xa_be_a64_collect_bclo_flbls(bclo_refs0, bclo_tbl, None)
-    has_ffi = (al_bool((not (exps is None))) or al_bool((not (exts is None))))
+    cbs = xa_ffi_collect_callbacks(cmod0)
+    has_ffi = (
+        al_bool((not (exps is None))) or
+        (al_bool((not (exts is None))) or al_bool((not (cbs is None))))
+    )
     extra_roots = xa_obj_rt_extra_roots(lib_p, has_ffi, bclo_flbls)
     rt_pr = xa_air_rt_shaken_mod_and_lbl_map_opts(tgt_desc, lmod, extra_roots, None)
     rt_mod = head(rt_pr)
@@ -16376,11 +16430,13 @@ def xa_obj_finish_a64(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx,
     init_ir = tail(ipr)
     bclo_refs = xa_be_a64_merge_bclos(bclo_refs1, xa_air_rt_collect_bclo_refs(None, modf))
     tramp_ir = xa_obj_a64_rt_tramps(apple_p)
-    exp_ir = xa_obj_a64_emit_tramps(exps, lib_pfx, tgt_desc, fn_lbl_map, None)
+    exp_ir = xa_obj_a64_emit_tramps_opts(exps, lib_pfx, tgt_desc, fn_lbl_map, lib_p, None)
+    cb_ir = xa_be_a64_emit_callback_tramps(cbs, lib_p, tgt_desc, fn_lbl_map)
     entry_ir = (xa_be_a64_emit_lib_lifecycle_wrappers(lib_pfx) if al_truthy(lib_p) else (xa_be_a64_emit_darwin_main(xa_obj_pick_entry_lbl(fn_lbl_map), tgt_desc) if al_truthy(apple_p) else xa_be_a64_emit_linux_c_main(xa_obj_pick_entry_lbl(fn_lbl_map))))
     code_all = xa_obj_flatten_irs_rev([
         entry_ir,
         exp_ir,
+        cb_ir,
         tramp_ir,
         xa_obj_flatten_irs_rev(rt_irs, None),
         xa_obj_flatten_irs_rev(u_irs, None),
@@ -16408,20 +16464,155 @@ def xa_obj_finish_a64(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx,
     else:
         return xa_obj_elf_emit(bundle)
 
-# End-to-end multi-target object compiler: frontend -> FFI validation -> optional C99 header -> AIR-L -> live RT -> .o file.
+# Find the last '/' index in path string s, or -1 if none.
+def xa_obj_last_slash_loop(s, i, last):
+    if (i >= al_len(s)):
+        return last
+    else:
+        return xa_obj_last_slash_loop(s, al_wrap((i + 1)), (i if al_num_eq(al_at(s, i), 47) else last))
+
+# Return the filename basename component of a POSIX path.
+def xa_obj_path_basename(p):
+    idx = xa_obj_last_slash_loop(p, 0, -1)
+    if (idx < 0):
+        return p
+    else:
+        return al_sub(p, al_wrap((idx + 1)), al_len(p))
+
+# Strip trailing underscores from an identifier string for Clang module naming.
+def xa_obj_strip_trail_us(s):
+    n = al_len(s)
+    if ((n > 0) and al_num_eq(al_at(s, al_wrap((n - 1))), 95)):
+        return xa_obj_strip_trail_us(al_sub(s, 0, al_wrap((n - 1))))
+    else:
+        return s
+
+# Sanitize a filename stem into a valid Clang/Swift module identifier.
+def xa_obj_sanitize_modname_loop(s, i, n, acc):
+    if (i >= n):
+        return acc
+    else:
+        c = al_at(s, i)
+        if al_num_eq(c, 46):
+            return acc
+        elif (((c >= 65) and (c <= 90)) or
+            ((c >= 97) and (c <= 122)) or
+            ((c >= 48) and (c <= 57)) or
+            al_num_eq(c, 95)):
+            return xa_obj_sanitize_modname_loop(s, al_wrap((i + 1)), n, (acc + al_sub(s, i, al_wrap((i + 1)))))
+        else:
+            return xa_obj_sanitize_modname_loop(s, al_wrap((i + 1)), n, (acc + "_"))
+
+# Split a POSIX path into its non-empty, non-"." components (acc is the reversed component list so far).
+def xa_obj_path_comps_loop(p, i, seg, acc):
+    if (i >= al_len(p)):
+        c = al_sub(p, seg, i)
+        return reverse((acc if (al_num_eq(al_len(c), 0) or al_equal(c, ".")) else cons(c, acc)))
+    elif al_num_eq(al_at(p, i), 47):
+        c = al_sub(p, seg, i)
+        return xa_obj_path_comps_loop(p, al_wrap((i + 1)), al_wrap((i + 1)), (acc if (al_num_eq(al_len(c), 0) or al_equal(c, ".")) else cons(c, acc)))
+    else:
+        return xa_obj_path_comps_loop(p, al_wrap((i + 1)), seg, acc)
+
+# Drop the common leading components of two component lists, returning (rest-a . rest-b).
+def xa_obj_drop_common(a, b):
+    if (pairp(a) and pairp(b) and al_equal(head(a), head(b))):
+        return xa_obj_drop_common(tail(a), tail(b))
+    else:
+        return cons(a, b)
+
+# Prepend one "../" per remaining modulemap-directory component onto the header suffix.
+def xa_obj_dotdot_loop(n, acc):
+    if (n <= 0):
+        return acc
+    else:
+        return xa_obj_dotdot_loop(al_wrap((n - 1)), ("../" + acc))
+
+# Join path components with "/".
+def xa_obj_join_comps(cs, acc):
+    if (cs is None):
+        return acc
+    elif al_num_eq(al_len(acc), 0):
+        return xa_obj_join_comps(tail(cs), head(cs))
+    else:
+        return xa_obj_join_comps(tail(cs), (acc + ("/" + head(cs))))
+
+# Return t when string s starts with "/".
+def xa_obj_abs_path_p(s):
+    return (al_bool((al_len(s) > 0)) and al_bool(al_num_eq(al_at(s, 0), 47)))
+
+# Path of the header as written inside module.modulemap: relative to the modulemap's directory when both
+# paths share an anchor (both absolute or both relative, no ".." below the common prefix), else hdr-path verbatim.
+def xa_obj_modmap_hdr_ref(modmap_path, hdr_path):
+    mm_dir = xa_obj_path_comps_loop(modmap_path, 0, 0, None)
+    mm_dir1 = (reverse(tail(reverse(mm_dir))) if pairp(mm_dir) else None)
+    hc = xa_obj_path_comps_loop(hdr_path, 0, 0, None)
+    same_anchor = al_eq(xa_obj_abs_path_p(modmap_path), xa_obj_abs_path_p(hdr_path))
+    pr = xa_obj_drop_common(mm_dir1, hc)
+    up = head(pr)
+    if (al_truthy(same_anchor) and
+        (not al_truthy(xa_sb_has_p("..", xa_obj_list_to_set(up, {})))) and
+        pairp(tail(pr))):
+        return xa_obj_dotdot_loop(xa_list_len(up), xa_obj_join_comps(tail(pr), ""))
+    else:
+        return hdr_path
+
+# Build a membership set from a string list.
+def xa_obj_list_to_set(xs, acc):
+    if (xs is None):
+        return acc
+    else:
+        return xa_obj_list_to_set(tail(xs), xa_sb_put(head(xs), True, acc))
+
+# Return t when s is a non-empty identifier not starting with a digit (valid Clang/Swift module name).
+def xa_obj_modname_ok_p(s):
+    return (al_bool((al_len(s) > 0)) and al_bool((not ((al_at(s, 0) >= 48) and (al_at(s, 0) <= 57)))))
+
+# Derive the modulemap module name from the header file stem (Foo.h -> Foo), else lib-pfx, else AlienModule.
+def xa_obj_modmap_name(lib_pfx, hdr_path):
+    b = xa_obj_path_basename(hdr_path)
+    s0 = xa_obj_sanitize_modname_loop(b, 0, al_len(b), "")
+    p0 = (xa_obj_strip_trail_us(lib_pfx) if stringp(lib_pfx) else "")
+    if al_truthy(xa_obj_modname_ok_p(s0)):
+        return s0
+    elif al_truthy(xa_obj_modname_ok_p(p0)):
+        return p0
+    else:
+        return "AlienModule"
+
+# End-to-end multi-target object compiler with optional C99 header and Clang/Swift modulemap emission.
 # !caps: (!io !fs !try !jit)
-def xa_compile_air_obj(forms, tgt_desc, out_obj_path, lib_p, lib_pfx, hdr_path, minos, sdk, caps_str, shk, o2, contracts, tc_mode):
+def xa_compile_air_obj_opts(forms, tgt_desc, out_obj_path, lib_p, lib_pfx, hdr_path, modmap_path, minos, sdk, caps_str, shk, o2, contracts, tc_mode):
     td = (xa_tgt_lookup(tgt_desc) if stringp(tgt_desc) else tgt_desc)
     _tchk = (raise_err(("Target error: unknown target: " + str(tgt_desc))) if (td is None) else True)
+    _ichk = (
+        raise_err(("Target error: " + (xa_tgt_name(td) + " requires --lib (iOS targets are library-only)")))
+        if (al_truthy(xa_tgt_ios_p(td)) and (not al_truthy(lib_p)))
+        else True
+    )
+    has_hdr = (stringp(hdr_path) and al_bool((al_len(hdr_path) > 0)))
+    has_mm = (stringp(modmap_path) and al_bool((al_len(modmap_path) > 0)))
+    _mchk = (
+        raise_err("Target error: --emit-modulemap requires --emit-header <path>")
+        if (al_truthy(has_mm) and (not al_truthy(has_hdr)))
+        else True
+    )
     pfx = (lib_pfx if stringp(lib_pfx) else "")
     mt_opts = xa_mt_opts_mk(td, True, lib_p, pfx, minos, sdk)
     cmod0 = xa_air_prep_cmod_mt(forms, caps_str, shk, o2, contracts, tc_mode, mt_opts)
     ffi = xa_cmod_ffi(cmod0)
     exts = (head(ffi) if pairp(ffi) else None)
     exps = (tail(ffi) if pairp(ffi) else None)
-    _hdr = (
-        write_file(hdr_path, xa_ffi_emit_header(exps, pfx))
-        if (stringp(hdr_path) and (al_len(hdr_path) > 0))
+    _hdr = (write_file(hdr_path, xa_ffi_emit_header_ext(exps, exts, pfx)) if al_truthy(has_hdr) else None)
+    _mm = (
+        write_file(
+            modmap_path,
+            xa_ffi_emit_modulemap(
+                xa_obj_modmap_name(pfx, hdr_path),
+                xa_obj_modmap_hdr_ref(modmap_path, hdr_path)
+            )
+        )
+        if al_truthy(has_mm)
         else None
     )
     top_fn = xa_air_pick_top_fn(xa_cmod_xcmfuns(cmod0), 0)
@@ -16440,6 +16631,11 @@ def xa_compile_air_obj(forms, tgt_desc, out_obj_path, lib_p, lib_pfx, hdr_path, 
     obj_bytes = (xa_obj_finish_x64(cmod0p, lmod, top_fn, fn_lbl_map, data_map, lib_p, pfx, exps, exts, td) if al_equal(isa, "x86-64") else (xa_obj_finish_a64(cmod0p, lmod, top_fn, fn_lbl_map, data_map, lib_p, pfx, minos, sdk, exps, exts, td) if al_equal(isa, "aarch64") else (xa_be_wasm_compile_mod(cmod0p, lmod, top_fn, fn_lbl_map, data_map, lib_p, pfx, exps, exts, td) if al_equal(isa, "wasm32") else raise_err(("xa-compile-air-obj: unsupported target ISA: " + str(isa))))))
     xa_obj_write_file(out_obj_path, obj_bytes)
     return out_obj_path
+
+# End-to-end multi-target object compiler: frontend -> FFI validation -> optional C99 header -> AIR-L -> live RT -> .o/.obj/.wasm.
+# !caps: (!io !fs !try !jit)
+def xa_compile_air_obj(forms, tgt_desc, out_obj_path, lib_p, lib_pfx, hdr_path, minos, sdk, caps_str, shk, o2, contracts, tc_mode):
+    return xa_compile_air_obj_opts(forms, tgt_desc, out_obj_path, lib_p, lib_pfx, hdr_path, None, minos, sdk, caps_str, shk, o2, contracts, tc_mode)
 
 # Skip argv tokens up to and including the first "--" delimiter.
 def xa_obj_cli_after_dd(av):
@@ -16488,6 +16684,8 @@ def xa_obj_cli_parse(av, opts):
             return xa_obj_cli_parse(tail(rest), map_put(opts, "lib-prefix", head(rest)))
         elif al_equal(a, "--emit-header"):
             return xa_obj_cli_parse(tail(rest), map_put(opts, "emit-header", head(rest)))
+        elif al_equal(a, "--emit-modulemap"):
+            return xa_obj_cli_parse(tail(rest), map_put(opts, "emit-modulemap", head(rest)))
         elif al_equal(a, "--minos"):
             return xa_obj_cli_parse(tail(rest), map_put(opts, "minos", head(rest)))
         elif al_equal(a, "--sdk-version"):
@@ -16535,6 +16733,7 @@ def xa_compile_air_obj_cli():
     lib_p = al_bool((not (opts.get("lib") is None)))
     lib_pfx = opts.get("lib-prefix")
     hdr = opts.get("emit-header")
+    modmap = opts.get("emit-modulemap")
     minos = opts.get("minos")
     sdk = opts.get("sdk-version")
     caps = opts.get("caps")
@@ -16542,6 +16741,6 @@ def xa_compile_air_obj_cli():
     o2 = al_bool((not (opts.get("o2") is None)))
     contracts = al_bool((not (opts.get("contracts") is None)))
     tc_mode = opts.get("tc")
-    xa_compile_air_obj(forms, td, out_obj, lib_p, lib_pfx, hdr, minos, sdk, caps, shk, o2, contracts, tc_mode)
+    xa_compile_air_obj_opts(forms, td, out_obj, lib_p, lib_pfx, hdr, modmap, minos, sdk, caps, shk, o2, contracts, tc_mode)
     return 0
 

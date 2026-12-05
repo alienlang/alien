@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 59 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 127 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -119,6 +119,7 @@ func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok 
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
+func alGet(m map[any]any, k any) any { return m[k] }
 func alPut(m any, k, v any) any {
 	if mp, ok := m.(map[any]any); ok {
 		out := make(map[any]any, len(mp)+1)
@@ -260,8 +261,8 @@ func xaFfiTypeTok(x any) any {
 	}
 }
 
-// Return true when `ty` is in the v1 closed FFI parameter type subset (excludes `void`).
-func xaFfiParamTypeValidP(ty any) any {
+// Return true when `ty` is in the closed atomic FFI parameter type subset (excludes `void` and `c-fn`).
+func xaFfiAtomicParamTypeValidP(ty any) any {
 	return (stringp(ty) &&
 		(alEqual(ty, "i64") ||
 			alEqual(ty, "u64") ||
@@ -274,7 +275,12 @@ func xaFfiParamTypeValidP(ty any) any {
 			alEqual(ty, "c-str")))
 }
 
-// Return true when `ty` is in the v1 closed FFI return type subset (excludes `c-str`).
+// Return true when `ty` is a valid FFI parameter type (atomic or structured `c-fn` callback).
+func xaFfiParamTypeValidP(ty any) any {
+	return alOr(xaFfiAtomicParamTypeValidP(ty), func() any { return xaFfiCFnTyP(ty) })
+}
+
+// Return true when `ty` is in the closed FFI return type subset (excludes `c-str` and `c-fn`).
 func xaFfiRetTypeValidP(ty any) any {
 	return (stringp(ty) &&
 		(alEqual(ty, "i64") ||
@@ -288,14 +294,31 @@ func xaFfiRetTypeValidP(ty any) any {
 			alEqual(ty, "void")))
 }
 
-// Return true when FFI type `ty` is passed/returned in a floating-point register (`f64` or `f32`).
-func xaFfiTypeIsFprP(ty any) any {
-	return (alEqual(ty, "f64") || alEqual(ty, "f32"))
+// Return the parameter list `((name . ffi-ty) ...)` of a structured `(c-fn ...)` type AST.
+func xaFfiCFnParams(fty any) any {
+	return nth(1, fty)
 }
 
-// Map an FFI boundary type string to its gradual-type normal form (`1`=int/i64, `"f64"`, `"bool"`, `"str"`, `0`=any).
+// Return the return type string of a structured `(c-fn ...)` type AST.
+func xaFfiCFnRet(fty any) any {
+	return nth(2, fty)
+}
+
+// Return true when raw S-expression `x` has head symbol `c-fn` (case-insensitive).
+func xaFfiRawCFnFormP(x any) any {
+	return (pairp(x) && symbolp(alHead(x)) && alEqual(stringDowncase(alStr(alHead(x))), "c-fn"))
+}
+
+// Return true when FFI type `ty` is passed/returned in a floating-point register (`f64` or `f32`).
+func xaFfiTypeIsFprP(ty any) any {
+	return (stringp(ty) && (alEqual(ty, "f64") || alEqual(ty, "f32")))
+}
+
+// Map an FFI boundary type (atomic string or `c-fn`) to its gradual-type normal form (`1`=int/i64, `"f64"`, `"bool"`, `"str"`, `0`=any).
 func xaFfiTypeToAlienNorm(ty any) any {
-	if (alEqual(ty, "i64") ||
+	if alTruthy(xaFfiCFnTyP(ty)) {
+		return 1
+	} else if (alEqual(ty, "i64") ||
 		alEqual(ty, "u64") ||
 		alEqual(ty, "i32") ||
 		alEqual(ty, "u32") ||
@@ -351,8 +374,38 @@ func xaFfiAlienTypeCompatP(ffiTy any, normTy any, rawTy any, isRetP any) any {
 	}
 }
 
-// Parse and validate a typed FFI parameter list `((p0 ty0) ...)` into `((name . ffi-ty) ...)`.
-func xaFfiParseParamsLoop(ps any, seen any, acc any, ctx any) any {
+// Parse and validate a structured `(c-fn ((p0 ty0) ...) -> ret-ty)` callback type (non-nested atomic members only in v2.0).
+func xaFfiParseCFnType(raw any, ctx any) any {
+	if ((pairp(raw) == nil) || (!(xaFfiListLen(raw) == 4))) {
+		panic(alCat("FFI error in ", alCat(ctx, ": c-fn type requires (c-fn ((p0 ty0) ...) -> ret-ty)")))
+	} else {
+		rawPs := nth(1, raw)
+		arrow := nth(2, raw)
+		rawRet := nth(3, raw)
+		if (xaFfiListLen(rawPs) < 0) {
+			panic(alCat("FFI error in ", alCat(ctx, ": c-fn parameter list must be a proper list")))
+		} else if (xaFfiListLen(rawPs) > 16) {
+			panic(alCat("FFI error in ", alCat(ctx, ": c-fn has too many parameters (max 16)")))
+		} else if ((symbolp(arrow) == nil) || (!(alEqual(alStr(arrow), "->")))) {
+			panic(alCat("FFI error in ", alCat(ctx, ": c-fn expected -> before return type")))
+		} else if alTruthy(xaFfiRawCFnFormP(rawRet)) {
+			panic(alCat("FFI error in ", alCat(ctx, ": nested c-fn return types are not supported in v2.0")))
+		} else {
+			ps := xaFfiParseParamsLoopOpts(rawPs, nil, nil, alCat(ctx, " c-fn"), nil, true)
+			rty := xaFfiTypeTok(rawRet)
+			if alEqual(rty, "c-str") {
+				panic(alCat("FFI error in ", alCat(ctx, ": c-str is param-only and disallowed as c-fn return type")))
+			} else if (xaFfiRetTypeValidP(rty) == nil) {
+				panic(alCat("FFI error in ", alCat(ctx, alCat(": invalid c-fn return type ", alStr(rawRet)))))
+			} else {
+				return []any{alSym("c-fn"), ps, rty}
+			}
+		}
+	}
+}
+
+// Parse and validate a typed FFI parameter list `((p0 ty0) ...)` into `((name . ffi-ty) ...)`, optionally allowing `c-fn`.
+func xaFfiParseParamsLoopOpts(ps any, seen any, acc any, ctx any, allowCfn any, inCfn any) any {
 	if (ps == nil) {
 		return reverse(acc)
 	} else {
@@ -361,18 +414,49 @@ func xaFfiParseParamsLoop(ps any, seen any, acc any, ctx any) any {
 			panic(alCat("FFI error in ", alCat(ctx, ": parameter must be (name type)")))
 		} else {
 			pnm := alStr(alHead(p))
-			ty := xaFfiTypeTok(nth(1, p))
+			rawTy := nth(1, p)
 			if alTruthy(xaFfiStrInP(pnm, seen)) {
 				panic(alCat("FFI error in ", alCat(ctx, alCat(": duplicate parameter name ", pnm))))
-			} else if alEqual(ty, "void") {
-				panic(alCat("FFI error in ", alCat(ctx, ": void is only allowed as a return type")))
-			} else if (xaFfiParamTypeValidP(ty) == nil) {
-				panic(alCat("FFI error in ", alCat(ctx, alCat(": invalid FFI parameter type ", alStr(nth(1, p))))))
+			} else if alTruthy(xaFfiRawCFnFormP(rawTy)) {
+				if alTruthy(inCfn) {
+					panic(alCat("FFI error in ", alCat(ctx, ": nested c-fn callback types are not supported in v2.0")))
+				} else if (allowCfn == nil) {
+					panic(alCat("FFI error in ", alCat(ctx, ": c-fn callback types are only allowed in extern-c parameters in v2.0")))
+				} else {
+					cfn := xaFfiParseCFnType(rawTy, ctx)
+					return xaFfiParseParamsLoopOpts(
+						alTail(ps),
+						alCons(pnm, seen),
+						alCons(alCons(pnm, cfn), acc),
+						ctx,
+						allowCfn,
+						inCfn,
+					)
+				}
 			} else {
-				return xaFfiParseParamsLoop(alTail(ps), alCons(pnm, seen), alCons(alCons(pnm, ty), acc), ctx)
+				ty := xaFfiTypeTok(rawTy)
+				if alEqual(ty, "void") {
+					panic(alCat("FFI error in ", alCat(ctx, ": void is only allowed as a return type")))
+				} else if (xaFfiAtomicParamTypeValidP(ty) == nil) {
+					panic(alCat("FFI error in ", alCat(ctx, alCat(": invalid FFI parameter type ", alStr(rawTy)))))
+				} else {
+					return xaFfiParseParamsLoopOpts(
+						alTail(ps),
+						alCons(pnm, seen),
+						alCons(alCons(pnm, ty), acc),
+						ctx,
+						allowCfn,
+						inCfn,
+					)
+				}
 			}
 		}
 	}
+}
+
+// Parse and validate a typed FFI parameter list `((p0 ty0) ...)` into `((name . ffi-ty) ...)` (atomic types only).
+func xaFfiParseParamsLoop(ps any, seen any, acc any, ctx any) any {
+	return xaFfiParseParamsLoopOpts(ps, seen, acc, ctx, nil, nil)
 }
 
 // Parse and validate a top-level `(extern-c alien-name "c_sym" ((p0 ty0) ...) -> ret-ty)` form.
@@ -396,11 +480,15 @@ func xaFfiParseExtern(form any) any {
 			panic(alCat("FFI error: extern-c C symbol must be a valid C identifier: ", alStr(cSym)))
 		} else if (xaFfiListLen(rawPs) < 0) {
 			panic(alCat("FFI error in extern-c ", alCat(alStr(anameSym), ": parameter list must be a proper list")))
+		} else if (xaFfiListLen(rawPs) > 16) {
+			panic(alCat("FFI error in extern-c ", alCat(alStr(anameSym), alCat(": too many parameters (", alCat(alStr(xaFfiListLen(rawPs)), ", max 16)")))))
 		} else if ((symbolp(arrow) == nil) || (!(alEqual(alStr(arrow), "->")))) {
 			panic(alCat("FFI error in extern-c ", alCat(alStr(anameSym), ": expected -> before return type")))
+		} else if alTruthy(xaFfiRawCFnFormP(rawRet)) {
+			panic(alCat("FFI error in extern-c ", alCat(alStr(anameSym), ": c-fn is not allowed as a return type in v2.0")))
 		} else {
 			ctx := alCat("extern-c ", alStr(anameSym))
-			params := xaFfiParseParamsLoop(rawPs, nil, nil, ctx)
+			params := xaFfiParseParamsLoopOpts(rawPs, nil, nil, ctx, true, nil)
 			rty := xaFfiTypeTok(rawRet)
 			if alEqual(rty, "c-str") {
 				panic(alCat("FFI error in ", alCat(ctx, ": c-str is param-only and disallowed as return type in v1")))
@@ -429,11 +517,15 @@ func xaFfiParseExport(form any) any {
 			panic("FFI error: export-c target function must be a non-reserved symbol")
 		} else if (xaFfiListLen(rawPs) < 0) {
 			panic(alCat("FFI error in export-c ", alCat(cSym, ": parameter list must be a proper list")))
+		} else if (xaFfiListLen(rawPs) > 16) {
+			panic(alCat("FFI error in export-c ", alCat(cSym, alCat(": too many parameters (", alCat(alStr(xaFfiListLen(rawPs)), ", max 16)")))))
 		} else if ((symbolp(arrow) == nil) || (!(alEqual(alStr(arrow), "->")))) {
 			panic(alCat("FFI error in export-c ", alCat(cSym, ": expected -> before return type")))
+		} else if alTruthy(xaFfiRawCFnFormP(rawRet)) {
+			panic(alCat("FFI error in export-c ", alCat(cSym, ": c-fn is not allowed as a return type in v2.0")))
 		} else {
 			ctx := alCat("export-c ", cSym)
-			params := xaFfiParseParamsLoop(rawPs, nil, nil, ctx)
+			params := xaFfiParseParamsLoopOpts(rawPs, nil, nil, ctx, nil, nil)
 			rty := xaFfiTypeTok(rawRet)
 			if alEqual(rty, "c-str") {
 				panic(alCat("FFI error in ", alCat(ctx, ": c-str is param-only and disallowed as return type in v1")))
@@ -441,6 +533,44 @@ func xaFfiParseExport(form any) any {
 				panic(alCat("FFI error in ", alCat(ctx, alCat(": invalid FFI return type ", alStr(rawRet)))))
 			} else {
 				return xaFfiMkExport(cSym, alStr(afnSym), params, rty)
+			}
+		}
+	}
+}
+
+// Parse and validate a compile-time `(ffi-callback alien-fn ((p0 ty0) ...) -> ret-ty)` expression form.
+func xaFfiParseCallback(form any) any {
+	if ((pairp(form) == nil) || (!(xaFfiListLen(form) == 5))) {
+		panic("FFI error: ffi-callback requires (ffi-callback alien-fn ((p0 ty0) ...) -> ret-ty)")
+	} else {
+		afnSym := nth(1, form)
+		rawPs := nth(2, form)
+		arrow := nth(3, form)
+		rawRet := nth(4, form)
+		if (pairp(afnSym) &&
+			symbolp(alHead(afnSym)) &&
+			alEqual(stringDowncase(alStr(alHead(afnSym))), "lambda")) {
+			panic("FFI error: ffi-callback target must be a top-level def function (lambdas/closures are not allowed)")
+		} else if ((symbolp(afnSym) == nil) || (afnSym == nil) || alEq(afnSym, true)) {
+			panic("FFI error: ffi-callback target must be a top-level def function symbol")
+		} else if (xaFfiListLen(rawPs) < 0) {
+			panic(alCat("FFI error in ffi-callback ", alCat(alStr(afnSym), ": parameter list must be a proper list")))
+		} else if (xaFfiListLen(rawPs) > 16) {
+			panic(alCat("FFI error in ffi-callback ", alCat(alStr(afnSym), alCat(": too many parameters (", alCat(alStr(xaFfiListLen(rawPs)), ", max 16)")))))
+		} else if ((symbolp(arrow) == nil) || (!(alEqual(alStr(arrow), "->")))) {
+			panic(alCat("FFI error in ffi-callback ", alCat(alStr(afnSym), ": expected -> before return type")))
+		} else if alTruthy(xaFfiRawCFnFormP(rawRet)) {
+			panic(alCat("FFI error in ffi-callback ", alCat(alStr(afnSym), ": c-fn is not allowed as a return type in v2.0")))
+		} else {
+			ctx := alCat("ffi-callback ", alStr(afnSym))
+			params := xaFfiParseParamsLoopOpts(rawPs, nil, nil, ctx, nil, true)
+			rty := xaFfiTypeTok(rawRet)
+			if alEqual(rty, "c-str") {
+				panic(alCat("FFI error in ", alCat(ctx, ": c-str is param-only and disallowed as return type in v1")))
+			} else if (xaFfiRetTypeValidP(rty) == nil) {
+				panic(alCat("FFI error in ", alCat(ctx, alCat(": invalid FFI return type ", alStr(rawRet)))))
+			} else {
+				return []any{alSym("ffi-callback"), alStr(afnSym), params, rty}
 			}
 		}
 	}
@@ -460,16 +590,11 @@ func xaFfiCountRegsLoop(params any, gpr any, fpr any) any {
 	}
 }
 
-// Enforce v1 register-only C ABI parameter limits (6 GPR + 8 FPR on x86-64; 8 GPR + 8 FPR on AArch64).
+// Enforce FFI v2 C ABI parameter limits (0..16 parameters on all targets).
 func xaFfiCheckAbiRegs(params any, isa any, ctx any) any {
-	rc := xaFfiCountRegsLoop(params, 0, 0)
-	gpr := alHead(rc)
-	fpr := alTail(rc)
-	maxGpr := func() any { if alEqual(isa, "aarch64") { return 8 }; return 6 }()
-	if (gpr > maxGpr) {
-		panic(alCat("FFI error in ", alCat(ctx, alCat(": too many integer/pointer params (", alCat(alStr(gpr), alCat(", max ", alCat(alStr(maxGpr), alCat(" on ", alCat(isa, ")")))))))))
-	} else if (fpr > 8) {
-		panic(alCat("FFI error in ", alCat(ctx, alCat(": too many floating-point params (", alCat(alStr(fpr), ", max 8)")))))
+	n := xaFfiListLen(params)
+	if (n > 16) {
+		panic(alCat("FFI error in ", alCat(ctx, alCat(": too many parameters (", alCat(alStr(n), ", max 16)")))))
 	} else {
 		return true
 	}
@@ -491,22 +616,31 @@ func xaFfiNormSym(symPfx any, cName any) any {
 	return alCat(symPfx, cName)
 }
 
-// Compare two FFI parameter lists for identical boundary type sequences.
+// Compare two FFI types (atomic strings or structured `c-fn` ASTs) for structural equality (ignoring param names).
+func xaFfiTypeEqP(t1 any, t2 any) any {
+	if (alTruthy(xaFfiCFnTyP(t1)) && alTruthy(xaFfiCFnTyP(t2))) {
+		return xaFfiSigsEqualP(xaFfiCFnParams(t1), xaFfiCFnRet(t1), xaFfiCFnParams(t2), xaFfiCFnRet(t2))
+	} else {
+		return alEqual(t1, t2)
+	}
+}
+
+// Compare two FFI parameter lists for structurally identical boundary type sequences.
 func xaFfiParamTypesEqP(p1 any, p2 any) any {
 	if ((p1 == nil) && (p2 == nil)) {
 		return true
 	} else if ((p1 == nil) || (p2 == nil)) {
 		return nil
-	} else if alEqual(alTail(alHead(p1)), alTail(alHead(p2))) {
+	} else if alTruthy(xaFfiTypeEqP(alTail(alHead(p1)), alTail(alHead(p2)))) {
 		return xaFfiParamTypesEqP(alTail(p1), alTail(p2))
 	} else {
 		return nil
 	}
 }
 
-// Return true when two FFI declarations have identical C parameter types and return type.
+// Return true when two FFI declarations have structurally identical C parameter types and return type.
 func xaFfiSigsEqualP(p1 any, r1 any, p2 any, r2 any) any {
-	return alAnd(alEqual(r1, r2), func() any { return xaFfiParamTypesEqP(p1, p2) })
+	return alAnd(xaFfiTypeEqP(r1, r2), func() any { return xaFfiParamTypesEqP(p1, p2) })
 }
 
 // Seed a symbol collision map with a list of normalized reserved/lifecycle symbol names.
@@ -656,7 +790,717 @@ func xaFfiCheckDeniedCapsLoop(names any, fncaps any, denyMask any) any {
 	}
 }
 
-// Run full §2.1 and §3.3 static validation for FFI declarations, `--lib-prefix`, target-denied caps, and `--out-elf` gates.
+// Build a canonical structural type key string for an FFI parameter list (ignoring parameter names).
+func xaFfiParamTypesKeyLoop(ps any, acc any) any {
+	if (ps == nil) {
+		return acc
+	} else {
+		ty := alTail(alHead(ps))
+		ts := func() any { if alTruthy(xaFfiCFnTyP(ty)) { return alCat("cfn(", alCat(xaFfiSigTypeKey(xaFfiCFnParams(ty), xaFfiCFnRet(ty)), ")")) }; return alStr(ty) }()
+		nacc := func() any { if (alLen(acc) == 0) { return ts }; return alCat(acc, alCat(",", ts)) }()
+		return xaFfiParamTypesKeyLoop(alTail(ps), nacc)
+	}
+}
+
+// Build a canonical structural signature key string for `(params -> ret)` (ignoring parameter names).
+func xaFfiSigTypeKey(params any, rty any) any {
+	return alCat(xaFfiParamTypesKeyLoop(params, ""), alCat("->", alStr(rty)))
+}
+
+// Build a deterministic deduplication key for a `(ffi-callback afn params -> ret)` descriptor.
+func xaFfiCbSigKey(afn any, params any, rty any) any {
+	return alCat(afn, alCat("|", xaFfiSigTypeKey(params, rty)))
+}
+
+// Sanitize an Alien function name into a lowercase C/assembler symbol suffix for callback labels.
+func xaFfiCbSanitizeFn(s any) any {
+	if (stringp(s) && (alLen(s) > 0)) {
+		return stringDowncase(xaFfiSanitizeParamLoop(s, 0, alLen(s), ""))
+	} else {
+		return "fn"
+	}
+}
+
+// Return true when `e` is a pair whose head is the (reader-downcased) symbol `nm`.
+func xaFfiHeadIsP(e any, nm any) any {
+	return (pairp(e) && alEq(alHead(e), nm))
+}
+
+// Join sanitized C parameter names of `ps` with commas (the canonical `__xa_ffi_cb` name field).
+func xaFfiCbNamesLoop(ps any, idx any, acc any) any {
+	if (ps == nil) {
+		return acc
+	} else {
+		nm := xaFfiCParamName(alHead(alHead(ps)), idx)
+		nacc := func() any { if (idx == 0) { return nm }; return alCat(acc, alCat(",", nm)) }()
+		return xaFfiCbNamesLoop(alTail(ps), alWrap((idx + 1)), nacc)
+	}
+}
+
+// Encode a parsed `(ffi-callback afn params rty)` into the opaque canonical `(__xa_ffi_cb "afn" "names" "sig")` form.
+func xaFfiCbEncode(cb any) any {
+	return []any{
+		alSym("__xa_ffi_cb"),
+		nth(1, cb),
+		xaFfiCbNamesLoop(nth(2, cb), 0, ""),
+		xaFfiSigTypeKey(nth(2, cb), nth(3, cb)),
+	}
+}
+
+// Return true when `e` is a canonical `(__xa_ffi_cb "afn" "names" "sig")` form with three string operands.
+func xaFfiCbCanonP(e any) any {
+	return alAnd(
+		xaFfiHeadIsP(e, alSym("__xa_ffi_cb")),
+		func() any {
+			return ((xaFfiListLen(e) == 4) && stringp(nth(1, e)) && stringp(nth(2, e)) && stringp(nth(3, e)))
+		},
+	)
+}
+
+// Split string `s` on byte `sep` from index `i`, collecting the reversed field list into `acc`.
+func xaFfiSplitLoop(s any, sep any, i any, start any, n any, acc any) any {
+	if (i >= n) {
+		return reverse(alCons(alSub(s, start, n), acc))
+	} else if (alAt(s, i) == sep) {
+		return xaFfiSplitLoop(s, sep, alWrap((i + 1)), alWrap((i + 1)), n, alCons(alSub(s, start, i), acc))
+	} else {
+		return xaFfiSplitLoop(s, sep, alWrap((i + 1)), start, n, acc)
+	}
+}
+
+// Split string `s` on byte `sep`, returning nil for the empty string.
+func xaFfiSplit(s any, sep any) any {
+	if (alLen(s) == 0) {
+		return nil
+	} else {
+		return xaFfiSplitLoop(s, sep, 0, 0, alLen(s), nil)
+	}
+}
+
+// Zip callback parameter names and atomic type strings into `((name . ty) ...)`, failing closed on mismatch.
+func xaFfiCbZipLoop(names any, tys any, acc any) any {
+	if ((names == nil) && (tys == nil)) {
+		return reverse(acc)
+	} else if ((names == nil) || (tys == nil)) {
+		panic("FFI error: malformed internal ffi-callback descriptor")
+	} else if (xaFfiAtomicParamTypeValidP(alHead(tys)) == nil) {
+		panic(alCat("FFI error: invalid ffi-callback parameter type ", alHead(tys)))
+	} else {
+		return xaFfiCbZipLoop(alTail(names), alTail(tys), alCons(alCons(alHead(names), alHead(tys)), acc))
+	}
+}
+
+// Decode a canonical `(__xa_ffi_cb ...)` form back into the parsed `(ffi-callback afn params rty)` shape.
+func xaFfiCbDecode(e any) any {
+	afn := nth(1, e)
+	sig := nth(3, e)
+	ai := stringFind(sig, "->", 0)
+	if ((ai == nil) || (ai < 0)) {
+		panic("FFI error: malformed internal ffi-callback signature")
+	} else {
+		tys := xaFfiSplit(alSub(sig, 0, ai), 44)
+		rty := alSub(sig, alWrap((ai + 2)), alLen(sig))
+		ps := xaFfiCbZipLoop(xaFfiSplit(nth(2, e), 44), tys, nil)
+		if (xaFfiRetTypeValidP(rty) == nil) {
+			panic(alCat("FFI error: invalid ffi-callback return type ", rty))
+		} else {
+			return []any{alSym("ffi-callback"), afn, ps, rty}
+		}
+	}
+}
+
+// Push elements of proper list `xs` onto worklist `stk` in left-to-right evaluation order.
+func xaFfiPushListLtr(xs any, stk any) any {
+	if (xs == nil) {
+		return stk
+	} else {
+		return xaFfiPushListLtr(alTail(xs), alCons(alHead(xs), stk))
+	}
+}
+
+// Push every element (including an improper dotted tail) of `xs` onto worklist `stk`.
+func xaFfiPushAny(xs any, stk any) any {
+	if (xs == nil) {
+		return stk
+	} else if pairp(xs) {
+		return xaFfiPushAny(alTail(xs), alCons(alHead(xs), stk))
+	} else {
+		return alCons(xs, stk)
+	}
+}
+
+// Iteratively test whether any raw `(ffi-callback ...)` form occurs outside quoted data in worklist `stk`.
+func xaFfiCbHasP(stk any) any {
+	if (stk == nil) {
+		return nil
+	} else {
+		e := alHead(stk)
+		rem := alTail(stk)
+		if (pairp(e) == nil) {
+			return xaFfiCbHasP(rem)
+		} else if (alTruthy(xaFfiHeadIsP(e, alSym("quote"))) || alTruthy(xaFfiHeadIsP(e, alSym("__xa_vec_lit")))) {
+			return xaFfiCbHasP(rem)
+		} else if alTruthy(xaFfiHeadIsP(e, alSym("ffi-callback"))) {
+			return true
+		} else {
+			return xaFfiCbHasP(xaFfiPushAny(e, rem))
+		}
+	}
+}
+
+// Rewrite one expression, replacing raw `(ffi-callback ...)` forms in expression positions by canonical `__xa_ffi_cb`
+// forms (binders, `case` keys and quoted data are never rewritten); returns `(expr . afns)`.
+func xaFfiCbRwExpr(e any, afns any) any {
+	if (pairp(e) == nil) {
+		return alCons(e, afns)
+	} else if (alTruthy(xaFfiHeadIsP(e, alSym("quote"))) || alTruthy(xaFfiHeadIsP(e, alSym("__xa_vec_lit")))) {
+		return alCons(e, afns)
+	} else if alTruthy(xaFfiHeadIsP(e, alSym("ffi-callback"))) {
+		cb := xaFfiParseCallback(e)
+		return alCons(xaFfiCbEncode(cb), alCons(nth(1, cb), afns))
+	} else if ((alTruthy(xaFfiHeadIsP(e, alSym("let"))) || alTruthy(xaFfiHeadIsP(e, alSym("let*")))) &&
+		pairp(alTail(e))) {
+		rb := xaFfiCbRwBnds(nth(1, e), nil, afns)
+		rr := xaFfiCbRwList(alTail(alTail(e)), nil, alTail(rb))
+		return alCons(alCons(alHead(e), alCons(alHead(rb), alHead(rr))), alTail(rr))
+	} else if ((alTruthy(xaFfiHeadIsP(e, alSym("lambda"))) ||
+			alTruthy(xaFfiHeadIsP(e, alSym("mv-let"))) ||
+			alTruthy(xaFfiHeadIsP(e, alSym("__xa_setq")))) &&
+		pairp(alTail(e))) {
+		rr := xaFfiCbRwList(alTail(alTail(e)), nil, afns)
+		return alCons(alCons(alHead(e), alCons(nth(1, e), alHead(rr))), alTail(rr))
+	} else if (alTruthy(xaFfiHeadIsP(e, alSym("case"))) && pairp(alTail(e))) {
+		rk := xaFfiCbRwList([]any{nth(1, e)}, nil, afns)
+		rc := xaFfiCbRwClauses(alTail(alTail(e)), true, nil, alTail(rk))
+		return alCons(alCons(alHead(e), alCons(alHead(alHead(rk)), alHead(rc))), alTail(rc))
+	} else if alTruthy(xaFfiHeadIsP(e, alSym("cond"))) {
+		rc := xaFfiCbRwClauses(alTail(e), nil, nil, afns)
+		return alCons(alCons(alHead(e), alHead(rc)), alTail(rc))
+	} else {
+		return xaFfiCbRwList(e, nil, afns)
+	}
+}
+
+// Rewrite `let`/`let*` bindings: binder names and type annotations are kept, only each binding's RHS is rewritten.
+func xaFfiCbRwBnds(bnds any, out any, afns any) any {
+	if (bnds == nil) {
+		return alCons(reverse(out), afns)
+	} else if (pairp(bnds) == nil) {
+		return alCons(xaFfiAppendTail(reverse(out), bnds), afns)
+	} else {
+		b := alHead(bnds)
+		if (pairp(b) && pairp(alTail(b)) && (xaFfiListLen(b) >= 2)) {
+			rb := reverse(b)
+			rr := xaFfiCbRwExpr(alHead(rb), afns)
+			return xaFfiCbRwBnds(alTail(bnds), alCons(reverse(alCons(alHead(rr), alTail(rb))), out), alTail(rr))
+		} else {
+			return xaFfiCbRwBnds(alTail(bnds), alCons(b, out), afns)
+		}
+	}
+}
+
+// Rewrite `case` (`keep-head` t: clause keys kept) or `cond` (every clause element is an expression) clauses.
+func xaFfiCbRwClauses(cls any, keepHead any, out any, afns any) any {
+	if (cls == nil) {
+		return alCons(reverse(out), afns)
+	} else if (pairp(cls) == nil) {
+		return alCons(xaFfiAppendTail(reverse(out), cls), afns)
+	} else {
+		cl := alHead(cls)
+		if (pairp(cl) == nil) {
+			return xaFfiCbRwClauses(alTail(cls), keepHead, alCons(cl, out), afns)
+		} else if alTruthy(keepHead) {
+			rr := xaFfiCbRwList(alTail(cl), nil, afns)
+			return xaFfiCbRwClauses(alTail(cls), keepHead, alCons(alCons(alHead(cl), alHead(rr)), out), alTail(rr))
+		} else {
+			rr := xaFfiCbRwList(cl, nil, afns)
+			return xaFfiCbRwClauses(alTail(cls), keepHead, alCons(alHead(rr), out), alTail(rr))
+		}
+	}
+}
+
+// Rewrite each element of (possibly improper) list `xs` via `xa-ffi-cb-rw-expr`, accumulating reversed output.
+func xaFfiCbRwList(xs any, out any, afns any) any {
+	if (xs == nil) {
+		return alCons(reverse(out), afns)
+	} else if pairp(xs) {
+		r := xaFfiCbRwExpr(alHead(xs), afns)
+		return xaFfiCbRwList(alTail(xs), alCons(alHead(r), out), alTail(r))
+	} else {
+		r := xaFfiCbRwExpr(xs, afns)
+		return alCons(xaFfiAppendTail(reverse(out), alHead(r)), alTail(r))
+	}
+}
+
+// Rebuild proper list `xs` with improper dotted tail `tl` (used for dotted forms during callback rewriting).
+func xaFfiAppendTail(xs any, tl any) any {
+	if (xs == nil) {
+		return tl
+	} else {
+		return xaFfiAppendTailLoop(reverse(xs), tl)
+	}
+}
+
+// Tail-recursively cons reversed elements `rxs` onto tail `acc`.
+func xaFfiAppendTailLoop(rxs any, acc any) any {
+	if (rxs == nil) {
+		return acc
+	} else {
+		return xaFfiAppendTailLoop(alTail(rxs), alCons(alHead(rxs), acc))
+	}
+}
+
+// Rewrite all raw `(ffi-callback ...)` forms in expression list `body`; returns `(new-body . target-fn-names)`.
+func xaFfiCbRewriteBody(body any) any {
+	if (xaFfiCbHasP(xaFfiPushAny(body, nil)) == nil) {
+		return alCons(body, nil)
+	} else {
+		return xaFfiCbRwList(body, nil, nil)
+	}
+}
+
+// Iteratively walk expression worklist `stk` to collect and deduplicate callback descriptors `(lbl afn ps rty)`.
+func xaFfiCollectCbsLoop(stk any, seen any, idx any, acc any) any {
+	if (stk == nil) {
+		return alCons(reverse(acc), seen)
+	} else {
+		e := alHead(stk)
+		rem := alTail(stk)
+		if (pairp(e) == nil) {
+			return xaFfiCollectCbsLoop(rem, seen, idx, acc)
+		} else if (alTruthy(xaFfiHeadIsP(e, alSym("quote"))) || alTruthy(xaFfiHeadIsP(e, alSym("__xa_vec_lit")))) {
+			return xaFfiCollectCbsLoop(rem, seen, idx, acc)
+		} else if alTruthy(xaFfiCbCanonP(e)) {
+			cb := xaFfiCbDecode(e)
+			afn := nth(1, cb)
+			ps := nth(2, cb)
+			rty := nth(3, cb)
+			key := xaFfiCbSigKey(afn, ps, rty)
+			if alHas(seen, key) {
+				return xaFfiCollectCbsLoop(rem, seen, idx, acc)
+			} else {
+				lbl := alCat("__alien_cb_", alCat(alStr(idx), alCat("_", xaFfiCbSanitizeFn(afn))))
+				desc := []any{lbl, afn, ps, rty}
+				return xaFfiCollectCbsLoop(rem, alPut(seen, key, lbl), alWrap((idx + 1)), alCons(desc, acc))
+			}
+		} else {
+			return xaFfiCollectCbsLoop(xaFfiPushAnyLtr(e, rem), seen, idx, acc)
+		}
+	}
+}
+
+// Push all elements (and any dotted tail) of `xs` onto `stk` so they pop in left-to-right order.
+func xaFfiPushAnyLtr(xs any, stk any) any {
+	return xaFfiPushListLtr(xaFfiPushAny(xs, nil), stk)
+}
+
+// Collect expression roots from all compiled functions in `funord` followed by top-level forms `tops`.
+func xaFfiCmodAllExprsLoop(names any, funs any, acc any) any {
+	if (names == nil) {
+		return acc
+	} else {
+		hit := xaSbGet(alHead(names), funs)
+		if (hit == nil) {
+			return xaFfiCmodAllExprsLoop(alTail(names), funs, acc)
+		} else {
+			return xaFfiCmodAllExprsLoop(alTail(names), funs, xaFfiPushListLtr(nth(3, alTail(hit)), acc))
+		}
+	}
+}
+
+// Collect `(descs . key-to-label-map)` deterministically across all functions and top-level forms in `cmod`.
+func xaFfiCollectCallbacksFull(cmod any) any {
+	if ((cmod == nil) || (xaFfiCmodCbUsedP(cmod) == nil)) {
+		return alCons(nil, map[any]any{})
+	} else {
+		fexprs := xaFfiCmodAllExprsLoop(xaCmodXcmfunord(cmod), xaCmodXcmfuns(cmod), nil)
+		allRev := xaFfiPushListLtr(xaCmodXcmtops(cmod), fexprs)
+		stk0 := reverse(allRev)
+		return xaFfiCollectCbsLoop(stk0, map[any]any{}, 0, nil)
+	}
+}
+
+// Return true when the scanner recorded at least one `ffi-callback` in `cmod` (the `" ?ffi_cb_used"` stypes marker).
+func xaFfiCmodCbUsedP(cmod any) any {
+	tt := xaCmodTyptbl(cmod)
+	return (pairp(tt) && pairp(alTail(tt)) && (!(xaSbGetVal(" ?ffi_cb_used", alHead(alTail(tt))) == nil)))
+}
+
+// Collect `(descs . key-to-label-map)` deterministically from a raw top-level form list (AIR forms-lowering path).
+func xaFfiCollectCallbacksForms(forms any) any {
+	return xaFfiCollectCbsLoop(forms, map[any]any{}, 0, nil)
+}
+
+// Build a map from `(xa-ffi-cb-sig-key afn params rty)` to `"__alien_cb_<N>_<fn>"` for `cmod`.
+func xaFfiCollectCallbackMap(cmod any) any {
+	return alTail(xaFfiCollectCallbacksFull(cmod))
+}
+
+// Return the callback label for parsed callback `cb` from key map `cb-map`, or nil when unregistered.
+func xaFfiCbLabelOf(cb any, cbMap any) any {
+	if (cbMap == nil) {
+		return nil
+	} else {
+		return alGet(cbMap, xaFfiCbSigKey(nth(1, cb), nth(2, cb), nth(3, cb)))
+	}
+}
+
+// Convert internal `((name . ty) ...)` callback params into the frozen `((name ty) ...)` descriptor format.
+func xaFfiCbParams2list(ps any, acc any) any {
+	if (ps == nil) {
+		return reverse(acc)
+	} else {
+		return xaFfiCbParams2list(alTail(ps), alCons([]any{alHead(alHead(ps)), alTail(alHead(ps))}, acc))
+	}
+}
+
+// Convert internal callback descriptors into the frozen `(cb-label alien-fn-name ((name ty) ...) ret-ty)` format.
+func xaFfiCbDescsFrozen(ds any, acc any) any {
+	if (ds == nil) {
+		return reverse(acc)
+	} else {
+		d := alHead(ds)
+		return xaFfiCbDescsFrozen(
+			alTail(ds),
+			alCons([]any{nth(0, d), nth(1, d), xaFfiCbParams2list(nth(2, d), nil), nth(3, d)}, acc),
+		)
+	}
+}
+
+// Check every callback parameter type against the target Alien function's normalized and raw parameter types.
+func xaFfiCheckCbParamsLoop(ffiPs any, normPs any, rawPs any, idx any, afn any) any {
+	if (ffiPs == nil) {
+		return true
+	} else {
+		fty := alTail(alHead(ffiPs))
+		nty := func() any { if pairp(normPs) { return alHead(normPs) }; return 0 }()
+		rty := func() any { if pairp(rawPs) { return alHead(rawPs) }; return nil }()
+		if alTruthy(xaFfiAlienTypeCompatP(fty, nty, rty, nil)) {
+			return xaFfiCheckCbParamsLoop(
+				alTail(ffiPs),
+				func() any { if pairp(normPs) { return alTail(normPs) }; return nil }(),
+				func() any { if pairp(rawPs) { return alTail(rawPs) }; return nil }(),
+				alWrap((idx + 1)),
+				afn,
+			)
+		} else {
+			panic(alCat("FFI error in ffi-callback ", alCat(afn, alCat(": parameter ", alCat(alStr(idx), alCat(" of ", alCat(afn, alCat(" is incompatible with FFI type ", fty))))))))
+		}
+	}
+}
+
+// Validate all collected callback descriptors against their target top-level Alien `def` functions.
+func xaFfiValidateCallbacksLoop(cbs any, mod any, isa any, funs any, ftypes any, stypes any, utbl any) any {
+	if (cbs == nil) {
+		return true
+	} else {
+		d := alHead(cbs)
+		afn := nth(1, d)
+		ps := nth(2, d)
+		rty := nth(3, d)
+		_rok := xaFfiCheckAbiRegs(ps, isa, alCat("ffi-callback ", afn))
+		frec := xaSbGetVal(afn, funs)
+		if (frec == nil) {
+			panic(alCat("FFI error in ffi-callback: target must be a defined top-level def function: ", afn))
+		} else if ((!(xaSbGetVal(alCat(" ?gfntp:", afn), stypes) == nil)) ||
+			(!(xaSbGetVal(alCat(" ?gfneff:", afn), stypes) == nil))) {
+			panic(alCat("FFI error in ffi-callback: target function ", alCat(afn, " cannot be generic")))
+		} else if alTruthy(func() any {
+			rc := xaCmodDeclaredRetcnt(afn, mod)
+			return (numberp(rc) && (!(rc == 1)))
+		}()) {
+			panic(alCat("FFI error in ffi-callback: target function ", alCat(afn, " cannot return multiple values")))
+		} else if (!(nth(1, frec) == xaFfiListLen(ps))) {
+			panic(alCat("FFI error in ffi-callback: arity mismatch for ", alCat(afn, alCat(" (expected ", alCat(alStr(nth(1, frec)), alCat(", got ", alCat(alStr(xaFfiListLen(ps)), ")")))))))
+		} else if (!(xaSbGetVal(afn, utbl) == nil)) {
+			panic(alCat("FFI error in ffi-callback: target function ", alCat(afn, " cannot use affine !T types")))
+		} else {
+			ft := func() any { if (ftypes == nil) { return nil }; return xaSbGetVal(afn, ftypes) }()
+			normPs := func() any { if pairp(ft) { return alHead(ft) }; return nil }()
+			normRet := func() any { if pairp(ft) { return alTail(ft) }; return 0 }()
+			rawRec := func() any { if (stypes == nil) { return nil }; return xaSbGetVal(alCat(" ?ffi_raw:", afn), stypes) }()
+			rawPs := func() any { if pairp(rawRec) { return alHead(rawRec) }; return nil }()
+			rawRet := func() any { if pairp(rawRec) { return alTail(rawRec) }; return nil }()
+			_pok := xaFfiCheckCbParamsLoop(ps, normPs, rawPs, 0, afn)
+			if (xaFfiAlienTypeCompatP(rty, normRet, rawRet, true) == nil) {
+				panic(alCat("FFI error in ffi-callback ", alCat(afn, alCat(": return type of ", alCat(afn, alCat(" is incompatible with FFI type ", rty))))))
+			} else {
+				return xaFfiValidateCallbacksLoop(alTail(cbs), mod, isa, funs, ftypes, stypes, utbl)
+			}
+		}
+	}
+}
+
+// Build a lookup map from `extern-c` Alien function name to its parsed parameter list.
+func xaFfiExternParamsMapLoop(exts any, tbl any) any {
+	if (exts == nil) {
+		return tbl
+	} else {
+		d := alHead(exts)
+		return xaFfiExternParamsMapLoop(alTail(exts), alPut(tbl, xaFfiExtAlienName(d), xaFfiExtParams(d)))
+	}
+}
+
+// Raise the standard callback signature mismatch error for parameter `idx` of extern-c `ext-name`.
+func xaFfiCbMismatchErr(extName any, idx any, cb any, expPs any, expRty any) any {
+	panic(alCat("FFI error in call to extern-c ", alCat(extName, alCat(" parameter ", alCat(alStr(idx), alCat(": ffi-callback signature mismatch (got ", alCat(xaFfiSigTypeKey(nth(2, cb), nth(3, cb)), alCat(", expected ", alCat(xaFfiSigTypeKey(expPs, expRty), ")")))))))))
+}
+
+// Check one `extern-c` call's arguments against any `(c-fn ...)` parameter types; `cb-env` maps locals to a callback or `t`.
+func xaFfiCheckExtCallArgs(extName any, args any, params any, idx any, cbEnv any) any {
+	if ((args == nil) || (params == nil)) {
+		return true
+	} else {
+		arg := alHead(args)
+		fty := alTail(alHead(params))
+		if alTruthy(xaFfiCFnTyP(fty)) {
+			expPs := xaFfiCFnParams(fty)
+			expRty := xaFfiCFnRet(fty)
+			local := func() any { if (symbolp(arg) && (!(arg == nil)) && alHas(cbEnv, alStr(arg))) { return alGet(cbEnv, alStr(arg)) }; return nil }()
+			if (alTruthy(xaFfiHeadIsP(arg, alSym("lambda"))) || alTruthy(xaFfiHeadIsP(arg, alSym("fn")))) {
+				panic(alCat("FFI error in call to extern-c ", alCat(extName, alCat(" parameter ", alCat(alStr(idx), ": lambda/closure cannot be passed as c-fn callback; use (ffi-callback top-level-fn ...)")))))
+			} else if alTruthy(xaFfiCbCanonP(arg)) {
+				cb := xaFfiCbDecode(arg)
+				if alTruthy(xaFfiSigsEqualP(nth(2, cb), nth(3, cb), expPs, expRty)) {
+					return xaFfiCheckExtCallArgs(extName, alTail(args), alTail(params), alWrap((idx + 1)), cbEnv)
+				} else {
+					return xaFfiCbMismatchErr(extName, idx, cb, expPs, expRty)
+				}
+			} else if pairp(local) {
+				if alTruthy(xaFfiSigsEqualP(nth(2, local), nth(3, local), expPs, expRty)) {
+					return xaFfiCheckExtCallArgs(extName, alTail(args), alTail(params), alWrap((idx + 1)), cbEnv)
+				} else {
+					return xaFfiCbMismatchErr(extName, idx, local, expPs, expRty)
+				}
+			} else {
+				return xaFfiCheckExtCallArgs(extName, alTail(args), alTail(params), alWrap((idx + 1)), cbEnv)
+			}
+		} else {
+			return xaFfiCheckExtCallArgs(extName, alTail(args), alTail(params), alWrap((idx + 1)), cbEnv)
+		}
+	}
+}
+
+// Extend `cb-env` with `let`/`let*` binders: callback-valued RHSs map to their descriptor, other binders map to `t`.
+func xaFfiCbEnvBindLoop(bnds any, curEnv any, origEnv any, seqP any) any {
+	if (pairp(bnds) == nil) {
+		return curEnv
+	} else {
+		b := alHead(bnds)
+		if (pairp(b) && symbolp(alHead(b)) && (!(alHead(b) == nil)) && pairp(alTail(b))) {
+			vn := alStr(alHead(b))
+			rhs := xaFfiLastElem(b)
+			lookupEnv := func() any { if alTruthy(seqP) { return curEnv }; return origEnv }()
+			rloc := func() any { if (symbolp(rhs) && (!(rhs == nil)) && alHas(lookupEnv, alStr(rhs))) { return alGet(lookupEnv, alStr(rhs)) }; return nil }()
+			nenv := func() any {
+				if alTruthy(xaFfiCbCanonP(rhs)) {
+					return alPut(curEnv, vn, xaFfiCbDecode(rhs))
+				} else if pairp(rloc) {
+					return alPut(curEnv, vn, rloc)
+				} else {
+					return alPut(curEnv, vn, true)
+				}
+			}()
+			return xaFfiCbEnvBindLoop(alTail(bnds), nenv, origEnv, seqP)
+		} else if (symbolp(b) && (!(b == nil))) {
+			return xaFfiCbEnvBindLoop(alTail(bnds), alPut(curEnv, alStr(b), true), origEnv, seqP)
+		} else {
+			return xaFfiCbEnvBindLoop(alTail(bnds), curEnv, origEnv, seqP)
+		}
+	}
+}
+
+// Mark every symbol bound by a lambda/def/mv-let parameter list as a plain (non-callback) local in `env`.
+func xaFfiCbEnvUnbindParams(ps any, env any) any {
+	if (ps == nil) {
+		return env
+	} else if symbolp(ps) {
+		return alPut(env, alStr(ps), true)
+	} else if pairp(ps) {
+		p := alHead(ps)
+		nm := func() any {
+			if symbolp(p) {
+				return p
+			} else if (pairp(p) && symbolp(alHead(p))) {
+				return alHead(p)
+			} else {
+				return nil
+			}
+		}()
+		return xaFfiCbEnvUnbindParams(
+			alTail(ps),
+			func() any { if (nm == nil) { return env }; return alPut(env, alStr(nm), true) }(),
+		)
+	} else {
+		return env
+	}
+}
+
+// Push `(expr . cb-env)` items for a list of expressions onto the call-site checker worklist.
+func xaFfiPushEnvExprs(xs any, cbEnv any, stk any) any {
+	if (xs == nil) {
+		return stk
+	} else if pairp(xs) {
+		return xaFfiPushEnvExprs(alTail(xs), cbEnv, alCons(alCons(alHead(xs), cbEnv), stk))
+	} else {
+		return alCons(alCons(xs, cbEnv), stk)
+	}
+}
+
+// Reject a callback form whose target name is shadowed by a local binding (closures can never be C callbacks).
+func xaFfiCheckCbTargetLocal(e any, cbEnv any) any {
+	cb := xaFfiCbDecode(e)
+	if alHas(cbEnv, nth(1, cb)) {
+		panic(alCat("FFI error in ffi-callback: target ", alCat(nth(1, cb), " is a local binding (lambdas/closures are not allowed); it must name a top-level def function")))
+	} else {
+		return true
+	}
+}
+
+// Iteratively verify all call sites in `stk`: `c-fn` callback signatures at `extern-c` calls and callback targets.
+func xaFfiCheckCbCallsLoop(stk any, extMap any) any {
+	if (stk == nil) {
+		return true
+	} else {
+		item := alHead(stk)
+		e := alHead(item)
+		cbEnv := alTail(item)
+		rem := alTail(stk)
+		if (pairp(e) == nil) {
+			return xaFfiCheckCbCallsLoop(rem, extMap)
+		} else {
+			hd := alHead(e)
+			args := alTail(e)
+			if ((symbolp(hd) == nil) || (hd == nil)) {
+				return xaFfiCheckCbCallsLoop(xaFfiPushEnvExprs(e, cbEnv, rem), extMap)
+			} else {
+				hn := stringDowncase(alStr(hd))
+				if (alEqual(hn, "quote") || alEqual(hn, "__xa_vec_lit")) {
+					return xaFfiCheckCbCallsLoop(rem, extMap)
+				} else if alTruthy(xaFfiCbCanonP(e)) {
+					_ok := xaFfiCheckCbTargetLocal(e, cbEnv)
+					return xaFfiCheckCbCallsLoop(rem, extMap)
+				} else if (alEqual(hn, "case") && pairp(args)) {
+					return xaFfiCheckCbCallsLoop(
+						alCons(alCons(alHead(args), cbEnv), xaFfiPushCaseBodies(alTail(args), cbEnv, rem)),
+						extMap,
+					)
+				} else if ((alEqual(hn, "let") || alEqual(hn, "let*")) &&
+					pairp(args) &&
+					alTruthy(xaFfiListLenOkP(alHead(args)))) {
+					bnds := alHead(args)
+					body := alTail(args)
+					nenv := xaFfiCbEnvBindLoop(bnds, cbEnv, cbEnv, alEqual(hn, "let*"))
+					s1 := xaFfiPushEnvExprs(body, nenv, rem)
+					return xaFfiCheckCbCallsLoop(
+						xaFfiPushEnvExprs(
+							xaFfiBndRhss(bnds, nil),
+							func() any { if alEqual(hn, "let*") { return nenv }; return cbEnv }(),
+							s1,
+						),
+						extMap,
+					)
+				} else if (alEqual(hn, "lambda") && pairp(args)) {
+					return xaFfiCheckCbCallsLoop(
+						xaFfiPushEnvExprs(alTail(args), xaFfiCbEnvUnbindParams(alHead(args), cbEnv), rem),
+						extMap,
+					)
+				} else if (alEqual(hn, "mv-let") && pairp(args) && pairp(alTail(args))) {
+					return xaFfiCheckCbCallsLoop(
+						alCons(alCons(nth(1, args), cbEnv), xaFfiPushEnvExprs(alTail(alTail(args)), xaFfiCbEnvUnbindParams(alHead(args), cbEnv), rem)),
+						extMap,
+					)
+				} else if alHas(extMap, alStr(hd)) {
+					_ok := xaFfiCheckExtCallArgs(alStr(hd), args, alGet(extMap, alStr(hd)), 0, cbEnv)
+					return xaFfiCheckCbCallsLoop(xaFfiPushEnvExprs(args, cbEnv, rem), extMap)
+				} else {
+					return xaFfiCheckCbCallsLoop(xaFfiPushEnvExprs(args, cbEnv, rem), extMap)
+				}
+			}
+		}
+	}
+}
+
+// Collect the RHS expressions of a `let`/`let*` binding list (skipping malformed binders).
+func xaFfiBndRhss(bnds any, acc any) any {
+	if (pairp(bnds) == nil) {
+		return reverse(acc)
+	} else {
+		b := alHead(bnds)
+		if (pairp(b) && pairp(alTail(b))) {
+			return xaFfiBndRhss(alTail(bnds), alCons(xaFfiLastElem(b), acc))
+		} else {
+			return xaFfiBndRhss(alTail(bnds), acc)
+		}
+	}
+}
+
+// Push the body expressions (never the keys) of every `case` clause onto the checker worklist.
+func xaFfiPushCaseBodies(cls any, cbEnv any, stk any) any {
+	if (pairp(cls) == nil) {
+		return stk
+	} else {
+		cl := alHead(cls)
+		return xaFfiPushCaseBodies(
+			alTail(cls),
+			cbEnv,
+			func() any { if pairp(cl) { return xaFfiPushEnvExprs(alTail(cl), cbEnv, stk) }; return stk }(),
+		)
+	}
+}
+
+// Return true when `xs` is a proper (possibly empty) list.
+func xaFfiListLenOkP(xs any) any {
+	return (xaFfiListLen(xs) >= 0)
+}
+
+// Collect the top-level function bodies of `mod` into checker worklist items paired with an empty callback env.
+func xaFfiCmodEnvItemsLoop(names any, funs any, acc any) any {
+	if (names == nil) {
+		return acc
+	} else {
+		hit := xaSbGet(alHead(names), funs)
+		if (hit == nil) {
+			return xaFfiCmodEnvItemsLoop(alTail(names), funs, acc)
+		} else {
+			frec := alTail(hit)
+			env0 := xaFfiCbEnvUnbindParams(nth(2, frec), map[any]any{})
+			return xaFfiCmodEnvItemsLoop(alTail(names), funs, xaFfiPushEnvExprs(nth(3, frec), env0, acc))
+		}
+	}
+}
+
+// Return the last element of non-empty proper list `xs` (the RHS of a plain or typed `let` binding).
+func xaFfiLastElem(xs any) any {
+	if (pairp(alTail(xs)) == nil) {
+		return alHead(xs)
+	} else {
+		return xaFfiLastElem(alTail(xs))
+	}
+}
+
+// Pre-tree-shaking callback gate: validate every `ffi-callback` target and every `c-fn` call-site signature in all
+// functions (dead code included), so diagnostics never depend on `--shake`; affine checks run later in `xa-ffi-validate-mod`.
+func xaFfiCheckCallbacksEarly(mod any) any {
+	cbs := alHead(xaFfiCollectCallbacksFull(mod))
+	if (cbs == nil) {
+		return true
+	} else {
+		td := xaCmodTargetDesc(mod)
+		isa := func() any { if (td == nil) { return nil }; return xaTgtIsa(td) }()
+		tt := xaCmodTyptbl(mod)
+		ftypes := func() any { if (tt == nil) { return nil }; return alHead(tt) }()
+		stypes := func() any { if (tt == nil) { return nil }; return alHead(alTail(tt)) }()
+		_v := xaFfiValidateCallbacksLoop(cbs, mod, isa, xaCmodXcmfuns(mod), ftypes, stypes, nil)
+		ffi := xaCmodFfi(mod)
+		exts := func() any { if pairp(ffi) { return alHead(ffi) }; return nil }()
+		extMap := xaFfiExternParamsMapLoop(exts, map[any]any{})
+		fitems := xaFfiCmodEnvItemsLoop(xaCmodXcmfunord(mod), xaCmodXcmfuns(mod), nil)
+		return xaFfiCheckCbCallsLoop(xaFfiPushEnvExprs(xaCmodXcmtops(mod), map[any]any{}, fitems), extMap)
+	}
+}
+
+// Run full §2.1, §3.3, and §6 static validation for FFI declarations, callbacks, `--lib-prefix`, target-denied caps, and `--out-elf` gates.
 func xaFfiValidateMod(mod any) any {
 	td := xaCmodTargetDesc(mod)
 	isa := xaTgtIsa(td)
@@ -668,6 +1512,7 @@ func xaFfiValidateMod(mod any) any {
 	ffi := xaCmodFfi(mod)
 	exts := func() any { if pairp(ffi) { return alHead(ffi) }; return nil }()
 	exps := func() any { if pairp(ffi) { return alTail(ffi) }; return nil }()
+	cbs := alHead(xaFfiCollectCallbacksFull(mod))
 	if (xaFfiLibPrefixValidP(libPfx) == nil) {
 		panic(alCat("FFI error: invalid --lib-prefix identifier: ", alStr(libPfx)))
 	} else if (alTruthy(libP) && (!alTruthy(outObjP))) {
@@ -676,9 +1521,16 @@ func xaFfiValidateMod(mod any) any {
 		panic("FFI error: --lib mode forbids mutable defvar globals")
 	} else if ((!alTruthy(outObjP)) && (!(exts == nil))) {
 		panic("FFI error: extern-c requires --out-obj <path.o> (not supported in static --out-elf mode)")
+	} else if ((!alTruthy(outObjP)) && (!(cbs == nil))) {
+		panic("FFI error: ffi-callback requires --out-obj <path.o> (not supported in static --out-elf mode)")
 	} else {
 		_dok := func() any { if (denyMask == 0) { return true }; return xaFfiCheckDeniedCapsLoop(xaCmodXcmfunord(mod), xaCmodFncaps(mod), denyMask) }()
-		hasFfi := alOr((!(exts == nil)), func() any { return alOr((!(exps == nil)), func() any { return libP }) })
+		hasFfi := alOr(
+			(!(exts == nil)),
+			func() any {
+				return alOr((!(exps == nil)), func() any { return alOr((!(cbs == nil)), func() any { return libP }) })
+			},
+		)
 		if (hasFfi == nil) {
 			return mod
 		} else {
@@ -699,6 +1551,16 @@ func xaFfiValidateMod(mod any) any {
 				xaCmodUtbl(mod),
 				t2,
 			)
+			_t4 := xaFfiValidateCallbacksLoop(cbs, mod, isa, xaCmodXcmfuns(mod), ftypes, stypes, xaCmodUtbl(mod))
+			_t5 := func() any {
+				if ((exts == nil) && (cbs == nil)) {
+					return true
+				} else {
+					extMap := xaFfiExternParamsMapLoop(exts, map[any]any{})
+					fitems := xaFfiCmodEnvItemsLoop(xaCmodXcmfunord(mod), xaCmodXcmfuns(mod), nil)
+					return xaFfiCheckCbCallsLoop(xaFfiPushEnvExprs(xaCmodXcmtops(mod), map[any]any{}, fitems), extMap)
+				}
+			}()
 			return mod
 		}
 	}
@@ -893,8 +1755,22 @@ func xaFfiC99DedupParam(base any, idx any, seen any) any {
 	}
 }
 
-// Format a typed FFI parameter list into a C99 parameter list string (emitting `"void"` when empty).
-func xaFfiC99ParamsLoop(ps any, idx any, seen any, acc any) any {
+// Map an FFI boundary type (atomic or `c-fn` looked up in `cb-map`) to its C99 type spelling.
+func xaFfiTypeToC99WithCb(ty any, cbMap any) any {
+	if alTruthy(xaFfiCFnTyP(ty)) {
+		key := xaFfiSigTypeKey(xaFfiCFnParams(ty), xaFfiCFnRet(ty))
+		if ((!(cbMap == nil)) && alHas(cbMap, key)) {
+			return alGet(cbMap, key)
+		} else {
+			return "void *"
+		}
+	} else {
+		return xaFfiTypeToC99(ty)
+	}
+}
+
+// Format a typed FFI parameter list into a C99 parameter list string (emitting `"void"` when empty), resolving `c-fn` via `cb-map`.
+func xaFfiC99ParamsLoopCb(ps any, idx any, seen any, cbMap any, acc any) any {
 	if (ps == nil) {
 		if (idx == 0) {
 			return "void"
@@ -906,15 +1782,64 @@ func xaFfiC99ParamsLoop(ps any, idx any, seen any, acc any) any {
 		pnm0 := xaFfiCParamName(alHead(p), idx)
 		pnm := xaFfiC99DedupParam(pnm0, idx, seen)
 		nseen := alPut(seen, pnm, true)
-		cty := xaFfiTypeToC99(alTail(p))
+		cty := xaFfiTypeToC99WithCb(alTail(p), cbMap)
 		decl := xaFfiC99Decl(cty, pnm)
 		nacc := func() any { if (idx == 0) { return decl }; return alCat(acc, alCat(", ", decl)) }()
-		return xaFfiC99ParamsLoop(alTail(ps), alWrap((idx + 1)), nseen, nacc)
+		return xaFfiC99ParamsLoopCb(alTail(ps), alWrap((idx + 1)), nseen, cbMap, nacc)
 	}
 }
 
-// Format all `(export-c ...)` entries into C99 function prototype lines.
-func xaFfiEmitExportsLoop(exps any, acc any) any {
+// Format a typed FFI parameter list into a C99 parameter list string (emitting `"void"` when empty).
+func xaFfiC99ParamsLoop(ps any, idx any, seen any, acc any) any {
+	return xaFfiC99ParamsLoopCb(ps, idx, seen, nil, acc)
+}
+
+// Collect structurally deduplicated C99 callback `typedef`s from one parameter list into `(cb-map idx lines-rev)`.
+func xaFfiCollectCbTypedefsParams(ps any, pfx any, cbMap any, idx any, linesRev any) any {
+	if (ps == nil) {
+		return []any{cbMap, idx, linesRev}
+	} else {
+		ty := alTail(alHead(ps))
+		if alTruthy(xaFfiCFnTyP(ty)) {
+			cps := xaFfiCFnParams(ty)
+			crty := xaFfiCFnRet(ty)
+			key := xaFfiSigTypeKey(cps, crty)
+			if alHas(cbMap, key) {
+				return xaFfiCollectCbTypedefsParams(alTail(ps), pfx, cbMap, idx, linesRev)
+			} else {
+				tdName := alCat(pfx, alCat("cb_", alCat(alStr(idx), "_t")))
+				retC := xaFfiTypeToC99(crty)
+				psC := xaFfiC99ParamsLoop(cps, 0, map[any]any{}, "")
+				sep := func() any { if ((alLen(retC) > 0) && (alAt(retC, alWrap((alLen(retC) - 1))) == 42)) { return "" }; return " " }()
+				line := alCat("typedef ", alCat(retC, alCat(sep, alCat("(*", alCat(tdName, alCat(")(", alCat(psC, ");\n")))))))
+				return xaFfiCollectCbTypedefsParams(
+					alTail(ps),
+					pfx,
+					alPut(cbMap, key, tdName),
+					alWrap((idx + 1)),
+					alCons(line, linesRev),
+				)
+			}
+		} else {
+			return xaFfiCollectCbTypedefsParams(alTail(ps), pfx, cbMap, idx, linesRev)
+		}
+	}
+}
+
+// Collect structurally deduplicated C99 callback `typedef`s across a list of `extern-c` or `export-c` declarations.
+func xaFfiCollectCbTypedefsDecls(decls any, pfx any, cbMap any, idx any, linesRev any) any {
+	if (decls == nil) {
+		return []any{cbMap, idx, linesRev}
+	} else {
+		d := alHead(decls)
+		ps := nth(3, d)
+		res := xaFfiCollectCbTypedefsParams(ps, pfx, cbMap, idx, linesRev)
+		return xaFfiCollectCbTypedefsDecls(alTail(decls), pfx, nth(0, res), nth(1, res), nth(2, res))
+	}
+}
+
+// Format all `(export-c ...)` entries into C99 function prototype lines, using `cb-map` for any callback typedefs.
+func xaFfiEmitExportsLoopCb(exps any, cbMap any, acc any) any {
 	if (exps == nil) {
 		return acc
 	} else {
@@ -923,10 +1848,15 @@ func xaFfiEmitExportsLoop(exps any, acc any) any {
 		ps := xaFfiExpParams(d)
 		rty := xaFfiExpRet(d)
 		retC := xaFfiTypeToC99(rty)
-		psC := xaFfiC99ParamsLoop(ps, 0, map[any]any{}, "")
+		psC := xaFfiC99ParamsLoopCb(ps, 0, map[any]any{}, cbMap, "")
 		line := alCat(xaFfiC99Decl(retC, csym), alCat("(", alCat(psC, ");\n")))
-		return xaFfiEmitExportsLoop(alTail(exps), alCat(acc, line))
+		return xaFfiEmitExportsLoopCb(alTail(exps), cbMap, alCat(acc, line))
 	}
+}
+
+// Format all `(export-c ...)` entries into C99 function prototype lines.
+func xaFfiEmitExportsLoop(exps any, acc any) any {
+	return xaFfiEmitExportsLoopCb(exps, nil, acc)
 }
 
 // Concatenate a list of strings in order into a single string.
@@ -938,13 +1868,18 @@ func xaFfiJoinStrs(xs any, acc any) any {
 	}
 }
 
-// Emit a deterministic, C99/C++-compatible header declaring the 5 lifecycle exports and every `(export-c ...)` entry.
-func xaFfiEmitHeader(exports any, libPfx any) any {
+// Emit a deterministic, C99/C++-compatible header with deduplicated callback typedefs, lifecycle exports, and user exports.
+func xaFfiEmitHeaderExt(exports any, externs any, libPfx any) any {
 	pfx := func() any { if (libPfx == nil) { return "" }; return libPfx }()
 	if (xaFfiLibPrefixValidP(pfx) == nil) {
 		panic(alCat("FFI error: invalid --lib-prefix identifier: ", alStr(pfx)))
 	} else {
 		guard := func() any { if (alLen(pfx) > 0) { return alCat("ALIEN_FFI_", alCat(xaFfiUpperAscii(pfx), "_EXPORTS_H")) }; return "ALIEN_FFI_EXPORTS_H" }()
+		cbR1 := xaFfiCollectCbTypedefsDecls(externs, pfx, map[any]any{}, 0, nil)
+		cbR2 := xaFfiCollectCbTypedefsDecls(exports, pfx, nth(0, cbR1), nth(1, cbR1), nth(2, cbR1))
+		cbMap := nth(0, cbR2)
+		cbLines := reverse(nth(2, cbR2))
+		cbSec := func() any { if (cbLines == nil) { return "" }; return alCat("/* Callback function-pointer typedefs */\n", alCat(xaFfiJoinStrs(cbLines, ""), "\n")) }()
 		hdr := xaFfiJoinStrs(
 			[]any{
 				"/* Auto-generated by Alien (--emit-header). Do not edit by hand.\n",
@@ -993,29 +1928,204 @@ func xaFfiEmitHeader(exports any, libPfx any) any {
 			},
 			"",
 		)
-		body := func() any { if (exports == nil) { return "" }; return alCat("/* User-exported Alien functions (export-c) */\n", alCat(xaFfiEmitExportsLoop(exports, ""), "\n")) }()
+		body := func() any { if (exports == nil) { return "" }; return alCat("/* User-exported Alien functions (export-c) */\n", alCat(xaFfiEmitExportsLoopCb(exports, cbMap, ""), "\n")) }()
 		ftr := alCat("#ifdef __cplusplus\n}\n#endif\n\n#endif /* ", alCat(guard, " */\n"))
-		return xaFfiJoinStrs([]any{hdr, incs, life, body, ftr}, "")
+		return xaFfiJoinStrs([]any{hdr, incs, cbSec, life, body, ftr}, "")
 	}
 }
 
-// Wave 0 interface helper: report whether an FFI type AST represents a structured (c-fn ...) callback type.
+// Emit a deterministic, C99/C++-compatible header declaring the 5 lifecycle exports and every `(export-c ...)` entry.
+func xaFfiEmitHeader(exports any, libPfx any) any {
+	return xaFfiEmitHeaderExt(exports, nil, libPfx)
+}
+
+// Report whether an FFI type AST represents a structured `(c-fn ...)` callback type.
 func xaFfiCFnTyP(fty any) any {
 	return (pairp(fty) && alEqual(alHead(fty), alSym("c-fn")))
 }
 
-// Wave 0 interface helper: classify FFI parameter list into ABI register/stack slots for target td.
+// Extract the FFI type from a parameter entry of the form `(name . ty)`, `(name ty)`, or bare `ty`.
+func xaFfiParamTyOf(p any) any {
+	if alTruthy(xaFfiCFnTyP(p)) {
+		return p
+	} else if stringp(p) {
+		return p
+	} else if pairp(p) {
+		d := alTail(p)
+		if (pairp(d) && (alTail(d) == nil) && (xaFfiCFnTyP(d) == nil)) {
+			return alHead(d)
+		} else {
+			return d
+		}
+	} else {
+		return alStr(p)
+	}
+}
+
+// Return the natural C ABI scalar byte size for an FFI boundary type (`bool`=1, `i32`/`u32`/`f32`=4, 64-bit/ptr/`c-fn`=8).
+func xaFfiTypeSize(ty any) any {
+	if alTruthy(xaFfiCFnTyP(ty)) {
+		return 8
+	} else if alEqual(ty, "bool") {
+		return 1
+	} else if (alEqual(ty, "i32") || alEqual(ty, "u32") || alEqual(ty, "f32")) {
+		return 4
+	} else {
+		return 8
+	}
+}
+
+// Round non-negative byte offset `off` up to the next multiple of power-of-two `align`.
+func xaFfiAlignUp(off any, align any) any {
+	if (align <= 1) {
+		return off
+	} else {
+		rem := (off & alWrap((align - 1)))
+		if (rem == 0) {
+			return off
+		} else {
+			return alWrap((off + alWrap((align - rem))))
+		}
+	}
+}
+
+// Classify Win64 x86-64 arguments: single positional slot 0..3 in regs, 4..15 at `[rsp + 32 + (slot - 4)*8]`.
+func xaFfiClassifyWin64Loop(ps any, idx any, acc any) any {
+	if (ps == nil) {
+		return reverse(acc)
+	} else {
+		ty := xaFfiParamTyOf(alHead(ps))
+		sz := xaFfiTypeSize(ty)
+		cls := func() any { if (idx < 4) { return func() any { if alTruthy(xaFfiTypeIsFprP(ty)) { return "fpr" }; return "gpr" }() }; return "stack" }()
+		slot := func() any { if (idx < 4) { return idx }; return alWrap((32 + alWrap((alWrap((idx - 4)) * 8)))) }()
+		return xaFfiClassifyWin64Loop(alTail(ps), alWrap((idx + 1)), alCons([]any{idx, cls, slot, sz}, acc))
+	}
+}
+
+// Classify independent-counter 8-byte-stack ABI arguments (SysV x86-64 with max-gpr=6; Linux AAPCS64 with max-gpr=8).
+func xaFfiClassifyIndep8Loop(ps any, idx any, gpr any, fpr any, stkOff any, maxGpr any, acc any) any {
+	if (ps == nil) {
+		return reverse(acc)
+	} else {
+		ty := xaFfiParamTyOf(alHead(ps))
+		sz := xaFfiTypeSize(ty)
+		isFpr := xaFfiTypeIsFprP(ty)
+		if (alTruthy(isFpr) && (fpr < 8)) {
+			return xaFfiClassifyIndep8Loop(
+				alTail(ps),
+				alWrap((idx + 1)),
+				gpr,
+				alWrap((fpr + 1)),
+				stkOff,
+				maxGpr,
+				alCons([]any{idx, "fpr", fpr, sz}, acc),
+			)
+		} else if ((isFpr == nil) && (gpr < maxGpr)) {
+			return xaFfiClassifyIndep8Loop(
+				alTail(ps),
+				alWrap((idx + 1)),
+				alWrap((gpr + 1)),
+				fpr,
+				stkOff,
+				maxGpr,
+				alCons([]any{idx, "gpr", gpr, sz}, acc),
+			)
+		} else {
+			return xaFfiClassifyIndep8Loop(
+				alTail(ps),
+				alWrap((idx + 1)),
+				gpr,
+				fpr,
+				alWrap((stkOff + 8)),
+				maxGpr,
+				alCons([]any{idx, "stack", stkOff, sz}, acc),
+			)
+		}
+	}
+}
+
+// Classify Apple arm64 (AAPCS64-Darwin) arguments: packed naturally-aligned fixed stack args, 8-byte variadic stack slots.
+func xaFfiClassifyAppleA64Loop(ps any, idx any, gpr any, fpr any, stkOff any, nfixed any, acc any) any {
+	if (ps == nil) {
+		return reverse(acc)
+	} else {
+		ty := xaFfiParamTyOf(alHead(ps))
+		sz := xaFfiTypeSize(ty)
+		isFpr := xaFfiTypeIsFprP(ty)
+		isVar := ((nfixed > 0) && (idx >= nfixed))
+		if alTruthy(isVar) {
+			off := xaFfiAlignUp(stkOff, 8)
+			return xaFfiClassifyAppleA64Loop(
+				alTail(ps),
+				alWrap((idx + 1)),
+				gpr,
+				fpr,
+				alWrap((off + 8)),
+				nfixed,
+				alCons([]any{idx, "stack", off, 8}, acc),
+			)
+		} else if (alTruthy(isFpr) && (fpr < 8)) {
+			return xaFfiClassifyAppleA64Loop(
+				alTail(ps),
+				alWrap((idx + 1)),
+				gpr,
+				alWrap((fpr + 1)),
+				stkOff,
+				nfixed,
+				alCons([]any{idx, "fpr", fpr, sz}, acc),
+			)
+		} else if ((isFpr == nil) && (gpr < 8)) {
+			return xaFfiClassifyAppleA64Loop(
+				alTail(ps),
+				alWrap((idx + 1)),
+				alWrap((gpr + 1)),
+				fpr,
+				stkOff,
+				nfixed,
+				alCons([]any{idx, "gpr", gpr, sz}, acc),
+			)
+		} else {
+			off := xaFfiAlignUp(stkOff, sz)
+			return xaFfiClassifyAppleA64Loop(
+				alTail(ps),
+				alWrap((idx + 1)),
+				gpr,
+				fpr,
+				alWrap((off + sz)),
+				nfixed,
+				alCons([]any{idx, "stack", off, sz}, acc),
+			)
+		}
+	}
+}
+
+// Classify FFI parameter list into `(list param-index class slot size)` entries for target descriptor `td` and `nfixed`.
 func xaFfiClassifyArgs(params any, td any, nfixed any) any {
-	return nil
+	nf := func() any { if (numberp(nfixed) && (nfixed > 0)) { return nfixed }; return 0 }()
+	if alTruthy(xaTgtWin64AbiP(td)) {
+		return xaFfiClassifyWin64Loop(params, 0, nil)
+	} else if alTruthy(xaTgtX64P(td)) {
+		return xaFfiClassifyIndep8Loop(params, 0, 0, 0, 0, 6, nil)
+	} else if (alTruthy(xaTgtA64P(td)) && alTruthy(xaTgtAppleP(td))) {
+		return xaFfiClassifyAppleA64Loop(params, 0, 0, 0, 0, nf, nil)
+	} else {
+		return xaFfiClassifyIndep8Loop(params, 0, 0, 0, 0, 8, nil)
+	}
 }
 
-// Wave 0 interface helper: emit a Clang/Swift module.modulemap referencing hdr-file.
+// Emit a validated Clang/Swift `module.modulemap` referencing `hdr-file` for module `mod-name`.
 func xaFfiEmitModulemap(modName any, hdrFile any) any {
-	return alCat("module ", alCat(modName, alCat(" {\n  header \"", alCat(hdrFile, "\"\n  export *\n}\n"))))
+	if (xaFfiCIdentP(modName) == nil) {
+		panic(alCat("FFI error: invalid modulemap module name: ", alStr(modName)))
+	} else if ((stringp(hdrFile) == nil) || (alLen(hdrFile) == 0)) {
+		panic("FFI error: modulemap header path must be a non-empty string")
+	} else {
+		return alCat("module ", alCat(modName, alCat(" {\n  header \"", alCat(hdrFile, "\"\n  export *\n}\n"))))
+	}
 }
 
-// Wave 0 interface helper: collect static ffi-callback descriptors recorded in cmod (Wave 1 W2 populates).
+// Collect static `ffi-callback` descriptors `(list cb-label alien-fn-name ((name ty) ...) ret-ty)` recorded in `cmod`.
 func xaFfiCollectCallbacks(cmod any) any {
-	return nil
+	return xaFfiCbDescsFrozen(alHead(xaFfiCollectCallbacksFull(cmod)), nil)
 }
 

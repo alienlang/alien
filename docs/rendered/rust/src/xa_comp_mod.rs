@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 884 fns, 0 structs | 107 effectful]
+// [Alien pure view (rust) | 903 fns, 0 structs | 108 effectful]
 // effects: sys-exec=2, xa-jit-call=3, io=5
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -18091,7 +18091,18 @@ pub fn xa_obj_export_c_syms(exps: Val, acc: Val) -> Val {
     }
 }
 
-/// Prepare a cmod for multi-target --out-obj compilation with mt-opts attached and export-c roots preserved.
+/// Extract lowercased Alien function names from static ffi-callback descriptors for tree-shaker rooting.
+pub fn xa_obj_cb_fn_names(cbs: Val, acc: Val) -> Val {
+    if cbs.is_none() {
+        reverse(acc)
+    } else {
+        let afn = string_downcase((nth(1, head(cbs))).to_string());
+        xa_obj_cb_fn_names(tail(cbs), cons(afn, acc))
+    }
+}
+
+/// Prepare a cmod for multi-target --out-obj compilation with mt-opts attached and export-c, callback, and
+/// standalone C-main entry (`xa-cli-main`/`main` outside --lib) roots preserved.
 // !caps: (!jit !try)
 pub fn xa_air_prep_cmod_mt(forms: Val, caps_str: Val, shk: Val, o2: Val, contracts: Val, tc_mode: Val, mt_opts: Val) -> Val {
     let cspec = xa_parse_caps_spec(caps_str);
@@ -18116,8 +18127,15 @@ pub fn xa_air_prep_cmod_mt(forms: Val, caps_str: Val, shk: Val, o2: Val, contrac
     let mod1 = xa_scan_top_loop_pre(pforms, mod0);
     let ffi = xa_cmod_ffi(mod1);
     let exps = (if pairp(ffi) { tail(ffi) } else { None });
+    let cbs = xa_ffi_collect_callbacks(mod1);
     let exp_roots = xa_obj_export_fn_names(exps, None);
-    let std_roots = xa_append_fast(exp_roots, std_roots0);
+    let cb_roots = xa_obj_cb_fn_names(cbs, None);
+    let ent_roots = if (pairp(mt_opts) && (nth(2, mt_opts)).is_none()) {
+        vec!["xa-cli-main", "main"]
+    } else {
+        None
+    };
+    let std_roots = xa_append_fast(ent_roots, xa_append_fast(cb_roots, xa_append_fast(exp_roots, std_roots0)));
     let mod1u = xa_check_unique_mod(xa_check_fn_caps_mod(mod1, shk.is_none()));
     let mod1s = xa_air_shake_mod(mod1u, shk, std_roots, has_user_std);
     let _dead = xa_air_check_dropped_user_fns(mod1u, mod1s);
@@ -18384,16 +18402,21 @@ pub fn xa_obj_a64_compile_fns(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod: 
     }
 }
 
-/// Emit AArch64 export-c trampolines for all exports using resolved AIR function labels from fn-lbl-map.
-pub fn xa_obj_a64_emit_tramps(exps: Val, lib_pfx: Val, tgt_desc: Val, fn_lbl_map: Val, acc: Val) -> Val {
+/// Emit AArch64 export-c trampolines with explicit lib-p mode and resolved AIR function labels.
+pub fn xa_obj_a64_emit_tramps_opts(exps: Val, lib_pfx: Val, tgt_desc: Val, fn_lbl_map: Val, lib_p: Val, acc: Val) -> Val {
     if exps.is_none() {
         xa_obj_flatten_irs_rev(reverse(acc), None)
     } else {
         let d = head(exps);
         let flbl = xa_obj_resolve_fn_lbl(xa_ffi_exp_alien_fn(d), fn_lbl_map);
-        let tir = xa_be_a64_emit_export_c_tramp_lbl(d, lib_pfx, tgt_desc, flbl);
-        xa_obj_a64_emit_tramps(tail(exps), lib_pfx, tgt_desc, fn_lbl_map, cons(tir, acc))
+        let tir = xa_be_a64_emit_export_c_tramp_lbl_opts(d, lib_pfx, tgt_desc, flbl, lib_p);
+        xa_obj_a64_emit_tramps_opts(tail(exps), lib_pfx, tgt_desc, fn_lbl_map, lib_p, cons(tir, acc))
     }
+}
+
+/// Emit AArch64 export-c trampolines for all exports using resolved AIR function labels from fn-lbl-map.
+pub fn xa_obj_a64_emit_tramps(exps: Val, lib_pfx: Val, tgt_desc: Val, fn_lbl_map: Val, acc: Val) -> Val {
+    xa_obj_a64_emit_tramps_opts(exps, lib_pfx, tgt_desc, fn_lbl_map, true, acc)
 }
 
 /// Strip Linux-only rt_clone_thread (containing svc 0 and msr-tpidr) from xa-be-a64-tramp-core-ir on Apple targets.
@@ -18422,6 +18445,36 @@ pub fn xa_obj_a64_rt_tramps(apple_p: Val) -> Val {
     xa_append_fast(core, xa_append_fast(xa_be_a64_tramp_try_ir(), xa_be_a64_tramp_sb_ir()))
 }
 
+/// Convert frozen callback param descriptors `(name ty)` to dotted `(name . ty)` pairs for x86-64 trampolines.
+pub fn xa_obj_norm_cb_params_loop(ps: Val, acc: Val) -> Val {
+    if ps.is_none() {
+        reverse(acc)
+    } else {
+        let p = head(ps);
+        let pair = (if (!pairp(p)) { cons("a", p) } else { (if (pairp(tail(p)) && tail(tail(p)).is_none()) { cons(head(p), head(tail(p))) } else { p }) });
+        xa_obj_norm_cb_params_loop(tail(ps), cons(pair, acc))
+    }
+}
+
+/// Normalize frozen `xa-ffi-collect-callbacks` descriptors so `xa-be-x64-emit-callback-tramps` receives `(name . ty)` params.
+pub fn xa_obj_norm_cbs_for_x64_loop(cbs: Val, acc: Val) -> Val {
+    if cbs.is_none() {
+        reverse(acc)
+    } else {
+        let cb = head(cbs);
+        xa_obj_norm_cbs_for_x64_loop(tail(cbs), cons(vec![nth(0, cb), nth(1, cb), xa_obj_norm_cb_params_loop(nth(2, cb), None), nth(3, cb)], acc))
+    }
+}
+
+/// Emit minimal standalone `rt_lib_enter` stub for x86-64 non-`--lib` objects that define `ffi-callback` thunks.
+pub fn xa_obj_x64_standalone_cb_enter_ir(tc_r15_p: Val) -> Val {
+    if al_truthy(tc_r15_p) {
+        vec![vec![0, "rt_lib_enter"], vec![1, 0, 15], vec![21]]
+    } else {
+        vec![vec![0, "rt_lib_enter"], vec![70, 0, 0], vec![1, 2, 0], vec![21]]
+    }
+}
+
 /// Emit x86-64 relocatable ELF64 or PE/COFF .obj bytes from prepared cmod, user lmod, and target options.
 pub fn xa_obj_finish_x64(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, data_map: Val, lib_p: Val, lib_pfx: Val, exps: Val, exts: Val, tgt_desc: Val) -> Val {
     let tc_r15_p = (if (!tgt_desc.is_none()) { xa_tgt_tc_r15_p(tgt_desc) } else { None });
@@ -18430,7 +18483,8 @@ pub fn xa_obj_finish_x64(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, da
     let bclo_tbl = xa_air_rt_bclo_table();
     let bclo_refs0 = xa_air_rt_collect_bclo_refs(lmod, cmod0);
     let bclo_flbls = xa_be_a64_collect_bclo_flbls(bclo_refs0, bclo_tbl, None);
-    let has_ffi = ((!exps.is_none()) || (!exts.is_none()));
+    let cbs = xa_ffi_collect_callbacks(cmod0);
+    let has_ffi = ((!exps.is_none()) || ((!exts.is_none()) || (!cbs.is_none())));
     let extra_roots = xa_obj_rt_extra_roots(lib_p, has_ffi, bclo_flbls);
     let rt_pr = xa_air_rt_shaken_mod_and_lbl_map_opts(tgt_desc, lmod, extra_roots, None);
     let rt_mod = head(rt_pr);
@@ -18454,7 +18508,12 @@ pub fn xa_obj_finish_x64(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, da
     let t2 = xa_air_m4b_tramp_par_sb_ir_opts(t1, tc_r15_p);
     let tramp_ir = reverse(xa_air_m4b_tramp_shani_ir(t2));
     let exp_ir = xa_obj_x64_emit_tramps_td(exps, lib_pfx, tgt_desc, fn_lbl_map, None);
-    let cb_ir = xa_be_x64_emit_callback_tramps(xa_ffi_collect_callbacks(cmod0), tgt_desc, fn_lbl_map);
+    let cb_ir = xa_be_x64_emit_callback_tramps(xa_obj_norm_cbs_for_x64_loop(cbs, None), tgt_desc, fn_lbl_map);
+    let cb_enter_ir = if ((!al_truthy(lib_p)) && pairp(cbs)) {
+        xa_obj_x64_standalone_cb_enter_ir(tc_r15_p)
+    } else {
+        None
+    };
     let entry_ir = if al_truthy(lib_p) {
         xa_be_x64_emit_lib_lifecycle_wrappers_td(lib_pfx, tgt_desc)
     } else {
@@ -18462,6 +18521,7 @@ pub fn xa_obj_finish_x64(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, da
     };
     let code_all = xa_obj_flatten_irs_rev(vec![
         entry_ir,
+        cb_enter_ir,
         exp_ir,
         cb_ir,
         tramp_ir,
@@ -18509,7 +18569,8 @@ pub fn xa_obj_finish_a64(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, da
     let bclo_tbl = xa_air_rt_bclo_table();
     let bclo_refs0 = xa_air_rt_collect_bclo_refs(lmod, cmod0);
     let bclo_flbls = xa_be_a64_collect_bclo_flbls(bclo_refs0, bclo_tbl, None);
-    let has_ffi = ((!exps.is_none()) || (!exts.is_none()));
+    let cbs = xa_ffi_collect_callbacks(cmod0);
+    let has_ffi = ((!exps.is_none()) || ((!exts.is_none()) || (!cbs.is_none())));
     let extra_roots = xa_obj_rt_extra_roots(lib_p, has_ffi, bclo_flbls);
     let rt_pr = xa_air_rt_shaken_mod_and_lbl_map_opts(tgt_desc, lmod, extra_roots, None);
     let rt_mod = head(rt_pr);
@@ -18530,11 +18591,13 @@ pub fn xa_obj_finish_a64(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, da
     let init_ir = tail(ipr);
     let bclo_refs = xa_be_a64_merge_bclos(bclo_refs1, xa_air_rt_collect_bclo_refs(None, modf));
     let tramp_ir = xa_obj_a64_rt_tramps(apple_p);
-    let exp_ir = xa_obj_a64_emit_tramps(exps, lib_pfx, tgt_desc, fn_lbl_map, None);
+    let exp_ir = xa_obj_a64_emit_tramps_opts(exps, lib_pfx, tgt_desc, fn_lbl_map, lib_p, None);
+    let cb_ir = xa_be_a64_emit_callback_tramps(cbs, lib_p, tgt_desc, fn_lbl_map);
     let entry_ir = (if al_truthy(lib_p) { xa_be_a64_emit_lib_lifecycle_wrappers(lib_pfx) } else { (if al_truthy(apple_p) { xa_be_a64_emit_darwin_main(xa_obj_pick_entry_lbl(fn_lbl_map), tgt_desc) } else { xa_be_a64_emit_linux_c_main(xa_obj_pick_entry_lbl(fn_lbl_map)) }) });
     let code_all = xa_obj_flatten_irs_rev(vec![
         entry_ir,
         exp_ir,
+        cb_ir,
         tramp_ir,
         xa_obj_flatten_irs_rev(rt_irs, None),
         xa_obj_flatten_irs_rev(u_irs, None),
@@ -18564,12 +18627,162 @@ pub fn xa_obj_finish_a64(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, da
     }
 }
 
-/// End-to-end multi-target object compiler: frontend -> FFI validation -> optional C99 header -> AIR-L -> live RT -> .o file.
+/// Find the last '/' index in path string s, or -1 if none.
+pub fn xa_obj_last_slash_loop(s: Val, i: Val, last: Val) -> Val {
+    if (i >= s.len()) {
+        last
+    } else {
+        xa_obj_last_slash_loop(s, al_wrap((i + 1)), (if (al_at(s, i) == 47) { i } else { last }))
+    }
+}
+
+/// Return the filename basename component of a POSIX path.
+pub fn xa_obj_path_basename(p: Val) -> Val {
+    let idx = xa_obj_last_slash_loop(p, 0, -1);
+    if (idx < 0) {
+        p
+    } else {
+        (&p[al_wrap((idx + 1))..p.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+    }
+}
+
+/// Strip trailing underscores from an identifier string for Clang module naming.
+pub fn xa_obj_strip_trail_us(s: Val) -> Val {
+    let n = s.len();
+    if ((n > 0) && (al_at(s, al_wrap((n - 1))) == 95)) {
+        xa_obj_strip_trail_us((&s[0..al_wrap((n - 1))] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
+    } else {
+        s
+    }
+}
+
+/// Sanitize a filename stem into a valid Clang/Swift module identifier.
+pub fn xa_obj_sanitize_modname_loop(s: Val, i: Val, n: Val, acc: Val) -> Val {
+    if (i >= n) {
+        acc
+    } else {
+        let c = al_at(s, i);
+        if (c == 46) {
+            acc
+        } else if (((c >= 65) && (c <= 90)) || ((c >= 97) && (c <= 122)) || ((c >= 48) && (c <= 57)) || (c == 95)) {
+            xa_obj_sanitize_modname_loop(s, al_wrap((i + 1)), n, concat(acc, (&s[i..al_wrap((i + 1))] /* approximate: byte-string sub, panics off a UTF-8 boundary */)))
+        } else {
+            xa_obj_sanitize_modname_loop(s, al_wrap((i + 1)), n, concat(acc, "_"))
+        }
+    }
+}
+
+/// Split a POSIX path into its non-empty, non-"." components (acc is the reversed component list so far).
+pub fn xa_obj_path_comps_loop(p: Val, i: Val, seg: Val, acc: Val) -> Val {
+    if (i >= p.len()) {
+        let c = (&p[seg..i] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+        reverse((if ((c.len() == 0) || (c == ".")) { acc } else { cons(c, acc) }))
+    } else if (al_at(p, i) == 47) {
+        let c = (&p[seg..i] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+        xa_obj_path_comps_loop(p, al_wrap((i + 1)), al_wrap((i + 1)), (if ((c.len() == 0) || (c == ".")) { acc } else { cons(c, acc) }))
+    } else {
+        xa_obj_path_comps_loop(p, al_wrap((i + 1)), seg, acc)
+    }
+}
+
+/// Drop the common leading components of two component lists, returning (rest-a . rest-b).
+pub fn xa_obj_drop_common(a: Val, b: Val) -> Val {
+    if (pairp(a) && pairp(b) && (head(a) == head(b))) {
+        xa_obj_drop_common(tail(a), tail(b))
+    } else {
+        cons(a, b)
+    }
+}
+
+/// Prepend one "../" per remaining modulemap-directory component onto the header suffix.
+pub fn xa_obj_dotdot_loop(n: Val, acc: Val) -> Val {
+    if (n <= 0) {
+        acc
+    } else {
+        xa_obj_dotdot_loop(al_wrap((n - 1)), concat("../", acc))
+    }
+}
+
+/// Join path components with "/".
+pub fn xa_obj_join_comps(cs: Val, acc: Val) -> Val {
+    if cs.is_none() {
+        acc
+    } else if (acc.len() == 0) {
+        xa_obj_join_comps(tail(cs), head(cs))
+    } else {
+        xa_obj_join_comps(tail(cs), concat(acc, concat("/", head(cs))))
+    }
+}
+
+/// Return t when string s starts with "/".
+pub fn xa_obj_abs_path_p(s: Val) -> Val {
+    ((s.len() > 0) && (al_at(s, 0) == 47))
+}
+
+/// Path of the header as written inside module.modulemap: relative to the modulemap's directory when both
+/// paths share an anchor (both absolute or both relative, no ".." below the common prefix), else hdr-path verbatim.
+pub fn xa_obj_modmap_hdr_ref(modmap_path: Val, hdr_path: Val) -> Val {
+    let mm_dir = xa_obj_path_comps_loop(modmap_path, 0, 0, None);
+    let mm_dir1 = (if pairp(mm_dir) { reverse(tail(reverse(mm_dir))) } else { None });
+    let hc = xa_obj_path_comps_loop(hdr_path, 0, 0, None);
+    let same_anchor = al_eq(xa_obj_abs_path_p(modmap_path), xa_obj_abs_path_p(hdr_path));
+    let pr = xa_obj_drop_common(mm_dir1, hc);
+    let up = head(pr);
+    if (al_truthy(same_anchor) &&
+        (!(al_truthy(xa_sb_has_p("..", xa_obj_list_to_set(up, HashMap::new()))))) &&
+        pairp(tail(pr))) {
+        xa_obj_dotdot_loop(xa_list_len(up), xa_obj_join_comps(tail(pr), ""))
+    } else {
+        hdr_path
+    }
+}
+
+/// Build a membership set from a string list.
+pub fn xa_obj_list_to_set(xs: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        acc
+    } else {
+        xa_obj_list_to_set(tail(xs), xa_sb_put(head(xs), true, acc))
+    }
+}
+
+/// Return t when s is a non-empty identifier not starting with a digit (valid Clang/Swift module name).
+pub fn xa_obj_modname_ok_p(s: Val) -> Val {
+    ((s.len() > 0) && (!((al_at(s, 0) >= 48) && (al_at(s, 0) <= 57))))
+}
+
+/// Derive the modulemap module name from the header file stem (Foo.h -> Foo), else lib-pfx, else AlienModule.
+pub fn xa_obj_modmap_name(lib_pfx: Val, hdr_path: Val) -> Val {
+    let b = xa_obj_path_basename(hdr_path);
+    let s0 = xa_obj_sanitize_modname_loop(b, 0, b.len(), "");
+    let p0 = (if stringp(lib_pfx) { xa_obj_strip_trail_us(lib_pfx) } else { "" });
+    if al_truthy(xa_obj_modname_ok_p(s0)) {
+        s0
+    } else if al_truthy(xa_obj_modname_ok_p(p0)) {
+        p0
+    } else {
+        "AlienModule"
+    }
+}
+
+/// End-to-end multi-target object compiler with optional C99 header and Clang/Swift modulemap emission.
 // !caps: (!io !fs !try !jit)
-pub fn xa_compile_air_obj(forms: Val, tgt_desc: Val, out_obj_path: Val, lib_p: Val, lib_pfx: Val, hdr_path: Val, minos: Val, sdk: Val, caps_str: Val, shk: Val, o2: Val, contracts: Val, tc_mode: Val) -> Val {
+pub fn xa_compile_air_obj_opts(forms: Val, tgt_desc: Val, out_obj_path: Val, lib_p: Val, lib_pfx: Val, hdr_path: Val, modmap_path: Val, minos: Val, sdk: Val, caps_str: Val, shk: Val, o2: Val, contracts: Val, tc_mode: Val) -> Val {
     let td = (if stringp(tgt_desc) { xa_tgt_lookup(tgt_desc) } else { tgt_desc });
     let _tchk = if td.is_none() {
         panic!("{}", concat("Target error: unknown target: ", tgt_desc.to_string()))
+    } else {
+        true
+    };
+    let _ichk = if (al_truthy(xa_tgt_ios_p(td)) && (!al_truthy(lib_p))) {
+        panic!("{}", concat("Target error: ", concat(xa_tgt_name(td), " requires --lib (iOS targets are library-only)")))
+    } else {
+        true
+    };
+    let has_hdr = (stringp(hdr_path) && (hdr_path.len() > 0));
+    let has_mm = (stringp(modmap_path) && (modmap_path.len() > 0));
+    let _mchk = if (al_truthy(has_mm) && (!al_truthy(has_hdr))) {
+        panic!("{}", "Target error: --emit-modulemap requires --emit-header <path>")
     } else {
         true
     };
@@ -18579,8 +18792,19 @@ pub fn xa_compile_air_obj(forms: Val, tgt_desc: Val, out_obj_path: Val, lib_p: V
     let ffi = xa_cmod_ffi(cmod0);
     let exts = (if pairp(ffi) { head(ffi) } else { None });
     let exps = (if pairp(ffi) { tail(ffi) } else { None });
-    let _hdr = if (stringp(hdr_path) && (hdr_path.len() > 0)) {
-        write_file(hdr_path, xa_ffi_emit_header(exps, pfx))
+    let _hdr = if al_truthy(has_hdr) {
+        write_file(hdr_path, xa_ffi_emit_header_ext(exps, exts, pfx))
+    } else {
+        None
+    };
+    let _mm = if al_truthy(has_mm) {
+        write_file(
+            modmap_path,
+            xa_ffi_emit_modulemap(
+                xa_obj_modmap_name(pfx, hdr_path),
+                xa_obj_modmap_hdr_ref(modmap_path, hdr_path)
+            )
+        )
     } else {
         None
     };
@@ -18600,6 +18824,12 @@ pub fn xa_compile_air_obj(forms: Val, tgt_desc: Val, out_obj_path: Val, lib_p: V
     let obj_bytes = (if (isa == "x86-64") { xa_obj_finish_x64(cmod0p, lmod, top_fn, fn_lbl_map, data_map, lib_p, pfx, exps, exts, td) } else { (if (isa == "aarch64") { xa_obj_finish_a64(cmod0p, lmod, top_fn, fn_lbl_map, data_map, lib_p, pfx, minos, sdk, exps, exts, td) } else { (if (isa == "wasm32") { xa_be_wasm_compile_mod(cmod0p, lmod, top_fn, fn_lbl_map, data_map, lib_p, pfx, exps, exts, td) } else { panic!("{}", concat("xa-compile-air-obj: unsupported target ISA: ", isa.to_string())) }) }) });
     xa_obj_write_file(out_obj_path, obj_bytes);
     out_obj_path
+}
+
+/// End-to-end multi-target object compiler: frontend -> FFI validation -> optional C99 header -> AIR-L -> live RT -> .o/.obj/.wasm.
+// !caps: (!io !fs !try !jit)
+pub fn xa_compile_air_obj(forms: Val, tgt_desc: Val, out_obj_path: Val, lib_p: Val, lib_pfx: Val, hdr_path: Val, minos: Val, sdk: Val, caps_str: Val, shk: Val, o2: Val, contracts: Val, tc_mode: Val) -> Val {
+    xa_compile_air_obj_opts(forms, tgt_desc, out_obj_path, lib_p, lib_pfx, hdr_path, None, minos, sdk, caps_str, shk, o2, contracts, tc_mode)
 }
 
 /// Skip argv tokens up to and including the first "--" delimiter.
@@ -18656,6 +18886,8 @@ pub fn xa_obj_cli_parse(av: Val, opts: Val) -> Val {
             xa_obj_cli_parse(tail(rest), map_put(opts, "lib-prefix", head(rest)))
         } else if (a == "--emit-header") {
             xa_obj_cli_parse(tail(rest), map_put(opts, "emit-header", head(rest)))
+        } else if (a == "--emit-modulemap") {
+            xa_obj_cli_parse(tail(rest), map_put(opts, "emit-modulemap", head(rest)))
         } else if (a == "--minos") {
             xa_obj_cli_parse(tail(rest), map_put(opts, "minos", head(rest)))
         } else if (a == "--sdk-version") {
@@ -18706,6 +18938,7 @@ pub fn xa_compile_air_obj_cli() -> Val {
     let lib_p = (!opts.get("lib").is_none());
     let lib_pfx = opts.get("lib-prefix");
     let hdr = opts.get("emit-header");
+    let modmap = opts.get("emit-modulemap");
     let minos = opts.get("minos");
     let sdk = opts.get("sdk-version");
     let caps = opts.get("caps");
@@ -18713,7 +18946,7 @@ pub fn xa_compile_air_obj_cli() -> Val {
     let o2 = (!opts.get("o2").is_none());
     let contracts = (!opts.get("contracts").is_none());
     let tc_mode = opts.get("tc");
-    xa_compile_air_obj(forms, td, out_obj, lib_p, lib_pfx, hdr, minos, sdk, caps, shk, o2, contracts, tc_mode);
+    xa_compile_air_obj_opts(forms, td, out_obj, lib_p, lib_pfx, hdr, modmap, minos, sdk, caps, shk, o2, contracts, tc_mode);
     0
 }
 
