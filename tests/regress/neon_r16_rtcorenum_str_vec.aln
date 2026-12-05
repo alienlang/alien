@@ -1,3 +1,4 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
 ;;; tests/regress/neon_r16_rtcorenum_str_vec.aln -- Regression tests for core rt_b_vec, rt_b_string_length,
 ;;; rt_b_equal, and rt_b_string_downcase fast paths across lengths, UTF-8/NUL bytes, NaN, arena, and GC64K.
 
