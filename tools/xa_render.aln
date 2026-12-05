@@ -18994,6 +18994,14 @@
     (xar-cpp-split-targs (sub ty-res 10 (len ty-res)))
     nil))
 
+;; The one template argument `T` of a `<pfx>T>` type string such as `std::vector<T>` or `std::optional<T>` (`pfx`
+;; ends in `<`), so typed literals can render their elements or payload against `T`; `nil` for any other shape.
+(def xar-cpp-single-targ (ty-res pfx)
+  (if (and (stringp ty-res) (fx> (len ty-res) (fx+ (len pfx) 1)) (string-eq-at ty-res 0 pfx))
+    (let ((targs (xar-cpp-split-targs (sub ty-res (fx- (len pfx) 1) (len ty-res)))))
+      (if (and (pairp targs) (null (cdr targs))) (car targs) nil))
+    nil))
+
 ;; Return true when `stbl` indicates we are currently emitting inside a function or lambda body (so local captures are legal).
 (def xar-cpp-in-fn-p (stbl)
   (and (not (null stbl)) (not (null (get stbl "__cpp_in_fn")))))
@@ -19379,6 +19387,16 @@
     ((pairp xs)
      (xar-cpp-render-expr-list (cdr xs) env stbl
        (cons (xar-cpp-render-expr (car xs) env stbl) acc)))
+    (t (reverse (cons (xar-cpp-render-expr xs env stbl) acc)))))
+
+;; Render typed container literal elements against element type `et`, so `nil` becomes the element's own empty value
+;; (`false` in `std::vector<bool>`, `{}` for a nested list, `std::nullopt` for `(? T)`) instead of an ill-typed `nullptr`.
+(def xar-cpp-render-typed-elems (xs et env stbl acc)
+  (cond
+    ((null xs) (reverse acc))
+    ((pairp xs)
+     (xar-cpp-render-typed-elems (cdr xs) et env stbl
+       (cons (xar-cpp-render-typed-expr (car xs) et env stbl) acc)))
     (t (reverse (cons (xar-cpp-render-expr xs env stbl) acc)))))
 
 ;; Pair alternating key/value C++20 expressions into `{k, v}` entries for a map initializer list.
@@ -19811,14 +19829,33 @@
          (xar-fmt-delim "std::make_tuple(" ")" vals "  " nil 88)))
       ((and is-pair (pairp expr) (symbolp (car expr)) (equal (str (car expr)) "cons")
             (fx= (xar-proper-list-len (cdr expr)) 2))
-       (cat rty "{" (xar-cpp-render-expr (cadr expr) env stbl) ", "
-            (xar-cpp-render-expr (car (cddr expr)) env stbl) "}"))
+       (let ((pts (xar-cpp-split-targs (sub rty-res 9 (len rty-res)))))
+         (if (and (pairp pts) (pairp (cdr pts)) (null (cddr pts)))
+           (cat rty "{" (xar-cpp-render-typed-expr (cadr expr) (car pts) env stbl) ", "
+                (xar-cpp-render-typed-expr (car (cddr expr)) (cadr pts) env stbl) "}")
+           (cat rty "{" (xar-cpp-render-expr (cadr expr) env stbl) ", "
+                (xar-cpp-render-expr (car (cddr expr)) env stbl) "}"))))
       ((and is-vec (pairp expr) (symbolp (car expr))
             (or (equal (str (car expr)) "list") (equal (str (car expr)) "vec") (equal (str (car expr)) "__xa_vec_lit")))
-       (let ((vals (xar-cpp-render-expr-list (cdr expr) env stbl nil)))
+       (let* ((et (xar-cpp-single-targ rty-res "std::vector<"))
+              (vals (if (stringp et)
+                      (xar-cpp-render-typed-elems (cdr expr) et env stbl nil)
+                      (xar-cpp-render-expr-list (cdr expr) env stbl nil))))
          (if (null vals)
            (cat rty "{}")
            (xar-fmt-delim (cat rty "{") "}" vals "  " t 88))))
+      ((and is-vec (pairp expr) (symbolp (car expr)) (equal (str (car expr)) "cons")
+            (fx= (xar-proper-list-len (cdr expr)) 2) (stringp (xar-cpp-single-targ rty-res "std::vector<")))
+       (let* ((et (xar-cpp-single-targ rty-res "std::vector<"))
+              (hd-s (xar-cpp-render-typed-expr (cadr expr) et env stbl))
+              (tl-s (xar-cpp-render-typed-expr (car (cddr expr)) rty env stbl)))
+         (cat "al_cons(" (if (equal hd-s "{}") (cat et "{}") hd-s) ", "
+              (if (equal tl-s "{}") (cat rty "{}") tl-s) ")")))
+      ((and is-opt (pairp expr) (symbolp (car expr))
+            (or (equal (str (car expr)) "list") (equal (str (car expr)) "vec") (equal (str (car expr)) "__xa_vec_lit")
+                (equal (str (car expr)) "cons"))
+            (stringp (xar-cpp-single-targ rty-res "std::optional<")))
+       (xar-cpp-render-typed-expr expr (xar-cpp-single-targ rty-res "std::optional<") env stbl))
       ((and (equal rty-res "std::string") (pairp expr) (symbolp (car expr))
             (equal (str (car expr)) "if") (fx>= (xar-proper-list-len (cdr expr)) 2))
        (let* ((args (cdr expr))
@@ -20015,7 +20052,7 @@
       ((and (equal hn "string-ref") (fx= n 2))
        (cat "al_string_ref(" (xar-cpp-render-expr (car args) env stbl) ", " (xar-cpp-render-expr (cadr args) env stbl) ")"))
       ((and (equal hn "nth") (fx= n 2))
-       (xar-cpp-render-index-call "al_nth" (car args) (cadr args) env stbl))
+       (cat "al_nth(" (xar-cpp-render-expr (cadr args) env stbl) ", " (xar-cpp-render-expr (car args) env stbl) ")"))
       ((and (or (equal hn "vec-ref") (equal hn "pvec-ref") (equal hn "xa-pvec-ref") (equal hn "i64-vec-ref")
                 (equal hn "f64-vec-ref") (equal hn "f32-vec-ref") (equal hn "i32-vec-ref") (equal hn "u8-vec-ref"))
             (fx= n 2))
@@ -23327,7 +23364,16 @@
            "}\n")
       "")
     (if (has used "al_nth")
-      "template <typename C, typename I> inline auto al_nth(const C& c, const I& i) { return al_at(c, i); }\n"
+      (cat "template <typename C, typename I> inline auto al_nth(const C& c, const I& i) {\n"
+           "  using D = std::decay_t<C>;\n"
+           "  if constexpr (!std::is_same_v<D, std::string> && !std::is_same_v<D, std::string_view> &&\n"
+           "                requires { c.size(); c[std::size_t{0}]; typename D::value_type; }) {\n"
+           "    using E = typename D::value_type;\n"
+           "    const int64_t k = al_int(i);\n"
+           "    if (k < 0 || k >= static_cast<int64_t>(c.size())) return E{};\n"
+           "    return static_cast<E>(c[static_cast<std::size_t>(k)]);\n"
+           "  } else return al_at(c, i);\n"
+           "}\n")
       "")
     (if (has used "al_vec_ref")
       "template <typename C, typename I> inline auto al_vec_ref(const C& c, const I& i) { return al_at(c, i); }\n"
@@ -23933,7 +23979,8 @@
     (bind (_fs has-ty ty) (xar-split-typed-item (car fields))
       (xar-cpp-extract-field-tys (cdr fields) (cons (if has-ty ty nil) acc)))))
 
-;; Register `<struct>-<field>` accessor mappings (and boxed field flags for `->` access) in `stbl`.
+;; Register `<struct>-<field>` accessor mappings (and boxed field flags for `->` access) in `stbl`, listing accessors of
+;; `(list T)` fields in `__cpp_fn_list` so their empty-list results test falsy like any other static list.
 (def xar-cpp-prescan-struct-accs (mod-pfx slow fields box-set kw stbl)
   (if (not (pairp fields))
     stbl
@@ -23955,8 +24002,15 @@
              (s2 (if is-bx
                    (let ((bx0 (get s1 "__cpp_acc_boxed")))
                      (put s1 "__cpp_acc_boxed" (put (if (null bx0) (map) bx0) akey t)))
-                   s1)))
-        (xar-cpp-prescan-struct-accs mod-pfx slow (cdr fields) box-set kw s2)))))
+                   s1))
+             (menv (if (null mod-pfx)
+                     (xar-cpp-env-empty s2)
+                     (xar-env-with-mod (xar-cpp-env-empty s2) mod-pfx (map) (map))))
+             (s3 (if (and has-ty (xar-cpp-alien-ty-is-list-p ty menv s2))
+                   (let ((lm0 (get s2 "__cpp_fn_list")))
+                     (put s2 "__cpp_fn_list" (put (if (null lm0) (map) lm0) akey t)))
+                   s2)))
+        (xar-cpp-prescan-struct-accs mod-pfx slow (cdr fields) box-set kw s3)))))
 
 ;; Register a qualified predicate entry `(cons mod-pfx pshort)` under `pkey` in `stbl["__cpp_preds"]`.
 (def xar-cpp-put-pred (pkey mod-pfx pshort stbl)

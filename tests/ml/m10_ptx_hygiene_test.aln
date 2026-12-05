@@ -1,8 +1,8 @@
 ;;; tests/ml/m10_ptx_hygiene_test.aln -- Built-in CUDA PTX 0-spill, --strict-types, and lib/exp/ml hygiene gate
 ;;; Pure-Alien (zero Python) verification suite checking:
 ;;;   1. Zero non-comment `!dyn` and zero UTF-8 em dashes across all `lib/exp/ml/*.aln`
-;;;   2. Dynamic discovery of all `static const char RT_CUDA_*_PTX[]` modules in `ext/ml/rt_*.h`,
-;;;      faithful C11 preprocessor extraction, kernel count check, and `ptxas` sm_80/sm_90 0-spill check.
+;;;   2. Dynamic discovery of all `static const char RT_CUDA_*_PTX[]` modules in `ext/ml/rt_*.h` plus the 15 JIT-generated
+;;;      paged-attention decode variants, faithful C11 extraction, kernel count check, and `ptxas` sm_80/sm_90 0-spill check.
 ;;;   3. Wave-T9A `--strict-types --caps none` regression gate on all 12 pure foundational ML modules.
 ;;; Run from repo root:
 ;;;   build/alien -O1 --lib-dir lib --file tests/ml/m10_ptx_hygiene_test.aln --run main
@@ -150,7 +150,16 @@
       (format-dump-calls (cdr syms)
                          (cons (cat "  dump_one(d, \"" sym "\", " sym ");") acc)))))
 
-;; Build the C11 extractor source that includes ext/ml/alien_ml_rt.c and writes each compiled PTX module.
+;; Names of the paged-attention decode modules rt_pa_ensure_decode JIT-generates (f32/bf16 x head dim 64/128 x GQA
+;; group 1/2/4/8, minus f32 d128 g8, which rt_pa_gen_decode_ptx rejects); no static RT_CUDA_*_PTX array holds them.
+(def- paged-decode-modules () -> (list str)
+  (list "PA_DECODE_f32_D64_G1" "PA_DECODE_f32_D64_G2" "PA_DECODE_f32_D64_G4" "PA_DECODE_f32_D64_G8"
+        "PA_DECODE_f32_D128_G1" "PA_DECODE_f32_D128_G2" "PA_DECODE_f32_D128_G4"
+        "PA_DECODE_bf16_D64_G1" "PA_DECODE_bf16_D64_G2" "PA_DECODE_bf16_D64_G4" "PA_DECODE_bf16_D64_G8"
+        "PA_DECODE_bf16_D128_G1" "PA_DECODE_bf16_D128_G2" "PA_DECODE_bf16_D128_G4" "PA_DECODE_bf16_D128_G8"))
+
+;; Build the C11 extractor source that includes ext/ml/alien_ml_rt.c and writes each compiled PTX module, plus every
+;; paged-attention decode variant generated the way rt_pa_ensure_decode does (MMA generator for bf16 with group 8).
 (def- build-dumper-c-src ((syms (list str))) -> str
   (cat "#define main alien_ml_rt_disabled_main\n"
        "#include \"alien_ml_rt.c\"\n"
@@ -163,10 +172,27 @@
        "  fwrite(ptx, 1, strlen(ptx), f);\n"
        "  fclose(f);\n"
        "}\n\n"
+       "static void dump_paged_decode(const char *dir) {\n"
+       "  static const int ds[2] = {64, 128};\n"
+       "  for (int bf = 0; bf < 2; ++bf)\n"
+       "    for (int di = 0; di < 2; ++di)\n"
+       "      for (int gc = 1; gc <= 8; gc *= 2) {\n"
+       "        if (!bf && ds[di] == 128 && gc > 4) continue;\n"
+       "        RtPaBuf b = { NULL, 0, 0, false };\n"
+       "        bool ok = (bf && gc == 8) ? rt_pa_gen_decode_mma_ptx(&b, ds[di], true)\n"
+       "                                  : rt_pa_gen_decode_ptx(&b, bf, ds[di], gc, true);\n"
+       "        if (!ok || b.oom || !b.p) { fprintf(stderr, \"paged decode PTX generation failed: bf16=%d D=%d GC=%d\\n\", bf, ds[di], gc); exit(1); }\n"
+       "        char name[64];\n"
+       "        snprintf(name, sizeof(name), \"PA_DECODE_%s_D%d_G%d\", bf ? \"bf16\" : \"f32\", ds[di], gc);\n"
+       "        dump_one(dir, name, b.p);\n"
+       "        free(b.p);\n"
+       "      }\n"
+       "}\n\n"
        "int main(int argc, char **argv) {\n"
        "  if (argc < 2) return 2;\n"
        "  const char *d = argv[1];\n"
        (format-dump-calls syms nil) "\n"
+       "  dump_paged_decode(d);\n"
        "  return 0;\n"
        "}\n"))
 
@@ -268,13 +294,16 @@
                             (error (cat "dump_ptx execution failed: " (at run 2)))
                             nil))
                         (let* ((ptxas (find-ptxas-exe))
-                               (tot-k (verify-dumped-modules td syms ptxas 0)))
-                          (assert-true "built-in PTX total kernels >= 174" (fx>= tot-k 174))
+                               (gen (paged-decode-modules))
+                               (tot-k (verify-dumped-modules td (append syms gen) ptxas 0))
+                               (n-all (fx+ n-syms (length gen))))
+                          (assert-true "built-in + generated PTX total kernels >= 189" (fx>= tot-k 189))
                           (if (null ptxas)
                             (print (cat "[SKIP] gate2_builtin_ptx: ptxas not found (extracted "
-                                        (str n-syms) " modules / " (str tot-k) " kernels)"))
-                            (print (cat "[PASS] gate2_builtin_ptx: " (str n-syms) " modules, "
-                                        (str tot-k) " kernels (sm_80 & sm_90 0 B spill)")))
+                                        (str n-all) " modules / " (str tot-k) " kernels)"))
+                            (print (cat "[PASS] gate2_builtin_ptx: " (str n-syms) " static + " (str (length gen))
+                                        " generated paged-decode modules, " (str tot-k)
+                                        " kernels (sm_80 & sm_90 0 B spill)")))
                           t)))))
                (_rm (sh/rm-rf td)))
           (if (eq (at r 0) 'ok)

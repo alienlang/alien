@@ -2128,23 +2128,106 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
         (print (cat "Daemon started (pid=" pid-val ", sock=" sock ", dir=" ddir ") in " ms " ms")))
       0)))
 
-;; Acquire an atomic mkdir lock directory for daemon start/stop, reaping locks stale for >= 10 seconds.
-(def xac-acquire-start-lock ((lockdir str) (tries i64)) -> bool !exec
-  (let* ((ex (sys-exec (list "/bin/mkdir" lockdir) ""))
-         (rc (nth 0 ex)))
-    (cond
-      ((fx= rc 0) t)
-      ((fx<= tries 0)
-       (let* ((sh-stale "PATH=/usr/bin:/bin; if [ -d \"$1\" ] && [ ! -L \"$1\" ]; then mt=$(stat -c '%Y' \"$1\" 2>/dev/null || echo 0); now=$(date +%s 2>/dev/null || echo 0); if [ \"$((now - mt))\" -ge 10 ]; then rmdir \"$1\" 2>/dev/null || true; fi; fi; mkdir \"$1\" 2>/dev/null")
-              (ex2 (sys-exec (list "/bin/sh" "-c" sh-stale "_" lockdir) "")))
-         (fx= (nth 0 ex2) 0)))
-      (t
-       (let ((_ (sys-exec (list "/bin/sleep" "0.02") "")))
-         (xac-acquire-start-lock lockdir (fx- tries 1)))))))
+;; Daemon start/stop lock protocol. Each holder leaves one entry, owner.<pid-ns>.<pid>.<start-time>, naming the CLI
+;; process ($PPID, checked against $3) by its kernel start time so a recycled pid never matches. The lock is held by
+;; the caller whose own mkdir created the lock dir and whose entry is the only one there, so an acquirer that raced a
+;; stale break into the same directory backs off. A waiter removes only entries whose process is gone (zombies
+;; included; another pid namespace's entries are never judged) and then the emptied directory, so it never unlinks a
+;; live holder's lock however long that holds it. An entry-less directory (an older CLI's mkdir lock or a crash before
+;; the entry) goes after 10 s idle.
 
-;; Release the daemon start/stop mkdir lock directory.
-(def xac-release-start-lock ((lockdir str)) !exec
-  (let ((_ (sys-exec (list "/bin/rmdir" lockdir) "")))
+;; POSIX sh acquire script ($1 lock dir, $2 seconds to wait, $3 this CLI's pid): prints the entry and exits 0 when
+;; acquired, 1 on timeout, 2 when the lock path is not a plain directory, 3 when this process's identity is unreadable,
+;; 4 when the parent daemon directory is missing or not writable.
+(def- xac-start-lock-acquire-sh () -> str
+  (cat "set -u; PATH=/usr/bin:/bin\n"
+       "L=$1; wait_s=$2\n"
+       "case $L in */*) P=${L%/*}; [ -n \"$P\" ] || P=/ ;; *) P=. ;; esac\n"
+       "st() { t=$(cat \"/proc/$1/stat\" 2>/dev/null) || return 2; t=${t##*) }; set -- $t; case ${1:-} in Z|X|x) return 1 ;; esac; [ $# -ge 20 ] || return 2; printf '%s' \"${20}\"; }\n"
+       "live() {\n"
+       "  case $1 in owner.*.*.*) ;; *) return 0 ;; esac\n"
+       "  r=${1#owner.}; n=${r%%.*}; r=${r#*.}; p=${r%%.*}; s=${r#*.}\n"
+       "  case $n.$p.$s in *[!0-9.]*|.*|*..*|*.) return 0 ;; esac\n"
+       "  case $s in *.*) return 0 ;; esac\n"
+       "  [ \"$n\" = \"$ns\" ] || return 0\n"
+       "  c=$(st \"$p\"); rc=$?\n"
+       "  case $rc in 0) [ \"$c\" = \"$s\" ] ;; 1) return 1 ;; *) [ -e \"/proc/$p\" ] ;; esac\n"
+       "}\n"
+       "ns=$(readlink /proc/self/ns/pid 2>/dev/null) || ns=0; ns=${ns#*[}; ns=${ns%]*}\n"
+       "case $ns in ''|*[!0-9]*) ns=0 ;; esac\n"
+       "[ \"${3:-}\" = \"$PPID\" ] || exit 3\n"
+       "me=$(st \"$PPID\") || exit 3\n"
+       "id=owner.$ns.$PPID.$me\n"
+       "end=$(( $(date +%s) + wait_s )); i=0; again=0\n"
+       "while :; do\n"
+       "  i=$((i + 1))\n"
+       "  if mkdir -- \"$L\" 2>/dev/null; then\n"
+       "    if mkdir -- \"$L/$id\" 2>/dev/null; then\n"
+       "      mine=0; other=0\n"
+       "      for e in \"$L\"/* \"$L\"/.[!.]* \"$L\"/..?*; do\n"
+       "        [ -e \"$e\" ] || [ -L \"$e\" ] || continue\n"
+       "        if [ \"${e##*/}\" = \"$id\" ]; then mine=1; else other=1; fi\n"
+       "      done\n"
+       "      if [ \"$mine\" = 1 ] && [ \"$other\" = 0 ]; then printf '%s\\n' \"$id\"; exit 0; fi\n"
+       "      rmdir -- \"$L/$id\" 2>/dev/null; rmdir -- \"$L\" 2>/dev/null\n"
+       "    fi\n"
+       "  elif [ -d \"$L\" ] && [ ! -L \"$L\" ]; then\n"
+       "    any=0; dropped=0\n"
+       "    for e in \"$L\"/* \"$L\"/.[!.]* \"$L\"/..?*; do\n"
+       "      [ -e \"$e\" ] || [ -L \"$e\" ] || continue\n"
+       "      if live \"${e##*/}\"; then any=1; elif rmdir -- \"$e\" 2>/dev/null; then dropped=1; else any=1; fi\n"
+       "    done\n"
+       "    if [ \"$any\" = 0 ]; then\n"
+       "      if [ \"$dropped\" = 0 ]; then\n"
+       "        mt=$(stat -c %Y -- \"$L\" 2>/dev/null) || mt=\n"
+       "        [ -n \"$mt\" ] && [ $(( $(date +%s) - mt )) -ge 10 ] && dropped=1\n"
+       "      fi\n"
+       "      [ \"$dropped\" = 1 ] && rmdir -- \"$L\" 2>/dev/null && again=1\n"
+       "    fi\n"
+       "  elif [ -e \"$L\" ] || [ -L \"$L\" ]; then\n"
+       "    exit 2\n"
+       "  else\n"
+       "    [ -d \"$P\" ] && [ -w \"$P\" ] || exit 4\n"
+       "  fi\n"
+       "  [ \"$(date +%s)\" -lt \"$end\" ] || exit 1\n"
+       "  if [ \"$again\" = 1 ]; then again=0; else sleep 0.0$(( ($$ + i) % 7 + 2 )); fi\n"
+       "done\n"))
+
+;; Check that a start-lock entry printed by the acquire script is owner.<digits>.<digits>.<digits> (no path bytes).
+(def- xac-start-lock-entry-p ((s str)) -> bool
+  (and (xac-starts-with-p s "owner.")
+       (fx> (len s) 6)
+       (xac-start-lock-entry-loop s 6 (len s) 0)))
+
+;; Scan the entry body: only digits and exactly two single dots, neither leading nor trailing.
+(def- xac-start-lock-entry-loop ((s str) (i i64) (n i64) (dots i64)) -> bool
+  (cond
+    ((fx>= i n) (and (fx= dots 2) (not (fx= (at s (fx- n 1)) 46))))
+    ((and (fx>= (at s i) 48) (fx<= (at s i) 57)) (xac-start-lock-entry-loop s (fx+ i 1) n dots))
+    ((and (fx= (at s i) 46) (fx> i 6) (not (fx= (at s (fx- i 1)) 46)))
+     (xac-start-lock-entry-loop s (fx+ i 1) n (fx+ dots 1)))
+    (t nil)))
+
+;; Acquire the start/stop lock of a daemon directory (waiting up to 15 s for a running holder); returns the lock entry
+;; to pass to xac-release-start-lock, or an error.
+(def xac-acquire-start-lock ((lockdir str)) -> (xac-Result str) (!fs-ro !exec)
+  (let* ((self (sys-readlink "/proc/self"))
+         (ex (if (and self (xac-pos-uint-str self))
+               (sys-exec (list "/bin/sh" "-c" (xac-start-lock-acquire-sh) "_" lockdir "15" self) "")
+               (list 3 "" "")))
+         (rc (nth 0 ex))
+         (entry (xac-trim (nth 1 ex))))
+    (cond
+      ((and (fx= rc 0) (xac-start-lock-entry-p entry)) (cons t entry))
+      ((fx= rc 1) (cons nil (cat "timeout waiting for daemon start lock (held by a running alien process: " lockdir ")")))
+      ((fx= rc 2) (cons nil (cat "untrusted daemon start lock (not a plain directory): " lockdir)))
+      ((fx= rc 3) (cons nil "could not read this process's identity from /proc for the daemon start lock"))
+      ((fx= rc 4) (cons nil (cat "daemon directory is missing or not writable for start lock: " lockdir)))
+      (t (cons nil "could not acquire daemon start lock")))))
+
+;; Release the start/stop lock: drop this process's entry, then the lock dir (rmdir succeeds only once it is empty).
+(def xac-release-start-lock ((lockdir str) (entry str)) !exec
+  (let ((_ (sys-exec (list "/bin/rmdir" "--" (xac-path-join lockdir entry) lockdir) "")))
     nil))
 
 ;; Compiler entry `--daemon-start` launches: the warm AIR x86-64 compile daemon.
@@ -2217,14 +2300,15 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
            1 t0))
         ((null fingerprint)
          (xac-err-opts opts "daemon-start" "could not fingerprint compiler" 1 t0))
-        ((not (xac-acquire-start-lock lockdir 100))
-         (xac-err-opts opts "daemon-start" "timeout waiting for daemon start lock" 1 t0))
         (t
-         (let ((res (xac-daemon-start-locked ddir sock pidfile compiler fingerprint)))
-           (xac-release-start-lock lockdir)
-           (if (car res)
-             (xac-emit-daemon-start-ok opts (xac-read-trusted-pid pidfile) sock ddir t0)
-             (xac-err-opts opts "daemon-start" (cdr res) 1 t0))))))))
+         (let ((lk (xac-acquire-start-lock lockdir)))
+           (if (null (car lk))
+             (xac-err-opts opts "daemon-start" (cdr lk) 1 t0)
+             (let ((res (xac-daemon-start-locked ddir sock pidfile compiler fingerprint)))
+               (xac-release-start-lock lockdir (cdr lk))
+               (if (car res)
+                 (xac-emit-daemon-start-ok opts (xac-read-trusted-pid pidfile) sock ddir t0)
+                 (xac-err-opts opts "daemon-start" (cdr res) 1 t0))))))))))
 
 ;; Confirm /proc/<pid>/cmdline is the managed daemon on this socket before waiting for exit or sending SIGTERM.
 (def xac-stop-managed-daemon ((pid-str str) (sock str)) -> bool !exec
@@ -2269,13 +2353,14 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
     (let* ((sock (xac-path-join ddir "alien.sock"))
            (pidfile (xac-path-join ddir "daemon.pid"))
            (lockdir (xac-path-join ddir "start.lock"))
-           (locked (and (xac-try-stat ddir) (xac-acquire-start-lock lockdir 100)))
+           (lk (if (xac-try-stat ddir) (xac-acquire-start-lock lockdir) nil))
+           (locked (and lk (car lk)))
            (res (cond
                   (locked (xac-daemon-stop-locked ddir sock pidfile))
-                  ((null (xac-try-stat ddir)) (cons t nil))
-                  (t (cons nil "timeout waiting for daemon start lock"))))
+                  ((or (null lk) (null (xac-try-stat ddir))) (cons t nil))
+                  (t (cons nil (cdr lk)))))
            (ms (xac-format-ms (- (sys-time-ns) t0))))
-      (if locked (xac-release-start-lock lockdir) nil)
+      (if locked (xac-release-start-lock lockdir (cdr lk)) nil)
       (if (null (car res))
         (xac-err-opts opts "daemon-stop" (cdr res) 1 t0)
         (progn

@@ -62,7 +62,8 @@
                   (or (not (= (+ r 1) w)) (= result n))))
     (tbe-shard-cut n (+ r 1) w))
 
-  ;; Prove adjacent rank shards r and r + 1 meet with zero gap and zero overlap: hi(r) - lo(r + 1) == 0.
+  ;; Adjacent rank shards r and r + 1 meet with zero gap and zero overlap: hi(r) - lo(r + 1) == 0. Definitional (both
+  ;; are cut point r + 1), so it pins the shared-cut encoding only; tbe-shard-pos carries the per-rank size bound.
   (def tbe-shard-adj ((n i64) (r i64) (w i64)) -> i64
     (requires (and (>= n 0) (<= n 134217728)
                    (or (= w 2) (= w 4) (= w 8))

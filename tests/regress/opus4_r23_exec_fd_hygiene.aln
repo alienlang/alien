@@ -1,0 +1,101 @@
+;; regress: modes=o1,o2,gc64k,noa64
+
+;; sys-exec and proc-spawn children inherit only stdin, stdout and stderr. The test re-runs its own binary from a
+;; shell that opened descriptors 7 and 9 without FD_CLOEXEC (as a harness or make jobserver would hand them down) and
+;; checks that no child sees them, then re-runs it with stdin closed and checks the child still gets its stdin pipe.
+
+;; Shell probe run in each child: report any of the parent's inherited descriptors that survived exec.
+(def- fdh-probe-sh () -> str
+  "for f in 7 9; do [ -e /proc/self/fd/$f ] && printf 'leak:%s ' \"$f\"; done; printf 'end'")
+
+;; Entry run inside the re-executed binary: both spawn primitives must hand the child a clean descriptor table.
+(def fdh-probe () -> i64 (!exec !io)
+  (let* ((r (sys-exec (list "/bin/sh" "-c" (fdh-probe-sh)) ""))
+         (h (proc-spawn (list "/bin/sh" "-c" (cat (fdh-probe-sh) "; echo"))))
+         (line (proc-read-line h))
+         (rc (proc-wait h)))
+    (print (cat "sys-exec=" (cadr r) " proc-spawn=" (if (null line) "eof" line) " rc=" (str (car r)) "/" (str rc)))
+    0))
+
+;; Entry run with stdin closed: the stdin pipe pipe2 places on descriptor 0 must survive exec.
+(def fdh-stdin () -> i64 (!exec !io)
+  (let ((r (sys-exec (list "/bin/cat") "hello-stdin")))
+    (print (cat "cat=" (cadr r) " rc=" (str (car r))))
+    0))
+
+;; Worker loop exercising concurrent sys-exec and proc-spawn when both fd 0 and fd 1 are closed in the parent.
+(def- fdh-mt-loop ((tag str) (n i64)) -> bool !exec
+  (if (fx<= n 0)
+    t
+    (let* ((sin (if (fx= (mod n 2) 0) "" tag))
+           (r (sys-exec (list "/bin/sh" "-c" "echo OUT; echo ERR >&2; cat") sin))
+           (want-out (cat "OUT\n" sin)))
+      (cond
+        ((not (fx= (car r) 0)) (error (cat "mt-closed01 rc=" (str (car r)))))
+        ((not (equal (cadr r) want-out)) (error (cat "mt-closed01 stdout=" (cadr r))))
+        ((not (equal (nth 2 r) "ERR\n")) (error (cat "mt-closed01 stderr=" (nth 2 r))))
+        (t
+         (let* ((h (proc-spawn (list "/bin/cat")))
+                (_w1 (proc-write h (cat tag "\n")))
+                (_w2 (proc-write h nil))
+                (ln (proc-read-line h))
+                (prc (proc-wait h)))
+           (if (and (fx= prc 0) (equal ln tag))
+             (fdh-mt-loop tag (fx- n 1))
+             (error (cat "mt-closed01 proc-spawn rc=" (str prc) " ln=" (if (null ln) "nil" ln))))))))))
+
+;; Actor body exercising concurrent sys-exec and proc-spawn when both fd 0 and fd 1 are closed in the parent.
+(def- fdh-mt-worker ((parent any) (tag str) (n i64)) -> i64 (!exec !actors !try)
+  (let ((r (xa-try (lambda () (fdh-mt-loop tag n)))))
+    (send parent r)
+    0))
+
+;; Collect `k` worker actor results and fail if any reported an error.
+(def- fdh-mt-join ((k i64)) -> bool !actors
+  (if (fx<= k 0)
+    t
+    (let ((msg (recv)))
+      (if (eq (at msg 0) 'ok)
+        (fdh-mt-join (fx- k 1))
+        (error (cat "mt-closed01 worker failed: " (str (at msg 1))))))))
+
+;; Entry run with both fd 0 and fd 1 closed: concurrent actor threads must never clobber pipe ends across dup3.
+(def fdh-mt-closed01 () -> i64 (!exec !actors !try)
+  (let ((me (self)))
+    (spawn fdh-mt-worker (list me "A" 10))
+    (spawn fdh-mt-worker (list me "B" 10))
+    (spawn fdh-mt-worker (list me "C" 10))
+    (spawn fdh-mt-worker (list me "D" 10))
+    (if (fdh-mt-join 4) 0 (error "mt-closed01 failed"))))
+
+;; Run this binary's entry `fn` under a shell prelude, returning the first line it prints.
+(def- fdh-self ((self str) (prelude str) (fn str)) -> str !exec
+  (let* ((r (sys-exec (list "/bin/sh" "-c" (cat prelude "; exec \"$0\" --call \"$1\"") self fn) ""))
+         (out (cadr r))
+         (nl (string-find out "\n" 0)))
+    (if (and (fx= (car r) 0) (fx> nl 0))
+      (sub out 0 nl)
+      (error (cat "fd hygiene: " fn " failed rc=" (str (car r)) ": " out (nth 2 r))))))
+
+;; Run this binary's entry `fn` under a shell prelude and require exit code 0.
+(def- fdh-self-ok ((self str) (prelude str) (fn str)) -> bool !exec
+  (let ((r (sys-exec (list "/bin/sh" "-c" (cat prelude "; exec \"$0\" --call \"$1\"") self fn) "")))
+    (if (fx= (car r) 0)
+      t
+      (error (cat "fd hygiene: " fn " failed rc=" (str (car r)) ": " (cadr r) (nth 2 r))))))
+
+;; Expect exact probe output for one scenario.
+(def- fdh-expect ((got str) (want str) (what str)) -> bool
+  (if (equal got want) t (error (cat "fd hygiene: " what ": got '" got "', want '" want "'"))))
+
+;; Re-run this binary under four descriptor preludes and require clean, race-free, stdin-preserving children.
+(def main () -> i64 (!fs-ro !exec !try)
+  (let* ((self (sys-readlink "/proc/self/exe"))
+         (r (xa-try (lambda ()
+                       (fdh-expect (fdh-self self "exec 7</dev/null 9</dev/null" "fdh-probe")
+                                   "sys-exec=end proc-spawn=end rc=0/0" "inherited descriptors 7 and 9")
+                       (fdh-expect (fdh-self self "exec 0<&-" "fdh-stdin") "cat=hello-stdin rc=0" "closed stdin")
+                       (fdh-expect (fdh-self self "exec 0<&- 7</dev/null" "fdh-probe")
+                                   "sys-exec=end proc-spawn=end rc=0/0" "closed stdin plus descriptor 7")
+                       (fdh-self-ok self "exec 0<&- 1>&-" "fdh-mt-closed01")))))
+    (if (eq (at r 0) 'ok) 42 (error (at r 1)))))
