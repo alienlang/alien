@@ -169068,6 +169068,53 @@ KE U2 ^ !KE0 xA8w
         (error (cat "Module error: identifier cannot contain '/': " s))
         (string-downcase s)))))
 
+;; Lowercase name of a `(trait (Name a) ...)` declaration inside a module, rejecting a hand-written `/`.
+(def xa-mod-trait-decl-name (f mname)
+  (let ((hdr (if (pairp (cdr f)) (nth 1 f) nil)))
+    (if (and (pairp hdr) (symbolp (car hdr)))
+      (xa-mod-check-no-slash-sym (car hdr) (cat "trait in module " mname))
+      (error (cat "Trait error: expected (trait (Name a) (method ((x a) ...) -> R) ...) in module " mname)))))
+
+;; Lowercase method names a module trait declares, each a member of the module callable as `m/<method>`; a
+;; malformed method is left for the trait validator to report.
+(def xa-mod-trait-method-names (ms mname acc)
+  (if (null (pairp ms))
+    (reverse acc)
+    (let* ((m (car ms))
+           (mh (if (pairp m) (car m) nil)))
+      (xa-mod-trait-method-names (cdr ms) mname
+        (if (and (symbolp mh) (not (null mh)))
+          (cons (xa-mod-check-no-slash-sym mh (cat "trait method in module " mname)) acc)
+          acc)))))
+
+;; Registers a module trait and its methods in the module definition table, so they are qualified, exported,
+;; kept private and imported exactly as the module's functions and types are.
+(def xa-mod-add-trait-defs (names defmap)
+  (if (null names)
+    defmap
+    (xa-mod-add-trait-defs (cdr names) (xa-avl-put (car names) t defmap))))
+
+;; Maps each trait a module declares to its method names, so `(export Ord)` exports the trait's methods with it.
+(def xa-mod-trait-exp-map (body mname acc)
+  (if (null body)
+    acc
+    (let ((f (car body)))
+      (if (and (pairp f) (symbolp (car f)) (equal (string-downcase (str (car f))) "trait") (pairp (cdr f)))
+        (xa-mod-trait-exp-map (cdr body) mname
+          (xa-avl-put (xa-mod-trait-decl-name f mname)
+            (xa-mod-trait-method-names (cdr (cdr f)) mname nil) acc))
+        (xa-mod-trait-exp-map (cdr body) mname acc)))))
+
+;; Extends an export list with the methods of every exported trait: exporting a trait exports the interface it
+;; declares, while an unexported trait and its methods stay private to the module.
+(def xa-mod-add-trait-exports (exps tmap acc)
+  (if (null exps)
+    (reverse acc)
+    (let* ((e (car exps))
+           (hit (xa-avl-get e tmap))
+           (nacc (if (null hit) (cons e acc) (xa-rev-prepend (cdr hit) (cons e acc)))))
+      (xa-mod-add-trait-exports (cdr exps) tmap nacc))))
+
 ;; Registers generated `<struct>-<field>` and `<struct>-with-<field>` names in a module's definition table, stopping
 ;; at an improper tail so the field validator (not a car of a non-pair) reports a malformed field list.
 (def xa-mod-add-struct-defs (nstr fields defmap)
@@ -169321,6 +169368,12 @@ KE U2 ^ !KE0 xA8w
                       (_chk (if (>= (string-find tname "/" 0) 0) (error (cat "Module error: type alias name cannot contain '/': " tname)) t))
                       (_bchk (xa-mod-chk-type-name tname mname)))
                  (xa-mod-scan-body (cdr body) mname exps (xa-avl-put tname t defmap) (xa-avl-put tname (nth 1 hinfo) typmap) adtset field-decls mod-exptyps))))
+            ((equal hn "trait")
+             (xa-mod-scan-body (cdr body) mname exps
+               (xa-mod-add-trait-defs
+                 (cons (xa-mod-trait-decl-name f mname) (xa-mod-trait-method-names (cdr (cdr f)) mname nil))
+                 defmap)
+               typmap adtset field-decls mod-exptyps))
             (t (xa-mod-scan-body (cdr body) mname exps defmap typmap adtset field-decls mod-exptyps))))
         (xa-mod-scan-body (cdr body) mname exps defmap typmap adtset field-decls mod-exptyps)))))
 
@@ -169365,7 +169418,8 @@ KE U2 ^ !KE0 xA8w
                    (t
                     (let* ((pretyps (xa-mod-prescan-types (cdr (cdr f)) nil))
                            (sc (xa-mod-scan-body (cdr (cdr f)) mname nil nil pretyps nil global-decls mod-exptyps))
-                           (exps (nth 0 sc))
+                           (exps (xa-mod-add-trait-exports (nth 0 sc)
+                                   (xa-mod-trait-exp-map (cdr (cdr f)) mname nil) nil))
                            (defmap (nth 1 sc))
                            (typmap (nth 2 sc))
                            (adtset (nth 3 sc))
@@ -171081,6 +171135,34 @@ KE U2 ^ !KE0 xA8w
         (xa-nth-safe 8 env) (xa-nth-safe 9 env) (xa-nth-safe 10 env) tpset
         (xa-nth-safe 12 env) (xa-nth-safe 13 env)))
 
+;; Resolves the trait names of one `(a Ord ...)` constrained type parameter of a `def` header in the module's
+;; scope, so a generic constrained by a module trait names the one canonical trait `m/Ord`.
+(def xa-mod-rw-hdr-tnames (ts env acc)
+  (cond
+    ((null ts) (reverse acc))
+    ((not (pairp ts)) (xa-rev-prepend acc ts))
+    (t (xa-mod-rw-hdr-tnames (cdr ts) env
+         (cons (if (symbolp (car ts)) (xa-mod-rw-sym (car ts) nil nil env) (car ts)) acc)))))
+
+;; Resolves the trait constraints of one header type parameter, leaving a plain or malformed one untouched.
+(def xa-mod-rw-hdr-tcon (p env)
+  (if (and (pairp p) (xa-proper-list-p p) (symbolp (car p)) (pairp (cdr p)))
+    (cons (car p) (xa-mod-rw-hdr-tnames (cdr p) env nil))
+    p))
+
+;; Resolves every trait constraint of a `(f (a Ord) !e)` generic header; a plain `f` header has none.
+(def xa-mod-rw-hdr-tcons (ps env acc)
+  (cond
+    ((null ps) (reverse acc))
+    ((not (pairp ps)) (xa-rev-prepend acc ps))
+    (t (xa-mod-rw-hdr-tcons (cdr ps) env (cons (xa-mod-rw-hdr-tcon (car ps) env) acc)))))
+
+;; Resolves the trait constraints of a definition header before it is qualified.
+(def xa-mod-rw-def-hdr-cons (hdr env)
+  (if (and (pairp hdr) (xa-proper-list-p hdr) (symbolp (car hdr)))
+    (cons (car hdr) (xa-mod-rw-hdr-tcons (cdr hdr) env nil))
+    hdr))
+
 ;; Rewrites a `def`/`defun` form: qualifies its name, marks non-exported module defs `defun-local`, and
 ;; qualifies signature/body.
 (def xa-mod-rw-def-form (f env)
@@ -171090,7 +171172,7 @@ KE U2 ^ !KE0 xA8w
          (isgen (pairp hdr))
          (hinfo (if isgen (xa-parse-fn-hdr hdr "Function error") nil))
          (lowfn (if isgen (nth 0 hinfo) (string-downcase (str hdr))))
-         (nhdr (xa-mod-rw-top-hdr hdr curmod))
+         (nhdr (xa-mod-rw-top-hdr (xa-mod-rw-def-hdr-cons hdr env) curmod))
          (env1 (if isgen (xa-mod-env-with-tpset env (xa-str-list-to-avl (nth 2 hinfo) nil)) env))
          (expmap (if (null curmod) nil (nth 0 (cdr (xa-avl-get curmod (nth 6 env))))))
          (isloc
@@ -171180,6 +171262,135 @@ KE U2 ^ !KE0 xA8w
            (nbody (xa-mod-rw-exprs-rev (cdr (cdr (cdr f))) lex0 env2 nil)))
       (cons 'defmacro (cons nfnm (cons ps nbody))))))
 
+;; Qualifies the name a `trait` declaration binds inside a module (`Ord` -> `m/Ord`). A declared name is a
+;; binder, never a reference, so a `/` written by hand is rejected with the trait pass's own diagnostic: a
+;; qualified binder would otherwise claim a name another module owns.
+(def xa-mod-rw-trait-name (s curmod)
+  (let ((nm (string-downcase (str s))))
+    (cond
+      ((>= (string-find nm "/" 0) 0)
+       (error (cat "Trait error: invalid trait name " nm)))
+      ((null curmod) (sym nm))
+      (t (sym (cat curmod (cat "/" nm)))))))
+
+;; Qualifies a method name a `trait` or `impl` block declares inside a module (`cmp` -> `m/cmp`). An impl of
+;; another module's trait defines its methods under the module writing it, which is what keeps each impl body
+;; with the privacy of its own module; a `/` written by hand is rejected as in a trait declaration.
+(def xa-mod-rw-method-name (s curmod tdisp)
+  (let ((nm (string-downcase (str s))))
+    (cond
+      ((>= (string-find nm "/" 0) 0)
+       (error (cat "Trait error: invalid method name " (cat nm (cat " in trait " tdisp)))))
+      ((null curmod) (sym nm))
+      (t (sym (cat curmod (cat "/" nm)))))))
+
+;; Collects the type-parameter names of a `(Name a)` trait header into a lexical set, so the trait's own type
+;; parameter stays unqualified in every method signature.
+(def xa-mod-tp-set (ps acc)
+  (if (null (pairp ps))
+    acc
+    (xa-mod-tp-set (cdr ps)
+      (if (symbolp (car ps)) (xa-avl-put (string-downcase (str (car ps))) t acc) acc))))
+
+;; Qualifies the `requires` / `ensures` / `decreases` clauses that may follow a trait method's signature (no body
+;; follows them, so unlike a function's contracts every remaining clause is one).
+(def xa-mod-rw-trait-ctrs (cs lex env acc)
+  (if (null (pairp cs))
+    (reverse acc)
+    (let ((c (car cs)))
+      (if (and (pairp c) (symbolp (car c)) (xa-proper-list-p c))
+        (let ((elex (if (equal (string-downcase (str (car c))) "ensures") (xa-avl-put "result" t lex) lex)))
+          (xa-mod-rw-trait-ctrs (cdr cs) lex env (cons (cons (car c) (xa-mod-rw-exprs (cdr c) elex env)) acc)))
+        (xa-mod-rw-trait-ctrs (cdr cs) lex env (cons c acc))))))
+
+;; Qualifies the `-> R [!eff] [contracts ...]` tail of one trait method signature, leaving a malformed tail for
+;; the trait validator to report.
+(def xa-mod-rw-trait-msig (rest lex env)
+  (if (null (and (pairp rest) (symbolp (car rest)) (equal (str (car rest)) "->") (pairp (cdr rest))))
+    rest
+    (let* ((nret (xa-mod-rw-type (nth 1 rest) (xa-nth-safe 11 env) env))
+           (tail (cdr (cdr rest)))
+           (has (and (pairp tail) (xa-tr-cap-spec-p (car tail))))
+           (ctrs (xa-mod-rw-trait-ctrs (if has (cdr tail) tail) lex env nil))
+           (wcap (if has (cons (car tail) ctrs) ctrs)))
+      (cons (car rest) (cons nret wcap)))))
+
+;; Qualifies one `(m ((x a) ...) -> R ...)` trait method declaration: its name becomes a member of the enclosing
+;; module and every type and contract expression is resolved in the module's scope.
+(def xa-mod-rw-trait-method (m curmod tpset env tdisp)
+  (if (null (and (pairp m) (symbolp (car m)) (not (null (car m))) (xa-proper-list-p m) (pairp (cdr m))))
+    m
+    (let* ((nm (xa-mod-rw-method-name (car m) curmod tdisp))
+           (env1 (xa-mod-env-with-tpset env tpset))
+           (pr (xa-mod-rw-params (nth 1 m) nil env1))
+           (nsig (xa-mod-rw-trait-msig (cdr (cdr m)) (nth 1 pr) env1)))
+      (cons nm (cons (nth 0 pr) nsig)))))
+
+;; Qualifies every method declaration of one trait.
+(def xa-mod-rw-trait-methods (ms curmod tpset env tdisp acc)
+  (if (null (pairp ms))
+    (reverse acc)
+    (xa-mod-rw-trait-methods (cdr ms) curmod tpset env tdisp
+      (cons (xa-mod-rw-trait-method (car ms) curmod tpset env tdisp) acc))))
+
+;; Qualifies a `(trait (Name a) ...)` declaration written inside `(module m ...)`: the trait becomes `m/Name` and
+;; each method `m/<method>`, the names an importer of `m` reaches them by, so a trait is exported, kept private
+;; and aliased exactly as a struct or a function of the same module is.
+(def xa-mod-rw-trait-form (f env)
+  (let* ((curmod (nth 0 env))
+         (hdr (if (pairp (cdr f)) (nth 1 f) nil))
+         (_sh (if (and (xa-proper-list-p f) (pairp hdr) (xa-proper-list-p hdr) (symbolp (car hdr)))
+                t
+                (error "Trait error: expected (trait (Name a) (method ((x a) ...) -> R) ...)")))
+         (tdisp (string-downcase (str (car hdr))))
+         (nname (xa-mod-rw-trait-name (car hdr) curmod))
+         (tpset (xa-mod-tp-set (cdr hdr) nil))
+         (nms (xa-mod-rw-trait-methods (cdr (cdr f)) curmod tpset env tdisp nil)))
+    (cons (car f) (cons (cons nname (cdr hdr)) nms))))
+
+;; Qualifies one `(def method ((x T) ...) -> R body)` of an impl block: the method name is qualified by the
+;; module writing the impl, and its signature, contracts and body are resolved in that module's scope.
+(def xa-mod-rw-impl-method (d curmod env tdisp)
+  (if (null (and (pairp d) (symbolp (car d)) (xa-proper-list-p d)
+               (xa-str-in (string-downcase (str (car d))) "def" "defun")
+               (pairp (cdr d)) (symbolp (nth 1 d)) (not (null (nth 1 d))) (pairp (cdr (cdr d)))))
+    d
+    (let* ((nm (xa-mod-rw-method-name (nth 1 d) curmod tdisp))
+           (pr (xa-mod-rw-params (nth 2 d) nil env))
+           (lex (nth 1 pr))
+           (sig (xa-split-defun-sig (cdr (cdr (cdr d)))))
+           (hasret (nth 0 sig))
+           (nret (if hasret (xa-mod-rw-ret-sig (nth 1 sig) lex env) nil))
+           (hascap (nth 2 sig))
+           (nbody (xa-mod-rw-contracts-body (nth 4 sig) lex env nil))
+           (withcap (if hascap (cons (nth 3 sig) nbody) nbody))
+           (nrest (if hasret (cons '-> (cons nret withcap)) withcap)))
+      (cons (car d) (cons nm (cons (nth 0 pr) nrest))))))
+
+;; Qualifies every method of one impl block.
+(def xa-mod-rw-impl-methods (ds curmod env tdisp acc)
+  (if (null (pairp ds))
+    (reverse acc)
+    (xa-mod-rw-impl-methods (cdr ds) curmod env tdisp
+      (cons (xa-mod-rw-impl-method (car ds) curmod env tdisp) acc))))
+
+;; Qualifies an `(impl (Trait Type) ...)` declaration: the trait name resolves through the module's own
+;; declarations and imports to the one canonical identity `m/Trait` (rejecting a trait module `m` keeps private),
+;; and the target type through the same type scope every signature uses, so one `(trait, type)` pair names one
+;; impl across the whole program wherever either side was declared.
+(def xa-mod-rw-impl-form (f env)
+  (let* ((curmod (nth 0 env))
+         (hdr (if (pairp (cdr f)) (nth 1 f) nil))
+         (_sh (if (and (xa-proper-list-p f) (pairp hdr) (xa-proper-list-p hdr) (symbolp (car hdr))
+                    (pairp (cdr hdr)) (null (cdr (cdr hdr))))
+                t
+                (error "Impl error: expected (impl (Trait Type) (def method ((x T) ...) -> R body) ...)")))
+         (tdisp (string-downcase (str (car hdr))))
+         (ntr (xa-mod-rw-sym (car hdr) nil nil env))
+         (nty (xa-mod-rw-type (nth 1 hdr) nil env))
+         (nds (xa-mod-rw-impl-methods (cdr (cdr f)) curmod env tdisp nil)))
+    (cons (car f) (cons (list ntr nty) nds))))
+
 ;; Explicit-stack Pass 2 of module expansion: flattens `module` bodies, processes `import`s, emits helper
 ;; copies, and qualifies forms.
 (def xa-mod-rw-top-list (global-decls partial forms env stk acc)
@@ -171219,10 +171430,12 @@ KE U2 ^ !KE0 xA8w
                  (if (null cp)
                    (cons (xa-mod-rw-def-form f env) acc)
                    (cons cp (cons (xa-mod-rw-def-form f env) acc))))))
-            ((or (equal hn "trait") (equal hn "impl"))
-             (if (null curmod)
-               (xa-mod-rw-top-list global-decls partial (cdr forms) env stk (cons f acc))
-               (error "Trait error: trait and impl declarations must appear outside (module ...)")))
+            ((equal hn "trait")
+             (xa-mod-rw-top-list global-decls partial (cdr forms) env stk
+               (cons (xa-mod-rw-trait-form f env) acc)))
+            ((equal hn "impl")
+             (xa-mod-rw-top-list global-decls partial (cdr forms) env stk
+               (cons (xa-mod-rw-impl-form f env) acc)))
             ((equal hn "defmacro")
              (xa-mod-rw-top-list global-decls partial (cdr forms) env stk (cons (xa-mod-rw-defmacro-form f env) acc)))
             ((or (equal hn "struct") (equal hn "defstruct"))
@@ -172120,6 +172333,29 @@ KE U2 ^ !KE0 xA8w
     (equal (sub nm 0 7) "__xam_p")
     (let ((c (at nm 7))) (and (>= c 48) (<= c 57)))))
 
+;; Owning module of a definition the enforcement pass walks: the module prefix of a `mod/name` definition, or,
+;; for an impl helper the trait lowering generated under the shared global naming contract, the module whose
+;; `(impl ...)` wrote it, recorded by Pass B under `__xat_own:<helper>`.
+(def xa-mod-own-of-def (lowfn hassl privmap)
+  (if hassl
+    (xa-mod-priv-of-fn lowfn)
+    (let ((hit (if (xa-tr-impl-helper-p lowfn) (xa-avl-get (cat "__xat_own:" lowfn) privmap) nil)))
+      (if (null hit) nil (cdr hit)))))
+
+;; Tests whether a name is one of the `__xat_impl_` helpers the trait lowering owns.
+(def xa-tr-impl-helper-p (nm)
+  (and (stringp nm) (>= (len nm) 11) (equal (sub nm 0 11) "__xat_impl_")))
+
+;; Module that wrote one surface `(trait ...)` or `(impl ...)` block, read from the names module flattening
+;; qualified: a trait declares itself under its module, and an impl defines its methods under the module that
+;; wrote it, whichever module declared the trait. A top-level declaration is owned by no module.
+(def xa-mod-decl-own (f)
+  (let ((hn (string-downcase (str (car f)))))
+    (if (equal hn "trait")
+      (let ((hdr (if (pairp (cdr f)) (nth 1 f) nil)))
+        (if (and (pairp hdr) (symbolp (car hdr))) (xa-tr-name-mod (string-downcase (str (car hdr)))) nil))
+      (xa-tr-impl-owner f))))
+
 ;; Post-expansion module security pass stripping `__xa_mod_*` wrappers, enforcing privacy, and verifying
 ;; authorized `/` defs (`chk-types-p` enables type-annotation privacy checks before type-alias expansion).
 (def xa-mod-enforce-loop (forms privmap hasauth authcounts chk-types-p acc)
@@ -172152,7 +172388,7 @@ KE U2 ^ !KE0 xA8w
                         (_auth (if (null (car cr))
                                  (error (cat "Module error: identifier cannot contain '/': " (str fn0)))
                                  t))
-                        (ownmod (if hassl (xa-mod-priv-of-fn lowfn) nil))
+                        (ownmod (xa-mod-own-of-def lowfn hassl privmap))
                         (_ok (xa-mod-chk-defun-priv-in-ex f privmap ownmod chk-types-p))
                         (nf (if (and (or (equal hn "defun") (equal hn "def"))
                                      (not (null (xa-sb-has-p lowfn privmap))))
@@ -172196,6 +172432,9 @@ KE U2 ^ !KE0 xA8w
                  (xa-mod-enforce-loop (cdr forms) privmap hasauth authcounts chk-types-p (cons f acc)))))
             ((equal hn "export")
              (let ((_ok (xa-mod-chk-export-priv (cdr f) privmap)))
+               (xa-mod-enforce-loop (cdr forms) privmap hasauth authcounts chk-types-p (cons f acc))))
+            ((or (equal hn "trait") (equal hn "impl"))
+             (let ((_ok (xa-mod-chk-priv-loop-ex (list f) privmap (xa-mod-decl-own f) chk-types-p)))
                (xa-mod-enforce-loop (cdr forms) privmap hasauth authcounts chk-types-p (cons f acc))))
             ((or (equal hn "__xa_struct_meta") (equal hn "__xa_data_meta"))
              (if (and hasauth (pairp (cdr f)) (stringp (nth 1 f)))
@@ -173041,11 +173280,39 @@ KE U2 ^ !KE0 xA8w
   (let ((low (string-downcase s)))
     (xa-tr-zenc-loop low 0 (len low) "")))
 
-;; Builds the impl helper name `__xat_impl_<trait>_<type>_<method>` of the shared naming contract.
+;; Base name of a possibly module-qualified lowercase name: everything after the last `/`, the name itself when
+;; it carries no module prefix.
+(def xa-tr-base-name (nm)
+  (let ((sl (xa-mod-last-slash nm 0 -1)))
+    (if (< sl 0) nm (sub nm (+ sl 1) (len nm)))))
+
+;; Module a qualified lowercase name belongs to, or nil for an unqualified one.
+(def xa-tr-name-mod (nm)
+  (let ((sl (xa-mod-last-slash nm 0 -1)))
+    (if (<= sl 0) nil (sub nm 0 sl))))
+
+;; Tests whether a declared trait or trait-method name is a plain name, or the `mod/name` form module flattening
+;; gives a declaration written inside `(module ...)`: one `/`, a valid module name before it and a non-empty base
+;; name after it. User source can spell neither (`xa-mod-rw-mem-name` rejects a `/` in a declared name), so this
+;; keeps a forged qualified name out of the trait table.
+(def xa-tr-qual-name-ok-p (nm)
+  (let ((sl (xa-mod-last-slash nm 0 -1)))
+    (cond
+      ((equal (len nm) 0) nil)
+      ((< sl 0) t)
+      ((or (equal sl 0) (equal sl (- (len nm) 1))) nil)
+      ((>= (string-find (sub nm 0 sl) "/" 0) 0) nil)
+      (t (xa-mod-valid-name-p (sub nm 0 sl))))))
+
+;; Builds the impl helper name `__xat_impl_<trait>_<type>_<method>` of the shared naming contract. The method
+;; component is the trait's own base name: a trait declared inside `(module m ...)` names its methods `m/cmp`
+;; and an impl written inside another module defines them under its own prefix, while both describe the one
+;; method `cmp` of the one trait `m/Ord`, whose qualified name already keeps the helper apart from every other
+;; trait's.
 (def xa-tr-impl-name (tr ty m)
   (cat "__xat_impl_"
     (cat (xa-tr-zenc tr)
-      (cat "_" (cat (xa-tr-zenc ty) (cat "_" (xa-tr-zenc m)))))))
+      (cat "_" (cat (xa-tr-zenc ty) (cat "_" (xa-tr-zenc (xa-tr-base-name m))))))))
 
 ;; Appends one `_<type>` component per concrete type argument of a monomorphized instance.
 (def xa-tr-spec-sfx (tys acc)
@@ -173336,12 +173603,12 @@ KE U2 ^ !KE0 xA8w
          (mdisp (str (car m)))
          (mlow (string-downcase mdisp))
          (_nm (cond
-                ((or (equal (len mdisp) 0) (>= (string-find mdisp "/" 0) 0) (xa-sym-bang-p (car m)))
+                ((or (equal (len mdisp) 0) (null (xa-tr-qual-name-ok-p mlow)) (xa-sym-bang-p (car m)))
                  (error (cat "Trait error: invalid method name " (cat mdisp (cat " in trait " tdisp)))))
                 ((xa-tr-reserved-name-p mlow)
                  (error (cat "Trait error: forbidden internal compiler name " (cat mlow
                    ": the __xat_ prefix is reserved for trait lowering"))))
-                ((xa-tr-builtin-name-p mlow)
+                ((xa-tr-builtin-name-p (xa-tr-base-name mlow))
                  (error (cat "Trait error: method " (cat mdisp (cat " of trait " (cat tdisp
                    " may not take the name of a builtin, special form or keyword"))))))
                 (t t)))
@@ -173393,6 +173660,17 @@ KE U2 ^ !KE0 xA8w
     ctx
     (xa-tr-add-methods (cdr recs) tlow (xa-avl-put (cat "m:" (nth 0 (car recs))) tlow ctx))))
 
+;; Fails closed when a trait method is not owned by the trait's own module: module flattening qualifies every
+;; method of a trait declared inside `(module m ...)` with that module, so a record naming another module (or a
+;; qualified method on an unqualified trait) could only come from a forged lowered form.
+(def xa-tr-chk-method-mods (recs tmod tdisp)
+  (cond
+    ((null recs) t)
+    ((equal (xa-tr-name-mod (nth 0 (car recs))) tmod) (xa-tr-chk-method-mods (cdr recs) tmod tdisp))
+    (t
+     (error (cat "Trait error: method " (cat (nth 1 (car recs))
+       (cat " of trait " (cat tdisp " is not owned by the module declaring the trait"))))))))
+
 ;; Validates one `(trait (Name a) (method ...) ...)` declaration into the shared trait table.
 (def xa-tr-add-trait (f ctx)
   (let* ((hdr (if (pairp (cdr f)) (nth 1 f) nil))
@@ -173413,7 +173691,7 @@ KE U2 ^ !KE0 xA8w
          (_tpok (if (or (xa-builtin-type-name-p tp) (>= (string-find tpraw "/" 0) 0))
                   (error (cat "Trait error: invalid type parameter " (cat tpraw (cat " in trait " disp))))
                   t))
-         (_nmok (if (or (xa-builtin-type-name-p low) (>= (string-find disp "/" 0) 0))
+         (_nmok (if (or (xa-builtin-type-name-p (xa-tr-base-name low)) (null (xa-tr-qual-name-ok-p low)))
                   (error (cat "Trait error: invalid trait name " disp))
                   t))
          (_dup (if (xa-sb-has-p (cat "t:" low) ctx)
@@ -173422,6 +173700,7 @@ KE U2 ^ !KE0 xA8w
          (ms (cdr (cdr f)))
          (_m0 (if (pairp ms) t (error (cat "Trait error: trait " (cat disp " declares no methods")))))
          (recs (xa-tr-exp-recs (xa-tr-parse-methods ms disp tp ctx nil nil) tp ctx nil))
+         (_mm (xa-tr-chk-method-mods recs (xa-tr-name-mod low) disp))
          (ctx1 (xa-avl-put (cat "t:" low) (list disp tp recs) ctx)))
     (xa-tr-add-methods recs low ctx1)))
 
@@ -173515,6 +173794,7 @@ KE U2 ^ !KE0 xA8w
   (cond
     ((null recs) nil)
     ((equal (nth 0 (car recs)) mlow) (car recs))
+    ((equal (xa-tr-base-name (nth 0 (car recs))) (xa-tr-base-name mlow)) (car recs))
     (t (xa-tr-find-method (cdr recs) mlow))))
 
 ;; Validates that an impl method's declared parameters match the trait signature at the target type, both sides
@@ -173548,9 +173828,10 @@ KE U2 ^ !KE0 xA8w
                 (error (cat "Impl error: expected (def method ((x T) ...) -> R body) in impl of trait "
                          (cat tdisp (cat " for " tydisp))))))
          (mdisp (str (nth 1 d)))
-         (mlow (string-downcase mdisp))
+         (mlow0 (string-downcase mdisp))
          (tp (nth 1 trec))
-         (mrec (xa-tr-find-method (nth 2 trec) mlow))
+         (mrec (xa-tr-find-method (nth 2 trec) mlow0))
+         (mlow (if (null mrec) mlow0 (nth 0 mrec)))
          (_known (if (null mrec)
                    (error (cat "Impl error: trait " (cat tdisp (cat " has no method " mdisp))))
                    t))
@@ -173846,6 +174127,25 @@ KE U2 ^ !KE0 xA8w
         t
         (xa-tr-ifm-needs-p (cdr ifm))))))
 
+;; Module a surface `(impl ...)` block was written in: the prefix module flattening gave its method definitions,
+;; or nil for an impl written at the top level. The lowered helpers of a module's impl keep that module's
+;; privacy, so its methods may call the module's own private helpers exactly as its functions do.
+(def xa-tr-impl-owner (f)
+  (if (null (and (pairp f) (pairp (cdr f)) (pairp (cdr (cdr f)))))
+    nil
+    (let* ((d (nth 2 f))
+           (nm (if (and (pairp d) (pairp (cdr d)) (symbolp (nth 1 d))) (string-downcase (str (nth 1 d))) nil)))
+      (if (null nm) nil (xa-tr-name-mod nm)))))
+
+;; Records the module that wrote one impl against each helper its methods lowered to, under the `io:` keys
+;; `xa-tr-own-privs` reads back. The helpers carry the shared global naming contract, so their own names cannot
+;; say which module's private helpers their bodies may call.
+(def xa-tr-note-owners (ds owner ctx)
+  (if (null ds)
+    ctx
+    (let ((nm (xa-tr-def-name (car ds))))
+      (xa-tr-note-owners (cdr ds) owner (if (null nm) ctx (xa-avl-put (cat "io:" nm) owner ctx))))))
+
 ;; Rewrites the program, dropping trait declarations and replacing each impl with its lowered methods.
 (def xa-tr-lower-loop (forms ctx acc)
   (if (null forms)
@@ -173856,8 +174156,10 @@ KE U2 ^ !KE0 xA8w
           (cond
             ((equal hn "trait") (xa-tr-lower-loop (cdr forms) ctx acc))
             ((equal hn "impl")
-             (let ((r (xa-tr-lower-impl f ctx)))
-               (xa-tr-lower-loop (cdr forms) (cdr r) (xa-append-fast (reverse (car r)) acc))))
+             (let* ((r (xa-tr-lower-impl f ctx))
+                    (own (xa-tr-impl-owner f))
+                    (ctx1 (if (null own) (cdr r) (xa-tr-note-owners (car r) own (cdr r)))))
+               (xa-tr-lower-loop (cdr forms) ctx1 (xa-append-fast (reverse (car r)) acc))))
             (t (xa-tr-lower-loop (cdr forms) ctx (cons f acc)))))
         (xa-tr-lower-loop (cdr forms) ctx (cons f acc))))))
 
@@ -173916,7 +174218,7 @@ KE U2 ^ !KE0 xA8w
     (let* ((d (car ds))
            (nm (if (and (pairp d) (symbolp (car d)) (pairp (cdr d)) (symbolp (nth 1 d))
                      (xa-str-in (string-downcase (str (car d))) "def" "defun"))
-                 (string-downcase (str (nth 1 d)))
+                 (xa-tr-base-name (string-downcase (str (nth 1 d))))
                  nil)))
       (xa-tr-impl-meta-methods (cdr ds) tlow tylow
         (if (null nm) acc (cons (list nm (xa-tr-impl-name tlow tylow nm)) acc))))))
@@ -175065,7 +175367,8 @@ KE U2 ^ !KE0 xA8w
      (let* ((nm (sub (car ks) 2 (len (car ks))))
             (tlow (cdr (xa-avl-get (car ks) ctx))))
        (cond
-         ((or (>= (string-find nm "/" 0) 0) (xa-tr-reserved-name-p nm) (xa-tr-builtin-name-p nm))
+         ((or (null (xa-tr-qual-name-ok-p nm)) (xa-tr-reserved-name-p nm)
+            (xa-tr-builtin-name-p (xa-tr-base-name nm)))
           (error (cat "Trait error: invalid method name " (cat nm (cat " in trait " tlow)))))
          ((or (xa-sb-has-p (cat "f:" nm) ctx) (xa-sb-has-p (cat "g:" nm) ctx) (xa-sb-has-p (cat "x:" nm) ctx))
           (error (cat "Trait error: method " (cat nm (cat " of trait " (cat tlow
@@ -175265,23 +175568,47 @@ KE U2 ^ !KE0 xA8w
            (tm (xa-avl-get (sub nm 0 (xa-tr-last-xat nm 0 0)) pm)))
       (xa-tr-auth-priv (cdr names) (if (null tm) pm (xa-avl-put nm (cdr tm) pm))))))
 
-;; Rewrites the first module privacy record with the generated names authorized.
-(def xa-tr-auth-mod-loop (forms names done acc)
+;; Carries the owning module of every impl helper Pass A lowered into the module privacy map, under the
+;; `__xat_own:<helper>` keys the enforcement pass reads. A key of that shape names no symbol a program can
+;; reference, so it extends the map without changing what it says about any name.
+(def xa-tr-own-privs (owners pm)
+  (if (null owners)
+    pm
+    (xa-tr-own-privs (cdr owners)
+      (xa-avl-put (cat "__xat_own:" (car (car owners))) (cdr (car owners)) pm))))
+
+;; Rewrites the first module privacy record with the generated names authorized and every module impl helper's
+;; owning module recorded.
+(def xa-tr-auth-mod-loop (forms names owners done acc)
   (if (null forms)
     (reverse acc)
     (let ((f (car forms)))
       (if (and (null done) (pairp f) (equal (car f) '__xa_mod_priv_meta) (pairp (cdr f)))
-        (xa-tr-auth-mod-loop (cdr forms) names t
-          (cons (list '__xa_mod_priv_meta (xa-tr-auth-priv names (nth 1 f)) (xa-tr-auth-counts names (xa-nth-safe 2 f)))
+        (xa-tr-auth-mod-loop (cdr forms) names owners t
+          (cons (list '__xa_mod_priv_meta (xa-tr-auth-priv names (xa-tr-own-privs owners (nth 1 f)))
+                  (xa-tr-auth-counts names (xa-nth-safe 2 f)))
             acc))
-        (xa-tr-auth-mod-loop (cdr forms) names done (cons f acc))))))
+        (xa-tr-auth-mod-loop (cdr forms) names owners done (cons f acc))))))
 
 ;; Module flattening authorizes every `mod/name` definition it emits, and the enforcement pass rejects any other
 ;; one as forged. A constrained generic declared inside a `(module ...)` is specialized under its qualified
-;; name, so the generated names are authorized here, keeping each owned by its module for privacy.
-(def xa-tr-auth-mod (forms)
-  (let ((names (xa-tr-gen-qual-names forms nil)))
-    (if (null names) forms (xa-tr-auth-mod-loop forms names nil nil))))
+;; name, so the generated names are authorized here, keeping each owned by its module for privacy; the impl
+;; helpers of a module's `(impl ...)` keep that module's privacy through their recorded owner.
+(def xa-tr-auth-mod (forms ctx)
+  (let ((names (xa-tr-gen-qual-names forms nil))
+        (owners (xa-tr-own-ks (xa-avl-keys-stk (list ctx) nil) ctx nil)))
+    (if (and (null names) (null owners)) forms (xa-tr-auth-mod-loop forms names owners nil nil))))
+
+;; The impl helpers a module's impl lowered to, each paired with the module that wrote it, read back from the
+;; `io:` keys of the trait table.
+(def xa-tr-own-ks (ks ctx acc)
+  (if (null ks)
+    (reverse acc)
+    (let ((k (car ks)))
+      (xa-tr-own-ks (cdr ks) ctx
+        (if (and (> (len k) 3) (equal (sub k 0 3) "io:"))
+          (cons (cons (sub k 3 (len k)) (cdr (xa-avl-get k ctx))) acc)
+          acc)))))
 
 ;; Pass B entry point: rejects trait methods that would capture an existing name, then direct dispatch, one
 ;; abstract check copy per template, and every reachable monomorphized instance, appended in order.
@@ -175290,7 +175617,7 @@ KE U2 ^ !KE0 xA8w
          (_col (xa-tr-chk-collisions (xa-avl-keys-stk (list ctx) nil) ctx))
          (r (xa-tr-rw-top forms ctx (list nil nil 0) nil))
          (d (xa-tr-drain (nth 1 r) ctx nil)))
-    (xa-tr-auth-mod (xa-append-fast (nth 0 r) (car d)))))
+    (xa-tr-auth-mod (xa-append-fast (nth 0 r) (car d)) ctx)))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Cross-module interface seeding (incremental .xao linker).
