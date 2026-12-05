@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 1035 fns, 0 structs | 115 effectful]
+# [Alien pure view (python) | 1039 fns, 0 structs | 115 effectful]
 # effects: sys-exec=2, xa-jit-call=3, io=5
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -601,7 +601,9 @@ def xa_init_preintern_qelems(xs, slot, maxs, w, mod):
 def xa_init_preintern_qmap(pairs, slot, maxs, w, mod):
     return xa_init_preintern_qval(pairs, slot, maxs, al_wrap((w + 2)), mod)
 
-# Pre-intern a quoted vector literal's elements and compute exact stack-slot watermark.
+# Pre-intern a quoted vector literal's elements and compute exact stack-slot watermark: a staged literal
+# (`xa-init-qvec-staged-p`) holds its `n` elements in slots `slot..slot+n-1`, an in-place one only its heap vector in
+# `slot`, and its elements build above those slots.
 def xa_init_preintern_qvec(elems, slot, maxs, w, mod):
     if (xa_chk_plen(elems, 0) < 0):
         raise RuntimeError("Malformed vector literal: improper argument list")
@@ -610,7 +612,7 @@ def xa_init_preintern_qvec(elems, slot, maxs, w, mod):
         if al_num_eq(n, 0):
             return [maxs, al_wrap((w + 3)), mod]
         else:
-            slot1 = al_wrap((slot + n))
+            slot1 = (al_wrap((slot + n)) if al_truthy(xa_init_qvec_staged_p(slot, n)) else al_wrap((slot + 1)))
             max1 = (slot1 if (slot1 > maxs) else maxs)
             return xa_init_preintern_qelems(elems, slot1, max1, al_wrap((w + 3)), mod)
 
@@ -693,16 +695,46 @@ def xa_init_emit_qvec_loop_buf(elems, sl, slot1, qenv, acc):
         __th_3 = cons([3, 5, xa_slot_off(sl), 0], __th_2)
         return xa_init_emit_qvec_loop_buf(tail(elems), al_wrap((sl - 1)), slot1, qenv, __th_3)
 
-# Emit a quoted vector literal `#(...)` into rax as pre-normalized numeric IR onto a reverse accumulator.
+# Emit a quoted vector literal `#(...)` into rax as pre-normalized numeric IR onto a reverse accumulator. A literal too
+# wide for init-frame staging (`xa-init-qvec-staged-p`) is built in place by `xa-init-emit-qvec-heap-buf`.
 def xa_init_emit_qvec_buf(elems, slot, qenv, acc):
     n = xa_list_len(elems)
     if al_num_eq(n, 0):
         return cons([9, "rt_b_vec"], cons([4, 6, 0], cons([4, 7, 0], acc)))
-    else:
+    elif al_truthy(xa_init_qvec_staged_p(slot, n)):
         slot1 = al_wrap((slot + n))
         topsl = al_wrap((slot1 - 1))
         a1 = xa_init_emit_qvec_loop_buf(elems, topsl, slot1, qenv, acc)
         return cons([9, "rt_b_vec"], cons([14, 6, 5, xa_slot_off(topsl)], cons([4, 7, n], a1)))
+    else:
+        return xa_init_emit_qvec_heap_buf(elems, n, slot, qenv, acc)
+
+# Emit an in-place quoted vector build as pre-normalized numeric IR: `rt_w2p_alloc_vec_nil` allocates the nil-filled
+# `n`-element vector (from the old generation when it outgrows the nursery) into GC slot `slot`, then every element,
+# built above that slot, is stored through the `rt_rem_slot` write barrier at the vector's current address, reloaded
+# from the slot after each build since a collection may move it. Leaves the vector in rax.
+def xa_init_emit_qvec_heap_buf(elems, n, slot, qenv, acc):
+    voff = xa_slot_off(slot)
+    __th_1 = acc
+    __th_2 = cons([4, 7, n], __th_1)
+    __th_3 = cons([9, "rt_w2p_alloc_vec_nil"], __th_2)
+    __th_4 = cons([3, 5, voff, 0], __th_3)
+    __th_5 = xa_init_emit_qvec_heap_loop_buf(elems, 0, voff, al_wrap((slot + 1)), qenv, __th_4)
+    return cons([2, 0, 5, voff], __th_5)
+
+# Store quoted vector elements `i..` into the heap vector rooted at `[rbp+voff]`: build the element into rsi (nested
+# data uses slots from `slot1`), load the vector, point rdi at its element `i` (tagged address + 16 - 5 + 8i) and
+# call `rt_rem_slot`, which stores and records the slot when an old-generation vector receives a nursery object.
+def xa_init_emit_qvec_heap_loop_buf(elems, i, voff, slot1, qenv, acc):
+    if (elems is None):
+        return acc
+    else:
+        __th_1 = acc
+        __th_2 = xa_init_emit_qval_dst(head(elems), 6, slot1, qenv, __th_1)
+        __th_3 = cons([2, 7, 5, voff], __th_2)
+        __th_4 = cons([11, 7, al_wrap((11 + al_wrap((8 * i))))], __th_3)
+        __th_5 = cons([9, "rt_rem_slot"], __th_4)
+        return xa_init_emit_qvec_heap_loop_buf(tail(elems), al_wrap((i + 1)), voff, slot1, qenv, __th_5)
 
 # Emit a quoted list's right-to-left `rt_b_cons` loop directly as pre-normalized numeric IR, keeping atom-car
 # steps in registers (`mov rsi, rax`) and spilling to GC-rooted `[rbp+toff]` only before compound-car calls.
@@ -923,7 +955,8 @@ def xa_init_build_qvec_loop(elems, sl, ctx, mod):
         m1 = xa_emit(tail(rr), mov_mr(5, xa_slot_off(sl), 0))
         return xa_init_build_qvec_loop(tail(elems), (sl - 1), ctx1, m1)
 
-# Emit startup code constructing a quoted `#(...)` vector literal via `rt_b_vec`.
+# Emit startup code constructing a quoted `#(...)` vector literal via `rt_b_vec`, or in place
+# (`xa-init-build-qvec-heap`) when its elements would overrun the init-frame staging budget.
 def xa_init_build_qvec(elems, ctx, mod):
     if (xa_chk_plen(elems, 0) < 0):
         raise RuntimeError("Malformed vector literal: improper argument list")
@@ -931,6 +964,8 @@ def xa_init_build_qvec(elems, ctx, mod):
         n = xa_list_len(elems)
         if al_equal(n, 0):
             return xa_init_build_qvec0_in(ctx, mod)
+        elif (not al_truthy(xa_init_qvec_staged_p(xa_fnctx_xfcslot(ctx), n))):
+            return xa_init_build_qvec_heap(elems, n, ctx, mod)
         else:
             saved = xa_fnctx_xfcslot(ctx)
             sp = xa_ctx_alloc_slots(n, ctx)
@@ -943,6 +978,37 @@ def xa_init_build_qvec(elems, ctx, mod):
                 ctx2,
                 xa_emit(xa_emit(tail(ev), mov_ri(7, n)), lea_rm(6, 5, xa_slot_off(topsl)), call("rt_b_vec"))
             )
+
+# Emit startup code building a quoted vector literal too wide for init-frame staging (`xa-init-qvec-staged-p`) in
+# place: `rt_w2p_alloc_vec_nil` allocates it nil-filled into one reserved GC slot, then each element, built above that
+# slot, is stored through the `rt_rem_slot` barrier at the vector's current (reloaded) address. Leaves it in rax.
+def xa_init_build_qvec_heap(elems, n, ctx, mod):
+    saved = xa_fnctx_xfcslot(ctx)
+    sp = xa_ctx_alloc_slot(ctx)
+    voff = xa_slot_off(head(sp))
+    m1 = xa_emit(mod, mov_ri(7, n), call("rt_w2p_alloc_vec_nil"), mov_mr(5, voff, 0))
+    ev = xa_init_build_qvec_heap_loop(elems, 0, voff, tail(sp), m1)
+    ctx2 = xa_ctx_restore_slot(saved, head(ev))
+    return cons(ctx2, xa_emit(tail(ev), mov_rm(0, 5, voff)))
+
+# Emit startup code storing quoted vector elements `i..` into the heap vector rooted at `[rbp+voff]`: build the
+# element into rax, move it to rsi, point rdi at element `i` of the reloaded vector (tagged address + 16 - 5 + 8i)
+# and call `rt_rem_slot`, which stores it and records the slot when an old-generation vector gets a nursery object.
+def xa_init_build_qvec_heap_loop(elems, i, voff, ctx, mod):
+    if (elems is None):
+        return cons(ctx, mod)
+    else:
+        saved = xa_fnctx_xfcslot(ctx)
+        rr = xa_init_build_qval(head(elems), ctx, mod)
+        ctx1 = xa_ctx_restore_slot(saved, head(rr))
+        m1 = xa_emit(
+            tail(rr),
+            mov_rr(6, 0),
+            mov_rm(7, 5, voff),
+            add_ri(7, al_wrap((11 + al_wrap((8 * i))))),
+            call("rt_rem_slot")
+        )
+        return xa_init_build_qvec_heap_loop(tail(elems), al_wrap((i + 1)), voff, ctx1, m1)
 
 # Fast path emitting startup construction of an empty quoted vector `#()`.
 def xa_init_build_qvec0_in(ctx, mod):
@@ -14892,7 +14958,8 @@ def xa_air_m4b_merge_bclos_loop(xs, seen, acc):
 def xa_air_m4b_merge_bclos(a, b):
     return xa_air_m4b_merge_bclos_loop(xa_append_fast(a, b), {}, None)
 
-# Runtime functions the fixed M4b trampolines, startup and CLI paths call in every static ELF, whatever the program.
+# Runtime functions the fixed M4b trampolines, startup and CLI paths call in every static ELF, whatever the program
+# (`rt_w2p_alloc_vec_nil` and `rt_rem_slot` build a quoted vector too wide for init-frame staging in place).
 def xa_air_m4b_static_rt_roots():
     return [
         "rt_gc_run",
@@ -14931,6 +14998,7 @@ def xa_air_m4b_static_rt_roots():
         "rt_alloc",
         "rt_alloc_slow",
         "rt_rem_slot",
+        "rt_w2p_alloc_vec_nil",
         "rt_cli_file_arg",
         "rt_cli_aln_file_arg",
         "rt_cli_aln_manifest",
@@ -17311,7 +17379,7 @@ def xa_air_prep_cmod_mt(forms, caps_str, shk, o2, contracts, tc_mode, mt_opts):
 
 # Build the extra runtime root list required by --out-obj (--lib lifecycle, FFI marshalers, PAL, and main init).
 # BigInt literals and quoted constants (xa_init_program decodes them with rt_cstr_to_num) add that root in
-# xa-obj-rt-roots-for.
+# xa-obj-rt-roots-for; `rt_w2p_alloc_vec_nil` and `rt_rem_slot` build a quoted vector too wide for init-frame staging.
 def xa_obj_rt_extra_roots(lib_p, has_ffi_p, bclo_flbls):
     base = [
         "rt_gc_run",
@@ -17327,6 +17395,8 @@ def xa_obj_rt_extra_roots(lib_p, has_ffi_p, bclo_flbls):
         "rt_intern_buf",
         "rt_b_vec",
         "rt_b_f64",
+        "rt_rem_slot",
+        "rt_w2p_alloc_vec_nil",
         "rt_pal_init_fsgsbase",
         "rt_pal_mmap_anon_raw",
         "rt_pal_munmap_raw",
@@ -17543,7 +17613,9 @@ def xa_obj_x64_emit_tramps(exps, lib_pfx, fn_lbl_map, acc):
     return xa_obj_x64_emit_tramps_td(exps, lib_pfx, None, fn_lbl_map, acc)
 
 # Emit a GC-scannable 2-root prologue for tc-r15 mode (pushing tagged nil in slot -32 to preserve -40-slot*8 offsets).
+# A frame needing more GC slots than the walkers scan fails the compile (`xa-frame-slots-check`).
 def xa_obj_x64_pro_r15(nslots, acc):
+    _n = xa_frame_slots_check(nslots)
     buf = xa_asm(acc, push(5))
     buf_2 = xa_asm(buf, mov_rr(5, 4))
     buf_3 = xa_asm(buf_2, push_i(nslots))

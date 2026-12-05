@@ -2525,6 +2525,7 @@
 
 ;; Emit the function entry label(s), gs:[504] stack overflow guard (unless noguard), the sandbox frame-size cap and
 ;; fuel tick (sandbox JIT units), counted/uncounted/frameless frame setup, callee-root saves, and optional profiler hook.
+;; A counted frame whose GC slot count the GC walkers could not scan fails the compile (`xa-frame-slots-check`).
 (def xa-be-x64-emit-prologue-opts (fn-lbl aliases noguard-p fr st)
   (let* ((counted-p (xa-be-x64-fr-counted-p fr))
          (frameless-p (xa-be-x64-fr-frameless-p fr))
@@ -2537,6 +2538,7 @@
          (_sb-fchk (if (and sb-p (fx> tot-bytes 32768))
                      (error "Sandbox frame size limit exceeded")
                      t))
+         (_gc-fchk (if counted-p (xa-frame-slots-check n-tot) 0))
          (st0 (xa-be-x64-emit-entry-aliases aliases (xa-be-x64-emit (list 0 fn-lbl) st)))
          (st1a (if noguard-p
                  st0
