@@ -3,7 +3,8 @@
 ;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths]   (default: all)
 ;;;   pkg   exp.json/exp.path/exp.jsonl and exp.sse/exp.jsonrpc suites (--caps none) + Lean 4 extraction of exp.path
 ;;;   fs    exp.fs_safe live suite and the round-18 exp.sh/exp.testkit fail-closed and env-order regressions
-;;;   pure  exp.str/exp.sjson/exp.cli suite (--caps none) and their raising-path regressions
+;;;   pure  exp.str/exp.sjson/exp.cli suite (--caps none) and their raising-path regressions, plus the exp.prof
+;;;         profiler/flamegraph suite (--strict-types --caps none)
 ;;;   os    exp.sh/exp.bench/exp.testkit live suite (built ELF run with --call main; GC64K via --gc-size 65536)
 ;;;   fastpaths  cross-library regressions (tests/exp_lib_fastpaths_test.aln), plus atomic writes with a 255-byte
 ;;;         basename and the exp.fs_safe contract when CWD has been removed (-O1 and -O1 GC64K binaries).
@@ -159,14 +160,16 @@
     (run-modes repo-dir alien "exp_fs_safe" "tests/exp_fs_safe_test.aln" nil "ALL_TESTS_PASSED" (all-modes))
     (run-modes repo-dir alien "exp_r18_audit" "tests/exp_r18_audit_test.aln" nil "ALL_TESTS_PASSED" (all-modes))))
 
-;; Section pure: exp.str/exp.sjson/exp.cli and stdlib regression tests, in every mode.
+;; Section pure: exp.str/exp.sjson/exp.cli, exp.prof and stdlib regression tests, in every mode.
 (def run-pure (repo-dir alien tally) (!io !exec)
   (->> tally
     (run-modes repo-dir alien "exp_script_pure --caps none" "tests/exp_script_pure_test.aln" (list "--caps" "none") "wave1-cli-ok)" (all-modes))
     (run-modes repo-dir alien "exp_script_raises" "tests/exp_script_raises_test.aln" nil "ALL_TESTS_PASSED" (all-modes))
     (run-modes repo-dir alien "stdlib_result_recovery --caps none" "tests/stdlib_result_recovery_test.aln" (list "--caps" "none") "(t t t t t t)" (all-modes))
     (run-modes repo-dir alien "stdlib_macros --strict-types --caps none" "tests/stdlib_macros_strict_test.aln"
-      (list "--strict-types" "--caps" "none") "(t t t t t t t t t t)" (all-modes))))
+      (list "--strict-types" "--caps" "none") "(t t t t t t t t t t)" (all-modes))
+    (run-modes repo-dir alien "exp_prof --strict-types --caps none" "tests/exp_prof_test.aln"
+      (list "--strict-types" "--caps" "none") "\"PROF_TESTS_PASSED " (all-modes))))
 
 ;; /bin/sh harness: create dir $1, enter it, remove it, then exec $2 with the remaining arguments, so the program
 ;; starts in a deleted current directory (getcwd fails with ENOENT).
