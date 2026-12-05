@@ -1,0 +1,394 @@
+# AlienDB: Native Embedded & Distributed Database for Alien (`exp.db`)
+
+- **Status**: Draft v2.3 (Unanimously Approved across Opus, Codex/Sol, and Neon)
+- **Scope**: Opt-in Experimental Extension (`lib/exp/db/`, `tests/db/`, `bench/db/`, `bench/verify/db/`, `docs/ALIEN-DB-DESIGN.md`)
+- **Core Alien Impact**: **Zero stock cost** (same principle as ACR: zero bytes added to default Alien compiler, embedded stdlib, or static ELF64 binaries unless explicitly imported or enabled; gated by build artifact byte-parity check)
+
+---
+
+## 1. Motivation, Goals & Non-Goals
+
+Mainstream databases pay a steep impedance tax at every boundary: schemas live in SQL DDL while application logic lives in a host language, queries cross string parsing and dynamic tuple boxing on every request, stored procedures lack static determinism or formal guarantees, and embedded mobile databases (SQLite, Realm, CoreData) share almost nothing with distributed backend databases (FoundationDB, CockroachDB, Spanner, TAO/MySQL).
+
+**AlienDB** applies the exact same architectural principle as **ACR** to data storage: one zero-dependency, pure-by-default Alien core that compiles natively across **embedded targets** (Linux x86-64/AArch64 static binaries, Apple iOS/macOS Mach-O `--lib`, Android NDK ELF `--lib`, Win64, Wasm32) and scales horizontally into a **distributed backend** over ACR green actors (`acr_supervisor`, `acr_raft`, `acr_crdt`, `acr_cluster`, `acr_qos`, `acr_tls`, `acr_quic`).
+
+### Primary Goals
+1. **Beat existing engines for Alien-native clients**: Eliminate SQL lexing/parsing/planning, dynamic row boxing, ORM marshaling, and client-server serialization on the Alien-native path. Macro-compiled typed queries, affine `!T` in-place batch updates, and snapshot-aligned SIMD columnar scans target beating C `-O3` SQLite3 (and competing directly with LMDB/DuckDB/Redis) on matched durability and caching tiers.
+2. **Embedded + Distributed + TAO Social Graph from one pure core (eliminating disjoint stacks)**: Unify what traditionally requires 5+ separate systems (mobile SQLite/Realm, sharded MySQL, Memcache, TAO graph cache, and Wormhole CDC) into one pure engine serving single-device embedded apps (with offline CRDT sync), sharded OLTP backends (ACR + Raft), AND Facebook-scale TAO social graph workloads (typed Objects & Associations, inverse edges, O(1) counts, time-ordered range slices, and built-in 2-tier ACR leader/follower read caching).
+3. **Full vertical integration across the Alien stack**:
+   - **Type System**: Schemas are native Alien types; refinement predicates are statically verified row/scalar constraints; pure `--caps none` transactions returning `Result` guarantee deterministic state-machine execution without ambient I/O.
+   - **Compiler & Optimizer**: Hygienic macros compile schemas and queries directly into monomorphic AIR loops and SIMD columnar kernels; relational rewrite laws integrate with Alien's proof-carrying e-graph optimizer (`alien-opt`, Phase 2).
+   - **SQL Rendering (Human Review Views)**: Following `alien-render`, `db-render-sql` renders closed typed AlienDB schema and query ASTs into clean, strictly parameterized PostgreSQL and SQLite SQL for human/DBA review and differential testing.
+   - **Backward-Compatible SQL (Lower Perf Path)**: Existing SQL tooling and legacy clients execute against the same authoritative AlienDB state via a pure SQL compatibility adapter over `exp.sql` and a separate loopback-only `acr_pg` PostgreSQL v3.0 wire server.
+   - **Formal Verification & Deterministic Simulation**: Three explicitly bounded layers: (a) automated `--verify-native` / `--verify` (Lean 4) extraction on pure user schemas and transactions, (b) hand-modeled Lean 4 (`0 sorry`, sealed `--verify-acr-file` gate) inductive engine safety proofs with documented abstraction boundaries and differential conformance traces, and (c) FoundationDB/TigerBeetle-style deterministic crash/power-loss/partition simulation via `acr_chaos`.
+
+### Explicit Non-Goals (Prototype & v1 Discipline)
+- No full PostgreSQL system-catalog (`pg_catalog`) emulation, PL/pgSQL, Extended Query Protocol, or remote unauthenticated PG access in M0 (loopback Simple Query Protocol only in M0; TLS + Extended Query deferred to Phase 1).
+- No shared mutable cross-actor buffer pool (fights ACR heap isolation; AlienDB is strictly shared-nothing per shard).
+- No cross-shard atomic transactions (2PC-over-Raft / Calvin), composite secondary indexes, or full Serializable Snapshot Isolation (SSI) in M0; all require dedicated Phase 1/2 RFCs (§2.2, §3.3, §4.4).
+- No untrusted-storage cryptographic MAC / anti-rollback guarantee in M0 (CRC32C detects accidental bitrot and torn writes; full authenticated storage over manifest + checkpoint + WAL + anti-rollback root is deferred to Phase 1).
+- No unverified claims of power-loss `fdatasync` durability before Phase 1 adds explicit kernel `fdatasync`/dir-`fsync`/positional `io_uring` syscalls to Alien's runtime; every durability tier and benchmark discloses its exact sync boundary honestly (§4.3).
+
+---
+
+## 2. System Architecture: One Pure Core, Two Deployment Profiles
+
+```text
+                       +---------------------------------------------------+
+                       |      Alien Application / Agent / SQL Client       |
+                       +-------------------------+-------------------------+
+                                                 |
+            +------------------------------------+------------------------------------+
+            | Alien-Native Fast Path (Zero SQL)  |  Backward-Compat SQL Path          |
+            |  (deftable) (defquery) (deftxn)    |   sql_compat.aln (pure, exp.sql)   |
+            |  Typed Structs / Refinements / AIR |   acr_pg_srv.aln (loopback PG v3)  |
+            |                                    |   sql_render.aln (PG / SQLite SQL) |
+            +-----------------+------------------+------------------+-----------------+
+                              |                                     |
+                              +------------------+------------------+
+                                                 v
+          +---------------------------------------------------------------------------+
+          |         PURE FUNCTIONAL CORE (--caps none --strict-types --verify)        |
+          |  * Single Authoritative Commit Root (DbSnap: tables + indexes + schema)   |
+          |  * 32-Way HAMT PK + Hash Equality Indexes + Ordered B-Tree Range Indexes  |
+          |  * Snapshot-Keyed Immutable Columnar Segments (i64-vec / f64-vec SIMD)    |
+          |  * Single-Writer Serializable Lane + First-Committer-Wins SI (Not SSI)    |
+          |  * ADBW v1 Binary WAL + Manifest-Selected Epoch Checkpoint Codec          |
+          |  * Relational Algebra AST, Certified Rewrites & Parameterized SQL Render  |
+          +----------------------+----------------------------------+-----------------+
+                                 |                                  |
+         +-----------------------v---------------+  +---------------v--------------------+
+         |  EMBEDDED PROFILE (Mobile / Local)    |  | DISTRIBUTED PROFILE (--acr)        |
+         |  * Zero-hop in-process handle         |  | * Shared-nothing DbShard actors    |
+         |  * Single-writer + O(1) snap handle   |  | * acr_supervisor + acr_qos quotas  |
+         |  * Manifest + epoch WAL/ckpt files    |  | * acr_raft (CP: Raft log = WAL)    |
+         |  * iOS/Android --lib + exp.mobile UI  |  | * acr_crdt (AP: CRDT-only tables)  |
+         |  * Memory cap (<50 MiB prototype)     |  | * Single-shard linearizable txns   |
+         |  * Offline acr_crdt cloud sync        |  | * Bounded best-effort actor CDC    |
+         +-----------------------+---------------+  +---------------+--------------------+
+                                 |                                  |
+                                 +----------------+-----------------+
+                                                  v
+          +---------------------------------------------------------------------------+
+          |                     THIN STORAGE & CHAOS SHELL                            |
+          |  * Prototype (Tier 0/1): memory, or buffered WAL + manifest atomic rename |
+          |  * Phase 1 (Tier 2): async io_uring / dirty-pool pread/pwrite/fdatasync   |
+          |  * Verification: ChaosDisk (volatile vs synced file & dir metadata)       |
+          +---------------------------------------------------------------------------+
+```
+
+### 2.1 Embedded Profile (Mobile Native, CLI, Single-Node Services)
+- Compiles inside the host Alien binary or C-ABI `--lib` shared/static library across all supported Alien targets (see Target Matrix in §4.3).
+- **Single Authoritative Commit Root**: All tables, primary keys, authoritative secondary indexes, schema registry, and `tx_id` live inside one immutable `DbSnap` root. A commit publishes the new `DbSnap` atomically only after WAL append/sync completes cleanly (never partially exposing rows without updated indexes).
+- **Snapshot Lifetime & Memory Accounting**: Creating a `DbSnap` handle is `O(1)` (pointer share), **not** zero memory cost: live readers pin old HAMT/B-tree nodes, and writes copy modified tree paths (FBIP in-place mutation applies only when a structure is uniquely owned `!T` during uncommitted batch construction). `DbEngine` tracks `min_active_snap_tx_id` via an explicit snapshot registry with configurable `max_retained_snaps`, `snap_lease_ms`, and `max_mem_bytes` soft budget (evicting unpinned `ColSegment` caches first, oldest `snap_tx_id` first, then rejecting new writers with `Err(DbErrMemLimit)`).
+- **Prototype Dataset Envelope**: Because Prototype Embedded keeps active indexes in memory (3x-6x raw payload footprint with secondary indexes), it explicitly targets embedded datasets `< 50 MiB` on mobile and `< 1 GiB` on servers until Phase 1b paged out-of-RAM storage (`!PageBuf`) lands.
+- **Writer Ownership & Uncertain Write Fencing**:
+  - **Tier 1 (Prototype)** requires externally enforced single-process writer ownership on `<db_dir>` (an advisory `LOCK` file is checked on open as a guard against accidental misuse; atomic kernel `flock(2)` directory ownership is added in Phase 1 Tier 2).
+  - **Uncertain Write Fencing**: If an append, sync, or manifest-switch operation returns an uncertain I/O failure (`EIO`, short write, partial rename), the writer transitions immediately to `FENCED` state, returns `Err(DbErrUncertainWrite)` (never claiming a definite abort when the frame may already have persisted and replay as committed), and refuses further writes until explicit recovery resolves the active epoch and committed prefix.
+
+### 2.2 Distributed Profile (`--acr`, Backend Scale)
+- **Shared-Nothing `DbShard` Green Actors**: Keyspaces partition into logical shards by hash or range. Each shard is an ACR actor with its own isolated heap (16 KiB initial nursery, zero stop-the-world global GC), supervised by `acr_supervisor` (`one-for-one` restart + WAL/Raft recovery), bounded by `acr_qos` heap quotas and mailbox watermarks so per-actor GC stays short and never trips Raft election timeouts.
+- **Per-Table Replication Modes (Mutually Exclusive Within One Transaction)**:
+  - **Strongly Consistent (`:sync raft`)**:
+    - **Single authoritative log (zero double-logging)**: In `:sync raft` mode, `acr_raft`'s replicated log *is* the sole durability log; no second shard `ADBW` WAL is written.
+    - **Deterministic Apply, Leadership Barrier & Snapshot Compaction Contract**: Only committed Raft entries apply to `DbSnap` in log order, and **a replica's current term never affects whether a committed entry takes effect** (a later leader applies older-term committed entries identically; any optimistic CAS/version validation compares strictly against replicated state, never local term). After winning an election, a new leader MUST commit its current-term no-op entry and **apply all entries through that barrier index** before evaluating any new physical write transaction against `DbSnap` (guaranteeing no inherited entry can commit ahead of an evaluated transaction). Local checkpoints / Raft `InstallSnapshot` images atomically persist `(DbSnap, last_included_index, last_included_term, cluster_membership, min_live_client_id, dedup_table)` and restore all six fields atomically on snapshot install. Log compaction truncates entries `<= last_included_index` **only after** the snapshot is durably installed.
+    - **Idempotency & ReadIndex Contract**: Deduplication uses **latest-only per-client sequence replay** (`client_id -> (highest_seq, cached_reply)`) plus a replicated, snapshotted monotonic `min_live_client_id` floor (starting at `1`), updated deterministically inside the Raft apply loop:
+      - If `client_id < min_live_client_id`: fail closed with `Err(DbErrClientEvicted)` without executing.
+      - If `client_id` is new (not in `dedup_table`): MUST have `req_seq == 1` (executes and records `(1, reply)`); any `req_seq != 1` fails closed with `Err(DbErrSeqGap)` without executing.
+      - If `client_id` is present with `(highest_seq, cached_reply)`: `req_seq == highest_seq` returns `cached_reply`; `req_seq == highest_seq + 1` executes and updates `(highest_seq + 1, reply)`; `req_seq < highest_seq` fails closed with `Err(DbErrDedupEvicted)`; `req_seq > highest_seq + 1` fails closed with `Err(DbErrSeqGap)` without executing.
+      - Client retirement runs exclusively through a committed Raft entry `RETIRE_CLIENTS(new_floor)` that sets `min_live_client_id = max(min_live_client_id, new_floor)` and deletes entries with `client_id < min_live_client_id`, guaranteeing retired clients can never be treated as new even across snapshot install.
+      - Linearizable reads invoke `raft-read-ready` / ReadIndex and **wait until local `last_applied >= read_index`** before reading `DbSnap`.
+  - **Multi-Master / Geo-Replicated (`:sync crdt`)**:
+    - Restricted strictly to CRDT-typed columns (`GCounter`, `PNCounter`, `LWWRegister`, `ORSet`, `MVRegister` from `acr_crdt`) and merge-preserved constraints only (no arbitrary cross-column `CHECK` invariants, global uniqueness, or balance conservation).
+    - Local secondary indexes update atomically inside the shard actor on every gossip merge (`acr_cluster`/`acr_swim`). **TTL-only tombstone garbage collection is disabled in M0** (full causal context is retained; causal-stability GC with retired-replica fencing is deferred to Phase 2 so offline replicas can never resurrect deleted ORSet elements).
+  - **No Mixed-Mode Atomic Transactions**: Attempting a single transaction spanning a `:sync raft` table and a `:sync crdt` table is rejected fail-closed at compile/plan time.
+- **Transaction Scope (Prototype vs Phase 2)**:
+  - **Prototype / v1**: Atomic transactions are **single-shard linearizable** strictly in the single-writer serializable lane (1 actor hop locally, 1 Raft round for `:sync raft`). Scatter/gather multi-shard reads are explicitly labeled **non-snapshot across shards** (`db-scatter-read`, no global cross-shard snapshot guarantee).
+  - **Phase 2 (Deferred Dedicated RFCs)**: Cross-shard atomic transactions require separate specifications and proofs:
+    - *2PC-over-Raft*: Global TSO/HLC snapshot timestamps, durable `TXN_PREPARE` / intent records in Raft logs, Raft-replicated coordinator decision log, leader lease fencing, and recovery/timeout state machine.
+    - *Calvin Deterministic Mode*: Replicated global sequencer layer, complete statically declared read/write key sets, deterministic cross-shard read forwarding, and replay recovery.
+- **Bounded Best-Effort Reactive CDC (`db-subscribe`)**:
+  - Subscribers register a typed `(pid DbChangeMsg)` with a shard actor and a bounded credit/queue cap (default `max_buffered = 1024`).
+  - Commits never block on slow subscribers. When credit hits 0 or an `acr_qos` watermark trips, the shard drops notifications for that subscriber and sets `gap_detected = true`. Once capacity returns, the shard delivers **exactly one** `(DbChangeGap last_delivered_tx current_tx)` notice per backpressure episode (clearing `gap_detected`) so the subscriber resyncs from a fresh snapshot. (Durable cursor-based CDC is deferred to Phase 2.)
+- **Cross-Actor Result Transfer**: Small rows copy across isolated ACR heaps via standard actor messages; bulk numeric result batches (`>= 64 KiB` `!i64-vec`/`!f64-vec` on Linux x86-64) can opt into `acr_linear` O(1) `mremap` page moves (with transparent copy fallback on AArch64 / non-Linux / smaller batches, benchmarked explicitly).
+
+### 2.3 Unified TAO Social Graph Model & 2-Tier ACR Leader/Follower Cache
+To avoid running separate relational + cache + graph + invalidation stacks for social graph workloads (as described in the public USENIX ATC 2013 TAO architecture), AlienDB treats **TAO Objects & Associations** as a first-class data model over the exact same pure core and ACR actor runtime (`lib/exp/db/tao.aln`, `lib/exp/db/tao_acr.aln`):
+- **Data Model**:
+  - **Objects (`TaoObj`)**: `(id: i64, otype: sym, version: u60, data: str)` stored in the shard's primary HAMT (`obj_get`, `obj_add`, `obj_update`, `obj_delete`).
+  - **Associations (`TaoAssoc`)**: `(id1: i64, atype: sym, id2: i64, time: i64, data: str)` partitioned by `id1` and indexed per `(id1, atype)` by a dual persistent structure:
+    1. `by-id2`: 32-way HAMT `(map i64 TaoAssoc)` for `O(log32 D)` `assoc_get(id1, atype, id2_list)` and overwrite detection;
+    2. `by-time`: unboxed persistent AVL `IntOrdTree` ordered by `(time, id2)` giving **`O(1)` `assoc_count(id1, atype)`** via subtree size, **`O(log D + limit)` `assoc_range(id1, atype, offset, limit)`** in `(time DESC, id2 DESC)` order, and **`O(log D + limit)` `assoc_time_range(id1, atype, high, low, limit)`**.
+- **Bidirectional Inverse Associations & Canonical Write Owner**:
+  - Schemas register inverse pairs `(atype <-> inv_atype)` (e.g., `FRIEND <-> FRIEND`, `AUTHORED <-> AUTHORED_BY`, `LIKED <-> LIKED_BY`).
+  - **Same-shard (embedded or co-located `id1`, `id2`)**: Forward and inverse edges update **atomically in one commit** (strict symmetry invariant proved in Lean 4 for both distinct `atype != inv` and self-inverse `atype == inv`).
+  - **Cross-shard (`shard(id1) != shard(id2)`)**: Each logical edge designates one **canonical write owner** (for asymmetric pairs, the forward `atype` on `shard(id1)`; for self-inverse pairs like `FRIEND`, `min(id1, id2)` routes canonical writes to `shard(min(id1, id2))`!). The canonical owner assigns a monotonic `(edge_ver, tombstone)` and replicates the inverse edge asynchronously to the peer shard; periodic shard-to-shard anti-entropy scans (independent of best-effort CDC) repair missed deliveries in Phase 1 (M0 delivers best-effort async inverse messages within one ACR process).
+- **2-Tier Leader / Follower ACR Cache & Consistency Contract**:
+  - **Leader Tier**: `N` authoritative `TaoLeader` ACR actors owning shard state (`id1 % N`) and WAL/Raft durability.
+  - **Follower Tier**: `M` horizontally scalable `TaoFollower` ACR actors caching hot objects and association counts with bounded single-entry eviction (`max_entries`).
+  - **Read-Through, Read-Your-Writes (RYW) & Refill Fencing**:
+    - Originating-follower **RYW** is guaranteed via **session affinity + update-before-ack**: the follower updates its local cache from the committed leader reply *before* acknowledging the client, while the leader skips invalidating the originating follower and pushes invalidations to peer followers.
+    - Peer followers provide eventual consistency within push latency (strong reads bypass followers and hit `TaoLeader` directly, or pass a minimum-version token in Phase 1).
+    - **Refill Fencing & Gap Recovery**: In Phase 1, refills carry leader object `version` so a stale in-flight refill (`refill_ver < invalidated_ver`) is rejected, and a CDC `DbChangeGap` or leader restart triggers full follower cache flush so no dropped invalidation can leave stale entries cached indefinitely.
+- **SQL Rendering for TAO**: `tao-render-ddl` and `tao-render-assoc-range-sql` render TAO object/association schemas and queries into standard PostgreSQL/SQLite SQL for human DBA review and SQL interoperability.
+
+---
+
+## 3. Type System, Compiler, SQL Renderer & SQL-Compat Integration
+
+### 3.1 Numeric, String & `NULL` Domain Contract (61-Bit Fixnum Safe)
+Alien's native `i64` is a **61-bit signed fixnum** `[-2^60, 2^60 - 1]` (`[-1152921504606846976, 1152921504606846975]`). Values outside this range promote to `BigInt` at runtime. AlienDB enforces a strict, uniform numeric contract across disk, memory, SQL, PG wire, and C-ABI boundaries:
+
+| AlienDB Type | Exact Value Domain | On-Disk LE Encoding | SQL Dialect Mapping | Out-of-Range / Edge Behavior |
+|---|---|---|---|---|
+| `i64` | Signed 61-bit `[-2^60, 2^60 - 1]` | 8-byte signed LE (top 4 bits must sign-extend bit 60) | PG `BIGINT` / SQLite `INTEGER` | **Fail closed** (`Err(DbErrRange)`) on disk decode, arithmetic overflow via checked `db-i64-*`, SQL/PG ingest, and C-ABI ingress |
+| `u60` *(metadata: `lsn`, `tx_id`, `epoch`)* | Unsigned 60-bit `[0, 2^60 - 1]` | 8-byte unsigned LE (top 4 bits MUST be `0`) | Internal metadata | **Fail closed** on decode or exhaustion (wraparound strictly forbidden) |
+| `f64` | Finite IEEE-754 double (`NaN` rejected fail-closed in strict mode; `-0.0` normalized to `+0.0` in indexed keys while preserved in non-key columns) | 8-byte IEEE-754 LE | PG `DOUBLE PRECISION` / SQLite `REAL` | Reject `NaN` fail-closed in strict mode & indexed keys |
+| `bool` | `nil` (`0`) or `t` (`1`) | 1-byte (`0` or `1`) | PG `BOOLEAN` / SQLite `INTEGER` | Fail closed on non-`0`/`1` byte |
+| `str` | Valid UTF-8, length-prefixed (`u32 <= 4 MiB`), **no embedded NUL (`0x00`)** at SQL/C-ABI boundaries | `u32 len` + UTF-8 bytes | PG `TEXT` / SQLite `TEXT` | Fail closed on invalid UTF-8, over-limit length, or embedded NUL |
+| `bytes` | Raw immutable byte string (`u32 <= 4 MiB`) | `u32 len` + raw bytes | PG `BYTEA` / SQLite `BLOB` | Fail closed on over-limit length |
+| `(? T)` | Nullable column (`None` = SQL `NULL`, `Some v` = value) | 1-byte presence tag (`0` or `1`) + payload | Nullable column (`NULL` allowed) | 3-valued SQL logic mapped explicitly at SQL boundary; excluded from `NOT NULL` |
+
+*(Full signed 64-bit `i64-raw` packed columns for external 64-bit IDs are deferred to Phase 1 as an explicit opt-in type.)*
+
+### 3.2 Schema Declaration (`deftable`) & Schema Evolution
+```lisp
+(deftable Account
+  (:version 1)
+  (:pk id i64)
+  (:col owner str)
+  (:col balance i64 (>= balance 0))
+  (:col tier i64 (and (>= tier 0) (<= tier 3)))
+  (:index idx-owner owner)              ; single-column hash equality index (HAMT)
+  (:ordered-index idx-balance balance)) ; single-column ordered range/sort index (B-tree)
+```
+
+At compile time, `(deftable Account ...)` expands hygienically into:
+1. Native immutable `(struct Account (id i64) (owner str) (balance i64) (tier i64))` + constructors/accessors.
+2. Pure row-invariant validator `(def Account-valid-p ((r Account)) -> bool ...)` plus a refined checked constructor whose inline contract is directly provable by `--verify-native` and `--verify` (Lean 4).
+3. Canonical versioned binary row codec (`Account-encode` / `Account-decode`) prefixed with **`schema_version:u32`** (uniform `u32` width across row codecs, catalog, and `SCHEMA_REG` WAL records), enforcing exact bounds, UTF-8 validity, and 61-bit range checks fail-closed.
+4. Typed index key extractors and a pure `TableSchema` value (`Account-schema`) holding table name, `schema_version:u32`, column types, refinement ASTs, and index specs.
+5. **Schema Evolution**: `TableSchema` carries monotonic `schema_version:u32` persisted in checkpoints and `SCHEMA_REG` WAL records. Tables bind by persisted `(table_id, table_name, schema_version)` so reordering `(deftable ...)` declarations across restarts never corrupts data. Pure migration functions `(OldRow -> (Result NewRow DbErr))` upgrade rows lazily on decode or eagerly on checkpoint.
+
+### 3.3 Native Compiled Queries (`defquery`) & Index / Physical Plan Contract
+Queries bind explicitly to a table's generated schema descriptor (working cleanly across modules without hidden global macro state):
+
+```lisp
+(defquery rich-accounts ((snap DbSnap) (min-tier i64) (min-bal i64))
+  (:from Account :pk id :cols (id owner balance tier) :indexes ((idx-balance :ordered balance)))
+  (:where (and (= tier min-tier) (>= balance min-bal)))
+  (:order-by balance :desc :tie-break id :asc)
+  (:limit 20)
+  (:select id owner balance))
+```
+
+**Explicit Index & Physical Plan Contracts**:
+- **Primary Key (`:pk`)**: 32-way HAMT `(map Pk Row)` -> `O(log32 N)` lookup/update/delete; `O(1)` snapshot handle share.
+- **Hash Equality Secondary Index (`:index`)**: Single-column `(map IdxKey (map Pk bool))` -> `O(log32 N + K)` exact equality lookup (`=`), `O(log32 N)` insert/delete. Intended for medium/high cardinality (packed PK vector / bitmap storage and multi-column composite indexes are deferred to Phase 1). **Never used for range queries.**
+- **Ordered Secondary / PK Range Index (`:ordered-index`)**: Single-column persistent copy-on-write B+tree (branching factor 32, leaf chunks of 16-32 sorted `(IdxKey, Pk)` pairs) -> `O(log32 N)` insert/delete, `O(log32 N + K)` ordered range scans (`>=`, `<=`, `between`) and `ORDER BY` prefix walks with deterministic `Pk` tie-breaking.
+- **Snapshot-Keyed Immutable Columnar Segments (`ColSegment`)**:
+  - Columnar SIMD caches are **never mutated in place** across live MVCC snapshots.
+  - Each `ColSegment` is an immutable struct keyed by **`(db_uuid, table_id, snap_tx_id)`** covering the complete table snapshot (`row_count` rows in canonical PK-sorted order) with packed `i64-vec` / `f64-vec` arrays and validity bitmaps for nullable columns.
+  - **Eviction**: Segments whose `snap_tx_id` has zero live readers in the snapshot registry are immediately eligible for eviction; under `max_mem_bytes` pressure, `DbEngine` evicts oldest `snap_tx_id` segments first.
+  - **Equivalence Contract**: Integer `SUM`/`COUNT`/`MIN`/`MAX` use checked 61-bit arithmetic (returning `Err(DbErrRange)` identically on overflow across both row and columnar paths; empty input returns `COUNT=0` and `None` for `SUM`/`MIN`/`MAX`/`AVG`; `NULL` rows excluded identically). Because IEEE-754 `f64` addition is non-associative, `f64` columnar sums explicitly specify deterministic left-to-right canonical PK order (matching the row scan order) or label SIMD parallel `f64` reduction as an opt-in `:approx-fp` fast path!
+- **Deterministic Ordering & `LIMIT` Pushdown**: `LIMIT k` without `ORDER BY` is explicitly unordered; `ORDER BY col` always breaks ties deterministically by primary key. Top-K selection (`O(N log K)`) is used when `ORDER BY` does not match an ordered index; `LIMIT` never pushes below a non-order-preserving `Filter` or `Sort`.
+
+### 3.4 Pure Effect-Checked Transactions (`deftxn`): Concrete Calling Convention
+Transactions are 100% pure (`--caps none --strict-types`), using Alien's Layer-2 `Result` type (`lib/result.aln`, zero `!try` capability needed) and checked 61-bit arithmetic (`db-i64-add`, `db-i64-sub`):
+
+```lisp
+;; Pure row/scalar invariant verified directly by --verify-native and --verify (Lean 4)
+(def debit-checked ((bal i64 (>= bal 0)) (amt i64 (>= amt 0)))
+    -> (i64 (and (>= result 0) (<= result bal)))
+  (if (> amt bal) bal (- bal amt)))
+
+;; Pure database transaction over immutable DbTxn staging context (zero !io / !try)
+(deftxn transfer-account ((tx DbTxn) (from-id i64) (to-id i64) (amt i64)) -> (Result (pair DbTxn i64) DbErr)
+  (cond
+    ((<= amt 0) (Err (DbErrConstraint "transfer amount must be positive")))
+    ((= from-id to-id) (Err (DbErrConstraint "self-transfer forbidden")))
+    (t
+     (let-result ((src (db-txn-get-Account tx from-id))
+                  (dst (db-txn-get-Account tx to-id)))
+       (if (< (account-balance src) amt)
+         (Err (DbErrConstraint "insufficient funds"))
+         (let-result ((new-src-bal (db-i64-sub (account-balance src) amt))
+                      (new-dst-bal (db-i64-add (account-balance dst) amt)))
+           (let* ((src2 (account-with-balance src new-src-bal))
+                  (dst2 (account-with-balance dst new-dst-bal))
+                  (tx1  (db-txn-put-Account tx from-id src2))
+                  (tx2  (db-txn-put-Account tx1 to-id dst2)))
+             (Ok (cons tx2 new-src-bal)))))))))
+```
+
+**Execution & Isolation Contract**:
+1. **Single-Writer Strictly Serializable Lane (`db-exec-txn`, Default)**: Inside the embedded writer or ACR shard actor, `db-exec-txn` binds `tx` to the latest committed `DbSnap`, executes the pure `deftxn`, validates all modified row refinements, appends the atomic write-set to the WAL (or Raft log), waits for durability per tier, and atomically publishes the new `DbSnap` root. Because read, compute, and commit serialize inside the writer lane, **single-shard transactions in this lane are Strictly Serializable** (zero write skew).
+2. **Optimistic Snapshot Isolation (`db-begin-si` / `db-commit-si`, Opt-In)**: `db-begin-si` pins an immutable `DbSnap` at `base_tx_id` with a `lease_deadline_ms` in the snapshot registry. At commit, the writer validates ALL four preconditions before merging the staged write-set onto the latest committed root:
+   - (a) **Lease live**: `now_ms <= snap.lease_deadline_ms` (else `Err(DbErrLeaseExpired)`);
+   - (b) **Conflict history retained**: `base_tx_id >= min_retained_conflict_tx_id` (else `Err(DbErrHistoryPruned)`);
+   - (c) **Zero write-write overlap**: no key in the staged write-set was modified by any committed transaction with `tx_id > base_tx_id` (else `Err(DbErrConflict)`);
+   - (d) **Zero schema conflict**: for every accessed table `T`, `current_snap.schema_version[T] == base_snap.schema_version[T]` (else `Err(DbErrConflict)`).
+   **Explicitly labeled First-Committer-Wins Snapshot Isolation (SI), NOT SSI** (write skew is possible and documented; full SSI is deferred to Phase 2). Conflict history older than `min_active_snap_tx_id` is pruned on every commit.
+
+### 3.5 SQL Rendering (`sql_render.aln`): Closed AST & Zero SQLi
+Following `tools/xa_render.aln`, `sql_render.aln` (`--caps none --strict-types`) renders closed typed `TableSchema` and `QueryAst` values into `--dialect postgres` or `--dialect sqlite`:
+- **Mandatory Parameterization**: Every query literal/parameter renders strictly as a numbered placeholder (`$1, $2, ...` in Postgres; `?1, ?2, ...` in SQLite) paired with a typed `(list ParamVal)` bind list. **No inline string-escaped user literals are ever emitted.**
+- **Strict Identifier Quoting**: Identifiers must be valid non-empty UTF-8 with zero NUL/control bytes (`< 0x20` rejected fail-closed). Identifiers matching `^[A-Za-z_][A-Za-z0-9_]*$` (excluding SQL reserved keywords) render clean or double-quoted; any other allowed identifier is double-quoted with `"` doubled (`""`) in both Postgres and SQLite.
+- **Restricted DDL `CHECK` Rendering**: Only a closed pure arithmetic/comparison AST subset (`=`, `!=`, `<`, `<=`, `>`, `>=`, `and`, `or`, `not`, `+`, `-`, column refs, integer literals) renders into SQL `CHECK (...)`; any unsupported predicate fails closed with `Err` rather than silently dropping a constraint.
+- **Provenance Comments**: Optional `-- AlienDB: <query-name>` comments reject `\r`, `\n`, and control characters fail-closed.
+
+### 3.6 Backward-Compatible SQL (`sql_compat.aln`) & Loopback PG Wire (`acr_pg_srv.aln`)
+Cleanly separated into two modules:
+1. **`lib/exp/db/sql_compat.aln` (Pure, `--caps none`)**: Translates SQL queries through `lib/exp/sql.aln` against the single authoritative `DbSnap` / `DbEngine`.
+   - **Single Write Authority & Serialization Point**: Read queries execute against a pinned `DbSnap` (bounded by `max_rows`, `max_bytes`, `max_depth`). **All SQL writes (`INSERT`/`UPDATE`/`DELETE`) evaluate their `WHERE` predicates and update expressions strictly inside the single-writer serializable lane** (eliminating stale-snapshot overwrites) and commit through the exact same refinement check, index maintenance, and WAL path as Alien-native `deftxn`.
+2. **`lib/exp/db/acr_pg_srv.aln` (`--acr`, `!actors !net !io`)**: Reuses `lib/acr_pg.aln` server encoders over `acr_net` TCP actors.
+   - **M0 Security Scope (Loopback-Only)**: In M0, the listener binds **strictly to `127.0.0.1` loopback** (non-loopback bind addresses are rejected fail-closed in M0; remote access is deferred to Phase 1 when authenticated TLS 1.3 via `acr_tls` + SCRAM-SHA-256 + authorization + query-work limits land). Loopback requires explicit configured password/MD5 auth unless the caller passes `--trust-local-loopback` explicitly.
+   - **Protocol Matrix (M0)**: Handles `SSLRequest` cleanly (`'N'` on loopback), StartupMessage v3.0, Simple Query Protocol (`'Q'`), `ReadyForQuery` (`'I'`/`'T'`/`'E'`), `RowDescription`, `DataRow`, `CommandComplete`, `ErrorResponse`, and `Terminate` (`'X'`). Rejects Extended Query (`Parse`/`Bind`/`Execute`) cleanly with SQLSTATE `0A000` (`feature_not_supported`, deferred to Phase 1). Enforces strict caps on message size (`<= 1 MiB`), query length (`<= 64 KiB`), rows (`<= 10,000`), and per-connection timeout.
+
+---
+
+## 4. Storage Engine, Crash-Safe Manifest/WAL Protocol & Durability Tiers
+
+### 4.1 Crash-Safe Manifest + Epoch-Paired Checkpoint & WAL Protocol
+Every durable database directory uses **immutable epoch-named files selected by one atomic manifest**:
+
+```text
+<db_dir>/
+  MANIFEST              ; atomic-renamed 64-byte manifest selecting active (db_uuid, epoch, ckpt_lsn)
+  ckpt.<epoch>.adbc     ; immutable checkpoint snapshot at exact committed LSN ckpt_lsn
+  wal.<epoch>.adbw      ; append-only WAL containing committed frames with lsn > ckpt_lsn
+  LOCK                  ; advisory lockfile (upgraded to kernel flock(2) in Tier 2)
+```
+
+**Manifest File Format (`ADBM v1`, fixed 64 bytes; future schema bumps advance `version`)**:
+- `0..3`: `magic` = bytes `0x41 0x44 0x42 0x4D` (`"ADBM"`)
+- `4..5`: `version:u16` = `1`
+- `6..7`: `flags:u16` = `0` (reserved, fail-closed)
+- `8..23`: `db_uuid:16B` (generated from OS CSPRNG `/dev/urandom` / `getrandom(2)` / WASI `random_get`, or explicitly supplied by deterministic test harnesses; fail-closed if no entropy source exists)
+- `24..31`: `epoch:u60` (8-byte LE, top 4 bits `0`, monotonic starting at `1`)
+- `32..39`: `ckpt_lsn:u60` (8-byte LE, exact last committed LSN baked into `ckpt.<epoch>.adbc`)
+- `40..47`: `ckpt_tx_id:u60` (8-byte LE, exact last committed `tx_id` baked into `ckpt.<epoch>.adbc`)
+- `48..59`: `reserved:12B` (`0`, fail-closed)
+- `60..63`: `crc32c:u32` (Castagnoli CRC32C over bytes `0..59`)
+
+**Database Initialization (`db-create`)**:
+1. Write valid empty `ckpt.1.adbc` (`db_uuid, epoch=1, ckpt_lsn=0, ckpt_tx_id=0`, CRC32C footer) and valid empty `wal.1.adbw` (36-byte file header for `db_uuid, epoch=1`).
+2. Sync both files (Tier 2).
+3. Write `MANIFEST.tmp` (`db_uuid, epoch=1, ckpt_lsn=0, ckpt_tx_id=0`), sync (Tier 2), atomically `sys-rename("MANIFEST.tmp", "MANIFEST")`, sync directory (Tier 2).
+
+**Crash-Safe Checkpoint Handover (`epoch E -> E+1`, Writer Paused at Committed LSN `C`)**:
+1. Write full immutable snapshot at LSN `C` to `ckpt.<E+1>.adbc` (carrying `db_uuid, epoch=E+1, ckpt_lsn=C, ckpt_tx_id=T`, CRC32C footer).
+2. Create successor WAL `wal.<E+1>.adbw` containing its valid 36-byte header (`db_uuid, epoch=E+1`, header CRC32C).
+3. In Tier 2: `fdatasync(ckpt.<E+1>.adbc)`, `fdatasync(wal.<E+1>.adbw)`, and `fsync(dir)`.
+4. Write `MANIFEST.tmp` pointing to `(db_uuid, epoch=E+1, ckpt_lsn=C, ckpt_tx_id=T)`, `fdatasync` (Tier 2), atomically `sys-rename("MANIFEST.tmp", "MANIFEST")`, `fsync(dir)` (Tier 2).
+5. Resume writer appending to `wal.<E+1>.adbw` (starting at LSN `C + 1`).
+6. Only *after* Step 4 succeeds, garbage-collect `ckpt.<E>.adbc` and `wal.<E>.adbw`.
+
+**Post-Torn-Tail Recovery Rollover Rule (CRITICAL for Tier 1)**:
+- Whenever recovery recovers cleanly at `last_valid_offset < file_size` (discarding an uncommitted torn EOF tail), the engine **MUST NOT append new frames after those torn bytes**. Before opening the writer:
+  - In **Tier 2**, call `ftruncate(wal.<E>.adbw, last_valid_offset)` + `fdatasync`.
+  - In **Tier 1** (where `ftruncate` is not yet a builtin), **immediately execute a checkpoint + epoch rollover `E -> E+1`** (using only create + atomic `MANIFEST` rename) so the writer starts on a clean `wal.<E+1>.adbw`!
+- A missing or 0-byte `MANIFEST`, `ckpt.<E>.adbc`, or `wal.<E>.adbw` is **always a hard error** (never silently treated as an empty database).
+
+### 4.2 Exact Binary WAL Format (`ADBW v1`) & Header-CRC Replay FSM
+
+**WAL File Header (exact 36 bytes)**:
+- `0..3`: `magic` = bytes `0x41 0x44 0x42 0x57` (`"ADBW"`, ASCII byte order)
+- `4..5`: `version:u16` = `1`
+- `6..7`: `flags:u16` = `0` (reserved in M0, fail-closed)
+- `8..23`: `db_uuid:16B` (must match `MANIFEST.db_uuid`)
+- `24..31`: `epoch:u60` (8-byte LE, top 4 bits `0`, must match `MANIFEST.epoch`)
+- `32..35`: `header_crc32c:u32` (Castagnoli CRC32C over bytes `0..31`)
+
+**WAL Frame Layout (exact 32-byte integrity-checked header + payload + 4-byte payload CRC32C)**:
+- `0..3`: `frame_magic` = bytes `0x41 0x44 0x42 0x46` (`"ADBF"`)
+- `4`: `op:u8` (`1=TXN_BEGIN`, `2=PUT`, `3=DEL`, `4=TXN_COMMIT`, `5=SCHEMA_REG`)
+- `5..7`: `reserved:3B` (MUST be `0x00 0x00 0x00`, fail-closed)
+- `8..15`: `lsn:u60` (8-byte LE, top 4 bits `0`; **strictly `prev_lsn + 1` on EVERY frame**, starting at `ckpt_lsn + 1`)
+- `16..23`: `tx_id:u60` (8-byte LE, top 4 bits `0`; allocated monotonically at `TXN_BEGIN`, non-interleaved single-writer in v1)
+- `24..27`: `payload_len:u32` (`<= 16 MiB`; checked before any addition/allocation)
+- `28..31`: **`header_crc32c:u32`** (Castagnoli CRC32C over header bytes `0..27`! Authenticates `payload_len`, `op`, `lsn`, and `tx_id` *before* using `payload_len` to inspect remaining bytes!)
+- `32..(32 + payload_len - 1)`: `payload`:
+  - `TXN_BEGIN`: `0` bytes
+  - `SCHEMA_REG`: `table_id:u32, schema_version:u32, name_len:u16, name_utf8, col_spec_len:u32, col_spec_bytes`
+  - `PUT`: `table_id:u32, key_len:u32, key_bytes, val_len:u32, val_bytes` (validated `12 + key_len + val_len == payload_len` without overflow)
+  - `DEL`: `table_id:u32, key_len:u32, key_bytes` (validated `8 + key_len == payload_len`)
+  - `TXN_COMMIT`: `first_lsn:u60 (8B), op_count:u32 (4B)` (exact 12 bytes, where **`op_count` is the exact number of body frames (`PUT`/`DEL`/`SCHEMA_REG`), excluding `TXN_BEGIN` and `TXN_COMMIT`**, so `commit_lsn == first_lsn + op_count + 1` and `first_lsn` is the `TXN_BEGIN` LSN!)
+- `tail (4 bytes)`: `payload_crc32c:u32` over bytes `0..(32 + payload_len - 1)`.
+
+**Replay State Machine & Corruption vs Genuine Torn-Tail Detection**:
+- Non-interleaved single-writer FSM: `IDLE` --(`TXN_BEGIN`, `tx_id == last_tx + 1`)--> `IN_TXN(first_lsn=lsn, ops=[], op_count=0, bytes=0)` --(`PUT`/`DEL`/`SCHEMA_REG`, same `tx_id`, `bytes <= 64 MiB`)--> `IN_TXN` --(`TXN_COMMIT`, same `tx_id`, exact `first_lsn` and `op_count` match)--> apply ops atomically to `DbSnap`, advance `last_valid_offset = frame_end`, return to `IDLE`.
+- **Two-Stage Header-CRC Verification & Fail-Closed Automatic Recovery**:
+  1. If `remaining < 32`: genuine short/truncated header at EOF -> stop at `last_valid_offset` (discarding any uncommitted `IN_TXN` buffer).
+  2. Verify `header_crc32c` over bytes `0..27` FIRST, **before trusting `payload_len`**.
+     - If `header_crc32c` **fails**: **automatic recovery always fails closed with `Err(DbErrCorruptWal offset)`** (whether mid-log or at EOF, because a complete corrupted 32+ byte region cannot be distinguished from damage to an acknowledged commit without an external sync boundary). Explicit offline `wal-salvage` may scan ahead and truncate damaged trailing bytes only under operator approval.
+     - If `header_crc32c` **passes**, validate ALL semantic header fields BEFORE checking remaining payload bytes: `frame_magic == "ADBF"`, `op in 1..5`, `reserved == 0`, `lsn` in `u60` and `lsn == prev_lsn + 1`, `tx_id` in `u60` and legal for current FSM state (`IDLE` requires `TXN_BEGIN` with `tx_id == last_tx + 1`; `IN_TXN` requires `PUT`/`DEL`/`SCHEMA_REG`/`TXN_COMMIT` with matching `tx_id`), `payload_len <= 16 MiB`, exact/minimum payload lengths per opcode (`TXN_BEGIN == 0`, `TXN_COMMIT == 12`, `PUT >= 12`, `DEL >= 8`, `SCHEMA_REG >= 14`), AND `pending_txn_bytes + payload_len <= 64 MiB` (`max_pending_txn_bytes`). If ANY semantic header field or budget check fails, **fail closed immediately with `Err(DbErrCorruptWal offset)`** (never auto-truncating a semantically invalid complete header).
+     - Only after both `header_crc32c` AND all semantic header checks pass:
+       - If `remaining < 32 + payload_len + 4`: genuine incomplete payload write at EOF -> stop at `last_valid_offset` (discarding any uncommitted `IN_TXN` buffer).
+       - Otherwise verify `payload_crc32c`: if it fails, **automatic recovery fails closed with `Err(DbErrCorruptWal offset)`** (never silently discarding a potentially acknowledged `TXN_COMMIT`); operator-approved truncation is strictly restricted to offline `wal-salvage`.
+  3. If EOF is reached cleanly while `IN_TXN` (all trailing frames valid, no `TXN_COMMIT` written yet), discard the uncommitted `IN_TXN` buffer and stop at `last_valid_offset` (triggering Tier 1 epoch rollover `E -> E+1` or Tier 2 `ftruncate` before accepting new writes).
+- **Resource & DoS Caps**: `max_frame_bytes = 16 MiB`, `max_pending_txn_bytes = 64 MiB`, `max_row_bytes = 4 MiB`, `max_wal_bytes_before_auto_ckpt = 64 MiB` (configurable). All length additions check bounds prior to allocation (safe on Wasm32 and 64-bit targets).
+- **Threat Model (M0 vs Phase 1)**: M0 CRC32C protects local embedded files against accidental bitrot and torn writes; distributed replication runs over authenticated channels (`acr_tls` / HMAC peer transport). Full untrusted-storage MAC authentication across `MANIFEST` + `ckpt` + `wal` with anti-rollback root binding is deferred to Phase 1. An offline `wal-salvage` helper (in M0 `wal.aln`) supports explicit operator-approved prefix truncation on damaged logs.
+
+### 4.3 Durability Tiers & Target Support Matrix
+
+| Tier | Sync Boundary | Crash Guarantee | Target Availability |
+|---|---|---|---|
+| **Tier 0 (`:memory`)** | None (in-memory MVCC) | Volatile | All targets (Linux x64/A64, iOS, macOS, Android, Win64, Wasm32); **Prototype** |
+| **Tier 1 (`:wal-buffered`)** | `append-file` WAL + atomic manifest `sys-rename` (no kernel `fdatasync` / `dir-fsync`; post-torn-tail rollover `E -> E+1`) | **Process-crash safe** (OS page cache preserves written frames after app crash); **NOT power-loss safe** | Linux x64/A64, macOS, iOS, Android (stock & ACR dirty-I/O); **Prototype** |
+| **Tier 2 (`:wal-sync`)** | Kernel `fd-pwrite` + `fd-fdatasync` + `fd-fsync-dir` + `fd-ftruncate` + `fd-flock` (per-WAL-file group commit) | **Full power-loss & crash safe** (only acknowledges commit after WAL range synced) | **Phase 1 Runtime Extension**: Linux (`io_uring` `READ`/`WRITE`/`FSYNC` + dirty-pool fallback), Apple (`fcntl(F_FULLFSYNC)`), Android (`fdatasync`) |
+
+**Phase 1 Runtime Syscall Contract (`src/xa_air_rt_w1_sys.aln` + `src/xa_acr_dirty_io.aln` + `src/xa_acr_reactor.aln`)**:
+- Adds generation-pinned file descriptor handles (`fd-open`, `fd-pread`, `fd-pwrite`, `fd-fdatasync`, `fd-fsync-dir`, `fd-ftruncate`, `fd-fallocate`, `fd-flock`, `fd-close`) with explicit in-flight borrow refcounting pinning both the fd and caller buffer across async `io_uring` completion/cancellation (modeled after the proven `Handle` and `IO` protocols in `bench/verify/acr/AcrProtocols.lean`).
+- **Group commit is per WAL file** (multiple concurrent transactions targeting the same shard/file coalesce their WAL append + one `fdatasync` before acknowledging all waiters; independent shards sync independently).
+
+### 4.4 Current `--acr` Compiler Constraints (Honest Boundary)
+Today `--acr` fails closed on CLI `--caps <restrictive>`, `--check-contracts`, and in-process `xa-jit-sandbox` (`docs/ACR.md`).
+- **Prototype**: All pure `lib/exp/db/*.aln` core modules and user `(deftxn ...)` modules are verified in CI/tests with `--caps none --strict-types --verify-native --verify`. The `--acr` binary imports the exact same verified pure modules (and Alien's compiler still checks per-function effect purity inside `--acr`). Dynamic SQL runs via the `exp.sql` interpreter.
+- **Phase 1**: Lift CLI `--check-contracts` and per-module `--caps` enforcement under `--acr`, and add bounded out-of-process / worker JIT compilation for dynamic SQL if needed.
+
+---
+
+## 5. Formal Verification & Deterministic Simulation Matrix
+
+| Property / Component | Verification Method | Exact Scope & Abstraction Boundary |
+|---|---|---|
+| **User `(deftxn)` / `(deftable)` row & scalar invariants** | **Mechanically extracted** (`--verify-native` & Lean 4 `--verify`, `0 sorry`) | Extracted directly from macro-expanded pure Alien functions (scalar/row refinements like `balance >= 0`, bounds, checked transfer conservation). Whole-table quantified invariants over maps are NOT claimed for automatic extraction. |
+| **WAL Crash-Recovery Atomicity** (`AlienDbSafety.lean`) | **Hand-modeled Lean 4** (`0 sorry`, sealed `--verify-acr-file` gate) | Abstract frame-list transition system parameterized on an opaque integrity predicate `ValidFrame`. Proves exact recovery of last complete `TXN_COMMIT` prefix under arbitrary tail truncation and non-interleaved FSM transitions; includes non-vacuity witnesses. Byte-level LE framing, `header_crc32c`, and corrupted-length rejection are bridged via conformance tests and `ChaosDisk` fuzzing. |
+| **MVCC Snapshot Isolation** (`AlienDbSafety.lean`) | **Hand-modeled Lean 4** (`0 sorry`) | Models `DbSnap` as abstract `Nat -> Option Row` (explicit assumption: Alien's 32-way HAMT implements finite-map semantics; tested by differential property checks). Proves snapshot immutability, monotonic reads (`tx_id <= snap_v`), and First-Committer-Wins write-write conflict soundness (explicitly SI, not SSI). |
+| **Secondary Index Coherence** (`AlienDbSafety.lean`) | **Hand-modeled Lean 4** (`0 sorry`) | Proves `(k, pk) ∈ idx ⇔ table[pk] = Some r ∧ key(r) = k` across insert, update, delete, and atomic root commit. All prototype authoritative indexes commit synchronously in `DbSnap`. |
+| **Relational Rewrite Soundness** (`AlienDbSafety.lean`) | **Hand-modeled Lean 4** (`0 sorry`) | Proves `Filter p1 (Filter p2 r) = Filter (p1 ∧ p2) r`, `Filter` commutation (for pure total predicates), and `IndexSeek` equivalence under index coherence over finite sets/lists (explicitly scoped to pure total predicates without `ORDER BY`/`LIMIT`/float NaN). |
+| **Raft & CRDT Protocols** | **Existing Lean 4 proofs** (`RaftSafety.lean`, `CrdtSec.lean`, `0 sorry`) | Existing repo proofs covering Raft Figure 8 / log matching / snapshots and CRDT SEC. Database-level apply-index persistence, dedup snapshot state, and ReadIndex wait-for-apply are tested in `tests/db/`. |
+| **TAO Graph Safety** (`AlienDbSafety.lean`) | **Hand-modeled Lean 4** (`0 sorry`) | Proves exact `assoc_count` cardinality on add, overwrite, and delete (`tao_count_exact_add_new`, `tao_count_exact_overwrite`, `tao_count_exact_del`), atomic same-shard bidirectional inverse symmetry for both distinct and self-inverse types (`tao_inverse_symmetric_same_shard`, `tao_inverse_symmetric_self`), and post-invalidation read-through freshness (`tao_follower_invalidation_fresh`, assuming no stale un-fenced concurrent refill). |
+| **Disk / Power-Loss / Partition Faults** | **Deterministic Simulation** (`acr_chaos` + `ChaosDisk` + `ALIEN_ACR_SIM_SEED`) | Models separate volatile write buffer, synced file bytes, and synced directory metadata (`rename` reordering on unsynced dir, short writes, mid-write `EIO`/`ENOSPC`, corrupted `payload_len` followed by valid commits, byte & 512B/4KiB sector-torn tails, bit flips, epoch-rollover crash cuts, Raft partitions) with deterministic replay and `chaos-shrink`. |
+
+---
+
+## 6. Benchmarking Methodology & Honest Comparison Rules
+
+All benchmarks run on quiet hardware with alternating arm order, explicit warmup, verified output checksums, p50/p99 latency, throughput, peak RSS, and bytes written. Speedup goals are **hypotheses to be measured**, never pre-claimed:
+
+| Workload | Baseline Arms (C `-O3`) | AlienDB Arms | Matched Conditions |
+|---|---|---|---|
+| **W1: Point PK Lookup (100k ops)** | SQLite3 3.46.1 (`:memory:` & warm-cache WAL, prepared stmt), LMDB | AlienDB compiled PK HAMT lookup (embedded) | Warm cache, identical 100k keys & checksums |
+| **W2: Secondary Index Lookup (50k ops)** | SQLite3 3.46.1 (`:memory:` & warm WAL, indexed prepared stmt) | AlienDB compiled hash/ordered index lookup | Identical cardinality & result counts |
+| **W3: Range Scan & Numeric Aggregation (100k rows)** | SQLite3 3.46.1 (`:memory:` & warm WAL); notes columnar vs row format clearly | AlienDB row scan AND AlienDB `ColSegment` SIMD scan (**reporting both warm-segment and build+scan cost**) | Identical predicates, deterministic sums |
+| **W4: Transactional Writes + WAL (10k txns, single & batched)** | SQLite3 3.46.1 (`:memory:`, WAL `synchronous=OFF`, WAL `synchronous=NORMAL`) | AlienDB Tier 0 (`:memory`) & Tier 1 (`:wal-buffered`), **including index + optional segment maintenance** | Exact matched sync boundary disclosed per row |
+| **W5: Concurrent Sharded OLTP (8 shards x actors)** | 1-file SQLite3 AND **8-file partitioned SQLite3 / LMDB** | 8-shard ACR `DbCluster` actors | Same total keyspace & op mix; compares both single-instance and partitioned baselines |
+| **W6: Query-Dispatch Microbenchmark (Native vs SQL)** | AlienDB `sql_compat.aln` (SQL string via `exp.sql`) | AlienDB `defquery` compiled native path | Quantifies SQL parse/bind/box overhead on the same engine |
+| **W7: TAO Social Graph (Objects, `assoc_range`, `assoc_count`, 2-Hop, Inverses, 2-Tier Cache)** | C `-O3` SQLite3 TAO relational schema (`tao_objects` + `tao_assocs` indexed on `(id1, atype, time DESC, id2 DESC)`) | AlienDB `tao.aln` native graph store + ACR 2-tier `TaoLeader`/`TaoFollower` cluster | Identical 50k users, 250k bidirectional edges, exact result checksums |
+
+---
+
+## 7. Modular Architecture & Phased Delivery Plan
+
+Every `.aln` module obeys Alien's Wave R0 modularity caps (`<= 2,000 LOC/file`, `<= 150 LOC/fn`, target `<= 80-100 LOC/fn`, concise `;;` docblocks, zero em dashes, `alien-fmt --check`).
+
+### Milestone Table
+
+| Milestone | Status | Modules / Deliverables | Acceptance Criteria |
+|---|---|---|---|
+| **M0: Prototype Core, Storage, DSL, SQL Render/Compat, ACR, TAO Graph, Lean Proofs & Benches** | **Prototype (Implementing Now)** | `lib/exp/db/{types,btree,store,txn,wal,chaos_disk,dsl,sql_render,sql_compat,storage,acr_shard,acr_pg_srv,tao}.aln` (incl. `wal-salvage`), `bench/verify/db/AlienDbSafety.lean`, `tests/db/*`, `bench/db/*` | All pure modules pass `--strict-types --caps none`; user txns pass `--verify-native` & `--verify` (`0 sorry`); `AlienDbSafety.lean` passes Lean 4.36.0 (`0 sorry`, sealed gate); `ChaosDisk` 100+ seeds pass; ACR sharded/Raft/CDC/PG-wire/TAO 2-tier cache tests pass; head-to-head benchmarks vs C `-O3` SQLite3 & LMDB executed and gaps optimized; zero stock binary size impact |
+| **M1: Runtime Durability (`Tier 2`) & Platform Scale** | **Deferred (Phase 1)** | `src/xa_air_rt_w1_sys.aln` + `src/xa_acr_{dirty_io,reactor}.aln` (`fd-*` syscalls, `io_uring` `READ`/`WRITE`/`FSYNC`, Apple `F_FULLFSYNC`, per-WAL group commit, `flock`), `!PageBuf` out-of-RAM paged B+tree, authenticated untrusted-storage MAC + anti-rollback, composite indexes, remote TLS+SCRAM PG + Extended Query Protocol, `--acr` `--caps`/`--check-contracts` support | Stage-2 == Stage-3 fixed point, x86-64 + AArch64 parity, real power-loss/sync durability benchmarks vs SQLite `synchronous=FULL` & LMDB |
+| **M2: Deep Compiler / E-Graph / Distributed Txn RFCs** | **Deferred (Phase 2)** | `tools/xa_opt.aln` relational e-graph rewrite laws + Lean 4 plan certificates, true SSI (`SIREAD` + pivot abort) RFC, 2PC-over-Raft / Calvin multi-shard txn RFC, CRDT causal-stability GC + retired-replica fencing, durable cursor CDC, bounded JIT worker for dynamic SQL | Certified query rewrites in Lean 4; formal proofs for SSI & cross-shard commit |
+| **M3: Mobile Native & Hybrid AI/Analytics** | **Deferred (Phase 3)** | iOS/Android `--lib` embedded benchmarks vs native SQLite/Realm, `exp.mobile` reactive DB-to-UI demo, `exp.ml.parquet` columnar export/import, `exp.ml.ann` native vector index | Live iOS Simulator / Android 15 emulator tests via Enkaku, vector+OLTP hybrid benchmarks |
