@@ -981,7 +981,6 @@
     ((equal name "__xa_par_vec") (list -1 "rt_b_vec" "rt_clo_vec"))
     ((equal name "__xa_par_ref") (list 2 "rt_b_vec_ref" "rt_clo_vec_ref"))
     ((equal name "__xa_future") (list 1 "rt_b_future" "rt_clo_future"))
-    ((equal name "__xa_ffi_cb") (list 3 "rt_ffi_cb_addr" "rt_clo_ffi_cb_addr"))
     (t nil)))
 
 ;; First-character indexed lookup for the 142+ runtime builtins returning `(arity direct-label closure-label)` or nil.
@@ -13394,13 +13393,15 @@
          (xa-cmod-set-typtbl mod (list ft st2))))
       (t mod))))
 
-;; Scans a `defun`/`defun-local`: enforces sandbox redef bans, parses types/caps/contracts, wraps runtime
-;; checks, strips function-level type/effect params after recording them, and registers the plain `defun`.
+;; Register a function after validating its name, parameters, contracts, and capabilities.
 (def xa-scan-defun (f isloc rem mod)
   (let* ((hdr (nth 1 f))
          (isgenfn (pairp hdr))
          (hinfo (if isgenfn (xa-parse-fn-hdr hdr "Function error") nil))
          (fname (if isgenfn (str (car hdr)) (str hdr)))
+         (_fok (if (equal (string-downcase fname) "ffi-callback")
+                 (error "Cannot define ffi-callback: it is a reserved form")
+                 t))
          (fntparams (if isgenfn (nth 2 hinfo) nil))
          (fneffparams (if isgenfn (nth 3 hinfo) nil))
          (fntpset (if (null fntparams) nil (xa-str-list-to-avl fntparams nil)))
