@@ -1,5 +1,5 @@
 #!/usr/bin/env alien-run
-;;; scripts/mt-swarm.aln
+;;; tools/scripts/mt-swarm.aln
 ;;; Section 8: Persistent Multi-Target Perf & Debugging Swarm Coordinator.
 ;;; Commands: start [--interval <sec>] | status | report | stop | run-once
 ;;; State root: /tmp/alien-mt-swarm-2db0613c/ (mode 0700).
@@ -22,7 +22,7 @@
   (sh/mkdir-p (cat root "/empty-home"))
   t)
 
-;; Resolve default repository checkout path from ALIEN_REPO, ALIEN_SCRIPT_PATH, or cwd.
+;; Resolve default repository checkout path from ALIEN_REPO, ALIEN_SCRIPT_PATH (<repo>/tools/scripts/mt-swarm.aln), or cwd.
 (def resolve-repo-dir () -> str (!fs-ro !exec)
   (let ((env-r (sh/getenv "ALIEN_REPO")))
     (if (and (not (null env-r)) (not (equal env-r "")))
@@ -30,8 +30,9 @@
       (let ((sp (sh/getenv "ALIEN_SCRIPT_PATH")))
         (if (and (not (null sp)) (not (equal sp "")))
           (let* ((d1 (sh/dirname sp))
-                 (d2 (sh/dirname d1)))
-            (if (sh/file-p (cat d2 "/Makefile")) d2 (let ((c (sh/cwd))) (if (null c) "." c))))
+                 (d2 (sh/dirname d1))
+                 (d3 (sh/dirname d2)))
+            (if (sh/file-p (cat d3 "/Makefile")) d3 (let ((c (sh/cwd))) (if (null c) "." c))))
           (let ((c (sh/cwd))) (if (null c) "." c)))))))
 
 ;; Read process start ticks (field 22) from /proc/<pid>/stat, or "" if unavailable.
@@ -314,7 +315,7 @@
       (print (cat "mt-swarm already running: pid=" (str (get lk "pid")) " pgid=" (str (get lk "pgid"))))
       0)
     (let* ((alien-run (cat repo "/build/alien-run"))
-           (self-script (cat repo "/scripts/mt-swarm.aln"))
+           (self-script (cat repo "/tools/scripts/mt-swarm.aln"))
            (log-file (cat root "/daemon.log"))
            (sh-cmd (cat "setsid " alien-run " " self-script " _daemon " (str interval-sec) " >>" log-file " 2>&1 </dev/null & echo $!"))
            (res (sh/exec-env (list (cons "ALIEN_REPO" repo) (cons "MT_SWARM_STATE" root)) (list "sh" "-c" sh-cmd) ""))
@@ -408,7 +409,7 @@
        (if (and (numberp v) (fx> v 0)) v def-val)))
     (t (parse-interval (cdr args) def-val))))
 
-;; Main CLI entrypoint for scripts/mt-swarm.aln.
+;; Main CLI entrypoint for tools/scripts/mt-swarm.aln.
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
   (let* ((args (cdr (sys-argv)))
          (cmd (if (pairp args) (car args) "status"))
