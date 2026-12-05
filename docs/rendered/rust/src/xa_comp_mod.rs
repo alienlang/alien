@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 875 fns, 0 structs | 107 effectful]
+// [Alien pure view (rust) | 884 fns, 0 structs | 107 effectful]
 // effects: sys-exec=2, xa-jit-call=3, io=5
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -14764,24 +14764,45 @@ pub fn xa_air_m4b_tramp_cli_call_ir(acc: Val) -> Val {
     )
 }
 
-/// Emit M4b assembly trampolines `rt_gc_entry`, `rt_call_clo` (with 6+ arg unpacker), and `rt_call_clo_vec`.
-pub fn xa_air_m4b_tramp_clo_ir(acc: Val) -> Val {
+/// Emit M4b `rt_gc_entry`, `rt_call_clo`, and `rt_call_clo_vec` with optional tc-r15 2-root GC mode.
+pub fn xa_air_m4b_tramp_clo_ir_opts(acc: Val, tc_r15_p: Val) -> Val {
+    let acc1 = if al_truthy(tc_r15_p) {
+        xa_asm(
+            acc,
+            label("rt_gc_entry"),
+            push(5),
+            mov_rr(5, 4),
+            push_i(2),
+            push(3),
+            push(14),
+            call("rt_gc_run"),
+            pop(14),
+            pop(3),
+            mov_rr(4, 5),
+            pop(5),
+            ret()
+        )
+    } else {
+        xa_asm(
+            acc,
+            label("rt_gc_entry"),
+            push(5),
+            mov_rr(5, 4),
+            push_i(3),
+            push(3),
+            push(14),
+            push(15),
+            call("rt_gc_run"),
+            pop(15),
+            pop(14),
+            pop(3),
+            mov_rr(4, 5),
+            pop(5),
+            ret()
+        )
+    };
     xa_asm(
-        acc,
-        label("rt_gc_entry"),
-        push(5),
-        mov_rr(5, 4),
-        push_i(3),
-        push(3),
-        push(14),
-        push(15),
-        call("rt_gc_run"),
-        pop(15),
-        pop(14),
-        pop(3),
-        mov_rr(4, 5),
-        pop(5),
-        ret(),
+        acc1,
         label("rt_call_clo"),
         mov_rr(0, 7),
         and_ri(0, 7),
@@ -14917,6 +14938,11 @@ pub fn xa_air_m4b_tramp_clo_ir(acc: Val) -> Val {
         pop(5),
         ret()
     )
+}
+
+/// Emit default SysV M4b `rt_gc_entry`, `rt_call_clo`, and `rt_call_clo_vec` trampolines.
+pub fn xa_air_m4b_tramp_clo_ir(acc: Val) -> Val {
+    xa_air_m4b_tramp_clo_ir_opts(acc, None)
 }
 
 /// Emit M4b structured unwind and error-trapping trampolines: `rt_catch_barrier`, `rt_unwind_return`, and `rt_b_xa_try`.
@@ -15224,6 +15250,59 @@ pub fn xa_air_m4b_tramp_try_unwind_ir(acc: Val) -> Val {
         add_ri(7, 2),
         jmp("rt_fatal_str")
     )
+}
+
+/// Patch reversed M4b try/unwind IR for tc-r15 mode: replace (push 15) with (push-i 7) and drop r15 save/reload.
+pub fn xa_air_m4b_patch_r15_try_loop(ir: Val, acc: Val) -> Val {
+    if ir.is_none() {
+        reverse(acc)
+    } else {
+        let ins = head(ir);
+        if (ins == vec![sym("push"), 15]) {
+            xa_air_m4b_patch_r15_try_loop(tail(ir), cons(vec![sym("push-i"), 7], acc))
+        } else if ((ins == vec![sym("mov-gsr"), 392, 15]) || (ins == vec![sym("mov-rm"), 15, 5, -32])) {
+            xa_air_m4b_patch_r15_try_loop(tail(ir), acc)
+        } else {
+            xa_air_m4b_patch_r15_try_loop(tail(ir), cons(ins, acc))
+        }
+    }
+}
+
+/// Emit M4b try/unwind trampolines with optional tc-r15 2-root mode (preserving exact stack frame offsets).
+pub fn xa_air_m4b_tramp_try_unwind_ir_opts(acc: Val, tc_r15_p: Val) -> Val {
+    if al_truthy(tc_r15_p) {
+        xa_rev_prepend(
+            reverse(xa_air_m4b_patch_r15_try_loop(reverse(xa_air_m4b_tramp_try_unwind_ir(None)), None)),
+            acc
+        )
+    } else {
+        xa_air_m4b_tramp_try_unwind_ir(acc)
+    }
+}
+
+/// Emit M4b concurrency and sandbox trampolines with optional tc-r15 mode (no Linux syscall/arch_prctl or r15 clobber).
+pub fn xa_air_m4b_tramp_par_sb_ir_opts(acc: Val, tc_r15_p: Val) -> Val {
+    if al_truthy(tc_r15_p) {
+        xa_asm(
+            acc,
+            label("rt_clone_thread"),
+            mov_ri(0, -38),
+            ret(),
+            label("rt_sb_longjmp"),
+            mov_rr(0, 7),
+            mov_rgs(5, 344),
+            mov_rgs(4, 352),
+            mov_rgs(3, 376),
+            mov_rgs(14, 384),
+            mov_rgs(11, 360),
+            jmp_r(11),
+            label("rt_jit_invoke_tramp"),
+            mov_ri(0, 7),
+            ret()
+        )
+    } else {
+        xa_air_m4b_tramp_par_sb_ir(acc)
+    }
 }
 
 /// Emit M4b concurrency and sandbox trampolines: `rt_clone_thread` (Linux `clone`), `rt_sb_longjmp`, and `rt_jit_invoke_tramp`.
@@ -18153,21 +18232,26 @@ pub fn xa_obj_pick_entry_lbl(fn_lbl_map: Val) -> Val {
     }
 }
 
-/// Compile a list of AIR-L functions to x86-64 peepholed IR lists, threading cmod.
-pub fn xa_obj_x64_compile_fns(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, acc: Val) -> Val {
+/// Compile a list of AIR-L functions to x86-64 peepholed IR lists for target descriptor td, threading cmod.
+pub fn xa_obj_x64_compile_fns_td(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, ra_tgt: Val, td: Val, acc: Val) -> Val {
     if funcs.is_none() {
         cons(cmod, reverse(acc))
     } else {
-        let res = xa_be_x64_compile_fn_opts(head(funcs), fn_lbl_map, data_map, cmod, None, None);
+        let res = xa_be_x64_compile_fn_td(head(funcs), fn_lbl_map, data_map, cmod, None, None, ra_tgt, td);
         if al_truthy(xa_air_err_p(res)) {
             panic!("{}", tail(res));
         } else {
             let pl = tail(res);
             let ir = xa_peephole_for_mod(nth(0, pl), nth(1, pl));
             let ncmod = xa_cmod_upd(nth(1, pl), _code, None);
-            xa_obj_x64_compile_fns(tail(funcs), fn_lbl_map, data_map, ncmod, cons(ir, acc))
+            xa_obj_x64_compile_fns_td(tail(funcs), fn_lbl_map, data_map, ncmod, ra_tgt, td, cons(ir, acc))
         }
     }
+}
+
+/// Compile a list of AIR-L functions to x86-64 peepholed IR lists, threading cmod.
+pub fn xa_obj_x64_compile_fns(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, acc: Val) -> Val {
+    xa_obj_x64_compile_fns_td(funcs, fn_lbl_map, data_map, cmod, xa_air_ra_target_x64(), None, acc)
 }
 
 /// Flatten a list of IR instruction lists into one forward IR list tail-recursively.
@@ -18179,21 +18263,42 @@ pub fn xa_obj_flatten_irs_rev(irs: Val, acc: Val) -> Val {
     }
 }
 
-/// Emit x86-64 export-c trampolines for all exports using resolved AIR function labels from fn-lbl-map.
-pub fn xa_obj_x64_emit_tramps(exps: Val, lib_pfx: Val, fn_lbl_map: Val, acc: Val) -> Val {
+/// Emit x86-64 export-c trampolines for all exports using resolved AIR function labels from fn-lbl-map and target td.
+pub fn xa_obj_x64_emit_tramps_td(exps: Val, lib_pfx: Val, td: Val, fn_lbl_map: Val, acc: Val) -> Val {
     if exps.is_none() {
         xa_obj_flatten_irs_rev(reverse(acc), None)
     } else {
         let d = head(exps);
         let flbl = xa_obj_resolve_fn_lbl(xa_ffi_exp_alien_fn(d), fn_lbl_map);
-        let tir = xa_be_x64_emit_export_c_tramp_lbl(d, lib_pfx, flbl);
-        xa_obj_x64_emit_tramps(tail(exps), lib_pfx, fn_lbl_map, cons(tir, acc))
+        let tir = xa_be_x64_emit_export_c_tramp_lbl_td(d, lib_pfx, flbl, td);
+        xa_obj_x64_emit_tramps_td(tail(exps), lib_pfx, td, fn_lbl_map, cons(tir, acc))
     }
 }
 
-/// Emit x86-64 xa_init_program IR list for relocatable object builds, returning (cmod . ir-list).
-pub fn xa_obj_x64_init_program_ir(cmod: Val, top_fn: Val) -> Val {
-    let initregs = vec![3, 14, 15];
+/// Emit x86-64 export-c trampolines for all exports using resolved AIR function labels from fn-lbl-map.
+pub fn xa_obj_x64_emit_tramps(exps: Val, lib_pfx: Val, fn_lbl_map: Val, acc: Val) -> Val {
+    xa_obj_x64_emit_tramps_td(exps, lib_pfx, None, fn_lbl_map, acc)
+}
+
+/// Emit a GC-scannable 2-root prologue for tc-r15 mode (pushing tagged nil in slot -32 to preserve -40-slot*8 offsets).
+pub fn xa_obj_x64_pro_r15(nslots: Val, acc: Val) -> Val {
+    let buf = xa_asm(acc, push(5));
+    let buf_2 = xa_asm(buf, mov_rr(5, 4));
+    let buf_3 = xa_asm(buf_2, push_i(nslots));
+    let buf_4 = xa_asm(buf_3, push(3));
+    let buf_5 = xa_asm(buf_4, push(14));
+    let buf_6 = xa_asm(buf_5, push_i(7));
+    xa_rt_pro_slots((nslots - 3), buf_6)
+}
+
+/// Emit a 2-root epilogue for tc-r15 mode restoring r14/rbx/rsp/rbp without touching r15.
+pub fn xa_obj_x64_epi_r15(acc: Val) -> Val {
+    xa_asm(acc, mov_rm(14, 5, -24), mov_rm(3, 5, -16), mov_rr(4, 5), pop(5), ret())
+}
+
+/// Emit x86-64 xa_init_program IR list for relocatable object builds with optional tc-r15 2-root mode.
+pub fn xa_obj_x64_init_program_ir_opts(cmod: Val, top_fn: Val, tc_r15_p: Val) -> Val {
+    let initregs = (if al_truthy(tc_r15_p) { vec![3, 14] } else { vec![3, 14, 15] });
     let ctx0 = make_xa_fnctx("", "", None, None, 0, 0, None, None, None, None, None, initregs, 0, None);
     let qmod0 = xa_cmod_upd(cmod, _code, None, _cold, None);
     let rquos = reverse(xa_cmod_xcmquos(qmod0));
@@ -18206,7 +18311,11 @@ pub fn xa_obj_x64_init_program_ir(cmod: Val, top_fn: Val) -> Val {
     let nslots0 = (3 + xa_fnctx_xfcmaxslot(ctx2));
     let nslots = (if ((nslots0 & 1) == 0) { al_wrap((nslots0 + 1)) } else { nslots0 });
     let buf = xa_asm(None, label("xa_init_program"));
-    let buf_2 = xa_rt_pro_with(nslots, 0, buf);
+    let buf_2 = if al_truthy(tc_r15_p) {
+        xa_obj_x64_pro_r15(nslots, buf)
+    } else {
+        xa_rt_pro_with(nslots, 0, buf)
+    };
     let buf_3 = xa_init_syms_buf(reverse(xa_cmod_xcmsymord(smod2)), objpfx, buf_2);
     let buf_4 = xa_init_bigs_buf(reverse(xa_cmod_xcmbigord(smod2)), objpfx, buf_3);
     let buf_5 = xa_rev_prepend(quocode, buf_4);
@@ -18218,9 +18327,14 @@ pub fn xa_obj_x64_init_program_ir(cmod: Val, top_fn: Val) -> Val {
     };
     let tpr = xa_emit_init_topcode(topcode, true, smod2, buf_6);
     let smod2b = tail(tpr);
-    let buf_7 = xa_rt_epi_onto(head(tpr));
+    let buf_7 = (if al_truthy(tc_r15_p) { xa_obj_x64_epi_r15(head(tpr)) } else { xa_rt_epi_onto(head(tpr)) });
     let opt = xa_peephole_for_mod(reverse(buf_7), smod2b);
     cons(xa_cmod_upd(smod2b, _code, None), opt)
+}
+
+/// Emit x86-64 xa_init_program IR list for relocatable object builds, returning (cmod . ir-list).
+pub fn xa_obj_x64_init_program_ir(cmod: Val, top_fn: Val) -> Val {
+    xa_obj_x64_init_program_ir_opts(cmod, top_fn, None)
 }
 
 /// Index all defined labels in normalized x86-64 IR into a map.
@@ -18308,8 +18422,11 @@ pub fn xa_obj_a64_rt_tramps(apple_p: Val) -> Val {
     xa_append_fast(core, xa_append_fast(xa_be_a64_tramp_try_ir(), xa_be_a64_tramp_sb_ir()))
 }
 
-/// Emit x86-64 relocatable ELF64 .o bytes from prepared cmod, user lmod, and target options.
+/// Emit x86-64 relocatable ELF64 or PE/COFF .obj bytes from prepared cmod, user lmod, and target options.
 pub fn xa_obj_finish_x64(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, data_map: Val, lib_p: Val, lib_pfx: Val, exps: Val, exts: Val, tgt_desc: Val) -> Val {
+    let tc_r15_p = (if (!tgt_desc.is_none()) { xa_tgt_tc_r15_p(tgt_desc) } else { None });
+    let win64_p = (if (!tgt_desc.is_none()) { xa_tgt_win64_abi_p(tgt_desc) } else { None });
+    let ra_tgt = xa_air_ra_target_for_x64_td(tgt_desc);
     let bclo_tbl = xa_air_rt_bclo_table();
     let bclo_refs0 = xa_air_rt_collect_bclo_refs(lmod, cmod0);
     let bclo_flbls = xa_be_a64_collect_bclo_flbls(bclo_refs0, bclo_tbl, None);
@@ -18322,34 +18439,31 @@ pub fn xa_obj_finish_x64(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, da
     let rt_mod_data = xa_air_mod_data(rt_mod);
     let rt_dm = xa_air_build_data_map_loop(rt_mod_data, HashMap::new());
     let cmod1 = xa_air_preintern_data_loop(rt_mod_data, cmod0);
-    let ur = xa_obj_x64_compile_fns(xa_air_mod_funcs(lmod), fn_lbl_map, data_map, cmod1, None);
+    let ur = xa_obj_x64_compile_fns_td(xa_air_mod_funcs(lmod), fn_lbl_map, data_map, cmod1, ra_tgt, tgt_desc, None);
     let cmod2 = head(ur);
     let u_irs = tail(ur);
-    let rr = xa_obj_x64_compile_fns(xa_air_mod_funcs(rt_mod), rt_lbl_map, rt_dm, cmod2, None);
+    let rr = xa_obj_x64_compile_fns_td(xa_air_mod_funcs(rt_mod), rt_lbl_map, rt_dm, cmod2, ra_tgt, tgt_desc, None);
     let cmod3 = head(rr);
     let rt_irs = tail(rr);
-    let ipr = xa_obj_x64_init_program_ir(cmod3, top_fn);
+    let ipr = xa_obj_x64_init_program_ir_opts(cmod3, top_fn, tc_r15_p);
     let modf = head(ipr);
     let init_ir = tail(ipr);
     let bclo_refs = xa_air_m4b_merge_bclos(bclo_refs1, xa_air_rt_collect_bclo_refs(None, modf));
-    let tramp_ir = reverse(
-        {
-            let __th_1 = None;
-            let __th_2 = xa_air_m4b_tramp_clo_ir(__th_1);
-            let __th_3 = xa_air_m4b_tramp_try_unwind_ir(__th_2);
-            let __th_4 = xa_air_m4b_tramp_par_sb_ir(__th_3);
-            xa_air_m4b_tramp_shani_ir(__th_4)
-        }
-    );
-    let exp_ir = xa_obj_x64_emit_tramps(exps, lib_pfx, fn_lbl_map, None);
+    let t0 = xa_air_m4b_tramp_clo_ir_opts(None, tc_r15_p);
+    let t1 = xa_air_m4b_tramp_try_unwind_ir_opts(t0, tc_r15_p);
+    let t2 = xa_air_m4b_tramp_par_sb_ir_opts(t1, tc_r15_p);
+    let tramp_ir = reverse(xa_air_m4b_tramp_shani_ir(t2));
+    let exp_ir = xa_obj_x64_emit_tramps_td(exps, lib_pfx, tgt_desc, fn_lbl_map, None);
+    let cb_ir = xa_be_x64_emit_callback_tramps(xa_ffi_collect_callbacks(cmod0), tgt_desc, fn_lbl_map);
     let entry_ir = if al_truthy(lib_p) {
-        xa_be_x64_emit_lib_lifecycle_wrappers(lib_pfx)
+        xa_be_x64_emit_lib_lifecycle_wrappers_td(lib_pfx, tgt_desc)
     } else {
-        xa_be_x64_emit_x64_c_main(xa_obj_pick_entry_lbl(fn_lbl_map))
+        xa_be_x64_emit_x64_c_main_td(xa_obj_pick_entry_lbl(fn_lbl_map), tgt_desc)
     };
     let code_all = xa_obj_flatten_irs_rev(vec![
         entry_ir,
         exp_ir,
+        cb_ir,
         tramp_ir,
         xa_obj_flatten_irs_rev(rt_irs, None),
         xa_obj_flatten_irs_rev(u_irs, None),
@@ -18373,13 +18487,20 @@ pub fn xa_obj_finish_x64(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, da
     } else {
         cons("main", exp_csyms)
     };
-    let __th_1 = vec![
+    let bopts = vec![
         cons(sym("lib-p"), lib_p),
         cons(sym("lib-pfx"), (if stringp(lib_pfx) { lib_pfx } else { "" })),
-        cons(sym("rt-bss-labels"), rt_bss_labels)
+        cons(sym("rt-bss-labels"), rt_bss_labels),
+        cons(sym("tc-r15"), tc_r15_p),
+        cons(sym("win64"), win64_p),
+        cons(sym("target"), tgt_desc)
     ];
-    let __th_2 = xa_emit_x64_obj_bundle(ncode, ndata, head(tail(rt_split)), gdefs, ext_syms, __th_1);
-    xa_obj_elf_emit(__th_2)
+    let bundle = xa_emit_x64_obj_bundle_opts(ncode, ndata, head(tail(rt_split)), gdefs, ext_syms, bopts);
+    if ((!tgt_desc.is_none()) && al_truthy(xa_tgt_coff_p(tgt_desc))) {
+        xa_obj_coff_emit(bundle)
+    } else {
+        xa_obj_elf_emit(bundle)
+    }
 }
 
 /// Emit AArch64 relocatable ELF64 or Apple Mach-O .o bytes from prepared cmod, user lmod, and target options.
@@ -18476,7 +18597,7 @@ pub fn xa_compile_air_obj(forms: Val, tgt_desc: Val, out_obj_path: Val, lib_p: V
     let data_map = xa_air_build_data_map_loop(mod_data, HashMap::new());
     let lmod = xa_air_opt_compile_hmod_opts(None, hmod, None);
     let isa = xa_tgt_isa(td);
-    let obj_bytes = (if (isa == "x86-64") { xa_obj_finish_x64(cmod0p, lmod, top_fn, fn_lbl_map, data_map, lib_p, pfx, exps, exts, td) } else { (if (isa == "aarch64") { xa_obj_finish_a64(cmod0p, lmod, top_fn, fn_lbl_map, data_map, lib_p, pfx, minos, sdk, exps, exts, td) } else { panic!("{}", concat("xa-compile-air-obj: unsupported target ISA: ", isa.to_string())) }) });
+    let obj_bytes = (if (isa == "x86-64") { xa_obj_finish_x64(cmod0p, lmod, top_fn, fn_lbl_map, data_map, lib_p, pfx, exps, exts, td) } else { (if (isa == "aarch64") { xa_obj_finish_a64(cmod0p, lmod, top_fn, fn_lbl_map, data_map, lib_p, pfx, minos, sdk, exps, exts, td) } else { (if (isa == "wasm32") { xa_be_wasm_compile_mod(cmod0p, lmod, top_fn, fn_lbl_map, data_map, lib_p, pfx, exps, exts, td) } else { panic!("{}", concat("xa-compile-air-obj: unsupported target ISA: ", isa.to_string())) }) }) });
     xa_obj_write_file(out_obj_path, obj_bytes);
     out_obj_path
 }

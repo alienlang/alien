@@ -1,0 +1,7 @@
+;;; src/xa_obj_coff.aln -- PE/COFF x86-64 Relocatable Object (.obj) Emitter with .pdata/.xdata SEH Unwind
+;;;
+;;; Wave 0 Stage-0 skeleton (implemented in Wave 1 by W4).
+
+;; Emit a PE/COFF x86-64 .obj byte string from an x86-64 ObjBundle (Wave 0 stub).
+(def xa-obj-coff-emit (bundle)
+  (error "xa-obj-coff-emit: not yet implemented"))

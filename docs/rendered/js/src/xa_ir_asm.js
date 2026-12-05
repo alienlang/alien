@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 378 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 379 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -9679,5 +9679,10 @@ function xaEmitX64ObjBundle(codeInsts, dataInsts, bssSize, globalDefs, extSyms, 
     gdefsResolved,
     extSyms
   ];
+}
+
+/** Wave 0 interface wrapper: emit x86-64 ObjBundle honoring tc-r15 and win64 COFF/.pdata options. */
+function xaEmitX64ObjBundleOpts(codeInsts, dataInsts, bssSize, globalDefs, extSyms, opts) {
+  return xaEmitX64ObjBundle(codeInsts, dataInsts, bssSize, globalDefs, extSyms, opts);
 }
 

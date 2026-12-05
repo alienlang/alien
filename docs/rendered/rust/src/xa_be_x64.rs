@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 764 fns, 0 structs | 3 effectful]
+// [Alien pure view (rust) | 769 fns, 0 structs | 3 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -27623,5 +27623,30 @@ pub fn xa_be_x64_emit_x64_c_main(entry_fn_lbl: Val) -> Val {
         vec![21]
     ];
     xa_append_fast(a1, a2)
+}
+
+/// Wave 0 interface wrapper: compile AIR-L function to x86-64 IR with explicit RA target and target descriptor td.
+pub fn xa_be_x64_compile_fn_td(fn_: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, fast_ra_p: Val, check_p: Val, ra_tgt: Val, td: Val) -> Val {
+    xa_be_x64_compile_fn_with_tgt(fn_, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, ra_tgt)
+}
+
+/// Wave 0 interface wrapper: emit x86-64 export-c trampoline IR for target descriptor td (SysV/Win64/Android-x64).
+pub fn xa_be_x64_emit_export_c_tramp_lbl_td(export_decl: Val, lib_pfx: Val, flbl: Val, td: Val) -> Val {
+    xa_be_x64_emit_export_c_tramp_lbl(export_decl, lib_pfx, flbl)
+}
+
+/// Wave 0 interface wrapper: emit x86-64 library lifecycle wrappers for target descriptor td.
+pub fn xa_be_x64_emit_lib_lifecycle_wrappers_td(lib_pfx: Val, td: Val) -> Val {
+    xa_be_x64_emit_lib_lifecycle_wrappers(lib_pfx)
+}
+
+/// Wave 0 interface wrapper: emit x86-64 standalone C main wrapper for target descriptor td.
+pub fn xa_be_x64_emit_x64_c_main_td(entry_fn_lbl: Val, td: Val) -> Val {
+    xa_be_x64_emit_x64_c_main(entry_fn_lbl)
+}
+
+/// Wave 0 interface wrapper: emit x86-64 static C-ABI callback trampolines for ffi-callback descriptors.
+pub fn xa_be_x64_emit_callback_tramps(cbs: Val, tgt_desc: Val, fn_lbl_map: Val) -> Val {
+    None
 }
 

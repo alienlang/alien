@@ -4688,3 +4688,7 @@
           text-bytes data-bytes bss-size
           trelocs drelocs local-defs gdefs-resolved ext-syms)))
 
+;; Wave 0 interface wrapper: emit x86-64 ObjBundle honoring tc-r15 and win64 COFF/.pdata options.
+(def xa-emit-x64-obj-bundle-opts (code-insts data-insts bss-size global-defs ext-syms opts)
+  (xa-emit-x64-obj-bundle code-insts data-insts bss-size global-defs ext-syms opts))
+

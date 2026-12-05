@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 55 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 59 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -811,4 +811,20 @@ def xa_ffi_emit_header(exports, lib_pfx):
         )
         ftr = ("#ifdef __cplusplus\n}\n#endif\n\n#endif /* " + (guard + " */\n"))
         return xa_ffi_join_strs([hdr, incs, life, body, ftr], "")
+
+# Wave 0 interface helper: report whether an FFI type AST represents a structured (c-fn ...) callback type.
+def xa_ffi_c_fn_ty_p(fty):
+    return (pairp(fty) and al_equal(head(fty), sym("c-fn")))
+
+# Wave 0 interface helper: classify FFI parameter list into ABI register/stack slots for target td.
+def xa_ffi_classify_args(params, td, nfixed):
+    return None
+
+# Wave 0 interface helper: emit a Clang/Swift module.modulemap referencing hdr-file.
+def xa_ffi_emit_modulemap(mod_name, hdr_file):
+    return ("module " + (mod_name + (" {\n  header \"" + (hdr_file + "\"\n  export *\n}\n"))))
+
+# Wave 0 interface helper: collect static ffi-callback descriptors recorded in cmod (Wave 1 W2 populates).
+def xa_ffi_collect_callbacks(cmod):
+    return None
 
