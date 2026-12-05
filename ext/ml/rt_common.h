@@ -330,6 +330,24 @@ typedef struct {
     CUfunction fn_plan_bucketize;
     CUfunction fn_plan_argsort;
     CUfunction fn_plan_unique_cons;
+    /* CR2-W3 begin: built-in PTX 7.0 GPU plan RecSys kernels (RT_CUDA_PLAN_RECSYS_PTX), lazy-loaded */
+    CUmodule plan_recsys_mod;
+    CUfunction fn_pr_tbe_fwd;
+    CUfunction fn_pr_tbe_insert;
+    CUfunction fn_pr_tbe_assign;
+    CUfunction fn_pr_tbe_accum;
+    CUfunction fn_pr_tbe_adagrad;
+    CUfunction fn_pr_tbe_qfwd;
+    CUfunction fn_pr_interact_fwd;
+    CUfunction fn_pr_interact_bwd;
+    CUfunction fn_pr_interact_fwd_smem;
+    CUfunction fn_pr_interact_bwd_smem;
+    CUfunction fn_pr_gemm_epi;
+    CUfunction fn_pr_p2j;
+    CUfunction fn_pr_hstu_fwd;
+    CUfunction fn_pr_hstu_dq;
+    CUfunction fn_pr_hstu_dkv;
+    /* CR2-W3 end */
     /* Built-in PTX 7.0 fused Transformer kernel pack (rt_cuda_xform_ops.h) */
     CUmodule xform_mod;
     CUfunction xform_fn[RT_XFORM_MAX_FNS];
@@ -562,6 +580,10 @@ typedef struct {
     /* ALIEN_ML_DETERMINISTIC=1 or SET_DETERMINISTIC 1: fixed-order (atomic-free) TBE backward and
      * bias-grad reductions, so identical CUDA Graph replays are bitwise identical. */
     bool deterministic;
+    /* CR2-W3: set while handle_plan_run's pre-capture warm-up pass runs. Ops that mutate
+     * caller-visible state (in-place TBE backward) then only reserve their buffers, so the
+     * capture run applies each update exactly once (in the first graph launch). */
+    bool plan_warmup_dry;
     int epoch_depth;
     int active_handles;
     int active_mmap_handles;
