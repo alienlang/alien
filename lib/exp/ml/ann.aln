@@ -636,38 +636,65 @@
       ((fx= (i64-vec-ref labels (fx+ ro j)) v) t)
       (t (row-contains labels ro (fx+ j 1) k v))))
 
-  ;; Counts how many of gt[go..go+k) (ignoring -1) appear in labels[lo..lo+k).
-  (def- overlap-loop ((labels i64-vec) (lo i64) (gt i64-vec) (go i64) (j i64) (k i64) (acc i64)) -> i64
-    (if (fx>= j k)
+  ;; Smaller of two extents, used to clamp a per-row scan to its row stride.
+  (def- min-extent ((a i64) (b i64)) -> i64
+    (if (fx< a b) a b))
+
+  ;; Raises a clear error unless v holds nq rows of stride w (nq, w > 0); the division form cannot
+  ;; overflow, so a truncated backing vector is never indexed past its end.
+  (def- check-rows ((who str) (what str) (v i64-vec) (w i64) (nq i64)) -> bool
+    (if (fx<= nq (fx/ (i64-vec-len v) w))
+      t
+      (error (cat who ": " what " holds " (str (i64-vec-len v)) " ids, fewer than nq * stride = "
+                  (str nq) " * " (str w)))))
+
+  ;; Counts the distinct ids of gt[go..go+kg) (ignoring negative / -1 padding ids) that appear in
+  ;; labels[lo..lo+kl); a truth id repeated (duplicate external ids) counts once, as in a set intersection.
+  (def- overlap-loop ((labels i64-vec) (lo i64) (kl i64) (gt i64-vec) (go i64) (j i64) (kg i64) (acc i64)) -> i64
+    (if (fx>= j kg)
       acc
       (let ((g (i64-vec-ref gt (fx+ go j))))
-        (overlap-loop labels lo gt go (fx+ j 1) k
-                      (if (and (fx>= g 0) (row-contains labels lo 0 k g)) (fx+ acc 1) acc)))))
+        (overlap-loop labels lo kl gt go (fx+ j 1) kg
+                      (if (and (fx>= g 0) (not (row-contains gt go 0 j g)) (row-contains labels lo 0 kl g))
+                        (fx+ acc 1)
+                        acc)))))
 
-  ;; Sums per-query overlap counts.
+  ;; Sums per-query overlap counts, scanning min(k, lk) results and min(k, gk) truths per row.
   (def- recall-loop ((labels i64-vec) (lk i64) (gt i64-vec) (gk i64) (k i64) (qi i64) (nq i64) (acc i64)) -> i64
     (if (fx>= qi nq)
       acc
       (recall-loop labels lk gt gk k (fx+ qi 1) nq
-                   (overlap-loop labels (fx* qi lk) gt (fx* qi gk) 0 k acc))))
+                   (overlap-loop labels (fx* qi lk) (min-extent k lk) gt (fx* qi gk) 0 (min-extent k gk) acc))))
 
   ;; k-recall@k (FAISS "intersection" measure): mean size of (top-k result intersect top-k truth) / k.
-  ;; lk and gk are the row strides of labels and gt (each >= k).
+  ;; lk and gk are the row strides of labels and gt; a row shorter than k is scanned only within its
+  ;; own stride (never into the next query), and nq, k, lk or gk <= 0 gives 0.0.
   (def ann-recall-at-k ((labels i64-vec) (lk i64) (gt i64-vec) (gk i64) (nq i64) (k i64)) -> f64
-    (if (or (fx<= nq 0) (fx<= k 0))
+    (if (or (fx<= nq 0) (fx<= k 0) (fx<= lk 0) (fx<= gk 0))
       0.0
-      (f64/ (f64 (recall-loop labels lk gt gk k 0 nq 0)) (f64 (fx* nq k)))))
+      (progn
+        (check-rows "ann-recall-at-k" "labels" labels lk nq)
+        (check-rows "ann-recall-at-k" "gt" gt gk nq)
+        (f64/ (f64 (recall-loop labels lk gt gk k 0 nq 0)) (f64 (fx* nq k))))))
 
-  ;; Counts queries whose true nearest neighbor appears in the first k results.
-  (def- hit-loop ((labels i64-vec) (lk i64) (gt i64-vec) (gk i64) (k i64) (qi i64) (nq i64) (acc i64)) -> i64
+  ;; Counts queries whose true nearest neighbor appears in the first min(k, lk) results. A negative
+  ;; (-1 padding) truth means the query has no neighbor, so it never matches the -1 padding of a short row.
+  (def- hit-loop ((labels i64-vec) (lk i64) (gt i64-vec) (gk i64) (kl i64) (qi i64) (nq i64) (acc i64)) -> i64
     (if (fx>= qi nq)
       acc
-      (hit-loop labels lk gt gk k (fx+ qi 1) nq
-                (if (row-contains labels (fx* qi lk) 0 k (i64-vec-ref gt (fx* qi gk))) (fx+ acc 1) acc))))
+      (let ((g (i64-vec-ref gt (fx* qi gk))))
+        (hit-loop labels lk gt gk kl (fx+ qi 1) nq
+                  (if (and (fx>= g 0) (row-contains labels (fx* qi lk) 0 kl g)) (fx+ acc 1) acc)))))
 
-  ;; 1-recall@k: fraction of queries whose exact nearest neighbor is among the first k results.
+  ;; 1-recall@k: fraction of queries whose exact nearest neighbor is among the first k results (a
+  ;; negative / -1 padding truth counts as a miss); nq, k, lk or gk <= 0 gives 0.0.
   (def ann-hit-rate-at-k ((labels i64-vec) (lk i64) (gt i64-vec) (gk i64) (nq i64) (k i64)) -> f64
-    (if (fx<= nq 0) 0.0 (f64/ (f64 (hit-loop labels lk gt gk k 0 nq 0)) (f64 nq))))
+    (if (or (fx<= nq 0) (fx<= k 0) (fx<= lk 0) (fx<= gk 0))
+      0.0
+      (progn
+        (check-rows "ann-hit-rate-at-k" "labels" labels lk nq)
+        (check-rows "ann-hit-rate-at-k" "gt" gt gk nq)
+        (f64/ (f64 (hit-loop labels lk gt gk (min-extent k lk) 0 nq 0)) (f64 nq)))))
 
   ;; Position of v in row [ro, ro+k), or -1.
   (def- rank-of ((labels i64-vec) (ro i64) (j i64) (k i64) (v i64)) -> i64
@@ -676,13 +703,20 @@
       ((fx= (i64-vec-ref labels (fx+ ro j)) v) j)
       (t (rank-of labels ro (fx+ j 1) k v))))
 
-  ;; Sums reciprocal ranks of each query's true nearest neighbor.
+  ;; Sums reciprocal ranks of each query's true nearest neighbor; a negative (-1 padding) truth scores 0.
   (def- mrr-loop ((labels i64-vec) (lk i64) (gt i64-vec) (gk i64) (qi i64) (nq i64) (acc f64)) -> f64
     (if (fx>= qi nq)
       acc
-      (let ((r (rank-of labels (fx* qi lk) 0 lk (i64-vec-ref gt (fx* qi gk)))))
+      (let* ((g (i64-vec-ref gt (fx* qi gk)))
+             (r (if (fx< g 0) -1 (rank-of labels (fx* qi lk) 0 lk g))))
         (mrr-loop labels lk gt gk (fx+ qi 1) nq (if (fx< r 0) acc (f64+ acc (f64/ 1.0 (f64 (fx+ r 1)))))))))
 
-  ;; Mean reciprocal rank of each query's exact nearest neighbor within its full result row.
+  ;; Mean reciprocal rank of each query's exact nearest neighbor within its full result row;
+  ;; nq, lk or gk <= 0 gives 0.0.
   (def ann-mrr ((labels i64-vec) (lk i64) (gt i64-vec) (gk i64) (nq i64)) -> f64
-    (if (fx<= nq 0) 0.0 (f64/ (mrr-loop labels lk gt gk 0 nq 0.0) (f64 nq)))))
+    (if (or (fx<= nq 0) (fx<= lk 0) (fx<= gk 0))
+      0.0
+      (progn
+        (check-rows "ann-mrr" "labels" labels lk nq)
+        (check-rows "ann-mrr" "gt" gt gk nq)
+        (f64/ (mrr-loop labels lk gt gk 0 nq 0.0) (f64 nq))))))

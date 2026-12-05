@@ -1771,8 +1771,9 @@ pub mod acr_h3 {
 
     /// Request stream actor: parse, run the handler, write the response with FIN; a frame that may not
     /// appear on a request stream closes the connection with its H3 error code.
+    /// The !e parameter publishes the handler's capabilities, so calling it needs no dynamic dispatch.
     // local
-    // !caps: (!io !actors !dyn)
+    // !caps: (!io !actors !e)
     fn request_actor(c: q::Quicconn, sid: i64, handler: impl Fn(H3Request) -> H3Response) -> Symbol {
         let wire = read_to_fin(c, sid, None, 0, 16777216, al_wrap((sys_time_ns() + 30000000000)));
         let code = (if wire.is_none() { 0 } else { request_frame_code(wire, 0, None) });
@@ -1827,7 +1828,7 @@ pub mod acr_h3 {
     /// Per-connection server actor: control stream, request dispatch, critical unidirectional stream
     /// registration (claimed types) and graceful GOAWAY shutdown.
     // local
-    // !caps: (!io !actors !dyn)
+    // !caps: (!io !actors !e)
     fn server_conn(c: q::Quicconn, handler: impl Fn(H3Request) -> H3Response, ctl_sid: i64, tag: i64, active: HashMap<Pid<H3Ctl>, i64>, max_bidi: i64, claimed: Vec<i64>) -> Symbol {
         let __xar_msg = recv_timeout(60000); // recv-match
         match __xar_msg {
@@ -1899,7 +1900,7 @@ pub mod acr_h3 {
 
     /// Per-connection actor entry: open the control stream, then serve.
     // local
-    // !caps: (!io !actors !dyn)
+    // !caps: (!io !actors !e)
     fn server_conn_start(c: q::Quicconn, handler: impl Fn(H3Request) -> H3Response) -> Symbol {
         let ctl = q::quic_open_stream(c, None);
         let tag = sys_time_ns();
@@ -1967,7 +1968,7 @@ pub mod acr_h3 {
 
     /// Acceptor actor: accept QUIC connections and spawn a server actor for each until stopped.
     // local
-    // !caps: (!io !actors !dyn)
+    // !caps: (!io !actors !e)
     fn acceptor(l: q::Quiclistener, handler: impl Fn(H3Request) -> H3Response, tag: i64, conns: Vec<Pid<H3Ctl>>) -> Symbol {
         let __xar_msg = recv_timeout(60000); // recv-match
         match __xar_msg {
@@ -2013,7 +2014,7 @@ pub mod acr_h3 {
     }
 
     /// Start an HTTP/3 server on 127.0.0.1-or-any host:port with an Ed25519 identity config.
-    // !caps: (!io !actors !fs-ro !dyn)
+    // !caps: (!io !actors !fs-ro !e)
     pub fn acr_h3_start(host: String, port: i64, cfg: q::Quicconfig, handler: impl Fn(H3Request) -> H3Response) -> Option<H3Server> {
         let l = q::quic_listen(host, port, cfg);
         if l.is_none() {

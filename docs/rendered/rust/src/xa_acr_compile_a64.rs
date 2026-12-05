@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 54 fns, 0 structs | 8 effectful]
+// [Alien pure view (rust) | 55 fns, 0 structs | 8 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1105,23 +1105,27 @@ fn xa_acr_a64_obj_compile_user(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod:
     }
 }
 
+/// Validate and resolve a target descriptor for AArch64 ACR .o emission, rejecting Android and non-AArch64 targets.
+pub fn xa_acr_a64_check_obj_target(td: Val) -> Val {
+    let td1 = (if stringp(td) { xa_tgt_lookup(td) } else { td });
+    if td1.is_none() {
+        panic!("{}", concat("acr-compile-a64-obj: unknown target: ", td.to_string()));
+    } else if (!(xa_tgt_isa(td1) == "aarch64")) {
+        panic!("{}", concat("acr-compile-a64-obj: not an AArch64 target: ", td.to_string()));
+    } else if (!(al_truthy(xa_tgt_apple_p(td1)) || al_truthy(xa_tgt_linux_p(td1)))) {
+        panic!("{}", concat("acr-compile-a64-obj: ACR is not supported on target ", xa_tgt_name(td1), " (supported AArch64 ACR targets: aarch64-linux, aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim)"));
+    } else {
+        td1
+    }
+}
+
 /// Compile user Alien forms with the AArch64 ACR runtime into a relocatable .o (Mach-O on Apple with the kqueue
 /// reactor, pthread trampoline and zero svc; ELF64 on Linux). Mirrors xa-acr-compile-user-forms-a64 (optional
 /// routine shaking, post-RA CFG checks, acr_max_frame patch) and xa-obj-finish-a64 (object layout, .bss split);
 /// nursery-bytes (--gc-size, xa-obj-main-nursery-bytes-td) sizes the main TC nursery of a non-library entry point.
 // !caps: (!jit !io !try)
 pub fn xa_acr_compile_a64_obj_td(forms: Val, td: Val, o2_p: Val, preempt_p: Val, lib_p: Val, lib_pfx: Val, nursery_bytes: Val) -> Val {
-    let td1 = (if stringp(td) { xa_tgt_lookup(td) } else { td });
-    let _tchk = if td1.is_none() {
-        panic!("{}", concat("acr-compile-a64-obj: unknown target: ", td.to_string()))
-    } else {
-        true
-    };
-    let _achk = if (xa_tgt_isa(td1) == "aarch64") {
-        true
-    } else {
-        panic!("{}", concat("acr-compile-a64-obj: not an AArch64 target: ", td.to_string()))
-    };
+    let td1 = xa_acr_a64_check_obj_target(td);
     let apple_p = xa_tgt_apple_p(td1);
     let lib_p1 = (if al_truthy(lib_p) { lib_p } else { xa_tgt_ios_p(td1) });
     let pfx = (if stringp(lib_pfx) { lib_pfx } else { "" });
@@ -1309,9 +1313,10 @@ pub fn xa_acr_compile_a64_obj_cli() -> Val {
     } else {
         panic!("{}", "xa-acr-compile-a64-obj-cli: missing --file <path.aln>")
     };
+    let _chk3 = xa_acr_a64_check_obj_target(tgt);
     let forms = xa_obj_read_forms_loop(vec![file_path], None);
-    let nursery_bytes = xa_obj_main_nursery_bytes_td(opts.get("gc-size"), xa_tgt_lookup(tgt));
-    let bytes = xa_acr_compile_a64_obj_td(forms, tgt, o2, true, lib_p, lib_pfx, nursery_bytes);
+    let nursery_bytes = xa_obj_main_nursery_bytes_td(opts.get("gc-size"), _chk3);
+    let bytes = xa_acr_compile_a64_obj_td(forms, _chk3, o2, true, lib_p, lib_pfx, nursery_bytes);
     xa_obj_write_file(out_obj, bytes);
     out_obj
 }
@@ -1514,7 +1519,21 @@ pub fn xa_acr_selftest_a64() -> Val {
                         xa_acr_a64_user_frame_bytes(vec![vec![sym("sub-i12"), 31, 31, 1]], 1073741824)
                     })
                 );
-                if (!(fb == expected_fb)) {
+                let bad_and = xa_try(
+                    (|| {
+                        xa_acr_a64_check_obj_target("aarch64-linux-android")
+                    })
+                );
+                let bad_and2 = xa_try(
+                    (|| {
+                        xa_acr_a64_check_obj_target("arm64-android")
+                    })
+                );
+                if (vecp(bad_and) && al_eq(al_at(bad_and, 0), sym("ok"))) {
+                    panic!("{}", "acr-a64-selftest: Android target accepted by xa-acr-a64-check-obj-target");
+                } else if (vecp(bad_and2) && al_eq(al_at(bad_and2, 0), sym("ok"))) {
+                    panic!("{}", "acr-a64-selftest: arm64-android alias accepted by xa-acr-a64-check-obj-target");
+                } else if (!(fb == expected_fb)) {
                     panic!("{}", concat("acr-a64-selftest: frame bytes ", concat(fb.to_string(), concat(" != ", expected_fb.to_string()))));
                 } else if (!(mf == expected_fb)) {
                     panic!("{}", concat("acr-a64-selftest: max frame ", concat(mf.to_string(), concat(" != ", expected_fb.to_string()))));

@@ -43,13 +43,17 @@
       (strbuf-to-str out)
       (error "strbuf closure regression"))))
 
-;; Ensure that caught builder errors preserve the exact native payload, including newlines.
+;; Ensure that caught builder errors preserve the exact native payload, including newlines,
+;; and that bytes-find-byte-in validates the byte fixnum before checking the string receiver.
 (def caught-errors () -> str !try
   (let ((integer (xa-try (lambda () (bad-i64 9223372036854775808))))
         (bounds (xa-try (lambda () (strbuf-new -1))))
-        (receiver (xa-try (lambda () (bad-builder (lambda () nil))))))
+        (receiver (xa-try (lambda () (bad-builder (lambda () nil)))))
+        (find-order (xa-try (lambda () (bytes-find-byte-in (dynamic 42) 0 1 (dynamic "bad"))))))
     (if (and (equal integer (vec 'err "Expected integer\n"))
              (equal bounds (vec 'err "Index out of bounds\n"))
-             (equal receiver (vec 'err "strbuf: expected builder, got function\n")))
+             (equal receiver (vec 'err "strbuf: expected builder, got function\n"))
+             (eq (at find-order 0) 'err)
+             (string-eq-at (at find-order 1) 0 "Index out of bounds"))
       "STRBUF_ERRORS_PASSED"
       (error "strbuf error payload regression"))))

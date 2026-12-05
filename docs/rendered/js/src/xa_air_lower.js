@@ -1789,8 +1789,6 @@ function xaAirLInferCallRetcnt(hn, env, fnRetMap) {
   );
   if ((!(rc === null))) {
     return rc;
-  } else if (((!al_truthy(lexicalP)) && al_equal(name, "ffi-f64-dot-norm-ptr"))) {
-    return 2n;
   } else if (((name === null) || al_truthy(lexicalP) || al_equal(name, "funcall") || al_equal(name, "apply"))) {
     return -1n;
   } else {
@@ -1810,8 +1808,6 @@ function xaAirLInferCallRetcntArgs(hn, args, env, fnRetMap) {
   );
   if ((!(rc === null))) {
     return rc;
-  } else if (((!al_truthy(lexicalP)) && al_equal(name, "ffi-f64-dot-norm-ptr"))) {
-    return 2n;
   } else if (((!al_truthy(lexicalP)) && (al_equal(name, "funcall") || al_equal(name, "apply")))) {
     if ((pairp(args) && symbolp(head(args)) && (!(head(args) === null)) && (!(al_eq(head(args), true))))) {
       const tnm = symbolToString(head(args));
@@ -1823,8 +1819,6 @@ function xaAirLInferCallRetcntArgs(hn, args, env, fnRetMap) {
         return -1n;
       } else if (((!al_truthy(tAlias)) && al_truthy(xaAirLRetcntHasP(tBase, fnRetMap)))) {
         return xaAirLRetcntGet(tBase, fnRetMap);
-      } else if (al_equal(tBase, "ffi-f64-dot-norm-ptr")) {
-        return 2n;
       } else if (al_truthy(xaAirLBuiltinSymP(tBase))) {
         return 1n;
       } else {
@@ -2978,10 +2972,6 @@ function xaAirLRtBuiltinLo(hn) {
     return [2n, 2n, "rt_ffi_read_i64_vec", "ffi"];
   } else if (al_equal(hn, "ffi-write-i64-vec")) {
     return [3n, 3n, "rt_ffi_write_i64_vec", "ffi"];
-  } else if (al_equal(hn, "ffi-f64-dot-ptr")) {
-    return [3n, 3n, "rt_ffi_f64_dot_ptr", "ffi"];
-  } else if (al_equal(hn, "ffi-f64-dot-norm-ptr")) {
-    return [3n, 3n, "rt_ffi_f64_dot_norm_ptr", "ffi"];
   } else if (al_equal(hn, "cli-args")) {
     return [0n, 0n, "rt_b_cli_args", "io"];
   } else if (al_equal(hn, "append-file")) {
@@ -4637,17 +4627,13 @@ function xaAirLFinishArgs(tag, data, vnames, env, kstk, st) {
     const xattrs = xaAirLNthOrNil(data, 4n);
     const attrs = ((cap === null) ? xattrs : cons(["cap", cap], xattrs));
     const st1 = ((cap === null) ? st : xaAirLStAddCap(st, xaAirCapBit(cap)));
-    const mvRtP = (
-      al_equal(rtName, "rt_b_apply") ||
-      (al_equal(rtName, "rt_b_funcall") || al_equal(rtName, "rt_ffi_f64_dot_norm_ptr"))
-    );
+    const mvRtP = (al_equal(rtName, "rt_b_apply") || al_equal(rtName, "rt_b_funcall"));
     const rcnt = xaAirLStRetcnt(st1);
-    const effMv0 = (
+    const effMv = (
       (al_truthy(inTail) && (xaAirLRetcntCapacity(rcnt) > wantMv))
         ? xaAirLRetcntCapacity(rcnt)
         : wantMv
     );
-    const effMv = ((al_equal(rtName, "rt_ffi_f64_dot_norm_ptr") && (effMv0 < 2n)) ? 2n : effMv0);
     const callArgs = cons([sym("imm-sym"), rtName], xaAirLMapVars(vnames, null));
     const tg = xaAirLTailRetguardKind(st1);
     const tgOk = (al_bool((tg === null)) || stringp(tg));
@@ -7637,12 +7623,15 @@ function xaAirLUniqFreshBase(bn, argc) {
     return "vec";
   } else if (((al_equal(bn, "make-map") || al_equal(bn, "map")) && (argc === 0n))) {
     return "map";
-  } else if ((((argc === 2n) && al_equal(bn, "i64-vec-make")) ||
+  } else if ((((argc === 2n) && (al_equal(bn, "i64-vec-make") || al_equal(bn, "ffi-read-i64-vec"))) ||
     ((argc === 1n) && al_equal(bn, "i64-vec-from-list")))) {
     return "i64-vec";
   } else if ((((argc === 1n) && al_equal(bn, "f64-vec-from-list")) ||
     ((argc === 2n) &&
-      (al_equal(bn, "f64-vec-add") || al_equal(bn, "f64-vec-mul") || al_equal(bn, "f64-vec-scale"))))) {
+      (al_equal(bn, "f64-vec-add") ||
+        al_equal(bn, "f64-vec-mul") ||
+        al_equal(bn, "f64-vec-scale") ||
+        al_equal(bn, "ffi-read-f64-vec"))))) {
     return "f64-vec";
   } else if ((((argc === 1n) && al_equal(bn, "f32-vec-from-list")) ||
     ((argc === 2n) &&
@@ -7652,7 +7641,10 @@ function xaAirLUniqFreshBase(bn, argc) {
     ((argc === 2n) && (al_equal(bn, "i32-vec-make") || al_equal(bn, "i32-vec-add"))))) {
     return "i32-vec";
   } else if ((((argc === 1n) && al_equal(bn, "u8-vec-from-list")) ||
-    ((argc === 2n) && al_equal(bn, "u8-vec-make")))) {
+    ((argc === 2n) &&
+      (al_equal(bn, "u8-vec-make") ||
+        al_equal(bn, "ffi-read-bytes") ||
+        al_equal(bn, "sys-fd-read-bytes"))))) {
     return "u8-vec";
   } else {
     return null;
@@ -12314,7 +12306,7 @@ function xaAirLCwEvForm(e, argc, env, ks, vs, ctx) {
     } else if (al_equal(hn, "quote")) {
       return xaAirLCwRun(ks, cons(((argc === 1n) ? xaAirLCwDatumKind(head(args)) : sym("none")), vs), ctx);
     } else if (((c0 === 95n) && al_equal(hn, "__xa_vec_lit"))) {
-      return xaAirLCwRun(ks, cons([sym("s"), sym("tup"), argc], vs), ctx);
+      return xaAirLCwRun(ks, cons(xaAirLCwVecLitKind(args, argc), vs), ctx);
     } else if (((c0 === 95n) && al_equal(hn, "__xa_uniq"))) {
       if ((argc >= 2n)) {
         return xaAirLCwEv(nth(1n, args), env, ks, vs, ctx);

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 584 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 591 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4325,6 +4325,14 @@ func xaAirOptHResolveCval(opnd any, cvalM any) any {
 			}
 		} else if alEq(tag, alSym("var")) {
 			return alGet(cvalM, nth(1, opnd))
+		} else if alEq(tag, alSym("imm-data")) {
+			literals := alGet(cvalM, alSym("literal-vecs"))
+			v := func() any { if (literals == nil) { return nil }; return alGet(literals, alStr(nth(1, opnd))) }()
+			if (v == nil) {
+				return nil
+			} else {
+				return alCons(alSym("vec"), v)
+			}
 		} else {
 			return nil
 		}
@@ -4425,7 +4433,34 @@ func xaAirOptHEvalGenArith(opstr any, a any, b any) any {
 	}
 }
 
-// Intra-block AIR-H constant-folding loop for h.null?, h.eq/h.ne, fixnum/generic arithmetic, and comparisons.
+// Evaluates safe scalar projections of a boxed static vector, preserving errors on other operands.
+func xaAirOptHCfoldVecRead(op any, args any, cvalM any) any {
+	a := xaAirOptHResolveCval(alHead(args), cvalM)
+	if (!(alEq(alHead(a), alSym("vec")))) {
+		return nil
+	} else {
+		v := alTail(a)
+		n := alLen(v)
+		if alEqual(op, "h.vec.len") {
+			return alCons(alSym("fix"), n)
+		} else {
+			idx := xaAirOptHResolveCval(nth(1, args), cvalM)
+			i := alTail(idx)
+			if (alEq(alHead(idx), alSym("fix")) && (i >= 0) && (i < n)) {
+				e := alVecRef(v, i)
+				if (numberp(e) && (!f64p(e)) && alTruthy(xaAirLFixnumFits(e))) {
+					return alCons(alSym("fix"), e)
+				} else {
+					return nil
+				}
+			} else {
+				return nil
+			}
+		}
+	}
+}
+
+// Intra-block AIR-H constant folding for immutable vector reads, predicates, and scalar arithmetic.
 func xaAirOptHCfoldInsts(insts any, i any, n any, cvalM any, cb1M any, acc any, chg any) any {
 	if (i >= n) {
 		return []any{
@@ -4460,6 +4495,49 @@ func xaAirOptHCfoldInsts(insts any, i any, n any, cvalM any, cb1M any, acc any, 
 				cb1M,
 				alCons(ins, acc),
 				chg,
+			)
+		} else if (alEqual(opstr, "h.refine") && stringp(d0) && pairp(args)) {
+			cv := xaAirOptHResolveCval(alHead(args), cvalM)
+			return xaAirOptHCfoldInsts(
+				insts,
+				alWrap((i + 1)),
+				n,
+				func() any { if alEq(alHead(cv), alSym("vec")) { return alPut(cvalM, d0, cv) }; return cvalM }(),
+				cb1M,
+				alCons(ins, acc),
+				chg,
+			)
+		} else if (stringp(d0) && pairp(args) && (alEqual(opstr, "h.vec.len") || alEqual(opstr, "h.vec.ref"))) {
+			cv := xaAirOptHCfoldVecRead(opstr, args, cvalM)
+			if (cv == nil) {
+				return xaAirOptHCfoldInsts(insts, alWrap((i + 1)), n, cvalM, cb1M, alCons(ins, acc), chg)
+			} else {
+				ni := xaAirMkInst(dsts, "h.const", []any{[]any{alSym("imm-i"), alTail(cv)}}, []any{"fix"}, src, nil)
+				return xaAirOptHCfoldInsts(
+					insts,
+					alWrap((i + 1)),
+					n,
+					alPut(cvalM, d0, cv),
+					cb1M,
+					alCons(ni, acc),
+					true,
+				)
+			}
+		} else if (alEqual(opstr, "h.is") &&
+			stringp(d0) &&
+			pairp(args) &&
+			alEq(xaAirVOpTag(alHead(args)), alSym("imm-kind")) &&
+			alEqual(xaAirVOpArg1(alHead(args)), "vec") &&
+			alEq(alHead(xaAirOptHResolveCval(nth(1, args), cvalM)), alSym("vec"))) {
+			ni := xaAirOptHB1FoldInst(dsts, src, attrs, true)
+			return xaAirOptHCfoldInsts(
+				insts,
+				alWrap((i + 1)),
+				n,
+				cvalM,
+				alPut(cb1M, d0, alSym("true")),
+				alCons(ni, acc),
+				true,
 			)
 		} else if (alEqual(opstr, "h.null?") && stringp(d0) && pairp(args)) {
 			ca := xaAirOptHResolveCval(nth(0, args), cvalM)
@@ -4597,7 +4675,7 @@ func xaAirOptHCfoldRpoLoop(rpo any, blocks any, cvalM any, cb1M any, blksM any) 
 }
 
 // Executes AIR-H constant folding and branch simplification on a block vector and merges modified blocks.
-func xaAirOptHCfoldWithRpo(blocks any, blkidx any, rpoOpt any) any {
+func xaAirOptHCfoldWithRpo(blocks any, blkidx any, rpoOpt any, literals any) any {
 	nb := alLen(blocks)
 	if (nb <= 0) {
 		return alCons(blocks, nil)
@@ -4611,7 +4689,8 @@ func xaAirOptHCfoldWithRpo(blocks any, blkidx any, rpoOpt any) any {
 				return alHead(xaAirOptBlksRpo(blocks, blkidx))
 			}
 		}()
-		blksM := xaAirOptHCfoldRpoLoop(rpo, blocks, map[any]any{}, map[any]any{}, map[any]any{})
+		cvals := func() any { if (literals == nil) { return map[any]any{} }; return alPut(map[any]any{}, alSym("literal-vecs"), literals) }()
+		blksM := xaAirOptHCfoldRpoLoop(rpo, blocks, cvals, map[any]any{}, map[any]any{})
 		if (alLen(blksM) == 0) {
 			return alCons(blocks, nil)
 		} else {
@@ -4622,7 +4701,7 @@ func xaAirOptHCfoldWithRpo(blocks any, blkidx any, rpoOpt any) any {
 
 // Runs AIR-H constant folding and branch simplification without a cached RPO, returning `(blocks . changed-p)`.
 func xaAirOptHCfoldCore(blocks any, blkidx any) any {
-	return xaAirOptHCfoldWithRpo(blocks, blkidx, nil)
+	return xaAirOptHCfoldWithRpo(blocks, blkidx, nil, nil)
 }
 
 // Standalone AIR-H constant-folding and branch-simplification pass on a function.
@@ -4945,7 +5024,7 @@ func xaAirOptHInlineParamsOkP(params any, valtbl any) any {
 	}
 }
 
-// Ensures every imm-data operand in a candidate callee references only immutable data (string, symbol, bigint).
+// Ensures every imm-data operand in a candidate callee references immutable data, including boxed vector literals.
 func xaAirOptHInlineDataOkP(args any, dataKinds any) any {
 	if (args == nil) {
 		return true
@@ -4953,7 +5032,7 @@ func xaAirOptHInlineDataOkP(args any, dataKinds any) any {
 		a := alHead(args)
 		if alEq(xaAirVOpTag(a), alSym("imm-data")) {
 			dk := alGet(dataKinds, alStr(xaAirVOpArg1(a)))
-			if (alEqual(dk, "string") || alEqual(dk, "symbol") || alEqual(dk, "bigint")) {
+			if (alEqual(dk, "string") || alEqual(dk, "symbol") || alEqual(dk, "bigint") || alEqual(dk, "vec")) {
 				return xaAirOptHInlineDataOkP(alTail(args), dataKinds)
 			} else {
 				return nil
@@ -4981,7 +5060,6 @@ func xaAirOptHInlineInstOkP(ins any, valtbl any, dataKinds any) any {
 			alEqual(opstr, "h.arena.enter") ||
 			alEqual(opstr, "h.arena.exit") ||
 			alEqual(opstr, "h.clo.new") ||
-			alEqual(opstr, "h.refine") ||
 			alEqual(opstr, "h.case") ||
 			alEqual(opstr, "l.alloca") ||
 			alEqual(opstr, "l.clo.self") ||
@@ -5135,30 +5213,46 @@ func xaAirOptHInlineAcyclicP(blocks any, blkidx any) any {
 	)
 }
 
-// Validates all blocks of a multi-block inline candidate against the 35-inst cap, handler exclusion, and op/term rules.
-func xaAirOptHInlineMultiBlksOkP(blocks any, b any, nb any, nrets any, valtbl any, blkidx any, dataKinds any, totInsts any) any {
+// Validates the instruction budget (`max-insts` whole-callee cap), presence of at least one return, and clone
+// safety of a DAG candidate. Multiple `ret` blocks are allowed: `xa-air-opt-h-inline-clone-term` converts each
+// into a `jump post-bname <retval>`, so all rets converge on the caller's split continuation block.
+func xaAirOptHInlineMultiBlksOkP(blocks any, b any, nb any, nrets any, valtbl any, blkidx any, dataKinds any, totInsts any, retCount any, maxInsts any) any {
 	if (b >= nb) {
-		return (totInsts <= 35)
+		return (retCount >= 1)
 	} else {
 		blk := alVecRef(blocks, b)
 		insts := xaAirBlkInsts(blk)
 		ni := alLen(insts)
 		ntot := alWrap((totInsts + ni))
 		term := xaAirBlkTerm(blk)
-		if ((ntot <= 35) &&
+		nret := func() any { if alEqual(alStr(xaAirTermOp(term)), "ret") { return alWrap((retCount + 1)) }; return retCount }()
+		if ((alWrap((ntot + nb)) <= maxInsts) &&
 			(!(alTruthy(xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler")))) &&
 			alTruthy(xaAirOptHInlineParamsOkP(xaAirBlkParams(blk), valtbl)) &&
 			alTruthy(xaAirOptHInlineInstsOkP(insts, 0, ni, valtbl, dataKinds)) &&
 			alTruthy(xaAirOptHInlineTermOkP(term, nrets, dataKinds, true)) &&
 			alTruthy(xaAirOptHInlineTermRefsValidP(xaAirTermArgs(term), blkidx))) {
-			return xaAirOptHInlineMultiBlksOkP(blocks, alWrap((b + 1)), nb, nrets, valtbl, blkidx, dataKinds, ntot)
+			return xaAirOptHInlineMultiBlksOkP(
+				blocks,
+				alWrap((b + 1)),
+				nb,
+				nrets,
+				valtbl,
+				blkidx,
+				dataKinds,
+				ntot,
+				nret,
+				maxInsts,
+			)
 		} else {
 			return nil
 		}
 	}
 }
 
-// Classifies whether a function is inlineable at AIR-H: single-block leaf (<=20 insts) or acyclic 2-6 block DAG (<=35 insts, <=1 ret).
+// Classifies a small leaf or bounded acyclic decision tree for inlining under the caller's growth budget. The raised
+// `190`-byte multi-block instruction cap and the 7..32-block window apply only to pure (`caps == 0`) callees; impure
+// callees keep the original `<= 35` per-callee cap and the `<= 6`-block window.
 func xaAirOptHInlineCalleeOkP(fn any, dataKinds any) any {
 	if alTruthy(xaAirOptHInlineFnForbiddenAttrP(fn)) {
 		return nil
@@ -5167,6 +5261,8 @@ func xaAirOptHInlineCalleeOkP(fn any, dataKinds any) any {
 		nb := alLen(blocks)
 		valtbl := xaAirFnValtbl(fn)
 		nrets := xaListLen(xaAirFnRets(fn))
+		pureP := alEqual(xaAirFnCaps(fn), 0)
+		maxInsts := func() any { if alTruthy(pureP) { return 190 }; return 35 }()
 		if (nb == 1) {
 			blk0 := alVecRef(blocks, 0)
 			insts := xaAirBlkInsts(blk0)
@@ -5197,14 +5293,14 @@ func xaAirOptHInlineCalleeOkP(fn any, dataKinds any) any {
 					)
 				},
 			)
-		} else if ((nb >= 2) && (nb <= 6) && (nrets <= 1)) {
+		} else if ((nb >= 2) && (nrets <= 1) && ((alTruthy(pureP) && (nb <= 32)) || (nb <= 6))) {
 			blk0 := alVecRef(blocks, 0)
 			blkidx := xaAirFnBlkidx(fn)
 			return alAnd(
 				(xaListLen(xaAirBlkParams(blk0)) == xaListLen(xaAirFnParams(fn))),
 				func() any {
 					return alAnd(
-						xaAirOptHInlineMultiBlksOkP(blocks, 0, nb, nrets, valtbl, blkidx, dataKinds, 0),
+						xaAirOptHInlineMultiBlksOkP(blocks, 0, nb, nrets, valtbl, blkidx, dataKinds, 0, 0, maxInsts),
 						func() any {
 							return xaAirOptHInlineAcyclicP(blocks, blkidx)
 						},
@@ -5217,13 +5313,27 @@ func xaAirOptHInlineCalleeOkP(fn any, dataKinds any) any {
 	}
 }
 
-// Indexes module static-data declarations by name to their kind string for inline-safety checks.
+// Indexes static data kinds for cloning and retains boxed literal payloads for read folding.
 func xaAirOptHInlineBuildDataKinds(dataList any, acc any) any {
 	if (dataList == nil) {
 		return acc
 	} else {
 		d := alHead(dataList)
-		return xaAirOptHInlineBuildDataKinds(alTail(dataList), alPut(acc, alStr(nth(0, d)), alStr(nth(1, d))))
+		name := alStr(nth(0, d))
+		kind := alStr(nth(1, d))
+		payload := nth(2, d)
+		next := alPut(acc, name, kind)
+		return xaAirOptHInlineBuildDataKinds(
+			alTail(dataList),
+			func() any {
+				if (alEqual(kind, "vec") && vecp(payload)) {
+					old := alGet(acc, alSym("literal-vecs"))
+					return alPut(next, alSym("literal-vecs"), alPut(func() any { if (old == nil) { return map[any]any{} }; return old }(), name, payload))
+				} else {
+					return next
+				}
+			}(),
+		)
 	}
 }
 
@@ -5411,6 +5521,9 @@ func xaAirOptHInlineRenameDsts(cdsts any, instFacts any, op any, usedNames any, 
 }
 
 // Clones a callee block's instructions into the caller with fresh destinations, substituted args, renamed facts, and source spans.
+// `h.refine` requires its first arg to stay a `'var` (verifier invariant); if substitution would fold it to a constant,
+// keep the ORIGINAL (unrenamed) first arg so the clone still parses. In practice an inlined h.refine over a constant
+// is then dead-coded or folded by cfold.
 func xaAirOptHInlineCloneInsts(cinsts any, i any, n any, callSrc any, usedNames any, curVt any, cnt any, inlSubst any, acc any) any {
 	if (i >= n) {
 		return []any{usedNames, curVt, cnt, inlSubst, acc}
@@ -5418,7 +5531,18 @@ func xaAirOptHInlineCloneInsts(cinsts any, i any, n any, callSrc any, usedNames 
 		cins := alVecRef(cinsts, i)
 		op := xaAirInstOp(cins)
 		cfacts := xaAirInstFacts(cins)
-		nargs := xaAirOptHInlineSubstOps(xaAirInstArgs(cins), inlSubst, nil)
+		oargs := xaAirInstArgs(cins)
+		sargs := xaAirOptHInlineSubstOps(oargs, inlSubst, nil)
+		nargs := func() any {
+			if (alEqual(func() any { if stringp(op) { return op }; return alStr(op) }(), "h.refine") &&
+				pairp(sargs) &&
+				pairp(oargs) &&
+				(!(alEq(xaAirVOpTag(alHead(sargs)), alSym("var"))))) {
+				return alCons(alHead(oargs), alTail(sargs))
+			} else {
+				return sargs
+			}
+		}()
 		dr := xaAirOptHInlineRenameDsts(xaAirInstDsts(cins), cfacts, op, usedNames, curVt, cnt, inlSubst, nil)
 		ndsts := nth(0, dr)
 		u1 := nth(1, dr)
@@ -5924,7 +6048,7 @@ func xaAirOptHInlineInsts(insts any, i any, n any, callerName any, callerCaps an
 						return nil
 					}
 				}()
-				netAdded := alWrap((alWrap((totCni + alWrap((bpEmit + cnb)))) - 1))
+				netAdded := alWrap((totCni + alWrap((bpEmit + cnb))))
 				return xaAirOptHInlineInsts(
 					insts,
 					alWrap((i + 1)),
@@ -6132,13 +6256,150 @@ func xaAirOptHInlineFnsLoop(fns any, candMap any, acc any) any {
 	}
 }
 
-// Inline bounded calls among functions sharing the same data namespace, including a fused worker slice.
+// True when `callee` is a 1-block, pure, single-return, non-forbidden leaf whose tailcall we may devirtualize
+// into a plain `call` + `ret` sequence (so the existing inliner can splice it into the caller's block).
+func xaAirOptHTcDevirtOkP(callee any) any {
+	return ((!(callee == nil)) &&
+		(!alTruthy(xaAirOptHInlineFnForbiddenAttrP(callee))) &&
+		alEqual(xaAirFnCaps(callee), 0) &&
+		(alLen(xaAirFnBlocks(callee)) == 1) &&
+		(xaListLen(xaAirFnRets(callee)) == 1))
+}
+
+// Rewrite one caller block whose terminator is `(tailcall (sym <leaf>) args...)` to the same block with a
+// trailing `(= tcd_N val (call (sym <leaf>) args...))` instruction and a `(ret (var tcd_N))` terminator.
+// Returns `(blk used-names cnt)`; unchanged when no eligible tailcall.
+func xaAirOptHTcDevirtBlk(blk any, callerName any, callerRets any, candMap any, usedNames any, cnt any) any {
+	term := xaAirBlkTerm(blk)
+	if (term == nil) {
+		return []any{blk, usedNames, cnt}
+	} else {
+		opstr := alStr(xaAirTermOp(term))
+		isTc := (alEqual(opstr, "tailcall") || alEqual(opstr, "tailcall.u"))
+		targs := func() any { if alTruthy(isTc) { return xaAirTermArgs(term) }; return nil }()
+		first := func() any { if pairp(targs) { return alHead(targs) }; return nil }()
+		cnm := func() any { if (alTruthy(isTc) && (!(first == nil)) && alEq(xaAirVOpTag(first), alSym("imm-sym"))) { return alStr(xaAirVOpArg1(first)) }; return nil }()
+		callee := func() any { if ((cnm == nil) || alEqual(cnm, callerName)) { return nil }; return alGet(candMap, cnm) }()
+		ok := alAnd(
+			(!(callee == nil)),
+			func() any {
+				return alAnd(
+					xaAirOptHTcDevirtOkP(callee),
+					func() any {
+						return (alEqual(xaListLen(callerRets), 1) && alEqual(alHead(callerRets), alHead(xaAirFnRets(callee))))
+					},
+				)
+			},
+		)
+		if (!alTruthy(ok)) {
+			return []any{blk, usedNames, cnt}
+		} else {
+			dty := alHead(callerRets)
+			tsrc := xaAirTermSrc(term)
+			fr := xaAirOptFreshVar("tcd_", cnt, usedNames)
+			dname := alHead(fr)
+			ncnt := alTail(fr)
+			nused := alPut(usedNames, dname, true)
+			dst := []any{dname, dty, nil}
+			callIns := xaAirMkInst([]any{dst}, "call", targs, nil, tsrc, nil)
+			oldInsts := xaAirBlkInsts(blk)
+			ni := alLen(oldInsts)
+			newInsts := xaAirListToVec(reverse(alCons(callIns, xaAirOptVecToRevList(oldInsts, 0, ni, nil))))
+			newTerm := xaAirMkTerm("ret", []any{[]any{alSym("var"), dname}}, tsrc, nil)
+			newBlk := xaAirMkBlk(
+				xaAirBlkId(blk),
+				xaAirBlkName(blk),
+				xaAirBlkParams(blk),
+				newInsts,
+				newTerm,
+				xaAirBlkAttrs(blk),
+			)
+			return []any{newBlk, nused, ncnt}
+		}
+	}
+}
+
+// Walk every block of `fn` running `xa-air-opt-h-tc-devirt-blk`; if any changed, rebuild the function.
+func xaAirOptHTcDevirtFnLoop(blocks any, i any, n any, callerName any, callerRets any, candMap any, usedNames any, cnt any, acc any, chg any) any {
+	if (i >= n) {
+		return []any{xaAirListToVec(reverse(acc)), chg}
+	} else {
+		blk := alVecRef(blocks, i)
+		dr := xaAirOptHTcDevirtBlk(blk, callerName, callerRets, candMap, usedNames, cnt)
+		nb := nth(0, dr)
+		nused := nth(1, dr)
+		ncnt := nth(2, dr)
+		return xaAirOptHTcDevirtFnLoop(
+			blocks,
+			alWrap((i + 1)),
+			n,
+			callerName,
+			callerRets,
+			candMap,
+			nused,
+			ncnt,
+			alCons(nb, acc),
+			alOr(chg, func() any { return (!(alEq(nb, blk))) }),
+		)
+	}
+}
+
+// Apply the tailcall-to-call+ret devirtualization across one caller's blocks and rebuild metadata if changed.
+func xaAirOptHTcDevirtFn(fn any, candMap any) any {
+	blocks := xaAirFnBlocks(fn)
+	nb := alLen(blocks)
+	used := func() any {
+		v := xaAirFnValtbl(fn)
+		if mapp(v) {
+			return v
+		} else {
+			return map[any]any{}
+		}
+	}()
+	dr := xaAirOptHTcDevirtFnLoop(
+		blocks,
+		0,
+		nb,
+		xaAirFnName(fn),
+		xaAirFnRets(fn),
+		candMap,
+		used,
+		0,
+		nil,
+		nil,
+	)
+	if (nth(1, dr) == nil) {
+		return fn
+	} else {
+		return xaAirOptRebuildFn(fn, nth(0, dr))
+	}
+}
+
+// Devirt every function in the module list before the main inliner runs.
+func xaAirOptHTcDevirtFnsLoop(fns any, candMap any, acc any) any {
+	if (fns == nil) {
+		return reverse(acc)
+	} else {
+		return xaAirOptHTcDevirtFnsLoop(
+			alTail(fns),
+			candMap,
+			alCons(xaAirOptHTcDevirtFn(alHead(fns), candMap), acc),
+		)
+	}
+}
+
+// Inline bounded calls among functions sharing the same data namespace, including a fused worker slice. Runs the
+// tailcall-to-call+ret devirtualization pre-pass first so tailcalls into 1-block pure leaf constructors (such as
+// nullary ADT variants) become direct calls the inliner can splice. The cand-map is rebuilt after devirt because
+// devirted functions (now with multiple `ret` blocks) may become eligible candidates themselves.
 func xaAirOptHInlineLocalFns(funcs any, dataKinds any) any {
 	candMap := xaAirOptHInlineBuildCands(funcs, dataKinds, map[any]any{})
 	if (alLen(candMap) == 0) {
 		return funcs
 	} else {
-		return xaAirOptHInlineFnsLoop(funcs, candMap, nil)
+		devirtFns := xaAirOptHTcDevirtFnsLoop(funcs, candMap, nil)
+		candMap2 := func() any { if alEq(devirtFns, funcs) { return candMap }; return xaAirOptHInlineBuildCands(devirtFns, dataKinds, map[any]any{}) }()
+		return xaAirOptHInlineFnsLoop(devirtFns, candMap2, nil)
 	}
 }
 
@@ -6485,7 +6746,7 @@ func xaAirOptHPreBlkidx(blocks any, i any, nb any, blkidx any) any {
 // Runs the full AIR-H optimization pipeline on a single function (passthrough cleanup, fact narrowing,
 // GVN + jump threading, read-only PRE on threaded joins, constant folding, pruning, DCE, and iterative
 // refolding over any CFG whose joins lost predecessors until no further branch folds).
-func xaAirOptHFn(fn any) any {
+func xaAirOptHFnWithLiterals(fn any, literals any) any {
 	blocks0 := xaAirFnBlocks(fn)
 	blkidx0 := xaAirFnBlkidx(fn)
 	valtbl0 := xaAirFnValtbl(fn)
@@ -6504,6 +6765,7 @@ func xaAirOptHFn(fn any) any {
 		preBlks,
 		blkidx1,
 		func() any { if (gvRr == nil) { return nil }; return alHead(gvRr) }(),
+		literals,
 	)
 	pr := xaAirOptPruneUnreachableWithRpo(
 		alHead(cr),
@@ -6533,7 +6795,7 @@ func xaAirOptHFn(fn any) any {
 			alTruthy(preChg) ||
 			alTruthy(alTail(cr)) ||
 			alTruthy(nth(2, pr))) {
-			return xaAirOptHRefoldLoop(alHead(dr), nth(1, pr), alWrap((alLen(alHead(dr)) + 2)), nil)
+			return xaAirOptHRefoldLoop(alHead(dr), nth(1, pr), alWrap((alLen(alHead(dr)) + 2)), nil, literals)
 		} else {
 			return nil
 		}
@@ -6553,12 +6815,17 @@ func xaAirOptHFn(fn any) any {
 	}
 }
 
+// Optimizes an isolated function without information about the enclosing module's data declarations.
+func xaAirOptHFn(fn any) any {
+	return xaAirOptHFnWithLiterals(fn, nil)
+}
+
 // Further AIR-H fact rounds over a CFG that the first round threaded, folded or pruned: a join that lost predecessors
 // gives its parameters the facts of the remaining edge arguments, so type tests that only now became decidable fold,
 // and cfold, pruning and DCE drop their dead tag-dispatch blocks (whose header or field loads on a now statically known
 // kind the AIR verifier rejects). Returns (blocks . changed).
 func xaAirOptHRefold(blocks any, blkidx any) any {
-	r := xaAirOptHRefoldLoop(blocks, blkidx, alWrap((alLen(blocks) + 2)), nil)
+	r := xaAirOptHRefoldLoop(blocks, blkidx, alWrap((alLen(blocks) + 2)), nil, nil)
 	return alCons(nth(0, r), nth(1, r))
 }
 
@@ -6566,7 +6833,7 @@ func xaAirOptHRefold(blocks any, blkidx any) any {
 // follows such a fold): a join that fold strips of a predecessor gets its new facts from the next round's fact pass.
 // Each repeat removes a `br`, so the rounds stay below the block count `fuel` starts from and reach the fixed point.
 // Returns (blocks changed blkidx), `chg` saying an earlier round changed them and `blkidx` indexing the result.
-func xaAirOptHRefoldLoop(blocks any, blkidx any, fuel int64, chg any) any {
+func xaAirOptHRefoldLoop(blocks any, blkidx any, fuel int64, chg any, literals any) any {
 	fr := xaAirOptHFactsWithRpo(blocks, blkidx)
 	rr := nth(2, fr)
 	if (nth(1, fr) == nil) {
@@ -6577,6 +6844,7 @@ func xaAirOptHRefoldLoop(blocks any, blkidx any, fuel int64, chg any) any {
 			fb,
 			blkidx,
 			func() any { if (rr == nil) { return nil }; return alHead(rr) }(),
+			literals,
 		)
 		pr := xaAirOptPruneUnreachableWithRpo(
 			alHead(cr),
@@ -6587,7 +6855,7 @@ func xaAirOptHRefoldLoop(blocks any, blkidx any, fuel int64, chg any) any {
 		if ((fuel > 0) &&
 			(alTruthy(nth(2, pr)) ||
 				(alTruthy(alTail(cr)) && alTruthy(xaAirOptHTermFoldedP(fb, alHead(cr), 0, alLen(fb)))))) {
-			return xaAirOptHRefoldLoop(alHead(dr), nth(1, pr), alWrap((fuel - 1)), true)
+			return xaAirOptHRefoldLoop(alHead(dr), nth(1, pr), alWrap((fuel - 1)), true, literals)
 		} else {
 			return []any{alHead(dr), true, nth(1, pr)}
 		}
@@ -6607,24 +6875,34 @@ func xaAirOptHTermFoldedP(old any, new_2 any, b int64, nb int64) any {
 }
 
 // Applies the per-function AIR-H optimization pipeline across a module's function list.
-func xaAirOptHFnsLoop(fns any, acc any) any {
+func xaAirOptHFnsLoop(fns any, literals any, acc any) any {
 	if (fns == nil) {
 		return reverse(acc)
 	} else {
-		return xaAirOptHFnsLoop(alTail(fns), alCons(xaAirOptHFn(alHead(fns)), acc))
+		return xaAirOptHFnsLoop(
+			alTail(fns),
+			literals,
+			alCons(xaAirOptHFnWithLiterals(alHead(fns), literals), acc),
+		)
 	}
 }
 
-// Runs the AIR-H module optimization pipeline (optional inlining, per-function passes, and effect fixpoint).
+// Runs the AIR-H module optimization pipeline: optional inlining, per-function passes, a second inline+cfold
+// round so freshly-folded constants (such as devirted tailcalls now returning a `h.const (data vec_N)` leaf
+// through a 1-block pure ADT constructor) can further propagate, and an effect fixpoint.
 func xaAirOptHModOpts(hmod any, noInlineP any) any {
 	if (!(pairp(hmod) && alEq(alHead(hmod), alSym("air-mod")))) {
 		return xaAirErr("xa-air-opt-h-mod: expected air-mod record")
 	} else {
+		kinds := xaAirOptHInlineBuildDataKinds(xaAirModData(hmod), map[any]any{})
+		literals := alGet(kinds, alSym("literal-vecs"))
 		hmod1 := func() any { if alTruthy(noInlineP) { return hmod }; return xaAirOptHInlineMod(hmod) }()
-		fns1 := xaAirOptHFnsLoop(xaAirModFuncs(hmod1), nil)
-		privP := xaAirVHasAttrP(xaAirModAttrs(hmod1), "privileged")
-		fns := xaAirLFixEffectsOpts(fns1, privP)
-		return xaAirOk(xaAirMkMod(xaAirModName(hmod1), xaAirModData(hmod1), fns, xaAirModAttrs(hmod1)))
+		fns1 := xaAirOptHFnsLoop(xaAirModFuncs(hmod1), literals, nil)
+		hmod2 := func() any { if alTruthy(noInlineP) { return hmod1 }; return xaAirOptHInlineMod(xaAirMkMod(xaAirModName(hmod1), xaAirModData(hmod1), fns1, xaAirModAttrs(hmod1))) }()
+		fns2 := func() any { if alTruthy(noInlineP) { return fns1 }; return xaAirOptHFnsLoop(xaAirModFuncs(hmod2), literals, nil) }()
+		privP := xaAirVHasAttrP(xaAirModAttrs(hmod2), "privileged")
+		fns := xaAirLFixEffectsOpts(fns2, privP)
+		return xaAirOk(xaAirMkMod(xaAirModName(hmod2), xaAirModData(hmod2), fns, xaAirModAttrs(hmod2)))
 	}
 }
 
