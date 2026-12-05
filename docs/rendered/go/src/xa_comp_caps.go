@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 312 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 314 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 package alien
 
@@ -737,10 +737,106 @@ func xaFncapBindLamParams(rawps any, bnd any) any {
 	}
 }
 
+// True when `ps` is a proper list of plain 2-element `(param type)` pairs with no `&rest`, refinements, or
+// `error` parameter shadowing the builtin `error`.
+func xaFncapStubParamsOkP(ps any) any {
+	if (ps == nil) {
+		return true
+	} else if (pairp(ps) == nil) {
+		return nil
+	} else {
+		p := alHead(ps)
+		if (pairp(p) &&
+			alTruthy(xaProperListP(p)) &&
+			alEqual(xaListLen(p), 2) &&
+			symbolp(alHead(p)) &&
+			(!(alEqual(stringDowncase(alStr(alHead(p))), "error"))) &&
+			(!(alEqual(stringDowncase(alStr(alHead(p))), "&rest")))) {
+			return xaFncapStubParamsOkP(alTail(ps))
+		} else {
+			return nil
+		}
+	}
+}
+
+// True when `val` is a literal 5-element `(lambda ((p0 T0) ...) -> R (error "<msg>"))` stub with no header
+// contracts/refinements and unshadowed builtin `error` (not in `bnd`, `funs`, or its own parameters), so its
+// declared effect annotation stays sound even under `--no-typecheck`.
+func xaFncapPureErrLamP(val any, bnd any, funs any) any {
+	return alAnd(
+		pairp(val),
+		func() any {
+			return alAnd(
+				xaProperListP(val),
+				func() any {
+					return alAnd(
+						alEqual(xaListLen(val), 5),
+						func() any {
+							return alAnd(
+								symbolp(alHead(val)),
+								func() any {
+									return alAnd(
+										alEqual(stringDowncase(alStr(alHead(val))), "lambda"),
+										func() any {
+											return alAnd(
+												xaFncapStubParamsOkP(nth(1, val)),
+												func() any {
+													return alAnd(
+														symbolp(nth(2, val)),
+														func() any {
+															return alAnd(
+																alEqual(alStr(nth(2, val)), "->"),
+																func() any {
+																	return alAnd(
+																		(xaSbHasP("error", bnd) == nil),
+																		func() any {
+																			return alAnd(
+																				(xaSbHasP("error", funs) == nil),
+																				func() any {
+																					return func() any {
+																						body := nth(4, val)
+																						return alAnd(
+																							pairp(body),
+																							func() any {
+																								return alAnd(
+																									xaProperListP(body),
+																									func() any {
+																										return (alEqual(xaListLen(body), 2) &&
+																											symbolp(alHead(body)) &&
+																											alEqual(alStr(alHead(body)), "error") &&
+																											stringp(nth(1, body)))
+																									},
+																								)
+																							},
+																						)
+																					}()
+																				},
+																			)
+																		},
+																	)
+																},
+															)
+														},
+													)
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
 // Extracts an explicit `(fn ... eff)` effect annotation from a typed `let` binding's 3-arg `(__xa_uniq _ rhs (quote T))`
-// RHS, trusting it only for a literal lambda whose body the checker itself walks, never for an opaque value.
-func xaFncapLetBndPeff(b any, notc any) any {
-	if (alTruthy(notc) || (pairp(b) == nil) || (pairp(alTail(b)) == nil)) {
+// RHS, trusting it only for a literal lambda whose body the checker itself walks (or an unshadowed pure
+// `(error "<msg>")` stub when `--no-typecheck` is set), never for an opaque value.
+func xaFncapLetBndPeff(b any, notc any, bnd any, funs any) any {
+	if ((pairp(b) == nil) || (pairp(alTail(b)) == nil)) {
 		return nil
 	} else {
 		rhs := nth(1, b)
@@ -755,7 +851,11 @@ func xaFncapLetBndPeff(b any, notc any) any {
 			pairp(alTail(nth(3, rhs)))) {
 			pe := xaFncapRawtFnEff(nth(1, nth(3, rhs)))
 			val := nth(2, rhs)
-			if (pairp(val) && symbolp(alHead(val)) && alEqual(stringDowncase(alStr(alHead(val))), "lambda")) {
+			if (pairp(val) &&
+				symbolp(alHead(val)) &&
+				alEqual(stringDowncase(alStr(alHead(val))), "lambda") &&
+				((notc == nil) ||
+					((!(alEq(funs, alSym("no-funs")))) && alTruthy(xaFncapPureErrLamP(val, bnd, funs))))) {
 				return pe
 			} else {
 				return nil
@@ -774,7 +874,7 @@ func xaFncapBindLetBnds(bnds any, bnd any, notc any) any {
 		b := alHead(bnds)
 		if (pairp(b) && pairp(alTail(b))) {
 			nm := alStr(xaMacBndVar(b))
-			pe := xaFncapLetBndPeff(b, notc)
+			pe := xaFncapLetBndPeff(b, notc, bnd, alSym("no-funs"))
 			return xaFncapBindLetBnds(
 				alTail(bnds),
 				xaFncapPutBnd(nm, func() any { if (pe == nil) { return true }; return pe }(), bnd),
@@ -797,7 +897,7 @@ func xaFncapPushLetstarEff(bnds any, bnd any, stk any, notc any) any {
 		} else {
 			s1 := alCons(alCons(nth(1, b), bnd), stk)
 			nm := alStr(xaMacBndVar(b))
-			pe := xaFncapLetBndPeff(b, notc)
+			pe := xaFncapLetBndPeff(b, notc, bnd, alSym("no-funs"))
 			return xaFncapPushLetstarEff(
 				alTail(bnds),
 				xaFncapPutBnd(nm, func() any { if (pe == nil) { return true }; return pe }(), bnd),
@@ -1185,8 +1285,8 @@ func xaFncapEffTrackedCtxP(rhs any, bnd any, effctx any) any {
 // Binding value a `let`/`let*` name takes in the capability scanner: a trusted explicit `(fn ... eff)`
 // annotation when there is one, `'tracked-val` when the initializer is an effect-tracked projection (so
 // calling the name later stays an accounted dynamic call), else an opaque `t`.
-func xaFncapLetBndVal(b any, rhs any, bnd any, effctx any) any {
-	pe := xaFncapLetBndPeff(b, xaNthSafe(3, effctx))
+func xaFncapLetBndVal(b any, rhs any, bnd any, funs any, effctx any) any {
+	pe := xaFncapLetBndPeff(b, xaNthSafe(3, effctx), bnd, funs)
 	if (!(pe == nil)) {
 		return pe
 	} else if alTruthy(xaFncapEffTrackedCtxP(rhs, bnd, effctx)) {
@@ -2340,13 +2440,13 @@ func xaFncapVarDirectLoop(stk any, nm any) any {
 // Processes parallel `let` bindings for `xa-fncap-scan-loop`: inlines non-escaping local lambda bodies directly into
 // the enclosing scan state (binding `'local-lam` in `nbnd`) so direct calls require no `!dyn`. An initializer is
 // scanned outside return position, and a name bound to an effect-tracked projection keeps that status.
-func xaFncapScanLetBnds(bnds any, allb any, body any, obnd any, nbnd any, st any, stk any, effctx any) any {
+func xaFncapScanLetBnds(bnds any, allb any, body any, obnd any, nbnd any, funs any, st any, stk any, effctx any) any {
 	if (pairp(bnds) == nil) {
 		return []any{nbnd, st, stk}
 	} else {
 		b := alHead(bnds)
 		if ((pairp(b) == nil) || (pairp(alTail(b)) == nil)) {
-			return xaFncapScanLetBnds(alTail(bnds), allb, body, obnd, nbnd, st, stk, effctx)
+			return xaFncapScanLetBnds(alTail(bnds), allb, body, obnd, nbnd, funs, st, stk, effctx)
 		} else {
 			v0 := alHead(b)
 			rhs := nth(1, b)
@@ -2379,6 +2479,7 @@ func xaFncapScanLetBnds(bnds any, allb any, body any, obnd any, nbnd any, st any
 					body,
 					obnd,
 					xaAvlPut(nm, alSym("local-lam"), nbnd),
+					funs,
 					st2,
 					stk1,
 					effctx,
@@ -2389,7 +2490,8 @@ func xaFncapScanLetBnds(bnds any, allb any, body any, obnd any, nbnd any, st any
 					allb,
 					body,
 					obnd,
-					xaFncapPutBnd(nm, xaFncapLetBndVal(b, rhs, obnd, effctx), nbnd),
+					xaFncapPutBnd(nm, xaFncapLetBndVal(b, rhs, obnd, funs, effctx), nbnd),
+					funs,
 					st,
 					alCons(alCons(rhs, xaFncapNoret(obnd, effctx)), stk),
 					effctx,
@@ -2401,13 +2503,13 @@ func xaFncapScanLetBnds(bnds any, allb any, body any, obnd any, nbnd any, st any
 
 // Processes sequential `let*` bindings for `xa-fncap-scan-loop`, inlining non-escaping local lambda bodies directly
 // into the enclosing scan state (binding `'local-lam`) when remaining bindings and body only direct-call it.
-func xaFncapScanLetstarBnds(bnds any, body any, cbnd any, st any, stk any, effctx any) any {
+func xaFncapScanLetstarBnds(bnds any, body any, cbnd any, funs any, st any, stk any, effctx any) any {
 	if (pairp(bnds) == nil) {
 		return []any{cbnd, st, stk}
 	} else {
 		b := alHead(bnds)
 		if ((pairp(b) == nil) || (pairp(alTail(b)) == nil)) {
-			return xaFncapScanLetstarBnds(alTail(bnds), body, cbnd, st, stk, effctx)
+			return xaFncapScanLetstarBnds(alTail(bnds), body, cbnd, funs, st, stk, effctx)
 		} else {
 			v0 := alHead(b)
 			rhs := nth(1, b)
@@ -2437,12 +2539,21 @@ func xaFncapScanLetstarBnds(bnds any, body any, cbnd any, st any, stk any, effct
 					func() any { if (alTruthy(xaPureTypedBinderP(nth(0, lh))) || alTruthy(nth(2, lh))) { return 10 }; return 8 }(),
 				)
 				stk1 := xaPushExprsWith(lbnd, stk, nth(4, lh))
-				return xaFncapScanLetstarBnds(tail, body, xaAvlPut(nm, alSym("local-lam"), cbnd), st2, stk1, effctx)
+				return xaFncapScanLetstarBnds(
+					tail,
+					body,
+					xaAvlPut(nm, alSym("local-lam"), cbnd),
+					funs,
+					st2,
+					stk1,
+					effctx,
+				)
 			} else {
 				return xaFncapScanLetstarBnds(
 					tail,
 					body,
-					xaFncapPutBnd(nm, xaFncapLetBndVal(b, rhs, cbnd, effctx), cbnd),
+					xaFncapPutBnd(nm, xaFncapLetBndVal(b, rhs, cbnd, funs, effctx), cbnd),
+					funs,
 					st,
 					alCons(alCons(rhs, xaFncapNoret(cbnd, effctx)), stk),
 					effctx,
@@ -2582,7 +2693,7 @@ func xaFncapScanLoop(stk any, funs any, st any, effctx any) any {
 					} else {
 						bnds := alHead(args)
 						body := alTail(args)
-						lr := xaFncapScanLetBnds(bnds, bnds, body, bnd, bnd, st, rem, effctx)
+						lr := xaFncapScanLetBnds(bnds, bnds, body, bnd, bnd, funs, st, rem, effctx)
 						return xaFncapScanLoop(xaPushExprsWith(nth(0, lr), nth(2, lr), body), funs, nth(1, lr), effctx)
 					}
 				case alSym("let*"):
@@ -2590,7 +2701,7 @@ func xaFncapScanLoop(stk any, funs any, st any, effctx any) any {
 						return xaFncapScanLoop(rem, funs, st, effctx)
 					} else {
 						body := alTail(args)
-						lr := xaFncapScanLetstarBnds(alHead(args), body, bnd, st, rem, effctx)
+						lr := xaFncapScanLetstarBnds(alHead(args), body, bnd, funs, st, rem, effctx)
 						return xaFncapScanLoop(xaPushExprsWith(nth(0, lr), nth(2, lr), body), funs, nth(1, lr), effctx)
 					}
 				case alSym("mv-let"), alSym("bind"):
