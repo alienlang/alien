@@ -2983,9 +2983,11 @@
             nil))
         (xa-air-opt-h-inline-data-ok-p (cdr args) data-kinds)))))
 
-;; Checks whether an instruction is safe to clone during AIR-H inlining: no calls, scoping/closure/refine/case/
-;; low-level ops, consuming ops, unique facts, disallowed op flags, or mutable data references.
-(def xa-air-opt-h-inline-inst-ok-p (ins valtbl data-kinds)
+;; Checks whether an instruction is safe to clone during AIR-H inlining: no calls, scoping/closure/case/low-level ops,
+;; consuming ops, unique facts, disallowed op flags, or mutable data references. `h.refine` is allowed only in
+;; multi-block DAG callees (`allow-refine-p`) and only when its input is a `val`-typed `'var` (so `bind-params`
+;; always preserves `'var` invariants after parameter substitution).
+(def xa-air-opt-h-inline-inst-ok-p (ins valtbl data-kinds allow-refine-p)
   (let* ((op (xa-air-inst-op ins))
          (opstr (str op))
          (info (xa-air-op-info op)))
@@ -2994,6 +2996,16 @@
       (let ((flags (xa-air-v-op-flags info)))
         (cond
           ((xa-air-v-any-call-op-p opstr) nil)
+          ((equal opstr "h.refine")
+           (let* ((args (xa-air-inst-args ins))
+                  (a0 (if (pairp args) (car args) nil))
+                  (ty0 (if (and (not (null a0)) (eq (xa-air-v-op-tag a0) 'var))
+                         (xa-air-v-op-type a0 valtbl) nil)))
+             (and allow-refine-p
+                  (not (null ty0))
+                  (equal (str ty0) "val")
+                  (not (xa-air-v-has-fact-p (xa-air-inst-facts ins) "unique"))
+                  (not (xa-air-opt-h-inline-dsts-unique-p (xa-air-inst-dsts ins) valtbl)))))
           ((or (equal opstr "h.catch.enter") (equal opstr "h.catch.exit")
                (equal opstr "h.arena.enter") (equal opstr "h.arena.exit")
                (equal opstr "h.clo.new")
@@ -3009,11 +3021,11 @@
           (t t))))))
 
 ;; Verifies that every instruction in a candidate callee block passes AIR-H inline safety checks.
-(def xa-air-opt-h-inline-insts-ok-p (insts i n valtbl data-kinds)
+(def xa-air-opt-h-inline-insts-ok-p (insts i n valtbl data-kinds allow-refine-p)
   (cond
     ((fx>= i n) t)
-    ((not (xa-air-opt-h-inline-inst-ok-p (vec-ref insts i) valtbl data-kinds)) nil)
-    (t (xa-air-opt-h-inline-insts-ok-p insts (fx+ i 1) n valtbl data-kinds))))
+    ((not (xa-air-opt-h-inline-inst-ok-p (vec-ref insts i) valtbl data-kinds allow-refine-p)) nil)
+    (t (xa-air-opt-h-inline-insts-ok-p insts (fx+ i 1) n valtbl data-kinds allow-refine-p))))
 
 ;; Validates a candidate callee terminator: arity-matching ret, or jump/br/switch when multi-block inlining is enabled.
 (def xa-air-opt-h-inline-term-ok-p (term nrets data-kinds allow-ctrl-p)
@@ -3112,7 +3124,7 @@
       (if (and (fx<= (fx+ ntot nb) max-insts)
                (not (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "handler"))
                (xa-air-opt-h-inline-params-ok-p (xa-air-blk-params blk) valtbl)
-               (xa-air-opt-h-inline-insts-ok-p insts 0 ni valtbl data-kinds)
+               (xa-air-opt-h-inline-insts-ok-p insts 0 ni valtbl data-kinds t)
                (xa-air-opt-h-inline-term-ok-p term nrets data-kinds t)
                (xa-air-opt-h-inline-term-refs-valid-p (xa-air-term-args term) blkidx))
         (xa-air-opt-h-inline-multi-blks-ok-p blocks (fx+ b 1) nb nrets valtbl blkidx data-kinds ntot nret max-insts)
@@ -3140,7 +3152,7 @@
                 (xa-air-opt-h-inline-term-ok-p term nrets data-kinds nil)
                 (fx= (xa-list-len (xa-air-blk-params blk0)) (xa-list-len (xa-air-fn-params fn)))
                 (xa-air-opt-h-inline-params-ok-p (xa-air-fn-params fn) valtbl)
-                (xa-air-opt-h-inline-insts-ok-p insts 0 (vec-len insts) valtbl data-kinds))))
+                (xa-air-opt-h-inline-insts-ok-p insts 0 (vec-len insts) valtbl data-kinds nil))))
         ((and (fx>= nb 2) (fx<= nrets 1)
               (or (and pure-p (fx<= nb 32)) (fx<= nb 6)))
          (let ((blk0 (vec-ref blocks 0))
@@ -3273,22 +3285,13 @@
         (cons (list ndname dty) acc)))))
 
 ;; Clones a callee block's instructions into the caller with fresh destinations, substituted args, renamed facts, and source spans.
-;; `h.refine` requires its first arg to stay a `'var` (verifier invariant); if substitution would fold it to a constant,
-;; keep the ORIGINAL (unrenamed) first arg so the clone still parses. In practice an inlined h.refine over a constant
-;; is then dead-coded or folded by cfold.
 (def xa-air-opt-h-inline-clone-insts (cinsts i n call-src used-names cur-vt cnt inl-subst acc)
   (if (fx>= i n)
     (list used-names cur-vt cnt inl-subst acc)
     (let* ((cins (vec-ref cinsts i))
            (op (xa-air-inst-op cins))
            (cfacts (xa-air-inst-facts cins))
-           (oargs (xa-air-inst-args cins))
-           (sargs (xa-air-opt-h-inline-subst-ops oargs inl-subst nil))
-           (nargs (if (and (equal (if (stringp op) op (str op)) "h.refine")
-                           (pairp sargs) (pairp oargs)
-                           (not (eq (xa-air-v-op-tag (car sargs)) 'var)))
-                    (cons (car oargs) (cdr sargs))
-                    sargs))
+           (nargs (xa-air-opt-h-inline-subst-ops (xa-air-inst-args cins) inl-subst nil))
            (dr (xa-air-opt-h-inline-rename-dsts (xa-air-inst-dsts cins) cfacts op used-names cur-vt cnt inl-subst nil))
            (ndsts (nth 0 dr))
            (u1 (nth 1 dr))
@@ -3680,6 +3683,7 @@
                     (str (xa-air-v-op-arg1 first)) nil))
              (callee (if (or (null cnm) (equal cnm caller-name)) nil (get cand-map cnm)))
              (ok (and (not (null callee))
+                      (null (xa-air-term-attrs term))
                       (xa-air-opt-h-tc-devirt-ok-p callee)
                       (equal (xa-list-len caller-rets) 1)
                       (equal (car caller-rets) (car (xa-air-fn-rets callee))))))
