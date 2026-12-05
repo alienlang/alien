@@ -1,0 +1,50 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Regression suite for R1 fixnum-guard provenance across x86-64 const-m peephole and alien-ir-verify:
+;;   1) const-m must preserve `(1 d s)` copy provenance before `(25 d r2); (13 d 7)` fixnum tag guards,
+;;   2) fixnum-constant equality guards (`cmp r, 64` / `cmp r, -32`) must refine `r` on ZF=1,
+;;   3) zero-equality guards (`test r, r; je`) must propagate through proven register copies across GC64K.
+
+;; Allocate cons cells to force minor and major GC under GC64K while values remain live in registers.
+(def- churn ((n i64) (xs list)) -> list
+  (if (fx<= n 0) xs (churn (fx- n 1) (cons n xs))))
+
+;; Exercise const-m=7 right before a two-operand fixnum guard `(or q (fx+ q a))` and cold rt_alloc.
+(def r1-or-nil-guard ((a i64) (b i64)) -> list
+  (let* ((p (if (fx= (fxand b 1) 0) nil (cons b a)))
+         (q (and p (pairp p) (car p)))
+         (c (or q (fx+ q a))))
+    (list q c (and (pairp p) (cdr p)))))
+
+;; Exercise non-zero positive and negative tagged fixnum equality guards (`eq x 8`, `eq x -4`) across GC64K.
+(def r1-eq-fixconst (flag a b) -> list
+  (let* ((x
+           (cond
+             ((fx= flag 0) (cons a b))
+             ((fx= flag 1) 8)
+             (t -4)))
+         (c (cond
+              ((eq x 8) (fx+ x b))
+              ((eq x -4) (fx+ x a))
+              (t (car x))))
+         (_ (churn 800 nil)))
+    (list x c a b)))
+
+;; Exercise zero-equality guard propagation through a live register copy before `add` and GC64K allocation.
+(def r1-eq-zero-copy (c a b) -> list
+  (let* ((x (if c 0 (cons a b)))
+         (r (if (eq x 0)
+              (let ((z (fx+ x a))) (list z x a))
+              (list (car x) (cdr x) b)))
+         (_ (churn 800 nil)))
+    (list r x)))
+
+;; Run all three R1 guard shapes (including a caught trap on the nil branch of r1-or-nil-guard).
+(def main () !try
+  (let ((tr (xa-try (lambda () (r1-or-nil-guard 1 2)))))
+    (list (r1-or-nil-guard 1 3)
+          (vec-ref tr 0)
+          (r1-eq-fixconst 0 3 5)
+          (r1-eq-fixconst 1 3 5)
+          (r1-eq-fixconst 2 3 5)
+          (r1-eq-zero-copy t 5 6)
+          (r1-eq-zero-copy nil 5 6))))

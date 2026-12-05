@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 105 fns, 8 structs | 24 effectful]
+% [Alien pure view (erlang) | 114 fns, 8 structs | 24 effectful]
 % effects: spawn=6
 -module(acr_h3).
 -export([qpack_encode_int/3, qpack_decode_int/3, qpack_static_count/0, qpack_static_entry/1, qpack_encode_field_section/1, qpack_decode_field_section/1, h3_header_get/2, h3_encode_frame/1, h3_encode_frames/1, h3_decode_frames/1, h3_parse_request/1, h3_parse_response/2, h3_request_frame_check/2, h3_control_check/1, h3_control_check_client/1, h3_uni_check/2, acr_h3_start/4, acr_h3_port/1, acr_h3_stop/1, acr_h3_connect/4, acr_h3_goaway/1, acr_h3_client_polling/1, acr_h3_request/6, acr_h3_close/1]).
@@ -80,7 +80,7 @@ qint_loop(S, Off, Acc, Shift) ->
 %% Decode an n-bit prefix integer at off as (value . next-offset), or nil when truncated/oversized.
 % -spec qpack_decode_int(string(), integer(), integer()) -> {integer(), integer()} | nil.
 qpack_decode_int(S, Off, N) ->
-    case (Off >= al_len(S)) of
+    case ((Off < 0) orelse (Off >= al_len(S)) orelse (N < 1) orelse (N > 8)) of
         true -> nil;
         false ->
             Maxp = al_wrap((al_wrap((1 bsl (N band 63))) - 1)),
@@ -562,7 +562,7 @@ settings_valid(S, Off, Seen) ->
                     V = acr_quic:quic_vlq_decode(S, al_cdr(K)),
                     case (V =:= nil orelse V =:= []) of
                         true -> nil;
-                        false -> case ((al_car(K) >= 2) andalso (al_car(K) =< 5)) of
+                        false -> case ((al_car(K) =:= 0) orelse ((al_car(K) >= 2) andalso (al_car(K) =< 5))) of
                             true -> nil;
                             false -> case maps:is_key(al_car(K), Seen) of
                                 true -> nil;
@@ -822,6 +822,79 @@ token_lower(S, I) ->
         end
     end.
 
+%% True for any RFC 9110 tchar byte (including uppercase letters, used to validate :method).
+% local
+% -spec tchar(integer()) -> boolean().
+tchar(C) ->
+    case ((C >= 65) andalso (C =< 90)) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            tchar_lower(C)
+    end.
+
+%% True when s[i..] is non-empty and made only of RFC 9110 tchar bytes.
+% local
+% -spec token_ok(string(), integer()) -> boolean().
+token_ok(S, I) ->
+    case (I >= al_len(S)) of
+        true -> (I > 0);
+        false -> case al_truthy(tchar(al_at(S, I))) of
+            true -> token_ok(S, al_wrap((I + 1)));
+            false -> nil
+        end
+    end.
+
+%% True for an ASCII letter (A-Z or a-z).
+% local
+% -spec alpha_p(integer()) -> boolean().
+alpha_p(C) ->
+    (((C >= 65) andalso (C =< 90)) orelse ((C >= 97) andalso (C =< 122))).
+
+%% True when s[i..] matches RFC 3986 Section 3.1 scheme tail characters (ALPHA / DIGIT / "+" / "-" / ".").
+% local
+% -spec scheme_tail(string(), integer()) -> boolean().
+scheme_tail(S, I) ->
+    case (I >= al_len(S)) of
+        true -> true;
+        false ->
+            C = al_at(S, I),
+            case (al_truthy(alpha_p(C)) orelse
+                ((C >= 48) andalso (C =< 57)) orelse
+                (C =:= 43) orelse
+                (C =:= 45) orelse
+                (C =:= 46)) of
+                true -> scheme_tail(S, al_wrap((I + 1)));
+                false -> nil
+            end
+    end.
+
+%% True when s is a valid RFC 3986 URI scheme.
+% local
+% -spec scheme_ok(string()) -> boolean().
+scheme_ok(S) ->
+    case (al_len(S) > 0) of
+        true ->
+            case al_truthy(alpha_p(al_at(S, 0))) of true -> scheme_tail(S, 1); false -> nil end;
+        false -> nil
+    end.
+
+%% True when s contains ASCII space or horizontal tab.
+% local
+% -spec has_ws(string()) -> boolean().
+has_ws(S) ->
+    ((bytes_find_byte(S, 0, 32) >= 0) orelse (bytes_find_byte(S, 0, 9) >= 0)).
+
+%% True when s is a well-formed :authority or host value (non-empty, no whitespace, userinfo or path/query/fragment).
+% local
+% -spec authority_ok(string()) -> boolean().
+authority_ok(S) ->
+    ((al_len(S) > 0) andalso
+        (not al_truthy(has_ws(S))) andalso
+        (bytes_find_byte(S, 0, 64) < 0) andalso
+        (bytes_find_byte(S, 0, 47) < 0) andalso
+        (bytes_find_byte(S, 0, 63) < 0) andalso
+        (bytes_find_byte(S, 0, 35) < 0)).
+
 %% True when n is a valid field name: a lowercase token, or ':' followed by one for pseudo-headers.
 % local
 % -spec name_ok(string()) -> boolean().
@@ -956,24 +1029,67 @@ count_field(Fs, Name, Acc) ->
             )
     end.
 
-%% True for a well-formed request header section: valid names, only request pseudo-headers, each at
-%% most once, :method present, and :scheme plus :path for every method but CONNECT (RFC 9114 Section 4.3.1).
+%% True when :authority and host headers (when present) are valid and consistent (RFC 9114 Section 4.3.1).
+% local
+% -spec host_authority_ok(list({string(), string()})) -> boolean().
+host_authority_ok(Fs) ->
+    Ac = count_field(Fs, ":authority", 0),
+    Hc = count_field(Fs, "host", 0),
+    Au = h3_header_get(Fs, ":authority"),
+    Ho = h3_header_get(Fs, "host"),
+    case (Hc =< 1) of
+        true ->
+            case ((Ac =:= 0) orelse al_truthy(authority_ok(Au))) of
+                true ->
+                    case (Hc =:= 0) of
+                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                        _ ->
+                            case al_truthy(authority_ok(Ho)) of
+                                true ->
+                                    ((Ac =:= 0) orelse (lower_loop(Au, 0, nil) =:= lower_loop(Ho, 0, nil)));
+                                false -> nil
+                            end
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% True when :path is valid for the request scheme and method (RFC 9114 Section 4.3.1).
+% local
+% -spec path_ok(string(), string(), string()) -> boolean().
+path_ok(M, Sc, P) ->
+    Sl = lower_loop(Sc, 0, nil),
+    ((al_len(P) > 0) andalso
+        (not al_truthy(has_ws(P))) andalso
+        ((not ((Sl =:= "http") orelse (Sl =:= "https"))) orelse
+            (al_at(P, 0) =:= 47) orelse
+            ((M =:= "OPTIONS") andalso (P =:= "*")))).
+
+%% True for a well-formed request header section: valid names/values, only request pseudo-headers, each at
+%% most once, valid :method token, consistent :authority/host, and :scheme plus :path for every method but CONNECT.
 % local
 % -spec request_fields_ok(list({string(), string()})) -> boolean().
 request_fields_ok(Fs) ->
     M = h3_header_get(Fs, ":method"),
+    Sc = h3_header_get(Fs, ":scheme"),
+    P = h3_header_get(Fs, ":path"),
     case al_truthy(fields_valid(Fs, nil)) of
         true ->
             case al_truthy(fields_allowed(Fs, [":method", ":scheme", ":authority", ":path"], nil)) of
                 true ->
-                    case (not (M =:= "")) of
+                    case al_truthy(token_ok(M, 0)) of
                         true ->
-                            case (M =:= "CONNECT") of
+                            case al_truthy(host_authority_ok(Fs)) of
                                 true ->
-                                    ((count_field(Fs, ":scheme", 0) =:= 0) andalso
-                                        (count_field(Fs, ":path", 0) =:= 0) andalso
-                                        (not (h3_header_get(Fs, ":authority") =:= "")));
-                                false -> ((not (h3_header_get(Fs, ":scheme") =:= "")) andalso (not (h3_header_get(Fs, ":path") =:= "")))
+                                    case (M =:= "CONNECT") of
+                                        true ->
+                                            ((count_field(Fs, ":scheme", 0) =:= 0) andalso
+                                                (count_field(Fs, ":path", 0) =:= 0) andalso
+                                                (count_field(Fs, ":authority", 0) =:= 1));
+                                        false -> case al_truthy(scheme_ok(Sc)) of true -> path_ok(M, Sc, P); false -> nil end
+                                    end;
+                                false -> nil
                             end;
                         false -> nil
                     end;
@@ -1408,10 +1524,13 @@ control_next(Buf, Got, Client, Last) ->
     St = frame_status(Buf, 0),
     case (St < 0) of
         true -> make_h3ctlstep(262, 0, -1, nil);
-        false -> case ((al_len(Buf) > ctl_buf_max()) orelse (declared_len(Buf) > ctl_buf_max())) of
+        false -> case (declared_len(Buf) > ctl_buf_max()) of
             true -> make_h3ctlstep(263, 0, -1, nil);
             false -> case (St =:= 0) of
-                true -> make_h3ctlstep(0, 0, -1, nil);
+                true -> case (al_len(Buf) > al_wrap((ctl_buf_max() + 16))) of
+                    true -> make_h3ctlstep(263, 0, -1, nil);
+                    false -> make_h3ctlstep(0, 0, -1, nil)
+                end;
                 false -> R = frame_at(Buf, 0),
                 case (R =:= nil orelse R =:= []) of
                     true -> make_h3ctlstep(bad_ctl_code(Buf, Got), 0, -1, nil);

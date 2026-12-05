@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 2461 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 2465 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 package alien
 
@@ -1048,6 +1048,14 @@ func xaBuiltinInfoB(name any) any {
 		return []any{3, "rt_b_bytes_find_byte", "rt_clo_bytes_find_byte"}
 	} else if alEqual(name, "bytes-find-non-ascii") {
 		return []any{2, "rt_b_bytes_find_non_ascii", "rt_clo_bytes_find_non_ascii"}
+	} else if alEqual(name, "bytes-find-byte-in") {
+		return []any{4, "rt_b_bytes_find_byte_in", "rt_clo_bytes_find_byte_in"}
+	} else if alEqual(name, "bytes-find-json-special") {
+		return []any{3, "rt_b_bytes_find_json_special", "rt_clo_bytes_find_json_special"}
+	} else if alEqual(name, "bytes-skip-json-ws") {
+		return []any{3, "rt_b_bytes_skip_json_ws", "rt_clo_bytes_skip_json_ws"}
+	} else if alEqual(name, "bytes-span-eq") {
+		return []any{3, "rt_b_string_eq_at", "rt_clo_string_eq_at"}
 	} else if alEqual(name, "bytes-i64-at") {
 		return []any{2, "rt_b_bytes_i64_at", "rt_clo_bytes_i64_at"}
 	} else {
@@ -1240,6 +1248,28 @@ func xaBuiltinInfoFfi(name any) any {
 		return []any{2, "rt_ffi_read_f64", "rt_clo_ffi_read_f64"}
 	} else if alEqual(name, "ffi-write-f64") {
 		return []any{3, "rt_ffi_write_f64", "rt_clo_ffi_write_f64"}
+	} else if alEqual(name, "ffi-alloc-buf") {
+		return []any{1, "rt_ffi_alloc_buf", "rt_clo_ffi_alloc_buf"}
+	} else if alEqual(name, "ffi-free-buf") {
+		return []any{2, "rt_ffi_free_buf", "rt_clo_ffi_free_buf"}
+	} else if alEqual(name, "ffi-read-u8") {
+		return []any{2, "rt_ffi_read_u8", "rt_clo_ffi_read_u8"}
+	} else if alEqual(name, "ffi-write-u8") {
+		return []any{3, "rt_ffi_write_u8", "rt_clo_ffi_write_u8"}
+	} else if alEqual(name, "ffi-memcpy") {
+		return []any{3, "rt_ffi_memcpy", "rt_clo_ffi_memcpy"}
+	} else if alEqual(name, "ffi-memset") {
+		return []any{3, "rt_ffi_memset", "rt_clo_ffi_memset"}
+	} else if alEqual(name, "ffi-read-f64-vec") {
+		return []any{2, "rt_ffi_read_f64_vec", "rt_clo_ffi_read_f64_vec"}
+	} else if alEqual(name, "ffi-read-f64-vec-into!") {
+		return []any{3, "rt_ffi_read_f64_vec_into", "rt_clo_ffi_read_f64_vec_into"}
+	} else if alEqual(name, "ffi-write-f64-vec") {
+		return []any{3, "rt_ffi_write_f64_vec", "rt_clo_ffi_write_f64_vec"}
+	} else if alEqual(name, "ffi-read-i64-vec") {
+		return []any{2, "rt_ffi_read_i64_vec", "rt_clo_ffi_read_i64_vec"}
+	} else if alEqual(name, "ffi-write-i64-vec") {
+		return []any{3, "rt_ffi_write_i64_vec", "rt_clo_ffi_write_i64_vec"}
 	} else {
 		return nil
 	}
@@ -1398,7 +1428,25 @@ func xaBuiltinInfoR(name any) any {
 
 // Builtin table partition (`st*`): string inspection, search, join, and conversion primitives.
 func xaBuiltinInfoSt(name any) any {
-	if alEqual(name, "str") {
+	if alEqual(name, "strbuf-new") {
+		return []any{1, "rt_b_strbuf_new", "rt_clo_strbuf_new"}
+	} else if alEqual(name, "strbufp") {
+		return []any{1, "rt_b_strbufp", "rt_clo_strbufp"}
+	} else if alEqual(name, "strbuf-len") {
+		return []any{1, "rt_b_strbuf_len", "rt_clo_strbuf_len"}
+	} else if alEqual(name, "strbuf-push-byte!") {
+		return []any{2, "rt_b_strbuf_push_byte", "rt_clo_strbuf_push_byte"}
+	} else if alEqual(name, "strbuf-push-str!") {
+		return []any{2, "rt_b_strbuf_push_str", "rt_clo_strbuf_push_str"}
+	} else if alEqual(name, "strbuf-push-slice!") {
+		return []any{4, "rt_b_strbuf_push_slice", "rt_clo_strbuf_push_slice"}
+	} else if alEqual(name, "strbuf-push-i64!") {
+		return []any{2, "rt_b_strbuf_push_i64", "rt_clo_strbuf_push_i64"}
+	} else if alEqual(name, "strbuf-to-str") {
+		return []any{1, "rt_b_strbuf_to_str", "rt_clo_strbuf_to_str"}
+	} else if alEqual(name, "strbuf-clear!") {
+		return []any{1, "rt_b_strbuf_clear", "rt_clo_strbuf_clear"}
+	} else if alEqual(name, "str") {
 		return []any{1, "rt_b_str", "rt_clo_str"}
 	} else if alEqual(name, "stringp") {
 		return []any{1, "rt_b_stringp", "rt_clo_stringp"}
@@ -1455,6 +1503,16 @@ func xaBuiltinInfoSy(name any) any {
 		return []any{1, "rt_b_sys_readdir", "rt_clo_sys_readdir"}
 	} else if alEqual(name, "sys-exec") {
 		return []any{2, "rt_b_sys_exec", "rt_clo_sys_exec"}
+	} else if alEqual(name, "sys-fd-read-ptr") {
+		return []any{3, "rt_b_sys_fd_read_ptr", "rt_clo_sys_fd_read_ptr"}
+	} else if alEqual(name, "sys-fd-read-exact-ptr") {
+		return []any{3, "rt_b_sys_fd_read_exact_ptr", "rt_clo_sys_fd_read_exact_ptr"}
+	} else if alEqual(name, "sys-fd-write-ptr") {
+		return []any{3, "rt_b_sys_fd_write_ptr", "rt_clo_sys_fd_write_ptr"}
+	} else if alEqual(name, "sys-fd-read-bytes") {
+		return []any{2, "rt_b_sys_fd_read_bytes", "rt_clo_sys_fd_read_bytes"}
+	} else if alEqual(name, "sys-fd-write-bytes") {
+		return []any{4, "rt_b_sys_fd_write_bytes", "rt_clo_sys_fd_write_bytes"}
 	} else {
 		return nil
 	}
@@ -1855,7 +1913,8 @@ func xaArityCheck(name any, rng any, argc any) any {
 
 // Recognizes container base types eligible for `!T` affine uniqueness ownership and FBIP in-place updates.
 func xaTypeFbipBaseP(s any) any {
-	return (alEqual(s, "vec") ||
+	return (alEqual(s, "strbuf") ||
+		alEqual(s, "vec") ||
 		alEqual(s, "map") ||
 		alEqual(s, "i64-vec") ||
 		alEqual(s, "f64-vec") ||
@@ -2107,6 +2166,7 @@ func xaBuiltinTypeNameP(s any) any {
 		"sym",
 		"symbol",
 		"slice",
+		"strbuf",
 		"f64-vec",
 		"i64-vec",
 		"f32-vec",
@@ -2653,6 +2713,23 @@ func xaRetMentionsResultP(expr any) any {
 	return xaRetMentionsResultLoop([]any{expr})
 }
 
+// Recognizes the list spelling of an effect type argument, `(!io !actors)`, so an effect-parameterized struct,
+// ADT or alias takes several effects where a bare `!io` token supplies one; `(!vec i64)` stays a uniqueness
+// annotation because its head is an FBIP base, not a capability or effect variable.
+func xaEffListTargP(expr any) any {
+	return alAnd(
+		pairp(expr),
+		func() any {
+			return alAnd(
+				xaProperListP(expr),
+				func() any {
+					return alAnd(symbolp(alHead(expr)), func() any { return xaFnEffListSyntaxP(expr) })
+				},
+			)
+		},
+	)
+}
+
 // Explicit-stack predicate verifying syntactic well-formedness and arity of a gradual/generic type expression.
 func xaIsTypeExprLoop(stk any, stbl any, isstypes any, tpset any, allow_alltp any, strict any) any {
 	if (stk == nil) {
@@ -2711,7 +2788,9 @@ func xaIsTypeExprLoop(stk any, stbl any, isstypes any, tpset any, allow_alltp an
 			args := alTail(expr)
 			argc := xaListLen(args)
 			td := xaLookupTdeclInfo(s, stbl, isstypes)
-			if ((!(td == nil)) && (nth(1, td) > 0)) {
+			if ((!(intarg == nil)) && alTruthy(xaEffListTargP(expr))) {
+				return xaIsTypeExprLoop(rem, stbl, isstypes, tpset, allow_alltp, strict)
+			} else if ((!(td == nil)) && (nth(1, td) > 0)) {
 				if alEqual(nth(1, td), argc) {
 					return xaIsTypeExprLoop(
 						xaPushTargsTag(reverse(args), true, rem),
@@ -2963,7 +3042,9 @@ func xaNormTypeValidateCore(stk any, stbl any, isstypes any, tpset any, allow_al
 					return xaNormTypeValidateCore(rem, stbl, isstypes, tpset, allow_alltp, partial, pending)
 				}
 			} else if ((alLen(hs) > 0) && alEqual(alAt(hs, 0), 33)) {
-				if alTruthy(intarg) {
+				if ((!(intarg == nil)) && alTruthy(xaEffListTargP(expr))) {
+					return xaNormTypeValidateCore(rem, stbl, isstypes, tpset, allow_alltp, partial, pending)
+				} else if alTruthy(intarg) {
 					panic("Type error: uniqueness annotation ! is only allowed at top level")
 				} else {
 					_ub := xaTypeUniqueBase(expr)
@@ -3349,6 +3430,8 @@ func xaNormSymType(s any) any {
 		return "sym"
 	} else if alEqual(s, "slice") {
 		return "slice"
+	} else if alEqual(s, "strbuf") {
+		return "strbuf"
 	} else if (alEqual(s, "f64-vec") ||
 		alEqual(s, "i64-vec") ||
 		alEqual(s, "f32-vec") ||
@@ -3737,6 +3820,8 @@ func xaTypBuiltinRetFix(hname any, argc any) any {
 			"i32-vec-len",
 			"u8-vec-len",
 			"u8-vec-sum",
+			"strbuf-len",
+			"ffi-alloc-buf",
 		)) {
 			return 1
 		} else {
@@ -3764,13 +3849,35 @@ func xaTypBuiltinRetFix(hname any, argc any) any {
 			"u8-vec-ref",
 			"ffi-ptr-add",
 			"ffi-read-i64",
+			"ffi-read-u8",
 		)) {
 			return 1
 		} else {
 			return 0
 		}
 	} else if alEqual(argc, 3) {
-		if alTruthy(xaStrIn(hname, "string-find", "bytes-find-byte", "u8-vec-find", "ffi-write-bytes")) {
+		if alTruthy(xaStrIn(
+			hname,
+			"string-find",
+			"bytes-find-byte",
+			"u8-vec-find",
+			"ffi-write-bytes",
+			"bytes-find-json-special",
+			"bytes-skip-json-ws",
+			"sys-fd-read-ptr",
+			"sys-fd-read-exact-ptr",
+			"sys-fd-write-ptr",
+			"ffi-memcpy",
+			"ffi-memset",
+			"ffi-write-f64-vec",
+			"ffi-write-i64-vec",
+		)) {
+			return 1
+		} else {
+			return 0
+		}
+	} else if alEqual(argc, 4) {
+		if alTruthy(xaStrIn(hname, "bytes-find-byte-in", "sys-fd-write-bytes")) {
 			return 1
 		} else {
 			return 0
@@ -3782,7 +3889,9 @@ func xaTypBuiltinRetFix(hname any, argc any) any {
 
 // Builtin gradual-type return table partition for boolean (`"bool"`) predicates and comparisons by arity.
 func xaTypBuiltinRetBool(hname any, argc any) any {
-	if alEqual(argc, 1) {
+	if (alEqual(argc, 3) && alEqual(hname, "bytes-span-eq")) {
+		return "bool"
+	} else if alEqual(argc, 1) {
 		if alTruthy(xaStrIn(
 			hname,
 			"null",
@@ -3802,6 +3911,7 @@ func xaTypBuiltinRetBool(hname any, argc any) any {
 			"f32-vecp",
 			"i32-vecp",
 			"u8-vecp",
+			"strbufp",
 			"functionp",
 			"futurep",
 			"unix-close",
@@ -3860,6 +3970,7 @@ func xaTypBuiltinRetStr(hname any, argc any) any {
 			"bytes-concat",
 			"str",
 			"mmap-file",
+			"strbuf-to-str",
 		)) {
 			return "str"
 		} else {
@@ -3895,6 +4006,9 @@ func xaTypBuiltinRet(hname any, argc any) any {
 			sr := xaTypBuiltinRetStr(hname, argc)
 			if (!(alEqual(sr, 0))) {
 				return sr
+			} else if ((alEqual(argc, 1) && alTruthy(xaStrIn(hname, "strbuf-new", "strbuf-clear!"))) ||
+				alTruthy(xaStrbufUpdateP(hname, argc))) {
+				return "strbuf"
 			} else if ((alEqual(argc, 1) && alTruthy(xaStrIn(hname, "f64", "f64sqrt", "f64-vec-sum", "f32-vec-sum"))) ||
 				(alEqual(argc, 2) &&
 					alTruthy(xaStrIn(
@@ -3912,7 +4026,9 @@ func xaTypBuiltinRet(hname any, argc any) any {
 				return "f64"
 			} else if ((alEqual(argc, 1) && alEqual(hname, "f64-vec-from-list")) ||
 				(alEqual(argc, 2) && alTruthy(xaStrIn(hname, "f64-vec-add", "f64-vec-mul", "f64-vec-scale"))) ||
-				(alEqual(argc, 3) && alTruthy(xaStrIn(hname, "f64-vec-axpy", "f64-vec-set")))) {
+				(alEqual(argc, 2) && alEqual(hname, "ffi-read-f64-vec")) ||
+				(alEqual(argc, 3) &&
+					alTruthy(xaStrIn(hname, "f64-vec-axpy", "f64-vec-set", "ffi-read-f64-vec-into!")))) {
 				return "f64-vec"
 			} else if ((alEqual(argc, 1) && alEqual(hname, "f32-vec-from-list")) ||
 				(alEqual(argc, 2) && alTruthy(xaStrIn(hname, "f32-vec-make", "f32-vec-add", "f32-vec-scale"))) ||
@@ -3920,6 +4036,7 @@ func xaTypBuiltinRet(hname any, argc any) any {
 				return "f32-vec"
 			} else if ((alEqual(argc, 2) && alEqual(hname, "i64-vec-make")) ||
 				(alEqual(argc, 1) && alEqual(hname, "i64-vec-from-list")) ||
+				(alEqual(argc, 2) && alEqual(hname, "ffi-read-i64-vec")) ||
 				(alEqual(argc, 3) && alEqual(hname, "i64-vec-set"))) {
 				return "i64-vec"
 			} else if ((alEqual(argc, 1) && alEqual(hname, "i32-vec-from-list")) ||
@@ -3927,7 +4044,8 @@ func xaTypBuiltinRet(hname any, argc any) any {
 				(alEqual(argc, 3) && alEqual(hname, "i32-vec-set"))) {
 				return "i32-vec"
 			} else if ((alEqual(argc, 1) && alEqual(hname, "u8-vec-from-list")) ||
-				(alEqual(argc, 2) && alTruthy(xaStrIn(hname, "u8-vec-make", "ffi-read-bytes"))) ||
+				(alEqual(argc, 2) &&
+					alTruthy(xaStrIn(hname, "u8-vec-make", "ffi-read-bytes", "sys-fd-read-bytes"))) ||
 				(alEqual(argc, 3) && alEqual(hname, "u8-vec-set"))) {
 				return "u8-vec"
 			} else if (alEqual(argc, 2) && alEqual(hname, "ffi-read-cstr")) {
@@ -19677,21 +19795,30 @@ func xaTrChkComplete(recs any, seen any, tdisp any, tydisp any) any {
 	}
 }
 
-// Registers each lowered impl method under its `(trait, type, method)` dispatch key.
+// Rejects two distinct `(trait, type, method)` triples that sanitize to one `__xat_impl_` name. Sanitizing
+// every character outside `[a-z0-9]` to `_` is not injective, so `(impl (Ord A-B) ...)` and `(impl (Ord A_B) ...)`
+// both lower to `__xat_impl_ord_a_b_cmp`; without this guard the later generated `def` silently answers both
+// dispatch sites while the evaluator, which binds impl methods per type, still answers correctly.
+func xaTrChkImplNameUniq(mangled any, owner any, ctx any) any {
+	prev := xaAvlGet(alCat("mn:", mangled), ctx)
+	if ((prev == nil) || alEqual(alTail(prev), owner)) {
+		return xaAvlPut(alCat("mn:", mangled), owner, ctx)
+	} else {
+		panic(alCat("Impl error: trait impl methods ", alCat(alTail(prev), alCat(" and ", alCat(owner, alCat(" both generate ", alCat(mangled, "; rename one so the generated names stay distinct")))))))
+	}
+}
+
+// Binds each of a trait's methods for one impl target to its generated helper name, checking first that no
+// other impl method already claims that name.
 func xaTrRegImplMethods(recs any, tlow any, tylow any, ctx any) any {
 	if (recs == nil) {
 		return ctx
 	} else {
-		return xaTrRegImplMethods(
-			alTail(recs),
-			tlow,
-			tylow,
-			xaAvlPut(
-				alCat("im:", alCat(tlow, alCat("|", alCat(tylow, alCat("|", nth(0, alHead(recs))))))),
-				xaTrImplName(tlow, tylow, nth(0, alHead(recs))),
-				ctx,
-			),
-		)
+		m := nth(0, alHead(recs))
+		owner := alCat(tlow, alCat("|", alCat(tylow, alCat("|", m))))
+		mangled := xaTrImplName(tlow, tylow, m)
+		ctx1 := xaTrChkImplNameUniq(mangled, owner, ctx)
+		return xaTrRegImplMethods(alTail(recs), tlow, tylow, xaAvlPut(alCat("im:", owner), mangled, ctx1))
 	}
 }
 
@@ -24877,7 +25004,18 @@ func xaOpRequiredCap(hname0 any) any {
 				alEqual(nm, "ffi-read-i64") ||
 				alEqual(nm, "ffi-write-i64") ||
 				alEqual(nm, "ffi-read-f64") ||
-				alEqual(nm, "ffi-write-f64")) {
+				alEqual(nm, "ffi-write-f64") ||
+				alEqual(nm, "ffi-alloc-buf") ||
+				alEqual(nm, "ffi-free-buf") ||
+				alEqual(nm, "ffi-read-u8") ||
+				alEqual(nm, "ffi-write-u8") ||
+				alEqual(nm, "ffi-memcpy") ||
+				alEqual(nm, "ffi-memset") ||
+				alEqual(nm, "ffi-read-f64-vec") ||
+				alEqual(nm, "ffi-read-f64-vec-into!") ||
+				alEqual(nm, "ffi-write-f64-vec") ||
+				alEqual(nm, "ffi-read-i64-vec") ||
+				alEqual(nm, "ffi-write-i64-vec")) {
 				return "ffi"
 			} else {
 				return nil
@@ -24922,8 +25060,15 @@ func xaOpRequiredCap(hname0 any) any {
 				return nil
 			}
 		case 115:
-			if (alEqual(nm, "sys-argv") || alEqual(nm, "sys-time-ns")) {
+			if (alEqual(nm, "sys-argv") ||
+				alEqual(nm, "sys-time-ns") ||
+				alEqual(nm, "sys-fd-read-bytes") ||
+				alEqual(nm, "sys-fd-write-bytes")) {
 				return "io"
+			} else if (alEqual(nm, "sys-fd-read-ptr") ||
+				alEqual(nm, "sys-fd-read-exact-ptr") ||
+				alEqual(nm, "sys-fd-write-ptr")) {
+				return "io+ffi"
 			} else if (alEqual(nm, "sys-stat") ||
 				alEqual(nm, "sys-readdir") ||
 				alEqual(nm, "sys-lstat") ||
@@ -25003,6 +25148,8 @@ func xaCapAllowedP(reqcap string, allowedList XaCompAnaStrList) bool {
 		return alOr(xaStrInListP("fs", allowedList), func() any { return xaStrInListP("fs-rw", allowedList) })
 	} else if alEqual(reqcap, "fs-rw") {
 		return xaStrInListP("fs", allowedList)
+	} else if alEqual(reqcap, "io+ffi") {
+		return alAnd(xaStrInListP("io", allowedList), func() any { return xaStrInListP("ffi", allowedList) })
 	} else {
 		return alAnd(
 			alEqual(reqcap, "fs"),
@@ -25318,16 +25465,10 @@ func xaCapsFromDenyMask(denyMask any) any {
 	return xaMaskToCaps((1023 & (1023 ^ denyMask)))
 }
 
-// Return the capability deny mask enforced on mod: the target's mask, plus ffi (bit 9, 512) for every build that is
-// not a relocatable --out-obj (static ELF binaries contain no C ABI). `fxor` is Alien's bitwise inclusive OR
-// (`fxxor` is exclusive OR), so bit 9 is set whether or not the target already denies it.
+// Return the target-level capability deny mask enforced on mod. Static zero-libc ELF builds allow PAL-backed
+// `!ffi` raw-buffer/FD builtins (while `extern-c` / `export-c` remain strictly gated on `--out-obj` / `--lib`).
 func xaCapsEffDenyMask(mod any) any {
-	denyMask := xaTgtCapsDeny(xaCmodTargetDesc(mod))
-	if alTruthy(xaCmodOutObjP(mod)) {
-		return denyMask
-	} else {
-		return (denyMask | 512)
-	}
+	return xaTgtCapsDeny(xaCmodTargetDesc(mod))
 }
 
 // Module-level static `--caps`, target-denied capability, and FFI validation gate. Target denial walks every function
@@ -27484,6 +27625,21 @@ func xaTypBuiltinVec3Arg(hn any, argc any, idx any) any {
 	}
 }
 
+// Recognize the arity of each strbuf append for typing and ownership transfer.
+func xaStrbufUpdateP(hn any, argc any) any {
+	return alOr(
+		alAnd(
+			alEqual(argc, 2),
+			func() any {
+				return xaStrIn(hn, "strbuf-push-byte!", "strbuf-push-str!", "strbuf-push-i64!")
+			},
+		),
+		func() any {
+			return (alEqual(argc, 4) && alEqual(hn, "strbuf-push-slice!"))
+		},
+	)
+}
+
 // Filters builtin signatures by initial byte before checking arity and argument position.
 func xaTypBuiltinArgType(hn any, argc any, idx any) any {
 	if (alLen(hn) == 0) {
@@ -27577,7 +27733,34 @@ func xaTypBuiltinArgType(hn any, argc any, idx any) any {
 				return ty
 			}
 		case 98, 99, 104, 110, 115, 116:
-			if (alTruthy(xaStrIn(hn, "string-append", "cat")) ||
+			if (alEqual(argc, 1) && alEqual(hn, "strbuf-new")) {
+				return 1
+			} else if (alEqual(argc, 1) && alTruthy(xaStrIn(hn, "strbuf-to-str", "strbuf-len", "strbuf-clear!"))) {
+				return "strbuf"
+			} else if alTruthy(xaStrbufUpdateP(hn, argc)) {
+				if alEqual(idx, 0) {
+					return "strbuf"
+				} else if alEqual(hn, "strbuf-push-i64!") {
+					return 0
+				} else if (alEqual(idx, 1) && alTruthy(xaStrIn(hn, "strbuf-push-str!", "strbuf-push-slice!"))) {
+					return "str"
+				} else {
+					return 1
+				}
+			} else if ((alEqual(argc, 4) && alEqual(hn, "bytes-find-byte-in")) ||
+				(alEqual(argc, 3) && alTruthy(xaStrIn(hn, "bytes-find-json-special", "bytes-skip-json-ws")))) {
+				if alEqual(idx, 0) {
+					return "str"
+				} else {
+					return 1
+				}
+			} else if (alEqual(argc, 3) && alEqual(hn, "bytes-span-eq")) {
+				if alEqual(idx, 1) {
+					return 1
+				} else {
+					return "str"
+				}
+			} else if (alTruthy(xaStrIn(hn, "string-append", "cat")) ||
 				(alEqual(argc, 2) && alEqual(hn, "hmac-sha256")) ||
 				(alEqual(argc, 1) &&
 					alTruthy(xaStrIn(hn, "string-length", "string-downcase", "string-to-symbol", "sha256", "try-parse-lisp")))) {
@@ -28641,15 +28824,19 @@ func xaGtypFmtEff(eff any) any {
 // closed `("eff" mask ())`, and an effect variable resolves through `tmap` so an instantiated
 // effect-parameterized type substitutes the effect its use site supplied, else it stays rigid.
 func xaGtypEffTerm(x any, tmap any) any {
-	nm := xaEffTokenName(x)
-	if alEq(nm, alSym("cap")) {
-		return xaParseFnTypeEff(x, nil, nil)
+	if alTruthy(xaEffListTargP(x)) {
+		return xaGtypSubstEff(xaParseFnTypeEff(x, nil, nil), tmap)
 	} else {
-		hit := xaAvlGet(alCat("!", nm), tmap)
-		if ((!(hit == nil)) && pairp(alTail(hit)) && alEqual(alHead(alTail(hit)), "eff")) {
-			return alTail(hit)
+		nm := xaEffTokenName(x)
+		if alEq(nm, alSym("cap")) {
+			return xaParseFnTypeEff(x, nil, nil)
 		} else {
-			return []any{"eff", 0, []any{nm}}
+			hit := xaAvlGet(alCat("!", nm), tmap)
+			if ((!(hit == nil)) && pairp(alTail(hit)) && alEqual(alHead(alTail(hit)), "eff")) {
+				return alTail(hit)
+			} else {
+				return []any{"eff", 0, []any{nm}}
+			}
 		}
 	}
 }
@@ -28713,7 +28900,7 @@ func xaGtypChkTargKinds(hs any, params any, args any) any {
 		p := func() any { if pairp(params) { return alHead(params) }; return nil }()
 		pstr := func() any { if stringp(p) { return p }; return "" }()
 		wantEff := ((alLen(pstr) > 0) && alEqual(alAt(pstr, 0), 33))
-		got := xaEffTokenName(alHead(args))
+		got := func() any { if alTruthy(xaEffListTargP(alHead(args))) { return alSym("cap") }; return xaEffTokenName(alHead(args)) }()
 		if (alTruthy(wantEff) && (got == nil)) {
 			return xaGtypKindErr(hs, pstr, alHead(args), true)
 		} else if ((wantEff == nil) && (!(got == nil))) {
@@ -28742,6 +28929,8 @@ func xaGtypRawEval(rawt any, tmap any, st0 any, kstk any) any {
 		return xaGtypRawCont("i64", tmap, st0, kstk)
 	} else if (!(xaEffTokenName(rawt) == nil)) {
 		_evn := xaGtypChkEffVarName(xaEffTokenName(rawt))
+		return xaGtypRawCont(xaGtypEffTerm(rawt, tmap), tmap, st0, kstk)
+	} else if alTruthy(xaEffListTargP(rawt)) {
 		return xaGtypRawCont(xaGtypEffTerm(rawt, tmap), tmap, st0, kstk)
 	} else if (!(xaVecnParse(rawt) == nil)) {
 		pr := xaVecnParse(rawt)
@@ -30197,7 +30386,7 @@ func xaGtypUnifyLoopN(stk any, subst any, n0 any) any {
 		t1 := xaGtypDeref(alHead(pr), subst)
 		t2 := xaGtypDeref(alTail(pr), subst)
 		if alEq(t1, alSym("xa-gtyp-inv-recheck")) {
-			if alTruthy(xaGtypInvArgsOkP(nth(0, t2), nth(1, t2), nth(2, t2), subst)) {
+			if alTruthy(xaGtypInvArgsOkP(nth(0, t2), nth(1, t2), nth(2, t2), nth(3, t2), subst, 0)) {
 				return xaGtypUnifyLoopN(rem, subst, n)
 			} else {
 				return alCons(nil, subst)
@@ -30417,12 +30606,12 @@ func xaGtypUnifyLoopN(stk any, subst any, n0 any) any {
 			(alEqual(alHead(t2), "g") || alEqual(alHead(t2), "m"))) {
 			if (alEqual(nth(1, t1), nth(1, t2)) && alEqual(xaListLen(nth(2, t1)), xaListLen(nth(2, t2)))) {
 				mode := xaGtypInvMode(nth(1, t1))
-				if alTruthy(xaGtypInvArgsOkP(mode, nth(2, t1), nth(2, t2), subst)) {
+				if alTruthy(xaGtypInvArgsOkP(nth(1, t1), mode, nth(2, t1), nth(2, t2), subst, 0)) {
 					return xaGtypUnifyLoopN(
 						xaGtypPushPairs(
 							nth(2, t1),
 							nth(2, t2),
-							xaGtypInvRecheckPush(mode, nth(2, t1), nth(2, t2), subst, rem),
+							xaGtypInvRecheckPush(nth(1, t1), mode, nth(2, t1), nth(2, t2), subst, rem),
 						),
 						subst,
 						n,
@@ -30663,14 +30852,25 @@ func xaGtypInvEqLoop(stk any, subst any) any {
 }
 
 // Variance of a container's type arguments: `strict` structural equality for `(pid M)` message protocols,
-// `cov` for immutable `list`/`vec` elements, and the closed-union guard for every other container.
+// `cov` for immutable `list`/`vec`/`pvec` elements, and the closed-union guard for every other container.
 func xaGtypInvMode(name any) any {
 	if alEqual(name, "pid") {
 		return alSym("strict")
-	} else if (alEqual(name, "list") || alEqual(name, "vec")) {
+	} else if (alEqual(name, "list") || alEqual(name, "vec") || alEqual(name, "pvec")) {
 		return alSym("cov")
 	} else {
 		return alSym("inv")
+	}
+}
+
+// Variance of one type-argument position of an `inv` container: a persistent `(map K V)` value widens like an
+// immutable list element, so `(map str i64)` flows into `(map str (or i64 str))`, while the key stays invariant
+// and keeps the re-check that rejects `(map a a)` against a map whose key and value types differ.
+func xaGtypInvModeAt(name any, mode any, idx any) any {
+	if (alEq(mode, alSym("inv")) && alEqual(name, "map") && alEqual(idx, 1)) {
+		return alSym("cov")
+	} else {
+		return mode
 	}
 }
 
@@ -30685,12 +30885,12 @@ func xaGtypInvArgModeOkP(mode any, a any, b any, subst any) any {
 	}
 }
 
-// Applies the container's variance across two parallel type-argument lists.
-func xaGtypInvArgsOkP(mode any, as any, bs any, subst any) any {
+// Applies the container's variance across two parallel type-argument lists, position by position.
+func xaGtypInvArgsOkP(name any, mode any, as any, bs any, subst any, idx any) any {
 	if ((as == nil) || (bs == nil)) {
 		return true
-	} else if alTruthy(xaGtypInvArgModeOkP(mode, alHead(as), alHead(bs), subst)) {
-		return xaGtypInvArgsOkP(mode, alTail(as), alTail(bs), subst)
+	} else if alTruthy(xaGtypInvArgModeOkP(xaGtypInvModeAt(name, mode, idx), alHead(as), alHead(bs), subst)) {
+		return xaGtypInvArgsOkP(name, mode, alTail(as), alTail(bs), subst, (idx + 1))
 	} else {
 		return nil
 	}
@@ -30702,11 +30902,11 @@ func xaGtypInvArgsOkP(mode any, as any, bs any, subst any) any {
 // the other; the re-check rejects that. `strict` (`(pid M)`) always re-checks, since its structural equality
 // treats variables at any depth as wildcards, and `inv` re-checks only when a top-level argument was still open
 // (otherwise the guard's verdict is final). `cov` element positions need none.
-func xaGtypInvRecheckPush(mode any, as any, bs any, subst any, rem any) any {
+func xaGtypInvRecheckPush(name any, mode any, as any, bs any, subst any, rem any) any {
 	if (alEq(mode, alSym("strict")) ||
 		(alEq(mode, alSym("inv")) &&
 			(alTruthy(xaGtypAnyOpenUvP(as, subst)) || alTruthy(xaGtypAnyOpenUvP(bs, subst))))) {
-		return alCons(alCons(alSym("xa-gtyp-inv-recheck"), []any{mode, as, bs}), rem)
+		return alCons(alCons(alSym("xa-gtyp-inv-recheck"), []any{name, mode, as, bs}), rem)
 	} else {
 		return rem
 	}
@@ -31592,6 +31792,8 @@ func xaGtypPredKindMustP(bn any, k any) any {
 		return alEqual(k, "sym")
 	} else if alEqual(bn, "slicep") {
 		return alEqual(k, "slice")
+	} else if alEqual(bn, "strbufp") {
+		return alEqual(k, "strbuf")
 	} else if alEqual(bn, "pidp") {
 		return alEqual(k, "pid")
 	} else if alEqual(bn, "pairp") {
@@ -31822,15 +32024,20 @@ func xaGtypVnPredMatchP(bn any, inner any) any {
 // the argument's type and must never narrow it (least of all to the bottom type `"__err__"`).
 func xaGtypNarrowPredBnP(bn any) any {
 	return alOr(
-		xaStrIn(bn, "stringp", "f64p", "numberp", "symbolp", "slicep", "pidp"),
+		alEqual(bn, "strbufp"),
 		func() any {
 			return alOr(
-				xaStrIn(bn, "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp"),
+				xaStrIn(bn, "stringp", "f64p", "numberp", "symbolp", "slicep", "pidp"),
 				func() any {
 					return alOr(
-						xaStrIn(bn, "pvecp", "mapp", "pairp", "functionp", "futurep"),
+						xaStrIn(bn, "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp"),
 						func() any {
-							return xaStrIn(bn, "vecp", "__xa_plain_vec_p")
+							return alOr(
+								xaStrIn(bn, "pvecp", "mapp", "pairp", "functionp", "futurep"),
+								func() any {
+									return xaStrIn(bn, "vecp", "__xa_plain_vec_p")
+								},
+							)
 						},
 					)
 				},
@@ -31862,6 +32069,7 @@ func xaGtypNarrowPredType(bn any, cur any, truth any) any {
 				(alEqual(bn, "numberp") && alEqual(inner, "i64")) ||
 				(alEqual(bn, "symbolp") && alEqual(inner, "sym")) ||
 				(alEqual(bn, "slicep") && alEqual(inner, "slice")) ||
+				(alEqual(bn, "strbufp") && alEqual(inner, "strbuf")) ||
 				(alEqual(bn, "pidp") &&
 					(alEqual(inner, "pid") ||
 						(pairp(inner) && alEqual(alHead(inner), "g") && alEqual(nth(1, inner), "pid")))) ||
@@ -31933,6 +32141,12 @@ func xaGtypNarrowPredType(bn any, cur any, truth any) any {
 	} else if alEqual(bn, "slicep") {
 		if alTruthy(xaGtypNarrowScalarOkP(inner, "slice")) {
 			return alCons(true, "slice")
+		} else {
+			return alCons(true, "__err__")
+		}
+	} else if alEqual(bn, "strbufp") {
+		if alTruthy(xaGtypNarrowScalarOkP(inner, "strbuf")) {
+			return alCons(true, "strbuf")
 		} else {
 			return alCons(true, "__err__")
 		}
@@ -40644,6 +40858,8 @@ func xaInlineTypeGuardBase(vsym any, pt any, st0 any) any {
 		return []any{alSym("__xa_b_mapp"), vsym}
 	} else if alEqual(pt, "slice") {
 		return []any{alSym("__xa_b_slicep"), vsym}
+	} else if alEqual(pt, "strbuf") {
+		return []any{alSym("__xa_b_strbufp"), vsym}
 	} else if alEqual(pt, "pid") {
 		return []any{alSym("__xa_b_pidp"), vsym}
 	} else if alEqual(pt, "future") {
@@ -56983,6 +57199,7 @@ func xaCapOneMask(c any) any {
 		"try"(128),
 		"dyn"(256),
 		"ffi"(512),
+		"io+ffi"(513),
 		t(0),
 	)
 }
@@ -61593,6 +61810,9 @@ func xaUqRo1argP(hn any) any {
 		"u8-vec-len",
 		"map-len",
 		"map-keys",
+		"strbuf-len",
+		"strbuf-to-str",
+		"strbufp",
 		"i64-vec-sum",
 		"f64-vec-sum",
 		"f32-vec-sum",
@@ -61631,7 +61851,9 @@ func xaUqRo2argP(hn any) any {
 // Maps fresh-allocating container constructors (`vec`, `make-map`, `*-vec-make`/`from-list`/`add`/`scale`)
 // to their `!T` base type.
 func xaUqFreshProdType(hn any, argc any) any {
-	if alTruthy(xaStrIn(hn, "vec", "__xa_par_vec")) {
+	if (alEqual(argc, 1) && alEqual(hn, "strbuf-new")) {
+		return "strbuf"
+	} else if alTruthy(xaStrIn(hn, "vec", "__xa_par_vec")) {
 		return "vec"
 	} else if (alTruthy(xaStrIn(hn, "make-map", "map")) && alEqual(argc, 0)) {
 		return "map"
@@ -61678,7 +61900,9 @@ func xaUqFreshRoP(hn any, argc any) any {
 func xaUqUpdResultBase(hn any, vbase any) any {
 	if alEqual(hn, "i64-vec-set") {
 		return "i64-vec"
-	} else if (alEqual(hn, "f64-vec-set") || alEqual(hn, "f64-vec-axpy")) {
+	} else if (alEqual(hn, "f64-vec-set") ||
+		alEqual(hn, "f64-vec-axpy") ||
+		alEqual(hn, "ffi-read-f64-vec-into!")) {
 		return "f64-vec"
 	} else if alEqual(hn, "f32-vec-set") {
 		return "f32-vec"
@@ -61698,7 +61922,9 @@ func xaUqUpdResultBase(hn any, vbase any) any {
 // Returns the argument index of the consumed container target for an in-place updater (`2` for
 // `f64-vec-axpy`, `0` for `*-set`/`put`/`del`, else `-1`).
 func xaUqUpdTargetIdx(hn any, argc any) any {
-	if (alEqual(argc, 3) && alEqual(hn, "f64-vec-axpy")) {
+	if (alTruthy(xaStrbufUpdateP(hn, argc)) || (alEqual(argc, 1) && alEqual(hn, "strbuf-clear!"))) {
+		return 0
+	} else if (alEqual(argc, 3) && alEqual(hn, "f64-vec-axpy")) {
 		return 2
 	} else if ((alEqual(argc, 3) &&
 			(alEqual(hn, "put") ||
@@ -61709,7 +61935,8 @@ func xaUqUpdTargetIdx(hn any, argc any) any {
 				alEqual(hn, "i32-vec-set") ||
 				alEqual(hn, "u8-vec-set") ||
 				alEqual(hn, "u8-vec-copy-str") ||
-				alEqual(hn, "map-put"))) ||
+				alEqual(hn, "map-put") ||
+				alEqual(hn, "ffi-read-f64-vec-into!"))) ||
 		(alEqual(argc, 2) && (alEqual(hn, "map-del") || alEqual(hn, "del")))) {
 		return 0
 	} else {

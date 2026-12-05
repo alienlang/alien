@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 105 fns, 8 structs | 24 effectful]
+// [Alien pure view (rust) | 114 fns, 8 structs | 24 effectful]
 // effects: spawn=6
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -60,7 +60,7 @@ pub mod acr_h3 {
 
     /// Decode an n-bit prefix integer at off as (value . next-offset), or nil when truncated/oversized.
     pub fn qpack_decode_int(s: String, off: i64, n: i64) -> Option<(i64, i64)> {
-        if (off >= s.len()) {
+        if ((off < 0) || (off >= s.len()) || (n < 1) || (n > 8)) {
             None
         } else {
             let maxp = al_wrap((al_wrap((1 << (n & 63))) - 1));
@@ -572,7 +572,7 @@ pub mod acr_h3 {
                 let v = q::quic_vlq_decode(s, tail(k));
                 if v.is_none() {
                     None
-                } else if ((head(k) >= 2) && (head(k) <= 5)) {
+                } else if ((head(k) == 0) || ((head(k) >= 2) && (head(k) <= 5))) {
                     None
                 } else if seen.contains_key(head(k)) {
                     None
@@ -855,6 +855,79 @@ pub mod acr_h3 {
         }
     }
 
+    /// True for any RFC 9110 tchar byte (including uppercase letters, used to validate :method).
+    // local
+    fn tchar(c: i64) -> bool {
+        (if ((c >= 65) && (c <= 90)) { true } else { tchar_lower(c) })
+    }
+
+    /// True when s[i..] is non-empty and made only of RFC 9110 tchar bytes.
+    // local
+    fn token_ok(s: String, i: i64) -> bool {
+        if (i >= s.len()) {
+            (i > 0)
+        } else if al_truthy(tchar(al_at(s, i))) {
+            token_ok(s, al_wrap((i + 1)))
+        } else {
+            None
+        }
+    }
+
+    /// True for an ASCII letter (A-Z or a-z).
+    // local
+    fn alpha_p(c: i64) -> bool {
+        (((c >= 65) && (c <= 90)) || ((c >= 97) && (c <= 122)))
+    }
+
+    /// True when s[i..] matches RFC 3986 Section 3.1 scheme tail characters (ALPHA / DIGIT / "+" / "-" / ".").
+    // local
+    fn scheme_tail(s: String, i: i64) -> bool {
+        if (i >= s.len()) {
+            true
+        } else {
+            let c = al_at(s, i);
+            if (al_truthy(alpha_p(c)) || ((c >= 48) && (c <= 57)) || (c == 43) || (c == 45) || (c == 46)) {
+                scheme_tail(s, al_wrap((i + 1)))
+            } else {
+                None
+            }
+        }
+    }
+
+    /// True when s is a valid RFC 3986 URI scheme.
+    // local
+    fn scheme_ok(s: String) -> bool {
+        if (s.len() > 0) {
+            (if al_truthy(alpha_p(al_at(s, 0))) { scheme_tail(s, 1) } else { None })
+        } else {
+            None
+        }
+    }
+
+    /// True when s contains ASCII space or horizontal tab.
+    // local
+    fn has_ws(s: String) -> bool {
+        ((bytes_find_byte(s, 0, 32) >= 0) || (bytes_find_byte(s, 0, 9) >= 0))
+    }
+
+    /// True when s is a well-formed :authority or host value (non-empty, no whitespace, userinfo or path/query/fragment).
+    // local
+    fn authority_ok(s: String) -> bool {
+        (
+            (s.len() > 0) &&
+            (
+                (!al_truthy(has_ws(s))) &&
+                (
+                    (bytes_find_byte(s, 0, 64) < 0) &&
+                    (
+                        (bytes_find_byte(s, 0, 47) < 0) &&
+                        ((bytes_find_byte(s, 0, 63) < 0) && (bytes_find_byte(s, 0, 35) < 0))
+                    )
+                )
+            )
+        )
+    }
+
     /// True when n is a valid field name: a lowercase token, or ':' followed by one for pseudo-headers.
     // local
     fn name_ok(n: String) -> bool {
@@ -981,21 +1054,69 @@ pub mod acr_h3 {
         }
     }
 
-    /// True for a well-formed request header section: valid names, only request pseudo-headers, each at
-    /// most once, :method present, and :scheme plus :path for every method but CONNECT (RFC 9114 Section 4.3.1).
+    /// True when :authority and host headers (when present) are valid and consistent (RFC 9114 Section 4.3.1).
+    // local
+    fn host_authority_ok(fs: Vec<(String, String)>) -> bool {
+        let ac = count_field(fs, ":authority", 0);
+        let hc = count_field(fs, "host", 0);
+        let au = h3_header_get(fs, ":authority");
+        let ho = h3_header_get(fs, "host");
+        if (hc <= 1) {
+            if al_truthy((if (ac == 0) { true } else { authority_ok(au) })) {
+                if (hc == 0) {
+                    true
+                } else {
+                    if al_truthy(authority_ok(ho)) {
+                        ((ac == 0) || (lower_loop(au, 0, None) == lower_loop(ho, 0, None)))
+                    } else {
+                        None
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+
+    /// True when :path is valid for the request scheme and method (RFC 9114 Section 4.3.1).
+    // local
+    fn path_ok(m: String, sc: String, p: String) -> bool {
+        let sl = lower_loop(sc, 0, None);
+        (
+            (p.len() > 0) &&
+            (
+                (!al_truthy(has_ws(p))) &&
+                (
+                    (!((sl == "http") || (sl == "https"))) ||
+                    ((al_at(p, 0) == 47) || ((m == "OPTIONS") && (p == "*")))
+                )
+            )
+        )
+    }
+
+    /// True for a well-formed request header section: valid names/values, only request pseudo-headers, each at
+    /// most once, valid :method token, consistent :authority/host, and :scheme plus :path for every method but CONNECT.
     // local
     fn request_fields_ok(fs: Vec<(String, String)>) -> bool {
         let m = h3_header_get(fs, ":method");
+        let sc = h3_header_get(fs, ":scheme");
+        let p = h3_header_get(fs, ":path");
         if al_truthy(fields_valid(fs, None)) {
             if al_truthy(fields_allowed(fs, vec![":method", ":scheme", ":authority", ":path"], None)) {
-                if (!(m == "")) {
-                    if (m == "CONNECT") {
-                        (
-                            (count_field(fs, ":scheme", 0) == 0) &&
-                            ((count_field(fs, ":path", 0) == 0) && (!(h3_header_get(fs, ":authority") == "")))
-                        )
+                if al_truthy(token_ok(m, 0)) {
+                    if al_truthy(host_authority_ok(fs)) {
+                        if (m == "CONNECT") {
+                            (
+                                (count_field(fs, ":scheme", 0) == 0) &&
+                                ((count_field(fs, ":path", 0) == 0) && (count_field(fs, ":authority", 0) == 1))
+                            )
+                        } else {
+                            (if al_truthy(scheme_ok(sc)) { path_ok(m, sc, p) } else { None })
+                        }
                     } else {
-                        ((!(h3_header_get(fs, ":scheme") == "")) && (!(h3_header_get(fs, ":path") == "")))
+                        None
                     }
                 } else {
                     None
@@ -1424,10 +1545,14 @@ pub mod acr_h3 {
         let st = frame_status(buf, 0);
         if (st < 0) {
             make_h3ctlstep(262, 0, -1, None)
-        } else if ((buf.len() > ctl_buf_max()) || (declared_len(buf) > ctl_buf_max())) {
+        } else if (declared_len(buf) > ctl_buf_max()) {
             make_h3ctlstep(263, 0, -1, None)
         } else if (st == 0) {
-            make_h3ctlstep(0, 0, -1, None)
+            if (buf.len() > al_wrap((ctl_buf_max() + 16))) {
+                make_h3ctlstep(263, 0, -1, None)
+            } else {
+                make_h3ctlstep(0, 0, -1, None)
+            }
         } else {
             let r = frame_at(buf, 0);
             if r.is_none() {

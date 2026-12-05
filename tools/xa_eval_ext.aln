@@ -445,6 +445,7 @@
     ((f32-vecp v) "f32-vec")
     ((i32-vecp v) "i32-vec")
     ((u8-vecp v) "u8-vec")
+    ((strbufp v) "strbuf")
     (t "object")))
 
 ;; Normalizes anonymous lambda/future/empty names to "function" for arity mismatch messages.
@@ -2679,7 +2680,7 @@
       (or (equal s "i64") (equal s "int") (equal s "fixnum")
           (equal s "f64") (equal s "float") (equal s "bool")
           (equal s "boolean") (equal s "str") (equal s "string")
-          (equal s "sym") (equal s "symbol") (equal s "slice")
+          (equal s "sym") (equal s "symbol") (equal s "slice") (equal s "strbuf")
           (equal s "f64-vec") (equal s "i64-vec") (equal s "f32-vec")
           (equal s "i32-vec") (equal s "u8-vec") (equal s "vec")
           (equal s "vector") (equal s "pvec") (equal s "map")
@@ -2703,11 +2704,11 @@
           (equal s "vector") (equal s "pvec") (equal s "map")
           (equal s "pid") (equal s "any") (equal s "t") (equal s "nil")
           (equal s "_") (equal s "list") (equal s "pair") (equal s "fn")
-          (equal s "function") (equal s "future")))))
+          (equal s "function") (equal s "future") (equal s "strbuf")))))
 
 ;; Lists the container base types eligible for ! uniqueness/FBIP annotations.
 (def xae-type-fbip-base-p (s)
-  (or (equal s "vec") (equal s "map")
+  (or (equal s "vec") (equal s "map") (equal s "strbuf")
       (equal s "i64-vec") (equal s "f64-vec")
       (equal s "f32-vec") (equal s "i32-vec") (equal s "u8-vec")))
 
@@ -2951,20 +2952,51 @@
 (def xae-typed-vec-len-form-p (args (n i64) (disp str)) -> bool
   (and (fx= n 1) (xae-vec-len-index-p (car args) disp)))
 
-;; Recognizes a !-prefixed symbol that names an effect rather than a uniqueness annotation, so it can be told apart
-;; from `!vec`/`!map` container sigils wherever an effect argument is legal.
-(def xae-eff-arg-shape-p (x) -> bool
+;; Recognizes a single !-prefixed symbol that names an effect rather than a uniqueness annotation, so it can be told
+;; apart from `!vec`/`!map` container sigils wherever an effect argument is legal.
+(def xae-eff-sym-shape-p (x) -> bool
   (and (xae-sym-bang-p x)
        (let ((base (xae-unbang-type-str x)))
          (and (fx> (len base) 0) (not (xae-type-fbip-base-p base))))))
 
-;; Accepts an effect type argument (`(Router !io)`, `(Router !pure)`, `(Router !e)`): a concrete capability,
-;; `!pure`, or an effect parameter declared by the enclosing header.
+;; True when every element of a proper list `xs` is a non-`!pure` effect symbol (shape of `(!io !actors)`).
+(def xae-eff-list-elems-shape-p (xs) -> bool
+  (cond
+    ((null xs) t)
+    ((pairp xs)
+     (let ((h (car xs)))
+       (and (xae-eff-sym-shape-p h)
+            (not (equal (xae-unbang-type-str h) "pure"))
+            (xae-eff-list-elems-shape-p (cdr xs)))))
+    (t nil)))
+
+;; Recognizes an effect type argument shape: a single `!`-effect symbol or a non-empty list `(!io !actors)`.
+(def xae-eff-arg-shape-p (x) -> bool
+  (or (xae-eff-sym-shape-p x)
+      (and (pairp x) (xae-eff-list-elems-shape-p x))))
+
+;; Validates every element of an effect-list type argument against concrete capabilities and enclosing effect params.
+(def xae-eff-list-type-arg-p (xs effset) -> bool
+  (cond
+    ((null xs) t)
+    ((pairp xs)
+     (let* ((low (string-downcase (str (car xs))))
+            (base (sub low 1 (len low))))
+       (and (or (xae-cap-name-valid-p base) (has effset low))
+            (xae-eff-list-type-arg-p (cdr xs) effset))))
+    (t nil)))
+
+;; Accepts an effect type argument (`(Router !io)`, `(Router !pure)`, `(Router !e)`, or `(Router (!io !fs))`):
+;; a concrete capability, `!pure`, a declared effect parameter, or a non-empty list of capabilities/effect vars.
 (def xae-eff-type-arg-p (x effset) -> bool
-  (and (xae-eff-arg-shape-p x)
-       (let* ((low (string-downcase (str x)))
-              (base (sub low 1 (len low))))
-         (or (equal base "pure") (xae-cap-name-valid-p base) (has effset low)))))
+  (cond
+    ((xae-eff-sym-shape-p x)
+     (let* ((low (string-downcase (str x)))
+            (base (sub low 1 (len low))))
+       (or (equal base "pure") (xae-cap-name-valid-p base) (has effset low))))
+    ((and (pairp x) (xae-eff-list-elems-shape-p x))
+     (xae-eff-list-type-arg-p x effset))
+    (t nil)))
 
 ;; Validates one argument of a user-declared parameterized type, allowing an effect argument where an
 ;; effect-parameterized header binds one and rejecting an undeclared effect variable.
@@ -4148,7 +4180,7 @@
 ;; Runtime type descriptors (mirror of the compiler's normalised types):
 ;;   0 any / 1 i64 (fixnum) / "i64raw" (raw all-i64 struct field: any int64)
 ;;   "f64" "bool" "str" "sym" "slice" "f64-vec" "i64-vec" "f32-vec" "i32-vec"
-;;   "u8-vec" "vec" "pvec" "map" "pid" "pair" "list" "fn" "future"
+;;   "u8-vec" "vec" "pvec" "map" "pid" "pair" "list" "fn" "future" "strbuf"
 ;;   "tup:<N>" fixed-length tuple / "opt:<inner>" nullable type
 ;;   (name-sym . dtype-key-sym)  struct / data type reference
 ;; Constructs the (name-sym . __dtype:name) runtime type descriptor pair for struct/ADT checks.
@@ -4164,7 +4196,7 @@
     ((or (equal s "bool") (equal s "boolean")) "bool")
     ((or (equal s "str") (equal s "string")) "str")
     ((or (equal s "sym") (equal s "symbol")) "sym")
-    ((or (equal s "slice") (equal s "f64-vec") (equal s "i64-vec")
+    ((or (equal s "slice") (equal s "strbuf") (equal s "f64-vec") (equal s "i64-vec")
          (equal s "f32-vec") (equal s "i32-vec") (equal s "u8-vec")) s)
     ((or (equal s "vec") (equal s "vector")) "vec")
     ((or (equal s "pvec") (equal s "map") (equal s "pid") (equal s "pair") (equal s "list") (equal s "future")) s)
@@ -4449,6 +4481,7 @@
     ((equal pt "f32-vec") (f32-vecp v))
     ((equal pt "i32-vec") (i32-vecp v))
     ((equal pt "u8-vec") (u8-vecp v))
+    ((equal pt "strbuf") (strbufp v))
     ((equal pt "f64-vec") (f64-vecp v))
     ((equal pt "i64raw") (xae-fix64p v))
     ((xae-str-pfx-p pt "vecn:")
@@ -7724,6 +7757,22 @@
       (progn
         (xae-check-join-list xs)
         (string-join xs sep)))))
+
+;; Use the shared native builder entries, even for interpreted !strbuf bindings.
+;; No interpreted affine annotation can turn a host call into a destructive update.
+(xae-def-b xae-b-strbuf-new "strbuf-new" strbuf-new any)
+(xae-def-b xae-b-strbufp "strbufp" strbufp any)
+(xae-def-b xae-b-strbuf-len "strbuf-len" strbuf-len any)
+(xae-def-b xae-b-strbuf-push-byte "strbuf-push-byte!" strbuf-push-byte! any any)
+(xae-def-b xae-b-strbuf-push-str "strbuf-push-str!" strbuf-push-str! any any)
+(xae-def-b xae-b-strbuf-push-i64 "strbuf-push-i64!" strbuf-push-i64! any any)
+(xae-def-b xae-b-strbuf-to-str "strbuf-to-str" strbuf-to-str any)
+(xae-def-b xae-b-strbuf-clear "strbuf-clear!" strbuf-clear! any)
+
+;; Delegate span validation and copy-on-write to the native shared append.
+(def- xae-b-strbuf-push-slice ((args (list any)) (genv any)) -> strbuf
+  (xae-arity4 args "strbuf-push-slice!")
+  (strbuf-push-slice! (car args) (cadr args) (nth 2 args) (nth 3 args)))
 
 ;; --- 8d. Higher-Order, I/O, Formatting & Errors ---
 
@@ -14036,6 +14085,18 @@
       (xae-raise "Index out of bounds")
       (bytes-find-non-ascii s i))))
 
+;; Dispatch bounded scans after checking offsets with native fixnum semantics.
+(def xae-b-bounded-scan (args name mode)
+  (if (eq mode 'find) (xae-arity4 args name) (xae-arity3 args name))
+  (let* ((b (if (eq mode 'find) (xae-expect-cidx (nth 3 args) name) 0))
+         (s (xae-expect-str (car args) name))
+         (i (xae-expect-cidx (cadr args) name))
+         (end (xae-expect-cidx (nth 2 args) name)))
+    (cond
+      ((eq mode 'find) (bytes-find-byte-in s i end b))
+      ((eq mode 'special) (bytes-find-json-special s i end))
+      (t (bytes-skip-json-ws s i end)))))
+
 (xae-def-b-bytes-at xae-b-bytes-i64-at "bytes-i64-at" 8 bytes-i64-at)
 
 ;; Builtin handler for slice: fixnum start/end (else out of bounds), then a string/slice source, then 0 <= start <= end <= len,
@@ -14666,6 +14727,19 @@
     (bytes-scan-atom (xae-b-bytes-scan-atom arg-vals genv))
     (bytes-find-byte (xae-b-bytes-find-byte arg-vals genv))
     (bytes-find-non-ascii (xae-b-bytes-find-non-ascii arg-vals genv))
+    (bytes-find-byte-in (xae-b-bounded-scan arg-vals "bytes-find-byte-in" 'find))
+    (bytes-find-json-special (xae-b-bounded-scan arg-vals "bytes-find-json-special" 'special))
+    (bytes-skip-json-ws (xae-b-bounded-scan arg-vals "bytes-skip-json-ws" 'ws))
+    (bytes-span-eq (xae-b-string-eq-at arg-vals genv))
+    (strbuf-new (xae-b-strbuf-new arg-vals genv))
+    (strbufp (xae-b-strbufp arg-vals genv))
+    (strbuf-len (xae-b-strbuf-len arg-vals genv))
+    (strbuf-push-byte! (xae-b-strbuf-push-byte arg-vals genv))
+    (strbuf-push-str! (xae-b-strbuf-push-str arg-vals genv))
+    (strbuf-push-slice! (xae-b-strbuf-push-slice arg-vals genv))
+    (strbuf-push-i64! (xae-b-strbuf-push-i64 arg-vals genv))
+    (strbuf-to-str (xae-b-strbuf-to-str arg-vals genv))
+    (strbuf-clear! (xae-b-strbuf-clear arg-vals genv))
     (bytes-i64-at (xae-b-bytes-i64-at arg-vals genv))
     (slice (xae-b-slice arg-vals genv))
     (slicep (xae-b-slicep arg-vals genv))
@@ -14771,8 +14845,16 @@
      (let ((p (xae-expect-int (xae-arity1 arg-vals "ffi-ptr-null?") "ffi-ptr-null?")))
        (= p 0)))
     ((ffi-ptr-add ffi-read-bytes ffi-write-bytes ffi-read-str ffi-read-cstr
-      ffi-read-i64 ffi-write-i64 ffi-read-f64 ffi-write-f64)
+      ffi-read-i64 ffi-write-i64 ffi-read-f64 ffi-write-f64
+      ffi-read-u8 ffi-write-u8 ffi-memcpy ffi-memset
+      ffi-read-f64-vec ffi-read-f64-vec-into! ffi-write-f64-vec
+      ffi-read-i64-vec ffi-write-i64-vec
+      ffi-alloc-buf ffi-free-buf)
      (xae-raise (cat "FFI error: cannot execute foreign memory builtin '" (str bname)
+                     "' in alien-eval interpreter (compile with --out-obj)")))
+    ((sys-fd-read-ptr sys-fd-read-exact-ptr sys-fd-write-ptr
+      sys-fd-read-bytes sys-fd-write-bytes)
+     (xae-raise (cat "IO error: cannot execute raw-fd I/O builtin '" (str bname)
                      "' in alien-eval interpreter (compile with --out-obj)")))
     (else (xae-raise (cat "Unknown builtin: " (str bname))))))
 
@@ -14914,6 +14996,14 @@
     (proc-wait (values (xae-b-proc-wait arg-vals genv) genv))
     (else (values (xae-dispatch-pure-1 bname arg-vals genv) genv))))
 
+;; Preserve native builder errors, translating the host representation of interpreter-only wrapper values.
+(def- xae-dispatch-strbuf ((bname sym) (args (list any)) (genv any)) !try
+  (let* ((r (xa-try (lambda () (catch-return (vec xae-ok-sentinel (xae-dispatch-pure-1 bname args genv) genv)))))
+         (prefix "strbuf: expected builder, got "))
+    (if (and (eq (at r 0) 'err) (xae-str-pfx-p (at r 1) prefix))
+      (xae-raise-nonl (cat prefix (xae-type-name (car args)) "\n"))
+      (xae-unwrap-guard-mv r))))
+
 ;; Top-level builtin dispatcher guarding leaf effectful and host-throwing builtins with xa-try while keeping recursion unclamped.
 (def xae-dispatch-builtin (bname arg-vals genv) (!io !fs !net !exec !actors !jit !try)
   (case bname
@@ -14931,6 +15021,9 @@
     (pmap-vec (xae-b-pmap-vec arg-vals genv))
     (pfold (xae-b-pfold arg-vals genv))
     (force (xae-b-force arg-vals genv))
+    ((strbuf-new strbuf-len strbuf-push-byte! strbuf-push-str! strbuf-push-slice!
+      strbuf-push-i64! strbuf-to-str strbuf-clear!)
+     (xae-dispatch-strbuf bname arg-vals genv))
     ((read-file mmap-file write-file write-stdout append-file read-line bytes-write-file
       spawn make-pid send recv recv-timeout monitor node-listen node-connect
       sys-stat sys-lstat sys-readlink sys-getcwd sys-mkdir sys-rename sys-unlink sys-readdir sys-exec
@@ -14986,6 +15079,9 @@
                  sys-time-ns sys-readdir sys-exec proc-spawn proc-write proc-read-line proc-wait
                  pmap pmap-vec pfold force futurep
                  bytes-skip-ws bytes-scan-atom bytes-find-byte bytes-find-non-ascii bytes-i64-at
+                 bytes-find-byte-in bytes-find-json-special bytes-skip-json-ws bytes-span-eq
+                 strbuf-new strbufp strbuf-len strbuf-push-byte! strbuf-push-str! strbuf-push-slice!
+                 strbuf-push-i64! strbuf-to-str strbuf-clear!
                  slice slicep slice-len slice-ref slice-to-string slice-to-symbol slice-eq
                  map-from-pairs map-merge
                  f64-vec-from-list f64-vec-len f64-vec-ref f64-vec-set f64-vec-dot
@@ -15004,7 +15100,13 @@
                  map len at put str sym int cat sub byte xa-try get has del
                  map-get-or get-or vec-get-or pvec-get-or list-head-or try-parse-lisp
                  ffi-null-ptr ffi-ptr-null? ffi-ptr-add ffi-read-bytes ffi-write-bytes
-                 ffi-read-str ffi-read-cstr ffi-read-i64 ffi-write-i64 ffi-read-f64 ffi-write-f64))))
+                 ffi-read-str ffi-read-cstr ffi-read-i64 ffi-write-i64 ffi-read-f64 ffi-write-f64
+                 ffi-read-u8 ffi-write-u8 ffi-memcpy ffi-memset
+                 ffi-read-f64-vec ffi-read-f64-vec-into! ffi-write-f64-vec
+                 ffi-read-i64-vec ffi-write-i64-vec
+                 ffi-alloc-buf ffi-free-buf
+                 sys-fd-read-ptr sys-fd-read-exact-ptr sys-fd-write-ptr
+                 sys-fd-read-bytes sys-fd-write-bytes))))
     (vec m2 0 (map) (map) is-child (map) nil (cons 'env-id is-child) 0 nil nil (cons 0 (map)) nil 0 0 0 0 nil)))
 
 ;; Removes a list of keys from a map (used to strip impure builtins from macro environments).
@@ -15024,7 +15126,13 @@
                  sys-argv sys-stat sys-lstat sys-readlink sys-getcwd sys-mkdir sys-rename sys-unlink
                  sys-time-ns sys-readdir sys-exec proc-spawn proc-write proc-read-line proc-wait xa-try
                  ffi-ptr-add ffi-read-bytes ffi-write-bytes ffi-read-str ffi-read-cstr
-                 ffi-read-i64 ffi-write-i64 ffi-read-f64 ffi-write-f64))))
+                 ffi-read-i64 ffi-write-i64 ffi-read-f64 ffi-write-f64
+                 ffi-read-u8 ffi-write-u8 ffi-memcpy ffi-memset
+                 ffi-read-f64-vec ffi-read-f64-vec-into! ffi-write-f64-vec
+                 ffi-read-i64-vec ffi-write-i64-vec
+                 ffi-alloc-buf ffi-free-buf
+                 sys-fd-read-ptr sys-fd-read-exact-ptr sys-fd-write-ptr
+                 sys-fd-read-bytes sys-fd-write-bytes))))
     (put (xae-genv-with-bindings env bm) 7 (cons 'pure-env nil))))
 
 ;; Constructs a fresh top-level evaluator environment with default (non-contract-checking) settings.

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 2461 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 2465 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -892,6 +892,14 @@ pub fn xa_builtin_info_b(name: Val) -> Val {
         vec![3, "rt_b_bytes_find_byte", "rt_clo_bytes_find_byte"]
     } else if (name == "bytes-find-non-ascii") {
         vec![2, "rt_b_bytes_find_non_ascii", "rt_clo_bytes_find_non_ascii"]
+    } else if (name == "bytes-find-byte-in") {
+        vec![4, "rt_b_bytes_find_byte_in", "rt_clo_bytes_find_byte_in"]
+    } else if (name == "bytes-find-json-special") {
+        vec![3, "rt_b_bytes_find_json_special", "rt_clo_bytes_find_json_special"]
+    } else if (name == "bytes-skip-json-ws") {
+        vec![3, "rt_b_bytes_skip_json_ws", "rt_clo_bytes_skip_json_ws"]
+    } else if (name == "bytes-span-eq") {
+        vec![3, "rt_b_string_eq_at", "rt_clo_string_eq_at"]
     } else if (name == "bytes-i64-at") {
         vec![2, "rt_b_bytes_i64_at", "rt_clo_bytes_i64_at"]
     } else {
@@ -1084,6 +1092,28 @@ pub fn xa_builtin_info_ffi(name: Val) -> Val {
         vec![2, "rt_ffi_read_f64", "rt_clo_ffi_read_f64"]
     } else if (name == "ffi-write-f64") {
         vec![3, "rt_ffi_write_f64", "rt_clo_ffi_write_f64"]
+    } else if (name == "ffi-alloc-buf") {
+        vec![1, "rt_ffi_alloc_buf", "rt_clo_ffi_alloc_buf"]
+    } else if (name == "ffi-free-buf") {
+        vec![2, "rt_ffi_free_buf", "rt_clo_ffi_free_buf"]
+    } else if (name == "ffi-read-u8") {
+        vec![2, "rt_ffi_read_u8", "rt_clo_ffi_read_u8"]
+    } else if (name == "ffi-write-u8") {
+        vec![3, "rt_ffi_write_u8", "rt_clo_ffi_write_u8"]
+    } else if (name == "ffi-memcpy") {
+        vec![3, "rt_ffi_memcpy", "rt_clo_ffi_memcpy"]
+    } else if (name == "ffi-memset") {
+        vec![3, "rt_ffi_memset", "rt_clo_ffi_memset"]
+    } else if (name == "ffi-read-f64-vec") {
+        vec![2, "rt_ffi_read_f64_vec", "rt_clo_ffi_read_f64_vec"]
+    } else if (name == "ffi-read-f64-vec-into!") {
+        vec![3, "rt_ffi_read_f64_vec_into", "rt_clo_ffi_read_f64_vec_into"]
+    } else if (name == "ffi-write-f64-vec") {
+        vec![3, "rt_ffi_write_f64_vec", "rt_clo_ffi_write_f64_vec"]
+    } else if (name == "ffi-read-i64-vec") {
+        vec![2, "rt_ffi_read_i64_vec", "rt_clo_ffi_read_i64_vec"]
+    } else if (name == "ffi-write-i64-vec") {
+        vec![3, "rt_ffi_write_i64_vec", "rt_clo_ffi_write_i64_vec"]
     } else {
         None
     }
@@ -1248,7 +1278,25 @@ pub fn xa_builtin_info_r(name: Val) -> Val {
 
 /// Builtin table partition (`st*`): string inspection, search, join, and conversion primitives.
 pub fn xa_builtin_info_st(name: Val) -> Val {
-    if (name == "str") {
+    if (name == "strbuf-new") {
+        vec![1, "rt_b_strbuf_new", "rt_clo_strbuf_new"]
+    } else if (name == "strbufp") {
+        vec![1, "rt_b_strbufp", "rt_clo_strbufp"]
+    } else if (name == "strbuf-len") {
+        vec![1, "rt_b_strbuf_len", "rt_clo_strbuf_len"]
+    } else if (name == "strbuf-push-byte!") {
+        vec![2, "rt_b_strbuf_push_byte", "rt_clo_strbuf_push_byte"]
+    } else if (name == "strbuf-push-str!") {
+        vec![2, "rt_b_strbuf_push_str", "rt_clo_strbuf_push_str"]
+    } else if (name == "strbuf-push-slice!") {
+        vec![4, "rt_b_strbuf_push_slice", "rt_clo_strbuf_push_slice"]
+    } else if (name == "strbuf-push-i64!") {
+        vec![2, "rt_b_strbuf_push_i64", "rt_clo_strbuf_push_i64"]
+    } else if (name == "strbuf-to-str") {
+        vec![1, "rt_b_strbuf_to_str", "rt_clo_strbuf_to_str"]
+    } else if (name == "strbuf-clear!") {
+        vec![1, "rt_b_strbuf_clear", "rt_clo_strbuf_clear"]
+    } else if (name == "str") {
         vec![1, "rt_b_str", "rt_clo_str"]
     } else if (name == "stringp") {
         vec![1, "rt_b_stringp", "rt_clo_stringp"]
@@ -1305,6 +1353,16 @@ pub fn xa_builtin_info_sy(name: Val) -> Val {
         vec![1, "rt_b_sys_readdir", "rt_clo_sys_readdir"]
     } else if (name == "sys-exec") {
         vec![2, "rt_b_sys_exec", "rt_clo_sys_exec"]
+    } else if (name == "sys-fd-read-ptr") {
+        vec![3, "rt_b_sys_fd_read_ptr", "rt_clo_sys_fd_read_ptr"]
+    } else if (name == "sys-fd-read-exact-ptr") {
+        vec![3, "rt_b_sys_fd_read_exact_ptr", "rt_clo_sys_fd_read_exact_ptr"]
+    } else if (name == "sys-fd-write-ptr") {
+        vec![3, "rt_b_sys_fd_write_ptr", "rt_clo_sys_fd_write_ptr"]
+    } else if (name == "sys-fd-read-bytes") {
+        vec![2, "rt_b_sys_fd_read_bytes", "rt_clo_sys_fd_read_bytes"]
+    } else if (name == "sys-fd-write-bytes") {
+        vec![4, "rt_b_sys_fd_write_bytes", "rt_clo_sys_fd_write_bytes"]
     } else {
         None
     }
@@ -1732,12 +1790,15 @@ pub fn xa_arity_check(name: Val, rng: Val, argc: Val) -> Val {
 /// Recognizes container base types eligible for `!T` affine uniqueness ownership and FBIP in-place updates.
 pub fn xa_type_fbip_base_p(s: Val) -> Val {
     (
-        (s == "vec") ||
+        (s == "strbuf") ||
         (
-            (s == "map") ||
+            (s == "vec") ||
             (
-                (s == "i64-vec") ||
-                ((s == "f64-vec") || ((s == "f32-vec") || ((s == "i32-vec") || (s == "u8-vec"))))
+                (s == "map") ||
+                (
+                    (s == "i64-vec") ||
+                    ((s == "f64-vec") || ((s == "f32-vec") || ((s == "i32-vec") || (s == "u8-vec"))))
+                )
             )
         )
     )
@@ -1993,7 +2054,7 @@ pub fn xa_builtin_type_ctor_p(s: Val) -> Val {
 
 /// Recognizes reserved built-in type names so generic declarations reject them as type parameter names.
 pub fn xa_builtin_type_name_p(s: Val) -> Val {
-    xa_str_in(s, "any", "t", "nil", "_", "i64", "int", "fixnum", "f64", "float", "bool", "boolean", "str", "string", "sym", "symbol", "slice", "f64-vec", "i64-vec", "f32-vec", "i32-vec", "u8-vec", "vec", "vector", "pvec", "map", "pid", "pair", "list", "fn", "function", "values", "struct", "data", "type", "module", "import", "?", "tuple", "future", "or")
+    xa_str_in(s, "any", "t", "nil", "_", "i64", "int", "fixnum", "f64", "float", "bool", "boolean", "str", "string", "sym", "symbol", "slice", "strbuf", "f64-vec", "i64-vec", "f32-vec", "i32-vec", "u8-vec", "vec", "vector", "pvec", "map", "pid", "pair", "list", "fn", "function", "values", "struct", "data", "type", "module", "import", "?", "tuple", "future", "or")
 }
 
 /// Tail-recursive scan locating the final `/` in a qualified name to separate module prefix from local name.
@@ -2496,6 +2557,21 @@ pub fn xa_ret_mentions_result_p(expr: Val) -> Val {
     xa_ret_mentions_result_loop(vec![expr])
 }
 
+/// Recognizes the list spelling of an effect type argument, `(!io !actors)`, so an effect-parameterized struct,
+/// ADT or alias takes several effects where a bare `!io` token supplies one; `(!vec i64)` stays a uniqueness
+/// annotation because its head is an FBIP base, not a capability or effect variable.
+pub fn xa_eff_list_targ_p(expr: Val) -> Val {
+    if pairp(expr) {
+        if al_truthy(xa_proper_list_p(expr)) {
+            (if symbolp(head(expr)) { xa_fn_eff_list_syntax_p(expr) } else { None })
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
 /// Explicit-stack predicate verifying syntactic well-formedness and arity of a gradual/generic type expression.
 pub fn xa_is_type_expr_loop(stk: Val, stbl: Val, isstypes: Val, tpset: Val, allow_alltp: Val, strict: Val) -> Val {
     if stk.is_none() {
@@ -2555,7 +2631,9 @@ pub fn xa_is_type_expr_loop(stk: Val, stbl: Val, isstypes: Val, tpset: Val, allo
             let args = tail(expr);
             let argc = xa_list_len(args);
             let td = xa_lookup_tdecl_info(s, stbl, isstypes);
-            if ((!td.is_none()) && (nth(1, td) > 0)) {
+            if ((!intarg.is_none()) && al_truthy(xa_eff_list_targ_p(expr))) {
+                xa_is_type_expr_loop(rem, stbl, isstypes, tpset, allow_alltp, strict)
+            } else if ((!td.is_none()) && (nth(1, td) > 0)) {
                 if (nth(1, td) == argc) {
                     xa_is_type_expr_loop(xa_push_targs_tag(reverse(args), true, rem), stbl, isstypes, tpset, allow_alltp, strict)
                 } else {
@@ -2732,7 +2810,9 @@ pub fn xa_norm_type_validate_core(stk: Val, stbl: Val, isstypes: Val, tpset: Val
                     xa_norm_type_validate_core(rem, stbl, isstypes, tpset, allow_alltp, partial, pending)
                 }
             } else if ((hs.len() > 0) && (al_at(hs, 0) == 33)) {
-                if al_truthy(intarg) {
+                if ((!intarg.is_none()) && al_truthy(xa_eff_list_targ_p(expr))) {
+                    xa_norm_type_validate_core(rem, stbl, isstypes, tpset, allow_alltp, partial, pending)
+                } else if al_truthy(intarg) {
                     panic!("{}", "Type error: uniqueness annotation ! is only allowed at top level");
                 } else {
                     let _ub = xa_type_unique_base(expr);
@@ -3039,6 +3119,8 @@ pub fn xa_norm_sym_type(s: Val) -> Val {
         "sym"
     } else if (s == "slice") {
         "slice"
+    } else if (s == "strbuf") {
+        "strbuf"
     } else if ((s == "f64-vec") ||
         (s == "i64-vec") ||
         (s == "f32-vec") ||
@@ -3407,19 +3489,25 @@ pub fn xa_typ_builtin_ret_fix(hname: Val, argc: Val) -> Val {
             0
         }
     } else if (argc == 1) {
-        if al_truthy(xa_str_in(hname, "fx-", "string-length", "char-code", "length", "vec-len", "len", "map-len", "pvec-len", "slice-len", "f64-vec-len", "i64-vec-len", "f32-vec-len", "i32-vec-len", "u8-vec-len", "u8-vec-sum")) {
+        if al_truthy(xa_str_in(hname, "fx-", "string-length", "char-code", "length", "vec-len", "len", "map-len", "pvec-len", "slice-len", "f64-vec-len", "i64-vec-len", "f32-vec-len", "i32-vec-len", "u8-vec-len", "u8-vec-sum", "strbuf-len", "ffi-alloc-buf")) {
             1
         } else {
             0
         }
     } else if (argc == 2) {
-        if al_truthy(xa_str_in(hname, "fx-", "fx+", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "slice-ref", "i32-vec-ref", "u8-vec-ref", "ffi-ptr-add", "ffi-read-i64")) {
+        if al_truthy(xa_str_in(hname, "fx-", "fx+", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "slice-ref", "i32-vec-ref", "u8-vec-ref", "ffi-ptr-add", "ffi-read-i64", "ffi-read-u8")) {
             1
         } else {
             0
         }
     } else if (argc == 3) {
-        if al_truthy(xa_str_in(hname, "string-find", "bytes-find-byte", "u8-vec-find", "ffi-write-bytes")) {
+        if al_truthy(xa_str_in(hname, "string-find", "bytes-find-byte", "u8-vec-find", "ffi-write-bytes", "bytes-find-json-special", "bytes-skip-json-ws", "sys-fd-read-ptr", "sys-fd-read-exact-ptr", "sys-fd-write-ptr", "ffi-memcpy", "ffi-memset", "ffi-write-f64-vec", "ffi-write-i64-vec")) {
+            1
+        } else {
+            0
+        }
+    } else if (argc == 4) {
+        if al_truthy(xa_str_in(hname, "bytes-find-byte-in", "sys-fd-write-bytes")) {
             1
         } else {
             0
@@ -3431,8 +3519,10 @@ pub fn xa_typ_builtin_ret_fix(hname: Val, argc: Val) -> Val {
 
 /// Builtin gradual-type return table partition for boolean (`"bool"`) predicates and comparisons by arity.
 pub fn xa_typ_builtin_ret_bool(hname: Val, argc: Val) -> Val {
-    if (argc == 1) {
-        if al_truthy(xa_str_in(hname, "null", "not", "pairp", "numberp", "stringp", "symbolp", "vecp", "pvecp", "mapp", "pidp", "slicep", "f64p", "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp", "functionp", "futurep", "unix-close", "ffi-ptr-null?", "shm-ring-close")) {
+    if ((argc == 3) && (hname == "bytes-span-eq")) {
+        "bool"
+    } else if (argc == 1) {
+        if al_truthy(xa_str_in(hname, "null", "not", "pairp", "numberp", "stringp", "symbolp", "vecp", "pvecp", "mapp", "pidp", "slicep", "f64p", "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp", "strbufp", "functionp", "futurep", "unix-close", "ffi-ptr-null?", "shm-ring-close")) {
             "bool"
         } else {
             0
@@ -3453,7 +3543,7 @@ pub fn xa_typ_builtin_ret_str(hname: Val, argc: Val) -> Val {
     if al_truthy(xa_str_in(hname, "string-append", "cat")) {
         "str"
     } else if (argc == 1) {
-        if al_truthy(xa_str_in(hname, "string-downcase", "number-to-string", "sha256", "symbol-to-string", "slice-to-string", "f64->str", "bytes-concat", "str", "mmap-file")) {
+        if al_truthy(xa_str_in(hname, "string-downcase", "number-to-string", "sha256", "symbol-to-string", "slice-to-string", "f64->str", "bytes-concat", "str", "mmap-file", "strbuf-to-str")) {
             "str"
         } else {
             0
@@ -3488,13 +3578,18 @@ pub fn xa_typ_builtin_ret(hname: Val, argc: Val) -> Val {
             let sr = xa_typ_builtin_ret_str(hname, argc);
             if (!(sr == 0)) {
                 sr
+            } else if (((argc == 1) && al_truthy(xa_str_in(hname, "strbuf-new", "strbuf-clear!"))) ||
+                al_truthy(xa_strbuf_update_p(hname, argc))) {
+                "strbuf"
             } else if (((argc == 1) && al_truthy(xa_str_in(hname, "f64", "f64sqrt", "f64-vec-sum", "f32-vec-sum"))) ||
                 ((argc == 2) &&
                     al_truthy(xa_str_in(hname, "f64+", "f64-", "f64*", "f64/", "f64-vec-ref", "f64-vec-dot", "f32-vec-ref", "f32-vec-dot", "ffi-read-f64")))) {
                 "f64"
             } else if (((argc == 1) && (hname == "f64-vec-from-list")) ||
                 ((argc == 2) && al_truthy(xa_str_in(hname, "f64-vec-add", "f64-vec-mul", "f64-vec-scale"))) ||
-                ((argc == 3) && al_truthy(xa_str_in(hname, "f64-vec-axpy", "f64-vec-set")))) {
+                ((argc == 2) && (hname == "ffi-read-f64-vec")) ||
+                ((argc == 3) &&
+                    al_truthy(xa_str_in(hname, "f64-vec-axpy", "f64-vec-set", "ffi-read-f64-vec-into!")))) {
                 "f64-vec"
             } else if (((argc == 1) && (hname == "f32-vec-from-list")) ||
                 ((argc == 2) && al_truthy(xa_str_in(hname, "f32-vec-make", "f32-vec-add", "f32-vec-scale"))) ||
@@ -3502,6 +3597,7 @@ pub fn xa_typ_builtin_ret(hname: Val, argc: Val) -> Val {
                 "f32-vec"
             } else if (((argc == 2) && (hname == "i64-vec-make")) ||
                 ((argc == 1) && (hname == "i64-vec-from-list")) ||
+                ((argc == 2) && (hname == "ffi-read-i64-vec")) ||
                 ((argc == 3) && (hname == "i64-vec-set"))) {
                 "i64-vec"
             } else if (((argc == 1) && (hname == "i32-vec-from-list")) ||
@@ -3509,7 +3605,8 @@ pub fn xa_typ_builtin_ret(hname: Val, argc: Val) -> Val {
                 ((argc == 3) && (hname == "i32-vec-set"))) {
                 "i32-vec"
             } else if (((argc == 1) && (hname == "u8-vec-from-list")) ||
-                ((argc == 2) && al_truthy(xa_str_in(hname, "u8-vec-make", "ffi-read-bytes"))) ||
+                ((argc == 2) &&
+                    al_truthy(xa_str_in(hname, "u8-vec-make", "ffi-read-bytes", "sys-fd-read-bytes"))) ||
                 ((argc == 3) && (hname == "u8-vec-set"))) {
                 "u8-vec"
             } else if ((argc == 2) && (hname == "ffi-read-cstr")) {
@@ -18037,16 +18134,30 @@ pub fn xa_tr_chk_complete(recs: Val, seen: Val, tdisp: Val, tydisp: Val) -> Val 
     }
 }
 
-/// Registers each lowered impl method under its `(trait, type, method)` dispatch key.
+/// Rejects two distinct `(trait, type, method)` triples that sanitize to one `__xat_impl_` name. Sanitizing
+/// every character outside `[a-z0-9]` to `_` is not injective, so `(impl (Ord A-B) ...)` and `(impl (Ord A_B) ...)`
+/// both lower to `__xat_impl_ord_a_b_cmp`; without this guard the later generated `def` silently answers both
+/// dispatch sites while the evaluator, which binds impl methods per type, still answers correctly.
+pub fn xa_tr_chk_impl_name_uniq(mangled: Val, owner: Val, ctx: Val) -> Val {
+    let prev = xa_avl_get(concat("mn:", mangled), ctx);
+    if (prev.is_none() || (tail(prev) == owner)) {
+        xa_avl_put(concat("mn:", mangled), owner, ctx)
+    } else {
+        panic!("{}", concat("Impl error: trait impl methods ", concat(tail(prev), concat(" and ", concat(owner, concat(" both generate ", concat(mangled, "; rename one so the generated names stay distinct")))))));
+    }
+}
+
+/// Binds each of a trait's methods for one impl target to its generated helper name, checking first that no
+/// other impl method already claims that name.
 pub fn xa_tr_reg_impl_methods(recs: Val, tlow: Val, tylow: Val, ctx: Val) -> Val {
     if recs.is_none() {
         ctx
     } else {
-        xa_tr_reg_impl_methods(tail(recs), tlow, tylow, xa_avl_put(
-            concat("im:", concat(tlow, concat("|", concat(tylow, concat("|", nth(0, head(recs))))))),
-            xa_tr_impl_name(tlow, tylow, nth(0, head(recs))),
-            ctx
-        ))
+        let m = nth(0, head(recs));
+        let owner = concat(tlow, concat("|", concat(tylow, concat("|", m))));
+        let mangled = xa_tr_impl_name(tlow, tylow, m);
+        let ctx1 = xa_tr_chk_impl_name_uniq(mangled, owner, ctx);
+        xa_tr_reg_impl_methods(tail(recs), tlow, tylow, xa_avl_put(concat("im:", owner), mangled, ctx1))
     }
 }
 
@@ -22974,7 +23085,18 @@ pub fn xa_op_required_cap(hname0: Val) -> Val {
                     (nm == "ffi-read-i64") ||
                     (nm == "ffi-write-i64") ||
                     (nm == "ffi-read-f64") ||
-                    (nm == "ffi-write-f64")) {
+                    (nm == "ffi-write-f64") ||
+                    (nm == "ffi-alloc-buf") ||
+                    (nm == "ffi-free-buf") ||
+                    (nm == "ffi-read-u8") ||
+                    (nm == "ffi-write-u8") ||
+                    (nm == "ffi-memcpy") ||
+                    (nm == "ffi-memset") ||
+                    (nm == "ffi-read-f64-vec") ||
+                    (nm == "ffi-read-f64-vec-into!") ||
+                    (nm == "ffi-write-f64-vec") ||
+                    (nm == "ffi-read-i64-vec") ||
+                    (nm == "ffi-write-i64-vec")) {
                     "ffi"
                 } else {
                     None
@@ -23024,8 +23146,13 @@ pub fn xa_op_required_cap(hname0: Val) -> Val {
                 }
             }
             115 => {
-                if ((nm == "sys-argv") || (nm == "sys-time-ns")) {
+                if ((nm == "sys-argv") ||
+                    (nm == "sys-time-ns") ||
+                    (nm == "sys-fd-read-bytes") ||
+                    (nm == "sys-fd-write-bytes")) {
                     "io"
+                } else if ((nm == "sys-fd-read-ptr") || (nm == "sys-fd-read-exact-ptr") || (nm == "sys-fd-write-ptr")) {
+                    "io+ffi"
                 } else if ((nm == "sys-stat") ||
                     (nm == "sys-readdir") ||
                     (nm == "sys-lstat") ||
@@ -23108,6 +23235,12 @@ pub fn xa_cap_allowed_p(reqcap: String, allowed_list: XaCompAnaStrList) -> bool 
         al_or(xa_str_in_list_p("fs", allowed_list), || xa_str_in_list_p("fs-rw", allowed_list))
     } else if (reqcap == "fs-rw") {
         xa_str_in_list_p("fs", allowed_list)
+    } else if (reqcap == "io+ffi") {
+        if al_truthy(xa_str_in_list_p("io", allowed_list)) {
+            xa_str_in_list_p("ffi", allowed_list)
+        } else {
+            None
+        }
     } else {
         if (reqcap == "fs") {
             if al_truthy(xa_str_in_list_p("fs-ro", allowed_list)) {
@@ -23412,16 +23545,10 @@ pub fn xa_caps_from_deny_mask(deny_mask: Val) -> Val {
     xa_mask_to_caps((1023 & (1023 ^ deny_mask)))
 }
 
-/// Return the capability deny mask enforced on mod: the target's mask, plus ffi (bit 9, 512) for every build that is
-/// not a relocatable --out-obj (static ELF binaries contain no C ABI). `fxor` is Alien's bitwise inclusive OR
-/// (`fxxor` is exclusive OR), so bit 9 is set whether or not the target already denies it.
+/// Return the target-level capability deny mask enforced on mod. Static zero-libc ELF builds allow PAL-backed
+/// `!ffi` raw-buffer/FD builtins (while `extern-c` / `export-c` remain strictly gated on `--out-obj` / `--lib`).
 pub fn xa_caps_eff_deny_mask(mod_: Val) -> Val {
-    let deny_mask = xa_tgt_caps_deny(xa_cmod_target_desc(mod_));
-    if al_truthy(xa_cmod_out_obj_p(mod_)) {
-        deny_mask
-    } else {
-        (deny_mask | 512)
-    }
+    xa_tgt_caps_deny(xa_cmod_target_desc(mod_))
 }
 
 /// Module-level static `--caps`, target-denied capability, and FFI validation gate. Target denial walks every function
@@ -25424,6 +25551,18 @@ pub fn xa_typ_builtin_vec3_arg(hn: Val, argc: Val, idx: Val) -> Val {
     }
 }
 
+/// Recognize the arity of each strbuf append for typing and ownership transfer.
+pub fn xa_strbuf_update_p(hn: Val, argc: Val) -> Val {
+    al_or(
+        if (argc == 2) {
+            xa_str_in(hn, "strbuf-push-byte!", "strbuf-push-str!", "strbuf-push-i64!")
+        } else {
+            None
+        },
+        || ((argc == 4) && (hn == "strbuf-push-slice!"))
+    )
+}
+
 /// Filters builtin signatures by initial byte before checking arity and argument position.
 pub fn xa_typ_builtin_arg_type(hn: Val, argc: Val, idx: Val) -> Val {
     if (hn.len() == 0) {
@@ -25502,7 +25641,34 @@ pub fn xa_typ_builtin_arg_type(hn: Val, argc: Val, idx: Val) -> Val {
                 }
             }
             98 | 99 | 104 | 110 | 115 | 116 => {
-                if (al_truthy(xa_str_in(hn, "string-append", "cat")) ||
+                if ((argc == 1) && (hn == "strbuf-new")) {
+                    1
+                } else if ((argc == 1) && al_truthy(xa_str_in(hn, "strbuf-to-str", "strbuf-len", "strbuf-clear!"))) {
+                    "strbuf"
+                } else if al_truthy(xa_strbuf_update_p(hn, argc)) {
+                    if (idx == 0) {
+                        "strbuf"
+                    } else if (hn == "strbuf-push-i64!") {
+                        0
+                    } else if ((idx == 1) && al_truthy(xa_str_in(hn, "strbuf-push-str!", "strbuf-push-slice!"))) {
+                        "str"
+                    } else {
+                        1
+                    }
+                } else if (((argc == 4) && (hn == "bytes-find-byte-in")) ||
+                    ((argc == 3) && al_truthy(xa_str_in(hn, "bytes-find-json-special", "bytes-skip-json-ws")))) {
+                    if (idx == 0) {
+                        "str"
+                    } else {
+                        1
+                    }
+                } else if ((argc == 3) && (hn == "bytes-span-eq")) {
+                    if (idx == 1) {
+                        1
+                    } else {
+                        "str"
+                    }
+                } else if (al_truthy(xa_str_in(hn, "string-append", "cat")) ||
                     ((argc == 2) && (hn == "hmac-sha256")) ||
                     ((argc == 1) &&
                         al_truthy(xa_str_in(hn, "string-length", "string-downcase", "string-to-symbol", "sha256", "try-parse-lisp")))) {
@@ -26477,15 +26643,19 @@ pub fn xa_gtyp_fmt_eff(eff: Val) -> Val {
 /// closed `("eff" mask ())`, and an effect variable resolves through `tmap` so an instantiated
 /// effect-parameterized type substitutes the effect its use site supplied, else it stays rigid.
 pub fn xa_gtyp_eff_term(x: Val, tmap: Val) -> Val {
-    let nm = xa_eff_token_name(x);
-    if al_eq(nm, sym("cap")) {
-        xa_parse_fn_type_eff(x, None, None)
+    if al_truthy(xa_eff_list_targ_p(x)) {
+        xa_gtyp_subst_eff(xa_parse_fn_type_eff(x, None, None), tmap)
     } else {
-        let hit = xa_avl_get(concat("!", nm), tmap);
-        if ((!hit.is_none()) && pairp(tail(hit)) && (head(tail(hit)) == "eff")) {
-            tail(hit)
+        let nm = xa_eff_token_name(x);
+        if al_eq(nm, sym("cap")) {
+            xa_parse_fn_type_eff(x, None, None)
         } else {
-            vec!["eff", 0, vec![nm]]
+            let hit = xa_avl_get(concat("!", nm), tmap);
+            if ((!hit.is_none()) && pairp(tail(hit)) && (head(tail(hit)) == "eff")) {
+                tail(hit)
+            } else {
+                vec!["eff", 0, vec![nm]]
+            }
         }
     }
 }
@@ -26548,7 +26718,11 @@ pub fn xa_gtyp_chk_targ_kinds(hs: Val, params: Val, args: Val) -> Val {
         let p = (if pairp(params) { head(params) } else { None });
         let pstr = (if stringp(p) { p } else { "" });
         let want_eff = ((pstr.len() > 0) && (al_at(pstr, 0) == 33));
-        let got = xa_eff_token_name(head(args));
+        let got = if al_truthy(xa_eff_list_targ_p(head(args))) {
+            sym("cap")
+        } else {
+            xa_eff_token_name(head(args))
+        };
         if (al_truthy(want_eff) && got.is_none()) {
             xa_gtyp_kind_err(hs, pstr, head(args), true)
         } else if (want_eff.is_none() && (!got.is_none())) {
@@ -26568,6 +26742,8 @@ pub fn xa_gtyp_raw_eval(rawt: Val, tmap: Val, st0: Val, kstk: Val) -> Val {
         xa_gtyp_raw_cont("i64", tmap, st0, kstk)
     } else if (!xa_eff_token_name(rawt).is_none()) {
         let _evn = xa_gtyp_chk_eff_var_name(xa_eff_token_name(rawt));
+        xa_gtyp_raw_cont(xa_gtyp_eff_term(rawt, tmap), tmap, st0, kstk)
+    } else if al_truthy(xa_eff_list_targ_p(rawt)) {
         xa_gtyp_raw_cont(xa_gtyp_eff_term(rawt, tmap), tmap, st0, kstk)
     } else if (!xa_vecn_parse(rawt).is_none()) {
         let pr = xa_vecn_parse(rawt);
@@ -27906,7 +28082,7 @@ pub fn xa_gtyp_unify_loop_n(stk: Val, subst: Val, n0: Val) -> Val {
         let t1 = xa_gtyp_deref(head(pr), subst);
         let t2 = xa_gtyp_deref(tail(pr), subst);
         if al_eq(t1, sym("xa-gtyp-inv-recheck")) {
-            if al_truthy(xa_gtyp_inv_args_ok_p(nth(0, t2), nth(1, t2), nth(2, t2), subst)) {
+            if al_truthy(xa_gtyp_inv_args_ok_p(nth(0, t2), nth(1, t2), nth(2, t2), nth(3, t2), subst, 0)) {
                 xa_gtyp_unify_loop_n(rem, subst, n)
             } else {
                 cons(None, subst)
@@ -28120,8 +28296,8 @@ pub fn xa_gtyp_unify_loop_n(stk: Val, subst: Val, n0: Val) -> Val {
             ((head(t2) == "g") || (head(t2) == "m"))) {
             if ((nth(1, t1) == nth(1, t2)) && (xa_list_len(nth(2, t1)) == xa_list_len(nth(2, t2)))) {
                 let mode = xa_gtyp_inv_mode(nth(1, t1));
-                if al_truthy(xa_gtyp_inv_args_ok_p(mode, nth(2, t1), nth(2, t2), subst)) {
-                    xa_gtyp_unify_loop_n(xa_gtyp_push_pairs(nth(2, t1), nth(2, t2), xa_gtyp_inv_recheck_push(mode, nth(2, t1), nth(2, t2), subst, rem)), subst, n)
+                if al_truthy(xa_gtyp_inv_args_ok_p(nth(1, t1), mode, nth(2, t1), nth(2, t2), subst, 0)) {
+                    xa_gtyp_unify_loop_n(xa_gtyp_push_pairs(nth(2, t1), nth(2, t2), xa_gtyp_inv_recheck_push(nth(1, t1), mode, nth(2, t1), nth(2, t2), subst, rem)), subst, n)
                 } else {
                     cons(None, subst)
                 }
@@ -28342,14 +28518,25 @@ pub fn xa_gtyp_inv_eq_loop(stk: Val, subst: Val) -> Val {
 }
 
 /// Variance of a container's type arguments: `strict` structural equality for `(pid M)` message protocols,
-/// `cov` for immutable `list`/`vec` elements, and the closed-union guard for every other container.
+/// `cov` for immutable `list`/`vec`/`pvec` elements, and the closed-union guard for every other container.
 pub fn xa_gtyp_inv_mode(name: Val) -> Val {
     if (name == "pid") {
         sym("strict")
-    } else if ((name == "list") || (name == "vec")) {
+    } else if ((name == "list") || (name == "vec") || (name == "pvec")) {
         sym("cov")
     } else {
         sym("inv")
+    }
+}
+
+/// Variance of one type-argument position of an `inv` container: a persistent `(map K V)` value widens like an
+/// immutable list element, so `(map str i64)` flows into `(map str (or i64 str))`, while the key stays invariant
+/// and keeps the re-check that rejects `(map a a)` against a map whose key and value types differ.
+pub fn xa_gtyp_inv_mode_at(name: Val, mode: Val, idx: Val) -> Val {
+    if (al_eq(mode, sym("inv")) && (name == "map") && (idx == 1)) {
+        sym("cov")
+    } else {
+        mode
     }
 }
 
@@ -28364,12 +28551,12 @@ pub fn xa_gtyp_inv_arg_mode_ok_p(mode: Val, a: Val, b: Val, subst: Val) -> Val {
     }
 }
 
-/// Applies the container's variance across two parallel type-argument lists.
-pub fn xa_gtyp_inv_args_ok_p(mode: Val, as_: Val, bs: Val, subst: Val) -> Val {
+/// Applies the container's variance across two parallel type-argument lists, position by position.
+pub fn xa_gtyp_inv_args_ok_p(name: Val, mode: Val, as_: Val, bs: Val, subst: Val, idx: Val) -> Val {
     if (as_.is_none() || bs.is_none()) {
         true
-    } else if al_truthy(xa_gtyp_inv_arg_mode_ok_p(mode, head(as_), head(bs), subst)) {
-        xa_gtyp_inv_args_ok_p(mode, tail(as_), tail(bs), subst)
+    } else if al_truthy(xa_gtyp_inv_arg_mode_ok_p(xa_gtyp_inv_mode_at(name, mode, idx), head(as_), head(bs), subst)) {
+        xa_gtyp_inv_args_ok_p(name, mode, tail(as_), tail(bs), subst, (idx + 1))
     } else {
         None
     }
@@ -28381,11 +28568,11 @@ pub fn xa_gtyp_inv_args_ok_p(mode: Val, as_: Val, bs: Val, subst: Val) -> Val {
 /// the other; the re-check rejects that. `strict` (`(pid M)`) always re-checks, since its structural equality
 /// treats variables at any depth as wildcards, and `inv` re-checks only when a top-level argument was still open
 /// (otherwise the guard's verdict is final). `cov` element positions need none.
-pub fn xa_gtyp_inv_recheck_push(mode: Val, as_: Val, bs: Val, subst: Val, rem: Val) -> Val {
+pub fn xa_gtyp_inv_recheck_push(name: Val, mode: Val, as_: Val, bs: Val, subst: Val, rem: Val) -> Val {
     if (al_eq(mode, sym("strict")) ||
         (al_eq(mode, sym("inv")) &&
             (al_truthy(xa_gtyp_any_open_uv_p(as_, subst)) || al_truthy(xa_gtyp_any_open_uv_p(bs, subst))))) {
-        cons(cons(sym("xa-gtyp-inv-recheck"), vec![mode, as_, bs]), rem)
+        cons(cons(sym("xa-gtyp-inv-recheck"), vec![name, mode, as_, bs]), rem)
     } else {
         rem
     }
@@ -29162,6 +29349,8 @@ pub fn xa_gtyp_pred_kind_must_p(bn: Val, k: Val) -> Val {
         (k == "sym")
     } else if (bn == "slicep") {
         (k == "slice")
+    } else if (bn == "strbufp") {
+        (k == "strbuf")
     } else if (bn == "pidp") {
         (k == "pid")
     } else if (bn == "pairp") {
@@ -29386,16 +29575,20 @@ pub fn xa_gtyp_vn_pred_match_p(bn: Val, inner: Val) -> Val {
 /// (`len`, `f64-vec-len`, `vec-len`, ...) only reads its argument, so a truthy result says nothing about
 /// the argument's type and must never narrow it (least of all to the bottom type `"__err__"`).
 pub fn xa_gtyp_narrow_pred_bn_p(bn: Val) -> Val {
-    al_or(
-        xa_str_in(bn, "stringp", "f64p", "numberp", "symbolp", "slicep", "pidp"),
-        || al_or(
-            xa_str_in(bn, "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp"),
+    if (bn == "strbufp") {
+        true
+    } else {
+        al_or(
+            xa_str_in(bn, "stringp", "f64p", "numberp", "symbolp", "slicep", "pidp"),
             || al_or(
-                xa_str_in(bn, "pvecp", "mapp", "pairp", "functionp", "futurep"),
-                || xa_str_in(bn, "vecp", "__xa_plain_vec_p")
+                xa_str_in(bn, "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp"),
+                || al_or(
+                    xa_str_in(bn, "pvecp", "mapp", "pairp", "functionp", "futurep"),
+                    || xa_str_in(bn, "vecp", "__xa_plain_vec_p")
+                )
             )
         )
-    )
+    }
 }
 
 /// Narrows a local variable's type `cur` when a 1-arg builtin predicate `bn` holds (`truth=t`) or fails (`truth=nil` on `(? T)`
@@ -29421,6 +29614,7 @@ pub fn xa_gtyp_narrow_pred_type(bn: Val, cur: Val, truth: Val) -> Val {
                 ((bn == "numberp") && (inner == "i64")) ||
                 ((bn == "symbolp") && (inner == "sym")) ||
                 ((bn == "slicep") && (inner == "slice")) ||
+                ((bn == "strbufp") && (inner == "strbuf")) ||
                 ((bn == "pidp") &&
                     ((inner == "pid") || (pairp(inner) && (head(inner) == "g") && (nth(1, inner) == "pid")))) ||
                 al_truthy(xa_gtyp_vn_pred_match_p(bn, inner)) ||
@@ -29485,6 +29679,12 @@ pub fn xa_gtyp_narrow_pred_type(bn: Val, cur: Val, truth: Val) -> Val {
     } else if (bn == "slicep") {
         if al_truthy(xa_gtyp_narrow_scalar_ok_p(inner, "slice")) {
             cons(true, "slice")
+        } else {
+            cons(true, "__err__")
+        }
+    } else if (bn == "strbufp") {
+        if al_truthy(xa_gtyp_narrow_scalar_ok_p(inner, "strbuf")) {
+            cons(true, "strbuf")
         } else {
             cons(true, "__err__")
         }
@@ -36935,6 +37135,8 @@ pub fn xa_inline_type_guard_base(vsym: Val, pt: Val, st0: Val) -> Val {
         vec![sym("__xa_b_mapp"), vsym]
     } else if (pt == "slice") {
         vec![sym("__xa_b_slicep"), vsym]
+    } else if (pt == "strbuf") {
+        vec![sym("__xa_b_strbufp"), vsym]
     } else if (pt == "pid") {
         vec![sym("__xa_b_pidp"), vsym]
     } else if (pt == "future") {
@@ -50117,7 +50319,7 @@ pub fn xa_o2_function_single_ret_p(callee: Val, funs: Val, globs: Val, retcnts: 
 /// Maps one capability name to its bitmask (`io`=1, `fs-ro`=2, `fs-rw`=4, `fs`=6, `net`=8, `exec`=16,
 /// `actors`=32, `jit`=64, `try`=128, `dyn`=256, `ffi`=512).
 pub fn xa_cap_one_mask(c: Val) -> Val {
-    xa_str_case(c, "io"(1), "fs-ro"(2), "fs-rw"(4), "fs"(6), "net"(8), "exec"(16), "actors"(32), "jit"(64), "try"(128), "dyn"(256), "ffi"(512), t(0))
+    xa_str_case(c, "io"(1), "fs-ro"(2), "fs-rw"(4), "fs"(6), "net"(8), "exec"(16), "actors"(32), "jit"(64), "try"(128), "dyn"(256), "ffi"(512), "io+ffi"(513), t(0))
 }
 
 /// Folds a list of capability names into a combined capability bitmask.
@@ -53953,7 +54155,7 @@ pub fn xa_uq_join_vals(v1: Val, v2: Val) -> Val {
 
 /// Unary read-only builtins (predicates, lengths, sums) that borrow a `!T` argument without consuming ownership.
 pub fn xa_uq_ro_1arg_p(hn: Val) -> Val {
-    xa_str_in(hn, "null", "not", "pairp", "symbolp", "stringp", "numberp", "functionp", "futurep", "vecp", "pvecp", "__xa_plain_vec_p", "mapp", "pidp", "slicep", "f64p", "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp", "len", "length", "vec-len", "i64-vec-len", "f64-vec-len", "f32-vec-len", "i32-vec-len", "u8-vec-len", "map-len", "map-keys", "i64-vec-sum", "f64-vec-sum", "f32-vec-sum", "i32-vec-sum", "u8-vec-sum")
+    xa_str_in(hn, "null", "not", "pairp", "symbolp", "stringp", "numberp", "functionp", "futurep", "vecp", "pvecp", "__xa_plain_vec_p", "mapp", "pidp", "slicep", "f64p", "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp", "len", "length", "vec-len", "i64-vec-len", "f64-vec-len", "f32-vec-len", "i32-vec-len", "u8-vec-len", "map-len", "map-keys", "strbuf-len", "strbuf-to-str", "strbufp", "i64-vec-sum", "f64-vec-sum", "f32-vec-sum", "i32-vec-sum", "u8-vec-sum")
 }
 
 /// Binary read-only builtins (indexing, map lookups, equality, dot products) that borrow `!T` arguments
@@ -53965,7 +54167,9 @@ pub fn xa_uq_ro_2arg_p(hn: Val) -> Val {
 /// Maps fresh-allocating container constructors (`vec`, `make-map`, `*-vec-make`/`from-list`/`add`/`scale`)
 /// to their `!T` base type.
 pub fn xa_uq_fresh_prod_type(hn: Val, argc: Val) -> Val {
-    if al_truthy(xa_str_in(hn, "vec", "__xa_par_vec")) {
+    if ((argc == 1) && (hn == "strbuf-new")) {
+        "strbuf"
+    } else if al_truthy(xa_str_in(hn, "vec", "__xa_par_vec")) {
         "vec"
     } else if (al_truthy(xa_str_in(hn, "make-map", "map")) && (argc == 0)) {
         "map"
@@ -54001,7 +54205,7 @@ pub fn xa_uq_fresh_ro_p(hn: Val, argc: Val) -> Val {
 pub fn xa_uq_upd_result_base(hn: Val, vbase: Val) -> Val {
     if (hn == "i64-vec-set") {
         "i64-vec"
-    } else if ((hn == "f64-vec-set") || (hn == "f64-vec-axpy")) {
+    } else if ((hn == "f64-vec-set") || (hn == "f64-vec-axpy") || (hn == "ffi-read-f64-vec-into!")) {
         "f64-vec"
     } else if (hn == "f32-vec-set") {
         "f32-vec"
@@ -54021,7 +54225,9 @@ pub fn xa_uq_upd_result_base(hn: Val, vbase: Val) -> Val {
 /// Returns the argument index of the consumed container target for an in-place updater (`2` for
 /// `f64-vec-axpy`, `0` for `*-set`/`put`/`del`, else `-1`).
 pub fn xa_uq_upd_target_idx(hn: Val, argc: Val) -> Val {
-    if ((argc == 3) && (hn == "f64-vec-axpy")) {
+    if (al_truthy(xa_strbuf_update_p(hn, argc)) || ((argc == 1) && (hn == "strbuf-clear!"))) {
+        0
+    } else if ((argc == 3) && (hn == "f64-vec-axpy")) {
         2
     } else if (((argc == 3) &&
             ((hn == "put") ||
@@ -54032,7 +54238,8 @@ pub fn xa_uq_upd_target_idx(hn: Val, argc: Val) -> Val {
                 (hn == "i32-vec-set") ||
                 (hn == "u8-vec-set") ||
                 (hn == "u8-vec-copy-str") ||
-                (hn == "map-put"))) ||
+                (hn == "map-put") ||
+                (hn == "ffi-read-f64-vec-into!"))) ||
         ((argc == 2) && ((hn == "map-del") || (hn == "del")))) {
         0
     } else {
