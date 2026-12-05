@@ -83,8 +83,9 @@
                     (case-rejects-p path obj (lam-src "xa-try" "(xa-try x)" "!try" "(!try !ffi !dyn)")
                       "function effect !ffi exceeds expected !try" sets)
                     (case-rejects-p path obj (lam-src "fx+" "(fx+ x)" "()" "(!ffi !dyn)") pure-lam sets)
+                    ;; An indirect foreign reference is rejected before lambda effect inference.
                     (case-rejects-p path obj (lam-src "fx+" "(funcall fx+ x)" "()" "(!ffi !dyn)")
-                      "function effect dynamic exceeds expected ()" sets)
+                      "extern-c fx+ is not a first-class function value" sets)
                     (case-rejects-p path obj (fn-src "print" "(print x)" "(!io)") "requires !ffi not in (!io)" sets)
                     (case-rejects-p path obj (fn-src "xa-try" "(xa-try x)" "(!try !dyn)")
                       "requires !ffi not in (!try !dyn)" sets)
