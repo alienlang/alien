@@ -713,6 +713,50 @@
     (rt/rt-free sess ids-h)
     r))
 
+;; Bypasses client configuration checks and verifies daemon-side wire errors.
+(def- test-daemon-validation! ((sess rt/RtSession)) (!io !fs !fs-ro !net !try)
+  (assert-err-contains "daemon zero cache capacity"
+                       (rt/rt-rpc sess "HYBRID_TBE_CREATE 4 2 0 f32 ram - -") "ERR_RANGE")
+  (assert-err-contains "daemon zero dimension"
+                       (rt/rt-rpc sess "HYBRID_TBE_CREATE 4 0 1 f32 ram - -") "ERR_RANGE")
+  (let* ((cfg (ht/make-hybridtbeconfig 4 2 1 'f32 'ram "-" "-"))
+         (table (assert-ok "daemon validation create" (hrt/hybrid-tbe-create! sess cfg))))
+    (assert-err-contains "daemon negative row ID" (fwd-err sess table (list -1) (list 0 1)) "ERR_RANGE")
+    (assert-err-contains "daemon row ID equals row count" (fwd-err sess table (list 4) (list 0 1)) "ERR_RANGE")
+    (assert-err-contains "unknown verb with live table"
+                         (rt/rt-rpc sess (cat "HYBRID_TBE_UNKNOWN " (str table))) "unknown HYBRID_TBE verb")
+    (assert-ok "daemon validation free" (hrt/hybrid-tbe-free! sess table))
+    (assert-err-contains "known verb with stale table" (hrt/hybrid-tbe-stats! sess table) "ERR_STALE_HANDLE")
+    (assert-err-contains "unknown verb with stale table"
+                         (rt/rt-rpc sess (cat "HYBRID_TBE_UNKNOWN " (str table))) "unknown HYBRID_TBE verb")
+    (assert-err-contains "unknown verb without arguments"
+                         (rt/rt-rpc sess "HYBRID_TBE_UNKNOWN") "unknown HYBRID_TBE verb"))
+  (print "  [OK] daemon validation and verb dispatch"))
+
+;; Checks every lane after a wide forward and a multi-block backward on CUDA.
+(def- test-wide-multi-block! ((sess rt/RtSession) (dtype sym)) (!io !fs !fs-ro !net !try)
+  (let* ((dim 129)
+         (rows 129)
+         (elems (fx* rows dim))
+         (cfg (ht/make-hybridtbeconfig rows dim rows dtype 'ram "-" "-"))
+         (table (assert-ok "wide create" (hrt/hybrid-tbe-create! sess cfg)))
+         (ids (upload-ids! sess (window-ids 0 rows '()) nil))
+         (offs (upload-offs! sess (window-ids 0 (fx+ rows 1) '()) nil))
+         (grad (assert-ok "wide upload gradient" (rt/rt-upload-f32 sess (f32-vec-make elems 1.0)))))
+    ;; One row per bag gives each row a unit gradient. Starting from zero,
+    ;; lr=0.25 and eps=1 produce -0.125 in every lane, exact in both dtypes.
+    (assert-eq "wide active rows" rows
+               (assert-ok "wide backward" (hrt/hybrid-tbe-bwd-adagrad! sess table ids offs 'sum grad 0.25 1.0)))
+    (let* ((out (assert-ok "wide forward" (hrt/hybrid-tbe-fwd! sess table ids offs 'sum)))
+           (values (assert-ok "wide download" (rt/rt-download-f32 sess out))))
+      (assert-f32-exact "wide forward after backward" (f32-vec-make elems -0.125) values)
+      (assert-ok "wide free output" (rt/rt-free sess out)))
+    (assert-ok "wide free gradient" (rt/rt-free sess grad))
+    (assert-ok "wide free offsets" (rt/rt-free sess offs))
+    (assert-ok "wide free IDs" (rt/rt-free sess ids))
+    (assert-ok "wide free table" (hrt/hybrid-tbe-free! sess table)))
+  (print (cat "  [OK] 129 lanes and 129 distinct rows " (str dtype))))
+
 ;; Builds one int8 QComms row: f32 scale followed by signed int8 bytes.
 (def pack-qcomms-u8-row ((buf !u8-vec) (row i64) (dim i64) (vals f32-vec) (off i64)) -> !u8-vec
   (let* ((scale (row-scale vals row dim 0 0.0))
@@ -762,13 +806,13 @@
                          vals rows dim (fx+ row 1))))
 
 ;; Runs the world-size-1 QComms event/self-copy check on the reserved CUDA device.
-(def test-qcomms! (sess port) (!io !fs !fs-ro !net !exec !try)
+(def test-qcomms! ((sess rt/RtSession) (port i64)) (!io !fs !fs-ro !net !exec !try)
   (work-log "QComms world-size-1 BF16/int8 event self-copy (CUDA only)")
-  (let ((init (xa-try (lambda ()
-                        (dist/dist-init! sess 1 0 1 "nccl" "127.0.0.1" port "hybrid-qcomms-w1" 20000)))))
-    (if (not (eq (at init 0) 'ok))
-      (print (cat "[SKIP] QComms world-size-1: NCCL init unavailable: " (str (at init 1))))
-      (let* ((pg (assert-ok "qcomms-init" (at init 1)))
+  (let* ((init (dist/dist-init! sess 1 0 1 "nccl" "127.0.0.1" port "hybrid-qcomms-w1" 20000))
+         (missing "dlopen(libnccl.so.2) failed: libnccl.so.2: cannot open shared object file: No such file or directory"))
+    (if (and (eq (car init) 'err) (fx>= (s/index-of (str (cdr init)) missing) 0))
+      (skip-log "QComms world-size-1" "libnccl.so.2")
+      (let* ((pg (assert-ok "qcomms-init" init))
              (pg-id (dist/distgroup-pg-id pg))
              (dim 16)
              (rows 4)
@@ -783,6 +827,12 @@
         (assert-err-contains "qcomms invalid split"
                              (hrt/hybrid-tbe-qcomms! sess pg-id 0 in-bf16 out-bf16 'bf16 dim 0 0 (list 1) splits)
                              "counts must span")
+        (let ((short-out (assert-ok "qcomms short output" (rt/rt-fill sess "bf16" dim 0.0))))
+          ;; Both splits span their slots, but the self-send and receive disagree.
+          (assert-err-contains "qcomms self schedule mismatch"
+                               (hrt/hybrid-tbe-qcomms! sess pg-id 0 in-bf16 short-out 'bf16 dim 0 0 splits (list 1))
+                               "ERR_DIST_SCHEDULE_MISMATCH")
+          (assert-ok "qcomms free short output" (rt/rt-free sess short-out)))
         (assert-ok "qcomms-bf16"
                    (hrt/hybrid-tbe-qcomms! sess pg-id 1 in-bf16 out-bf16 'bf16 dim wait-eid done-eid splits splits))
         (assert-ok "qcomms-done-sync" (cs/event-sync! sess done-eid))
@@ -826,8 +876,11 @@
 ;; Runs every gate for backend, reporting skips for unavailable pieces.
 (def run-gates! (sess backend tmpdir) (!io !fs !fs-ro !net !exec !try)
   (test-validation)
+  (test-daemon-validation! sess)
   (test-ram-parity! sess 'f32)
   (test-ram-parity! sess 'bf16)
+  (test-wide-multi-block! sess 'f32)
+  (test-wide-multi-block! sess 'bf16)
   (test-backed-parity! sess tmpdir 'f32 'ro)
   (test-backed-parity! sess tmpdir 'bf16 'ro)
   (test-backed-parity! sess tmpdir 'f32 'rw)
