@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 598 fns, 0 structs | 236 effectful]
+# [Alien pure view (python) | 600 fns, 0 structs | 236 effectful]
 # effects: sys-exec=65, io=3
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -4294,21 +4294,27 @@ def xac_run_built(opts: XacOpts, bin_path: str, tmp_bin: bool, used_backend: str
                 xac_safe_unlink(bin_path)
             return nrc
 
-# Compiler argv for an Apple --acr object: the AArch64 ACR object compiler (Mach-O, kqueue reactor, machine-level
-# pthread trampoline). iOS targets always build a library, like the stock object path.
+# Check whether --acr builds a relocatable object for the selected target (Apple Mach-O or Android ELF64).
+def xac_acr_obj_target_p(opts: XacOpts) -> bool:
+    return al_or(xac_apple_target_p(opts), lambda: xac_android_target_p(opts))
+
+# Object format named in --acr object diagnostics ("a Mach-O" on Apple, "an ELF64" on Android).
+def xac_acr_obj_kind(opts: XacOpts) -> str:
+    if al_truthy(xac_apple_target_p(opts)):
+        return "a Mach-O"
+    else:
+        return "an ELF64"
+
+# Compiler argv for an Apple or Android --acr object: the AArch64 ACR object compiler (Mach-O with the kqueue reactor on
+# Apple, ELF64 with the Linux epoll reactor and Bionic pthreads on aarch64-linux-android) or the tc-r15 x86-64 ACR
+# object compiler (x86-64-linux-android). iOS targets always build a library, like the stock object path.
 def xac_apple_acr_obj_argv(opts: XacOpts, compiler: str, obj_path: str) -> XacStrList:
-    r0 = reverse(
-        [
-            compiler,
-            "--call",
-            "xa-acr-compile-a64-obj-cli",
-            "--",
-            "--target",
-            xac_target_name(opts),
-            "--out-obj",
-            obj_path
-        ]
+    entry = (
+        "xa-acr-compile-x64-obj-cli"
+        if al_equal(xac_target_name(opts), "x86-64-linux-android")
+        else "xa-acr-compile-a64-obj-cli"
     )
+    r0 = reverse([compiler, "--call", entry, "--", "--target", xac_target_name(opts), "--out-obj", obj_path])
     r1 = xac_push_opt_flag(r0, "--lib", xac_effective_lib_p(opts))
     r2 = xac_push_opt_kv(r1, "--lib-prefix", opts.get("lib-prefix"))
     r2a = xac_push_opt_kv(r2, "--gc-size", opts.get("gc-size"))
@@ -4318,7 +4324,7 @@ def xac_apple_acr_obj_argv(opts: XacOpts, compiler: str, obj_path: str) -> XacSt
 
 # Build deterministic compiler argv for --out-obj compilation (and --link-* temp object emission).
 def xac_obj_compile_argv(opts: XacOpts, compiler: str, obj_path: str) -> XacStrList:
-    if (al_truthy(opts.get("acr")) and al_truthy(xac_apple_target_p(opts))):
+    if (al_truthy(opts.get("acr")) and al_truthy(xac_acr_obj_target_p(opts))):
         return xac_apple_acr_obj_argv(opts, compiler, obj_path)
     else:
         return xac_stock_obj_compile_argv(opts, compiler, obj_path)
@@ -11008,24 +11014,24 @@ def xac_acr_conflict_err(opts: XacOpts) -> Any:
             return cons("cli", "--no-actor-fastpath requires --acr (or --runtime acr)")
         else:
             return None
-    elif (al_truthy(xac_apple_target_p(opts)) and (not al_truthy(xac_obj_mode_p(opts)))):
+    elif (al_truthy(xac_acr_obj_target_p(opts)) and (not al_truthy(xac_obj_mode_p(opts)))):
         return cons(
             "compile",
-            ("--acr on " + opts.get("target") + " builds a Mach-O object: use --out-obj (or --link-*)")
+            ("--acr on " + opts.get("target") + " builds " + xac_acr_obj_kind(opts) + " object: use --out-obj (or --link-*)")
         )
-    elif (al_truthy(xac_apple_target_p(opts)) and
+    elif (al_truthy(xac_acr_obj_target_p(opts)) and
         (al_truthy(opts.get("acr-coop")) or al_truthy(opts.get("acr-rt-qos")))):
         return cons(
             "compile",
             ("--acr-coop and --acr-rt-qos are not supported for " + opts.get("target") + " ACR objects")
         )
-    elif (al_truthy(xac_apple_target_p(opts)) and
+    elif (al_truthy(xac_acr_obj_target_p(opts)) and
         ((not (opts.get("acr-workers") is None)) or al_truthy(opts.get("no-actor-fastpath")))):
         return cons(
             "cli",
             "--acr-workers / --no-actor-fastpath apply to --acr runs; set ALIEN_ACR_WORKERS in the host process"
         )
-    elif (al_truthy(xac_apple_target_p(opts)) and
+    elif (al_truthy(xac_acr_obj_target_p(opts)) and
         ((not (opts.get("manifest") is None)) or
             (not (opts.get("emit-header") is None)) or
             (not (opts.get("emit-modulemap") is None)) or
@@ -11035,18 +11041,18 @@ def xac_acr_conflict_err(opts: XacOpts) -> Any:
             "compile",
             ("--acr on " + opts.get("target") + " supports only --file, --lib, --lib-prefix, --gc-size and -O2 (emit headers with a stock" + " --out-obj build)")
         )
-    elif (al_truthy(xac_apple_target_p(opts)) and
+    elif (al_truthy(xac_acr_obj_target_p(opts)) and
         (al_truthy(opts.get("strict-types")) or al_truthy(opts.get("no-typecheck")))):
         return cons(
             "compile",
             ("--acr on " + opts.get("target") + " does not support --strict-types or --no-typecheck")
         )
-    elif ((not al_truthy(xac_apple_target_p(opts))) and (not al_truthy(xac_elf_exe_target_p(opts)))):
+    elif ((not al_truthy(xac_acr_obj_target_p(opts))) and (not al_truthy(xac_elf_exe_target_p(opts)))):
         return cons(
             "compile",
-            ("--acr is not supported on " + opts.get("target") + " (ACR targets: x86-64-linux, aarch64-linux, and Apple --out-obj objects)")
+            ("--acr is not supported on " + opts.get("target") + " (ACR targets: x86-64-linux, aarch64-linux, and Apple / Android --out-obj objects)")
         )
-    elif ((not al_truthy(xac_apple_target_p(opts))) and
+    elif ((not al_truthy(xac_acr_obj_target_p(opts))) and
         (al_truthy(xac_obj_mode_p(opts)) or al_truthy(opts.get("lib")))):
         return cons("compile", "--acr can only be used with ELF compilation (--file or --aln-manifest)")
     elif (al_truthy(opts.get("acr-coop")) and al_truthy(opts.get("o2"))):
