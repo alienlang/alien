@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_exp_pkg_test.aln -- Test runner for the lib/exp experimental package tier
-;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|crypto|wasm|archive|sat|sql|webauth]
+;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|crypto|wasm|archive|sat|sql|webauth|toml]
 ;;;   (default: all)
 ;;;   pkg   exp.json/exp.path/exp.jsonl and exp.sse/exp.jsonrpc suites (--caps none) + Lean 4 extraction of exp.path
 ;;;   fs    exp.fs_safe live suite and the round-18 exp.sh/exp.testkit fail-closed and env-order regressions
@@ -30,6 +30,9 @@
 ;;;   sat   exp.sat compile and certificate suite (--strict-types --caps none), also aarch64-linux -O2 under qemu-aarch64
 ;;;   sql   exp.sql relational engine suite (--strict-types --caps none; also aarch64-linux -O2 under qemu-aarch64)
 ;;;         and a zero-caps -O2 compile check of exp.sql.
+;;;   toml  exp.toml pure TOML v1.0.0 parser and canonical serializer suite (--strict-types --caps none), zero-caps
+;;;         module compile check, AArch64 -O2 under qemu-aarch64 ([SKIP] without it), and 1 MiB header + 20k lines
+;;;         linear-time DoS guard (tests/exp_toml_dos_time.aln, < 1 s).
 ;;; Every suite runs at -O1, -O2 and GC64K (-O1/-O2; os: the -O1 binary). [SKIP] lines printed by a suite
 ;;; (missing optional tools) are passed through and never counted as passes.
 
@@ -676,7 +679,6 @@
     (run-modes repo-dir alien "exp_archive 100 MiB tar.gz & zip bombs rejected in < 5 ms" "tests/exp_archive_bomb_time.aln"
       (list "--strict-types" "--caps" "io") "ARCHIVE_BOMB_OK" (list 'o1 'o2))))
 
-
 ;; Runs the strict zero-capability certificate suite on AArch64 when a runner is available.
 (def run-sat-a64 (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
   (let ((qemu (sh/find-qemu-aarch64)))
@@ -734,6 +736,37 @@
       (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
     (run-sql-a64 repo-dir alien tmp-dir)))
 
+;; Builds the exp.toml suite for AArch64 at -O2 and runs it under qemu-aarch64, or prints [SKIP] without qemu.
+(def run-toml-a64 (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
+  (let ((qemu (sh/find-qemu-aarch64)))
+    (if (null qemu)
+      (progn
+        (print "[SKIP] exp_toml aarch64 -O2: qemu-aarch64 not found")
+        tally)
+      (let* ((bin (sh/path-join tmp-dir "exp_toml_a64"))
+             (t1 (run-marker-check repo-dir "exp_toml build aarch64 -O2"
+                   (list alien "-O2" "--target" "aarch64-linux" "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file"
+                         "tests/exp_toml_test.aln" "--bin" bin)
+                   nil nil tally)))
+        (if (sh/file-p bin)
+          (run-marker-check repo-dir "exp_toml aarch64 -O2 (qemu-aarch64)" (list qemu bin "--call" "main") nil
+            "ALL_TESTS_PASSED" t1)
+          t1)))))
+
+;; Section toml: zero-caps compile check of exp.toml, pure TOML v1.0.0 suite in every mode and on AArch64,
+;; and the 1 MiB header + 20,000 lines linear-time DoS guard (< 1 s).
+(def run-toml (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
+  (->> tally
+    (run-marker-check repo-dir "exp.toml compiles with --caps none --strict-types -O2"
+      (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/exp/toml.aln"
+            "--bin" (sh/path-join tmp-dir "toml_core"))
+      nil nil)
+    (run-modes repo-dir alien "exp_toml --strict-types --caps none" "tests/exp_toml_test.aln"
+      (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
+    (run-toml-a64 repo-dir alien tmp-dir)
+    (run-modes repo-dir alien "exp_toml 1 MiB header + 20k lines in < 1 s" "tests/exp_toml_dos_time.aln"
+      (list "--strict-types" "--caps" "io") "TOML_DOS_OK" (list 'o1 'o2))))
+
 ;; Runs the selected experimental test section and returns the (pass . fail) tally.
 (def run-suite (repo-dir alien tmp-dir section) (!io !fs !exec)
   (let* ((all-p (equal section "all"))
@@ -751,8 +784,9 @@
          (t11 (if (or all-p (equal section "wasm")) (run-wasm repo-dir alien tmp-dir t10) t10))
          (t12 (if (or all-p (equal section "archive")) (run-archive repo-dir alien tmp-dir t11) t11))
          (t13 (if (or all-p (equal section "sat")) (run-sat repo-dir alien tmp-dir t12) t12))
-         (t14 (if (or all-p (equal section "sql")) (run-sql repo-dir alien tmp-dir t13) t13)))
-    (if (or all-p (equal section "webauth")) (run-webauth repo-dir alien tmp-dir t14) t14)))
+         (t14 (if (or all-p (equal section "sql")) (run-sql repo-dir alien tmp-dir t13) t13))
+         (t15 (if (or all-p (equal section "webauth")) (run-webauth repo-dir alien tmp-dir t14) t14)))
+    (if (or all-p (equal section "toml")) (run-toml repo-dir alien tmp-dir t15) t15)))
 
 ;; Entry point locating alien, running the requested exp suite section, cleaning up temp files, and printing the summary.
 (def xa-cli-main () (!io !fs !exec)
@@ -760,9 +794,9 @@
          (section (if (pairp args) (car args) "all"))
          (repo-dir (resolve-repo-dir)))
     (cond
-      ((not (member section (list "all" "pkg" "fs" "pure" "os" "fastpaths" "lsp" "prop" "regex" "deflate" "crypto" "wasm" "archive" "sat" "sql" "webauth")))
+      ((not (member section (list "all" "pkg" "fs" "pure" "os" "fastpaths" "lsp" "prop" "regex" "deflate" "crypto" "wasm" "archive" "sat" "sql" "webauth" "toml")))
        (progn
-         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|crypto|wasm|archive|sat|sql|webauth]")
+         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|crypto|wasm|archive|sat|sql|webauth|toml]")
          2))
       ((or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/exp_pkg_test.aln"))))
        (progn
