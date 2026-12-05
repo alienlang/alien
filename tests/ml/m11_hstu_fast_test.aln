@@ -341,6 +341,81 @@
       (print "  [OK] op-level and wire-level dense bias shape/dtype/code/length violations fail closed")
       t)))
 
+;; Returns xs with element idx replaced by val.
+(def list-set-at (xs idx val)
+  (list-set-loop xs idx val 0 nil))
+
+;; Tail-recursive worker for list-set-at.
+(def list-set-loop (xs idx val i acc)
+  (if (null xs)
+    (reverse acc)
+    (list-set-loop (cdr xs) idx val (fx+ i 1) (cons (if (fx= i idx) val (car xs)) acc))))
+
+;; Counts the non-finite entries of a host list.
+(def count-nonfinite (xs acc)
+  (if (null xs)
+    acc
+    (count-nonfinite (cdr xs) (if (num/f64-finite-p (num-to-f64 (car xs))) acc (fx+ acc 1)))))
+
+;; |x - y| where matching non-finite pairs (both NaN, or equal Inf) count as 0 and any other
+;; finite/non-finite mismatch counts as +Inf.
+(def nf-abs-diff (x y)
+  (let ((a (num-to-f64 x)) (b (num-to-f64 y)))
+    (cond
+      ((and (num/f64-finite-p a) (num/f64-finite-p b)) (f64-abs (f64- a b)))
+      ((and (num/f64-nan-p a) (num/f64-nan-p b)) 0.0)
+      ((and (num/f64-inf-p a) (num/f64-inf-p b) (f64= a b)) 0.0)
+      (t (num/f64-inf)))))
+
+;; Max nf-abs-diff over two equal-length lists.
+(def max-nf-diff (xs ys acc)
+  (if (null xs)
+    acc
+    (let ((d (nf-abs-diff (car xs) (car ys))))
+      (max-nf-diff (cdr xs) (cdr ys) (if (f64> d acc) d acc)))))
+
+;; Poisons token tok of one of Q/K/V/dO with +Inf on a causal dense-bias (1, 1, 40, 40) op whose
+;; diagonal tile spans 32 tokens, and checks the daemon leaves exactly the rows that can see the
+;; poison non-finite (same pattern and values as ml-eval-pure; want-o / want-g < 0 skip the exact count).
+(def check-causal-nonfinite! (sess which tok want-o want-g) (!io !fs !fs-ro !net !try)
+  (let* ((l 40) (h 1) (d 8) (max-s 40) (scale 0.3)
+         (qsh (list l h d))
+         (n (fx* (fx* l h) d))
+         (poison (lambda (xs tag) (if (equal which tag) (list-set-at xs (fx* tok d) (num/f64-inf)) xs)))
+         (q (ten/tensor-from-f32-list qsh (poison (det-list-loop 0 n 611 0.5 nil) "Q")))
+         (k (ten/tensor-from-f32-list qsh (poison (det-list-loop 0 n 613 0.5 nil) "K")))
+         (v (ten/tensor-from-f32-list qsh (poison (det-list-loop 0 n 617 0.5 nil) "V")))
+         (dout (ten/tensor-from-f32-list qsh (poison (det-list-loop 0 n 619 0.5 nil) "dO")))
+         (offs (ten/tensor-from-i64-list '(2) (list 0 l)))
+         (bias (ten/tensor-zeros (list 1 1 max-s max-s) 'f32))
+         (y (ops/t-hstu-attn q k v offs bias scale 0 t max-s))
+         (pk (ops/t-hstu-attn-bwd dout q k v offs bias scale 0 t max-s))
+         (got (run-lists! sess (list y pk)))
+         (po (ten/tensor-to-list (ten/ml-eval-pure y)))
+         (pg (ten/tensor-to-list (ten/ml-eval-pure pk)))
+         (nf-o (count-nonfinite (car got) 0))
+         (nf-g (count-nonfinite (car (cdr got)) 0))
+         (d-o (max-nf-diff (car got) po 0.0))
+         (d-g (max-nf-diff (car (cdr got)) pg 0.0)))
+    (assert-true (cat "causal +Inf " which " fwd non-finite count " (str nf-o) " == pure")
+                 (and (fx= nf-o (count-nonfinite po 0)) (or (fx< want-o 0) (fx= nf-o want-o))))
+    (assert-true (cat "causal +Inf " which " bwd non-finite count " (str nf-g) " == pure")
+                 (and (fx= nf-g (count-nonfinite pg 0)) (or (fx< want-g 0) (fx= nf-g want-g))))
+    (assert-true (cat "causal +Inf " which " finite entries match pure (fwd " (str d-o) ", bwd " (str d-g) ")")
+                 (not (or (f64> d-o 1.0e-5) (f64> d-g 1.0e-5))))
+    (print (cat "  [OK] dense causal +Inf in " which "[" (str tok) "]: O non-finite=" (str nf-o)
+                " bwd non-finite=" (str nf-g) " max |diff| fwd=" (str d-o) " bwd=" (str d-g)))
+    t))
+
+;; Regression for causal hermeticity of the dense-bias kernels (masked 0 * Inf must never form).
+(def test-causal-nonfinite! (sess) (!io !fs !fs-ro !net !try)
+  (print "M11-2c: dense-bias causal masking keeps unreachable non-finite tokens out")
+  (check-causal-nonfinite! sess "V" 39 1 17)
+  (check-causal-nonfinite! sess "K" 39 8 9)
+  (check-causal-nonfinite! sess "Q" 0 0 1)
+  (check-causal-nonfinite! sess "dO" 0 0 18)
+  t)
+
 ;; Sends one raw protocol line and returns the reply payload string (raises on transport errors).
 (def raw-line! (sess line) (!net !try)
   (assert-ok (cat "raw rpc " line) (rt/rt-raw-rpc sess line)))
@@ -649,17 +724,54 @@
     (check-jagged-case! sess "jagged(0,5,16,1,9) no-bias daemon offsets" cfg lens nil 'id nil t t)
     (check-jagged-case! sess "jagged(0,5,16,1,9) bias(1,1,S,S) daemon offsets" cfg lens b11 'id nil t t)
     ;; Segments longer than max_seq_len (truncated by the padded path): host offsets take the padded path;
-    ;; daemon offsets without a bias use the fused path times the truncation row mask.
+    ;; daemon offsets without a bias use the fused path with truncated rows zeroed by selection.
     (let* ((cfg8 (rec/make-hstucfg 32 2 8 8 2 8 t 1.0e-5))
            (long-lens '(10 0 3 8 12))
            (b8 (det-tensor '(1 1 8 8) 47 0.7)))
       (check-jagged-case! sess "jagged L_b>max_S (10,0,3,8,12) no-bias host offsets (padded)" cfg8 long-lens nil
                           'id nil nil nil)
       (check-jagged-case! sess "jagged L_b>max_S bias(1,1,S,S) host offsets (padded)" cfg8 long-lens b8 'id nil nil nil)
-      (check-jagged-case! sess "jagged L_b>max_S no-bias daemon offsets (fused + row mask)" cfg8 long-lens nil
+      (check-jagged-case! sess "jagged L_b>max_S no-bias daemon offsets (fused + row select)" cfg8 long-lens nil
                           'id nil t t)
-      (test-jagged-contract-edges! sess cfg8 b8))
+      (test-jagged-contract-edges! sess cfg8 b8)
+      (test-jagged-trunc-nonfinite! sess))
     t))
+
+;; Regression: a +Inf in a row the padded path truncates (position >= max_seq_len) must not reach the
+;; output, loss or parameter gradients on the daemon-offset no-bias fused path.
+(def test-jagged-trunc-nonfinite! (sess) (!io !fs !fs-ro !net !try)
+  (let* ((cfg (rec/make-hstucfg 16 2 4 4 2 8 t 1.0e-5))
+         (p0 (rec/init-hstu-stack cfg (ph/rng-key 3 7) "hstu" (map)))
+         (offs-h (ten/tensor-from-i64-list '(3) '(0 10 12)))
+         (offs-d (assert-ok "up trunc offs" (ex/ml-upload-tensor! sess offs-h)))
+         (jx (ten/tensor-from-f32-list '(12 16)
+                                       (list-set-at (det-list-loop 0 (fx* 12 16) 777 0.5 nil) (fx* 8 16) (num/f64-inf))))
+         (p (put p0 "x" jx))
+         (loss-fn (lambda (offs)
+                    (lambda (pm)
+                      (let ((y (rec/hstu-jagged-forward cfg pm "hstu" (get pm "x") offs nil nil)))
+                        (ops/t-mean (ops/t-mul y y) nil nil)))))
+         (vg-pad (ag/value-and-grad (loss-fn offs-h) p))
+         (vg-dev (ag/value-and-grad (loss-fn offs-d) p))
+         (pick (lambda (vg y)
+                 (list y (car vg) (get (cdr vg) "hstu.0.uvqk.w") (get (cdr vg) "hstu.0.norm1.w")
+                       (get (cdr vg) "hstu.1.out.w") (get (cdr vg) "x"))))
+         (r-pad (run-lists! sess (pick vg-pad (rec/hstu-jagged-forward cfg p "hstu" jx offs-h nil nil))))
+         (r-dev (run-lists! sess (pick vg-dev (rec/hstu-jagged-forward cfg p "hstu" jx offs-d nil nil))))
+         (_f (free-all! sess (list offs-d)))
+         (names '("out" "loss" "duvqk.w" "dnorm1.w" "dout.w" "dx")))
+    (trunc-check-loop names r-pad r-dev)
+    (print "  [OK] jagged daemon offsets: +Inf in truncated row 8 leaves out, loss and all grads finite (== padded)")
+    t))
+
+;; Asserts each pair of lists is all finite and within 1e-5 relative of the padded reference.
+(def trunc-check-loop (names ws gs)
+  (if (null names)
+    t
+    (let ((label (cat "trunc +Inf " (car names))))
+      (assert-true (cat label " finite") (and (fx= (count-nonfinite (car gs) 0) 0) (fx= (count-nonfinite (car ws) 0) 0)))
+      (assert-rel label (car gs) (car ws) 1.0e-5)
+      (trunc-check-loop (cdr names) (cdr ws) (cdr gs)))))
 
 ;; Checks the remaining jagged edge contracts: B = 0, offsets[B] != L on the host (padded path), and a
 ;; dense bias with daemon offsets longer than max_seq_len (typed daemon error, session stays usable).
@@ -819,6 +931,7 @@
                          (inner (xa-try (lambda ()
                                           (test-op-parity! sess)
                                           (test-fail-closed! sess)
+                                          (test-causal-nonfinite! sess)
                                           (test-bwd-size-overflow! sess)
                                           (test-layer-parity! sess)
                                           (test-jagged-parity! sess)
