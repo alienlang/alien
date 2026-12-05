@@ -15159,7 +15159,7 @@ func xaAirLCwEvForm(e any, argc any, env any, ks any, vs any, ctx any) any {
 				ctx,
 			)
 		} else if ((c0 == 95) && alEqual(hn, "__xa_vec_lit")) {
-			return xaAirLCwRun(ks, alCons([]any{alSym("s"), alSym("tup"), argc}, vs), ctx)
+			return xaAirLCwRun(ks, alCons(xaAirLCwVecLitKind(args, argc), vs), ctx)
 		} else if ((c0 == 95) && alEqual(hn, "__xa_uniq")) {
 			if (argc >= 2) {
 				return xaAirLCwEv(nth(1, args), env, ks, vs, ctx)
