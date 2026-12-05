@@ -1076,6 +1076,24 @@ pub fn xa_builtin_info_ffi(name: Val) -> Val {
         vec![2, "rt_ffi_read_f64", "rt_clo_ffi_read_f64"]
     } else if (name == "ffi-write-f64") {
         vec![3, "rt_ffi_write_f64", "rt_clo_ffi_write_f64"]
+    } else if (name == "ffi-read-u8") {
+        vec![2, "rt_ffi_read_u8", "rt_clo_ffi_read_u8"]
+    } else if (name == "ffi-write-u8") {
+        vec![3, "rt_ffi_write_u8", "rt_clo_ffi_write_u8"]
+    } else if (name == "ffi-memcpy") {
+        vec![3, "rt_ffi_memcpy", "rt_clo_ffi_memcpy"]
+    } else if (name == "ffi-memset") {
+        vec![3, "rt_ffi_memset", "rt_clo_ffi_memset"]
+    } else if (name == "ffi-read-f64-vec") {
+        vec![2, "rt_ffi_read_f64_vec", "rt_clo_ffi_read_f64_vec"]
+    } else if (name == "ffi-read-f64-vec-into!") {
+        vec![3, "rt_ffi_read_f64_vec_into", "rt_clo_ffi_read_f64_vec_into"]
+    } else if (name == "ffi-write-f64-vec") {
+        vec![3, "rt_ffi_write_f64_vec", "rt_clo_ffi_write_f64_vec"]
+    } else if (name == "ffi-read-i64-vec") {
+        vec![2, "rt_ffi_read_i64_vec", "rt_clo_ffi_read_i64_vec"]
+    } else if (name == "ffi-write-i64-vec") {
+        vec![3, "rt_ffi_write_i64_vec", "rt_clo_ffi_write_i64_vec"]
     } else {
         None
     }
@@ -3373,13 +3391,13 @@ pub fn xa_typ_builtin_ret_fix(hname: Val, argc: Val) -> Val {
             0
         }
     } else if (argc == 2) {
-        if al_truthy(xa_str_in(hname, "fx-", "fx+", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "slice-ref", "i32-vec-ref", "u8-vec-ref", "ffi-ptr-add", "ffi-read-i64")) {
+        if al_truthy(xa_str_in(hname, "fx-", "fx+", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "slice-ref", "i32-vec-ref", "u8-vec-ref", "ffi-ptr-add", "ffi-read-i64", "ffi-read-u8")) {
             1
         } else {
             0
         }
     } else if (argc == 3) {
-        if al_truthy(xa_str_in(hname, "string-find", "bytes-find-byte", "u8-vec-find", "ffi-write-bytes")) {
+        if al_truthy(xa_str_in(hname, "string-find", "bytes-find-byte", "u8-vec-find", "ffi-write-bytes", "ffi-memcpy", "ffi-memset", "ffi-write-f64-vec", "ffi-write-i64-vec")) {
             1
         } else {
             0
@@ -3454,7 +3472,9 @@ pub fn xa_typ_builtin_ret(hname: Val, argc: Val) -> Val {
                 "f64"
             } else if (((argc == 1) && (hname == "f64-vec-from-list")) ||
                 ((argc == 2) && al_truthy(xa_str_in(hname, "f64-vec-add", "f64-vec-mul", "f64-vec-scale"))) ||
-                ((argc == 3) && al_truthy(xa_str_in(hname, "f64-vec-axpy", "f64-vec-set")))) {
+                ((argc == 2) && (hname == "ffi-read-f64-vec")) ||
+                ((argc == 3) &&
+                    al_truthy(xa_str_in(hname, "f64-vec-axpy", "f64-vec-set", "ffi-read-f64-vec-into!")))) {
                 "f64-vec"
             } else if (((argc == 1) && (hname == "f32-vec-from-list")) ||
                 ((argc == 2) && al_truthy(xa_str_in(hname, "f32-vec-make", "f32-vec-add", "f32-vec-scale"))) ||
@@ -3462,6 +3482,7 @@ pub fn xa_typ_builtin_ret(hname: Val, argc: Val) -> Val {
                 "f32-vec"
             } else if (((argc == 2) && (hname == "i64-vec-make")) ||
                 ((argc == 1) && (hname == "i64-vec-from-list")) ||
+                ((argc == 2) && (hname == "ffi-read-i64-vec")) ||
                 ((argc == 3) && (hname == "i64-vec-set"))) {
                 "i64-vec"
             } else if (((argc == 1) && (hname == "i32-vec-from-list")) ||
@@ -20518,7 +20539,16 @@ pub fn xa_op_required_cap(hname0: Val) -> Val {
                     (nm == "ffi-read-i64") ||
                     (nm == "ffi-write-i64") ||
                     (nm == "ffi-read-f64") ||
-                    (nm == "ffi-write-f64")) {
+                    (nm == "ffi-write-f64") ||
+                    (nm == "ffi-read-u8") ||
+                    (nm == "ffi-write-u8") ||
+                    (nm == "ffi-memcpy") ||
+                    (nm == "ffi-memset") ||
+                    (nm == "ffi-read-f64-vec") ||
+                    (nm == "ffi-read-f64-vec-into!") ||
+                    (nm == "ffi-write-f64-vec") ||
+                    (nm == "ffi-read-i64-vec") ||
+                    (nm == "ffi-write-i64-vec")) {
                     "ffi"
                 } else {
                     None
