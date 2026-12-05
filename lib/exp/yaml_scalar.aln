@@ -1,0 +1,457 @@
+;;; Internal to exp.yaml. Core Schema grammar, scalar encoding, and bounded output buffering.
+
+(module exp.yaml_scalar
+  (export core-false-str? core-int-kind core-nan-str? core-neg-inf-str? core-null-str? core-pos-inf-str?
+          core-regular-float? core-true-str? emit-finish emit-init emit-json-str-checked emit-push
+          emit-remaining emit-yaml-str EmitAcc EmitErr f64-finite? format-yaml-f64 make-spaces normalize-tag
+          sort-str-list yaml-f64-eq?)
+  (import result :as res)
+  (import exp.json_scan :as jscan)
+  (import exp.yaml_lex :as lex)
+
+  ;; Converts nibble 0..15 to uppercase ASCII hex byte code.
+  (def- hex-upper-byte ((v i64)) -> i64
+    (if (fx< v 10) (fx+ 48 v) (fx+ 55 v)))
+
+  ;; Returns t when every byte in s[i..n) is an ASCII decimal digit.
+  (def- all-digits? ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((lex/digit-byte? (byte s i)) (all-digits? s (fx+ i 1) n))
+      (t nil)))
+
+  ;; Returns t when every byte in s[i..n) is an ASCII octal digit.
+  (def- all-oct? ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((lex/oct-byte? (byte s i)) (all-oct? s (fx+ i 1) n))
+      (t nil)))
+
+  ;; Returns t when every byte in s[i..n) is an ASCII hex digit.
+  (def- all-hex? ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((fx>= (lex/hex-val (byte s i)) 0) (all-hex? s (fx+ i 1) n))
+      (t nil)))
+
+  ;; Classifies s against YAML 1.2.2 section 10.3.2 integer forms: 0=none, 1=dec-pos, 2=dec-neg, 3=oct, 4=hex.
+  (def- core-int-kind ((s str)) -> i64
+    (let ((n (len s)))
+      (if (fx= n 0)
+        0
+        (let ((b0 (byte s 0)))
+          (cond
+            ((and (fx= b0 48) (fx>= n 3) (fx= (byte s 1) 111) (all-oct? s 2 n)) 3)
+            ((and (fx= b0 48) (fx>= n 3) (fx= (byte s 1) 120) (all-hex? s 2 n)) 4)
+            ((fx= b0 45) (if (and (fx>= n 2) (all-digits? s 1 n)) 2 0))
+            ((fx= b0 43) (if (and (fx>= n 2) (all-digits? s 1 n)) 1 0))
+            ((all-digits? s 0 n) 1)
+            (t 0))))))
+
+  ;; Returns t when s matches YAML 1.2.2 Core Schema finite float syntax (requiring '.' or exponent).
+  (def- core-regular-float? ((s str)) -> bool
+    (let ((n (len s)))
+      (if (fx= n 0)
+        nil
+        (let* ((b0 (byte s 0))
+               (p0 (if (or (fx= b0 43) (fx= b0 45)) 1 0)))
+          (if (fx>= p0 n)
+            nil
+            (let* ((p1 (lex/scan-digits s p0 n))
+                   (has-int (fx> p1 p0))
+                   (has-dot (and (fx< p1 n) (fx= (byte s p1) 46)))
+                   (p2 (if has-dot (lex/scan-digits s (fx+ p1 1) n) p1))
+                   (has-frac (and has-dot (fx> p2 (fx+ p1 1)))))
+              (cond
+                ((not (or has-int has-frac)) nil)
+                ((fx= p2 n) has-dot)
+                (t
+                 (let ((eb (byte s p2)))
+                   (if (or (fx= eb 101) (fx= eb 69))
+                     (let* ((e1 (fx+ p2 1))
+                            (e2 (if (and (fx< e1 n)
+                                         (let ((sb (byte s e1))) (or (fx= sb 43) (fx= sb 45))))
+                                  (fx+ e1 1)
+                                  e1))
+                            (e3 (lex/scan-digits s e2 n)))
+                       (and (fx> e3 e2) (fx= e3 n)))
+                     nil))))))))))
+
+  ;; Returns t when s matches YAML 1.2 Core Schema null spellings.
+  (def- core-null-str? ((s str)) -> bool
+    (or (fx= (len s) 0) (equal s "~") (equal s "null") (equal s "Null") (equal s "NULL")))
+
+  ;; Returns t when s matches YAML 1.2 Core Schema true spellings (no YAML 1.1 yes/on/y).
+  (def- core-true-str? ((s str)) -> bool
+    (or (equal s "true") (equal s "True") (equal s "TRUE")))
+
+  ;; Returns t when s matches YAML 1.2 Core Schema false spellings (no YAML 1.1 no/off/n).
+  (def- core-false-str? ((s str)) -> bool
+    (or (equal s "false") (equal s "False") (equal s "FALSE")))
+
+  ;; Returns t when s matches YAML 1.2 Core Schema positive infinity spellings.
+  (def- core-pos-inf-str? ((s str)) -> bool
+    (or (equal s ".inf") (equal s ".Inf") (equal s ".INF")
+        (equal s "+.inf") (equal s "+.Inf") (equal s "+.INF")))
+
+  ;; Returns t when s matches YAML 1.2 Core Schema negative infinity spellings.
+  (def- core-neg-inf-str? ((s str)) -> bool
+    (or (equal s "-.inf") (equal s "-.Inf") (equal s "-.INF")))
+
+  ;; Returns t when s matches YAML 1.2 Core Schema NaN spellings.
+  (def- core-nan-str? ((s str)) -> bool
+    (or (equal s ".nan") (equal s ".NaN") (equal s ".NAN")))
+
+  ;; Returns t when an unquoted string s would resolve to a non-string type under YAML 1.2 Core Schema.
+  (def- core-non-str? ((s str)) -> bool
+    (or (core-null-str? s)
+        (core-true-str? s)
+        (core-false-str? s)
+        (fx> (core-int-kind s) 0)
+        (core-pos-inf-str? s)
+        (core-neg-inf-str? s)
+        (core-nan-str? s)
+        (core-regular-float? s)))
+
+  ;; Normalizes supported YAML 1.2 Core Schema tags to short names, returning "" for untagged or nil for unknown tags.
+  (def- normalize-tag ((tag str)) -> (? str)
+    (cond
+      ((fx= (len tag) 0) "")
+      ((equal tag "!") "!")
+      ((or (equal tag "!!str") (equal tag "!<tag:yaml.org,2002:str>")) "str")
+      ((or (equal tag "!!null") (equal tag "!<tag:yaml.org,2002:null>")) "null")
+      ((or (equal tag "!!bool") (equal tag "!<tag:yaml.org,2002:bool>")) "bool")
+      ((or (equal tag "!!int") (equal tag "!<tag:yaml.org,2002:int>")) "int")
+      ((or (equal tag "!!float") (equal tag "!<tag:yaml.org,2002:float>")) "float")
+      ((or (equal tag "!!seq") (equal tag "!<tag:yaml.org,2002:seq>")) "seq")
+      ((or (equal tag "!!map") (equal tag "!<tag:yaml.org,2002:map>")) "map")
+      (t nil)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Mapping key stringification, duplicate checking, and merge-key (<<) folding
+  ;; ---------------------------------------------------------------------------
+
+  ;; Formats a float canonically matching YAML 1.2 Core Schema (.inf, -.inf, .nan, -0.0, finite decimal).
+  (def- format-yaml-f64 ((x f64)) -> str
+    (cond
+      ((not (f64= x x)) ".nan")
+      ((not (f64= (f64- x x) 0.0)) (if (f64> x 0.0) ".inf" "-.inf"))
+      ((and (f64= x 0.0) (f64< (f64/ 1.0 x) 0.0)) "-0.0")
+      (t
+       (let ((s (f64->str x)))
+         (if (or (fx>= (bytes-find-byte s 0 46) 0)
+                 (fx>= (bytes-find-byte s 0 101) 0)
+                 (fx>= (bytes-find-byte s 0 69) 0))
+           s
+           (cat s ".0"))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Canonical YAML 1.2 Core Schema Emitter (pre-checked <= 64 MiB cap)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Two-level O(N) string accumulator flushing 64-chunk blocks without re-copying prior blocks.
+  (data EmitAcc
+    (EmitOk (blocks (list str)) (chunks (list str)) (ccount i64) (nbytes i64))
+    (EmitErr (msg str)))
+
+  ;; Creates an empty O(N) EmitAcc.
+  (def- emit-init () -> EmitAcc
+    (EmitOk nil nil 0 0))
+
+  ;; Appends chunk onto acc in O(1) amortized time, flushing every 64 small chunks into blocks.
+  (def- emit-push ((acc EmitAcc) (chunk str) (max-bytes i64)) -> EmitAcc
+    (match acc
+      ((EmitErr msg) (EmitErr msg))
+      ((EmitOk blocks chunks cc nbytes)
+       (let ((clen (len chunk)))
+         (cond
+           ((fx= clen 0) acc)
+           ((fx> clen (fx- max-bytes nbytes))
+            (EmitErr "yaml: emitted output exceeds max-bytes"))
+           (t
+            (let ((next-chunks (cons chunk chunks))
+                  (next-cc (fx+ cc 1))
+                  (next-bytes (fx+ nbytes clen)))
+              (if (fx>= next-cc 64)
+                (EmitOk (cons (bytes-concat (reverse next-chunks)) blocks) nil 0 next-bytes)
+                (EmitOk blocks next-chunks next-cc next-bytes)))))))))
+
+  ;; Finalizes an EmitAcc into a single string Result with one O(N) join across blocks.
+  (def- emit-finish ((acc EmitAcc)) -> (res/Result str str)
+    (match acc
+      ((EmitErr msg) (res/Err msg))
+      ((EmitOk blocks chunks _cc _nb)
+       (let ((all-blocks
+               (cond
+                 ((null chunks) blocks)
+                 ((null (cdr chunks)) (cons (car chunks) blocks))
+                 (t (cons (bytes-concat (reverse chunks)) blocks)))))
+         (cond
+           ((null all-blocks) (res/Ok ""))
+           ((null (cdr all-blocks)) (res/Ok (car all-blocks)))
+           (t (res/Ok (bytes-concat (reverse all-blocks)))))))))
+
+  ;; Builds an ASCII space indentation string of length n via doubling.
+  (def- make-spaces-loop ((chunk str) (k i64) (acc (list str))) -> str
+    (cond
+      ((fx<= k 0) (bytes-concat acc))
+      ((fx= k 1) (bytes-concat (cons chunk acc)))
+      ((fx= (fxand k 1) 1) (make-spaces-loop (cat chunk chunk) (fxshr k 1) (cons chunk acc)))
+      (t (make-spaces-loop (cat chunk chunk) (fxshr k 1) acc))))
+
+  ;; Returns a string containing n ASCII spaces.
+  (def- make-spaces ((n i64)) -> str
+    (if (fx<= n 0) "" (make-spaces-loop " " n nil)))
+
+  ;; Scans s[i..n) checking whether every byte is safe inside an unquoted YAML 1.2 plain scalar.
+  (def- plain-body-safe? ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((b (byte s i)))
+        (cond
+          ;; Reject control bytes, DEL, flow indicators, quotes, backslash, and non-ASCII special breaks/C1/BOM.
+          ((or (fx< b 32) (fx= b 127) (lex/flow-ind-byte? b)) nil)
+          ;; Reject ':' at end or followed by space/tab.
+          ((and (fx= b 58) (or (fx= (fx+ i 1) n) (lex/hspace-byte? (byte s (fx+ i 1))))) nil)
+          ;; Reject '#' at start or preceded by space/tab.
+          ((and (fx= b 35) (or (fx= i 0) (lex/hspace-byte? (byte s (fx- i 1))))) nil)
+          ((fx>= b 128)
+           (let ((ulen (jscan/utf8-len s i n)))
+             (cond
+               ((fx= ulen 0) nil)
+               ;; Reject C1 controls U+0080..U+00A0 (0xC2 0x80..0xA0), LS/PS (E2 80 A8/A9), BOM (EF BB BF).
+               ((and (fx= ulen 2) (fx= b 194)
+                     (let ((b1 (byte s (fx+ i 1)))) (and (fx>= b1 128) (fx<= b1 160))))
+                nil)
+               ((and (fx= ulen 3) (fx= b 226) (fx= (byte s (fx+ i 1)) 128)
+                     (let ((b2 (byte s (fx+ i 2)))) (or (fx= b2 168) (fx= b2 169))))
+                nil)
+               ((and (fx= ulen 3) (fx= b 239) (fx= (byte s (fx+ i 1)) 187) (fx= (byte s (fx+ i 2)) 191))
+                nil)
+               ((and (fx= ulen 3) (fx= b 239) (fx= (byte s (fx+ i 1)) 191)
+                     (let ((b2 (byte s (fx+ i 2)))) (or (fx= b2 190) (fx= b2 191))))
+                nil)
+               (t (plain-body-safe? s (fx+ i ulen) n)))))
+          (t (plain-body-safe? s (fx+ i 1) n))))))
+
+  ;; Returns t when string s can be emitted unquoted without ambiguity or Core Schema re-typing.
+  (def- plain-emit-safe? ((s str) (as-key? bool)) -> bool
+    (let ((n (len s)))
+      (cond
+        ((fx= n 0) nil)
+        ((and as-key? (or (fx> n 512) (equal s "<<"))) nil)
+        ((or (lex/hspace-byte? (byte s 0)) (lex/hspace-byte? (byte s (fx- n 1)))) nil)
+        ((let ((b0 (byte s 0)))
+           (or (fx= b0 45) (fx= b0 63) (fx= b0 58) (fx= b0 44) (fx= b0 91) (fx= b0 93)
+               (fx= b0 123) (fx= b0 125) (fx= b0 35) (fx= b0 38) (fx= b0 42) (fx= b0 33)
+               (fx= b0 124) (fx= b0 62) (fx= b0 39) (fx= b0 34) (fx= b0 37) (fx= b0 64)
+               (fx= b0 96)))
+         nil)
+        ((and (fx>= n 3) (string-eq-at s 0 "...") (or (fx= n 3) (lex/hspace-byte? (byte s 3)))) nil)
+        ((core-non-str? s) nil)
+        (t (plain-body-safe? s 0 n)))))
+
+  ;; Appends \xHH escape onto sb for byte b in 0..255.
+  (def- push-hex2-esc! ((sb !strbuf) (b i64)) -> !strbuf
+    (let* (((sb1 !strbuf) (strbuf-push-str! sb "\\x"))
+           ((sb2 !strbuf) (strbuf-push-byte! sb1 (hex-upper-byte (fxand (fxshr b 4) 15)))))
+      (strbuf-push-byte! sb2 (hex-upper-byte (fxand b 15)))))
+
+  ;; Escapes a validated UTF-8 string into a canonical YAML 1.2 double-quoted literal using sb.
+  (def- quote-yaml-loop! ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str (strbuf-push-byte! sb 34))
+      (let ((b (byte s i)))
+        (cond
+          ((fx= b 34) (quote-yaml-loop! s (fx+ i 1) n (strbuf-push-str! sb "\\\"")))
+          ((fx= b 92) (quote-yaml-loop! s (fx+ i 1) n (strbuf-push-str! sb "\\\\")))
+          ((fx= b 0) (quote-yaml-loop! s (fx+ i 1) n (strbuf-push-str! sb "\\0")))
+          ((fx= b 7) (quote-yaml-loop! s (fx+ i 1) n (strbuf-push-str! sb "\\a")))
+          ((fx= b 8) (quote-yaml-loop! s (fx+ i 1) n (strbuf-push-str! sb "\\b")))
+          ((fx= b 9) (quote-yaml-loop! s (fx+ i 1) n (strbuf-push-str! sb "\\t")))
+          ((fx= b 10) (quote-yaml-loop! s (fx+ i 1) n (strbuf-push-str! sb "\\n")))
+          ((fx= b 11) (quote-yaml-loop! s (fx+ i 1) n (strbuf-push-str! sb "\\v")))
+          ((fx= b 12) (quote-yaml-loop! s (fx+ i 1) n (strbuf-push-str! sb "\\f")))
+          ((fx= b 13) (quote-yaml-loop! s (fx+ i 1) n (strbuf-push-str! sb "\\r")))
+          ((fx= b 27) (quote-yaml-loop! s (fx+ i 1) n (strbuf-push-str! sb "\\e")))
+          ((or (fx< b 32) (fx= b 127))
+           (quote-yaml-loop! s (fx+ i 1) n (push-hex2-esc! sb b)))
+          ((fx< b 128)
+           (quote-yaml-loop! s (fx+ i 1) n (strbuf-push-byte! sb b)))
+          (t
+           (let ((ulen (jscan/utf8-len s i n)))
+             (cond
+               ((and (fx= ulen 2) (fx= b 194))
+                (let ((b1 (byte s (fx+ i 1))))
+                  (cond
+                    ((fx= b1 133) (quote-yaml-loop! s (fx+ i 2) n (strbuf-push-str! sb "\\N")))
+                    ((fx= b1 160) (quote-yaml-loop! s (fx+ i 2) n (strbuf-push-str! sb "\\_")))
+                    ((and (fx>= b1 128) (fx<= b1 159))
+                     (quote-yaml-loop! s (fx+ i 2) n (push-hex2-esc! sb b1)))
+                    (t (quote-yaml-loop! s (fx+ i 2) n (strbuf-push-slice! sb s i (fx+ i 2)))))))
+               ((and (fx= ulen 3) (fx= b 226) (fx= (byte s (fx+ i 1)) 128) (fx= (byte s (fx+ i 2)) 168))
+                (quote-yaml-loop! s (fx+ i 3) n (strbuf-push-str! sb "\\L")))
+               ((and (fx= ulen 3) (fx= b 226) (fx= (byte s (fx+ i 1)) 128) (fx= (byte s (fx+ i 2)) 169))
+                (quote-yaml-loop! s (fx+ i 3) n (strbuf-push-str! sb "\\P")))
+               ((and (fx= ulen 3) (fx= b 239) (fx= (byte s (fx+ i 1)) 187) (fx= (byte s (fx+ i 2)) 191))
+                (quote-yaml-loop! s (fx+ i 3) n (strbuf-push-str! sb "\\uFEFF")))
+               ((and (fx= ulen 3) (fx= b 239) (fx= (byte s (fx+ i 1)) 191) (fx= (byte s (fx+ i 2)) 190))
+                (quote-yaml-loop! s (fx+ i 3) n (strbuf-push-str! sb "\\uFFFE")))
+               ((and (fx= ulen 3) (fx= b 239) (fx= (byte s (fx+ i 1)) 191) (fx= (byte s (fx+ i 2)) 191))
+                (quote-yaml-loop! s (fx+ i 3) n (strbuf-push-str! sb "\\uFFFF")))
+               (t (quote-yaml-loop! s (fx+ i ulen) n (strbuf-push-slice! sb s i (fx+ i ulen)))))))))))
+
+  ;; Precomputes exact byte length of quote-yaml-loop! on validated UTF-8 s, returning -1 if exceeding rem.
+  (def- quoted-yaml-len ((s str) (i i64) (n i64) (acc i64) (rem i64)) -> i64
+    (cond
+      ((fx> acc rem) -1)
+      ((fx>= i n) acc)
+      (t
+       (let ((b (byte s i)))
+         (cond
+           ((or (fx= b 34) (fx= b 92) (fx= b 0) (fx= b 7) (fx= b 8) (fx= b 9)
+                (fx= b 10) (fx= b 11) (fx= b 12) (fx= b 13) (fx= b 27))
+            (quoted-yaml-len s (fx+ i 1) n (fx+ acc 2) rem))
+           ((or (fx< b 32) (fx= b 127))
+            (quoted-yaml-len s (fx+ i 1) n (fx+ acc 4) rem))
+           ((fx< b 128)
+            (quoted-yaml-len s (fx+ i 1) n (fx+ acc 1) rem))
+           (t
+            (let ((ulen (jscan/utf8-len s i n)))
+              (cond
+                ((and (fx= ulen 2) (fx= b 194))
+                 (let ((b1 (byte s (fx+ i 1))))
+                   (cond
+                     ((or (fx= b1 133) (fx= b1 160)) (quoted-yaml-len s (fx+ i 2) n (fx+ acc 2) rem))
+                     ((and (fx>= b1 128) (fx<= b1 159)) (quoted-yaml-len s (fx+ i 2) n (fx+ acc 4) rem))
+                     (t (quoted-yaml-len s (fx+ i 2) n (fx+ acc 2) rem)))))
+                ((and (fx= ulen 3) (fx= b 226) (fx= (byte s (fx+ i 1)) 128)
+                      (let ((b2 (byte s (fx+ i 2)))) (or (fx= b2 168) (fx= b2 169))))
+                 (quoted-yaml-len s (fx+ i 3) n (fx+ acc 2) rem))
+                ((and (fx= ulen 3) (fx= b 239) (fx= (byte s (fx+ i 1)) 187) (fx= (byte s (fx+ i 2)) 191))
+                 (quoted-yaml-len s (fx+ i 3) n (fx+ acc 6) rem))
+                ((and (fx= ulen 3) (fx= b 239) (fx= (byte s (fx+ i 1)) 191)
+                      (let ((b2 (byte s (fx+ i 2)))) (or (fx= b2 190) (fx= b2 191))))
+                 (quoted-yaml-len s (fx+ i 3) n (fx+ acc 6) rem))
+                (t (quoted-yaml-len s (fx+ i ulen) n (fx+ acc ulen) rem))))))))))
+
+  ;; Returns remaining output bytes allowed in acc under max-b, or -1 if acc already failed.
+  (def- emit-remaining ((acc EmitAcc) (max-b i64)) -> i64
+    (match acc
+      ((EmitErr _) -1)
+      ((EmitOk _ _ _ nb) (fx- max-b nb))))
+
+  ;; Formats a validated UTF-8 string as plain or double-quoted, enforcing remaining byte budget before allocating.
+  (def- emit-yaml-str ((s str) (as-key? bool) (rem i64)) -> (res/Result str str)
+    (cond
+      ((not (jscan/valid-utf8-p s)) (res/Err "yaml: cannot emit invalid UTF-8 string"))
+      ((plain-emit-safe? s as-key?)
+       (if (fx> (len s) rem) (res/Err "yaml: emitted output exceeds max-bytes") (res/Ok s)))
+      (t
+       (let ((need (quoted-yaml-len s 0 (len s) 2 rem)))
+         (if (fx< need 0)
+           (res/Err "yaml: emitted output exceeds max-bytes")
+           (res/Ok (quote-yaml-loop! s 0 (len s) (strbuf-push-byte! (strbuf-new need) 34))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Iterative stack-safe structural equality and typed accessors
+  ;; ---------------------------------------------------------------------------
+
+  ;; Compares two f64 values treating NaN == NaN and keeping -0.0 distinct from +0.0 for round-trip checks.
+  (def- yaml-f64-eq? ((a f64) (b f64)) -> bool
+    (cond
+      ((and (not (f64= a a)) (not (f64= b b))) t)
+      ((or (not (f64= a a)) (not (f64= b b))) nil)
+      ((and (f64= a 0.0) (f64= b 0.0))
+       (eq (f64< (f64/ 1.0 a) 0.0) (f64< (f64/ 1.0 b) 0.0)))
+      (t (f64= a b))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Bridge with lib/exp/json.aln (yaml-to-json, yaml-from-json, JSON strings)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Returns t when f64 x is finite (neither NaN nor +/-inf).
+  (def- f64-finite? ((x f64)) -> bool
+    (let ((d (f64- x x))) (f64= d d)))
+
+  ;; Splits a string list into two halves for deterministic lexicographic merge sort of JSON object keys.
+  (def- split-str-list ((xs (list str)) (a (list str)) (b (list str))) -> (values (list str) (list str))
+    (if (null xs)
+      (values a b)
+      (split-str-list (cdr xs) b (cons (car xs) a))))
+
+  ;; Compares two strings lexicographically by unsigned byte order starting at index i.
+  (def- str-le-loop ((a str) (b str) (i i64) (na i64) (nb i64)) -> bool
+    (cond
+      ((fx>= i na) t)
+      ((fx>= i nb) nil)
+      ((fx< (byte a i) (byte b i)) t)
+      ((fx> (byte a i) (byte b i)) nil)
+      (t (str-le-loop a b (fx+ i 1) na nb))))
+
+  ;; Returns t when string a is lexicographically less than or equal to string b.
+  (def- str-le? ((a str) (b str)) -> bool
+    (str-le-loop a b 0 (len a) (len b)))
+
+  ;; Merges two lexicographically sorted string lists.
+  (def- merge-str-lists ((a (list str)) (b (list str)) (acc (list str))) -> (list str)
+    (cond
+      ((null a) (append (reverse acc) b))
+      ((null b) (append (reverse acc) a))
+      ((str-le? (car a) (car b))
+       (merge-str-lists (cdr a) b (cons (car a) acc)))
+      (t (merge-str-lists a (cdr b) (cons (car b) acc)))))
+
+  ;; Deterministically sorts string keys in lexicographic byte order in O(N log N).
+  (def- sort-str-list ((xs (list str))) -> (list str)
+    (if (or (null xs) (null (cdr xs)))
+      xs
+      (bind (l r) (split-str-list xs nil nil)
+        (merge-str-lists (sort-str-list l) (sort-str-list r) nil))))
+
+  ;; Escapes a validated UTF-8 string as an RFC 8259 JSON string literal into sb.
+  (def- quote-json-loop! ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str (strbuf-push-byte! sb 34))
+      (let ((b (byte s i)))
+        (cond
+          ((fx= b 34) (quote-json-loop! s (fx+ i 1) n (strbuf-push-str! sb "\\\"")))
+          ((fx= b 92) (quote-json-loop! s (fx+ i 1) n (strbuf-push-str! sb "\\\\")))
+          ((fx= b 8) (quote-json-loop! s (fx+ i 1) n (strbuf-push-str! sb "\\b")))
+          ((fx= b 12) (quote-json-loop! s (fx+ i 1) n (strbuf-push-str! sb "\\f")))
+          ((fx= b 10) (quote-json-loop! s (fx+ i 1) n (strbuf-push-str! sb "\\n")))
+          ((fx= b 13) (quote-json-loop! s (fx+ i 1) n (strbuf-push-str! sb "\\r")))
+          ((fx= b 9) (quote-json-loop! s (fx+ i 1) n (strbuf-push-str! sb "\\t")))
+          ((fx< b 32)
+           (let* (((sb1 !strbuf) (strbuf-push-str! sb "\\u00"))
+                  ((sb2 !strbuf) (strbuf-push-byte! sb1 (hex-upper-byte (fxand (fxshr b 4) 15))))
+                  ((sb3 !strbuf) (strbuf-push-byte! sb2 (hex-upper-byte (fxand b 15)))))
+             (quote-json-loop! s (fx+ i 1) n sb3)))
+          (t (quote-json-loop! s (fx+ i 1) n (strbuf-push-byte! sb b)))))))
+
+  ;; Precomputes exact byte length of quote-json-loop! on validated UTF-8 s, returning -1 if exceeding rem.
+  (def- quoted-json-len ((s str) (i i64) (n i64) (acc i64) (rem i64)) -> i64
+    (cond
+      ((fx> acc rem) -1)
+      ((fx>= i n) acc)
+      (t
+       (let ((b (byte s i)))
+         (cond
+           ((or (fx= b 34) (fx= b 92) (fx= b 8) (fx= b 12) (fx= b 10) (fx= b 13) (fx= b 9))
+            (quoted-json-len s (fx+ i 1) n (fx+ acc 2) rem))
+           ((fx< b 32)
+            (quoted-json-len s (fx+ i 1) n (fx+ acc 6) rem))
+           (t (quoted-json-len s (fx+ i 1) n (fx+ acc 1) rem)))))))
+
+  ;; Formats a validated UTF-8 JSON string enforcing remaining output budget before allocating strbuf.
+  (def- emit-json-str-checked ((s str) (acc EmitAcc) (max-b i64)) -> EmitAcc
+    (match acc
+      ((EmitErr msg) (EmitErr msg))
+      (_
+       (if (not (jscan/valid-utf8-p s))
+         (EmitErr "yaml: invalid UTF-8 string for JSON")
+         (let* ((rem (emit-remaining acc max-b))
+                (need (quoted-json-len s 0 (len s) 2 rem)))
+           (if (fx< need 0)
+             (EmitErr "yaml: emitted output exceeds max-bytes")
+             (emit-push acc (quote-json-loop! s 0 (len s) (strbuf-push-byte! (strbuf-new need) 34)) max-b))))))))
