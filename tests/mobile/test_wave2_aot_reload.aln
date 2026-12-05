@@ -152,6 +152,31 @@
     "(def update ((s i64) (ev Event)) (cons s nil))\n"
     "(def view ((s i64)) (v-text 1 (default-style) (int->str s)))\n"))
 
+;; R15 scoping fixture: a later match arm must see the OUTER binding of a name
+;; an earlier arm bound (H-3: aot_c11 used to resolve it to the earlier arm's
+;; out-of-scope C local, a compile error), parallel lets must bind against the
+;; outer scope including a nested parallel let whose `__let_tmp_*` names
+;; repeat the outer ones (H-4), plus multi-key case, a bare nullary
+;; constructor pattern and a struct-name pattern. init evaluates to 1083 in
+;; BOTH the AMBC VM and the release AOT.
+(def- src-r15scope () -> str
+  (cat
+    "(data Opt (None) (Some (v i64)))\n"
+    "(struct Pt (x i64) (y i64))\n"
+    "(def- pick ((o Opt) (x i64)) -> i64\n"
+    "  (match o ((Some x) (+ x 1000)) ((None) x)))\n"
+    "(def- swap-diff ((a i64) (b i64)) -> i64 (let ((a b) (b a)) (- a b)))\n"
+    "(def- nested ((a i64)) -> i64\n"
+    "  (let ((a (let ((a (+ a 1))) (* a 10))) (b a)) (+ a b)))\n"
+    "(def- kase ((k i64)) -> i64 (case k (1 10) ((2 3) 20) (else 30)))\n"
+    "(def- bare ((o Opt)) -> i64 (match o (None 5) (_ 6)))\n"
+    "(def- spat ((p Pt)) -> i64 (match p ((Pt px py) (- px py))))\n"
+    "(def init () -> i64\n"
+    "  (+ (pick (Some 1) 7) (+ (pick (None) 7) (+ (swap-diff 3 10) (+ (nested 2)\n"
+    "     (+ (kase 3) (+ (bare (Some 1)) (+ (bare (None)) (spat (make-Pt 9 4))))))))))\n"
+    "(def update ((s i64) (ev Event)) (cons s nil))\n"
+    "(def view ((s i64)) (v-text 1 (default-style) (int->str s)))\n"))
+
 ;; Reload v2 of counter adding a label field (schema change -> migrate).
 (def- src-reload-v2 () -> str
   (cat
@@ -188,8 +213,9 @@
          (r8 (emit-fixture (src-stack) (cat dir "/app_stack.ambc") (cat dir "/app_stack.c") "stack"))
          (r9 (emit-fixture (src-trap-abs) (cat dir "/app_trap_abs.ambc") (cat dir "/app_trap_abs.c") "trap_abs"))
          (r10 (emit-fixture (src-trap-clamp) (cat dir "/app_trap_clamp.ambc") (cat dir "/app_trap_clamp.c") "trap_clamp"))
-         (r11 (emit-fixture (src-shadow) (cat dir "/app_shadow.ambc") (cat dir "/app_shadow.c") "shadow")))
-    (+ r1 (+ r2 (+ r3 (+ r4 (+ r5 (+ r6 (+ r7 (+ r8 (+ r9 (+ r10 r11))))))))))))
+         (r11 (emit-fixture (src-shadow) (cat dir "/app_shadow.ambc") (cat dir "/app_shadow.c") "shadow"))
+         (r12 (emit-fixture (src-r15scope) (cat dir "/app_r15scope.ambc") (cat dir "/app_r15scope.c") "r15scope")))
+    (+ r1 (+ r2 (+ r3 (+ r4 (+ r5 (+ r6 (+ r7 (+ r8 (+ r9 (+ r10 (+ r11 r12)))))))))))))
 
 ;; Build the authenticated hot-reload request packet using dev_server.aln.
 ;; Writes reload_key.bin (32 random bytes), reload_nonce.bin (16 random
@@ -239,7 +265,7 @@
          (trap-cs (list (cat dir "/app_inftail.c") (cat dir "/app_fib.c")
                         (cat dir "/app_stack.c")
                         (cat dir "/app_trap_abs.c") (cat dir "/app_trap_clamp.c")
-                        (cat dir "/app_shadow.c")))
+                        (cat dir "/app_shadow.c") (cat dir "/app_r15scope.c")))
          (aot-cs (append (list (cat dir "/app_counter.c") (cat dir "/app_pulse.c")
                                (cat dir "/app_spacer.c") (cat dir "/app_edge.c"))
                          trap-cs))
@@ -350,7 +376,7 @@
          ;; Compile each AOT C module standalone with host clang to catch
          ;; any warning-escalation issues before the aggregated harness link.
          (indiv-labels (list "counter" "pulse" "spacer" "edge" "reload_v2"
-                             "inftail" "fib" "stack" "trap_abs" "trap_clamp" "shadow"))
+                             "inftail" "fib" "stack" "trap_abs" "trap_clamp" "shadow" "r15scope"))
          (fails (+ fails (check-each-aot-compiles dir indiv-labels 0)))
          ;; Cross-compile check for iOS arm64 and Android aarch64 PIC.
          (fails (+ fails (cross-compile-check dir)))

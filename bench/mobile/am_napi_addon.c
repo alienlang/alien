@@ -424,6 +424,13 @@ static napi_value fn_apply_patch(napi_env env, napi_callback_info info) {
     if (!require_buffer(env, argv[1], "patch")) return NULL;
     void *data; size_t len;
     NAPI_CALL(env, napi_get_buffer_info(env, argv[1], &data, &len));
+    /* patch_len is a uint32_t and AMBP frames are capped at
+     * AM_PATCH_BUF_BYTES: reject oversized Buffers instead of silently
+     * truncating their length (R15 M-5). */
+    if (len > (size_t)AM_PATCH_BUF_BYTES) {
+        napi_throw_error(env, NULL, "applyPatch: patch exceeds AM_PATCH_BUF_BYTES");
+        return NULL;
+    }
     uint32_t measure_env_gen = 0;
     NAPI_CALL(env, napi_get_value_uint32(env, argv[2], &measure_env_gen));
     if (h->host == NULL) {
@@ -654,7 +661,11 @@ static int decode_js_vnode(AmExecCtx *ctx, const uint8_t *b, size_t n,
 
     AmVal children_val = AM_NIL;
     if (child_count > 0U) {
-        if ((uint32_t)child_count > (uint32_t)AM_MAX_CHILDREN) return AM_ERR_INVALID;
+        /* child_count is a wire u16, so it can never exceed AM_MAX_CHILDREN;
+         * pin that at compile time instead of a tautological runtime compare
+         * that gcc rejects under -Werror=type-limits (R15 M-5). */
+        _Static_assert((uint32_t)AM_MAX_CHILDREN >= (uint32_t)UINT16_MAX,
+                       "u16 child_count must always fit AM_MAX_CHILDREN");
         AmVal stack_c[64];
         AmVal *cv = (child_count <= 64U) ? stack_c : (AmVal *)malloc(sizeof(AmVal) * child_count);
         if (cv == NULL) return AM_ERR_OOM;

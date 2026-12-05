@@ -4,6 +4,7 @@
 (import exp.mobile.proto_ids :as p)
 (import exp.mobile.fe :as fe)
 (import exp.mobile.bc_emit :as bc)
+(import exp.mobile.aot_c11 :as aot)
 (import result :as res)
 
 ;; Assert boolean condition and print failure diagnostic on mismatch.
@@ -215,6 +216,290 @@
     "  return 0;\n"
     "}\n"))
 
+;; ---------------------------------------------------------------------------
+;; R15 audit regressions (C-1, H-4, H-5, M-1, M-2, v-node kind)
+;; ---------------------------------------------------------------------------
+
+;; Minimal valid update/view tail appended to single-purpose negative sources.
+(def- tail-src () -> str
+  "(def update (s e) (cons s nil)) (def view (s) (v-spacer 1 (default-style)))")
+
+;; Corpus covering every case/match arm form, struct/ADT constructors,
+;; accessors and predicates, parallel lets, caps and builtin Event patterns.
+;; Contains no `false`, so its re-compiled bytecode must be byte-identical.
+(def- src-roundtrip () -> str
+  (cat
+    "(caps timer log)\n"
+    "(data Opt (None) (Some (v i64)))\n"
+    "(struct Pt (x i64) (y i64))\n"
+    "(struct State (n i64) (o Opt) (p Pt) (flag bool))\n"
+    "(def- classify (k o (p Pt)) -> i64\n"
+    "  (let ((a (case k (1 10) ((2 3) 20) (-4 40) (else 30)))\n"
+    "        (b (match o ((None) 0) ((Some v) v)))\n"
+    "        (c (match p ((Pt px _) px)))\n"
+    "        (d (match o (None 5) (other 6))))\n"
+    "    (+ a (+ b (+ c d)))))\n"
+    "(def init () -> State (make-State 0 (Some 7) (make-Pt 1 2) t))\n"
+    "(def update ((s State) (ev Event))\n"
+    "  (let* ((k (ev-kind ev))\n"
+    "         (sel (match ev ((EvTap _ h _ _ _ _ _ _) h) (_ 0)))\n"
+    "         (n2 (if (and (Some-p (State-o s)) (Opt-p (State-o s)) (Pt-p (State-p s)))\n"
+    "               (classify (+ k sel) (State-o s) (State-p s)) 0)))\n"
+    "    (cons (make-State n2 (None) (State-p s) (not (State-flag s))) nil)))\n"
+    "(def view ((s State))\n"
+    "  (v-text 1 (default-style) (str-cat \"n=\\t\" (int->str (State-n s)))))\n"))
+
+;; Native-subset corpus: the nat-* helpers use only forms native Alien
+;; compiles (struct/ADT constructors, accessors, predicates, case, match,
+;; let, if, comparisons), so their emitted text must build with build/alien.
+(def- src-native () -> str
+  (cat
+    "(data Opt (None) (Some (v i64)))\n"
+    "(struct Pt (x i64) (y i64))\n"
+    "(def- nat-kase ((k i64)) -> i64 (case k (1 10) ((2 3) 20) (else 30)))\n"
+    "(def- nat-opt ((o Opt)) -> i64 (match o ((Some v) v) ((None) -1)))\n"
+    "(def- nat-bare ((o Opt)) -> i64 (match o (None 5) (_ 6)))\n"
+    "(def- nat-pt ((p Pt)) -> i64 (match p ((Pt px py) (if (< px py) py px))))\n"
+    "(def- nat-pred ((o Opt) (p Pt)) -> i64\n"
+    "  (let ((a (if (Some-p o) 100 0)) (b (if (Opt-p o) 10 0)) (c (if (Pt-p p) 1 0)))\n"
+    "    (case a (100 (case b (10 (case c (1 111) (else 110))) (else 100))) (else (Pt-y p)))))\n"
+    "(def- nat-swap ((a i64) (b i64)) -> Pt (let ((a b) (b a)) (make-Pt a b)))\n"
+    "(def init () -> i64 (nat-kase 2))\n"
+    "(def update ((s i64) (ev Event)) (cons s nil))\n"
+    "(def view ((s i64)) (v-text 1 (default-style) (int->str s)))\n"))
+
+;; Native harness appended to the emitted nat-* helpers; prints one value per line.
+(def- native-harness () -> str
+  (cat
+    "(def main () -> i64 !io\n"
+    "  (progn\n"
+    "    (print (str (nat-kase 3)))\n"
+    "    (print (str (nat-kase 9)))\n"
+    "    (print (str (nat-opt (Some 42))))\n"
+    "    (print (str (nat-opt (None))))\n"
+    "    (print (str (nat-bare (None))))\n"
+    "    (print (str (nat-bare (Some 1))))\n"
+    "    (print (str (nat-pt (make-pt 2 9))))\n"
+    "    (print (str (nat-pred (Some 1) (make-pt 0 77))))\n"
+    "    (print (str (nat-pred (None) (make-pt 0 77))))\n"
+    "    (print (str (pt-x (nat-swap 3 4))))\n"
+    "    0))\n"))
+
+;; Expected stdout of the native harness.
+(def- native-expected () -> str
+  "20\n30\n42\n-1\n5\n6\n9\n111\n77\n4\n")
+
+;; Return true iff s starts with prefix pre.
+(def- r15-starts-with? ((s str) (pre str)) -> bool
+  (and (>= (len s) (len pre)) (equal (sub s 0 (len pre)) pre)))
+
+;; Return true iff needle occurs in hay.
+(def- r15-contains? ((hay str) (needle str)) -> bool
+  (r15-contains-loop hay needle 0 (- (len hay) (len needle))))
+
+;; Scan every start offset in [i, limit] for needle.
+(def- r15-contains-loop ((hay str) (needle str) (i i64) (limit i64)) -> bool
+  (cond
+    ((> i limit) nil)
+    ((equal (sub hay i (+ i (len needle))) needle) t)
+    (t (r15-contains-loop hay needle (+ i 1) limit))))
+
+;; Split s on newline bytes.
+(def- r15-lines ((s str) (i i64) (start i64) (acc (list str))) -> (list str)
+  (cond
+    ((>= i (len s)) (reverse (if (> i start) (cons (sub s start i) acc) acc)))
+    ((= (byte s i) 10) (r15-lines s (+ i 1) (+ i 1) (cons (sub s start i) acc)))
+    (t (r15-lines s (+ i 1) start acc))))
+
+;; Keep the type declarations and nat-* helpers of an emitted module.
+(def- native-subset ((ls (list str)) (acc (list str))) -> str
+  (if (null ls)
+    (bytes-concat (reverse acc))
+    (let ((l (car ls)))
+      (native-subset (cdr ls)
+                     (if (or (r15-starts-with? l "(data ") (r15-starts-with? l "(struct ")
+                             (r15-starts-with? l "(def- nat-"))
+                       (cons (cat l "\n") acc)
+                       acc)))))
+
+;; Rename the first MirFn of fns to name (simulates a MirMod built outside fe).
+(def- rename-first-fn ((fns (list fe/MirFn)) (name str)) -> (list fe/MirFn)
+  (if (null fns)
+    nil
+    (let ((f (car fns)))
+      (cons (fe/make-mirfn name (fe/mirfn-fn-idx f) (fe/mirfn-is-private f)
+                           (fe/mirfn-params f) (fe/mirfn-ret-ty f) (fe/mirfn-body f))
+            (cdr fns)))))
+
+;; Every line of c that opens a comment closes it exactly once at its end.
+(def- comments-sealed? ((ls (list str))) -> bool
+  (cond
+    ((null ls) t)
+    ((r15-contains? (car ls) "/*")
+     (let ((l (car ls)))
+       (and (r15-starts-with? (r15-trim-left l 0) "/*")
+            (>= (len l) 2)
+            (equal (sub l (- (len l) 2) (len l)) "*/")
+            (not (r15-contains? (sub l 0 (- (len l) 2)) "*/"))
+            (comments-sealed? (cdr ls)))))
+    (t (comments-sealed? (cdr ls)))))
+
+;; Drop leading spaces of l starting at i.
+(def- r15-trim-left ((l str) (i i64)) -> str
+  (if (and (< i (len l)) (= (byte l i) 32)) (r15-trim-left l (+ i 1)) (sub l i (len l))))
+
+;; Assert that fe-compile rejects src with a diagnostic containing needle, so a
+;; negative case cannot pass for an unrelated reason (e.g. a parse error).
+(def- check-reject-has ((label str) (needle str) (src str)) -> i64 !io
+  (let ((r (fe/fe-compile src)))
+    (if (and (fe/fe-err? r) (r15-contains? (fe/fe-err-msg r) needle))
+      0
+      (progn
+        (print (cat "[FAIL] expected reject (" needle "): " label " -> " (fe/fe-err-msg r)))
+        1))))
+
+;; Run the R15 frontend, emitter and AOT-sanitizer regressions.
+(def- test-r15-fe ((dir str)) -> i64 (!io !fs !exec)
+  (let* ((nl (bytes-byte 10))
+         (fails 0)
+         ;; C-1: names that would escape a C comment, splice a line or open a
+         ;; preprocessor directive are rejected for every kind of user name.
+         (fails (+ fails (check-reject-has "fn-name-comment-close" "function name"
+                           (cat "(def |evil */ int pwn; /*| () 0) (def init () 0) " (tail-src)))))
+         (fails (+ fails (check-reject-has "fn-name-newline-hash" "function name"
+                           (cat "(def |x" nl "#include \"/etc/passwd\"| () 0) (def init () 0) " (tail-src)))))
+         (fails (+ fails (check-reject-has "fn-name-backslash" "function name"
+                           (cat "(def |a\\\\| () 0) (def init () 0) " (tail-src)))))
+         (fails (+ fails (check-reject-has "type-name-slash" "type name"
+                           (cat "(struct |T/x| (a i64)) (def init () 0) " (tail-src)))))
+         (fails (+ fails (check-reject-has "field-name-space" "field name"
+                           (cat "(struct Rec (|a b| i64)) (def init () 0) " (tail-src)))))
+         (fails (+ fails (check-reject-has "ctor-name-quote" "constructor name"
+                           (cat "(data D (|C\"| (a i64))) (def init () 0) " (tail-src)))))
+         (fails (+ fails (check-reject-has "param-name-semicolon" "parameter name"
+                           (cat "(def- f (|a;b|) 0) (def init () 0) " (tail-src)))))
+         (fails (+ fails (check-reject-has "let-name-paren" "let binding name"
+                           (cat "(def init () (let ((|a)| 1)) 0)) " (tail-src)))))
+         (fails (+ fails (check-reject-has "binder-name-control" "pattern binder name"
+                           (cat "(data D (C (a i64))) (def- f ((d D)) (match d ((C |x" (bytes-byte 1) "|) 0))) (def init () 0) " (tail-src)))))
+         ;; H-4: the reserved __ prefix (used by __let_tmp_* temporaries) is
+         ;; unavailable to user bindings, so no capture is possible.
+         (fails (+ fails (check-reject-has "reserved-let-tmp" "reserved __ prefix"
+                           (cat "(def init () (let ((__let_tmp_0_a 5)) (let ((a 1) (b __let_tmp_0_a)) b))) " (tail-src)))))
+         (fails (+ fails (check-reject-has "reserved-param" "reserved __ prefix"
+                           (cat "(def- f (__x) __x) (def init () 0) " (tail-src)))))
+         (fails (+ fails (check-reject-has "reserved-fn" "reserved __ prefix"
+                           (cat "(def __f () 0) (def init () 0) " (tail-src)))))
+         ;; M-1: duplicate parameters, parallel-let bindings and pattern binders.
+         (fails (+ fails (check-reject-has "dup-param-typed" "duplicate parameter"
+                           (cat "(def- f ((a i64) (a i64)) a) (def init () 0) " (tail-src)))))
+         (fails (+ fails (check-reject-has "dup-param-untyped" "duplicate parameter"
+                           (cat "(def- f (a a) a) (def init () 0) " (tail-src)))))
+         (fails (+ fails (check-reject-has "dup-param-mixed" "duplicate parameter"
+                           (cat "(def- f (a (a i64)) a) (def init () 0) " (tail-src)))))
+         (fails (+ fails (check-reject-has "dup-let-binding" "duplicate binding"
+                           (cat "(def init () (let ((a 1) (a 2)) a)) " (tail-src)))))
+         (fails (+ fails (check-reject-has "dup-pattern-binder" "duplicate binder"
+                           (cat "(data P (Two (a i64) (b i64))) (def- f ((p P)) (match p ((Two a a) a))) (def init () 0) " (tail-src)))))
+         (fails (+ fails (check-reject-has "dup-field" "duplicate field"
+                           (cat "(struct Rec (a i64) (A i64)) (def init () 0) " (tail-src)))))
+         (fails (+ fails (check-reject-has "dup-ctor-builtin" "duplicate constructor"
+                           (cat "(data D (EvTap)) (def init () 0) " (tail-src)))))
+         ;; Neon MEDIUM-3: an ADT constructor named like a struct type makes
+         ;; `(Foo ...)` patterns ambiguous; rejected in either order and case.
+         (fails (+ fails (check-reject-has "struct-ctor-collision" "collides with struct type name"
+                           (cat "(struct Foo (x i64)) (data Bar (Foo (a i64))) (def init () 0) " (tail-src)))))
+         (fails (+ fails (check-reject-has "struct-ctor-collision-rev" "collides with struct type name"
+                           (cat "(data Bar (Foo (a i64))) (struct Foo (x i64)) (def init () 0) " (tail-src)))))
+         (fails (+ fails (check-reject-has "struct-ctor-collision-case" "collides with struct type name"
+                           (cat "(struct Foo (x i64)) (data Bar (|FOO| (a i64))) (def init () 0) " (tail-src)))))
+         (fails (+ fails (check-reject-has "struct-named-like-builtin-ctor" "collides with struct type name"
+                           (cat "(struct EvTap (x i64)) (def init () 0) " (tail-src)))))
+         ;; M-2: Event constructors are host-created; only patterns may name them.
+         (fails (+ fails (check-reject-has "direct-ev-ctor" "Event constructors"
+                           (cat "(def init () (ev-arg0 (EvTimer 0 0 0 0 0 0 0 \"\"))) " (tail-src)))))
+         ;; v-node kinds outside 0..11 fail closed in the frontend.
+         (fails (+ fails (check-reject-has "vnode-kind-12" "v-node kind"
+                           "(def init () 0) (def update (s e) (cons s nil)) (def view (s) (v-node 12 1 nil nil nil nil nil))")))
+         (fails (+ fails (check-reject-has "vnode-kind-neg" "v-node kind"
+                           "(def init () 0) (def update (s e) (cons s nil)) (def view (s) (v-node -1 1 nil nil nil nil nil))")))
+         ;; Event patterns, bare nullary patterns and struct-name patterns stay valid.
+         (fails (+ fails (check "ev-pattern-ok"
+                           (fe/fe-ok? (fe/fe-compile
+                                        (cat "(def init () 0) (def update (s e) (cons (match e ((EvTap _ h _ _ _ _ _ _) h) (_ s)) nil)) "
+                                             "(def view (s) (v-spacer 1 (default-style)))"))))))
+         ;; H-5: emitted normalized Alien is a fixpoint that re-compiles to
+         ;; byte-identical AMBC and keeps every case/match arm.
+         (r1 (fe/fe-compile (src-roundtrip)))
+         (fails (+ fails (check "rt-compile" (fe/fe-ok? r1))))
+         (s1 (fe/fe-emit-native-alien (fe/fe-ok-mir r1)))
+         (r2 (fe/fe-compile s1))
+         (fails (+ fails (check "rt-recompile" (fe/fe-ok? r2))))
+         (s2 (fe/fe-emit-native-alien (fe/fe-ok-mir r2)))
+         (fails (+ fails (check "rt-fixpoint" (equal s1 s2))))
+         (fails (+ fails (check "rt-bc-identical"
+                           (equal (bc/bc-ok-bytes (bc/bc-emit (fe/fe-ok-mir r1)))
+                                  (bc/bc-ok-bytes (bc/bc-emit (fe/fe-ok-mir r2)))))))
+         (fails (+ fails (check "rt-case-arms" (and (r15-contains? s1 "(1 10)") (r15-contains? s1 "((2 3) 20)")
+                                                    (r15-contains? s1 "(-4 40)") (r15-contains? s1 "(else 30)")))))
+         (fails (+ fails (check "rt-match-arms" (and (r15-contains? s1 "((none) 0)") (r15-contains? s1 "((some v) v)")
+                                                     (r15-contains? s1 "((pt px _) px)") (r15-contains? s1 "(other 6)")
+                                                     (r15-contains? s1 "((EvTap _ h _ _ _ _ _ _) h)")))))
+         (fails (+ fails (check "rt-real-names" (and (r15-contains? s1 "(make-state ") (r15-contains? s1 "(state-o s)")
+                                                     (r15-contains? s1 "(some-p ") (r15-contains? s1 "(opt-p ")
+                                                     (r15-contains? s1 "(ev-kind ev)") (r15-contains? s1 "(caps timer log)")
+                                                     (not (r15-contains? s1 "make-struct-"))
+                                                     (not (r15-contains? s1 "struct-get"))
+                                                     (not (r15-contains? s1 "struct-pred"))))))
+         (fails (+ fails (check "rt-false-native"
+                           (r15-contains? (fe/fe-emit-native-alien
+                                            (fe/fe-ok-mir (fe/fe-compile (cat "(def init () false) " (tail-src)))))
+                                          "(not t)"))))
+         ;; H-5: the native-subset helpers compile and run under build/alien.
+         (rn (fe/fe-compile (src-native)))
+         (fails (+ fails (check "native-fe-compile" (fe/fe-ok? rn))))
+         (nat-path (cat dir "/r15_native.aln"))
+         (nat-bin (cat dir "/r15_native"))
+         (_ (write-file nat-path (cat (native-subset (r15-lines (fe/fe-emit-native-alien (fe/fe-ok-mir rn)) 0 0 nil) nil)
+                                      (native-harness))))
+         (nb (sys-exec (list "build/alien" "--lib-dir" "lib" "--caps" "io" "--file" nat-path "--bin" nat-bin) ""))
+         (fails (+ fails (check "native-build" (= (car nb) 0))))
+         (nr (if (= (car nb) 0) (sys-exec (list nat-bin "--call" "main") "") (list 1 "" "")))
+         (fails (+ fails (check "native-run" (and (= (car nr) 0) (r15-starts-with? (car (cdr nr)) (native-expected))))))
+         ;; C-1 defense in depth: a MirMod whose function name was never
+         ;; validated (built outside fe) still yields sealed C comments.
+         (m0 (fe/fe-ok-mir (fe/fe-compile (src-counter))))
+         (evil (cat "x */ int INJECTED_PWN; /* " nl "#define PWNED 1" nl "??/" nl))
+         (m1 (fe/make-mirmod (fe/mirmod-cap-mask m0) (fe/mirmod-types m0) (fe/mirmod-state-type m0)
+                             (fe/mirmod-schema-desc m0) (fe/mirmod-schema-hash-bytes m0)
+                             (rename-first-fn (fe/mirmod-fns m0) evil)
+                             (fe/mirmod-entry-init m0) (fe/mirmod-entry-update m0) (fe/mirmod-entry-view m0)
+                             (fe/mirmod-entry-migrate m0) (fe/mirmod-entry-render-row m0)))
+         (ar (aot/aot-emit-c11 m1 "r15evil"))
+         (csrc (aot/aot-ok-c ar))
+         (fails (+ fails (check "aot-evil-name-ok" (aot/aot-ok? ar))))
+         (fails (+ fails (check "aot-no-injection" (and (not (r15-contains? csrc "INJECTED_PWN;"))
+                                                        (not (r15-contains? csrc "#define PWNED"))
+                                                        (not (r15-contains? csrc "??/"))))))
+         (fails (+ fails (check "aot-comments-sealed" (comments-sealed? (r15-lines csrc 0 0 nil)))))
+         (c-path (cat dir "/r15_evil.c"))
+         (_ (write-file c-path csrc))
+         (cc (sys-exec (list "cc" "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-Iext/mobile/core"
+                             "-c" c-path "-o" (cat dir "/r15_evil.o"))
+                       ""))
+         (fails (+ fails (check "aot-evil-compiles" (= (car cc) 0))))
+         ;; M-2 parity: aot_c11 and bc_emit refuse to construct an Event even
+         ;; from a MirMod built outside fe.
+         (ev-mk (fe/MEMkStruct 32000 2 (list (fe/MEInt 0) (fe/MEInt 0) (fe/MEInt 0) (fe/MEInt 0)
+                                             (fe/MEInt 0) (fe/MEInt 0) (fe/MEInt 0) (fe/MEStr ""))))
+         (m2 (fe/make-mirmod 0 (fe/mirmod-types m0) (fe/mirmod-state-type m0)
+                             (fe/mirmod-schema-desc m0) (fe/mirmod-schema-hash-bytes m0)
+                             (list (fe/make-mirfn "init" 0 nil nil (fe/MTAny) ev-mk))
+                             0 0 0 65535 65535))
+         (fails (+ fails (check "aot-rejects-event-ctor" (aot/aot-err? (aot/aot-emit-c11 m2 "r15ev")))))
+         (fails (+ fails (check "bc-rejects-event-ctor" (bc/bc-err? (bc/bc-emit m2))))))
+    fails))
+
 ;; Run all frontend positive/negative checks and live C AMBC verifier + VM execution checks.
 (def- test-fe-bc ((dir str)) -> i64 (!io !fs !exec)
   (let* ((fails 0)
@@ -276,7 +561,8 @@
          (run-res (if (= (car cc-res) 0)
                     (sys-exec (list bin-path dir) "")
                     (cons 1 "skip")))
-         (fails (+ fails (check "c-driver-run" (= (car run-res) 0)))))
+         (fails (+ fails (check "c-driver-run" (= (car run-res) 0))))
+         (fails (+ fails (test-r15-fe dir))))
     (if (= fails 0)
       (progn (print "[PASS] test_wave2a_fe_bc: all frontend, AMBC verify, and VM execution checks passed") 0)
       (progn
