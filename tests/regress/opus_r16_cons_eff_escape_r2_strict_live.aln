@@ -1,0 +1,57 @@
+;; regress: modes=o1,noa64
+;; Neon 086d8feb reproduced the round-2 bottom escapes under `--strict-types`, a flag the regress harness cannot pass to
+;; a case: every `opus_r16_cons_eff_escape_r2_*_rej` sibling is rebuilt by `./build/alien --strict-types` at -O1, -O2
+;; and for AArch64 and must be rejected with a compile error before it can print, while the `_r2_builders_ok` control
+;; still prints 42 at -O1 and -O2 and builds for AArch64 under the same flag.
+
+;; `t` when `./build/alien --strict-types` with the `extra` flags rejects `path` with a type, capability or strict
+;; error and nothing escapes.
+(def- strict-rejects-p ((path str) (extra (list str))) -> bool !exec
+  (let* ((r (sys-exec (append (list "./build/alien" "--file" path "--strict-types") (append extra (list "--run" "main")))
+              ""))
+         (out (cat (cadr r) (nth 2 r))))
+    (and (not (fx= (car r) 0))
+         (or (fx>= (string-find out "Type error" 0) 0) (fx>= (string-find out "type error" 0) 0)
+           (fx>= (string-find out "Capability error" 0) 0))
+         (fx< (string-find out "IO-SIDE-EFFECT-ESCAPED" 0) 0)
+         (fx< (string-find out "Runtime type error" 0) 0))))
+
+;; `t` when the sibling case `name` is rejected at -O1, at -O2 and for AArch64.
+(def- case-p ((name str)) -> bool !exec
+  (let ((path (cat "tests/regress/opus_r16_cons_eff_escape_r2_" name "_rej.aln")))
+    (and (strict-rejects-p path nil)
+         (strict-rejects-p path (list "-O2"))
+         (strict-rejects-p path (list "--target" "aarch64-linux" "-O2")))))
+
+;; Path of the round-2 control case.
+(def- control-path () -> str "tests/regress/opus_r16_cons_eff_escape_r2_builders_ok.aln")
+
+;; `t` when `./build/alien --strict-types` with the `extra` flags builds the control and it prints 42.
+(def- strict-runs-p ((extra (list str))) -> bool !exec
+  (let* ((r (sys-exec (append (list "./build/alien" "--file" (control-path) "--strict-types") (append extra (list "--run" "main")))
+              ""))
+         (o (cadr r)))
+    (and (fx= (car r) 0) (fx>= (len o) 4) (equal (sub o (fx- (len o) 4) (len o)) "\n42\n"))))
+
+;; `t` when `./build/alien --strict-types` builds the control for AArch64 at -O2 (written to `bp`, then removed).
+(def- strict-builds-a64-p ((bp str)) -> bool (!fs !exec)
+  (let* ((r (sys-exec (list "./build/alien" "--file" (control-path) "--strict-types" "--target" "aarch64-linux" "-O2" "--out-elf" bp)
+              ""))
+         (ok (fx= (car r) 0)))
+    (if ok (progn (sys-unlink bp) t) nil)))
+
+;; `t` for every name in `names` whose sibling case is rejected (`case-p`), as one list.
+(def- cases-p ((names (list str)) (acc (list bool))) -> (list bool) !exec
+  (if (null names) (reverse acc) (cases-p (cdr names) (cons (case-p (car names)) acc))))
+
+;; Runs the twenty-nine round-2 rejection siblings and the three control builds under `--strict-types`.
+(def main () -> (list bool) (!io !fs !exec)
+  (let ((bp (cat "/tmp/alien_r16_cons_eff_r2_a64_" (str (sys-time-ns)))))
+    (append
+      (cases-p
+        (list "fnparam_unwrap" "fnparam_pick" "fnparam_vecset" "fnparam_pvec" "fnparam_getor" "fnparam_two"
+          "fnparam_apply" "fnparam_app3r" "fnparam_contra" "fnparam_run" "any_pick" "any_barelist" "any_chain"
+          "any_pvec" "any_two" "any_cons" "narrow_or" "narrow_hvec" "narrow_cross" "narrow_opt" "glits_list"
+          "glits_cons" "glits_pvec" "pfold" "vn" "rawstruct" "dotted_param" "dotted_values" "dotted_bind")
+        nil)
+      (list (strict-runs-p nil) (strict-runs-p (list "-O2")) (strict-builds-a64-p bp)))))

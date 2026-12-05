@@ -10445,9 +10445,12 @@ function xaChkShapeFormB(hn, args, n) {
   }
 }
 
-/** Reports whether a lambda return type (or any slot of `(values ...)`) contains an unsupported `!` uniqueness annotation. */
+/**
+ * Reports whether a lambda return type (or any slot of `(values ...)`) contains an unsupported `!` uniqueness annotation;
+ * a dotted `(values i64 . str)` tail is no slot, so it is left to type validation's clean error.
+ */
 function xaLamRetHasUniqListP(xs) {
-  if ((xs === null)) {
+  if ((!pairp(xs))) {
     return null;
   } else if (al_truthy(xaTypeIsUniqueP(head(xs)))) {
     return true;
