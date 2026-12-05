@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 30 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 37 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_acr_reactor_data_ir/0, xa_acr_reactor_data_labels/0, xa_acr_reactor_reloc_targets/0, xa_acr_reactor_x64_asm_ir/0, xa_acr_reactor_a64_asm_ir/0, xa_acr_reactor_asm_roots/0, xa_acr_reactor_apple_expected_sigs/0, xa_acr_reactor_apple_forms_for/1, xa_acr_reactor_apple_sigs_for/1, xa_acr_reactor_forms/0, xa_acr_reactor_expected_sigs/0, xa_acr_reactor_bclo_fn_lbls/1, xa_acr_reactor_manifest_for/1, xa_acr_reactor_manifest/0, xa_acr_selftest_reactor/0]).
+-export([xa_acr_reactor_data_ir/0, xa_acr_reactor_data_labels/0, xa_acr_reactor_reloc_targets/0, xa_acr_reactor_x64_asm_ir/0, xa_acr_reactor_a64_asm_ir/0, xa_acr_android_blocked_stub_p/1, xa_acr_reactor_x64_asm_ir_android/0, xa_acr_reactor_a64_asm_ir_android/0, xa_acr_reactor_asm_roots/0, xa_acr_reactor_apple_expected_sigs/0, xa_acr_reactor_apple_forms_for/1, xa_acr_reactor_apple_sigs_for/1, xa_acr_reactor_forms/0, xa_acr_reactor_expected_sigs/0, xa_acr_reactor_bclo_fn_lbls/1, xa_acr_reactor_manifest_for/1, xa_acr_reactor_manifest/0, xa_acr_selftest_reactor/0]).
 
 %% Tail-recursively reverse-prepend elements of rxs onto acc.
 % local
@@ -320,6 +320,74 @@ xa_acr_reactor_a64_asm_ir() ->
         [svc, 0],
         [ret]
     ].
+
+%% True for the raw syscall stubs Android app seccomp policy kills with SIGSYS (io_uring setup/enter/register on every
+%% release, epoll_pwait2 before Android 15); Android objects replace their bodies with an -ENOSYS return.
+xa_acr_android_blocked_stub_p(Lbl) ->
+    ((Lbl =:= "rt_acr_sys_io_uring_setup") orelse
+        (Lbl =:= "rt_acr_sys_io_uring_enter") orelse
+        (Lbl =:= "rt_acr_sys_io_uring_register") orelse
+        (Lbl =:= "rt_acr_sys_epoll_pwait2")).
+
+%% Drop normalized x86-64 IR up to and including the next ret (op 21).
+% local
+xa_acr_x64_drop_to_ret(Ir) ->
+    case (Ir =:= nil orelse Ir =:= []) of
+        true -> nil;
+        false -> case (al_car(al_car(Ir)) =:= 21) of
+            true -> al_cdr(Ir);
+            false -> xa_acr_x64_drop_to_ret(al_cdr(Ir))
+        end
+    end.
+
+%% Rewrite Android-blocked x86-64 stubs in normalized IR to `mov rax, -38; ret` (zero blocked syscall instructions).
+% local
+xa_acr_x64_android_stub_loop(Ir, Acc) ->
+    case (Ir =:= nil orelse Ir =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case ((al_car(al_car(Ir)) =:= 0) andalso
+            al_truthy(xa_acr_android_blocked_stub_p(al_nth(1, al_car(Ir))))) of
+            true -> xa_acr_x64_android_stub_loop(
+                xa_acr_x64_drop_to_ret(al_cdr(Ir)),
+                [[21] | [[4, 0, -38] | al_cons(al_car(Ir), Acc)]]
+            );
+            false -> xa_acr_x64_android_stub_loop(al_cdr(Ir), al_cons(al_car(Ir), Acc))
+        end
+    end.
+
+%% x86-64 reactor syscall stubs for x86-64 Android: io_uring and epoll_pwait2 return -ENOSYS without a syscall.
+xa_acr_reactor_x64_asm_ir_android() ->
+    xa_acr_x64_android_stub_loop(xa_acr_reactor_x64_asm_ir(), nil).
+
+%% Drop AArch64 ASM IR up to and including the next (ret).
+% local
+xa_acr_a64_drop_to_ret(Ir) ->
+    case (Ir =:= nil orelse Ir =:= []) of
+        true -> nil;
+        false -> case (al_car(Ir) =:= [ret]) of
+            true -> al_cdr(Ir);
+            false -> xa_acr_a64_drop_to_ret(al_cdr(Ir))
+        end
+    end.
+
+%% Rewrite Android-blocked AArch64 stubs to `movn x0, #37; ret` (-ENOSYS, zero blocked svc instructions).
+% local
+xa_acr_a64_android_stub_loop(Ir, Acc) ->
+    case (Ir =:= nil orelse Ir =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case ((al_car(al_car(Ir)) =:= lbl) andalso
+            al_truthy(xa_acr_android_blocked_stub_p(al_nth(1, al_car(Ir))))) of
+            true -> xa_acr_a64_android_stub_loop(
+                xa_acr_a64_drop_to_ret(al_cdr(Ir)),
+                [[ret] | [[movn, 0, 37, 0] | al_cons(al_car(Ir), Acc)]]
+            );
+            false -> xa_acr_a64_android_stub_loop(al_cdr(Ir), al_cons(al_car(Ir), Acc))
+        end
+    end.
+
+%% AArch64 reactor syscall stubs for aarch64-linux-android: io_uring and epoll_pwait2 return -ENOSYS without an svc.
+xa_acr_reactor_a64_asm_ir_android() ->
+    xa_acr_a64_android_stub_loop(xa_acr_reactor_a64_asm_ir(), nil).
 
 %% Declare handwritten ASM root signatures checked by xa-acr-c-check-asm-calls.
 xa_acr_reactor_asm_roots() ->
@@ -2088,28 +2156,39 @@ xa_acr_reactor_core_routines() ->
             '->',
             [i64],
             [attrs, noguard],
-            ['if', ['<=', ns, 0], [tailcall, "rt_acr_sys_epoll_pwait", epfd, buf, 64, ns, 0, 8]],
             [
-                'let',
-                [[disabled, i64, ['sym-addr', "acr_reactor_no_pwait2"]]],
+                impl,
                 [
-                    'if',
-                    ['==', ['load-acq', i64, ['i64->ptr', disabled], 0], 0],
+                    android,
+                    ['if', ['<=', ns, 0], [tailcall, "rt_acr_sys_epoll_pwait", epfd, buf, 64, ns, 0, 8]],
+                    [tailcall, "rt_acr_sys_epoll_pwait", epfd, buf, 64, [sdiv, ['+', ns, 999999], 1000000], 0, 8]
+                ],
+                [
+                    portable,
+                    ['if', ['<=', ns, 0], [tailcall, "rt_acr_sys_epoll_pwait", epfd, buf, 64, ns, 0, 8]],
                     [
                         'let',
-                        [[sec, i64, ['if', ['>=', ns, 1000000000], 1, 0]]],
-                        [store, i64, ['i64->ptr', ts], 0, sec],
-                        [store, i64, ['i64->ptr', ts], 8, ['-', ns, ['*', sec, 1000000000]]],
+                        [[disabled, i64, ['sym-addr', "acr_reactor_no_pwait2"]]],
                         [
-                            'let',
-                            [[rc, i64, [call, "rt_acr_sys_epoll_pwait2", epfd, buf, 64, ts, 0, 8]]],
-                            ['if', ['and', ['!=', rc, -38], ['!=', rc, -1], ['!=', rc, -13]], [ret, rc]],
-                            ['store-rel', i64, ['i64->ptr', disabled], 0, 1]
+                            'if',
+                            ['==', ['load-acq', i64, ['i64->ptr', disabled], 0], 0],
+                            [
+                                'let',
+                                [[sec, i64, ['if', ['>=', ns, 1000000000], 1, 0]]],
+                                [store, i64, ['i64->ptr', ts], 0, sec],
+                                [store, i64, ['i64->ptr', ts], 8, ['-', ns, ['*', sec, 1000000000]]],
+                                [
+                                    'let',
+                                    [[rc, i64, [call, "rt_acr_sys_epoll_pwait2", epfd, buf, 64, ts, 0, 8]]],
+                                    ['if', ['and', ['!=', rc, -38], ['!=', rc, -1], ['!=', rc, -13]], [ret, rc]],
+                                    ['store-rel', i64, ['i64->ptr', disabled], 0, 1]
+                                ]
+                            ]
                         ]
-                    ]
+                    ],
+                    [tailcall, "rt_acr_sys_epoll_pwait", epfd, buf, 64, [sdiv, ['+', ns, 999999], 1000000], 0, 8]
                 ]
-            ],
-            [tailcall, "rt_acr_sys_epoll_pwait", epfd, buf, 64, [sdiv, ['+', ns, 999999], 1000000], 0, 8]
+            ]
         ],
         [
             routine,
@@ -3179,6 +3258,7 @@ xa_acr_reactor_core_routines() ->
                                 [
                                     impl,
                                     [apple, [progn]],
+                                    [android, [progn]],
                                     [portable, ['if', ['!=', uring_req, 0], ['call-void', "rt_acr_uring_init_shards", shards, nshards]]]
                                 ],
                                 ['set!', si, 0],
@@ -3189,6 +3269,38 @@ xa_acr_reactor_core_routines() ->
                                         impl,
                                         [
                                             apple,
+                                            [
+                                                'let',
+                                                [
+                                                    [sb, i64, ['+', shards, [shl, si, 7]]],
+                                                    [tc, i64, [call, "rt_w2p_alloc_thread_tc", 0, 3, 0, 0, 0, 0, 0]],
+                                                    [tid_out, i64, ['ptr->i64', [alloca, 8]]]
+                                                ],
+                                                [
+                                                    'if',
+                                                    ['==', tc, 0],
+                                                    [
+                                                        progn,
+                                                        ['call-void', "rt_spin_unlock", lk],
+                                                        ['call-void', "rt_fatal_str", [data, "acr_d_msg_reactor_init_err"]],
+                                                        [ret]
+                                                    ]
+                                                ],
+                                                [
+                                                    'if',
+                                                    ['<', [call, "rt_pal_thread_spawn_tc", ['sym-addr', "rt_acr_reactor_entry"], sb, tc, tid_out], 0],
+                                                    [
+                                                        progn,
+                                                        ['sys-void', munmap, tc, 131072],
+                                                        ['call-void', "rt_spin_unlock", lk],
+                                                        ['call-void', "rt_fatal_str", [data, "acr_d_msg_reactor_init_err"]],
+                                                        [ret]
+                                                    ]
+                                                ]
+                                            ]
+                                        ],
+                                        [
+                                            android,
                                             [
                                                 'let',
                                                 [
@@ -4053,69 +4165,110 @@ xa_acr_reactor_unix_routines() ->
             [i64],
             [attrs, noguard],
             [
-                'let',
-                [[buf, ptr, [alloca, 256]]],
-                [memset, buf, 0, 256],
+                impl,
                 [
-                    'let',
-                    [[rc, i64, [sys, statx, -100, cpath, 2304, 2047, ['ptr->i64', buf]]]],
+                    android,
                     [
-                        'if',
-                        ['==', rc, 0],
+                        'let',
+                        [[buf, ptr, [alloca, 256]]],
+                        [memset, buf, 0, 256],
                         [
-                            progn,
-                            [store, i64, ['i64->ptr', out_i], 0, ['and', [zext, i64, [load, i16, buf, 28]], 65535]],
-                            [store, i64, ['i64->ptr', out_i], 24, [load, i64, buf, 32]],
+                            'let',
+                            [[rc, i64, [sys, newfstatat, -100, cpath, ['ptr->i64', buf], 256]]],
+                            ['if', ['!=', rc, 0], [ret, rc]],
                             [
-                                store,
-                                i64,
-                                ['i64->ptr', out_i],
-                                32,
+                                'let*',
                                 [
-                                    'or',
-                                    [shl, [zext, i64, [load, i32, buf, 136]], 32],
-                                    ['and', [zext, i64, [load, i32, buf, 140]], 4294967295]
-                                ]
-                            ],
-                            [ret, 0]
+                                    [st_dev, i64, [load, i64, buf, 0]],
+                                    [maj, i64, ['or', ['and', [shr, st_dev, 8], 4095], ['and', [shr, st_dev, 32], 4294963200]]],
+                                    [min, i64, ['or', ['and', st_dev, 255], ['and', [shr, st_dev, 12], 4294967040]]],
+                                    [
+                                        mode,
+                                        i64,
+                                        [
+                                            'if',
+                                            ['==', ['arch-id'], 0],
+                                            ['and', [zext, i64, [load, i32, buf, 24]], 4294967295],
+                                            ['and', [zext, i64, [load, i32, buf, 16]], 4294967295]
+                                        ]
+                                    ]
+                                ],
+                                [store, i64, ['i64->ptr', out_i], 0, mode],
+                                [store, i64, ['i64->ptr', out_i], 24, [load, i64, buf, 8]],
+                                [store, i64, ['i64->ptr', out_i], 32, ['or', [shl, maj, 32], min]],
+                                [ret, 0]
+                            ]
                         ]
-                    ],
+                    ]
+                ],
+                [
+                    portable,
                     [
-                        'if',
-                        ['or', ['==', rc, -38], ['==', rc, -1]],
+                        'let',
+                        [[buf, ptr, [alloca, 256]]],
+                        [memset, buf, 0, 256],
                         [
-                            progn,
-                            [memset, buf, 0, 256],
-                            ['set!', rc, [sys, newfstatat, -100, cpath, ['ptr->i64', buf], 256]],
+                            'let',
+                            [[rc, i64, [sys, statx, -100, cpath, 2304, 2047, ['ptr->i64', buf]]]],
                             [
                                 'if',
                                 ['==', rc, 0],
                                 [
-                                    'let*',
+                                    progn,
+                                    [store, i64, ['i64->ptr', out_i], 0, ['and', [zext, i64, [load, i16, buf, 28]], 65535]],
+                                    [store, i64, ['i64->ptr', out_i], 24, [load, i64, buf, 32]],
                                     [
-                                        [st_dev, i64, [load, i64, buf, 0]],
-                                        [maj, i64, ['or', ['and', [shr, st_dev, 8], 4095], ['and', [shr, st_dev, 32], 4294963200]]],
-                                        [min, i64, ['or', ['and', st_dev, 255], ['and', [shr, st_dev, 12], 4294967040]]],
+                                        store,
+                                        i64,
+                                        ['i64->ptr', out_i],
+                                        32,
                                         [
-                                            mode,
-                                            i64,
-                                            [
-                                                'if',
-                                                ['==', ['arch-id'], 0],
-                                                ['and', [zext, i64, [load, i32, buf, 24]], 4294967295],
-                                                ['and', [zext, i64, [load, i32, buf, 16]], 4294967295]
-                                            ]
+                                            'or',
+                                            [shl, [zext, i64, [load, i32, buf, 136]], 32],
+                                            ['and', [zext, i64, [load, i32, buf, 140]], 4294967295]
                                         ]
                                     ],
-                                    [store, i64, ['i64->ptr', out_i], 0, mode],
-                                    [store, i64, ['i64->ptr', out_i], 24, [load, i64, buf, 8]],
-                                    [store, i64, ['i64->ptr', out_i], 32, ['or', [shl, maj, 32], min]],
                                     [ret, 0]
                                 ]
-                            ]
+                            ],
+                            [
+                                'if',
+                                ['or', ['==', rc, -38], ['==', rc, -1]],
+                                [
+                                    progn,
+                                    [memset, buf, 0, 256],
+                                    ['set!', rc, [sys, newfstatat, -100, cpath, ['ptr->i64', buf], 256]],
+                                    [
+                                        'if',
+                                        ['==', rc, 0],
+                                        [
+                                            'let*',
+                                            [
+                                                [st_dev, i64, [load, i64, buf, 0]],
+                                                [maj, i64, ['or', ['and', [shr, st_dev, 8], 4095], ['and', [shr, st_dev, 32], 4294963200]]],
+                                                [min, i64, ['or', ['and', st_dev, 255], ['and', [shr, st_dev, 12], 4294967040]]],
+                                                [
+                                                    mode,
+                                                    i64,
+                                                    [
+                                                        'if',
+                                                        ['==', ['arch-id'], 0],
+                                                        ['and', [zext, i64, [load, i32, buf, 24]], 4294967295],
+                                                        ['and', [zext, i64, [load, i32, buf, 16]], 4294967295]
+                                                    ]
+                                                ]
+                                            ],
+                                            [store, i64, ['i64->ptr', out_i], 0, mode],
+                                            [store, i64, ['i64->ptr', out_i], 24, [load, i64, buf, 8]],
+                                            [store, i64, ['i64->ptr', out_i], 32, ['or', [shl, maj, 32], min]],
+                                            [ret, 0]
+                                        ]
+                                    ]
+                                ]
+                            ],
+                            [ret, rc]
                         ]
-                    ],
-                    [ret, rc]
+                    ]
                 ]
             ]
         ],
@@ -6328,15 +6481,22 @@ xa_acr_reactor_tcp_routines() ->
             [i64],
             [attrs, noguard],
             [
-                'let',
-                [[params, i64, ['ptr->i64', [alloca, 128]]], [i, i64, 0]],
-                [while, ['<', i, 128], [store, i64, ['i64->ptr', ['+', params, i]], 0, 0], ['set!', i, ['+', i, 8]]],
+                impl,
+                [android, [ret, -38]],
                 [
-                    'let',
-                    [[rfd, i64, [call, "rt_acr_sys_io_uring_setup", 4, params]]],
-                    ['if', ['<', rfd, 0], [ret, rfd]],
-                    ['sys-void', close, rfd],
-                    [ret, 1]
+                    portable,
+                    [
+                        'let',
+                        [[params, i64, ['ptr->i64', [alloca, 128]]], [i, i64, 0]],
+                        [while, ['<', i, 128], [store, i64, ['i64->ptr', ['+', params, i]], 0, 0], ['set!', i, ['+', i, 8]]],
+                        [
+                            'let',
+                            [[rfd, i64, [call, "rt_acr_sys_io_uring_setup", 4, params]]],
+                            ['if', ['<', rfd, 0], [ret, rfd]],
+                            ['sys-void', close, rfd],
+                            [ret, 1]
+                        ]
+                    ]
                 ]
             ]
         ],
@@ -8189,6 +8349,22 @@ xa_acr_reactor_node_routines() ->
                         ]
                     ],
                     [
+                        android,
+                        [
+                            'let',
+                            [
+                                [tc, i64, [call, "rt_w2p_alloc_thread_tc", 0, 3, 0, 0, 0, 0, 0]],
+                                [tid_out, i64, ['ptr->i64', [alloca, 8]]]
+                            ],
+                            ['if', ['==', tc, 0], [progn, ['call-void', "rt_spin_unlock", lk], [ret]]],
+                            [
+                                'if',
+                                ['<', [call, "rt_pal_thread_spawn_tc", ['sym-addr', "rt_acr_ctrl_worker_entry"], 0, tc, tid_out], 0],
+                                [progn, ['sys-void', munmap, tc, 131072], ['call-void', "rt_spin_unlock", lk], [ret]]
+                            ]
+                        ]
+                    ],
+                    [
                         portable,
                         [
                             'let',
@@ -8560,6 +8736,7 @@ xa_acr_reactor_node_routines() ->
                     [
                         impl,
                         [apple, ['if', ['>', tid, 0], ['call-void', "rt_w2p_dead_push", sb, ssz, tc, tid]]],
+                        [android, ['if', ['>', tid, 0], ['call-void', "rt_w2p_dead_push", sb, ssz, tc, tid]]],
                         [
                             portable,
                             ['if', ['and', ['!=', sb, 0], ['>', tid, 0]], ['call-void', "rt_w2p_dead_push", sb, ssz, tc, tid]]
@@ -8890,6 +9067,7 @@ xa_acr_reactor_node_routines() ->
                     [
                         impl,
                         [apple, ['if', ['>', tid, 0], ['call-void', "rt_w2p_dead_push", sb, ssz, tc, tid]]],
+                        [android, ['if', ['>', tid, 0], ['call-void', "rt_w2p_dead_push", sb, ssz, tc, tid]]],
                         [
                             portable,
                             ['if', ['and', ['!=', sb, 0], ['>', tid, 0]], ['call-void', "rt_w2p_dead_push", sb, ssz, tc, tid]]
@@ -8935,6 +9113,24 @@ xa_acr_reactor_node_routines() ->
                             impl,
                             [
                                 apple,
+                                [
+                                    'let',
+                                    [
+                                        [tc, i64, [call, "rt_w2p_alloc_thread_tc", 0, 3, 0, 0, 0, 0, 0]],
+                                        [tid_out, i64, ['ptr->i64', [alloca, 8]]]
+                                    ],
+                                    ['if', ['==', tc, 0], [progn, [call, "rt_w2p_hs_rel", cfd], ['sys-void', close, cfd], [continue]]],
+                                    [store, i64, ['i64->ptr', tc], 584, 0],
+                                    [store, i64, ['i64->ptr', tc], 592, 0],
+                                    [
+                                        'if',
+                                        ['<', [call, "rt_pal_thread_spawn_tc", ['sym-addr', "rt_acr_node_conn_loop"], cfd, tc, tid_out], 0],
+                                        [progn, ['sys-void', munmap, tc, 131072], [call, "rt_w2p_hs_rel", cfd], ['sys-void', close, cfd]]
+                                    ]
+                                ]
+                            ],
+                            [
+                                android,
                                 [
                                     'let',
                                     [
@@ -9218,6 +9414,47 @@ xa_acr_reactor_node_routines() ->
                                         [ret, [true]]
                                     ],
                                     [
+                                        android,
+                                        [
+                                            'let',
+                                            [
+                                                [tc, i64, [call, "rt_w2p_alloc_thread_tc", 0, 3, 0, 0, 0, 0, 0]],
+                                                [tid_out, i64, ['ptr->i64', [alloca, 8]]]
+                                            ],
+                                            [
+                                                'if',
+                                                ['==', tc, 0],
+                                                [
+                                                    progn,
+                                                    ['sys-void', close, fd],
+                                                    ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_node_listen_claimed"]], 0, 0],
+                                                    ['call-void', "rt_fatal_str", [data, "acr_d_node_msg_clone_err"]],
+                                                    [ret, [nil]]
+                                                ]
+                                            ],
+                                            ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_node_id"]], 0, ni],
+                                            ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_listen_port"]], 0, bport],
+                                            ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_listen_fd"]], 0, fd],
+                                            [
+                                                'if',
+                                                ['<', [call, "rt_pal_thread_spawn_tc", ['sym-addr', "rt_acr_node_accept_loop"], fd, tc, tid_out], 0],
+                                                [
+                                                    progn,
+                                                    ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_listen_fd"]], 0, -1],
+                                                    ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_listen_port"]], 0, 0],
+                                                    ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_node_id"]], 0, 0],
+                                                    ['sys-void', munmap, tc, 131072],
+                                                    ['sys-void', close, fd],
+                                                    ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_node_listen_claimed"]], 0, 0],
+                                                    ['call-void', "rt_fatal_str", [data, "acr_d_node_msg_clone_err"]],
+                                                    [ret, [nil]]
+                                                ]
+                                            ]
+                                        ],
+                                        ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_node_listen_claimed"]], 0, 2],
+                                        [ret, [true]]
+                                    ],
+                                    [
                                         portable,
                                         [
                                             'let',
@@ -9384,6 +9621,115 @@ xa_acr_reactor_node_routines() ->
                                     impl,
                                     [
                                         apple,
+                                        [
+                                            'let',
+                                            [[ctx, i64, [call, "rt_acr_conn_alloc"]]],
+                                            [
+                                                'if',
+                                                ['==', ctx, 0],
+                                                [
+                                                    progn,
+                                                    ['sys-void', close, fd],
+                                                    ['call-void', "rt_fatal_str", [data, "acr_d_node_msg_clone_err"]],
+                                                    [ret, [nil]]
+                                                ]
+                                            ],
+                                            [
+                                                'let',
+                                                [
+                                                    [tc, i64, [call, "rt_w2p_alloc_thread_tc", 0, 3, 0, 0, 0, 0, 0]],
+                                                    [tid_out, i64, ['ptr->i64', [alloca, 8]]]
+                                                ],
+                                                [
+                                                    'if',
+                                                    ['==', tc, 0],
+                                                    [
+                                                        progn,
+                                                        ['call-void', "rt_acr_conn_release", ctx],
+                                                        ['sys-void', close, fd],
+                                                        ['call-void', "rt_fatal_str", [data, "acr_d_node_msg_clone_err"]],
+                                                        [ret, [nil]]
+                                                    ]
+                                                ],
+                                                [store, i64, ['i64->ptr', tc], 584, 0],
+                                                [store, i64, ['i64->ptr', tc], 592, 0],
+                                                [
+                                                    'let',
+                                                    [[now, i64, [call, "rt_w1s_now_ns"]]],
+                                                    [
+                                                        'if',
+                                                        ['or', ['<', now, 0], ['!=', [call, "rt_acr_node_lock_peer", peer, ['+', now, 10000000000]], 0]],
+                                                        [
+                                                            progn,
+                                                            ['call-void', "rt_acr_conn_release", ctx],
+                                                            ['sys-void', munmap, tc, 131072],
+                                                            ['sys-void', close, fd],
+                                                            ['call-void', "rt_fatal_str", [data, "acr_d_node_msg_net_err"]],
+                                                            [ret, [nil]]
+                                                        ]
+                                                    ]
+                                                ],
+                                                [
+                                                    'let*',
+                                                    [
+                                                        [old_fd, i64, ['load-acq', i64, ['i64->ptr', peer], 8]],
+                                                        [old_gen, i64, ['load-acq', i64, ['i64->ptr', peer], 32]],
+                                                        [new_gen, i64, ['+', old_gen, 1]]
+                                                    ],
+                                                    [store, i64, ['i64->ptr', ctx], 0, fd],
+                                                    [store, i64, ['i64->ptr', ctx], 8, peer],
+                                                    [store, i64, ['i64->ptr', ctx], 24, ni],
+                                                    [store, i64, ['i64->ptr', ctx], 32, new_gen],
+                                                    ['store-rel', i64, ['i64->ptr', peer], 32, new_gen],
+                                                    ['store-rel', i64, ['i64->ptr', peer], 8, fd],
+                                                    [
+                                                        'if',
+                                                        ['>=', old_fd, 0],
+                                                        [progn, ['call-void', "rt_acr_reactor_del_fd", old_fd], ['sys-void', shutdown, old_fd, 2]]
+                                                    ],
+                                                    ['call-void', "rt_spin_unlock", ['+', peer, 16]],
+                                                    ['if', ['>=', old_fd, 0], ['call-void', "rt_acr_rmon_flush_node_gen", ni, old_gen]],
+                                                    [
+                                                        'if',
+                                                        ['<', [call, "rt_pal_thread_spawn_tc", ['sym-addr', "rt_acr_peer_watch_loop"], ctx, tc, tid_out], 0],
+                                                        [
+                                                            progn,
+                                                            [
+                                                                'let',
+                                                                [[now2, i64, [call, "rt_w1s_now_ns"]]],
+                                                                [
+                                                                    'if',
+                                                                    ['and', ['>=', now2, 0], ['==', [call, "rt_acr_node_lock_peer", peer, ['+', now2, 2000000000]], 0]],
+                                                                    [
+                                                                        progn,
+                                                                        [
+                                                                            'if',
+                                                                            [
+                                                                                'and',
+                                                                                ['==', ['load-acq', i64, ['i64->ptr', peer], 8], fd],
+                                                                                ['==', ['load-acq', i64, ['i64->ptr', peer], 32], new_gen]
+                                                                            ],
+                                                                            [progn, ['store-rel', i64, ['i64->ptr', peer], 8, -1], ['call-void', "rt_acr_reactor_del_fd", fd]]
+                                                                        ],
+                                                                        ['call-void', "rt_spin_unlock", ['+', peer, 16]]
+                                                                    ]
+                                                                ]
+                                                            ],
+                                                            ['call-void', "rt_acr_conn_release", ctx],
+                                                            ['sys-void', munmap, tc, 131072],
+                                                            ['sys-void', close, fd],
+                                                            ['call-void', "rt_acr_rmon_flush_node_gen", ni, new_gen],
+                                                            ['call-void', "rt_fatal_str", [data, "acr_d_node_msg_clone_err"]],
+                                                            [ret, [nil]]
+                                                        ]
+                                                    ]
+                                                ],
+                                                [ret, [true]]
+                                            ]
+                                        ]
+                                    ],
+                                    [
+                                        android,
                                         [
                                             'let',
                                             [[ctx, i64, [call, "rt_acr_conn_alloc"]]],

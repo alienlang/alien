@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 1085 fns, 0 structs | 117 effectful]
+// [Alien pure view (rust) | 1086 fns, 0 structs | 117 effectful]
 // effects: sys-exec=2, xa-jit-call=3, io=5
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -16194,6 +16194,41 @@ pub fn xa_air_m4b_tramp_try_unwind_ir_td(acc: Val, tc_r15_p: Val, ffi_p: Val) ->
     }
 }
 
+/// Emit M4b concurrency and sandbox trampolines for target flags: x86-64 Android (android-p, tc-r15) gets a raw-mode
+/// `rt_jit_invoke_tramp` that tail-jumps to the entry with its arguments unpacked (the actor error hook runs through
+/// it, so a trapping actor unwinds to its catch point instead of exiting the process) and returns nil for every
+/// sandboxed (!jit) mode; Win64 and SysV keep xa-air-m4b-tramp-par-sb-ir-opts.
+pub fn xa_air_m4b_tramp_par_sb_ir_td(acc: Val, tc_r15_p: Val, android_p: Val) -> Val {
+    if (al_truthy(tc_r15_p) && al_truthy(android_p)) {
+        xa_asm(
+            acc,
+            label("rt_clone_thread"),
+            mov_ri(0, -38),
+            ret(),
+            label("rt_sb_longjmp"),
+            mov_rr(0, 7),
+            mov_rgs(5, 344),
+            mov_rgs(4, 352),
+            mov_rgs(3, 376),
+            mov_rgs(14, 384),
+            mov_rgs(11, 360),
+            jmp_r(11),
+            label("rt_jit_invoke_tramp"),
+            cmp_ri(1, 0),
+            jcc("ne", ".Lm4b_jit_r15_deny"),
+            mov_ri(0, 0),
+            mov_gsr(200, 0),
+            mov_rr(11, 7),
+            jmp(".Lm4b_cclo_unpack"),
+            label(".Lm4b_jit_r15_deny"),
+            mov_ri(0, 7),
+            ret()
+        )
+    } else {
+        xa_air_m4b_tramp_par_sb_ir_opts(acc, tc_r15_p)
+    }
+}
+
 /// Emit M4b concurrency and sandbox trampolines with optional tc-r15 mode (no Linux syscall/arch_prctl or r15 clobber).
 pub fn xa_air_m4b_tramp_par_sb_ir_opts(acc: Val, tc_r15_p: Val) -> Val {
     if al_truthy(tc_r15_p) {
@@ -20427,7 +20462,7 @@ pub fn xa_obj_finish_x64(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, da
     let bclo_refs = xa_air_m4b_merge_bclos(bclo_refs1, xa_air_rt_collect_bclo_refs(None, modf));
     let t0 = xa_air_m4b_tramp_clo_ir_opts(None, tc_r15_p);
     let t1 = xa_air_m4b_tramp_try_unwind_ir_td(t0, tc_r15_p, (if al_truthy(lib_p) { lib_p } else { has_ffi }));
-    let t2 = xa_air_m4b_tramp_par_sb_ir_opts(t1, tc_r15_p);
+    let t2 = xa_air_m4b_tramp_par_sb_ir_td(t1, tc_r15_p, (if (!tgt_desc.is_none()) { xa_tgt_android_p(tgt_desc) } else { None }));
     let tramp_ir = xa_append_fast(reverse(xa_air_m4b_tramp_shani_ir(t2)), tail(pswap));
     let exp_ir = xa_be_x64_emit_export_c_tramps_td(
         exps,
