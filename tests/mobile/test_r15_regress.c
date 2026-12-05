@@ -17,6 +17,9 @@
  *   Neon follow-ups: HIGH-2 (re-entry from measure_text, deferred destroy)
  *   and MEDIUM-2 (OP_LIST_WINDOW / scrolls replayed at the commit boundary
  *   for the surviving incarnation, after every row OP_CREATE).
+ *   R16  a parent whose children were all removed by a committed patch can be
+ *        refilled (the Pass 1 clone no longer keeps a capacity without a
+ *        buffer, which made OP_INSERT_CHILD write through NULL).
  *
  * Usage: test_r15_regress TEXTFIELD.ambc   (built by run_mobile_tests.aln from
  * tests/mobile/r15_textfield.aln). Exits 0 and prints [PASS] lines on success.
@@ -442,6 +445,66 @@ static void test_m2_window_order(void) {
   puts("[PASS] MEDIUM-2: list windows and scrolls replay at the commit boundary for surviving incarnations");
 }
 
+/* ---- R16: refill a parent whose children were all removed --------------- */
+
+/* Patch for frame `seq` (FULL_RESET when seq == 1) that leaves VSTACK 1 as the
+ * root with exactly the children `ids[0..n)`, creating each one. */
+static uint32_t refill_patch(uint32_t seq, const uint32_t *ids, uint32_t n) {
+  AmPw w;
+  am_pw_begin(&w, g_patch, sizeof(g_patch), false);
+  if (seq == 1U) {
+    am_pw_create(&w, 1, AM_VIEW_VSTACK);
+    am_pw_set_root(&w, 1);
+    am_pw_frame(&w, 1, 0, 0, 1600, 1600);
+  }
+  for (uint32_t i = 0; i < n; ++i) {
+    am_pw_create(&w, ids[i], AM_VIEW_TEXT);
+    am_pw_insert_child(&w, 1, ids[i], i);
+    am_pw_frame(&w, ids[i], 0, (int32_t)(160U * i), 1600, 160);
+  }
+  am_pw_finish(&w, seq == 1U ? AMBP_FLAG_FULL_RESET : 0U, 1, seq);
+  return w.len;
+}
+
+/* Remove and destroy every child of VSTACK 1 in frame `seq`. */
+static uint32_t empty_patch(uint32_t seq, const uint32_t *ids, uint32_t n) {
+  AmPw w;
+  am_pw_begin(&w, g_patch, sizeof(g_patch), false);
+  for (uint32_t i = 0; i < n; ++i) {
+    am_pw_remove_child(&w, 1, ids[i]);
+    am_pw_destroy(&w, ids[i]);
+  }
+  am_pw_finish(&w, 0U, 1, seq);
+  return w.len;
+}
+
+/* A committed node whose children were all removed keeps a spare child
+ * buffer. Pass 1 clones it into the candidate tree, and the clone must not
+ * inherit that capacity without the buffer: INSERT_CHILD into the emptied
+ * parent used to write through a NULL children array (SIGSEGV). */
+static void test_r16_refill_emptied_parent(void) {
+  AmMockUIKit m;
+  AMUIKitOps o;
+  AmIosHost *h = fresh_host(&m, &o);
+  const uint32_t first[3] = {2, 3, 4}, second[1] = {5}, third[2] = {6, 7};
+  need(apply(h, g_patch, refill_patch(1, first, 3)) == AM_OK, "mount VSTACK with three children");
+  need(apply(h, g_patch, empty_patch(2, first, 3)) == AM_OK, "remove every child");
+  const AmMockView *root = am_mock_uikit_find(&m, 1);
+  need(root && root->child_count == 0U && m.live_count == 1U, "root is empty");
+  need(apply(h, g_patch, refill_patch(3, second, 1)) == AM_OK, "insert into the emptied parent");
+  root = am_mock_uikit_find(&m, 1);
+  need(root && root->child_count == 1U && root->children[0] == 5U && m.live_count == 2U,
+       "refilled parent holds its new child");
+  need(apply(h, g_patch, empty_patch(4, second, 1)) == AM_OK, "empty the parent again");
+  need(apply(h, g_patch, refill_patch(5, third, 2)) == AM_OK, "refill with two children");
+  root = am_mock_uikit_find(&m, 1);
+  need(root && root->child_count == 2U && root->children[0] == 6U && root->children[1] == 7U &&
+           am_ios_host_live_count(h) == 3U && m.live_count == 3U,
+       "second refill keeps child order and live counts");
+  am_ios_host_destroy(h);
+  puts("[PASS] R16: a parent emptied by a committed patch can be refilled");
+}
+
 /* ---- Neon HIGH-2: re-entry from measure_text ---------------------------- */
 
 static AmIosHost *g_mt_host;
@@ -528,6 +591,7 @@ int main(int argc, char **argv) {
   test_m4_reload_busy();
   test_m4_text_edits(argv[1]);
   test_m2_window_order();
+  test_r16_refill_emptied_parent();
   test_h2_measure_reentry(argv[1]);
   printf("[PASS] R15 iOS host regressions: %d checks\n", g_checks);
   return 0;
