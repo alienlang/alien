@@ -18372,3 +18372,23 @@
                (list 19 15) (list 19 14) (list 19 13) (list 19 12) (list 19 5) (list 19 3)
                (list 21))))
     (xa-append-fast a1 a2)))
+
+;; Wave 0 interface wrapper: compile AIR-L function to x86-64 IR with explicit RA target and target descriptor td.
+(def xa-be-x64-compile-fn-td (fn fn-lbl-map data-map cmod fast-ra-p check-p ra-tgt td)
+  (xa-be-x64-compile-fn-with-tgt fn fn-lbl-map data-map cmod fast-ra-p check-p ra-tgt))
+
+;; Wave 0 interface wrapper: emit x86-64 export-c trampoline IR for target descriptor td (SysV/Win64/Android-x64).
+(def xa-be-x64-emit-export-c-tramp-lbl-td (export-decl lib-pfx flbl td)
+  (xa-be-x64-emit-export-c-tramp-lbl export-decl lib-pfx flbl))
+
+;; Wave 0 interface wrapper: emit x86-64 library lifecycle wrappers for target descriptor td.
+(def xa-be-x64-emit-lib-lifecycle-wrappers-td (lib-pfx td)
+  (xa-be-x64-emit-lib-lifecycle-wrappers lib-pfx))
+
+;; Wave 0 interface wrapper: emit x86-64 standalone C main wrapper for target descriptor td.
+(def xa-be-x64-emit-x64-c-main-td (entry-fn-lbl td)
+  (xa-be-x64-emit-x64-c-main entry-fn-lbl))
+
+;; Wave 0 interface wrapper: emit x86-64 static C-ABI callback trampolines for ffi-callback descriptors.
+(def xa-be-x64-emit-callback-tramps (cbs tgt-desc fn-lbl-map)
+  nil)

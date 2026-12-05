@@ -184,7 +184,7 @@ Every target uses the same tagged-word model.
 - **Header word** = `size<<8 | kind`, kind a multiple of 8 (Appendix A).
 - **Forwarding**: the header is replaced by the new tagged pointer; `header & 7 != 0` means forwarded.
 - **Generations and freezing by address range**: nursery, old, perm (frozen constants, symbols) and static data are told apart by address, so headers carry no GC bits.
-- A word is **GC-safe** if its tag is 0 or 7, or it is a valid tagged pointer, or it points outside every heap ([`rt_gc_copy`](../src/xa_air_rt.aln#L3677) and [`rt_rem_slot`](../src/xa_air_rt_w1_sys.aln#L562) both skip tags 0 and 7).
+- A word is **GC-safe** if its tag is 0 or 7, or it is a valid tagged pointer, or it points outside every heap ([`rt_gc_copy`](../src/xa_air_rt.aln#L3689) and [`rt_rem_slot`](../src/xa_air_rt_w1_sys.aln#L562) both skip tags 0 and 7).
 
 ### 4.1 Representation types
 
@@ -451,7 +451,7 @@ The register allocator and frame builder implement R1–R4; the front end never 
 - The object is initialised by plain stores and tagged with `l.tag` **before the next safepoint** (P1), and every `val` field holds a GC-safe word by then (otherwise use `l.alloc.fill`); the verifier checks both. The initialising stores may skip the barrier only if `p` is `young` (constant `N` at most `YOUNG_MAX`); a large or variable-size allocation may come from the old generation, so it uses `l.alloc.fill` and `l.store.wb` for `val` fields.
 - `l.alloc.fill N HDR v`: `v` is stored into the new object *after* the allocation slow path, so the backend keeps `v` rooted across that safepoint and reloads it before the fill loop.
 - `hp`/`hl` are pinned registers on every target (x86-64 `r12`/`r13`, AArch64 `x27`/`x26`), so the fast path is 3–5 instructions.
-- **Cold-safepoint `l.alloc` (x86-64):** plain `l.alloc` carries MIR flag `256` (cold safepoint). Its inline bump fast path clobbers only `rax`/`rcx` (`r11` stays reserved), so other caller-saved registers stay live across allocations on the hot path. The out-of-line [`rt_alloc`](../src/xa_air_rt.aln#L3644) slow path saves every caller-saved register live across the safepoint into RA-planned save slots ([`xa-air-ra-res-save-plan`](../src/xa_air_ra.aln#L4298): counted GC slots for `val`, raw slots otherwise), calls `rt_alloc`, reloads those registers, and resets the GC save slots to `nil` (`7`).
+- **Cold-safepoint `l.alloc` (x86-64):** plain `l.alloc` carries MIR flag `256` (cold safepoint). Its inline bump fast path clobbers only `rax`/`rcx` (`r11` stays reserved), so other caller-saved registers stay live across allocations on the hot path. The out-of-line [`rt_alloc`](../src/xa_air_rt.aln#L3656) slow path saves every caller-saved register live across the safepoint into RA-planned save slots ([`xa-air-ra-res-save-plan`](../src/xa_air_ra.aln#L4336): counted GC slots for `val`, raw slots otherwise), calls `rt_alloc`, reloads those registers, and resets the GC save slots to `nil` (`7`).
 - **Coalescing** (an L pass) merges consecutive constant allocations with no safepoint, `move`, `hp` or `trap` between them into one bump.
 
 ### 6.4 Write barrier
@@ -490,7 +490,7 @@ Instruction selection runs **before** register allocation and produces target MI
 
 - **MIR operand constraints** (target-supplied per MIR op): `Use(vreg, class|fixed)`, `Def(vreg, class|fixed|tied-to-use-i)` (2-address), `EarlyDef(vreg, class)` (clobbered before inputs end), `Clobber(preg-set)` (`syscall`, `idiv`, `call.rt`), and `FlagDef`/`FlagUse` (CPU flag live ranges).
 - **Flag liveness invariant:** no flag-clobbering op (spill offset arithmetic, parallel-copy `add`/`xor`) is inserted between a `FlagDef` and its `FlagUse`.
-- **Exact live ranges with lifetime holes:** intervals record the calls, safepoints and clobbering instructions they are actually live across ([`xa-air-ra-xp-context`](../src/xa_air_ra.aln#L3245): positions where the vreg has a later use in that block or is live-out), so two values share a register whenever their ranges are disjoint, and a value crossing no call may stay in a caller-saved register. Pure copies may share their source's register (copy classes), and fixed-operand uses (a variable shift count in `rcx`) are soft clobbers the allocator avoids when another register fits.
+- **Exact live ranges with lifetime holes:** intervals record the calls, safepoints and clobbering instructions they are actually live across ([`xa-air-ra-xp-context`](../src/xa_air_ra.aln#L3283): positions where the vreg has a later use in that block or is live-out), so two values share a register whenever their ranges are disjoint, and a value crossing no call may stay in a caller-saved register. Pure copies may share their source's register (copy classes), and fixed-operand uses (a variable shift count in `rcx`) are soft clobbers the allocator avoids when another register fits.
 - **Reserved reload/cycle temps:** each target reserves intra-instruction scratch registers that the allocator never assigns, used for spill loads/stores, large-offset materialisation (>32 KiB TC/frame offsets on AArch64) and parallel-copy cycle breaking: AArch64 `x16`, `x17` (also veneer temps; never live across instructions); x86-64 uses memory operands for spills where legal plus one temp register (`r11` outside `call.clo` staging).
 - **Register classes** (supplied by the target):
 
@@ -507,7 +507,7 @@ Instruction selection runs **before** register allocation and produces target MI
 - Before `h.arena.exit`, the scrub plan zeroes every dead GC slot and root register that may hold an arena pointer (§6.1). The TC `mv-roots` are scanned by every collection but never cleared after a receive, so [`rt_arena_exit`](../src/xa_air_rt_w1_sys.aln#L1225) resets them to `nil` before it can rewind the heap over the region.
 - Block-parameter edges become parallel copies on MIR edges, resolved by a class-partitioned, cycle-safe resolver using the reserved temp. Edge-copy partner maps (`ein`/`eout`) guide coalescing: among registers that fit the interval, the allocator prefers the one shared by the most partners, breaking ties by edge order. Large partner lists are counted in one pass with a register-indexed histogram. A source that dies at its block's last position can share a register with the successor's block parameter.
 - Sandbox JIT compiles use a guaranteed `O(N)` single-pass local allocator with no backward liveness fixpoint (§5.6).
-- A post-RA checker ([`xa-air-ra-check-result`](../src/xa_air_ra.aln#L7577)) independently re-verifies hole-aware crossing and interference over every block.
+- A post-RA checker ([`xa-air-ra-check-result`](../src/xa_air_ra.aln#L7615)) independently re-verifies hole-aware crossing and interference over every block.
 
 ### 7.4 Runtime ABI descriptors
 

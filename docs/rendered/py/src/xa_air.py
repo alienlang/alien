@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 530 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 544 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -599,6 +599,26 @@ def xa_air_cap_allowed_p(req, allowed) -> bool:
         eff = ((allowed | 2) if (not al_equal((allowed & 4), 0)) else allowed)
         return al_equal((req & eff), req)
 
+# Named target capability-deny bitmasks derived directly from canonical capability bits (io=1..ffi=512).
+def xa_tgt_cap_deny_ios() -> int:
+    return (xa_air_cap_bit("exec") | xa_air_cap_bit("jit"))
+
+# Return the Windows x64 denied capability bitmask (!jit until W^X JIT support is added).
+def xa_tgt_cap_deny_win64() -> int:
+    return xa_air_cap_bit("jit")
+
+# Return the Android NDK denied capability bitmask (!exec | !actors | !jit).
+def xa_tgt_cap_deny_android() -> int:
+    return (xa_air_cap_bit("exec") | (xa_air_cap_bit("actors") | xa_air_cap_bit("jit")))
+
+# Return the browser wasm32-unknown-unknown denied capability bitmask (!fs-ro | !fs-rw | !net | !exec | !actors | !jit).
+def xa_tgt_cap_deny_wasm_unknown() -> int:
+    return (xa_air_cap_bit("fs-ro") | (xa_air_cap_bit("fs-rw") | (xa_air_cap_bit("net") | (xa_air_cap_bit("exec") | (xa_air_cap_bit("actors") | xa_air_cap_bit("jit"))))))
+
+# Return the wasm32-wasi denied capability bitmask (!net | !exec | !actors | !jit).
+def xa_tgt_cap_deny_wasm_wasi() -> int:
+    return (xa_air_cap_bit("net") | (xa_air_cap_bit("exec") | (xa_air_cap_bit("actors") | xa_air_cap_bit("jit"))))
+
 # Lookup canonical target descriptor (name isa os obj-fmt sym-pfx macho-plat caps-deny impl-chain) or nil.
 def xa_tgt_lookup(raw_name):
     if (not stringp(raw_name)):
@@ -614,7 +634,7 @@ def xa_tgt_lookup(raw_name):
                 "",
                 0,
                 0,
-                ["x86-64-linux", "linux", "x86-64", "portable"]
+                ["x86-64-linux", "linux-glibc", "linux", "linux-kernel", "x86-64", "portable"]
             ]
         elif (al_equal(s, "aarch64-linux") or al_equal(s, "arm64-linux") or al_equal(s, "aarch64")):
             return [
@@ -625,7 +645,7 @@ def xa_tgt_lookup(raw_name):
                 "",
                 0,
                 0,
-                ["aarch64-linux", "linux", "aarch64", "portable"]
+                ["aarch64-linux", "linux-glibc", "linux", "linux-kernel", "aarch64", "portable"]
             ]
         elif (al_equal(s, "aarch64-apple-darwin") or
             al_equal(s, "arm64-apple-darwin") or
@@ -648,7 +668,7 @@ def xa_tgt_lookup(raw_name):
                 "macho64",
                 "_",
                 2,
-                80,
+                xa_tgt_cap_deny_ios(),
                 ["aarch64-apple-ios", "ios", "apple", "aarch64", "portable"]
             ]
         elif (al_equal(s, "aarch64-apple-ios-sim") or al_equal(s, "arm64-ios-sim")):
@@ -659,8 +679,70 @@ def xa_tgt_lookup(raw_name):
                 "macho64",
                 "_",
                 7,
-                80,
+                xa_tgt_cap_deny_ios(),
                 ["aarch64-apple-ios-sim", "ios-sim", "ios", "apple", "aarch64", "portable"]
+            ]
+        elif (al_equal(s, "aarch64-linux-android") or
+            al_equal(s, "arm64-android") or
+            al_equal(s, "android-arm64")):
+            return [
+                "aarch64-linux-android",
+                "aarch64",
+                "android",
+                "elf64",
+                "",
+                0,
+                xa_tgt_cap_deny_android(),
+                ["aarch64-linux-android", "android", "linux-kernel", "aarch64", "portable"]
+            ]
+        elif (al_equal(s, "x86-64-linux-android") or
+            al_equal(s, "x86_64-linux-android") or
+            al_equal(s, "android-x64")):
+            return [
+                "x86-64-linux-android",
+                "x86-64",
+                "android",
+                "elf64",
+                "",
+                0,
+                xa_tgt_cap_deny_android(),
+                ["x86-64-linux-android", "android", "linux-kernel", "x86-64", "portable"]
+            ]
+        elif (al_equal(s, "x86-64-pc-windows-msvc") or
+            al_equal(s, "x86_64-pc-windows-msvc") or
+            al_equal(s, "x86-64-windows") or
+            al_equal(s, "win64")):
+            return [
+                "x86-64-pc-windows-msvc",
+                "x86-64",
+                "windows",
+                "coff64",
+                "",
+                0,
+                xa_tgt_cap_deny_win64(),
+                ["x86-64-pc-windows-msvc", "windows", "x86-64", "portable"]
+            ]
+        elif (al_equal(s, "wasm32-unknown-unknown") or al_equal(s, "wasm32") or al_equal(s, "wasm32-web")):
+            return [
+                "wasm32-unknown-unknown",
+                "wasm32",
+                "wasm",
+                "wasm32",
+                "",
+                0,
+                xa_tgt_cap_deny_wasm_unknown(),
+                ["wasm32-unknown-unknown", "wasm32", "portable"]
+            ]
+        elif (al_equal(s, "wasm32-wasi") or al_equal(s, "wasm32-wasip1")):
+            return [
+                "wasm32-wasi",
+                "wasm32",
+                "wasi",
+                "wasm32",
+                "",
+                0,
+                xa_tgt_cap_deny_wasm_wasi(),
+                ["wasm32-wasi", "wasi", "wasm32", "portable"]
             ]
         else:
             return None
@@ -669,27 +751,27 @@ def xa_tgt_lookup(raw_name):
 def xa_tgt_name(td):
     return nth(0, td)
 
-# Return the ISA string ("x86-64" or "aarch64") of a target descriptor.
+# Return the ISA string ("x86-64", "aarch64", or "wasm32") of a target descriptor.
 def xa_tgt_isa(td):
     return nth(1, td)
 
-# Return the OS string ("linux", "darwin", "ios", or "ios-sim") of a target descriptor.
+# Return the OS string ("linux", "darwin", "ios", "ios-sim", "android", "windows", "wasm", or "wasi").
 def xa_tgt_os(td):
     return nth(2, td)
 
-# Return the object format string ("elf64" or "macho64") of a target descriptor.
+# Return the object format string ("elf64", "macho64", "coff64", or "wasm32") of a target descriptor.
 def xa_tgt_obj_fmt(td):
     return nth(3, td)
 
-# Return the C symbol prefix string ("" on Linux, "_" on Apple) of a target descriptor.
+# Return the C symbol prefix string ("" on Linux/Android/Win64/Wasm32, "_" on Apple).
 def xa_tgt_sym_pfx(td):
     return nth(4, td)
 
-# Return the Mach-O LC_BUILD_VERSION platform ID (0 Linux, 1 macOS, 2 iOS, 7 iOS-sim).
+# Return the Mach-O LC_BUILD_VERSION platform ID (0 non-Apple, 1 macOS, 2 iOS, 7 iOS-sim).
 def xa_tgt_macho_plat(td):
     return nth(5, td)
 
-# Return the bitmask of capabilities denied at compile time on this target (e.g. !jit|!exec on iOS).
+# Return the bitmask of capabilities denied at compile time on this target.
 def xa_tgt_caps_deny(td):
     return nth(6, td)
 
@@ -709,9 +791,48 @@ def xa_tgt_darwin_p(td):
 def xa_tgt_ios_p(td):
     return (al_equal(nth(2, td), "ios") or al_equal(nth(2, td), "ios-sim"))
 
-# Return true when target descriptor represents Linux (x86-64 or AArch64).
+# Return true when target descriptor represents pure GNU/static Linux (x86-64 or AArch64).
 def xa_tgt_linux_p(td):
     return al_equal(nth(2, td), "linux")
+
+# Return true when target descriptor represents Android NDK (aarch64 or x86-64).
+def xa_tgt_android_p(td):
+    return al_equal(nth(2, td), "android")
+
+# Return true when target descriptor uses the Linux kernel ABI (Linux or Android).
+def xa_tgt_linux_kernel_p(td):
+    return al_or(xa_tgt_linux_p(td), lambda: xa_tgt_android_p(td))
+
+# Return true when target descriptor represents Windows x64.
+def xa_tgt_windows_p(td):
+    return al_equal(nth(2, td), "windows")
+
+# Return true when target descriptor uses the Windows x64 ABI.
+def xa_tgt_win64_abi_p(td):
+    return (xa_tgt_windows_p(td) if al_truthy(xa_tgt_x64_p(td)) else None)
+
+# Return true when x86-64 target pins r15 as TC instead of gs: (Windows x64 and x86-64 Android).
+def xa_tgt_tc_r15_p(td):
+    return al_or(
+        xa_tgt_win64_abi_p(td),
+        lambda: (xa_tgt_android_p(td) if al_truthy(xa_tgt_x64_p(td)) else None)
+    )
+
+# Return true when target descriptor uses the WebAssembly 32-bit ISA.
+def xa_tgt_wasm_p(td):
+    return al_equal(nth(1, td), "wasm32")
+
+# Return true when target descriptor represents WASI Preview 1 (wasm32-wasi).
+def xa_tgt_wasi_p(td):
+    return al_equal(nth(2, td), "wasi")
+
+# Return true when target descriptor emits ELF64 relocatable objects.
+def xa_tgt_elf_p(td):
+    return al_equal(nth(3, td), "elf64")
+
+# Return true when target descriptor emits PE/COFF x86-64 relocatable objects.
+def xa_tgt_coff_p(td):
+    return al_equal(nth(3, td), "coff64")
 
 # Return true when target descriptor uses the x86-64 ISA.
 def xa_tgt_x64_p(td):

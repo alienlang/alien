@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 875 fns, 0 structs | 107 effectful]
+# [Alien pure view (python) | 884 fns, 0 structs | 107 effectful]
 # effects: sys-exec=2, xa-jit-call=3, io=5
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -12843,24 +12843,45 @@ def xa_air_m4b_tramp_cli_call_ir(acc):
         syscall()
     )
 
-# Emit M4b assembly trampolines `rt_gc_entry`, `rt_call_clo` (with 6+ arg unpacker), and `rt_call_clo_vec`.
-def xa_air_m4b_tramp_clo_ir(acc):
+# Emit M4b `rt_gc_entry`, `rt_call_clo`, and `rt_call_clo_vec` with optional tc-r15 2-root GC mode.
+def xa_air_m4b_tramp_clo_ir_opts(acc, tc_r15_p):
+    acc1 = (
+        xa_asm(
+            acc,
+            label("rt_gc_entry"),
+            push(5),
+            mov_rr(5, 4),
+            push_i(2),
+            push(3),
+            push(14),
+            call("rt_gc_run"),
+            pop(14),
+            pop(3),
+            mov_rr(4, 5),
+            pop(5),
+            ret()
+        )
+        if al_truthy(tc_r15_p)
+        else xa_asm(
+            acc,
+            label("rt_gc_entry"),
+            push(5),
+            mov_rr(5, 4),
+            push_i(3),
+            push(3),
+            push(14),
+            push(15),
+            call("rt_gc_run"),
+            pop(15),
+            pop(14),
+            pop(3),
+            mov_rr(4, 5),
+            pop(5),
+            ret()
+        )
+    )
     return xa_asm(
-        acc,
-        label("rt_gc_entry"),
-        push(5),
-        mov_rr(5, 4),
-        push_i(3),
-        push(3),
-        push(14),
-        push(15),
-        call("rt_gc_run"),
-        pop(15),
-        pop(14),
-        pop(3),
-        mov_rr(4, 5),
-        pop(5),
-        ret(),
+        acc1,
         label("rt_call_clo"),
         mov_rr(0, 7),
         and_ri(0, 7),
@@ -12996,6 +13017,10 @@ def xa_air_m4b_tramp_clo_ir(acc):
         pop(5),
         ret()
     )
+
+# Emit default SysV M4b `rt_gc_entry`, `rt_call_clo`, and `rt_call_clo_vec` trampolines.
+def xa_air_m4b_tramp_clo_ir(acc):
+    return xa_air_m4b_tramp_clo_ir_opts(acc, None)
 
 # Emit M4b structured unwind and error-trapping trampolines: `rt_catch_barrier`, `rt_unwind_return`, and `rt_b_xa_try`.
 def xa_air_m4b_tramp_try_unwind_ir(acc):
@@ -13302,6 +13327,52 @@ def xa_air_m4b_tramp_try_unwind_ir(acc):
         add_ri(7, 2),
         jmp("rt_fatal_str")
     )
+
+# Patch reversed M4b try/unwind IR for tc-r15 mode: replace (push 15) with (push-i 7) and drop r15 save/reload.
+def xa_air_m4b_patch_r15_try_loop(ir, acc):
+    if (ir is None):
+        return reverse(acc)
+    else:
+        ins = head(ir)
+        if al_equal(ins, [sym("push"), 15]):
+            return xa_air_m4b_patch_r15_try_loop(tail(ir), cons([sym("push-i"), 7], acc))
+        elif (al_equal(ins, [sym("mov-gsr"), 392, 15]) or al_equal(ins, [sym("mov-rm"), 15, 5, -32])):
+            return xa_air_m4b_patch_r15_try_loop(tail(ir), acc)
+        else:
+            return xa_air_m4b_patch_r15_try_loop(tail(ir), cons(ins, acc))
+
+# Emit M4b try/unwind trampolines with optional tc-r15 2-root mode (preserving exact stack frame offsets).
+def xa_air_m4b_tramp_try_unwind_ir_opts(acc, tc_r15_p):
+    if al_truthy(tc_r15_p):
+        return xa_rev_prepend(
+            reverse(xa_air_m4b_patch_r15_try_loop(reverse(xa_air_m4b_tramp_try_unwind_ir(None)), None)),
+            acc
+        )
+    else:
+        return xa_air_m4b_tramp_try_unwind_ir(acc)
+
+# Emit M4b concurrency and sandbox trampolines with optional tc-r15 mode (no Linux syscall/arch_prctl or r15 clobber).
+def xa_air_m4b_tramp_par_sb_ir_opts(acc, tc_r15_p):
+    if al_truthy(tc_r15_p):
+        return xa_asm(
+            acc,
+            label("rt_clone_thread"),
+            mov_ri(0, -38),
+            ret(),
+            label("rt_sb_longjmp"),
+            mov_rr(0, 7),
+            mov_rgs(5, 344),
+            mov_rgs(4, 352),
+            mov_rgs(3, 376),
+            mov_rgs(14, 384),
+            mov_rgs(11, 360),
+            jmp_r(11),
+            label("rt_jit_invoke_tramp"),
+            mov_ri(0, 7),
+            ret()
+        )
+    else:
+        return xa_air_m4b_tramp_par_sb_ir(acc)
 
 # Emit M4b concurrency and sandbox trampolines: `rt_clone_thread` (Linux `clone`), `rt_sb_longjmp`, and `rt_jit_invoke_tramp`.
 def xa_air_m4b_tramp_par_sb_ir(acc):
@@ -16048,19 +16119,23 @@ def xa_obj_pick_entry_lbl(fn_lbl_map):
         else:
             return None
 
-# Compile a list of AIR-L functions to x86-64 peepholed IR lists, threading cmod.
-def xa_obj_x64_compile_fns(funcs, fn_lbl_map, data_map, cmod, acc):
+# Compile a list of AIR-L functions to x86-64 peepholed IR lists for target descriptor td, threading cmod.
+def xa_obj_x64_compile_fns_td(funcs, fn_lbl_map, data_map, cmod, ra_tgt, td, acc):
     if (funcs is None):
         return cons(cmod, reverse(acc))
     else:
-        res = xa_be_x64_compile_fn_opts(head(funcs), fn_lbl_map, data_map, cmod, None, None)
+        res = xa_be_x64_compile_fn_td(head(funcs), fn_lbl_map, data_map, cmod, None, None, ra_tgt, td)
         if al_truthy(xa_air_err_p(res)):
             raise RuntimeError(tail(res))
         else:
             pl = tail(res)
             ir = xa_peephole_for_mod(nth(0, pl), nth(1, pl))
             ncmod = xa_cmod_upd(nth(1, pl), _code, None)
-            return xa_obj_x64_compile_fns(tail(funcs), fn_lbl_map, data_map, ncmod, cons(ir, acc))
+            return xa_obj_x64_compile_fns_td(tail(funcs), fn_lbl_map, data_map, ncmod, ra_tgt, td, cons(ir, acc))
+
+# Compile a list of AIR-L functions to x86-64 peepholed IR lists, threading cmod.
+def xa_obj_x64_compile_fns(funcs, fn_lbl_map, data_map, cmod, acc):
+    return xa_obj_x64_compile_fns_td(funcs, fn_lbl_map, data_map, cmod, xa_air_ra_target_x64(), None, acc)
 
 # Flatten a list of IR instruction lists into one forward IR list tail-recursively.
 def xa_obj_flatten_irs_rev(irs, acc):
@@ -16069,19 +16144,37 @@ def xa_obj_flatten_irs_rev(irs, acc):
     else:
         return xa_obj_flatten_irs_rev(tail(irs), xa_rev_prepend(head(irs), acc))
 
-# Emit x86-64 export-c trampolines for all exports using resolved AIR function labels from fn-lbl-map.
-def xa_obj_x64_emit_tramps(exps, lib_pfx, fn_lbl_map, acc):
+# Emit x86-64 export-c trampolines for all exports using resolved AIR function labels from fn-lbl-map and target td.
+def xa_obj_x64_emit_tramps_td(exps, lib_pfx, td, fn_lbl_map, acc):
     if (exps is None):
         return xa_obj_flatten_irs_rev(reverse(acc), None)
     else:
         d = head(exps)
         flbl = xa_obj_resolve_fn_lbl(xa_ffi_exp_alien_fn(d), fn_lbl_map)
-        tir = xa_be_x64_emit_export_c_tramp_lbl(d, lib_pfx, flbl)
-        return xa_obj_x64_emit_tramps(tail(exps), lib_pfx, fn_lbl_map, cons(tir, acc))
+        tir = xa_be_x64_emit_export_c_tramp_lbl_td(d, lib_pfx, flbl, td)
+        return xa_obj_x64_emit_tramps_td(tail(exps), lib_pfx, td, fn_lbl_map, cons(tir, acc))
 
-# Emit x86-64 xa_init_program IR list for relocatable object builds, returning (cmod . ir-list).
-def xa_obj_x64_init_program_ir(cmod, top_fn):
-    initregs = [3, 14, 15]
+# Emit x86-64 export-c trampolines for all exports using resolved AIR function labels from fn-lbl-map.
+def xa_obj_x64_emit_tramps(exps, lib_pfx, fn_lbl_map, acc):
+    return xa_obj_x64_emit_tramps_td(exps, lib_pfx, None, fn_lbl_map, acc)
+
+# Emit a GC-scannable 2-root prologue for tc-r15 mode (pushing tagged nil in slot -32 to preserve -40-slot*8 offsets).
+def xa_obj_x64_pro_r15(nslots, acc):
+    buf = xa_asm(acc, push(5))
+    buf_2 = xa_asm(buf, mov_rr(5, 4))
+    buf_3 = xa_asm(buf_2, push_i(nslots))
+    buf_4 = xa_asm(buf_3, push(3))
+    buf_5 = xa_asm(buf_4, push(14))
+    buf_6 = xa_asm(buf_5, push_i(7))
+    return xa_rt_pro_slots((nslots - 3), buf_6)
+
+# Emit a 2-root epilogue for tc-r15 mode restoring r14/rbx/rsp/rbp without touching r15.
+def xa_obj_x64_epi_r15(acc):
+    return xa_asm(acc, mov_rm(14, 5, -24), mov_rm(3, 5, -16), mov_rr(4, 5), pop(5), ret())
+
+# Emit x86-64 xa_init_program IR list for relocatable object builds with optional tc-r15 2-root mode.
+def xa_obj_x64_init_program_ir_opts(cmod, top_fn, tc_r15_p):
+    initregs = ([3, 14] if al_truthy(tc_r15_p) else [3, 14, 15])
     ctx0 = make_xa_fnctx("", "", None, None, 0, 0, None, None, None, None, None, initregs, 0, None)
     qmod0 = xa_cmod_upd(cmod, _code, None, _cold, None)
     rquos = reverse(xa_cmod_xcmquos(qmod0))
@@ -16094,7 +16187,7 @@ def xa_obj_x64_init_program_ir(cmod, top_fn):
     nslots0 = (3 + xa_fnctx_xfcmaxslot(ctx2))
     nslots = (al_wrap((nslots0 + 1)) if al_num_eq((nslots0 & 1), 0) else nslots0)
     buf = xa_asm(None, label("xa_init_program"))
-    buf_2 = xa_rt_pro_with(nslots, 0, buf)
+    buf_2 = (xa_obj_x64_pro_r15(nslots, buf) if al_truthy(tc_r15_p) else xa_rt_pro_with(nslots, 0, buf))
     buf_3 = xa_init_syms_buf(reverse(xa_cmod_xcmsymord(smod2)), objpfx, buf_2)
     buf_4 = xa_init_bigs_buf(reverse(xa_cmod_xcmbigord(smod2)), objpfx, buf_3)
     buf_5 = xa_rev_prepend(quocode, buf_4)
@@ -16102,9 +16195,13 @@ def xa_obj_x64_init_program_ir(cmod, top_fn):
     topcode = (None if (xa_cmod_xcmtops(smod2) is None) else xa_asm(None, call(("xfn_" + top_fn))))
     tpr = xa_emit_init_topcode(topcode, True, smod2, buf_6)
     smod2b = tail(tpr)
-    buf_7 = xa_rt_epi_onto(head(tpr))
+    buf_7 = (xa_obj_x64_epi_r15(head(tpr)) if al_truthy(tc_r15_p) else xa_rt_epi_onto(head(tpr)))
     opt = xa_peephole_for_mod(reverse(buf_7), smod2b)
     return cons(xa_cmod_upd(smod2b, _code, None), opt)
+
+# Emit x86-64 xa_init_program IR list for relocatable object builds, returning (cmod . ir-list).
+def xa_obj_x64_init_program_ir(cmod, top_fn):
+    return xa_obj_x64_init_program_ir_opts(cmod, top_fn, None)
 
 # Index all defined labels in normalized x86-64 IR into a map.
 def xa_obj_x64_collect_defs(insts, m):
@@ -16172,8 +16269,11 @@ def xa_obj_a64_rt_tramps(apple_p):
     )
     return xa_append_fast(core, xa_append_fast(xa_be_a64_tramp_try_ir(), xa_be_a64_tramp_sb_ir()))
 
-# Emit x86-64 relocatable ELF64 .o bytes from prepared cmod, user lmod, and target options.
+# Emit x86-64 relocatable ELF64 or PE/COFF .obj bytes from prepared cmod, user lmod, and target options.
 def xa_obj_finish_x64(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx, exps, exts, tgt_desc):
+    tc_r15_p = (xa_tgt_tc_r15_p(tgt_desc) if (not (tgt_desc is None)) else None)
+    win64_p = (xa_tgt_win64_abi_p(tgt_desc) if (not (tgt_desc is None)) else None)
+    ra_tgt = xa_air_ra_target_for_x64_td(tgt_desc)
     bclo_tbl = xa_air_rt_bclo_table()
     bclo_refs0 = xa_air_rt_collect_bclo_refs(lmod, cmod0)
     bclo_flbls = xa_be_a64_collect_bclo_flbls(bclo_refs0, bclo_tbl, None)
@@ -16186,37 +16286,31 @@ def xa_obj_finish_x64(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx,
     rt_mod_data = xa_air_mod_data(rt_mod)
     rt_dm = xa_air_build_data_map_loop(rt_mod_data, {})
     cmod1 = xa_air_preintern_data_loop(rt_mod_data, cmod0)
-    ur = xa_obj_x64_compile_fns(xa_air_mod_funcs(lmod), fn_lbl_map, data_map, cmod1, None)
+    ur = xa_obj_x64_compile_fns_td(xa_air_mod_funcs(lmod), fn_lbl_map, data_map, cmod1, ra_tgt, tgt_desc, None)
     cmod2 = head(ur)
     u_irs = tail(ur)
-    rr = xa_obj_x64_compile_fns(xa_air_mod_funcs(rt_mod), rt_lbl_map, rt_dm, cmod2, None)
+    rr = xa_obj_x64_compile_fns_td(xa_air_mod_funcs(rt_mod), rt_lbl_map, rt_dm, cmod2, ra_tgt, tgt_desc, None)
     cmod3 = head(rr)
     rt_irs = tail(rr)
-    ipr = xa_obj_x64_init_program_ir(cmod3, top_fn)
+    ipr = xa_obj_x64_init_program_ir_opts(cmod3, top_fn, tc_r15_p)
     modf = head(ipr)
     init_ir = tail(ipr)
     bclo_refs = xa_air_m4b_merge_bclos(bclo_refs1, xa_air_rt_collect_bclo_refs(None, modf))
-    tramp_ir = reverse(
-        (
-            lambda __th_1:
-                (
-                    lambda __th_2:
-                        (
-                            lambda __th_3:
-                                (lambda __th_4: xa_air_m4b_tramp_shani_ir(__th_4))(xa_air_m4b_tramp_par_sb_ir(__th_3))
-                        )(xa_air_m4b_tramp_try_unwind_ir(__th_2))
-                )(xa_air_m4b_tramp_clo_ir(__th_1))
-        )(None)
-    )
-    exp_ir = xa_obj_x64_emit_tramps(exps, lib_pfx, fn_lbl_map, None)
+    t0 = xa_air_m4b_tramp_clo_ir_opts(None, tc_r15_p)
+    t1 = xa_air_m4b_tramp_try_unwind_ir_opts(t0, tc_r15_p)
+    t2 = xa_air_m4b_tramp_par_sb_ir_opts(t1, tc_r15_p)
+    tramp_ir = reverse(xa_air_m4b_tramp_shani_ir(t2))
+    exp_ir = xa_obj_x64_emit_tramps_td(exps, lib_pfx, tgt_desc, fn_lbl_map, None)
+    cb_ir = xa_be_x64_emit_callback_tramps(xa_ffi_collect_callbacks(cmod0), tgt_desc, fn_lbl_map)
     entry_ir = (
-        xa_be_x64_emit_lib_lifecycle_wrappers(lib_pfx)
+        xa_be_x64_emit_lib_lifecycle_wrappers_td(lib_pfx, tgt_desc)
         if al_truthy(lib_p)
-        else xa_be_x64_emit_x64_c_main(xa_obj_pick_entry_lbl(fn_lbl_map))
+        else xa_be_x64_emit_x64_c_main_td(xa_obj_pick_entry_lbl(fn_lbl_map), tgt_desc)
     )
     code_all = xa_obj_flatten_irs_rev([
         entry_ir,
         exp_ir,
+        cb_ir,
         tramp_ir,
         xa_obj_flatten_irs_rev(rt_irs, None),
         xa_obj_flatten_irs_rev(u_irs, None),
@@ -16241,13 +16335,19 @@ def xa_obj_finish_x64(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx,
         if al_truthy(lib_p)
         else cons("main", exp_csyms)
     )
-    __th_1 = [
+    bopts = [
         cons(sym("lib-p"), lib_p),
         cons(sym("lib-pfx"), (lib_pfx if stringp(lib_pfx) else "")),
-        cons(sym("rt-bss-labels"), rt_bss_labels)
+        cons(sym("rt-bss-labels"), rt_bss_labels),
+        cons(sym("tc-r15"), tc_r15_p),
+        cons(sym("win64"), win64_p),
+        cons(sym("target"), tgt_desc)
     ]
-    __th_2 = xa_emit_x64_obj_bundle(ncode, ndata, head(tail(rt_split)), gdefs, ext_syms, __th_1)
-    return xa_obj_elf_emit(__th_2)
+    bundle = xa_emit_x64_obj_bundle_opts(ncode, ndata, head(tail(rt_split)), gdefs, ext_syms, bopts)
+    if ((not (tgt_desc is None)) and al_truthy(xa_tgt_coff_p(tgt_desc))):
+        return xa_obj_coff_emit(bundle)
+    else:
+        return xa_obj_elf_emit(bundle)
 
 # Emit AArch64 relocatable ELF64 or Apple Mach-O .o bytes from prepared cmod, user lmod, and target options.
 def xa_obj_finish_a64(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx, minos, sdk, exps, exts, tgt_desc):
@@ -16337,7 +16437,7 @@ def xa_compile_air_obj(forms, tgt_desc, out_obj_path, lib_p, lib_pfx, hdr_path, 
     data_map = xa_air_build_data_map_loop(mod_data, {})
     lmod = xa_air_opt_compile_hmod_opts(None, hmod, None)
     isa = xa_tgt_isa(td)
-    obj_bytes = (xa_obj_finish_x64(cmod0p, lmod, top_fn, fn_lbl_map, data_map, lib_p, pfx, exps, exts, td) if al_equal(isa, "x86-64") else (xa_obj_finish_a64(cmod0p, lmod, top_fn, fn_lbl_map, data_map, lib_p, pfx, minos, sdk, exps, exts, td) if al_equal(isa, "aarch64") else raise_err(("xa-compile-air-obj: unsupported target ISA: " + str(isa)))))
+    obj_bytes = (xa_obj_finish_x64(cmod0p, lmod, top_fn, fn_lbl_map, data_map, lib_p, pfx, exps, exts, td) if al_equal(isa, "x86-64") else (xa_obj_finish_a64(cmod0p, lmod, top_fn, fn_lbl_map, data_map, lib_p, pfx, minos, sdk, exps, exts, td) if al_equal(isa, "aarch64") else (xa_be_wasm_compile_mod(cmod0p, lmod, top_fn, fn_lbl_map, data_map, lib_p, pfx, exps, exts, td) if al_equal(isa, "wasm32") else raise_err(("xa-compile-air-obj: unsupported target ISA: " + str(isa))))))
     xa_obj_write_file(out_obj_path, obj_bytes)
     return out_obj_path
 

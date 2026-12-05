@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 55 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 59 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -997,5 +997,25 @@ func xaFfiEmitHeader(exports any, libPfx any) any {
 		ftr := alCat("#ifdef __cplusplus\n}\n#endif\n\n#endif /* ", alCat(guard, " */\n"))
 		return xaFfiJoinStrs([]any{hdr, incs, life, body, ftr}, "")
 	}
+}
+
+// Wave 0 interface helper: report whether an FFI type AST represents a structured (c-fn ...) callback type.
+func xaFfiCFnTyP(fty any) any {
+	return (pairp(fty) && alEqual(alHead(fty), alSym("c-fn")))
+}
+
+// Wave 0 interface helper: classify FFI parameter list into ABI register/stack slots for target td.
+func xaFfiClassifyArgs(params any, td any, nfixed any) any {
+	return nil
+}
+
+// Wave 0 interface helper: emit a Clang/Swift module.modulemap referencing hdr-file.
+func xaFfiEmitModulemap(modName any, hdrFile any) any {
+	return alCat("module ", alCat(modName, alCat(" {\n  header \"", alCat(hdrFile, "\"\n  export *\n}\n"))))
+}
+
+// Wave 0 interface helper: collect static ffi-callback descriptors recorded in cmod (Wave 1 W2 populates).
+func xaFfiCollectCallbacks(cmod any) any {
+	return nil
 }
 
