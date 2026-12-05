@@ -28,7 +28,8 @@ probe or filter yields fewer than `k` hits.
 
 All verbs require the `cpu` backend (`ERR_UNSUPPORTED` on CUDA sessions). Index handles come
 from a fixed 63-entry per-daemon table, are generation tagged (a freed or stale handle never
-names a later index), and are independent of tensor slots and epochs.
+names a later index), and are independent of tensor slots and epochs. Daemon shutdown releases
+every live index (heap buffers and `mmap` regions).
 
 | verb | arguments | reply |
 |---|---|---|
@@ -46,7 +47,8 @@ Validation fails closed with typed codes: `ERR_PARSE` (malformed tokens, unknown
 `ERR_INVALID_ARG` (bad options, `k` outside `[1, min(ntotal, 65536)]`, `nprobe > nlist`,
 untrained index, wrong element count, non-finite inputs, `rerank < k`, read-only index),
 `ERR_DTYPE` (non-`f32` vectors, non-`i64` ids, non-`u8` filters), `ERR_RANGE` (ids outside
-`[0, 2^60)`, `rerank_src` rows `<= max id`), `ERR_STALE_HANDLE`, `ERR_OOM`, `ERR_IO`, `ERR_LIMIT`.
+`[0, 2^60)`, `rerank_src` rows `<= max id`, IVF-PQ training whose residuals overflow `f32`),
+`ERR_STALE_HANDLE`, `ERR_OOM`, `ERR_IO`, `ERR_LIMIT`.
 
 ## Numeric and determinism contract
 
@@ -55,14 +57,20 @@ untrained index, wrong element count, non-finite inputs, `rerank < k`, read-only
   kernels keep this order by vectorizing across 16 vectors stored in transposed T16 blocks
   (`float blk[d][16]`); the portable scalar fallback is the same arithmetic. Results are
   bit-identical across `-march=native`, portable `-O2` builds, and the pure references, which
-  emulate each `f32` operation exactly (`f64` op then binary32 rounding).
+  emulate each `f32` operation exactly (`f64` op then binary32 rounding). `rt_ann_ops.h` pins
+  FP contraction off for its own code (`#pragma clang fp contract(off)` under Clang,
+  `#pragma GCC optimize("fp-contract=off")` under GCC, both pushed and popped), so the contract
+  holds even when the daemon is built without `-ffp-contract=off`.
 - **L16 order (HNSW).** 16 strided partial sums then a fixed pairwise tree, identical in the
   AVX-512 and scalar paths.
 - **Ties.** Scores are minimized (L2, or `-dot`); equal scores keep the smaller id (or list /
-  centroid index). NaN scores rank as `+inf`.
+  centroid index). NaN scores rank as `+inf`. HNSW queries apply the same rule inside the
+  `ef`-bounded result heap: it is keyed by position while user ids increase with position
+  (the default sequential ids), and by user id otherwise.
 - **k-means.** MINSTD (`a = 48271`) partial Fisher-Yates init from `seed`, a fixed number of
   iterations, centroid sums in `f64` in point order, FAISS-style empty-cluster split (largest
-  cluster, `+/- 1/1024` alternating perturbation). PQ sub-quantizer `m` uses seed `seed + 1 + m`.
+  cluster, `+/- 1/1024` alternating perturbation, clamped to `[-FLT_MAX, FLT_MAX]`). PQ
+  sub-quantizer `m` uses seed `seed + 1 + m`.
 - **HNSW build.** Nodes are inserted highest level first (FAISS `hnsw_add_vertices` order).
   Insertion runs in batches (size `ntotal/16`, capped at 4096) whose searches read a frozen
   graph in parallel; reverse links are then applied per `(level, target)` group in insertion
@@ -78,11 +86,15 @@ place. Layout: a 128-byte header (`ALIENANN`, version 1, type, metric, dims and 
 64-byte aligned sections (`CENT`, `LSIZ`, `IDS `, `VECT`/`CBK `/`CODE`/`RAW ` for IVF;
 `IDS `, `VECR`, `LEVL`, `LNK0`, `LNKU` for HNSW), each with a 64-byte header carrying its tag
 and exact length, then a 16-byte trailer (total length, CRC32C, `AEND`). CRC32C uses SSE4.2
-when available and a bit-identical table otherwise.
+when available and a bit-identical table otherwise. Unused HNSW link slots are always zero
+(storage is zeroed on growth and pruned tails are cleared), so saved files never carry stale
+heap bytes and are byte-identical across thread counts.
 
 `ANN_LOAD` refuses relative paths and symlinks, checks the trailer and checksum, then validates
 every header field, section tag and length (overflow-checked), list sizes against `ntotal`,
-ids, HNSW levels, entry point, and every link target. `mmap=1` keeps vectors, codes, raw rows
+ids, HNSW levels, entry point (an empty HNSW must have `max_level = 0`; HNSW files must have
+`flags = 0`), every link target, and that every float payload (`CENT`, `CBK `, `VECT`, `VECR`,
+`RAW `) is finite, the same invariant `ANN_ADD` and `ANN_TRAIN` enforce. `mmap=1` keeps vectors, codes, raw rows
 and ids zero-copy in a read-only private mapping (the index becomes read-only); all values that
 drive addressing (list sizes, links, levels, centroids, codebooks) are copied to the heap and
 validated there, and labels read from the mapping are re-checked at every use, so a file
