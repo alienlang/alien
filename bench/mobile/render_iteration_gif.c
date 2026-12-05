@@ -53,7 +53,7 @@ static int load_png(const char *path, Image *out) {
     if (!f) { fprintf(stderr, "render_iteration_gif: cannot open %s\n", path); return -1; }
     if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return -1; }
     long fsz = ftell(f);
-    if (fsz < 33 || fseek(f, 0, SEEK_SET) != 0) { fclose(f); return -1; }
+    if (fsz < 33 || fsz > 64 * 1024 * 1024 || fseek(f, 0, SEEK_SET) != 0) { fclose(f); return -1; }
     uint8_t *buf = malloc((size_t)fsz);
     if (!buf || (long)fread(buf, 1, (size_t)fsz, f) != fsz) {
         fclose(f); free(buf); return -1;
@@ -90,7 +90,7 @@ static int load_png(const char *path, Image *out) {
         } else if (memcmp(ty, "IEND", 4) == 0) {
             break;
         }
-        pos += 12 + len;
+        pos += (size_t)12 + (size_t)len;
     }
     free(buf);
     if (w <= 0 || h <= 0 || w > 8192 || h > 8192 || bitdepth != 8 ||
@@ -721,7 +721,7 @@ static int build_spec(DemoSpec *d, const char *platform, const char *json_path, 
             snprintf(d->title, sizeof(d->title), "ALIEN-MOBILE VS NATIVE ANDROID 15");
             snprintf(d->subtitle, sizeof(d->subtitle),
                      d->photo_mode
-                       ? "10K PHOTO FEED: FAST SCROLL + PINCH ZOOM + HEART ANIM + LIVE HOT RELOAD"
+                       ? "ALIENPIC 10K ALIEN FEED: SCROLL + PINCH ZOOM + HEART ANIM + HOT RELOAD"
                        : "LIVE 1-LINE EDIT ON ANDROID 15 CUTTLEFISH (SDK 35) | 1:1 REAL-TIME");
             snprintf(d->right_label, sizeof(d->right_label), "NATIVE ANDROID");
             snprintf(d->native_done_badge, sizeof(d->native_done_badge),
@@ -760,7 +760,7 @@ static int build_spec(DemoSpec *d, const char *platform, const char *json_path, 
             snprintf(d->title, sizeof(d->title), "ALIEN-MOBILE VS NATIVE SWIFTUI (IOS 26.2)");
             snprintf(d->subtitle, sizeof(d->subtitle),
                      d->photo_mode
-                       ? "10K PHOTO FEED: FAST SCROLL + PINCH ZOOM + HEART ANIM + LIVE HOT RELOAD"
+                       ? "ALIENPIC 10K ALIEN FEED: SCROLL + PINCH ZOOM + HEART ANIM + HOT RELOAD"
                        : "LIVE 1-LINE EDIT ON IPHONE 17 PRO M1 SIMULATOR | 1:1 REAL-TIME");
             snprintf(d->right_label, sizeof(d->right_label), "NATIVE SWIFTUI");
             snprintf(d->native_done_badge, sizeof(d->native_done_badge),
@@ -999,11 +999,11 @@ static int write_gif(const DemoSpec *d, const char *out_path) {
 
         /* ACT 2: Live Pinch-to-Zoom (1.0x->2.4x), Smooth Pan & Double-Tap Heart Burst */
         static const char *g_desc[8] = {
-            "ACT 2/3: TWO-FINGER PINCH-TO-ZOOM (1.35X) ON GOLDEN GATE SUNSET",
+            "ACT 2/3: TWO-FINGER PINCH-TO-ZOOM (1.35X) ON MARS CRIMSON ARCH ALIEN",
             "ACT 2/3: PINCHING DEEPER (1.85X) - ZERO JS BRIDGE JANK!",
             "ACT 2/3: FULL MACRO PINCH ZOOM (2.40X) - HARDWARE GPU TRANSFORM",
-            "ACT 2/3: SMOOTH PAN LEFT ACROSS ZOOMED BRIDGE TOWER (2.40X)",
-            "ACT 2/3: SMOOTH PAN RIGHT ACROSS SUNSET REFLECTIONS (2.40X)",
+            "ACT 2/3: SMOOTH PAN LEFT ACROSS MARS CRIMSON ARCH ALIEN (2.40X)",
+            "ACT 2/3: SMOOTH PAN RIGHT ACROSS TWIN SUNS & ALIEN EXPLORER (2.40X)",
             "ACT 2/3: DOUBLE-TAP HEART BURST ANIMATION (LIKED! +1 -> 1285)",
             "ACT 2/3: SMOOTH ANIMATED HEART OVERLAY FADE-OUT",
             "ACT 2/3: GESTURES COMPLETE - ZOOMED 2.4X & LIKED 1285!"
@@ -1093,7 +1093,7 @@ static int write_gif(const DemoSpec *d, const char *out_path) {
         FrameState fs; memset(&fs, 0, sizeof(fs));
         fs.act = 3;
         fs.limg = a_done_img; fs.rimg = n_done_img;
-        fs.banner_text = "RESULT: ALIEN PRESERVED 2.4X ZOOM + LIKES | NATIVE WIPED STATE!";
+        fs.banner_text = "RESULT: ALIENPIC PRESERVED 2.4X ZOOM + LIKES | NATIVE WIPED STATE!";
         fs.banner_pill = "DONE"; fs.banner_pill_col = 0x059669;
         fs.l_pill = lp; fs.l_pill_col = 0x059669;
         snprintf(rp, sizeof(rp), "%.2f S", d->native_total_s);
@@ -1108,7 +1108,7 @@ static int write_gif(const DemoSpec *d, const char *out_path) {
 
     fputc(0x3B, f);
     int err = ferror(f);
-    fclose(f);
+    if (fclose(f) != 0) err = 1;
     free(canvas.rgb); free(cur); free(prev);
     return err ? -1 : 0;
 }
