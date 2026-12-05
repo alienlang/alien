@@ -1517,7 +1517,7 @@ static bool rt_plan_create_buf(RtState *st, const char *raw, size_t raw_len,
      * existing callers (and byte-for-byte sync-count regression tests) are not
      * disturbed; high-level ml-compile-fast enables it when the reduce-overhead
      * path is desired. ALIEN_ML_PLAN_CGRAPH=0 unconditionally disables it. */
-    if (st->is_cuda && st->cu.loaded && rt_cgraph_supported(st) && rt_plan_is_cgraph_safe(pl)) {
+    if (st->is_cuda && st->cu.loaded && rt_cgraph_plan_supported(st) && rt_plan_is_cgraph_safe(pl)) {
         const char *en = getenv("ALIEN_ML_PLAN_CGRAPH");
         pl->cgraph_enable = (en && en[0] == '1' && en[1] == '\0');
     }
@@ -2494,7 +2494,7 @@ cg_replay_fail:
     bool mutated_ext = false;
     int failed_at = 0, n_written = 0;
     bool do_capture = (st->is_cuda && st->cu.loaded && !st->cu.is_capturing && pl->cgraph_enable &&
-                       !pl->cg_disabled && rt_cgraph_supported(st) && pl->n_ops <= RT_MAX_POOL);
+                       !pl->cg_disabled && rt_cgraph_plan_supported(st) && pl->n_ops <= RT_MAX_POOL);
     bool capture_active = false;
     static RtPlanCaptureScratch *plan_capture_scratch;
     /* Set once this run begins its own capture; the warm-up has then already run every op. */
