@@ -1,0 +1,12 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T10 fix: a multi-effect type argument is checked, not merely parsed. A caller that declares only one
+;; of the two capabilities an effect-parameterized struct was instantiated with is rejected.
+(struct (ChildSpec !e) (start (fn (i64) i64 !e)))
+
+;; The callback is invoked under the struct's effect parameter.
+(def (run-spec !e) ((c (ChildSpec !e)) (x i64)) -> i64 !e (funcall (ChildSpec-start c) x))
+
+;; Never reached: `!actors` is missing from the declared capabilities.
+(def bad ((c (ChildSpec (!io !actors))) (x i64)) -> i64 !io (run-spec c x))
+
+(def main () -> i64 !io 0)

@@ -426,12 +426,12 @@ def xa_acr_par_helper_routines():
                                                 ],
                                                 [sym("set!"), sym("wake_peer"), 1]
                                             ],
-                                            [sym("set!"), sym("need_wake"), [sym("call"), "rt_acr_claim_worker_wake", sym("w")]],
+                                            [sym("set!"), sym("need_wake"), [sym("call"), "rt_acr_claim_worker_wake_ex", sym("w")]],
                                             [sym("call-void"), "rt_spin_unlock", sym("w")],
                                             [
                                                 sym("if"),
                                                 [sym("!="), sym("need_wake"), 0],
-                                                [sym("sys-void"), sym("futex"), [sym("+"), sym("w"), 32], 129, 1, 0, 0, 0]
+                                                [sym("call-void"), "rt_acr_signal_worker", sym("w"), sym("need_wake")]
                                             ],
                                             [
                                                 sym("if"),

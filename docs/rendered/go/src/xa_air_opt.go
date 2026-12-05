@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 581 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 584 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1129,18 +1129,51 @@ func xaAirOptBlkSuccsArgs(args any, blkidx any, acc any, seen any, cnt any) any 
 	}
 }
 
-// Scans block instructions for h.catch.enter handler targets without allocating per-block maps.
+// Scans block instructions for h.catch.enter and h.case targets without allocating per-block maps.
 func xaAirOptBlkSuccsInsts(insts any, i any, n any, blkidx any, acc any, seen any, cnt any) any {
 	if (i >= n) {
 		return acc
 	} else {
 		ins := alVecRef(insts, i)
 		op := xaAirInstOp(ins)
-		if (alEqual(op, "h.catch.enter") || alEq(op, alSym("h.catch.enter"))) {
+		if (alEqual(op, "h.catch.enter") ||
+			alEq(op, alSym("h.catch.enter")) ||
+			alEqual(op, "h.case") ||
+			alEq(op, alSym("h.case"))) {
 			res := xaAirOptBlkSuccsArgs(xaAirInstArgs(ins), blkidx, acc, seen, cnt)
 			return xaAirOptBlkSuccsInsts(insts, alWrap((i + 1)), n, blkidx, nth(0, res), nth(1, res), nth(2, res))
 		} else {
 			return xaAirOptBlkSuccsInsts(insts, alWrap((i + 1)), n, blkidx, acc, seen, cnt)
+		}
+	}
+}
+
+// Checks whether any instruction in insts[i..n) is an h.case body-level dispatch.
+// local
+func xaAirOptInstsHasHcaseP(insts []any, i int64, n int64) bool {
+	if (i >= n) {
+		return nil
+	} else {
+		op := xaAirInstOp(alVecRef(insts, i))
+		if (alEqual(op, "h.case") || alEq(op, alSym("h.case"))) {
+			return true
+		} else {
+			return xaAirOptInstsHasHcaseP(insts, alWrap((i + 1)), n)
+		}
+	}
+}
+
+// Checks whether any block in `rpo` contains an h.case instruction whose arm targets must remain live.
+// local
+func xaAirOptRpoHasHcaseP(rpo any, blocks []any) bool {
+	if (rpo == nil) {
+		return nil
+	} else {
+		insts := xaAirBlkInsts(alVecRef(blocks, alHead(rpo)))
+		if alTruthy(xaAirOptInstsHasHcaseP(insts, 0, alLen(insts))) {
+			return true
+		} else {
+			return xaAirOptRpoHasHcaseP(alTail(rpo), blocks)
 		}
 	}
 }
@@ -1636,7 +1669,8 @@ func xaAirOptPruneUnreachableWithRpo(blocks any, blkidx any, rrOpt any) any {
 	if (nb <= 1) {
 		return []any{blocks, blkidx, nil, func() any { if (nb == 1) { return []any{0} }; return nil }()}
 	} else {
-		rr := func() any { if (rrOpt == nil) { return xaAirOptBlksRpo(blocks, blkidx) }; return rrOpt }()
+		rr0 := func() any { if (rrOpt == nil) { return xaAirOptBlksRpo(blocks, blkidx) }; return rrOpt }()
+		rr := func() any { if ((xaAirOptRnCount(alTail(rr0)) < nb) && alTruthy(xaAirOptRpoHasHcaseP(alHead(rr0), blocks))) { return xaAirOptBlksRpoOpt(blocks, blkidx, true) }; return rr0 }()
 		rpo := alHead(rr)
 		rpoNum := alTail(rr)
 		if (xaAirOptRnCount(rpoNum) == nb) {
@@ -6476,7 +6510,23 @@ func xaAirOptHFn(fn any) any {
 		blkidx1,
 		func() any { if (alTruthy(preChg) || alTruthy(alTail(cr))) { return nil }; return gvRr }(),
 	)
-	dr := xaAirOptDceAfterPrune(pr, hasHnd)
+	hasHcase := alAnd(
+		(!alTruthy(hasHnd)),
+		func() any {
+			return alAnd(
+				(alLen(nth(0, pr)) > 1),
+				func() any {
+					return alAnd(
+						(!(alEq(nth(3, pr), func() any { if (gvRr == nil) { return nil }; return alHead(gvRr) }()))),
+						func() any {
+							return xaAirOptRpoHasHcaseP(nth(3, pr), nth(0, pr))
+						},
+					)
+				},
+			)
+		},
+	)
+	dr := xaAirOptDceAfterPrune(pr, alOr(hasHnd, func() any { return hasHcase }))
 	rf := func() any {
 		if (alTruthy(alTail(pt)) ||
 			alTruthy(nth(2, gv)) ||
@@ -15199,7 +15249,7 @@ func xaAirOptLFn(fn0 any) any {
 	srRr := nth(2, sr)
 	hasHcase := nth(3, sr)
 	tr := func() any { if (nb <= 1) { return alCons(srBlks, nil) }; return xaAirOptLJumpThreadCoreOpt(srBlks, hasHcase) }()
-	rr0 := func() any { if alTruthy(alTail(tr)) { return nil }; return srRr }()
+	rr0 := func() any { if (alTruthy(alTail(tr)) || alTruthy(hasHcase)) { return nil }; return srRr }()
 	sc := func() any {
 		if (nb <= 1) {
 			return []any{
@@ -15209,7 +15259,15 @@ func xaAirOptLFn(fn0 any) any {
 				func() any { if (nb == 1) { return alCons([]any{0}, alPut(map[any]any{}, 0, 0)) }; return nil }(),
 			}
 		} else {
-			return xaAirOptLSimpCfgCore(alHead(tr), blocks0, blkidx0, valtbl0, rr0, hasHnd, hasHcase)
+			return xaAirOptLSimpCfgCore(
+				alHead(tr),
+				blocks0,
+				blkidx0,
+				valtbl0,
+				rr0,
+				alOr(hasHnd, func() any { return hasHcase }),
+				hasHcase,
+			)
 		}
 	}()
 	scBlks := nth(0, sc)
@@ -16519,6 +16577,7 @@ func xaAirOptSelftest() any {
 			}(),
 			"rpo-empty-blocks",
 		),
+		xaAirOptStCheck(xaAirOptStHcaseKeptP(), "h-l-hcase-targets-kept"),
 	}
 	fails := xaAirOptStCollectFails(checks, nil)
 	if (fails == nil) {
@@ -16526,6 +16585,25 @@ func xaAirOptSelftest() any {
 	} else {
 		return []any{nil, "xa-air-opt-selftest", fails}
 	}
+}
+
+// Self-test: both AIR-H and AIR-L optimizers preserve h.case arm target blocks and stay verifier-clean.
+// local
+func xaAirOptStHcaseKeptP() any {
+	src := "(air-module st_hcase (func f ((x val)) -> (val) (attrs (effects trap) (caps)) (block entry ((x val)) (= (r val) (h.case x (foo (b1)) (default (b2)))) (ret r)) (block b1 () (ret x)) (block b2 () (ret x))))"
+	pr := xaAirParseStr(src)
+	ho := func() any { if alTruthy(xaAirErrP(pr)) { return pr }; return xaAirOptHMod(alTail(pr)) }()
+	hv := func() any { if alTruthy(xaAirErrP(ho)) { return []any{nil, nil} }; return xaAirVerifyMod(alTail(ho)) }()
+	hfn := func() any { if alTruthy(xaAirErrP(ho)) { return nil }; return xaAirOptStFindFn(alTail(ho), "f") }()
+	lo := func() any { if alTruthy(xaAirErrP(pr)) { return pr }; return xaAirOptLMod(alTail(pr)) }()
+	lv := func() any { if alTruthy(xaAirErrP(lo)) { return []any{nil, nil} }; return xaAirVerifyMod(alTail(lo)) }()
+	lfn := func() any { if alTruthy(xaAirErrP(lo)) { return nil }; return xaAirOptStFindFn(alTail(lo), "f") }()
+	return ((!(alHead(hv) == nil)) &&
+		(!(hfn == nil)) &&
+		(alLen(xaAirFnBlocks(hfn)) == 3) &&
+		(!(alHead(lv) == nil)) &&
+		(!(lfn == nil)) &&
+		(alLen(xaAirFnBlocks(lfn)) == 3))
 }
 
 // Tests AIR-H fixnum-cmp complement + passthrough threading + first-inst read-only PRE, NaN safety for non-fixnum

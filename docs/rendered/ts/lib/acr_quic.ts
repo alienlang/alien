@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 257 fns, 23 structs | 46 effectful]
+// [Alien pure view (ts) | 263 fns, 23 structs | 46 effectful]
 // effects: spawn=5
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -567,6 +567,15 @@ export namespace acr_quic {
     return encFramesLoop(fs, null);
   }
 
+  /**
+   * Largest stream count we open or grant (index n has ID 4n+3, so more would pass the fixnum ceiling 2^60-1);
+   * received counts up to the RFC 9000 maximum 2^60 are legal and are clamped to it.
+   */
+  // local
+  function maxStreamCount(): bigint {
+    return 288230376151711744n;
+  }
+
   /** Count a run of zero bytes (consecutive PADDING frames). */
   // local
   function zeroRun(s: string, i: bigint, end: bigint): bigint {
@@ -574,6 +583,24 @@ export namespace acr_quic {
       return zeroRun(s, al_wrap((i + 1n)), end);
     } else {
       return i;
+    }
+  }
+
+  /**
+   * Stream count at off as (count . next-offset), nil when truncated or above the RFC 9000 maximum 2^60 (Sections
+   * 4.6, 18.2, 19.11, 19.14); 2^60's only encoding (d0 00 .. 00) exceeds the fixnum ceiling and reads as 2^60-1.
+   */
+  // local
+  function streamCountAt(s: string, off: bigint, end: bigint): [bigint, bigint] | null {
+    if (al_truthy(vlqOk(s, off, end))) {
+      return cons(vlqAt(s, off), al_wrap((off + vlqSizeAt(s, off))));
+    } else if (((off >= 0n) &&
+      (al_wrap((off + 8n)) <= end) &&
+      (al_at(s, off) === 208n) &&
+      (zeroRun(s, al_wrap((off + 1n)), al_wrap((off + 8n))) === al_wrap((off + 8n))))) {
+      return cons(vlqCeiling(), al_wrap((off + 8n)));
+    } else {
+      return null;
     }
   }
 
@@ -756,17 +783,27 @@ export namespace acr_quic {
         return FMaxStreamData(nth(0n, v), nth(1n, v));
       }));
     } else if (((ft === 18n) || (ft === 19n))) {
-      return decInts(s, p, end, 1n, ((v: readonly bigint[]): QFrame => {
-        return FMaxStreams(al_bool((ft === 18n)), nth(0n, v));
-      }));
+      const r = streamCountAt(s, p, end);
+      if ((r === null)) {
+        return null;
+      } else {
+        return cons(FMaxStreams(al_bool((ft === 18n)), head(r)), tail(r));
+      }
     } else if ((ft === 21n)) {
       return decInts(s, p, end, 2n, ((v: readonly bigint[]): QFrame => {
         return FBlocked(21n, nth(0n, v), nth(1n, v));
       }));
-    } else if (((ft === 20n) || (ft === 22n) || (ft === 23n))) {
+    } else if ((ft === 20n)) {
       return decInts(s, p, end, 1n, ((v: readonly bigint[]): QFrame => {
-        return FBlocked(ft, 0n, nth(0n, v));
+        return FBlocked(20n, 0n, nth(0n, v));
       }));
+    } else if (((ft === 22n) || (ft === 23n))) {
+      const r = streamCountAt(s, p, end);
+      if ((r === null)) {
+        return null;
+      } else {
+        return cons(FBlocked(ft, 0n, head(r)), tail(r));
+      }
     } else if (((ft === 26n) || (ft === 27n))) {
       if ((al_wrap((p + 8n)) > end)) {
         return null;
@@ -968,7 +1005,7 @@ export namespace acr_quic {
     } else if (((al_at(s, 0n) & 64n) === 0n)) {
       return null;
     } else if (((al_at(s, 0n) & 128n) === 0n)) {
-      if ((n < al_wrap((1n + shortDcidLen)))) {
+      if (((shortDcidLen < 0n) || (shortDcidLen > 20n) || (n < al_wrap((1n + shortDcidLen))))) {
         return null;
       } else {
         return makeQhdr(
@@ -1914,18 +1951,43 @@ export namespace acr_quic {
   }
 
   /**
+   * Stream-count transport parameter (initial_max_streams_bidi/uni) clamped to max-stream-count, dflt when
+   * absent, or -1 when malformed or above the RFC 9000 Section 18.2 maximum 2^60.
+   */
+  // local
+  function tpStreamCount(m: ReadonlyMap<bigint, string>, id: bigint, dflt: bigint): bigint {
+    if ((!m.has(id))) {
+      return dflt;
+    } else {
+      const raw = m.get(id);
+      const r = streamCountAt(raw, 0n, al_len(raw));
+      if (((!(r === null)) && (tail(r) === al_len(raw)))) {
+        return imin(head(r), maxStreamCount());
+      } else {
+        return -1n;
+      }
+    }
+  }
+
+  /**
    * Apply and authenticate the peer's transport parameters (RFC 9000 Sections 7.3, 18.2): a client must
    * not send server-only parameters (0x00, 0x02, 0x0d, 0x10) and, without Retry, neither side sends 0x10.
    */
   // local
   function applyPeerTp(c: QConn, m: ReadonlyMap<bigint, string>): QConn {
     const fl = qconnFlow(c);
+    const idle = tpGet(m, 1n, 0n);
+    const udp = tpGet(m, 3n, 65527n);
     const md = tpGet(m, 4n, 0n);
     const bl = tpGet(m, 5n, 0n);
     const br = tpGet(m, 6n, 0n);
     const uni = tpGet(m, 7n, 0n);
-    const mb = tpGet(m, 8n, 0n);
-    const mu = tpGet(m, 9n, 0n);
+    const mb = tpStreamCount(m, 8n, 0n);
+    const mu = tpStreamCount(m, 9n, 0n);
+    const ade = tpGet(m, 10n, 3n);
+    const mad = tpGet(m, 11n, 25n);
+    const acl = tpGet(m, 14n, 2n);
+    const migBad = (al_bool(m.has(12n)) && al_bool((!(al_len(m.get(12n)) === 0n))));
     const cidOk = (al_bool(m.has(15n)) && al_equal(m.get(15n), qconnDcid(c)));
     const odcidOk = (
       al_bool((!al_truthy(qconnClient(c)))) ||
@@ -1937,11 +1999,39 @@ export namespace acr_quic {
         : al_bool((!(m.has(0n) || m.has(2n) || m.has(13n) || m.has(16n))))
     );
     const bad = (
-      al_bool((md < 0n)) ||
-      (
-        al_bool((bl < 0n)) ||
-        (al_bool((br < 0n)) || (al_bool((uni < 0n)) || (al_bool((mb < 0n)) || al_bool((mu < 0n)))))
-      )
+      al_truthy(migBad)
+        ? migBad
+        : (
+          al_bool((idle < 0n)) ||
+          (
+            al_bool((udp < 1200n)) ||
+            (
+              al_bool((md < 0n)) ||
+              (
+                al_bool((bl < 0n)) ||
+                (
+                  al_bool((br < 0n)) ||
+                  (
+                    al_bool((uni < 0n)) ||
+                    (
+                      al_bool((mb < 0n)) ||
+                      (
+                        al_bool((mu < 0n)) ||
+                        (
+                          al_bool((ade < 0n)) ||
+                          (
+                            al_bool((ade > 20n)) ||
+                            (al_bool((mad < 0n)) || (al_bool((mad >= 16384n)) || al_bool((acl < 2n))))
+                          )
+                        )
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
     );
     if ((al_truthy(bad) || (!al_truthy(cidOk)) || (!al_truthy(odcidOk)) || (!al_truthy(roleOk)))) {
       return fail(c, 8n, "transport parameter error");
@@ -2451,6 +2541,16 @@ export namespace acr_quic {
   /** Handle an ACK frame for space i: release acked packets, sample RTT, then detect losses. */
   // local
   function onAck(c: QConn, i: bigint, rs: readonly [bigint, bigint][], now: bigint): QConn {
+    if ((rs === null)) {
+      return fail(c, 7n, "empty ACK ranges");
+    } else {
+      return onAckNe(c, i, rs, now);
+    }
+  }
+
+  /** on-ack body for a non-empty range list. */
+  // local
+  function onAckNe(c: QConn, i: bigint, rs: readonly [bigint, bigint][], now: bigint): QConn {
     const sp = cspace(c, i);
     const largest = head(head(rs));
     if ((largest >= qspaceNextPn(sp))) {
@@ -2682,7 +2782,7 @@ export namespace acr_quic {
     const closed = al_wrap((1n + (al_truthy(uni) ? qflowPeerUniClosed(fl) : qflowPeerBidiClosed(fl))));
     const lim = (al_truthy(uni) ? qflowOurMaxUni(fl) : qflowOurMaxBidi(fl));
     const fl1 = (al_truthy(uni) ? qflowWithPeerUniClosed(fl, closed) : qflowWithPeerBidiClosed(fl, closed));
-    if ((al_wrap((lim - closed)) >= al_wrap(al_div(w, 2n)))) {
+    if ((al_wrap((lim - closed)) >= imax(1n, al_wrap(al_div(w, 2n))))) {
       return qconnWithFlow(c, fl1);
     } else {
       const nl = al_wrap((closed + w));
@@ -2948,6 +3048,45 @@ export namespace acr_quic {
     }
   }
 
+  /**
+   * Validate DATA_BLOCKED, STREAM_DATA_BLOCKED and STREAMS_BLOCKED (RFC 9000 Sections 19.12..19.14); only the
+   * stream states of STREAM_DATA_BLOCKED can fail, as STREAMS_BLOCKED counts above 2^60 already fail decoding.
+   */
+  // local
+  function onBlocked(c: QConn, kind: bigint, sid: bigint): QConn {
+    if (((kind === 20n) || (kind === 22n) || (kind === 23n))) {
+      return c;
+    } else if ((kind === 21n)) {
+      const local = localSid(c, sid);
+      const uni = uniSid(sid);
+      const fl = qconnFlow(c);
+      const idx = (sid >> 2n);
+      if ((al_truthy(local) && al_truthy(uni))) {
+        return fail(c, 5n, "STREAM_DATA_BLOCKED on send-only stream");
+      } else if (qconnStreams(c).has(sid)) {
+        return c;
+      } else if (al_truthy(local)) {
+        if ((idx < qflowNextBidi(fl))) {
+          return c;
+        } else {
+          return fail(c, 5n, "STREAM_DATA_BLOCKED on unopened stream");
+        }
+      } else {
+        const cnt = (al_truthy(uni) ? qflowPeerUniCount(fl) : qflowPeerBidiCount(fl));
+        const mlim = (al_truthy(uni) ? qflowOurMaxUni(fl) : qflowOurMaxBidi(fl));
+        if ((idx < cnt)) {
+          return c;
+        } else if ((idx >= mlim)) {
+          return fail(c, 4n, "stream limit exceeded");
+        } else {
+          return openPeerStreams(c, uni, cnt, idx);
+        }
+      }
+    } else {
+      return c;
+    }
+  }
+
   /** Process an application-space-only frame. */
   // local
   function onAppFrame(c: QConn, f: QFrame): QConn {
@@ -2998,14 +3137,20 @@ export namespace acr_quic {
       const bidi = __xar_m.bidi;
       const n = __xar_m.limit;
       const fl = qconnFlow(c);
+      const lim = imin(n, maxStreamCount());
       return qconnWithFlow(
         c,
         (
           al_truthy(bidi)
-            ? qflowWithPeerMaxBidi(fl, imax(n, qflowPeerMaxBidi(fl)))
-            : qflowWithPeerMaxUni(fl, imax(n, qflowPeerMaxUni(fl)))
+            ? qflowWithPeerMaxBidi(fl, imax(lim, qflowPeerMaxBidi(fl)))
+            : qflowWithPeerMaxUni(fl, imax(lim, qflowPeerMaxUni(fl)))
         )
       );
+    }
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "FBlocked")) {
+      const kind = __xar_m.kind;
+      const sid = __xar_m.sid;
+      return onBlocked(c, kind, sid);
     }
     if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "FPathChallenge")) {
       const d = __xar_m.data;
@@ -3562,7 +3707,7 @@ export namespace acr_quic {
     const read = al_wrap((qstreamRxRead(st) + n));
     const bump = (
       al_bool((qstreamRxFin(st) < 0n)) &&
-      al_bool((al_wrap((qstreamRxMax(st) - read)) < al_wrap(al_div(w, 2n))))
+      al_bool((al_wrap((qstreamRxMax(st) - read)) < imax(1n, al_wrap(al_div(w, 2n)))))
     );
     const st2 = qstreamWithRxMax(
       qstreamWithRxRead(st, read),
@@ -3575,7 +3720,7 @@ export namespace acr_quic {
     );
     const fl = qconnFlow(c1);
     const tot = al_wrap((qflowRxRead(fl) + n));
-    const cbump = al_bool((al_wrap((qflowRxMaxData(fl) - tot)) < al_wrap(al_div(cw, 2n))));
+    const cbump = al_bool((al_wrap((qflowRxMaxData(fl) - tot)) < imax(1n, al_wrap(al_div(cw, 2n)))));
     const fl2 = qflowWithRxMaxData(
       qflowWithRxRead(fl, tot),
       (al_truthy(cbump) ? al_wrap((tot + cw)) : qflowRxMaxData(fl))
@@ -3859,7 +4004,7 @@ export namespace acr_quic {
       if ((ep === null)) {
         null;
       } else {
-        send(ep, QConnDown([qconnScid(c2), qconnOdcid(c2)]));
+        send(ep, QConnDown(((qconnState(c2) === 2n) ? [qconnOdcid(c2)] : [qconnScid(c2), qconnOdcid(c2)])));
       }
       return qconnWithLinger(c2, al_wrap((now + (al_truthy(qconnClient(c2)) ? 3000000000n : 1000000000n))));
     } else {
@@ -3987,7 +4132,13 @@ export namespace acr_quic {
         const tag = __xar_m.tag;
         const sid = __xar_m.sid;
         const code = __xar_m.code;
-        const ok = (al_bool((qconnState(c) === 1n)) && al_bool(qconnStreams(c).has(sid)));
+        const ok = (
+          al_bool((qconnState(c) === 1n)) &&
+          (
+            al_bool(qconnStreams(c).has(sid)) &&
+            al_bool((!(al_truthy(uniSid(sid)) && (!(al_truthy(localSid(c, sid)))))))
+          )
+        );
         send(reply, QRBool(tag, ok));
         return connStep((al_truthy(ok) ? resetLocal(c, sid, code) : c));
       }
@@ -4260,14 +4411,29 @@ export namespace acr_quic {
     }
   }
 
-  /** A server connection actor exited: forget it and every routing entry still pointing at it. */
+  /** Remove a dead server connection pid from the pending accept queue. */
+  // local
+  function dropPid(ps: readonly Pid<QMsg>[], p: Pid<QMsg>, acc: readonly Pid<QMsg>[]): readonly Pid<QMsg>[] {
+    if ((ps === null)) {
+      return reverse(acc);
+    } else if (al_equal(head(ps), p)) {
+      return dropPid(tail(ps), p, acc);
+    } else {
+      return dropPid(tail(ps), p, cons(head(ps), acc));
+    }
+  }
+
+  /** A server connection actor exited: forget it, remove it from the ready queue and drop its routing keys. */
   // local
   function epDown(ep: QEp, p: Pid<QMsg>): QEp {
     const conns = qepConns(ep);
     const live = qepLive(ep);
-    return qepWithLive(
-      qepWithConns(ep, epForget(conns, keysOf(conns, mapKeys(conns), p, null))),
-      (live.has(p) ? mapDel(live, p) : live)
+    return qepWithReady(
+      qepWithLive(
+        qepWithConns(ep, epForget(conns, keysOf(conns, mapKeys(conns), p, null))),
+        (live.has(p) ? mapDel(live, p) : live)
+      ),
+      dropPid(qepReady(ep), p, null)
     );
   }
 
@@ -4399,8 +4565,13 @@ export namespace acr_quic {
         if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "QStop")) {
           const reply = __xar_m.reply;
           const tag = __xar_m.tag;
-          epCloseAll(mapKeys(qepLive(ep)), null);
-          return epLoop(qepWithStopping(ep, makeQpend(reply, tag, -1n, deadlineAfter(sysTimeNs(), 3000n))), rd);
+          if ((!(qepStopping(ep) === null))) {
+            send(reply, QRBool(tag, null));
+            return epLoop(ep, rd);
+          } else {
+            epCloseAll(mapKeys(qepLive(ep)), null);
+            return epLoop(qepWithStopping(ep, makeQpend(reply, tag, -1n, deadlineAfter(sysTimeNs(), 3000n))), rd);
+          }
         }
         return epLoop(ep, rd);
       }
