@@ -808,6 +808,115 @@
       (and (fx= (nth 0 cb-l) 0) (fx= (nth 0 cb-p) 0) (equal (nth 1 cb-l) (nth 1 cb-p))
            (w4-contains-p (nth 1 cb-l) "__alien_cb_0_add2") (fx= (nth 0 cb-r) 0)))))
 
+;; Repeat s n more times onto acc.
+(def w4-rep ((s str) (n i64) (acc str)) -> str
+  (if (fx<= n 0) acc (w4-rep s (fx- n 1) (cat acc s))))
+
+;; Bindings `(a0 (cons n nil)) ...` for w4-big-frame-src.
+(def w4-big-binds ((i i64) (n i64) (acc str)) -> str
+  (if (fx>= i n) acc (w4-big-binds (fx+ i 1) n (cat acc "(a" (str i) " (cons n nil)) "))))
+
+;; Uses ` (sink a0) ...` that keep every binding live across the calls.
+(def w4-big-uses ((i i64) (n i64) (acc str)) -> str
+  (if (fx>= i n) acc (w4-big-uses (fx+ i 1) n (cat acc " (sink a" (str i) ")"))))
+
+;; Library whose `many` keeps n conses live across calls, so its counted rbp frame pushes about n GC slots after
+;; push rbp; mov rbp,rsp (more than 30 pushes used to overflow the 4-bit SET_FPREG offset and drop .pdata/.xdata).
+(def w4-big-frame-src ((n i64)) -> str
+  (cat "(def sink ((x any)) -> i64 (if (null x) 0 1))\n(def many ((n i64)) -> i64\n  (let (" (w4-big-binds 0 n "")
+       ")\n    (+ 0" (w4-big-uses 0 n "") ")))\n(export-c \"al_many\" many ((n i64)) -> i64)\n"))
+
+;; Compile each big-frame library with --lib -O1 and require the SEH checker to cover every rsp move with a verified
+;; record (one PASS/FAIL line per n).
+(def w4-big-frame-objs ((st (list i64)) (dir str) (ns (list i64))) -> (list i64) (!io !fs !exec)
+  (if (null ns)
+    st
+    (let* ((n (car ns))
+           (src (cat dir "/big" (str n) ".aln"))
+           (obj (cat dir "/big" (str n) ".obj"))
+           (_w (write-file src (w4-big-frame-src n)))
+           (c (w4-exec (list "./build/alien" "--target" "x86-64-pc-windows-msvc" "--lib" "-O1" "--file" src "--out-obj" obj)))
+           (d (if (fx= (nth 0 c) 0) (w4-exec (list "/opt/llvm/bin/llvm-objdump" "-d" "--no-show-raw-insn" obj)) c))
+           (u (if (fx= (nth 0 c) 0) (w4-exec (list "/opt/llvm/bin/llvm-readobj" "--unwind" obj)) c))
+           (res (w4-seh-check (nth 1 d) (nth 1 u)))
+           (errs (nth 0 res))
+           (_ (if (pairp errs) (print (cat "    first SEH error: " (car errs))) nil))
+           (ok (and (fx= (nth 0 c) 0) (fx= (nth 0 d) 0) (fx= (nth 0 u) 0) (null errs) (fx> (nth 2 res) 50)
+                    (w4-contains-p (nth 1 u) "FrameOffset: 0xF"))))
+      (w4-big-frame-objs
+        (w4-check st (cat "win64 SEH: N=" (str n) " live conses: " (str (nth 1 res)) " call sites in " (str (nth 2 res))
+                          " verified records, 0 uncovered rsp moves") ok)
+        dir (cdr ns)))))
+
+;; Win64 unwind for counted rbp frames with more than 30 pushes (mt2 r15 #2): SET_FPREG(rbp, 15) closes the prolog
+;; right after the 30th push, a nonvolatile push past it fails closed, and real objects keep their .pdata/.xdata.
+(def w4-test-win64-big-frames ((st (list i64)) (dir str)) -> (list i64) (!io !fs !exec)
+  (let* ((opts "((tc-r15 . t) (win64 . t))")
+         (b40 (w4-bundle (cat "((0 \"f\") (18 5) (1 5 4)" (w4-rep " (20 7)" 40 "") " (12 4 8) (11 4 328) (19 5) (21))") opts))
+         (st1 (w4-check st "win64 unwind: 40 pushes after mov rbp,rsp keep 30 and SET_FPREG(rbp,15) ends the prolog at +64"
+                (and (fx= (nth 0 b40) 0)
+                     (w4-contains-p (nth 1 b40) " 64 ((push-nonvol 1 5) (alloc 6 8) (alloc 8 8)")
+                     (w4-contains-p (nth 1 b40) "(alloc 62 8) (alloc 64 8) (set-fpreg 64 5 15)))")
+                     (not (w4-contains-p (nth 1 b40) "(alloc 66 8)")))))
+         (b30 (w4-bundle (cat "((0 \"f\") (18 5) (1 5 4)" (w4-rep " (20 7)" 30 "") " (12 4 8) (11 4 248) (19 5) (21))") opts))
+         (st2 (w4-check st1 "win64 unwind: exactly 30 pushes still describe every push before SET_FPREG(rbp,15)"
+                (and (fx= (nth 0 b30) 0) (w4-contains-p (nth 1 b30) "(alloc 62 8) (alloc 64 8) (set-fpreg 64 5 15)))"))))
+         (bnv (w4-bundle (cat "((0 \"f\") (18 5) (1 5 4)" (w4-rep " (20 7)" 31 "") " (18 3) (12 4 8) (11 4 264) (19 5) (21))")
+                opts))
+         (st3 (w4-check st2 "win64 unwind: a nonvolatile push past the 30-push window fails closed"
+                (and (not (fx= (nth 0 bnv) 0))
+                     (w4-contains-p (nth 2 bnv) "nonvolatile push past the 30-push SET_FPREG window"))))
+         (bcut (w4-bundle (cat "((0 \"f\") (18 5) (1 5 4)" (w4-rep " (20 7)" 126 "") " (18 3) (12 4 8) (11 4 1024) (19 5) (21))")
+                 opts))
+         (bvol (w4-bundle (cat "((0 \"f\") (18 5) (1 5 4)" (w4-rep " (20 7)" 126 "") " (18 0) (20 7) (12 4 8) (11 4 1040) (19 5) (21))")
+                 opts))
+         (bnofp (w4-bundle (cat "((0 \"f\")" (w4-rep " (20 7)" 130 "") " (12 4 8) (11 4 1048) (21))") opts))
+         (st4 (w4-check st3 "win64 unwind: past the 255-byte prolog limit a nonvolatile push still fails closed, volatile ones are covered"
+                (and (not (fx= (nth 0 bcut) 0))
+                     (w4-contains-p (nth 2 bcut) "nonvolatile push past the 30-push SET_FPREG window")
+                     (fx= (nth 0 bvol) 0) (w4-contains-p (nth 1 bvol) "(alloc 62 8) (alloc 64 8) (set-fpreg 64 5 15)))"))))
+         (st5 (w4-check st4 "win64 unwind: an rsp-only prologue longer than 255 bytes fails closed"
+                (and (not (fx= (nth 0 bnofp) 0)) (w4-contains-p (nth 2 bnofp) "prologue longer than 255 bytes")))))
+    (if (not (and (w4-tool-exists-p "/opt/llvm/bin/llvm-readobj") (w4-tool-exists-p "/opt/llvm/bin/llvm-objdump")))
+      (w4-skip st5 "win64 SEH: big counted frames keep verified .pdata/.xdata" "/opt/llvm/bin/llvm-readobj+objdump")
+      (w4-big-frame-objs st5 dir (list 27 28 29 30 31 130)))))
+
+;; Text of function fname in objdump output dis, up to the next function header ("" when absent).
+(def w4-fn-text ((dis str) (fname str)) -> str
+  (let* ((body (w4-after dis (cat "<" fname ">:\n")))
+         (end (string-find body ">:\n" 0)))
+    (if (fx> end 0) (sub body 0 end) body)))
+
+;; Win64 PAL thread routines (mt2 r15 #8): rt_pal_thread_handle reads GetCurrentThreadId itself, rt_pal_spawn_thread
+;; is the explicit fail-closed -ENOSYS override (no raw clone stub, no CreateThread of an Alien entry), and
+;; rt_lib_thread_detach refuses runtime-owned threads (TC+70072) as well as active export-c frames (TC+70040).
+(def w4-test-win64-pal-threads ((st (list i64)) (dir str)) -> (list i64) (!io !fs !exec)
+  (let* ((act-src (cat dir "/win_act.aln"))
+         (act-obj (cat dir "/win_act.obj"))
+         (lib-src (cat dir "/win_det.aln"))
+         (lib-obj (cat dir "/win_det.obj"))
+         (_w1 (write-file act-src "(def child ((x i64)) (!actors) 0)\n(def main () (!io !actors) (let ((p (spawn child 1))) (print 1)) 0)\n"))
+         (_w2 (write-file lib-src "(def f ((x i64)) -> i64 (+ x 1))\n(export-c \"al_f\" f ((x i64)) -> i64)\n"))
+         (c1 (w4-exec (list "./build/alien" "--target" "x86-64-pc-windows-msvc" "-O1" "--file" act-src "--out-obj" act-obj)))
+         (c2 (w4-exec (list "./build/alien" "--target" "x86-64-pc-windows-msvc" "--lib" "-O1" "--file" lib-src "--out-obj" lib-obj)))
+         (st1 (w4-check st "win64 PAL: compile an actor program and a --lib export to Win64 .obj files"
+                (and (fx= (nth 0 c1) 0) (fx= (nth 0 c2) 0)))))
+    (if (not (w4-tool-exists-p "/opt/llvm/bin/llvm-objdump"))
+      (w4-skip st1 "win64 PAL: thread routine disassembly audit" "/opt/llvm/bin/llvm-objdump")
+      (let* ((dis (nth 1 (w4-exec (list "/opt/llvm/bin/llvm-objdump" "-d" "--no-show-raw-insn" "-r" act-obj))))
+             (th (w4-fn-text dis "rt_pal_thread_handle"))
+             (sp (w4-fn-text dis "rt_pal_spawn_thread"))
+             (dt (w4-fn-text (nth 1 (w4-exec (list "/opt/llvm/bin/llvm-objdump" "-d" "--no-show-raw-insn" lib-obj)))
+                   "rt_lib_thread_detach"))
+             (st2 (w4-check st1 "win64 PAL: rt_pal_thread_handle calls GetCurrentThreadId and zero-extends the DWORD"
+                    (and (w4-contains-p th "GetCurrentThreadId") (w4-contains-p th "movl\t%eax, %eax")
+                         (not (w4-contains-p th "rt_pal_tid")))))
+             (st3 (w4-check st2 "win64 PAL: rt_pal_spawn_thread fails closed with -ENOSYS (-38), never rt_clone_thread/CreateThread"
+                    (and (w4-contains-p sp "$-0x26") (not (w4-contains-p sp "rt_clone_thread"))
+                         (not (w4-contains-p sp "CreateThread"))))))
+        (w4-check st3 "win64 PAL: rt_lib_thread_detach refuses TC+70040 export-c frames and TC+70072 runtime-owned threads"
+          (and (w4-contains-p dt "0x11198(") (w4-contains-p dt "0x111b8(")))))))
+
 ;; Deterministic LCG step for signature generation.
 (def w4-lcg ((x i64)) -> i64
   (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
@@ -876,8 +985,10 @@
          (st6 (w4-test-win32-pal st5 dir))
          (st7 (w4-test-asm-units st6))
          (st8 (w4-test-classifier-agree st7))
-         (p (nth 0 st8))
-         (f (nth 1 st8))
-         (sk (nth 2 st8)))
+         (st9 (w4-test-win64-big-frames st8 dir))
+         (st10 (w4-test-win64-pal-threads st9 dir))
+         (p (nth 0 st10))
+         (f (nth 1 st10))
+         (sk (nth 2 st10)))
     (print (cat "=== SUMMARY: PASS=" (cat (str p) (cat " FAIL=" (cat (str f) (cat " SKIP=" (cat (str sk) " ===")))))))
     (if (fx= f 0) 0 1)))

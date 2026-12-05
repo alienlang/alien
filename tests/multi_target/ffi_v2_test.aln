@@ -611,6 +611,77 @@
               (fv2-ok st name (and (fx= (nth 0 r) 0) (equal (nth 1 r) want))
                 (cat "rc=" (str (nth 0 r)) " out=" (nth 1 r) " err=" (nth 2 r)))))))))))
 
+;; Special forms and reserved keywords that an extern-c binding must never shadow (mt2 r15 #7).
+(def fv2-special-names ()
+  (list "if" "let" "let*" "quote" "lambda" "cond" "setq" "progn" "def" "def-" "defmacro" "match" "case" "and" "or"
+        "while" "fn" "values" "future" "with-arena" "catch-return" "->>" "quasiquote" "export-c"))
+
+;; Collect the names that xa-ffi-parse-extern wrongly accepts as an extern-c alien-name (nil when all are rejected).
+(def fv2-special-accepted (names acc) (!try !dyn)
+  (if (null names)
+    acc
+    (let ((m (fv2-err-of (lambda () (xa-ffi-parse-extern (car (parse-lisp (cat "(extern-c " (car names) " \"c_x\" ((a i64)) -> i64)"))))))))
+      (fv2-special-accepted (cdr names)
+        (if (and (not (null m)) (fv2-has m "is a special form or reserved keyword")) acc (cons (car names) acc))))))
+
+;; Lower `d = l.cvt.f64.i64 s` (s an i64 local) through the wasm32 emitter into a local of valtype dvt; returns the
+;; instruction bytes in order.
+(def fv2-wasm-cvt-bytes (dty dvt)
+  (let* ((fx (put (put (put (put (map) "name" "t") "loc" (put (put (map) "d" 0) "s" 1))
+                       "lvt" (put (put (map) "d" dvt) "s" 126))
+               "valtbl" (put (map) "s" (list "s" "i64"))))
+         (ins (xa-air-mk-inst (list (list "d" dty)) "l.cvt.f64.i64" (list (list 'var "s")) nil nil nil)))
+    (reverse (car (xa-be-wasm-emit-unary ins "l.cvt.f64.i64" fx nil nil)))))
+
+;; Prelude for the first-class extern-c checks: a plain extern-c and one with a c-fn parameter.
+(def fv2-r15-prelude ()
+  (cat "(extern-c c-add \"c_add\" ((a i64) (b i64)) -> i64)\n"
+       "(extern-c c-apply \"c_apply\" ((f (c-fn ((a i64) (b i64)) -> i64)) (x i64) (y i64)) -> i64)\n"))
+
+;; Group 9 (mt2 r15): 64-bit FFI types normalize to `any` (#1), special-form names and first-class extern-c values
+;; fail in the frontend with an FFI error (#7), and the wasm32 f32 convert stores straight into its f32 local (#9).
+(def fv2-test-mt2-r15 (st) (!io !try !dyn)
+  (let* ((cfn (cdr (nth 2 (xa-ffi-ext-params (xa-ffi-parse-extern (car (parse-lisp "(extern-c c-sort \"qsort_like\" ((base c-ptr) (n u64) (cmp (c-fn ((a c-ptr) (b c-ptr)) -> i32))) -> void)")))))))
+         (norms (list (xa-ffi-type-to-alien-norm "i64") (xa-ffi-type-to-alien-norm "u64") (xa-ffi-type-to-alien-norm "c-ptr")
+                      (xa-ffi-type-to-alien-norm cfn) (xa-ffi-type-to-alien-norm "i32") (xa-ffi-type-to-alien-norm "u32")
+                      (xa-ffi-type-to-alien-norm "f32") (xa-ffi-type-to-alien-norm "bool") (xa-ffi-type-to-alien-norm "c-str")))
+         (s1 (fv2-ok st "i64/u64/c-ptr/c-fn normalize to any (BigInt-capable); i32/u32 stay fixnum"
+               (equal norms (list 0 0 0 0 1 1 "f64" "bool" "str")) norms))
+         (m (fv2-analyze "(extern-c c-id \"c_id\" ((x i64) (y i32) (p c-ptr)) -> u64)\n(def run ((x any)) -> any !ffi (c-id x 1 x))\n"
+              nil "x86-64-linux" t))
+         (ft (xa-sb-get-val "c-id" (car (xa-cmod-typtbl m))))
+         (s2 (fv2-ok s1 "extern-c ftypes record (any int any) -> any for (i64 i32 c-ptr) -> u64"
+               (equal ft (cons (list 0 1 0) 0)) ft))
+         (bad (fv2-special-accepted (fv2-special-names) nil))
+         (s3 (fv2-ok s2 (cat "extern-c rejects " (str (len (fv2-special-names))) " special-form / reserved alien-names") (null bad) bad))
+         (s4 (fv2-expect-ok s3 "extern-c still accepts shadowable builtin names (map, +, list)"
+               (lambda () (xa-ffi-collect-decls (parse-lisp "(extern-c map \"c_map\" () -> i64) (extern-c + \"c_plus\" () -> i64) (extern-c list \"c_list\" () -> i64)")))))
+         (fc "is not a first-class function value")
+         (s5 (fv2-expect-err s4 "reject extern-c bound to a local and funcall'd under !dyn"
+               (lambda () (fv2-analyze (cat (fv2-r15-prelude) "(def run ((x i64)) -> i64 (!ffi !dyn) (let ((g c-add)) (funcall g x 1)))") nil "x86-64-linux" t))
+               fc))
+         (s6 (fv2-expect-err s5 "reject extern-c passed to a higher-order builtin"
+               (lambda () (fv2-analyze (cat (fv2-r15-prelude) "(def run ((v any)) -> any (!ffi !dyn) (map-vec c-add v))") nil "x86-64-linux" t))
+               fc))
+         (s7 (fv2-expect-err s6 "reject extern-c value captured inside a lambda body"
+               (lambda () (fv2-analyze (cat (fv2-r15-prelude) "(def run () -> any (!ffi !dyn) (lambda (y) (funcall c-add y 1)))") nil "x86-64-linux" t))
+               fc))
+         (s8 (fv2-expect-err s7 "a c-fn extern-c ->> step is checked as the direct call it expands to"
+               (lambda () (fv2-analyze (cat (fv2-r15-prelude) "(def run ((x i64)) -> i64 !ffi (->> x (c-apply 1)))") nil "x86-64-linux" t))
+               "must be statically known on every path"))
+         (s9 (fv2-expect-ok s8 "direct calls, ->> steps, quoted names, case keys and shadowing locals stay legal"
+               (lambda () (fv2-analyze (cat (fv2-r15-prelude)
+                                            "(def a ((x i64)) -> i64 !ffi (c-add x (c-add 1 2)))\n"
+                                            "(def b ((x i64)) -> i64 !ffi (->> x (c-add 1) (c-add 2)))\n"
+                                            "(def c () -> any (quote c-add))\n"
+                                            "(def d ((k any)) -> i64 (case k ((c-add) 1) (t 2)))\n"
+                                            "(def e ((x i64)) -> i64 (!ffi !dyn) (let ((c-add (lambda (p q) (* p q)))) (funcall c-add x 3)))\n")
+                        nil "x86-64-linux" t))))
+         (b32 (fv2-wasm-cvt-bytes "f32" 125))
+         (b64 (fv2-wasm-cvt-bytes "f64" 124)))
+    (fv2-ok s9 "wasm32 l.cvt.f64.i64: f32.convert_i64_s feeds the f32 local directly (no f32.demote_f64 on an f32)"
+      (and (equal b32 (list 32 1 180 33 0)) (equal b64 (list 32 1 185 33 0))) (list b32 b64))))
+
 ;; Group 7: live SysV execution of 9/16-argument extern-c, 16-argument export-c and register/stack callbacks.
 (def fv2-test-live (st tmp) (!io !fs !exec)
   (cond
@@ -641,6 +712,7 @@
          (s4 (fv2-test-lowering s3))
          (s5 (fv2-test-header-identifiers (fv2-test-header s4 tmp) tmp))
          (s6 (fv2-test-render (fv2-test-fmt s5 tmp) tmp))
-         (s7 (fv2-test-live (fv2-test-callback-modes (fv2-test-form s6) tmp) tmp)))
-    (print (cat "=== FFI v2: PASS=" (str (at s7 0)) " FAIL=" (str (at s7 1)) " SKIP=" (str (at s7 2)) " ==="))
-    (if (fx= (at s7 1) 0) 0 1)))
+         (s7 (fv2-test-live (fv2-test-callback-modes (fv2-test-form s6) tmp) tmp))
+         (s8 (fv2-test-mt2-r15 s7)))
+    (print (cat "=== FFI v2: PASS=" (str (at s8 0)) " FAIL=" (str (at s8 1)) " SKIP=" (str (at s8 2)) " ==="))
+    (if (fx= (at s8 1) 0) 0 1)))

@@ -795,23 +795,21 @@ xa_air_rt_pal_win_routines() ->
         ],
         [
             routine,
-            "rt_pal_thread_spawn",
-            [[fn_ptr, i64], [arg, i64], [out_tid, i64]],
+            "rt_pal_spawn_thread",
+            [[entry, i64], [arg, i64], [sbase, i64], [ssz, i64], [tc, i64], [counted, i64]],
             '->',
             [i64],
             [attrs, noguard],
-            [
-                'let',
-                [[tid_buf, ptr, [alloca, 8]]],
-                [store, i64, tid_buf, 0, 0],
-                [
-                    'let',
-                    [[h, i64, ['call-ext-raw', "CreateThread", 0, 0, 8388608, fn_ptr, arg, 0, ['ptr->i64', tid_buf]]]],
-                    ['if', ['==', h, 0], [ret, [call, "rt_pal_neg_errno"]]],
-                    ['if', ['!=', out_tid, 0], [store, i64, ['i64->ptr', out_tid], 0, h]],
-                    [ret, 0]
-                ]
-            ]
+            [ret, -38]
+        ],
+        [
+            routine,
+            "rt_pal_thread_handle",
+            nil,
+            '->',
+            [i64],
+            [attrs, noguard],
+            [ret, [zext, i64, [trunc, i32, ['call-ext-raw', "GetCurrentThreadId", 0]]]]
         ],
         [routine, "rt_pal_futex_table_init", nil, '->', [i64], [attrs, noguard, 'no-tc'], [ret, 0]],
         [routine, "rt_pal_futex_table_destroy", nil, '->', nil, [attrs, noguard, 'no-tc'], [ret]],
@@ -2171,7 +2169,11 @@ xa_air_rt_pal_win_routines() ->
                 ['if', ['==', tc, 0], [progn, ['call-void', "rt_lib_lock_release"], [ret, 0]]],
                 [
                     'if',
-                    ['!=', [load, i64, ['i64->ptr', ['+', tc, 70040]], 0], 0],
+                    [
+                        'or',
+                        ['!=', [load, i64, ['i64->ptr', ['+', tc, 70040]], 0], 0],
+                        ['!=', [load, i64, ['i64->ptr', ['+', tc, 70072]], 0], 0]
+                    ],
                     [progn, ['call-void', "rt_lib_lock_release"], [ret, -1]]
                 ],
                 [
