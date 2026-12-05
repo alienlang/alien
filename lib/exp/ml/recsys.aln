@@ -40,6 +40,10 @@
           dlrm-triu-indices init-dlrm dlrm-interaction-fwd
           dlrm-forward-with-triu dlrm-forward dlrm-loss
           dlrm-forward-csr dlrm-loss-csr
+          ;; CR1-W2 begin
+          dlrm-forward-tbe-embs dlrm-loss-tbe-embs
+          dlrm-forward-tbe dlrm-loss-tbe
+          ;; CR1-W2 end
           EsrCfg make-esrcfg esrcfg-p
           esrcfg-embedding-dim esrcfg-tower-out-dim
           esrcfg-user-dense-dim esrcfg-item-dense-dim
@@ -1057,6 +1061,46 @@
                       (triu-opt (? ten/Tensor))) -> ten/Tensor
     (let ((logits (dlrm-forward-csr cfg params dense-x bags triu-opt)))
       (bce-with-logits logits labels weights-opt 'mean)))
+
+  ;; CR1-W2 begin
+  ;; Evaluates DLRM forward from dense features and pre-pooled TBE embeddings (B, T, D)
+  ;; using fused INTERACT_DOT_FWD instead of materialized [B, M, M] BMM + gather.
+  (def dlrm-forward-tbe-embs ((cfg DlrmCfg) (dense-params (map str ten/Tensor))
+                              (dense-x ten/Tensor) (sparse-embs ten/Tensor)) -> ten/Tensor
+    (let* ((n-dense-layers (len (dlrmcfg-dense-arch-layers cfg)))
+           (n-over-layers (len (dlrmcfg-over-arch-layers cfg)))
+           (dense-emb (mlp-fwd dense-params "dense_arch" n-dense-layers 'relu t dense-x))
+           (inter (ops/t-dot-interact dense-emb sparse-embs)))
+      (mlp-fwd dense-params "over_arch" n-over-layers 'relu nil inter)))
+
+  ;; Evaluates DLRM BCEWithLogits loss from dense features and pre-pooled TBE embeddings (B, T, D).
+  (def dlrm-loss-tbe-embs ((cfg DlrmCfg) (dense-params (map str ten/Tensor))
+                           (dense-x ten/Tensor) (sparse-embs ten/Tensor)
+                           (labels ten/Tensor) (weights-opt (? ten/Tensor))) -> ten/Tensor
+    (bce-with-logits (dlrm-forward-tbe-embs cfg dense-params dense-x sparse-embs)
+                     labels weights-opt 'mean))
+
+  ;; Evaluates full fused TBE DLRM forward (1 TBE_FWD op across all tables + INTERACT_DOT_FWD + MLPs).
+  (def dlrm-forward-tbe ((cfg DlrmCfg) (dense-params (map str ten/Tensor))
+                         (flat-weights ten/Tensor) (row-offs ten/Tensor)
+                         (indices ten/Tensor) (bag-offs ten/Tensor)
+                         (psw-opt (? ten/Tensor)) (dense-x ten/Tensor)) -> ten/Tensor
+    (let* ((b (car (ten/tensor-shape dense-x)))
+           (t-cnt (len (dlrmcfg-table-names cfg)))
+           (d (dlrmcfg-embedding-dim cfg))
+           (mode (dlrmcfg-pooling-mode cfg))
+           (sparse-embs (ops/t-tbe-fwd flat-weights row-offs indices bag-offs psw-opt b t-cnt d mode)))
+      (dlrm-forward-tbe-embs cfg dense-params dense-x sparse-embs)))
+
+  ;; Evaluates full fused TBE DLRM BCEWithLogits training loss (optional sample weights).
+  (def dlrm-loss-tbe ((cfg DlrmCfg) (dense-params (map str ten/Tensor))
+                      (flat-weights ten/Tensor) (row-offs ten/Tensor)
+                      (indices ten/Tensor) (bag-offs ten/Tensor)
+                      (psw-opt (? ten/Tensor)) (dense-x ten/Tensor)
+                      (labels ten/Tensor) (weights-opt (? ten/Tensor))) -> ten/Tensor
+    (let ((logits (dlrm-forward-tbe cfg dense-params flat-weights row-offs indices bag-offs psw-opt dense-x)))
+      (bce-with-logits logits labels weights-opt 'mean)))
+  ;; CR1-W2 end
 
   ;; Evaluates DLRM BCEWithLogits training loss (optional sample weights).
   (def dlrm-loss ((cfg DlrmCfg) (params (map str (map str ten/Tensor)))
