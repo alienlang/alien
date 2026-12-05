@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 1210 fns, 0 structs | 147 effectful]
+// [Alien pure view (go) | 1213 fns, 0 structs | 147 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=2, io=9
 package alien
 
@@ -4719,9 +4719,9 @@ func xaeTypedVecLenFormP(args any, n int64, disp string) bool {
 	return alAnd((n == 1), func() any { return xaeVecLenIndexP(alHead(args), disp) })
 }
 
-// Recognizes a !-prefixed symbol that names an effect rather than a uniqueness annotation, so it can be told apart
-// from `!vec`/`!map` container sigils wherever an effect argument is legal.
-func xaeEffArgShapeP(x any) bool {
+// Recognizes a single !-prefixed symbol that names an effect rather than a uniqueness annotation, so it can be told
+// apart from `!vec`/`!map` container sigils wherever an effect argument is legal.
+func xaeEffSymShapeP(x any) bool {
 	return alAnd(
 		xaeSymBangP(x),
 		func() any {
@@ -4733,24 +4733,73 @@ func xaeEffArgShapeP(x any) bool {
 	)
 }
 
-// Accepts an effect type argument (`(Router !io)`, `(Router !pure)`, `(Router !e)`): a concrete capability,
-// `!pure`, or an effect parameter declared by the enclosing header.
-func xaeEffTypeArgP(x any, effset any) bool {
-	return alAnd(
-		xaeEffArgShapeP(x),
-		func() any {
-			return func() any {
-				low := stringDowncase(alStr(x))
-				base := alSub(low, 1, alLen(low))
-				return alOr(
-					alEqual(base, "pure"),
+// True when every element of a proper list `xs` is a non-`!pure` effect symbol (shape of `(!io !actors)`).
+func xaeEffListElemsShapeP(xs any) bool {
+	if (xs == nil) {
+		return true
+	} else if pairp(xs) {
+		h := alHead(xs)
+		return alAnd(
+			xaeEffSymShapeP(h),
+			func() any {
+				return alAnd(
+					(!(alEqual(xaeUnbangTypeStr(h), "pure"))),
 					func() any {
-						return alOr(xaeCapNameValidP(base), func() any { return alHas(effset, low) })
+						return xaeEffListElemsShapeP(alTail(xs))
 					},
 				)
-			}()
+			},
+		)
+	} else {
+		return nil
+	}
+}
+
+// Recognizes an effect type argument shape: a single `!`-effect symbol or a non-empty list `(!io !actors)`.
+func xaeEffArgShapeP(x any) bool {
+	return alOr(
+		xaeEffSymShapeP(x),
+		func() any {
+			return alAnd(pairp(x), func() any { return xaeEffListElemsShapeP(x) })
 		},
 	)
+}
+
+// Validates every element of an effect-list type argument against concrete capabilities and enclosing effect params.
+func xaeEffListTypeArgP(xs any, effset any) bool {
+	if (xs == nil) {
+		return true
+	} else if pairp(xs) {
+		low := stringDowncase(alStr(alHead(xs)))
+		base := alSub(low, 1, alLen(low))
+		return alAnd(
+			alOr(xaeCapNameValidP(base), func() any { return alHas(effset, low) }),
+			func() any {
+				return xaeEffListTypeArgP(alTail(xs), effset)
+			},
+		)
+	} else {
+		return nil
+	}
+}
+
+// Accepts an effect type argument (`(Router !io)`, `(Router !pure)`, `(Router !e)`, or `(Router (!io !fs))`):
+// a concrete capability, `!pure`, a declared effect parameter, or a non-empty list of capabilities/effect vars.
+func xaeEffTypeArgP(x any, effset any) bool {
+	if alTruthy(xaeEffSymShapeP(x)) {
+		low := stringDowncase(alStr(x))
+		base := alSub(low, 1, alLen(low))
+		return alOr(
+			alEqual(base, "pure"),
+			func() any {
+				return alOr(xaeCapNameValidP(base), func() any { return alHas(effset, low) })
+			},
+		)
+	} else if (pairp(x) && alTruthy(xaeEffListElemsShapeP(x))) {
+		return xaeEffListTypeArgP(x, effset)
+	} else {
+		return nil
+	}
 }
 
 // Validates one argument of a user-declared parameterized type, allowing an effect argument where an
