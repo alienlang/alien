@@ -1,18 +1,23 @@
 #!/usr/bin/env alien-run
 ;;; bench/ml/bench_llm_scale_cpu.aln -- Interleaved 1B & 3B Llama-3 CPU inference benchmark
-;;; comparing Alien-ML (FP32, Q8_0, Q8_VNNI, Q4_G32, native AVX-512 BF16 GEMM stack,
-;;; speculative decode, continuous batching) against matched PyTorch CPU inference
-;;; (bench/ml/bench_llm_scale_pt.py: FP32, BF16, dynamic INT8, optional torch.compile)
-;;; on bit-identical deterministic shared weights and matched thread counts (8T / 16T).
+;;; comparing Alien-ML full-model InferEngine (FP32, Q8_0, Q8_VNNI, Q4_G32, speculative decode,
+;;; continuous batching) against matched PyTorch CPU inference (bench/ml/bench_llm_scale_pt.py:
+;;; stock FP32, oneDNN FP32, dynamic INT8, INT8 + oneDNN lm_head, eager BF16, oneDNN BF16, and
+;;; static-KV torch.compile BF16) on non-periodic deterministic shared weights and matched threads.
 ;;;
-;;; Run from repo root:
-;;;   build/alien -O2 --lib-dir lib --file bench/ml/bench_llm_scale_cpu.aln --run xa-cli-main -- \
-;;;     --model 1b --threads 8,16 --prompt-len 32 --max-new 16 --reps 5 --python /path/to/python3
+;;; Also runs a separately labeled BF16 GEMM roofline microbenchmark (7*L + lm_head GEMMs only,
+;;; Alien AVX-512_BF16 vs PyTorch oneDNN BF16) strictly outside the full-model Transformer table.
+;;;
+;;; Compile and run from repo root:
+;;;   build/alien -O2 --lib-dir lib --file bench/ml/bench_llm_scale_cpu.aln --bin /tmp/bench_llm_scale_cpu && \
+;;;   /tmp/bench_llm_scale_cpu -- --model 1b --threads 8,16 --prompt-len 32 --max-new 16 --reps 5 \
+;;;     --python /path/to/python3 --json /tmp/llm_1b.json
 
 (import exp.str :as strx)
 (import exp.sjson :as sjson)
 (import exp.sh :as sh)
 (import exp.ml.num :as num)
+(import exp.ml.bin_codec :as bc)
 (import exp.ml.runtime :as rt)
 (import exp.ml.tensor :as ten)
 (import exp.ml.quant :as qnt)
@@ -41,6 +46,10 @@
 ;; Returns absolute value of f64.
 (def- abs-f64 ((x f64)) -> f64
   (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Converts a list into a flat vector for sjson array encoding.
+(def- list-to-jvec ((xs (list any))) -> (vec any)
+  (apply vec xs))
 
 ;; Returns element at index i in a list of f64.
 (def- list-at-f64 ((xs (list f64)) (i i64)) -> f64
@@ -144,6 +153,11 @@
         (parse-str-csv-loop (cdr parts) acc)
         (parse-str-csv-loop (cdr parts) (cons tok acc))))))
 
+;; Counts distinct integer values in xs.
+(def- count-unique-i64 ((xs (list i64)) (seen (map i64 bool))) -> i64
+  (if (null xs) (len seen)
+    (count-unique-i64 (cdr xs) (put seen (car xs) t))))
+
 ;; ---------------------------------------------------------------------------
 ;; Model presets (exact Llama-3.2-1B, Llama-3.2-3B, and miniature parity)
 ;; ---------------------------------------------------------------------------
@@ -198,7 +212,7 @@
                        (cons (make-prompt-tokens prompt-len vocab (fx+ start (fx* b 7))) acc))))
 
 ;; ---------------------------------------------------------------------------
-;; Deterministic shared resident weights (bit-identical to bench_llm_scale_pt.py)
+;; Non-periodic full-rank shared resident weights (exact match with Python)
 ;; ---------------------------------------------------------------------------
 
 ;; Computes the initial 31-bit LCG state for (base-seed, key-id).
@@ -209,7 +223,7 @@
 (def- lcg-fill-loop ((out !f32-vec) (i i64) (n i64) (s i64) (scale f64) (bias f64)) -> !f32-vec
   (if (fx>= i n) out
     (let* ((s2 (fxand (fx+ (fx* s 1664525) 1013904223) 2147483647))
-           (u (f64- (f64* 2.0 (f64/ (f64 (fxmod s2 10007)) 10007.0)) 1.0))
+           (u (f64- (f64* 2.0 (f64/ (f64 s2) 2147483648.0)) 1.0))
            (val (f64+ bias (f64* u scale)))
            ((o2 !f32-vec) (put out i val)))
       (lcg-fill-loop o2 (fx+ i 1) n s2 scale bias))))
@@ -219,49 +233,34 @@
   (let (((buf !f32-vec) (f32-vec-make n 0.0)))
     (lcg-fill-loop buf 0 n (lcg-init base-seed key-id) scale bias)))
 
-;; Uploads a 1D deterministic RMSNorm weight [d] and returns (cons Tensor handle).
-(def- upload-det-norm! ((sess rt/RtSession) (d i64) (base-seed i64) (key-id i64)) -> (pair ten/Tensor i64)
-  (!io !fs !net !try)
-  (let* ((fv (det-lcg-f32-vec d base-seed key-id 0.05 1.0))
+;; Uploads a 1D deterministic RMSNorm weight [d] with center bias and returns (cons Tensor handle).
+(def- upload-det-norm! ((sess rt/RtSession) (d i64) (base-seed i64) (key-id i64) (bias f64))
+  -> (pair ten/Tensor i64) (!io !fs !net !try)
+  (let* ((fv (det-lcg-f32-vec d base-seed key-id 0.05 bias))
          (h (assert-ok "upload norm" (rt/rt-upload-f32 sess fv))))
     (cons (ten/tensor-from-rt-handle h 'f32 (list d)) h)))
 
-;; Uploads a 2D deterministic weight [rows, cols] onto the daemon, tiling 16-row blocks via COPY_STRIDED
-;; when rows*cols > 131072 (exact match with bench_llm_scale_pt.py det_linear_weight).
-(def- upload-det-linear! ((sess rt/RtSession) (rows i64) (cols i64) (base-seed i64) (key-id i64) (is-embed bool))
+;; Builds a non-periodic full-rank [rows, cols] f32 weight on the daemon: sin(a[r] * b[c]) * scale,
+;; matching bench_llm_scale_pt.py det_nonperiodic_2d with zero row, head, or layer periodicity.
+(def- upload-det-nonperiodic-2d! ((sess rt/RtSession) (rows i64) (cols i64)
+                                   (base-seed i64) (key-id i64) (scale f64))
   -> (pair ten/Tensor i64) (!io !fs !net !try)
-  (let* ((scale (if is-embed 0.1 (f64/ 0.35 (f64sqrt (f64 cols)))))
-         (total (fx* rows cols)))
-    (if (or (fx<= total 131072) (not (fx= (fxmod rows 16) 0)))
-      (let* ((fv (det-lcg-f32-vec total base-seed key-id scale 0.0))
-             (h (assert-ok "upload linear direct" (rt/rt-upload-f32 sess fv))))
-        (cons (ten/tensor-from-rt-handle h 'f32 (list rows cols)) h))
-      (let* ((tile-rows 16)
-             (reps (fx/ rows tile-rows))
-             (tile-fv (det-lcg-f32-vec (fx* tile-rows cols) base-seed key-id scale 0.0))
-             (tile-h (assert-ok "upload tile" (rt/rt-upload-f32 sess tile-fv)))
-             (mat-h (assert-ok "tile copy_strided"
-                               (rt/rt-copy-strided sess tile-h 0
-                                                   (list reps tile-rows cols)
-                                                   (list 0 cols 1)
-                                                   total 0
-                                                   (list (fx* tile-rows cols) cols 1))))
-             (_ft (assert-ok "free tile" (rt/rt-free sess tile-h))))
-        (if (not is-embed)
-          (cons (ten/tensor-from-rt-handle mat-h 'f32 (list rows cols)) mat-h)
-          (let* ((rs-fv (det-lcg-f32-vec rows base-seed (fx+ key-id 50000) 0.1 1.0))
-                 (rs-h (assert-ok "upload rscales" (rt/rt-upload-f32 sess rs-fv)))
-                 (rs-mat-h (assert-ok "bcast rscales"
-                                      (rt/rt-copy-strided sess rs-h 0
-                                                          (list rows cols)
-                                                          (list 1 0)
-                                                          total 0
-                                                          (list cols 1))))
-                 (emb-h (assert-ok "scale embed" (rt/rt-ew-binary sess 'mul mat-h rs-mat-h)))
-                 (_f1 (assert-ok "free rs-h" (rt/rt-free sess rs-h)))
-                 (_f2 (assert-ok "free rs-mat-h" (rt/rt-free sess rs-mat-h)))
-                 (_f3 (assert-ok "free mat-h" (rt/rt-free sess mat-h))))
-            (cons (ten/tensor-from-rt-handle emb-h 'f32 (list rows cols)) emb-h)))))))
+  (let* ((total (fx* rows cols))
+         (ha (assert-ok "upload np a" (rt/rt-upload-f32 sess (det-lcg-f32-vec rows base-seed key-id 50.0 0.0))))
+         (hb (assert-ok "upload np b" (rt/rt-upload-f32 sess (det-lcg-f32-vec cols base-seed (fx+ key-id 100000) 50.0 0.0))))
+         (hsc (assert-ok "upload np sc" (rt/rt-upload-f32 sess (f32-vec-from-list (list scale)))))
+         (rs (str rows))
+         (cs (str cols))
+         (ts (str total))
+         (ops (list
+                (cat "COPY_STRIDED h:" (str ha) " 2 0 " rs "," cs " 1,0 " ts " 0 " cs ",1")
+                (cat "COPY_STRIDED h:" (str hb) " 2 0 " rs "," cs " 0,1 " ts " 0 " cs ",1")
+                "EW_BINARY mul r:0 r:1"
+                "EW_UNARY sin r:2"
+                (cat "EW_BINARY mul r:3 h:" (str hsc))))
+         (hs (assert-ok "build np2d" (rt/rt-batch-run sess (list ha hb hsc) (list 4) ops)))
+         (mh (car hs)))
+    (cons (ten/tensor-from-rt-handle mh 'f32 (list rows cols)) mh)))
 
 ;; Uploads all layers [li..n-layers) into params-acc and collects resident handles in hs-acc.
 (def- upload-layers-loop! ((sess rt/RtSession) (cfg mdl/InferModelConfig) (seed i64) (li i64)
@@ -271,18 +270,23 @@
     (cons params hs)
     (let* ((d (mdl/infermodelconfig-d-model cfg))
            (ff (mdl/infermodelconfig-d-ff cfg))
+           (nl (f64 (if (fx> (mdl/infermodelconfig-n-layers cfg) 0) (mdl/infermodelconfig-n-layers cfg) 1)))
            (kvd (fx* (mdl/infermodelconfig-n-kv-heads cfg) (mdl/infermodelconfig-head-dim cfg)))
+           (attn-sc (f64/ 1.0 (f64sqrt (f64 d))))
+           (o-sc (f64/ 1.2 (f64sqrt (f64* (f64 d) nl))))
+           (mlp-in-sc (f64/ 1.2 (f64sqrt (f64 d))))
+           (down-sc (f64/ 1.2 (f64sqrt (f64* (f64 ff) nl))))
            (lp (cat "model.layers." (str li)))
            (kb (fx+ 100 (fx* li 16)))
-           (n1 (upload-det-norm! sess d seed (fx+ kb 0)))
-           (n2 (upload-det-norm! sess d seed (fx+ kb 1)))
-           (wq (upload-det-linear! sess d d seed (fx+ kb 2) nil))
-           (wk (upload-det-linear! sess kvd d seed (fx+ kb 3) nil))
-           (wv (upload-det-linear! sess kvd d seed (fx+ kb 4) nil))
-           (wo (upload-det-linear! sess d d seed (fx+ kb 5) nil))
-           (wg (upload-det-linear! sess ff d seed (fx+ kb 6) nil))
-           (wu (upload-det-linear! sess ff d seed (fx+ kb 7) nil))
-           (wd (upload-det-linear! sess d ff seed (fx+ kb 8) nil))
+           (n1 (upload-det-norm! sess d seed (fx+ kb 0) 1.0))
+           (n2 (upload-det-norm! sess d seed (fx+ kb 1) 1.0))
+           (wq (upload-det-nonperiodic-2d! sess d d seed (fx+ kb 2) attn-sc))
+           (wk (upload-det-nonperiodic-2d! sess kvd d seed (fx+ kb 3) attn-sc))
+           (wv (upload-det-nonperiodic-2d! sess kvd d seed (fx+ kb 4) attn-sc))
+           (wo (upload-det-nonperiodic-2d! sess d d seed (fx+ kb 5) o-sc))
+           (wg (upload-det-nonperiodic-2d! sess ff d seed (fx+ kb 6) mlp-in-sc))
+           (wu (upload-det-nonperiodic-2d! sess ff d seed (fx+ kb 7) mlp-in-sc))
+           (wd (upload-det-nonperiodic-2d! sess d ff seed (fx+ kb 8) down-sc))
            (p1 (put (put (put (put (put (put (put (put (put params
                                                             (cat lp ".input_layernorm.weight") (car n1))
                                                        (cat lp ".post_attention_layernorm.weight") (car n2))
@@ -297,14 +301,14 @@
                   (cons (cdr wv) (cons (cdr wo) (cons (cdr wg) (cons (cdr wu) (cons (cdr wd) hs)))))))))))
       (upload-layers-loop! sess cfg seed (fx+ li 1) p1 hs1))))
 
-;; Initializes all deterministic Llama-3 resident FP32 weight handles on sess once.
-;; Returns (cons params-map owned-handle-list).
+;; Initializes all non-periodic Llama-3 resident FP32 weight handles on sess once.
+;; Negative final RMSNorm gamma breaks tied-embedding self-dot fixed points for diverse generation.
 (def- init-scale-params! ((sess rt/RtSession) (cfg mdl/InferModelConfig) (seed i64))
   -> (pair (map str ten/Tensor) (list i64)) (!io !fs !net !try)
   (let* ((d (mdl/infermodelconfig-d-model cfg))
          (v (mdl/infermodelconfig-vocab-size cfg))
-         (emb (upload-det-linear! sess v d seed 0 t))
-         (fnorm (upload-det-norm! sess d seed 1))
+         (emb (upload-det-nonperiodic-2d! sess v d seed 0 (f64/ 1.0 (f64sqrt (f64 d)))))
+         (fnorm (upload-det-norm! sess d seed 1 -1.0))
          (p0 (put (put (make-map) "model.embed_tokens.weight" (car emb))
                   "model.norm.weight" (car fnorm)))
          (hs0 (list (cdr emb) (cdr fnorm))))
@@ -355,7 +359,7 @@
       (cfg-fp32-linear-bytes cfg))))
 
 ;; ---------------------------------------------------------------------------
-;; Thread-pinned daemon wrapper & Python discovery
+;; Thread-pinned daemon wrapper, script resolution, & Python discovery
 ;; ---------------------------------------------------------------------------
 
 ;; Writes an executable wrapper script launching rt-bin with ALIEN_ML_THREADS=nt.
@@ -367,11 +371,20 @@
          (ch (sh/exec-cmd (list "/bin/chmod" "+x" wpath) "")))
     (if (fx= (at ch 0) 0) wpath (error (cat "chmod failed: " (at ch 2))))))
 
-;; Checks whether py-bin is executable and can import torch.
+;; Resolves bench_llm_scale_pt.py relative to CLI override, cwd, or repo layout.
+(def- resolve-pt-script ((cli-path str)) -> str !fs-ro
+  (let* ((c1 (if (fx> (len cli-path) 0) cli-path "bench/ml/bench_llm_scale_pt.py"))
+         (c2 "bench_llm_scale_pt.py"))
+    (cond
+      ((sh/file-p c1) c1)
+      ((sh/file-p c2) c2)
+      (t c1))))
+
+;; Checks whether py-bin is executable and can import torch under a 15s timeout.
 (def- py-has-torch-p ((py-bin str)) -> bool (!fs-ro !exec)
   (if (or (fx= (len py-bin) 0) (not (sh/exec-p py-bin)))
     nil
-    (let ((r (sh/exec-cmd (list py-bin "-c" "import torch") "")))
+    (let ((r (sh/exec-timeout 15 nil (list py-bin "-c" "import torch") "")))
       (fx= (at r 0) 0))))
 
 ;; Searches PATH directories for python3 without touching /usr/local/bin/python3 Meta wrapper.
@@ -403,7 +416,7 @@
 ;; ---------------------------------------------------------------------------
 
 ;; Sends one line to the PyTorch worker and parses its JSON response map.
-(def- pt-worker-cmd! ((ph i64) (cmd str)) -> (map str any) (!exec)
+(def- pt-worker-cmd! ((ph i64) (cmd str)) -> (map str any) !exec
   (let* ((_w (proc-write ph (cat cmd "\n")))
          (ln (proc-read-line ph)))
     (if (null ln)
@@ -412,20 +425,22 @@
         (if (ok-p dec) (cdr dec)
           (error (cat "bench_llm_scale_pt.py bad JSON: " ln)))))))
 
-;; Spawns a persistent bench_llm_scale_pt.py worker for (preset, layers, vocab, seed, threads, mode).
-(def- pt-worker-spawn! ((py-bin str) (preset str) (layers-ov i64) (vocab-ov i64)
+;; Spawns a persistent bench_llm_scale_pt.py worker wrapped in timeout(1) for safety.
+(def- pt-worker-spawn! ((py-bin str) (pt-script str) (preset str) (layers-ov i64) (vocab-ov i64)
                         (seed i64) (threads i64) (mode str) (max-batch i64) (prompt-len i64) (max-new i64))
-  -> (pair i64 (map str any)) (!exec)
-  (let* ((cmd (list py-bin "bench/ml/bench_llm_scale_pt.py"
-                    "--worker" "--worker-mode" mode
-                    "--model" preset
-                    "--layers" (str layers-ov)
-                    "--vocab" (str vocab-ov)
-                    "--seed" (str seed)
-                    "--threads" (str threads)
-                    "--max-batch" (str max-batch)
-                    "--prompt-len" (str prompt-len)
-                    "--max-new" (str max-new)))
+  -> (pair i64 (map str any)) (!fs-ro !exec)
+  (let* ((to-bin (sh/which "timeout"))
+         (base-cmd (list py-bin pt-script
+                         "--worker" "--worker-mode" mode
+                         "--model" preset
+                         "--layers" (str layers-ov)
+                         "--vocab" (str vocab-ov)
+                         "--seed" (str seed)
+                         "--threads" (str threads)
+                         "--max-batch" (str max-batch)
+                         "--prompt-len" (str prompt-len)
+                         "--max-new" (str max-new)))
+         (cmd (if (null to-bin) base-cmd (cons to-bin (cons "600" base-cmd))))
          (ph (proc-spawn cmd))
          (rdy-ln (proc-read-line ph)))
     (if (null rdy-ln)
@@ -505,25 +520,20 @@
     (list eng4 ttft-ms dec-ms tpot-ms gen0)))
 
 ;; ---------------------------------------------------------------------------
-;; Exact FP32 numerical parity check (Alien-ML vs PyTorch on shared weights)
+;; Full-vocabulary FP32 numerical parity (2 distinct prompts, top-5, non-constant)
 ;; ---------------------------------------------------------------------------
 
-;; Computes max |a[i] - b[i]| across the prefix of two f64 lists.
-(def- max-diff-list ((a (list f64)) (b (list f64)) (best f64)) -> f64
-  (if (or (null a) (null b)) best
-    (let ((d (abs-f64 (f64- (car a) (car b)))))
-      (max-diff-list (cdr a) (cdr b) (if (f64> d best) d best)))))
+;; Copies bytes [i, n) from string raw into affine !u8-vec out.
+(def- bytes->u8-vec-loop ((raw str) (out !u8-vec) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n) out
+    (let (((out1 !u8-vec) (put out i (byte raw i))))
+      (bytes->u8-vec-loop raw out1 (fx+ i 1) n))))
 
-;; Extracts the first k elements of an f64 list.
-(def- take-f64 ((xs (list f64)) (k i64) (acc (list f64))) -> (list f64)
-  (if (or (fx<= k 0) (null xs)) (reverse acc)
-    (take-f64 (cdr xs) (fx- k 1) (cons (car xs) acc))))
-
-;; Converts a JSON array of numbers to (list f64).
-(def- jvec-to-f64-list ((v (vec any)) (i i64) (n i64) (acc (list f64))) -> (list f64)
-  (if (fx>= i n) (reverse acc)
-    (let ((x (at v i)))
-      (jvec-to-f64-list v (fx+ i 1) n (cons (if (f64p x) x (f64 x)) acc)))))
+;; Converts a binary-safe byte string into a u8-vec for bc/unpack-f32-vec-le.
+(def- bytes->u8-vec ((raw str)) -> u8-vec
+  (let* ((n (len raw))
+         ((out !u8-vec) (u8-vec-make n 0)))
+    (bytes->u8-vec-loop raw out 0 n)))
 
 ;; Converts a JSON array of integers to (list i64).
 (def- jvec-to-i64-list ((v (vec any)) (i i64) (n i64) (acc (list i64))) -> (list i64)
@@ -534,68 +544,134 @@
 (def- iota-list ((i i64) (n i64) (acc (list i64))) -> (list i64)
   (if (fx>= i n) (reverse acc) (iota-list (fx+ i 1) n (cons i acc))))
 
-;; Returns argmax index of a non-empty f64 list (first max on tie).
-(def- list-argmax ((xs (list f64)) (i i64) (best-i i64) (best-v f64)) -> i64
-  (cond
-    ((null xs) best-i)
-    ((f64> (car xs) best-v) (list-argmax (cdr xs) (fx+ i 1) i (car xs)))
-    (t (list-argmax (cdr xs) (fx+ i 1) best-i best-v))))
-
 ;; Builds flat slot-map pairs (block offset ...) for positions [0, n) at block-size bsz.
 (def- build-slot-pairs ((i i64) (n i64) (bsz i64) (acc (list i64))) -> (list i64)
   (if (fx>= i n) (reverse acc)
     (build-slot-pairs (fx+ i 1) n bsz
                       (cons (fxmod i bsz) (cons (fx/ i bsz) acc)))))
 
-;; Computes exact prefill FP32 logits via infer-ragged-forward-plan! on clean blocks
-;; and compares against PyTorch's prefill logits + greedy decode sequence.
-(def- verify-fp32-parity! ((sess rt/RtSession) (engine eng/InferEngine)
-                           (prompt (list i64)) (max-new i64) (scfg samp/SamplingConfig)
-                           (pt-ph i64)) -> (pair eng/InferEngine (map str any)) (!io !fs !net !exec !try)
-  (let* ((plen (length prompt))
+;; Inserts (val . idx) into a descending top-k pair list of length <= k.
+(def- insert-topk ((val f64) (idx i64) (xs (list (pair f64 i64))) (k i64)) -> (list (pair f64 i64))
+  (cond
+    ((fx<= k 0) nil)
+    ((null xs) (list (cons val idx)))
+    ((f64> val (car (car xs)))
+     (take-pairs (cons (cons val idx) xs) k nil))
+    (t (cons (car xs) (insert-topk val idx (cdr xs) (fx- k 1))))))
+
+;; Takes at most k elements from a list of (f64 . i64) pairs.
+(def- take-pairs ((xs (list (pair f64 i64))) (k i64) (acc (list (pair f64 i64)))) -> (list (pair f64 i64))
+  (if (or (fx<= k 0) (null xs)) (reverse acc)
+    (take-pairs (cdr xs) (fx- k 1) (cons (car xs) acc))))
+
+;; Extracts token IDs from a top-k (val . idx) list.
+(def- pairs-to-ids ((xs (list (pair f64 i64))) (acc (list i64))) -> (list i64)
+  (if (null xs) (reverse acc) (pairs-to-ids (cdr xs) (cons (cdr (car xs)) acc))))
+
+;; Single O(V) pass computing full-vocab max_abs_diff between ALN list and PT f32-vec,
+;; plus ALN's exact Top-5 token IDs.
+(def- scan-full-vocab-parity ((aln (list f64)) (pt-fv f32-vec) (i i64) (n i64)
+                              (best-diff f64) (top5 (list (pair f64 i64))))
+  -> (pair f64 (list i64))
+  (if (or (null aln) (fx>= i n))
+    (cons best-diff (pairs-to-ids top5 nil))
+    (let* ((av (car aln))
+           (pv (f32-vec-ref pt-fv i))
+           (d (abs-f64 (f64- av pv)))
+           (bd2 (if (f64> d best-diff) d best-diff))
+           (t5 (if (or (fx< (length top5) 5) (f64> av (car (nth 4 top5))))
+                 (insert-topk av i top5 5)
+                 top5)))
+      (scan-full-vocab-parity (cdr aln) pt-fv (fx+ i 1) n bd2 t5))))
+
+;; Verifies full-vocab FP32 logits, top-5 token match, greedy token-for-token identity, and
+;; non-constant generation for one prompt (start-tok). Fails with hard error on any mismatch.
+(def- verify-one-prompt-parity! ((sess rt/RtSession) (engine eng/InferEngine) (scr-dir str)
+                                 (prompt-len i64) (vocab i64) (start-tok i64) (max-new i64)
+                                 (scfg samp/SamplingConfig) (pt-ph i64))
+  -> (pair eng/InferEngine (map str any)) (!io !fs !fs-ro !net !exec !try)
+  (let* ((prompt (make-prompt-tokens prompt-len vocab start-tok))
          (ws (car (eng/inferengine-weight-snaps engine)))
          (mw (eng/weightsnapshot-weights ws))
          (plan (eng/weightsnapshot-plan ws))
          (kp-list (eng/inferengine-k-pools engine))
          (vp-list (eng/inferengine-v-pools engine))
          (bsz (eng/inferengine-block-size engine))
-         (n-blks (fx/ (fx+ plen (fx- bsz 1)) bsz))
+         (n-blks (fx/ (fx+ prompt-len (fx- bsz 1)) bsz))
          (bt (iota-list 0 n-blks nil))
-         (slots (build-slot-pairs 0 plen bsz nil))
-         (pos-ids (iota-list 0 plen nil))
+         (slots (build-slot-pairs 0 prompt-len bsz nil))
+         (pos-ids (iota-list 0 prompt-len nil))
          (rlogits (assert-ok "par fwd"
                              (mdl/infer-ragged-forward-plan!
                                sess mw plan kp-list vp-list
                                nil 0 slots prompt pos-ids
-                               (list plen) (list plen) bt n-blks
+                               (list prompt-len) (list prompt-len) bt n-blks
                                nil nil nil)))
          (aln-row (car rlogits))
-         (aln-head (take-f64 aln-row 32 nil))
-         (aln-argmax (list-argmax (cdr aln-row) 1 0 (car aln-row)))
+         (_vl (assert-true "aln logits length == vocab" (fx= (length aln-row) vocab)))
          ;; Run greedy decode on ALN engine
          (rgen (aln-run-timed! engine (list prompt) scfg max-new))
          (eng2 (nth 0 rgen))
          (aln-gen (nth 4 rgen))
-         ;; Query PT FP32 worker on exact same prompt (start_tok=1)
-         (pt-resp (pt-worker-cmd! pt-ph (cat "RUN " (str plen) " " (str max-new) " 1 1 1")))
-         (pt-head-v (sjson/jget-vec pt-resp "prefill_logits_head" (vec)))
+         ;; Query PT FP32 worker with full-vocab binary logits export
+         (pbin (sh/path-join scr-dir (cat "pt_logits_" (str start-tok) ".f32")))
+         (pt-resp (pt-worker-cmd! pt-ph (cat "RUN " (str prompt-len) " " (str max-new)
+                                             " 1 " (str start-tok) " 1 " pbin)))
+         (pt-fv (bc/unpack-f32-vec-le (bytes->u8-vec (read-file pbin))))
+         (_pl (assert-true "pt logits length == vocab" (fx= (f32-vec-len pt-fv) vocab)))
+         (scan (scan-full-vocab-parity aln-row pt-fv 0 vocab 0.0 nil))
+         (mdiff (car scan))
+         (aln-top5 (cdr scan))
+         (pt-top5-v (sjson/jget-vec pt-resp "top5_ids" (vec)))
          (pt-gen-v (sjson/jget-vec pt-resp "gen_ids" (vec)))
-         (pt-argmax (sjson/jget-int pt-resp "prefill_argmax" -1))
-         (pt-head (jvec-to-f64-list pt-head-v 0 (len pt-head-v) nil))
+         (pt-top5 (jvec-to-i64-list pt-top5-v 0 (len pt-top5-v) nil))
          (pt-gen (jvec-to-i64-list pt-gen-v 0 (len pt-gen-v) nil))
-         (mdiff (max-diff-list aln-head pt-head 0.0))
-         (argmax-eq (fx= aln-argmax pt-argmax))
+         (uniq-gen (count-unique-i64 aln-gen (make-map)))
+         (top5-eq (equal aln-top5 pt-top5))
          (gen-eq (equal aln-gen pt-gen))
-         (par-ok (and (f64< mdiff 1.0e-3) argmax-eq gen-eq))
-         (pmap (put (put (put (put (put (put (put (make-map)
-                                                  "max_abs_diff_logits_head" mdiff)
-                                             "aln_prefill_argmax" aln-argmax)
-                                        "pt_prefill_argmax" pt-argmax)
-                                   "prefill_argmax_match" (sjson/json-bool argmax-eq))
+         (non-const (fx>= uniq-gen 2))
+         (diff-ok (f64< mdiff 1.0e-3))
+         (par-ok (and diff-ok top5-eq gen-eq non-const))
+         (_chk1 (assert-true (cat "FP32 full-vocab max_abs_diff < 1e-3 (st=" (str start-tok) "), got " (fmt6 mdiff)) diff-ok))
+         (_chk2 (assert-true (cat "FP32 top-5 match failed (st=" (str start-tok) "): aln="
+                                  (format-sexp aln-top5) " pt=" (format-sexp pt-top5)) top5-eq))
+         (_chk3 (assert-true (cat "FP32 greedy gen_ids mismatch (st=" (str start-tok) "): aln="
+                                  (format-sexp aln-gen) " pt=" (format-sexp pt-gen)) gen-eq))
+         (_chk4 (assert-true (cat "Generated sequence must be non-constant (st=" (str start-tok)
+                                  "), unique=" (str uniq-gen) " gen=" (format-sexp aln-gen)) non-const))
+         (pmap (put (put (put (put (put (put (put (put (put (make-map)
+                                                            "start_tok" start-tok)
+                                                       "vocab_checked" vocab)
+                                                  "max_abs_diff_full_vocab" mdiff)
+                                             "aln_top5" (list-to-jvec aln-top5))
+                                        "pt_top5" (list-to-jvec pt-top5))
+                                   "top5_match" (sjson/json-bool top5-eq))
                               "greedy_tokens_match" (sjson/json-bool gen-eq))
-                         "tokens_checked" (length aln-gen))
+                         "unique_gen_tokens" uniq-gen)
                     "passed" (sjson/json-bool par-ok))))
     (cons eng2 pmap)))
+
+;; Verifies FP32 numerical parity across 2 distinct prompts (start_tok=1 and start_tok=57).
+(def- verify-fp32-parity-multi! ((sess rt/RtSession) (engine eng/InferEngine) (scr-dir str)
+                                 (prompt-len i64) (vocab i64) (max-new i64)
+                                 (scfg samp/SamplingConfig) (pt-ph i64))
+  -> (pair eng/InferEngine (map str any)) (!io !fs !fs-ro !net !exec !try)
+  (let* ((r1 (verify-one-prompt-parity! sess engine scr-dir prompt-len vocab 1 max-new scfg pt-ph))
+         (eng1 (car r1))
+         (m1 (cdr r1))
+         (r2 (verify-one-prompt-parity! sess eng1 scr-dir prompt-len vocab 57 max-new scfg pt-ph))
+         (eng2 (car r2))
+         (m2 (cdr r2))
+         (d1 (sjson/jget-f64 m1 "max_abs_diff_full_vocab" 0.0))
+         (d2 (sjson/jget-f64 m2 "max_abs_diff_full_vocab" 0.0))
+         (worst (if (f64> d1 d2) d1 d2))
+         (summary (put (put (put (put (put (make-map)
+                                           "prompts_checked" 2)
+                                      "vocab_checked" vocab)
+                                 "worst_max_abs_diff_full_vocab" worst)
+                            "passed" (sjson/json-true))
+                       "prompts" (list-to-jvec (list m1 m2)))))
+    (cons eng2 summary)))
 
 ;; ---------------------------------------------------------------------------
 ;; Interleaved ALN vs PT timing loops
@@ -648,43 +724,6 @@
               "linear_bytes" lin-bytes)
          "compression_x" comp-x)))
 
-;; Benchmarks one Alien InferEngine quant mode, optionally interleaved with a paired PyTorch worker.
-;; Returns (list aln-metrics pt-metrics parity-map-or-nil).
-(def- bench-infer-mode! ((sess rt/RtSession) (cfg mdl/InferModelConfig)
-                         (params (map str ten/Tensor)) (quant-mode sym) (label str)
-                         (prompt-len i64) (max-new i64) (reps i64) (warmup i64)
-                         (scfg samp/SamplingConfig) (pt-ph (? i64)) (pt-label str)
-                         (pt-lin-bytes i64) (do-parity bool))
-  -> (list any) (!io !fs !net !exec !try)
-  (let* ((block-sz (if (fx> prompt-len 64) 128 64))
-         (num-blks 64)
-         (t0 (sys-time-ns))
-         (engine0 (assert-ok (cat label " init")
-                             (eng/infer-engine-init-live! sess cfg params quant-mode num-blks block-sz nil)))
-         (t1 (sys-time-ns))
-         (init-ms (f64/ (f64 (fx- t1 t0)) 1.0e6))
-         (lin-bytes (engine-linear-bytes engine0 cfg))
-         (fp32-bytes (cfg-fp32-linear-bytes cfg))
-         (vocab (mdl/infermodelconfig-vocab-size cfg))
-         ;; Optional FP32 numerical parity check before timed trials
-         (par-res (if (and do-parity (not (null pt-ph)))
-                    (verify-fp32-parity! sess engine0 (make-prompt-tokens prompt-len vocab 1) max-new scfg pt-ph)
-                    (cons engine0 nil)))
-         (engine1 (car par-res))
-         (par-map (cdr par-res))
-         ;; Warmup rounds
-         (w-prompt (make-prompt-tokens prompt-len vocab 7))
-         (engine2 (warmup-loop! engine1 pt-ph w-prompt prompt-len max-new scfg warmup))
-         ;; Interleaved timed rounds
-         (res (interleave-single-loop! engine2 pt-ph prompt-len vocab max-new scfg reps 0 nil nil nil nil))
-         (engine3 (nth 0 res))
-         (_td (assert-ok (cat label " teardown") (eng/infer-engine-teardown! engine3)))
-         (aln-m (put (summarize-timing label (nth 1 res) (nth 2 res) prompt-len 1 lin-bytes fp32-bytes)
-                     "bind_init_ms" init-ms))
-         (pt-m (if (null pt-ph) nil
-                 (summarize-timing pt-label (nth 3 res) (nth 4 res) prompt-len 1 pt-lin-bytes fp32-bytes))))
-    (list aln-m pt-m par-map)))
-
 ;; Executes w warmup rounds on Alien (and paired PT worker if non-nil).
 (def- warmup-loop! ((engine eng/InferEngine) (pt-ph (? i64)) (prompt (list i64))
                     (prompt-len i64) (max-new i64) (scfg samp/SamplingConfig) (w i64))
@@ -695,11 +734,71 @@
                  (pt-worker-cmd! pt-ph (cat "RUN " (str prompt-len) " " (str max-new) " 1 7 0")))))
       (warmup-loop! (nth 0 ar) pt-ph prompt prompt-len max-new scfg (fx- w 1)))))
 
+;; Benchmarks one Alien InferEngine quant mode, optionally interleaved with a paired PyTorch worker.
+;; Returns (list aln-metrics pt-metrics parity-map-or-nil).
+(def- bench-infer-mode! ((sess rt/RtSession) (cfg mdl/InferModelConfig) (scr-dir str)
+                         (params (map str ten/Tensor)) (quant-mode sym) (label str)
+                         (prompt-len i64) (max-new i64) (reps i64) (warmup i64)
+                         (scfg samp/SamplingConfig) (pt-ph (? i64)) (pt-label str)
+                         (pt-lin-bytes i64) (do-parity bool))
+  -> (list any) (!io !fs !fs-ro !net !exec !try)
+  (let* ((block-sz (if (fx> prompt-len 64) 128 64))
+         (num-blks 64)
+         (t0 (sys-time-ns))
+         (engine0 (assert-ok (cat label " init")
+                             (eng/infer-engine-init-live! sess cfg params quant-mode num-blks block-sz nil)))
+         (t1 (sys-time-ns))
+         (init-ms (f64/ (f64 (fx- t1 t0)) 1.0e6))
+         (lin-bytes (engine-linear-bytes engine0 cfg))
+         (fp32-bytes (cfg-fp32-linear-bytes cfg))
+         (vocab (mdl/infermodelconfig-vocab-size cfg))
+         ;; Full-vocab FP32 parity across 2 distinct prompts before timed trials
+         (par-res (if (and do-parity (not (null pt-ph)))
+                    (verify-fp32-parity-multi! sess engine0 scr-dir prompt-len vocab max-new scfg pt-ph)
+                    (cons engine0 nil)))
+         (engine1 (car par-res))
+         (par-map (cdr par-res))
+         (w-prompt (make-prompt-tokens prompt-len vocab 7))
+         (engine2 (warmup-loop! engine1 pt-ph w-prompt prompt-len max-new scfg warmup))
+         (res (interleave-single-loop! engine2 pt-ph prompt-len vocab max-new scfg reps 0 nil nil nil nil))
+         (engine3 (nth 0 res))
+         (_td (assert-ok (cat label " teardown") (eng/infer-engine-teardown! engine3)))
+         (aln-m (put (summarize-timing label (nth 1 res) (nth 2 res) prompt-len 1 lin-bytes fp32-bytes)
+                     "bind_init_ms" init-ms))
+         (pt-m (if (null pt-ph) nil
+                 (summarize-timing pt-label (nth 3 res) (nth 4 res) prompt-len 1 pt-lin-bytes fp32-bytes))))
+    (list aln-m pt-m par-map)))
+
+;; Interleaves two live PyTorch workers (e.g. bf16_onednn vs compile_bf16) so both share host load.
+(def- interleave-two-pt! ((ph1 i64) (ph2 i64) (prompt-len i64) (max-new i64) (reps i64) (i i64)
+                          (t1 (list f64)) (d1 (list f64)) (t2 (list f64)) (d2 (list f64)))
+  -> (list (list f64)) !exec
+  (if (fx>= i reps) (list t1 d1 t2 d2)
+    (let* ((st (fx+ 25 (fx* i 13)))
+           (cmd (cat "RUN " (str prompt-len) " " (str max-new) " 1 " (str st) " 0"))
+           (r1 (pt-worker-cmd! ph1 cmd))
+           (r2 (pt-worker-cmd! ph2 cmd)))
+      (interleave-two-pt! ph1 ph2 prompt-len max-new reps (fx+ i 1)
+                          (cons (sjson/jget-f64 r1 "ttft_ms" 0.0) t1)
+                          (cons (sjson/jget-f64 r1 "tpot_ms" 0.0) d1)
+                          (cons (sjson/jget-f64 r2 "ttft_ms" 0.0) t2)
+                          (cons (sjson/jget-f64 r2 "tpot_ms" 0.0) d2)))))
+
+;; Runs a single PyTorch worker for reps rounds after warmup.
+(def- run-pt-only-loop! ((pt-ph i64) (prompt-len i64) (max-new i64) (reps i64) (i i64)
+                         (ttfts (list f64)) (tpots (list f64))) -> (pair (list f64) (list f64)) !exec
+  (if (fx>= i reps) (cons ttfts tpots)
+    (let* ((st (fx+ 40 (fx* i 17)))
+           (pr (pt-worker-cmd! pt-ph (cat "RUN " (str prompt-len) " " (str max-new) " 1 " (str st) " 0")))
+           (ptt (sjson/jget-f64 pr "ttft_ms" 0.0))
+           (ptp (sjson/jget-f64 pr "tpot_ms" 0.0)))
+      (run-pt-only-loop! pt-ph prompt-len max-new reps (fx+ i 1) (cons ptt ttfts) (cons ptp tpots)))))
+
 ;; ---------------------------------------------------------------------------
-;; Continuous batching benchmark (batch = 1, 4, 8)
+;; Same-precision Continuous Batching benchmark (B = 1, 4)
 ;; ---------------------------------------------------------------------------
 
-;; Runs continuous batching trials at batch-sz for Alien (and paired PT worker if present).
+;; Runs continuous batching trials at batch-sz for Alien and paired same-precision PT worker.
 (def- interleave-batch-loop! ((engine eng/InferEngine) (pt-ph (? i64))
                               (bs i64) (prompt-len i64) (vocab i64) (max-new i64)
                               (scfg samp/SamplingConfig) (reps i64) (i i64)
@@ -724,11 +823,11 @@
                                   (cons att a-ttft) (cons atp a-tpot)
                                   (cons ptt p-ttft) (cons ptp p-tpot)))))))
 
-;; Benchmarks continuous batching across batch-sizes on Alien quant-mode (and optional PT worker).
-(def- bench-continuous-batch! ((sess rt/RtSession) (cfg mdl/InferModelConfig)
-                               (params (map str ten/Tensor)) (quant-mode sym) (label str)
-                               (batch-sizes (list i64)) (prompt-len i64) (max-new i64)
-                               (reps i64) (scfg samp/SamplingConfig) (pt-ph (? i64)))
+;; Benchmarks continuous batching across batch-sizes for one same-precision (ALN, PT) pair.
+(def- bench-continuous-batch-pair! ((sess rt/RtSession) (cfg mdl/InferModelConfig)
+                                    (params (map str ten/Tensor)) (quant-mode sym) (label str)
+                                    (batch-sizes (list i64)) (prompt-len i64) (max-new i64)
+                                    (reps i64) (scfg samp/SamplingConfig) (pt-ph (? i64)))
   -> (pair (map str any) (? (map str any))) (!io !fs !net !exec !try)
   (let* ((block-sz (if (fx> prompt-len 64) 128 64))
          (num-blks 128)
@@ -752,7 +851,7 @@
            (_pw (if (null pt-ph) nil
                   (pt-worker-cmd! pt-ph (cat "RUN " (str prompt-len) " " (str max-new) " " (str bs) " 9 0"))))
            (r (interleave-batch-loop! (nth 0 aw) pt-ph bs prompt-len vocab max-new scfg
-                                      (if (fx> reps 3) 3 reps) 0 nil nil nil nil))
+                                      reps 0 nil nil nil nil))
            (eng2 (nth 0 r))
            (a-med-ttft (percentile-f64 (nth 1 r) 0.5))
            (a-med-step (percentile-f64 (nth 2 r) 0.5))
@@ -772,11 +871,36 @@
           (bench-batch-sizes-loop! eng2 pt-ph cfg (cdr bss) prompt-len max-new reps scfg
                                    a-acc2 (put p-acc (str bs) pm)))))))
 
+;; Benchmarks standalone PT batch sizes (e.g., PT oneDNN BF16 reference).
+(def- bench-pt-batch-only! ((pt-ph i64) (bss (list i64)) (prompt-len i64) (max-new i64)
+                            (reps i64) (acc (map str any))) -> (map str any) !exec
+  (if (null bss) acc
+    (let* ((bs (car bss))
+           (_w (pt-worker-cmd! pt-ph (cat "RUN " (str prompt-len) " " (str max-new) " " (str bs) " 9 0")))
+           (res (pt-batch-only-loop! pt-ph bs prompt-len max-new reps 0 nil nil))
+           (med-ttft (percentile-f64 (car res) 0.5))
+           (med-step (percentile-f64 (cdr res) 0.5))
+           (agg-tps (if (f64> med-step 0.0) (f64/ (f64* (f64 bs) 1000.0) med-step) 0.0))
+           (pm (put (put (put (put (make-map) "batch_size" bs) "median_ttft_ms" med-ttft)
+                         "median_step_ms" med-step)
+                    "agg_decode_tok_per_sec" agg-tps)))
+      (bench-pt-batch-only! pt-ph (cdr bss) prompt-len max-new reps (put acc (str bs) pm)))))
+
+;; Timing loop for standalone PT batch sizes.
+(def- pt-batch-only-loop! ((pt-ph i64) (bs i64) (prompt-len i64) (max-new i64) (reps i64) (i i64)
+                           (ttfts (list f64)) (steps (list f64))) -> (pair (list f64) (list f64)) !exec
+  (if (fx>= i reps) (cons ttfts steps)
+    (let* ((st (fx+ 50 (fx* i 31)))
+           (pr (pt-worker-cmd! pt-ph (cat "RUN " (str prompt-len) " " (str max-new) " " (str bs) " " (str st) " 0"))))
+      (pt-batch-only-loop! pt-ph bs prompt-len max-new reps (fx+ i 1)
+                           (cons (sjson/jget-f64 pr "ttft_ms" 0.0) ttfts)
+                           (cons (sjson/jget-f64 pr "tpot_ms" 0.0) steps)))))
+
 ;; ---------------------------------------------------------------------------
-;; Lossless Speculative Decoding benchmark (q4_g32 draft + q8_vnni target)
+;; Lossless Speculative Decoding benchmark (q4_g32 draft -> FP32 target)
 ;; ---------------------------------------------------------------------------
 
-;; Runs lossless speculative decoding verifying exact greedy parity against standalone target.
+;; Runs lossless speculative decoding (q4_g32 draft -> FP32 target) verifying exact greedy parity.
 (def- bench-spec-decode! ((sess rt/RtSession) (cfg mdl/InferModelConfig)
                           (params (map str ten/Tensor)) (prompt-len i64) (max-new i64)
                           (scfg samp/SamplingConfig)) -> (map str any) (!io !fs !net !try)
@@ -790,20 +914,17 @@
                             (eng/infer-engine-init-live! sess cfg params 'none num-blks block-sz nil)))
          (r-eng0 (assert-ok "spec ref init"
                             (eng/infer-engine-init-live! sess cfg params 'none num-blks block-sz nil)))
-         ;; Warmup both paths
          (wp (make-prompt-tokens prompt-len vocab 11))
          (rw1 (aln-run-timed! r-eng0 (list wp) scfg 4))
          (r-eng1 (nth 0 rw1))
          (sw1 (assert-ok "spec warm" (eng/infer-spec-generate! d-eng0 t-eng0 wp scfg 4 4)))
          (d-eng1 (nth 5 sw1))
          (t-eng1 (nth 6 sw1))
-         ;; Timed standalone target reference
          (t-ref0 (sys-time-ns))
          (rref (aln-run-timed! r-eng1 (list prompt) scfg max-new))
          (t-ref1 (sys-time-ns))
          (r-eng2 (nth 0 rref))
          (ref-toks (nth 4 rref))
-         ;; Timed speculative decode (q4_g32 draft + q8_vnni target, k=4)
          (t-sp0 (sys-time-ns))
          (rspec (assert-ok "spec run" (eng/infer-spec-generate! d-eng1 t-eng1 prompt scfg 4 max-new)))
          (t-sp1 (sys-time-ns))
@@ -841,7 +962,7 @@
          "speedup" speedup)))
 
 ;; ---------------------------------------------------------------------------
-;; Alien-ML Native AVX-512_BF16 Llama-3 Projection Stack Benchmark
+;; Separate BF16 GEMM Roofline Microbenchmark (7*L + lm_head ONLY: ALN vs PT)
 ;; ---------------------------------------------------------------------------
 
 ;; Builds one layer's 7 BF16 GEMM ops (q, k, v, o, gate, up, down) for batch M tokens.
@@ -857,8 +978,7 @@
       (cat "GEMM " xh " " uh " " ms " " ffs " " ds " 0 1")
       (cat "GEMM r:4 " dh " " ms " " ds " " ffs " 0 1"))))
 
-;; Casts all layers' 7 linear weights + lm_head to native bf16 handles on sess.
-;; Returns (list layer-bf16-tuples lm-bf16-h all-created-handles).
+;; Casts all layers' 7 linear weights to native bf16 handles on sess.
 (def- cast-layers-bf16! ((sess rt/RtSession) (cfg mdl/InferModelConfig)
                           (params (map str ten/Tensor)) (li i64)
                           (layers-acc (list (list i64))) (hs-acc (list i64)))
@@ -877,8 +997,7 @@
            (hs2 (append tup hs-acc)))
       (cast-layers-bf16! sess cfg params (fx+ li 1) (cons tup layers-acc) hs2))))
 
-;; Runs all n-layers BF16 linear projections + 1 lm_head BF16 GEMM for M tokens in one daemon pass.
-;; Returns elapsed milliseconds.
+;; Runs all n-layers BF16 linear projections + 1 lm_head BF16 GEMM for M tokens.
 (def- run-bf16-stack-once! ((sess rt/RtSession) (cfg mdl/InferModelConfig)
                             (layer-tups (list (list i64))) (lm-h i64) (x-h i64) (x1-h i64) (m i64))
   -> f64 (!io !fs !net !try)
@@ -894,7 +1013,7 @@
          (t1 (sys-time-ns)))
     (f64/ (f64 (fx- t1 t0)) 1.0e6)))
 
-;; Executes every layer's 7 BF16 GEMMs via rt-batch-run (zero retained handles).
+;; Executes every layer's 7 BF16 GEMMs via rt-batch-run.
 (def- run-bf16-layers-loop! ((sess rt/RtSession) (tups (list (list i64)))
                              (m i64) (d i64) (kvd i64) (ff i64) (x-h i64)) -> bool (!io !fs !net !try)
   (if (null tups) t
@@ -908,12 +1027,12 @@
            (_r (assert-ok "bf16 layer batch" (rt/rt-batch-run sess nil nil ops))))
       (run-bf16-layers-loop! sess (cdr tups) m d kvd ff x-h))))
 
-;; Benchmarks Alien-ML's native AVX-512_BF16 Llama-3 linear projection + LM head stack
-;; interleaved with PyTorch BF16 (when pt-ph is non-nil).
-(def- bench-aln-bf16-stack! ((sess rt/RtSession) (cfg mdl/InferModelConfig)
-                             (params (map str ten/Tensor)) (prompt-len i64) (max-new i64)
-                             (reps i64) (warmup i64) (pt-ph (? i64)) (pt-lin-bytes i64))
-  -> (pair (map str any) (? (map str any))) (!io !fs !net !exec !try)
+;; Apples-to-apples BF16 GEMM roofline microbench (7*L + lm_head GEMMs ONLY, excluding attention/norm/RoPE):
+;; interleaves Alien AVX-512_BF16 vs PyTorch oneDNN BF16 on the exact same GEMM sequence.
+(def- bench-bf16-gemm-roofline! ((sess rt/RtSession) (cfg mdl/InferModelConfig)
+                                 (params (map str ten/Tensor)) (prompt-len i64)
+                                 (reps i64) (warmup i64) (pt-ph (? i64)))
+  -> (map str any) (!io !fs !net !exec !try)
   (let* ((d (mdl/infermodelconfig-d-model cfg))
          (fp32-bytes (cfg-fp32-linear-bytes cfg))
          (bf16-bytes (fx/ fp32-bytes 2))
@@ -924,58 +1043,62 @@
          (x-pf (assert-ok "bf16 x_pf" (rt/rt-fill sess 'bf16 (fx* prompt-len d) 0.1)))
          (x-dec (assert-ok "bf16 x_dec" (rt/rt-fill sess 'bf16 d 0.1)))
          (all-hs (cons emb-bf16 (cons x-pf (cons x-dec (cdr casted)))))
-         ;; Warmup
-         (_w (bf16-warmup-loop! sess cfg layer-tups emb-bf16 x-pf x-dec prompt-len max-new pt-ph warmup))
-         ;; Interleaved timed rounds
-         (res (bf16-interleave-loop! sess cfg layer-tups emb-bf16 x-pf x-dec prompt-len max-new pt-ph
-                                     reps 0 nil nil nil nil))
+         (_w (bf16-micro-warmup! sess cfg layer-tups emb-bf16 x-pf x-dec prompt-len pt-ph warmup))
+         (res (bf16-micro-loop! sess cfg layer-tups emb-bf16 x-pf x-dec prompt-len pt-ph
+                                reps 0 nil nil nil nil))
          (_fh (free-handles! sess all-hs))
-         (aln-m (put (summarize-timing "aln_bf16_gemm_stack" (nth 0 res) (nth 1 res)
-                                       prompt-len 1 bf16-bytes fp32-bytes)
-                     "note" "Native AVX-512_BF16 linear projections (7*L + lm_head); InferEngine BF16 integration pending"))
-         (pt-m (if (null pt-ph) nil
-                 (summarize-timing "pt_bf16" (nth 2 res) (nth 3 res) prompt-len 1 pt-lin-bytes fp32-bytes))))
-    (cons aln-m pt-m)))
+         (aln-m (summarize-timing "aln_bf16_7L_lm_gemm_only" (nth 0 res) (nth 1 res) prompt-len 1 bf16-bytes fp32-bytes))
+         (pt-m (if (null pt-ph) (sjson/json-null)
+                 (summarize-timing "pt_bf16_onednn_7L_lm_gemm_only" (nth 2 res) (nth 3 res) prompt-len 1 bf16-bytes fp32-bytes))))
+    (put (put (put (make-map)
+                   "scope" "GEMM-only roofline (7*L linear projections + lm_head; excludes RMSNorm, RoPE, attention, KV cache, SwiGLU, residuals)")
+              "alien_bf16" aln-m)
+         "pytorch_bf16_onednn" pt-m)))
 
-;; Warmup loop for BF16 stack vs PT BF16.
-(def- bf16-warmup-loop! ((sess rt/RtSession) (cfg mdl/InferModelConfig)
-                         (tups (list (list i64))) (lm-h i64) (x-pf i64) (x-dec i64)
-                         (prompt-len i64) (max-new i64) (pt-ph (? i64)) (w i64)) -> bool (!io !fs !net !exec !try)
+;; Warmup loop for apples-to-apples BF16 GEMM roofline microbench.
+(def- bf16-micro-warmup! ((sess rt/RtSession) (cfg mdl/InferModelConfig)
+                          (tups (list (list i64))) (lm-h i64) (x-pf i64) (x-dec i64)
+                          (prompt-len i64) (pt-ph (? i64)) (w i64)) -> bool (!io !fs !net !exec !try)
   (if (fx<= w 0) t
     (let* ((_a1 (run-bf16-stack-once! sess cfg tups lm-h x-pf x-dec prompt-len))
            (_a2 (run-bf16-stack-once! sess cfg tups lm-h x-dec x-dec 1))
-           (_p (if (null pt-ph) nil
-                 (pt-worker-cmd! pt-ph (cat "RUN " (str prompt-len) " " (str max-new) " 1 7 0")))))
-      (bf16-warmup-loop! sess cfg tups lm-h x-pf x-dec prompt-len max-new pt-ph (fx- w 1)))))
+           (_p (if (null pt-ph) nil (pt-worker-cmd! pt-ph (cat "GEMM_STACK " (str prompt-len))))))
+      (bf16-micro-warmup! sess cfg tups lm-h x-pf x-dec prompt-len pt-ph (fx- w 1)))))
 
-;; Interleaved rounds of Alien BF16 stack and PyTorch BF16 worker.
-(def- bf16-interleave-loop! ((sess rt/RtSession) (cfg mdl/InferModelConfig)
-                             (tups (list (list i64))) (lm-h i64) (x-pf i64) (x-dec i64)
-                             (prompt-len i64) (max-new i64) (pt-ph (? i64))
-                             (reps i64) (i i64)
-                             (a-ttft (list f64)) (a-tpot (list f64))
-                             (p-ttft (list f64)) (p-tpot (list f64)))
+;; Interleaved rounds of Alien BF16 GEMM stack vs PyTorch oneDNN BF16 GEMM stack.
+(def- bf16-micro-loop! ((sess rt/RtSession) (cfg mdl/InferModelConfig)
+                        (tups (list (list i64))) (lm-h i64) (x-pf i64) (x-dec i64)
+                        (prompt-len i64) (pt-ph (? i64)) (reps i64) (i i64)
+                        (a-pf (list f64)) (a-dec (list f64)) (p-pf (list f64)) (p-dec (list f64)))
   -> (list (list f64)) (!io !fs !net !exec !try)
-  (if (fx>= i reps) (list a-ttft a-tpot p-ttft p-tpot)
-    (let* ((att (run-bf16-stack-once! sess cfg tups lm-h x-pf x-dec prompt-len))
-           (atp (run-bf16-stack-once! sess cfg tups lm-h x-dec x-dec 1)))
+  (if (fx>= i reps) (list a-pf a-dec p-pf p-dec)
+    (let* ((ap (run-bf16-stack-once! sess cfg tups lm-h x-pf x-dec prompt-len))
+           (ad (run-bf16-stack-once! sess cfg tups lm-h x-dec x-dec 1)))
       (if (null pt-ph)
-        (bf16-interleave-loop! sess cfg tups lm-h x-pf x-dec prompt-len max-new nil reps (fx+ i 1)
-                               (cons att a-ttft) (cons atp a-tpot) p-ttft p-tpot)
-        (let* ((st (fx+ 30 (fx* i 13)))
-               (pr (pt-worker-cmd! pt-ph (cat "RUN " (str prompt-len) " " (str max-new) " 1 " (str st) " 0")))
-               (ptt (sjson/jget-f64 pr "ttft_ms" 0.0))
-               (ptp (sjson/jget-f64 pr "tpot_ms" 0.0)))
-          (bf16-interleave-loop! sess cfg tups lm-h x-pf x-dec prompt-len max-new pt-ph reps (fx+ i 1)
-                                 (cons att a-ttft) (cons atp a-tpot)
-                                 (cons ptt p-ttft) (cons ptp p-tpot)))))))
+        (bf16-micro-loop! sess cfg tups lm-h x-pf x-dec prompt-len nil reps (fx+ i 1)
+                          (cons ap a-pf) (cons ad a-dec) p-pf p-dec)
+        (let* ((pr (pt-worker-cmd! pt-ph (cat "GEMM_STACK " (str prompt-len))))
+               (pp (sjson/jget-f64 pr "pf_ms" 0.0))
+               (pd (sjson/jget-f64 pr "dec_ms" 0.0)))
+          (bf16-micro-loop! sess cfg tups lm-h x-pf x-dec prompt-len pt-ph reps (fx+ i 1)
+                            (cons ap a-pf) (cons ad a-dec) (cons pp p-pf) (cons pd p-dec)))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Full benchmark runner for one (model, threads) cell
 ;; ---------------------------------------------------------------------------
 
-;; Prints continuous batching aggregate decode throughput for Alien vs PyTorch.
-(def- print-batch-summary! ((bss (list i64)) (a-map (map str any)) (p-map (? (map str any)))) -> bool !io
+;; Formats one Markdown row from a metric map.
+(def- fmt-metric-row ((engine-col str) (m (map str any))) -> str
+  (cat "| " (pad-right engine-col 26) " | "
+       (pad-left (fmt2 (sjson/jget-f64 m "median_ttft_ms" 0.0)) 9) " | "
+       (pad-left (fmt2 (sjson/jget-f64 m "prefill_tok_per_sec" 0.0)) 11) " | "
+       (pad-left (fmt2 (sjson/jget-f64 m "median_tpot_ms" 0.0)) 9) " | "
+       (pad-left (fmt2 (sjson/jget-f64 m "decode_tok_per_sec" 0.0)) 10) " | "
+       (pad-left (cat (fmt2 (f64/ (f64 (sjson/jget-int m "linear_bytes" 0)) 1048576.0)) " MiB") 11) " |"))
+
+;; Prints same-precision continuous batching aggregate decode throughput.
+(def- print-batch-pair! ((label str) (bss (list i64)) (a-map (map str any))
+                         (p-label str) (p-map (? (map str any)))) -> bool !io
   (if (null bss) t
     (let* ((bs (car bss))
            (k (str bs))
@@ -983,21 +1106,12 @@
            (atps (sjson/jget-f64 am "agg_decode_tok_per_sec" 0.0))
            (pm (if (null p-map) nil (map-get-or p-map k nil)))
            (pt-str (if (null pm) ""
-                     (cat ", PT BF16=" (fmt2 (sjson/jget-f64 pm "agg_decode_tok_per_sec" 0.0)) " tok/s")))
-           (_p (print (cat "Continuous Batch B=" k ": ALN Q8_VNNI=" (fmt2 atps) " tok/s" pt-str))))
-      (print-batch-summary! (cdr bss) a-map p-map))))
+                     (cat ", " p-label "=" (fmt2 (sjson/jget-f64 pm "agg_decode_tok_per_sec" 0.0)) " tok/s")))
+           (_p (print (cat "Continuous Batch B=" k " (" label "): ALN=" (fmt2 atps) " tok/s" pt-str))))
+      (print-batch-pair! label (cdr bss) a-map p-label p-map))))
 
-;; Formats one Markdown row from a metric map.
-(def- fmt-metric-row ((engine-col str) (m (map str any))) -> str
-  (cat "| " (pad-right engine-col 24) " | "
-       (pad-left (fmt2 (sjson/jget-f64 m "median_ttft_ms" 0.0)) 9) " | "
-       (pad-left (fmt2 (sjson/jget-f64 m "prefill_tok_per_sec" 0.0)) 11) " | "
-       (pad-left (fmt2 (sjson/jget-f64 m "median_tpot_ms" 0.0)) 9) " | "
-       (pad-left (fmt2 (sjson/jget-f64 m "decode_tok_per_sec" 0.0)) 10) " | "
-       (pad-left (cat (fmt2 (f64/ (f64 (sjson/jget-int m "linear_bytes" 0)) 1048576.0)) " MiB") 11) " |"))
-
-;; Runs all requested ALN & PT modes for one (preset, threads) configuration.
-(def- run-cell! ((scr-dir str) (rt-bin str) (py-bin (? str)) (preset str)
+;; Runs all requested full-model ALN & PT modes + separate BF16 GEMM roofline for one (preset, threads) cell.
+(def- run-cell! ((scr-dir str) (rt-bin str) (py-bin (? str)) (pt-script str) (preset str)
                  (layers-ov i64) (vocab-ov i64) (threads i64)
                  (prompt-len i64) (max-new i64) (reps i64) (warmup i64) (seed i64)
                  (modes (list str)) (pt-modes (list str)) (batch-sizes (list i64)))
@@ -1017,7 +1131,8 @@
                           "/" (str (mdl/infermodelconfig-n-kv-heads cfg))
                           " FF=" (str (mdl/infermodelconfig-d-ff cfg))
                           " V=" (str (mdl/infermodelconfig-vocab-size cfg))
-                          " | " (str threads) "T | P=" (str prompt-len) " G=" (str max-new) " ===")))
+                          " | " (str threads) "T | P=" (str prompt-len) " G=" (str max-new)
+                          " reps=" (str reps) " ===")))
          (t-w0 (sys-time-ns))
          (init-p (init-scale-params! sess cfg seed))
          (t-w1 (sys-time-ns))
@@ -1025,108 +1140,193 @@
          (owned-hs (cdr init-p))
          (n-base-hs (length owned-hs))
          (w-init-ms (f64/ (f64 (fx- t-w1 t-w0)) 1.0e6))
-         (_p1 (print (cat "Shared resident FP32 weights initialized (" (str n-base-hs) " handles) in " (fmt2 w-init-ms) " ms")))
-         (_p2 (print "| Engine / Mode            | TTFT (ms) | Prefill t/s | TPOT (ms) | Decode t/s | Linear Mem  |"))
-         (_p3 (print "|--------------------------|-----------|-------------|-----------|------------|-------------|"))
+         (_p1 (print (cat "Non-periodic shared resident FP32 weights (" (str n-base-hs) " handles) built in "
+                          (fmt2 w-init-ms) " ms")))
+         (_p2 (print "\n[Full-Model End-to-End Transformer Inference]"))
+         (_p3 (print "| Engine / Mode              | TTFT (ms) | Prefill t/s | TPOT (ms) | Decode t/s | Linear Mem  |"))
+         (_p4 (print "|----------------------------|-----------|-------------|-----------|------------|-------------|"))
          (aln-res (make-map))
          (pt-res (make-map))
+         (pt-prov (sjson/json-null))
          (parity-map (sjson/json-null))
          (max-bs (if (null batch-sizes) 1 (max-list-i64 batch-sizes 1)))
-         ;; 1. FP32 (interleaved with PT FP32 + exact numerical parity check)
+         (fp32-bytes (cfg-fp32-linear-bytes cfg))
+         ;; 1. ALN FP32 interleaved with PT oneDNN FP32 (+ full-vocab 2-prompt parity check!)
          (r-fp32
            (if (str-member-p "fp32" modes)
-             (let* ((pt-w (if (and (not (null py-bin)) (str-member-p "fp32" pt-modes))
-                            (pt-worker-spawn! py-bin preset layers-ov vocab-ov seed threads "fp32" max-bs prompt-len max-new)
+             (let* ((use-onednn (and (not (null py-bin)) (str-member-p "fp32_onednn" pt-modes)))
+                    (pt-mode (if use-onednn "fp32_onednn" "fp32"))
+                    (pt-w (if (and (not (null py-bin)) (or use-onednn (str-member-p "fp32" pt-modes)))
+                            (pt-worker-spawn! py-bin pt-script preset layers-ov vocab-ov seed threads
+                                              pt-mode max-bs prompt-len max-new)
                             nil))
                     (pt-ph (if (null pt-w) nil (car pt-w)))
                     (pt-lb (if (null pt-w) 0 (sjson/jget-int (cdr pt-w) "linear_bytes" 0)))
-                    (bm (bench-infer-mode! sess cfg params 'none "aln_fp32" prompt-len max-new reps warmup scfg
-                                           pt-ph "pt_fp32" pt-lb t))
+                    (bm (bench-infer-mode! sess cfg scr-dir params 'none "aln_fp32" prompt-len max-new reps warmup scfg
+                                           pt-ph (cat "pt_" pt-mode) pt-lb t))
                     (_sp (if (null pt-ph) t (pt-worker-stop! pt-ph)))
                     (_ah (assert-active-handles! "after fp32" sess n-base-hs))
                     (_pr1 (print (fmt-metric-row "ALN InferEngine FP32" (nth 0 bm))))
-                    (_pr2 (if (null (nth 1 bm)) nil (print (fmt-metric-row "PT Eager FP32" (nth 1 bm))))))
-               bm)
+                    (_pr2 (if (null (nth 1 bm)) nil
+                            (print (fmt-metric-row (if use-onednn "PT oneDNN FP32" "PT Eager FP32") (nth 1 bm))))))
+               (list bm (if (null pt-w) nil (cdr pt-w)) pt-mode))
              nil))
-         (aln-res (if (null r-fp32) aln-res (put aln-res "fp32" (nth 0 r-fp32))))
-         (pt-res (if (or (null r-fp32) (null (nth 1 r-fp32))) pt-res (put pt-res "fp32" (nth 1 r-fp32))))
-         (parity-map (if (or (null r-fp32) (null (nth 2 r-fp32))) parity-map (nth 2 r-fp32)))
-         ;; 2. Q8_0 (ALN)
-         (r-q8
-           (if (str-member-p "q8_0" modes)
-             (let* ((bm (bench-infer-mode! sess cfg params 'q8_0 "aln_q8_0" prompt-len max-new reps warmup scfg
-                                           nil "" 0 nil))
-                    (_ah (assert-active-handles! "after q8_0" sess n-base-hs))
-                    (_pr (print (fmt-metric-row "ALN InferEngine Q8_0" (nth 0 bm)))))
-               bm)
-             nil))
-         (aln-res (if (null r-q8) aln-res (put aln-res "q8_0" (nth 0 r-q8))))
-         ;; 3. Q8_VNNI (interleaved with PT INT8 dynamic)
-         (r-vnni
-           (if (str-member-p "q8_vnni" modes)
-             (let* ((pt-w (if (and (not (null py-bin)) (str-member-p "int8" pt-modes))
-                            (pt-worker-spawn! py-bin preset layers-ov vocab-ov seed threads "int8" max-bs prompt-len max-new)
-                            nil))
-                    (pt-ph (if (null pt-w) nil (car pt-w)))
-                    (pt-lb (if (null pt-w) 0 (sjson/jget-int (cdr pt-w) "linear_bytes" 0)))
-                    (bm (bench-infer-mode! sess cfg params 'q8_vnni "aln_q8_vnni" prompt-len max-new reps warmup scfg
-                                           pt-ph "pt_int8_dynamic" pt-lb nil))
-                    (_sp (if (null pt-ph) t (pt-worker-stop! pt-ph)))
-                    (_ah (assert-active-handles! "after q8_vnni" sess n-base-hs))
-                    (_pr1 (print (fmt-metric-row "ALN InferEngine Q8_VNNI" (nth 0 bm))))
-                    (_pr2 (if (null (nth 1 bm)) nil (print (fmt-metric-row "PT Dynamic INT8" (nth 1 bm))))))
-               bm)
-             nil))
-         (aln-res (if (null r-vnni) aln-res (put aln-res "q8_vnni" (nth 0 r-vnni))))
-         (pt-res (if (or (null r-vnni) (null (nth 1 r-vnni))) pt-res (put pt-res "int8" (nth 1 r-vnni))))
-         ;; 4. Q4_G32 (ALN)
-         (r-q4
-           (if (str-member-p "q4_g32" modes)
-             (let* ((bm (bench-infer-mode! sess cfg params 'q4_g32 "aln_q4_g32" prompt-len max-new reps warmup scfg
-                                           nil "" 0 nil))
-                    (_ah (assert-active-handles! "after q4_g32" sess n-base-hs))
-                    (_pr (print (fmt-metric-row "ALN InferEngine Q4_G32" (nth 0 bm)))))
-               bm)
-             nil))
-         (aln-res (if (null r-q4) aln-res (put aln-res "q4_g32" (nth 0 r-q4))))
-         ;; 5. BF16 (ALN AVX-512_BF16 projection stack interleaved with PT BF16)
-         (r-bf16
-           (if (str-member-p "bf16" modes)
-             (let* ((pt-w (if (and (not (null py-bin)) (str-member-p "bf16" pt-modes))
-                            (pt-worker-spawn! py-bin preset layers-ov vocab-ov seed threads "bf16" max-bs prompt-len max-new)
-                            nil))
-                    (pt-ph (if (null pt-w) nil (car pt-w)))
-                    (pt-lb (if (null pt-w) 0 (sjson/jget-int (cdr pt-w) "linear_bytes" 0)))
-                    (bm (bench-aln-bf16-stack! sess cfg params prompt-len max-new reps warmup pt-ph pt-lb))
-                    (_sp (if (null pt-ph) t (pt-worker-stop! pt-ph)))
-                    (_ah (assert-active-handles! "after bf16" sess n-base-hs))
-                    (_pr1 (print (fmt-metric-row "ALN BF16 GEMM Stack" (car bm))))
-                    (pt-bf (cdr bm))
-                    (_pr2 (if (null pt-bf) nil (print (fmt-metric-row "PT Eager BF16" pt-bf)))))
-               bm)
-             nil))
-         (aln-res (if (null r-bf16) aln-res (put aln-res "bf16_gemm_stack" (car r-bf16))))
-         (pt-res (if (or (null r-bf16) (null (cdr r-bf16))) pt-res (put pt-res "bf16" (cdr r-bf16))))
-         ;; 6. Optional PT torch.compile BF16 mode
-         (r-cpt
-           (if (and (not (null py-bin)) (str-member-p "compile_bf16" pt-modes))
-             (let* ((pt-w (pt-worker-spawn! py-bin preset layers-ov vocab-ov seed threads "compile_bf16" max-bs prompt-len max-new))
+         (aln-res (if (null r-fp32) aln-res (put aln-res "fp32" (nth 0 (nth 0 r-fp32)))))
+         (pt-res (if (or (null r-fp32) (null (nth 1 (nth 0 r-fp32)))) pt-res
+                   (put pt-res (nth 2 r-fp32) (nth 1 (nth 0 r-fp32)))))
+         (pt-prov (if (or (null r-fp32) (null (nth 1 r-fp32))) pt-prov (nth 1 r-fp32)))
+         (parity-map (if (or (null r-fp32) (null (nth 2 (nth 0 r-fp32)))) parity-map (nth 2 (nth 0 r-fp32))))
+         ;; 1b. Stock PT Eager FP32 (for contrast vs PT oneDNN FP32 when both requested)
+         (r-pt-eager-fp32
+           (if (and (not (null py-bin)) (str-member-p "fp32" pt-modes) (str-member-p "fp32_onednn" pt-modes))
+             (let* ((pt-w (pt-worker-spawn! py-bin pt-script preset layers-ov vocab-ov seed threads
+                                            "fp32" max-bs prompt-len max-new))
                     (pt-ph (car pt-w))
                     (pt-lb (sjson/jget-int (cdr pt-w) "linear_bytes" 0))
                     (_w (pt-worker-cmd! pt-ph (cat "RUN " (str prompt-len) " " (str max-new) " 1 7 0")))
                     (pts (run-pt-only-loop! pt-ph prompt-len max-new reps 0 nil nil))
                     (_sp (pt-worker-stop! pt-ph))
-                    (pm (summarize-timing "pt_compile_bf16" (car pts) (cdr pts) prompt-len 1 pt-lb (cfg-fp32-linear-bytes cfg)))
-                    (_pr (print (fmt-metric-row "PT compile BF16" pm))))
+                    (pm (summarize-timing "pt_fp32" (car pts) (cdr pts) prompt-len 1 pt-lb fp32-bytes))
+                    (_pr (print (fmt-metric-row "PT Eager FP32 (stock)" pm))))
                pm)
              nil))
-         (pt-res (if (null r-cpt) pt-res (put pt-res "compile_bf16" r-cpt)))
-         ;; 7. Speculative Decode (q4_g32 draft + FP32 target)
+         (pt-res (if (null r-pt-eager-fp32) pt-res (put pt-res "fp32" r-pt-eager-fp32)))
+         ;; 2. ALN Q8_0 interleaved with stock PT Dynamic INT8 (if requested)
+         (r-q8
+           (if (str-member-p "q8_0" modes)
+             (let* ((pt-w (if (and (not (null py-bin)) (str-member-p "int8" pt-modes))
+                            (pt-worker-spawn! py-bin pt-script preset layers-ov vocab-ov seed threads
+                                              "int8" max-bs prompt-len max-new)
+                            nil))
+                    (pt-ph (if (null pt-w) nil (car pt-w)))
+                    (pt-lb (if (null pt-w) 0 (sjson/jget-int (cdr pt-w) "linear_bytes" 0)))
+                    (bm (bench-infer-mode! sess cfg scr-dir params 'q8_0 "aln_q8_0" prompt-len max-new reps warmup scfg
+                                           pt-ph "pt_int8" pt-lb nil))
+                    (_sp (if (null pt-ph) t (pt-worker-stop! pt-ph)))
+                    (_ah (assert-active-handles! "after q8_0" sess n-base-hs))
+                    (_pr1 (print (fmt-metric-row "ALN InferEngine Q8_0" (nth 0 bm))))
+                    (_pr2 (if (null (nth 1 bm)) nil (print (fmt-metric-row "PT Dynamic INT8 (stock)" (nth 1 bm))))))
+               bm)
+             nil))
+         (aln-res (if (null r-q8) aln-res (put aln-res "q8_0" (nth 0 r-q8))))
+         (pt-res (if (or (null r-q8) (null (nth 1 r-q8))) pt-res (put pt-res "int8" (nth 1 r-q8))))
+         ;; 3. ALN Q8_VNNI interleaved with PT INT8 + oneDNN FP32 lm_head
+         (r-vnni
+           (if (str-member-p "q8_vnni" modes)
+             (let* ((pt-w (if (and (not (null py-bin)) (str-member-p "int8_onednn_head" pt-modes))
+                            (pt-worker-spawn! py-bin pt-script preset layers-ov vocab-ov seed threads
+                                              "int8_onednn_head" max-bs prompt-len max-new)
+                            nil))
+                    (pt-ph (if (null pt-w) nil (car pt-w)))
+                    (pt-lb (if (null pt-w) 0 (sjson/jget-int (cdr pt-w) "linear_bytes" 0)))
+                    (bm (bench-infer-mode! sess cfg scr-dir params 'q8_vnni "aln_q8_vnni" prompt-len max-new reps warmup scfg
+                                           pt-ph "pt_int8_onednn_head" pt-lb nil))
+                    (_sp (if (null pt-ph) t (pt-worker-stop! pt-ph)))
+                    (_ah (assert-active-handles! "after q8_vnni" sess n-base-hs))
+                    (_pr1 (print (fmt-metric-row "ALN InferEngine Q8_VNNI" (nth 0 bm))))
+                    (_pr2 (if (null (nth 1 bm)) nil (print (fmt-metric-row "PT INT8 + oneDNN Head" (nth 1 bm))))))
+               bm)
+             nil))
+         (aln-res (if (null r-vnni) aln-res (put aln-res "q8_vnni" (nth 0 r-vnni))))
+         (pt-res (if (or (null r-vnni) (null (nth 1 r-vnni))) pt-res (put pt-res "int8_onednn_head" (nth 1 r-vnni))))
+         ;; 4. ALN Q4_G32 interleaved with PT Eager BF16 (both full end-to-end Transformers)
+         (r-q4
+           (if (str-member-p "q4_g32" modes)
+             (let* ((pt-w (if (and (not (null py-bin)) (str-member-p "bf16" pt-modes))
+                            (pt-worker-spawn! py-bin pt-script preset layers-ov vocab-ov seed threads
+                                              "bf16" max-bs prompt-len max-new)
+                            nil))
+                    (pt-ph (if (null pt-w) nil (car pt-w)))
+                    (pt-lb (if (null pt-w) 0 (sjson/jget-int (cdr pt-w) "linear_bytes" 0)))
+                    (bm (bench-infer-mode! sess cfg scr-dir params 'q4_g32 "aln_q4_g32" prompt-len max-new reps warmup scfg
+                                           pt-ph "pt_bf16" pt-lb nil))
+                    (_sp (if (null pt-ph) t (pt-worker-stop! pt-ph)))
+                    (_ah (assert-active-handles! "after q4_g32" sess n-base-hs))
+                    (_pr1 (print (fmt-metric-row "ALN InferEngine Q4_G32" (nth 0 bm))))
+                    (_pr2 (if (null (nth 1 bm)) nil (print (fmt-metric-row "PT Eager BF16" (nth 1 bm))))))
+               bm)
+             nil))
+         (aln-res (if (null r-q4) aln-res (put aln-res "q4_g32" (nth 0 r-q4))))
+         (pt-res (if (or (null r-q4) (null (nth 1 r-q4))) pt-res (put pt-res "bf16" (nth 1 r-q4))))
+         ;; 5. PT oneDNN BF16 interleaved with PT static-KV compile BF16 (both full Transformers)
+         (r-pt-bf16-opt
+           (if (and (not (null py-bin))
+                    (or (str-member-p "bf16_onednn" pt-modes) (str-member-p "compile_bf16" pt-modes)))
+             (let* ((has-od (str-member-p "bf16_onednn" pt-modes))
+                    (has-cp (str-member-p "compile_bf16" pt-modes)))
+               (cond
+                 ((and has-od has-cp)
+                  (let* ((w1 (pt-worker-spawn! py-bin pt-script preset layers-ov vocab-ov seed threads
+                                               "bf16_onednn" max-bs prompt-len max-new))
+                         (w2 (pt-worker-spawn! py-bin pt-script preset layers-ov vocab-ov seed threads
+                                               "compile_bf16" max-bs prompt-len max-new))
+                         (ph1 (car w1))
+                         (ph2 (car w2))
+                         (lb1 (sjson/jget-int (cdr w1) "linear_bytes" 0))
+                         (lb2 (sjson/jget-int (cdr w2) "linear_bytes" 0))
+                         (_wm1 (pt-worker-cmd! ph1 (cat "RUN " (str prompt-len) " " (str max-new) " 1 7 0")))
+                         (_wm2 (pt-worker-cmd! ph2 (cat "RUN " (str prompt-len) " " (str max-new) " 1 7 0")))
+                         (res (interleave-two-pt! ph1 ph2 prompt-len max-new reps 0 nil nil nil nil))
+                         (_s1 (pt-worker-stop! ph1))
+                         (_s2 (pt-worker-stop! ph2))
+                         (m1 (summarize-timing "pt_bf16_onednn" (nth 0 res) (nth 1 res) prompt-len 1 lb1 fp32-bytes))
+                         (m2 (summarize-timing "pt_compile_bf16" (nth 2 res) (nth 3 res) prompt-len 1 lb2 fp32-bytes))
+                         (_pr1 (print (fmt-metric-row "PT oneDNN BF16" m1)))
+                         (_pr2 (print (fmt-metric-row "PT compile BF16 (staticKV)" m2))))
+                    (cons m1 m2)))
+                 (has-od
+                  (let* ((w1 (pt-worker-spawn! py-bin pt-script preset layers-ov vocab-ov seed threads
+                                               "bf16_onednn" max-bs prompt-len max-new))
+                         (ph1 (car w1))
+                         (lb1 (sjson/jget-int (cdr w1) "linear_bytes" 0))
+                         (_wm1 (pt-worker-cmd! ph1 (cat "RUN " (str prompt-len) " " (str max-new) " 1 7 0")))
+                         (pts (run-pt-only-loop! ph1 prompt-len max-new reps 0 nil nil))
+                         (_s1 (pt-worker-stop! ph1))
+                         (m1 (summarize-timing "pt_bf16_onednn" (car pts) (cdr pts) prompt-len 1 lb1 fp32-bytes))
+                         (_pr1 (print (fmt-metric-row "PT oneDNN BF16" m1))))
+                    (cons m1 nil)))
+                 (t
+                  (let* ((w2 (pt-worker-spawn! py-bin pt-script preset layers-ov vocab-ov seed threads
+                                               "compile_bf16" max-bs prompt-len max-new))
+                         (ph2 (car w2))
+                         (lb2 (sjson/jget-int (cdr w2) "linear_bytes" 0))
+                         (_wm2 (pt-worker-cmd! ph2 (cat "RUN " (str prompt-len) " " (str max-new) " 1 7 0")))
+                         (pts (run-pt-only-loop! ph2 prompt-len max-new reps 0 nil nil))
+                         (_s2 (pt-worker-stop! ph2))
+                         (m2 (summarize-timing "pt_compile_bf16" (car pts) (cdr pts) prompt-len 1 lb2 fp32-bytes))
+                         (_pr2 (print (fmt-metric-row "PT compile BF16 (staticKV)" m2))))
+                    (cons nil m2)))))
+             nil))
+         (pt-res (if (or (null r-pt-bf16-opt) (null (car r-pt-bf16-opt))) pt-res
+                   (put pt-res "bf16_onednn" (car r-pt-bf16-opt))))
+         (pt-res (if (or (null r-pt-bf16-opt) (null (cdr r-pt-bf16-opt))) pt-res
+                   (put pt-res "compile_bf16" (cdr r-pt-bf16-opt))))
+         ;; 6. Separate GEMM-only Roofline Microbench (ALN BF16 7*L+lm_head vs PT oneDNN BF16 7*L+lm_head)
+         (roofline-res
+           (if (str-member-p "bf16_roofline" modes)
+             (let* ((pt-w (if (null py-bin) nil
+                            (pt-worker-spawn! py-bin pt-script preset layers-ov vocab-ov seed threads
+                                              "bf16_gemm_micro" 1 prompt-len max-new)))
+                    (pt-ph (if (null pt-w) nil (car pt-w)))
+                    (rm (bench-bf16-gemm-roofline! sess cfg params prompt-len reps warmup pt-ph))
+                    (_sp (if (null pt-ph) t (pt-worker-stop! pt-ph)))
+                    (_ah (assert-active-handles! "after bf16_roofline" sess n-base-hs))
+                    (am (sjson/jget-map rm "alien_bf16" (make-map)))
+                    (pm (map-get-or rm "pytorch_bf16_onednn" nil))
+                    (_h1 (print "\n[GEMM-Only Roofline Microbench: 7*L + lm_head BF16 (NOT full Transformer)]"))
+                    (_h2 (print "| Engine / Microbench        | M=P (ms)  | M=P tok/s   | M=1 (ms)  | M=1 tok/s  | Linear Mem  |"))
+                    (_h3 (print "|----------------------------|-----------|-------------|-----------|------------|-------------|"))
+                    (_r1 (print (fmt-metric-row "ALN AVX-512 BF16 GEMMs" am)))
+                    (_r2 (if (or (null pm) (sjson/json-null-p pm)) nil
+                           (print (fmt-metric-row "PT oneDNN BF16 GEMMs" pm)))))
+               rm)
+             nil))
+         ;; 7. Speculative Decode (q4_g32 draft -> FP32 target)
          (spec-res
            (if (str-member-p "spec" modes)
              (let* ((sm (bench-spec-decode! sess cfg params prompt-len max-new scfg))
                     (_ah (assert-active-handles! "after spec" sess n-base-hs))
-                    (_pr (print (cat "Speculative Decode (q4_g32 -> fp32, k=4): spec="
+                    (_pr (print (cat "\nSpeculative Decode (q4_g32 -> fp32, k=4): spec="
                                      (fmt2 (sjson/jget-f64 sm "spec_total_ms" 0.0)) " ms, ref="
                                      (fmt2 (sjson/jget-f64 sm "ref_total_ms" 0.0)) " ms, speedup="
                                      (fmt2 (sjson/jget-f64 sm "speedup" 0.0)) "x, accept="
@@ -1134,34 +1334,58 @@
                                      ", exact_parity=PASS"))))
                sm)
              nil))
-         ;; 8. Continuous Batching (ALN q8_vnni vs PT BF16 at batch-sizes)
-         (batch-res
+         ;; 8. Same-Precision Continuous Batching (FP32 vs FP32-oneDNN, Q8_VNNI vs INT8-oneDNN, plus PT BF16)
+         (batch-map
            (if (and (str-member-p "batch" modes) (not (null batch-sizes)))
-             (let* ((pt-w (if (and (not (null py-bin)) (str-member-p "bf16" pt-modes))
-                            (pt-worker-spawn! py-bin preset layers-ov vocab-ov seed threads "bf16" max-bs prompt-len max-new)
-                            nil))
-                    (pt-ph (if (null pt-w) nil (car pt-w)))
-                    (bm (bench-continuous-batch! sess cfg params 'q8_vnni "aln_q8_vnni" batch-sizes
-                                                 prompt-len max-new reps scfg pt-ph))
-                    (_sp (if (null pt-ph) t (pt-worker-stop! pt-ph)))
-                    (_ah (assert-active-handles! "after batch" sess n-base-hs))
-                    (_pb (print-batch-summary! batch-sizes (car bm) (cdr bm))))
-               bm)
+             (let* ((_bh (print "\n[Same-Precision Continuous Batching]"))
+                    ;; Pair A: FP32 (ALN FP32 vs PT oneDNN FP32)
+                    (pt-f (if (null py-bin) nil
+                            (pt-worker-spawn! py-bin pt-script preset layers-ov vocab-ov seed threads
+                                              "fp32_onednn" max-bs prompt-len max-new)))
+                    (ph-f (if (null pt-f) nil (car pt-f)))
+                    (bm-f (bench-continuous-batch-pair! sess cfg params 'none "aln_fp32" batch-sizes
+                                                        prompt-len max-new reps scfg ph-f))
+                    (_sf (if (null ph-f) t (pt-worker-stop! ph-f)))
+                    (_ahf (assert-active-handles! "after batch fp32" sess n-base-hs))
+                    (_pf (print-batch-pair! "FP32" batch-sizes (car bm-f) "PT oneDNN FP32" (cdr bm-f)))
+                    ;; Pair B: INT8 (ALN Q8_VNNI vs PT INT8 + oneDNN Head)
+                    (pt-q (if (null py-bin) nil
+                            (pt-worker-spawn! py-bin pt-script preset layers-ov vocab-ov seed threads
+                                              "int8_onednn_head" max-bs prompt-len max-new)))
+                    (ph-q (if (null pt-q) nil (car pt-q)))
+                    (bm-q (bench-continuous-batch-pair! sess cfg params 'q8_vnni "aln_q8_vnni" batch-sizes
+                                                        prompt-len max-new reps scfg ph-q))
+                    (_sq (if (null ph-q) t (pt-worker-stop! ph-q)))
+                    (_ahq (assert-active-handles! "after batch int8" sess n-base-hs))
+                    (_pq (print-batch-pair! "INT8" batch-sizes (car bm-q) "PT INT8+oneDNN" (cdr bm-q)))
+                    ;; Standalone PT oneDNN BF16 batch reference
+                    (bm-bf (if (null py-bin) (sjson/json-null)
+                             (let* ((pt-b (pt-worker-spawn! py-bin pt-script preset layers-ov vocab-ov seed threads
+                                                            "bf16_onednn" max-bs prompt-len max-new))
+                                    (ph-b (car pt-b))
+                                    (res-b (bench-pt-batch-only! ph-b batch-sizes prompt-len max-new reps (make-map)))
+                                    (_sb (pt-worker-stop! ph-b)))
+                               res-b))))
+               (put (put (put (put (put (make-map)
+                                        "fp32_alien" (car bm-f))
+                                   "fp32_pytorch_onednn" (if (null (cdr bm-f)) (sjson/json-null) (cdr bm-f)))
+                              "int8_alien_q8_vnni" (car bm-q))
+                         "int8_pytorch_onednn_head" (if (null (cdr bm-q)) (sjson/json-null) (cdr bm-q)))
+                    "bf16_pytorch_onednn" bm-bf))
              nil))
-         ;; Print parity line if checked
+         ;; Print full-vocab 2-prompt parity confirmation
          (_pp (if (not (sjson/json-null-p parity-map))
-                (print (cat "FP32 Parity (ALN vs PT shared weights): max_abs_diff="
-                            (fmt6 (sjson/jget-f64 parity-map "max_abs_diff_logits_head" 0.0))
-                            ", prefill_argmax=" (str (sjson/jget-int parity-map "aln_prefill_argmax" -1))
-                            "/" (str (sjson/jget-int parity-map "pt_prefill_argmax" -1))
-                            ", greedy_tokens_match="
-                            (if (sjson/jget-bool parity-map "greedy_tokens_match" nil) "PASS" "FAIL")))
+                (print (cat "\nFP32 Full-Vocab Parity (2 prompts, V="
+                            (str (sjson/jget-int parity-map "vocab_checked" 0))
+                            "): worst_max_abs_diff="
+                            (fmt6 (sjson/jget-f64 parity-map "worst_max_abs_diff_full_vocab" 0.0))
+                            ", top5_match=PASS, greedy_tokens_match=PASS, non_constant=PASS"))
                 nil))
          ;; Free all base resident handles and assert active_handles == 0
          (_fb (free-handles! sess owned-hs))
          (_az (assert-active-handles! "final teardown" sess 0))
          (_st (assert-ok "rt-stop" (rt/rt-stop sess)))
-         (_p4 (print "active_handles == 0 verified."))
+         (_p5 (print "active_handles == 0 verified."))
          (cell (put (put (put (put (put (put (put (put (put (make-map)
                                                             "model" mlabel)
                                                        "preset" preset)
@@ -1172,33 +1396,66 @@
                               "d_ff" (mdl/infermodelconfig-d-ff cfg))
                          "vocab_size" (mdl/infermodelconfig-vocab-size cfg))
                     "threads" threads))
-         (cell2 (put (put (put (put (put cell
+         (cell2 (put (put (put (put (put (put cell
+                                              "alien_cpu_threads" eff-thr)
                                          "prompt_len" prompt-len)
                                     "max_new" max-new)
                                "reps" reps)
-                          "alien" aln-res)
-                     "pytorch" pt-res))
-         (cell3 (put cell2 "fp32_parity" parity-map))
-         (cell4 (if (null spec-res) cell3 (put cell3 "spec_decode" spec-res)))
-         (cell5 (if (null batch-res) cell4
-                  (put (put cell4 "continuous_batch_alien_q8_vnni" (car batch-res))
-                       "continuous_batch_pytorch_bf16"
-                       (if (null (cdr batch-res)) (sjson/json-null) (cdr batch-res))))))
-    cell5))
-
-;; Runs standalone PT worker rounds for modes without an ALN partner (e.g. compile_bf16).
-(def- run-pt-only-loop! ((pt-ph i64) (prompt-len i64) (max-new i64) (reps i64) (i i64)
-                         (ttfts (list f64)) (tpots (list f64))) -> (pair (list f64) (list f64)) (!exec)
-  (if (fx>= i reps) (cons ttfts tpots)
-    (let* ((st (fx+ 40 (fx* i 17)))
-           (pr (pt-worker-cmd! pt-ph (cat "RUN " (str prompt-len) " " (str max-new) " 1 " (str st) " 0")))
-           (ptt (sjson/jget-f64 pr "ttft_ms" 0.0))
-           (ptp (sjson/jget-f64 pr "tpot_ms" 0.0)))
-      (run-pt-only-loop! pt-ph prompt-len max-new reps (fx+ i 1) (cons ptt ttfts) (cons ptp tpots)))))
+                          "alien_full_model" aln-res)
+                     "pytorch_full_model" pt-res))
+         (cell3 (put (put cell2 "pytorch_provenance" pt-prov) "fp32_parity" parity-map))
+         (cell4 (if (null roofline-res) cell3 (put cell3 "gemm_roofline_microbench" roofline-res)))
+         (cell5 (if (null spec-res) cell4 (put cell4 "spec_decode" spec-res)))
+         (cell6 (if (null batch-map) cell5 (put cell5 "same_precision_continuous_batch" batch-map))))
+    cell6))
 
 ;; Returns the maximum element of a non-empty list of integers.
 (def- max-list-i64 ((xs (list i64)) (best i64)) -> i64
   (if (null xs) best (max-list-i64 (cdr xs) (if (fx> (car xs) best) (car xs) best))))
+
+;; ---------------------------------------------------------------------------
+;; Provenance helpers for direct machine-generated scorecard JSON
+;; ---------------------------------------------------------------------------
+
+;; Runs a short host command under timeout and returns trimmed stdout or fallback.
+(def- cmd-stdout-or ((argv (list str)) (fallback str)) -> str (!fs-ro !exec)
+  (let ((r (sh/exec-timeout 10 nil argv "")))
+    (if (fx= (at r 0) 0) (strx/trim (at r 1)) fallback)))
+
+;; Builds the machine-generated top-level scorecard map directly from live runs and optional RecSys JSON.
+(def- build-scorecard-doc ((cells (list any)) (recsys-json-path str) (py-bin (? str)))
+  -> (map str any) (!fs-ro !exec)
+  (let* ((git-sha (cmd-stdout-or (list "git" "rev-parse" "--short" "HEAD") "unknown"))
+         (host (cmd-stdout-or (list "hostname") "unknown"))
+         (utc (cmd-stdout-or (list "date" "-u" "+%Y-%m-%dT%H:%M:%SZ") "unknown"))
+         (up (cmd-stdout-or (list "uptime") "unknown"))
+         (ncpu (sh/nproc))
+         (recsys-doc
+           (if (and (fx> (len recsys-json-path) 0) (sh/file-p recsys-json-path))
+             (let ((dec (sjson/decode (read-file recsys-json-path))))
+               (if (ok-p dec) (cdr dec) (sjson/json-null)))
+             (sjson/json-null)))
+         (env-m (put (put (put (put (put (make-map)
+                                         "host" host)
+                                    "logical_cpus" ncpu)
+                               "uptime_snapshot" up)
+                          "alien_pool_max_threads" 16)
+                     "pytorch_python" (if (null py-bin) (sjson/json-null) py-bin)))
+         (repro (put (put (put (put (make-map)
+                                    "llm_1b" "build/alien -O2 --lib-dir lib --file bench/ml/bench_llm_scale_cpu.aln --bin /tmp/bench_llm_scale_cpu && /tmp/bench_llm_scale_cpu -- --model 1b --threads 8,16 --prompt-len 32 --max-new 16 --reps 5 --python <py-with-torch>")
+                               "llm_3b" "build/alien -O2 --lib-dir lib --file bench/ml/bench_llm_scale_cpu.aln --bin /tmp/bench_llm_scale_cpu && /tmp/bench_llm_scale_cpu -- --model 3b --threads 8,16 --prompt-len 32 --max-new 12 --reps 5 --python <py-with-torch>")
+                          "recsys_cpu_suite" "build/alien -O2 --lib-dir lib --file bench/ml/bench_recsys_cpu_suite.aln --bin /tmp/bench_recsys_cpu_suite && /tmp/bench_recsys_cpu_suite -- --threads 8 --python <py-with-torch-faiss>")
+                     "smoke_test" "ALIEN_BENCH_PY=<py-with-torch> build/alien -O1 --lib-dir lib --file tests/ml/m13_llm_scale_bench_smoke_test.aln --run main"))
+         (doc (put (put (put (put (put (put (make-map)
+                                            "schema_version" 2)
+                                       "generated_utc" utc)
+                                  "git_commit" git-sha)
+                             "environment" env-m)
+                        "reproduce_commands" repro)
+                   "llm_scale_cpu" (put (make-map) "runs" (list-to-jvec cells)))))
+    (if (sjson/json-null-p recsys-doc)
+      doc
+      (put doc "recsys_cpu_suite" recsys-doc))))
 
 ;; ---------------------------------------------------------------------------
 ;; CLI argument parsing & entrypoint
@@ -1225,39 +1482,35 @@
     (if (null v) dflt v)))
 
 ;; Runs every (preset, thread) combination and accumulates cell JSON maps.
-(def- run-matrix-loop! ((scr-dir str) (rt-bin str) (py-bin (? str))
+(def- run-matrix-loop! ((scr-dir str) (rt-bin str) (py-bin (? str)) (pt-script str)
                         (presets (list str)) (threads-list (list i64))
                         (layers-ov i64) (vocab-ov i64)
                         (prompt-len i64) (max-new i64) (reps i64) (warmup i64) (seed i64)
                         (modes (list str)) (pt-modes (list str)) (batch-sizes (list i64))
                         (acc (list any))) -> (list any) (!io !fs !fs-ro !net !exec !try)
   (if (null presets) (reverse acc)
-    (let ((acc2 (run-threads-for-preset! scr-dir rt-bin py-bin (car presets) threads-list
+    (let ((acc2 (run-threads-for-preset! scr-dir rt-bin py-bin pt-script (car presets) threads-list
                                          layers-ov vocab-ov prompt-len max-new reps warmup seed
                                          modes pt-modes batch-sizes acc)))
-      (run-matrix-loop! scr-dir rt-bin py-bin (cdr presets) threads-list
+      (run-matrix-loop! scr-dir rt-bin py-bin pt-script (cdr presets) threads-list
                         layers-ov vocab-ov prompt-len max-new reps warmup seed
                         modes pt-modes batch-sizes acc2))))
 
 ;; Runs all thread counts for one model preset.
-(def- run-threads-for-preset! ((scr-dir str) (rt-bin str) (py-bin (? str))
+(def- run-threads-for-preset! ((scr-dir str) (rt-bin str) (py-bin (? str)) (pt-script str)
                                (preset str) (threads-list (list i64))
                                (layers-ov i64) (vocab-ov i64)
                                (prompt-len i64) (max-new i64) (reps i64) (warmup i64) (seed i64)
                                (modes (list str)) (pt-modes (list str)) (batch-sizes (list i64))
                                (acc (list any))) -> (list any) (!io !fs !fs-ro !net !exec !try)
   (if (null threads-list) acc
-    (let ((cell (run-cell! scr-dir rt-bin py-bin preset layers-ov vocab-ov (car threads-list)
+    (let ((cell (run-cell! scr-dir rt-bin py-bin pt-script preset layers-ov vocab-ov (car threads-list)
                            prompt-len max-new reps warmup seed modes pt-modes batch-sizes)))
-      (run-threads-for-preset! scr-dir rt-bin py-bin preset (cdr threads-list)
+      (run-threads-for-preset! scr-dir rt-bin py-bin pt-script preset (cdr threads-list)
                                layers-ov vocab-ov prompt-len max-new reps warmup seed
                                modes pt-modes batch-sizes (cons cell acc)))))
 
-;; Converts a list into a flat vector for sjson array encoding.
-(def- list-to-jvec ((xs (list any))) -> (vec any)
-  (apply vec xs))
-
-;; CLI entrypoint for bench/ml/bench_llm_scale_cpu.aln.
+;; CLI entrypoint for bench/ml/bench_llm_scale_cpu.aln with guaranteed temp-dir cleanup.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
   (let* ((argv (cli-args))
          (model-opt (cli-opt argv "--model" "1b"))
@@ -1270,34 +1523,39 @@
          (reps (cli-int argv "--reps" 5))
          (warmup (cli-int argv "--warmup" 1))
          (seed (cli-int argv "--seed" 42))
-         (modes (parse-str-csv (cli-opt argv "--modes" "fp32,q8_0,q8_vnni,q4_g32,bf16,spec,batch")))
-         (pt-modes (parse-str-csv (cli-opt argv "--pt-modes" "fp32,bf16,int8")))
+         (modes (parse-str-csv (cli-opt argv "--modes" "fp32,q8_0,q8_vnni,q4_g32,bf16_roofline,spec,batch")))
+         (pt-modes (parse-str-csv (cli-opt argv "--pt-modes" "fp32,fp32_onednn,int8,int8_onednn_head,bf16,bf16_onednn,compile_bf16")))
          (batch-sizes (parse-int-csv (cli-opt argv "--batch-sizes" "1,4")))
          (skip-pt (cli-flag argv "--skip-pt"))
          (cli-py (cli-opt argv "--python" ""))
+         (pt-script (resolve-pt-script (cli-opt argv "--pt-script" "")))
          (py-bin (if skip-pt nil (resolve-torch-python cli-py)))
          (_py-msg (cond
                     (skip-pt (print "[SKIP] PyTorch reference: skipped via --skip-pt"))
                     ((null py-bin) (print "[SKIP] PyTorch reference: python3 with torch not found"))
-                    (t (print (cat "PyTorch reference interpreter: " py-bin)))))
+                    (t (print (cat "PyTorch reference interpreter: " py-bin " (script: " pt-script ")")))))
          (json-out (cli-opt argv "--json" ""))
+         (recsys-json (cli-opt argv "--recsys-json" ""))
          (scr-dir (sh/mktemp-dir "llm_scale_cpu_"))
          (rt-cli (cli-opt argv "--rt-bin" ""))
-         (rt-bin (if (and (fx> (len rt-cli) 0) (sh/exec-p rt-cli))
-                   rt-cli
-                   (assert-ok "rt-build-daemon"
-                              (rt/rt-build-daemon (sh/path-join scr-dir "alien-ml-rt") nil))))
-         (cells (run-matrix-loop! scr-dir rt-bin py-bin presets threads-list
-                                  layers-ov vocab-ov prompt-len max-new reps warmup seed
-                                  modes pt-modes batch-sizes nil))
-         (report (put (put (put (make-map)
-                                "benchmark" "llm_scale_cpu")
-                           "pytorch_python" (if (null py-bin) (sjson/json-null) py-bin))
-                      "runs" (list-to-jvec cells)))
-         (_wr (if (fx> (len json-out) 0)
-                (let ((_mk (sh/mkdir-p (sh/dirname json-out))))
-                  (write-file json-out (cat (sjson/encode-pretty report) "\n"))
-                  (print (cat "\nWrote JSON scorecard to " json-out)))
-                nil))
+         (run-res
+           (xa-try
+             (lambda ()
+               (let* ((rt-bin (if (and (fx> (len rt-cli) 0) (sh/exec-p rt-cli))
+                                rt-cli
+                                (assert-ok "rt-build-daemon"
+                                           (rt/rt-build-daemon (sh/path-join scr-dir "alien-ml-rt") nil))))
+                      (cells (run-matrix-loop! scr-dir rt-bin py-bin pt-script presets threads-list
+                                               layers-ov vocab-ov prompt-len max-new reps warmup seed
+                                               modes pt-modes batch-sizes nil))
+                      (doc (build-scorecard-doc cells recsys-json py-bin)))
+                 (if (fx> (len json-out) 0)
+                   (let ((_mk (sh/mkdir-p (sh/dirname json-out))))
+                     (write-file json-out (cat (sjson/encode-pretty doc) "\n"))
+                     (print (cat "\nWrote JSON scorecard to " json-out)))
+                   nil)
+                 t))))
          (_rm (sh/rm-rf scr-dir)))
-    0))
+    (if (and (vecp run-res) (eq (at run-res 0) 'ok))
+      0
+      (error (cat "bench_llm_scale_cpu FAILED: " (format-sexp run-res))))))
