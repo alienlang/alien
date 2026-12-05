@@ -6401,6 +6401,35 @@ func xaAirRtPalFfiRoutines() any {
 						[]any{alSym("tailcall"), "rt_w1d_err_not_f64v_val", alSym("wd")},
 					},
 					[]any{
+						alSym("let*"),
+						[]any{
+							[]any{alSym("nchk"), alSym("i64"), []any{alSym("call"), "rt_ffi_val_to_i64", alSym("nv")}},
+							[]any{
+								alSym("dlen0"),
+								alSym("i64"),
+								[]any{
+									alSym("load"),
+									alSym("i64"),
+									[]any{alSym("i64->ptr"), []any{alSym("-"), alSym("wd"), 5}},
+									8,
+								},
+							},
+						},
+						[]any{
+							alSym("if"),
+							[]any{
+								alSym("or"),
+								[]any{alSym("<"), alSym("nchk"), 0},
+								[]any{alSym("!="), alSym("nchk"), alSym("dlen0")},
+							},
+							[]any{
+								alSym("progn"),
+								[]any{alSym("call-void"), "rt_ffi_trap_msg", []any{alSym("data"), "rt_d_ffi_oob"}},
+								[]any{alSym("ret"), []any{nil}},
+							},
+						},
+					},
+					[]any{
 						alSym("if"),
 						[]any{alSym("=="), []any{alSym("tc-load"), alSym("sandbox")}, 2},
 						[]any{alSym("tailcall"), "rt_ffi_read_f64_vec", alSym("pv"), alSym("nv")},

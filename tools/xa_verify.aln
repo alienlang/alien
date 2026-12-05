@@ -592,7 +592,11 @@
           (equal s "ffi-memcpy") (equal s "ffi-memset")
           (equal s "ffi-read-f64-vec") (equal s "ffi-read-f64-vec-into!")
           (equal s "ffi-write-f64-vec")
-          (equal s "ffi-read-i64-vec") (equal s "ffi-write-i64-vec")))))
+          (equal s "ffi-read-i64-vec") (equal s "ffi-write-i64-vec")
+          (equal s "ffi-alloc-buf") (equal s "ffi-free-buf")
+          (equal s "sys-fd-read-ptr") (equal s "sys-fd-read-exact-ptr")
+          (equal s "sys-fd-write-ptr")
+          (equal s "sys-fd-read-bytes") (equal s "sys-fd-write-bytes")))))
 
 ;; Allowlist of pure built-in functions permitted during the static purity audit.
 (def xan-pure-builtin-p (op)
