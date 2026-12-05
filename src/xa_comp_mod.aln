@@ -14371,12 +14371,20 @@
     ((equal (xa-air-fn-name (car fns)) nm) t)
     (t (xa-obj-a64-has-fn-p (cdr fns) nm))))
 
-;; Apple objects: replace the fail-closed AIR rt_pal_pthread_trampoline placeholder with the machine-level trampoline
-;; (x28/x27/x26 setup, terminated frame chain, [tc+192] release store). Returns (rt-fns . extra-tramp-ir); objects that
-;; never start a thread keep their runtime list and get no extra IR.
-(def xa-obj-a64-apple-pthread-swap (apple-p fns)
-  (if (and apple-p (xa-obj-a64-has-fn-p fns "rt_pal_pthread_trampoline"))
+;; Apple and Android objects (pthread-p): replace the fail-closed AIR rt_pal_pthread_trampoline placeholder with the
+;; machine-level trampoline (x28/x27/x26 setup, terminated frame chain, [tc+192] release store, zero TPIDR_EL0 writes).
+;; Returns (rt-fns . extra-tramp-ir); objects that never start a thread keep their runtime list and get no extra IR.
+(def xa-obj-a64-apple-pthread-swap (pthread-p fns)
+  (if (and pthread-p (xa-obj-a64-has-fn-p fns "rt_pal_pthread_trampoline"))
     (cons (xa-air-rt-pal-drop-fallback-tramp fns nil) (xa-air-rt-pal-a64-pthread-tramp-ir))
+    (cons fns nil)))
+
+;; x86-64 Android (tc-r15) objects: replace the fail-closed AIR rt_pal_pthread_trampoline placeholder with the
+;; machine-level tc-r15 trampoline (r15/r12/r13 setup, terminated frame, [tc+192] store, zero %gs/arch_prctl).
+;; Returns (rt-fns . extra-tramp-ir); other x86-64 objects keep their runtime list unchanged and get no extra IR.
+(def xa-obj-x64-android-pthread-swap (android-p fns)
+  (if (and android-p (xa-obj-a64-has-fn-p fns "rt_pal_pthread_trampoline"))
+    (cons (xa-air-rt-pal-drop-fallback-tramp fns nil) (xa-air-rt-pal-x64-pthread-tramp-ir))
     (cons fns nil)))
 
 ;; Add the runtime routines the Darwin C main (xa-be-a64-emit-darwin-main) calls beyond the stock --out-obj roots
@@ -14495,7 +14503,10 @@
          (ur (xa-obj-x64-compile-fns-td (xa-air-mod-funcs lmod) fn-lbl-map data-map cmod1 ra-tgt tgt-desc nil))
          (cmod2 (car ur))
          (u-irs (cdr ur))
-         (rr (xa-obj-x64-compile-fns-td (xa-air-mod-funcs rt-mod) rt-lbl-map rt-dm cmod2 ra-tgt tgt-desc nil))
+         ;; x86-64 Android starts runtime threads with Bionic pthread_create through the tc-r15 machine trampoline.
+         (pswap (xa-obj-x64-android-pthread-swap (and (not (null tgt-desc)) (xa-tgt-android-p tgt-desc))
+                  (xa-air-mod-funcs rt-mod)))
+         (rr (xa-obj-x64-compile-fns-td (car pswap) rt-lbl-map rt-dm cmod2 ra-tgt tgt-desc nil))
          (cmod3 (car rr))
          (rt-irs (cdr rr))
          (ipr (xa-obj-x64-init-program-ir-opts cmod3 top-fn tc-r15-p))
@@ -14505,7 +14516,7 @@
          (t0 (xa-air-m4b-tramp-clo-ir-opts nil tc-r15-p))
          (t1 (xa-air-m4b-tramp-try-unwind-ir-td t0 tc-r15-p (or lib-p has-ffi)))
          (t2 (xa-air-m4b-tramp-par-sb-ir-opts t1 tc-r15-p))
-         (tramp-ir (reverse (xa-air-m4b-tramp-shani-ir t2)))
+         (tramp-ir (xa-append-fast (reverse (xa-air-m4b-tramp-shani-ir t2)) (cdr pswap)))
          (exp-ir (xa-obj-x64-emit-tramps-td exps lib-pfx tgt-desc fn-lbl-map nil))
          (cb-ir (xa-be-x64-emit-callback-tramps (xa-obj-norm-cbs-for-x64-loop cbs nil) tgt-desc fn-lbl-map))
          (sa-p (xa-obj-sa-anchor-p lib-p exps cbs))
@@ -14573,7 +14584,8 @@
          (ur (xa-obj-a64-compile-fns (xa-air-mod-funcs lmod) fn-lbl-map data-map cmod1 ra-tgt nil))
          (cmod2 (car ur))
          (u-irs (cdr ur))
-         (pswap (xa-obj-a64-apple-pthread-swap apple-p (xa-air-mod-funcs rt-mod)))
+         ;; Apple and Android start runtime threads with pthread_create through the machine-level trampoline.
+         (pswap (xa-obj-a64-apple-pthread-swap (or apple-p (xa-tgt-android-p tgt-desc)) (xa-air-mod-funcs rt-mod)))
          (rr (xa-obj-a64-compile-fns (car pswap) rt-lbl-map rt-dm cmod2 ra-tgt nil))
          (cmod3 (car rr))
          (rt-irs (cdr rr))
