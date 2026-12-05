@@ -2459,7 +2459,8 @@ export function xrtFmtCheckFiles(repoRoot: unknown): unknown {
     "lib/exp/prop.aln",
     "lib/exp/prop_json.aln",
     "lib/exp/prop_try.aln",
-    "lib/exp/regex.aln"
+    "lib/exp/regex.aln",
+    "lib/exp/deflate.aln"
   ];
   const exFs = xrtListMatchingFiles(repoRoot, "examples", "", ".aln", null);
   const benchFs = [
@@ -2517,7 +2518,9 @@ export function xrtFmtCheckFiles(repoRoot: unknown): unknown {
     "tests/exp_prop_test.aln",
     "tests/exp_prop_cli_test.aln",
     "tests/exp_regex_test.aln",
-    "tests/exp_regex_redos_test.aln"
+    "tests/exp_regex_redos_test.aln",
+    "tests/exp_deflate_test.aln",
+    "tests/exp_deflate_bomb_time.aln"
   ];
   return append(
     srcFs,
@@ -2584,6 +2587,7 @@ export function xrtWave1Jobs(cfg: unknown, irvLog: unknown): unknown {
     xrtCmdJob("exp-lsp-e2e-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["lsp"]), envS, wd, null),
     xrtCmdJob("exp-prop-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["prop"]), envS, wd, null),
     xrtCmdJob("exp-regex-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["regex"]), envS, wd, null),
+    xrtCmdJob("exp-deflate-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["deflate"]), envS, wd, null),
     xrtCmdJob("alien-run --self-test", "", ["build/alien-run", "--self-test"], envS, wd, null),
     xrtCmdJob("alien-air-eval --self-test", "", ["build/alien-air-eval", "--self-test"], envS, wd, null),
     xrtCmdJob("tooling-harness-check", "", xrtAlnScript(repo, "tests/tooling_harness_check.aln", null), envS, wd, null),
