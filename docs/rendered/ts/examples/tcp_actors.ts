@@ -1,12 +1,10 @@
-// [Alien pure view (ts) | 10 fns, 1 structs | 7 effectful]
+// [Alien pure view (ts) | 9 fns, 1 structs | 7 effectful]
 // effects: sys-exec=1, spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
 const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
-const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
-const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
 const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
 function al_bytes(s: any): any { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out: number[] = [];
@@ -57,17 +55,23 @@ export type Port = bigint;
 /** Integer vector payload transmitted inside TCP actor request messages. */
 export type PayloadVec = readonly bigint[];
 
-/** Reply fields keep the doubled arbitrary-precision integer unconstrained by an i64 guard. */
-export type TcpReplyTuple = [string, unknown, bigint];
+/** Reply fields carry the doubled value as an exact `int`, which no 61-bit `i64` guard would admit. */
+export type TcpReplyTuple = [string, bigint, bigint];
+
+/**
+ * Demo result list of the TcpOk fields. `(or sym int)` closes the union only because `int` is exact at
+ * every width: the same union over `i64` would reject the BigInt this exchange carries.
+ */
+export type TcpReplyList = readonly (string | bigint)[];
 
 /**
  * Message protocol ADT exchanged between the TCP server and client actor nodes.
- * The n/doubled payloads stay gradual any: the wire carries arbitrary-precision integers that an
+ * The n/doubled payloads are exact `int`: the wire carries arbitrary-precision integers that an
  * i64 guard, and therefore any closed union over i64, would reject.
  */
-export type TcpMsg = { _tag: "TcpReq"; n: unknown; values: PayloadVec } | { _tag: "TcpOk"; tag: string; doubled: unknown; count: bigint };
-export function TcpReq(n: unknown, values: PayloadVec): TcpMsg { return { _tag: "TcpReq", n, values }; }
-export function TcpOk(tag: string, doubled: unknown, count: bigint): TcpMsg { return { _tag: "TcpOk", tag, doubled, count }; }
+export type TcpMsg = { _tag: "TcpReq"; n: bigint; values: PayloadVec } | { _tag: "TcpOk"; tag: string; doubled: bigint; count: bigint };
+export function TcpReq(n: bigint, values: PayloadVec): TcpMsg { return { _tag: "TcpReq", n, values }; }
+export function TcpOk(tag: string, doubled: bigint, count: bigint): TcpMsg { return { _tag: "TcpOk", tag, doubled, count }; }
 
 /** Handle to a peer actor node speaking the TcpMsg protocol, making every send statically checked. */
 export type TcpPid = Pid<TcpMsg>;
@@ -80,16 +84,10 @@ export type ExecPid = Pid<ExecResult>;
 
 /**
  * Pure 0-tag helpers
- * Guards server handling by accepting only exact integers (rejecting f64) paired with a vector payload.
+ * Builds the TcpOk reply carrying twice the received integer and the vector's element count.
  */
 // local
-function validTcpReqP(n: unknown, vals: unknown): boolean {
-  return (numberp(n) && (al_bool((!f64p(n))) && vecp(vals)));
-}
-
-/** Builds the TcpOk reply carrying twice the received integer and the vector's element count. */
-// local
-function buildTcpReply(n: unknown, vals: PayloadVec): TcpMsg {
+function buildTcpReply(n: bigint, vals: PayloadVec): TcpMsg {
   return TcpOk(sym("tcp-actors-ok"), (n * 2n), al_len(vals));
 }
 
@@ -103,9 +101,11 @@ function choosePorts(now: bigint): [Port, Port] {
 /**
  * TCP / Actor shell functions
  * Listens as node 1, validates one TcpReq within 2 seconds, connects to node 2, and replies with TcpOk.
+ * The shape test is inline rather than a typed helper: a peer can put any value on the wire (field guards
+ * run at construction, not on receive), so a helper's `int` parameter guard would trap where this drops.
  */
 /** @caps (!actors !net) */
-export function runServer(serverPort: Port, clientPort: Port): unknown {
+export function runServer(serverPort: Port, clientPort: Port): boolean {
   nodeListen(1n, serverPort);
   const __xar_msg = recvTimeout(2000n); // recv-match
   if (__xar_msg === null) {
@@ -115,10 +115,11 @@ export function runServer(serverPort: Port, clientPort: Port): unknown {
     if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "TcpReq")) {
       const n = __xar_m.n;
       const vals = __xar_m.values;
-      if (al_truthy(validTcpReqP(n, vals))) {
+      if ((numberp(n) && (!f64p(n)) && vecp(vals))) {
         nodeConnect(2n, "127.0.0.1", clientPort);
         const peer: TcpPid = makePid(2n, 1n);
-        return send(peer, buildTcpReply(n, vals));
+        send(peer, buildTcpReply(n, vals));
+        return true;
       }
     }
     throw new Error("Invalid actor request");
@@ -178,8 +179,8 @@ function callClient(f: ((a0: Port) => TcpReplyTuple), serverPort: Port): TcpRepl
 
 /** Background actor that launches a server command and forwards its exit tuple. */
 /** @caps (!actors !exec) */
-export function spawnServer(parent: ExecPid, argv: readonly string[], serverPort: Port, clientPort: Port): unknown {
-  return send(
+export function spawnServer(parent: ExecPid, argv: readonly string[], serverPort: Port, clientPort: Port): boolean {
+  send(
     parent,
     sysExec(
       append(
@@ -189,11 +190,12 @@ export function spawnServer(parent: ExecPid, argv: readonly string[], serverPort
       ""
     )
   );
+  return true;
 }
 
 /** Runs the loopback exchange with either a compiled server or an evaluator command prefix. */
 /** @caps (!io !net !exec !actors) */
-export function demoWithServer(argv: readonly string[]): readonly unknown[] {
+export function demoWithServer(argv: readonly string[]): TcpReplyList {
   const [serverPort, clientPort]: [Port, Port] = choosePorts(sysTimeNs());
   const _ = nodeListen(2n, clientPort);
   const parent: ExecPid = self();
@@ -216,7 +218,7 @@ export function demoWithServer(argv: readonly string[]): readonly unknown[] {
 
 /** Re-executes the current native program as the server, preserving the default demo entry point. */
 /** @caps (!io !net !exec !actors) */
-export function demo(): readonly unknown[] {
+export function demo(): TcpReplyList {
   return demoWithServer([al_list_head_or(sysArgv(), "")]);
 }
 
