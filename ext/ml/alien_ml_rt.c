@@ -5,6 +5,8 @@
 /* CR1-W1 begin */
 #include "rt_cpu_bf16.h"
 /* CR1-W1 end */
+#include "rt_neon_ops.h"
+#include "rt_metal_ops.h"
 #include "rt_ops.h"
 #include "rt_gemm.h"
 /* CR1-W3 begin */
