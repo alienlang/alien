@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 49 fns, 0 structs | 11 effectful]
+// [Alien pure view (rust) | 51 fns, 0 structs | 11 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1696,7 +1696,7 @@ fn xa_acr_lib_free_routines() -> Val {
     ]
 }
 
-/// Return the --acr --lib lifecycle routines: allocator reset, shutdown preconditions and the shutdown gate.
+/// Return the --acr --lib lifecycle routines: allocator reset and the shutdown preconditions.
 // local
 fn xa_acr_lib_gate_routines() -> Val {
     vec![
@@ -1997,6 +1997,203 @@ fn xa_acr_lib_gate_routines() -> Val {
                 ],
                 vec![sym("ret"), 0]
             ]
+        ]
+    ]
+}
+
+/// Return the --acr --lib teardown driver, liveness probe, failed-init rollback and the alien_lib_shutdown gate.
+// local
+fn xa_acr_lib_shutdown_routines() -> Val {
+    vec![
+        vec![
+            sym("routine"),
+            "rt_acr_lib_teardown",
+            None,
+            sym("->"),
+            vec![sym("i64")],
+            vec![sym("attrs"), sym("noguard"), sym("no-tc")],
+            vec![sym("if"), vec![sym("!="), vec![sym("call"), "rt_acr_lib_precheck"], 0], vec![sym("ret"), -1]],
+            vec![
+                sym("if"),
+                vec![sym("!="), vec![sym("call"), "rt_acr_lib_stop_threads"], 0],
+                vec![sym("ret"), -1]
+            ],
+            vec![sym("if"), vec![sym("!="), vec![sym("call"), "rt_lib_stop_threads"], 0], vec![sym("ret"), -1]],
+            vec![sym("call-void"), "rt_acr_lib_free_reactor"],
+            vec![sym("call-void"), "rt_acr_lib_free_sched"],
+            vec![sym("ret"), 0]
+        ],
+        vec![
+            sym("routine"),
+            "rt_acr_lib_live_p",
+            None,
+            sym("->"),
+            vec![sym("i64")],
+            vec![sym("attrs"), sym("noguard"), sym("no-tc")],
+            vec![
+                sym("let"),
+                vec![
+                    vec![sym("bk"), sym("i64"), vec![sym("sym-addr"), "rt_peer_buckets"]],
+                    vec![sym("b"), sym("i64"), 0]
+                ],
+                vec![
+                    sym("if"),
+                    vec![
+                        sym("!="),
+                        vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_lib_thr_n"]], 0],
+                        0
+                    ],
+                    vec![sym("ret"), 1]
+                ],
+                vec![
+                    sym("if"),
+                    vec![
+                        sym("!="),
+                        vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_inited"]], 0],
+                        0
+                    ],
+                    vec![sym("ret"), 1]
+                ],
+                vec![
+                    sym("if"),
+                    vec![
+                        sym("!="),
+                        vec![
+                            sym("load-acq"),
+                            sym("i64"),
+                            vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_reactor_inited"]],
+                            0
+                        ],
+                        0
+                    ],
+                    vec![sym("ret"), 1]
+                ],
+                vec![
+                    sym("if"),
+                    vec![
+                        sym("!="),
+                        vec![
+                            sym("load-acq"),
+                            sym("i64"),
+                            vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_ctrl_inited"]],
+                            0
+                        ],
+                        0
+                    ],
+                    vec![sym("ret"), 1]
+                ],
+                vec![
+                    sym("if"),
+                    vec![
+                        sym("!="),
+                        vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_dio_inited"]], 0],
+                        0
+                    ],
+                    vec![sym("ret"), 1]
+                ],
+                vec![
+                    sym("if"),
+                    vec![
+                        sym("!="),
+                        vec![
+                            sym("load-acq"),
+                            sym("i64"),
+                            vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_dio_fast_inited"]],
+                            0
+                        ],
+                        0
+                    ],
+                    vec![sym("ret"), 1]
+                ],
+                vec![
+                    sym("if"),
+                    vec![
+                        sym("!="),
+                        vec![
+                            sym("load-acq"),
+                            sym("i64"),
+                            vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_node_listen_claimed"]],
+                            0
+                        ],
+                        0
+                    ],
+                    vec![sym("ret"), 1]
+                ],
+                vec![
+                    sym("while"),
+                    vec![sym("<"), sym("b"), 256],
+                    vec![
+                        sym("if"),
+                        vec![
+                            sym("!="),
+                            vec![
+                                sym("load-acq"),
+                                sym("i64"),
+                                vec![sym("i64->ptr"), vec![sym("+"), sym("bk"), vec![sym("shl"), sym("b"), 3]]],
+                                0
+                            ],
+                            0
+                        ],
+                        vec![sym("ret"), 1]
+                    ],
+                    vec![sym("set!"), sym("b"), vec![sym("+"), sym("b"), 1]]
+                ],
+                vec![sym("ret"), 0]
+            ]
+        ],
+        vec![
+            sym("routine"),
+            "rt_acr_lib_init_rollback",
+            vec![vec![sym("itc"), sym("i64")]],
+            sym("->"),
+            vec![sym("i64")],
+            vec![sym("attrs"), sym("noguard"), sym("no-tc")],
+            vec![
+                sym("impl"),
+                vec![
+                    sym("acr-lib"),
+                    vec![sym("if"), vec![sym("!="), vec![sym("call"), "rt_acr_lib_teardown"], 0], vec![sym("ret"), -3]],
+                    vec![
+                        sym("if"),
+                        vec![sym("!="), sym("itc"), 0],
+                        vec![sym("call-void"), "rt_lib_tc_free", sym("itc")]
+                    ],
+                    vec![sym("call-void"), "rt_lib_release_globals"],
+                    vec![sym("ret"), -1]
+                ],
+                vec![sym("portable"), vec![sym("ret"), -1]]
+            ]
+        ],
+        vec![
+            sym("routine"),
+            "rt_acr_lib_shutdown_poisoned",
+            None,
+            sym("->"),
+            vec![sym("i64")],
+            vec![sym("attrs"), sym("noguard"), sym("no-tc")],
+            vec![
+                sym("store-rel"),
+                sym("i64"),
+                vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_lib_init_state"]],
+                0,
+                4
+            ],
+            vec![sym("call-void"), "rt_lib_lock_release"],
+            vec![
+                sym("let"),
+                vec![vec![sym("rc"), sym("i64"), vec![sym("call"), "rt_acr_lib_teardown"]]],
+                vec![sym("call-void"), "rt_lib_lock_acquire"],
+                vec![
+                    sym("store-rel"),
+                    sym("i64"),
+                    vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_lib_init_state"]],
+                    0,
+                    -3
+                ],
+                vec![sym("call-void"), "rt_lib_lock_release"],
+                vec![sym("if"), vec![sym("!="), sym("rc"), 0], vec![sym("ret"), -1]],
+                vec![sym("tailcall"), "rt_lib_shutdown"]
+            ]
         ],
         vec![
             sym("routine"),
@@ -2026,10 +2223,17 @@ fn xa_acr_lib_gate_routines() -> Val {
                         ],
                         vec![
                             sym("if"),
+                            vec![sym("=="), sym("st"), -3],
+                            vec![sym("tailcall"), "rt_acr_lib_shutdown_poisoned"]
+                        ],
+                        vec![
+                            sym("if"),
                             vec![sym("!="), sym("st"), 1],
                             vec![
-                                sym("progn"),
+                                sym("let"),
+                                vec![vec![sym("live"), sym("i64"), vec![sym("call"), "rt_acr_lib_live_p"]]],
                                 vec![sym("call-void"), "rt_lib_lock_release"],
+                                vec![sym("if"), vec![sym("!="), sym("live"), 0], vec![sym("ret"), -1]],
                                 vec![sym("tailcall"), "rt_lib_shutdown"]
                             ]
                         ],
@@ -2068,41 +2272,16 @@ fn xa_acr_lib_gate_routines() -> Val {
                             vec![sym("ret"), -1]
                         ]
                     ],
+                    vec![sym("if"), vec![sym("!="), vec![sym("call"), "rt_acr_lib_teardown"], 0], vec![sym("ret"), -1]],
+                    vec![sym("call-void"), "rt_lib_lock_acquire"],
                     vec![
                         sym("if"),
-                        vec![sym("!="), vec![sym("call"), "rt_acr_lib_stop_threads"], 0],
-                        vec![sym("ret"), -1]
-                    ],
-                    vec![sym("call-void"), "rt_acr_lib_free_reactor"],
-                    vec![sym("call-void"), "rt_acr_lib_free_sched"],
-                    vec![
-                        sym("let"),
-                        vec![vec![sym("src"), sym("i64"), vec![sym("call"), "rt_lib_stop_threads"]]],
-                        vec![sym("call-void"), "rt_lib_lock_acquire"],
                         vec![
-                            sym("if"),
-                            vec![
-                                sym("or"),
-                                vec![sym("!="), sym("src"), 0],
-                                vec![
-                                    sym("!="),
-                                    vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_lib_tc_count"]], 0],
-                                    0
-                                ]
-                            ],
-                            vec![
-                                sym("progn"),
-                                vec![
-                                    sym("store-rel"),
-                                    sym("i64"),
-                                    vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_lib_init_state"]],
-                                    0,
-                                    1
-                                ],
-                                vec![sym("call-void"), "rt_lib_lock_release"],
-                                vec![sym("ret"), -1]
-                            ]
-                        ]
+                            sym("!="),
+                            vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_lib_tc_count"]], 0],
+                            0
+                        ],
+                        vec![sym("progn"), vec![sym("call-void"), "rt_lib_lock_release"], vec![sym("ret"), -1]]
                     ],
                     vec![
                         sym("store-rel"),
@@ -2133,7 +2312,10 @@ pub fn xa_acr_lib_forms() -> Val {
         xa_acr_lib_thread_routines(),
         xa_append_fast(
             xa_acr_lib_stop_routines(),
-            xa_append_fast(xa_acr_lib_free_routines(), xa_acr_lib_gate_routines())
+            xa_append_fast(
+                xa_acr_lib_free_routines(),
+                xa_append_fast(xa_acr_lib_gate_routines(), xa_acr_lib_shutdown_routines())
+            )
         )
     )
 }
@@ -2153,6 +2335,10 @@ pub fn xa_acr_lib_expected_sigs() -> Val {
         vec!["rt_acr_lib_free_sched", None, None],
         vec!["rt_acr_lib_reset_sched", None, None],
         vec!["rt_acr_lib_precheck", None, vec!["i64"]],
+        vec!["rt_acr_lib_teardown", None, vec!["i64"]],
+        vec!["rt_acr_lib_live_p", None, vec!["i64"]],
+        vec!["rt_acr_lib_init_rollback", vec!["i64"], vec!["i64"]],
+        vec!["rt_acr_lib_shutdown_poisoned", None, vec!["i64"]],
         vec!["rt_acr_lib_shutdown", None, vec!["i64"]]
     ]
 }
@@ -2176,12 +2362,23 @@ pub fn xa_acr_lib_td(td: Val, lib_p: Val) -> Val {
     }
 }
 
-/// Optional-routine shake roots of a library: the shutdown gate and the joinable spawn wrapper.
+/// Optional-routine shake roots of a library: the shutdown gate, the failed-init rollback and the joinable spawn wrapper.
 pub fn xa_acr_lib_user_refs(lib_p: Val, refs: Val) -> Val {
     if al_truthy(lib_p) {
-        cons("rt_acr_lib_shutdown", cons("rt_acr_lib_spawn_tc", refs))
+        cons("rt_acr_lib_shutdown", cons("rt_acr_lib_init_rollback", cons("rt_acr_lib_spawn_tc", refs)))
     } else {
         refs
+    }
+}
+
+/// Library stock-runtime label map: adds the optional rt_acr_lib_init_rollback label from lbls so the acr-lib arm of the
+/// stock rt_lib_init_rollback reaches it (an added key, so no stock routine is renamed).
+pub fn xa_acr_lib_rt_lbls(lib_p: Val, lbls: Val, rt_lbls: Val) -> Val {
+    let h = (if al_truthy(lib_p) { lbls.get("rt_acr_lib_init_rollback") } else { None });
+    if h.is_none() {
+        rt_lbls
+    } else {
+        xa_sb_put("rt_acr_lib_init_rollback", h, rt_lbls)
     }
 }
 
@@ -2336,7 +2533,7 @@ pub fn xa_acr_compile_x64_obj_td(forms: Val, td: Val, o2_p: Val, preempt_p: Val,
             let extra_roots = xa_append_fast(u_refs, xa_obj_rt_roots_for(cmod0c, lib_p, has_ffi, bclo_flbls));
             let rt_pr = xa_air_rt_shaken_mod_and_lbl_map_opts(td1, None, extra_roots, None);
             let rt_mod = head(rt_pr);
-            let rt_lbl_map = tail(rt_pr);
+            let rt_lbl_map = xa_acr_lib_rt_lbls(lib_p, merged_lbls, tail(rt_pr));
             let bclo_refs3 = xa_air_m4b_merge_bclos(bclo_refs2, xa_air_rt_collect_bclo_refs(rt_mod, cmod0c));
             let rt_mod_data = xa_air_mod_data(rt_mod);
             let rt_dm = xa_air_build_data_map_loop(rt_mod_data, HashMap::new());

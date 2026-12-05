@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 49 fns, 0 structs | 11 effectful]
+% [Alien pure view (erlang) | 51 fns, 0 structs | 11 effectful]
 -module(alien_mod).
--export([xa_acr_c_par_compile_user_chunk/1, xa_acr_c_drop_dio_epoll_forms/2, xa_acr_c_drop_dio_epoll_sigs/2, xa_acr_lib_forms/0, xa_acr_lib_expected_sigs/0, xa_acr_lib_td/2, xa_acr_lib_user_refs/2, xa_acr_lib_lbls/2, xa_acr_all_bclo_fn_lbls/1, xa_acr_lib_shutdown_gate_x64/2, xa_acr_compile_x64_obj_td/7, xa_acr_compile_x64_obj_cli/0, xa_acr_obj_write_outputs/3, xa_acr_compile_elf_packed/1, xa_acr_compile_elf_o2_packed/1, xa_acr_compile_elf_coop_packed/1, xa_acr_c_quad_after_p/3, xa_acr_selftest_frame_guard/0, xa_acr_selftest_x64_android/0, xa_acr_selftest_all/0]).
+-export([xa_acr_c_par_compile_user_chunk/1, xa_acr_c_drop_dio_epoll_forms/2, xa_acr_c_drop_dio_epoll_sigs/2, xa_acr_lib_forms/0, xa_acr_lib_expected_sigs/0, xa_acr_lib_td/2, xa_acr_lib_user_refs/2, xa_acr_lib_rt_lbls/3, xa_acr_lib_lbls/2, xa_acr_all_bclo_fn_lbls/1, xa_acr_lib_shutdown_gate_x64/2, xa_acr_compile_x64_obj_td/7, xa_acr_compile_x64_obj_cli/0, xa_acr_obj_write_outputs/3, xa_acr_compile_elf_packed/1, xa_acr_compile_elf_o2_packed/1, xa_acr_compile_elf_coop_packed/1, xa_acr_c_quad_after_p/3, xa_acr_selftest_frame_guard/0, xa_acr_selftest_x64_android/0, xa_acr_selftest_all/0]).
 
 %% Verify lowered SSA argument types match the exact expected native ABI parameter types.
 % local
@@ -1270,7 +1270,7 @@ xa_acr_lib_free_routines() ->
         ]
     ].
 
-%% Return the --acr --lib lifecycle routines: allocator reset, shutdown preconditions and the shutdown gate.
+%% Return the --acr --lib lifecycle routines: allocator reset and the shutdown preconditions.
 % local
 xa_acr_lib_gate_routines() ->
     [
@@ -1350,6 +1350,94 @@ xa_acr_lib_gate_routines() ->
                 ],
                 [ret, 0]
             ]
+        ]
+    ].
+
+%% Return the --acr --lib teardown driver, liveness probe, failed-init rollback and the alien_lib_shutdown gate.
+% local
+xa_acr_lib_shutdown_routines() ->
+    [
+        [
+            routine,
+            "rt_acr_lib_teardown",
+            nil,
+            '->',
+            [i64],
+            [attrs, noguard, 'no-tc'],
+            ['if', ['!=', [call, "rt_acr_lib_precheck"], 0], [ret, -1]],
+            ['if', ['!=', [call, "rt_acr_lib_stop_threads"], 0], [ret, -1]],
+            ['if', ['!=', [call, "rt_lib_stop_threads"], 0], [ret, -1]],
+            ['call-void', "rt_acr_lib_free_reactor"],
+            ['call-void', "rt_acr_lib_free_sched"],
+            [ret, 0]
+        ],
+        [
+            routine,
+            "rt_acr_lib_live_p",
+            nil,
+            '->',
+            [i64],
+            [attrs, noguard, 'no-tc'],
+            [
+                'let',
+                [[bk, i64, ['sym-addr', "rt_peer_buckets"]], [b, i64, 0]],
+                ['if', ['!=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_lib_thr_n"]], 0], 0], [ret, 1]],
+                ['if', ['!=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_inited"]], 0], 0], [ret, 1]],
+                ['if', ['!=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_reactor_inited"]], 0], 0], [ret, 1]],
+                ['if', ['!=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_ctrl_inited"]], 0], 0], [ret, 1]],
+                ['if', ['!=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_dio_inited"]], 0], 0], [ret, 1]],
+                ['if', ['!=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_dio_fast_inited"]], 0], 0], [ret, 1]],
+                [
+                    'if',
+                    ['!=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_node_listen_claimed"]], 0], 0],
+                    [ret, 1]
+                ],
+                [
+                    while,
+                    ['<', b, 256],
+                    ['if', ['!=', ['load-acq', i64, ['i64->ptr', ['+', bk, [shl, b, 3]]], 0], 0], [ret, 1]],
+                    ['set!', b, ['+', b, 1]]
+                ],
+                [ret, 0]
+            ]
+        ],
+        [
+            routine,
+            "rt_acr_lib_init_rollback",
+            [[itc, i64]],
+            '->',
+            [i64],
+            [attrs, noguard, 'no-tc'],
+            [
+                impl,
+                [
+                    'acr-lib',
+                    ['if', ['!=', [call, "rt_acr_lib_teardown"], 0], [ret, -3]],
+                    ['if', ['!=', itc, 0], ['call-void', "rt_lib_tc_free", itc]],
+                    ['call-void', "rt_lib_release_globals"],
+                    [ret, -1]
+                ],
+                [portable, [ret, -1]]
+            ]
+        ],
+        [
+            routine,
+            "rt_acr_lib_shutdown_poisoned",
+            nil,
+            '->',
+            [i64],
+            [attrs, noguard, 'no-tc'],
+            ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_lib_init_state"]], 0, 4],
+            ['call-void', "rt_lib_lock_release"],
+            [
+                'let',
+                [[rc, i64, [call, "rt_acr_lib_teardown"]]],
+                ['call-void', "rt_lib_lock_acquire"],
+                ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_lib_init_state"]], 0, -3],
+                ['call-void', "rt_lib_lock_release"],
+                ['if', ['!=', rc, 0], [ret, -1]],
+                [tailcall, "rt_lib_shutdown"]
+            ]
         ],
         [
             routine,
@@ -1366,7 +1454,18 @@ xa_acr_lib_gate_routines() ->
                     [
                         'let',
                         [[st, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_lib_init_state"]], 0]]],
-                        ['if', ['!=', st, 1], [progn, ['call-void', "rt_lib_lock_release"], [tailcall, "rt_lib_shutdown"]]],
+                        ['if', ['==', st, -3], [tailcall, "rt_acr_lib_shutdown_poisoned"]],
+                        [
+                            'if',
+                            ['!=', st, 1],
+                            [
+                                'let',
+                                [[live, i64, [call, "rt_acr_lib_live_p"]]],
+                                ['call-void', "rt_lib_lock_release"],
+                                ['if', ['!=', live, 0], [ret, -1]],
+                                [tailcall, "rt_lib_shutdown"]
+                            ]
+                        ],
                         [
                             'if',
                             ['!=', [load, i64, ['i64->ptr', ['sym-addr', "rt_lib_tc_count"]], 0], 0],
@@ -1386,23 +1485,12 @@ xa_acr_lib_gate_routines() ->
                             [ret, -1]
                         ]
                     ],
-                    ['if', ['!=', [call, "rt_acr_lib_stop_threads"], 0], [ret, -1]],
-                    ['call-void', "rt_acr_lib_free_reactor"],
-                    ['call-void', "rt_acr_lib_free_sched"],
+                    ['if', ['!=', [call, "rt_acr_lib_teardown"], 0], [ret, -1]],
+                    ['call-void', "rt_lib_lock_acquire"],
                     [
-                        'let',
-                        [[src, i64, [call, "rt_lib_stop_threads"]]],
-                        ['call-void', "rt_lib_lock_acquire"],
-                        [
-                            'if',
-                            ['or', ['!=', src, 0], ['!=', [load, i64, ['i64->ptr', ['sym-addr', "rt_lib_tc_count"]], 0], 0]],
-                            [
-                                progn,
-                                ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_lib_init_state"]], 0, 1],
-                                ['call-void', "rt_lib_lock_release"],
-                                [ret, -1]
-                            ]
-                        ]
+                        'if',
+                        ['!=', [load, i64, ['i64->ptr', ['sym-addr', "rt_lib_tc_count"]], 0], 0],
+                        [progn, ['call-void', "rt_lib_lock_release"], [ret, -1]]
                     ],
                     ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_lib_init_state"]], 0, -2],
                     [
@@ -1426,7 +1514,10 @@ xa_acr_lib_forms() ->
         xa_acr_lib_thread_routines(),
         xa_append_fast(
             xa_acr_lib_stop_routines(),
-            xa_append_fast(xa_acr_lib_free_routines(), xa_acr_lib_gate_routines())
+            xa_append_fast(
+                xa_acr_lib_free_routines(),
+                xa_append_fast(xa_acr_lib_gate_routines(), xa_acr_lib_shutdown_routines())
+            )
         )
     ).
 
@@ -1445,6 +1536,10 @@ xa_acr_lib_expected_sigs() ->
         ["rt_acr_lib_free_sched", nil, nil],
         ["rt_acr_lib_reset_sched", nil, nil],
         ["rt_acr_lib_precheck", nil, ["i64"]],
+        ["rt_acr_lib_teardown", nil, ["i64"]],
+        ["rt_acr_lib_live_p", nil, ["i64"]],
+        ["rt_acr_lib_init_rollback", ["i64"], ["i64"]],
+        ["rt_acr_lib_shutdown_poisoned", nil, ["i64"]],
         ["rt_acr_lib_shutdown", nil, ["i64"]]
     ].
 
@@ -1475,11 +1570,23 @@ xa_acr_lib_td(Td, LibP) ->
             ]
     end.
 
-%% Optional-routine shake roots of a library: the shutdown gate and the joinable spawn wrapper.
+%% Optional-routine shake roots of a library: the shutdown gate, the failed-init rollback and the joinable spawn wrapper.
 xa_acr_lib_user_refs(LibP, Refs) ->
     case al_truthy(LibP) of
-        true -> ["rt_acr_lib_shutdown" | al_cons("rt_acr_lib_spawn_tc", Refs)];
+        true -> ["rt_acr_lib_shutdown" | ["rt_acr_lib_init_rollback" | al_cons("rt_acr_lib_spawn_tc", Refs)]];
         false -> Refs
+    end.
+
+%% Library stock-runtime label map: adds the optional rt_acr_lib_init_rollback label from lbls so the acr-lib arm of the
+%% stock rt_lib_init_rollback reaches it (an added key, so no stock routine is renamed).
+xa_acr_lib_rt_lbls(LibP, Lbls, RtLbls) ->
+    H = case al_truthy(LibP) of
+        true -> maps:get("rt_acr_lib_init_rollback", Lbls, nil);
+        false -> nil
+    end,
+    case (H =:= nil orelse H =:= []) of
+        true -> RtLbls;
+        false -> xa_sb_put("rt_acr_lib_init_rollback", H, RtLbls)
     end.
 
 %% Library ACR label map: ACR calls of rt_pal_thread_spawn_tc start recorded joinable threads via rt_acr_lib_spawn_tc.
@@ -1653,7 +1760,7 @@ xa_acr_compile_x64_obj_td(Forms, Td, O2P, PreemptP, LibP, LibPfx, NurseryBytes) 
                     ExtraRoots = xa_append_fast(URefs, xa_obj_rt_roots_for(Cmod0c, LibP, HasFfi, BcloFlbls)),
                     RtPr = xa_air_rt_shaken_mod_and_lbl_map_opts(Td1, nil, ExtraRoots, nil),
                     RtMod = al_car(RtPr),
-                    RtLblMap = al_cdr(RtPr),
+                    RtLblMap = xa_acr_lib_rt_lbls(LibP, MergedLbls, al_cdr(RtPr)),
                     BcloRefs3 = xa_air_m4b_merge_bclos(BcloRefs2, xa_air_rt_collect_bclo_refs(RtMod, Cmod0c)),
                     RtModData = xa_air_mod_data(RtMod),
                     RtDm = xa_air_build_data_map_loop(RtModData, #{}),
