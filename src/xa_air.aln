@@ -2599,13 +2599,76 @@
 (def xa-air-print-fn (fn)
   (xa-join-rev (xa-air-fmt-fn-into fn nil)))
 
+;; Renders an f64 data atom, spelling +-inf as the reader literals 1e999/-1e999 (format-sexp's inf/-inf re-read
+;; as symbols, so `(data .. f64 inf)` or a quoted `(1.5 inf)` would come back as a symbol, not a float).
+(def xa-air-fmt-payload-f64 (x)
+  (let ((s (xa-std-format-sexp x)))
+    (cond
+      ((equal s "inf") "1e999")
+      ((equal s "-inf") "-1e999")
+      (t s))))
+
+;; True when a data payload holds an infinite f64 anywhere in its pair/vector tree (explicit stack, no recursion).
+(def xa-air-payload-inf-loop (stk)
+  (if (null stk)
+    nil
+    (let ((x (car stk))
+          (rem (cdr stk)))
+      (cond
+        ((f64p x)
+         (if (equal (xa-air-fmt-payload-f64 x) (xa-std-format-sexp x)) (xa-air-payload-inf-loop rem) t))
+        ((pairp x) (xa-air-payload-inf-loop (cons (car x) (cons (cdr x) rem))))
+        ((vecp x) (xa-air-payload-inf-loop (xa-air-fmt-vec-items x (fx- (vec-len x) 1) rem nil)))
+        (t (xa-air-payload-inf-loop rem))))))
+
+;; Pushes the print items of list `x` (elements, " " separators, a " . " dotted tail and ")") in order onto `rem`;
+;; items are `(0 . value)` to print or `(1 . text)` to emit verbatim.
+(def xa-air-fmt-list-items (x first racc rem)
+  (cond
+    ((null x) (xa-rev-prepend (cons (cons 1 ")") racc) rem))
+    ((pairp x)
+     (xa-air-fmt-list-items (cdr x) nil (cons (cons 0 (car x)) (if first racc (cons (cons 1 " ") racc))) rem))
+    (t (xa-rev-prepend (cons (cons 1 ")") (cons (cons 0 x) (cons (cons 1 " . ") racc))) rem))))
+
+;; Pushes vector elements i..0 ahead of `rem` so they print left to right, wrapping them as print items when
+;; `wrap` (and as bare values for the infinity scan otherwise).
+(def xa-air-fmt-vec-items (v i rem wrap)
+  (if (fx< i 0)
+    rem
+    (let ((it (if wrap (cons 0 (vec-ref v i)) (vec-ref v i))))
+      (xa-air-fmt-vec-items v (fx- i 1)
+        (if (or (not wrap) (fx= i (fx- (vec-len v) 1))) (cons it rem) (cons it (cons (cons 1 " ") rem)))
+        wrap))))
+
+;; Prints a payload carrying infinite f64 atoms like format-sexp, but with the round-trippable 1e999/-1e999.
+(def xa-air-fmt-payload-loop (stk acc)
+  (if (null stk)
+    (xa-join-rev acc)
+    (let* ((it (car stk))
+           (rem (cdr stk))
+           (x (cdr it)))
+      (cond
+        ((fx= (car it) 1) (xa-air-fmt-payload-loop rem (cons x acc)))
+        ((pairp x) (xa-air-fmt-payload-loop (xa-air-fmt-list-items x t nil rem) (cons "(" acc)))
+        ((vecp x)
+         (xa-air-fmt-payload-loop (xa-air-fmt-vec-items x (fx- (vec-len x) 1) (cons (cons 1 ")") rem) t)
+           (cons "#(" acc)))
+        ((f64p x) (xa-air-fmt-payload-loop rem (cons (xa-air-fmt-payload-f64 x) acc)))
+        (t (xa-air-fmt-payload-loop rem (cons (xa-std-format-sexp x) acc)))))))
+
+;; Renders a (data ...) payload: format-sexp unless it holds +-inf, which must print as reader float literals.
+(def xa-air-fmt-data-payload (p)
+  (if (xa-air-payload-inf-loop (list p))
+    (xa-air-fmt-payload-loop (list (cons 0 p)) nil)
+    (xa-std-format-sexp p)))
+
 ;; Appends all formatted (data ...) declarations of a module onto a reversed string accumulator.
 (def xa-air-fmt-mod-data (ds acc)
   (if (null ds)
     acc
     (let* ((d (car ds))
            (line (xa-cat5 "  (data " (xa-air-sym-repr (nth 0 d)) " " (xa-air-sym-repr (nth 1 d))
-                   (cat " " (cat (xa-std-format-sexp (nth 2 d)) ")")))))
+                   (cat " " (cat (xa-air-fmt-data-payload (nth 2 d)) ")")))))
       (xa-air-fmt-mod-data (cdr ds) (cons line (cons "\n" acc))))))
 
 ;; Appends all formatted (func ...) definitions of a module onto a reversed string accumulator.

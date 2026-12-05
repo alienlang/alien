@@ -4518,14 +4518,17 @@
                          (6 (xa-enc-jccs-raw (nth 1 ins) lbl pos text-m bytes-acc))
                          (else (xa-enc-jmps-raw-to lbl pos text-m bytes-acc)))))
                (xa-obj-x64-pass2-code (cdr insts) (fx+ pos sz) text-m data-m bss-m ext-m nb rels-acc)))))
-        ((15 16 17) ;; lea-rip, mov-rrip, mov-ripr -> x64-pc32
+        ((15 16 17) ;; lea-rip, mov-rrip, mov-ripr -> x64-pc32 (numeric function-local labels resolve in place)
          (let* ((lbl (if (fx= op 17) (nth 1 ins) (nth 2 ins)))
                 (r (if (fx= op 17) (nth 2 ins) (nth 1 ins)))
-                (opc (case op (15 141) (16 139) (else 137)))
-                (skind (xa-obj-x64-classify-lbl lbl text-m data-m bss-m ext-m))
-                (nb (cons (xa-pk3-u32 (xa-rex-w1 (xa-reg-hi r) 0) opc (xa-modrm 0 (xa-reg-lo r) 5) 0) bytes-acc))
-                (nr (cons (list (fx+ pos 3) 'x64-pc32 skind lbl 0 (fx+ pos 7)) rels-acc)))
-           (xa-obj-x64-pass2-code (cdr insts) (fx+ pos sz) text-m data-m bss-m ext-m nb nr)))
+                (opc (case op (15 141) (16 139) (else 137))))
+           (if (and (numberp lbl) (has text-m lbl))
+             (xa-obj-x64-pass2-code (cdr insts) (fx+ pos sz) text-m data-m bss-m ext-m
+               (xa-enc-ripop-dst opc r lbl (get text-m lbl) pos bytes-acc) rels-acc)
+             (let* ((skind (xa-obj-x64-classify-lbl lbl text-m data-m bss-m ext-m))
+                    (nb (cons (xa-pk3-u32 (xa-rex-w1 (xa-reg-hi r) 0) opc (xa-modrm 0 (xa-reg-lo r) 5) 0) bytes-acc))
+                    (nr (cons (list (fx+ pos 3) 'x64-pc32 skind lbl 0 (fx+ pos 7)) rels-acc)))
+               (xa-obj-x64-pass2-code (cdr insts) (fx+ pos sz) text-m data-m bss-m ext-m nb nr)))))
         (47 (error (cat "xa-emit-x64-obj-bundle: quad-label (op 47) is not permitted in .text: " (str (nth 1 ins)))))
         (else
          (xa-obj-x64-pass2-code (cdr insts) (fx+ pos sz) text-m data-m bss-m ext-m

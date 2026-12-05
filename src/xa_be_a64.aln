@@ -1667,14 +1667,74 @@
                     (t (error (cat "xa-be-a64-emit-obj-bundle: global symbol not defined: " (str lname)))))))
            (xa-be-a64-obj-resolve-globals (cdr gdefs) text-lbls data-lbls bss-lbls (cons sym acc))))))))
 
+;; Encode `ADR rd, #delta` (PC-relative, +-1 MiB): the in-section address form for a relocatable .o, where a
+;; numeric function-local label (a block or handler label, never a symbol) cannot be the target of a relocation.
+(def xa-be-a64-obj-adr-word (rd delta)
+  (let* ((imm (xa-be-a64-chk-s delta -1048576 1048575 "adr imm21 (function-local label)"))
+         (immlo (fxand imm 3))
+         (immhi (fxand (fxshr imm 2) 524287)))
+    (xa-be-a64-u32
+      (fxor 268435456 (fxor (fxshl immlo 29) (fxor (fxshl immhi 5) (xa-be-a64-chk-reg31 rd "adr rd")))))))
+
+;; Return `(w0 . w1)` for an 8-byte `adr*`/`adrp*` label op whose target is a numeric function-local .text label
+;; (`ADR` to the target plus addend, then NOP, LDR or STR through that address), or nil for symbol targets.
+(def xa-be-a64-obj-local-adr-pair (op form pos text-lbls)
+  (let ((lbl (if (or (eq op 'adr-str-x) (eq op 'adr-str-w) (eq op 'adr-str-h) (eq op 'adr-str-b) (eq op 'adrp-str-lbl))
+               (nth 3 form)
+               (nth 2 form))))
+    (if (or (not (numberp lbl)) (null text-lbls) (not (has text-lbls lbl)))
+      nil
+      (let ((tgt (xa-be-a64-lookup-lbl lbl text-lbls nil))
+            (n (xa-list-len form)))
+        (case op
+          ((adr-lbl adrp-lbl adr-lbl-add adrp-add-lbl)
+           (let ((addend (if (fx>= n 4) (nth 3 form) 0)))
+             (cons (xa-be-a64-obj-adr-word (nth 1 form) (fx- (fx+ tgt addend) pos)) 3573751839)))
+          ((adr-ldr-x adr-ldr-w adr-ldr-h adr-ldr-b adrp-ldr-lbl)
+           (let* ((rt (xa-be-a64-chk-reg31 (nth 1 form) "adr-ldr rt"))
+                  (width (cond
+                           ((eq op 'adr-ldr-w) 32)
+                           ((eq op 'adr-ldr-h) 16)
+                           ((eq op 'adr-ldr-b) 8)
+                           ((and (eq op 'adrp-ldr-lbl) (fx>= n 4)) (nth 3 form))
+                           (t 64)))
+                  (addend (if (and (eq op 'adrp-ldr-lbl) (fx>= n 5)) (nth 4 form) 0))
+                  (li (xa-be-a64-obj-ldst-info nil width)))
+             (cons (xa-be-a64-obj-adr-word rt (fx- (fx+ tgt addend) pos))
+               (xa-be-a64-ldst-scaled-word (car li) rt rt 0 (fxshr width 3)))))
+          (else
+           (let* ((rt (xa-be-a64-chk-reg31 (nth 1 form) "adr-str rt"))
+                  (rd (xa-be-a64-chk-reg31 (nth 2 form) "adr-str rd"))
+                  (width (cond
+                           ((eq op 'adr-str-w) 32)
+                           ((eq op 'adr-str-h) 16)
+                           ((eq op 'adr-str-b) 8)
+                           ((and (eq op 'adrp-str-lbl) (fx>= n 5)) (nth 4 form))
+                           (t 64)))
+                  (addend (if (and (eq op 'adrp-str-lbl) (fx>= n 6)) (nth 5 form) 0))
+                  (li (xa-be-a64-obj-ldst-info t width)))
+             (cons (xa-be-a64-obj-adr-word rd (fx- (fx+ tgt addend) pos))
+               (xa-be-a64-ldst-scaled-word (car li) rt rd 0 (fxshr width 3))))))))))
+
 ;; Encode relocatable .text forms, resolving intra-.text branches directly and collecting relocations.
 (def xa-be-a64-obj-encode-code (forms pos text-lbls data-lbls bss-lbls ext-set apple-p bytes-acc trels-acc exts-acc)
   (if (null forms)
     (list (reverse bytes-acc) (reverse trels-acc) (reverse exts-acc))
     (let* ((form (car forms))
-           (op (car form)))
-      (if (and apple-p (eq op 'svc))
-        (error "Apple targets forbid raw Linux svc instruction")
+           (op (car form))
+           (lpair (if (or (eq op 'adr-lbl) (eq op 'adrp-lbl) (eq op 'adr-lbl-add) (eq op 'adrp-add-lbl)
+                          (eq op 'adr-ldr-x) (eq op 'adr-ldr-w) (eq op 'adr-ldr-h) (eq op 'adr-ldr-b)
+                          (eq op 'adrp-ldr-lbl) (eq op 'adr-str-x) (eq op 'adr-str-w) (eq op 'adr-str-h)
+                          (eq op 'adr-str-b) (eq op 'adrp-str-lbl))
+                    (xa-be-a64-obj-local-adr-pair op form pos text-lbls)
+                    nil)))
+      (cond
+        ((and apple-p (eq op 'svc))
+         (error "Apple targets forbid raw Linux svc instruction"))
+        ((not (null lpair))
+         (xa-be-a64-obj-encode-code (cdr forms) (fx+ pos 8) text-lbls data-lbls bss-lbls ext-set apple-p
+           (xa-be-a64-obj-push-u32 (cdr lpair) (xa-be-a64-obj-push-u32 (car lpair) bytes-acc)) trels-acc exts-acc))
+        (t
         (case op
           (lbl
            (xa-be-a64-obj-encode-code (cdr forms) pos text-lbls data-lbls bss-lbls ext-set apple-p
@@ -1779,7 +1839,7 @@
           (else
            (let ((w (xa-be-a64-inst-word form pos text-lbls)))
              (xa-be-a64-obj-encode-code (cdr forms) (fx+ pos 4) text-lbls data-lbls bss-lbls ext-set apple-p
-               (xa-be-a64-obj-push-u32 w bytes-acc) trels-acc exts-acc))))))))
+               (xa-be-a64-obj-push-u32 w bytes-acc) trels-acc exts-acc)))))))))
 
 ;; Encode relocatable .data forms into bytes and collect 64-bit pointer relocations for u64-lbl/addr.
 (def xa-be-a64-obj-encode-data (forms pos text-lbls data-lbls bss-lbls ext-set bytes-acc drels-acc)

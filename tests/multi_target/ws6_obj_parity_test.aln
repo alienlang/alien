@@ -1,0 +1,182 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/ws6_obj_parity_test.aln -- Static ELF vs --out-obj parity on x86-64 and AArch64 (BigInt
+;;; literal roots, catch-return block labels, Wave-T9A &rest lambdas, runtime-first f64 quote init, (arch-id) under
+;;; target descriptors) plus compiler unit checks for numeric-label .o encoding and the AIR +-inf data printer.
+;;; Usage: [BUILD=build] [ALIEN_A64_CC="<aarch64 cc command>"] [ALIEN_A64_SYSROOT=<dir>] \
+;;;        ./tests/multi_target/ws6_obj_parity_test.aln
+
+(import exp.str :as s)
+(import exp.sh :as sh)
+
+;; Return a non-empty environment variable value or fallback when unset or empty.
+(def- env-nonempty ((name str) (fallback any)) -> any !exec
+  (let ((v (sh/getenv name)))
+    (if (and (stringp v) (fx> (len v) 0)) v fallback)))
+
+;; Print [PASS] or [FAIL] for one named check and return the updated failure count.
+(def- chk ((ok any) (label str) (fail i64)) -> i64 !io
+  (if ok
+    (progn (print (cat "[PASS] " label)) fail)
+    (progn (print (cat "[FAIL] " label)) (fx+ fail 1))))
+
+;; Print a [SKIP] line naming the check and the missing tool, leaving the failure count unchanged.
+(def- skip ((label str) (tool str) (fail i64)) -> i64 !io
+  (progn (print (cat "[SKIP] " label ": " tool " not found")) fail))
+
+;; Probe program: every part once broke an --out-obj / --link-exe build while the static ELF build passed (BigInt
+;; literal -> undefined rt_cstr_to_num, catch-return -> numeric block label crash, direct &rest lambda -> arity error,
+;; 17-digit f64 constants -> init-order segfault, AArch64 readdir/append-file O_* flags from the x86-64 arch-id).
+(def- probe-src () -> str
+  (cat
+    "(def p-big ((k i64)) -> any (+ k 18446744073709551615))\n"
+    "(def p-catch () !try\n"
+    "  (list (catch-return (return-val 5))\n"
+    "        (catch-return (let ((r (xa-try (lambda () (catch-return (return-val 5)))))) (return-val 9)))))\n"
+    "(def p-rest ()\n"
+    "  (let ((f (lambda (&rest xs) (len xs))))\n"
+    "    (list ((lambda (&rest xs) (len xs)) 1 2 3) (f 1 2) (apply (lambda (&rest xs) xs) (list 4 5))\n"
+    "          ((lambda (a &rest xs) (list a xs)) 1 2 3))))\n"
+    "(def p-f64 ()\n"
+    "  (list (f64->str (f64 9007199254740993)) (f64->str (f64 18014398509481987))\n"
+    "        (f64->str (f64 -38685626227668137885564929)) (f64->str 0.1)))\n"
+    "(def p-names (xs acc) (if (null xs) acc (p-names (cdr xs) (if (> (len (car xs)) 0) (+ acc 1) acc))))\n"
+    "(def p-dir ((dir str)) (!io !fs-ro !fs-rw !exec !try)\n"
+    "  (let* ((_m (sys-mkdir dir))\n"
+    "         (_a (write-file (cat dir \"/a\") \"1\"))\n"
+    "         (_b (write-file (cat dir \"/b\") \"2\"))\n"
+    "         (_l (sys-exec (list \"/bin/ln\" \"-s\" (cat dir \"/a\") (cat dir \"/lnk\")) \"\"))\n"
+    "         (names (sys-readdir dir))\n"
+    "         (app (vec-ref (xa-try (lambda () (append-file (cat dir \"/lnk\") \"x\"))) 0))\n"
+    "         (body (read-file (cat dir \"/a\")))\n"
+    "         (_r (sys-exec (list \"/bin/rm\" \"-rf\" dir) \"\")))\n"
+    "    (list (len names) (p-names names 0) app body)))\n"
+    "(def main () (!io !fs-ro !fs-rw !exec !try)\n"
+    "  (list (p-big 1) (p-catch) (p-rest) (p-f64) (p-dir (cat \"/tmp/ws6_probe_\" (str (sys-time-ns))))))\n"
+    "(def xa-cli-main () (!io !fs-ro !fs-rw !exec !try) (print (main)))\n"))
+
+;; The probe's exact output, identical for the static ELF (`--call main`) and every linked object build.
+(def- probe-expected () -> str
+  (cat "(18446744073709551616 (5 9) (3 2 (4 5) (1 (2 3))) "
+       "(\"9.007199254740992e+15\" \"1.8014398509481988e+16\" \"-3.868562622766814e+25\" \"0.1\") (3 3 err \"1\"))"))
+
+;; Run argv and return trimmed stdout when it exits 0, else a FAIL marker carrying the exit code and stderr tail.
+(def- run-out ((argv (list str))) -> str (!fs-ro !exec)
+  (let ((r (sh/exec-timeout 300 nil argv "")))
+    (if (fx= (at r 0) 0)
+      (s/trim (at r 1))
+      (cat "<rc=" (str (at r 0)) " " (s/trim (at r 2)) ">"))))
+
+;; Split a whitespace-separated command string from the environment into argv words.
+(def- split-words ((cmd str)) -> (list str)
+  (s/split-ws cmd))
+
+;; Group 1: x86-64 static ELF and --out-obj linked with the host C compiler must print the same probe output.
+(def- run-x64-group ((alien str) (src str) (tdir str) (fail i64)) -> i64 (!io !fs-ro !exec)
+  (let* ((st (sh/path-join tdir "x64_static"))
+         (o (sh/path-join tdir "x64.o"))
+         (exe (sh/path-join tdir "x64_obj_exe"))
+         (rs (sh/exec-cmd (list alien "--out-elf" st "--file" src) ""))
+         (out-s (if (fx= (at rs 0) 0) (run-out (list st "--call" "main")) "<static build failed>"))
+         (f1 (chk (equal out-s (probe-expected)) (cat "x86-64 static ELF probe output (got " out-s ")") fail))
+         (ro (sh/exec-cmd (list alien "--target" "x86-64-linux" "--out-obj" o "--file" src) ""))
+         (f2 (chk (fx= (at ro 0) 0) (cat "x86-64 --out-obj compiles the probe " (s/trim (at ro 2))) f1))
+         (cc (sh/which "cc")))
+    (if (null cc)
+      (skip "x86-64 .o link + run parity" "cc" f2)
+      (let* ((rl (sh/exec-cmd (list cc o "-o" exe "-pthread") ""))
+             (out-o (if (fx= (at rl 0) 0) (run-out (list exe)) (cat "<link failed " (s/trim (at rl 2)) ">"))))
+        (chk (equal out-o (probe-expected)) (cat "x86-64 .o linked exe matches static output (got " out-o ")") f2)))))
+
+;; Group 2: AArch64 static ELF and --out-obj (cross-linked when a toolchain is configured) under qemu-aarch64.
+(def- run-a64-group ((alien str) (src str) (tdir str) (fail i64)) -> i64 (!io !fs-ro !exec)
+  (let* ((st (sh/path-join tdir "a64_static"))
+         (o (sh/path-join tdir "a64.o"))
+         (exe (sh/path-join tdir "a64_obj_exe"))
+         (ro (sh/exec-cmd (list alien "--target" "aarch64-linux" "--out-obj" o "--file" src) ""))
+         (f1 (chk (fx= (at ro 0) 0) (cat "aarch64 --out-obj compiles the probe " (s/trim (at ro 2))) fail))
+         (qemu (sh/find-qemu-aarch64)))
+    (if (null qemu)
+      (skip "aarch64 static + .o probe runs" "qemu-aarch64" f1)
+      (let* ((rs (sh/exec-cmd (list alien "--target" "aarch64-linux" "--out-elf" st "--file" src) ""))
+             (out-s (if (fx= (at rs 0) 0) (run-out (list qemu st "--call" "main")) "<static build failed>"))
+             (f2 (chk (equal out-s (probe-expected)) (cat "aarch64 static ELF probe output (got " out-s ")") f1))
+             (env-cc (env-nonempty "ALIEN_A64_CC" nil))
+             (gnu-cc (if (null env-cc) (sh/which "aarch64-linux-gnu-gcc") nil))
+             (cc-argv (cond ((not (null env-cc)) (split-words env-cc)) ((not (null gnu-cc)) (list gnu-cc)) (t nil)))
+             (sysroot (env-nonempty "ALIEN_A64_SYSROOT" (if (null gnu-cc) nil "/usr/aarch64-linux-gnu"))))
+        (if (null cc-argv)
+          (skip "aarch64 .o cross-link + run parity" "ALIEN_A64_CC / aarch64-linux-gnu-gcc" f2)
+          (let* ((rl (sh/exec-cmd (append cc-argv (list o "-o" exe "-pthread")) ""))
+                 (run-argv (if (null sysroot) (list qemu exe) (list qemu "-L" sysroot exe)))
+                 (out-o (if (fx= (at rl 0) 0) (run-out run-argv) (cat "<link failed " (s/trim (at rl 2)) ">"))))
+            (chk (equal out-o (probe-expected)) (cat "aarch64 .o linked exe matches static output (got " out-o ")")
+              f2)))))))
+
+;; Unit program appended to the assembled compiler: (arch-id) under descriptors, numeric-label .o encodings on both
+;; ISAs (direct PC-relative words, no relocation) and the AIR data printer's round-trippable +-inf spelling.
+(def- unit-main-src () -> str
+  (cat
+    "\n(def ws6-u8 (bs i) (if (vecp bs) (vec-ref bs i) (nth i bs)))\n"
+    "(def ws6-req (ok what) (if ok t (error (cat \"WS6 unit check failed: \" what))))\n"
+    "(def main () (!io !try)\n"
+    "  (let* ((tl (xa-tgt-lookup \"aarch64-linux\"))\n"
+    "         (td (xa-tgt-lookup \"aarch64-apple-darwin\"))\n"
+    "         (tx (xa-tgt-lookup \"x86-64-linux\"))\n"
+    "         (_1 (ws6-req (and (xa-air-rt-target-a64-p tl) (xa-air-rt-target-a64-p td) (xa-air-rt-target-a64-p \"aarch64\")\n"
+    "                           (xa-air-rt-target-a64-p \"aarch64-linux\") (not (xa-air-rt-target-a64-p tx))\n"
+    "                           (not (xa-air-rt-target-a64-p \"x86-64\")) (not (xa-air-rt-target-a64-p nil)))\n"
+    "               \"xa-air-rt-target-a64-p\"))\n"
+    "         (rf (car (parse-lisp \"(routine \\\"ws6_aid\\\" () -> (i64) (ret (arch-id)))\")))\n"
+    "         (pa (xa-air-print-fn (xa-air-rt-lower-routine rf tl)))\n"
+    "         (px (xa-air-print-fn (xa-air-rt-lower-routine rf tx)))\n"
+    "         (_2 (ws6-req (and (fx>= (string-find pa \"(i 1)\" 0) 0) (fx>= (string-find px \"(i 0)\" 0) 0))\n"
+    "               (cat \"arch-id under descriptors: \" pa \" / \" px)))\n"
+    "         (ab (xa-be-a64-emit-obj-bundle (list (list 'lbl \"f\") (list 'adr-lbl 0 7) (list 'nop) (list 'lbl 7) (list 'ret))\n"
+    "               nil 0 nil nil tl nil))\n"
+    "         (at0 (nth 7 ab))\n"
+    "         (_3 (ws6-req (and (null (nth 10 ab)) (fx= (ws6-u8 at0 0) 96) (fx= (ws6-u8 at0 1) 0) (fx= (ws6-u8 at0 2) 0)\n"
+    "                           (fx= (ws6-u8 at0 3) 16) (fx= (ws6-u8 at0 4) 31) (fx= (ws6-u8 at0 7) 213))\n"
+    "               (cat \"a64 numeric-label adr: \" (str (nth 10 ab)) \" \" (str at0))))\n"
+    "         (xb (xa-emit-x64-obj-bundle (list (list 0 \"f\") (list 15 0 7) (list 21) (list 0 7) (list 21)) nil 0 nil nil nil))\n"
+    "         (xt (nth 7 xb))\n"
+    "         (_4 (ws6-req (and (null (nth 10 xb)) (equal xt (list 72 141 5 1 0 0 0 195 195)))\n"
+    "               (cat \"x64 numeric-label lea-rip: \" (str (nth 10 xb)) \" \" (str xt))))\n"
+    "         (m (xa-air-mk-mod \"ws6m\" (list (list \"ws6_fi\" \"f64\" 1e999) (list \"ws6_fn\" \"f64\" -1e999)\n"
+    "                                         (list \"ws6_fq\" \"pair\" (list 1.5 (cons 1e999 \"s\") (vec -1e999 2.5))))\n"
+    "              nil nil))\n"
+    "         (ps (xa-air-print-mod m))\n"
+    "         (pr (xa-air-parse-str ps))\n"
+    "         (_5 (ws6-req (and (fx>= (string-find ps \"(data ws6_fi f64 1e999)\" 0) 0)\n"
+    "                           (fx>= (string-find ps \"(data ws6_fn f64 -1e999)\" 0) 0)\n"
+    "                           (fx>= (string-find ps \"(1.5 (1e999 . \\\"s\\\") #(-1e999 2.5))\" 0) 0)\n"
+    "                           (car pr) (equal (xa-air-print-mod (cdr pr)) ps)\n"
+    "                           (equal (xa-air-fmt-data-payload (list 1.5 \"inf\" 'inf)) \"(1.5 \\\"inf\\\" inf)\"))\n"
+    "               (cat \"AIR +-inf data printer: \" ps))))\n"
+    "    (progn (print \"WS6_UNIT_CHECKS_OK\") 0)))\n"))
+
+;; Group 3: compile the unit program against the assembled compiler source and run its checks.
+(def- run-unit-group ((alien str) (tdir str) (fail i64)) -> i64 (!io !fs !exec)
+  (let* ((usrc (sh/path-join tdir "ws6_unit.aln"))
+         (ubin (sh/path-join tdir "ws6_unit_bin"))
+         (_w (write-file usrc (cat (read-file "src/xa_compiler_all.aln") (unit-main-src))))
+         (rc (sh/exec-cmd (list alien "--no-typecheck" "--out-elf" ubin "--file" usrc) ""))
+         (out (if (fx= (at rc 0) 0) (run-out (list ubin "--call" "main")) (cat "<compile failed " (s/trim (at rc 2)) ">"))))
+    (chk (s/contains out "WS6_UNIT_CHECKS_OK") (cat "compiler unit checks (got " out ")") fail)))
+
+;; Entry point: runs the x86-64, AArch64 and compiler-unit groups and exits non-zero on any failure.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((b-env (env-nonempty "BUILD" "build"))
+         (bin-dir (let ((rp (sh/realpath b-env))) (if (null rp) (sh/abs-path b-env) rp)))
+         (tdir (sh/mktemp-dir "ws6_obj_parity")))
+    (if (or (null bin-dir) (null tdir))
+      (progn (print-err "FAIL: could not initialize build dir or temp dir") 1)
+      (let* ((alien (sh/path-join bin-dir "alien"))
+             (src (sh/path-join tdir "probe.aln"))
+             (_w (write-file src (probe-src)))
+             (f1 (run-x64-group alien src tdir 0))
+             (f2 (run-a64-group alien src tdir f1))
+             (f3 (run-unit-group alien tdir f2))
+             (_rm (sh/rm-rf tdir)))
+        (if (fx= f3 0)
+          (progn (print "ALL WS-6 OBJ PARITY CHECKS PASSED") 0)
+          (progn (print-err (cat "WS-6 OBJ PARITY CHECKS FAILED: " (str f3) " failure(s)")) 1))))))
