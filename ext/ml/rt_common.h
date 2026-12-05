@@ -14,6 +14,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <sched.h>
+#include <setjmp.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -82,6 +83,58 @@ static inline void rt_cpu_relax(void) {
 #elif defined(__aarch64__)
     __asm__ __volatile__("yield" ::: "memory");
 #endif
+}
+
+/* Scoped thread-local SIGBUS guard for mmap-backed table accesses.
+ * Installed once via pthread_once; when armed on a faulting thread, recovers
+ * cleanly via siglongjmp so external truncation or ENOSPC returns ERR_IO
+ * without terminating the daemon. Unarmed faults re-raise the prior handler. */
+static _Thread_local sigjmp_buf g_rt_sigbus_jmp;
+static _Thread_local volatile sig_atomic_t g_rt_sigbus_armed = 0;
+static struct sigaction g_rt_sigbus_prev;
+static pthread_once_t g_rt_sigbus_once = PTHREAD_ONCE_INIT;
+
+static void rt_sigbus_handler(int sig) {
+    if (g_rt_sigbus_armed) {
+        g_rt_sigbus_armed = 0;
+        siglongjmp(g_rt_sigbus_jmp, 1);
+    }
+    sigaction(sig, &g_rt_sigbus_prev, NULL);
+    raise(sig);
+}
+
+static void rt_sigbus_install_impl(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = rt_sigbus_handler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    sigaction(SIGBUS, &sa, &g_rt_sigbus_prev);
+}
+
+static inline void rt_sigbus_init(void) {
+    pthread_once(&g_rt_sigbus_once, rt_sigbus_install_impl);
+}
+
+static inline int rt_sigbus_arm_after_setjmp(int jmp_ret) {
+    if (jmp_ret == 0) {
+        g_rt_sigbus_armed = 1;
+        return 0;
+    }
+    g_rt_sigbus_armed = 0;
+    return 1;
+}
+
+#define RT_SIGBUS_TRY() (rt_sigbus_arm_after_setjmp(sigsetjmp(g_rt_sigbus_jmp, 1)))
+#define RT_SIGBUS_END() do { g_rt_sigbus_armed = 0; } while (0)
+
+static inline bool rt_memcpy_sigbus_guarded(void *dst, const void *src, size_t nbytes) {
+    if (nbytes == 0) return true;
+    rt_sigbus_init();
+    if (RT_SIGBUS_TRY()) return false;
+    memcpy(dst, src, nbytes);
+    RT_SIGBUS_END();
+    return true;
 }
 
 typedef void (*RtPoolTaskFn)(void *ctx, int tid, int nthreads);
@@ -434,6 +487,8 @@ typedef struct {
     /* CR1-W3 begin */
     bool arena_owned;
     /* CR1-W3 end */
+    bool is_mmap;
+    bool mmap_writable;
     KvPoolMeta kv_meta;
     void *host_ptr;
     CUdeviceptr dev_ptr;

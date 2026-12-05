@@ -163,7 +163,7 @@ Key rules for `f64` literals:
 - **No `case` float keys**: Using a float literal as a `case` key (alone or inside a key list) is a **compile error** (`Float literal not allowed as a case key ...`; `alien-eval` raises the same message when it reaches the `case`). Because `eq`/`equal` on floats has edge cases (`0.0 = -0.0`, `NaN != NaN`), compare floats with `f64=` in an `if` or `cond`.
 - **Tooling behavior**:
   - `alien-opt` never rewrites `f64` expressions (all arithmetic laws require a proven integer/fixnum operand and constant folding only folds integers), preserves `0.0` vs `-0.0` as distinct, and prints float literals back as literals.
-  - `alien-lean` fails closed: a float literal anywhere in a program is a parse error (`not modelled`), and the Lean [`aPrint`](../tools/xa_lean.aln#L4616) model bars float-like symbols identically to the runtime.
+  - `alien-lean` fails closed: a float literal anywhere in a program is a parse error (`not modelled`), and the Lean [`aPrint`](../tools/xa_lean.aln#L4692) model bars float-like symbols identically to the runtime.
   - `alien-render` emits plain host float literals in Python/JS/TS/Rust/Go/Erlang and keeps them verbatim in `compact`.
 
 ### Exact `f64` Text Round-Tripping (Ryu & Eisel-Lemire)
@@ -175,11 +175,11 @@ Key rules for `f64` literals:
   - Scientific `d.ddde+X` / `d.ddde-X` (`1.0e+22`, `1.234e-5`) outside that range.
   - Special values: `-0.0` prints `-0.0`, NaN prints `nan`, infinities print `inf` and `-inf`.
   - `(parse-lisp (format-sexp x))` returns a bit-identical `f64` for every finite `x`. There are no reader literals for `inf`, `-inf`, or `nan` (they print as those names and read back as symbols); construct them with `(f64 "inf")`, `(f64 "-inf")`, and `(f64 "nan")`.
-- **Printer implementation ([`rt_ryu`](../src/xa_air_rt_w1_num.aln#L409))**: Native, allocation-free implementation of Ulf Adams' Ryu using 64×64→128-bit multiplications against 125-bit `5^k` tables rebuilt per use from 26-spaced base entries plus 2-bit corrections. Bounded work, zero bignums (`(f64->str 1.5)` needs ~1 KB of sandbox memory), and identical across `-O1`, `-O2`, GC64K, JIT, sandbox, and `alien-eval`.
+- **Printer implementation ([`rt_ryu`](../src/xa_air_rt_w1_num.aln#L677))**: Native, allocation-free implementation of Ulf Adams' Ryu using 64×64→128-bit multiplications against 125-bit `5^k` tables rebuilt per use from 26-spaced base entries plus 2-bit corrections. Bounded work, zero bignums (`(f64->str 1.5)` needs ~1 KB of sandbox memory), and identical across `-O1`, `-O2`, GC64K, JIT, sandbox, and `alien-eval`.
 - **Parser implementation (`(f64 "...")`)**: Correctly rounded (nearest, ties to even) across three tiers:
-  1. Native fast path ([`rt_f64_parse_fast_raw`](../src/xa_air_rt_w1_num.aln#L2734)) for plain spellings of at most 32 bytes with at most 19 significant digits and an exponent of at most 4 digits: one exact rounding when the mantissa is at most `2^53` and `|exponent| <= 22`, otherwise the Eisel-Lemire core ([`rt_el_core`](../src/xa_air_rt_w1_num.aln#L2404), sharing the `5^k` tables).
-  2. Full native scanner ([`rt_w1n_f64_parse_general`](../src/xa_air_rt_w1_num.aln#L2874)) for every other spelling (leading whitespace, ignored trailing text, `nan`/`inf`, longer inputs, more than 19 significant digits kept as a sticky tail): the same exact rounding for `<= 15` digits and `|exponent| <= 22`, else Eisel-Lemire.
-  3. Exact big-integer fallback ([`rt_f64_parse_exact`](../src/xa_air_rt_w1_num.aln#L2604)) only for rare undecided cases (within 16 units of a 128-bit rounding boundary, exact halfway ties, subnormal results, or a sticky tail that changes the Eisel-Lemire result).
+  1. Native fast path ([`rt_f64_parse_fast_raw`](../src/xa_air_rt_w1_num.aln#L3024)) for plain spellings of at most 32 bytes with at most 19 significant digits and an exponent of at most 4 digits: one exact rounding when the mantissa is at most `2^53` and `|exponent| <= 22`, otherwise the Eisel-Lemire core ([`rt_el_core`](../src/xa_air_rt_w1_num.aln#L2694), sharing the `5^k` tables).
+  2. Full native scanner ([`rt_w1n_f64_parse_general`](../src/xa_air_rt_w1_num.aln#L3164)) for every other spelling (leading whitespace, ignored trailing text, `nan`/`inf`, longer inputs, more than 19 significant digits kept as a sticky tail): the same exact rounding for `<= 15` digits and `|exponent| <= 22`, else Eisel-Lemire.
+  3. Exact big-integer fallback ([`rt_f64_parse_exact`](../src/xa_air_rt_w1_num.aln#L2894)) only for rare undecided cases (within 16 units of a 128-bit rounding boundary, exact halfway ties, subnormal results, or a sticky tail that changes the Eisel-Lemire result).
 
 - **Malformed signs & negative zero**: A sign with no digits (`"-"`, `"-x"`, `"-.e5"`) is malformed input and parses as `0.0`. `"-0"`, `"-0.0"`, and `"-1e-400"` parse as `-0.0`.
 
@@ -196,13 +196,13 @@ Symbols are interned with **ASCII-only case folding** (e.g., `Foo` and `foo` are
   - names starting with `#`,
   - integer-like names (`|12|`, `|-3|`) and float-like names (`|1.5|`), whereas `-`, `+5`, and `a.b` stay plain,
   - names containing whitespace or any of `( ) ; ' " ` , | \`.
-- **`str` vs `format-sexp`**: `(str 'sym)` on a bare symbol returns its raw, unescaped name. Escaping applies to `format-sexp`, `print`, and symbols nested inside compound values (Lean model: [`aPrint`](../tools/xa_lean.aln#L4616) / [`aSymRepr`](../tools/xa_lean.aln#L4602)).
+- **`str` vs `format-sexp`**: `(str 'sym)` on a bare symbol returns its raw, unescaped name. Escaping applies to `format-sexp`, `print`, and symbols nested inside compound values (Lean model: [`aPrint`](../tools/xa_lean.aln#L4692) / [`aSymRepr`](../tools/xa_lean.aln#L4678)).
 
 ### One-Reader Parity Across the Toolchain
 
 Every reader in the Alien ecosystem implements the exact same lexical and grammar rules (`|...|` symbols, bare-`.` dotted pairs, `#(...)` vectors, `f64` literals, and `->>` expansion):
 
-- Native [`rt_parse_lisp`](../src/xa_air_rt_w1_sys.aln#L6033) (compiler source files and `--aln-file-arg`)
+- Native [`rt_parse_lisp`](../src/xa_air_rt_w1_sys.aln#L6039) (compiler source files and `--aln-file-arg`)
 - Embedded stdlib [`parse-lisp`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15) (runtime `parse-lisp` builtin)
 - `alien-eval` (reference interpreter)
 - `alien-opt` (E-graph optimizer)
@@ -750,11 +750,11 @@ A declaration header may end with one or more `!`-prefixed **effect parameters**
 
 (def pure-router ((r (Router !pure))) -> i64 (funcall (Router-handle r) "ping"))
 (def io-router ((r (Router !io))) -> i64 !io (funcall (Router-handle r) "ping"))
-(def io-route ((r (Route str i64 !io))) -> str !io (Route-k r))
+(def route-key ((r (Route str i64 !io))) -> str (Route-k r))
 ```
 
 - **Application**: An effect parameter is filled positionally by a capability symbol (`!io`, `!fs`, `!fs-ro`, `!net`, `!exec`, `!actors`, `!try`, `!dyn`, or `!pure` for the pure set), a declared effect variable (`(Route a i64 !e)` inside an `!e`-parameterized alias), or a non-empty capability/effect-variable list (`(Router (!io !fs))`, `(ChildSpec (!io !actors))`). The empty spec `(Router ())` is rejected (use `!pure`).
-- **Effects propagate through accessors**: A field read on an effect-parameterized value inherits that instantiation, so `(Route-k r)` on a `(Route str i64 !io)` needs `!io` on its caller. Instantiate with `!pure` for a pure accessor.
+- **Effects travel with stored callbacks**: Reading a field is pure, so `(Route-k r)` on a `(Route str i64 !io)` needs no capability. A callback read out of an effect-parameterized value keeps that instantiation in its type, so calling `(Router-handle r)` on a `(Router !io)`, directly or through a polymorphic getter, needs `!io` on its caller. Instantiate with `!pure` for callbacks that pure code may call.
 - **Erasure**: Effect arguments carry no value representation. `(Router !io)` and `(Router !pure)` share one runtime layout, one set of runtime guards, and one rendered target type (`Router`), so adding `!e` to a declaration never changes its data.
 - **No casts into effect claims**: Because nothing checks an erased effect at runtime, a value of unknown type (`any`, an untyped binder, a bare `list`/`vec`/`map`/`fn`, an element of an `any` collection) is never accepted where a type makes a definite effect claim: an effect argument such as `(Router !pure)`, a strict `(fn (i64) i64 !pure)`, a user `struct`/`data` whose declared fields make one (`(struct Holder2 (r (Router !pure)))` claims even with no `!e` of its own), or a type parameter a call instantiates with such a type (the generic body is re-checked for casts of unknown values into that parameter, also when the generic declares no result type). `apply` binds a generic callee's type variables to the arguments it passes, so `(apply id (list r))` has `r`'s type. `(Holder2-p x)` does not narrow an `any` `x` into such a struct, and a type variable that met an unknown value stays `any`. A lookup in a typed map, `(get m k)` on a `(map str (Router !pure))`, keeps the value type, since a missing key yields `nil`, through which no handler can run.
 - **Value type parameters are unaffected**: `(Route v w !e)` still has exactly two value type parameters, so `(Route str i64 !io)` renders as `Route<String, i64>`.
@@ -1229,7 +1229,7 @@ See [API Reference: Standard Option & Result Libraries](api-reference.md#12-stan
 
 For coarse-grained fault isolation (unexpected traps, I/O failures, or untrusted sub-tasks):
 
-- **Nestable [`xa-try`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15)** (runtime entry [`rt_b_xa_try`](../src/xa_comp_mod.aln#L11398); see [Compiler Internals](internals.md#nestable-xa-try-runtime-internals)): `(xa-try thunk)` (`!try`) invokes a 0-arg thunk and returns `#(ok val)` or `#(err msg)`. `xa-try` is **nestable** on both compiled targets (x86-64 and AArch64) and in `alien-eval`:
+- **Nestable [`xa-try`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15)** (runtime entry [`rt_b_xa_try`](../src/xa_comp_mod.aln#L11458); see [Compiler Internals](internals.md#nestable-xa-try-runtime-internals)): `(xa-try thunk)` (`!try`) invokes a 0-arg thunk and returns `#(ok val)` or `#(err msg)`. `xa-try` is **nestable** on both compiled targets (x86-64 and AArch64) and in `alien-eval`:
   - Isolates `catch-return` barriers at every level (so `return-val` inside a `xa-try` thunk cannot escape to an outer `catch-return`).
   - Unwinds inner `with-arena` frames and `xa-jit-call` arenas cleanly while keeping enclosing arenas intact.
   - Preserves actor selective-receive stashes (`recv-match`) across unwinds without losing or duplicating stashed messages.
@@ -1542,7 +1542,7 @@ The embedded standard library ([`src/xa_stdlib_embed.aln`](../src/xa_stdlib_embe
 
 ### Tail Calls
 
-Tail calls execute in constant stack space on both targets (x86-64 and AArch64), including `funcall`, `apply`, and functions with declared return types (`-> any`, `-> bool`, `-> i64`, `-> f64`, `-> str`, `-> sym`, `-> pair`, `-> list`, `-> vec`, `-> map`, `-> fn`, `-> slice`, `-> pid`, and packed SIMD vectors) via the O(1)-stack [`rt_tail_guard`](../src/xa_air_rt.aln#L7138) return-guard and multi-value truncation trampoline. Direct tail calls (including mutual recursion) to a known callee with the same declared return type, including `struct`, `data`/ADT, and `pvec` return types, also execute as direct O(1)-stack tail jumps.
+Tail calls execute in constant stack space on both targets (x86-64 and AArch64), including `funcall`, `apply`, and functions with declared return types (`-> any`, `-> bool`, `-> i64`, `-> f64`, `-> str`, `-> sym`, `-> pair`, `-> list`, `-> vec`, `-> map`, `-> fn`, `-> slice`, `-> pid`, and packed SIMD vectors) via the O(1)-stack [`rt_tail_guard`](../src/xa_air_rt.aln#L7209) return-guard and multi-value truncation trampoline. Direct tail calls (including mutual recursion) to a known callee with the same declared return type, including `struct`, `data`/ADT, and `pvec` return types, also execute as direct O(1)-stack tail jumps.
 
 > **Caveat (Composite Return Guards on Indirect/Cross-Type Tail Calls)**:
 > Inside a function declaring a `struct`, `data`/ADT, `pvec`, or multi-value `(values ...)` return type, an **indirect** tail call (`funcall`/`apply`) or a call to a callee that does not already enforce the same return guard runs the return check in the caller's frame rather than through `rt_tail_guard`, so unbounded indirect recursion returning a `struct`, ADT, or `pvec` can hit `LispError: Stack overflow`. Direct/mutual tail calls between functions with matching `struct`/`data`/`pvec` return types, and all tail calls in unannotated, `-> any`, `-> bool`, or built-in scalar/collection return functions, run in constant stack space.

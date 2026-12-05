@@ -972,9 +972,10 @@ func xaTgtCapDenyWin64() int64 {
 	return xaAirCapBit("jit")
 }
 
-// Return the Android NDK denied capability bitmask (!exec | !actors | !jit).
+// Return the Android NDK denied capability bitmask (!exec | !jit): app sandboxes forbid exec and W^X JIT pages, while
+// actors run on Bionic pthreads (stock OS-thread actors and the --acr epoll green-actor runtime).
 func xaTgtCapDenyAndroid() int64 {
-	return (xaAirCapBit("exec") | (xaAirCapBit("actors") | xaAirCapBit("jit")))
+	return (xaAirCapBit("exec") | xaAirCapBit("jit"))
 }
 
 // Reject capabilities without a runtime implementation on browser wasm32.

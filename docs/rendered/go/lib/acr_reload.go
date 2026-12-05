@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 128 fns, 22 structs | 81 effectful]
+// [Alien pure view (go) | 129 fns, 22 structs | 79 effectful]
 // effects: spawn=5
 package acr_reload
 
@@ -1185,19 +1185,20 @@ func makeVersionspece[S any, Q any, R any, K any, X any](version AlSym, handleCa
 // only this instantiation pays for dynamic invocation.
 type VersionSpec[S any, Q any, R any, K any, X any] = VersionSpecE[S, Q, R, K, X]
 
-// Stable accessor name for the version symbol at any effect instantiation.
+// Stable accessor name for the version symbol at any effect instantiation. Reading a field runs no
+// callback, so it stays pure like the pre-port struct accessor (a !dyn spec must not demand !dyn here).
 // !caps: !e
 func versionspecVersion[S any, Q any, R any, K any, X any](spec VersionSpecE[S, Q, R, K, X]) AlSym {
 	return versionspeceVersion(spec)
 }
 
-// Stable accessor name for the release metadata at any effect instantiation.
+// Stable, pure accessor name for the release metadata at any effect instantiation.
 // !caps: !e
 func versionspecMetadata[S any, Q any, R any, K any, X any](spec VersionSpecE[S, Q, R, K, X]) map[AlSym]string {
 	return versionspeceMetadata(spec)
 }
 
-// Stable accessor name for the attached artifact record at any effect instantiation.
+// Stable, pure accessor name for the attached artifact record at any effect instantiation.
 // !caps: !e
 func versionspecXaoInfo[S any, Q any, R any, K any, X any](spec VersionSpecE[S, Q, R, K, X]) *XaoInfo {
 	return versionspeceXaoInfo(spec)
@@ -1930,6 +1931,21 @@ func makeRegstate[S any, Q any, R any, K any, X any](entries map[AlSym]RegModEnt
 	return RegState[S, Q, R, K, X]{Entries: entries, Current: current, HistoryRev: historyRev, NextSeq: nextSeq, Committed: committed}
 }
 
+// Emit a synchronous registry gen-call extracting one ReloadRegResp variant, returning default on nil/other.
+// macro
+func regRpc(reg any, msgForm any, timeoutExpr any, default_ any, pat any, expr any) any {
+	return []any{
+		alSym("let"),
+		[]any{[]any{alSym("__resp"), []any{alSym("otp/gen-call"), reg, msgForm, timeoutExpr}}},
+		[]any{
+			alSym("if"),
+			[]any{alSym("null"), alSym("__resp")},
+			default_,
+			[]any{alSym("match"), alSym("__resp"), []any{pat, expr}, []any{alSym("_"), default_}},
+		},
+	}
+}
+
 // Append a timestamped audit entry to the registry state.
 // local
 // !caps: !io
@@ -2114,15 +2130,14 @@ func regRecordAudit[S any, Q any, R any, K any, X any](reg ReloadRegPid[S, Q, R,
 	return (!(resp == nil))
 }
 
-// Register an immutable version identity. Reusing a version name would invalidate saved entries.
-// The spec's !e instantiation carries the callbacks' capabilities to this caller, so installing them
-// needs no dynamic dispatch.
+// Spawn a behavior actor for spec and register it under action/detail, stopping the actor on rejection.
+// local
 // !caps: (!io !actors !try !e)
-func reloadRegisterVersion[S any, Q any, R any, K any, X any](reg ReloadRegPid[S, Q, R, K, X], spec VersionSpecE[S, Q, R, K, X]) res.Result[AlSym, string] {
+func regInstallVersion[S any, Q any, R any, K any, X any](reg ReloadRegPid[S, Q, R, K, X], spec VersionSpecE[S, Q, R, K, X], xao *XaoInfo, action AlSym, detail string) res.Result[AlSym, string] {
 	vsn := versionspeceVersion(spec)
 	mpid := spawnModActor(spec)
-	ent := makeRegmodentry(vsn, mpid, versionspeceMetadata(spec), versionspeceXaoInfo(spec))
-	resp := otp.genCall(reg, RegRegister{Entry: ent, Action: alSym("register"), Detail: "registered"}, 5000)
+	ent := makeRegmodentry(vsn, mpid, versionspeceMetadata(spec), xao)
+	resp := otp.genCall(reg, RegRegister{Entry: ent, Action: action, Detail: detail}, 5000)
 	if (resp == nil) {
 		send(mpid, ModStop{})
 		return res.err("registry call failed")
@@ -2144,12 +2159,20 @@ func reloadRegisterVersion[S any, Q any, R any, K any, X any](reg ReloadRegPid[S
 	}
 }
 
+// Register an immutable version identity. Reusing a version name would invalidate saved entries.
+// The spec's !e instantiation carries the callbacks' capabilities to this caller, so installing them
+// needs no dynamic dispatch.
+// !caps: (!io !actors !try !e)
+func reloadRegisterVersion[S any, Q any, R any, K any, X any](reg ReloadRegPid[S, Q, R, K, X], spec VersionSpecE[S, Q, R, K, X]) res.Result[AlSym, string] {
+	return regInstallVersion(reg, spec, versionspeceXaoInfo(spec), alSym("register"), "registered")
+}
+
 // Verify the compiled artifact manifest/checksum alongside the registered in-process behavior.
 // This neither loads the XAO's code nor proves that the behavior was built from the artifact.
 // !caps: (!io !fs-ro !actors !try !e)
 func reloadLoadXaoVersion[S any, Q any, R any, K any, X any](reg ReloadRegPid[S, Q, R, K, X], spec VersionSpecE[S, Q, R, K, X], xaoPath string, expectedSha256 *string, expectedArch *AlSym) res.Result[XaoInfo, string] {
 	vsn := versionspeceVersion(spec)
-	__xar_m := reloadValidateXaoFile(xaoPath, expectedSha256, expectedArch)
+	_ = reloadValidateXaoFile(xaoPath, expectedSha256, expectedArch)
 	if false {
 		regRecordAudit(
 			reg,
@@ -2162,27 +2185,15 @@ func reloadLoadXaoVersion[S any, Q any, R any, K any, X any](reg ReloadRegPid[S,
 		return res.err(reason)
 	}
 	if false {
-		mpid := spawnModActor(spec)
-		ent := makeRegmodentry(vsn, mpid, versionspeceMetadata(spec), info)
 		detail := alCat("manifest-only (behavior registered separately): xao=", xaoinfoObjId(info), " sha256=", xaoinfoSha256Hex(info))
-		resp := otp.genCall(reg, RegRegister{Entry: ent, Action: alSym("load-xao"), Detail: detail}, 5000)
-		if (resp == nil) {
-			send(mpid, ModStop{})
-			return res.err("registry call failed")
-		} else {
-			__xar_m_2 := resp
-			if _, ok := __xar_m_2.(RegOk); ok {
-				return res.ok(info)
-			}
-			if __xar_v, ok := __xar_m_2.(RegErr); ok {
-				reason := __xar_v.Reason
-				_ = reason
-				send(mpid, ModStop{})
-				return res.err(reason)
-			}
-			send(mpid, ModStop{})
-			return res.err("unexpected registry reply")
+		_ = regInstallVersion(reg, spec, info, alSym("load-xao"), detail)
+		if false {
+			return res.ok(info)
 		}
+		if false {
+			return res.err(e)
+		}
+		panic("non-exhaustive")
 	}
 	panic("non-exhaustive")
 }
@@ -2190,70 +2201,26 @@ func reloadLoadXaoVersion[S any, Q any, R any, K any, X any](reg ReloadRegPid[S,
 // Look up a registered module entry by version symbol, returning nil if absent.
 // !caps: (!io !actors)
 func reloadGetVersion[S any, Q any, R any, K any, X any](reg ReloadRegPid[S, Q, R, K, X], vsn AlSym) *RegModEntry[S, Q, R, K, X] {
-	resp := otp.genCall(reg, RegGetEntry{Vsn: vsn}, 5000)
-	if (resp == nil) {
-		return nil
-	} else {
-		__xar_m := resp
-		if __xar_v, ok := __xar_m.(RegEntry); ok {
-			ent := __xar_v.Entry
-			_ = ent
-			return ent
-		}
-		return nil
-	}
+	return regRpc(reg, RegGetEntry{Vsn: vsn}, 5000, nil, RegEntry{Entry: ent}, ent)
 }
 
 // Query the registry's current active version symbol.
 // !caps: (!io !actors)
 func reloadCurrentVersion[S any, Q any, R any, K any, X any](reg ReloadRegPid[S, Q, R, K, X]) *AlSym {
-	resp := otp.genCall(reg, RegGetCurrent{}, 5000)
-	if (resp == nil) {
-		return nil
-	} else {
-		__xar_m := resp
-		if __xar_v, ok := __xar_m.(RegCurrent); ok {
-			vsn := __xar_v.Vsn
-			_ = vsn
-			return vsn
-		}
-		return nil
-	}
+	return regRpc(reg, RegGetCurrent{}, 5000, nil, RegCurrent{Vsn: vsn}, vsn)
 }
 
 // Return the chronological audit history of all registry and reload events.
 // !caps: (!io !actors)
 func reloadHistory[S any, Q any, R any, K any, X any](reg ReloadRegPid[S, Q, R, K, X]) []ReloadAuditEntry {
-	resp := otp.genCall(reg, RegGetHistory{}, 5000)
-	if (resp == nil) {
-		return nil
-	} else {
-		__xar_m := resp
-		if __xar_v, ok := __xar_m.(RegHistory); ok {
-			entries := __xar_v.Entries
-			_ = entries
-			return entries
-		}
-		return nil
-	}
+	return regRpc(reg, RegGetHistory{}, 5000, nil, RegHistory{Entries: entries}, entries)
 }
 
 // Read the entry using only the remaining shared transition budget.
 // local
 // !caps: (!io !actors)
 func regGetBefore[S any, Q any, R any, K any, X any](reg ReloadRegPid[S, Q, R, K, X], vsn AlSym, deadline int64) *RegModEntry[S, Q, R, K, X] {
-	answer := otp.genCall(reg, RegGetEntry{Vsn: vsn}, remainingMs(deadline))
-	if (answer == nil) {
-		return nil
-	} else {
-		__xar_m := answer
-		if __xar_v, ok := __xar_m.(RegEntry); ok {
-			ent := __xar_v.Entry
-			_ = ent
-			return ent
-		}
-		return nil
-	}
+	return regRpc(reg, RegGetEntry{Vsn: vsn}, remainingMs(deadline), nil, RegEntry{Entry: ent}, ent)
 }
 
 // Recover the fleet decision, keeping absence distinct from a failed registry query.
@@ -2413,57 +2380,89 @@ func srvMakeStatus[S any, Q any, R any, K any, X any](st SrvState[S, Q, R, K, X]
 	)
 }
 
+// Emit a make-SrvState expression replacing only the specified (:field expr) pairs on st.
+// macro
+func updSrvstate(st any, updates ...any) any {
+	fields := []any{
+		alCons(alSym(":reg"), alSym("srvstate-reg")),
+		alCons(alSym(":entry"), alSym("srvstate-entry")),
+		alCons(alSym(":app"), alSym("srvstate-app")),
+		alCons(alSym(":lease"), alSym("srvstate-lease")),
+		alCons(alSym(":queue"), alSym("srvstate-queue")),
+		alCons(alSym(":snap"), alSym("srvstate-snap")),
+		alCons(alSym(":ups"), alSym("srvstate-ups")),
+		alCons(alSym(":downs"), alSym("srvstate-downs")),
+		alCons(alSym(":rollbacks"), alSym("srvstate-rollbacks")),
+		alCons(alSym(":last-error"), alSym("srvstate-last-error")),
+		alCons(alSym(":divergences"), alSym("srvstate-divergences")),
+	}
+	findU := func(self any, f any, accFn any, us any) any {
+		if (us == nil) {
+			return []any{accFn, st}
+		} else if alEq(alHead(alHead(us)), f) {
+			return alHead(alTail(alHead(us)))
+		} else {
+			return self(self, f, accFn, alTail(us))
+		}
+	}
+	args := func(self any, fs any, acc any) any {
+		if (fs == nil) {
+			return reverse(acc)
+		} else {
+			return self(
+				self,
+				alTail(fs),
+				alCons(findU(findU, alHead(alHead(fs)), alTail(alHead(fs)), updates), acc),
+			)
+		}
+	}
+	return alCons(alSym("make-srvstate"), args(args, fields, nil))
+}
+
+// Emit a synchronous server RPC via srv-rpc (using __from in msg-form), returning default on nil/mismatch.
+// macro
+func srvCallRpc(srv any, msgForm any, deadlineExpr any, default_ any, pat any, expr any) any {
+	return []any{
+		alSym("let"),
+		[]any{
+			[]any{
+				alSym("__reply"),
+				[]any{
+					alSym("srv-rpc"),
+					srv,
+					[]any{alSym("lambda"), []any{alSym("__from")}, []any{alSym("send"), srv, msgForm}},
+					deadlineExpr,
+				},
+			},
+		},
+		[]any{
+			alSym("if"),
+			[]any{alSym("null"), alSym("__reply")},
+			default_,
+			[]any{alSym("match"), alSym("__reply"), []any{pat, expr}, []any{alSym("_"), default_}},
+		},
+	}
+}
+
 // Change only the lease and queue, preserving the exact committed application state.
 // local
 func srvFlow[S any, Q any, R any, K any, X any](st SrvState[S, Q, R, K, X], lease *Lease, qu ReloadQueue[Q, R, K]) SrvState[S, Q, R, K, X] {
-	return makeSrvstate(
-		srvstateReg(st),
-		srvstateEntry(st),
-		srvstateApp(st),
-		lease,
-		qu,
-		srvstateSnap(st),
-		srvstateUps(st),
-		srvstateDowns(st),
-		srvstateRollbacks(st),
-		srvstateLastError(st),
-		srvstateDivergences(st),
-	)
+	return updSrvstate(st, _lease(lease), _queue(qu))
 }
 
 // Commit application state or update the rollback shadow without changing queue order.
 // local
 func srvApp[S any, Q any, R any, K any, X any](st SrvState[S, Q, R, K, X], app S, snap *RollbackSnap[S, Q, R, K, X], err string) SrvState[S, Q, R, K, X] {
-	return makeSrvstate(
-		srvstateReg(st),
-		srvstateEntry(st),
-		app,
-		srvstateLease(st),
-		srvstateQueue(st),
-		snap,
-		srvstateUps(st),
-		srvstateDowns(st),
-		srvstateRollbacks(st),
-		err,
-		srvstateDivergences(st),
-	)
+	return updSrvstate(st, _app(app), _snap(snap), _lastError(err))
 }
 
 // Count one canary request the old version could not replay and record why as the last error.
 // local
 func srvDiverged[S any, Q any, R any, K any, X any](st SrvState[S, Q, R, K, X], why string) SrvState[S, Q, R, K, X] {
-	return makeSrvstate(
-		srvstateReg(st),
-		srvstateEntry(st),
-		srvstateApp(st),
-		srvstateLease(st),
-		srvstateQueue(st),
-		srvstateSnap(st),
-		srvstateUps(st),
-		srvstateDowns(st),
-		srvstateRollbacks(st),
-		alCat("canary shadow diverged: ", why),
-		alWrap((srvstateDivergences(st) + 1)),
+	return updSrvstate(
+		st,
+		_lastError(alCat("canary shadow diverged: ", why)),
+		_divergences(alWrap((srvstateDivergences(st) + 1))),
 	)
 }
 
@@ -2709,18 +2708,13 @@ func srvRestore[S any, Q any, R any, K any, X any](st SrvState[S, Q, R, K, X], s
 		srvRegCast(reg, RegSetCurrent[S, Q, R, K, X]{Vsn: vsn, Deadline: 0})
 	}
 	regAuditAsync(reg, alSym("rollback"), failed, vsn, alSym("rolled-back"), reason)
-	return makeSrvstate(
-		reg,
-		old,
-		app,
-		srvstateLease(st),
-		srvstateQueue(st),
-		saved,
-		srvstateUps(st),
-		srvstateDowns(st),
-		alWrap((srvstateRollbacks(st) + 1)),
-		reason,
-		srvstateDivergences(st),
+	return updSrvstate(
+		st,
+		_entry(old),
+		_app(app),
+		_snap(saved),
+		_rollbacks(alWrap((srvstateRollbacks(st) + 1))),
+		_lastError(reason),
 	)
 }
 
@@ -2900,19 +2894,7 @@ func srvTransitionError[S any, Q any, R any, K any, X any](st SrvState[S, Q, R, 
 		alSym("rolled-back"),
 		reason,
 	)
-	return alCons(makeSrvstate(
-		srvstateReg(st),
-		srvstateEntry(st),
-		srvstateApp(st),
-		srvstateLease(st),
-		srvstateQueue(st),
-		srvstateSnap(st),
-		srvstateUps(st),
-		srvstateDowns(st),
-		alWrap((srvstateRollbacks(st) + 1)),
-		reason,
-		srvstateDivergences(st),
-	), res.err(reason))
+	return alCons(updSrvstate(st, _rollbacks(alWrap((srvstateRollbacks(st) + 1))), _lastError(reason)), res.err(reason))
 }
 
 // Registry lookup, migration and health check all share the caller's absolute deadline.
@@ -2969,18 +2951,14 @@ func srvRunTransition[S any, Q any, R any, K any, X any](st SrvState[S, Q, R, K,
 				}
 				if false {
 					snap := makeRollbacksnap(old, app, app, deadlineIn(canaryMs), nil)
-					next := makeSrvstate(
-						reg,
-						ent,
-						migrated,
-						lease,
-						srvstateQueue(st),
-						snap,
-						alWrap((srvstateUps(st) + func() any { if alTruthy(down) { return 0 }; return 1 }())),
-						alWrap((srvstateDowns(st) + func() any { if alTruthy(down) { return 1 }; return 0 }())),
-						srvstateRollbacks(st),
-						"",
-						srvstateDivergences(st),
+					next := updSrvstate(
+						st,
+						_entry(ent),
+						_app(migrated),
+						_snap(snap),
+						_ups(alWrap((srvstateUps(st) + func() any { if alTruthy(down) { return 0 }; return 1 }()))),
+						_downs(alWrap((srvstateDowns(st) + func() any { if alTruthy(down) { return 1 }; return 0 }()))),
+						_lastError(""),
 					)
 					if (remainingMs(limit) == 0) {
 						return srvTransitionError(st, target, "reload: upgrade deadline expired")
@@ -3459,28 +3437,15 @@ func reloadCast[S any, Q any, R any, K any, X any](srv ReloadSrvPid[S, Q, R, K, 
 func requestUpgrade[S any, Q any, R any, K any, X any](srv ReloadSrvPid[S, Q, R, K, X], vsn AlSym, extra X, timeoutMs int64, canary int64, owner *AlPid[AlSym], down bool) res.Result[AlSym, string] {
 	deadline := deadlineIn(boundedMs(timeoutMs, 5000))
 	window := boundedMs(canary, 0)
-	reply := srvRpc(
+	err := res.err("reload: upgrade reply timed out or server unavailable")
+	return srvCallRpc(
 		srv,
-		func(from any) any {
-			return send(
-				srv,
-				SrvUpgrade{Ref: 0, From: from, TargetVsn: vsn, Extra: extra, Deadline: deadline, CanaryMs: window, Owner: owner, Downgrade: down},
-			)
-		},
+		SrvUpgrade{Ref: 0, From: __from, TargetVsn: vsn, Extra: extra, Deadline: deadline, CanaryMs: window, Owner: owner, Downgrade: down},
 		alWrap((deadline + 100000000)),
+		err,
+		SrvUpgradeReply{Ref: _, Res: outcome},
+		outcome,
 	)
-	err := "reload: upgrade reply timed out or server unavailable"
-	if (reply == nil) {
-		return res.err(err)
-	} else {
-		__xar_m := reply
-		if __xar_v, ok := __xar_m.(SrvUpgradeReply); ok {
-			outcome := __xar_v.Res
-			_ = outcome
-			return outcome
-		}
-		return res.err(err)
-	}
 }
 
 // Migrate and health-check under one caller deadline, optionally protecting canary writes.
@@ -3501,27 +3466,14 @@ func reloadDowngrade[S any, Q any, R any, K any, X any](srv ReloadSrvPid[S, Q, R
 func requestSuspend[S any, Q any, R any, K any, X any](srv ReloadSrvPid[S, Q, R, K, X], timeoutMs int64, leaseMs int64, owner *AlPid[AlSym], hold bool) bool {
 	deadline := deadlineIn(boundedMs(timeoutMs, 5000))
 	lease := deadlineIn(leaseMs)
-	reply := srvRpc(
+	return srvCallRpc(
 		srv,
-		func(from any) any {
-			return send(
-				srv,
-				SrvSuspend{Ref: 0, From: from, Deadline: deadline, Lease: lease, Owner: owner, Hold: hold},
-			)
-		},
+		SrvSuspend{Ref: 0, From: __from, Deadline: deadline, Lease: lease, Owner: owner, Hold: hold},
 		deadline,
+		nil,
+		SrvBoolReply{Ref: _, Ok: ok},
+		ok,
 	)
-	if (reply == nil) {
-		return nil
-	} else {
-		__xar_m := reply
-		if __xar_v, ok := __xar_m.(SrvBoolReply); ok {
-			ok := __xar_v.Ok
-			_ = ok
-			return ok
-		}
-		return nil
-	}
 }
 
 // Buffer business traffic until explicitly resumed or the positive suspend lease elapses.
@@ -3545,24 +3497,14 @@ func reloadSuspend[S any, Q any, R any, K any, X any](srv ReloadSrvPid[S, Q, R, 
 // local
 // !caps: (!io !actors !try)
 func requestResume[S any, Q any, R any, K any, X any](srv ReloadSrvPid[S, Q, R, K, X], timeoutMs int64, owner *AlPid[AlSym], commit bool) bool {
-	reply := srvRpc(
+	return srvCallRpc(
 		srv,
-		func(from any) any {
-			return send(srv, SrvResume{Ref: 0, From: from, Owner: owner, Commit: commit})
-		},
+		SrvResume{Ref: 0, From: __from, Owner: owner, Commit: commit},
 		deadlineIn(boundedMs(timeoutMs, 5000)),
+		nil,
+		SrvBoolReply{Ref: _, Ok: ok},
+		ok,
 	)
-	if (reply == nil) {
-		return nil
-	} else {
-		__xar_m := reply
-		if __xar_v, ok := __xar_m.(SrvBoolReply); ok {
-			ok := __xar_v.Ok
-			_ = ok
-			return ok
-		}
-		return nil
-	}
 }
 
 // Resume pending work in FIFO order without waiting for handlers to finish.
@@ -3574,45 +3516,27 @@ func reloadResume[S any, Q any, R any, K any, X any](srv ReloadSrvPid[S, Q, R, K
 // Query committed live status, or return nil if the server does not respond.
 // !caps: (!io !actors !try)
 func reloadStatus[S any, Q any, R any, K any, X any](srv ReloadSrvPid[S, Q, R, K, X], timeoutMs int64) *ReloadStatus {
-	reply := srvRpc(
+	return srvCallRpc(
 		srv,
-		func(from any) any {
-			return send(srv, SrvGetStatus{Ref: 0, From: from})
-		},
+		SrvGetStatus{Ref: 0, From: __from},
 		deadlineIn(boundedMs(timeoutMs, 5000)),
+		nil,
+		SrvStatusReply{Ref: _, Status: st},
+		st,
 	)
-	if (reply == nil) {
-		return nil
-	} else {
-		__xar_m := reply
-		if __xar_v, ok := __xar_m.(SrvStatusReply); ok {
-			st := __xar_v.Status
-			_ = st
-			return st
-		}
-		return nil
-	}
 }
 
 // Stop at the next FIFO control opportunity, even when business traffic is suspended.
 // !caps: (!io !actors !try)
 func reloadServerStop[S any, Q any, R any, K any, X any](srv ReloadSrvPid[S, Q, R, K, X], timeoutMs int64) bool {
-	reply := srvRpc(
+	return srvCallRpc(
 		srv,
-		func(from any) any {
-			return send(srv, SrvStop{Ref: 0, From: from})
-		},
+		SrvStop{Ref: 0, From: __from},
 		deadlineIn(boundedMs(timeoutMs, 5000)),
+		nil,
+		SrvStopped{Ref: _},
+		true,
 	)
-	if (reply == nil) {
-		return nil
-	} else {
-		__xar_m := reply
-		if _, ok := __xar_m.(SrvStopped); ok {
-			return true
-		}
-		return nil
-	}
 }
 
 // Kill servers started by a fleet start that failed part-way, so no orphan keeps running.
@@ -3838,24 +3762,14 @@ func fleetMigrate[S any, Q any, R any, K any, X any](items []FleetItem[S, Q, R, 
 // local
 // !caps: (!io !actors !try)
 func requestFleetStatus[S any, Q any, R any, K any, X any](srv ReloadSrvPid[S, Q, R, K, X], owner AlPid[AlSym], timeout int64) *ReloadStatus {
-	reply := srvRpc(
+	return srvCallRpc(
 		srv,
-		func(from any) any {
-			return send(srv, SrvGetFleetStatus{Ref: 0, From: from, Owner: owner})
-		},
+		SrvGetFleetStatus{Ref: 0, From: __from, Owner: owner},
 		deadlineIn(timeout),
+		nil,
+		SrvStatusReply{Ref: _, Status: st},
+		st,
 	)
-	if (reply == nil) {
-		return nil
-	} else {
-		__xar_m := reply
-		if __xar_v, ok := __xar_m.(SrvStatusReply); ok {
-			st := __xar_v.Status
-			_ = st
-			return st
-		}
-		return nil
-	}
 }
 
 // Check every held worker and reject missing status or uncommitted versions before publication.
@@ -3893,24 +3807,14 @@ func fleetReady[S any, Q any, R any, K any, X any](items []FleetItem[S, Q, R, K,
 // local
 // !caps: (!io !actors !try)
 func requestRestore[S any, Q any, R any, K any, X any](srv ReloadSrvPid[S, Q, R, K, X], owner AlPid[AlSym], timeout int64) AlSym {
-	reply := srvRpc(
+	return srvCallRpc(
 		srv,
-		func(from any) any {
-			return send(srv, SrvRestoreSnapshot{Ref: 0, From: from, Owner: owner})
-		},
+		SrvRestoreSnapshot{Ref: 0, From: __from, Owner: owner},
 		deadlineIn(timeout),
+		alSym("restore-failed"),
+		SrvRestored{Ref: _, Outcome: outcome},
+		outcome,
 	)
-	if (reply == nil) {
-		return alSym("restore-failed")
-	} else {
-		__xar_m := reply
-		if __xar_v, ok := __xar_m.(SrvRestored); ok {
-			outcome := __xar_v.Outcome
-			_ = outcome
-			return outcome
-		}
-		return alSym("restore-failed")
-	}
 }
 
 // Verify restore and resume independently, and report unavailable versions explicitly as nil.

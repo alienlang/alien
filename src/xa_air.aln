@@ -505,9 +505,10 @@
 (def xa-tgt-cap-deny-win64 () -> int
   (xa-air-cap-bit "jit"))
 
-;; Return the Android NDK denied capability bitmask (!exec | !actors | !jit).
+;; Return the Android NDK denied capability bitmask (!exec | !jit): app sandboxes forbid exec and W^X JIT pages, while
+;; actors run on Bionic pthreads (stock OS-thread actors and the --acr epoll green-actor runtime).
 (def xa-tgt-cap-deny-android () -> int
-  (fxor (xa-air-cap-bit "exec") (fxor (xa-air-cap-bit "actors") (xa-air-cap-bit "jit"))))
+  (fxor (xa-air-cap-bit "exec") (xa-air-cap-bit "jit")))
 
 ;; Reject capabilities without a runtime implementation on browser wasm32.
 (def xa-tgt-cap-deny-wasm-unknown () -> int

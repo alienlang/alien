@@ -111,6 +111,7 @@ func alLen(v any) int64 {
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
+func alList(xs ...any) []any { return xs }
 func alGet(m map[any]any, k any) any { return m[k] }
 func alPut(m any, k, v any) any {
 	if mp, ok := m.(map[any]any); ok {
@@ -128,6 +129,9 @@ func alDel(m map[any]any, k any) map[any]any {
 	return out
 }
 func alRecvTimeout(ms int64) any { _ = ms; return nil }
+func alQuasiquote(x any) any { return x }
+func alUnquote(x any) any { return x }
+func alUnquoteSplice(x any) any { return x }
 
 // module acr_swim
 
@@ -423,184 +427,84 @@ func idleProbe() SwimProbe {
 	return makeSwimprobe(alSym("idle"), 0, "", nil, 0)
 }
 
-// Copy of st with a new membership map.
+// Emit one SwimState construction, copying all fields not explicitly replaced by an update.
+// macro
+func swimCopyState(st any, updates ...any) any {
+	fieldValue := func(self any, field any, xs any) any {
+		if (xs == nil) {
+			return alTail(field)
+		} else if alEq(alHead(field), alHead(alHead(xs))) {
+			return alHead(alTail(alHead(xs)))
+		} else {
+			return self(self, field, alTail(xs))
+		}
+	}
+	fields := func(self any, xs any, acc any) any {
+		if (xs == nil) {
+			return reverse(acc)
+		} else {
+			return self(self, alTail(xs), alCons(fieldValue(fieldValue, alHead(xs), updates), acc))
+		}
+	}
+	return alQuasiquote(alList(alSym("make-swimstate"), alUnquoteSplice(fields(
+		fields,
+		alQuasiquote(alList(alList(alSym("id"), alSym("swimstate-id"), alUnquote(st)), alList(alSym("me"), alSym("swimstate-me"), alUnquote(st)), alList(alSym("cfg"), alSym("swimstate-cfg"), alUnquote(st)), alList(alSym("incarnation"), alSym("swimstate-incarnation"), alUnquote(st)), alList(alSym("members"), alSym("swimstate-members"), alUnquote(st)), alList(alSym("crdts"), alSym("swimstate-crdts"), alUnquote(st)), alList(alSym("probe"), alSym("swimstate-probe"), alUnquote(st)), alList(alSym("next-seq"), alSym("swimstate-next-seq"), alUnquote(st)), alList(alSym("next-probe-ns"), alSym("swimstate-next-probe-ns"), alUnquote(st)), alList(alSym("rng"), alSym("swimstate-rng"), alUnquote(st)), alList(alSym("relays"), alSym("swimstate-relays"), alUnquote(st)), alList(alSym("next-tick-ns"), alSym("swimstate-next-tick-ns"), alUnquote(st)), alList(alSym("probe-cursor"), alSym("swimstate-probe-cursor"), alUnquote(st)))),
+		nil,
+	))))
+}
+
+// Replace the membership map without changing other state.
 // local
 func withMembers(st SwimState, m map[string]SwimMember) SwimState {
-	return makeSwimstate(
-		swimstateId(st),
-		swimstateMe(st),
-		swimstateCfg(st),
-		swimstateIncarnation(st),
-		m,
-		swimstateCrdts(st),
-		swimstateProbe(st),
-		swimstateNextSeq(st),
-		swimstateNextProbeNs(st),
-		swimstateRng(st),
-		swimstateRelays(st),
-		swimstateNextTickNs(st),
-		swimstateProbeCursor(st),
-	)
+	return swimCopyState(st, members(m))
 }
 
-// Copy of st with a new incarnation and membership map (self-refutation).
+// Commit the new incarnation and membership map together during self-refutation.
 // local
 func withIncMembers(st SwimState, inc int64, m map[string]SwimMember) SwimState {
-	return makeSwimstate(
-		swimstateId(st),
-		swimstateMe(st),
-		swimstateCfg(st),
-		inc,
-		m,
-		swimstateCrdts(st),
-		swimstateProbe(st),
-		swimstateNextSeq(st),
-		swimstateNextProbeNs(st),
-		swimstateRng(st),
-		swimstateRelays(st),
-		swimstateNextTickNs(st),
-		swimstateProbeCursor(st),
-	)
+	return swimCopyState(st, incarnation(inc), members(m))
 }
 
-// Copy of st with a new CRDT map.
+// Replace the local CRDT map after a gossip merge or update.
 // local
 func withCrdts(st SwimState, cm map[string]crdt.Crdtval) SwimState {
-	return makeSwimstate(
-		swimstateId(st),
-		swimstateMe(st),
-		swimstateCfg(st),
-		swimstateIncarnation(st),
-		swimstateMembers(st),
-		cm,
-		swimstateProbe(st),
-		swimstateNextSeq(st),
-		swimstateNextProbeNs(st),
-		swimstateRng(st),
-		swimstateRelays(st),
-		swimstateNextTickNs(st),
-		swimstateProbeCursor(st),
-	)
+	return swimCopyState(st, crdts(cm))
 }
 
-// Copy of st with a new probe record.
+// Replace the outstanding probe record.
 // local
 func withProbe(st SwimState, pr SwimProbe) SwimState {
-	return makeSwimstate(
-		swimstateId(st),
-		swimstateMe(st),
-		swimstateCfg(st),
-		swimstateIncarnation(st),
-		swimstateMembers(st),
-		swimstateCrdts(st),
-		pr,
-		swimstateNextSeq(st),
-		swimstateNextProbeNs(st),
-		swimstateRng(st),
-		swimstateRelays(st),
-		swimstateNextTickNs(st),
-		swimstateProbeCursor(st),
-	)
+	return swimCopyState(st, probe(pr))
 }
 
-// Copy of st with a new PRNG state.
+// Advance the stored PRNG state.
 // local
 func withRng(st SwimState, rng int64) SwimState {
-	return makeSwimstate(
-		swimstateId(st),
-		swimstateMe(st),
-		swimstateCfg(st),
-		swimstateIncarnation(st),
-		swimstateMembers(st),
-		swimstateCrdts(st),
-		swimstateProbe(st),
-		swimstateNextSeq(st),
-		swimstateNextProbeNs(st),
-		rng,
-		swimstateRelays(st),
-		swimstateNextTickNs(st),
-		swimstateProbeCursor(st),
-	)
+	return swimCopyState(st, rng(rng))
 }
 
-// Copy of st with a new relay table.
+// Replace the outstanding ping-req relays.
 // local
 func withRelays(st SwimState, rs []SwimRelay) SwimState {
-	return makeSwimstate(
-		swimstateId(st),
-		swimstateMe(st),
-		swimstateCfg(st),
-		swimstateIncarnation(st),
-		swimstateMembers(st),
-		swimstateCrdts(st),
-		swimstateProbe(st),
-		swimstateNextSeq(st),
-		swimstateNextProbeNs(st),
-		swimstateRng(st),
-		rs,
-		swimstateNextTickNs(st),
-		swimstateProbeCursor(st),
-	)
+	return swimCopyState(st, relays(rs))
 }
 
-// Copy of st with new probe, sequence counter, next-probe deadline and PRNG state.
+// Record the probe, next sequence and deadline, and PRNG state for a new round.
 // local
 func withProbeRound(st SwimState, pr SwimProbe, seq int64, nextP int64, rng int64) SwimState {
-	return makeSwimstate(
-		swimstateId(st),
-		swimstateMe(st),
-		swimstateCfg(st),
-		swimstateIncarnation(st),
-		swimstateMembers(st),
-		swimstateCrdts(st),
-		pr,
-		seq,
-		nextP,
-		rng,
-		swimstateRelays(st),
-		swimstateNextTickNs(st),
-		swimstateProbeCursor(st),
-	)
+	return swimCopyState(st, probe(pr), nextSeq(seq), nextProbeNs(nextP), rng(rng))
 }
 
-// Copy of st with a new round-robin probe cursor (id of the last probed member).
+// Advance the round-robin probe cursor to the last probed member.
 // local
 func withCursor(st SwimState, c string) SwimState {
-	return makeSwimstate(
-		swimstateId(st),
-		swimstateMe(st),
-		swimstateCfg(st),
-		swimstateIncarnation(st),
-		swimstateMembers(st),
-		swimstateCrdts(st),
-		swimstateProbe(st),
-		swimstateNextSeq(st),
-		swimstateNextProbeNs(st),
-		swimstateRng(st),
-		swimstateRelays(st),
-		swimstateNextTickNs(st),
-		c,
-	)
+	return swimCopyState(st, probeCursor(c))
 }
 
-// Copy of st with a new monotonic next-tick deadline.
+// Set the monotonic deadline for the next tick.
 // local
 func withNextTick(st SwimState, tNs int64) SwimState {
-	return makeSwimstate(
-		swimstateId(st),
-		swimstateMe(st),
-		swimstateCfg(st),
-		swimstateIncarnation(st),
-		swimstateMembers(st),
-		swimstateCrdts(st),
-		swimstateProbe(st),
-		swimstateNextSeq(st),
-		swimstateNextProbeNs(st),
-		swimstateRng(st),
-		swimstateRelays(st),
-		tNs,
-		swimstateProbeCursor(st),
-	)
+	return swimCopyState(st, nextTickNs(tNs))
 }
 
 // Advance a deterministic 31-bit linear congruential PRNG state (callers use only its high bits,

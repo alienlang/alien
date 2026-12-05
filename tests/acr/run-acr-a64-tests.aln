@@ -452,8 +452,8 @@
                        (list "--strict-types"))
                      t69))
               (t71 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case-flags t70 acr-comp alien-cli "t42_acr_sessions" "4" 120 verbose
-                       (list "--strict-types"))
+                     (run-a64-lib-case-flags-env t70 acr-comp alien-cli "t42_acr_sessions" "4" 120 verbose
+                       (list "--strict-types") (list (cons "ALIEN_ACR_MAX_LIVE" "256")) " MAX_LIVE=256")
                      t70))
               (t72 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
                      (run-a64-lib-case-flags t71 acr-comp alien-cli "t38_acr_quic_h3" "4" 180 verbose
@@ -578,10 +578,13 @@
               (t103 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
                       (run-a64-lib-case-flags t102 acr-comp alien-cli "t_r16_acr_remset_detach_and_w4g" "4" 180 verbose
                         (list "--strict-types"))
-                      (record-skip t102 "t_r16_acr_remset_detach_and_w4g [aarch64]: build/alien CLI not found"))))
-         (print (cat "=== ACR AArch64 QEMU Test Suite Summary: PASS=" (str (at t103 0))
-                     " FAIL=" (str (at t103 1)) " SKIP=" (str (at t103 2)) " ==="))
-         (if (fx= (at t103 1) 0) 0 1))))))
+                      (record-skip t102 "t_r16_acr_remset_detach_and_w4g [aarch64]: build/alien CLI not found")))
+              (t104 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+                      (run-a64-lib-case t103 acr-comp alien-cli "t59_acr_ring_handoff" "4" 180 verbose)
+                      (record-skip t103 "t59_acr_ring_handoff [aarch64]: build/alien CLI not found"))))
+         (print (cat "=== ACR AArch64 QEMU Test Suite Summary: PASS=" (str (at t104 0))
+                     " FAIL=" (str (at t104 1)) " SKIP=" (str (at t104 2)) " ==="))
+         (if (fx= (at t104 1) 0) 0 1))))))
 
 ;; Build declarative CLI option specs for run-acr-a64-tests.aln.
 (def- cli-specs () -> (list any)

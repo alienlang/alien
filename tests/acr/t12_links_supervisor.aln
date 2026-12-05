@@ -332,6 +332,9 @@
     (check-children sup-b me "phase5b-sup-still-alive" (list (list 'wb0 q3)))
     (stop-supervisor sup-b "phase5b-sup-stopped")))
 
+;; Erase a malformed test value to dynamic any so runtime guard checks bypass static ChildSpec typing.
+(def- as-dyn ((x any)) -> any x)
+
 ;; Reject malformed specs synchronously, including when a valid child precedes the bad one.
 (def- check-child-specs ((me pid)) -> bool (!io !actors !dyn !try)
   (let* ((valid (list 'quick sup-quick-child nil))
@@ -340,9 +343,9 @@
          (not-fn (list 'not-fn 7 nil))
          (dotted (list 'dotted sup-quick-child (cons 1 2)))
          (valid-typed (acr_supervisor/acr-child-spec 'tquick sup-quick-child))
-         (bad-typed-list (if (fx= 0 1) (list valid-typed) (list valid)))
-         (bad-typed-second (if (fx= 0 1) (list valid-typed) (list valid-typed 'not-a-spec)))
-         (dotted-typed (if (fx= 0 1) (list valid-typed) (cons valid-typed 'tail)))
+         (bad-typed-list (as-dyn (list valid)))
+         (bad-typed-second (as-dyn (list valid-typed 'not-a-spec)))
+         (dotted-typed (as-dyn (cons valid-typed 'tail)))
          (strategy-result (xa-try (lambda () -> pid (acr_supervisor/start-supervisor 'one-for-one (list valid long) 0))))
          (opts-result (xa-try (lambda () -> pid (acr_supervisor/start-supervisor-opts 'one-for-all (list short) 0 1))))
          (legacy-result (xa-try (lambda () -> pid (acr_supervisor/start-supervisor me (list not-fn) 0))))

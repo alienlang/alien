@@ -583,16 +583,22 @@ pub mod acr_h3 {
         }
     }
 
+    /// Bind adjacent QUIC varint results without attempting the second read when the first fails.
+    // macro
+    pub fn with_vlq_pair(names: Val, s: Val, off: Val, body: Val) -> Val {
+        let fst = head(names);
+        let snd = head(tail(names));
+        vec![sym("let*"), vec![vec![fst, vec![sym("q/quic-vlq-decode"), s, off]], vec![snd, vec![sym("if"), vec![sym("null"), fst], None, vec![sym("q/quic-vlq-decode"), s, vec![sym("cdr"), fst]]]]], unquote_splicing(body)]
+    }
+
     /// Decode the pairs of a validated SETTINGS payload.
     // local
     fn dec_settings(s: String, off: i64, acc: Vec<(i64, i64)>) -> Vec<(i64, i64)> {
-        let k = q::quic_vlq_decode(s, off);
-        let v = (if k.is_none() { None } else { q::quic_vlq_decode(s, tail(k)) });
-        if (k.is_none() || v.is_none()) {
+        with_vlq_pair(k(v), s, off, if (k.is_none() || v.is_none()) {
             reverse(acc)
         } else {
             dec_settings(s, tail(v), cons(cons(head(k), head(v)), acc))
-        }
+        })
     }
 
     /// Decode a payload that must be exactly one varint.
@@ -667,24 +673,24 @@ pub mod acr_h3 {
     /// Decode the complete frame at off as (frame . next).
     // local
     fn frame_at(s: String, off: i64) -> Option<(H3Frame, i64)> {
-        let t1 = q::quic_vlq_decode(s, off);
-        let l1 = (if t1.is_none() { None } else { q::quic_vlq_decode(s, tail(t1)) });
-        if (t1.is_none() || l1.is_none()) {
+        with_vlq_pair(t1(l1), s, off, if (t1.is_none() || l1.is_none()) {
             None
         } else {
-            let p0 = tail(l1);
-            let n = head(l1);
-            let f = if ((n < 0) || (n > al_wrap((s.len() - p0)))) {
-                None
-            } else {
-                make_frame(head(t1), (&s[p0..al_wrap((p0 + n))] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
-            };
-            if f.is_none() {
-                None
-            } else {
-                cons(f, al_wrap((p0 + n)))
+            {
+                let p0 = tail(l1);
+                let n = head(l1);
+                let f = if ((n < 0) || (n > al_wrap((s.len() - p0)))) {
+                    None
+                } else {
+                    make_frame(head(t1), (&s[p0..al_wrap((p0 + n))] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
+                };
+                if f.is_none() {
+                    None
+                } else {
+                    cons(f, al_wrap((p0 + n)))
+                }
             }
-        }
+        })
     }
 
     /// Decode every frame in a complete buffer.
@@ -1429,29 +1435,29 @@ pub mod acr_h3 {
         if (off >= s.len()) {
             0
         } else {
-            let t1 = q::quic_vlq_decode(s, off);
-            let l1 = (if t1.is_none() { None } else { q::quic_vlq_decode(s, tail(t1)) });
-            let ft = (if t1.is_none() { -1 } else { head(t1) });
-            if ((ft == 2) ||
-                (ft == 3) ||
-                (ft == 4) ||
-                (ft == 6) ||
-                (ft == 7) ||
-                (ft == 8) ||
-                (ft == 9) ||
-                (ft == 13)) {
-                261
-            } else if (ft == 5) {
-                if al_truthy(from_server) {
-                    264
-                } else {
+            with_vlq_pair(t1(l1), s, off, {
+                let ft = (if t1.is_none() { -1 } else { head(t1) });
+                if ((ft == 2) ||
+                    (ft == 3) ||
+                    (ft == 4) ||
+                    (ft == 6) ||
+                    (ft == 7) ||
+                    (ft == 8) ||
+                    (ft == 9) ||
+                    (ft == 13)) {
                     261
+                } else if (ft == 5) {
+                    if al_truthy(from_server) {
+                        264
+                    } else {
+                        261
+                    }
+                } else if (l1.is_none() || (head(l1) > al_wrap((s.len() - tail(l1))))) {
+                    262
+                } else {
+                    request_frame_code(s, al_wrap((tail(l1) + head(l1))), from_server)
                 }
-            } else if (l1.is_none() || (head(l1) > al_wrap((s.len() - tail(l1))))) {
-                262
-            } else {
-                request_frame_code(s, al_wrap((tail(l1) + head(l1))), from_server)
-            }
+            })
         }
     }
 
@@ -1526,13 +1532,7 @@ pub mod acr_h3 {
     /// Declared payload length of the frame at the start of buf, or -1 while its header is incomplete.
     // local
     fn declared_len(buf: String) -> i64 {
-        let t1 = q::quic_vlq_decode(buf, 0);
-        let l1 = (if t1.is_none() { None } else { q::quic_vlq_decode(buf, tail(t1)) });
-        if l1.is_none() {
-            -1
-        } else {
-            head(l1)
-        }
+        with_vlq_pair(t1(l1), buf, 0, (if l1.is_none() { -1 } else { head(l1) }))
     }
 
     /// Apply the control stream rules (RFC 9114 Sections 5.2, 6.2.1, 7.2) to the first frame in buf:

@@ -4413,10 +4413,12 @@ export function xaAirOptHInlineDataOkP(args: unknown, dataKinds: unknown): unkno
 }
 
 /**
- * Checks whether an instruction is safe to clone during AIR-H inlining: no calls, scoping/closure/refine/case/
- * low-level ops, consuming ops, unique facts, disallowed op flags, or mutable data references.
+ * Checks whether an instruction is safe to clone during AIR-H inlining: no calls, scoping/closure/case/low-level ops,
+ * consuming ops, unique facts, disallowed op flags, or mutable data references. `h.refine` is allowed only in
+ * multi-block DAG callees (`allow-refine-p`) and only when its input is a `val`-typed `'var` (so `bind-params`
+ * always preserves `'var` invariants after parameter substitution).
  */
-export function xaAirOptHInlineInstOkP(ins: unknown, valtbl: unknown, dataKinds: unknown): unknown {
+export function xaAirOptHInlineInstOkP(ins: unknown, valtbl: unknown, dataKinds: unknown, allowRefineP: unknown): unknown {
   const op = xaAirInstOp(ins);
   const opstr = al_str(op);
   const info = xaAirOpInfo(op);
@@ -4426,6 +4428,24 @@ export function xaAirOptHInlineInstOkP(ins: unknown, valtbl: unknown, dataKinds:
     const flags = xaAirVOpFlags(info);
     if (al_truthy(xaAirVAnyCallOpP(opstr))) {
       return null;
+    } else if (al_equal(opstr, "h.refine")) {
+      const args = xaAirInstArgs(ins);
+      const a0 = (pairp(args) ? head(args) : null);
+      const ty0 = (((!(a0 === null)) && al_eq(xaAirVOpTag(a0), sym("var"))) ? xaAirVOpType(a0, valtbl) : null);
+      return (
+        al_truthy(allowRefineP)
+          ? (
+            al_bool((!(ty0 === null))) &&
+            (
+              al_equal(al_str(ty0), "val") &&
+              (
+                al_bool((!(al_truthy(xaAirVHasFactP(xaAirInstFacts(ins), "unique"))))) &&
+                al_bool((!(al_truthy(xaAirOptHInlineDstsUniqueP(xaAirInstDsts(ins), valtbl)))))
+              )
+            )
+          )
+          : null
+      );
     } else if ((al_equal(opstr, "h.catch.enter") ||
       al_equal(opstr, "h.catch.exit") ||
       al_equal(opstr, "h.arena.enter") ||
@@ -4455,13 +4475,13 @@ export function xaAirOptHInlineInstOkP(ins: unknown, valtbl: unknown, dataKinds:
 }
 
 /** Verifies that every instruction in a candidate callee block passes AIR-H inline safety checks. */
-export function xaAirOptHInlineInstsOkP(insts: unknown, i: unknown, n: unknown, valtbl: unknown, dataKinds: unknown): unknown {
+export function xaAirOptHInlineInstsOkP(insts: unknown, i: unknown, n: unknown, valtbl: unknown, dataKinds: unknown, allowRefineP: unknown): unknown {
   if ((i >= n)) {
     return true;
-  } else if ((!(al_truthy(xaAirOptHInlineInstOkP(al_vec_ref(insts, i), valtbl, dataKinds))))) {
+  } else if ((!(al_truthy(xaAirOptHInlineInstOkP(al_vec_ref(insts, i), valtbl, dataKinds, allowRefineP))))) {
     return null;
   } else {
-    return xaAirOptHInlineInstsOkP(insts, al_wrap((i + 1n)), n, valtbl, dataKinds);
+    return xaAirOptHInlineInstsOkP(insts, al_wrap((i + 1n)), n, valtbl, dataKinds, allowRefineP);
   }
 }
 
@@ -4592,7 +4612,7 @@ export function xaAirOptHInlineMultiBlksOkP(blocks: unknown, b: unknown, nb: unk
     if (((al_wrap((ntot + nb)) <= maxInsts) &&
       (!(al_truthy(xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler")))) &&
       al_truthy(xaAirOptHInlineParamsOkP(xaAirBlkParams(blk), valtbl)) &&
-      al_truthy(xaAirOptHInlineInstsOkP(insts, 0n, ni, valtbl, dataKinds)) &&
+      al_truthy(xaAirOptHInlineInstsOkP(insts, 0n, ni, valtbl, dataKinds, true)) &&
       al_truthy(xaAirOptHInlineTermOkP(term, nrets, dataKinds, true)) &&
       al_truthy(xaAirOptHInlineTermRefsValidP(xaAirTermArgs(term), blkidx)))) {
       return xaAirOptHInlineMultiBlksOkP(blocks, al_wrap((b + 1n)), nb, nrets, valtbl, blkidx, dataKinds, ntot, nret, maxInsts);
@@ -4631,7 +4651,7 @@ export function xaAirOptHInlineCalleeOkP(fn: unknown, dataKinds: unknown): unkno
                     (xaListLen(xaAirBlkParams(blk0)) === xaListLen(xaAirFnParams(fn)))
                       ? (
                         al_truthy(xaAirOptHInlineParamsOkP(xaAirFnParams(fn), valtbl))
-                          ? xaAirOptHInlineInstsOkP(insts, 0n, al_len(insts), valtbl, dataKinds)
+                          ? xaAirOptHInlineInstsOkP(insts, 0n, al_len(insts), valtbl, dataKinds, null)
                           : null
                       )
                       : null
@@ -4817,12 +4837,7 @@ export function xaAirOptHInlineRenameDsts(cdsts: unknown, instFacts: unknown, op
   }
 }
 
-/**
- * Clones a callee block's instructions into the caller with fresh destinations, substituted args, renamed facts, and source spans.
- * `h.refine` requires its first arg to stay a `'var` (verifier invariant); if substitution would fold it to a constant,
- * keep the ORIGINAL (unrenamed) first arg so the clone still parses. In practice an inlined h.refine over a constant
- * is then dead-coded or folded by cfold.
- */
+/** Clones a callee block's instructions into the caller with fresh destinations, substituted args, renamed facts, and source spans. */
 export function xaAirOptHInlineCloneInsts(cinsts: unknown, i: unknown, n: unknown, callSrc: unknown, usedNames: unknown, curVt: unknown, cnt: unknown, inlSubst: unknown, acc: unknown): unknown {
   if ((i >= n)) {
     return [usedNames, curVt, cnt, inlSubst, acc];
@@ -4830,16 +4845,7 @@ export function xaAirOptHInlineCloneInsts(cinsts: unknown, i: unknown, n: unknow
     const cins = al_vec_ref(cinsts, i);
     const op = xaAirInstOp(cins);
     const cfacts = xaAirInstFacts(cins);
-    const oargs = xaAirInstArgs(cins);
-    const sargs = xaAirOptHInlineSubstOps(oargs, inlSubst, null);
-    const nargs = (
-      (al_equal((stringp(op) ? op : al_str(op)), "h.refine") &&
-        pairp(sargs) &&
-        pairp(oargs) &&
-        (!(al_eq(xaAirVOpTag(head(sargs)), sym("var")))))
-        ? cons(head(oargs), tail(sargs))
-        : sargs
-    );
+    const nargs = xaAirOptHInlineSubstOps(xaAirInstArgs(cins), inlSubst, null);
     const dr = xaAirOptHInlineRenameDsts(xaAirInstDsts(cins), cfacts, op, usedNames, curVt, cnt, inlSubst, null);
     const ndsts = nth(0n, dr);
     const u1 = nth(1n, dr);
@@ -5346,8 +5352,12 @@ export function xaAirOptHTcDevirtBlk(blk: unknown, callerName: unknown, callerRe
     const ok = (
       (!(callee === null))
         ? (
-          al_truthy(xaAirOptHTcDevirtOkP(callee))
-            ? (al_equal(xaListLen(callerRets), 1n) && al_equal(head(callerRets), head(xaAirFnRets(callee))))
+          (xaAirTermAttrs(term) === null)
+            ? (
+              al_truthy(xaAirOptHTcDevirtOkP(callee))
+                ? (al_equal(xaListLen(callerRets), 1n) && al_equal(head(callerRets), head(xaAirFnRets(callee))))
+                : null
+            )
             : null
         )
         : null

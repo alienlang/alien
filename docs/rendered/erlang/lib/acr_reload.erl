@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 128 fns, 22 structs | 81 effectful]
+% [Alien pure view (erlang) | 129 fns, 22 structs | 79 effectful]
 % effects: spawn=5
 -module(acr_reload).
 -export([reload_sha256_hex/1, reload_validate_xao_bytes/3, reload_validate_xao_file/3, reload_build_xao7_bytes/5, versionspec_version/1, versionspec_metadata/1, versionspec_xao_info/1, make_version_spec/7, reload_registry_start/0, reload_register_version/2, reload_load_xao_version/5, reload_get_version/2, reload_current_version/1, reload_history/1, reload_registry_stop/1, reload_server_start/3, reload_call_result/3, reload_call/3, reload_cast/2, reload_upgrade/5, reload_downgrade/4, reload_suspend_lease/3, reload_suspend/2, reload_resume/2, reload_status/2, reload_server_stop/2, reload_fleet_start/4, reload_fleet_stop/2, reload_fleet_upgrade/8]).
@@ -1136,19 +1136,20 @@ versionspece_with_metadata(Rec, Val) -> Rec#versionspece{metadata = Val}.
 versionspece_xao_info(#versionspece{xao_info = Val}) -> Val.
 versionspece_with_xao_info(Rec, Val) -> Rec#versionspece{xao_info = Val}.
 
-%% Stable accessor name for the version symbol at any effect instantiation.
+%% Stable accessor name for the version symbol at any effect instantiation. Reading a field runs no
+%% callback, so it stays pure like the pre-port struct accessor (a !dyn spec must not demand !dyn here).
 % !caps: !e
 % -spec versionspec_version(versionspece(S, Q, R, K, X)) -> atom().
 versionspec_version(Spec) ->
     versionspece_version(Spec).
 
-%% Stable accessor name for the release metadata at any effect instantiation.
+%% Stable, pure accessor name for the release metadata at any effect instantiation.
 % !caps: !e
 % -spec versionspec_metadata(versionspece(S, Q, R, K, X)) -> #{atom() => string()}.
 versionspec_metadata(Spec) ->
     versionspece_metadata(Spec).
 
-%% Stable accessor name for the attached artifact record at any effect instantiation.
+%% Stable, pure accessor name for the attached artifact record at any effect instantiation.
 % !caps: !e
 % -spec versionspec_xao_info(versionspece(S, Q, R, K, X)) -> xaoinfo() | nil.
 versionspec_xao_info(Spec) ->
@@ -1435,6 +1436,15 @@ regstate_with_next_seq(Rec, Val) -> Rec#regstate{next_seq = Val}.
 regstate_committed(#regstate{committed = Val}) -> Val.
 regstate_with_committed(Rec, Val) -> Rec#regstate{committed = Val}.
 
+%% Emit a synchronous registry gen-call extracting one ReloadRegResp variant, returning default on nil/other.
+% @macro
+reg_rpc(Reg, MsgForm, TimeoutExpr, Default, Pat, Expr) ->
+    [
+        'let',
+        [['__resp', ['otp/gen-call', Reg, MsgForm, TimeoutExpr]]],
+        ['if', [null, '__resp'], Default, [match, '__resp', [Pat, Expr], ['_', Default]]]
+    ].
+
 %% Append a timestamped audit entry to the registry state.
 % local
 % !caps: !io
@@ -1564,16 +1574,15 @@ reg_record_audit(Reg, Action, FromVsn, ToVsn, Outcome, Detail) ->
     Resp = acr_otp:gen_call(Reg, {regrecordaudit, Action, FromVsn, ToVsn, Outcome, Detail}, 5000),
     (not (Resp =:= nil orelse Resp =:= [])).
 
-%% Register an immutable version identity. Reusing a version name would invalidate saved entries.
-%% The spec's !e instantiation carries the callbacks' capabilities to this caller, so installing them
-%% needs no dynamic dispatch.
+%% Spawn a behavior actor for spec and register it under action/detail, stopping the actor on rejection.
+% local
 % !caps: (!io !actors !try !e)
-% -spec reload_register_version(reloadregpid(S, Q, R, K, X), versionspece(S, Q, R, K, X)) -> result:result(atom(), string()).
-reload_register_version(Reg, Spec) ->
+% -spec reg_install_version(reloadregpid(S, Q, R, K, X), versionspece(S, Q, R, K, X), xaoinfo() | nil, atom(), string()) -> result:result(atom(), string()).
+reg_install_version(Reg, Spec, Xao, Action, Detail) ->
     Vsn = versionspece_version(Spec),
     Mpid = spawn_mod_actor(Spec),
-    Ent = make_regmodentry(Vsn, Mpid, versionspece_metadata(Spec), versionspece_xao_info(Spec)),
-    Resp = acr_otp:gen_call(Reg, {regregister, Ent, register, "registered"}, 5000),
+    Ent = make_regmodentry(Vsn, Mpid, versionspece_metadata(Spec), Xao),
+    Resp = acr_otp:gen_call(Reg, {regregister, Ent, Action, Detail}, 5000),
     case (Resp =:= nil orelse Resp =:= []) of
         true ->
             (Mpid ! {modstop}),
@@ -1588,6 +1597,14 @@ reload_register_version(Reg, Spec) ->
             end
     end.
 
+%% Register an immutable version identity. Reusing a version name would invalidate saved entries.
+%% The spec's !e instantiation carries the callbacks' capabilities to this caller, so installing them
+%% needs no dynamic dispatch.
+% !caps: (!io !actors !try !e)
+% -spec reload_register_version(reloadregpid(S, Q, R, K, X), versionspece(S, Q, R, K, X)) -> result:result(atom(), string()).
+reload_register_version(Reg, Spec) ->
+    reg_install_version(Reg, Spec, versionspece_xao_info(Spec), register, "registered").
+
 %% Verify the compiled artifact manifest/checksum alongside the registered in-process behavior.
 %% This neither loads the XAO's code nor proves that the behavior was built from the artifact.
 % !caps: (!io !fs-ro !actors !try !e)
@@ -1597,22 +1614,11 @@ reload_load_xao_version(Reg, Spec, XaoPath, ExpectedSha256, ExpectedArch) ->
     case reload_validate_xao_file(XaoPath, ExpectedSha256, ExpectedArch) of
         _ -> reg_record_audit(Reg, 'load-xao', reload_current_version(Reg), Vsn, rejected, reason),
         result:err(reason);
-        _ -> Mpid = spawn_mod_actor(Spec),
-        Ent = make_regmodentry(Vsn, Mpid, versionspece_metadata(Spec), info),
-        Detail = ("manifest-only (behavior registered separately): xao=" ++ xaoinfo_obj_id(info) ++ " sha256=" ++ xaoinfo_sha256_hex(info)),
-        Resp = acr_otp:gen_call(Reg, {regregister, Ent, 'load-xao', Detail}, 5000),
-        case (Resp =:= nil orelse Resp =:= []) of
-            true ->
-                (Mpid ! {modstop}),
-                result:err("registry call failed");
-            false ->
-                case Resp of
-                    {regok, _} -> result:ok(info);
-                    {regerr, Reason} -> (Mpid ! {modstop}),
-                    result:err(Reason);
-                    _ -> (Mpid ! {modstop}),
-                    result:err("unexpected registry reply")
-                end
+        _ -> Detail = ("manifest-only (behavior registered separately): xao=" ++ xaoinfo_obj_id(info) ++ " sha256=" ++ xaoinfo_sha256_hex(info)),
+        case reg_install_version(Reg, Spec, info, 'load-xao', Detail) of
+            _ -> result:ok(info);
+            _ -> result:err(e);
+            _ -> nil
         end;
         _ -> nil
     end.
@@ -1621,58 +1627,26 @@ reload_load_xao_version(Reg, Spec, XaoPath, ExpectedSha256, ExpectedArch) ->
 % !caps: (!io !actors)
 % -spec reload_get_version(reloadregpid(S, Q, R, K, X), atom()) -> regmodentry(S, Q, R, K, X) | nil.
 reload_get_version(Reg, Vsn) ->
-    Resp = acr_otp:gen_call(Reg, {reggetentry, Vsn}, 5000),
-    case (Resp =:= nil orelse Resp =:= []) of
-        true -> nil;
-        false ->
-            case Resp of
-                {regentry, Ent} -> Ent;
-                _ -> nil
-            end
-    end.
+    reg_rpc(Reg, {reggetentry, Vsn}, 5000, nil, {regentry, ent}, ent).
 
 %% Query the registry's current active version symbol.
 % !caps: (!io !actors)
 % -spec reload_current_version(reloadregpid(S, Q, R, K, X)) -> atom() | nil.
 reload_current_version(Reg) ->
-    Resp = acr_otp:gen_call(Reg, {reggetcurrent}, 5000),
-    case (Resp =:= nil orelse Resp =:= []) of
-        true -> nil;
-        false ->
-            case Resp of
-                {regcurrent, Vsn} -> Vsn;
-                _ -> nil
-            end
-    end.
+    reg_rpc(Reg, {reggetcurrent}, 5000, nil, {regcurrent, vsn}, vsn).
 
 %% Return the chronological audit history of all registry and reload events.
 % !caps: (!io !actors)
 % -spec reload_history(reloadregpid(S, Q, R, K, X)) -> list(reloadauditentry()).
 reload_history(Reg) ->
-    Resp = acr_otp:gen_call(Reg, {reggethistory}, 5000),
-    case (Resp =:= nil orelse Resp =:= []) of
-        true -> nil;
-        false ->
-            case Resp of
-                {reghistory, Entries} -> Entries;
-                _ -> nil
-            end
-    end.
+    reg_rpc(Reg, {reggethistory}, 5000, nil, {reghistory, entries}, entries).
 
 %% Read the entry using only the remaining shared transition budget.
 % local
 % !caps: (!io !actors)
 % -spec reg_get_before(reloadregpid(S, Q, R, K, X), atom(), integer()) -> regmodentry(S, Q, R, K, X) | nil.
 reg_get_before(Reg, Vsn, Deadline) ->
-    Answer = acr_otp:gen_call(Reg, {reggetentry, Vsn}, remaining_ms(Deadline)),
-    case (Answer =:= nil orelse Answer =:= []) of
-        true -> nil;
-        false ->
-            case Answer of
-                {regentry, Ent} -> Ent;
-                _ -> nil
-            end
-    end.
+    reg_rpc(Reg, {reggetentry, Vsn}, remaining_ms(Deadline), nil, {regentry, ent}, ent).
 
 %% Recover the fleet decision, keeping absence distinct from a failed registry query.
 % local
@@ -1811,58 +1785,63 @@ srv_make_status(St) ->
         srvstate_divergences(St)
     ).
 
+%% Emit a make-SrvState expression replacing only the specified (:field expr) pairs on st.
+% @macro
+upd_srvstate(St, Updates) ->
+    Fields = [
+        al_cons(':reg', 'srvstate-reg'),
+        al_cons(':entry', 'srvstate-entry'),
+        al_cons(':app', 'srvstate-app'),
+        al_cons(':lease', 'srvstate-lease'),
+        al_cons(':queue', 'srvstate-queue'),
+        al_cons(':snap', 'srvstate-snap'),
+        al_cons(':ups', 'srvstate-ups'),
+        al_cons(':downs', 'srvstate-downs'),
+        al_cons(':rollbacks', 'srvstate-rollbacks'),
+        al_cons(':last-error', 'srvstate-last-error'),
+        al_cons(':divergences', 'srvstate-divergences')
+    ],
+    FindU = fun(Self, F, AccFn, Us) -> case (Us =:= nil orelse Us =:= []) of
+            true -> [AccFn, St];
+            false -> case (al_car(al_car(Us)) =:= F) of
+                true -> al_car(al_cdr(al_car(Us)));
+                false -> Self(Self, F, AccFn, al_cdr(Us))
+            end
+        end end,
+    Args = fun(Self_1, Fs, Acc) -> case (Fs =:= nil orelse Fs =:= []) of
+            true -> lists:reverse(Acc);
+            false -> Self_1(Self_1, al_cdr(Fs), al_cons(FindU(FindU, al_car(al_car(Fs)), al_cdr(al_car(Fs)), Updates), Acc))
+        end end,
+    al_cons('make-srvstate', Args(Args, Fields, nil)).
+
+%% Emit a synchronous server RPC via srv-rpc (using __from in msg-form), returning default on nil/mismatch.
+% @macro
+srv_call_rpc(Srv, MsgForm, DeadlineExpr, Default, Pat, Expr) ->
+    [
+        'let',
+        [['__reply', ['srv-rpc', Srv, [lambda, ['__from'], [send, Srv, MsgForm]], DeadlineExpr]]],
+        ['if', [null, '__reply'], Default, [match, '__reply', [Pat, Expr], ['_', Default]]]
+    ].
+
 %% Change only the lease and queue, preserving the exact committed application state.
 % local
 % -spec srv_flow(srvstate(S, Q, R, K, X), lease() | nil, reloadqueue(Q, R, K)) -> srvstate(S, Q, R, K, X).
 srv_flow(St, Lease, Qu) ->
-    make_srvstate(
-        srvstate_reg(St),
-        srvstate_entry(St),
-        srvstate_app(St),
-        Lease,
-        Qu,
-        srvstate_snap(St),
-        srvstate_ups(St),
-        srvstate_downs(St),
-        srvstate_rollbacks(St),
-        srvstate_last_error(St),
-        srvstate_divergences(St)
-    ).
+    upd_srvstate(St, [a__lease(Lease), a__queue(Qu)]).
 
 %% Commit application state or update the rollback shadow without changing queue order.
 % local
 % -spec srv_app(srvstate(S, Q, R, K, X), S, rollbacksnap(S, Q, R, K, X) | nil, string()) -> srvstate(S, Q, R, K, X).
 srv_app(St, App, Snap, Err) ->
-    make_srvstate(
-        srvstate_reg(St),
-        srvstate_entry(St),
-        App,
-        srvstate_lease(St),
-        srvstate_queue(St),
-        Snap,
-        srvstate_ups(St),
-        srvstate_downs(St),
-        srvstate_rollbacks(St),
-        Err,
-        srvstate_divergences(St)
-    ).
+    upd_srvstate(St, [a__app(App), a__snap(Snap), a__last_error(Err)]).
 
 %% Count one canary request the old version could not replay and record why as the last error.
 % local
 % -spec srv_diverged(srvstate(S, Q, R, K, X), string()) -> srvstate(S, Q, R, K, X).
 srv_diverged(St, Why) ->
-    make_srvstate(
-        srvstate_reg(St),
-        srvstate_entry(St),
-        srvstate_app(St),
-        srvstate_lease(St),
-        srvstate_queue(St),
-        srvstate_snap(St),
-        srvstate_ups(St),
-        srvstate_downs(St),
-        srvstate_rollbacks(St),
-        ("canary shadow diverged: " ++ Why),
-        al_wrap((srvstate_divergences(St) + 1))
+    upd_srvstate(
+        St,
+        [a__last_error(("canary shadow diverged: " ++ Why)), a__divergences(al_wrap((srvstate_divergences(St) + 1)))]
     ).
 
 %% Send from a long-lived server without letting a failed send (a message nested past the wire
@@ -2031,18 +2010,9 @@ srv_restore(St, Snap, Ref, Reason) ->
         false -> nil
     end,
     reg_audit_async(Reg, rollback, Failed, Vsn, 'rolled-back', Reason),
-    make_srvstate(
-        Reg,
-        Old,
-        App,
-        srvstate_lease(St),
-        srvstate_queue(St),
-        Saved,
-        srvstate_ups(St),
-        srvstate_downs(St),
-        al_wrap((srvstate_rollbacks(St) + 1)),
-        Reason,
-        srvstate_divergences(St)
+    upd_srvstate(
+        St,
+        [a__entry(Old), a__app(App), a__snap(Saved), a__rollbacks(al_wrap((srvstate_rollbacks(St) + 1))), a__last_error(Reason)]
     ).
 
 %% Replay an operation the new version already served on the old version, advancing the rollback
@@ -2168,19 +2138,7 @@ srv_transition_error(St, Vsn, Reason) ->
         'rolled-back',
         Reason
     ),
-    al_cons(make_srvstate(
-    srvstate_reg(St),
-    srvstate_entry(St),
-    srvstate_app(St),
-    srvstate_lease(St),
-    srvstate_queue(St),
-    srvstate_snap(St),
-    srvstate_ups(St),
-    srvstate_downs(St),
-    al_wrap((srvstate_rollbacks(St) + 1)),
-    Reason,
-    srvstate_divergences(St)
-), result:err(Reason)).
+    al_cons(upd_srvstate(St, [a__rollbacks(al_wrap((srvstate_rollbacks(St) + 1))), a__last_error(Reason)]), result:err(Reason)).
 
 %% Registry lookup, migration and health check all share the caller's absolute deadline.
 % local
@@ -2213,24 +2171,19 @@ srv_run_transition(St, Target, Extra, Deadline, CanaryMs, Owner, Down, Ref) ->
                                 _ -> srv_transition_error(St, Target, err);
                                 _ -> srv_transition_error(St, Target, why);
                                 _ -> Snap = make_rollbacksnap(Old, App, App, deadline_in(CanaryMs), nil),
-                                Next = make_srvstate(
-                                    Reg,
-                                    Ent,
-                                    migrated,
-                                    Lease,
-                                    srvstate_queue(St),
-                                    Snap,
-                                    al_wrap((srvstate_ups(St) + case al_truthy(Down) of
-                                        true -> 0;
-                                        false -> 1
-                                    end)),
-                                    al_wrap((srvstate_downs(St) + case al_truthy(Down) of
-                                        true -> 1;
-                                        false -> 0
-                                    end)),
-                                    srvstate_rollbacks(St),
-                                    "",
-                                    srvstate_divergences(St)
+                                Next = upd_srvstate(
+                                    St,
+                                    [a__entry(Ent), a__app(migrated), a__snap(Snap), a__ups(
+                                        al_wrap((srvstate_ups(St) + case al_truthy(Down) of
+                                            true -> 0;
+                                            false -> 1
+                                        end))
+                                    ), a__downs(
+                                        al_wrap((srvstate_downs(St) + case al_truthy(Down) of
+                                            true -> 1;
+                                            false -> 0
+                                        end))
+                                    ), a__last_error("")]
                                 ),
                                 case (remaining_ms(Limit) =:= 0) of
                                     true -> srv_transition_error(St, Target, "reload: upgrade deadline expired");
@@ -2597,20 +2550,15 @@ reload_cast(Srv, Msg) ->
 request_upgrade(Srv, Vsn, Extra, TimeoutMs, Canary, Owner, Down) ->
     Deadline = deadline_in(bounded_ms(TimeoutMs, 5000)),
     Window = bounded_ms(Canary, 0),
-    Reply = srv_rpc(
+    Err = result:err("reload: upgrade reply timed out or server unavailable"),
+    srv_call_rpc(
         Srv,
-        fun(From) -> (Srv ! {srvupgrade, 0, From, Vsn, Extra, Deadline, Window, Owner, Down}) end,
-        al_wrap((Deadline + 100000000))
-    ),
-    Err = "reload: upgrade reply timed out or server unavailable",
-    case (Reply =:= nil orelse Reply =:= []) of
-        true -> result:err(Err);
-        false ->
-            case Reply of
-                {srvupgradereply, _, Outcome} -> Outcome;
-                _ -> result:err(Err)
-            end
-    end.
+        {srvupgrade, 0, '__from', Vsn, Extra, Deadline, Window, Owner, Down},
+        al_wrap((Deadline + 100000000)),
+        Err,
+        {srvupgradereply, '_', outcome},
+        outcome
+    ).
 
 %% Migrate and health-check under one caller deadline, optionally protecting canary writes.
 % !caps: (!io !actors !try)
@@ -2631,15 +2579,14 @@ reload_downgrade(Srv, Vsn, Extra, TimeoutMs) ->
 request_suspend(Srv, TimeoutMs, LeaseMs, Owner, Hold) ->
     Deadline = deadline_in(bounded_ms(TimeoutMs, 5000)),
     Lease = deadline_in(LeaseMs),
-    Reply = srv_rpc(Srv, fun(From) -> (Srv ! {srvsuspend, 0, From, Deadline, Lease, Owner, Hold}) end, Deadline),
-    case (Reply =:= nil orelse Reply =:= []) of
-        true -> nil;
-        false ->
-            case Reply of
-                {srvboolreply, _, Ok} -> Ok;
-                _ -> nil
-            end
-    end.
+    srv_call_rpc(
+        Srv,
+        {srvsuspend, 0, '__from', Deadline, Lease, Owner, Hold},
+        Deadline,
+        nil,
+        {srvboolreply, '_', ok},
+        ok
+    ).
 
 %% Buffer business traffic until explicitly resumed or the positive suspend lease elapses.
 % !caps: (!io !actors !try)
@@ -2662,19 +2609,14 @@ reload_suspend(Srv, TimeoutMs) ->
 % !caps: (!io !actors !try)
 % -spec request_resume(reloadsrvpid(S, Q, R, K, X), integer(), pid() | nil, boolean()) -> boolean().
 request_resume(Srv, TimeoutMs, Owner, Commit) ->
-    Reply = srv_rpc(
+    srv_call_rpc(
         Srv,
-        fun(From) -> (Srv ! {srvresume, 0, From, Owner, Commit}) end,
-        deadline_in(bounded_ms(TimeoutMs, 5000))
-    ),
-    case (Reply =:= nil orelse Reply =:= []) of
-        true -> nil;
-        false ->
-            case Reply of
-                {srvboolreply, _, Ok} -> Ok;
-                _ -> nil
-            end
-    end.
+        {srvresume, 0, '__from', Owner, Commit},
+        deadline_in(bounded_ms(TimeoutMs, 5000)),
+        nil,
+        {srvboolreply, '_', ok},
+        ok
+    ).
 
 %% Resume pending work in FIFO order without waiting for handlers to finish.
 % !caps: (!io !actors !try)
@@ -2686,33 +2628,27 @@ reload_resume(Srv, TimeoutMs) ->
 % !caps: (!io !actors !try)
 % -spec reload_status(reloadsrvpid(S, Q, R, K, X), integer()) -> reloadstatus() | nil.
 reload_status(Srv, TimeoutMs) ->
-    Reply = srv_rpc(
+    srv_call_rpc(
         Srv,
-        fun(From) -> (Srv ! {srvgetstatus, 0, From}) end,
-        deadline_in(bounded_ms(TimeoutMs, 5000))
-    ),
-    case (Reply =:= nil orelse Reply =:= []) of
-        true -> nil;
-        false ->
-            case Reply of
-                {srvstatusreply, _, St} -> St;
-                _ -> nil
-            end
-    end.
+        {srvgetstatus, 0, '__from'},
+        deadline_in(bounded_ms(TimeoutMs, 5000)),
+        nil,
+        {srvstatusreply, '_', st},
+        st
+    ).
 
 %% Stop at the next FIFO control opportunity, even when business traffic is suspended.
 % !caps: (!io !actors !try)
 % -spec reload_server_stop(reloadsrvpid(S, Q, R, K, X), integer()) -> boolean().
 reload_server_stop(Srv, TimeoutMs) ->
-    Reply = srv_rpc(Srv, fun(From) -> (Srv ! {srvstop, 0, From}) end, deadline_in(bounded_ms(TimeoutMs, 5000))),
-    case (Reply =:= nil orelse Reply =:= []) of
-        true -> nil;
-        false ->
-            case Reply of
-                {srvstopped, _} -> true;
-                _ -> nil
-            end
-    end.
+    srv_call_rpc(
+        Srv,
+        {srvstop, 0, '__from'},
+        deadline_in(bounded_ms(TimeoutMs, 5000)),
+        nil,
+        {srvstopped, '_'},
+        true
+    ).
 
 %% Kill servers started by a fleet start that failed part-way, so no orphan keeps running.
 % local
@@ -2925,15 +2861,14 @@ fleet_migrate(Items, Owner, Target, Extra, Timeout, LeaseMs, CanaryMs, ProbeFirs
 % !caps: (!io !actors !try)
 % -spec request_fleet_status(reloadsrvpid(S, Q, R, K, X), pid(), integer()) -> reloadstatus() | nil.
 request_fleet_status(Srv, Owner, Timeout) ->
-    Reply = srv_rpc(Srv, fun(From) -> (Srv ! {srvgetfleetstatus, 0, From, Owner}) end, deadline_in(Timeout)),
-    case (Reply =:= nil orelse Reply =:= []) of
-        true -> nil;
-        false ->
-            case Reply of
-                {srvstatusreply, _, St} -> St;
-                _ -> nil
-            end
-    end.
+    srv_call_rpc(
+        Srv,
+        {srvgetfleetstatus, 0, '__from', Owner},
+        deadline_in(Timeout),
+        nil,
+        {srvstatusreply, '_', st},
+        st
+    ).
 
 %% Check every held worker and reject missing status or uncommitted versions before publication.
 % local
@@ -2971,15 +2906,14 @@ fleet_ready(Items, Owner, Target, Timeout, Rev) ->
 % !caps: (!io !actors !try)
 % -spec request_restore(reloadsrvpid(S, Q, R, K, X), pid(), integer()) -> atom().
 request_restore(Srv, Owner, Timeout) ->
-    Reply = srv_rpc(Srv, fun(From) -> (Srv ! {srvrestoresnapshot, 0, From, Owner}) end, deadline_in(Timeout)),
-    case (Reply =:= nil orelse Reply =:= []) of
-        true -> 'restore-failed';
-        false ->
-            case Reply of
-                {srvrestored, _, Outcome} -> Outcome;
-                _ -> 'restore-failed'
-            end
-    end.
+    srv_call_rpc(
+        Srv,
+        {srvrestoresnapshot, 0, '__from', Owner},
+        deadline_in(Timeout),
+        'restore-failed',
+        {srvrestored, '_', outcome},
+        outcome
+    ).
 
 %% Verify restore and resume independently, and report unavailable versions explicitly as nil.
 % local

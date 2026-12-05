@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 1051 fns, 0 structs | 35 effectful]
+// [Alien pure view (rust) | 1072 fns, 0 structs | 35 effectful]
 // effects: pmap=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -9975,29 +9975,31 @@ pub fn xan_s_cc_collect_int_eqs(tids: Val, terms: Val, adj: Val, acc: Val) -> Va
     }
 }
 
-/// Solver state: (vec bank bank-n steps-rev active step-limit)
-/// Append a derived linear inequality and its kernel-checkable proof step to the solver's CG bank.
+/// Solver state: (vec mixes bank-n steps-rev active step-limit)
+/// The solver never reads bank rows back (live rows travel in `active` as (idx . lin), and the kernel rebuilds its
+/// own bank from the hypotheses and steps), so only bank-n, the index the next derived row takes, is tracked. Slot 0
+/// holds the read-only per-refutation term weight table of xan-s-make-mixes.
+/// Append a derived linear inequality and its kernel-checkable proof step at the next CG bank index.
 pub fn xan_s_emit_step(st: Val, step: Val, lin: Val) -> Val {
-    let bank = al_at(st, 0);
+    let mixes = al_at(st, 0);
     let bn = al_at(st, 1);
     let srev = al_at(st, 2);
     let act = al_at(st, 3);
     let lim = al_at(st, 4);
-    let nbank = map_put(bank, bn, lin);
-    vec![nbank, al_wrap((bn + 1)), cons(step, srev), cons(cons(bn, lin), act), lim]
+    vec![mixes, al_wrap((bn + 1)), cons(step, srev), cons(cons(bn, lin), act), lim]
 }
 
 /// Load inequalities in bank order, or return the first constant contradiction without building its suffix.
 // local
-fn xan_s_load_hyps(hyps: Vec<Val>, idx: i64, bank: XanIntAnyUMap, act_rev: Vec<Val>) -> Val {
+fn xan_s_load_hyps(hyps: Vec<Val>, idx: i64, mixes: Vec<i64>, act_rev: Vec<Val>) -> Val {
     if hyps.is_none() {
-        cons(None, vec![bank, idx, None, reverse(act_rev), 6000])
+        cons(None, vec![mixes, idx, None, reverse(act_rev), 6000])
     } else {
         let h = head(hyps);
         if al_truthy(xan_lin_is_contra_p(h)) {
             cons(idx, None)
         } else {
-            xan_s_load_hyps(tail(hyps), al_wrap((idx + 1)), map_put(bank, idx, h), cons(cons(idx, h), act_rev))
+            xan_s_load_hyps(tail(hyps), al_wrap((idx + 1)), mixes, cons(cons(idx, h), act_rev))
         }
     }
 }
@@ -10091,148 +10093,275 @@ pub fn xan_s_inject_static_nl(tids: Val, all_tids: Val, terms: Val, st: Val) -> 
 }
 
 /// GCD normalize active list & deduplicate/subsume identical coeff vectors (keep max c0)
-pub fn xan_s_gcd_norm_loop(act: Val, bank: Val, bn: Val, srev: Val, out_act: Val) -> Val {
+/// Rows below the watermark `wm` already passed this loop (gcd 1, neither contradiction nor tautology) and rows are
+/// immutable, so they are kept as is without recomputing the gcd; every row at or above `wm` is new since that pass.
+pub fn xan_s_gcd_norm_loop(act: Val, mixes: Val, bn: Val, srev: Val, out_act: Val, wm: i64) -> Val {
     if act.is_none() {
-        vec![None, bank, bn, srev, reverse(out_act)]
+        vec![None, mixes, bn, srev, reverse(out_act)]
     } else {
         let item = head(act);
         let idx = head(item);
         let lin = tail(item);
-        if al_truthy(xan_lin_is_contra_p(lin)) {
-            vec![idx, bank, bn, srev, out_act]
-        } else if al_truthy(xan_lin_is_taut_p(lin)) {
-            xan_s_gcd_norm_loop(tail(act), bank, bn, srev, out_act)
+        if (idx < wm) {
+            xan_s_gcd_norm_loop(tail(act), mixes, bn, srev, cons(item, out_act), wm)
+        } else if tail(lin).is_none() {
+            if (head(lin) > 0) {
+                vec![idx, mixes, bn, srev, out_act]
+            } else {
+                xan_s_gcd_norm_loop(tail(act), mixes, bn, srev, out_act, wm)
+            }
         } else {
-            let g = xan_lin_coeffs_gcd(tail(lin), 0);
+            let g = xan_s_coeffs_gcd(tail(lin), 0);
             if (g > 1) {
-                let nlin = xan_lin_cg_div(lin, g);
-                if al_truthy(xan_lin_is_contra_p(nlin)) {
-                    vec![bn, map_put(bank, bn, nlin), al_wrap((bn + 1)), cons(vec![sym("div"), idx, g], srev), out_act]
-                } else if al_truthy(xan_lin_is_taut_p(nlin)) {
-                    xan_s_gcd_norm_loop(tail(act), bank, bn, srev, out_act)
+                let nlin = cons(xan_ceil_div(head(lin), g), xan_lin_div_coeffs(tail(lin), g, None));
+                if (!tail(nlin).is_none()) {
+                    xan_s_gcd_norm_loop(tail(act), mixes, al_wrap((bn + 1)), cons(vec![sym("div"), idx, g], srev), cons(cons(bn, nlin), out_act), wm)
+                } else if (head(nlin) > 0) {
+                    vec![bn, mixes, al_wrap((bn + 1)), cons(vec![sym("div"), idx, g], srev), out_act]
                 } else {
-                    xan_s_gcd_norm_loop(tail(act), map_put(bank, bn, nlin), al_wrap((bn + 1)), cons(vec![sym("div"), idx, g], srev), cons(cons(bn, nlin), out_act))
+                    xan_s_gcd_norm_loop(tail(act), mixes, bn, srev, out_act, wm)
                 }
             } else {
-                xan_s_gcd_norm_loop(tail(act), bank, bn, srev, cons(item, out_act))
+                xan_s_gcd_norm_loop(tail(act), mixes, bn, srev, cons(item, out_act), wm)
             }
         }
     }
 }
 
-/// Pack two small term IDs and their relative unit sign into a disjoint key range.
-/// The first sign picks k or -1-k, so complementing a packed key still negates the whole vector.
+/// The exact gcd of a nonempty coefficient list (as xan-lin-coeffs-gcd), stopping at the first unit coefficient or
+/// unit partial gcd; g is the gcd so far (0 to start).
 // local
-fn xan_s_cs_unit_pair_key(p: (i64, i64), q: (i64, i64), fallback: Vec<Val>) -> Val {
-    let v = head(p);
-    let w = head(q);
-    let c = tail(p);
-    let d = tail(q);
-    if ((v >= 0) &&
-        (v < w) &&
-        (w < 134217728) &&
-        (al_eq(c, 1) || al_eq(c, -1)) &&
-        (al_eq(d, 1) || al_eq(d, -1))) {
-        let k = al_wrap(((if al_eq(c, d) { 54043195528445952 } else { 36028797018963968 }) + al_wrap((al_wrap((v * 134217728)) + w))));
-        if al_eq(c, 1) {
-            k
-        } else {
-            al_wrap((-1 - k))
-        }
+fn xan_s_coeffs_gcd(cs: Vec<Val>, g: Val) -> Val {
+    if cs.is_none() {
+        g
     } else {
-        fallback
+        let c = tail(head(cs));
+        if (al_eq(c, 1) || al_eq(c, -1)) {
+            1
+        } else {
+            let ac = (if (c < 0) { (0 - c) } else { c });
+            let ng = (if (g == 0) { ac } else { (if (ac == 0) { g } else { xan_gcd_loop(g, ac) }) });
+            if (ng == 1) {
+                1
+            } else {
+                xan_s_coeffs_gcd(tail(cs), ng)
+            }
+        }
     }
 }
 
-/// Encode common unit directions as fixnums, using exact structural keys outside the packed ranges.
+/// Pseudo-random direction-hash weight of a small term ID (xorshift-multiply mix).
 // local
-fn xan_s_cs_key(cs: Vec<Val>) -> Val {
+fn xan_s_var_mix(v: i64) -> i64 {
+    let x1 = al_wrap((al_wrap((v + 40503)) * 1024819115206086677));
+    let x2 = (x1 ^ (x1 >> 29));
+    let x3 = al_wrap((x2 * 945431628472861957));
+    (x3 ^ (x3 >> 31))
+}
+
+/// Fill slots v..n-1 of a weight table with xan-s-var-mix.
+// local
+// !unique: tb: !i64-vec, -> !i64-vec
+fn xan_s_fill_mixes(tb: Vec<i64>, v: i64, n: i64) -> Vec<i64> {
+    if (v >= n) {
+        tb
+    } else {
+        xan_s_fill_mixes(map_put(tb, v, xan_s_var_mix(v)), al_wrap((v + 1)), n)
+    }
+}
+
+/// Per-refutation table of the direction-hash weight of every term ID below n (at least one slot). It rides in solver
+/// state slot 0, and its length also bounds the term IDs counted in a vector by xan-s-count-signs-fused.
+// local
+fn xan_s_make_mixes(n: i64) -> Vec<i64> {
+    let m = (if (n > 0) { n } else { 1 });
+    xan_s_fill_mixes(vec![0; (m) as usize], 0, m)
+}
+
+/// Linear direction hash sum(c_i * mix(v_i)) of a coefficient vector in wrapping fixnum arithmetic (mix read from the
+/// table for IDs it covers), so the opposite vector hashes to the exact negation. Returns nil unless every term ID and
+/// coefficient is an exact integer strictly inside (-2^40, 2^40) (other vectors take the structural path).
+// local
+fn xan_s_cs_hash(cs: Vec<Val>, mixes: Vec<i64>, h: i64) -> Val {
     if cs.is_none() {
-        cs
+        h
     } else {
         let p = head(cs);
-        let tail_2 = tail(cs);
-        if tail_2.is_none() {
-            let v = head(p);
-            let c = tail(p);
-            if ((v < 0) || (v >= 36028797018963968)) {
-                cs
-            } else if al_eq(c, 1) {
-                v
-            } else if al_eq(c, -1) {
-                al_wrap((-1 - v))
-            } else {
-                cs
-            }
-        } else if tail(tail_2).is_none() {
-            xan_s_cs_unit_pair_key(p, head(tail_2), cs)
+        let v = head(p);
+        let c = tail(p);
+        if (numberp(v) &&
+            numberp(c) &&
+            (v > -1099511627776) &&
+            (v < 1099511627776) &&
+            (c > -1099511627776) &&
+            (c < 1099511627776)) {
+            xan_s_cs_hash(tail(cs), mixes, al_wrap((h + al_wrap((c * (if ((v >= 0) && (v < mixes.len())) { al_at(mixes, v) } else { xan_s_var_mix(v) }))))))
         } else {
-            cs
+            None
         }
     }
 }
 
-/// Look up the opposite direction using the fixnum encoding or exact coefficient negation.
+/// True when two small-valued coefficient vectors are identical term by term (exact `equal` on hashed vectors).
 // local
-fn xan_s_cs_opposite_key(key: Val) -> Val {
-    if numberp(key) {
-        al_wrap((-1 - key))
+fn xan_s_cs_eq_p(a: Vec<Val>, b: Vec<Val>) -> bool {
+    if a.is_none() {
+        b.is_none()
+    } else if b.is_none() {
+        None
     } else {
-        xan_lin_neg_coeffs(key, None)
+        let pa = head(a);
+        let pb = head(b);
+        if ((head(pa) == head(pb)) && (tail(pa) == tail(pb))) {
+            xan_s_cs_eq_p(tail(a), tail(b))
+        } else {
+            None
+        }
     }
 }
 
-/// Deduplicate active inequalities sharing the same coefficient vector, keeping only the tightest constant term.
-pub fn xan_s_dedup_active_loop(act: Vec<Val>, best_map: XanAnyUMap, key_order: Vec<Val>) -> Val {
-    if act.is_none() {
-        cons(None, xan_s_dedup_collect(key_order, best_map, None))
+/// True when small-valued vector b is exactly the negation of a (same term IDs, opposite coefficients).
+// local
+fn xan_s_cs_neg_p(a: Vec<Val>, b: Vec<Val>) -> bool {
+    if a.is_none() {
+        b.is_none()
+    } else if b.is_none() {
+        None
     } else {
+        let pa = head(a);
+        let pb = head(b);
+        if ((head(pa) == head(pb)) && (al_wrap((tail(pa) + tail(pb))) == 0)) {
+            xan_s_cs_neg_p(tail(a), tail(b))
+        } else {
+            None
+        }
+    }
+}
+
+/// Table slot where probing for a vector with direction hash h starts: a final xorshift-multiply avalanche (the linear
+/// hash keeps the low-bit patterns of its coefficients) masked to the table size.
+// local
+fn xan_s_slot(h: i64, mask: i64) -> i64 {
+    let x = al_wrap(((h ^ (h >> 31)) * 945431628472861957));
+    ((x ^ (x >> 29)) & mask)
+}
+
+/// Smallest power of two m >= 2n (from the given start): an open-addressing table that is at most half full.
+// local
+fn xan_s_table_size(n: i64, m: i64) -> i64 {
+    if (m >= al_wrap((2 * n))) {
+        m
+    } else {
+        xan_s_table_size(n, al_wrap((m * 2)))
+    }
+}
+
+/// One open-addressing pass of the direction dedup. Small vectors live in `tbl` (2^k slots, linear probing), each slot
+/// holding 1 + the position in `rows` of the current best row of one exact coefficient vector (0 = empty slot); any
+/// other vector keeps its exact structural key in `slow`. A vector and its negation always take the same path. Modes:
+/// 0 starts row p, 1 probes from slot s for the opposite vector, 2 probes from slot s for the same vector (s2 is where
+/// the same-vector probe starts). `key-order` collects the slot (or structural key) of every distinct vector, newest
+/// first.
+// local
+// !unique: tbl: !i64-vec
+fn xan_s_dedup_tbl_loop(act: Vec<Val>, mixes: Vec<i64>, p: i64, tbl: Vec<i64>, rows: Vec<Val>, mask: i64, slow: XanAnyUMap, key_order: Vec<Val>, mode: i64, s: i64, s2: i64) -> Val {
+    if act.is_none() {
+        cons(None, xan_s_dedup_collect(key_order, tbl, rows, slow, None))
+    } else if (mode == 0) {
         let item = head(act);
         let lin = tail(item);
-        let key = xan_s_cs_key(tail(lin));
-        let opp = best_map.get(xan_s_cs_opposite_key(key));
-        if ((!opp.is_none()) && ((head(lin) + head(tail(opp))) > 0)) {
-            cons(cons(item, opp), None)
-        } else {
-            let prev = best_map.get(key);
-            if (!prev.is_none()) {
-                if (head(lin) > head(tail(prev))) {
-                    xan_s_dedup_active_loop(tail(act), map_put(best_map, key, item), key_order)
-                } else {
-                    xan_s_dedup_active_loop(tail(act), best_map, key_order)
-                }
+        let cs = tail(lin);
+        let hh = xan_s_cs_hash(cs, mixes, 0);
+        if hh.is_none() {
+            let opp = slow.get(xan_lin_neg_coeffs(cs, None));
+            if ((!opp.is_none()) && ((head(lin) + head(tail(opp))) > 0)) {
+                cons(cons(item, opp), None)
             } else {
-                xan_s_dedup_active_loop(tail(act), map_put(best_map, key, item), cons(key, key_order))
+                let prev = slow.get(cs);
+                if prev.is_none() {
+                    xan_s_dedup_tbl_loop(tail(act), mixes, al_wrap((p + 1)), tbl, rows, mask, map_put(slow, cs, item), cons(cs, key_order), 0, 0, 0)
+                } else if (head(lin) > head(tail(prev))) {
+                    xan_s_dedup_tbl_loop(tail(act), mixes, al_wrap((p + 1)), tbl, rows, mask, map_put(slow, cs, item), key_order, 0, 0, 0)
+                } else {
+                    xan_s_dedup_tbl_loop(tail(act), mixes, al_wrap((p + 1)), tbl, rows, mask, slow, key_order, 0, 0, 0)
+                }
+            }
+        } else {
+            xan_s_dedup_tbl_loop(act, mixes, p, tbl, rows, mask, slow, key_order, 1, xan_s_slot(al_wrap((0 - hh)), mask), xan_s_slot(hh, mask))
+        }
+    } else if (mode == 1) {
+        let v = al_at(tbl, s);
+        if (v == 0) {
+            xan_s_dedup_tbl_loop(act, mixes, p, tbl, rows, mask, slow, key_order, 2, s2, s2)
+        } else {
+            let r = al_at(rows, al_wrap((v - 1)));
+            let item = head(act);
+            if (!(al_truthy(xan_s_cs_neg_p(tail(tail(r)), tail(tail(item)))))) {
+                xan_s_dedup_tbl_loop(act, mixes, p, tbl, rows, mask, slow, key_order, 1, (al_wrap((s + 1)) & mask), s2)
+            } else if ((head(tail(item)) + head(tail(r))) > 0) {
+                cons(cons(item, r), None)
+            } else {
+                xan_s_dedup_tbl_loop(act, mixes, p, tbl, rows, mask, slow, key_order, 2, s2, s2)
+            }
+        }
+    } else {
+        let v = al_at(tbl, s);
+        if (v == 0) {
+            xan_s_dedup_tbl_loop(tail(act), mixes, al_wrap((p + 1)), map_put(tbl, s, al_wrap((p + 1))), rows, mask, slow, cons(s, key_order), 0, 0, 0)
+        } else {
+            let r = al_at(rows, al_wrap((v - 1)));
+            let item = head(act);
+            if (!(al_truthy(xan_s_cs_eq_p(tail(tail(r)), tail(tail(item)))))) {
+                xan_s_dedup_tbl_loop(act, mixes, p, tbl, rows, mask, slow, key_order, 2, (al_wrap((s + 1)) & mask), s2)
+            } else if (head(tail(item)) > head(tail(r))) {
+                xan_s_dedup_tbl_loop(tail(act), mixes, al_wrap((p + 1)), map_put(tbl, s, al_wrap((p + 1))), rows, mask, slow, key_order, 0, 0, 0)
+            } else {
+                xan_s_dedup_tbl_loop(tail(act), mixes, al_wrap((p + 1)), tbl, rows, mask, slow, key_order, 0, 0, 0)
             }
         }
     }
 }
 
-/// Materialize the deduplicated active inequality list from the best-per-direction map.
-pub fn xan_s_dedup_collect(keys: Val, best_map: Val, acc: Val) -> Val {
+/// Materialize the deduplicated active inequality list (final best row per vector) in first-occurrence order.
+// local
+// !unique: tbl: !i64-vec
+fn xan_s_dedup_collect(keys: Vec<Val>, tbl: Vec<i64>, rows: Vec<Val>, slow: XanAnyUMap, acc: Vec<Val>) -> Vec<Val> {
     if keys.is_none() {
         acc
     } else {
-        xan_s_dedup_collect(tail(keys), best_map, cons(best_map.get(head(keys)), acc))
+        let k = head(keys);
+        let row = (if numberp(k) { al_at(rows, al_wrap((al_at(tbl, k) - 1))) } else { slow.get(k) });
+        xan_s_dedup_collect(tail(keys), tbl, rows, slow, cons(row, acc))
     }
 }
 
-/// Returns (cons contra-idx-or-nil updated-st)
-pub fn xan_s_norm_and_dedup(st: Val) -> Val {
-    let nr = xan_s_gcd_norm_loop(al_at(st, 3), al_at(st, 0), al_at(st, 1), al_at(st, 2), None);
+/// Deduplicate active inequalities sharing the same coefficient vector, keeping only the tightest constant term (the
+/// first row on ties) at the vector's first position. Returns (cons nil rows), or (cons (cons row opp) nil) for the
+/// first row whose opposite vector's current best makes the constant sum positive.
+pub fn xan_s_dedup_active(act: Vec<Val>, mixes: Vec<i64>) -> Val {
+    let n = xan_proper_list_len(act);
+    if (n == 0) {
+        cons(None, None)
+    } else {
+        let m = xan_s_table_size(n, 8);
+        xan_s_dedup_tbl_loop(act, mixes, 0, vec![0; (m) as usize], apply(vec, act), al_wrap((m - 1)), HashMap::new(), None, 0, 0, 0)
+    }
+}
+
+/// Returns (cons contra-idx-or-nil updated-st); rows of st with bank index below wm are already normalized.
+pub fn xan_s_norm_and_dedup(st: Val, wm: i64) -> Val {
+    let nr = xan_s_gcd_norm_loop(al_at(st, 3), al_at(st, 0), al_at(st, 1), al_at(st, 2), None, wm);
     if (!(al_at(nr, 0)).is_none()) {
         cons(al_at(nr, 0), vec![al_at(nr, 1), al_at(nr, 2), al_at(nr, 3), None, al_at(st, 4)])
     } else {
-        let dr = xan_s_dedup_active_loop(al_at(nr, 4), HashMap::new(), None);
+        let dr = xan_s_dedup_active(al_at(nr, 4), al_at(st, 0));
         if (!head(dr).is_none()) {
             let pair = head(dr);
             let it1 = head(pair);
             let it2 = tail(pair);
             let bn = al_at(nr, 2);
-            let c_lin = xan_lin_const((head(tail(it1)) + head(tail(it2))));
             let step = vec![sym("comb"), vec![cons(head(it1), 1), cons(head(it2), 1)]];
-            let nbank = map_put(al_at(nr, 1), bn, c_lin);
-            cons(bn, vec![nbank, al_wrap((bn + 1)), cons(step, al_at(nr, 3)), None, al_at(st, 4)])
+            cons(bn, vec![al_at(nr, 1), al_wrap((bn + 1)), cons(step, al_at(nr, 3)), None, al_at(st, 4)])
         } else {
             cons(None, vec![al_at(nr, 1), al_at(nr, 2), al_at(nr, 3), tail(dr), al_at(st, 4)])
         }
@@ -10415,22 +10544,65 @@ pub fn xan_s_enrich_nl(tids: Val, all_tids: Val, terms: Val, lom: Val, him: Val,
     }
 }
 
+/// One open-addressing pass of the equality-pair search, keyed exactly like `xan-s-dedup-tbl-loop` (same modes): a row
+/// whose opposite vector is stored with the negated constant pairs with it (and is not stored); any other row is stored
+/// under its vector, replacing an earlier row with the same vector.
+// local
+// !unique: tbl: !i64-vec
+fn xan_s_eq_tbl_loop(act: Vec<Val>, mixes: Vec<i64>, p: i64, tbl: Vec<i64>, rows: Vec<Val>, mask: i64, slow: XanAnyUMap, eqs: Vec<Val>, mode: i64, s: i64, s2: i64) -> Vec<Val> {
+    if act.is_none() {
+        eqs
+    } else if (mode == 0) {
+        let it = head(act);
+        let lin = tail(it);
+        let cs = tail(lin);
+        let hh = xan_s_cs_hash(cs, mixes, 0);
+        if hh.is_none() {
+            let hit = slow.get(xan_lin_neg_coeffs(cs, None));
+            if ((!hit.is_none()) && ((head(lin) + head(tail(hit))) == 0)) {
+                xan_s_eq_tbl_loop(tail(act), mixes, al_wrap((p + 1)), tbl, rows, mask, slow, cons(cons(it, hit), eqs), 0, 0, 0)
+            } else {
+                xan_s_eq_tbl_loop(tail(act), mixes, al_wrap((p + 1)), tbl, rows, mask, map_put(slow, cs, it), eqs, 0, 0, 0)
+            }
+        } else {
+            xan_s_eq_tbl_loop(act, mixes, p, tbl, rows, mask, slow, eqs, 1, xan_s_slot(al_wrap((0 - hh)), mask), xan_s_slot(hh, mask))
+        }
+    } else if (mode == 1) {
+        let v = al_at(tbl, s);
+        if (v == 0) {
+            xan_s_eq_tbl_loop(act, mixes, p, tbl, rows, mask, slow, eqs, 2, s2, s2)
+        } else {
+            let r = al_at(rows, al_wrap((v - 1)));
+            let it = head(act);
+            if (!(al_truthy(xan_s_cs_neg_p(tail(tail(r)), tail(tail(it)))))) {
+                xan_s_eq_tbl_loop(act, mixes, p, tbl, rows, mask, slow, eqs, 1, (al_wrap((s + 1)) & mask), s2)
+            } else if ((head(tail(it)) + head(tail(r))) == 0) {
+                xan_s_eq_tbl_loop(tail(act), mixes, al_wrap((p + 1)), tbl, rows, mask, slow, cons(cons(it, r), eqs), 0, 0, 0)
+            } else {
+                xan_s_eq_tbl_loop(act, mixes, p, tbl, rows, mask, slow, eqs, 2, s2, s2)
+            }
+        }
+    } else {
+        let v = al_at(tbl, s);
+        if ((v == 0) ||
+            al_truthy(xan_s_cs_eq_p(tail(tail(al_at(rows, al_wrap((v - 1))))), tail(tail(head(act)))))) {
+            xan_s_eq_tbl_loop(tail(act), mixes, al_wrap((p + 1)), map_put(tbl, s, al_wrap((p + 1))), rows, mask, slow, eqs, 0, 0, 0)
+        } else {
+            xan_s_eq_tbl_loop(act, mixes, p, tbl, rows, mask, slow, eqs, 2, (al_wrap((s + 1)) & mask), s2)
+        }
+    }
+}
+
 /// Match normalized inequalities by coefficient direction. Dedup leaves at most one row per direction,
 /// so the constant need not be part of the key, but must be compared exactly before returning a pair.
 // local
-fn xan_s_find_eq_pairs(act: Vec<Val>, tbl: XanAnyUMap, eqs: Vec<Val>) -> Vec<Val> {
-    if act.is_none() {
-        eqs
+fn xan_s_find_eq_pairs(act: Vec<Val>, mixes: Vec<i64>) -> Vec<Val> {
+    let n = xan_proper_list_len(act);
+    if (n == 0) {
+        None
     } else {
-        let it = head(act);
-        let lin = tail(it);
-        let cs_key = xan_s_cs_key(tail(lin));
-        let hit = tbl.get(xan_s_cs_opposite_key(cs_key));
-        if ((!hit.is_none()) && ((head(lin) + head(tail(hit))) == 0)) {
-            xan_s_find_eq_pairs(tail(act), tbl, cons(cons(it, hit), eqs))
-        } else {
-            xan_s_find_eq_pairs(tail(act), map_put(tbl, cs_key, it), eqs)
-        }
+        let m = xan_s_table_size(n, 8);
+        xan_s_eq_tbl_loop(act, mixes, 0, vec![0; (m) as usize], apply(vec, act), al_wrap((m - 1)), HashMap::new(), None, 0, 0, 0)
     }
 }
 
@@ -10520,7 +10692,7 @@ pub fn xan_s_poly_def_pass_muls(tids: Val, terms: Val, pmap: Val, dsteps_rev: Va
 
 /// Attempt to refute the active set by finding a strict inequality v1 < v2 whose polynomial normal forms are equal.
 pub fn xan_s_try_poly_contra(act: Val, all_tids: Val, terms: Val, st: Val) -> Val {
-    let eqs = xan_s_find_eq_pairs(act, HashMap::new(), None);
+    let eqs = xan_s_find_eq_pairs(act, al_at(st, 0));
     let pr = xan_s_build_poly_defs(eqs, all_tids, terms, HashMap::new(), None, 12);
     let pmap = head(pr);
     let dsteps = tail(pr);
@@ -10624,31 +10796,31 @@ pub fn xan_s_pick_unit_var(cs: Val, nl_vars: Val, best: Val) -> Val {
 }
 
 /// Substitute a unit equality across all other active inequalities using certified positive-weight 'comb steps.
-pub fn xan_s_subst_var_loop(act: Val, v: Val, pos_idx: Val, pos_lin: Val, neg_idx: Val, neg_lin: Val, bank: Val, bn: Val, srev: Val, out_act: Val) -> Val {
+pub fn xan_s_subst_var_loop(act: Val, v: Val, pos_idx: Val, pos_lin: Val, neg_idx: Val, neg_lin: Val, mixes: Val, bn: Val, srev: Val, out_act: Val) -> Val {
     if act.is_none() {
-        vec![None, bank, bn, srev, reverse(out_act)]
+        vec![None, mixes, bn, srev, reverse(out_act)]
     } else {
         let it = head(act);
         let idx = head(it);
         let lin = tail(it);
         if ((idx == pos_idx) || (idx == neg_idx)) {
-            xan_s_subst_var_loop(tail(act), v, pos_idx, pos_lin, neg_idx, neg_lin, bank, bn, srev, out_act)
+            xan_s_subst_var_loop(tail(act), v, pos_idx, pos_lin, neg_idx, neg_lin, mixes, bn, srev, out_act)
         } else {
             let c = xan_lin_coeff(tail(lin), v);
             if (c == 0) {
-                xan_s_subst_var_loop(tail(act), v, pos_idx, pos_lin, neg_idx, neg_lin, bank, bn, srev, cons(it, out_act))
+                xan_s_subst_var_loop(tail(act), v, pos_idx, pos_lin, neg_idx, neg_lin, mixes, bn, srev, cons(it, out_act))
             } else {
                 let use_idx = (if (c > 0) { neg_idx } else { pos_idx });
                 let use_lin = (if (c > 0) { neg_lin } else { pos_lin });
                 let w = xan_abs(c);
-                let nlin = xan_lin_add(lin, xan_lin_scale(use_lin, w));
+                let nlin = xan_s_lin_comb2(lin, 1, use_lin, w);
                 let step = vec![sym("comb"), vec![cons(idx, 1), cons(use_idx, w)]];
                 if al_truthy(xan_lin_is_contra_p(nlin)) {
-                    vec![bn, map_put(bank, bn, nlin), al_wrap((bn + 1)), cons(step, srev), out_act]
+                    vec![bn, mixes, al_wrap((bn + 1)), cons(step, srev), out_act]
                 } else if al_truthy(xan_lin_is_taut_p(nlin)) {
-                    xan_s_subst_var_loop(tail(act), v, pos_idx, pos_lin, neg_idx, neg_lin, bank, bn, srev, out_act)
+                    xan_s_subst_var_loop(tail(act), v, pos_idx, pos_lin, neg_idx, neg_lin, mixes, bn, srev, out_act)
                 } else {
-                    xan_s_subst_var_loop(tail(act), v, pos_idx, pos_lin, neg_idx, neg_lin, map_put(bank, bn, nlin), al_wrap((bn + 1)), cons(step, srev), cons(cons(bn, nlin), out_act))
+                    xan_s_subst_var_loop(tail(act), v, pos_idx, pos_lin, neg_idx, neg_lin, mixes, al_wrap((bn + 1)), cons(step, srev), cons(cons(bn, nlin), out_act))
                 }
             }
         }
@@ -10660,7 +10832,7 @@ pub fn xan_s_elim_unit_eqs(st: Val, nl_vars: Val, eq_trace: Val, max_iters: Val)
     if (max_iters <= 0) {
         vec![None, st, eq_trace]
     } else {
-        let eqs = xan_s_find_eq_pairs(al_at(st, 3), HashMap::new(), None);
+        let eqs = xan_s_find_eq_pairs(al_at(st, 3), al_at(st, 0));
         let u = xan_s_find_unit_eq(eqs, nl_vars);
         if u.is_none() {
             vec![None, st, eq_trace]
@@ -10676,7 +10848,7 @@ pub fn xan_s_elim_unit_eqs(st: Val, nl_vars: Val, eq_trace: Val, max_iters: Val)
                 vec![al_at(sr, 0), vec![al_at(sr, 1), al_at(sr, 2), al_at(sr, 3), None, al_at(st, 4)], eq_trace]
             } else {
                 let st1 = vec![al_at(sr, 1), al_at(sr, 2), al_at(sr, 3), al_at(sr, 4), al_at(st, 4)];
-                let nr = xan_s_norm_and_dedup(st1);
+                let nr = xan_s_norm_and_dedup(st1, al_at(st, 1));
                 if (!head(nr).is_none()) {
                     vec![head(nr), tail(nr), eq_trace]
                 } else {
@@ -10687,40 +10859,48 @@ pub fn xan_s_elim_unit_eqs(st: Val, nl_vars: Val, eq_trace: Val, max_iters: Val)
     }
 }
 
-/// Fourier-Motzkin variable selection (minimum fill-in |pos|*|neg|) with linear !map counters
-pub fn xan_s_count_signs_fused(act: Vec<Val>, cs: Vec<Val>, pcnt: XanIntCntUMap, ncnt: XanIntCntUMap, vlist: XanIntList, seen: XanIntUSet) -> Val {
+/// Packed sign counter of one variable: positive count in bits 33 and up, negative count in bits 1..32 (both are
+/// below the row count) and a seen bit 0, updated for one coefficient c (a zero coefficient only marks it seen).
+// local
+fn xan_s_bump_signs(e: i64, c: Val) -> i64 {
+    ((if (c > 0) { al_wrap((e + 8589934592)) } else { (if (c < 0) { al_wrap((e + 2)) } else { e }) }) | 1)
+}
+
+/// Fourier-Motzkin variable selection (minimum fill-in |pos|*|neg|) with one packed counter per variable, in the
+/// !i64-vec `cnt` for term IDs below its length and in the linear !map `big` otherwise; the first sighting of a variable
+/// conses it onto vlist.
+// !unique: cnt: !i64-vec
+pub fn xan_s_count_signs_fused(act: Vec<Val>, cs: Vec<Val>, cnt: Vec<i64>, big: XanIntCntUMap, vlist: XanIntList) -> Val {
     if (!cs.is_none()) {
         let p = head(cs);
         let v = head(p);
         let c = tail(p);
-        let is_new = (!seen.contains_key(v));
-        let vlist1 = (if al_truthy(is_new) { cons(v, vlist) } else { vlist });
-        let seen1: XanIntUSet = (if al_truthy(is_new) { map_put(seen, v, true) } else { seen });
-        let old_p = (if (c > 0) { al_map_get_or(pcnt, v, 0) } else { 0 });
-        let pcnt1: XanIntCntUMap = (if (c > 0) { map_put(pcnt, v, al_wrap((old_p + 1))) } else { pcnt });
-        let old_n = (if (c < 0) { al_map_get_or(ncnt, v, 0) } else { 0 });
-        let ncnt1: XanIntCntUMap = (if (c < 0) { map_put(ncnt, v, al_wrap((old_n + 1))) } else { ncnt });
-        xan_s_count_signs_fused(act, tail(cs), pcnt1, ncnt1, vlist1, seen1)
+        if ((v >= 0) && (v < cnt.len())) {
+            let e = al_at(cnt, v);
+            xan_s_count_signs_fused(act, tail(cs), map_put(cnt, v, xan_s_bump_signs(e, c)), big, (if (e == 0) { cons(v, vlist) } else { vlist }))
+        } else {
+            let e = al_map_get_or(big, v, 0);
+            xan_s_count_signs_fused(act, tail(cs), cnt, map_put(big, v, xan_s_bump_signs(e, c)), (if (e == 0) { cons(v, vlist) } else { vlist }))
+        }
     } else if (!act.is_none()) {
-        xan_s_count_signs_fused(tail(act), tail(tail(head(act))), pcnt, ncnt, vlist, seen)
+        xan_s_count_signs_fused(tail(act), tail(tail(head(act))), cnt, big, vlist)
     } else {
-        xan_s_pick_best_var(vlist, pcnt, ncnt, None, 0)
+        xan_s_pick_best_var(vlist, cnt, big, None, 0)
     }
 }
 
-/// Select the next Fourier-Motzkin elimination variable minimizing |pos| * |neg| fill-in.
-pub fn xan_s_pick_best_var(vlist: XanIntList, pcnt: HashMap<i64, i64>, ncnt: HashMap<i64, i64>, best_v: Val, best_score: Val) -> Val {
+/// Select the next Fourier-Motzkin elimination variable minimizing |pos| * |neg| fill-in (first minimum in vlist).
+pub fn xan_s_pick_best_var(vlist: XanIntList, cnt: Vec<i64>, big: HashMap<i64, i64>, best_v: Val, best_score: Val) -> Val {
     if vlist.is_none() {
         best_v
     } else {
         let v = head(vlist);
-        let pc = al_map_get_or(pcnt, v, 0);
-        let nc = al_map_get_or(ncnt, v, 0);
-        let sc = (pc * nc);
+        let e = (if ((v >= 0) && (v < cnt.len())) { al_at(cnt, v) } else { al_map_get_or(big, v, 0) });
+        let sc = ((e >> 33) * ((e >> 1) & 4294967295));
         if (best_v.is_none() || (sc < best_score)) {
-            xan_s_pick_best_var(tail(vlist), pcnt, ncnt, v, sc)
+            xan_s_pick_best_var(tail(vlist), cnt, big, v, sc)
         } else {
-            xan_s_pick_best_var(tail(vlist), pcnt, ncnt, best_v, best_score)
+            xan_s_pick_best_var(tail(vlist), cnt, big, best_v, best_score)
         }
     }
 }
@@ -10742,46 +10922,123 @@ pub fn xan_s_part_by_var(act: Val, v: Val, pos: Val, neg: Val, zero: Val) -> Val
     }
 }
 
-/// Eliminate one variable between a single positive inequality and all negative inequalities via GCD-scaled 'comb steps.
-pub fn xan_s_fm_cross_inner(ip: Val, lp: Val, a: Val, negs: Val, v: Val, bank: Val, bn: Val, srev: Val, out_act: Val, lim: Val) -> Val {
-    if negs.is_none() {
-        vec![None, bank, bn, srev, out_act]
-    } else if (bn >= lim) {
-        vec![sym("budget"), bank, bn, srev, out_act]
+/// Exact product of a coefficient and a combination weight, keeping the value itself for a unit weight.
+// local
+fn xan_s_mulw(c: Val, w: Val) -> Val {
+    if al_eq(w, 1) {
+        c
     } else {
-        let nit = head(negs);
+        (c * w)
+    }
+}
+
+/// Scale the untouched tail of one side of a fused combination exactly like xan-lin-scale: a unit weight shares the
+/// tail, any other weight copies it with scaled coefficients, dropping zero products.
+// local
+fn xan_s_scale_tail(cs: Vec<Val>, w: Val) -> Vec<Val> {
+    if al_eq(w, 1) {
+        cs
+    } else {
+        xan_lin_scale_coeffs(cs, w, None)
+    }
+}
+
+/// Merge two ascending sparse coefficient lists scaled by wa and wb in one pass, cancelling zero sums; the result is
+/// the list xan-lin-add returns for the two scaled forms, without building either scaled list.
+// local
+fn xan_s_merge_scaled(a: Vec<Val>, wa: Val, b: Vec<Val>, wb: Val, acc: Vec<Val>) -> Vec<Val> {
+    if a.is_none() {
+        xan_rev_append(acc, xan_s_scale_tail(b, wb))
+    } else if b.is_none() {
+        xan_rev_append(acc, xan_s_scale_tail(a, wa))
+    } else {
+        let pa = head(a);
+        let pb = head(b);
+        let va = head(pa);
+        let vb = head(pb);
+        if (va < vb) {
+            if al_eq(wa, 1) {
+                xan_s_merge_scaled(tail(a), wa, b, wb, cons(pa, acc))
+            } else {
+                let x = (tail(pa) * wa);
+                xan_s_merge_scaled(tail(a), wa, b, wb, (if (x == 0) { acc } else { cons(cons(va, x), acc) }))
+            }
+        } else if (va > vb) {
+            if al_eq(wb, 1) {
+                xan_s_merge_scaled(a, wa, tail(b), wb, cons(pb, acc))
+            } else {
+                let x = (tail(pb) * wb);
+                xan_s_merge_scaled(a, wa, tail(b), wb, (if (x == 0) { acc } else { cons(cons(vb, x), acc) }))
+            }
+        } else {
+            let sc = ((if al_eq(wa, 1) { tail(pa) } else { (tail(pa) * wa) }) + (if al_eq(wb, 1) { tail(pb) } else { (tail(pb) * wb) }));
+            xan_s_merge_scaled(tail(a), wa, tail(b), wb, (if (sc == 0) { acc } else { cons(cons(va, sc), acc) }))
+        }
+    }
+}
+
+/// Fused exact combination l1*w1 + l2*w2 of two canonical forms (w1, w2 >= 1), equal to
+/// (xan-lin-add (xan-lin-scale l1 w1) (xan-lin-scale l2 w2)).
+// local
+fn xan_s_lin_comb2(l1: Val, w1: Val, l2: Val, w2: Val) -> Val {
+    cons(
+        (xan_s_mulw(head(l1), w1) + xan_s_mulw(head(l2), w2)),
+        xan_s_merge_scaled(tail(l1), w1, tail(l2), w2, None)
+    )
+}
+
+/// Pair every negative row with b, the negated (positive) coefficient of the eliminated variable v, once per step.
+// local
+fn xan_s_neg_weights(negs: Vec<Val>, v: Val, acc: Vec<Val>) -> Vec<Val> {
+    if negs.is_none() {
+        reverse(acc)
+    } else {
+        xan_s_neg_weights(tail(negs), v, cons(cons((0 - xan_lin_coeff(tail(tail(head(negs))), v)), head(negs)), acc))
+    }
+}
+
+/// Eliminate one variable between a single positive inequality (coefficient a > 0) and all negative inequalities
+/// (pre-paired with their b > 0 by xan-s-neg-weights) via GCD-scaled 'comb steps.
+pub fn xan_s_fm_cross_inner(ip: Val, lp: Val, a: Val, bnegs: Val, mixes: Val, bn: Val, srev: Val, out_act: Val, lim: Val) -> Val {
+    if bnegs.is_none() {
+        vec![None, mixes, bn, srev, out_act]
+    } else if (bn >= lim) {
+        vec![sym("budget"), mixes, bn, srev, out_act]
+    } else {
+        let bnit = head(bnegs);
+        let b = head(bnit);
+        let nit = tail(bnit);
         let in_ = head(nit);
         let ln = tail(nit);
-        let b = (0 - xan_lin_coeff(tail(ln), v));
-        let g = xan_gcd(a, b);
+        let g = xan_gcd_loop(a, b);
         let wp = al_div(b, g);
         let wq = al_div(a, g);
-        let nlin = xan_lin_add(xan_lin_scale(lp, wp), xan_lin_scale(ln, wq));
+        let nlin = xan_s_lin_comb2(lp, wp, ln, wq);
         let step = vec![sym("comb"), vec![cons(ip, wp), cons(in_, wq)]];
-        if al_truthy(xan_lin_is_contra_p(nlin)) {
-            vec![bn, map_put(bank, bn, nlin), al_wrap((bn + 1)), cons(step, srev), out_act]
-        } else if al_truthy(xan_lin_is_taut_p(nlin)) {
-            xan_s_fm_cross_inner(ip, lp, a, tail(negs), v, bank, bn, srev, out_act, lim)
+        if (!tail(nlin).is_none()) {
+            xan_s_fm_cross_inner(ip, lp, a, tail(bnegs), mixes, al_wrap((bn + 1)), cons(step, srev), cons(cons(bn, nlin), out_act), lim)
+        } else if (head(nlin) > 0) {
+            vec![bn, mixes, al_wrap((bn + 1)), cons(step, srev), out_act]
         } else {
-            xan_s_fm_cross_inner(ip, lp, a, tail(negs), v, map_put(bank, bn, nlin), al_wrap((bn + 1)), cons(step, srev), cons(cons(bn, nlin), out_act), lim)
+            xan_s_fm_cross_inner(ip, lp, a, tail(bnegs), mixes, bn, srev, out_act, lim)
         }
     }
 }
 
 /// Compute all pairwise Fourier-Motzkin cross-combinations for one variable elimination step within the budget.
-pub fn xan_s_fm_cross(pos: Val, negs: Val, v: Val, bank: Val, bn: Val, srev: Val, out_act: Val, lim: Val) -> Val {
+pub fn xan_s_fm_cross(pos: Val, bnegs: Val, v: Val, mixes: Val, bn: Val, srev: Val, out_act: Val, lim: Val) -> Val {
     if pos.is_none() {
-        vec![None, bank, bn, srev, out_act]
+        vec![None, mixes, bn, srev, out_act]
     } else {
         let pit = head(pos);
         let ip = head(pit);
         let lp = tail(pit);
         let a = xan_lin_coeff(tail(lp), v);
-        let ir = xan_s_fm_cross_inner(ip, lp, a, negs, v, bank, bn, srev, out_act, lim);
+        let ir = xan_s_fm_cross_inner(ip, lp, a, bnegs, mixes, bn, srev, out_act, lim);
         if (!(al_at(ir, 0)).is_none()) {
             ir
         } else {
-            xan_s_fm_cross(tail(pos), negs, v, al_at(ir, 1), al_at(ir, 2), al_at(ir, 3), al_at(ir, 4), lim)
+            xan_s_fm_cross(tail(pos), bnegs, v, al_at(ir, 1), al_at(ir, 2), al_at(ir, 3), al_at(ir, 4), lim)
         }
     }
 }
@@ -10794,7 +11051,7 @@ pub fn xan_s_fm_loop(st: Val, trace: Val) -> Val {
     } else if (al_at(st, 1) >= al_at(st, 4)) {
         vec![sym("budget"), None, st, trace]
     } else {
-        let v = xan_s_count_signs_fused(act, None, HashMap::new(), HashMap::new(), None, HashMap::new());
+        let v = xan_s_count_signs_fused(act, None, vec![0; ((al_at(st, 0)).len()) as usize], HashMap::new(), None);
         if v.is_none() {
             vec![sym("sat"), None, st, trace]
         } else {
@@ -10808,7 +11065,7 @@ pub fn xan_s_fm_loop(st: Val, trace: Val) -> Val {
             } else if (xan_proper_list_len(zero) > 350) {
                 vec![sym("budget"), None, st, trace]
             } else {
-                let cr = xan_s_fm_cross(pos, neg, v, al_at(st, 0), al_at(st, 1), al_at(st, 2), zero, al_at(st, 4));
+                let cr = xan_s_fm_cross(pos, xan_s_neg_weights(neg, v, None), v, al_at(st, 0), al_at(st, 1), al_at(st, 2), zero, al_at(st, 4));
                 if al_eq(al_at(cr, 0), sym("budget")) {
                     vec![sym("budget"), None, st, trace]
                 } else if (!(al_at(cr, 0)).is_none()) {
@@ -10820,7 +11077,7 @@ pub fn xan_s_fm_loop(st: Val, trace: Val) -> Val {
                     ]
                 } else {
                     let st1 = vec![al_at(cr, 1), al_at(cr, 2), al_at(cr, 3), al_at(cr, 4), al_at(st, 4)];
-                    let nr = xan_s_norm_and_dedup(st1);
+                    let nr = xan_s_norm_and_dedup(st1, al_at(st, 1));
                     if (!head(nr).is_none()) {
                         vec![sym("contra"), head(nr), tail(nr), ntrace]
                     } else {
@@ -10979,26 +11236,25 @@ pub fn xan_s_classify_nl(all_tids: Val, terms: Val) -> Val {
 /// Certifying single-pass interval bound propagation for nonlinear terms:
 /// Given active inequalities and current single-var bounds (lom/him), derive tighter
 /// single-var bounds for variables (e.g. from y+z=w or q+r<=K) using exact CG comb/div steps.
-pub fn xan_s_try_bound_comb(cs: Val, target_v: Val, c_target: Val, lom: Val, him: Val, acc_w: Val, acc_lin: Val) -> Val {
+/// Each bound row scaled by |cu| cancels exactly the u term it is combined with, so the sum of the inequality and
+/// all scaled bounds is c0 + sum(|cu| * k_u) on the target term alone (pair `tp`, shared from the input row): build it
+/// directly, without the intermediate forms. Returns (cons weights combined-row), or nil when a bound is missing.
+pub fn xan_s_try_bound_comb(cs: Val, target_v: Val, lom: Val, him: Val, acc_w: Val, c0: Val, tp: Val) -> Val {
     if cs.is_none() {
-        cons(acc_w, acc_lin)
+        cons(acc_w, cons(c0, vec![tp]))
     } else {
         let p = head(cs);
         let u = head(p);
         let cu = tail(p);
         if (u == target_v) {
-            xan_s_try_bound_comb(tail(cs), target_v, c_target, lom, him, acc_w, acc_lin)
+            xan_s_try_bound_comb(tail(cs), target_v, lom, him, acc_w, c0, p)
         } else {
             let b = (if (cu > 0) { lom.get(u) } else { him.get(u) });
             if b.is_none() {
                 None
             } else {
                 let w = xan_abs(cu);
-                let b_idx = tail(b);
-                let b_k = head(b);
-                let b_lin = cons(b_k, vec![cons(u, (if (cu > 0) { -1 } else { 1 }))]);
-                let nlin = xan_lin_add(acc_lin, xan_lin_scale(b_lin, w));
-                xan_s_try_bound_comb(tail(cs), target_v, c_target, lom, him, cons(cons(b_idx, w), acc_w), nlin)
+                xan_s_try_bound_comb(tail(cs), target_v, lom, him, cons(cons(tail(b), w), acc_w), (c0 + xan_s_mulw(head(b), w)), tp)
             }
         }
     }
@@ -11012,7 +11268,7 @@ pub fn xan_s_prop_one_ineq_vars(cs_rem: Val, idx: Val, lin: Val, lom: Val, him: 
         let p = head(cs_rem);
         let v = head(p);
         let cv = tail(p);
-        let res = xan_s_try_bound_comb(tail(lin), v, cv, lom, him, vec![cons(idx, 1)], lin);
+        let res = xan_s_try_bound_comb(tail(lin), v, lom, him, vec![cons(idx, 1)], head(lin), None);
         if res.is_none() {
             xan_s_prop_one_ineq_vars(tail(cs_rem), idx, lin, lom, him, st, chg)
         } else {
@@ -11075,7 +11331,7 @@ pub fn xan_s_prop_bounds_rounds(act: Val, lom: Val, him: Val, st: Val, rounds: V
 
 /// Top-level certifying refutation search (with B&B split depth limit & preclassified NL info)
 pub fn xan_s_refute_lia_ex(hyps_le: Val, hyps_teq: Val, all_tids: Val, terms: Val, cc_eqs: Val, nl_info: Val, bb_depth: Val) -> Val {
-    let initial = xan_s_load_hyps(hyps_le, 0, HashMap::new(), None);
+    let initial = xan_s_load_hyps(hyps_le, 0, xan_s_make_mixes(xan_proper_list_len(all_tids)), None);
     let c0 = head(initial);
     if (!c0.is_none()) {
         vec![sym("cg"), None, c0]
@@ -11091,7 +11347,7 @@ pub fn xan_s_refute_lia_ex(hyps_le: Val, hyps_teq: Val, all_tids: Val, terms: Va
         } else {
             xan_s_inject_static_nl(static_nl, all_tids, terms, st1)
         };
-        let nr0 = xan_s_norm_and_dedup(st2);
+        let nr0 = xan_s_norm_and_dedup(st2, 0);
         if (!head(nr0).is_none()) {
             vec![sym("cg"), reverse(al_at(tail(nr0), 2)), head(nr0)]
         } else {
@@ -11108,7 +11364,7 @@ pub fn xan_s_refute_lia_ex(hyps_le: Val, hyps_teq: Val, all_tids: Val, terms: Va
             let nr1 = if (al_at(head(er0), 1) == al_at(st3, 1)) {
                 cons(None, head(er0))
             } else {
-                xan_s_norm_and_dedup(head(er0))
+                xan_s_norm_and_dedup(head(er0), al_at(st3, 1))
             };
             if (!head(nr1).is_none()) {
                 vec![sym("cg"), reverse(al_at(tail(nr1), 2)), head(nr1)]
@@ -11137,7 +11393,7 @@ pub fn xan_s_refute_lia_ex(hyps_le: Val, hyps_teq: Val, all_tids: Val, terms: Va
                                 if (al_at(head(er1), 1) == al_at(st4, 1)) {
                                     cons(None, head(er1))
                                 } else {
-                                    xan_s_norm_and_dedup(head(er1))
+                                    xan_s_norm_and_dedup(head(er1), al_at(st4, 1))
                                 }
                             }
                         };
@@ -22579,7 +22835,126 @@ fn xan_st_direct_cg() -> bool {
     }
 }
 
-/// Exercise the solver's compact keys, exact fallback, and first-contradiction bank indexing.
+/// Reference direction dedup with exact structural map keys: the specification `xan-s-dedup-active` must match.
+// local
+fn xan_st_ref_dedup(act: Vec<Val>, best: Val, key_order: Vec<Val>) -> Val {
+    if act.is_none() {
+        cons(
+            None,
+            xan_list_map((|k| {
+                best.get(k)
+            }), reverse(key_order))
+        )
+    } else {
+        let item = head(act);
+        let lin = tail(item);
+        let key = tail(lin);
+        let opp = best.get(xan_lin_neg_coeffs(key, None));
+        if ((!opp.is_none()) && ((head(lin) + head(tail(opp))) > 0)) {
+            cons(cons(item, opp), None)
+        } else {
+            let prev = best.get(key);
+            if prev.is_none() {
+                xan_st_ref_dedup(tail(act), map_put(best, key, item), cons(key, key_order))
+            } else if (head(lin) > head(tail(prev))) {
+                xan_st_ref_dedup(tail(act), map_put(best, key, item), key_order)
+            } else {
+                xan_st_ref_dedup(tail(act), best, key_order)
+            }
+        }
+    }
+}
+
+/// Reference equality-pair search with exact structural map keys: the specification `xan-s-find-eq-pairs` must match.
+// local
+fn xan_st_ref_eq_pairs(act: Vec<Val>, tbl: Val, eqs: Vec<Val>) -> Vec<Val> {
+    if act.is_none() {
+        eqs
+    } else {
+        let it = head(act);
+        let lin = tail(it);
+        let hit = tbl.get(xan_lin_neg_coeffs(tail(lin), None));
+        if ((!hit.is_none()) && ((head(lin) + head(tail(hit))) == 0)) {
+            xan_st_ref_eq_pairs(tail(act), tbl, cons(cons(it, hit), eqs))
+        } else {
+            xan_st_ref_eq_pairs(tail(act), map_put(tbl, tail(lin), it), eqs)
+        }
+    }
+}
+
+/// Next state of the self-test's deterministic linear congruential generator (31-bit).
+// local
+fn xan_st_lcg(x: i64) -> i64 {
+    (al_wrap((al_wrap((x * 1103515245)) + 12345)) & 2147483647)
+}
+
+/// Pseudo-random nonzero coefficient: mostly small, sometimes 2^62 (forcing the structural fallback path).
+// local
+fn xan_st_rand_coeff(x: i64) -> Val {
+    let k = al_mod((x >> 8), 9);
+    if (k == 0) {
+        if ((x & 1) == 0) {
+            4611686018427387904
+        } else {
+            -4611686018427387904
+        }
+    } else if (k < 5) {
+        al_wrap((k - 5))
+    } else {
+        al_wrap((k - 4))
+    }
+}
+
+/// Pseudo-random canonical coefficient vector over term IDs 0..4 (ascending, nonzero), never empty.
+// local
+fn xan_st_rand_cs(x: i64, v: i64, acc: Vec<Val>) -> Vec<Val> {
+    if (v > 4) {
+        if acc.is_none() {
+            vec![cons(2, 1)]
+        } else {
+            reverse(acc)
+        }
+    } else if (((x >> (al_wrap((v + 3)) & 63)) & 1) == 1) {
+        xan_st_rand_cs(xan_st_lcg(x), al_wrap((v + 1)), cons(cons(v, xan_st_rand_coeff(xan_st_lcg(x))), acc))
+    } else {
+        xan_st_rand_cs(x, al_wrap((v + 1)), acc)
+    }
+}
+
+/// Pseudo-random active rows (idx . (c0 . cs)) dense in repeated and opposite directions.
+// local
+fn xan_st_rand_rows(x: i64, i: i64, n: i64, acc: Vec<Val>) -> Vec<Val> {
+    if (i >= n) {
+        reverse(acc)
+    } else {
+        let x1 = xan_st_lcg(x);
+        xan_st_rand_rows(xan_st_lcg(x1), al_wrap((i + 1)), n, cons(cons(i, cons(al_wrap((al_mod((x1 >> 5), 7) - 3)), xan_st_rand_cs(x1, 0, None))), acc))
+    }
+}
+
+/// Compare the table-based dedup and equality search against the structural references on many random batches.
+// local
+fn xan_st_dedup_matches_ref(seed: i64, k: i64) -> bool {
+    if (k <= 0) {
+        true
+    } else {
+        let rows = xan_st_rand_rows(seed, 0, al_wrap((1 + al_mod(seed, 100))), None);
+        let mixes = xan_s_make_mixes(al_mod(seed, 6));
+        let d = xan_s_dedup_active(rows, mixes);
+        let ref_ = xan_st_ref_dedup(rows, HashMap::new(), None);
+        if ((d == ref_) &&
+            (xan_s_find_eq_pairs(rows, mixes) == xan_st_ref_eq_pairs(rows, HashMap::new(), None)) &&
+            ((!head(d).is_none()) ||
+                (xan_s_find_eq_pairs(tail(d), mixes) == xan_st_ref_eq_pairs(tail(d), HashMap::new(), None)))) {
+            xan_st_dedup_matches_ref(xan_st_lcg(al_wrap((seed + k))), al_wrap((k - 1)))
+        } else {
+            None
+        }
+    }
+}
+
+/// Exercise the solver's direction hashing, exact structural fallback, open-addressing dedup against a structural
+/// reference, normalization watermark, and first-contradiction bank indexing.
 // local
 fn xan_st_solver_keys() -> bool {
     let vmax = xan_fx_max();
@@ -22587,30 +22962,96 @@ fn xan_st_solver_keys() -> bool {
     let nonunit = vec![cons(0, 1152921504606846976)];
     let mixed = vec![cons(0, -1), cons(1, 1)];
     let same = vec![cons(0, -1), cons(1, -1)];
-    let edge = vec![cons(134217726, 1), cons(134217727, -1)];
-    let wide = vec![cons(134217727, 1), cons(134217728, -1)];
+    let edge = vec![cons(7, -1099511627775), cons(1099511627775, 1)];
+    let wide = vec![cons(7, -1), cons(1099511627776, 1)];
     let hyps = vec![xan_lin_var(0), xan_lin_const(7), xan_lin_const(8)];
-    let first = xan_s_load_hyps(hyps, 0, HashMap::new(), None);
+    let mx = xan_s_make_mixes(3);
+    let first = xan_s_load_hyps(hyps, 0, mx, None);
     let large = 1152921504606846977;
     let pos = cons(0, cons(large, mixed));
     let neg = cons(1, cons((0 - large), xan_lin_neg_coeffs(mixed, None)));
     let loose = cons(1, cons((-1 - large), tail(tail(neg))));
-    if (xan_s_find_eq_pairs(vec![pos, neg], HashMap::new(), None) == vec![cons(neg, pos)]) {
-        if (xan_s_find_eq_pairs(vec![pos, loose], HashMap::new(), None)).is_none() {
-            if (xan_s_cs_key(unit) == unit) {
-                if (xan_s_cs_opposite_key(xan_s_cs_key(unit)) == vec![cons(vmax, -1)]) {
-                    if al_eq(xan_s_cs_key(tail(xan_lin_var(0))), 0) {
-                        if al_eq(xan_s_cs_key(tail(xan_lin_var_c(0, -1))), -1) {
-                            if (xan_s_cs_opposite_key(xan_s_cs_key(nonunit)) == vec![cons(0, -1152921504606846976)]) {
-                                if al_eq(xan_s_cs_opposite_key(xan_s_cs_key(mixed)), xan_s_cs_key(vec![cons(0, 1), cons(1, -1)])) {
-                                    if al_eq(xan_s_cs_opposite_key(xan_s_cs_key(same)), xan_s_cs_key(vec![cons(0, 1), cons(1, 1)])) {
-                                        if (!(al_eq(xan_s_cs_key(same), xan_s_cs_key(mixed)))) {
-                                            if numberp(xan_s_cs_key(edge)) {
-                                                if (xan_s_cs_key(wide) == wide) {
-                                                    if (xan_s_cs_key(vec![cons(36028797018963968, 1)]) == vec![cons(36028797018963968, 1)]) {
-                                                        if al_eq(head(first), 1) {
-                                                            if al_truthy(xan_k_check_refutation(hyps, None, None, HashMap::new(), vec![sym("cg"), None, head(first)], 0)) {
-                                                                xan_st_direct_cg()
+    let hm = xan_s_cs_hash(mixed, mx, 0);
+    let bp = cons(2, cons(0, nonunit));
+    let bq = cons(3, cons(1, xan_lin_neg_coeffs(nonunit, None)));
+    let ra = cons(4, cons(-5, mixed));
+    let rb = cons(5, cons(-6, same));
+    let rc = cons(6, cons(-1, mixed));
+    let rn = cons(7, cons(6, xan_lin_neg_coeffs(mixed, None)));
+    let row = cons(0, cons(1, vec![cons(0, 2), cons(1, 2)]));
+    let n0 = xan_s_gcd_norm_loop(vec![row], HashMap::new(), 1, None, None, 0);
+    let n1 = xan_s_gcd_norm_loop(vec![row], HashMap::new(), 1, None, None, 1);
+    if (xan_s_find_eq_pairs(vec![pos, neg], mx) == vec![cons(neg, pos)]) {
+        if (xan_s_find_eq_pairs(vec![pos, loose], mx)).is_none() {
+            if (xan_s_cs_hash(unit, mx, 0)).is_none() {
+                if (xan_s_cs_hash(nonunit, mx, 0)).is_none() {
+                    if (xan_s_cs_hash(wide, mx, 0)).is_none() {
+                        if numberp(xan_s_cs_hash(edge, mx, 0)) {
+                            if numberp(hm) {
+                                if al_eq(xan_s_cs_hash(xan_lin_neg_coeffs(mixed, None), mx, 0), al_wrap((0 - hm))) {
+                                    if al_eq(xan_s_cs_hash(mixed, xan_s_make_mixes(0), 0), hm) {
+                                        if (!(al_eq(xan_s_cs_hash(same, mx, 0), hm))) {
+                                            if al_truthy(xan_s_cs_neg_p(mixed, xan_lin_neg_coeffs(mixed, None))) {
+                                                if (!(al_truthy(xan_s_cs_neg_p(mixed, same)))) {
+                                                    if (!(al_truthy(xan_s_cs_eq_p(mixed, vec![cons(0, -1)])))) {
+                                                        if al_eq(xan_s_table_size(4, 8), 8) {
+                                                            if al_eq(xan_s_table_size(5, 8), 16) {
+                                                                if (xan_s_dedup_active(None, mx) == cons(None, None)) {
+                                                                    if (xan_s_dedup_active(vec![bp, bq], mx) == cons(cons(bq, bp), None)) {
+                                                                        if (xan_s_dedup_active(vec![ra, rb, rc], mx) == cons(None, vec![rc, rb])) {
+                                                                            if (xan_s_dedup_active(vec![ra, rn], mx) == cons(cons(rn, ra), None)) {
+                                                                                if al_eq(xan_s_count_signs_fused(vec![ra, rb, cons(8, cons(0, vec![cons(9, 1)])), cons(9, cons(0, vec![cons(9, -1)]))], None, vec![0; (3) as usize], HashMap::new(), None), 0) {
+                                                                                    if al_eq(xan_s_count_signs_fused(vec![
+                                                                                            cons(8, cons(0, vec![cons(1, 1), cons(9, 1)])),
+                                                                                            cons(9, cons(0, vec![cons(1, -1), cons(9, 1)]))
+                                                                                        ], None, vec![0; (3) as usize], HashMap::new(), None), 9) {
+                                                                                        if al_truthy(xan_st_dedup_matches_ref(12345, 64)) {
+                                                                                            if (al_at(n0, 3) == vec![vec![sym("div"), 0, 2]]) {
+                                                                                                if (al_at(n0, 4) == vec![cons(1, cons(1, vec![cons(0, 1), cons(1, 1)]))]) {
+                                                                                                    if al_eq(al_at(n1, 2), 1) {
+                                                                                                        if (al_at(n1, 4) == vec![row]) {
+                                                                                                            if al_eq(head(first), 1) {
+                                                                                                                if al_truthy(xan_k_check_refutation(hyps, None, None, HashMap::new(), vec![sym("cg"), None, head(first)], 0)) {
+                                                                                                                    xan_st_direct_cg()
+                                                                                                                } else {
+                                                                                                                    None
+                                                                                                                }
+                                                                                                            } else {
+                                                                                                                None
+                                                                                                            }
+                                                                                                        } else {
+                                                                                                            None
+                                                                                                        }
+                                                                                                    } else {
+                                                                                                        None
+                                                                                                    }
+                                                                                                } else {
+                                                                                                    None
+                                                                                                }
+                                                                                            } else {
+                                                                                                None
+                                                                                            }
+                                                                                        } else {
+                                                                                            None
+                                                                                        }
+                                                                                    } else {
+                                                                                        None
+                                                                                    }
+                                                                                } else {
+                                                                                    None
+                                                                                }
+                                                                            } else {
+                                                                                None
+                                                                            }
+                                                                        } else {
+                                                                            None
+                                                                        }
+                                                                    } else {
+                                                                        None
+                                                                    }
+                                                                } else {
+                                                                    None
+                                                                }
                                                             } else {
                                                                 None
                                                             }

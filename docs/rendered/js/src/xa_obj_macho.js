@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 48 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 45 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -39,10 +39,28 @@ function al_at(v, i) { // at: string -> byte code; negative i counts from the en
 function al_len(v) { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
+function al_sub(s, i, j) { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
+  if (typeof s !== "string") return s.slice(al_idx(i), al_idx(j));
+  return new TextDecoder().decode(al_bytes(s).slice(al_idx(i), al_idx(j)));
+}
 function al_vec_ref(v, i) { // negative i counts from the end; out of range is an error
   const k = i < 0 ? v.length + al_idx(i) : al_idx(i);
   if (k < 0 || k >= v.length) throw new Error("Index out of bounds");
   return (v instanceof Uint8Array || v instanceof Int32Array) ? BigInt(v[k]) : v[k]; // integer-typed arrays hold Numbers: widen to BigInt
+}
+function al_div(a, b) { // integers (BigInt): floored division (rounds toward -infinity); f64: true division; mixing is an error
+  if (typeof a === "bigint" && typeof b === "bigint") {
+    if (b === 0n) throw new Error("division by zero");
+    const q = a / b; return (a % b !== 0n && (a < 0n) !== (b < 0n)) ? q - 1n : q;
+  }
+  if (typeof a === "number" && typeof b === "number") return a / b;
+  throw new TypeError("Cannot mix integer and float operands");
+}
+function al_mod(a, b) { // integer floored modulo: result has the sign of b
+  if (typeof a !== "bigint" || typeof b !== "bigint") throw new TypeError("mod expects integer operands");
+  if (b === 0n) throw new Error("division by zero");
+  const m = a % b;
+  return (m !== 0n && (m < 0n) !== (b < 0n)) ? m + b : m;
 }
 const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
@@ -169,30 +187,6 @@ function xaMachoVecToListLoop(v, i, n, acc) {
   }
 }
 
-/** Convert a byte string into a plain list of byte integers. */
-function xaMachoStrToListLoop(s, i, n, acc) {
-  if ((i >= n)) {
-    return reverse(acc);
-  } else {
-    return xaMachoStrToListLoop(s, al_wrap((i + 1n)), n, cons((al_at(s, i) & 255n), acc));
-  }
-}
-
-/** Normalize raw section bytes (list of ints, vector of ints, or string) into a list of byte integers. */
-function xaMachoNormBytesList(bs) {
-  if ((bs === null)) {
-    return null;
-  } else if (stringp(bs)) {
-    return xaMachoStrToListLoop(bs, 0n, al_len(bs), null);
-  } else if (vecp(bs)) {
-    return xaMachoVecToListLoop(bs, 0n, al_len(bs), null);
-  } else if (pairp(bs)) {
-    return bs;
-  } else {
-    throw new Error("xa-obj-macho-emit: section bytes must be list, vec, or string");
-  }
-}
-
 /** Close a reversed block of small byte strings into one string pushed onto the reversed done list (no-op when empty). */
 function xaMachoCloseBlk(blk, done) {
   if ((blk === null)) {
@@ -250,39 +244,33 @@ function xaMachoZerosStr(n) {
 
 /** Return the 8-byte little-endian encoding of a 64-bit value (two's complement for negative addends). */
 function xaMachoU64Str(v) {
-  return bytesConcat([bytesU32((v & 4294967295n)), bytesU32(((v >> 32n) & 4294967295n))]);
-}
-
-/**
- * Convert __data bytes into a flat string, writing each ascending (off . addend) relocation patch as an 8-byte
- * little-endian addend over the original bytes. Overlapping data relocations fail closed.
- */
-function xaMachoDataStrLoop(bs, idx, pats, blk, nblk, done) {
-  if (((!(pats === null)) && (head(head(pats)) < idx))) {
-    throw new Error(("xa-obj-macho-emit: overlapping .data relocations at offset " + al_str(head(head(pats)))));
-  } else if ((bs === null)) {
-    return xaMachoJoinDone(xaMachoCloseBlk(blk, done));
-  } else if ((nblk >= 1024n)) {
-    return xaMachoDataStrLoop(bs, idx, pats, null, 0n, xaMachoCloseBlk(blk, done));
-  } else if (((!(pats === null)) && (head(head(pats)) === idx))) {
-    return xaMachoDataStrLoop(xaMachoListDrop(bs, 8n), al_wrap((idx + 8n)), tail(pats), cons(xaMachoU64Str(tail(head(pats))), blk), al_wrap((nblk + 1n)), done);
-  } else if ((((pats === null) || (head(head(pats)) >= al_wrap((idx + 4n)))) &&
-    (!(tail(bs) === null)) &&
-    (!(tail(tail(bs)) === null)) &&
-    (!(tail(tail(tail(bs))) === null)))) {
-    const w = ((head(bs) & 255n) | (al_wrap(((head(tail(bs)) & 255n) << 8n)) | (al_wrap(((head(tail(tail(bs))) & 255n) << 16n)) | al_wrap(((head(tail(tail(tail(bs)))) & 255n) << 24n)))));
-    return xaMachoDataStrLoop(tail(tail(tail(tail(bs)))), al_wrap((idx + 4n)), pats, cons(bytesU32(w), blk), al_wrap((nblk + 1n)), done);
+  if (((v >= -1152921504606846976n) && (v <= 1152921504606846975n))) {
+    return bytesU64(v);
   } else {
-    return xaMachoDataStrLoop(tail(bs), al_wrap((idx + 1n)), pats, cons(bytesByte((head(bs) & 255n)), blk), al_wrap((nblk + 1n)), done);
+    const u = ((v < 0n) ? (v + 18446744073709551616n) : v);
+    const lo = al_mod(u, 4294967296n);
+    const hi = al_mod(al_div((u - lo), 4294967296n), 4294967296n);
+    return bytesConcat([bytesU32(lo), bytesU32(hi)]);
   }
 }
 
-/** Drop the first n elements of a list (fewer when the list is shorter). */
-function xaMachoListDrop(xs, n) {
-  if (((xs === null) || (n <= 0n))) {
-    return xs;
+/** Apply each ascending .data relocation patch to an already flat payload, copying only the gaps and addends. */
+// local
+function xaMachoPatchDataStr(s, pos, pats, acc) {
+  if ((pats === null)) {
+    if ((acc === null)) {
+      return s;
+    } else {
+      return bytesConcat(reverse(cons(al_sub(s, pos, al_len(s)), acc)));
+    }
   } else {
-    return xaMachoListDrop(tail(xs), al_wrap((n - 1n)));
+    const p = head(pats);
+    const off = head(p);
+    if ((off < pos)) {
+      throw new Error(("xa-obj-macho-emit: overlapping .data relocations at offset " + al_str(off)));
+    } else {
+      return xaMachoPatchDataStr(s, al_wrap((off + 8n)), tail(pats), cons(xaMachoU64Str(tail(p)), cons(al_sub(s, pos, off), acc)));
+    }
   }
 }
 
@@ -695,9 +683,9 @@ function xaObjMachoEmit(bundle) {
   const sdk0 = xaObjBSdk(bundle);
   const sdk = ((numberp(sdk0) && (sdk0 > 0n)) ? sdk0 : 0n);
   const textStr = xaMachoBytesStr(xaObjBText(bundle));
-  const dataBs = xaMachoNormBytesList(xaObjBData(bundle));
+  const dataStr = xaMachoBytesStr(xaObjBData(bundle));
   const textSz = al_len(textStr);
-  const dataSz = xaListLen(dataBs);
+  const dataSz = al_len(dataStr);
   const bssSz = (() => {
     const b = xaObjBBss(bundle);
     if ((numberp(b) && (b > 0n))) {
@@ -815,7 +803,7 @@ function xaObjMachoEmit(bundle) {
       hdrStr,
       textStr,
       xaMachoZerosStr(textPad),
-      xaMachoDataStrLoop(dataBs, 0n, dataPats, null, 0n, null),
+      xaMachoPatchDataStr(dataStr, 0n, dataPats, null),
       xaMachoZerosStr(relPad),
       xaMachoRelocsStrLoop(trelEnc, null, 0n, null),
       xaMachoRelocsStrLoop(drelEnc, null, 0n, null),

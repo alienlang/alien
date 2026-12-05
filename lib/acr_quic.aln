@@ -71,9 +71,9 @@
   (def- rd32 ((s str) (i i64)) -> i64
     (fxor (fxshl (rd24 s i) 8) (byte s (fx+ i 3))))
 
-  ;; Interpret a short big-endian byte string as an unsigned integer.
-  (def- be-int ((s str) (i i64) (acc i64)) -> i64
-    (if (fx>= i (len s)) acc (be-int s (fx+ i 1) (fxor (fxshl acc 8) (byte s i)))))
+  ;; Fold a bounded big-endian byte span into an integer for packet numbers and varints.
+  (def- be-int ((s str) (i i64) (end i64) (acc i64)) -> i64
+    (if (fx>= i end) acc (be-int s (fx+ i 1) end (fxor (fxshl acc 8) (byte s i)))))
 
   ;; Accumulate n copies of byte b into chunk list acc.
   (def- rep-loop ((n i64) (b str) (acc (list str))) -> str
@@ -177,13 +177,9 @@
     (and (fx>= off 0) (fx< off end) (fx<= (fx+ off (vlq-size-at s off)) end)
          (or (fx< (byte s off) 192) (fx< (fxand (byte s off) 63) 16))))
 
-  ;; Fold the continuation bytes of a varint into acc.
-  (def- vlq-acc ((s str) (i i64) (n i64) (acc i64)) -> i64
-    (if (fx>= i n) acc (vlq-acc s (fx+ i 1) n (fxor (fxshl acc 8) (byte s i)))))
-
   ;; Value of the varint at off (caller has checked vlq-ok).
   (def- vlq-at ((s str) (off i64)) -> i64
-    (vlq-acc s (fx+ off 1) (fx+ off (vlq-size-at s off)) (fxand (byte s off) 63)))
+    (be-int s (fx+ off 1) (fx+ off (vlq-size-at s off)) (fxand (byte s off) 63)))
 
   ;; Decode a varint at off as (value . next-offset), or nil when truncated or overflowing.
   (def quic-vlq-decode ((s str) (off i64)) -> (? (pair i64 i64))
@@ -559,7 +555,7 @@
                (b0 (fxxor (byte pkt 0) (fxand (byte mask 0) (if long 15 31))))
                (pnlen (fx+ (fxand b0 3) 1))
                (pnraw (xor-bytes (sub pkt pnoff (fx+ pnoff pnlen)) (sub mask 1 (fx+ 1 pnlen))))
-               (pn (quic-pn-decode largest (be-int pnraw 0 0) (fx* 8 pnlen))))
+               (pn (quic-pn-decode largest (be-int pnraw 0 (len pnraw) 0) (fx* 8 pnlen))))
           (if (and (not long) (fx= (fxand b0 4) 4)) nil
             (let* ((hdr (cat (b1 b0) (sub pkt 1 pnoff) pnraw))
                    (pt (tls/aead-decrypt (qkeys-key k) (pn-nonce (qkeys-iv k) pn) hdr (sub pkt (fx+ pnoff pnlen) end))))
@@ -2374,31 +2370,31 @@
   (def quic-accept-async ((l QuicListener) (tag i64) (tmo i64)) -> bool !actors
     (send (quiclistener-pid l) (QAccept (self) tag tmo)))
 
+  ;; Wait for a reply whose first field matches the request tag, or use the timeout result.
+  (defmacro quic-await (tag wait reply result timed-out)
+    `(recv-match
+       (,reply :when (fx= ,(car (cdr reply)) ,tag) ,result)
+       ((:after ,wait) ,timed-out)))
+
   ;; Wait up to tmo ms for the next established server connection.
   (def quic-accept ((l QuicListener) (tmo i64)) -> (? QuicConn) (!io !actors)
     (let ((tag (call-tag)))
       (quic-accept-async l tag tmo)
-      (recv-match
-        ((QRConn tg p) :when (fx= tg tag) (if (pidp p) (make-quicconn p nil) nil))
-        ((:after (fx+ tmo 5000)) nil))))
+      (quic-await tag (fx+ tmo 5000) (QRConn tg p) (if (pidp p) (make-quicconn p nil) nil) nil)))
 
   ;; Number of live server connection actors of a listener (handshaking, established or lingering),
   ;; or -1 when the listener does not answer.
   (def quic-listener-conns ((l QuicListener)) -> i64 (!io !actors)
     (let ((tag (call-tag)))
       (send (quiclistener-pid l) (QInfo (self) tag))
-      (recv-match
-        ((QRInt tg v) :when (fx= tg tag) v)
-        ((:after 5000) -1))))
+      (quic-await tag 5000 (QRInt tg v) v -1)))
 
   ;; Close every connection of the listener, stop it and release its socket; true only when every
   ;; connection actor and the reader confirmed their exit before the socket was closed.
   (def quic-listener-close ((l QuicListener)) -> bool (!io !actors)
     (let ((tag (call-tag)))
       (send (quiclistener-pid l) (QStop (self) tag))
-      (recv-match
-        ((QRBool tg ok) :when (fx= tg tag) ok)
-        ((:after 60000) nil))))
+      (quic-await tag 60000 (QRBool tg ok) ok nil)))
 
   ;; Connect to host:port (IP literal or "localhost") and complete the authenticated handshake.
   (def quic-connect ((host str) (port i64) (cfg QuicConfig) (tmo i64)) -> (? QuicConn) (!io !actors !fs-ro)
@@ -2411,9 +2407,7 @@
                (pid (spawn (lambda () (client-actor fd ip port cfg seed)) nil))
                (tag (call-tag)))
           (send pid (QWaitReady (self) tag tmo))
-          (let ((ok (recv-match
-                      ((QRBool tg ok) :when (fx= tg tag) ok)
-                      ((:after (fx+ tmo 5000)) nil))))
+          (let ((ok (quic-await tag (fx+ tmo 5000) (QRBool tg ok) ok nil)))
             (if ok (make-quicconn pid t)
               (let ((ctag (call-tag)))
                 (call-bool (make-quicconn pid t) (QClose (self) ctag 0 "connect failed") ctag 3000)
@@ -2423,17 +2417,13 @@
   (def- call-int ((c QuicConn) (msg QMsg) (tag i64) (wait i64)) -> i64 (!io !actors)
     (progn
       (send (quicconn-pid c) msg)
-      (recv-match
-        ((QRInt tg v) :when (fx= tg tag) v)
-        ((:after wait) -1))))
+      (quic-await tag wait (QRInt tg v) v -1)))
 
   ;; Send a request and wait for its QRBool reply.
   (def- call-bool ((c QuicConn) (msg QMsg) (tag i64) (wait i64)) -> bool (!io !actors)
     (progn
       (send (quicconn-pid c) msg)
-      (recv-match
-        ((QRBool tg v) :when (fx= tg tag) v)
-        ((:after wait) nil))))
+      (quic-await tag wait (QRBool tg v) v nil)))
 
   ;; Open a bidirectional (bidi t) or unidirectional stream; returns its id or -1.
   (def quic-open-stream ((c QuicConn) (bidi bool)) -> i64 (!io !actors)
@@ -2447,9 +2437,7 @@
   (def quic-stream-recv ((c QuicConn) (sid i64) (tmo i64)) -> (? (pair str bool)) (!io !actors)
     (let ((tag (call-tag)))
       (send (quicconn-pid c) (QRecv (self) tag sid tmo))
-      (recv-match
-        ((QRData tg d fin ok) :when (fx= tg tag) (if ok (cons d fin) nil))
-        ((:after (fx+ tmo 5000)) nil))))
+      (quic-await tag (fx+ tmo 5000) (QRData tg d fin ok) (if ok (cons d fin) nil) nil)))
 
   ;; Abort sending on a stream with RESET_STREAM and an application error code.
   (def quic-stream-reset ((c QuicConn) (sid i64) (code i64)) -> bool (!io !actors)
@@ -2472,6 +2460,4 @@
   (def quic-stats ((c QuicConn)) -> (? QuicStats) (!io !actors)
     (let ((tag (call-tag)))
       (send (quicconn-pid c) (QInfo (self) tag))
-      (recv-match
-        ((QRInfo tg info) :when (fx= tg tag) info)
-        ((:after 5000) nil)))))
+      (quic-await tag 5000 (QRInfo tg info) info nil))))

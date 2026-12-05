@@ -31,24 +31,38 @@
   (def- clean-token-p ((tok str)) -> bool
     (and (fx> (len tok) 0) (not (bad-token-loop tok 0 (len tok)))))
 
+  ;; True when cmd contains ASCII control bytes (including CR, LF, NUL, DEL) that break V1 framing.
+  (def- bad-cmd-loop ((cmd str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) nil)
+      ((fx< (byte cmd i) 32) t)
+      ((fx= (byte cmd i) 127) t)
+      (t (bad-cmd-loop cmd (fx+ i 1) n))))
+
+  ;; True when cmd is a non-empty single-line V1 command free of control bytes.
+  (def- clean-cmd-p ((cmd str)) -> bool
+    (and (fx> (len cmd) 0) (not (bad-cmd-loop cmd 0 (len cmd)))))
+
   ;; Sends one ANN command and returns (ok . payload) or (err . "ERR <id> <op> <code> <msg>").
   (def ann-rt-raw ((sess rt/RtSession) (cmd str)) -> (pair sym any) (!io !net !try)
-    (let* ((id-str (str (next-req-id)))
-           (rr (rt/rt-raw-rpc sess (cat "V1 " id-str " " cmd))))
-      (if (eq (car rr) 'err)
-        rr
-        (let ((resp (cdr rr)))
-          (cond
-            ((s/starts-with resp "OK ")
-             (let* ((rest (sub resp 3 (len resp)))
-                    (sp (s/index-of rest " "))
-                    (resp-id (if (fx< sp 0) rest (sub rest 0 sp)))
-                    (payload (if (fx< sp 0) "" (sub rest (fx+ sp 1) (len rest)))))
-               (if (equal resp-id id-str)
-                 (cons 'ok payload)
-                 (cons 'err (cat "ann-rt: req-id mismatch: expected " id-str " got " resp-id)))))
-            ((s/starts-with resp "ERR ") (cons 'err resp))
-            (t (cons 'err (cat "ann-rt: unexpected response: " resp))))))))
+    (if (not (clean-cmd-p cmd))
+      (cons 'err "ann-rt-raw: command must be non-empty and free of control bytes")
+      (let* ((id-str (str (next-req-id)))
+             (rr (rt/rt-raw-rpc sess (cat "V1 " id-str " " cmd))))
+        (if (eq (car rr) 'err)
+          rr
+          (let ((resp (cdr rr)))
+            (cond
+              ((s/starts-with resp "OK ")
+               (let* ((rest (sub resp 3 (len resp)))
+                      (sp (s/index-of rest " "))
+                      (resp-id (if (fx< sp 0) rest (sub rest 0 sp)))
+                      (payload (if (fx< sp 0) "" (sub rest (fx+ sp 1) (len rest)))))
+                 (if (equal resp-id id-str)
+                   (cons 'ok payload)
+                   (cons 'err (cat "ann-rt: req-id mismatch: expected " id-str " got " resp-id)))))
+              ((s/starts-with resp "ERR ") (cons 'err resp))
+              (t (cons 'err (cat "ann-rt: unexpected response: " resp)))))))))
 
   ;; Parses a payload holding one integer.
   (def- parse-int-res ((r (pair sym any)) (ctx str)) -> (pair sym any)
@@ -133,18 +147,20 @@
       ((eq what 'centroids) (parse-int-res (ann-rt-raw sess (cat "ANN_EXPORT " (str idx) " centroids")) "ann-rt-export"))
       (t (cons 'err (cat "ann-rt-export: expected 'centroids or 'codebook, got: " (str what))))))
 
-  ;; Decodes little-endian signed 64-bit values (labels may be -1) into an i64-vec.
-  (def- decode-i64-loop ((raw str) (out !i64-vec) (i i64) (n i64)) -> !i64-vec
+  ;; Decodes little-endian signed 64-bit values (labels may be -1) into an i64-vec, failing on 61-bit overflow.
+  (def- decode-i64-loop ((raw str) (out !i64-vec) (i i64) (n i64)) -> (pair sym any)
     (if (fx>= i n)
-      out
+      (cons 'ok out)
       (let* ((lo (bytes-u32-at raw (fx* i 8)))
-             (hi (bytes-u32-at raw (fx+ (fx* i 8) 4)))
-             (v (if (fx>= hi 2147483648)
-                  (fx+ (fx* (fx- hi 4294967296) 4294967296) lo)
-                  (fx+ (fx* hi 4294967296) lo))))
-        (decode-i64-loop raw (i64-vec-set out i v) (fx+ i 1) n))))
+             (hi (bytes-u32-at raw (fx+ (fx* i 8) 4))))
+        (cond
+          ((fx<= hi 268435455)
+           (decode-i64-loop raw (i64-vec-set out i (fxor lo (fxshl hi 32))) (fx+ i 1) n))
+          ((fx>= hi 4026531840)
+           (decode-i64-loop raw (i64-vec-set out i (fx+ (fxshl (fx- hi 4294967296) 32) lo)) (fx+ i 1) n))
+          (t (cons 'err (cat "ann-rt-download-labels: label " (str i) " overflows 61-bit fixnum")))))))
 
-  ;; Downloads an i64 label tensor (values in (-2^60, 2^60)) into an i64-vec.
+  ;; Downloads an i64 label tensor (values in [-2^60, 2^60 - 1]) into an i64-vec.
   (def ann-rt-download-labels ((sess rt/RtSession) (h i64)) -> (pair sym any) (!io !fs-ro !net !try)
     (let ((rb (rt/rt-download-bytes sess h)))
       (if (eq (car rb) 'err)
@@ -154,12 +170,14 @@
           (if (not (fx= (fxmod (len raw) 8) 0))
             (cons 'err "ann-rt-download-labels: byte length not divisible by 8")
             (let (((out !i64-vec) (i64-vec-make n 0)))
-              (cons 'ok (decode-i64-loop raw out 0 n))))))))
+              (decode-i64-loop raw out 0 n)))))))
 
   ;; Uploads an allowed-id bitmap for ids [0, nbits) as a u8 tensor; returns (ok . handle).
   (def ann-rt-upload-bitmap ((sess rt/RtSession) (ids (list i64)) (nbits i64)) -> (pair sym any) (!io !fs !net !try)
-    (let ((bm (ann/ann-bitmap-from-ids ids nbits)))
-      (rt/rt-upload-bytes sess "u8" (u8-vec-len bm) bm)))
+    (if (fx< nbits 0)
+      (cons 'err "ann-rt-upload-bitmap: nbits must be non-negative")
+      (let ((bm (ann/ann-bitmap-from-ids ids nbits)))
+        (rt/rt-upload-bytes sess "u8" (u8-vec-len bm) bm))))
 
   ;; Uploads n x d rows, trains, and frees the temporary tensor.
   (def ann-rt-train-vecs ((sess rt/RtSession) (idx i64) (x f32-vec) (n i64)) -> (pair sym any) (!io !fs !net !try)

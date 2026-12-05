@@ -1055,6 +1055,13 @@ static bool rt_kernel_launch(RtState *st, int kid,
                     if (errbuf && errsz > 0) snprintf(errbuf, errsz, "backend mismatch between kernel and arg %d", i);
                     return false;
                 }
+                if (args[i].kind == 2 && st->slots[arg_slots[i]].is_mmap && !st->slots[arg_slots[i]].mmap_writable) {
+                    if (errcode) strcpy(errcode, "ERR_INVALID_ARG");
+                    if (errbuf && errsz > 0) {
+                        snprintf(errbuf, errsz, "cannot pass read-only mmap slot as writable slice (arg %d)", i);
+                    }
+                    return false;
+                }
             }
         }
     }

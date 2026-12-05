@@ -1,4 +1,3 @@
-#!/usr/bin/env alien-run
 ;;; tests/ml/m10_ml_pool_stress_test.aln -- M10 RtPool low-latency spin-then-park unit, sanitizer,
 ;;; idle-CPU, shutdown, and bit-exactness verification suite.
 ;;;

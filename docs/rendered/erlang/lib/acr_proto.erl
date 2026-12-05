@@ -142,6 +142,34 @@ encode_varint_pos_loop(N, Acc) ->
         false -> encode_varint_pos_loop((N bsr 7), al_cons(byte_str(((N band 127) bor 128)), Acc))
     end.
 
+%% Emit a little-endian word of at most five varint bytes. Fold from the top byte down
+%% to keep the existing hot path's XOR association and register use.
+% @macro
+varint_word(Value, First, Width, Terminal) ->
+    Last = (Width - 1),
+    Fold = fun(Self, I, Acc) -> case (I < 0) of
+            true -> Acc;
+            false ->
+                Shift = (7 * (First + I)),
+                Bits = case (Shift == 0) of
+                    true -> Value;
+                    false -> [fxshr, Value, Shift]
+                end,
+                Group = case (al_truthy(Terminal) andalso (I == Last)) of
+                    true -> Bits;
+                    false -> [fxor, [fxand, Bits, 127], 128]
+                end,
+                Part = case (I == 0) of
+                    true -> Group;
+                    false -> [fxshl, Group, (8 * I)]
+                end,
+                Self(Self, (I - 1), case (I == Last) of
+    true -> Part;
+    false -> [fxor, Part, Acc]
+end)
+        end end,
+    Fold(Fold, Last, nil).
+
 %% Fast-path base-128 varint encoder for non-negative 61-bit integers (1-2 allocations for 1..5 bytes).
 % local
 % -spec encode_varint_pos(integer()) -> string().
@@ -149,13 +177,13 @@ encode_varint_pos(N) ->
     case (N < 128) of
         true -> bytes_byte(N);
         false -> case (N < 16384) of
-            true -> al_sub(bytes_u32((((N band 127) bor 128) bor al_wrap(((N bsr 7) bsl 8)))), 0, 2);
+            true -> al_sub(bytes_u32(varint_word(N, 0, 2, true)), 0, 2);
             false -> case (N < 2097152) of
-                true -> al_sub(bytes_u32((((N band 127) bor 128) bor (al_wrap(((((N bsr 7) band 127) bor 128) bsl 8)) bor al_wrap(((N bsr 14) bsl 16))))), 0, 3);
+                true -> al_sub(bytes_u32(varint_word(N, 0, 3, true)), 0, 3);
                 false -> case (N < 268435456) of
-                    true -> bytes_u32((((N band 127) bor 128) bor (al_wrap(((((N bsr 7) band 127) bor 128) bsl 8)) bor (al_wrap(((((N bsr 14) band 127) bor 128) bsl 16)) bor al_wrap(((N bsr 21) bsl 24))))));
+                    true -> bytes_u32(varint_word(N, 0, 4, true));
                     false -> case (N < 34359738368) of
-                        true -> al_sub(bytes_u64((((N band 127) bor 128) bor (al_wrap(((((N bsr 7) band 127) bor 128) bsl 8)) bor (al_wrap(((((N bsr 14) band 127) bor 128) bsl 16)) bor (al_wrap(((((N bsr 21) band 127) bor 128) bsl 24)) bor al_wrap(((N bsr 28) bsl 32))))))), 0, 5);
+                        true -> al_sub(bytes_u64(varint_word(N, 0, 5, true)), 0, 5);
                         false -> encode_varint_pos_loop(N, nil)
                     end
                 end
@@ -167,9 +195,9 @@ encode_varint_pos(N) ->
 % local
 % -spec encode_varint_neg(integer()) -> string().
 encode_varint_neg(N) ->
-    W0 = (((N band 127) bor 128) bor (al_wrap(((((N bsr 7) band 127) bor 128) bsl 8)) bor (al_wrap(((((N bsr 14) band 127) bor 128) bsl 16)) bor al_wrap(((((N bsr 21) band 127) bor 128) bsl 24))))),
-    W1 = ((((N bsr 28) band 127) bor 128) bor (al_wrap(((((N bsr 35) band 127) bor 128) bsl 8)) bor (al_wrap(((((N bsr 42) band 127) bor 128) bsl 16)) bor al_wrap(((((N bsr 49) band 127) bor 128) bsl 24))))),
-    (bytes_u32(W0) ++ bytes_u32(W1) ++ bytes_byte((((N bsr 56) band 127) bor 128)) ++ bytes_byte(1)).
+    W0 = varint_word(N, 0, 4, nil),
+    W1 = varint_word(N, 4, 4, nil),
+    (bytes_u32(W0) ++ bytes_u32(W1) ++ bytes_byte(varint_word(N, 8, 1, nil)) ++ bytes_byte(1)).
 
 %% Encode a 64-bit unsigned (hi, lo) with hi > 0 into base-128 varint bytes without ProtoU64 allocs.
 % local
@@ -781,22 +809,15 @@ pack_varints(Xs, Cnt, Nbytes, Acc) ->
         end
     end.
 
+%% Emit a packed field encoder body, validating the field number before eliding an empty payload.
+% @macro
+packed_field(Num, Xs, PayloadExpr) ->
+    [match, ['proto-encode-tag', Num, 2], [[err, e], [err, e]], [[ok, tag], ['if', [null, Xs], [ok, ""], [match, PayloadExpr, [[err, e], [err, e]], [[ok, payload], [ok, [cat, tag, ['encode-varint-pos', [len, payload]], payload]]]]]]].
+
 %% Encode a packed repeated varint field with field number num (always validating num).
 % -spec proto_encode_packed_varint(integer(), list(integer())) -> result(string(), string()).
 proto_encode_packed_varint(Num, Xs) ->
-    case proto_encode_tag(Num, 2) of
-        _ -> err(e);
-        _ -> case (Xs =:= nil orelse Xs =:= []) of
-            true -> ok("");
-            false ->
-                case pack_varints(Xs, 0, 0, nil) of
-                    _ -> err(e);
-                    _ -> ok((tag ++ encode_varint_pos(al_len(payload)) ++ payload));
-                    _ -> nil
-                end
-        end;
-        _ -> nil
-    end.
+    packed_field(Num, Xs, pack_varints(Xs, 0, 0, nil)).
 
 %% Decode packed repeated varints from a length-delimited byte slice with 1-2 byte fast path.
 % local
@@ -864,19 +885,7 @@ pack_sint64s(Xs, Cnt, Nbytes, Acc) ->
 %% Encode a packed repeated sint64 field with field number num (always validating num).
 % -spec proto_encode_packed_sint64(integer(), list(integer())) -> result(string(), string()).
 proto_encode_packed_sint64(Num, Xs) ->
-    case proto_encode_tag(Num, 2) of
-        _ -> err(e);
-        _ -> case (Xs =:= nil orelse Xs =:= []) of
-            true -> ok("");
-            false ->
-                case pack_sint64s(Xs, 0, 0, nil) of
-                    _ -> err(e);
-                    _ -> ok((tag ++ encode_varint_pos(al_len(payload)) ++ payload));
-                    _ -> nil
-                end
-        end;
-        _ -> nil
-    end.
+    packed_field(Num, Xs, pack_sint64s(Xs, 0, 0, nil)).
 
 %% Decode packed repeated sint64 values from a length-delimited byte slice.
 % local
@@ -917,19 +926,7 @@ pack_fixed32s(Xs, Cnt, Acc) ->
 %% Encode a packed repeated fixed32 field with field number num (always validating num).
 % -spec proto_encode_packed_fixed32(integer(), list(integer())) -> result(string(), string()).
 proto_encode_packed_fixed32(Num, Xs) ->
-    case proto_encode_tag(Num, 2) of
-        _ -> err(e);
-        _ -> case (Xs =:= nil orelse Xs =:= []) of
-            true -> ok("");
-            false ->
-                case pack_fixed32s(Xs, 0, nil) of
-                    _ -> err(e);
-                    _ -> ok((tag ++ encode_varint_pos(al_len(payload)) ++ payload));
-                    _ -> nil
-                end
-        end;
-        _ -> nil
-    end.
+    packed_field(Num, Xs, pack_fixed32s(Xs, 0, nil)).
 
 %% Decode packed repeated fixed32 values from a length-delimited byte slice.
 % local
@@ -973,19 +970,7 @@ pack_fixed64s(Xs, Cnt, Acc) ->
 %% Encode a packed repeated fixed64 field with field number num (always validating num).
 % -spec proto_encode_packed_fixed64(integer(), list(integer())) -> result(string(), string()).
 proto_encode_packed_fixed64(Num, Xs) ->
-    case proto_encode_tag(Num, 2) of
-        _ -> err(e);
-        _ -> case (Xs =:= nil orelse Xs =:= []) of
-            true -> ok("");
-            false ->
-                case pack_fixed64s(Xs, 0, nil) of
-                    _ -> err(e);
-                    _ -> ok((tag ++ encode_varint_pos(al_len(payload)) ++ payload));
-                    _ -> nil
-                end
-        end;
-        _ -> nil
-    end.
+    packed_field(Num, Xs, pack_fixed64s(Xs, 0, nil)).
 
 %% Decode packed repeated fixed64 values from a length-delimited byte slice.
 % local

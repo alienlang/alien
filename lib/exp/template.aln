@@ -1,0 +1,669 @@
+;;; Bounded Mustache-style templates for trusted HTML layouts and untrusted data.
+(module exp.template
+  (import result :as res)
+  (export TplVal TNull TBool TInt TFloat TStr TList TMap
+          tpl-null tpl-bool tpl-int tpl-float tpl-str tpl-list tpl-map
+          TplOpts tpl-default-opts tpl-opts tplopts-max-template-bytes tplopts-max-output-bytes
+          tplopts-max-depth tplopts-max-steps tplopts-max-partial-depth tplopts-strict-vars?
+          Template tpl-compile tpl-compile-opts tpl-render tpl-render-str tpl-render-with-partials)
+
+  ;; Template data is inert; neither a value nor a filter can execute code.
+  (data TplVal (TNull) (TBool (val bool)) (TInt (val i64)) (TFloat (val f64))
+    (TStr (val str)) (TList (items (list TplVal))) (TMap (fields (map str TplVal))))
+
+  ;; Null renders as empty but is distinguishable from a missing key.
+  (def tpl-null () -> TplVal (TNull))
+  ;; Wraps a boolean without conflating false with missing data.
+  (def tpl-bool ((v bool)) -> TplVal (TBool v))
+  ;; Wraps a native fixnum for decimal output.
+  (def tpl-int ((v i64)) -> TplVal (TInt v))
+  ;; Wraps a floating-point value for scalar output.
+  (def tpl-float ((v f64)) -> TplVal (TFloat v))
+  ;; Wraps text without marking it as trusted HTML.
+  (def tpl-str ((v str)) -> TplVal (TStr v))
+  ;; Wraps list items in their iteration order.
+  (def tpl-list ((v (list TplVal))) -> TplVal (TList v))
+  ;; Wraps fields for lookup by path.
+  (def tpl-map ((v (map str TplVal))) -> TplVal (TMap v))
+
+  ;; Only the checked options factory can produce non-default options.
+  (struct TplOpts (max-template-bytes i64) (max-output-bytes i64) (max-depth i64)
+    (max-steps i64) (max-partial-depth i64) (strict-vars? bool))
+
+  ;; Conservative defaults for trusted templates rendering untrusted data.
+  (def tpl-default-opts () -> TplOpts
+    (make-tplopts 1048576 4194304 64 500000 16 nil))
+
+  ;; Compare exact integers before returning a value through the narrow i64 boundary.
+  (def- (clamp-limit n) ((raw n) (cap i64)) -> i64
+    (let ((v (int raw)))
+      (cond ((< v 0) 0) ((> v cap) cap) (t v))))
+
+  ;; Check dynamic options at the boundary, then clamp each exact integer to [0, hard cap].
+  (def (tpl-opts a b c d e flag) ((template-bytes a) (output-bytes b) (depth c) (steps d)
+                 (partial-depth e) (strict-vars flag)) -> (res/Result TplOpts str)
+    (if (and (numberp template-bytes) (numberp output-bytes) (numberp depth)
+             (numberp steps) (numberp partial-depth) (or (eq strict-vars t) (null strict-vars)))
+      (res/Ok (make-tplopts (clamp-limit template-bytes 16777216) (clamp-limit output-bytes 67108864)
+                (clamp-limit depth 256) (clamp-limit steps 2000000) (clamp-limit partial-depth 64)
+                (not (null strict-vars))))
+      (res/Err "template: expected five integer limits and a boolean strict-vars flag")))
+
+  ;; Unqualified paths search for the first component in the context stack; explicit parents do not.
+  (struct Path (up i64) (keys (list str)))
+  ;; Filter arguments are validated once at compile time.
+  (struct Filter (kind sym) (arg str) (count i64))
+  ;; Blocks have one lookup and up to two code lists, with no executable user callbacks.
+  (data Instr (Literal (s str)) (Emit (path Path) (filters (list Filter)) (raw bool))
+    (Include (name str)) (Block (mode sym) (path Path) (yes (list Instr)) (no (list Instr))))
+  ;; Keep all references for cycle checking; unconditional ones also contribute to the expansion lower bound.
+  (struct Ref (name str) (always bool))
+  ;; Opaque compiled program includes its options and the root-level lower bounds.
+  (struct Template (code (list Instr)) (refs (list Ref)) (opts TplOpts) (tokens i64)
+    (bytes i64) (steps i64) (depth i64) (source-bytes i64))
+  ;; Open block carries the parent code and, on else, the already completed true branch.
+  (struct Frame (name str) (path Path) (mode sym) (parent (list Instr)) (yes (list Instr)) (else? bool))
+  ;; Lexed tag offsets keep trimming independent of the tag grammar.
+  (struct Tag (lo i64) (hi i64) (next i64) (left? bool) (raw? bool))
+  ;; Parse counters and cross-reference metadata survive nested block transitions.
+  (struct Parse (tokens i64) (refs (list Ref)) (depth i64) (peak i64) (bytes i64) (steps i64))
+
+  ;; Internal budget arithmetic uses only small, already bounded fixnums.
+  (def- min ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+  ;; Keeps peak depth while visiting siblings.
+  (def- max ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+
+  ;; ASCII whitespace trimmed by delimiter markers and the trim filter.
+  (def- ws? ((b i64)) -> bool (or (fx= b 32) (and (fx>= b 9) (fx<= b 13))))
+  ;; Advances across whitespace without copying a string.
+  (def- ws-left ((s str) (i i64) (end i64)) -> i64
+    (if (and (fx< i end) (ws? (byte s i))) (ws-left s (fx+ i 1) end) i))
+  ;; Removes only whitespace within the literal or tag currently being scanned.
+  (def- ws-right ((s str) (lo i64) (end i64)) -> i64
+    (if (and (fx> end lo) (ws? (byte s (fx- end 1)))) (ws-right s lo (fx- end 1)) end))
+  ;; Preserve an unchanged input string when there is no edge whitespace.
+  (def- trim ((s str)) -> str
+    (let* ((n (len s)) (lo (ws-left s 0 n)) (hi (ws-right s lo n)))
+      (if (and (fx= lo 0) (fx= hi n)) s (sub s lo hi))))
+
+  ;; Keep diagnostics uniform and avoid copying potentially huge invalid tag bodies.
+  (def- (syntax-error a) ((msg str) (where i64)) -> (res/Result a str)
+    (res/Err (cat "template: " msg " at byte " (str where))))
+  ;; Scans one double or triple tag; all successful offsets stay within the source.
+  (def- lex-tag ((s str) (open i64)) -> (res/Result Tag str)
+    (let* ((raw (string-eq-at s open "{{{"))
+           (start (fx+ open (if raw 3 2)))
+           (left (string-eq-at s start "~"))
+           (lo (if left (fx+ start 1) start))
+           (close (string-find s (if raw "}}}" "}}") lo)))
+      (if (fx< close 0) (syntax-error "unclosed tag" open)
+        (let* ((right (and (fx> close lo) (fx= (byte s (fx- close 1)) 126)))
+               (hi (if right (fx- close 1) close))
+               (end (fx+ close (if raw 3 2))))
+          (res/Ok (make-tag lo hi (if right (ws-left s end (len s)) end) left raw))))))
+
+  ;; Token components are bounded, so repeated map probes cannot hash arbitrarily long keys.
+  (def- ident-byte? ((b i64)) -> bool
+    (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 65) (fx<= b 90))
+        (and (fx>= b 97) (fx<= b 122)) (fx= b 45) (fx= b 95) (fx= b 64) (fx>= b 128)))
+  ;; Checks the name grammar without allocating substrings.
+  (def- ident-run? ((s str) (i i64) (end i64)) -> bool
+    (or (fx= i end) (and (ident-byte? (byte s i)) (ident-run? s (fx+ i 1) end))))
+  ;; Names are nonempty byte strings of at most 256 identifier bytes.
+  (def- ident? ((s str) (lo i64) (hi i64)) -> bool
+    (and (fx> hi lo) (fx<= (fx- hi lo) 256) (ident-run? s lo hi)))
+  ;; Splits a dotted path, rejecting empty components and oversized names.
+  (def- split-path-keys ((s str) (i i64) (acc (list str))) -> (list str)
+    (let* ((dot (string-find s "." i)) (end (if (fx< dot 0) (len s) dot)))
+      (cond ((not (ident? s i end)) nil)
+            ((fx< dot 0) (reverse (cons (sub s i end) acc)))
+            (t (split-path-keys s (fx+ dot 1) (cons (sub s i end) acc))))))
+  ;; A leading ../ selects a precise scope; a single dot selects that scope's value.
+  (def- read-path ((s str) (i i64) (up i64) (where i64)) -> (res/Result Path str)
+    (cond ((string-eq-at s i "../") (read-path s (fx+ i 3) (fx+ up 1) where))
+          ((and (fx= (fx+ i 1) (len s)) (string-eq-at s i ".")) (res/Ok (make-path up nil)))
+          (t (let ((keys (split-path-keys s i nil)))
+               (if (null keys) (syntax-error "invalid path" where) (res/Ok (make-path up keys)))))))
+
+  ;; Folds a decimal byte limit with saturation; invalid or empty arguments return -1.
+  (def- trunc-count ((s str) (i i64) (acc i64)) -> i64
+    (if (fx= i (len s)) (if (fx= i 0) -1 acc)
+      (let ((d (fx- (byte s i) 48)))
+        (if (or (fx< d 0) (fx> d 9)) -1
+          (trunc-count s (fx+ i 1) (if (fx>= acc 67108864) acc (min 67108864 (fx+ (fx* 10 acc) d))))))))
+  ;; Maps known filter spellings to internal opcodes without interning arbitrary user strings.
+  (def- filter-opcode ((s str)) -> sym
+    (cond ((equal s "trim") 'trim) ((equal s "upper") 'upper) ((equal s "lower") 'lower)
+          ((equal s "urlencode") 'urlencode) ((equal s "json") 'json) ((equal s "len") 'len)
+          ((equal s "html") 'html) ((equal s "attr") 'attr) ((equal s "safe_url") 'safe-url)
+          (t 'invalid)))
+  ;; Separates literal filter arguments from opcodes and rejects invalid arguments eagerly.
+  (def- read-filter ((s str) (where i64)) -> (res/Result Filter str)
+    (let ((colon (string-find s ":" 0)))
+      (if (fx< colon 0)
+        (let ((kind (filter-opcode s)))
+          (if (eq kind 'invalid) (syntax-error "unknown filter or missing filter argument" where)
+            (res/Ok (make-filter kind "" 0))))
+        (let ((nm (trim (sub s 0 colon))) (arg (trim (sub s (fx+ colon 1) (len s)))))
+          (cond ((equal nm "default") (res/Ok (make-filter 'default arg 0)))
+                ((equal nm "truncate")
+                 (let ((count (trunc-count arg 0 0)))
+                   (if (fx< count 0) (syntax-error "invalid truncate limit" where)
+                     (res/Ok (make-filter 'truncate "" count)))))
+                (t (syntax-error "unexpected filter argument" where)))))))
+  ;; Compiles the ordered filter pipeline, including errors in unreachable blocks.
+  (def- read-filters ((s str) (i i64) (where i64) (acc (list Filter))) -> (res/Result (list Filter) str)
+    (let* ((pipe (string-find s "|" i)) (end (if (fx< pipe 0) (len s) pipe)))
+      (match (read-filter (trim (sub s i end)) where)
+        ((res/Err e) (res/Err e))
+        ((res/Ok f) (if (fx< pipe 0) (res/Ok (reverse (cons f acc)))
+                      (read-filters s (fx+ pipe 1) where (cons f acc)))))))
+  ;; Splits an interpolation into a checked path and optional compiled filters.
+  (def- read-emit ((s str) (raw bool) (where i64)) -> (res/Result Instr str)
+    (let* ((pipe (string-find s "|" 0)) (path (if (fx< pipe 0) s (trim (sub s 0 pipe)))))
+      (match (read-path path 0 0 where)
+        ((res/Err e) (res/Err e))
+        ((res/Ok p)
+         (if (fx< pipe 0) (res/Ok (Emit p nil raw))
+           (match (read-filters s (fx+ pipe 1) where nil)
+             ((res/Err e) (res/Err e))
+             ((res/Ok fs) (res/Ok (Emit p fs raw)))))))))
+
+  ;; Accounts for a literal/emit/block that is unconditionally visited at the template root.
+  (def- parse-root ((p Parse) (bytes i64)) -> Parse
+    (if (fx> (parse-depth p) 0) p
+      (make-parse (parse-tokens p) (parse-refs p) 0 (parse-peak p)
+        (fx+ (parse-bytes p) bytes) (fx+ (parse-steps p) 1))))
+
+  ;; Reads literal runs in a flat loop, using explicit frames for nested tags.
+  (def- parse-loop ((s str) (opts TplOpts) (i i64) (frames (list Frame))
+                    (code (list Instr)) (p Parse)) -> (res/Result Template str)
+    (let* ((open (string-find s "{{" i)) (n (len s)))
+      (cond
+        ((fx< open 0)
+         (if (not (null frames)) (syntax-error "unclosed block" n)
+           (let ((q (if (fx< i n) (parse-root p (fx- n i)) p)))
+             (res/Ok (make-template (reverse (if (fx< i n) (cons (Literal (sub s i n)) code) code))
+                       (reverse (parse-refs q)) opts (parse-tokens q) (parse-bytes q) (parse-steps q) (parse-peak q) n)))))
+        ((fx>= (parse-tokens p) (tplopts-max-steps opts)) (res/Err "template: compile step budget exceeded"))
+        (t (match (lex-tag s open)
+             ((res/Err e) (res/Err e))
+             ((res/Ok tag)
+              (let* ((end (if (tag-left? tag) (ws-right s i open) open))
+                     (code1 (if (fx< i end) (cons (Literal (sub s i end)) code) code))
+                     (p1 (if (fx< i end) (parse-root p (fx- end i)) p))
+                     (lo (ws-left s (tag-lo tag) (tag-hi tag)))
+                     (hi (ws-right s lo (tag-hi tag)))
+                     (p2 (parse-with-tokens p1 (fx+ (parse-tokens p1) 1))))
+                (cond ((fx= lo hi) (syntax-error "empty tag" open))
+                      ((and (not (tag-raw? tag)) (fx= (byte s lo) 33))
+                       (parse-loop s opts (tag-next tag) frames code1 p2))
+                      ((fx> (fx- hi lo) 4096) (syntax-error "tag exceeds 4096 bytes" open))
+                      (t (parse-tag s opts open (tag-next tag) (sub s lo hi) (tag-raw? tag) frames code1 p2))))))))))
+
+  ;; Handles one non-comment delimiter; stack transitions have matching block names and one optional else.
+  (def- parse-tag ((s str) (opts TplOpts) (where i64) (next i64) (tag str) (raw bool)
+                   (frames (list Frame)) (code (list Instr)) (p Parse)) -> (res/Result Template str)
+    (let ((sig (byte tag 0)))
+      (cond
+        ((and (not raw) (or (fx= sig 35) (fx= sig 94)))
+         (let* ((name (trim (sub tag 1 (len tag))))
+                (if? (and (fx= sig 35) (string-eq-at name 0 "if")
+                          (or (fx= (len name) 2) (ws? (byte name 2)))))
+                (expr (if if? (trim (sub name 2 (len name))) name))
+                (d (fx+ (parse-depth p) 1)))
+           (if (fx> d (tplopts-max-depth opts)) (syntax-error "nesting depth exceeded" where)
+             (match (read-path expr 0 0 where)
+               ((res/Err e) (res/Err e))
+               ((res/Ok path)
+                (let ((q (parse-root p 0)))
+                  (parse-loop s opts next
+                    (cons (make-frame (if if? "if" name) path (cond (if? 'if) ((fx= sig 94) 'not) (t 'section)) code nil nil) frames)
+                    nil (parse-with-peak (parse-with-depth q d) (max d (parse-peak q))))))))))
+        ((and (not raw) (fx= sig 47))
+         (cond ((null frames) (syntax-error "unexpected block close" where))
+               (t (let ((f (car frames)))
+                    (if (not (equal (frame-name f) (trim (sub tag 1 (len tag)))))
+                      (syntax-error "mismatched block close" where)
+                      (let* ((body (reverse code))
+                             (node (if (frame-else? f) (Block 'if (frame-path f) (frame-yes f) body)
+                                     (Block (frame-mode f) (frame-path f) body nil))))
+                        (parse-loop s opts next (cdr frames) (cons node (frame-parent f))
+                          (parse-with-depth p (fx- (parse-depth p) 1)))))))))
+        ((and (not raw) (equal tag "else"))
+         (if (or (null frames) (not (eq (frame-mode (car frames)) 'if)) (frame-else? (car frames)))
+           (syntax-error "unexpected else" where)
+           (let ((f (car frames)))
+             (parse-loop s opts next (cons (frame-with-else? (frame-with-yes f (reverse code)) t) (cdr frames)) nil p))))
+        ((and (not raw) (fx= sig 62))
+         (let ((name (trim (sub tag 1 (len tag)))))
+           (if (not (ident? name 0 (len name))) (syntax-error "invalid partial name" where)
+             (parse-loop s opts next frames (cons (Include name) code)
+               (parse-with-refs (parse-root p 0) (cons (make-ref name (null frames)) (parse-refs p)))))))
+        (t (let ((amp (and (not raw) (fx= sig 38))))
+             (match (read-emit (if amp (trim (sub tag 1 (len tag))) tag) (or amp raw) where)
+               ((res/Err e) (res/Err e))
+               ((res/Ok node) (parse-loop s opts next frames (cons node code) (parse-root p 0)))))))))
+
+  ;; Parses trusted template source under explicit byte, tag and nesting bounds.
+  (def tpl-compile-opts ((s str) (opts TplOpts)) -> (res/Result Template str)
+    (if (fx> (len s) (tplopts-max-template-bytes opts)) (res/Err "template: source byte budget exceeded")
+      (parse-loop s opts 0 nil nil (make-parse 0 nil 0 0 0 0))))
+
+  ;; Compiles with default limits; use tpl-compile-opts to override them.
+  (def tpl-compile ((s str)) -> (res/Result Template str)
+    (tpl-compile-opts s (tpl-default-opts)))
+
+  ;; A partial's longest include chain and saturated lower bounds on output and work.
+  (struct Summary (height i64) (bytes i64) (steps i64))
+  ;; Memoized DAG analysis visits each distinct reachable partial once, never the expanded tree.
+  (struct Graph (memo (map str Summary)) (budget i64) (source-left i64))
+  ;; The root's limits apply even to partials compiled with more permissive options.
+  (struct Config (opts TplOpts) (partials (map str Template)))
+
+  ;; Walks references in source order, memoizing even those behind untaken blocks.
+  (def- plan-refs ((cfg Config) (refs (list Ref)) (active (map str bool)) (level i64)
+                   (g Graph) (sum Summary)) -> (res/Result (pair Graph Summary) str)
+    (if (null refs) (res/Ok (cons g sum))
+      (let* ((opts (config-opts cfg)) (ref (car refs)) (name (ref-name ref)) (next (fx+ level 1)))
+        (cond
+          ((has active name) (res/Err (cat "template: partial cycle: " name)))
+          ((fx> next (tplopts-max-partial-depth opts)) (res/Err "template: partial depth exceeded"))
+          (t (match (plan-part cfg name active next g)
+               ((res/Err e) (res/Err e))
+               ((res/Ok p)
+                (let* ((child (cdr p)) (height (fx+ (summary-height child) 1))
+                       (nbytes (if (ref-always ref) (summary-bytes child) 0))
+                       (steps (if (ref-always ref) (summary-steps child) 0)))
+                  (if (fx> (fx+ level height) (tplopts-max-partial-depth opts))
+                    (res/Err "template: partial depth exceeded")
+                    (plan-refs cfg (cdr refs) active level (car p)
+                      (make-summary (max height (summary-height sum))
+                        (min (fx+ (tplopts-max-output-bytes opts) 1) (fx+ nbytes (summary-bytes sum)))
+                        (min (fx+ (tplopts-max-steps opts) 1) (fx+ steps (summary-steps sum))))))))))))))
+
+  ;; Validates missing files, nesting and aggregate source work before entering a new graph vertex.
+  (def- plan-part ((cfg Config) (name str) (active (map str bool)) (level i64) (g Graph))
+      -> (res/Result (pair Graph Summary) str)
+    (match (res/map-get-opt (graph-memo g) name)
+      ((res/Some info) (res/Ok (cons g info)))
+      ((res/None)
+       (match (res/map-get-opt (config-partials cfg) name)
+         ((res/None) (res/Err (cat "template: missing partial: " name)))
+         ((res/Some part)
+          (let* ((steps (fx- (graph-budget g) (template-tokens part)))
+                 (remaining (fx- (graph-source-left g) (template-source-bytes part))))
+            (cond ((fx< remaining 0) (res/Err "template: source byte budget exceeded"))
+                  ((fx< steps 0) (res/Err "template: compile step budget exceeded"))
+                  ((fx> (template-depth part) (tplopts-max-depth (config-opts cfg)))
+                   (res/Err "template: nesting depth exceeded"))
+                  (t (match (plan-refs cfg (template-refs part) (put active name t) level
+                              (make-graph (graph-memo g) steps remaining)
+                              (make-summary 0 (template-bytes part) (template-steps part)))
+                       ((res/Err e) (res/Err e))
+                       ((res/Ok p)
+                        (res/Ok (cons (graph-with-memo (car p) (put (graph-memo (car p)) name (cdr p))) (cdr p)))))))))))))
+
+  ;; A render owns one reversed chunk list and credits shared by every branch and partial.
+  (struct Out (parts (list str)) (bytes i64) (steps i64) (err str))
+  ;; Scope boundaries and list metadata are different from plain conditional blocks.
+  (struct Scope (value TplVal) (index i64) (last bool))
+  ;; Resolves a lookup without collapsing a stored null into absence.
+  (struct Lookup (val (res/Option TplVal)) (out Out))
+  ;; Encoding intents apply at the sink, after the last textual transformation.
+  (struct Filtered (val TplVal) (mode sym) (url bool) (out Out))
+
+  ;; A failure carries no accumulated output and cannot be overwritten by later work.
+  (def- failed ((w Out)) -> bool (fx> (len (out-err w)) 0))
+  ;; A failed render discards all chunks and cannot accidentally concatenate them.
+  (def- stop ((w Out) (msg str)) -> Out
+    (if (failed w) w (make-out nil 0 0 msg)))
+  ;; Charges work before the operation, including zero-output paths.
+  (def- spend ((w Out) (units i64)) -> Out
+    (cond ((failed w) w)
+          ((fx> units (out-steps w)) (stop w "template: render step budget exceeded"))
+          (t (out-with-steps w (fx- (out-steps w) units)))))
+  ;; Charges byte-oriented scans in fixed-size units; encoding each replacement costs extra.
+  (def- scan-cost ((n i64)) -> i64 (fx+ 1 (fxshr n 6)))
+  ;; Invariant: the sum of all published chunk lengths never exceeds the configured byte bound.
+  (def- add ((w Out) (s str)) -> Out
+    (let ((n (len s)))
+      (cond ((or (failed w) (fx= n 0)) w)
+            ((fx> n (out-bytes w)) (stop w "template: output byte budget exceeded"))
+            (t (make-out (cons s (out-parts w)) (fx- (out-bytes w) n) (out-steps w) "")))))
+  ;; Joins only already-budgeted chunks; the one-chunk path avoids another large copy.
+  (def- finish ((w Out)) -> str
+    (let ((parts (out-parts w)))
+      (cond ((null parts) "") ((null (cdr parts)) (car parts)) (t (bytes-concat (reverse parts))))))
+
+  ;; Missing, null, empty lists/text and false scalars are falsey; maps are contexts even when empty.
+  (def- truthy? ((v TplVal)) -> bool
+    (match v
+      ((TNull) nil) ((TBool b) b) ((TInt n) (not (fx= n 0)))
+      ((TFloat n) (and (f64= n n) (not (f64= n 0.0))))
+      ((TStr s) (fx> (len s) 0)) ((TList ls) (not (null ls)))
+      ((TMap _) t)))
+  ;; Default interpolation has a scalar representation; use json to serialize containers.
+  (def- scalar ((v TplVal)) -> str
+    (match v ((TBool b) (if b "true" "false")) ((TInt n) (str n)) ((TFloat n) (f64->str n))
+      ((TStr s) s) (_ "")))
+
+  ;; Dotted lookup commits to the first scope that supplied the head; null shadows ancestors.
+  (def- field ((v TplVal) (key str)) -> (res/Option TplVal)
+    (match v ((TMap m) (res/map-get-opt m key)) (_ (res/None))))
+  ;; Treat list metadata as synthetic keys of a list item, not of the user's map value.
+  (def- scoped-field ((sc Scope) (key str)) -> (res/Option TplVal)
+    (let ((i (scope-index sc)))
+      (cond ((and (fx>= i 0) (equal key "@index")) (res/Some (TInt i)))
+            ((and (fx>= i 0) (equal key "@first")) (res/Some (TBool (fx= i 0))))
+            ((and (fx>= i 0) (equal key "@last")) (res/Some (TBool (scope-last sc))))
+            (t (field (scope-value sc) key)))))
+  ;; Resolves the suffix within maps, charging every component independently.
+  (def- lookup-tail ((v TplVal) (keys (list str)) (w Out)) -> Lookup
+    (if (null keys) (make-lookup (res/Some v) w)
+      (let ((w1 (spend w 1)))
+        (if (failed w1) (make-lookup (res/None) w1)
+          (match (field v (car keys))
+            ((res/None) (make-lookup (res/None) w1))
+            ((res/Some child) (lookup-tail child (cdr keys) w1)))))))
+  ;; Walks at most the live scope stack, including parent hops and unqualified fallback.
+  (def- lookup ((scopes (list Scope)) (up i64) (exact bool) (keys (list str)) (w Out)) -> Lookup
+    (if (or (null scopes) (failed w)) (make-lookup (res/None) w)
+      (let ((w1 (spend w 1)))
+        (cond ((failed w1) (make-lookup (res/None) w1))
+              ((fx> up 0) (lookup (cdr scopes) (fx- up 1) exact keys w1))
+              ((null keys) (make-lookup (res/Some (scope-value (car scopes))) w1))
+              (t (match (scoped-field (car scopes) (car keys))
+                   ((res/Some v) (lookup-tail v (cdr keys) w1))
+                   ((res/None) (if exact (make-lookup (res/None) w1)
+                                 (lookup (cdr scopes) 0 exact keys w1)))))))))
+
+  ;; RFC 3986 unreserved bytes need no percent encoding.
+  (def- unreserved? ((b i64)) -> bool
+    (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))
+        (and (fx>= b 48) (fx<= b 57)) (fx= b 45) (fx= b 46) (fx= b 95) (fx= b 126)))
+  ;; Lowercase a scheme/case-filter byte with no locale dependence.
+  (def- ascii-lower ((b i64)) -> i64
+    (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))
+  ;; Encodes a replacement byte using the requested literal prefix and hex digits.
+  (def- hex-byte ((prefix str) (digits str) (b i64)) -> str
+    (cat prefix (bytes-byte (byte digits (fxshr b 4))) (bytes-byte (byte digits (fxand b 15)))))
+  ;; Decides whether this byte needs replacing without allocating on ordinary runs.
+  (def- replace-byte? ((mode sym) (b i64)) -> bool
+    (cond ((eq mode 'urlencode) (not (unreserved? b)))
+          ((eq mode 'json) (or (fx< b 32) (fx= b 34) (fx= b 92)))
+          ((eq mode 'upper) (and (fx>= b 97) (fx<= b 122)))
+          ((eq mode 'lower) (and (fx>= b 65) (fx<= b 90)))
+          (t (or (fx= b 38) (fx= b 60) (fx= b 62) (fx= b 34) (fx= b 39)
+                 (and (eq mode 'attr) (or (fx<= b 32) (fx= b 47) (fx= b 61) (fx= b 96) (fx= b 127)))))))
+  ;; Escapes one classified byte; attribute whitespace entities also protect unquoted attributes.
+  (def- replacement ((mode sym) (b i64)) -> str
+    (cond ((eq mode 'urlencode) (hex-byte "%" "0123456789ABCDEF" b))
+          ((eq mode 'upper) (bytes-byte (fx- b 32)))
+          ((eq mode 'lower) (bytes-byte (ascii-lower b)))
+          ((eq mode 'json)
+           (case b (34 "\\\"") (92 "\\\\") (8 "\\b") (9 "\\t") (10 "\\n") (12 "\\f") (13 "\\r")
+             (else (hex-byte "\\u00" "0123456789abcdef" b))))
+          (t (case b (38 "&amp;") (60 "&lt;") (62 "&gt;") (34 "&quot;") (39 "&#39;")
+               (else (if (fx= b 0) "&#xfffd;" (cat (hex-byte "&#x" "0123456789abcdef" b) ";")))))))
+  ;; Tracks the next replacement, so long ordinary spans are emitted as single chunks.
+  (def- encode-run ((s str) (i i64) (n i64) (mode sym)) -> i64
+    (if (or (fx= i n) (replace-byte? mode (byte s i))) i (encode-run s (fx+ i 1) n mode)))
+  ;; Native scans accelerate large HTML strings that need no replacements at all.
+  (def- html-plain? ((s str)) -> bool
+    (and (fx< (bytes-find-byte s 0 60) 0) (fx< (bytes-find-byte s 0 38) 0)
+         (fx< (bytes-find-byte s 0 62) 0) (fx< (bytes-find-byte s 0 34) 0) (fx< (bytes-find-byte s 0 39) 0)))
+  ;; Checks span length before copying, then charges and appends each escaped byte.
+  (def- encode-loop ((s str) (i i64) (n i64) (mode sym) (w Out)) -> Out
+    (let* ((j (encode-run s i n mode)) (width (fx- j i))
+           (w1 (cond ((fx> width (out-bytes w)) (stop w "template: output byte budget exceeded"))
+                     ((fx= width 0) w) ((fx= width n) (add w s)) (t (add w (sub s i j))))))
+      (if (or (failed w1) (fx= j n)) w1
+        (let ((w2 (add (spend w1 1) (replacement mode (byte s j)))))
+          (if (failed w2) w2 (encode-loop s (fx+ j 1) n mode w2))))))
+  ;; All encoders are monotone in byte length; reject impossible inputs before scanning.
+  (def- encode ((s str) (mode sym) (w Out)) -> Out
+    (let ((n (len s)))
+      (cond ((failed w) w)
+            ((eq mode 'raw) (add w s))
+            ((fx> n (out-bytes w)) (stop w "template: output byte budget exceeded"))
+            ((fx= n 0) w)
+            (t (let ((w1 (spend w (scan-cost n))))
+                 (cond ((failed w1) w1)
+                       ((and (eq mode 'html) (fx>= n 4096) (html-plain? s)) (add w1 s))
+                       (t (encode-loop s 0 n mode w1))))))))
+
+  ;; Exact case-insensitive ASCII prefix matching never allocates a normalized URL.
+  (def- prefix-ci? ((s str) (prefix str) (i i64)) -> bool
+    (or (fx= i (len prefix))
+        (and (fx< i (len s)) (fx= (ascii-lower (byte s i)) (byte prefix i))
+             (prefix-ci? s prefix (fx+ i 1)))))
+  ;; No browser whitespace normalization or special-scheme backslash rewriting is allowed.
+  (def- url-bytes? ((s str) (i i64) (n i64)) -> bool
+    (or (fx= i n)
+        (let ((b (byte s i)))
+          (and (fx> b 32) (not (fx= b 127)) (not (fx= b 92)) (url-bytes? s (fx+ i 1) n)))))
+  ;; HTTP(S) URLs need a nonempty authority; protocol-relative paths are deliberately excluded.
+  (def- authority? ((s str) (i i64)) -> bool
+    (and (fx< i (len s)) (let ((b (byte s i))) (not (or (fx= b 47) (fx= b 63) (fx= b 35))))))
+  ;; Relative destinations start with one slash, a fragment, or a query; other schemes fail closed.
+  (def- url-shape? ((s str)) -> bool
+    (and (fx> (len s) 0)
+         (case (byte s 0)
+           (47 (not (string-eq-at s 0 "//"))) (35 t) (63 t)
+           (else (or (and (prefix-ci? s "https://" 0) (authority? s 8))
+                     (and (prefix-ci? s "http://" 0) (authority? s 7))
+                     (and (prefix-ci? s "mailto:" 0) (fx> (len s) 7)))))))
+
+  ;; Returns the last complete UTF-8 boundary at or before the requested byte cutoff.
+  (def- truncate-end ((s str) (end i64) (left i64)) -> i64
+    (if (and (fx> left 0) (fx> end 0) (fx= (fxand (byte s end) 192) 128))
+      (truncate-end s (fx- end 1) (fx- left 1)) end))
+  ;; Counts list items against remaining work, without traversing an unbounded list in one call.
+  (def- bounded-count ((xs (list TplVal)) (n i64) (limit i64)) -> i64
+    (cond ((null xs) n) ((fx>= n limit) -1) (t (bounded-count (cdr xs) (fx+ n 1) limit))))
+
+  ;; Validates UTF-8 for JSON, including overlong encodings, surrogates and values above U+10FFFF.
+  (def- continuation? ((s str) (i i64)) -> bool
+    (fx= (fxand (byte s i) 192) 128))
+  ;; Width of the next JSON string scalar, or zero on invalid byte sequences.
+  (def- utf8-width ((s str) (i i64) (n i64) (b i64)) -> i64
+    (cond ((fx< b 128) 1)
+          ((or (fx< b 194) (fx> b 244) (fx>= (fx+ i 1) n) (not (continuation? s (fx+ i 1)))) 0)
+          ((fx< b 224) 2)
+          ((or (fx>= (fx+ i 2) n) (not (continuation? s (fx+ i 2)))) 0)
+          (t (let ((b1 (byte s (fx+ i 1))))
+               (cond ((fx< b 240)
+                      (if (or (and (fx= b 224) (fx< b1 160)) (and (fx= b 237) (fx>= b1 160))) 0 3))
+                     ((or (fx>= (fx+ i 3) n) (not (continuation? s (fx+ i 3)))
+                          (and (fx= b 240) (fx< b1 144)) (and (fx= b 244) (fx> b1 143))) 0)
+                     (t 4))))))
+  ;; Skips ASCII runs natively, then validates each multibyte scalar once.
+  (def- valid-utf8? ((s str) (i i64) (n i64)) -> bool
+    (let ((j (bytes-find-non-ascii s i)))
+      (or (fx= j n)
+          (let ((width (utf8-width s j n (byte s j))))
+            (and (fx> width 0) (valid-utf8? s (fx+ j width) n))))))
+  ;; Quotes a JSON value string or object key under the same byte and step caps.
+  (def- json-string ((s str) (w Out)) -> Out
+    (let* ((n (len s)) (w1 (spend (add w "\"") (scan-cost n))))
+      (cond ((failed w1) w1)
+            ((fx>= n (out-bytes w1)) (stop w1 "template: output byte budget exceeded"))
+            ((not (valid-utf8? s 0 n)) (stop w1 "template: invalid UTF-8 in JSON value"))
+            (t (add (encode s 'json w1) "\"")))))
+  ;; Serializes typed data directly, so recursive data has no unchecked conversion stage.
+  (def- json-value ((v TplVal) (depth i64) (max-depth i64) (out Out)) -> Out
+    (let ((w (spend out 1)))
+      (cond ((failed w) w)
+            ((fx> depth max-depth) (stop w "template: JSON nesting depth exceeded"))
+            (t (match v
+                 ((TNull) (add w "null")) ((TBool b) (add w (if b "true" "false")))
+                 ((TInt n) (add w (str n)))
+                 ((TFloat n) (let ((d (f64- n n)))
+                               (if (f64= d d) (add w (f64->str n)) (stop w "template: non-finite JSON number"))))
+                 ((TStr s) (json-string s w))
+                 ((TList ls) (json-list ls (fx+ depth 1) max-depth t (add w "[")))
+                 ((TMap m)
+                  (let* ((count (map-len m)) (w1 (spend (add w "{") (fx* 16 count))))
+                    (cond ((failed w1) w1)
+                          ((fx> (fx* 5 count) (out-bytes w1)) (stop w1 "template: output byte budget exceeded"))
+                          (t (json-map m (map-keys m) (fx+ depth 1) max-depth t w1))))))))))
+  ;; Emits array entries in order and stops as soon as either shared budget is exhausted.
+  (def- json-list ((xs (list TplVal)) (depth i64) (max-depth i64) (first bool) (w Out)) -> Out
+    (cond ((failed w) w) ((null xs) (add w "]"))
+          (t (json-list (cdr xs) depth max-depth nil
+               (json-value (car xs) depth max-depth (if first w (add w ",")))))))
+  ;; Emits keys in canonical map order and looks up children only after key encoding succeeds.
+  (def- json-map ((m (map str TplVal)) (keys (list str)) (depth i64) (max-depth i64) (first bool) (w Out)) -> Out
+    (cond ((failed w) w) ((null keys) (add w "}"))
+          (t (let* ((key (car keys)) (w1 (add (json-string key (if first w (add w ","))) ":")))
+               (if (failed w1) w1
+                 (json-map m (cdr keys) depth max-depth nil
+                   (json-value (get-or m key (TNull)) depth max-depth w1)))))))
+
+  ;; Counts text bytes, map keys or list items without coercing a collection to text.
+  (def- filter-len ((v TplVal) (mode sym) (url bool) (w Out)) -> Filtered
+    (match v
+      ((TList xs)
+       (let ((n (bounded-count xs 0 (out-steps w))))
+         (if (fx< n 0) (make-filtered v mode url (stop w "template: render step budget exceeded"))
+           (make-filtered (TInt n) mode url (spend w n)))))
+      ((TMap m) (make-filtered (TInt (map-len m)) mode url w))
+      (_ (make-filtered (TInt (len (scalar v))) mode url w))))
+  ;; An intermediate string is bounded separately and carries its step debit back to the render.
+  (def- filter-encoded ((v TplVal) (kind sym) (opts TplOpts) (mode sym) (url bool) (w Out)) -> Filtered
+    (let* ((tmp (make-out nil (tplopts-max-output-bytes opts) (out-steps w) ""))
+           (w1 (if (eq kind 'json) (json-value v 0 (tplopts-max-depth opts) tmp)
+                 (encode (scalar v) kind tmp))))
+      (if (failed w1) (make-filtered v mode url (stop w (out-err w1)))
+        (make-filtered (TStr (finish w1)) mode url (out-with-steps w (out-steps w1))))))
+  ;; Trim pays for its scan and truncate for each slice it copies, so chained spans cannot outrun max-steps.
+  ;; An unchanged span is shared without a copy or an extra debit.
+  (def- filter-span ((v TplVal) (f Filter) (opts TplOpts) (mode sym) (url bool) (w Out)) -> Filtered
+    (let* ((s (scalar v)) (n (len s)) (tr (eq (filter-kind f) 'trim))
+           (w1 (if tr (spend w (scan-cost n)) w)))
+      (if (failed w1) (make-filtered v mode url w1)
+        (let* ((lo (if tr (ws-left s 0 n) 0))
+               (cap (filter-count f))
+               (hi (cond (tr (ws-right s lo n)) ((fx>= cap n) n) (t (truncate-end s cap 3))))
+               (same (and (fx= lo 0) (fx= hi n))))
+          (if (fx> (fx- hi lo) (tplopts-max-output-bytes opts))
+            (make-filtered v mode url (stop w1 "template: output byte budget exceeded"))
+            (let ((w2 (if (or tr same) w1 (spend w1 (scan-cost hi)))))
+              (if (failed w2) (make-filtered v mode url w2)
+                (make-filtered (TStr (if same s (sub s lo hi))) mode url w2))))))))
+  ;; Safety intents are sticky, so filtering cannot silently undo URL checks or attribute escaping.
+  (def- filters-loop ((fs (list Filter)) (v TplVal) (opts TplOpts) (mode sym) (url bool) (w Out)) -> Filtered
+    (if (or (null fs) (failed w)) (make-filtered v mode url w)
+      (let* ((f (car fs)) (kind (filter-kind f)) (w1 (spend w 1)))
+        (cond ((failed w1) (make-filtered v mode url w1))
+              ((eq kind 'html) (filters-loop (cdr fs) v opts (if (eq mode 'attr) mode 'html) url w1))
+              ((eq kind 'attr) (filters-loop (cdr fs) v opts 'attr url w1))
+              ((eq kind 'safe-url) (filters-loop (cdr fs) v opts (if (eq mode 'raw) 'html mode) t w1))
+              ((eq kind 'default) (filters-loop (cdr fs) (if (truthy? v) v (TStr (filter-arg f))) opts mode url w1))
+              (t (let ((x (cond ((eq kind 'len) (filter-len v mode url w1))
+                                ((or (eq kind 'trim) (eq kind 'truncate)) (filter-span v f opts mode url w1))
+                                (t (filter-encoded v kind opts mode url w1)))))
+                   (filters-loop (cdr fs) (filtered-val x) opts mode url (filtered-out x))))))))
+  ;; URL validation runs on the final text, before HTML/attribute escaping introduces entities.
+  (def- render-val ((v TplVal) (fs (list Filter)) (raw bool) (opts TplOpts) (w Out)) -> Out
+    (let* ((x (filters-loop fs v opts (if raw 'raw 'html) nil w)) (w1 (filtered-out x)))
+      (if (failed w1) w1
+        (let ((s (scalar (filtered-val x))) (mode (filtered-mode x)))
+          (if (not (filtered-url x)) (encode s mode w1)
+            (let ((w2 (spend w1 (scan-cost (len s)))))
+              (cond ((failed w2) w2)
+                    ((fx> (len s) (out-bytes w2)) (stop w2 "template: output byte budget exceeded"))
+                    ((and (url-shape? s) (url-bytes? s 0 (len s))) (encode s mode w2))
+                    (t (stop w2 "template: unsafe URL")))))))))
+
+  ;; Runtime tracks both combined nesting and the active partial chain, in addition to DAG preflight.
+  (struct Cursor (scopes (list Scope)) (depth i64) (chain (list str)) (partial-depth i64))
+
+  ;; Checks per-subtree lower bounds before visiting any of its expanded instructions.
+  (def- check-summary ((info Summary) (w Out)) -> Out
+    (cond ((fx> (summary-bytes info) (out-bytes w)) (stop w "template: output byte budget exceeded"))
+          ((fx> (summary-steps info) (out-steps w)) (stop w "template: render step budget exceeded"))
+          (t w)))
+  ;; One shared output accumulator enforces all budgets across the linear and nested code paths.
+  (def- render-code ((cfg Config) (g Graph) (c Cursor) (code (list Instr)) (w Out)) -> Out
+    (cond ((failed w) w)
+          ((fx> (cursor-depth c) (tplopts-max-depth (config-opts cfg))) (stop w "template: render nesting depth exceeded"))
+          ((null code) w)
+          (t (let ((w1 (spend w 1)))
+               (if (failed w1) w1
+                 (render-code cfg g c (cdr code) (render-instr cfg g c (car code) w1)))))))
+  ;; A list item gets one scope and one step, even if its section body has no instructions.
+  (def- render-list ((cfg Config) (g Graph) (c Cursor) (body (list Instr)) (xs (list TplVal))
+                     (i i64) (w Out)) -> Out
+    (if (or (failed w) (null xs)) w
+      (let* ((tail (cdr xs))
+             (c1 (cursor-with-scopes c (cons (make-scope (car xs) i (null tail)) (cursor-scopes c)))))
+        (render-list cfg g c body tail (fx+ i 1) (render-code cfg g c1 body (spend w 1))))))
+  ;; True booleans and if/inverted blocks keep the scope; list items and other values push it.
+  (def- render-block ((cfg Config) (g Graph) (c Cursor) (mode sym) (v TplVal)
+                      (yes (list Instr)) (no (list Instr)) (w Out)) -> Out
+    (let* ((c1 (cursor-with-depth c (fx+ (cursor-depth c) 1))) (ok (truthy? v)))
+      (cond ((eq mode 'if) (render-code cfg g c1 (if ok yes no) w))
+            ((eq mode 'not) (if ok w (render-code cfg g c1 yes w)))
+            ((not ok) w)
+            (t (match v
+                 ((TList xs) (render-list cfg g c1 yes xs 0 w))
+                 ((TBool _) (render-code cfg g c1 yes w))
+                 (_ (render-code cfg g (cursor-with-scopes c1 (cons (make-scope v -1 nil) (cursor-scopes c1))) yes w)))))))
+  ;; Includes inherit data and root options, with defensive checks at each dynamic call site.
+  (def- render-part ((cfg Config) (g Graph) (c Cursor) (name str) (w Out)) -> Out
+    (let ((level (fx+ (cursor-partial-depth c) 1)))
+      (cond ((fx> level (tplopts-max-partial-depth (config-opts cfg))) (stop w "template: partial depth exceeded"))
+            ((member name (cursor-chain c)) (stop w (cat "template: partial cycle: " name)))
+            (t (match (res/map-get-opt (graph-memo g) name)
+                 ((res/None) (stop w (cat "template: missing partial: " name)))
+                 ((res/Some info)
+                  (match (res/map-get-opt (config-partials cfg) name)
+                    ((res/None) (stop w (cat "template: missing partial: " name)))
+                    ((res/Some part)
+                     (render-code cfg g (make-cursor (cursor-scopes c) (fx+ (cursor-depth c) 1)
+                                          (cons name (cursor-chain c)) level)
+                       (template-code part) (check-summary info w))))))))))
+  ;; Missing lookup is distinct from explicit null; strict mode rejects it in every evaluated tag.
+  (def- checked-lookup ((p Path) (c Cursor) (opts TplOpts) (w Out)) -> Lookup
+    (let* ((up (path-up p)) (x (lookup (cursor-scopes c) up (fx> up 0) (path-keys p) w)))
+      (if (and (tplopts-strict-vars? opts) (res/none-p (lookup-val x)))
+        (lookup-with-out x (stop (lookup-out x) "template: missing variable")) x)))
+  ;; Executes one checked opcode; output stays private until the outer render succeeds.
+  (def- render-instr ((cfg Config) (g Graph) (c Cursor) (node Instr) (w Out)) -> Out
+    (let ((opts (config-opts cfg)))
+      (match node
+        ((Literal s) (add w s))
+        ((Include name) (render-part cfg g c name w))
+        ((Emit p fs raw)
+         (let ((x (checked-lookup p c opts w)))
+           (render-val (res/option-unwrap-or (lookup-val x) (TNull)) fs raw opts (lookup-out x))))
+        ((Block mode p yes no)
+         (let* ((x (checked-lookup p c opts w)) (w1 (lookup-out x)))
+           (if (failed w1) w1
+             (render-block cfg g c mode (res/option-unwrap-or (lookup-val x) (TNull)) yes no w1)))))))
+
+  ;; Validates reachable compiled partials and renders under the root's options without I/O.
+  (def tpl-render-with-partials ((tpl Template) (context TplVal) (partials (map str Template))) -> (res/Result str str)
+    (let* ((opts (template-opts tpl)) (cfg (make-config opts partials))
+           (g (make-graph (make-map) (fx- (tplopts-max-steps opts) (template-tokens tpl))
+                (fx- (tplopts-max-template-bytes opts) (template-source-bytes tpl))))
+           (base (make-summary 0 (template-bytes tpl) (template-steps tpl))))
+      (match (plan-refs cfg (template-refs tpl) (make-map) 0 g base)
+        ((res/Err e) (res/Err e))
+        ((res/Ok p)
+         (let* ((w (make-out nil (tplopts-max-output-bytes opts) (tplopts-max-steps opts) ""))
+                (c (make-cursor (list (make-scope context -1 nil)) 0 nil 0))
+                (w1 (render-code cfg (car p) c (template-code tpl) (check-summary (cdr p) w))))
+           (if (failed w1) (res/Err (out-err w1)) (res/Ok (finish w1))))))))
+
+  ;; Renders a compiled template without any registered partials.
+  (def tpl-render ((tpl Template) (context TplVal)) -> (res/Result str str)
+    (tpl-render-with-partials tpl context (make-map)))
+
+  ;; Compiles and renders one source string with default options.
+  (def tpl-render-str ((s str) (context TplVal)) -> (res/Result str str)
+    (match (tpl-compile s)
+      ((res/Err e) (res/Err e))
+      ((res/Ok tpl) (tpl-render tpl context)))))

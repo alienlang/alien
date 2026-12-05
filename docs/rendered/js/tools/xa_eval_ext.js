@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 1311 fns, 0 structs | 150 effectful]
+// [Alien pure view (js) | 1315 fns, 0 structs | 151 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=2, io=9
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -9975,7 +9975,7 @@ function xaeXatDvarOwner(s, smap) {
   }
 }
 
-/** Concrete type of a quoted literal datum, matching xa-tr-quote-ty in src/xa_comp_analysis.aln. */
+/** Concrete type of a quoted literal datum, matching xa-tr-quote-ty in src/xa_comp_traits.aln. */
 /** @returns {string} */
 function xaeXatQuoteTy(args) {
   if ((!pairp(args))) {
@@ -10629,7 +10629,7 @@ function xaeXatAuditDefParts(body, reqs, ens, decs, sh, rty, smap, chkImpls) {
   return true;
 }
 
-/** The monomorphization chain cap, shared with xa-tr-depth-cap in src/xa_comp_analysis.aln. */
+/** The monomorphization chain cap, shared with xa-tr-depth-cap in src/xa_comp_traits.aln. */
 function xaeXatDepthCap() {
   return 16n;
 }
@@ -18278,14 +18278,17 @@ function xaeModRwDefHdrCons(hdr, env) {
   }
 }
 
-/** Flattens modules and imports into top-level qualified forms, emitting macro-time helper copies and __xa_mod_top wrappers. */
-function xaeModRwTopList(outerTypes, forms, env, stk, acc) {
+/**
+ * Flattens modules and imports into top-level qualified forms, returning `(rewritten-forms . top-unqual)` so trait
+ * checks can reject unqualified top-level imports colliding with trait methods (including macro-generated traits).
+ */
+function xaeModRwTopListU(outerTypes, forms, env, stk, acc) {
   if ((forms === null)) {
     if ((stk === null)) {
-      return reverse(acc);
+      return cons(reverse(acc), al_at(env, 4n));
     } else {
       const top = head(stk);
-      return xaeModRwTopList(outerTypes, tail(top), head(top), tail(stk), acc);
+      return xaeModRwTopListU(outerTypes, tail(top), head(top), tail(stk), acc);
     }
   } else {
     const f = head(forms);
@@ -18309,7 +18312,7 @@ function xaeModRwTopList(outerTypes, forms, env, stk, acc) {
           head(mfl),
           ((al_len(head(mfl)) === 0n) ? new Map() : xaeMflCopyset(tail(tail(f)), head(mfl), new Map()))
         ];
-        return xaeModRwTopList(outerTypes, tail(tail(f)), menv, cons(cons(env, tail(forms)), stk), acc);
+        return xaeModRwTopListU(outerTypes, tail(tail(f)), menv, cons(cons(env, tail(forms)), stk), acc);
       } else if (al_equal(hn, "import")) {
         const res = xaeModProcessImport(f, curmod, al_at(env, 1n), al_at(env, 4n), al_at(env, 5n), al_at(env, 6n));
         const nenv = [
@@ -18325,19 +18328,19 @@ function xaeModRwTopList(outerTypes, forms, env, stk, acc) {
           al_at(env, 9n),
           al_at(env, 10n)
         ];
-        return xaeModRwTopList(outerTypes, tail(forms), nenv, stk, acc);
+        return xaeModRwTopListU(outerTypes, tail(forms), nenv, stk, acc);
       } else if (al_equal(hn, "export")) {
         if ((curmod === null)) {
-          return xaeModRwTopList(outerTypes, tail(forms), env, stk, cons(f, acc));
+          return xaeModRwTopListU(outerTypes, tail(forms), env, stk, cons(f, acc));
         } else {
-          return xaeModRwTopList(outerTypes, tail(forms), env, stk, acc);
+          return xaeModRwTopListU(outerTypes, tail(forms), env, stk, acc);
         }
       } else if ((al_equal(hn, "def") ||
         al_equal(hn, "def-") ||
         al_equal(hn, "defun") ||
         al_equal(hn, "defun-local"))) {
         const cp = xaeModRwDefCopy(f, env);
-        return xaeModRwTopList(outerTypes, tail(forms), env, stk, (
+        return xaeModRwTopListU(outerTypes, tail(forms), env, stk, (
           (cp === null)
             ? cons(xaeModRwDefForm(f, env), acc)
             : cons(cp, cons(xaeModRwDefForm(f, env), acc))
@@ -18358,7 +18361,7 @@ function xaeModRwTopList(outerTypes, forms, env, stk, acc) {
               : xaeModEnvMt(env)
           );
           const nbody = xaeModRwExprs(tail(tail(tail(f))), mlex, menv2);
-          return xaeModRwTopList(outerTypes, tail(forms), env, stk, cons(cons(sym("defmacro"), cons(nfnm, cons(ps, nbody))), acc));
+          return xaeModRwTopListU(outerTypes, tail(forms), env, stk, cons(cons(sym("defmacro"), cons(nfnm, cons(ps, nbody))), acc));
         }
       } else if ((al_equal(hn, "struct") || al_equal(hn, "defstruct"))) {
         const hinfo = xaeParseTypeHdr(head(tail(f)), "Struct error");
@@ -18370,13 +18373,13 @@ function xaeModRwTopList(outerTypes, forms, env, stk, acc) {
         const _fchk = xaeValidateFields(fields, "Struct error", qname, new Map());
         const nhdr = xaeModRwTopHdr(head(tail(f)), curmod);
         const nfs = xaeModRwStructFields(fields, tpset, env, null);
-        return xaeModRwTopList(outerTypes, tail(forms), env, stk, cons(cons(head(f), cons(nhdr, nfs)), acc));
+        return xaeModRwTopListU(outerTypes, tail(forms), env, stk, cons(cons(head(f), cons(nhdr, nfs)), acc));
       } else if (al_equal(hn, "data")) {
         const hinfo = xaeParseTypeHdr(head(tail(f)), "Data error");
         const tpset = xaeTparamSet(al_at(hinfo, 2n), new Map());
         const nhdr = xaeModRwTopHdr(head(tail(f)), curmod);
         const nvs = xaeModRwDataVars(tail(tail(f)), curmod, tpset, env, null);
-        return xaeModRwTopList(outerTypes, tail(forms), env, stk, cons(cons(sym("data"), cons(nhdr, nvs)), acc));
+        return xaeModRwTopListU(outerTypes, tail(forms), env, stk, cons(cons(sym("data"), cons(nhdr, nvs)), acc));
       } else if (al_equal(hn, "type")) {
         if ((!(xaeProperListLenLoop(f, 0n) === 3n))) {
           return xaeRaise("Type error: malformed type alias (expected (type Name Target) or (type (Name T ...) Target))");
@@ -18385,25 +18388,30 @@ function xaeModRwTopList(outerTypes, forms, env, stk, acc) {
           const tpset = xaeTparamSet(al_at(hinfo, 2n), new Map());
           const nhdr = xaeModRwTopHdr(head(tail(f)), curmod);
           const nrhs = xaeModRwType(nth(2n, f), tpset, env);
-          return xaeModRwTopList(outerTypes, tail(forms), env, stk, cons([sym("type"), nhdr, nrhs], acc));
+          return xaeModRwTopListU(outerTypes, tail(forms), env, stk, cons([sym("type"), nhdr, nrhs], acc));
         }
       } else if (al_equal(hn, "defvar")) {
         return xaeRaise("Pure error: Alien is strictly pure; defvar is not supported");
       } else if (al_equal(hn, "trait")) {
-        return xaeModRwTopList(outerTypes, tail(forms), env, stk, cons(xaeModRwTraitForm(f, env), acc));
+        return xaeModRwTopListU(outerTypes, tail(forms), env, stk, cons(xaeModRwTraitForm(f, env), acc));
       } else if (al_equal(hn, "impl")) {
-        return xaeModRwTopList(outerTypes, tail(forms), env, stk, cons(xaeModRwImplForm(f, env), acc));
+        return xaeModRwTopListU(outerTypes, tail(forms), env, stk, cons(xaeModRwImplForm(f, env), acc));
       } else {
         const rw = xaeModRwExpr(f, new Map(), env);
         const outf = ((curmod === null) ? rw : [sym("__xa_mod_top"), curmod, rw]);
-        return xaeModRwTopList(outerTypes, tail(forms), env, stk, cons(outf, acc));
+        return xaeModRwTopListU(outerTypes, tail(forms), env, stk, cons(outf, acc));
       }
     } else {
       const rw = xaeModRwExpr(f, new Map(), env);
       const outf = ((curmod === null) ? rw : [sym("__xa_mod_top"), curmod, rw]);
-      return xaeModRwTopList(outerTypes, tail(forms), env, stk, cons(outf, acc));
+      return xaeModRwTopListU(outerTypes, tail(forms), env, stk, cons(outf, acc));
     }
   }
+}
+
+/** Flattens modules and imports into top-level qualified forms, returning only the rewritten form list. */
+function xaeModRwTopList(outerTypes, forms, env, stk, acc) {
+  return head(xaeModRwTopListU(outerTypes, forms, env, stk, acc));
 }
 
 /**
@@ -18667,8 +18675,8 @@ function xaeModTopDeclDefs(forms, modmap, toptypes, defs) {
   }
 }
 
-/** Runs module collection, rewriting, and privacy-map construction, returning (rewritten-forms . privmap). */
-function xaeExpandModulesWithPrivs(forms) {
+/** Runs module collection, rewriting, and privacy-map construction, returning `#(rewritten-forms privmap top-unqual)`. */
+function xaeExpandModulesWithPrivsU(forms) {
   const outerTypes = xaeModPrescanTypes(forms, new Map());
   const modExptyps = xaeModPrescanModExptyps(forms, new Map());
   const col = xaeModCollectLoop(outerTypes, modExptyps, forms, new Map(), new Map(), new Map(), new Map());
@@ -18689,8 +18697,14 @@ function xaeExpandModulesWithPrivs(forms) {
     head(topmfl),
     new Map()
   ];
-  const rewritten = xaeModRwTopList(outerTypes, forms, env0, null, null);
-  return cons(rewritten, privmap);
+  const rwp = xaeModRwTopListU(outerTypes, forms, env0, null, null);
+  return [head(rwp), privmap, tail(rwp)];
+}
+
+/** Runs module collection, rewriting, and privacy-map construction, returning (rewritten-forms . privmap). */
+function xaeExpandModulesWithPrivs(forms) {
+  const r = xaeExpandModulesWithPrivsU(forms);
+  return cons(al_at(r, 0n), al_at(r, 1n));
 }
 
 /** Expands all module/import forms and immediately enforces module export privacy. */
@@ -20458,8 +20472,8 @@ function xaeMacTagForms(xs, inPg, stk) {
 }
 
 /**
- * Rejects a user `defmacro` inside a top-level or module-level (progn ...), which macro collection never sees, with the
- * compiler's message (`xa-umac-chk-progn-defmacro-loop`); macro-emitted progns are spliced and collected later.
+ * Rejects a user `defmacro`, `trait`, or `impl` inside a top-level or module-level `(progn ...)` with the compiler's
+ * diagnostic (`xa-umac-chk-progn-defmacro-loop`); macro-emitted progns are spliced and collected later.
  */
 function xaeMacChkPrognDefmacro(stk) {
   if ((!pairp(stk))) {
@@ -20472,6 +20486,8 @@ function xaeMacChkPrognDefmacro(stk) {
       const hn = stringDowncase(al_str(head(f)));
       if ((al_truthy(head(it)) && al_equal(hn, "defmacro"))) {
         return xaeRaise(("defmacro must be a top-level form, not inside (progn ...): " + formatSexp(head(tail(f)))));
+      } else if ((al_truthy(head(it)) && (al_equal(hn, "trait") || al_equal(hn, "impl")))) {
+        return xaeRaise(("Trait error: " + hn + " must be a top-level form, not inside (progn ...)"));
       } else if ((al_equal(hn, "module") && pairp(tail(tail(f))))) {
         return xaeMacChkPrognDefmacro(xaeMacTagForms(tail(tail(f)), head(it), rem));
       } else if (al_equal(hn, "progn")) {
@@ -21642,9 +21658,29 @@ function xaeMacChkFnClash(forms, mset) {
   }
 }
 
-/** Iterates multi-wave macro expansion (up to 16 meta-passes) until no defmacro forms remain or a cycle is detected. */
+/**
+ * Iterates multi-wave macro expansion (up to 16 meta-passes), tracking every macro name defined in any wave and
+ * checking every wave's and final post-expansion traits against cumulative macros and unqualified imports.
+ */
 /** @caps (!io !fs !net !exec !actors !jit !try) */
-function xaeMacRunWaves(forms, startId, passNum) {
+function xaeMacRunWavesAcc(forms, startId, passNum, seenMacs, unqual) {
+  const seen2 = xaeTraitMacroNames(forms, seenMacs);
+  const _tchk = (
+    al_truthy(xaeHasTraitP(forms))
+      ? (() => {
+        if ((al_len(seen2) > 0n)) {
+          xaeTraitChkMacros(forms, seen2);
+        } else {
+          true;
+        }
+        if ((al_len(unqual) > 0n)) {
+          return xaeTraitChkUnqualImports(forms, unqual);
+        } else {
+          return true;
+        }
+      })()
+      : true
+  );
   if ((!al_truthy(xaeHasDefmacroP(forms)))) {
     return forms;
   } else if ((passNum >= 16n)) {
@@ -21660,9 +21696,15 @@ function xaeMacRunWaves(forms, startId, passNum) {
       return xaeRaise("Macro dependency cycle: no defmacro can expand without another active defmacro");
     } else {
       const [nforms, nid, _tot] = xaeMacExpTopLoop(forms, mmap, startId, cons(0n, xaeMacMgCollect([forms], new Map())), menv, null);
-      return xaeMacRunWaves(nforms, nid, al_wrap((passNum + 1n)));
+      return xaeMacRunWavesAcc(nforms, nid, al_wrap((passNum + 1n)), seen2, unqual);
     }
   }
+}
+
+/** Iterates multi-wave macro expansion (up to 16 meta-passes) until no defmacro forms remain or a cycle is detected. */
+/** @caps (!io !fs !net !exec !actors !jit !try) */
+function xaeMacRunWaves(forms, startId, passNum) {
+  return xaeMacRunWavesAcc(forms, startId, passNum, new Map(), new Map());
 }
 
 /** Pre-macro privacy audit checking that no form (including defmacro bodies) references another module's private symbols. */
@@ -24125,6 +24167,27 @@ function xaeTraitChkMacros(forms, mset) {
   }
 }
 
+/** Rejects any top-level `trait` whose method name is bound by an unqualified top-level `(import ...)` in `unqual`. */
+/** @returns {boolean} */
+function xaeTraitChkUnqualImports(forms, unqual) {
+  if (((!pairp(forms)) || (al_len(unqual) === 0n))) {
+    return true;
+  } else if ((al_equal(xaeTopHead(head(forms)), "trait") &&
+    pairp(tail(head(forms))) &&
+    pairp(head(tail(head(forms)))) &&
+    symbolp(head(head(tail(head(forms))))))) {
+    const hit = xaeTraitMacroHitMs(tail(tail(head(forms))), stringDowncase(al_str(head(head(tail(head(forms)))))), unqual);
+    if ((hit === null)) {
+      return xaeTraitChkUnqualImports(tail(forms), unqual);
+    } else {
+      const qn = tail(unqual.get(head(hit)));
+      return xaeRaise(("Trait error: method " + head(hit) + " of trait " + tail(hit) + " collides with imported " + qn + " in this unit"));
+    }
+  } else {
+    return xaeTraitChkUnqualImports(tail(forms), unqual);
+  }
+}
+
 /**
  * Full program pipeline: normalize f64 lits, prevalidate, expand modules & macros, enforce privacy, prescan types, run the
  * compiler's static macro-pass checks (match/recv-match/typed binders, dead code included), and eval.
@@ -24137,10 +24200,16 @@ function xaeEvalProgram(forms0, genv) {
   const hasmac = xaeHasDefmacroP(forms);
   const _pv0 = (al_truthy(hasmac) ? xaePviForms(forms) : xaePrevalidate(forms));
   const hasm = xaeModHasFormsP(forms);
-  const mpr = (al_truthy(hasm) ? xaeExpandModulesWithPrivs(forms) : cons(forms, new Map()));
-  const expanded0 = head(mpr);
-  const privmap = tail(mpr);
+  const mres = (al_truthy(hasm) ? xaeExpandModulesWithPrivsU(forms) : [forms, new Map(), new Map()]);
+  const expanded0 = al_at(mres, 0n);
+  const privmap = al_at(mres, 1n);
+  const unqual = al_at(mres, 2n);
   const _pchk0 = (al_truthy(hasm) ? xaeModChkAllPrivsPre(expanded0, privmap) : true);
+  const _tic = (
+    ((al_len(unqual) > 0n) && al_truthy(xaeHasTraitP(expanded0)))
+      ? xaeTraitChkUnqualImports(expanded0, unqual)
+      : true
+  );
   const _tmac = (
     (al_truthy(hasmac) && al_truthy(xaeHasTraitP(expanded0)))
       ? xaeTraitChkMacros(expanded0, xaeTraitMacroNames(expanded0, new Map()))
@@ -24148,7 +24217,7 @@ function xaeEvalProgram(forms0, genv) {
   );
   const expanded1 = (
     al_truthy(xaeHasDefmacroP(expanded0))
-      ? xaeNormF64Lits(xaeMacRunWaves(expanded0, (xaeMacMaxMg([expanded0], 0n) + 1n), 0n))
+      ? xaeNormF64Lits(xaeMacRunWavesAcc(expanded0, (xaeMacMaxMg([expanded0], 0n) + 1n), 0n, new Map(), unqual))
       : expanded0
   );
   const expanded = (

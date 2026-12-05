@@ -329,6 +329,198 @@ typedef struct {
     int64_t dense_n;
 } RtInteractBwdCtx;
 
+#if defined(__AVX512F__)
+#if defined(__GNUC__) || defined(__clang__)
+#define RT_INTERACT_NOINLINE __attribute__((noinline))
+#else
+#define RT_INTERACT_NOINLINE
+#endif
+
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC push_options
+#pragma GCC optimize ("fp-contract=off")
+#endif
+
+/* 4-row upper-triangular BWD on a 32-float (2 ZMM) slice: keeps 4 rows of V
+ * and dV in 16 ZMM registers (0 spills), cutting vc/dvc memory traffic 4x while
+ * preserving exact ascending-r non-contracted mul+add order (bit-identical to scalar). */
+static RT_INTERACT_NOINLINE void rt_interact_bwd_tri4_d32(
+    const float * __restrict__ gp, const float * __restrict__ db,
+    const float * __restrict__ sb, float * __restrict__ d_dense_b,
+    float * __restrict__ d_sparse_b, int64_t M, int64_t D, int64_t d0) {
+#if defined(__clang__)
+#pragma STDC FP_CONTRACT OFF
+#endif
+    int64_t r = 0, p0 = 0;
+    for (; r + 4 <= M - 1; r += 4) {
+        int64_t p1 = p0 + (M - 1 - r);
+        int64_t p2 = p1 + (M - 2 - r);
+        int64_t p3 = p2 + (M - 3 - r);
+        const float *vr0 = (r == 0 ? db : sb + (r - 1) * D) + d0;
+        const float *vr1 = sb + r * D + d0;
+        const float *vr2 = sb + (r + 1) * D + d0;
+        const float *vr3 = sb + (r + 2) * D + d0;
+        float *dvr0 = (r == 0 ? d_dense_b : d_sparse_b + (r - 1) * D) + d0;
+        float *dvr1 = d_sparse_b + r * D + d0;
+        float *dvr2 = d_sparse_b + (r + 1) * D + d0;
+        float *dvr3 = d_sparse_b + (r + 2) * D + d0;
+        __m512 v00 = _mm512_loadu_ps(vr0), v01 = _mm512_loadu_ps(vr0 + 16);
+        __m512 v10 = _mm512_loadu_ps(vr1), v11 = _mm512_loadu_ps(vr1 + 16);
+        __m512 v20 = _mm512_loadu_ps(vr2), v21 = _mm512_loadu_ps(vr2 + 16);
+        __m512 v30 = _mm512_loadu_ps(vr3), v31 = _mm512_loadu_ps(vr3 + 16);
+        __m512 d00 = _mm512_loadu_ps(dvr0), d01 = _mm512_loadu_ps(dvr0 + 16);
+        __m512 d10 = _mm512_loadu_ps(dvr1), d11 = _mm512_loadu_ps(dvr1 + 16);
+        __m512 d20 = _mm512_loadu_ps(dvr2), d21 = _mm512_loadu_ps(dvr2 + 16);
+        __m512 d30 = _mm512_loadu_ps(dvr3), d31 = _mm512_loadu_ps(dvr3 + 16);
+#define RT_IBWD_PAIR32(G, VA0, VA1, VB0, VB1, DA0, DA1, DB0, DB1) do { \
+    __m512 g_ = _mm512_set1_ps((G)); \
+    DA0 = _mm512_add_ps(DA0, _mm512_mul_ps(g_, VB0)); \
+    DB0 = _mm512_add_ps(DB0, _mm512_mul_ps(g_, VA0)); \
+    DA1 = _mm512_add_ps(DA1, _mm512_mul_ps(g_, VB1)); \
+    DB1 = _mm512_add_ps(DB1, _mm512_mul_ps(g_, VA1)); \
+} while (0)
+        RT_IBWD_PAIR32(gp[p0],     v00, v01, v10, v11, d00, d01, d10, d11);
+        RT_IBWD_PAIR32(gp[p0 + 1], v00, v01, v20, v21, d00, d01, d20, d21);
+        RT_IBWD_PAIR32(gp[p0 + 2], v00, v01, v30, v31, d00, d01, d30, d31);
+        RT_IBWD_PAIR32(gp[p1],     v10, v11, v20, v21, d10, d11, d20, d21);
+        RT_IBWD_PAIR32(gp[p1 + 1], v10, v11, v30, v31, d10, d11, d30, d31);
+        RT_IBWD_PAIR32(gp[p2],     v20, v21, v30, v31, d20, d21, d30, d31);
+#undef RT_IBWD_PAIR32
+        for (int64_t ci = r + 4, off = 0; ci < M; ++ci, ++off) {
+            __m512 g0 = _mm512_set1_ps(gp[p0 + 3 + off]);
+            __m512 g1 = _mm512_set1_ps(gp[p1 + 2 + off]);
+            __m512 g2 = _mm512_set1_ps(gp[p2 + 1 + off]);
+            __m512 g3 = _mm512_set1_ps(gp[p3 + off]);
+            const float *vc = sb + (ci - 1) * D + d0;
+            float *dvc = d_sparse_b + (ci - 1) * D + d0;
+#define RT_IBWD_STEP32(OFF, V0, V1, V2, V3, D0, D1, D2, D3) do { \
+    __m512 vc_ = _mm512_loadu_ps(vc + (OFF)); \
+    __m512 dvc_ = _mm512_loadu_ps(dvc + (OFF)); \
+    D0 = _mm512_add_ps(D0, _mm512_mul_ps(g0, vc_)); \
+    D1 = _mm512_add_ps(D1, _mm512_mul_ps(g1, vc_)); \
+    D2 = _mm512_add_ps(D2, _mm512_mul_ps(g2, vc_)); \
+    D3 = _mm512_add_ps(D3, _mm512_mul_ps(g3, vc_)); \
+    dvc_ = _mm512_add_ps(dvc_, _mm512_mul_ps(g0, V0)); \
+    dvc_ = _mm512_add_ps(dvc_, _mm512_mul_ps(g1, V1)); \
+    dvc_ = _mm512_add_ps(dvc_, _mm512_mul_ps(g2, V2)); \
+    dvc_ = _mm512_add_ps(dvc_, _mm512_mul_ps(g3, V3)); \
+    _mm512_storeu_ps(dvc + (OFF), dvc_); \
+} while (0)
+            RT_IBWD_STEP32(0,  v00, v10, v20, v30, d00, d10, d20, d30);
+            RT_IBWD_STEP32(16, v01, v11, v21, v31, d01, d11, d21, d31);
+#undef RT_IBWD_STEP32
+        }
+        _mm512_storeu_ps(dvr0, d00); _mm512_storeu_ps(dvr0 + 16, d01);
+        _mm512_storeu_ps(dvr1, d10); _mm512_storeu_ps(dvr1 + 16, d11);
+        _mm512_storeu_ps(dvr2, d20); _mm512_storeu_ps(dvr2 + 16, d21);
+        _mm512_storeu_ps(dvr3, d30); _mm512_storeu_ps(dvr3 + 16, d31);
+        p0 = p3 + (M - 4 - r);
+    }
+    for (; r < M - 1; ++r) {
+        const float *vr = (r == 0 ? db : sb + (r - 1) * D) + d0;
+        float *dvr = (r == 0 ? d_dense_b : d_sparse_b + (r - 1) * D) + d0;
+        __m512 v0 = _mm512_loadu_ps(vr), v1 = _mm512_loadu_ps(vr + 16);
+        __m512 d0v = _mm512_loadu_ps(dvr), d1v = _mm512_loadu_ps(dvr + 16);
+        for (int64_t ci = r + 1; ci < M; ++ci) {
+            __m512 g = _mm512_set1_ps(gp[p0++]);
+            const float *vc = sb + (ci - 1) * D + d0;
+            float *dvc = d_sparse_b + (ci - 1) * D + d0;
+            d0v = _mm512_add_ps(d0v, _mm512_mul_ps(g, _mm512_loadu_ps(vc)));
+            _mm512_storeu_ps(dvc, _mm512_add_ps(_mm512_loadu_ps(dvc), _mm512_mul_ps(g, v0)));
+            d1v = _mm512_add_ps(d1v, _mm512_mul_ps(g, _mm512_loadu_ps(vc + 16)));
+            _mm512_storeu_ps(dvc + 16, _mm512_add_ps(_mm512_loadu_ps(dvc + 16), _mm512_mul_ps(g, v1)));
+        }
+        _mm512_storeu_ps(dvr, d0v); _mm512_storeu_ps(dvr + 16, d1v);
+    }
+}
+
+/* 4-row upper-triangular BWD on a 1..16-float masked tail slice. */
+static RT_INTERACT_NOINLINE void rt_interact_bwd_tri4_d16(
+    const float * __restrict__ gp, const float * __restrict__ db,
+    const float * __restrict__ sb, float * __restrict__ d_dense_b,
+    float * __restrict__ d_sparse_b, int64_t M, int64_t D, int64_t d0, int rem) {
+#if defined(__clang__)
+#pragma STDC FP_CONTRACT OFF
+#endif
+    __mmask16 km = (rem == 16) ? (__mmask16)0xFFFFu : (__mmask16)((1u << (unsigned)rem) - 1u);
+    int64_t r = 0, p0 = 0;
+    for (; r + 4 <= M - 1; r += 4) {
+        int64_t p1 = p0 + (M - 1 - r);
+        int64_t p2 = p1 + (M - 2 - r);
+        int64_t p3 = p2 + (M - 3 - r);
+        const float *vr0 = (r == 0 ? db : sb + (r - 1) * D) + d0;
+        const float *vr1 = sb + r * D + d0;
+        const float *vr2 = sb + (r + 1) * D + d0;
+        const float *vr3 = sb + (r + 2) * D + d0;
+        float *dvr0 = (r == 0 ? d_dense_b : d_sparse_b + (r - 1) * D) + d0;
+        float *dvr1 = d_sparse_b + r * D + d0;
+        float *dvr2 = d_sparse_b + (r + 1) * D + d0;
+        float *dvr3 = d_sparse_b + (r + 2) * D + d0;
+        __m512 v0 = _mm512_maskz_loadu_ps(km, vr0), v1 = _mm512_maskz_loadu_ps(km, vr1);
+        __m512 v2 = _mm512_maskz_loadu_ps(km, vr2), v3 = _mm512_maskz_loadu_ps(km, vr3);
+        __m512 d0v = _mm512_maskz_loadu_ps(km, dvr0), d1v = _mm512_maskz_loadu_ps(km, dvr1);
+        __m512 d2v = _mm512_maskz_loadu_ps(km, dvr2), d3v = _mm512_maskz_loadu_ps(km, dvr3);
+#define RT_IBWD_PAIR16(G, VA, VB, DA, DB) do { \
+    __m512 g_ = _mm512_set1_ps((G)); \
+    DA = _mm512_add_ps(DA, _mm512_mul_ps(g_, VB)); \
+    DB = _mm512_add_ps(DB, _mm512_mul_ps(g_, VA)); \
+} while (0)
+        RT_IBWD_PAIR16(gp[p0],     v0, v1, d0v, d1v);
+        RT_IBWD_PAIR16(gp[p0 + 1], v0, v2, d0v, d2v);
+        RT_IBWD_PAIR16(gp[p0 + 2], v0, v3, d0v, d3v);
+        RT_IBWD_PAIR16(gp[p1],     v1, v2, d1v, d2v);
+        RT_IBWD_PAIR16(gp[p1 + 1], v1, v3, d1v, d3v);
+        RT_IBWD_PAIR16(gp[p2],     v2, v3, d2v, d3v);
+#undef RT_IBWD_PAIR16
+        for (int64_t ci = r + 4, off = 0; ci < M; ++ci, ++off) {
+            __m512 g0 = _mm512_set1_ps(gp[p0 + 3 + off]);
+            __m512 g1 = _mm512_set1_ps(gp[p1 + 2 + off]);
+            __m512 g2 = _mm512_set1_ps(gp[p2 + 1 + off]);
+            __m512 g3 = _mm512_set1_ps(gp[p3 + off]);
+            const float *vc = sb + (ci - 1) * D + d0;
+            float *dvc = d_sparse_b + (ci - 1) * D + d0;
+            __m512 vc_ = _mm512_maskz_loadu_ps(km, vc);
+            __m512 dvc_ = _mm512_maskz_loadu_ps(km, dvc);
+            d0v = _mm512_add_ps(d0v, _mm512_mul_ps(g0, vc_));
+            d1v = _mm512_add_ps(d1v, _mm512_mul_ps(g1, vc_));
+            d2v = _mm512_add_ps(d2v, _mm512_mul_ps(g2, vc_));
+            d3v = _mm512_add_ps(d3v, _mm512_mul_ps(g3, vc_));
+            dvc_ = _mm512_add_ps(dvc_, _mm512_mul_ps(g0, v0));
+            dvc_ = _mm512_add_ps(dvc_, _mm512_mul_ps(g1, v1));
+            dvc_ = _mm512_add_ps(dvc_, _mm512_mul_ps(g2, v2));
+            dvc_ = _mm512_add_ps(dvc_, _mm512_mul_ps(g3, v3));
+            _mm512_mask_storeu_ps(dvc, km, dvc_);
+        }
+        _mm512_mask_storeu_ps(dvr0, km, d0v);
+        _mm512_mask_storeu_ps(dvr1, km, d1v);
+        _mm512_mask_storeu_ps(dvr2, km, d2v);
+        _mm512_mask_storeu_ps(dvr3, km, d3v);
+        p0 = p3 + (M - 4 - r);
+    }
+    for (; r < M - 1; ++r) {
+        const float *vr = (r == 0 ? db : sb + (r - 1) * D) + d0;
+        float *dvr = (r == 0 ? d_dense_b : d_sparse_b + (r - 1) * D) + d0;
+        __m512 v0 = _mm512_maskz_loadu_ps(km, vr), d0v = _mm512_maskz_loadu_ps(km, dvr);
+        for (int64_t ci = r + 1; ci < M; ++ci) {
+            __m512 g = _mm512_set1_ps(gp[p0++]);
+            const float *vc = sb + (ci - 1) * D + d0;
+            float *dvc = d_sparse_b + (ci - 1) * D + d0;
+            d0v = _mm512_add_ps(d0v, _mm512_mul_ps(g, _mm512_maskz_loadu_ps(km, vc)));
+            _mm512_mask_storeu_ps(dvc, km, _mm512_add_ps(_mm512_maskz_loadu_ps(km, dvc), _mm512_mul_ps(g, v0)));
+        }
+        _mm512_mask_storeu_ps(dvr, km, d0v);
+    }
+}
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC pop_options
+#endif
+#undef RT_INTERACT_NOINLINE
+#endif
+
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC push_options
+#pragma GCC optimize ("fp-contract=off")
+#endif
 static void rt_interact_dot_bwd_worker(void *vctx, int tid, int nthreads) {
 #if defined(__clang__)
 #pragma STDC FP_CONTRACT OFF
@@ -348,48 +540,28 @@ static void rt_interact_dot_bwd_worker(void *vctx, int tid, int nthreads) {
     for (int64_t b = b_start; b < b_end; ++b) {
         const float *dout_b = c->dout + b * out_dim;
         const float *db = c->dense + b * D;
-        const float *sb = c->sparse + b * T * D;
         float *d_dense_b = d_dense_all + b * D;
-        float *d_sparse_b = d_sparse_all + b * T * D;
 
         memcpy(d_dense_b, dout_b, (size_t)D * sizeof(float));
         if (T == 0) continue;
+        const float *sb = c->sparse + b * T * D;
+        float *d_sparse_b = d_sparse_all + b * T * D;
         memset(d_sparse_b, 0, (size_t)(T * D) * sizeof(float));
 
         const float *gp = dout_b + D;
-        int64_t p = 0;
 
 #if defined(__AVX512F__)
-        if (D == 16 || D == 32 || D == 64 || D == 128) {
-            int nvec = (int)(D >> 4);
-            for (int64_t r = 0; r < M - 1; ++r) {
-                const float *vr = (r == 0) ? db : (sb + (r - 1) * D);
-                float *dvr = (r == 0) ? d_dense_b : (d_sparse_b + (r - 1) * D);
-                __m512 v_r[8], dv_r[8];
-                for (int v = 0; v < nvec; ++v) {
-                    v_r[v] = _mm512_loadu_ps(vr + v * 16);
-                    dv_r[v] = _mm512_loadu_ps(dvr + v * 16);
-                }
-                for (int64_t c_idx = r + 1; c_idx < M; ++c_idx) {
-                    __m512 vg = _mm512_set1_ps(gp[p++]);
-                    const float *vc = sb + (c_idx - 1) * D;
-                    float *dvc = d_sparse_b + (c_idx - 1) * D;
-                    for (int v = 0; v < nvec; ++v) {
-                        __m512 v_c = _mm512_loadu_ps(vc + v * 16);
-                        __m512 dv_c = _mm512_loadu_ps(dvc + v * 16);
-                        dv_r[v] = _mm512_add_ps(dv_r[v], _mm512_mul_ps(vg, v_c));
-                        dv_c = _mm512_add_ps(dv_c, _mm512_mul_ps(vg, v_r[v]));
-                        _mm512_storeu_ps(dvc + v * 16, dv_c);
-                    }
-                }
-                for (int v = 0; v < nvec; ++v) {
-                    _mm512_storeu_ps(dvr + v * 16, dv_r[v]);
-                }
-            }
-            continue;
+        int64_t d0 = 0;
+        for (; d0 + 32 <= D; d0 += 32) {
+            rt_interact_bwd_tri4_d32(gp, db, sb, d_dense_b, d_sparse_b, M, D, d0);
         }
-#endif
-
+        for (; d0 < D; d0 += 16) {
+            int rem = (D - d0 < 16) ? (int)(D - d0) : 16;
+            rt_interact_bwd_tri4_d16(gp, db, sb, d_dense_b, d_sparse_b, M, D, d0, rem);
+        }
+        continue;
+#else
+        int64_t p = 0;
         for (int64_t r = 0; r < M - 1; ++r) {
             const float *vr = (r == 0) ? db : (sb + (r - 1) * D);
             float *dvr = (r == 0) ? d_dense_b : (d_sparse_b + (r - 1) * D);
@@ -397,26 +569,18 @@ static void rt_interact_dot_bwd_worker(void *vctx, int tid, int nthreads) {
                 float g = gp[p++];
                 const float *vc = sb + (c_idx - 1) * D;
                 float *dvc = d_sparse_b + (c_idx - 1) * D;
-                int64_t d = 0;
-#if defined(__AVX512F__)
-                __m512 vg = _mm512_set1_ps(g);
-                for (; d + 16 <= D; d += 16) {
-                    __m512 v_r = _mm512_loadu_ps(vr + d);
-                    __m512 v_c = _mm512_loadu_ps(vc + d);
-                    __m512 dv_r = _mm512_loadu_ps(dvr + d);
-                    __m512 dv_c = _mm512_loadu_ps(dvc + d);
-                    _mm512_storeu_ps(dvr + d, _mm512_add_ps(dv_r, _mm512_mul_ps(vg, v_c)));
-                    _mm512_storeu_ps(dvc + d, _mm512_add_ps(dv_c, _mm512_mul_ps(vg, v_r)));
-                }
-#endif
-                for (; d < D; ++d) {
+                for (int64_t d = 0; d < D; ++d) {
                     dvr[d] = dvr[d] + g * vc[d];
                     dvc[d] = dvc[d] + g * vr[d];
                 }
             }
         }
+#endif
     }
 }
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC pop_options
+#endif
 
 static bool rt_op_interact_dot_bwd(RtState *st, const RtSlot *dout,
                                    const RtSlot *dense, const RtSlot *sparse,

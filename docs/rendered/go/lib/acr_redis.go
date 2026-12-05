@@ -1016,20 +1016,136 @@ func decodeBulkPayload(buf string, n int64, bodyStart int64, blen int64) Result[
 	}
 }
 
+// Unwrap Result bindings sequentially, short-circuiting immediately on Err.
+// macro
+func letOk(bnds any, body ...any) any {
+	go_ := func(self any, bs any) any {
+		if (bs == nil) {
+			if (alTail(body) == nil) {
+				return alHead(body)
+			} else {
+				return alCons(alSym("progn"), body)
+			}
+		} else {
+			v := alHead(alHead(bs))
+			expr := alHead(alTail(alHead(bs)))
+			return []any{
+				alSym("match"),
+				expr,
+				[]any{[]any{alSym("err"), alSym("__e")}, []any{alSym("err"), alSym("__e")}},
+				[]any{[]any{alSym("ok"), v}, self(self, alTail(bs))},
+			}
+		}
+	}
+	return go_(go_, bnds)
+}
+
+// Find the header CRLF at lstart, binding cr-var on success or returning the standard RESP header Err.
+// macro
+func withCrlf(crVar any, buf any, n any, lstart any, body any) any {
+	return []any{
+		alSym("let"),
+		[]any{[]any{crVar, []any{alSym("find-crlf"), buf, n, lstart, 65536}}},
+		[]any{
+			alSym("cond"),
+			[]any{
+				[]any{alSym("fx="), crVar, -1},
+				[]any{alSym("err"), "incomplete: header line awaiting CRLF"},
+			},
+			[]any{
+				[]any{alSym("fx="), crVar, -2},
+				[]any{alSym("err"), "limit: RESP header line exceeds 64 KiB"},
+			},
+			[]any{
+				[]any{alSym("fx="), crVar, -3},
+				[]any{alSym("err"), "protocol: bare CR or LF in RESP header line"},
+			},
+			[]any{true, body},
+		},
+	}
+}
+
+// Emit an inline bounds + CRLF check for a fast-path RESP bulk string slice.
+// macro
+func decodeBulkSlice(buf any, n any, bstart any, blen any) any {
+	return []any{
+		alSym("let*"),
+		[]any{
+			[]any{alSym("__bl"), blen},
+			[]any{alSym("__bs"), bstart},
+			[]any{alSym("__end"), []any{alSym("fx+"), alSym("__bs"), alSym("__bl")}},
+		},
+		[]any{
+			alSym("cond"),
+			[]any{
+				[]any{alSym("fx>"), []any{alSym("fx+"), alSym("__end"), 2}, n},
+				[]any{alSym("err"), "incomplete: bulk payload truncated"},
+			},
+			[]any{
+				[]any{
+					alSym("and"),
+					[]any{alSym("fx="), []any{alSym("byte"), buf, alSym("__end")}, 13},
+					[]any{alSym("fx="), []any{alSym("byte"), buf, []any{alSym("fx+"), alSym("__end"), 1}}, 10},
+				},
+				[]any{
+					alSym("ok"),
+					[]any{
+						alSym("cons"),
+						[]any{alSym("respbulk"), []any{alSym("sub"), buf, alSym("__bs"), alSym("__end")}},
+						[]any{alSym("fx+"), alSym("__end"), 2},
+					},
+				},
+			},
+			[]any{true, []any{alSym("err"), "protocol: missing CRLF after RESP bulk payload"}},
+		},
+	}
+}
+
+// Decode a length-bounded RESP collection (Map/Set/Push) of items or pairs and wrap with ctor.
+// macro
+func decodeRespColl(buf any, n any, lstart any, cr any, next any, depth any, label any, decFn any, ctor any) any {
+	return []any{
+		alSym("let-ok"),
+		[]any{[]any{alSym("__cnt"), []any{alSym("parse-resp-len-range"), buf, lstart, cr, nil}}},
+		[]any{
+			alSym("if"),
+			[]any{
+				alSym("or"),
+				[]any{alSym("fx<"), alSym("__cnt"), 0},
+				[]any{alSym("fx>"), alSym("__cnt"), 65536},
+			},
+			[]any{alSym("err"), alCat("limit: ", label, " length out of bounds")},
+			[]any{
+				alSym("let-ok"),
+				[]any{
+					[]any{
+						alSym("__p"),
+						[]any{decFn, buf, n, next, alSym("__cnt"), []any{alSym("fx+"), depth, 1}, nil},
+					},
+				},
+				[]any{
+					alSym("ok"),
+					[]any{
+						alSym("cons"),
+						[]any{ctor, []any{alSym("car"), alSym("__p")}},
+						[]any{alSym("cdr"), alSym("__p")},
+					},
+				},
+			},
+		},
+	}
+}
+
 // Decode count consecutive RESP values at depth+1 into a list.
 // local
 func decodeNItems(buf string, n int64, pos int64, rem int64, depth int64, acc []RespVal) Result[struct{ Head []RespVal; Tail int64 }, string] {
 	if (rem == 0) {
 		return ok(alCons(reverse(acc), pos))
 	} else {
-		_ = decodeRespDepth(buf, n, pos, depth)
-		if false {
-			return err(e)
-		}
-		if false {
-			return decodeNItems(buf, n, alTail(p), alWrap((rem - 1)), depth, alCons(alHead(p), acc))
-		}
-		panic("non-exhaustive")
+		return letOk(
+			(p(decodeRespDepth(buf, n, pos, depth)))(),
+			decodeNItems(buf, n, alTail(p), alWrap((rem - 1)), depth, alCons(alHead(p), acc)),
+		)
 	}
 }
 
@@ -1039,62 +1155,42 @@ func decodeNPairs(buf string, n int64, pos int64, rem int64, depth int64, acc []
 	if (rem == 0) {
 		return ok(alCons(reverse(acc), pos))
 	} else {
-		_ = decodeRespDepth(buf, n, pos, depth)
-		if false {
-			return err(e)
-		}
-		if false {
-			_ = decodeRespDepth(buf, n, alTail(kp), depth)
-			if false {
-				return err(e)
-			}
-			if false {
-				return decodeNPairs(
-					buf,
-					n,
-					alTail(vp),
-					alWrap((rem - 1)),
-					depth,
-					alCons(alCons(alHead(kp), alHead(vp)), acc),
-				)
-			}
-			panic("non-exhaustive")
-		}
-		panic("non-exhaustive")
+		return letOk(
+			(kp(decodeRespDepth(buf, n, pos, depth)))(vp(decodeRespDepth(buf, n, alTail(kp), depth))),
+			decodeNPairs(
+				buf,
+				n,
+				alTail(vp),
+				alWrap((rem - 1)),
+				depth,
+				alCons(alCons(alHead(kp), alHead(vp)), acc),
+			),
+		)
 	}
 }
 
 // General bulk string decoder fallback after prefix '$' when length is not 1-2 ASCII digits.
 // local
 func decodeBulkSlow(buf string, n int64, lstart int64) Result[struct{ Head RespVal; Tail int64 }, string] {
-	cr := findCrlf(buf, n, lstart, 65536)
-	if (cr == -1) {
-		return err("incomplete: header line awaiting CRLF")
-	} else if (cr == -2) {
-		return err("limit: RESP header line exceeds 64 KiB")
-	} else if (cr == -3) {
-		return err("protocol: bare CR or LF in RESP header line")
-	} else {
-		_ = parseRespLenRange(buf, lstart, cr, true)
-		if false {
-			return err(e)
-		}
-		if false {
-			if (blen == -1) {
-				return ok(alCons(RespNull{}, alWrap((cr + 2))))
-			} else {
-				_ = decodeBulkPayload(buf, n, alWrap((cr + 2)), blen)
-				if false {
-					return err(e)
+	return withCrlf(
+		cr,
+		buf,
+		n,
+		lstart,
+		letOk(
+			(blen(parseRespLenRange(buf, lstart, cr, true)))(),
+			func() any {
+				if (blen == -1) {
+					return ok(alCons(RespNull{}, alWrap((cr + 2))))
+				} else {
+					return letOk(
+						(p(decodeBulkPayload(buf, n, alWrap((cr + 2)), blen)))(),
+						ok(alCons(RespBulk{Val: alHead(p)}, alTail(p))),
+					)
 				}
-				if false {
-					return ok(alCons(RespBulk{Val: alHead(p)}, alTail(p)))
-				}
-				panic("non-exhaustive")
-			}
-		}
-		panic("non-exhaustive")
-	}
+			}(),
+		),
+	)
 }
 
 // Fast-path bulk string decode after prefix '$': handles 1-digit and 2-digit lengths without
@@ -1105,31 +1201,18 @@ func decodeBulkFast(buf string, n int64, lstart int64) Result[struct{ Head RespV
 	if ((b0 >= 48) && (b0 <= 57) && (alWrap((lstart + 2)) < n)) {
 		b1 := alAt(buf, alWrap((lstart + 1)))
 		if ((b1 == 13) && (alAt(buf, alWrap((lstart + 2))) == 10)) {
-			blen := alWrap((b0 - 48))
-			bstart := alWrap((lstart + 3))
-			end := alWrap((bstart + blen))
-			if (alWrap((end + 2)) > n) {
-				return err("incomplete: bulk payload truncated")
-			} else if ((alAt(buf, end) == 13) && (alAt(buf, alWrap((end + 1))) == 10)) {
-				return ok(alCons(RespBulk{Val: alSub(buf, bstart, end)}, alWrap((end + 2))))
-			} else {
-				return err("protocol: missing CRLF after RESP bulk payload")
-			}
+			return decodeBulkSlice(buf, n, alWrap((lstart + 3)), alWrap((b0 - 48)))
 		} else if ((b1 >= 48) &&
 			(b1 <= 57) &&
 			(alWrap((lstart + 3)) < n) &&
 			(alAt(buf, alWrap((lstart + 2))) == 13) &&
 			(alAt(buf, alWrap((lstart + 3))) == 10)) {
-			blen := alWrap((alWrap((alWrap((b0 - 48)) * 10)) + alWrap((b1 - 48))))
-			bstart := alWrap((lstart + 4))
-			end := alWrap((bstart + blen))
-			if (alWrap((end + 2)) > n) {
-				return err("incomplete: bulk payload truncated")
-			} else if ((alAt(buf, end) == 13) && (alAt(buf, alWrap((end + 1))) == 10)) {
-				return ok(alCons(RespBulk{Val: alSub(buf, bstart, end)}, alWrap((end + 2))))
-			} else {
-				return err("protocol: missing CRLF after RESP bulk payload")
-			}
+			return decodeBulkSlice(
+				buf,
+				n,
+				alWrap((lstart + 4)),
+				alWrap((alWrap((alWrap((b0 - 48)) * 10)) + alWrap((b1 - 48)))),
+			)
 		} else {
 			return decodeBulkSlow(buf, n, lstart)
 		}
@@ -1151,210 +1234,114 @@ func decodeRespDepth(buf string, n int64, pos int64, depth int64) Result[struct{
 		if (prefix == 36) {
 			return decodeBulkFast(buf, n, lstart)
 		} else {
-			cr := findCrlf(buf, n, lstart, 65536)
-			if (cr == -1) {
-				return err("incomplete: header line awaiting CRLF")
-			} else if (cr == -2) {
-				return err("limit: RESP header line exceeds 64 KiB")
-			} else if (cr == -3) {
-				return err("protocol: bare CR or LF in RESP header line")
-			} else {
-				next := alWrap((cr + 2))
-				if (prefix == 42) {
-					_ = parseRespLenRange(buf, lstart, cr, true)
-					if false {
-						return err(e)
-					}
-					if false {
-						if (cnt == -1) {
+			return withCrlf(
+				cr,
+				buf,
+				n,
+				lstart,
+				func() any {
+					next := alWrap((cr + 2))
+					if (prefix == 42) {
+						return letOk(
+							(cnt(parseRespLenRange(buf, lstart, cr, true)))(),
+							func() any {
+								if (cnt == -1) {
+									return ok(alCons(RespNull{}, next))
+								} else if ((cnt < 0) || (cnt > 65536)) {
+									return err("limit: RESP array length out of bounds")
+								} else {
+									return letOk(
+										(p(decodeNItems(buf, n, next, cnt, alWrap((depth + 1)), nil)))(),
+										ok(alCons(RespArray{Items: alHead(p)}, alTail(p))),
+									)
+								}
+							}(),
+						)
+					} else if (prefix == 43) {
+						return ok(alCons(RespSimple{Val: alSub(buf, lstart, cr)}, next))
+					} else if (prefix == 58) {
+						return letOk((v(parseStrictIntRange(buf, lstart, cr)))(), ok(alCons(RespInt{Val: v}, next)))
+					} else if (prefix == 45) {
+						return ok(alCons(RespError{Val: alSub(buf, lstart, cr)}, next))
+					} else if (prefix == 95) {
+						if (cr == lstart) {
 							return ok(alCons(RespNull{}, next))
-						} else if ((cnt < 0) || (cnt > 65536)) {
-							return err("limit: RESP array length out of bounds")
 						} else {
-							_ = decodeNItems(buf, n, next, cnt, alWrap((depth + 1)), nil)
-							if false {
-								return err(e)
-							}
-							if false {
-								return ok(alCons(RespArray{Items: alHead(p)}, alTail(p)))
-							}
-							panic("non-exhaustive")
+							return err("protocol: non-empty RESP3 null frame")
 						}
-					}
-					panic("non-exhaustive")
-				} else if (prefix == 43) {
-					return ok(alCons(RespSimple{Val: alSub(buf, lstart, cr)}, next))
-				} else if (prefix == 58) {
-					_ = parseStrictIntRange(buf, lstart, cr)
-					if false {
-						return err(e)
-					}
-					if false {
-						return ok(alCons(RespInt{Val: v}, next))
-					}
-					panic("non-exhaustive")
-				} else if (prefix == 45) {
-					return ok(alCons(RespError{Val: alSub(buf, lstart, cr)}, next))
-				} else if (prefix == 95) {
-					if (cr == lstart) {
-						return ok(alCons(RespNull{}, next))
-					} else {
-						return err("protocol: non-empty RESP3 null frame")
-					}
-				} else if (prefix == 35) {
-					if (alWrap((cr - lstart)) == 1) {
-						bc := alAt(buf, lstart)
-						if (bc == 116) {
-							return ok(alCons(RespBool{Val: true}, next))
-						} else if (bc == 102) {
-							return ok(alCons(RespBool{Val: nil}, next))
+					} else if (prefix == 35) {
+						if (alWrap((cr - lstart)) == 1) {
+							bc := alAt(buf, lstart)
+							if (bc == 116) {
+								return ok(alCons(RespBool{Val: true}, next))
+							} else if (bc == 102) {
+								return ok(alCons(RespBool{Val: nil}, next))
+							} else {
+								return err("protocol: invalid RESP3 boolean (expected t or f)")
+							}
 						} else {
 							return err("protocol: invalid RESP3 boolean (expected t or f)")
 						}
-					} else {
-						return err("protocol: invalid RESP3 boolean (expected t or f)")
-					}
-				} else if (prefix == 37) {
-					_ = parseRespLenRange(buf, lstart, cr, nil)
-					if false {
-						return err(e)
-					}
-					if false {
-						if ((cnt < 0) || (cnt > 65536)) {
-							return err("limit: RESP3 map length out of bounds")
+					} else if (prefix == 37) {
+						return decodeRespColl(buf, n, lstart, cr, next, depth, "RESP3 map", decodeNPairs, respmap)
+					} else if (prefix == 44) {
+						return letOk((d(parseRespDouble(alSub(buf, lstart, cr))))(), ok(alCons(RespDouble{Val: d}, next)))
+					} else if (prefix == 40) {
+						line := alSub(buf, lstart, cr)
+						if alTruthy(validBignumP(line)) {
+							return ok(alCons(RespBigNum{Val: line}, next))
 						} else {
-							_ = decodeNPairs(buf, n, next, cnt, alWrap((depth + 1)), nil)
-							if false {
-								return err(e)
-							}
-							if false {
-								return ok(alCons(RespMap{Entries: alHead(p)}, alTail(p)))
-							}
-							panic("non-exhaustive")
+							return err("protocol: invalid RESP3 bignum")
 						}
-					}
-					panic("non-exhaustive")
-				} else if (prefix == 44) {
-					_ = parseRespDouble(alSub(buf, lstart, cr))
-					if false {
-						return err(e)
-					}
-					if false {
-						return ok(alCons(RespDouble{Val: d}, next))
-					}
-					panic("non-exhaustive")
-				} else if (prefix == 40) {
-					line := alSub(buf, lstart, cr)
-					if alTruthy(validBignumP(line)) {
-						return ok(alCons(RespBigNum{Val: line}, next))
-					} else {
-						return err("protocol: invalid RESP3 bignum")
-					}
-				} else if (prefix == 33) {
-					_ = parseRespLenRange(buf, lstart, cr, nil)
-					if false {
-						return err(e)
-					}
-					if false {
-						_ = decodeBulkPayload(buf, n, next, blen)
-						if false {
-							return err(e)
-						}
-						if false {
-							return ok(alCons(RespBlobError{Val: alHead(p)}, alTail(p)))
-						}
-						panic("non-exhaustive")
-					}
-					panic("non-exhaustive")
-				} else if (prefix == 61) {
-					_ = parseRespLenRange(buf, lstart, cr, nil)
-					if false {
-						return err(e)
-					}
-					if false {
-						if (blen < 4) {
-							return err("protocol: RESP3 verbatim length < 4")
-						} else {
-							_ = decodeBulkPayload(buf, n, next, blen)
-							if false {
-								return err(e)
-							}
-							if false {
-								body := alHead(p)
-								if (!(alAt(body, 3) == 58)) {
-									return err("protocol: RESP3 verbatim missing ':' separator")
+					} else if (prefix == 33) {
+						return letOk(
+							(blen(parseRespLenRange(buf, lstart, cr, nil)))(p(decodeBulkPayload(buf, n, next, blen))),
+							ok(alCons(RespBlobError{Val: alHead(p)}, alTail(p))),
+						)
+					} else if (prefix == 61) {
+						return letOk(
+							(blen(parseRespLenRange(buf, lstart, cr, nil)))(),
+							func() any {
+								if (blen < 4) {
+									return err("protocol: RESP3 verbatim length < 4")
 								} else {
-									return ok(alCons(RespVerbatim{Enc: alSub(body, 0, 3), Val: alSub(body, 4, alLen(body))}, alTail(p)))
+									return letOk(
+										(p(decodeBulkPayload(buf, n, next, blen)))(),
+										func() any {
+											body := alHead(p)
+											if (!(alAt(body, 3) == 58)) {
+												return err("protocol: RESP3 verbatim missing ':' separator")
+											} else {
+												return ok(alCons(RespVerbatim{Enc: alSub(body, 0, 3), Val: alSub(body, 4, alLen(body))}, alTail(p)))
+											}
+										}(),
+									)
 								}
-							}
-							panic("non-exhaustive")
-						}
+							}(),
+						)
+					} else if (prefix == 126) {
+						return decodeRespColl(buf, n, lstart, cr, next, depth, "RESP3 set", decodeNItems, respset)
+					} else if (prefix == 62) {
+						return decodeRespColl(buf, n, lstart, cr, next, depth, "RESP3 push", decodeNItems, resppush)
+					} else if (prefix == 124) {
+						return letOk(
+							(cnt(parseRespLenRange(buf, lstart, cr, nil)))(),
+							func() any {
+								if ((cnt < 0) || (cnt > 65536)) {
+									return err("limit: RESP3 attribute length out of bounds")
+								} else {
+									return letOk(
+										(p(decodeNPairs(buf, n, next, cnt, alWrap((depth + 1)), nil)))(),
+										decodeRespDepth(buf, n, alTail(p), alWrap((depth + 1))),
+									)
+								}
+							}(),
+						)
+					} else {
+						return err("protocol: unknown RESP prefix byte")
 					}
-					panic("non-exhaustive")
-				} else if (prefix == 126) {
-					_ = parseRespLenRange(buf, lstart, cr, nil)
-					if false {
-						return err(e)
-					}
-					if false {
-						if ((cnt < 0) || (cnt > 65536)) {
-							return err("limit: RESP3 set length out of bounds")
-						} else {
-							_ = decodeNItems(buf, n, next, cnt, alWrap((depth + 1)), nil)
-							if false {
-								return err(e)
-							}
-							if false {
-								return ok(alCons(RespSet{Items: alHead(p)}, alTail(p)))
-							}
-							panic("non-exhaustive")
-						}
-					}
-					panic("non-exhaustive")
-				} else if (prefix == 62) {
-					_ = parseRespLenRange(buf, lstart, cr, nil)
-					if false {
-						return err(e)
-					}
-					if false {
-						if ((cnt < 0) || (cnt > 65536)) {
-							return err("limit: RESP3 push length out of bounds")
-						} else {
-							_ = decodeNItems(buf, n, next, cnt, alWrap((depth + 1)), nil)
-							if false {
-								return err(e)
-							}
-							if false {
-								return ok(alCons(RespPush{Items: alHead(p)}, alTail(p)))
-							}
-							panic("non-exhaustive")
-						}
-					}
-					panic("non-exhaustive")
-				} else if (prefix == 124) {
-					_ = parseRespLenRange(buf, lstart, cr, nil)
-					if false {
-						return err(e)
-					}
-					if false {
-						if ((cnt < 0) || (cnt > 65536)) {
-							return err("limit: RESP3 attribute length out of bounds")
-						} else {
-							_ = decodeNPairs(buf, n, next, cnt, alWrap((depth + 1)), nil)
-							if false {
-								return err(e)
-							}
-							if false {
-								return decodeRespDepth(buf, n, alTail(p), alWrap((depth + 1)))
-							}
-							panic("non-exhaustive")
-						}
-					}
-					panic("non-exhaustive")
-				} else {
-					return err("protocol: unknown RESP prefix byte")
-				}
-			}
+				}(),
+			)
 		}
 	}
 }
@@ -1370,14 +1357,7 @@ func respDecodeAt(buf string, pos int64) Result[struct{ Head RespVal; Tail int64
 
 // Decode a single RESP3/RESP2 frame from buf starting at offset 0.
 func respDecode(buf string) Result[RespVal, string] {
-	_ = respDecodeAt(buf, 0)
-	if false {
-		return err(e)
-	}
-	if false {
-		return ok(alHead(p))
-	}
-	panic("non-exhaustive")
+	return letOk((p(respDecodeAt(buf, 0)))(), ok(alHead(p)))
 }
 
 // Return t iff err starts with "incomplete:" (meaning more TCP bytes are required).
@@ -1818,219 +1798,114 @@ func drainConnReplies() bool {
 	}
 }
 
+// Emit a synchronous Redis connection-actor RPC: drain stale replies, send req, match reply on ref.
+// macro
+func connRpc(conn any, reqCtor any, reqArgs any, replyCtor any, timeoutVal any) any {
+	return []any{
+		alSym("progn"),
+		[]any{alSym("drain-conn-replies")},
+		[]any{
+			alSym("let"),
+			[]any{
+				[]any{alSym("actor"), []any{alSym("redisconn-actor"), conn}},
+				[]any{alSym("ref"), []any{alSym("fresh-ref")}},
+				[]any{alSym("wait"), []any{alSym("reply-wait-ms"), conn}},
+			},
+			[]any{
+				alSym("send"),
+				alSym("actor"),
+				alCons(reqCtor, alCons([]any{alSym("self")}, alCons(alSym("ref"), reqArgs))),
+			},
+			[]any{
+				alSym("recv-match"),
+				[]any{
+					[]any{replyCtor, alSym("r"), alSym("val")},
+					alSym(":when"),
+					[]any{alSym("fx="), alSym("r"), alSym("ref")},
+					alSym("val"),
+				},
+				[]any{[]any{alSym(":after"), alSym("wait")}, timeoutVal},
+			},
+		},
+	}
+}
+
+// Run a Redis command and match its RespVal against clauses, mapping RespError/RespBlobError/unexpected to Err.
+// macro
+func redisCmdMatch(conn any, cmdExpr any, cmdName any, clauses ...any) any {
+	return []any{
+		alSym("let-ok"),
+		[]any{[]any{alSym("__v"), []any{alSym("redis-cmd"), conn, cmdExpr}}},
+		alCons(alSym("match"), alCons(alSym("__v"), append(
+			clauses,
+			[]any{
+				[]any{[]any{alSym("resperror"), alSym("__msg")}, []any{alSym("err"), alSym("__msg")}},
+				[]any{[]any{alSym("respbloberror"), alSym("__msg")}, []any{alSym("err"), alSym("__msg")}},
+				[]any{alSym("_"), []any{alSym("err"), alCat("protocol: unexpected RESP type for ", cmdName)}},
+			},
+		))),
+	}
+}
+
 // Execute a raw Redis command (list of argument strings) and return the decoded RespVal.
 // !caps: (!io !actors)
 func redisCmd(conn RedisConn, args []string) Result[RespVal, string] {
-	drainConnReplies()
-	actor := redisconnActor(conn)
-	ref := freshRef()
-	wait := replyWaitMs(conn)
-	send(actor, RConnCmd{Reply: self(), Ref: ref, Args: args})
-	__xar_msg := alRecvTimeout(wait) // recv-match
-	if __xar_msg == nil {
-		return err("io: redis-cmd actor reply timeout")
-	} else {
-		__xar_m := alAt(__xar_msg, 1)
-		if __xar_v, ok := __xar_m.(RConnValReply); ok {
-			r := __xar_v.Ref
-			_ = r
-			res := __xar_v.Res
-			_ = res
-			if (r == ref) {
-				return res
-			}
-		}
-		panic("non-exhaustive")
-	}
+	return connRpc(conn, rconncmd, args(), rconnvalreply, err("io: redis-cmd actor reply timeout"))
 }
 
 // Execute GET key, returning (Ok nil) on RESP null, (Ok val) on string, or (Err msg).
 // !caps: (!io !actors)
 func redisGet(conn RedisConn, key string) Result[*string, string] {
-	__xar_m := redisCmd(conn, []any{"GET", key})
-	if false {
-		return err(e)
-	}
-	if false {
-		__xar_m_2 := v
-		if _, ok := __xar_m_2.(RespNull); ok {
-			return ok(nil)
-		}
-		if __xar_v, ok := __xar_m_2.(RespBulk); ok {
-			s := __xar_v.Val
-			_ = s
-			return ok(s)
-		}
-		if __xar_v, ok := __xar_m_2.(RespSimple); ok {
-			s := __xar_v.Val
-			_ = s
-			return ok(s)
-		}
-		if __xar_v, ok := __xar_m_2.(RespError); ok {
-			msg := __xar_v.Val
-			_ = msg
-			return err(msg)
-		}
-		if __xar_v, ok := __xar_m_2.(RespBlobError); ok {
-			msg := __xar_v.Val
-			_ = msg
-			return err(msg)
-		}
-		return err("protocol: unexpected RESP type for GET")
-	}
-	panic("non-exhaustive")
+	return redisCmdMatch(
+		conn,
+		[]any{"GET", key},
+		"GET",
+		RespNull{}(ok(nil)),
+		(RespBulk{Val: s})(ok(s)),
+		(RespSimple{Val: s})(ok(s)),
+	)
 }
 
 // Execute SET key val, returning (Ok t) on success or (Err msg) on error.
 // !caps: (!io !actors)
 func redisSet(conn RedisConn, key string, val string) Result[bool, string] {
-	__xar_m := redisCmd(conn, []any{"SET", key, val})
-	if false {
-		return err(e)
-	}
-	if false {
-		__xar_m_2 := v
-		if __xar_v, ok := __xar_m_2.(RespSimple); ok {
-			s := __xar_v.Val
-			_ = s
-			if alEqual(s, "OK") {
-				return ok(true)
-			} else {
-				return err(s)
-			}
-		}
-		if __xar_v, ok := __xar_m_2.(RespBulk); ok {
-			s := __xar_v.Val
-			_ = s
-			if alEqual(s, "OK") {
-				return ok(true)
-			} else {
-				return err(s)
-			}
-		}
-		if __xar_v, ok := __xar_m_2.(RespError); ok {
-			msg := __xar_v.Val
-			_ = msg
-			return err(msg)
-		}
-		if __xar_v, ok := __xar_m_2.(RespBlobError); ok {
-			msg := __xar_v.Val
-			_ = msg
-			return err(msg)
-		}
-		return err("protocol: unexpected RESP type for SET")
-	}
-	panic("non-exhaustive")
+	return redisCmdMatch(
+		conn,
+		[]any{"SET", key, val},
+		"SET",
+		(RespSimple{Val: s})(func() any { if alEqual(s, "OK") { return ok(true) }; return err(s) }()),
+		(RespBulk{Val: s})(func() any { if alEqual(s, "OK") { return ok(true) }; return err(s) }()),
+	)
 }
 
 // Execute DEL key, returning the integer count of removed keys.
 // !caps: (!io !actors)
 func redisDel(conn RedisConn, key string) Result[int64, string] {
-	__xar_m := redisCmd(conn, []any{"DEL", key})
-	if false {
-		return err(e)
-	}
-	if false {
-		__xar_m_2 := v
-		if __xar_v, ok := __xar_m_2.(RespInt); ok {
-			n := __xar_v.Val
-			_ = n
-			return ok(n)
-		}
-		if __xar_v, ok := __xar_m_2.(RespError); ok {
-			msg := __xar_v.Val
-			_ = msg
-			return err(msg)
-		}
-		if __xar_v, ok := __xar_m_2.(RespBlobError); ok {
-			msg := __xar_v.Val
-			_ = msg
-			return err(msg)
-		}
-		return err("protocol: unexpected RESP type for DEL")
-	}
-	panic("non-exhaustive")
+	return redisCmdMatch(conn, []any{"DEL", key}, "DEL", (RespInt{Val: n})(ok(n)))
 }
 
 // Execute INCR key, returning the incremented integer value.
 // !caps: (!io !actors)
 func redisIncr(conn RedisConn, key string) Result[int64, string] {
-	__xar_m := redisCmd(conn, []any{"INCR", key})
-	if false {
-		return err(e)
-	}
-	if false {
-		__xar_m_2 := v
-		if __xar_v, ok := __xar_m_2.(RespInt); ok {
-			n := __xar_v.Val
-			_ = n
-			return ok(n)
-		}
-		if __xar_v, ok := __xar_m_2.(RespError); ok {
-			msg := __xar_v.Val
-			_ = msg
-			return err(msg)
-		}
-		if __xar_v, ok := __xar_m_2.(RespBlobError); ok {
-			msg := __xar_v.Val
-			_ = msg
-			return err(msg)
-		}
-		return err("protocol: unexpected RESP type for INCR")
-	}
-	panic("non-exhaustive")
+	return redisCmdMatch(conn, []any{"INCR", key}, "INCR", (RespInt{Val: n})(ok(n)))
 }
 
 // Send a batch of Redis commands in a single TCP write and return all RespVal replies in order.
 // !caps: (!io !actors)
 func redisPipeline(conn RedisConn, cmds [][]string) Result[[]RespVal, string] {
-	drainConnReplies()
-	actor := redisconnActor(conn)
-	ref := freshRef()
-	wait := replyWaitMs(conn)
-	send(actor, RConnPipeline{Reply: self(), Ref: ref, Cmds: cmds})
-	__xar_msg := alRecvTimeout(wait) // recv-match
-	if __xar_msg == nil {
-		return err("io: redis-pipeline actor reply timeout")
-	} else {
-		__xar_m := alAt(__xar_msg, 1)
-		if __xar_v, ok := __xar_m.(RConnPipeReply); ok {
-			r := __xar_v.Ref
-			_ = r
-			res := __xar_v.Res
-			_ = res
-			if (r == ref) {
-				return res
-			}
-		}
-		panic("non-exhaustive")
-	}
+	return connRpc(
+		conn,
+		rconnpipeline,
+		cmds(),
+		rconnpipereply,
+		err("io: redis-pipeline actor reply timeout"),
+	)
 }
 
 // Close the underlying Redis TCP connection and stop its connection actor.
 // !caps: (!io !actors)
 func redisClose(conn RedisConn) bool {
-	drainConnReplies()
-	actor := redisconnActor(conn)
-	ref := freshRef()
-	wait := replyWaitMs(conn)
-	send(actor, RConnClose{Reply: self(), Ref: ref})
-	__xar_msg := alRecvTimeout(wait) // recv-match
-	if __xar_msg == nil {
-		return nil
-	} else {
-		__xar_m := alAt(__xar_msg, 1)
-		if __xar_v, ok := __xar_m.(RConnCloseReply); ok {
-			r := __xar_v.Ref
-			_ = r
-			ok := __xar_v.Ok
-			_ = ok
-			if (r == ref) {
-				return ok
-			}
-		}
-		panic("non-exhaustive")
-	}
+	return connRpc(conn, rconnclose, nil, rconnclosereply, nil)
 }
 
 // Static pool configuration used by background connector actors.
@@ -2661,53 +2536,44 @@ func redisPoolCmd(pool RedisPool, args []string) Result[RespVal, string] {
 	return redisPoolCmdOpts(pool, args, 30000)
 }
 
+// Emit a synchronous Redis pool-actor RPC: drain stale replies, send req, match reply on ref.
+// macro
+func poolRpc(pool any, reqCtor any, replyCtor any, timeoutMs any) any {
+	return []any{
+		alSym("progn"),
+		[]any{alSym("drain-pool-replies")},
+		[]any{
+			alSym("let"),
+			[]any{[]any{alSym("ref"), []any{alSym("fresh-ref")}}},
+			[]any{
+				alSym("send"),
+				[]any{alSym("redispool-actor"), pool},
+				[]any{reqCtor, []any{alSym("self")}, alSym("ref")},
+			},
+			[]any{
+				alSym("recv-match"),
+				[]any{
+					[]any{replyCtor, alSym("r"), alSym("val")},
+					alSym(":when"),
+					[]any{alSym("fx="), alSym("r"), alSym("ref")},
+					alSym("val"),
+				},
+				[]any{[]any{alSym(":after"), timeoutMs}, nil},
+			},
+		},
+	}
+}
+
 // Query pool accounting, returning nil if the pool does not answer within 5 seconds.
 // !caps: (!io !actors)
 func redisPoolStats(pool RedisPool) *RedisPoolStats {
-	drainPoolReplies()
-	ref := freshRef()
-	send(redispoolActor(pool), RPoolStats{Reply: self(), Ref: ref})
-	__xar_msg := alRecvTimeout(5000) // recv-match
-	if __xar_msg == nil {
-		return nil
-	} else {
-		__xar_m := alAt(__xar_msg, 1)
-		if __xar_v, ok := __xar_m.(RPoolStatsReply); ok {
-			r := __xar_v.Ref
-			_ = r
-			s := __xar_v.Stats
-			_ = s
-			if (r == ref) {
-				return s
-			}
-		}
-		panic("non-exhaustive")
-	}
+	return poolRpc(pool, rpoolstats, rpoolstatsreply, 5000)
 }
 
 // Stop a Redis connection pool: reject new checkouts, fail queued waiters, shut down idle conns now,
 // and shut down leased conns as they are returned or their holders exit.
 // !caps: (!io !actors)
 func redisPoolStop(pool RedisPool) bool {
-	drainPoolReplies()
-	pactor := redispoolActor(pool)
-	ref := freshRef()
-	send(pactor, RPoolStop{Reply: self(), Ref: ref})
-	__xar_msg := alRecvTimeout(10000) // recv-match
-	if __xar_msg == nil {
-		return nil
-	} else {
-		__xar_m := alAt(__xar_msg, 1)
-		if __xar_v, ok := __xar_m.(RPoolStopReply); ok {
-			r := __xar_v.Ref
-			_ = r
-			ok := __xar_v.Ok
-			_ = ok
-			if (r == ref) {
-				return ok
-			}
-		}
-		panic("non-exhaustive")
-	}
+	return poolRpc(pool, rpoolstop, rpoolstopreply, 10000)
 }
 

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 263 fns, 23 structs | 46 effectful]
+// [Alien pure view (ts) | 262 fns, 23 structs | 46 effectful]
 // effects: spawn=5
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -112,13 +112,13 @@ export namespace acr_quic {
     return (al_wrap((rd24(s, i) << 8n)) | al_at(s, al_wrap((i + 3n))));
   }
 
-  /** Interpret a short big-endian byte string as an unsigned integer. */
+  /** Fold a bounded big-endian byte span into an integer for packet numbers and varints. */
   // local
-  function beInt(s: string, i: bigint, acc: bigint): bigint {
-    if ((i >= al_len(s))) {
+  function beInt(s: string, i: bigint, end: bigint, acc: bigint): bigint {
+    if ((i >= end)) {
       return acc;
     } else {
-      return beInt(s, al_wrap((i + 1n)), (al_wrap((acc << 8n)) | al_at(s, i)));
+      return beInt(s, al_wrap((i + 1n)), end, (al_wrap((acc << 8n)) | al_at(s, i)));
     }
   }
 
@@ -337,20 +337,10 @@ export namespace acr_quic {
     );
   }
 
-  /** Fold the continuation bytes of a varint into acc. */
-  // local
-  function vlqAcc(s: string, i: bigint, n: bigint, acc: bigint): bigint {
-    if ((i >= n)) {
-      return acc;
-    } else {
-      return vlqAcc(s, al_wrap((i + 1n)), n, (al_wrap((acc << 8n)) | al_at(s, i)));
-    }
-  }
-
   /** Value of the varint at off (caller has checked vlq-ok). */
   // local
   function vlqAt(s: string, off: bigint): bigint {
-    return vlqAcc(s, al_wrap((off + 1n)), al_wrap((off + vlqSizeAt(s, off))), (al_at(s, off) & 63n));
+    return beInt(s, al_wrap((off + 1n)), al_wrap((off + vlqSizeAt(s, off))), (al_at(s, off) & 63n));
   }
 
   /** Decode a varint at off as (value . next-offset), or nil when truncated or overflowing. */
@@ -1093,7 +1083,7 @@ export namespace acr_quic {
       const b0 = (al_at(pkt, 0n) ^ (al_at(mask, 0n) & (al_truthy(long) ? 15n : 31n)));
       const pnlen = al_wrap(((b0 & 3n) + 1n));
       const pnraw = xorBytes(al_sub(pkt, pnoff, al_wrap((pnoff + pnlen))), al_sub(mask, 1n, al_wrap((1n + pnlen))));
-      const pn = quicPnDecode(largest, beInt(pnraw, 0n, 0n), al_wrap((8n * pnlen)));
+      const pn = quicPnDecode(largest, beInt(pnraw, 0n, al_len(pnraw), 0n), al_wrap((8n * pnlen)));
       if (((!al_truthy(long)) && ((b0 & 4n) === 4n))) {
         return null;
       } else {
@@ -4630,29 +4620,18 @@ export namespace acr_quic {
     return send(quiclistenerPid(l), QAccept(self(), tag, tmo));
   }
 
+  /** Wait for a reply whose first field matches the request tag, or use the timeout result. */
+  // macro
+  export function quicAwait(tag: unknown, wait: unknown, reply: unknown, result: unknown, timedOut: unknown): unknown {
+    return [sym("recv-match"), [reply, sym(":when"), [sym("fx="), head(tail(reply)), tag], result], [[sym(":after"), wait], timedOut]];
+  }
+
   /** Wait up to tmo ms for the next established server connection. */
   /** @caps (!io !actors) */
   export function quicAccept(l: QuicListener, tmo: bigint): QuicConn | null {
     const tag = callTag();
     quicAcceptAsync(l, tag, tmo);
-    const __xar_msg = recvTimeout(al_wrap((tmo + 5000n))); // recv-match
-    if (__xar_msg === null) {
-      return null;
-    } else {
-      const __xar_m = __xar_msg[1];
-      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "QRConn")) {
-        const tg = __xar_m.tag;
-        const p = __xar_m.conn;
-        if ((tg === tag)) {
-          if (al_truthy(pidp(p))) {
-            return makeQuicconn(p, null);
-          } else {
-            return null;
-          }
-        }
-      }
-      return null;
-    }
+    return quicAwait(tag, al_wrap((tmo + 5000n)), QRConn(tg, p), (al_truthy(pidp(p)) ? makeQuicconn(p, null) : null), null);
   }
 
   /**
@@ -4663,20 +4642,7 @@ export namespace acr_quic {
   export function quicListenerConns(l: QuicListener): bigint {
     const tag = callTag();
     send(quiclistenerPid(l), QInfo(self(), tag));
-    const __xar_msg = recvTimeout(5000n); // recv-match
-    if (__xar_msg === null) {
-      return -1n;
-    } else {
-      const __xar_m = __xar_msg[1];
-      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "QRInt")) {
-        const tg = __xar_m.tag;
-        const v = __xar_m.v;
-        if ((tg === tag)) {
-          return v;
-        }
-      }
-      return null;
-    }
+    return quicAwait(tag, 5000n, QRInt(tg, v), v, -1n);
   }
 
   /**
@@ -4687,20 +4653,7 @@ export namespace acr_quic {
   export function quicListenerClose(l: QuicListener): boolean {
     const tag = callTag();
     send(quiclistenerPid(l), QStop(self(), tag));
-    const __xar_msg = recvTimeout(60000n); // recv-match
-    if (__xar_msg === null) {
-      return null;
-    } else {
-      const __xar_m = __xar_msg[1];
-      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "QRBool")) {
-        const tg = __xar_m.tag;
-        const ok = __xar_m.ok;
-        if ((tg === tag)) {
-          return ok;
-        }
-      }
-      return null;
-    }
+    return quicAwait(tag, 60000n, QRBool(tg, ok), ok, null);
   }
 
   /** Connect to host:port (IP literal or "localhost") and complete the authenticated handshake. */
@@ -4722,22 +4675,7 @@ export namespace acr_quic {
       );
       const tag = callTag();
       send(pid, QWaitReady(self(), tag, tmo));
-      const ok = (() => {
-        const __xar_msg = recvTimeout(al_wrap((tmo + 5000n))); // recv-match
-        if (__xar_msg === null) {
-          return null;
-        } else {
-          const __xar_m = __xar_msg[1];
-          if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "QRBool")) {
-            const tg = __xar_m.tag;
-            const ok = __xar_m.ok;
-            if ((tg === tag)) {
-              return ok;
-            }
-          }
-          return null;
-        }
-      })();
+      const ok = quicAwait(tag, al_wrap((tmo + 5000n)), QRBool(tg, ok), ok, null);
       if (al_truthy(ok)) {
         return makeQuicconn(pid, true);
       } else {
@@ -4753,20 +4691,7 @@ export namespace acr_quic {
   /** @caps (!io !actors) */
   function callInt(c: QuicConn, msg: QMsg, tag: bigint, wait: bigint): bigint {
     send(quicconnPid(c), msg);
-    const __xar_msg = recvTimeout(wait); // recv-match
-    if (__xar_msg === null) {
-      return -1n;
-    } else {
-      const __xar_m = __xar_msg[1];
-      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "QRInt")) {
-        const tg = __xar_m.tag;
-        const v = __xar_m.v;
-        if ((tg === tag)) {
-          return v;
-        }
-      }
-      return null;
-    }
+    return quicAwait(tag, wait, QRInt(tg, v), v, -1n);
   }
 
   /** Send a request and wait for its QRBool reply. */
@@ -4774,20 +4699,7 @@ export namespace acr_quic {
   /** @caps (!io !actors) */
   function callBool(c: QuicConn, msg: QMsg, tag: bigint, wait: bigint): boolean {
     send(quicconnPid(c), msg);
-    const __xar_msg = recvTimeout(wait); // recv-match
-    if (__xar_msg === null) {
-      return null;
-    } else {
-      const __xar_m = __xar_msg[1];
-      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "QRBool")) {
-        const tg = __xar_m.tag;
-        const v = __xar_m.ok;
-        if ((tg === tag)) {
-          return v;
-        }
-      }
-      return null;
-    }
+    return quicAwait(tag, wait, QRBool(tg, v), v, null);
   }
 
   /** Open a bidirectional (bidi t) or unidirectional stream; returns its id or -1. */
@@ -4809,26 +4721,7 @@ export namespace acr_quic {
   export function quicStreamRecv(c: QuicConn, sid: bigint, tmo: bigint): [string, boolean] | null {
     const tag = callTag();
     send(quicconnPid(c), QRecv(self(), tag, sid, tmo));
-    const __xar_msg = recvTimeout(al_wrap((tmo + 5000n))); // recv-match
-    if (__xar_msg === null) {
-      return null;
-    } else {
-      const __xar_m = __xar_msg[1];
-      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "QRData")) {
-        const tg = __xar_m.tag;
-        const d = __xar_m.data;
-        const fin = __xar_m.fin;
-        const ok = __xar_m.ok;
-        if ((tg === tag)) {
-          if (al_truthy(ok)) {
-            return cons(d, fin);
-          } else {
-            return null;
-          }
-        }
-      }
-      return null;
-    }
+    return quicAwait(tag, al_wrap((tmo + 5000n)), QRData(tg, d, fin, ok), (al_truthy(ok) ? cons(d, fin) : null), null);
   }
 
   /** Abort sending on a stream with RESET_STREAM and an application error code. */
@@ -4866,20 +4759,7 @@ export namespace acr_quic {
   export function quicStats(c: QuicConn): QuicStats | null {
     const tag = callTag();
     send(quicconnPid(c), QInfo(self(), tag));
-    const __xar_msg = recvTimeout(5000n); // recv-match
-    if (__xar_msg === null) {
-      return null;
-    } else {
-      const __xar_m = __xar_msg[1];
-      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "QRInfo")) {
-        const tg = __xar_m.tag;
-        const info = __xar_m.info;
-        if ((tg === tag)) {
-          return info;
-        }
-      }
-      return null;
-    }
+    return quicAwait(tag, 5000n, QRInfo(tg, info), info, null);
   }
 
 }

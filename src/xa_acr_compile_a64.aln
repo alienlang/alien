@@ -130,12 +130,24 @@
     ((equal (car ir) (list 'ret)) (cdr ir))
     (t (xa-acr-a64-skip-to-ret (cdr ir)))))
 
+;; Drop every `msr TPIDR_EL0` from AArch64 ACR ASM IR for Android: Bionic owns TPIDR_EL0 (its TLS, errno and
+;; pthread_self), and the green-context switch only needs x28 to name the incoming TC.
+(def- xa-acr-a64-strip-tpidr (ir acc)
+  (cond
+    ((null ir) (reverse acc))
+    ((and (pairp (car ir)) (eq (car (car ir)) 'msr-tpidr)) (xa-acr-a64-strip-tpidr (cdr ir) acc))
+    (t (xa-acr-a64-strip-tpidr (cdr ir) (cons (car ir) acc)))))
+
 ;; Build the combined AArch64 ACR runtime + dirty-I/O + optional Linux epoll reactor handwritten ASM IR.
-;; Emits the 6 raw Linux svc reactor stubs ONLY when td is nil or a Linux-kernel target (zero svc on Apple).
+;; Emits the raw Linux svc reactor stubs ONLY when td is nil or a Linux-kernel target (zero svc on Apple); Android keeps
+;; the Linux epoll stubs (io_uring / epoll_pwait2 stubbed to -ENOSYS) but never writes TPIDR_EL0.
 (def- xa-acr-a64-full-asm-ir-for (td)
-  (if (or (null td) (xa-tgt-linux-kernel-p td))
-    (xa-append-fast (xa-acr-a64-switch-runtime-ir) (xa-acr-reactor-a64-asm-ir))
-    (xa-acr-a64-strip-svc-apple (xa-acr-a64-switch-runtime-ir) nil)))
+  (cond
+    ((and (not (null td)) (xa-tgt-android-p td))
+     (xa-acr-a64-strip-tpidr (xa-append-fast (xa-acr-a64-switch-runtime-ir) (xa-acr-reactor-a64-asm-ir-android)) nil))
+    ((or (null td) (xa-tgt-linux-kernel-p td))
+     (xa-append-fast (xa-acr-a64-switch-runtime-ir) (xa-acr-reactor-a64-asm-ir)))
+    (t (xa-acr-a64-strip-svc-apple (xa-acr-a64-switch-runtime-ir) nil))))
 
 ;; Build the default Linux AArch64 ACR handwritten ASM IR (context switch + Linux epoll svc stubs).
 (def- xa-acr-a64-full-asm-ir ()
@@ -833,25 +845,39 @@
             (xa-be-a64-cmod-reset-code new-cmod) preempt-p ra-tgt sv-m
             (cons ir-list irs) (xa-acr-a64-max-frame mf ir-list)))))))
 
-;; Validate and resolve a target descriptor for AArch64 ACR .o emission, rejecting Android and non-AArch64 targets.
+;; Point the AArch64 `<pfx>alien_lib_shutdown` lifecycle wrapper at rt_acr_lib_shutdown on Android (gate-p), which
+;; fails closed with -1 once detached ACR threads started; other targets keep the wrapper IR unchanged.
+(def xa-acr-lib-shutdown-gate-a64 (gate-p ir acc)
+  (cond
+    ((not gate-p) ir)
+    ((null ir) (reverse acc))
+    ((equal (car ir) (list 'b "rt_lib_shutdown"))
+     (xa-acr-lib-shutdown-gate-a64 gate-p (cdr ir) (cons (list 'b "rt_acr_lib_shutdown") acc)))
+    (t (xa-acr-lib-shutdown-gate-a64 gate-p (cdr ir) (cons (car ir) acc)))))
+
+;; Validate and resolve a target descriptor for AArch64 ACR .o emission, rejecting unknown and non-AArch64 targets.
 (def xa-acr-a64-check-obj-target (td)
   (let ((td1 (if (stringp td) (xa-tgt-lookup td) td)))
     (cond
       ((null td1) (error (cat "acr-compile-a64-obj: unknown target: " (str td))))
       ((not (equal (xa-tgt-isa td1) "aarch64"))
        (error (cat "acr-compile-a64-obj: not an AArch64 target: " (str td))))
-      ((not (or (xa-tgt-apple-p td1) (xa-tgt-linux-p td1)))
+      ((not (or (xa-tgt-apple-p td1) (xa-tgt-linux-p td1) (xa-tgt-android-p td1)))
        (error (cat "acr-compile-a64-obj: ACR is not supported on target " (xa-tgt-name td1)
-                   " (supported AArch64 ACR targets: aarch64-linux, aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim)")))
+                   " (supported AArch64 ACR targets: aarch64-linux, aarch64-linux-android, aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim)")))
       (t td1))))
 
 ;; Compile user Alien forms with the AArch64 ACR runtime into a relocatable .o (Mach-O on Apple with the kqueue
-;; reactor, pthread trampoline and zero svc; ELF64 on Linux). Mirrors xa-acr-compile-user-forms-a64 (optional
+;; reactor, pthread trampoline and zero svc; ELF64 on Linux; ELF64 on Android with the Linux epoll reactor, Bionic
+;; pthread_create threads and zero TPIDR_EL0 writes). Mirrors xa-acr-compile-user-forms-a64 (optional
 ;; routine shaking, post-RA CFG checks, acr_max_frame patch) and xa-obj-finish-a64 (object layout, .bss split);
 ;; nursery-bytes (--gc-size, xa-obj-main-nursery-bytes-td) sizes the main TC nursery of a non-library entry point.
 (def xa-acr-compile-a64-obj-td (forms td o2-p preempt-p lib-p lib-pfx nursery-bytes) (!jit !io !try)
   (let* ((td1 (xa-acr-a64-check-obj-target td))
          (apple-p (xa-tgt-apple-p td1))
+         (android-p (xa-tgt-android-p td1))
+         ;; Apple and Android start every runtime thread with pthread_create through the machine-level trampoline.
+         (pthread-p (or apple-p android-p))
          ;; iOS / iOS-sim objects are always libraries (no process entry point), as in the stock CLI.
          (lib-p1 (or lib-p (xa-tgt-ios-p td1)))
          (pfx (if (stringp lib-pfx) lib-pfx ""))
@@ -890,7 +916,9 @@
                   (data-norm0 (nth 5 vv))
                   (user-lfuncs (xa-air-mod-funcs lmod1))
                   (u-refs0 (xa-air-rt-shake-scan-mod-fns user-lfuncs nil))
-                  (opt-user-refs (if (null bclo-refs1) u-refs0 (xa-rev-prepend bclo-refs1 u-refs0)))
+                  (opt-user-refs0 (if (null bclo-refs1) u-refs0 (xa-rev-prepend bclo-refs1 u-refs0)))
+                  ;; Android libraries route alien_lib_shutdown through the ACR thread gate (rt_acr_lib_shutdown).
+                  (opt-user-refs (if (and android-p lib-p1) (cons "rt_acr_lib_shutdown" opt-user-refs0) opt-user-refs0))
                   (asm-opt-refs (xa-acr-scan-a64-asm-refs a64-asm-ir nil))
                   (shaken (xa-acr-shake-opt-bundle opt-rforms0 data-norm0 asm-opt-refs opt-user-refs fn-lbl-map td1))
                   (opt-rforms (nth 0 shaken))
@@ -928,9 +956,9 @@
                   (rt-mod-data (xa-air-mod-data rt-mod))
                   (rt-dm (xa-be-a64-build-data-map-loop rt-mod-data (map)))
                   (cmod0r (xa-air-preintern-data-loop rt-mod-data cmod0c))
-                  ;; Apple: the machine-level pthread trampoline replaces the fail-closed AIR placeholder, only when the
+                  ;; Apple and Android: the machine-level pthread trampoline replaces the fail-closed AIR placeholder, only when the
                   ;; shaker kept it (objects that never start a thread must not reference its prep/fini helpers).
-                  (pswap (xa-obj-a64-apple-pthread-swap apple-p (xa-air-mod-funcs rt-mod)))
+                  (pswap (xa-obj-a64-apple-pthread-swap pthread-p (xa-air-mod-funcs rt-mod)))
                   (rt-fns (car pswap))
                   (rr (xa-obj-a64-compile-fns rt-fns rt-fn-lbl-map rt-dm cmod0r ra-tgt nil))
                   (cmod1 (car rr))
@@ -944,8 +972,9 @@
                   (modf (car ipr))
                   (init-ir (cdr ipr))
                   (bclo-refs-f (xa-be-a64-merge-bclos bclo-refs3 (xa-air-rt-collect-bclo-refs nil modf)))
-                  ;; Apple objects that start threads also carry the machine-level pthread start trampoline (pswap).
-                  (tramp-ir (xa-append-fast (xa-obj-a64-rt-tramps apple-p (or lib-p1 has-ffi)) (cdr pswap)))
+                  ;; Apple and Android objects that start threads also carry the machine-level pthread start trampoline
+                  ;; (pswap); both drop the raw clone trampoline (its msr TPIDR_EL0 would clobber Bionic's TLS).
+                  (tramp-ir (xa-append-fast (xa-obj-a64-rt-tramps pthread-p (or lib-p1 has-ffi)) (cdr pswap)))
                   ;; export-c entry points and ffi-callback trampolines (R8 #3), as in xa-obj-finish-a64.
                   (exp-ir (xa-obj-a64-emit-tramps-opts exps pfx td1 fn-lbl-map lib-p1 nil))
                   (cb-ir (xa-be-a64-emit-callback-tramps cbs lib-p1 td1 fn-lbl-map))
@@ -956,7 +985,8 @@
                                          nursery-bytes))
                               (t (xa-be-a64-emit-linux-c-main (xa-obj-pick-entry-lbl fn-lbl-map) nursery-bytes))))
                   (entry-ir (cond
-                              (lib-p1 (xa-be-a64-emit-lib-lifecycle-wrappers pfx))
+                              (lib-p1 (xa-acr-lib-shutdown-gate-a64 android-p (xa-be-a64-emit-lib-lifecycle-wrappers pfx)
+                                        nil))
                               (sa-p (xa-obj-a64-sa-anchor-main main-ir0))
                               (t main-ir0)))
                   (code-all (xa-obj-flatten-irs-rev
@@ -1025,10 +1055,35 @@
     ((and (pairp (car ir)) (eq (car (car ir)) 'svc)) t)
     (t (xa-acr-a64-ir-has-svc-p (cdr ir)))))
 
-;; Verify AArch64 ACR manifest, ASM IR legality, "aarch64" and "aarch64-apple-darwin" Alien-S live-lowering + AIR verification,
-;; and positive/negative post-RA AArch64 preemption CFG checks.
+;; True when AArch64 ASM IR contains an `msr TPIDR_EL0` or an svc preceded by `movz x8, #n` for n in nums.
+(def- xa-acr-a64-ir-bad-android-p (ir nums prev)
+  (cond
+    ((null ir) nil)
+    ((and (pairp (car ir)) (eq (car (car ir)) 'msr-tpidr)) t)
+    ((and (pairp (car ir)) (eq (car (car ir)) 'svc) (pairp prev) (eq (car prev) 'movz) (equal (nth 1 prev) 8)
+          (not (null (member (nth 2 prev) nums))))
+     t)
+    (t (xa-acr-a64-ir-bad-android-p (cdr ir) nums (car ir)))))
+
+;; Verify AArch64 ACR manifest, ASM IR legality, "aarch64", "aarch64-apple-darwin" and "aarch64-linux-android" Alien-S
+;; live-lowering + AIR verification (Android: zero TPIDR_EL0 writes, zero clone / io_uring / epoll_pwait2 svc), and
+;; positive/negative post-RA AArch64 preemption CFG checks.
 (def xa-acr-selftest-a64 () (!jit !io !try)
-  (let* ((darwin-td (xa-tgt-lookup "aarch64-apple-darwin"))
+  (let* ((and-td (xa-tgt-lookup "aarch64-linux-android"))
+         (and-asm-ir (xa-acr-a64-full-asm-ir-for and-td))
+         (_and-ir (if (xa-acr-a64-ir-bad-android-p and-asm-ir (list 220 435 425 426 427 441) nil)
+                    (error "acr-a64-selftest: Android ACR ASM IR writes TPIDR_EL0 or issues a seccomp-blocked svc")
+                    t))
+         (and-man (xa-acr-a64-manifest-for and-asm-ir and-td))
+         (and-vr (xa-acr-validate-manifest and-man))
+         (_and-ok (if (not (xa-acr-ok-p and-vr))
+                    (error (cat "acr-a64-selftest: Android manifest failed: " (cdr and-vr)))
+                    (let* ((avv (cdr and-vr))
+                           (araw (xa-air-rt-full-raw-and-lbl-map))
+                           (asigs (xa-acr-merge-map (nth 2 avv) (nth 2 araw)))
+                           (_alv (xa-acr-a64-lower-and-verify-opt and-man (nth 0 avv) (nth 1 avv) asigs and-td)))
+                      t)))
+         (darwin-td (xa-tgt-lookup "aarch64-apple-darwin"))
          (darwin-asm-ir (xa-acr-a64-full-asm-ir-for darwin-td))
          (_no-svc (if (xa-acr-a64-ir-has-svc-p darwin-asm-ir)
                     (error "acr-a64-selftest: Apple ACR ASM IR must contain zero svc instructions")
@@ -1139,13 +1194,19 @@
                                 (xa-acr-a64-user-frame-bytes (list (list 'sub-i 31 31 -16)) 16))))
                      (bad-ovf (xa-try (lambda ()
                                 (xa-acr-a64-user-frame-bytes (list (list 'sub-i12 31 31 1)) 1073741824))))
-                     (bad-and (xa-try (lambda () (xa-acr-a64-check-obj-target "aarch64-linux-android"))))
-                     (bad-and2 (xa-try (lambda () (xa-acr-a64-check-obj-target "arm64-android")))))
+                     (ok-and (xa-try (lambda () (xa-acr-a64-check-obj-target "aarch64-linux-android"))))
+                     (ok-and2 (xa-try (lambda () (xa-acr-a64-check-obj-target "arm64-android"))))
+                     (bad-x64 (xa-try (lambda () (xa-acr-a64-check-obj-target "x86-64-linux"))))
+                     (bad-wasm (xa-try (lambda () (xa-acr-a64-check-obj-target "wasm32-wasi")))))
                 (cond
-                  ((and (vecp bad-and) (eq (at bad-and 0) 'ok))
-                   (error "acr-a64-selftest: Android target accepted by xa-acr-a64-check-obj-target"))
-                  ((and (vecp bad-and2) (eq (at bad-and2 0) 'ok))
-                   (error "acr-a64-selftest: arm64-android alias accepted by xa-acr-a64-check-obj-target"))
+                  ((not (and (vecp ok-and) (eq (at ok-and 0) 'ok) (xa-tgt-android-p (at ok-and 1))))
+                   (error "acr-a64-selftest: aarch64-linux-android rejected by xa-acr-a64-check-obj-target"))
+                  ((not (and (vecp ok-and2) (eq (at ok-and2 0) 'ok) (xa-tgt-android-p (at ok-and2 1))))
+                   (error "acr-a64-selftest: arm64-android alias rejected by xa-acr-a64-check-obj-target"))
+                  ((and (vecp bad-x64) (eq (at bad-x64 0) 'ok))
+                   (error "acr-a64-selftest: x86-64-linux accepted by xa-acr-a64-check-obj-target"))
+                  ((and (vecp bad-wasm) (eq (at bad-wasm 0) 'ok))
+                   (error "acr-a64-selftest: wasm32-wasi accepted by xa-acr-a64-check-obj-target"))
                   ((not (equal fb expected-fb))
                    (error (cat "acr-a64-selftest: frame bytes " (cat (str fb) (cat " != " (str expected-fb))))))
                   ((not (equal mf expected-fb))

@@ -1782,6 +1782,15 @@ function xaAirRtW2pLockCodecRoutines() {
           ],
           [sym("ret")]
         ],
+        [
+          sym("android"),
+          [
+            sym("if"),
+            [sym("<"), sym("tid"), 0n],
+            [sym("xadd"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_lib_thr_live"]], 0n, -1n]
+          ],
+          [sym("ret")]
+        ],
         [sym("portable"), [sym("ret")]]
       ]
     ],
@@ -1970,6 +1979,7 @@ function xaAirRtW2pLockCodecRoutines() {
                           [sym("ssz"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 8n]],
                           [sym("tc"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 16n]]
                         ],
+                        [sym("if"), [sym("<"), sym("tid"), 0n], [sym("call-void"), "rt_pal_thread_join", sym("tid")]],
                         [
                           sym("if"),
                           [sym("and"), [sym("!="), sym("sb"), 0n], [sym(">"), sym("ssz"), 0n]],
@@ -18131,7 +18141,8 @@ function xaAirRtW2pActorRoutines() {
           [sym("call-void"), "rt_ffi_cleanup_unwind", 0n],
           [sym("call-void"), "rt_lib_thr_key_clear", [sym("tc-load"), sym("base")]]
         ],
-        [sym("apple"), [sym("call-void"), "rt_ffi_cleanup_unwind", 0n]]
+        [sym("apple"), [sym("call-void"), "rt_ffi_cleanup_unwind", 0n]],
+        [sym("android"), [sym("call-void"), "rt_ffi_cleanup_unwind", 0n]]
       ],
       [
         sym("let"),
@@ -18200,7 +18211,8 @@ function xaAirRtW2pActorRoutines() {
         sym("impl"),
         [sym("static"), [sym("progn")]],
         [sym("linux"), [sym("call-void"), "rt_lib_stop_check"]],
-        [sym("apple"), [sym("call-void"), "rt_lib_stop_check"]]
+        [sym("apple"), [sym("call-void"), "rt_lib_stop_check"]],
+        [sym("android"), [sym("call-void"), "rt_lib_stop_check"]]
       ],
       [sym("call-void"), "rt_w2p_reap_dead_threads"],
       [sym("call-void"), "rt_w2p_enter_multicore"],
@@ -19067,6 +19079,23 @@ function xaAirRtW2pActorRoutines() {
                           ],
                           [
                             sym("apple"),
+                            [
+                              sym("if"),
+                              [
+                                sym("!="),
+                                [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_lib_stopping"]], 0n],
+                                0n
+                              ],
+                              [
+                                sym("progn"),
+                                [sym("xadd"), sym("i64"), sym("ap"), 32n, -1n],
+                                [sym("call-void"), "rt_lib_stop_check"],
+                                [sym("ret"), [null], 0n]
+                              ]
+                            ]
+                          ],
+                          [
+                            sym("android"),
                             [
                               sym("if"),
                               [
@@ -20253,6 +20282,38 @@ function xaAirRtW2pTcpRoutines() {
             [sym("static"), [sym("progn")]],
             [
               sym("linux"),
+              [
+                sym("if"),
+                [
+                  sym("!="),
+                  [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_lib_stopping"]], 0n],
+                  0n
+                ],
+                [sym("ret"), 0n]
+              ],
+              [sym("store"), sym("i32"), sym("pfd"), 0n, [sym("trunc"), sym("i32"), sym("fd")]],
+              [sym("store"), sym("i16"), sym("pfd"), 4n, [sym("trunc"), sym("i16"), 1n]],
+              [sym("store"), sym("i16"), sym("pfd"), 6n, [sym("trunc"), sym("i16"), 0n]],
+              [sym("store"), sym("i64"), sym("ts"), 0n, 0n],
+              [sym("store"), sym("i64"), sym("ts"), 8n, 100000000n],
+              [
+                sym("let"),
+                [
+                  [
+                    sym("prc"),
+                    sym("i64"),
+                    [sym("sys"), sym("ppoll"), [sym("ptr->i64"), sym("pfd")], 1n, [sym("ptr->i64"), sym("ts")], 0n, 8n]
+                  ]
+                ],
+                [
+                  sym("if"),
+                  [sym("or"), [sym("=="), sym("prc"), 0n], [sym("=="), sym("prc"), -4n]],
+                  [sym("continue")]
+                ]
+              ]
+            ],
+            [
+              sym("android"),
               [
                 sym("if"),
                 [

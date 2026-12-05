@@ -1195,6 +1195,11 @@ xa_air_rt_w2p_lock_codec_routines() ->
                     ['if', ['<', tid, 0], [xadd, i64, ['i64->ptr', ['sym-addr', "rt_lib_thr_live"]], 0, -1]],
                     [ret]
                 ],
+                [
+                    android,
+                    ['if', ['<', tid, 0], [xadd, i64, ['i64->ptr', ['sym-addr', "rt_lib_thr_live"]], 0, -1]],
+                    [ret]
+                ],
                 [portable, [ret]]
             ]
         ],
@@ -1313,6 +1318,7 @@ xa_air_rt_w2p_lock_codec_routines() ->
                                                     [ssz, i64, [load, i64, ['i64->ptr', cur], 8]],
                                                     [tc, i64, [load, i64, ['i64->ptr', cur], 16]]
                                                 ],
+                                                ['if', ['<', tid, 0], ['call-void', "rt_pal_thread_join", tid]],
                                                 ['if', ['and', ['!=', sb, 0], ['>', ssz, 0]], ['sys-void', munmap, sb, ssz]],
                                                 ['if', ['!=', tc, 0], ['sys-void', munmap, tc, 131072]]
                                             ],
@@ -12257,7 +12263,8 @@ xa_air_rt_w2p_actor_routines() ->
                     ['call-void', "rt_ffi_cleanup_unwind", 0],
                     ['call-void', "rt_lib_thr_key_clear", ['tc-load', base]]
                 ],
-                [apple, ['call-void', "rt_ffi_cleanup_unwind", 0]]
+                [apple, ['call-void', "rt_ffi_cleanup_unwind", 0]],
+                [android, ['call-void', "rt_ffi_cleanup_unwind", 0]]
             ],
             [
                 'let',
@@ -12310,7 +12317,8 @@ xa_air_rt_w2p_actor_routines() ->
                 impl,
                 [static, [progn]],
                 [linux, ['call-void', "rt_lib_stop_check"]],
-                [apple, ['call-void', "rt_lib_stop_check"]]
+                [apple, ['call-void', "rt_lib_stop_check"]],
+                [android, ['call-void', "rt_lib_stop_check"]]
             ],
             ['call-void', "rt_w2p_reap_dead_threads"],
             ['call-void', "rt_w2p_enter_multicore"],
@@ -12965,6 +12973,14 @@ xa_air_rt_w2p_actor_routines() ->
                                                     ],
                                                     [
                                                         apple,
+                                                        [
+                                                            'if',
+                                                            ['!=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_lib_stopping"]], 0], 0],
+                                                            [progn, [xadd, i64, ap, 32, -1], ['call-void', "rt_lib_stop_check"], [ret, [nil], 0]]
+                                                        ]
+                                                    ],
+                                                    [
+                                                        android,
                                                         [
                                                             'if',
                                                             ['!=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_lib_stopping"]], 0], 0],
@@ -13784,6 +13800,20 @@ xa_air_rt_w2p_tcp_routines() ->
                         [static, [progn]],
                         [
                             linux,
+                            ['if', ['!=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_lib_stopping"]], 0], 0], [ret, 0]],
+                            [store, i32, pfd, 0, [trunc, i32, fd]],
+                            [store, i16, pfd, 4, [trunc, i16, 1]],
+                            [store, i16, pfd, 6, [trunc, i16, 0]],
+                            [store, i64, ts, 0, 0],
+                            [store, i64, ts, 8, 100000000],
+                            [
+                                'let',
+                                [[prc, i64, [sys, ppoll, ['ptr->i64', pfd], 1, ['ptr->i64', ts], 0, 8]]],
+                                ['if', ['or', ['==', prc, 0], ['==', prc, -4]], [continue]]
+                            ]
+                        ],
+                        [
+                            android,
                             ['if', ['!=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_lib_stopping"]], 0], 0], [ret, 0]],
                             [store, i32, pfd, 0, [trunc, i32, fd]],
                             [store, i16, pfd, 4, [trunc, i16, 1]],

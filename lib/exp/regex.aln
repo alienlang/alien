@@ -191,6 +191,11 @@
   ;; Parser
   ;; ---------------------------------------------------------------------------
 
+  ;; Parser step binder: binds the POk fields of expr to vars (node, state, quantifiable) for body, and returns a
+  ;; PErr as is; expands to the match form it replaces.
+  (defmacro p-let (vars expr body)
+    (list 'match expr (list (list 'PErr 'p-let-err) (list 'PErr 'p-let-err)) (list (cons 'POk vars) body)))
+
   ;; Error result naming the offending pattern offset.
   (def- perr-at ((msg str) (pos i64)) -> Pr
     (PErr (cat "regex: " msg " at offset " (str pos))))
@@ -244,28 +249,22 @@
 
   ;; Parses alternatives separated by '|' up to ')' or the end; inline flags carry into later alternatives.
   (def- p-alt ((s str) (st Ps) (acc (list Node))) -> Pr
-    (match (p-cat s st nil)
-      ((PErr e) (PErr e))
-      ((POk nd st1 _r)
-       (let ((i (ps-pos st1)))
-         (if (and (fx< i (len s)) (fx= (byte s i) 124))
-           (p-alt s (ps-with-pos st1 (fx+ i 1)) (cons nd acc))
-           (POk (mk-alt (reverse (cons nd acc))) st1 t))))))
+    (p-let (nd st1 _r) (p-cat s st nil)
+      (let ((i (ps-pos st1)))
+        (if (and (fx< i (len s)) (fx= (byte s i) 124))
+          (p-alt s (ps-with-pos st1 (fx+ i 1)) (cons nd acc))
+          (POk (mk-alt (reverse (cons nd acc))) st1 t)))))
 
   ;; Parses repeated atoms up to '|', ')' or the end.
   (def- p-cat ((s str) (st Ps) (acc (list Node))) -> Pr
     (let ((i (ps-pos st)))
       (if (or (fx>= i (len s)) (fx= (byte s i) 124) (fx= (byte s i) 41))
         (POk (mk-cat (reverse acc)) st t)
-        (match (p-rep s st)
-          ((PErr e) (PErr e))
-          ((POk nd st1 _r) (p-cat s st1 (if (empty-node-p nd) acc (cons nd acc))))))))
+        (p-let (nd st1 _r) (p-rep s st) (p-cat s st1 (if (empty-node-p nd) acc (cons nd acc)))))))
 
   ;; Parses one atom and its quantifier, if any.
   (def- p-rep ((s str) (st Ps)) -> Pr
-    (match (p-atom s st)
-      ((PErr e) (PErr e))
-      ((POk nd st1 rep-ok) (p-quant s nd st1 rep-ok))))
+    (p-let (nd st1 rep-ok) (p-atom s st) (p-quant s nd st1 rep-ok)))
 
   ;; True when byte c starts a quantifier.
   (def- quant-byte-p ((c i64)) -> bool
@@ -361,13 +360,11 @@
 
   ;; Parses a group body up to its ')', restoring the outer flags and depth; g > 0 wraps a capture group.
   (def- p-body ((s str) (st Ps) (open i64) (fl i64) (depth i64) (g i64)) -> Pr
-    (match (p-alt s st nil)
-      ((PErr e) (PErr e))
-      ((POk nd st1 _r)
-       (let ((i (ps-pos st1)))
-         (if (and (fx< i (len s)) (fx= (byte s i) 41))
-           (POk (if (fx> g 0) (NGroup g nd) nd) (make-ps (fx+ i 1) (ps-ng st1) fl depth) t)
-           (perr-at "missing ), unterminated group" open))))))
+    (p-let (nd st1 _r) (p-alt s st nil)
+      (let ((i (ps-pos st1)))
+        (if (and (fx< i (len s)) (fx= (byte s i) 41))
+          (POk (if (fx> g 0) (NGroup g nd) nd) (make-ps (fx+ i 1) (ps-ng st1) fl depth) t)
+          (perr-at "missing ), unterminated group" open)))))
 
   ;; Parses a '(?' extension group: non-capturing, scoped or inline flags; rejects lookaround and named groups.
   (def- p-ext ((s str) (st Ps) (open i64)) -> Pr

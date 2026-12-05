@@ -5043,9 +5043,11 @@ func xaAirOptHInlineDataOkP(args any, dataKinds any) any {
 	}
 }
 
-// Checks whether an instruction is safe to clone during AIR-H inlining: no calls, scoping/closure/refine/case/
-// low-level ops, consuming ops, unique facts, disallowed op flags, or mutable data references.
-func xaAirOptHInlineInstOkP(ins any, valtbl any, dataKinds any) any {
+// Checks whether an instruction is safe to clone during AIR-H inlining: no calls, scoping/closure/case/low-level ops,
+// consuming ops, unique facts, disallowed op flags, or mutable data references. `h.refine` is allowed only in
+// multi-block DAG callees (`allow-refine-p`) and only when its input is a `val`-typed `'var` (so `bind-params`
+// always preserves `'var` invariants after parameter substitution).
+func xaAirOptHInlineInstOkP(ins any, valtbl any, dataKinds any, allowRefineP any) any {
 	op := xaAirInstOp(ins)
 	opstr := alStr(op)
 	info := xaAirOpInfo(op)
@@ -5055,6 +5057,19 @@ func xaAirOptHInlineInstOkP(ins any, valtbl any, dataKinds any) any {
 		flags := xaAirVOpFlags(info)
 		if alTruthy(xaAirVAnyCallOpP(opstr)) {
 			return nil
+		} else if alEqual(opstr, "h.refine") {
+			args := xaAirInstArgs(ins)
+			a0 := func() any { if pairp(args) { return alHead(args) }; return nil }()
+			ty0 := func() any { if ((!(a0 == nil)) && alEq(xaAirVOpTag(a0), alSym("var"))) { return xaAirVOpType(a0, valtbl) }; return nil }()
+			return alAnd(
+				allowRefineP,
+				func() any {
+					return ((!(ty0 == nil)) &&
+						alEqual(alStr(ty0), "val") &&
+						(!(alTruthy(xaAirVHasFactP(xaAirInstFacts(ins), "unique")))) &&
+						(!(alTruthy(xaAirOptHInlineDstsUniqueP(xaAirInstDsts(ins), valtbl)))))
+				},
+			)
 		} else if (alEqual(opstr, "h.catch.enter") ||
 			alEqual(opstr, "h.catch.exit") ||
 			alEqual(opstr, "h.arena.enter") ||
@@ -5084,13 +5099,13 @@ func xaAirOptHInlineInstOkP(ins any, valtbl any, dataKinds any) any {
 }
 
 // Verifies that every instruction in a candidate callee block passes AIR-H inline safety checks.
-func xaAirOptHInlineInstsOkP(insts any, i any, n any, valtbl any, dataKinds any) any {
+func xaAirOptHInlineInstsOkP(insts any, i any, n any, valtbl any, dataKinds any, allowRefineP any) any {
 	if (i >= n) {
 		return true
-	} else if (!(alTruthy(xaAirOptHInlineInstOkP(alVecRef(insts, i), valtbl, dataKinds)))) {
+	} else if (!(alTruthy(xaAirOptHInlineInstOkP(alVecRef(insts, i), valtbl, dataKinds, allowRefineP)))) {
 		return nil
 	} else {
-		return xaAirOptHInlineInstsOkP(insts, alWrap((i + 1)), n, valtbl, dataKinds)
+		return xaAirOptHInlineInstsOkP(insts, alWrap((i + 1)), n, valtbl, dataKinds, allowRefineP)
 	}
 }
 
@@ -5229,7 +5244,7 @@ func xaAirOptHInlineMultiBlksOkP(blocks any, b any, nb any, nrets any, valtbl an
 		if ((alWrap((ntot + nb)) <= maxInsts) &&
 			(!(alTruthy(xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler")))) &&
 			alTruthy(xaAirOptHInlineParamsOkP(xaAirBlkParams(blk), valtbl)) &&
-			alTruthy(xaAirOptHInlineInstsOkP(insts, 0, ni, valtbl, dataKinds)) &&
+			alTruthy(xaAirOptHInlineInstsOkP(insts, 0, ni, valtbl, dataKinds, true)) &&
 			alTruthy(xaAirOptHInlineTermOkP(term, nrets, dataKinds, true)) &&
 			alTruthy(xaAirOptHInlineTermRefsValidP(xaAirTermArgs(term), blkidx))) {
 			return xaAirOptHInlineMultiBlksOkP(
@@ -5282,7 +5297,7 @@ func xaAirOptHInlineCalleeOkP(fn any, dataKinds any) any {
 											return alAnd(
 												xaAirOptHInlineParamsOkP(xaAirFnParams(fn), valtbl),
 												func() any {
-													return xaAirOptHInlineInstsOkP(insts, 0, alLen(insts), valtbl, dataKinds)
+													return xaAirOptHInlineInstsOkP(insts, 0, alLen(insts), valtbl, dataKinds, nil)
 												},
 											)
 										},
@@ -5521,9 +5536,6 @@ func xaAirOptHInlineRenameDsts(cdsts any, instFacts any, op any, usedNames any, 
 }
 
 // Clones a callee block's instructions into the caller with fresh destinations, substituted args, renamed facts, and source spans.
-// `h.refine` requires its first arg to stay a `'var` (verifier invariant); if substitution would fold it to a constant,
-// keep the ORIGINAL (unrenamed) first arg so the clone still parses. In practice an inlined h.refine over a constant
-// is then dead-coded or folded by cfold.
 func xaAirOptHInlineCloneInsts(cinsts any, i any, n any, callSrc any, usedNames any, curVt any, cnt any, inlSubst any, acc any) any {
 	if (i >= n) {
 		return []any{usedNames, curVt, cnt, inlSubst, acc}
@@ -5531,18 +5543,7 @@ func xaAirOptHInlineCloneInsts(cinsts any, i any, n any, callSrc any, usedNames 
 		cins := alVecRef(cinsts, i)
 		op := xaAirInstOp(cins)
 		cfacts := xaAirInstFacts(cins)
-		oargs := xaAirInstArgs(cins)
-		sargs := xaAirOptHInlineSubstOps(oargs, inlSubst, nil)
-		nargs := func() any {
-			if (alEqual(func() any { if stringp(op) { return op }; return alStr(op) }(), "h.refine") &&
-				pairp(sargs) &&
-				pairp(oargs) &&
-				(!(alEq(xaAirVOpTag(alHead(sargs)), alSym("var"))))) {
-				return alCons(alHead(oargs), alTail(sargs))
-			} else {
-				return sargs
-			}
-		}()
+		nargs := xaAirOptHInlineSubstOps(xaAirInstArgs(cins), inlSubst, nil)
 		dr := xaAirOptHInlineRenameDsts(xaAirInstDsts(cins), cfacts, op, usedNames, curVt, cnt, inlSubst, nil)
 		ndsts := nth(0, dr)
 		u1 := nth(1, dr)
@@ -6284,9 +6285,14 @@ func xaAirOptHTcDevirtBlk(blk any, callerName any, callerRets any, candMap any, 
 			(!(callee == nil)),
 			func() any {
 				return alAnd(
-					xaAirOptHTcDevirtOkP(callee),
+					(xaAirTermAttrs(term) == nil),
 					func() any {
-						return (alEqual(xaListLen(callerRets), 1) && alEqual(alHead(callerRets), alHead(xaAirFnRets(callee))))
+						return alAnd(
+							xaAirOptHTcDevirtOkP(callee),
+							func() any {
+								return (alEqual(xaListLen(callerRets), 1) && alEqual(alHead(callerRets), alHead(xaAirFnRets(callee))))
+							},
+						)
 					},
 				)
 			},

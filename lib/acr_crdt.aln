@@ -811,29 +811,24 @@
   (def crdt-same-variant ((a CrdtVal) (b CrdtVal)) -> bool
     (fx= (crdt-tag-rank a) (crdt-tag-rank b)))
 
+  ;; Generate a typed join arm per variant; an unexpected second tag keeps the original state.
+  (defmacro crdt-join-variants (a b &rest variants)
+    (let ((arms (lambda (self xs)
+                  (if (null xs) nil
+                    (let* ((row (car xs)) (tag (car row)) (join (car (cdr row))))
+                      (cons `((,tag left)
+                              (match ,b ((,tag right) (,tag (,join left right))) (_ ,a)))
+                        (self self (cdr xs))))))))
+      `(match ,a ,@(arms arms variants))))
+
   ;; Merge two states of the same variant with that variant's semilattice join.
   (def- crdt-merge-same ((a CrdtVal) (b CrdtVal)) -> CrdtVal
-    (match a
-      ((CrdtGCounter ga)
-       (match b
-         ((CrdtGCounter gb) (CrdtGCounter (gcounter-merge ga gb)))
-         (_ a)))
-      ((CrdtPNCounter pa)
-       (match b
-         ((CrdtPNCounter pb) (CrdtPNCounter (pncounter-merge pa pb)))
-         (_ a)))
-      ((CrdtLWW la)
-       (match b
-         ((CrdtLWW lb) (CrdtLWW (lww-merge la lb)))
-         (_ a)))
-      ((CrdtORSet oa)
-       (match b
-         ((CrdtORSet ob) (CrdtORSet (orset-merge oa ob)))
-         (_ a)))
-      ((CrdtMVReg ma)
-       (match b
-         ((CrdtMVReg mb) (CrdtMVReg (mvreg-merge ma mb)))
-         (_ a)))))
+    (crdt-join-variants a b
+      (CrdtGCounter gcounter-merge)
+      (CrdtPNCounter pncounter-merge)
+      (CrdtLWW lww-merge)
+      (CrdtORSet orset-merge)
+      (CrdtMVReg mvreg-merge)))
 
   ;; Join two tagged CrdtVal states as an ordinal sum: same variants merge, otherwise the higher
   ;; crdt-tag-rank variant wins, so merge(a, b) == merge(b, a) and every gossip key converges.

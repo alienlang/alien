@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 31 fns, 0 structs | 7 effectful]
+// [Alien pure view (ts) | 38 fns, 0 structs | 10 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -496,6 +496,16 @@ function xaAcrCLegacyEpollWaitAsm(): unknown {
 /** Construct the combined ACR runtime + dirty I/O + epoll reactor + par manifest for x86-64 compilation. */
 // local
 function xaAcrCFullManifest(): unknown {
+  return xaAcrCFullManifestR15(null);
+}
+
+/**
+ * Build the x86-64 ACR manifest; r15-p selects the tc-r15 (x86-64 Android) context switch and poll, which never
+ * touch %gs, FSGSBASE or arch_prctl, in place of the GS-based Linux ones, and the Android reactor stubs (io_uring and
+ * epoll_pwait2 return -ENOSYS without a syscall).
+ */
+// local
+function xaAcrCFullManifestR15(r15P: unknown): unknown {
   const dioForms = xaAcrCDropDioEpollForms(xaAcrDioForms(), null);
   const dioSigs = xaAcrCDropDioEpollSigs(xaAcrDioExpectedSigs(), null);
   const allForms = xaAppendFast(
@@ -506,7 +516,13 @@ function xaAcrCFullManifest(): unknown {
     xaAcrRtExpectedSigs(),
     xaAppendFast(dioSigs, xaAppendFast(xaAcrReactorExpectedSigs(), xaAcrParExpectedSigs()))
   );
-  const allAsm = xaAppendFast(xaAcrRtAsmIr(), xaAppendFast(xaAcrReactorX64AsmIr(), xaAcrCLegacyEpollWaitAsm()));
+  const allAsm = xaAppendFast(
+    (al_truthy(r15P) ? xaAcrRtAsmIrR15() : xaAcrRtAsmIr()),
+    xaAppendFast(
+      (al_truthy(r15P) ? xaAcrReactorX64AsmIrAndroid() : xaAcrReactorX64AsmIr()),
+      xaAcrCLegacyEpollWaitAsm()
+    )
+  );
   const allRoots = xaAppendFast(
     xaAcrRtAsmRoots(),
     xaAppendFast(
@@ -631,6 +647,261 @@ function xaAcrCompileUserForms(forms: unknown, o2P: unknown, preemptP: unknown):
   }
 }
 
+/**
+ * Compile user AIR-L functions to peepholed x86-64 IR lists for target td (tc-r15 register target), verifying the
+ * post-RA preemption CFG when preempt-p is set. Returns (list cmod irs-rev max-frame-bytes).
+ */
+// local
+function xaAcrX64ObjCompileUser(funcs: unknown, fnLblMap: unknown, dataMap: unknown, cmod: unknown, preemptP: unknown, raTgt: unknown, td: unknown, irs: unknown, mf: unknown): unknown {
+  if ((funcs === null)) {
+    return [cmod, irs, mf];
+  } else {
+    const afn = head(funcs);
+    const oldData = xaCmodXcmdata(cmod);
+    const res = xaBeX64CompileFnTd(afn, fnLblMap, dataMap, cmod, null, null, raTgt, td);
+    if (al_truthy(xaAirErrP(res))) {
+      throw new Error(tail(res));
+    } else {
+      const payload = tail(res);
+      const newCmod = nth(1n, payload);
+      const ir = xaPeepholeForMod(nth(0n, payload), newCmod);
+      const jtblMap = (
+        al_truthy(preemptP)
+          ? xaAcrExtractJtbls(xaCmodXcmdata(newCmod), oldData, null, new Map())
+          : null
+      );
+      xaAcrCVerifyUserIr(xaAirFnName(afn), ir, jtblMap, preemptP);
+      return xaAcrX64ObjCompileUser(tail(funcs), fnLblMap, dataMap, xaCmodUpd(newCmod, _code, null), preemptP, raTgt, td, cons(ir, irs), xaAcrCMaxFrame(mf, ir));
+    }
+  }
+}
+
+/**
+ * Point the tc-r15 x86-64 `<pfx>alien_lib_shutdown` lifecycle wrapper (jmp, op 7) at rt_acr_lib_shutdown, which fails
+ * closed with -1 once detached ACR threads started.
+ */
+export function xaAcrLibShutdownGateX64(ir: unknown, acc: unknown): unknown {
+  if ((ir === null)) {
+    return reverse(acc);
+  } else if (al_equal(head(ir), [7n, "rt_lib_shutdown"])) {
+    return xaAcrLibShutdownGateX64(tail(ir), cons([7n, "rt_acr_lib_shutdown"], acc));
+  } else {
+    return xaAcrLibShutdownGateX64(tail(ir), cons(head(ir), acc));
+  }
+}
+
+/**
+ * Compile user Alien forms with the x86-64 ACR runtime into a relocatable ELF64 .o for x86-64-linux-android: tc-r15
+ * TC register (zero %gs / FSGSBASE / arch_prctl), the Linux epoll reactor over raw syscalls, every scheduler,
+ * reactor, dirty-I/O and node thread started by Bionic pthread_create through the machine-level tc-r15 trampoline.
+ * Mirrors xa-acr-compile-a64-obj-td (optional routine shaking, post-RA CFG checks, acr_max_frame patch) and
+ * xa-obj-finish-x64 (object layout, .bss split); nursery-bytes sizes the main TC nursery of an executable.
+ */
+/** @caps (!jit !io !try) */
+export function xaAcrCompileX64ObjTd(forms: unknown, td: unknown, o2P: unknown, preemptP: unknown, libP: unknown, libPfx: unknown, nurseryBytes: unknown): unknown {
+  const td1 = (stringp(td) ? xaTgtLookup(td) : td);
+  const _tchk = (
+    (td1 === null)
+      ? (() => { throw new Error(("acr-compile-x64-obj: unknown target: " + al_str(td))); })()
+      : true
+  );
+  const _achk = (
+    (al_truthy(xaTgtX64P(td1)) && al_truthy(xaTgtAndroidP(td1)))
+      ? true
+      : (() => { throw new Error(("acr-compile-x64-obj: not an x86-64 Android target: " + al_str(td))); })()
+  );
+  const pfx = (stringp(libPfx) ? libPfx : "");
+  const s1 = xaAirM4bStage1UserMt(forms, "all", true, true, o2P, xaMtOptsMk(td1, true, libP, pfx, null, null));
+  const topFn = nth(0n, s1);
+  const fnLblMap0 = nth(1n, s1);
+  const cmod0b = nth(2n, s1);
+  const dataMap = nth(3n, s1);
+  const lmod0 = nth(4n, s1);
+  const usesJitP = nth(5n, s1);
+  const bcloRefs0 = nth(6n, s1);
+  if (al_truthy(usesJitP)) {
+    throw new Error("acr-compile-x64-obj: JIT-host compilation is not supported by the ACR runtime");
+  } else {
+    const passRes = xaAcrAuditAndRewriteMod(lmod0, cmod0b, bcloRefs0, preemptP);
+    const lmod1 = nth(0n, passRes);
+    const bcloRefs1 = nth(1n, passRes);
+    const fnLblMap = xaAcrParBcloFnLbls(xaAcrReactorBcloFnLbls(xaAcrDioBcloFnLbls(xaAcrRtBcloFnLbls(fnLblMap0))));
+    const man = xaAcrCFullManifestR15(true);
+    const manifest = xaAcrPrepareManifest(man);
+    const stockRaw = tail(manifest);
+    const vr = head(manifest);
+    if ((!al_truthy(xaAcrOkP(vr)))) {
+      throw new Error(tail(vr));
+    } else if ((!(xaAcrManBridgeMap(man) === null))) {
+      throw new Error("acr-compile-x64-obj: unexpected bridge-map in bundled ACR runtime manifest");
+    } else {
+      const vv = tail(vr);
+      const optData = nth(0n, vv);
+      const optRforms0 = nth(1n, vv);
+      const optSigs = nth(2n, vv);
+      const optLbls = nth(3n, vv);
+      const asmNorm = nth(4n, vv);
+      const dataNorm0 = nth(5n, vv);
+      const userLfuncs = xaAirModFuncs(lmod1);
+      const uRefs0 = xaAirRtShakeScanModFns(userLfuncs, null);
+      const optUserRefs0 = ((bcloRefs1 === null) ? uRefs0 : xaRevPrepend(bcloRefs1, uRefs0));
+      const optUserRefs = (al_truthy(libP) ? cons("rt_acr_lib_shutdown", optUserRefs0) : optUserRefs0);
+      const asmOptRefs = xaAcrScanX64AsmRefs(asmNorm, null);
+      const shaken = xaAcrShakeOptBundle(optRforms0, dataNorm0, asmOptRefs, optUserRefs, fnLblMap, td1);
+      const optRforms = nth(0n, shaken);
+      const dataNorm = nth(1n, shaken);
+      const mergedSigs = xaAcrMergeMap(optSigs, nth(2n, stockRaw));
+      const mergedLbls = xaAcrMergeMap(optLbls, nth(3n, stockRaw));
+      const optFns0 = xaAirRtLowerRoutines(optRforms, td1, mergedSigs);
+      const optFns = xaAirLFixEffectsOpts(optFns0, true);
+      const _asmOk = xaAcrCCheckAsmCalls(optFns, xaAcrManAsmRoots(man));
+      const optLmod = xaAirMkMod(xaAcrManName(man), optData, optFns, ["privileged"]);
+      const ver = xaAcrVerifyModPar(optLmod, true);
+      const _ver = (
+        (nth(0n, ver) === null)
+          ? (() => { throw new Error(("acr-compile-x64-obj: optional AIR verification failed: " + xaBeX64JoinErrs(nth(1n, ver)))); })()
+          : true
+      );
+      const raTgt = xaAirRaTargetForX64Td(td1);
+      const cmod0p = xaAirPreinternDataLoop(xaAirModData(lmod1), cmod0b);
+      const ur = xaAcrX64ObjCompileUser(userLfuncs, fnLblMap, dataMap, cmod0p, preemptP, raTgt, td1, null, 0n);
+      const cmod0c = nth(0n, ur);
+      const uIrs = reverse(nth(1n, ur));
+      const mf = nth(2n, ur);
+      const bcloTbl = xaAirRtBcloTable();
+      const bcloRefs2 = xaAirM4bMergeBclos(bcloRefs1, xaAirRtCollectBcloRefs(optLmod, cmod0c));
+      const bcloFlbls = xaBeA64CollectBcloFlbls(bcloRefs2, bcloTbl, null);
+      const uRefs1 = xaAirRtShakeScanModFns(optFns, uRefs0);
+      const asmRefs = xaAcrRtStockAsmRefs();
+      const uRefs = ((asmRefs === null) ? uRefs1 : xaAppendFast(asmRefs, uRefs1));
+      const ffi = xaCmodFfi(cmod0b);
+      const exts = (pairp(ffi) ? head(ffi) : null);
+      const exps = (pairp(ffi) ? tail(ffi) : null);
+      const cbs = xaFfiCollectCallbacks(cmod0b);
+      const hasFfi = (al_bool((!(exps === null))) || (al_bool((!(exts === null))) || al_bool((!(cbs === null)))));
+      const extraRoots = xaAppendFast(uRefs, xaObjRtRootsFor(cmod0c, libP, hasFfi, bcloFlbls));
+      const rtPr = xaAirRtShakenModAndLblMapOpts(td1, null, extraRoots, null);
+      const rtMod = head(rtPr);
+      const rtLblMap = tail(rtPr);
+      const bcloRefs3 = xaAirM4bMergeBclos(bcloRefs2, xaAirRtCollectBcloRefs(rtMod, cmod0c));
+      const rtModData = xaAirModData(rtMod);
+      const rtDm = xaAirBuildDataMapLoop(rtModData, new Map());
+      const cmod0r = xaAirPreinternDataLoop(rtModData, cmod0c);
+      const pswap = xaObjX64AndroidPthreadSwap(true, xaAirModFuncs(rtMod));
+      const rr = xaObjX64CompileFnsTd(head(pswap), rtLblMap, rtDm, cmod0r, raTgt, td1, null);
+      const cmod1 = head(rr);
+      const rtIrs = tail(rr);
+      const optDm = xaAirBuildDataMapLoop(optData, new Map());
+      const cmod1p = xaAirPreinternDataLoop(optData, cmod1);
+      const or1 = xaObjX64CompileFnsTd(optFns, mergedLbls, optDm, cmod1p, raTgt, td1, null);
+      const cmod2 = head(or1);
+      const optIrs = tail(or1);
+      const ipr = xaObjX64InitProgramIrOpts(cmod2, topFn, true);
+      const modf = head(ipr);
+      const initIr = tail(ipr);
+      const bcloRefs = xaAirM4bMergeBclos(bcloRefs3, xaAirRtCollectBcloRefs(null, modf));
+      const t0 = xaAirM4bTrampCloIrOpts(null, true);
+      const t1 = xaAirM4bTrampTryUnwindIrTd(t0, true, (al_truthy(libP) ? libP : hasFfi));
+      const t2 = xaAirM4bTrampParSbIrTd(t1, true, true);
+      const trampIr = xaAppendFast(reverse(xaAirM4bTrampShaniIr(t2)), tail(pswap));
+      const expIr = xaBeX64EmitExportCTrampsTd(exps, pfx, td1, fnLblMap, libP, userLfuncs, uIrs);
+      const cbIr = xaBeX64EmitCallbackTramps(xaObjNormCbsForX64Loop(cbs, null), td1, fnLblMap);
+      const saP = xaObjSaAnchorP(libP, exps, cbs);
+      const cbEnterIr = (al_truthy(saP) ? xaObjX64StandaloneCbEnterIr(true) : null);
+      const mainIr0 = (al_truthy(libP) ? null : xaBeX64EmitX64CMainTd(xaObjPickEntryLbl(fnLblMap), td1, nurseryBytes));
+      const entryIr = (al_truthy(libP) ? xaAcrLibShutdownGateX64(xaBeX64EmitLibLifecycleWrappersTd(pfx, td1), null) : (al_truthy(saP) ? xaObjX64SaAnchorMain(mainIr0) : mainIr0));
+      const codeAll = xaObjFlattenIrsRev(
+        [
+          entryIr,
+          cbEnterIr,
+          expIr,
+          cbIr,
+          trampIr,
+          asmNorm,
+          xaObjFlattenIrsRev(rtIrs, null),
+          xaObjFlattenIrsRev(optIrs, null),
+          xaObjFlattenIrsRev(uIrs, null),
+          initIr
+        ],
+        null
+      );
+      const rtSplit = xaRtBssSplit(xaAppendFast(xaAirM4bRtDataOpts(bcloRefs, null), xaAirM4bRtDataPalFor(td1)), 0n, 49n);
+      const rtBssLabels = tail(tail(rtSplit));
+      const acrData = cons([xaOpId("align8")], xaAcrCPatchMaxFrame(dataNorm, ((mf > 4096n) ? mf : 4096n), null));
+      const udata0 = xaBuildUserData(modf);
+      const udata = (al_truthy(saP) ? xaAppendFast(udata0, xaObjX64SaAnchorData()) : udata0);
+      const ncode = xaNormInsts(codeAll);
+      const ndata = xaNormInsts(xaAppendFast(head(rtSplit), xaAppendFast(acrData, udata)));
+      const watch = xaObjStrSetLoop(
+        (al_truthy(libP) ? xaFfiLifecycleNames(pfx) : ["main"]),
+        xaObjStrSetLoop(xaObjExportCSyms(exps, null), new Map())
+      );
+      const _dup = xaObjX64CheckDupLabels(ndata, watch, xaObjX64CheckDupLabels(ncode, watch, new Map()));
+      const defM = (() => {
+        const __th_1 = mapPut(new Map(), "xa_bss_base", true);
+        const __th_2 = xaRtBssBindLabels(rtBssLabels, 0n, __th_1);
+        const __th_3 = xaObjX64CollectDefs(ncode, __th_2);
+        return xaObjX64CollectDefs(ndata, __th_3);
+      })();
+      const _xcol = xaObjCheckExternCollisions(exts, defM);
+      const extSyms = xaObjX64CollectExts(ncode, defM, new Map(), null);
+      const acrExts = xaAirRtPalExtNamesLoop(optRforms0, null);
+      const _xchk = xaObjCheckExts(extSyms, xaObjStrSetLoop(acrExts, xaObjAllowedExtsTd(exts, td1)));
+      const expCsyms = xaObjExportCSyms(exps, null);
+      const gdefs = (al_truthy(libP) ? xaAppendFast(xaFfiLifecycleNames(pfx), expCsyms) : cons("main", expCsyms));
+      return xaObjElfEmit(
+        xaEmitX64ObjBundleOpts(
+          ncode,
+          ndata,
+          head(tail(rtSplit)),
+          gdefs,
+          extSyms,
+          [
+            cons(sym("lib-p"), libP),
+            cons(sym("lib-pfx"), pfx),
+            cons(sym("rt-bss-labels"), rtBssLabels),
+            cons(sym("tc-r15"), true),
+            cons(sym("win64"), null),
+            cons(sym("target"), td1)
+          ]
+        )
+      );
+    }
+  }
+}
+
+/**
+ * CLI entrypoint compiling an x86-64 Android ACR source file to a relocatable ELF64 .o (tc-r15, epoll reactor,
+ * Bionic pthreads); --gc-size sets the executable's main nursery.
+ */
+/** @caps (!io !fs !try !jit) */
+export function xaAcrCompileX64ObjCli(): unknown {
+  const av = xaObjCliAfterDd(sysArgv());
+  const defaults = mapPut(mapPut(new Map(), "target", "x86-64-linux-android"), "lib-prefix", "");
+  const opts = xaObjCliParse(av, defaults);
+  const tgt = opts.get("target");
+  const outObj = opts.get("out-obj");
+  const filePath = opts.get("file");
+  const libP = al_bool((!(opts.get("lib") === null)));
+  const libPfx = opts.get("lib-prefix");
+  const o2 = al_bool((!(opts.get("o2") === null)));
+  const _chk1 = (
+    (stringp(outObj) && (al_len(outObj) > 0n))
+      ? true
+      : (() => { throw new Error("xa-acr-compile-x64-obj-cli: missing --out-obj <path.o>"); })()
+  );
+  const _chk2 = (
+    (stringp(filePath) && (al_len(filePath) > 0n))
+      ? true
+      : (() => { throw new Error("xa-acr-compile-x64-obj-cli: missing --file <path.aln>"); })()
+  );
+  const forms = xaObjReadFormsLoop([filePath], null);
+  const nurseryBytes = xaObjMainNurseryBytesTd(opts.get("gc-size"), xaTgtLookup(tgt));
+  const bytes = xaAcrCompileX64ObjTd(forms, tgt, o2, true, libP, libPfx, nurseryBytes);
+  xaObjWriteFile(outObj, bytes);
+  return outObj;
+}
+
 /** Compile user Alien forms with the preemptive ACR green-actor runtime at -O1 into a packed ELF64. */
 /** @caps (!jit !io !try) */
 export function xaAcrCompileElfPacked(forms: unknown): unknown {
@@ -719,8 +990,71 @@ export function xaAcrSelftestFrameGuard(): unknown {
 }
 
 /**
+ * True when normalized x86-64 IR contains a raw byte run starting with the GS segment prefix (0x65, the GS poll) or
+ * FSGSBASE, or a `syscall` right after `mov eax, n` for n in nums.
+ */
+// local
+function xaAcrX64IrBadAndroidP(ir: unknown, nums: unknown, prev: unknown): unknown {
+  if ((ir === null)) {
+    return null;
+  } else if (al_truthy((() => {
+    const ins = head(ir);
+    return (
+      al_bool((head(ins) === xaOpId("ascii"))) &&
+      (
+        stringp(nth(1n, ins)) &&
+        (
+          al_bool((al_len(nth(1n, ins)) > 0n)) &&
+          (
+            al_bool((al_at(nth(1n, ins), 0n) === 101n)) ||
+            (
+              al_bool((al_len(nth(1n, ins)) > 3n)) &&
+              (
+                al_bool((al_at(nth(1n, ins), 0n) === 243n)) &&
+                (al_bool((al_at(nth(1n, ins), 2n) === 15n)) && al_bool((al_at(nth(1n, ins), 3n) === 174n)))
+              )
+            )
+          )
+        )
+      )
+    );
+  })())) {
+    return true;
+  } else if (((head(head(ir)) === xaOpId("syscall")) &&
+    pairp(prev) &&
+    (head(prev) === xaOpId("mov-ri")) &&
+    al_equal(nth(1n, prev), 0n) &&
+    (!(member(nth(2n, prev), nums) === null)))) {
+    return true;
+  } else {
+    return xaAcrX64IrBadAndroidP(tail(ir), nums, head(ir));
+  }
+}
+
+/**
+ * Self-test the x86-64 Android (tc-r15) ACR manifest: it validates, its handwritten IR has zero %gs / FSGSBASE bytes
+ * and zero arch_prctl / clone / clone3 / io_uring / epoll_pwait2 syscalls, and the Linux manifest keeps the GS poll.
+ */
+/** @caps (!jit !io !try) */
+export function xaAcrSelftestX64Android(): unknown {
+  const man = xaAcrCFullManifestR15(true);
+  const vr = xaAcrValidateManifest(man);
+  const asmR15 = xaNormInsts(xaAcrManExtraAsmIr(man));
+  const asmLnx = xaNormInsts(xaAcrManExtraAsmIr(xaAcrCFullManifest()));
+  if ((!al_truthy(xaAcrOkP(vr)))) {
+    throw new Error(("acr-x64-android-selftest: manifest failed: " + tail(vr)));
+  } else if (al_truthy(xaAcrX64IrBadAndroidP(asmR15, [158n, 56n, 435n, 425n, 426n, 427n, 441n], null))) {
+    throw new Error("acr-x64-android-selftest: tc-r15 ACR IR touches %gs/FSGSBASE or issues a seccomp-blocked syscall");
+  } else if ((!(al_truthy(xaAcrX64IrBadAndroidP(asmLnx, [158n], null))))) {
+    throw new Error("acr-x64-android-selftest: Linux ACR IR lost its GS poll / ARCH_SET_GS fallback (detector broken)");
+  } else {
+    return "acr-x64-android-selftest ok (tc-r15 switch + poll, zero %gs / arch_prctl / blocked syscalls)";
+  }
+}
+
+/**
  * Run all ACR compiler self-tests (manifest validation, ASM signatures, runtime, dirty-io, reactor, pass,
- * par, green-stack frame-guard accounting, and opt-in soft-real-time QoS).
+ * par, green-stack frame-guard accounting, opt-in soft-real-time QoS, and the x86-64 Android tc-r15 manifest).
  */
 /** @caps (!jit !io !try) */
 export function xaAcrSelftestAll(): unknown {
@@ -742,6 +1076,8 @@ export function xaAcrSelftestAll(): unknown {
   const _8 = xaAcrCShowSelftest(r8);
   const r9 = xaAcrSelftestRtQos();
   const _9 = xaAcrCShowSelftest(r9);
-  return "acr-selftest-all ok (9/9)";
+  const r10 = xaAcrSelftestX64Android();
+  const _10 = xaAcrCShowSelftest(r10);
+  return "acr-selftest-all ok (10/10)";
 }
 

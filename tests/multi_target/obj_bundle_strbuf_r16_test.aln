@@ -1,0 +1,74 @@
+;;; Append to src/xa_compiler_all.aln and call xa-obj-bundle-r16-test.
+
+;; Fail immediately on the first encoding or compatibility mismatch.
+(def xa-obj-r16-check (name ok)
+  (if ok t (error (cat "obj-bundle-r16: " name))))
+
+;; Repeat an instruction or chunk to exercise the block boundary, including a trailing partial block.
+(def xa-obj-r16-repeat (n x tail)
+  (if (fx= n 0) tail (xa-obj-r16-repeat (fx- n 1) x (cons x tail))))
+
+;; Check every packed width, embedded NUL/non-UTF-8 bytes, and a large non-power-of-two zero run.
+(def xa-obj-r16-chunks ()
+  (let* ((w 72057594037927935)
+         (xs (list (xa-pk1 0) (xa-pk2 1 255) (xa-pk3 1 2 3) (xa-pk4 0 0 0 128)
+                   (xa-pk5 1 2 3 4 5) (xa-pk6 1 2 3 4 5 6)
+                   (fxor (fxshl 7 56) w) -8195 (bytes-u32 4294901888)))
+         (chunks (xa-obj-r16-repeat 1025 (xa-pk1 144) xs)))
+    (xa-obj-r16-check "chunks preserve exact bytes and order"
+      (equal (xa-obj-chunks-str (reverse chunks))
+             (bytes-concat (xa-obj-bytes-to-strs (xa-obj-unpack-chunks-loop chunks nil) nil))))
+    (xa-obj-r16-check "empty chunk stream" (equal (xa-obj-chunks-str nil) ""))))
+
+;; Exercise the x86-64 legacy, Linux, Android and COFF bundle paths with a call and a data pointer fixup.
+(def xa-obj-r16-x64 ()
+  (let* ((code '((0 "entry") (9 "extern_fn") (21)))
+         (data (list '(0 "blob") (list 48 (bytes-u32 2147483903)) '(51) '(46 -2) '(47 "entry")))
+         (globals '("entry"))
+         (exts '("extern_fn"))
+         (old (xa-emit-x64-obj-bundle code data 0 globals exts nil))
+         (elf (xa-emit-x64-obj-bundle-opts code data 0 globals exts (list (cons 'target (xa-tgt-lookup "x86-64-linux")))))
+         (android (xa-emit-x64-obj-bundle-opts code data 0 globals exts
+                    (list (cons 'target (xa-tgt-lookup "x86-64-linux-android")) '(tc-r15 . t))))
+         (win-opts '((tc-r15 . t) (win64 . t)))
+         (win-old (xa-emit-x64-obj-bundle-opts code data 0 globals exts win-opts))
+         (coff (xa-emit-x64-obj-bundle-opts code data 0 globals exts
+                 (cons (cons 'target (xa-tgt-lookup "x86-64-pc-windows-msvc")) win-opts))))
+    (xa-obj-r16-check "x64 flat and legacy ELF bytes match"
+      (and (pairp (xa-obj-b-text old)) (stringp (xa-obj-b-text elf)) (stringp (xa-obj-b-data elf))
+           (equal (xa-obj-elf-emit old) (xa-obj-elf-emit elf))))
+    (xa-obj-r16-check "x64 target options preserve raw section bytes"
+      (and (equal (xa-obj-b-text elf) (xa-obj-b-text android))
+           (equal (xa-obj-b-data elf) (xa-obj-b-data android))
+           (equal (xa-obj-b-text elf) (xa-obj-b-text coff))
+           (equal (xa-obj-b-data elf) (xa-obj-b-data coff))))
+    (xa-obj-r16-check "COFF output matches for list and flat sections"
+      (and (pairp (xa-obj-b-text win-old))
+           (equal (xa-obj-coff-emit win-old) (xa-obj-coff-emit coff))))))
+
+;; Build A64 text with a relocation pair and data with adjacent fixups after zero fill and alignment.
+(def xa-obj-r16-a64 ()
+  (let* ((code '((lbl "entry") (adrp-lbl 0 "data") (bl "extern_fn") (ret)))
+         (raw (bytes-u32 4278190335))
+         (data (list '(lbl "data") (list 'bytes raw) '(zeros 4097) '(align8)
+                     '(u64 18446744073709551615) '(addr "entry" 3) '(addr "extern_fn" -5)))
+         (b (xa-be-a64-emit-obj-bundle code data 0 '("entry") '("extern_fn")
+              (xa-tgt-lookup "aarch64-apple-darwin") nil))
+         (text (xa-obj-b-text b))
+         (payload (xa-obj-b-data b))
+         (old (xa-obj-mk-bundle "aarch64" "darwin" "macho64" nil "" 0 0
+                '(0 0 0 144 0 0 0 145 0 0 0 148 192 3 95 214)
+                (cons 255 (cons 0 (cons 0 (cons 255
+                  (xa-obj-r16-repeat 4100 0 (xa-obj-r16-repeat 8 255 (xa-obj-r16-repeat 16 0 nil))))))) 0
+                (xa-obj-b-trelocs b) (xa-obj-b-drelocs b) (xa-obj-b-locals b) (xa-obj-b-globals b) (xa-obj-b-exts b))))
+    (xa-obj-r16-check "AArch64 instructions, zero fill and relocations match legacy Mach-O"
+      (and (stringp text) (fx= (len text) 16) (stringp payload) (fx= (len payload) 4128)
+           (equal (xa-obj-macho-emit b) (xa-obj-macho-emit old))
+           (equal (xa-obj-elf-emit b) (xa-obj-elf-emit old))))))
+
+;; Run the format parity and binary chunk boundary regressions without external tools.
+(def xa-obj-bundle-r16-test ()
+  (xa-obj-r16-chunks)
+  (xa-obj-r16-x64)
+  (xa-obj-r16-a64)
+  "obj-bundle-r16 PASS")

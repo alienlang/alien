@@ -54,6 +54,17 @@
   ;; Frame of the current call path during the layout sweep: name, x offset where it opened and its self weight.
   (struct Open (name str) (start i64) (self i64))
 
+  ;; Sequential Result binder: each (var expr) binds the r/Ok payload of expr to var in order, and the first r/Err is
+  ;; returned as is; expands to the nested match forms it replaces.
+  (defmacro ok-let (bnds body)
+    (let ((go (lambda (self bs)
+                (if (null bs)
+                  body
+                  (list 'match (car (cdr (car bs)))
+                        (list (list 'r/Err 'ok-let-err) (list 'r/Err 'ok-let-err))
+                        (list (list 'r/Ok (car (car bs))) (self self (cdr bs))))))))
+      (go go bnds)))
+
   ;; ---------------------------------------------------------------------------
   ;; Byte and string helpers
   ;; ---------------------------------------------------------------------------
@@ -737,12 +748,10 @@
   (def- pj-entries ((xs (list JVal)) (idx i64) (unit str) (acc (list Row))) -> (r/Result (pair str (list Row)) str)
     (if (null xs)
       (r/Ok (cons unit acc))
-      (match (pj-entry (car xs) idx)
-        ((r/Err e) (r/Err e))
-        ((r/Ok p)
-         (if (and (fx> (len unit) 0) (not (equal unit (car p))))
-           (r/Err (cat "profile entry " (str idx) " mixes cycles and ns weights"))
-           (pj-entries (cdr xs) (fx+ idx 1) (car p) (cons (cdr p) acc)))))))
+      (ok-let ((p (pj-entry (car xs) idx)))
+        (if (and (fx> (len unit) 0) (not (equal unit (car p))))
+          (r/Err (cat "profile entry " (str idx) " mixes cycles and ns weights"))
+          (pj-entries (cdr xs) (fx+ idx 1) (car p) (cons (cdr p) acc))))))
 
   ;; Extracts (unit . rows) from one decoded {"profile":[...]} document.
   (def- pj-doc ((v JVal) (unit str) (acc (list Row))) -> (r/Result (pair str (list Row)) str)
@@ -808,10 +817,7 @@
       (r/Err fallback)
       (match (json-decode whole)
         ((r/Err e) (r/Err (cat "malformed profile JSON: " e)))
-        ((r/Ok v)
-         (match (pj-doc v "" nil)
-           ((r/Err e) (r/Err e))
-           ((r/Ok p) (pj-finish (car p) (cdr p) text 0)))))))
+        ((r/Ok v) (ok-let ((p (pj-doc v "" nil))) (pj-finish (car p) (cdr p) text 0))))))
 
   ;; Parses Alien --profile-json output: every valid {"profile":[...]} line (or the whole text, without --gc-stats
   ;; lines, when it is one pretty-printed document) is decoded and merged by function name; GC lines become counters.
@@ -855,12 +861,10 @@
 
   ;; Parses Alien --profile text output (PROFILE_TOP: section) into a flat profile.
   (def parse-profile-text ((text str)) -> (r/Result Profile str)
-    (match (pt-lines (split-lines text) 1 nil nil nil)
-      ((r/Err e) (r/Err e))
-      ((r/Ok rows)
-       (if (null rows)
-         (r/Err "profile is empty: was the program built with --profile?")
-         (r/Ok (flat-profile "alien-profile" "cycles" rows (parse-gc-stats text) (list (flat-note))))))))
+    (ok-let ((rows (pt-lines (split-lines text) 1 nil nil nil)))
+      (if (null rows)
+        (r/Err "profile is empty: was the program built with --profile?")
+        (r/Ok (flat-profile "alien-profile" "cycles" rows (parse-gc-stats text) (list (flat-note)))))))
 
   ;; Adds one decoded TRACE event (one call and its inclusive ns) to the per-function map.
   (def- tr-event ((v JVal) (no i64) (m (map str Row))) -> (r/Result (map str Row) str)
@@ -886,21 +890,16 @@
        (let ((line (car lines)))
          (match (json-decode (sub line 6 (len line)))
            ((r/Err e) (r/Err (cat "line " (str no) ": malformed TRACE event: " e)))
-           ((r/Ok v)
-            (match (tr-event v no m)
-              ((r/Err e) (r/Err e))
-              ((r/Ok m2) (tr-lines (cdr lines) (fx+ no 1) m2 (fx+ seen 1))))))))))
+           ((r/Ok v) (ok-let ((m2 (tr-event v no m))) (tr-lines (cdr lines) (fx+ no 1) m2 (fx+ seen 1)))))))))
 
   ;; Aggregates Alien --trace output (TRACE {"fn":..,"ns":..} per return) into exact call counts and inclusive ns.
   (def parse-trace ((text str)) -> (r/Result Profile str)
     (let (((m0 (map str Row)) (map)))
-      (match (tr-lines (split-lines text) 1 m0 0)
-        ((r/Err e) (r/Err e))
-        ((r/Ok p)
-         (if (fx= (cdr p) 0)
-           (r/Err "no TRACE events found (expected Alien --trace output)")
-           (r/Ok (flat-profile "alien-trace" "ns" (str-map-rows (map-keys (car p)) (car p) nil) (parse-gc-stats text)
-                   (list "trace profile: exact call counts; trace builds keep every frame, so recursion and loops count each nested level"))))))))
+      (ok-let ((p (tr-lines (split-lines text) 1 m0 0)))
+        (if (fx= (cdr p) 0)
+          (r/Err "no TRACE events found (expected Alien --trace output)")
+          (r/Ok (flat-profile "alien-trace" "ns" (str-map-rows (map-keys (car p)) (car p) nil) (parse-gc-stats text)
+                  (list "trace profile: exact call counts; trace builds keep every frame, so recursion and loops count each nested level")))))))
 
   ;; Most distinct GC counter names kept (the runtime prints six), so a crafted line with thousands of KEY=VALUE names
   ;; can neither make counter merging quadratic nor grow the list without bound.
@@ -949,14 +948,14 @@
   ;; Folded stacks and perf script
   ;; ---------------------------------------------------------------------------
 
-  ;; First k elements of xs.
-  (def- take-strs ((xs (list str)) (k i64) (acc (list str))) -> (list str)
-    (if (or (null xs) (fx<= k 0)) (reverse acc) (take-strs (cdr xs) (fx- k 1) (cons (car xs) acc))))
+  ;; First k elements of xs (frames, rows or diff triples), prepended onto acc in reverse and then put in order.
+  (def- (take-n a) ((xs (list a)) (k i64) (acc (list a))) -> (list a)
+    (if (or (null xs) (fx<= k 0)) (reverse acc) (take-n (cdr xs) (fx- k 1) (cons (car xs) acc))))
 
   ;; Caps a root-first frame list at 256 levels, folding deeper frames into one "[+N frames]" frame.
   (def- cap-depth ((frames (list str))) -> (list str)
     (let ((n (length frames)))
-      (if (fx<= n 256) frames (append (take-strs frames 255 nil) (list (cat "[+" (str (fx- n 255)) " frames]"))))))
+      (if (fx<= n 256) frames (append (take-n frames 255 nil) (list (cat "[+" (str (fx- n 255)) " frames]"))))))
 
   ;; Cleans every frame name.
   (def- clean-frames ((xs (list str)) (acc (list str))) -> (list str)
@@ -1032,9 +1031,8 @@
   ;; frames deeper than 256 levels fold into one "[+N frames]" frame, and --gc-stats lines are kept as GC counters.
   (def parse-folded ((text str)) -> (r/Result Profile str)
     (let (((m0 (map str i64)) (map)))
-      (match (fold-lines (split-lines text) 1 m0 0)
-        ((r/Err e) (r/Err e))
-        ((r/Ok m) (r/Ok (profile-with-gc (hier-profile "folded" "samples" m nil) (parse-gc-stats text)))))))
+      (ok-let ((m (fold-lines (split-lines text) 1 m0 0)))
+        (r/Ok (profile-with-gc (hier-profile "folded" "samples" m nil) (parse-gc-stats text))))))
 
   ;; Folded lines ("a;b;c 42") of call paths, writing ';' inside a frame name as ':'.
   (def- folded-lines ((ks (list str)) (m (map str i64)) (acc (list str))) -> (list str)
@@ -1250,10 +1248,6 @@
   ;; Text and JSON reports
   ;; ---------------------------------------------------------------------------
 
-  ;; First k rows.
-  (def- take-rows ((xs (list Row)) (k i64) (acc (list Row))) -> (list Row)
-    (if (or (null xs) (fx<= k 0)) (reverse acc) (take-rows (cdr xs) (fx- k 1) (cons (car xs) acc))))
-
   ;; Count text, or "-" when unknown.
   (def- num-or-dash ((v i64)) -> str
     (if (fx< v 0) "-" (fmt-num v)))
@@ -1278,7 +1272,7 @@
   ;; weight (as % of the hottest row) for flat ones.
   (def top-table ((p Profile) (n i64)) -> str
     (let* ((total (profile-total p))
-           (rows (take-rows (profile-rows p) n nil))
+           (rows (take-n (profile-rows p) n nil))
            (hier (profile-hier p))
            (unit (profile-unit p))
            (head (if hier
@@ -1347,7 +1341,7 @@
       (cat "{\"tool\":\"alien-flamegraph\",\"ok\":true,\"mode\":\"profile\",\"source\":" (json-str (profile-src p))
            ",\"unit\":" (json-str (profile-unit p)) ",\"hierarchical\":" (if (profile-hier p) "true" "false")
            ",\"total\":" (str total) ",\"functions\":" (str (frame-count p)) ",\"top\":["
-           (string-join (rows-json (take-rows (profile-rows p) n nil) 1 total nil) ",") "],\"gc\":{"
+           (string-join (rows-json (take-n (profile-rows p) n nil) 1 total nil) ",") "],\"gc\":{"
            (string-join (gc-json (profile-gc p) nil) ",") "},\"notes\":" (strs-json (profile-notes p) nil)
            (string-join (extra-json extra nil) "") "}")))
 
@@ -1428,10 +1422,6 @@
                         "  " (at x 0))))
         (diff-lines (cdr xs) (fx+ i 1) (cons line acc)))))
 
-  ;; First k diff triples.
-  (def- take-diffs ((xs (list (tuple str i64 i64))) (k i64) (acc (list (tuple str i64 i64)))) -> (list (tuple str i64 i64))
-    (if (or (null xs) (fx<= k 0)) (reverse acc) (take-diffs (cdr xs) (fx- k 1) (cons (car xs) acc))))
-
   ;; Why two profiles cannot be diffed ("" when they can): deltas subtract weights, so both sides need the same unit
   ;; (cycles, ns or samples); a flat profile's inclusive cycles never compare with a sampled flamegraph's samples.
   (def diff-mismatch ((pa Profile) (pb Profile)) -> str
@@ -1443,7 +1433,7 @@
   ;; Terminal table of the n largest per-function changes between two profiles (after minus before).
   (def diff-table ((pa Profile) (pb Profile) (n i64) (normalize bool)) -> str
     (let* ((use-self (and (profile-hier pa) (profile-hier pb)))
-           (rows (take-diffs (diff-rows pa pb normalize) n nil))
+           (rows (take-n (diff-rows pa pb normalize) n nil))
            (metric (cat (if use-self "self " "inclusive ") (profile-unit pb)))
            (head (cat "Top " (str (length rows)) " changes in " metric " (after - before"
                       (if normalize "; before scaled to the after total" "") "): before total "
@@ -1470,7 +1460,7 @@
          ",\"after_source\":" (json-str (profile-src pb)) ",\"unit\":" (json-str (profile-unit pb))
          ",\"normalized\":" (if normalize "true" "false") ",\"before_total\":" (str (profile-total pa))
          ",\"after_total\":" (str (profile-total pb)) ",\"changes\":["
-         (string-join (diffs-json (take-diffs (diff-rows pa pb normalize) n nil) nil) ",") "]"
+         (string-join (diffs-json (take-n (diff-rows pa pb normalize) n nil) nil) ",") "]"
          (string-join (extra-json extra nil) "") "}"))
 
   ;; ---------------------------------------------------------------------------
@@ -1559,12 +1549,8 @@
   (def- cum-loop ((ks (list str)) (m (map str i64)) (acc i64) (out (list i64))) -> (list i64)
     (if (null ks) (reverse (cons acc out)) (cum-loop (cdr ks) m (fx+ acc (get-or m (car ks) 0)) (cons acc out))))
 
-  ;; Vector of strings.
-  (def- strs-vec ((xs (list str))) -> (vec str)
-    (apply vec xs))
-
-  ;; Vector of integers.
-  (def- ints-vec ((xs (list i64))) -> (vec i64)
+  ;; Vector of the list's elements (layout keys, cumulative weights and symbol table entries).
+  (def- (list-to-vec a) ((xs (list a))) -> (vec a)
     (apply vec xs))
 
   ;; ---------------------------------------------------------------------------
@@ -1806,7 +1792,7 @@
 
   ;; Hotspot chart SVG of a flat profile (no call stacks), one bar per function.
   (def- flat-svg ((p Profile) (title str) (subtitle str) (width i64) (extra (list str))) -> str
-    (let* ((rows (take-rows (profile-rows p) 200 nil))
+    (let* ((rows (take-n (profile-rows p) 200 nil))
            (g (bar-geom width))
            (foot (append (profile-notes p) (cons (gc-summary (profile-gc p)) extra)))
            (body-end (fx+ 64 (fx* 22 (length rows))))
@@ -1840,7 +1826,7 @@
   ;; render-svg at an already clamped width.
   (def- render-svg-w ((p Profile) (title str) (width i64) (js bool) (extra (list str))) -> str
     (if (profile-hier p)
-      (flame-svg p title (subtitle-of p js) width js nil (strs-vec nil) (ints-vec (list 0)) 0 0 extra)
+      (flame-svg p title (subtitle-of p js) width js nil (list-to-vec nil) (list-to-vec (list 0)) 0 0 extra)
       (flat-svg p title (subtitle-of p nil) width extra)))
 
   ;; Paired before (dashed outline) and after (delta-colored) bars for the largest changes.
@@ -1882,9 +1868,9 @@
              (sub0 (cat "differential: " (profile-src pa) " -> " (profile-src pb) " | before " (fmt-num (profile-total pa))
                         ", after " (fmt-num (profile-total pb)) " " (profile-unit pb)
                         (if normalize " | before scaled to the after total" "") " | red grew, green shrank")))
-        (flame-svg pb title sub0 width js t (strs-vec bks) (ints-vec (cum-loop bks (profile-stacks pa) 0 nil))
+        (flame-svg pb title sub0 width js t (list-to-vec bks) (list-to-vec (cum-loop bks (profile-stacks pa) 0 nil))
           (if normalize (profile-total pb) 1) (if normalize (profile-total pa) 0) extra))
-      (let* ((xs (take-diffs (diff-rows pa pb normalize) 60 nil))
+      (let* ((xs (take-n (diff-rows pa pb normalize) 60 nil))
              (g (bar-geom width))
              (body-end (fx+ 64 (fx* 22 (length xs))))
              (foot (cons "dashed outline: before, filled bar: after (red grew, green shrank)" extra))
@@ -2193,18 +2179,16 @@
           ((equal a "--")
            (if (equal (opts-mode o) "run") (cli-finish (opts-with-prog o rest)) (r/Err "'--' is only valid after --run")))
           ((and (fx> eqp 0) (value-opt-p k))
-           (match (apply-value o k (sub a (fx+ eqp 1) (len a))) ((r/Err e) (r/Err e)) ((r/Ok o2) (cli-loop rest o2))))
+           (ok-let ((o2 (apply-value o k (sub a (fx+ eqp 1) (len a))))) (cli-loop rest o2)))
           ((value-opt-p a)
            (if (null rest)
              (r/Err (cat "missing value for " a))
-             (match (apply-value o a (car rest)) ((r/Err e) (r/Err e)) ((r/Ok o2) (cli-loop (cdr rest) o2)))))
+             (ok-let ((o2 (apply-value o a (car rest)))) (cli-loop (cdr rest) o2))))
           ((equal a "--diff")
            (if (or (null rest) (null (cdr rest)))
              (r/Err "--diff needs BEFORE and AFTER files")
-             (match (set-mode o "diff" (list (car rest) (car (cdr rest))))
-               ((r/Err e) (r/Err e))
-               ((r/Ok o2) (cli-loop (cdr (cdr rest)) o2)))))
-          ((equal a "--run") (match (set-mode o "run" nil) ((r/Err e) (r/Err e)) ((r/Ok o2) (cli-loop rest o2))))
+             (ok-let ((o2 (set-mode o "diff" (list (car rest) (car (cdr rest)))))) (cli-loop (cdr (cdr rest)) o2))))
+          ((equal a "--run") (ok-let ((o2 (set-mode o "run" nil))) (cli-loop rest o2)))
           ((equal a "--json") (cli-loop rest (opts-with-json o t)))
           ((equal a "--normalize") (cli-loop rest (opts-with-normalize o t)))
           ((equal a "--no-js") (cli-loop rest (opts-with-js o nil)))
@@ -2353,10 +2337,6 @@
   ;; Converts sorted symbol map keys into a (start . name) vector.
   (def- sym-vec ((ks (list i64)) (m (map i64 str)) (acc (list (pair i64 str)))) -> (vec (pair i64 str))
     (if (null ks) (list-to-vec (reverse acc)) (sym-vec (cdr ks) m (cons (cons (car ks) (get-or m (car ks) "")) acc))))
-
-  ;; Vector of the list's elements.
-  (def- list-to-vec ((xs (list (pair i64 str)))) -> (vec (pair i64 str))
-    (apply vec xs))
 
   ;; Symbol table of a static Alien ELF64 image: user functions from its BTBL backtrace and export tables (the
   ;; same tables runtime backtraces use), sorted by start address, with "" marking runtime or non-user code.

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 598 fns, 0 structs | 236 effectful]
+# [Alien pure view (python) | 597 fns, 0 structs | 236 effectful]
 # effects: sys-exec=65, io=3
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -2318,7 +2318,11 @@ def xac_compiler_modules() -> XacStrList:
         "xa_be_x64.aln",
         "xa_be_a64.aln",
         "xa_be_wasm.aln",
-        "xa_comp_analysis.aln",
+        "xa_comp_mac.aln",
+        "xa_comp_traits.aln",
+        "xa_comp_types.aln",
+        "xa_comp_o2.aln",
+        "xa_comp_caps.aln",
         "xa_comp_mod.aln",
         "xa_acr_driver.aln",
         "xa_acr_x64_switch.aln",
@@ -4294,21 +4298,27 @@ def xac_run_built(opts: XacOpts, bin_path: str, tmp_bin: bool, used_backend: str
                 xac_safe_unlink(bin_path)
             return nrc
 
-# Compiler argv for an Apple --acr object: the AArch64 ACR object compiler (Mach-O, kqueue reactor, machine-level
-# pthread trampoline). iOS targets always build a library, like the stock object path.
+# Check whether --acr builds a relocatable object for the selected target (Apple Mach-O or Android ELF64).
+def xac_acr_obj_target_p(opts: XacOpts) -> bool:
+    return al_or(xac_apple_target_p(opts), lambda: xac_android_target_p(opts))
+
+# Object format named in --acr object diagnostics ("a Mach-O" on Apple, "an ELF64" on Android).
+def xac_acr_obj_kind(opts: XacOpts) -> str:
+    if al_truthy(xac_apple_target_p(opts)):
+        return "a Mach-O"
+    else:
+        return "an ELF64"
+
+# Compiler argv for an Apple or Android --acr object: the AArch64 ACR object compiler (Mach-O with the kqueue reactor on
+# Apple, ELF64 with the Linux epoll reactor and Bionic pthreads on aarch64-linux-android) or the tc-r15 x86-64 ACR
+# object compiler (x86-64-linux-android). iOS targets always build a library, like the stock object path.
 def xac_apple_acr_obj_argv(opts: XacOpts, compiler: str, obj_path: str) -> XacStrList:
-    r0 = reverse(
-        [
-            compiler,
-            "--call",
-            "xa-acr-compile-a64-obj-cli",
-            "--",
-            "--target",
-            xac_target_name(opts),
-            "--out-obj",
-            obj_path
-        ]
+    entry = (
+        "xa-acr-compile-x64-obj-cli"
+        if al_equal(xac_target_name(opts), "x86-64-linux-android")
+        else "xa-acr-compile-a64-obj-cli"
     )
+    r0 = reverse([compiler, "--call", entry, "--", "--target", xac_target_name(opts), "--out-obj", obj_path])
     r1 = xac_push_opt_flag(r0, "--lib", xac_effective_lib_p(opts))
     r2 = xac_push_opt_kv(r1, "--lib-prefix", opts.get("lib-prefix"))
     r2a = xac_push_opt_kv(r2, "--gc-size", opts.get("gc-size"))
@@ -4318,7 +4328,7 @@ def xac_apple_acr_obj_argv(opts: XacOpts, compiler: str, obj_path: str) -> XacSt
 
 # Build deterministic compiler argv for --out-obj compilation (and --link-* temp object emission).
 def xac_obj_compile_argv(opts: XacOpts, compiler: str, obj_path: str) -> XacStrList:
-    if (al_truthy(opts.get("acr")) and al_truthy(xac_apple_target_p(opts))):
+    if (al_truthy(opts.get("acr")) and al_truthy(xac_acr_obj_target_p(opts))):
         return xac_apple_acr_obj_argv(opts, compiler, obj_path)
     else:
         return xac_stock_obj_compile_argv(opts, compiler, obj_path)
@@ -8887,9 +8897,11 @@ def xac_prune_def_name(f: Any) -> Any:
     else:
         return None
 
-# Check whether a def carries a parameter/return refinement or requires/ensures/decreases clause under tmap.
-# Uses xac-ret-has-refinement-p so compound return types like (? (list i64)) remain prunable.
-def xac_prune_maybe_contract_with(f: Any, tmap: XacStrIntMap) -> bool:
+# Conservative test: could a def carry any contract (parameter refinement, return refinement, or a
+# requires/ensures/decreases clause)? Such defs are never pruned. The return check deliberately consults no user
+# type map: the compiler's splitter treats a `(type ...)` alias head, or a type its scope cannot see, as a
+# refinement head, so only builtin heads like `(? (list i64))` or `(tuple ...)` are ever judged contract-free.
+def xac_prune_maybe_contract_p(f: Any) -> bool:
     after = tail(tail(tail(f)))
     res_tp = xac_hdr_result_tparam_p(head(tail(f)))
     return al_or(
@@ -8897,7 +8909,7 @@ def xac_prune_maybe_contract_with(f: Any, tmap: XacStrIntMap) -> bool:
         lambda: al_or(
             (
                 (
-                    (xac_ret_has_refinement_p(head(tail(after)), tmap, res_tp) if pairp(tail(after)) else None)
+                    (xac_ret_has_refinement_p(head(tail(after)), {}, res_tp) if pairp(tail(after)) else None)
                     if al_truthy(xac_arrow_sym_p(head(after)))
                     else None
                 )
@@ -8912,57 +8924,36 @@ def xac_prune_maybe_contract_with(f: Any, tmap: XacStrIntMap) -> bool:
         )
     )
 
-# Check whether a def may carry any contract using no extra user type map.
-def xac_prune_maybe_contract_p(f: Any) -> bool:
-    return xac_prune_maybe_contract_with(f, {})
-
-# Is a module-body form a prunable candidate (a contract-free def under the module's active type map)?
-def xac_prune_candidate_with(f: Any, tmap: XacStrIntMap) -> bool:
-    return (
-        al_bool((not (xac_prune_def_name(f) is None))) and
-        al_bool((not al_truthy(xac_prune_maybe_contract_with(f, tmap))))
-    )
-
 # Is a module-body form a prunable candidate (a contract-free def)?
 def xac_prune_candidate_p(f: Any) -> bool:
-    return xac_prune_candidate_with(f, {})
-
-# Build the initial type map for a module body by binding the module's own declared types unqualified.
-def xac_prune_mod_tmap(mname: str, base_tmap: XacStrIntMap, mtyps: XacModTypeMap) -> XacStrIntMap:
-    mt = mtyps.get(mname)
-    if (mt is None):
-        return base_tmap
-    else:
-        return xac_bind_imported_tkeys(map_keys(mt), mname, None, True, base_tmap)
+    return (
+        al_bool((not (xac_prune_def_name(f) is None))) and
+        al_bool((not al_truthy(xac_prune_maybe_contract_p(f))))
+    )
 
 # Split top-level forms into (candidates . roots): candidates are contract-free defs directly inside
 # (module ...) forms; roots are every other form (module export lists excluded).
-def xac_prune_split_loop(forms: list[Any], cands: list[Any], roots: list[Any], base_tmap: XacStrIntMap, mtyps: XacModTypeMap) -> tuple[list[Any], list[Any]]:
+def xac_prune_split_loop(forms: list[Any], cands: list[Any], roots: list[Any]) -> tuple[list[Any], list[Any]]:
     if (forms is None):
         return cons(cands, roots)
     else:
         f = head(forms)
-        if (pairp(f) and al_eq(head(f), sym("module")) and pairp(tail(f)) and symbolp(head(tail(f)))):
-            mname = string_downcase(str(head(tail(f))))
-            mod_t = xac_prune_mod_tmap(mname, base_tmap, mtyps)
-            sub = xac_prune_split_body(tail(tail(f)), cands, roots, mname, mod_t, mtyps)
-            return xac_prune_split_loop(tail(forms), head(sub), tail(sub), base_tmap, mtyps)
+        if (pairp(f) and al_eq(head(f), sym("module")) and pairp(tail(f))):
+            sub = xac_prune_split_body(tail(tail(f)), cands, roots)
+            return xac_prune_split_loop(tail(forms), head(sub), tail(sub))
         else:
-            return xac_prune_split_loop(tail(forms), cands, cons(f, roots), base_tmap, mtyps)
+            return xac_prune_split_loop(tail(forms), cands, cons(f, roots))
 
-# Classify the forms of one module body for xac-prune-split-loop, tracking module-local imports in tmap.
-def xac_prune_split_body(body: Any, cands: list[Any], roots: list[Any], mname: str, tmap: XacStrIntMap, mtyps: XacModTypeMap) -> tuple[list[Any], list[Any]]:
+# Classify the forms of one module body for xac-prune-split-loop.
+def xac_prune_split_body(body: Any, cands: list[Any], roots: list[Any]) -> tuple[list[Any], list[Any]]:
     if (not pairp(body)):
         return cons(cands, roots)
-    elif (pairp(head(body)) and al_eq(head(head(body)), sym("import"))):
-        nt = xac_apply_imp_types(head(body), mname, tmap, {}, mtyps)
-        return xac_prune_split_body(tail(body), cands, cons(head(body), roots), mname, nt, mtyps)
-    elif al_truthy(xac_prune_candidate_with(head(body), tmap)):
-        return xac_prune_split_body(tail(body), cons(head(body), cands), roots, mname, tmap, mtyps)
+    elif al_truthy(xac_prune_candidate_p(head(body))):
+        return xac_prune_split_body(tail(body), cons(head(body), cands), roots)
     elif (pairp(head(body)) and al_eq(head(head(body)), sym("export"))):
-        return xac_prune_split_body(tail(body), cands, roots, mname, tmap, mtyps)
+        return xac_prune_split_body(tail(body), cands, roots)
     else:
-        return xac_prune_split_body(tail(body), cands, cons(head(body), roots), mname, tmap, mtyps)
+        return xac_prune_split_body(tail(body), cands, cons(head(body), roots))
 
 # One pass of the reachability fixpoint over indexed candidates: keep (and scan) every candidate whose base
 # name is referenced. Returns (changed kept-ids names).
@@ -9003,43 +8994,31 @@ def xac_prune_export_syms(xs: Any, dropped: XacStrSet, acc: list[Any]) -> list[A
         return xac_prune_export_syms(tail(xs), dropped, cons(head(xs), acc))
 
 # Rewrite one module body, dropping pruned candidate defs and their export entries.
-def xac_prune_body(body: Any, kept: XacStrSet, dropped: XacStrSet, acc: list[Any], mname: str, tmap: XacStrIntMap, mtyps: XacModTypeMap) -> list[Any]:
+def xac_prune_body(body: Any, kept: XacStrSet, dropped: XacStrSet, acc: list[Any]) -> list[Any]:
     if (not pairp(body)):
         return reverse(acc)
-    elif (pairp(head(body)) and al_eq(head(head(body)), sym("import"))):
-        nt = xac_apply_imp_types(head(body), mname, tmap, {}, mtyps)
-        return xac_prune_body(tail(body), kept, dropped, cons(head(body), acc), mname, nt, mtyps)
-    elif (al_truthy(xac_prune_candidate_with(head(body), tmap)) and
+    elif (al_truthy(xac_prune_candidate_p(head(body))) and
         (not (xac_prune_def_name(head(body)) in kept))):
-        return xac_prune_body(tail(body), kept, dropped, acc, mname, tmap, mtyps)
+        return xac_prune_body(tail(body), kept, dropped, acc)
     elif (pairp(head(body)) and al_eq(head(head(body)), sym("export"))):
-        return xac_prune_body(tail(body), kept, dropped, cons(cons(sym("export"), xac_prune_export_syms(tail(head(body)), dropped, None)), acc), mname, tmap, mtyps)
+        return xac_prune_body(tail(body), kept, dropped, cons(cons(sym("export"), xac_prune_export_syms(tail(head(body)), dropped, None)), acc))
     else:
-        return xac_prune_body(tail(body), kept, dropped, cons(head(body), acc), mname, tmap, mtyps)
+        return xac_prune_body(tail(body), kept, dropped, cons(head(body), acc))
 
 # Rewrite top-level forms with every module body pruned.
-def xac_prune_forms_loop(forms: list[Any], kept: XacStrSet, dropped: XacStrSet, acc: list[Any], base_tmap: XacStrIntMap, mtyps: XacModTypeMap) -> list[Any]:
+def xac_prune_forms_loop(forms: list[Any], kept: XacStrSet, dropped: XacStrSet, acc: list[Any]) -> list[Any]:
     if (forms is None):
         return reverse(acc)
     else:
         f = head(forms)
         return xac_prune_forms_loop(tail(forms), kept, dropped, cons(
             (
-                (
-                    lambda mname:
-                        (
-                            lambda mod_t:
-                                cons(
-                                    sym("module"),
-                                    cons(head(tail(f)), xac_prune_body(tail(tail(f)), kept, dropped, None, mname, mod_t, mtyps))
-                                )
-                        )(xac_prune_mod_tmap(mname, base_tmap, mtyps))
-                )(string_downcase(str(head(tail(f)))))
-                if (pairp(f) and al_eq(head(f), sym("module")) and pairp(tail(f)) and symbolp(head(tail(f))))
+                cons(sym("module"), cons(head(tail(f)), xac_prune_body(tail(tail(f)), kept, dropped, None)))
+                if (pairp(f) and al_eq(head(f), sym("module")) and pairp(tail(f)))
                 else f
             ),
             acc
-        ), base_tmap, mtyps)
+        ))
 
 # Names of pruned (unreachable) candidates that no kept candidate shares a base name with.
 def xac_prune_dropped(names: list[str], kept: XacStrSet, acc: XacStrSet) -> XacStrSet:
@@ -9052,10 +9031,7 @@ def xac_prune_dropped(names: list[str], kept: XacStrSet, acc: XacStrSet) -> XacS
 
 # Prune a parsed program: returns (cons pruned-forms dropped-count).
 def xac_prune_verify_forms(forms: list[Any]) -> tuple[list[Any], int]:
-    st = xac_collect_mod_tdecls_state(forms, None, {}, {})
-    base_t = head(st)
-    mtyps = tail(st)
-    sp = xac_prune_split_loop(forms, None, None, base_t, mtyps)
+    sp = xac_prune_split_loop(forms, None, None)
     cands = head(sp)
     names0 = xac_prune_scan_syms(tail(sp), {})
     kept = xac_prune_fix(cands, {}, names0)
@@ -9063,7 +9039,7 @@ def xac_prune_verify_forms(forms: list[Any]) -> tuple[list[Any], int]:
     if (map_keys(dropped) is None):
         return cons(forms, 0)
     else:
-        return cons(xac_prune_forms_loop(forms, kept, dropped, None, base_t, mtyps), al_len(map_keys(dropped)))
+        return cons(xac_prune_forms_loop(forms, kept, dropped, None), al_len(map_keys(dropped)))
 
 # Write the pruned extractor input next to `src` (or return `src` unchanged when nothing is pruned),
 # failing closed unless the pruned program round-trips through the reader.
@@ -11008,24 +10984,24 @@ def xac_acr_conflict_err(opts: XacOpts) -> Any:
             return cons("cli", "--no-actor-fastpath requires --acr (or --runtime acr)")
         else:
             return None
-    elif (al_truthy(xac_apple_target_p(opts)) and (not al_truthy(xac_obj_mode_p(opts)))):
+    elif (al_truthy(xac_acr_obj_target_p(opts)) and (not al_truthy(xac_obj_mode_p(opts)))):
         return cons(
             "compile",
-            ("--acr on " + opts.get("target") + " builds a Mach-O object: use --out-obj (or --link-*)")
+            ("--acr on " + opts.get("target") + " builds " + xac_acr_obj_kind(opts) + " object: use --out-obj (or --link-*)")
         )
-    elif (al_truthy(xac_apple_target_p(opts)) and
+    elif (al_truthy(xac_acr_obj_target_p(opts)) and
         (al_truthy(opts.get("acr-coop")) or al_truthy(opts.get("acr-rt-qos")))):
         return cons(
             "compile",
             ("--acr-coop and --acr-rt-qos are not supported for " + opts.get("target") + " ACR objects")
         )
-    elif (al_truthy(xac_apple_target_p(opts)) and
+    elif (al_truthy(xac_acr_obj_target_p(opts)) and
         ((not (opts.get("acr-workers") is None)) or al_truthy(opts.get("no-actor-fastpath")))):
         return cons(
             "cli",
             "--acr-workers / --no-actor-fastpath apply to --acr runs; set ALIEN_ACR_WORKERS in the host process"
         )
-    elif (al_truthy(xac_apple_target_p(opts)) and
+    elif (al_truthy(xac_acr_obj_target_p(opts)) and
         ((not (opts.get("manifest") is None)) or
             (not (opts.get("emit-header") is None)) or
             (not (opts.get("emit-modulemap") is None)) or
@@ -11035,18 +11011,18 @@ def xac_acr_conflict_err(opts: XacOpts) -> Any:
             "compile",
             ("--acr on " + opts.get("target") + " supports only --file, --lib, --lib-prefix, --gc-size and -O2 (emit headers with a stock" + " --out-obj build)")
         )
-    elif (al_truthy(xac_apple_target_p(opts)) and
+    elif (al_truthy(xac_acr_obj_target_p(opts)) and
         (al_truthy(opts.get("strict-types")) or al_truthy(opts.get("no-typecheck")))):
         return cons(
             "compile",
             ("--acr on " + opts.get("target") + " does not support --strict-types or --no-typecheck")
         )
-    elif ((not al_truthy(xac_apple_target_p(opts))) and (not al_truthy(xac_elf_exe_target_p(opts)))):
+    elif ((not al_truthy(xac_acr_obj_target_p(opts))) and (not al_truthy(xac_elf_exe_target_p(opts)))):
         return cons(
             "compile",
-            ("--acr is not supported on " + opts.get("target") + " (ACR targets: x86-64-linux, aarch64-linux, and Apple --out-obj objects)")
+            ("--acr is not supported on " + opts.get("target") + " (ACR targets: x86-64-linux, aarch64-linux, and Apple / Android --out-obj objects)")
         )
-    elif ((not al_truthy(xac_apple_target_p(opts))) and
+    elif ((not al_truthy(xac_acr_obj_target_p(opts))) and
         (al_truthy(xac_obj_mode_p(opts)) or al_truthy(opts.get("lib")))):
         return cons("compile", "--acr can only be used with ELF compilation (--file or --aln-manifest)")
     elif (al_truthy(opts.get("acr-coop")) and al_truthy(opts.get("o2"))):

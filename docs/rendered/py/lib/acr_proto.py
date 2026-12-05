@@ -2,6 +2,12 @@
 from __future__ import annotations
 from dataclasses import dataclass
 # Alien semantics helpers used below
+class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
+    __slots__ = ("name",)
+    def __init__(self, name): self.name = name
+    def __repr__(self): return self.name
+_al_syms = {}
+def sym(s): return _al_syms.setdefault(s, _AlSym(s))
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
 def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
@@ -144,28 +150,56 @@ def acr_proto__encode_varint_pos_loop(n: int, acc: list[str]) -> str:
     else:
         return acr_proto__encode_varint_pos_loop((n >> 7), cons(acr_proto__byte_str(((n & 127) | 128)), acc))
 
+# Emit a little-endian word of at most five varint bytes. Fold from the top byte down
+# to keep the existing hot path's XOR association and register use.
+# macro
+def acr_proto__varint_word(value, first, width, terminal):
+    last = (width - 1)
+    fold = (lambda self, i, acc: (
+        acc
+        if (i < 0)
+        else (
+            lambda shift:
+                (
+                    lambda bits:
+                        (
+                            lambda group:
+                                (
+                                    lambda part:
+                                        self(self, (i - 1), (part if al_num_eq(i, last) else [sym("fxor"), part, acc]))
+                                )((group if al_num_eq(i, 0) else [sym("fxshl"), group, (8 * i)]))
+                        )((
+                                bits
+                                if (al_truthy(terminal) and al_num_eq(i, last))
+                                else [sym("fxor"), [sym("fxand"), bits, 127], 128]
+                            ))
+                )((value if al_num_eq(shift, 0) else [sym("fxshr"), value, shift]))
+        )((7 * (first + i)))
+    ))
+    return fold(fold, last, None)
+
 # Fast-path base-128 varint encoder for non-negative 61-bit integers (1-2 allocations for 1..5 bytes).
 # local
 def acr_proto__encode_varint_pos(n: int) -> str:
     if (n < 128):
         return bytes_byte(n)
     elif (n < 16384):
-        return al_sub((bytes_u32((((n & 127) | 128) | al_wrap(((n >> 7) << 8))))), 0, 2)
+        return al_sub((bytes_u32(acr_proto__varint_word(n, 0, 2, True))), 0, 2)
     elif (n < 2097152):
-        return al_sub((bytes_u32((((n & 127) | 128) | (al_wrap(((((n >> 7) & 127) | 128) << 8)) | al_wrap(((n >> 14) << 16)))))), 0, 3)
+        return al_sub((bytes_u32(acr_proto__varint_word(n, 0, 3, True))), 0, 3)
     elif (n < 268435456):
-        return bytes_u32((((n & 127) | 128) | (al_wrap(((((n >> 7) & 127) | 128) << 8)) | (al_wrap(((((n >> 14) & 127) | 128) << 16)) | al_wrap(((n >> 21) << 24))))))
+        return bytes_u32(acr_proto__varint_word(n, 0, 4, True))
     elif (n < 34359738368):
-        return al_sub((bytes_u64((((n & 127) | 128) | (al_wrap(((((n >> 7) & 127) | 128) << 8)) | (al_wrap(((((n >> 14) & 127) | 128) << 16)) | (al_wrap(((((n >> 21) & 127) | 128) << 24)) | al_wrap(((n >> 28) << 32)))))))), 0, 5)
+        return al_sub((bytes_u64(acr_proto__varint_word(n, 0, 5, True))), 0, 5)
     else:
         return acr_proto__encode_varint_pos_loop(n, None)
 
 # Encode a negative 61-bit signed integer as a canonical 10-byte 64-bit two's-complement varint.
 # local
 def acr_proto__encode_varint_neg(n: int) -> str:
-    w0 = (((n & 127) | 128) | (al_wrap(((((n >> 7) & 127) | 128) << 8)) | (al_wrap(((((n >> 14) & 127) | 128) << 16)) | al_wrap(((((n >> 21) & 127) | 128) << 24)))))
-    w1 = ((((n >> 28) & 127) | 128) | (al_wrap(((((n >> 35) & 127) | 128) << 8)) | (al_wrap(((((n >> 42) & 127) | 128) << 16)) | al_wrap(((((n >> 49) & 127) | 128) << 24)))))
-    return (bytes_u32(w0) + bytes_u32(w1) + bytes_byte((((n >> 56) & 127) | 128)) + bytes_byte(1))
+    w0 = acr_proto__varint_word(n, 0, 4, None)
+    w1 = acr_proto__varint_word(n, 4, 4, None)
+    return (bytes_u32(w0) + bytes_u32(w1) + bytes_byte(acr_proto__varint_word(n, 8, 1, None)) + bytes_byte(1))
 
 # Encode a 64-bit unsigned (hi, lo) with hi > 0 into base-128 varint bytes without ProtoU64 allocs.
 # local
@@ -671,24 +705,14 @@ def acr_proto__pack_varints(xs: list[int], cnt: int, nbytes: int, acc: list[str]
         else:
             return acr_proto__pack_varints(tail(xs), al_wrap((cnt + 1)), next_bytes, cons(chunk, acc))
 
+# Emit a packed field encoder body, validating the field number before eliding an empty payload.
+# macro
+def acr_proto__packed_field(num, xs, payload_expr):
+    return [sym("match"), [sym("proto-encode-tag"), num, 2], [[sym("err"), sym("e")], [sym("err"), sym("e")]], [[sym("ok"), sym("tag")], [sym("if"), [sym("null"), xs], [sym("ok"), ""], [sym("match"), payload_expr, [[sym("err"), sym("e")], [sym("err"), sym("e")]], [[sym("ok"), sym("payload")], [sym("ok"), [sym("cat"), sym("tag"), [sym("encode-varint-pos"), [sym("len"), sym("payload")]], sym("payload")]]]]]]]
+
 # Encode a packed repeated varint field with field number num (always validating num).
 def acr_proto__proto_encode_packed_varint(num: int, xs: list[int]) -> Result[str, str]:
-    __xar_m = acr_proto__proto_encode_tag(num, 2)
-    if False:
-        return err(e)
-    elif False:
-        if (xs is None):
-            return ok("")
-        else:
-            __xar_m_2 = acr_proto__pack_varints(xs, 0, 0, None)
-            if False:
-                return err(e)
-            elif False:
-                return ok((tag + acr_proto__encode_varint_pos(al_len(payload)) + payload))
-            else:
-                return None
-    else:
-        return None
+    return acr_proto__packed_field(num, xs, acr_proto__pack_varints(xs, 0, 0, None))
 
 # Decode packed repeated varints from a length-delimited byte slice with 1-2 byte fast path.
 # local
@@ -742,22 +766,7 @@ def acr_proto__pack_sint64s(xs: list[int], cnt: int, nbytes: int, acc: list[str]
 
 # Encode a packed repeated sint64 field with field number num (always validating num).
 def acr_proto__proto_encode_packed_sint64(num: int, xs: list[int]) -> Result[str, str]:
-    __xar_m = acr_proto__proto_encode_tag(num, 2)
-    if False:
-        return err(e)
-    elif False:
-        if (xs is None):
-            return ok("")
-        else:
-            __xar_m_2 = acr_proto__pack_sint64s(xs, 0, 0, None)
-            if False:
-                return err(e)
-            elif False:
-                return ok((tag + acr_proto__encode_varint_pos(al_len(payload)) + payload))
-            else:
-                return None
-    else:
-        return None
+    return acr_proto__packed_field(num, xs, acr_proto__pack_sint64s(xs, 0, 0, None))
 
 # Decode packed repeated sint64 values from a length-delimited byte slice.
 # local
@@ -794,22 +803,7 @@ def acr_proto__pack_fixed32s(xs: list[int], cnt: int, acc: list[str]) -> Result[
 
 # Encode a packed repeated fixed32 field with field number num (always validating num).
 def acr_proto__proto_encode_packed_fixed32(num: int, xs: list[int]) -> Result[str, str]:
-    __xar_m = acr_proto__proto_encode_tag(num, 2)
-    if False:
-        return err(e)
-    elif False:
-        if (xs is None):
-            return ok("")
-        else:
-            __xar_m_2 = acr_proto__pack_fixed32s(xs, 0, None)
-            if False:
-                return err(e)
-            elif False:
-                return ok((tag + acr_proto__encode_varint_pos(al_len(payload)) + payload))
-            else:
-                return None
-    else:
-        return None
+    return acr_proto__packed_field(num, xs, acr_proto__pack_fixed32s(xs, 0, None))
 
 # Decode packed repeated fixed32 values from a length-delimited byte slice.
 # local
@@ -848,22 +842,7 @@ def acr_proto__pack_fixed64s(xs: list[int], cnt: int, acc: list[str]) -> Result[
 
 # Encode a packed repeated fixed64 field with field number num (always validating num).
 def acr_proto__proto_encode_packed_fixed64(num: int, xs: list[int]) -> Result[str, str]:
-    __xar_m = acr_proto__proto_encode_tag(num, 2)
-    if False:
-        return err(e)
-    elif False:
-        if (xs is None):
-            return ok("")
-        else:
-            __xar_m_2 = acr_proto__pack_fixed64s(xs, 0, None)
-            if False:
-                return err(e)
-            elif False:
-                return ok((tag + acr_proto__encode_varint_pos(al_len(payload)) + payload))
-            else:
-                return None
-    else:
-        return None
+    return acr_proto__packed_field(num, xs, acr_proto__pack_fixed64s(xs, 0, None))
 
 # Decode packed repeated fixed64 values from a length-delimited byte slice.
 # local

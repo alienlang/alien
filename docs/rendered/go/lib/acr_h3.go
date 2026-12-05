@@ -127,6 +127,7 @@ func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
 func alIsPair(x any) bool { _, ok := x.(AlPair); return ok }
+func alList(xs ...any) []any { return xs }
 func alGet(m map[any]any, k any) any { return m[k] }
 func alPut(m any, k, v any) any {
 	if mp, ok := m.(map[any]any); ok {
@@ -144,6 +145,9 @@ func alDel(m map[any]any, k any) map[any]any {
 	return out
 }
 func alRecvTimeout(ms int64) any { _ = ms; return nil }
+func alQuasiquote(x any) any { return x }
+func alUnquote(x any) any { return x }
+func alUnquoteSplice(x any) any { return x }
 
 // module acr_h3
 
@@ -779,16 +783,23 @@ func settingsValid(s string, off int64, seen map[int64]bool) bool {
 	}
 }
 
+// Bind adjacent QUIC varint results without attempting the second read when the first fails.
+// macro
+func withVlqPair(names any, s any, off any, body ...any) any {
+	fst := alHead(names)
+	snd := alHead(alTail(names))
+	return alQuasiquote(alList(alSym("let*"), alList(alList(alUnquote(fst), alList(alSym("q/quic-vlq-decode"), alUnquote(s), alUnquote(off))), alList(alUnquote(snd), alList(alSym("if"), alList(alSym("null"), alUnquote(fst)), nil, alList(alSym("q/quic-vlq-decode"), alUnquote(s), alList(alSym("cdr"), alUnquote(fst)))))), alUnquoteSplice(body)))
+}
+
 // Decode the pairs of a validated SETTINGS payload.
 // local
 func decSettings(s string, off int64, acc []struct{ Head int64; Tail int64 }) []struct{ Head int64; Tail int64 } {
-	k := q.quicVlqDecode(s, off)
-	v := func() any { if (k == nil) { return nil }; return q.quicVlqDecode(s, alTail(k)) }()
-	if ((k == nil) || (v == nil)) {
-		return reverse(acc)
-	} else {
-		return decSettings(s, alTail(v), alCons(alCons(alHead(k), alHead(v)), acc))
-	}
+	return withVlqPair(
+		k(v),
+		s,
+		off,
+		func() any { if ((k == nil) || (v == nil)) { return reverse(acc) }; return decSettings(s, alTail(v), alCons(alCons(alHead(k), alHead(v)), acc)) }(),
+	)
 }
 
 // Decode a payload that must be exactly one varint.
@@ -863,20 +874,25 @@ func frameStatus(s string, off int64) int64 {
 // Decode the complete frame at off as (frame . next).
 // local
 func frameAt(s string, off int64) *struct{ Head H3Frame; Tail int64 } {
-	t1 := q.quicVlqDecode(s, off)
-	l1 := func() any { if (t1 == nil) { return nil }; return q.quicVlqDecode(s, alTail(t1)) }()
-	if ((t1 == nil) || (l1 == nil)) {
-		return nil
-	} else {
-		p0 := alTail(l1)
-		n := alHead(l1)
-		f := func() any { if ((n < 0) || (n > alWrap((alLen(s) - p0)))) { return nil }; return makeFrame(alHead(t1), alSub(s, p0, alWrap((p0 + n)))) }()
-		if (f == nil) {
-			return nil
-		} else {
-			return alCons(f, alWrap((p0 + n)))
-		}
-	}
+	return withVlqPair(
+		t1(l1),
+		s,
+		off,
+		func() any {
+			if ((t1 == nil) || (l1 == nil)) {
+				return nil
+			} else {
+				p0 := alTail(l1)
+				n := alHead(l1)
+				f := func() any { if ((n < 0) || (n > alWrap((alLen(s) - p0)))) { return nil }; return makeFrame(alHead(t1), alSub(s, p0, alWrap((p0 + n)))) }()
+				if (f == nil) {
+					return nil
+				} else {
+					return alCons(f, alWrap((p0 + n)))
+				}
+			}
+		}(),
+	)
 }
 
 // Decode every frame in a complete buffer.
@@ -1644,29 +1660,34 @@ func requestFrameCode(s string, off int64, fromServer bool) int64 {
 	if (off >= alLen(s)) {
 		return 0
 	} else {
-		t1 := q.quicVlqDecode(s, off)
-		l1 := func() any { if (t1 == nil) { return nil }; return q.quicVlqDecode(s, alTail(t1)) }()
-		ft := func() any { if (t1 == nil) { return -1 }; return alHead(t1) }()
-		if ((ft == 2) ||
-			(ft == 3) ||
-			(ft == 4) ||
-			(ft == 6) ||
-			(ft == 7) ||
-			(ft == 8) ||
-			(ft == 9) ||
-			(ft == 13)) {
-			return 261
-		} else if (ft == 5) {
-			if alTruthy(fromServer) {
-				return 264
-			} else {
-				return 261
-			}
-		} else if ((l1 == nil) || (alHead(l1) > alWrap((alLen(s) - alTail(l1))))) {
-			return 262
-		} else {
-			return requestFrameCode(s, alWrap((alTail(l1) + alHead(l1))), fromServer)
-		}
+		return withVlqPair(
+			t1(l1),
+			s,
+			off,
+			func() any {
+				ft := func() any { if (t1 == nil) { return -1 }; return alHead(t1) }()
+				if ((ft == 2) ||
+					(ft == 3) ||
+					(ft == 4) ||
+					(ft == 6) ||
+					(ft == 7) ||
+					(ft == 8) ||
+					(ft == 9) ||
+					(ft == 13)) {
+					return 261
+				} else if (ft == 5) {
+					if alTruthy(fromServer) {
+						return 264
+					} else {
+						return 261
+					}
+				} else if ((l1 == nil) || (alHead(l1) > alWrap((alLen(s) - alTail(l1))))) {
+					return 262
+				} else {
+					return requestFrameCode(s, alWrap((alTail(l1) + alHead(l1))), fromServer)
+				}
+			}(),
+		)
 	}
 }
 
@@ -1741,13 +1762,7 @@ func badCtlCode(buf string, got bool) int64 {
 // Declared payload length of the frame at the start of buf, or -1 while its header is incomplete.
 // local
 func declaredLen(buf string) int64 {
-	t1 := q.quicVlqDecode(buf, 0)
-	l1 := func() any { if (t1 == nil) { return nil }; return q.quicVlqDecode(buf, alTail(t1)) }()
-	if (l1 == nil) {
-		return -1
-	} else {
-		return alHead(l1)
-	}
+	return withVlqPair(t1(l1), buf, 0, func() any { if (l1 == nil) { return -1 }; return alHead(l1) }())
 }
 
 // Apply the control stream rules (RFC 9114 Sections 5.2, 6.2.1, 7.2) to the first frame in buf:

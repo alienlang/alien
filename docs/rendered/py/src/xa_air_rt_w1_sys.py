@@ -7793,6 +7793,7 @@ def xa_air_rt_w1s_gc_arena_routines():
                     [sym("alt_e"), sym("i64"), [sym("tc-load"), sym("old-alt-end")]],
                     [sym("maj_req"), sym("i64"), [sym("tc-load"), sym("is-major")]]
                 ],
+                [sym("tc-store"), sym("is-major"), 0],
                 [
                     sym("if"),
                     [
@@ -7960,7 +7961,6 @@ def xa_air_rt_w1s_gc_arena_routines():
                                 [sym("tc-store"), sym("old-alt-start"), sym("ns")],
                                 [sym("tc-store"), sym("old-alt-end"), sym("ne")],
                                 [sym("tc-store"), sym("old-bump"), 0],
-                                [sym("tc-store"), sym("is-major"), 0],
                                 [sym("tc-store"), sym("remset-count"), 0],
                                 [sym("tc-store"), sym("gc-minor-cnt"), [sym("+"), [sym("tc-load"), sym("gc-minor-cnt")], 1]],
                                 [sym("tc-store"), sym("gc-bytes-live"), [sym("-"), sym("new_hp"), sym("to_s")]],
@@ -8333,7 +8333,6 @@ def xa_air_rt_w1s_gc_arena_routines():
                                     [sym("tc-store"), sym("gc-bytes-live"), sym("live_o")]
                                 ],
                                 [sym("tc-store"), sym("remset-count"), 0],
-                                [sym("tc-store"), sym("is-major"), 0],
                                 [sym("tc-store"), sym("gc-major-cnt"), [sym("+"), [sym("tc-load"), sym("gc-major-cnt")], 1]],
                                 [
                                     sym("if"),
