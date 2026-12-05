@@ -4,6 +4,7 @@
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
 const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
+const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
 const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
@@ -234,7 +235,7 @@ export namespace acr_cluster {
   function localWatchKey(p: ServicePid, nid: bigint): string {
     const key = formatSexp(p);
     if (al_truthy(stringEqAt(key, 0n, "#<pid:0."))) {
-      return ("#<pid:" + String(nid) + al_sub(key, 7n, al_len(key)));
+      return ("#<pid:" + al_str(nid) + al_sub(key, 7n, al_len(key)));
     } else {
       return key;
     }
@@ -363,7 +364,7 @@ export namespace acr_cluster {
   /** Alien exposes no PID node accessor; the canonical #<pid:N.A> prefix gives the exact node. */
   // local
   function pidOnNode<M>(p: Pid<M>, nid: bigint): boolean {
-    return stringEqAt(formatSexp(p), 0n, ("#<pid:" + String(nid) + "."));
+    return stringEqAt(formatSexp(p), 0n, ("#<pid:" + al_str(nid) + "."));
   }
 
   /** Main registry actor event loop handling local commands, peer gossip, and :DOWN eviction. */
@@ -1238,7 +1239,7 @@ export namespace acr_cluster {
     } else {
       const lr = net.acrTcpListenOpt(port);
       if ((lr === null)) {
-        throw new Error(("cluster-tls-listen: failed to listen on port " + String(port)));
+        throw new Error(("cluster-tls-listen: failed to listen on port " + al_str(port)));
       } else {
         const lfd = head(lr);
         const actualPort = tail(lr);

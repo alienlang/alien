@@ -4,6 +4,7 @@
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
 const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
+const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
@@ -954,14 +955,14 @@ export function xrtSaveLog(logSave: string, text: string, rc: bigint): unknown {
       const tr = xaTry(
         ((): boolean => {
           writeFile(logSave, text);
-          writeFile(rcPath, (String(rc) + "\n"));
+          writeFile(rcPath, (al_str(rc) + "\n"));
           return true;
         })
       );
       if (al_eq(al_at(tr, 0n), sym("ok"))) {
         return null;
       } else {
-        printErr(("WARNING: failed to save log " + logSave + ": " + String(al_at(tr, 1n))));
+        printErr(("WARNING: failed to save log " + logSave + ": " + al_str(al_at(tr, 1n))));
         return null;
       }
     }
@@ -985,14 +986,14 @@ export function xrtRecordStep(st: XrtState, label: string, combined: string, rc:
   const nsk = al_len(skips);
   const durSfx = ((al_len(durStr) > 0n) ? (" (" + durStr + ")") : "");
   if ((!(rc === 0n))) {
-    const st3 = xrtEmitLine(st2, ("[FAIL] " + label + " (rc=" + String(rc) + ")"));
+    const st3 = xrtEmitLine(st2, ("[FAIL] " + label + " (rc=" + al_str(rc) + ")"));
     return [cons(label, al_at(st3, 0n)), al_at(st3, 1n), al_at(st3, 2n), al_at(st3, 3n), al_at(st3, 4n)];
   } else if ((nsk > 0n)) {
     const tools = tk.skipTools(skips);
     const toolsDisp = ((al_len(tools) > 0n) ? tools : "see [SKIP] lines");
     const toolsSum = ((al_len(tools) > 0n) ? tools : "unspecified");
-    const verdict = ("[PASS-WITH-SKIPS] " + label + " (" + String(nsk) + " skipped: " + toolsDisp + "; skipped checks are NOT verified)" + durSfx);
-    const stepRec = ("  " + label + ": " + String(nsk) + " skipped (" + toolsSum + ")");
+    const verdict = ("[PASS-WITH-SKIPS] " + label + " (" + al_str(nsk) + " skipped: " + toolsDisp + "; skipped checks are NOT verified)" + durSfx);
+    const stepRec = ("  " + label + ": " + al_str(nsk) + " skipped (" + toolsSum + ")");
     const st3 = xrtEmitLine(st2, verdict);
     return [
       al_at(st3, 0n),
@@ -1038,7 +1039,7 @@ export function xrtSummary(st: XrtState): [bigint, XrtState] {
   const st2 = (
     (nsteps > 0n)
       ? (() => {
-        const sa = xrtEmitLine(st1, ("SKIPPED: " + String(nskips) + " skipped check(s) in " + String(nsteps) + " step(s) (optional tools missing; NOT verified):"));
+        const sa = xrtEmitLine(st1, ("SKIPPED: " + al_str(nskips) + " skipped check(s) in " + al_str(nsteps) + " step(s) (optional tools missing; NOT verified):"));
         const sb = xrtEmitList(sa, skipped);
         return xrtEmitList(sb, skiplines);
       })()
@@ -1049,7 +1050,7 @@ export function xrtSummary(st: XrtState): [bigint, XrtState] {
     const st4 = xrtEmitFails(st3, fails);
     return cons(1n, st4);
   } else if ((nsteps > 0n)) {
-    const st3 = xrtEmitLine(st2, ("PASSED-WITH-SKIPS: all executed steps passed, but " + String(nskips) + " check(s) were skipped (see SKIPPED list above); this is NOT a full pass"));
+    const st3 = xrtEmitLine(st2, ("PASSED-WITH-SKIPS: all executed steps passed, but " + al_str(nskips) + " check(s) were skipped (see SKIPPED list above); this is NOT a full pass"));
     return cons(0n, st3);
   } else {
     const st3 = xrtEmitLine(st2, "all steps passed (0 checks skipped)");
@@ -2062,7 +2063,7 @@ export function xrtExecJob(job: XrtJob): XrtJobRes {
       );
       return sh.execTimeout(tsecs, envp, shArgv, "");
     })()))));
-  })() : (al_eq(kind, sym("temp-cmd")) ? xrtTempCmd(al_at(pay, 0n), al_at(pay, 1n), al_at(pay, 2n), al_at(pay, 3n), al_at(pay, 4n)) : (al_eq(kind, sym("dup-defs")) ? xrtDupDefsCheck(pay) : (al_eq(kind, sym("stage0-map")) ? xrtStage0MapCheck(pay) : (al_eq(kind, sym("stage0-vm")) ? xrtStage0VmSelftest(al_at(pay, 0n), al_at(pay, 1n), al_at(pay, 2n)) : (al_eq(kind, sym("assemble-atomicity")) ? xrtAssembleAtomicityCheck(al_at(pay, 0n), al_at(pay, 1n), al_at(pay, 2n)) : (al_eq(kind, sym("verify-selftest")) ? xrtVerifySummarySelftest(al_at(pay, 0n), al_at(pay, 1n), al_at(pay, 2n)) : (al_eq(kind, sym("verify-cmd")) ? xrtRunVerifyCmd(al_at(pay, 0n), al_at(pay, 1n), al_at(pay, 2n), al_at(pay, 3n)) : (al_eq(kind, sym("tcp-check")) ? xrtTcpCheck(al_at(pay, 0n), al_at(pay, 1n), al_at(pay, 2n), al_at(pay, 3n), al_at(pay, 4n)) : (al_eq(kind, sym("ex-remote-jit")) ? xrtExRemoteJit(al_at(pay, 0n), al_at(pay, 1n), al_at(pay, 2n), al_at(pay, 3n)) : (al_eq(kind, sym("ex-tcp-actors")) ? xrtExTcpActors(al_at(pay, 0n), al_at(pay, 1n), al_at(pay, 2n), al_at(pay, 3n)) : [1n, "", ("alien-runner: unknown job kind: " + String(kind))])))))))))));
+  })() : (al_eq(kind, sym("temp-cmd")) ? xrtTempCmd(al_at(pay, 0n), al_at(pay, 1n), al_at(pay, 2n), al_at(pay, 3n), al_at(pay, 4n)) : (al_eq(kind, sym("dup-defs")) ? xrtDupDefsCheck(pay) : (al_eq(kind, sym("stage0-map")) ? xrtStage0MapCheck(pay) : (al_eq(kind, sym("stage0-vm")) ? xrtStage0VmSelftest(al_at(pay, 0n), al_at(pay, 1n), al_at(pay, 2n)) : (al_eq(kind, sym("assemble-atomicity")) ? xrtAssembleAtomicityCheck(al_at(pay, 0n), al_at(pay, 1n), al_at(pay, 2n)) : (al_eq(kind, sym("verify-selftest")) ? xrtVerifySummarySelftest(al_at(pay, 0n), al_at(pay, 1n), al_at(pay, 2n)) : (al_eq(kind, sym("verify-cmd")) ? xrtRunVerifyCmd(al_at(pay, 0n), al_at(pay, 1n), al_at(pay, 2n), al_at(pay, 3n)) : (al_eq(kind, sym("tcp-check")) ? xrtTcpCheck(al_at(pay, 0n), al_at(pay, 1n), al_at(pay, 2n), al_at(pay, 3n), al_at(pay, 4n)) : (al_eq(kind, sym("ex-remote-jit")) ? xrtExRemoteJit(al_at(pay, 0n), al_at(pay, 1n), al_at(pay, 2n), al_at(pay, 3n)) : (al_eq(kind, sym("ex-tcp-actors")) ? xrtExTcpActors(al_at(pay, 0n), al_at(pay, 1n), al_at(pay, 2n), al_at(pay, 3n)) : [1n, "", ("alien-runner: unknown job kind: " + al_str(kind))])))))))))));
   const t1 = sysTimeNs();
   const ms = ((t1 > t0) ? al_div((t1 - t0), 1000000n) : 0n);
   return [al_at(res, 0n), al_at(res, 1n), al_at(res, 2n), ms];
@@ -2082,7 +2083,7 @@ export function xrtExecJobSafe(job: XrtJob): XrtJobRes {
   } else {
     const t1 = sysTimeNs();
     const ms = ((t1 > t0) ? al_div((t1 - t0), 1000000n) : 0n);
-    return [1n, "", ("alien-runner: unhandled step error: " + String(al_at(tr, 1n)) + "\n"), ms];
+    return [1n, "", ("alien-runner: unhandled step error: " + al_str(al_at(tr, 1n)) + "\n"), ms];
   }
 }
 
@@ -2141,7 +2142,7 @@ export function xrtRecordShResults(st: XrtState, jobs: readonly XrtJob[], result
     const r = head(results);
     const st2 = ((results === null) ? xrtRecordStep(st, label, "[FAIL] wave job produced no result\n", 1n, "", al_at(j, 2n)) : ((!(al_equal(al_at(r, 0n), label))) ? xrtRecordStep(st, label, "[FAIL] wave result does not match its job\n", 1n, "", al_at(j, 2n)) : (() => {
       const comb = xrtCombineOutput(al_at(r, 2n), al_at(r, 3n));
-      const secStr = (String(al_div(al_at(r, 4n), 1000n)) + "s");
+      const secStr = (al_str(al_div(al_at(r, 4n), 1000n)) + "s");
       return xrtRecordStep(st, label, comb, al_at(r, 1n), secStr, al_at(j, 2n));
     })()));
     return xrtRecordShResults(st2, tail(jobs), tail(results));
@@ -2213,7 +2214,7 @@ export function xrtFailRemaining(remItems: readonly XrtIdxJob[], reason: unknown
   } else {
     const item = head(remItems);
     const idx = al_at(item, 0n);
-    const errRes = [1n, "", ("[FAIL] wave job wrapper died without reporting a result: " + String(reason) + "\n"), 0n];
+    const errRes = [1n, "", ("[FAIL] wave job wrapper died without reporting a result: " + al_str(reason) + "\n"), 0n];
     return xrtFailRemaining(tail(remItems), reason, mapPut(results, idx, errRes));
   }
 }
@@ -2266,7 +2267,7 @@ export function xrtWaveCoordLoop(remItems: readonly XrtIdxJob[], pending: bigint
       } else {
         const item = active.get(wpid);
         const idx = al_at(item, 0n);
-        const errRes = [1n, "", ("[FAIL] wave job wrapper died without reporting a result: " + String(reason) + "\n"), 0n];
+        const errRes = [1n, "", ("[FAIL] wave job wrapper died without reporting a result: " + al_str(reason) + "\n"), 0n];
         const results1 = mapPut(results, idx, errRes);
         const active1 = mapDel(active, wpid);
         const pending1 = al_wrap((pending - 1n));
@@ -2310,7 +2311,7 @@ export function xrtRecordActorResults(st: XrtState, jobs: readonly XrtJob[], idx
     const raw = (results.has(idx) ? results.get(idx) : null);
     const r = ((!(raw === null)) ? raw : [1n, "", "[FAIL] wave job produced no result\n", 0n]);
     const comb = xrtCombineOutput(al_at(r, 1n), al_at(r, 2n));
-    const secStr = (String(al_div(al_at(r, 3n), 1000n)) + "s");
+    const secStr = (al_str(al_div(al_at(r, 3n), 1000n)) + "s");
     const st2 = xrtRecordStep(st, al_at(j, 1n), comb, al_at(r, 0n), secStr, al_at(j, 2n));
     return xrtRecordActorResults(st2, tail(jobs), al_wrap((idx + 1n)), results);
   }
@@ -2628,9 +2629,9 @@ export function xrtWave2Jobs(cfg: unknown, testConfig: unknown, testJobs: unknow
   const repo = cfg.get("repo");
   const wd = (al_truthy(cfg.get("need-cd")) ? repo : null);
   const scriptPath = cfg.get("script-path");
-  const tjStr = String(xrtCap16(testJobs));
-  const ljStr = String(xrtCap16(leanJobs));
-  const fjStr = String(xrtCap16(fuzzJobs));
+  const tjStr = al_str(xrtCap16(testJobs));
+  const ljStr = al_str(xrtCap16(leanJobs));
+  const fjStr = al_str(xrtCap16(fuzzJobs));
   const envS = [cons("PATH", scriptPath)];
   const envTest = [
     cons("PATH", scriptPath),
@@ -2921,7 +2922,7 @@ export function xrtCmdFuzz(cfg: unknown, jobs: unknown): unknown {
       "--lean-oracle",
       "--ir-verify",
       "--jobs",
-      String(xrtCap16(jobs))
+      al_str(xrtCap16(jobs))
     ], envS, wd, null);
     const st = xrtRunSerialStep(xrtNewState(null), job);
     return head(xrtSummary(st));
@@ -3042,7 +3043,7 @@ export function xrtStBadCliLoop(selfExe: unknown, cases: unknown, fail: unknown)
     const rc = al_at(res, 0n);
     const comb = xrtCombineOutput(al_at(res, 1n), al_at(res, 2n));
     const __th_1 = fail;
-    const __th_2 = xrtStCheck(al_bool((rc === 2n)), ("'" + desc + "' must exit 2 (got " + String(rc) + ")"), __th_1);
+    const __th_2 = xrtStCheck(al_bool((rc === 2n)), ("'" + desc + "' must exit 2 (got " + al_str(rc) + ")"), __th_1);
     const __th_3 = xrtStCheck((
       al_bool((!(al_truthy(s.contains(comb, "Illegal number"))))) &&
       al_bool((!(al_truthy(s.contains(comb, "integer expression")))))
@@ -3233,7 +3234,7 @@ export function xrtCmdSummarySelftest(cfg: unknown): unknown {
     ];
     const f35 = xrtStBadCliLoop(selfExe, badCases, f34);
     const r7Env = sh.execEnv([cons("ALIEN_TEST_JOBS", "")], [selfExe, "deps"], "");
-    const f36 = xrtStCheck(al_bool((al_at(r7Env, 0n) === 2n)), ("case7 empty ALIEN_TEST_JOBS must exit 2 (got " + String(al_at(r7Env, 0n)) + ")"), f35);
+    const f36 = xrtStCheck(al_bool((al_at(r7Env, 0n) === 2n)), ("case7 empty ALIEN_TEST_JOBS must exit 2 (got " + al_str(al_at(r7Env, 0n)) + ")"), f35);
     const f37 = xrtStCheck((
       al_bool((xrtCap16(34n) === 16n)) &&
       (

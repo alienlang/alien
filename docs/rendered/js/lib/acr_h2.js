@@ -4,6 +4,7 @@
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
 const sym = (s) => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
+const al_str = (x) => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
 const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
@@ -3100,7 +3101,7 @@ function acr_h2__h2WriterLoop(ws) {
       return acr_h2__h2WriterLoop(ws);
     } else {
       const st = (((status >= 200n) && (status <= 599n)) ? status : 500n);
-      return acr_h2__h2WriterLoop(acr_h2__writerSendHeaders(ws, sid, [cons(":status", String(st))], headers, body));
+      return acr_h2__h2WriterLoop(acr_h2__writerSendHeaders(ws, sid, [cons(":status", al_str(st))], headers, body));
     }
   }
   if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrH2__H2WWindowUpdate")) {
@@ -5100,7 +5101,7 @@ function acr_h2__acrH2ConnectOpts(host, port, maxBody) {
   if ((fd === null)) {
     return null;
   } else {
-    return acr_h2__acrH2ConnectTransportOpts(acr_h2__acrH2TcpTransport(fd), (host + ":" + String(port)), "http", maxBody);
+    return acr_h2__acrH2ConnectTransportOpts(acr_h2__acrH2TcpTransport(fd), (host + ":" + al_str(port)), "http", maxBody);
   }
 }
 

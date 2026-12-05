@@ -2,6 +2,7 @@
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
+const al_str = (x) => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 function al_equal(a, b) { // equal: structural; returns true or null
   if (a === b) return true;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
@@ -88,7 +89,7 @@ const Ord_i64 = Object.freeze({ cmp: ordI64Cmp });
 
 /** @param {bigint} x @returns {string} */
 function showI64Show(x) {
-  return String(x);
+  return al_str(x);
 }
 
 /** Alien impl (Show i64) @type {Show<bigint>} */
@@ -156,7 +157,7 @@ function cmp(x, y) {
 
 /** @param {Score} x @returns {string} */
 function showScoreShow(x) {
-  return (scoreTag(x) + ":" + String(scorePts(x)));
+  return (scoreTag(x) + ":" + al_str(scorePts(x)));
 }
 
 /** Alien impl (Show score) @type {Show<Score>} */
