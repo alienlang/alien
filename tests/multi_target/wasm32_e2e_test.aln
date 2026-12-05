@@ -1,18 +1,23 @@
 #!/usr/bin/env alien-run
 ;;; Run from the repository root after make compiler and make tools.
-;;; Usage: build/alien-run tests/multi_target/wasm32_e2e_test.aln /absolute/private/scratch
+;;; Usage: build/alien-run tests/multi_target/wasm32_e2e_test.aln [/absolute/private/scratch]
 
-;; Drive the backend through the Wave 0 object entry point, not the unintegrated user CLI.
+;; Drive the user CLI with target, optimization level, and any extra flags.
+(def- w3-compile-opts ((src str) (out str) (target str) (opt str) (extra (list str))) -> (list any) !exec
+  (sys-exec (append (list "./build/alien" "--target" target opt "--file" src "--out-obj" out)
+                    extra) ""))
+
+;; Drive the user CLI for standalone or --lib wasm32 builds.
 (def- w3-compile ((src str) (out str) (target str) (opt str) (lib-p bool)) -> (list any) !exec
-  (sys-exec (append (list "./build/alien-compiler" "--call" "xa-compile-air-obj-cli" "--"
-                          "--target" target opt "--file" src "--out-obj" out)
-                    (if lib-p (list "--lib") nil)) ""))
+  (w3-compile-opts src out target opt (if lib-p (list "--lib") nil)))
 
-;; Compile arithmetic, collections, nested and variadic closures, GC roots, and two tail-call shapes.
+;; Compile arithmetic, collections, nested and variadic closures, GC roots, and three tail-call shapes.
 (def- w3-program () -> str
   (cat "(def sum-to (n acc) (if (= n 0) acc (sum-to (- n 1) (+ acc n))))\n"
        "(def even-n (n) (if (= n 0) t (odd-n (- n 1))))\n"
        "(def odd-n (n) (if (= n 0) nil (even-n (- n 1))))\n"
+       "(def ping (g n) (if (= n 0) 42 (funcall g ping (- n 1))))\n"
+       "(def pong (g n) (if (= n 0) 99 (funcall g pong (- n 1))))\n"
        "(def make-adder (a) (lambda (b) (lambda (x y) (+ a b x y))))\n"
        "(def invoke (f x y) (funcall f x y))\n"
        "(def use-rest (a b &rest xs) (+ a b (car xs)))\n"
@@ -21,6 +26,7 @@
        "(def build-list (n acc) (if (= n 0) acc (build-list (- n 1) (cons (cat \"v\" (str n)) acc))))\n"
        "(def xa-cli-main () !io\n"
        "  (print (sum-to 1000000 0)) (print (even-n 100001))\n"
+       "  (print (ping pong 100000)) (print (ping pong 1000000))\n"
        "  (print (invoke (funcall (make-adder 10) 20) 30 40)) (print (use-rest 10 7 8))\n"
        "  (print (product * 2000000000)) (print (tail-arena (lambda (x y) (car x))))\n"
        "  (let* ((items (build-list 512 nil)) (v (vec items (sub \"abcdef\" 1 4)))\n"
@@ -30,17 +36,21 @@
        "  (print (/ 7.5 2.5)) (print (* 1.5 2.0))\n"
        "  (print '(a b (c d) \"e\" 1.5)) 0)\n"))
 
-;; Exercise host import marshaling, two boxed strings across GC, and FFI error containment.
+;; Exercise host import marshaling, two boxed strings across GC, FFI error containment, and arena-trap unwind.
 (def- w3-library () -> str
   (cat "(extern-c host-mix \"host_mix\" ((x f64) (y i32) (z i64)) -> i64)\n"
        "(def mix ((x f64) (y i64) (z int)) -> int !ffi (host-mix x y z))\n"
        "(def nbytes ((a str) (b str)) -> i64 (len (cat a b)))\n"
        "(def make-float ((a f64)) -> f64 (f64+ a 1.5))\n"
        "(def fail () -> i64 (error \"wasm-test-trap\"))\n"
+       "(def trap-in-arena () -> i64 (with-arena (let ((x (cons 1 2))) (error \"boom-in-arena\") (car x))))\n"
+       "(def alloc-after ((n i64)) -> i64 (car (cons (+ n 1) (cons n nil))))\n"
        "(export-c \"mix\" mix ((x f64) (y i32) (z i64)) -> i64)\n"
        "(export-c \"nbytes\" nbytes ((a c-str) (b c-str)) -> i64)\n"
        "(export-c \"make_float\" make-float ((a f64)) -> f64)\n"
-       "(export-c \"fails\" fail () -> i64)\n"))
+       "(export-c \"fails\" fail () -> i64)\n"
+       "(export-c \"trap_in_arena\" trap-in-arena () -> i64)\n"
+       "(export-c \"alloc_after\" alloc-after ((n i64)) -> i64)\n"))
 
 ;; Embed the host-side assertions as JavaScript to exercise both engines with the same fixtures.
 (def- w3-js () -> str
@@ -99,7 +109,19 @@
        "  };\n"
        "}\n"
        "instance = new WebAssembly.Instance(mod, imports);\n"
-       "const e = instance.exports; assert.equal(e.alien_abi_version(),1);\n"
+       "const e = instance.exports;\n"
+       "if (mode === 'lib-prefix') {\n"
+       "  assert.equal(e.alien_abi_version, undefined); assert.equal(e.alien_lib_init, undefined);\n"
+       "  assert.equal(e.foo_alien_abi_version(), 1); assert.equal(e.foo_alien_lib_init(), 0);\n"
+       "  assert.equal(e.foo_alien_lib_thread_detach(), 0); assert.equal(e.foo_alien_lib_shutdown(), 0);\n"
+       "  assert.equal(e.foo_alien_last_error(), 0); assert.equal(e.add1(41n), 42n); process.exit(0);\n"
+       "}\n"
+       "if (mode === 'standalone-exp') {\n"
+       "  assert.equal(e.main(), 0);\n"
+       "  const p = e.alien_out_ptr(); const s = Buffer.from(view().subarray(p, p + e.alien_out_len())).toString();\n"
+       "  assert.equal(s, '42\\n'); assert.equal(e.add1(41n), 42n); process.exit(0);\n"
+       "}\n"
+       "assert.equal(e.alien_abi_version(),1);\n"
        "assert.equal(e.alien_last_error(),0);\n"
        "if (mode === 'init-fail') {\n"
        "  assert.equal(e.get_value(),0n); assert.equal(e.alien_lib_init(),-1);\n"
@@ -118,6 +140,14 @@
        "  assert.equal(e.fails(),0n);\n"
        "  const err=e.alien_last_error(); const mem=view();\n"
        "  assert(Buffer.from(mem.subarray(err,mem.indexOf(0,err))).toString().includes('wasm-test-trap'));\n"
+       "  for (let i=0; i<100; i++) {\n"
+       "    assert.equal(e.trap_in_arena(), 0n);\n"
+       "    const ae = e.alien_last_error(); const m = view();\n"
+       "    assert(Buffer.from(m.subarray(ae, m.indexOf(0, ae))).toString().includes('boom-in-arena'));\n"
+       "  }\n"
+       "  const gcBefore = e.alien_wasm_gc_stress_count();\n"
+       "  assert.equal(e.alloc_after(41n), 42n);\n"
+       "  assert(e.alien_wasm_gc_stress_count() > gcBefore);\n"
        "  assert.equal(e.nbytes(p,q),5n); assert(e.alien_wasm_gc_stress_count()>0n);\n"
        "} else {\n"
        "  if (wasiMode) {\n"
@@ -174,18 +204,38 @@
          (w3-run-case engine js "wasi-lib" (cat dir "/wasi-lib.wasm") nil)
          (w3-run-case engine js "wasi-io" (cat dir "/wasi-io.wasm") "wasi-in\nt\n")
          (w3-run-case engine js "wasi-clock-error" (cat dir "/wasi-io.wasm") "wasi-in\n")
-         (w3-run-case engine js "init-fail" (cat dir "/init-fail.wasm") nil)))))
+         (w3-run-case engine js "init-fail" (cat dir "/init-fail.wasm") nil)
+         (w3-run-case engine js "standalone-exp" (cat dir "/standalone-exp.wasm") nil)
+         (w3-run-case engine js "lib-prefix" (cat dir "/lib-prefix.wasm") nil)))))
 
-;; Produce all fixtures in the caller's scratch root and compare x86-64 and WebAssembly stdout.
+;; Strip a single trailing newline if present.
+(def- w3-chomp ((s str)) -> str
+  (let ((n (len s)))
+    (if (and (> n 0) (equal (sub s (- n 1) n) "\n")) (sub s 0 (- n 1)) s)))
+
+;; Resolve the caller-provided scratch directory or create a private temporary directory.
+(def- w3-scratch-dir () -> (list any) (!exec !io !fs-ro)
+  (let ((arg (cadr (sys-argv))))
+    (cond
+      ((null arg)
+       (list (w3-chomp (w3-ok "mktemp" (sys-exec (list "mktemp" "-d" "/tmp/alien-wasm32-e2e.XXXXXX") ""))) t))
+      ((and (stringp arg) (> (len arg) 0) (equal (sub arg 0 1) "/") (sys-stat arg))
+       (list arg nil))
+      (t (error "Pass an absolute private scratch directory")))))
+
+;; Produce all fixtures in the scratch root and compare x86-64 and WebAssembly stdout.
 (def xa-cli-main () -> i64 (!exec !io !fs !fs-ro)
-  (let* ((dir (cadr (sys-argv)))
-         (_ (if (and (stringp dir) (> (len dir) 0) (equal (sub dir 0 1) "/") (sys-stat dir)) nil
-              (error "Pass an absolute private scratch directory")))
+  (let* ((dinfo (w3-scratch-dir))
+         (dir (car dinfo))
+         (own-dir (cadr dinfo))
          (_tools (if (and (sys-stat "./build/alien-compiler") (sys-stat "./build/alien")) nil
                    (error "Run make compiler and make tools first")))
          (src (cat dir "/wasm-e2e.aln")) (ffi (cat dir "/wasm-ffi.aln"))
          (wasi-io (cat dir "/wasm-io.aln"))
          (bad-init (cat dir "/wasm-init-fail.aln"))
+         (standalone-exp (cat dir "/wasm-standalone-exp.aln"))
+         (pfx-src (cat dir "/wasm-lib-prefix.aln"))
+         (pfx-hdr (cat dir "/wasm-lib-prefix.h"))
          (dup (cat dir "/wasm-duplicate.aln"))
          (unsupported-fs (cat dir "/wasm-unsupported-fs.aln"))
          (unsupported-try (cat dir "/wasm-unsupported-try.aln"))
@@ -197,6 +247,8 @@
     (write-file ffi (w3-library))
     (write-file wasi-io "(def xa-cli-main () !io (print (read-line)) (print (> (sys-time-ns) 0)) 23)")
     (write-file bad-init "(def value () -> i64 42) (export-c \"get_value\" value () -> i64) (error \"init-failed\")")
+    (write-file standalone-exp "(def add1 ((x i64)) -> i64 (+ x 1)) (export-c \"add1\" add1 ((x i64)) -> i64) (def xa-cli-main () !io (print (add1 41)) 0)")
+    (write-file pfx-src "(def add1 ((x i64)) -> i64 (+ x 1)) (export-c \"add1\" add1 ((x i64)) -> i64)")
     (write-file dup "(def value () -> i64 42) (export-c \"memory\" value () -> i64)")
     (write-file unsupported-fs "(def xa-cli-main () (!io !fs-ro) (print (read-file \"example.txt\")) 0)")
     (write-file unsupported-try "(def xa-cli-main () !try (xa-try (lambda () (error \"no wasm try\"))) 0)")
@@ -216,15 +268,28 @@
       (w3-ok "wasi library" (w3-compile ffi (cat dir "/wasi-lib.wasm") wasi "-O2" t))
       (w3-ok "wasi I/O fixture" (w3-compile wasi-io (cat dir "/wasi-io.wasm") wasi "-O1" nil))
       (w3-ok "failed-init fixture" (w3-compile bad-init (cat dir "/init-fail.wasm") web "-O1" t))
-      (let* ((dup-ok (w3-reject "duplicate memory export rejected" "duplicate export name memory"
+      (w3-ok "standalone export-c fixture" (w3-compile standalone-exp (cat dir "/standalone-exp.wasm") web "-O1" nil))
+      (w3-ok "lib-prefix fixture"
+             (w3-compile-opts pfx-src (cat dir "/lib-prefix.wasm") web "-O1"
+                              (list "--lib" "--lib-prefix" "foo_" "--emit-header" pfx-hdr)))
+      (let* ((hdr (read-file pfx-hdr))
+             (pfx-hdr-ok (if (and (fx>= (string-find hdr "foo_alien_abi_version" 0) 0)
+                                  (fx>= (string-find hdr "foo_alien_lib_init" 0) 0)
+                                  (fx>= (string-find hdr "foo_alien_lib_thread_detach" 0) 0)
+                                  (fx>= (string-find hdr "foo_alien_lib_shutdown" 0) 0)
+                                  (fx>= (string-find hdr "foo_alien_last_error" 0) 0))
+                           (progn (print "[PASS] --lib-prefix header matches wasm lifecycle exports") 1)
+                           (error (cat "lib-prefix header missing prefixed lifecycle names:\n" hdr))))
+             (dup-ok (w3-reject "duplicate memory export rejected" "duplicate export name memory"
                                 (w3-compile dup rejected web "-O1" t)))
              (cap-ok (w3-reject "web file capability rejected" "capability not supported on target: fs-ro"
                                 (w3-compile unsupported-fs rejected web "-O1" nil)))
-             (fs-ok (w3-reject "unsupported WASI file syscall rejected" "unsupported on wasm32: syscall "
+             (fs-ok (w3-reject "unsupported WASI file syscall rejected" "unsupported on wasm32-wasi: filesystem access ("
                                (w3-compile unsupported-fs rejected wasi "-O1" nil)))
-             (try-ok (w3-reject "native xa-try rejected" "native-only routine rt_b_xa_try"
+             (try-ok (w3-reject "native xa-try rejected" "unsupported on wasm32: xa-try"
                                 (w3-compile unsupported-try rejected web "-O1" nil)))
-             (checks (+ 1 dup-ok cap-ok fs-ok try-ok
+             (checks (+ 1 pfx-hdr-ok dup-ok cap-ok fs-ok try-ok
                         (w3-run-engine "node" js dir want) (w3-run-engine "bun" js dir want))))
-        (print (cat "wasm32 e2e: PASS=" (str checks) " FAIL=0 SKIP=" (str (- 25 checks)))))
+        (if own-dir (sys-exec (list "rm" "-rf" dir) "") nil)
+        (print (cat "wasm32 e2e: PASS=" (str checks) " FAIL=0 SKIP=" (str (- 30 checks)))))
       0)))
