@@ -1815,8 +1815,9 @@ def acr_h2__acr_h2_tcp_transport(fd: int) -> AcrH2__H2Transport:
 
 # Actor loop backing a closure-based pluggable H2Transport; only the owns-close actor invokes cfn
 # so the underlying descriptor is closed exactly once.
+# The !e parameter publishes the closures' capabilities, so each call is statically effect-checked.
 # local
-# !caps: (!io !actors !dyn)
+# !caps: (!io !actors !e)
 def acr_h2__h2_closure_tr_loop(rfn: Callable[[int, int], str | None], wfn: Callable[[str, int], int | None], cfn: Callable[[], bool], owns_close: bool) -> str:
     tself = self()
     __xar_msg = recv()  # recv-match
@@ -1832,7 +1833,7 @@ def acr_h2__h2_closure_tr_loop(rfn: Callable[[int, int], str | None], wfn: Calla
             return sym("closed")
 
 # Construct a full-duplex pluggable H2Transport from read, write, and close closures (e.g. TLS 1.3 ALPN h2).
-# !caps: (!io !actors !dyn)
+# !caps: (!io !actors !e)
 def acr_h2__acr_h2_make_transport(rfn: Callable[[int, int], str | None], wfn: Callable[[str, int], int | None], cfn: Callable[[], bool]) -> AcrH2__H2Transport:
     r_actor = spawn((lambda : acr_h2__h2_closure_tr_loop(rfn, wfn, cfn, None)), None)
     w_actor = spawn((lambda : acr_h2__h2_closure_tr_loop(rfn, wfn, cfn, True)), None)

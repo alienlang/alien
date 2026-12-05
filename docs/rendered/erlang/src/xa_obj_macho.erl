@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 48 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 45 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_macho_pack_ver/3, xa_macho_align_up/2, xa_macho_platform_id/1, xa_macho_default_minos/1, xa_macho_sec_ord/1, xa_macho_sec_base/3, xa_macho_push_u8/2, xa_macho_push_u16/2, xa_macho_push_u32/2, xa_macho_push_u64/2, xa_macho_push_zeros/2, xa_macho_push_str_loop/4, xa_macho_push_fixed_str/3, xa_macho_vec_to_list_loop/4, xa_macho_str_to_list_loop/4, xa_macho_norm_bytes_list/1, xa_macho_close_blk/2, xa_macho_join_done/1, xa_macho_blist_str_loop/4, xa_macho_bytes_str/1, xa_macho_zeros_str/1, xa_macho_u64_str/1, xa_macho_data_str_loop/6, xa_macho_list_drop/2, xa_macho_dedup_strs_loop/3, xa_macho_merge_strs/3, xa_macho_merge_str_runs/2, xa_macho_wrap_runs/2, xa_macho_sort_str_runs/1, xa_macho_sort_dedup_strs/1, xa_macho_merge_relocs/3, xa_macho_merge_reloc_runs/2, xa_macho_sort_reloc_runs/1, xa_macho_sort_relocs_desc/1, xa_macho_sec_size/2, xa_macho_build_locals/7, xa_macho_build_globals/7, xa_macho_build_exts/5, xa_macho_reloc_word1/5, xa_macho_chk_addend24/2, xa_macho_resolve_target/4, xa_macho_encode_trelocs/5, xa_macho_encode_drelocs/6, xa_macho_build_strtab/4, xa_macho_push_sect64/10, xa_macho_relocs_str_loop/4, xa_macho_nlists_str_loop/4, xa_obj_macho_emit/1]).
+-export([xa_macho_pack_ver/3, xa_macho_align_up/2, xa_macho_platform_id/1, xa_macho_default_minos/1, xa_macho_sec_ord/1, xa_macho_sec_base/3, xa_macho_push_u8/2, xa_macho_push_u16/2, xa_macho_push_u32/2, xa_macho_push_u64/2, xa_macho_push_zeros/2, xa_macho_push_str_loop/4, xa_macho_push_fixed_str/3, xa_macho_vec_to_list_loop/4, xa_macho_close_blk/2, xa_macho_join_done/1, xa_macho_blist_str_loop/4, xa_macho_bytes_str/1, xa_macho_zeros_str/1, xa_macho_u64_str/1, xa_macho_dedup_strs_loop/3, xa_macho_merge_strs/3, xa_macho_merge_str_runs/2, xa_macho_wrap_runs/2, xa_macho_sort_str_runs/1, xa_macho_sort_dedup_strs/1, xa_macho_merge_relocs/3, xa_macho_merge_reloc_runs/2, xa_macho_sort_reloc_runs/1, xa_macho_sort_relocs_desc/1, xa_macho_sec_size/2, xa_macho_build_locals/7, xa_macho_build_globals/7, xa_macho_build_exts/5, xa_macho_reloc_word1/5, xa_macho_chk_addend24/2, xa_macho_resolve_target/4, xa_macho_encode_trelocs/5, xa_macho_encode_drelocs/6, xa_macho_build_strtab/4, xa_macho_push_sect64/10, xa_macho_relocs_str_loop/4, xa_macho_nlists_str_loop/4, xa_obj_macho_emit/1]).
 
 %% Pack a major.minor.patch Apple version tuple into LC_BUILD_VERSION u32 format.
 xa_macho_pack_ver(Major, Minor, Patch) ->
@@ -109,29 +109,6 @@ xa_macho_vec_to_list_loop(V, I, N, Acc) ->
         false -> xa_macho_vec_to_list_loop(V, al_wrap((I + 1)), N, al_cons((al_at(V, I) band 255), Acc))
     end.
 
-%% Convert a byte string into a plain list of byte integers.
-xa_macho_str_to_list_loop(S, I, N, Acc) ->
-    case (I >= N) of
-        true -> lists:reverse(Acc);
-        false -> xa_macho_str_to_list_loop(S, al_wrap((I + 1)), N, al_cons((al_at(S, I) band 255), Acc))
-    end.
-
-%% Normalize raw section bytes (list of ints, vector of ints, or string) into a list of byte integers.
-xa_macho_norm_bytes_list(Bs) ->
-    case (Bs =:= nil orelse Bs =:= []) of
-        true -> nil;
-        false -> case is_list(Bs) of
-            true -> xa_macho_str_to_list_loop(Bs, 0, al_len(Bs), nil);
-            false -> case (is_tuple(Bs) andalso element(1, Bs) =:= al_vec) of
-                true -> xa_macho_vec_to_list_loop(Bs, 0, al_len(Bs), nil);
-                false -> case (is_list(Bs) andalso Bs =/= []) of
-                    true -> Bs;
-                    false -> error("xa-obj-macho-emit: section bytes must be list, vec, or string")
-                end
-            end
-        end
-    end.
-
 %% Close a reversed block of small byte strings into one string pushed onto the reversed done list (no-op when empty).
 xa_macho_close_blk(Blk, Done) ->
     case (Blk =:= nil orelse Blk =:= []) of
@@ -195,58 +172,40 @@ xa_macho_zeros_str(N) ->
 
 %% Return the 8-byte little-endian encoding of a 64-bit value (two's complement for negative addends).
 xa_macho_u64_str(V) ->
-    bytes_concat([bytes_u32((V band 4294967295)), bytes_u32(((V bsr 32) band 4294967295))]).
-
-%% Convert __data bytes into a flat string, writing each ascending (off . addend) relocation patch as an 8-byte
-%% little-endian addend over the original bytes. Overlapping data relocations fail closed.
-xa_macho_data_str_loop(Bs, Idx, Pats, Blk, Nblk, Done) ->
-    case ((not (Pats =:= nil orelse Pats =:= [])) andalso (al_car(al_car(Pats)) < Idx)) of
-        true -> error(("xa-obj-macho-emit: overlapping .data relocations at offset " ++ al_str(al_car(al_car(Pats)))));
-        false -> case (Bs =:= nil orelse Bs =:= []) of
-            true -> xa_macho_join_done(xa_macho_close_blk(Blk, Done));
-            false -> case (Nblk >= 1024) of
-                true -> xa_macho_data_str_loop(Bs, Idx, Pats, nil, 0, xa_macho_close_blk(Blk, Done));
-                false -> case ((not (Pats =:= nil orelse Pats =:= [])) andalso (al_car(al_car(Pats)) =:= Idx)) of
-                    true -> xa_macho_data_str_loop(
-                        xa_macho_list_drop(Bs, 8),
-                        al_wrap((Idx + 8)),
-                        al_cdr(Pats),
-                        al_cons(xa_macho_u64_str(al_cdr(al_car(Pats))), Blk),
-                        al_wrap((Nblk + 1)),
-                        Done
-                    );
-                    false -> case (((Pats =:= nil orelse Pats =:= []) orelse (al_car(al_car(Pats)) >= al_wrap((Idx + 4)))) andalso
-                        (not al_null(al_cdr(Bs))) andalso
-                        (not al_null(al_cdr(al_cdr(Bs)))) andalso
-                        (not al_null(al_cdr(al_cdr(al_cdr(Bs)))))) of
-                        true -> W = ((al_car(Bs) band 255) bor (al_wrap(((al_car(al_cdr(Bs)) band 255) bsl 8)) bor (al_wrap(((al_car(al_cdr(al_cdr(Bs))) band 255) bsl 16)) bor al_wrap(((al_car(al_cdr(al_cdr(al_cdr(Bs)))) band 255) bsl 24))))),
-                        xa_macho_data_str_loop(
-                            al_cdr(al_cdr(al_cdr(al_cdr(Bs)))),
-                            al_wrap((Idx + 4)),
-                            Pats,
-                            al_cons(bytes_u32(W), Blk),
-                            al_wrap((Nblk + 1)),
-                            Done
-                        );
-                        false -> xa_macho_data_str_loop(
-                            al_cdr(Bs),
-                            al_wrap((Idx + 1)),
-                            Pats,
-                            al_cons(bytes_byte((al_car(Bs) band 255)), Blk),
-                            al_wrap((Nblk + 1)),
-                            Done
-                        )
-                    end
-                end
-            end
-        end
+    case ((V >= -1152921504606846976) andalso (V =< 1152921504606846975)) of
+        true -> bytes_u64(V);
+        false ->
+            U = case (V < 0) of
+                true -> (V + 18446744073709551616);
+                false -> V
+            end,
+            Lo = al_mod(U, 4294967296),
+            Hi = al_mod(al_div((U - Lo), 4294967296), 4294967296),
+            bytes_concat([bytes_u32(Lo), bytes_u32(Hi)])
     end.
 
-%% Drop the first n elements of a list (fewer when the list is shorter).
-xa_macho_list_drop(Xs, N) ->
-    case ((Xs =:= nil orelse Xs =:= []) orelse (N =< 0)) of
-        true -> Xs;
-        false -> xa_macho_list_drop(al_cdr(Xs), al_wrap((N - 1)))
+%% Apply each ascending .data relocation patch to an already flat payload, copying only the gaps and addends.
+% local
+xa_macho_patch_data_str(S, Pos, Pats, Acc) ->
+    case (Pats =:= nil orelse Pats =:= []) of
+        true ->
+            case (Acc =:= nil orelse Acc =:= []) of
+                true -> S;
+                false -> bytes_concat(lists:reverse(al_cons(al_sub(S, Pos, al_len(S)), Acc)))
+            end;
+        false ->
+            P = al_car(Pats),
+            Off = al_car(P),
+            case (Off < Pos) of
+                true -> error(("xa-obj-macho-emit: overlapping .data relocations at offset " ++ al_str(Off)));
+                false ->
+                    xa_macho_patch_data_str(
+                        S,
+                        al_wrap((Off + 8)),
+                        al_cdr(Pats),
+                        [xa_macho_u64_str(al_cdr(P)) | al_cons(al_sub(S, Pos, Off), Acc)]
+                    )
+            end
     end.
 
 %% Deduplicate and sort a list of strings in ascending lexicographic order (insertion/merge helper).
@@ -669,9 +628,9 @@ xa_obj_macho_emit(Bundle) ->
         false -> 0
     end,
     TextStr = xa_macho_bytes_str(xa_obj_b_text(Bundle)),
-    DataBs = xa_macho_norm_bytes_list(xa_obj_b_data(Bundle)),
+    DataStr = xa_macho_bytes_str(xa_obj_b_data(Bundle)),
     TextSz = al_len(TextStr),
-    DataSz = xa_list_len(DataBs),
+    DataSz = al_len(DataStr),
     BssSz = begin
         B = xa_obj_b_bss(Bundle),
         case (is_number(B) andalso (B > 0)) of
@@ -794,7 +753,7 @@ xa_obj_macho_emit(Bundle) ->
             HdrStr,
             TextStr,
             xa_macho_zeros_str(TextPad),
-            xa_macho_data_str_loop(DataBs, 0, DataPats, nil, 0, nil),
+            xa_macho_patch_data_str(DataStr, 0, DataPats, nil),
             xa_macho_zeros_str(RelPad),
             xa_macho_relocs_str_loop(TrelEnc, nil, 0, nil),
             xa_macho_relocs_str_loop(DrelEnc, nil, 0, nil),
@@ -804,6 +763,22 @@ xa_obj_macho_emit(Bundle) ->
     ).
 
 %% Alien semantics helpers
+
+al_div(A, B) when is_integer(A), is_integer(B), B =/= 0 ->
+    Q = A div B,
+    case (A rem B =/= 0) andalso ((A < 0) =/= (B < 0)) of
+        true -> Q - 1;
+        false -> Q
+    end;
+al_div(A, B) when is_float(A), is_float(B) ->
+    A / B.
+
+al_mod(A, B) when is_integer(A), is_integer(B), B =/= 0 ->
+    M = A rem B,
+    case (M =/= 0) andalso ((M < 0) =/= (B < 0)) of
+        true -> M + B;
+        false -> M
+    end.
 
 al_wrap(X) when is_integer(X) ->
     ((X + (1 bsl 60)) band ((1 bsl 61) - 1)) - (1 bsl 60).
@@ -830,6 +805,9 @@ al_len({al_vec, L}) -> length(L);
 al_len(M) when is_map(M) -> map_size(M);
 al_len(L) when is_list(L) -> length(L);
 al_len(B) when is_binary(B) -> byte_size(B).
+
+al_sub({al_vec, L}, I, J) -> {al_vec, lists:sublist(L, I + 1, J - I)};
+al_sub(L, I, J) when is_list(L) -> lists:sublist(L, I + 1, J - I).
 
 al_nth(I, L) when is_list(L), I >= 0 ->
     case I < length(L) of

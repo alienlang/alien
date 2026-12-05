@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 1188 fns, 0 structs | 6 effectful]
+// [Alien pure view (js) | 1186 fns, 0 structs | 6 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3176,38 +3176,19 @@ function xaBeA64EmitElf(codeForms, dataForms, bssSize) {
   return cons(totBytes, reverse(r5));
 }
 
-/** Push a 32-bit little-endian instruction word onto a reversed byte-integer list. */
+/** Push one packed instruction word onto the reversed chunk list shared with the x86-64 encoder. */
+// local
 function xaBeA64ObjPushU32(w, acc) {
-  return cons(
-    ((w >> 24n) & 255n),
-    cons(((w >> 16n) & 255n), cons(((w >> 8n) & 255n), cons((w & 255n), acc)))
-  );
+  return cons(xaPkU32(w), acc);
 }
 
-/** Push a 64-bit little-endian integer onto a reversed byte-integer list. */
+/** Keep the existing modulo-2^64 encoding of arbitrary integer data words. */
+// local
 function xaBeA64ObjPushU64(v, acc) {
   const u = ((v < 0n) ? (v + 18446744073709551616n) : v);
   const lo = al_mod(u, 4294967296n);
   const hi = al_mod(al_div(u, 4294967296n), 4294967296n);
   return xaBeA64ObjPushU32(hi, xaBeA64ObjPushU32(lo, acc));
-}
-
-/** Push `cnt` zero bytes onto a reversed byte-integer list. */
-function xaBeA64ObjPushZeros(cnt, acc) {
-  if ((cnt <= 0n)) {
-    return acc;
-  } else {
-    return xaBeA64ObjPushZeros(al_wrap((cnt - 1n)), cons(0n, acc));
-  }
-}
-
-/** Push raw ASCII bytes of string `s` onto a reversed byte-integer list. */
-function xaBeA64ObjPushStr(s, i, n, acc) {
-  if ((i >= n)) {
-    return acc;
-  } else {
-    return xaBeA64ObjPushStr(s, al_wrap((i + 1n)), n, cons((al_at(s, i) & 255n), acc));
-  }
 }
 
 /** Query an option from an opts map or alist, returning `default` when absent. */
@@ -3353,7 +3334,7 @@ function xaBeA64ObjResolveGlobals(gdefs, textLbls, dataLbls, bssLbls, acc) {
 // local
 function xaBeA64ObjEncodeCodeLoop(forms, pos, oenv, bytesAcc, trelsAcc, extSt) {
   if ((forms === null)) {
-    return [reverse(bytesAcc), reverse(trelsAcc), reverse(tail(extSt))];
+    return [xaObjChunksStr(bytesAcc), reverse(trelsAcc), reverse(tail(extSt))];
   } else {
     const form = head(forms);
     const op = head(form);
@@ -3370,13 +3351,13 @@ function xaBeA64ObjEncodeCodeLoop(forms, pos, oenv, bytesAcc, trelsAcc, extSt) {
         case sym("align16"):
         {
           const pad = xaBeA64AlignPad(pos, (al_eq(op, sym("align16")) ? 16n : 8n));
-          return xaBeA64ObjEncodeCodeLoop(tail(forms), al_wrap((pos + pad)), oenv, xaBeA64ObjPushZeros(pad, bytesAcc), trelsAcc, extSt);
+          return xaBeA64ObjEncodeCodeLoop(tail(forms), al_wrap((pos + pad)), oenv, xaPushZerosRaw(pad, bytesAcc), trelsAcc, extSt);
         }
         case sym("zeros"):
         {
           const cnt = head(tail(form));
           if ((cnt > 0n)) {
-            return xaBeA64ObjEncodeCodeLoop(tail(forms), al_wrap((pos + cnt)), oenv, xaBeA64ObjPushZeros(cnt, bytesAcc), trelsAcc, extSt);
+            return xaBeA64ObjEncodeCodeLoop(tail(forms), al_wrap((pos + cnt)), oenv, xaPushZerosRaw(cnt, bytesAcc), trelsAcc, extSt);
           } else {
             return xaBeA64ObjEncodeCodeLoop(tail(forms), pos, oenv, bytesAcc, trelsAcc, extSt);
           }
@@ -3384,7 +3365,7 @@ function xaBeA64ObjEncodeCodeLoop(forms, pos, oenv, bytesAcc, trelsAcc, extSt) {
         case sym("bytes"):
         {
           const s = head(tail(form));
-          return xaBeA64ObjEncodeCodeLoop(tail(forms), al_wrap((pos + al_len(s))), oenv, xaBeA64ObjPushStr(s, 0n, al_len(s), bytesAcc), trelsAcc, extSt);
+          return xaBeA64ObjEncodeCodeLoop(tail(forms), al_wrap((pos + al_len(s))), oenv, xaPushAsciiRaw(s, bytesAcc), trelsAcc, extSt);
         }
         case sym("u64"):
         {
@@ -3494,7 +3475,7 @@ function xaBeA64ObjEncodeCode(forms, pos, textLbls, dataLbls, bssLbls, extSet, a
 /** Encode relocatable .data forms into bytes and collect 64-bit pointer relocations for u64-lbl/addr. */
 function xaBeA64ObjEncodeData(forms, pos, textLbls, dataLbls, bssLbls, extSet, bytesAcc, drelsAcc) {
   if ((forms === null)) {
-    return cons(reverse(bytesAcc), reverse(drelsAcc));
+    return cons(xaObjChunksStr(bytesAcc), reverse(drelsAcc));
   } else {
     const form = head(forms);
     const op = head(form);
@@ -3507,13 +3488,13 @@ function xaBeA64ObjEncodeData(forms, pos, textLbls, dataLbls, bssLbls, extSet, b
       case sym("align16"):
       {
         const pad = xaBeA64AlignPad(pos, (al_eq(op, sym("align16")) ? 16n : 8n));
-        return xaBeA64ObjEncodeData(tail(forms), al_wrap((pos + pad)), textLbls, dataLbls, bssLbls, extSet, xaBeA64ObjPushZeros(pad, bytesAcc), drelsAcc);
+        return xaBeA64ObjEncodeData(tail(forms), al_wrap((pos + pad)), textLbls, dataLbls, bssLbls, extSet, xaPushZerosRaw(pad, bytesAcc), drelsAcc);
       }
       case sym("zeros"):
       {
         const cnt = nth(1n, form);
         if ((cnt > 0n)) {
-          return xaBeA64ObjEncodeData(tail(forms), al_wrap((pos + cnt)), textLbls, dataLbls, bssLbls, extSet, xaBeA64ObjPushZeros(cnt, bytesAcc), drelsAcc);
+          return xaBeA64ObjEncodeData(tail(forms), al_wrap((pos + cnt)), textLbls, dataLbls, bssLbls, extSet, xaPushZerosRaw(cnt, bytesAcc), drelsAcc);
         } else {
           return xaBeA64ObjEncodeData(tail(forms), pos, textLbls, dataLbls, bssLbls, extSet, bytesAcc, drelsAcc);
         }
@@ -3521,7 +3502,7 @@ function xaBeA64ObjEncodeData(forms, pos, textLbls, dataLbls, bssLbls, extSet, b
       case sym("bytes"):
       {
         const s = nth(1n, form);
-        return xaBeA64ObjEncodeData(tail(forms), al_wrap((pos + al_len(s))), textLbls, dataLbls, bssLbls, extSet, xaBeA64ObjPushStr(s, 0n, al_len(s), bytesAcc), drelsAcc);
+        return xaBeA64ObjEncodeData(tail(forms), al_wrap((pos + al_len(s))), textLbls, dataLbls, bssLbls, extSet, xaPushAsciiRaw(s, bytesAcc), drelsAcc);
       }
       case sym("u64"):
       {
@@ -3529,7 +3510,7 @@ function xaBeA64ObjEncodeData(forms, pos, textLbls, dataLbls, bssLbls, extSet, b
         if (stringp(v)) {
           const sk = xaBeA64ObjSymKind(v, textLbls, dataLbls, bssLbls, extSet);
           const dr = xaObjMkDreloc(pos, sk, v, 0n);
-          return xaBeA64ObjEncodeData(tail(forms), al_wrap((pos + 8n)), textLbls, dataLbls, bssLbls, extSet, xaBeA64ObjPushZeros(8n, bytesAcc), cons(dr, drelsAcc));
+          return xaBeA64ObjEncodeData(tail(forms), al_wrap((pos + 8n)), textLbls, dataLbls, bssLbls, extSet, xaPushZerosRaw(8n, bytesAcc), cons(dr, drelsAcc));
         } else {
           return xaBeA64ObjEncodeData(tail(forms), al_wrap((pos + 8n)), textLbls, dataLbls, bssLbls, extSet, xaBeA64ObjPushU64(v, bytesAcc), drelsAcc);
         }
@@ -3541,7 +3522,7 @@ function xaBeA64ObjEncodeData(forms, pos, textLbls, dataLbls, bssLbls, extSet, b
         const addend = ((xaListLen(form) >= 3n) ? nth(2n, form) : 0n);
         const sk = xaBeA64ObjSymKind(lbl, textLbls, dataLbls, bssLbls, extSet);
         const dr = xaObjMkDreloc(pos, sk, lbl, addend);
-        return xaBeA64ObjEncodeData(tail(forms), al_wrap((pos + 8n)), textLbls, dataLbls, bssLbls, extSet, xaBeA64ObjPushZeros(8n, bytesAcc), cons(dr, drelsAcc));
+        return xaBeA64ObjEncodeData(tail(forms), al_wrap((pos + 8n)), textLbls, dataLbls, bssLbls, extSet, xaPushZerosRaw(8n, bytesAcc), cons(dr, drelsAcc));
       }
       default:
       {

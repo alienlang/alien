@@ -1569,31 +1569,16 @@
 ;;; 1b. AArch64 Relocatable Object Bundle Collector (ELF64 .o & Mach-O .o)
 ;;; ============================================================================
 
-;; Push a 32-bit little-endian instruction word onto a reversed byte-integer list.
-(def xa-be-a64-obj-push-u32 (w acc)
-  (cons (fxand (fxshr w 24) 255)
-    (cons (fxand (fxshr w 16) 255)
-      (cons (fxand (fxshr w 8) 255)
-        (cons (fxand w 255) acc)))))
+;; Push one packed instruction word onto the reversed chunk list shared with the x86-64 encoder.
+(def- xa-be-a64-obj-push-u32 (w acc)
+  (cons (xa-pk-u32 w) acc))
 
-;; Push a 64-bit little-endian integer onto a reversed byte-integer list.
-(def xa-be-a64-obj-push-u64 (v acc)
+;; Keep the existing modulo-2^64 encoding of arbitrary integer data words.
+(def- xa-be-a64-obj-push-u64 (v acc)
   (let* ((u (if (< v 0) (+ v 18446744073709551616) v))
          (lo (mod u 4294967296))
          (hi (mod (/ u 4294967296) 4294967296)))
     (xa-be-a64-obj-push-u32 hi (xa-be-a64-obj-push-u32 lo acc))))
-
-;; Push `cnt` zero bytes onto a reversed byte-integer list.
-(def xa-be-a64-obj-push-zeros (cnt acc)
-  (if (fx<= cnt 0)
-    acc
-    (xa-be-a64-obj-push-zeros (fx- cnt 1) (cons 0 acc))))
-
-;; Push raw ASCII bytes of string `s` onto a reversed byte-integer list.
-(def xa-be-a64-obj-push-str (s i n acc)
-  (if (fx>= i n)
-    acc
-    (xa-be-a64-obj-push-str s (fx+ i 1) n (cons (fxand (byte s i) 255) acc))))
 
 ;; Query an option from an opts map or alist, returning `default` when absent.
 (def xa-be-a64-obj-opt (opts key default)
@@ -1700,7 +1685,7 @@
 ;; and `ext-st = (cons ext-set exts-acc)` so loop state stays in registers on x86-64.
 (def- xa-be-a64-obj-encode-code-loop (forms pos oenv bytes-acc trels-acc ext-st)
   (if (null forms)
-    (list (reverse bytes-acc) (reverse trels-acc) (reverse (cdr ext-st)))
+    (list (xa-obj-chunks-str bytes-acc) (reverse trels-acc) (reverse (cdr ext-st)))
     (let* ((form (car forms))
            (op (car form))
            (text-lbls (vec-ref oenv 0)))
@@ -1712,17 +1697,17 @@
           ((align8 align16)
            (let ((pad (xa-be-a64-align-pad pos (if (eq op 'align16) 16 8))))
              (xa-be-a64-obj-encode-code-loop (cdr forms) (fx+ pos pad) oenv
-               (xa-be-a64-obj-push-zeros pad bytes-acc) trels-acc ext-st)))
+               (xa-push-zeros-raw pad bytes-acc) trels-acc ext-st)))
           (zeros
            (let ((cnt (cadr form)))
              (if (fx> cnt 0)
                (xa-be-a64-obj-encode-code-loop (cdr forms) (fx+ pos cnt) oenv
-                 (xa-be-a64-obj-push-zeros cnt bytes-acc) trels-acc ext-st)
+                 (xa-push-zeros-raw cnt bytes-acc) trels-acc ext-st)
                (xa-be-a64-obj-encode-code-loop (cdr forms) pos oenv bytes-acc trels-acc ext-st))))
           (bytes
            (let ((s (cadr form)))
              (xa-be-a64-obj-encode-code-loop (cdr forms) (fx+ pos (len s)) oenv
-               (xa-be-a64-obj-push-str s 0 (len s) bytes-acc) trels-acc ext-st)))
+               (xa-push-ascii-raw s bytes-acc) trels-acc ext-st)))
           (u64
            (xa-be-a64-obj-encode-code-loop (cdr forms) (fx+ pos 8) oenv
              (xa-be-a64-obj-push-u64 (cadr form) bytes-acc) trels-acc ext-st))
@@ -1823,7 +1808,7 @@
 ;; Encode relocatable .data forms into bytes and collect 64-bit pointer relocations for u64-lbl/addr.
 (def xa-be-a64-obj-encode-data (forms pos text-lbls data-lbls bss-lbls ext-set bytes-acc drels-acc)
   (if (null forms)
-    (cons (reverse bytes-acc) (reverse drels-acc))
+    (cons (xa-obj-chunks-str bytes-acc) (reverse drels-acc))
     (let* ((form (car forms))
            (op (car form)))
       (case op
@@ -1832,25 +1817,25 @@
         ((align8 align16)
          (let ((pad (xa-be-a64-align-pad pos (if (eq op 'align16) 16 8))))
            (xa-be-a64-obj-encode-data (cdr forms) (fx+ pos pad) text-lbls data-lbls bss-lbls ext-set
-             (xa-be-a64-obj-push-zeros pad bytes-acc) drels-acc)))
+             (xa-push-zeros-raw pad bytes-acc) drels-acc)))
         (zeros
          (let ((cnt (nth 1 form)))
            (if (fx> cnt 0)
              (xa-be-a64-obj-encode-data (cdr forms) (fx+ pos cnt) text-lbls data-lbls bss-lbls ext-set
-               (xa-be-a64-obj-push-zeros cnt bytes-acc) drels-acc)
+               (xa-push-zeros-raw cnt bytes-acc) drels-acc)
              (xa-be-a64-obj-encode-data (cdr forms) pos text-lbls data-lbls bss-lbls ext-set
                bytes-acc drels-acc))))
         (bytes
          (let ((s (nth 1 form)))
            (xa-be-a64-obj-encode-data (cdr forms) (fx+ pos (len s)) text-lbls data-lbls bss-lbls ext-set
-             (xa-be-a64-obj-push-str s 0 (len s) bytes-acc) drels-acc)))
+             (xa-push-ascii-raw s bytes-acc) drels-acc)))
         (u64
          (let ((v (nth 1 form)))
            (if (stringp v)
              (let* ((sk (xa-be-a64-obj-sym-kind v text-lbls data-lbls bss-lbls ext-set))
                     (dr (xa-obj-mk-dreloc pos sk v 0)))
                (xa-be-a64-obj-encode-data (cdr forms) (fx+ pos 8) text-lbls data-lbls bss-lbls ext-set
-                 (xa-be-a64-obj-push-zeros 8 bytes-acc) (cons dr drels-acc)))
+                 (xa-push-zeros-raw 8 bytes-acc) (cons dr drels-acc)))
              (xa-be-a64-obj-encode-data (cdr forms) (fx+ pos 8) text-lbls data-lbls bss-lbls ext-set
                (xa-be-a64-obj-push-u64 v bytes-acc) drels-acc))))
         ((u64-lbl addr)
@@ -1859,7 +1844,7 @@
                 (sk (xa-be-a64-obj-sym-kind lbl text-lbls data-lbls bss-lbls ext-set))
                 (dr (xa-obj-mk-dreloc pos sk lbl addend)))
            (xa-be-a64-obj-encode-data (cdr forms) (fx+ pos 8) text-lbls data-lbls bss-lbls ext-set
-             (xa-be-a64-obj-push-zeros 8 bytes-acc) (cons dr drels-acc))))
+             (xa-push-zeros-raw 8 bytes-acc) (cons dr drels-acc))))
         (else (error (cat "xa-be-a64-emit-obj-bundle: unsupported .data form: " (str op))))))))
 
 ;; Collect relocatable AArch64 code/data/bss forms into a unified ObjBundle feeding both ELF64 and Mach-O emitters.
@@ -24733,7 +24718,7 @@
                (cons (list 'mov-rr 28 0))
                (xa-be-a64-emit-load-off-onto 'x 27 28 70016 17)
                (xa-be-a64-emit-load-off-onto 'x 26 28 70024 17)))
-         ;; 3. Save reentrant TC state, clear ffi-last-err, increment ffi-depth
+         ;; 3. Save reentrant TC state, clear ffi-last-err (keeping rt_lib_err_active balanced), increment ffi-depth
          (a7 (->> a6
                (xa-be-a64-tramp-save-tc-loop tc-specs base)
                (xa-be-a64-tramp-clear-err-onto lib-p (cat ".Ltramp_clre_" c-sym) (cat ".Ltramp_retre_" c-sym))
@@ -24794,7 +24779,7 @@
                 (xa-be-a64-tramp-load-alien-args 0 m)
                 (cons (list 'bl alien-fn))
                 (xa-be-a64-tramp-marshal-ret ret-ty ret-off)))
-         ;; 7. Normal return: LIFO cleanup, restore TC, ffi-last-err=0, flush hp/hl, dec ffi-depth
+         ;; 7. Normal return: LIFO cleanup, restore TC, clear ffi-last-err (balanced rt_lib_err_active), flush hp/hl, dec ffi-depth
          (a11 (->> a10
                 (xa-be-a64-emit-load-off-onto 'x 0 31 (fx+ base 400) 17)
                 (cons (list 'bl "rt_ffi_cleanup_unwind"))

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 405 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 411 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -8168,6 +8168,60 @@ func xaObjUnpackChunksLoop(xs any, acc any) any {
 	}
 }
 
+// Grow zero padding geometrically so a large .zero form never allocates one cell per byte.
+// local
+func xaObjZeroStrLoop(n any, zeros any) any {
+	sz := alLen(zeros)
+	left := alWrap((n - sz))
+	if (left == 0) {
+		return zeros
+	} else if (left < 0) {
+		return alSub(zeros, 0, n)
+	} else if (left < sz) {
+		return alCat(zeros, alSub(zeros, 0, left))
+	} else {
+		return xaObjZeroStrLoop(n, alCat(zeros, zeros))
+	}
+}
+
+// Decode one raw-encoder chunk without exploding its packed bytes into individual cells.
+// local
+func xaObjChunkStr(ch any) any {
+	if stringp(ch) {
+		return ch
+	} else if (ch < 0) {
+		return xaObjZeroStrLoop(alWrap((0 - ch)), bytesU64(0))
+	} else {
+		n := alShr(ch, 56)
+		__xar_case_k := n
+		switch __xar_case_k {
+		case 1:
+			return bytesByte((ch & 255))
+		case 4:
+			return bytesU32((ch & 4294967295))
+		default:
+			return alSub(bytesU64(ch), 0, n)
+		}
+	}
+}
+
+// Read newest chunks first: prepending reverses each block and orders the finished blocks without another list copy.
+// local
+func xaObjChunksStrLoop(xs any, blk any, nblk any, done any) any {
+	if (xs == nil) {
+		return bytesConcat(func() any { if (blk == nil) { return done }; return alCons(bytesConcat(blk), done) }())
+	} else if (nblk >= 1024) {
+		return xaObjChunksStrLoop(xs, nil, 0, alCons(bytesConcat(blk), done))
+	} else {
+		return xaObjChunksStrLoop(alTail(xs), alCons(xaObjChunkStr(alHead(xs)), blk), alWrap((nblk + 1)), done)
+	}
+}
+
+// Make a flat binary section from the encoders' reversed packed chunks using Stage-0 byte primitives.
+func xaObjChunksStr(xs any) any {
+	return xaObjChunksStrLoop(xs, nil, 0, nil)
+}
+
 // Return true when label string starts with '.' (compiler-internal basic-block label).
 func xaObjDotLblP(s any) any {
 	return (stringp(s) && (alLen(s) > 0) && (alAt(s, 0) == 46))
@@ -8257,7 +8311,7 @@ func xaObjX64ClassifyLbl(lbl any, textM any, dataM any, bssM any, extM any) any 
 // RIP and external PLT32 relocs.
 func xaObjX64Pass2Code(insts any, pos any, textM any, dataM any, bssM any, extM any, bytesAcc any, relsAcc any) any {
 	if (insts == nil) {
-		return alCons(reverse(bytesAcc), reverse(relsAcc))
+		return alCons(bytesAcc, reverse(relsAcc))
 	} else {
 		ins := alHead(insts)
 		op := alHead(ins)
@@ -8358,7 +8412,7 @@ func xaObjX64Pass2Code(insts any, pos any, textM any, dataM any, bssM any, extM 
 // Pass 2 for relocatable .data: emit raw data bytes and record 64-bit relocations for quad-label entries.
 func xaObjX64Pass2Data(insts any, pos any, textM any, dataM any, bssM any, extM any, bytesAcc any, relsAcc any) any {
 	if (insts == nil) {
-		return alCons(reverse(bytesAcc), reverse(relsAcc))
+		return alCons(bytesAcc, reverse(relsAcc))
 	} else {
 		ins := alHead(insts)
 		op := alHead(ins)
@@ -8524,8 +8578,19 @@ func xaObjX64ApplySymNames(syms any, nameM any, acc any) any {
 	}
 }
 
-// Assemble x86-64 code/data IR into a relocatable ObjBundle ready for xa-obj-elf-emit.
-func xaEmitX64ObjBundle(codeInsts any, dataInsts any, bssSize any, globalDefs any, extSyms any, opts any) any {
+// Keep raw list output for direct assembler callers without a target request; the CLI uses flat payloads.
+// local
+func xaObjX64SectionPayload(chunks any, flatP any) any {
+	if alTruthy(flatP) {
+		return xaObjChunksStr(chunks)
+	} else {
+		return xaObjUnpackChunksLoop(reverse(chunks), nil)
+	}
+}
+
+// Assemble x86-64 code/data IR, selecting the payload representation after encoding the packed chunks.
+// local
+func xaEmitX64ObjBundleFormat(codeInsts any, dataInsts any, bssSize any, globalDefs any, extSyms any, opts any, flatP any) any {
 	ncode := xaNormInsts(codeInsts)
 	ndata := xaNormInsts(dataInsts)
 	cp1 := xaObjX64Pass1(ncode, 0, map[any]any{}, nil)
@@ -8554,9 +8619,9 @@ func xaEmitX64ObjBundle(codeInsts any, dataInsts any, bssSize any, globalDefs an
 	symM := xaObjX64SymMap(localDefs, map[any]any{})
 	gdefsResolved := xaObjX64ResolveGlobals(globalDefs, symM, nil)
 	cp2 := xaObjX64Pass2Code(ncode, 0, textM, dataM, bssM, extM, nil, nil)
-	textBytes := xaObjUnpackChunksLoop(alHead(cp2), nil)
+	textBytes := xaObjX64SectionPayload(alHead(cp2), flatP)
 	dp2 := xaObjX64Pass2Data(ndata, 0, textM, dataM, bssM, extM, nil, nil)
-	dataBytes := xaObjUnpackChunksLoop(alHead(dp2), nil)
+	dataBytes := xaObjX64SectionPayload(alHead(dp2), flatP)
 	tmap := xaObjMapNumTrelocs(alTail(cp2), textM, dataM, map[any]any{}, nil, nil)
 	dmap := xaObjMapNumDrelocs(alTail(dp2), textM, dataM, nth(2, tmap), nth(1, tmap), nil)
 	trelocs := nth(0, tmap)
@@ -8583,6 +8648,11 @@ func xaEmitX64ObjBundle(codeInsts any, dataInsts any, bssSize any, globalDefs an
 	}
 }
 
+// Preserve the byte-list bundle interface for direct, unoptioned assembler callers.
+func xaEmitX64ObjBundle(codeInsts any, dataInsts any, bssSize any, globalDefs any, extSyms any, opts any) any {
+	return xaEmitX64ObjBundleFormat(codeInsts, dataInsts, bssSize, globalDefs, extSyms, opts, nil)
+}
+
 // Encode 7-byte r15-pinned TC load/store (REX.W|B opc ModRM(10,r,7) disp32).
 func xaEncR15opRaw(opc any, r any, off any, acc any) any {
 	rex := xaRex(1, xaRegHi(r), 0, 1)
@@ -8600,7 +8670,7 @@ func xaEncMovR15i64Raw(off any, imm any, acc any) any {
 	return alCons(xaPkU32(i32), __th_2)
 }
 
-// Return exact encoded byte length of an IR instruction, honoring tc-r15 sizing for ops 70/71/150.
+// Return exact encoded byte length of an IR instruction, honoring tc-r15 sizing for ops 70/71/150 and Win64 probe op 180.
 func xaInstSizeOpts(ins any, pos any, tcR15P any) any {
 	if alTruthy(tcR15P) {
 		op := alHead(ins)
@@ -8608,7 +8678,7 @@ func xaInstSizeOpts(ins any, pos any, tcR15P any) any {
 			return 7
 		} else if (op == 150) {
 			return 11
-		} else if (op == 179) {
+		} else if (op == 180) {
 			return 8
 		} else {
 			return xaInstSize(ins, pos)
@@ -8631,7 +8701,7 @@ func xaEncInstRawOpts(ins any, vaddr any, lbls any, acc any, tcR15P any, win64P 
 		return xaEncR15opRaw(137, nth(2, ins), nth(1, ins), acc)
 	} else if (alTruthy(tcR15P) && (op == 150)) {
 		return xaEncMovR15i64Raw(nth(1, ins), nth(2, ins), acc)
-	} else if (alTruthy(win64P) && (op == 179)) {
+	} else if (alTruthy(win64P) && (op == 180)) {
 		return alCons(xaPkU32(xaChkI32(nth(1, ins), "win64-probe")), alCons(xaPk4(72, 133, 164, 36), acc))
 	} else {
 		return xaEncInstRaw(ins, vaddr, lbls, acc)
@@ -8674,7 +8744,7 @@ func xaObjX64Pass1Opts(insts any, pos any, lmap any, revOrd any, tcR15P any) any
 // are resolved in place).
 func xaObjX64Pass2CodeOpts(insts any, pos any, textM any, dataM any, bssM any, extM any, bytesAcc any, relsAcc any, tcR15P any, win64P any) any {
 	if (insts == nil) {
-		return alCons(reverse(bytesAcc), reverse(relsAcc))
+		return alCons(bytesAcc, reverse(relsAcc))
 	} else {
 		ins := alHead(insts)
 		op := alHead(ins)
@@ -9142,7 +9212,7 @@ func xaObjX64CollectUnwind(insts any, pos any, tcR15P any, fn any, start any, mo
 						nk,
 						acc,
 					)
-				} else if (op == 179) {
+				} else if (op == 180) {
 					return xaObjX64CollectUnwind(alTail(insts), npos, tcR15P, fn, start, alSym("nofp"), pro, ops, nk, acc)
 				} else if ((op == 1) && (nth(1, ins) == 5) && (nth(2, ins) == 4)) {
 					return xaObjX64CollectUnwind(
@@ -9213,16 +9283,16 @@ func xaObjX64CollectUnwind(insts any, pos any, tcR15P any, fn any, start any, mo
 	}
 }
 
-// Emit Win64 page probes (op 179 = test [rsp+d], rsp) for every 4 KiB page from rsp-4096 down to rsp-n.
+// Emit Win64 page probes (op 180 = test [rsp+d], rsp) for every 4 KiB page from rsp-4096 down to rsp-n.
 func xaObjX64Win64Probes(k any, n any, acc any) any {
 	if (k > n) {
 		if ((n & 4095) == 0) {
 			return acc
 		} else {
-			return alCons([]any{179, alWrap((0 - n))}, acc)
+			return alCons([]any{180, alWrap((0 - n))}, acc)
 		}
 	} else {
-		return xaObjX64Win64Probes(alWrap((k + 4096)), n, alCons([]any{179, alWrap((0 - k))}, acc))
+		return xaObjX64Win64Probes(alWrap((k + 4096)), n, alCons([]any{180, alWrap((0 - k))}, acc))
 	}
 }
 
@@ -9244,12 +9314,13 @@ func xaObjX64Win64ProbeExpand(insts any, acc any) any {
 	}
 }
 
-// Assemble x86-64 code/data IR into a relocatable ObjBundle honoring tc-r15 and win64 COFF/.pdata options.
+// Assemble x86-64 code/data IR honoring tc-r15 and Win64 unwind options; target-aware callers get flat sections.
 func xaEmitX64ObjBundleOpts(codeInsts any, dataInsts any, bssSize any, globalDefs any, extSyms any, opts any) any {
 	tcR15P := (!(xaObjX64OptGet(opts, alSym("tc-r15"), nil) == nil))
 	win64P := (!(xaObjX64OptGet(opts, alSym("win64"), nil) == nil))
+	flatP := (!(assoc(alSym("target"), opts) == nil))
 	if ((!alTruthy(tcR15P)) && (!alTruthy(win64P))) {
-		return xaEmitX64ObjBundle(codeInsts, dataInsts, bssSize, globalDefs, extSyms, opts)
+		return xaEmitX64ObjBundleFormat(codeInsts, dataInsts, bssSize, globalDefs, extSyms, opts, flatP)
 	} else {
 		ncode0 := xaNormInsts(codeInsts)
 		ncode := func() any { if alTruthy(win64P) { return xaObjX64Win64ProbeExpand(ncode0, nil) }; return ncode0 }()
@@ -9278,10 +9349,10 @@ func xaEmitX64ObjBundleOpts(codeInsts any, dataInsts any, bssSize any, globalDef
 		symM := xaObjX64SymMap(localDefs, map[any]any{})
 		gdefsResolved := xaObjX64ResolveGlobals(globalDefs, symM, nil)
 		cp2 := xaObjX64Pass2CodeOpts(ncode, 0, textM, dataM, bssM, extM, nil, nil, tcR15P, win64P)
-		textBytes := xaObjUnpackChunksLoop(alHead(cp2), nil)
+		textBytes := xaObjX64SectionPayload(alHead(cp2), flatP)
 		trelocs := alTail(cp2)
 		dp2 := xaObjX64Pass2Data(ndata, 0, textM, dataM, bssM, extM, nil, nil)
-		dataBytes := xaObjUnpackChunksLoop(alHead(dp2), nil)
+		dataBytes := xaObjX64SectionPayload(alHead(dp2), flatP)
 		drelocs := alTail(dp2)
 		libP := xaObjX64OptGet(opts, alSym("lib-p"), nil)
 		libPfx := xaObjX64OptGet(opts, alSym("lib-pfx"), "")

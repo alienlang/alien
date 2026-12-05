@@ -1022,10 +1022,14 @@
                              (scname (get (cstate-smem-cnames st1) aname))
                              (scnt (get (cstate-smem-counts st1) aname))
                              (gcname (get (cstate-slice-cnames st1) sname))
-                             (st2 (emit-line st1 (cat "if (" vsi " < 0 || " vsi " >= " (str scnt)
-                                                      " || " vgi " < 0 || " vgi " >= _sl_" gcname ") {")))
+                             ;; A global OOB with an in-bounds smem slot zero-fills that slot,
+                             ;; matching ptx_emit and simt_sim; an smem OOB writes nothing.
+                             (st2 (emit-line st1 (cat "if (" vsi " < 0 || " vsi " >= " (str scnt) ") {")))
                              (st3 (emit-line (push-indent st2) "_local_err |= 1u;"))
-                             (st4 (emit-line (pop-indent st3) "} else {"))
+                             (st3b (emit-line (pop-indent st3) (cat "} else if (" vgi " < 0 || " vgi " >= _sl_" gcname ") {")))
+                             (st3c (emit-line (push-indent st3b) "_local_err |= 1u;"))
+                             (st3d (emit-line st3c (cat scname "[" vsi "] = " (c-zero (nth 2 s)) ";")))
+                             (st4 (emit-line (pop-indent st3d) "} else {"))
                              (st5 (emit-line (push-indent st4) (cat scname "[" vsi "] = _sp_" gcname "[" vgi "];")))
                              (st6 (emit-line (pop-indent st5) "}")))
                         (cons 'ok st6))))))))))

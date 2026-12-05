@@ -9815,6 +9815,23 @@
                "6 pure stdlib helpers pure/non-total classification and soundness guards verified")))
     (and r1 r2 r3 r4)))
 
+;; Diamond imports (B and C both import D; the entry imports B, C and D again under alias d2): one resolution parses
+;; each module file once (3 cached paths for 4 imports of 3 files), stays resolved, and sees D's macro under every name.
+(def xao-st-test-r16-import-cache ((tmp-dir str)) -> bool (!io !fs !try)
+  (let* ((root (xao-path-join tmp-dir "r16dia"))
+         (_m (sys-mkdir root))
+         (_d (write-file (xao-path-join root "dmod.aln") "(module dmod (export dval) (defmacro dmac (x) x) (def dval () 7))\n"))
+         (_b (write-file (xao-path-join root "bmod.aln") "(module bmod (import dmod) (export bval) (def bval () 1))\n"))
+         (_c (write-file (xao-path-join root "cmod.aln") "(module cmod (import dmod :as dd) (export cval) (def cval () 2))\n"))
+         (pp (xao-parse-program "(import bmod) (import cmod) (import dmod :as d2) (def f ((x i64)) -> i64 (fx+ x 0))"))
+         (forms (if (car pp) (cdr pp) nil)))
+    (bind (m unres _me _et _es vis _mt pc)
+      (xao-mg-import-loop-t (xao-mg-imports forms nil) forms (list root) (map) nil (map) (map) nil (map) (map) (map))
+      (xao-st-report "r16-import-diamond-parse-once"
+        (and (car pp) (not unres) (fx= (len pc) 3) (fx= (len vis) 3)
+             (has m 'dmac) (has m 'dmod/dmac) (has m 'dd/dmac) (has m 'd2/dmac))
+        "diamond imports parse each of the 3 module files once; resolution complete; macro seen under every alias"))))
+
 ;; Self-test N-07: unresolved/dotted imports, repeatable --lib-dir resolution, :as/:only/sneaky top-level shadows, and Lean cert honesty.
 (def xao-st-test-n07-import-soundness (laws tmp-dir) (!io !fs !try)
   (let* ((rel-root (xao-path-join tmp-dir "n07rel"))
@@ -10652,7 +10669,7 @@
 
 ;; Self-test review round 3: the declared-return root exception (cancel-demo in plain and Lean-cert mode, no exception
 ;; without a plain matching return type or below the root), trivial dropped if branches, and the run_verify live module.
-(def xao-st-test-r3-root (laws tmp-dir rules-result) (!io !fs !exec !try)
+(def xao-st-test-r3-root (laws tmp-dir certs) (!io !fs !exec !try)
   (let* ((cd-src "(def cancel-demo ((x i64) (y i64)) -> i64 (- (+ x y) y))")
          (cd-exp '((def cancel-demo ((x i64) (y i64)) -> i64 x)))
          (cd-p (xao-parse-program cd-src))
@@ -10660,17 +10677,7 @@
                           (bind (of sv cr) (xao-optimize-program-guarded (cdr cd-p) laws 4 250 t tmp-dir)
                             (and (equal of cd-exp) (fx= (at sv 1) 1) (fx= (at sv 2) 1)
                                  (xao-str-contains-p (xao-emit-lean-proof-text cr laws) "theorem opt_cancel_demo_sound")))))
-         (oc-src (cat "(def factor-demo ((a i64) (b i64) (c i64)) -> i64 (+ (* a b) (* a c)))\n"
-                      "(def cancel-demo ((x i64) (y i64)) -> i64 (- (+ x y) y))\n"
-                      "(def strength-demo ((x i64)) -> i64 (fx* x 8))\n"
-                      "(def dead-branch-demo ((c bool) (x i64) (y i64)) -> i64 (+ (if t x y) (if c y y)))\n"
-                      "(def let-demo ((x i64) (y i64)) -> i64 (let* ((a (+ x 0)) (b (fx* a 4))) (- (+ b y) y)))\n"
-                      "(def strict-let-demo (x) (let ((a (car x))) (if a 1 1)))\n"))
-         (oc-p (xao-parse-program oc-src))
-         (oc-lean (if (car oc-p)
-                    (bind (_of sv cr) (xao-optimize-program-guarded (cdr oc-p) laws 4 250 t tmp-dir)
-                      (if (and (fx= (at sv 1) 6) (fx= (at sv 2) 6)) (xao-emit-lean-proof-text cr laws) ""))
-                    ""))
+         (oc-lean (xao-st-r3-live-cert laws tmp-dir))
          (oc-thm-ok (and (xao-str-contains-p oc-lean "theorem opt_cert_laws_certified")
                          (xao-str-contains-p oc-lean "theorem opt_cert_steps_certified")
                          (xao-str-contains-p oc-lean "theorem opt_factor_demo_sound")
@@ -10720,7 +10727,7 @@
         "run_verify live module: rewritten=6 verified=6 with all 8 required theorems and a direct fx closure guard")
       (if (fx= (len oc-lean) 0)
         (xao-st-report "r3-live-module-lean-kernel" nil "no certificate emitted")
-        (xao-st-lean-kernel-check-named "r3-live-module-lean-kernel" oc-lean tmp-dir rules-result)))))
+        (xao-st-defer-kernel-check "r3-live-module-lean-kernel" oc-lean certs)))))
 
 ;; Locate a trusted Lean 4 executable like alien-verify does (PATH hit, else an owner-verified ~/.local or ~/.elan
 ;; install); nil when absent.
@@ -10739,7 +10746,8 @@
                  nil)))
     (if (and (not (null cand)) (xao-regular-file-p cand)) cand nil)))
 
-;; Compile the trusted rule module once in private self-test scratch; never reuse a persistent .olean.
+;; Compile the trusted rule module once in private self-test scratch; never reuse a persistent .olean. The module is
+;; the critical path of the self-test, so Lean elaborates its independent declarations on 4 threads.
 (def- xao-st-prepare-lean ((tmp-dir str)) -> vec (!fs !exec)
   (let ((lean (xao-st-probe-lean))
         (rules (xao-st-rules-file)))
@@ -10749,44 +10757,178 @@
       (t
        (let* ((rl (xao-path-join tmp-dir "alien_opt_rules.lean"))
               (_w (write-file rl (read-file rules)))
-              (r (sys-exec (list lean "-R" tmp-dir "-o" (xao-path-join tmp-dir "alien_opt_rules.olean") rl) ""))
+              (r (sys-exec (list lean "-j" "4" "-R" tmp-dir "-o" (xao-path-join tmp-dir "alien_opt_rules.olean") rl) ""))
               (diag (cat (nth 1 r) (nth 2 r))))
          (if (and (fx= (car r) 0) (not (xao-str-contains-p diag "sorry")))
            (vec 'ok lean)
            (vec 'fail (cat "Lean rule module: " (str (car r)) " " diag))))))))
 
-;; Kernel-check each independently emitted certificate against the same verified rules, without recompiling them.
-(def- xao-st-lean-kernel-check-named ((name str) (lean-txt str) (tmp-dir str) (rules-result vec)) -> bool (!io !fs !exec)
-  (let ((status (at rules-result 0))
-        (detail (at rules-result 1)))
+;; Lean certificate of the run_verify live module (xao-st-test-r3-root) in Lean-certificate mode, or "" unless all six
+;; defs were rewritten and verified.
+(def- xao-st-r3-live-cert (laws (tmp-dir str)) -> str (!fs-ro !try)
+  (let ((oc-p (xao-parse-program
+                (cat "(def factor-demo ((a i64) (b i64) (c i64)) -> i64 (+ (* a b) (* a c)))\n"
+                     "(def cancel-demo ((x i64) (y i64)) -> i64 (- (+ x y) y))\n"
+                     "(def strength-demo ((x i64)) -> i64 (fx* x 8))\n"
+                     "(def dead-branch-demo ((c bool) (x i64) (y i64)) -> i64 (+ (if t x y) (if c y y)))\n"
+                     "(def let-demo ((x i64) (y i64)) -> i64 (let* ((a (+ x 0)) (b (fx* a 4))) (- (+ b y) y)))\n"
+                     "(def strict-let-demo (x) (let ((a (car x))) (if a 1 1)))\n"))))
+    (if (car oc-p)
+      (bind (_of sv cr) (xao-optimize-program-guarded (cdr oc-p) laws 4 250 t tmp-dir)
+        (if (and (fx= (at sv 1) 6) (fx= (at sv 2) 6)) (xao-emit-lean-proof-text cr laws) ""))
+      "")))
+
+;; Lean certificate of the T9B F2 router-let program (xao-st-test-t9b), or "" unless it rewrote exactly as expected.
+(def- xao-st-t9b-f2-cert (laws) -> str
+  (let ((f2-p (xao-parse-program
+                (cat "(struct (Router !e) (h (fn (i64) i64 !e)))\n"
+                     "(def (f !e) ((r (Router !e)) (n i64)) -> i64 !e (fx* (let (((w (Router !e)) r)) n) 8))\n"))))
+    (if (car f2-p)
+      (bind (of sv cr) (xao-optimize-program-cert-ex (cdr f2-p) laws 4 250 t)
+        (if (and (equal of '((struct (router !e) (h (fn (i64) i64 !e)))
+                             (def (f !e) ((r (router !e)) (n i64)) -> i64 !e (fxshl (let (((w (router !e)) r)) n) 3))))
+                 (fx= (at sv 1) 1) (fx= (at sv 2) 1))
+          (xao-emit-lean-proof-text cr laws)
+          ""))
+      "")))
+
+;; The (name . certificate) list the background Lean chain kernel-checks, in reporting order.
+(def- xao-st-kernel-certs (laws (tmp-dir str)) -> (list any) (!fs-ro !try)
+  (list (cons "r3-live-module-lean-kernel" (xao-st-r3-live-cert laws tmp-dir))
+        (cons "opt-e2e-lean-kernel" (xao-st-opt-e2e-lean-cert laws tmp-dir))
+        (cons "t9b-f2-lean-kernel-router-let" (xao-st-t9b-f2-cert laws))))
+
+;; Certificate queued under name, or nil.
+(def- xao-st-cert-text ((name str) (certs (list any))) -> any
+  (cond
+    ((null certs) nil)
+    ((equal (car (car certs)) name) (cdr (car certs)))
+    (t (xao-st-cert-text name (cdr certs)))))
+
+;; A kernel check runs in the background Lean chain and is reported after the last test; at the test's own position
+;; only confirm that the certificate it built is exactly the one queued for checking.
+(def- xao-st-defer-kernel-check ((name str) (lean-txt str) (certs (list any))) -> bool !io
+  (if (equal (xao-st-cert-text name certs) lean-txt)
+    t
+    (xao-st-report name nil "certificate differs from the one queued for the kernel check")))
+
+;; Kernel-check worker actor: write one certificate and check it against the compiled rules (LEAN_PATH = scratch),
+;; replying (cert name (rc out err)) to parent; a raised error replies rc -1.
+(def xao-st-cert-worker (parent (name str) (lean str) (tmp-dir str) (txt str)) (!actors !fs !exec !try)
+  (let* ((cp (xao-path-join tmp-dir (cat name ".lean")))
+         (r (xa-try (lambda ()
+                      (progn
+                        (write-file cp txt)
+                        (sys-exec (list "/bin/sh" "-c" "LEAN_PATH=\"$1\" exec \"$2\" \"$3\"" "sh" tmp-dir lean cp) ""))))))
+    (send parent (list 'cert name (if (eq (at r 0) 'ok) (at r 1) (list -1 "" (cat "kernel check raised: " (str (at r 1)))))))))
+
+;; Spawn and monitor one kernel-check worker per nonempty certificate; returns the pid -> name map.
+(def- xao-st-spawn-cert-workers ((lean str) (tmp-dir str) (certs (list any)) pids) (!actors !fs !exec !try)
+  (if (null certs)
+    pids
+    (let ((c (car certs)))
+      (if (fx= (len (cdr c)) 0)
+        (xao-st-spawn-cert-workers lean tmp-dir (cdr certs) pids)
+        (let ((pid (spawn xao-st-cert-worker (list (self) (car c) lean tmp-dir (cdr c)))))
+          (progn
+            (monitor pid)
+            (xao-st-spawn-cert-workers lean tmp-dir (cdr certs) (put pids pid (car c)))))))))
+
+;; Collect n worker replies into a name -> (rc out err) map; a worker that dies first counts as a failed check, and
+;; the normal-exit notices are ignored.
+(def- xao-st-collect-certs (pids results (n i64)) (!actors)
+  (if (fx<= n 0)
+    results
+    (let ((msg (recv)))
+      (cond
+        ((and (pairp msg) (eq (car msg) 'cert))
+         (xao-st-collect-certs pids (put results (nth 1 msg) (nth 2 msg)) (fx- n 1)))
+        ((and (pairp msg) (eq (car msg) 'down) (has pids (nth 1 msg)) (not (eq (nth 2 msg) 'normal))
+              (not (has results (get pids (nth 1 msg)))))
+         (xao-st-collect-certs pids (put results (get pids (nth 1 msg)) (list -1 "" "kernel check worker crashed")) (fx- n 1)))
+        (t (xao-st-collect-certs pids results n))))))
+
+;; Background half of the self-test, started before the first test: compile the trusted rule module once, then
+;; kernel-check every queued certificate concurrently against it. Replies (lean-chain rules-result results) to parent.
+(def xao-st-lean-chain (parent (tmp-dir str) (certs (list any))) (!actors !fs !exec !try)
+  (let* ((rr (xao-st-prepare-lean tmp-dir))
+         (res (if (eq (at rr 0) 'ok)
+                (let ((pids (xao-st-spawn-cert-workers (at rr 1) tmp-dir certs (map))))
+                  (xao-st-collect-certs pids (map) (len pids)))
+                (map))))
+    (send parent (list 'lean-chain rr res))))
+
+;; Start the background Lean chain under a monitor; returns its pid.
+(def- xao-st-start-lean-chain ((tmp-dir str) (certs (list any))) (!actors !fs !exec !try)
+  (let ((pid (spawn xao-st-lean-chain (list (self) tmp-dir certs))))
+    (progn
+      (monitor pid)
+      pid)))
+
+;; Wait for the background Lean chain; a chain that dies first is reported as a failed rule-module build.
+(def- xao-st-await-lean-chain (pid) -> vec !actors
+  (let ((msg (recv)))
     (cond
-      ((eq status 'skip) (progn (print (cat "[SKIP] " name ": " detail)) t))
-      ((not (eq status 'ok)) (xao-st-report name nil detail))
-      (t
-       (let* ((cp (xao-path-join tmp-dir (cat name ".lean")))
-              (_w (write-file cp lean-txt))
-              (r (sys-exec (list "/bin/sh" "-c" "LEAN_PATH=\"$1\" exec \"$2\" \"$3\"" "sh" tmp-dir detail cp) ""))
-              (diag (cat (nth 1 r) (nth 2 r)))
-              (ok (and (fx= (car r) 0) (not (xao-str-contains-p diag "sorry")))))
-         (xao-st-report name ok
-           (if ok
-             "Lean-mode certificate kernel-checked (exit 0, no sorry)"
-             (cat "lean exit " (str (car r)) " " (if (fx< (len diag) 300) diag (sub diag 0 300))))))))))
+      ((and (pairp msg) (eq (car msg) 'lean-chain)) (vec (nth 1 msg) (nth 2 msg)))
+      ((and (pairp msg) (eq (car msg) 'down) (equal (nth 1 msg) pid))
+       (vec (vec 'fail (cat "Lean chain died: " (str (nth 2 msg)))) (map)))
+      (t (xao-st-await-lean-chain pid)))))
+
+;; Report the kernel checks in queue order like the inline checks did: SKIP without lean or rules, the build failure
+;; for every check when the rule module failed, else exit 0 with no sorry for each nonempty certificate.
+(def- xao-st-report-kernel-certs ((certs (list any)) (rr vec) results (acc bool)) -> bool !io
+  (if (null certs)
+    acc
+    (let* ((name (car (car certs)))
+           (txt (cdr (car certs)))
+           (status (at rr 0))
+           (detail (at rr 1))
+           (ok (cond
+                 ((eq status 'skip) (progn (print (cat "[SKIP] " name ": " detail)) t))
+                 ((not (eq status 'ok)) (xao-st-report name nil detail))
+                 ((fx= (len txt) 0) (xao-st-report name nil "no certificate emitted"))
+                 (t
+                  (let* ((r (get-or results name (list -1 "" "missing kernel check result")))
+                         (diag (cat (nth 1 r) (nth 2 r)))
+                         (pass (and (fx= (car r) 0) (not (xao-str-contains-p diag "sorry")))))
+                    (xao-st-report name pass
+                      (if pass
+                        "Lean-mode certificate kernel-checked (exit 0, no sorry)"
+                        (cat "lean exit " (str (car r)) " " (if (fx< (len diag) 300) diag (sub diag 0 300))))))))))
+      (xao-st-report-kernel-certs (cdr certs) rr results (and acc ok)))))
+
+;; Join the background Lean chain after the last test and report its kernel checks.
+(def- xao-st-finish-lean-chain (pid (certs (list any))) -> bool (!io !actors)
+  (let ((r (xao-st-await-lean-chain pid)))
+    (xao-st-report-kernel-certs certs (at r 0) (at r 1) t)))
+
+;; Source of the Lean-certificate-mode e2e parity program (xao-st-test-opt-e2e-lean): four certified rewrites and
+;; three type-narrowing cases that must get no theorem.
+(def- xao-st-opt-e2e-lean-src () -> str
+  (cat "(def fold ((x i64)) -> i64 (fx+ (fx* x 8) (fx+ 2 3)))\n"
+       "(def dead ((x i64) (y i64)) -> i64 (if t (fx+ x 0) y))\n"
+       "(def cancel-demo ((x i64) (y i64)) -> i64 (- (+ x y) y))\n"
+       "(def fold3 () -> i64 (+ 1 2))\n"
+       "(def n1 ((c bool)) (if c (+ (if t t 0) 1) 7))\n"
+       "(def n2 (c) (if c (string-length (car (cons 5 0))) 7))\n"
+       "(def n3 (c (y i64)) (if c (string-length (+ y 0)) 7))\n"
+       "(def main () (list (fold 5) (dead 1 2) (cancel-demo 3 4) (fold3) (n1 nil) (n2 nil) (n3 nil 2)))\n"))
+
+;; Lean certificate of the e2e parity program in Lean-certificate mode ("" when it does not parse).
+(def- xao-st-opt-e2e-lean-cert (laws (tmp-dir str)) -> str (!fs-ro !try)
+  (let ((pres (xao-parse-program (xao-st-opt-e2e-lean-src))))
+    (if (null (car pres))
+      ""
+      (bind (_of _sv cr) (xao-optimize-program-guarded (cdr pres) laws 4 250 t tmp-dir)
+        (xao-emit-lean-proof-text cr laws)))))
 
 ;; E2E parity in Lean-certificate mode: the cert-mode output compiles and runs like the original, the type-narrowing
-;; cases get no theorem, and the certificate kernel-checks with lean when it is installed.
-(def xao-st-test-opt-e2e-lean (laws tmp-dir rules-result) (!io !fs !exec !try)
+;; cases get no theorem, and the certificate kernel-checks with lean when it is installed (in the background chain).
+(def xao-st-test-opt-e2e-lean (laws tmp-dir certs) (!io !fs !exec !try)
   (let ((comp (xao-resolve-compiler)))
     (if (null comp)
       (xao-st-report "opt-e2e-lean-parity" nil "alien-compiler binary not found")
-      (let* ((src (cat "(def fold ((x i64)) -> i64 (fx+ (fx* x 8) (fx+ 2 3)))\n"
-                       "(def dead ((x i64) (y i64)) -> i64 (if t (fx+ x 0) y))\n"
-                       "(def cancel-demo ((x i64) (y i64)) -> i64 (- (+ x y) y))\n"
-                       "(def fold3 () -> i64 (+ 1 2))\n"
-                       "(def n1 ((c bool)) (if c (+ (if t t 0) 1) 7))\n"
-                       "(def n2 (c) (if c (string-length (car (cons 5 0))) 7))\n"
-                       "(def n3 (c (y i64)) (if c (string-length (+ y 0)) 7))\n"
-                       "(def main () (list (fold 5) (dead 1 2) (cancel-demo 3 4) (fold3) (n1 nil) (n2 nil) (n3 nil 2)))\n"))
+      (let* ((src (xao-st-opt-e2e-lean-src))
              (pres (xao-parse-program src)))
         (if (null (car pres))
           (xao-st-report "opt-e2e-lean-parity" nil (cdr pres))
@@ -10814,7 +10956,7 @@
               (and (xao-st-report "opt-e2e-lean-parity" ok
                      (cat "cert-mode rewritten=" (str (at sv 1)) " verified=" (str (at sv 2))
                           (if par " parity=EXACT" " parity=MISMATCH") (if thm "" " theorems=WRONG")))
-                   (xao-st-lean-kernel-check-named "opt-e2e-lean-kernel" lean-txt tmp-dir rules-result)))))))))
+                   (xao-st-defer-kernel-check "opt-e2e-lean-kernel" lean-txt certs)))))))))
 
 ;; Compile both sides independently and wait for both exit codes before running either binary.
 (def- xao-st-compile-parity ((comp str) (sp str) (op str) (sb str) (ob str)) -> i64 !exec
@@ -11345,7 +11487,7 @@
     (and r1 r2 r3 r4 r5 r6 r7)))
 
 ;; Self-test Wave-T9B support: !e effect parameters in struct/data/type headers, length-indexed vectors, return-refinement preservation, end-to-end round-trips, and adversarial review regressions (F1..F8).
-(def xao-st-test-t9b (laws tmp-dir rules-result) (!io !fs !exec !try)
+(def xao-st-test-t9b (laws tmp-dir certs) (!io !fs !exec !try)
   (let* ((tp-a (put (map) "a" t))
          (ep-e (put (map) "!e" t))
          (empty-sym (sym ""))
@@ -11671,25 +11813,13 @@
                   "(data (Pipe T !e) (PNone) (PStep (f (fn (T) T !e))))\n(def f ((n i64)) -> i64 (fx+ n 0))\n"
                   '((data (pipe t !e) (pnone) (pstep (f (fn (t) t !e)))) (def f ((n i64)) -> i64 (fx+ n 0))) laws)))
          ;; F2: Lean proof-mode replay carries tctx and produces a kernel-checked theorem (0 sorry / 0 sorryAx)
-         (f2-src
-           (cat "(struct (Router !e) (h (fn (i64) i64 !e)))\n"
-                "(def (f !e) ((r (Router !e)) (n i64)) -> i64 !e (fx* (let (((w (Router !e)) r)) n) 8))\n"))
-         (f2-p (xao-parse-program f2-src))
-         (f2-lean
-           (if (car f2-p)
-             (bind (of sv cr) (xao-optimize-program-cert-ex (cdr f2-p) laws 4 250 t)
-               (if (and (equal of '((struct (router !e) (h (fn (i64) i64 !e)))
-                                    (def (f !e) ((r (router !e)) (n i64)) -> i64 !e (fxshl (let (((w (router !e)) r)) n) 3))))
-                        (fx= (at sv 1) 1) (fx= (at sv 2) 1))
-                 (xao-emit-lean-proof-text cr laws)
-                 ""))
-             ""))
+         (f2-lean (xao-st-t9b-f2-cert laws))
          (f2-ok
            (and (fx> (len f2-lean) 0)
                 (xao-str-contains-p f2-lean "theorem opt_f_sound")
                 (xao-str-contains-p f2-lean "law_fxmul_8_r_sound")
                 (not (xao-str-contains-p f2-lean "congrArg"))
-                (xao-st-lean-kernel-check-named "t9b-f2-lean-kernel-router-let" f2-lean tmp-dir rules-result)))
+                (xao-st-defer-kernel-check "t9b-f2-lean-kernel-router-let" f2-lean certs)))
          ;; F3: alias arg slot kind, unused value arg, and union non-nil after substitution
          (f3-ok
            (and (xao-st-check-prog "t9b-f3-alias-val-slot-eff-reject"
@@ -12013,11 +12143,14 @@
                      "lambda totality/verifier, case otherwise vs t non-int, and cert float + guard verified")))
     (and ok-q2 ok-q0 ok-mod-priv ok-ext-as ok-imp-ord ok-no-exp ok-extra)))
 
-;; Execute the full internal optimizer self-test suite inside a pre-validated private scratch directory.
-(def xao-run-self-test-in (tmp-dir) (!io !fs !exec !try)
+;; Execute the full internal optimizer self-test suite inside a pre-validated private scratch directory. The Lean chain
+;; (rule module build plus the kernel checks of three precomputed certificates) runs in the background while the
+;; in-process tests run, and its checks are reported after them.
+(def xao-run-self-test-in (tmp-dir) (!io !fs !exec !actors !try)
   (let* ((t0 (sys-time-ns))
          (laws (xao-builtin-laws))
-         (rules-result (xao-st-prepare-lean tmp-dir))
+         (certs (xao-st-kernel-certs laws tmp-dir))
+         (chain (xao-st-start-lean-chain tmp-dir certs))
          (all-ok
            (xao-all-pass
              (xao-st-check-prog "greedy-trap-factor"
@@ -12079,17 +12212,18 @@
              (xao-st-test-r5-r4-soundness laws tmp-dir)
              (xao-st-test-w2c laws tmp-dir)
              (xao-st-test-n07-import-soundness laws tmp-dir)
+             (xao-st-test-r16-import-cache tmp-dir)
              (xao-st-test-t7 laws tmp-dir)
              (xao-st-test-syntax-slots laws tmp-dir)
              (xao-st-test-macro-guard-2 laws tmp-dir)
              (xao-st-test-redteam-fixes laws tmp-dir)
              (xao-st-test-r2-fixes laws tmp-dir)
-             (xao-st-test-r3-root laws tmp-dir rules-result)
+             (xao-st-test-r3-root laws tmp-dir certs)
              (xao-st-test-opt-e2e laws tmp-dir)
-             (xao-st-test-opt-e2e-lean laws tmp-dir rules-result)
+             (xao-st-test-opt-e2e-lean laws tmp-dir certs)
              (xao-st-test-w8-fixes laws tmp-dir)
              (xao-st-test-t9a laws tmp-dir)
-             (xao-st-test-t9b laws tmp-dir rules-result)
+             (xao-st-test-t9b laws tmp-dir certs)
              (xao-st-test-t9c laws tmp-dir)
              (xao-st-test-r29-soundness laws tmp-dir)
              (let ((bad-ver (xao-verify-one-step-ctx
@@ -12097,7 +12231,8 @@
                               "sub_zero_r" 0 (xao-build-law-map laws) (map) (map) (put (map) 'x t))))
                (progn
                  (print (cat "  [" (if (null bad-ver) "PASS" "FAIL") "] thread-last-verify-reject"))
-                 (null bad-ver)))))
+                 (null bad-ver)))
+             (xao-st-finish-lean-chain chain certs)))
          (ms (xao-format-ms (- (sys-time-ns) t0))))
     (progn
       (print (cat "SELF-TEST " (if all-ok "ALL PASSED" "FAILED")
@@ -12114,7 +12249,7 @@
          "_" dir) "")) 0)))
 
 ;; Validate the scratch directory passed to --self-test-in, run the suite, and delete all scratch contents.
-(def xao-run-self-test-in-guarded ((dir str)) -> i64 (!io !fs !exec !try)
+(def xao-run-self-test-in-guarded ((dir str)) -> i64 (!io !fs !exec !actors !try)
   (if (xao-self-test-dir-ok-p dir)
     (let* ((rc (xao-run-self-test-in dir))
            (cl (sys-exec (list "/usr/bin/find" dir "-mindepth" "1" "-delete") "")))
@@ -12370,10 +12505,24 @@
                  (exptm (xao-project-exported-tdecls-loop (map-keys seen) al (car er) (cdr er) (map))))
             (cons t (put mt1 mname exptm))))))))
 
-;; Resolve (import ...) declarations recursively across entry-dir and --lib-dir roots, returning macros, unresolved flag, exports, leaked top shadows, external strict flag, visited paths, and exported module type declarations.
-(def- xao-mg-import-loop-t ((imps (list any)) (forms (list any)) (search-roots xao-str-list) (m xao-sym-set) (unres bool) (mod-exps xao-mod-exports) (ext-top xao-shadow-set) (ext-strict bool) (visited xao-str-set) mod-tdecls) -> (values xao-sym-set bool xao-mod-exports xao-shadow-set bool xao-str-set any) (!fs-ro !try)
+;; Read and parse one imported module file, reusing a parse already made in this resolution (the same path is
+;; imported by many modules and the result depends only on the file): returns (vec ok-p forms pcache).
+(def- xao-mg-read-module ((path str) pcache) -> vec (!fs-ro !try)
+  (let ((hit (get-or pcache path nil)))
+    (if (not (null hit))
+      (vec t hit pcache)
+      (let ((rd (xa-try (lambda () (read-file path)))))
+        (if (not (eq (at rd 0) 'ok))
+          (vec nil nil pcache)
+          (let ((pr (xao-parse-program-raw (at rd 1))))
+            (if (null (car pr))
+              (vec nil nil pcache)
+              (vec t (cdr pr) (put pcache path (cdr pr))))))))))
+
+;; Resolve (import ...) declarations recursively across entry-dir and --lib-dir roots, returning macros, unresolved flag, exports, leaked top shadows, external strict flag, visited paths, exported module type declarations, and the module parse cache.
+(def- xao-mg-import-loop-t ((imps (list any)) (forms (list any)) (search-roots xao-str-list) (m xao-sym-set) (unres bool) (mod-exps xao-mod-exports) (ext-top xao-shadow-set) (ext-strict bool) (visited xao-str-set) mod-tdecls pc) -> (values xao-sym-set bool xao-mod-exports xao-shadow-set bool xao-str-set any any) (!fs-ro !try)
   (if (null imps)
-    (values m unres mod-exps ext-top ext-strict visited mod-tdecls)
+    (values m unres mod-exps ext-top ext-strict visited mod-tdecls pc)
     (let* ((imp (car imps))
            (raw-name (if (and (pairp (cdr imp)) (symbolp (cadr imp)))
                        (str (cadr imp))
@@ -12386,45 +12535,43 @@
            (alias (at opts 1)))
       (cond
         ((or (null raw-name) (null opts-ok) (not (xao-valid-mod-name-p raw-name)))
-         (xao-mg-import-loop-t (cdr imps) forms search-roots m t mod-exps ext-top ext-strict visited mod-tdecls))
+         (xao-mg-import-loop-t (cdr imps) forms search-roots m t mod-exps ext-top ext-strict visited mod-tdecls pc))
         ((xao-mg-in-file-module-p forms mname)
          (let ((m1 (xao-mg-collect-in-file-mod forms mname alias m)))
-           (xao-mg-import-loop-t (cdr imps) forms search-roots m1 unres mod-exps ext-top ext-strict visited mod-tdecls)))
+           (xao-mg-import-loop-t (cdr imps) forms search-roots m1 unres mod-exps ext-top ext-strict visited mod-tdecls pc)))
         (t
          (let ((path (xao-mg-find-mod-file search-roots raw-name mname)))
            (if (or (null path) (eq path 'err))
-             (xao-mg-import-loop-t (cdr imps) forms search-roots m t mod-exps ext-top ext-strict visited mod-tdecls)
-             (let ((rd (xa-try (lambda () (read-file path)))))
-               (if (not (eq (at rd 0) 'ok))
-                 (xao-mg-import-loop-t (cdr imps) forms search-roots m t mod-exps ext-top ext-strict visited mod-tdecls)
-                 (let ((pr (xao-parse-program-raw (at rd 1))))
-                   (if (null (car pr))
-                     (xao-mg-import-loop-t (cdr imps) forms search-roots m t mod-exps ext-top ext-strict visited mod-tdecls)
-                     (let* ((ext-forms (cdr pr))
-                            (m1 (xao-mg-collect ext-forms mname alias m)))
-                       (cond
-                         ((has visited path)
-                          (xao-mg-import-loop-t (cdr imps) forms search-roots m1 unres mod-exps ext-top ext-strict visited mod-tdecls))
-                         ((fx>= (len visited) 256)
-                          (xao-mg-import-loop-t (cdr imps) forms search-roots m1 t mod-exps ext-top ext-strict visited mod-tdecls))
-                         (t
-                          (let ((vis1 (put visited path t))
-                                (sub-imps (xao-mg-imports ext-forms nil)))
-                            (bind (m2 unres2 me2 et2 es2 vis2 mt2)
-                              (xao-mg-import-loop-t sub-imps ext-forms search-roots m1 unres mod-exps ext-top ext-strict vis1 mod-tdecls)
-                              (let* ((me3 (xao-collect-ext-mod-exports ext-forms mname me2))
-                                     (sc-ext (xao-mg-scan-toplevel ext-forms es2 m2))
-                                     (mtr (xao-collect-ext-mod-tdecls ext-forms mname mt2))
-                                     (es3 (or (car sc-ext) (null (car mtr))))
-                                     (m3 (cdr sc-ext))
-                                     (et-local (xao-apply-imports-in-body ext-forms me3 (xao-collect-top-shadow ext-forms (map))))
-                                     (et3 (xao-shadow-merge-op-only et2 et-local)))
-                                (xao-mg-import-loop-t (cdr imps) forms search-roots m3 unres2 me3 et3 es3 vis2 (cdr mtr)))))))))))))))))))
+             (xao-mg-import-loop-t (cdr imps) forms search-roots m t mod-exps ext-top ext-strict visited mod-tdecls pc)
+             (let* ((rm (xao-mg-read-module path pc))
+                    (pc1 (at rm 2)))
+               (if (null (at rm 0))
+                 (xao-mg-import-loop-t (cdr imps) forms search-roots m t mod-exps ext-top ext-strict visited mod-tdecls pc1)
+                 (let* ((ext-forms (at rm 1))
+                        (m1 (xao-mg-collect ext-forms mname alias m)))
+                   (cond
+                     ((has visited path)
+                      (xao-mg-import-loop-t (cdr imps) forms search-roots m1 unres mod-exps ext-top ext-strict visited mod-tdecls pc1))
+                     ((fx>= (len visited) 256)
+                      (xao-mg-import-loop-t (cdr imps) forms search-roots m1 t mod-exps ext-top ext-strict visited mod-tdecls pc1))
+                     (t
+                      (let ((vis1 (put visited path t))
+                            (sub-imps (xao-mg-imports ext-forms nil)))
+                        (bind (m2 unres2 me2 et2 es2 vis2 mt2 pc2)
+                          (xao-mg-import-loop-t sub-imps ext-forms search-roots m1 unres mod-exps ext-top ext-strict vis1 mod-tdecls pc1)
+                          (let* ((me3 (xao-collect-ext-mod-exports ext-forms mname me2))
+                                 (sc-ext (xao-mg-scan-toplevel ext-forms es2 m2))
+                                 (mtr (xao-collect-ext-mod-tdecls ext-forms mname mt2))
+                                 (es3 (or (car sc-ext) (null (car mtr))))
+                                 (m3 (cdr sc-ext))
+                                 (et-local (xao-apply-imports-in-body ext-forms me3 (xao-collect-top-shadow ext-forms (map))))
+                                 (et3 (xao-shadow-merge-op-only et2 et-local)))
+                            (xao-mg-import-loop-t (cdr imps) forms search-roots m3 unres2 me3 et3 es3 vis2 (cdr mtr) pc2))))))))))))))))
 
 ;; Resolve (import ...) declarations recursively across entry-dir and --lib-dir roots, returning macros, unresolved flag, exports, leaked top shadows, external strict flag, and visited paths.
 (def xao-mg-import-loop ((imps (list any)) (forms (list any)) (search-roots xao-str-list) (m xao-sym-set) (unres bool) (mod-exps xao-mod-exports) (ext-top xao-shadow-set) (ext-strict bool) (visited xao-str-set)) -> (values xao-sym-set bool xao-mod-exports xao-shadow-set bool xao-str-set) (!fs-ro !try)
-  (bind (m1 u1 me1 et1 es1 vis1 _mt1)
-    (xao-mg-import-loop-t imps forms search-roots m unres mod-exps ext-top ext-strict visited (map))
+  (bind (m1 u1 me1 et1 es1 vis1 _mt1 _pc1)
+    (xao-mg-import-loop-t imps forms search-roots m unres mod-exps ext-top ext-strict visited (map) (map))
     (values m1 u1 me1 et1 es1 vis1)))
 
 ;; Stack-walk an expression to detect any list headed by a known macro name. Quoted data is walked too: `(quote ...)`
@@ -12593,8 +12740,8 @@
 (def xao-mg-resolve ((forms (list any)) (dir str) (lib-dirs xao-str-list)) -> vec (!fs-ro !try)
   (let ((m0 (xao-mg-collect forms nil nil (map)))
         (me0 (xao-collect-mod-exports-with-imps forms (xao-collect-mod-exports forms (map)))))
-    (bind (m1 unres mod-exps ext-top ext-strict _vis mod-tdecls)
-      (xao-mg-import-loop-t (xao-mg-imports forms nil) forms (cons dir lib-dirs) m0 nil me0 (map) nil (map) (map))
+    (bind (m1 unres mod-exps ext-top ext-strict _vis mod-tdecls _pc)
+      (xao-mg-import-loop-t (xao-mg-imports forms nil) forms (cons dir lib-dirs) m0 nil me0 (map) nil (map) (map) (map))
       (vec m1 unres mod-exps ext-top ext-strict mod-tdecls))))
 
 ;; Fail-closed result: every form kept verbatim, defuns counted, rewritten=0 verified=0, no Lean certificate records.
@@ -12734,7 +12881,7 @@
                    0))))))))))
 
 ;; Exported CLI entrypoint dispatching help, built-in law listing, self-test, and file optimization modes.
-(def xa-cli-main () (!io !fs !exec !try)
+(def xa-cli-main () (!io !fs !exec !actors !try)
   (let* ((argv (sys-argv))
          (args (if (null argv) nil (cdr argv))))
     (if (null args)

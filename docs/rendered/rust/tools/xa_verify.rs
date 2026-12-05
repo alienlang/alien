@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 1009 fns, 0 structs | 35 effectful]
+// [Alien pure view (rust) | 1072 fns, 0 structs | 35 effectful]
 // effects: pmap=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -9969,29 +9969,31 @@ pub fn xan_s_cc_collect_int_eqs(tids: Val, terms: Val, adj: Val, acc: Val) -> Va
     }
 }
 
-/// Solver state: (vec bank bank-n steps-rev active step-limit)
-/// Append a derived linear inequality and its kernel-checkable proof step to the solver's CG bank.
+/// Solver state: (vec mixes bank-n steps-rev active step-limit)
+/// The solver never reads bank rows back (live rows travel in `active` as (idx . lin), and the kernel rebuilds its
+/// own bank from the hypotheses and steps), so only bank-n, the index the next derived row takes, is tracked. Slot 0
+/// holds the read-only per-refutation term weight table of xan-s-make-mixes.
+/// Append a derived linear inequality and its kernel-checkable proof step at the next CG bank index.
 pub fn xan_s_emit_step(st: Val, step: Val, lin: Val) -> Val {
-    let bank = al_at(st, 0);
+    let mixes = al_at(st, 0);
     let bn = al_at(st, 1);
     let srev = al_at(st, 2);
     let act = al_at(st, 3);
     let lim = al_at(st, 4);
-    let nbank = map_put(bank, bn, lin);
-    vec![nbank, al_wrap((bn + 1)), cons(step, srev), cons(cons(bn, lin), act), lim]
+    vec![mixes, al_wrap((bn + 1)), cons(step, srev), cons(cons(bn, lin), act), lim]
 }
 
 /// Load inequalities in bank order, or return the first constant contradiction without building its suffix.
 // local
-fn xan_s_load_hyps(hyps: Vec<Val>, idx: i64, bank: XanIntAnyUMap, act_rev: Vec<Val>) -> Val {
+fn xan_s_load_hyps(hyps: Vec<Val>, idx: i64, mixes: Vec<i64>, act_rev: Vec<Val>) -> Val {
     if hyps.is_none() {
-        cons(None, vec![bank, idx, None, reverse(act_rev), 6000])
+        cons(None, vec![mixes, idx, None, reverse(act_rev), 6000])
     } else {
         let h = head(hyps);
         if al_truthy(xan_lin_is_contra_p(h)) {
             cons(idx, None)
         } else {
-            xan_s_load_hyps(tail(hyps), al_wrap((idx + 1)), map_put(bank, idx, h), cons(cons(idx, h), act_rev))
+            xan_s_load_hyps(tail(hyps), al_wrap((idx + 1)), mixes, cons(cons(idx, h), act_rev))
         }
     }
 }
@@ -10085,148 +10087,275 @@ pub fn xan_s_inject_static_nl(tids: Val, all_tids: Val, terms: Val, st: Val) -> 
 }
 
 /// GCD normalize active list & deduplicate/subsume identical coeff vectors (keep max c0)
-pub fn xan_s_gcd_norm_loop(act: Val, bank: Val, bn: Val, srev: Val, out_act: Val) -> Val {
+/// Rows below the watermark `wm` already passed this loop (gcd 1, neither contradiction nor tautology) and rows are
+/// immutable, so they are kept as is without recomputing the gcd; every row at or above `wm` is new since that pass.
+pub fn xan_s_gcd_norm_loop(act: Val, mixes: Val, bn: Val, srev: Val, out_act: Val, wm: i64) -> Val {
     if act.is_none() {
-        vec![None, bank, bn, srev, reverse(out_act)]
+        vec![None, mixes, bn, srev, reverse(out_act)]
     } else {
         let item = head(act);
         let idx = head(item);
         let lin = tail(item);
-        if al_truthy(xan_lin_is_contra_p(lin)) {
-            vec![idx, bank, bn, srev, out_act]
-        } else if al_truthy(xan_lin_is_taut_p(lin)) {
-            xan_s_gcd_norm_loop(tail(act), bank, bn, srev, out_act)
+        if (idx < wm) {
+            xan_s_gcd_norm_loop(tail(act), mixes, bn, srev, cons(item, out_act), wm)
+        } else if tail(lin).is_none() {
+            if (head(lin) > 0) {
+                vec![idx, mixes, bn, srev, out_act]
+            } else {
+                xan_s_gcd_norm_loop(tail(act), mixes, bn, srev, out_act, wm)
+            }
         } else {
-            let g = xan_lin_coeffs_gcd(tail(lin), 0);
+            let g = xan_s_coeffs_gcd(tail(lin), 0);
             if (g > 1) {
-                let nlin = xan_lin_cg_div(lin, g);
-                if al_truthy(xan_lin_is_contra_p(nlin)) {
-                    vec![bn, map_put(bank, bn, nlin), al_wrap((bn + 1)), cons(vec![sym("div"), idx, g], srev), out_act]
-                } else if al_truthy(xan_lin_is_taut_p(nlin)) {
-                    xan_s_gcd_norm_loop(tail(act), bank, bn, srev, out_act)
+                let nlin = cons(xan_ceil_div(head(lin), g), xan_lin_div_coeffs(tail(lin), g, None));
+                if (!tail(nlin).is_none()) {
+                    xan_s_gcd_norm_loop(tail(act), mixes, al_wrap((bn + 1)), cons(vec![sym("div"), idx, g], srev), cons(cons(bn, nlin), out_act), wm)
+                } else if (head(nlin) > 0) {
+                    vec![bn, mixes, al_wrap((bn + 1)), cons(vec![sym("div"), idx, g], srev), out_act]
                 } else {
-                    xan_s_gcd_norm_loop(tail(act), map_put(bank, bn, nlin), al_wrap((bn + 1)), cons(vec![sym("div"), idx, g], srev), cons(cons(bn, nlin), out_act))
+                    xan_s_gcd_norm_loop(tail(act), mixes, bn, srev, out_act, wm)
                 }
             } else {
-                xan_s_gcd_norm_loop(tail(act), bank, bn, srev, cons(item, out_act))
+                xan_s_gcd_norm_loop(tail(act), mixes, bn, srev, cons(item, out_act), wm)
             }
         }
     }
 }
 
-/// Pack two small term IDs and their relative unit sign into a disjoint key range.
-/// The first sign picks k or -1-k, so complementing a packed key still negates the whole vector.
+/// The exact gcd of a nonempty coefficient list (as xan-lin-coeffs-gcd), stopping at the first unit coefficient or
+/// unit partial gcd; g is the gcd so far (0 to start).
 // local
-fn xan_s_cs_unit_pair_key(p: (i64, i64), q: (i64, i64), fallback: Vec<Val>) -> Val {
-    let v = head(p);
-    let w = head(q);
-    let c = tail(p);
-    let d = tail(q);
-    if ((v >= 0) &&
-        (v < w) &&
-        (w < 134217728) &&
-        (al_eq(c, 1) || al_eq(c, -1)) &&
-        (al_eq(d, 1) || al_eq(d, -1))) {
-        let k = al_wrap(((if al_eq(c, d) { 54043195528445952 } else { 36028797018963968 }) + al_wrap((al_wrap((v * 134217728)) + w))));
-        if al_eq(c, 1) {
-            k
-        } else {
-            al_wrap((-1 - k))
-        }
+fn xan_s_coeffs_gcd(cs: Vec<Val>, g: Val) -> Val {
+    if cs.is_none() {
+        g
     } else {
-        fallback
+        let c = tail(head(cs));
+        if (al_eq(c, 1) || al_eq(c, -1)) {
+            1
+        } else {
+            let ac = (if (c < 0) { (0 - c) } else { c });
+            let ng = (if (g == 0) { ac } else { (if (ac == 0) { g } else { xan_gcd_loop(g, ac) }) });
+            if (ng == 1) {
+                1
+            } else {
+                xan_s_coeffs_gcd(tail(cs), ng)
+            }
+        }
     }
 }
 
-/// Encode common unit directions as fixnums, using exact structural keys outside the packed ranges.
+/// Pseudo-random direction-hash weight of a small term ID (xorshift-multiply mix).
 // local
-fn xan_s_cs_key(cs: Vec<Val>) -> Val {
+fn xan_s_var_mix(v: i64) -> i64 {
+    let x1 = al_wrap((al_wrap((v + 40503)) * 1024819115206086677));
+    let x2 = (x1 ^ (x1 >> 29));
+    let x3 = al_wrap((x2 * 945431628472861957));
+    (x3 ^ (x3 >> 31))
+}
+
+/// Fill slots v..n-1 of a weight table with xan-s-var-mix.
+// local
+// !unique: tb: !i64-vec, -> !i64-vec
+fn xan_s_fill_mixes(tb: Vec<i64>, v: i64, n: i64) -> Vec<i64> {
+    if (v >= n) {
+        tb
+    } else {
+        xan_s_fill_mixes(map_put(tb, v, xan_s_var_mix(v)), al_wrap((v + 1)), n)
+    }
+}
+
+/// Per-refutation table of the direction-hash weight of every term ID below n (at least one slot). It rides in solver
+/// state slot 0, and its length also bounds the term IDs counted in a vector by xan-s-count-signs-fused.
+// local
+fn xan_s_make_mixes(n: i64) -> Vec<i64> {
+    let m = (if (n > 0) { n } else { 1 });
+    xan_s_fill_mixes(vec![0; (m) as usize], 0, m)
+}
+
+/// Linear direction hash sum(c_i * mix(v_i)) of a coefficient vector in wrapping fixnum arithmetic (mix read from the
+/// table for IDs it covers), so the opposite vector hashes to the exact negation. Returns nil unless every term ID and
+/// coefficient is an exact integer strictly inside (-2^40, 2^40) (other vectors take the structural path).
+// local
+fn xan_s_cs_hash(cs: Vec<Val>, mixes: Vec<i64>, h: i64) -> Val {
     if cs.is_none() {
-        cs
+        h
     } else {
         let p = head(cs);
-        let tail_2 = tail(cs);
-        if tail_2.is_none() {
-            let v = head(p);
-            let c = tail(p);
-            if ((v < 0) || (v >= 36028797018963968)) {
-                cs
-            } else if al_eq(c, 1) {
-                v
-            } else if al_eq(c, -1) {
-                al_wrap((-1 - v))
-            } else {
-                cs
-            }
-        } else if tail(tail_2).is_none() {
-            xan_s_cs_unit_pair_key(p, head(tail_2), cs)
+        let v = head(p);
+        let c = tail(p);
+        if (numberp(v) &&
+            numberp(c) &&
+            (v > -1099511627776) &&
+            (v < 1099511627776) &&
+            (c > -1099511627776) &&
+            (c < 1099511627776)) {
+            xan_s_cs_hash(tail(cs), mixes, al_wrap((h + al_wrap((c * (if ((v >= 0) && (v < mixes.len())) { al_at(mixes, v) } else { xan_s_var_mix(v) }))))))
         } else {
-            cs
+            None
         }
     }
 }
 
-/// Look up the opposite direction using the fixnum encoding or exact coefficient negation.
+/// True when two small-valued coefficient vectors are identical term by term (exact `equal` on hashed vectors).
 // local
-fn xan_s_cs_opposite_key(key: Val) -> Val {
-    if numberp(key) {
-        al_wrap((-1 - key))
+fn xan_s_cs_eq_p(a: Vec<Val>, b: Vec<Val>) -> bool {
+    if a.is_none() {
+        b.is_none()
+    } else if b.is_none() {
+        None
     } else {
-        xan_lin_neg_coeffs(key, None)
+        let pa = head(a);
+        let pb = head(b);
+        if ((head(pa) == head(pb)) && (tail(pa) == tail(pb))) {
+            xan_s_cs_eq_p(tail(a), tail(b))
+        } else {
+            None
+        }
     }
 }
 
-/// Deduplicate active inequalities sharing the same coefficient vector, keeping only the tightest constant term.
-pub fn xan_s_dedup_active_loop(act: Vec<Val>, best_map: XanAnyUMap, key_order: Vec<Val>) -> Val {
-    if act.is_none() {
-        cons(None, xan_s_dedup_collect(key_order, best_map, None))
+/// True when small-valued vector b is exactly the negation of a (same term IDs, opposite coefficients).
+// local
+fn xan_s_cs_neg_p(a: Vec<Val>, b: Vec<Val>) -> bool {
+    if a.is_none() {
+        b.is_none()
+    } else if b.is_none() {
+        None
     } else {
+        let pa = head(a);
+        let pb = head(b);
+        if ((head(pa) == head(pb)) && (al_wrap((tail(pa) + tail(pb))) == 0)) {
+            xan_s_cs_neg_p(tail(a), tail(b))
+        } else {
+            None
+        }
+    }
+}
+
+/// Table slot where probing for a vector with direction hash h starts: a final xorshift-multiply avalanche (the linear
+/// hash keeps the low-bit patterns of its coefficients) masked to the table size.
+// local
+fn xan_s_slot(h: i64, mask: i64) -> i64 {
+    let x = al_wrap(((h ^ (h >> 31)) * 945431628472861957));
+    ((x ^ (x >> 29)) & mask)
+}
+
+/// Smallest power of two m >= 2n (from the given start): an open-addressing table that is at most half full.
+// local
+fn xan_s_table_size(n: i64, m: i64) -> i64 {
+    if (m >= al_wrap((2 * n))) {
+        m
+    } else {
+        xan_s_table_size(n, al_wrap((m * 2)))
+    }
+}
+
+/// One open-addressing pass of the direction dedup. Small vectors live in `tbl` (2^k slots, linear probing), each slot
+/// holding 1 + the position in `rows` of the current best row of one exact coefficient vector (0 = empty slot); any
+/// other vector keeps its exact structural key in `slow`. A vector and its negation always take the same path. Modes:
+/// 0 starts row p, 1 probes from slot s for the opposite vector, 2 probes from slot s for the same vector (s2 is where
+/// the same-vector probe starts). `key-order` collects the slot (or structural key) of every distinct vector, newest
+/// first.
+// local
+// !unique: tbl: !i64-vec
+fn xan_s_dedup_tbl_loop(act: Vec<Val>, mixes: Vec<i64>, p: i64, tbl: Vec<i64>, rows: Vec<Val>, mask: i64, slow: XanAnyUMap, key_order: Vec<Val>, mode: i64, s: i64, s2: i64) -> Val {
+    if act.is_none() {
+        cons(None, xan_s_dedup_collect(key_order, tbl, rows, slow, None))
+    } else if (mode == 0) {
         let item = head(act);
         let lin = tail(item);
-        let key = xan_s_cs_key(tail(lin));
-        let opp = best_map.get(xan_s_cs_opposite_key(key));
-        if ((!opp.is_none()) && ((head(lin) + head(tail(opp))) > 0)) {
-            cons(cons(item, opp), None)
-        } else {
-            let prev = best_map.get(key);
-            if (!prev.is_none()) {
-                if (head(lin) > head(tail(prev))) {
-                    xan_s_dedup_active_loop(tail(act), map_put(best_map, key, item), key_order)
-                } else {
-                    xan_s_dedup_active_loop(tail(act), best_map, key_order)
-                }
+        let cs = tail(lin);
+        let hh = xan_s_cs_hash(cs, mixes, 0);
+        if hh.is_none() {
+            let opp = slow.get(xan_lin_neg_coeffs(cs, None));
+            if ((!opp.is_none()) && ((head(lin) + head(tail(opp))) > 0)) {
+                cons(cons(item, opp), None)
             } else {
-                xan_s_dedup_active_loop(tail(act), map_put(best_map, key, item), cons(key, key_order))
+                let prev = slow.get(cs);
+                if prev.is_none() {
+                    xan_s_dedup_tbl_loop(tail(act), mixes, al_wrap((p + 1)), tbl, rows, mask, map_put(slow, cs, item), cons(cs, key_order), 0, 0, 0)
+                } else if (head(lin) > head(tail(prev))) {
+                    xan_s_dedup_tbl_loop(tail(act), mixes, al_wrap((p + 1)), tbl, rows, mask, map_put(slow, cs, item), key_order, 0, 0, 0)
+                } else {
+                    xan_s_dedup_tbl_loop(tail(act), mixes, al_wrap((p + 1)), tbl, rows, mask, slow, key_order, 0, 0, 0)
+                }
+            }
+        } else {
+            xan_s_dedup_tbl_loop(act, mixes, p, tbl, rows, mask, slow, key_order, 1, xan_s_slot(al_wrap((0 - hh)), mask), xan_s_slot(hh, mask))
+        }
+    } else if (mode == 1) {
+        let v = al_at(tbl, s);
+        if (v == 0) {
+            xan_s_dedup_tbl_loop(act, mixes, p, tbl, rows, mask, slow, key_order, 2, s2, s2)
+        } else {
+            let r = al_at(rows, al_wrap((v - 1)));
+            let item = head(act);
+            if (!(al_truthy(xan_s_cs_neg_p(tail(tail(r)), tail(tail(item)))))) {
+                xan_s_dedup_tbl_loop(act, mixes, p, tbl, rows, mask, slow, key_order, 1, (al_wrap((s + 1)) & mask), s2)
+            } else if ((head(tail(item)) + head(tail(r))) > 0) {
+                cons(cons(item, r), None)
+            } else {
+                xan_s_dedup_tbl_loop(act, mixes, p, tbl, rows, mask, slow, key_order, 2, s2, s2)
+            }
+        }
+    } else {
+        let v = al_at(tbl, s);
+        if (v == 0) {
+            xan_s_dedup_tbl_loop(tail(act), mixes, al_wrap((p + 1)), map_put(tbl, s, al_wrap((p + 1))), rows, mask, slow, cons(s, key_order), 0, 0, 0)
+        } else {
+            let r = al_at(rows, al_wrap((v - 1)));
+            let item = head(act);
+            if (!(al_truthy(xan_s_cs_eq_p(tail(tail(r)), tail(tail(item)))))) {
+                xan_s_dedup_tbl_loop(act, mixes, p, tbl, rows, mask, slow, key_order, 2, (al_wrap((s + 1)) & mask), s2)
+            } else if (head(tail(item)) > head(tail(r))) {
+                xan_s_dedup_tbl_loop(tail(act), mixes, al_wrap((p + 1)), map_put(tbl, s, al_wrap((p + 1))), rows, mask, slow, key_order, 0, 0, 0)
+            } else {
+                xan_s_dedup_tbl_loop(tail(act), mixes, al_wrap((p + 1)), tbl, rows, mask, slow, key_order, 0, 0, 0)
             }
         }
     }
 }
 
-/// Materialize the deduplicated active inequality list from the best-per-direction map.
-pub fn xan_s_dedup_collect(keys: Val, best_map: Val, acc: Val) -> Val {
+/// Materialize the deduplicated active inequality list (final best row per vector) in first-occurrence order.
+// local
+// !unique: tbl: !i64-vec
+fn xan_s_dedup_collect(keys: Vec<Val>, tbl: Vec<i64>, rows: Vec<Val>, slow: XanAnyUMap, acc: Vec<Val>) -> Vec<Val> {
     if keys.is_none() {
         acc
     } else {
-        xan_s_dedup_collect(tail(keys), best_map, cons(best_map.get(head(keys)), acc))
+        let k = head(keys);
+        let row = (if numberp(k) { al_at(rows, al_wrap((al_at(tbl, k) - 1))) } else { slow.get(k) });
+        xan_s_dedup_collect(tail(keys), tbl, rows, slow, cons(row, acc))
     }
 }
 
-/// Returns (cons contra-idx-or-nil updated-st)
-pub fn xan_s_norm_and_dedup(st: Val) -> Val {
-    let nr = xan_s_gcd_norm_loop(al_at(st, 3), al_at(st, 0), al_at(st, 1), al_at(st, 2), None);
+/// Deduplicate active inequalities sharing the same coefficient vector, keeping only the tightest constant term (the
+/// first row on ties) at the vector's first position. Returns (cons nil rows), or (cons (cons row opp) nil) for the
+/// first row whose opposite vector's current best makes the constant sum positive.
+pub fn xan_s_dedup_active(act: Vec<Val>, mixes: Vec<i64>) -> Val {
+    let n = xan_proper_list_len(act);
+    if (n == 0) {
+        cons(None, None)
+    } else {
+        let m = xan_s_table_size(n, 8);
+        xan_s_dedup_tbl_loop(act, mixes, 0, vec![0; (m) as usize], apply(vec, act), al_wrap((m - 1)), HashMap::new(), None, 0, 0, 0)
+    }
+}
+
+/// Returns (cons contra-idx-or-nil updated-st); rows of st with bank index below wm are already normalized.
+pub fn xan_s_norm_and_dedup(st: Val, wm: i64) -> Val {
+    let nr = xan_s_gcd_norm_loop(al_at(st, 3), al_at(st, 0), al_at(st, 1), al_at(st, 2), None, wm);
     if (!(al_at(nr, 0)).is_none()) {
         cons(al_at(nr, 0), vec![al_at(nr, 1), al_at(nr, 2), al_at(nr, 3), None, al_at(st, 4)])
     } else {
-        let dr = xan_s_dedup_active_loop(al_at(nr, 4), HashMap::new(), None);
+        let dr = xan_s_dedup_active(al_at(nr, 4), al_at(st, 0));
         if (!head(dr).is_none()) {
             let pair = head(dr);
             let it1 = head(pair);
             let it2 = tail(pair);
             let bn = al_at(nr, 2);
-            let c_lin = xan_lin_const((head(tail(it1)) + head(tail(it2))));
             let step = vec![sym("comb"), vec![cons(head(it1), 1), cons(head(it2), 1)]];
-            let nbank = map_put(al_at(nr, 1), bn, c_lin);
-            cons(bn, vec![nbank, al_wrap((bn + 1)), cons(step, al_at(nr, 3)), None, al_at(st, 4)])
+            cons(bn, vec![al_at(nr, 1), al_wrap((bn + 1)), cons(step, al_at(nr, 3)), None, al_at(st, 4)])
         } else {
             cons(None, vec![al_at(nr, 1), al_at(nr, 2), al_at(nr, 3), tail(dr), al_at(st, 4)])
         }
@@ -10409,22 +10538,65 @@ pub fn xan_s_enrich_nl(tids: Val, all_tids: Val, terms: Val, lom: Val, him: Val,
     }
 }
 
+/// One open-addressing pass of the equality-pair search, keyed exactly like `xan-s-dedup-tbl-loop` (same modes): a row
+/// whose opposite vector is stored with the negated constant pairs with it (and is not stored); any other row is stored
+/// under its vector, replacing an earlier row with the same vector.
+// local
+// !unique: tbl: !i64-vec
+fn xan_s_eq_tbl_loop(act: Vec<Val>, mixes: Vec<i64>, p: i64, tbl: Vec<i64>, rows: Vec<Val>, mask: i64, slow: XanAnyUMap, eqs: Vec<Val>, mode: i64, s: i64, s2: i64) -> Vec<Val> {
+    if act.is_none() {
+        eqs
+    } else if (mode == 0) {
+        let it = head(act);
+        let lin = tail(it);
+        let cs = tail(lin);
+        let hh = xan_s_cs_hash(cs, mixes, 0);
+        if hh.is_none() {
+            let hit = slow.get(xan_lin_neg_coeffs(cs, None));
+            if ((!hit.is_none()) && ((head(lin) + head(tail(hit))) == 0)) {
+                xan_s_eq_tbl_loop(tail(act), mixes, al_wrap((p + 1)), tbl, rows, mask, slow, cons(cons(it, hit), eqs), 0, 0, 0)
+            } else {
+                xan_s_eq_tbl_loop(tail(act), mixes, al_wrap((p + 1)), tbl, rows, mask, map_put(slow, cs, it), eqs, 0, 0, 0)
+            }
+        } else {
+            xan_s_eq_tbl_loop(act, mixes, p, tbl, rows, mask, slow, eqs, 1, xan_s_slot(al_wrap((0 - hh)), mask), xan_s_slot(hh, mask))
+        }
+    } else if (mode == 1) {
+        let v = al_at(tbl, s);
+        if (v == 0) {
+            xan_s_eq_tbl_loop(act, mixes, p, tbl, rows, mask, slow, eqs, 2, s2, s2)
+        } else {
+            let r = al_at(rows, al_wrap((v - 1)));
+            let it = head(act);
+            if (!(al_truthy(xan_s_cs_neg_p(tail(tail(r)), tail(tail(it)))))) {
+                xan_s_eq_tbl_loop(act, mixes, p, tbl, rows, mask, slow, eqs, 1, (al_wrap((s + 1)) & mask), s2)
+            } else if ((head(tail(it)) + head(tail(r))) == 0) {
+                xan_s_eq_tbl_loop(tail(act), mixes, al_wrap((p + 1)), tbl, rows, mask, slow, cons(cons(it, r), eqs), 0, 0, 0)
+            } else {
+                xan_s_eq_tbl_loop(act, mixes, p, tbl, rows, mask, slow, eqs, 2, s2, s2)
+            }
+        }
+    } else {
+        let v = al_at(tbl, s);
+        if ((v == 0) ||
+            al_truthy(xan_s_cs_eq_p(tail(tail(al_at(rows, al_wrap((v - 1))))), tail(tail(head(act)))))) {
+            xan_s_eq_tbl_loop(tail(act), mixes, al_wrap((p + 1)), map_put(tbl, s, al_wrap((p + 1))), rows, mask, slow, eqs, 0, 0, 0)
+        } else {
+            xan_s_eq_tbl_loop(act, mixes, p, tbl, rows, mask, slow, eqs, 2, (al_wrap((s + 1)) & mask), s2)
+        }
+    }
+}
+
 /// Match normalized inequalities by coefficient direction. Dedup leaves at most one row per direction,
 /// so the constant need not be part of the key, but must be compared exactly before returning a pair.
 // local
-fn xan_s_find_eq_pairs(act: Vec<Val>, tbl: XanAnyUMap, eqs: Vec<Val>) -> Vec<Val> {
-    if act.is_none() {
-        eqs
+fn xan_s_find_eq_pairs(act: Vec<Val>, mixes: Vec<i64>) -> Vec<Val> {
+    let n = xan_proper_list_len(act);
+    if (n == 0) {
+        None
     } else {
-        let it = head(act);
-        let lin = tail(it);
-        let cs_key = xan_s_cs_key(tail(lin));
-        let hit = tbl.get(xan_s_cs_opposite_key(cs_key));
-        if ((!hit.is_none()) && ((head(lin) + head(tail(hit))) == 0)) {
-            xan_s_find_eq_pairs(tail(act), tbl, cons(cons(it, hit), eqs))
-        } else {
-            xan_s_find_eq_pairs(tail(act), map_put(tbl, cs_key, it), eqs)
-        }
+        let m = xan_s_table_size(n, 8);
+        xan_s_eq_tbl_loop(act, mixes, 0, vec![0; (m) as usize], apply(vec, act), al_wrap((m - 1)), HashMap::new(), None, 0, 0, 0)
     }
 }
 
@@ -10514,7 +10686,7 @@ pub fn xan_s_poly_def_pass_muls(tids: Val, terms: Val, pmap: Val, dsteps_rev: Va
 
 /// Attempt to refute the active set by finding a strict inequality v1 < v2 whose polynomial normal forms are equal.
 pub fn xan_s_try_poly_contra(act: Val, all_tids: Val, terms: Val, st: Val) -> Val {
-    let eqs = xan_s_find_eq_pairs(act, HashMap::new(), None);
+    let eqs = xan_s_find_eq_pairs(act, al_at(st, 0));
     let pr = xan_s_build_poly_defs(eqs, all_tids, terms, HashMap::new(), None, 12);
     let pmap = head(pr);
     let dsteps = tail(pr);
@@ -10618,31 +10790,31 @@ pub fn xan_s_pick_unit_var(cs: Val, nl_vars: Val, best: Val) -> Val {
 }
 
 /// Substitute a unit equality across all other active inequalities using certified positive-weight 'comb steps.
-pub fn xan_s_subst_var_loop(act: Val, v: Val, pos_idx: Val, pos_lin: Val, neg_idx: Val, neg_lin: Val, bank: Val, bn: Val, srev: Val, out_act: Val) -> Val {
+pub fn xan_s_subst_var_loop(act: Val, v: Val, pos_idx: Val, pos_lin: Val, neg_idx: Val, neg_lin: Val, mixes: Val, bn: Val, srev: Val, out_act: Val) -> Val {
     if act.is_none() {
-        vec![None, bank, bn, srev, reverse(out_act)]
+        vec![None, mixes, bn, srev, reverse(out_act)]
     } else {
         let it = head(act);
         let idx = head(it);
         let lin = tail(it);
         if ((idx == pos_idx) || (idx == neg_idx)) {
-            xan_s_subst_var_loop(tail(act), v, pos_idx, pos_lin, neg_idx, neg_lin, bank, bn, srev, out_act)
+            xan_s_subst_var_loop(tail(act), v, pos_idx, pos_lin, neg_idx, neg_lin, mixes, bn, srev, out_act)
         } else {
             let c = xan_lin_coeff(tail(lin), v);
             if (c == 0) {
-                xan_s_subst_var_loop(tail(act), v, pos_idx, pos_lin, neg_idx, neg_lin, bank, bn, srev, cons(it, out_act))
+                xan_s_subst_var_loop(tail(act), v, pos_idx, pos_lin, neg_idx, neg_lin, mixes, bn, srev, cons(it, out_act))
             } else {
                 let use_idx = (if (c > 0) { neg_idx } else { pos_idx });
                 let use_lin = (if (c > 0) { neg_lin } else { pos_lin });
                 let w = xan_abs(c);
-                let nlin = xan_lin_add(lin, xan_lin_scale(use_lin, w));
+                let nlin = xan_s_lin_comb2(lin, 1, use_lin, w);
                 let step = vec![sym("comb"), vec![cons(idx, 1), cons(use_idx, w)]];
                 if al_truthy(xan_lin_is_contra_p(nlin)) {
-                    vec![bn, map_put(bank, bn, nlin), al_wrap((bn + 1)), cons(step, srev), out_act]
+                    vec![bn, mixes, al_wrap((bn + 1)), cons(step, srev), out_act]
                 } else if al_truthy(xan_lin_is_taut_p(nlin)) {
-                    xan_s_subst_var_loop(tail(act), v, pos_idx, pos_lin, neg_idx, neg_lin, bank, bn, srev, out_act)
+                    xan_s_subst_var_loop(tail(act), v, pos_idx, pos_lin, neg_idx, neg_lin, mixes, bn, srev, out_act)
                 } else {
-                    xan_s_subst_var_loop(tail(act), v, pos_idx, pos_lin, neg_idx, neg_lin, map_put(bank, bn, nlin), al_wrap((bn + 1)), cons(step, srev), cons(cons(bn, nlin), out_act))
+                    xan_s_subst_var_loop(tail(act), v, pos_idx, pos_lin, neg_idx, neg_lin, mixes, al_wrap((bn + 1)), cons(step, srev), cons(cons(bn, nlin), out_act))
                 }
             }
         }
@@ -10654,7 +10826,7 @@ pub fn xan_s_elim_unit_eqs(st: Val, nl_vars: Val, eq_trace: Val, max_iters: Val)
     if (max_iters <= 0) {
         vec![None, st, eq_trace]
     } else {
-        let eqs = xan_s_find_eq_pairs(al_at(st, 3), HashMap::new(), None);
+        let eqs = xan_s_find_eq_pairs(al_at(st, 3), al_at(st, 0));
         let u = xan_s_find_unit_eq(eqs, nl_vars);
         if u.is_none() {
             vec![None, st, eq_trace]
@@ -10670,7 +10842,7 @@ pub fn xan_s_elim_unit_eqs(st: Val, nl_vars: Val, eq_trace: Val, max_iters: Val)
                 vec![al_at(sr, 0), vec![al_at(sr, 1), al_at(sr, 2), al_at(sr, 3), None, al_at(st, 4)], eq_trace]
             } else {
                 let st1 = vec![al_at(sr, 1), al_at(sr, 2), al_at(sr, 3), al_at(sr, 4), al_at(st, 4)];
-                let nr = xan_s_norm_and_dedup(st1);
+                let nr = xan_s_norm_and_dedup(st1, al_at(st, 1));
                 if (!head(nr).is_none()) {
                     vec![head(nr), tail(nr), eq_trace]
                 } else {
@@ -10681,40 +10853,48 @@ pub fn xan_s_elim_unit_eqs(st: Val, nl_vars: Val, eq_trace: Val, max_iters: Val)
     }
 }
 
-/// Fourier-Motzkin variable selection (minimum fill-in |pos|*|neg|) with linear !map counters
-pub fn xan_s_count_signs_fused(act: Vec<Val>, cs: Vec<Val>, pcnt: XanIntCntUMap, ncnt: XanIntCntUMap, vlist: XanIntList, seen: XanIntUSet) -> Val {
+/// Packed sign counter of one variable: positive count in bits 33 and up, negative count in bits 1..32 (both are
+/// below the row count) and a seen bit 0, updated for one coefficient c (a zero coefficient only marks it seen).
+// local
+fn xan_s_bump_signs(e: i64, c: Val) -> i64 {
+    ((if (c > 0) { al_wrap((e + 8589934592)) } else { (if (c < 0) { al_wrap((e + 2)) } else { e }) }) | 1)
+}
+
+/// Fourier-Motzkin variable selection (minimum fill-in |pos|*|neg|) with one packed counter per variable, in the
+/// !i64-vec `cnt` for term IDs below its length and in the linear !map `big` otherwise; the first sighting of a variable
+/// conses it onto vlist.
+// !unique: cnt: !i64-vec
+pub fn xan_s_count_signs_fused(act: Vec<Val>, cs: Vec<Val>, cnt: Vec<i64>, big: XanIntCntUMap, vlist: XanIntList) -> Val {
     if (!cs.is_none()) {
         let p = head(cs);
         let v = head(p);
         let c = tail(p);
-        let is_new = (!seen.contains_key(v));
-        let vlist1 = (if al_truthy(is_new) { cons(v, vlist) } else { vlist });
-        let seen1: XanIntUSet = (if al_truthy(is_new) { map_put(seen, v, true) } else { seen });
-        let old_p = (if (c > 0) { al_map_get_or(pcnt, v, 0) } else { 0 });
-        let pcnt1: XanIntCntUMap = (if (c > 0) { map_put(pcnt, v, al_wrap((old_p + 1))) } else { pcnt });
-        let old_n = (if (c < 0) { al_map_get_or(ncnt, v, 0) } else { 0 });
-        let ncnt1: XanIntCntUMap = (if (c < 0) { map_put(ncnt, v, al_wrap((old_n + 1))) } else { ncnt });
-        xan_s_count_signs_fused(act, tail(cs), pcnt1, ncnt1, vlist1, seen1)
+        if ((v >= 0) && (v < cnt.len())) {
+            let e = al_at(cnt, v);
+            xan_s_count_signs_fused(act, tail(cs), map_put(cnt, v, xan_s_bump_signs(e, c)), big, (if (e == 0) { cons(v, vlist) } else { vlist }))
+        } else {
+            let e = al_map_get_or(big, v, 0);
+            xan_s_count_signs_fused(act, tail(cs), cnt, map_put(big, v, xan_s_bump_signs(e, c)), (if (e == 0) { cons(v, vlist) } else { vlist }))
+        }
     } else if (!act.is_none()) {
-        xan_s_count_signs_fused(tail(act), tail(tail(head(act))), pcnt, ncnt, vlist, seen)
+        xan_s_count_signs_fused(tail(act), tail(tail(head(act))), cnt, big, vlist)
     } else {
-        xan_s_pick_best_var(vlist, pcnt, ncnt, None, 0)
+        xan_s_pick_best_var(vlist, cnt, big, None, 0)
     }
 }
 
-/// Select the next Fourier-Motzkin elimination variable minimizing |pos| * |neg| fill-in.
-pub fn xan_s_pick_best_var(vlist: XanIntList, pcnt: HashMap<i64, i64>, ncnt: HashMap<i64, i64>, best_v: Val, best_score: Val) -> Val {
+/// Select the next Fourier-Motzkin elimination variable minimizing |pos| * |neg| fill-in (first minimum in vlist).
+pub fn xan_s_pick_best_var(vlist: XanIntList, cnt: Vec<i64>, big: HashMap<i64, i64>, best_v: Val, best_score: Val) -> Val {
     if vlist.is_none() {
         best_v
     } else {
         let v = head(vlist);
-        let pc = al_map_get_or(pcnt, v, 0);
-        let nc = al_map_get_or(ncnt, v, 0);
-        let sc = (pc * nc);
+        let e = (if ((v >= 0) && (v < cnt.len())) { al_at(cnt, v) } else { al_map_get_or(big, v, 0) });
+        let sc = ((e >> 33) * ((e >> 1) & 4294967295));
         if (best_v.is_none() || (sc < best_score)) {
-            xan_s_pick_best_var(tail(vlist), pcnt, ncnt, v, sc)
+            xan_s_pick_best_var(tail(vlist), cnt, big, v, sc)
         } else {
-            xan_s_pick_best_var(tail(vlist), pcnt, ncnt, best_v, best_score)
+            xan_s_pick_best_var(tail(vlist), cnt, big, best_v, best_score)
         }
     }
 }
@@ -10736,46 +10916,123 @@ pub fn xan_s_part_by_var(act: Val, v: Val, pos: Val, neg: Val, zero: Val) -> Val
     }
 }
 
-/// Eliminate one variable between a single positive inequality and all negative inequalities via GCD-scaled 'comb steps.
-pub fn xan_s_fm_cross_inner(ip: Val, lp: Val, a: Val, negs: Val, v: Val, bank: Val, bn: Val, srev: Val, out_act: Val, lim: Val) -> Val {
-    if negs.is_none() {
-        vec![None, bank, bn, srev, out_act]
-    } else if (bn >= lim) {
-        vec![sym("budget"), bank, bn, srev, out_act]
+/// Exact product of a coefficient and a combination weight, keeping the value itself for a unit weight.
+// local
+fn xan_s_mulw(c: Val, w: Val) -> Val {
+    if al_eq(w, 1) {
+        c
     } else {
-        let nit = head(negs);
+        (c * w)
+    }
+}
+
+/// Scale the untouched tail of one side of a fused combination exactly like xan-lin-scale: a unit weight shares the
+/// tail, any other weight copies it with scaled coefficients, dropping zero products.
+// local
+fn xan_s_scale_tail(cs: Vec<Val>, w: Val) -> Vec<Val> {
+    if al_eq(w, 1) {
+        cs
+    } else {
+        xan_lin_scale_coeffs(cs, w, None)
+    }
+}
+
+/// Merge two ascending sparse coefficient lists scaled by wa and wb in one pass, cancelling zero sums; the result is
+/// the list xan-lin-add returns for the two scaled forms, without building either scaled list.
+// local
+fn xan_s_merge_scaled(a: Vec<Val>, wa: Val, b: Vec<Val>, wb: Val, acc: Vec<Val>) -> Vec<Val> {
+    if a.is_none() {
+        xan_rev_append(acc, xan_s_scale_tail(b, wb))
+    } else if b.is_none() {
+        xan_rev_append(acc, xan_s_scale_tail(a, wa))
+    } else {
+        let pa = head(a);
+        let pb = head(b);
+        let va = head(pa);
+        let vb = head(pb);
+        if (va < vb) {
+            if al_eq(wa, 1) {
+                xan_s_merge_scaled(tail(a), wa, b, wb, cons(pa, acc))
+            } else {
+                let x = (tail(pa) * wa);
+                xan_s_merge_scaled(tail(a), wa, b, wb, (if (x == 0) { acc } else { cons(cons(va, x), acc) }))
+            }
+        } else if (va > vb) {
+            if al_eq(wb, 1) {
+                xan_s_merge_scaled(a, wa, tail(b), wb, cons(pb, acc))
+            } else {
+                let x = (tail(pb) * wb);
+                xan_s_merge_scaled(a, wa, tail(b), wb, (if (x == 0) { acc } else { cons(cons(vb, x), acc) }))
+            }
+        } else {
+            let sc = ((if al_eq(wa, 1) { tail(pa) } else { (tail(pa) * wa) }) + (if al_eq(wb, 1) { tail(pb) } else { (tail(pb) * wb) }));
+            xan_s_merge_scaled(tail(a), wa, tail(b), wb, (if (sc == 0) { acc } else { cons(cons(va, sc), acc) }))
+        }
+    }
+}
+
+/// Fused exact combination l1*w1 + l2*w2 of two canonical forms (w1, w2 >= 1), equal to
+/// (xan-lin-add (xan-lin-scale l1 w1) (xan-lin-scale l2 w2)).
+// local
+fn xan_s_lin_comb2(l1: Val, w1: Val, l2: Val, w2: Val) -> Val {
+    cons(
+        (xan_s_mulw(head(l1), w1) + xan_s_mulw(head(l2), w2)),
+        xan_s_merge_scaled(tail(l1), w1, tail(l2), w2, None)
+    )
+}
+
+/// Pair every negative row with b, the negated (positive) coefficient of the eliminated variable v, once per step.
+// local
+fn xan_s_neg_weights(negs: Vec<Val>, v: Val, acc: Vec<Val>) -> Vec<Val> {
+    if negs.is_none() {
+        reverse(acc)
+    } else {
+        xan_s_neg_weights(tail(negs), v, cons(cons((0 - xan_lin_coeff(tail(tail(head(negs))), v)), head(negs)), acc))
+    }
+}
+
+/// Eliminate one variable between a single positive inequality (coefficient a > 0) and all negative inequalities
+/// (pre-paired with their b > 0 by xan-s-neg-weights) via GCD-scaled 'comb steps.
+pub fn xan_s_fm_cross_inner(ip: Val, lp: Val, a: Val, bnegs: Val, mixes: Val, bn: Val, srev: Val, out_act: Val, lim: Val) -> Val {
+    if bnegs.is_none() {
+        vec![None, mixes, bn, srev, out_act]
+    } else if (bn >= lim) {
+        vec![sym("budget"), mixes, bn, srev, out_act]
+    } else {
+        let bnit = head(bnegs);
+        let b = head(bnit);
+        let nit = tail(bnit);
         let in_ = head(nit);
         let ln = tail(nit);
-        let b = (0 - xan_lin_coeff(tail(ln), v));
-        let g = xan_gcd(a, b);
+        let g = xan_gcd_loop(a, b);
         let wp = al_div(b, g);
         let wq = al_div(a, g);
-        let nlin = xan_lin_add(xan_lin_scale(lp, wp), xan_lin_scale(ln, wq));
+        let nlin = xan_s_lin_comb2(lp, wp, ln, wq);
         let step = vec![sym("comb"), vec![cons(ip, wp), cons(in_, wq)]];
-        if al_truthy(xan_lin_is_contra_p(nlin)) {
-            vec![bn, map_put(bank, bn, nlin), al_wrap((bn + 1)), cons(step, srev), out_act]
-        } else if al_truthy(xan_lin_is_taut_p(nlin)) {
-            xan_s_fm_cross_inner(ip, lp, a, tail(negs), v, bank, bn, srev, out_act, lim)
+        if (!tail(nlin).is_none()) {
+            xan_s_fm_cross_inner(ip, lp, a, tail(bnegs), mixes, al_wrap((bn + 1)), cons(step, srev), cons(cons(bn, nlin), out_act), lim)
+        } else if (head(nlin) > 0) {
+            vec![bn, mixes, al_wrap((bn + 1)), cons(step, srev), out_act]
         } else {
-            xan_s_fm_cross_inner(ip, lp, a, tail(negs), v, map_put(bank, bn, nlin), al_wrap((bn + 1)), cons(step, srev), cons(cons(bn, nlin), out_act), lim)
+            xan_s_fm_cross_inner(ip, lp, a, tail(bnegs), mixes, bn, srev, out_act, lim)
         }
     }
 }
 
 /// Compute all pairwise Fourier-Motzkin cross-combinations for one variable elimination step within the budget.
-pub fn xan_s_fm_cross(pos: Val, negs: Val, v: Val, bank: Val, bn: Val, srev: Val, out_act: Val, lim: Val) -> Val {
+pub fn xan_s_fm_cross(pos: Val, bnegs: Val, v: Val, mixes: Val, bn: Val, srev: Val, out_act: Val, lim: Val) -> Val {
     if pos.is_none() {
-        vec![None, bank, bn, srev, out_act]
+        vec![None, mixes, bn, srev, out_act]
     } else {
         let pit = head(pos);
         let ip = head(pit);
         let lp = tail(pit);
         let a = xan_lin_coeff(tail(lp), v);
-        let ir = xan_s_fm_cross_inner(ip, lp, a, negs, v, bank, bn, srev, out_act, lim);
+        let ir = xan_s_fm_cross_inner(ip, lp, a, bnegs, mixes, bn, srev, out_act, lim);
         if (!(al_at(ir, 0)).is_none()) {
             ir
         } else {
-            xan_s_fm_cross(tail(pos), negs, v, al_at(ir, 1), al_at(ir, 2), al_at(ir, 3), al_at(ir, 4), lim)
+            xan_s_fm_cross(tail(pos), bnegs, v, al_at(ir, 1), al_at(ir, 2), al_at(ir, 3), al_at(ir, 4), lim)
         }
     }
 }
@@ -10788,7 +11045,7 @@ pub fn xan_s_fm_loop(st: Val, trace: Val) -> Val {
     } else if (al_at(st, 1) >= al_at(st, 4)) {
         vec![sym("budget"), None, st, trace]
     } else {
-        let v = xan_s_count_signs_fused(act, None, HashMap::new(), HashMap::new(), None, HashMap::new());
+        let v = xan_s_count_signs_fused(act, None, vec![0; ((al_at(st, 0)).len()) as usize], HashMap::new(), None);
         if v.is_none() {
             vec![sym("sat"), None, st, trace]
         } else {
@@ -10802,7 +11059,7 @@ pub fn xan_s_fm_loop(st: Val, trace: Val) -> Val {
             } else if (xan_proper_list_len(zero) > 350) {
                 vec![sym("budget"), None, st, trace]
             } else {
-                let cr = xan_s_fm_cross(pos, neg, v, al_at(st, 0), al_at(st, 1), al_at(st, 2), zero, al_at(st, 4));
+                let cr = xan_s_fm_cross(pos, xan_s_neg_weights(neg, v, None), v, al_at(st, 0), al_at(st, 1), al_at(st, 2), zero, al_at(st, 4));
                 if al_eq(al_at(cr, 0), sym("budget")) {
                     vec![sym("budget"), None, st, trace]
                 } else if (!(al_at(cr, 0)).is_none()) {
@@ -10814,7 +11071,7 @@ pub fn xan_s_fm_loop(st: Val, trace: Val) -> Val {
                     ]
                 } else {
                     let st1 = vec![al_at(cr, 1), al_at(cr, 2), al_at(cr, 3), al_at(cr, 4), al_at(st, 4)];
-                    let nr = xan_s_norm_and_dedup(st1);
+                    let nr = xan_s_norm_and_dedup(st1, al_at(st, 1));
                     if (!head(nr).is_none()) {
                         vec![sym("contra"), head(nr), tail(nr), ntrace]
                     } else {
@@ -10973,26 +11230,25 @@ pub fn xan_s_classify_nl(all_tids: Val, terms: Val) -> Val {
 /// Certifying single-pass interval bound propagation for nonlinear terms:
 /// Given active inequalities and current single-var bounds (lom/him), derive tighter
 /// single-var bounds for variables (e.g. from y+z=w or q+r<=K) using exact CG comb/div steps.
-pub fn xan_s_try_bound_comb(cs: Val, target_v: Val, c_target: Val, lom: Val, him: Val, acc_w: Val, acc_lin: Val) -> Val {
+/// Each bound row scaled by |cu| cancels exactly the u term it is combined with, so the sum of the inequality and
+/// all scaled bounds is c0 + sum(|cu| * k_u) on the target term alone (pair `tp`, shared from the input row): build it
+/// directly, without the intermediate forms. Returns (cons weights combined-row), or nil when a bound is missing.
+pub fn xan_s_try_bound_comb(cs: Val, target_v: Val, lom: Val, him: Val, acc_w: Val, c0: Val, tp: Val) -> Val {
     if cs.is_none() {
-        cons(acc_w, acc_lin)
+        cons(acc_w, cons(c0, vec![tp]))
     } else {
         let p = head(cs);
         let u = head(p);
         let cu = tail(p);
         if (u == target_v) {
-            xan_s_try_bound_comb(tail(cs), target_v, c_target, lom, him, acc_w, acc_lin)
+            xan_s_try_bound_comb(tail(cs), target_v, lom, him, acc_w, c0, p)
         } else {
             let b = (if (cu > 0) { lom.get(u) } else { him.get(u) });
             if b.is_none() {
                 None
             } else {
                 let w = xan_abs(cu);
-                let b_idx = tail(b);
-                let b_k = head(b);
-                let b_lin = cons(b_k, vec![cons(u, (if (cu > 0) { -1 } else { 1 }))]);
-                let nlin = xan_lin_add(acc_lin, xan_lin_scale(b_lin, w));
-                xan_s_try_bound_comb(tail(cs), target_v, c_target, lom, him, cons(cons(b_idx, w), acc_w), nlin)
+                xan_s_try_bound_comb(tail(cs), target_v, lom, him, cons(cons(tail(b), w), acc_w), (c0 + xan_s_mulw(head(b), w)), tp)
             }
         }
     }
@@ -11006,7 +11262,7 @@ pub fn xan_s_prop_one_ineq_vars(cs_rem: Val, idx: Val, lin: Val, lom: Val, him: 
         let p = head(cs_rem);
         let v = head(p);
         let cv = tail(p);
-        let res = xan_s_try_bound_comb(tail(lin), v, cv, lom, him, vec![cons(idx, 1)], lin);
+        let res = xan_s_try_bound_comb(tail(lin), v, lom, him, vec![cons(idx, 1)], head(lin), None);
         if res.is_none() {
             xan_s_prop_one_ineq_vars(tail(cs_rem), idx, lin, lom, him, st, chg)
         } else {
@@ -11069,7 +11325,7 @@ pub fn xan_s_prop_bounds_rounds(act: Val, lom: Val, him: Val, st: Val, rounds: V
 
 /// Top-level certifying refutation search (with B&B split depth limit & preclassified NL info)
 pub fn xan_s_refute_lia_ex(hyps_le: Val, hyps_teq: Val, all_tids: Val, terms: Val, cc_eqs: Val, nl_info: Val, bb_depth: Val) -> Val {
-    let initial = xan_s_load_hyps(hyps_le, 0, HashMap::new(), None);
+    let initial = xan_s_load_hyps(hyps_le, 0, xan_s_make_mixes(xan_proper_list_len(all_tids)), None);
     let c0 = head(initial);
     if (!c0.is_none()) {
         vec![sym("cg"), None, c0]
@@ -11085,7 +11341,7 @@ pub fn xan_s_refute_lia_ex(hyps_le: Val, hyps_teq: Val, all_tids: Val, terms: Va
         } else {
             xan_s_inject_static_nl(static_nl, all_tids, terms, st1)
         };
-        let nr0 = xan_s_norm_and_dedup(st2);
+        let nr0 = xan_s_norm_and_dedup(st2, 0);
         if (!head(nr0).is_none()) {
             vec![sym("cg"), reverse(al_at(tail(nr0), 2)), head(nr0)]
         } else {
@@ -11102,7 +11358,7 @@ pub fn xan_s_refute_lia_ex(hyps_le: Val, hyps_teq: Val, all_tids: Val, terms: Va
             let nr1 = if (al_at(head(er0), 1) == al_at(st3, 1)) {
                 cons(None, head(er0))
             } else {
-                xan_s_norm_and_dedup(head(er0))
+                xan_s_norm_and_dedup(head(er0), al_at(st3, 1))
             };
             if (!head(nr1).is_none()) {
                 vec![sym("cg"), reverse(al_at(tail(nr1), 2)), head(nr1)]
@@ -11131,7 +11387,7 @@ pub fn xan_s_refute_lia_ex(hyps_le: Val, hyps_teq: Val, all_tids: Val, terms: Va
                                 if (al_at(head(er1), 1) == al_at(st4, 1)) {
                                     cons(None, head(er1))
                                 } else {
-                                    xan_s_norm_and_dedup(head(er1))
+                                    xan_s_norm_and_dedup(head(er1), al_at(st4, 1))
                                 }
                             }
                         };
@@ -18976,14 +19232,20 @@ pub fn xan_t9c_lc(x: Val) -> Val {
     string_downcase(x.to_string())
 }
 
-/// Only the scalars this verifier models exactly may carry a trait impl, so no obligation is discharged vacuously.
-pub fn xan_t9c_modeled_type_p(ty: Val) -> Val {
+/// The scalars this verifier models exactly, the base case of every modelled type.
+pub fn xan_t9c_scalar_type_p(s: Val) -> Val {
+    ((s == "i64") || ((s == "bool") || (s == "str")))
+}
+
+/// Only types this verifier models exactly may carry a trait impl, so no obligation is discharged vacuously:
+/// the modelled scalars plus the declared pure struct and data types collected in `mts`.
+pub fn xan_t9c_modeled_type_p(ty: Val, mts: Val) -> Val {
     if symbolp(ty) {
         if (!ty.is_none()) {
             if (!(al_eq(ty, true))) {
                 {
                     let s = xan_t9c_lc(ty);
-                    ((s == "i64") || ((s == "bool") || (s == "str")))
+                    al_or(xan_t9c_scalar_type_p(s), || mts.contains_key(s))
                 }
             } else {
                 None
@@ -18993,6 +19255,346 @@ pub fn xan_t9c_modeled_type_p(ty: Val) -> Val {
         }
     } else {
         None
+    }
+}
+
+/// A readable type expression: a plain symbol, or a proper list of such shapes and numeric lengths. Anything
+/// else (a sigil, a qualified name, a value) is refused so no junk can reach the receiver resolver.
+pub fn xan_t9c_type_expr_p(ty: Val) -> Val {
+    if (symbolp(ty) && (!ty.is_none()) && (!(al_eq(ty, true)))) {
+        ((!al_truthy(xan_sym_bang_p(ty))) && (!al_truthy(xan_has_slash_p(ty.to_string()))))
+    } else if (pairp(ty) && al_truthy(xan_proper_list_p(ty))) {
+        xan_t9c_type_exprs_p(ty)
+    } else {
+        None
+    }
+}
+
+/// Component check of `xan-t9c-type-expr-p`; a numeric component is the length of a `(vec T N)`.
+pub fn xan_t9c_type_exprs_p(xs: Val) -> Val {
+    if xs.is_none() {
+        true
+    } else if (!pairp(xs)) {
+        None
+    } else if numberp(head(xs)) {
+        xan_t9c_type_exprs_p(tail(xs))
+    } else if (!al_truthy(xan_t9c_type_expr_p(head(xs)))) {
+        None
+    } else {
+        xan_t9c_type_exprs_p(tail(xs))
+    }
+}
+
+/// Canonical head of a container type expression, or the empty string for anything else.
+pub fn xan_t9c_ty_head(ty: Val) -> Val {
+    if (pairp(ty) && al_truthy(xan_proper_list_p(ty)) && symbolp(head(ty)) && (!head(ty).is_none())) {
+        xan_t9c_lc(head(ty))
+    } else {
+        ""
+    }
+}
+
+/// True for the `(list T)` spine `cdr` preserves and `cons` rebuilds.
+pub fn xan_t9c_list_ty_p(ty: Val) -> Val {
+    ((xan_t9c_ty_head(ty) == "list") && (xan_proper_list_len(ty) == 2))
+}
+
+/// Type `car` reads: the element of a `(list T)` or `(pvec T)`, or the left component of a `(pair A B)`.
+/// This mirrors the compiler's own `xa-tr-elem-ty`, so the verifier types the receiver it will lower.
+pub fn xan_t9c_car_ty(ty: Val) -> Val {
+    let h = xan_t9c_ty_head(ty);
+    let n = xan_proper_list_len(ty);
+    if ((n == 2) && ((h == "list") || (h == "pvec"))) {
+        nth(1, ty)
+    } else if ((n == 3) && (h == "pair")) {
+        nth(1, ty)
+    } else {
+        None
+    }
+}
+
+/// Type `cdr` returns: a list spine keeps its own type, a `(pair A B)` yields its right component.
+pub fn xan_t9c_cdr_ty(ty: Val) -> Val {
+    let h = xan_t9c_ty_head(ty);
+    let n = xan_proper_list_len(ty);
+    if ((n == 2) && (h == "list")) {
+        ty
+    } else if ((n == 3) && (h == "pair")) {
+        nth(2, ty)
+    } else {
+        None
+    }
+}
+
+/// Element type `at`/`vec-ref` reads from a `(vec T)`, a length-indexed `(vec T N)`, or a `(pvec T)`.
+pub fn xan_t9c_vec_elem_ty(ty: Val) -> Val {
+    let h = xan_t9c_ty_head(ty);
+    let n = xan_proper_list_len(ty);
+    if ((n == 2) && ((h == "vec") || (h == "pvec"))) {
+        nth(1, ty)
+    } else if ((n == 3) && (h == "vec") && numberp(nth(2, ty))) {
+        nth(1, ty)
+    } else {
+        None
+    }
+}
+
+/// A type the receiver environment may carry: a modelled type, or a container of modelled types whose
+/// elements `car`, `cdr`, `at` and `vec-ref` can be read back at a known type.
+pub fn xan_t9c_env_type_p(ty: Val, mts: Val) -> Val {
+    if al_truthy(xan_t9c_modeled_type_p(ty, mts)) {
+        true
+    } else if (!pairp(ty)) {
+        None
+    } else {
+        let h = xan_t9c_ty_head(ty);
+        let n = xan_proper_list_len(ty);
+        if ((n == 2) && ((h == "list") || (h == "vec") || (h == "pvec"))) {
+            xan_t9c_env_type_p(nth(1, ty), mts)
+        } else if ((n == 3) && (h == "vec") && numberp(nth(2, ty))) {
+            xan_t9c_env_type_p(nth(1, ty), mts)
+        } else if ((n == 3) && (h == "pair")) {
+            if al_truthy(xan_t9c_env_type_p(nth(1, ty), mts)) {
+                xan_t9c_env_type_p(nth(2, ty), mts)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+}
+
+/// Field types one struct declaration declares, paired with a readability flag: a field spec that is not a
+/// `(name type ...)` pair leaves the whole declaration unmodelled rather than modelled with a guessed field.
+pub fn xan_t9c_mts_sfields(fs: Val, acc: Val) -> Val {
+    if fs.is_none() {
+        cons(true, reverse(acc))
+    } else if (!(pairp(fs) &&
+        pairp(head(fs)) &&
+        al_truthy(xan_proper_list_p(head(fs))) &&
+        (xan_proper_list_len(head(fs)) >= 2) &&
+        symbolp(head(head(fs))) &&
+        (!head(head(fs)).is_none()))) {
+        cons(None, None)
+    } else {
+        xan_t9c_mts_sfields(tail(fs), cons(nth(1, head(fs)), acc))
+    }
+}
+
+/// Field types of every variant of one data declaration, with the same readability flag.
+pub fn xan_t9c_mts_dfields(vars: Val, acc: Val) -> Val {
+    if vars.is_none() {
+        cons(true, acc)
+    } else if (symbolp(head(vars)) && (!head(vars).is_none()) && (!(al_eq(head(vars), true)))) {
+        xan_t9c_mts_dfields(tail(vars), acc)
+    } else if (pairp(head(vars)) &&
+        al_truthy(xan_proper_list_p(head(vars))) &&
+        symbolp(head(head(vars))) &&
+        (!head(head(vars)).is_none())) {
+        let r = xan_t9c_mts_sfields(tail(head(vars)), None);
+        if head(r).is_none() {
+            cons(None, None)
+        } else {
+            xan_t9c_mts_dfields(tail(vars), xan_append_fast(acc, tail(r)))
+        }
+    } else {
+        cons(None, None)
+    }
+}
+
+/// Candidate declared types with their field types. A parameterized header or an unreadable field shape is
+/// left out of the candidate set, so such a type is never modelled and every impl on it fails closed.
+pub fn xan_t9c_mts_cands(forms: Val, acc: Val) -> Val {
+    if forms.is_none() {
+        acc
+    } else {
+        let f = head(forms);
+        xan_t9c_mts_cands(tail(forms), if (!(pairp(f) &&
+                al_truthy(xan_proper_list_p(f)) &&
+                symbolp(head(f)) &&
+                pairp(tail(f)) &&
+                symbolp(head(tail(f))) &&
+                (!head(tail(f)).is_none()) &&
+                (!(al_eq(head(tail(f)), true))))) {
+            acc
+        } else {
+            {
+                let hd = head(f);
+                let nm = head(tail(f));
+                if (al_eq(hd, sym("struct")) || al_eq(hd, sym("defstruct"))) {
+                    let r = xan_t9c_mts_sfields(tail(tail(f)), None);
+                    if al_truthy(head(r)) {
+                        map_put(acc, xan_t9c_lc(nm), tail(r))
+                    } else {
+                        acc
+                    }
+                } else if al_eq(hd, sym("data")) {
+                    let r = xan_t9c_mts_dfields(tail(tail(f)), None);
+                    if al_truthy(head(r)) {
+                        map_put(acc, xan_t9c_lc(nm), tail(r))
+                    } else {
+                        acc
+                    }
+                } else {
+                    acc
+                }
+            }
+        })
+    }
+}
+
+/// Seed the fixpoint with every candidate, which the removal rounds then narrow.
+pub fn xan_t9c_mts_seed(keys: Val, acc: Val) -> Val {
+    if keys.is_none() {
+        acc
+    } else {
+        xan_t9c_mts_seed(tail(keys), map_put(acc, head(keys), true))
+    }
+}
+
+/// True when every field type of one candidate is a modelled scalar or a type still in the candidate set.
+pub fn xan_t9c_mts_fields_ok_p(tys: Val, cur: Val) -> Val {
+    if tys.is_none() {
+        true
+    } else if (!(symbolp(head(tys)) &&
+        (!head(tys).is_none()) &&
+        (!(al_eq(head(tys), true))) &&
+        al_truthy({
+            let s = xan_t9c_lc(head(tys));
+            al_or(xan_t9c_scalar_type_p(s), || cur.contains_key(s))
+        }))) {
+        None
+    } else {
+        xan_t9c_mts_fields_ok_p(tail(tys), cur)
+    }
+}
+
+/// One removal round over the surviving set, dropping every type that declares an unmodelled field type.
+pub fn xan_t9c_mts_round(keys: Val, cands: Val, cur: Val, acc: Val) -> Val {
+    if keys.is_none() {
+        acc
+    } else {
+        xan_t9c_mts_round(tail(keys), cands, cur, if al_truthy(xan_t9c_mts_fields_ok_p(al_map_get_or(cands, head(keys), None), cur)) {
+            map_put(acc, head(keys), true)
+        } else {
+            acc
+        })
+    }
+}
+
+/// Greatest fixpoint of the removal round: a declared type survives only when every field type is modelled,
+/// so one unmodelled field (f64, pid, future, a container, an unknown name) removes its owner and every
+/// type that reaches it, while mutually recursive declarations of modelled fields stay modelled.
+pub fn xan_t9c_mts_fix(cands: Val, cur: Val, fuel: Val) -> Val {
+    let nxt = xan_t9c_mts_round(map_keys(cur), cands, cur, HashMap::new());
+    if ((nxt.len() == cur.len()) || (fuel <= 0)) {
+        nxt
+    } else {
+        xan_t9c_mts_fix(cands, nxt, al_wrap((fuel - 1)))
+    }
+}
+
+/// Declared struct and data types this verifier models exactly, keyed by canonical name.
+pub fn xan_t9c_mts(forms: Val) -> Val {
+    let cands = xan_t9c_mts_cands(forms, HashMap::new());
+    let ks = map_keys(cands);
+    xan_t9c_mts_fix(cands, xan_t9c_mts_seed(ks, HashMap::new()), xan_proper_list_len(ks))
+}
+
+/// Result types of the accessors and functional updaters one struct declaration generates.
+pub fn xan_t9c_sop_fields(nstr: Val, nm: Val, fs: Val, acc: Val) -> Val {
+    if fs.is_none() {
+        acc
+    } else {
+        let fnm = xan_t9c_lc(head(head(fs)));
+        let fty = nth(1, head(fs));
+        xan_t9c_sop_fields(nstr, nm, tail(fs), map_put(if al_truthy(xan_t9c_type_expr_p(fty)) {
+            map_put(acc, concat(nstr, "-", fnm), fty)
+        } else {
+            acc
+        }, concat(nstr, "-with-", fnm), nm))
+    }
+}
+
+/// Result types of every operation one struct declaration generates, so a trait call on a field read or on a
+/// freshly constructed record resolves at the type the compiler gives it.
+pub fn xan_t9c_sop_struct(nm: Val, fs: Val, acc: Val) -> Val {
+    let nstr = xan_t9c_lc(nm);
+    xan_t9c_sop_fields(nstr, nm, fs, map_put(map_put(acc, concat("make-", nstr), nm), concat(nstr, "-p"), sym("bool")))
+}
+
+/// Result types of the constructor, predicate and accessors of one data variant.
+pub fn xan_t9c_sop_var(dnm: Val, v: Val, acc: Val) -> Val {
+    if (symbolp(v) && (!v.is_none()) && (!(al_eq(v, true)))) {
+        map_put(map_put(acc, xan_t9c_lc(v), dnm), concat(xan_t9c_lc(v), "-p"), sym("bool"))
+    } else {
+        let vstr = xan_t9c_lc(head(v));
+        xan_t9c_sop_vfields(vstr, tail(v), map_put(map_put(acc, vstr, dnm), concat(vstr, "-p"), sym("bool")))
+    }
+}
+
+/// Accessor result types of one data variant's fields.
+pub fn xan_t9c_sop_vfields(vstr: Val, fs: Val, acc: Val) -> Val {
+    if fs.is_none() {
+        acc
+    } else {
+        let fnm = xan_t9c_lc(head(head(fs)));
+        let fty = nth(1, head(fs));
+        xan_t9c_sop_vfields(vstr, tail(fs), if al_truthy(xan_t9c_type_expr_p(fty)) {
+            map_put(acc, concat(vstr, "-", fnm), fty)
+        } else {
+            acc
+        })
+    }
+}
+
+/// Result types of every operation one data declaration generates, variant by variant.
+pub fn xan_t9c_sop_data(nm: Val, vars: Val, acc: Val) -> Val {
+    if vars.is_none() {
+        acc
+    } else {
+        xan_t9c_sop_data(nm, tail(vars), xan_t9c_sop_var(nm, head(vars), acc))
+    }
+}
+
+/// Index the operations every readable struct and data declaration generates with their result types.
+pub fn xan_t9c_sops(forms: Val, acc: Val) -> Val {
+    if forms.is_none() {
+        acc
+    } else {
+        let f = head(forms);
+        xan_t9c_sops(tail(forms), if (!(pairp(f) &&
+                al_truthy(xan_proper_list_p(f)) &&
+                symbolp(head(f)) &&
+                pairp(tail(f)) &&
+                symbolp(head(tail(f))) &&
+                (!head(tail(f)).is_none()) &&
+                (!(al_eq(head(tail(f)), true))))) {
+            acc
+        } else {
+            {
+                let hd = head(f);
+                let nm = head(tail(f));
+                if (al_eq(hd, sym("struct")) || al_eq(hd, sym("defstruct"))) {
+                    let r = xan_t9c_mts_sfields(tail(tail(f)), None);
+                    if al_truthy(head(r)) {
+                        xan_t9c_sop_struct(nm, tail(tail(f)), acc)
+                    } else {
+                        acc
+                    }
+                } else if al_eq(hd, sym("data")) {
+                    let r = xan_t9c_mts_dfields(tail(tail(f)), None);
+                    if al_truthy(head(r)) {
+                        xan_t9c_sop_data(nm, tail(tail(f)), map_put(acc, concat(xan_t9c_lc(nm), "-p"), sym("bool")))
+                    } else {
+                        acc
+                    }
+                } else {
+                    acc
+                }
+            }
+        })
     }
 }
 
@@ -19085,6 +19687,16 @@ pub fn xan_t9c_gt_rmap(gt: Val) -> Val {
 /// Concrete type tuples each constrained generic is monomorphized at.
 pub fn xan_t9c_gt_imap(gt: Val) -> Val {
     al_at(gt, 7)
+}
+
+/// Declared struct and data types this verifier models exactly, the types an impl may be written for.
+pub fn xan_t9c_gt_mts(gt: Val) -> Val {
+    al_at(gt, 8)
+}
+
+/// Signatures of the program's plain parametric defs, so a call through one still types its result.
+pub fn xan_t9c_gt_smap(gt: Val) -> Val {
+    al_at(gt, 9)
 }
 
 /// Name of a plain or parameterized def header without validating it, for error context and collision checks.
@@ -19359,17 +19971,17 @@ pub fn xan_t9c_reserved_name_p(nm: Val) -> Val {
     )
 }
 
-/// A trait method parameter or return type is either the trait's own type variable or a modelled scalar.
-pub fn xan_t9c_mtype_ok_p(ty: Val, tvlc: Val) -> Val {
+/// A trait method parameter or return type is either the trait's own type variable or a modelled type.
+pub fn xan_t9c_mtype_ok_p(ty: Val, tvlc: Val, mts: Val) -> Val {
     if (symbolp(ty) && (!ty.is_none()) && (!(al_eq(ty, true))) && (xan_t9c_lc(ty) == tvlc)) {
         true
     } else {
-        xan_t9c_modeled_type_p(ty)
+        xan_t9c_modeled_type_p(ty, mts)
     }
 }
 
 /// Validate a trait method's typed parameter list: unique names, no sigils, and only modelled or self types.
-pub fn xan_t9c_parse_mparams(ps: Val, tvlc: Val, seen: Val, acc: Val, ctx: Val) -> Val {
+pub fn xan_t9c_parse_mparams(ps: Val, tvlc: Val, seen: Val, acc: Val, ctx: Val, mts: Val) -> Val {
     if ps.is_none() {
         cons(true, reverse(acc))
     } else if (!pairp(ps)) {
@@ -19388,10 +20000,10 @@ pub fn xan_t9c_parse_mparams(ps: Val, tvlc: Val, seen: Val, acc: Val, ctx: Val) 
             xan_err_cat("Duplicate parameter in ", ctx)
         } else if (xan_t9c_lc(head(p)) == "result") {
             xan_err_cat("A trait method may not name a parameter result (result names the return value in contracts) in ", ctx)
-        } else if (!(al_truthy(xan_t9c_mtype_ok_p(nth(1, p), tvlc)))) {
+        } else if (!(al_truthy(xan_t9c_mtype_ok_p(nth(1, p), tvlc, mts)))) {
             xan_err_cat("Unmodelled trait method parameter type in ", ctx)
         } else {
-            xan_t9c_parse_mparams(tail(ps), tvlc, map_put(seen, xan_t9c_lc(head(p)), true), cons(p, acc), ctx)
+            xan_t9c_parse_mparams(tail(ps), tvlc, map_put(seen, xan_t9c_lc(head(p)), true), cons(p, acc), ctx, mts)
         }
     }
 }
@@ -19416,7 +20028,7 @@ pub fn xan_t9c_parse_contracts(tail_2: Val, acc: Val, ctx: Val) -> Val {
 }
 
 /// Validate one bodyless trait method spec and return its (vec name params ret contracts) record.
-pub fn xan_t9c_parse_method(spec: Val, tvlc: Val, tname: Val) -> Val {
+pub fn xan_t9c_parse_method(spec: Val, tvlc: Val, tname: Val, mts: Val) -> Val {
     let ctx = concat("trait method in trait ", tname.to_string());
     if (!(pairp(spec) && al_truthy(xan_proper_list_p(spec)) && (xan_proper_list_len(spec) >= 4))) {
         xan_err_cat("Malformed ", ctx)
@@ -19434,11 +20046,11 @@ pub fn xan_t9c_parse_method(spec: Val, tvlc: Val, tname: Val) -> Val {
         xan_err_cat("A trait method needs a receiver parameter in ", concat(ctx, concat(": ", head(spec).to_string())))
     } else if (!(al_truthy(xan_arrow_sym_p(nth(2, spec))))) {
         xan_err_cat("Missing -> return type in ", concat(ctx, concat(": ", head(spec).to_string())))
-    } else if (!(al_truthy(xan_t9c_mtype_ok_p(nth(3, spec), tvlc)))) {
+    } else if (!(al_truthy(xan_t9c_mtype_ok_p(nth(3, spec), tvlc, mts)))) {
         xan_err_cat("Unmodelled trait method return type in ", concat(ctx, concat(": ", head(spec).to_string())))
     } else {
         let mctx = concat(ctx, concat(": ", head(spec).to_string()));
-        xan_let_ok((pv(xan_t9c_parse_mparams(nth(1, spec), tvlc, HashMap::new(), None, mctx)))(cs(xan_t9c_parse_contracts(tail(tail(tail(tail(spec)))), None, mctx))), if (!(xan_t9c_lc(nth(1, head(pv))) == tvlc)) {
+        xan_let_ok((pv(xan_t9c_parse_mparams(nth(1, spec), tvlc, HashMap::new(), None, mctx, mts)))(cs(xan_t9c_parse_contracts(tail(tail(tail(tail(spec)))), None, mctx))), if (!(xan_t9c_lc(nth(1, head(pv))) == tvlc)) {
             xan_err_cat("A trait method must take the trait type as its first parameter in ", mctx)
         } else {
             cons(true, vec![head(spec), pv, nth(3, spec), cs])
@@ -19447,14 +20059,14 @@ pub fn xan_t9c_parse_method(spec: Val, tvlc: Val, tname: Val) -> Val {
 }
 
 /// Validate every method spec of a trait, refusing duplicate method names inside the declaration.
-pub fn xan_t9c_parse_methods(ms: Val, tvlc: Val, tname: Val, seen: Val, acc: Val) -> Val {
+pub fn xan_t9c_parse_methods(ms: Val, tvlc: Val, tname: Val, seen: Val, acc: Val, mts: Val) -> Val {
     if ms.is_none() {
         cons(true, reverse(acc))
     } else {
-        xan_let_ok((m(xan_t9c_parse_method(head(ms), tvlc, tname)))(), if seen.contains_key(xan_t9c_lc(al_at(m, 0))) {
+        xan_let_ok((m(xan_t9c_parse_method(head(ms), tvlc, tname, mts)))(), if seen.contains_key(xan_t9c_lc(al_at(m, 0))) {
             xan_err_cat("Duplicate trait method ", concat((al_at(m, 0)).to_string(), concat(" in trait ", tname.to_string())))
         } else {
-            xan_t9c_parse_methods(tail(ms), tvlc, tname, map_put(seen, xan_t9c_lc(al_at(m, 0)), true), cons(m, acc))
+            xan_t9c_parse_methods(tail(ms), tvlc, tname, map_put(seen, xan_t9c_lc(al_at(m, 0)), true), cons(m, acc), mts)
         })
     }
 }
@@ -19474,7 +20086,7 @@ pub fn xan_t9c_reg_methods(ms: Val, trlc: Val, mmap: Val) -> Val {
 }
 
 /// Validate a (trait (Name a) method ...) declaration and register it with its globally unique method names.
-pub fn xan_t9c_add_trait(f: Val, traits: Val, mmap: Val) -> Val {
+pub fn xan_t9c_add_trait(f: Val, traits: Val, mmap: Val, mts: Val) -> Val {
     let hdr = (if pairp(tail(f)) { head(tail(f)) } else { None });
     let ms = (if pairp(tail(f)) { tail(tail(f)) } else { None });
     if (!(pairp(hdr) &&
@@ -19500,7 +20112,7 @@ pub fn xan_t9c_add_trait(f: Val, traits: Val, mmap: Val) -> Val {
     } else if ms.is_none() {
         xan_err_cat("Trait declares no methods: ", head(hdr).to_string())
     } else {
-        xan_let_ok((mr(xan_t9c_parse_methods(ms, xan_t9c_lc(nth(1, hdr)), head(hdr), HashMap::new(), None)))(nm(xan_t9c_reg_methods(mr, xan_t9c_lc(head(hdr)), mmap))), cons(true, cons(map_put(traits, xan_t9c_lc(head(hdr)), vec![head(hdr), nth(1, hdr), mr]), nm)))
+        xan_let_ok((mr(xan_t9c_parse_methods(ms, xan_t9c_lc(nth(1, hdr)), head(hdr), HashMap::new(), None, mts)))(nm(xan_t9c_reg_methods(mr, xan_t9c_lc(head(hdr)), mmap))), cons(true, cons(map_put(traits, xan_t9c_lc(head(hdr)), vec![head(hdr), nth(1, hdr), mr]), nm)))
     }
 }
 
@@ -19648,7 +20260,7 @@ pub fn xan_t9c_add_impl_type(impltypes: Val, trlc: Val, ty: Val) -> Val {
 }
 
 /// Validate an (impl (Trait Type) def ...) block and lower each member into a verifiable __xat_impl_ function.
-pub fn xan_t9c_add_impl(f: Val, traits: Val, implset: Val, implmeth: Val, impltypes: Val) -> Val {
+pub fn xan_t9c_add_impl(f: Val, traits: Val, implset: Val, implmeth: Val, impltypes: Val, mts: Val) -> Val {
     let hdr = (if pairp(tail(f)) { head(tail(f)) } else { None });
     let ds = (if pairp(tail(f)) { tail(tail(f)) } else { None });
     if (!(pairp(hdr) &&
@@ -19658,7 +20270,7 @@ pub fn xan_t9c_add_impl(f: Val, traits: Val, implset: Val, implmeth: Val, implty
         cons(None, "Invalid impl header: expected (impl (Trait Type) def ...)")
     } else if (!traits.contains_key(xan_t9c_lc(head(hdr)))) {
         xan_err_cat("Impl for undeclared trait: ", head(hdr).to_string())
-    } else if (!(al_truthy(xan_t9c_modeled_type_p(nth(1, hdr))))) {
+    } else if (!(al_truthy(xan_t9c_modeled_type_p(nth(1, hdr), mts)))) {
         xan_err_cat("Unmodelled trait type in impl of ", head(hdr).to_string())
     } else if implset.contains_key(xan_t9c_impl_key(xan_t9c_lc(head(hdr)), xan_t9c_lc(nth(1, hdr)))) {
         xan_err_cat("Duplicate impl: ", xan_t9c_impl_key(xan_t9c_lc(head(hdr)), xan_t9c_lc(nth(1, hdr))))
@@ -19763,16 +20375,16 @@ pub fn xan_t9c_parse_generic(f: Val, traits: Val) -> Val {
     }
 }
 
-/// Unwrap an inline refined scalar return type `(T pred)` to `T` only when `T` is a modelled scalar or a
+/// Unwrap an inline refined scalar return type `(T pred)` to `T` only when `T` is a modelled type or a
 /// type variable in `tvs`, so parameterized types such as `(vec (or i64 str))` are never misread as refinements.
-pub fn xan_t9c_ret_ref_p(rt: Val, tvs: Val) -> Val {
+pub fn xan_t9c_ret_ref_p(rt: Val, tvs: Val, mts: Val) -> Val {
     if pairp(rt) {
         if al_truthy(xan_proper_list_p(rt)) {
             if (xan_proper_list_len(rt) == 2) {
                 if symbolp(head(rt)) {
                     if pairp(head(tail(rt))) {
                         al_or(
-                            xan_t9c_modeled_type_p(head(rt)),
+                            xan_t9c_modeled_type_p(head(rt), mts),
                             || (if (!tvs.is_none()) { xan_t9c_member_lc_p(head(rt), tvs) } else { None })
                         )
                     } else {
@@ -19793,20 +20405,24 @@ pub fn xan_t9c_ret_ref_p(rt: Val, tvs: Val) -> Val {
 }
 
 /// Unwrap an inline refined scalar return type `(T pred)` to its base symbol `T`, leaving other shapes untouched.
-pub fn xan_t9c_ret_base(rt: Val, tvs: Val) -> Val {
-    if al_truthy(xan_t9c_ret_ref_p(rt, tvs)) {
+pub fn xan_t9c_ret_base(rt: Val, tvs: Val, mts: Val) -> Val {
+    if al_truthy(xan_t9c_ret_ref_p(rt, tvs, mts)) {
         head(rt)
     } else {
         rt
     }
 }
 
-/// Declared return type of a def form when its base is one of the modelled scalars, else nil.
-pub fn xan_t9c_def_ret(f: Val) -> Val {
+/// Declared return type of a plain def form, container types included, or nil when it declares none or is
+/// itself parameterized: a parametric def is typed from its signature record, never from an open return type.
+pub fn xan_t9c_def_ret(f: Val, mts: Val) -> Val {
     let tail_2 = tail(tail(tail(f)));
-    if (pairp(tail_2) && al_truthy(xan_arrow_sym_p(head(tail_2))) && pairp(tail(tail_2))) {
-        let base = xan_t9c_ret_base(head(tail(tail_2)), None);
-        if al_truthy(xan_t9c_modeled_type_p(base)) {
+    if (pairp(tail_2) &&
+        al_truthy(xan_arrow_sym_p(head(tail_2))) &&
+        pairp(tail(tail_2)) &&
+        symbolp(head(tail(f)))) {
+        let base = xan_t9c_ret_base(head(tail(tail_2)), None, mts);
+        if al_truthy(xan_t9c_type_expr_p(base)) {
             base
         } else {
             None
@@ -19918,17 +20534,17 @@ pub fn xan_t9c_add_decl_names(syms: Val, defret: Val) -> Val {
 }
 
 /// Collect every trait, impl, constrained generic, and plain def return type in one pass over the top level.
-pub fn xan_t9c_collect_loop(forms: Val, traits: Val, mmap: Val, implset: Val, implmeth: Val, impltypes: Val, gmap: Val, defret: Val) -> Val {
+pub fn xan_t9c_collect_loop(forms: Val, traits: Val, mmap: Val, implset: Val, implmeth: Val, impltypes: Val, gmap: Val, defret: Val, smap: Val, mts: Val) -> Val {
     if forms.is_none() {
-        cons(true, vec![traits, mmap, implset, implmeth, impltypes, gmap, defret])
+        cons(true, vec![traits, mmap, implset, implmeth, impltypes, gmap, defret, smap])
     } else {
         let f = head(forms);
         if (!(pairp(f) && al_truthy(xan_proper_list_p(f)) && symbolp(head(f)))) {
-            xan_t9c_collect_loop(tail(forms), traits, mmap, implset, implmeth, impltypes, gmap, defret)
+            xan_t9c_collect_loop(tail(forms), traits, mmap, implset, implmeth, impltypes, gmap, defret, smap, mts)
         } else if al_eq(head(f), sym("trait")) {
-            xan_let_ok((tr(xan_t9c_add_trait(f, traits, mmap)))(), xan_t9c_collect_loop(tail(forms), head(tr), tail(tr), implset, implmeth, impltypes, gmap, defret))
+            xan_let_ok((tr(xan_t9c_add_trait(f, traits, mmap, mts)))(), xan_t9c_collect_loop(tail(forms), head(tr), tail(tr), implset, implmeth, impltypes, gmap, defret, smap, mts))
         } else if al_eq(head(f), sym("impl")) {
-            xan_let_ok((ir(xan_t9c_add_impl(f, traits, implset, implmeth, impltypes)))(), xan_t9c_collect_loop(tail(forms), traits, mmap, al_at(ir, 0), al_at(ir, 1), al_at(ir, 2), gmap, defret))
+            xan_let_ok((ir(xan_t9c_add_impl(f, traits, implset, implmeth, impltypes, mts)))(), xan_t9c_collect_loop(tail(forms), traits, mmap, al_at(ir, 0), al_at(ir, 1), al_at(ir, 2), gmap, defret, smap, mts))
         } else if (al_eq(head(f), sym("struct")) ||
             al_eq(head(f), sym("defstruct")) ||
             al_eq(head(f), sym("data")) ||
@@ -19943,24 +20559,68 @@ pub fn xan_t9c_collect_loop(forms: Val, traits: Val, mmap: Val, implset: Val, im
                 } else {
                     xan_t9c_decl_names(f)
                 }
-            ))(), xan_t9c_collect_loop(tail(forms), traits, mmap, implset, implmeth, impltypes, gmap, xan_t9c_add_decl_names(ns, defret)))
+            ))(), xan_t9c_collect_loop(tail(forms), traits, mmap, implset, implmeth, impltypes, gmap, xan_t9c_add_decl_names(ns, defret), smap, mts))
         } else if al_eq(head(f), sym("module")) {
-            xan_let_ok((ns(xan_t9c_module_names(tail(tail(f)), None)))(), xan_t9c_collect_loop(tail(forms), traits, mmap, implset, implmeth, impltypes, gmap, xan_t9c_add_decl_names(cons(xan_t9c_hdr_name(head(tail(f))), ns), defret)))
+            xan_let_ok((ns(xan_t9c_module_names(tail(tail(f)), None)))(), xan_t9c_collect_loop(tail(forms), traits, mmap, implset, implmeth, impltypes, gmap, xan_t9c_add_decl_names(cons(xan_t9c_hdr_name(head(tail(f))), ns), defret), smap, mts))
         } else if (al_truthy(xan_def_head_p(head(f))) &&
             (xan_proper_list_len(f) >= 4) &&
             al_truthy(xan_t9c_constrained_hdr_p(head(tail(f))))) {
             xan_let_ok((g(xan_t9c_parse_generic(f, traits)))(), if gmap.contains_key(xan_t9c_lc(al_at(g, 1))) {
                 xan_err_cat("Duplicate constrained generic: ", (al_at(g, 1)).to_string())
             } else {
-                xan_t9c_collect_loop(tail(forms), traits, mmap, implset, implmeth, impltypes, map_put(gmap, xan_t9c_lc(al_at(g, 1)), g), defret)
+                xan_t9c_collect_loop(tail(forms), traits, mmap, implset, implmeth, impltypes, map_put(gmap, xan_t9c_lc(al_at(g, 1)), g), defret, smap, mts)
             })
         } else if (al_truthy(xan_def_head_p(head(f))) &&
             (xan_proper_list_len(f) >= 4) &&
             (!xan_t9c_hdr_name(head(tail(f))).is_none())) {
-            xan_t9c_collect_loop(tail(forms), traits, mmap, implset, implmeth, impltypes, gmap, map_put(defret, xan_t9c_lc(xan_t9c_hdr_name(head(tail(f)))), xan_t9c_def_ret(f)))
+            xan_t9c_collect_loop(tail(forms), traits, mmap, implset, implmeth, impltypes, gmap, map_put(defret, xan_t9c_lc(xan_t9c_hdr_name(head(tail(f)))), xan_t9c_def_ret(f, mts)), xan_t9c_add_sig(f, smap, mts), mts)
         } else {
-            xan_t9c_collect_loop(tail(forms), traits, mmap, implset, implmeth, impltypes, gmap, defret)
+            xan_t9c_collect_loop(tail(forms), traits, mmap, implset, implmeth, impltypes, gmap, defret, smap, mts)
         }
+    }
+}
+
+/// Type variables of a plain parametric def header, effect variables excluded; nil when the header holds a
+/// shape this pass does not read, which leaves the definition without a signature and its calls untyped.
+pub fn xan_t9c_hdr_tvs(xs: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else if (!pairp(xs)) {
+        None
+    } else if (!(symbolp(head(xs)) && (!head(xs).is_none()) && (!(al_eq(head(xs), true))))) {
+        None
+    } else if al_truthy(xan_sym_bang_p(head(xs))) {
+        xan_t9c_hdr_tvs(tail(xs), acc)
+    } else {
+        xan_t9c_hdr_tvs(tail(xs), cons(head(xs), acc))
+    }
+}
+
+/// Index one plain parametric def's signature, so a call through it types its result from the call site:
+/// `(singletons xs nil)` on a `(list i64)` yields `(list (list i64))`, the receiver its caller dispatches on.
+pub fn xan_t9c_add_sig(f: Val, smap: Val, mts: Val) -> Val {
+    let hdr = head(tail(f));
+    let nm = xan_t9c_hdr_name(hdr);
+    let tvs = if (pairp(hdr) && al_truthy(xan_proper_list_p(hdr))) {
+        xan_t9c_hdr_tvs(tail(hdr), None)
+    } else {
+        None
+    };
+    let ps = nth(2, f);
+    let tail_2 = tail(tail(tail(f)));
+    let rt = if (pairp(tail_2) && al_truthy(xan_arrow_sym_p(head(tail_2))) && pairp(tail(tail_2))) {
+        xan_t9c_ret_base(head(tail(tail_2)), tvs, mts)
+    } else {
+        None
+    };
+    if (nm.is_none() ||
+        tvs.is_none() ||
+        rt.is_none() ||
+        (!al_truthy(xan_proper_list_p(ps))) ||
+        (!al_truthy(xan_t9c_type_expr_p(rt)))) {
+        smap
+    } else {
+        map_put(smap, xan_t9c_lc(nm), vec![tvs, ps, rt])
     }
 }
 
@@ -20072,7 +20732,7 @@ pub fn xan_t9c_subst_ty_list(tys: Val, tymap: Val, acc: Val) -> Val {
 }
 
 /// Substitute type variables in a typed or inline-refined parameter list, leaving parameter names untouched.
-pub fn xan_t9c_subst_params(ps: Val, tymap: Val, acc: Val) -> Val {
+pub fn xan_t9c_subst_params(ps: Val, tymap: Val, acc: Val, mts: Val) -> Val {
     if ps.is_none() {
         reverse(acc)
     } else {
@@ -20084,14 +20744,14 @@ pub fn xan_t9c_subst_params(ps: Val, tymap: Val, acc: Val) -> Val {
                 symbolp(head(p))) { vec![head(p), xan_t9c_subst_ty(nth(1, p), tymap)] } else { (if (pairp(p) &&
                 al_truthy(xan_proper_list_p(p)) &&
                 (xan_proper_list_len(p) == 3) &&
-                symbolp(head(p))) { vec![head(p), xan_t9c_subst_ty(nth(1, p), tymap), xan_t9c_subst_body(nth(2, p), tymap)] } else { p }) }),
+                symbolp(head(p))) { vec![head(p), xan_t9c_subst_ty(nth(1, p), tymap), xan_t9c_subst_body(nth(2, p), tymap, mts)] } else { p }) }),
             acc
-        ))
+        ), mts)
     }
 }
 
 /// Substitute type variables in typed let binders, the only type positions a body can hold besides lambdas.
-pub fn xan_t9c_subst_binds(bs: Val, tymap: Val, acc: Val) -> Val {
+pub fn xan_t9c_subst_binds(bs: Val, tymap: Val, acc: Val, mts: Val) -> Val {
     if bs.is_none() {
         reverse(acc)
     } else {
@@ -20107,25 +20767,25 @@ pub fn xan_t9c_subst_binds(bs: Val, tymap: Val, acc: Val) -> Val {
                     } else {
                         head(b)
                     },
-                    xan_t9c_subst_body(nth(1, b), tymap)
+                    xan_t9c_subst_body(nth(1, b), tymap, mts)
                 ]
             } else {
                 b
             },
             acc
-        ))
+        ), mts)
     }
 }
 
 /// Substitute type variables in the type positions of a body expression, never touching value symbols so a
 /// binder that happens to share a type variable's name keeps its meaning.
-pub fn xan_t9c_subst_body(e: Val, tymap: Val) -> Val {
+pub fn xan_t9c_subst_body(e: Val, tymap: Val, mts: Val) -> Val {
     if (!pairp(e)) {
         e
     } else if (!al_truthy(xan_proper_list_p(e))) {
         e
     } else if (!symbolp(head(e))) {
-        xan_t9c_subst_body_list(e, tymap, None)
+        xan_t9c_subst_body_list(e, tymap, None, mts)
     } else if al_eq(head(e), sym("quote")) {
         e
     } else if ((al_eq(head(e), sym("let")) || al_eq(head(e), sym("let*")) || al_eq(head(e), sym("par-let"))) &&
@@ -20134,8 +20794,8 @@ pub fn xan_t9c_subst_body(e: Val, tymap: Val) -> Val {
         cons(
             head(e),
             cons(
-                xan_t9c_subst_binds(head(tail(e)), tymap, None),
-                xan_t9c_subst_body_list(tail(tail(e)), tymap, None)
+                xan_t9c_subst_binds(head(tail(e)), tymap, None, mts),
+                xan_t9c_subst_body_list(tail(tail(e)), tymap, None, mts)
             )
         )
     } else if ((al_eq(head(e), sym("bind")) || al_eq(head(e), sym("mv-let"))) &&
@@ -20144,10 +20804,10 @@ pub fn xan_t9c_subst_body(e: Val, tymap: Val) -> Val {
         cons(
             head(e),
             cons(
-                xan_t9c_subst_params(head(tail(e)), tymap, None),
+                xan_t9c_subst_params(head(tail(e)), tymap, None, mts),
                 cons(
-                    xan_t9c_subst_body(nth(2, e), tymap),
-                    xan_t9c_subst_body_list(tail(tail(tail(e))), tymap, None)
+                    xan_t9c_subst_body(nth(2, e), tymap, mts),
+                    xan_t9c_subst_body_list(tail(tail(tail(e))), tymap, None, mts)
                 )
             )
         )
@@ -20157,49 +20817,49 @@ pub fn xan_t9c_subst_body(e: Val, tymap: Val) -> Val {
         cons(
             head(e),
             cons(
-                xan_t9c_subst_params(head(tail(e)), tymap, None),
-                xan_t9c_subst_tail(tail(tail(e)), tymap, None)
+                xan_t9c_subst_params(head(tail(e)), tymap, None, mts),
+                xan_t9c_subst_tail(tail(tail(e)), tymap, None, mts)
             )
         )
     } else {
-        xan_t9c_subst_body_list(e, tymap, None)
+        xan_t9c_subst_body_list(e, tymap, None, mts)
     }
 }
 
 /// Substitute inside each element of a body form list.
-pub fn xan_t9c_subst_body_list(es: Val, tymap: Val, acc: Val) -> Val {
+pub fn xan_t9c_subst_body_list(es: Val, tymap: Val, acc: Val, mts: Val) -> Val {
     if es.is_none() {
         reverse(acc)
     } else {
-        xan_t9c_subst_body_list(tail(es), tymap, cons(xan_t9c_subst_body(head(es), tymap), acc))
+        xan_t9c_subst_body_list(tail(es), tymap, cons(xan_t9c_subst_body(head(es), tymap, mts), acc), mts)
     }
 }
 
 /// Substitute type variables across a def tail, covering plain and refined return types and body type positions.
-pub fn xan_t9c_subst_tail(tail_2: Val, tymap: Val, tvs: Val) -> Val {
+pub fn xan_t9c_subst_tail(tail_2: Val, tymap: Val, tvs: Val, mts: Val) -> Val {
     if (pairp(tail_2) && al_truthy(xan_arrow_sym_p(head(tail_2))) && pairp(tail(tail_2))) {
         let rt = head(tail(tail_2));
         cons(
             head(tail_2),
             cons(
-                if al_truthy(xan_t9c_ret_ref_p(rt, tvs)) {
-                    vec![xan_t9c_subst_ty(head(rt), tymap), xan_t9c_subst_body(head(tail(rt)), tymap)]
+                if al_truthy(xan_t9c_ret_ref_p(rt, tvs, mts)) {
+                    vec![xan_t9c_subst_ty(head(rt), tymap), xan_t9c_subst_body(head(tail(rt)), tymap, mts)]
                 } else {
                     xan_t9c_subst_ty(rt, tymap)
                 },
-                xan_t9c_subst_body_list(tail(tail(tail_2)), tymap, None)
+                xan_t9c_subst_body_list(tail(tail(tail_2)), tymap, None, mts)
             )
         )
     } else {
-        xan_t9c_subst_body_list(tail_2, tymap, None)
+        xan_t9c_subst_body_list(tail_2, tymap, None, mts)
     }
 }
 
 /// Declared return base type of a constrained generic, before substitution.
-pub fn xan_t9c_gret(g: Val) -> Val {
+pub fn xan_t9c_gret(g: Val, mts: Val) -> Val {
     let tail_2 = al_at(g, 6);
     if (pairp(tail_2) && al_truthy(xan_arrow_sym_p(head(tail_2))) && pairp(tail(tail_2))) {
-        xan_t9c_ret_base(head(tail(tail_2)), al_at(g, 2))
+        xan_t9c_ret_base(head(tail(tail_2)), al_at(g, 2), mts)
     } else {
         None
     }
@@ -20301,8 +20961,21 @@ pub fn xan_t9c_all_i64_p(args: Val, env: Val, gt: Val) -> Val {
     }
 }
 
-/// Static type of an expression, used to pick the impl of a trait call; anything unknown fails the call closed.
+/// Static type of an expression restricted to the modelled types an impl may be selected on; a container or
+/// unknown type leaves the receiver unresolved, which fails the trait call closed.
 pub fn xan_t9c_typeof(e: Val, env: Val, gt: Val) -> Val {
+    let ty = xan_t9c_ftypeof(e, env, gt);
+    if al_truthy(xan_t9c_modeled_type_p(ty, xan_t9c_gt_mts(gt))) {
+        ty
+    } else {
+        None
+    }
+}
+
+/// Full static type of an expression, container types included: what `car`, `cdr`, `at` and `vec-ref` read
+/// back out of a `(list T)`, `(vec T)`, `(vec T N)` or `(pair A B)`, and what solves a generic's type
+/// arguments. Anything unknown stays nil, so every consumer of a type still fails closed.
+pub fn xan_t9c_ftypeof(e: Val, env: Val, gt: Val) -> Val {
     if numberp(e) {
         sym("i64")
     } else if stringp(e) {
@@ -20320,13 +20993,13 @@ pub fn xan_t9c_typeof(e: Val, env: Val, gt: Val) -> Val {
     } else if (!symbolp(head(e))) {
         None
     } else {
-        xan_t9c_typeof_call(e, env, gt)
+        xan_t9c_ftypeof_call(e, env, gt)
     }
 }
 
 /// Return type of a call: trait methods and generics resolve through their records, known functions through their
-/// declared return type, and a small table of total builtins covers the rest.
-pub fn xan_t9c_typeof_call(e: Val, env: Val, gt: Val) -> Val {
+/// declared return type or signature, container reads through their receiver, and total builtins through a table.
+pub fn xan_t9c_ftypeof_call(e: Val, env: Val, gt: Val) -> Val {
     let hd = head(e);
     let hlc = xan_t9c_lc(head(e));
     if xan_t9c_gt_mmap(gt).contains_key(hlc) {
@@ -20347,13 +21020,15 @@ pub fn xan_t9c_typeof_call(e: Val, env: Val, gt: Val) -> Val {
         if head(sol).is_none() {
             None
         } else {
-            let rt = xan_t9c_subst_ty(xan_t9c_gret(g), xan_t9c_bind_tymap(al_at(g, 2), tail(sol), HashMap::new()));
-            if al_truthy(xan_t9c_modeled_type_p(rt)) {
+            let rt = xan_t9c_subst_ty(xan_t9c_gret(g, xan_t9c_gt_mts(gt)), xan_t9c_bind_tymap(al_at(g, 2), tail(sol), HashMap::new()));
+            if al_truthy(xan_t9c_type_expr_p(rt)) {
                 rt
             } else {
                 None
             }
         }
+    } else if xan_t9c_gt_smap(gt).contains_key(hlc) {
+        xan_t9c_sig_ret(xan_t9c_gt_smap(gt).get(hlc), tail(e), env, gt)
     } else if xan_t9c_gt_rmap(gt).contains_key(hlc) {
         xan_t9c_gt_rmap(gt).get(hlc)
     } else if al_truthy(xan_t9c_bool_op_p(hlc)) {
@@ -20366,9 +21041,18 @@ pub fn xan_t9c_typeof_call(e: Val, env: Val, gt: Val) -> Val {
         pairp(tail(e)) &&
         al_truthy(xan_t9c_all_i64_p(tail(e), env, gt))) {
         sym("i64")
+    } else if ((xan_proper_list_len(e) == 2) && ((hlc == "car") || (hlc == "cdr"))) {
+        let rty = xan_t9c_ftypeof(head(tail(e)), env, gt);
+        if (hlc == "car") {
+            xan_t9c_car_ty(rty)
+        } else {
+            xan_t9c_cdr_ty(rty)
+        }
+    } else if ((xan_proper_list_len(e) == 3) && ((hlc == "at") || (hlc == "vec-ref"))) {
+        xan_t9c_vec_elem_ty(xan_t9c_ftypeof(head(tail(e)), env, gt))
     } else if (al_eq(hd, sym("if")) && (xan_proper_list_len(e) == 4)) {
-        let a = xan_t9c_typeof(nth(2, e), env, gt);
-        let b = xan_t9c_typeof(nth(3, e), env, gt);
+        let a = xan_t9c_ftypeof(nth(2, e), env, gt);
+        let b = xan_t9c_ftypeof(nth(3, e), env, gt);
         if ((!a.is_none()) && (!b.is_none()) && (xan_t9c_lc(a) == xan_t9c_lc(b))) {
             a
         } else {
@@ -20376,6 +21060,101 @@ pub fn xan_t9c_typeof_call(e: Val, env: Val, gt: Val) -> Val {
         }
     } else {
         None
+    }
+}
+
+/// Result type of a call to a plain parametric def: its declared return type with every type parameter the
+/// argument types solve substituted in, or nil while one stays open, exactly as the compiler's `xa-tr-inst-ret`.
+pub fn xan_t9c_sig_ret(sig: Val, args: Val, env: Val, gt: Val) -> Val {
+    if (!(xan_proper_list_len(args) == xan_proper_list_len(al_at(sig, 1)))) {
+        None
+    } else {
+        let u = xan_t9c_unify_params(al_at(sig, 1), args, al_at(sig, 0), HashMap::new(), env, gt);
+        if head(u).is_none() {
+            None
+        } else {
+            let rt = xan_t9c_subst_ty(al_at(sig, 2), tail(u));
+            if (al_truthy(xan_t9c_type_expr_p(rt)) && (xan_t9c_ty_tvs(rt, al_at(sig, 0), None)).is_none()) {
+                rt
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Lowercase names of the type variables of `tvs` a type expression mentions, so a constraint carried by a
+/// container element is checked and an unsolved parameter is detected.
+pub fn xan_t9c_ty_tvs(ty: Val, tvs: Val, acc: Val) -> Val {
+    if (symbolp(ty) && (!ty.is_none()) && (!(al_eq(ty, true)))) {
+        if (al_truthy(xan_t9c_member_lc_p(ty, tvs)) &&
+            (!(al_truthy(xan_t9c_str_mem_p(xan_t9c_lc(ty), acc))))) {
+            cons(xan_t9c_lc(ty), acc)
+        } else {
+            acc
+        }
+    } else if (pairp(ty) && al_truthy(xan_proper_list_p(ty))) {
+        xan_t9c_ty_tvs_list(ty, tvs, acc)
+    } else {
+        acc
+    }
+}
+
+/// Component walk of `xan-t9c-ty-tvs`.
+pub fn xan_t9c_ty_tvs_list(xs: Val, tvs: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        acc
+    } else {
+        xan_t9c_ty_tvs_list(tail(xs), tvs, xan_t9c_ty_tvs(head(xs), tvs, acc))
+    }
+}
+
+/// Bind type variables by matching one declared type against one inferred type, position by position, keeping
+/// the first binding of each variable. Unknown components and shape mismatches bind nothing, so a type the
+/// resolver cannot see through leaves its parameter unsolved and the call fails closed.
+pub fn xan_t9c_unify_ty(pty: Val, aty: Val, tvs: Val, bm: Val) -> Val {
+    if aty.is_none() {
+        cons(true, bm)
+    } else if (symbolp(pty) && (!pty.is_none()) && al_truthy(xan_t9c_member_lc_p(pty, tvs))) {
+        let lc = xan_t9c_lc(pty);
+        if (bm.contains_key(lc) && (!(xan_t9c_lc(bm.get(lc)) == xan_t9c_lc(aty)))) {
+            cons(None, "Inconsistent type arguments at a parameter position")
+        } else if bm.contains_key(lc) {
+            cons(true, bm)
+        } else {
+            cons(true, map_put(bm, lc, aty))
+        }
+    } else if symbolp(pty) {
+        cons(true, bm)
+    } else if (pairp(pty) &&
+        al_truthy(xan_proper_list_p(pty)) &&
+        pairp(aty) &&
+        al_truthy(xan_proper_list_p(aty)) &&
+        (xan_proper_list_len(pty) == xan_proper_list_len(aty)) &&
+        symbolp(head(pty)) &&
+        symbolp(head(aty)) &&
+        (xan_t9c_lc(head(pty)) == xan_t9c_lc(head(aty)))) {
+        xan_t9c_unify_ty_list(tail(pty), tail(aty), tvs, bm)
+    } else {
+        cons(true, bm)
+    }
+}
+
+/// Component walk of `xan-t9c-unify-ty`.
+pub fn xan_t9c_unify_ty_list(ps: Val, as_: Val, tvs: Val, bm: Val) -> Val {
+    if (ps.is_none() || as_.is_none()) {
+        cons(true, bm)
+    } else {
+        xan_let_ok((b1(xan_t9c_unify_ty(head(ps), head(as_), tvs, bm)))(), xan_t9c_unify_ty_list(tail(ps), tail(as_), tvs, b1))
+    }
+}
+
+/// Unify every declared parameter type of a signature with the inferred type of its argument.
+pub fn xan_t9c_unify_params(ps: Val, args: Val, tvs: Val, bm: Val, env: Val, gt: Val) -> Val {
+    if (ps.is_none() || args.is_none()) {
+        cons(true, bm)
+    } else {
+        xan_let_ok((b1(xan_t9c_unify_ty(xan_t9c_param_type(head(ps)), xan_t9c_ftypeof(head(args), env, gt), tvs, bm)))(), xan_t9c_unify_params(tail(ps), tail(args), tvs, b1, env, gt))
     }
 }
 
@@ -20395,14 +21174,15 @@ pub fn xan_t9c_param_type(p: Val) -> Val {
 }
 
 /// Match declared parameter types against inferred argument types, binding each type variable consistently.
+/// A parameter typed at a bare type variable must have an argument whose modelled type is known, exactly as
+/// before; a parameter typed at a container of type variables is unified structurally, so `(xs (list a))`
+/// solves `a` from a `(list i64)` argument and an unseen shape simply leaves the variable unsolved.
 pub fn xan_t9c_solve_loop(ps: Val, args: Val, env: Val, gt: Val, tvs: Val, bm: Val, gname: Val) -> Val {
     if (ps.is_none() || args.is_none()) {
         cons(true, bm)
     } else {
         let pty = xan_t9c_param_type(head(ps));
-        if (!(symbolp(pty) && (!pty.is_none()) && al_truthy(xan_t9c_member_lc_p(pty, tvs)))) {
-            xan_t9c_solve_loop(tail(ps), tail(args), env, gt, tvs, bm, gname)
-        } else {
+        if (symbolp(pty) && (!pty.is_none()) && al_truthy(xan_t9c_member_lc_p(pty, tvs))) {
             let tvlc = xan_t9c_lc(pty);
             let aty = xan_t9c_typeof(head(args), env, gt);
             if aty.is_none() {
@@ -20411,6 +21191,15 @@ pub fn xan_t9c_solve_loop(ps: Val, args: Val, env: Val, gt: Val, tvs: Val, bm: V
                 xan_err_cat("Inconsistent type arguments for constrained generic ", gname)
             } else {
                 xan_t9c_solve_loop(tail(ps), tail(args), env, gt, tvs, map_put(bm, tvlc, aty), gname)
+            }
+        } else if (xan_t9c_ty_tvs(pty, tvs, None)).is_none() {
+            xan_t9c_solve_loop(tail(ps), tail(args), env, gt, tvs, bm, gname)
+        } else {
+            let u = xan_t9c_unify_ty(pty, xan_t9c_ftypeof(head(args), env, gt), tvs, bm);
+            if head(u).is_none() {
+                xan_err_cat("Inconsistent type arguments for constrained generic ", gname)
+            } else {
+                xan_t9c_solve_loop(tail(ps), tail(args), env, gt, tvs, tail(u), gname)
             }
         }
     }
@@ -20449,27 +21238,30 @@ pub fn xan_t9c_solve(g: Val, args: Val, env: Val, gt: Val) -> Val {
     }
 }
 
-/// Type environment of a typed or refined parameter list, holding only the modelled scalar types resolution can use.
-pub fn xan_t9c_param_env(ps: Val, env: Val) -> Val {
+/// Type environment of a typed or refined parameter list, holding the modelled types and the containers of
+/// modelled types resolution can read an element back out of.
+pub fn xan_t9c_param_env(ps: Val, env: Val, mts: Val) -> Val {
     if ps.is_none() {
         env
     } else {
         let p = head(ps);
         let pty = xan_t9c_param_type(p);
-        xan_t9c_param_env(tail(ps), (if ((!pty.is_none()) && al_truthy(xan_t9c_modeled_type_p(pty))) { map_put(env, xan_t9c_lc(head(p)), pty) } else { (if (pairp(p) && symbolp(head(p))) { map_del(env, xan_t9c_lc(head(p))) } else { (if symbolp(p) { map_del(env, xan_t9c_lc(p)) } else { env }) }) }))
+        xan_t9c_param_env(tail(ps), (if ((!pty.is_none()) && al_truthy(xan_t9c_env_type_p(pty, mts))) { map_put(env, xan_t9c_lc(head(p)), pty) } else { (if (pairp(p) && symbolp(head(p))) { map_del(env, xan_t9c_lc(head(p))) } else { (if symbolp(p) { map_del(env, xan_t9c_lc(p)) } else { env }) }) }), mts)
     }
 }
 
-/// Map each parameter declared at a type variable to a singleton list of that variable, so trait and generic calls
-/// inside a generic body are checked against the constraints the header actually declares.
+/// Map each parameter whose declared type mentions type variables to those variables, so a trait or generic
+/// call inside a generic body is checked against the constraints the header declares, element reads included:
+/// a `(list a)` parameter carries `a` exactly as the compiler's template copy types `(car xs)` as `a`.
 pub fn xan_t9c_param_tvenv(ps: Val, tvs: Val, env: Val) -> Val {
     if ps.is_none() {
         env
     } else {
         let p = head(ps);
         let pty = xan_t9c_param_type(p);
-        xan_t9c_param_tvenv(tail(ps), tvs, if (symbolp(pty) && (!pty.is_none()) && al_truthy(xan_t9c_member_lc_p(pty, tvs))) {
-            map_put(env, xan_t9c_lc(head(p)), vec![xan_t9c_lc(pty)])
+        let ptvs = xan_t9c_ty_tvs(pty, tvs, None);
+        xan_t9c_param_tvenv(tail(ps), tvs, if ((!ptvs.is_none()) && pairp(p) && symbolp(head(p))) {
+            map_put(env, xan_t9c_lc(head(p)), ptvs)
         } else {
             env
         })
@@ -20624,6 +21416,18 @@ pub fn xan_t9c_tvs_binds(bs: Val, seq: Val, itv: Val, ctv: Val, gt: Val) -> Val 
     }
 }
 
+/// Give every binder of a `bind`/`mv-let` the same tag set, used when the producer is not a literal
+/// `(values ...)` and the pass cannot say which component reaches which binder.
+pub fn xan_t9c_tvs_bind_all(ps: Val, tags: Val, env: Val) -> Val {
+    if ps.is_none() {
+        env
+    } else {
+        let p = head(ps);
+        let nm = (if (pairp(p) && symbolp(head(p))) { head(p) } else { (if symbolp(p) { p } else { None }) });
+        xan_t9c_tvs_bind_all(tail(ps), tags, (if nm.is_none() { env } else { (if tags.is_none() { map_del(env, xan_t9c_lc(nm)) } else { map_put(env, xan_t9c_lc(nm), tags) }) }))
+    }
+}
+
 /// Propagate positional `(values ...)` type-variable tags into `bind`/`mv-let` binders.
 pub fn xan_t9c_tvs_bind_vals(ps: Val, vs: Val, itv: Val, ctv: Val, gt: Val) -> Val {
     if ps.is_none() {
@@ -20634,6 +21438,15 @@ pub fn xan_t9c_tvs_bind_vals(ps: Val, vs: Val, itv: Val, ctv: Val, gt: Val) -> V
         let tags = (if pairp(vs) { xan_t9c_tvs_of(head(vs), itv, gt) } else { None });
         let ntv = (if nm.is_none() { ctv } else { (if tags.is_none() { map_del(ctv, xan_t9c_lc(nm)) } else { map_put(ctv, xan_t9c_lc(nm), tags) }) });
         xan_t9c_tvs_bind_vals(tail(ps), (if pairp(vs) { tail(vs) } else { None }), itv, ntv, gt)
+    }
+}
+
+/// Union of the type-variable tags of every expression in a list.
+pub fn xan_t9c_tvs_items(es: Val, tvenv: Val, gt: Val, acc: Val) -> Val {
+    if es.is_none() {
+        acc
+    } else {
+        xan_t9c_tvs_items(tail(es), tvenv, gt, xan_t9c_tvs_union(xan_t9c_tvs_of(head(es), tvenv, gt), acc))
     }
 }
 
@@ -20682,16 +21495,17 @@ pub fn xan_t9c_tvs_match(cls: Val, tvenv: Val, gt: Val, acc: Val) -> Val {
     }
 }
 
-/// Collect type-variable tags of arguments passed at parameter positions typed at `gtvlc` in a generic call.
-pub fn xan_t9c_tvs_gen_ret(ps: Val, args: Val, gtvlc: Val, tvenv: Val, gt: Val, acc: Val) -> Val {
+/// Collect type-variable tags of the arguments passed at parameter positions whose declared type mentions one
+/// of the callee type variables in `gtvs`, the variables its return type is built from.
+pub fn xan_t9c_tvs_gen_ret(ps: Val, args: Val, gtvs: Val, tvenv: Val, gt: Val, acc: Val) -> Val {
     if (ps.is_none() || args.is_none()) {
         acc
     } else {
         let pty = xan_t9c_param_type(head(ps));
-        xan_t9c_tvs_gen_ret(tail(ps), tail(args), gtvlc, tvenv, gt, if (symbolp(pty) && (!pty.is_none()) && (xan_t9c_lc(pty) == gtvlc)) {
-            xan_t9c_tvs_union(xan_t9c_tvs_of(head(args), tvenv, gt), acc)
-        } else {
+        xan_t9c_tvs_gen_ret(tail(ps), tail(args), gtvs, tvenv, gt, if (xan_t9c_ty_tvs(pty, gtvs, None)).is_none() {
             acc
+        } else {
+            xan_t9c_tvs_union(xan_t9c_tvs_of(head(args), tvenv, gt), acc)
         })
     }
 }
@@ -20720,6 +21534,8 @@ pub fn xan_t9c_tvs_of(e: Val, tvenv: Val, gt: Val) -> Val {
             xan_t9c_tvs_match(tail(tail(e)), tvenv, gt, None)
         } else if ((al_eq(hd, sym("progn")) || al_eq(hd, sym("with-arena"))) && pairp(tail(e))) {
             xan_t9c_tvs_of(xan_t9c_last_expr(tail(e)), tvenv, gt)
+        } else if al_eq(hd, sym("values")) {
+            xan_t9c_tvs_items(tail(e), tvenv, gt, None)
         } else if ((al_eq(hd, sym("let")) || al_eq(hd, sym("let*")) || al_eq(hd, sym("par-let"))) &&
             (xan_proper_list_len(e) >= 3) &&
             al_truthy(xan_proper_list_p(head(tail(e))))) {
@@ -20747,12 +21563,26 @@ pub fn xan_t9c_tvs_of(e: Val, tvenv: Val, gt: Val) -> Val {
             }
         } else if xan_t9c_gt_gmap(gt).contains_key(hlc) {
             let g = xan_t9c_gt_gmap(gt).get(hlc);
-            let rt = xan_t9c_gret(g);
-            if (symbolp(rt) && (!rt.is_none()) && al_truthy(xan_t9c_member_lc_p(rt, al_at(g, 2)))) {
-                xan_t9c_tvs_gen_ret(al_at(g, 5), tail(e), xan_t9c_lc(rt), tvenv, gt, None)
-            } else {
+            let rtvs = xan_t9c_ty_tvs(xan_t9c_gret(g, xan_t9c_gt_mts(gt)), al_at(g, 2), None);
+            if rtvs.is_none() {
                 None
+            } else {
+                xan_t9c_tvs_gen_ret(al_at(g, 5), tail(e), rtvs, tvenv, gt, None)
             }
+        } else if xan_t9c_gt_smap(gt).contains_key(hlc) {
+            let sig = xan_t9c_gt_smap(gt).get(hlc);
+            let rtvs = xan_t9c_ty_tvs(al_at(sig, 2), al_at(sig, 0), None);
+            if rtvs.is_none() {
+                None
+            } else {
+                xan_t9c_tvs_gen_ret(al_at(sig, 1), tail(e), rtvs, tvenv, gt, None)
+            }
+        } else if ((xan_proper_list_len(e) == 2) && ((hlc == "car") || (hlc == "cdr"))) {
+            xan_t9c_tvs_of(head(tail(e)), tvenv, gt)
+        } else if ((xan_proper_list_len(e) == 3) && ((hlc == "at") || (hlc == "vec-ref"))) {
+            xan_t9c_tvs_of(head(tail(e)), tvenv, gt)
+        } else if ((xan_proper_list_len(e) == 3) && (hlc == "cons")) {
+            xan_t9c_tvs_union(xan_t9c_tvs_of(nth(1, e), tvenv, gt), xan_t9c_tvs_of(nth(2, e), tvenv, gt))
         } else {
             None
         }
@@ -20781,18 +21611,31 @@ pub fn xan_t9c_tvs_have_all_p(tvs: Val, req_trs: Val, cmap: Val) -> Val {
     }
 }
 
-/// Verify that every argument carrying a caller type variable satisfies all trait bounds of the callee generic.
+/// Every trait bound the callee type variables of one parameter position carry, so a constraint required
+/// through a container element is demanded of the caller exactly as one required directly is.
+pub fn xan_t9c_tvs_bounds(ptvs: Val, g_cmap: Val, acc: Val) -> Val {
+    if ptvs.is_none() {
+        acc
+    } else {
+        xan_t9c_tvs_bounds(tail(ptvs), g_cmap, xan_append_fast(acc, al_map_get_or(g_cmap, head(ptvs), None)))
+    }
+}
+
+/// Verify that every argument carrying a caller type variable satisfies all trait bounds of the callee generic,
+/// at a bare type-variable parameter and at a container of them alike: passing `(list a)` where the callee
+/// declares `(list b)` with a bound demands that bound of `a`, which is what the compiler's template copy checks.
 pub fn xan_t9c_check_gen_args(ps: Val, args: Val, g: Val, tvenv: Val, cmap: Val, gt: Val, ctx: Val) -> Val {
     if (ps.is_none() || args.is_none()) {
         cons(true, None)
     } else {
         let pty = xan_t9c_param_type(head(ps));
-        if (!(symbolp(pty) && (!pty.is_none()) && al_truthy(xan_t9c_member_lc_p(pty, al_at(g, 2))))) {
+        let ptvs = xan_t9c_ty_tvs(pty, al_at(g, 2), None);
+        if ptvs.is_none() {
             xan_t9c_check_gen_args(tail(ps), tail(args), g, tvenv, cmap, gt, ctx)
         } else {
             let arg_tvs = xan_t9c_tvs_of(head(args), tvenv, gt);
             let g_cmap = xan_t9c_cmap(al_at(g, 2), al_at(g, 3), HashMap::new());
-            let req_trs = al_map_get_or(g_cmap, xan_t9c_lc(pty), None);
+            let req_trs = xan_t9c_tvs_bounds(ptvs, g_cmap, None);
             if (!(al_truthy(xan_t9c_tvs_have_all_p(arg_tvs, req_trs, cmap)))) {
                 xan_err_cat("Unconstrained call to constrained generic ", concat((al_at(g, 1)).to_string(), concat(" in ", ctx)))
             } else {
@@ -20825,7 +21668,7 @@ pub fn xan_t9c_rw_binds(bs: Val, cmap: Val, gt: Val, ctx: Val, seq: Val, ienv: V
                 } else {
                     None
                 };
-                let ty = (if al_truthy(xan_t9c_modeled_type_p(dty)) { dty } else { xan_t9c_typeof(nth(1, b), ue, gt) });
+                let ty = (if al_truthy(xan_t9c_env_type_p(dty, xan_t9c_gt_mts(gt))) { dty } else { (if (!dty.is_none()) { None } else { xan_t9c_ftypeof(nth(1, b), ue, gt) }) });
                 let tvs = xan_t9c_tvs_of(nth(1, b), ut, gt);
                 if (!symbolp(nm)) {
                     cons(None, concat("Malformed let binder in ", ctx))
@@ -20833,7 +21676,7 @@ pub fn xan_t9c_rw_binds(bs: Val, cmap: Val, gt: Val, ctx: Val, seq: Val, ienv: V
                     xan_t9c_gt_gmap(gt).contains_key(xan_t9c_lc(nm))) {
                     xan_err_cat("A let binder may not shadow a trait method or constrained generic: ", nm.to_string())
                 } else {
-                    xan_t9c_rw_binds(tail(bs), cmap, gt, ctx, seq, ienv, itv, if al_truthy(xan_t9c_modeled_type_p(ty)) {
+                    xan_t9c_rw_binds(tail(bs), cmap, gt, ctx, seq, ienv, itv, if al_truthy(xan_t9c_env_type_p(ty, xan_t9c_gt_mts(gt))) {
                         map_put(cenv, xan_t9c_lc(nm), ty)
                     } else {
                         map_del(cenv, xan_t9c_lc(nm))
@@ -20863,15 +21706,19 @@ pub fn xan_t9c_rw_bind(e: Val, env: Val, tvenv: Val, cmap: Val, gt: Val, ctx: Va
         } else {
             None
         };
-        let nenv = xan_t9c_param_env(ps, env);
-        let ntv = xan_t9c_tvs_bind_vals(ps, vs, tvenv, xan_t9c_drop_params(ps, tvenv), gt);
+        let nenv = xan_t9c_param_env(ps, env, xan_t9c_gt_mts(gt));
+        let ntv = if vs.is_none() {
+            xan_t9c_tvs_bind_all(ps, xan_t9c_tvs_of(prod, tvenv, gt), xan_t9c_drop_params(ps, tvenv))
+        } else {
+            xan_t9c_tvs_bind_vals(ps, vs, tvenv, xan_t9c_drop_params(ps, tvenv), gt)
+        };
         xan_let_ok((bod(xan_t9c_rw_items(tail(tail(tail(e))), nenv, ntv, cmap, gt, ctx, None)))(), cons(true, cons(head(e), cons(ps, cons(pr, bod)))))
     })
 }
 
 /// Rewrite a lambda, typing its parameters and shadowing any outer binder of the same name.
 pub fn xan_t9c_rw_lambda(e: Val, env: Val, tvenv: Val, cmap: Val, gt: Val, ctx: Val) -> Val {
-    xan_let_ok((_s(xan_t9c_check_shadow(xan_t9c_param_names(head(tail(e)), None), gt, ctx)))(tl(xan_t9c_rw_items(tail(tail(e)), xan_t9c_param_env(head(tail(e)), env), xan_t9c_drop_params(head(tail(e)), tvenv), cmap, gt, ctx, None))), cons(true, cons(head(e), cons(head(tail(e)), tl))))
+    xan_let_ok((_s(xan_t9c_check_shadow(xan_t9c_param_names(head(tail(e)), None), gt, ctx)))(tl(xan_t9c_rw_items(tail(tail(e)), xan_t9c_param_env(head(tail(e)), env, xan_t9c_gt_mts(gt)), xan_t9c_drop_params(head(tail(e)), tvenv), cmap, gt, ctx, None))), cons(true, cons(head(e), cons(head(tail(e)), tl))))
 }
 
 /// Rewrite each match clause body under an environment with the clause's pattern binders removed.
@@ -20926,13 +21773,34 @@ pub fn xan_t9c_rw_trait_call(e: Val, env: Val, tvenv: Val, cmap: Val, gt: Val, c
         xan_err_cat("Unconstrained trait method call: ", concat(m.to_string(), concat(" in ", ctx)))
     } else {
         let rty = xan_t9c_typeof(head(args), env, gt);
+        let tvlc = xan_t9c_lc(al_at(trec, 1));
         if rty.is_none() {
             xan_err_cat("Unconstrained trait method call (receiver type unknown): ", concat(m.to_string(), concat(" in ", ctx)))
         } else if (!(xan_t9c_gt_implset(gt).contains_key(xan_t9c_impl_key(trlc, xan_t9c_lc(rty))))) {
             xan_err_cat("Missing impl for trait method call ", concat(m.to_string(), concat(" at type ", xan_t9c_lc(rty))))
         } else {
-            xan_let_ok((as_(xan_t9c_rw_items(args, env, tvenv, cmap, gt, ctx, None)))(), cons(true, cons(xan_t9c_impl_name(trlc, xan_t9c_lc(rty), mlc), as_)))
+            xan_let_ok((_r(xan_t9c_check_recv_args(al_at(mrec, 1), args, tvlc, rty, trlc, env, tvenv, cmap, gt, concat(m.to_string(), concat(" in ", ctx)))))(as_(xan_t9c_rw_items(args, env, tvenv, cmap, gt, ctx, None))), cons(true, cons(xan_t9c_impl_name(trlc, xan_t9c_lc(rty), mlc), as_)))
         }
+    }
+}
+
+/// Every argument at a parameter the trait declares at its own type variable is a receiver: each must carry
+/// the same modelled type and the same trait constraint, so one impl is selected for all of them exactly as
+/// the compiler's own check copy demands.
+pub fn xan_t9c_check_recv_args(ps: Val, args: Val, tvlc: Val, rty: Val, trlc: Val, env: Val, tvenv: Val, cmap: Val, gt: Val, what: Val) -> Val {
+    if (ps.is_none() || args.is_none()) {
+        cons(true, None)
+    } else if (!(symbolp(xan_t9c_param_type(head(ps))) && (xan_t9c_lc(xan_t9c_param_type(head(ps))) == tvlc))) {
+        xan_t9c_check_recv_args(tail(ps), tail(args), tvlc, rty, trlc, env, tvenv, cmap, gt, what)
+    } else if (!(al_truthy(xan_t9c_tvs_have_trait_p(xan_t9c_tvs_of(head(args), tvenv, gt), trlc, cmap)))) {
+        xan_err_cat("Unconstrained trait method call: ", what)
+    } else if (!(al_truthy({
+        let aty = xan_t9c_typeof(head(args), env, gt);
+        ((!aty.is_none()) && (xan_t9c_lc(aty) == xan_t9c_lc(rty)))
+    }))) {
+        xan_err_cat("Inconsistent receiver types in trait method call ", what)
+    } else {
+        xan_t9c_check_recv_args(tail(ps), tail(args), tvlc, rty, trlc, env, tvenv, cmap, gt, what)
     }
 }
 
@@ -21016,7 +21884,7 @@ pub fn xan_t9c_rw_def_body(es: Val, env: Val, tvenv: Val, cmap: Val, gt: Val, ct
         } else {
             None
         };
-        let e_env = if (al_truthy(is_ens) && al_truthy(xan_t9c_modeled_type_p(ret_ty))) {
+        let e_env = if (al_truthy(is_ens) && al_truthy(xan_t9c_env_type_p(ret_ty, xan_t9c_gt_mts(gt)))) {
             map_put(env, "result", ret_ty)
         } else {
             env
@@ -21039,10 +21907,11 @@ pub fn xan_t9c_rw_tail(tl: Val, env: Val, tvenv: Val, cmap: Val, gt: Val, ctx: V
         None
     };
     let rt = (if al_truthy(has_ret) { head(tail(tl)) } else { None });
-    let is_ref = (if al_truthy(has_ret) { xan_t9c_ret_ref_p(rt, None) } else { None });
-    let rbase = (if al_truthy(has_ret) { xan_t9c_ret_base(rt, None) } else { None });
+    let mts = xan_t9c_gt_mts(gt);
+    let is_ref = (if al_truthy(has_ret) { xan_t9c_ret_ref_p(rt, None, mts) } else { None });
+    let rbase = (if al_truthy(has_ret) { xan_t9c_ret_base(rt, None, mts) } else { None });
     let rest1 = (if al_truthy(has_ret) { tail(tail(tl)) } else { tl });
-    let r_env = (if al_truthy(xan_t9c_modeled_type_p(rbase)) { map_put(env, "result", rbase) } else { env });
+    let r_env = (if al_truthy(xan_t9c_env_type_p(rbase, mts)) { map_put(env, "result", rbase) } else { env });
     let r_tv = (if (!ret_tvs.is_none()) { map_put(tvenv, "result", ret_tvs) } else { tvenv });
     xan_let_ok((rt2(
         if al_truthy(is_ref) {
@@ -21061,7 +21930,7 @@ pub fn xan_t9c_emit_impl(ms: Val, trlc: Val, tylc: Val, implmeth: Val, gt: Val, 
     } else {
         let r = implmeth.get(xan_t9c_meth_key(trlc, tylc, xan_t9c_lc(al_at(head(ms), 0))));
         let nm = al_at(r, 5);
-        let env = xan_t9c_param_env(al_at(r, 1), HashMap::new());
+        let env = xan_t9c_param_env(al_at(r, 1), HashMap::new(), xan_t9c_gt_mts(gt));
         let ctx = concat("impl method ", nm.to_string());
         xan_let_ok((_s(xan_t9c_check_shadow(xan_t9c_param_names(al_at(r, 1), None), gt, ctx)))(
             cs(xan_t9c_rw_def_body(al_at(r, 3), env, HashMap::new(), HashMap::new(), gt, ctx, al_at(r, 2), None, None)),
@@ -21080,20 +21949,16 @@ pub fn xan_t9c_emit_impl(ms: Val, trlc: Val, tylc: Val, implmeth: Val, gt: Val, 
 pub fn xan_t9c_emit_inst(g: Val, tys: Val, gt: Val) -> Val {
     let tymap = xan_t9c_bind_tymap(al_at(g, 2), tys, HashMap::new());
     let nm = xan_t9c_inst_name(al_at(g, 1), tys);
-    let ps0 = xan_t9c_subst_params(al_at(g, 5), tymap, None);
-    let env = xan_t9c_param_env(ps0, HashMap::new());
+    let ps0 = xan_t9c_subst_params(al_at(g, 5), tymap, None, xan_t9c_gt_mts(gt));
+    let env = xan_t9c_param_env(ps0, HashMap::new(), xan_t9c_gt_mts(gt));
     let tvenv = xan_t9c_param_tvenv(al_at(g, 5), al_at(g, 2), HashMap::new());
     let cmap = xan_t9c_cmap(al_at(g, 2), al_at(g, 3), HashMap::new());
-    let gret = xan_t9c_gret(g);
-    let ret_tvs = if (symbolp(gret) && (!gret.is_none()) && al_truthy(xan_t9c_member_lc_p(gret, al_at(g, 2)))) {
-        vec![xan_t9c_lc(gret)]
-    } else {
-        None
-    };
+    let gret = xan_t9c_gret(g, xan_t9c_gt_mts(gt));
+    let ret_tvs = xan_t9c_ty_tvs(gret, al_at(g, 2), None);
     let ctx = concat("constrained generic instance ", nm.to_string());
     xan_let_ok((_s(xan_t9c_check_shadow(xan_t9c_param_names(ps0, None), gt, ctx)))(
         ps(xan_t9c_rw_params(ps0, env, tvenv, cmap, gt, ctx, None)),
-        tl(xan_t9c_rw_tail(xan_t9c_subst_tail(al_at(g, 6), tymap, al_at(g, 2)), env, tvenv, cmap, gt, ctx, ret_tvs))
+        tl(xan_t9c_rw_tail(xan_t9c_subst_tail(al_at(g, 6), tymap, al_at(g, 2), xan_t9c_gt_mts(gt)), env, tvenv, cmap, gt, ctx, ret_tvs))
     ), cons(
         true,
         cons(
@@ -21113,13 +21978,48 @@ pub fn xan_t9c_emit_insts(g: Val, tuples: Val, gt: Val, acc: Val) -> Val {
 }
 
 /// Rewrite an ordinary def in place so its parameter refinements, contracts, and body call lowered targets.
-pub fn xan_t9c_emit_def(f: Val, gt: Val) -> Val {
+pub fn xan_t9c_emit_def(f: Val, gt0: Val) -> Val {
+    let gt = xan_t9c_mask_gt(gt0, head(tail(f)));
     let ctx = concat("function ", xan_t9c_hdr_name(head(tail(f))).to_string());
-    let env = xan_t9c_param_env(nth(2, f), HashMap::new());
+    let env = xan_t9c_param_env(nth(2, f), HashMap::new(), xan_t9c_gt_mts(gt));
     xan_let_ok((_s(xan_t9c_check_shadow(xan_t9c_param_names(nth(2, f), None), gt, ctx)))(
         ps(xan_t9c_rw_params(nth(2, f), env, HashMap::new(), HashMap::new(), gt, ctx, None)),
         tl(xan_t9c_rw_tail(tail(tail(tail(f))), env, HashMap::new(), HashMap::new(), gt, ctx, None))
     ), cons(true, cons(head(f), cons(head(tail(f)), cons(ps, tl)))))
+}
+
+/// Remove one definition's own type parameter names from the modelled-type set.
+pub fn xan_t9c_mask_mts(names: Val, mts: Val) -> Val {
+    if (!pairp(names)) {
+        mts
+    } else if (symbolp(head(names)) && (!head(names).is_none()) && (!(al_eq(head(names), true)))) {
+        xan_t9c_mask_mts(tail(names), map_del(mts, xan_t9c_lc(head(names))))
+    } else if (pairp(head(names)) && symbolp(head(head(names))) && (!head(head(names)).is_none())) {
+        xan_t9c_mask_mts(tail(names), map_del(mts, xan_t9c_lc(head(head(names)))))
+    } else {
+        xan_t9c_mask_mts(tail(names), mts)
+    }
+}
+
+/// Table of one definition: inside a parameterized def its own type variables shadow any declared type of
+/// the same name, so `(def (id a) ((x a)) -> a x)` never reads `a` as a declared struct and selects its impl.
+pub fn xan_t9c_mask_gt(gt: Val, hdr: Val) -> Val {
+    if (!(pairp(hdr) && al_truthy(xan_proper_list_p(hdr)) && pairp(tail(hdr)))) {
+        gt
+    } else {
+        vec![
+            al_at(gt, 0),
+            al_at(gt, 1),
+            al_at(gt, 2),
+            al_at(gt, 3),
+            al_at(gt, 4),
+            al_at(gt, 5),
+            al_at(gt, 6),
+            al_at(gt, 7),
+            xan_t9c_mask_mts(tail(hdr), xan_t9c_gt_mts(gt)),
+            al_at(gt, 9)
+        ]
+    }
 }
 
 /// Rewrite one top-level form at a time, replacing trait and impl blocks and constrained generics with lowerings.
@@ -21152,13 +22052,13 @@ pub fn xan_t9c_emit_loop(forms: Val, gt: Val, acc: Val) -> Val {
     }
 }
 
-/// Seed the return-type table from the program's plain defs, keeping only modelled scalar return types.
+/// Seed the return-type table from the program's plain defs, keeping every readable declared return type.
 pub fn xan_t9c_rmap_defs(keys: Val, defret: Val, rmap: Val) -> Val {
     if keys.is_none() {
         rmap
     } else {
         let v = defret.get(head(keys));
-        xan_t9c_rmap_defs(tail(keys), defret, map_put(rmap, head(keys), (if al_truthy(xan_t9c_modeled_type_p(v)) { v } else { None })))
+        xan_t9c_rmap_defs(tail(keys), defret, map_put(rmap, head(keys), (if al_truthy(xan_t9c_type_expr_p(v)) { v } else { None })))
     }
 }
 
@@ -21168,35 +22068,50 @@ pub fn xan_t9c_rmap_impls(keys: Val, implmeth: Val, rmap: Val) -> Val {
         rmap
     } else {
         let r = implmeth.get(head(keys));
-        xan_t9c_rmap_impls(tail(keys), implmeth, map_put(rmap, xan_t9c_lc(al_at(r, 5)), (if al_truthy(xan_t9c_modeled_type_p(al_at(r, 2))) { al_at(r, 2) } else { None })))
+        xan_t9c_rmap_impls(tail(keys), implmeth, map_put(rmap, xan_t9c_lc(al_at(r, 5)), (if al_truthy(xan_t9c_type_expr_p(al_at(r, 2))) { al_at(r, 2) } else { None })))
     }
 }
 
 /// Index every monomorphic instance with its substituted return type.
-pub fn xan_t9c_rmap_insts(g: Val, tuples: Val, rmap: Val) -> Val {
+pub fn xan_t9c_rmap_insts(g: Val, tuples: Val, rmap: Val, mts: Val) -> Val {
     if tuples.is_none() {
         rmap
     } else {
-        let rt = xan_t9c_subst_ty(xan_t9c_gret(g), xan_t9c_bind_tymap(al_at(g, 2), head(tuples), HashMap::new()));
-        xan_t9c_rmap_insts(g, tail(tuples), map_put(rmap, xan_t9c_lc(xan_t9c_inst_name(al_at(g, 1), head(tuples))), (if al_truthy(xan_t9c_modeled_type_p(rt)) { rt } else { None })))
+        let rt = xan_t9c_subst_ty(xan_t9c_gret(g, mts), xan_t9c_bind_tymap(al_at(g, 2), head(tuples), HashMap::new()));
+        xan_t9c_rmap_insts(g, tail(tuples), map_put(rmap, xan_t9c_lc(xan_t9c_inst_name(al_at(g, 1), head(tuples))), (if al_truthy(xan_t9c_type_expr_p(rt)) { rt } else { None })), mts)
     }
 }
 
 /// Build the instance table of every constrained generic, bounding how many instances one program may demand.
-pub fn xan_t9c_build_imap(gkeys: Val, gmap: Val, impltypes: Val, imap: Val, rmap: Val, total: Val) -> Val {
+pub fn xan_t9c_build_imap(gkeys: Val, gmap: Val, impltypes: Val, imap: Val, rmap: Val, total: Val, mts: Val) -> Val {
     if gkeys.is_none() {
         cons(true, cons(imap, rmap))
     } else {
         let g = gmap.get(head(gkeys));
-        xan_let_ok((_c(xan_t9c_check_constraints(al_at(g, 3), impltypes, al_at(g, 1))))(), {
-            let tuples = xan_t9c_tuples(al_at(g, 3), impltypes);
-            let n = al_wrap((total + xan_proper_list_len(tuples)));
-            if (n > 64) {
-                cons(None, "Too many monomorphic instances of constrained generics (limit 64)")
-            } else {
-                xan_t9c_build_imap(tail(gkeys), gmap, impltypes, map_put(imap, head(gkeys), tuples), xan_t9c_rmap_insts(g, tuples, rmap), n)
+        xan_let_ok((_c(xan_t9c_check_constraints(al_at(g, 3), impltypes, al_at(g, 1))))(), if (xan_t9c_tuple_count(al_at(g, 3), impltypes, 1, 64) > 64) {
+            cons(None, "Too many monomorphic instances of constrained generics (limit 64)")
+        } else {
+            {
+                let tuples = xan_t9c_tuples(al_at(g, 3), impltypes);
+                let n = al_wrap((total + xan_proper_list_len(tuples)));
+                if (n > 64) {
+                    cons(None, "Too many monomorphic instances of constrained generics (limit 64)")
+                } else {
+                    xan_t9c_build_imap(tail(gkeys), gmap, impltypes, map_put(imap, head(gkeys), tuples), xan_t9c_rmap_insts(g, tuples, rmap, mts), n, mts)
+                }
             }
         })
+    }
+}
+
+/// Size of one generic's instance product, saturating at `cap` so a huge count is reported, never built.
+pub fn xan_t9c_tuple_count(trs: Val, impltypes: Val, acc: Val, cap: Val) -> Val {
+    if trs.is_none() {
+        acc
+    } else if (acc > cap) {
+        acc
+    } else {
+        xan_t9c_tuple_count(tail(trs), impltypes, al_wrap((acc * xan_proper_list_len(xan_t9c_intersect_types(head(trs), impltypes)))), cap)
     }
 }
 
@@ -21231,7 +22146,9 @@ pub fn xan_t9c_desugar(forms0: Val) -> Val {
             if (!bad.is_none()) {
                 xan_err_cat("Reserved Wave-T9C name is not allowed in source: ", bad)
             } else {
-                xan_let_ok((c(xan_t9c_collect_loop(forms, HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new())))(), {
+                let mts = xan_t9c_mts(forms);
+                let sops = xan_t9c_sops(forms, HashMap::new());
+                xan_let_ok((c(xan_t9c_collect_loop(forms, HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), mts)))(), {
                     let traits = al_at(c, 0);
                     let mmap = al_at(c, 1);
                     let implset = al_at(c, 2);
@@ -21239,13 +22156,28 @@ pub fn xan_t9c_desugar(forms0: Val) -> Val {
                     let impltypes = al_at(c, 4);
                     let gmap = al_at(c, 5);
                     let defret = al_at(c, 6);
+                    let smap = al_at(c, 7);
                     xan_let_ok((_c1(xan_t9c_check_name_clashes(map_keys(mmap), defret, "Trait method")))(
                         _c2(xan_t9c_check_name_clashes(map_keys(gmap), defret, "Constrained generic")),
                         _c3(xan_t9c_check_name_clashes(map_keys(mmap), gmap, "Trait method")),
-                        im(xan_t9c_build_imap(map_keys(gmap), gmap, impltypes, HashMap::new(), xan_t9c_rmap_impls(map_keys(implmeth), implmeth, xan_t9c_rmap_defs(map_keys(defret), defret, HashMap::new())), 0))
-                    ), xan_t9c_emit_loop(forms, vec![traits, mmap, implset, implmeth, impltypes, gmap, tail(im), head(im)], None))
+                        im(xan_t9c_build_imap(map_keys(gmap), gmap, impltypes, HashMap::new(), xan_t9c_rmap_sops(map_keys(sops), sops, xan_t9c_rmap_impls(map_keys(implmeth), implmeth, xan_t9c_rmap_defs(map_keys(defret), defret, HashMap::new()))), 0, mts))
+                    ), xan_t9c_emit_loop(forms, vec![traits, mmap, implset, implmeth, impltypes, gmap, tail(im), head(im), mts, smap], None))
                 })
             }
+        })
+    }
+}
+
+/// Carry the result types of the operations a struct or data declaration generates into the return-type
+/// table, never over a type a definition of the same name already supplied.
+pub fn xan_t9c_rmap_sops(keys: Val, sops: Val, rmap: Val) -> Val {
+    if keys.is_none() {
+        rmap
+    } else {
+        xan_t9c_rmap_sops(tail(keys), sops, if (al_map_get_or(rmap, head(keys), None)).is_none() {
+            map_put(rmap, head(keys), sops.get(head(keys)))
+        } else {
+            rmap
         })
     }
 }
@@ -21897,7 +22829,126 @@ fn xan_st_direct_cg() -> bool {
     }
 }
 
-/// Exercise the solver's compact keys, exact fallback, and first-contradiction bank indexing.
+/// Reference direction dedup with exact structural map keys: the specification `xan-s-dedup-active` must match.
+// local
+fn xan_st_ref_dedup(act: Vec<Val>, best: Val, key_order: Vec<Val>) -> Val {
+    if act.is_none() {
+        cons(
+            None,
+            xan_list_map((|k| {
+                best.get(k)
+            }), reverse(key_order))
+        )
+    } else {
+        let item = head(act);
+        let lin = tail(item);
+        let key = tail(lin);
+        let opp = best.get(xan_lin_neg_coeffs(key, None));
+        if ((!opp.is_none()) && ((head(lin) + head(tail(opp))) > 0)) {
+            cons(cons(item, opp), None)
+        } else {
+            let prev = best.get(key);
+            if prev.is_none() {
+                xan_st_ref_dedup(tail(act), map_put(best, key, item), cons(key, key_order))
+            } else if (head(lin) > head(tail(prev))) {
+                xan_st_ref_dedup(tail(act), map_put(best, key, item), key_order)
+            } else {
+                xan_st_ref_dedup(tail(act), best, key_order)
+            }
+        }
+    }
+}
+
+/// Reference equality-pair search with exact structural map keys: the specification `xan-s-find-eq-pairs` must match.
+// local
+fn xan_st_ref_eq_pairs(act: Vec<Val>, tbl: Val, eqs: Vec<Val>) -> Vec<Val> {
+    if act.is_none() {
+        eqs
+    } else {
+        let it = head(act);
+        let lin = tail(it);
+        let hit = tbl.get(xan_lin_neg_coeffs(tail(lin), None));
+        if ((!hit.is_none()) && ((head(lin) + head(tail(hit))) == 0)) {
+            xan_st_ref_eq_pairs(tail(act), tbl, cons(cons(it, hit), eqs))
+        } else {
+            xan_st_ref_eq_pairs(tail(act), map_put(tbl, tail(lin), it), eqs)
+        }
+    }
+}
+
+/// Next state of the self-test's deterministic linear congruential generator (31-bit).
+// local
+fn xan_st_lcg(x: i64) -> i64 {
+    (al_wrap((al_wrap((x * 1103515245)) + 12345)) & 2147483647)
+}
+
+/// Pseudo-random nonzero coefficient: mostly small, sometimes 2^62 (forcing the structural fallback path).
+// local
+fn xan_st_rand_coeff(x: i64) -> Val {
+    let k = al_mod((x >> 8), 9);
+    if (k == 0) {
+        if ((x & 1) == 0) {
+            4611686018427387904
+        } else {
+            -4611686018427387904
+        }
+    } else if (k < 5) {
+        al_wrap((k - 5))
+    } else {
+        al_wrap((k - 4))
+    }
+}
+
+/// Pseudo-random canonical coefficient vector over term IDs 0..4 (ascending, nonzero), never empty.
+// local
+fn xan_st_rand_cs(x: i64, v: i64, acc: Vec<Val>) -> Vec<Val> {
+    if (v > 4) {
+        if acc.is_none() {
+            vec![cons(2, 1)]
+        } else {
+            reverse(acc)
+        }
+    } else if (((x >> (al_wrap((v + 3)) & 63)) & 1) == 1) {
+        xan_st_rand_cs(xan_st_lcg(x), al_wrap((v + 1)), cons(cons(v, xan_st_rand_coeff(xan_st_lcg(x))), acc))
+    } else {
+        xan_st_rand_cs(x, al_wrap((v + 1)), acc)
+    }
+}
+
+/// Pseudo-random active rows (idx . (c0 . cs)) dense in repeated and opposite directions.
+// local
+fn xan_st_rand_rows(x: i64, i: i64, n: i64, acc: Vec<Val>) -> Vec<Val> {
+    if (i >= n) {
+        reverse(acc)
+    } else {
+        let x1 = xan_st_lcg(x);
+        xan_st_rand_rows(xan_st_lcg(x1), al_wrap((i + 1)), n, cons(cons(i, cons(al_wrap((al_mod((x1 >> 5), 7) - 3)), xan_st_rand_cs(x1, 0, None))), acc))
+    }
+}
+
+/// Compare the table-based dedup and equality search against the structural references on many random batches.
+// local
+fn xan_st_dedup_matches_ref(seed: i64, k: i64) -> bool {
+    if (k <= 0) {
+        true
+    } else {
+        let rows = xan_st_rand_rows(seed, 0, al_wrap((1 + al_mod(seed, 100))), None);
+        let mixes = xan_s_make_mixes(al_mod(seed, 6));
+        let d = xan_s_dedup_active(rows, mixes);
+        let ref_ = xan_st_ref_dedup(rows, HashMap::new(), None);
+        if ((d == ref_) &&
+            (xan_s_find_eq_pairs(rows, mixes) == xan_st_ref_eq_pairs(rows, HashMap::new(), None)) &&
+            ((!head(d).is_none()) ||
+                (xan_s_find_eq_pairs(tail(d), mixes) == xan_st_ref_eq_pairs(tail(d), HashMap::new(), None)))) {
+            xan_st_dedup_matches_ref(xan_st_lcg(al_wrap((seed + k))), al_wrap((k - 1)))
+        } else {
+            None
+        }
+    }
+}
+
+/// Exercise the solver's direction hashing, exact structural fallback, open-addressing dedup against a structural
+/// reference, normalization watermark, and first-contradiction bank indexing.
 // local
 fn xan_st_solver_keys() -> bool {
     let vmax = xan_fx_max();
@@ -21905,30 +22956,96 @@ fn xan_st_solver_keys() -> bool {
     let nonunit = vec![cons(0, 1152921504606846976)];
     let mixed = vec![cons(0, -1), cons(1, 1)];
     let same = vec![cons(0, -1), cons(1, -1)];
-    let edge = vec![cons(134217726, 1), cons(134217727, -1)];
-    let wide = vec![cons(134217727, 1), cons(134217728, -1)];
+    let edge = vec![cons(7, -1099511627775), cons(1099511627775, 1)];
+    let wide = vec![cons(7, -1), cons(1099511627776, 1)];
     let hyps = vec![xan_lin_var(0), xan_lin_const(7), xan_lin_const(8)];
-    let first = xan_s_load_hyps(hyps, 0, HashMap::new(), None);
+    let mx = xan_s_make_mixes(3);
+    let first = xan_s_load_hyps(hyps, 0, mx, None);
     let large = 1152921504606846977;
     let pos = cons(0, cons(large, mixed));
     let neg = cons(1, cons((0 - large), xan_lin_neg_coeffs(mixed, None)));
     let loose = cons(1, cons((-1 - large), tail(tail(neg))));
-    if (xan_s_find_eq_pairs(vec![pos, neg], HashMap::new(), None) == vec![cons(neg, pos)]) {
-        if (xan_s_find_eq_pairs(vec![pos, loose], HashMap::new(), None)).is_none() {
-            if (xan_s_cs_key(unit) == unit) {
-                if (xan_s_cs_opposite_key(xan_s_cs_key(unit)) == vec![cons(vmax, -1)]) {
-                    if al_eq(xan_s_cs_key(tail(xan_lin_var(0))), 0) {
-                        if al_eq(xan_s_cs_key(tail(xan_lin_var_c(0, -1))), -1) {
-                            if (xan_s_cs_opposite_key(xan_s_cs_key(nonunit)) == vec![cons(0, -1152921504606846976)]) {
-                                if al_eq(xan_s_cs_opposite_key(xan_s_cs_key(mixed)), xan_s_cs_key(vec![cons(0, 1), cons(1, -1)])) {
-                                    if al_eq(xan_s_cs_opposite_key(xan_s_cs_key(same)), xan_s_cs_key(vec![cons(0, 1), cons(1, 1)])) {
-                                        if (!(al_eq(xan_s_cs_key(same), xan_s_cs_key(mixed)))) {
-                                            if numberp(xan_s_cs_key(edge)) {
-                                                if (xan_s_cs_key(wide) == wide) {
-                                                    if (xan_s_cs_key(vec![cons(36028797018963968, 1)]) == vec![cons(36028797018963968, 1)]) {
-                                                        if al_eq(head(first), 1) {
-                                                            if al_truthy(xan_k_check_refutation(hyps, None, None, HashMap::new(), vec![sym("cg"), None, head(first)], 0)) {
-                                                                xan_st_direct_cg()
+    let hm = xan_s_cs_hash(mixed, mx, 0);
+    let bp = cons(2, cons(0, nonunit));
+    let bq = cons(3, cons(1, xan_lin_neg_coeffs(nonunit, None)));
+    let ra = cons(4, cons(-5, mixed));
+    let rb = cons(5, cons(-6, same));
+    let rc = cons(6, cons(-1, mixed));
+    let rn = cons(7, cons(6, xan_lin_neg_coeffs(mixed, None)));
+    let row = cons(0, cons(1, vec![cons(0, 2), cons(1, 2)]));
+    let n0 = xan_s_gcd_norm_loop(vec![row], HashMap::new(), 1, None, None, 0);
+    let n1 = xan_s_gcd_norm_loop(vec![row], HashMap::new(), 1, None, None, 1);
+    if (xan_s_find_eq_pairs(vec![pos, neg], mx) == vec![cons(neg, pos)]) {
+        if (xan_s_find_eq_pairs(vec![pos, loose], mx)).is_none() {
+            if (xan_s_cs_hash(unit, mx, 0)).is_none() {
+                if (xan_s_cs_hash(nonunit, mx, 0)).is_none() {
+                    if (xan_s_cs_hash(wide, mx, 0)).is_none() {
+                        if numberp(xan_s_cs_hash(edge, mx, 0)) {
+                            if numberp(hm) {
+                                if al_eq(xan_s_cs_hash(xan_lin_neg_coeffs(mixed, None), mx, 0), al_wrap((0 - hm))) {
+                                    if al_eq(xan_s_cs_hash(mixed, xan_s_make_mixes(0), 0), hm) {
+                                        if (!(al_eq(xan_s_cs_hash(same, mx, 0), hm))) {
+                                            if al_truthy(xan_s_cs_neg_p(mixed, xan_lin_neg_coeffs(mixed, None))) {
+                                                if (!(al_truthy(xan_s_cs_neg_p(mixed, same)))) {
+                                                    if (!(al_truthy(xan_s_cs_eq_p(mixed, vec![cons(0, -1)])))) {
+                                                        if al_eq(xan_s_table_size(4, 8), 8) {
+                                                            if al_eq(xan_s_table_size(5, 8), 16) {
+                                                                if (xan_s_dedup_active(None, mx) == cons(None, None)) {
+                                                                    if (xan_s_dedup_active(vec![bp, bq], mx) == cons(cons(bq, bp), None)) {
+                                                                        if (xan_s_dedup_active(vec![ra, rb, rc], mx) == cons(None, vec![rc, rb])) {
+                                                                            if (xan_s_dedup_active(vec![ra, rn], mx) == cons(cons(rn, ra), None)) {
+                                                                                if al_eq(xan_s_count_signs_fused(vec![ra, rb, cons(8, cons(0, vec![cons(9, 1)])), cons(9, cons(0, vec![cons(9, -1)]))], None, vec![0; (3) as usize], HashMap::new(), None), 0) {
+                                                                                    if al_eq(xan_s_count_signs_fused(vec![
+                                                                                            cons(8, cons(0, vec![cons(1, 1), cons(9, 1)])),
+                                                                                            cons(9, cons(0, vec![cons(1, -1), cons(9, 1)]))
+                                                                                        ], None, vec![0; (3) as usize], HashMap::new(), None), 9) {
+                                                                                        if al_truthy(xan_st_dedup_matches_ref(12345, 64)) {
+                                                                                            if (al_at(n0, 3) == vec![vec![sym("div"), 0, 2]]) {
+                                                                                                if (al_at(n0, 4) == vec![cons(1, cons(1, vec![cons(0, 1), cons(1, 1)]))]) {
+                                                                                                    if al_eq(al_at(n1, 2), 1) {
+                                                                                                        if (al_at(n1, 4) == vec![row]) {
+                                                                                                            if al_eq(head(first), 1) {
+                                                                                                                if al_truthy(xan_k_check_refutation(hyps, None, None, HashMap::new(), vec![sym("cg"), None, head(first)], 0)) {
+                                                                                                                    xan_st_direct_cg()
+                                                                                                                } else {
+                                                                                                                    None
+                                                                                                                }
+                                                                                                            } else {
+                                                                                                                None
+                                                                                                            }
+                                                                                                        } else {
+                                                                                                            None
+                                                                                                        }
+                                                                                                    } else {
+                                                                                                        None
+                                                                                                    }
+                                                                                                } else {
+                                                                                                    None
+                                                                                                }
+                                                                                            } else {
+                                                                                                None
+                                                                                            }
+                                                                                        } else {
+                                                                                            None
+                                                                                        }
+                                                                                    } else {
+                                                                                        None
+                                                                                    }
+                                                                                } else {
+                                                                                    None
+                                                                                }
+                                                                            } else {
+                                                                                None
+                                                                            }
+                                                                        } else {
+                                                                            None
+                                                                        }
+                                                                    } else {
+                                                                        None
+                                                                    }
+                                                                } else {
+                                                                    None
+                                                                }
                                                             } else {
                                                                 None
                                                             }
@@ -23350,9 +24467,34 @@ pub fn xan_st_t9c_traits_constrained_generics() -> Val {
     let ord = concat("(trait (Ord a)\n", "  (cmp ((x a) (y a)) -> i64\n", "    (ensures (and (or (not (>= result 0)) (>= x y))\n", "                  (or (not (< result 0)) (< x y))))))\n");
     let ord_impl = concat("(impl (Ord i64)\n", "  (def cmp ((x i64) (y i64)) -> i64 (cond ((< x y) -1) ((> x y) 1) (t 0))))\n");
     let tag = concat("(trait (Tag c) (tg ((x c)) -> i64))", " (impl (Tag i64) (def tg ((x i64)) -> i64 7)) ");
+    let ordb = concat("(trait (Ord a)\n", "  (cmp ((x a) (y a)) -> i64 (ensures (and (>= result -1) (<= result 1)))))\n");
+    let ordb_impl = concat("(impl (Ord i64)\n", "  (def cmp ((x i64) (y i64)) -> i64", " (cond ((fx< x y) -1) ((fx> x y) 1) (t 0))))\n");
+    let ord_plain = concat("(trait (Ord a) (cmp ((x a) (y a)) -> i64))", " (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 0))");
+    let sh_plain = concat(" (trait (Sh b) (shw ((x b)) -> i64))", " (impl (Sh i64) (def shw ((x i64)) -> i64 1))");
     let ok_src = concat(ord, "(trait (Show b) (shw ((x b)) -> i64 (ensures (>= result 0))))\n", "(trait (Tag c) (tg ((x c)) -> i64))\n", ord_impl, "(impl (Show i64) (def shw ((x i64)) -> i64 (ensures (>= result 1)) 1))\n", "(impl (Show str) (def shw ((x str)) -> i64 2))\n", "(impl (Tag bool) (def tg ((x bool)) -> i64 (if x 1 0)))\n", "(def (max-of (a Ord) (b Show) !e) ((x a) (y a) (tag b)) -> a\n", "  (ensures (and (>= result x) (>= result y)))\n", "  (if (>= (cmp x y) 0) x y))\n", "(def (tagged (b Show)) ((v b)) -> i64 (ensures (>= result 0)) (shw v))\n", "(def (flag (c Tag)) ((v c)) -> i64\n", "  (ensures (>= result 0))\n", "  (let ((r (tg v))) (if (>= r 0) r 0)))\n", "(def max-i64 ((p i64) (q i64)) -> i64\n", "  (ensures (and (>= result p) (>= result q))) (max-of p q 0))\n", "(def max-i64-str ((p i64) (q i64)) -> i64 (ensures (>= result q)) (max-of p q \"k\"))\n", "(def tag-both ((n i64) (s str)) -> i64 (ensures (>= result 0)) (+ (tagged n) (tagged s)))\n", "(def flag-bool ((b bool)) -> i64 (ensures (>= result 0)) (flag b))\n", "(def cmp-direct ((p i64) (q i64)) -> i64\n", "  (ensures (or (not (>= result 0)) (>= p q))) (cmp p q))\n", "(def let-recv ((p i64)) -> i64 (ensures (>= result 1)) (let (((u i64) p)) (shw u)))\n", "(def sum-recv ((p i64)) -> i64 (requires (and (>= p 0) (< p 100)))\n", "  (ensures (>= result 1)) (shw (+ p 1)))\n", "(def nested ((p i64) (q i64)) -> i64 (ensures (>= result 1)) (shw (max-of p q 7)))\n", "(def threaded ((p i64) (q i64)) -> i64 (ensures (>= result 1)) (->> p (max-of q 7) (shw)))\n", "(def (ord-show (a Ord Show)) ((x a) (y a)) -> i64\n", "  (ensures (>= result 1))\n", "  (if (>= (cmp x y) 0) (shw x) (shw y)))\n", "(def use-ord-show ((p i64) (q i64)) -> i64 (ensures (>= result 1)) (ord-show p q))\n", "(def ens-result-trait ((p i64)) -> i64\n", "  (requires (and (>= p 0) (< p 100)))\n", "  (ensures (>= (cmp result p) 0))\n", "  (+ p 1))\n", "(def ref-param-trait ((p i64 (> p 0))) -> i64 (ensures (>= result 1)) (shw p))\n", "(def parlet-rebind-trait ((x i64)) -> i64 (ensures (= result 2)) (par-let ((x \"k\")) (shw x)))\n");
     let ok_r = xan_verify_source(ok_src);
+    let str_src = concat("(struct Score (tag str) (pts i64))\n", "(struct Seg (tag str) (lo Score))\n", "(data Lvl (Low) (High (n i64)))\n", ordb, ordb_impl, "(impl (Ord Score) (def cmp ((x Score) (y Score)) -> i64\n", "  (cond ((fx< (Score-pts x) (Score-pts y)) -1) ((fx> (Score-pts x) (Score-pts y)) 1) (t 0))))\n", "(impl (Ord Seg) (def cmp ((x Seg) (y Seg)) -> i64 (cmp (Seg-lo x) (Seg-lo y))))\n", "(def- lvl-rank ((l Lvl)) -> i64 (match l ((Low) 0) ((High n) 1)))\n", "(impl (Ord Lvl) (def cmp ((x Lvl) (y Lvl)) -> i64 (cmp (lvl-rank x) (lvl-rank y))))\n", "(def ctor-recv ((s str) (p i64)) -> i64\n", "  (ensures (and (>= result -1) (<= result 1))) (cmp (make-Score s p) (make-Score s p)))\n", "(def (bigger (a Ord)) ((x a) (y a)) -> a (if (>= (cmp x y) 0) x y))\n", "(def top-score ((p Score) (q Score)) -> Score (bigger p q))\n", "(def top-lvl ((p Lvl) (q Lvl)) -> Lvl (bigger p q))\n", "(def (vhead (a Ord)) ((v (vec a 4))) -> i64\n", "  (ensures (and (>= result -1) (<= result 1))) (cmp (vec-ref v 0) (vec-ref v 1)))\n", "(def vhead-score ((v (vec Score 4))) -> i64\n", "  (ensures (and (>= result -1) (<= result 1))) (vhead v))\n");
+    let str_r = xan_verify_source(str_src);
     let bad_srcs = vec![
+        concat("(struct Bad (tag str) (v f64)) ", ord, "(impl (Ord Bad) (def cmp ((x Bad) (y Bad)) -> i64 0))"),
+        concat(ord, "(impl (Ord Nope) (def cmp ((x Nope) (y Nope)) -> i64 0))"),
+        concat("(struct Box (tag str) (v (list i64))) ", ord, "(impl (Ord Box) (def cmp ((x Box) (y Box)) -> i64 0))"),
+        concat("(struct (G a) (tag str) (v a)) ", ord, "(impl (Ord G) (def cmp ((x G) (y G)) -> i64 0))"),
+        concat("(data Bad (A) (B (v f64))) ", ord, "(impl (Ord Bad) (def cmp ((x Bad) (y Bad)) -> i64 0))"),
+        concat("(struct A (tag str) (v B)) (struct B (tag str) (v f64)) ", ord, "(impl (Ord A) (def cmp ((x A) (y A)) -> i64 0))"),
+        concat("(struct Score (tag str) (pts i64)) ", ordb, "(impl (Ord Score) (def cmp ((x Score) (y Score)) -> i64 5))"),
+        concat("(struct Score (tag str) (pts i64)) ", ordb, "(impl (Ord Score) (def cmp ((x Score) (y Score)) -> i64 0))", " (def h ((xs (list Score))) -> i64 (cmp xs xs))"),
+        concat(ord, ord_impl, "(trait (Sh b) (shw ((x b)) -> i64))", " (impl (Sh i64) (def shw ((x i64)) -> i64 1))", " (def (g (b Sh)) ((xs (list b))) -> i64 (cmp (car xs) (car xs)))", " (def top ((v (list i64))) -> i64 (g v))"),
+        concat(ord, ord_impl, "(trait (Sh b) (shw ((x b)) -> i64))", " (impl (Sh i64) (def shw ((x i64)) -> i64 1))", " (def (inner (b Sh)) ((ys (list b))) -> i64 (if (null ys) 0 (shw (car ys))))", " (def (outer (a Ord)) ((xs (list a))) -> i64 (inner xs))", " (def top ((v (list i64))) -> i64 (outer v))"),
+        concat("(struct A (tag str) (v i64)) (trait (Tag x) (tag ((p x)) -> i64))", " (impl (Tag i64) (def tag ((p i64)) -> i64 1))", " (impl (Tag A) (def tag ((p A)) -> i64 2))", " (def (foo a) ((x a)) -> i64 (ensures (= result 2)) (tag x))", " (def top () -> i64 (ensures (= result 2)) (foo 42))"),
+        concat(ord_plain, sh_plain, " (def (id a) ((x a)) -> a x)", " (def (bad (b Sh)) ((x b)) -> i64 (ensures (= result 0)) (cmp (id x) (id x)))", " (def top () -> i64 (bad 5))"),
+        concat(ord_plain, sh_plain, " (def (ord-vec (a Ord)) ((v (vec a 2))) -> i64 0)", " (def (bad (b Sh)) ((v (vec b 2))) -> (vec b 2) (ensures (= (ord-vec result) 0)) v)", " (def top ((v (vec i64 2))) -> (vec i64 2) (bad v))"),
+        concat(ord_plain, sh_plain, " (def (bad (b Sh)) ((x b)) -> i64 (ensures (= result 0))", "   (bind ((y b) (z b)) (if t (values x x) (values x x)) (cmp y z)))", " (def top () -> i64 (bad 5))"),
+        concat(ord_plain, sh_plain, " (def (bad (a Ord) (b Sh)) ((x a) (y b)) -> i64 (ensures (= result 0)) (cmp x y))", " (def top () -> i64 (bad 1 2))"),
+        concat("(trait (Tag a) (tg ((x a)) -> i64)) (impl (Tag i64) (def tg ((x i64)) -> i64 1))", " (def top () -> i64 (ensures (= result 1)) (let (((y any) 42)) (tg y)))"),
+        concat("(trait (Tag a) (tg ((x a)) -> i64)) (impl (Tag i64) (def tg ((x i64)) -> i64 1))", " (impl (Tag str) (def tg ((x str)) -> i64 2))", " (def (g (a Tag)) ((x (vec a 2)) (y (vec a 2))) -> i64 (tg (vec-ref y 0)))", " (def top ((x (vec i64 2)) (y (vec str 2))) -> i64 (ensures (= result 1)) (g x y))"),
+        concat("(struct S1 (tag str) (v i64)) (struct S2 (tag str) (v i64))", " (struct S3 (tag str) (v i64)) (struct S4 (tag str) (v i64))", " (trait (Tag a) (tg ((x a)) -> i64))", " (impl (Tag i64) (def tg ((x i64)) -> i64 1))", " (impl (Tag S1) (def tg ((x S1)) -> i64 1)) (impl (Tag S2) (def tg ((x S2)) -> i64 1))", " (impl (Tag S3) (def tg ((x S3)) -> i64 1)) (impl (Tag S4) (def tg ((x S4)) -> i64 1))", " (def (big (p Tag) (q Tag) (r Tag)) ((a p) (b q) (c r)) -> i64 (tg a))"),
+        concat("(trait (Ord a) (cmp ((x a) (y a)) -> i64", " (requires (and (>= x 0) (< x 100))) (ensures (>= result 0))))", " (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (if (fx< x y) 0 1)))", " (def h ((v (vec i64 4))) -> i64 (ensures (>= result 0)) (cmp (vec-ref v 0) 1))"),
         concat(ord, "(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 0))"),
         concat(ord, "(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64", " (cond ((< x y) 1) ((> x y) -1) (t 0))))"),
         concat(ord, ord_impl, "(impl (Ord bool) (def cmp ((x bool) (y bool)) -> i64 0))"),
@@ -23480,8 +24622,16 @@ pub fn xan_st_t9c_traits_constrained_generics() -> Val {
     } else {
         None
     };
-    let ok = (if al_truthy(head(ok_r)) { (if al_truthy(head(bad_r)) { eq_ok } else { None }) } else { None });
-    xan_st_report("t9c-traits-constrained-generics", ok, (if al_truthy(ok) { concat("positive=ok defuns=", (al_at(tail(ok_r), 0)).to_string(), " kernel_certs=", (al_at(tail(ok_r), 4)).to_string(), " rejected=", tail(bad_r).to_string(), "/", xan_proper_list_len(bad_srcs).to_string(), " equiv_valid=3/3 equiv_bad_rejected=4/4") } else { (if head(ok_r).is_none() { concat("positive suite failed: ", tail(ok_r).to_string()) } else { (if head(bad_r).is_none() { tail(bad_r) } else { (if head(eq1).is_none() { concat("eq1 failed: ", tail(eq1).to_string()) } else { (if head(eq2).is_none() { concat("eq2 failed: ", tail(eq2).to_string()) } else { (if head(eq3).is_none() { concat("eq3 failed: ", tail(eq3).to_string()) } else { "an invalid T9C equivalence was unexpectedly accepted" }) }) }) }) }) }))
+    let ok = if al_truthy(head(ok_r)) {
+        if al_truthy(head(str_r)) {
+            (if al_truthy(head(bad_r)) { eq_ok } else { None })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    xan_st_report("t9c-traits-constrained-generics", ok, (if al_truthy(ok) { concat("positive=ok defuns=", (al_at(tail(ok_r), 0)).to_string(), " kernel_certs=", (al_at(tail(ok_r), 4)).to_string(), " struct_adt_container_positive=ok defuns=", (al_at(tail(str_r), 0)).to_string(), " kernel_certs=", (al_at(tail(str_r), 4)).to_string(), " rejected=", tail(bad_r).to_string(), "/", xan_proper_list_len(bad_srcs).to_string(), " equiv_valid=3/3 equiv_bad_rejected=4/4") } else { (if head(ok_r).is_none() { concat("positive suite failed: ", tail(ok_r).to_string()) } else { (if head(str_r).is_none() { concat("struct/ADT/container suite failed: ", tail(str_r).to_string()) } else { (if head(bad_r).is_none() { tail(bad_r) } else { (if head(eq1).is_none() { concat("eq1 failed: ", tail(eq1).to_string()) } else { (if head(eq2).is_none() { concat("eq2 failed: ", tail(eq2).to_string()) } else { (if head(eq3).is_none() { concat("eq3 failed: ", tail(eq3).to_string()) } else { "an invalid T9C equivalence was unexpectedly accepted" }) }) }) }) }) }) }))
 }
 
 /// Run --equiv-orig on each (orig-f . opt-f) pair over shared declarations and count the rejected pairs.
