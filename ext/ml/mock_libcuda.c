@@ -1606,8 +1606,17 @@ CUresult cuGraphLaunch(CUgraphExec hExec, CUstream hStream) {
     mock_log_call("cuGraphLaunch");
     if (!hExec || !hStream || hStream != g_stream) return CUDA_ERROR_INVALID_VALUE;
     if (g_capture) return mock_capture_violation(CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED);
-    for (size_t i = 0; i < hExec->len; ++i) mock_replay_node(&hExec->nodes[i]);
-    return CUDA_SUCCESS;
+    /* ALIEN_ML_MOCK_CUDA_GRAPH_ABORT_LAUNCH=K makes the K-th launch (1-based) replay every node before
+     * the graph's last kernel launch and then fail, like a graph aborted mid-run. */
+    static long launches = 0;
+    const char *abort_at = getenv("ALIEN_ML_MOCK_CUDA_GRAPH_ABORT_LAUNCH");
+    size_t end = hExec->len;
+    bool aborted = abort_at && abort_at[0] != '\0' && ++launches == strtol(abort_at, NULL, 10);
+    if (aborted)
+        while (end > 0 && hExec->nodes[end - 1].kind != MOCK_NODE_LAUNCH) end--;
+    if (aborted && end > 0) end--;
+    for (size_t i = 0; i < end; ++i) mock_replay_node(&hExec->nodes[i]);
+    return aborted ? CUDA_ERROR_INVALID_VALUE : CUDA_SUCCESS;
 }
 
 CUresult cuGraphDestroy(CUgraph hGraph) {
