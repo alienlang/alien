@@ -190,6 +190,31 @@ static void rt_gemm_epi_apply_tile(float * __restrict__ C,
             }
             continue;
         }
+        if (act != RT_EPI_NONE) {
+            __m512 (*kern)(__m512) =
+                act == RT_EPI_SIGMOID ? rt_avx512_sigmoid_ps :
+                act == RT_EPI_SILU ? rt_avx512_silu_ps :
+                act == RT_EPI_GELU_ERF ? rt_avx512_gelu_ps :
+                rt_avx512_gelu_tanh_ps;
+            for (; j + 16 <= nc; j += 16) {
+                __m512 v = _mm512_loadu_ps(cr + j);
+                if (br) v = _mm512_add_ps(v, _mm512_loadu_ps(br + j));
+                if (rr) v = _mm512_add_ps(v, _mm512_loadu_ps(rr + j));
+                _mm512_storeu_ps(cr + j, kern(v));
+            }
+            if (j < nc) {
+                int64_t t = j;
+                if (br && rr) {
+                    for (; t < nc; ++t) cr[t] = (cr[t] + br[t]) + rr[t];
+                } else if (br) {
+                    for (; t < nc; ++t) cr[t] += br[t];
+                } else if (rr) {
+                    for (; t < nc; ++t) cr[t] += rr[t];
+                }
+                rt_avx512_map_ps(cr + j, cr + j, nc - j, kern);
+            }
+            continue;
+        }
         if (br && rr) {
             for (; j + 16 <= nc; j += 16) {
                 __m512 v = _mm512_add_ps(_mm512_loadu_ps(cr + j), _mm512_loadu_ps(br + j));
@@ -257,11 +282,38 @@ static void rt_gemm_epi_run_block_tiled(const RtGemmEpiPoolCtx *c,
     for (int64_t mb = m0; mb < m1; mb += mb_step) {
         int64_t mb1 = mb + mb_step;
         if (mb1 > m1) mb1 = m1;
-        rt_gemm_f32_tile(c->A, c->B, c->C, c->M, c->N, c->K,
-                         c->trans_a, c->trans_b, mb, mb1, n0, n1);
+#if defined(__AVX512F__)
+        if (rt_gemm2_f32_covers(c->M, c->N, c->K, c->trans_a, c->trans_b))
+            rt_gemm2_f32_tile(c->A, c->B, NULL, c->C, c->M, c->N, c->K,
+                              c->trans_a, c->trans_b, mb, mb1, n0, n1);
+        else
+#endif
+            rt_gemm_f32_tile(c->A, c->B, c->C, c->M, c->N, c->K,
+                             c->trans_a, c->trans_b, mb, mb1, n0, n1);
         rt_gemm_epi_apply_tile(c->C, c->bias, c->res, c->N, mb, mb1, n0, n1, c->act);
     }
 }
+
+#if defined(__AVX512F__)
+typedef struct {
+    const RtGemmEpiPoolCtx *epi;
+    RtGemm2Ctx g;
+} RtGemmEpi2Ctx;
+
+/* 2-D grid worker for GEMM_EPI on covered AVX-512 shapes: each tile runs rt_gemm2_f32_tile
+ * followed immediately by its lane-wise epilogue while the tile stays cache-hot. */
+static void rt_gemm_epi2_pool_task(void *ctx, int tid, int nthreads) {
+    const RtGemmEpi2Ctx *ec = (const RtGemmEpi2Ctx *)ctx;
+    const RtGemm2Ctx *g = &ec->g;
+    int64_t per = (int64_t)g->gm * g->gn;
+    for (int64_t t = tid; t < per; t += nthreads) {
+        int64_t m0 = (t / g->gn) * g->rows, n0 = (t % g->gn) * g->cols;
+        int64_t m1 = m0 + g->rows < g->M ? m0 + g->rows : g->M;
+        int64_t n1 = n0 + g->cols < g->N ? n0 + g->cols : g->N;
+        if (m0 < m1 && n0 < n1) rt_gemm_epi_run_block_tiled(ec->epi, m0, m1, n0, n1);
+    }
+}
+#endif
 
 static void rt_gemm_epi_pool_task(void *ctx, int tid, int nthreads) {
     RtGemmEpiPoolCtx *c = (RtGemmEpiPoolCtx *)ctx;
@@ -355,6 +407,22 @@ static bool rt_op_gemm_epi(RtState *st, const char *act_str,
 
     double work = (double)M * (double)N * (double)K;
     if (work >= RT_GEMM_POOL_MIN_WORK) {
+#if defined(__AVX512F__)
+        if (rt_gemm2_f32_covers(M, N, K, trans_a, trans_b)) {
+            int nt = rt_gemm2_threads(st);
+            RtGemmEpi2Ctx e2;
+            e2.epi = &gctx;
+            e2.g = (RtGemm2Ctx){ ap, bp, NULL, cp, M, N, K, trans_a, trans_b, 1, 1, M, N, 1, mk, kn, mn };
+            if (nt > 1) rt_gemm2_grid(M, N, nt, &e2.g);
+            int64_t tasks = (int64_t)e2.g.gm * e2.g.gn;
+            if (tasks > 1) {
+                rt_pool_run(&st->pool, tasks < nt ? (int)tasks : nt, rt_gemm_epi2_pool_task, &e2);
+                return true;
+            }
+            rt_gemm_epi_run_block_tiled(&gctx, 0, M, 0, N);
+            return true;
+        }
+#endif
         bool skinny = M < RT_GEMM_NSPLIT_MAX_M ||
                       (double)M * (double)RT_GEMM_NSPLIT_ASPECT <= (double)N;
         if (skinny) {
@@ -1116,12 +1184,44 @@ static void rt_ew_chain_apply_step_f32(float * __restrict__ buf, int64_t len, co
             for (; i < len; ++i) buf[i] = c / buf[i];
             return;
         }
-        case EWC_MAXS:
-            for (i = 0; i < len; ++i) buf[i] = rt_max_f32(buf[i], c);
+        case EWC_MAXS: {
+            if (isnan(c)) {
+                for (i = 0; i < len; ++i) buf[i] = (float)NAN;
+                return;
+            }
+#if defined(__AVX512F__)
+            __m512 vc = _mm512_set1_ps(c), vnan = _mm512_set1_ps((float)NAN);
+            bool neg_zero = rt_f32_bits(c) == 0x80000000u;
+            for (; i + 16 <= len; i += 16) {
+                __m512 vx = _mm512_loadu_ps(buf + i);
+                __mmask16 nm = _mm512_cmp_ps_mask(vx, vx, _CMP_UNORD_Q);
+                __m512 vs = _mm512_mask_mov_ps(vx, nm, vc);
+                __m512 vr = neg_zero ? _mm512_max_ps(vc, vs) : _mm512_max_ps(vs, vc);
+                _mm512_storeu_ps(buf + i, _mm512_mask_mov_ps(vr, nm, vnan));
+            }
+#endif
+            for (; i < len; ++i) buf[i] = rt_max_f32(buf[i], c);
             return;
-        case EWC_MINS:
-            for (i = 0; i < len; ++i) buf[i] = rt_min_f32(buf[i], c);
+        }
+        case EWC_MINS: {
+            if (isnan(c)) {
+                for (i = 0; i < len; ++i) buf[i] = (float)NAN;
+                return;
+            }
+#if defined(__AVX512F__)
+            __m512 vc = _mm512_set1_ps(c), vnan = _mm512_set1_ps((float)NAN);
+            bool pos_zero = rt_f32_bits(c) == 0u;
+            for (; i + 16 <= len; i += 16) {
+                __m512 vx = _mm512_loadu_ps(buf + i);
+                __mmask16 nm = _mm512_cmp_ps_mask(vx, vx, _CMP_UNORD_Q);
+                __m512 vs = _mm512_mask_mov_ps(vx, nm, vc);
+                __m512 vr = pos_zero ? _mm512_min_ps(vc, vs) : _mm512_min_ps(vs, vc);
+                _mm512_storeu_ps(buf + i, _mm512_mask_mov_ps(vr, nm, vnan));
+            }
+#endif
+            for (; i < len; ++i) buf[i] = rt_min_f32(buf[i], c);
             return;
+        }
         case EWC_POWS:
             for (i = 0; i < len; ++i) buf[i] = powf(buf[i], c);
             return;
