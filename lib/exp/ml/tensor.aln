@@ -1660,6 +1660,111 @@
               (eval-tbe-check-all-ix ropv ixpv bopv 0 t-cnt bsz)
               (eval-tbe-fwd-bags wpv ropv ixpv bopv pswpv 0 tb bsz t-cnt d mode-code (pvec-empty)))))))))
   ;; CR1-W2 end
+  ;; CR1-W3 begin
+  ;; Sums one row of length d starting at base in xpv for pure LayerNorm reference evaluation.
+  (def- eval-ln-row-sum ((xpv any) (base i64) (j i64) (d i64) (acc f64)) -> f64
+    (if (fx>= j d)
+      acc
+      (eval-ln-row-sum xpv base (fx+ j 1) d (f64+ acc (to-f64 (pvec-ref xpv (fx+ base j)))))))
+
+  ;; Sums squared deviations (x - mu)^2 over one row of length d.
+  (def- eval-ln-row-sq ((xpv any) (base i64) (mu f64) (j i64) (d i64) (acc f64)) -> f64
+    (if (fx>= j d)
+      acc
+      (let ((diff (f64- (to-f64 (pvec-ref xpv (fx+ base j))) mu)))
+        (eval-ln-row-sq xpv base mu (fx+ j 1) d (f64+ acc (f64* diff diff))))))
+
+  ;; Appends normalized affine outputs for one row into dst, rounded to f32.
+  (def- eval-ln-fwd-col ((xpv any) (wpv any) (bpv any) (base i64) (mu f64) (inv-std f64)
+                         (j i64) (d i64) (dst any)) -> any
+    (if (fx>= j d)
+      dst
+      (let* ((xh (f64* (f64- (to-f64 (pvec-ref xpv (fx+ base j))) mu) inv-std))
+             (y0 (f64* xh (to-f64 (pvec-ref wpv j))))
+             (y1 (if (null bpv) y0 (f64+ y0 (to-f64 (pvec-ref bpv j))))))
+        (eval-ln-fwd-col xpv wpv bpv base mu inv-std (fx+ j 1) d
+                         (pvec-push dst (eval-cast-flt 'f32 y1))))))
+
+  ;; Evaluates LayerNorm forward across rows r..m-1.
+  (def- eval-ln-fwd-rows ((xpv any) (wpv any) (bpv any) (r i64) (m i64) (d i64) (eps f64) (dst any)) -> any
+    (if (fx>= r m)
+      dst
+      (let* ((base (fx* r d))
+             (mu (f64/ (eval-ln-row-sum xpv base 0 d 0.0) (f64 d)))
+             (var (f64/ (eval-ln-row-sq xpv base mu 0 d 0.0) (f64 d)))
+             (inv-std (f64/ 1.0 (f64sqrt (f64+ var eps))))
+             (dst1 (eval-ln-fwd-col xpv wpv bpv base mu inv-std 0 d dst)))
+        (eval-ln-fwd-rows xpv wpv bpv (fx+ r 1) m d eps dst1))))
+
+  ;; Evaluates fused LayerNorm forward purely over the last dimension.
+  (def- eval-layer-norm-fwd-pv ((x Tensor) (w Tensor) (b-opt any) (eps f64)) -> any
+    (let* ((d (tensor-numel w))
+           (n (tensor-numel x))
+           (m (if (fx> d 0) (fx/ n d) 0)))
+      (if (fx<= n 0)
+        (pvec-empty)
+        (eval-ln-fwd-rows (ensure-pure-contiguous-vec x)
+                          (ensure-pure-contiguous-vec w)
+                          (if (null b-opt) nil (ensure-pure-contiguous-vec b-opt))
+                          0 m d eps (pvec-empty)))))
+
+  ;; Computes (cons sum(dy*w) sum(dy*w*xhat)) over one row for LayerNorm backward.
+  (def- eval-ln-bwd-s12 ((dypv any) (xpv any) (wpv any) (base i64) (mu f64) (inv-std f64)
+                         (j i64) (d i64) (s1 f64) (s2 f64)) -> (pair f64 f64)
+    (if (fx>= j d)
+      (cons s1 s2)
+      (let* ((xh (f64* (f64- (to-f64 (pvec-ref xpv (fx+ base j))) mu) inv-std))
+             (g (f64* (to-f64 (pvec-ref dypv (fx+ base j))) (to-f64 (pvec-ref wpv j)))))
+        (eval-ln-bwd-s12 dypv xpv wpv base mu inv-std (fx+ j 1) d (f64+ s1 g) (f64+ s2 (f64* g xh))))))
+
+  ;; Writes dx[base+j] and accumulates dw[md+j] and optional db[md+d+j] for one row.
+  (def- eval-ln-bwd-col ((dypv any) (xpv any) (wpv any) (base i64) (md i64) (mu f64) (inv-std f64)
+                         (c1 f64) (c2 f64) (has-b bool) (j i64) (d i64) (dst any)) -> any
+    (if (fx>= j d)
+      dst
+      (let* ((dyv (to-f64 (pvec-ref dypv (fx+ base j))))
+             (xh (f64* (f64- (to-f64 (pvec-ref xpv (fx+ base j))) mu) inv-std))
+             (g (f64* dyv (to-f64 (pvec-ref wpv j))))
+             (dxv (f64* inv-std (f64- (f64- g c1) (f64* xh c2))))
+             (dw-idx (fx+ md j))
+             (dst1 (pvec-set dst (fx+ base j) dxv))
+             (dst2 (pvec-set dst1 dw-idx (f64+ (to-f64 (pvec-ref dst1 dw-idx)) (f64* dyv xh))))
+             (dst3 (if has-b
+                     (let ((db-idx (fx+ (fx+ md d) j)))
+                       (pvec-set dst2 db-idx (f64+ (to-f64 (pvec-ref dst2 db-idx)) dyv)))
+                     dst2)))
+        (eval-ln-bwd-col dypv xpv wpv base md mu inv-std c1 c2 has-b (fx+ j 1) d dst3))))
+
+  ;; Evaluates LayerNorm backward across rows r..m-1.
+  (def- eval-ln-bwd-rows ((dypv any) (xpv any) (wpv any) (r i64) (m i64) (d i64) (md i64)
+                          (eps f64) (has-b bool) (dst any)) -> any
+    (if (fx>= r m)
+      dst
+      (let* ((base (fx* r d))
+             (mu (f64/ (eval-ln-row-sum xpv base 0 d 0.0) (f64 d)))
+             (var (f64/ (eval-ln-row-sq xpv base mu 0 d 0.0) (f64 d)))
+             (inv-std (f64/ 1.0 (f64sqrt (f64+ var eps))))
+             (s12 (eval-ln-bwd-s12 dypv xpv wpv base mu inv-std 0 d 0.0 0.0))
+             (c1 (f64/ (car s12) (f64 d)))
+             (c2 (f64/ (cdr s12) (f64 d)))
+             (dst1 (eval-ln-bwd-col dypv xpv wpv base md mu inv-std c1 c2 has-b 0 d dst)))
+        (eval-ln-bwd-rows dypv xpv wpv (fx+ r 1) m d md eps has-b dst1))))
+
+  ;; Evaluates fused LayerNorm backward purely, returning packed f32 pvec [dx|dw|optional db].
+  (def- eval-layer-norm-bwd-pv ((dy Tensor) (x Tensor) (w Tensor) (eps f64) (has-b bool)) -> any
+    (let* ((d (tensor-numel w))
+           (md (tensor-numel x))
+           (m (if (fx> d 0) (fx/ md d) 0))
+           (total (fx+ md (if has-b (fx* 2 d) d)))
+           (init (fill-pvec-loop total 0.0 (pvec-empty))))
+      (if (fx<= md 0)
+        init
+        (let ((raw (eval-ln-bwd-rows (ensure-pure-contiguous-vec dy)
+                                     (ensure-pure-contiguous-vec x)
+                                     (ensure-pure-contiguous-vec w)
+                                     0 m d md eps has-b init)))
+          (eval-hstu-round-f32 raw 0 total (pvec-empty))))))
+  ;; CR1-W3 end
 
   ;; ---------------------------------------------------------------------------
   ;; Pure DAG evaluator with 120-bit ID memoization
@@ -1887,6 +1992,21 @@
                                                  (ensure-pure-contiguous-vec bo)
                                                  psw-opt bsz t-cnt d mode-code))))
         ;; CR1-W2 end
+        ;; CR1-W3 begin
+        ((eq op 'layer-norm)
+         (let* ((lx (car ins))
+                (lw (car (cdr ins)))
+                (lb (if (pairp (cdr (cdr ins))) (car (cdr (cdr ins))) nil))
+                (eps (to-f64 (car attrs))))
+           (realize-with-pvec x (eval-layer-norm-fwd-pv lx lw lb eps))))
+        ((eq op 'layer-norm-bwd)
+         (let* ((ldy (car ins))
+                (lx (car (cdr ins)))
+                (lw (car (cdr (cdr ins))))
+                (eps (to-f64 (car attrs)))
+                (has-b (fx> (car (cdr attrs)) 0)))
+           (realize-with-pvec x (eval-layer-norm-bwd-pv ldy lx lw eps has-b))))
+        ;; CR1-W3 end
         (t (error "ml-eval-pure: unsupported op")))))
 
   ;; Evaluates a single Tensor node with O(V+E) 120-bit ID memoization.
