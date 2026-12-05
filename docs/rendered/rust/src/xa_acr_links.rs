@@ -248,6 +248,7 @@ pub fn xa_acr_links_routines() -> Val {
                             vec![sym("mlk"), sym("i64"), vec![sym("+"), sym("target"), 64]],
                             vec![sym("w"), sym("i64"), 0],
                             vec![sym("need_wake"), sym("i64"), 0],
+                            vec![sym("pushed"), sym("i64"), 0],
                             vec![sym("marked"), sym("i64"), 0]
                         ],
                         vec![sym("call-void"), "rt_spin_lock", sym("mlk")],
@@ -330,6 +331,7 @@ pub fn xa_acr_links_routines() -> Val {
                                                             vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("target")], 16, 0],
                                                             vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("target")], 128, 0],
                                                             vec![sym("call-void"), "rt_acr_runq_push_locked", sym("w"), sym("target")],
+                                                            vec![sym("set!"), sym("pushed"), 1],
                                                             vec![sym("set!"), sym("need_wake"), vec![sym("call"), "rt_acr_claim_worker_wake", sym("w")]]
                                                         ]
                                                     ],
@@ -352,7 +354,12 @@ pub fn xa_acr_links_routines() -> Val {
                         vec![
                             sym("if"),
                             vec![sym("!="), sym("need_wake"), 0],
-                            vec![sym("sys-void"), sym("futex"), vec![sym("+"), sym("w"), 32], 129, 1, 0, 0, 0]
+                            vec![sym("sys-void"), sym("futex"), vec![sym("+"), sym("w"), 32], 129, 1, 0, 0, 0],
+                            vec![
+                                sym("if"),
+                                vec![sym("!="), sym("pushed"), 0],
+                                vec![sym("call-void"), "rt_acr_wake_sleeping_peer", sym("w")]
+                            ]
                         ],
                         vec![
                             sym("if"),

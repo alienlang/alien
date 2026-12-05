@@ -237,6 +237,7 @@ def xa_acr_links_routines():
                             [sym("mlk"), sym("i64"), [sym("+"), sym("target"), 64]],
                             [sym("w"), sym("i64"), 0],
                             [sym("need_wake"), sym("i64"), 0],
+                            [sym("pushed"), sym("i64"), 0],
                             [sym("marked"), sym("i64"), 0]
                         ],
                         [sym("call-void"), "rt_spin_lock", sym("mlk")],
@@ -299,6 +300,7 @@ def xa_acr_links_routines():
                                                             [sym("store"), sym("i64"), [sym("i64->ptr"), sym("target")], 16, 0],
                                                             [sym("store"), sym("i64"), [sym("i64->ptr"), sym("target")], 128, 0],
                                                             [sym("call-void"), "rt_acr_runq_push_locked", sym("w"), sym("target")],
+                                                            [sym("set!"), sym("pushed"), 1],
                                                             [sym("set!"), sym("need_wake"), [sym("call"), "rt_acr_claim_worker_wake", sym("w")]]
                                                         ]
                                                     ],
@@ -321,7 +323,12 @@ def xa_acr_links_routines():
                         [
                             sym("if"),
                             [sym("!="), sym("need_wake"), 0],
-                            [sym("sys-void"), sym("futex"), [sym("+"), sym("w"), 32], 129, 1, 0, 0, 0]
+                            [sym("sys-void"), sym("futex"), [sym("+"), sym("w"), 32], 129, 1, 0, 0, 0],
+                            [
+                                sym("if"),
+                                [sym("!="), sym("pushed"), 0],
+                                [sym("call-void"), "rt_acr_wake_sleeping_peer", sym("w")]
+                            ]
                         ],
                         [
                             sym("if"),

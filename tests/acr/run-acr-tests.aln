@@ -606,6 +606,7 @@
                                  "t_hunt14_kill_proc_line"
                                  "t_hunt14_proc_pgrp"
                                  "t29_acr_kind_guard_fold"
+                                 "t31_acr_slab_sim"
                                  "t_r12_acr_kill_handoff"
                                  "t_hunt_acr_rt"))
              ;; Built with --strict-types: TLS/HTTPS, Wave-T7 interop, recv-match TCO, WS/Dist v2, and ACR lib regressions.
