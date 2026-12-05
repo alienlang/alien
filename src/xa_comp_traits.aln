@@ -5833,19 +5833,21 @@
         (98 (if (equal nm "bytes-write-file") "fs-rw" nil))
         (99 (if (equal nm "cli-args") "io" nil))
         (102
-         (if (or (equal nm "ffi-ptr-add") (equal nm "ffi-read-bytes")
-                 (equal nm "ffi-write-bytes") (equal nm "ffi-read-str")
-                 (equal nm "ffi-read-cstr") (equal nm "ffi-read-i64")
-                 (equal nm "ffi-write-i64") (equal nm "ffi-read-f64")
-                 (equal nm "ffi-write-f64") (equal nm "ffi-alloc-buf")
-                 (equal nm "ffi-free-buf") (equal nm "ffi-read-u8")
-                 (equal nm "ffi-write-u8") (equal nm "ffi-memcpy")
-                 (equal nm "ffi-memset") (equal nm "ffi-read-f64-vec")
-                 (equal nm "ffi-read-f64-vec-into!") (equal nm "ffi-write-f64-vec")
-                 (equal nm "ffi-read-i64-vec") (equal nm "ffi-write-i64-vec")
-                 (equal nm "ffi-f64-dot-ptr") (equal nm "ffi-f64-dot-norm-ptr"))
-           "ffi"
-           nil))
+         (cond
+           ((or (equal nm "ffi-ptr-add") (equal nm "ffi-read-bytes") (equal nm "ffi-write-bytes")
+                (equal nm "ffi-read-str") (equal nm "ffi-read-cstr") (equal nm "ffi-read-i64")
+                (equal nm "ffi-write-i64") (equal nm "ffi-read-f64") (equal nm "ffi-write-f64")
+                (equal nm "ffi-alloc-buf") (equal nm "ffi-free-buf") (equal nm "ffi-read-u8")
+                (equal nm "ffi-write-u8") (equal nm "ffi-memcpy") (equal nm "ffi-memset")
+                (equal nm "ffi-read-f64-vec") (equal nm "ffi-read-f64-vec-into!")
+                (equal nm "ffi-write-f64-vec") (equal nm "ffi-read-i64-vec")
+                (equal nm "ffi-write-i64-vec") (equal nm "ffi-f64-dot-ptr")
+                (equal nm "ffi-f64-dot-norm-ptr")) "ffi")
+           ((or (equal nm "fd-pread") (equal nm "fd-pread-u8") (equal nm "fd-size")) "fs-ro")
+           ((or (equal nm "fd-open") (equal nm "fd-close") (equal nm "fd-pwrite") (equal nm "fd-write-append")
+                (equal nm "fd-pwrite-u8") (equal nm "fd-fdatasync") (equal nm "fd-ftruncate")
+                (equal nm "fd-fsync-dir") (equal nm "fd-flock")) "fs-rw")
+           (t nil)))
         (109
          (cond
            ((equal nm "mmap-file") "fs-ro")
@@ -5858,9 +5860,7 @@
          (cond
            ((or (equal nm "print") (equal nm "print-err")) "io")
            ((equal nm "pmap") "actors")
-           ((or (equal nm "proc-spawn") (equal nm "proc-write")
-                (equal nm "proc-read-line") (equal nm "proc-wait"))
-            "exec")
+           ((or (equal nm "proc-spawn") (equal nm "proc-write") (equal nm "proc-read-line") (equal nm "proc-wait")) "exec")
            (t nil)))
         (114
          (cond

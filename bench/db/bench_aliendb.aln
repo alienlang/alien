@@ -132,6 +132,32 @@
         ((res/Ok pr) (bench-w4b-wal-loop (car pr) (fx+ i 1) n))
         ((res/Err _) ddb)))))
 
+;; Build a list of txn bodies for group-commit benchmark.
+(def- make-batch-bodies ((i i64) (n i64) (acc (list (fn (st/DbTxn) (res/Result (pair st/DbTxn bool) dbt/DbErr)))))
+    -> (list (fn (st/DbTxn) (res/Result (pair st/DbTxn bool) dbt/DbErr)))
+  (if (fx>= i n)
+    (reverse acc)
+    (let* ((ii i)
+           (nv (fxmod (fx* ii 17) 100000))
+           (rw (dbt/make-dbrow ii (vec (dbt/DbInt ii) (dbt/DbInt (gen-code ii))
+                                       (dbt/DbInt nv) (dbt/DbInt (fxand ii 3))))))
+      (make-batch-bodies (fx+ i 1) n
+        (cons (lambda ((tx st/DbTxn)) -> (res/Result (pair st/DbTxn bool) dbt/DbErr)
+                (match (st/db-txn-put tx 1 rw)
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok tx2) (res/Ok (cons tx2 t)))))
+              acc)))))
+
+;; W4b group-commit: 2,000 txns batched 50 at a time (40 group-commits with 1 fdatasync each).
+(def- bench-w4b-group-loop ((ddb stor/DiskDb) (i i64) (n i64) (batch-sz i64)) -> stor/DiskDb (!fs !try)
+  (if (fx>= i n)
+    ddb
+    (let* ((end (if (fx> (fx+ i batch-sz) n) n (fx+ i batch-sz)))
+           (bodies (make-batch-bodies i end nil)))
+      (match (stor/disk-db-exec-batch-checked ddb bodies)
+        ((stor/DiskTxnOk ddb2 _) (bench-w4b-group-loop ddb2 end n batch-sz))
+        ((stor/DiskTxnErr ddb2 _) ddb2)))))
+
 ;; Build a 500-row DbSnap for W6 Native vs SQL-Compat query dispatch comparison.
 (def- fill-w6-snap ((snap st/DbSnap) (i i64) (n i64)) -> st/DbSnap
   (if (fx>= i n)
@@ -183,9 +209,9 @@
          (_tbl2 (bench-w4b-mem-loop tbl 0 2000))
          (t-w4b-mem (fx- (sys-time-ns) t4m))
          ;; W4b (WAL-buffered): 2,000 single-row ADBW v1 binary WAL commits on disk
-         (wdir "/tmp/aliendb-67cdb48a/alndb_wal_bench")
+         (wdir (cat "/tmp/alndb_wal_bench_" (str (sys-time-ns))))
          (ddb0 (res/result-unwrap-or (stor/disk-db-create wdir "0123456789abcdef" (stor/DurableWalBuffered) 100000 67108864)
-                                     (stor/make-diskdb wdir (stor/DurableMemory) 1 0 0 (st/db-empty-engine "0123456789abcdef" 100000) (dbt/crc32c-make-table))))
+                                     (stor/make-diskdb wdir (stor/DurableMemory) 1 0 0 (st/db-empty-engine "0123456789abcdef" 100000) (dbt/crc32c-make-table) -1 -1)))
          (ddb1 (match (stor/disk-db-exec-txn ddb0
                         (lambda ((tx st/DbTxn))
                           (match (st/db-txn-create-table tx (acct-schema))
@@ -199,7 +225,33 @@
          (t4w (sys-time-ns))
          (ddb2 (bench-w4b-wal-loop ddb1 0 2000))
          (t-w4b-wal (fx- (sys-time-ns) t4w))
-         (_cl (stor/disk-db-close ddb2))
+         ;; W4b group-commit Tier 1: 2,000 txns batched 50 at a time
+         (t4gc1 (sys-time-ns))
+         (ddb2gc (bench-w4b-group-loop ddb2 0 2000 100))
+         (t-w4b-gc1 (fx- (sys-time-ns) t4gc1))
+         (_cl (stor/disk-db-close ddb2gc))
+         ;; W4b Tier 2 fdatasync: 2,000 single-row commits with real fdatasync
+         (wdir2 (cat "/tmp/alndb_t2_bench_" (str (sys-time-ns))))
+         (ddb0t2 (res/result-unwrap-or (stor/disk-db-create wdir2 "0123456789abcdef" (stor/DurableTier2Sync) 100000 67108864)
+                                       (stor/make-diskdb wdir2 (stor/DurableMemory) 1 0 0 (st/db-empty-engine "0123456789abcdef" 100000) (dbt/crc32c-make-table) -1 -1)))
+         (ddb1t2 (match (stor/disk-db-exec-txn ddb0t2
+                          (lambda ((tx st/DbTxn))
+                            (match (st/db-txn-create-table tx (acct-schema))
+                              ((res/Err e) (res/Err e))
+                              ((res/Ok tx1)
+                               (match (prefill-wal-rows tx1 0 2000)
+                                 ((res/Err e) (res/Err e))
+                                 ((res/Ok tx2) (res/Ok (cons tx2 t))))))))
+                   ((res/Ok pr) (car pr))
+                   ((res/Err _) ddb0t2)))
+         (t4t2 (sys-time-ns))
+         (ddb2t2 (bench-w4b-wal-loop ddb1t2 0 2000))
+         (t-w4b-t2 (fx- (sys-time-ns) t4t2))
+         ;; W4b group-commit: 2,000 txns batched 50-at-a-time (40 fdatasyncs)
+         (t4gc (sys-time-ns))
+         (ddb3t2 (bench-w4b-group-loop ddb2t2 0 2000 50))
+         (t-w4b-gc (fx- (sys-time-ns) t4gc))
+         (_cl2 (stor/disk-db-close ddb3t2))
          ;; W6: Native vs SQL-Compat (50 queries over 500 rows)
          (s0 (res/result-unwrap-or (st/db-create-table (st/db-empty-snap "0123456789abcdef") (acct-schema)) (st/db-empty-snap "0123456789abcdef")))
          (s500 (fill-w6-snap s0 0 500))
@@ -217,7 +269,10 @@
                   " | W3_row1M=" (fmt-ms t-w3-row) " ms (chk=" (str chk3-row) ")"))
       (print (cat "AlienDB Writes (-O2)     | W4a_bulk50k=" (fmt-ms t-w4a) " ms"
                   " | W4b_2k_mem=" (fmt-ms t-w4b-mem) " ms"
-                  " | W4b_2k_wal=" (fmt-ms t-w4b-wal) " ms"))
+                  " | W4b_2k_wal=" (fmt-ms t-w4b-wal) " ms"
+                  " | W4b_2k_gc100=" (fmt-ms t-w4b-gc1) " ms"))
+      (print (cat "AlienDB Tier2 (-O2)      | W4b_2k_t2_sync=" (fmt-ms t-w4b-t2) " ms"
+                  " | W4b_2k_group50=" (fmt-ms t-w4b-gc) " ms"))
       (print (cat "W6 Dispatch (50x500r)    | AlienNative=" (fmt-ms t-w6-nat) " ms (chk=" (str chk6n) ")"
                   " | SQL-Compat=" (fmt-ms t-w6-sql) " ms (chk=" (str chk6s) ")"))
       0)))
