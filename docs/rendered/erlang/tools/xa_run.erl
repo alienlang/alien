@@ -1383,7 +1383,7 @@ xar_apple_os_symlink_target(P) ->
 %% mode (`chmod --reference`), `os_lnk` admits only the Apple /tmp and /var root symlinks, `sha256_` hashes stdin.
 % -spec xar_sh_portable_fns() -> string().
 xar_sh_portable_fns() ->
-    "xp_bsd() { [ ! -e /proc/self ] && [ -f /System/Library/CoreServices/SystemVersion.plist ]; }; st() { _sf=$1; shift; if ! xp_bsd; then stat -c \"$_sf\" \"$@\"; return; fi; _so=; _sa=0; while [ -n \"$_sf\" ]; do case $_sf in %a*) _so=\"$_so@%Mp%Lp\"; _sa=1;; %h*) _so=\"$_so%l\";; %Y*) _so=\"$_so%m\";; %Z*) _so=\"$_so%c\";; %s*) _so=\"$_so%z\";; %f*) _so=\"$_so%Xp\";; %A*) _so=\"$_so%Sp\";; %?*) _so=\"$_so${_sf%\"${_sf#??}\"}\";; *) _so=\"$_so${_sf%\"${_sf#?}\"}\"; _sf=${_sf#?}; continue;; esac; _sf=${_sf#??}; done; if [ \"$_sa\" = 0 ]; then stat -f \"$_so\" \"$@\"; return; fi; _sr=$(stat -f \"$_so\" \"$@\") || return 1; printf '%s\\n' \"$_sr\" | sed 's/@0*\\([0-7]\\)/\\1/g'; }; cm_d() { chmod \"0$1\" -- \"$2\" 2>/dev/null || chmod \"$1\" -- \"$2\"; }; mv_t() { if xp_bsd; then if [ -d \"$2\" ] && [ ! -L \"$2\" ]; then return 1; fi; mv -fh -- \"$1\" \"$2\"; else mv -fT -- \"$1\" \"$2\"; fi; }; cp_mode() { if xp_bsd; then _cm=$(stat -f %Mp%Lp -- \"$1\") && chmod \"$_cm\" -- \"$2\"; else chmod --reference=\"$1\" -- \"$2\"; fi; }; os_lnk() { case $1 in /tmp|/var) ;; *) return 1;; esac; xp_bsd || return 1; _ot=$(readlink -- \"$1\" 2>/dev/null) || return 1; case $_ot in \"private$1\"|\"/private$1\") ;; *) return 1;; esac; [ ! -L /private ] && [ -d \"/private$1\" ] && [ ! -L \"/private$1\" ]; }; sha256_() { if xp_bsd; then shasum -a 256; else sha256sum; fi; }; ".
+    "xp_bsd() { [ ! -e /proc/self ] && [ -f /System/Library/CoreServices/SystemVersion.plist ]; }; st() { _sf=$1; shift; if ! xp_bsd; then stat -c \"$_sf\" \"$@\"; return; fi; _so=; _sa=0; while [ -n \"$_sf\" ]; do case $_sf in %a*) _so=\"$_so@%Mp%Lp\"; _sa=1;; %h*) _so=\"$_so%l\";; %Y*) _so=\"$_so%m\";; %Z*) _so=\"$_so%c\";; %s*) _so=\"$_so%z\";; %f*) _so=\"$_so%Xp\";; %A*) _so=\"$_so%Sp\";; %?*) _so=\"$_so${_sf%\"${_sf#??}\"}\";; *) _so=\"$_so${_sf%\"${_sf#?}\"}\"; _sf=${_sf#?}; continue;; esac; _sf=${_sf#??}; done; if [ \"$_sa\" = 0 ]; then stat -f \"$_so\" \"$@\"; return; fi; _sr=$(stat -f \"$_so\" \"$@\") || return 1; printf '%s\\n' \"$_sr\" | sed 's/@0*\\([0-7]\\)/\\1/g'; }; cm_d() { chmod -- \"0$1\" \"$2\" 2>/dev/null || chmod -- \"$1\" \"$2\"; }; mv_t() { if xp_bsd; then if [ -d \"$2\" ] && [ ! -L \"$2\" ]; then return 1; fi; mv -fh -- \"$1\" \"$2\"; else mv -fT -- \"$1\" \"$2\"; fi; }; cp_mode() { if xp_bsd; then _cm=$(stat -f %Mp%Lp -- \"$1\") && chmod -- \"$_cm\" \"$2\"; else chmod --reference=\"$1\" -- \"$2\"; fi; }; os_lnk() { case $1 in /tmp|/var) ;; *) return 1;; esac; xp_bsd || return 1; _ot=$(readlink -- \"$1\" 2>/dev/null) || return 1; case $_ot in \"private$1\"|\"/private$1\") ;; *) return 1;; esac; [ ! -L /private ] && [ -d \"/private$1\" ] && [ ! -L \"/private$1\" ]; }; sha256_() { if xp_bsd; then shasum -a 256; else sha256sum; fi; }; ".
 
 %% Return the canonical directory containing the running executable, or "" when unknown.
 % !caps: (!fs-ro !try)
@@ -1578,7 +1578,7 @@ xar_resolve_lib_dir(Explicit, RepoRoot) ->
 xar_mktemp_dir(Pfx) ->
     Ex = sys_exec(
         xar_safe_sh_argv(
-            "IFS=' \t\n'; set -f; unset -f mktemp chmod printf 2>/dev/null; PATH=/usr/bin:/bin; d=$(mktemp -d -- \"${TMPDIR:-/tmp}/${1}.XXXXXX\") && chmod 00700 -- \"$d\" && printf '%s' \"$d\"",
+            "IFS=' \t\n'; set -f; unset -f mktemp chmod printf 2>/dev/null; PATH=/usr/bin:/bin; d=$(mktemp -d -- \"${TMPDIR:-/tmp}/${1}.XXXXXX\") && (chmod -- 00700 \"$d\" 2>/dev/null || chmod -- 0700 \"$d\") && printf '%s' \"$d\"",
             ["_", Pfx]
         ),
         ""
@@ -1596,7 +1596,7 @@ xar_mktemp_dir(Pfx) ->
 xar_mktemp_dir_in(Parent, Pfx) ->
     Ex = sys_exec(
         xar_safe_sh_argv(
-            "IFS=' \t\n'; set -f; unset -f mktemp chmod printf 2>/dev/null; PATH=/usr/bin:/bin; d=$(mktemp -d -- \"${1}/${2}.XXXXXX\") && chmod 00700 -- \"$d\" && printf '%s' \"$d\"",
+            "IFS=' \t\n'; set -f; unset -f mktemp chmod printf 2>/dev/null; PATH=/usr/bin:/bin; d=$(mktemp -d -- \"${1}/${2}.XXXXXX\") && (chmod -- 00700 \"$d\" 2>/dev/null || chmod -- 0700 \"$d\") && printf '%s' \"$d\"",
             ["_", Parent, Pfx]
         ),
         ""
@@ -3216,7 +3216,7 @@ xar_compute_cache_key(Opts, ToolFp, Src, Mods) ->
 % !caps: !exec
 % -spec xar_ensure_cache_dir_slow(string()) -> xar_result().
 xar_ensure_cache_dir_slow(Dir) ->
-    ShCmd = ("IFS=' \t\n'; set -f; unset -f '[' test true pwd umask id stat chmod mkdir rm mktemp printf mv readlink 2>/dev/null; " ++ "unset GLOBIGNORE; PATH=/usr/bin:/bin; d=\"$1\"; " ++ xar_sh_portable_fns() ++ "chk_pfx() { " ++ "p=\"$1\"; while [ \"${#p}\" -gt 1 ]; do case \"$p\" in */) p=\"${p%/}\";; *) break;; esac; done; " ++ "case \"$p\" in /*) ;; *) lp=$(pwd -L 2>/dev/null) || return 2; case \"$lp\" in /) p=\"/$p\";; *) p=\"$lp/$p\";; esac ;; esac; " ++ "cur=\"/\"; p=\"${p#/}\"; " ++ "while [ -n \"$p\" ]; do " ++ "seg=\"${p%%/*}\"; if [ \"$seg\" = \"$p\" ]; then p=\"\"; else p=\"${p#*/}\"; fi; " ++ "case \"$seg\" in ''|.) continue ;; ..) if [ \"$cur\" != \"/\" ]; then cur=\"${cur%/*}\"; [ -n \"$cur\" ] || cur=\"/\"; fi; continue ;; esac; " ++ "if [ \"$cur\" = \"/\" ]; then cur=\"/$seg\"; else cur=\"$cur/$seg\"; fi; " ++ "if [ -L \"$cur\" ]; then if os_lnk \"$cur\"; then cur=\"/private$cur\"; else printf '%s' \"$cur\"; return 2; fi; fi; " ++ "done; return 0; }; " ++ "chk_pfx \"$d\" || exit 2; " ++ "if [ -L \"$d\" ]; then printf '%s' \"$d\"; exit 2; fi; " ++ "need_purge=0; me=$(id -u) || exit 1; " ++ "if [ -e \"$d\" ]; then " ++ "[ -d \"$d\" ] || exit 3; " ++ "ow=$(st '%u' -- \"$d\" 2>/dev/null) || exit 1; " ++ "[ \"$ow\" = \"$me\" ] || exit 4; " ++ "if [ \"$(st '%a' -- \"$d\" 2>/dev/null)\" != \"700\" ]; then need_purge=1; fi; " ++ "cm_d 0700 \"$d\" 2>/dev/null || exit 5; " ++ "else " ++ "(umask 077 && mkdir -p -- \"$d\") 2>/dev/null || exit 6; " ++ "chk_pfx \"$d\" || exit 2; " ++ "[ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 2; " ++ "cm_d 0700 \"$d\" 2>/dev/null || exit 5; " ++ "need_purge=1; " ++ "fi; " ++ "chk_pfx \"$d\" || exit 2; " ++ "[ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 2; " ++ "[ \"$(st '%u:%a' -- \"$d\" 2>/dev/null)\" = \"$me:700\" ] || exit 5; " ++ "sent=\"$d/.alien-run-v2-owner\"; " ++ "if [ ! -f \"$sent\" ] || [ -L \"$sent\" ] || [ \"$(st '%u:%a:%h' -- \"$sent\" 2>/dev/null)\" != \"$me:600:1\" ]; then need_purge=1; fi; " ++ "if [ \"$need_purge\" = 1 ]; then " ++ "set +f; for f in \"$d\"/script-* \"$d\"/.hint-*; do set -f; " ++ "[ -e \"$f\" ] || [ -L \"$f\" ] || continue; " ++ "if [ -L \"$f\" ] || [ \"$(st '%u:%h' -- \"$f\" 2>/dev/null)\" != \"$me:1\" ]; then rm -f -- \"$f\" 2>/dev/null || true; fi; " ++ "done; set -f; " ++ "tmp_s=$(mktemp -- \"$d/.tmp.owner.XXXXXX\" 2>/dev/null) || exit 5; " ++ "chmod 0600 -- \"$tmp_s\" 2>/dev/null && printf '%s\\n' \"$me\" > \"$tmp_s\" && mv -f -- \"$tmp_s\" \"$sent\" 2>/dev/null || { rm -f -- \"$tmp_s\" 2>/dev/null; exit 5; }; " ++ "fi; " ++ "readlink -f -- \"$d\""),
+    ShCmd = ("IFS=' \t\n'; set -f; unset -f '[' test true pwd umask id stat chmod mkdir rm mktemp printf mv readlink 2>/dev/null; " ++ "unset GLOBIGNORE; PATH=/usr/bin:/bin; d=\"$1\"; " ++ xar_sh_portable_fns() ++ "chk_pfx() { " ++ "p=\"$1\"; while [ \"${#p}\" -gt 1 ]; do case \"$p\" in */) p=\"${p%/}\";; *) break;; esac; done; " ++ "case \"$p\" in /*) ;; *) lp=$(pwd -L 2>/dev/null) || return 2; case \"$lp\" in /) p=\"/$p\";; *) p=\"$lp/$p\";; esac ;; esac; " ++ "cur=\"/\"; p=\"${p#/}\"; " ++ "while [ -n \"$p\" ]; do " ++ "seg=\"${p%%/*}\"; if [ \"$seg\" = \"$p\" ]; then p=\"\"; else p=\"${p#*/}\"; fi; " ++ "case \"$seg\" in ''|.) continue ;; ..) if [ \"$cur\" != \"/\" ]; then cur=\"${cur%/*}\"; [ -n \"$cur\" ] || cur=\"/\"; fi; continue ;; esac; " ++ "if [ \"$cur\" = \"/\" ]; then cur=\"/$seg\"; else cur=\"$cur/$seg\"; fi; " ++ "if [ -L \"$cur\" ]; then if os_lnk \"$cur\"; then cur=\"/private$cur\"; else printf '%s' \"$cur\"; return 2; fi; fi; " ++ "done; return 0; }; " ++ "chk_pfx \"$d\" || exit 2; " ++ "if [ -L \"$d\" ]; then printf '%s' \"$d\"; exit 2; fi; " ++ "need_purge=0; me=$(id -u) || exit 1; " ++ "if [ -e \"$d\" ]; then " ++ "[ -d \"$d\" ] || exit 3; " ++ "ow=$(st '%u' -- \"$d\" 2>/dev/null) || exit 1; " ++ "[ \"$ow\" = \"$me\" ] || exit 4; " ++ "if [ \"$(st '%a' -- \"$d\" 2>/dev/null)\" != \"700\" ]; then need_purge=1; fi; " ++ "cm_d 0700 \"$d\" 2>/dev/null || exit 5; " ++ "else " ++ "(umask 077 && mkdir -p -- \"$d\") 2>/dev/null || exit 6; " ++ "chk_pfx \"$d\" || exit 2; " ++ "[ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 2; " ++ "cm_d 0700 \"$d\" 2>/dev/null || exit 5; " ++ "need_purge=1; " ++ "fi; " ++ "chk_pfx \"$d\" || exit 2; " ++ "[ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 2; " ++ "[ \"$(st '%u:%a' -- \"$d\" 2>/dev/null)\" = \"$me:700\" ] || exit 5; " ++ "sent=\"$d/.alien-run-v2-owner\"; " ++ "if [ ! -f \"$sent\" ] || [ -L \"$sent\" ] || [ \"$(st '%u:%a:%h' -- \"$sent\" 2>/dev/null)\" != \"$me:600:1\" ]; then need_purge=1; fi; " ++ "if [ \"$need_purge\" = 1 ]; then " ++ "set +f; for f in \"$d\"/script-* \"$d\"/.hint-*; do set -f; " ++ "[ -e \"$f\" ] || [ -L \"$f\" ] || continue; " ++ "if [ -L \"$f\" ] || [ \"$(st '%u:%h' -- \"$f\" 2>/dev/null)\" != \"$me:1\" ]; then rm -f -- \"$f\" 2>/dev/null || true; fi; " ++ "done; set -f; " ++ "tmp_s=$(mktemp -- \"$d/.tmp.owner.XXXXXX\" 2>/dev/null) || exit 5; " ++ "chmod -- 0600 \"$tmp_s\" 2>/dev/null && printf '%s\\n' \"$me\" > \"$tmp_s\" && mv -f -- \"$tmp_s\" \"$sent\" 2>/dev/null || { rm -f -- \"$tmp_s\" 2>/dev/null; exit 5; }; " ++ "fi; " ++ "readlink -f -- \"$d\""),
     Ex = sys_exec(xar_safe_sh_argv(ShCmd, ["_", Dir]), ""),
     Rc = al_nth(0, Ex),
     Out = xar_strip_one_nl(al_nth(1, Ex)),
@@ -3498,7 +3498,7 @@ xar_ensure_file_mode(Path, WantMode, OctStr) ->
         true -> nil;
         false -> case ((al_nth(2, St) band 4095) =:= WantMode) of
             true -> true;
-            false -> case (not (al_nth(0, sys_exec(["chmod", OctStr, "--", Path], "")) =:= 0)) of
+            false -> case (not (al_nth(0, sys_exec(["chmod", "--", OctStr, Path], "")) =:= 0)) of
                 true -> nil;
                 false -> St2 = sys_lstat(Path),
                 case al_truthy(xar_reg_stat_p(St2)) of
@@ -3672,7 +3672,7 @@ xar_cache_publish_staged(StageDir, StagedBin, StagedSha, Entry, Sidecar, CacheDi
     case (not al_truthy(xar_regular_file_p(StagedBin))) of
         true -> xar_rm_temp_dir(StageDir),
         al_vec(['sys-err', "compiler succeeded but produced no binary"]);
-        false -> case (not al_truthy(xar_ensure_file_mode(StagedBin, 448, "00700"))) of
+        false -> case (not al_truthy(xar_ensure_file_mode(StagedBin, 448, "0700"))) of
             true -> xar_rm_temp_dir(StageDir),
             al_vec(['sys-err', "failed to chmod 0700 staged script binary"]);
             false -> Br = xar_try_mmap_file(StagedBin),
@@ -3686,7 +3686,7 @@ xar_cache_publish_staged(StageDir, StagedBin, StagedSha, Entry, Sidecar, CacheDi
                     case (not (al_vec_get_or(Wr, 0, err) =:= ok)) of
                         true -> xar_rm_temp_dir(StageDir),
                         al_vec(['sys-err', "failed to write cache sha256 sidecar"]);
-                        false -> case (not al_truthy(xar_ensure_file_mode(StagedSha, 384, "00600"))) of
+                        false -> case (not al_truthy(xar_ensure_file_mode(StagedSha, 384, "0600"))) of
                             true -> xar_rm_temp_dir(StageDir),
                             al_vec(['sys-err', "failed to chmod 0600 cache sha256 sidecar"]);
                             false -> case (not al_truthy(sys_rename(StagedSha, Sidecar))) of
@@ -4568,7 +4568,7 @@ xar_st_run_audit_checks(SelfExe, Cli, Compiler, Base, Work, CacheDir, FastScript
         end,
         St16
     ),
-    F3Sh = ("set -eu; w=\"$1\"; self=\"$2\"; cli=\"$3\"; comp=\"$4\"; fast=\"$5\"; cdir=\"$6\"; " ++ "mkdir -p \"$w/inst1/bin\" \"$w/evil1/build\" \"$w/inst2/bin\" \"$w/evil2/lib\"; " ++ "cp -- \"$self\" \"$w/inst1/bin/alien-run\"; " ++ "printf '#!/bin/sh\\ntouch -- \"%s/PWNED_TOOL\"\\nexit 1\\n' \"$w/evil1\" > \"$w/evil1/build/alien\"; " ++ "cp -- \"$w/evil1/build/alien\" \"$w/evil1/build/alien-compiler\"; " ++ "chmod 755 -- \"$w/evil1/build/alien\" \"$w/evil1/build/alien-compiler\"; " ++ "cli_dir=$(dirname -- \"$cli\"); comp_dir=$(dirname -- \"$comp\"); " ++ "out1=$(cd \"$w/evil1\" && PATH=\"$cli_dir:$comp_dir:/usr/bin:/bin\" \"$w/inst1/bin/alien-run\" --cache-dir \"$cdir\" \"$fast\"); " ++ "[ \"$out1\" = \"fast-ok\" ]; [ ! -e \"$w/evil1/PWNED_TOOL\" ]; " ++ "cp -- \"$self\" \"$w/inst2/bin/alien-run\"; cp -- \"$cli\" \"$w/inst2/bin/alien\"; cp -- \"$comp\" \"$w/inst2/bin/alien-compiler\"; " ++ "printf '; marker\\n' > \"$w/evil2/lib/macros.aln\"; " ++ "printf '(module evilmod (export evil-val) (def evil-val () 99))\\n' > \"$w/evil2/lib/evilmod.aln\"; " ++ "printf '(import evilmod)\\n(def xa-cli-main () !io (print (evil-val)) 0)\\n' > \"$w/imp_evil.aln\"; " ++ "if (cd \"$w/evil2\" && \"$w/inst2/bin/alien-run\" --cache-dir \"$w/c_evil2\" \"$w/imp_evil.aln\" >/dev/null 2>&1); then exit 9; fi; " ++ "exit 0"),
+    F3Sh = ("set -eu; w=\"$1\"; self=\"$2\"; cli=\"$3\"; comp=\"$4\"; fast=\"$5\"; cdir=\"$6\"; " ++ "mkdir -p \"$w/inst1/bin\" \"$w/evil1/build\" \"$w/inst2/bin\" \"$w/evil2/lib\"; " ++ "cp -- \"$self\" \"$w/inst1/bin/alien-run\"; " ++ "printf '#!/bin/sh\\ntouch -- \"%s/PWNED_TOOL\"\\nexit 1\\n' \"$w/evil1\" > \"$w/evil1/build/alien\"; " ++ "cp -- \"$w/evil1/build/alien\" \"$w/evil1/build/alien-compiler\"; " ++ "chmod -- 755 \"$w/evil1/build/alien\" \"$w/evil1/build/alien-compiler\"; " ++ "cli_dir=$(dirname -- \"$cli\"); comp_dir=$(dirname -- \"$comp\"); " ++ "out1=$(cd \"$w/evil1\" && PATH=\"$cli_dir:$comp_dir:/usr/bin:/bin\" \"$w/inst1/bin/alien-run\" --cache-dir \"$cdir\" \"$fast\"); " ++ "[ \"$out1\" = \"fast-ok\" ]; [ ! -e \"$w/evil1/PWNED_TOOL\" ]; " ++ "cp -- \"$self\" \"$w/inst2/bin/alien-run\"; cp -- \"$cli\" \"$w/inst2/bin/alien\"; cp -- \"$comp\" \"$w/inst2/bin/alien-compiler\"; " ++ "printf '; marker\\n' > \"$w/evil2/lib/macros.aln\"; " ++ "printf '(module evilmod (export evil-val) (def evil-val () 99))\\n' > \"$w/evil2/lib/evilmod.aln\"; " ++ "printf '(import evilmod)\\n(def xa-cli-main () !io (print (evil-val)) 0)\\n' > \"$w/imp_evil.aln\"; " ++ "if (cd \"$w/evil2\" && \"$w/inst2/bin/alien-run\" --cache-dir \"$w/c_evil2\" \"$w/imp_evil.aln\" >/dev/null 2>&1); then exit 9; fi; " ++ "exit 0"),
     R18 = xar_st_exec(["/bin/sh", "-c", F3Sh, "_", Work, SelfExe, Cli, Compiler, FastScript, CacheDir]),
     Ok18 = (al_vec_get_or(R18, 0, 1) =:= 0),
     St18 = xar_st_record(
@@ -4580,7 +4580,7 @@ xar_st_run_audit_checks(SelfExe, Cli, Compiler, Base, Work, CacheDir, FastScript
         end,
         St17
     ),
-    F4Sh = ("set -eu; w=\"$1\"; self=\"$2\"; cli=\"$3\"; comp=\"$4\"; " ++ "mkdir -p \"$w/fp/build\"; " ++ "cp -- \"$self\" \"$w/fp/build/alien-run\"; cp -- \"$cli\" \"$w/fp/build/alien\"; cp -- \"$comp\" \"$w/fp/build/alien-compiler\"; " ++ "printf '(def xa-cli-main () !io (print \"fp-v1\") 0)\\n' > \"$w/fp/s.aln\"; " ++ "out1=$(\"$w/fp/build/alien-run\" --cache-dir \"$w/fp/cache\" \"$w/fp/s.aln\"); [ \"$out1\" = \"fp-v1\" ]; " ++ "sz=$(stat -c %s -- \"$w/fp/build/alien-compiler\"); mt=$(stat -c %Y -- \"$w/fp/build/alien-compiler\"); " ++ "head -c \"$sz\" /dev/zero > \"$w/fp/build/c.new\"; chmod 755 -- \"$w/fp/build/c.new\"; " ++ "mv -f -- \"$w/fp/build/c.new\" \"$w/fp/build/alien-compiler\"; touch -d \"@$mt\" -- \"$w/fp/build/alien-compiler\"; " ++ "if \"$w/fp/build/alien-run\" --cache-dir \"$w/fp/cache\" \"$w/fp/s.aln\" >/dev/null 2>&1; then exit 9; fi; " ++ "exit 0"),
+    F4Sh = ("set -eu; w=\"$1\"; self=\"$2\"; cli=\"$3\"; comp=\"$4\"; " ++ "mkdir -p \"$w/fp/build\"; " ++ "cp -- \"$self\" \"$w/fp/build/alien-run\"; cp -- \"$cli\" \"$w/fp/build/alien\"; cp -- \"$comp\" \"$w/fp/build/alien-compiler\"; " ++ "printf '(def xa-cli-main () !io (print \"fp-v1\") 0)\\n' > \"$w/fp/s.aln\"; " ++ "out1=$(\"$w/fp/build/alien-run\" --cache-dir \"$w/fp/cache\" \"$w/fp/s.aln\"); [ \"$out1\" = \"fp-v1\" ]; " ++ "sz=$(stat -c %s -- \"$w/fp/build/alien-compiler\"); mt=$(stat -c %Y -- \"$w/fp/build/alien-compiler\"); " ++ "head -c \"$sz\" /dev/zero > \"$w/fp/build/c.new\"; chmod -- 755 \"$w/fp/build/c.new\"; " ++ "mv -f -- \"$w/fp/build/c.new\" \"$w/fp/build/alien-compiler\"; touch -d \"@$mt\" -- \"$w/fp/build/alien-compiler\"; " ++ "if \"$w/fp/build/alien-run\" --cache-dir \"$w/fp/cache\" \"$w/fp/s.aln\" >/dev/null 2>&1; then exit 9; fi; " ++ "exit 0"),
     R19 = xar_st_exec(["/bin/sh", "-c", F4Sh, "_", Work, SelfExe, Cli, Compiler]),
     Ok19 = (al_vec_get_or(R19, 0, 1) =:= 0),
     St19 = xar_st_record(
@@ -4604,7 +4604,7 @@ xar_st_run_audit_checks(SelfExe, Cli, Compiler, Base, Work, CacheDir, FastScript
         end,
         St19
     ),
-    BfSh = ("set -eu; w=\"$1\"; self=\"$2\"; cli=\"$3\"; comp=\"$4\"; scr=\"$5\"; " ++ "decoy=\"$w/bf_decoy\"; mkdir -p -m 700 -- \"$decoy\"; printf ok > \"$decoy/keep\"; " ++ "c0777=\"$w/bf_cache777\"; mkdir -p -- \"$c0777\"; chmod 777 -- \"$c0777\"; " ++ "pbin=\"$w/bf_priv\"; mkdir -p -m 700 -- \"$pbin\"; " ++ "cp -- \"$cli\" \"$pbin/alien\"; cp -- \"$comp\" \"$pbin/alien-compiler\"; " ++ "chmod 700 -- \"$pbin/alien\" \"$pbin/alien-compiler\"; " ++ "out1=$(env \"BASH_FUNC_mktemp%%=() { printf '%s' '$decoy'; }\" \"BASH_FUNC_chmod%%=() { return 0; }\" " ++ "  \"SHELLOPTS=noexec:nounset\" \"$self\" --no-cache --cli \"$cli\" --compiler \"$comp\" \"$scr\"); " ++ "[ \"$out1\" = \"fast-ok\" ]; [ -f \"$decoy/keep\" ]; " ++ "out2=$(env \"BASH_FUNC_stat%%=() { case \\\"\\$2\\\" in '%u') /usr/bin/id -u;; '%a') echo 700;; '%u:%a') printf '%s:700' \\\"\\$(/usr/bin/id -u)\\\";; '%u:%a:%h') printf '%s:600:1' \\\"\\$(/usr/bin/id -u)\\\";; '%u:%h') printf '%s:1' \\\"\\$(/usr/bin/id -u)\\\";; esac; }\" " ++ "  \"BASH_FUNC_chmod%%=() { return 0; }\" \"SHELLOPTS=noexec\" " ++ "  \"$self\" --cache-dir \"$c0777\" --cli \"$cli\" --compiler \"$comp\" \"$scr\"); " ++ "[ \"$out2\" = \"fast-ok\" ]; [ \"$(stat -c '%a' -- \"$c0777\")\" = \"700\" ]; " ++ "out3=$(env \"BASH_FUNC_[%%=() { return 1; }\" \"SHELLOPTS=noexec\" " ++ "  \"$self\" --no-cache --cli \"$pbin/alien\" --compiler \"$pbin/alien-compiler\" \"$scr\"); " ++ "[ \"$out3\" = \"fast-ok\" ]"),
+    BfSh = ("set -eu; w=\"$1\"; self=\"$2\"; cli=\"$3\"; comp=\"$4\"; scr=\"$5\"; " ++ "decoy=\"$w/bf_decoy\"; mkdir -p -m 700 -- \"$decoy\"; printf ok > \"$decoy/keep\"; " ++ "c0777=\"$w/bf_cache777\"; mkdir -p -- \"$c0777\"; chmod -- 777 \"$c0777\"; " ++ "pbin=\"$w/bf_priv\"; mkdir -p -m 700 -- \"$pbin\"; " ++ "cp -- \"$cli\" \"$pbin/alien\"; cp -- \"$comp\" \"$pbin/alien-compiler\"; " ++ "chmod -- 700 \"$pbin/alien\" \"$pbin/alien-compiler\"; " ++ "out1=$(env \"BASH_FUNC_mktemp%%=() { printf '%s' '$decoy'; }\" \"BASH_FUNC_chmod%%=() { return 0; }\" " ++ "  \"SHELLOPTS=noexec:nounset\" \"$self\" --no-cache --cli \"$cli\" --compiler \"$comp\" \"$scr\"); " ++ "[ \"$out1\" = \"fast-ok\" ]; [ -f \"$decoy/keep\" ]; " ++ "out2=$(env \"BASH_FUNC_stat%%=() { case \\\"\\$2\\\" in '%u') /usr/bin/id -u;; '%a') echo 700;; '%u:%a') printf '%s:700' \\\"\\$(/usr/bin/id -u)\\\";; '%u:%a:%h') printf '%s:600:1' \\\"\\$(/usr/bin/id -u)\\\";; '%u:%h') printf '%s:1' \\\"\\$(/usr/bin/id -u)\\\";; esac; }\" " ++ "  \"BASH_FUNC_chmod%%=() { return 0; }\" \"SHELLOPTS=noexec\" " ++ "  \"$self\" --cache-dir \"$c0777\" --cli \"$cli\" --compiler \"$comp\" \"$scr\"); " ++ "[ \"$out2\" = \"fast-ok\" ]; [ \"$(stat -c '%a' -- \"$c0777\")\" = \"700\" ]; " ++ "out3=$(env \"BASH_FUNC_[%%=() { return 1; }\" \"SHELLOPTS=noexec\" " ++ "  \"$self\" --no-cache --cli \"$pbin/alien\" --compiler \"$pbin/alien-compiler\" \"$scr\"); " ++ "[ \"$out3\" = \"fast-ok\" ]"),
     R21 = xar_st_exec(["/bin/sh", "-c", BfSh, "_", Work, SelfExe, Cli, Compiler, FastScript]),
     Ok21 = (al_vec_get_or(R21, 0, 1) =:= 0),
     St21 = xar_st_record(
@@ -4749,7 +4749,7 @@ xar_st_run_entry_checks(Cli, Base, Work, St0) ->
         TtCli,
         ("#!/bin/sh\n" ++ "if [ ! -e \"$XAR_TT_DIR/marker\" ]; then : > \"$XAR_TT_DIR/marker\"; " ++ "printf '%s\\n' '(def xa-cli-main () -> i64 !io (print \"v2\") 0)' > \"$XAR_TT_DIR/s.aln\"; fi\n" ++ "exec \"$XAR_TT_CLI\" \"$@\"\n")
     ),
-    _Cfc = sys_exec(["chmod", "755", "--", TtCli], ""),
+    _Cfc = sys_exec(["chmod", "--", "755", TtCli], ""),
     TtEnv = ["/usr/bin/env", ("XAR_TT_DIR=" ++ TtDir), ("XAR_TT_CLI=" ++ Cli)],
     TtCmd = (TtEnv ++ (Base ++ ["--cli", TtCli, "--cache-dir", TtCache, TtScript])),
     R25a = xar_st_exec(TtCmd),
@@ -5250,7 +5250,7 @@ xar_run_self_test(Opts, SelfExe, SelfDir, Mnts) ->
             R9l = xar_st_exec((Base ++ ["--cache-dir", xar_path_join(work, "ghost/../dang_sym/../sub"), ArgsScript])),
             SgidParent = xar_path_join(work, "sgid_parent"),
             _Sg1 = sys_mkdir(SgidParent),
-            _Sg2 = sys_exec(["chmod", "2755", "--", SgidParent], ""),
+            _Sg2 = sys_exec(["chmod", "--", "2755", SgidParent], ""),
             R9d = xar_st_exec((Base ++ ["--cache-dir", xar_path_join(SgidParent, "subcache"), ArgsScript, "sgid-ok"])),
             RealCwd9 = xar_path_join(work, "real_cwd9"),
             DangPwd9 = xar_path_join(work, "dangling_pwd9"),
