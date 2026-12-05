@@ -9899,6 +9899,8 @@ xa_mac_expand_top_counted(Forms, Stbl, Gid, Acc, Lim, Cnt) ->
                             (Hn =:= "extern-c") orelse
                             (Hn =:= "export-c") orelse
                             (Hn =:= "__xa_mod_priv_meta") orelse
+                            (Hn =:= "__xa_struct_meta") orelse
+                            (Hn =:= "__xa_data_meta") orelse
                             (Hn =:= "__xa_type_meta")) of
                             true -> xa_mac_top_next(Rem, Stbl, Gid, al_cons(F, Acc), Acc, Lim, Cnt);
                             false -> case (Hn =:= "__xa_mod_top") of

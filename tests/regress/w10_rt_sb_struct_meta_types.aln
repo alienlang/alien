@@ -1,0 +1,74 @@
+;; regress: modes=o1,o2,gc64k,noa64
+;; W10 Bug 1: the top-level macro expander must pass `__xa_struct_meta` / `__xa_data_meta` through
+;; untouched, exactly as it already does for `__xa_type_meta`. The sandbox front ends (`--sandbox`,
+;; `--safe-jit` and the warm `--eval-fast` daemon) macro-expand already-expanded forms a second time,
+;; so a field TYPE mentioning `map` or `future` was re-expanded as if it were code: `(map K V)` became
+;; `(map-put (make-map) K V)`. That corrupted the struct's declared field type, the generated
+;; constructor no longer fit its own struct, and every such declaration died with
+;; "Type error in make-s: return expected struct:s, got vec (heterogeneous)". Any struct or ADT
+;; carrying a `(map K V)` or `(future T)` field, directly or through a `(type ...)` alias, a
+;; `(tuple ...)` slot or a generic instantiation, was uncompilable in all three sandboxes.
+;; The sandbox tiers are driven through the real CLI because an AOT test binary carries no JIT
+;; capability, so an in-process `xa-jit-sandbox` call cannot reach the compiler front end.
+
+;; Probe programs: each pairs a declaration whose field type mentions `map` or `future` with an entry
+;; `g`, and the exact stdout the Tier-1 sandbox must print for it.
+(def- w10-cases ()
+  (list
+    ;; Plain `(map K V)` struct field: the originally reported failure.
+    (list "(struct s (m (map str i64)))\n(def g () -> i64 (len (s-m (make-s (map-put (map) \"a\" 1)))))\n" "1\n")
+    ;; `(map K V)` nested inside another parameterized container.
+    (list "(struct s (m (vec (map str i64))))\n(def g () -> i64 (len (at (s-m (make-s (vec (map-put (map) \"a\" 1)))) 0)))\n" "1\n")
+    ;; A map whose value type is itself a map, so re-expansion recursed through both.
+    (list "(struct s (m (map i64 (map str i64))))\n(def g () -> i64 (len (s-m (make-s (map-put (map) 1 (map))))))\n" "1\n")
+    ;; Nullable map field.
+    (list "(struct s (m (? (map str i64))))\n(def g () -> i64 (if (null (s-m (make-s nil))) 7 0))\n" "7\n")
+    ;; `(future T)` field: `future` is rewritable sugar too, so it hit the same hole.
+    (list "(struct s (m (future i64)))\n(def g () -> i64 (if (futurep (s-m (make-s (future 1)))) 1 0))\n" "1\n")
+    ;; ADT variant field, which carries its field types in `__xa_data_meta`.
+    (list "(data d (a (m (map str i64))) (b))\n(def g () -> i64 (len (a-m (a (map-put (map) \"k\" 1)))))\n" "1\n")
+    ;; Field type reached through a `(type ...)` alias.
+    (list "(type m (map str i64))\n(struct s (f m))\n(def g () -> i64 (len (s-f (make-s (map-put (map) \"a\" 1)))))\n" "1\n")
+    ;; Map inside a fixed-arity tuple slot.
+    (list "(struct s (f (tuple (map str i64) i64)))\n(def g () -> i64 (at (s-f (make-s (vec (map) 9))) 1))\n" "9\n")
+    ;; Generic struct instantiated with a map.
+    (list "(struct (box a) (v a))\n(struct s (b (box (map str i64))))\n(def g () -> i64 (len (box-v (s-b (make-s (make-box (map-put (map) \"a\" 1)))))))\n" "1\n")))
+
+;; Source whose constructor argument contradicts the declared map field, proving the restored field
+;; type is still ENFORCED rather than merely accepted.
+(def- w10-bad-src () -> str
+  "(struct s (m (map str i64)))\n(def g () -> i64 (len (s-m (make-s \"nope\"))))\n")
+
+;; Runs one probe through the named sandbox tier and returns its combined stdout and stderr.
+(def- w10-run ((path str) (flag str)) -> str (!io !fs !exec)
+  (let ((r (sys-exec (list "./build/alien" "--jit-aln" path flag "--run" "g") "")))
+    (cat (cadr r) (nth 2 r))))
+
+;; Writes SRC to PATH and reports whether the Tier-1 sandbox prints exactly WANT for it.
+(def- w10-check-one ((path str) (src str) (want str)) -> bool (!io !fs !exec)
+  (let* ((_w (write-file path src)))
+    (equal (w10-run path "--sandbox") want)))
+
+;; Folds every probe into a single verdict, stopping at the first tier-1 disagreement.
+(def- w10-check-loop (cases (path str) (ok bool)) -> bool (!io !fs !exec)
+  (if (or (null cases) (null ok))
+    ok
+    (let ((c (car cases)))
+      (w10-check-loop (cdr cases) path (w10-check-one path (nth 0 c) (nth 1 c))))))
+
+(def main () (!io !fs !exec)
+  (let* ((tag (str (sys-time-ns)))
+         (path (cat "/tmp/alien_w10_sbmeta_" (cat tag ".aln")))
+         (all-sb (w10-check-loop (w10-cases) path t))
+         ;; Tier 2 (`--safe-jit`, seccomp-bpf worker) shares the same front end: spot-check a struct
+         ;; and an ADT through it.
+         (_w1 (write-file path (nth 0 (nth 0 (w10-cases)))))
+         (sj-struct (equal (w10-run path "--safe-jit") "1\n"))
+         (_w2 (write-file path (nth 0 (nth 5 (w10-cases)))))
+         (sj-data (equal (w10-run path "--safe-jit") "1\n"))
+         ;; The restored field type still rejects a wrong constructor argument in both tiers.
+         (_w3 (write-file path (w10-bad-src)))
+         (bad-sb (>= (string-find (w10-run path "--sandbox") "expected map, got str" 0) 0))
+         (bad-sj (>= (string-find (w10-run path "--safe-jit") "expected map, got str" 0) 0))
+         (_rm (sys-unlink path)))
+    (list all-sb sj-struct sj-data bad-sb bad-sj)))
