@@ -3,6 +3,7 @@
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
 const sym = (s) => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
+const al_str = (x) => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a, b) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
@@ -1457,7 +1458,7 @@ function xaireDeref(v, deadGens) {
     const gen = head(tail(v));
     const payload = head(tail(tail(v)));
     if (deadGens.has(gen)) {
-      return [null, [sym("trap"), "arena-use-after-free", ("deref of dead arena generation " + String(gen))]];
+      return [null, [sym("trap"), "arena-use-after-free", ("deref of dead arena generation " + al_str(gen))]];
     } else {
       return xaireDeref(payload, deadGens);
     }
@@ -2507,7 +2508,7 @@ function xaireEvacPush(v, stk, deadGens, outerGen, evst) {
     const gen = nth(1n, v);
     const pl = nth(2n, v);
     if (deadGens.has(gen)) {
-      return [null, [sym("trap"), "arena-use-after-free", ("evacuate dead arena generation " + String(gen))]];
+      return [null, [sym("trap"), "arena-use-after-free", ("evacuate dead arena generation " + al_str(gen))]];
     } else if ((gen > outerGen)) {
       return xaireEvacPush(pl, cons([sym("ev-aobj"), outerGen], stk), deadGens, outerGen, evst);
     } else {
@@ -2666,7 +2667,7 @@ function xaireFmtLoop(stk, out) {
     } else if (al_truthy(xaireTagHeadP(item, sym("xaire-aobj")))) {
       return xaireFmtLoop(cons(cons(1n, nth(2n, item)), rem), out);
     } else if (al_truthy(xaireTagHeadP(item, sym("xaire-i64")))) {
-      return xaireFmtLoop(rem, cons(String(nth(1n, item)), out));
+      return xaireFmtLoop(rem, cons(al_str(nth(1n, item)), out));
     } else if (al_truthy(xaireTagHeadP(item, sym("xaire-f64")))) {
       return xaireFmtLoop(rem, cons(xaireFmtF64(nth(1n, item)), out));
     } else if (al_truthy(xaireTagHeadP(item, sym("xaire-b1")))) {
@@ -3188,7 +3189,7 @@ function xaireCheckFact(v, fact, env, deadGens, mem, ctx) {
       } else if ((actual === tg)) {
         return [true, null];
       } else {
-        return [null, [sym("fact-fail"), (ctx + ": expected (tag " + (String(tg) + ("), got tag " + String(actual))))]];
+        return [null, [sym("fact-fail"), (ctx + ": expected (tag " + (al_str(tg) + ("), got tag " + al_str(actual))))]];
       }
     } else if (al_equal(hd, "range")) {
       const lo = nth(1n, fact);
@@ -3199,7 +3200,7 @@ function xaireCheckFact(v, fact, env, deadGens, mem, ctx) {
       } else {
         return [null, [
           sym("fact-fail"),
-          (ctx + ": expected (range " + (String(lo) + (" " + (String(hi) + ("), got " + xaireFormatVal(v))))))
+          (ctx + ": expected (range " + (al_str(lo) + (" " + (al_str(hi) + ("), got " + xaireFormatVal(v))))))
         ]];
       }
     } else if (al_equal(hd, "len-of")) {
@@ -3217,7 +3218,7 @@ function xaireCheckFact(v, fact, env, deadGens, mem, ctx) {
         } else {
           return [null, [
             sym("fact-fail"),
-            (ctx + ": expected (len-of " + (tname + (")=" + (String(tlen) + (", got " + xaireFormatVal(v))))))
+            (ctx + ": expected (len-of " + (tname + (")=" + (al_str(tlen) + (", got " + xaireFormatVal(v))))))
           ]];
         }
       }
@@ -4840,7 +4841,7 @@ function xaireInstTag(head_2, op) {
     return null;
   } else {
     const tag = stringToSymbol(op);
-    if (al_equal(String(tag), op)) {
+    if (al_equal(al_str(tag), op)) {
       return tag;
     } else {
       return null;
@@ -5302,7 +5303,7 @@ function xaireStrToCbytesLoop(s, i, n, acc) {
 /** @param {string} kind @param {unknown} payload */
 function xaireResolveDataVal(kind, payload) {
   if (al_equal(kind, "string")) {
-    return [true, (stringp(payload) ? payload : String(payload))];
+    return [true, (stringp(payload) ? payload : al_str(payload))];
   } else if (al_equal(kind, "bytes")) {
     if (stringp(payload)) {
       return [true, payload];
@@ -5328,9 +5329,9 @@ function xaireResolveDataVal(kind, payload) {
       }
     }
   } else if (al_equal(kind, "symbol")) {
-    return [true, (symbolp(payload) ? payload : stringToSymbol(String(payload)))];
+    return [true, (symbolp(payload) ? payload : stringToSymbol(al_str(payload)))];
   } else if (al_equal(kind, "bigint")) {
-    return [true, (numberp(payload) ? payload : (stringp(payload) ? al_int(payload) : al_int(String(payload))))];
+    return [true, (numberp(payload) ? payload : (stringp(payload) ? al_int(payload) : al_int(al_str(payload))))];
   } else if (al_equal(kind, "f64")) {
     return [true, (f64p(payload) ? payload : (numberp(payload) ? f64(payload) : (stringp(payload) ? (() => {
       const fv = xaireParseF64Str(payload);
@@ -6661,7 +6662,7 @@ function xaireCallPackedRt(rname, spec, vals, st) {
   const mem = xaireStMem(st);
   const astk = xaireStAstk(st);
   if ((!(xaireListLen(vals) === argc))) {
-    return [null, [sym("trap"), "arity", (rname + " expects " + String(argc) + " args")]];
+    return [null, [sym("trap"), "arity", (rname + " expects " + al_str(argc) + " args")]];
   } else if (((al_len(rname) >= 10n) &&
     al_equal(al_sub(rname, al_wrap((al_len(rname) - 10n)), al_len(rname)), "_from_list"))) {
     const [ok, xs] = xairePackedList(head(vals), dgen, agen, mem, null);
@@ -6875,7 +6876,7 @@ function xaireCallByteOp(spec, args, st) {
   const mem = xaireStMem(st);
   const astk = xaireStAstk(st);
   if ((!(xaireListLen(args) === arity))) {
-    return [null, [sym("trap"), "arity", (rname + " expects " + String(arity) + " args")]];
+    return [null, [sym("trap"), "arity", (rname + " expects " + al_str(arity) + " args")]];
   } else if (al_eq(op, sym("write"))) {
     return [null, [sym("trap"), "cap", "bytes-write-file not permitted in interpreter"]];
   } else if (al_eq(op, sym("concat"))) {
@@ -7019,7 +7020,7 @@ function xaireRtSequence(rname, vals, dgen, mem, st) {
   const eltP = al_equal(rname, "rt_b_elt");
   const n = (al_truthy(lenP) ? 1n : 2n);
   if ((!(xaireListLen(vals) === n))) {
-    return [null, [sym("trap"), "arity", (rname + " expects " + String(n) + " args")]];
+    return [null, [sym("trap"), "arity", (rname + " expects " + al_str(n) + " args")]];
   } else {
     const [ok, v] = xaireDerefLiveHref(head(vals), dgen, xaireStAgen(st));
     if ((ok === null)) {
@@ -7248,7 +7249,7 @@ function xaireRtMapOp(rname, vals, dgen, agen, mem, astk) {
   const mergeP = al_equal(rname, "rt_b_map_merge");
   const n = ((al_truthy(keysP) || al_truthy(pairsP)) ? 1n : 2n);
   if ((!(xaireListLen(vals) === n))) {
-    return [null, [sym("trap"), "arity", (rname + " expects " + String(n) + " args")]];
+    return [null, [sym("trap"), "arity", (rname + " expects " + al_str(n) + " args")]];
   } else if (al_truthy(pairsP)) {
     return xaireRtMapPairs(head(vals), new Map(), dgen, agen, mem, astk);
   } else {
@@ -7691,7 +7692,7 @@ function xaireRtTextOp(rname, vals, dgen, agen, mem, astk) {
   const n = (al_truthy(hmacP) ? 2n : 1n);
   const op = head(vals);
   if ((!(xaireListLen(vals) === n))) {
-    return [null, [sym("trap"), "arity", (rname + " expects " + String(n) + " args")]];
+    return [null, [sym("trap"), "arity", (rname + " expects " + al_str(n) + " args")]];
   } else {
     const [okl, lv] = xaireDerefLiveHref(op, dgen, agen);
     if ((okl === null)) {
@@ -7716,7 +7717,7 @@ function xaireRtTextOp(rname, vals, dgen, agen, mem, astk) {
         return [true, [op]];
       } else if ((al_equal(rname, "rt_b_str") &&
         (numberp(v) || f64p(v) || al_truthy(slicep(v)) || (v === null) || symbolp(v)))) {
-        return [true, [xaireWrapArena(String(v), astk)]];
+        return [true, [xaireWrapArena(al_str(v), astk)]];
       } else if ((al_equal(rname, "rt_b_format_sexp") ||
         al_equal(rname, "rt_b_str") ||
         al_equal(rname, "rt_b_format_program"))) {
@@ -8725,7 +8726,7 @@ function xaireResolveIdx(iv, lenN, opname) {
       return [null, [
         sym("trap"),
         "bounds",
-        (opname + ": index " + (String(idx) + (" out of bounds [0.." + (String(lenN) + ")"))))
+        (opname + ": index " + (al_str(idx) + (" out of bounds [0.." + (al_str(lenN) + ")"))))
       ]];
     } else {
       return [true, idx1];
@@ -8860,17 +8861,17 @@ function xaireEvalHCmp(op, a, b, deadGens, mem) {
 /** @param {string} op @param {unknown} a @param {unknown} b @param {bigint} w */
 function xaireEvalLInt2(op, a, b, w) {
   if (al_equal(op, "l.add")) {
-    return [true, xaireMkIntTyped((a + b), ((w === 64n) ? "i64" : ("i" + String(w))))];
+    return [true, xaireMkIntTyped((a + b), ((w === 64n) ? "i64" : ("i" + al_str(w))))];
   } else if (al_equal(op, "l.sub")) {
-    return [true, xaireMkIntTyped((a - b), ((w === 64n) ? "i64" : ("i" + String(w))))];
+    return [true, xaireMkIntTyped((a - b), ((w === 64n) ? "i64" : ("i" + al_str(w))))];
   } else if (al_equal(op, "l.mul")) {
-    return [true, xaireMkIntTyped((a * b), ((w === 64n) ? "i64" : ("i" + String(w))))];
+    return [true, xaireMkIntTyped((a * b), ((w === 64n) ? "i64" : ("i" + al_str(w))))];
   } else if (al_equal(op, "l.and")) {
-    return [true, xaireMkIntTyped(xaireU64And(a, b), ((w === 64n) ? "i64" : ("i" + String(w))))];
+    return [true, xaireMkIntTyped(xaireU64And(a, b), ((w === 64n) ? "i64" : ("i" + al_str(w))))];
   } else if (al_equal(op, "l.or")) {
-    return [true, xaireMkIntTyped(xaireU64Or(a, b), ((w === 64n) ? "i64" : ("i" + String(w))))];
+    return [true, xaireMkIntTyped(xaireU64Or(a, b), ((w === 64n) ? "i64" : ("i" + al_str(w))))];
   } else if (al_equal(op, "l.xor")) {
-    return [true, xaireMkIntTyped(xaireU64Xor(a, b), ((w === 64n) ? "i64" : ("i" + String(w))))];
+    return [true, xaireMkIntTyped(xaireU64Xor(a, b), ((w === 64n) ? "i64" : ("i" + al_str(w))))];
   } else if (al_equal(op, "l.shl")) {
     const k = al_mod(b, 64n);
     const res = xaireIntWrap((xaireUwrap(a, w) * xairePow2(k)), w);
@@ -13520,7 +13521,7 @@ function xaireExecInst(inst, st) {
               al_truthy(xaireTagHeadP(dv, sym("xaire-b1"))) ||
               (dv === null) ||
               al_eq(dv, true) ||
-              al_truthy(xaireFixnumP(dv))) ? xaireValToWord64(dv) : (numberp(dv) ? ((xaireStrHash56(("B:" + String(dv))) * 8n) + 6n) : (symbolp(dv) ? ((xaireStrHash56(("S:" + symbolToString(dv))) * 8n) + 3n) : (stringp(dv) ? ((xaireStrHash56(("T:" + dv)) * 8n) + 2n) : (al_truthy(xaireTagHeadP(dv, sym("xaire-clo"))) ? ((xaireStrHash56(("C:" + formatSexp(dv))) * 8n) + 4n) : (al_truthy(xaireTagHeadP(dv, sym("xaire-hamt-fallback"))) ? 341n : (f64p(dv) ? ((xaireStrHash56(("F:" + String(xaireF64ToBits(dv)))) * 8n) + 5n) : ((pairp(dv) && (!al_truthy(xaireRawP(dv))) && (!al_truthy(xaireSpecialValP(dv)))) ? ((xaireStrHash56(("P:" + xaireFormatVal(dv))) * 8n) + 1n) : (() => {
+              al_truthy(xaireFixnumP(dv))) ? xaireValToWord64(dv) : (numberp(dv) ? ((xaireStrHash56(("B:" + al_str(dv))) * 8n) + 6n) : (symbolp(dv) ? ((xaireStrHash56(("S:" + symbolToString(dv))) * 8n) + 3n) : (stringp(dv) ? ((xaireStrHash56(("T:" + dv)) * 8n) + 2n) : (al_truthy(xaireTagHeadP(dv, sym("xaire-clo"))) ? ((xaireStrHash56(("C:" + formatSexp(dv))) * 8n) + 4n) : (al_truthy(xaireTagHeadP(dv, sym("xaire-hamt-fallback"))) ? 341n : (f64p(dv) ? ((xaireStrHash56(("F:" + al_str(xaireF64ToBits(dv)))) * 8n) + 5n) : ((pairp(dv) && (!al_truthy(xaireRawP(dv))) && (!al_truthy(xaireSpecialValP(dv)))) ? ((xaireStrHash56(("P:" + xaireFormatVal(dv))) * 8n) + 1n) : (() => {
               const [okt, tg] = xaireValTag(dv, dgen, mem);
               if ((al_truthy(okt) && numberp(tg) && (tg >= 1n) && (tg <= 6n))) {
                 return ((xaireStrHash56(("V:" + xaireFormatVal(dv))) * 8n) + tg);
@@ -15614,7 +15615,7 @@ function xaireStrWord(s, idx, k, mul, acc) {
 /** @param {XaaeStList} results @param {bigint} passCnt @param {bigint} failCnt @caps !io @returns {bigint} */
 function xaireReportSelfTests(results, passCnt, failCnt) {
   if ((results === null)) {
-    print(("AIR-EVAL SELF-TEST: " + (String(passCnt) + ("/" + (String((passCnt + failCnt)) + " passed")))));
+    print(("AIR-EVAL SELF-TEST: " + (al_str(passCnt) + ("/" + (al_str((passCnt + failCnt)) + " passed")))));
     if ((failCnt === 0n)) {
       return 0n;
     } else {
@@ -15778,7 +15779,7 @@ function xaireReadCliFile(fp) {
   if (al_eq(al_at(r, 0n), sym("ok"))) {
     return al_at(r, 1n);
   } else {
-    return xaireErr(("could not read file: " + fp + ": " + String(al_at(r, 1n))));
+    return xaireErr(("could not read file: " + fp + ": " + al_str(al_at(r, 1n))));
   }
 }
 

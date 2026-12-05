@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 1218 fns, 0 structs | 148 effectful]
+// [Alien pure view (go) | 1246 fns, 0 structs | 148 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=2, io=9
 package alien
 
@@ -8465,7 +8465,10 @@ func xaeEvalTrait(args any, genv any) (any, any) {
 			return xaeRaise(alCat("Trait error: trait ", tname, " declares no methods"))
 		} else {
 			ms := xaeParseTraitMethods(alTail(args), tname, tp, map[any]any{}, smap, nil)
-			g1 := xaeGenvWithStructs(genv, alPut(smap, xaeTraitKey(tname), []any{tname, tp, ms}))
+			g1 := xaeGenvWithStructs(
+				genv,
+				alPut(alPut(smap, alSym("__xat_any_trait"), true), xaeTraitKey(tname), []any{tname, tp, ms}),
+			)
 			return alSym(tname), xaeTraitRegisterMethods(ms, tname, g1)
 		}
 	}
@@ -8676,6 +8679,17 @@ func xaeImplBuildMethod(dform any, rec any, tname string, ty string, tysym any, 
 			_qv := xaeValidateExprsTypes(reqs, smap, map[any]any{}, map[any]any{})
 			_ev := xaeValidateExprsTypes(ens, smap, map[any]any{}, map[any]any{})
 			_dv := xaeValidateExprsTypes(decs, smap, map[any]any{}, map[any]any{})
+			sh0 := xaeXatShadowParams(params, map[any]any{}, map[any]any{}, smap)
+			_au := xaeXatAuditDefParts(
+				body,
+				reqs,
+				ens,
+				decs,
+				sh0,
+				xaeXatDeclTyname(ret, map[any]any{}, smap),
+				smap,
+				nil,
+			)
 			return xaeMakeCloTr(
 				alAt(pinfo, 0),
 				body,
@@ -9030,8 +9044,35 @@ func xaeTcallWalk(forms any, pmap any, smap any) any {
 	}
 }
 
-// Walks one body form, dropping names rebound by let/let*/par-let/lambda/bind/mv-let from the audit scope and
-// leaving quoted data and pattern-binding forms alone (a shadowed name must never be reported).
+// Walks `let` / `par-let` binding RHS forms under outer `pmap`, then returns `pmap` with bound names dropped.
+func xaeTcallWalkLetBnds(bnds any, pmap any, bmap any, isStar any, smap any) any {
+	if (!pairp(bnds)) {
+		return bmap
+	} else {
+		b := alHead(bnds)
+		rhs := func() any { if (pairp(b) && pairp(alTail(b))) { return alTail(b) }; return nil }()
+		_r := func() any { if (rhs == nil) { return true }; return xaeTcallWalk(rhs, func() any { if alTruthy(isStar) { return bmap }; return pmap }(), smap) }()
+		nbmap := xaeTcallDropLet([]any{b}, bmap)
+		return xaeTcallWalkLetBnds(alTail(bnds), pmap, nbmap, isStar, smap)
+	}
+}
+
+// Walks `cond` clauses as expression lists rather than calls.
+func xaeTcallWalkCond(cls any, pmap any, smap any) any {
+	if (!pairp(cls)) {
+		return true
+	} else {
+		if pairp(alHead(cls)) {
+			xaeTcallWalk(alHead(cls), pmap, smap)
+		} else {
+			_ = true
+		}
+		return xaeTcallWalkCond(alTail(cls), pmap, smap)
+	}
+}
+
+// Walks one body form, dropping names rebound by let/let*/par-let/lambda/bind/mv-let from the audit scope after
+// auditing each binding's RHS in its true lexical scope, and leaving quoted data and pattern-binding forms alone.
 func xaeTcallWalkOne(f any, pmap any, smap any) any {
 	if (alLen(pmap) == 0) {
 		return true
@@ -9043,32 +9084,37 @@ func xaeTcallWalkOne(f any, pmap any, smap any) any {
 		return xaeTcallWalk(f, pmap, smap)
 	} else {
 		hn := stringDowncase(alStr(alHead(f)))
+		rest := alTail(f)
 		if (alEqual(hn, "quote") ||
 			alEqual(hn, "quasiquote") ||
 			alEqual(hn, "match") ||
 			alEqual(hn, "recv-match")) {
 			return true
+		} else if alEqual(hn, "cond") {
+			return xaeTcallWalkCond(rest, pmap, smap)
 		} else if (alEqual(hn, "let") || alEqual(hn, "let*") || alEqual(hn, "par-let")) {
-			return xaeTcallWalk(
-				alTail(f),
-				xaeTcallDropLet(
-					func() any { if pairp(alTail(f)) { return alHead(alTail(f)) }; return nil }(),
-					pmap,
-				),
-				smap,
-			)
-		} else if (alEqual(hn, "lambda") || alEqual(hn, "bind") || alEqual(hn, "mv-let")) {
-			return xaeTcallWalk(
-				alTail(f),
-				xaeTcallDropParams(
-					func() any { if pairp(alTail(f)) { return alHead(alTail(f)) }; return nil }(),
-					pmap,
-				),
-				smap,
-			)
+			if pairp(rest) {
+				bmap := xaeTcallWalkLetBnds(alHead(rest), pmap, pmap, alEqual(hn, "let*"), smap)
+				return xaeTcallWalk(alTail(rest), bmap, smap)
+			} else {
+				return true
+			}
+		} else if (alEqual(hn, "bind") || alEqual(hn, "mv-let")) {
+			if (pairp(rest) && pairp(alTail(rest))) {
+				xaeTcallWalkOne(alHead(alTail(rest)), pmap, smap)
+				return xaeTcallWalk(alTail(alTail(rest)), xaeTcallDropParams(alHead(rest), pmap), smap)
+			} else {
+				return true
+			}
+		} else if alEqual(hn, "lambda") {
+			if pairp(rest) {
+				return xaeTcallWalk(alTail(rest), xaeTcallDropParams(alHead(rest), pmap), smap)
+			} else {
+				return true
+			}
 		} else {
-			xaeTcallChkCall(hn, alTail(f), pmap, smap)
-			return xaeTcallWalk(alTail(f), pmap, smap)
+			xaeTcallChkCall(hn, rest, pmap, smap)
+			return xaeTcallWalk(rest, pmap, smap)
 		}
 	}
 }
@@ -9272,32 +9318,178 @@ func xaeXatChkCons(cns any, ps any, args any, hn string, smap any) any {
 	}
 }
 
-// Adds the names a let/let*/par-let binding list introduces to the shadow set, so a lexical rebinding of a
-// constrained generic's name is never audited as a call to it.
-func xaeXatShadowLet(bnds any, sh any) any {
-	if (!pairp(bnds)) {
-		return sh
+// Resolves a declared type expression to a concrete impl target type name (expanding aliases and ignoring active
+// type parameters), or "" when the type is generic, container-shaped, or unknown.
+func xaeXatDeclTyname(texpr any, tpset any, smap any) string {
+	if (texpr == nil) {
+		return ""
 	} else {
-		b := alHead(bnds)
-		return xaeXatShadowLet(
-			alTail(bnds),
-			func() any {
-				if (!pairp(b)) {
-					return sh
-				} else if (symbolp(alHead(b)) && (!(alHead(b) == nil))) {
-					return alPut(sh, stringDowncase(alStr(alHead(b))), true)
-				} else if (pairp(alHead(b)) && symbolp(alHead(alHead(b))) && (!(alHead(alHead(b)) == nil))) {
-					return alPut(sh, stringDowncase(alStr(alHead(alHead(b)))), true)
-				} else {
-					return sh
-				}
-			}(),
-		)
+		typ := xaeExpandType(texpr, smap, tpset, map[any]any{}, map[any]any{})
+		if (symbolp(typ) && (!(typ == nil))) {
+			nm := stringDowncase(alStr(typ))
+			if alHas(tpset, nm) {
+				return ""
+			} else if (alEqual(nm, "int") || alEqual(nm, "fixnum")) {
+				return "i64"
+			} else if alEqual(nm, "float") {
+				return "f64"
+			} else if alEqual(nm, "string") {
+				return "str"
+			} else if alEqual(nm, "symbol") {
+				return "sym"
+			} else if alEqual(nm, "boolean") {
+				return "bool"
+			} else if alTruthy(xaeImplTargetOkP(nm, smap)) {
+				return nm
+			} else if ((xaeLookupAlias(nm, smap) == nil) && alEqual(alGet(smap, alSym(alCat("__typ_decl:", nm))), 0)) {
+				return nm
+			} else {
+				return ""
+			}
+		} else {
+			return ""
+		}
 	}
 }
 
-// Adds the names a lambda/bind/mv-let parameter list introduces to the shadow set, plain and typed alike.
-func xaeXatShadowParams(ps any, sh any) any {
+// Returns the owning ADT type name of a registered variant symbol, or "" when `s` is not an ADT variant.
+func xaeXatDvarOwner(s AlSym, smap any) string {
+	hit := xaeDvarLookup(s, smap)
+	if (hit == nil) {
+		return ""
+	} else {
+		tg := alHead(hit)
+		base := func() any { if (numberp(tg) && (!f64p(tg)) && alTruthy(xaeFix61p(tg)) && (tg >= 1000)) { return (tg - alMod((tg - 1000), 64)) }; return -1 }()
+		nm := func() any { if (base >= 0) { return alGet(smap, alSym(alCat("__data_base:", alStr(base)))) }; return nil }()
+		if stringp(nm) {
+			return nm
+		} else {
+			return ""
+		}
+	}
+}
+
+// Concrete type of a quoted literal datum, matching xa-tr-quote-ty in src/xa_comp_analysis.aln.
+func xaeXatQuoteTy(args any) string {
+	if (!pairp(args)) {
+		return ""
+	} else {
+		q := alHead(args)
+		if (q == nil) {
+			return ""
+		} else if stringp(q) {
+			return "str"
+		} else if f64p(q) {
+			return "f64"
+		} else if numberp(q) {
+			if alTruthy(xaeFix61p(q)) {
+				return "i64"
+			} else {
+				return ""
+			}
+		} else if symbolp(q) {
+			return "sym"
+		} else {
+			return ""
+		}
+	}
+}
+
+// Tests whether every inferred type in a non-empty list equals `want`.
+func xaeXatAllTyP(tys any, want string) bool {
+	if (!pairp(tys)) {
+		return true
+	} else if alEqual(alHead(tys), want) {
+		return xaeXatAllTyP(alTail(tys), want)
+	} else {
+		return nil
+	}
+}
+
+// Conservative static return type of an ordinary call: checks user-defined functions first (including
+// untyped/forward definitions that shadow builtins), then constructors, ADT variants, and core builtins.
+func xaeXatCallRetTy(hn string, atys any, smap any) string {
+	fk := alSym(alCat("__xat_fn:", hn))
+	if alHas(smap, fk) {
+		ret := alGet(smap, fk)
+		if stringp(ret) {
+			return ret
+		} else {
+			return ""
+		}
+	} else if ((alLen(hn) > 5) &&
+		alEqual(alSub(hn, 0, 5), "make-") &&
+		(!(alGet(smap, alSym(alCat("__stype:", alSub(hn, 5, alLen(hn))))) == nil))) {
+		return alSub(hn, 5, alLen(hn))
+	} else {
+		own := xaeXatDvarOwner(alSym(hn), smap)
+		if (!(alEqual(own, ""))) {
+			return own
+		} else if (alEqual(hn, "len") ||
+			alEqual(hn, "fx+") ||
+			alEqual(hn, "fx-") ||
+			alEqual(hn, "fx*") ||
+			alEqual(hn, "fx/") ||
+			alEqual(hn, "string-find") ||
+			alEqual(hn, "int") ||
+			alEqual(hn, "byte")) {
+			return "i64"
+		} else if (alEqual(hn, "cat") ||
+			alEqual(hn, "str") ||
+			alEqual(hn, "sub") ||
+			alEqual(hn, "string-downcase") ||
+			alEqual(hn, "string-upcase") ||
+			alEqual(hn, "format-sexp")) {
+			return "str"
+		} else if alEqual(hn, "sym") {
+			return "sym"
+		} else if (alEqual(hn, "f64+") ||
+			alEqual(hn, "f64-") ||
+			alEqual(hn, "f64*") ||
+			alEqual(hn, "f64/") ||
+			alEqual(hn, "float")) {
+			return "f64"
+		} else if (alEqual(hn, "null") ||
+			alEqual(hn, "pairp") ||
+			alEqual(hn, "vecp") ||
+			alEqual(hn, "mapp") ||
+			alEqual(hn, "numberp") ||
+			alEqual(hn, "stringp") ||
+			alEqual(hn, "symbolp") ||
+			alEqual(hn, "f64p") ||
+			alEqual(hn, "not") ||
+			alEqual(hn, "equal") ||
+			alEqual(hn, "eq") ||
+			alEqual(hn, "<") ||
+			alEqual(hn, ">") ||
+			alEqual(hn, "<=") ||
+			alEqual(hn, ">=") ||
+			alEqual(hn, "=") ||
+			alEqual(hn, "fx<") ||
+			alEqual(hn, "fx>") ||
+			alEqual(hn, "fx<=") ||
+			alEqual(hn, "fx>=") ||
+			alEqual(hn, "fx=") ||
+			alEqual(hn, "f64<") ||
+			alEqual(hn, "f64>") ||
+			alEqual(hn, "f64=")) {
+			return "bool"
+		} else if ((alEqual(hn, "+") || alEqual(hn, "-") || alEqual(hn, "*")) && pairp(atys)) {
+			if alTruthy(xaeXatAllTyP(atys, "i64")) {
+				return "i64"
+			} else if alTruthy(xaeXatAllTyP(atys, "f64")) {
+				return "f64"
+			} else {
+				return ""
+			}
+		} else {
+			return ""
+		}
+	}
+}
+
+// Adds the names a def/lambda/bind/mv-let parameter list introduces to the shadow/type map (skipping &rest).
+func xaeXatShadowParams(ps any, sh any, tpset any, smap any) any {
 	if (!pairp(ps)) {
 		return sh
 	} else {
@@ -9305,142 +9497,526 @@ func xaeXatShadowParams(ps any, sh any) any {
 		return xaeXatShadowParams(
 			alTail(ps),
 			func() any {
-				if (symbolp(p) && (!(p == nil))) {
-					return alPut(sh, stringDowncase(alStr(p)), true)
+				if alTruthy(xaeRestMarkerP(p)) {
+					return sh
+				} else if (symbolp(p) && (!(p == nil))) {
+					return alPut(sh, stringDowncase(alStr(p)), "")
 				} else if (pairp(p) && symbolp(alHead(p)) && (!(alHead(p) == nil))) {
-					return alPut(sh, stringDowncase(alStr(alHead(p))), true)
+					ty := func() any { if pairp(alTail(p)) { return xaeXatDeclTyname(alHead(alTail(p)), tpset, smap) }; return "" }()
+					return alPut(sh, stringDowncase(alStr(alHead(p))), ty)
 				} else {
 					return sh
 				}
 			}(),
+			tpset,
+			smap,
 		)
 	}
 }
 
-// Audits one call head: only a registered, unshadowed constrained generic constrains its arguments. `adj` is the
-// count a surrounding `->>` supplies later, so a threaded step is measured against its remaining arity.
-func xaeXatAuditCall(hn string, args any, adj int64, sh any, smap any) any {
-	if alHas(sh, hn) {
+// Pushes every element (and dotted tail) of a sub-pattern list onto the pattern-binder extraction stack.
+func xaeXatPatPush(xs any, stk any) any {
+	if (xs == nil) {
+		return stk
+	} else if pairp(xs) {
+		return xaeXatPatPush(alTail(xs), alCons(alHead(xs), stk))
+	} else {
+		return alCons(xs, stk)
+	}
+}
+
+// Extracts pattern-bound variable names into `sh` (mapped to unknown type "") so match/recv-match binders
+// shadow generics, trait methods, and outer typed bindings without treating constructors or literals as binders.
+func xaeXatShadowPatLoop(stk any, sh any, smap any) any {
+	if (stk == nil) {
+		return sh
+	} else {
+		p := alHead(stk)
+		rem := alTail(stk)
+		if ((p == nil) || alEq(p, true) || numberp(p) || stringp(p)) {
+			return xaeXatShadowPatLoop(rem, sh, smap)
+		} else if symbolp(p) {
+			s := stringDowncase(alStr(p))
+			if (alEqual(s, "_") || alEqual(s, "nil") || alEqual(s, "t") || (!(xaeDvarLookup(p, smap) == nil))) {
+				return xaeXatShadowPatLoop(rem, sh, smap)
+			} else {
+				return xaeXatShadowPatLoop(rem, alPut(sh, s, ""), smap)
+			}
+		} else if pairp(p) {
+			if (symbolp(alHead(p)) &&
+				alTruthy(func() any {
+					hn := stringDowncase(alStr(alHead(p)))
+					return (alEqual(hn, "quote") || alEqual(hn, "__xa_vec_lit"))
+				}())) {
+				return xaeXatShadowPatLoop(rem, sh, smap)
+			} else {
+				return xaeXatShadowPatLoop(xaeXatPatPush(alTail(p), rem), sh, smap)
+			}
+		} else {
+			return xaeXatShadowPatLoop(rem, sh, smap)
+		}
+	}
+}
+
+// Shadowing scope of one match/recv-match arm pattern: a bare top-level `else` catch-all binds nothing.
+func xaeXatShadowPat(pat any, sh any, smap any) any {
+	if (symbolp(pat) && (!(pat == nil)) && alEqual(stringDowncase(alStr(pat)), "else")) {
+		return sh
+	} else {
+		return xaeXatShadowPatLoop([]any{pat}, sh, smap)
+	}
+}
+
+// Concrete type one trait parameter or return demands at a statically known dispatch type `dty`, or "".
+func xaeXatTraitParamWant(pty any, tp string, dty string, smap any) string {
+	if (symbolp(pty) && (!(pty == nil)) && alEqual(stringDowncase(alStr(pty)), tp)) {
+		return dty
+	} else {
+		return xaeXatDeclTyname(pty, map[any]any{}, smap)
+	}
+}
+
+// Rejects a trait-method call whose statically known arguments disagree with the trait signature at `dty`.
+func xaeXatChkTraitArgs(ps any, atys any, tp string, dty string, hn string, i int64, smap any) any {
+	if ((!pairp(ps)) || (!pairp(atys))) {
 		return true
 	} else {
-		cns := alGet(smap, alSym(alCat("__xat_gcons:", hn)))
-		if (cns == nil) {
-			return true
+		p := alHead(ps)
+		want := func() any { if (pairp(p) && pairp(alTail(p))) { return xaeXatTraitParamWant(alHead(alTail(p)), tp, dty, smap) }; return "" }()
+		got := alHead(atys)
+		if ((!(alEqual(want, ""))) && (!(alEqual(got, ""))) && (!(alEqual(want, got)))) {
+			return xaeRaise(alCat("Type error: argument ", alStr(i), " of trait method ", hn, " expects ", want, " but got ", got))
 		} else {
-			ps := alGet(smap, alSym(alCat("__xat_gparams:", hn)))
-			declared := xaeProperListLenLoop(ps, 0)
-			got := xaeProperListLenLoop(args, 0)
-			if (!(alWrap((declared - adj)) == got)) {
-				return xaeRaise(alCat("Type error: constrained generic ", hn, " expects ", alStr(declared), " arguments"))
-			} else if (adj == 0) {
-				return xaeXatChkCons(cns, ps, args, hn, smap)
+			return xaeXatChkTraitArgs(alTail(ps), alTail(atys), tp, dty, hn, alWrap((i + 1)), smap)
+		}
+	}
+}
+
+// Resolves the unique concrete type a constrained generic type parameter is bound to by statically typed args.
+func xaeXatChkGenTpTy(ps any, atys any, tp string, found string) string {
+	if ((!pairp(ps)) || (!pairp(atys))) {
+		return found
+	} else {
+		p := alHead(ps)
+		matches := (pairp(p) &&
+			pairp(alTail(p)) &&
+			symbolp(alHead(alTail(p))) &&
+			(!(alHead(alTail(p)) == nil)) &&
+			alEqual(stringDowncase(alStr(alHead(alTail(p)))), tp))
+		got := func() any { if alTruthy(matches) { return alHead(atys) }; return "" }()
+		if alEqual(got, "") {
+			return xaeXatChkGenTpTy(alTail(ps), alTail(atys), tp, found)
+		} else if alEqual(found, "") {
+			return xaeXatChkGenTpTy(alTail(ps), alTail(atys), tp, got)
+		} else if alEqual(found, got) {
+			return xaeXatChkGenTpTy(alTail(ps), alTail(atys), tp, found)
+		} else {
+			return xaeRaise(alCat("Type error: type parameter ", tp, " is bound to both ", found, " and ", got, " in the same call"))
+		}
+	}
+}
+
+// Checks statically known type-parameter bindings of a constrained generic call for conflicts and missing impls.
+func xaeXatChkGenImpls(cns any, ps any, atys any, smap any, chkImpls bool) any {
+	if (!pairp(cns)) {
+		return true
+	} else {
+		tp := alHead(alHead(cns))
+		ty := xaeXatChkGenTpTy(ps, atys, tp, "")
+		if (alTruthy(chkImpls) && (!(alEqual(ty, "")))) {
+			xaeTconChkTraits(alTail(alHead(cns)), tp, ty, smap)
+		} else {
+			_ = true
+		}
+		return xaeXatChkGenImpls(alTail(cns), ps, atys, smap, chkImpls)
+	}
+}
+
+// Audits one call head: checks unshadowed trait methods (arity, missing impl when `chk-impls`, arg types) and
+// constrained generics (arity, inferability, conflicting/missing impls), returning the inferred concrete type.
+func xaeXatAuditCall(hn string, args any, atys any, sh any, smap any, chkImpls bool) string {
+	if alHas(sh, hn) {
+		return ""
+	} else {
+		tr := xaeTraitOfMethod(hn, smap)
+		if (!(tr == nil)) {
+			trec := xaeLookupTrait(tr, smap)
+			mrec := func() any { if (trec == nil) { return nil }; return xaeTraitMethodRec(alAt(trec, 2), hn) }()
+			if (mrec == nil) {
+				return ""
 			} else {
-				return true
+				ps := alAt(mrec, 1)
+				ret := alAt(mrec, 2)
+				self := alAt(mrec, 4)
+				ar := alAt(mrec, 5)
+				tp := alAt(trec, 1)
+				got := xaeProperListLenLoop(args, 0)
+				if (!(got == ar)) {
+					return xaeRaise(alCat("Type error: trait method ", hn, " expects ", alStr(ar), " arguments"))
+				} else {
+					dty := func() any { if ((self >= 0) && (self < got)) { return nth(self, atys) }; return "" }()
+					if (alTruthy(chkImpls) && (!(alEqual(dty, ""))) && (xaeLookupImpl(tr, dty, smap) == nil)) {
+						xaeRaise(alCat("Type error: type ", dty, " does not implement trait ", tr, " (calling trait method ", hn, ")"))
+					} else {
+						_ = true
+					}
+					xaeXatChkTraitArgs(ps, atys, tp, dty, hn, 1, smap)
+					return xaeXatTraitParamWant(ret, tp, dty, smap)
+				}
+			}
+		} else {
+			cns := alGet(smap, alSym(alCat("__xat_gcons:", hn)))
+			if (cns == nil) {
+				return xaeXatCallRetTy(hn, atys, smap)
+			} else {
+				ps := alGet(smap, alSym(alCat("__xat_gparams:", hn)))
+				declared := xaeProperListLenLoop(ps, 0)
+				got := xaeProperListLenLoop(args, 0)
+				if (!(declared == got)) {
+					return xaeRaise(alCat("Type error: constrained generic ", hn, " expects ", alStr(declared), " arguments"))
+				} else {
+					xaeXatChkCons(cns, ps, args, hn, smap)
+					xaeXatChkGenImpls(cns, ps, atys, smap, chkImpls)
+					ret := alGet(smap, alSym(alCat("__xat_fn:", hn)))
+					if stringp(ret) {
+						return ret
+					} else {
+						return ""
+					}
+				}
 			}
 		}
 	}
 }
 
-// Audits the steps of a `->>` pipeline, each of which receives the threaded value as one extra trailing argument.
-func xaeXatAuditThread(steps any, sh any, smap any) any {
+// Audits a list of call arguments in order, returning their inferred static type names.
+func xaeXatAuditArgs(fs any, sh any, smap any, chkImpls bool, acc any) any {
+	if (!pairp(fs)) {
+		return reverse(acc)
+	} else {
+		ty := xaeXatAuditForm(alHead(fs), sh, smap, chkImpls)
+		return xaeXatAuditArgs(alTail(fs), sh, smap, chkImpls, alCons(ty, acc))
+	}
+}
+
+// Audits the steps of a `->>` pipeline, including bare-symbol steps, threading the prior expression and type as
+// each step's trailing argument.
+func xaeXatAuditThread(steps any, curExpr any, curTy string, sh any, smap any, chkImpls bool) string {
 	if (!pairp(steps)) {
-		return true
+		return curTy
 	} else {
 		s := alHead(steps)
-		if (pairp(s) && alTruthy(xaeProperListP(s)) && symbolp(alHead(s)) && (!(alHead(s) == nil))) {
+		if (symbolp(s) && (!(s == nil))) {
+			hn := stringDowncase(alStr(s))
+			nt := xaeXatAuditCall(hn, []any{curExpr}, []any{curTy}, sh, smap, chkImpls)
+			return xaeXatAuditThread(alTail(steps), []any{s, curExpr}, nt, sh, smap, chkImpls)
+		} else if (pairp(s) && alTruthy(xaeProperListP(s)) && symbolp(alHead(s)) && (!(alHead(s) == nil))) {
 			hn := stringDowncase(alStr(alHead(s)))
 			if (alEqual(hn, "quote") || alEqual(hn, "quasiquote")) {
-				_ = true
+				return xaeXatAuditThread(alTail(steps), s, "", sh, smap, chkImpls)
 			} else {
-				xaeXatAuditCall(hn, alTail(s), 1, sh, smap)
-				xaeXatAuditL(alTail(s), sh, smap)
+				atys0 := xaeXatAuditArgs(alTail(s), sh, smap, chkImpls, nil)
+				args := append(alTail(s), []any{curExpr})
+				atys := append(atys0, []any{curTy})
+				nt := xaeXatAuditCall(hn, args, atys, sh, smap, chkImpls)
+				return xaeXatAuditThread(alTail(steps), alCons(alHead(s), args), nt, sh, smap, chkImpls)
 			}
 		} else {
-			xaeXatAuditForm(s, sh, smap)
+			xaeXatAuditForm(s, sh, smap, chkImpls)
+			return xaeXatAuditThread(alTail(steps), s, "", sh, smap, chkImpls)
 		}
-		return xaeXatAuditThread(alTail(steps), sh, smap)
 	}
 }
 
-// Audits the bodies of `case`/`match` style clauses while leaving each clause head (a datum list or a pattern)
-// alone, so literal data is never mistaken for a call.
-func xaeXatAuditClauses(cls any, sh any, smap any) any {
+// Audits `case` clause bodies while leaving each clause's literal datum key list alone.
+func xaeXatAuditCaseCls(cls any, sh any, smap any, chkImpls bool) any {
 	if (!pairp(cls)) {
 		return true
 	} else {
 		if pairp(alHead(cls)) {
-			xaeXatAuditL(alTail(alHead(cls)), sh, smap)
+			xaeXatAuditSeq(alTail(alHead(cls)), sh, smap, chkImpls)
 		} else {
-			_ = true
+			_ = ""
 		}
-		return xaeXatAuditClauses(alTail(cls), sh, smap)
+		return xaeXatAuditCaseCls(alTail(cls), sh, smap, chkImpls)
 	}
 }
 
-// Walks one body form for calls to constrained generics. Binder lists, clause heads and quoted data are not
-// expression positions, so they are skipped rather than audited as calls.
-func xaeXatAuditForm(f any, sh any, smap any) any {
-	if (!pairp(f)) {
+// Audits `cond` clauses as expression lists rather than calls, returning the common type if all arms agree.
+func xaeXatAuditCondCls(cls any, sh any, smap any, chkImpls bool, cur string, first bool) string {
+	if (!pairp(cls)) {
+		if alTruthy(first) {
+			return ""
+		} else {
+			return cur
+		}
+	} else {
+		cl := alHead(cls)
+		ty := func() any { if pairp(cl) { return xaeXatAuditSeq(cl, sh, smap, chkImpls) }; return "" }()
+		next := func() any {
+			if alTruthy(first) {
+				return ty
+			} else if ((!(alEqual(cur, ""))) && alEqual(cur, ty)) {
+				return cur
+			} else {
+				return ""
+			}
+		}()
+		return xaeXatAuditCondCls(alTail(cls), sh, smap, chkImpls, next, nil)
+	}
+}
+
+// Audits `match` / `recv-match` arms (including `:when` guards and `recv-match` `(:after ms)` timeouts) with
+// per-arm pattern-bound variables shadowing outer generics, trait methods, and typed locals.
+func xaeXatAuditMatchCls(cls any, isRecv bool, sh any, smap any, chkImpls bool) any {
+	if (!pairp(cls)) {
 		return true
+	} else {
+		cl := alHead(cls)
+		if pairp(cl) {
+			pat := alHead(cl)
+			crem := alTail(cl)
+			if (alTruthy(isRecv) &&
+				pairp(pat) &&
+				symbolp(alHead(pat)) &&
+				alEqual(stringDowncase(alStr(alHead(pat))), ":after") &&
+				pairp(alTail(pat))) {
+				xaeXatAuditForm(alHead(alTail(pat)), sh, smap, chkImpls)
+				xaeXatAuditSeq(crem, sh, smap, chkImpls)
+			} else {
+				sh2 := xaeXatShadowPat(pat, sh, smap)
+				if (pairp(crem) &&
+					symbolp(alHead(crem)) &&
+					alEqual(stringDowncase(alStr(alHead(crem))), ":when") &&
+					pairp(alTail(crem))) {
+					xaeXatAuditForm(alHead(alTail(crem)), sh2, smap, chkImpls)
+					xaeXatAuditSeq(alTail(alTail(crem)), sh2, smap, chkImpls)
+				} else {
+					xaeXatAuditSeq(crem, sh2, smap, chkImpls)
+				}
+			}
+		} else {
+			_ = ""
+		}
+		return xaeXatAuditMatchCls(alTail(cls), isRecv, sh, smap, chkImpls)
+	}
+}
+
+// Audits `let` / `par-let` / `let*` bindings: `let` and `par-let` audit every RHS under `outer-sh` before adding
+// any new name, while `let*` adds each name sequentially after auditing its own RHS.
+func xaeXatAuditLetBnds(bnds any, outerSh any, curSh any, isStar bool, smap any, chkImpls bool) any {
+	if (!pairp(bnds)) {
+		return curSh
+	} else {
+		b := alHead(bnds)
+		if (!pairp(b)) {
+			return xaeXatAuditLetBnds(alTail(bnds), outerSh, curSh, isStar, smap, chkImpls)
+		} else {
+			lhs := alHead(b)
+			nm := func() any {
+				if (symbolp(lhs) && (!(lhs == nil))) {
+					return stringDowncase(alStr(lhs))
+				} else if (pairp(lhs) && symbolp(alHead(lhs)) && (!(alHead(lhs) == nil))) {
+					return stringDowncase(alStr(alHead(lhs)))
+				} else {
+					return ""
+				}
+			}()
+			dty := func() any { if (pairp(lhs) && pairp(alTail(lhs))) { return xaeXatDeclTyname(alHead(alTail(lhs)), map[any]any{}, smap) }; return "" }()
+			rhsSh := func() any { if alTruthy(isStar) { return curSh }; return outerSh }()
+			rhsTy := func() any { if pairp(alTail(b)) { return xaeXatAuditSeq(alTail(b), rhsSh, smap, chkImpls) }; return "" }()
+			vty := func() any { if (!(alEqual(dty, ""))) { return dty }; return rhsTy }()
+			nextSh := func() any { if alEqual(nm, "") { return curSh }; return alPut(curSh, nm, vty) }()
+			return xaeXatAuditLetBnds(alTail(bnds), outerSh, nextSh, isStar, smap, chkImpls)
+		}
+	}
+}
+
+// Walks depth-0 unquote holes inside a quasiquote template for static trait/generic checks.
+func xaeXatAuditQq(q any, depth int64, sh any, smap any, chkImpls bool) any {
+	if (!pairp(q)) {
+		return true
+	} else if (symbolp(alHead(q)) && pairp(alTail(q)) && (alTail(alTail(q)) == nil)) {
+		hn := stringDowncase(alStr(alHead(q)))
+		if (alEqual(hn, "unquote") || alEqual(hn, "unquote-splicing")) {
+			if (depth == 0) {
+				xaeXatAuditForm(alHead(alTail(q)), sh, smap, chkImpls)
+				return true
+			} else {
+				return xaeXatAuditQq(alHead(alTail(q)), alWrap((depth - 1)), sh, smap, chkImpls)
+			}
+		} else if alEqual(hn, "quasiquote") {
+			return xaeXatAuditQq(alHead(alTail(q)), alWrap((depth + 1)), sh, smap, chkImpls)
+		} else {
+			xaeXatAuditQq(alHead(q), depth, sh, smap, chkImpls)
+			return xaeXatAuditQq(alTail(q), depth, sh, smap, chkImpls)
+		}
+	} else {
+		xaeXatAuditQq(alHead(q), depth, sh, smap, chkImpls)
+		return xaeXatAuditQq(alTail(q), depth, sh, smap, chkImpls)
+	}
+}
+
+// Walks one body form for static trait/generic checks (bare trait/generic values, wrong arity, arg-type
+// mismatches, uninferable generics, and missing impls) while respecting every lexical binding scope.
+func xaeXatAuditForm(f any, sh any, smap any, chkImpls bool) string {
+	if (f == nil) {
+		return ""
+	} else if alEq(f, true) {
+		return "bool"
+	} else if stringp(f) {
+		return "str"
+	} else if f64p(f) {
+		return "f64"
+	} else if numberp(f) {
+		if alTruthy(xaeFix61p(f)) {
+			return "i64"
+		} else {
+			return ""
+		}
+	} else if symbolp(f) {
+		s := stringDowncase(alStr(f))
+		if alHas(sh, s) {
+			return alMapGetOr(sh, s, "")
+		} else if (!(xaeTraitOfMethod(s, smap) == nil)) {
+			return xaeRaise(alCat("Unbound variable: ", alStr(f)))
+		} else if (!(alGet(smap, alSym(alCat("__xat_gcons:", s))) == nil)) {
+			return xaeRaise(alCat("Unbound variable: ", alStr(f)))
+		} else {
+			return ""
+		}
+	} else if (!pairp(f)) {
+		return ""
 	} else if (!alTruthy(xaeProperListP(f))) {
-		return true
+		return ""
 	} else if (!(symbolp(alHead(f)) && (!(alHead(f) == nil)))) {
-		return xaeXatAuditL(f, sh, smap)
+		xaeXatAuditSeq(f, sh, smap, chkImpls)
+		return ""
 	} else {
 		hn := stringDowncase(alStr(alHead(f)))
 		rest := alTail(f)
-		if (alEqual(hn, "quote") || alEqual(hn, "quasiquote")) {
-			return true
-		} else if (alEqual(hn, "match") || alEqual(hn, "recv-match")) {
+		if alEqual(hn, "quote") {
+			return xaeXatQuoteTy(rest)
+		} else if (alEqual(hn, "__xa_vec_lit") || alEqual(hn, "ffi-callback")) {
+			return ""
+		} else if alEqual(hn, "quasiquote") {
 			if pairp(rest) {
-				xaeXatAuditForm(alHead(rest), sh, smap)
-				return xaeXatAuditClauses(alTail(rest), sh, smap)
+				xaeXatAuditQq(alHead(rest), 0, sh, smap, chkImpls)
 			} else {
-				return true
+				_ = true
 			}
+			return ""
+		} else if alEqual(hn, "match") {
+			if pairp(rest) {
+				xaeXatAuditForm(alHead(rest), sh, smap, chkImpls)
+				xaeXatAuditMatchCls(alTail(rest), nil, sh, smap, chkImpls)
+			} else {
+				_ = true
+			}
+			return ""
+		} else if alEqual(hn, "recv-match") {
+			xaeXatAuditMatchCls(rest, true, sh, smap, chkImpls)
+			return ""
 		} else if alEqual(hn, "case") {
 			if pairp(rest) {
-				xaeXatAuditForm(alHead(rest), sh, smap)
-				return xaeXatAuditClauses(alTail(rest), sh, smap)
+				xaeXatAuditForm(alHead(rest), sh, smap, chkImpls)
+				xaeXatAuditCaseCls(alTail(rest), sh, smap, chkImpls)
 			} else {
-				return true
+				_ = true
 			}
+			return ""
+		} else if alEqual(hn, "cond") {
+			return xaeXatAuditCondCls(rest, sh, smap, chkImpls, "", true)
 		} else if (alEqual(hn, "let") || alEqual(hn, "let*") || alEqual(hn, "par-let")) {
-			sh2 := xaeXatShadowLet(func() any { if pairp(rest) { return alHead(rest) }; return nil }(), sh)
-			xaeXatAuditClauses(
-				func() any { if pairp(rest) { return alHead(rest) }; return nil }(),
-				sh2,
-				smap,
-			)
-			return xaeXatAuditL(alTail(rest), sh2, smap)
-		} else if (alEqual(hn, "lambda") || alEqual(hn, "bind") || alEqual(hn, "mv-let")) {
-			return xaeXatAuditL(
-				alTail(rest),
-				xaeXatShadowParams(func() any { if pairp(rest) { return alHead(rest) }; return nil }(), sh),
-				smap,
-			)
+			if pairp(rest) {
+				sh2 := xaeXatAuditLetBnds(alHead(rest), sh, sh, alEqual(hn, "let*"), smap, chkImpls)
+				return xaeXatAuditSeq(alTail(rest), sh2, smap, chkImpls)
+			} else {
+				return ""
+			}
+		} else if (alEqual(hn, "bind") || alEqual(hn, "mv-let")) {
+			if (pairp(rest) && pairp(alTail(rest))) {
+				xaeXatAuditForm(alHead(alTail(rest)), sh, smap, chkImpls)
+				return xaeXatAuditSeq(
+					alTail(alTail(rest)),
+					xaeXatShadowParams(alHead(rest), sh, map[any]any{}, smap),
+					smap,
+					chkImpls,
+				)
+			} else {
+				return ""
+			}
+		} else if alEqual(hn, "lambda") {
+			if pairp(rest) {
+				after := alTail(rest)
+				body := func() any {
+					if (pairp(after) &&
+						symbolp(alHead(after)) &&
+						alEqual(stringDowncase(alStr(alHead(after))), "->") &&
+						pairp(alTail(after))) {
+						return alTail(alTail(after))
+					} else {
+						return after
+					}
+				}()
+				xaeXatAuditSeq(body, xaeXatShadowParams(alHead(rest), sh, map[any]any{}, smap), smap, chkImpls)
+			} else {
+				_ = ""
+			}
+			return ""
 		} else if alEqual(hn, "->>") {
 			if pairp(rest) {
-				xaeXatAuditForm(alHead(rest), sh, smap)
-				return xaeXatAuditThread(alTail(rest), sh, smap)
+				t0 := xaeXatAuditForm(alHead(rest), sh, smap, chkImpls)
+				return xaeXatAuditThread(alTail(rest), alHead(rest), t0, sh, smap, chkImpls)
 			} else {
-				return true
+				return ""
 			}
+		} else if alEqual(hn, "if") {
+			atys := xaeXatAuditArgs(rest, sh, smap, chkImpls, nil)
+			if ((xaeProperListLenLoop(atys, 0) == 3) &&
+				(!(alEqual(alHead(alTail(atys)), ""))) &&
+				alEqual(alHead(alTail(atys)), nth(2, atys))) {
+				return alHead(alTail(atys))
+			} else {
+				return ""
+			}
+		} else if (alEqual(hn, "progn") || alEqual(hn, "with-arena") || alEqual(hn, "catch-return")) {
+			return xaeXatAuditSeq(rest, sh, smap, chkImpls)
+		} else if (alEqual(hn, "and") || alEqual(hn, "or")) {
+			xaeXatAuditSeq(rest, sh, smap, chkImpls)
+			return ""
 		} else {
-			xaeXatAuditCall(hn, rest, 0, sh, smap)
-			return xaeXatAuditL(rest, sh, smap)
+			atys := xaeXatAuditArgs(rest, sh, smap, chkImpls, nil)
+			return xaeXatAuditCall(hn, rest, atys, sh, smap, chkImpls)
 		}
 	}
 }
 
-// Walks a list of expression forms for constrained generic calls.
-func xaeXatAuditL(fs any, sh any, smap any) any {
+// Walks a sequence of expression forms, returning the inferred static type of the last expression (or "").
+func xaeXatAuditSeq(fs any, sh any, smap any, chkImpls bool) string {
 	if (!pairp(fs)) {
-		return true
+		return ""
 	} else {
-		xaeXatAuditForm(alHead(fs), sh, smap)
-		return xaeXatAuditL(alTail(fs), sh, smap)
+		ty := xaeXatAuditForm(alHead(fs), sh, smap, chkImpls)
+		if pairp(alTail(fs)) {
+			return xaeXatAuditSeq(alTail(fs), sh, smap, chkImpls)
+		} else {
+			return ty
+		}
 	}
+}
+
+// Audits the body and contract clauses of one def or impl method under its parameter shadow/type map.
+func xaeXatAuditDefParts(body any, reqs any, ens any, decs any, sh any, rty string, smap any, chkImpls bool) any {
+	xaeXatAuditSeq(reqs, sh, smap, chkImpls)
+	xaeXatAuditSeq(decs, sh, smap, chkImpls)
+	xaeXatAuditSeq(body, sh, smap, chkImpls)
+	if pairp(ens) {
+		xaeXatAuditSeq(ens, alPut(sh, "result", rty), smap, chkImpls)
+	} else {
+		_ = ""
+	}
+	return true
 }
 
 // The monomorphization chain cap, shared with xa-tr-depth-cap in src/xa_comp_analysis.aln.
@@ -9504,18 +10080,185 @@ func xaeXatPut(smap any, k string, v any) any {
 	return alPut(smap, alSym(k), v)
 }
 
-// Records the metadata both audits read (which defs are untyped, and the constraints, parameters and call edges
-// of each constrained generic) and runs them over the def just added. A program with no constrained generic pays
-// for neither walk.
-func xaeXatRegisterDef(fname AlSym, cns any, params any, hasRet bool, body any, genv any) any {
+// Recognizes top-level declaration and progn forms that are audited by their own handlers rather than as bare expressions.
+func xaeXatDeclHeadP(f any) bool {
+	return alAnd(
+		pairp(f),
+		func() any {
+			return alAnd(
+				symbolp(alHead(f)),
+				func() any {
+					return func() any {
+						hn := stringDowncase(alStr(alHead(f)))
+						return (alEqual(hn, "defun") ||
+							alEqual(hn, "defun-local") ||
+							alEqual(hn, "def") ||
+							alEqual(hn, "def-") ||
+							alEqual(hn, "struct") ||
+							alEqual(hn, "defstruct") ||
+							alEqual(hn, "data") ||
+							alEqual(hn, "type") ||
+							alEqual(hn, "trait") ||
+							alEqual(hn, "impl") ||
+							alEqual(hn, "export") ||
+							alEqual(hn, "extern-c") ||
+							alEqual(hn, "export-c") ||
+							alEqual(hn, "defmacro") ||
+							alEqual(hn, "progn") ||
+							alEqual(hn, "__xa_mod_priv_meta") ||
+							alEqual(hn, "__xa_type_meta"))
+					}()
+				},
+			)
+		},
+	)
+}
+
+// Collects optional refinement predicates from a parameter list so load-time trait audits check them too.
+func xaeXatParamPreds(ps any, acc any) any {
+	if (!pairp(ps)) {
+		return reverse(acc)
+	} else {
+		p := alHead(ps)
+		return xaeXatParamPreds(
+			alTail(ps),
+			func() any { if (pairp(p) && pairp(alTail(p)) && pairp(alTail(alTail(p)))) { return alCons(nth(2, p), acc) }; return acc }(),
+		)
+	}
+}
+
+// Collects type-parameter names from a raw `(name a (b Trait) !e ...)` def header into a lowercase set.
+func xaeXatHdrTpsetLoop(xs any, acc any) any {
+	if (!pairp(xs)) {
+		return acc
+	} else {
+		x := alHead(xs)
+		return xaeXatHdrTpsetLoop(
+			alTail(xs),
+			func() any {
+				if (symbolp(x) && (!(x == nil)) && (!alTruthy(xaeSymBangP(x)))) {
+					return alPut(acc, stringDowncase(alStr(x)), true)
+				} else if (pairp(x) && symbolp(alHead(x)) && (!(alHead(x) == nil)) && (!alTruthy(xaeSymBangP(alHead(x))))) {
+					return alPut(acc, stringDowncase(alStr(alHead(x))), true)
+				} else {
+					return acc
+				}
+			}(),
+		)
+	}
+}
+
+// Prescans one top-level `def`/`def-`/`defun`/`defun-local` signature into `smap` before evaluation,
+// recording every user-defined function under `__xat_fn:<name>` (and `__xat_noret:<name>` when untyped)
+// so user defs shadowing builtins (including forward defs) never fall back to builtin return types.
+func xaeXatPrescanDef(f any, smap any) any {
+	if ((!pairp(alTail(f))) || (!pairp(alTail(alTail(f)))) || (!pairp(alTail(alTail(alTail(f)))))) {
+		return smap
+	} else {
+		hdr := alHead(alTail(f))
+		fname := func() any {
+			if (symbolp(hdr) && (!(hdr == nil))) {
+				return hdr
+			} else if (pairp(hdr) && symbolp(alHead(hdr)) && (!(alHead(hdr) == nil))) {
+				return alHead(hdr)
+			} else {
+				return nil
+			}
+		}()
+		if (fname == nil) {
+			return smap
+		} else {
+			low := stringDowncase(alStr(fname))
+			tpset := func() any { if pairp(hdr) { return xaeXatHdrTpsetLoop(alTail(hdr), map[any]any{}) }; return alMapGetOr(smap, alSym("__all_tparams"), map[any]any{}) }()
+			after := alTail(alTail(alTail(f)))
+			hasRet := (pairp(after) &&
+				symbolp(alHead(after)) &&
+				alEqual(stringDowncase(alStr(alHead(after))), "->") &&
+				pairp(alTail(after)) &&
+				pairp(alTail(alTail(after))))
+			rty := func() any {
+				if alTruthy(hasRet) {
+					rpair := xaeSplitRetRefinement(alHead(alTail(after)), smap, tpset)
+					return xaeXatDeclTyname(alHead(rpair), tpset, smap)
+				} else {
+					return ""
+				}
+			}()
+			s0 := xaeXatPut(smap, alCat("__xat_fn:", low), rty)
+			if alTruthy(hasRet) {
+				return s0
+			} else {
+				return xaeXatPut(s0, alCat("__xat_noret:", low), true)
+			}
+		}
+	}
+}
+
+// Prescans all top-level user definitions (unwrapping `progn` and `__xa_mod_top`) before evaluation,
+// matching the compiler's `xa-tr-collect-sigs` pre-pass.
+func xaeXatPrescanDefs(forms any, smap any) any {
+	if (!pairp(forms)) {
+		return smap
+	} else {
+		f := alHead(forms)
+		if (!(pairp(f) && symbolp(alHead(f)))) {
+			return xaeXatPrescanDefs(alTail(forms), smap)
+		} else {
+			hn := stringDowncase(alStr(alHead(f)))
+			if (alEqual(hn, "defun") ||
+				alEqual(hn, "defun-local") ||
+				alEqual(hn, "def") ||
+				alEqual(hn, "def-")) {
+				return xaeXatPrescanDefs(alTail(forms), xaeXatPrescanDef(f, smap))
+			} else if (alEqual(hn, "extern-c") &&
+				pairp(alTail(f)) &&
+				symbolp(alHead(alTail(f))) &&
+				(!(alHead(alTail(f)) == nil))) {
+				return xaeXatPrescanDefs(
+					alTail(forms),
+					xaeXatPut(smap, alCat("__xat_fn:", stringDowncase(alStr(alHead(alTail(f))))), ""),
+				)
+			} else if (alEqual(hn, "progn") && alTruthy(xaeProperListP(f))) {
+				return xaeXatPrescanDefs(alTail(forms), xaeXatPrescanDefs(alTail(f), smap))
+			} else if (alEqual(hn, "__xa_mod_top") && pairp(alTail(f)) && pairp(alTail(alTail(f)))) {
+				return xaeXatPrescanDefs(alTail(forms), xaeXatPrescanDefs([]any{nth(2, f)}, smap))
+			} else {
+				return xaeXatPrescanDefs(alTail(forms), smap)
+			}
+		}
+	}
+}
+
+// Records the metadata both audits read (which defs are untyped, concrete return types, and the constraints,
+// parameters and call edges of each constrained generic) and runs static trait/generic audits over the def just added.
+func xaeXatRegisterDef(fname AlSym, cns any, params any, tpset any, hasRet bool, rawret any, reqs any, ens any, decs any, body any, genv any) any {
 	low := stringDowncase(alStr(fname))
 	smap := xaeGenvStructs(genv)
 	gen := (!(cns == nil))
-	need := alOr(gen, func() any { return (!(alGet(smap, alSym("__xat_any_gen")) == nil)) })
+	anyGen := (!(alGet(smap, alSym("__xat_any_gen")) == nil))
+	anyTr := (!(alGet(smap, alSym("__xat_any_trait")) == nil))
+	need := alOr(gen, func() any { return anyGen })
+	rty := func() any { if alTruthy(hasRet) { return xaeXatDeclTyname(rawret, tpset, smap) }; return "" }()
 	heads := func() any { if alTruthy(need) { return xaeXatHeadsAll(body) }; return nil }()
-	_au := func() any { if (alGet(smap, alSym("__xat_any_gen")) == nil) { return true }; return xaeXatAuditL(body, xaeXatShadowParams(params, map[any]any{}), smap) }()
+	_au := func() any {
+		if (alTruthy(anyGen) || alTruthy(anyTr)) {
+			return xaeXatAuditDefParts(
+				body,
+				reqs,
+				ens,
+				decs,
+				xaeXatShadowParams(params, map[any]any{}, tpset, smap),
+				rty,
+				smap,
+				nil,
+			)
+		} else {
+			return true
+		}
+	}()
 	_dc := func() any { if alTruthy(need) { return xaeXatRoots(heads, map[any]any{}, smap, nil) }; return true }()
-	s1 := func() any { if alTruthy(hasRet) { return smap }; return xaeXatPut(smap, alCat("__xat_noret:", low), true) }()
+	s0 := xaeXatPut(smap, alCat("__xat_fn:", low), rty)
+	s1 := func() any { if alTruthy(hasRet) { return alDel(s0, alSym(alCat("__xat_noret:", low))) }; return xaeXatPut(s0, alCat("__xat_noret:", low), true) }()
 	s2 := func() any {
 		if (!alTruthy(gen)) {
 			return s1
@@ -9535,6 +10278,116 @@ func xaeXatRegisterDef(fname AlSym, cns any, params any, hasRet bool, body any, 
 		return genv
 	} else {
 		return xaeGenvWithStructs(genv, s2)
+	}
+}
+
+// Audits one top-level `def`/`defun`/`def-`/`defun-local` form during the post-load whole-program pass.
+func xaeXatAuditTopDef(f any, smap any) any {
+	if ((!pairp(alTail(f))) || (!pairp(alTail(alTail(f)))) || (!pairp(alTail(alTail(alTail(f)))))) {
+		return true
+	} else {
+		args := alTail(f)
+		hinfo := xaeParseFnHdr(alHead(args))
+		tpset := func() any { if pairp(alHead(args)) { return alAt(hinfo, 2) }; return alMapGetOr(smap, alSym("__all_tparams"), map[any]any{}) }()
+		effset := alAt(hinfo, 4)
+		params := alHead(alTail(args))
+		after := alTail(alTail(args))
+		hasRet := (pairp(after) &&
+			symbolp(alHead(after)) &&
+			alEqual(stringDowncase(alStr(alHead(after))), "->") &&
+			pairp(alTail(after)) &&
+			pairp(alTail(alTail(after))))
+		rpair := func() any { if alTruthy(hasRet) { return xaeSplitRetRefinement(alHead(alTail(after)), smap, tpset) }; return alCons(nil, nil) }()
+		rty := func() any { if alTruthy(hasRet) { return xaeXatDeclTyname(alHead(rpair), tpset, smap) }; return "" }()
+		rpred := alTail(rpair)
+		after1 := func() any { if alTruthy(hasRet) { return alTail(alTail(after)) }; return after }()
+		rem := xaeSplitDefunCap(after1, effset)
+		cinfo := xaeSplitContractsLoop(rem, nil, nil, nil)
+		reqs := append(xaeXatParamPreds(params, nil), alAt(cinfo, 0))
+		ens0 := alAt(cinfo, 1)
+		ens := func() any { if (rpred == nil) { return ens0 }; return alCons(rpred, ens0) }()
+		decs := alAt(cinfo, 2)
+		body := alAt(cinfo, 3)
+		sh0 := xaeXatShadowParams(params, map[any]any{}, tpset, smap)
+		xaeTcallChkBody(body, params, tpset, alAt(hinfo, 5), smap)
+		xaeXatAuditDefParts(body, reqs, ens, decs, sh0, rty, smap, true)
+		if (!(alGet(smap, alSym("__xat_any_gen")) == nil)) {
+			return xaeXatRoots(xaeXatHeadsAll(body), map[any]any{}, smap, nil)
+		} else {
+			return true
+		}
+	}
+}
+
+// Audits the method bodies of one top-level `impl` form during the post-load whole-program pass.
+func xaeXatAuditTopImpl(dfs any, smap any) any {
+	if (!pairp(dfs)) {
+		return true
+	} else {
+		{
+			d := alHead(dfs)
+			if (pairp(d) && alTruthy(xaeImplDefHeadP(alHead(d)))) {
+				xaeXatAuditTopDef(d, smap)
+			} else {
+				_ = true
+			}
+		}
+		return xaeXatAuditTopImpl(alTail(dfs), smap)
+	}
+}
+
+// Audits one top-level expanded form after all traits, impls, and constrained generics are registered.
+func xaeXatAuditTopForm(f any, smap any) any {
+	if (!(pairp(f) && symbolp(alHead(f)))) {
+		xaeXatAuditForm(f, map[any]any{}, smap, true)
+		return true
+	} else {
+		hn := stringDowncase(alStr(alHead(f)))
+		if (alEqual(hn, "defun") ||
+			alEqual(hn, "defun-local") ||
+			alEqual(hn, "def") ||
+			alEqual(hn, "def-")) {
+			return xaeXatAuditTopDef(f, smap)
+		} else if alEqual(hn, "impl") {
+			if pairp(alTail(f)) {
+				return xaeXatAuditTopImpl(alTail(alTail(f)), smap)
+			} else {
+				return true
+			}
+		} else if alEqual(hn, "progn") {
+			return xaeXatAuditProgram(alTail(f), smap)
+		} else if alEqual(hn, "__xa_mod_top") {
+			if (pairp(alTail(f)) && pairp(alTail(alTail(f)))) {
+				return xaeXatAuditTopForm(nth(2, f), smap)
+			} else {
+				return true
+			}
+		} else if (alEqual(hn, "struct") ||
+			alEqual(hn, "defstruct") ||
+			alEqual(hn, "data") ||
+			alEqual(hn, "type") ||
+			alEqual(hn, "trait") ||
+			alEqual(hn, "export") ||
+			alEqual(hn, "extern-c") ||
+			alEqual(hn, "export-c") ||
+			alEqual(hn, "defmacro") ||
+			alEqual(hn, "__xa_mod_priv_meta") ||
+			alEqual(hn, "__xa_type_meta")) {
+			return true
+		} else {
+			xaeXatAuditForm(f, map[any]any{}, smap, true)
+			return true
+		}
+	}
+}
+
+// Post-load static trait/generic audit over all top-level forms once every trait, impl, and generic is registered.
+func xaeXatAuditProgram(forms any, smap any) any {
+	if (!pairp(forms)) {
+		return true
+	} else {
+		xaeXatAuditTopForm(alHead(forms), smap)
+		return xaeXatAuditProgram(alTail(forms), smap)
 	}
 }
 
@@ -10598,7 +11451,19 @@ func xaeEvalSpecialD(hd any, args any, lenv any, genv any, d int64) any {
 				restIdx,
 			)
 			ng0 := xaeEnvDefineGlobal(fname, clo, genv)
-			ng := xaeXatRegisterDef(fname, cns, alHead(alTail(args)), hasRet, body, ng0)
+			ng := xaeXatRegisterDef(
+				fname,
+				cns,
+				alHead(alTail(args)),
+				tpset,
+				hasRet,
+				alHead(rpair),
+				reqs,
+				ens,
+				decs,
+				body,
+				ng0,
+			)
 			return alValues(fname, ng)
 		}
 	case alSym("export"):
@@ -11077,6 +11942,14 @@ func xaeEval(expr any, genv any) any {
 		alTruthy(xaeProperListP(expr))) {
 		return xaeEvalTopProgn(alTail(expr), genv, nil)
 	} else {
+		smap := xaeGenvStructs(genv)
+		if ((!alTruthy(xaeXatDeclHeadP(expr))) &&
+			((!(alGet(smap, alSym("__xat_any_gen")) == nil)) ||
+				(!(alGet(smap, alSym("__xat_any_trait")) == nil)))) {
+			xaeXatAuditForm(expr, map[any]any{}, smap, nil)
+		} else {
+			_ = ""
+		}
 		return xaeEvalNt(expr, nil, genv)
 	}
 }
@@ -22302,7 +23175,7 @@ func xaePlainMapProgramP(stk []any) bool {
 // Full program pipeline: normalize f64 lits, prevalidate, expand modules & macros, enforce privacy, prescan types, run the
 // compiler's static macro-pass checks (match/recv-match/typed binders, dead code included), and eval.
 // !caps: (!io !fs !net !exec !actors !jit !try)
-func xaeEvalProgram(forms0 any, genv any) any {
+func xaeEvalProgram(forms0 any, genv any) (any, any) {
 	forms := xaeNormF64Lits(forms0)
 	_pgdm := xaeMacChkPrognDefmacro(xaeMacTagForms(forms, nil, nil))
 	_nxam := func() any { if alTruthy(xaeHasDefmacroP(forms)) { return xaeMacChkNoXam(forms) }; return true }()
@@ -22319,9 +23192,18 @@ func xaeEvalProgram(forms0 any, genv any) any {
 	smap1 := xaePrescanTypeDeclsLoop(expanded, xaeGenvStructs(genv))
 	_smv := xaeSmvProgram(expanded, smap1)
 	_tchk := xaeValidateTopTypes(expanded, smap1)
-	g1 := xaeGenvWithStructs(genv, smap1)
+	smap1d := xaeXatPrescanDefs(expanded, smap1)
+	g1 := xaeGenvWithStructs(genv, smap1d)
 	g2 := func() any { if alEq(alAt(genv, 17), alSym("check-maps")) { return alPut(g1, 17, func() any { if ((!alTruthy(hasmac)) && (!alTruthy(hasm)) && alTruthy(xaePlainMapProgramP(expanded))) { return alSym("plain-maps") }; return nil }()) }; return g1 }()
-	return xaeEvalFormsLoop(expanded, g2, nil)
+	v, ng := xaeEvalFormsLoop(expanded, g2, nil)
+	smap2 := xaeGenvStructs(ng)
+	if ((!(alGet(smap2, alSym("__xat_any_gen")) == nil)) ||
+		(!(alGet(smap2, alSym("__xat_any_trait")) == nil))) {
+		xaeXatAuditProgram(expanded, smap2)
+	} else {
+		_ = true
+	}
+	return v, ng
 }
 
 // Builtin handler for xa-jit-call evaluating forms in a fresh isolated env and invoking only a newly defined user closure.
@@ -26727,11 +27609,141 @@ func xaeTestT9cXat() any {
 																																																																			xaeMakeEnv(),
 																																																																		),
 																																																																		func() any {
-																																																																			return xaeAssertRun(
-																																																																				"t9c-adt-match-inside-a-constrained-generic",
-																																																																				"(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (data (BoxOf a) (BoxOf (v a)))\n       (def (unbox (a Ord)) ((b (BoxOf a)) (y a)) -> i64 (match b ((BoxOf v) (cmp v y))))\n       (unbox (BoxOf 7) 2)",
-																																																																				5,
-																																																																				xaeMakeEnv(),
+																																																																			return alAnd(
+																																																																				xaeAssertRun(
+																																																																					"t9c-adt-match-inside-a-constrained-generic",
+																																																																					"(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (data (BoxOf a) (BoxOf (v a)))\n       (def (unbox (a Ord)) ((b (BoxOf a)) (y a)) -> i64 (match b ((BoxOf v) (cmp v y))))\n       (unbox (BoxOf 7) 2)",
+																																																																					5,
+																																																																					xaeMakeEnv(),
+																																																																				),
+																																																																				func() any {
+																																																																					return alAnd(
+																																																																						xaeAssertRun(
+																																																																							"t10-m1-match-pat-shadows-generic",
+																																																																							"(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def (max-of (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))\n       (def go () -> i64\n         (match (lambda (x) (* x 10))\n           (max-of (max-of 4))))\n       (go)",
+																																																																							40,
+																																																																							xaeMakeEnv(),
+																																																																						),
+																																																																						func() any {
+																																																																							return alAnd(
+																																																																								xaeAssertRun(
+																																																																									"t10-m1-match-guard-and-recv-match-shadow",
+																																																																									"(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def (max-of (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))\n       (def go () -> (list i64) !actors\n         (let ((me (self)))\n           (progn\n             (send me 39)\n             (list\n               (match (lambda (x) (* x 10))\n                 (max-of :when (= (max-of 1) 10) (max-of 4))\n                 (_ 0))\n               (recv-match\n                 (max-of :when (> max-of 0) (+ max-of 1))\n                 ((:after 100) 0))))))\n       (go)",
+																																																																									[]any{40, 40},
+																																																																									xaeMakeEnv(),
+																																																																								),
+																																																																								func() any {
+																																																																									return alAnd(
+																																																																										xaeAssertErrMsg(
+																																																																											"t10-m2-let-rhs-checked-before-shadow",
+																																																																											"(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def (max-of (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))\n       (def dead () -> i64 (let ((max-of (max-of 1))) 0))\n       42",
+																																																																											"Type error: constrained generic max-of expects 2 arguments",
+																																																																											xaeMakeEnv(),
+																																																																										),
+																																																																										func() any {
+																																																																											return alAnd(
+																																																																												xaeAssertErrMsg(
+																																																																													"t10-m2-parlet-rhs-checked-before-shadow",
+																																																																													"(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def (max-of (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))\n       (def dead () -> i64 (par-let ((max-of (max-of 1))) 0))\n       42",
+																																																																													"Type error: constrained generic max-of expects 2 arguments",
+																																																																													xaeMakeEnv(),
+																																																																												),
+																																																																												func() any {
+																																																																													return alAnd(
+																																																																														xaeAssertRun(
+																																																																															"t10-m2-letstar-sequential-shadow-ok",
+																																																																															"(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def (max-of (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))\n       (def go () -> i64 (let* ((max-of (lambda (x) (+ x 1))) (r (max-of 5))) r))\n       (go)",
+																																																																															6,
+																																																																															xaeMakeEnv(),
+																																																																														),
+																																																																														func() any {
+																																																																															return alAnd(
+																																																																																xaeAssertErrMsg(
+																																																																																	"t10-m2-bind-rhs-checked-before-shadow",
+																																																																																	"(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def (max-of (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))\n       (def dead () -> i64 (bind (max-of) (max-of 1) 0))\n       42",
+																																																																																	"Type error: constrained generic max-of expects 2 arguments",
+																																																																																	xaeMakeEnv(),
+																																																																																),
+																																																																																func() any {
+																																																																																	return alAnd(
+																																																																																		xaeAssertErrMsg(
+																																																																																			"t10-m2-thread-bare-symbol-arity",
+																																																																																			"(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def (max-of (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))\n       (def dead () -> i64 (->> 5 max-of))\n       42",
+																																																																																			"Type error: constrained generic max-of expects 2 arguments",
+																																																																																			xaeMakeEnv(),
+																																																																																		),
+																																																																																		func() any {
+																																																																																			return alAnd(
+																																																																																				xaeAssertErrMsg(
+																																																																																					"t10-m2-dead-bare-trait-method-value",
+																																																																																					"(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def dead () -> i64 (funcall cmp 1 2))\n       42",
+																																																																																					"Unbound variable: cmp",
+																																																																																					xaeMakeEnv(),
+																																																																																				),
+																																																																																				func() any {
+																																																																																					return alAnd(
+																																																																																						xaeAssertErrMsg(
+																																																																																							"t10-m2-dead-trait-arity-mismatch",
+																																																																																							"(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def dead () -> i64 (cmp 1))\n       42",
+																																																																																							"Type error: trait method cmp expects 2 arguments",
+																																																																																							xaeMakeEnv(),
+																																																																																						),
+																																																																																						func() any {
+																																																																																							return alAnd(
+																																																																																								xaeAssertErrMsg(
+																																																																																									"t10-m2-dead-trait-arg-type-mismatch",
+																																																																																									"(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (impl (Ord str) (def cmp ((x str) (y str)) -> i64 (- (len x) (len y))))\n       (def dead () -> i64 (if nil (cmp 1 \"a\") 7))\n       42",
+																																																																																									"Type error: argument 2 of trait method cmp expects i64 but got str",
+																																																																																									xaeMakeEnv(),
+																																																																																								),
+																																																																																								func() any {
+																																																																																									return alAnd(
+																																																																																										xaeAssertRun(
+																																																																																											"t10-ma-bare-adt-variant-is-ctor-not-value",
+																																																																																											"(data Shape Zero (Circle (r i64)))\n       (trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def unused () -> i64 (cmp 5 Zero))\n       42",
+																																																																																											42,
+																																																																																											xaeMakeEnv(),
+																																																																																										),
+																																																																																										func() any {
+																																																																																											return alAnd(
+																																																																																												xaeAssertRun(
+																																																																																													"t10-mb-user-def-shadows-builtin-before",
+																																																																																													"(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def sub (a b) (- a b))\n       (def go () -> i64 (cmp 1 (sub 5 3)))\n       (go)",
+																																																																																													-1,
+																																																																																													xaeMakeEnv(),
+																																																																																												),
+																																																																																												func() any {
+																																																																																													return xaeAssertRun(
+																																																																																														"t10-mb-user-def-shadows-builtin-forward",
+																																																																																														"(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def go () -> i64 (cmp 1 (sub 5 3)))\n       (def sub (a b) (- a b))\n       (go)",
+																																																																																														-1,
+																																																																																														xaeMakeEnv(),
+																																																																																													)
+																																																																																												},
+																																																																																											)
+																																																																																										},
+																																																																																									)
+																																																																																								},
+																																																																																							)
+																																																																																						},
+																																																																																					)
+																																																																																				},
+																																																																																			)
+																																																																																		},
+																																																																																	)
+																																																																																},
+																																																																															)
+																																																																														},
+																																																																													)
+																																																																												},
+																																																																											)
+																																																																										},
+																																																																									)
+																																																																								},
+																																																																							)
+																																																																						},
+																																																																					)
+																																																																				},
 																																																																			)
 																																																																		},
 																																																																	)
