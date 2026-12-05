@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 668 fns, 0 structs | 321 effectful]
+// [Alien pure view (go) | 670 fns, 0 structs | 323 effectful]
 // effects: sys-exec=117, spawn=13, io=2
 package alien
 
@@ -3419,7 +3419,54 @@ func xatPhase0T9cSelfcheck() any {
 	}
 }
 
-// Phase 0: verify 48-module assembly, embedded-stdlib parity, static/tail-rec/namespace audits, objdump self-check, and 0 src/tools collisions (tools/render included).
+// Phase 0 lint of the Phase 23 corpus: a missing or malformed `;; regress:` header or NAME.expected fails here, in the
+// cheap static gate, instead of only in a full corpus run. Returns nil, or the first problem found.
+// !caps: !fs-ro
+func xatPhase0RegressLint(rdir any) any {
+	st := sysStat(rdir)
+	if ((st == nil) || (!((nth(2, st) & 61440) == 16384))) {
+		return nil
+	} else {
+		return xatPhase0RegressLintLoop(rdir, xatRgCollectFiles(sysReaddir(rdir), nil))
+	}
+}
+
+// Applies Phase 23's case checks (header prefix, strict mode list, NAME.expected) to each corpus file in turn.
+// !caps: !fs-ro
+func xatPhase0RegressLintLoop(rdir any, files any) any {
+	if (files == nil) {
+		return nil
+	} else {
+		f := alHead(files)
+		name := alSub(f, 0, alWrap((alLen(f) - 4)))
+		hdr := xatFirstLine(readFile(xatPathJoin(rdir, f)))
+		hdrOk := xatStartswith(hdr, ";; regress:")
+		mpos := stringFind(hdr, "modes=", 0)
+		mres := func() any {
+			if alTruthy(hdrOk) {
+				return xatRgModesLoop(
+					func() any { if (mpos < 0) { return "o1,o2,gc64k,eval" }; return alSub(hdr, alWrap((mpos + 6)), alLen(hdr)) }(),
+					nil,
+				)
+			} else {
+				return alCons(nil, nil)
+			}
+		}()
+		if (!alTruthy(hdrOk)) {
+			return alCat(f, ": first line must be ';; regress: modes=o1,o2,gc64k,eval' (got '", xatTrunc(hdr, 80), "')")
+		} else if (!(alHead(mres) == nil)) {
+			return alCat(f, ": bad header modes: ", alHead(mres))
+		} else if (alTail(mres) == nil) {
+			return alCat(f, ": no modes would execute")
+		} else if (!(alTruthy(xatStatExists(xatPathJoin(rdir, alCat(name, ".expected")))))) {
+			return alCat(f, ": missing ", name, ".expected")
+		} else {
+			return xatPhase0RegressLintLoop(rdir, alTail(files))
+		}
+	}
+}
+
+// Phase 0: verify 48-module assembly, embedded-stdlib parity, static/tail-rec/namespace audits, objdump self-check, 0 src/tools collisions (tools/render included), and well-formed tests/regress case headers.
 // !caps: (!io !fs-ro !exec)
 func xatRunPhase0(cfg any) any {
 	t0 := sysTimeNs()
@@ -3519,6 +3566,20 @@ func xatRunPhase0(cfg any) any {
 							return xatCheckStdEmbedParity(dir)
 						}
 					}()
+					rgErr := func() any {
+						if (alTruthy(dups) ||
+							alTruthy(w12Sc) ||
+							alTruthy(t7Sc) ||
+							alTruthy(t9aSc) ||
+							alTruthy(t9bSc) ||
+							alTruthy(t9cSc) ||
+							alTruthy(objErr) ||
+							alTruthy(embedErr)) {
+							return nil
+						} else {
+							return xatPhase0RegressLint(alGet(cfg, "regress-dir"))
+						}
+					}()
 					ms := xatMsSince(t0)
 					if (!(dups == nil)) {
 						return alCat("Phase 0 tools/src name collision: ", alHead(dups))
@@ -3536,10 +3597,12 @@ func xatRunPhase0(cfg any) any {
 						return alCat("Phase 0 objdump sanity self-check: ", objErr)
 					} else if alTruthy(embedErr) {
 						return embedErr
+					} else if alTruthy(rgErr) {
+						return alCat("Phase 0 regress corpus lint: ", rgErr)
 					} else if (fcnt < 8) {
 						return alCat("Phase 0 tools scan found only ", alStr(fcnt), " tools/*.aln files (expected >= 8) in ", toolsDir)
 					} else {
-						print(alCat("  [PASS] Phase 0 (", alStr(ms), " ms): ", alStr(ndefs), " defuns (", alStr(alLen(assembled)), " B), ", "48-mod==all, stdlib==embed, 0 static, 0 non-tail, xa- ns, 0 src/tools name collisions across ", alStr(alLen(sibMap)), " tool defuns (", alStr(fcnt), " tools/*.aln + tools/render/*.aln files)"))
+						print(alCat("  [PASS] Phase 0 (", alStr(ms), " ms): ", alStr(ndefs), " defuns (", alStr(alLen(assembled)), " B), ", "48-mod==all, stdlib==embed, 0 static, 0 non-tail, xa- ns, 0 src/tools name collisions across ", alStr(alLen(sibMap)), " tool defuns (", alStr(fcnt), " tools/*.aln + tools/render/*.aln files), tests/regress headers OK"))
 						return nil
 					}
 				}
