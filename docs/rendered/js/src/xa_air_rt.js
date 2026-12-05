@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 309 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 310 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -14571,22 +14571,27 @@ function xaAirRtPalDataLabelSet(ds, m) {
   }
 }
 
+/** Returns true when a PAL data label is an FFI diagnostic string (`rt_d_ffi_*`) needed by zero-libc raw-buffer builtins. */
+function xaAirRtPalFfiStrP(nm) {
+  return (al_bool((al_len(nm) >= 9n)) && al_equal(al_sub(nm, 0n, 9n), "rt_d_ffi_"));
+}
+
 /**
- * Drops the PAL-only data forms (labels in pal-m: --lib lifecycle and library-thread state, FFI and library error
- * strings, the Darwin futex table) from a raw runtime form list. Static zero-libc builds reach no routine that
- * references them, so they never enter a static binary.
+ * Drops PAL-only data forms (--lib lifecycle, thread state, Darwin futex table, and unused FFI strings) on static
+ * targets; retains `rt_d_ffi_*` error strings when `keep-ffi` is non-nil (static binary uses `ffi-*`/`sys-fd-*-ptr`).
  */
-function xaAirRtDropPalData(forms, palM, acc) {
+function xaAirRtDropPalData(forms, palM, keepFfi, acc) {
   if ((forms === null)) {
     return reverse(acc);
   } else {
     const f = head(forms);
-    return xaAirRtDropPalData(tail(forms), palM, (
+    return xaAirRtDropPalData(tail(forms), palM, keepFfi, (
       (pairp(f) &&
         al_equal(xaAirRtKwStr(head(f)), "data") &&
         pairp(tail(f)) &&
         stringp(nth(1n, f)) &&
-        al_truthy(xaSbHasP(nth(1n, f), palM)))
+        al_truthy(xaSbHasP(nth(1n, f), palM)) &&
+        (!(al_truthy(keepFfi) && al_truthy(xaAirRtPalFfiStrP(nth(1n, f))))))
         ? acc
         : cons(f, acc)
     ));
@@ -14645,7 +14650,7 @@ function xaAirRtShakenRawFromRefsOpts(target, uRefs, extraRoots, trimData, index
   const keptForms0 = xaAirRtRawFilterForms(forms, visited, null);
   const keptForms = (
     al_truthy(xaAirRtStaticTargetP(target))
-      ? xaAirRtDropPalData(keptForms0, xaAirRtPalDataLabelSet(xaAirRtPalData(), new Map()), null)
+      ? xaAirRtDropPalData(keptForms0, xaAirRtPalDataLabelSet(xaAirRtPalData(), new Map()), al_bool((!(xaSbGet("rt_ffi_trap_msg", visited) === null))), null)
       : keptForms0
   );
   const dr = xaAirRtSplitModItems(keptForms, null, null);

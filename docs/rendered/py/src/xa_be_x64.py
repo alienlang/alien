@@ -814,6 +814,7 @@ def xa_be_x64_rt_fixed_arity_b(rt_name):
             al_equal(rt_name, "rt_b_send") or
             al_equal(rt_name, "rt_b_sys_rename") or
             al_equal(rt_name, "rt_b_sys_exec") or
+            al_equal(rt_name, "rt_b_sys_fd_read_bytes") or
             al_equal(rt_name, "rt_b_slice_ref") or
             al_equal(rt_name, "rt_b_slice_eq")):
             return 2
@@ -821,8 +822,13 @@ def xa_be_x64_rt_fixed_arity_b(rt_name):
             al_equal(rt_name, "rt_b_string_eq_at") or
             al_equal(rt_name, "rt_b_string_find") or
             al_equal(rt_name, "rt_b_slice") or
-            al_equal(rt_name, "rt_b_shm_ring_call")):
+            al_equal(rt_name, "rt_b_shm_ring_call") or
+            al_equal(rt_name, "rt_b_sys_fd_read_ptr") or
+            al_equal(rt_name, "rt_b_sys_fd_read_exact_ptr") or
+            al_equal(rt_name, "rt_b_sys_fd_write_ptr")):
             return 3
+        elif al_equal(rt_name, "rt_b_sys_fd_write_bytes"):
+            return 4
         elif (al_equal(rt_name, "rt_b_sys_argv") or
             al_equal(rt_name, "rt_b_sys_time_ns") or
             al_equal(rt_name, "rt_b_sys_getcwd") or
@@ -932,8 +938,11 @@ def xa_be_x64_rt_fixed_arity_2(rt_name):
             al_equal(rt_name, "rt_f64_box") or
             al_equal(rt_name, "rt_f64_box_slow") or
             al_equal(rt_name, "rt_f64_to_str_raw") or
-            al_equal(rt_name, "rt_fbip_reverse")):
+            al_equal(rt_name, "rt_fbip_reverse") or
+            al_equal(rt_name, "rt_ffi_alloc_buf")):
             return 1
+        elif al_equal(rt_name, "rt_ffi_free_buf"):
+            return 2
         elif (al_equal(rt_name, "rt_fbip_vec_set") or al_equal(rt_name, "rt_fbip_map_put")):
             return 3
         else:

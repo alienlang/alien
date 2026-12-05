@@ -702,6 +702,8 @@
     ((equal name "ffi-write-i64")   (list 3 "rt_ffi_write_i64" "rt_clo_ffi_write_i64"))
     ((equal name "ffi-read-f64")    (list 2 "rt_ffi_read_f64" "rt_clo_ffi_read_f64"))
     ((equal name "ffi-write-f64")   (list 3 "rt_ffi_write_f64" "rt_clo_ffi_write_f64"))
+    ((equal name "ffi-alloc-buf")   (list 1 "rt_ffi_alloc_buf" "rt_clo_ffi_alloc_buf"))
+    ((equal name "ffi-free-buf")    (list 2 "rt_ffi_free_buf" "rt_clo_ffi_free_buf"))
     (t nil)))
 
 ;; Second-char dispatcher for `f*` builtins (`fx*`, `f64*`, `f32*`, `ffi-*`, function/future/format/force).
@@ -841,6 +843,11 @@
     ((equal name "sys-readdir")
      (list 1 "rt_b_sys_readdir" "rt_clo_sys_readdir"))
     ((equal name "sys-exec") (list 2 "rt_b_sys_exec" "rt_clo_sys_exec"))
+    ((equal name "sys-fd-read-ptr") (list 3 "rt_b_sys_fd_read_ptr" "rt_clo_sys_fd_read_ptr"))
+    ((equal name "sys-fd-read-exact-ptr") (list 3 "rt_b_sys_fd_read_exact_ptr" "rt_clo_sys_fd_read_exact_ptr"))
+    ((equal name "sys-fd-write-ptr") (list 3 "rt_b_sys_fd_write_ptr" "rt_clo_sys_fd_write_ptr"))
+    ((equal name "sys-fd-read-bytes") (list 2 "rt_b_sys_fd_read_bytes" "rt_clo_sys_fd_read_bytes"))
+    ((equal name "sys-fd-write-bytes") (list 4 "rt_b_sys_fd_write_bytes" "rt_clo_sys_fd_write_bytes"))
     (t nil)))
 
 ;; Builtin table partition (`sl*`): zero-copy string slice primitives.
@@ -2203,7 +2210,7 @@
     ((equal argc 1)
      (if (xa-str-in hname "fx-" "string-length" "char-code" "length" "vec-len" "len"
            "map-len" "pvec-len" "slice-len" "f64-vec-len" "i64-vec-len" "f32-vec-len"
-           "i32-vec-len" "u8-vec-len" "u8-vec-sum")
+           "i32-vec-len" "u8-vec-len" "u8-vec-sum" "ffi-alloc-buf")
        1 0))
     ((equal argc 2)
      (if (xa-str-in hname "fx-" "fx+" "fx*" "fx/" "fxmod" "fxand" "fxor" "fxxor"
@@ -2211,7 +2218,10 @@
            "slice-ref" "i32-vec-ref" "u8-vec-ref" "ffi-ptr-add" "ffi-read-i64")
        1 0))
     ((equal argc 3)
-     (if (xa-str-in hname "string-find" "bytes-find-byte" "u8-vec-find" "ffi-write-bytes") 1 0))
+     (if (xa-str-in hname "string-find" "bytes-find-byte" "u8-vec-find" "ffi-write-bytes"
+           "sys-fd-read-ptr" "sys-fd-read-exact-ptr" "sys-fd-write-ptr") 1 0))
+    ((equal argc 4)
+     (if (equal hname "sys-fd-write-bytes") 1 0))
     (t 0)))
 
 ;; Builtin gradual-type return table partition for boolean (`"bool"`) predicates and comparisons by arity.
@@ -2274,7 +2284,7 @@
                    (and (equal argc 3) (equal hname "i32-vec-set")))
                "i32-vec")
               ((or (and (equal argc 1) (equal hname "u8-vec-from-list"))
-                   (and (equal argc 2) (xa-str-in hname "u8-vec-make" "ffi-read-bytes"))
+                   (and (equal argc 2) (xa-str-in hname "u8-vec-make" "ffi-read-bytes" "sys-fd-read-bytes"))
                    (and (equal argc 3) (equal hname "u8-vec-set")))
                "u8-vec")
               ((and (equal argc 2) (equal hname "ffi-read-cstr")) "opt:str")
@@ -14198,7 +14208,8 @@
                  (equal nm "ffi-write-bytes") (equal nm "ffi-read-str")
                  (equal nm "ffi-read-cstr") (equal nm "ffi-read-i64")
                  (equal nm "ffi-write-i64") (equal nm "ffi-read-f64")
-                 (equal nm "ffi-write-f64"))
+                 (equal nm "ffi-write-f64") (equal nm "ffi-alloc-buf")
+                 (equal nm "ffi-free-buf"))
            "ffi"
            nil))
         (109
@@ -14225,7 +14236,9 @@
            (t nil)))
         (115
          (cond
-           ((or (equal nm "sys-argv") (equal nm "sys-time-ns")) "io")
+           ((or (equal nm "sys-argv") (equal nm "sys-time-ns")
+                (equal nm "sys-fd-read-bytes") (equal nm "sys-fd-write-bytes")) "io")
+           ((or (equal nm "sys-fd-read-ptr") (equal nm "sys-fd-read-exact-ptr") (equal nm "sys-fd-write-ptr")) "io+ffi")
            ((or (equal nm "sys-stat") (equal nm "sys-readdir") (equal nm "sys-lstat") (equal nm "sys-readlink") (equal nm "sys-getcwd")) "fs-ro")
            ((or (equal nm "sys-mkdir") (equal nm "sys-rename") (equal nm "sys-unlink")) "fs-rw")
            ((equal nm "sys-exec") "exec")
@@ -14268,6 +14281,8 @@
     ((equal reqcap "fs-ro")
      (or (xa-str-in-list-p "fs" allowed-list) (xa-str-in-list-p "fs-rw" allowed-list)))
     ((equal reqcap "fs-rw") (xa-str-in-list-p "fs" allowed-list))
+    ((equal reqcap "io+ffi")
+     (and (xa-str-in-list-p "io" allowed-list) (xa-str-in-list-p "ffi" allowed-list)))
     (t
      (and (equal reqcap "fs")
        (xa-str-in-list-p "fs-ro" allowed-list)
@@ -14487,12 +14502,10 @@
 (def xa-caps-from-deny-mask (deny-mask)
   (xa-mask-to-caps (fxand 1023 (fxxor 1023 deny-mask))))
 
-;; Return the capability deny mask enforced on mod: the target's mask, plus ffi (bit 9, 512) for every build that is
-;; not a relocatable --out-obj (static ELF binaries contain no C ABI). `fxor` is Alien's bitwise inclusive OR
-;; (`fxxor` is exclusive OR), so bit 9 is set whether or not the target already denies it.
+;; Return the target-level capability deny mask enforced on mod. Static zero-libc ELF builds allow PAL-backed
+;; `!ffi` raw-buffer/FD builtins (while `extern-c` / `export-c` remain strictly gated on `--out-obj` / `--lib`).
 (def xa-caps-eff-deny-mask (mod)
-  (let ((deny-mask (xa-tgt-caps-deny (xa-cmod-target-desc mod))))
-    (if (xa-cmod-out-obj-p mod) deny-mask (fxor deny-mask 512))))
+  (xa-tgt-caps-deny (xa-cmod-target-desc mod)))
 
 ;; Module-level static `--caps`, target-denied capability, and FFI validation gate. Target denial walks every function
 ;; body and the top-level forms for builtin references the target denies: declared capabilities alone are not enough,
@@ -33395,6 +33408,7 @@
     ("try" 128)
     ("dyn" 256)
     ("ffi" 512)
+    ("io+ffi" 513)
     (t 0)))
 
 ;; Folds a list of capability names into a combined capability bitmask.

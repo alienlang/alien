@@ -808,6 +808,8 @@ export function xaAirCapBit(name: string): bigint {
     return 256n;
   } else if (al_equal(name, "ffi")) {
     return 512n;
+  } else if (al_equal(name, "io+ffi")) {
+    return 513n;
   } else {
     return 0n;
   }
