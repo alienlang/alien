@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 209 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 210 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -989,6 +989,11 @@ func xaRtEpiOnto(acc any) any {
 // portable-runtime and AIR XAO data emitters).
 func xaRtDataCstr(lbl any, text any, acc any) any {
 	return xaAsm(acc, label(lbl), ascii(text), zeroBytes(1), align8())
+}
+
+// Emit a byte-addressed C string without padding; callers must align any following tagged objects.
+func xaRtDataPackedCstr(lbl any, text any, acc any) any {
+	return xaAsm(acc, label(lbl), ascii(text), zeroBytes(1))
 }
 
 // Emit a labeled 64-bit integer scalar word into .data.
@@ -4752,7 +4757,7 @@ func xaEmitGasLoop(insts []any, acc XaIrStrList) string {
 // Emit a complete Linux x86-64 .s assembly file (.text, .data, .bss) for optional GAS cross-checks.
 func xaEmitGas(codeinsts []any, datainsts []any, bsssize int64) string {
 	hdr := ".intel_syntax noprefix\n.text\n.global _start\n"
-	ctxt := xaEmitGasLoop(xaNormInsts(codeinsts), nil)
+	ctxt := xaEmitGasLoop(xaX64CompactTcStores(xaNormInsts(codeinsts)), nil)
 	dhdr := "\n.data\n.p2align 3\n"
 	dtxt := xaEmitGasLoop(xaNormInsts(datainsts), nil)
 	btxt := xaCat3("\n.bss\n.p2align 3\nxa_bss_base:\n  .zero ", alStr(bsssize), "\n")
