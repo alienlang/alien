@@ -17894,7 +17894,7 @@ def xa_acr_reactor_apple_routines():
                     0,
                     sym("udata")
                 ],
-                [sym("tailcall"), "rt_acr_kqueue_apply", sym("kq"), sym("kevs"), 4]
+                [sym("ret"), [sym("call"), "rt_acr_kqueue_apply", sym("kq"), sym("kevs"), 4]]
             ]
         ],
         [

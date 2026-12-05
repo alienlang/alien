@@ -24927,7 +24927,7 @@ func xaAcrReactorAppleRoutines() any {
 					0,
 					alSym("udata"),
 				},
-				[]any{alSym("tailcall"), "rt_acr_kqueue_apply", alSym("kq"), alSym("kevs"), 4},
+				[]any{alSym("ret"), []any{alSym("call"), "rt_acr_kqueue_apply", alSym("kq"), alSym("kevs"), 4}},
 			},
 		},
 		[]any{
