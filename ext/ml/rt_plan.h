@@ -2661,6 +2661,10 @@ cg_replay_fail:
     }
     /* CR1-W3 end */
 plan_exec:
+    /* A cold multi-op plan should not pay for a second wake just because the
+     * first GEMV woke a subset of the workers. The next replay samples anew. */
+    if (!st->is_cuda && pl->n_ops > 1)
+        st->pool.plan_entry_parked = rt_pool_parked_snapshot(&st->pool);
     for (int i = 0; i < pl->n_ops; ++i) {
         failed_at = i;
         uint64_t out_h = 0;
@@ -2700,6 +2704,7 @@ plan_exec:
             if (st->poisoned) goto plan_failed;
         }
     }
+    st->pool.plan_entry_parked = 0;
 
     if (capture_active) {
         /* End capture, instantiate exec. No caller slot restoration needed since
@@ -2960,6 +2965,7 @@ plan_exec:
     return;
 
 plan_failed:
+    st->pool.plan_entry_parked = 0;
     /* CR1-W3 begin */
     st->arena_bind_ptr = NULL;
     st->arena_bind_nbytes = 0;
