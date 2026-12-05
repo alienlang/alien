@@ -240,9 +240,8 @@ sha1_pad(Msg) ->
     LoBits = al_int(al_mod(MlBits, 4294967296)),
     (Msg ++ bytes_byte(128) ++ zero_bytes(ZerosNeeded) ++ bytes_u32_be(HiBits) ++ bytes_u32_be(LoBits)).
 
-%% Fill the 80-word SHA-1 message schedule in-place on a uniquely owned !i64-vec.
+%% Fill the 80-word SHA-1 message schedule in-place on a uniquely owned 80-limb !i64-vec.
 % local
-% !unique: W: !i64-vec
 % -spec sha1_schedule(string(), integer(), integer(), list(integer())) -> list(integer()).
 sha1_schedule(Msg, Off, TIdx, W) ->
     case (TIdx >= 80) of

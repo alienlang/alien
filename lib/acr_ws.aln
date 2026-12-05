@@ -231,8 +231,8 @@
       (cat msg (bytes-byte 128) (zero-bytes zeros-needed)
            (bytes-u32-be hi-bits) (bytes-u32-be lo-bits))))
 
-  ;; Fill the 80-word SHA-1 message schedule in-place on a uniquely owned !i64-vec.
-  (def- sha1-schedule ((msg str) (off i64) (t-idx i64) (w !i64-vec)) -> i64-vec
+  ;; Fill the 80-word SHA-1 message schedule in-place on a uniquely owned 80-limb !i64-vec.
+  (def- sha1-schedule ((msg str) (off i64) (t-idx i64) (w (!i64-vec 80))) -> (i64-vec 80)
     (if (fx>= t-idx 80)
       w
       (let* ((word (if (fx< t-idx 16)
@@ -243,11 +243,11 @@
                               (fxxor (i64-vec-ref w (fx- t-idx 14))
                                      (i64-vec-ref w (fx- t-idx 16))))
                        1)))
-             ((w1 !i64-vec) (i64-vec-set w t-idx word)))
+             ((w1 (!i64-vec 80)) (i64-vec-set w t-idx word)))
         (sha1-schedule msg off (fx+ t-idx 1) w1))))
 
   ;; Run the 80 SHA-1 compression rounds on one 64-byte block and return updated (tuple h0..h4).
-  (def- sha1-rounds ((w i64-vec) (t-idx i64)
+  (def- sha1-rounds ((w (i64-vec 80)) (t-idx i64)
                      (a i64) (b i64) (c i64) (d i64) (e i64)
                      (h0 i64) (h1 i64) (h2 i64) (h3 i64) (h4 i64)) -> (tuple i64 i64 i64 i64 i64)
     (if (fx>= t-idx 80)
