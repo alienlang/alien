@@ -24,10 +24,11 @@
     "ext/mobile/android/src/main/java/com/alien/mobile/AmProtocol.java"
     "ext/mobile/android/src/main/java/com/alien/mobile/HeadlessAndroidBackend.java"))
 
-;; The ten capability-free modules are compiled independently under strict types.
+;; All eleven lib/exp/mobile modules are capability-free and are compiled
+;; independently under strict types.
 (def- pure-mobile-modules () -> (list str)
   (list "proto_ids" "ui" "layout" "reconcile" "codec" "app" "fe"
-        "bc_emit" "aot_c11" "verify_mobile"))
+        "bc_emit" "aot_c11" "verify_mobile" "dev_server"))
 
 ;; Surface complete child diagnostics and normalize each gate to zero or one failure.
 (def- run ((label str) (argv (list str))) -> i64 (!io !exec)
@@ -123,15 +124,18 @@
                          (append flags (list "-c" src "-o" obj))))))
       (cross-loop label target define pic (cdr sources) dir (+ index 1) f))))
 
-;; Build the two AMBC fixtures shared by native host-adapter suites.
+;; Build the AMBC fixtures shared by native host-adapter suites.
 (def- emit-fixtures ((dir str)) -> i64 (!io !exec)
   (+
     (run "emit counter.ambc"
       (list "build/alien-run" "--no-cache" "examples/mobile/emit_bytecode.aln"
             "examples/mobile/counter.aln" (cat dir "/counter.ambc")))
-    (run "emit pulse_feed.ambc"
-      (list "build/alien-run" "--no-cache" "examples/mobile/emit_bytecode.aln"
-            "examples/mobile/pulse_feed.aln" (cat dir "/pulse_feed.ambc")))))
+    (+ (run "emit pulse_feed.ambc"
+         (list "build/alien-run" "--no-cache" "examples/mobile/emit_bytecode.aln"
+               "examples/mobile/pulse_feed.aln" (cat dir "/pulse_feed.ambc")))
+       (run "emit r15_textfield.ambc"
+         (list "build/alien-run" "--no-cache" "examples/mobile/emit_bytecode.aln"
+               "tests/mobile/r15_textfield.aln" (cat dir "/r15_textfield.ambc"))))))
 
 ;; Execute the frozen Phase 0 Alien and C contract suites. The C11 contract
 ;; compile preflights `clang` via `find-clang` and transparently [SKIP]s
@@ -374,7 +378,7 @@
                        "-cp" classes "com.alien.mobile.AndroidCounterSmoke" counter))
                1))
          (f6 (if (and (= f1 0) (= f4 0))
-               (run "AndroidPulseFeedSmoke DEV all 9 suites"
+               (run "AndroidPulseFeedSmoke DEV all 11 suites"
                  (list java "-Xcheck:jni" (cat "-Djava.library.path=" dev-dir)
                        "-cp" classes "com.alien.mobile.AndroidPulseFeedSmoke"
                        counter pulse))
@@ -385,7 +389,7 @@
                        "-cp" classes "com.alien.mobile.AndroidCounterSmoke" counter))
                1))
          (f8 (if (and (= f2 0) (= f4 0))
-               (run "AndroidPulseFeedSmoke RELEASE all 9 suites"
+               (run "AndroidPulseFeedSmoke RELEASE all 11 suites"
                  (list java "-Xcheck:jni" (cat "-Djava.library.path=" rel-dir)
                        "-cp" classes "com.alien.mobile.AndroidPulseFeedSmoke"
                        counter pulse))
@@ -453,7 +457,7 @@
 ;; so alien-fmt --check enforces formatting on the full surface (Neon L1).
 (def- all-mobile-aln-files () -> (list str)
   (append
-    (module-paths (append (pure-mobile-modules) (list "dev_server")))
+    (module-paths (pure-mobile-modules))
     (list
       "examples/mobile/counter.aln"
       "examples/mobile/emit_aot.aln"
@@ -468,6 +472,7 @@
       "tests/mobile/test_wave1c_verify.aln"
       "tests/mobile/test_wave2a_fe_bc.aln"
       "tests/mobile/test_wave2_aot_reload.aln"
+      "tests/mobile/r15_textfield.aln"
       "bench/mobile/native_bench.aln"
       "bench/mobile/run_mobile_bench.aln"
       "bench/mobile/workloads/w1_flex500.aln"
@@ -497,6 +502,87 @@
          (f5 (pure-loop (pure-mobile-modules) dir 0)))
     (+ f1 (+ f2 (+ f3 (+ f4 f5))))))
 
+;; C11 translation units of the warning gate as (source extra-flag...): every
+;; core, iOS and Android source plus the N-API benchmark addon (the JNI bridge
+;; through its compile-only shim so no JDK is needed).
+(def- warning-units () -> (list (list str))
+  (list (list "ext/mobile/core/am_codec.c")
+        (list "ext/mobile/core/am_layout.c")
+        (list "ext/mobile/core/am_reconcile.c")
+        (list "ext/mobile/core/am_reload.c")
+        (list "ext/mobile/core/am_runtime.c")
+        (list "ext/mobile/core/am_vm.c")
+        (list "ext/mobile/ios/am_ios_reconciler.c")
+        (list "ext/mobile/ios/AMUIKitMockRuntime.c")
+        (list "ext/mobile/ios/test_ios_smoke.c")
+        (list "bench/mobile/am_napi_addon.c")
+        (list "ext/mobile/android/am_jni_bridge.c" "-DALIEN_MOBILE_ANDROID_SHIM")))
+
+;; Compile every warning unit with one compiler in one build mode; returns failures.
+(def- warning-loop ((cc str) (mode (list str)) (units (list (list str)))
+                    (obj str) (fails i64)) -> i64 (!io !exec)
+  (if (null units)
+    fails
+    (let* ((u (car units))
+           (label (cat "C11 -Werror " cc (if (null mode) " dev: " " release: ") (car u)))
+           (argv (append (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
+                               "-Ibench/mobile" "-Iext/mobile/core" "-Iext/mobile/ios")
+                         (append mode (append (cdr u) (list "-c" (car u) "-o" obj))))))
+      (warning-loop cc mode (cdr units) obj (+ fails (run label argv))))))
+
+;; R15 M-5 gate: gcc AND clang build every mobile C11 unit warning-free
+;; (-std=c11 -Wall -Wextra -Werror -O2) in dev and release modes; a missing
+;; compiler is reported as [SKIP], never as PASS.
+(def- c11-warning-gate ((dir str)) -> i64 (!io !exec !fs-ro)
+  (let ((obj (cat dir "/warn.o")))
+    (+ (if (null (sh/sys-which "gcc"))
+         (progn (print "[SKIP] C11 -Werror gcc: gcc not found") 0)
+         (+ (warning-loop "gcc" nil (warning-units) obj 0)
+            (warning-loop "gcc" (list "-DALIEN_MOBILE_RELEASE") (warning-units) obj 0)))
+       (if (null (find-clang))
+         (progn (print "[SKIP] C11 -Werror clang: clang not found") 0)
+         (+ (warning-loop "clang" nil (warning-units) obj 0)
+            (warning-loop "clang" (list "-DALIEN_MOBILE_RELEASE") (warning-units) obj 0))))))
+
+;; Build one C test program under trapping UBSan (no sanitizer runtime needed),
+;; run it, then run the same binary under Valgrind; returns failures.
+(def- ubsan-valgrind ((clang str) (label str) (bin str) (srcs (list str))
+                      (extra (list str)) (args (list str))) -> i64 (!io !exec !fs-ro)
+  (let* ((fc (run (cat label " UBSan-trap compile")
+               (append (list clang "-std=c11" "-Wall" "-Wextra" "-Werror" "-O1" "-g"
+                             "-fsanitize=undefined" "-fsanitize-trap=undefined"
+                             "-Iext/mobile/core" "-Iext/mobile/ios")
+                       (append extra (append srcs (list "-o" bin))))))
+         (fr (if (= fc 0) (run (cat label " UBSan-trap run") (cons bin args)) 1))
+         (fv (if (= fc 0) (valgrind (cat label " UBSan-trap Valgrind") (cons bin args)) 1)))
+    (+ fc (+ fr fv))))
+
+;; R15 regression gate: the core suite, the iOS smoke suite and the R15 iOS
+;; regressions under trapping UBSan and Valgrind, plus a release-mode R15 run.
+(def- r15-sanitizer-suite ((dir str) (assets str)) -> i64 (!io !exec !fs-ro)
+  (let ((clang-opt (find-clang)))
+    (if (null clang-opt)
+      (progn (print "[SKIP] R15 UBSan/Valgrind suite: clang not found") 0)
+      (let* ((adapter (list "ext/mobile/ios/am_ios_reconciler.c"
+                            "ext/mobile/ios/AMUIKitMockRuntime.c"))
+             (tf (cat assets "/r15_textfield.ambc"))
+             (f1 (ubsan-valgrind clang-opt "Wave 1B core" (cat dir "/w1b-ubsan")
+                   (cons "tests/mobile/test_wave1b_core.c" (core-srcs)) (list "-pthread") nil))
+             (f2 (ubsan-valgrind clang-opt "iOS smoke" (cat dir "/ios-ubsan")
+                   (cons "ext/mobile/ios/test_ios_smoke.c" (append (core-srcs) adapter)) nil
+                   (list (cat assets "/counter.ambc") (cat assets "/pulse_feed.ambc"))))
+             (f3 (ubsan-valgrind clang-opt "R15 iOS regressions" (cat dir "/r15-ubsan")
+                   (cons "tests/mobile/test_r15_regress.c" (append (core-srcs) adapter)) nil
+                   (list tf)))
+             (rel (cat dir "/r15-release"))
+             (f4 (run "R15 iOS regressions release compile"
+                   (append (list clang-opt "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
+                                 "-DALIEN_MOBILE_RELEASE" "-Iext/mobile/core" "-Iext/mobile/ios"
+                                 "tests/mobile/test_r15_regress.c")
+                           (append (core-srcs) (append adapter (list "-o" rel))))))
+             (f5 (if (= f4 0) (run "R15 iOS regressions release run" (list rel tf)) 1)))
+        (+ f1 (+ f2 (+ f3 (+ f4 f5))))))))
+
 ;; Run every Wave 1 and Wave 2 gate while retaining all diagnostics.
 (def- run-all ((root str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((wave1 (cat root "/wave1"))
@@ -507,7 +593,9 @@
          (ios (cat root "/ios"))
          (android (cat root "/android"))
          (pure (cat root "/pure"))
+         (r15 (cat root "/r15"))
          (_ (sh/mkdir-p root))
+         (_ (sh/mkdir-p r15))
          (_ (sh/mkdir-p wave1))
          (_ (sh/mkdir-p phase0-dir))
          (_ (sh/mkdir-p wave2a))
@@ -530,8 +618,10 @@
          (f6 (emit-fixtures assets))
          (f7 (ios-suite ios assets))
          (f8 (android-suite android assets))
-         (f9 (hygiene pure)))
-    (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 f9))))))))))
+         (f9 (hygiene pure))
+         (f10 (c11-warning-gate r15))
+         (f11 (r15-sanitizer-suite r15 assets)))
+    (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 f11))))))))))))
 
 ;; Create a missing caller-owned scratch directory, then fail closed on any gate.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)

@@ -453,24 +453,6 @@
 ;; 3. Offsets: UTF-8 Byte Offsets <-> UTF-16 Code Units (Sparse 64B Checkpoints)
 ;; ---------------------------------------------------------------------------
 
-;; Scan s[i..n) byte-by-byte, returning index of first non-ASCII byte or n.
-(def- find-non-ascii-tail ((s str) (i i64) (n i64)) -> i64
-  (cond
-    ((fx>= i n) n)
-    ((fx>= (at s i) 128) i)
-    (t (find-non-ascii-tail s (fx+ i 1) n))))
-
-;; Find first non-ASCII byte position in s[i..n), or n if ASCII: ORs four little-endian u32 words per 16-byte step and
-;; tests the 0x80808080 high-bit mask (about 1.5x faster than 8 single-byte loads), then pinpoints the byte.
-(def- find-first-non-ascii ((s str) (i i64) (n i64)) -> i64
-  (if (fx<= (fx+ i 16) n)
-    (let ((m (fxor (fxor (bytes-u32-at s i) (bytes-u32-at s (fx+ i 4)))
-                   (fxor (bytes-u32-at s (fx+ i 8)) (bytes-u32-at s (fx+ i 12))))))
-      (if (fx= (fxand m 2155905152) 0)
-        (find-first-non-ascii s (fx+ i 16) n)
-        (find-non-ascii-tail s i (fx+ i 16))))
-    (find-non-ascii-tail s i n)))
-
 ;; UTF-16 code-unit contribution of a single UTF-8 byte (0 for continuation, 2 for 4-byte lead, 1 otherwise).
 (def- utf8-byte-u16 ((b i64)) -> i64
   (cond
@@ -2674,13 +2656,16 @@
            (buf-write-jstr-loop b6 (fx+ pos 6) s (fx+ i 1) n)))
         (t (buf-write-jstr-loop (u8-vec-set buf pos b) (fx+ pos 1) s (fx+ i 1) n))))))
 
-;; Write JSON-escaped string literal into !u8-vec buf at pos.
-(def- buf-write-jstr ((buf !u8-vec) (pos i64) (s str)) -> !u8-vec
-  (let ((n (len s)))
-    (if (fx= n 0)
-      (let* (((b1 !u8-vec) (u8-vec-set buf pos 34)))
-        (u8-vec-set b1 (fx+ pos 1) 34))
-      (buf-write-jstr-loop (u8-vec-set buf pos 34) (fx+ pos 1) s 0 n))))
+;; Bulk copy long unescaped bodies. The caller already computed the escaped length for the next field's offset.
+(def- buf-write-jstr ((buf !u8-vec) (pos i64) (s str) (escaped-len i64)) -> !u8-vec
+  (let* ((n (len s))
+         ((b1 !u8-vec) (u8-vec-set buf pos 34)))
+    (cond
+      ((fx= n 0) (u8-vec-set b1 (fx+ pos 1) 34))
+      ((and (fx>= n 32) (fx= escaped-len (fx+ n 2)))
+       (let (((b2 !u8-vec) (u8-vec-copy-str b1 (fx+ pos 1) s)))
+         (u8-vec-set b2 (fx+ (fx+ pos 1) n) 34)))
+      (t (buf-write-jstr-loop b1 (fx+ pos 1) s 0 n)))))
 
 ;; Write paragraph entries directly into !u8-vec buf.
 (def- buf-write-paragraphs ((blocks any) (off Off) (is-ascii bool) (first bool) (pos i64) (buf !u8-vec) (tbl str)) -> !u8-vec
@@ -2761,7 +2746,7 @@
            ((b8 !u8-vec) (if hr-empty
                            (let (((bx !u8-vec) (u8-vec-set b7 p7 34)))
                              (u8-vec-set bx (fx+ p7 1) 34))
-                           (buf-write-jstr b7 p7 hr)))
+                           (buf-write-jstr b7 p7 hr dhr)))
            (p8 (fx+ p7 dhr))
            ((b9 !u8-vec) (u8-vec-set b8 p8 93)))
       (buf-write-spans (cdr spans) off is-ascii nil (fx+ p8 1) b9 tbl))))
@@ -2816,7 +2801,7 @@
            (p6 (fx+ p5 1))
            ((b7 !u8-vec) (u8-vec-set b6 p6 44))
            (p7 (fx+ p6 1))
-           ((b8 !u8-vec) (buf-write-jstr b7 p7 rt))
+           ((b8 !u8-vec) (buf-write-jstr b7 p7 rt drt))
            (p8 (fx+ p7 drt))
            ((b9 !u8-vec) (u8-vec-set b8 p8 93)))
       (buf-write-replaced (cdr repl) off is-ascii nil (fx+ p8 1) b9 tbl))))
@@ -2831,7 +2816,7 @@
     -1
     (let ((b0 (at s i)))
       (cond
-        ((fx< b0 128) (utf8-invalid-at s (find-first-non-ascii s (fx+ i 1) n) n))
+        ((fx< b0 128) (utf8-invalid-at s (bytes-find-non-ascii s (fx+ i 1)) n))
         ((and (fx>= b0 194) (fx<= b0 223))
          (if (and (fx< (fx+ i 1) n) (fx= (fxand (at s (fx+ i 1)) 192) 128))
            (utf8-invalid-at s (fx+ i 2) n)
@@ -2875,7 +2860,7 @@
 ;; Run analysis and serialize canonical JSON into an exact-sized u8-vec (or nil if cap-check fails).
 ;; Returns (exact-len . u8-vec-or-nil).
 (def- exact-md-style-u8 ((source str) (has-reveal bool) (rev-start i64) (rev-end i64) (max-cap i64)) -> (pair i64 any)
-  (let* ((first-na (if (fx> (len source) (exact-md-max-src-bytes)) 0 (find-first-non-ascii source 0 (len source))))
+  (let* ((first-na (if (fx> (len source) (exact-md-max-src-bytes)) 0 (bytes-find-non-ascii source 0)))
          (ok (exact-md-check-input source first-na has-reveal rev-start rev-end))
          (off (offsets-new source (if ok first-na 0)))
          (is-ascii (null (off-tbl off)))

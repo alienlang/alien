@@ -1663,11 +1663,17 @@ def xan_pure_builtin_p(op):
     else:
         return None
 
-# Return true if a symbol is any reserved special form, pure builtin, or impure builtin.
+# Reserve the native byte primitives without treating them as proved or exempting their range checks.
 def xan_reserved_op_p(sym_2):
     return al_or(
         xan_special_head_p(sym_2),
-        lambda: al_or(xan_pure_builtin_p(sym_2), lambda: xan_impure_op_p(sym_2))
+        lambda: al_or(
+            xan_pure_builtin_p(sym_2),
+            lambda: al_or(
+                xan_impure_op_p(sym_2),
+                lambda: (al_eq(sym_2, sym("bytes-find-non-ascii")) or al_eq(sym_2, sym("u8-vec-copy-str")))
+            )
+        )
     )
 
 # Module name validation & flattening

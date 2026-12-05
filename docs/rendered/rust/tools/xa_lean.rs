@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 1144 fns, 0 structs | 79 effectful]
+// [Alien pure view (rust) | 1145 fns, 0 structs | 79 effectful]
 // effects: sys-exec=5, spawn=1
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -914,6 +914,12 @@ pub fn xal_builtin_arity_problem(hd: Val, args: Val) -> Val {
             xal_arity_error_text(hd.to_string(), rng, n)
         }
     }
+}
+
+/// Reserve native byte primitives without admitting them to the Lean model (Alien strings can contain arbitrary bytes).
+// local
+fn xal_unmodeled_bytes_p(op: Symbol) -> bool {
+    (al_eq(op, sym("bytes-find-non-ascii")) || al_eq(op, sym("u8-vec-copy-str")))
 }
 
 /// Whitelists every pure Alien builtin that has a faithful definition in the Lean AVal prelude.
@@ -1872,6 +1878,8 @@ pub fn xal_check_expr_pure_loop(stk: Val, ctx: Val, allowed: Val, effects: Val, 
                     None,
                     concat("purity violation in ", ctx, ": pure code cannot call effectful function ", hd.to_string(), " (", effects.get(hd), ")")
                 )
+            } else if (al_truthy(xal_unmodeled_bytes_p(hd)) && (!bnd.contains_key(hd))) {
+                cons(None, concat("No Lean model for native byte primitive ", hd.to_string(), " in ", ctx))
             } else if (al_eq(hd, sym("ffi-callback")) && (!bnd.contains_key(hd))) {
                 cons(
                     None,
@@ -4840,7 +4848,9 @@ pub fn xal_modeled_name_conflict(names: Val) -> Val {
         None
     } else {
         let name = head(names);
-        if (al_truthy(xal_pure_builtin_p(name)) || al_truthy(xal_pure_special_p(name))) {
+        if (al_truthy(xal_pure_builtin_p(name)) ||
+            al_truthy(xal_pure_special_p(name)) ||
+            al_truthy(xal_unmodeled_bytes_p(name))) {
             name
         } else {
             xal_modeled_name_conflict(tail(names))

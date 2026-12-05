@@ -355,6 +355,8 @@ pub fn xa_be_x64_rt_variadic_p(rt_name: String) -> bool {
 pub fn xa_be_x64_rt_nogc_p(rt_name: String) -> bool {
     if (rt_name.len() < 6) {
         None
+    } else if (rt_name == "rt_w1d_in_nursery") {
+        true
     } else if ((al_at(rt_name, 3) == 98) && (al_at(rt_name, 4) == 95)) {
         match al_at(rt_name, 5) {
             98 => {
@@ -362,7 +364,10 @@ pub fn xa_be_x64_rt_nogc_p(rt_name: String) -> bool {
                     (rt_name == "rt_b_bytes_byte") ||
                     (
                         (rt_name == "rt_b_bytes_u32_at") ||
-                        ((rt_name == "rt_b_bytes_find_byte") || (rt_name == "rt_b_bytes_skip_ws"))
+                        (
+                            (rt_name == "rt_b_bytes_find_byte") ||
+                            ((rt_name == "rt_b_bytes_find_non_ascii") || (rt_name == "rt_b_bytes_skip_ws"))
+                        )
                     )
                 )
             }
@@ -621,6 +626,7 @@ pub fn xa_be_x64_rt_fixed_arity_b(rt_name: Val) -> Val {
                 (rt_name == "rt_b_bytes_u64_at") ||
                 (rt_name == "rt_b_bytes_i64_at") ||
                 (rt_name == "rt_b_bytes_skip_ws") ||
+                (rt_name == "rt_b_bytes_find_non_ascii") ||
                 (rt_name == "rt_b_bytes_scan_atom")) {
                 2
             } else if ((rt_name == "rt_b_bytes_patch_u32") ||

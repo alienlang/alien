@@ -223,10 +223,12 @@
 (def xa-be-x64-rt-nogc-p ((rt-name str)) -> bool
   (cond
     ((fx< (len rt-name) 6) nil)
+    ((equal rt-name "rt_w1d_in_nursery") t)
     ((and (fx= (char-code-at rt-name 3) 98) (fx= (char-code-at rt-name 4) 95))
      (case (char-code-at rt-name 5)
        (98 (or (equal rt-name "rt_b_bytes_byte") (equal rt-name "rt_b_bytes_u32_at")
-               (equal rt-name "rt_b_bytes_find_byte") (equal rt-name "rt_b_bytes_skip_ws")))
+               (equal rt-name "rt_b_bytes_find_byte") (equal rt-name "rt_b_bytes_find_non_ascii")
+               (equal rt-name "rt_b_bytes_skip_ws")))
        (99 (or (equal rt-name "rt_b_char_code") (equal rt-name "rt_b_char_code_at")))
        (101 (or (equal rt-name "rt_b_eq") (equal rt-name "rt_b_equal")))
        (102 (or (equal rt-name "rt_b_fx_add") (equal rt-name "rt_b_fx_sub")
@@ -293,6 +295,7 @@
                (equal rt-name "rt_b_bytes_u64") (equal rt-name "rt_b_bytes_concat")) 1)
           ((or (equal rt-name "rt_b_bytes_u32_at") (equal rt-name "rt_b_bytes_u64_at")
                (equal rt-name "rt_b_bytes_i64_at") (equal rt-name "rt_b_bytes_skip_ws")
+               (equal rt-name "rt_b_bytes_find_non_ascii")
                (equal rt-name "rt_b_bytes_scan_atom")) 2)
           ((or (equal rt-name "rt_b_bytes_patch_u32") (equal rt-name "rt_b_bytes_write_file")
                (equal rt-name "rt_b_bytes_find_byte")) 3)

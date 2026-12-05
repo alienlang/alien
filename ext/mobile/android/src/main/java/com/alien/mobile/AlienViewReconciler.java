@@ -510,6 +510,16 @@ public final class AlienViewReconciler {
                         throw new PatchValidationException("OP_DESTROY: cannot destroy active presentation root " + nodeId);
                     }
                     shadow.remove(nodeId);
+                    /* A later OP_CREATE of this patch may reuse the id for a NEW incarnation:
+                     * none of the destroyed incarnation's per-id Pass 1 evidence (paired
+                     * TEXT/TEXT_REV, scroll targets, list frame/window flags, rebase marks)
+                     * may vouch for it (Neon MEDIUM-1). */
+                    textFieldSawText.remove(nodeId);
+                    textFieldSawTextRev.remove(nodeId);
+                    scrollToTargets.remove(nodeId);
+                    listFrameHChanged.remove(nodeId);
+                    listWindowUpdated.remove(nodeId);
+                    rebasedLists.remove(nodeId);
                     ParsedOp op = new ParsedOp(opcode);
                     op.a = nodeId;
                     ops.add(op);
@@ -1034,6 +1044,15 @@ public final class AlienViewReconciler {
             rebasedLists, listWindowUpdated);
     }
 
+    /** Remove every queued op that targets nodeId (its incarnation was just destroyed). */
+    private static void dropOpsFor(List<ParsedOp> queued, long nodeId) {
+        for (java.util.Iterator<ParsedOp> it = queued.iterator(); it.hasNext(); ) {
+            if (it.next().a == nodeId) {
+                it.remove();
+            }
+        }
+    }
+
     /**
      * Pass 2: Apply a Pass-1-validated patch to the backend and publish shadow state.
      *
@@ -1072,6 +1091,10 @@ public final class AlienViewReconciler {
                     break;
                 case AmProtocol.OP_DESTROY:
                     backend.destroyView(op.a);
+                    /* Frame/window/scroll ops queued for the destroyed incarnation must
+                     * never replay onto a later incarnation of the same id (Neon MEDIUM-1). */
+                    dropOpsFor(frameOps, op.a);
+                    dropOpsFor(scrollOps, op.a);
                     break;
                 case AmProtocol.OP_MOVE_CHILD:
                     backend.moveChild(op.a, op.b, op.i0);
@@ -1105,11 +1128,17 @@ public final class AlienViewReconciler {
         }
 
         /* Step 3a: Apply non-lazy-row container/leaf frames FIRST so LAZY_LIST and SCROLL_VIEW
-         * containers have their candidate viewport widths/heights before setListWindow/scrollRestore. */
+         * containers have their candidate viewport widths/heights before setListWindow/scrollRestore.
+         * A frame, window, or scroll op whose node is absent from the final candidate tree targets
+         * a view that a later op of this same patch already destroyed (DESTROY runs in the first
+         * loop above), so it is skipped instead of reaching the backend with a dead id (R15 M-6). */
         List<ParsedOp> lazyRowFrameOps = new ArrayList<ParsedOp>();
         for (ParsedOp op : frameOps) {
             ShadowNode node = patch.nextShadowNodes.get(op.a);
-            ShadowNode parent = (node != null && node.parentId != 0L)
+            if (node == null) {
+                continue;
+            }
+            ShadowNode parent = (node.parentId != 0L)
                 ? patch.nextShadowNodes.get(node.parentId) : null;
             if (parent != null && parent.kind == AmProtocol.VIEW_LAZY_LIST) {
                 lazyRowFrameOps.add(op);
@@ -1120,13 +1149,19 @@ public final class AlienViewReconciler {
 
         /* Step 3b: Install scroll surfaces, restore offsets, and jump targets BEFORE row frame projection. */
         for (ParsedOp op : scrollOps) {
+            ShadowNode target = patch.nextShadowNodes.get(op.a);
+            if (target == null) {
+                continue; /* Destroyed later in this patch (R15 M-6). */
+            }
             if (op.opcode == AmProtocol.OP_LIST_WINDOW) {
-                ShadowNode listNode = patch.nextShadowNodes.get(op.a);
-                long baseY = (listNode != null) ? listNode.logicalBaseYQ4 : op.f;
-                long restoreY = (listNode != null) ? listNode.restoreScrollYQ4 : op.k;
-                long jumpSeq = (listNode != null) ? listNode.jumpSeq : op.m;
-                backend.setListWindow(op.a, op.b, op.c, op.i0, op.d, op.e, baseY, op.g,
-                    restoreY, op.h, jumpSeq);
+                if (target.kind != AmProtocol.VIEW_LAZY_LIST) {
+                    continue;
+                }
+                backend.setListWindow(op.a, op.b, op.c, op.i0, op.d, op.e, target.logicalBaseYQ4, op.g,
+                    target.restoreScrollYQ4, op.h, target.jumpSeq);
+            } else if (target.kind != AmProtocol.VIEW_LAZY_LIST
+                    && target.kind != AmProtocol.VIEW_SCROLL_VIEW) {
+                continue; /* Id re-created later in this patch as a non-scrolling kind. */
             } else if (op.opcode == AmProtocol.OP_SCROLL_TO) {
                 backend.scrollTo(op.a, op.b, op.c);
             } else if (op.opcode == AmProtocol.OP_SCROLL_RESTORE) {
@@ -1137,7 +1172,10 @@ public final class AlienViewReconciler {
         /* Step 4: Project frames for non-rebased LAZY_LIST child rows. */
         for (ParsedOp op : lazyRowFrameOps) {
             ShadowNode node = patch.nextShadowNodes.get(op.a);
-            ShadowNode parent = (node != null && node.parentId != 0L)
+            if (node == null) {
+                continue;
+            }
+            ShadowNode parent = (node.parentId != 0L)
                 ? patch.nextShadowNodes.get(node.parentId) : null;
             if (parent != null && parent.kind == AmProtocol.VIEW_LAZY_LIST) {
                 if (patch.rebasedLists.contains(parent.id)) {
