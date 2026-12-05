@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 127 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 140 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -108,6 +108,38 @@ def xa_ffi_c_ident_p(s):
     else:
         return None
 
+# Return the first internal linker namespace matched by a C symbol spelling, or nil.
+def xa_ffi_internal_sym_prefix(s, prefixes):
+    if (prefixes is None):
+        return None
+    else:
+        p = head(prefixes)
+        if ((al_len(s) >= al_len(p)) and al_equal(al_sub(s, 0, al_len(p)), p)):
+            return p
+        else:
+            return xa_ffi_internal_sym_prefix(s, tail(prefixes))
+
+# Keep foreign declarations distinct from backend/runtime symbols, including after target mangling.
+def xa_ffi_check_c_symbol_namespace(s):
+    p = xa_ffi_internal_sym_prefix(s, [
+        "__alien_",
+        "__xa_",
+        "rt_",
+        "xfn_",
+        "xclo_",
+        "xstr_",
+        "xsym_",
+        "xsymn_",
+        "xbig_",
+        "xbign_",
+        "xen_",
+        "xq_"
+    ])
+    if al_truthy(p):
+        raise RuntimeError(("FFI error: C symbol uses reserved internal prefix " + (p + (": " + s))))
+    else:
+        return True
+
 # Return true when `--lib-prefix` is empty or a valid C identifier.
 def xa_ffi_lib_prefix_valid_p(pfx):
     return ((True if al_num_eq(al_len(pfx), 0) else xa_ffi_c_ident_p(pfx)) if stringp(pfx) else None)
@@ -134,14 +166,13 @@ def xa_ffi_str_in_p(s, xs):
     else:
         return xa_ffi_str_in_p(s, tail(xs))
 
-# Normalize an FFI type token (symbol or string) to a lowercase string, or nil if invalid.
+# Normalize an FFI type token to its ABI spelling, including `int` as an alias for `i64`.
 def xa_ffi_type_tok(x):
-    if symbolp(x):
-        return string_downcase(str(x))
-    elif stringp(x):
-        return string_downcase(x)
+    ty = (string_downcase(str(x)) if symbolp(x) else (string_downcase(x) if stringp(x) else None))
+    if al_equal(ty, "int"):
+        return "i64"
     else:
-        return None
+        return ty
 
 # Return true when `ty` is in the closed atomic FFI parameter type subset (excludes `void` and `c-fn`).
 def xa_ffi_atomic_param_type_valid_p(ty):
@@ -349,6 +380,8 @@ def xa_ffi_parse_extern(form):
         raw_ret = nth(5, form)
         if ((symbolp(aname_sym) is None) or (aname_sym is None) or al_eq(aname_sym, True)):
             raise RuntimeError("FFI error: extern-c alien-name must be a non-reserved symbol")
+        elif al_equal(string_downcase(str(aname_sym)), "ffi-callback"):
+            raise RuntimeError("FFI error: extern-c alien-name ffi-callback is a reserved form")
         elif al_truthy((
             lambda low:
                 (al_bool((al_len(low) >= 5)) and al_equal(al_sub(low, 0, 5), "__xa_"))
@@ -365,6 +398,7 @@ def xa_ffi_parse_extern(form):
         elif al_truthy(xa_ffi_raw_c_fn_form_p(raw_ret)):
             raise RuntimeError(("FFI error in extern-c " + (str(aname_sym) + ": c-fn is not allowed as a return type in v2.0")))
         else:
+            _ns = xa_ffi_check_c_symbol_namespace(c_sym)
             ctx = ("extern-c " + str(aname_sym))
             params = xa_ffi_parse_params_loop_opts(raw_ps, None, None, ctx, True, None)
             rty = xa_ffi_type_tok(raw_ret)
@@ -398,6 +432,7 @@ def xa_ffi_parse_export(form):
         elif al_truthy(xa_ffi_raw_c_fn_form_p(raw_ret)):
             raise RuntimeError(("FFI error in export-c " + (c_sym + ": c-fn is not allowed as a return type in v2.0")))
         else:
+            _ns = xa_ffi_check_c_symbol_namespace(c_sym)
             ctx = ("export-c " + c_sym)
             params = xa_ffi_parse_params_loop_opts(raw_ps, None, None, ctx, None, None)
             rty = xa_ffi_type_tok(raw_ret)
@@ -520,6 +555,7 @@ def xa_ffi_validate_externs_loop(exts, isa, sym_pfx, tbl):
         ps = xa_ffi_ext_params(d)
         rty = xa_ffi_ext_ret(d)
         nsym = xa_ffi_norm_sym(sym_pfx, csym)
+        _ns = xa_ffi_check_c_symbol_namespace(nsym)
         _rok = xa_ffi_check_abi_regs(ps, isa, ("extern-c " + anm))
         hit = xa_sb_get_val(nsym, tbl)
         if (hit is None):
@@ -545,6 +581,25 @@ def xa_ffi_check_exp_params_loop(ffi_ps, norm_ps, raw_ps, idx, csym, afn):
         else:
             raise RuntimeError(("FFI error in export-c " + (csym + (": parameter " + (str(idx) + (" of " + (afn + (" is incompatible with FFI type " + fty))))))))
 
+# Detect optional-arity markers even when parsed as ordinary parameter names.
+def xa_ffi_optional_param_p(ps):
+    return (
+        (
+            True
+            if al_equal(string_downcase(str(head(ps))), "&optional")
+            else xa_ffi_optional_param_p(tail(ps))
+        )
+        if pairp(ps)
+        else None
+    )
+
+# Use scanner metadata to detect variadic functions even after &rest was normalized to a list parameter.
+def xa_ffi_fixed_target_p(afn, frec, stypes):
+    return (
+        al_bool((xa_sb_get((" ?rest:" + afn), stypes) is None)) and
+        al_bool((not al_truthy(xa_ffi_optional_param_p(nth(2, frec)))))
+    )
+
 # Validate all `(export-c ...)` declarations against target functions, ABI limits, and linker symbol uniqueness.
 def xa_ffi_validate_exports_loop(exps, mod, isa, sym_pfx, funs, ftypes, stypes, utbl, tbl):
     if (exps is None):
@@ -556,6 +611,7 @@ def xa_ffi_validate_exports_loop(exps, mod, isa, sym_pfx, funs, ftypes, stypes, 
         ps = xa_ffi_exp_params(d)
         rty = xa_ffi_exp_ret(d)
         nsym = xa_ffi_norm_sym(sym_pfx, csym)
+        _ns = xa_ffi_check_c_symbol_namespace(nsym)
         _rok = xa_ffi_check_abi_regs(ps, isa, ("export-c " + csym))
         hit = xa_sb_get_val(nsym, tbl)
         if (not (hit is None)):
@@ -564,6 +620,8 @@ def xa_ffi_validate_exports_loop(exps, mod, isa, sym_pfx, funs, ftypes, stypes, 
             frec = xa_sb_get_val(afn, funs)
             if (frec is None):
                 raise RuntimeError(("FFI error in export-c " + (csym + (": undefined target function " + afn))))
+            elif (not al_truthy(xa_ffi_fixed_target_p(afn, frec, stypes))):
+                raise RuntimeError(("FFI error in export-c " + (csym + (": target must have fixed arity (no &rest or &optional): " + afn))))
             elif ((not (xa_sb_get_val((" ?gfntp:" + afn), stypes) is None)) or
                 (not (xa_sb_get_val((" ?gfneff:" + afn), stypes) is None))):
                 raise RuntimeError(("FFI error in export-c " + (csym + (": target function " + (afn + " cannot be generic")))))
@@ -954,6 +1012,8 @@ def xa_ffi_validate_callbacks_loop(cbs, mod, isa, funs, ftypes, stypes, utbl):
         frec = xa_sb_get_val(afn, funs)
         if (frec is None):
             raise RuntimeError(("FFI error in ffi-callback: target must be a defined top-level def function: " + afn))
+        elif (not al_truthy(xa_ffi_fixed_target_p(afn, frec, stypes))):
+            raise RuntimeError(("FFI error in ffi-callback: target must have fixed arity (no &rest or &optional): " + afn))
         elif ((not (xa_sb_get_val((" ?gfntp:" + afn), stypes) is None)) or
             (not (xa_sb_get_val((" ?gfneff:" + afn), stypes) is None))):
             raise RuntimeError(("FFI error in ffi-callback: target function " + (afn + " cannot be generic")))
@@ -979,19 +1039,69 @@ def xa_ffi_validate_callbacks_loop(cbs, mod, isa, funs, ftypes, stypes, utbl):
             else:
                 return xa_ffi_validate_callbacks_loop(tail(cbs), mod, isa, funs, ftypes, stypes, utbl)
 
-# Build a lookup map from `extern-c` Alien function name to its parsed parameter list.
+# Find callback-typed parameters that require static call-site verification.
+def xa_ffi_has_c_fn_param_p(ps):
+    return (
+        al_or(xa_ffi_c_fn_ty_p(tail(head(ps))), lambda: xa_ffi_has_c_fn_param_p(tail(ps)))
+        if pairp(ps)
+        else None
+    )
+
+# Map extern-c names with c-fn parameters to their complete parameter lists.
 def xa_ffi_extern_params_map_loop(exts, tbl):
     if (exts is None):
         return tbl
     else:
         d = head(exts)
-        return xa_ffi_extern_params_map_loop(tail(exts), map_put(tbl, xa_ffi_ext_alien_name(d), xa_ffi_ext_params(d)))
+        ps = xa_ffi_ext_params(d)
+        return xa_ffi_extern_params_map_loop(tail(exts), (map_put(tbl, xa_ffi_ext_alien_name(d), ps) if al_truthy(xa_ffi_has_c_fn_param_p(ps)) else tbl))
 
 # Raise the standard callback signature mismatch error for parameter `idx` of extern-c `ext-name`.
 def xa_ffi_cb_mismatch_err(ext_name, idx, cb, exp_ps, exp_rty):
     raise RuntimeError(("FFI error in call to extern-c " + (ext_name + (" parameter " + (str(idx) + (": ffi-callback signature mismatch (got " + (xa_ffi_sig_type_key(nth(2, cb), nth(3, cb)) + (", expected " + (xa_ffi_sig_type_key(exp_ps, exp_rty) + ")")))))))))
 
-# Check one `extern-c` call's arguments against any `(c-fn ...)` parameter types; `cb-env` maps locals to a callback or `t`.
+# Collect the possible result expressions of a cond with an unshadowed final `t` clause.
+def xa_ffi_cb_cond_results(cls, env, acc):
+    if ((cls is None) or (not pairp(head(cls)))):
+        return None
+    else:
+        cl = head(cls)
+        res = xa_ffi_last_elem(cl)
+        out = cons(res, acc)
+        if (tail(cls) is None):
+            if (al_eq(head(cl), True) and (not ("t" in env))):
+                return out
+            else:
+                return None
+        else:
+            return xa_ffi_cb_cond_results(tail(cls), env, out)
+
+# Prove every possible result has one known callback ABI; nil means this flow cannot be checked.
+def xa_ffi_cb_prove_loop(stk, env, proven):
+    if (stk is None):
+        return proven
+    else:
+        e = head(stk)
+        rem = tail(stk)
+        cb = (xa_ffi_cb_decode(e) if al_truthy(xa_ffi_cb_canon_p(e)) else (env.get(str(e)) if (symbolp(e) and (not (e is None)) and (str(e) in env)) else None))
+        if pairp(cb):
+            if ((proven is None) or
+                al_truthy(xa_ffi_sigs_equal_p(nth(2, cb), nth(3, cb), nth(2, proven), nth(3, proven)))):
+                return xa_ffi_cb_prove_loop(rem, env, cb)
+            else:
+                return None
+        elif (pairp(e) and al_eq(head(e), sym("if")) and al_num_eq(xa_ffi_list_len(e), 4)):
+            return xa_ffi_cb_prove_loop(cons(nth(2, e), cons(nth(3, e), rem)), env, proven)
+        elif (pairp(e) and al_eq(head(e), sym("cond"))):
+            rs = xa_ffi_cb_cond_results(tail(e), env, None)
+            if al_truthy(rs):
+                return xa_ffi_cb_prove_loop(xa_rev_prepend(rs, rem), env, proven)
+            else:
+                return None
+        else:
+            return None
+
+# Require a proven callback ABI at each c-fn parameter, not merely an integer address.
 def xa_ffi_check_ext_call_args(ext_name, args, params, idx, cb_env):
     if ((args is None) or (params is None)):
         return True
@@ -1001,50 +1111,36 @@ def xa_ffi_check_ext_call_args(ext_name, args, params, idx, cb_env):
         if al_truthy(xa_ffi_c_fn_ty_p(fty)):
             exp_ps = xa_ffi_c_fn_params(fty)
             exp_rty = xa_ffi_c_fn_ret(fty)
-            local = (
-                cb_env.get(str(arg))
-                if (symbolp(arg) and (not (arg is None)) and (str(arg) in cb_env))
-                else None
-            )
+            cb = xa_ffi_cb_prove_loop([arg], cb_env, None)
             if (al_truthy(xa_ffi_head_is_p(arg, sym("lambda"))) or al_truthy(xa_ffi_head_is_p(arg, sym("fn")))):
                 raise RuntimeError(("FFI error in call to extern-c " + (ext_name + (" parameter " + (str(idx) + ": lambda/closure cannot be passed as c-fn callback; use (ffi-callback top-level-fn ...)")))))
-            elif al_truthy(xa_ffi_cb_canon_p(arg)):
-                cb = xa_ffi_cb_decode(arg)
-                if al_truthy(xa_ffi_sigs_equal_p(nth(2, cb), nth(3, cb), exp_ps, exp_rty)):
-                    return xa_ffi_check_ext_call_args(ext_name, tail(args), tail(params), al_wrap((idx + 1)), cb_env)
-                else:
-                    return xa_ffi_cb_mismatch_err(ext_name, idx, cb, exp_ps, exp_rty)
-            elif pairp(local):
-                if al_truthy(xa_ffi_sigs_equal_p(nth(2, local), nth(3, local), exp_ps, exp_rty)):
-                    return xa_ffi_check_ext_call_args(ext_name, tail(args), tail(params), al_wrap((idx + 1)), cb_env)
-                else:
-                    return xa_ffi_cb_mismatch_err(ext_name, idx, local, exp_ps, exp_rty)
+            elif (cb is None):
+                raise RuntimeError(("FFI error in call to extern-c " + (ext_name + (" parameter " + (str(idx) + ": ffi-callback passed to c-fn parameter must be statically known on every path")))))
+            elif (not al_truthy(xa_ffi_sigs_equal_p(nth(2, cb), nth(3, cb), exp_ps, exp_rty))):
+                return xa_ffi_cb_mismatch_err(ext_name, idx, cb, exp_ps, exp_rty)
             else:
                 return xa_ffi_check_ext_call_args(ext_name, tail(args), tail(params), al_wrap((idx + 1)), cb_env)
         else:
             return xa_ffi_check_ext_call_args(ext_name, tail(args), tail(params), al_wrap((idx + 1)), cb_env)
 
-# Extend `cb-env` with `let`/`let*` binders: callback-valued RHSs map to their descriptor, other binders map to `t`.
-def xa_ffi_cb_env_bind_loop(bnds, cur_env, orig_env, seq_p):
+# Pair each initializer with its actual lexical scope and record proven, immutable callback aliases.
+def xa_ffi_cb_env_bind_loop(bnds, cur_env, orig_env, seq_p, stk):
     if (pairp(bnds) is None):
-        return cur_env
+        return cons(cur_env, stk)
     else:
         b = head(bnds)
         if (pairp(b) and symbolp(head(b)) and (not (head(b) is None)) and pairp(tail(b))):
             vn = str(head(b))
             rhs = xa_ffi_last_elem(b)
             lookup_env = (cur_env if al_truthy(seq_p) else orig_env)
-            rloc = (
-                lookup_env.get(str(rhs))
-                if (symbolp(rhs) and (not (rhs is None)) and (str(rhs) in lookup_env))
-                else None
-            )
-            nenv = (map_put(cur_env, vn, xa_ffi_cb_decode(rhs)) if al_truthy(xa_ffi_cb_canon_p(rhs)) else (map_put(cur_env, vn, rloc) if pairp(rloc) else map_put(cur_env, vn, True)))
-            return xa_ffi_cb_env_bind_loop(tail(bnds), nenv, orig_env, seq_p)
+            mutated = cur_env.get(sym("ffi-mutated"))
+            cb = (None if al_truthy(xa_avl_get(vn, mutated)) else xa_ffi_cb_prove_loop([rhs], lookup_env, None))
+            nenv = map_put(cur_env, vn, (cb if al_truthy(cb) else True))
+            return xa_ffi_cb_env_bind_loop(tail(bnds), nenv, orig_env, seq_p, cons(cons(rhs, lookup_env), stk))
         elif (symbolp(b) and (not (b is None))):
-            return xa_ffi_cb_env_bind_loop(tail(bnds), map_put(cur_env, str(b), True), orig_env, seq_p)
+            return xa_ffi_cb_env_bind_loop(tail(bnds), map_put(cur_env, str(b), True), orig_env, seq_p, stk)
         else:
-            return xa_ffi_cb_env_bind_loop(tail(bnds), cur_env, orig_env, seq_p)
+            return xa_ffi_cb_env_bind_loop(tail(bnds), cur_env, orig_env, seq_p, stk)
 
 # Mark every symbol bound by a lambda/def/mv-let parameter list as a plain (non-callback) local in `env`.
 def xa_ffi_cb_env_unbind_params(ps, env):
@@ -1086,7 +1182,10 @@ def xa_ffi_check_cb_calls_loop(stk, ext_map):
         cb_env = tail(item)
         rem = tail(stk)
         if (pairp(e) is None):
-            return xa_ffi_check_cb_calls_loop(rem, ext_map)
+            if (symbolp(e) and (not (e is None)) and (str(e) in ext_map) and (not (str(e) in cb_env))):
+                raise RuntimeError(("FFI error: extern-c with c-fn parameters requires a direct call: " + str(e)))
+            else:
+                return xa_ffi_check_cb_calls_loop(rem, ext_map)
         else:
             hd = head(e)
             args = tail(e)
@@ -1101,14 +1200,13 @@ def xa_ffi_check_cb_calls_loop(stk, ext_map):
                     return xa_ffi_check_cb_calls_loop(rem, ext_map)
                 elif (al_equal(hn, "case") and pairp(args)):
                     return xa_ffi_check_cb_calls_loop(cons(cons(head(args), cb_env), xa_ffi_push_case_bodies(tail(args), cb_env, rem)), ext_map)
-                elif ((al_equal(hn, "let") or al_equal(hn, "let*")) and
+                elif al_equal(hn, "cond"):
+                    return xa_ffi_check_cb_calls_loop(xa_ffi_push_env_exprs(xa_leaf_cond_push(args, None), cb_env, rem), ext_map)
+                elif ((al_equal(hn, "let") or al_equal(hn, "let*") or al_equal(hn, "par-let")) and
                     pairp(args) and
                     al_truthy(xa_ffi_list_len_ok_p(head(args)))):
-                    bnds = head(args)
-                    body = tail(args)
-                    nenv = xa_ffi_cb_env_bind_loop(bnds, cb_env, cb_env, al_equal(hn, "let*"))
-                    s1 = xa_ffi_push_env_exprs(body, nenv, rem)
-                    return xa_ffi_check_cb_calls_loop(xa_ffi_push_env_exprs(xa_ffi_bnd_rhss(bnds, None), (nenv if al_equal(hn, "let*") else cb_env), s1), ext_map)
+                    bound = xa_ffi_cb_env_bind_loop(head(args), cb_env, cb_env, al_equal(hn, "let*"), rem)
+                    return xa_ffi_check_cb_calls_loop(xa_ffi_push_env_exprs(tail(args), head(bound), tail(bound)), ext_map)
                 elif (al_equal(hn, "lambda") and pairp(args)):
                     return xa_ffi_check_cb_calls_loop(xa_ffi_push_env_exprs(tail(args), xa_ffi_cb_env_unbind_params(head(args), cb_env), rem), ext_map)
                 elif (al_equal(hn, "mv-let") and pairp(args) and pairp(tail(args))):
@@ -1116,22 +1214,11 @@ def xa_ffi_check_cb_calls_loop(stk, ext_map):
                         cons(nth(1, args), cb_env),
                         xa_ffi_push_env_exprs(tail(tail(args)), xa_ffi_cb_env_unbind_params(head(args), cb_env), rem)
                     ), ext_map)
-                elif (str(hd) in ext_map):
+                elif ((str(hd) in ext_map) and (not (str(hd) in cb_env))):
                     _ok = xa_ffi_check_ext_call_args(str(hd), args, ext_map.get(str(hd)), 0, cb_env)
                     return xa_ffi_check_cb_calls_loop(xa_ffi_push_env_exprs(args, cb_env, rem), ext_map)
                 else:
                     return xa_ffi_check_cb_calls_loop(xa_ffi_push_env_exprs(args, cb_env, rem), ext_map)
-
-# Collect the RHS expressions of a `let`/`let*` binding list (skipping malformed binders).
-def xa_ffi_bnd_rhss(bnds, acc):
-    if (pairp(bnds) is None):
-        return reverse(acc)
-    else:
-        b = head(bnds)
-        if (pairp(b) and pairp(tail(b))):
-            return xa_ffi_bnd_rhss(tail(bnds), cons(xa_ffi_last_elem(b), acc))
-        else:
-            return xa_ffi_bnd_rhss(tail(bnds), acc)
 
 # Push the body expressions (never the keys) of every `case` clause onto the checker worklist.
 def xa_ffi_push_case_bodies(cls, cb_env, stk):
@@ -1155,8 +1242,23 @@ def xa_ffi_cmod_env_items_loop(names, funs, acc):
             return xa_ffi_cmod_env_items_loop(tail(names), funs, acc)
         else:
             frec = tail(hit)
-            env0 = xa_ffi_cb_env_unbind_params(nth(2, frec), {})
-            return xa_ffi_cmod_env_items_loop(tail(names), funs, xa_ffi_push_env_exprs(nth(3, frec), env0, acc))
+            body = nth(3, frec)
+            env0 = xa_ffi_cb_env_unbind_params(nth(2, frec), xa_ffi_cb_body_env(body))
+            return xa_ffi_cmod_env_items_loop(tail(names), funs, xa_ffi_push_env_exprs(body, env0, acc))
+
+# Conservatively forget aliases of any names assigned within the same function or top-level body.
+def xa_ffi_cb_body_env(body):
+    return map_put({}, sym("ffi-mutated"), xa_typ_scan_mset_loop(body, None))
+
+# Check all functions and top-level expressions when callbacks or typed externs require analysis.
+def xa_ffi_check_callback_call_sites(mod, exts, cbs):
+    ext_map = xa_ffi_extern_params_map_loop(exts, {})
+    if ((cbs is None) and al_num_eq(al_len(ext_map), 0)):
+        return True
+    else:
+        tops = xa_cmod_xcmtops(mod)
+        fitems = xa_ffi_cmod_env_items_loop(xa_cmod_xcmfunord(mod), xa_cmod_xcmfuns(mod), None)
+        return xa_ffi_check_cb_calls_loop(xa_ffi_push_env_exprs(tops, xa_ffi_cb_body_env(tops), fitems), ext_map)
 
 # Return the last element of non-empty proper list `xs` (the RHS of a plain or typed `let` binding).
 def xa_ffi_last_elem(xs):
@@ -1165,12 +1267,18 @@ def xa_ffi_last_elem(xs):
     else:
         return xa_ffi_last_elem(tail(xs))
 
-# Pre-tree-shaking callback gate: validate every `ffi-callback` target and every `c-fn` call-site signature in all
-# functions (dead code included), so diagnostics never depend on `--shake`; affine checks run later in `xa-ffi-validate-mod`.
+# Reject callbacks outside object mode and check targets and call sites before dead code can be removed.
 def xa_ffi_check_callbacks_early(mod):
     cbs = head(xa_ffi_collect_callbacks_full(mod))
+    ffi = xa_cmod_ffi(mod)
+    exts = (head(ffi) if pairp(ffi) else None)
     if (cbs is None):
-        return True
+        if (exts is None):
+            return True
+        else:
+            return xa_ffi_check_callback_call_sites(mod, exts, None)
+    elif (not al_truthy(xa_cmod_out_obj_p(mod))):
+        raise RuntimeError("FFI error: ffi-callback requires --out-obj <path.o>")
     else:
         td = xa_cmod_target_desc(mod)
         isa = (None if (td is None) else xa_tgt_isa(td))
@@ -1178,11 +1286,7 @@ def xa_ffi_check_callbacks_early(mod):
         ftypes = (None if (tt is None) else head(tt))
         stypes = (None if (tt is None) else head(tail(tt)))
         _v = xa_ffi_validate_callbacks_loop(cbs, mod, isa, xa_cmod_xcmfuns(mod), ftypes, stypes, None)
-        ffi = xa_cmod_ffi(mod)
-        exts = (head(ffi) if pairp(ffi) else None)
-        ext_map = xa_ffi_extern_params_map_loop(exts, {})
-        fitems = xa_ffi_cmod_env_items_loop(xa_cmod_xcmfunord(mod), xa_cmod_xcmfuns(mod), None)
-        return xa_ffi_check_cb_calls_loop(xa_ffi_push_env_exprs(xa_cmod_xcmtops(mod), {}, fitems), ext_map)
+        return xa_ffi_check_callback_call_sites(mod, exts, cbs)
 
 # Run full §2.1, §3.3, and §6 static validation for FFI declarations, callbacks, `--lib-prefix`, target-denied caps, and `--out-elf` gates.
 def xa_ffi_validate_mod(mod):
@@ -1232,13 +1336,7 @@ def xa_ffi_validate_mod(mod):
             _t5 = (
                 True
                 if ((exts is None) and (cbs is None))
-                else (
-                    lambda ext_map:
-                        (
-                            lambda fitems:
-                                xa_ffi_check_cb_calls_loop(xa_ffi_push_env_exprs(xa_cmod_xcmtops(mod), {}, fitems), ext_map)
-                        )(xa_ffi_cmod_env_items_loop(xa_cmod_xcmfunord(mod), xa_cmod_xcmfuns(mod), None))
-                )(xa_ffi_extern_params_map_loop(exts, {}))
+                else xa_ffi_check_callback_call_sites(mod, exts, cbs)
             )
             return mod
 
@@ -1306,7 +1404,7 @@ def xa_ffi_type_to_c99(ty):
     else:
         raise RuntimeError(("FFI error: unknown FFI type for C99 header: " + str(ty)))
 
-# Test whether `s` is a C99 or C++ keyword that cannot be used bare as a parameter name in a header.
+# Recognize C/C++ keywords, predefined tokens and names supplied by the header's standard includes.
 def xa_ffi_c_keyword_p(s):
     return xa_ffi_str_in_p(s, [
         "auto",
@@ -1362,8 +1460,105 @@ def xa_ffi_c_keyword_p(s):
         "catch",
         "throw",
         "using",
-        "nullptr"
+        "nullptr",
+        "alignas",
+        "alignof",
+        "and",
+        "and_eq",
+        "asm",
+        "bitand",
+        "bitor",
+        "char8_t",
+        "char16_t",
+        "char32_t",
+        "compl",
+        "concept",
+        "consteval",
+        "constexpr",
+        "constinit",
+        "const_cast",
+        "co_await",
+        "co_return",
+        "co_yield",
+        "decltype",
+        "dynamic_cast",
+        "explicit",
+        "export",
+        "friend",
+        "mutable",
+        "noexcept",
+        "not",
+        "not_eq",
+        "or",
+        "or_eq",
+        "reinterpret_cast",
+        "requires",
+        "static_assert",
+        "static_cast",
+        "thread_local",
+        "typeid",
+        "wchar_t",
+        "xor",
+        "xor_eq",
+        "NULL",
+        "offsetof",
+        "max_align_t",
+        "ptrdiff_t",
+        "size_t",
+        "nullptr_t",
+        "intptr_t",
+        "uintptr_t",
+        "intmax_t",
+        "uintmax_t",
+        "rsize_t"
     ])
+
+# Recognize stdint typedef families without blocking unrelated private identifiers ending in `_t`.
+def xa_ffi_c_stdint_name_p(s):
+    p = xa_ffi_internal_sym_prefix(s, ["uint_fast", "int_fast", "uint_least", "int_least", "uint", "int"])
+    return (
+        xa_ffi_str_in_p(al_sub(s, al_len(p), al_len(s)), ["8_t", "16_t", "32_t", "64_t"])
+        if al_truthy(p)
+        else None
+    )
+
+# Reject implementation-reserved names and standard header macros that could change a declaration.
+def xa_ffi_c_header_reserved_p(s):
+    return (
+        True
+        if al_num_eq(al_at(s, 0), 95)
+        else al_or(
+            xa_ffi_c_keyword_p(s),
+            lambda: al_or(
+                xa_ffi_c_stdint_name_p(s),
+                lambda: xa_ffi_internal_sym_prefix(s, [
+                    "ALIEN_FFI_",
+                    "INT8_",
+                    "INT16_",
+                    "INT32_",
+                    "INT64_",
+                    "UINT8_",
+                    "UINT16_",
+                    "UINT32_",
+                    "UINT64_",
+                    "INT_LEAST",
+                    "UINT_LEAST",
+                    "INT_FAST",
+                    "UINT_FAST",
+                    "INTPTR_",
+                    "UINTPTR_",
+                    "INTMAX_",
+                    "UINTMAX_",
+                    "PTRDIFF_",
+                    "SIG_ATOMIC_",
+                    "SIZE_",
+                    "RSIZE_",
+                    "WCHAR_",
+                    "WINT_"
+                ])
+            )
+        )
+    )
 
 # Replace non-C-identifier characters in parameter name `s` with `_` for clean C99/C++ prototypes.
 def xa_ffi_sanitize_param_loop(s, i, n, acc):
@@ -1382,7 +1577,7 @@ def xa_ffi_c_param_name(raw, idx):
         else ("arg" + str(idx))
     )
     s1 = (s0 if al_truthy(xa_ffi_c_ident_start_p(al_at(s0, 0))) else ("p_" + s0))
-    if al_truthy(xa_ffi_c_keyword_p(s1)):
+    if al_truthy(xa_ffi_c_header_reserved_p(s1)):
         return ("p_" + s1)
     else:
         return s1
@@ -1446,8 +1641,16 @@ def xa_ffi_c99_params_loop_cb(ps, idx, seen, cb_map, acc):
 def xa_ffi_c99_params_loop(ps, idx, seen, acc):
     return xa_ffi_c99_params_loop_cb(ps, idx, seen, None, acc)
 
+# Generate a numbered callback typedef identifier, leaving user-exported names available unchanged.
+def xa_ffi_next_cb_typedef(pfx, idx, exports):
+    nm = (pfx + ("cb_" + (str(idx) + "_t")))
+    if (nm in exports):
+        return xa_ffi_next_cb_typedef(pfx, al_wrap((idx + 1)), exports)
+    else:
+        return cons(nm, al_wrap((idx + 1)))
+
 # Collect structurally deduplicated C99 callback `typedef`s from one parameter list into `(cb-map idx lines-rev)`.
-def xa_ffi_collect_cb_typedefs_params(ps, pfx, cb_map, idx, lines_rev):
+def xa_ffi_collect_cb_typedefs_params(ps, pfx, cb_map, idx, lines_rev, exports):
     if (ps is None):
         return [cb_map, idx, lines_rev]
     else:
@@ -1457,9 +1660,10 @@ def xa_ffi_collect_cb_typedefs_params(ps, pfx, cb_map, idx, lines_rev):
             crty = xa_ffi_c_fn_ret(ty)
             key = xa_ffi_sig_type_key(cps, crty)
             if (key in cb_map):
-                return xa_ffi_collect_cb_typedefs_params(tail(ps), pfx, cb_map, idx, lines_rev)
+                return xa_ffi_collect_cb_typedefs_params(tail(ps), pfx, cb_map, idx, lines_rev, exports)
             else:
-                td_name = (pfx + ("cb_" + (str(idx) + "_t")))
+                td = xa_ffi_next_cb_typedef(pfx, idx, exports)
+                td_name = head(td)
                 ret_c = xa_ffi_type_to_c99(crty)
                 ps_c = xa_ffi_c99_params_loop(cps, 0, {}, "")
                 sep = (
@@ -1468,19 +1672,19 @@ def xa_ffi_collect_cb_typedefs_params(ps, pfx, cb_map, idx, lines_rev):
                     else " "
                 )
                 line = ("typedef " + (ret_c + (sep + ("(*" + (td_name + (")(" + (ps_c + ");\n")))))))
-                return xa_ffi_collect_cb_typedefs_params(tail(ps), pfx, map_put(cb_map, key, td_name), al_wrap((idx + 1)), cons(line, lines_rev))
+                return xa_ffi_collect_cb_typedefs_params(tail(ps), pfx, map_put(cb_map, key, td_name), tail(td), cons(line, lines_rev), exports)
         else:
-            return xa_ffi_collect_cb_typedefs_params(tail(ps), pfx, cb_map, idx, lines_rev)
+            return xa_ffi_collect_cb_typedefs_params(tail(ps), pfx, cb_map, idx, lines_rev, exports)
 
 # Collect structurally deduplicated C99 callback `typedef`s across a list of `extern-c` or `export-c` declarations.
-def xa_ffi_collect_cb_typedefs_decls(decls, pfx, cb_map, idx, lines_rev):
+def xa_ffi_collect_cb_typedefs_decls(decls, pfx, cb_map, idx, lines_rev, exports):
     if (decls is None):
         return [cb_map, idx, lines_rev]
     else:
         d = head(decls)
         ps = nth(3, d)
-        res = xa_ffi_collect_cb_typedefs_params(ps, pfx, cb_map, idx, lines_rev)
-        return xa_ffi_collect_cb_typedefs_decls(tail(decls), pfx, nth(0, res), nth(1, res), nth(2, res))
+        res = xa_ffi_collect_cb_typedefs_params(ps, pfx, cb_map, idx, lines_rev, exports)
+        return xa_ffi_collect_cb_typedefs_decls(tail(decls), pfx, nth(0, res), nth(1, res), nth(2, res), exports)
 
 # Format all `(export-c ...)` entries into C99 function prototype lines, using `cb-map` for any callback typedefs.
 def xa_ffi_emit_exports_loop_cb(exps, cb_map, acc):
@@ -1507,6 +1711,17 @@ def xa_ffi_join_strs(xs, acc):
     else:
         return xa_ffi_join_strs(tail(xs), (acc + head(xs)))
 
+# Record public C export names and reject names that cannot be spelled unchanged in a portable header.
+def xa_ffi_header_export_names(exports, seen):
+    if (exports is None):
+        return seen
+    else:
+        nm = xa_ffi_exp_c_sym(head(exports))
+        if al_truthy(xa_ffi_c_header_reserved_p(nm)):
+            raise RuntimeError(("FFI error: cannot emit header for reserved C/C++ export name: " + nm))
+        else:
+            return xa_ffi_header_export_names(tail(exports), map_put(seen, nm, True))
+
 # Emit a deterministic, C99/C++-compatible header with deduplicated callback typedefs, lifecycle exports, and user exports.
 def xa_ffi_emit_header_ext(exports, externs, lib_pfx):
     pfx = ("" if (lib_pfx is None) else lib_pfx)
@@ -1518,8 +1733,9 @@ def xa_ffi_emit_header_ext(exports, externs, lib_pfx):
             if (al_len(pfx) > 0)
             else "ALIEN_FFI_EXPORTS_H"
         )
-        cb_r1 = xa_ffi_collect_cb_typedefs_decls(externs, pfx, {}, 0, None)
-        cb_r2 = xa_ffi_collect_cb_typedefs_decls(exports, pfx, nth(0, cb_r1), nth(1, cb_r1), nth(2, cb_r1))
+        export_names = xa_ffi_header_export_names(exports, {})
+        cb_r1 = xa_ffi_collect_cb_typedefs_decls(externs, pfx, {}, 0, None, export_names)
+        cb_r2 = xa_ffi_collect_cb_typedefs_decls(exports, pfx, nth(0, cb_r1), nth(1, cb_r1), nth(2, cb_r1), export_names)
         cb_map = nth(0, cb_r2)
         cb_lines = reverse(nth(2, cb_r2))
         cb_sec = (
@@ -1680,12 +1896,52 @@ def xa_ffi_classify_args(params, td, nfixed):
     else:
         return xa_ffi_classify_indep8_loop(params, 0, 0, 0, 0, 8, None)
 
+# Clang's modulemap lexer retains escapes in header names; reject ambiguous path bytes rather than changing the lookup path.
+def xa_ffi_modulemap_path_safe_p(path, i, n):
+    if (i >= n):
+        return True
+    else:
+        c = al_at(path, i)
+        return (
+            (
+                (
+                    (xa_ffi_modulemap_path_safe_p(path, al_wrap((i + 1)), n) if (not al_num_eq(c, 92)) else None)
+                    if (not al_num_eq(c, 34))
+                    else None
+                )
+                if (not al_num_eq(c, 127))
+                else None
+            )
+            if (c >= 32)
+            else None
+        )
+
 # Emit a validated Clang/Swift `module.modulemap` referencing `hdr-file` for module `mod-name`.
 def xa_ffi_emit_modulemap(mod_name, hdr_file):
-    if (xa_ffi_c_ident_p(mod_name) is None):
+    if ((not al_truthy(xa_ffi_c_ident_p(mod_name))) or
+        al_truthy(xa_ffi_str_in_p(mod_name, [
+            "module",
+            "explicit",
+            "framework",
+            "extern",
+            "export",
+            "export_as",
+            "use",
+            "requires",
+            "header",
+            "umbrella",
+            "textual",
+            "private",
+            "exclude",
+            "link",
+            "config_macros",
+            "conflict"
+        ]))):
         raise RuntimeError(("FFI error: invalid modulemap module name: " + str(mod_name)))
     elif ((stringp(hdr_file) is None) or al_num_eq(al_len(hdr_file), 0)):
         raise RuntimeError("FFI error: modulemap header path must be a non-empty string")
+    elif (not al_truthy(xa_ffi_modulemap_path_safe_p(hdr_file, 0, al_len(hdr_file)))):
+        raise RuntimeError("FFI error: modulemap header path cannot contain quotes, backslashes, or control bytes")
     else:
         return ("module " + (mod_name + (" {\n  header \"" + (hdr_file + "\"\n  export *\n}\n"))))
 
