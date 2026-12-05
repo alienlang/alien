@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 422 fns, 12 structs | 63 effectful]
+// [Alien pure view (js) | 423 fns, 12 structs | 64 effectful]
 // effects: spawn=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -80,7 +80,7 @@ const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigI
 
 // module acr_tls
 
-// export: tlsconnection, acr-tls-self-check, x25519-scalarmult, x25519-base, chacha20-block, chacha20-encrypt, poly1305-mac, aead-encrypt, aead-decrypt, aes128-gcm-encrypt, aes128-gcm-decrypt, hkdf-extract, hkdf-expand, hkdf-expand-label, derive-secret, ed25519-sign, ed25519-verify, sha512, ecdsa-p256-verify, ecdsa-p256-sign, ecdsa-p256-public-key, rsa-pss-sha256-verify, rsa-pkcs1-sha256-verify, acr-tls-hostname-match, acr-tls-parse-pem, acr-tls-load-system-ca, acr-tls-parse-ec-key, acr-tls-self-signed-cert, acr-tls-cert-pubkey, acr-tls-connect, acr-tls-connect-pinned, acr-tls-connect-ca, acr-tls-connect-opts, acr-tls-accept, acr-tls-accept-opts, acr-tls-accept-fd, acr-tls-read, acr-tls-write, acr-tls-close, tlsservercfg, acr-tls-server-cfg-opts, acr-tls-accept-fd-opts, acr-tls-key-update, acr-tls-update-owed, acr-tls-cipher, acr-tls-alpn, acr-tls-peer-cert, acr-https-start, acr-https-port, acr-https-stop, acr-https-get, acr-https-get-pinned, acr-https-get-ca, acr-https-request, acr-https-request-pinned, acr-https-request-ca
+// export: tlsconnection, acr-tls-self-check, x25519-scalarmult, x25519-base, chacha20-block, chacha20-encrypt, poly1305-mac, aead-encrypt, aead-decrypt, aes128-gcm-encrypt, aes128-gcm-decrypt, hkdf-extract, hkdf-expand, hkdf-expand-label, derive-secret, ed25519-sign, ed25519-verify, sha512, ecdsa-p256-verify, ecdsa-p256-sign, ecdsa-p256-public-key, rsa-pss-sha256-verify, rsa-pkcs1-sha256-verify, acr-tls-hostname-match, acr-tls-parse-pem, acr-tls-load-system-ca, acr-tls-parse-ec-key, acr-tls-self-signed-cert, acr-tls-cert-pubkey, acr-tls-connect, acr-tls-connect-pinned, acr-tls-connect-ca, acr-tls-connect-opts, acr-tls-accept, acr-tls-accept-opts, acr-tls-accept-fd, acr-tls-read, acr-tls-write, acr-tls-close, acr-tls-close-notify, tlsservercfg, acr-tls-server-cfg-opts, acr-tls-accept-fd-opts, acr-tls-key-update, acr-tls-update-owed, acr-tls-cipher, acr-tls-alpn, acr-tls-peer-cert, acr-https-start, acr-https-port, acr-https-stop, acr-https-get, acr-https-get-pinned, acr-https-get-ca, acr-https-request, acr-https-request-pinned, acr-https-request-ca
 
 // import acr_net
 
@@ -7931,12 +7931,21 @@ function acr_tls__acrTlsRead(conn, timeoutMs) {
   return acr_tls__tlsReadLoop(conn, acr_tls__tlsDeadline(timeoutMs), null, 0n, -1n, 32n);
 }
 
+/**
+ * Send close_notify when the write sequence is still usable but keep the socket open, so a server can drain
+ * pipelined input before closing (RFC 9112 9.6). Returns whether the alert was written; conn is spent either way.
+ */
+/** @param {AcrTls__TLSConnection} conn @caps !io @returns {boolean} */
+function acr_tls__acrTlsCloseNotify(conn) {
+  const client = acr_tls__tlsconnectionClient(conn);
+  return al_bool((!(acr_tls__tlsWriteEnc(acr_tls__tlsconnectionFd(conn), (al_truthy(client) ? acr_tls__tlsconnectionCKey(conn) : acr_tls__tlsconnectionSKey(conn)), (al_truthy(client) ? acr_tls__tlsconnectionCIv(conn) : acr_tls__tlsconnectionSIv(conn)), acr_tls__tlsWriteSeq(conn), 21n, acr_tls__bytesU16Be(256n)) === null)));
+}
+
 /** Send close_notify when the write sequence is still usable, then release the socket once. */
 /** @param {AcrTls__TLSConnection} conn @caps !io @returns {boolean} */
 function acr_tls__acrTlsClose(conn) {
   const fd = acr_tls__tlsconnectionFd(conn);
-  const client = acr_tls__tlsconnectionClient(conn);
-  acr_tls__tlsWriteEnc(fd, (al_truthy(client) ? acr_tls__tlsconnectionCKey(conn) : acr_tls__tlsconnectionSKey(conn)), (al_truthy(client) ? acr_tls__tlsconnectionCIv(conn) : acr_tls__tlsconnectionSIv(conn)), acr_tls__tlsWriteSeq(conn), 21n, acr_tls__bytesU16Be(256n));
+  acr_tls__acrTlsCloseNotify(conn);
   return acrTcpClose(fd);
 }
 
