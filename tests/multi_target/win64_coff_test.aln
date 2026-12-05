@@ -1020,14 +1020,20 @@
              (sp (w4-fn-text dis "rt_pal_spawn_thread"))
              (dt (w4-fn-text (nth 1 (w4-exec (list "/opt/llvm/bin/llvm-objdump" "-d" "--no-show-raw-insn" lib-obj)))
                    "rt_lib_thread_detach"))
+             (sf (w4-fn-text dis "rt_pal_sys_futex"))
+             (fw (w4-fn-text dis "rt_pal_futex_wait"))
              (st2 (w4-check st1 "win64 PAL: rt_pal_thread_handle calls GetCurrentThreadId and zero-extends the DWORD"
                     (and (w4-contains-p th "GetCurrentThreadId") (w4-contains-p th "movl\t%eax, %eax")
                          (not (w4-contains-p th "rt_pal_tid")))))
              (st3 (w4-check st2 "win64 PAL: rt_pal_spawn_thread fails closed with -ENOSYS (-38), never rt_clone_thread/CreateThread"
                     (and (w4-contains-p sp "$-0x26") (not (w4-contains-p sp "rt_clone_thread"))
-                         (not (w4-contains-p sp "CreateThread"))))))
-        (w4-check st3 "win64 PAL: rt_lib_thread_detach refuses TC+70040 export-c frames and TC+70072 runtime-owned threads"
-          (and (w4-contains-p dt "0x11198(") (w4-contains-p dt "0x111b8(")))))))
+                         (not (w4-contains-p sp "CreateThread")))))
+             (st4 (w4-check st3 "win64 PAL: rt_lib_thread_detach refuses TC+70040 export-c frames and TC+70072 runtime-owned threads"
+                    (and (w4-contains-p dt "0x11198(") (w4-contains-p dt "0x111b8("))))
+             (st5 (w4-check st4 "win64 PAL: rt_pal_sys_futex clamps sec > 9223372036 (0x225c17d04) to INT64_MAX before * 1e9"
+                    (and (w4-contains-p sf "$0x225c17d04") (w4-contains-p sf "$0x7fffffffffffffff")))))
+        (w4-check st5 "win64 PAL: rt_pal_futex_wait saturates timeout_ns > 4294967294000000 (0xf423fffe17b80) before +999999"
+          (and (w4-contains-p fw "$0xf423fffe17b80") (w4-contains-p fw "$0xfffffffe")))))))
 
 ;; Deterministic LCG step for signature generation.
 (def w4-lcg ((x i64)) -> i64

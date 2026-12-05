@@ -689,23 +689,27 @@
 
     ;; Ask for 2 MiB transparent huge pages (MADV_HUGEPAGE) on [base + skip, base + sz), so a heap region that is
     ;; filled front to back takes one fault per 2 MiB instead of 512. Linux kernels only (Apple, Windows and Wasm32
-    ;; have none to request); never in a --sandbox-worker (its seccomp filter kills madvise; only rt_opt_sbworker
-    ;; processes install it) or when sz <= skip; errors are ignored.
+    ;; have none to request); never in a Tier-1 sandbox (sandbox == 2, so tight max-bytes sandboxes never inflate RSS
+    ;; by 2 MiB pages), never on an actor TC (thread-kind != 0 and non-main != 2, so actor old-gens and ACR linear-send
+    ;; mremap targets keep 4 KiB pages instead of faulting and splitting 2 MiB THPs), never in a --sandbox-worker (its
+    ;; seccomp filter kills madvise; only rt_opt_sbworker processes install it) or when sz <= skip; errors are ignored.
     (routine "rt_w1s_thp_hint" ((base i64) (sz i64) (skip i64)) -> ()
       (attrs noguard)
       (impl
         (linux-kernel
-          (if (and (u> sz skip) (== (load i64 (i64->ptr (sym-addr "rt_opt_sbworker")) 0) 0))
+          (if (and (u> sz skip) (!= (tc-load sandbox) 2)
+                   (or (== (tc-load thread-kind) 0) (== (tc-load non-main) 2))
+                   (== (load i64 (i64->ptr (sym-addr "rt_opt_sbworker")) 0) 0))
             (sys-void madvise (+ base skip) (- sz skip) 14)))
         (portable (ret))))
 
     ;; Huge-page hint (rt_w1s_thp_hint) for a GC heap region [base, base + sz) that collections fill front to back (an
-    ;; old generation or a major GC to-space): a worker thread's region from 16 MiB up is hinted whole (pool scratch
-    ;; heaps refill from their base on every job), any other only past its first 2 MiB, so a small promotion (a short
-    ;; program, an actor) keeps small pages and its footprint.
+    ;; old generation or a major GC to-space): a pool worker's region (non-main == 2) from 16 MiB up is hinted whole
+    ;; (pool scratch heaps refill from their base on every job), any other only past its first 2 MiB, so a small
+    ;; promotion (a short program, a library host thread) keeps small pages and its footprint.
     (routine "rt_w1s_thp_hint_heap" ((base i64) (sz i64)) -> ()
       (attrs noguard)
-      (tailcall "rt_w1s_thp_hint" base sz (if (and (u>= sz 16777216) (!= (tc-load non-main) 0)) 0 2097152)))
+      (tailcall "rt_w1s_thp_hint" base sz (if (and (u>= sz 16777216) (== (tc-load non-main) 2)) 0 2097152)))
 
     ;; Map the main-thread nursery of sz bytes (from rt_w1s_init_heap, before any allocation); returns its base or a
     ;; negative errno. It is placed at the base of a 4*sz MAP_NORESERVE reservation
@@ -1364,9 +1368,10 @@
                   (impl
                     (apple (call-void "rt_pal_munmap_raw" em eab))
                     (portable (sys-void munmap em eab))))))
-            (impl
-              (apple (call-void "rt_pal_munmap_raw" blk 4096))
-              (portable (sys-void munmap blk 4096)))))))
+            (let ((bsz i64 (if (== (arch-id) 1) 16384 4096)))
+              (impl
+                (apple (call-void "rt_pal_munmap_raw" blk bsz))
+                (portable (sys-void munmap blk bsz))))))))
 
     (routine "rt_w1s_fut_weak_reg_tc" ((tc i64) (fut_obj i64) (blk i64) (free_fn i64)) -> (i64)
       (attrs noguard)
@@ -2592,7 +2597,7 @@
             (progn
               (set! new_old (sys mmap 0 new_sz 3 34 -1 0))
               (if (or (<= new_old 0) (u> new_old -4096))
-                (let ((min_sz i64 (and (+ need0 4095) -4096)))
+                (let ((min_sz i64 (if (== (arch-id) 1) (and (+ need0 16383) -16384) (and (+ need0 4095) -4096))))
                   (if (u< min_sz new_sz)
                     (progn
                       (set! new_sz min_sz)
@@ -2674,9 +2679,13 @@
                             (progn
                               (tc-store old-alt-start (or rm2 1))
                               (tc-store old-alt-end (+ rm2 1073741824)))
-                            ;; No second region: the to-space becomes a plain mapping of its logical size.
-                            (let ((te i64 (and (+ (tc-load old-end) 4095) -4096)))
-                              (sys-void munmap te (- (+ new_old 1073741824) te)))))))))))))))
+                            ;; No second region: the to-space becomes a plain mapping of its logical size (16 KiB aligned on AArch64).
+                            (let* ((oe0 i64 (tc-load old-end))
+                                   (te i64 (+ new_old (if (== (arch-id) 1)
+                                                        (and (+ (- oe0 new_old) 16383) -16384)
+                                                        (and (+ (- oe0 new_old) 4095) -4096)))))
+                              (if (u< te (+ new_old 1073741824))
+                                (sys-void munmap te (- (+ new_old 1073741824) te))))))))))))))))
 
     ;; Room a major GC leaves for a large pending request of req bytes: 4 * req (the request and three more, so a
     ;; stream of them does not take a major GC each), but inside a sandbox (TC+320 = 2) never more than the request
@@ -2704,7 +2713,8 @@
              (k0 i64 (+ (+ live_k (call "rt_w1s_req_room" req)) 4096))
              (semi i64 (tc-load semi-size))
              (k1 i64 (+ (if (u> semi k0) semi k0) yz))
-             (keep i64 (and (+ k1 4095) -4096)))
+             ;; Align to 16 KiB on AArch64 so rt_w1s_old_trim never issues a 4 KiB interior munmap on 16 KiB kernels.
+             (keep i64 (if (== (arch-id) 1) (and (+ k1 16383) -16384) (and (+ k1 4095) -4096))))
         (ret (if (u< keep new_sz) keep new_sz))))
 
     ;; Trim a plain (non-ring) old-gen mapping [new_old, new_old + new_sz) to rt_w1s_old_keep, unmapping the tail.
@@ -2742,7 +2752,9 @@
         (tc-store old-alt-end 0)
         (sys-void munmap sb rr)
         (if (!= os 0)
-          (let ((te i64 (and (+ oe 4095) -4096)))
+          (let ((te i64 (+ os (if (== (arch-id) 1)
+                                (and (+ (- oe os) 16383) -16384)
+                                (and (+ (- oe os) 4095) -4096)))))
             (if (u< te (+ os rr))
               (sys-void munmap te (- (+ os rr) te)))))))
 
@@ -3216,7 +3228,11 @@
              (rb i64 (load-acq i64 (i64->ptr (sym-addr "rt_nur_rsv_base")) 0))
              (re i64 (load-acq i64 (i64->ptr (sym-addr "rt_nur_rsv_end")) 0))
              (cur i64 (hp-get))
-             (nb i64 (and (+ cur 4095) -4096)))
+             ;; Align offset from ns to 16 KiB on AArch64 so rt_w1s_nursery_unmap never rounds down into the retired init prefix.
+             (nb i64 (+ ns (if (u< cur ns) 0
+                             (if (== (arch-id) 1)
+                               (and (+ (- cur ns) 16383) -16384)
+                               (and (+ (- cur ns) 4095) -4096))))))
         (if (or (== rb 0) (!= ns rb) (< nsz 65536)
                 (!= (tc-load nursery-end) (+ ns nsz)) (!= (hl-get) (+ ns nsz))
                 (u< cur ns) (u> (+ nb nsz) re) (u< (+ nb nsz) nb))
@@ -4203,33 +4219,61 @@
           (if (or (< tsz 0) (u> tsz 268435456))
             (progn (call-void "rt_prim_oob") (ret (nil))))
           (let* ((msz i64 (+ tsz 4096))
-                 (buf i64 (call "rt_w1s_mmap_anon" msz 0)))
-            (if (<= buf 0)
-              (progn (call-void "rt_w1s_io_err") (ret (nil))))
-            (if (!= (call "rt_w1s_unpack_chunks" buf tail (+ buf tsz)) 0)
-              (progn (sys-void munmap buf msz) (call-void "rt_w1s_io_err") (ret (nil))))
-            (let* ((sb i64 (tc-load sandbox))
-                   ;; Without O_TRUNC (Linux outside sandboxes) the old tail is cut after the write (rt_w1s_out_oflags).
-                   (oflags i64 (call "rt_w1s_out_oflags" sb))
-                   (fd i64 (sys openat -100 (+ (- (val->i64 path) 2) 16) oflags 493)))
-              (if (< fd 0)
-                (progn (sys-void munmap buf msz) (call-void "rt_w1s_io_err") (ret (nil))))
-              (if (== sb 2)
-                (let* ((st ptr (alloca 48))
-                       (src i64 (call "rt_w1s_stat_fd" fd st))
-                       (mode i64 (if (< src 0) 0 (load i64 st 0))))
-                  (if (or (< src 0) (!= (and mode 61440) 32768))
-                    (progn (sys-void close fd) (sys-void munmap buf msz) (call-void "rt_w1s_io_err") (ret (nil))))))
-              (let ((wrc i64 (call "rt_w1s_write_all_chk" fd buf tsz)))
-                (if (== (and oflags 512) 0)
-                  (set! wrc (call "rt_w1s_trunc_tail" fd (if (== wrc 0) tsz 0) wrc)))
-                (if (== wrc 0)
-                  (sys-void fchmod fd 493))
-                (sys-void close fd)
-                (sys-void munmap buf msz)
-                (if (< wrc 0)
-                  (progn (call-void "rt_w1s_io_err") (ret (nil))))
-                (ret (true))))))))
+                 (tc i64 (tc-load base)))
+            ;; Tier-1: the scratch buffer must fit the remaining budget before anything is mapped.
+            (if (== (tc-load sandbox) 2)
+              (let* ((used_sb i64 (- (hp-get) (load i64 (i64->ptr (+ tc 408)) 0)))
+                     (mlft i64 (load i64 (i64->ptr (+ tc 336)) 0)))
+                (if (or (u> used_sb mlft) (u> msz (- mlft used_sb)))
+                  (progn (call-void "rt_sandbox_mem_err") (ret (nil))))))
+            (let ((buf i64 (call "rt_w1s_mmap_anon" msz 0)))
+              (if (<= buf 0)
+                (progn (call-void "rt_w1s_io_err") (ret (nil))))
+              ;; Register scratch mapping in TC+88/TC+312 so any unwind trap releases it cleanly.
+              (store i64 (i64->ptr (+ tc 88)) 0 buf)
+              (store i64 (i64->ptr (+ tc 312)) 0 msz)
+              (if (!= (call "rt_w1s_unpack_chunks" buf tail (+ buf tsz)) 0)
+                (progn
+                  (store i64 (i64->ptr (+ tc 88)) 0 0)
+                  (store i64 (i64->ptr (+ tc 312)) 0 0)
+                  (sys-void munmap buf msz)
+                  (call-void "rt_w1s_io_err")
+                  (ret (nil))))
+              (let* ((sb i64 (tc-load sandbox))
+                     ;; Without O_TRUNC (Linux outside sandboxes) the old tail is cut after the write (rt_w1s_out_oflags).
+                     (oflags i64 (call "rt_w1s_out_oflags" sb))
+                     (fd i64 (sys openat -100 (+ (- (val->i64 path) 2) 16) oflags 493)))
+                (if (< fd 0)
+                  (progn
+                    (store i64 (i64->ptr (+ tc 88)) 0 0)
+                    (store i64 (i64->ptr (+ tc 312)) 0 0)
+                    (sys-void munmap buf msz)
+                    (call-void "rt_w1s_io_err")
+                    (ret (nil))))
+                (if (== sb 2)
+                  (let* ((st ptr (alloca 48))
+                         (src i64 (call "rt_w1s_stat_fd" fd st))
+                         (mode i64 (if (< src 0) 0 (load i64 st 0))))
+                    (if (or (< src 0) (!= (and mode 61440) 32768))
+                      (progn
+                        (sys-void close fd)
+                        (store i64 (i64->ptr (+ tc 88)) 0 0)
+                        (store i64 (i64->ptr (+ tc 312)) 0 0)
+                        (sys-void munmap buf msz)
+                        (call-void "rt_w1s_io_err")
+                        (ret (nil))))))
+                (let ((wrc i64 (call "rt_w1s_write_all_chk" fd buf tsz)))
+                  (if (== (and oflags 512) 0)
+                    (set! wrc (call "rt_w1s_trunc_tail" fd (if (== wrc 0) tsz 0) wrc)))
+                  (if (== wrc 0)
+                    (sys-void fchmod fd 493))
+                  (sys-void close fd)
+                  (store i64 (i64->ptr (+ tc 88)) 0 0)
+                  (store i64 (i64->ptr (+ tc 312)) 0 0)
+                  (sys-void munmap buf msz)
+                  (if (< wrc 0)
+                    (progn (call-void "rt_w1s_io_err") (ret (nil))))
+                  (ret (true)))))))))
 
     (routine "rt_b_sys_stat" ((path val)) -> (val)
       (if (== (tc-load sandbox) 2)

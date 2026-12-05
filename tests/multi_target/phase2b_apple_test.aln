@@ -626,10 +626,19 @@
            (nb-lbl (p2b-bl-after acc "cset\tx1, ne"))
            (aloop (p2b-chunk-with c-dlib (list "#0x5f5, lsl #16" "; =524288")))
            (s16 (p2b-check s15 "audit F3: Apple accept sets O_NONBLOCK exactly per SOCK_NONBLOCK (clears the inherited flag)"
-                  (and b-dlib (p2b-has-p acc "#0x800") (fx> (len nb-lbl) 0)))))
-      (p2b-check s16 "audit F3: Apple node accept loop: nonblocking listener, stop flag re-read after ppoll, -EAGAIN retried"
-        (and b-dlib (fx> (len aloop) 0) (p2b-has-p aloop "cmn\tx0, #0xb") (fx>= (p2b-count aloop "\tldar\t" 0 0) 2)
-             (p2b-has-p aloop (cat "<" nb-lbl ">\n")))))))
+                  (and b-dlib (p2b-has-p acc "#0x800") (fx> (len nb-lbl) 0))))
+           (s17 (p2b-check s16 "audit F3: Apple node accept loop: nonblocking listener, stop flag re-read after ppoll, -EAGAIN retried"
+                  (and b-dlib (fx> (len aloop) 0) (p2b-has-p aloop "cmn\tx0, #0xb") (fx>= (p2b-count aloop "\tldar\t" 0 0) 2)
+                       (p2b-has-p aloop (cat "<" nb-lbl ">\n")))))
+           ;; Sol-1 R35/R37: Darwin ACR pooled-TC madvise uses 114688 (0x1c000, preserving [122880..124112] on 16 KiB pages),
+           ;; never 122880 (0x1e000), legacy slot pads use 147456 (0x24000 = mov #0x4000 + movk #0x2, lsl #16), and Darwin
+           ;; futex bridge clamps sec > 9223372036 before * 1e9.
+           (s18 (p2b-check s17 "audit R35: Darwin ACR pooled-TC madvise uses 114688 (0x1c000), never 122880 (0x1e000), and 16 KiB slot pads"
+                  (and b-racr (fx>= (p2b-count d-racr "#0x1c000" 0 0) 2)
+                       (not (p2b-has-p d-racr "; =122880"))
+                       (fx>= (p2b-count d-racr "; =16384\n" 0 0) 4)))))
+      (p2b-check s18 "audit R35: Darwin futex timespec bridge clamps sec > 9223372036 before * 1e9"
+        (and b-dlib (p2b-has-p d-dlib "#0x7d04") (p2b-has-p d-dlib "#0x25c1, lsl #16"))))))
 
 ;; Build the Apple objects and run every structural, layout and live check in tmp.
 (def p2b-suite ((tmp str)) -> i64 (!io !fs !exec)
