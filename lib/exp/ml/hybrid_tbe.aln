@@ -1,12 +1,12 @@
 ;;; lib/exp/ml/hybrid_tbe.aln -- Hybrid host/HBM embedding configuration and validation
 ;;;
-;;; 100% pure (--caps none, zero !dyn). Provides the validated configuration and
-;;; telemetry structs shared by the hybrid TBE runtime wrappers, plus the pure
-;;; batch, scalar, dense, and QComms argument validation the wrappers apply
-;;; before any RPC is sent. No GPU, daemon, or file access happens here; the
-;;; daemon owns storage and caching. RAM tables start zero-initialized. A file
-;;; table needs a weights path; an optional accumulator file is only valid for
-;;; writable backing. A batch's distinct rows must fit the cache together.
+;;; 100% pure (--caps none, zero !dyn). Provides configuration and telemetry
+;;; structs shared by the hybrid TBE runtime wrappers, validation for explicit
+;;; RPC arguments, and helpers for batches whose IDs and offsets are available
+;;; locally. The daemon owns storage and caching and validates handle contents.
+;;; RAM tables start zero-initialized. A file table needs a weights path;
+;;; only writable backing accepts an accumulator file. A batch's distinct
+;;; rows must fit the cache together.
 
 (module exp.ml.hybrid_tbe
   (import exp.str :as s)
@@ -40,7 +40,8 @@
     (weights-path str)
     (acc-path str))
 
-  ;; Cache and residency telemetry for a hybrid embedding table.
+  ;; Cache telemetry for a hybrid embedding table. host-bytes includes virtual
+  ;; backing mappings and host cache, staging, and metadata allocations, not RSS.
   (struct HybridTbeStats
     (hits i64)
     (misses i64)
