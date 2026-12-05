@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 1038 fns, 0 structs | 6 effectful]
+# [Alien pure view (python) | 1039 fns, 0 structs | 6 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -28871,8 +28871,28 @@ def xa_be_a64_tramp_zero_ret(ret_ty, acc):
     else:
         return cons([sym("movz"), 0, 0, 0], acc)
 
+# Standalone TC acquisition onto acc: x0 = rt_sa_main_tc only when sp lies inside the registered main-thread stack
+# [TC[504] - 64 KiB, rt_sa_main_sp_hi), else branch to fail-lbl (never trusts the caller's callee-saved x28).
+def xa_be_a64_tramp_sa_tc_onto(c_sym, fail_lbl, acc):
+    ok_lbl = (".Ltramp_saok_" + c_sym)
+    __th_1 = acc
+    __th_2 = cons([sym("adr-ldr-x"), 0, "rt_sa_main_tc"], __th_1)
+    __th_3 = cons([sym("cbz"), 0, fail_lbl], __th_2)
+    __th_4 = cons([sym("adr-ldr-x"), 17, "rt_sa_main_sp_hi"], __th_3)
+    __th_5 = cons([sym("add-i"), 16, 31, 0], __th_4)
+    __th_6 = cons([sym("cmp-r"), 16, 17], __th_5)
+    __th_7 = cons([sym("bcond"), "hs", fail_lbl], __th_6)
+    __th_8 = cons([sym("ldr-x"), 17, 0, 504], __th_7)
+    __th_9 = cons([sym("movz"), 9, 1, 1], __th_8)
+    __th_10 = cons([sym("cmp-r"), 17, 9], __th_9)
+    __th_11 = cons([sym("bcond"), "lo", ok_lbl], __th_10)
+    __th_12 = cons([sym("sub-r"), 17, 17, 9], __th_11)
+    __th_13 = cons([sym("cmp-r"), 16, 17], __th_12)
+    __th_14 = cons([sym("bcond"), "lo", fail_lbl], __th_13)
+    return cons([sym("lbl"), ok_lbl], __th_14)
+
 # Emit an AArch64 C-ABI entry trampoline (shared by export-c and static ffi-callback thunks) for 0..16 params.
-# Preserves x18; uses rt_lib_attach_tc (Bionic/glibc/libSystem pthread_getspecific) in --lib mode or x28 in standalone mode.
+# Preserves x18; uses rt_lib_attach_tc (pthread_getspecific) in --lib mode or the main-thread stack anchor standalone.
 def xa_be_a64_emit_c_tramp_core(c_sym, alien_fn, params, ret_ty, lib_p, tgt_desc):
     m = xa_list_len(params)
     cls_list = xa_be_a64_classify_args(params, tgt_desc, 0)
@@ -28901,7 +28921,7 @@ def xa_be_a64_emit_c_tramp_core(c_sym, alien_fn, params, ret_ty, lib_p, tgt_desc
     a5b = (
         cons([sym("bl"), "rt_lib_attach_tc"], a5)
         if al_truthy(lib_p)
-        else cons([sym("mov-rr"), 0, 28], a5)
+        else xa_be_a64_tramp_sa_tc_onto(c_sym, fail_lbl, a5)
     )
     a6 = (
         lambda __th_1:
