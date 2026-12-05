@@ -451,6 +451,9 @@ test-acr: build/alien-compiler build/alien build/alien-run
 verify-acr:
 	@set -eu; PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
+	for req in AcrProtocols CrdtSec RaftSafety SessionSafety SlabDetachment; do \
+		[ -f "bench/verify/acr/$$req.lean" ] || { echo "ERROR: missing bench/verify/acr/$$req.lean" >&2; exit 1; }; \
+	done; \
 	found=0; \
 	for f in bench/verify/acr/*.lean; do \
 		[ -f "$$f" ] || continue; \

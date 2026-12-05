@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 125 fns, 22 structs | 76 effectful]
+// [Alien pure view (ts) | 125 fns, 22 structs | 77 effectful]
 // effects: spawn=5
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -1186,8 +1186,12 @@ export namespace acr_reload {
     return __acr_rt_monotonic_ns(0n);
   }
 
-  /** Interpret an invocation inside the worker's exception boundary. */
+  /**
+   * Interpret an invocation inside the worker's exception boundary. Callbacks are dynamic user code, so this
+   * carries !dyn: the module then composes with programs or libraries holding escaping effectful closures.
+   */
   // local
+  /** @caps !dyn */
   function runWork<S, Q, R, K, X>(spec: VersionSpec<S, Q, R, K, X>, op: WorkOp<S, Q, K, X>): res.Result<WorkValue<S, R>, string> {
     const __xar_m = op;
     if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "DoCall")) {
@@ -1250,7 +1254,7 @@ export namespace acr_reload {
 
   /** Run the operation once the server sent 'run, unless its exit was already queued, and report back. */
   // local
-  /** @caps (!io !actors !try) */
+  /** @caps (!io !actors !try !dyn) */
   function workRun<S, Q, R, K, X>(spec: VersionSpec<S, Q, R, K, X>, op: WorkOp<S, Q, K, X>, to_2: ReloadSrvPid<S, Q, R, K, X>, ref: bigint, deadline: bigint): string {
     const __xar_msg = recvTimeout(0n); // recv-match
     if (__xar_msg === null) {
@@ -1285,7 +1289,7 @@ export namespace acr_reload {
    * once running, the untrapped link kills it with its server.
    */
   // local
-  /** @caps (!io !actors !try) */
+  /** @caps (!io !actors !try !dyn) */
   function workLoop<S, Q, R, K, X>(spec: VersionSpec<S, Q, R, K, X>, op: WorkOp<S, Q, K, X>, to_2: ReloadSrvPid<S, Q, R, K, X>, ref: bigint, deadline: bigint): string {
     sup.trapExit(true);
     sup.link(to_2);
@@ -1314,7 +1318,7 @@ export namespace acr_reload {
    * version shares the dispatcher.
    */
   // local
-  /** @caps (!io !actors !try) */
+  /** @caps (!io !actors !try !dyn) */
   function modDispatch<S, Q, R, K, X>(spec: VersionSpec<S, Q, R, K, X>, op: WorkOp<S, Q, K, X>, to_2: ReloadSrvPid<S, Q, R, K, X>, ref: bigint, deadline: bigint): boolean {
     const r = xaTry(
       ((): boolean => {
@@ -1336,7 +1340,7 @@ export namespace acr_reload {
 
   /** Dispatch without invoking user code or waiting for another server's worker. */
   // local
-  /** @caps (!io !actors !try) */
+  /** @caps (!io !actors !try !dyn) */
   function modActorLoop<S, Q, R, K, X>(spec: VersionSpec<S, Q, R, K, X>): string {
     const __xar_msg = recv(); // recv-match
     if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "ModWork")) {
@@ -1361,7 +1365,7 @@ export namespace acr_reload {
    * dispatcher (and with it every other server on the version) down; the exit notices are discarded.
    */
   // local
-  /** @caps (!io !actors !try) */
+  /** @caps (!io !actors !try !dyn) */
   function spawnModActor<S, Q, R, K, X>(spec: VersionSpec<S, Q, R, K, X>): ModActorPid<S, Q, R, K, X> {
     return spawn(
       (() => {
@@ -1579,8 +1583,11 @@ export namespace acr_reload {
     return al_bool((!(resp === null)));
   }
 
-  /** Register an immutable version identity. Reusing a version name would invalidate saved entries. */
-  /** @caps (!io !actors !try) */
+  /**
+   * Register an immutable version identity. Reusing a version name would invalidate saved entries.
+   * Installing the spec's callbacks as dynamic code requires !dyn (as with grpc-route-unary).
+   */
+  /** @caps (!io !actors !try !dyn) */
   export function reloadRegisterVersion<S, Q, R, K, X>(reg: ReloadRegPid<S, Q, R, K, X>, spec: VersionSpec<S, Q, R, K, X>): res.Result<string, string> {
     const vsn = versionspecVersion(spec);
     const mpid = spawnModActor(spec);
@@ -1609,7 +1616,7 @@ export namespace acr_reload {
    * Verify the compiled artifact manifest/checksum alongside the registered in-process behavior.
    * This neither loads the XAO's code nor proves that the behavior was built from the artifact.
    */
-  /** @caps (!io !fs-ro !actors !try) */
+  /** @caps (!io !fs-ro !actors !try !dyn) */
   export function reloadLoadXaoVersion<S, Q, R, K, X>(reg: ReloadRegPid<S, Q, R, K, X>, spec: VersionSpec<S, Q, R, K, X>, xaoPath: string, expectedSha256: string | null, expectedArch: string | null): res.Result<XaoInfo, string> {
     const vsn = versionspecVersion(spec);
     const __xar_m = reloadValidateXaoFile(xaoPath, expectedSha256, expectedArch);

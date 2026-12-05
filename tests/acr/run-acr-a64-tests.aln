@@ -523,10 +523,18 @@
                      (record-skip t89 "t57_acr_wire_raft_perf [aarch64]: build/alien CLI not found")))
               (t91 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
                      (run-a64-lib-case-flags t90 acr-comp alien-cli "t51_acr_churn_fastpath" "4" 180 verbose nil)
-                     (record-skip t90 "t51_acr_churn_fastpath [aarch64]: build/alien CLI not found"))))
-         (print (cat "=== ACR AArch64 QEMU Test Suite Summary: PASS=" (str (at t91 0))
-                     " FAIL=" (str (at t91 1)) " SKIP=" (str (at t91 2)) " ==="))
-         (if (fx= (at t91 1) 0) 0 1))))))
+                     (record-skip t90 "t51_acr_churn_fastpath [aarch64]: build/alien CLI not found")))
+              (t92 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+                     (run-a64-lib-case-flags t91 acr-comp alien-cli "t53_acr_tls_crypto_perf" "4" 240 verbose
+                       (list "--strict-types"))
+                     (record-skip t91 "t53_acr_tls_crypto_perf [aarch64]: build/alien CLI not found")))
+              (t93 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+                     (run-a64-lib-case-flags t92 acr-comp alien-cli "t_hunt_acr_w3" "4" 240 verbose
+                       (list "--strict-types"))
+                     (record-skip t92 "t_hunt_acr_w3 [aarch64]: build/alien CLI not found"))))
+         (print (cat "=== ACR AArch64 QEMU Test Suite Summary: PASS=" (str (at t93 0))
+                     " FAIL=" (str (at t93 1)) " SKIP=" (str (at t93 2)) " ==="))
+         (if (fx= (at t93 1) 0) 0 1))))))
 
 ;; Build declarative CLI option specs for run-acr-a64-tests.aln.
 (def- cli-specs () -> (list any)
