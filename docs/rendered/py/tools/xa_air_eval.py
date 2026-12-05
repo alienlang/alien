@@ -6379,6 +6379,11 @@ def xaire_call_rt(rname: str, vals: XaaeAnyList, st: XaaeState):
                 return (None, [sym("trap"), "type", "rt_i64_to_val expects i64"])
         else:
             return (None, [sym("trap"), "arity", "rt_i64_to_val expects 1 arg"])
+    elif al_equal(rname, "rt_w1d_in_nursery"):
+        if al_num_eq(xaire_list_len(vals), 1):
+            return (True, [xaire_mk_i64(0)])
+        else:
+            return (None, [sym("trap"), "arity", "rt_w1d_in_nursery expects 1 arg"])
     elif al_truthy(string_eq_at(rname, 0, "rt_b_fx")):
         op = xaire_rt_fx_name(rname)
         if (op is None):
