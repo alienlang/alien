@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 48 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 45 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -25,11 +25,22 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
     return True if a == b else None
+def al_div(a, b):  # integers: floored division; floats: IEEE 754 division; mixing int and float is an error
+    if type(a) is int and type(b) is int: return a // b
+    if type(a) is float and type(b) is float:
+        if b == 0.0:
+            if a == 0.0 or a != a: return float("nan")
+            return float("-inf") if ((a < 0.0) != (str(b) == "-0.0")) else float("inf")
+        return a / b
+    raise TypeError("Cannot mix integer and float operands")
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
 def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
     return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
+    if not isinstance(s, str): return s[i:j]
+    return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
 def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
@@ -131,26 +142,6 @@ def xa_macho_vec_to_list_loop(v, i, n, acc):
     else:
         return xa_macho_vec_to_list_loop(v, al_wrap((i + 1)), n, cons((al_vec_ref(v, i) & 255), acc))
 
-# Convert a byte string into a plain list of byte integers.
-def xa_macho_str_to_list_loop(s, i, n, acc):
-    if (i >= n):
-        return reverse(acc)
-    else:
-        return xa_macho_str_to_list_loop(s, al_wrap((i + 1)), n, cons((al_at(s, i) & 255), acc))
-
-# Normalize raw section bytes (list of ints, vector of ints, or string) into a list of byte integers.
-def xa_macho_norm_bytes_list(bs):
-    if (bs is None):
-        return None
-    elif stringp(bs):
-        return xa_macho_str_to_list_loop(bs, 0, al_len(bs), None)
-    elif vecp(bs):
-        return xa_macho_vec_to_list_loop(bs, 0, al_len(bs), None)
-    elif pairp(bs):
-        return bs
-    else:
-        raise RuntimeError("xa-obj-macho-emit: section bytes must be list, vec, or string")
-
 # Close a reversed block of small byte strings into one string pushed onto the reversed done list (no-op when empty).
 def xa_macho_close_blk(blk, done):
     if (blk is None):
@@ -199,34 +190,29 @@ def xa_macho_zeros_str(n):
 
 # Return the 8-byte little-endian encoding of a 64-bit value (two's complement for negative addends).
 def xa_macho_u64_str(v):
-    return bytes_concat([bytes_u32((v & 4294967295)), bytes_u32(((v >> 32) & 4294967295))])
-
-# Convert __data bytes into a flat string, writing each ascending (off . addend) relocation patch as an 8-byte
-# little-endian addend over the original bytes. Overlapping data relocations fail closed.
-def xa_macho_data_str_loop(bs, idx, pats, blk, nblk, done):
-    if ((not (pats is None)) and (head(head(pats)) < idx)):
-        raise RuntimeError(("xa-obj-macho-emit: overlapping .data relocations at offset " + str(head(head(pats)))))
-    elif (bs is None):
-        return xa_macho_join_done(xa_macho_close_blk(blk, done))
-    elif (nblk >= 1024):
-        return xa_macho_data_str_loop(bs, idx, pats, None, 0, xa_macho_close_blk(blk, done))
-    elif ((not (pats is None)) and al_num_eq(head(head(pats)), idx)):
-        return xa_macho_data_str_loop(xa_macho_list_drop(bs, 8), al_wrap((idx + 8)), tail(pats), cons(xa_macho_u64_str(tail(head(pats))), blk), al_wrap((nblk + 1)), done)
-    elif (((pats is None) or (head(head(pats)) >= al_wrap((idx + 4)))) and
-        (not (tail(bs) is None)) and
-        (not (tail(tail(bs)) is None)) and
-        (not (tail(tail(tail(bs))) is None))):
-        w = ((head(bs) & 255) | (al_wrap(((head(tail(bs)) & 255) << 8)) | (al_wrap(((head(tail(tail(bs))) & 255) << 16)) | al_wrap(((head(tail(tail(tail(bs)))) & 255) << 24)))))
-        return xa_macho_data_str_loop(tail(tail(tail(tail(bs)))), al_wrap((idx + 4)), pats, cons(bytes_u32(w), blk), al_wrap((nblk + 1)), done)
+    if ((v >= -1152921504606846976) and (v <= 1152921504606846975)):
+        return bytes_u64(v)
     else:
-        return xa_macho_data_str_loop(tail(bs), al_wrap((idx + 1)), pats, cons(bytes_byte((head(bs) & 255)), blk), al_wrap((nblk + 1)), done)
+        u = ((v + 18446744073709551616) if (v < 0) else v)
+        lo = (u % 4294967296)
+        hi = (al_div((u - lo), 4294967296) % 4294967296)
+        return bytes_concat([bytes_u32(lo), bytes_u32(hi)])
 
-# Drop the first n elements of a list (fewer when the list is shorter).
-def xa_macho_list_drop(xs, n):
-    if ((xs is None) or (n <= 0)):
-        return xs
+# Apply each ascending .data relocation patch to an already flat payload, copying only the gaps and addends.
+# local
+def xa_macho_patch_data_str(s, pos, pats, acc):
+    if (pats is None):
+        if (acc is None):
+            return s
+        else:
+            return bytes_concat(reverse(cons(al_sub(s, pos, al_len(s)), acc)))
     else:
-        return xa_macho_list_drop(tail(xs), al_wrap((n - 1)))
+        p = head(pats)
+        off = head(p)
+        if (off < pos):
+            raise RuntimeError(("xa-obj-macho-emit: overlapping .data relocations at offset " + str(off)))
+        else:
+            return xa_macho_patch_data_str(s, al_wrap((off + 8)), tail(pats), cons(xa_macho_u64_str(tail(p)), cons(al_sub(s, pos, off), acc)))
 
 # Deduplicate and sort a list of strings in ascending lexicographic order (insertion/merge helper).
 def xa_macho_dedup_strs_loop(xs, seen, acc):
@@ -574,9 +560,9 @@ def xa_obj_macho_emit(bundle):
     sdk0 = xa_obj_b_sdk(bundle)
     sdk = (sdk0 if (numberp(sdk0) and (sdk0 > 0)) else 0)
     text_str = xa_macho_bytes_str(xa_obj_b_text(bundle))
-    data_bs = xa_macho_norm_bytes_list(xa_obj_b_data(bundle))
+    data_str = xa_macho_bytes_str(xa_obj_b_data(bundle))
     text_sz = al_len(text_str)
-    data_sz = xa_list_len(data_bs)
+    data_sz = al_len(data_str)
     bss_sz = (lambda b: (b if (numberp(b) and (b > 0)) else 0))(xa_obj_b_bss(bundle))
     fileoff = 480
     data_addr = xa_macho_align_up(text_sz, 16)
@@ -746,7 +732,7 @@ def xa_obj_macho_emit(bundle):
             hdr_str,
             text_str,
             xa_macho_zeros_str(text_pad),
-            xa_macho_data_str_loop(data_bs, 0, data_pats, None, 0, None),
+            xa_macho_patch_data_str(data_str, 0, data_pats, None),
             xa_macho_zeros_str(rel_pad),
             xa_macho_relocs_str_loop(trel_enc, None, 0, None),
             xa_macho_relocs_str_loop(drel_enc, None, 0, None),
