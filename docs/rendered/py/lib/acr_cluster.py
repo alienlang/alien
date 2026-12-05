@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 62 fns, 3 structs | 46 effectful]
+# [Alien pure view (python) | 61 fns, 3 structs | 45 effectful]
 # effects: spawn=4
 from __future__ import annotations
 from dataclasses import dataclass
@@ -162,29 +162,17 @@ def acr_cluster__broadcast_peers_loop[M](ks: list[int], peers: dict[int, AcrClus
 def acr_cluster__broadcast_peers[M](peers: dict[int, AcrCluster__RegistryPid], msg: M) -> bool:
     return acr_cluster__broadcast_peers_loop(map_keys(peers), peers, msg)
 
-# Demonitor every remote monitor ref stored in a string->ref map.
+# Retire monitor refs at shutdown, regardless of whether the index uses names or node IDs.
 # local
 # !caps: !actors
-def acr_cluster__demonitor_str_refs(ks: list[str], m: dict[str, int]) -> bool:
-    if (ks is None):
+def acr_cluster__demonitor_map_refs[K](keys: list[K], refs: dict[K, int]) -> bool:
+    if (keys is None):
         return True
     else:
-        k = head(ks)
-        if (k in m):
-            acr_cluster__demonitor(m.get(k))
-        return acr_cluster__demonitor_str_refs(tail(ks), m)
-
-# Demonitor every remote monitor ref stored in an i64->ref map.
-# local
-# !caps: !actors
-def acr_cluster__demonitor_i64_refs(ks: list[int], m: dict[int, int]) -> bool:
-    if (ks is None):
-        return True
-    else:
-        k = head(ks)
-        if (k in m):
-            acr_cluster__demonitor(m.get(k))
-        return acr_cluster__demonitor_i64_refs(tail(ks), m)
+        key = head(keys)
+        if (key in refs):
+            acr_cluster__demonitor(refs.get(key))
+        return acr_cluster__demonitor_map_refs(tail(keys), refs)
 
 # Pre-listen PIDs use node 0 as a local alias, but exit notices use the current node ID.
 # local
@@ -427,12 +415,22 @@ def acr_cluster__reg_loop(my_nid: int, my_port: int, state: AcrCluster__Registry
             node_rmons1 = (map_del(node_rmons, pnid) if al_truthy(evict_peer) else node_rmons)
             return acr_cluster__reg_loop(my_nid, my_port, [names1, rmon_names1, name_rmons1, al_at(state, 3)], peers1, peer_rmons1, node_rmons1, pending)
         case [_xa_m0, reply_to] if (_xa_m0 == sym("cmd-stop") and al_truthy(pidp(reply_to))):
-            acr_cluster__demonitor_str_refs(map_keys(al_at(state, 2)), al_at(state, 2))
-            acr_cluster__demonitor_i64_refs(map_keys(node_rmons), node_rmons)
+            acr_cluster__demonitor_map_refs(map_keys(al_at(state, 2)), al_at(state, 2))
+            acr_cluster__demonitor_map_refs(map_keys(node_rmons), node_rmons)
             acr_cluster__reg_send(reply_to, [sym("stopped"), True])
             return sym("stopped")
         case _:
             return acr_cluster__reg_loop(my_nid, my_port, state, peers, peer_rmons, node_rmons, pending)
+
+# Emit a registry request followed by a selective receive with the common five-second timeout.
+# The caller supplies the reply pattern, guard, and timeout fallback.
+# macro
+def acr_cluster__cluster_reg_rpc(cluster, msg_form, clause, fallback):
+    return [
+        sym("progn"),
+        [sym("send-wire"), [sym("clusternode-reg-pid"), cluster], msg_form],
+        [sym("recv-match"), clause, [[sym(":after"), 5000], fallback]]
+    ]
 
 # Start a local ACR distributed node listener on (node-id, port) and spawn its registry actor.
 # !caps: (!net !actors !try)
@@ -517,70 +515,27 @@ def acr_cluster__cluster_connect(cluster: AcrCluster__ClusterNode, peer_node_id:
 # Register target-pid under global cluster name, replicating to peers and monitoring target-pid for exit.
 # !caps: !actors
 def acr_cluster__cluster_register[M](cluster: AcrCluster__ClusterNode, name: str, target_pid: Pid[M]) -> bool:
-    acr_cluster__send_wire(acr_cluster__clusternode_reg_pid(cluster), [sym("cmd-register"), self(), name, target_pid])
-    __xar_msg = recv_timeout(5000)  # recv-match
-    if __xar_msg is None:
-        return None
-    else:
-        __xar_m = __xar_msg[1]
-        match __xar_m:
-            case [_xa_m0, nm, ok] if (_xa_m0 == sym("reg-ok") and al_equal(nm, name)):
-                return al_bool((not (ok is None)))
+    return acr_cluster__cluster_reg_rpc(cluster, [sym("cmd-register"), self(), name, target_pid], [sym("reg-ok"), nm, ok](_when, al_equal(nm, name), al_bool((not (ok is None)))), None)
 
 # Look up the live pid (local or remote) registered under name across the cluster, or return nil.
 # !caps: !actors
 def acr_cluster__cluster_whereis[M](cluster: AcrCluster__ClusterNode, name: str) -> Pid[M] | None:
-    acr_cluster__send_wire(acr_cluster__clusternode_reg_pid(cluster), [sym("cmd-whereis"), self(), name])
-    __xar_msg = recv_timeout(5000)  # recv-match
-    if __xar_msg is None:
-        return None
-    else:
-        __xar_m = __xar_msg[1]
-        match __xar_m:
-            case [_xa_m0, nm, res] if (_xa_m0 == sym("whereis-reply") and al_equal(nm, name)):
-                if al_truthy(pidp(res)):
-                    return res
-                else:
-                    return None
+    return acr_cluster__cluster_reg_rpc(cluster, [sym("cmd-whereis"), self(), name], [sym("whereis-reply"), nm, res](_when, al_equal(nm, name), (res if al_truthy(pidp(res)) else None)), None)
 
 # Remove name from the cluster registry and propagate unregistration to connected peers.
 # !caps: !actors
 def acr_cluster__cluster_unregister(cluster: AcrCluster__ClusterNode, name: str) -> bool:
-    acr_cluster__send_wire(acr_cluster__clusternode_reg_pid(cluster), [sym("cmd-unregister"), self(), name])
-    __xar_msg = recv_timeout(5000)  # recv-match
-    if __xar_msg is None:
-        return None
-    else:
-        __xar_m = __xar_msg[1]
-        match __xar_m:
-            case [_xa_m0, nm, ok] if (_xa_m0 == sym("unreg-ok") and al_equal(nm, name)):
-                return al_bool((not (ok is None)))
+    return acr_cluster__cluster_reg_rpc(cluster, [sym("cmd-unregister"), self(), name], [sym("unreg-ok"), nm, ok](_when, al_equal(nm, name), al_bool((not (ok is None)))), None)
 
 # Return the list of currently connected live cluster node IDs (including this node).
 # !caps: !actors
 def acr_cluster__cluster_nodes(cluster: AcrCluster__ClusterNode) -> list[int]:
-    acr_cluster__send_wire(acr_cluster__clusternode_reg_pid(cluster), [sym("cmd-nodes"), self()])
-    __xar_msg = recv_timeout(5000)  # recv-match
-    if __xar_msg is None:
-        return [acr_cluster__clusternode_node_id(cluster)]
-    else:
-        __xar_m = __xar_msg[1]
-        match __xar_m:
-            case [_xa_m0, ns] if _xa_m0 == sym("nodes-reply"):
-                return ns
+    return acr_cluster__cluster_reg_rpc(cluster, [sym("cmd-nodes"), self()], [sym("nodes-reply"), ns](ns), [acr_cluster__clusternode_node_id(cluster)])
 
 # Cleanly stop the local cluster registry actor and cancel its active remote monitors.
 # !caps: !actors
 def acr_cluster__cluster_stop(cluster: AcrCluster__ClusterNode) -> bool:
-    acr_cluster__send_wire(acr_cluster__clusternode_reg_pid(cluster), [sym("cmd-stop"), self()])
-    __xar_msg = recv_timeout(5000)  # recv-match
-    if __xar_msg is None:
-        return None
-    else:
-        __xar_m = __xar_msg[1]
-        match __xar_m:
-            case [_xa_m0, ok] if _xa_m0 == sym("stopped"):
-                return al_bool((not (ok is None)))
+    return acr_cluster__cluster_reg_rpc(cluster, [sym("cmd-stop"), self()], [sym("stopped"), ok](al_bool((not (ok is None)))), None)
 
 # Reverse the low four bytes for big-endian frame lengths using one word read or write.
 # local
@@ -702,6 +657,11 @@ def acr_cluster__tls_frame_in_buffer(conn: tls.Tlsconnection, deadline: int, buf
 def acr_cluster__tls_read_frame(conn: tls.Tlsconnection, timeout_ms: int, cursor: AcrCluster__TlsCursor) -> AcrCluster__TlsReadChunk | None:
     return acr_cluster__tls_frame_in_buffer(conn, acr_cluster__tls_frame_deadline(timeout_ms), head(cursor), tail(cursor), 16)
 
+# Close a TLS connection and yield nil on terminal frame or RPC failures.
+# macro
+def acr_cluster__tls_close_nil(conn):
+    return [sym("progn"), [sym("tls/acr-tls-close"), conn], None]
+
 # Write one length-prefixed frame ([u32-be len][payload], max 4 MiB) over TLS 1.3.
 # Packs header and payload into minimum TLS records so each frame avoids extra record crypto/syscalls.
 # Returning nil is always terminal and closes the underlying socket (including >4 MiB errors).
@@ -710,8 +670,7 @@ def acr_cluster__tls_read_frame(conn: tls.Tlsconnection, timeout_ms: int, cursor
 def acr_cluster__tls_write_frame(conn: tls.Tlsconnection, payload: str) -> tls.Tlsconnection | None:
     plen = al_len(payload)
     if ((plen < 0) or (plen > 4194304)):
-        tls.acr_tls_close(conn)
-        return None
+        return acr_cluster__tls_close_nil(conn)
     else:
         return tls.acr_tls_write(conn, (bytes_u32(acr_cluster__tls_swap_u32(plen)) + payload))
 
@@ -729,8 +688,7 @@ def acr_cluster__tls_conn_loop(conn: tls.Tlsconnection, handler: Callable[[str],
         rest = tail(tail(fr))
         hr = xa_try((lambda : handler(req)))
         if (not (vecp(hr) and al_eq(al_at(hr, 0), sym("ok")) and stringp(al_at(hr, 1)))):
-            tls.acr_tls_close(conn1)
-            return None
+            return acr_cluster__tls_close_nil(conn1)
         else:
             resp: str = al_at(hr, 1)
             conn2 = acr_cluster__tls_write_frame(conn1, resp)
@@ -1022,16 +980,14 @@ def acr_cluster__cluster_tls_send(conn: tls.Tlsconnection, payload: str, timeout
     else:
         fr = acr_cluster__tls_read_frame(conn1, timeout_ms, cons("", 0))
         if (fr is None):
-            tls.acr_tls_close(conn1)
-            result = None
+            result = acr_cluster__tls_close_nil(conn1)
         else:
             data = tail(fr)
             cursor = tail(data)
             if al_equal(head(cursor), ""):
                 result = cons(head(fr), head(data))
             else:
-                tls.acr_tls_close(head(fr))
-                result = None
+                result = acr_cluster__tls_close_nil(head(fr))
     assert al_truthy(pair(tls.tlsconnection, str)), "ensures"
     return result
 

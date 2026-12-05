@@ -122,6 +122,9 @@ func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok 
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
+func alList(xs ...any) []any { return xs }
+func alQuasiquote(x any) any { return x }
+func alUnquote(x any) any { return x }
 
 // module acr_net
 
@@ -142,17 +145,36 @@ type DnsAnswersRes = struct{ Head int64; Tail []string }
 // Parsed RFC-1035 DNS response pairing status symbol 'ok with resolved IP strings.
 type DnsParsedResp = struct{ Head AlSym; Tail []string }
 
+// Expand to the exact gradual `compat` wrapper body for one hook call, preserving its dead branch.
+// macro
+func acrNetCompat(call any) any {
+	return alQuasiquote(alList(alSym("let"), alList(alList(alSym("v#"), alList(alSym("if"), alList(alSym("fx="), 0, 1), alList(alSym("quote"), alSym("compat")), alUnquote(call)))), alSym("v#")))
+}
+
+// Expand to the exact `if` hook stub body, adding the caller's extra nil condition when given.
+// Splicing sys-time-ns dynamically keeps the builtin name unqualified in the expanded AST.
+// macro
+func acrNetHookIf(extra any, success any) any {
+	if (extra == nil) {
+		return alQuasiquote(alList(alSym("let"), alList(alList(alSym("_t#"), alList(alUnquote(alSym("sys-time-ns"))))), alList(alSym("if"), alList(alSym("fx="), alSym("_t#"), 0), nil, alUnquote(success))))
+	} else {
+		return alQuasiquote(alList(alSym("let"), alList(alList(alSym("_t#"), alList(alUnquote(alSym("sys-time-ns"))))), alList(alSym("if"), alList(alSym("or"), alList(alSym("fx="), alSym("_t#"), 0), alUnquote(extra)), nil, alUnquote(success))))
+	}
+}
+
+// Expand to the exact `cond` hook stub body, guarding the success value and falling back otherwise.
+// Splicing sys-time-ns dynamically keeps the builtin name unqualified in the expanded AST.
+// macro
+func acrNetHookCond(guard any, success any, failure any) any {
+	return alQuasiquote(alList(alSym("let"), alList(alList(alSym("_t#"), alList(alUnquote(alSym("sys-time-ns"))))), alList(alSym("cond"), alList(alList(alSym("fx="), alSym("_t#"), 0), nil), alList(alUnquote(guard), alUnquote(success)), alList(true, alUnquote(failure)))))
+}
+
 // Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_tcp_listen) port).
 // Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
 // local
 // !caps: !io
 func __acr_rt_tcp_listen(port int64) *FdPort {
-	_t := sysTimeNs()
-	if (_t == 0) {
-		return nil
-	} else {
-		return alCons(port, 0)
-	}
+	return acrNetHookIf(nil, alCons(port, 0))
 }
 
 // Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_tcp_accept) lfd timeout-ms).
@@ -160,14 +182,7 @@ func __acr_rt_tcp_listen(port int64) *FdPort {
 // local
 // !caps: !io
 func __acr_rt_tcp_accept(lfd int64, timeoutMs int64) *int64 {
-	_t := sysTimeNs()
-	if (_t == 0) {
-		return nil
-	} else if (timeoutMs < 0) {
-		return lfd
-	} else {
-		return 0
-	}
+	return acrNetHookCond((timeoutMs < 0), lfd, 0)
 }
 
 // Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_tcp_connect) host port timeout-ms).
@@ -175,14 +190,7 @@ func __acr_rt_tcp_accept(lfd int64, timeoutMs int64) *int64 {
 // local
 // !caps: !io
 func __acr_rt_tcp_connect(host string, port int64, timeoutMs int64) *int64 {
-	_t := sysTimeNs()
-	if (_t == 0) {
-		return nil
-	} else if (stringp(host) && (timeoutMs >= -1)) {
-		return port
-	} else {
-		return 0
-	}
+	return acrNetHookCond((stringp(host) && (timeoutMs >= -1)), port, 0)
 }
 
 // Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_tcp_read) fd max-bytes timeout-ms).
@@ -190,14 +198,7 @@ func __acr_rt_tcp_connect(host string, port int64, timeoutMs int64) *int64 {
 // local
 // !caps: !io
 func __acr_rt_tcp_read(fd int64, maxBytes int64, timeoutMs int64) *string {
-	_t := sysTimeNs()
-	if (_t == 0) {
-		return nil
-	} else if ((fd >= 0) && (maxBytes >= 0) && (timeoutMs >= -1)) {
-		return ""
-	} else {
-		return nil
-	}
+	return acrNetHookCond(((fd >= 0) && (maxBytes >= 0) && (timeoutMs >= -1)), "", nil)
 }
 
 // Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_tcp_write) fd data timeout-ms).
@@ -205,14 +206,7 @@ func __acr_rt_tcp_read(fd int64, maxBytes int64, timeoutMs int64) *string {
 // local
 // !caps: !io
 func __acr_rt_tcp_write(fd int64, data any /* string | XferSpec */, timeoutMs int64) *int64 {
-	_t := sysTimeNs()
-	if (_t == 0) {
-		return nil
-	} else if ((fd >= 0) && stringp(data) && (timeoutMs >= -1)) {
-		return 0
-	} else {
-		return nil
-	}
+	return acrNetHookCond(((fd >= 0) && stringp(data) && (timeoutMs >= -1)), 0, nil)
 }
 
 // Non-inlinable file transfer hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_tcp_sendfile) fd
@@ -220,14 +214,7 @@ func __acr_rt_tcp_write(fd int64, data any /* string | XferSpec */, timeoutMs in
 // local
 // !caps: (!io !fs-ro)
 func __acr_rt_tcp_sendfile(fd int64, spec XferSpec, timeoutMs int64) *int64 {
-	_t := sysTimeNs()
-	if (_t == 0) {
-		return nil
-	} else if ((fd >= 0) && (alAt(spec, 0) == 1) && (timeoutMs >= -1)) {
-		return 0
-	} else {
-		return nil
-	}
+	return acrNetHookCond(((fd >= 0) && (alAt(spec, 0) == 1) && (timeoutMs >= -1)), 0, nil)
 }
 
 // Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_tcp_close) fd).
@@ -235,12 +222,7 @@ func __acr_rt_tcp_sendfile(fd int64, spec XferSpec, timeoutMs int64) *int64 {
 // local
 // !caps: !io
 func __acr_rt_tcp_close(fd int64) bool {
-	_t := sysTimeNs()
-	if (_t == 0) {
-		return nil
-	} else {
-		return (fd >= 0)
-	}
+	return acrNetHookIf(nil, (fd >= 0))
 }
 
 // Non-inlinable clock hook rewritten to the ACR CLOCK_MONOTONIC runtime routine.
@@ -260,12 +242,7 @@ func acrMonotonicNs() int64 {
 // local
 // !caps: !io
 func __acr_rt_tcp_listen_reuseport(port int64) *FdPort {
-	_t := sysTimeNs()
-	if (_t == 0) {
-		return nil
-	} else {
-		return alCons(port, 0)
-	}
+	return acrNetHookIf(nil, alCons(port, 0))
 }
 
 // Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_tcp6_listen) port).
@@ -273,24 +250,14 @@ func __acr_rt_tcp_listen_reuseport(port int64) *FdPort {
 // local
 // !caps: !io
 func __acr_rt_tcp6_listen(port int64) *FdPort {
-	_t := sysTimeNs()
-	if (_t == 0) {
-		return nil
-	} else {
-		return alCons(port, 0)
-	}
+	return acrNetHookIf(nil, alCons(port, 0))
 }
 
 // Non-inlinable hook stub for SO_REUSEPORT IPv6 TCP listen.
 // local
 // !caps: !io
 func __acr_rt_tcp6_listen_reuseport(port int64) *FdPort {
-	_t := sysTimeNs()
-	if (_t == 0) {
-		return nil
-	} else {
-		return alCons(port, 0)
-	}
+	return acrNetHookIf(nil, alCons(port, 0))
 }
 
 // Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_tcp6_connect) host port timeout-ms).
@@ -298,14 +265,7 @@ func __acr_rt_tcp6_listen_reuseport(port int64) *FdPort {
 // local
 // !caps: !io
 func __acr_rt_tcp6_connect(host string, port int64, timeoutMs int64) *int64 {
-	_t := sysTimeNs()
-	if (_t == 0) {
-		return nil
-	} else if (stringp(host) && (timeoutMs >= -1)) {
-		return port
-	} else {
-		return 0
-	}
+	return acrNetHookCond((stringp(host) && (timeoutMs >= -1)), port, 0)
 }
 
 // Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_udp_bind) host port).
@@ -313,12 +273,7 @@ func __acr_rt_tcp6_connect(host string, port int64, timeoutMs int64) *int64 {
 // local
 // !caps: !io
 func __acr_rt_udp_bind(host string, port int64) *FdPort {
-	_t := sysTimeNs()
-	if ((_t == 0) || (!stringp(host))) {
-		return nil
-	} else {
-		return alCons(port, 0)
-	}
+	return acrNetHookIf((!stringp(host)), alCons(port, 0))
 }
 
 // Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_udp_send_to) fd host port data timeout-ms).
@@ -326,14 +281,11 @@ func __acr_rt_udp_bind(host string, port int64) *FdPort {
 // local
 // !caps: !io
 func __acr_rt_udp_send_to(fd int64, host string, port int64, data string, timeoutMs int64) *int64 {
-	_t := sysTimeNs()
-	if (_t == 0) {
-		return nil
-	} else if ((fd >= 0) && stringp(host) && (port > 0) && stringp(data) && (timeoutMs >= -1)) {
-		return 0
-	} else {
-		return nil
-	}
+	return acrNetHookCond(
+		((fd >= 0) && stringp(host) && (port > 0) && stringp(data) && (timeoutMs >= -1)),
+		0,
+		nil,
+	)
 }
 
 // Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_udp_recv_from) fd max-bytes timeout-ms).
@@ -341,14 +293,11 @@ func __acr_rt_udp_send_to(fd int64, host string, port int64, data string, timeou
 // local
 // !caps: !io
 func __acr_rt_udp_recv_from(fd int64, maxBytes int64, timeoutMs int64) *UdpDatagram {
-	_t := sysTimeNs()
-	if (_t == 0) {
-		return nil
-	} else if ((fd >= 0) && (maxBytes >= 0) && (timeoutMs >= -1)) {
-		return alCons("", alCons("", alCons(0, nil)))
-	} else {
-		return nil
-	}
+	return acrNetHookCond(
+		((fd >= 0) && (maxBytes >= 0) && (timeoutMs >= -1)),
+		alCons("", alCons("", alCons(0, nil))),
+		nil,
+	)
 }
 
 // Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_udp_close) fd).
@@ -356,12 +305,7 @@ func __acr_rt_udp_recv_from(fd int64, maxBytes int64, timeoutMs int64) *UdpDatag
 // local
 // !caps: !io
 func __acr_rt_udp_close(fd int64) bool {
-	_t := sysTimeNs()
-	if (_t == 0) {
-		return nil
-	} else {
-		return (fd >= 0)
-	}
+	return acrNetHookIf(nil, (fd >= 0))
 }
 
 // Listen on IPv4 TCP 127.0.0.1:port (or 0.0.0.0:abs(port) when port < 0; 0 picks an ephemeral port).
@@ -409,8 +353,7 @@ func acrTcpListenReuseportOpt(port int64) *FdPort {
 // Listen on IPv4 TCP with SO_REUSEPORT (gradual result).
 // !caps: !io
 func acrTcpListenReuseport[R any](port int64) R {
-	v := func() any { if (0 == 1) { return alSym("compat") }; return __acr_rt_tcp_listen_reuseport(port) }()
-	return v
+	return acrNetCompat(__acr_rt_tcp_listen_reuseport(port))
 }
 
 // Listen on IPv6 TCP [::1]:port (or [::]:abs(port) when port < 0; 0 picks an ephemeral port).
@@ -437,8 +380,7 @@ func acrTcp6ListenReuseportOpt(port int64) *FdPort {
 // Listen on IPv6 TCP with SO_REUSEPORT (gradual result).
 // !caps: !io
 func acrTcp6ListenReuseport[R any](port int64) R {
-	v := func() any { if (0 == 1) { return alSym("compat") }; return __acr_rt_tcp6_listen_reuseport(port) }()
-	return v
+	return acrNetCompat(__acr_rt_tcp6_listen_reuseport(port))
 }
 
 // Bind a non-blocking IPv4/IPv6 UDP socket on host:port ("" -> 0.0.0.0; port 0 picks an ephemeral port).
@@ -466,40 +408,35 @@ func acrUdpRecvFromOpt(fd int64, maxBytes int64, timeoutMs int64) *UdpDatagram {
 // Returns (cons listener-fd bound-port) on success, or nil on error.
 // !caps: !io
 func acrTcpListen[R any](port int64) R {
-	v := func() any { if (0 == 1) { return alSym("compat") }; return __acr_rt_tcp_listen(port) }()
-	return v
+	return acrNetCompat(__acr_rt_tcp_listen(port))
 }
 
 // Accept one IPv4/IPv6 TCP client on listener fd lfd with timeout-ms (< 0 waits indefinitely).
 // Returns client fd on success, or nil on timeout/error.
 // !caps: !io
 func acrTcpAccept[R any](lfd int64, timeoutMs int64) R {
-	v := func() any { if (0 == 1) { return alSym("compat") }; return __acr_rt_tcp_accept(lfd, timeoutMs) }()
-	return v
+	return acrNetCompat(__acr_rt_tcp_accept(lfd, timeoutMs))
 }
 
 // Connect non-blockingly to IPv4 dotted address (or "localhost") host:port with timeout-ms (< 0 infinite).
 // Returns connected client fd on success, or nil on timeout/error.
 // !caps: !io
 func acrTcpConnect[R any](host string, port int64, timeoutMs int64) R {
-	v := func() any { if (0 == 1) { return alSym("compat") }; return __acr_rt_tcp_connect(host, port, timeoutMs) }()
-	return v
+	return acrNetCompat(__acr_rt_tcp_connect(host, port, timeoutMs))
 }
 
 // Read up to max-bytes from TCP socket fd with timeout-ms (< 0 infinite).
 // Returns a string ("" on EOF), or nil on timeout/error.
 // !caps: !io
 func acrTcpRead[R any](fd int64, maxBytes int64, timeoutMs int64) R {
-	v := func() any { if (0 == 1) { return alSym("compat") }; return __acr_rt_tcp_read(fd, maxBytes, timeoutMs) }()
-	return v
+	return acrNetCompat(__acr_rt_tcp_read(fd, maxBytes, timeoutMs))
 }
 
 // Write all bytes of data to TCP socket fd with timeout-ms (< 0 infinite), suppressing SIGPIPE.
 // Returns total bytes written on success, or nil on timeout/error.
 // !caps: !io
 func acrTcpWrite[R any](fd int64, data string, timeoutMs int64) R {
-	v := func() any { if (0 == 1) { return alSym("compat") }; return __acr_rt_tcp_write(fd, data, timeoutMs) }()
-	return v
+	return acrNetCompat(__acr_rt_tcp_write(fd, data, timeoutMs))
 }
 
 // Remove TCP socket fd from the reactor and close it, returning t on success or nil on invalid fd.
@@ -512,40 +449,35 @@ func acrTcpClose(fd int64) bool {
 // Returns (cons listener-fd bound-port) on success, or nil on error.
 // !caps: !io
 func acrTcp6Listen[R any](port int64) R {
-	v := func() any { if (0 == 1) { return alSym("compat") }; return __acr_rt_tcp6_listen(port) }()
-	return v
+	return acrNetCompat(__acr_rt_tcp6_listen(port))
 }
 
 // Connect non-blockingly to IPv6 literal (or "localhost" -> ::1) host:port with timeout-ms (< 0 infinite).
 // Returns connected client fd on success, or nil on timeout/error.
 // !caps: !io
 func acrTcp6Connect[R any](host string, port int64, timeoutMs int64) R {
-	v := func() any { if (0 == 1) { return alSym("compat") }; return __acr_rt_tcp6_connect(host, port, timeoutMs) }()
-	return v
+	return acrNetCompat(__acr_rt_tcp6_connect(host, port, timeoutMs))
 }
 
 // Bind a non-blocking IPv4/IPv6 UDP socket on host:port ("" -> 0.0.0.0; port 0 picks an ephemeral port).
 // Returns (cons fd bound-port) on success, or nil on error.
 // !caps: !io
 func acrUdpBind[R any](host string, port int64) R {
-	v := func() any { if (0 == 1) { return alSym("compat") }; return __acr_rt_udp_bind(host, port) }()
-	return v
+	return acrNetCompat(__acr_rt_udp_bind(host, port))
 }
 
 // Send one UDP datagram to host:port on socket fd with timeout-ms (< 0 infinite).
 // Returns bytes sent on success, or nil on timeout/error.
 // !caps: !io
 func acrUdpSendTo[R any](fd int64, host string, port int64, data string, timeoutMs int64) R {
-	v := func() any { if (0 == 1) { return alSym("compat") }; return __acr_rt_udp_send_to(fd, host, port, data, timeoutMs) }()
-	return v
+	return acrNetCompat(__acr_rt_udp_send_to(fd, host, port, data, timeoutMs))
 }
 
 // Receive one UDP datagram up to max-bytes on socket fd with timeout-ms (< 0 infinite).
 // Returns (list payload-str peer-ip-str peer-port) on success, or nil on timeout/error.
 // !caps: !io
 func acrUdpRecvFrom[R any](fd int64, maxBytes int64, timeoutMs int64) R {
-	v := func() any { if (0 == 1) { return alSym("compat") }; return __acr_rt_udp_recv_from(fd, maxBytes, timeoutMs) }()
-	return v
+	return acrNetCompat(__acr_rt_udp_recv_from(fd, maxBytes, timeoutMs))
 }
 
 // Remove UDP socket fd from the reactor and close it, returning t on success or nil on invalid fd.

@@ -74,6 +74,34 @@ const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigI
 /** Parsed RFC-1035 DNS response pairing status symbol 'ok with resolved IP strings. */
 /** @typedef {[string, readonly string[]]} AcrNet__DnsParsedResp */
 
+/** Expand to the exact gradual `compat` wrapper body for one hook call, preserving its dead branch. */
+// macro
+function acr_net__acrNetCompat(call) {
+  return [sym("let"), [[sym("v#"), [sym("if"), [sym("fx="), 0n, 1n], [sym("quote"), sym("compat")], call]]], sym("v#")];
+}
+
+/**
+ * Expand to the exact `if` hook stub body, adding the caller's extra nil condition when given.
+ * Splicing sys-time-ns dynamically keeps the builtin name unqualified in the expanded AST.
+ */
+// macro
+function acr_net__acrNetHookIf(extra, success) {
+  if ((extra === null)) {
+    return [sym("let"), [[sym("_t#"), [stringToSymbol("sys-time-ns")]]], [sym("if"), [sym("fx="), sym("_t#"), 0n], null, success]];
+  } else {
+    return [sym("let"), [[sym("_t#"), [stringToSymbol("sys-time-ns")]]], [sym("if"), [sym("or"), [sym("fx="), sym("_t#"), 0n], extra], null, success]];
+  }
+}
+
+/**
+ * Expand to the exact `cond` hook stub body, guarding the success value and falling back otherwise.
+ * Splicing sys-time-ns dynamically keeps the builtin name unqualified in the expanded AST.
+ */
+// macro
+function acr_net__acrNetHookCond(guard, success, failure) {
+  return [sym("let"), [[sym("_t#"), [stringToSymbol("sys-time-ns")]]], [sym("cond"), [[sym("fx="), sym("_t#"), 0n], null], [guard, success], [true, failure]]];
+}
+
 /**
  * Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_tcp_listen) port).
  * Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
@@ -81,12 +109,7 @@ const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigI
 // local
 /** @param {bigint} port @caps !io @returns {(AcrNet__FdPort | null)} */
 function acr_net____acr_rt_tcp_listen(port) {
-  const _t = sysTimeNs();
-  if ((_t === 0n)) {
-    return null;
-  } else {
-    return cons(port, 0n);
-  }
+  return acr_net__acrNetHookIf(null, cons(port, 0n));
 }
 
 /**
@@ -96,14 +119,7 @@ function acr_net____acr_rt_tcp_listen(port) {
 // local
 /** @param {bigint} lfd @param {bigint} timeoutMs @caps !io @returns {(bigint | null)} */
 function acr_net____acr_rt_tcp_accept(lfd, timeoutMs) {
-  const _t = sysTimeNs();
-  if ((_t === 0n)) {
-    return null;
-  } else if ((timeoutMs < 0n)) {
-    return lfd;
-  } else {
-    return 0n;
-  }
+  return acr_net__acrNetHookCond(al_bool((timeoutMs < 0n)), lfd, 0n);
 }
 
 /**
@@ -113,14 +129,7 @@ function acr_net____acr_rt_tcp_accept(lfd, timeoutMs) {
 // local
 /** @param {string} host @param {bigint} port @param {bigint} timeoutMs @caps !io @returns {(bigint | null)} */
 function acr_net____acr_rt_tcp_connect(host, port, timeoutMs) {
-  const _t = sysTimeNs();
-  if ((_t === 0n)) {
-    return null;
-  } else if ((stringp(host) && (timeoutMs >= -1n))) {
-    return port;
-  } else {
-    return 0n;
-  }
+  return acr_net__acrNetHookCond((stringp(host) && al_bool((timeoutMs >= -1n))), port, 0n);
 }
 
 /**
@@ -130,14 +139,7 @@ function acr_net____acr_rt_tcp_connect(host, port, timeoutMs) {
 // local
 /** @param {bigint} fd @param {bigint} maxBytes @param {bigint} timeoutMs @caps !io @returns {(string | null)} */
 function acr_net____acr_rt_tcp_read(fd, maxBytes, timeoutMs) {
-  const _t = sysTimeNs();
-  if ((_t === 0n)) {
-    return null;
-  } else if (((fd >= 0n) && (maxBytes >= 0n) && (timeoutMs >= -1n))) {
-    return "";
-  } else {
-    return null;
-  }
+  return acr_net__acrNetHookCond((al_bool((fd >= 0n)) && (al_bool((maxBytes >= 0n)) && al_bool((timeoutMs >= -1n)))), "", null);
 }
 
 /**
@@ -147,14 +149,7 @@ function acr_net____acr_rt_tcp_read(fd, maxBytes, timeoutMs) {
 // local
 /** @param {bigint} fd @param {(string | AcrNet__XferSpec)} data @param {bigint} timeoutMs @caps !io @returns {(bigint | null)} */
 function acr_net____acr_rt_tcp_write(fd, data, timeoutMs) {
-  const _t = sysTimeNs();
-  if ((_t === 0n)) {
-    return null;
-  } else if (((fd >= 0n) && stringp(data) && (timeoutMs >= -1n))) {
-    return 0n;
-  } else {
-    return null;
-  }
+  return acr_net__acrNetHookCond((al_bool((fd >= 0n)) && (stringp(data) && al_bool((timeoutMs >= -1n)))), 0n, null);
 }
 
 /**
@@ -164,14 +159,7 @@ function acr_net____acr_rt_tcp_write(fd, data, timeoutMs) {
 // local
 /** @param {bigint} fd @param {AcrNet__XferSpec} spec @param {bigint} timeoutMs @caps (!io !fs-ro) @returns {(bigint | null)} */
 function acr_net____acr_rt_tcp_sendfile(fd, spec, timeoutMs) {
-  const _t = sysTimeNs();
-  if ((_t === 0n)) {
-    return null;
-  } else if (((fd >= 0n) && (al_at(spec, 0n) === 1n) && (timeoutMs >= -1n))) {
-    return 0n;
-  } else {
-    return null;
-  }
+  return acr_net__acrNetHookCond((al_bool((fd >= 0n)) && (al_bool((al_at(spec, 0n) === 1n)) && al_bool((timeoutMs >= -1n)))), 0n, null);
 }
 
 /**
@@ -181,12 +169,7 @@ function acr_net____acr_rt_tcp_sendfile(fd, spec, timeoutMs) {
 // local
 /** @param {bigint} fd @caps !io @returns {boolean} */
 function acr_net____acr_rt_tcp_close(fd) {
-  const _t = sysTimeNs();
-  if ((_t === 0n)) {
-    return null;
-  } else {
-    return al_bool((fd >= 0n));
-  }
+  return acr_net__acrNetHookIf(null, al_bool((fd >= 0n)));
 }
 
 /** Non-inlinable clock hook rewritten to the ACR CLOCK_MONOTONIC runtime routine. */
@@ -206,12 +189,7 @@ function acr_net__acrMonotonicNs() {
 // local
 /** @param {bigint} port @caps !io @returns {(AcrNet__FdPort | null)} */
 function acr_net____acr_rt_tcp_listen_reuseport(port) {
-  const _t = sysTimeNs();
-  if ((_t === 0n)) {
-    return null;
-  } else {
-    return cons(port, 0n);
-  }
+  return acr_net__acrNetHookIf(null, cons(port, 0n));
 }
 
 /**
@@ -221,24 +199,14 @@ function acr_net____acr_rt_tcp_listen_reuseport(port) {
 // local
 /** @param {bigint} port @caps !io @returns {(AcrNet__FdPort | null)} */
 function acr_net____acr_rt_tcp6_listen(port) {
-  const _t = sysTimeNs();
-  if ((_t === 0n)) {
-    return null;
-  } else {
-    return cons(port, 0n);
-  }
+  return acr_net__acrNetHookIf(null, cons(port, 0n));
 }
 
 /** Non-inlinable hook stub for SO_REUSEPORT IPv6 TCP listen. */
 // local
 /** @param {bigint} port @caps !io @returns {(AcrNet__FdPort | null)} */
 function acr_net____acr_rt_tcp6_listen_reuseport(port) {
-  const _t = sysTimeNs();
-  if ((_t === 0n)) {
-    return null;
-  } else {
-    return cons(port, 0n);
-  }
+  return acr_net__acrNetHookIf(null, cons(port, 0n));
 }
 
 /**
@@ -248,14 +216,7 @@ function acr_net____acr_rt_tcp6_listen_reuseport(port) {
 // local
 /** @param {string} host @param {bigint} port @param {bigint} timeoutMs @caps !io @returns {(bigint | null)} */
 function acr_net____acr_rt_tcp6_connect(host, port, timeoutMs) {
-  const _t = sysTimeNs();
-  if ((_t === 0n)) {
-    return null;
-  } else if ((stringp(host) && (timeoutMs >= -1n))) {
-    return port;
-  } else {
-    return 0n;
-  }
+  return acr_net__acrNetHookCond((stringp(host) && al_bool((timeoutMs >= -1n))), port, 0n);
 }
 
 /**
@@ -265,12 +226,7 @@ function acr_net____acr_rt_tcp6_connect(host, port, timeoutMs) {
 // local
 /** @param {string} host @param {bigint} port @caps !io @returns {(AcrNet__FdPort | null)} */
 function acr_net____acr_rt_udp_bind(host, port) {
-  const _t = sysTimeNs();
-  if (((_t === 0n) || (!stringp(host)))) {
-    return null;
-  } else {
-    return cons(port, 0n);
-  }
+  return acr_net__acrNetHookIf(al_bool((!stringp(host))), cons(port, 0n));
 }
 
 /**
@@ -280,14 +236,10 @@ function acr_net____acr_rt_udp_bind(host, port) {
 // local
 /** @param {bigint} fd @param {string} host @param {bigint} port @param {string} data @param {bigint} timeoutMs @caps !io @returns {(bigint | null)} */
 function acr_net____acr_rt_udp_send_to(fd, host, port, data, timeoutMs) {
-  const _t = sysTimeNs();
-  if ((_t === 0n)) {
-    return null;
-  } else if (((fd >= 0n) && stringp(host) && (port > 0n) && stringp(data) && (timeoutMs >= -1n))) {
-    return 0n;
-  } else {
-    return null;
-  }
+  return acr_net__acrNetHookCond((
+    al_bool((fd >= 0n)) &&
+    (stringp(host) && (al_bool((port > 0n)) && (stringp(data) && al_bool((timeoutMs >= -1n)))))
+  ), 0n, null);
 }
 
 /**
@@ -297,14 +249,7 @@ function acr_net____acr_rt_udp_send_to(fd, host, port, data, timeoutMs) {
 // local
 /** @param {bigint} fd @param {bigint} maxBytes @param {bigint} timeoutMs @caps !io @returns {(AcrNet__UdpDatagram | null)} */
 function acr_net____acr_rt_udp_recv_from(fd, maxBytes, timeoutMs) {
-  const _t = sysTimeNs();
-  if ((_t === 0n)) {
-    return null;
-  } else if (((fd >= 0n) && (maxBytes >= 0n) && (timeoutMs >= -1n))) {
-    return cons("", cons("", cons(0n, null)));
-  } else {
-    return null;
-  }
+  return acr_net__acrNetHookCond((al_bool((fd >= 0n)) && (al_bool((maxBytes >= 0n)) && al_bool((timeoutMs >= -1n)))), cons("", cons("", cons(0n, null))), null);
 }
 
 /**
@@ -314,12 +259,7 @@ function acr_net____acr_rt_udp_recv_from(fd, maxBytes, timeoutMs) {
 // local
 /** @param {bigint} fd @caps !io @returns {boolean} */
 function acr_net____acr_rt_udp_close(fd) {
-  const _t = sysTimeNs();
-  if ((_t === 0n)) {
-    return null;
-  } else {
-    return al_bool((fd >= 0n));
-  }
+  return acr_net__acrNetHookIf(null, al_bool((fd >= 0n)));
 }
 
 /**
@@ -379,8 +319,7 @@ function acr_net__acrTcpListenReuseportOpt(port) {
 /** Listen on IPv4 TCP with SO_REUSEPORT (gradual result). */
 /** @template R @param {bigint} port @caps !io @returns {R} */
 function acr_net__acrTcpListenReuseport(port) {
-  const v = ((0n === 1n) ? sym("compat") : acr_net____acr_rt_tcp_listen_reuseport(port));
-  return v;
+  return acr_net__acrNetCompat(acr_net____acr_rt_tcp_listen_reuseport(port));
 }
 
 /**
@@ -413,8 +352,7 @@ function acr_net__acrTcp6ListenReuseportOpt(port) {
 /** Listen on IPv6 TCP with SO_REUSEPORT (gradual result). */
 /** @template R @param {bigint} port @caps !io @returns {R} */
 function acr_net__acrTcp6ListenReuseport(port) {
-  const v = ((0n === 1n) ? sym("compat") : acr_net____acr_rt_tcp6_listen_reuseport(port));
-  return v;
+  return acr_net__acrNetCompat(acr_net____acr_rt_tcp6_listen_reuseport(port));
 }
 
 /**
@@ -450,8 +388,7 @@ function acr_net__acrUdpRecvFromOpt(fd, maxBytes, timeoutMs) {
  */
 /** @template R @param {bigint} port @caps !io @returns {R} */
 function acr_net__acrTcpListen(port) {
-  const v = ((0n === 1n) ? sym("compat") : acr_net____acr_rt_tcp_listen(port));
-  return v;
+  return acr_net__acrNetCompat(acr_net____acr_rt_tcp_listen(port));
 }
 
 /**
@@ -460,8 +397,7 @@ function acr_net__acrTcpListen(port) {
  */
 /** @template R @param {bigint} lfd @param {bigint} timeoutMs @caps !io @returns {R} */
 function acr_net__acrTcpAccept(lfd, timeoutMs) {
-  const v = ((0n === 1n) ? sym("compat") : acr_net____acr_rt_tcp_accept(lfd, timeoutMs));
-  return v;
+  return acr_net__acrNetCompat(acr_net____acr_rt_tcp_accept(lfd, timeoutMs));
 }
 
 /**
@@ -470,8 +406,7 @@ function acr_net__acrTcpAccept(lfd, timeoutMs) {
  */
 /** @template R @param {string} host @param {bigint} port @param {bigint} timeoutMs @caps !io @returns {R} */
 function acr_net__acrTcpConnect(host, port, timeoutMs) {
-  const v = ((0n === 1n) ? sym("compat") : acr_net____acr_rt_tcp_connect(host, port, timeoutMs));
-  return v;
+  return acr_net__acrNetCompat(acr_net____acr_rt_tcp_connect(host, port, timeoutMs));
 }
 
 /**
@@ -480,8 +415,7 @@ function acr_net__acrTcpConnect(host, port, timeoutMs) {
  */
 /** @template R @param {bigint} fd @param {bigint} maxBytes @param {bigint} timeoutMs @caps !io @returns {R} */
 function acr_net__acrTcpRead(fd, maxBytes, timeoutMs) {
-  const v = ((0n === 1n) ? sym("compat") : acr_net____acr_rt_tcp_read(fd, maxBytes, timeoutMs));
-  return v;
+  return acr_net__acrNetCompat(acr_net____acr_rt_tcp_read(fd, maxBytes, timeoutMs));
 }
 
 /**
@@ -490,8 +424,7 @@ function acr_net__acrTcpRead(fd, maxBytes, timeoutMs) {
  */
 /** @template R @param {bigint} fd @param {string} data @param {bigint} timeoutMs @caps !io @returns {R} */
 function acr_net__acrTcpWrite(fd, data, timeoutMs) {
-  const v = ((0n === 1n) ? sym("compat") : acr_net____acr_rt_tcp_write(fd, data, timeoutMs));
-  return v;
+  return acr_net__acrNetCompat(acr_net____acr_rt_tcp_write(fd, data, timeoutMs));
 }
 
 /** Remove TCP socket fd from the reactor and close it, returning t on success or nil on invalid fd. */
@@ -506,8 +439,7 @@ function acr_net__acrTcpClose(fd) {
  */
 /** @template R @param {bigint} port @caps !io @returns {R} */
 function acr_net__acrTcp6Listen(port) {
-  const v = ((0n === 1n) ? sym("compat") : acr_net____acr_rt_tcp6_listen(port));
-  return v;
+  return acr_net__acrNetCompat(acr_net____acr_rt_tcp6_listen(port));
 }
 
 /**
@@ -516,8 +448,7 @@ function acr_net__acrTcp6Listen(port) {
  */
 /** @template R @param {string} host @param {bigint} port @param {bigint} timeoutMs @caps !io @returns {R} */
 function acr_net__acrTcp6Connect(host, port, timeoutMs) {
-  const v = ((0n === 1n) ? sym("compat") : acr_net____acr_rt_tcp6_connect(host, port, timeoutMs));
-  return v;
+  return acr_net__acrNetCompat(acr_net____acr_rt_tcp6_connect(host, port, timeoutMs));
 }
 
 /**
@@ -526,8 +457,7 @@ function acr_net__acrTcp6Connect(host, port, timeoutMs) {
  */
 /** @template R @param {string} host @param {bigint} port @caps !io @returns {R} */
 function acr_net__acrUdpBind(host, port) {
-  const v = ((0n === 1n) ? sym("compat") : acr_net____acr_rt_udp_bind(host, port));
-  return v;
+  return acr_net__acrNetCompat(acr_net____acr_rt_udp_bind(host, port));
 }
 
 /**
@@ -536,8 +466,7 @@ function acr_net__acrUdpBind(host, port) {
  */
 /** @template R @param {bigint} fd @param {string} host @param {bigint} port @param {string} data @param {bigint} timeoutMs @caps !io @returns {R} */
 function acr_net__acrUdpSendTo(fd, host, port, data, timeoutMs) {
-  const v = ((0n === 1n) ? sym("compat") : acr_net____acr_rt_udp_send_to(fd, host, port, data, timeoutMs));
-  return v;
+  return acr_net__acrNetCompat(acr_net____acr_rt_udp_send_to(fd, host, port, data, timeoutMs));
 }
 
 /**
@@ -546,8 +475,7 @@ function acr_net__acrUdpSendTo(fd, host, port, data, timeoutMs) {
  */
 /** @template R @param {bigint} fd @param {bigint} maxBytes @param {bigint} timeoutMs @caps !io @returns {R} */
 function acr_net__acrUdpRecvFrom(fd, maxBytes, timeoutMs) {
-  const v = ((0n === 1n) ? sym("compat") : acr_net____acr_rt_udp_recv_from(fd, maxBytes, timeoutMs));
-  return v;
+  return acr_net__acrNetCompat(acr_net____acr_rt_udp_recv_from(fd, maxBytes, timeoutMs));
 }
 
 /** Remove UDP socket fd from the reactor and close it, returning t on success or nil on invalid fd. */

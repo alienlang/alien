@@ -12,6 +12,17 @@
           DepOpts make-depopts depopts-max-steps depopts-max-packages depopts-max-versions depopts-cargo
           dep-default-opts dep-resolve dep-resolve-opts dep-verify-solution dep-verify-solution-opts)
 
+  ;; Sequential Result binder: binds each (var expr) to the r/Ok payload of expr in order and returns the first
+  ;; r/Err unchanged; expands to the nested match forms it replaces.
+  (defmacro ok-let (bnds body)
+    (let ((go (lambda (self bs)
+                (if (null bs)
+                  body
+                  (list 'match (car (cdr (car bs)))
+                        (list (list 'r/Err 'ok-let-err) (list 'r/Err 'ok-let-err))
+                        (list (list 'r/Ok (car (car bs))) (self self (cdr bs))))))))
+      (go go bnds)))
+
   ;; A parsed version; build metadata is kept for formatting but never affects precedence.
   (struct SemVer (major i64) (minor i64) (patch i64) (pre (list str)) (build (list str)))
 
@@ -195,6 +206,21 @@
   ;; A list without its first k elements.
   (def- (drop-n a) ((xs (list a)) (k i64)) -> (list a)
     (if (or (fx<= k 0) (null xs)) xs (drop-n (cdr xs) (fx- k 1))))
+
+  ;; Body of a stable merge (self) of the sorted lists xs and ys onto the reversed prefix acc: the head of ys goes
+  ;; first exactly when take-y holds, so ties keep xs first.
+  (defmacro merge-body (self take-y)
+    `(cond
+       ((null xs) (append (reverse acc) ys))
+       ((null ys) (append (reverse acc) xs))
+       (,take-y (,self xs (cdr ys) (cons (car ys) acc)))
+       (t (,self (cdr xs) ys (cons (car xs) acc)))))
+
+  ;; Body of an O(n log n) merge sort (self) of the n-element list xs using the merge function merge.
+  (defmacro msort-body (self merge)
+    `(if (fx< n 2) xs
+       (let ((h (fx/ n 2)))
+         (,merge (,self (take-n xs h nil) h) (,self (drop-n xs h) (fx- n h)) nil))))
 
   ;; Bytewise comparison from offset i, shorter prefix first.
   (def- cmp-bytes ((a str) (b str) (i i64)) -> i64
@@ -620,9 +646,8 @@
 
   ;; Exactly the versions matching both requirements, normalized; fails when the result is too large to print.
   (def semver-req-intersect ((a SemVerReq) (b SemVerReq)) -> (r/Result SemVerReq str)
-    (match (and-capped (semverreq-sets a) (semverreq-sets b) nil 0)
-      ((r/Err e) (r/Err e))
-      ((r/Ok xs) (finish-req xs))))
+    (ok-let ((xs (and-capped (semverreq-sets a) (semverreq-sets b) nil 0)))
+      (finish-req xs)))
 
   ;; Accumulated pairwise intersections that trigger an intermediate normalization.
   (def- max-pair-sets () -> i64 1024)
@@ -649,17 +674,11 @@
 
   ;; Merges two sorted set lists.
   (def- merge-sets ((xs (list ReqSet)) (ys (list ReqSet)) (acc (list ReqSet))) -> (list ReqSet)
-    (cond
-      ((null xs) (append (reverse acc) ys))
-      ((null ys) (append (reverse acc) xs))
-      ((fx> (cmp-set (car xs) (car ys)) 0) (merge-sets xs (cdr ys) (cons (car ys) acc)))
-      (t (merge-sets (cdr xs) ys (cons (car xs) acc)))))
+    (merge-body merge-sets (fx> (cmp-set (car xs) (car ys)) 0)))
 
   ;; O(n log n) stable sort of sets.
   (def- sort-sets ((xs (list ReqSet)) (n i64)) -> (list ReqSet)
-    (if (fx< n 2) xs
-      (let ((h (fx/ n 2)))
-        (merge-sets (sort-sets (take-n xs h nil) h) (sort-sets (drop-n xs h) (fx- n h)) nil))))
+    (msort-body sort-sets merge-sets))
 
   ;; True when s admits some pre-release on the tuple of its pre-tagged bound b (least candidates as in pre-cands?).
   (def- admits-pre? ((s ReqSet) (b Bound)) -> bool
@@ -830,18 +849,11 @@
 
   ;; Merges two descending lists (stable: ties keep the left list first).
   (def- merge-vers ((xs (list CVer)) (ys (list CVer)) (acc (list CVer))) -> (list CVer)
-    (cond
-      ((null xs) (append (reverse acc) ys))
-      ((null ys) (append (reverse acc) xs))
-      ((fx< (semver-cmp (cver-ver (car xs)) (cver-ver (car ys))) 0) (merge-vers xs (cdr ys) (cons (car ys) acc)))
-      (t (merge-vers (cdr xs) ys (cons (car xs) acc)))))
-
+    (merge-body merge-vers (fx< (semver-cmp (cver-ver (car xs)) (cver-ver (car ys))) 0)))
 
   ;; O(n log n) descending sort, so a package with many releases cannot cost quadratic time.
   (def- sort-vers ((xs (list CVer)) (n i64)) -> (list CVer)
-    (if (fx< n 2) xs
-      (let ((h (fx/ n 2)))
-        (merge-vers (sort-vers (take-n xs h nil) h) (sort-vers (drop-n xs h) (fx- n h)) nil))))
+    (msort-body sort-vers merge-vers))
 
   ;; First release whose precedence equals its successor's in a sorted list, or "".
   (def- dup-ver ((xs (list CVer))) -> str
@@ -859,9 +871,8 @@
         (match (semver-parse (depversion-version dv))
           ((r/Err e) (r/Err (cat e " (package \"" name "\")")))
           ((r/Ok v)
-           (match (compile-deps (depversion-deps dv) (label name (depversion-version dv)) cargo (map) nil)
-             ((r/Err e) (r/Err e))
-             ((r/Ok ds) (compile-vers name (cdr vs) cargo (cons (make-cver v (depversion-version dv) ds) acc)))))))))
+           (ok-let ((ds (compile-deps (depversion-deps dv) (label name (depversion-version dv)) cargo (map) nil)))
+             (compile-vers name (cdr vs) cargo (cons (make-cver v (depversion-version dv) ds) acc))))))))
 
   ;; Validates the registry against the package and release budgets and builds the index.
   (def- compile-reg ((pkgs (list DepPackage)) (opts DepOpts) (np i64) (nv i64) (ne i64) (index (map str CPkg))) -> Reg
@@ -909,16 +920,11 @@
 
   ;; Merges two sorted name lists.
   (def- merge-names ((xs (list str)) (ys (list str)) (acc (list str))) -> (list str)
-    (cond
-      ((null xs) (append (reverse acc) ys))
-      ((null ys) (append (reverse acc) xs))
-      ((fx> (cmp-bytes (car xs) (car ys) 0) 0) (merge-names xs (cdr ys) (cons (car ys) acc)))
-      (t (merge-names (cdr xs) ys (cons (car xs) acc)))))
+    (merge-body merge-names (fx> (cmp-bytes (car xs) (car ys) 0) 0)))
 
   ;; O(n log n) sort of names in byte order.
   (def- sort-names ((xs (list str)) (n i64)) -> (list str)
-    (if (fx< n 2) xs
-      (let ((h (fx/ n 2))) (merge-names (sort-names (take-n xs h nil) h) (sort-names (drop-n xs h) (fx- n h)) nil))))
+    (msort-body sort-names merge-names))
 
   ;; Drops adjacent duplicates of a sorted list.
   (def- uniq-names ((xs (list str)) (acc (list str))) -> (list str)
@@ -1050,9 +1056,10 @@
         (t (try-cands ctx sel reqs pend cm ap (choice-name ch) (choice-xs ch) (choice-steps ch) why limit)))))
 
   ;; Parses root requirements (at most 10000), which must name registry packages.
-  (def- compile-roots ((roots (list (pair str str))) (index (map str CPkg)) (cargo bool) (acc (list DepReq))) -> (r/Result (list DepReq) str)
-    (if (null acc) (if (fx> (length roots) (max-roots)) (r/Err "semver: too many root requirements (max 10000)") (roots-loop roots index cargo nil))
-      (roots-loop roots index cargo acc)))
+  (def- compile-roots ((roots (list (pair str str))) (index (map str CPkg)) (cargo bool)) -> (r/Result (list DepReq) str)
+    (if (fx> (length roots) (max-roots))
+      (r/Err "semver: too many root requirements (max 10000)")
+      (roots-loop roots index cargo nil)))
 
   ;; Worker for compile-roots.
   (def- roots-loop ((roots (list (pair str str))) (index (map str CPkg)) (cargo bool) (acc (list DepReq))) -> (r/Result (list DepReq) str)
@@ -1071,22 +1078,18 @@
 
   ;; Resolves roots against the registry within explicit budgets; never raises.
   (def dep-resolve-opts ((registry (list DepPackage)) (roots (list (pair str str))) (raw DepOpts)) -> (r/Result (map str str) str)
-    (match (clamp-opts raw)
-      ((r/Err e) (r/Err e))
-      ((r/Ok opts)
-       (let ((reg (compile-reg registry opts 0 0 0 (map))))
-           (if (fx> (len (reg-err reg)) 0) (r/Err (reg-err reg))
-             (match (compile-roots roots (reg-index reg) (depopts-cargo opts) nil)
-               ((r/Err e) (r/Err e))
-               ((r/Ok rs)
-                (let* ((nw0 (narrow (map) (map) rs (reg-index reg) (map) 0))
-                       (o (search (reg-index reg) (map) (add-reqs (map) rs) (pend-init rs) (narrowed-cm nw0) (narrowed-ap nw0)
-                                  (narrowed-cost nw0) "" (depopts-max-steps opts))))
-                  (cond
-                    ((fx= (out-status o) 1) (r/Ok (lock-of (map-keys (out-sel o)) (out-sel o) (map))))
-                    ((fx= (out-status o) 2) (r/Err (cat "semver: resolver exceeded max-steps (" (str (depopts-max-steps opts)) ")")))
-                    ((fx> (len (out-why o)) 0) (r/Err (out-why o)))
-                    (t (r/Err "semver: requirements are unsatisfiable")))))))))))
+    (ok-let ((opts (clamp-opts raw)))
+      (let ((reg (compile-reg registry opts 0 0 0 (map))))
+          (if (fx> (len (reg-err reg)) 0) (r/Err (reg-err reg))
+            (ok-let ((rs (compile-roots roots (reg-index reg) (depopts-cargo opts))))
+              (let* ((nw0 (narrow (map) (map) rs (reg-index reg) (map) 0))
+                     (o (search (reg-index reg) (map) (add-reqs (map) rs) (pend-init rs) (narrowed-cm nw0) (narrowed-ap nw0)
+                                (narrowed-cost nw0) "" (depopts-max-steps opts))))
+                (cond
+                  ((fx= (out-status o) 1) (r/Ok (lock-of (map-keys (out-sel o)) (out-sel o) (map))))
+                  ((fx= (out-status o) 2) (r/Err (cat "semver: resolver exceeded max-steps (" (str (depopts-max-steps opts)) ")")))
+                  ((fx> (len (out-why o)) 0) (r/Err (out-why o)))
+                  (t (r/Err "semver: requirements are unsatisfiable")))))))))
 
   ;; Resolves with the default budgets and npm requirement syntax.
   (def dep-resolve ((registry (list DepPackage)) (roots (list (pair str str)))) -> (r/Result (map str str) str)
@@ -1181,29 +1184,21 @@
   (def- unreached ((names (list str)) (seen (map str bool))) -> (? str)
     (cond ((null names) nil) ((has seen (car names)) (unreached (cdr names) seen)) (t (car names))))
 
-  ;; Root names.
-  (def- root-names ((rs (list DepReq)) (acc (list str))) -> (list str)
-    (if (null rs) acc (root-names (cdr rs) (cons (depreq-target (car rs)) acc))))
-
   ;; Checks every root and transitive requirement, exact registry versions, reachability and acyclicity.
   (def dep-verify-solution-opts ((registry (list DepPackage)) (roots (list (pair str str))) (lock (map str str)) (raw DepOpts)) -> (r/Result bool str)
-    (match (clamp-opts raw)
-      ((r/Err e) (r/Err e))
-      ((r/Ok opts)
-       (let ((reg (compile-reg registry opts 0 0 0 (map))))
-         (if (fx> (len (reg-err reg)) 0) (r/Err (reg-err reg))
-           (match (compile-roots roots (reg-index reg) (depopts-cargo opts) nil)
-             ((r/Err e) (r/Err e))
-             ((r/Ok rs)
-              (let* ((names (map-keys lock)) (rl (resolve-lock names (reg-index reg) lock (map))) (m (resolved-m rl))
-                     (e1 (if (fx> (len (resolved-err rl)) 0) (resolved-err rl) (check-reqs rs m)))
-                     (e2 (if (fx> (len e1) 0) e1 (check-locked names m))))
-                (if (fx> (len e2) 0) (r/Err e2)
-                  (let ((stray (unreached names (reach-all (root-names rs nil) m (map)))))
-                    (cond
-                      ((not (null stray)) (r/Err (cat "semver: locked package \"" stray "\" is not required")))
-                      ((not (acyclic? names m)) (r/Err "semver: lock contains a dependency cycle"))
-                      (t (r/Ok t)))))))))))))
+    (ok-let ((opts (clamp-opts raw)))
+      (let ((reg (compile-reg registry opts 0 0 0 (map))))
+        (if (fx> (len (reg-err reg)) 0) (r/Err (reg-err reg))
+          (ok-let ((rs (compile-roots roots (reg-index reg) (depopts-cargo opts))))
+            (let* ((names (map-keys lock)) (rl (resolve-lock names (reg-index reg) lock (map))) (m (resolved-m rl))
+                   (e1 (if (fx> (len (resolved-err rl)) 0) (resolved-err rl) (check-reqs rs m)))
+                   (e2 (if (fx> (len e1) 0) e1 (check-locked names m))))
+              (if (fx> (len e2) 0) (r/Err e2)
+                (let ((stray (unreached names (reach-all (targets rs nil) m (map)))))
+                  (cond
+                    ((not (null stray)) (r/Err (cat "semver: locked package \"" stray "\" is not required")))
+                    ((not (acyclic? names m)) (r/Err "semver: lock contains a dependency cycle"))
+                    (t (r/Ok t)))))))))))
 
   ;; Verifies with the default options.
   (def dep-verify-solution ((registry (list DepPackage)) (roots (list (pair str str))) (lock (map str str))) -> (r/Result bool str)

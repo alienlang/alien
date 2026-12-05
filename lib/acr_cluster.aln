@@ -118,21 +118,13 @@
   (def- (broadcast-peers m) ((peers (map i64 RegistryPid)) (msg m)) -> bool (!actors !try)
     (broadcast-peers-loop (map-keys peers) peers msg))
 
-  ;; Demonitor every remote monitor ref stored in a string->ref map.
-  (def- demonitor-str-refs ((ks (list str)) (m (map str i64))) -> bool !actors
-    (if (null ks)
+  ;; Retire monitor refs at shutdown, regardless of whether the index uses names or node IDs.
+  (def- (demonitor-map-refs k) ((keys (list k)) (refs (map k i64))) -> bool !actors
+    (if (null keys)
       t
-      (let ((k (car ks)))
-        (if (has m k) (demonitor (get m k)) nil)
-        (demonitor-str-refs (cdr ks) m))))
-
-  ;; Demonitor every remote monitor ref stored in an i64->ref map.
-  (def- demonitor-i64-refs ((ks (list i64)) (m (map i64 i64))) -> bool !actors
-    (if (null ks)
-      t
-      (let ((k (car ks)))
-        (if (has m k) (demonitor (get m k)) nil)
-        (demonitor-i64-refs (cdr ks) m))))
+      (let ((key (car keys)))
+        (if (has refs key) (demonitor (get refs key)) nil)
+        (demonitor-map-refs (cdr keys) refs))))
 
   ;; Pre-listen PIDs use node 0 as a local alias, but exit notices use the current node ID.
   (def- local-watch-key ((p ServicePid) (nid i64)) -> str
@@ -357,8 +349,8 @@
 
             ;; Local command: (cmd-stop reply-to)
             ((list 'cmd-stop reply-to) :when (pidp reply-to)
-             (demonitor-str-refs (map-keys (at state 2)) (at state 2))
-             (demonitor-i64-refs (map-keys node-rmons) node-rmons)
+             (demonitor-map-refs (map-keys (at state 2)) (at state 2))
+             (demonitor-map-refs (map-keys node-rmons) node-rmons)
              (reg-send reply-to (list 'stopped t))
              'stopped)
 
@@ -368,6 +360,13 @@
   ;; ============================================================================
   ;; 4. Public Cluster Registry API
   ;; ============================================================================
+
+  ;; Emit a registry request followed by a selective receive with the common five-second timeout.
+  ;; The caller supplies the reply pattern, guard, and timeout fallback.
+  (defmacro cluster-reg-rpc (cluster msg-form clause fallback)
+    (list 'progn
+      (list 'send-wire (list 'clusternode-reg-pid cluster) msg-form)
+      (list 'recv-match clause (list (list ':after 5000) fallback))))
 
   ;; Start a local ACR distributed node listener on (node-id, port) and spawn its registry actor.
   (def cluster-start ((node-id i64) (port i64)) -> ClusterNode (!net !actors !try)
@@ -417,38 +416,28 @@
 
   ;; Register target-pid under global cluster name, replicating to peers and monitoring target-pid for exit.
   (def (cluster-register m) ((cluster ClusterNode) (name str) (target-pid (pid m))) -> bool !actors
-    (send-wire (clusternode-reg-pid cluster) (list 'cmd-register (self) name target-pid))
-    (recv-match
-      ((list 'reg-ok nm ok) :when (equal nm name) (not (null ok)))
-      ((:after 5000) nil)))
+    (cluster-reg-rpc cluster (list 'cmd-register (self) name target-pid)
+      ((list 'reg-ok nm ok) :when (equal nm name) (not (null ok))) nil))
 
   ;; Look up the live pid (local or remote) registered under name across the cluster, or return nil.
   (def (cluster-whereis m) ((cluster ClusterNode) (name str)) -> (? (pid m)) !actors
-    (send-wire (clusternode-reg-pid cluster) (list 'cmd-whereis (self) name))
-    (recv-match
-      ((list 'whereis-reply nm res) :when (equal nm name) (if (pidp res) res nil))
-      ((:after 5000) nil)))
+    (cluster-reg-rpc cluster (list 'cmd-whereis (self) name)
+      ((list 'whereis-reply nm res) :when (equal nm name) (if (pidp res) res nil)) nil))
 
   ;; Remove name from the cluster registry and propagate unregistration to connected peers.
   (def cluster-unregister ((cluster ClusterNode) (name str)) -> bool !actors
-    (send-wire (clusternode-reg-pid cluster) (list 'cmd-unregister (self) name))
-    (recv-match
-      ((list 'unreg-ok nm ok) :when (equal nm name) (not (null ok)))
-      ((:after 5000) nil)))
+    (cluster-reg-rpc cluster (list 'cmd-unregister (self) name)
+      ((list 'unreg-ok nm ok) :when (equal nm name) (not (null ok))) nil))
 
   ;; Return the list of currently connected live cluster node IDs (including this node).
   (def cluster-nodes ((cluster ClusterNode)) -> (list i64) !actors
-    (send-wire (clusternode-reg-pid cluster) (list 'cmd-nodes (self)))
-    (recv-match
-      ((list 'nodes-reply ns) ns)
-      ((:after 5000) (list (clusternode-node-id cluster)))))
+    (cluster-reg-rpc cluster (list 'cmd-nodes (self))
+      ((list 'nodes-reply ns) ns) (list (clusternode-node-id cluster))))
 
   ;; Cleanly stop the local cluster registry actor and cancel its active remote monitors.
   (def cluster-stop ((cluster ClusterNode)) -> bool !actors
-    (send-wire (clusternode-reg-pid cluster) (list 'cmd-stop (self)))
-    (recv-match
-      ((list 'stopped ok) (not (null ok)))
-      ((:after 5000) nil)))
+    (cluster-reg-rpc cluster (list 'cmd-stop (self))
+      ((list 'stopped ok) (not (null ok))) nil))
 
   ;; ============================================================================
   ;; 5. Optional TLS 1.3 Encrypted Inter-Node Bridge (Built on lib/acr_tls.aln)
@@ -534,15 +523,17 @@
   (def- tls-read-frame ((conn tls/TLSConnection) (timeout-ms i64) (cursor TlsCursor)) -> (? TlsReadChunk) !io
     (tls-frame-in-buffer conn (tls-frame-deadline timeout-ms) (car cursor) (cdr cursor) 16))
 
+  ;; Close a TLS connection and yield nil on terminal frame or RPC failures.
+  (defmacro tls-close-nil (conn)
+    `(progn (tls/acr-tls-close ,conn) nil))
+
   ;; Write one length-prefixed frame ([u32-be len][payload], max 4 MiB) over TLS 1.3.
   ;; Packs header and payload into minimum TLS records so each frame avoids extra record crypto/syscalls.
   ;; Returning nil is always terminal and closes the underlying socket (including >4 MiB errors).
   (def- tls-write-frame ((conn tls/TLSConnection) (payload str)) -> (? tls/TLSConnection) !io
     (let ((plen (len payload)))
       (if (or (fx< plen 0) (fx> plen 4194304))
-        (progn
-          (tls/acr-tls-close conn)
-          nil)
+        (tls-close-nil conn)
         (tls/acr-tls-write conn (cat (bytes-u32 (tls-swap-u32 plen)) payload)))))
 
   ;; Serve persistent length-prefixed encrypted RPC frames on one accepted TLS 1.3 connection.
@@ -556,9 +547,7 @@
                (rest (cdr (cdr fr)))
                (hr (xa-try (lambda () (funcall handler req)))))
           (if (not (and (vecp hr) (eq (at hr 0) 'ok) (stringp (at hr 1))))
-            (progn
-              (tls/acr-tls-close conn1)
-              nil)
+            (tls-close-nil conn1)
             (let* (((resp str) (at hr 1))
                    (conn2 (tls-write-frame conn1 resp)))
               (if (null conn2)
@@ -782,16 +771,12 @@
         nil
         (let ((fr (tls-read-frame conn1 timeout-ms '("" . 0))))
           (if (null fr)
-            (progn
-              (tls/acr-tls-close conn1)
-              nil)
+            (tls-close-nil conn1)
             (let* ((data (cdr fr)) (cursor (cdr data)))
               (if (equal (car cursor) "")
                 (cons (car fr) (car data))
-                (progn
-                  ;; This API has one outstanding request and nowhere to retain unsolicited bytes.
-                  (tls/acr-tls-close (car fr))
-                  nil))))))))
+                ;; This API has one outstanding request and nowhere to retain unsolicited bytes.
+                (tls-close-nil (car fr)))))))))
 
   ;; Send TLS 1.3 close_notify and close the encrypted inter-node tunnel socket.
   (def cluster-tls-close ((conn tls/TLSConnection)) -> bool !io

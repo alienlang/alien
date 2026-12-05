@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 121 fns, 17 structs | 52 effectful]
+// [Alien pure view (go) | 120 fns, 17 structs | 52 effectful]
 // effects: spawn=1
 package acr_observer
 
@@ -124,6 +124,7 @@ func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
 func alIsPair(x any) bool { _, ok := x.(AlPair); return ok }
+func alList(xs ...any) []any { return xs }
 func alGet(m map[any]any, k any) any { return m[k] }
 func alMapGetOr(m any, k any, d any) any {
 	mp, ok := m.(map[any]any)
@@ -152,6 +153,8 @@ func alDel(m map[any]any, k any) map[any]any {
 }
 func alRecv() any { return nil }
 func alRecvTimeout(ms int64) any { _ = ms; return nil }
+func alQuasiquote(x any) any { return x }
+func alUnquoteSplice(x any) any { return x }
 
 // module acr_observer
 
@@ -1317,41 +1320,47 @@ func jsonStrListLoop(xs []string, acc []string) string {
 	}
 }
 
+// Build static JSON field prefixes; values must already be JSON-encoded expressions.
+// macro
+func obsJsonObject(fields ...any) any {
+	parts := func(loop any, remaining any, prefix any, acc any) any {
+		if (remaining == nil) {
+			return reverse(alCons("}", acc))
+		} else {
+			field := alHead(remaining)
+			return loop(
+				loop,
+				alTail(remaining),
+				",",
+				alCons(alHead(alTail(field)), alCons(alCat(prefix, "\"", alHead(field), "\":"), acc)),
+			)
+		}
+	}
+	if (fields == nil) {
+		return "{}"
+	} else {
+		return alQuasiquote(alList(alSym("bytes-concat"), alList(alSym("list"), alUnquoteSplice(parts(parts, fields, "{", nil)))))
+	}
+}
+
 // Serialize an ObsSummary record into a JSON object string.
 // local
 func summaryToJson(s ObsSummary, nodeName string, allowKill bool) string {
-	return bytesConcat(
-		[]any{
-			"{\"node\":",
-			jsonStr(nodeName),
-			",\"live\":",
-			alStr(obssummaryLive(s)),
-			",\"dead\":",
-			alStr(obssummaryDead(s)),
-			",\"crashes\":",
-			alStr(obssummaryCrashes(s)),
-			",\"total_registered\":",
-			alStr(obssummaryTotalRegistered(s)),
-			",\"total_messages\":",
-			alStr(obssummaryTotalMessages(s)),
-			",\"total_events\":",
-			alStr(obssummaryTotalEvents(s)),
-			",\"event_count\":",
-			alStr(obssummaryEventCount(s)),
-			",\"event_cap\":",
-			alStr(obssummaryEventCap(s)),
-			",\"uptime_ms\":",
-			alStr(obssummaryUptimeMs(s)),
-			",\"throughput_per_sec\":",
-			alStr(obssummaryThroughputPerSec(s)),
-			",\"supervisors\":",
-			alStr(obssummarySupervisors(s)),
-			",\"ws_clients\":",
-			alStr(obssummaryWsClients(s)),
-			",\"allow_kill\":",
-			func() any { if alTruthy(allowKill) { return "true" }; return "false" }(),
-			"}",
-		},
+	return obsJsonObject(
+		"node"(jsonStr(nodeName)),
+		"live"(alStr(obssummaryLive(s))),
+		"dead"(alStr(obssummaryDead(s))),
+		"crashes"(alStr(obssummaryCrashes(s))),
+		"total_registered"(alStr(obssummaryTotalRegistered(s))),
+		"total_messages"(alStr(obssummaryTotalMessages(s))),
+		"total_events"(alStr(obssummaryTotalEvents(s))),
+		"event_count"(alStr(obssummaryEventCount(s))),
+		"event_cap"(alStr(obssummaryEventCap(s))),
+		"uptime_ms"(alStr(obssummaryUptimeMs(s))),
+		"throughput_per_sec"(alStr(obssummaryThroughputPerSec(s))),
+		"supervisors"(alStr(obssummarySupervisors(s))),
+		"ws_clients"(alStr(obssummaryWsClients(s))),
+		"allow_kill"(func() any { if alTruthy(allowKill) { return "true" }; return "false" }()),
 	)
 }
 
@@ -1362,34 +1371,19 @@ func processToJson(p ObsProcess, nowMs int64) string {
 	endMs := func() any { if alTruthy(aliveP) { return nowMs }; return obsprocessExitedMs(p) }()
 	up0 := alWrap((endMs - obsprocessRegisteredMs(p)))
 	upMs := func() any { if (up0 < 0) { return 0 }; return up0 }()
-	return bytesConcat(
-		[]any{
-			"{\"id\":",
-			alStr(obsprocessId(p)),
-			",\"pid\":",
-			jsonStr(alCat("pid#", alStr(obsprocessId(p)))),
-			",\"name\":",
-			jsonStr(obsprocessName(p)),
-			",\"status\":",
-			jsonStr(func() any { if alTruthy(aliveP) { return "alive" }; return "dead" }()),
-			",\"role\":",
-			jsonStr(obsprocessRole(p)),
-			",\"tags\":",
-			jsonStrListLoop(obsprocessTags(p), nil),
-			",\"msg_count\":",
-			alStr(obsprocessMsgCount(p)),
-			",\"latency_us\":",
-			alStr(obsprocessLatencyUs(p)),
-			",\"uptime_ms\":",
-			alStr(upMs),
-			",\"registered_ms\":",
-			alStr(obsprocessRegisteredMs(p)),
-			",\"exited_ms\":",
-			alStr(obsprocessExitedMs(p)),
-			",\"exit_reason\":",
-			jsonStr(obsprocessExitReason(p)),
-			"}",
-		},
+	return obsJsonObject(
+		"id"(alStr(obsprocessId(p))),
+		"pid"(jsonStr(alCat("pid#", alStr(obsprocessId(p))))),
+		"name"(jsonStr(obsprocessName(p))),
+		"status"(jsonStr(func() any { if alTruthy(aliveP) { return "alive" }; return "dead" }())),
+		"role"(jsonStr(obsprocessRole(p))),
+		"tags"(jsonStrListLoop(obsprocessTags(p), nil)),
+		"msg_count"(alStr(obsprocessMsgCount(p))),
+		"latency_us"(alStr(obsprocessLatencyUs(p))),
+		"uptime_ms"(alStr(upMs)),
+		"registered_ms"(alStr(obsprocessRegisteredMs(p))),
+		"exited_ms"(alStr(obsprocessExitedMs(p))),
+		"exit_reason"(jsonStr(obsprocessExitReason(p))),
 	)
 }
 
@@ -1406,24 +1400,14 @@ func processesToJsonLoop(ps []ObsProcess, nowMs int64, acc []string) string {
 // Serialize one ObsEvent record into a JSON object string.
 // local
 func eventToJson(ev ObsEvent) string {
-	return bytesConcat(
-		[]any{
-			"{\"seq\":",
-			alStr(obseventSeq(ev)),
-			",\"ts_ms\":",
-			alStr(obseventTsMs(ev)),
-			",\"kind\":",
-			jsonStr(obseventKind(ev)),
-			",\"pid_id\":",
-			alStr(obseventPidId(ev)),
-			",\"name\":",
-			jsonStr(obseventName(ev)),
-			",\"detail\":",
-			jsonStr(obseventDetail(ev)),
-			",\"latency_us\":",
-			alStr(obseventLatencyUs(ev)),
-			"}",
-		},
+	return obsJsonObject(
+		"seq"(alStr(obseventSeq(ev))),
+		"ts_ms"(alStr(obseventTsMs(ev))),
+		"kind"(jsonStr(obseventKind(ev))),
+		"pid_id"(alStr(obseventPidId(ev))),
+		"name"(jsonStr(obseventName(ev))),
+		"detail"(jsonStr(obseventDetail(ev))),
+		"latency_us"(alStr(obseventLatencyUs(ev))),
 	)
 }
 
@@ -2833,6 +2817,19 @@ func rpcJsonOpt(engine AlPid[ObsCmd], ref int64, cmd ObsCmd, timeoutMs int64) *s
 	}
 }
 
+// Pre-render the fixed table skeleton from trusted literal column labels and a body id.
+// macro
+func obsDashboardTable(bodyId any, labels ...any) any {
+	cells := func(loop any, remaining any, acc any) any {
+		if (remaining == nil) {
+			return acc
+		} else {
+			return loop(loop, alTail(remaining), alCat(acc, "<th>", alHead(remaining), "</th>"))
+		}
+	}
+	return alCat(cells(cells, labels, "<table><thead><tr>"), "</tr></thead><tbody id=\"", bodyId, "\"></tbody></table>")
+}
+
 // Render the self-contained HTML+CSS+JS Erlang :observer-style dashboard with XSS-safe node name.
 // local
 func renderDashboardHtml(opts ObsOpts, wsPort int64, killToken string) string {
@@ -2874,13 +2871,22 @@ func renderDashboardHtml(opts ObsOpts, wsPort int64, killToken string) string {
 			"<button onclick=\"refreshAll()\">Refresh</button></div></div>",
 			"<div class=\"cards\" id=\"cards\"></div>",
 			"<h2>Processes / Actors</h2>",
-			"<table><thead><tr><th>ID</th><th>Name</th><th>Role</th><th>Status</th><th>Tags</th>",
-			"<th>Msgs</th><th>Lat(us)</th><th>Uptime(ms)</th><th>Exit</th><th>Action</th></tr></thead>",
-			"<tbody id=\"procs\"></tbody></table>",
+			obsDashboardTable(
+				"procs",
+				"ID",
+				"Name",
+				"Role",
+				"Status",
+				"Tags",
+				"Msgs",
+				"Lat(us)",
+				"Uptime(ms)",
+				"Exit",
+				"Action",
+			),
 			"<h2>Supervisor Tree</h2><div class=\"tree\" id=\"tree\"></div>",
 			"<h2>Recent Events</h2>",
-			"<table><thead><tr><th>Seq</th><th>Time(ms)</th><th>Kind</th><th>Actor</th><th>Detail</th><th>Lat(us)</th></tr></thead>",
-			"<tbody id=\"events\"></tbody></table>",
+			obsDashboardTable("events", "Seq", "Time(ms)", "Kind", "Actor", "Detail", "Lat(us)"),
 			"<script>",
 			"const WS_PORT=",
 			alStr(wsPort),
@@ -3260,12 +3266,6 @@ func observerPort(o Observer) int64 {
 
 // Return the bound WebSocket TCP port of a running observer (0 if WebSocket stream is disabled).
 func observerWsPort(o Observer) int64 {
-	return observerWsPortRaw(o)
-}
-
-// Internal accessor helper avoiding name clash with exported observer-ws-port.
-// local
-func observerWsPortRaw(o Observer) int64 {
 	__xar_m := o
 	if __xar_v, ok := __xar_m.(Observer); ok {
 		wp := __xar_v.WsPort
@@ -3460,205 +3460,121 @@ func observerStop(o Observer) bool {
 	}
 }
 
+// Send a typed observer request and extract its reply payload, with a per-call fallback.
+// macro
+func obsCall(engine any, command any, args any, reply any, fallback any) any {
+	return []any{
+		alSym("let"),
+		[]any{[]any{alSym("ref#"), []any{alSym("next-rpc-ref")}}},
+		[]any{
+			alSym("send"),
+			engine,
+			alCons(command, alCons([]any{alSym("self")}, alCons(alSym("ref#"), args))),
+		},
+		[]any{
+			alSym("match"),
+			[]any{alSym("await-obs-reply"), alSym("ref#")},
+			[]any{[]any{reply, alSym("_"), alSym("value#")}, alSym("value#")},
+			[]any{alSym("_"), fallback},
+		},
+	}
+}
+
 // Register actor target with name, role, and tags; automatically monitors target for DOWN notices.
 // Returns the assigned stable integer process ID.
 // !caps: (!io !actors)
 func observerRegister[M any](o Observer, target AlPid[M], name string, role string, tags []string) int64 {
-	ref := nextRpcRef()
-	send(
-		observerEngine(o),
-		ObsReg{ReplyTo: self(), Ref: ref, Target: asTargetPid(target), Name: name, Role: role, Tags: tags},
-	)
-	__xar_m := awaitObsReply(ref)
-	if __xar_v, ok := __xar_m.(ObsIdReply); ok {
-		id := __xar_v.Id
-		_ = id
-		return id
-	}
-	return 0
+	return obsCall(observerEngine(o), obsreg, asTargetPid(target)(name, role, tags), obsidreply, 0)
 }
 
 // Remove actor target from the observer registry and log an unregister event.
 // !caps: (!io !actors)
 func observerUnregister[M any](o Observer, target AlPid[M]) bool {
-	ref := nextRpcRef()
-	send(observerEngine(o), ObsUnreg{ReplyTo: self(), Ref: ref, Target: asTargetPid(target)})
-	__xar_m := awaitObsReply(ref)
-	if __xar_v, ok := __xar_m.(ObsAck); ok {
-		ok := __xar_v.Ok
-		_ = ok
-		return ok
-	}
-	return nil
+	return obsCall(observerEngine(o), obsunreg, asTargetPid(target)(), obsack, nil)
 }
 
 // Record message count delta and optional latency sample (microseconds) for target actor.
 // !caps: (!io !actors)
 func observerRecordMetric[M any](o Observer, target AlPid[M], msgDelta int64, latencyUs int64) bool {
-	ref := nextRpcRef()
-	send(
-		observerEngine(o),
-		ObsMetric{ReplyTo: self(), Ref: ref, Target: asTargetPid(target), MsgDelta: msgDelta, LatencyUs: latencyUs},
-	)
-	__xar_m := awaitObsReply(ref)
-	if __xar_v, ok := __xar_m.(ObsAck); ok {
-		ok := __xar_v.Ok
-		_ = ok
-		return ok
-	}
-	return nil
+	return obsCall(observerEngine(o), obsmetric, asTargetPid(target)(msgDelta, latencyUs), obsack, nil)
 }
 
 // Append a custom trace or latency event to the bounded ring buffer, returning its sequence number.
 // !caps: (!io !actors)
 func observerRecordEvent(o Observer, kind string, pidId int64, name string, detail string, latencyUs int64) int64 {
-	ref := nextRpcRef()
-	send(
-		observerEngine(o),
-		ObsRecordEvent{ReplyTo: self(), Ref: ref, Kind: kind, PidId: pidId, Name: name, Detail: detail, LatencyUs: latencyUs},
-	)
-	__xar_m := awaitObsReply(ref)
-	if __xar_v, ok := __xar_m.(ObsIdReply); ok {
-		seq := __xar_v.Id
-		_ = seq
-		return seq
-	}
-	return 0
+	return obsCall(observerEngine(o), obsrecordevent, kind(pidId, name, detail, latencyUs), obsidreply, 0)
 }
 
 // Return all currently tracked process records ordered by registration ID.
 // !caps: (!io !actors)
 func observerProcesses(o Observer) []ObsProcess {
-	ref := nextRpcRef()
-	send(observerEngine(o), ObsGetProcesses{ReplyTo: self(), Ref: ref})
-	__xar_m := awaitObsReply(ref)
-	if __xar_v, ok := __xar_m.(ObsProcessesReply); ok {
-		ps := __xar_v.Procs
-		_ = ps
-		return ps
-	}
-	return nil
+	return obsCall(observerEngine(o), obsgetprocesses, nil, obsprocessesreply, nil)
 }
 
 // Return the tracked ObsProcess record for target actor, or nil if not registered.
 // !caps: (!io !actors)
 func observerProcessInfo[M any](o Observer, target AlPid[M]) *ObsProcess {
-	ref := nextRpcRef()
-	send(
-		observerEngine(o),
-		ObsGetProcessInfo{ReplyTo: self(), Ref: ref, Target: asTargetPid(target)},
-	)
-	__xar_m := awaitObsReply(ref)
-	if __xar_v, ok := __xar_m.(ObsProcInfoReply); ok {
-		p := __xar_v.Proc
-		_ = p
-		return p
-	}
-	return nil
+	return obsCall(observerEngine(o), obsgetprocessinfo, asTargetPid(target)(), obsprocinforeply, nil)
 }
 
 // Return aggregate live/dead/crash/throughput/ring-buffer summary metrics.
 // !caps: (!io !actors)
 func observerSummary(o Observer) ObsSummary {
-	ref := nextRpcRef()
-	send(observerEngine(o), ObsGetSummary{ReplyTo: self(), Ref: ref})
-	__xar_m := awaitObsReply(ref)
-	if __xar_v, ok := __xar_m.(ObsSummaryReply); ok {
-		s := __xar_v.Summary
-		_ = s
-		return s
-	}
-	return makeObssummary(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+	return obsCall(
+		observerEngine(o),
+		obsgetsummary,
+		nil,
+		obssummaryreply,
+		makeObssummary(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+	)
 }
 
 // Return internal dead-queue and monitor-table telemetry for verifying bounded memory invariants.
 // !caps: (!io !actors)
 func observerInternals(o Observer) ObsInternals {
-	ref := nextRpcRef()
-	send(observerEngine(o), ObsGetInternals{ReplyTo: self(), Ref: ref})
-	__xar_m := awaitObsReply(ref)
-	if __xar_v, ok := __xar_m.(ObsInternalsReply); ok {
-		iv := __xar_v.Internals
-		_ = iv
-		return iv
-	}
-	return makeObsinternals(0, 0, 0, 0)
+	return obsCall(
+		observerEngine(o),
+		obsgetinternals,
+		nil,
+		obsinternalsreply,
+		makeObsinternals(0, 0, 0, 0),
+	)
 }
 
 // Register or update a supervisor node in the topology tree and monitor its pid.
 // Returns the assigned supervisor ID.
 // !caps: (!io !actors)
 func observerRegisterSupervisor[M any](o Observer, supPid AlPid[M], name string, strategy string, parentId int64, children []int64, restarts int64, health string) int64 {
-	ref := nextRpcRef()
-	send(
+	return obsCall(
 		observerEngine(o),
-		ObsRegSup{ReplyTo: self(), Ref: ref, SupPid: asTargetPid(supPid), Name: name, Strategy: strategy, ParentId: parentId, Children: children, Restarts: restarts, Health: health},
+		obsregsup,
+		asTargetPid(supPid)(name, strategy, parentId, children, restarts, health),
+		obsidreply,
+		0,
 	)
-	__xar_m := awaitObsReply(ref)
-	if __xar_v, ok := __xar_m.(ObsIdReply); ok {
-		sid := __xar_v.Id
-		_ = sid
-		return sid
-	}
-	return 0
 }
 
 // Remove supervisor node sup-pid from the observer topology registry.
 // !caps: (!io !actors)
 func observerUnregisterSupervisor[M any](o Observer, supPid AlPid[M]) bool {
-	ref := nextRpcRef()
-	send(observerEngine(o), ObsUnregSup{ReplyTo: self(), Ref: ref, SupPid: asTargetPid(supPid)})
-	__xar_m := awaitObsReply(ref)
-	if __xar_v, ok := __xar_m.(ObsAck); ok {
-		ok := __xar_v.Ok
-		_ = ok
-		return ok
-	}
-	return nil
+	return obsCall(observerEngine(o), obsunregsup, asTargetPid(supPid)(), obsack, nil)
 }
 
 // Increment the restart counter of supervisor sup-id and record a restart event in the ring buffer.
 // !caps: (!io !actors)
 func observerRecordRestart(o Observer, supId int64, detail string) bool {
-	ref := nextRpcRef()
-	send(
-		observerEngine(o),
-		ObsRecordRestart{ReplyTo: self(), Ref: ref, SupId: supId, Detail: detail},
-	)
-	__xar_m := awaitObsReply(ref)
-	if __xar_v, ok := __xar_m.(ObsAck); ok {
-		ok := __xar_v.Ok
-		_ = ok
-		return ok
-	}
-	return nil
+	return obsCall(observerEngine(o), obsrecordrestart, supId(detail), obsack, nil)
 }
 
 // Return all registered supervisor nodes ordered by supervisor ID.
 // !caps: (!io !actors)
 func observerTree(o Observer) []ObsSupNode {
-	ref := nextRpcRef()
-	send(observerEngine(o), ObsGetTree{ReplyTo: self(), Ref: ref})
-	__xar_m := awaitObsReply(ref)
-	if __xar_v, ok := __xar_m.(ObsTreeReply); ok {
-		ns := __xar_v.Nodes
-		_ = ns
-		return ns
-	}
-	return nil
+	return obsCall(observerEngine(o), obsgettree, nil, obstreereply, nil)
 }
 
 // Return the latest retained events from the bounded ring buffer in chronological order.
 // !caps: (!io !actors)
 func observerEvents(o Observer) []ObsEvent {
-	ref := nextRpcRef()
-	send(observerEngine(o), ObsGetEvents{ReplyTo: self(), Ref: ref})
-	__xar_m := awaitObsReply(ref)
-	if __xar_v, ok := __xar_m.(ObsEventsReply); ok {
-		evs := __xar_v.Events
-		_ = evs
-		return evs
-	}
-	return nil
+	return obsCall(observerEngine(o), obsgetevents, nil, obseventsreply, nil)
 }
 

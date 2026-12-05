@@ -147,6 +147,26 @@
         (car us)
         (ops/t-concat us 1))))
 
+  ;; Initializes n-exp expert MLPs under <base-pfx>.<e>.* (MMoE experts or one PLE CGC group).
+  (def- init-expert-group ((key (pair i64 i64)) (base-pfx str) (e i64) (n-exp i64)
+                           (in-dim i64) (exp-dims (list i64))
+                           (params (map str ten/Tensor))) -> (map str ten/Tensor)
+    (if (fx>= e n-exp)
+      params
+      (let* ((pfx (cat base-pfx (cat "." (str e))))
+             (p1 (rec/init-mlp (ph/rng-split key e) pfx in-dim exp-dims params)))
+        (init-expert-group key base-pfx (fx+ e 1) n-exp in-dim exp-dims p1))))
+
+  ;; Evaluates n-exp expert MLPs under <base-pfx>.<e> on x, collecting [B, D_e] outputs in index order.
+  (def- eval-expert-group ((params (map str ten/Tensor)) (base-pfx str)
+                           (e i64) (n-exp i64) (n-exp-layers i64) (x ten/Tensor)
+                           (acc (list ten/Tensor))) -> (list ten/Tensor)
+    (if (fx>= e n-exp)
+      (reverse acc)
+      (let* ((pfx (cat base-pfx (cat "." (str e))))
+             (out (rec/mlp-fwd params pfx n-exp-layers 'relu t x)))
+        (eval-expert-group params base-pfx (fx+ e 1) n-exp n-exp-layers x (cons out acc)))))
+
   ;; Computes softmax gate weights from gate-in and mixes stacked [B, E, D] experts via bmm.
   (def- apply-softmax-gate ((gate-in ten/Tensor) (w ten/Tensor) (b ten/Tensor)
                             (experts-3d ten/Tensor)) -> ten/Tensor
@@ -217,16 +237,6 @@
        (let ((_e (validate-positive-dims "mmoe" (mmoecfg-expert-hidden-dims cfg))))
          (validate-positive-dims "mmoe" (mmoecfg-tower-hidden-dims cfg))))))
 
-  ;; Initializes expert MLPs 0 .. num-experts-1 into params under expert.<e>.*.
-  (def- init-mmoe-experts-loop ((cfg MmoeCfg) (key (pair i64 i64)) (e i64) (n-exp i64)
-                                (params (map str ten/Tensor))) -> (map str ten/Tensor)
-    (if (fx>= e n-exp)
-      params
-      (let* ((pfx (cat "expert." (str e)))
-             (p1 (rec/init-mlp (ph/rng-split key e) pfx
-                               (mmoecfg-in-dim cfg) (mmoecfg-expert-hidden-dims cfg) params)))
-        (init-mmoe-experts-loop cfg key (fx+ e 1) n-exp p1))))
-
   ;; Initializes task gates and task towers 0 .. num-tasks-1 into params.
   (def- init-mmoe-tasks-loop ((cfg MmoeCfg) (key (pair i64 i64)) (t-idx i64) (n-tasks i64)
                               (exp-out-dim i64) (tower-sizes (list i64))
@@ -246,18 +256,9 @@
     (let* ((_ (validate-mmoe-cfg cfg))
            (exp-out (last-i64 (mmoecfg-expert-hidden-dims cfg)))
            (tower-sizes (snoc-i64 (mmoecfg-tower-hidden-dims cfg) (mmoecfg-out-dim cfg)))
-           (p1 (init-mmoe-experts-loop cfg (ph/rng-split key 0) 0 (mmoecfg-num-experts cfg) (map))))
+           (p1 (init-expert-group (ph/rng-split key 0) "expert" 0 (mmoecfg-num-experts cfg)
+                                  (mmoecfg-in-dim cfg) (mmoecfg-expert-hidden-dims cfg) (map))))
       (init-mmoe-tasks-loop cfg (ph/rng-split key 1) 0 (mmoecfg-num-tasks cfg) exp-out tower-sizes p1)))
-
-  ;; Evaluates all expert MLPs on x and collects their [B, D_e] outputs in index order.
-  (def- mmoe-eval-experts-loop ((params (map str ten/Tensor)) (e i64) (n-exp i64)
-                                (n-exp-layers i64) (x ten/Tensor)
-                                (acc (list ten/Tensor))) -> (list ten/Tensor)
-    (if (fx>= e n-exp)
-      (reverse acc)
-      (let* ((pfx (cat "expert." (str e)))
-             (out (rec/mlp-fwd params pfx n-exp-layers 'relu t x)))
-        (mmoe-eval-experts-loop params (fx+ e 1) n-exp n-exp-layers x (cons out acc)))))
 
   ;; Evaluates per-task softmax gates, bmm expert mixing, and tower MLPs for tasks 0 .. num-tasks-1.
   (def- mmoe-eval-tasks-loop ((params (map str ten/Tensor)) (t-idx i64) (n-tasks i64)
@@ -285,7 +286,7 @@
         (t
          (let* ((n-exp-layers (len (mmoecfg-expert-hidden-dims cfg)))
                 (n-tower-layers (fx+ (len (mmoecfg-tower-hidden-dims cfg)) 1))
-                (exp-outs (mmoe-eval-experts-loop params 0 (mmoecfg-num-experts cfg) n-exp-layers x '()))
+                (exp-outs (eval-expert-group params "expert" 0 (mmoecfg-num-experts cfg) n-exp-layers x '()))
                 (experts-3d (stack-experts-3d exp-outs)))
            (mmoe-eval-tasks-loop params 0 (mmoecfg-num-tasks cfg) n-tower-layers x experts-3d '()))))))
 
@@ -313,16 +314,6 @@
        (let ((_e (validate-positive-dims "ple" (plecfg-expert-hidden-dims cfg))))
          (validate-positive-dims "ple" (plecfg-tower-hidden-dims cfg))))))
 
-  ;; Initializes n-exp expert MLPs under <base-prefix>.<e>.* for one CGC group.
-  (def- init-ple-expert-group ((key (pair i64 i64)) (base-pfx str) (e i64) (n-exp i64)
-                               (in-dim i64) (exp-dims (list i64))
-                               (params (map str ten/Tensor))) -> (map str ten/Tensor)
-    (if (fx>= e n-exp)
-      params
-      (let* ((pfx (cat base-pfx (cat "." (str e))))
-             (p1 (rec/init-mlp (ph/rng-split key e) pfx in-dim exp-dims params)))
-        (init-ple-expert-group key base-pfx (fx+ e 1) n-exp in-dim exp-dims p1))))
-
   ;; Initializes task-specific experts and gates for all tasks in one CGC level.
   (def- init-ple-level-tasks ((cfg PleCfg) (key (pair i64 i64)) (lvl-pfx str)
                               (t-idx i64) (n-tasks i64) (lvl-in-dim i64)
@@ -333,8 +324,8 @@
              (tpfx (cat lvl-pfx (cat ".task." (str t-idx))))
              (n-te (plecfg-num-task-experts cfg))
              (n-se (plecfg-num-shared-experts cfg))
-             (p1 (init-ple-expert-group (ph/rng-split tkey 0) (cat tpfx ".expert") 0 n-te
-                                        lvl-in-dim (plecfg-expert-hidden-dims cfg) params))
+             (p1 (init-expert-group (ph/rng-split tkey 0) (cat tpfx ".expert") 0 n-te
+                                    lvl-in-dim (plecfg-expert-hidden-dims cfg) params))
              (p2 (put-linear p1 (cat tpfx ".gate") (ph/rng-split tkey 1)
                              lvl-in-dim (fx+ n-te n-se))))
         (init-ple-level-tasks cfg key lvl-pfx (fx+ t-idx 1) n-tasks lvl-in-dim p2))))
@@ -351,8 +342,8 @@
              (n-te (plecfg-num-task-experts cfg))
              (n-se (plecfg-num-shared-experts cfg))
              (p1 (init-ple-level-tasks cfg (ph/rng-split lkey 0) lvl-pfx 0 n-tasks lvl-in params))
-             (p2 (init-ple-expert-group (ph/rng-split lkey 1) (cat lvl-pfx ".shared.expert") 0 n-se
-                                        lvl-in (plecfg-expert-hidden-dims cfg) p1))
+             (p2 (init-expert-group (ph/rng-split lkey 1) (cat lvl-pfx ".shared.expert") 0 n-se
+                                    lvl-in (plecfg-expert-hidden-dims cfg) p1))
              (is-last (fx= (fx+ lvl 1) n-levels))
              (p3 (if is-last
                    p2
@@ -378,16 +369,6 @@
            (p1 (init-ple-levels-loop cfg (ph/rng-split key 0) 0 (plecfg-num-levels cfg) exp-out (map))))
       (init-ple-towers-loop cfg (ph/rng-split key 1) 0 (plecfg-num-tasks cfg) exp-out tower-sizes p1)))
 
-  ;; Evaluates a group of n-exp expert MLPs under <base-pfx>.<e> on input x.
-  (def- ple-eval-expert-group ((params (map str ten/Tensor)) (base-pfx str)
-                               (e i64) (n-exp i64) (n-exp-layers i64) (x ten/Tensor)
-                               (acc (list ten/Tensor))) -> (list ten/Tensor)
-    (if (fx>= e n-exp)
-      (reverse acc)
-      (let* ((pfx (cat base-pfx (cat "." (str e))))
-             (out (rec/mlp-fwd params pfx n-exp-layers 'relu t x)))
-        (ple-eval-expert-group params base-pfx (fx+ e 1) n-exp n-exp-layers x (cons out acc)))))
-
   ;; Evaluates all task-specific expert groups for a CGC level, returning one list of outputs per task.
   (def- ple-eval-all-task-experts ((params (map str ten/Tensor)) (lvl-pfx str)
                                    (t-idx i64) (n-te i64) (n-exp-layers i64)
@@ -396,7 +377,7 @@
     (if (null task-xs)
       (reverse acc)
       (let* ((pfx (cat lvl-pfx (cat ".task." (cat (str t-idx) ".expert"))))
-             (outs (ple-eval-expert-group params pfx 0 n-te n-exp-layers (car task-xs) '())))
+             (outs (eval-expert-group params pfx 0 n-te n-exp-layers (car task-xs) '())))
         (ple-eval-all-task-experts params lvl-pfx (fx+ t-idx 1) n-te n-exp-layers
                                    (cdr task-xs) (cons outs acc)))))
 
@@ -432,9 +413,9 @@
              (n-exp-layers (len (plecfg-expert-hidden-dims cfg)))
              (task-exps (ple-eval-all-task-experts params lvl-pfx 0 (plecfg-num-task-experts cfg)
                                                    n-exp-layers task-xs '()))
-             (shared-exps (ple-eval-expert-group params (cat lvl-pfx ".shared.expert") 0
-                                                 (plecfg-num-shared-experts cfg) n-exp-layers
-                                                 shared-x '()))
+             (shared-exps (eval-expert-group params (cat lvl-pfx ".shared.expert") 0
+                                             (plecfg-num-shared-experts cfg) n-exp-layers
+                                             shared-x '()))
              (out-tasks (ple-apply-task-gates params lvl-pfx 0 task-xs task-exps shared-exps '()))
              (out-shared (if is-last-p
                            nil
@@ -697,37 +678,38 @@
            (p1 (rec/init-mlp (ph/rng-split key 0) "query" (retrievalcfg-query-in-dim cfg) q-sizes (map))))
       (rec/init-mlp (ph/rng-split key 1) "item" (retrievalcfg-item-in-dim cfg) i-sizes p1)))
 
+  ;; Raise a validation failure from macro-generated runtime code.
+  (def- recsys-model-error ((msg str)) -> any
+    (error msg))
+
+  ;; Validates cfg and rank-2 input x against the side tower ("query" or "item", named x-name in
+  ;; errors), then runs that tower MLP with optional L2 normalization.
+  (defmacro two-tower-encode-body (side x-name x cfg params in-dim hidden-dims)
+    (let ((who (cat "two-tower-encode-" side)))
+      `(let ((_ (validate-retrieval-cfg ,cfg)))
+         (cond
+           ((not (fx= (ten/tensor-rank ,x) 2))
+            (recsys-model-error ,(cat who ": " x-name " must have rank 2 (B, " side "-in-dim)")))
+           ((not (fx= (nth-i64 (ten/tensor-shape ,x) 1) ,in-dim))
+            (recsys-model-error ,(cat who ": input dim must match " side "-in-dim")))
+           (t
+            (let* ((n-layers (fx+ (len ,hidden-dims) 1))
+                   (raw (rec/mlp-fwd ,params ,side n-layers 'relu nil ,x)))
+              (if (retrievalcfg-normalize-p ,cfg)
+                (rec/l2-normalize raw 1e-12)
+                raw)))))))
+
   ;; Encodes query features [B, query-in-dim] into [B, emb-dim] with optional L2 normalization.
   (def two-tower-encode-query ((cfg RetrievalCfg) (params (map str ten/Tensor))
                                (q-x ten/Tensor)) -> ten/Tensor
-    (let ((_ (validate-retrieval-cfg cfg)))
-      (cond
-        ((not (fx= (ten/tensor-rank q-x) 2))
-         (error "two-tower-encode-query: q-x must have rank 2 (B, query-in-dim)"))
-        ((not (fx= (nth-i64 (ten/tensor-shape q-x) 1) (retrievalcfg-query-in-dim cfg)))
-         (error "two-tower-encode-query: input dim must match query-in-dim"))
-        (t
-         (let* ((n-layers (fx+ (len (retrievalcfg-query-hidden-dims cfg)) 1))
-                (raw (rec/mlp-fwd params "query" n-layers 'relu nil q-x)))
-           (if (retrievalcfg-normalize-p cfg)
-             (rec/l2-normalize raw 1e-12)
-             raw))))))
+    (two-tower-encode-body "query" "q-x" q-x cfg params
+      (retrievalcfg-query-in-dim cfg) (retrievalcfg-query-hidden-dims cfg)))
 
   ;; Encodes item features [B, item-in-dim] into [B, emb-dim] with optional L2 normalization.
   (def two-tower-encode-item ((cfg RetrievalCfg) (params (map str ten/Tensor))
                               (i-x ten/Tensor)) -> ten/Tensor
-    (let ((_ (validate-retrieval-cfg cfg)))
-      (cond
-        ((not (fx= (ten/tensor-rank i-x) 2))
-         (error "two-tower-encode-item: i-x must have rank 2 (B, item-in-dim)"))
-        ((not (fx= (nth-i64 (ten/tensor-shape i-x) 1) (retrievalcfg-item-in-dim cfg)))
-         (error "two-tower-encode-item: input dim must match item-in-dim"))
-        (t
-         (let* ((n-layers (fx+ (len (retrievalcfg-item-hidden-dims cfg)) 1))
-                (raw (rec/mlp-fwd params "item" n-layers 'relu nil i-x)))
-           (if (retrievalcfg-normalize-p cfg)
-             (rec/l2-normalize raw 1e-12)
-             raw))))))
+    (two-tower-encode-body "item" "i-x" i-x cfg params
+      (retrievalcfg-item-in-dim cfg) (retrievalcfg-item-hidden-dims cfg)))
 
   ;; Returns the accumulation dtype for InfoNCE logits (widens f16/bf16 to f32).
   (def- infonce-acc-dtype ((dt sym)) -> sym
@@ -889,6 +871,20 @@
       acc
       (vec-to-list-checked who v (fx- i 1) (cons (metric-elem-f64 who (at v i)) acc))))
 
+  ;; Binds names (a-vec b-vec n) to validated f64-vecs of xs and ys, raising who's what-named length
+  ;; mismatch error before trying the given cond clauses.
+  (defmacro with-metric-vecs (names who what xs ys &rest clauses)
+    (let ((av (nth 0 names))
+          (bv (nth 1 names))
+          (n (nth 2 names)))
+      `(let* ((,av (seq-to-f64-vec ,who ,xs))
+              (,bv (seq-to-f64-vec ,who ,ys))
+              (,n (f64-vec-len ,av)))
+         (cond
+           ((not (fx= ,n (f64-vec-len ,bv)))
+            (recsys-model-error ,(cat who ": " what " must have equal length")))
+           ,@clauses))))
+
   ;; Builds a list of MetricItem (score . (label . idx)) from equal-length f64-vecs.
   (def- build-metric-items ((sv f64-vec) (lv f64-vec) (i i64) (acc (list MetricItem))) -> (list MetricItem)
     (if (fx< i 0)
@@ -973,11 +969,8 @@
 
   ;; Computes exact tie-aware ROC-AUC, returning (ok . auc) or (err . 'single-class).
   (def roc-auc-checked ((scores any) (labels any)) -> (pair sym any)
-    (let* ((sv (seq-to-f64-vec "roc-auc" scores))
-           (lv (seq-to-f64-vec "roc-auc" labels))
-           (n (f64-vec-len sv)))
-      (if (not (fx= n (f64-vec-len lv)))
-        (error "roc-auc: scores and labels must have equal length")
+    (with-metric-vecs (sv lv n) "roc-auc" "scores and labels" scores labels
+      (t
         (let* ((n-pos (count-positives lv 0 n 0))
                (n-neg (fx- n n-pos)))
           (if (or (fx= n-pos 0) (fx= n-neg 0))
@@ -1015,11 +1008,8 @@
 
   ;; Computes exact tie-aware Average Precision (PR-AUC) matching sklearn.metrics.average_precision_score.
   (def pr-auc ((scores any) (labels any)) -> f64
-    (let* ((sv (seq-to-f64-vec "pr-auc" scores))
-           (lv (seq-to-f64-vec "pr-auc" labels))
-           (n (f64-vec-len sv)))
-      (if (not (fx= n (f64-vec-len lv)))
-        (error "pr-auc: scores and labels must have equal length")
+    (with-metric-vecs (sv lv n) "pr-auc" "scores and labels" scores labels
+      (t
         (let ((n-pos (count-positives lv 0 n 0)))
           (if (fx= n-pos 0)
             0.0
@@ -1070,12 +1060,7 @@
   (def expected-calibration-error ((probs any) (labels any) (num-bins i64)) -> f64
     (if (fx<= num-bins 0)
       (error "expected-calibration-error: num-bins must be positive")
-      (let* ((pv (seq-to-f64-vec "expected-calibration-error" probs))
-             (lv (seq-to-f64-vec "expected-calibration-error" labels))
-             (n (f64-vec-len pv)))
-        (cond
-          ((not (fx= n (f64-vec-len lv)))
-           (error "expected-calibration-error: probs and labels must have equal length"))
+      (with-metric-vecs (pv lv n) "expected-calibration-error" "probs and labels" probs labels
           ((fx= n 0) 0.0)
           (t
            (let* ((_cp (check-unit-interval "expected-calibration-error" "probabilities" pv 0 n))
@@ -1085,7 +1070,7 @@
                   ((sy !f64-vec) (f64-vec-from-list zeros))
                   (sums (ece-accum-loop pv lv 0 n num-bins sp sy))
                   (total-err (ece-sum-bins (car sums) (cdr sums) 0 num-bins 0.0)))
-             (f64/ total-err (f64 n))))))))
+             (f64/ total-err (f64 n)))))))
 
   ;; Verifies that all relevance values in rv are finite and non-negative, returning max relevance.
   (def- check-nonneg-relevances ((rv f64-vec) (i i64) (n i64) (max-r f64)) -> f64
@@ -1136,12 +1121,7 @@
 
   ;; Computes exact symmetric tie-averaged NDCG@K with overflow-safe exponential gain (permutation-invariant).
   (def ndcg-at-k ((scores any) (relevances any) (k i64)) -> f64
-    (let* ((sv (seq-to-f64-vec "ndcg-at-k" scores))
-           (rv (seq-to-f64-vec "ndcg-at-k" relevances))
-           (n (f64-vec-len sv)))
-      (cond
-        ((not (fx= n (f64-vec-len rv)))
-         (error "ndcg-at-k: scores and relevances must have equal length"))
+    (with-metric-vecs (sv rv n) "ndcg-at-k" "scores and relevances" scores relevances
         ((or (fx= n 0) (fx<= k 0)) 0.0)
         (t
          (let* ((max-rel (check-nonneg-relevances rv 0 n 0.0))
@@ -1151,7 +1131,7 @@
                 (idcg (dcg-tie-loop ideal-items 1 k-eff max-rel 0.0)))
            (if (not (f64> idcg 0.0))
              0.0
-             (f64/ (dcg-tie-loop pred-items 1 k-eff max-rel 0.0) idcg)))))))
+             (f64/ (dcg-tie-loop pred-items 1 k-eff max-rel 0.0) idcg))))))
 
   ;; Computes exact expected reciprocal rank for the first positive in a tie group of size m with p positives.
   (def- mrr-group-expected ((rank-start i64) (k i64) (m i64) (p i64)
@@ -1180,17 +1160,12 @@
 
   ;; Computes symmetric tie-averaged Mean Reciprocal Rank at K (MRR@K), invariant to input order on ties.
   (def mrr-at-k ((scores any) (labels any) (k i64)) -> f64
-    (let* ((sv (seq-to-f64-vec "mrr-at-k" scores))
-           (lv (seq-to-f64-vec "mrr-at-k" labels))
-           (n (f64-vec-len sv)))
-      (cond
-        ((not (fx= n (f64-vec-len lv)))
-         (error "mrr-at-k: scores and labels must have equal length"))
+    (with-metric-vecs (sv lv n) "mrr-at-k" "scores and labels" scores labels
         ((or (fx= n 0) (fx<= k 0)) 0.0)
         (t
          (let* ((k-eff (if (fx> k n) n k))
                 (sorted (sort-metric-items (build-metric-items sv lv (fx- n 1) '()) t)))
-           (mrr-tie-loop sorted 1 k-eff))))))
+           (mrr-tie-loop sorted 1 k-eff)))))
 
   ;; Accumulates expected positive hits within top k over descending score tie groups (permutation-invariant).
   (def- hits-at-k-tie-loop ((xs (list MetricItem)) (rank i64) (k i64) (acc f64)) -> f64
@@ -1209,12 +1184,7 @@
 
   ;; Computes symmetric tie-averaged Recall@K, invariant to input order on score ties (0.0 if no positives).
   (def recall-at-k ((scores any) (labels any) (k i64)) -> f64
-    (let* ((sv (seq-to-f64-vec "recall-at-k" scores))
-           (lv (seq-to-f64-vec "recall-at-k" labels))
-           (n (f64-vec-len sv)))
-      (cond
-        ((not (fx= n (f64-vec-len lv)))
-         (error "recall-at-k: scores and labels must have equal length"))
+    (with-metric-vecs (sv lv n) "recall-at-k" "scores and labels" scores labels
         ((or (fx= n 0) (fx<= k 0)) 0.0)
         (t
          (let ((total-pos (count-positives lv 0 n 0)))
@@ -1223,4 +1193,4 @@
              (let* ((k-eff (if (fx> k n) n k))
                     (sorted (sort-metric-items (build-metric-items sv lv (fx- n 1) '()) t))
                     (hits (hits-at-k-tie-loop sorted 1 k-eff 0.0)))
-               (f64/ hits (f64 total-pos))))))))))
+               (f64/ hits (f64 total-pos)))))))))
