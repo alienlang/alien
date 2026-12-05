@@ -201,4 +201,5 @@ public final class AlienJniBridge {
     public static native long    nativeCommittedFrameSeq(long handle);
     public static native long    nativeCommittedCodeEpoch(long handle);
     public static native boolean nativeIsReleaseBuild();
+    public static native boolean nativeHasEmbeddedAot();
 }

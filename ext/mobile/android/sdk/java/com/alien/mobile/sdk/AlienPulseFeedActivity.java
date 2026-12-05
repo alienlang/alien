@@ -3,12 +3,16 @@ package com.alien.mobile.sdk;
 import android.app.Activity;
 import android.content.Intent;
 import android.content.res.Configuration;
+import android.graphics.Insets;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Looper;
 import android.util.Log;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.Window;
+import android.view.WindowInsets;
+import android.view.WindowInsetsController;
 import android.widget.FrameLayout;
 import android.window.OnBackInvokedCallback;
 import android.window.OnBackInvokedDispatcher;
@@ -27,16 +31,17 @@ import java.util.Locale;
 /**
  * Android Activity hosting the 10,000-row virtualized pulse_feed Alien-Mobile app.
  *
- * Loads either an embedded release AOT module (when linked with
- * -DALIEN_MOBILE_ANDROID_EMBED_AOT or requested via --ez use_aot true) or
- * assets/pulse_feed.ambc for the dev register VM.
+ * Automatically loads an embedded release AOT module when linked with
+ * -DALIEN_MOBILE_ANDROID_EMBED_AOT (unless --ez use_aot false is explicitly passed)
+ * or falls back to assets/pulse_feed.ambc for the dev register VM.
  *
- * Passing --ez bench_scroll true executes a synchronous Android host-turn
- * microbenchmark (32 warmup turns + 3 runs x 500 scroll turns) across the
- * 10,000-row feed and logs JSON p50/p95/p99 multi-run timings to
- * Log.i("AlienMobileBench", ...).
+ * Passing --ez bench_scroll true executes an Android host-turn microbenchmark
+ * (32 warmup turns + 3 runs x 500 scroll turns, yielding to the Looper between
+ * runs to avoid UI-thread ANRs) across the 10,000-row feed and logs JSON
+ * p50/p95/p99 multi-run timings to Log.i("AlienMobileBench", ...).
  */
 public final class AlienPulseFeedActivity extends Activity {
+    private static final String LOG_TAG = "AlienMobile";
     private static final String BENCH_TAG = "AlienMobileBench";
     private static final String BENCH_LABEL = "synchronous-android-host-turn-microbench";
     private static final String EXTRA_BENCH_SCROLL = "bench_scroll";
@@ -48,16 +53,125 @@ public final class AlienPulseFeedActivity extends Activity {
     private FrameLayout rootContainer;
     private AndroidViewBackend backend;
     private AlienMobileHost host;
+    private View.OnLayoutChangeListener layoutChangeListener;
+    private boolean runBench = false;
+    private boolean benchExecuted = false;
+    private boolean viewportUpdatePosted = false;
+    private boolean pendingEnvInvalidate = false;
+    private int pendingWidthPx = -1;
+    private int pendingHeightPx = -1;
+    private int pendingSafeTopPx = 0;
+    private int pendingSafeBotPx = 0;
     private int lastWidthPx = -1;
     private int lastHeightPx = -1;
-    private boolean benchExecuted = false;
+    private int lastSafeTopPx = -1;
+    private int lastSafeBotPx = -1;
     private String modeName = "vm";
     private OnBackInvokedCallback backCallback;
+    private Runnable activeBenchStep;
+
+    private final Runnable applyViewportRunnable = new Runnable() {
+        @Override
+        public void run() {
+            applyPendingViewport();
+        }
+    };
 
     private static void checkUiThread() {
         Looper main = Looper.getMainLooper();
         if (main == null || main.getThread() != Thread.currentThread()) {
             throw new IllegalStateException("AlienPulseFeedActivity must run on the Android main UI thread");
+        }
+    }
+
+    private void configureSystemBarsAppearance() {
+        if (Build.VERSION.SDK_INT >= 30) {
+            Window window = getWindow();
+            if (window != null) {
+                View decor = window.getDecorView();
+                WindowInsetsController ctrl = (decor != null) ? decor.getWindowInsetsController() : null;
+                if (ctrl != null) {
+                    int lightMask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                        | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+                    ctrl.setSystemBarsAppearance(lightMask, lightMask);
+                }
+            }
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private void updateSafeInsets(WindowInsets insets) {
+        if (insets == null) {
+            return;
+        }
+        int topPx;
+        int botPx;
+        if (Build.VERSION.SDK_INT >= 30) {
+            Insets bars = insets.getInsets(
+                WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+            topPx = Math.max(0, bars.top);
+            botPx = Math.max(0, bars.bottom);
+        } else {
+            topPx = Math.max(0, insets.getSystemWindowInsetTop());
+            botPx = Math.max(0, insets.getSystemWindowInsetBottom());
+        }
+        pendingSafeTopPx = topPx;
+        pendingSafeBotPx = botPx;
+    }
+
+    private void scheduleViewportUpdate(boolean forceEnvInvalidate) {
+        if (forceEnvInvalidate) {
+            pendingEnvInvalidate = true;
+        }
+        if (viewportUpdatePosted || rootContainer == null) {
+            return;
+        }
+        viewportUpdatePosted = true;
+        rootContainer.post(applyViewportRunnable);
+    }
+
+    private void applyPendingViewport() {
+        checkUiThread();
+        viewportUpdatePosted = false;
+        if (host == null || host.isClosed() || isDestroyed()) {
+            return;
+        }
+        int w = (pendingWidthPx > 0) ? pendingWidthPx : rootContainer.getWidth();
+        int h = (pendingHeightPx > 0) ? pendingHeightPx : rootContainer.getHeight();
+        if (w <= 0 || h <= 0) {
+            return;
+        }
+        WindowInsets rootInsets = rootContainer.getRootWindowInsets();
+        if (rootInsets != null) {
+            updateSafeInsets(rootInsets);
+        }
+        int topPx = Math.min(pendingSafeTopPx, h);
+        int botPx = Math.min(pendingSafeBotPx, Math.max(0, h - topPx));
+        boolean geomChanged = (w != lastWidthPx || h != lastHeightPx
+            || topPx != lastSafeTopPx || botPx != lastSafeBotPx);
+        boolean doInvalidate = pendingEnvInvalidate;
+        pendingEnvInvalidate = false;
+        if (!geomChanged && !doInvalidate) {
+            return;
+        }
+        int scale = backend.scaleQ4();
+        int vpW = backend.pxToQ4(w);
+        int vpH = backend.pxToQ4(h);
+        int safeTopQ4 = backend.pxToQ4(topPx);
+        int safeBotQ4 = backend.pxToQ4(botPx);
+        int rc = doInvalidate
+            ? host.invalidateMeasureEnv(scale, vpW, vpH, safeTopQ4, safeBotQ4)
+            : host.sendViewport(scale, vpW, vpH, safeTopQ4, safeBotQ4);
+        if (rc != AmProtocol.AM_OK) {
+            throw new IllegalStateException("PulseFeed viewport failed: " + rc);
+        }
+        lastWidthPx = w;
+        lastHeightPx = h;
+        lastSafeTopPx = topPx;
+        lastSafeBotPx = botPx;
+        if (runBench && !benchExecuted) {
+            benchExecuted = true;
+            startScrollBenchmark();
         }
     }
 
@@ -71,13 +185,17 @@ public final class AlienPulseFeedActivity extends Activity {
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.MATCH_PARENT));
         setContentView(rootContainer);
+        configureSystemBarsAppearance();
 
         AlienJniBridge.loadLibrary();
         backend = new AndroidViewBackend(this, rootContainer);
         host = new AlienMobileHost(0, backend);
 
         Intent intent = getIntent();
-        boolean preferAot = intent != null && intent.getBooleanExtra(EXTRA_USE_AOT, false);
+        boolean hasEmbeddedAot = AlienJniBridge.nativeHasEmbeddedAot();
+        boolean preferAot = (intent != null)
+            ? intent.getBooleanExtra(EXTRA_USE_AOT, hasEmbeddedAot)
+            : hasEmbeddedAot;
         int loaded = AmProtocol.AM_ERR_INVALID;
         if (preferAot) {
             loaded = host.registerAot("pulse_feed");
@@ -97,36 +215,34 @@ public final class AlienPulseFeedActivity extends Activity {
             }
             modeName = "vm";
         }
+        Log.i(LOG_TAG, "AlienPulseFeedActivity initialized mode=" + modeName
+            + " release=" + AlienJniBridge.nativeIsReleaseBuild()
+            + " embeddedAot=" + hasEmbeddedAot);
 
-        final boolean runBench = intent != null && intent.getBooleanExtra(EXTRA_BENCH_SCROLL, false);
-        rootContainer.addOnLayoutChangeListener(new View.OnLayoutChangeListener() {
+        runBench = intent != null && intent.getBooleanExtra(EXTRA_BENCH_SCROLL, false);
+        rootContainer.setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener() {
+            @Override
+            public WindowInsets onApplyWindowInsets(View v, WindowInsets insets) {
+                updateSafeInsets(insets);
+                scheduleViewportUpdate(false);
+                return insets;
+            }
+        });
+        layoutChangeListener = new View.OnLayoutChangeListener() {
             @Override
             public void onLayoutChange(View v, int l, int t, int r, int b,
                                        int ol, int ot, int or_, int ob) {
                 int w = r - l;
                 int h = b - t;
-                if (host != null && !host.isClosed() && w > 0 && h > 0
-                        && (w != lastWidthPx || h != lastHeightPx)) {
-                    int vpW = backend.pxToQ4(w);
-                    int vpH = backend.pxToQ4(h);
-                    int mounted = host.sendViewport(backend.scaleQ4(), vpW, vpH, 0, 0);
-                    if (mounted != AmProtocol.AM_OK) {
-                        throw new IllegalStateException("PulseFeed viewport failed: " + mounted);
-                    }
-                    lastWidthPx = w;
-                    lastHeightPx = h;
-                    if (runBench && !benchExecuted) {
-                        benchExecuted = true;
-                        rootContainer.post(new Runnable() {
-                            @Override
-                            public void run() {
-                                runScrollBenchmark(vpH);
-                            }
-                        });
-                    }
+                if (w > 0 && h > 0 && (w != pendingWidthPx || h != pendingHeightPx)) {
+                    pendingWidthPx = w;
+                    pendingHeightPx = h;
+                    scheduleViewportUpdate(false);
                 }
             }
-        });
+        };
+        rootContainer.addOnLayoutChangeListener(layoutChangeListener);
+        rootContainer.requestApplyInsets();
 
         if (Build.VERSION.SDK_INT >= 33) {
             backCallback = new OnBackInvokedCallback() {
@@ -159,93 +275,126 @@ public final class AlienPulseFeedActivity extends Activity {
         super.onConfigurationChanged(newConfig);
         if (backend != null && host != null && !host.isClosed()) {
             if (backend.refreshConfiguration(newConfig)) {
-                int rc;
                 if (lastWidthPx > 0 && lastHeightPx > 0) {
-                    rc = host.invalidateMeasureEnv(
-                        backend.scaleQ4(),
-                        backend.pxToQ4(lastWidthPx),
-                        backend.pxToQ4(lastHeightPx),
-                        0, 0);
+                    scheduleViewportUpdate(true);
                 } else {
-                    rc = host.invalidateMeasureEnv();
-                }
-                if (rc != AmProtocol.AM_OK) {
-                    throw new IllegalStateException("PulseFeed config invalidation failed: " + rc);
+                    int rc = host.invalidateMeasureEnv();
+                    if (rc != AmProtocol.AM_OK) {
+                        throw new IllegalStateException("PulseFeed config invalidation failed: " + rc);
+                    }
                 }
             }
         }
     }
 
     /**
-     * Execute the synchronous Android host-turn microbenchmark (32 warmup turns +
-     * 3 timed runs x 500 scroll turns) while driving ScrollView cleanly and
-     * emitting honest multi-run JSON statistics.
+     * Execute the Android host-turn microbenchmark (32 warmup turns +
+     * 3 timed runs x 500 scroll turns) across the mounted LAZY_LIST, posting
+     * between runs so the Android UI Looper stays responsive (zero ANR risk)
+     * while timing each turn synchronously and emitting honest multi-run JSON stats.
      */
-    private void runScrollBenchmark(int viewportHQ4) {
-        checkUiThread();
-        if (host == null || host.isClosed()) {
-            return;
-        }
-        long listNodeId = findLazyListNodeId();
-        if (listNodeId == 0L) {
-            Log.e(BENCH_TAG, "{\"error\":\"LAZY_LIST root not mounted\"}");
-            return;
-        }
-        AlienViewReconciler.ShadowNode listNode = host.getReconciler().getCommittedNode(listNodeId);
-        long contentHQ4 = (listNode != null && listNode.contentHQ4 > 0L)
-            ? listNode.contentHQ4 : (10000L * 640L);
-        long maxScroll = Math.max(0L, contentHQ4 - viewportHQ4);
-        long warmupStride = Math.max(64L, maxScroll / Math.max(1, BENCH_WARMUP));
+    private void startScrollBenchmark() {
+        final int totalFrames = BENCH_RUNS * BENCH_FRAMES;
+        final long[] allSamplesNs = new long[totalFrames];
+        final double[] runP50Us = new double[BENCH_RUNS];
+        final long[] totalNsBox = new long[1];
+        final int[] globalIdxBox = new int[1];
 
-        /* 32 untimed warmup turns driving ScrollView cleanly. */
-        for (int i = 0; i < BENCH_WARMUP; i++) {
-            long y = Math.min(maxScroll, (long) (i + 1) * warmupStride);
-            int rc = host.sendScroll(listNodeId, y, viewportHQ4, 512);
-            if (rc != AmProtocol.AM_OK) {
-                Log.e(BENCH_TAG, "{\"error\":\"warmup scroll failed\",\"status\":" + rc + "}");
-                return;
-            }
-            backend.syncScrollViewPosition(listNodeId, y);
-        }
-
-        int totalFrames = BENCH_RUNS * BENCH_FRAMES;
-        long[] allSamplesNs = new long[totalFrames];
-        double[] runP50Us = new double[BENCH_RUNS];
-        long totalNs = 0L;
-        int globalIdx = 0;
-
-        for (int run = 0; run < BENCH_RUNS; run++) {
-            /* Reset scroll position cleanly before each run. */
-            int resetRc = host.sendScroll(listNodeId, 0L, viewportHQ4, 0);
-            if (resetRc != AmProtocol.AM_OK) {
-                Log.e(BENCH_TAG, "{\"error\":\"run reset scroll failed\",\"run\":" + run
-                    + ",\"status\":" + resetRc + "}");
-                return;
-            }
-            backend.syncScrollViewPosition(listNodeId, 0L);
-
-            long[] runSamplesNs = new long[BENCH_FRAMES];
-            for (int i = 0; i < BENCH_FRAMES; i++) {
-                long y = Math.min(maxScroll, ((long) (i + 1) * maxScroll) / BENCH_FRAMES);
-                long t0 = System.nanoTime();
-                int rc = host.sendScroll(listNodeId, y, viewportHQ4, 1024);
-                if (rc == AmProtocol.AM_OK) {
-                    backend.syncScrollViewPosition(listNodeId, y);
-                }
-                long dt = System.nanoTime() - t0;
-                if (rc != AmProtocol.AM_OK) {
-                    Log.e(BENCH_TAG, "{\"error\":\"bench scroll failed\",\"run\":" + run
-                        + ",\"frame\":" + i + ",\"status\":" + rc + "}");
+        Runnable warmupStep = new Runnable() {
+            @Override
+            public void run() {
+                checkUiThread();
+                if (host == null || host.isClosed() || isDestroyed() || isFinishing()) {
                     return;
                 }
-                runSamplesNs[i] = dt;
-                allSamplesNs[globalIdx++] = dt;
-                totalNs += dt;
-            }
-            Arrays.sort(runSamplesNs);
-            runP50Us[run] = runSamplesNs[(BENCH_FRAMES * 50) / 100] / 1000.0;
-        }
+                final long listNodeId = findLazyListNodeId();
+                if (listNodeId == 0L) {
+                    Log.e(BENCH_TAG, "{\"error\":\"LAZY_LIST root not mounted\"}");
+                    return;
+                }
+                AlienViewReconciler.ShadowNode listNode = host.getReconciler().getCommittedNode(listNodeId);
+                final int listVpHQ4 = (listNode != null && listNode.hQ4 > 0)
+                    ? listNode.hQ4
+                    : Math.max(16, backend.pxToQ4(Math.max(1, lastHeightPx - lastSafeTopPx - lastSafeBotPx)));
+                final long contentHQ4 = (listNode != null && listNode.contentHQ4 > 0L)
+                    ? listNode.contentHQ4 : (10000L * 640L);
+                final long maxScroll = Math.max(0L, contentHQ4 - listVpHQ4);
+                final long warmupStride = Math.max(64L, maxScroll / Math.max(1, BENCH_WARMUP));
 
+                /* 32 untimed warmup turns driving ScrollView cleanly. */
+                for (int i = 0; i < BENCH_WARMUP; i++) {
+                    long y = Math.min(maxScroll, (long) (i + 1) * warmupStride);
+                    int rc = host.sendScroll(listNodeId, y, listVpHQ4, 512);
+                    if (rc != AmProtocol.AM_OK) {
+                        Log.e(BENCH_TAG, "{\"error\":\"warmup scroll failed\",\"status\":" + rc + "}");
+                        return;
+                    }
+                    backend.syncScrollViewPosition(listNodeId, y);
+                }
+
+                scheduleBenchRun(0, listNodeId, listVpHQ4, maxScroll,
+                    allSamplesNs, runP50Us, totalNsBox, globalIdxBox);
+            }
+        };
+        activeBenchStep = warmupStep;
+        rootContainer.post(warmupStep);
+    }
+
+    private void scheduleBenchRun(final int run, final long listNodeId, final int listVpHQ4,
+                                  final long maxScroll, final long[] allSamplesNs,
+                                  final double[] runP50Us, final long[] totalNsBox,
+                                  final int[] globalIdxBox) {
+        Runnable runStep = new Runnable() {
+            @Override
+            public void run() {
+                checkUiThread();
+                if (host == null || host.isClosed() || isDestroyed() || isFinishing()) {
+                    return;
+                }
+                /* Reset scroll position cleanly before each run. */
+                int resetRc = host.sendScroll(listNodeId, 0L, listVpHQ4, 0);
+                if (resetRc != AmProtocol.AM_OK) {
+                    Log.e(BENCH_TAG, "{\"error\":\"run reset scroll failed\",\"run\":" + run
+                        + ",\"status\":" + resetRc + "}");
+                    return;
+                }
+                backend.syncScrollViewPosition(listNodeId, 0L);
+
+                long[] runSamplesNs = new long[BENCH_FRAMES];
+                for (int i = 0; i < BENCH_FRAMES; i++) {
+                    long y = Math.min(maxScroll, ((long) (i + 1) * maxScroll) / BENCH_FRAMES);
+                    long t0 = System.nanoTime();
+                    int rc = host.sendScroll(listNodeId, y, listVpHQ4, 1024);
+                    if (rc == AmProtocol.AM_OK) {
+                        backend.syncScrollViewPosition(listNodeId, y);
+                    }
+                    long dt = System.nanoTime() - t0;
+                    if (rc != AmProtocol.AM_OK) {
+                        Log.e(BENCH_TAG, "{\"error\":\"bench scroll failed\",\"run\":" + run
+                            + ",\"frame\":" + i + ",\"status\":" + rc + "}");
+                        return;
+                    }
+                    runSamplesNs[i] = dt;
+                    allSamplesNs[globalIdxBox[0]++] = dt;
+                    totalNsBox[0] += dt;
+                }
+                Arrays.sort(runSamplesNs);
+                runP50Us[run] = runSamplesNs[(BENCH_FRAMES * 50) / 100] / 1000.0;
+
+                if (run + 1 < BENCH_RUNS) {
+                    scheduleBenchRun(run + 1, listNodeId, listVpHQ4, maxScroll,
+                        allSamplesNs, runP50Us, totalNsBox, globalIdxBox);
+                } else {
+                    emitBenchReport(allSamplesNs, runP50Us, totalNsBox[0]);
+                }
+            }
+        };
+        activeBenchStep = runStep;
+        rootContainer.post(runStep);
+    }
+
+    private void emitBenchReport(long[] allSamplesNs, double[] runP50Us, long totalNs) {
+        int totalFrames = BENCH_RUNS * BENCH_FRAMES;
         Arrays.sort(allSamplesNs);
         Arrays.sort(runP50Us);
         double p50Us = allSamplesNs[(totalFrames * 50) / 100] / 1000.0;
@@ -291,6 +440,19 @@ public final class AlienPulseFeedActivity extends Activity {
     @Override
     protected void onDestroy() {
         checkUiThread();
+        if (rootContainer != null) {
+            rootContainer.removeCallbacks(applyViewportRunnable);
+            if (activeBenchStep != null) {
+                rootContainer.removeCallbacks(activeBenchStep);
+                activeBenchStep = null;
+            }
+            if (layoutChangeListener != null) {
+                rootContainer.removeOnLayoutChangeListener(layoutChangeListener);
+                layoutChangeListener = null;
+            }
+            rootContainer.setOnApplyWindowInsetsListener(null);
+        }
+        viewportUpdatePosted = false;
         if (Build.VERSION.SDK_INT >= 33 && backCallback != null) {
             getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(backCallback);
             backCallback = null;
