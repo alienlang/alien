@@ -87,12 +87,13 @@ static inline uint64_t am_jni_current_tid(void)   { return (uint64_t)(uintptr_t)
 /* Stable Handle Table (AmJniSlot[64]) & AOT Registry                        */
 /* ========================================================================= */
 
-#define AM_JNI_MAX_SLOTS       64U
-#define AM_JNI_MAX_GEN         0x7FFFFFFFU
-#define AM_JNI_MAX_AOT_ENTRIES 16U
-#define AM_JNI_AOT_NAME_MAX    128U
+#define AM_JNI_MAX_SLOTS        64U
+#define AM_JNI_MAX_GEN          0x7FFFFFFFU
+#define AM_JNI_MAX_AOT_ENTRIES  16U
+#define AM_JNI_AOT_NAME_MAX     128U
+#define AM_JNI_STACK_COPY_BYTES 4096U
 
-/* Step/measure/reload/recovery metadata slots written into Java long[9] outMeta. */
+/* Step/measure/reload/recovery metadata slots written into Java long[9] / long[10] outMeta. */
 #define AM_META_STATUS           0
 #define AM_META_TOKEN            1
 #define AM_META_CODE_EPOCH       2
@@ -103,6 +104,8 @@ static inline uint64_t am_jni_current_tid(void)   { return (uint64_t)(uintptr_t)
 #define AM_META_TEXT_REV_COUNT   7
 #define AM_META_SCROLL_ACK_COUNT 8
 #define AM_META_LEN              9
+#define AM_META_PAYLOAD_LEN      9
+#define AM_META_EXT_LEN          10
 
 typedef struct {
     bool     in_use;
@@ -291,30 +294,43 @@ static void throw_java_exception(JNIEnv *env, const char *cls_name, const char *
     }
 }
 
-static int copy_in_bytes(JNIEnv *env, jbyteArray arr, size_t max_bytes,
-                         uint8_t **out_buf, size_t *out_len) {
+/* Copy arr[0..len) into stack_buf when it fits, falling back to malloc for large payloads. */
+static int copy_in_bytes_slice(JNIEnv *env, jbyteArray arr, jsize req_len, bool use_full_len,
+                               size_t max_bytes, uint8_t *stack_buf, size_t stack_cap,
+                               uint8_t **out_buf, size_t *out_len) {
     *out_buf = NULL;
     *out_len = 0U;
     if (arr == NULL) {
         return AM_ERR_INVALID;
     }
-    jsize len = (*env)->GetArrayLength(env, arr);
+    jsize arr_len = (*env)->GetArrayLength(env, arr);
     if ((*env)->ExceptionCheck(env)) {
         return AM_ERR_INVALID;
     }
-    if (len < 0 || (size_t)len > max_bytes) {
+    jsize len = use_full_len ? arr_len : req_len;
+    if (len < 0 || len > arr_len) {
+        return AM_ERR_INVALID;
+    }
+    if ((size_t)len > max_bytes) {
         return AM_ERR_PAYLOAD_TOO_LARGE;
     }
     if (len == 0) {
         return AM_OK;
     }
-    uint8_t *buf = (uint8_t *)malloc((size_t)len);
-    if (buf == NULL) {
-        return AM_ERR_OOM;
+    uint8_t *buf;
+    if (stack_buf != NULL && (size_t)len <= stack_cap) {
+        buf = stack_buf;
+    } else {
+        buf = (uint8_t *)malloc((size_t)len);
+        if (buf == NULL) {
+            return AM_ERR_OOM;
+        }
     }
     (*env)->GetByteArrayRegion(env, arr, 0, len, (jbyte *)buf);
     if ((*env)->ExceptionCheck(env)) {
-        free(buf);
+        if (buf != stack_buf) {
+            free(buf);
+        }
         return AM_ERR_INVALID;
     }
     *out_buf = buf;
@@ -322,8 +338,19 @@ static int copy_in_bytes(JNIEnv *env, jbyteArray arr, size_t max_bytes,
     return AM_OK;
 }
 
-static bool write_meta(JNIEnv *env, jlongArray out_meta, const jlong vals[AM_META_LEN],
-                       bool require_full) {
+static inline void free_copied_bytes(uint8_t *buf, uint8_t *stack_buf) {
+    if (buf != NULL && buf != stack_buf) {
+        free(buf);
+    }
+}
+
+static int copy_in_bytes(JNIEnv *env, jbyteArray arr, size_t max_bytes,
+                         uint8_t **out_buf, size_t *out_len) {
+    return copy_in_bytes_slice(env, arr, 0, true, max_bytes, NULL, 0U, out_buf, out_len);
+}
+
+static bool write_meta_n(JNIEnv *env, jlongArray out_meta, const jlong *vals,
+                         jsize expected_len, bool require_full) {
     if (out_meta == NULL) {
         return false;
     }
@@ -331,15 +358,20 @@ static bool write_meta(JNIEnv *env, jlongArray out_meta, const jlong vals[AM_MET
     if ((*env)->ExceptionCheck(env)) {
         return false;
     }
-    if (require_full && len < AM_META_LEN) {
+    if (require_full && len < expected_len) {
         return false;
     }
-    jsize count = (len < AM_META_LEN) ? len : AM_META_LEN;
+    jsize count = (len < expected_len) ? len : expected_len;
     if (count <= 0) {
         return false;
     }
     (*env)->SetLongArrayRegion(env, out_meta, 0, count, vals);
     return !(*env)->ExceptionCheck(env);
+}
+
+static bool write_meta(JNIEnv *env, jlongArray out_meta, const jlong vals[AM_META_LEN],
+                       bool require_full) {
+    return write_meta_n(env, out_meta, vals, AM_META_LEN, require_full);
 }
 
 static bool write_receipts(JNIEnv *env, jintArray out_receipts, const AmPatchEnvelope *patch) {
@@ -487,6 +519,111 @@ static jbyteArray finish_staged_response(JNIEnv *env, AmApp *app, int rc,
     return NULL;
 }
 
+/*
+ * Zero-allocation variant of finish_staged_response writing into a caller-supplied
+ * scratch byte[] when payload fits; falls back to returning a newly allocated byte[]
+ * only when payload exceeds out_payload's capacity (still upholding universal rollback).
+ */
+static jbyteArray finish_staged_response_into(JNIEnv *env, AmApp *app, int rc,
+                                              const AmPatchEnvelope *patch,
+                                              const AmMeasureEnvelope *measure,
+                                              jlongArray out_meta,
+                                              jintArray out_receipts,
+                                              jbyteArray out_payload) {
+    jlong meta[AM_META_EXT_LEN];
+    for (int i = 0; i < AM_META_EXT_LEN; ++i) meta[i] = 0;
+    meta[AM_META_STATUS] = (jlong)rc;
+
+    const uint8_t *src = NULL;
+    uint32_t payload_len = 0U;
+    uint64_t pending_token = 0ULL;
+    bool is_staged = false;
+
+    if (rc == AM_STATUS_PATCH_PENDING && patch != NULL) {
+        is_staged = true;
+        pending_token = patch->pending_token;
+        src = patch->patch_bytes;
+        payload_len = patch->patch_len;
+
+        meta[AM_META_TOKEN]            = (jlong)patch->pending_token;
+        meta[AM_META_CODE_EPOCH]       = (jlong)patch->code_epoch;
+        meta[AM_META_MEASURE_ENV_GEN]  = (jlong)patch->measure_env_gen;
+        meta[AM_META_ROUND]            = 0;
+        meta[AM_META_VIEW_EPOCH]       = (jlong)am_app_committed_view_epoch(app);
+        meta[AM_META_CONSUMED_COUNT]   = (jlong)patch->consumed_count;
+        meta[AM_META_TEXT_REV_COUNT]   = (jlong)patch->committed_text_rev_count;
+        meta[AM_META_SCROLL_ACK_COUNT] = (jlong)patch->committed_scroll_ack_count;
+        meta[AM_META_PAYLOAD_LEN]      = (jlong)payload_len;
+    } else if (rc == AM_STATUS_MEASURE_PENDING && measure != NULL) {
+        is_staged = true;
+        pending_token = measure->pending_token;
+        src = measure->ammq_bytes;
+        payload_len = measure->ammq_len;
+
+        meta[AM_META_TOKEN]           = (jlong)measure->pending_token;
+        meta[AM_META_CODE_EPOCH]      = (jlong)am_app_committed_code_epoch(app);
+        meta[AM_META_MEASURE_ENV_GEN] = (jlong)measure->measure_env_gen;
+        meta[AM_META_ROUND]           = (jlong)measure->round;
+        meta[AM_META_VIEW_EPOCH]      = (jlong)am_app_committed_view_epoch(app);
+        meta[AM_META_PAYLOAD_LEN]     = (jlong)payload_len;
+    }
+
+    if (!is_staged) {
+        if (!(*env)->ExceptionCheck(env) && out_meta != NULL) {
+            (void)write_meta_n(env, out_meta, meta, AM_META_EXT_LEN, false);
+        }
+        return NULL;
+    }
+
+    if (!write_meta_n(env, out_meta, meta, AM_META_EXT_LEN, true)) {
+        (void)am_app_abort(app, pending_token, AM_ABORT_VALIDATION);
+        throw_java_exception(env, "java/lang/IllegalArgumentException",
+                             "Invalid outMeta buffer for staged response");
+        return NULL;
+    }
+    if (rc == AM_STATUS_PATCH_PENDING && !write_receipts(env, out_receipts, patch)) {
+        (void)am_app_abort(app, pending_token, AM_ABORT_VALIDATION);
+        throw_java_exception(env, "java/lang/IllegalArgumentException",
+                             "Invalid outReceipts buffer for staged PATCH_PENDING response");
+        return NULL;
+    }
+    if ((size_t)payload_len > AM_PATCH_BUF_BYTES || payload_len > (uint32_t)INT32_MAX ||
+        (payload_len > 0U && src == NULL)) {
+        (void)am_app_abort(app, pending_token, AM_ABORT_VALIDATION);
+        throw_java_exception(env, "java/lang/OutOfMemoryError",
+                             "Staged response payload exceeds cap");
+        return NULL;
+    }
+
+    if (out_payload != NULL) {
+        jsize cap = (*env)->GetArrayLength(env, out_payload);
+        if ((*env)->ExceptionCheck(env)) {
+            (void)am_app_abort(app, pending_token, AM_ABORT_VALIDATION);
+            return NULL;
+        }
+        if (cap >= (jsize)payload_len) {
+            if (payload_len > 0U) {
+                (*env)->SetByteArrayRegion(env, out_payload, 0, (jsize)payload_len,
+                                           (const jbyte *)src);
+                if ((*env)->ExceptionCheck(env)) {
+                    (void)am_app_abort(app, pending_token, AM_ABORT_VALIDATION);
+                    return NULL;
+                }
+            }
+            return NULL; /* Payload written directly into caller's scratch byte[]. */
+        }
+    }
+
+    jbyteArray out = copy_out_bytes(env, src, payload_len, AM_PATCH_BUF_BYTES);
+    if (out == NULL) {
+        (void)am_app_abort(app, pending_token, AM_ABORT_VALIDATION);
+        throw_java_exception(env, "java/lang/OutOfMemoryError",
+                             "Failed to allocate byte[] for staged response");
+        return NULL;
+    }
+    return out;
+}
+
 /* ========================================================================= */
 /* JNI Exports: com.alien.mobile.AlienJniBridge (All 12 §5.2 Methods)        */
 /* ========================================================================= */
@@ -609,18 +746,20 @@ Java_com_alien_mobile_AlienJniBridge_nativeHotReload(JNIEnv *env, jclass cls,
 
     uint8_t *bc_buf = NULL;
     size_t bc_len = 0U;
+    uint8_t vp_stack[AM_JNI_STACK_COPY_BYTES];
     uint8_t *vp_buf = NULL;
     size_t vp_len = 0U;
     AmPatchEnvelope patch;
     AmMeasureEnvelope measure;
     rc = copy_in_bytes(env, ambc, AM_BC_MAX_BYTES, &bc_buf, &bc_len);
     if (rc == AM_OK && optViewportAmev != NULL) {
-        rc = copy_in_bytes(env, optViewportAmev, AM_EVENT_BUF_MAX_BYTES, &vp_buf, &vp_len);
+        rc = copy_in_bytes_slice(env, optViewportAmev, 0, true, AM_EVENT_BUF_MAX_BYTES,
+                                 vp_stack, sizeof(vp_stack), &vp_buf, &vp_len);
     }
     if (rc == AM_OK) {
         rc = am_app_hot_reload(app, bc_buf, bc_len, vp_buf, vp_len, &patch, &measure);
     }
-    free(vp_buf);
+    free_copied_bytes(vp_buf, vp_stack);
     free(bc_buf);
 
     jbyteArray result = finish_staged_response(env, app, rc, &patch, &measure, outMeta, outReceipts);
@@ -642,17 +781,51 @@ Java_com_alien_mobile_AlienJniBridge_nativeStep(JNIEnv *env, jclass cls,
         return finish_staged_response(env, NULL, rc, NULL, NULL, outMeta, outReceipts);
     }
 
+    uint8_t stack_buf[AM_JNI_STACK_COPY_BYTES];
     uint8_t *buf = NULL;
     size_t len = 0U;
     AmPatchEnvelope patch;
     AmMeasureEnvelope measure;
-    rc = copy_in_bytes(env, amev, AM_EVENT_BUF_MAX_BYTES, &buf, &len);
+    rc = copy_in_bytes_slice(env, amev, 0, true, AM_EVENT_BUF_MAX_BYTES,
+                             stack_buf, sizeof(stack_buf), &buf, &len);
     if (rc == AM_OK) {
         rc = am_app_step(app, buf, len, &patch, &measure);
     }
-    free(buf);
+    free_copied_bytes(buf, stack_buf);
 
     jbyteArray result = finish_staged_response(env, app, rc, &patch, &measure, outMeta, outReceipts);
+    slot_release(idx);
+    return result;
+}
+
+/* 5b. nativeStepInto -- zero-malloc, scratch-buffer hot path for AlienMobileHost. */
+JNIEXPORT jbyteArray JNICALL
+Java_com_alien_mobile_AlienJniBridge_nativeStepInto(JNIEnv *env, jclass cls,
+                                                    jlong handle, jbyteArray amev, jint amevLen,
+                                                    jlongArray outMeta, jintArray outReceipts,
+                                                    jbyteArray outPayload) {
+    (void)cls;
+    AmApp *app = NULL;
+    uint32_t idx = 0U;
+    int rc = slot_acquire(handle, &app, &idx);
+    if (rc != AM_OK) {
+        return finish_staged_response_into(env, NULL, rc, NULL, NULL, outMeta, outReceipts, outPayload);
+    }
+
+    uint8_t stack_buf[AM_JNI_STACK_COPY_BYTES];
+    uint8_t *buf = NULL;
+    size_t len = 0U;
+    AmPatchEnvelope patch;
+    AmMeasureEnvelope measure;
+    rc = copy_in_bytes_slice(env, amev, (jsize)amevLen, false, AM_EVENT_BUF_MAX_BYTES,
+                             stack_buf, sizeof(stack_buf), &buf, &len);
+    if (rc == AM_OK) {
+        rc = am_app_step(app, buf, len, &patch, &measure);
+    }
+    free_copied_bytes(buf, stack_buf);
+
+    jbyteArray result = finish_staged_response_into(
+        env, app, rc, &patch, &measure, outMeta, outReceipts, outPayload);
     slot_release(idx);
     return result;
 }
@@ -671,17 +844,53 @@ Java_com_alien_mobile_AlienJniBridge_nativeProvideMeasures(JNIEnv *env, jclass c
         return finish_staged_response(env, NULL, rc, NULL, NULL, outMeta, outReceipts);
     }
 
+    uint8_t stack_buf[AM_JNI_STACK_COPY_BYTES];
     uint8_t *buf = NULL;
     size_t len = 0U;
     AmPatchEnvelope patch;
     AmMeasureEnvelope measure;
-    rc = copy_in_bytes(env, ammr, AM_EVENT_BUF_MAX_BYTES, &buf, &len);
+    rc = copy_in_bytes_slice(env, ammr, 0, true, AM_EVENT_BUF_MAX_BYTES,
+                             stack_buf, sizeof(stack_buf), &buf, &len);
     if (rc == AM_OK) {
         rc = am_app_provide_measures(app, (uint64_t)token, buf, len, &patch, &measure);
     }
-    free(buf);
+    free_copied_bytes(buf, stack_buf);
 
     jbyteArray result = finish_staged_response(env, app, rc, &patch, &measure, outMeta, outReceipts);
+    slot_release(idx);
+    return result;
+}
+
+/* 6b. nativeProvideMeasuresInto -- zero-malloc, scratch-buffer hot path for AMMR replies. */
+JNIEXPORT jbyteArray JNICALL
+Java_com_alien_mobile_AlienJniBridge_nativeProvideMeasuresInto(JNIEnv *env, jclass cls,
+                                                               jlong handle, jlong token,
+                                                               jbyteArray ammr, jint ammrLen,
+                                                               jlongArray outMeta,
+                                                               jintArray outReceipts,
+                                                               jbyteArray outPayload) {
+    (void)cls;
+    AmApp *app = NULL;
+    uint32_t idx = 0U;
+    int rc = slot_acquire(handle, &app, &idx);
+    if (rc != AM_OK) {
+        return finish_staged_response_into(env, NULL, rc, NULL, NULL, outMeta, outReceipts, outPayload);
+    }
+
+    uint8_t stack_buf[AM_JNI_STACK_COPY_BYTES];
+    uint8_t *buf = NULL;
+    size_t len = 0U;
+    AmPatchEnvelope patch;
+    AmMeasureEnvelope measure;
+    rc = copy_in_bytes_slice(env, ammr, (jsize)ammrLen, false, AM_EVENT_BUF_MAX_BYTES,
+                             stack_buf, sizeof(stack_buf), &buf, &len);
+    if (rc == AM_OK) {
+        rc = am_app_provide_measures(app, (uint64_t)token, buf, len, &patch, &measure);
+    }
+    free_copied_bytes(buf, stack_buf);
+
+    jbyteArray result = finish_staged_response_into(
+        env, app, rc, &patch, &measure, outMeta, outReceipts, outPayload);
     slot_release(idx);
     return result;
 }
@@ -854,6 +1063,66 @@ Java_com_alien_mobile_AlienJniBridge_nativeSetApplyInProgress(JNIEnv *env, jclas
     if (to_destroy != NULL) {
         am_app_destroy(to_destroy);
     }
+    return (jint)rc;
+}
+
+/* 8b. nativeFinishApplyAndCommit -- atomically clears apply_in_progress, honors deferred_destroy,
+ * commits the staged token, and returns 1 if non-empty AMEF effects are pending, 0 if none,
+ * or < 0 on error (zero JNI allocation). */
+JNIEXPORT jint JNICALL
+Java_com_alien_mobile_AlienJniBridge_nativeFinishApplyAndCommit(JNIEnv *env, jclass cls,
+                                                                jlong handle, jlong token) {
+    (void)env;
+    (void)cls;
+    uint32_t gen = 0U, idx = 0U;
+    if (!decode_handle(handle, &gen, &idx)) {
+        return (jint)AM_ERR_INVALID;
+    }
+    uint64_t tid = am_jni_current_tid();
+    int rc = AM_OK;
+    AmApp *app = NULL;
+    AmApp *to_destroy = NULL;
+
+    am_mutex_lock(&g_slots_mu);
+    AmJniSlot *s = &g_slots[idx];
+    if (!s->in_use || s->gen != gen || s->app == NULL) {
+        rc = AM_ERR_INVALID;
+    } else if (s->owner_tid != tid) {
+        rc = AM_ERR_WRONG_THREAD;
+    } else if (s->busy) {
+        rc = AM_ERR_BUSY;
+    } else {
+        s->apply_in_progress = false;
+        if (s->deferred_destroy) {
+            to_destroy = s->app;
+            s->app = NULL;
+            s->in_use = false;
+            s->deferred_destroy = false;
+            s->owner_tid = 0ULL;
+        } else {
+            s->busy = true;
+            app = s->app;
+        }
+    }
+    am_mutex_unlock(&g_slots_mu);
+
+    if (to_destroy != NULL) {
+        am_app_destroy(to_destroy);
+        return (jint)AM_OK;
+    }
+    if (rc != AM_OK) {
+        return (jint)rc;
+    }
+
+    rc = am_app_commit(app, (uint64_t)token);
+    if (rc == AM_OK) {
+        const uint8_t *ebuf = NULL;
+        uint32_t elen = 0U;
+        if (am_app_read_effects(app, &ebuf, &elen) == AM_OK && elen > 0U) {
+            rc = 1;
+        }
+    }
+    slot_release(idx);
     return (jint)rc;
 }
 
