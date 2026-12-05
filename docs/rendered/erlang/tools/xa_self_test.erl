@@ -856,7 +856,7 @@ xat_first_err(Errs) ->
         end
     end.
 
-%% Return the canonical 44-module concatenation order for assembling `src/xa_compiler_all.aln`.
+%% Return the canonical 48-module concatenation order for assembling `src/xa_compiler_all.aln`.
 xat_compiler_modules() ->
     [
         "xa_ir_asm",
@@ -890,7 +890,11 @@ xat_compiler_modules() ->
         "xa_be_x64",
         "xa_be_a64",
         "xa_be_wasm",
-        "xa_comp_analysis",
+        "xa_comp_mac",
+        "xa_comp_traits",
+        "xa_comp_types",
+        "xa_comp_o2",
+        "xa_comp_caps",
         "xa_comp_mod",
         "xa_acr_driver",
         "xa_acr_x64_switch",
@@ -2672,7 +2676,7 @@ xat_scan_file_defuns(Txt, Fname, SibMap) ->
     N = al_len(Txt),
     xat_scan_def_lines(Txt, 0, N, Fname, xat_scan_def_at(Txt, 0, N, Fname, SibMap)).
 
-%% Scan every `tools/*.aln` file into a map of tool defun names to detect collisions with `src/`.
+%% Scan every `tools/*.aln` and `tools/render/*.aln` file into a map of tool defun names to detect collisions with `src/`.
 % !caps: !fs-ro
 xat_scan_siblings_loop(ParentDir, Files, SibMap, Fcnt) ->
     case (Files =:= nil orelse Files =:= []) of
@@ -3221,7 +3225,7 @@ xat_phase0_t9c_selfcheck() ->
         end
     end.
 
-%% Phase 0: verify 29-module assembly, embedded-stdlib parity, static/tail-rec/namespace audits, objdump self-check, and 0 src/tools collisions.
+%% Phase 0: verify 48-module assembly, embedded-stdlib parity, static/tail-rec/namespace audits, objdump self-check, and 0 src/tools collisions (tools/render included).
 % !caps: (!io !fs-ro !exec)
 xat_run_phase0(Cfg) ->
     T0 = sys_time_ns(),
@@ -3235,7 +3239,7 @@ xat_run_phase0(Cfg) ->
         false -> ""
     end,
     case ((not (Existing =:= "")) andalso (not (Assembled =:= Existing))) of
-        true -> ("Phase 0: 29-module concat != xa_compiler_all.aln (" ++ al_str(al_len(Assembled)) ++ " vs " ++ al_str(al_len(Existing)) ++ ")");
+        true -> ("Phase 0: 48-module concat != xa_compiler_all.aln (" ++ al_str(al_len(Assembled)) ++ " vs " ++ al_str(al_len(Existing)) ++ ")");
         false ->
             RawForms = xa_std_parse_lisp(Assembled),
             HasMac = xat_forms_has_defmacro(RawForms),
@@ -3288,7 +3292,10 @@ xat_run_phase0(Cfg) ->
                                                     false -> "tools"
                                                 end,
                                                 Entries = sys_readdir(ToolsDir),
-                                                {values, SibMap, Fcnt} = xat_scan_siblings_loop(ToolsDir, Entries, #{}, 0),
+                                                RenderDir = xat_path_join(ToolsDir, "render"),
+                                                RenderEntries = sys_readdir(RenderDir),
+                                                {values, SibMap0, Fcnt0} = xat_scan_siblings_loop(ToolsDir, Entries, #{}, 0),
+                                                {values, SibMap, Fcnt} = xat_scan_siblings_loop(RenderDir, RenderEntries, SibMap0, Fcnt0),
                                                 Dups = xat_find_collisions_loop(Names, SibMap, nil),
                                                 W12Sc = xat_phase0_wave12_selfcheck(),
                                                 T7Sc = xat_phase0_t7_selfcheck(),
@@ -3333,7 +3340,7 @@ xat_run_phase0(Cfg) ->
                                                                                 true -> EmbedErr;
                                                                                 false -> case (Fcnt < 8) of
                                                                                     true -> ("Phase 0 tools scan found only " ++ al_str(Fcnt) ++ " tools/*.aln files (expected >= 8) in " ++ ToolsDir);
-                                                                                    false -> print(("  [PASS] Phase 0 (" ++ al_str(Ms) ++ " ms): " ++ al_str(Ndefs) ++ " defuns (" ++ al_str(al_len(Assembled)) ++ " B), " ++ "44-mod==all, stdlib==embed, 0 static, 0 non-tail, xa- ns, 0 src/tools name collisions across " ++ al_str(al_len(SibMap)) ++ " tool defuns (" ++ al_str(Fcnt) ++ " tools/*.aln files)")),
+                                                                                    false -> print(("  [PASS] Phase 0 (" ++ al_str(Ms) ++ " ms): " ++ al_str(Ndefs) ++ " defuns (" ++ al_str(al_len(Assembled)) ++ " B), " ++ "48-mod==all, stdlib==embed, 0 static, 0 non-tail, xa- ns, 0 src/tools name collisions across " ++ al_str(al_len(SibMap)) ++ " tool defuns (" ++ al_str(Fcnt) ++ " tools/*.aln + tools/render/*.aln files)")),
                                                                                     nil
                                                                                 end
                                                                             end
@@ -20229,7 +20236,7 @@ xat_p19_run_calls(Comp, Bp1, Bp2, Lp, Calls) ->
 %% ship embedded in every program (pvec-*), as a program that references each one as a value (and calls pmap directly,
 %% since pure-by-default forbids first-class pmap). AOT, --jit-aln and the Tier-1 sandbox (every capability granted)
 %% must all accept it: a builtin that is missing from one of them fails this test.
-%% Scan `xa_comp_analysis.aln` for every non-internal builtin name in `xa-builtin-info*`.
+%% Scan `xa_comp_mac.aln` for every non-internal builtin name in `xa-builtin-info*`.
 xat_p19_collect_names(Txt, Pos, Lim, Acc) ->
     P = string_find(Txt, "(equal name \"", Pos),
     case ((P < 0) orelse (P >= Lim)) of
@@ -20335,7 +20342,7 @@ xat_p19_drop_ffi(Names, Acc) ->
 % !caps: (!fs !exec)
 xat_p19_builtin_parity(Cfg, CliBin, Comp, Td) ->
     Dir = maps:get("dir", Cfg, nil),
-    Anal = read_file(xat_path_join(Dir, "xa_comp_analysis.aln")),
+    Anal = read_file(xat_path_join(Dir, "xa_comp_mac.aln")),
     Emb = read_file(xat_path_join(Dir, "xa_stdlib_embed.aln")),
     A = string_find(Anal, "(def xa-builtin-info-a", 0),
     Z = string_find(Anal, "(def xa-builtin-arity-range", 0),

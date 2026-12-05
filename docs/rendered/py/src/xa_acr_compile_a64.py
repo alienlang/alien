@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 55 fns, 0 structs | 8 effectful]
+# [Alien pure view (python) | 58 fns, 0 structs | 8 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -173,11 +173,25 @@ def xa_acr_a64_skip_to_ret(ir):
     else:
         return xa_acr_a64_skip_to_ret(tail(ir))
 
+# Drop every `msr TPIDR_EL0` from AArch64 ACR ASM IR for Android: Bionic owns TPIDR_EL0 (its TLS, errno and
+# pthread_self), and the green-context switch only needs x28 to name the incoming TC.
+# local
+def xa_acr_a64_strip_tpidr(ir, acc):
+    if (ir is None):
+        return reverse(acc)
+    elif (pairp(head(ir)) and al_eq(head(head(ir)), sym("msr-tpidr"))):
+        return xa_acr_a64_strip_tpidr(tail(ir), acc)
+    else:
+        return xa_acr_a64_strip_tpidr(tail(ir), cons(head(ir), acc))
+
 # Build the combined AArch64 ACR runtime + dirty-I/O + optional Linux epoll reactor handwritten ASM IR.
-# Emits the 6 raw Linux svc reactor stubs ONLY when td is nil or a Linux-kernel target (zero svc on Apple).
+# Emits the raw Linux svc reactor stubs ONLY when td is nil or a Linux-kernel target (zero svc on Apple); Android keeps
+# the Linux epoll stubs (io_uring / epoll_pwait2 stubbed to -ENOSYS) but never writes TPIDR_EL0.
 # local
 def xa_acr_a64_full_asm_ir_for(td):
-    if ((td is None) or al_truthy(xa_tgt_linux_kernel_p(td))):
+    if ((not (td is None)) and al_truthy(xa_tgt_android_p(td))):
+        return xa_acr_a64_strip_tpidr(xa_append_fast(xa_acr_a64_switch_runtime_ir(), xa_acr_reactor_a64_asm_ir_android()), None)
+    elif ((td is None) or al_truthy(xa_tgt_linux_kernel_p(td))):
         return xa_append_fast(xa_acr_a64_switch_runtime_ir(), xa_acr_reactor_a64_asm_ir())
     else:
         return xa_acr_a64_strip_svc_apple(xa_acr_a64_switch_runtime_ir(), None)
@@ -1009,26 +1023,43 @@ def xa_acr_a64_obj_compile_user(funcs, fn_lbl_map, data_map, cmod, preempt_p, ra
             xa_acr_a64_verify_user_ir(fname, ir_list, jtbl_map, preempt_p)
             return xa_acr_a64_obj_compile_user(tail(funcs), fn_lbl_map, data_map, xa_be_a64_cmod_reset_code(new_cmod), preempt_p, ra_tgt, sv_m, cons(ir_list, irs), xa_acr_a64_max_frame(mf, ir_list))
 
-# Validate and resolve a target descriptor for AArch64 ACR .o emission, rejecting Android and non-AArch64 targets.
+# Point the AArch64 `<pfx>alien_lib_shutdown` lifecycle wrapper at rt_acr_lib_shutdown on Android (gate-p), which
+# fails closed with -1 once detached ACR threads started; other targets keep the wrapper IR unchanged.
+def xa_acr_lib_shutdown_gate_a64(gate_p, ir, acc):
+    if (not al_truthy(gate_p)):
+        return ir
+    elif (ir is None):
+        return reverse(acc)
+    elif al_equal(head(ir), [sym("b"), "rt_lib_shutdown"]):
+        return xa_acr_lib_shutdown_gate_a64(gate_p, tail(ir), cons([sym("b"), "rt_acr_lib_shutdown"], acc))
+    else:
+        return xa_acr_lib_shutdown_gate_a64(gate_p, tail(ir), cons(head(ir), acc))
+
+# Validate and resolve a target descriptor for AArch64 ACR .o emission, rejecting unknown and non-AArch64 targets.
 def xa_acr_a64_check_obj_target(td):
     td1 = (xa_tgt_lookup(td) if stringp(td) else td)
     if (td1 is None):
         raise RuntimeError(("acr-compile-a64-obj: unknown target: " + str(td)))
     elif (not al_equal(xa_tgt_isa(td1), "aarch64")):
         raise RuntimeError(("acr-compile-a64-obj: not an AArch64 target: " + str(td)))
-    elif (not (al_truthy(xa_tgt_apple_p(td1)) or al_truthy(xa_tgt_linux_p(td1)))):
-        raise RuntimeError(("acr-compile-a64-obj: ACR is not supported on target " + xa_tgt_name(td1) + " (supported AArch64 ACR targets: aarch64-linux, aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim)"))
+    elif (not (al_truthy(xa_tgt_apple_p(td1)) or
+        al_truthy(xa_tgt_linux_p(td1)) or
+        al_truthy(xa_tgt_android_p(td1)))):
+        raise RuntimeError(("acr-compile-a64-obj: ACR is not supported on target " + xa_tgt_name(td1) + " (supported AArch64 ACR targets: aarch64-linux, aarch64-linux-android, aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim)"))
     else:
         return td1
 
 # Compile user Alien forms with the AArch64 ACR runtime into a relocatable .o (Mach-O on Apple with the kqueue
-# reactor, pthread trampoline and zero svc; ELF64 on Linux). Mirrors xa-acr-compile-user-forms-a64 (optional
+# reactor, pthread trampoline and zero svc; ELF64 on Linux; ELF64 on Android with the Linux epoll reactor, Bionic
+# pthread_create threads and zero TPIDR_EL0 writes). Mirrors xa-acr-compile-user-forms-a64 (optional
 # routine shaking, post-RA CFG checks, acr_max_frame patch) and xa-obj-finish-a64 (object layout, .bss split);
 # nursery-bytes (--gc-size, xa-obj-main-nursery-bytes-td) sizes the main TC nursery of a non-library entry point.
 # !caps: (!jit !io !try)
 def xa_acr_compile_a64_obj_td(forms, td, o2_p, preempt_p, lib_p, lib_pfx, nursery_bytes):
     td1 = xa_acr_a64_check_obj_target(td)
     apple_p = xa_tgt_apple_p(td1)
+    android_p = xa_tgt_android_p(td1)
+    pthread_p = (apple_p if al_truthy(apple_p) else android_p)
     lib_p1 = (lib_p if al_truthy(lib_p) else xa_tgt_ios_p(td1))
     pfx = (lib_pfx if stringp(lib_pfx) else "")
     s1 = xa_air_m4b_stage1_user_mt(
@@ -1071,7 +1102,12 @@ def xa_acr_compile_a64_obj_td(forms, td, o2_p, preempt_p, lib_p, lib_pfx, nurser
             data_norm0 = nth(5, vv)
             user_lfuncs = xa_air_mod_funcs(lmod1)
             u_refs0 = xa_air_rt_shake_scan_mod_fns(user_lfuncs, None)
-            opt_user_refs = (u_refs0 if (bclo_refs1 is None) else xa_rev_prepend(bclo_refs1, u_refs0))
+            opt_user_refs0 = (u_refs0 if (bclo_refs1 is None) else xa_rev_prepend(bclo_refs1, u_refs0))
+            opt_user_refs = (
+                cons("rt_acr_lib_shutdown", opt_user_refs0)
+                if (al_truthy(android_p) and al_truthy(lib_p1))
+                else opt_user_refs0
+            )
             asm_opt_refs = xa_acr_scan_a64_asm_refs(a64_asm_ir, None)
             shaken = xa_acr_shake_opt_bundle(opt_rforms0, data_norm0, asm_opt_refs, opt_user_refs, fn_lbl_map, td1)
             opt_rforms = nth(0, shaken)
@@ -1114,7 +1150,7 @@ def xa_acr_compile_a64_obj_td(forms, td, o2_p, preempt_p, lib_p, lib_pfx, nurser
             rt_mod_data = xa_air_mod_data(rt_mod)
             rt_dm = xa_be_a64_build_data_map_loop(rt_mod_data, {})
             cmod0r = xa_air_preintern_data_loop(rt_mod_data, cmod0c)
-            pswap = xa_obj_a64_apple_pthread_swap(apple_p, xa_air_mod_funcs(rt_mod))
+            pswap = xa_obj_a64_apple_pthread_swap(pthread_p, xa_air_mod_funcs(rt_mod))
             rt_fns = head(pswap)
             rr = xa_obj_a64_compile_fns(rt_fns, rt_fn_lbl_map, rt_dm, cmod0r, ra_tgt, None)
             cmod1 = head(rr)
@@ -1129,14 +1165,14 @@ def xa_acr_compile_a64_obj_td(forms, td, o2_p, preempt_p, lib_p, lib_pfx, nurser
             init_ir = tail(ipr)
             bclo_refs_f = xa_be_a64_merge_bclos(bclo_refs3, xa_air_rt_collect_bclo_refs(None, modf))
             tramp_ir = xa_append_fast(
-                xa_obj_a64_rt_tramps(apple_p, (lib_p1 if al_truthy(lib_p1) else has_ffi)),
+                xa_obj_a64_rt_tramps(pthread_p, (lib_p1 if al_truthy(lib_p1) else has_ffi)),
                 tail(pswap)
             )
             exp_ir = xa_obj_a64_emit_tramps_opts(exps, pfx, td1, fn_lbl_map, lib_p1, None)
             cb_ir = xa_be_a64_emit_callback_tramps(cbs, lib_p1, td1, fn_lbl_map)
             sa_p = xa_obj_sa_anchor_p(lib_p1, exps, cbs)
             main_ir0 = (None if al_truthy(lib_p1) else (xa_be_a64_emit_darwin_main_sized(xa_obj_pick_entry_lbl(fn_lbl_map), td1, nursery_bytes) if al_truthy(apple_p) else xa_be_a64_emit_linux_c_main(xa_obj_pick_entry_lbl(fn_lbl_map), nursery_bytes)))
-            entry_ir = (xa_be_a64_emit_lib_lifecycle_wrappers(pfx) if al_truthy(lib_p1) else (xa_obj_a64_sa_anchor_main(main_ir0) if al_truthy(sa_p) else main_ir0))
+            entry_ir = (xa_acr_lib_shutdown_gate_a64(android_p, xa_be_a64_emit_lib_lifecycle_wrappers(pfx), None) if al_truthy(lib_p1) else (xa_obj_a64_sa_anchor_main(main_ir0) if al_truthy(sa_p) else main_ir0))
             code_all = xa_obj_flatten_irs_rev(
                 [
                     entry_ir,
@@ -1231,10 +1267,54 @@ def xa_acr_a64_ir_has_svc_p(ir):
     else:
         return xa_acr_a64_ir_has_svc_p(tail(ir))
 
-# Verify AArch64 ACR manifest, ASM IR legality, "aarch64" and "aarch64-apple-darwin" Alien-S live-lowering + AIR verification,
-# and positive/negative post-RA AArch64 preemption CFG checks.
+# True when AArch64 ASM IR contains an `msr TPIDR_EL0` or an svc preceded by `movz x8, #n` for n in nums.
+# local
+def xa_acr_a64_ir_bad_android_p(ir, nums, prev):
+    if (ir is None):
+        return None
+    elif (pairp(head(ir)) and al_eq(head(head(ir)), sym("msr-tpidr"))):
+        return True
+    elif (pairp(head(ir)) and
+        al_eq(head(head(ir)), sym("svc")) and
+        pairp(prev) and
+        al_eq(head(prev), sym("movz")) and
+        al_equal(nth(1, prev), 8) and
+        (not (member(nth(2, prev), nums) is None))):
+        return True
+    else:
+        return xa_acr_a64_ir_bad_android_p(tail(ir), nums, head(ir))
+
+# Verify AArch64 ACR manifest, ASM IR legality, "aarch64", "aarch64-apple-darwin" and "aarch64-linux-android" Alien-S
+# live-lowering + AIR verification (Android: zero TPIDR_EL0 writes, zero clone / io_uring / epoll_pwait2 svc), and
+# positive/negative post-RA AArch64 preemption CFG checks.
 # !caps: (!jit !io !try)
 def xa_acr_selftest_a64():
+    and_td = xa_tgt_lookup("aarch64-linux-android")
+    and_asm_ir = xa_acr_a64_full_asm_ir_for(and_td)
+    _and_ir = (
+        raise_err("acr-a64-selftest: Android ACR ASM IR writes TPIDR_EL0 or issues a seccomp-blocked svc")
+        if al_truthy(xa_acr_a64_ir_bad_android_p(and_asm_ir, [220, 435, 425, 426, 427, 441], None))
+        else True
+    )
+    and_man = xa_acr_a64_manifest_for(and_asm_ir, and_td)
+    and_vr = xa_acr_validate_manifest(and_man)
+    _and_ok = (
+        raise_err(("acr-a64-selftest: Android manifest failed: " + tail(and_vr)))
+        if (not al_truthy(xa_acr_ok_p(and_vr)))
+        else (
+            lambda avv:
+                (
+                    lambda araw:
+                        (
+                            lambda asigs:
+                                (
+                                    lambda _alv:
+                                        True
+                                )(xa_acr_a64_lower_and_verify_opt(and_man, nth(0, avv), nth(1, avv), asigs, and_td))
+                        )(xa_acr_merge_map(nth(2, avv), nth(2, araw)))
+                )(xa_air_rt_full_raw_and_lbl_map())
+        )(tail(and_vr))
+    )
     darwin_td = xa_tgt_lookup("aarch64-apple-darwin")
     darwin_asm_ir = xa_acr_a64_full_asm_ir_for(darwin_td)
     _no_svc = (

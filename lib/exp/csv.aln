@@ -1,0 +1,560 @@
+;;; Strict RFC 4180 framing with byte-preserving CSV/TSV and bounded table queries.
+(module exp.csv
+  (export CsvOpts default-csv-opts
+          csvopts-with-delimiter csvopts-with-quote-byte csvopts-with-strip-bom csvopts-with-strict-cols
+          csvopts-with-max-bytes csvopts-with-max-rows csvopts-with-max-cols
+          csvopts-with-max-cells csvopts-with-max-field-bytes
+          csvopts-with-quote-all csvopts-with-crlf csvopts-with-escape-formulas
+          CsvTable csvtable-columns csvtable-rows csvtable-index
+          CsvInt csvint-value CsvNumber CsvInteger CsvFloat
+          CsvStats csvstats-count csvstats-empty csvstats-sum csvstats-min csvstats-max
+          csv-parse csv-parse-opts csv-parse-records csv-parse-records-opts tsv-parse
+          csv-format csv-format-opts csv-format-table csv-format-table-opts csv-escape-formula
+          csv-col csv-select csv-filter-rows csv-group-count csv-sum-col csv-stats-col csv-infer-schema)
+  (import result :as res)
+
+  (type Row (vec str))
+  (type Rows (vec Row))
+
+  ;; Convert a bounded list to a flat vector without per-element vector copies.
+  (def- (list-to-vec a) ((xs (list a))) -> (vec a)
+    (apply vec xs))
+
+  ;; Shared dialect and clamped resource limits. Only validated limit setters are exported.
+  (struct CsvOpts
+    (delimiter str) (quote-byte str) (strip-bom bool) (strict-cols bool)
+    (limit-bytes i64) (limit-rows i64) (limit-cols i64) (limit-cells i64) (limit-field-bytes i64)
+    (quote-all bool) (crlf bool) (escape-formulas bool))
+
+  ;; Validated rectangular rows with an immutable name index. Construction stays private.
+  (struct CsvTable (columns Row) (rows Rows) (index (map str i64)))
+
+  ;; Stores the entire signed 64-bit range, not just the tagged fixnum interval.
+  (struct CsvInt (value i64))
+
+  ;; Aggregates retain exact integer values unless a decimal or exponent is present.
+  (data CsvNumber (CsvInteger (value CsvInt)) (CsvFloat (value f64)))
+
+  ;; Numeric count, empty count, sum and optional extrema (absent for an empty column).
+  (struct CsvStats (count i64) (empty i64) (sum CsvNumber)
+    (min (res/Option CsvNumber)) (max (res/Option CsvNumber)))
+
+  ;; Defaults to comma, RFC line endings on output, and lossless cell values.
+  (def default-csv-opts () -> CsvOpts
+    (make-csvopts "," "\"" t nil 16777216 500000 4096 5000000 1048576 nil t nil))
+
+  ;; Every hard cap is below 2^53, so rounding a wider integer cannot change the clamp.
+  (def- (clamp-limit a) ((n a) (ceiling i64)) -> i64
+    (if (and (numberp n) (not (f64p n)))
+      (let ((v (f64 n)))
+        (cond ((f64> v (f64 ceiling)) ceiling) ((f64> v 0.0) (f64->int v)) (t 0)))
+      0))
+
+  ;; Clamp the document byte limit before storing it in the configuration.
+  (def (csvopts-with-max-bytes a) ((o CsvOpts) (n a)) -> CsvOpts
+    (csvopts-with-limit-bytes o (clamp-limit n 67108864)))
+
+  ;; Clamp the row count limit before storing it in the configuration.
+  (def (csvopts-with-max-rows a) ((o CsvOpts) (n a)) -> CsvOpts
+    (csvopts-with-limit-rows o (clamp-limit n 500000)))
+
+  ;; Clamp the column count limit before storing it in the configuration.
+  (def (csvopts-with-max-cols a) ((o CsvOpts) (n a)) -> CsvOpts
+    (csvopts-with-limit-cols o (clamp-limit n 4096)))
+
+  ;; Clamp the total cell limit before storing it in the configuration.
+  (def (csvopts-with-max-cells a) ((o CsvOpts) (n a)) -> CsvOpts
+    (csvopts-with-limit-cells o (clamp-limit n 5000000)))
+
+  ;; Clamp the decoded field limit before storing it in the configuration.
+  (def (csvopts-with-max-field-bytes a) ((o CsvOpts) (n a)) -> CsvOpts
+    (csvopts-with-limit-field-bytes o (clamp-limit n 1048576)))
+
+  ;; A line-ending byte cannot also be a delimiter or quote.
+  (def- line-byte? ((b i64)) -> bool
+    (or (fx= b 10) (fx= b 13)))
+
+  ;; Validate dialect before reading any configuration or input byte by index.
+  (def- valid-dialect? ((sep str) (q str)) -> bool
+    (and (fx= (len sep) 1) (fx= (len q) 1) (not (equal sep q))
+         (not (line-byte? (byte sep 0))) (not (line-byte? (byte q 0)))))
+
+  ;; A field boundary is also the set of bytes that require writer quoting.
+  (def- boundary? ((b i64) (sep i64) (q i64)) -> bool
+    (or (fx= b sep) (fx= b q) (fx= b 10) (fx= b 13)))
+
+  ;; Scan an unquoted field only as far as the field budget permits.
+  (def- bare-end ((s str) (i i64) (end i64) (sep i64) (q i64)) -> i64
+    (if (or (fx>= i end) (boundary? (byte s i) sep q)) i
+      (bare-end s (fx+ i 1) end sep q)))
+
+  ;; Count decoded bytes before copying; -1 is an unclosed quote and -2 a field limit.
+  (def- quoted-end ((s str) (i i64) (n i64) (q i64) (left i64) (doubles i64)) -> (values i64 i64)
+    (cond
+      ((fx< left 0) (values -2 0))
+      ((fx>= i n) (values -1 0))
+      ((fx= (byte s i) q)
+       (let ((j (fx+ i 1)))
+         (if (and (fx< j n) (fx= (byte s j) q))
+           (quoted-end s (fx+ j 1) n q (fx- left 1) (fx+ doubles 1))
+           (values i doubles))))
+      (t (quoted-end s (fx+ i 1) n q (fx- left 1) doubles))))
+
+  ;; Copy a checked quoted field in whole runs, dropping one byte from each escaped pair.
+  (def- unquote-field ((s str) (i i64) (end i64) (q i64) (left i64) (out !strbuf)) -> str
+    (if (fx= left 0)
+      (strbuf-to-str (strbuf-push-slice! out s i end))
+      (let ((j (fx+ (bytes-find-byte s i q) 1)))
+        (unquote-field s (fx+ j 1) end q (fx- left 1) (strbuf-push-slice! out s i j)))))
+
+  ;; Carries one decoded cell and its first following byte, or a structural failure.
+  (data CellRead (CellOk (value str) (end i64) (next-byte i64)) (CellErr (msg str)))
+
+  ;; Check that a closed quote is followed by EOF, delimiter, or a line ending.
+  (def- read-quoted ((s str) (i i64) (n i64) (sep i64) (q i64) (max-field i64)) -> CellRead
+    (bind (j doubles) (quoted-end s i n q max-field 0)
+      (cond
+        ((fx= j -2) (CellErr "csv: field exceeds max-field-bytes"))
+        ((fx= j -1) (CellErr "csv: unclosed quoted field"))
+        (t (let* ((end (fx+ j 1))
+                  (b (if (fx< end n) (byte s end) -1)))
+             (if (or (fx= b -1) (fx= b sep) (line-byte? b))
+               (CellOk (if (fx= doubles 0) (sub s i j)
+                         (unquote-field s i j q doubles (strbuf-new (fx- (fx- j i) doubles)))) end b)
+               (CellErr "csv: trailing byte after closing quote")))))))
+
+  ;; The row scanner returns its width separately to enforce whole-document bounds.
+  (data RowRead (RowOk (row Row) (width i64) (next i64)) (RowErr (msg str)))
+
+  ;; Skip one LF, CR, or CRLF record break; EOF is already at its final offset.
+  (def- next-record ((s str) (end i64) (n i64) (b i64)) -> i64
+    (if (fx= end n) n
+      (let ((j (fx+ end 1)))
+        (if (and (fx= b 13) (fx< j n) (fx= (byte s j) 10)) (fx+ j 1) j))))
+
+  ;; Decode a row without allocating any cell past the column or remaining cell limit.
+  (def- read-row ((s str) (i i64) (n i64) (sep i64) (q i64) (max-field i64)
+                 (max-cols i64) (cell-budget i64) (width i64) (acc (list str))) -> RowRead
+    (cond
+      ((fx>= width max-cols) (RowErr "csv: row exceeds max-cols"))
+      ((fx>= width cell-budget) (RowErr "csv: input exceeds max-cells"))
+      (t
+       (let ((cell
+              (if (and (fx< i n) (fx= (byte s i) q))
+                (read-quoted s (fx+ i 1) n sep q max-field)
+                (let* ((stop (fx+ i max-field))
+                       (end (bare-end s i (if (fx< stop n) stop n) sep q))
+                       (b (if (fx< end n) (byte s end) -1)))
+                  (cond
+                    ((fx= b q) (CellErr "csv: stray quote in unquoted field"))
+                    ((or (fx= b -1) (fx= b sep) (line-byte? b))
+                     (CellOk (if (fx= i end) "" (sub s i end)) end b))
+                    (t (CellErr "csv: field exceeds max-field-bytes")))))))
+         (match cell
+           ((CellErr msg) (RowErr msg))
+           ((CellOk value end b)
+            (let ((xs (cons value acc)) (count (fx+ width 1)))
+              (if (fx= b sep)
+                (read-row s (fx+ end 1) n sep q max-field max-cols cell-budget count xs)
+                (RowOk (list-to-vec (reverse xs)) count (next-record s end n b))))))))))
+
+  ;; Consume records left to right. A terminator ends a row but never creates a phantom row.
+  (def- read-rows ((s str) (i i64) (n i64) (sep i64) (q i64) (o CsvOpts)
+                  (count i64) (cells i64) (expected i64) (acc (list Row))) -> (res/Result Rows str)
+    (cond
+      ((fx= i n) (res/Ok (list-to-vec (reverse acc))))
+      ((fx>= count (csvopts-limit-rows o)) (res/Err "csv: input exceeds max-rows"))
+      (t (match (read-row s i n sep q (csvopts-limit-field-bytes o) (csvopts-limit-cols o)
+                          (fx- (csvopts-limit-cells o) cells) 0 nil)
+           ((RowErr msg) (res/Err msg))
+           ((RowOk row width next)
+            (if (and (fx>= expected 0) (not (fx= width expected)))
+              (res/Err "csv: nonrectangular rows")
+              (read-rows s next n sep q o (fx+ count 1) (fx+ cells width)
+                (if (csvopts-strict-cols o) width -1) (cons row acc))))))))
+
+  ;; Remove only a complete UTF-8 BOM at byte zero, leaving later BOMs untouched.
+  (def- initial-bom? ((s str)) -> bool
+    (and (fx>= (len s) 3) (fx= (byte s 0) 239) (fx= (byte s 1) 187) (fx= (byte s 2) 191)))
+
+  ;; Decode already type-checked input without normalizing quoted bytes.
+  (def- parse-bytes ((src str) (o CsvOpts)) -> (res/Result Rows str)
+    (let ((sep (csvopts-delimiter o)) (q (csvopts-quote-byte o)))
+      (cond
+        ((not (valid-dialect? sep q)) (res/Err "csv: invalid delimiter or quote"))
+        ((fx> (len src) (csvopts-limit-bytes o)) (res/Err "csv: input exceeds max-bytes"))
+        (t (let ((i (if (and (csvopts-strip-bom o) (initial-bom? src)) 3 0)))
+             (read-rows src i (len src) (byte sep 0) (byte q 0) o 0 0 -1 nil))))))
+
+  ;; Reject non-string inputs before their representation reaches the byte scanner.
+  (def (csv-parse-opts a) ((src a) (opts CsvOpts)) -> (res/Result Rows str)
+    (if (stringp src) (parse-bytes (str src) opts) (res/Err "csv: input must be a string")))
+
+  ;; Decode comma-separated rows under the default limits.
+  (def (csv-parse a) ((src a)) -> (res/Result Rows str)
+    (csv-parse-opts src (default-csv-opts)))
+
+  ;; Decode tab-separated rows using the same RFC quoting rules as CSV.
+  (def (tsv-parse a) ((src a)) -> (res/Result Rows str)
+    (csv-parse-opts src (csvopts-with-delimiter (default-csv-opts) "\t")))
+
+  ;; Build a name index and reject duplicate headings, including duplicate empty names.
+  (def- index-names ((names Row) (i i64) (n i64) (idx (map str i64))) -> (res/Result (map str i64) str)
+    (if (fx= i n) (res/Ok idx)
+      (let ((name (at names i)))
+        (if (has idx name) (res/Err "csv: duplicate column name")
+          (index-names names (fx+ i 1) n (put idx name i))))))
+
+  ;; Take a suffix of a flat row vector without copying any cell strings.
+  (def- rows-from ((rows Rows) (last i64) (first i64) (acc (list Row))) -> Rows
+    (if (fx< last first) (list-to-vec acc)
+      (rows-from rows (fx- last 1) first (cons (at rows last) acc))))
+
+  ;; Consume the first record as names. Tables are rectangular regardless of the dialect default.
+  (def (csv-parse-records-opts a) ((src a) (opts CsvOpts)) -> (res/Result CsvTable str)
+    (match (csv-parse-opts src (csvopts-with-strict-cols opts t))
+      ((res/Err msg) (res/Err msg))
+      ((res/Ok rows)
+       (if (fx= (len rows) 0) (res/Err "csv: missing header row")
+         (let ((names (at rows 0)))
+           (match (index-names names 0 (len names) (make-map))
+             ((res/Err msg) (res/Err msg))
+             ((res/Ok idx) (res/Ok (make-csvtable names (rows-from rows (fx- (len rows) 1) 1 nil) idx)))))))))
+
+  ;; Decode a header and rectangular records with the default CSV dialect.
+  (def (csv-parse-records a) ((src a)) -> (res/Result CsvTable str)
+    (csv-parse-records-opts src (default-csv-opts)))
+
+  ;; Match the leading formula triggers before any CSV escaping is applied.
+  (def- formula? ((cell str)) -> bool
+    (and (fx> (len cell) 0)
+         (let ((b (byte cell 0)))
+           (or (fx= b 61) (fx= b 43) (fx= b 45) (fx= b 64) (fx= b 9) (fx= b 13)))))
+
+  ;; Prefix a risky cell with an apostrophe, with a checked string budget.
+  (def (csv-escape-formula a) ((input a)) -> (res/Result str str)
+    (if (not (stringp input)) (res/Err "csv: cell must be a string")
+      (let ((cell (str input)))
+        (cond
+          ((fx> (len cell) 67108864) (res/Err "csv: output exceeds max-bytes"))
+          ((not (formula? cell)) (res/Ok cell))
+          ((fx= (len cell) 67108864) (res/Err "csv: output exceeds max-bytes"))
+          (t (res/Ok (cat "'" cell)))))))
+
+  ;; Count internal quote bytes and mark any cell that needs an outer quote pair.
+  (def- measure-cell ((s str) (i i64) (n i64) (sep i64) (q i64) (extra i64) (quoted bool)) -> (values i64 bool)
+    (if (fx= i n) (values extra quoted)
+      (let ((b (byte s i)))
+        (measure-cell s (fx+ i 1) n sep q (if (fx= b q) (fx+ extra 1) extra)
+          (or quoted (boundary? b sep q))))))
+
+  ;; Account for the synthetic apostrophe even when the caller uses it as a quote or delimiter.
+  (def- cell-layout ((s str) (o CsvOpts) (sep i64) (q i64)) -> (values i64 bool bool)
+    (let ((prefix (and (csvopts-escape-formulas o) (formula? s))))
+      (bind (extra quoted)
+        (measure-cell s 0 (len s) sep q (if (and prefix (fx= q 39)) 1 0)
+          (or (csvopts-quote-all o) (and prefix (or (fx= sep 39) (fx= q 39)))))
+        (values (fx+ (len s) (fx+ extra (fx+ (if prefix 1 0) (if quoted 2 0)))) quoted prefix))))
+
+  ;; Validate untrusted row elements and measure the entire encoded length before output allocation.
+  (def- measure-row ((row Row) (i i64) (n i64) (o CsvOpts) (sep i64) (q i64) (size i64)) -> (res/Result i64 str)
+    (cond
+      ((fx> size (csvopts-limit-bytes o)) (res/Err "csv: output exceeds max-bytes"))
+      ((fx= i n) (res/Ok size))
+      (t (let ((cell (at row i)))
+           (cond
+             ((not (stringp cell)) (res/Err "csv: cell must be a string"))
+             ((fx> (len cell) (csvopts-limit-field-bytes o)) (res/Err "csv: field exceeds max-field-bytes"))
+             (t (bind (width _quoted prefix) (cell-layout cell o sep q)
+                  (if (and prefix (fx= (len cell) (csvopts-limit-field-bytes o)))
+                    (res/Err "csv: escaped field exceeds max-field-bytes")
+                    (measure-row row (fx+ i 1) n o sep q (fx+ size width))))))))))
+
+  ;; Measure rows in output order, including an optional table header stored separately.
+  (def- measure-rows ((rows Rows) (hdr (? Row)) (i i64) (n i64) (o CsvOpts)
+                      (sep i64) (q i64) (size i64) (cells i64) (expected i64)) -> (res/Result i64 str)
+    (if (fx= i n) (res/Ok size)
+      (let ((row (if (fx= i -1) (if (null hdr) (vec) hdr) (at rows i))))
+        (if (not (vecp row)) (res/Err "csv: row must be a vector")
+          (let ((width (len row)))
+            (cond
+              ((fx= width 0) (res/Err "csv: a row must have at least one field"))
+              ((fx> width (csvopts-limit-cols o)) (res/Err "csv: row exceeds max-cols"))
+              ((fx> (fx+ cells width) (csvopts-limit-cells o)) (res/Err "csv: output exceeds max-cells"))
+              ((and (fx>= expected 0) (not (fx= width expected))) (res/Err "csv: nonrectangular rows"))
+              (t (match (measure-row row 0 width o sep q
+                          (fx+ size (fx+ (fx- width 1) (if (csvopts-crlf o) 2 1))))
+                   ((res/Err msg) (res/Err msg))
+                   ((res/Ok next-size)
+                    (measure-rows rows hdr (fx+ i 1) n o sep q next-size (fx+ cells width)
+                      (if (csvopts-strict-cols o) width -1)))))))))))
+
+  ;; Emit a measured quoted field in whole runs, doubling each internal quote byte.
+  (def- write-quoted ((s str) (i i64) (n i64) (q i64) (out !strbuf)) -> !strbuf
+    (let ((j (bytes-find-byte s i q)))
+      (if (fx< j 0)
+        (strbuf-push-byte! (strbuf-push-slice! out s i n) q)
+        (let ((next (fx+ j 1)))
+          (write-quoted s next n q (strbuf-push-byte! (strbuf-push-slice! out s i next) q))))))
+
+  ;; Add the apostrophe before writing the original bytes, doubling it if it is the quote.
+  (def- write-prefix ((prefix bool) (q i64) (out !strbuf)) -> !strbuf
+    (cond ((not prefix) out)
+          ((fx= q 39) (strbuf-push-byte! (strbuf-push-byte! out 39) 39))
+          (t (strbuf-push-byte! out 39))))
+
+  ;; Append a validated field without allocating an intermediate escaped string.
+  (def- write-cell ((s str) (o CsvOpts) (sep i64) (q i64) (out !strbuf)) -> !strbuf
+    (bind (_width quoted prefix) (cell-layout s o sep q)
+      (if quoted
+        (write-quoted s 0 (len s) q (write-prefix prefix q (strbuf-push-byte! out q)))
+        (strbuf-push-str! (write-prefix prefix q out) s))))
+
+  ;; Place delimiters only between fields and append exactly one record break.
+  (def- write-row ((row Row) (i i64) (n i64) (o CsvOpts) (sep i64) (q i64) (eol str) (out !strbuf)) -> !strbuf
+    (if (fx= i n) (strbuf-push-str! out eol)
+      (write-row row (fx+ i 1) n o sep q eol
+        (write-cell (at row i) o sep q (if (fx= i 0) out (strbuf-push-byte! out sep))))))
+
+  ;; Append output in source order into the single buffer whose capacity was preflighted.
+  (def- write-rows ((rows Rows) (hdr (? Row)) (i i64) (n i64) (o CsvOpts) (sep i64) (q i64)
+                    (eol str) (out !strbuf)) -> str
+    (if (fx= i n) (strbuf-to-str out)
+      (let ((row (if (fx= i -1) (if (null hdr) (vec) hdr) (at rows i))))
+        (write-rows rows hdr (fx+ i 1) n o sep q eol (write-row row 0 (len row) o sep q eol out)))))
+
+  ;; Validate shape, dialect and total encoded size before assembling any output strings.
+  (def- format-doc ((rows Rows) (hdr (? Row)) (opts CsvOpts)) -> (res/Result str str)
+    (let* ((o opts) (sep (csvopts-delimiter o)) (q (csvopts-quote-byte o)))
+      (cond
+        ((not (vecp rows)) (res/Err "csv: rows must be a vector"))
+        ((not (valid-dialect? sep q)) (res/Err "csv: invalid delimiter or quote"))
+        (t (let* ((start (if (null hdr) 0 -1)) (n (len rows)) (d (byte sep 0)) (qb (byte q 0)))
+             (if (fx> (fx- n start) (csvopts-limit-rows o)) (res/Err "csv: output exceeds max-rows")
+               (match (measure-rows rows hdr start n o d qb 0 0 -1)
+                 ((res/Err msg) (res/Err msg))
+                 ((res/Ok size) (res/Ok (write-rows rows hdr start n o d qb
+                                          (if (csvopts-crlf o) "\r\n" "\n") (strbuf-new size)))))))))))
+
+  ;; Encode rows using minimal quoting, except when quote-all is requested.
+  (def csv-format-opts ((rows Rows) (opts CsvOpts)) -> (res/Result str str)
+    (format-doc rows nil opts))
+
+  ;; Write comma-separated rows terminated by CRLF, leaving formulas untouched by default.
+  (def csv-format ((rows Rows)) -> (res/Result str str)
+    (csv-format-opts rows (default-csv-opts)))
+
+  ;; Write a table's names and rows with the same escaping, validation and limits.
+  (def csv-format-table-opts ((table CsvTable) (opts CsvOpts)) -> (res/Result str str)
+    (format-doc (csvtable-rows table) (csvtable-columns table) opts))
+
+  ;; Write a table with the default CSV dialect, including its header.
+  (def csv-format-table ((table CsvTable)) -> (res/Result str str)
+    (csv-format-table-opts table (default-csv-opts)))
+
+  ;; Resolve a name once per query; -1 is outside every valid row.
+  (def- column-index ((table CsvTable) (name str)) -> i64
+    (get-or (csvtable-index table) name -1))
+
+  ;; Collect a column without copying field strings or touching other columns.
+  (def- collect-column ((rows Rows) (col i64) (i i64) (acc (list str))) -> Row
+    (if (fx< i 0) (list-to-vec acc)
+      (collect-column rows col (fx- i 1) (cons (at (at rows i) col) acc))))
+
+  ;; Return a column in source order, or an error when the name is absent.
+  (def csv-col ((table CsvTable) (name str)) -> (res/Result Row str)
+    (let ((col (column-index table name)) (rows (csvtable-rows table)))
+      (if (fx< col 0) (res/Err "csv: unknown column")
+        (res/Ok (collect-column rows col (fx- (len rows) 1) nil)))))
+
+  ;; Resolve projection names before touching any data rows.
+  (def- selection ((table CsvTable) (names Row) (i i64) (acc (list i64))) -> (res/Result (list i64) str)
+    (if (fx< i 0) (res/Ok acc)
+      (let ((col (column-index table (at names i))))
+        (if (fx< col 0) (res/Err "csv: unknown column")
+          (selection table names (fx- i 1) (cons col acc))))))
+
+  ;; Gather a row in the exact order requested by the projection.
+  (def- project-row ((row Row) (cols (list i64)) (acc (list str))) -> Row
+    (if (null cols) (list-to-vec (reverse acc))
+      (project-row row (cdr cols) (cons (at row (car cols)) acc))))
+
+  ;; Keep projection linear in its output size after resolving names once.
+  (def- project-rows ((rows Rows) (cols (list i64)) (i i64) (acc (list Row))) -> Rows
+    (if (fx< i 0) (list-to-vec acc)
+      (project-rows rows cols (fx- i 1) (cons (project-row (at rows i) cols nil) acc))))
+
+  ;; Project and reorder columns. Duplicate, empty, or unknown selections are rejected.
+  (def csv-select ((table CsvTable) (names Row)) -> (res/Result CsvTable str)
+    (let ((n (len names)) (rows (csvtable-rows table)))
+      (cond
+        ((fx= n 0) (res/Err "csv: select at least one column"))
+        ((fx> n (len (csvtable-columns table))) (res/Err "csv: too many selected columns"))
+        (t (match (index-names names 0 n (make-map))
+             ((res/Err msg) (res/Err msg))
+             ((res/Ok idx)
+              (match (selection table names (fx- n 1) nil)
+                ((res/Err msg) (res/Err msg))
+                ((res/Ok cols)
+                 (res/Ok (make-csvtable names (project-rows rows cols (fx- (len rows) 1) nil) idx))))))))))
+
+  ;; Invoke the predicate in input order and keep only matching rows.
+  (def- filter-rows ((rows Rows) (i i64) (n i64) (keep (fn (Row) bool !pure)) (acc (list Row))) -> Rows
+    (if (fx= i n) (list-to-vec (reverse acc))
+      (let ((row (at rows i)))
+        (filter-rows rows (fx+ i 1) n keep (if (keep row) (cons row acc) acc)))))
+
+  ;; Filter a table with a pure predicate while preserving order, columns and index.
+  (def csv-filter-rows ((table CsvTable) (keep (fn (Row) bool !pure))) -> CsvTable
+    (let ((rows (csvtable-rows table)))
+      (make-csvtable (csvtable-columns table) (filter-rows rows 0 (len rows) keep nil) (csvtable-index table))))
+
+  ;; Count all distinct raw strings, including the empty string, in one column pass.
+  (def- count-groups ((rows Rows) (col i64) (i i64) (n i64) (acc (map str i64))) -> (map str i64)
+    (if (fx= i n) acc
+      (let ((key (at (at rows i) col)))
+        (count-groups rows col (fx+ i 1) n (put acc key (fx+ 1 (get-or acc key 0)))))))
+
+  ;; Return a histogram of cell values without numeric or whitespace coercion.
+  (def csv-group-count ((table CsvTable) (name str)) -> (res/Result (map str i64) str)
+    (let ((col (column-index table name)) (rows (csvtable-rows table)))
+      (if (fx< col 0) (res/Err "csv: unknown column")
+        (res/Ok (count-groups rows col 0 (len rows) (make-map))))))
+
+  ;; Skip an optional sign without consuming whitespace or an arbitrary prefix.
+  (def- after-sign ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (let ((b (byte s i))) (or (fx= b 43) (fx= b 45)))) (fx+ i 1) i))
+
+  ;; The scanner requires exact ASCII decimal grammar before any numeric conversion.
+  (def- digits-end ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (let ((b (byte s i))) (and (fx>= b 48) (fx<= b 57))))
+      (digits-end s (fx+ i 1) n) i))
+
+  ;; Convert checked signed high and unsigned low words to a raw signed 64-bit value.
+  (def- from-words ((hi i64) (lo i64)) -> CsvInt
+    (make-csvint (+ (* hi 4294967296) lo)))
+
+  ;; Parse exact decimal magnitude in fixnum-sized limbs, rejecting overflow before boxing.
+  (def- parse-int ((s str) (i i64) (n i64) (neg bool) (hi i64) (lo i64)) -> (res/Option CsvNumber)
+    (if (fx= i n)
+      (res/Some (CsvInteger (if neg
+                            (if (fx= lo 0) (from-words (fx- 0 hi) 0)
+                              (from-words (fx- -1 hi) (fx- 4294967296 lo)))
+                            (from-words hi lo))))
+      (let* ((wide (fx+ (fx* lo 10) (fx- (byte s i) 48)))
+             (next-hi (fx+ (fx* hi 10) (fxshr wide 32)))
+             (next-lo (fxand wide 4294967295)))
+        (if (or (fx> next-hi 2147483648)
+                (and (fx= next-hi 2147483648) (or (not neg) (not (fx= next-lo 0)))))
+          (res/None)
+          (parse-int s (fx+ i 1) n neg next-hi next-lo)))))
+
+  ;; Reject infinities and NaNs without converting through a decimal string.
+  (def- finite? ((x f64)) -> bool
+    (let ((d (f64- x x))) (f64= d d)))
+
+  ;; Allow an exponent only when it is complete and reaches the end of the cell.
+  (def- valid-exponent? ((s str) (i i64) (n i64)) -> bool
+    (or (fx= i n)
+        (and (let ((b (byte s i))) (or (fx= b 69) (fx= b 101)))
+             (let ((j (after-sign s (fx+ i 1) n)))
+               (and (fx< j n) (fx= (digits-end s j n) n))))))
+
+  ;; Parse a whole cell as exact i64 or correctly rounded finite decimal f64.
+  (def- number-cell ((s str)) -> (res/Option CsvNumber)
+    (let* ((n (len s)) (p (after-sign s 0 n)) (j (digits-end s p n)))
+      (if (and (fx< p j) (fx= j n))
+        (parse-int s p n (fx= (byte s 0) 45) 0 0)
+        (let* ((dot (and (fx< j n) (fx= (byte s j) 46)))
+               (frac (if dot (fx+ j 1) j))
+               (end (digits-end s frac n)))
+          (if (and (or (fx< p j) (fx< frac end)) (valid-exponent? s end n))
+            (let ((v (f64 s))) (if (finite? v) (res/Some (CsvFloat v)) (res/None)))
+            (res/None))))))
+
+  ;; Recognize explicit booleans without folding numerals into the boolean type.
+  (def- cell-kind ((s str)) -> sym
+    (cond
+      ((fx= (len s) 0) 'empty)
+      ((or (equal s "true") (equal s "false")) 'bool)
+      (t (match (number-cell s)
+           ((res/Some (CsvInteger _)) 'int)
+           ((res/Some (CsvFloat _)) 'float)
+           (_ 'str)))))
+
+  ;; Empty cells are neutral; mixing numbers promotes to float, all other mixtures to text.
+  (def- merge-kind ((a sym) (b sym)) -> sym
+    (cond ((or (eq a b) (eq b 'empty)) a) ((eq a 'empty) b)
+          ((or (and (eq a 'int) (eq b 'float)) (and (eq a 'float) (eq b 'int))) 'float)
+          (t 'str)))
+
+  ;; A type of text cannot be narrowed by subsequent rows.
+  (def- infer-col ((rows Rows) (col i64) (i i64) (n i64) (kind sym)) -> sym
+    (if (or (fx= i n) (eq kind 'str)) kind
+      (infer-col rows col (fx+ i 1) n (merge-kind kind (cell-kind (at (at rows i) col))))))
+
+  ;; Report one inferred type for each heading in column order.
+  (def- infer-cols ((rows Rows) (i i64) (n i64) (acc (list sym))) -> (vec sym)
+    (if (fx< i 0) (list-to-vec acc)
+      (infer-cols rows (fx- i 1) n (cons (infer-col rows i 0 n 'empty) acc))))
+
+  ;; Infer 'int, 'float, 'bool, 'str or 'empty by reading whole cells, not numeric prefixes.
+  (def csv-infer-schema ((table CsvTable)) -> (vec sym)
+    (let ((rows (csvtable-rows table)))
+      (infer-cols rows (fx- (len (csvtable-columns table)) 1) (len rows) nil)))
+
+  ;; Accumulate integers in widened limbs so only the final sum must fit signed i64.
+  (def- int-stats ((rows Rows) (col i64) (i i64) (n i64) (count i64) (hi i64) (lo i64)
+                   (low CsvInt) (high CsvInt)) -> (res/Result CsvStats str)
+    (if (fx= i n)
+      (if (or (fx< hi -2147483648) (fx> hi 2147483647)) (res/Err "csv: integer sum overflow")
+        (res/Ok (make-csvstats count (fx- n count) (CsvInteger (from-words hi lo))
+                  (if (fx= count 0) (res/None) (res/Some (CsvInteger low)))
+                  (if (fx= count 0) (res/None) (res/Some (CsvInteger high))))))
+      (let ((s (at (at rows i) col)) (j (fx+ i 1)))
+        (if (fx= (len s) 0) (int-stats rows col j n count hi lo low high)
+          (match (number-cell s)
+            ((res/Some (CsvInteger x))
+             (let* ((v (csvint-value x)) (bits (bytes-u64 v)) (h (bytes-u32-at bits 4))
+                    (signed-h (if (fx>= h 2147483648) (fx- h 4294967296) h))
+                    (l (fx+ lo (bytes-u32-at bits 0))))
+               (int-stats rows col j n (fx+ count 1) (fx+ (fx+ hi signed-h) (fxshr l 32)) (fxand l 4294967295)
+                 (if (or (fx= count 0) (< v (csvint-value low))) x low)
+                 (if (or (fx= count 0) (> v (csvint-value high))) x high))))
+            (_ (res/Err "csv: invalid or overflowing numeric cell")))))))
+
+  ;; Mixed numeric columns use IEEE binary64 arithmetic and reject a nonfinite running sum.
+  (def- float-stats ((rows Rows) (col i64) (i i64) (n i64) (count i64) (sum f64)
+                     (low f64) (high f64)) -> (res/Result CsvStats str)
+    (if (fx= i n)
+      (res/Ok (make-csvstats count (fx- n count) (CsvFloat sum)
+                (res/Some (CsvFloat low)) (res/Some (CsvFloat high))))
+      (let ((s (at (at rows i) col)) (j (fx+ i 1)))
+        (if (fx= (len s) 0) (float-stats rows col j n count sum low high)
+          (let* ((v (match (number-cell s)
+                      ((res/Some (CsvInteger x)) (f64 (csvint-value x)))
+                      ((res/Some (CsvFloat x)) x)
+                      (_ (f64 "nan"))))
+                 (next (f64+ sum v)))
+            (if (not (finite? next)) (res/Err "csv: floating-point sum overflow")
+              (float-stats rows col j n (fx+ count 1) next
+                (if (or (fx= count 0) (f64< v low)) v low)
+                (if (or (fx= count 0) (f64> v high)) v high))))))))
+
+  ;; Summarize numeric cells, skipping empty cells and rejecting other nonnumeric content.
+  (def csv-stats-col ((table CsvTable) (name str)) -> (res/Result CsvStats str)
+    (let* ((col (column-index table name)) (rows (csvtable-rows table)) (n (len rows)))
+      (if (fx< col 0) (res/Err "csv: unknown column")
+        (let ((kind (infer-col rows col 0 n 'empty)))
+          (cond
+            ((eq kind 'float) (float-stats rows col 0 n 0 0.0 0.0 0.0))
+            ((or (eq kind 'int) (eq kind 'empty))
+             (let ((zero (make-csvint 0))) (int-stats rows col 0 n 0 0 0 zero zero)))
+            (t (res/Err "csv: invalid or overflowing numeric cell")))))))
+
+  ;; Return the numeric sum without requiring the caller to unpack the statistics record.
+  (def csv-sum-col ((table CsvTable) (name str)) -> (res/Result CsvNumber str)
+    (match (csv-stats-col table name)
+      ((res/Err msg) (res/Err msg))
+      ((res/Ok stats) (res/Ok (csvstats-sum stats)))))
+)
