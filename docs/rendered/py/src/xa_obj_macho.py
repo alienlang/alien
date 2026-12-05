@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 45 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 48 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -124,24 +124,6 @@ def xa_macho_push_fixed_str(s, width, acc):
     a1 = xa_macho_push_str_loop(s, 0, take, acc)
     return xa_macho_push_zeros(al_wrap((width - take)), a1)
 
-# Push a NUL-terminated ASCII string onto a reversed byte accumulator.
-def xa_macho_push_cstr(s, acc):
-    return cons(0, xa_macho_push_str_loop(s, 0, al_len(s), acc))
-
-# Push a list of byte integers onto a reversed byte accumulator.
-def xa_macho_push_byte_list(bs, acc):
-    if (bs is None):
-        return acc
-    else:
-        return xa_macho_push_byte_list(tail(bs), cons((head(bs) & 255), acc))
-
-# Push a vector of byte integers onto a reversed byte accumulator.
-def xa_macho_push_byte_vec(v, i, n, acc):
-    if (i >= n):
-        return acc
-    else:
-        return xa_macho_push_byte_vec(v, al_wrap((i + 1)), n, cons((al_vec_ref(v, i) & 255), acc))
-
 # Convert a vector of byte integers into a plain list of byte integers.
 def xa_macho_vec_to_list_loop(v, i, n, acc):
     if (i >= n):
@@ -169,26 +151,82 @@ def xa_macho_norm_bytes_list(bs):
     else:
         raise RuntimeError("xa-obj-macho-emit: section bytes must be list, vec, or string")
 
-# Record an 8-byte little-endian 64-bit patch into an immutable offset->byte map.
-def xa_macho_patch_u64_map(pm, off, val):
-    lo = (val & 4294967295)
-    hi = ((val >> 32) & 4294967295)
-    p0 = map_put(pm, off, (lo & 255))
-    p1 = map_put(p0, al_wrap((off + 1)), ((lo >> 8) & 255))
-    p2 = map_put(p1, al_wrap((off + 2)), ((lo >> 16) & 255))
-    p3 = map_put(p2, al_wrap((off + 3)), ((lo >> 24) & 255))
-    p4 = map_put(p3, al_wrap((off + 4)), (hi & 255))
-    p5 = map_put(p4, al_wrap((off + 5)), ((hi >> 8) & 255))
-    p6 = map_put(p5, al_wrap((off + 6)), ((hi >> 16) & 255))
-    return map_put(p6, al_wrap((off + 7)), ((hi >> 24) & 255))
-
-# Push a byte list onto a reversed byte accumulator, applying any byte overrides from patch-map.
-def xa_macho_push_patched_bytes(bs, idx, pm, acc):
-    if (bs is None):
-        return acc
+# Close a reversed block of small byte strings into one string pushed onto the reversed done list (no-op when empty).
+def xa_macho_close_blk(blk, done):
+    if (blk is None):
+        return done
     else:
-        ov = (None if (pm is None) else pm.get(idx))
-        return xa_macho_push_patched_bytes(tail(bs), al_wrap((idx + 1)), pm, cons(((head(bs) if (ov is None) else ov) & 255), acc))
+        return cons(bytes_concat(reverse(blk)), done)
+
+# Join a reversed list of finished chunk strings into one flat string ("" when empty).
+def xa_macho_join_done(done):
+    if (done is None):
+        return ""
+    else:
+        return bytes_concat(reverse(done))
+
+# Convert a byte-integer list into a flat string, packing 4 bytes per chunk and closing a 4 KiB block every 1024 chunks
+# so the transient garbage stays bounded and only flat strings stay live (avoids OOM on multi-MB sections).
+def xa_macho_blist_str_loop(bs, blk, nblk, done):
+    if (bs is None):
+        return xa_macho_join_done(xa_macho_close_blk(blk, done))
+    elif (nblk >= 1024):
+        return xa_macho_blist_str_loop(bs, None, 0, xa_macho_close_blk(blk, done))
+    elif ((not (tail(bs) is None)) and
+        (not (tail(tail(bs)) is None)) and
+        (not (tail(tail(tail(bs))) is None))):
+        w = ((head(bs) & 255) | (al_wrap(((head(tail(bs)) & 255) << 8)) | (al_wrap(((head(tail(tail(bs))) & 255) << 16)) | al_wrap(((head(tail(tail(tail(bs)))) & 255) << 24)))))
+        return xa_macho_blist_str_loop(tail(tail(tail(tail(bs)))), cons(bytes_u32(w), blk), al_wrap((nblk + 1)), done)
+    else:
+        return xa_macho_blist_str_loop(tail(bs), cons(bytes_byte((head(bs) & 255)), blk), al_wrap((nblk + 1)), done)
+
+# Convert raw section bytes (list of ints, vector of ints, or string) into a flat string.
+def xa_macho_bytes_str(bs):
+    if (bs is None):
+        return ""
+    elif stringp(bs):
+        return bs
+    elif vecp(bs):
+        return xa_macho_blist_str_loop(xa_macho_vec_to_list_loop(bs, 0, al_len(bs), None), None, 0, None)
+    elif pairp(bs):
+        return xa_macho_blist_str_loop(bs, None, 0, None)
+    else:
+        raise RuntimeError("xa-obj-macho-emit: section bytes must be list, vec, or string")
+
+# Return a string of n zero bytes (n is a small alignment pad).
+def xa_macho_zeros_str(n):
+    return xa_macho_blist_str_loop(xa_macho_push_zeros(n, None), None, 0, None)
+
+# Return the 8-byte little-endian encoding of a 64-bit value (two's complement for negative addends).
+def xa_macho_u64_str(v):
+    return bytes_concat([bytes_u32((v & 4294967295)), bytes_u32(((v >> 32) & 4294967295))])
+
+# Convert __data bytes into a flat string, writing each ascending (off . addend) relocation patch as an 8-byte
+# little-endian addend over the original bytes. Overlapping data relocations fail closed.
+def xa_macho_data_str_loop(bs, idx, pats, blk, nblk, done):
+    if ((not (pats is None)) and (head(head(pats)) < idx)):
+        raise RuntimeError(("xa-obj-macho-emit: overlapping .data relocations at offset " + str(head(head(pats)))))
+    elif (bs is None):
+        return xa_macho_join_done(xa_macho_close_blk(blk, done))
+    elif (nblk >= 1024):
+        return xa_macho_data_str_loop(bs, idx, pats, None, 0, xa_macho_close_blk(blk, done))
+    elif ((not (pats is None)) and al_num_eq(head(head(pats)), idx)):
+        return xa_macho_data_str_loop(xa_macho_list_drop(bs, 8), al_wrap((idx + 8)), tail(pats), cons(xa_macho_u64_str(tail(head(pats))), blk), al_wrap((nblk + 1)), done)
+    elif (((pats is None) or (head(head(pats)) >= al_wrap((idx + 4)))) and
+        (not (tail(bs) is None)) and
+        (not (tail(tail(bs)) is None)) and
+        (not (tail(tail(tail(bs))) is None))):
+        w = ((head(bs) & 255) | (al_wrap(((head(tail(bs)) & 255) << 8)) | (al_wrap(((head(tail(tail(bs))) & 255) << 16)) | al_wrap(((head(tail(tail(tail(bs)))) & 255) << 24)))))
+        return xa_macho_data_str_loop(tail(tail(tail(tail(bs)))), al_wrap((idx + 4)), pats, cons(bytes_u32(w), blk), al_wrap((nblk + 1)), done)
+    else:
+        return xa_macho_data_str_loop(tail(bs), al_wrap((idx + 1)), pats, cons(bytes_byte((head(bs) & 255)), blk), al_wrap((nblk + 1)), done)
+
+# Drop the first n elements of a list (fewer when the list is shorter).
+def xa_macho_list_drop(xs, n):
+    if ((xs is None) or (n <= 0)):
+        return xs
+    else:
+        return xa_macho_list_drop(tail(xs), al_wrap((n - 1)))
 
 # Deduplicate and sort a list of strings in ascending lexicographic order (insertion/merge helper).
 def xa_macho_dedup_strs_loop(xs, seen, acc):
@@ -435,10 +473,11 @@ def xa_macho_encode_trelocs(trelocs, text_sz, loc_map, ext_map, acc):
             else:
                 raise RuntimeError(("xa-obj-macho-emit: unsupported AArch64 text reloc kind: " + str(kind)))
 
-# Encode all .data 64-bit pointer relocations into ARM64_RELOC_UNSIGNED pairs and record addend patches.
+# Encode all .data 64-bit pointer relocations into ARM64_RELOC_UNSIGNED pairs and collect (off . addend) patches;
+# returns (ascending-patches . descending-relocs).
 def xa_macho_encode_drelocs(drelocs, data_sz, loc_map, ext_map, pm, acc):
     if (drelocs is None):
-        return cons(pm, xa_macho_sort_relocs_desc(reverse(acc)))
+        return cons(reverse(xa_macho_sort_relocs_desc(reverse(pm))), xa_macho_sort_relocs_desc(reverse(acc)))
     else:
         r = head(drelocs)
         off = xa_obj_dr_off(r)
@@ -450,16 +489,17 @@ def xa_macho_encode_drelocs(drelocs, data_sz, loc_map, ext_map, pm, acc):
         else:
             tgt = xa_macho_resolve_target(skind, sname, loc_map, ext_map)
             sidx = head(tgt)
-            pm1 = xa_macho_patch_u64_map(pm, off, addend)
+            pm1 = cons(cons(off, addend), pm)
             w1 = xa_macho_reloc_word1(sidx, 0, 3, 1, 0)
             return xa_macho_encode_drelocs(tail(drelocs), data_sz, loc_map, ext_map, pm1, cons(cons(off, w1), acc))
 
 # Build the NUL-terminated string table and assign n_strx offsets to each symbol record (name n_type n_sect n_value).
+# str-acc is a reversed list of chunk strings; returns (size flat-string nlists).
 def xa_macho_build_strtab(syms, cur_off, str_acc, nlist_acc):
     if (syms is None):
         pad = al_wrap((xa_macho_align_up(cur_off, 8) - cur_off))
-        str_acc2 = xa_macho_push_zeros(pad, str_acc)
-        return [al_wrap((cur_off + pad)), str_acc2, reverse(nlist_acc)]
+        str_acc2 = cons(xa_macho_zeros_str(pad), str_acc)
+        return [al_wrap((cur_off + pad)), bytes_concat(reverse(str_acc2)), reverse(nlist_acc)]
     else:
         s = head(syms)
         nm = nth(0, s)
@@ -467,7 +507,7 @@ def xa_macho_build_strtab(syms, cur_off, str_acc, nlist_acc):
         nsec = nth(2, s)
         nval = nth(3, s)
         slen = al_wrap((al_len(nm) + 1))
-        str_acc1 = xa_macho_push_cstr(nm, str_acc)
+        str_acc1 = cons(bytes_byte(0), cons(nm, str_acc))
         return xa_macho_build_strtab(tail(syms), al_wrap((cur_off + slen)), str_acc1, cons([cur_off, nty, nsec, nval], nlist_acc))
 
 # Push an 80-byte Mach-O section_64 header onto the reversed byte accumulator.
@@ -486,35 +526,40 @@ def xa_macho_push_sect64(sectname, segname, addr, sz, off, align, reloff, nreloc
     __th_12 = xa_macho_push_u32(0, __th_11)
     return xa_macho_push_u32(0, __th_12)
 
-# Push a list of Mach-O relocation_info (r_address . r_word1) pairs onto the reversed byte accumulator.
-def xa_macho_push_relocs(rels, acc):
+# Encode Mach-O relocation_info (r_address . r_word1) pairs as a flat string in bounded 512-entry blocks.
+def xa_macho_relocs_str_loop(rels, blk, nblk, done):
     if (rels is None):
-        return acc
+        return xa_macho_join_done(xa_macho_close_blk(blk, done))
+    elif (nblk >= 512):
+        return xa_macho_relocs_str_loop(rels, None, 0, xa_macho_close_blk(blk, done))
     else:
         r = head(rels)
-        return xa_macho_push_relocs(tail(rels), xa_macho_push_u32(tail(r), xa_macho_push_u32(head(r), acc)))
+        return xa_macho_relocs_str_loop(tail(rels), cons(bytes_u32((tail(r) & 4294967295)), cons(bytes_u32((head(r) & 4294967295)), blk)), al_wrap((nblk + 1)), done)
 
-# Push a list of nlist_64 records (n_strx n_type n_sect n_value) onto the reversed byte accumulator.
-def xa_macho_push_nlists(nlists, acc):
+# Encode nlist_64 records (n_strx n_type n_sect n_value) as a flat string in bounded 512-entry blocks.
+def xa_macho_nlists_str_loop(nlists, blk, nblk, done):
     if (nlists is None):
-        return acc
+        return xa_macho_join_done(xa_macho_close_blk(blk, done))
+    elif (nblk >= 512):
+        return xa_macho_nlists_str_loop(nlists, None, 0, xa_macho_close_blk(blk, done))
     else:
         nl = head(nlists)
-        return xa_macho_push_nlists(tail(nlists), (
-            lambda __th_1:
-                (
-                    lambda __th_2:
-                        (
-                            lambda __th_3:
-                                (
-                                    lambda __th_4:
-                                        (lambda __th_5: xa_macho_push_u64(nth(3, nl), __th_5))(xa_macho_push_u16(0, __th_4))
-                                )(xa_macho_push_u8(nth(2, nl), __th_3))
-                        )(xa_macho_push_u8(nth(1, nl), __th_2))
-                )(xa_macho_push_u32(nth(0, nl), __th_1))
-        )(acc))
+        return xa_macho_nlists_str_loop(tail(nlists), cons(
+            xa_macho_u64_str(nth(3, nl)),
+            cons(
+                bytes_byte(0),
+                cons(
+                    bytes_byte(0),
+                    cons(
+                        bytes_byte((nth(2, nl) & 255)),
+                        cons(bytes_byte((nth(1, nl) & 255)), cons(bytes_u32((nth(0, nl) & 4294967295)), blk))
+                    )
+                )
+            )
+        ), al_wrap((nblk + 1)), done)
 
-# Emit a standard Mach-O 64-bit ARM64 relocatable object (MH_OBJECT) byte list from an ObjBundle.
+# Emit a standard Mach-O 64-bit ARM64 relocatable object (MH_OBJECT) from an ObjBundle as one flat byte string
+# (sections are packed into bounded string blocks, never one cons cell per output byte).
 def xa_obj_macho_emit(bundle):
     arch = xa_obj_b_arch(bundle)
     os = xa_obj_b_os(bundle)
@@ -528,9 +573,9 @@ def xa_obj_macho_emit(bundle):
     minos = (minos0 if (numberp(minos0) and (minos0 > 0)) else xa_macho_default_minos(os))
     sdk0 = xa_obj_b_sdk(bundle)
     sdk = (sdk0 if (numberp(sdk0) and (sdk0 > 0)) else 0)
-    text_bs = xa_macho_norm_bytes_list(xa_obj_b_text(bundle))
+    text_str = xa_macho_bytes_str(xa_obj_b_text(bundle))
     data_bs = xa_macho_norm_bytes_list(xa_obj_b_data(bundle))
-    text_sz = xa_list_len(text_bs)
+    text_sz = al_len(text_str)
     data_sz = xa_list_len(data_bs)
     bss_sz = (lambda b: (b if (numberp(b) and (b > 0)) else 0))(xa_obj_b_bss(bundle))
     fileoff = 480
@@ -559,7 +604,7 @@ def xa_obj_macho_emit(bundle):
     all_syms = xa_append_fast(loc_syms, xa_append_fast(glob_syms, ext_syms))
     trel_enc = xa_macho_encode_trelocs(xa_obj_b_trelocs(bundle), text_sz, loc_map, ext_map, None)
     drel_res = xa_macho_encode_drelocs(xa_obj_b_drelocs(bundle), data_sz, loc_map, ext_map, {}, None)
-    data_pm = head(drel_res)
+    data_pats = head(drel_res)
     drel_enc = tail(drel_res)
     n_trel = xa_list_len(trel_enc)
     n_drel = xa_list_len(drel_enc)
@@ -571,9 +616,9 @@ def xa_obj_macho_emit(bundle):
     drel_off = (drel_base if (n_drel > 0) else 0)
     sym_off = xa_macho_align_up(al_wrap((drel_base + al_wrap((n_drel * 8)))), 8)
     str_off = al_wrap((sym_off + al_wrap((nsyms * 16))))
-    st_res = xa_macho_build_strtab(all_syms, 1, [0], None)
+    st_res = xa_macho_build_strtab(all_syms, 1, [bytes_byte(0)], None)
     str_sz = nth(0, st_res)
-    str_bytes_rev = nth(1, st_res)
+    str_bytes = nth(1, st_res)
     nlists = nth(2, st_res)
     a0 = (
         lambda __th_1:
@@ -695,26 +740,18 @@ def xa_obj_macho_emit(bundle):
                     )(xa_macho_push_u32(80, __th_2))
             )(xa_macho_push_u32(11, __th_1))
     )(a4)
-    a6 = (
-        lambda __th_1:
-            (
-                lambda __th_2:
-                    (
-                        lambda __th_3:
-                            (
-                                lambda __th_4:
-                                    (
-                                        lambda __th_5:
-                                            xa_macho_push_zeros(rel_pad, __th_5)
-                                    )(xa_macho_push_patched_bytes(data_bs, 0, data_pm, __th_4))
-                            )(xa_macho_push_zeros(text_pad, __th_3))
-                    )(xa_macho_push_byte_list(text_bs, __th_2))
-            )(xa_macho_push_zeros(8, __th_1))
-    )(a5)
-    __th_1 = a6
-    __th_2 = xa_macho_push_relocs(trel_enc, __th_1)
-    __th_3 = xa_macho_push_relocs(drel_enc, __th_2)
-    __th_4 = xa_macho_push_nlists(nlists, __th_3)
-    __th_5 = xa_append_fast(str_bytes_rev, __th_4)
-    return reverse(__th_5)
+    hdr_str = xa_macho_blist_str_loop(reverse(xa_macho_push_zeros(8, a5)), None, 0, None)
+    return bytes_concat(
+        [
+            hdr_str,
+            text_str,
+            xa_macho_zeros_str(text_pad),
+            xa_macho_data_str_loop(data_bs, 0, data_pats, None, 0, None),
+            xa_macho_zeros_str(rel_pad),
+            xa_macho_relocs_str_loop(trel_enc, None, 0, None),
+            xa_macho_relocs_str_loop(drel_enc, None, 0, None),
+            xa_macho_nlists_str_loop(nlists, None, 0, None),
+            str_bytes
+        ]
+    )
 

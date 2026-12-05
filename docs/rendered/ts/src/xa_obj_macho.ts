@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 45 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 48 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -160,29 +160,6 @@ export function xaMachoPushFixedStr(s: unknown, width: unknown, acc: unknown): u
   return xaMachoPushZeros(al_wrap((width - take)), a1);
 }
 
-/** Push a NUL-terminated ASCII string onto a reversed byte accumulator. */
-export function xaMachoPushCstr(s: unknown, acc: unknown): unknown {
-  return cons(0n, xaMachoPushStrLoop(s, 0n, al_len(s), acc));
-}
-
-/** Push a list of byte integers onto a reversed byte accumulator. */
-export function xaMachoPushByteList(bs: unknown, acc: unknown): unknown {
-  if ((bs === null)) {
-    return acc;
-  } else {
-    return xaMachoPushByteList(tail(bs), cons((head(bs) & 255n), acc));
-  }
-}
-
-/** Push a vector of byte integers onto a reversed byte accumulator. */
-export function xaMachoPushByteVec(v: unknown, i: unknown, n: unknown, acc: unknown): unknown {
-  if ((i >= n)) {
-    return acc;
-  } else {
-    return xaMachoPushByteVec(v, al_wrap((i + 1n)), n, cons((al_vec_ref(v, i) & 255n), acc));
-  }
-}
-
 /** Convert a vector of byte integers into a plain list of byte integers. */
 export function xaMachoVecToListLoop(v: unknown, i: unknown, n: unknown, acc: unknown): unknown {
   if ((i >= n)) {
@@ -216,27 +193,96 @@ export function xaMachoNormBytesList(bs: unknown): unknown {
   }
 }
 
-/** Record an 8-byte little-endian 64-bit patch into an immutable offset->byte map. */
-export function xaMachoPatchU64Map(pm: unknown, off: unknown, val: unknown): unknown {
-  const lo = (val & 4294967295n);
-  const hi = ((val >> 32n) & 4294967295n);
-  const p0 = mapPut(pm, off, (lo & 255n));
-  const p1 = mapPut(p0, al_wrap((off + 1n)), ((lo >> 8n) & 255n));
-  const p2 = mapPut(p1, al_wrap((off + 2n)), ((lo >> 16n) & 255n));
-  const p3 = mapPut(p2, al_wrap((off + 3n)), ((lo >> 24n) & 255n));
-  const p4 = mapPut(p3, al_wrap((off + 4n)), (hi & 255n));
-  const p5 = mapPut(p4, al_wrap((off + 5n)), ((hi >> 8n) & 255n));
-  const p6 = mapPut(p5, al_wrap((off + 6n)), ((hi >> 16n) & 255n));
-  return mapPut(p6, al_wrap((off + 7n)), ((hi >> 24n) & 255n));
+/** Close a reversed block of small byte strings into one string pushed onto the reversed done list (no-op when empty). */
+export function xaMachoCloseBlk(blk: unknown, done: unknown): unknown {
+  if ((blk === null)) {
+    return done;
+  } else {
+    return cons(bytesConcat(reverse(blk)), done);
+  }
 }
 
-/** Push a byte list onto a reversed byte accumulator, applying any byte overrides from patch-map. */
-export function xaMachoPushPatchedBytes(bs: unknown, idx: unknown, pm: unknown, acc: unknown): unknown {
-  if ((bs === null)) {
-    return acc;
+/** Join a reversed list of finished chunk strings into one flat string ("" when empty). */
+export function xaMachoJoinDone(done: unknown): unknown {
+  if ((done === null)) {
+    return "";
   } else {
-    const ov = ((pm === null) ? null : pm.get(idx));
-    return xaMachoPushPatchedBytes(tail(bs), al_wrap((idx + 1n)), pm, cons((((ov === null) ? head(bs) : ov) & 255n), acc));
+    return bytesConcat(reverse(done));
+  }
+}
+
+/**
+ * Convert a byte-integer list into a flat string, packing 4 bytes per chunk and closing a 4 KiB block every 1024 chunks
+ * so the transient garbage stays bounded and only flat strings stay live (avoids OOM on multi-MB sections).
+ */
+export function xaMachoBlistStrLoop(bs: unknown, blk: unknown, nblk: unknown, done: unknown): unknown {
+  if ((bs === null)) {
+    return xaMachoJoinDone(xaMachoCloseBlk(blk, done));
+  } else if ((nblk >= 1024n)) {
+    return xaMachoBlistStrLoop(bs, null, 0n, xaMachoCloseBlk(blk, done));
+  } else if (((!(tail(bs) === null)) && (!(tail(tail(bs)) === null)) && (!(tail(tail(tail(bs))) === null)))) {
+    const w = ((head(bs) & 255n) | (al_wrap(((head(tail(bs)) & 255n) << 8n)) | (al_wrap(((head(tail(tail(bs))) & 255n) << 16n)) | al_wrap(((head(tail(tail(tail(bs)))) & 255n) << 24n)))));
+    return xaMachoBlistStrLoop(tail(tail(tail(tail(bs)))), cons(bytesU32(w), blk), al_wrap((nblk + 1n)), done);
+  } else {
+    return xaMachoBlistStrLoop(tail(bs), cons(bytesByte((head(bs) & 255n)), blk), al_wrap((nblk + 1n)), done);
+  }
+}
+
+/** Convert raw section bytes (list of ints, vector of ints, or string) into a flat string. */
+export function xaMachoBytesStr(bs: unknown): unknown {
+  if ((bs === null)) {
+    return "";
+  } else if (stringp(bs)) {
+    return bs;
+  } else if (vecp(bs)) {
+    return xaMachoBlistStrLoop(xaMachoVecToListLoop(bs, 0n, al_len(bs), null), null, 0n, null);
+  } else if (pairp(bs)) {
+    return xaMachoBlistStrLoop(bs, null, 0n, null);
+  } else {
+    throw new Error("xa-obj-macho-emit: section bytes must be list, vec, or string");
+  }
+}
+
+/** Return a string of n zero bytes (n is a small alignment pad). */
+export function xaMachoZerosStr(n: unknown): unknown {
+  return xaMachoBlistStrLoop(xaMachoPushZeros(n, null), null, 0n, null);
+}
+
+/** Return the 8-byte little-endian encoding of a 64-bit value (two's complement for negative addends). */
+export function xaMachoU64Str(v: unknown): unknown {
+  return bytesConcat([bytesU32((v & 4294967295n)), bytesU32(((v >> 32n) & 4294967295n))]);
+}
+
+/**
+ * Convert __data bytes into a flat string, writing each ascending (off . addend) relocation patch as an 8-byte
+ * little-endian addend over the original bytes. Overlapping data relocations fail closed.
+ */
+export function xaMachoDataStrLoop(bs: unknown, idx: unknown, pats: unknown, blk: unknown, nblk: unknown, done: unknown): unknown {
+  if (((!(pats === null)) && (head(head(pats)) < idx))) {
+    throw new Error(("xa-obj-macho-emit: overlapping .data relocations at offset " + al_str(head(head(pats)))));
+  } else if ((bs === null)) {
+    return xaMachoJoinDone(xaMachoCloseBlk(blk, done));
+  } else if ((nblk >= 1024n)) {
+    return xaMachoDataStrLoop(bs, idx, pats, null, 0n, xaMachoCloseBlk(blk, done));
+  } else if (((!(pats === null)) && (head(head(pats)) === idx))) {
+    return xaMachoDataStrLoop(xaMachoListDrop(bs, 8n), al_wrap((idx + 8n)), tail(pats), cons(xaMachoU64Str(tail(head(pats))), blk), al_wrap((nblk + 1n)), done);
+  } else if ((((pats === null) || (head(head(pats)) >= al_wrap((idx + 4n)))) &&
+    (!(tail(bs) === null)) &&
+    (!(tail(tail(bs)) === null)) &&
+    (!(tail(tail(tail(bs))) === null)))) {
+    const w = ((head(bs) & 255n) | (al_wrap(((head(tail(bs)) & 255n) << 8n)) | (al_wrap(((head(tail(tail(bs))) & 255n) << 16n)) | al_wrap(((head(tail(tail(tail(bs)))) & 255n) << 24n)))));
+    return xaMachoDataStrLoop(tail(tail(tail(tail(bs)))), al_wrap((idx + 4n)), pats, cons(bytesU32(w), blk), al_wrap((nblk + 1n)), done);
+  } else {
+    return xaMachoDataStrLoop(tail(bs), al_wrap((idx + 1n)), pats, cons(bytesByte((head(bs) & 255n)), blk), al_wrap((nblk + 1n)), done);
+  }
+}
+
+/** Drop the first n elements of a list (fewer when the list is shorter). */
+export function xaMachoListDrop(xs: unknown, n: unknown): unknown {
+  if (((xs === null) || (n <= 0n))) {
+    return xs;
+  } else {
+    return xaMachoListDrop(tail(xs), al_wrap((n - 1n)));
   }
 }
 
@@ -532,10 +578,13 @@ export function xaMachoEncodeTrelocs(trelocs: unknown, textSz: unknown, locMap: 
   }
 }
 
-/** Encode all .data 64-bit pointer relocations into ARM64_RELOC_UNSIGNED pairs and record addend patches. */
+/**
+ * Encode all .data 64-bit pointer relocations into ARM64_RELOC_UNSIGNED pairs and collect (off . addend) patches;
+ * returns (ascending-patches . descending-relocs).
+ */
 export function xaMachoEncodeDrelocs(drelocs: unknown, dataSz: unknown, locMap: unknown, extMap: unknown, pm: unknown, acc: unknown): unknown {
   if ((drelocs === null)) {
-    return cons(pm, xaMachoSortRelocsDesc(reverse(acc)));
+    return cons(reverse(xaMachoSortRelocsDesc(reverse(pm))), xaMachoSortRelocsDesc(reverse(acc)));
   } else {
     const r = head(drelocs);
     const off = xaObjDrOff(r);
@@ -547,19 +596,22 @@ export function xaMachoEncodeDrelocs(drelocs: unknown, dataSz: unknown, locMap: 
     } else {
       const tgt = xaMachoResolveTarget(skind, sname, locMap, extMap);
       const sidx = head(tgt);
-      const pm1 = xaMachoPatchU64Map(pm, off, addend);
+      const pm1 = cons(cons(off, addend), pm);
       const w1 = xaMachoRelocWord1(sidx, 0n, 3n, 1n, 0n);
       return xaMachoEncodeDrelocs(tail(drelocs), dataSz, locMap, extMap, pm1, cons(cons(off, w1), acc));
     }
   }
 }
 
-/** Build the NUL-terminated string table and assign n_strx offsets to each symbol record (name n_type n_sect n_value). */
+/**
+ * Build the NUL-terminated string table and assign n_strx offsets to each symbol record (name n_type n_sect n_value).
+ * str-acc is a reversed list of chunk strings; returns (size flat-string nlists).
+ */
 export function xaMachoBuildStrtab(syms: unknown, curOff: unknown, strAcc: unknown, nlistAcc: unknown): unknown {
   if ((syms === null)) {
     const pad = al_wrap((xaMachoAlignUp(curOff, 8n) - curOff));
-    const strAcc2 = xaMachoPushZeros(pad, strAcc);
-    return [al_wrap((curOff + pad)), strAcc2, reverse(nlistAcc)];
+    const strAcc2 = cons(xaMachoZerosStr(pad), strAcc);
+    return [al_wrap((curOff + pad)), bytesConcat(reverse(strAcc2)), reverse(nlistAcc)];
   } else {
     const s = head(syms);
     const nm = nth(0n, s);
@@ -567,7 +619,7 @@ export function xaMachoBuildStrtab(syms: unknown, curOff: unknown, strAcc: unkno
     const nsec = nth(2n, s);
     const nval = nth(3n, s);
     const slen = al_wrap((al_len(nm) + 1n));
-    const strAcc1 = xaMachoPushCstr(nm, strAcc);
+    const strAcc1 = cons(bytesByte(0n), cons(nm, strAcc));
     return xaMachoBuildStrtab(tail(syms), al_wrap((curOff + slen)), strAcc1, cons([curOff, nty, nsec, nval], nlistAcc));
   }
 }
@@ -589,34 +641,46 @@ export function xaMachoPushSect64(sectname: unknown, segname: unknown, addr: unk
   return xaMachoPushU32(0n, __th_12);
 }
 
-/** Push a list of Mach-O relocation_info (r_address . r_word1) pairs onto the reversed byte accumulator. */
-export function xaMachoPushRelocs(rels: unknown, acc: unknown): unknown {
+/** Encode Mach-O relocation_info (r_address . r_word1) pairs as a flat string in bounded 512-entry blocks. */
+export function xaMachoRelocsStrLoop(rels: unknown, blk: unknown, nblk: unknown, done: unknown): unknown {
   if ((rels === null)) {
-    return acc;
+    return xaMachoJoinDone(xaMachoCloseBlk(blk, done));
+  } else if ((nblk >= 512n)) {
+    return xaMachoRelocsStrLoop(rels, null, 0n, xaMachoCloseBlk(blk, done));
   } else {
     const r = head(rels);
-    return xaMachoPushRelocs(tail(rels), xaMachoPushU32(tail(r), xaMachoPushU32(head(r), acc)));
+    return xaMachoRelocsStrLoop(tail(rels), cons(bytesU32((tail(r) & 4294967295n)), cons(bytesU32((head(r) & 4294967295n)), blk)), al_wrap((nblk + 1n)), done);
   }
 }
 
-/** Push a list of nlist_64 records (n_strx n_type n_sect n_value) onto the reversed byte accumulator. */
-export function xaMachoPushNlists(nlists: unknown, acc: unknown): unknown {
+/** Encode nlist_64 records (n_strx n_type n_sect n_value) as a flat string in bounded 512-entry blocks. */
+export function xaMachoNlistsStrLoop(nlists: unknown, blk: unknown, nblk: unknown, done: unknown): unknown {
   if ((nlists === null)) {
-    return acc;
+    return xaMachoJoinDone(xaMachoCloseBlk(blk, done));
+  } else if ((nblk >= 512n)) {
+    return xaMachoNlistsStrLoop(nlists, null, 0n, xaMachoCloseBlk(blk, done));
   } else {
     const nl = head(nlists);
-    return xaMachoPushNlists(tail(nlists), (() => {
-      const __th_1 = acc;
-      const __th_2 = xaMachoPushU32(nth(0n, nl), __th_1);
-      const __th_3 = xaMachoPushU8(nth(1n, nl), __th_2);
-      const __th_4 = xaMachoPushU8(nth(2n, nl), __th_3);
-      const __th_5 = xaMachoPushU16(0n, __th_4);
-      return xaMachoPushU64(nth(3n, nl), __th_5);
-    })());
+    return xaMachoNlistsStrLoop(tail(nlists), cons(
+      xaMachoU64Str(nth(3n, nl)),
+      cons(
+        bytesByte(0n),
+        cons(
+          bytesByte(0n),
+          cons(
+            bytesByte((nth(2n, nl) & 255n)),
+            cons(bytesByte((nth(1n, nl) & 255n)), cons(bytesU32((nth(0n, nl) & 4294967295n)), blk))
+          )
+        )
+      )
+    ), al_wrap((nblk + 1n)), done);
   }
 }
 
-/** Emit a standard Mach-O 64-bit ARM64 relocatable object (MH_OBJECT) byte list from an ObjBundle. */
+/**
+ * Emit a standard Mach-O 64-bit ARM64 relocatable object (MH_OBJECT) from an ObjBundle as one flat byte string
+ * (sections are packed into bounded string blocks, never one cons cell per output byte).
+ */
 export function xaObjMachoEmit(bundle: unknown): unknown {
   const arch = xaObjBArch(bundle);
   const os = xaObjBOs(bundle);
@@ -630,9 +694,9 @@ export function xaObjMachoEmit(bundle: unknown): unknown {
   const minos = ((numberp(minos0) && (minos0 > 0n)) ? minos0 : xaMachoDefaultMinos(os));
   const sdk0 = xaObjBSdk(bundle);
   const sdk = ((numberp(sdk0) && (sdk0 > 0n)) ? sdk0 : 0n);
-  const textBs = xaMachoNormBytesList(xaObjBText(bundle));
+  const textStr = xaMachoBytesStr(xaObjBText(bundle));
   const dataBs = xaMachoNormBytesList(xaObjBData(bundle));
-  const textSz = xaListLen(textBs);
+  const textSz = al_len(textStr);
   const dataSz = xaListLen(dataBs);
   const bssSz = (() => {
     const b = xaObjBBss(bundle);
@@ -668,7 +732,7 @@ export function xaObjMachoEmit(bundle: unknown): unknown {
   const allSyms = xaAppendFast(locSyms, xaAppendFast(globSyms, extSyms));
   const trelEnc = xaMachoEncodeTrelocs(xaObjBTrelocs(bundle), textSz, locMap, extMap, null);
   const drelRes = xaMachoEncodeDrelocs(xaObjBDrelocs(bundle), dataSz, locMap, extMap, new Map(), null);
-  const dataPm = head(drelRes);
+  const dataPats = head(drelRes);
   const drelEnc = tail(drelRes);
   const nTrel = xaListLen(trelEnc);
   const nDrel = xaListLen(drelEnc);
@@ -680,9 +744,9 @@ export function xaObjMachoEmit(bundle: unknown): unknown {
   const drelOff = ((nDrel > 0n) ? drelBase : 0n);
   const symOff = xaMachoAlignUp(al_wrap((drelBase + al_wrap((nDrel * 8n)))), 8n);
   const strOff = al_wrap((symOff + al_wrap((nsyms * 16n))));
-  const stRes = xaMachoBuildStrtab(allSyms, 1n, [0n], null);
+  const stRes = xaMachoBuildStrtab(allSyms, 1n, [bytesByte(0n)], null);
   const strSz = nth(0n, stRes);
-  const strBytesRev = nth(1n, stRes);
+  const strBytes = nth(1n, stRes);
   const nlists = nth(2n, stRes);
   const a0 = (() => {
     const __th_1 = null;
@@ -745,19 +809,19 @@ export function xaObjMachoEmit(bundle: unknown): unknown {
     const __th_9 = xaMachoPushU32(nUndef, __th_8);
     return xaMachoPushZeros(48n, __th_9);
   })();
-  const a6 = (() => {
-    const __th_1 = a5;
-    const __th_2 = xaMachoPushZeros(8n, __th_1);
-    const __th_3 = xaMachoPushByteList(textBs, __th_2);
-    const __th_4 = xaMachoPushZeros(textPad, __th_3);
-    const __th_5 = xaMachoPushPatchedBytes(dataBs, 0n, dataPm, __th_4);
-    return xaMachoPushZeros(relPad, __th_5);
-  })();
-  const __th_1 = a6;
-  const __th_2 = xaMachoPushRelocs(trelEnc, __th_1);
-  const __th_3 = xaMachoPushRelocs(drelEnc, __th_2);
-  const __th_4 = xaMachoPushNlists(nlists, __th_3);
-  const __th_5 = xaAppendFast(strBytesRev, __th_4);
-  return reverse(__th_5);
+  const hdrStr = xaMachoBlistStrLoop(reverse(xaMachoPushZeros(8n, a5)), null, 0n, null);
+  return bytesConcat(
+    [
+      hdrStr,
+      textStr,
+      xaMachoZerosStr(textPad),
+      xaMachoDataStrLoop(dataBs, 0n, dataPats, null, 0n, null),
+      xaMachoZerosStr(relPad),
+      xaMachoRelocsStrLoop(trelEnc, null, 0n, null),
+      xaMachoRelocsStrLoop(drelEnc, null, 0n, null),
+      xaMachoNlistsStrLoop(nlists, null, 0n, null),
+      strBytes
+    ]
+  );
 }
 

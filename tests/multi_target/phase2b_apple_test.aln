@@ -3,7 +3,9 @@
 ;;; Builds Apple Mach-O objects (darwin PAL, darwin ACR, iOS / iOS-sim --lib, iOS ACR) from the repo root,
 ;;; audits them with llvm-objdump / llvm-nm (zero svc, public libSystem imports, kqueue reactor, machine-level
 ;;; pthread trampoline, no posix_spawn / JIT symbols on iOS), checks the Darwin arm64 struct layouts the PAL
-;;; relies on with clang -target arm64-apple-macos14, and runs an AArch64 Linux static ELF under qemu-aarch64.
+;;; relies on with clang -target arm64-apple-macos14 (plus the real SDK headers when $SDKROOT is set), checks the
+;;; Darwin fcntl bridge maps F_DUPFD_CLOEXEC 1030 -> 67, requires zero undefined internal (_rt_* / _xa_*) symbols in
+;;; every Apple object, and runs an AArch64 Linux static ELF under qemu-aarch64.
 ;;; Every optional tool is preflighted; a missing one prints [SKIP] and never counts as a pass.
 
 (import exp.sh :as sh)
@@ -87,6 +89,33 @@
     ((p2b-has-p haystack (car needles)) nil)
     (t (p2b-none-p haystack (cdr needles)))))
 
+;; True when llvm-nm -u output names an internal Alien symbol (_rt_*, _xa_*, _acr_*, _xfn_*, _xstr_*, _xbig_*): the
+;; tree shaker dropped a routine the object still calls, so the Apple link would fail with an undefined symbol.
+(def p2b-internal-undef-p ((nm-out str)) -> bool
+  (not (p2b-none-p (cat "\n" nm-out) (list "\n_rt_" "\n_xa_" "\n_acr_" "\n_xfn_" "\n_xstr_" "\n_xbig_"))))
+
+;; Names of the objects in objs whose llvm-nm -u output lists an internal Alien symbol (or that are missing).
+(def p2b-undef-bad ((nm str) (objs (list str)) (acc (list str))) -> (list str) (!exec !fs-ro)
+  (if (null objs)
+    acc
+    (let* ((o (car objs))
+           (r (if (p2b-nonempty-p o) (p2b-run (list nm "-u" o)) (list 1 "" "missing")))
+           (bad (or (not (fx= (nth 0 r) 0)) (p2b-internal-undef-p (nth 1 r)))))
+      (p2b-undef-bad nm (cdr objs) (if bad (cons o acc) acc)))))
+
+;; True when the disassembly holds the Darwin fcntl bridge mapping Linux F_DUPFD_CLOEXEC (1030 = 0x406) to Darwin's
+;; F_DUPFD_CLOEXEC (67 = 0x43): a compare against #0x406 followed within a few instructions by a #0x43 immediate.
+(def p2b-dupfd-cloexec-p ((dis str)) -> bool
+  (p2b-dupfd-scan dis 0))
+
+;; Scan helper for p2b-dupfd-cloexec-p starting at byte offset i.
+(def p2b-dupfd-scan ((dis str) (i i64)) -> bool
+  (let ((k (string-find dis ", #0x406\n" i)))
+    (cond
+      ((fx< k 0) nil)
+      ((let ((m (string-find dis ", #0x43 " k))) (and (fx>= m 0) (fx< m (fx+ k 400)))) t)
+      (t (p2b-dupfd-scan dis (fx+ k 8))))))
+
 ;; True when the disassembly contains a raw svc trap (Apple objects must have none).
 (def p2b-svc-p ((dis str)) -> bool
   (p2b-has-p dis "\tsvc\t"))
@@ -144,6 +173,32 @@
     "(def p2b-twice ((n i64)) -> i64 (fx* n 2))\n"
     "(export-c \"ios_acr_twice\" p2b-twice ((n i64)) -> i64)\n"))
 
+;; Pure Darwin program with a bigint literal and quoted constants (xa_init_program calls rt_cstr_to_num).
+(def p2b-pure-src () -> str
+  (cat
+    "(def xa-cli-main () !io\n"
+    "  (print (str (list (+ 123456789012345678901234567890 1) (quote (a b \"c\")))))\n"
+    "  0)\n"))
+
+;; Darwin AF_UNIX round trip (unix-listen / connect / accept / write / read-line dup the fd with F_DUPFD_CLOEXEC).
+(def p2b-unix-src () -> str
+  (cat
+    "(def xa-cli-main () (!io !net)\n"
+    "  (let* ((path \"/tmp/p2b_unix_rt.sock\")\n"
+    "         (srv (unix-listen path))\n"
+    "         (c (unix-connect path))\n"
+    "         (a (unix-accept srv))\n"
+    "         (w (unix-write c \"ping\\n\"))\n"
+    "         (l (unix-read-line a)))\n"
+    "    (print (str (list (not (null srv)) (not (null c)) (not (null a)) w l)))\n"
+    "    0))\n"))
+
+;; Pure iOS library (no threads): the Apple pthread trampoline must not be emitted or referenced.
+(def p2b-ios-pure-src () -> str
+  (cat
+    "(def p2b-sq ((n i64)) -> i64 (fx* n n))\n"
+    "(export-c \"ios_sq\" p2b-sq ((n i64)) -> i64)\n"))
+
 ;; AArch64 Linux program run under qemu-aarch64: stat, list-dir of a populated directory, par-let.
 (def p2b-a64-live-src ((dir-path str)) -> str
   (cat
@@ -164,7 +219,7 @@
     "#include <stdint.h>\n"
     "#if defined(__APPLE__) && __has_include(<sys/event.h>) && !defined(P2B_MIRROR)\n"
     "#include <sys/stat.h>\n#include <dirent.h>\n#include <sys/event.h>\n#include <signal.h>\n"
-    "#include <sys/resource.h>\n#include <pthread.h>\n"
+    "#include <sys/resource.h>\n#include <pthread.h>\n#include <fcntl.h>\n#include <sys/socket.h>\n"
     "typedef struct stat d_stat; typedef struct dirent d_dirent; typedef struct kevent d_kevent;\n"
     "typedef struct sigaction d_sigaction;\n"
     "#define SA_HANDLER_FIELD __sigaction_u\n"
@@ -174,6 +229,11 @@
     "_Static_assert(NOTE_TRIGGER == 0x01000000, \"note trigger\");\n"
     "_Static_assert(PTHREAD_CREATE_DETACHED == 2, \"detached\");\n"
     "_Static_assert(AT_FDCWD == -2 && AT_SYMLINK_NOFOLLOW == 0x20, \"at\");\n"
+    "_Static_assert(F_DUPFD == 0 && F_GETFD == 1 && F_SETFD == 2 && F_GETFL == 3 && F_SETFL == 4, \"fcntl cmds\");\n"
+    "_Static_assert(F_DUPFD_CLOEXEC == 67, \"f_dupfd_cloexec\");\n"
+    "_Static_assert(FD_CLOEXEC == 1 && O_NONBLOCK == 4 && O_APPEND == 8, \"fcntl flags\");\n"
+    "_Static_assert(SOL_SOCKET == 0xffff && SO_REUSEADDR == 0x4 && SO_REUSEPORT == 0x200, \"so_reuseport\");\n"
+    "_Static_assert(SO_NOSIGPIPE == 0x1022 && SO_LINGER_SEC == 0x1080, \"so darwin\");\n"
     "_Static_assert(SA_NOCLDSTOP == 8 && SA_NOCLDWAIT == 0x20 && SA_SIGINFO == 0x40, \"sa 1\");\n"
     "_Static_assert(SA_ONSTACK == 1 && SA_RESTART == 2 && SA_RESETHAND == 4, \"sa 2\");\n"
     "_Static_assert(SIGBUS == 10 && SIGSYS == 12 && SIGURG == 16 && SIGSTOP == 17 && SIGCHLD == 20, \"sig\");\n"
@@ -235,6 +295,16 @@
          (ios-obj (cat tmp "/ios_pal.o"))
          (sim-obj (cat tmp "/iossim_pal.o"))
          (off-c (cat tmp "/darwin_offsets.c"))
+         (pure-aln (cat tmp "/pure.aln"))
+         (pure-obj (cat tmp "/darwin_pure.o"))
+         (unix-aln (cat tmp "/unix.aln"))
+         (unix-obj (cat tmp "/darwin_unix.o"))
+         (tcp-obj (cat tmp "/darwin_tcp_actors_acr.o"))
+         (ipure-aln (cat tmp "/ios_pure.aln"))
+         (ipure-obj (cat tmp "/ios_pure.o"))
+         (_w6 (write-file pure-aln (p2b-pure-src)))
+         (_w7 (write-file unix-aln (p2b-unix-src)))
+         (_w8 (write-file ipure-aln (p2b-ios-pure-src)))
          (_w1 (write-file dar-aln (p2b-darwin-src)))
          (_w2 (write-file acr-aln (p2b-acr-src)))
          (_w3 (write-file ios-aln (p2b-ios-src)))
@@ -361,12 +431,44 @@
                             (and b-kexp (p2b-has-p g-call "_ios_acr_twice")))))
                   (p2b-check b "CLI darwin ACR .o imports kqueue + kevent, no epoll, no abort"
                     (and b-cdar (p2b-all-p u-cdar (list "_kqueue" "_kevent"))
-                         (p2b-none-p u-cdar (list "epoll" "_abort"))))))))
-    (print (cat "=== phase2b_apple_test: PASS=" (str (nth 0 stz)) " FAIL=" (str (nth 1 stz))
-                " SKIP=" (str (nth 2 stz)) " ==="))
+                         (p2b-none-p u-cdar (list "epoll" "_abort")))))))
+         ;; Live Apple Silicon batch C: F_DUPFD_CLOEXEC bridging, zero undefined internal symbols, SDK headers.
+         (b-pure (p2b-build (list alien "--target" "aarch64-apple-darwin" "--file" pure-aln "--out-obj" pure-obj) pure-obj))
+         (b-unix (p2b-build (list alien "--target" "aarch64-apple-darwin" "--file" unix-aln "--out-obj" unix-obj) unix-obj))
+         (b-tcp (p2b-build (list alien "--target" "aarch64-apple-darwin" "--acr" "--lib-dir" "lib"
+                             "--file" "examples/tcp_actors.aln" "--out-obj" tcp-obj) tcp-obj))
+         (b-ipure (p2b-build (list alien "--target" "aarch64-apple-ios" "--lib" "--file" ipure-aln "--out-obj" ipure-obj)
+                    ipure-obj))
+         (c1 (p2b-check stz "darwin pure .o (bigint + quoted constants) builds" b-pure))
+         (c2 (p2b-check c1 "darwin AF_UNIX round-trip .o builds" b-unix))
+         (c3 (p2b-check c2 "darwin examples/tcp_actors.aln --acr .o builds" b-tcp))
+         (c4 (p2b-check c3 "iOS pure --lib .o builds" b-ipure))
+         (c5 (if (not has-od)
+               (p2b-skip c4 "Darwin fcntl F_DUPFD_CLOEXEC 1030 -> 67 bridge audit" "llvm-objdump")
+               (let ((d-unix (nth 1 (p2b-run (list od "-d" "--no-show-raw-insn" unix-obj))))
+                     (d-tcp (nth 1 (p2b-run (list od "-d" "--no-show-raw-insn" tcp-obj)))))
+                 (p2b-check c4 "Darwin stock + ACR AF_UNIX .o map F_DUPFD_CLOEXEC 1030 -> 67 in the fcntl bridge (C1)"
+                   (and b-unix b-tcp (p2b-dupfd-cloexec-p d-unix) (p2b-dupfd-cloexec-p d-tcp))))))
+         (c6 (if (not has-nm)
+               (p2b-skip c5 "zero undefined _rt_* / _xa_* symbols in every Apple object" "llvm-nm")
+               (let ((bad (p2b-undef-bad nm (list dar-obj acr-obj iacr-obj ios-obj sim-obj cli-dar cli-sim cli-exp call-exp
+                                                  ios-nolib pure-obj unix-obj tcp-obj ipure-obj)
+                            nil)))
+                 (if (null bad) nil (print-err (cat "  [UNDEF] " (str bad))))
+                 (p2b-check c5 "zero undefined _rt_* / _xa_* / _acr_* symbols in all 14 Apple objects (C3, C4)" (null bad)))))
+         (sdk (sh/getenv "SDKROOT"))
+         (stc (if (or (not has-clang) (null sdk) (fx= (len sdk) 0))
+                c6
+                (let ((r (p2b-run (list clang "-target" "arm64-apple-macos14" "-isysroot" sdk "-fsyntax-only" "-std=c11"
+                                    off-c))))
+                  (if (not (fx= (nth 0 r) 0)) (print-err (nth 2 r)) nil)
+                  (p2b-check c6 "clang -isysroot $SDKROOT real Apple SDK layout + constant static_asserts (C2)"
+                    (fx= (nth 0 r) 0))))))
+    (print (cat "=== phase2b_apple_test: PASS=" (str (nth 0 stc)) " FAIL=" (str (nth 1 stc))
+                " SKIP=" (str (nth 2 stc)) " ==="))
     (cond
-      ((not (fx= (nth 1 stz) 0)) 1)
-      ((and (fx> (nth 2 stz) 0) (p2b-no-skip-p))
+      ((not (fx= (nth 1 stc) 0)) 1)
+      ((and (fx> (nth 2 stc) 0) (p2b-no-skip-p))
        (progn (print "  [FAIL] SKIP > 0 with --no-skip / ALIEN_NO_SKIP / CI=1") 1))
       (t 0))))
 
