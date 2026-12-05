@@ -18794,7 +18794,11 @@ function xaAirH2lInstSlow(ins, op, dsts, origArgs, args, facts, src, attrs, valt
     if ((al_equal(cname, "rt_b_numberp") &&
       (xaListLen(args) === 2n) &&
       al_equal(xaAirVOpType(nth(1n, args), valtbl), "val"))) {
-      return xaAirH2lEmitNumberp(nth(1n, args), dst, st0);
+      if (al_truthy(xaAirH2lArgFixP(1n, ak1, origArgs, args, kmap, valtbl, blocks))) {
+        return xaAirH2lEmitDst(dst, "val", "h.const", [[sym("imm-t")]], null, st0);
+      } else {
+        return xaAirH2lEmitNumberp(nth(1n, args), dst, st0);
+      }
     } else if (((!(dst === null)) &&
       (!(xaAirH2lVsLenKnown(dst, st0) === null)) &&
       (al_truthy(xaAirH2lVsTlenRtP(cname)) || al_equal(cname, "rt_b_len")) &&
