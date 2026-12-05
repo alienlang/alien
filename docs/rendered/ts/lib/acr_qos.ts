@@ -4,6 +4,7 @@
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
 const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
+const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
@@ -341,7 +342,7 @@ export namespace acr_qos {
     if ((cpus === null)) {
       return reverse(acc);
     } else {
-      return qosCpuStrs(tail(cpus), cons(String(head(cpus)), acc));
+      return qosCpuStrs(tail(cpus), cons(al_str(head(cpus)), acc));
     }
   }
 
@@ -585,7 +586,7 @@ export namespace acr_qos {
   /** CPUs one OS thread of this process may run on, or Err :no_such_thread. */
   /** @caps (!fs-ro !try) */
   export function qosThreadAffinity(tid: bigint): res.Result<readonly bigint[], string> {
-    const text = qosReadProc(("/proc/self/task/" + String(tid) + "/status"));
+    const text = qosReadProc(("/proc/self/task/" + al_str(tid) + "/status"));
     if ((text === null)) {
       return res.err(sym(":no_such_thread"));
     } else {
@@ -668,7 +669,7 @@ export namespace acr_qos {
   /** CPU a thread last ran on (`/proc/self/task/<tid>/stat` field 39, the getcpu view), or -1. */
   /** @caps (!fs-ro !try) */
   export function qosThreadCpu(tid: bigint): bigint {
-    const st = qosReadProc(("/proc/self/task/" + String(tid) + "/stat"));
+    const st = qosReadProc(("/proc/self/task/" + al_str(tid) + "/stat"));
     if ((st === null)) {
       return -1n;
     } else {
@@ -751,7 +752,7 @@ export namespace acr_qos {
           if ((tool === null)) {
             return res.err(sym(":pin_tool_missing"));
           } else {
-            const ex = sysExec([tool, "-p", "-c", qosFormatCpuList(cpus), String(tid)], "");
+            const ex = sysExec([tool, "-p", "-c", qosFormatCpuList(cpus), al_str(tid)], "");
             if ((!(nth(0n, ex) === 0n))) {
               if (al_truthy(res.errP(qosThreadAffinity(tid)))) {
                 return res.err(sym(":no_such_thread"));

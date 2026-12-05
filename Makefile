@@ -474,8 +474,10 @@ verify-acr:
 	[ "$$found" = "1" ] || { echo "ERROR: no bench/verify/acr/*.lean files found" >&2; exit 1; }
 
 # Run the opt-in ACR AArch64 compilation & QEMU verification suite
+# QEMU_AARCH64=<path> overrides the qemu-aarch64 lookup (default: /usr/bin, /bin, /usr/local/bin, then PATH).
+QEMU_AARCH64 ?=
 test-acr-a64: build/alien-compiler build/alien build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/acr/run-acr-a64-tests.aln
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/acr/run-acr-a64-tests.aln $(if $(QEMU_AARCH64),--qemu "$(QEMU_AARCH64)")
 
 # Run the opt-in ACR vs stock air-m4b head-to-head actor benchmark harness
 bench-acr: build/alien-compiler build/alien build/alien-run
