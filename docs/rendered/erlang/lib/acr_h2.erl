@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 225 fns, 41 structs | 95 effectful]
+% [Alien pure view (erlang) | 226 fns, 39 structs | 96 effectful]
 % effects: spawn=12
 -module(acr_h2).
 -export([acr_h2_preface/0, acr_h2_encode_frame/4, acr_h2_decode_frame/2, acr_h2_frame_settings/1, acr_h2_frame_settings_ack/0, acr_h2_frame_ping/2, acr_h2_frame_goaway/3, acr_h2_frame_rst_stream/2, acr_h2_frame_window_update/2, acr_h2_hpack_int_encode/3, acr_h2_hpack_int_decode/3, acr_h2_huffman_encode/1, acr_h2_huffman_decode/1, acr_h2_hpack_new/1, acr_h2_hpack_set_max_size/2, acr_h2_hpack_set_proto_max/2, acr_h2_hpack_encode/3, acr_h2_max_header_list/0, acr_h2_hpack_decode/2, acr_h2_tcp_transport/1, acr_h2_make_transport/3, acr_h2_response/3, acr_h2_req_method/1, acr_h2_req_path/1, acr_h2_req_scheme/1, acr_h2_req_authority/1, acr_h2_req_headers/1, acr_h2_req_body/1, acr_h2_resp_status/1, acr_h2_resp_headers/1, acr_h2_resp_body/1, acr_h2_req_trailers/1, acr_h2_default_max_body/0, acr_h2_max_conn_buffer/0, acr_h2_max_pending_ctl/0, acr_h2_max_ctl_frames/0, acr_h2_reader_window/0, acr_h2_serve_transport_opts/4, acr_h2_serve_transport/2, acr_h2_start_opts/4, acr_h2_start/2, acr_h2_serve/2, acr_h2_port/1, acr_h2_stop/1, acr_h2_connect_transport_opts/4, acr_h2_connect_transport/3, acr_h2_connect_opts/3, acr_h2_connect/2, acr_h2_request_async/5, acr_h2_await/2, acr_h2_request_timeout/6, acr_h2_request/5, acr_h2_reset_stream/3, acr_h2_ping/3, acr_h2_close/1]).
@@ -7,7 +7,7 @@
 -record(h2frame, {ftype, flags, stream_id, payload}).
 
 %% RFC 7541 HPACK dynamic table state (newest entry at head of entries list) with cached Huffman table.
--record(hpackctx, {entries, size, max_size, proto_max_size, huff, pending_upd}).
+-record(hpackctx, {entries, size, max_size, proto_max_size, huff, pending_upd, static_names}).
 
 %% Pending outbound DATA buffer for one stream awaiting connection or stream flow-control window.
 -record(h2pendingdata, {sid, data, off, end_stream}).
@@ -61,12 +61,6 @@
 
 %% State threaded while inserting symbols into the Huffman binary decode trie.
 -record(hufftrieacc, {left, right, syms, alloc}).
-
-%% Result of flushing complete bytes from the Huffman bit accumulator.
--record(huffflushres, {acc, nbits, out}).
-
-%% Result of decoding 8 bits of one Huffman input octet.
--record(huffdecstep, {ok, node, bits_in_sym, all_ones, out, count}).
 
 %% Result of one round-robin pass draining pending outbound DATA frames.
 -record(drainpassres, {ws, progressed}).
@@ -154,7 +148,7 @@ h2frame_with_stream_id(Rec, Val) -> Rec#h2frame{stream_id = Val}.
 h2frame_payload(#h2frame{payload = Val}) -> Val.
 h2frame_with_payload(Rec, Val) -> Rec#h2frame{payload = Val}.
 
-make_hpackctx(Entries, Size, MaxSize, ProtoMaxSize, Huff, PendingUpd) -> #hpackctx{entries = Entries, size = Size, max_size = MaxSize, proto_max_size = ProtoMaxSize, huff = Huff, pending_upd = PendingUpd}.
+make_hpackctx(Entries, Size, MaxSize, ProtoMaxSize, Huff, PendingUpd, StaticNames) -> #hpackctx{entries = Entries, size = Size, max_size = MaxSize, proto_max_size = ProtoMaxSize, huff = Huff, pending_upd = PendingUpd, static_names = StaticNames}.
 hpackctx_p(X) -> is_record(X, hpackctx).
 hpackctx_entries(#hpackctx{entries = Val}) -> Val.
 hpackctx_with_entries(Rec, Val) -> Rec#hpackctx{entries = Val}.
@@ -168,6 +162,8 @@ hpackctx_huff(#hpackctx{huff = Val}) -> Val.
 hpackctx_with_huff(Rec, Val) -> Rec#hpackctx{huff = Val}.
 hpackctx_pending_upd(#hpackctx{pending_upd = Val}) -> Val.
 hpackctx_with_pending_upd(Rec, Val) -> Rec#hpackctx{pending_upd = Val}.
+hpackctx_static_names(#hpackctx{static_names = Val}) -> Val.
+hpackctx_with_static_names(Rec, Val) -> Rec#hpackctx{static_names = Val}.
 
 make_h2pendingdata(Sid, Data, Off, EndStream) -> #h2pendingdata{sid = Sid, data = Data, off = Off, end_stream = EndStream}.
 h2pendingdata_p(X) -> is_record(X, h2pendingdata).
@@ -456,30 +452,6 @@ hufftrieacc_with_syms(Rec, Val) -> Rec#hufftrieacc{syms = Val}.
 hufftrieacc_alloc(#hufftrieacc{alloc = Val}) -> Val.
 hufftrieacc_with_alloc(Rec, Val) -> Rec#hufftrieacc{alloc = Val}.
 
-make_huffflushres(Acc, Nbits, Out) -> #huffflushres{acc = Acc, nbits = Nbits, out = Out}.
-huffflushres_p(X) -> is_record(X, huffflushres).
-huffflushres_acc(#huffflushres{acc = Val}) -> Val.
-huffflushres_with_acc(Rec, Val) -> Rec#huffflushres{acc = Val}.
-huffflushres_nbits(#huffflushres{nbits = Val}) -> Val.
-huffflushres_with_nbits(Rec, Val) -> Rec#huffflushres{nbits = Val}.
-huffflushres_out(#huffflushres{out = Val}) -> Val.
-huffflushres_with_out(Rec, Val) -> Rec#huffflushres{out = Val}.
-
-make_huffdecstep(Ok, Node, BitsInSym, AllOnes, Out, Count) -> #huffdecstep{ok = Ok, node = Node, bits_in_sym = BitsInSym, all_ones = AllOnes, out = Out, count = Count}.
-huffdecstep_p(X) -> is_record(X, huffdecstep).
-huffdecstep_ok(#huffdecstep{ok = Val}) -> Val.
-huffdecstep_with_ok(Rec, Val) -> Rec#huffdecstep{ok = Val}.
-huffdecstep_node(#huffdecstep{node = Val}) -> Val.
-huffdecstep_with_node(Rec, Val) -> Rec#huffdecstep{node = Val}.
-huffdecstep_bits_in_sym(#huffdecstep{bits_in_sym = Val}) -> Val.
-huffdecstep_with_bits_in_sym(Rec, Val) -> Rec#huffdecstep{bits_in_sym = Val}.
-huffdecstep_all_ones(#huffdecstep{all_ones = Val}) -> Val.
-huffdecstep_with_all_ones(Rec, Val) -> Rec#huffdecstep{all_ones = Val}.
-huffdecstep_out(#huffdecstep{out = Val}) -> Val.
-huffdecstep_with_out(Rec, Val) -> Rec#huffdecstep{out = Val}.
-huffdecstep_count(#huffdecstep{count = Val}) -> Val.
-huffdecstep_with_count(Rec, Val) -> Rec#huffdecstep{count = Val}.
-
 make_drainpassres(Ws, Progressed) -> #drainpassres{ws = Ws, progressed = Progressed}.
 drainpassres_p(X) -> is_record(X, drainpassres).
 drainpassres_ws(#drainpassres{ws = Val}) -> Val.
@@ -511,24 +483,17 @@ acr_h2_preface() ->
 u16_be(V) ->
     bytes_concat([bytes_byte(((V bsr 8) band 255)), bytes_byte((V band 255))]).
 
-%% Encode an unsigned 24-bit integer as 3 big-endian bytes.
+%% Reverse an unsigned 32-bit word for network-order reads and writes.
 % local
-% -spec u24_be(integer()) -> string().
-u24_be(V) ->
-    bytes_concat([bytes_byte(((V bsr 16) band 255)), bytes_byte(((V bsr 8) band 255)), bytes_byte((V band 255))]).
+% -spec swap_u32(integer()) -> integer().
+swap_u32(V) ->
+    (al_wrap(((V band 255) bsl 24)) bor (al_wrap(((V band 65280) bsl 8)) bor (((V bsr 8) band 65280) bor ((V bsr 24) band 255)))).
 
 %% Encode an unsigned 32-bit integer as 4 big-endian bytes.
 % local
 % -spec u32_be(integer()) -> string().
 u32_be(V) ->
-    bytes_concat(
-        [
-            bytes_byte(((V bsr 24) band 255)),
-            bytes_byte(((V bsr 16) band 255)),
-            bytes_byte(((V bsr 8) band 255)),
-            bytes_byte((V band 255))
-        ]
-    ).
+    bytes_u32(swap_u32(V)).
 
 %% Read an unsigned 16-bit big-endian integer from s at offset off.
 % local
@@ -546,7 +511,7 @@ read_u24_be(S, Off) ->
 % local
 % -spec read_u32_be(string(), integer()) -> integer().
 read_u32_be(S, Off) ->
-    (al_wrap((al_at(S, Off) bsl 24)) bor (al_wrap((al_at(S, al_wrap((Off + 1))) bsl 16)) bor (al_wrap((al_at(S, al_wrap((Off + 2))) bsl 8)) bor al_at(S, al_wrap((Off + 3)))))).
+    swap_u32(bytes_u32_at(S, Off)).
 
 %% Read a 31-bit big-endian integer (masking the reserved MSB) from s at offset off.
 % local
@@ -601,7 +566,7 @@ fx_max(A, B) ->
 acr_h2_encode_frame(Ftype, Flags, StreamId, Payload) ->
     Plen = al_len(Payload),
     Sid = (StreamId band 2147483647),
-    bytes_concat([u24_be(Plen), bytes_byte((Ftype band 255)), bytes_byte((Flags band 255)), u32_be(Sid), Payload]).
+    (u32_be((al_wrap(((Plen band 16777215) bsl 8)) bor (Ftype band 255))) ++ bytes_byte((Flags band 255)) ++ u32_be(Sid) ++ Payload).
 
 %% Validate padding length inside a PADDED DATA or HEADERS payload, returning t if valid.
 % local
@@ -1334,49 +1299,49 @@ build_huff_table() ->
         hufftrieacc_syms(Tacc)
     ).
 
-%% Flush all complete 8-bit octets from bit accumulator acc (nbits high-to-low) into out.
+%% Drain the up-to-four trailing bytes (lowest byte first) and join output once.
 % local
-% -spec huff_flush_bytes(integer(), integer(), list(string())) -> huffflushres().
-huff_flush_bytes(Acc, Nbits, Out) ->
-    case (Nbits < 8) of
-        true -> make_huffflushres(Acc, Nbits, Out);
-        false ->
-            Rem = al_wrap((Nbits - 8)),
-            Oct = ((Acc bsr (Rem band 63)) band 255),
-            Mask = al_wrap((al_wrap((1 bsl (Rem band 63))) - 1)),
-            huff_flush_bytes((Acc band Mask), Rem, al_cons(bytes_byte(Oct), Out))
+% -spec huff_finish(integer(), integer(), list(string())) -> string().
+huff_finish(Word, N, Out) ->
+    case (N =:= 0) of
+        true -> bytes_concat(lists:reverse(Out));
+        false -> huff_finish((Word bsr 8), al_wrap((N - 1)), al_cons(bytes_byte(Word), Out))
     end.
 
-%% Encode bytes s[i..n) using the RFC 7541 Huffman table, padding final partial octet with 1-bits.
+%% Encode full words without a temporary per input byte; the accumulator holds at most 61 bits.
 % local
 % -spec huff_encode_loop(string(), integer(), integer(), list(integer()), list(integer()), integer(), integer(), list(string())) -> string().
 huff_encode_loop(S, I, N, Codes, Lens, Acc, Nbits, Out) ->
     case (I >= N) of
         true ->
-            case (Nbits =:= 0) of
-                true -> bytes_concat(lists:reverse(Out));
-                false ->
-                    Pad = al_wrap((8 - Nbits)),
-                    FinalOct = (al_wrap((Acc bsl (Pad band 63))) bor al_wrap((al_wrap((1 bsl (Pad band 63))) - 1))),
-                    bytes_concat(lists:reverse(al_cons(bytes_byte(FinalOct), Out)))
+            Pad = (al_wrap((0 - Nbits)) band 7),
+            Tail = (al_wrap((Acc bsl (Pad band 63))) bor al_wrap((al_wrap((1 bsl (Pad band 63))) - 1))),
+            Bits = al_wrap((Nbits + Pad)),
+            case (Bits =:= 0) of
+                true -> huff_finish(0, 0, Out);
+                false -> huff_finish(swap_u32(al_wrap((Tail bsl (al_wrap((32 - Bits)) band 63)))), (Bits bsr 3), Out)
             end;
         false ->
             B = al_at(S, I),
-            C = al_at(Codes, B),
             Bl = al_at(Lens, B),
-            Acc1 = (al_wrap((Acc bsl (Bl band 63))) bor C),
+            Acc1 = (al_wrap((Acc bsl (Bl band 63))) bor al_at(Codes, B)),
             Nb1 = al_wrap((Nbits + Bl)),
-            Fl = huff_flush_bytes(Acc1, Nb1, Out),
-            huff_encode_loop(
-                S,
-                al_wrap((I + 1)),
-                N,
-                Codes,
-                Lens,
-                huffflushres_acc(Fl),
-                huffflushres_nbits(Fl),
-                huffflushres_out(Fl)
-            )
+            case (Nb1 < 32) of
+                true -> huff_encode_loop(S, al_wrap((I + 1)), N, Codes, Lens, Acc1, Nb1, Out);
+                false ->
+                    Rem = al_wrap((Nb1 - 32)),
+                    Word = ((Acc1 bsr (Rem band 63)) band 4294967295),
+                    huff_encode_loop(
+                        S,
+                        al_wrap((I + 1)),
+                        N,
+                        Codes,
+                        Lens,
+                        (Acc1 band al_wrap((al_wrap((1 bsl (Rem band 63))) - 1))),
+                        Rem,
+                        al_cons(u32_be(Word), Out)
+                    )
+            end
     end.
 
 %% Encode s using a prebuilt RFC 7541 Appendix B Huffman table.
@@ -1390,96 +1355,113 @@ huff_encode_with_table(Ht, S) ->
 acr_h2_huffman_encode(S) ->
     huff_encode_with_table(build_huff_table(), S).
 
-%% Decode 8 bits of one input octet through the Huffman trie, enforcing EOS rejection and failing
-%% as soon as more than limit symbols have been emitted (count tracks the symbols emitted so far).
+%% Traverse the trie within each input byte, carrying scalar state across byte boundaries.
+%% Check the output limit before accepting each symbol, even when the word is not yet flushed.
 % local
-% -spec huff_dec_byte_bits(integer(), integer(), integer(), integer(), boolean(), list(integer()), list(integer()), list(integer()), list(string()), integer(), integer()) -> huffdecstep().
-huff_dec_byte_bits(Oct, BitIdx, Node, BitsInSym, AllOnes, Left, Right, Syms, Out, Count, Limit) ->
+% -spec huff_decode_loop(string(), integer(), integer(), integer(), integer(), integer(), integer(), boolean(), list(integer()), list(integer()), list(integer()), integer(), list(string()), integer(), integer()) -> hpackstrres().
+huff_decode_loop(S, I, N, Oct, BitIdx, Node, BitsInSym, AllOnes, Left, Right, Syms, Word, Out, Count, Limit) ->
     case (BitIdx < 0) of
-        true -> make_huffdecstep(true, Node, BitsInSym, AllOnes, Out, Count);
-        false ->
-            B = ((Oct bsr (BitIdx band 63)) band 1),
-            Next = case (B =:= 0) of
-                true -> al_at(Left, Node);
-                false -> al_at(Right, Node)
-            end,
-            case (Next < 0) of
-                true -> make_huffdecstep(nil, 0, 0, nil, nil, 0);
-                false ->
-                    Sym = al_at(Syms, Next),
-                    Ao1 = case al_truthy(AllOnes) of true -> (B =:= 1); false -> nil end,
-                    case (Sym =:= 256) of
-                        true -> make_huffdecstep(nil, 0, 0, nil, nil, 0);
-                        false -> case (Sym >= 0) of
-                            true -> case (Count >= Limit) of
-                                true -> make_huffdecstep(nil, 0, 0, nil, nil, -1);
-                                false ->
-                                    huff_dec_byte_bits(
+        true -> case (I >= N) of
+            true ->
+                case ((BitsInSym =< 7) andalso ((BitsInSym =:= 0) orelse al_truthy(AllOnes))) of
+                    true -> {hpackstrok, huff_finish(Word, (Count band 3), Out), N};
+                    false -> {hpackstrerr, "invalid HPACK Huffman string"}
+                end;
+            false ->
+                huff_decode_loop(
+                    S,
+                    al_wrap((I + 1)),
+                    N,
+                    al_at(S, I),
+                    7,
+                    Node,
+                    BitsInSym,
+                    AllOnes,
+                    Left,
+                    Right,
+                    Syms,
+                    Word,
+                    Out,
+                    Count,
+                    Limit
+                )
+        end;
+        false -> B = ((Oct bsr (BitIdx band 63)) band 1),
+        Next = case (B =:= 0) of
+            true -> al_at(Left, Node);
+            false -> al_at(Right, Node)
+        end,
+        Bit1 = al_wrap((BitIdx - 1)),
+        case (Next < 0) of
+            true -> {hpackstrerr, "invalid HPACK Huffman string"};
+            false ->
+                Symbol = al_at(Syms, Next),
+                case (Symbol =:= 256) of
+                    true -> {hpackstrerr, "invalid HPACK Huffman string"};
+                    false -> case (Symbol < 0) of
+                        true -> huff_decode_loop(
+                            S,
+                            I,
+                            N,
+                            Oct,
+                            Bit1,
+                            Next,
+                            al_wrap((BitsInSym + 1)),
+                            case al_truthy(AllOnes) of true -> (B =:= 1); false -> nil end,
+                            Left,
+                            Right,
+                            Syms,
+                            Word,
+                            Out,
+                            Count,
+                            Limit
+                        );
+                        false -> case (Count >= Limit) of
+                            true -> {hpackstrerr, hpack_list_err()};
+                            false -> Slot = (Count band 3),
+                            Word1 = (Word bor al_wrap((Symbol bsl (al_wrap((Slot bsl 3)) band 63)))),
+                            case (Slot =:= 3) of
+                                true ->
+                                    huff_decode_loop(
+                                        S,
+                                        I,
+                                        N,
                                         Oct,
-                                        al_wrap((BitIdx - 1)),
+                                        Bit1,
                                         0,
                                         0,
                                         true,
                                         Left,
                                         Right,
                                         Syms,
-                                        al_cons(bytes_byte(Sym), Out),
+                                        0,
+                                        al_cons(bytes_u32(Word1), Out),
+                                        al_wrap((Count + 1)),
+                                        Limit
+                                    );
+                                false ->
+                                    huff_decode_loop(
+                                        S,
+                                        I,
+                                        N,
+                                        Oct,
+                                        Bit1,
+                                        0,
+                                        0,
+                                        true,
+                                        Left,
+                                        Right,
+                                        Syms,
+                                        Word1,
+                                        Out,
                                         al_wrap((Count + 1)),
                                         Limit
                                     )
-                            end;
-                            false -> huff_dec_byte_bits(
-                                Oct,
-                                al_wrap((BitIdx - 1)),
-                                Next,
-                                al_wrap((BitsInSym + 1)),
-                                Ao1,
-                                Left,
-                                Right,
-                                Syms,
-                                Out,
-                                Count,
-                                Limit
-                            )
+                            end
                         end
                     end
-            end
-    end.
-
-%% Decode Huffman-coded bytes s[i..n), validating padding <= 7 bits and all padding bits == 1.
-%% Fails with the header-list error once the output would exceed limit bytes (checked per symbol,
-%% so an oversized literal is never fully decoded) and with a Huffman error on bad codes or padding.
-% local
-% -spec huff_decode_loop(string(), integer(), integer(), integer(), integer(), boolean(), list(integer()), list(integer()), list(integer()), list(string()), integer(), integer()) -> hpackstrres().
-huff_decode_loop(S, I, N, Node, BitsInSym, AllOnes, Left, Right, Syms, Out, Count, Limit) ->
-    case (I >= N) of
-        true ->
-            case ((BitsInSym =< 7) andalso ((BitsInSym =:= 0) orelse al_truthy(AllOnes))) of
-                true -> {hpackstrok, bytes_concat(lists:reverse(Out)), N};
-                false -> {hpackstrerr, "invalid HPACK Huffman string"}
-            end;
-        false ->
-            St = huff_dec_byte_bits(al_at(S, I), 7, Node, BitsInSym, AllOnes, Left, Right, Syms, Out, Count, Limit),
-            case al_truthy(huffdecstep_ok(St)) of
-                true -> huff_decode_loop(
-                    S,
-                    al_wrap((I + 1)),
-                    N,
-                    huffdecstep_node(St),
-                    huffdecstep_bits_in_sym(St),
-                    huffdecstep_all_ones(St),
-                    Left,
-                    Right,
-                    Syms,
-                    huffdecstep_out(St),
-                    huffdecstep_count(St),
-                    Limit
-                );
-                false -> case (huffdecstep_count(St) < 0) of
-                    true -> {hpackstrerr, hpack_list_err()};
-                    false -> {hpackstrerr, "invalid HPACK Huffman string"}
                 end
-            end
+        end
     end.
 
 %% Decode directly from a checked input range, allowing at most limit decoded bytes.
@@ -1491,11 +1473,14 @@ huff_decode_bounded(Ht, S, Start, End, Limit) ->
         Start,
         End,
         0,
+        -1,
+        0,
         0,
         true,
         h2hufftable_trie_left(Ht),
         h2hufftable_trie_right(Ht),
         h2hufftable_trie_sym(Ht),
+        0,
         nil,
         0,
         Limit
@@ -1516,193 +1501,86 @@ huff_decode_with_table(Ht, S) ->
 acr_h2_huffman_decode(S) ->
     huff_decode_with_table(build_huff_table(), S).
 
-%% Look up 1-based index idx (1..61) in the RFC 7541 Appendix A static table.
+%% RFC 7541 Appendix A in wire-index order; slot zero is not a valid index.
 % local
-% -spec hpack_static_get(integer()) -> {string(), string()} | nil.
-hpack_static_get(Idx) ->
-    case (Idx =:= 1) of
-        true -> al_cons(":authority", "");
-        false -> case (Idx =:= 2) of
-            true -> al_cons(":method", "GET");
-            false -> case (Idx =:= 3) of
-                true -> al_cons(":method", "POST");
-                false -> case (Idx =:= 4) of
-                    true -> al_cons(":path", "/");
-                    false -> case (Idx =:= 5) of
-                        true -> al_cons(":path", "/index.html");
-                        false -> case (Idx =:= 6) of
-                            true -> al_cons(":scheme", "http");
-                            false -> case (Idx =:= 7) of
-                                true -> al_cons(":scheme", "https");
-                                false -> case (Idx =:= 8) of
-                                    true -> al_cons(":status", "200");
-                                    false -> case (Idx =:= 9) of
-                                        true -> al_cons(":status", "204");
-                                        false -> case (Idx =:= 10) of
-                                            true -> al_cons(":status", "206");
-                                            false -> case (Idx =:= 11) of
-                                                true -> al_cons(":status", "304");
-                                                false -> case (Idx =:= 12) of
-                                                    true -> al_cons(":status", "400");
-                                                    false -> case (Idx =:= 13) of
-                                                        true -> al_cons(":status", "404");
-                                                        false -> case (Idx =:= 14) of
-                                                            true -> al_cons(":status", "500");
-                                                            false -> case (Idx =:= 15) of
-                                                                true -> al_cons("accept-charset", "");
-                                                                false -> case (Idx =:= 16) of
-                                                                    true -> al_cons("accept-encoding", "gzip, deflate");
-                                                                    false -> case (Idx =:= 17) of
-                                                                        true -> al_cons("accept-language", "");
-                                                                        false -> case (Idx =:= 18) of
-                                                                            true -> al_cons("accept-ranges", "");
-                                                                            false -> case (Idx =:= 19) of
-                                                                                true -> al_cons("accept", "");
-                                                                                false -> case (Idx =:= 20) of
-                                                                                    true -> al_cons("access-control-allow-origin", "");
-                                                                                    false -> case (Idx =:= 21) of
-                                                                                        true -> al_cons("age", "");
-                                                                                        false -> case (Idx =:= 22) of
-                                                                                            true -> al_cons("allow", "");
-                                                                                            false -> case (Idx =:= 23) of
-                                                                                                true -> al_cons("authorization", "");
-                                                                                                false -> case (Idx =:= 24) of
-                                                                                                    true -> al_cons("cache-control", "");
-                                                                                                    false -> case (Idx =:= 25) of
-                                                                                                        true -> al_cons("content-disposition", "");
-                                                                                                        false -> case (Idx =:= 26) of
-                                                                                                            true -> al_cons("content-encoding", "");
-                                                                                                            false -> case (Idx =:= 27) of
-                                                                                                                true -> al_cons("content-language", "");
-                                                                                                                false -> case (Idx =:= 28) of
-                                                                                                                    true -> al_cons("content-length", "");
-                                                                                                                    false -> case (Idx =:= 29) of
-                                                                                                                        true -> al_cons("content-location", "");
-                                                                                                                        false -> case (Idx =:= 30) of
-                                                                                                                            true -> al_cons("content-range", "");
-                                                                                                                            false -> case (Idx =:= 31) of
-                                                                                                                                true -> al_cons("content-type", "");
-                                                                                                                                false -> case (Idx =:= 32) of
-                                                                                                                                    true -> al_cons("cookie", "");
-                                                                                                                                    false -> case (Idx =:= 33) of
-                                                                                                                                        true -> al_cons("date", "");
-                                                                                                                                        false -> case (Idx =:= 34) of
-                                                                                                                                            true -> al_cons("etag", "");
-                                                                                                                                            false -> case (Idx =:= 35) of
-                                                                                                                                                true -> al_cons("expect", "");
-                                                                                                                                                false -> case (Idx =:= 36) of
-                                                                                                                                                    true -> al_cons("expires", "");
-                                                                                                                                                    false -> case (Idx =:= 37) of
-                                                                                                                                                        true -> al_cons("from", "");
-                                                                                                                                                        false -> case (Idx =:= 38) of
-                                                                                                                                                            true -> al_cons("host", "");
-                                                                                                                                                            false -> case (Idx =:= 39) of
-                                                                                                                                                                true -> al_cons("if-match", "");
-                                                                                                                                                                false -> case (Idx =:= 40) of
-                                                                                                                                                                    true -> al_cons("if-modified-since", "");
-                                                                                                                                                                    false -> case (Idx =:= 41) of
-                                                                                                                                                                        true -> al_cons("if-none-match", "");
-                                                                                                                                                                        false -> case (Idx =:= 42) of
-                                                                                                                                                                            true -> al_cons("if-range", "");
-                                                                                                                                                                            false -> case (Idx =:= 43) of
-                                                                                                                                                                                true -> al_cons("if-unmodified-since", "");
-                                                                                                                                                                                false -> case (Idx =:= 44) of
-                                                                                                                                                                                    true -> al_cons("last-modified", "");
-                                                                                                                                                                                    false -> case (Idx =:= 45) of
-                                                                                                                                                                                        true -> al_cons("link", "");
-                                                                                                                                                                                        false -> case (Idx =:= 46) of
-                                                                                                                                                                                            true -> al_cons("location", "");
-                                                                                                                                                                                            false -> case (Idx =:= 47) of
-                                                                                                                                                                                                true -> al_cons("max-forwards", "");
-                                                                                                                                                                                                false -> case (Idx =:= 48) of
-                                                                                                                                                                                                    true -> al_cons("proxy-authenticate", "");
-                                                                                                                                                                                                    false -> case (Idx =:= 49) of
-                                                                                                                                                                                                        true -> al_cons("proxy-authorization", "");
-                                                                                                                                                                                                        false -> case (Idx =:= 50) of
-                                                                                                                                                                                                            true -> al_cons("range", "");
-                                                                                                                                                                                                            false -> case (Idx =:= 51) of
-                                                                                                                                                                                                                true -> al_cons("referer", "");
-                                                                                                                                                                                                                false -> case (Idx =:= 52) of
-                                                                                                                                                                                                                    true -> al_cons("refresh", "");
-                                                                                                                                                                                                                    false -> case (Idx =:= 53) of
-                                                                                                                                                                                                                        true -> al_cons("retry-after", "");
-                                                                                                                                                                                                                        false -> case (Idx =:= 54) of
-                                                                                                                                                                                                                            true -> al_cons("server", "");
-                                                                                                                                                                                                                            false -> case (Idx =:= 55) of
-                                                                                                                                                                                                                                true -> al_cons("set-cookie", "");
-                                                                                                                                                                                                                                false -> case (Idx =:= 56) of
-                                                                                                                                                                                                                                    true -> al_cons("strict-transport-security", "");
-                                                                                                                                                                                                                                    false -> case (Idx =:= 57) of
-                                                                                                                                                                                                                                        true -> al_cons("transfer-encoding", "");
-                                                                                                                                                                                                                                        false -> case (Idx =:= 58) of
-                                                                                                                                                                                                                                            true -> al_cons("user-agent", "");
-                                                                                                                                                                                                                                            false -> case (Idx =:= 59) of
-                                                                                                                                                                                                                                                true -> al_cons("vary", "");
-                                                                                                                                                                                                                                                false -> case (Idx =:= 60) of
-                                                                                                                                                                                                                                                    true -> al_cons("via", "");
-                                                                                                                                                                                                                                                    false -> case (Idx =:= 61) of
-                                                                                                                                                                                                                                                        true -> al_cons("www-authenticate", "");
-                                                                                                                                                                                                                                                        false -> nil
-                                                                                                                                                                                                                                                    end
-                                                                                                                                                                                                                                                end
-                                                                                                                                                                                                                                            end
-                                                                                                                                                                                                                                        end
-                                                                                                                                                                                                                                    end
-                                                                                                                                                                                                                                end
-                                                                                                                                                                                                                            end
-                                                                                                                                                                                                                        end
-                                                                                                                                                                                                                    end
-                                                                                                                                                                                                                end
-                                                                                                                                                                                                            end
-                                                                                                                                                                                                        end
-                                                                                                                                                                                                    end
-                                                                                                                                                                                                end
-                                                                                                                                                                                            end
-                                                                                                                                                                                        end
-                                                                                                                                                                                    end
-                                                                                                                                                                                end
-                                                                                                                                                                            end
-                                                                                                                                                                        end
-                                                                                                                                                                    end
-                                                                                                                                                                end
-                                                                                                                                                            end
-                                                                                                                                                        end
-                                                                                                                                                    end
-                                                                                                                                                end
-                                                                                                                                            end
-                                                                                                                                        end
-                                                                                                                                    end
-                                                                                                                                end
-                                                                                                                            end
-                                                                                                                        end
-                                                                                                                    end
-                                                                                                                end
-                                                                                                            end
-                                                                                                        end
-                                                                                                    end
-                                                                                                end
-                                                                                            end
-                                                                                        end
-                                                                                    end
-                                                                                end
-                                                                            end
-                                                                        end
-                                                                    end
-                                                                end
-                                                            end
-                                                        end
-                                                    end
-                                                end
-                                            end
-                                        end
-                                    end
-                                end
-                            end
-                        end
-                    end
-                end
-            end
-        end
+% -spec hpack_static_entries() -> list({string(), string()}).
+hpack_static_entries() ->
+    al_vec([
+        ("")(""),
+        (":authority")(""),
+        (":method")("GET"),
+        (":method")("POST"),
+        (":path")("/"),
+        (":path")("/index.html"),
+        (":scheme")("http"),
+        (":scheme")("https"),
+        (":status")("200"),
+        (":status")("204"),
+        (":status")("206"),
+        (":status")("304"),
+        (":status")("400"),
+        (":status")("404"),
+        (":status")("500"),
+        ("accept-charset")(""),
+        ("accept-encoding")("gzip, deflate"),
+        ("accept-language")(""),
+        ("accept-ranges")(""),
+        ("accept")(""),
+        ("access-control-allow-origin")(""),
+        ("age")(""),
+        ("allow")(""),
+        ("authorization")(""),
+        ("cache-control")(""),
+        ("content-disposition")(""),
+        ("content-encoding")(""),
+        ("content-language")(""),
+        ("content-length")(""),
+        ("content-location")(""),
+        ("content-range")(""),
+        ("content-type")(""),
+        ("cookie")(""),
+        ("date")(""),
+        ("etag")(""),
+        ("expect")(""),
+        ("expires")(""),
+        ("from")(""),
+        ("host")(""),
+        ("if-match")(""),
+        ("if-modified-since")(""),
+        ("if-none-match")(""),
+        ("if-range")(""),
+        ("if-unmodified-since")(""),
+        ("last-modified")(""),
+        ("link")(""),
+        ("location")(""),
+        ("max-forwards")(""),
+        ("proxy-authenticate")(""),
+        ("proxy-authorization")(""),
+        ("range")(""),
+        ("referer")(""),
+        ("refresh")(""),
+        ("retry-after")(""),
+        ("server")(""),
+        ("set-cookie")(""),
+        ("strict-transport-security")(""),
+        ("transfer-encoding")(""),
+        ("user-agent")(""),
+        ("vary")(""),
+        ("via")(""),
+        ("www-authenticate")("")
+    ]).
+
+%% Build the name-to-first-index lookup once when creating a context, from the wire table.
+% local
+% -spec hpack_index_names(integer(), #{string() => integer()}) -> #{string() => integer()}.
+hpack_index_names(Idx, Names) ->
+    case (Idx =:= 0) of
+        true -> Names;
+        false ->
+            hpack_index_names(
+                al_wrap((Idx - 1)),
+                al_put(Names, al_car(al_at(hpack_static_entries(), Idx)), Idx)
+            )
     end.
 
 %% Compute the RFC 7541 Section 4.1 size of a dynamic table entry (name + value + 32).
@@ -1714,7 +1592,15 @@ hpack_entry_size(Name, Val) ->
 %% Construct a fresh HPACK context with the given initial and protocol max dynamic table size.
 % -spec acr_h2_hpack_new(integer()) -> hpackctx().
 acr_h2_hpack_new(MaxTableSize) ->
-    make_hpackctx(nil, 0, MaxTableSize, MaxTableSize, build_huff_table(), -1).
+    make_hpackctx(
+        nil,
+        0,
+        MaxTableSize,
+        MaxTableSize,
+        build_huff_table(),
+        -1,
+        hpack_index_names(61, #{})
+    ).
 
 %% Drop the oldest (last) entry from a non-empty dynamic table entry list.
 % local
@@ -1749,7 +1635,8 @@ acr_h2_hpack_set_max_size(Ctx, NewMax) ->
         NewMax,
         hpackctx_proto_max_size(Ctx),
         hpackctx_huff(Ctx),
-        hpackctx_pending_upd(Ctx)
+        hpackctx_pending_upd(Ctx),
+        hpackctx_static_names(Ctx)
     ).
 
 %% Apply a peer SETTINGS_HEADER_TABLE_SIZE to an encoder context; a shrink evicts entries and
@@ -1763,7 +1650,15 @@ acr_h2_hpack_set_proto_max(Ctx, ProtoMax) ->
         true -> hpackctx_pending_upd(Ctx);
         false -> EffMax
     end,
-    make_hpackctx(al_car(Ev), al_cdr(Ev), EffMax, ProtoMax, hpackctx_huff(Ctx), Pend).
+    make_hpackctx(
+        al_car(Ev),
+        al_cdr(Ev),
+        EffMax,
+        ProtoMax,
+        hpackctx_huff(Ctx),
+        Pend,
+        hpackctx_static_names(Ctx)
+    ).
 
 %% Insert (name . val) at the front of the HPACK dynamic table per RFC 7541 Section 4.4.
 % local
@@ -1774,7 +1669,7 @@ hpack_insert(Ctx, Name, Val) ->
     Pmsz = hpackctx_proto_max_size(Ctx),
     Ht = hpackctx_huff(Ctx),
     case (Esz > Msz) of
-        true -> make_hpackctx(nil, 0, Msz, Pmsz, Ht, hpackctx_pending_upd(Ctx));
+        true -> make_hpackctx(nil, 0, Msz, Pmsz, Ht, hpackctx_pending_upd(Ctx), hpackctx_static_names(Ctx));
         false ->
             Ev = hpack_evict(hpackctx_entries(Ctx), hpackctx_size(Ctx), al_wrap((Msz - Esz))),
             make_hpackctx(
@@ -1783,7 +1678,8 @@ hpack_insert(Ctx, Name, Val) ->
                 Msz,
                 Pmsz,
                 Ht,
-                hpackctx_pending_upd(Ctx)
+                hpackctx_pending_upd(Ctx),
+                hpackctx_static_names(Ctx)
             )
     end.
 
@@ -1806,35 +1702,25 @@ hpack_table_get(Ctx, Idx) ->
     case (Idx =< 0) of
         true -> nil;
         false -> case (Idx =< 61) of
-            true -> hpack_static_get(Idx);
+            true -> al_at(hpack_static_entries(), Idx);
             false -> list_nth_entry(hpackctx_entries(Ctx), al_wrap((Idx - 62)))
         end
     end.
 
-%% Search static table 1..61 for exact (name, val) match or first name-only match.
+%% Check only the selected name's contiguous entries (at most seven, for :status).
 % local
-% -spec hpack_find_static(string(), string(), integer(), integer()) -> {integer(), boolean()}.
-hpack_find_static(Name, Val, Idx, NameIdx) ->
+% -spec hpack_static_exact(string(), string(), integer()) -> integer().
+hpack_static_exact(Name, Val, Idx) ->
     case (Idx > 61) of
-        true -> [NameIdx];
+        true -> 0;
         false ->
-            E = hpack_static_get(Idx),
-            case ((not (E =:= nil orelse E =:= [])) andalso (al_car(E) =:= Name)) of
-                true ->
-                    case (al_cdr(E) =:= Val) of
-                        true -> al_cons(Idx, true);
-                        false ->
-                            hpack_find_static(
-                                Name,
-                                Val,
-                                al_wrap((Idx + 1)),
-                                case (NameIdx =:= 0) of
-                                    true -> Idx;
-                                    false -> NameIdx
-                                end
-                            )
-                    end;
-                false -> hpack_find_static(Name, Val, al_wrap((Idx + 1)), NameIdx)
+            Entry = al_at(hpack_static_entries(), Idx),
+            case (not (al_car(Entry) =:= Name)) of
+                true -> 0;
+                false -> case (al_cdr(Entry) =:= Val) of
+                    true -> Idx;
+                    false -> hpack_static_exact(Name, Val, al_wrap((Idx + 1)))
+                end
             end
     end.
 
@@ -1870,26 +1756,27 @@ hpack_find_dynamic(Xs, Name, Val, Idx, NameIdx) ->
 % local
 % -spec hpack_find(hpackctx(), string(), string()) -> {integer(), boolean()}.
 hpack_find(Ctx, Name, Val) ->
-    St = hpack_find_static(Name, Val, 1, 0),
-    case al_truthy(al_cdr(St)) of
-        true -> St;
-        false ->
-            Dy = hpack_find_dynamic(hpackctx_entries(Ctx), Name, Val, 62, al_car(St)),
-            Dy
+    First = al_map_get_or(hpackctx_static_names(Ctx), Name, 0),
+    Exact = case (First =:= 0) of
+        true -> 0;
+        false -> hpack_static_exact(Name, Val, First)
+    end,
+    case (Exact > 0) of
+        true -> al_cons(Exact, true);
+        false -> hpack_find_dynamic(hpackctx_entries(Ctx), Name, Val, 62, First)
     end.
 
-%% Encode an HPACK string literal (raw or Huffman-coded when use-huffman is true and shorter).
+%% Add the HPACK literal's prefix and body to the reverse wire list without copying the body.
 % local
-% -spec hpack_encode_str(h2hufftable(), string(), boolean()) -> string().
-hpack_encode_str(Ht, S, UseHuffman) ->
-    case (not al_truthy(UseHuffman)) of
-        true -> (acr_h2_hpack_int_encode(al_len(S), 0, 7) ++ S);
-        false ->
-            Hs = huff_encode_with_table(Ht, S),
-            case (al_len(Hs) < al_len(S)) of
-                true -> (acr_h2_hpack_int_encode(al_len(Hs), 128, 7) ++ Hs);
-                false -> (acr_h2_hpack_int_encode(al_len(S), 0, 7) ++ S)
-            end
+% -spec hpack_encode_str(h2hufftable(), string(), boolean(), list(string())) -> list(string()).
+hpack_encode_str(Ht, S, UseHuffman, Acc) ->
+    Hs = case al_truthy(UseHuffman) of
+        true -> huff_encode_with_table(Ht, S);
+        false -> S
+    end,
+    case (al_len(Hs) < al_len(S)) of
+        true -> [Hs | al_cons(acr_h2_hpack_int_encode(al_len(Hs), 128, 7), Acc)];
+        false -> [S | al_cons(acr_h2_hpack_int_encode(al_len(S), 0, 7), Acc)]
     end.
 
 %% Encode header list sequentially, threading updated HpackCtx.
@@ -1910,12 +1797,13 @@ hpack_encode_loop(Ctx, Hdrs, UseHuffman, Acc) ->
                 true -> Wire = acr_h2_hpack_int_encode(Idx, 128, 7),
                 hpack_encode_loop(Ctx, al_cdr(Hdrs), UseHuffman, al_cons(Wire, Acc));
                 false -> case (Idx > 0) of
-                    true -> Wire_1 = (acr_h2_hpack_int_encode(Idx, 64, 6) ++ hpack_encode_str(Ht, Val, UseHuffman)),
+                    true -> Chunks = hpack_encode_str(Ht, Val, UseHuffman, al_cons(acr_h2_hpack_int_encode(Idx, 64, 6), Acc)),
                     Ctx1 = hpack_insert(Ctx, Name, Val),
-                    hpack_encode_loop(Ctx1, al_cdr(Hdrs), UseHuffman, al_cons(Wire_1, Acc));
-                    false -> Wire_2 = (bytes_byte(64) ++ hpack_encode_str(Ht, Name, UseHuffman) ++ hpack_encode_str(Ht, Val, UseHuffman)),
+                    hpack_encode_loop(Ctx1, al_cdr(Hdrs), UseHuffman, Chunks);
+                    false -> NameChunks = hpack_encode_str(Ht, Name, UseHuffman, al_cons(bytes_byte(64), Acc)),
+                    Chunks_1 = hpack_encode_str(Ht, Val, UseHuffman, NameChunks),
                     Ctx1_1 = hpack_insert(Ctx, Name, Val),
-                    hpack_encode_loop(Ctx1_1, al_cdr(Hdrs), UseHuffman, al_cons(Wire_2, Acc))
+                    hpack_encode_loop(Ctx1_1, al_cdr(Hdrs), UseHuffman, Chunks_1)
                 end
             end
     end.
@@ -1933,7 +1821,8 @@ acr_h2_hpack_encode(Ctx, Headers, UseHuffman) ->
                 hpackctx_max_size(Ctx),
                 hpackctx_proto_max_size(Ctx),
                 hpackctx_huff(Ctx),
-                -1
+                -1,
+                hpackctx_static_names(Ctx)
             ),
             hpack_encode_loop(Ctx1, Headers, UseHuffman, [acr_h2_hpack_int_encode(Pend, 32, 5)])
     end.
@@ -2227,25 +2116,58 @@ transport_write_all(Tr, Data, TimeoutMs) ->
             end
     end.
 
-%% Read exact byte count need from tr starting with buffered bytes buf.
+%% Gather short transport reads without recopying the accumulated prefix on every read.
+% local
+% !caps: (!io !actors)
+% -spec transport_read_more(h2transport(), integer(), integer(), list(string())) -> h2exactres().
+transport_read_more(Tr, Rem, TimeoutMs, Chunks) ->
+    Chunk = transport_read(Tr, fx_max(4096, Rem), TimeoutMs),
+    case (Chunk =:= nil orelse Chunk =:= []) of
+        true -> {h2exacteof};
+        false ->
+            N = al_len(Chunk),
+            case (N =:= 0) of
+                true -> {h2exacteof};
+                false -> case (N < Rem) of
+                    true -> transport_read_more(Tr, al_wrap((Rem - N)), TimeoutMs, al_cons(Chunk, Chunks));
+                    false -> Last = case (N =:= Rem) of
+                        true -> Chunk;
+                        false -> al_sub(Chunk, 0, Rem)
+                    end,
+                    {h2exactok, case (Chunks =:= nil orelse Chunks =:= []) of
+    true -> Last;
+    false -> bytes_concat(lists:reverse(al_cons(Last, Chunks)))
+end, case (N =:= Rem) of
+    true -> "";
+    false -> al_sub(Chunk, Rem, N)
+end}
+                end
+            end
+    end.
+
+%% Read exactly need bytes, keeping any overread separate from the concatenated payload.
 % local
 % !caps: (!io !actors)
 % -spec transport_read_exact(h2transport(), string(), integer(), integer()) -> h2exactres().
 transport_read_exact(Tr, Buf, Need, TimeoutMs) ->
     Blen = al_len(Buf),
-    case (Blen >= Need) of
-        true ->
-            {h2exactok, al_sub(Buf, 0, Need), case (Blen =:= Need) of
-    true -> "";
-    false -> al_sub(Buf, Need, Blen)
-end};
-        false ->
-            Ask = fx_max(4096, al_wrap((Need - Blen))),
-            Chunk = transport_read(Tr, Ask, TimeoutMs),
-            case ((Chunk =:= nil orelse Chunk =:= []) orelse (al_len(Chunk) =:= 0)) of
-                true -> {h2exacteof};
-                false -> transport_read_exact(Tr, (Buf ++ Chunk), Need, TimeoutMs)
+    case (Need =:= 0) of
+        true -> {h2exactok, "", Buf};
+        false -> case (Blen =:= Need) of
+            true -> {h2exactok, Buf, ""};
+            false -> case (Blen > Need) of
+                true -> {h2exactok, al_sub(Buf, 0, Need), al_sub(Buf, Need, Blen)};
+                false -> transport_read_more(
+                    Tr,
+                    al_wrap((Need - Blen)),
+                    TimeoutMs,
+                    case (Blen =:= 0) of
+                        true -> nil;
+                        false -> [Buf]
+                    end
+                )
             end
+        end
     end.
 
 %% Build a typed HTTP/2 response map with :status, :headers, and :body.

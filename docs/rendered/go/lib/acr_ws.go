@@ -1092,7 +1092,11 @@ func readExactMore(fd int64, want int64, got int64, timeoutMs int64, chunks []st
 	if (got >= want) {
 		joined := bytesConcat(reverse(chunks))
 		jlen := alLen(joined)
-		return WsExactOk{Data: alSub(joined, 0, want), Rest: func() any { if (jlen == want) { return "" }; return alSub(joined, want, jlen) }()}
+		if (jlen == want) {
+			return WsExactOk{Data: joined, Rest: ""}
+		} else {
+			return WsExactOk{Data: alSub(joined, 0, want), Rest: alSub(joined, want, jlen)}
+		}
 	} else {
 		rem := alWrap((want - got))
 		ask := func() any {
@@ -1147,18 +1151,19 @@ func tcpWriteAll(fd int64, data string, timeoutMs int64) bool {
 
 // Prepend the last few non-word-aligned payload bytes (payload byte i at data[base + i]) in wire order.
 // local
-func xorMaskTail(data string, base int64, end int64, stop int64, mask4 string, acc []string) []string {
+func xorMaskTail(data string, base int64, end int64, stop int64, maskU32 int64, acc []string) []string {
 	if (end == stop) {
 		return acc
 	} else {
 		i := alWrap((end - 1))
+		k := (alShr(maskU32, alWrap(alShl((i & 3), 3))) & 255)
 		return xorMaskTail(
 			data,
 			base,
 			i,
 			stop,
-			mask4,
-			alCons(bytesByte((alAt(data, alWrap((base + i))) ^ alAt(mask4, (i & 3)))), acc),
+			maskU32,
+			alCons(bytesByte((alAt(data, alWrap((base + i))) ^ k)), acc),
 		)
 	}
 }
@@ -1180,28 +1185,18 @@ func xorMaskWords(data string, base int64, end int64, maskU32 int64, acc []strin
 // RFC 6455 XOR masking/unmasking of the n bytes data[base..base+n) with a 4-byte key, as a wire-order chunk
 // list (masking is relative to the payload start, so base only selects where the payload lies).
 // local
-func wsXorMaskChunks(data string, base int64, n int64, mask4 string) []string {
+func wsXorMaskChunks(data string, base int64, n int64, maskU32 int64) []string {
 	aligned := (n & -8)
-	if (n == 0) {
-		return nil
-	} else {
-		return xorMaskWords(
-			data,
-			base,
-			aligned,
-			bytesU32At(mask4, 0),
-			xorMaskTail(data, base, n, aligned, mask4, nil),
-		)
-	}
+	return xorMaskWords(data, base, aligned, maskU32, xorMaskTail(data, base, n, aligned, maskU32, nil))
 }
 
-// Apply RFC 6455 XOR masking/unmasking to data with a 4-byte key, preserving all binary values.
+// Unmask the payload directly from its enclosing buffer, with the key at mask-off.
 // local
-func wsXorMask(data string, mask4 string) string {
-	if (alLen(data) == 0) {
+func wsUnmask(buf string, base int64, n int64, maskOff int64) string {
+	if (n == 0) {
 		return ""
 	} else {
-		return bytesConcat(wsXorMaskChunks(data, 0, alLen(data), mask4))
+		return bytesConcat(wsXorMaskChunks(buf, base, n, bytesU32At(buf, maskOff)))
 	}
 }
 
@@ -1224,7 +1219,7 @@ func encodeWsFrame(opcode int64, fin bool, maskedP bool, mask4 string, payload s
 	b0 := (func() any { if alTruthy(fin) { return 128 }; return 0 }() | (opcode & 15))
 	plen := alLen(payload)
 	if alTruthy(maskedP) {
-		return bytesConcat(alCons(bytesByte(b0), alCons(wsLenHdr(plen, 128), alCons(mask4, wsXorMaskChunks(payload, 0, plen, mask4)))))
+		return bytesConcat(alCons(bytesByte(b0), alCons(wsLenHdr(plen, 128), alCons(mask4, wsXorMaskChunks(payload, 0, plen, bytesU32At(mask4, 0))))))
 	} else {
 		return alCat(bytesByte(b0), wsLenHdr(plen, 0), payload)
 	}
@@ -1241,6 +1236,8 @@ func utf8ContP(b int64) bool {
 func wsValidUtf8Loop(s string, i int64, n int64) bool {
 	if (i >= n) {
 		return true
+	} else if ((alWrap((n - i)) >= 4) && ((bytesU32At(s, i) & 2155905152) == 0)) {
+		return wsValidUtf8Loop(s, alWrap((i + 4)), n)
 	} else {
 		b0 := alAt(s, i)
 		if (b0 <= 127) {
@@ -1379,23 +1376,35 @@ func wsValidCloseCodeP(code int64) bool {
 // !caps: !io
 func readFramePayload(fd int64, buf string, fin bool, rsv int64, opcode int64, masked bool, plen int64, timeoutMs int64) WsFrameRes {
 	if alTruthy(masked) {
-		__xar_m := readExactBuf(fd, buf, 4, timeoutMs)
-		if __xar_v, ok := __xar_m.(WsExactOk); ok {
-			mask4 := __xar_v.Data
-			_ = mask4
-			buf1 := __xar_v.Rest
-			_ = buf1
-			__xar_m_2 := readExactBuf(fd, buf1, plen, timeoutMs)
-			if __xar_v_2, ok := __xar_m_2.(WsExactOk); ok {
-				raw := __xar_v_2.Data
-				_ = raw
-				buf2 := __xar_v_2.Rest
-				_ = buf2
-				return WsFrameOk{Fin: fin, Rsv: rsv, Opcode: opcode, Masked: true, Payload: wsXorMask(raw, mask4), NextBuf: buf2}
+		if (plen <= 1152921504606846971) {
+			__xar_m := readExactBuf(fd, buf, alWrap((4 + plen)), timeoutMs)
+			if __xar_v, ok := __xar_m.(WsExactOk); ok {
+				wire := __xar_v.Data
+				_ = wire
+				rest := __xar_v.Rest
+				_ = rest
+				return WsFrameOk{Fin: fin, Rsv: rsv, Opcode: opcode, Masked: true, Payload: wsUnmask(wire, 4, plen, 0), NextBuf: rest}
+			}
+			return WsFrameEof{}
+		} else {
+			__xar_m := readExactBuf(fd, buf, 4, timeoutMs)
+			if __xar_v, ok := __xar_m.(WsExactOk); ok {
+				key := __xar_v.Data
+				_ = key
+				rest := __xar_v.Rest
+				_ = rest
+				__xar_m_2 := readExactBuf(fd, rest, plen, timeoutMs)
+				if __xar_v_2, ok := __xar_m_2.(WsExactOk); ok {
+					wire := __xar_v_2.Data
+					_ = wire
+					rest1 := __xar_v_2.Rest
+					_ = rest1
+					return WsFrameOk{Fin: fin, Rsv: rsv, Opcode: opcode, Masked: true, Payload: bytesConcat(wsXorMaskChunks(wire, 0, plen, bytesU32At(key, 0))), NextBuf: rest1}
+				}
+				return WsFrameEof{}
 			}
 			return WsFrameEof{}
 		}
-		return WsFrameEof{}
 	} else {
 		__xar_m := readExactBuf(fd, buf, plen, timeoutMs)
 		if __xar_v, ok := __xar_m.(WsExactOk); ok {
@@ -1488,7 +1497,7 @@ func readFrameFast(buf string, isClient bool, maxFrameBytes int64) *WsFrameRes {
 					if (plen == 0) {
 						return ""
 					} else if alTruthy(masked) {
-						return bytesConcat(wsXorMaskChunks(buf, start, plen, alSub(buf, hdr, start)))
+						return wsUnmask(buf, start, plen, hdr)
 					} else {
 						return alSub(buf, start, end)
 					}
@@ -3127,8 +3136,7 @@ func wssParseBody(buf string, off int64, n int64, fin bool, opcode int64, masked
 		return WssParseNeed{Need: total}
 	} else {
 		pstart := alWrap((off + alWrap((hlen + mlen))))
-		raw := alSub(buf, pstart, alWrap((pstart + plen)))
-		return WssParseFrame{Fin: fin, Opcode: opcode, Payload: func() any { if alTruthy(masked) { return wsXorMask(raw, alSub(buf, alWrap((off + hlen)), alWrap((off + alWrap((hlen + 4)))))) }; return raw }(), Used: total}
+		return WssParseFrame{Fin: fin, Opcode: opcode, Payload: func() any { if alTruthy(masked) { return wsUnmask(buf, pstart, plen, alWrap((off + hlen))) }; return alSub(buf, pstart, alWrap((pstart + plen))) }(), Used: total}
 	}
 }
 

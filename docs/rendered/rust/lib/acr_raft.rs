@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 112 fns, 14 structs | 55 effectful]
+// [Alien pure view (rust) | 114 fns, 14 structs | 56 effectful]
 // effects: spawn=3
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -177,7 +177,7 @@ pub mod acr_raft {
         RaftNodeRt { st, n, router, votes, leader_hint, round, acked, pend_w, pend_r, down, idle, ticker }
     }
 
-    /// Transport router state: replica pids, partition labels, liveness, discovery table, and chaos.
+    /// Transport router state: replica pids, partition labels, liveness, discovery table, cached leader, and chaos.
     pub struct RaftRouterSt {
         pub n: i64,
         pub nodes: HashMap<i64, Pid<RaftNodeMsg>>,
@@ -185,6 +185,7 @@ pub mod acr_raft {
         pub alive: HashMap<i64, bool>,
         pub terms: HashMap<i64, i64>,
         pub roles: HashMap<i64, Symbol>,
+        pub cached_leader: i64,
         pub next_ref: i64,
         pub drop_every: i64,
         pub dup_every: i64,
@@ -193,11 +194,14 @@ pub mod acr_raft {
         pub held_from: i64,
         pub held_to: i64,
         pub held: Option<RaftRpc>,
-        pub stats: HashMap<i64, i64>,
+        pub stat_fwd: i64,
+        pub stat_drop: i64,
+        pub stat_dup: i64,
+        pub stat_reord: i64,
     }
 
-    pub fn make_raftrouterst(n: i64, nodes: HashMap<i64, Pid<RaftNodeMsg>>, groups: HashMap<i64, i64>, alive: HashMap<i64, bool>, terms: HashMap<i64, i64>, roles: HashMap<i64, Symbol>, next_ref: i64, drop_every: i64, dup_every: i64, reorder_every: i64, counter: i64, held_from: i64, held_to: i64, held: Option<RaftRpc>, stats: HashMap<i64, i64>) -> RaftRouterSt {
-        RaftRouterSt { n, nodes, groups, alive, terms, roles, next_ref, drop_every, dup_every, reorder_every, counter, held_from, held_to, held, stats }
+    pub fn make_raftrouterst(n: i64, nodes: HashMap<i64, Pid<RaftNodeMsg>>, groups: HashMap<i64, i64>, alive: HashMap<i64, bool>, terms: HashMap<i64, i64>, roles: HashMap<i64, Symbol>, cached_leader: i64, next_ref: i64, drop_every: i64, dup_every: i64, reorder_every: i64, counter: i64, held_from: i64, held_to: i64, held: Option<RaftRpc>, stat_fwd: i64, stat_drop: i64, stat_dup: i64, stat_reord: i64) -> RaftRouterSt {
+        RaftRouterSt { n, nodes, groups, alive, terms, roles, cached_leader, next_ref, drop_every, dup_every, reorder_every, counter, held_from, held_to, held, stat_fwd, stat_drop, stat_dup, stat_reord }
     }
 
     /// Logical clock period in milliseconds: one heartbeat per tick on leaders.
@@ -278,6 +282,16 @@ pub mod acr_raft {
     /// Return every retained entry of a replica as a chronological list (tests and inspection).
     pub fn raft_log_entries(st: RaftNodeState) -> Vec<RaftLogEntry> {
         log_range(raftnodestate_log(st), al_wrap((raftnodestate_snapshot_index(st) + 1)), raftnodestate_last_index(st), None)
+    }
+
+    /// Copy retained entries in [from, to] into a fresh indexed map (faster than dropping a large prefix).
+    // local
+    fn log_copy_range(src: HashMap<i64, RaftLogEntry>, from: i64, to: i64, acc: HashMap<i64, RaftLogEntry>) -> HashMap<i64, RaftLogEntry> {
+        if (from > to) {
+            acc
+        } else {
+            log_copy_range(src, al_wrap((from + 1)), to, (if src.contains_key(from) { map_put(acc, from, src.get(from)) } else { acc }))
+        }
     }
 
     /// Remove every entry with index in [from, to] from the indexed log.
@@ -493,48 +507,41 @@ pub mod acr_raft {
         raft_client_append(st1, vec![sym("noop"), "", "", ""])
     }
 
-    /// Merge AppendEntries entries: skip snapshot-covered or matching entries, truncate only at the
-    /// first term conflict, and refuse (nil) to overwrite a committed index or open a gap.
+    /// Single-pass contiguity check + conflict-only merge + entry count; returns (cons merged last-new)
+    /// or nil if entries are non-contiguous, open a gap, or conflict with a committed/snapshot index.
     // local
-    fn merge_entries(st: RaftNodeState, entries: Vec<RaftLogEntry>) -> Option<RaftNodeState> {
+    fn merge_contiguous(st: RaftNodeState, entries: Vec<RaftLogEntry>, expected_index: i64) -> Option<(RaftNodeState, i64)> {
         if entries.is_none() {
-            st
+            cons(st, al_wrap((expected_index - 1)))
         } else {
             let e = head(entries);
             let i = raftlogentry_index(e);
-            let snap = raftnodestate_snapshot_index(st);
-            let last = raftnodestate_last_index(st);
-            if (i < snap) {
-                merge_entries(st, tail(entries))
-            } else if (i == snap) {
-                if (raftlogentry_term(e) == raftnodestate_snapshot_term(st)) {
-                    merge_entries(st, tail(entries))
-                } else {
-                    None
-                }
-            } else if (i > al_wrap((last + 1))) {
-                None
-            } else if (i == al_wrap((last + 1))) {
-                merge_entries(st_append(st, e), tail(entries))
-            } else if (raft_term_at(st, i) == raftlogentry_term(e)) {
-                merge_entries(st, tail(entries))
-            } else if (i <= raftnodestate_commit_index(st)) {
+            if (!(i == expected_index)) {
                 None
             } else {
-                merge_entries(st_append(st_truncate_after(st, al_wrap((i - 1))), e), tail(entries))
+                let snap = raftnodestate_snapshot_index(st);
+                let last = raftnodestate_last_index(st);
+                let next_exp = al_wrap((expected_index + 1));
+                if (i < snap) {
+                    merge_contiguous(st, tail(entries), next_exp)
+                } else if (i == snap) {
+                    if (raftlogentry_term(e) == raftnodestate_snapshot_term(st)) {
+                        merge_contiguous(st, tail(entries), next_exp)
+                    } else {
+                        None
+                    }
+                } else if (i > al_wrap((last + 1))) {
+                    None
+                } else if (i == al_wrap((last + 1))) {
+                    merge_contiguous(st_append(st, e), tail(entries), next_exp)
+                } else if (raft_term_at(st, i) == raftlogentry_term(e)) {
+                    merge_contiguous(st, tail(entries), next_exp)
+                } else if (i <= raftnodestate_commit_index(st)) {
+                    None
+                } else {
+                    merge_contiguous(st_append(st_truncate_after(st, al_wrap((i - 1))), e), tail(entries), next_exp)
+                }
             }
-        }
-    }
-
-    /// Verify incoming entries are strictly consecutive starting at expected-index.
-    // local
-    fn entries_contiguous(entries: Vec<RaftLogEntry>, expected_index: i64) -> bool {
-        if entries.is_none() {
-            true
-        } else if (raftlogentry_index(head(entries)) == expected_index) {
-            entries_contiguous(tail(entries), al_wrap((expected_index + 1)))
-        } else {
-            None
         }
     }
 
@@ -545,21 +552,42 @@ pub mod acr_raft {
             cons(st, None)
         } else {
             let st1 = become_follower(step_down_if_higher(st, term));
-            if ((prev_index < 0) || (!(al_truthy(entries_contiguous(entries, al_wrap((prev_index + 1))))))) {
+            if (prev_index < 0) {
                 cons(st1, None)
             } else if ((prev_index >= raftnodestate_snapshot_index(st1)) &&
                 (!(raft_term_at(st1, prev_index) == prev_term))) {
                 cons(st1, None)
+            } else if entries.is_none() {
+                let old_commit = raftnodestate_commit_index(st1);
+                let cand = (if (leader_commit < prev_index) { leader_commit } else { prev_index });
+                let new_commit = (if (cand > old_commit) { cand } else { old_commit });
+                if (new_commit > old_commit) {
+                    cons(raft_apply_committed(raftnodestate_with_commit_index(st1, new_commit)), true)
+                } else {
+                    cons(
+                        (if (old_commit > raftnodestate_last_applied(st1)) { raft_apply_committed(st1) } else { st1 }),
+                        true
+                    )
+                }
             } else {
-                let merged = merge_entries(st1, entries);
-                if merged.is_none() {
+                let res = merge_contiguous(st1, entries, al_wrap((prev_index + 1)));
+                if res.is_none() {
                     cons(st1, None)
                 } else {
-                    let last_new = al_wrap((prev_index + entries.len()));
+                    let merged = head(res);
+                    let last_new = tail(res);
                     let old_commit = raftnodestate_commit_index(merged);
                     let cand = (if (leader_commit < last_new) { leader_commit } else { last_new });
                     let new_commit = (if (cand > old_commit) { cand } else { old_commit });
-                    cons(raft_apply_committed(raftnodestate_with_commit_index(merged, new_commit)), true)
+                    let st2 = if (new_commit > old_commit) {
+                        raftnodestate_with_commit_index(merged, new_commit)
+                    } else {
+                        merged
+                    };
+                    cons(
+                        (if (new_commit > raftnodestate_last_applied(st2)) { raft_apply_committed(st2) } else { st2 }),
+                        true
+                    )
                 }
             }
         }
@@ -576,8 +604,8 @@ pub mod acr_raft {
         }
     }
 
-    /// Scan current-term entries downward for the highest majority-replicated index (Figure 8);
-    /// entries from older terms are never committed by counting replicas.
+    /// Scan current-term entries downward from start-idx for the highest majority-replicated index
+    /// (Figure 8); entries from older terms are never committed by counting replicas.
     // local
     fn find_figure8_commit(st: RaftNodeState, n: i64, cur_term: i64, cur_commit: i64, idx: i64) -> i64 {
         if (idx <= cur_commit) {
@@ -591,20 +619,26 @@ pub mod acr_raft {
         }
     }
 
-    /// Raise a leader's commit-index under the Figure 8 rule without applying entries.
+    /// Raise a leader's commit-index under Figure 8 scanning downward from start-idx.
     // local
-    fn advance_commit_index(st: RaftNodeState, n: i64) -> RaftNodeState {
-        if (!(al_eq(raftnodestate_role(st), sym("leader")))) {
+    fn advance_commit_from(st: RaftNodeState, n: i64, start_idx: i64) -> RaftNodeState {
+        let cur_commit = raftnodestate_commit_index(st);
+        if ((!(al_eq(raftnodestate_role(st), sym("leader")))) || (start_idx <= cur_commit)) {
             st
         } else {
-            let cur_commit = raftnodestate_commit_index(st);
-            let best = find_figure8_commit(st, n, raftnodestate_term(st), cur_commit, raftnodestate_last_index(st));
+            let best = find_figure8_commit(st, n, raftnodestate_term(st), cur_commit, start_idx);
             if (best > cur_commit) {
                 raftnodestate_with_commit_index(st, best)
             } else {
                 st
             }
         }
+    }
+
+    /// Raise a leader's commit-index under the Figure 8 rule without applying entries.
+    // local
+    fn advance_commit_index(st: RaftNodeState, n: i64) -> RaftNodeState {
+        advance_commit_from(st, n, raftnodestate_last_index(st))
     }
 
     /// Advance leader commit-index strictly under Raft's Figure 8 rule and apply committed entries.
@@ -628,13 +662,18 @@ pub mod acr_raft {
             } else {
                 new_match
             };
-            advance_commit_index(raftnodestate_with_match_index(
+            let st1 = raftnodestate_with_match_index(
                 raftnodestate_with_next_index(
                     st,
                     map_put(raftnodestate_next_index(st), peer, al_wrap((capped + 1)))
                 ),
                 map_put(raftnodestate_match_index(st), peer, capped)
-            ), n)
+            );
+            if ((capped > old_match) && (capped > raftnodestate_commit_index(st1))) {
+                advance_commit_from(st1, n, capped)
+            } else {
+                st1
+            }
         } else {
             let old_next = al_map_get_or(raftnodestate_next_index(st), peer, al_wrap((raftnodestate_last_index(st) + 1)));
             let floor = al_wrap((al_map_get_or(raftnodestate_match_index(st), peer, 0) + 1));
@@ -666,7 +705,11 @@ pub mod acr_raft {
             } else {
                 let same_entry = (raft_term_at(st1, last_included_index) == last_included_term);
                 let new_log = if al_truthy(same_entry) {
-                    log_drop_range(raftnodestate_log(st1), al_wrap((raftnodestate_snapshot_index(st1) + 1)), last_included_index)
+                    if (last_included_index == raftnodestate_last_index(st1)) {
+                        Map::new()
+                    } else {
+                        log_drop_range(raftnodestate_log(st1), al_wrap((raftnodestate_snapshot_index(st1) + 1)), last_included_index)
+                    }
                 } else {
                     Map::new()
                 };
@@ -709,14 +752,21 @@ pub mod acr_raft {
             st
         } else {
             let old_match = al_map_get_or(raftnodestate_match_index(st), peer, 0);
-            let new_match = (if (snap_index > old_match) { snap_index } else { old_match });
-            advance_commit_index(raftnodestate_with_match_index(
+            let last_idx = raftnodestate_last_index(st);
+            let raw_match = (if (snap_index > old_match) { snap_index } else { old_match });
+            let capped = (if (raw_match < last_idx) { raw_match } else { last_idx });
+            let st1 = raftnodestate_with_match_index(
                 raftnodestate_with_next_index(
                     st,
-                    map_put(raftnodestate_next_index(st), peer, al_wrap((new_match + 1)))
+                    map_put(raftnodestate_next_index(st), peer, al_wrap((capped + 1)))
                 ),
-                map_put(raftnodestate_match_index(st), peer, new_match)
-            ), n)
+                map_put(raftnodestate_match_index(st), peer, capped)
+            );
+            if ((capped > old_match) && (capped > raftnodestate_commit_index(st1))) {
+                advance_commit_from(st1, n, capped)
+            } else {
+                st1
+            }
         }
     }
 
@@ -726,20 +776,24 @@ pub mod acr_raft {
     }
 
     /// Compact applied entries up to last-applied into a snapshot, preserving the unapplied suffix.
+    /// O(1) when all retained entries are compacted, or O(min(prefix, suffix)) otherwise.
     pub fn raft_compact_log(st: RaftNodeState) -> RaftNodeState {
-        let st1 = raft_apply_committed(st);
+        let st1 = if (raftnodestate_commit_index(st) > raftnodestate_last_applied(st)) {
+            raft_apply_committed(st)
+        } else {
+            st
+        };
         let idx = raftnodestate_last_applied(st1);
         let snap = raftnodestate_snapshot_index(st1);
         let tm = raft_term_at(st1, idx);
         if ((idx <= snap) || (tm < 0)) {
             st1
         } else {
+            let last = raftnodestate_last_index(st1);
+            let new_log = (if (idx == last) { Map::new() } else { (if (al_wrap((last - idx)) < al_wrap((idx - snap))) { log_copy_range(raftnodestate_log(st1), al_wrap((idx + 1)), last, Map::new()) } else { log_drop_range(raftnodestate_log(st1), al_wrap((snap + 1)), idx) }) });
             raftnodestate_with_snapshot_kv(
                 raftnodestate_with_snapshot_term(
-                    raftnodestate_with_snapshot_index(
-                        raftnodestate_with_log(st1, log_drop_range(raftnodestate_log(st1), al_wrap((snap + 1)), idx)),
-                        idx
-                    ),
+                    raftnodestate_with_snapshot_index(raftnodestate_with_log(st1, new_log), idx),
                     tm
                 ),
                 raftnodestate_kv(st1)
@@ -820,19 +874,69 @@ pub mod acr_raft {
         }
     }
 
-    /// Send every peer the replication RPC it is owed in the current round.
+    /// Send every peer the replication RPC it is owed, sharing a prebuilt RPC for peers at fast-ni.
     // local
     // !caps: !actors
-    fn broadcast_append(rt: RaftNodeRt, peer: i64) -> bool {
+    fn broadcast_append_fast(rt: RaftNodeRt, peer: i64, fast_ni: i64, fast_rpc: Option<RaftRpc>) -> bool {
         let st = raftnodert_st(rt);
         if (peer >= raftnodert_n(rt)) {
             true
         } else if (peer == raftnodestate_id(st)) {
-            broadcast_append(rt, al_wrap((peer + 1)))
+            broadcast_append_fast(rt, al_wrap((peer + 1)), fast_ni, fast_rpc)
         } else {
-            rt_send(rt, peer, replicate_rpc(st, peer, raftnodert_round(rt)));
-            broadcast_append(rt, al_wrap((peer + 1)))
+            let last = raftnodestate_last_index(st);
+            let raw_ni = al_map_get_or(raftnodestate_next_index(st), peer, al_wrap((last + 1)));
+            let ni = (if (raw_ni > al_wrap((last + 1))) { al_wrap((last + 1)) } else { raw_ni });
+            let rpc = if ((!fast_rpc.is_none()) && (ni == fast_ni)) {
+                fast_rpc
+            } else {
+                replicate_rpc(st, peer, raftnodert_round(rt))
+            };
+            rt_send(rt, peer, rpc);
+            broadcast_append_fast(rt, al_wrap((peer + 1)), fast_ni, fast_rpc)
         }
+    }
+
+    /// Send every peer the replication RPC it is owed in the current round, prebuilding the common
+    /// caught-up RPC once (heartbeat or single new entry) to avoid per-peer log-range allocations.
+    // local
+    // !caps: !actors
+    fn broadcast_append(rt: RaftNodeRt, peer: i64) -> bool {
+        let st = raftnodert_st(rt);
+        let last = raftnodestate_last_index(st);
+        let snap = raftnodestate_snapshot_index(st);
+        let round = raftnodert_round(rt);
+        let fast_ni = (if (last > snap) { last } else { al_wrap((last + 1)) });
+        let fast_rpc = if (last > snap) {
+            {
+                let prev = al_wrap((last - 1));
+                acr_raft::RaftRpc::RpcAppendReq(
+                    raftnodestate_term(st),
+                    prev,
+                    raft_term_at(st, prev),
+                    {
+                        let m = raftnodestate_log(st);
+                        if m.contains_key(last) {
+                            vec![m.get(last)]
+                        } else {
+                            None
+                        }
+                    },
+                    raftnodestate_commit_index(st),
+                    round
+                )
+            }
+        } else {
+            acr_raft::RaftRpc::RpcAppendReq(
+                raftnodestate_term(st),
+                last,
+                raftnodestate_last_term(st),
+                None,
+                raftnodestate_commit_index(st),
+                round
+            )
+        };
+        broadcast_append_fast(rt, peer, fast_ni, fast_rpc)
     }
 
     /// Send RequestVote for the candidate's current term to every peer.
@@ -1163,24 +1267,27 @@ pub mod acr_raft {
         true
     }
 
-    /// After each event: commit and apply, answer or fail pending client calls, auto-compact, and
-    /// announce term/role changes.
+    /// After each event: commit (for 1-node clusters), apply newly committed entries, answer or fail
+    /// pending client calls, auto-compact, and announce term/role changes.
     // local
     // !caps: !actors
     fn node_progress(old: RaftNodeState, rt: RaftNodeRt) -> RaftNodeRt {
-        let st = advance_commit_index(raftnodert_st(rt), raftnodert_n(rt));
-        let ap = apply_collect(st, None);
-        let rt1 = answer_writes(raftnodert_with_st(rt, head(ap)), tail(ap));
+        let st0 = raftnodert_st(rt);
+        let st = (if (raftnodert_n(rt) == 1) { advance_commit_index(st0, 1) } else { st0 });
+        let rt1 = (if (raftnodestate_commit_index(st) > raftnodestate_last_applied(st)) { {
+            let ap = apply_collect(st, None);
+            answer_writes(raftnodert_with_st(rt, head(ap)), tail(ap))
+        } } else { (if al_eq(st, st0) { rt } else { raftnodert_with_st(rt, st) }) });
         let leader = al_eq(raftnodestate_role(raftnodert_st(rt1)), sym("leader"));
-        let rt2 = if al_truthy(leader) {
-            answer_reads(rt1, raftnodert_pend_r(rt1), None)
+        let rt2 = (if al_truthy(leader) { if raftnodert_pend_r(rt1).is_none() {
+            rt1
         } else {
-            {
-                fail_writes(map_keys(raftnodert_pend_w(rt1)), raftnodert_pend_w(rt1));
-                fail_reads(raftnodert_pend_r(rt1));
-                raftnodert_with_pend_r(raftnodert_with_pend_w(rt1, Map::new()), None)
-            }
-        };
+            answer_reads(rt1, raftnodert_pend_r(rt1), None)
+        } } else { (if ((raftnodert_pend_w(rt1).len() == 0) && raftnodert_pend_r(rt1).is_none()) { rt1 } else { {
+            fail_writes(map_keys(raftnodert_pend_w(rt1)), raftnodert_pend_w(rt1));
+            fail_reads(raftnodert_pend_r(rt1));
+            raftnodert_with_pend_r(raftnodert_with_pend_w(rt1, Map::new()), None)
+        } }) });
         let st2 = raftnodert_st(rt2);
         let rt3 = if (al_wrap((raftnodestate_last_applied(st2) - raftnodestate_snapshot_index(st2))) >= compact_threshold()) {
             raftnodert_with_st(rt2, raft_compact_log(st2))
@@ -1476,6 +1583,12 @@ pub mod acr_raft {
         }
     }
 
+    /// Recompute and cache the discovered majority-backed leader id after topology/role changes.
+    // local
+    fn router_refresh_leader(rs: RaftRouterSt) -> RaftRouterSt {
+        raftrouterst_with_cached_leader(rs, router_best_leader(rs, 0, -1, -1))
+    }
+
     /// Deliver one RPC to a node when the link is currently up.
     // local
     // !caps: !actors
@@ -1486,13 +1599,6 @@ pub mod acr_raft {
         } else {
             None
         }
-    }
-
-    /// Bump one chaos statistic slot (0 forwarded, 1 dropped, 2 duplicated, 3 reordered).
-    // local
-    fn bump_stat(rs: RaftRouterSt, slot: i64) -> RaftRouterSt {
-        let s = raftrouterst_stats(rs);
-        raftrouterst_with_stats(rs, map_put(s, slot, al_wrap((al_map_get_or(s, slot, 0) + 1))))
     }
 
     /// Return true when a chaos period is enabled and divides the message counter.
@@ -1515,28 +1621,47 @@ pub mod acr_raft {
     }
 
     /// Forward one peer RPC, applying partitions, liveness, and deterministic drop/dup/reorder chaos.
+    /// Fast-paths the common zero-chaos case without modulo arithmetic or HAMT stat updates.
     // local
     // !caps: !actors
     fn router_forward(rs: RaftRouterSt, from: i64, to: i64, rpc: RaftRpc) -> RaftRouterSt {
         if (!(al_truthy(router_link_p(rs, from, to)))) {
-            bump_stat(rs, 1)
+            raftrouterst_with_stat_drop(rs, al_wrap((raftrouterst_stat_drop(rs) + 1)))
+        } else if ((raftrouterst_drop_every(rs) == 0) &&
+            (raftrouterst_dup_every(rs) == 0) &&
+            (raftrouterst_reorder_every(rs) == 0) &&
+            raftrouterst_held(rs).is_none()) {
+            send(raftrouterst_nodes(rs).get(to), acr_raft::RaftNodeMsg::NodeRpc(from, rpc));
+            raftrouterst_with_stat_fwd(
+                raftrouterst_with_counter(rs, al_wrap((raftrouterst_counter(rs) + 1))),
+                al_wrap((raftrouterst_stat_fwd(rs) + 1))
+            )
         } else {
             let c = al_wrap((raftrouterst_counter(rs) + 1));
             let rs1 = raftrouterst_with_counter(rs, c);
             if al_truthy(chaos_hit(raftrouterst_drop_every(rs1), c)) {
-                bump_stat(rs1, 1)
+                raftrouterst_with_stat_drop(rs1, al_wrap((raftrouterst_stat_drop(rs1) + 1)))
             } else if al_truthy(chaos_hit(raftrouterst_dup_every(rs1), c)) {
                 router_deliver(rs1, from, to, rpc);
                 router_deliver(rs1, from, to, rpc);
-                release_held(bump_stat(bump_stat(rs1, 0), 2))
+                release_held(raftrouterst_with_stat_dup(
+                    raftrouterst_with_stat_fwd(rs1, al_wrap((raftrouterst_stat_fwd(rs1) + 1))),
+                    al_wrap((raftrouterst_stat_dup(rs1) + 1))
+                ))
             } else if (al_truthy(chaos_hit(raftrouterst_reorder_every(rs1), c)) && raftrouterst_held(rs1).is_none()) {
                 raftrouterst_with_held(
-                    raftrouterst_with_held_to(raftrouterst_with_held_from(bump_stat(rs1, 3), from), to),
+                    raftrouterst_with_held_to(
+                        raftrouterst_with_held_from(
+                            raftrouterst_with_stat_reord(rs1, al_wrap((raftrouterst_stat_reord(rs1) + 1))),
+                            from
+                        ),
+                        to
+                    ),
                     rpc
                 )
             } else {
                 router_deliver(rs1, from, to, rpc);
-                release_held(bump_stat(rs1, 0))
+                release_held(raftrouterst_with_stat_fwd(rs1, al_wrap((raftrouterst_stat_fwd(rs1) + 1))))
             }
         }
     }
@@ -1596,10 +1721,10 @@ pub mod acr_raft {
                 router_loop(router_forward(rs, from, to, rpc))
             }
             acr_raft::RaftRouterMsg::RouterRole(id, term, role) => {
-                router_loop(raftrouterst_with_roles(
+                router_loop(router_refresh_leader(raftrouterst_with_roles(
                     raftrouterst_with_terms(rs, map_put(raftrouterst_terms(rs), id, term)),
                     map_put(raftrouterst_roles(rs), id, role)
-                ))
+                )))
             }
             acr_raft::RaftRouterMsg::RouterAttach(nodes) => {
                 router_loop(raftrouterst_with_nodes(rs, nodes))
@@ -1609,7 +1734,7 @@ pub mod acr_raft {
                 router_loop(raftrouterst_with_next_ref(rs, al_wrap((raftrouterst_next_ref(rs) + 1))))
             }
             acr_raft::RaftRouterMsg::RouterClient(reply_to, ref_, target, req) => {
-                let tgt = (if (target >= 0) { target } else { router_best_leader(rs, 0, -1, -1) });
+                let tgt = (if (target >= 0) { target } else { raftrouterst_cached_leader(rs) });
                 if al_truthy(router_alive_p(rs, tgt)) {
                     router_to_node(rs, tgt, acr_raft::RaftNodeMsg::NodeClient(reply_to, ref_, req), reply_to, ref_, acr_raft::RaftResult::ResNotLeader(-1));
                 } else {
@@ -1627,7 +1752,7 @@ pub mod acr_raft {
                     reply_to,
                     acr_raft::RaftReplyMsg::RaftReply(
                         ref_,
-                        acr_raft::RaftResult::ResLeader(router_best_leader(rs, 0, -1, -1))
+                        acr_raft::RaftResult::ResLeader(raftrouterst_cached_leader(rs))
                     )
                 );
                 router_loop(rs)
@@ -1636,11 +1761,11 @@ pub mod acr_raft {
                 let n = raftrouterst_n(rs);
                 let g = label_group(b, 1, label_group(a, 0, fill_groups(0, n, 2, Map::new()), n), n);
                 send(reply_to, acr_raft::RaftReplyMsg::RaftReply(ref_, acr_raft::RaftResult::ResBool(true)));
-                router_loop(raftrouterst_with_groups(rs, g))
+                router_loop(router_refresh_leader(raftrouterst_with_groups(rs, g)))
             }
             acr_raft::RaftRouterMsg::RouterHeal(reply_to, ref_) => {
                 send(reply_to, acr_raft::RaftReplyMsg::RaftReply(ref_, acr_raft::RaftResult::ResBool(true)));
-                router_loop(raftrouterst_with_groups(rs, fill_groups(0, raftrouterst_n(rs), 0, Map::new())))
+                router_loop(router_refresh_leader(raftrouterst_with_groups(rs, fill_groups(0, raftrouterst_n(rs), 0, Map::new()))))
             }
             acr_raft::RaftRouterMsg::RouterAlive(reply_to, ref_, id, alive) => {
                 if ((id >= 0) && (id < raftrouterst_n(rs)) && raftrouterst_nodes(rs).contains_key(id)) {
@@ -1653,14 +1778,14 @@ pub mod acr_raft {
                         }
                     );
                     send(reply_to, acr_raft::RaftReplyMsg::RaftReply(ref_, acr_raft::RaftResult::ResBool(true)));
-                    router_loop(raftrouterst_with_alive(rs, map_put(raftrouterst_alive(rs), id, alive)))
+                    router_loop(router_refresh_leader(raftrouterst_with_alive(rs, map_put(raftrouterst_alive(rs), id, alive))))
                 } else {
                     send(reply_to, acr_raft::RaftReplyMsg::RaftReply(ref_, acr_raft::RaftResult::ResBool(None)));
                     router_loop(rs)
                 }
             }
             acr_raft::RaftRouterMsg::RouterSnapshot(reply_to, ref_) => {
-                let lid = router_best_leader(rs, 0, -1, -1);
+                let lid = raftrouterst_cached_leader(rs);
                 router_to_node(rs, lid, acr_raft::RaftNodeMsg::NodeCompact(reply_to, ref_), reply_to, ref_, acr_raft::RaftResult::ResBool(None));
                 router_loop(rs)
             }
@@ -1674,16 +1799,15 @@ pub mod acr_raft {
                 router_loop(rs2)
             }
             acr_raft::RaftRouterMsg::RouterStats(reply_to, ref_) => {
-                let s = raftrouterst_stats(rs);
                 send(
                     reply_to,
                     acr_raft::RaftReplyMsg::RaftReply(
                         ref_,
                         acr_raft::RaftResult::ResStats(
-                            al_map_get_or(s, 0, 0),
-                            al_map_get_or(s, 1, 0),
-                            al_map_get_or(s, 2, 0),
-                            al_map_get_or(s, 3, 0)
+                            raftrouterst_stat_fwd(rs),
+                            raftrouterst_stat_drop(rs),
+                            raftrouterst_stat_dup(rs),
+                            raftrouterst_stat_reord(rs)
                         )
                     )
                 );
@@ -1707,6 +1831,7 @@ pub mod acr_raft {
             alive_all(0, n, Map::new()),
             Map::new(),
             Map::new(),
+            -1,
             1,
             0,
             0,
@@ -1715,7 +1840,10 @@ pub mod acr_raft {
             -1,
             -1,
             None,
-            Map::new()
+            0,
+            0,
+            0,
+            0
         )
     }
 

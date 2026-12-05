@@ -888,7 +888,11 @@ function acr_ws__readExactMore(fd, want, got, timeoutMs, chunks) {
   if ((got >= want)) {
     const joined = bytesConcat(reverse(chunks));
     const jlen = al_len(joined);
-    return AcrWs__WsExactOk(al_sub(joined, 0n, want), ((jlen === want) ? "" : al_sub(joined, want, jlen)));
+    if ((jlen === want)) {
+      return AcrWs__WsExactOk(joined, "");
+    } else {
+      return AcrWs__WsExactOk(al_sub(joined, 0n, want), al_sub(joined, want, jlen));
+    }
   } else {
     const rem = al_wrap((want - got));
     const ask = ((rem < 4096n) ? 4096n : ((rem > 65536n) ? 65536n : rem));
@@ -935,13 +939,14 @@ function acr_ws__tcpWriteAll(fd, data, timeoutMs) {
 
 /** Prepend the last few non-word-aligned payload bytes (payload byte i at data[base + i]) in wire order. */
 // local
-/** @param {string} data @param {bigint} base @param {bigint} end @param {bigint} stop @param {string} mask4 @param {readonly string[]} acc @returns {readonly string[]} */
-function acr_ws__xorMaskTail(data, base, end, stop, mask4, acc) {
+/** @param {string} data @param {bigint} base @param {bigint} end @param {bigint} stop @param {bigint} maskU32 @param {readonly string[]} acc @returns {readonly string[]} */
+function acr_ws__xorMaskTail(data, base, end, stop, maskU32, acc) {
   if ((end === stop)) {
     return acc;
   } else {
     const i = al_wrap((end - 1n));
-    return acr_ws__xorMaskTail(data, base, i, stop, mask4, cons(bytesByte((al_at(data, al_wrap((base + i))) ^ al_at(mask4, (i & 3n)))), acc));
+    const k = ((maskU32 >> (al_wrap(((i & 3n) << 3n)) & 63n)) & 255n);
+    return acr_ws__xorMaskTail(data, base, i, stop, maskU32, cons(bytesByte((al_at(data, al_wrap((base + i))) ^ k)), acc));
   }
 }
 
@@ -967,24 +972,20 @@ function acr_ws__xorMaskWords(data, base, end, maskU32, acc) {
  * list (masking is relative to the payload start, so base only selects where the payload lies).
  */
 // local
-/** @param {string} data @param {bigint} base @param {bigint} n @param {string} mask4 @returns {readonly string[]} */
-function acr_ws__wsXorMaskChunks(data, base, n, mask4) {
+/** @param {string} data @param {bigint} base @param {bigint} n @param {bigint} maskU32 @returns {readonly string[]} */
+function acr_ws__wsXorMaskChunks(data, base, n, maskU32) {
   const aligned = (n & -8n);
-  if ((n === 0n)) {
-    return null;
-  } else {
-    return acr_ws__xorMaskWords(data, base, aligned, bytesU32At(mask4, 0n), acr_ws__xorMaskTail(data, base, n, aligned, mask4, null));
-  }
+  return acr_ws__xorMaskWords(data, base, aligned, maskU32, acr_ws__xorMaskTail(data, base, n, aligned, maskU32, null));
 }
 
-/** Apply RFC 6455 XOR masking/unmasking to data with a 4-byte key, preserving all binary values. */
+/** Unmask the payload directly from its enclosing buffer, with the key at mask-off. */
 // local
-/** @param {string} data @param {string} mask4 @returns {string} */
-function acr_ws__wsXorMask(data, mask4) {
-  if ((al_len(data) === 0n)) {
+/** @param {string} buf @param {bigint} base @param {bigint} n @param {bigint} maskOff @returns {string} */
+function acr_ws__wsUnmask(buf, base, n, maskOff) {
+  if ((n === 0n)) {
     return "";
   } else {
-    return bytesConcat(acr_ws__wsXorMaskChunks(data, 0n, al_len(data), mask4));
+    return bytesConcat(acr_ws__wsXorMaskChunks(buf, base, n, bytesU32At(buf, maskOff)));
   }
 }
 
@@ -1014,7 +1015,10 @@ function acr_ws__encodeWsFrame(opcode, fin, maskedP, mask4, payload) {
     return bytesConcat(
       cons(
         bytesByte(b0),
-        cons(acr_ws__wsLenHdr(plen, 128n), cons(mask4, acr_ws__wsXorMaskChunks(payload, 0n, plen, mask4)))
+        cons(
+          acr_ws__wsLenHdr(plen, 128n),
+          cons(mask4, acr_ws__wsXorMaskChunks(payload, 0n, plen, bytesU32At(mask4, 0n)))
+        )
       )
     );
   } else {
@@ -1035,6 +1039,8 @@ function acr_ws__utf8ContP(b) {
 function acr_ws__wsValidUtf8Loop(s, i, n) {
   if ((i >= n)) {
     return true;
+  } else if (((al_wrap((n - i)) >= 4n) && ((bytesU32At(s, i) & 2155905152n) === 0n))) {
+    return acr_ws__wsValidUtf8Loop(s, al_wrap((i + 4n)), n);
   } else {
     const b0 = al_at(s, i);
     if ((b0 <= 127n)) {
@@ -1194,19 +1200,36 @@ function acr_ws__wsValidCloseCodeP(code) {
 /** @param {bigint} fd @param {string} buf @param {boolean} fin @param {bigint} rsv @param {bigint} opcode @param {boolean} masked @param {bigint} plen @param {bigint} timeoutMs @caps !io @returns {AcrWs__WsFrameRes} */
 function acr_ws__readFramePayload(fd, buf, fin, rsv, opcode, masked, plen, timeoutMs) {
   if (al_truthy(masked)) {
-    const __xar_m = acr_ws__readExactBuf(fd, buf, 4n, timeoutMs);
-    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrWs__WsExactOk")) {
-      const mask4 = __xar_m.data;
-      const buf1 = __xar_m.rest;
-      const __xar_m_2 = acr_ws__readExactBuf(fd, buf1, plen, timeoutMs);
-      if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "AcrWs__WsExactOk")) {
-        const raw = __xar_m_2.data;
-        const buf2 = __xar_m_2.rest;
-        return AcrWs__WsFrameOk(fin, rsv, opcode, true, acr_ws__wsXorMask(raw, mask4), buf2);
+    if ((plen <= 1152921504606846971n)) {
+      const __xar_m = acr_ws__readExactBuf(fd, buf, al_wrap((4n + plen)), timeoutMs);
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrWs__WsExactOk")) {
+        const wire = __xar_m.data;
+        const rest = __xar_m.rest;
+        return AcrWs__WsFrameOk(fin, rsv, opcode, true, acr_ws__wsUnmask(wire, 4n, plen, 0n), rest);
+      }
+      return AcrWs__WsFrameEof();
+    } else {
+      const __xar_m = acr_ws__readExactBuf(fd, buf, 4n, timeoutMs);
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrWs__WsExactOk")) {
+        const key = __xar_m.data;
+        const rest = __xar_m.rest;
+        const __xar_m_2 = acr_ws__readExactBuf(fd, rest, plen, timeoutMs);
+        if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "AcrWs__WsExactOk")) {
+          const wire = __xar_m_2.data;
+          const rest1 = __xar_m_2.rest;
+          return AcrWs__WsFrameOk(
+            fin,
+            rsv,
+            opcode,
+            true,
+            bytesConcat(acr_ws__wsXorMaskChunks(wire, 0n, plen, bytesU32At(key, 0n))),
+            rest1
+          );
+        }
+        return AcrWs__WsFrameEof();
       }
       return AcrWs__WsFrameEof();
     }
-    return AcrWs__WsFrameEof();
   } else {
     const __xar_m = acr_ws__readExactBuf(fd, buf, plen, timeoutMs);
     if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrWs__WsExactOk")) {
@@ -1296,7 +1319,7 @@ function acr_ws__readFrameFast(buf, isClient, maxFrameBytes) {
           0n,
           opcode,
           masked,
-          ((plen === 0n) ? "" : (al_truthy(masked) ? bytesConcat(acr_ws__wsXorMaskChunks(buf, start, plen, al_sub(buf, hdr, start))) : al_sub(buf, start, end))),
+          ((plen === 0n) ? "" : (al_truthy(masked) ? acr_ws__wsUnmask(buf, start, plen, hdr) : al_sub(buf, start, end))),
           ((end === blen) ? "" : al_sub(buf, end, blen))
         );
       }
@@ -2752,14 +2775,13 @@ function acr_ws__wssParseBody(buf, off, n, fin, opcode, masked, hlen, plen) {
     return AcrWs__WssParseNeed(total);
   } else {
     const pstart = al_wrap((off + al_wrap((hlen + mlen))));
-    const raw = al_sub(buf, pstart, al_wrap((pstart + plen)));
     return AcrWs__WssParseFrame(
       fin,
       opcode,
       (
         al_truthy(masked)
-          ? acr_ws__wsXorMask(raw, al_sub(buf, al_wrap((off + hlen)), al_wrap((off + al_wrap((hlen + 4n))))))
-          : raw
+          ? acr_ws__wsUnmask(buf, pstart, plen, al_wrap((off + hlen)))
+          : al_sub(buf, pstart, al_wrap((pstart + plen)))
       ),
       total
     );

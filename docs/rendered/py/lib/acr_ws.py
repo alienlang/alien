@@ -806,10 +806,10 @@ def acr_ws__read_exact_more(fd: int, want: int, got: int, timeout_ms: int, chunk
     if (got >= want):
         joined = bytes_concat(reverse(chunks))
         jlen = al_len(joined)
-        return AcrWs__WsExactOk(
-            al_sub(joined, 0, want),
-            ("" if al_num_eq(jlen, want) else al_sub(joined, want, jlen))
-        )
+        if al_num_eq(jlen, want):
+            return AcrWs__WsExactOk(joined, "")
+        else:
+            return AcrWs__WsExactOk(al_sub(joined, 0, want), al_sub(joined, want, jlen))
     else:
         rem = al_wrap((want - got))
         ask = (4096 if (rem < 4096) else (65536 if (rem > 65536) else rem))
@@ -849,12 +849,13 @@ def acr_ws__tcp_write_all(fd: int, data: str, timeout_ms: int) -> bool:
 
 # Prepend the last few non-word-aligned payload bytes (payload byte i at data[base + i]) in wire order.
 # local
-def acr_ws__xor_mask_tail(data: str, base: int, end: int, stop: int, mask4: str, acc: list[str]) -> list[str]:
+def acr_ws__xor_mask_tail(data: str, base: int, end: int, stop: int, mask_u32: int, acc: list[str]) -> list[str]:
     if al_num_eq(end, stop):
         return acc
     else:
         i = al_wrap((end - 1))
-        return acr_ws__xor_mask_tail(data, base, i, stop, mask4, cons(bytes_byte((al_at(data, al_wrap((base + i))) ^ al_at(mask4, (i & 3)))), acc))
+        k = ((mask_u32 >> (al_wrap(((i & 3) << 3)) & 63)) & 255)
+        return acr_ws__xor_mask_tail(data, base, i, stop, mask_u32, cons(bytes_byte((al_at(data, al_wrap((base + i))) ^ k)), acc))
 
 # XOR eight payload bytes per iteration using two fixnum-safe words, prepending the chunks in wire order
 # without a reversal; returns the chunk list.
@@ -871,20 +872,17 @@ def acr_ws__xor_mask_words(data: str, base: int, end: int, mask_u32: int, acc: l
 # RFC 6455 XOR masking/unmasking of the n bytes data[base..base+n) with a 4-byte key, as a wire-order chunk
 # list (masking is relative to the payload start, so base only selects where the payload lies).
 # local
-def acr_ws__ws_xor_mask_chunks(data: str, base: int, n: int, mask4: str) -> list[str]:
+def acr_ws__ws_xor_mask_chunks(data: str, base: int, n: int, mask_u32: int) -> list[str]:
     aligned = (n & -8)
-    if al_num_eq(n, 0):
-        return None
-    else:
-        return acr_ws__xor_mask_words(data, base, aligned, bytes_u32_at(mask4, 0), acr_ws__xor_mask_tail(data, base, n, aligned, mask4, None))
+    return acr_ws__xor_mask_words(data, base, aligned, mask_u32, acr_ws__xor_mask_tail(data, base, n, aligned, mask_u32, None))
 
-# Apply RFC 6455 XOR masking/unmasking to data with a 4-byte key, preserving all binary values.
+# Unmask the payload directly from its enclosing buffer, with the key at mask-off.
 # local
-def acr_ws__ws_xor_mask(data: str, mask4: str) -> str:
-    if al_num_eq(al_len(data), 0):
+def acr_ws__ws_unmask(buf: str, base: int, n: int, mask_off: int) -> str:
+    if al_num_eq(n, 0):
         return ""
     else:
-        return bytes_concat(acr_ws__ws_xor_mask_chunks(data, 0, al_len(data), mask4))
+        return bytes_concat(acr_ws__ws_xor_mask_chunks(buf, base, n, bytes_u32_at(buf, mask_off)))
 
 # Encode the RFC 6455 payload-length field (7-bit, 16-bit or 64-bit form) with the mask bit mbit.
 # local
@@ -908,7 +906,7 @@ def acr_ws__encode_ws_frame(opcode: int, fin: bool, masked_p: bool, mask4: str, 
                 bytes_byte(b0),
                 cons(
                     acr_ws__ws_len_hdr(plen, 128),
-                    cons(mask4, acr_ws__ws_xor_mask_chunks(payload, 0, plen, mask4))
+                    cons(mask4, acr_ws__ws_xor_mask_chunks(payload, 0, plen, bytes_u32_at(mask4, 0)))
                 )
             )
         )
@@ -925,6 +923,8 @@ def acr_ws__utf8_cont_p(b: int) -> bool:
 def acr_ws__ws_valid_utf8_loop(s: str, i: int, n: int) -> bool:
     if (i >= n):
         return True
+    elif ((al_wrap((n - i)) >= 4) and al_num_eq((bytes_u32_at(s, i) & 2155905152), 0)):
+        return acr_ws__ws_valid_utf8_loop(s, al_wrap((i + 4)), n)
     else:
         b0 = al_at(s, i)
         if (b0 <= 127):
@@ -1045,15 +1045,29 @@ def acr_ws__ws_valid_close_code_p(code: int) -> bool:
 # !caps: !io
 def acr_ws__read_frame_payload(fd: int, buf: str, fin: bool, rsv: int, opcode: int, masked: bool, plen: int, timeout_ms: int) -> AcrWs__WsFrameRes:
     if al_truthy(masked):
-        match acr_ws__read_exact_buf(fd, buf, 4, timeout_ms):
-            case AcrWs__WsExactOk(mask4, buf1):
-                match acr_ws__read_exact_buf(fd, buf1, plen, timeout_ms):
-                    case AcrWs__WsExactOk(raw, buf2):
-                        return AcrWs__WsFrameOk(fin, rsv, opcode, True, acr_ws__ws_xor_mask(raw, mask4), buf2)
-                    case _:
-                        return AcrWs__WsFrameEof()
-            case _:
-                return AcrWs__WsFrameEof()
+        if (plen <= 1152921504606846971):
+            match acr_ws__read_exact_buf(fd, buf, al_wrap((4 + plen)), timeout_ms):
+                case AcrWs__WsExactOk(wire, rest):
+                    return AcrWs__WsFrameOk(fin, rsv, opcode, True, acr_ws__ws_unmask(wire, 4, plen, 0), rest)
+                case _:
+                    return AcrWs__WsFrameEof()
+        else:
+            match acr_ws__read_exact_buf(fd, buf, 4, timeout_ms):
+                case AcrWs__WsExactOk(key, rest):
+                    match acr_ws__read_exact_buf(fd, rest, plen, timeout_ms):
+                        case AcrWs__WsExactOk(wire, rest1):
+                            return AcrWs__WsFrameOk(
+                                fin,
+                                rsv,
+                                opcode,
+                                True,
+                                bytes_concat(acr_ws__ws_xor_mask_chunks(wire, 0, plen, bytes_u32_at(key, 0))),
+                                rest1
+                            )
+                        case _:
+                            return AcrWs__WsFrameEof()
+                case _:
+                    return AcrWs__WsFrameEof()
     else:
         match acr_ws__read_exact_buf(fd, buf, plen, timeout_ms):
             case AcrWs__WsExactOk(raw, buf1):
@@ -1128,7 +1142,7 @@ def acr_ws__read_frame_fast(buf: str, is_client: bool, max_frame_bytes: int) -> 
                     0,
                     opcode,
                     masked,
-                    ("" if al_num_eq(plen, 0) else (bytes_concat(acr_ws__ws_xor_mask_chunks(buf, start, plen, al_sub(buf, hdr, start))) if al_truthy(masked) else al_sub(buf, start, end))),
+                    ("" if al_num_eq(plen, 0) else (acr_ws__ws_unmask(buf, start, plen, hdr) if al_truthy(masked) else al_sub(buf, start, end))),
                     ("" if al_num_eq(end, blen) else al_sub(buf, end, blen))
                 )
 
@@ -2260,14 +2274,13 @@ def acr_ws__wss_parse_body(buf: str, off: int, n: int, fin: bool, opcode: int, m
         return AcrWs__WssParseNeed(total)
     else:
         pstart = al_wrap((off + al_wrap((hlen + mlen))))
-        raw = al_sub(buf, pstart, al_wrap((pstart + plen)))
         return AcrWs__WssParseFrame(
             fin,
             opcode,
             (
-                acr_ws__ws_xor_mask(raw, al_sub(buf, al_wrap((off + hlen)), al_wrap((off + al_wrap((hlen + 4))))))
+                acr_ws__ws_unmask(buf, pstart, plen, al_wrap((off + hlen)))
                 if al_truthy(masked)
-                else raw
+                else al_sub(buf, pstart, al_wrap((pstart + plen)))
             ),
             total
         )
