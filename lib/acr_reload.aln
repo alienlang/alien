@@ -765,9 +765,10 @@
   (def- acr-monotonic-ns () -> i64 !io
     (__acr_rt_monotonic_ns 0))
 
-  ;; Interpret an invocation inside the worker's exception boundary.
+  ;; Interpret an invocation inside the worker's exception boundary. Callbacks are dynamic user code, so this
+  ;; carries !dyn: the module then composes with programs or libraries holding escaping effectful closures.
   (def- (run-work s q r k x) ((spec (VersionSpec s q r k x)) (op (WorkOp s q k x)))
-        -> (res/Result (WorkValue s r) str)
+        -> (res/Result (WorkValue s r) str) !dyn
     (match op
       ((DoCall st req)
        (let ((p (funcall (versionspec-handle-call spec) st req)))
@@ -792,7 +793,7 @@
   ;; Run the operation once the server sent 'run, unless its exit was already queued, and report back.
   (def- (work-run s q r k x) ((spec (VersionSpec s q r k x)) (op (WorkOp s q k x))
                              (to (ReloadSrvPid s q r k x)) (ref i64) (deadline i64))
-        -> sym (!io !actors !try)
+        -> sym (!io !actors !try !dyn)
     (recv-match
       ((list 'exit p _) :when (equal p to) 'dead)
       ((:after 0)
@@ -808,7 +809,7 @@
   ;; once running, the untrapped link kills it with its server.
   (def- (work-loop s q r k x) ((spec (VersionSpec s q r k x)) (op (WorkOp s q k x))
                               (to (ReloadSrvPid s q r k x)) (ref i64) (deadline i64))
-        -> sym (!io !actors !try)
+        -> sym (!io !actors !try !dyn)
     (sup/trap-exit t)
     (sup/link to)
     (recv-match
@@ -822,14 +823,14 @@
   ;; caught by the worker's own link); a failed spawn or send never escapes, since every server of this
   ;; version shares the dispatcher.
   (def- (mod-dispatch s q r k x) ((spec (VersionSpec s q r k x)) (op (WorkOp s q k x))
-                                  (to (ReloadSrvPid s q r k x)) (ref i64) (deadline i64)) -> bool (!io !actors !try)
+                                  (to (ReloadSrvPid s q r k x)) (ref i64) (deadline i64)) -> bool (!io !actors !try !dyn)
     (let ((r (xa-try (lambda () -> bool
                        (let (((worker (pid sym)) (spawn (lambda () (work-loop spec op to ref deadline)) nil)))
                          (if (srv-send to (SrvWorkStarted ref worker)) t (sup/exit-actor worker 'kill)))))))
       (and (vecp r) (eq (at r 0) 'ok))))
 
   ;; Dispatch without invoking user code or waiting for another server's worker.
-  (def- (mod-actor-loop s q r k x) ((spec (VersionSpec s q r k x))) -> sym (!io !actors !try)
+  (def- (mod-actor-loop s q r k x) ((spec (VersionSpec s q r k x))) -> sym (!io !actors !try !dyn)
     (recv-match
       ((ModWork ref to deadline op)
        (if (fx> (remaining-ms deadline) 0) (mod-dispatch spec op to ref deadline) nil)
@@ -840,7 +841,7 @@
   ;; Spawn a dispatch-only actor encapsulating a registered version's compiled functions. It traps exits:
   ;; servers link it while they dispatch, and a server killed mid-dispatch must not take the shared
   ;; dispatcher (and with it every other server on the version) down; the exit notices are discarded.
-  (def- (spawn-mod-actor s q r k x) ((spec (VersionSpec s q r k x))) -> (ModActorPid s q r k x) (!io !actors !try)
+  (def- (spawn-mod-actor s q r k x) ((spec (VersionSpec s q r k x))) -> (ModActorPid s q r k x) (!io !actors !try !dyn)
     (spawn (lambda () (sup/trap-exit t) (mod-actor-loop spec)) nil))
 
   ;; ==========================================================================
@@ -979,9 +980,10 @@
       (not (null resp))))
 
   ;; Register an immutable version identity. Reusing a version name would invalidate saved entries.
+  ;; Installing the spec's callbacks as dynamic code requires !dyn (as with grpc-route-unary).
   (def (reload-register-version s q r k x)
        ((reg (ReloadRegPid s q r k x)) (spec (VersionSpec s q r k x)))
-       -> (res/Result sym str) (!io !actors !try)
+       -> (res/Result sym str) (!io !actors !try !dyn)
     (let* ((vsn (versionspec-version spec))
            (mpid (spawn-mod-actor spec))
            (ent (make-RegModEntry vsn mpid (versionspec-metadata spec) (versionspec-xao-info spec)))
@@ -1006,7 +1008,7 @@
         (spec (VersionSpec s q r k x))
         (xao-path str)
         (expected-sha256 (? str))
-        (expected-arch (? sym))) -> (res/Result XaoInfo str) (!io !fs-ro !actors !try)
+        (expected-arch (? sym))) -> (res/Result XaoInfo str) (!io !fs-ro !actors !try !dyn)
     (let ((vsn (versionspec-version spec)))
       (match (reload-validate-xao-file xao-path expected-sha256 expected-arch)
         ((res/Err reason)

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 125 fns, 22 structs | 76 effectful]
+// [Alien pure view (go) | 125 fns, 22 structs | 77 effectful]
 // effects: spawn=5
 package acr_reload
 
@@ -1580,8 +1580,10 @@ func acrMonotonicNs() int64 {
 	return __acr_rt_monotonic_ns(0)
 }
 
-// Interpret an invocation inside the worker's exception boundary.
+// Interpret an invocation inside the worker's exception boundary. Callbacks are dynamic user code, so this
+// carries !dyn: the module then composes with programs or libraries holding escaping effectful closures.
 // local
+// !caps: !dyn
 func runWork[S any, Q any, R any, K any, X any](spec VersionSpec[S, Q, R, K, X], op WorkOp[S, Q, K, X]) res.Result[WorkValue[S, R], string] {
 	__xar_m := op
 	if __xar_v, ok := __xar_m.(DoCall[S, Q, K, X]); ok {
@@ -1655,7 +1657,7 @@ func runWork[S any, Q any, R any, K any, X any](spec VersionSpec[S, Q, R, K, X],
 
 // Run the operation once the server sent 'run, unless its exit was already queued, and report back.
 // local
-// !caps: (!io !actors !try)
+// !caps: (!io !actors !try !dyn)
 func workRun[S any, Q any, R any, K any, X any](spec VersionSpec[S, Q, R, K, X], op WorkOp[S, Q, K, X], to_2 ReloadSrvPid[S, Q, R, K, X], ref int64, deadline int64) AlSym {
 	__xar_msg := alRecvTimeout(0) // recv-match
 	if __xar_msg == nil {
@@ -1692,7 +1694,7 @@ func workRun[S any, Q any, R any, K any, X any](spec VersionSpec[S, Q, R, K, X],
 // (noproc) or dies before sending 'run ends it at once instead of leaving it parked until the deadline;
 // once running, the untrapped link kills it with its server.
 // local
-// !caps: (!io !actors !try)
+// !caps: (!io !actors !try !dyn)
 func workLoop[S any, Q any, R any, K any, X any](spec VersionSpec[S, Q, R, K, X], op WorkOp[S, Q, K, X], to_2 ReloadSrvPid[S, Q, R, K, X], ref int64, deadline int64) AlSym {
 	sup.trapExit(true)
 	sup.link(to_2)
@@ -1723,7 +1725,7 @@ func workLoop[S any, Q any, R any, K any, X any](spec VersionSpec[S, Q, R, K, X]
 // caught by the worker's own link); a failed spawn or send never escapes, since every server of this
 // version shares the dispatcher.
 // local
-// !caps: (!io !actors !try)
+// !caps: (!io !actors !try !dyn)
 func modDispatch[S any, Q any, R any, K any, X any](spec VersionSpec[S, Q, R, K, X], op WorkOp[S, Q, K, X], to_2 ReloadSrvPid[S, Q, R, K, X], ref int64, deadline int64) bool {
 	r := xaTry(
 		func() bool {
@@ -1745,7 +1747,7 @@ func modDispatch[S any, Q any, R any, K any, X any](spec VersionSpec[S, Q, R, K,
 
 // Dispatch without invoking user code or waiting for another server's worker.
 // local
-// !caps: (!io !actors !try)
+// !caps: (!io !actors !try !dyn)
 func modActorLoop[S any, Q any, R any, K any, X any](spec VersionSpec[S, Q, R, K, X]) AlSym {
 	__xar_msg := alRecv() // recv-match
 	if __xar_v, ok := __xar_msg.(ModWork); ok {
@@ -1772,7 +1774,7 @@ func modActorLoop[S any, Q any, R any, K any, X any](spec VersionSpec[S, Q, R, K
 // servers link it while they dispatch, and a server killed mid-dispatch must not take the shared
 // dispatcher (and with it every other server on the version) down; the exit notices are discarded.
 // local
-// !caps: (!io !actors !try)
+// !caps: (!io !actors !try !dyn)
 func spawnModActor[S any, Q any, R any, K any, X any](spec VersionSpec[S, Q, R, K, X]) ModActorPid[S, Q, R, K, X] {
 	return spawn(
 		func() any {
@@ -2087,7 +2089,8 @@ func regRecordAudit[S any, Q any, R any, K any, X any](reg ReloadRegPid[S, Q, R,
 }
 
 // Register an immutable version identity. Reusing a version name would invalidate saved entries.
-// !caps: (!io !actors !try)
+// Installing the spec's callbacks as dynamic code requires !dyn (as with grpc-route-unary).
+// !caps: (!io !actors !try !dyn)
 func reloadRegisterVersion[S any, Q any, R any, K any, X any](reg ReloadRegPid[S, Q, R, K, X], spec VersionSpec[S, Q, R, K, X]) res.Result[AlSym, string] {
 	vsn := versionspecVersion(spec)
 	mpid := spawnModActor(spec)
@@ -2116,7 +2119,7 @@ func reloadRegisterVersion[S any, Q any, R any, K any, X any](reg ReloadRegPid[S
 
 // Verify the compiled artifact manifest/checksum alongside the registered in-process behavior.
 // This neither loads the XAO's code nor proves that the behavior was built from the artifact.
-// !caps: (!io !fs-ro !actors !try)
+// !caps: (!io !fs-ro !actors !try !dyn)
 func reloadLoadXaoVersion[S any, Q any, R any, K any, X any](reg ReloadRegPid[S, Q, R, K, X], spec VersionSpec[S, Q, R, K, X], xaoPath string, expectedSha256 *string, expectedArch *AlSym) res.Result[XaoInfo, string] {
 	vsn := versionspecVersion(spec)
 	__xar_m := reloadValidateXaoFile(xaoPath, expectedSha256, expectedArch)
