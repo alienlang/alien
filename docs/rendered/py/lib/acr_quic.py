@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 270 fns, 24 structs | 46 effectful]
+# [Alien pure view (python) | 292 fns, 25 structs | 46 effectful]
 # effects: spawn=5
 from __future__ import annotations
 from dataclasses import dataclass
@@ -39,7 +39,7 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 
 # module acr_quic
 
-# export: quicconfig, quicidentity, quicconn, quiclistener, quicstats, qkeys, qhdr, qpacket, qframe, fpadding, fping, fack, fresetstream, fstopsending, fcrypto, fnewtoken, fstream, fmaxdata, fmaxstreamdata, fmaxstreams, fblocked, fpathchallenge, fpathresponse, fconnclose, fhandshakedone, qmsg, qreply, qrbool, qrint, qrdata, qrconn, qrinfo, make-quicconfig, quicconfig-alpn, quicconfig-drop-every, quicconfig-pub, quicidentity-seed, quicidentity-pub, make-qkeys, qkeys-key, qkeys-iv, qkeys-hp, qhdr-long, qhdr-ptype, qhdr-dcid, qhdr-scid, qhdr-token, qhdr-pnoff, qhdr-end, qpacket-pn, qpacket-payload, make-quicconn, quicconn-pid, quicconn-client, quiclistener-port, quicstats-state, quicstats-cwnd, quicstats-ssthresh, quicstats-bif, quicstats-sent, quicstats-recv, quicstats-lost, quicstats-retx, quicstats-dropped, quicstats-srtt-us, quicstats-peer-code, quicstats-local-code, quicstats-streams, quic-hex, quic-unhex, quic-vlq-len, quic-vlq-encode, quic-vlq-decode, quic-vlq-decode-min, quic-pn-encode-len, quic-pn-decode, quic-encode-frame, quic-encode-frames, quic-decode-frames, quic-initial-secrets, quic-derive-keys, quic-protect-long, quic-protect-short, quic-parse-header, quic-unprotect, quic-new-identity, quic-server-config, quic-client-config, quic-config-with-drop, quic-config-with-windows, quic-listen, quic-listener-port, quic-listener-conns, quic-accept, quic-accept-async, quic-listener-close, quic-pn-window-add, quic-pn-window-dup, quic-debug-frames, quic-debug-dgrams, quic-connect, quic-open-stream, quic-stream-send, quic-stream-recv, quic-stream-reset, quic-accept-stream, quic-accept-stream-async, quic-close, quic-stats
+# export: quicconfig, quicidentity, quicconn, quiclistener, quicstats, qkeys, qhdr, qpacket, qframe, fpadding, fping, fack, fresetstream, fstopsending, fcrypto, fnewtoken, fstream, fmaxdata, fmaxstreamdata, fmaxstreams, fblocked, fpathchallenge, fpathresponse, fconnclose, fhandshakedone, qmsg, qreply, qrbool, qrint, qrdata, qrconn, qrinfo, make-quicconfig, quicconfig-alpn, quicconfig-drop-every, quicconfig-pub, quicidentity-seed, quicidentity-pub, make-qkeys, qkeys-key, qkeys-iv, qkeys-hp, qhdr-long, qhdr-ptype, qhdr-dcid, qhdr-scid, qhdr-token, qhdr-pnoff, qhdr-end, qpacket-pn, qpacket-payload, make-quicconn, quicconn-pid, quicconn-client, quiclistener-port, quicstats-state, quicstats-cwnd, quicstats-ssthresh, quicstats-bif, quicstats-sent, quicstats-recv, quicstats-lost, quicstats-retx, quicstats-dropped, quicstats-srtt-us, quicstats-peer-code, quicstats-local-code, quicstats-streams, quic-hex, quic-unhex, quic-vlq-len, quic-vlq-encode, quic-vlq-decode, quic-vlq-decode-min, quic-pn-encode-len, quic-pn-decode, quic-encode-frame, quic-encode-frames, quic-decode-frames, quic-initial-secrets, quic-derive-keys, quic-protect-long, quic-protect-short, quic-parse-header, quic-unprotect, quic-new-identity, quic-server-config, quic-client-config, quic-config-with-drop, quic-config-with-windows, quic-listen, quic-listener-port, quic-listener-conns, quic-accept, quic-accept-async, quic-listener-close, quic-pn-window-add, quic-pn-window-dup, quic-debug-frames, quic-debug-dgrams, quic-debug-acks, quic-connect, quic-open-stream, quic-stream-send, quic-stream-recv, quic-stream-reset, quic-accept-stream, quic-accept-stream-async, quic-close, quic-stats
 
 import acr_net
 
@@ -1170,6 +1170,23 @@ class AcrQuic__CkNode:
 
 AcrQuic__ChunkTree = AcrQuic__CkTip | AcrQuic__CkNode
 
+# In-flight packets of one packet number space, ordered by packet number: an AVL tree whose nodes cache
+# their height, packet count and latest send time (SnTip is the empty tree).
+@dataclass(frozen=True)
+class AcrQuic__SnTip:
+    pass
+
+@dataclass(frozen=True)
+class AcrQuic__SnNode:
+    l: AcrQuic__SentTree
+    p: AcrQuic__QSent
+    r: AcrQuic__SentTree
+    h: int
+    n: int
+    tmax: int
+
+AcrQuic__SentTree = AcrQuic__SnTip | AcrQuic__SnNode
+
 # One packet number space: numbering, received ranges and replay floor, sent packets, queued frames, CRYPTO
 # stream state (reassembly chunks, contiguous offset, unparsed handshake bytes) and keys.
 @dataclass(frozen=True)
@@ -1180,7 +1197,7 @@ class AcrQuic__QSpace:
     rx_floor: int
     ack_pending: bool
     largest_acked: int
-    sent: dict[int, AcrQuic__QSent]
+    sent: AcrQuic__SentTree
     pending: list[AcrQuic__QFrame]
     crypto_tx: int
     crypto_rx: AcrQuic__ChunkTree
@@ -1329,7 +1346,22 @@ class AcrQuic__QConn:
 # Fresh packet number space with the given keys.
 # local
 def acr_quic__new_space(tx: AcrQuic__QKeys, rx: AcrQuic__QKeys) -> AcrQuic__QSpace:
-    return acr_quic__make_qspace(0, -1, None, 0, None, -1, {}, None, 0, AcrQuic__CkTip(), 0, "", tx, rx)
+    return acr_quic__make_qspace(
+        0,
+        -1,
+        None,
+        0,
+        None,
+        -1,
+        AcrQuic__SnTip(),
+        None,
+        0,
+        AcrQuic__CkTip(),
+        0,
+        "",
+        tx,
+        rx
+    )
 
 # Fresh stream with the given send and receive limits.
 # local
@@ -1535,11 +1567,11 @@ def acr_quic__install_keys(c: AcrQuic__QConn, i: int, tx: AcrQuic__QKeys, rx: Ac
 
 # Sum the in-flight bytes of sent packets.
 # local
-def acr_quic__sent_bytes(ks: list[int], sent: dict[int, AcrQuic__QSent], acc: int) -> int:
-    if (ks is None):
+def acr_quic__sent_bytes(ps: list[AcrQuic__QSent], acc: int) -> int:
+    if (ps is None):
         return acc
     else:
-        return acr_quic__sent_bytes(tail(ks), sent, al_wrap((acc + acr_quic__qsent_size(sent.get(head(ks))))))
+        return acr_quic__sent_bytes(tail(ps), al_wrap((acc + acr_quic__qsent_size(head(ps)))))
 
 # Discard space i (RFC 9001 Section 4.9): drop keys, queued frames and in-flight accounting.
 # local
@@ -1547,13 +1579,13 @@ def acr_quic__discard_space(c: AcrQuic__QConn, i: int) -> AcrQuic__QConn:
     sp = acr_quic__cspace(c, i)
     sent = acr_quic__qspace_sent(sp)
     cc = acr_quic__qconn_cc(c)
-    freed = acr_quic__sent_bytes(map_keys(sent), sent, 0)
+    freed = acr_quic__sent_bytes(acr_quic__sn_all(sent, None), 0)
     return acr_quic__qconn_with_cc(
         acr_quic__cset(c, i, acr_quic__qspace_with_ack_pending(
             acr_quic__qspace_with_pending(
                 acr_quic__qspace_with_sent(
                     acr_quic__qspace_with_rx(acr_quic__qspace_with_tx(sp, acr_quic__no_keys()), acr_quic__no_keys()),
-                    {}
+                    AcrQuic__SnTip()
                 ),
                 None
             ),
@@ -2310,6 +2342,174 @@ def acr_quic__on_crypto(c: AcrQuic__QConn, i: int, off: int, d: str) -> AcrQuic_
             )
             return acr_quic__hs_drive(acr_quic__cset(c, i, sp2), i)
 
+# Height of a sent-packet tree (0 when empty).
+# local
+def acr_quic__sn_height(st: AcrQuic__SentTree) -> int:
+    match st:
+        case AcrQuic__SnNode(_, _, _, h, _, _):
+            return h
+        case _:
+            return 0
+
+# Number of in-flight packets in a sent-packet tree, cached in every node.
+# local
+def acr_quic__sn_count(st: AcrQuic__SentTree) -> int:
+    match st:
+        case AcrQuic__SnNode(_, _, _, _, n, _):
+            return n
+        case _:
+            return 0
+
+# Latest send time in a sent-packet tree, cached in every node; never below -1, the empty tree's value.
+# local
+def acr_quic__sn_tmax(st: AcrQuic__SentTree) -> int:
+    match st:
+        case AcrQuic__SnNode(_, _, _, _, _, tm):
+            return tm
+        case _:
+            return -1
+
+# Node over two subtrees with its cached height, packet count and latest send time.
+# local
+def acr_quic__sn_node(l: AcrQuic__SentTree, p: AcrQuic__QSent, r: AcrQuic__SentTree) -> AcrQuic__SentTree:
+    return AcrQuic__SnNode(
+        l,
+        p,
+        r,
+        al_wrap((1 + acr_quic__imax(acr_quic__sn_height(l), acr_quic__sn_height(r)))),
+        al_wrap((1 + al_wrap((acr_quic__sn_count(l) + acr_quic__sn_count(r))))),
+        acr_quic__imax(acr_quic__qsent_time(p), acr_quic__imax(acr_quic__sn_tmax(l), acr_quic__sn_tmax(r)))
+    )
+
+# Node over subtrees whose heights differ by at most 2, rotated back into AVL balance.
+# local
+def acr_quic__sn_balance(l: AcrQuic__SentTree, p: AcrQuic__QSent, r: AcrQuic__SentTree) -> AcrQuic__SentTree:
+    hl = acr_quic__sn_height(l)
+    hr = acr_quic__sn_height(r)
+    if (hl > al_wrap((hr + 1))):
+        match l:
+            case AcrQuic__SnNode(ll, lp, lr, _, _, _):
+                if (acr_quic__sn_height(ll) >= acr_quic__sn_height(lr)):
+                    return acr_quic__sn_node(ll, lp, acr_quic__sn_node(lr, p, r))
+                else:
+                    match lr:
+                        case AcrQuic__SnNode(ml, mp, mr, _, _, _):
+                            return acr_quic__sn_node(acr_quic__sn_node(ll, lp, ml), mp, acr_quic__sn_node(mr, p, r))
+                        case _:
+                            return acr_quic__sn_node(l, p, r)
+            case _:
+                return acr_quic__sn_node(l, p, r)
+    elif (hr > al_wrap((hl + 1))):
+        match r:
+            case AcrQuic__SnNode(rl, rp, rr, _, _, _):
+                if (acr_quic__sn_height(rr) >= acr_quic__sn_height(rl)):
+                    return acr_quic__sn_node(acr_quic__sn_node(l, p, rl), rp, rr)
+                else:
+                    match rl:
+                        case AcrQuic__SnNode(ml, mp, mr, _, _, _):
+                            return acr_quic__sn_node(acr_quic__sn_node(l, p, ml), mp, acr_quic__sn_node(mr, rp, rr))
+                        case _:
+                            return acr_quic__sn_node(l, p, r)
+            case _:
+                return acr_quic__sn_node(l, p, r)
+    else:
+        return acr_quic__sn_node(l, p, r)
+
+# Insert packet p (replacing an entry with the same packet number).
+# local
+def acr_quic__sn_put(st: AcrQuic__SentTree, p: AcrQuic__QSent) -> AcrQuic__SentTree:
+    match st:
+        case AcrQuic__SnNode(l, q, r, _, _, _):
+            if (acr_quic__qsent_pn(p) < acr_quic__qsent_pn(q)):
+                return acr_quic__sn_balance(acr_quic__sn_put(l, p), q, r)
+            elif (acr_quic__qsent_pn(p) > acr_quic__qsent_pn(q)):
+                return acr_quic__sn_balance(l, q, acr_quic__sn_put(r, p))
+            else:
+                return acr_quic__sn_node(l, p, r)
+        case _:
+            return acr_quic__sn_node(AcrQuic__SnTip(), p, AcrQuic__SnTip())
+
+# In-flight packet pn, or nil.
+# local
+def acr_quic__sn_get(st: AcrQuic__SentTree, pn: int) -> AcrQuic__QSent | None:
+    match st:
+        case AcrQuic__SnNode(l, q, r, _, _, _):
+            if (pn < acr_quic__qsent_pn(q)):
+                return acr_quic__sn_get(l, pn)
+            elif (pn > acr_quic__qsent_pn(q)):
+                return acr_quic__sn_get(r, pn)
+            else:
+                return q
+        case _:
+            return None
+
+# Oldest (lowest numbered) in-flight packet, or nil when the tree is empty.
+# local
+def acr_quic__sn_min(st: AcrQuic__SentTree) -> AcrQuic__QSent | None:
+    match st:
+        case AcrQuic__SnNode(l, q, _, _, _, _):
+            if al_num_eq(acr_quic__sn_count(l), 0):
+                return q
+            else:
+                return acr_quic__sn_min(l)
+        case _:
+            return None
+
+# Tree without its lowest numbered packet.
+# local
+def acr_quic__sn_drop_min(st: AcrQuic__SentTree) -> AcrQuic__SentTree:
+    match st:
+        case AcrQuic__SnNode(l, q, r, _, _, _):
+            if al_num_eq(acr_quic__sn_count(l), 0):
+                return r
+            else:
+                return acr_quic__sn_balance(acr_quic__sn_drop_min(l), q, r)
+        case _:
+            return st
+
+# Tree without packet pn (unchanged when pn is not in flight).
+# local
+def acr_quic__sn_del(st: AcrQuic__SentTree, pn: int) -> AcrQuic__SentTree:
+    match st:
+        case AcrQuic__SnNode(l, q, r, _, _, _):
+            if (pn < acr_quic__qsent_pn(q)):
+                return acr_quic__sn_balance(acr_quic__sn_del(l, pn), q, r)
+            elif (pn > acr_quic__qsent_pn(q)):
+                return acr_quic__sn_balance(l, q, acr_quic__sn_del(r, pn))
+            else:
+                m = acr_quic__sn_min(r)
+                if (m is None):
+                    return l
+                else:
+                    return acr_quic__sn_balance(l, m, acr_quic__sn_drop_min(r))
+        case _:
+            return st
+
+# Packets numbered in [lo, hi] in descending packet number order, prepended to acc: O(log n) plus the
+# packets returned.
+# local
+def acr_quic__sn_range_desc(st: AcrQuic__SentTree, lo: int, hi: int, acc: list[AcrQuic__QSent]) -> list[AcrQuic__QSent]:
+    match st:
+        case AcrQuic__SnNode(l, q, r, _, _, _):
+            k = acr_quic__qsent_pn(q)
+            acc1 = (acr_quic__sn_range_desc(l, lo, hi, acc) if (k > lo) else acc)
+            acc2 = (cons(q, acc1) if ((k >= lo) and (k <= hi)) else acc1)
+            if (k < hi):
+                return acr_quic__sn_range_desc(r, lo, hi, acc2)
+            else:
+                return acc2
+        case _:
+            return acc
+
+# Every in-flight packet in descending packet number order, prepended to acc.
+# local
+def acr_quic__sn_all(st: AcrQuic__SentTree, acc: list[AcrQuic__QSent]) -> list[AcrQuic__QSent]:
+    match st:
+        case AcrQuic__SnNode(l, q, r, _, _, _):
+            return acr_quic__sn_all(r, cons(q, acr_quic__sn_all(l, acc)))
+        case _:
+            return acc
+
 # Time-threshold loss delay: 9/8 of the larger RTT estimate, at least 1 ms.
 # local
 def acr_quic__loss_delay(c: AcrQuic__QConn) -> int:
@@ -2427,47 +2627,91 @@ def acr_quic__requeue(c: AcrQuic__QConn, i: int, p: AcrQuic__QSent) -> AcrQuic__
         acr_quic__qcnt_with_retx(cnt, al_wrap((acr_quic__qcnt_retx(cnt) + al_len(fs))))
     )
 
-# Process each newly acknowledged packet number of space i.
+# Process each newly acknowledged packet of space i, in descending packet number order.
 # local
-def acr_quic__ack_each(c: AcrQuic__QConn, i: int, pns: list[int]) -> AcrQuic__QConn:
-    if (pns is None):
+def acr_quic__ack_each(c: AcrQuic__QConn, i: int, ps: list[AcrQuic__QSent]) -> AcrQuic__QConn:
+    if (ps is None):
         return c
     else:
         sp = acr_quic__cspace(c, i)
-        p = acr_quic__qspace_sent(sp).get(head(pns))
-        c1 = acr_quic__cset(c, i, acr_quic__qspace_with_sent(sp, map_del(acr_quic__qspace_sent(sp), head(pns))))
-        return acr_quic__ack_each(acr_quic__qconn_with_cc(c1, acr_quic__cc_on_ack(acr_quic__qconn_cc(c1), p)), i, tail(pns))
+        p = head(ps)
+        c1 = acr_quic__cset(c, i, acr_quic__qspace_with_sent(sp, acr_quic__sn_del(acr_quic__qspace_sent(sp), acr_quic__qsent_pn(p))))
+        return acr_quic__ack_each(acr_quic__qconn_with_cc(c1, acr_quic__cc_on_ack(acr_quic__qconn_cc(c1), p)), i, tail(ps))
 
-# Sent packet numbers covered by the ACK ranges.
+# True when every range of rs is non-empty and lies strictly below the range before it, as in every
+# decoded ACK frame, so no packet number falls in two ranges.
 # local
-def acr_quic__acked_pns(ks: list[int], rs: list[tuple[int, int]], acc: list[int]) -> list[int]:
-    if (ks is None):
+def acr_quic__ranges_descending(rs: list[tuple[int, int]]) -> bool:
+    if (rs is None):
+        return True
+    else:
+        return acr_quic__ranges_desc_loop(tail(rs), head(rs))
+
+# ranges-descending step: prev is the range before rs.
+# local
+def acr_quic__ranges_desc_loop(rs: list[tuple[int, int]], prev: tuple[int, int]) -> bool:
+    if (tail(prev) > head(prev)):
+        return None
+    elif (rs is None):
+        return True
+    elif (head(head(rs)) >= tail(prev)):
+        return None
+    else:
+        return acr_quic__ranges_desc_loop(tail(rs), head(rs))
+
+# In-flight packets of ps (ascending) inside any range of rs, prepended to acc (so in descending order).
+# local
+def acr_quic__acked_scan(ps: list[AcrQuic__QSent], rs: list[tuple[int, int]], acc: list[AcrQuic__QSent]) -> list[AcrQuic__QSent]:
+    if (ps is None):
         return acc
     else:
-        return acr_quic__acked_pns(tail(ks), rs, (cons(head(ks), acc) if al_truthy(acr_quic__in_ranges(rs, head(ks))) else acc))
+        return acr_quic__acked_scan(tail(ps), rs, (
+            cons(head(ps), acc)
+            if al_truthy(acr_quic__in_ranges(rs, acr_quic__qsent_pn(head(ps))))
+            else acc
+        ))
 
-# Packets older than the largest acknowledged that cross the packet or time threshold.
+# In-flight packets of the ascending disjoint ranges rs, each range prepended to acc in descending order.
 # local
-def acr_quic__lost_pns(ks: list[int], sent: dict[int, AcrQuic__QSent], la: int, cutoff: int, acc: list[int]) -> list[int]:
-    if (ks is None):
+def acr_quic__acked_ranges_loop(sent: AcrQuic__SentTree, rs: list[tuple[int, int]], acc: list[AcrQuic__QSent]) -> list[AcrQuic__QSent]:
+    if (rs is None):
         return acc
     else:
-        pn = head(ks)
-        lost = (
-            al_bool((pn < la)) and
-            (al_bool((al_wrap((la - pn)) >= 3)) or al_bool((acr_quic__qsent_time(sent.get(pn)) <= cutoff)))
-        )
-        return acr_quic__lost_pns(tail(ks), sent, la, cutoff, (cons(pn, acc) if al_truthy(lost) else acc))
+        return acr_quic__acked_ranges_loop(sent, tail(rs), acr_quic__sn_range_desc(sent, tail(head(rs)), head(head(rs)), acc))
+
+# In-flight packets the ACK ranges cover, in descending packet number order. Decoded ranges are disjoint
+# and descending, so each costs one O(log n) range query plus the packets it acknowledges, never a pass
+# over every packet in flight; any other range list (built only by local callers) is scanned in full.
+# local
+def acr_quic__acked_packets(sent: AcrQuic__SentTree, rs: list[tuple[int, int]]) -> list[AcrQuic__QSent]:
+    if al_truthy(acr_quic__ranges_descending(rs)):
+        return acr_quic__acked_ranges_loop(sent, reverse(rs), None)
+    else:
+        return acr_quic__acked_scan(reverse(acr_quic__sn_all(sent, None)), rs, None)
+
+# Packets of ps (in flight, numbered below la, descending) that cross the packet or time threshold, in
+# the same order.
+# local
+def acr_quic__lost_packets(ps: list[AcrQuic__QSent], la: int, cutoff: int, acc: list[AcrQuic__QSent]) -> list[AcrQuic__QSent]:
+    if (ps is None):
+        return reverse(acc)
+    else:
+        p = head(ps)
+        return acr_quic__lost_packets(tail(ps), la, cutoff, (
+            cons(p, acc)
+            if ((al_wrap((la - acr_quic__qsent_pn(p))) >= 3) or (acr_quic__qsent_time(p) <= cutoff))
+            else acc
+        ))
 
 # Declare packets lost: release in-flight bytes, requeue their frames and react once to congestion.
 # local
-def acr_quic__declare_lost(c: AcrQuic__QConn, i: int, pns: list[int], latest: int, now: int) -> AcrQuic__QConn:
-    if (pns is None):
+def acr_quic__declare_lost(c: AcrQuic__QConn, i: int, ps: list[AcrQuic__QSent], latest: int, now: int) -> AcrQuic__QConn:
+    if (ps is None):
         return acr_quic__qconn_with_cc(c, acr_quic__cc_on_loss(acr_quic__qconn_cc(c), latest, now))
     else:
         sp = acr_quic__cspace(c, i)
-        p = acr_quic__qspace_sent(sp).get(head(pns))
-        c1 = acr_quic__cset(c, i, acr_quic__qspace_with_sent(sp, map_del(acr_quic__qspace_sent(sp), head(pns))))
+        p = head(ps)
+        c1 = acr_quic__cset(c, i, acr_quic__qspace_with_sent(sp, acr_quic__sn_del(acr_quic__qspace_sent(sp), acr_quic__qsent_pn(p))))
         cc = acr_quic__qconn_cc(c1)
         cnt = acr_quic__qconn_cnt(c1)
         c2 = acr_quic__qconn_with_cnt(
@@ -2480,7 +2724,13 @@ def acr_quic__declare_lost(c: AcrQuic__QConn, i: int, pns: list[int], latest: in
             ),
             acr_quic__qcnt_with_lost(cnt, al_wrap((acr_quic__qcnt_lost(cnt) + 1)))
         )
-        return acr_quic__declare_lost(acr_quic__requeue(c2, i, p), i, tail(pns), acr_quic__imax(latest, acr_quic__qsent_time(p)), now)
+        return acr_quic__declare_lost(acr_quic__requeue(c2, i, p), i, tail(ps), acr_quic__imax(latest, acr_quic__qsent_time(p)), now)
+
+# In-flight packets of space i numbered below its largest acknowledged packet, descending: the only
+# candidates for loss and time-threshold deadlines.
+# local
+def acr_quic__below_largest_acked(sp: AcrQuic__QSpace) -> list[AcrQuic__QSent]:
+    return acr_quic__sn_range_desc(acr_quic__qspace_sent(sp), -1, al_wrap((acr_quic__qspace_largest_acked(sp) - 1)), None)
 
 # Run packet- and time-threshold loss detection on space i.
 # local
@@ -2490,7 +2740,7 @@ def acr_quic__detect_loss(c: AcrQuic__QConn, i: int, now: int) -> AcrQuic__QConn
     if (la < 0):
         return c
     else:
-        lost = acr_quic__lost_pns(map_keys(acr_quic__qspace_sent(sp)), acr_quic__qspace_sent(sp), la, al_wrap((now - acr_quic__loss_delay(c))), None)
+        lost = acr_quic__lost_packets(acr_quic__below_largest_acked(sp), la, al_wrap((now - acr_quic__loss_delay(c))), None)
         if (lost is None):
             return c
         else:
@@ -2513,16 +2763,13 @@ def acr_quic__on_ack_ne(c: AcrQuic__QConn, i: int, rs: list[tuple[int, int]], no
         return acr_quic__fail(c, 10, "ACK of unsent packet")
     else:
         sent = acr_quic__qspace_sent(sp)
-        acked = acr_quic__acked_pns(map_keys(sent), rs, None)
+        acked = acr_quic__acked_packets(sent, rs)
         if (acked is None):
             return c
         else:
             c1 = acr_quic__ack_each(c, i, acked)
-            c2 = (
-                acr_quic__rtt_update(c1, al_wrap((now - acr_quic__qsent_time(sent.get(largest)))))
-                if (largest in sent)
-                else c1
-            )
+            lp = acr_quic__sn_get(sent, largest)
+            c2 = (c1 if (lp is None) else acr_quic__rtt_update(c1, al_wrap((now - acr_quic__qsent_time(lp)))))
             sp2 = acr_quic__cspace(c2, i)
             c3 = acr_quic__cset(c2, i, acr_quic__qspace_with_largest_acked(
                 sp2,
@@ -2531,31 +2778,25 @@ def acr_quic__on_ack_ne(c: AcrQuic__QConn, i: int, rs: list[tuple[int, int]], no
             c4 = acr_quic__qconn_with_cc(c3, acr_quic__qcong_with_pto_count(acr_quic__qconn_cc(c3), 0))
             return acr_quic__detect_loss(c4, i, now)
 
+# Earliest non-negative deadline of ps (send time plus delay), else best.
+# local
+def acr_quic__loss_deadline_loop(ps: list[AcrQuic__QSent], delay: int, best: int) -> int:
+    if (ps is None):
+        return best
+    else:
+        dl = al_wrap((acr_quic__qsent_time(head(ps)) + delay))
+        return acr_quic__loss_deadline_loop(tail(ps), delay, (dl if ((dl >= 0) and ((best < 0) or (dl < best))) else best))
+
 # Earliest time-threshold loss deadline for space i, or -1.
 # local
-def acr_quic__loss_deadline(c: AcrQuic__QConn, i: int, ks: list[int], best: int) -> int:
-    if (ks is None):
-        return best
-    else:
-        sp = acr_quic__cspace(c, i)
-        p = acr_quic__qspace_sent(sp).get(head(ks))
-        dl = al_wrap((acr_quic__qsent_time(p) + acr_quic__loss_delay(c)))
-        cand = (dl if (head(ks) < acr_quic__qspace_largest_acked(sp)) else -1)
-        return acr_quic__loss_deadline(c, i, tail(ks), (cand if ((cand >= 0) and ((best < 0) or (cand < best))) else best))
-
-# Latest send time among in-flight packets of a space, or -1.
-# local
-def acr_quic__last_sent_time(ks: list[int], sent: dict[int, AcrQuic__QSent], best: int) -> int:
-    if (ks is None):
-        return best
-    else:
-        return acr_quic__last_sent_time(tail(ks), sent, acr_quic__imax(best, acr_quic__qsent_time(sent.get(head(ks)))))
+def acr_quic__loss_deadline(c: AcrQuic__QConn, i: int) -> int:
+    return acr_quic__loss_deadline_loop(acr_quic__below_largest_acked(acr_quic__cspace(c, i)), acr_quic__loss_delay(c), -1)
 
 # PTO deadline for space i (backoff 2^pto-count), or -1 when nothing is in flight.
 # local
 def acr_quic__pto_deadline(c: AcrQuic__QConn, i: int) -> int:
     sp = acr_quic__cspace(c, i)
-    ls = acr_quic__last_sent_time(map_keys(acr_quic__qspace_sent(sp)), acr_quic__qspace_sent(sp), -1)
+    ls = acr_quic__sn_tmax(acr_quic__qspace_sent(sp))
     if ((ls < 0) or (not al_truthy(acr_quic__keys_ok(acr_quic__qspace_tx(sp))))):
         return -1
     else:
@@ -2582,12 +2823,11 @@ def acr_quic__pto_any(c: AcrQuic__QConn) -> int:
 # local
 def acr_quic__probe_space(c: AcrQuic__QConn, i: int) -> AcrQuic__QConn:
     sp = acr_quic__cspace(c, i)
-    ks = map_keys(acr_quic__qspace_sent(sp))
-    if ((ks is None) or (not al_truthy(acr_quic__keys_ok(acr_quic__qspace_tx(sp))))):
+    p = acr_quic__sn_min(acr_quic__qspace_sent(sp))
+    if ((p is None) or (not al_truthy(acr_quic__keys_ok(acr_quic__qspace_tx(sp))))):
         return c
     else:
-        p = acr_quic__qspace_sent(sp).get(head(ks))
-        c1 = acr_quic__cset(c, i, acr_quic__qspace_with_sent(sp, map_del(acr_quic__qspace_sent(sp), head(ks))))
+        c1 = acr_quic__cset(c, i, acr_quic__qspace_with_sent(sp, acr_quic__sn_drop_min(acr_quic__qspace_sent(sp))))
         cc = acr_quic__qconn_cc(c1)
         return acr_quic__requeue(acr_quic__qconn_with_cc(
             c1,
@@ -3295,6 +3535,85 @@ def acr_quic__debug_dgrams_loop(c: AcrQuic__QConn, i: int, ds: list[str], acc: l
 def acr_quic__quic_debug_dgrams(cfg: AcrQuic__QuicConfig, client: bool, i: int, ds: list[str]) -> list[list[int]]:
     return acr_quic__debug_dgrams_loop(acr_quic__new_conn(client, -1, "", 0, "peerscid", "ourscid1", "origdcid", cfg, sha256("acr_quic debug"), 0, None), i, ds, None)
 
+# Packets pn, pn+step, ... below hi added to st: packet pn has 1000 + 50 * (pn mod 5) bytes, was sent at
+# time 10 + pn and carries MAX_DATA pn.
+# local
+def acr_quic__debug_sent(pn: int, hi: int, step: int, st: AcrQuic__SentTree) -> AcrQuic__SentTree:
+    if (pn >= hi):
+        return st
+    else:
+        return acr_quic__debug_sent(al_wrap((pn + step)), hi, step, acr_quic__sn_put(st, acr_quic__make_qsent(
+            pn,
+            al_wrap((10 + pn)),
+            al_wrap((1000 + al_wrap((50 * (pn % 5))))),
+            [AcrQuic__FMaxData(pn)]
+        )))
+
+# Sum of the packet numbers of ps.
+# local
+def acr_quic__pn_sum(ps: list[AcrQuic__QSent], acc: int) -> int:
+    if (ps is None):
+        return acc
+    else:
+        return acr_quic__pn_sum(tail(ps), al_wrap((acc + acr_quic__qsent_pn(head(ps)))))
+
+# Order-sensitive digest of queued MAX_DATA frames: the sum of (position + 1) * limit.
+# local
+def acr_quic__pending_digest(fs: list[AcrQuic__QFrame], i: int, acc: int) -> int:
+    if (fs is None):
+        return acc
+    else:
+        return acr_quic__pending_digest(tail(fs), al_wrap((i + 1)), (lambda __xar_m: (
+            (lambda v: al_wrap((acc + al_wrap((al_wrap((i + 1)) * v)))))(__xar_m.limit)
+            if isinstance(__xar_m, AcrQuic__FMaxData)
+            else acc
+        ))(head(fs)))
+
+# Run k PTO expiries.
+# local
+def acr_quic__debug_ptos(c: AcrQuic__QConn, k: int) -> AcrQuic__QConn:
+    if (k <= 0):
+        return c
+    else:
+        return acr_quic__debug_ptos(acr_quic__on_pto(c), al_wrap((k - 1)))
+
+# Test hook: an established connection with application keys whose application space has packets 0,
+# step, 2*step, ... below n in flight (see debug-sent; the next packet number is n) processes frames as
+# the payload of one packet at time now, then runs ptos PTO expiries. Reports (err-code in-flight
+# bytes-in-flight largest-acked cwnd lost queued-frames pn-sum loss-deadline pto-deadline queued-digest)
+# of that space, pn-sum being the sum of the packet numbers still in flight.
+def acr_quic__quic_debug_acks(cfg: AcrQuic__QuicConfig, n: int, step: int, fs: list[AcrQuic__QFrame], now: int, ptos: int) -> list[int]:
+    k = acr_quic__quic_derive_keys(sha256("acr_quic debug acks"))
+    c0 = acr_quic__install_keys(acr_quic__qconn_with_state(
+        acr_quic__new_conn(None, -1, "", 0, "peerscid", "ourscid1", "origdcid", cfg, sha256("acr_quic debug"), 0, None),
+        1
+    ), 2, k, k)
+    sp = acr_quic__cspace(c0, 2)
+    sent = acr_quic__debug_sent(0, n, acr_quic__imax(step, 1), AcrQuic__SnTip())
+    c1 = acr_quic__qconn_with_cc(
+        acr_quic__cset(c0, 2, acr_quic__qspace_with_next_pn(acr_quic__qspace_with_sent(sp, sent), n)),
+        acr_quic__qcong_with_bif(
+            acr_quic__qconn_cc(c0),
+            acr_quic__sent_bytes(acr_quic__sn_all(sent, None), 0)
+        )
+    )
+    c = acr_quic__debug_ptos(acr_quic__frames_loop(c1, 2, fs, now), ptos)
+    sp2 = acr_quic__cspace(c, 2)
+    left = acr_quic__sn_all(acr_quic__qspace_sent(sp2), None)
+    return [
+        acr_quic__qconn_err_code(c),
+        al_len(left),
+        acr_quic__qcong_bif(acr_quic__qconn_cc(c)),
+        acr_quic__qspace_largest_acked(sp2),
+        acr_quic__qcong_cwnd(acr_quic__qconn_cc(c)),
+        acr_quic__qcnt_lost(acr_quic__qconn_cnt(c)),
+        al_len(acr_quic__qspace_pending(sp2)),
+        acr_quic__pn_sum(left, 0),
+        acr_quic__loss_deadline(c, 2),
+        acr_quic__pto_deadline(c, 2),
+        acr_quic__pending_digest(acr_quic__qspace_pending(sp2), 0, 0)
+    ]
+
 # ACK frame for the received ranges of a space.
 # local
 def acr_quic__make_ack(sp: AcrQuic__QSpace) -> AcrQuic__QFrame:
@@ -3431,7 +3750,7 @@ def acr_quic__send_packet(c: AcrQuic__QConn, i: int, fs: list[AcrQuic__QFrame], 
         (
             acr_quic__qspace_with_sent(
                 sp,
-                map_put(acr_quic__qspace_sent(sp), pn, acr_quic__make_qsent(pn, now, al_len(pkt), fs))
+                acr_quic__sn_put(acr_quic__qspace_sent(sp), acr_quic__make_qsent(pn, now, al_len(pkt), fs))
             )
             if al_truthy(elic)
             else sp
@@ -3716,7 +4035,7 @@ def acr_quic__all_acked(c: AcrQuic__QConn) -> bool:
         al_bool((acr_quic__qconn_sendq(c) is None)) and
         (
             al_bool((acr_quic__qspace_pending(acr_quic__qconn_sp2(c)) is None)) and
-            al_bool(al_num_eq(al_len(map_keys(acr_quic__qspace_sent(acr_quic__qconn_sp2(c)))), 0))
+            al_bool(al_num_eq(acr_quic__sn_count(acr_quic__qspace_sent(acr_quic__qconn_sp2(c))), 0))
         )
     )
 
@@ -3815,7 +4134,7 @@ def acr_quic__next_deadline(c: AcrQuic__QConn) -> int:
             -1
             if (al_truthy(acr_quic__qconn_client(c)) or (not al_num_eq(acr_quic__qconn_state(c), 0)))
             else al_wrap((acr_quic__qconn_born(c) + acr_quic__hs_timeout_ns(c)))
-        ), acr_quic__dl_min(al_wrap((acr_quic__qconn_last_rx(c) + al_wrap((acr_quic__quicconfig_idle_ms(acr_quic__qconn_cfg(c)) * 1000000)))), acr_quic__dl_min(acr_quic__pto_any(c), acr_quic__dl_min(acr_quic__loss_deadline(c, 0, map_keys(acr_quic__qspace_sent(acr_quic__qconn_sp0(c))), -1), acr_quic__dl_min(acr_quic__loss_deadline(c, 1, map_keys(acr_quic__qspace_sent(acr_quic__qconn_sp1(c))), -1), acr_quic__loss_deadline(c, 2, map_keys(acr_quic__qspace_sent(acr_quic__qconn_sp2(c))), -1)))))))
+        ), acr_quic__dl_min(al_wrap((acr_quic__qconn_last_rx(c) + al_wrap((acr_quic__quicconfig_idle_ms(acr_quic__qconn_cfg(c)) * 1000000)))), acr_quic__dl_min(acr_quic__pto_any(c), acr_quic__dl_min(acr_quic__loss_deadline(c, 0), acr_quic__dl_min(acr_quic__loss_deadline(c, 1), acr_quic__loss_deadline(c, 2)))))))
 
 # Timer expiry: time-threshold losses, PTO probes, idle timeout and the server handshake timeout.
 # local

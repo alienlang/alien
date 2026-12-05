@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 270 fns, 24 structs | 46 effectful]
+// [Alien pure view (rust) | 292 fns, 25 structs | 46 effectful]
 // effects: spawn=5
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -10,7 +10,7 @@ fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 pub mod acr_quic {
-    // export: quicconfig, quicidentity, quicconn, quiclistener, quicstats, qkeys, qhdr, qpacket, qframe, fpadding, fping, fack, fresetstream, fstopsending, fcrypto, fnewtoken, fstream, fmaxdata, fmaxstreamdata, fmaxstreams, fblocked, fpathchallenge, fpathresponse, fconnclose, fhandshakedone, qmsg, qreply, qrbool, qrint, qrdata, qrconn, qrinfo, make-quicconfig, quicconfig-alpn, quicconfig-drop-every, quicconfig-pub, quicidentity-seed, quicidentity-pub, make-qkeys, qkeys-key, qkeys-iv, qkeys-hp, qhdr-long, qhdr-ptype, qhdr-dcid, qhdr-scid, qhdr-token, qhdr-pnoff, qhdr-end, qpacket-pn, qpacket-payload, make-quicconn, quicconn-pid, quicconn-client, quiclistener-port, quicstats-state, quicstats-cwnd, quicstats-ssthresh, quicstats-bif, quicstats-sent, quicstats-recv, quicstats-lost, quicstats-retx, quicstats-dropped, quicstats-srtt-us, quicstats-peer-code, quicstats-local-code, quicstats-streams, quic-hex, quic-unhex, quic-vlq-len, quic-vlq-encode, quic-vlq-decode, quic-vlq-decode-min, quic-pn-encode-len, quic-pn-decode, quic-encode-frame, quic-encode-frames, quic-decode-frames, quic-initial-secrets, quic-derive-keys, quic-protect-long, quic-protect-short, quic-parse-header, quic-unprotect, quic-new-identity, quic-server-config, quic-client-config, quic-config-with-drop, quic-config-with-windows, quic-listen, quic-listener-port, quic-listener-conns, quic-accept, quic-accept-async, quic-listener-close, quic-pn-window-add, quic-pn-window-dup, quic-debug-frames, quic-debug-dgrams, quic-connect, quic-open-stream, quic-stream-send, quic-stream-recv, quic-stream-reset, quic-accept-stream, quic-accept-stream-async, quic-close, quic-stats
+    // export: quicconfig, quicidentity, quicconn, quiclistener, quicstats, qkeys, qhdr, qpacket, qframe, fpadding, fping, fack, fresetstream, fstopsending, fcrypto, fnewtoken, fstream, fmaxdata, fmaxstreamdata, fmaxstreams, fblocked, fpathchallenge, fpathresponse, fconnclose, fhandshakedone, qmsg, qreply, qrbool, qrint, qrdata, qrconn, qrinfo, make-quicconfig, quicconfig-alpn, quicconfig-drop-every, quicconfig-pub, quicidentity-seed, quicidentity-pub, make-qkeys, qkeys-key, qkeys-iv, qkeys-hp, qhdr-long, qhdr-ptype, qhdr-dcid, qhdr-scid, qhdr-token, qhdr-pnoff, qhdr-end, qpacket-pn, qpacket-payload, make-quicconn, quicconn-pid, quicconn-client, quiclistener-port, quicstats-state, quicstats-cwnd, quicstats-ssthresh, quicstats-bif, quicstats-sent, quicstats-recv, quicstats-lost, quicstats-retx, quicstats-dropped, quicstats-srtt-us, quicstats-peer-code, quicstats-local-code, quicstats-streams, quic-hex, quic-unhex, quic-vlq-len, quic-vlq-encode, quic-vlq-decode, quic-vlq-decode-min, quic-pn-encode-len, quic-pn-decode, quic-encode-frame, quic-encode-frames, quic-decode-frames, quic-initial-secrets, quic-derive-keys, quic-protect-long, quic-protect-short, quic-parse-header, quic-unprotect, quic-new-identity, quic-server-config, quic-client-config, quic-config-with-drop, quic-config-with-windows, quic-listen, quic-listener-port, quic-listener-conns, quic-accept, quic-accept-async, quic-listener-close, quic-pn-window-add, quic-pn-window-dup, quic-debug-frames, quic-debug-dgrams, quic-debug-acks, quic-connect, quic-open-stream, quic-stream-send, quic-stream-recv, quic-stream-reset, quic-accept-stream, quic-accept-stream-async, quic-close, quic-stats
 
     use acr_net::*;
 
@@ -1199,6 +1199,14 @@ pub mod acr_quic {
         CkNode(Box<ChunkTree>, i64, String, Box<ChunkTree>, i64, i64),
     }
 
+    /// In-flight packets of one packet number space, ordered by packet number: an AVL tree whose nodes cache
+    /// their height, packet count and latest send time (SnTip is the empty tree).
+    #[derive(Debug, Clone, PartialEq)]
+    pub enum SentTree {
+        SnTip,
+        SnNode(Box<SentTree>, QSent, Box<SentTree>, i64, i64, i64),
+    }
+
     /// One packet number space: numbering, received ranges and replay floor, sent packets, queued frames, CRYPTO
     /// stream state (reassembly chunks, contiguous offset, unparsed handshake bytes) and keys.
     pub struct QSpace {
@@ -1208,7 +1216,7 @@ pub mod acr_quic {
         pub rx_floor: i64,
         pub ack_pending: bool,
         pub largest_acked: i64,
-        pub sent: HashMap<i64, QSent>,
+        pub sent: SentTree,
         pub pending: Vec<QFrame>,
         pub crypto_tx: i64,
         pub crypto_rx: ChunkTree,
@@ -1218,7 +1226,7 @@ pub mod acr_quic {
         pub rx: QKeys,
     }
 
-    pub fn make_qspace(next_pn: i64, largest_rx: i64, rx_ranges: Vec<(i64, i64)>, rx_floor: i64, ack_pending: bool, largest_acked: i64, sent: HashMap<i64, QSent>, pending: Vec<QFrame>, crypto_tx: i64, crypto_rx: ChunkTree, crypto_rx_off: i64, crypto_buf: String, tx: QKeys, rx: QKeys) -> QSpace {
+    pub fn make_qspace(next_pn: i64, largest_rx: i64, rx_ranges: Vec<(i64, i64)>, rx_floor: i64, ack_pending: bool, largest_acked: i64, sent: SentTree, pending: Vec<QFrame>, crypto_tx: i64, crypto_rx: ChunkTree, crypto_rx_off: i64, crypto_buf: String, tx: QKeys, rx: QKeys) -> QSpace {
         QSpace { next_pn, largest_rx, rx_ranges, rx_floor, ack_pending, largest_acked, sent, pending, crypto_tx, crypto_rx, crypto_rx_off, crypto_buf, tx, rx }
     }
 
@@ -1397,7 +1405,7 @@ pub mod acr_quic {
             0,
             None,
             -1,
-            HashMap::new(),
+            acr_quic::SentTree::SnTip,
             None,
             0,
             acr_quic::ChunkTree::CkTip,
@@ -1618,11 +1626,11 @@ pub mod acr_quic {
 
     /// Sum the in-flight bytes of sent packets.
     // local
-    fn sent_bytes(ks: Vec<i64>, sent: HashMap<i64, QSent>, acc: i64) -> i64 {
-        if ks.is_none() {
+    fn sent_bytes(ps: Vec<QSent>, acc: i64) -> i64 {
+        if ps.is_none() {
             acc
         } else {
-            sent_bytes(tail(ks), sent, al_wrap((acc + qsent_size(sent.get(head(ks))))))
+            sent_bytes(tail(ps), al_wrap((acc + qsent_size(head(ps)))))
         }
     }
 
@@ -1632,11 +1640,14 @@ pub mod acr_quic {
         let sp = cspace(c, i);
         let sent = qspace_sent(sp);
         let cc = qconn_cc(c);
-        let freed = sent_bytes(map_keys(sent), sent, 0);
+        let freed = sent_bytes(sn_all(sent, None), 0);
         qconn_with_cc(
             cset(c, i, qspace_with_ack_pending(
                 qspace_with_pending(
-                    qspace_with_sent(qspace_with_rx(qspace_with_tx(sp, no_keys()), no_keys()), HashMap::new()),
+                    qspace_with_sent(
+                        qspace_with_rx(qspace_with_tx(sp, no_keys()), no_keys()),
+                        acr_quic::SentTree::SnTip
+                    ),
                     None
                 ),
                 None
@@ -2524,6 +2535,238 @@ pub mod acr_quic {
         }
     }
 
+    /// Height of a sent-packet tree (0 when empty).
+    // local
+    fn sn_height(st: SentTree) -> i64 {
+        match st {
+            acr_quic::SentTree::SnNode(_, _, _, h, _, _) => {
+                h
+            }
+            _ => {
+                0
+            }
+        }
+    }
+
+    /// Number of in-flight packets in a sent-packet tree, cached in every node.
+    // local
+    fn sn_count(st: SentTree) -> i64 {
+        match st {
+            acr_quic::SentTree::SnNode(_, _, _, _, n, _) => {
+                n
+            }
+            _ => {
+                0
+            }
+        }
+    }
+
+    /// Latest send time in a sent-packet tree, cached in every node; never below -1, the empty tree's value.
+    // local
+    fn sn_tmax(st: SentTree) -> i64 {
+        match st {
+            acr_quic::SentTree::SnNode(_, _, _, _, _, tm) => {
+                tm
+            }
+            _ => {
+                -1
+            }
+        }
+    }
+
+    /// Node over two subtrees with its cached height, packet count and latest send time.
+    // local
+    fn sn_node(l: SentTree, p: QSent, r: SentTree) -> SentTree {
+        acr_quic::SentTree::SnNode(
+            Box::new(l),
+            p,
+            Box::new(r),
+            al_wrap((1 + imax(sn_height(l), sn_height(r)))),
+            al_wrap((1 + al_wrap((sn_count(l) + sn_count(r))))),
+            imax(qsent_time(p), imax(sn_tmax(l), sn_tmax(r)))
+        )
+    }
+
+    /// Node over subtrees whose heights differ by at most 2, rotated back into AVL balance.
+    // local
+    fn sn_balance(l: SentTree, p: QSent, r: SentTree) -> SentTree {
+        let hl = sn_height(l);
+        let hr = sn_height(r);
+        if (hl > al_wrap((hr + 1))) {
+            match l {
+                acr_quic::SentTree::SnNode(ll, lp, lr, _, _, _) => {
+                    if (sn_height(ll) >= sn_height(lr)) {
+                        sn_node(ll, lp, sn_node(lr, p, r))
+                    } else {
+                        match lr {
+                            acr_quic::SentTree::SnNode(ml, mp, mr, _, _, _) => {
+                                sn_node(sn_node(ll, lp, ml), mp, sn_node(mr, p, r))
+                            }
+                            _ => {
+                                sn_node(l, p, r)
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    sn_node(l, p, r)
+                }
+            }
+        } else if (hr > al_wrap((hl + 1))) {
+            match r {
+                acr_quic::SentTree::SnNode(rl, rp, rr, _, _, _) => {
+                    if (sn_height(rr) >= sn_height(rl)) {
+                        sn_node(sn_node(l, p, rl), rp, rr)
+                    } else {
+                        match rl {
+                            acr_quic::SentTree::SnNode(ml, mp, mr, _, _, _) => {
+                                sn_node(sn_node(l, p, ml), mp, sn_node(mr, rp, rr))
+                            }
+                            _ => {
+                                sn_node(l, p, r)
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    sn_node(l, p, r)
+                }
+            }
+        } else {
+            sn_node(l, p, r)
+        }
+    }
+
+    /// Insert packet p (replacing an entry with the same packet number).
+    // local
+    fn sn_put(st: SentTree, p: QSent) -> SentTree {
+        match st {
+            acr_quic::SentTree::SnNode(l, q, r, _, _, _) => {
+                if (qsent_pn(p) < qsent_pn(q)) {
+                    sn_balance(sn_put(l, p), q, r)
+                } else if (qsent_pn(p) > qsent_pn(q)) {
+                    sn_balance(l, q, sn_put(r, p))
+                } else {
+                    sn_node(l, p, r)
+                }
+            }
+            _ => {
+                sn_node(acr_quic::SentTree::SnTip, p, acr_quic::SentTree::SnTip)
+            }
+        }
+    }
+
+    /// In-flight packet pn, or nil.
+    // local
+    fn sn_get(st: SentTree, pn: i64) -> Option<QSent> {
+        match st {
+            acr_quic::SentTree::SnNode(l, q, r, _, _, _) => {
+                if (pn < qsent_pn(q)) {
+                    sn_get(l, pn)
+                } else if (pn > qsent_pn(q)) {
+                    sn_get(r, pn)
+                } else {
+                    q
+                }
+            }
+            _ => {
+                None
+            }
+        }
+    }
+
+    /// Oldest (lowest numbered) in-flight packet, or nil when the tree is empty.
+    // local
+    fn sn_min(st: SentTree) -> Option<QSent> {
+        match st {
+            acr_quic::SentTree::SnNode(l, q, _, _, _, _) => {
+                if (sn_count(l) == 0) {
+                    q
+                } else {
+                    sn_min(l)
+                }
+            }
+            _ => {
+                None
+            }
+        }
+    }
+
+    /// Tree without its lowest numbered packet.
+    // local
+    fn sn_drop_min(st: SentTree) -> SentTree {
+        match st {
+            acr_quic::SentTree::SnNode(l, q, r, _, _, _) => {
+                if (sn_count(l) == 0) {
+                    r
+                } else {
+                    sn_balance(sn_drop_min(l), q, r)
+                }
+            }
+            _ => {
+                st
+            }
+        }
+    }
+
+    /// Tree without packet pn (unchanged when pn is not in flight).
+    // local
+    fn sn_del(st: SentTree, pn: i64) -> SentTree {
+        match st {
+            acr_quic::SentTree::SnNode(l, q, r, _, _, _) => {
+                if (pn < qsent_pn(q)) {
+                    sn_balance(sn_del(l, pn), q, r)
+                } else if (pn > qsent_pn(q)) {
+                    sn_balance(l, q, sn_del(r, pn))
+                } else {
+                    let m = sn_min(r);
+                    if m.is_none() {
+                        l
+                    } else {
+                        sn_balance(l, m, sn_drop_min(r))
+                    }
+                }
+            }
+            _ => {
+                st
+            }
+        }
+    }
+
+    /// Packets numbered in [lo, hi] in descending packet number order, prepended to acc: O(log n) plus the
+    /// packets returned.
+    // local
+    fn sn_range_desc(st: SentTree, lo: i64, hi: i64, acc: Vec<QSent>) -> Vec<QSent> {
+        match st {
+            acr_quic::SentTree::SnNode(l, q, r, _, _, _) => {
+                let k = qsent_pn(q);
+                let acc1 = (if (k > lo) { sn_range_desc(l, lo, hi, acc) } else { acc });
+                let acc2 = (if ((k >= lo) && (k <= hi)) { cons(q, acc1) } else { acc1 });
+                if (k < hi) {
+                    sn_range_desc(r, lo, hi, acc2)
+                } else {
+                    acc2
+                }
+            }
+            _ => {
+                acc
+            }
+        }
+    }
+
+    /// Every in-flight packet in descending packet number order, prepended to acc.
+    // local
+    fn sn_all(st: SentTree, acc: Vec<QSent>) -> Vec<QSent> {
+        match st {
+            acr_quic::SentTree::SnNode(l, q, r, _, _, _) => {
+                sn_all(r, cons(q, sn_all(l, acc)))
+            }
+            _ => {
+                acc
+            }
+        }
+    }
+
     /// Time-threshold loss delay: 9/8 of the larger RTT estimate, at least 1 ms.
     // local
     fn loss_delay(c: QConn) -> i64 {
@@ -2653,58 +2896,116 @@ pub mod acr_quic {
         )
     }
 
-    /// Process each newly acknowledged packet number of space i.
+    /// Process each newly acknowledged packet of space i, in descending packet number order.
     // local
-    fn ack_each(c: QConn, i: i64, pns: Vec<i64>) -> QConn {
-        if pns.is_none() {
+    fn ack_each(c: QConn, i: i64, ps: Vec<QSent>) -> QConn {
+        if ps.is_none() {
             c
         } else {
             let sp = cspace(c, i);
-            let p = qspace_sent(sp).get(head(pns));
-            let c1 = cset(c, i, qspace_with_sent(sp, map_del(qspace_sent(sp), head(pns))));
-            ack_each(qconn_with_cc(c1, cc_on_ack(qconn_cc(c1), p)), i, tail(pns))
+            let p = head(ps);
+            let c1 = cset(c, i, qspace_with_sent(sp, sn_del(qspace_sent(sp), qsent_pn(p))));
+            ack_each(qconn_with_cc(c1, cc_on_ack(qconn_cc(c1), p)), i, tail(ps))
         }
     }
 
-    /// Sent packet numbers covered by the ACK ranges.
+    /// True when every range of rs is non-empty and lies strictly below the range before it, as in every
+    /// decoded ACK frame, so no packet number falls in two ranges.
     // local
-    fn acked_pns(ks: Vec<i64>, rs: Vec<(i64, i64)>, acc: Vec<i64>) -> Vec<i64> {
-        if ks.is_none() {
-            acc
+    fn ranges_descending(rs: Vec<(i64, i64)>) -> bool {
+        if rs.is_none() {
+            true
         } else {
-            acked_pns(tail(ks), rs, (if al_truthy(in_ranges(rs, head(ks))) { cons(head(ks), acc) } else { acc }))
+            ranges_desc_loop(tail(rs), head(rs))
         }
     }
 
-    /// Packets older than the largest acknowledged that cross the packet or time threshold.
+    /// ranges-descending step: prev is the range before rs.
     // local
-    fn lost_pns(ks: Vec<i64>, sent: HashMap<i64, QSent>, la: i64, cutoff: i64, acc: Vec<i64>) -> Vec<i64> {
-        if ks.is_none() {
+    fn ranges_desc_loop(rs: Vec<(i64, i64)>, prev: (i64, i64)) -> bool {
+        if (tail(prev) > head(prev)) {
+            None
+        } else if rs.is_none() {
+            true
+        } else if (head(head(rs)) >= tail(prev)) {
+            None
+        } else {
+            ranges_desc_loop(tail(rs), head(rs))
+        }
+    }
+
+    /// In-flight packets of ps (ascending) inside any range of rs, prepended to acc (so in descending order).
+    // local
+    fn acked_scan(ps: Vec<QSent>, rs: Vec<(i64, i64)>, acc: Vec<QSent>) -> Vec<QSent> {
+        if ps.is_none() {
             acc
         } else {
-            let pn = head(ks);
-            let lost = ((pn < la) && ((al_wrap((la - pn)) >= 3) || (qsent_time(sent.get(pn)) <= cutoff)));
-            lost_pns(tail(ks), sent, la, cutoff, (if al_truthy(lost) { cons(pn, acc) } else { acc }))
+            acked_scan(tail(ps), rs, (if al_truthy(in_ranges(rs, qsent_pn(head(ps)))) { cons(head(ps), acc) } else { acc }))
+        }
+    }
+
+    /// In-flight packets of the ascending disjoint ranges rs, each range prepended to acc in descending order.
+    // local
+    fn acked_ranges_loop(sent: SentTree, rs: Vec<(i64, i64)>, acc: Vec<QSent>) -> Vec<QSent> {
+        if rs.is_none() {
+            acc
+        } else {
+            acked_ranges_loop(sent, tail(rs), sn_range_desc(sent, tail(head(rs)), head(head(rs)), acc))
+        }
+    }
+
+    /// In-flight packets the ACK ranges cover, in descending packet number order. Decoded ranges are disjoint
+    /// and descending, so each costs one O(log n) range query plus the packets it acknowledges, never a pass
+    /// over every packet in flight; any other range list (built only by local callers) is scanned in full.
+    // local
+    fn acked_packets(sent: SentTree, rs: Vec<(i64, i64)>) -> Vec<QSent> {
+        if al_truthy(ranges_descending(rs)) {
+            acked_ranges_loop(sent, reverse(rs), None)
+        } else {
+            acked_scan(reverse(sn_all(sent, None)), rs, None)
+        }
+    }
+
+    /// Packets of ps (in flight, numbered below la, descending) that cross the packet or time threshold, in
+    /// the same order.
+    // local
+    fn lost_packets(ps: Vec<QSent>, la: i64, cutoff: i64, acc: Vec<QSent>) -> Vec<QSent> {
+        if ps.is_none() {
+            reverse(acc)
+        } else {
+            let p = head(ps);
+            lost_packets(tail(ps), la, cutoff, if ((al_wrap((la - qsent_pn(p))) >= 3) || (qsent_time(p) <= cutoff)) {
+                cons(p, acc)
+            } else {
+                acc
+            })
         }
     }
 
     /// Declare packets lost: release in-flight bytes, requeue their frames and react once to congestion.
     // local
-    fn declare_lost(c: QConn, i: i64, pns: Vec<i64>, latest: i64, now: i64) -> QConn {
-        if pns.is_none() {
+    fn declare_lost(c: QConn, i: i64, ps: Vec<QSent>, latest: i64, now: i64) -> QConn {
+        if ps.is_none() {
             qconn_with_cc(c, cc_on_loss(qconn_cc(c), latest, now))
         } else {
             let sp = cspace(c, i);
-            let p = qspace_sent(sp).get(head(pns));
-            let c1 = cset(c, i, qspace_with_sent(sp, map_del(qspace_sent(sp), head(pns))));
+            let p = head(ps);
+            let c1 = cset(c, i, qspace_with_sent(sp, sn_del(qspace_sent(sp), qsent_pn(p))));
             let cc = qconn_cc(c1);
             let cnt = qconn_cnt(c1);
             let c2 = qconn_with_cnt(
                 qconn_with_cc(c1, qcong_with_bif(cc, imax(0, al_wrap((qcong_bif(cc) - qsent_size(p)))))),
                 qcnt_with_lost(cnt, al_wrap((qcnt_lost(cnt) + 1)))
             );
-            declare_lost(requeue(c2, i, p), i, tail(pns), imax(latest, qsent_time(p)), now)
+            declare_lost(requeue(c2, i, p), i, tail(ps), imax(latest, qsent_time(p)), now)
         }
+    }
+
+    /// In-flight packets of space i numbered below its largest acknowledged packet, descending: the only
+    /// candidates for loss and time-threshold deadlines.
+    // local
+    fn below_largest_acked(sp: QSpace) -> Vec<QSent> {
+        sn_range_desc(qspace_sent(sp), -1, al_wrap((qspace_largest_acked(sp) - 1)), None)
     }
 
     /// Run packet- and time-threshold loss detection on space i.
@@ -2715,7 +3016,7 @@ pub mod acr_quic {
         if (la < 0) {
             c
         } else {
-            let lost = lost_pns(map_keys(qspace_sent(sp)), qspace_sent(sp), la, al_wrap((now - loss_delay(c))), None);
+            let lost = lost_packets(below_largest_acked(sp), la, al_wrap((now - loss_delay(c))), None);
             if lost.is_none() {
                 c
             } else {
@@ -2743,16 +3044,13 @@ pub mod acr_quic {
             fail(c, 10, "ACK of unsent packet")
         } else {
             let sent = qspace_sent(sp);
-            let acked = acked_pns(map_keys(sent), rs, None);
+            let acked = acked_packets(sent, rs);
             if acked.is_none() {
                 c
             } else {
                 let c1 = ack_each(c, i, acked);
-                let c2 = if sent.contains_key(largest) {
-                    rtt_update(c1, al_wrap((now - qsent_time(sent.get(largest)))))
-                } else {
-                    c1
-                };
+                let lp = sn_get(sent, largest);
+                let c2 = (if lp.is_none() { c1 } else { rtt_update(c1, al_wrap((now - qsent_time(lp)))) });
                 let sp2 = cspace(c2, i);
                 let c3 = cset(c2, i, qspace_with_largest_acked(sp2, imax(largest, qspace_largest_acked(sp2))));
                 let c4 = qconn_with_cc(c3, qcong_with_pto_count(qconn_cc(c3), 0));
@@ -2761,35 +3059,28 @@ pub mod acr_quic {
         }
     }
 
-    /// Earliest time-threshold loss deadline for space i, or -1.
+    /// Earliest non-negative deadline of ps (send time plus delay), else best.
     // local
-    fn loss_deadline(c: QConn, i: i64, ks: Vec<i64>, best: i64) -> i64 {
-        if ks.is_none() {
+    fn loss_deadline_loop(ps: Vec<QSent>, delay: i64, best: i64) -> i64 {
+        if ps.is_none() {
             best
         } else {
-            let sp = cspace(c, i);
-            let p = qspace_sent(sp).get(head(ks));
-            let dl = al_wrap((qsent_time(p) + loss_delay(c)));
-            let cand = (if (head(ks) < qspace_largest_acked(sp)) { dl } else { -1 });
-            loss_deadline(c, i, tail(ks), (if ((cand >= 0) && ((best < 0) || (cand < best))) { cand } else { best }))
+            let dl = al_wrap((qsent_time(head(ps)) + delay));
+            loss_deadline_loop(tail(ps), delay, (if ((dl >= 0) && ((best < 0) || (dl < best))) { dl } else { best }))
         }
     }
 
-    /// Latest send time among in-flight packets of a space, or -1.
+    /// Earliest time-threshold loss deadline for space i, or -1.
     // local
-    fn last_sent_time(ks: Vec<i64>, sent: HashMap<i64, QSent>, best: i64) -> i64 {
-        if ks.is_none() {
-            best
-        } else {
-            last_sent_time(tail(ks), sent, imax(best, qsent_time(sent.get(head(ks)))))
-        }
+    fn loss_deadline(c: QConn, i: i64) -> i64 {
+        loss_deadline_loop(below_largest_acked(cspace(c, i)), loss_delay(c), -1)
     }
 
     /// PTO deadline for space i (backoff 2^pto-count), or -1 when nothing is in flight.
     // local
     fn pto_deadline(c: QConn, i: i64) -> i64 {
         let sp = cspace(c, i);
-        let ls = last_sent_time(map_keys(qspace_sent(sp)), qspace_sent(sp), -1);
+        let ls = sn_tmax(qspace_sent(sp));
         if ((ls < 0) || (!al_truthy(keys_ok(qspace_tx(sp))))) {
             -1
         } else {
@@ -2821,12 +3112,11 @@ pub mod acr_quic {
     // local
     fn probe_space(c: QConn, i: i64) -> QConn {
         let sp = cspace(c, i);
-        let ks = map_keys(qspace_sent(sp));
-        if (ks.is_none() || (!al_truthy(keys_ok(qspace_tx(sp))))) {
+        let p = sn_min(qspace_sent(sp));
+        if (p.is_none() || (!al_truthy(keys_ok(qspace_tx(sp))))) {
             c
         } else {
-            let p = qspace_sent(sp).get(head(ks));
-            let c1 = cset(c, i, qspace_with_sent(sp, map_del(qspace_sent(sp), head(ks))));
+            let c1 = cset(c, i, qspace_with_sent(sp, sn_drop_min(qspace_sent(sp))));
             let cc = qconn_cc(c1);
             requeue(qconn_with_cc(c1, qcong_with_bif(cc, imax(0, al_wrap((qcong_bif(cc) - qsent_size(p)))))), i, p)
         }
@@ -3603,6 +3893,96 @@ pub mod acr_quic {
         debug_dgrams_loop(new_conn(client, -1, "", 0, "peerscid", "ourscid1", "origdcid", cfg, sha256("acr_quic debug"), 0, None), i, ds, None)
     }
 
+    /// Packets pn, pn+step, ... below hi added to st: packet pn has 1000 + 50 * (pn mod 5) bytes, was sent at
+    /// time 10 + pn and carries MAX_DATA pn.
+    // local
+    fn debug_sent(pn: i64, hi: i64, step: i64, st: SentTree) -> SentTree {
+        if (pn >= hi) {
+            st
+        } else {
+            debug_sent(al_wrap((pn + step)), hi, step, sn_put(st, make_qsent(
+                pn,
+                al_wrap((10 + pn)),
+                al_wrap((1000 + al_wrap((50 * al_mod(pn, 5))))),
+                vec![acr_quic::QFrame::FMaxData(pn)]
+            )))
+        }
+    }
+
+    /// Sum of the packet numbers of ps.
+    // local
+    fn pn_sum(ps: Vec<QSent>, acc: i64) -> i64 {
+        if ps.is_none() {
+            acc
+        } else {
+            pn_sum(tail(ps), al_wrap((acc + qsent_pn(head(ps)))))
+        }
+    }
+
+    /// Order-sensitive digest of queued MAX_DATA frames: the sum of (position + 1) * limit.
+    // local
+    fn pending_digest(fs: Vec<QFrame>, i: i64, acc: i64) -> i64 {
+        if fs.is_none() {
+            acc
+        } else {
+            pending_digest(tail(fs), al_wrap((i + 1)), {
+                match head(fs) {
+                    acr_quic::QFrame::FMaxData(v) => {
+                        al_wrap((acc + al_wrap((al_wrap((i + 1)) * v))))
+                    }
+                    _ => {
+                        acc
+                    }
+                }
+            })
+        }
+    }
+
+    /// Run k PTO expiries.
+    // local
+    fn debug_ptos(c: QConn, k: i64) -> QConn {
+        if (k <= 0) {
+            c
+        } else {
+            debug_ptos(on_pto(c), al_wrap((k - 1)))
+        }
+    }
+
+    /// Test hook: an established connection with application keys whose application space has packets 0,
+    /// step, 2*step, ... below n in flight (see debug-sent; the next packet number is n) processes frames as
+    /// the payload of one packet at time now, then runs ptos PTO expiries. Reports (err-code in-flight
+    /// bytes-in-flight largest-acked cwnd lost queued-frames pn-sum loss-deadline pto-deadline queued-digest)
+    /// of that space, pn-sum being the sum of the packet numbers still in flight.
+    pub fn quic_debug_acks(cfg: QuicConfig, n: i64, step: i64, fs: Vec<QFrame>, now: i64, ptos: i64) -> Vec<i64> {
+        let k = quic_derive_keys(sha256("acr_quic debug acks"));
+        let c0 = install_keys(qconn_with_state(
+            new_conn(None, -1, "", 0, "peerscid", "ourscid1", "origdcid", cfg, sha256("acr_quic debug"), 0, None),
+            1
+        ), 2, k, k);
+        let sp = cspace(c0, 2);
+        let sent = debug_sent(0, n, imax(step, 1), acr_quic::SentTree::SnTip);
+        let c1 = qconn_with_cc(
+            cset(c0, 2, qspace_with_next_pn(qspace_with_sent(sp, sent), n)),
+            qcong_with_bif(qconn_cc(c0), sent_bytes(sn_all(sent, None), 0))
+        );
+        let c = debug_ptos(frames_loop(c1, 2, fs, now), ptos);
+        let sp2 = cspace(c, 2);
+        let left = sn_all(qspace_sent(sp2), None);
+        vec![
+            qconn_err_code(c),
+            left.len(),
+            qcong_bif(qconn_cc(c)),
+            qspace_largest_acked(sp2),
+            qcong_cwnd(qconn_cc(c)),
+            qcnt_lost(qconn_cnt(c)),
+            qspace_pending(sp2).len(),
+            pn_sum(left, 0),
+            loss_deadline(c, 2),
+            pto_deadline(c, 2),
+            pending_digest(qspace_pending(sp2), 0, 0)
+        ]
+    }
+
     /// ACK frame for the received ranges of a space.
     // local
     fn make_ack(sp: QSpace) -> QFrame {
@@ -3741,7 +4121,7 @@ pub mod acr_quic {
         let cc = qconn_cc(c);
         let sp2 = qspace_with_next_pn(
             if al_truthy(elic) {
-                qspace_with_sent(sp, map_put(qspace_sent(sp), pn, make_qsent(pn, now, pkt.len(), fs)))
+                qspace_with_sent(sp, sn_put(qspace_sent(sp), make_qsent(pn, now, pkt.len(), fs)))
             } else {
                 sp
             },
@@ -4019,7 +4399,7 @@ pub mod acr_quic {
     fn all_acked(c: QConn) -> bool {
         (
             qconn_sendq(c).is_none() &&
-            (qspace_pending(qconn_sp2(c)).is_none() && (map_keys(qspace_sent(qconn_sp2(c))).len() == 0))
+            (qspace_pending(qconn_sp2(c)).is_none() && (sn_count(qspace_sent(qconn_sp2(c))) == 0))
         )
     }
 
@@ -4125,7 +4505,7 @@ pub mod acr_quic {
                 -1
             } else {
                 al_wrap((qconn_born(c) + hs_timeout_ns(c)))
-            }, dl_min(al_wrap((qconn_last_rx(c) + al_wrap((quicconfig_idle_ms(qconn_cfg(c)) * 1000000)))), dl_min(pto_any(c), dl_min(loss_deadline(c, 0, map_keys(qspace_sent(qconn_sp0(c))), -1), dl_min(loss_deadline(c, 1, map_keys(qspace_sent(qconn_sp1(c))), -1), loss_deadline(c, 2, map_keys(qspace_sent(qconn_sp2(c))), -1)))))))
+            }, dl_min(al_wrap((qconn_last_rx(c) + al_wrap((quicconfig_idle_ms(qconn_cfg(c)) * 1000000)))), dl_min(pto_any(c), dl_min(loss_deadline(c, 0), dl_min(loss_deadline(c, 1), loss_deadline(c, 2)))))))
         }
     }
 
