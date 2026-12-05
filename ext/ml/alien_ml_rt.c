@@ -23,6 +23,7 @@
 #include "rt_cuda_recsys.h"
 #include "rt_cuda_plan_ops.h"
 #include "rt_cuda_streams.h"
+#include "rt_hybrid_tbe.h"
 #include "rt_cuda_xform_ops.h"
 #include "rt_cuda_recsys_v2.h"
 #include "rt_cuda_optim.h"
@@ -817,6 +818,7 @@ static void rt_cleanup_all(RtState *st, int srv_fd, int cli_fd) {
     /* Drain (or abort) async collectives before any slot is freed: a pool-full free would
      * otherwise wait out the comm timeout or release a block a hung NCCL kernel still uses. */
     rt_cuda_streams_sync_comm(st);
+    ht_shutdown(st);
     rt_plans_free_all(st);
     for (int i = 1; i < RT_MAX_SLOTS; ++i) {
         if (st->slots[i].in_use) rt_free_slot_idx(st, i);
@@ -4746,6 +4748,10 @@ static bool handle_line(RtState *st, int fd, char *line) {
         if (ar == 0) {
             ar = rt_dyn_emb_try_dispatch(st, verb, toks, ntoks, ann_payload, sizeof(ann_payload),
                                          errcode, errbuf, sizeof(errbuf));
+        }
+        if (ar == 0) {
+            ar = ht_try_dispatch(st, verb, toks, ntoks, ann_payload, sizeof(ann_payload),
+                                 errcode, errbuf, sizeof(errbuf));
         }
         if (ar != 0) {
             if (ar > 0) {
