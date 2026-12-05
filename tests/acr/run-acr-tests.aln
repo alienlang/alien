@@ -635,6 +635,9 @@
                                  "t29_acr_kind_guard_fold"
                                  "t31_acr_slab_sim"
                                  "t_r12_acr_kill_handoff"
+                                 "t_r14_acr_fanout_churn"
+                                 "t_r15_acr_timer_handoff_race"
+                                 "t_r15_acr_http_churn_rss"
                                  "t_hunt_acr_rt"))
              ;; Built with --strict-types: TLS/HTTPS, Wave-T7 interop, recv-match TCO, WS/Dist v2, and ACR lib regressions.
              (strict-fixtures (list "t21_acr_tls_https"
@@ -674,6 +677,7 @@
                                     "t57_acr_wire_raft_perf"
                                     "t_hunt_acr_w3"
                                     "t_r15_acr_h2_tls_https_sec"
+                                    "t_r15_acr_readfile_pipe_fifo"
                                     "t_hunt_acr_cluster"
                                     "t_hunt_acr_libs_w2"
                                     "t_r23_wss_ping_flood"

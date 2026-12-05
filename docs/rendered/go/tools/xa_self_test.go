@@ -21348,8 +21348,8 @@ func xatP19DropJit(names any, acc any) any {
 	}
 }
 
-// Drop the `!ffi` foreign-memory builtins (every `ffi-*` name except the pure `ffi-null-ptr` / `ffi-ptr-null?`): the
-// ffi capability exists only in relocatable --out-obj builds, never in static ELF, --jit-aln or sandbox code.
+// Drop `!ffi` foreign-memory and raw-pointer FD builtins (every `ffi-*` except pure `ffi-null-ptr`/`ffi-ptr-null?`,
+// plus `sys-fd-*-ptr`): the Tier-1 sandbox never grants `!ffi`, so Phase 19 checks non-`!ffi` builtins there.
 func xatP19DropFfi(names any, acc any) any {
 	if (names == nil) {
 		return reverse(acc)
@@ -21358,10 +21358,13 @@ func xatP19DropFfi(names any, acc any) any {
 		return xatP19DropFfi(
 			alTail(names),
 			func() any {
-				if ((alLen(nm) >= 4) &&
-					alEqual(alSub(nm, 0, 4), "ffi-") &&
-					(!(alEqual(nm, "ffi-null-ptr"))) &&
-					(!(alEqual(nm, "ffi-ptr-null?")))) {
+				if (((alLen(nm) >= 4) &&
+						alEqual(alSub(nm, 0, 4), "ffi-") &&
+						(!(alEqual(nm, "ffi-null-ptr"))) &&
+						(!(alEqual(nm, "ffi-ptr-null?")))) ||
+					alEqual(nm, "sys-fd-read-ptr") ||
+					alEqual(nm, "sys-fd-read-exact-ptr") ||
+					alEqual(nm, "sys-fd-write-ptr")) {
 					return acc
 				} else {
 					return alCons(nm, acc)

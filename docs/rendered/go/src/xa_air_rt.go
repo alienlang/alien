@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 313 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 325 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -5267,6 +5267,7 @@ func xaAirRtCoreData() any {
 		[]any{alSym("data"), "rt_d_type_map", "string", "map"},
 		[]any{alSym("data"), "rt_d_type_i32v", "string", "i32-vec"},
 		[]any{alSym("data"), "rt_d_type_slice", "string", "slice"},
+		[]any{alSym("data"), "rt_d_type_strbuf", "string", "strbuf"},
 		[]any{alSym("data"), "rt_d_type_f64", "string", "f64"},
 		[]any{alSym("data"), "rt_d_type_u8v", "string", "u8-vec"},
 		[]any{alSym("data"), "rt_d_type_f64v", "string", "f64-vec"},
@@ -5920,6 +5921,11 @@ func xaAirRtCoreIoErrRoutines() any {
 							alSym("if"),
 							[]any{alSym("=="), alSym("kind"), 200},
 							[]any{alSym("ret"), []any{alSym("data"), "rt_d_type_slice"}},
+						},
+						[]any{
+							alSym("if"),
+							[]any{alSym("=="), alSym("kind"), 208},
+							[]any{alSym("ret"), []any{alSym("data"), "rt_d_type_strbuf"}},
 						},
 						[]any{
 							alSym("if"),
@@ -18041,17 +18047,31 @@ func xaAirRtCoreFnLblMap() any {
 	return xaSbPut("rt_gc_entry", []any{"rt_gc_entry", nil, 0}, m0)
 }
 
+// Flattens the static (data ...) forms of core, W1 (num/data/sys), W2 (sb/par), and PAL in merge order: the data
+// prefix of `xa-air-rt-full-merged-forms`, built without touching any routine form.
+func xaAirRtFullDataForms() any {
+	return xaAirRtFullDataFormsPal(xaAirRtPalData())
+}
+
+// `xa-air-rt-full-data-forms` over an already computed PAL data list (callers that also index the PAL labels).
+func xaAirRtFullDataFormsPal(pal any) any {
+	return xaAirRtFlattenData(
+		[]any{
+			xaAirRtCoreData(),
+			xaAirRtW1nData(),
+			xaAirRtW1dData(),
+			xaAirRtW1sData(),
+			xaAirRtW2sData(),
+			xaAirRtW2pData(),
+			pal,
+		},
+		nil,
+	)
+}
+
 // Assembles and merges all static data and layered routines across core, W1 (num/data/sys), W2 (sb/par), and PAL.
 func xaAirRtFullMergedForms() any {
-	dataList := []any{
-		xaAirRtCoreData(),
-		xaAirRtW1nData(),
-		xaAirRtW1dData(),
-		xaAirRtW1sData(),
-		xaAirRtW2sData(),
-		xaAirRtW2pData(),
-		xaAirRtPalData(),
-	}
+	dlist := xaAirRtFullDataForms()
 	routineLists := []any{
 		xaAirRtCoreRoutines(),
 		xaAirRtW1nRoutines(),
@@ -18061,7 +18081,6 @@ func xaAirRtFullMergedForms() any {
 		xaAirRtW2pRoutines(),
 		xaAirRtPalRoutines(),
 	}
-	dlist := xaAirRtFlattenData(dataList, nil)
 	routines := xaAirRtMergeRoutineGroups(routineLists, nil)
 	return xaAppendFast(dlist, routines)
 }
@@ -18325,6 +18344,18 @@ func xaAirRtBcloTable() any {
 			[]any{"bytes_scan_atom", 2},
 			[]any{"bytes_find_byte", 3},
 			[]any{"bytes_find_non_ascii", 2},
+			[]any{"bytes_find_byte_in", 4},
+			[]any{"bytes_find_json_special", 3},
+			[]any{"bytes_skip_json_ws", 3},
+			[]any{"strbuf_new", 1},
+			[]any{"strbufp", 1},
+			[]any{"strbuf_len", 1},
+			[]any{"strbuf_to_str", 1},
+			[]any{"strbuf_clear", 1},
+			[]any{"strbuf_push_byte", 2},
+			[]any{"strbuf_push_str", 2},
+			[]any{"strbuf_push_i64", 2},
+			[]any{"strbuf_push_slice", 4},
 			[]any{"bytes_i64_at", 2},
 			[]any{"slice", 3},
 			[]any{"slicep", 1},
@@ -18411,7 +18442,37 @@ func xaAirRtBcloTable() any {
 		},
 		m0,
 	)
-	return m1
+	m2 := xaAirRtBcloAddSpecs(
+		[]any{
+			[]any{"ffi_ptr_add", 2, "rt_ffi_ptr_add"},
+			[]any{"ffi_read_bytes", 2, "rt_ffi_read_bytes"},
+			[]any{"ffi_write_bytes", 3, "rt_ffi_write_bytes"},
+			[]any{"ffi_read_str", 2, "rt_ffi_read_str"},
+			[]any{"ffi_read_cstr", 2, "rt_ffi_read_cstr"},
+			[]any{"ffi_read_i64", 2, "rt_ffi_read_i64"},
+			[]any{"ffi_write_i64", 3, "rt_ffi_write_i64"},
+			[]any{"ffi_read_f64", 2, "rt_ffi_read_f64"},
+			[]any{"ffi_write_f64", 3, "rt_ffi_write_f64"},
+			[]any{"ffi_read_u8", 2, "rt_ffi_read_u8"},
+			[]any{"ffi_write_u8", 3, "rt_ffi_write_u8"},
+			[]any{"ffi_memcpy", 3, "rt_ffi_memcpy"},
+			[]any{"ffi_memset", 3, "rt_ffi_memset"},
+			[]any{"ffi_read_f64_vec", 2, "rt_ffi_read_f64_vec"},
+			[]any{"ffi_read_f64_vec_into", 3, "rt_ffi_read_f64_vec_into"},
+			[]any{"ffi_write_f64_vec", 3, "rt_ffi_write_f64_vec"},
+			[]any{"ffi_read_i64_vec", 2, "rt_ffi_read_i64_vec"},
+			[]any{"ffi_write_i64_vec", 3, "rt_ffi_write_i64_vec"},
+			[]any{"ffi_alloc_buf", 1, "rt_ffi_alloc_buf"},
+			[]any{"ffi_free_buf", 2, "rt_ffi_free_buf"},
+			[]any{"sys_fd_read_ptr", 3},
+			[]any{"sys_fd_read_exact_ptr", 3},
+			[]any{"sys_fd_write_ptr", 3},
+			[]any{"sys_fd_read_bytes", 2},
+			[]any{"sys_fd_write_bytes", 4},
+		},
+		m1,
+	)
+	return m2
 }
 
 // Records a referenced builtin closure label once if present in the builtin-closure table. Every table key
@@ -19027,10 +19088,27 @@ func xaAirRtPalDataLabelSet(ds any, m any) any {
 	}
 }
 
-// Drops the PAL-only data forms (labels in pal-m: --lib lifecycle and library-thread state, FFI and library error
-// strings, the Darwin futex table) from a raw runtime form list. Static zero-libc builds reach no routine that
-// references them, so they never enter a static binary.
-func xaAirRtDropPalData(forms any, palM any, acc any) any {
+// Returns true when a PAL data label is an FFI diagnostic string (`rt_d_ffi_*`) needed by zero-libc raw-buffer builtins.
+func xaAirRtPalFfiStrP(nm any) any {
+	return ((alLen(nm) >= 9) && alEqual(alSub(nm, 0, 9), "rt_d_ffi_"))
+}
+
+// Maps PAL data labels that static x86-64 ELFs drop unconditionally (excluding `rt_d_ffi_*`, gated by `rt_ffi_trap_msg`).
+func xaAirRtPalNonffiLabelSet(ds any, m any) any {
+	if (ds == nil) {
+		return m
+	} else {
+		nm := nth(1, alHead(ds))
+		return xaAirRtPalNonffiLabelSet(
+			alTail(ds),
+			func() any { if alTruthy(xaAirRtPalFfiStrP(nm)) { return m }; return xaSbPut(nm, true, m) }(),
+		)
+	}
+}
+
+// Drops PAL-only data forms (--lib lifecycle, thread state, Darwin futex table, and unused FFI strings) on static
+// targets; retains `rt_d_ffi_*` error strings when `keep-ffi` is non-nil (static binary uses `ffi-*`/`sys-fd-*-ptr`).
+func xaAirRtDropPalData(forms any, palM any, keepFfi any, acc any) any {
 	if (forms == nil) {
 		return reverse(acc)
 	} else {
@@ -19038,12 +19116,14 @@ func xaAirRtDropPalData(forms any, palM any, acc any) any {
 		return xaAirRtDropPalData(
 			alTail(forms),
 			palM,
+			keepFfi,
 			func() any {
 				if (pairp(f) &&
 					alEqual(xaAirRtKwStr(alHead(f)), "data") &&
 					pairp(alTail(f)) &&
 					stringp(nth(1, f)) &&
-					alTruthy(xaSbHasP(nth(1, f), palM))) {
+					alTruthy(xaSbHasP(nth(1, f), palM)) &&
+					(!(alTruthy(keepFfi) && alTruthy(xaAirRtPalFfiStrP(nth(1, f)))))) {
 					return acc
 				} else {
 					return alCons(f, acc)
@@ -19053,24 +19133,9 @@ func xaAirRtDropPalData(forms any, palM any, acc any) any {
 	}
 }
 
-// Select reachable raw routines and, for static x86 ELFs only, their portable data pre-interns (also dropping PAL-only
-// data on static targets), keeping complete signatures and function label map for lowering and lookup.
-func xaAirRtShakenRawFromRefsOpts(target any, uRefs any, extraRoots any, trimData any, index any) any {
-	forms := xaAirRtFullMergedFormsFor(target)
-	maps := xaAirRtRawBuildMapsAndLbls(
-		forms,
-		map[any]any{},
-		map[any]any{},
-		xaAirRtDefaultSigs(),
-		nil,
-		map[any]any{},
-	)
-	bodyM := nth(0, maps)
-	aliasM := nth(1, maps)
-	sigs := nth(2, maps)
-	errRoots := nth(3, maps)
-	lblMap := xaAirRtAddTrampLbls(nth(4, maps))
-	coreRoots := []any{
+// Returns the GC, allocation, symbol, arena and error routines every shaken raw runtime keeps, whatever the program.
+func xaAirRtShakeCoreRoots() any {
+	return []any{
 		"rt_alloc",
 		"rt_alloc_slow",
 		"rt_rem_slot",
@@ -19100,11 +19165,41 @@ func xaAirRtShakenRawFromRefsOpts(target any, uRefs any, extraRoots any, trimDat
 		"rt_arena_unwind_to",
 		"rt_alloc_clo",
 	}
-	wl0 := xaRevPrepend(errRoots, xaRevPrepend(coreRoots, xaRevPrepend(extraRoots, uRefs)))
+}
+
+// Select reachable raw routines and, for static x86 ELFs only, their portable data pre-interns (also dropping PAL-only
+// data on static targets), keeping complete signatures and function label map for lowering and lookup.
+func xaAirRtShakenRawFromRefsOpts(target any, uRefs any, extraRoots any, trimData any, index any) any {
+	forms := xaAirRtFullMergedFormsFor(target)
+	maps := xaAirRtRawBuildMapsAndLbls(
+		forms,
+		map[any]any{},
+		map[any]any{},
+		xaAirRtDefaultSigs(),
+		nil,
+		map[any]any{},
+	)
+	bodyM := nth(0, maps)
+	aliasM := nth(1, maps)
+	sigs := nth(2, maps)
+	errRoots := nth(3, maps)
+	lblMap := xaAirRtAddTrampLbls(nth(4, maps))
+	wl0 := xaRevPrepend(errRoots, xaRevPrepend(xaAirRtShakeCoreRoots(), xaRevPrepend(extraRoots, uRefs)))
 	bcloTbl := xaAirRtBcloTable()
 	visited := func() any { if alTruthy(trimData) { return xaAirRtRawWorklistIndexed(wl0, map[any]any{}, aliasM, bodyM, target, bcloTbl, index) }; return xaAirRtRawWorklist(wl0, map[any]any{}, aliasM, bodyM, target, bcloTbl) }()
 	keptForms0 := xaAirRtRawFilterForms(forms, visited, nil)
-	keptForms := func() any { if alTruthy(xaAirRtStaticTargetP(target)) { return xaAirRtDropPalData(keptForms0, xaAirRtPalDataLabelSet(xaAirRtPalData(), map[any]any{}), nil) }; return keptForms0 }()
+	keptForms := func() any {
+		if alTruthy(xaAirRtStaticTargetP(target)) {
+			return xaAirRtDropPalData(
+				keptForms0,
+				xaAirRtPalDataLabelSet(xaAirRtPalData(), map[any]any{}),
+				(!(xaSbGet("rt_ffi_trap_msg", visited) == nil)),
+				nil,
+			)
+		} else {
+			return keptForms0
+		}
+	}()
 	dr := xaAirRtSplitModItems(keptForms, nil, nil)
 	return []any{
 		func() any { if alTruthy(trimData) { return xaAirRtRawLiveData(alHead(dr), visited, nil) }; return alHead(dr) }(),
@@ -20588,6 +20683,128 @@ func xaAirRtRawLiveData(data any, visited any, acc any) any {
 			visited,
 			func() any { if alTruthy(xaSbHasP(alHead(item), visited)) { return alCons(item, acc) }; return acc }(),
 		)
+	}
+}
+
+// Parse only the portable data a static ELF interns eagerly, straight from the flattened data forms: PAL-only labels
+// (pal-m) and labels the reachability walk never recorded are dropped before parsing, keeping the merged order.
+// Keep live data forms in `visited` while skipping unconditionally dropped PAL labels (`pal-m`) and
+// gating `rt_d_ffi_*` diagnostic strings on `rt_ffi_trap_msg` reachability (matching `xa-air-rt-drop-pal-data`).
+func xaAirRtLiveDataForms(forms any, palM any, visited any, acc any) any {
+	if (forms == nil) {
+		return reverse(acc)
+	} else {
+		f := alHead(forms)
+		lbl := func() any { if (pairp(f) && pairp(alTail(f))) { return alHead(alTail(f)) }; return nil }()
+		if (stringp(lbl) &&
+			(alTruthy(xaSbHasP(lbl, palM)) ||
+				(!(alTruthy(xaSbHasP(lbl, visited)))) ||
+				(alTruthy(xaAirRtPalFfiStrP(lbl)) && (!(alTruthy(xaSbHasP("rt_ffi_trap_msg", visited))))))) {
+			return xaAirRtLiveDataForms(alTail(forms), palM, visited, acc)
+		} else {
+			dr := xaAirParseData(f)
+			if alTruthy(xaAirErrP(dr)) {
+				panic(alTail(dr))
+			} else if (alTruthy(xaSbHasP(alHead(alTail(dr)), visited)) &&
+				((!alTruthy(xaAirRtPalFfiStrP(alHead(alTail(dr))))) ||
+					alTruthy(xaSbHasP("rt_ffi_trap_msg", visited)))) {
+				return xaAirRtLiveDataForms(alTail(forms), palM, visited, alCons(alTail(dr), acc))
+			} else {
+				return xaAirRtLiveDataForms(alTail(forms), palM, visited, acc)
+			}
+		}
+	}
+}
+
+// The program-independent half of `xa-air-rt-live-data-forms` (a fused wave computes it on a worker): every portable
+// data form but the PAL-only ones (pal-m), parsed, each paired with the builtin-closure labels a scan of the record
+// finds, in scan order. Returns ((label kind payload) . closures) pairs in merged order.
+func xaAirRtStaticDataItems(forms any, palM any, tbl any, acc any) any {
+	if (forms == nil) {
+		return reverse(acc)
+	} else {
+		f := alHead(forms)
+		lbl := func() any { if (pairp(f) && pairp(alTail(f))) { return alHead(alTail(f)) }; return nil }()
+		if (stringp(lbl) && alTruthy(xaSbHasP(lbl, palM))) {
+			return xaAirRtStaticDataItems(alTail(forms), palM, tbl, acc)
+		} else {
+			dr := xaAirParseData(f)
+			if alTruthy(xaAirErrP(dr)) {
+				panic(alTail(dr))
+			} else {
+				return xaAirRtStaticDataItems(
+					alTail(forms),
+					palM,
+					tbl,
+					alCons(alCons(alTail(dr), reverse(alTail(xaAirRtScanSexpBclos([]any{alTail(dr)}, tbl, map[any]any{}, nil)))), acc),
+				)
+			}
+		}
+	}
+}
+
+// Keep the `xa-air-rt-static-data-items` records whose label the reachability walk recorded (gating `rt_d_ffi_*`
+// strings on `rt_ffi_trap_msg` reachability), in order. Returns (records . per-record-closure-lists).
+func xaAirRtLiveDataItems(items any, visited any, acc any, bacc any) any {
+	if (items == nil) {
+		return alCons(reverse(acc), reverse(bacc))
+	} else {
+		it := alHead(items)
+		lbl := alHead(alHead(it))
+		if (alTruthy(xaSbHasP(lbl, visited)) &&
+			((!alTruthy(xaAirRtPalFfiStrP(lbl))) || alTruthy(xaSbHasP("rt_ffi_trap_msg", visited)))) {
+			return xaAirRtLiveDataItems(alTail(items), visited, alCons(alHead(it), acc), alCons(alTail(it), bacc))
+		} else {
+			return xaAirRtLiveDataItems(alTail(items), visited, acc, bacc)
+		}
+	}
+}
+
+// `xa-air-rt-bclo-refs-from-fn-lists` without a module, for data records whose closures were scanned per record
+// (`data-lists`, in record order): the same first-occurrence merge without walking the payloads again.
+func xaAirRtBcloRefsFromLists(fnLists any, dataLists any) any {
+	r0 := xaAirRtMergeFnBcloLists(fnLists, map[any]any{}, nil)
+	r1 := xaAirRtMergeFnBcloLists(dataLists, alHead(r0), alTail(r0))
+	return reverse(alTail(r1))
+}
+
+// Map routine names (a template-selected runtime carries names) back to their merged raw forms; forms pass through.
+func xaAirRtNamedForms(rforms any) any {
+	if ((rforms == nil) || (!stringp(alHead(rforms)))) {
+		return rforms
+	} else {
+		return xaAirRtNamesToForms(
+			rforms,
+			xaAirRtIndexFormsByName(xaAirRtFullMergedForms(), map[any]any{}),
+			nil,
+		)
+	}
+}
+
+// Index the merged raw routine forms by routine name.
+func xaAirRtIndexFormsByName(forms any, m any) any {
+	if (forms == nil) {
+		return m
+	} else {
+		nm := xaAirRtRoutineName(alHead(forms))
+		return xaAirRtIndexFormsByName(
+			alTail(forms),
+			func() any { if stringp(nm) { return xaSbPut(nm, alHead(forms), m) }; return m }(),
+		)
+	}
+}
+
+// Look every name up in the form index, raising on a name that is not a runtime routine.
+func xaAirRtNamesToForms(names any, m any, acc any) any {
+	if (names == nil) {
+		return reverse(acc)
+	} else {
+		f := xaSbGetVal(alHead(names), m)
+		if (f == nil) {
+			panic(alCat("xa-air-rt: unknown runtime routine ", alHead(names)))
+		} else {
+			return xaAirRtNamesToForms(alTail(names), m, alCons(f, acc))
+		}
 	}
 }
 

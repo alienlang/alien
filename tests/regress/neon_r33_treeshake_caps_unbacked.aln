@@ -1,0 +1,57 @@
+;; regress: modes=o1,o2,gc64k,noa64
+;; Adversarial coverage for #211 dead-runtime-routine tree-shaking and lazy runtime data:
+;; verify indirect-only unbacked xa-jit-call (no direct call site) keeps its error path and CLI
+;; --jit-aln diagnostic without pulling the reflective export table, and --caps live-lowered builds
+;; preserve quoted data and runtime error strings when unused portable data is trimmed.
+
+;; Return the CLI binary path from either repo root or a nested test working directory.
+(def- alien-bin () -> str !fs-ro
+  (if (sys-stat "build/alien") "build/alien" "../build/alien"))
+
+;; Compile src with flags into out-elf and run it with run-args, returning (rc stdout stderr).
+(def- compile-and-run ((alien str) (flags (list str)) (src str) (out-elf str) (run-args (list str)))
+                      -> (list any) (!exec !fs-ro)
+  (let ((cr (sys-exec (append (list alien) (append flags (list "--file" src "--out-elf" out-elf))) "")))
+    (if (not (fx= (car cr) 0))
+      (error (cat "compile failed: " (nth 2 cr)))
+      (sys-exec (cons out-elf run-args) ""))))
+
+;; Run both tree-shaking edge checks inside a private scratch directory and remove it afterwards.
+(def main () -> (list any) (!exec !fs-ro !fs-rw !try)
+  (let* ((alien (alien-bin))
+         (mk (sys-exec (list "mktemp" "-d" "/tmp/neon-r33-ts.XXXXXXXX") "")))
+    (if (not (fx= (car mk) 0))
+      (error "mktemp failed")
+      (let* ((tmp (nth 1 mk))
+             (dir (sub tmp 0 (fx- (len tmp) 1)))
+             (src-ind (cat dir "/indirect_jit.aln"))
+             (bin-ind (cat dir "/indirect_jit"))
+             (src-caps (cat dir "/caps_live.aln"))
+             (bin-caps (cat dir "/caps_live"))
+             (src-hi (cat dir "/hi.aln"))
+             (res (xa-try (lambda ()
+                            (write-file src-hi "(def main () -> i64 7)\n")
+                            (write-file src-ind
+                              (cat "(def main () (!jit !try !dyn)\n"
+                                   "  (let* ((box (vec xa-jit-call))\n"
+                                   "         (r (xa-try (lambda () (apply (at box 0) (list '((def f () 1)) \"f\" nil))))))\n"
+                                   "    (list (at r 0) (fx>= (string-find (at r 1) \"JIT compiler is not available\" 0) 0))))\n"))
+                            (write-file src-caps
+                              (cat "(def- bad (x) (+ x 1))\n"
+                                   "(def main () !try\n"
+                                   "  (list '(1 2.5 100000000000000000000000000 \"hi\" world #(3 4))\n"
+                                   "        (at (xa-try (lambda () (bad \"x\"))) 0)\n"
+                                   "        (at (xa-try (lambda () (error \"trim-ok\"))) 1)))\n"))
+                            (let* ((r-ind (compile-and-run alien (list "-O2") src-ind bin-ind (list "--call" "main")))
+                                   (r-cli (sys-exec (list bin-ind "--jit-aln" src-hi "--call" "main") ""))
+                                   (r-cap (compile-and-run alien (list "-O1" "--caps" "try") src-caps bin-caps (list "--call" "main"))))
+                              (list (car r-ind)
+                                    (nth 1 r-ind)
+                                    (not (fx= (car r-cli) 0))
+                                    (fx>= (string-find (nth 2 r-cli) "JIT compiler is not available" 0) 0)
+                                    (car r-cap)
+                                    (nth 1 r-cap))))))
+             (rm (sys-exec (list "rm" "-rf" "--" dir) "")))
+        (if (and (fx= (car rm) 0) (eq (at res 0) 'ok))
+          (at res 1)
+          (error (cat "treeshake edge check failed: " (format-sexp res))))))))
