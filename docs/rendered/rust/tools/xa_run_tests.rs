@@ -2429,7 +2429,8 @@ pub fn xrt_fmt_check_files(repo_root: Val) -> Val {
         "lib/exp/cidr.aln",
         "lib/exp/jsonpath.aln",
         "lib/exp/yaml.aln",
-        "lib/exp/uri.aln"
+        "lib/exp/uri.aln",
+        "lib/exp/protobuf.aln"
     ];
     let ex_fs = xrt_list_matching_files(repo_root, "examples", "", ".aln", None);
     let bench_fs = vec![
@@ -2530,7 +2531,9 @@ pub fn xrt_fmt_check_files(repo_root: Val) -> Val {
         "tests/exp_yaml_test.aln",
         "tests/exp_yaml_bomb_time.aln",
         "tests/exp_uri_test.aln",
-        "tests/exp_uri_scale_test.aln"
+        "tests/exp_uri_scale_test.aln",
+        "tests/exp_protobuf_test.aln",
+        "tests/exp_protobuf_bomb_time.aln"
     ];
     append(
         src_fs,
@@ -2633,6 +2636,7 @@ pub fn xrt_wave1_jobs(cfg: Val, irv_log: Val) -> Val {
         xrt_cmd_job("exp-jsonpath-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["jsonpath"]), env_s, wd, None),
         xrt_cmd_job("exp-yaml-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["yaml"]), env_s, wd, None),
         xrt_cmd_job("exp-uri-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["uri"]), env_s, wd, None),
+        xrt_cmd_job("exp-protobuf-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["protobuf"]), env_s, wd, None),
         xrt_cmd_job("alien-run --self-test", "", vec!["build/alien-run", "--self-test"], env_s, wd, None),
         xrt_cmd_job("alien-air-eval --self-test", "", vec!["build/alien-air-eval", "--self-test"], env_s, wd, None),
         xrt_cmd_job("tooling-harness-check", "", xrt_aln_script(repo, "tests/tooling_harness_check.aln", None), env_s, wd, None),

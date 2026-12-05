@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_exp_pkg_test.aln -- Test runner for the lib/exp experimental package tier
-;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack]
+;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf]
 ;;;   (default: all)
 ;;;   pkg   exp.json/exp.path/exp.jsonl and exp.sse/exp.jsonrpc suites (--caps none) + Lean 4 extraction of exp.path,
 ;;;         and the escape-heavy JSON codec heap bound (tests/exp_json_mem_test.aln: every exp.sjson, exp.json,
@@ -55,6 +55,8 @@
 ;;;   yaml     exp.yaml pure YAML 1.2 Core Schema parser, canonical emitter, and exp.json bridge (--strict-types --caps none), AArch64 -O2 under qemu-aarch64, 64 MiB ceiling check, and Billion Laughs bomb timing guard (< 2 ms).
 ;;;   uri      exp.uri pure URI, Punycode and URI Template conformance, AArch64 -O2 and a native scale check.
 ;;;   msgpack  exp.msgpack pure MessagePack v5 and exp.json bridge, including AArch64 and native scale/bomb gates.
+;;;   protobuf exp.protobuf pure Protocol Buffers v3 wire codec, schema-guided dynamic messages, deterministic encoder and
+;;;            text format (--strict-types --caps none), AArch64 -O2 under qemu-aarch64, and depth/length/size bomb timings.
 ;;; Every suite runs at -O1, -O2 and GC64K (-O1/-O2; os: the -O1 binary). [SKIP] lines printed by a suite
 ;;; (missing optional tools) are passed through and never counted as passes.
 
@@ -1118,6 +1120,20 @@
     (run-modes repo-dir alien "exp_uri 100k parse/resolve/expand triples in <100 ms" "tests/exp_uri_scale_test.aln"
       (list "--strict-types" "--caps" "io") "URI_SCALE_OK" (list 'o2))))
 
+;; Section protobuf: zero-caps compile check of exp.protobuf, its pure suite in every mode and on AArch64, and the
+;; depth, length-prefix, packed-element and exact 64 MiB cap bomb timings.
+(def run-protobuf (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
+  (->> tally
+    (run-marker-check repo-dir "exp.protobuf compiles with --caps none --strict-types -O2"
+      (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/exp/protobuf.aln"
+            "--bin" (sh/path-join tmp-dir "protobuf_core"))
+      nil nil)
+    (run-modes repo-dir alien "exp_protobuf --strict-types --caps none" "tests/exp_protobuf_test.aln"
+      (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
+    (run-pure-a64 repo-dir alien tmp-dir "exp_protobuf" "tests/exp_protobuf_test.aln")
+    (run-modes repo-dir alien "exp_protobuf_bomb depth/length/size bombs --strict-types --caps io" "tests/exp_protobuf_bomb_time.aln"
+      (list "--strict-types" "--caps" "io") "PB_BOMB_OK" (list 'o1 'o2))))
+
 ;; Runs the selected experimental test section and returns the (pass . fail) tally.
 (def run-suite (repo-dir alien tmp-dir section) (!io !fs !exec)
   (let* ((all-p (equal section "all"))
@@ -1152,8 +1168,9 @@
          (t28 (if (or all-p (equal section "cidr")) (run-cidr repo-dir alien tmp-dir t27) t27))
          (t29 (if (or all-p (equal section "jsonpath")) (run-jsonpath repo-dir alien tmp-dir t28) t28))
          (t30 (if (or all-p (equal section "yaml")) (run-yaml repo-dir alien tmp-dir t29) t29))
-         (t31 (if (or all-p (equal section "uri")) (run-uri repo-dir alien tmp-dir t30) t30)))
-    (if (or all-p (equal section "msgpack")) (run-msgpack repo-dir alien tmp-dir t31) t31)))
+         (t31 (if (or all-p (equal section "uri")) (run-uri repo-dir alien tmp-dir t30) t30))
+         (t32 (if (or all-p (equal section "msgpack")) (run-msgpack repo-dir alien tmp-dir t31) t31)))
+    (if (or all-p (equal section "protobuf")) (run-protobuf repo-dir alien tmp-dir t32) t32)))
 
 ;; Entry point locating alien, running the requested exp suite section, cleaning up temp files, and printing the summary.
 (def xa-cli-main () (!io !fs !exec)
@@ -1161,9 +1178,9 @@
          (section (if (pairp args) (car args) "all"))
          (repo-dir (resolve-repo-dir)))
     (cond
-      ((not (member section (list "all" "pkg" "fs" "pure" "os" "fastpaths" "lsp" "prop" "regex" "deflate" "crypto" "wasm" "archive" "sat" "sql" "webauth" "toml" "graph" "diff" "datetime" "markdown" "semver" "http1" "csv" "template" "glob" "cbor" "xml" "cidr" "jsonpath" "yaml" "uri" "msgpack")))
+      ((not (member section (list "all" "pkg" "fs" "pure" "os" "fastpaths" "lsp" "prop" "regex" "deflate" "crypto" "wasm" "archive" "sat" "sql" "webauth" "toml" "graph" "diff" "datetime" "markdown" "semver" "http1" "csv" "template" "glob" "cbor" "xml" "cidr" "jsonpath" "yaml" "uri" "msgpack" "protobuf")))
        (progn
-         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack]")
+         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf]")
          2))
       ((or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/exp_pkg_test.aln"))))
        (progn
