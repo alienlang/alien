@@ -38018,6 +38018,7 @@ function xaBeA64InitQuotesLoop(quos, maxSlot, cmod, acc) {
 /**
  * Synthesize module init IR under `initlbl` (counted GC frame, symbol/bigint/quote init, optional sandbox guard);
  * for XAO units, split `top-fn` invocation into `xa_top_<objid>` so the linker freezes all units' constants first.
+ * JIT units (`allowskip` nil) outside the sandbox call the rt_w2s_jit_init_freeze hook before their top-level forms.
  */
 function xaBeA64InitProgramIrAs(initlbl, allowskip, cmod, topFn, fnLblMap) {
   const qr = xaBeA64InitQuotesLoop(reverse(xaCmodXcmquos(cmod)), 0n, cmod, null);
@@ -38111,11 +38112,7 @@ function xaBeA64InitProgramIrAs(initlbl, allowskip, cmod, topFn, fnLblMap) {
         }
       })()
       : (() => {
-        const st2b = (
-          (al_truthy(allowskip) && (sbP === null) && al_equal(initlbl, "xa_init_program"))
-            ? xaBeA64Emit([sym("bl"), "rt_freeze_const_globals"], st2)
-            : st2
-        );
+        const st2b = ((al_truthy(allowskip) && (sbP === null) && al_equal(initlbl, "xa_init_program")) ? xaBeA64Emit([sym("bl"), "rt_freeze_const_globals"], st2) : (((allowskip === null) && (sbP === null)) ? xaBeA64Emit([sym("bl"), "rt_w2s_jit_init_freeze"], st2) : st2));
         const st3 = (
           al_truthy(hasTop)
             ? (

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 10 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 11 fns, 0 structs | 0 effectful]
 
 /// Stage-0 tail-recursive reverse-prepend helper for assembling Wave 2 Sandbox routine lists.
 pub fn xa_air_rt_w2s_rev_prepend(xs: Val, acc: Val) -> Val {
@@ -110,7 +110,48 @@ pub fn xa_air_rt_w2s_data() -> Val {
             sym("data"),
             "rt_d_w2s_jit_cache",
             "bytes",
-            vec![0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+            vec![
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0
+            ]
         ]
     ]
 }
@@ -2471,7 +2512,7 @@ pub fn xa_air_rt_w2s_jit_helpers() -> Val {
                             sym("or"),
                             vec![sym("<="), sym("code"), 0],
                             vec![sym("u>"), sym("code"), 33488896],
-                            vec![sym("u>"), sym("total"), 33554352],
+                            vec![sym("u>"), sym("total"), 33554344],
                             vec![sym("u>"), sym("code"), sym("total")],
                             vec![sym("!="), vec![sym("and"), sym("code"), sym("align_mask")], 0],
                             vec![sym("u>="), vec![sym("-"), sym("entry"), sym("base")], sym("code")],
@@ -2572,6 +2613,7 @@ pub fn xa_air_rt_w2s_jit_helpers() -> Val {
                         ],
                         vec![
                             sym("portable"),
+                            vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("base")], 33554344, sym("total")],
                             vec![
                                 sym("let"),
                                 vec![
@@ -5302,7 +5344,7 @@ pub fn xa_air_rt_w2s_sb_routines() -> Val {
                             sym("i64"),
                             vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 400]], 0]
                         ],
-                        vec![sym("jit_buf"), sym("i64"), vec![sym("call"), "rt_w2s_jit_mmap"]]
+                        vec![sym("jit_buf"), sym("i64"), vec![sym("call"), "rt_w2s_jit_acquire"]]
                     ],
                     vec![
                         sym("if"),
@@ -5437,7 +5479,7 @@ pub fn xa_air_rt_w2s_sb_routines() -> Val {
                                         0,
                                         sym("saved_chain")
                                     ],
-                                    vec![sym("sys-void"), sym("munmap"), sym("jit_buf"), 33554432],
+                                    vec![sym("call-void"), "rt_w2s_jit_release", sym("jit_buf")],
                                     vec![sym("call-void"), "rt_fatal_str", vec![sym("data"), "rt_d_w2s_msg_jit_oom"]],
                                     vec![sym("ret"), vec![None]]
                                 ]
@@ -5474,7 +5516,7 @@ pub fn xa_air_rt_w2s_sb_routines() -> Val {
                                                         0,
                                                         sym("saved_chain")
                                                     ],
-                                                    vec![sym("sys-void"), sym("munmap"), sym("jit_buf"), 33554432],
+                                                    vec![sym("call-void"), "rt_w2s_jit_release", sym("jit_buf")],
                                                     vec![sym("call-void"), "rt_err_catch_depth"],
                                                     vec![sym("ret"), vec![None]]
                                                 ]
@@ -5626,7 +5668,7 @@ pub fn xa_air_rt_w2s_sb_routines() -> Val {
                                                     0,
                                                     sym("saved_chain")
                                                 ],
-                                                vec![sym("sys-void"), sym("munmap"), sym("jit_buf"), 33554432],
+                                                vec![sym("call-void"), "rt_w2s_jit_release", sym("jit_buf")],
                                                 vec![sym("call-void"), "rt_fatal_str", vec![sym("data"), "rt_d_w2s_msg_notfound"]],
                                                 vec![sym("ret"), vec![None]]
                                             ]
@@ -5723,7 +5765,7 @@ pub fn xa_air_rt_w2s_sb_routines() -> Val {
                                                     0,
                                                     sym("saved_chain")
                                                 ],
-                                                vec![sym("sys-void"), sym("munmap"), sym("jit_buf"), 33554432],
+                                                vec![sym("call-void"), "rt_w2s_jit_release", sym("jit_buf")],
                                                 vec![sym("ret"), sym("ev_res")]
                                             ]
                                         ]
@@ -6160,6 +6202,7 @@ pub fn xa_air_rt_w2s_sb_routines() -> Val {
                                         vec![sym("call-rt"), "rt_jit_invoke_tramp", sym("init_fn"), 0, 0, 0, 0, 0, 0]
                                     ]
                                 ],
+                                vec![sym("call-void"), "rt_w2s_cli_freeze", 1],
                                 vec![
                                     sym("if"),
                                     vec![sym("=="), sym("call_name_cstr"), 0],
@@ -11025,6 +11068,292 @@ pub fn xa_air_rt_w2s_iso_routines() -> Val {
     ]
 }
 
+/// Returns the Wave 2 Sandbox region cache (rt_w2s_jit_acquire / rt_w2s_jit_release) and the JIT-unit constant
+/// freeze hooks (rt_w2s_freeze_chain_roots, rt_w2s_freeze_chain_gc, rt_w2s_cli_freeze, rt_w2s_jit_init_freeze).
+pub fn xa_air_rt_w2s_pool_routines() -> Val {
+    vec![
+        vec![
+            sym("routine"),
+            "rt_w2s_jit_acquire",
+            None,
+            sym("->"),
+            vec![sym("i64")],
+            vec![sym("attrs"), sym("noguard")],
+            vec![
+                sym("impl"),
+                vec![
+                    sym("static"),
+                    vec![
+                        sym("let"),
+                        vec![
+                            vec![sym("cells"), sym("i64"), vec![sym("call"), "rt_w2s_jit_cache_cells"]],
+                            vec![sym("i"), sym("i64"), 0]
+                        ],
+                        vec![
+                            sym("while"),
+                            vec![sym("<"), sym("i"), 2],
+                            vec![
+                                sym("let*"),
+                                vec![
+                                    vec![
+                                        sym("sp"),
+                                        sym("i64"),
+                                        vec![sym("+"), sym("cells"), vec![sym("+"), 24, vec![sym("shl"), sym("i"), 3]]]
+                                    ],
+                                    vec![sym("r"), sym("i64"), vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), sym("sp")], 0]]
+                                ],
+                                vec![
+                                    sym("if"),
+                                    vec![sym("!="), sym("r"), 0],
+                                    vec![
+                                        sym("let-mv"),
+                                        vec![vec![sym("old"), sym("i64")], vec![sym("ok"), sym("b1")]],
+                                        vec![sym("cas"), sym("i64"), vec![sym("i64->ptr"), sym("sp")], 0, sym("r"), 0],
+                                        vec![sym("if"), sym("ok"), vec![sym("ret"), sym("r")]]
+                                    ]
+                                ]
+                            ],
+                            vec![sym("set!"), sym("i"), vec![sym("+"), sym("i"), 1]]
+                        ],
+                        vec![sym("tailcall"), "rt_w2s_jit_mmap"]
+                    ]
+                ],
+                vec![sym("portable"), vec![sym("tailcall"), "rt_w2s_jit_mmap"]]
+            ]
+        ],
+        vec![
+            sym("routine"),
+            "rt_w2s_jit_release",
+            vec![vec![sym("base"), sym("i64")]],
+            sym("->"),
+            None,
+            vec![sym("attrs"), sym("noguard")],
+            vec![
+                sym("impl"),
+                vec![
+                    sym("static"),
+                    vec![
+                        sym("let"),
+                        vec![
+                            vec![
+                                sym("ext"),
+                                sym("i64"),
+                                vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("base")], 33554344]
+                            ]
+                        ],
+                        vec![
+                            sym("if"),
+                            vec![
+                                sym("or"),
+                                vec![sym("u>"), sym("ext"), 1048576],
+                                vec![
+                                    sym("and"),
+                                    vec![sym("!="), sym("ext"), 0],
+                                    vec![sym("<"), vec![sym("sys"), sym("mprotect"), sym("base"), sym("ext"), 3], 0]
+                                ]
+                            ],
+                            vec![sym("progn"), vec![sym("sys-void"), sym("munmap"), sym("base"), 33554432], vec![sym("ret")]]
+                        ],
+                        vec![
+                            sym("if"),
+                            vec![sym("!="), sym("ext"), 0],
+                            vec![sym("memset"), vec![sym("i64->ptr"), sym("base")], 0, sym("ext")]
+                        ],
+                        vec![sym("memset"), vec![sym("i64->ptr"), vec![sym("+"), sym("base"), 33554344]], 0, 88],
+                        vec![
+                            sym("let"),
+                            vec![
+                                vec![sym("cells"), sym("i64"), vec![sym("call"), "rt_w2s_jit_cache_cells"]],
+                                vec![sym("i"), sym("i64"), 0]
+                            ],
+                            vec![
+                                sym("while"),
+                                vec![sym("<"), sym("i"), 2],
+                                vec![
+                                    sym("let-mv"),
+                                    vec![vec![sym("old"), sym("i64")], vec![sym("ok"), sym("b1")]],
+                                    vec![
+                                        sym("cas"),
+                                        sym("i64"),
+                                        vec![
+                                            sym("i64->ptr"),
+                                            vec![sym("+"), sym("cells"), vec![sym("+"), 24, vec![sym("shl"), sym("i"), 3]]]
+                                        ],
+                                        0,
+                                        0,
+                                        sym("base")
+                                    ],
+                                    vec![sym("if"), sym("ok"), vec![sym("ret")]]
+                                ],
+                                vec![sym("set!"), sym("i"), vec![sym("+"), sym("i"), 1]]
+                            ]
+                        ],
+                        vec![sym("sys-void"), sym("munmap"), sym("base"), 33554432]
+                    ]
+                ],
+                vec![sym("portable"), vec![sym("sys-void"), sym("munmap"), sym("base"), 33554432]]
+            ]
+        ],
+        vec![
+            sym("routine"),
+            "rt_w2s_freeze_chain_roots",
+            None,
+            sym("->"),
+            vec![sym("i64")],
+            vec![sym("attrs"), sym("noguard")],
+            vec![
+                sym("let"),
+                vec![
+                    vec![
+                        sym("node"),
+                        sym("i64"),
+                        vec![
+                            sym("load"),
+                            sym("i64"),
+                            vec![sym("i64->ptr"), vec![sym("+"), vec![sym("tc-load"), sym("base")], 400]],
+                            0
+                        ]
+                    ],
+                    vec![sym("changed"), sym("i64"), 0]
+                ],
+                vec![
+                    sym("while"),
+                    vec![sym("!="), sym("node"), 0],
+                    vec![
+                        sym("let"),
+                        vec![
+                            vec![
+                                sym("cur"),
+                                sym("i64"),
+                                vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("node"), 33554408]], 0]
+                            ],
+                            vec![
+                                sym("hi"),
+                                sym("i64"),
+                                vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("node"), 33554416]], 0]
+                            ]
+                        ],
+                        vec![
+                            sym("if"),
+                            vec![sym("!="), sym("cur"), 0],
+                            vec![
+                                sym("while"),
+                                vec![sym("u<"), sym("cur"), sym("hi")],
+                                vec![
+                                    sym("let*"),
+                                    vec![
+                                        vec![sym("v"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("cur")], 0]],
+                                        vec![sym("fv"), sym("i64"), vec![sym("call"), "rt_w1s_freeze_val", sym("v")]]
+                                    ],
+                                    vec![
+                                        sym("if"),
+                                        vec![sym("!="), sym("fv"), sym("v")],
+                                        vec![
+                                            sym("progn"),
+                                            vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("cur")], 0, sym("fv")],
+                                            vec![sym("set!"), sym("changed"), 1]
+                                        ]
+                                    ]
+                                ],
+                                vec![sym("set!"), sym("cur"), vec![sym("+"), sym("cur"), 8]]
+                            ]
+                        ]
+                    ],
+                    vec![
+                        sym("set!"),
+                        sym("node"),
+                        vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("node"), 33554424]], 0]
+                    ]
+                ],
+                vec![sym("ret"), sym("changed")]
+            ]
+        ],
+        vec![
+            sym("routine"),
+            "rt_w2s_freeze_chain_gc",
+            None,
+            sym("->"),
+            None,
+            vec![
+                sym("if"),
+                vec![sym("!="), vec![sym("call"), "rt_w2s_freeze_chain_roots"], 0],
+                vec![sym("progn"), vec![sym("tc-store"), sym("is-major"), 1], vec![sym("call-void"), "rt_gc_entry"]]
+            ]
+        ],
+        vec![
+            sym("routine"),
+            "rt_w2s_cli_freeze",
+            vec![vec![sym("late"), sym("i64")]],
+            sym("->"),
+            None,
+            vec![
+                sym("if"),
+                vec![
+                    sym("=="),
+                    vec![
+                        sym("load-acq"),
+                        sym("i64"),
+                        vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_multicore_active"]],
+                        0
+                    ],
+                    0
+                ],
+                vec![sym("ret")]
+            ],
+            vec![
+                sym("let"),
+                vec![
+                    vec![
+                        sym("node"),
+                        sym("i64"),
+                        vec![
+                            sym("load"),
+                            sym("i64"),
+                            vec![sym("i64->ptr"), vec![sym("+"), vec![sym("tc-load"), sym("base")], 400]],
+                            0
+                        ]
+                    ]
+                ],
+                vec![sym("if"), vec![sym("=="), sym("node"), 0], vec![sym("ret")]],
+                vec![
+                    sym("if"),
+                    vec![
+                        sym("!="),
+                        vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("node"), 33554352]], 0],
+                        2
+                    ],
+                    vec![sym("ret")]
+                ],
+                vec![
+                    sym("if"),
+                    vec![sym("=="), vec![sym("call"), "rt_w2s_freeze_chain_roots"], 0],
+                    vec![sym("ret")]
+                ],
+                vec![
+                    sym("if"),
+                    vec![sym("!="), sym("late"), 0],
+                    vec![
+                        sym("progn"),
+                        vec![sym("tc-store"), sym("is-major"), 1],
+                        vec![sym("call-void"), "rt_gc_entry"],
+                        vec![sym("ret")]
+                    ]
+                ],
+                vec![sym("call-void"), "rt_w1s_fwd_all_roots"]
+            ]
+        ],
+        vec![
+            sym("routine"),
+            "rt_w2s_jit_init_freeze",
+            None,
+            sym("->"),
+            None,
+            vec![sym("attrs"), sym("noguard")],
+            vec![sym("tailcall"), "rt_w2s_cli_freeze", 0]
+        ]
+    ]
+}
+
 /// Public export concatenating all Wave 2 Sandbox Alien-S v2 routine groups for AIR runtime assembly.
 pub fn xa_air_rt_w2s_routines() -> Val {
     xa_air_rt_w2s_concat_rev(reverse(
@@ -11034,7 +11363,8 @@ pub fn xa_air_rt_w2s_routines() -> Val {
             xa_air_rt_w2s_jev_routines(),
             xa_air_rt_w2s_sb_routines(),
             xa_air_rt_w2s_iso_codec_routines(),
-            xa_air_rt_w2s_iso_routines()
+            xa_air_rt_w2s_iso_routines(),
+            xa_air_rt_w2s_pool_routines()
         ]
     ), None)
 }
