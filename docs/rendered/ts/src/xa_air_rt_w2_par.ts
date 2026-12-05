@@ -1405,9 +1405,11 @@ export function xaAirRtW2pLockCodecRoutines(): unknown {
             [sym("ne"), sym("i64"), [sym("tc-load"), sym("nursery-end")]],
             [sym("os"), sym("i64"), [sym("tc-load"), sym("old-start")]],
             [sym("oe"), sym("i64"), [sym("tc-load"), sym("old-end")]],
+            [sym("sb_mc"), sym("i64"), [sym("tc-load"), sym("sandbox")]],
             [sym("need_gc"), sym("i64"), 0n],
             [sym("bkt"), sym("i64"), 0n]
           ],
+          [sym("if"), [sym("=="), sym("sb_mc"), 3n], [sym("tc-store"), sym("sandbox"), 0n]],
           [
             sym("while"),
             [sym("<"), sym("bkt"), 16384n],
@@ -1603,7 +1605,8 @@ export function xaAirRtW2pLockCodecRoutines(): unknown {
             sym("if"),
             [sym("!="), [sym("or"), [sym("call"), "rt_w2s_freeze_chain_roots"], sym("need_gc")], 0n],
             [sym("progn"), [sym("tc-store"), sym("is-major"), 1n], [sym("call-void"), "rt_gc_entry"]]
-          ]
+          ],
+          [sym("if"), [sym("=="), sym("sb_mc"), 3n], [sym("tc-store"), sym("sandbox"), 3n]]
         ]
       ]
     ],

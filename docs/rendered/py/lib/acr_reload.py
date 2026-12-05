@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 125 fns, 22 structs | 77 effectful]
+# [Alien pure view (python) | 128 fns, 22 structs | 81 effectful]
 # effects: spawn=5
 from __future__ import annotations
 from dataclasses import dataclass
@@ -59,7 +59,7 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 
 # module acr_reload
 
-# export: xaoinfo, xaoinfo-format, xaoinfo-obj-id, xaoinfo-arch, xaoinfo-flags, xaoinfo-text-len, xaoinfo-gdata-len, xaoinfo-cdata-len, xaoinfo-sha256-hex, xaoinfo-byte-len, reload-sha256-hex, reload-validate-xao-bytes, reload-validate-xao-file, reload-build-xao7-bytes, versionspec, versionspec-version, versionspec-metadata, versionspec-xao-info, make-version-spec, regmodentry, regmodentry-version, regmodentry-metadata, regmodentry-xao-info, reloadauditentry, reloadauditentry-seq, reloadauditentry-timestamp-ns, reloadauditentry-action, reloadauditentry-from-vsn, reloadauditentry-to-vsn, reloadauditentry-outcome, reloadauditentry-detail, reloadstatus, reloadstatus-version, reloadstatus-suspended, reloadstatus-queued-count, reloadstatus-upgrade-count, reloadstatus-downgrade-count, reloadstatus-rollback-count, reloadstatus-canary-active, reloadstatus-last-error, reloadstatus-shadow-divergences, fleetupgradereport, fleetupgradereport-strategy, fleetupgradereport-target-vsn, fleetupgradereport-upgraded-count, fleetupgradereport-rolled-back-count, fleetupgradereport-completed, fleetupgradereport-committed, fleetupgradereport-error, fleetupgradereport-workers, fleetworkeroutcome, fleetworkeroutcome-version, fleetworkeroutcome-upgrade, fleetworkeroutcome-rollback, fleetworkeroutcome-resume, fleetworkeroutcome-error, modactormsg, modactorpid, reloadregreq, reloadregresp, reloadregpid, reload-registry-start, reload-register-version, reload-load-xao-version, reload-get-version, reload-current-version, reload-history, reload-registry-stop, reloadsrvmsg, reloadsrvreply, reloadsrvpid, srvcall, srvcallreply, srvcallfailed, srvupgrade, srvupgradereply, srvsuspend, srvresume, srvboolreply, srvgetstatus, srvstatusreply, srvstop, srvstopped, reload-server-start, reload-call, reload-call-result, reload-cast, reload-upgrade, reload-downgrade, reload-suspend, reload-suspend-lease, reload-resume, reload-status, reload-server-stop, reload-fleet-start, reload-fleet-upgrade, reload-fleet-stop
+# export: xaoinfo, xaoinfo-format, xaoinfo-obj-id, xaoinfo-arch, xaoinfo-flags, xaoinfo-text-len, xaoinfo-gdata-len, xaoinfo-cdata-len, xaoinfo-sha256-hex, xaoinfo-byte-len, reload-sha256-hex, reload-validate-xao-bytes, reload-validate-xao-file, reload-build-xao7-bytes, versionspece, versionspec, versionspec-version, versionspec-metadata, versionspec-xao-info, make-version-spec, regmodentry, regmodentry-version, regmodentry-metadata, regmodentry-xao-info, reloadauditentry, reloadauditentry-seq, reloadauditentry-timestamp-ns, reloadauditentry-action, reloadauditentry-from-vsn, reloadauditentry-to-vsn, reloadauditentry-outcome, reloadauditentry-detail, reloadstatus, reloadstatus-version, reloadstatus-suspended, reloadstatus-queued-count, reloadstatus-upgrade-count, reloadstatus-downgrade-count, reloadstatus-rollback-count, reloadstatus-canary-active, reloadstatus-last-error, reloadstatus-shadow-divergences, fleetupgradereport, fleetupgradereport-strategy, fleetupgradereport-target-vsn, fleetupgradereport-upgraded-count, fleetupgradereport-rolled-back-count, fleetupgradereport-completed, fleetupgradereport-committed, fleetupgradereport-error, fleetupgradereport-workers, fleetworkeroutcome, fleetworkeroutcome-version, fleetworkeroutcome-upgrade, fleetworkeroutcome-rollback, fleetworkeroutcome-resume, fleetworkeroutcome-error, modactormsg, modactorpid, reloadregreq, reloadregresp, reloadregpid, reload-registry-start, reload-register-version, reload-load-xao-version, reload-get-version, reload-current-version, reload-history, reload-registry-stop, reloadsrvmsg, reloadsrvreply, reloadsrvpid, srvcall, srvcallreply, srvcallfailed, srvupgrade, srvupgradereply, srvsuspend, srvresume, srvboolreply, srvgetstatus, srvstatusreply, srvstop, srvstopped, reload-server-start, reload-call, reload-call-result, reload-cast, reload-upgrade, reload-downgrade, reload-suspend, reload-suspend-lease, reload-resume, reload-status, reload-server-stop, reload-fleet-start, reload-fleet-upgrade, reload-fleet-stop
 
 import result as res
 
@@ -921,8 +921,10 @@ def acr_reload__reload_build_xao7_bytes(obj_id: str, arch: str, text_bytes: str,
     )
 
 # Descriptor for one versioned actor behavior module supporting hot upgrade and rollback.
+# The !e parameter publishes the behavior callbacks' capabilities, so the whole reload path
+# invokes them through statically checked calls instead of dynamic dispatch.
 @dataclass(frozen=True)
-class AcrReload__VersionSpec(Generic[S, Q, R, K, X]):
+class AcrReload__VersionSpecE(Generic[S, Q, R, K, X]):
     version: str
     handle_call: Callable[[S, Q], tuple[S, R]]
     handle_cast: Callable[[S, K], S]
@@ -932,9 +934,29 @@ class AcrReload__VersionSpec(Generic[S, Q, R, K, X]):
     metadata: dict[str, str]
     xao_info: AcrReload__XaoInfo | None
 
-# Convenience constructor for a VersionSpec without an attached XAO artifact.
-def acr_reload__make_version_spec[S, Q, R, K, X](version: str, handle_call: Callable[[S, Q], tuple[S, R]], handle_cast: Callable[[S, K], S], code_change: Callable[[str, S, X], res.Result[S, str]], rollback_fn: Callable[[str, str, S], S] | None, health_check: Callable[[S], res.Result[bool, str]] | None, metadata: dict[str, str]) -> AcrReload__VersionSpec[S, Q, R, K, X]:
-    return acr_reload__make_versionspec(
+# Backwards-compatible 5-parameter spelling of a spec whose callbacks publish no effects:
+# only this instantiation pays for dynamic invocation.
+type AcrReload__VersionSpec[S, Q, R, K, X] = AcrReload__VersionSpecE[S, Q, R, K, X]
+
+# Stable accessor name for the version symbol at any effect instantiation.
+# !caps: !e
+def acr_reload__versionspec_version[S, Q, R, K, X](spec: AcrReload__VersionSpecE[S, Q, R, K, X]) -> str:
+    return acr_reload__versionspece_version(spec)
+
+# Stable accessor name for the release metadata at any effect instantiation.
+# !caps: !e
+def acr_reload__versionspec_metadata[S, Q, R, K, X](spec: AcrReload__VersionSpecE[S, Q, R, K, X]) -> dict[str, str]:
+    return acr_reload__versionspece_metadata(spec)
+
+# Stable accessor name for the attached artifact record at any effect instantiation.
+# !caps: !e
+def acr_reload__versionspec_xao_info[S, Q, R, K, X](spec: AcrReload__VersionSpecE[S, Q, R, K, X]) -> AcrReload__XaoInfo | None:
+    return acr_reload__versionspece_xao_info(spec)
+
+# Convenience constructor for a VersionSpecE without an attached XAO artifact.
+# !caps: !e
+def acr_reload__make_version_spec[S, Q, R, K, X](version: str, handle_call: Callable[[S, Q], tuple[S, R]], handle_cast: Callable[[S, K], S], code_change: Callable[[str, S, X], res.Result[S, str]], rollback_fn: Callable[[str, str, S], S] | None, health_check: Callable[[S], res.Result[bool, str]] | None, metadata: dict[str, str]) -> AcrReload__VersionSpecE[S, Q, R, K, X]:
+    return acr_reload__make_versionspece(
         version,
         handle_call,
         handle_cast,
@@ -1236,19 +1258,20 @@ def acr_reload____acr_rt_monotonic_ns(unused: int) -> int:
 def acr_reload__acr_monotonic_ns() -> int:
     return acr_reload____acr_rt_monotonic_ns(0)
 
-# Interpret an invocation inside the worker's exception boundary. Callbacks are dynamic user code, so this
-# carries !dyn: the module then composes with programs or libraries holding escaping effectful closures.
+# Interpret an invocation inside the worker's exception boundary. The spec's !e instantiation
+# publishes exactly what the behavior callbacks may do, so every call here is statically checked
+# and the module composes with programs holding escaping effectful closures.
 # local
-# !caps: !dyn
-def acr_reload__run_work[S, Q, R, K, X](spec: AcrReload__VersionSpec[S, Q, R, K, X], op: AcrReload__WorkOp[S, Q, K, X]) -> res.Result[AcrReload__WorkValue[S, R], str]:
+# !caps: !e
+def acr_reload__run_work[S, Q, R, K, X](spec: AcrReload__VersionSpecE[S, Q, R, K, X], op: AcrReload__WorkOp[S, Q, K, X]) -> res.Result[AcrReload__WorkValue[S, R], str]:
     match op:
         case AcrReload__DoCall(st, req):
-            p = acr_reload__versionspec_handle_call(spec)(st, req)
+            p = acr_reload__versionspece_handle_call(spec)(st, req)
             return res.ok(AcrReload__WorkCall(head(p), tail(p)))
         case AcrReload__DoCast(st, msg):
-            return res.ok(AcrReload__WorkState(acr_reload__versionspec_handle_cast(spec)(st, msg)))
+            return res.ok(AcrReload__WorkState(acr_reload__versionspece_handle_cast(spec)(st, msg)))
         case AcrReload__DoChange(vsn, st, extra):
-            __xar_m = acr_reload__versionspec_code_change(spec)(vsn, st, extra)
+            __xar_m = acr_reload__versionspece_code_change(spec)(vsn, st, extra)
             if False:
                 return res.ok(AcrReload__WorkState(migrated))
             elif False:
@@ -1256,7 +1279,7 @@ def acr_reload__run_work[S, Q, R, K, X](spec: AcrReload__VersionSpec[S, Q, R, K,
             else:
                 return None
         case AcrReload__DoHealth(st):
-            check = acr_reload__versionspec_health_check(spec)
+            check = acr_reload__versionspece_health_check(spec)
             if (check is None):
                 return res.ok(AcrReload__WorkHealth())
             else:
@@ -1271,7 +1294,7 @@ def acr_reload__run_work[S, Q, R, K, X](spec: AcrReload__VersionSpec[S, Q, R, K,
                 else:
                     return None
         case AcrReload__DoRollback(failed, old, live):
-            hook = acr_reload__versionspec_rollback_fn(spec)
+            hook = acr_reload__versionspece_rollback_fn(spec)
             if (hook is None):
                 return res.err("no rollback hook")
             else:
@@ -1279,8 +1302,8 @@ def acr_reload__run_work[S, Q, R, K, X](spec: AcrReload__VersionSpec[S, Q, R, K,
 
 # Run the operation once the server sent 'run, unless its exit was already queued, and report back.
 # local
-# !caps: (!io !actors !try !dyn)
-def acr_reload__work_run[S, Q, R, K, X](spec: AcrReload__VersionSpec[S, Q, R, K, X], op: AcrReload__WorkOp[S, Q, K, X], to: AcrReload__ReloadSrvPid[S, Q, R, K, X], ref: int, deadline: int) -> str:
+# !caps: (!io !actors !try !e)
+def acr_reload__work_run[S, Q, R, K, X](spec: AcrReload__VersionSpecE[S, Q, R, K, X], op: AcrReload__WorkOp[S, Q, K, X], to: AcrReload__ReloadSrvPid[S, Q, R, K, X], ref: int, deadline: int) -> str:
     __xar_msg = recv_timeout(0)  # recv-match
     if __xar_msg is None:
         if (acr_reload__remaining_ms(deadline) > 0):
@@ -1304,8 +1327,8 @@ def acr_reload__work_run[S, Q, R, K, X](spec: AcrReload__VersionSpec[S, Q, R, K,
 # (noproc) or dies before sending 'run ends it at once instead of leaving it parked until the deadline;
 # once running, the untrapped link kills it with its server.
 # local
-# !caps: (!io !actors !try !dyn)
-def acr_reload__work_loop[S, Q, R, K, X](spec: AcrReload__VersionSpec[S, Q, R, K, X], op: AcrReload__WorkOp[S, Q, K, X], to: AcrReload__ReloadSrvPid[S, Q, R, K, X], ref: int, deadline: int) -> str:
+# !caps: (!io !actors !try !e)
+def acr_reload__work_loop[S, Q, R, K, X](spec: AcrReload__VersionSpecE[S, Q, R, K, X], op: AcrReload__WorkOp[S, Q, K, X], to: AcrReload__ReloadSrvPid[S, Q, R, K, X], ref: int, deadline: int) -> str:
     sup.trap_exit(True)
     sup.link(to)
     __xar_msg = recv_timeout(acr_reload__remaining_ms(deadline))  # recv-match
@@ -1324,8 +1347,8 @@ def acr_reload__work_loop[S, Q, R, K, X](spec: AcrReload__VersionSpec[S, Q, R, K
 # caught by the worker's own link); a failed spawn or send never escapes, since every server of this
 # version shares the dispatcher.
 # local
-# !caps: (!io !actors !try !dyn)
-def acr_reload__mod_dispatch[S, Q, R, K, X](spec: AcrReload__VersionSpec[S, Q, R, K, X], op: AcrReload__WorkOp[S, Q, K, X], to: AcrReload__ReloadSrvPid[S, Q, R, K, X], ref: int, deadline: int) -> bool:
+# !caps: (!io !actors !try !e)
+def acr_reload__mod_dispatch[S, Q, R, K, X](spec: AcrReload__VersionSpecE[S, Q, R, K, X], op: AcrReload__WorkOp[S, Q, K, X], to: AcrReload__ReloadSrvPid[S, Q, R, K, X], ref: int, deadline: int) -> bool:
     r = xa_try(
         (lambda : (
             lambda worker:
@@ -1340,8 +1363,8 @@ def acr_reload__mod_dispatch[S, Q, R, K, X](spec: AcrReload__VersionSpec[S, Q, R
 
 # Dispatch without invoking user code or waiting for another server's worker.
 # local
-# !caps: (!io !actors !try !dyn)
-def acr_reload__mod_actor_loop[S, Q, R, K, X](spec: AcrReload__VersionSpec[S, Q, R, K, X]) -> str:
+# !caps: (!io !actors !try !e)
+def acr_reload__mod_actor_loop[S, Q, R, K, X](spec: AcrReload__VersionSpecE[S, Q, R, K, X]) -> str:
     __xar_msg = recv()  # recv-match
     match __xar_msg:
         case AcrReload__ModWork(ref, to, deadline, op):
@@ -1357,8 +1380,8 @@ def acr_reload__mod_actor_loop[S, Q, R, K, X](spec: AcrReload__VersionSpec[S, Q,
 # servers link it while they dispatch, and a server killed mid-dispatch must not take the shared
 # dispatcher (and with it every other server on the version) down; the exit notices are discarded.
 # local
-# !caps: (!io !actors !try !dyn)
-def acr_reload__spawn_mod_actor[S, Q, R, K, X](spec: AcrReload__VersionSpec[S, Q, R, K, X]) -> AcrReload__ModActorPid[S, Q, R, K, X]:
+# !caps: (!io !actors !try !e)
+def acr_reload__spawn_mod_actor[S, Q, R, K, X](spec: AcrReload__VersionSpecE[S, Q, R, K, X]) -> AcrReload__ModActorPid[S, Q, R, K, X]:
     return spawn((lambda : (sup.trap_exit(True), acr_reload__mod_actor_loop(spec))[-1]), None)
 
 # Synchronous request protocol for the versioned code registry GenServer.
@@ -1593,16 +1616,17 @@ def acr_reload__reg_record_audit[S, Q, R, K, X](reg: AcrReload__ReloadRegPid[S, 
     return al_bool((not (resp is None)))
 
 # Register an immutable version identity. Reusing a version name would invalidate saved entries.
-# Installing the spec's callbacks as dynamic code requires !dyn (as with grpc-route-unary).
-# !caps: (!io !actors !try !dyn)
-def acr_reload__reload_register_version[S, Q, R, K, X](reg: AcrReload__ReloadRegPid[S, Q, R, K, X], spec: AcrReload__VersionSpec[S, Q, R, K, X]) -> res.Result[str, str]:
-    vsn = acr_reload__versionspec_version(spec)
+# The spec's !e instantiation carries the callbacks' capabilities to this caller, so installing them
+# needs no dynamic dispatch.
+# !caps: (!io !actors !try !e)
+def acr_reload__reload_register_version[S, Q, R, K, X](reg: AcrReload__ReloadRegPid[S, Q, R, K, X], spec: AcrReload__VersionSpecE[S, Q, R, K, X]) -> res.Result[str, str]:
+    vsn = acr_reload__versionspece_version(spec)
     mpid = acr_reload__spawn_mod_actor(spec)
     ent = acr_reload__make_regmodentry(
         vsn,
         mpid,
-        acr_reload__versionspec_metadata(spec),
-        acr_reload__versionspec_xao_info(spec)
+        acr_reload__versionspece_metadata(spec),
+        acr_reload__versionspece_xao_info(spec)
     )
     resp = otp.gen_call(reg, AcrReload__RegRegister(ent, sym("register"), "registered"), 5000)
     if (resp is None):
@@ -1621,16 +1645,16 @@ def acr_reload__reload_register_version[S, Q, R, K, X](reg: AcrReload__ReloadReg
 
 # Verify the compiled artifact manifest/checksum alongside the registered in-process behavior.
 # This neither loads the XAO's code nor proves that the behavior was built from the artifact.
-# !caps: (!io !fs-ro !actors !try !dyn)
-def acr_reload__reload_load_xao_version[S, Q, R, K, X](reg: AcrReload__ReloadRegPid[S, Q, R, K, X], spec: AcrReload__VersionSpec[S, Q, R, K, X], xao_path: str, expected_sha256: str | None, expected_arch: str | None) -> res.Result[AcrReload__XaoInfo, str]:
-    vsn = acr_reload__versionspec_version(spec)
+# !caps: (!io !fs-ro !actors !try !e)
+def acr_reload__reload_load_xao_version[S, Q, R, K, X](reg: AcrReload__ReloadRegPid[S, Q, R, K, X], spec: AcrReload__VersionSpecE[S, Q, R, K, X], xao_path: str, expected_sha256: str | None, expected_arch: str | None) -> res.Result[AcrReload__XaoInfo, str]:
+    vsn = acr_reload__versionspece_version(spec)
     __xar_m = acr_reload__reload_validate_xao_file(xao_path, expected_sha256, expected_arch)
     if False:
         acr_reload__reg_record_audit(reg, sym("load-xao"), acr_reload__reload_current_version(reg), vsn, sym("rejected"), reason)
         return res.err(reason)
     elif False:
         mpid = acr_reload__spawn_mod_actor(spec)
-        ent = acr_reload__make_regmodentry(vsn, mpid, acr_reload__versionspec_metadata(spec), info)
+        ent = acr_reload__make_regmodentry(vsn, mpid, acr_reload__versionspece_metadata(spec), info)
         detail = ("manifest-only (behavior registered separately): xao=" + acr_reload__xaoinfo_obj_id(info) + " sha256=" + acr_reload__xaoinfo_sha256_hex(info))
         resp = otp.gen_call(reg, AcrReload__RegRegister(ent, sym("load-xao"), detail), 5000)
         if (resp is None):

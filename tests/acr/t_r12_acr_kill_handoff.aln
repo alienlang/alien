@@ -21,6 +21,11 @@
     s
     (repeat-double (cat s s) (fx- steps 1))))
 
+;; Sleep for ms milliseconds without consuming any pending or arriving mailbox messages.
+(def- sleep-ms ((ms i64)) !actors
+  (recv-match
+    ((:after ms) nil)))
+
 ;; Attempt proc-wait inside xa-try so callers can verify a handle was reaped and closed.
 (def- try-proc-wait ((h i64)) (!exec !try)
   (xa-try (lambda () (proc-wait h))))
@@ -55,7 +60,7 @@
                 ((:after 3000) -1))))
       (assert-ok "c1-victim-started" (fx>= r 64))
       ;; Wait briefly so child flushes partial bytes into pipe and proc-read-line blocks waiting for '\n'.
-      (recv-timeout 60)
+      (sleep-ms 60)
       (sup/exit-actor p 'kill)
       (let ((ev (recv-match
                   ((list 'c1-bad-ret ln) (list 'bad-ret ln))
@@ -75,11 +80,25 @@
 ;; 2. ACR-H1: Cancelled proc-spawn (no fake handle) & proc-write (must not return t)
 ;; ============================================================================
 
-;; Occupy a dirty worker briefly so queued proc-spawn cancellation is triggered deterministically.
-(def- dio-blocker ((parent pid)) (!exec !actors)
+;; Loop writing chunk to h until proc-write fails (pipe closed or handle invalidated).
+(def- h1s-write-forever ((h i64) (chunk str)) -> bool !exec
+  (if (proc-write h chunk)
+    (h1s-write-forever h chunk)
+    nil))
+
+;; Occupy a slow-lane dirty worker in OP 17 (proc-write) on a saturated pipe until h is torn down.
+(def- h1s-pipe-blocker ((parent pid) (h i64) (chunk str)) (!exec !actors !try)
   (send parent 'blocker-go)
-  (sys-exec (list "/bin/sh" "-c" "sleep 0.12") "")
+  (xa-try (lambda () (h1s-write-forever h chunk)))
   (send parent 'blocker-done))
+
+;; Spawn rem h1s-pipe-blocker actors saturating the slow-lane dirty pool on h.
+(def- h1s-spawn-blockers ((rem i64) (parent pid) (h i64) (chunk str)) -> bool (!exec !actors !try)
+  (if (fx<= rem 0)
+    t
+    (progn
+      (spawn h1s-pipe-blocker (list parent h chunk))
+      (h1s-spawn-blockers (fx- rem 1) parent h chunk))))
 
 ;; Victim that calls proc-spawn with a command exiting 64 (a valid slot-0 handle value!) and reports any return.
 (def- h1-spawn-victim ((parent pid)) (!exec !actors)
@@ -101,7 +120,7 @@
     t
     (let ((ok (recv-match
                 ('blocker-done t)
-                ((:after 3000) nil))))
+                ((:after 5000) nil))))
       (assert-ok "h1-blocker-done" ok)
       (await-blockers (fx- rem 1)))))
 
@@ -111,37 +130,51 @@
     t
     (let ((ok (recv-match
                 ('blocker-go t)
-                ((:after 3000) nil))))
+                ((:after 5000) nil))))
       (assert-ok "h1-blocker-go" ok)
       (await-blocker-go (fx- rem 1)))))
 
 ;; Test ACR-H1a: cancelled proc-spawn never returns a fake handle (such as child exit code 64 or 137).
+;; Saturate all 64 slow-lane dirty worker slots with 65 unblocking OP 17 (proc-write) blockers on one unread
+;; /bin/sleep pipe so even full elastic pool growth (cap 64) cannot dequeue the victim's OP 16 (proc-spawn)
+;; until after sup/exit-actor marks the victim cancelled and tearing down the blocker child releases the lane.
 (def- test-h1-spawn ((me pid)) -> bool (!exec !actors !try)
   (let* ((guard-h (proc-spawn (list "/bin/cat")))
-         (_b1 (spawn dio-blocker (list me)))
-         (_b2 (spawn dio-blocker (list me)))
-         (_b3 (spawn dio-blocker (list me)))
-         (_b4 (spawn dio-blocker (list me)))
-         (_bg (await-blocker-go 4)))
-    (recv-timeout 20)
+         (sat-h (proc-spawn (list "/bin/sleep" "30")))
+         (buf256k (repeat-double "0123456789abcdef" 14))
+         (buf4k (repeat-double "0123456789abcdef" 8))
+         (sat-fill (spawn h1s-pipe-blocker (list me sat-h buf256k)))
+         (_fm (monitor sat-fill))
+         (_fg (await-blocker-go 1)))
+    (sleep-ms 20)
+    (h1s-spawn-blockers 64 me sat-h buf4k)
+    (await-blocker-go 64)
+    (sleep-ms 40)
     (let* ((p (spawn h1-spawn-victim (list me)))
            (_m (monitor p))
            (go-ok (recv-match
                     ((list 'h1s-go who) :when (equal who p) t)
                     ((:after 2000) nil))))
       (assert-ok "h1s-victim-go" go-ok)
-      (recv-timeout 20)
+      (sleep-ms 20)
       (sup/exit-actor p 'kill)
+      (sup/exit-actor sat-fill 'kill)
       (let ((ev (recv-match
                   ((list 'h1s-returned h) (list 'fake-handle h))
                   ((list 'down who why) :when (equal who p) why)
-                  ((:after 2000) 'timeout))))
+                  ((:after 3000) 'timeout))))
         (assert-ok (cat "h1s-down-error got=" (str ev)) (eq ev 'error))
         (let ((late (recv-match
                       ((list 'h1s-returned h) (list 'fake-handle h))
                       ((:after 0) 'none))))
           (assert-ok (cat "h1s-no-fake-handle got=" (str late)) (eq late 'none))))
-      (await-blockers 4))
+      (let ((fev (recv-match
+                   ((list 'down who why) :when (equal who sat-fill) why)
+                   ((:after 3000) 'timeout))))
+        (assert-ok (cat "h1s-sat-fill-down got=" (str fev)) (eq fev 'error)))
+      (await-blockers 64)
+      (let ((st (try-proc-wait sat-h)))
+        (assert-ok "h1s-sat-reaped" (eq (at st 0) 'err))))
     ;; Verify guard-h (live bystander subprocess) is completely unaffected.
     (assert-ok "h1s-guard-write" (not (null (proc-write guard-h "guard-ok\n"))))
     (assert-ok "h1s-guard-read" (equal (proc-read-line guard-h) "guard-ok"))
@@ -158,7 +191,7 @@
               ((list 'h1w-ready who handle) :when (equal who p) handle)
               ((:after 3000) -1))))
     (assert-ok "h1w-ready" (fx>= h 64))
-    (recv-timeout 60)
+    (sleep-ms 60)
     (sup/exit-actor p 'kill)
     (let ((ev (recv-match
                 ((list 'h1w-returned r) (list 'bad-ret r))
@@ -277,7 +310,7 @@
       (let ((timers (spawn-timers 8 me nil)))
         (send-all-go timers)
         (await-timers-armed 8)
-        (recv-timeout 2)
+        (sleep-ms 2)
         ;; Launch the direct-handoff ring storm while timers are parked in w+24.
         (send entry 2000000)
         (let ((max-ms (collect-timers 8 0)))
@@ -320,7 +353,7 @@
                        ((:after 5000) nil))))
           (assert-ok "m1p-started" (not (null info)))
           (assert-ok "m1p-moved-pgid" (equal (at info 1) "moved"))
-          (recv-timeout 40)
+          (sleep-ms 40)
           (sup/exit-actor p 'kill)
           (let ((ev (recv-match
                       ((list 'down who why) :when (equal who p) why)
@@ -335,7 +368,7 @@
                       ((list 'm1e-ready who) :when (equal who p2) t)
                       ((:after 3000) nil))))
           (assert-ok "m1e-started" ok2)
-          (recv-timeout 120)
+          (sleep-ms 120)
           (sup/exit-actor p2 'kill)
           (let ((ev2 (recv-match
                        ((list 'down who why) :when (equal who p2) why)
@@ -382,7 +415,7 @@
                  ((:after 2000) nil))))
       (assert-ok "h2-victim-go" ok)
       (let ((delay (fxand i 7)))
-        (if (fx> delay 0) (recv-timeout delay) nil))
+        (if (fx> delay 0) (sleep-ms delay) nil))
       (sup/exit-actor p 'kill)
       (let ((ev (recv-match
                   ((list 'down who why) :when (equal who p) why)
@@ -394,7 +427,7 @@
 (def- test-c2-h2 ((me pid)) -> bool (!exec !actors)
   (let ((bystander (proc-spawn (list "/bin/cat"))))
     (run-c2-wave 160)
-    (recv-timeout 20)
+    (sleep-ms 20)
     ;; Bystander's subprocess must still be alive and responsive after TC churn + kill storm.
     (assert-ok "c2-bystander-write" (not (null (proc-write bystander "still-alive\n"))))
     (assert-ok "c2-bystander-read" (equal (proc-read-line bystander) "still-alive"))

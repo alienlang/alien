@@ -616,28 +616,28 @@ export namespace acr_session {
   }
 
   /**
-   * After the consumer dies, immediately answer further sends with SessionClosed
-   * and exit once the producer closes or terminates.
+   * After the consumer dies or close completes, keep answering further sends and closes
+   * immediately with SessionClosed and exit once the producer terminates.
    */
   // local
   /** @caps !actors */
-  function chanCtrlDead(owner: Pid<ChanReply>, reason: string): boolean {
+  function chanCtrlClosed(owner: Pid<ChanReply>, reason: string): boolean {
     const __xar_msg = recv(); // recv-match
     if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "ChanSendReq")) {
       const reply = __xar_msg.reply;
       send(reply, ChanAck(self(), makeSessionclosed(reason)));
-      return chanCtrlDead(owner, reason);
+      return chanCtrlClosed(owner, reason);
     }
     if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "ChanCloseReq")) {
       const reply = __xar_msg.reply;
       send(reply, ChanAck(self(), makeSessionclosed(reason)));
-      return true;
+      return chanCtrlClosed(owner, reason);
     }
     if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "ChanCredit")) {
-      return chanCtrlDead(owner, reason);
+      return chanCtrlClosed(owner, reason);
     }
     if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "ChanDrained")) {
-      return chanCtrlDead(owner, reason);
+      return chanCtrlClosed(owner, reason);
     }
     if ((isPair(__xar_msg) && (head(__xar_msg) === sym("down")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (tail(tail(tail(__xar_msg))) === null))))) {
       const from = head(tail(__xar_msg));
@@ -674,10 +674,11 @@ export namespace acr_session {
       if (al_equal(from, worker)) {
         if ((al_truthy(drained) && al_eq(reason, sym("normal")))) {
           send(owner, ChanAck(self(), true));
+          return chanCtrlClosed(owner, sym("closed"));
         } else {
           send(owner, ChanAck(self(), makeSessionclosed(reason)));
+          return chanCtrlClosed(owner, reason);
         }
-        return true;
       }
     }
     if ((isPair(__xar_msg) && (head(__xar_msg) === sym("down")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (tail(tail(tail(__xar_msg))) === null))))) {
@@ -725,15 +726,10 @@ export namespace acr_session {
       const from = head(tail(__xar_msg));
       const reason = head(tail(tail(__xar_msg)));
       if (al_equal(from, worker)) {
-        if (al_truthy(waitingClose)) {
+        if ((al_truthy(waitingClose) || al_truthy(pendingSendP(pendingSend)))) {
           send(owner, ChanAck(self(), makeSessionclosed(reason)));
-          return true;
-        } else if (al_truthy(pendingSendP(pendingSend))) {
-          send(owner, ChanAck(self(), makeSessionclosed(reason)));
-          return chanCtrlDead(owner, reason);
-        } else {
-          return chanCtrlDead(owner, reason);
         }
+        return chanCtrlClosed(owner, reason);
       }
     }
     if ((isPair(__xar_msg) && (head(__xar_msg) === sym("down")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (tail(tail(tail(__xar_msg))) === null))))) {
@@ -827,7 +823,7 @@ export namespace acr_session {
 
   /**
    * Atomically enqueue an item through the coordinator, blocking only when no credit is available.
-   * Repeated sends after SessionClosed return SessionClosed immediately without blocking.
+   * Repeated sends after SessionClosed or after close return SessionClosed immediately without blocking.
    */
   /** @caps !actors */
   export function boundedChanSend<A>(ch: BoundedChan<A>, value: A): boolean | SessionClosed {
@@ -915,8 +911,9 @@ export namespace acr_session {
   }
 
   /**
-   * Atomically send credited EOF through the coordinator and join the consumer. Closing after
-   * SessionClosed returns SessionClosed immediately without blocking and cleans up the coordinator.
+   * Atomically send credited EOF through the coordinator and join the consumer. Repeated closes
+   * or sends after close or SessionClosed return SessionClosed immediately without blocking;
+   * the coordinator exits automatically once the owner terminates.
    */
   /** @caps !actors */
   export function boundedChanClose<A>(ch: BoundedChan<A>): boolean | SessionClosed {
@@ -931,7 +928,6 @@ export namespace acr_session {
         const from = __xar_msg.from;
         const res = __xar_msg.result;
         if (al_equal(from, ctrl)) {
-          awaitDown(ctrl);
           return res;
         }
       }

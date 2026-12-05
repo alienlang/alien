@@ -831,7 +831,9 @@ xa_be_x64_rt_fixed_arity_2(RtName) ->
             true -> 1;
             false -> case (RtName =:= "rt_ffi_free_buf") of
                 true -> 2;
-                false -> case ((RtName =:= "rt_fbip_vec_set") orelse (RtName =:= "rt_fbip_map_put")) of
+                false -> case ((RtName =:= "rt_fbip_vec_set") orelse
+                    (RtName =:= "rt_fbip_map_put") orelse
+                    (RtName =:= "rt_fbip_ffi_read_f64_vec_into")) of
                     true -> 3;
                     false -> -1
                 end
@@ -4261,6 +4263,7 @@ xa_be_x64_emit_stack_guard(FrameBytes, St) ->
 
 %% Emit the function entry label(s), gs:[504] stack overflow guard (unless noguard), the sandbox frame-size cap and
 %% fuel tick (sandbox JIT units), counted/uncounted/frameless frame setup, callee-root saves, and optional profiler hook.
+%% A counted frame whose GC slot count the GC walkers could not scan fails the compile (`xa-frame-slots-check`).
 xa_be_x64_emit_prologue_opts(FnLbl, Aliases, NoguardP, Fr, St) ->
     CountedP = xa_be_x64_fr_counted_p(Fr),
     FramelessP = xa_be_x64_fr_frameless_p(Fr),
@@ -4273,6 +4276,10 @@ xa_be_x64_emit_prologue_opts(FnLbl, Aliases, NoguardP, Fr, St) ->
     _SbFchk = case (al_truthy(SbP) andalso (TotBytes > 32768)) of
         true -> error("Sandbox frame size limit exceeded");
         false -> true
+    end,
+    _GcFchk = case al_truthy(CountedP) of
+        true -> xa_frame_slots_check(NTot);
+        false -> 0
     end,
     St0 = xa_be_x64_emit_entry_aliases(Aliases, xa_be_x64_emit([0, FnLbl], St)),
     St1a = case al_truthy(NoguardP) of
@@ -32254,7 +32261,8 @@ xa_be_x64_compile_jit(Forms, Symalist, Jitvbase) ->
 %% Hardened sandbox front end (AST shape/cost budget, purity, no defmacro, no std redefinition, static caps) that
 %% compiles untrusted forms into a fuel-ticked x86-64 AIR W^X JIT package. Macros expand once, under the node
 %% budget, and the scan takes that output as is: a second expansion would rerun trait Pass A over its own
-%% `__xat_` helpers and reject them.
+%% `__xat_` helpers and reject them. The defmacro expander's scratch unit compiles only the functions its walker and
+%% user macros reach (`xa-umac-scratch-shake`).
 % !caps: !io
 xa_be_x64_compile_jit_sandbox(Forms0, Symalist, Jitvbase, Caps) ->
     Forms = xa_norm_vec_lits(Forms0),
@@ -32290,7 +32298,8 @@ xa_be_x64_compile_jit_sandbox(Forms0, Symalist, Jitvbase, Caps) ->
         false -> xa_sbx_check_depth(Expanded)
     end,
     _Nstd = xa_sb_check_no_std_redef(Expanded),
-    Pforms = xa_append_fast(xa_prep_std_forms(Expanded), Expanded),
+    Stdforms = xa_prep_std_forms(Expanded),
+    Pforms = xa_append_fast(Stdforms, Expanded),
     Cspec = xa_sandbox_caps_spec(Caps),
     Cf = xa_cflags_with_tc(
         [nil, Cspec, true],
@@ -32301,7 +32310,10 @@ xa_be_x64_compile_jit_sandbox(Forms0, Symalist, Jitvbase, Caps) ->
     Mod0 = xa_be_x64_cmod_set_pure_o2(Mod0a, [nil, nil, nil, Cf]),
     Mod1 = xa_rstl_lower_cmod(xa_scan_top_loop_pre(Pforms, Mod0)),
     Mod1u = xa_check_unique_mod(xa_check_fn_caps_mod(xa_check_jit_export_uniq(Mod1), true)),
-    Mod1s = xa_shake_mod(Mod1u, nil),
+    Mod1s = case al_truthy(Mscratch) of
+        true -> xa_umac_scratch_shake(Mod1u, Expanded, Stdforms);
+        false -> xa_shake_mod(Mod1u, nil)
+    end,
     Mod1c = xa_check_caps_mod(xa_check_fn_caps_mod(Mod1s, true)),
     Mod1f = xa_infer_fixparams(Mod1c),
     Mod1ty = xa_infer_types_mod(Mod1f),
@@ -38173,6 +38185,8 @@ xa_be_x64_emit_export_c_tramp_win64(CSym, AlienFn, Params, RetTy) ->
     TcOffs = [208, 63392, 320, 504, 344, 352, 360, 376, 384, 392, 65496, 200, 216, 224, 70064],
     LFail = (".Ltramp_fail_" ++ CSym),
     LCatch = (".Ltramp_catch_" ++ CSym),
+    LClrIn = (".Ltramp_clrin_" ++ CSym),
+    LClrEx = (".Ltramp_clrex_" ++ CSym),
     A0 = xa_be_x64_win64_save_xmms(
         6,
         [
@@ -38229,12 +38243,16 @@ xa_be_x64_emit_export_c_tramp_win64(CSym, AlienFn, Params, RetTy) ->
         _Th3_1 = al_cons([150, 320, 3], _Th2_1),
         _Th4_1 = al_cons([150, 200, 0], _Th3_1),
         _Th5_1 = al_cons([150, 224, 0], _Th4_1),
-        _Th6_1 = al_cons([150, 70048, 0], _Th5_1),
-        _Th7_1 = al_cons([71, 344, 5], _Th6_1),
-        _Th8_1 = al_cons([71, 352, 4], _Th7_1),
-        _Th9_1 = al_cons([15, 11, LCatch], _Th8_1),
-        _Th10_1 = al_cons([71, 360, 11], _Th9_1),
-        xa_be_x64_tramp_catch_barrier_onto(CSym, _Th10_1)
+        _Th6_1 = al_cons([70, 11, 70048], _Th5_1),
+        _Th7_1 = al_cons([28, 11, 11], _Th6_1),
+        _Th8_1 = al_cons([5, "e", LClrIn], _Th7_1),
+        _Th9_1 = al_cons([9, "rt_ffi_clear_last_err"], _Th8_1),
+        _Th10_1 = al_cons([0, LClrIn], _Th9_1),
+        _Th11_1 = al_cons([71, 344, 5], _Th10_1),
+        _Th12_1 = al_cons([71, 352, 4], _Th11_1),
+        _Th13_1 = al_cons([15, 11, LCatch], _Th12_1),
+        _Th14_1 = al_cons([71, 360, 11], _Th13_1),
+        xa_be_x64_tramp_catch_barrier_onto(CSym, _Th14_1)
     end,
     A5 = xa_be_x64_tramp_marshal_args_win64(Params, 0, OuterOff, A4),
     A6 = xa_be_x64_tramp_load_alien_args(0, Nparams, A5),
@@ -38252,13 +38270,17 @@ xa_be_x64_emit_export_c_tramp_win64(CSym, AlienFn, Params, RetTy) ->
     A10 = xa_be_x64_tramp_restore_tc(TcOffs, 0, BaseOff, A9),
     A11 = begin
         _Th1_4 = A10,
-        _Th2_4 = al_cons([150, 70048, 0], _Th1_4),
-        _Th3_2 = al_cons([71, 70016, 12], _Th2_4),
-        _Th4_2 = al_cons([71, 70024, 13], _Th3_2),
-        _Th5_2 = al_cons([70, 11, 70040], _Th4_2),
-        _Th6_2 = al_cons([12, 11, 1], _Th5_2),
-        _Th7_2 = al_cons([71, 70040, 11], _Th6_2),
-        al_cons([2, 10, 5, OuterOff], _Th7_2)
+        _Th2_4 = al_cons([70, 11, 70048], _Th1_4),
+        _Th3_2 = al_cons([28, 11, 11], _Th2_4),
+        _Th4_2 = al_cons([5, "e", LClrEx], _Th3_2),
+        _Th5_2 = al_cons([9, "rt_ffi_clear_last_err"], _Th4_2),
+        _Th6_2 = al_cons([0, LClrEx], _Th5_2),
+        _Th7_2 = al_cons([71, 70016, 12], _Th6_2),
+        _Th8_2 = al_cons([71, 70024, 13], _Th7_2),
+        _Th9_2 = al_cons([70, 11, 70040], _Th8_2),
+        _Th10_2 = al_cons([12, 11, 1], _Th9_2),
+        _Th11_2 = al_cons([71, 70040, 11], _Th10_2),
+        al_cons([2, 10, 5, OuterOff], _Th11_2)
     end,
     A12 = case (RetTy =:= "void") of
         true -> A11;
@@ -38279,10 +38301,10 @@ xa_be_x64_emit_export_c_tramp_win64(CSym, AlienFn, Params, RetTy) ->
         _Th5_3 = al_cons([19, 13], _Th4_3),
         _Th6_3 = al_cons([19, 12], _Th5_3),
         _Th7_3 = al_cons([19, 6], _Th6_3),
-        _Th8_2 = al_cons([19, 7], _Th7_3),
-        _Th9_2 = al_cons([19, 5], _Th8_2),
-        _Th10_2 = al_cons([19, 3], _Th9_2),
-        al_cons([21], _Th10_2)
+        _Th8_3 = al_cons([19, 7], _Th7_3),
+        _Th9_3 = al_cons([19, 5], _Th8_3),
+        _Th10_3 = al_cons([19, 3], _Th9_3),
+        al_cons([21], _Th10_3)
     end,
     A15 = begin
         _Th1_6 = A14,
@@ -38292,10 +38314,10 @@ xa_be_x64_emit_export_c_tramp_win64(CSym, AlienFn, Params, RetTy) ->
         _Th5_4 = al_cons([1, 7, 0], _Th4_4),
         _Th6_4 = al_cons([9, "rt_ffi_set_last_err_val"], _Th5_4),
         _Th7_4 = al_cons([2, 7, 5, al_wrap((BaseOff - 80))], _Th6_4),
-        _Th8_3 = al_cons([4, 6, 1], _Th7_4),
-        _Th9_3 = al_cons([9, "rt_arena_unwind_to_depth"], _Th8_3),
-        _Th10_3 = al_cons([2, 7, 5, al_wrap((BaseOff - 112))], _Th9_3),
-        al_cons([9, "rt_ffi_cleanup_unwind"], _Th10_3)
+        _Th8_4 = al_cons([4, 6, 1], _Th7_4),
+        _Th9_4 = al_cons([9, "rt_arena_unwind_to_depth"], _Th8_4),
+        _Th10_4 = al_cons([2, 7, 5, al_wrap((BaseOff - 112))], _Th9_4),
+        al_cons([9, "rt_ffi_cleanup_unwind"], _Th10_4)
     end,
     A16 = xa_be_x64_tramp_restore_tc(TcOffs, 0, BaseOff, A15),
     A17 = begin
@@ -38324,10 +38346,10 @@ xa_be_x64_emit_export_c_tramp_win64(CSym, AlienFn, Params, RetTy) ->
         _Th5_6 = al_cons([19, 13], _Th4_6),
         _Th6_6 = al_cons([19, 12], _Th5_6),
         _Th7_6 = al_cons([19, 6], _Th6_6),
-        _Th8_4 = al_cons([19, 7], _Th7_6),
-        _Th9_4 = al_cons([19, 5], _Th8_4),
-        _Th10_4 = al_cons([19, 3], _Th9_4),
-        al_cons([21], _Th10_4)
+        _Th8_5 = al_cons([19, 7], _Th7_6),
+        _Th9_5 = al_cons([19, 5], _Th8_5),
+        _Th10_5 = al_cons([19, 3], _Th9_5),
+        al_cons([21], _Th10_5)
     end,
     A21 = begin
         _Th1_9 = A20,
@@ -38347,10 +38369,10 @@ xa_be_x64_emit_export_c_tramp_win64(CSym, AlienFn, Params, RetTy) ->
         _Th5_7 = al_cons([19, 13], _Th4_7),
         _Th6_7 = al_cons([19, 12], _Th5_7),
         _Th7_7 = al_cons([19, 6], _Th6_7),
-        _Th8_5 = al_cons([19, 7], _Th7_7),
-        _Th9_5 = al_cons([19, 5], _Th8_5),
-        _Th10_5 = al_cons([19, 3], _Th9_5),
-        al_cons([21], _Th10_5)
+        _Th8_6 = al_cons([19, 7], _Th7_7),
+        _Th9_6 = al_cons([19, 5], _Th8_6),
+        _Th10_6 = al_cons([19, 3], _Th9_6),
+        al_cons([21], _Th10_6)
     end,
     lists:reverse(A24).
 

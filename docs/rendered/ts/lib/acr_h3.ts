@@ -1868,9 +1868,10 @@ export namespace acr_h3 {
   /**
    * Request stream actor: parse, run the handler, write the response with FIN; a frame that may not
    * appear on a request stream closes the connection with its H3 error code.
+   * The !e parameter publishes the handler's capabilities, so calling it needs no dynamic dispatch.
    */
   // local
-  /** @caps (!io !actors !dyn) */
+  /** @caps (!io !actors !e) */
   function requestActor(c: q.Quicconn, sid: bigint, handler: ((a0: H3Request) => H3Response)): string {
     const wire = readToFin(c, sid, null, 0n, 16777216n, al_wrap((sysTimeNs() + 30000000000n)));
     const code = ((wire === null) ? 0n : requestFrameCode(wire, 0n, null));
@@ -1924,7 +1925,7 @@ export namespace acr_h3 {
    * registration (claimed types) and graceful GOAWAY shutdown.
    */
   // local
-  /** @caps (!io !actors !dyn) */
+  /** @caps (!io !actors !e) */
   function serverConn(c: q.Quicconn, handler: ((a0: H3Request) => H3Response), ctlSid: bigint, tag: bigint, active: ReadonlyMap<Pid<H3Ctl>, bigint>, maxBidi: bigint, claimed: readonly bigint[]): string {
     const __xar_msg = recvTimeout(60000n); // recv-match
     if (__xar_msg === null) {
@@ -1999,7 +2000,7 @@ export namespace acr_h3 {
 
   /** Per-connection actor entry: open the control stream, then serve. */
   // local
-  /** @caps (!io !actors !dyn) */
+  /** @caps (!io !actors !e) */
   function serverConnStart(c: q.Quicconn, handler: ((a0: H3Request) => H3Response)): string {
     const ctl = q.quicOpenStream(c, null);
     const tag = sysTimeNs();
@@ -2067,7 +2068,7 @@ export namespace acr_h3 {
 
   /** Acceptor actor: accept QUIC connections and spawn a server actor for each until stopped. */
   // local
-  /** @caps (!io !actors !dyn) */
+  /** @caps (!io !actors !e) */
   function acceptor(l: q.Quiclistener, handler: ((a0: H3Request) => H3Response), tag: bigint, conns: readonly Pid<H3Ctl>[]): string {
     const __xar_msg = recvTimeout(60000n); // recv-match
     if (__xar_msg === null) {
@@ -2114,7 +2115,7 @@ export namespace acr_h3 {
   }
 
   /** Start an HTTP/3 server on 127.0.0.1-or-any host:port with an Ed25519 identity config. */
-  /** @caps (!io !actors !fs-ro !dyn) */
+  /** @caps (!io !actors !fs-ro !e) */
   export function acrH3Start(host: string, port: bigint, cfg: q.Quicconfig, handler: ((a0: H3Request) => H3Response)): H3Server | null {
     const l = q.quicListen(host, port, cfg);
     if ((l === null)) {
