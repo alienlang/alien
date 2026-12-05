@@ -877,10 +877,12 @@
         (lanes-range lv (fx+ l 1) n (min2 lo x) (max2 hi x)))))
 
   ;; Ascending arithmetic sequence v, v + step, ... of cnt values.
+  ;; Callers keep every listed value in the fixnum range; v + step is never formed past the last value.
   (def- step-values ((v i64) (step i64) (cnt i64) (acc (list i64))) -> (list i64)
-    (if (fx<= cnt 0)
-      (reverse acc)
-      (step-values (fx+ v step) step (fx- cnt 1) (cons v acc))))
+    (cond
+      ((fx<= cnt 0) (reverse acc))
+      ((fx= cnt 1) (reverse (cons v acc)))
+      (t (step-values (fx+ v step) step (fx- cnt 1) (cons v acc)))))
 
   ;; (base . offsets) for a (< var end) loop whose only write is a final nonwrapping (set! var (+ var step))
   ;; with constant step > 0, entered with known lanes base: on trip k every running lane holds base + k * step,
@@ -905,7 +907,12 @@
                      (eq (ir/expr-ty e) (ir/expr-ty v)) (equal (nth 3 e) v))
               (let* ((step (eval-interval st (nth 4 e)))
                      (hi (- (cdr end) 1)))
+                ;; Exact checks: the step, the offset span and every phantom lane value base + offset + step
+                ;; must be fixnums (an i64 step of 2^60 with a negative base once reached step-values).
                 (if (and (not (null step)) (= (car step) (cdr step)) (> (car step) 0) (<= (car br) hi)
+                         (<= (car step) 1152921504606846975)
+                         (<= (- hi (car br)) 1152921504606846975)
+                         (<= (+ (- hi (car br)) (car step)) 1152921504606846975)
                          (<= (+ (- hi (car br)) (cdr br) (car step)) (min2 (cdr ty-range) 1152921504606846975)))
                   (let ((cnt (+ 1 (/ (- hi (car br)) (car step)))))
                     (if (<= cnt (uvar-max-values)) (cons lv (step-values 0 (car step) cnt nil)) nil))
