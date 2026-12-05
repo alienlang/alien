@@ -5125,7 +5125,8 @@
 ;; Verify one `bench/verify/acr` proof file for `make verify-acr`: the static gate with no `macro`, then
 ;; `lean -DwarningAsError=true`, whose output `rv-check-acr-lean-output` checks. A file with no `#print axioms`
 ;; command must make Lean print nothing at all; a file with one is held to full coverage, so every public theorem
-;; carries its own audit command, and Lean must print exactly those reports (#276's `SessionSafety.lean` prints 51).
+;; carries its own audit command, and Lean must print exactly those reports (`SessionSafety.lean` prints one per
+;; theorem).
 ;; Returns the process exit code.
 (def rv-run-verify-acr-file (path) (!io !fs-ro !exec !try)
   (let ((rd (rv-read-nonlink-file path)))
