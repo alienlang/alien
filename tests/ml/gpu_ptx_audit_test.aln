@@ -15,6 +15,7 @@
 (import exp.ml.cuda_ops :as cops)
 (import exp.ml.flash_attn :as fa)
 (import exp.ml.triton :as tri)
+(import exp.ml.triton_autotune :as cuda-tools)
 (import exp.ml.fuse :as fu)
 (import exp.ml.graph :as gr)
 (import exp.ml.tensor :as ten)
@@ -277,8 +278,8 @@
       (audit-ptx-catalog-loop! ptxas-bin nvdisasm-bin tmpdir (cdr items)))))
 
 (def test-gate-1-ptx-sass-audit! (tmpdir require-gpu-p) (!io !fs !fs-ro !exec !try)
-  (let ((ptxas-bin (sh/which "ptxas"))
-        (nvdisasm-bin (sh/which "nvdisasm")))
+  (let ((ptxas-bin (cuda-tools/resolve-cuda-tool "ptxas"))
+        (nvdisasm-bin (cuda-tools/resolve-cuda-tool "nvdisasm")))
     (if (null ptxas-bin)
       (if require-gpu-p
         (error "Gate 1 FAILED: ptxas not found on PATH with --require-gpu")

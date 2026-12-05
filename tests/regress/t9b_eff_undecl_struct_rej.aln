@@ -1,5 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T9B Feature 1: a struct field may not mention an effect variable its header never declared.
-(struct Undecl (h (fn (i64) i64 !e)))
-
-(def main () -> i64 0)

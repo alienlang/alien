@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 877 fns, 0 structs | 107 effectful]
+// [Alien pure view (rust) | 875 fns, 0 structs | 107 effectful]
 // effects: sys-exec=2, xa-jit-call=3, io=5
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -4925,52 +4925,18 @@ pub fn xa_xif_params_typed_p(ps: Val) -> Val {
     }
 }
 
-/// True for the head of a Wave-T9B length-indexed typed vector type (`(f64-vec N)` .. `(u8-vec N)`), including
-/// its `!`-unique spelling. The plain `(vec T N)` form is headed by `vec`, which every caller already treats as
-/// a parameterized container.
-pub fn xa_xif_lenvec_head_p(hs: Val) -> Val {
-    (
-        (hs == "f64-vec") ||
-        (
-            (hs == "i64-vec") ||
-            (
-                (hs == "f32-vec") ||
-                (
-                    (hs == "i32-vec") ||
-                    (
-                        (hs == "u8-vec") ||
-                        (
-                            (hs == "!f64-vec") ||
-                            ((hs == "!i64-vec") || ((hs == "!f32-vec") || ((hs == "!i32-vec") || (hs == "!u8-vec"))))
-                        )
-                    )
-                )
-            )
-        )
-    )
-}
-
-/// True for a fixed length index inside a type application: a non-negative integer literal, never a refinement
-/// predicate, so `-> (f64-vec 16)` and `-> (vec i64 4)` survive an XIF1 round trip with their length intact.
-pub fn xa_xif_len_index_p(x: Val) -> Val {
-    (numberp(x) && (f64p(x).is_none() && (x >= 0)))
-}
-
 /// Syntactically strip a `(Type (pred ...))` return refinement without validating unknown sibling type names.
 /// `(or ...)` joins the compound type heads that are never a refinement, so a union return type survives the
 /// round trip; `(pid M)` needs no entry because its module argument is a bare symbol, and adding one would stop
 /// a genuine `(pid (not (null result)))` refinement from being stripped. A nested union argument
 /// (`(list (or i64 str))`, `(pid (or i64 str))`) is a type too: `or` heads both a union and a refinement
-/// predicate, and only the predicate mentions `result`. A length-indexed `(f64-vec 16)` .. `(u8-vec 16)` is a
-/// type as well: its argument is a fixed-length integer literal, so it is never read as a refinement, while a
-/// genuine refinement on such a return (`((f64-vec 16) (pred result))`) still strips to `(f64-vec 16)`.
+/// predicate, and only the predicate mentions `result`.
 pub fn xa_xif_strip_ret_ref(rawret: Val, fntpset: Val) -> Val {
     if (pairp(rawret) &&
         al_truthy(xa_proper_list_p(rawret)) &&
         pairp(tail(rawret)) &&
         tail(tail(rawret)).is_none() &&
-        pairp(nth(1, rawret)) &&
-        (xa_xif_len_index_p(nth(1, rawret))).is_none()) {
+        pairp(nth(1, rawret))) {
         let t0 = head(rawret);
         let p0 = nth(1, rawret);
         let res_is_tp = ((!fntpset.is_none()) && (!(xa_sb_has_p("result", fntpset)).is_none()));
@@ -5568,9 +5534,6 @@ pub fn xa_xif_record_xu(name: Val, pu: Val, mod_: Val) -> Val {
 }
 
 /// Check whether any raw type expression in worklist `stk` uses a parameterized container or generic type.
-/// A Wave-T9B length-indexed vector (`(f64-vec 16)` .. `(u8-vec 16)`, and their `!`-unique spellings) counts:
-/// its fixed length is part of the signature a sibling unit must see, so the raw form has to be recorded.
-/// `(vec T N)` needs no entry of its own, as `vec` is already a parameterized head.
 pub fn xa_xif_raw_has_param_p(stk: Val, stypes: Val) -> Val {
     if stk.is_none() {
         None
@@ -5592,8 +5555,6 @@ pub fn xa_xif_raw_has_param_p(stk: Val, stypes: Val) -> Val {
                 (hs == "tuple") ||
                 (hs == "future") ||
                 (hs == "values")) {
-                true
-            } else if al_truthy(xa_xif_lenvec_head_p(hs)) {
                 true
             } else if (hs == "struct") {
                 xa_xif_raw_has_param_p(rem, stypes)

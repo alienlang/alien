@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 889 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 868 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2955,26 +2955,6 @@ def xa_air_l_emit_tup_retguard(v, n, bok0, bfail, st):
     __th_2 = xa_air_l_finish_guard_blks(bok, btr, bfail, __th_1)
     return cons(head(vvr), __th_2)
 
-# Emit a runtime return guard validating a Wave-T9B length-indexed typed vector (`f64-vec` .. `u8-vec`) of
-# exact length `n`: the AIR kind test, then the element count the header stores at +3. The count load runs on
-# the refined value, so its offset stays inside that kind's layout window for `xa-air-verify-mod`.
-# `bok0`/`bfail` are nil for a standalone guard and name the chain's blocks inside a `(or ...)` union guard.
-def xa_air_l_emit_tvec_retguard(v, kind, n, bok0, bfail, st):
-    bl = xa_air_l_fresh_blk("tvl_", st)
-    okr = xa_air_l_guard_ok_blk("tvok_", bok0, tail(bl))
-    trr = xa_air_l_guard_fail_blk("tvtr_", bfail, tail(okr))
-    bok = head(okr)
-    btr = head(trr)
-    kr = xa_air_l_emit1("tvk", "b1", "h.is", [[sym("imm-kind"), kind], [sym("var"), v]], tail(trr))
-    st1 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(kr), head(bl), btr), tail(kr))
-    st2 = xa_air_l_open_blk(head(bl), None, None, st1)
-    vvr = xa_air_l_emit1("tvv", "val", "h.refine", [[sym("var"), v], [sym("imm-fact"), ["kind", kind]]], st2)
-    lnr = xa_air_l_emit1("tvln", "i64", "l.load", [[sym("imm-type"), "i64"], [sym("var"), head(vvr)], [sym("imm-i"), 3]], tail(vvr))
-    lck = xa_air_l_emit1("tvlk", "b1", "l.eq", [[sym("var"), head(lnr)], [sym("imm-i"), n]], tail(lnr))
-    __th_1 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(lck), bok, btr), tail(lck))
-    __th_2 = xa_air_l_finish_guard_blks(bok, btr, bfail, __th_1)
-    return cons(head(vvr), __th_2)
-
 # Emit a runtime guard validating an ADT value: a plain boxed vector whose slot-0 fixnum tag lies in
 # `[base, base + nvars)`. Returns the `vec`-refined value so field reads inside the guarded region stay in bounds.
 def xa_air_l_emit_adt_retguard(v, base, nvars, bok0, bfail, st):
@@ -3078,8 +3058,6 @@ def xa_air_l_emit_one_retguard_nonopt(v, gk, st):
         return xa_air_l_emit_pvec_retguard(v, None, None, st)
     elif (pairp(gk) and al_eq(head(gk), sym("tup"))):
         return xa_air_l_emit_tup_retguard(v, nth(1, gk), None, None, st)
-    elif al_truthy(xa_air_l_gk_tvec_p(gk)):
-        return xa_air_l_emit_tvec_retguard(v, nth(1, gk), nth(2, gk), None, None, st)
     else:
         return cons(v, st)
 
@@ -3101,11 +3079,8 @@ def xa_air_l_gk_head_p(h):
                     (
                         al_eq(h, sym("adt")) or
                         (
-                            al_eq(h, sym("tvec")) or
-                            (
-                                al_eq(h, sym("struct")) or
-                                (al_eq(h, sym("raw-f64-struct")) or al_eq(h, sym("raw-i64-struct")))
-                            )
+                            al_eq(h, sym("struct")) or
+                            (al_eq(h, sym("raw-f64-struct")) or al_eq(h, sym("raw-i64-struct")))
                         )
                     )
                 )
@@ -3173,8 +3148,6 @@ def xa_air_l_emit_guard_test_br(v, gk, bok, bfail, st):
         return xa_air_l_emit_pvec_retguard(v, bok, bfail, st)
     elif al_eq(head(gk), sym("tup")):
         return xa_air_l_emit_tup_retguard(v, nth(1, gk), bok, bfail, st)
-    elif al_eq(head(gk), sym("tvec")):
-        return xa_air_l_emit_tvec_retguard(v, nth(1, gk), nth(2, gk), bok, bfail, st)
     else:
         return xa_air_l_emit_guard_jump(v, bok, st)
 
@@ -4173,7 +4146,7 @@ def xa_air_l_finish_args(tag, data, vnames, env, kstk, st):
             rfact = (("fix" if al_equal(rg0, "fix") else (["kind", rg0] if (not (xa_air_kind_info(rg0) is None)) else None)) if stringp(rg0) else ((["kind", "vec"] if (al_eq(head(rg0), sym("tup")) or
                 al_eq(head(rg0), sym("struct")) or
                 al_eq(head(rg0), sym("adt")) or
-                al_eq(head(rg0), sym("pvec"))) else (["kind", nth(1, rg0)] if al_eq(head(rg0), sym("tvec")) else (["kind", "raw-f64-struct"] if al_eq(head(rg0), sym("raw-f64-struct")) else (["kind", "raw-i64-struct"] if al_eq(head(rg0), sym("raw-i64-struct")) else None)))) if pairp(rg0) else None))
+                al_eq(head(rg0), sym("pvec"))) else (["kind", "raw-f64-struct"] if al_eq(head(rg0), sym("raw-f64-struct")) else (["kind", "raw-i64-struct"] if al_eq(head(rg0), sym("raw-i64-struct")) else None))) if pairp(rg0) else None))
             r = (
                 xa_air_l_emit1("r", "val", "call", cons([sym("imm-sym"), fname], vargs), st0)
                 if (rfact is None)
@@ -8894,44 +8867,6 @@ def xa_air_l_strip_opt_pfx(s):
     else:
         return s
 
-# True when string `s` starts with prefix `p` and carries at least one byte after it.
-def xa_air_l_vn_pfx_p(s, p):
-    return (al_bool((al_len(s) > al_len(p))) and al_equal(al_sub(s, 0, al_len(p)), p))
-
-# Pair a length-indexed descriptor's AIR kind with the fixed length parsed from its `<N>` suffix, or nil
-# when the suffix is not a decimal count.
-def xa_air_l_vn_mk(kind, ns):
-    n = xa_air_l_parse_uint(ns)
-    if (n is None):
-        return None
-    else:
-        return cons(kind, n)
-
-# Split a Wave-T9B length-indexed vector descriptor (`"vecn:4"`, `"f64vn:16"`, `"i64vn:15"`, `"f32vn:8"`,
-# `"i32vn:4"`, `"u8vn:16"`) into `(air-kind . N)`; nil for every other normalized type code. `"vecn:<N>"` is a
-# plain boxed vector (subtag 104) of exactly `N` elements, exactly the shape `"tup:<N>"` already describes.
-def xa_air_l_vn_spec(pt):
-    if (not stringp(pt)):
-        return None
-    elif al_truthy(xa_air_l_vn_pfx_p(pt, "vecn:")):
-        return xa_air_l_vn_mk("vec", al_sub(pt, 5, al_len(pt)))
-    elif al_truthy(xa_air_l_vn_pfx_p(pt, "f64vn:")):
-        return xa_air_l_vn_mk("f64-vec", al_sub(pt, 6, al_len(pt)))
-    elif al_truthy(xa_air_l_vn_pfx_p(pt, "i64vn:")):
-        return xa_air_l_vn_mk("i64-vec", al_sub(pt, 6, al_len(pt)))
-    elif al_truthy(xa_air_l_vn_pfx_p(pt, "f32vn:")):
-        return xa_air_l_vn_mk("f32-vec", al_sub(pt, 6, al_len(pt)))
-    elif al_truthy(xa_air_l_vn_pfx_p(pt, "i32vn:")):
-        return xa_air_l_vn_mk("i32-vec", al_sub(pt, 6, al_len(pt)))
-    elif al_truthy(xa_air_l_vn_pfx_p(pt, "u8vn:")):
-        return xa_air_l_vn_mk("u8-vec", al_sub(pt, 5, al_len(pt)))
-    else:
-        return None
-
-# True for a typed (non plain-vector) length-indexed guard descriptor `(tvec <air-kind> N)`.
-def xa_air_l_gk_tvec_p(gk):
-    return (pairp(gk) and al_eq(head(gk), sym("tvec")))
-
 # Synthesize an inline primitive predicate expression for the inner type of an `"opt:<inner>"` guard.
 def xa_air_l_cmod_prim_guard_expr(var_sym, pt):
     if al_equal(pt, "i64"):
@@ -8972,25 +8907,10 @@ def xa_air_l_cmod_prim_guard_expr(var_sym, pt):
         return None
 
 # Synthesize a source-level runtime guard expression for non-optional complex types (`pvec`, `tup:<N>`,
-# the Wave-T9B length-indexed vector descriptors, boxed/raw structs, and ADTs; non-optional `future` uses
-# scalar `h.check`).
+# boxed/raw structs, and ADTs; non-optional `future` uses scalar `h.check`).
 def xa_air_l_cmod_struct_guard_nonopt(var_sym, pt, cmod):
     if (not stringp(pt)):
         return None
-    elif (not (xa_air_l_vn_spec(pt) is None)):
-        sp = xa_air_l_vn_spec(pt)
-        if al_equal(head(sp), "vec"):
-            return [
-                sym("and"),
-                [sym("__xa_plain_vec_p"), var_sym],
-                [sym("__xa_b_fx="), [sym("__xa_b_vec-len"), var_sym], tail(sp)]
-            ]
-        else:
-            return [
-                sym("and"),
-                xa_air_l_cmod_prim_guard_expr(var_sym, head(sp)),
-                [sym("__xa_b_fx="), [sym("__xa_b_len"), var_sym], tail(sp)]
-            ]
     elif ((al_len(pt) >= 5) and al_equal(al_sub(pt, 0, 4), "tup:")):
         n = xa_air_l_parse_uint(al_sub(pt, 4, al_len(pt)))
         if (n is None):
@@ -9293,7 +9213,6 @@ def xa_air_l_cmod_guard_reserved_names() -> XaAirLStrList:
         "__xa_b_f32-vecp",
         "__xa_b_i32-vecp",
         "__xa_b_u8-vecp",
-        "__xa_b_len",
         "__xa_b_error",
         "and",
         "or",
@@ -9348,7 +9267,7 @@ def xa_air_l_cmod_raw_i64_ctor_p(fname: str, rtype, body, cmod):
         return xa_typ_stypes_has_ri64_ctor_p(fname, body, st)
 
 # Map a compiler-module type code (`1` -> `i64`, primitive type string) to a scalar AIR guard name,
-# excluding `any`/`bool`/struct/ADT/`pvec`/`tup:`/`opt:`/length-indexed types (`future` uses scalar `h.check`).
+# excluding `any`/`bool`/struct/ADT/`pvec`/`tup:`/`opt:` types (`future` uses scalar `h.check`).
 def xa_air_l_cmod_type_sym_name(tc, allowbig):
     if (al_truthy(allowbig) and al_equal(tc, 1)):
         return None
@@ -9356,8 +9275,6 @@ def xa_air_l_cmod_type_sym_name(tc, allowbig):
         return None
     elif al_equal(tc, 1):
         return "i64"
-    elif (not (xa_air_l_vn_spec(tc) is None)):
-        return None
     elif stringp(tc):
         if (((al_len(tc) >= 7) and al_equal(al_sub(tc, 0, 7), "struct:")) or
             ((al_len(tc) >= 4) and al_equal(al_sub(tc, 0, 4), "adt:")) or
@@ -9412,8 +9329,7 @@ def xa_air_l_cmod_caps_mask(dcaps, mask):
         else:
             return xa_air_l_cmod_caps_mask(tail(dcaps), (mask | bit))
 
-# Build a non-optional structured return-guard descriptor for structs, `pvec`, `future`, `tup:<N>`, the
-# Wave-T9B length-indexed vector descriptors, or ADTs.
+# Build a non-optional structured return-guard descriptor for structs, `pvec`, `future`, `tup:<N>`, or ADTs.
 def xa_air_l_cmod_struct_ret_guard_nonopt(pt, cmod):
     if (not stringp(pt)):
         return None
@@ -9421,12 +9337,6 @@ def xa_air_l_cmod_struct_ret_guard_nonopt(pt, cmod):
         return [sym("pvec")]
     elif al_equal(pt, "future"):
         return "future"
-    elif (not (xa_air_l_vn_spec(pt) is None)):
-        sp = xa_air_l_vn_spec(pt)
-        if al_equal(head(sp), "vec"):
-            return [sym("tup"), tail(sp)]
-        else:
-            return [sym("tvec"), head(sp), tail(sp)]
     elif ((al_len(pt) >= 5) and al_equal(al_sub(pt, 0, 4), "tup:")):
         n = xa_air_l_parse_uint(al_sub(pt, 4, al_len(pt)))
         if (n is None):
@@ -9755,21 +9665,18 @@ def xa_air_l_cw_st_plain_len(k):
     else:
         return None
 
-# AIR kind every value of struct/tuple kind `k` has: raw structs and length-indexed typed vectors keep their
-# own subtag kind, the others are plain vectors.
+# AIR kind every value of struct/tuple kind `k` has: raw structs keep their subtag kind, the others are plain vectors.
 def xa_air_l_cw_st_base(k):
     if (al_eq(head(k), sym("s")) and al_eq(nth(1, k), sym("raw-f64-struct"))):
         return "raw-f64-struct"
     elif (al_eq(head(k), sym("s")) and al_eq(nth(1, k), sym("raw-i64-struct"))):
         return "raw-i64-struct"
-    elif (al_eq(head(k), sym("s")) and al_eq(nth(1, k), sym("tvec"))):
-        return nth(2, k)
     else:
         return "vec"
 
-# Closed-world kind of a non-optional structured guard descriptor (`struct`, `raw-*`, `adt`, `pvec`, `tup`,
-# `tvec`), else `'none`. A `(or ...)` union admits values of several kinds at once, so it is deliberately
-# unknown here: no caller may read one concrete kind out of it, and no guard of it is ever proven redundant.
+# Closed-world kind of a non-optional structured guard descriptor (`struct`, `raw-*`, `adt`, `pvec`, `tup`), else
+# `'none`. A `(or ...)` union admits values of several kinds at once, so it is deliberately unknown here: no
+# caller may read one concrete kind out of it, and no guard of it is ever proven redundant.
 def xa_air_l_cw_desc_kind_nonopt(d):
     if stringp(d):
         return d
@@ -9781,14 +9688,12 @@ def xa_air_l_cw_desc_kind_nonopt(d):
             al_eq(head(d), sym("struct")) or
             al_eq(head(d), sym("adt")) or
             al_eq(head(d), sym("pvec")) or
-            al_eq(head(d), sym("tup")) or
-            al_eq(head(d), sym("tvec")))):
+            al_eq(head(d), sym("tup")))):
         return cons(sym("s"), d)
     else:
         return sym("none")
 
-# Closed-world kind of a structured guard descriptor (`struct`, `raw-*`, `adt`, `pvec`, `tup`, `tvec`, `opt`),
-# else `'none`.
+# Closed-world kind of a structured guard descriptor (`struct`, `raw-*`, `adt`, `pvec`, `tup`, `opt`), else `'none`.
 def xa_air_l_cw_desc_kind(d):
     if (pairp(d) and al_eq(head(d), sym("opt"))):
         ik = xa_air_l_cw_desc_kind_nonopt(xa_air_l_gk_opt_inner(d))
@@ -9846,8 +9751,7 @@ def xa_air_l_cw_st_join(a, b):
             return xa_air_l_cw_join(xa_air_l_cw_st_base(a), xa_air_l_cw_st_base(b))
 
 # True for the members of the AIR `vec` family a `vec` guard accepts (plain vectors, raw f64/i64 structs and the
-# struct kinds). A length-indexed typed vector (`(S tvec "f64-vec" N)`) is NOT one: `f64-vec` .. `u8-vec` carry
-# their own header subtags and fail a plain `vec` check.
+# struct kinds).
 def xa_air_l_cw_vec_k_p(k):
     return (
         True
@@ -9855,15 +9759,7 @@ def xa_air_l_cw_vec_k_p(k):
         else (
             True
             if al_equal(k, "raw-f64-struct")
-            else (
-                True
-                if al_equal(k, "raw-i64-struct")
-                else (
-                    al_bool((not (al_eq(head(k), sym("s")) and al_eq(nth(1, k), sym("tvec")))))
-                    if al_truthy(xa_air_l_cw_st_p(k))
-                    else None
-                )
-            )
+            else (True if al_equal(k, "raw-i64-struct") else xa_air_l_cw_st_p(k))
         )
     )
 
@@ -10087,10 +9983,6 @@ def xa_air_l_cw_bi_kind(bn, argc, kinds):
             return sym("bot")
         elif numberp(xa_air_l_cw_st_plain_len(k0)):
             return [sym("s"), sym("tup"), xa_air_l_cw_st_plain_len(k0)]
-        elif (al_truthy(xa_air_l_cw_st_p(k0)) and
-            al_eq(head(k0), sym("s")) and
-            al_eq(nth(1, k0), sym("tvec"))):
-            return k0
         elif al_truthy(xa_air_l_cw_vec_k_p(k0)):
             return "vec"
         elif (al_equal(k0, "map") or
@@ -14163,12 +14055,6 @@ def xa_air_h2l_emit_fix_guard(i_op, fail_blk, src, st):
     __th_2 = xa_air_h2l_close_blk(xa_air_h2l_br_term(head(ifr), head(bri), None, fail_blk, None, src), __th_1)
     return xa_air_h2l_open_blk(head(bri), None, None, __th_2)
 
-# Lower a length read whose exact value a dominating fact proved (a `len == N` guard edge, or an
-# `h.vec.new` of `N` elements) as that fixnum constant: no header load at all. Alien vectors never change
-# length, so the fact holds for every later read of the same value.
-def xa_air_h2l_emit_const_len(nlen, dst, st):
-    return xa_air_h2l_emit_dst(dst, "val", "h.const", [[sym("imm-i"), nlen]], None, st)
-
 # Lower the length of a typed vector or map (`rt_b_len` on a known one, `rt_b_i64_vec_len`, `rt_b_f64_vec_len`) inline
 # as the element count at +3, the runtime's own formula. Unless `known`, the tag-5/subtag-`sub` check comes first and a
 # mismatch calls `rtn` (cold) for its result or error.
@@ -14197,19 +14083,7 @@ def xa_air_h2l_emit_tvec_len(x_op, sub, known, rtn, dst, st):
 # against the count at +3, raw element load at +11 (the runtime routines' fast path). Every other case calls `rtn`
 # (cold): an unproven kind (`known` nil) failing the subtag check, a negative or out-of-range index, and an i64 element
 # outside the fixnum range. An f64 element joins unboxed into `f64-unbox-map`, boxed unless the box is elided.
-# `inb` (a constant index the vector-shape pass proved below a dominating exact or minimum length, see
-# `xa-air-h2l-vs-inb-p`) drops the bounds check entirely; with a proven kind and an f64 element that leaves a
-# single raw load with no cold path at all.
-def xa_air_h2l_emit_tvec_ref(ek, rtn, x_op, i_op, known, const_k, known_fix, inb, dst, facts, attrs, st):
-    if (al_truthy(inb) and al_truthy(known) and (not (const_k is None)) and al_eq(ek, sym("f64"))):
-        er = xa_air_h2l_emit_fresh("f64", "l.load", [[sym("imm-type"), "f64"], x_op, [sym("imm-i"), (11 + (8 * const_k))]], st)
-        return tail(xa_air_h2l_box_f64_to(head(er), dst, facts, attrs, tail(er)))
-    else:
-        return xa_air_h2l_emit_tvec_ref_chk(ek, rtn, x_op, i_op, known, const_k, known_fix, inb, dst, facts, attrs, st)
-
-# Emit the checked form of a typed element read (see `xa-air-h2l-emit-tvec-ref`), skipping only the bounds
-# comparison when `inb` proves the constant index is inside the vector's length.
-def xa_air_h2l_emit_tvec_ref_chk(ek, rtn, x_op, i_op, known, const_k, known_fix, inb, dst, facts, attrs, st):
+def xa_air_h2l_emit_tvec_ref(ek, rtn, x_op, i_op, known, const_k, known_fix, dst, facts, attrs, st):
     src = xa_air_h2l_st_src(st)
     brs = xa_air_h2l_fresh_blk(st)
     sblk = head(brs)
@@ -14237,27 +14111,16 @@ def xa_air_h2l_emit_tvec_ref_chk(ek, rtn, x_op, i_op, known, const_k, known_fix,
         )(xa_air_h2l_emit_fresh("i64", "l.val.bits", [i_op], st2))
     )
     ui_op = head(uir)
-    bce = (al_bool((not (const_k is None))) if al_truthy(inb) else None)
+    lr = xa_air_h2l_emit_fresh("i64", "l.load", [[sym("imm-type"), "i64"], x_op, [sym("imm-i"), 3]], tail(uir))
+    bndr = xa_air_h2l_emit_fresh("b1", "l.ult", [ui_op, [sym("var"), head(lr)]], tail(lr))
+    brf = xa_air_h2l_fresh_blk(tail(bndr))
     st3 = (
-        tail(uir)
-        if al_truthy(bce)
-        else (
-            lambda lr:
-                (
-                    lambda bndr:
-                        (
-                            lambda brf:
-                                (
-                                    lambda __th_1:
-                                        (
-                                            lambda __th_2:
-                                                xa_air_h2l_open_blk(head(brf), None, None, __th_2)
-                                        )(xa_air_h2l_close_blk(xa_air_h2l_br_term(head(bndr), head(brf), None, sblk, None, src), __th_1))
-                                )(tail(brf))
-                        )(xa_air_h2l_fresh_blk(tail(bndr)))
-                )(xa_air_h2l_emit_fresh("b1", "l.ult", [ui_op, [sym("var"), head(lr)]], tail(lr)))
-        )(xa_air_h2l_emit_fresh("i64", "l.load", [[sym("imm-type"), "i64"], x_op, [sym("imm-i"), 3]], tail(uir)))
-    )
+        lambda __th_1:
+            (
+                lambda __th_2:
+                    xa_air_h2l_open_blk(head(brf), None, None, __th_2)
+            )(xa_air_h2l_close_blk(xa_air_h2l_br_term(head(bndr), head(brf), None, sblk, None, src), __th_1))
+    )(tail(brf))
     ety = ("f64" if al_eq(ek, sym("f64")) else "i64")
     er = (
         xa_air_h2l_emit_fresh(ety, "l.load", [[sym("imm-type"), ety], x_op, [sym("imm-i"), (11 + (8 * const_k))]], st3)
@@ -15821,9 +15684,7 @@ def xa_air_h2l_inst_slow(ins, op, dsts, orig_args, args, facts, src, attrs, valt
     ak1 = (None if (ak1h is None) else tail(ak1h))
     ak2h = xa_air_v_get_attr(attrs, "k2")
     ak2 = (None if (ak2h is None) else tail(ak2h))
-    if (al_equal(op, "h.vec.len") and (not (xa_air_h2l_vs_len_known(dst, st0) is None))):
-        return xa_air_h2l_emit_const_len(xa_air_h2l_vs_len_known(dst, st0), dst, st0)
-    elif (al_equal(op, "h.vec.len") and
+    if (al_equal(op, "h.vec.len") and
         al_truthy(has_a0) and
         al_truthy(xa_air_h2l_op_may_be_kind_p(nth(0, args), kmap, valtbl, blocks, "vec"))):
         kvn = al_or(xa_air_h2l_known_vec_new_p(nth(0, args), valtbl), lambda: xa_air_h2l_vs_plain_p(dst, st0))
@@ -15877,8 +15738,7 @@ def xa_air_h2l_inst_slow(ins, op, dsts, orig_args, args, facts, src, attrs, valt
                 )
             )
         )
-        ck0 = xa_air_h2l_const_nonneg_idx(nth(1, args), is_i64, b_const, 268435454)
-        ck = (xa_air_h2l_vs_negk(dst, st0) if (ck0 is None) else ck0)
+        ck = xa_air_h2l_const_nonneg_idx(nth(1, args), is_i64, b_const, 268435454)
         return xa_air_h2l_emit_vec_ref(nth(0, args), nth(1, args), is_i64, kfix1, kvn, kv, ck, dst, st0)
     elif (al_equal(op, "h.str.len") and
         al_truthy(has_a0) and
@@ -15999,11 +15859,6 @@ def xa_air_h2l_inst_slow(ins, op, dsts, orig_args, args, facts, src, attrs, valt
             al_num_eq(xa_list_len(args), 2) and
             al_equal(xa_air_v_op_type(nth(1, args), valtbl), "val")):
             return xa_air_h2l_emit_numberp(nth(1, args), dst, st0)
-        elif ((not (dst is None)) and
-            (not (xa_air_h2l_vs_len_known(dst, st0) is None)) and
-            (al_truthy(xa_air_h2l_vs_tlen_rt_p(cname)) or al_equal(cname, "rt_b_len")) and
-            al_num_eq(xa_list_len(args), 2)):
-            return xa_air_h2l_emit_const_len(xa_air_h2l_vs_len_known(dst, st0), dst, st0)
         elif ((al_equal(cname, "rt_b_i64_vec_len") or al_equal(cname, "rt_b_f64_vec_len")) and
             al_num_eq(xa_list_len(args), 2) and
             al_eq(xa_air_v_op_tag(nth(1, args)), sym("var")) and
@@ -16029,15 +15884,13 @@ def xa_air_h2l_inst_slow(ins, op, dsts, orig_args, args, facts, src, attrs, valt
                     )
                 )
             )
-            ck1 = xa_air_h2l_const_nonneg_idx(a1, None, c2, 268435454)
-            ck = (xa_air_h2l_vs_negk(dst, st0) if (ck1 is None) else ck1)
+            ck = xa_air_h2l_const_nonneg_idx(a1, None, c2, 268435454)
             known = (
                 al_bool((not (tvk0 is None)))
                 if al_equal(cname, "rt_b_at")
                 else xa_air_h2l_arg_kind_p(1, ak1, orig_args, args, kmap, ("f64-vec" if al_eq(tvk, sym("f64")) else "i64-vec"))
             )
-            inb = (xa_air_h2l_vs_inb_p(dst, st0) if (not (ck is None)) else None)
-            return xa_air_h2l_emit_tvec_ref(tvk, cname, nth(1, args), a1, known, ck, kf2, inb, dst, facts, attrs, st0)
+            return xa_air_h2l_emit_tvec_ref(tvk, cname, nth(1, args), a1, known, ck, kf2, dst, facts, attrs, st0)
         elif (al_equal(cname, "rt_b_len") and
             al_num_eq(xa_list_len(args), 2) and
             al_equal(xa_air_v_op_type(nth(1, args), valtbl), "val")):
@@ -17081,101 +16934,8 @@ def xa_air_h2l_vs_const_idx(io, valtbl, blocks):
     is_i64 = al_equal(xa_air_v_op_type(io, valtbl), "i64")
     return xa_air_h2l_const_nonneg_idx(io, is_i64, (None if al_truthy(is_i64) else xa_air_h2l_const_fixnum(io, valtbl, blocks)), 268435454)
 
-# True for the runtime length routines of a vector family whose result is the element count the header stores at
-# +3: exactly the quantity `vec-len`/`len` return and every element bounds check compares against.
-def xa_air_h2l_vs_tlen_rt_p(cn):
-    return (
-        al_equal(cn, "rt_b_vec_len") or
-        (
-            al_equal(cn, "rt_b_f64_vec_len") or
-            (
-                al_equal(cn, "rt_b_i64_vec_len") or
-                (
-                    al_equal(cn, "rt_b_f32_vec_len") or
-                    (al_equal(cn, "rt_b_i32_vec_len") or al_equal(cn, "rt_b_u8_vec_len"))
-                )
-            )
-        )
-    )
-
-# Kind a length routine verifies before returning the count, as the short tag the length keys carry: "gen" for
-# polymorphic `len` (which accepts strings, lists and maps and verifies no vector kind at all) and one tag per
-# vector family. Nil for anything that is not a length routine. Keys are partitioned by this tag so a length a
-# dominating read produced under one kind never stands in for a read that must still verify a different one.
-def xa_air_h2l_vs_len_kt(cn):
-    if al_equal(cn, "rt_b_len"):
-        return "gen"
-    elif al_equal(cn, "rt_b_vec_len"):
-        return "vec"
-    elif al_equal(cn, "rt_b_f64_vec_len"):
-        return "f64v"
-    elif al_equal(cn, "rt_b_i64_vec_len"):
-        return "i64v"
-    elif al_equal(cn, "rt_b_f32_vec_len"):
-        return "f32v"
-    elif al_equal(cn, "rt_b_i32_vec_len"):
-        return "i32v"
-    elif al_equal(cn, "rt_b_u8_vec_len"):
-        return "u8v"
-    else:
-        return None
-
-# Verified kind of a length-read descriptor tag, else nil for the element-read and `h.vec.new` tags. `h.vec.len`
-# ("L") verifies the plain vector kind exactly as `rt_b_vec_len` ("Nvec") does, so both carry "vec".
-def xa_air_h2l_vs_tag_kt(tag):
-    if al_equal(tag, "L"):
-        return "vec"
-    elif al_equal(tag, "Ngen"):
-        return "gen"
-    elif al_equal(tag, "Nvec"):
-        return "vec"
-    elif al_equal(tag, "Nf64v"):
-        return "f64v"
-    elif al_equal(tag, "Ni64v"):
-        return "i64v"
-    elif al_equal(tag, "Nf32v"):
-        return "f32v"
-    elif al_equal(tag, "Ni32v"):
-        return "i32v"
-    elif al_equal(tag, "Nu8v"):
-        return "u8v"
-    else:
-        return None
-
-# Kind tags of the typed length families, in key order: the facts a polymorphic `len` may soundly reuse, since
-# each one was established by a routine that proved its vector kind before returning the element count.
-def xa_air_h2l_vs_kind_tags():
-    return ["vec", "f64v", "i64v", "f32v", "i32v", "u8v"]
-
-# True for the runtime element-read routines of a typed vector: a completed read proves the stored count
-# exceeds the index (unlike `rt_b_at` on a list, which yields nil past the end).
-def xa_air_h2l_vs_tref_rt_p(cn):
-    return (
-        al_equal(cn, "rt_b_f64_vec_ref") or
-        (
-            al_equal(cn, "rt_b_i64_vec_ref") or
-            (
-                al_equal(cn, "rt_b_f32_vec_ref") or
-                (al_equal(cn, "rt_b_i32_vec_ref") or al_equal(cn, "rt_b_u8_vec_ref"))
-            )
-        )
-    )
-
-# Constant negative index `k` (`-1` = last element) of an element-read index operand, else nil. Only `vec-ref`
-# and the typed `*-vec-ref` routines resolve a negative index against the length, so only they use this.
-def xa_air_h2l_vs_neg_idx(io, valtbl, blocks):
-    is_i64 = al_equal(xa_air_v_op_type(io, valtbl), "i64")
-    k = (xa_air_v_op_arg1(io) if (al_truthy(is_i64) and al_eq(xa_air_v_op_tag(io), sym("imm-i"))) else (None if al_truthy(is_i64) else (lambda c: (tail(c) if pairp(c) else None))(xa_air_h2l_const_fixnum(io, valtbl, blocks))))
-    if (numberp(k) and (f64p(k) is None) and (k < 0) and (k > -268435454)):
-        return k
-    else:
-        return None
-
-# Vector-read descriptor `(tag root k)` of a single-destination AIR-H instruction: "L" `h.vec.len`, "N<kind>" a
-# length routine tagged with the kind it verifies ("Ngen" polymorphic `rt_b_len`, "Nvec", "Nf64v", "Ni64v",
-# "Nf32v", "Ni32v", "Nu8v"), "R" constant-index `h.vec.ref`, "A" constant-index `rt_b_at`, "T" constant-index
-# typed `rt_b_*_vec_ref`, "G" negative constant-index `vec-ref` / typed `*-vec-ref`, "V" `h.vec.new`
-# (root = its result, k = its length).
+# Vector-read descriptor `(tag root k)` of a single-destination AIR-H instruction: "L" `h.vec.len`, "N" `rt_b_len`,
+# "R" constant-index `h.vec.ref`, "A" constant-index `rt_b_at`, "V" `h.vec.new` (root = its result, k = its length).
 def xa_air_h2l_vs_desc(op, ins, subst, valtbl, blocks):
     if (not (al_equal(op, "call.rt") or al_truthy(string_eq_at(op, 0, "h.vec.")))):
         return None
@@ -17194,28 +16954,22 @@ def xa_air_h2l_vs_desc(op, ins, subst, valtbl, blocks):
             if (pairp(args) and pairp(tail(args))):
                 r = xa_air_h2l_vs_root(head(args), subst)
                 k = xa_air_h2l_vs_const_idx(nth(1, args), valtbl, blocks)
-                if (r is None):
+                if ((r is None) or (k is None)):
                     return None
-                elif (not (k is None)):
-                    return ["R", r, k]
                 else:
-                    nk = xa_air_h2l_vs_neg_idx(nth(1, args), valtbl, blocks)
-                    if (nk is None):
-                        return None
-                    else:
-                        return ["G", r, nk]
+                    return ["R", r, k]
             else:
                 return None
         elif al_equal(op, "h.vec.new"):
             return ["V", head(head(dsts)), xa_list_len(args)]
         elif (al_equal(op, "call.rt") and pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym"))):
             cn = str(xa_air_v_op_arg1(head(args)))
-            if ((not (xa_air_h2l_vs_len_kt(cn) is None)) and al_num_eq(xa_list_len(args), 2)):
+            if (al_equal(cn, "rt_b_len") and al_num_eq(xa_list_len(args), 2)):
                 r = xa_air_h2l_vs_root(nth(1, args), subst)
                 if (r is None):
                     return None
                 else:
-                    return [("N" + xa_air_h2l_vs_len_kt(cn)), r, None]
+                    return ["N", r, None]
             elif (al_equal(cn, "rt_b_at") and al_num_eq(xa_list_len(args), 3)):
                 r = xa_air_h2l_vs_root(nth(1, args), subst)
                 k = xa_air_h2l_vs_const_idx(nth(2, args), valtbl, blocks)
@@ -17223,19 +16977,6 @@ def xa_air_h2l_vs_desc(op, ins, subst, valtbl, blocks):
                     return None
                 else:
                     return ["A", r, k]
-            elif (al_truthy(xa_air_h2l_vs_tref_rt_p(cn)) and al_num_eq(xa_list_len(args), 3)):
-                r = xa_air_h2l_vs_root(nth(1, args), subst)
-                k = xa_air_h2l_vs_const_idx(nth(2, args), valtbl, blocks)
-                if (r is None):
-                    return None
-                elif (not (k is None)):
-                    return ["T", r, k]
-                else:
-                    nk = xa_air_h2l_vs_neg_idx(nth(2, args), valtbl, blocks)
-                    if (nk is None):
-                        return None
-                    else:
-                        return ["G", r, nk]
             else:
                 return None
         else:
@@ -17322,54 +17063,6 @@ def xa_air_h2l_vs_raise(root, n, ml):
     else:
         return xa_sb_put(root, n, ml)
 
-# Key of the exact-length fact of `root` under verified kind `kt` in the length-fact map (`E|<kt>|<root>`): the
-# length read of `root` on this edge is exactly `N`, not merely at least `N`, and the routine that proved it
-# verified kind `kt`. Partitioning by kind keeps a fact a polymorphic `len` (or one vector family) established
-# from folding a read that must still verify a different kind. `P|` and `A|` (`at` reads) share the same map.
-def xa_air_h2l_vs_exact_key(root, kt):
-    return xa_cat4("E|", kt, "|", root)
-
-# Record `length(root) == n` as verified under kind `kt` (a `len == N` branch edge, or the exact size of an
-# `h.vec.new`). A later contradictory fact of the same kind simply replaces this one: it dominates, and two
-# different exact lengths of one value make the code holding both unreachable.
-def xa_air_h2l_vs_set_exact(root, kt, n, ml):
-    if ((root is None) or (kt is None) or (n < 0)):
-        return ml
-    else:
-        return xa_sb_put(xa_air_h2l_vs_exact_key(root, kt), n, ml)
-
-# Exact length proven for `root` under verified kind `kt`, else nil.
-def xa_air_h2l_vs_exact_get(root, kt, ml):
-    if ((root is None) or (kt is None)):
-        return None
-    else:
-        return xa_sb_get_val(xa_air_h2l_vs_exact_key(root, kt), ml)
-
-# Exact length proven for `root` under any kind in `kts`, else nil. Only a read whose own verification is implied
-# by the fact's kind may use this: a fact of any vector family proves both the kind and the element count a
-# polymorphic `len` would return, and every negative constant index resolves against that same count once the
-# read's own kind check has passed.
-def xa_air_h2l_vs_exact_any(root, kts, ml):
-    if ((root is None) or (kts is None)):
-        return None
-    else:
-        v = xa_air_h2l_vs_exact_get(root, head(kts), ml)
-        if (v is None):
-            return xa_air_h2l_vs_exact_any(root, tail(kts), ml)
-        else:
-            return v
-
-# Exact length of `root` proven under any kind: the polymorphic fact first, then each vector family's. Only a read
-# whose own verification the fact's kind implies may use it: every family's fact proves both the kind and the
-# element count `len` returns, and a negative constant index resolves against that count once the read's own kind
-# check has passed.
-def xa_air_h2l_vs_exact_any_kind(root, ml):
-    g = xa_air_h2l_vs_exact_get(root, "gen", ml)
-    if (g is None):
-        return xa_air_h2l_vs_exact_any(root, xa_air_h2l_vs_kind_tags(), ml)
-    else:
-        return g
-
 # Minimum length implied by `len REL k` having truth value `truth` (nil when it bounds nothing from below).
 def xa_air_h2l_vs_bound(rel, truth, k):
     if (al_truthy(truth) and (al_eq(rel, sym("ge")) or al_eq(rel, sym("eq")))):
@@ -17383,10 +17076,8 @@ def xa_air_h2l_vs_bound(rel, truth, k):
     else:
         return None
 
-# Add the length facts of branch condition `c-op` taking value `truth`: a comparison of a length read (`lenof` maps
-# length-read results to `(root . kind)`, the value read and the kind that read verified) with a fixnum constant
-# raises the minimum length, and a true `len == N` edge also pins the exact length under that kind (which folds
-# later length reads verifying the same kind, and proves constant indices in bounds).
+# Add the length fact of branch condition `c-op` taking value `truth`: a comparison of a length read (`lenof` maps
+# length-read results to their roots) with a fixnum constant.
 def xa_air_h2l_vs_cond_fact(c_op, truth, valtbl, blocks, lenof, ml):
     ins = (
         xa_air_h2l_vs_def_inst(xa_air_v_op_arg1(c_op), valtbl, blocks)
@@ -17407,18 +17098,11 @@ def xa_air_h2l_vs_cond_fact(c_op, truth, valtbl, blocks, lenof, ml):
             rb = (xa_sb_get_val(xa_air_v_op_arg1(b), lenof) if al_eq(xa_air_v_op_tag(b), sym("var")) else None)
             kb = (None if (ra is None) else xa_air_h2l_const_fixnum(b, valtbl, blocks))
             ka = (None if ((not (ra is None)) or (rb is None)) else xa_air_h2l_const_fixnum(a, valtbl, blocks))
-            rp = (rb if (kb is None) else ra)
-            root = (None if (rp is None) else head(rp))
-            kt = (None if (rp is None) else tail(rp))
-            rel2 = (xa_air_h2l_vs_flip(rel) if (kb is None) else rel)
-            kc = (ka if (kb is None) else kb)
-            k = (None if (kc is None) else tail(kc))
-            n = (None if (k is None) else xa_air_h2l_vs_bound(rel2, truth, k))
-            ml1 = (ml if ((n is None) or (root is None)) else xa_air_h2l_vs_raise(root, n, ml))
-            if (al_truthy(truth) and al_eq(rel2, sym("eq")) and (not (k is None)) and (k >= 0)):
-                return xa_air_h2l_vs_set_exact(root, kt, k, ml1)
+            n = (xa_air_h2l_vs_bound(rel, truth, tail(kb)) if (not (kb is None)) else (xa_air_h2l_vs_bound(xa_air_h2l_vs_flip(rel), truth, tail(ka)) if (not (ka is None)) else None))
+            if (n is None):
+                return ml
             else:
-                return ml1
+                return xa_air_h2l_vs_raise((rb if (kb is None) else ra), n, ml)
 
 # Length facts on entry to block `b` from its single predecessor `p`'s `br` terminator.
 def xa_air_h2l_vs_edge_fact(p, b, blocks, valtbl, lenof, ml):
@@ -17468,7 +17152,7 @@ def xa_air_h2l_vs_cmp_truth(op, ins, valtbl, blocks, lenof, ml):
             return None
         else:
             r = (xa_air_h2l_vs_flip(rel) if (ra is None) else rel)
-            m0 = xa_sb_get_val(head((rb if (ra is None) else ra)), ml)
+            m0 = xa_sb_get_val((rb if (ra is None) else ra), ml)
             m = (0 if (m0 is None) else m0)
             k = tail(kc)
             if (al_eq(r, sym("ge")) and (m >= k)):
@@ -17667,19 +17351,6 @@ def xa_air_h2l_vs_vne_get(root, k, vne):
 def xa_air_h2l_vs_reuse_p(tag, root, ml):
     return (al_equal(tag, "R") and al_bool((not (xa_sb_get_val(("P|" + root), ml) is None))))
 
-# Result of a dominating length read of `root` that a polymorphic `len` read may stand down for: any typed
-# family's read, which verified its kind and returned the same element count `len` would. The reverse never
-# holds, so a typed read only ever reuses its own kind's key.
-def xa_air_h2l_vs_gen_prev(root, kts, avail):
-    if (kts is None):
-        return None
-    else:
-        v = xa_sb_get_val(xa_air_h2l_vs_key(("N" + head(kts)), root, None), avail)
-        if (v is None):
-            return xa_air_h2l_vs_gen_prev(root, tail(kts), avail)
-        else:
-            return v
-
 def xa_air_h2l_vs_insts(insts, i, n, subst, valtbl, blocks, data_map, cse_ok, avail, ml, plain, vne, acc):
     if (i >= n):
         return cons([avail, ml, plain], acc)
@@ -17692,15 +17363,7 @@ def xa_air_h2l_vs_insts(insts, i, n, subst, valtbl, blocks, data_map, cse_ok, av
             vl = (xa_air_h2l_vs_vload_slot(ins, subst) if (al_truthy(cse_ok) and (al_len(vne) > 0)) else None)
             fwd = (None if (vl is None) else xa_air_h2l_vs_vne_get(head(vl), tail(vl), vne))
             if (not (fwd is None)):
-                return xa_air_h2l_vs_insts(insts, al_wrap((i + 1)), n, subst, valtbl, blocks, data_map, cse_ok, avail, ml, plain, vne, [
-                    xa_sb_put(head(head(xa_air_inst_dsts(ins))), fwd, acc[0]),
-                    acc[1],
-                    acc[2],
-                    acc[3],
-                    acc[4],
-                    acc[5],
-                    acc[6]
-                ])
+                return xa_air_h2l_vs_insts(insts, al_wrap((i + 1)), n, subst, valtbl, blocks, data_map, cse_ok, avail, ml, plain, vne, [xa_sb_put(head(head(xa_air_inst_dsts(ins))), fwd, acc[0]), acc[1], acc[2], acc[3], acc[4]])
             else:
                 lenof = acc[2]
                 ct = (
@@ -17737,22 +17400,13 @@ def xa_air_h2l_vs_insts(insts, i, n, subst, valtbl, blocks, data_map, cse_ok, av
                 nacc = (
                     acc
                     if ((ct is None) and al_eq(pi, acc[4]))
-                    else [
-                        acc[0],
-                        acc[1],
-                        acc[2],
-                        (acc[3] if (ct is None) else xa_sb_put(head(head(dsts)), ct, acc[3])),
-                        pi,
-                        acc[5],
-                        acc[6]
-                    ]
+                    else [acc[0], acc[1], acc[2], (acc[3] if (ct is None) else xa_sb_put(head(head(dsts)), ct, acc[3])), pi]
                 )
                 return xa_air_h2l_vs_insts(insts, al_wrap((i + 1)), n, subst, valtbl, blocks, data_map, cse_ok, avail, ml, nplain, nvne, nacc)
         else:
             tag = nth(0, d)
             root = nth(1, d)
             k = nth(2, d)
-            kt = xa_air_h2l_vs_tag_kt(tag)
             dst = head(head(xa_air_inst_dsts(ins)))
             key = xa_air_h2l_vs_key(tag, root, k)
             fwd = (
@@ -17763,10 +17417,8 @@ def xa_air_h2l_vs_insts(insts, i, n, subst, valtbl, blocks, data_map, cse_ok, av
             prev = (fwd if (not (fwd is None)) else (None if ((not al_truthy(cse_ok)) or
                 al_equal(tag, "V") or
                 al_equal(tag, "A") or
-                al_equal(tag, "T") or
-                al_equal(tag, "G") or
-                (al_equal(tag, "R") and (not al_truthy(xa_air_h2l_vs_reuse_p(tag, root, ml))))) else (xa_sb_get_val(key, avail) if (not (xa_sb_get_val(key, avail) is None)) else (xa_air_h2l_vs_gen_prev(root, xa_air_h2l_vs_kind_tags(), avail) if al_equal(tag, "Ngen") else None))))
-            lenof = (acc[2] if (kt is None) else xa_sb_put(dst, cons(root, kt), acc[2]))
+                (al_equal(tag, "R") and (not al_truthy(xa_air_h2l_vs_reuse_p(tag, root, ml))))) else xa_sb_get_val(key, avail)))
+            lenof = (xa_sb_put(dst, root, acc[2]) if (al_equal(tag, "L") or al_equal(tag, "N")) else acc[2])
             pi = (
                 xa_sb_put(dst, True, acc[4])
                 if ((not al_equal(tag, "V")) and al_truthy(xa_sb_has_p(root, plain)))
@@ -17780,28 +17432,11 @@ def xa_air_h2l_vs_insts(insts, i, n, subst, valtbl, blocks, data_map, cse_ok, av
                     else None
                 )
                 nvne = (vne if (ev is None) else xa_sb_put(root, ev, vne))
-                return xa_air_h2l_vs_insts(insts, al_wrap((i + 1)), n, subst, valtbl, blocks, data_map, cse_ok, avail, xa_sb_put(
-                    ("P|" + root),
-                    1,
-                    xa_air_h2l_vs_set_exact(root, "vec", k, xa_air_h2l_vs_raise(root, k, ml))
-                ), xa_sb_put(root, True, plain), nvne, acc)
+                return xa_air_h2l_vs_insts(insts, al_wrap((i + 1)), n, subst, valtbl, blocks, data_map, cse_ok, avail, xa_sb_put(("P|" + root), 1, xa_air_h2l_vs_raise(root, k, ml)), xa_sb_put(root, True, plain), nvne, acc)
             elif (not (prev is None)):
-                return xa_air_h2l_vs_insts(insts, al_wrap((i + 1)), n, subst, valtbl, blocks, data_map, cse_ok, avail, ml, plain, vne, [xa_sb_put(dst, prev, acc[0]), acc[1], lenof, acc[3], pi, acc[5], acc[6]])
-            elif (not (kt is None)):
-                ex = (
-                    xa_air_h2l_vs_exact_any_kind(root, ml)
-                    if al_equal(kt, "gen")
-                    else xa_air_h2l_vs_exact_get(root, kt, ml)
-                )
-                lenk = (acc[5] if (ex is None) else xa_sb_put(dst, ex, acc[5]))
-                return xa_air_h2l_vs_insts(insts, al_wrap((i + 1)), n, subst, valtbl, blocks, data_map, cse_ok, (xa_sb_put(key, dst, avail) if al_truthy(cse_ok) else avail), ml, plain, vne, [acc[0], acc[1], lenof, acc[3], pi, lenk, acc[6]])
-            elif al_equal(tag, "G"):
-                ex = xa_air_h2l_vs_exact_any_kind(root, ml)
-                nk = (None if (ex is None) else al_wrap((ex + k)))
-                ok = (al_bool((not (nk is None))) and al_bool((nk >= 0)))
-                inb = (xa_sb_put(dst, True, acc[1]) if al_truthy(ok) else acc[1])
-                negk = (xa_sb_put(dst, nk, acc[6]) if al_truthy(ok) else acc[6])
-                return xa_air_h2l_vs_insts(insts, al_wrap((i + 1)), n, subst, valtbl, blocks, data_map, cse_ok, avail, ml, plain, vne, [acc[0], inb, lenof, acc[3], pi, acc[5], negk])
+                return xa_air_h2l_vs_insts(insts, al_wrap((i + 1)), n, subst, valtbl, blocks, data_map, cse_ok, avail, ml, plain, vne, [xa_sb_put(dst, prev, acc[0]), acc[1], lenof, acc[3], pi])
+            elif (al_equal(tag, "L") or al_equal(tag, "N")):
+                return xa_air_h2l_vs_insts(insts, al_wrap((i + 1)), n, subst, valtbl, blocks, data_map, cse_ok, (xa_sb_put(key, dst, avail) if al_truthy(cse_ok) else avail), ml, plain, vne, [acc[0], acc[1], lenof, acc[3], pi])
             else:
                 akey = ("A|" + root)
                 h0 = xa_sb_get_val(root, ml)
@@ -17812,7 +17447,7 @@ def xa_air_h2l_vs_insts(insts, i, n, subst, valtbl, blocks, data_map, cse_ok, av
                     xa_sb_put(key, dst, avail)
                     if (al_truthy(cse_ok) and al_truthy(xa_air_h2l_vs_reuse_p(tag, root, ml)))
                     else avail
-                ), xa_air_h2l_vs_raise((akey if al_equal(tag, "A") else root), al_wrap((k + 1)), ml), plain, vne, [acc[0], inb, lenof, acc[3], pi, acc[5], acc[6]])
+                ), xa_air_h2l_vs_raise((akey if al_equal(tag, "A") else root), al_wrap((k + 1)), ml), plain, vne, [acc[0], inb, lenof, acc[3], pi])
 
 # Walk the reachable blocks in reverse postorder, starting each from the facts at the end of its immediate dominator
 # plus its single-predecessor edge facts (the entry block starts empty). Returns `acc`.
@@ -17849,9 +17484,9 @@ def xa_air_h2l_vs_analyze(fn, subst, valtbl, data_map, cls):
         cr = xa_air_opt_blks_pri(blocks, xa_air_fn_blkidx(fn))
         preds_m = nth(0, cr)
         idom = nth(2, cr)
-        acc = xa_air_h2l_vs_walk(nth(1, cr), blocks, idom, preds_m, subst, valtbl, data_map, al_eq(cls, sym("ok")), {}, [{}, {}, {}, {}, {}, {}, {}])
+        acc = xa_air_h2l_vs_walk(nth(1, cr), blocks, idom, preds_m, subst, valtbl, data_map, al_eq(cls, sym("ok")), {}, [{}, {}, {}, {}, {}])
         cse = acc[0]
-        return cons(cse, [cse, acc[1], {}, {}, idom, acc[3], {}, {}, acc[4], acc[5], acc[6]])
+        return cons(cse, [cse, acc[1], {}, {}, idom, acc[3], {}, {}, acc[4]])
 
 # True when vector read `dst` operates on a value proven to be a plain subtag-104 boxed vector.
 def xa_air_h2l_vs_plain_p(dst, st):
@@ -17885,24 +17520,6 @@ def xa_air_h2l_vs_hdr(v_op, st):
                 else xa_air_h2l_st_set_vs(tail(subr), xa_air_h2l_vs_with(vs, 2, xa_sb_put(xa_air_v_op_arg1(v_op), head(subr), vs[2])))
             )
         )
-
-# Exact constant length a dominating fact proved for the vector whose length read produced `dst`, else nil:
-# the length folds to that constant instead of reloading the header count.
-def xa_air_h2l_vs_len_known(dst, st):
-    vs = xa_air_h2l_st_vs(st)
-    if ((vs is None) or (dst is None)):
-        return None
-    else:
-        return xa_sb_get_val(dst, vs[9])
-
-# Non-negative index a negative constant index normalized to (`E + k` for a value of proven exact length
-# `E`), else nil: the read lowers as that constant index, with no runtime index resolution.
-def xa_air_h2l_vs_negk(dst, st):
-    vs = xa_air_h2l_st_vs(st)
-    if ((vs is None) or (dst is None)):
-        return None
-    else:
-        return xa_sb_get_val(dst, vs[10])
 
 # True when element read `dst` was proven in bounds of the plain-vector length.
 def xa_air_h2l_vs_inb_p(dst, st):
@@ -18130,9 +17747,7 @@ def xa_air_h2l_vs_with(vs, i, v):
         (v if al_num_eq(i, 5) else vs[5]),
         (v if al_num_eq(i, 6) else vs[6]),
         (v if al_num_eq(i, 7) else vs[7]),
-        (v if al_num_eq(i, 8) else vs[8]),
-        (v if al_num_eq(i, 9) else vs[9]),
-        (v if al_num_eq(i, 10) else vs[10])
+        (v if al_num_eq(i, 8) else vs[8])
     ]
 
 # Add each skipped read's `result -> reused result` pair to the refine/check substitution map.

@@ -34,8 +34,6 @@ This guide covers the complete syntax, type system, uniqueness and arena model, 
    - [Parameterized Futures (`(future T)`)](#parameterized-futures-future-t)
    - [Typed Actors (`(pid M)`)](#typed-actors-pid-m)
    - [Typed Variadic Rest Parameters (`&rest`)](#typed-variadic-rest-parameters-rest)
-   - [Effect-Parameterized `struct`, `data` & `type` (`!e`)](#effect-parameterized-struct-data--type-e)
-   - [Length-Indexed Vectors (`(vec T N)`)](#length-indexed-vectors-vec-t-n)
    - [Renderer and Formatter Mapping (`alien-render`, `alien-fmt`)](#renderer-and-formatter-mapping-alien-render-alien-fmt)
    - [Opt-In Strict Typing (`--strict-types`)](#opt-in-strict-typing---strict-types)
    - [Type Aliases (`type`)](#type-aliases-type)
@@ -162,7 +160,7 @@ Key rules for `f64` literals:
 - **No `case` float keys**: Using a float literal as a `case` key (alone or inside a key list) is a **compile error** (`Float literal not allowed as a case key ...`; `alien-eval` raises the same message when it reaches the `case`). Because `eq`/`equal` on floats has edge cases (`0.0 = -0.0`, `NaN != NaN`), compare floats with `f64=` in an `if` or `cond`.
 - **Tooling behavior**:
   - `alien-opt` never rewrites `f64` expressions (all arithmetic laws require a proven integer/fixnum operand and constant folding only folds integers), preserves `0.0` vs `-0.0` as distinct, and prints float literals back as literals.
-  - `alien-lean` fails closed: a float literal anywhere in a program is a parse error (`not modelled`), and the Lean [`aPrint`](../tools/xa_lean.aln#L4584) model bars float-like symbols identically to the runtime.
+  - `alien-lean` fails closed: a float literal anywhere in a program is a parse error (`not modelled`), and the Lean [`aPrint`](../tools/xa_lean.aln#L4372) model bars float-like symbols identically to the runtime.
   - `alien-render` emits plain host float literals in Python/JS/TS/Rust/Go/Erlang and keeps them verbatim in `compact`.
 
 ### Exact `f64` Text Round-Tripping (Ryu & Eisel-Lemire)
@@ -195,7 +193,7 @@ Symbols are interned with **ASCII-only case folding** (e.g., `Foo` and `foo` are
   - names starting with `#`,
   - integer-like names (`|12|`, `|-3|`) and float-like names (`|1.5|`), whereas `-`, `+5`, and `a.b` stay plain,
   - names containing whitespace or any of `( ) ; ' " ` , | \`.
-- **`str` vs `format-sexp`**: `(str 'sym)` on a bare symbol returns its raw, unescaped name. Escaping applies to `format-sexp`, `print`, and symbols nested inside compound values (Lean model: [`aPrint`](../tools/xa_lean.aln#L4584) / [`aSymRepr`](../tools/xa_lean.aln#L4570)).
+- **`str` vs `format-sexp`**: `(str 'sym)` on a bare symbol returns its raw, unescaped name. Escaping applies to `format-sexp`, `print`, and symbols nested inside compound values (Lean model: [`aPrint`](../tools/xa_lean.aln#L4372) / [`aSymRepr`](../tools/xa_lean.aln#L4358)).
 
 ### One-Reader Parity Across the Toolchain
 
@@ -284,8 +282,6 @@ Type annotations are optional on `def`/`def-` parameters and return types (`-> T
 | Multiple return values | `(values T1 T2 ...)` (return-type position; 1-arg `(values T)` unifies with `T`) |
 | Parameterized futures & typed actors | `future` (gradual), `(future T)`, `pid` (gradual), `(pid M)` |
 | Packed SIMD vectors | [`i64-vec`](api-reference.md#packed-i64-vec-7), [`f64-vec`](api-reference.md#native-scalar-f64--256-bit-avx2fma3-f64-vec-23), [`f32-vec`](api-reference.md#packed-8-wide-avx2-f32-vec-10), [`i32-vec`](api-reference.md#packed-8-wide-avx2-i32-vec-9), [`u8-vec`](api-reference.md#packed-32-wide-avx2-u8-vec-8) |
-| Length-indexed vectors | `(vec T N)`, `(f64-vec N)`, `(i64-vec N)`, `(f32-vec N)`, `(i32-vec N)`, `(u8-vec N)` (statically known element count `N`) |
-| Effect-parameterized declarations | `(struct (Name tp ... !e) ...)`, `(data (Name tp ... !e) ...)`, `(type (Name tp ... !e) Target)`, applied as `(Name arg ... !io)` |
 | Affine unique handles | `!vec`, `(!vec T)`, `!map`, `(!map K V)`, `!i64-vec`, `!f64-vec`, `!f32-vec`, `!i32-vec`, `!u8-vec` |
 | Function types (gradual, pure, concrete, effect-poly) | `fn` (gradual), `(fn (A ...) R)` (2-argument, gradual effect), `(fn (A ...) R ())` / `(fn (A ...) R !pure)` (pure), `(fn (A ...) R !io)` / `(fn (A ...) R (!io !fs))` (concrete cap bound), `(fn (A ...) R !e)` (effect-polymorphic) |
 | User-defined, generic & alias types | Any `struct`/`data` name (including parametric `(Option a)`, `(Result ok err)`, `(Box a)`), nominal `(newtype ...)`, and `(type ...)` aliases |
@@ -312,8 +308,6 @@ Use this table as a mental translation (run `build/alien --file app.aln --render
 | `(future T)` / `(force f)` | `Promise<T>` / `force(f)` | `Future<T>` / `force(f)` | Fail-closed (impure concurrency rejected in pure Lean) |
 | `(pid M)` | `Pid<M>` | `Pid<M>` | Fail-closed / unmodelled (pure Lean model has no actors) |
 | `&rest (xs (list T))` | `...xs: readonly T[]` | `xs: Vec<T>` | `List AVal` tail argument |
-| `(vec T N)`, `(f64-vec N)` | `readonly T[] /* len=N */`, `Float64Array /* len=N */` | `[T; N]`, `[f64; N]` | `List AVal` (the length index is a static fact, not a value) |
-| `(struct (Router !e) ...)` applied as `(Router !io)` | `interface Router { ... }`, used as `Router` | `struct Router { ... }`, used as `Router` | Effect argument erased (it has no value representation) |
 | `(def (swap a b) ((p (pair a b))) -> (pair b a) ...)` | `function swap<A, B>(p: [A, B]): [B, A]` | `fn swap<A, B>(p: (A, B)) -> (B, A)` | Polymorphic extracted `def` over `AVal` |
 | `(fn (A B) R)` / `(fn (A) R !pure)` / `(fn (A) R !io)` | `(a0: A, a1: B) => R` (`/** @caps ... */`) | `impl Fn(A, B) -> R` (`// !caps: ...`) | Pure `fn` admitted; concrete impure `fn` fail-closed |
 | `(def (option-map a b !e) ((o (Option a)) (f (fn (a) b !e))) -> (Option b) !e ...)` | `/** @caps !e */ function optionMap<A, B>(o: Option<A>, f: ((a0: A) => B)): Option<B>` | `// !caps: !e fn option_map<A, B>(o: Option<A>, f: impl Fn(A) -> B) -> Option<B>` | Pure instantiation (`!e = ()`) validated cleanly |
@@ -731,66 +725,19 @@ Variadic functions accept a trailing `&rest` parameter that collects all remaini
 - **Untyped form**: `&rest xs` remains valid for gradual variadic functions, collecting trailing arguments as an untyped `list`.
 - **Placement**: `&rest` must introduce the single final parameter of the parameter list.
 
-### Effect-Parameterized `struct`, `data` & `type` (`!e`)
-
-A declaration header may end with one or more `!`-prefixed **effect parameters**, exactly as [`(def (option-map a b !e) ...)`](#statically-checked-effect-annotated--effect-polymorphic-function-types) already does for functions. The effect parameter names the capability set a container's stored callbacks may use, so one declaration serves pure and effectful instantiations:
-
-```lisp
-(struct (Router !e) (handle (fn (str) i64 !e)))
-(struct (Route v w !e) (k v) (val w))
-(data (Res a !e) (Ok (v a)) (Err (m str)))
-(type (RouteOf a !e) (Route a i64 !e))
-
-(def pure-router ((r (Router !pure))) -> i64 (funcall (Router-handle r) "ping"))
-(def io-router ((r (Router !io))) -> i64 !io (funcall (Router-handle r) "ping"))
-(def io-route ((r (Route str i64 !io))) -> str !io (Route-k r))
-```
-
-- **Application**: An effect parameter is filled positionally by one capability symbol (`!io`, `!fs`, `!fs-ro`, `!net`, `!exec`, `!actors`, `!try`, `!dyn`, or `!pure` for the pure set) or by another declared effect variable (`(Route a i64 !e)` inside an `!e`-parameterized alias). A capability list (`(Router (!io !fs))`) and the empty spec (`(Router ())`) are not effect arguments and are rejected.
-- **Effects propagate through accessors**: A field read on an effect-parameterized value inherits that instantiation, so `(Route-k r)` on a `(Route str i64 !io)` needs `!io` on its caller. Instantiate with `!pure` for a pure accessor.
-- **Erasure**: Effect arguments carry no value representation. `(Router !io)` and `(Router !pure)` share one runtime layout, one set of runtime guards, and one rendered target type (`Router`), so adding `!e` to a declaration never changes its data.
-- **Value type parameters are unaffected**: `(Route v w !e)` still has exactly two value type parameters, so `(Route str i64 !io)` renders as `Route<String, i64>`.
-- **Capabilities are still checked**: `!e` describes the effects a stored function may perform; the caller's own `!caps` tag and [`--caps`](verification-and-security.md#5-static-effect--capability-system-caps--dyn) isolation continue to govern what actually runs.
-
-### Length-Indexed Vectors (`(vec T N)`)
-
-A vector annotation may carry a literal, non-negative **length index** `N` after its element type: `(vec T N)` for flat vectors and `(f64-vec N)`, `(i64-vec N)`, `(f32-vec N)`, `(i32-vec N)`, `(u8-vec N)` for the packed SIMD vectors.
-
-```lisp
-(type Cells (f64-vec 4))
-(type Tags (vec str 3))
-(type Grid (vec (vec i64 2) 3))
-(struct Board (cells (f64-vec 4)) (tags (vec str 3)))
-
-(def cell-count ((cs (f64-vec 4))) -> i64 (len cs))
-```
-
-- **Representation**: A length index is an annotation, not a new value kind. `(f64-vec 4)` is the same packed `f64-vec` at runtime as a bare `f64-vec`, so no conversion, copy, or extra header is involved.
-- **Bounds-check elimination**: The declared length is recorded as the AIR [`(len-of V)`](AIR.md#42-facts) fact on the annotated value, which is what `-O2` bounds-check elimination (BCE) consumes to discharge constant indices and loop indices proven inside `0..N`. As with every AIR fact, it stays pinned to the annotation that justifies it.
-- **Unindexed forms stay valid**: Bare `vec`, `(vec T)`, and the packed vector names keep their gradual meanings; only a literal natural number in the length position turns an annotation into a length-indexed one.
-- **Literal lengths only**: The length position accepts a literal natural number and nothing else, so a symbolic `(vec T n)` is rejected (`Type vec expects 1 type argument, got 2`). Write `(vec i64 4)` or `(f64-vec 4)` when the length is known, and the unindexed form when it is not.
-- **Verification**: `alien-verify` reads a parameter length index as an implicit `requires` and a `def` return length index as an implicit `ensures`, so `(def third ((v (vec i64 3))) -> i64 (vec-ref v 2))` discharges its bound with no handwritten contract. Float lanes carry no modelled length, so `(f64-vec N)` and `(f32-vec N)` fail closed under `alien-verify` (`Unmodelled float-lane length index`) even though the compiler accepts them; see [Verification & Security](verification-and-security.md#model-fidelity-policy).
-- **Nesting**: Length indexes compose, so `(vec (vec i64 2) 3)` is a 3-element vector of 2-element vectors.
-
 ### Renderer and Formatter Mapping (`alien-render`, `alien-fmt`)
 
-`alien-render` maps closed unions, typed actor handles, typed `&rest` parameters, effect-parameterized declarations, and length-indexed vectors across all 8 targets as follows:
+`alien-render` maps closed unions, typed actor handles, and typed `&rest` parameters across all 7 targets as follows:
 
-| Alien | Python | JS (JSDoc) | TypeScript | Rust | Go | Erlang | C++20 | compact |
-|---|---|---|---|---|---|---|---|---|
-| `(or T1 T2)` | `T1 \| T2` | `(T1 \| T2)` | `T1 \| T2` | `AlienVal<(T1, T2)>` | `any /* T1 \| T2 */` | `T1 \| T2` | `AlVal /* T1 \| T2 */` | `(or T1 T2)` preserved |
-| `(pid M)` | `Pid[M]` | `Pid<M>` | `Pid<M>` | `Pid<M>` | `AlPid[M]` | `pid()` (message type erased) | `AlPid<M>` | `(pid M)` preserved |
-| `&rest (xs (list T))` | `*xs: T` | `...xs` | `...xs: readonly T[]` | `xs: Vec<T>` | `xs ...T` | `Xs` (callers pack the tail into one list) | `const std::vector<T>& xs` | preserved verbatim |
-| `(Router !io)` (from `(struct (Router !e) ...)`) | `Router` | `Router` | `Router` | `Router` | `Router` | `router()` | `Router` | `(Router !io)` preserved |
-| `(Route str i64 !io)` | `Route[str, int]` | `Route<string, bigint>` | `Route<string, bigint>` | `Route<String, i64>` | `Route[string, int64]` | `route(string(), integer())` | `Route<std::string, int64_t>` | `(Route str i64 !io)` preserved |
-| `(vec T N)` | `Annotated[list[T], N]` | `Array<T>` | `readonly T[] /* len=N */` | `[T; N]` | `[]T /* len=N */` | `list(T)` (lists carry no length) | `std::vector<T> /* len=N */` | `(vec T N)` preserved |
-| `(f64-vec N)` | `Annotated[list[float], N]` | `Float64Array` | `Float64Array /* len=N */` | `[f64; N]` | `[]float64 /* len=N */` | `list(float())` | `std::vector<double> /* len=N */` | `(f64-vec N)` preserved |
+| Alien | Python | JS (JSDoc) | TypeScript | Rust | Go | Erlang | compact |
+|---|---|---|---|---|---|---|---|
+| `(or T1 T2)` | `T1 \| T2` | `(T1 \| T2)` | `T1 \| T2` | `AlienVal<(T1, T2)>` | `any /* T1 \| T2 */` | `T1 \| T2` | `(or T1 T2)` preserved |
+| `(pid M)` | `Pid[M]` | `Pid<M>` | `Pid<M>` | `Pid<M>` | `AlPid[M]` | `pid()` (message type erased) | `(pid M)` preserved |
+| `&rest (xs (list T))` | `*xs: T` | `...xs` | `...xs: readonly T[]` | `xs: Vec<T>` | `xs ...T` | `Xs` (callers pack the tail into one list) | preserved verbatim |
 
 Rust and Erlang have no variadic calls, so a call to a variadic function packs its trailing arguments into the single tail argument those views declare (`sum_all(1, vec![2, 3])`, `sum_all(1, [2, 3])`); Python, JS, TS, and Go call such functions natively.
 
-Effect arguments are erased in every target view because they have no value representation, while the `compact` view preserves the source spelling. Targets whose type system cannot carry a length (TypeScript, Go, C++20) keep it in a `/* len=N */` comment, Python uses `Annotated`, and Rust lowers a length-indexed vector to a native fixed-size array.
-
-`alien-fmt` formats all of these constructs idempotently and never folds or discovers macros out of them.
+`alien-fmt` formats all three constructs idempotently and never folds or discovers macros out of them.
 
 ### Opt-In Strict Typing (`--strict-types`)
 
@@ -1175,7 +1122,7 @@ See [API Reference: Standard Option & Result Libraries](api-reference.md#12-stan
 
 For coarse-grained fault isolation (unexpected traps, I/O failures, or untrusted sub-tasks):
 
-- **Nestable [`xa-try`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15)** (runtime entry [`rt_b_xa_try`](../src/xa_comp_mod.aln#L10793); see [Compiler Internals](internals.md#nestable-xa-try-runtime-internals)): `(xa-try thunk)` (`!try`) invokes a 0-arg thunk and returns `#(ok val)` or `#(err msg)`. `xa-try` is **nestable** on both compiled targets (x86-64 and AArch64) and in `alien-eval`:
+- **Nestable [`xa-try`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15)** (runtime entry [`rt_b_xa_try`](../src/xa_comp_mod.aln#L10773); see [Compiler Internals](internals.md#nestable-xa-try-runtime-internals)): `(xa-try thunk)` (`!try`) invokes a 0-arg thunk and returns `#(ok val)` or `#(err msg)`. `xa-try` is **nestable** on both compiled targets (x86-64 and AArch64) and in `alien-eval`:
   - Isolates `catch-return` barriers at every level (so `return-val` inside a `xa-try` thunk cannot escape to an outer `catch-return`).
   - Unwinds inner `with-arena` frames and `xa-jit-call` arenas cleanly while keeping enclosing arenas intact.
   - Preserves actor selective-receive stashes (`recv-match`) across unwinds without losing or duplicating stashed messages.
