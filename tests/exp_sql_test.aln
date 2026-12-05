@@ -3,8 +3,8 @@
 ;;; The fx-* groups are SQLite-verified fixtures: each expected string was produced by Python's sqlite3 (SQLite
 ;;; 3.34) running the same SQL. The t-* groups cover engine-specific behavior: the API, parameters, division by
 ;;; zero errors, error messages, resource limits, indexes, snapshots, the lexer, nested correlation, outer
-;;; aggregates, bare columns, review regressions and hash-join scale. Prints "ALL_TESTS_PASSED <n> checks" when
-;;; every check holds, otherwise "FAIL: <labels>".
+;;; aggregates, bare columns, review regressions and hash-join scale, plus SQLite-verified compile-time limits and
+;;; compound set rows. Prints "ALL_TESTS_PASSED <n> checks" when every check holds, otherwise "FAIL: <labels>".
 
 (import exp.sql :as sql)
 (import result :as r)
@@ -611,6 +611,108 @@
       (ck "uncorrelated IN over 3000 rows" "1500" (qdb db "SELECT count(*) FROM a WHERE x IN (SELECT y FROM b)"))
       (ck "correlated EXISTS" "1500" (qdb db "SELECT count(*) FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.y = a.x)")))))
 
+;; Items pre<i>post for i in lo .. hi-1 joined by sep.
+(def- numbered ((pre str) (post str) (lo i64) (hi i64) (sep str)) -> str
+  (string-join (numbered-loop pre post (- hi 1) lo nil) sep))
+
+;; Items pre<i>post for i down to lo, prepended to acc (so acc ends up in ascending order).
+(def- numbered-loop ((pre str) (post str) (i i64) (lo i64) (acc (list str))) -> (list str)
+  (if (< i lo) acc (numbered-loop pre post (- i 1) lo (cons (cat pre (str i) post) acc))))
+
+;; Result columns holding the n distinct aggregate calls count(0) .. count(n-1), at most 100 per coalesce(...).
+(def- agg-cols ((i i64) (n i64) (acc (list str))) -> str
+  (if (>= i n)
+    (string-join (reverse acc) ", ")
+    (agg-cols (+ i 100) n (cons (cat "coalesce(" (numbered "count(" ")" i (if (< n (+ i 100)) n (+ i 100)) ", ") ", 0)") acc))))
+
+;; SQLite 3.34 compile-time limits (500 compound terms, 2000 columns and ORDER BY / GROUP BY terms, 127 function
+;; arguments, 2001 aggregate calls per query level), each with SQLite's message, verified with Python's sqlite3.
+(def- t-sqlite-limits ((tl Tally)) -> Tally
+  (let ((w (cat "CREATE TABLE w (" (numbered "c" "" 0 2000 ", ") "); "))
+        (u "CREATE TABLE u (a); "))
+    (->> tl
+      (ck "500 compound terms" "500" (q (cat "SELECT count(*) FROM (" (rep "SELECT 1" 500 " UNION ALL ") ")")))
+      (ck "501 compound terms" "ERR: sql: too many terms in compound SELECT" (q (rep "SELECT 1" 501 " UNION ALL ")))
+      (ck "501 UNION terms in a subquery" "ERR: sql: too many terms in compound SELECT"
+          (q (cat "SELECT count(*) FROM (" (numbered "SELECT " "" 0 501 " UNION ") ")")))
+      (ck "501 terms in a CTE" "ERR: sql: too many terms in compound SELECT" (q (cat "WITH c AS (" (rep "SELECT 1" 501 " UNION ") ") SELECT * FROM c")))
+      (ck "leading VALUES rows count as terms" "500" (q (cat "SELECT count(*) FROM (VALUES (1), (2) UNION ALL " (rep "SELECT 1" 498 " UNION ALL ") ")")))
+      (ck "leading VALUES rows over the limit" "ERR: sql: too many terms in compound SELECT"
+          (q (cat "VALUES (1), (2) UNION ALL " (rep "SELECT 1" 499 " UNION ALL "))))
+      (ck "trailing VALUES counts once" "1" (q (cat "SELECT 1 UNION VALUES " (rep "(1)" 600 ", "))))
+      (ck "lone VALUES list" "600" (q (cat "SELECT count(*) FROM (VALUES " (rep "(1)" 600 ", ") ")")))
+      (ck "2000 result columns" "1" (q (cat "SELECT count(*) FROM (SELECT " (rep "1" 2000 ", ") ")")))
+      (ck "2001 result columns" "ERR: sql: too many columns in result set" (q (cat "SELECT " (rep "1" 2001 ", "))))
+      (ck "2001 VALUES columns" "ERR: sql: too many columns in result set" (q (cat "VALUES (" (rep "1" 2001 ", ") ")")))
+      (ck "* over 2000 columns plus one" "ERR: sql: too many columns in result set" (q (cat w "SELECT *, 1 FROM w")))
+      (ck "CREATE TABLE AS of 2001 columns" "ERR: sql: too many columns in result set" (q (cat "CREATE TABLE x AS SELECT " (numbered "1 AS x" "" 0 2001 ", "))))
+      (ck "2000 table columns" "0" (q (cat w "SELECT count(*) FROM w")))
+      (ck "2001 table columns" "ERR: sql: too many columns on Wide" (q (cat "CREATE TABLE \"Wide\" (" (numbered "c" "" 0 2001 ", ") ")")))
+      (ck "2001 index columns" "ERR: sql: too many columns in index" (q (cat w "CREATE INDEX i ON w (" (numbered "c" "" 0 2000 ", ") ", c0)")))
+      (ck "2001 PRIMARY KEY columns" "ERR: sql: too many columns in index" (q (cat "CREATE TABLE p (a, PRIMARY KEY (" (rep "a" 2001 ", ") "))")))
+      (ck "2000 SET columns" "" (q (cat w "UPDATE w SET " (numbered "c" " = 1" 0 2000 ", "))))
+      (ck "2001 SET columns" "ERR: sql: too many columns in set list" (q (cat w "UPDATE w SET " (numbered "c" " = 1" 0 2000 ", ") ", c0 = 1")))
+      (ck "2000 GROUP BY terms" "" (q (cat u "SELECT a FROM u GROUP BY " (rep "a" 2000 ", "))))
+      (ck "2001 GROUP BY terms" "ERR: sql: too many terms in GROUP BY clause" (q (cat u "SELECT a FROM u GROUP BY " (rep "a" 2001 ", "))))
+      (ck "2001 ORDER BY terms" "ERR: sql: too many terms in ORDER BY clause" (q (cat u "SELECT a FROM u ORDER BY " (rep "a" 2001 ", "))))
+      (ck "2001 compound ORDER BY terms" "ERR: sql: too many terms in ORDER BY clause" (q (cat "SELECT 1 UNION SELECT 2 ORDER BY " (rep "1" 2001 ", "))))
+      (ck "127 function arguments" "1" (q (cat "SELECT max(" (rep "1" 127 ", ") ")")))
+      (ck "128 function arguments" "ERR: sql: too many arguments on function MaX" (q (cat "SELECT MaX(" (rep "1" 128 ", ") ")")))
+      (ck "128 arguments to an unknown function" "ERR: sql: too many arguments on function nosuch" (q (cat "SELECT nosuch(" (rep "1" 128 ", ") ")")))
+      (ck "2001 aggregate calls" (rep "1" 21 ", ") (q (cat "SELECT " (agg-cols 0 2001 nil))))
+      (ck "2002 aggregate calls" "ERR: sql: more than 2000 aggregate terms" (q (cat "SELECT " (agg-cols 0 2002 nil))))
+      (ck "2002 aggregate calls in ORDER BY" "ERR: sql: more than 2000 aggregate terms" (q (cat u "SELECT 1 FROM u GROUP BY a ORDER BY " (agg-cols 0 2002 nil))))
+      (ck "a repeated aggregate call counts once" (rep "1" 21 ", ") (q (cat "SELECT " (rep (cat "coalesce(" (rep "count(*)" 100 ", ") ")") 21 ", ")))))))
+
+;; Which row SQLite keeps for a key in UNION, INTERSECT and EXCEPT (1 and 1.0 are one key): the last one without
+;; ORDER BY, the first of each operand under ORDER BY with the right operand's row winning a UNION tie, the DISTINCT
+;; of a term SQLite ignores without ORDER BY when a set operator follows it, UNION ALL terms that feed a later set
+;; operator, plus negated parenthesized literals, all verified with Python's sqlite3.
+(def- t-compound-rows ((tl Tally)) -> Tally
+  (let ((v "CREATE TABLE v (a); INSERT INTO v VALUES (1), (1.0); ")
+        (w "CREATE TABLE w (a); INSERT INTO w VALUES (1.0), (1); "))
+    (->> tl
+      (ck "UNION keeps the later row" "1.0" (q "SELECT 1 UNION SELECT 1.0"))
+      (ck "UNION keeps the later row, reversed" "1" (q "SELECT 1.0 UNION SELECT 1"))
+      (ck "UNION after UNION ALL keeps the later row" "1.0; 5" (q "SELECT 1 UNION ALL SELECT 1.0 UNION SELECT 5"))
+      (ck "UNION of a table keeps its later row" "1.0; 5" (q (cat v "SELECT a FROM v UNION SELECT 5")))
+      (ck "three-way UNION" "1" (q "SELECT 1 UNION SELECT 1.0 UNION SELECT 1"))
+      (ck "UNION of zeros" "-0.0" (q "SELECT 0 UNION SELECT -0.0"))
+      (ck "INTERSECT keeps the left operand's later row" "1.0" (q (cat v "SELECT a FROM v INTERSECT SELECT 1")))
+      (ck "INTERSECT keeps the left row" "1" (q "SELECT 1 INTERSECT SELECT 1.0"))
+      (ck "EXCEPT keeps the left operand's later row" "1.0" (q (cat v "SELECT a FROM v EXCEPT SELECT 2")))
+      (ck "ORDER BY UNION keeps the right operand's row" "1.0" (q "SELECT 1 UNION SELECT 1.0 ORDER BY 1"))
+      (ck "ORDER BY UNION keeps an operand's first row" "1; 5" (q "SELECT 1 UNION ALL SELECT 1.0 UNION SELECT 5 ORDER BY 1"))
+      (ck "ORDER BY UNION of a table" "5; 1" (q (cat v "SELECT a FROM v UNION SELECT 5 ORDER BY 1 DESC")))
+      (ck "ORDER BY INTERSECT keeps the left operand's first row" "1" (q (cat v "SELECT a FROM v INTERSECT SELECT 1 ORDER BY 1")))
+      (ck "ORDER BY EXCEPT keeps the left operand's first row" "1" (q (cat v "SELECT a FROM v EXCEPT SELECT 2 ORDER BY 1")))
+      (ck "LIMIT keeps the unsorted rule" "1.0; 5" (q "SELECT 1 UNION ALL SELECT 1.0 UNION SELECT 5 LIMIT 5"))
+      (ck "set operators sort their rows" "NULL; 1; 2.5; 'a'" (q "SELECT 'a' UNION SELECT 2.5 UNION SELECT NULL UNION SELECT 1 UNION SELECT 'a'"))
+      (ck "UNION ALL after a set operator" "1; 2; 2; 1" (q "SELECT 2 UNION SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 1"))
+      (ck "UNION ignores a right term's DISTINCT" "1; 5" (q (cat w "SELECT 5 UNION SELECT DISTINCT a FROM w")))
+      (ck "UNION ignores a left term's DISTINCT" "1; 5" (q (cat w "SELECT DISTINCT a FROM w UNION SELECT 5")))
+      (ck "a later UNION ignores a UNION ALL term's DISTINCT" "1; 5; 6" (q (cat w "SELECT DISTINCT a FROM w UNION ALL SELECT 5 UNION SELECT 6")))
+      (ck "INTERSECT ignores the left term's DISTINCT" "1" (q (cat w "SELECT DISTINCT a FROM w INTERSECT SELECT 1")))
+      (ck "EXCEPT ignores the left term's DISTINCT" "1" (q (cat w "SELECT DISTINCT a FROM w EXCEPT SELECT 2")))
+      (ck "a FROM subquery ignores a UNION term's DISTINCT" "1; 5" (q (cat w "SELECT * FROM (SELECT 5 UNION SELECT DISTINCT a FROM w)")))
+      (ck "LIMIT still ignores a UNION term's DISTINCT" "1; 5" (q (cat w "SELECT 5 UNION SELECT DISTINCT a FROM w LIMIT 5")))
+      (ck "UNION ALL keeps a term's DISTINCT" "5; 1.0" (q (cat w "SELECT 5 UNION ALL SELECT DISTINCT a FROM w")))
+      (ck "a trailing UNION ALL keeps a term's DISTINCT" "5; 6; 1.0" (q (cat w "SELECT 5 UNION SELECT 6 UNION ALL SELECT DISTINCT a FROM w")))
+      (ck "ORDER BY keeps a UNION term's DISTINCT" "1.0; 5" (q (cat w "SELECT 5 UNION SELECT DISTINCT a FROM w ORDER BY 1")))
+      (ck "UNION ALL into a later UNION keeps the later row" "1.0; 2.0; 3"
+          (q "SELECT 1 UNION SELECT 2 UNION ALL SELECT 1.0 UNION ALL SELECT 2.0 UNION SELECT 3"))
+      (ck "ORDER BY UNION ALL into a later UNION keeps the first row" "1; 2; 3"
+          (q "SELECT 1 UNION SELECT 2 UNION ALL SELECT 1.0 UNION ALL SELECT 2.0 UNION SELECT 3 ORDER BY 1"))
+      (ck "UNION ALL into a later EXCEPT keeps the later row" "2.0" (q "SELECT 1 UNION SELECT 2 UNION ALL SELECT 2.0 EXCEPT SELECT 1"))
+      (ck "UNION ALL into a later INTERSECT keeps the later row" "1.0" (q "SELECT 1 EXCEPT SELECT 2 UNION ALL SELECT 1.0 INTERSECT SELECT 1"))
+      (ck "ORDER BY UNION ALL into a later INTERSECT keeps the first row" "1"
+          (q "SELECT 1 EXCEPT SELECT 2 UNION ALL SELECT 1.0 INTERSECT SELECT 1 ORDER BY 1"))
+      (ck "negated parenthesized integer" "-9223372036854775808, 'integer', -10, 'integer'"
+          (q "SELECT -(9223372036854775808), typeof(-((9223372036854775808))), -(5) * 2, typeof(-(9223372036854775808) + 0)"))
+      (ck "negated parenthesized reals" "-0.0, -0.0, -0.5, 0.0" (q "SELECT -(0.0), -(((0.0))), - ( 0.5 ), -(-(0.0))"))
+      (ck "negated parenthesized literal with COLLATE" "-9223372036854775808, -0.0" (q "SELECT -(9223372036854775808) COLLATE binary, -(0.0) COLLATE binary"))
+      (ck "minus before a parenthesized expression" "-3, -9.223372036854776e+18" (q "SELECT -(1 + 2), -(9223372036854775809)")))))
+
 ;; Correlated subqueries and CTEs referenced from deeper query levels see the right enclosing rows.
 (def- t-nesting ((tl Tally)) -> Tally
   (let ((s "CREATE TABLE t (a INTEGER); INSERT INTO t VALUES (1), (2); "))
@@ -778,7 +880,9 @@
               (t-bare-columns)
               (t-review-a)
               (t-review-b)
-              (t-hashjoin))))
+              (t-hashjoin)
+              (t-sqlite-limits)
+              (t-compound-rows))))
     (if (null (tally-fails tl))
       (cat "ALL_TESTS_PASSED " (str (tally-n tl)) " checks")
       (cat "FAIL: " (string-join (reverse (tally-fails tl)) "; ")))))
