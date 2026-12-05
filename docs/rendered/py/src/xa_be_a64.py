@@ -16531,6 +16531,8 @@ def xa_be_a64_sys_num(sname):
         return 214
     elif al_equal(sname, "munmap"):
         return 215
+    elif al_equal(sname, "madvise"):
+        return 233
     elif al_equal(sname, "clone"):
         return 220
     elif al_equal(sname, "execve"):

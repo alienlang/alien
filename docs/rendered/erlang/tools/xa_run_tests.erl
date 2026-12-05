@@ -2985,7 +2985,7 @@ xrt_do_test_body(St, Cfg, Jobs, LeanLog, IrvLog) ->
             St2
     end.
 
-%% Build and execute the five showcase jobs inside a caller-owned private run directory, parallelizing when jobs > 1.
+%% Build and execute the six showcase jobs inside a caller-owned private run directory, parallelizing when jobs > 1.
 % !caps: (!io !fs !exec !actors !try)
 xrt_run_examples_work(St, Cfg, Work, Jobs) ->
     Repo = maps:get("repo", Cfg, nil),
@@ -3009,6 +3009,23 @@ xrt_run_examples_work(St, Cfg, Work, Jobs) ->
             "example: macros_demo.aln",
             "",
             ["build/alien", "--lib-dir", "lib", "--file", "examples/macros_demo.aln", "--run", "demo"],
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "example: traits_demo.aln",
+            "",
+            [
+                "build/alien",
+                "--strict-types",
+                "--caps",
+                "none",
+                "--file",
+                "examples/traits_demo.aln",
+                "--run",
+                "main"
+            ],
             EnvS,
             Wd,
             nil

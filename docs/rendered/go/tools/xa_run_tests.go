@@ -3089,7 +3089,7 @@ func xrtDoTestBody(st any, cfg any, jobs any, leanLog any, irvLog any) any {
 	}
 }
 
-// Build and execute the five showcase jobs inside a caller-owned private run directory, parallelizing when jobs > 1.
+// Build and execute the six showcase jobs inside a caller-owned private run directory, parallelizing when jobs > 1.
 // !caps: (!io !fs !exec !actors !try)
 func xrtRunExamplesWork(st any, cfg any, work any, jobs any) any {
 	repo := alGet(cfg, "repo")
@@ -3110,6 +3110,23 @@ func xrtRunExamplesWork(st any, cfg any, work any, jobs any) any {
 			"example: macros_demo.aln",
 			"",
 			[]any{"build/alien", "--lib-dir", "lib", "--file", "examples/macros_demo.aln", "--run", "demo"},
+			envS,
+			wd,
+			nil,
+		),
+		xrtCmdJob(
+			"example: traits_demo.aln",
+			"",
+			[]any{
+				"build/alien",
+				"--strict-types",
+				"--caps",
+				"none",
+				"--file",
+				"examples/traits_demo.aln",
+				"--run",
+				"main",
+			},
 			envS,
 			wd,
 			nil,

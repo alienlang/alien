@@ -1337,6 +1337,7 @@
     ((equal sname "mmap") "rt_pal_sys_mmap")
     ((equal sname "munmap") "rt_pal_munmap")
     ((equal sname "mprotect") "rt_pal_mprotect")
+    ((equal sname "madvise") "rt_pal_madvise")
     ((equal sname "close") "rt_pal_close")
     ((equal sname "read") "rt_pal_read")
     ((equal sname "write") "rt_pal_write")

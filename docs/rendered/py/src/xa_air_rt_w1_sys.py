@@ -1693,6 +1693,33 @@ def xa_air_rt_w1s_gc_arena_routines():
         ],
         [
             sym("routine"),
+            "rt_w1s_thp_hint",
+            [[sym("base"), sym("i64")], [sym("sz"), sym("i64")], [sym("skip"), sym("i64")]],
+            sym("->"),
+            None,
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("if"),
+                [
+                    sym("and"),
+                    [sym("u>"), sym("sz"), sym("skip")],
+                    [
+                        sym("=="),
+                        [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_opt_sbworker"]], 0],
+                        0
+                    ]
+                ],
+                [
+                    sym("sys-void"),
+                    sym("madvise"),
+                    [sym("+"), sym("base"), sym("skip")],
+                    [sym("-"), sym("sz"), sym("skip")],
+                    14
+                ]
+            ]
+        ],
+        [
+            sym("routine"),
             "rt_w1s_map_nursery",
             [[sym("sz"), sym("i64")]],
             sym("->"),
@@ -1728,6 +1755,7 @@ def xa_air_rt_w1s_gc_arena_routines():
                             [sym(">"), sym("m"), 0],
                             [
                                 sym("progn"),
+                                [sym("call-void"), "rt_w1s_thp_hint", sym("m"), sym("rsz"), 2097152],
                                 [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_nur_rsv_base"]], 0, sym("m")],
                                 [
                                     sym("store"),
@@ -2063,6 +2091,7 @@ def xa_air_rt_w1s_gc_arena_routines():
                 sym("let"),
                 [[sym("m"), sym("i64"), [sym("sys"), sym("mmap"), 0, sym("isz"), 3, 34, -1, 0]]],
                 [sym("if"), [sym("or"), [sym("<="), sym("m"), 0], [sym("u>"), sym("m"), -4096]], [sym("ret"), 0]],
+                [sym("call-void"), "rt_w1s_thp_hint", sym("m"), sym("isz"), 2097152],
                 [sym("tc-store"), sym("old-start"), sym("m")],
                 [sym("tc-store"), sym("old-bump"), sym("m")],
                 [sym("tc-store"), sym("old-end"), [sym("+"), sym("m"), sym("isz")]],
