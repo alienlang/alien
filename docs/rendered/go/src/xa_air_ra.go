@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 757 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 763 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -813,31 +813,31 @@ func xaAirRaIvsortMerge(a []any, b []any, acc []any) []any {
 
 // Collects an ascending run of intervals (none ordered before its predecessor by (start, vreg ID), the order of
 // xa-air-ra-cmp-iv-start-lt) from `xs` after `prev`, reversed in `acc`; returns `(reversed-run . rest)`.
-func xaAirRaIvsortAsc(xs any, prev any, acc any) any {
+// local
+func xaAirRaIvsortAsc(xs any, prev any, sp int64, acc any) any {
 	if (xs == nil) {
 		return alCons(acc, xs)
 	} else {
 		x := alHead(xs)
 		sx := alVecRef(x, 2)
-		sp := alVecRef(prev, 2)
 		if ((sx < sp) || ((sx == sp) && (alVecRef(x, 0) < alVecRef(prev, 0)))) {
 			return alCons(acc, xs)
 		} else {
-			return xaAirRaIvsortAsc(alTail(xs), x, alCons(x, acc))
+			return xaAirRaIvsortAsc(alTail(xs), x, sx, alCons(x, acc))
 		}
 	}
 }
 
 // Collects a strictly descending run of intervals by (start, vreg ID) (accumulated ascending); returns `(run . rest)`.
-func xaAirRaIvsortDesc(xs any, prev any, acc any) any {
+// local
+func xaAirRaIvsortDesc(xs any, prev any, sp int64, acc any) any {
 	if (xs == nil) {
 		return alCons(acc, xs)
 	} else {
 		x := alHead(xs)
 		sx := alVecRef(x, 2)
-		sp := alVecRef(prev, 2)
 		if ((sx < sp) || ((sx == sp) && (alVecRef(x, 0) < alVecRef(prev, 0)))) {
-			return xaAirRaIvsortDesc(alTail(xs), x, alCons(x, acc))
+			return xaAirRaIvsortDesc(alTail(xs), x, sx, alCons(x, acc))
 		} else {
 			return alCons(acc, xs)
 		}
@@ -852,17 +852,17 @@ func xaAirRaIvsortRuns(xs any, acc any) any {
 	} else {
 		x0 := alHead(xs)
 		rest := alTail(xs)
+		s0 := alVecRef(x0, 2)
 		if (pairp(rest) &&
 			alTruthy(func() any {
 				x1 := alHead(rest)
 				s1 := alVecRef(x1, 2)
-				s0 := alVecRef(x0, 2)
 				return ((s1 < s0) || ((s1 == s0) && (alVecRef(x1, 0) < alVecRef(x0, 0))))
 			}())) {
-			r := xaAirRaIvsortDesc(rest, x0, []any{x0})
+			r := xaAirRaIvsortDesc(rest, x0, s0, []any{x0})
 			return xaAirRaIvsortRuns(alTail(r), alCons(alHead(r), acc))
 		} else {
-			r := xaAirRaIvsortAsc(rest, x0, []any{x0})
+			r := xaAirRaIvsortAsc(rest, x0, s0, []any{x0})
 			return xaAirRaIvsortRuns(alTail(r), alCons(reverse(alHead(r)), acc))
 		}
 	}
@@ -5866,7 +5866,8 @@ func xaAirRaWalkSoftUses(uses any, ipos any, acc any) any {
 // Linearly numbers one block's instructions (2 slots per inst) while tracking spans, fixed/tied hint events (newest
 // first), flag ranges/clobbers, safepoints, calls, arena exits, and (fused into the same pass) cold-safepoint positions
 // `csp-acc`, soft fixed-operand uses `soft-acc`, defined vregs `dlist` and the candidate pure copies `cand-l`.
-func xaAirRaIvWalkInsts(minsts any, i any, n any, blkStart any, bid any, idMap any, astk any, stP any, spans any, fixedEv any, tiedEv any, arenaM any, cand any, flagOpen any, frAcc any, spAcc any, callAcc any, clobAcc any, aeAcc any, fclobAcc any, cspAcc any, softAcc any, dlist any, candL any, x64P any, coldP any, tied2Ev any) any {
+// local
+func xaAirRaIvWalkInsts(minsts []any, i int64, n int64, blkStart int64, bid int64, idMap any, astk any, stP any, spans any, fixedEv any, tiedEv any, arenaM any, cand any, flagOpen any, frAcc any, spAcc any, callAcc any, clobAcc any, aeAcc any, fclobAcc any, cspAcc any, softAcc any, dlist any, candL any, x64P any, coldP any, tied2Ev any) any {
 	if (i >= n) {
 		blkEnd := alWrap((blkStart + alWrap((2 * alWrap((n + 1))))))
 		frAcc1 := func() any { if (flagOpen == nil) { return frAcc }; return alCons(alCons(flagOpen, blkEnd), frAcc) }()
@@ -6757,7 +6758,8 @@ func xaAirRaLmKeys(lm any) any {
 
 // Backward walk over one block, closing defs before opening uses at each instruction. Keep both
 // operand cursors to load each MIR instruction once. `i` counts instructions not yet loaded.
-func xaAirRaRnglInsts(minsts any, i any, defs any, uses any, ipos any, rng any, lm any, nlm any, lout any) any {
+// local
+func xaAirRaRnglInsts(minsts []any, i int64, defs any, uses any, ipos int64, rng any, lm any, nlm any, lout any) any {
 	if pairp(defs) {
 		d := alHead(defs)
 		vid := alVecRef(d, 1)
@@ -7324,21 +7326,79 @@ func xaAirRaCcdCount(dlist any, n any, cnt []int64) []int64 {
 	}
 }
 
+// Materializes only the single-definition copy links. Subsequent walks need no map lookups or count checks.
+// local
+// !unique: links: !i64-vec, -> !i64-vec
+func xaAirRaCcdLinks(ds any, cand any, cnt []int64, links []int64) []int64 {
+	if (ds == nil) {
+		return links
+	} else {
+		d := alHead(ds)
+		u := alGet(cand, d)
+		return xaAirRaCcdLinks(
+			alTail(ds),
+			cand,
+			cnt,
+			func() any { if ((alVecRef(cnt, d) == 1) && (alVecRef(cnt, u) == 1)) { return i64VecSet(links, d, u) }; return links }(),
+		)
+	}
+}
+
+// Same 64-hop cutoff as the checker, including cycles and exactly-64-hop paths to a terminal root.
+// local
+func xaAirRaCcdFollow(v int64, links []int64, k int64) int64 {
+	u := alVecRef(links, v)
+	if (u < 0) {
+		return v
+	} else if (k <= 0) {
+		return -1
+	} else {
+		return xaAirRaCcdFollow(u, links, alWrap((k - 1)))
+	}
+}
+
+// Looks up qualifying copy roots in the dense link table; emits events in the same order as the sparse walk.
+// local
+func xaAirRaCcdRoots(ds any, links []int64, acc any) any {
+	if (ds == nil) {
+		return acc
+	} else {
+		d := alHead(ds)
+		u := alVecRef(links, d)
+		r := func() any { if (u < 0) { return -1 }; return xaAirRaCcdFollow(u, links, 63) }()
+		return xaAirRaCcdRoots(
+			alTail(ds),
+			links,
+			func() any { if (r < 0) { return acc }; return alCons(alCons(d, r), acc) }(),
+		)
+	}
+}
+
 // Copy-class roots as vid-sorted `(vid . root)` events from the candidate copies `cand` (`d -> u`: a copy op with one
-// def and one use, collected by the interval walk with their defs in `cand-l`); definitions are counted (over the
-// walk's `dlist`) only for vregs that take part in a candidate, in a dense vector over the `n` vreg ids when they fit
-// (at most 4000 slots, so the in-place vector stays in the nursery).
+// def and one use, collected by the interval walk with their defs in `cand-l`). Use dense tables only for in-range IDs
+// and sufficiently many candidates to amortize initialization; preserve the sparse walk for all other cases.
 func xaAirRaCcRoots(cand any, candL any, dlist any, n any) any {
 	if (candL == nil) {
 		return nil
 	} else {
 		return xaAirRaSortCar(
-			xaAirRaCcRootsLoop(
-				candL,
-				cand,
-				func() any { if ((n <= 4000) && alTruthy(xaAirRaCcdOkP(candL, cand, n))) { return xaAirRaCcdCount(dlist, n, xaAirRaCcdWant(candL, cand, i64VecMake(n, -1))) }; return xaAirRaCcCountList(dlist, xaAirRaCcWant(candL, cand, map[any]any{})) }(),
-				nil,
-			),
+			func() any {
+				if ((n <= 4000) && alTruthy(xaAirRaCcdOkP(candL, cand, n))) {
+					cnt := xaAirRaCcdCount(dlist, n, xaAirRaCcdWant(candL, cand, i64VecMake(n, -1)))
+					if pairp(alTail(alTail(alTail(alTail(candL))))) {
+						return xaAirRaCcdRoots(candL, xaAirRaCcdLinks(candL, cand, cnt, i64VecMake(n, -1)), nil)
+					} else {
+						return xaAirRaCcRootsLoop(candL, cand, cnt, nil)
+					}
+				} else {
+					return xaAirRaCcRootsLoop(
+						candL,
+						cand,
+						xaAirRaCcCountList(dlist, xaAirRaCcWant(candL, cand, map[any]any{})),
+						nil,
+					)
+				}
+			}(),
 		)
 	}
 }
@@ -7642,7 +7702,8 @@ func xaAirRaEvToMap(evs any, kind any, m any) any {
 // positions; such records also carry the secondary tie in slot 17). The fixed/tied/edge-copy/copy-root/secondary-tie
 // hints `fe te ie oe ce t2e` and the local range segments `le` are vid-sorted event lists zipped in vreg order while
 // `zip-p` (returning 'restart at the first vreg whose id is not its index), else maps of the folded hints.
-func xaAirRaIvBuildListLoop(vregs any, i any, n any, spans any, arenaM any, mustSpillM any, xpc any, rng any, hasArena any, hasMs any, xqMode any, xq any, zipP any, fe any, te any, ie any, oe any, ce any, le any, t2e any, acc any) any {
+// local
+func xaAirRaIvBuildListLoop(vregs []any, i int64, n int64, spans any, arenaM any, mustSpillM any, xpc any, rng any, hasArena any, hasMs any, xqMode any, xq any, zipP any, fe any, te any, ie any, oe any, ce any, le any, t2e any, acc any) any {
 	if (i >= n) {
 		return reverse(acc)
 	} else {
@@ -14789,6 +14850,49 @@ func xaAirRaCcChainOkP(n any, target any) any {
 	return (!(nth(0, xaAirRaCheckResult(mfn, target, xaAirRaAllocate(mfn, target))) == nil))
 }
 
+// Compare both root walkers directly so the test cannot take the sparse dispatch in both arms.
+// local
+func xaAirRaCcdParityP(cand any, ds any, defs any, n any, expected any) any {
+	cnt := xaAirRaCcdCount(defs, n, xaAirRaCcdWant(ds, cand, i64VecMake(n, -1)))
+	links := xaAirRaCcdLinks(ds, cand, cnt, i64VecMake(n, -1))
+	dense := xaAirRaSortCar(xaAirRaCcdRoots(ds, links, nil))
+	sparseCnt := xaAirRaCcCountList(defs, xaAirRaCcWant(ds, cand, map[any]any{}))
+	sparse := xaAirRaSortCar(xaAirRaCcRootsLoop(ds, cand, sparseCnt, nil))
+	return (alEqual(dense, sparse) && alEqual(dense, expected))
+}
+
+// Build a chain rooted at 0. The 64th copy qualifies and the 65th must not get a root event.
+// local
+func xaAirRaCcdTestChain(d int64, cand any, ds any, expected any) any {
+	if (d == 0) {
+		return xaAirRaCcdParityP(cand, ds, alCons(0, ds), 66, expected)
+	} else {
+		return xaAirRaCcdTestChain(
+			alWrap((d - 1)),
+			alPut(cand, d, alWrap((d - 1))),
+			alCons(d, ds),
+			func() any { if (d <= 64) { return alCons(alCons(d, 0), expected) }; return expected }(),
+		)
+	}
+}
+
+// Exercise the hop boundary, a cycle, and links with redefined or missing sources.
+// local
+func xaAirRaCcdTestP() any {
+	return alAnd(
+		xaAirRaCcdTestChain(65, map[any]any{}, nil, nil),
+		func() any {
+			return xaAirRaCcdParityP(
+				map[any]any{0: 1, 1: 2, 2: 3, 3: 4, 4: 5, 6: 7, 7: 6, 8: 9},
+				[]any{0, 1, 2, 3, 4, 6, 7, 8},
+				[]any{0, 1, 2, 3, 4, 5, 5, 6, 7, 8},
+				10,
+				[]any{alCons(0, 4), alCons(1, 4), alCons(2, 4), alCons(3, 4)},
+			)
+		},
+	)
+}
+
 // Runs and verifies both `allocate` and `allocate-fast` on a MIR function and returns pass flags and frame metrics.
 func xaAirRaBenchRun(mfn any, target any) any {
 	rFull := xaAirRaAllocate(mfn, target)
@@ -16643,12 +16747,17 @@ func xaAirRaBenchSuite() any {
 		},
 	)
 	ccChainOk := alAnd(
-		xaAirRaCcChainOkP(64, tx64),
+		xaAirRaCcdTestP(),
 		func() any {
 			return alAnd(
-				xaAirRaCcChainOkP(65, tx64),
+				xaAirRaCcChainOkP(64, tx64),
 				func() any {
-					return alAnd(xaAirRaCcChainOkP(64, ta64), func() any { return xaAirRaCcChainOkP(65, ta64) })
+					return alAnd(
+						xaAirRaCcChainOkP(65, tx64),
+						func() any {
+							return alAnd(xaAirRaCcChainOkP(64, ta64), func() any { return xaAirRaCcChainOkP(65, ta64) })
+						},
+					)
 				},
 			)
 		},
