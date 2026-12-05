@@ -114,13 +114,21 @@
   (def- must ((r (pair sym any))) -> any
     (if (eq (car r) 'ok) (cdr r) (error (cdr r))))
 
-  ;; Uploads or borrows a contiguous zero-offset tensor with the requested dtype and size.
+  ;; Borrows a whole runtime buffer: a contiguous zero-offset view (e.g. a row-prefix t-slice)
+  ;; can still cover only part of its parent allocation, which the feature verbs would read in full.
+  (def- full-rt-handle-p ((x ten/Tensor)) -> bool
+    (and (ten/tensor-is-rt-p x) (ten/tensor-contiguous-p x) (fx= (ten/tensor-offset x) 0)
+         (equal (ten/tensor-node x) '(const))))
+
+  ;; Uploads host data, borrows a whole daemon buffer, or materializes any other daemon view into a
+  ;; fresh buffer of exactly n elements (an epoch temporary) with the requested dtype.
   (def- tensor-handle! ((sess rt/RtSession) (x ten/Tensor) (dtype sym) (n i64)) -> i64 (!io !fs !net !try)
-    (if (and (eq (ten/tensor-dtype x) dtype) (fx= (ten/tensor-numel x) n)
-             (or (not (ten/tensor-is-rt-p x))
-                 (and (fx= (ten/tensor-offset x) 0) (ten/tensor-contiguous-p x))))
-      (ten/tensor-rt-handle (must (ex/ml-upload-tensor! sess x)))
-      (error "feature input: unexpected tensor dtype, size or view")))
+    (cond
+      ((not (and (eq (ten/tensor-dtype x) dtype) (fx= (ten/tensor-numel x) n)))
+       (error "feature input: unexpected tensor dtype, size or view"))
+      ((or (not (ten/tensor-is-rt-p x)) (full-rt-handle-p x))
+       (ten/tensor-rt-handle (must (ex/ml-upload-tensor! sess x))))
+      (t (ten/tensor-rt-handle (car (must (ex/ml-run! sess (list (ten/t-contiguous x)) nil)))))))
 
   ;; Resolves one scalar column from its packed vector or Tensor representation.
   (def- column-handle! ((sess rt/RtSession) (cols (map str any)) (name str) (dtype sym) (rows i64)) -> i64 (!io !fs !net !try)
