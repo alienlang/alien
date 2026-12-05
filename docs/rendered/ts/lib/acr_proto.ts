@@ -2,6 +2,7 @@
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
+const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
 function al_bytes(s: any): any { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
@@ -174,19 +175,40 @@ export namespace acr_proto {
     }
   }
 
+  /**
+   * Emit a little-endian word of at most five varint bytes. Fold from the top byte down
+   * to keep the existing hot path's XOR association and register use.
+   */
+  // macro
+  export function varintWord(value: unknown, first: unknown, width: unknown, terminal: unknown): unknown {
+    const last = (width - 1n);
+    const fold = ((self, i, acc) => {
+      if ((i < 0n)) {
+        return acc;
+      } else {
+        const shift = (7n * (first + i));
+        const bits = ((shift === 0n) ? value : [sym("fxshr"), value, shift]);
+        const group = ((al_truthy(terminal) && (i === last)) ? bits : [sym("fxor"), [sym("fxand"), bits, 127n], 128n]);
+        const part = ((i === 0n) ? group : [sym("fxshl"), group, (8n * i)]);
+        return self(self, (i - 1n), ((i === last) ? part : [sym("fxor"), part, acc]));
+      }
+    });
+    return fold(fold, last, null);
+  }
+
   /** Fast-path base-128 varint encoder for non-negative 61-bit integers (1-2 allocations for 1..5 bytes). */
   // local
   function encodeVarintPos(n: bigint): string {
     if ((n < 128n)) {
       return bytesByte(n);
     } else if ((n < 16384n)) {
-      return al_sub((bytesU32((((n & 127n) | 128n) | al_wrap(((n >> 7n) << 8n))))), 0n, 2n);
+      return al_sub((bytesU32(varintWord(n, 0n, 2n, true))), 0n, 2n);
     } else if ((n < 2097152n)) {
-      return al_sub((bytesU32((((n & 127n) | 128n) | (al_wrap(((((n >> 7n) & 127n) | 128n) << 8n)) | al_wrap(((n >> 14n) << 16n)))))), 0n, 3n);
+      return al_sub((bytesU32(varintWord(n, 0n, 3n, true))), 0n, 3n);
     } else if ((n < 268435456n)) {
-      return bytesU32((((n & 127n) | 128n) | (al_wrap(((((n >> 7n) & 127n) | 128n) << 8n)) | (al_wrap(((((n >> 14n) & 127n) | 128n) << 16n)) | al_wrap(((n >> 21n) << 24n))))));
+      return bytesU32(varintWord(n, 0n, 4n, true));
     } else if ((n < 34359738368n)) {
-      return al_sub((bytesU64((((n & 127n) | 128n) | (al_wrap(((((n >> 7n) & 127n) | 128n) << 8n)) | (al_wrap(((((n >> 14n) & 127n) | 128n) << 16n)) | (al_wrap(((((n >> 21n) & 127n) | 128n) << 24n)) | al_wrap(((n >> 28n) << 32n)))))))), 0n, 5n);
+      return al_sub((bytesU64(varintWord(n, 0n, 5n, true))), 0n, 5n);
     } else {
       return encodeVarintPosLoop(n, null);
     }
@@ -195,9 +217,9 @@ export namespace acr_proto {
   /** Encode a negative 61-bit signed integer as a canonical 10-byte 64-bit two's-complement varint. */
   // local
   function encodeVarintNeg(n: bigint): string {
-    const w0 = (((n & 127n) | 128n) | (al_wrap(((((n >> 7n) & 127n) | 128n) << 8n)) | (al_wrap(((((n >> 14n) & 127n) | 128n) << 16n)) | al_wrap(((((n >> 21n) & 127n) | 128n) << 24n)))));
-    const w1 = ((((n >> 28n) & 127n) | 128n) | (al_wrap(((((n >> 35n) & 127n) | 128n) << 8n)) | (al_wrap(((((n >> 42n) & 127n) | 128n) << 16n)) | al_wrap(((((n >> 49n) & 127n) | 128n) << 24n)))));
-    return (bytesU32(w0) + bytesU32(w1) + bytesByte((((n >> 56n) & 127n) | 128n)) + bytesByte(1n));
+    const w0 = varintWord(n, 0n, 4n, null);
+    const w1 = varintWord(n, 4n, 4n, null);
+    return (bytesU32(w0) + bytesU32(w1) + bytesByte(varintWord(n, 8n, 1n, null)) + bytesByte(1n));
   }
 
   /** Encode a 64-bit unsigned (hi, lo) with hi > 0 into base-128 varint bytes without ProtoU64 allocs. */
@@ -817,27 +839,15 @@ export namespace acr_proto {
     }
   }
 
+  /** Emit a packed field encoder body, validating the field number before eliding an empty payload. */
+  // macro
+  export function packedField(num: unknown, xs: unknown, payloadExpr: unknown): unknown {
+    return [sym("match"), [sym("proto-encode-tag"), num, 2n], [[sym("err"), sym("e")], [sym("err"), sym("e")]], [[sym("ok"), sym("tag")], [sym("if"), [sym("null"), xs], [sym("ok"), ""], [sym("match"), payloadExpr, [[sym("err"), sym("e")], [sym("err"), sym("e")]], [[sym("ok"), sym("payload")], [sym("ok"), [sym("cat"), sym("tag"), [sym("encode-varint-pos"), [sym("len"), sym("payload")]], sym("payload")]]]]]]];
+  }
+
   /** Encode a packed repeated varint field with field number num (always validating num). */
   export function protoEncodePackedVarint(num: bigint, xs: readonly bigint[]): Result<string, string> {
-    const __xar_m = protoEncodeTag(num, 2n);
-    if (false) {
-      return err(e);
-    }
-    if (false) {
-      if ((xs === null)) {
-        return ok("");
-      } else {
-        const __xar_m_2 = packVarints(xs, 0n, 0n, null);
-        if (false) {
-          return err(e);
-        }
-        if (false) {
-          return ok((tag + encodeVarintPos(al_len(payload)) + payload));
-        }
-        return null;
-      }
-    }
-    return null;
+    return packedField(num, xs, packVarints(xs, 0n, 0n, null));
   }
 
   /** Decode packed repeated varints from a length-delimited byte slice with 1-2 byte fast path. */
@@ -903,25 +913,7 @@ export namespace acr_proto {
 
   /** Encode a packed repeated sint64 field with field number num (always validating num). */
   export function protoEncodePackedSint64(num: bigint, xs: readonly bigint[]): Result<string, string> {
-    const __xar_m = protoEncodeTag(num, 2n);
-    if (false) {
-      return err(e);
-    }
-    if (false) {
-      if ((xs === null)) {
-        return ok("");
-      } else {
-        const __xar_m_2 = packSint64s(xs, 0n, 0n, null);
-        if (false) {
-          return err(e);
-        }
-        if (false) {
-          return ok((tag + encodeVarintPos(al_len(payload)) + payload));
-        }
-        return null;
-      }
-    }
-    return null;
+    return packedField(num, xs, packSint64s(xs, 0n, 0n, null));
   }
 
   /** Decode packed repeated sint64 values from a length-delimited byte slice. */
@@ -966,25 +958,7 @@ export namespace acr_proto {
 
   /** Encode a packed repeated fixed32 field with field number num (always validating num). */
   export function protoEncodePackedFixed32(num: bigint, xs: readonly bigint[]): Result<string, string> {
-    const __xar_m = protoEncodeTag(num, 2n);
-    if (false) {
-      return err(e);
-    }
-    if (false) {
-      if ((xs === null)) {
-        return ok("");
-      } else {
-        const __xar_m_2 = packFixed32s(xs, 0n, null);
-        if (false) {
-          return err(e);
-        }
-        if (false) {
-          return ok((tag + encodeVarintPos(al_len(payload)) + payload));
-        }
-        return null;
-      }
-    }
-    return null;
+    return packedField(num, xs, packFixed32s(xs, 0n, null));
   }
 
   /** Decode packed repeated fixed32 values from a length-delimited byte slice. */
@@ -1031,25 +1005,7 @@ export namespace acr_proto {
 
   /** Encode a packed repeated fixed64 field with field number num (always validating num). */
   export function protoEncodePackedFixed64(num: bigint, xs: readonly bigint[]): Result<string, string> {
-    const __xar_m = protoEncodeTag(num, 2n);
-    if (false) {
-      return err(e);
-    }
-    if (false) {
-      if ((xs === null)) {
-        return ok("");
-      } else {
-        const __xar_m_2 = packFixed64s(xs, 0n, null);
-        if (false) {
-          return err(e);
-        }
-        if (false) {
-          return ok((tag + encodeVarintPos(al_len(payload)) + payload));
-        }
-        return null;
-      }
-    }
-    return null;
+    return packedField(num, xs, packFixed64s(xs, 0n, null));
   }
 
   /** Decode packed repeated fixed64 values from a length-delimited byte slice. */

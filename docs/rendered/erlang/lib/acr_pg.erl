@@ -844,6 +844,55 @@ pg_encode_error(Fields) ->
         end
     end.
 
+%% Unwrap Result bindings sequentially, short-circuiting immediately on Err.
+% @macro
+let_ok(Bnds, Body) ->
+    Go = fun(Self, Bs) -> case (Bs =:= nil orelse Bs =:= []) of
+            true ->
+                case al_null(al_cdr(Body)) of
+                    true -> al_car(Body);
+                    false -> al_cons(progn, Body)
+                end;
+            false ->
+                V = al_car(al_car(Bs)),
+                Expr = al_car(al_cdr(al_car(Bs))),
+                [match, Expr, [[err, '__e'], [err, '__e']], [[ok, V], Self(Self, al_cdr(Bs))]]
+        end end,
+    Go(Go, Bnds).
+
+%% Decode a 2-byte-counted Postgres table payload (RowDescription or DataRow) with 0..4096 bounds.
+% @macro
+decode_pg_counted(Blen, Buf, Bstart, Bend, Label, DecFn, Ctor) ->
+    [
+        'if',
+        ['fx<', Blen, 2],
+        [err, ("protocol: truncated " ++ Label ++ " header")],
+        [
+            'let',
+            [[ncols, ['decode-i16-be', Buf, Bstart]]],
+            [
+                'if',
+                ['or', ['fx<', ncols, 0], ['fx>', ncols, 4096]],
+                [err, ("limit: " ++ Label ++ " column count out of bounds")],
+                ['let-ok', [[items, [DecFn, Buf, ['fx+', Bstart, 2], Bend, ncols, nil]]], [ok, [Ctor, items]]]
+            ]
+        ]
+    ].
+
+%% Emit a synchronous connection-actor RPC: drain stale replies, send req, await reply matching ref.
+% @macro
+pg_conn_rpc(Conn, ReqCtor, ReqArgs, ReplyCtor, TimeoutVal) ->
+    [
+        progn,
+        ['drain-pg-replies'],
+        [
+            'let',
+            [[actor, ['pgconn-actor', Conn]], [ref, ['fresh-ref']], [wait, ['reply-wait-ms', Conn]]],
+            [send, actor, [ReqCtor | [[self] | al_cons(ref, ReqArgs)]]],
+            ['recv-match', [[ReplyCtor, r, val], ':when', ['fx=', r, ref], val], [[':after', wait], TimeoutVal]]
+        ]
+    ].
+
 %% Read a NUL-terminated C-string starting at pos within [pos, end), returning (Ok (cons str next-pos)).
 % local
 % -spec read_cstr(string(), integer(), integer()) -> result({string(), integer()}, string()).
@@ -939,17 +988,16 @@ decode_err_fields(Buf, Pos, End, Count, Acc) ->
                 end;
                 false -> case (Count >= 256) of
                     true -> err("limit: ErrorResponse exceeds 256 fields");
-                    false -> case read_cstr(Buf, al_wrap((Pos + 1)), End) of
-                        _ -> err(e);
-                        _ -> decode_err_fields(
+                    false -> let_ok(
+                        (sp(read_cstr(Buf, al_wrap((Pos + 1)), End)))(),
+                        [decode_err_fields(
                             Buf,
                             al_cdr(sp),
                             End,
                             al_wrap((Count + 1)),
                             al_cons(al_cons(Code, al_car(sp)), Acc)
-                        );
-                        _ -> nil
-                    end
+                        )]
+                    )
                 end
             end
     end.
@@ -986,18 +1034,13 @@ decode_pg_body(Tag, Buf, Bstart, Bend) ->
                 end
         end;
         false -> case (Tag =:= 83) of
-            true -> case read_cstr(Buf, Bstart, Bend) of
-                _ -> err(e);
-                _ -> case read_cstr(Buf, al_cdr(np), Bend) of
-                    _ -> err(e);
-                    _ -> case (al_cdr(vp) =:= Bend) of
-                        true -> ok({pgparamstatus, al_car(np), al_car(vp)});
-                        false -> err("protocol: trailing bytes in ParameterStatus")
-                    end;
-                    _ -> nil
-                end;
-                _ -> nil
-            end;
+            true -> let_ok(
+                (np(read_cstr(Buf, Bstart, Bend)))(vp(read_cstr(Buf, al_cdr(np), Bend))),
+                [case (al_cdr(vp) =:= Bend) of
+                    true -> ok({pgparamstatus, al_car(np), al_car(vp)});
+                    false -> err("protocol: trailing bytes in ParameterStatus")
+                end]
+            );
             false -> case (Tag =:= 75) of
                 true -> case (not (Blen =:= 8)) of
                     true -> err("protocol: BackendKeyData must be 8 bytes");
@@ -1014,35 +1057,9 @@ decode_pg_body(Tag, Buf, Bstart, Bend) ->
                             end
                     end;
                     false -> case (Tag =:= 84) of
-                        true -> case (Blen < 2) of
-                            true -> err("protocol: truncated RowDescription header");
-                            false ->
-                                Ncols = decode_i16_be(Buf, Bstart),
-                                case ((Ncols < 0) orelse (Ncols > 4096)) of
-                                    true -> err("limit: RowDescription column count out of bounds");
-                                    false ->
-                                        case decode_row_desc_cols(Buf, al_wrap((Bstart + 2)), Bend, Ncols, nil) of
-                                            _ -> err(e);
-                                            _ -> ok({pgrowdesc, cols});
-                                            _ -> nil
-                                        end
-                                end
-                        end;
+                        true -> decode_pg_counted(Blen, Buf, Bstart, Bend, "RowDescription", fun decode_row_desc_cols/5, pgrowdesc);
                         false -> case (Tag =:= 68) of
-                            true -> case (Blen < 2) of
-                                true -> err("protocol: truncated DataRow header");
-                                false ->
-                                    Ncols_1 = decode_i16_be(Buf, Bstart),
-                                    case ((Ncols_1 < 0) orelse (Ncols_1 > 4096)) of
-                                        true -> err("limit: DataRow column count out of bounds");
-                                        false ->
-                                            case decode_data_row_fields(Buf, al_wrap((Bstart + 2)), Bend, Ncols_1, nil) of
-                                                _ -> err(e);
-                                                _ -> ok({pgdatarow, fs});
-                                                _ -> nil
-                                            end
-                                    end
-                            end;
+                            true -> decode_pg_counted(Blen, Buf, Bstart, Bend, "DataRow", fun decode_data_row_fields/5, pgdatarow);
                             false -> case (Tag =:= 67) of
                                 true -> case (Bstart >= Bend) of
                                     true -> err("protocol: missing NUL terminator in Postgres string");
@@ -1062,17 +1079,9 @@ decode_pg_body(Tag, Buf, Bstart, Bend) ->
                                         false -> err("protocol: EmptyQueryResponse must be empty")
                                     end;
                                     false -> case (Tag =:= 69) of
-                                        true -> case decode_err_fields(Buf, Bstart, Bend, 0, nil) of
-                                            _ -> err(e);
-                                            _ -> ok({pgerrorresp, fs});
-                                            _ -> nil
-                                        end;
+                                        true -> let_ok((fs(decode_err_fields(Buf, Bstart, Bend, 0, nil)))(), [ok({pgerrorresp, fs})]);
                                         false -> case (Tag =:= 78) of
-                                            true -> case decode_err_fields(Buf, Bstart, Bend, 0, nil) of
-                                                _ -> err(e);
-                                                _ -> ok({pgnoticeresp, fs});
-                                                _ -> nil
-                                            end;
+                                            true -> let_ok((fs(decode_err_fields(Buf, Bstart, Bend, 0, nil)))(), [ok({pgnoticeresp, fs})]);
                                             false -> ok({pgunknown, Tag, al_sub(Buf, Bstart, Bend)})
                                         end
                                     end
@@ -1104,11 +1113,7 @@ pg_decode_msg_at(Buf, Pos) ->
                         true -> err("incomplete: awaiting Postgres message payload");
                         false -> Bstart = al_wrap((Pos + 5)),
                         Bend = al_wrap((al_wrap((Pos + 1)) + Mlen)),
-                        case decode_pg_body(Tag, Buf, Bstart, Bend) of
-                            _ -> err(e);
-                            _ -> ok(al_cons(msg, Bend));
-                            _ -> nil
-                        end
+                        let_ok((msg(decode_pg_body(Tag, Buf, Bstart, Bend)))(), [ok(al_cons(msg, Bend))])
                     end
                 end
             end
@@ -1118,11 +1123,7 @@ pg_decode_msg_at(Buf, Pos) ->
 %% Decode a single PostgreSQL backend wire message starting at offset 0.
 % -spec pg_decode_msg(string()) -> result(pgmsg(), string()).
 pg_decode_msg(Buf) ->
-    case pg_decode_msg_at(Buf, 0) of
-        _ -> err(e);
-        _ -> ok(al_car(p));
-        _ -> nil
-    end.
+    let_ok((p(pg_decode_msg_at(Buf, 0)))(), [ok(al_car(p))]).
 
 %% Find the first field value matching byte code in an ErrorResponse field list.
 % local
@@ -1651,16 +1652,7 @@ pg_query(Conn, Sql) ->
         true -> err("protocol: NUL byte in Postgres simple-query SQL");
         false -> case (al_len(Sql) > 16777211) of
             true -> err("limit: Postgres message body exceeds 16 MiB");
-            false -> drain_pg_replies(),
-            Actor = pgconn_actor(Conn),
-            Ref = fresh_ref(),
-            Wait = reply_wait_ms(Conn),
-            (Actor ! {pgreqquery, self(), Ref, Sql}),
-            receive
-                {pgqueryreply, R, Res} when (R =:= Ref) -> Res
-            after Wait ->
-                err("io: pg-query actor reply timeout")
-            end
+            false -> pg_conn_rpc(Conn, pgreqquery, Sql(), pgqueryreply, err("io: pg-query actor reply timeout"))
         end
     end.
 
@@ -1668,16 +1660,7 @@ pg_query(Conn, Sql) ->
 % !caps: (!io !actors)
 % -spec pg_close(pgconn()) -> boolean().
 pg_close(Conn) ->
-    drain_pg_replies(),
-    Actor = pgconn_actor(Conn),
-    Ref = fresh_ref(),
-    Wait = reply_wait_ms(Conn),
-    (Actor ! {pgreqclose, self(), Ref}),
-    receive
-        {pgclosereply, R, Ok} when (R =:= Ref) -> Ok
-    after Wait ->
-        nil
-    end.
+    pg_conn_rpc(Conn, pgreqclose, nil, pgclosereply, nil).
 
 %% Alien semantics helpers
 

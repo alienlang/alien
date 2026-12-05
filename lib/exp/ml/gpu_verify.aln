@@ -47,6 +47,12 @@
   (def- err ((msg str)) -> (pair sym any)
     (cons 'err msg))
 
+  ;; Guard node field reads and build the fixed shape diagnostic at expansion time.
+  (defmacro verify-arity (actual count node body)
+    `(if (not (fx= ,actual ,count))
+       (err ,(cat node " expects " (str count) " elements"))
+       ,body))
+
   ;; Returns t iff r is an ok result pair.
   (def- ok-p ((r (pair sym any))) -> bool
     (eq (car r) 'ok))
@@ -543,8 +549,7 @@
             (n (length e)))
         (cond
           ((eq tag 'e-lit)
-           (if (not (fx= n 3))
-             (err "e-lit expects 3 elements")
+           (verify-arity n 3 "e-lit"
              (let ((ty (nth 1 e))
                    (val (nth 2 e)))
                (if (not (ir/scalar-ty-p ty))
@@ -555,8 +560,7 @@
                      (ok (list ty t st))))))))
 
         ((eq tag 'e-var)
-         (if (not (fx= n 3))
-           (err "e-var expects 3 elements")
+         (verify-arity n 3 "e-var"
            (let ((ty (nth 1 e))
                  (name (nth 2 e))
                  (vtypes (verifystate-var-types st)))
@@ -572,8 +576,7 @@
                  (ok (list ty (not (has (verifystate-div-vars st) name)) st)))))))
 
         ((eq tag 'e-coord)
-         (if (not (fx= n 3))
-           (err "e-coord expects 3 elements")
+         (verify-arity n 3 "e-coord"
            (let ((ty (nth 1 e))
                  (which (nth 2 e)))
              (cond
@@ -585,8 +588,7 @@
                  (ok (list 'i32 (coord-uniform-p which) st)))))))
 
         ((eq tag 'e-slice-len)
-         (if (not (fx= n 3))
-           (err "e-slice-len expects 3 elements")
+         (verify-arity n 3 "e-slice-len"
            (let ((ty (nth 1 e))
                  (sname (nth 2 e))
                  (pmap (verifyctx-pmap ctx)))
@@ -603,8 +605,7 @@
                  (ok (list 'i64 t st)))))))
 
         ((eq tag 'e-unop)
-         (if (not (fx= n 4))
-           (err "e-unop expects 4 elements")
+         (verify-arity n 4 "e-unop"
            (let ((ty (nth 1 e))
                  (op (nth 2 e))
                  (a (nth 3 e)))
@@ -622,8 +623,7 @@
                        (ok (list ty ua st1))))))))))
 
         ((eq tag 'e-binop)
-         (if (not (fx= n 5))
-           (err "e-binop expects 5 elements")
+         (verify-arity n 5 "e-binop"
            (let ((ty (nth 1 e))
                  (op (nth 2 e))
                  (a (nth 3 e))
@@ -648,8 +648,7 @@
                            (ok (list ty (and ua ub) st2))))))))))))
 
         ((eq tag 'e-fma)
-         (if (not (fx= n 5))
-           (err "e-fma expects 5 elements")
+         (verify-arity n 5 "e-fma"
            (let ((ty (nth 1 e))
                  (a (nth 2 e))
                  (b (nth 3 e))
@@ -679,8 +678,7 @@
                                (err (cat "e-fma operand type mismatch for " (str ty)))))))))))))))
 
         ((eq tag 'e-cast)
-         (if (not (fx= n 4))
-           (err "e-cast expects 4 elements")
+         (verify-arity n 4 "e-cast"
            (let ((ty (nth 1 e))
                  (src-ty (nth 2 e))
                  (a (nth 3 e)))
@@ -704,8 +702,7 @@
                          (ok (list ty ua st1)))))))))))
 
         ((eq tag 'e-select)
-         (if (not (fx= n 5))
-           (err "e-select expects 5 elements")
+         (verify-arity n 5 "e-select"
            (let ((ty (nth 1 e))
                  (ce (nth 2 e))
                  (te (nth 3 e))
@@ -738,8 +735,7 @@
                                              (str ty)))))))))))))))))
 
         ((eq tag 'e-load-global)
-          (if (not (fx= n 4))
-            (err "e-load-global expects 4 elements")
+          (verify-arity n 4 "e-load-global"
             (let ((ty (nth 1 e))
                   (sname (nth 2 e))
                   (idx-e (nth 3 e))
@@ -784,8 +780,7 @@
                                     (ok (list ty unif st1))))))))))))))))
 
           ((eq tag 'e-load-shared)
-           (if (not (fx= n 4))
-             (err "e-load-shared expects 4 elements")
+           (verify-arity n 4 "e-load-shared"
              (let ((ty (nth 1 e))
                    (aname (nth 2 e))
                    (idx-e (nth 3 e))
@@ -822,8 +817,7 @@
            (verify-shfl ctx st tag e))
 
           ((eq tag 'e-atomic-add)
-            (if (not (fx= n 5))
-              (err "e-atomic-add expects 5 elements")
+            (verify-arity n 5 "e-atomic-add"
               (let ((ty (nth 1 e))
                     (sname (nth 2 e))
                     (idx-e (nth 3 e))
@@ -895,8 +889,7 @@
 
   ;; Verifies an s-if statement, stamps uniform-p, and joins branch states.
   (def- verify-if ((ctx VerifyCtx) (st VerifyState) (s any)) -> (pair sym any)
-    (if (not (fx= (length s) 5))
-      (err "s-if expects 5 elements")
+    (verify-arity (length s) 5 "s-if"
       (let ((cond-e (nth 1 s))
             (then-ss (nth 2 s))
             (else-ss (nth 3 s)))
@@ -1109,8 +1102,7 @@
 
   ;; Verifies an s-while statement by launching fixed-point uniformity iteration.
   (def- verify-while ((ctx VerifyCtx) (st VerifyState) (s any)) -> (pair sym any)
-    (if (not (fx= (length s) 4))
-      (err "s-while expects 4 elements")
+    (verify-arity (length s) 4 "s-while"
       (let ((cond-e (nth 1 s))
             (body-ss (nth 2 s)))
         (if (not (proper-list-p body-ss))
@@ -1178,8 +1170,7 @@
             (n (length s)))
         (cond
           ((eq tag 's-let)
-           (if (not (fx= n 4))
-             (err "s-let expects 4 elements")
+           (verify-arity n 4 "s-let"
              (let ((name (nth 1 s))
                    (ty (nth 2 s))
                    (init-e (nth 3 s)))
@@ -1234,8 +1225,7 @@
                              (ok (cons s st2))))))))))))
 
           ((eq tag 's-set)
-           (if (not (fx= n 4))
-             (err "s-set expects 4 elements")
+           (verify-arity n 4 "s-set"
              (let ((name (nth 1 s))
                    (ty (nth 2 s))
                    (val-e (nth 3 s))
@@ -1291,8 +1281,7 @@
                              (ok (cons s st2))))))))))))
 
           ((eq tag 's-store-global)
-           (if (not (fx= n 5))
-             (err "s-store-global expects 5 elements")
+           (verify-arity n 5 "s-store-global"
              (let ((sname (nth 1 s))
                    (ty (nth 2 s))
                    (idx-e (nth 3 s))
@@ -1343,8 +1332,7 @@
                                        (t (ok (cons s st2)))))))))))))))))))
 
           ((eq tag 's-store-shared)
-           (if (not (fx= n 5))
-             (err "s-store-shared expects 5 elements")
+           (verify-arity n 5 "s-store-shared"
              (let ((aname (nth 1 s))
                    (ty (nth 2 s))
                    (idx-e (nth 3 s))
@@ -1388,8 +1376,7 @@
                                          (ok (cons s st3))))))))))))))))))
 
           ((eq tag 's-atomic-add-void)
-           (if (not (fx= n 5))
-             (err "s-atomic-add-void expects 5 elements")
+           (verify-arity n 5 "s-atomic-add-void"
              (let ((sname (nth 1 s))
                    (ty (nth 2 s))
                    (idx-e (nth 3 s))
@@ -1443,8 +1430,7 @@
                                        (t (ok (cons s st2)))))))))))))))))))
 
           ((eq tag 's-cp-async)
-           (if (not (fx= n 6))
-             (err "s-cp-async expects 6 elements")
+           (verify-arity n 6 "s-cp-async"
              (let ((aname (nth 1 s))
                    (ty (nth 2 s))
                    (sidx-e (nth 3 s))

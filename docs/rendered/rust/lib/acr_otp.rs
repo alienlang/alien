@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 57 fns, 14 structs | 46 effectful]
+// [Alien pure view (rust) | 56 fns, 14 structs | 46 effectful]
 // effects: spawn=7
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -30,6 +30,17 @@ pub mod acr_otp {
     // !caps: !actors
     fn otp_demonitor(ref_: i64) -> bool {
         __acr_rt_demonitor(ref_)
+    }
+
+    /// Emit a recv-match blocking forever when neg-expr < 0 or timing out after after-expr with default-expr.
+    // macro
+    pub fn recv_match_opt(neg_expr: Val, after_expr: Val, default_expr: Val, clauses: Val) -> Val {
+        vec![
+            sym("if"),
+            vec![sym("fx<"), neg_expr, 0],
+            cons(sym("recv-match"), clauses),
+            cons(sym("recv-match"), append(clauses, vec![vec![vec![sym(":after"), after_expr], default_expr]]))
+        ]
     }
 
     /// Reply messages sent by a gen-server (or a call proxy) back to a synchronous caller.
@@ -115,50 +126,7 @@ pub mod acr_otp {
     // local
     // !caps: (!io !actors)
     fn gen_proxy_wait<Q, R, K>(srv: Pid<GenMsg<Q, R, K>>, ref_: i64, mref: i64, timeout_ms: i64) -> Option<(bool, R)> {
-        if (timeout_ms < 0) {
-            let __xar_msg = recv(); // recv-match
-            if (matches!(__xar_msg, acr_otp::GenReply::GenCallReply(..)) &&
-                (|r2, reply| (r2 == ref_))(__xar_msg.ref_, __xar_msg.val)) {
-                let r2 = __xar_msg.ref_;
-                let reply = __xar_msg.val;
-                cons(true, reply)
-            } else if ((is_pair(__xar_msg) && (head(__xar_msg) == sym("exit")) && (is_pair(tail(__xar_msg)) && (is_pair(tail(tail(__xar_msg))) && tail(tail(tail(__xar_msg))).is_none()))) &&
-                (|p| (p == srv))(head(tail(__xar_msg)))) {
-                let p = head(tail(__xar_msg));
-                None
-            } else if ((is_pair(__xar_msg) && (head(__xar_msg) == sym(":down")) && (is_pair(tail(__xar_msg)) && (is_pair(tail(tail(__xar_msg))) && (is_pair(tail(tail(tail(__xar_msg)))) && tail(tail(tail(tail(__xar_msg)))).is_none())))) &&
-                (|mr| ((mref > 0) && (mr == mref)))(head(tail(__xar_msg)))) {
-                let mr = head(tail(__xar_msg));
-                None
-            } else {
-                None
-            }
-        } else {
-            let __xar_msg = recv_timeout(timeout_ms); // recv-match
-            match __xar_msg {
-                None => {
-                    None
-                }
-                Some(__xar_m) => {
-                    if (matches!(__xar_m, acr_otp::GenReply::GenCallReply(..)) &&
-                        (|r2, reply| (r2 == ref_))(__xar_m.ref_, __xar_m.val)) {
-                        let r2 = __xar_m.ref_;
-                        let reply = __xar_m.val;
-                        cons(true, reply)
-                    } else if ((is_pair(__xar_m) && (head(__xar_m) == sym("exit")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) &&
-                        (|p| (p == srv))(head(tail(__xar_m)))) {
-                        let p = head(tail(__xar_m));
-                        None
-                    } else if ((is_pair(__xar_m) && (head(__xar_m) == sym(":down")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && (is_pair(tail(tail(tail(__xar_m)))) && tail(tail(tail(tail(__xar_m)))).is_none())))) &&
-                        (|mr| ((mref > 0) && (mr == mref)))(head(tail(__xar_m)))) {
-                        let mr = head(tail(__xar_m));
-                        None
-                    } else {
-                        None
-                    }
-                }
-            }
-        }
+        recv_match_opt(timeout_ms, timeout_ms, None, (acr_otp::GenReply::GenCallReply(r2, reply))(_when, (r2 == ref_), cons(true, reply)), (vec![sym("exit"), p, _wild])(_when, (p == srv), None), (vec![sym(":down"), mr, _wild, _wild])(_when, ((mref > 0) && (mr == mref)), None))
     }
 
     /// One-shot call proxy: watches srv through a removable link (or a cancellable remote monitor),
@@ -225,36 +193,7 @@ pub mod acr_otp {
             }),
             None
         );
-        if (timeout_ms < 0) {
-            let __xar_msg = recv(); // recv-match
-            match __xar_msg {
-                acr_otp::GenReply::GenCallReply(r2, reply) if (r2 == ref_) => {
-                    reply
-                }
-                acr_otp::GenReply::GenCallFailed(r2) if (r2 == ref_) => {
-                    None
-                }
-                _ => None
-            }
-        } else {
-            let __xar_msg = recv_timeout(al_wrap((timeout_ms + 2000))); // recv-match
-            match __xar_msg {
-                None => {
-                    None
-                }
-                Some(__xar_m) => {
-                    match __xar_m {
-                        acr_otp::GenReply::GenCallReply(r2, reply) if (r2 == ref_) => {
-                            reply
-                        }
-                        acr_otp::GenReply::GenCallFailed(r2) if (r2 == ref_) => {
-                            None
-                        }
-                        _ => None
-                    }
-                }
-            }
-        }
+        recv_match_opt(timeout_ms, al_wrap((timeout_ms + 2000)), None, (acr_otp::GenReply::GenCallReply(r2, reply))(_when, (r2 == ref_), reply), acr_otp::GenReply::GenCallFailed(r2)(_when, (r2 == ref_), None))
     }
 
     /// Asynchronous fire-and-forget cast to a gen-server.
@@ -618,96 +557,56 @@ pub mod acr_otp {
         }
     }
 
+    /// Emit a synchronous dynamic-supervisor RPC: flush stale replies, send msg-ctor, match reply-ctor on ref.
+    // macro
+    pub fn dsup_rpc(sup_pid: Val, msg_ctor: Val, msg_args: Val, reply_ctor: Val, has_val: Val) -> Val {
+        let reply_pat = if al_truthy(has_val) {
+            vec![reply_ctor, sym("r2"), sym("val")]
+        } else {
+            vec![reply_ctor, sym("r2")]
+        };
+        let reply_res = (if al_truthy(has_val) { sym("val") } else { true });
+        vec![
+            sym("progn"),
+            vec![sym("dsup-flush-stale")],
+            vec![
+                sym("let*"),
+                vec![
+                    vec![vec![sym("me"), vec![sym("pid"), vec![sym("dynsupreply"), sym("m")]]], vec![sym("self")]],
+                    vec![sym("ref"), vec![sym("sys-time-ns")]]
+                ],
+                vec![sym("send"), sup_pid, cons(msg_ctor, cons(sym("ref"), cons(sym("me"), msg_args)))],
+                vec![
+                    sym("recv-match"),
+                    vec![reply_pat, sym(":when"), vec![sym("fx="), sym("r2"), sym("ref")], reply_res],
+                    vec![vec![sym(":after"), 10000], None]
+                ]
+            ]
+        ]
+    }
+
     /// Request the dynamic supervisor to start a new child by id; nil if the id is taken or still dying.
     // !caps: (!io !actors)
     pub fn dyn_sup_start_child<M>(sup_pid: Pid<DynSupCmd<M>>, id: Symbol) -> Option<Pid<M>> {
-        dsup_flush_stale();
-        let me: Pid<DynSupReply<M>> = self_();
-        let ref_ = sys_time_ns();
-        send(sup_pid, acr_otp::DynSupCmd::DynSupStartChild(ref_, me, id));
-        let __xar_msg = recv_timeout(10000); // recv-match
-        match __xar_msg {
-            None => {
-                None
-            }
-            Some(__xar_m) => {
-                match __xar_m {
-                    acr_otp::DynSupReply::DynSupStarted(r2, cpid) if (r2 == ref_) => {
-                        cpid
-                    }
-                    _ => None
-                }
-            }
-        }
+        dsup_rpc(sup_pid, dynsupstartchild, id(), dynsupstarted, true)
     }
 
     /// Terminate a child by id; t only when its death was confirmed, nil if unknown or not yet dead.
     // !caps: (!io !actors)
     pub fn dyn_sup_terminate_child<M>(sup_pid: Pid<DynSupCmd<M>>, id: Symbol) -> bool {
-        dsup_flush_stale();
-        let me: Pid<DynSupReply<M>> = self_();
-        let ref_ = sys_time_ns();
-        send(sup_pid, acr_otp::DynSupCmd::DynSupTermChild(ref_, me, id));
-        let __xar_msg = recv_timeout(10000); // recv-match
-        match __xar_msg {
-            None => {
-                None
-            }
-            Some(__xar_m) => {
-                match __xar_m {
-                    acr_otp::DynSupReply::DynSupTermed(r2, ok) if (r2 == ref_) => {
-                        ok
-                    }
-                    _ => None
-                }
-            }
-        }
+        dsup_rpc(sup_pid, dynsuptermchild, id(), dynsuptermed, true)
     }
 
     /// Query the dynamic supervisor for the current list of children as (list (pair sym pid)).
     // !caps: (!io !actors)
     pub fn dyn_sup_which_children<M>(sup_pid: Pid<DynSupCmd<M>>) -> Vec<(Symbol, Pid<M>)> {
-        dsup_flush_stale();
-        let me: Pid<DynSupReply<M>> = self_();
-        let ref_ = sys_time_ns();
-        send(sup_pid, acr_otp::DynSupCmd::DynSupWhichChildren(ref_, me));
-        let __xar_msg = recv_timeout(10000); // recv-match
-        match __xar_msg {
-            None => {
-                None
-            }
-            Some(__xar_m) => {
-                match __xar_m {
-                    acr_otp::DynSupReply::DynSupChildren(r2, result) if (r2 == ref_) => {
-                        result
-                    }
-                    _ => None
-                }
-            }
-        }
+        dsup_rpc(sup_pid, dynsupwhichchildren, None, dynsupchildren, true)
     }
 
     /// Cleanly stop the dynamic supervisor, killing all children concurrently (5 s shared deadline).
     // !caps: (!io !actors)
     pub fn dyn_sup_stop<M>(sup_pid: Pid<DynSupCmd<M>>) -> bool {
-        dsup_flush_stale();
-        let me: Pid<DynSupReply<M>> = self_();
-        let ref_ = sys_time_ns();
-        send(sup_pid, acr_otp::DynSupCmd::DynSupStop(ref_, me));
-        let __xar_msg = recv_timeout(10000); // recv-match
-        match __xar_msg {
-            None => {
-                None
-            }
-            Some(__xar_m) => {
-                match __xar_m {
-                    acr_otp::DynSupReply::DynSupStopped(r2) if (r2 == ref_) => {
-                        true
-                    }
-                    _ => None
-                }
-            }
-        }
+        dsup_rpc(sup_pid, dynsupstop, None, dynsupstopped, None)
     }
 
     /// Reply messages sent from a task pool back to a submitter (TpFull: queue at max-pending).
@@ -768,6 +667,43 @@ pub mod acr_otp {
 
     pub fn make_tpstate<A, R>(idle: Vec<Pid<TpWorkerCmd<A, R>>>, all: Vec<Pid<TpWorkerCmd<A, R>>>, busy: HashMap<Pid<TpWorkerCmd<A, R>>, TpInFlight<R>>, front: Vec<TpPending<A, R>>, back: Vec<TpPending<A, R>>, npend: i64, max_pend: i64) -> TpState<A, R> {
         TpState { idle, all, busy, front, back, npend, max_pend }
+    }
+
+    /// Emit a make-tpstate expression replacing only the specified (:field expr) pairs on st.
+    // macro
+    pub fn upd_tpstate(st: Val, updates: Val) -> Val {
+        let sv = (if symbolp(st) { st } else { sym("__tp_st") });
+        let fields = vec![
+            cons(sym(":idle"), sym("tpstate-idle")),
+            cons(sym(":all"), sym("tpstate-all")),
+            cons(sym(":busy"), sym("tpstate-busy")),
+            cons(sym(":front"), sym("tpstate-front")),
+            cons(sym(":back"), sym("tpstate-back")),
+            cons(sym(":npend"), sym("tpstate-npend")),
+            cons(sym(":max-pend"), sym("tpstate-max-pend"))
+        ];
+        let find_upd = (|self_, f, acc_fn, us| {
+            if us.is_none() {
+                vec![acc_fn, sv]
+            } else if al_eq(head(head(us)), f) {
+                head(tail(head(us)))
+            } else {
+                self_(self_, f, acc_fn, tail(us))
+            }
+        });
+        let args = (|self_, fs, acc| {
+            if fs.is_none() {
+                reverse(acc)
+            } else {
+                self_(self_, tail(fs), cons(find_upd(find_upd, head(head(fs)), tail(head(fs)), updates), acc))
+            }
+        });
+        let form = cons(sym("make-tpstate"), args(args, fields, None));
+        if symbolp(st) {
+            form
+        } else {
+            vec![sym("let"), vec![vec![sv, st]], form]
+        }
     }
 
     /// Worker actor loop: executes captured worker-fn on submitted args and reports results to the pool.
@@ -855,20 +791,6 @@ pub mod acr_otp {
         }
     }
 
-    /// Copy a pool state with replaced queue fields.
-    // local
-    fn tp_with_queue<A, R>(st: TpState<A, R>, front: Vec<TpPending<A, R>>, back: Vec<TpPending<A, R>>, npend: i64) -> TpState<A, R> {
-        make_tpstate(
-            tpstate_idle(st),
-            tpstate_all(st),
-            tpstate_busy(st),
-            front,
-            back,
-            npend,
-            tpstate_max_pend(st)
-        )
-    }
-
     /// Pop the next pending task whose caller has not given up, dropping expired ones; returns
     /// (pair task-or-nil state).
     // local
@@ -879,11 +801,11 @@ pub mod acr_otp {
         if (front.is_none() && back.is_none()) {
             cons(None, st)
         } else if front.is_none() {
-            tp_pop_live(tp_with_queue(st, reverse(back), None, tpstate_npend(st)))
+            tp_pop_live(upd_tpstate(st, _front(reverse(back)), _back(None)))
         } else {
             let task = head(front);
             let dl = tppending_deadline(task);
-            let st1 = tp_with_queue(st, tail(front), back, al_wrap((tpstate_npend(st) - 1)));
+            let st1 = upd_tpstate(st, _front(tail(front)), _npend(al_wrap((tpstate_npend(st) - 1))));
             if ((dl > 0) && (sys_time_ns() > dl)) {
                 tp_pop_live(st1)
             } else {
@@ -900,29 +822,13 @@ pub mod acr_otp {
         let task = head(popped);
         let st1 = tail(popped);
         if task.is_none() {
-            make_tpstate(
-                cons(w, tpstate_idle(st1)),
-                tpstate_all(st1),
-                tpstate_busy(st1),
-                tpstate_front(st1),
-                tpstate_back(st1),
-                tpstate_npend(st1),
-                tpstate_max_pend(st1)
-            )
+            upd_tpstate(st1, _idle(cons(w, tpstate_idle(st1))))
         } else {
             send(
                 w,
                 acr_otp::TpWorkerCmd::TpRunTask(tppending_ref(task), tppending_caller(task), tppending_arg(task))
             );
-            make_tpstate(
-                tpstate_idle(st1),
-                tpstate_all(st1),
-                map_put(tpstate_busy(st1), w, make_tpinflight(tppending_ref(task), tppending_caller(task))),
-                tpstate_front(st1),
-                tpstate_back(st1),
-                tpstate_npend(st1),
-                tpstate_max_pend(st1)
-            )
+            upd_tpstate(st1, _busy(map_put(tpstate_busy(st1), w, make_tpinflight(tppending_ref(task), tppending_caller(task)))))
         }
     }
 
@@ -967,20 +873,12 @@ pub mod acr_otp {
             if (!idle.is_none()) {
                 let w = head(idle);
                 send(w, acr_otp::TpWorkerCmd::TpRunTask(ref_, caller, arg));
-                tp_pool_loop(pool_self, worker_fn, make_tpstate(
-                    tail(idle),
-                    tpstate_all(st),
-                    map_put(busy, w, make_tpinflight(ref_, caller)),
-                    tpstate_front(st),
-                    tpstate_back(st),
-                    tpstate_npend(st),
-                    tpstate_max_pend(st)
-                ))
+                tp_pool_loop(pool_self, worker_fn, upd_tpstate(st, _idle(tail(idle)), _busy(map_put(busy, w, make_tpinflight(ref_, caller)))))
             } else if (tpstate_npend(st) >= tpstate_max_pend(st)) {
                 send(caller, acr_otp::TaskPoolReply::TpFull(ref_));
                 tp_pool_loop(pool_self, worker_fn, st)
             } else {
-                tp_pool_loop(pool_self, worker_fn, tp_with_queue(st, tpstate_front(st), cons(make_tppending(ref_, caller, arg, dl), tpstate_back(st)), al_wrap((tpstate_npend(st) + 1))))
+                tp_pool_loop(pool_self, worker_fn, upd_tpstate(st, _back(cons(make_tppending(ref_, caller, arg, dl), tpstate_back(st))), _npend(al_wrap((tpstate_npend(st) + 1)))))
             }
         } else if matches!(__xar_msg, acr_otp::TaskPoolCmd::TpDone(..)) {
             let ref_ = __xar_msg.ref_;
@@ -991,15 +889,7 @@ pub mod acr_otp {
                 (tpinflight_ref(busy.get(worker_pid)) == ref_) &&
                 (tpinflight_caller(busy.get(worker_pid)) == caller)) {
                 send(caller, acr_otp::TaskPoolReply::TpResult(ref_, result));
-                tp_pool_loop(pool_self, worker_fn, tp_assign(make_tpstate(
-                    idle,
-                    tpstate_all(st),
-                    map_del(busy, worker_pid),
-                    tpstate_front(st),
-                    tpstate_back(st),
-                    tpstate_npend(st),
-                    tpstate_max_pend(st)
-                ), worker_pid))
+                tp_pool_loop(pool_self, worker_fn, tp_assign(upd_tpstate(st, _busy(map_del(busy, worker_pid))), worker_pid))
             } else {
                 tp_pool_loop(pool_self, worker_fn, st)
             }
@@ -1018,15 +908,7 @@ pub mod acr_otp {
                 let idle1 = tp_remove_worker(idle, dead_w, None);
                 let all1 = tp_remove_worker(tpstate_all(st), dead_w, None);
                 let new_w = tp_spawn_worker(pool_self, worker_fn);
-                tp_pool_loop(pool_self, worker_fn, tp_assign(make_tpstate(
-                    idle1,
-                    cons(new_w, all1),
-                    busy1,
-                    tpstate_front(st),
-                    tpstate_back(st),
-                    tpstate_npend(st),
-                    tpstate_max_pend(st)
-                ), new_w))
+                tp_pool_loop(pool_self, worker_fn, tp_assign(upd_tpstate(st, _idle(idle1), _all(cons(new_w, all1)), _busy(busy1)), new_w))
             } else {
                 tp_pool_loop(pool_self, worker_fn, st)
             }
@@ -1098,42 +980,7 @@ pub mod acr_otp {
         let ref_ = sys_time_ns();
         let dl = (if (timeout_ms < 0) { 0 } else { al_wrap((ref_ + al_wrap((timeout_ms * 1000000)))) });
         send(pool, acr_otp::TaskPoolCmd::TpSubmit(ref_, me, arg, dl));
-        if (timeout_ms < 0) {
-            let __xar_msg = recv(); // recv-match
-            match __xar_msg {
-                acr_otp::TaskPoolReply::TpResult(r2, result) if (r2 == ref_) => {
-                    result
-                }
-                acr_otp::TaskPoolReply::TpError(r2) if (r2 == ref_) => {
-                    None
-                }
-                acr_otp::TaskPoolReply::TpFull(r2) if (r2 == ref_) => {
-                    None
-                }
-                _ => None
-            }
-        } else {
-            let __xar_msg = recv_timeout(timeout_ms); // recv-match
-            match __xar_msg {
-                None => {
-                    None
-                }
-                Some(__xar_m) => {
-                    match __xar_m {
-                        acr_otp::TaskPoolReply::TpResult(r2, result) if (r2 == ref_) => {
-                            result
-                        }
-                        acr_otp::TaskPoolReply::TpError(r2) if (r2 == ref_) => {
-                            None
-                        }
-                        acr_otp::TaskPoolReply::TpFull(r2) if (r2 == ref_) => {
-                            None
-                        }
-                        _ => None
-                    }
-                }
-            }
-        }
+        recv_match_opt(timeout_ms, timeout_ms, None, (acr_otp::TaskPoolReply::TpResult(r2, result))(_when, (r2 == ref_), result), acr_otp::TaskPoolReply::TpError(r2)(_when, (r2 == ref_), None), acr_otp::TaskPoolReply::TpFull(r2)(_when, (r2 == ref_), None))
     }
 
     /// Stop the task pool: queued and in-flight callers get TpError, then all workers stop.

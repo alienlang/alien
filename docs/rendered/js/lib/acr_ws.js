@@ -52,10 +52,6 @@ function al_vec_ref(v, i) { // negative i counts from the end; out of range is a
   if (k < 0 || k >= v.length) throw new Error("Index out of bounds");
   return (v instanceof Uint8Array || v instanceof Int32Array) ? BigInt(v[k]) : v[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
-function al_map_get_or(m, k, d) { // preserves nil values when key is present
-  if (!(m instanceof Map)) throw new TypeError("map-get-or: expected map");
-  return m.has(k) ? m.get(k) : d;
-}
 function al_int(x) { // int: integers unchanged, f64 truncated toward zero, strings parsed leniently (leading space/tab/CR/LF skipped; "12abc" -> 12, "abc" -> 0)
   if (typeof x === "bigint") return x;
   if (typeof x === "number") { if (!Number.isFinite(x)) throw new RangeError("int of a non-finite float"); return BigInt(Math.trunc(x)); }
@@ -143,12 +139,6 @@ class AcrWs__WsServer {
     Object.freeze(this);
   }
 }
-
-/** Control messages accepted by a lib/acr_supervisor.aln supervisor handle. */
-/** @typedef {sup.Supctl} AcrWs__WsSupCmd */
-
-/** Notices a supervisor sends back to a reply-to handle, for example (list 'sup-stopped supervisor). */
-/** @typedef {sup.Supnotice} AcrWs__WsSupNotice */
 
 /** Replies an actor owning a WsConn receives from the connection's dedicated writer and reader actors. */
 /** @typedef {(AcrWs__WsWriterReply | AcrWs__WsReaderReply)} AcrWs__WsConnReply */
@@ -1850,6 +1840,54 @@ function acr_ws__wsValidHostP(host) {
   return ((al_len(trimmed) > 0n) ? (al_equal(trimmed, host) ? acr_ws__wireAtomP(trimmed) : null) : null);
 }
 
+/**
+ * Bind path and hdrs from a parsed HTTP/1.1 Upgrade request head (hdrs is nil unless the request line and
+ * framing are valid), then evaluate body. Shared by the plain-TCP and TLS server upgrades.
+ */
+// macro
+function acr_ws__wsWithReqHead(block, path, hdrs, body) {
+  return [sym("let*"), [[sym("blen"), [sym("len"), block]], [sym("first-crlf"), [sym("string-find"), block, "\r\n", 0n]], [sym("rline"), [sym("if"), [sym("fx>="), sym("first-crlf"), 0n], [sym("sub"), block, 0n, sym("first-crlf")], block]], [sym("hdr-start"), [sym("if"), [sym("fx>="), sym("first-crlf"), 0n], [sym("fx+"), sym("first-crlf"), 2n], sym("blen")]], [path, [sym("if"), [sym("head-framing-ok-p"), block], [sym("parse-ws-req-line"), sym("rline")], null]], [hdrs, [sym("if"), [sym("null"), path], null, [sym("parse-headers-loop"), block, sym("hdr-start"), sym("blen"), [sym("map")]]]]], body];
+}
+
+/**
+ * Bind hdrs from a parsed HTTP/1.1 101 response head (nil unless status line and framing are valid), then
+ * evaluate body. Shared by the plain-TCP and TLS clients.
+ */
+// macro
+function acr_ws__wsWithRespHead(block, hdrs, body) {
+  return [sym("let*"), [[sym("blen"), [sym("len"), block]], [sym("first-crlf"), [sym("string-find"), block, "\r\n", 0n]], [sym("sline"), [sym("if"), [sym("fx>="), sym("first-crlf"), 0n], [sym("sub"), block, 0n, sym("first-crlf")], block]], [sym("hdr-start"), [sym("if"), [sym("fx>="), sym("first-crlf"), 0n], [sym("fx+"), sym("first-crlf"), 2n], sym("blen")]], [hdrs, [sym("if"), [sym("and"), [sym("head-framing-ok-p"), block], [sym("ws-status-101-p"), sym("sline")]], [sym("parse-headers-loop"), block, sym("hdr-start"), sym("blen"), [sym("map")]], null]]], body];
+}
+
+/**
+ * Validate the Upgrade request in order: request line, version, then headers.
+ * Run the matching rejection and return nil, or run the success form.
+ */
+// macro
+function acr_ws__wsUpgradeDispatch(path, hdrs, badReq, badVer, badHdrs, ok) {
+  return [sym("cond"), [[sym("or"), [sym("null"), path], [sym("null"), hdrs]], badReq, null], [[sym("not"), [sym("equal"), [sym("get-or"), hdrs, "sec-websocket-version", ""], "13"]], badVer, null], [[sym("not"), [sym("and"), [sym("ws-valid-host-p"), [sym("get-or"), hdrs, "host", ""]], [sym("header-has-token-ci"), [sym("get-or"), hdrs, "upgrade", ""], "websocket"], [sym("header-has-token-ci"), [sym("get-or"), hdrs, "connection", ""], "upgrade"], [sym("ws-valid-client-key-p"), [sym("get-or"), hdrs, "sec-websocket-key", ""]]]], badHdrs, null], [true, ok]];
+}
+
+/** The 101 Switching Protocols response wire text carrying the computed accept value. */
+// macro
+function acr_ws__ws101Wire(accept) {
+  return [sym("cat"), "HTTP/1.1 101 Switching Protocols\r\n", "Upgrade: websocket\r\n", "Connection: Upgrade\r\n", "Sec-WebSocket-Accept: ", accept, "\r\n\r\n"];
+}
+
+/** The client Upgrade request for host:port at req-path with key ws-key. */
+// macro
+function acr_ws__wsClientReqWire(reqPath, host, port, wsKey) {
+  return [sym("cat"), "GET ", reqPath, " HTTP/1.1\r\n", "Host: ", host, ":", [sym("str"), port], "\r\n", "Upgrade: websocket\r\n", "Connection: Upgrade\r\n", "Sec-WebSocket-Key: ", wsKey, "\r\n", "Sec-WebSocket-Version: 13\r\n\r\n"];
+}
+
+/**
+ * t when the parsed 101 response hdrs is non-nil, upgrades to websocket, offers neither a subprotocol nor
+ * an extension (the client offered none), and carries the exact expected Sec-WebSocket-Accept.
+ */
+// macro
+function acr_ws__wsClientRespOkP(hdrs, expectedAccept) {
+  return [sym("and"), [sym("not"), [sym("null"), hdrs]], [sym("header-has-token-ci"), [sym("get-or"), hdrs, "upgrade", ""], "websocket"], [sym("header-has-token-ci"), [sym("get-or"), hdrs, "connection", ""], "upgrade"], [sym("not"), [sym("has"), hdrs, "sec-websocket-protocol"]], [sym("not"), [sym("has"), hdrs, "sec-websocket-extensions"]], [sym("bytes-ct-eq"), [sym("get-or"), hdrs, "sec-websocket-accept", ""], expectedAccept]];
+}
+
 /** Internal HTTP/1.1 Upgrade handshake allowing server connections to bind reader/writer lifetime to owner. */
 // local
 /** @param {bigint} fd @param {AcrWs__WsOpts} opts @param {(Pid<AcrWs__WsConnReply> | null)} owner @caps (!io !fs-ro !actors) @returns {(AcrWs__WsConn | null)} */
@@ -1863,33 +1901,15 @@ function acr_ws__wsUpgradeImpl(fd, opts, owner) {
   if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrWs__WsHdrOk")) {
     const block = __xar_m.block;
     const rest = __xar_m.rest;
-    const blen = al_len(block);
-    const firstCrlf = stringFind(block, "\r\n", 0n);
-    const rline = ((firstCrlf >= 0n) ? al_sub(block, 0n, firstCrlf) : block);
-    const hdrStart = ((firstCrlf >= 0n) ? al_wrap((firstCrlf + 2n)) : blen);
-    const path = (al_truthy(acr_ws__headFramingOkP(block)) ? acr_ws__parseWsReqLine(rline) : null);
-    const hdrs = ((path === null) ? null : acr_ws__parseHeadersLoop(block, hdrStart, blen, new Map()));
-    if (((path === null) || (hdrs === null))) {
-      acr_ws__sendUpgradeReject(fd, "HTTP/1.1 400 Bad Request\r\n", "Bad WebSocket Upgrade Request", wrTmo);
-      return null;
-    } else if ((!(al_equal(al_map_get_or(hdrs, "sec-websocket-version", ""), "13")))) {
-      acr_ws__sendUpgradeReject(fd, "HTTP/1.1 426 Upgrade Required\r\nSec-WebSocket-Version: 13\r\n", "Unsupported WebSocket Version", wrTmo);
-      return null;
-    } else if ((!(al_truthy(acr_ws__wsValidHostP(al_map_get_or(hdrs, "host", ""))) &&
-      al_truthy(acr_ws__headerHasTokenCi(al_map_get_or(hdrs, "upgrade", ""), "websocket")) &&
-      al_truthy(acr_ws__headerHasTokenCi(al_map_get_or(hdrs, "connection", ""), "upgrade")) &&
-      al_truthy(acr_ws__wsValidClientKeyP(al_map_get_or(hdrs, "sec-websocket-key", "")))))) {
-      acr_ws__sendUpgradeReject(fd, "HTTP/1.1 400 Bad Request\r\n", "Missing or Invalid WebSocket Headers", wrTmo);
-      return null;
-    } else {
+    return acr_ws__wsWithReqHead(block, path, hdrs, acr_ws__wsUpgradeDispatch(path, hdrs, acr_ws__sendUpgradeReject(fd, "HTTP/1.1 400 Bad Request\r\n", "Bad WebSocket Upgrade Request", wrTmo), acr_ws__sendUpgradeReject(fd, "HTTP/1.1 426 Upgrade Required\r\nSec-WebSocket-Version: 13\r\n", "Unsupported WebSocket Version", wrTmo), acr_ws__sendUpgradeReject(fd, "HTTP/1.1 400 Bad Request\r\n", "Missing or Invalid WebSocket Headers", wrTmo), (() => {
       const accept = acr_ws__acrWsAcceptKey(hdrs.get("sec-websocket-key"));
-      const resp = ("HTTP/1.1 101 Switching Protocols\r\n" + "Upgrade: websocket\r\n" + "Connection: Upgrade\r\n" + "Sec-WebSocket-Accept: " + accept + "\r\n\r\n");
+      const resp = acr_ws__ws101Wire(accept);
       if ((!(al_truthy(acr_ws__tcpWriteAll(fd, resp, wrTmo))))) {
         return null;
       } else {
         return acr_ws__wsMakeConn(fd, null, opts, rest, path, hdrs, owner);
       }
-    }
+    })()));
   }
   return null;
 }
@@ -1941,7 +1961,7 @@ function acr_ws__acrWsConnectOpts(host, port, path, opts) {
       const nonce16 = acr_ws__acrWsRandBytes(16n);
       const wsKey = acr_ws__acrWsBase64Encode(nonce16);
       const expectedAccept = acr_ws__acrWsAcceptKey(wsKey);
-      const req = ("GET " + reqPath + " HTTP/1.1\r\n" + "Host: " + host + ":" + al_str(port) + "\r\n" + "Upgrade: websocket\r\n" + "Connection: Upgrade\r\n" + "Sec-WebSocket-Key: " + wsKey + "\r\n" + "Sec-WebSocket-Version: 13\r\n\r\n");
+      const req = acr_ws__wsClientReqWire(reqPath, host, port, wsKey);
       if ((!(al_truthy(acr_ws__tcpWriteAll(fd, req, wrTmo))))) {
         net.acrTcpClose(fd);
         return null;
@@ -1954,26 +1974,14 @@ function acr_ws__acrWsConnectOpts(host, port, path, opts) {
         if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrWs__WsHdrOk")) {
           const block = __xar_m.block;
           const rest = __xar_m.rest;
-          const blen = al_len(block);
-          const firstCrlf = stringFind(block, "\r\n", 0n);
-          const sline = ((firstCrlf >= 0n) ? al_sub(block, 0n, firstCrlf) : block);
-          const hdrStart = ((firstCrlf >= 0n) ? al_wrap((firstCrlf + 2n)) : blen);
-          const hdrs = (
-            (al_truthy(acr_ws__headFramingOkP(block)) && al_truthy(acr_ws__wsStatus101P(sline)))
-              ? acr_ws__parseHeadersLoop(block, hdrStart, blen, new Map())
-              : null
-          );
-          if (((!(hdrs === null)) &&
-            al_truthy(acr_ws__headerHasTokenCi(al_map_get_or(hdrs, "upgrade", ""), "websocket")) &&
-            al_truthy(acr_ws__headerHasTokenCi(al_map_get_or(hdrs, "connection", ""), "upgrade")) &&
-            (!hdrs.has("sec-websocket-protocol")) &&
-            (!hdrs.has("sec-websocket-extensions")) &&
-            al_truthy(acr_ws__bytesCtEq(al_map_get_or(hdrs, "sec-websocket-accept", ""), expectedAccept)))) {
-            return acr_ws__wsMakeConn(fd, true, opts, rest, reqPath, hdrs, null);
-          } else {
-            net.acrTcpClose(fd);
-            return null;
-          }
+          return acr_ws__wsWithRespHead(block, hdrs, (
+            al_truthy(acr_ws__wsClientRespOkP(hdrs, expectedAccept))
+              ? acr_ws__wsMakeConn(fd, true, opts, rest, reqPath, hdrs, null)
+              : (() => {
+                net.acrTcpClose(fd);
+                return null;
+              })()
+          ));
         }
         return null;
       }
@@ -2507,48 +2515,24 @@ function acr_ws__wsAcceptLoop(lfd, reaper, pollMs) {
   return acr_ws__wsAcceptLoop(lfd, reaper, pollMs);
 }
 
+/**
+ * Open the shared WS/WSS TCP listener and supervise the accept loop feeding its reaper.
+ * Return the server handle, or nil if the port cannot be bound.
+ */
+// macro
+function acr_ws__wsServeListener(port, opts, child, reaperExpr) {
+  return [sym("let"), [[sym("lp"), [sym("net/acr-tcp-listen-opt"), port]]], [sym("if"), [sym("null"), sym("lp")], null, [sym("let*"), [[sym("lfd"), [sym("car"), sym("lp")]], [sym("bound-port"), [sym("cdr"), sym("lp")]], [sym("poll-ms"), [sym("wsopts-accept-poll-ms"), opts]], [sym("reaper"), reaperExpr], [sym("specs"), [sym("list"), [sym("sup/acr-child-spec"), child, [sym("lambda"), null, [sym("ws-accept-loop"), sym("lfd"), sym("reaper"), sym("poll-ms")]]]]], [[sym("sup-pid"), [sym("pid"), sym("sup/supctl")]], [sym("sup/start-supervisor-typed-opts"), [sym("quote"), sym("one-for-one")], sym("specs"), 100n, 60n]], [sym("_ready"), [sym("recv-match"), [[sym("list"), [sym("quote"), sym("sup-ready")], sym("p"), sym("_")], sym(":when"), [sym("equal"), sym("p"), sym("sup-pid")], [sym("quote"), sym("ok")]], [[sym(":after"), 5000n], [sym("quote"), sym("timeout")]]]]], [sym("make-wsserver"), sym("lfd"), sym("bound-port"), sym("sup-pid"), sym("reaper")]]]];
+}
+
 /** Start a supervised green-actor WebSocket server on port (0 = ephemeral) with custom WsOpts. */
 /** @template R @param {bigint} port @param {((a0: AcrWs__WsConn) => R)} handler @param {AcrWs__WsOpts} opts @caps (!io !fs-ro !actors !e) @returns {(AcrWs__WsServer | null)} */
 function acr_ws__acrWsServeOpts(port, handler, opts) {
-  const lp = net.acrTcpListenOpt(port);
-  if ((lp === null)) {
-    return null;
-  } else {
-    const lfd = head(lp);
-    const boundPort = tail(lp);
-    const pollMs = acr_ws__wsoptsAcceptPollMs(opts);
-    const reaper = spawn(
-      (() => {
-        return acr_ws__wsReaperLoop(handler, opts, self(), new Map());
-      }),
-      null
-    );
-    const specs = [
-      sup.acrChildSpec(
-        sym("ws-listener"),
-        (() => {
-          return acr_ws__wsAcceptLoop(lfd, reaper, pollMs);
-        })
-      )
-    ];
-    const supPid = sup.startSupervisorTypedOpts(sym("one-for-one"), specs, 100n, 60n);
-    const _ready = (() => {
-      const __xar_msg = recvTimeout(5000n); // recv-match
-      if (__xar_msg === null) {
-        return sym("timeout");
-      } else {
-        const __xar_m = __xar_msg[1];
-        if ((isPair(__xar_m) && (head(__xar_m) === sym("sup-ready")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
-          const p = head(tail(__xar_m));
-          if (al_equal(p, supPid)) {
-            return sym("ok");
-          }
-        }
-        return null;
-      }
-    })();
-    return acr_ws__makeWsserver(lfd, boundPort, supPid, reaper);
-  }
+  return acr_ws__wsServeListener(port, opts, sym("ws-listener"), spawn(
+    (() => {
+      return acr_ws__wsReaperLoop(handler, opts, self(), new Map());
+    }),
+    null
+  ));
 }
 
 /** Start a supervised green-actor WebSocket server on port (0 = ephemeral) with default WsOpts. */
@@ -2877,25 +2861,53 @@ function acr_ws__wssRdInit(leftover) {
   return acr_ws__makeWssrd(leftover, 0n, null, 0n, 2n, 0n, 0n, null, 0n, null, null, null, null);
 }
 
+/**
+ * Copy a WssRd, replacing the named fields: (wssrd-copy st buf expr off expr ...). Every other field is
+ * read from st through its accessor, in declaration order.
+ */
+// macro
+function acr_ws__wssrdCopy(st, ...kvs) {
+  const defaults = [
+    cons(sym("buf"), [sym("wssrd-buf"), st]),
+    cons(sym("off"), [sym("wssrd-off"), st]),
+    cons(sym("pend"), [sym("wssrd-pend"), st]),
+    cons(sym("pend-len"), [sym("wssrd-pend-len"), st]),
+    cons(sym("need"), [sym("wssrd-need"), st]),
+    cons(sym("frag-op"), [sym("wssrd-frag-op"), st]),
+    cons(sym("frag-len"), [sym("wssrd-frag-len"), st]),
+    cons(sym("frag-parts"), [sym("wssrd-frag-parts"), st]),
+    cons(sym("frag-count"), [sym("wssrd-frag-count"), st]),
+    cons(sym("eof"), [sym("wssrd-eof"), st]),
+    cons(sym("closed"), [sym("wssrd-closed"), st]),
+    cons(sym("pong-out"), [sym("wssrd-pong-out"), st]),
+    cons(sym("pong-pend"), [sym("wssrd-pong-pend"), st])
+  ];
+  const find = ((self, k, xs) => {
+    if ((xs === null)) {
+      return null;
+    } else if (al_eq(head(xs), k)) {
+      return xs;
+    } else {
+      return self(self, k, tail(tail(xs)));
+    }
+  });
+  const fill = ((self, fields) => {
+    if ((fields === null)) {
+      return null;
+    } else {
+      const field = head(fields);
+      const hit = find(find, head(field), kvs);
+      return cons(((hit === null) ? tail(field) : head(tail(hit))), self(self, tail(fields)));
+    }
+  });
+  return [sym("make-wssrd"), ...(fill(fill, defaults))];
+}
+
 /** Copy a reader state with new buffer position, need, and fragment state. */
 // local
 /** @param {AcrWs__WssRd} st @param {string} buf @param {bigint} off @param {bigint} need @param {bigint} fragOp @param {bigint} fragLen @param {readonly string[]} fragParts @param {bigint} fragCount @returns {AcrWs__WssRd} */
 function acr_ws__wssRdWith(st, buf, off, need, fragOp, fragLen, fragParts, fragCount) {
-  return acr_ws__makeWssrd(
-    buf,
-    off,
-    acr_ws__wssrdPend(st),
-    acr_ws__wssrdPendLen(st),
-    need,
-    fragOp,
-    fragLen,
-    fragParts,
-    fragCount,
-    acr_ws__wssrdEof(st),
-    acr_ws__wssrdClosed(st),
-    acr_ws__wssrdPongOut(st),
-    acr_ws__wssrdPongPend(st)
-  );
+  return acr_ws__wssrdCopy(st, buf, buf, off, off, need, need, fragOp, fragOp, fragLen, fragLen, fragParts, fragParts, fragCount, fragCount);
 }
 
 /** Terminal reader state: every buffer released and further reads answered with nil. */
@@ -2911,84 +2923,28 @@ function acr_ws__wssRdClosed(st) {
 function acr_ws__wssRdCompact(st) {
   const buf = acr_ws__wssrdBuf(st);
   const tail_2 = al_sub(buf, acr_ws__wssrdOff(st), al_len(buf));
-  return acr_ws__makeWssrd(
-    bytesConcat(cons(tail_2, reverse(acr_ws__wssrdPend(st)))),
-    0n,
-    null,
-    0n,
-    acr_ws__wssrdNeed(st),
-    acr_ws__wssrdFragOp(st),
-    acr_ws__wssrdFragLen(st),
-    acr_ws__wssrdFragParts(st),
-    acr_ws__wssrdFragCount(st),
-    acr_ws__wssrdEof(st),
-    acr_ws__wssrdClosed(st),
-    acr_ws__wssrdPongOut(st),
-    acr_ws__wssrdPongPend(st)
-  );
+  return acr_ws__wssrdCopy(st, buf, bytesConcat(cons(tail_2, reverse(acr_ws__wssrdPend(st)))), off, 0n, pend, null, pendLen, 0n);
 }
 
 /** Queue one plaintext chunk from the pump without copying the buffer. */
 // local
 /** @param {AcrWs__WssRd} st @param {string} chunk @returns {AcrWs__WssRd} */
 function acr_ws__wssRdAddChunk(st, chunk) {
-  return acr_ws__makeWssrd(
-    acr_ws__wssrdBuf(st),
-    acr_ws__wssrdOff(st),
-    cons(chunk, acr_ws__wssrdPend(st)),
-    al_wrap((acr_ws__wssrdPendLen(st) + al_len(chunk))),
-    acr_ws__wssrdNeed(st),
-    acr_ws__wssrdFragOp(st),
-    acr_ws__wssrdFragLen(st),
-    acr_ws__wssrdFragParts(st),
-    acr_ws__wssrdFragCount(st),
-    acr_ws__wssrdEof(st),
-    acr_ws__wssrdClosed(st),
-    acr_ws__wssrdPongOut(st),
-    acr_ws__wssrdPongPend(st)
-  );
+  return acr_ws__wssrdCopy(st, pend, cons(chunk, acr_ws__wssrdPend(st)), pendLen, al_wrap((acr_ws__wssrdPendLen(st) + al_len(chunk))));
 }
 
 /** Record that the pump finished (TLS EOF, close_notify, or a terminal TLS error). */
 // local
 /** @param {AcrWs__WssRd} st @returns {AcrWs__WssRd} */
 function acr_ws__wssRdSetEof(st) {
-  return acr_ws__makeWssrd(
-    acr_ws__wssrdBuf(st),
-    acr_ws__wssrdOff(st),
-    acr_ws__wssrdPend(st),
-    acr_ws__wssrdPendLen(st),
-    acr_ws__wssrdNeed(st),
-    acr_ws__wssrdFragOp(st),
-    acr_ws__wssrdFragLen(st),
-    acr_ws__wssrdFragParts(st),
-    acr_ws__wssrdFragCount(st),
-    true,
-    acr_ws__wssrdClosed(st),
-    acr_ws__wssrdPongOut(st),
-    acr_ws__wssrdPongPend(st)
-  );
+  return acr_ws__wssrdCopy(st, eof, true);
 }
 
 /** Copy a reader state with a new auto-Pong window (in-flight flag and pending Ping payload). */
 // local
 /** @param {AcrWs__WssRd} st @param {boolean} out @param {(string | null)} pending @returns {AcrWs__WssRd} */
 function acr_ws__wssRdPong(st, out, pending) {
-  return acr_ws__makeWssrd(
-    acr_ws__wssrdBuf(st),
-    acr_ws__wssrdOff(st),
-    acr_ws__wssrdPend(st),
-    acr_ws__wssrdPendLen(st),
-    acr_ws__wssrdNeed(st),
-    acr_ws__wssrdFragOp(st),
-    acr_ws__wssrdFragLen(st),
-    acr_ws__wssrdFragParts(st),
-    acr_ws__wssrdFragCount(st),
-    acr_ws__wssrdEof(st),
-    acr_ws__wssrdClosed(st),
-    out,
-    pending
-  );
+  return acr_ws__wssrdCopy(st, pongOut, out, pongPend, pending);
 }
 
 /**
@@ -3579,34 +3535,16 @@ function acr_ws__wssUpgradeImpl(tlsConn, opts, owner) {
     const c1 = __xar_m.tconn;
     const block = __xar_m.block;
     const rest = __xar_m.rest;
-    const blen = al_len(block);
-    const firstCrlf = stringFind(block, "\r\n", 0n);
-    const rline = ((firstCrlf >= 0n) ? al_sub(block, 0n, firstCrlf) : block);
-    const hdrStart = ((firstCrlf >= 0n) ? al_wrap((firstCrlf + 2n)) : blen);
-    const path = (al_truthy(acr_ws__headFramingOkP(block)) ? acr_ws__parseWsReqLine(rline) : null);
-    const hdrs = ((path === null) ? null : acr_ws__parseHeadersLoop(block, hdrStart, blen, new Map()));
-    if (((path === null) || (hdrs === null))) {
-      acr_ws__wssReject(c1, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-      return null;
-    } else if ((!(al_equal(al_map_get_or(hdrs, "sec-websocket-version", ""), "13")))) {
-      acr_ws__wssReject(c1, ("HTTP/1.1 426 Upgrade Required\r\nSec-WebSocket-Version: 13\r\n" + "Content-Length: 0\r\nConnection: close\r\n\r\n"));
-      return null;
-    } else if ((!(al_truthy(acr_ws__wsValidHostP(al_map_get_or(hdrs, "host", ""))) &&
-      al_truthy(acr_ws__headerHasTokenCi(al_map_get_or(hdrs, "upgrade", ""), "websocket")) &&
-      al_truthy(acr_ws__headerHasTokenCi(al_map_get_or(hdrs, "connection", ""), "upgrade")) &&
-      al_truthy(acr_ws__wsValidClientKeyP(al_map_get_or(hdrs, "sec-websocket-key", "")))))) {
-      acr_ws__wssReject(c1, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-      return null;
-    } else {
+    return acr_ws__wsWithReqHead(block, path, hdrs, acr_ws__wsUpgradeDispatch(path, hdrs, acr_ws__wssReject(c1, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"), acr_ws__wssReject(c1, ("HTTP/1.1 426 Upgrade Required\r\nSec-WebSocket-Version: 13\r\n" + "Content-Length: 0\r\nConnection: close\r\n\r\n")), acr_ws__wssReject(c1, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"), (() => {
       const accept = acr_ws__acrWsAcceptKey(hdrs.get("sec-websocket-key"));
-      const resp = ("HTTP/1.1 101 Switching Protocols\r\n" + "Upgrade: websocket\r\n" + "Connection: Upgrade\r\n" + "Sec-WebSocket-Accept: " + accept + "\r\n\r\n");
+      const resp = acr_ws__ws101Wire(accept);
       const c2 = acr_ws__wssTlsWriteAll(c1, resp);
       if ((c2 === null)) {
         return null;
       } else {
         return acr_ws__wssMakeConn(c2, null, opts, rest, path, hdrs, owner);
       }
-    }
+    })()));
   }
   return null;
 }
@@ -3622,7 +3560,7 @@ function acr_ws__wssClientUpgrade(tlsConn, host, port, reqPath, opts) {
   const nonce16 = acr_ws__acrWsRandBytes(16n);
   const wsKey = acr_ws__acrWsBase64Encode(nonce16);
   const expectedAccept = acr_ws__acrWsAcceptKey(wsKey);
-  const req = ("GET " + reqPath + " HTTP/1.1\r\n" + "Host: " + host + ":" + al_str(port) + "\r\n" + "Upgrade: websocket\r\n" + "Connection: Upgrade\r\n" + "Sec-WebSocket-Key: " + wsKey + "\r\n" + "Sec-WebSocket-Version: 13\r\n\r\n");
+  const req = acr_ws__wsClientReqWire(reqPath, host, port, wsKey);
   const c1 = acr_ws__wssTlsWriteAll(tlsConn, req);
   if ((c1 === null)) {
     return null;
@@ -3637,26 +3575,14 @@ function acr_ws__wssClientUpgrade(tlsConn, host, port, reqPath, opts) {
       const c2 = __xar_m.tconn;
       const block = __xar_m.block;
       const rest = __xar_m.rest;
-      const blen = al_len(block);
-      const firstCrlf = stringFind(block, "\r\n", 0n);
-      const sline = ((firstCrlf >= 0n) ? al_sub(block, 0n, firstCrlf) : block);
-      const hdrStart = ((firstCrlf >= 0n) ? al_wrap((firstCrlf + 2n)) : blen);
-      const hdrs = (
-        (al_truthy(acr_ws__headFramingOkP(block)) && al_truthy(acr_ws__wsStatus101P(sline)))
-          ? acr_ws__parseHeadersLoop(block, hdrStart, blen, new Map())
-          : null
-      );
-      if (((!(hdrs === null)) &&
-        al_truthy(acr_ws__headerHasTokenCi(al_map_get_or(hdrs, "upgrade", ""), "websocket")) &&
-        al_truthy(acr_ws__headerHasTokenCi(al_map_get_or(hdrs, "connection", ""), "upgrade")) &&
-        (!hdrs.has("sec-websocket-protocol")) &&
-        (!hdrs.has("sec-websocket-extensions")) &&
-        al_truthy(acr_ws__bytesCtEq(al_map_get_or(hdrs, "sec-websocket-accept", ""), expectedAccept)))) {
-        return acr_ws__wssMakeConn(c2, true, opts, rest, reqPath, hdrs, null);
-      } else {
-        tls.acrTlsClose(c2);
-        return null;
-      }
+      return acr_ws__wsWithRespHead(block, hdrs, (
+        al_truthy(acr_ws__wsClientRespOkP(hdrs, expectedAccept))
+          ? acr_ws__wssMakeConn(c2, true, opts, rest, reqPath, hdrs, null)
+          : (() => {
+            tls.acrTlsClose(c2);
+            return null;
+          })()
+      ));
     }
     return null;
   }
@@ -3790,45 +3716,12 @@ function acr_ws__wssReaperLoop(certDer, privSeed, handler, opts, reaperSelf, act
  */
 /** @template R @param {bigint} port @param {string} certDer @param {string} privSeed @param {((a0: AcrWs__WsConn) => R)} handler @param {AcrWs__WsOpts} opts @caps (!io !fs-ro !actors !e) @returns {(AcrWs__WsServer | null)} */
 function acr_ws__acrWssServeOpts(port, certDer, privSeed, handler, opts) {
-  const lp = net.acrTcpListenOpt(port);
-  if ((lp === null)) {
-    return null;
-  } else {
-    const lfd = head(lp);
-    const boundPort = tail(lp);
-    const pollMs = acr_ws__wsoptsAcceptPollMs(opts);
-    const reaper = spawn(
-      (() => {
-        return acr_ws__wssReaperLoop(certDer, privSeed, handler, opts, self(), new Map());
-      }),
-      null
-    );
-    const specs = [
-      sup.acrChildSpec(
-        sym("wss-listener"),
-        (() => {
-          return acr_ws__wsAcceptLoop(lfd, reaper, pollMs);
-        })
-      )
-    ];
-    const supPid = sup.startSupervisorTypedOpts(sym("one-for-one"), specs, 100n, 60n);
-    const _ready = (() => {
-      const __xar_msg = recvTimeout(5000n); // recv-match
-      if (__xar_msg === null) {
-        return sym("timeout");
-      } else {
-        const __xar_m = __xar_msg[1];
-        if ((isPair(__xar_m) && (head(__xar_m) === sym("sup-ready")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
-          const p = head(tail(__xar_m));
-          if (al_equal(p, supPid)) {
-            return sym("ok");
-          }
-        }
-        return null;
-      }
-    })();
-    return acr_ws__makeWsserver(lfd, boundPort, supPid, reaper);
-  }
+  return acr_ws__wsServeListener(port, opts, sym("wss-listener"), spawn(
+    (() => {
+      return acr_ws__wssReaperLoop(certDer, privSeed, handler, opts, self(), new Map());
+    }),
+    null
+  ));
 }
 
 /** Start a supervised green-actor WSS server on port (0 = ephemeral) with default WsOpts. */
