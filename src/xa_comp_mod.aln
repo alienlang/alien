@@ -13294,11 +13294,58 @@
       (xa-obj-norm-cbs-for-x64-loop (cdr cbs)
         (cons (list (nth 0 cb) (nth 1 cb) (xa-obj-norm-cb-params-loop (nth 2 cb) nil) (nth 3 cb)) acc)))))
 
-;; Emit minimal standalone `rt_lib_enter` stub for x86-64 non-`--lib` objects that define `ffi-callback` thunks.
+;; Return t when a standalone (non --lib) object defines export-c or ffi-callback entries needing the main-TC anchor.
+(def xa-obj-sa-anchor-p (lib-p exps cbs)
+  (and (not lib-p) (or (pairp exps) (pairp cbs))))
+
+;; Return ir with the instruction list ins spliced right after the first instruction equal to pat (error if absent).
+(def xa-obj-ir-insert-after (ir pat ins acc)
+  (cond
+    ((null ir) (error "xa-obj-ir-insert-after: anchor instruction not found"))
+    ((equal (car ir) pat) (xa-rev-prepend (cons (car ir) acc) (xa-append-fast ins (cdr ir))))
+    (t (xa-obj-ir-insert-after (cdr ir) pat ins (cons (car ir) acc)))))
+
+;; Emit minimal standalone `rt_lib_enter` stub for x86-64 non-`--lib` objects that define export-c or callback entries.
+;; SysV reads the runtime-owned gs:[0]; tc-r15/Win64 return rt_sa_main_tc only when rsp lies inside the registered
+;; main-thread stack [TC[504] - 64 KiB, rt_sa_main_sp_hi) and 0 otherwise (never trusts the caller's callee-saved r15).
 (def xa-obj-x64-standalone-cb-enter-ir (tc-r15-p)
   (if tc-r15-p
-    (list (list 0 "rt_lib_enter") (list 1 0 15) (list 21))
+    (list (list 0 "rt_lib_enter")
+          (list 16 0 "rt_sa_main_tc")
+          (list 10 0 0)
+          (list 5 "e" ".Lrt_sa_enter_fail")
+          (list 16 1 "rt_sa_main_sp_hi")
+          (list 22 4 1)
+          (list 5 "ae" ".Lrt_sa_enter_fail")
+          (list 2 1 0 504)
+          (list 12 1 65536)
+          (list 5 "b" ".Lrt_sa_enter_ok")
+          (list 22 4 1)
+          (list 5 "b" ".Lrt_sa_enter_fail")
+          (list 0 ".Lrt_sa_enter_ok")
+          (list 21)
+          (list 0 ".Lrt_sa_enter_fail")
+          (list 4 0 0)
+          (list 21))
     (list (list 0 "rt_lib_enter") (list 70 0 0) (list 1 2 0) (list 21))))
+
+;; Zero-initialized 8-byte-aligned standalone main-TC anchor slots (x86-64 IR data forms).
+(def xa-obj-x64-sa-anchor-data ()
+  (list (list 50) (list 0 "rt_sa_main_tc") (list 46 0) (list 0 "rt_sa_main_sp_hi") (list 46 0)))
+
+;; Zero-initialized 8-byte-aligned standalone main-TC anchor slots (AArch64 data forms).
+(def xa-obj-a64-sa-anchor-data ()
+  (list (list 'align8) (list 'lbl "rt_sa_main_tc") (list 'u64 0) (list 'lbl "rt_sa_main_sp_hi") (list 'u64 0)))
+
+;; Register the main TC (r15) and the C main frame rsp as the standalone anchor right after rt_init_main_tc (tc-r15/Win64).
+(def xa-obj-x64-sa-anchor-main (main-ir)
+  (xa-obj-ir-insert-after main-ir (list 9 "rt_init_main_tc")
+    (list (list 17 "rt_sa_main_tc" 15) (list 17 "rt_sa_main_sp_hi" 4)) nil))
+
+;; Register the main TC (x28) and the C main frame sp as the standalone anchor right after rt_init_main_tc (AArch64).
+(def xa-obj-a64-sa-anchor-main (main-ir)
+  (xa-obj-ir-insert-after main-ir (list 'bl "rt_init_main_tc")
+    (list (list 'adr-str-x 28 16 "rt_sa_main_tc") (list 'add-i 17 31 0) (list 'adr-str-x 17 16 "rt_sa_main_sp_hi")) nil))
 
 ;; Emit x86-64 relocatable ELF64 or PE/COFF .obj bytes from prepared cmod, user lmod, and target options.
 (def xa-obj-finish-x64 (cmod0 lmod top-fn fn-lbl-map data-map lib-p lib-pfx exps exts tgt-desc)
@@ -13334,17 +13381,22 @@
          (tramp-ir (reverse (xa-air-m4b-tramp-shani-ir t2)))
          (exp-ir (xa-obj-x64-emit-tramps-td exps lib-pfx tgt-desc fn-lbl-map nil))
          (cb-ir (xa-be-x64-emit-callback-tramps (xa-obj-norm-cbs-for-x64-loop cbs nil) tgt-desc fn-lbl-map))
-         (cb-enter-ir (if (and (not lib-p) (pairp cbs)) (xa-obj-x64-standalone-cb-enter-ir tc-r15-p) nil))
-         (entry-ir (if lib-p
-                     (xa-be-x64-emit-lib-lifecycle-wrappers-td lib-pfx tgt-desc)
-                     (xa-be-x64-emit-x64-c-main-td (xa-obj-pick-entry-lbl fn-lbl-map) tgt-desc)))
+         (sa-p (xa-obj-sa-anchor-p lib-p exps cbs))
+         (sa-slots-p (and sa-p (or tc-r15-p win64-p)))
+         (cb-enter-ir (if sa-p (xa-obj-x64-standalone-cb-enter-ir (or tc-r15-p win64-p)) nil))
+         (main-ir0 (if lib-p nil (xa-be-x64-emit-x64-c-main-td (xa-obj-pick-entry-lbl fn-lbl-map) tgt-desc)))
+         (entry-ir (cond
+                     (lib-p (xa-be-x64-emit-lib-lifecycle-wrappers-td lib-pfx tgt-desc))
+                     (sa-slots-p (xa-obj-x64-sa-anchor-main main-ir0))
+                     (t main-ir0)))
          (code-all (xa-obj-flatten-irs-rev
                      (list entry-ir cb-enter-ir exp-ir cb-ir tramp-ir (xa-obj-flatten-irs-rev rt-irs nil)
                            (xa-obj-flatten-irs-rev u-irs nil) init-ir)
                      nil))
          (rt-split (xa-rt-bss-split (xa-air-m4b-rt-data-opts bclo-refs nil) 0 49))
          (rt-bss-labels (cddr rt-split))
-         (udata (xa-build-user-data modf))
+         (udata0 (xa-build-user-data modf))
+         (udata (if sa-slots-p (xa-append-fast udata0 (xa-obj-x64-sa-anchor-data)) udata0))
          (ncode (xa-norm-insts code-all))
          (ndata (xa-norm-insts (xa-append-fast (car rt-split) udata)))
          (def-m (->> (put (map) "xa_bss_base" t)
@@ -13397,15 +13449,21 @@
          (tramp-ir (xa-obj-a64-rt-tramps apple-p))
          (exp-ir (xa-obj-a64-emit-tramps-opts exps lib-pfx tgt-desc fn-lbl-map lib-p nil))
          (cb-ir (xa-be-a64-emit-callback-tramps cbs lib-p tgt-desc fn-lbl-map))
-         (entry-ir (cond
-                     (lib-p (xa-be-a64-emit-lib-lifecycle-wrappers lib-pfx))
+         (sa-p (xa-obj-sa-anchor-p lib-p exps cbs))
+         (main-ir0 (cond
+                     (lib-p nil)
                      (apple-p (xa-be-a64-emit-darwin-main (xa-obj-pick-entry-lbl fn-lbl-map) tgt-desc))
                      (t (xa-be-a64-emit-linux-c-main (xa-obj-pick-entry-lbl fn-lbl-map)))))
+         (entry-ir (cond
+                     (lib-p (xa-be-a64-emit-lib-lifecycle-wrappers lib-pfx))
+                     (sa-p (xa-obj-a64-sa-anchor-main main-ir0))
+                     (t main-ir0)))
          (code-all (xa-obj-flatten-irs-rev
                      (list entry-ir exp-ir cb-ir tramp-ir (xa-obj-flatten-irs-rev rt-irs nil)
                            (xa-obj-flatten-irs-rev u-irs nil) init-ir)
                      nil))
-         (udata (xa-be-a64-x86data-to-a64-loop (xa-build-user-data modf) nil))
+         (udata0 (xa-be-a64-x86data-to-a64-loop (xa-build-user-data modf) nil))
+         (udata (if sa-p (xa-append-fast udata0 (xa-obj-a64-sa-anchor-data)) udata0))
          (rt-split (xa-rt-bss-split (xa-be-a64-rt-data-for-opts bclo-refs nil) 'lbl 'zeros))
          (data-all (xa-append-fast (car rt-split) udata))
          (exp-csyms (xa-obj-export-c-syms exps nil))
