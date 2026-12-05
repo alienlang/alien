@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 731 fns, 0 structs | 199 effectful]
+# [Alien pure view (python) | 748 fns, 0 structs | 200 effectful]
 # effects: sys-exec=37, spawn=8, pmap=2
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -6544,14 +6544,14 @@ def xal_exec_mexp_job_nt(job: list[Any], ts: str):
             [
                 comp,
                 "--call",
-                "xa-xao-expand-unit",
+                "xa-xao-expand-unit-xme",
                 "--aln-file-arg",
                 src_tmp,
                 "--aln-file-arg",
                 pre_tmp,
                 "--arg",
                 str(idx),
-                "--format-program",
+                "--raw",
                 "--out",
                 out_tmp
             ],
@@ -6582,7 +6582,7 @@ def xal_exec_mexp_job_nt(job: list[Any], ts: str):
             else:
                 txt = ("" if al_num_eq(head(st), 0) else read_file(out_tmp))
                 sys_unlink(out_tmp)
-                if (not al_eq(al_at(try_parse_lisp(txt), 0), sym("ok"))):
+                if ((xal_parse_xme_meta(txt) is None) or (not al_eq(al_at(try_parse_lisp(txt), 0), sym("ok")))):
                     return ("Compiler produced malformed macro expansion for " + src_path)
                 elif al_truthy(xal_atomic_write_auth_ts(secret, txt, out, 420, ("xme" + str(idx)), ts)):
                     return None
@@ -8853,41 +8853,48 @@ def xal_xif_other_owner(ixs: XalIntList, self: int) -> int:
     else:
         return xal_xif_other_owner(tail(ixs), self)
 
-# Checks the trait methods of unit `i` against every definition of the other units and every user macro (macros
-# expand across all units through the shared macro prelude, so a macro of any unit, this one included, would rewrite
-# the method's calls everywhere).
-def xal_xif_trait_collide_unit(ms: list[Any], i: int, owners: dict[str, XalIntList], mowners: dict[str, int], paths: XalStrList):
+# Checks the trait methods of unit `i` against every definition of the other units, every user macro (macros
+# expand across all units through the shared macro prelude and per-unit wave expansion), and every unqualified
+# top-level import (`iowners`, which binds a module member in unqualified call position and captures the method).
+def xal_xif_trait_collide_unit(ms: list[Any], i: int, owners: dict[str, XalIntList], mowners: dict[str, int], iowners: dict[str, int], paths: XalStrList):
     if (ms is None):
         return None
     else:
         m = head(head(ms))
         k = al_map_get_or(mowners, m, -1)
+        q = al_map_get_or(iowners, m, -1)
         j = xal_xif_other_owner(al_map_get_or(owners, m, None), i)
         if (k >= 0):
             return ("Link error: trait method " + m + " of trait " + tail(head(ms)) + " (in " + nth(i, paths) + ") collides with the definition of macro " + m + " in " + nth(k, paths))
+        elif (q >= 0):
+            return ("Link error: trait method " + m + " of trait " + tail(head(ms)) + " (in " + nth(i, paths) + ") collides with imported name " + m + " in " + nth(q, paths))
         elif (j >= 0):
             return ("Link error: trait method " + m + " of trait " + tail(head(ms)) + " (in " + nth(i, paths) + ") collides with the definition of " + m + " in " + nth(j, paths))
         else:
-            return xal_xif_trait_collide_unit(tail(ms), i, owners, mowners, paths)
+            return xal_xif_trait_collide_unit(tail(ms), i, owners, mowners, iowners, paths)
 
 # Trait methods resolve by head name in every unit that sees the trait, so a method named like a function another
-# unit defines (a struct or ADT helper, a typed or untyped public function) or like a user macro of any unit would
-# capture that unit's calls. Rejects every such pair across the whole manifest, independent of which interfaces
-# each unit pulls; `mowners` maps each top-level `defmacro` name to its unit.
-def xal_xif_trait_collide_check(imap: XalIdxVecMap, sums: XalVecList, n: int, paths: XalStrList, mowners: dict[str, int]):
+# unit defines (a struct or ADT helper, a typed or untyped public function), like a user macro of any wave in any
+# unit (`mowners`), or like an unqualified top-level import (`iowners`) would capture calls. Rejects every such pair
+# across the whole manifest, independent of which interfaces each unit pulls.
+def xal_xif_trait_collide_check_with(imap: XalIdxVecMap, sums: XalVecList, n: int, paths: XalStrList, mowners: dict[str, int], iowners: dict[str, int]):
     owners = xal_xif_owner_map(0, n, imap, sums, {})
-    return xal_xif_trait_collide_loop(0, n, imap, owners, mowners, paths)
+    return xal_xif_trait_collide_loop(0, n, imap, owners, mowners, iowners, paths)
 
-# Walks every unit's trait records for `xal-xif-trait-collide-check`.
-def xal_xif_trait_collide_loop(i: int, n: int, imap: XalIdxVecMap, owners: dict[str, XalIntList], mowners: dict[str, int], paths: XalStrList):
+# Wrapper for `xal-xif-trait-collide-check-with` with no unqualified import owners.
+def xal_xif_trait_collide_check(imap: XalIdxVecMap, sums: XalVecList, n: int, paths: XalStrList, mowners: dict[str, int]):
+    return xal_xif_trait_collide_check_with(imap, sums, n, paths, mowners, {})
+
+# Walks every unit's trait records for `xal-xif-trait-collide-check-with`.
+def xal_xif_trait_collide_loop(i: int, n: int, imap: XalIdxVecMap, owners: dict[str, XalIntList], mowners: dict[str, int], iowners: dict[str, int], paths: XalStrList):
     if (i >= n):
         return None
     else:
-        e = xal_xif_trait_collide_unit(xal_xif_trait_methods_of(al_at(imap.get(i), 1), None), i, owners, mowners, paths)
+        e = xal_xif_trait_collide_unit(xal_xif_trait_methods_of(al_at(imap.get(i), 1), None), i, owners, mowners, iowners, paths)
         if al_truthy(e):
             return e
         else:
-            return xal_xif_trait_collide_loop(al_wrap((i + 1)), n, imap, owners, mowners, paths)
+            return xal_xif_trait_collide_loop(al_wrap((i + 1)), n, imap, owners, mowners, iowners, paths)
 
 # Tests whether any unit's interface declares a trait.
 def xal_xif_any_trait_p(i: int, n: int, imap: XalIdxVecMap) -> bool:
@@ -8914,9 +8921,9 @@ def xal_macro_names_loop(forms: list[Any], acc: XalStrList) -> XalStrList:
         return xal_macro_names_loop(tail(forms), acc)
 
 # Top-level `defmacro` names of one unit source (nil when it mentions none or does not parse: its compile reports
-# that), after any `#!` line.
+# that), after any `#!` line; uses `xal-may-have-defmacro-p` so uppercase and `|...|`-escaped spellings are caught.
 def xal_src_macro_names(src: str) -> XalStrList:
-    if (string_find(src, "defmacro", 0) < 0):
+    if (not al_truthy(xal_may_have_defmacro_p(src))):
         return None
     else:
         n = al_len(src)
@@ -8933,6 +8940,85 @@ def xal_put_owner(names: XalStrList, i: int, acc: dict[str, int]) -> dict[str, i
     else:
         return xal_put_owner(tail(names), i, map_put(acc, head(names), i))
 
+# Copies `(name -> unit-idx)` entries for `ks` from `src` into `dst`.
+def xal_merge_owner_keys(ks: XalStrList, src: dict[str, int], dst: dict[str, int]) -> dict[str, int]:
+    if (ks is None):
+        return dst
+    else:
+        return xal_merge_owner_keys(tail(ks), src, map_put(dst, head(ks), src.get(head(ks))))
+
+# Merges all `(name -> unit-idx)` entries from `src` into `dst`.
+def xal_merge_owner_map(src: dict[str, int], dst: dict[str, int]) -> dict[str, int]:
+    if al_num_eq(al_len(src), 0):
+        return dst
+    else:
+        return xal_merge_owner_keys(map_keys(src), src, dst)
+
+# Parses the authenticated leading `;; xao-xme-meta: ((macs...) (imps...))` line of an `.xme` file, returning
+# `(macs . imps)` or `nil` when missing or malformed.
+def xal_parse_xme_meta(txt: str):
+    if (not al_truthy(string_eq_at(txt, 0, ";; xao-xme-meta: "))):
+        return None
+    else:
+        nl = bytes_find_byte(txt, 17, 10)
+        if (nl < 0):
+            return None
+        else:
+            r = try_parse_lisp(al_sub(txt, 17, nl))
+            if (al_eq(al_at(r, 0), sym("ok")) and pairp(al_at(r, 1)) and (tail(al_at(r, 1)) is None)):
+                hdr = head(al_at(r, 1))
+                if (pairp(hdr) and
+                    pairp(tail(hdr)) and
+                    (tail(tail(hdr)) is None) and
+                    al_truthy(xal_xif_str_list_p(head(hdr))) and
+                    al_truthy(xal_xif_str_list_p(head(tail(hdr))))):
+                    return cons(head(hdr), head(tail(hdr)))
+                else:
+                    return None
+            else:
+                return None
+
+# Records each `(xao-pre-item <uid> (defmacro <name> ...))` of a parsed macro prelude into `acc`.
+def xal_prelude_macro_owners_loop(items: list[Any], n_units: int, acc: dict[str, int]) -> dict[str, int]:
+    if (not pairp(items)):
+        return acc
+    else:
+        it = head(items)
+        if (pairp(it) and
+            symbolp(head(it)) and
+            (not (head(it) is None)) and
+            al_equal(string_downcase(str(head(it))), "xao-pre-item") and
+            pairp(tail(it)) and
+            numberp(head(tail(it))) and
+            (head(tail(it)) >= 0) and
+            (head(tail(it)) < n_units) and
+            pairp(tail(tail(it))) and
+            (tail(tail(tail(it))) is None)):
+            form = nth(2, it)
+            if (pairp(form) and
+                symbolp(head(form)) and
+                (not (head(form) is None)) and
+                al_equal(string_downcase(str(head(form))), "defmacro") and
+                pairp(tail(form)) and
+                symbolp(nth(1, form)) and
+                (not (nth(1, form) is None))):
+                return xal_prelude_macro_owners_loop(tail(items), n_units, map_put(acc, string_downcase(str(nth(1, form))), head(tail(it))))
+            else:
+                return xal_prelude_macro_owners_loop(tail(items), n_units, acc)
+        else:
+            return xal_prelude_macro_owners_loop(tail(items), n_units, acc)
+
+# Adds every macro from the extracted manifest prelude `pre-txt` (wave-generated macros included) to `acc`.
+def xal_prelude_macro_owners(pre_txt: str, n_units: int, acc: dict[str, int]) -> dict[str, int]:
+    if al_num_eq(al_len(pre_txt), 0):
+        return acc
+    else:
+        r = try_parse_lisp(pre_txt)
+        if al_eq(al_at(r, 0), sym("ok")):
+            return xal_prelude_macro_owners_loop(al_at(r, 1), n_units, acc)
+        else:
+            return acc
+
 # Macro owner map of the unit sources: each top-level `defmacro` name to the index of a unit defining it. Read only
 # when some unit declares a trait.
 # !caps: !fs-ro
@@ -8942,6 +9028,156 @@ def xal_macro_owner_map(paths: XalStrList, i: int, acc: dict[str, int]):
     else:
         src = read_file(head(paths))
         return xal_macro_owner_map(tail(paths), al_wrap((i + 1)), (xal_put_owner(xal_src_macro_names(src), i, acc) if stringp(src) else acc))
+
+# Records every `(__xa_mod_meta mname exps ...)` export list from one unit's XIF1 metas into `acc`.
+def xal_xif_mod_exps_of(ms: XalStrList, acc: dict[str, XalStrList]) -> dict[str, XalStrList]:
+    if (ms is None):
+        return acc
+    else:
+        m = head(ms)
+        r = (try_parse_lisp(m) if al_truthy(string_eq_at(m, 0, "(__xa_mod_meta")) else None)
+        f = (
+            head(al_at(r, 1))
+            if ((not (r is None)) and al_eq(al_at(r, 0), sym("ok")) and pairp(al_at(r, 1)))
+            else None
+        )
+        return xal_xif_mod_exps_of(tail(ms), (
+            map_put(acc, string_downcase(nth(1, f)), nth(2, f))
+            if (pairp(f) and
+                al_num_eq(xal_list_len(f), 6) and
+                stringp(nth(1, f)) and
+                al_truthy(xal_xif_str_list_p(nth(2, f))))
+            else acc
+        ))
+
+# Collects `module-name -> exported-names` from all units' XIF1 metas in `imap`.
+def xal_imap_mod_exports(i: int, n: int, imap: XalIdxVecMap, acc: dict[str, XalStrList]) -> dict[str, XalStrList]:
+    if (i >= n):
+        return acc
+    else:
+        return xal_imap_mod_exports(al_wrap((i + 1)), n, imap, xal_xif_mod_exps_of(al_at(imap.get(i), 1), acc))
+
+# Records every `(mname exps ...)` entry of `(xao-pre-mods (...))` into `acc`.
+def xal_pre_mod_entries(ents: list[Any], acc: dict[str, XalStrList]) -> dict[str, XalStrList]:
+    if (not pairp(ents)):
+        return acc
+    else:
+        e = head(ents)
+        return xal_pre_mod_entries(tail(ents), (
+            map_put(acc, string_downcase(nth(0, e)), nth(1, e))
+            if (pairp(e) and
+                al_num_eq(xal_list_len(e), 5) and
+                stringp(nth(0, e)) and
+                al_truthy(xal_xif_str_list_p(nth(1, e))))
+            else acc
+        ))
+
+# Adds module export lists carried in `(xao-pre-mods ...)` of a parsed macro prelude into `acc`.
+def xal_prelude_mod_exports_loop(items: list[Any], acc: dict[str, XalStrList]) -> dict[str, XalStrList]:
+    if (not pairp(items)):
+        return acc
+    else:
+        it = head(items)
+        if (pairp(it) and
+            symbolp(head(it)) and
+            (not (head(it) is None)) and
+            al_equal(string_downcase(str(head(it))), "xao-pre-mods") and
+            pairp(tail(it)) and
+            (tail(tail(it)) is None) and
+            pairp(head(tail(it)))):
+            return xal_prelude_mod_exports_loop(tail(items), xal_pre_mod_entries(head(tail(it)), acc))
+        else:
+            return xal_prelude_mod_exports_loop(tail(items), acc)
+
+# Collects module export lists from `pre-txt` (covering macro-only modules omitted from `.xme` XIFs).
+def xal_prelude_mod_exports(pre_txt: str, acc: dict[str, XalStrList]) -> dict[str, XalStrList]:
+    if al_num_eq(al_len(pre_txt), 0):
+        return acc
+    else:
+        r = try_parse_lisp(pre_txt)
+        if al_eq(al_at(r, 0), sym("ok")):
+            return xal_prelude_mod_exports_loop(al_at(r, 1), acc)
+        else:
+            return acc
+
+# Lowercases symbol elements of an `(import m :only (...))` list onto `acc`.
+def xal_sym_names_lower(xs: list[Any], acc: XalStrList) -> XalStrList:
+    if (not pairp(xs)):
+        return acc
+    elif (symbolp(head(xs)) and (not (head(xs) is None))):
+        return xal_sym_names_lower(tail(xs), cons(string_downcase(str(head(xs))), acc))
+    else:
+        return xal_sym_names_lower(tail(xs), acc)
+
+# Prepends all elements of `xs` onto `acc`.
+def xal_str_prepend(xs: XalStrList, acc: XalStrList) -> XalStrList:
+    if (xs is None):
+        return acc
+    else:
+        return xal_str_prepend(tail(xs), cons(head(xs), acc))
+
+# Scans `(import <mod> ...)` options, returning `(has-as has-only . only-syms)`.
+def xal_import_opts(opts: list[Any], has_as: bool, has_only: bool, only_syms: list[Any]):
+    if (not pairp(opts)):
+        return cons(has_as, cons(has_only, only_syms))
+    elif (symbolp(head(opts)) and (not (head(opts) is None)) and pairp(tail(opts))):
+        k = string_downcase(str(head(opts)))
+        if al_equal(k, ":as"):
+            return xal_import_opts(tail(tail(opts)), True, has_only, only_syms)
+        elif al_equal(k, ":only"):
+            return xal_import_opts(tail(tail(opts)), has_as, True, head(tail(opts)))
+        else:
+            return xal_import_opts(tail(opts), has_as, has_only, only_syms)
+    else:
+        return xal_import_opts(tail(opts), has_as, has_only, only_syms)
+
+# Collects unqualified names bound by top-level `(import ...)` forms using `mod-exps`.
+def xal_import_names_loop(forms: list[Any], mod_exps: dict[str, XalStrList], acc: XalStrList) -> XalStrList:
+    if (not pairp(forms)):
+        return acc
+    else:
+        f = head(forms)
+        if (pairp(f) and
+            symbolp(head(f)) and
+            (not (head(f) is None)) and
+            al_equal(string_downcase(str(head(f))), "import") and
+            pairp(tail(f)) and
+            symbolp(head(tail(f))) and
+            (not (head(tail(f)) is None))):
+            tname = string_downcase(str(head(tail(f))))
+            op = xal_import_opts(tail(tail(f)), None, None, None)
+            has_as = head(op)
+            has_only = head(tail(op))
+            only_syms = tail(tail(op))
+            if al_truthy(has_as):
+                return xal_import_names_loop(tail(forms), mod_exps, acc)
+            elif al_truthy(has_only):
+                return xal_import_names_loop(tail(forms), mod_exps, xal_sym_names_lower(only_syms, acc))
+            else:
+                return xal_import_names_loop(tail(forms), mod_exps, xal_str_prepend(al_map_get_or(mod_exps, tname, None), acc))
+        else:
+            return xal_import_names_loop(tail(forms), mod_exps, acc)
+
+# Unqualified imported names of one unit source (handles uppercase `IMPORT` and `|...|`-escaped spellings).
+def xal_src_unqual_import_names(src: str, mod_exps: dict[str, XalStrList]) -> XalStrList:
+    if (not ((bytes_find_byte(src, 0, 124) >= 0) or (string_find(string_downcase(src), "import", 0) >= 0))):
+        return None
+    else:
+        n = al_len(src)
+        r = try_parse_lisp(al_sub(src, xal_skip_shebang(src, n), n))
+        if al_eq(al_at(r, 0), sym("ok")):
+            return xal_import_names_loop(al_at(r, 1), mod_exps, None)
+        else:
+            return None
+
+# Owner map of unqualified top-level imported names across all unit sources. Read only when some unit declares a trait.
+# !caps: !fs-ro
+def xal_import_owner_map(paths: XalStrList, mod_exps: dict[str, XalStrList], i: int, acc: dict[str, int]):
+    if (paths is None):
+        return acc
+    else:
+        src = read_file(head(paths))
+        return xal_import_owner_map(tail(paths), mod_exps, al_wrap((i + 1)), (xal_put_owner(xal_src_unqual_import_names(src, mod_exps), i, acc) if stringp(src) else acc))
 
 # Enforce that every module and struct/data/type name across the manifest is defined by at most one unit.
 def xal_xif_dup_check(i: int, n: int, imap: XalIdxVecMap, paths: XalStrList, seen: XalIntMap):
@@ -9658,7 +9894,7 @@ def xal_unit_needs_mexp_p(src, pmset):
 
 # Compute the content-addressed cache path ('xme_<sha256>.xme') for one macro-expanded unit.
 def xal_xme_path(cache_dir: str, comp_key: str, idx: int, src_sha: str, pre_sha: str) -> str:
-    return xal_path_join(cache_dir, ("xme_" + xal_sha256_multi_hex([comp_key, "xme2", str(idx), src_sha, pre_sha]) + ".xme"))
+    return xal_path_join(cache_dir, ("xme_" + xal_sha256_multi_hex([comp_key, "xme3", str(idx), src_sha, pre_sha]) + ".xme"))
 
 # Probe HMAC-authenticated .xme expanded units (skipping provably no-op units) and enqueue parallel 'mexp' jobs for misses.
 # !caps: (!fs-ro !try)
@@ -9698,35 +9934,40 @@ def xal_xme_collect_loop(fstats: XalVecList, src_shas: XalStrList, srcs: XalStrL
             )
             return xal_xme_collect_loop(tail(fstats), tail(src_shas), tail(srcs), pmset, pre_path, pre_sha, comp_key, cache_dir, compiler_bin, secret, queued2, jobs2, cons(cons(True, xp), entries_rev))
 
-# Authenticate and hash cached .xme expanded units while passing skipped no-op unit fstats through directly.
+# Authenticate and hash cached .xme expanded units while collecting per-unit wave-defined macro and unqualified
+# import owners from each authenticated `.xme` header and passing skipped no-op unit fstats through directly.
 # !caps: (!fs-ro !try)
-def xal_xme_load_fstats(entries: list[Any], secret: str, idx: int, paths_rev: XalStrList, fstats_rev: XalVecList):
+def xal_xme_load_fstats(entries: list[Any], secret: str, idx: int, paths_rev: XalStrList, fstats_rev: XalVecList, mowners: dict[str, int], iowners: dict[str, int]):
     if (entries is None):
-        return (reverse(paths_rev), reverse(fstats_rev), None)
+        return (reverse(paths_rev), reverse(fstats_rev), mowners, iowners, None)
     else:
         ent = head(entries)
         if (head(ent) is None):
             fs = tail(ent)
-            return xal_xme_load_fstats(tail(entries), secret, al_wrap((idx + 1)), cons(al_at(fs, 1), paths_rev), cons(fs, fstats_rev))
+            return xal_xme_load_fstats(tail(entries), secret, al_wrap((idx + 1)), cons(al_at(fs, 1), paths_rev), cons(fs, fstats_rev), mowners, iowners)
         else:
             xp = tail(ent)
             txt = xal_read_authentic(secret, xp)
             if (txt is None):
-                return (None, None, ("Cannot read cached macro expansion: " + xp))
+                return (None, None, {}, {}, ("Cannot read cached macro expansion: " + xp))
             else:
-                return xal_xme_load_fstats(tail(entries), secret, al_wrap((idx + 1)), cons(xp, paths_rev), cons([idx, xp, al_len(txt), 0, xal_hash16(txt)], fstats_rev))
+                meta = xal_parse_xme_meta(txt)
+                if (meta is None):
+                    return (None, None, {}, {}, ("Malformed cached macro expansion metadata: " + xp))
+                else:
+                    return xal_xme_load_fstats(tail(entries), secret, al_wrap((idx + 1)), cons(xp, paths_rev), cons([idx, xp, al_len(txt), 0, xal_hash16(txt)], fstats_rev), xal_put_owner(head(meta), idx, mowners), xal_put_owner(tail(meta), idx, iowners))
 
-# When any manifest file has a defmacro, extract and cache the shared macro prelude (.xmp) and expand only affected units in parallel (.xme), reusing src-map when no macros exist.
+# When any manifest file has a defmacro, extract and cache the shared macro prelude (.xmp) and expand only affected units in parallel (.xme), reusing src-map when no macros exist; returns (values eff-paths eff-fstats eff-src-map pre-txt xme-mowners xme-iowners err).
 # !caps: (!io !fs !exec !actors !try)
 def xal_prepare_macro_fstats_with(user_paths, fstats, src_map, comp_key, cache_dir, compiler_bin, secret, nw):
     has_mac, herr = xal_any_has_defmacro_loop_with(fstats, src_map)
     if al_truthy(herr):
-        return (None, None, None, herr)
+        return (None, None, None, "", {}, {}, herr)
     elif (has_mac is None):
-        return (user_paths, fstats, src_map, None)
+        return (user_paths, fstats, src_map, "", {}, {}, None)
     else:
-        eff_p, eff_f, err = xal_prepare_macro_fstats(user_paths, fstats, comp_key, cache_dir, compiler_bin, secret, nw)
-        return (eff_p, eff_f, None, err)
+        eff_p, eff_f, pre_txt, xme_m, xme_i, err = xal_prepare_macro_fstats(user_paths, fstats, comp_key, cache_dir, compiler_bin, secret, nw)
+        return (eff_p, eff_f, None, pre_txt, xme_m, xme_i, err)
 
 # Path of the authenticated memo of the macro prelude extracted from one exact ordered list of unit sources: the
 # extraction is a pure function of the compiler and those sources, so a plan miss over unchanged sources (warm objects)
@@ -9798,7 +10039,7 @@ def xal_extract_macro_prelude(srcs: XalStrList, compiler_bin: str, cache_dir: st
 # !caps: (!io !fs !exec !actors !try)
 def xal_macro_fstats_from_prelude(pre_txt: str, user_paths: XalStrList, fstats: XalVecList, src_shas: XalStrList, srcs: XalStrList, comp_key: str, cache_dir: str, compiler_bin: str, secret: str, nw: int, ts: str):
     if al_num_eq(al_len(pre_txt), 0):
-        return (user_paths, fstats, None)
+        return (user_paths, fstats, "", {}, {}, None)
     else:
         pre_sha = xal_sha256_multi_hex([comp_key, "xmac2", pre_txt])
         pre_path = xal_path_join(cache_dir, ("xmp_" + pre_sha + ".xmp"))
@@ -9810,21 +10051,21 @@ def xal_macro_fstats_from_prelude(pre_txt: str, user_paths: XalStrList, fstats: 
         )
         if (not al_eq(al_at(pre_res, 0), sym("ok"))):
             xal_cleanup_atomic_tmps(pre_path, "xmp", ts)
-            return (None, None, ("Failed writing macro prelude cache: " + pre_path + " (" + al_at(pre_res, 1) + ")"))
+            return (None, None, "", {}, {}, ("Failed writing macro prelude cache: " + pre_path + " (" + al_at(pre_res, 1) + ")"))
         elif (not al_truthy(al_at(pre_res, 1))):
-            return (None, None, ("Failed writing macro prelude cache: " + pre_path))
+            return (None, None, "", {}, {}, ("Failed writing macro prelude cache: " + pre_path))
         else:
             pmset = xal_prelude_macro_names(pre_txt)
             jobs, entries = xal_xme_collect_loop(fstats, src_shas, srcs, pmset, pre_path, pre_sha, comp_key, cache_dir, compiler_bin, secret, {}, None, None)
             jerr = xal_run_compile_jobs(jobs, nw)
             if al_truthy(jerr):
-                return (None, None, jerr)
+                return (None, None, "", {}, {}, jerr)
             else:
-                eff_paths, eff_fstats, lerr = xal_xme_load_fstats(entries, secret, 0, None, None)
+                eff_paths, eff_fstats, xme_m, xme_i, lerr = xal_xme_load_fstats(entries, secret, 0, None, None, {}, {})
                 if al_truthy(lerr):
-                    return (None, None, lerr)
+                    return (None, None, "", {}, {}, lerr)
                 else:
-                    return (eff_paths, eff_fstats, None)
+                    return (eff_paths, eff_fstats, pre_txt, xme_m, xme_i, None)
 
 # When any manifest file has a defmacro, extract (or reuse the memoized) shared macro prelude (.xmp) and expand only
 # affected units in parallel (.xme).
@@ -9832,13 +10073,13 @@ def xal_macro_fstats_from_prelude(pre_txt: str, user_paths: XalStrList, fstats: 
 def xal_prepare_macro_fstats(user_paths: XalStrList, fstats: XalVecList, comp_key: str, cache_dir: str, compiler_bin: str, secret: str, nw: int):
     has_mac, herr = xal_any_has_defmacro_loop(fstats)
     if al_truthy(herr):
-        return (None, None, herr)
+        return (None, None, "", {}, {}, herr)
     elif (has_mac is None):
-        return (user_paths, fstats, None)
+        return (user_paths, fstats, "", {}, {}, None)
     else:
         src_shas, srcs, cerr = xal_package_unit_srcs_loop(fstats, None, None)
         if al_truthy(cerr):
-            return (None, None, cerr)
+            return (None, None, "", {}, {}, cerr)
         else:
             ts = str(sys_time_ns())
             memo_path = xal_prelude_memo_path(cache_dir, comp_key, src_shas)
@@ -9848,7 +10089,7 @@ def xal_prepare_macro_fstats(user_paths: XalStrList, fstats: XalVecList, comp_ke
             else:
                 pre_txt, perr = xal_extract_macro_prelude(srcs, compiler_bin, cache_dir, ts)
                 if al_truthy(perr):
-                    return (None, None, perr)
+                    return (None, None, "", {}, {}, perr)
                 else:
                     mw = xa_try((lambda : xal_atomic_write_auth_ts(secret, pre_txt, memo_path, 420, "xmq", ts)))
                     if (al_eq(al_at(mw, 0), sym("ok")) and al_truthy(al_at(mw, 1))):
@@ -10992,7 +11233,7 @@ def xal_join_rt_actor(rt_pid):
 # !caps: (!io !fs !exec !actors !try)
 def xal_incr_pipeline(user_paths, fstats, src_map, rt_x2, rt_hit, rt_raw, rt_seq_job, manifest_path, out_elf, compiler_bin, comp_key, compiler_label, secret, target, is_a64, cache_dir, nw, bss_size, t_scan0, tc_mode):
     n_user = xal_list_len(user_paths)
-    eff_paths, eff_fstats, eff_src_map, mac_err = xal_prepare_macro_fstats_with(user_paths, fstats, src_map, comp_key, cache_dir, compiler_bin, secret, nw)
+    eff_paths, eff_fstats, eff_src_map, pre_txt, xme_mowners, xme_iowners, mac_err = xal_prepare_macro_fstats_with(user_paths, fstats, src_map, comp_key, cache_dir, compiler_bin, secret, nw)
     if al_truthy(mac_err):
         return [None, None, 0, 0, mac_err, None]
     else:
@@ -11056,7 +11297,19 @@ def xal_incr_pipeline(user_paths, fstats, src_map, rt_x2, rt_hit, rt_raw, rt_seq
                         derr = al_or(
                             xal_xif_dup_check(0, al_len(xif_xps), imap0, user_paths, {}),
                             lambda: (
-                                xal_xif_trait_collide_check(imap0, sums, al_len(xif_xps), user_paths, xal_macro_owner_map(user_paths, 0, {}))
+                                (
+                                    lambda n_u:
+                                        (
+                                            lambda mod_exps:
+                                                (
+                                                    lambda mowners:
+                                                        (
+                                                            lambda iowners:
+                                                                xal_xif_trait_collide_check_with(imap0, sums, n_u, user_paths, mowners, iowners)
+                                                        )(xal_merge_owner_map(xme_iowners, xal_import_owner_map(user_paths, mod_exps, 0, {})))
+                                                )(xal_merge_owner_map(xme_mowners, xal_prelude_macro_owners(pre_txt, n_user, xal_macro_owner_map(user_paths, 0, {}))))
+                                        )(xal_prelude_mod_exports(pre_txt, xal_imap_mod_exports(0, n_u, imap0, {})))
+                                )(al_len(xif_xps))
                                 if al_truthy(xal_xif_any_trait_p(0, al_len(xif_xps), imap0))
                                 else None
                             )
@@ -11989,6 +12242,22 @@ def xal_run_self_test_t9c_types():
         return "Self-test failed: linker accepted a trait method named like a user macro"
     elif (not al_equal(xal_src_macro_names("#!/usr/bin/env alien-run\n(defmacro twice (e) e)\n(def f () 1)\n"), ["twice"])):
         return "Self-test failed: linker missed a top-level defmacro name"
+    elif (not al_equal(xal_src_macro_names("(DEFMACRO twice (e) e)\n"), ["twice"])):
+        return "Self-test failed: linker missed an uppercase top-level DEFMACRO name"
+    elif (not al_equal(xal_src_macro_names("(|de\\fmacro| twice (e) e)\n"), ["twice"])):
+        return "Self-test failed: linker missed a pipe-escaped top-level defmacro name"
+    elif (xal_xif_trait_collide_check(imap_nohij, None, 2, paths, xal_prelude_macro_owners("(xao-pre-item 1 (defmacro pt-x (x) x))\n", 2, {})) is None):
+        return "Self-test failed: linker accepted a trait method named like a prelude wave-generated macro"
+    elif (not al_equal(xal_parse_xme_meta(";; xao-xme-meta: ((\"bar\" \"m1\") (\"baz\"))\n(def main () 1)\n"), cons(["bar", "m1"], ["baz"]))):
+        return "Self-test failed: linker misparsed a valid xao-xme-meta header"
+    elif (not (xal_parse_xme_meta("(def main () 1)\n") is None)):
+        return "Self-test failed: linker accepted an .xme payload missing xao-xme-meta"
+    elif (not (xal_parse_xme_meta(";; xao-xme-meta: ((123) ())\n(def main () 1)\n") is None)):
+        return "Self-test failed: linker accepted a malformed xao-xme-meta header"
+    elif (xal_xif_trait_collide_check_with(imap_nohij, None, 2, paths, {}, map_put({}, "pt-x", 1)) is None):
+        return "Self-test failed: linker accepted a trait method named like an unqualified import"
+    elif (not al_equal(xal_src_unqual_import_names("(IMPORT mb)\n(import mc :as c)\n(import md :only (qux))\n", map_put(map_put({}, "mb", ["bar"]), "mc", ["baz"])), ["qux", "bar"])):
+        return "Self-test failed: linker miscollected unqualified import names from source"
     elif (not (al_num_eq(xal_list_len(al_at(rec, 2)), 1) and
         al_equal(al_at(head(al_at(rec, 2)), 0), "max-of") and
         al_equal(al_at(head(al_at(rec, 2)), 2), stub_con))):
@@ -13499,7 +13768,7 @@ def xal_st_moved_plan_check(td: str):
 
 # Return a fake compiler script that exits 0 after writing malformed XAO7, XIF1, macro-expansion, or prelude output to --out.
 def xal_st_bad_comp_script() -> str:
-    return ("#!/bin/sh\nout=; prev=\nfor a in \"$@\"; do [ \"$prev\" = --out ] && out=$a; prev=$a; done\n" + "case \" $* \" in\n" + "  *\" xa-xao-iface \"*) printf 'XIF1\\nZ bogus\\n' > \"$out\";;\n" + "  *\" xa-xao-expand-unit \"*) printf '(def main () (* 2' > \"$out\";;\n" + "  *\" xa-xao-macro-prelude-srcs \"*) printf '(defmacro m (x)' > \"$out\";;\n" + "  *) printf XAO7 > \"$out\" && head -c 88 /dev/zero >> \"$out\";;\n" + "esac\nexit 0\n")
+    return ("#!/bin/sh\nout=; prev=\nfor a in \"$@\"; do [ \"$prev\" = --out ] && out=$a; prev=$a; done\n" + "case \" $* \" in\n" + "  *\" xa-xao-iface \"*) printf 'XIF1\\nZ bogus\\n' > \"$out\";;\n" + "  *\" xa-xao-expand-unit\"*) printf '(def main () (* 2' > \"$out\";;\n" + "  *\" xa-xao-macro-prelude-srcs \"*) printf '(defmacro m (x)' > \"$out\";;\n" + "  *) printf XAO7 > \"$out\" && head -c 88 /dev/zero >> \"$out\";;\n" + "esac\nexit 0\n")
 
 # Test that path p and its HMAC sidecar are both absent (nothing was signed into the cache).
 # !caps: !fs-ro

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 731 fns, 0 structs | 199 effectful]
+// [Alien pure view (ts) | 748 fns, 0 structs | 200 effectful]
 // effects: sys-exec=37, spawn=8, pmap=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -7607,14 +7607,14 @@ export function xalExecMexpJobNt(job: readonly unknown[], ts: string): unknown {
       [
         comp,
         "--call",
-        "xa-xao-expand-unit",
+        "xa-xao-expand-unit-xme",
         "--aln-file-arg",
         srcTmp,
         "--aln-file-arg",
         preTmp,
         "--arg",
         al_str(idx),
-        "--format-program",
+        "--raw",
         "--out",
         outTmp
       ],
@@ -7645,7 +7645,7 @@ export function xalExecMexpJobNt(job: readonly unknown[], ts: string): unknown {
       } else {
         const txt = ((head(st) === 0n) ? "" : readFile(outTmp));
         sysUnlink(outTmp);
-        if ((!(al_eq(al_at(tryParseLisp(txt), 0n), sym("ok"))))) {
+        if (((xalParseXmeMeta(txt) === null) || (!(al_eq(al_at(tryParseLisp(txt), 0n), sym("ok")))))) {
           return ("Compiler produced malformed macro expansion for " + srcPath);
         } else if (al_truthy(xalAtomicWriteAuthTs(secret, txt, out, 420n, ("xme" + al_str(idx)), ts))) {
           return null;
@@ -10299,48 +10299,56 @@ export function xalXifOtherOwner(ixs: XalIntList, self: bigint): bigint {
 }
 
 /**
- * Checks the trait methods of unit `i` against every definition of the other units and every user macro (macros
- * expand across all units through the shared macro prelude, so a macro of any unit, this one included, would rewrite
- * the method's calls everywhere).
+ * Checks the trait methods of unit `i` against every definition of the other units, every user macro (macros
+ * expand across all units through the shared macro prelude and per-unit wave expansion), and every unqualified
+ * top-level import (`iowners`, which binds a module member in unqualified call position and captures the method).
  */
-export function xalXifTraitCollideUnit(ms: readonly unknown[], i: bigint, owners: ReadonlyMap<string, XalIntList>, mowners: ReadonlyMap<string, bigint>, paths: XalStrList): unknown {
+export function xalXifTraitCollideUnit(ms: readonly unknown[], i: bigint, owners: ReadonlyMap<string, XalIntList>, mowners: ReadonlyMap<string, bigint>, iowners: ReadonlyMap<string, bigint>, paths: XalStrList): unknown {
   if ((ms === null)) {
     return null;
   } else {
     const m = head(head(ms));
     const k = al_map_get_or(mowners, m, -1n);
+    const q = al_map_get_or(iowners, m, -1n);
     const j = xalXifOtherOwner(al_map_get_or(owners, m, null), i);
     if ((k >= 0n)) {
       return ("Link error: trait method " + m + " of trait " + tail(head(ms)) + " (in " + nth(i, paths) + ") collides with the definition of macro " + m + " in " + nth(k, paths));
+    } else if ((q >= 0n)) {
+      return ("Link error: trait method " + m + " of trait " + tail(head(ms)) + " (in " + nth(i, paths) + ") collides with imported name " + m + " in " + nth(q, paths));
     } else if ((j >= 0n)) {
       return ("Link error: trait method " + m + " of trait " + tail(head(ms)) + " (in " + nth(i, paths) + ") collides with the definition of " + m + " in " + nth(j, paths));
     } else {
-      return xalXifTraitCollideUnit(tail(ms), i, owners, mowners, paths);
+      return xalXifTraitCollideUnit(tail(ms), i, owners, mowners, iowners, paths);
     }
   }
 }
 
 /**
  * Trait methods resolve by head name in every unit that sees the trait, so a method named like a function another
- * unit defines (a struct or ADT helper, a typed or untyped public function) or like a user macro of any unit would
- * capture that unit's calls. Rejects every such pair across the whole manifest, independent of which interfaces
- * each unit pulls; `mowners` maps each top-level `defmacro` name to its unit.
+ * unit defines (a struct or ADT helper, a typed or untyped public function), like a user macro of any wave in any
+ * unit (`mowners`), or like an unqualified top-level import (`iowners`) would capture calls. Rejects every such pair
+ * across the whole manifest, independent of which interfaces each unit pulls.
  */
-export function xalXifTraitCollideCheck(imap: XalIdxVecMap, sums: XalVecList, n: bigint, paths: XalStrList, mowners: ReadonlyMap<string, bigint>): unknown {
+export function xalXifTraitCollideCheckWith(imap: XalIdxVecMap, sums: XalVecList, n: bigint, paths: XalStrList, mowners: ReadonlyMap<string, bigint>, iowners: ReadonlyMap<string, bigint>): unknown {
   const owners = xalXifOwnerMap(0n, n, imap, sums, new Map());
-  return xalXifTraitCollideLoop(0n, n, imap, owners, mowners, paths);
+  return xalXifTraitCollideLoop(0n, n, imap, owners, mowners, iowners, paths);
 }
 
-/** Walks every unit's trait records for `xal-xif-trait-collide-check`. */
-export function xalXifTraitCollideLoop(i: bigint, n: bigint, imap: XalIdxVecMap, owners: ReadonlyMap<string, XalIntList>, mowners: ReadonlyMap<string, bigint>, paths: XalStrList): unknown {
+/** Wrapper for `xal-xif-trait-collide-check-with` with no unqualified import owners. */
+export function xalXifTraitCollideCheck(imap: XalIdxVecMap, sums: XalVecList, n: bigint, paths: XalStrList, mowners: ReadonlyMap<string, bigint>): unknown {
+  return xalXifTraitCollideCheckWith(imap, sums, n, paths, mowners, new Map());
+}
+
+/** Walks every unit's trait records for `xal-xif-trait-collide-check-with`. */
+export function xalXifTraitCollideLoop(i: bigint, n: bigint, imap: XalIdxVecMap, owners: ReadonlyMap<string, XalIntList>, mowners: ReadonlyMap<string, bigint>, iowners: ReadonlyMap<string, bigint>, paths: XalStrList): unknown {
   if ((i >= n)) {
     return null;
   } else {
-    const e = xalXifTraitCollideUnit(xalXifTraitMethodsOf(al_at(imap.get(i), 1n), null), i, owners, mowners, paths);
+    const e = xalXifTraitCollideUnit(xalXifTraitMethodsOf(al_at(imap.get(i), 1n), null), i, owners, mowners, iowners, paths);
     if (al_truthy(e)) {
       return e;
     } else {
-      return xalXifTraitCollideLoop(al_wrap((i + 1n)), n, imap, owners, mowners, paths);
+      return xalXifTraitCollideLoop(al_wrap((i + 1n)), n, imap, owners, mowners, iowners, paths);
     }
   }
 }
@@ -10375,10 +10383,10 @@ export function xalMacroNamesLoop(forms: readonly unknown[], acc: XalStrList): X
 
 /**
  * Top-level `defmacro` names of one unit source (nil when it mentions none or does not parse: its compile reports
- * that), after any `#!` line.
+ * that), after any `#!` line; uses `xal-may-have-defmacro-p` so uppercase and `|...|`-escaped spellings are caught.
  */
 export function xalSrcMacroNames(src: string): XalStrList {
-  if ((stringFind(src, "defmacro", 0n) < 0n)) {
+  if ((!al_truthy(xalMayHaveDefmacroP(src)))) {
     return null;
   } else {
     const n = al_len(src);
@@ -10400,6 +10408,103 @@ export function xalPutOwner(names: XalStrList, i: bigint, acc: ReadonlyMap<strin
   }
 }
 
+/** Copies `(name -> unit-idx)` entries for `ks` from `src` into `dst`. */
+export function xalMergeOwnerKeys(ks: XalStrList, src: ReadonlyMap<string, bigint>, dst: ReadonlyMap<string, bigint>): ReadonlyMap<string, bigint> {
+  if ((ks === null)) {
+    return dst;
+  } else {
+    return xalMergeOwnerKeys(tail(ks), src, mapPut(dst, head(ks), src.get(head(ks))));
+  }
+}
+
+/** Merges all `(name -> unit-idx)` entries from `src` into `dst`. */
+export function xalMergeOwnerMap(src: ReadonlyMap<string, bigint>, dst: ReadonlyMap<string, bigint>): ReadonlyMap<string, bigint> {
+  if ((al_len(src) === 0n)) {
+    return dst;
+  } else {
+    return xalMergeOwnerKeys(mapKeys(src), src, dst);
+  }
+}
+
+/**
+ * Parses the authenticated leading `;; xao-xme-meta: ((macs...) (imps...))` line of an `.xme` file, returning
+ * `(macs . imps)` or `nil` when missing or malformed.
+ */
+export function xalParseXmeMeta(txt: string): unknown {
+  if ((!(al_truthy(stringEqAt(txt, 0n, ";; xao-xme-meta: "))))) {
+    return null;
+  } else {
+    const nl = bytesFindByte(txt, 17n, 10n);
+    if ((nl < 0n)) {
+      return null;
+    } else {
+      const r = tryParseLisp(al_sub(txt, 17n, nl));
+      if ((al_eq(al_at(r, 0n), sym("ok")) && pairp(al_at(r, 1n)) && (tail(al_at(r, 1n)) === null))) {
+        const hdr = head(al_at(r, 1n));
+        if ((pairp(hdr) &&
+          pairp(tail(hdr)) &&
+          (tail(tail(hdr)) === null) &&
+          al_truthy(xalXifStrListP(head(hdr))) &&
+          al_truthy(xalXifStrListP(head(tail(hdr)))))) {
+          return cons(head(hdr), head(tail(hdr)));
+        } else {
+          return null;
+        }
+      } else {
+        return null;
+      }
+    }
+  }
+}
+
+/** Records each `(xao-pre-item <uid> (defmacro <name> ...))` of a parsed macro prelude into `acc`. */
+export function xalPreludeMacroOwnersLoop(items: readonly unknown[], nUnits: bigint, acc: ReadonlyMap<string, bigint>): ReadonlyMap<string, bigint> {
+  if ((!pairp(items))) {
+    return acc;
+  } else {
+    const it = head(items);
+    if ((pairp(it) &&
+      symbolp(head(it)) &&
+      (!(head(it) === null)) &&
+      al_equal(stringDowncase(al_str(head(it))), "xao-pre-item") &&
+      pairp(tail(it)) &&
+      numberp(head(tail(it))) &&
+      (head(tail(it)) >= 0n) &&
+      (head(tail(it)) < nUnits) &&
+      pairp(tail(tail(it))) &&
+      (tail(tail(tail(it))) === null))) {
+      const form = nth(2n, it);
+      if ((pairp(form) &&
+        symbolp(head(form)) &&
+        (!(head(form) === null)) &&
+        al_equal(stringDowncase(al_str(head(form))), "defmacro") &&
+        pairp(tail(form)) &&
+        symbolp(nth(1n, form)) &&
+        (!(nth(1n, form) === null)))) {
+        return xalPreludeMacroOwnersLoop(tail(items), nUnits, mapPut(acc, stringDowncase(al_str(nth(1n, form))), head(tail(it))));
+      } else {
+        return xalPreludeMacroOwnersLoop(tail(items), nUnits, acc);
+      }
+    } else {
+      return xalPreludeMacroOwnersLoop(tail(items), nUnits, acc);
+    }
+  }
+}
+
+/** Adds every macro from the extracted manifest prelude `pre-txt` (wave-generated macros included) to `acc`. */
+export function xalPreludeMacroOwners(preTxt: string, nUnits: bigint, acc: ReadonlyMap<string, bigint>): ReadonlyMap<string, bigint> {
+  if ((al_len(preTxt) === 0n)) {
+    return acc;
+  } else {
+    const r = tryParseLisp(preTxt);
+    if (al_eq(al_at(r, 0n), sym("ok"))) {
+      return xalPreludeMacroOwnersLoop(al_at(r, 1n), nUnits, acc);
+    } else {
+      return acc;
+    }
+  }
+}
+
 /**
  * Macro owner map of the unit sources: each top-level `defmacro` name to the index of a unit defining it. Read only
  * when some unit declares a trait.
@@ -10411,6 +10516,184 @@ export function xalMacroOwnerMap(paths: XalStrList, i: bigint, acc: ReadonlyMap<
   } else {
     const src = readFile(head(paths));
     return xalMacroOwnerMap(tail(paths), al_wrap((i + 1n)), (stringp(src) ? xalPutOwner(xalSrcMacroNames(src), i, acc) : acc));
+  }
+}
+
+/** Records every `(__xa_mod_meta mname exps ...)` export list from one unit's XIF1 metas into `acc`. */
+export function xalXifModExpsOf(ms: XalStrList, acc: ReadonlyMap<string, XalStrList>): ReadonlyMap<string, XalStrList> {
+  if ((ms === null)) {
+    return acc;
+  } else {
+    const m = head(ms);
+    const r = (al_truthy(stringEqAt(m, 0n, "(__xa_mod_meta")) ? tryParseLisp(m) : null);
+    const f = (
+      ((!(r === null)) && al_eq(al_at(r, 0n), sym("ok")) && pairp(al_at(r, 1n)))
+        ? head(al_at(r, 1n))
+        : null
+    );
+    return xalXifModExpsOf(tail(ms), (
+      (pairp(f) &&
+        (xalListLen(f) === 6n) &&
+        stringp(nth(1n, f)) &&
+        al_truthy(xalXifStrListP(nth(2n, f))))
+        ? mapPut(acc, stringDowncase(nth(1n, f)), nth(2n, f))
+        : acc
+    ));
+  }
+}
+
+/** Collects `module-name -> exported-names` from all units' XIF1 metas in `imap`. */
+export function xalImapModExports(i: bigint, n: bigint, imap: XalIdxVecMap, acc: ReadonlyMap<string, XalStrList>): ReadonlyMap<string, XalStrList> {
+  if ((i >= n)) {
+    return acc;
+  } else {
+    return xalImapModExports(al_wrap((i + 1n)), n, imap, xalXifModExpsOf(al_at(imap.get(i), 1n), acc));
+  }
+}
+
+/** Records every `(mname exps ...)` entry of `(xao-pre-mods (...))` into `acc`. */
+export function xalPreModEntries(ents: readonly unknown[], acc: ReadonlyMap<string, XalStrList>): ReadonlyMap<string, XalStrList> {
+  if ((!pairp(ents))) {
+    return acc;
+  } else {
+    const e = head(ents);
+    return xalPreModEntries(tail(ents), (
+      (pairp(e) &&
+        (xalListLen(e) === 5n) &&
+        stringp(nth(0n, e)) &&
+        al_truthy(xalXifStrListP(nth(1n, e))))
+        ? mapPut(acc, stringDowncase(nth(0n, e)), nth(1n, e))
+        : acc
+    ));
+  }
+}
+
+/** Adds module export lists carried in `(xao-pre-mods ...)` of a parsed macro prelude into `acc`. */
+export function xalPreludeModExportsLoop(items: readonly unknown[], acc: ReadonlyMap<string, XalStrList>): ReadonlyMap<string, XalStrList> {
+  if ((!pairp(items))) {
+    return acc;
+  } else {
+    const it = head(items);
+    if ((pairp(it) &&
+      symbolp(head(it)) &&
+      (!(head(it) === null)) &&
+      al_equal(stringDowncase(al_str(head(it))), "xao-pre-mods") &&
+      pairp(tail(it)) &&
+      (tail(tail(it)) === null) &&
+      pairp(head(tail(it))))) {
+      return xalPreludeModExportsLoop(tail(items), xalPreModEntries(head(tail(it)), acc));
+    } else {
+      return xalPreludeModExportsLoop(tail(items), acc);
+    }
+  }
+}
+
+/** Collects module export lists from `pre-txt` (covering macro-only modules omitted from `.xme` XIFs). */
+export function xalPreludeModExports(preTxt: string, acc: ReadonlyMap<string, XalStrList>): ReadonlyMap<string, XalStrList> {
+  if ((al_len(preTxt) === 0n)) {
+    return acc;
+  } else {
+    const r = tryParseLisp(preTxt);
+    if (al_eq(al_at(r, 0n), sym("ok"))) {
+      return xalPreludeModExportsLoop(al_at(r, 1n), acc);
+    } else {
+      return acc;
+    }
+  }
+}
+
+/** Lowercases symbol elements of an `(import m :only (...))` list onto `acc`. */
+export function xalSymNamesLower(xs: readonly unknown[], acc: XalStrList): XalStrList {
+  if ((!pairp(xs))) {
+    return acc;
+  } else if ((symbolp(head(xs)) && (!(head(xs) === null)))) {
+    return xalSymNamesLower(tail(xs), cons(stringDowncase(al_str(head(xs))), acc));
+  } else {
+    return xalSymNamesLower(tail(xs), acc);
+  }
+}
+
+/** Prepends all elements of `xs` onto `acc`. */
+export function xalStrPrepend(xs: XalStrList, acc: XalStrList): XalStrList {
+  if ((xs === null)) {
+    return acc;
+  } else {
+    return xalStrPrepend(tail(xs), cons(head(xs), acc));
+  }
+}
+
+/** Scans `(import <mod> ...)` options, returning `(has-as has-only . only-syms)`. */
+export function xalImportOpts(opts: readonly unknown[], hasAs: boolean, hasOnly: boolean, onlySyms: readonly unknown[]): unknown {
+  if ((!pairp(opts))) {
+    return cons(hasAs, cons(hasOnly, onlySyms));
+  } else if ((symbolp(head(opts)) && (!(head(opts) === null)) && pairp(tail(opts)))) {
+    const k = stringDowncase(al_str(head(opts)));
+    if (al_equal(k, ":as")) {
+      return xalImportOpts(tail(tail(opts)), true, hasOnly, onlySyms);
+    } else if (al_equal(k, ":only")) {
+      return xalImportOpts(tail(tail(opts)), hasAs, true, head(tail(opts)));
+    } else {
+      return xalImportOpts(tail(opts), hasAs, hasOnly, onlySyms);
+    }
+  } else {
+    return xalImportOpts(tail(opts), hasAs, hasOnly, onlySyms);
+  }
+}
+
+/** Collects unqualified names bound by top-level `(import ...)` forms using `mod-exps`. */
+export function xalImportNamesLoop(forms: readonly unknown[], modExps: ReadonlyMap<string, XalStrList>, acc: XalStrList): XalStrList {
+  if ((!pairp(forms))) {
+    return acc;
+  } else {
+    const f = head(forms);
+    if ((pairp(f) &&
+      symbolp(head(f)) &&
+      (!(head(f) === null)) &&
+      al_equal(stringDowncase(al_str(head(f))), "import") &&
+      pairp(tail(f)) &&
+      symbolp(head(tail(f))) &&
+      (!(head(tail(f)) === null)))) {
+      const tname = stringDowncase(al_str(head(tail(f))));
+      const op = xalImportOpts(tail(tail(f)), null, null, null);
+      const hasAs = head(op);
+      const hasOnly = head(tail(op));
+      const onlySyms = tail(tail(op));
+      if (al_truthy(hasAs)) {
+        return xalImportNamesLoop(tail(forms), modExps, acc);
+      } else if (al_truthy(hasOnly)) {
+        return xalImportNamesLoop(tail(forms), modExps, xalSymNamesLower(onlySyms, acc));
+      } else {
+        return xalImportNamesLoop(tail(forms), modExps, xalStrPrepend(al_map_get_or(modExps, tname, null), acc));
+      }
+    } else {
+      return xalImportNamesLoop(tail(forms), modExps, acc);
+    }
+  }
+}
+
+/** Unqualified imported names of one unit source (handles uppercase `IMPORT` and `|...|`-escaped spellings). */
+export function xalSrcUnqualImportNames(src: string, modExps: ReadonlyMap<string, XalStrList>): XalStrList {
+  if ((!((bytesFindByte(src, 0n, 124n) >= 0n) || (stringFind(stringDowncase(src), "import", 0n) >= 0n)))) {
+    return null;
+  } else {
+    const n = al_len(src);
+    const r = tryParseLisp(al_sub(src, xalSkipShebang(src, n), n));
+    if (al_eq(al_at(r, 0n), sym("ok"))) {
+      return xalImportNamesLoop(al_at(r, 1n), modExps, null);
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Owner map of unqualified top-level imported names across all unit sources. Read only when some unit declares a trait. */
+/** @caps !fs-ro */
+export function xalImportOwnerMap(paths: XalStrList, modExps: ReadonlyMap<string, XalStrList>, i: bigint, acc: ReadonlyMap<string, bigint>): unknown {
+  if ((paths === null)) {
+    return acc;
+  } else {
+    const src = readFile(head(paths));
+    return xalImportOwnerMap(tail(paths), modExps, al_wrap((i + 1n)), (stringp(src) ? xalPutOwner(xalSrcUnqualImportNames(src, modExps), i, acc) : acc));
   }
 }
 
@@ -11275,7 +11558,7 @@ export function xalUnitNeedsMexpP(src: unknown, pmset: unknown): unknown {
 
 /** Compute the content-addressed cache path ('xme_<sha256>.xme') for one macro-expanded unit. */
 export function xalXmePath(cacheDir: string, compKey: string, idx: bigint, srcSha: string, preSha: string): string {
-  return xalPathJoin(cacheDir, ("xme_" + xalSha256MultiHex([compKey, "xme2", al_str(idx), srcSha, preSha]) + ".xme"));
+  return xalPathJoin(cacheDir, ("xme_" + xalSha256MultiHex([compKey, "xme3", al_str(idx), srcSha, preSha]) + ".xme"));
 }
 
 /** Probe HMAC-authenticated .xme expanded units (skipping provably no-op units) and enqueue parallel 'mexp' jobs for misses. */
@@ -11319,39 +11602,47 @@ export function xalXmeCollectLoop(fstats: XalVecList, srcShas: XalStrList, srcs:
   }
 }
 
-/** Authenticate and hash cached .xme expanded units while passing skipped no-op unit fstats through directly. */
+/**
+ * Authenticate and hash cached .xme expanded units while collecting per-unit wave-defined macro and unqualified
+ * import owners from each authenticated `.xme` header and passing skipped no-op unit fstats through directly.
+ */
 /** @caps (!fs-ro !try) */
-export function xalXmeLoadFstats(entries: readonly unknown[], secret: string, idx: bigint, pathsRev: XalStrList, fstatsRev: XalVecList): unknown {
+export function xalXmeLoadFstats(entries: readonly unknown[], secret: string, idx: bigint, pathsRev: XalStrList, fstatsRev: XalVecList, mowners: ReadonlyMap<string, bigint>, iowners: ReadonlyMap<string, bigint>): unknown {
   if ((entries === null)) {
-    return [reverse(pathsRev), reverse(fstatsRev), null];
+    return [reverse(pathsRev), reverse(fstatsRev), mowners, iowners, null];
   } else {
     const ent = head(entries);
     if ((head(ent) === null)) {
       const fs = tail(ent);
-      return xalXmeLoadFstats(tail(entries), secret, al_wrap((idx + 1n)), cons(al_at(fs, 1n), pathsRev), cons(fs, fstatsRev));
+      return xalXmeLoadFstats(tail(entries), secret, al_wrap((idx + 1n)), cons(al_at(fs, 1n), pathsRev), cons(fs, fstatsRev), mowners, iowners);
     } else {
       const xp = tail(ent);
       const txt = xalReadAuthentic(secret, xp);
       if ((txt === null)) {
-        return [null, null, ("Cannot read cached macro expansion: " + xp)];
+        return [null, null, new Map(), new Map(), ("Cannot read cached macro expansion: " + xp)];
       } else {
-        return xalXmeLoadFstats(tail(entries), secret, al_wrap((idx + 1n)), cons(xp, pathsRev), cons([idx, xp, al_len(txt), 0n, xalHash16(txt)], fstatsRev));
+        const meta = xalParseXmeMeta(txt);
+        if ((meta === null)) {
+          return [null, null, new Map(), new Map(), ("Malformed cached macro expansion metadata: " + xp)];
+        } else {
+          return xalXmeLoadFstats(tail(entries), secret, al_wrap((idx + 1n)), cons(xp, pathsRev), cons([idx, xp, al_len(txt), 0n, xalHash16(txt)], fstatsRev), xalPutOwner(head(meta), idx, mowners), xalPutOwner(tail(meta), idx, iowners));
+        }
       }
     }
   }
 }
 
-/** When any manifest file has a defmacro, extract and cache the shared macro prelude (.xmp) and expand only affected units in parallel (.xme), reusing src-map when no macros exist. */
+/** When any manifest file has a defmacro, extract and cache the shared macro prelude (.xmp) and expand only affected units in parallel (.xme), reusing src-map when no macros exist; returns (values eff-paths eff-fstats eff-src-map pre-txt xme-mowners xme-iowners err). */
 /** @caps (!io !fs !exec !actors !try) */
 export function xalPrepareMacroFstatsWith(userPaths: unknown, fstats: unknown, srcMap: unknown, compKey: unknown, cacheDir: unknown, compilerBin: unknown, secret: unknown, nw: unknown): unknown {
   const [hasMac, herr] = xalAnyHasDefmacroLoopWith(fstats, srcMap);
   if (al_truthy(herr)) {
-    return [null, null, null, herr];
+    return [null, null, null, "", new Map(), new Map(), herr];
   } else if ((hasMac === null)) {
-    return [userPaths, fstats, srcMap, null];
+    return [userPaths, fstats, srcMap, "", new Map(), new Map(), null];
   } else {
-    const [effP, effF, err] = xalPrepareMacroFstats(userPaths, fstats, compKey, cacheDir, compilerBin, secret, nw);
-    return [effP, effF, null, err];
+    const [effP, effF, preTxt, xmeM, xmeI, err] = xalPrepareMacroFstats(userPaths, fstats, compKey, cacheDir, compilerBin, secret, nw);
+    return [effP, effF, null, preTxt, xmeM, xmeI, err];
   }
 }
 
@@ -11449,7 +11740,7 @@ export function xalExtractMacroPrelude(srcs: XalStrList, compilerBin: string, ca
 /** @caps (!io !fs !exec !actors !try) */
 export function xalMacroFstatsFromPrelude(preTxt: string, userPaths: XalStrList, fstats: XalVecList, srcShas: XalStrList, srcs: XalStrList, compKey: string, cacheDir: string, compilerBin: string, secret: string, nw: bigint, ts: string): unknown {
   if ((al_len(preTxt) === 0n)) {
-    return [userPaths, fstats, null];
+    return [userPaths, fstats, "", new Map(), new Map(), null];
   } else {
     const preSha = xalSha256MultiHex([compKey, "xmac2", preTxt]);
     const prePath = xalPathJoin(cacheDir, ("xmp_" + preSha + ".xmp"));
@@ -11465,21 +11756,21 @@ export function xalMacroFstatsFromPrelude(preTxt: string, userPaths: XalStrList,
     );
     if ((!(al_eq(al_at(preRes, 0n), sym("ok"))))) {
       xalCleanupAtomicTmps(prePath, "xmp", ts);
-      return [null, null, ("Failed writing macro prelude cache: " + prePath + " (" + al_at(preRes, 1n) + ")")];
+      return [null, null, "", new Map(), new Map(), ("Failed writing macro prelude cache: " + prePath + " (" + al_at(preRes, 1n) + ")")];
     } else if ((!(al_truthy(al_at(preRes, 1n))))) {
-      return [null, null, ("Failed writing macro prelude cache: " + prePath)];
+      return [null, null, "", new Map(), new Map(), ("Failed writing macro prelude cache: " + prePath)];
     } else {
       const pmset = xalPreludeMacroNames(preTxt);
       const [jobs, entries] = xalXmeCollectLoop(fstats, srcShas, srcs, pmset, prePath, preSha, compKey, cacheDir, compilerBin, secret, new Map(), null, null);
       const jerr = xalRunCompileJobs(jobs, nw);
       if (al_truthy(jerr)) {
-        return [null, null, jerr];
+        return [null, null, "", new Map(), new Map(), jerr];
       } else {
-        const [effPaths, effFstats, lerr] = xalXmeLoadFstats(entries, secret, 0n, null, null);
+        const [effPaths, effFstats, xmeM, xmeI, lerr] = xalXmeLoadFstats(entries, secret, 0n, null, null, new Map(), new Map());
         if (al_truthy(lerr)) {
-          return [null, null, lerr];
+          return [null, null, "", new Map(), new Map(), lerr];
         } else {
-          return [effPaths, effFstats, null];
+          return [effPaths, effFstats, preTxt, xmeM, xmeI, null];
         }
       }
     }
@@ -11494,13 +11785,13 @@ export function xalMacroFstatsFromPrelude(preTxt: string, userPaths: XalStrList,
 export function xalPrepareMacroFstats(userPaths: XalStrList, fstats: XalVecList, compKey: string, cacheDir: string, compilerBin: string, secret: string, nw: bigint): unknown {
   const [hasMac, herr] = xalAnyHasDefmacroLoop(fstats);
   if (al_truthy(herr)) {
-    return [null, null, herr];
+    return [null, null, "", new Map(), new Map(), herr];
   } else if ((hasMac === null)) {
-    return [userPaths, fstats, null];
+    return [userPaths, fstats, "", new Map(), new Map(), null];
   } else {
     const [srcShas, srcs, cerr] = xalPackageUnitSrcsLoop(fstats, null, null);
     if (al_truthy(cerr)) {
-      return [null, null, cerr];
+      return [null, null, "", new Map(), new Map(), cerr];
     } else {
       const ts = al_str(sysTimeNs());
       const memoPath = xalPreludeMemoPath(cacheDir, compKey, srcShas);
@@ -11510,7 +11801,7 @@ export function xalPrepareMacroFstats(userPaths: XalStrList, fstats: XalVecList,
       } else {
         const [preTxt, perr] = xalExtractMacroPrelude(srcs, compilerBin, cacheDir, ts);
         if (al_truthy(perr)) {
-          return [null, null, perr];
+          return [null, null, "", new Map(), new Map(), perr];
         } else {
           const mw = xaTry(
             (() => {
@@ -12869,7 +13160,7 @@ export function xalJoinRtActor(rtPid: unknown): unknown {
 /** @caps (!io !fs !exec !actors !try) */
 export function xalIncrPipeline(userPaths: unknown, fstats: unknown, srcMap: unknown, rtX2: unknown, rtHit: unknown, rtRaw: unknown, rtSeqJob: unknown, manifestPath: unknown, outElf: unknown, compilerBin: unknown, compKey: unknown, compilerLabel: unknown, secret: unknown, target: unknown, isA64: unknown, cacheDir: unknown, nw: unknown, bssSize: unknown, tScan0: unknown, tcMode: unknown): unknown {
   const nUser = xalListLen(userPaths);
-  const [effPaths, effFstats, effSrcMap, macErr] = xalPrepareMacroFstatsWith(userPaths, fstats, srcMap, compKey, cacheDir, compilerBin, secret, nw);
+  const [effPaths, effFstats, effSrcMap, preTxt, xmeMowners, xmeIowners, macErr] = xalPrepareMacroFstatsWith(userPaths, fstats, srcMap, compKey, cacheDir, compilerBin, secret, nw);
   if (al_truthy(macErr)) {
     return [null, null, 0n, 0n, macErr, null];
   } else {
@@ -12933,7 +13224,13 @@ export function xalIncrPipeline(userPaths: unknown, fstats: unknown, srcMap: unk
               xalXifDupCheck(0n, al_len(xifXps), imap0, userPaths, new Map()),
               () => (
                 al_truthy(xalXifAnyTraitP(0n, al_len(xifXps), imap0))
-                  ? xalXifTraitCollideCheck(imap0, sums, al_len(xifXps), userPaths, xalMacroOwnerMap(userPaths, 0n, new Map()))
+                  ? (() => {
+                    const nU = al_len(xifXps);
+                    const modExps = xalPreludeModExports(preTxt, xalImapModExports(0n, nU, imap0, new Map()));
+                    const mowners = xalMergeOwnerMap(xmeMowners, xalPreludeMacroOwners(preTxt, nUser, xalMacroOwnerMap(userPaths, 0n, new Map())));
+                    const iowners = xalMergeOwnerMap(xmeIowners, xalImportOwnerMap(userPaths, modExps, 0n, new Map()));
+                    return xalXifTraitCollideCheckWith(imap0, sums, nU, userPaths, mowners, iowners);
+                  })()
                   : null
               )
             );
@@ -13990,6 +14287,22 @@ export function xalRunSelfTestT9cTypes(): unknown {
     return "Self-test failed: linker accepted a trait method named like a user macro";
   } else if ((!(al_equal(xalSrcMacroNames("#!/usr/bin/env alien-run\n(defmacro twice (e) e)\n(def f () 1)\n"), ["twice"])))) {
     return "Self-test failed: linker missed a top-level defmacro name";
+  } else if ((!(al_equal(xalSrcMacroNames("(DEFMACRO twice (e) e)\n"), ["twice"])))) {
+    return "Self-test failed: linker missed an uppercase top-level DEFMACRO name";
+  } else if ((!(al_equal(xalSrcMacroNames("(|de\\fmacro| twice (e) e)\n"), ["twice"])))) {
+    return "Self-test failed: linker missed a pipe-escaped top-level defmacro name";
+  } else if ((xalXifTraitCollideCheck(imapNohij, null, 2n, paths, xalPreludeMacroOwners("(xao-pre-item 1 (defmacro pt-x (x) x))\n", 2n, new Map())) === null)) {
+    return "Self-test failed: linker accepted a trait method named like a prelude wave-generated macro";
+  } else if ((!(al_equal(xalParseXmeMeta(";; xao-xme-meta: ((\"bar\" \"m1\") (\"baz\"))\n(def main () 1)\n"), cons(["bar", "m1"], ["baz"]))))) {
+    return "Self-test failed: linker misparsed a valid xao-xme-meta header";
+  } else if ((!(xalParseXmeMeta("(def main () 1)\n") === null))) {
+    return "Self-test failed: linker accepted an .xme payload missing xao-xme-meta";
+  } else if ((!(xalParseXmeMeta(";; xao-xme-meta: ((123) ())\n(def main () 1)\n") === null))) {
+    return "Self-test failed: linker accepted a malformed xao-xme-meta header";
+  } else if ((xalXifTraitCollideCheckWith(imapNohij, null, 2n, paths, new Map(), mapPut(new Map(), "pt-x", 1n)) === null)) {
+    return "Self-test failed: linker accepted a trait method named like an unqualified import";
+  } else if ((!(al_equal(xalSrcUnqualImportNames("(IMPORT mb)\n(import mc :as c)\n(import md :only (qux))\n", mapPut(mapPut(new Map(), "mb", ["bar"]), "mc", ["baz"])), ["qux", "bar"])))) {
+    return "Self-test failed: linker miscollected unqualified import names from source";
   } else if ((!((xalListLen(al_at(rec, 2n)) === 1n) &&
     al_equal(al_at(head(al_at(rec, 2n)), 0n), "max-of") &&
     al_equal(al_at(head(al_at(rec, 2n)), 2n), stubCon)))) {
@@ -15751,7 +16064,7 @@ export function xalStMovedPlanCheck(td: string): unknown {
 
 /** Return a fake compiler script that exits 0 after writing malformed XAO7, XIF1, macro-expansion, or prelude output to --out. */
 export function xalStBadCompScript(): string {
-  return ("#!/bin/sh\nout=; prev=\nfor a in \"$@\"; do [ \"$prev\" = --out ] && out=$a; prev=$a; done\n" + "case \" $* \" in\n" + "  *\" xa-xao-iface \"*) printf 'XIF1\\nZ bogus\\n' > \"$out\";;\n" + "  *\" xa-xao-expand-unit \"*) printf '(def main () (* 2' > \"$out\";;\n" + "  *\" xa-xao-macro-prelude-srcs \"*) printf '(defmacro m (x)' > \"$out\";;\n" + "  *) printf XAO7 > \"$out\" && head -c 88 /dev/zero >> \"$out\";;\n" + "esac\nexit 0\n");
+  return ("#!/bin/sh\nout=; prev=\nfor a in \"$@\"; do [ \"$prev\" = --out ] && out=$a; prev=$a; done\n" + "case \" $* \" in\n" + "  *\" xa-xao-iface \"*) printf 'XIF1\\nZ bogus\\n' > \"$out\";;\n" + "  *\" xa-xao-expand-unit\"*) printf '(def main () (* 2' > \"$out\";;\n" + "  *\" xa-xao-macro-prelude-srcs \"*) printf '(defmacro m (x)' > \"$out\";;\n" + "  *) printf XAO7 > \"$out\" && head -c 88 /dev/zero >> \"$out\";;\n" + "esac\nexit 0\n");
 }
 
 /** Test that path p and its HMAC sidecar are both absent (nothing was signed into the cache). */
