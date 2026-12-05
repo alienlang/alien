@@ -12,21 +12,23 @@
 
 Alien compiles pure S-expression ASTs through one portable SSA compiler (**AIR**) into standalone, static, zero-libc Linux ELF64 executables for **x86-64** and **AArch64**, strict W^X in-process JIT machine code, and kernel-checked **Lean 4** proofs. The day-to-day toolchain (compiler, linker, optimizer, evaluator, renderer, formatter, native verifier, fuzzer, test suite) is self-hosted in Alien and needs **no `gcc`, no `as`/`ld`, no `libc`, and no Python**.
 
+For updates follow [@yarivs](http://x.com/yarivs).
+
 ---
 
 ## Highlights
 
 - **Zero Syntax Overhead**: Pure S-expression ASTs eliminate parser ceremony and syntax edge cases, letting AI agents generate, edit, and transform code reliably while compiling directly to native x86-64 and AArch64 machine code.
-- **Immutable & Effect-Safe by Default**: All values are strictly immutable and functions are pure unless explicitly tagged with [transitive capabilities](docs/verification-and-security.md#5-static-effect--capability-system-caps--dyn) (`!io`, `!net`, `!try`), preventing hidden side effects, shared-state bugs, and silent privilege escalation.
+- **Pure & Immutable by Default**: All values are strictly immutable and functions are pure unless explicitly tagged with [transitive capabilities](docs/verification-and-security.md#5-static-effect--capability-system-caps--dyn) (`!io`, `!net`, `!try`), giving deterministic tests, data-race-free parallelism, stronger compiler optimization, static `--caps none` containment, and 1-to-1 Lean 4 proofs ([why purity matters](#4-pure-by-default--static-capability-checking)).
 - **Optional Strong Static Typing**: Gradual static typing (generic ADTs, parameterized containers, nullable `(? T)` and closed unions `(or T1 T2 ...)` with flow-sensitive narrowing, fixed-arity `(tuple ...)`, parameterized `(future T)`, typed actors `(pid M)`, typed `&rest`, checked `(values ...)` and typed `lambda`/`bind`, effect-polymorphic `(fn ... !e)`, and affine uniqueness [`!T`](docs/language-guide.md#explicit-affine-unique-types-t)) catches bugs early and unlocks unboxed native speed, zero-allocation in-place updates, and AVX2 SIMD. Dial checking per command from [`--no-typecheck`](docs/cli-and-tooling.md#--no-typecheck-reference--compatibility) through default gradual typing to opt-in [`--strict-types`](docs/cli-and-tooling.md#--strict-types-reference--compatibility) ([Language Guide](docs/language-guide.md#data-types-generics-struct-data-and-match)).
 - **Explicit, Contained Error Handling**: Replaces unchecked exceptions with three clear layers (safe default lookups, pure [`Option`](lib/result.aln#L19)/[`Result`](lib/result.aln#L22) values, and isolated [`!try`](docs/language-guide.md#layer-3-nestable-try-fault-boundaries-xa-try--actor-supervision) / Erlang-style actor supervision) so expected errors stay explicit and unexpected faults stay contained ([Error Handling Model](docs/language-guide.md#error-handling-model-rusterlang-3-layer-split)).
-- **Built-In Formal Verification (Beyond Rust-Style Safety)**: Write a function with an inline contract and get free mathematical guarantees against regressions across **every possible input**, not just tested cases or memory safety alone (`0` static hazards vs `145` in Rust; **13/13** auto-proved freebie theorems in [`contracts_demo.lean`](bench/verify/contracts_demo.lean) plus **512** kernel-checked Lean 4 theorems with `0 sorry`).
+- **Built-In Formal Verification (Beyond Rust-Style Safety)**: Write a function with an inline contract and get free mathematical guarantees against regressions across **every possible input**, not just tested cases or memory safety alone (`0` static hazards vs `145` in Rust; **13/13** auto-proved freebie theorems in [`contracts_demo.lean`](bench/verify/contracts_demo.lean) plus **512** kernel-checked Lean 4 theorems with `0 sorry`; [verifiability benchmarks](#verifiability--token-efficiency)).
 <!-- BENCH:HIGHLIGHTS_SPEED:START -->
-- **Fast Compilation & Native Speed**: Compiles **6.7x–23.1x faster** than C `-O2` / Rust `-O` (~110 ms cold, ~29 ms warm daemon); in steady-state runtime, `-O2` beats `rustc -O` by up to **2.39x**, Go by up to **1.85x**, and `gcc -O2` by **5.1x** on AVX2 SIMD ([benchmarks](#benchmarks-at-a-glance)).
+- **Fast Compilation & Native Speed**: Compiles **16.0x–48.7x faster** than C `-O2` / Rust `-O` (~51 ms cold, ~29 ms warm daemon); in steady-state runtime, `-O2` beats `rustc -O` by up to **2.76x**, Node.js by up to **7.71x**, Go by up to **2.49x**, and `gcc -O2` by **5.1x** on AVX2 SIMD ([benchmarks](#benchmarks-at-a-glance)).
 <!-- BENCH:HIGHLIGHTS_SPEED:END -->
-- **Unified Concurrency & Opt-In Green Actors (`--acr`)**: Strict immutability unifies [zero-copy multicore parallelism](docs/language-guide.md#zero-capability-pure-fork-join-par-let-pmap-vec-pfold-par-run-future) (`par-let`/`pmap`/`pfold`), [Erlang-style local/distributed OS-thread actors](docs/language-guide.md#actor-message-passing-primitives-actors), and the first-party opt-in **ACR** (`--acr`) M:N preemptive green-actor runtime (supervision trees, non-blocking TCP/UDP/Unix sockets, HTTP/1.1 and SSE, 100k+ live actors on x86-64 & AArch64 with zero stock overhead; [Concurrency Guide](docs/concurrency-guide.md)).
+- **Unified Concurrency & Opt-In Green Actors (`--acr`)**: Strict immutability unifies [zero-copy multicore parallelism](docs/language-guide.md#zero-capability-pure-fork-join-par-let-pmap-vec-pfold-par-run-future) (`par-let`/`pmap`/`pfold`), [Erlang-style local/distributed OS-thread actors](docs/language-guide.md#actor-message-passing-primitives-actors), and the first-party opt-in **ACR** (`--acr`) M:N preemptive green-actor runtime (supervision trees, non-blocking TCP/UDP/Unix sockets, HTTP/1.1 and SSE, 100k+ live actors on x86-64 & AArch64 with zero stock overhead; [Concurrency Guide](docs/concurrency-guide.md), [concurrency benchmarks](#concurrency---acr-vs-go-erlang-nodejs-c--rust)).
 <!-- BENCH:HIGHLIGHTS_TOKENS:START -->
-- **Lowest Agent Token Cost**: Most compact of all 6 benchmarked languages, using **1.5x–1.9x fewer LLM tokens** than Go, Rust, and C11 (and fewer than Python) with zero ownership boilerplate ([charts](#verifiability--token-efficiency)).
+- **Lowest Agent Token Cost**: Most compact of all 7 benchmarked languages, using **1.5x–1.9x fewer LLM tokens** than Node.js, Go, Rust, and C11 (and fewer than Python) with zero ownership boilerplate ([charts](#verifiability--token-efficiency)).
 <!-- BENCH:HIGHLIGHTS_TOKENS:END -->
 - **Human Code Review Views**: Keep the repo 100% pure S-expressions for agents while rendering readable **Python**, **TypeScript**, **JavaScript**, **Rust**, **Go**, or **Erlang** views on demand, in `git diff`, or under [`src_rendered/`](src_rendered/), so humans do not need to read Lisp to review code.
 - **One Portable Compiler, Two Native Targets**: Every program, and the runtime itself, flows through AIR, a typed two-level SSA IR, to native x86-64 (AVX2/SSE2/FMA) and AArch64 (128-bit NEON) code; `--target aarch64-linux` cross-compiles from any host with no external toolchain ([AIR spec](docs/AIR.md)).
@@ -51,7 +53,7 @@ Alien spans the full latency-vs-assurance spectrum in one language and runtime, 
             ─► static ELF64 · XAO7 objects · W^X JIT
 ```
 
-One compiler (29 Stage-0 Alien modules under [`src/`](src/)), two native targets, and no external assembler, linker, or libc. The runtime is written in Alien-S and lowers through the same pipeline, and `--acr` swaps in the opt-in [ACR](docs/ACR.md) green-actor runtime. See the [AIR spec](docs/AIR.md) and [Compiler Internals](docs/internals.md).
+One compiler (29 Stage-0 Alien modules under [`src/`](src/)), two native targets, and no external assembler, linker, or libc. The runtime is written in Alien-S and lowers through the same pipeline, and `--acr` swaps in the opt-in [ACR](docs/ACR.md) green-actor runtime. See the [AIR spec](docs/AIR.md), [Compiler Internals](docs/internals.md), and [compile & runtime benchmarks](#compile-time--runtime).
 
 ---
 
@@ -123,7 +125,7 @@ theorem unwrap_positive_spec (__xal_var_opt : OptionVal Int) (__xal_var_fallback
   (if (> spend balance) 0 (- balance spend)))  ; dropping the `if` fails --verify / --verify-native
 ```
 
-If a refactor drops the guard, unit tests with `spend <= balance` still pass, but both `alien --verify-native` and `alien --verify` reject the changed implementation. See the 13 auto-extracted freebie theorems in [`bench/verify/contracts_demo.lean`](bench/verify/contracts_demo.lean), 8 compiler/evaluator theorems in [`bench/verify/alien_proofs.lean`](bench/verify/alien_proofs.lean), [Empirical Proof: Real Bugs Caught by Verification](docs/verification-and-security.md#empirical-proof-real-bugs-caught-by-verification), and [Why Formal Verification & Workflows](docs/verification-and-security.md#why-formal-verification-and-why-lean-4).
+If a refactor drops the guard, unit tests with `spend <= balance` still pass, but both `alien --verify-native` and `alien --verify` reject the changed implementation. See the 13 auto-extracted freebie theorems in [`bench/verify/contracts_demo.lean`](bench/verify/contracts_demo.lean), 8 compiler/evaluator theorems in [`bench/verify/alien_proofs.lean`](bench/verify/alien_proofs.lean), [Empirical Proof: Real Bugs Caught by Verification](docs/verification-and-security.md#empirical-proof-real-bugs-caught-by-verification), [Why Formal Verification & Workflows](docs/verification-and-security.md#why-formal-verification-and-why-lean-4), and [verifiability benchmarks](#verifiability--token-efficiency).
 
 ### 2. Parameterized Containers, Polymorphic Functions & Typed `Result`
 
@@ -307,6 +309,14 @@ build/alien --file effects.aln --caps none --out-elf /tmp/effects
 # => LispError: Capability error in main: declared !io not allowed by module --caps
 ```
 
+**Why pure by default matters:**
+
+1. **Deterministic testing & zero hidden-state bugs**: pure functions depend only on their arguments (and immutable constants), eliminating mutable global state, hidden mutation, and order-dependent state bugs.
+2. **Fearless pure parallelism**: immutable values and statically checked pure workers (`par-let`, `pmap-vec`, `pfold`, all valid under `--caps none`) borrow read-only inputs across cores with no user-level locks, no defensive input copies, and no data races.
+3. **Stronger compiler optimization**: purity lets the compiler safely apply GVN/CSE, DCE, bounds-check elimination (BCE), read-only PRE on non-loop joins, and in-place FBIP reuse ([compile & runtime benchmarks](#compile-time--runtime)).
+4. **Static capability containment**: side effects (`!io`, `!fs-ro`, `!fs`, `!net`, `!exec`, `!actors`, `!jit`, `!try`, `!ffi`) are explicit and transitive, so AI-generated code or third-party modules can be locked down to `--caps none` at compile time.
+5. **Direct formal verification**: pure functions in the modeled verification subset have no aliasing or mutation hazards, letting `alien --lean` / `--verify` extract them 1-to-1 into `0 sorry` Lean 4 proofs ([verifiability benchmarks](#verifiability--token-efficiency)).
+
 ### 5. Pure Parallelism & Erlang-Style Actors
 
 Because values are strictly immutable, fork-join parallelism ([`par-let`](docs/api-reference.md#zero-capability-pure-concurrency), [`pmap-vec`](docs/api-reference.md#zero-capability-pure-concurrency), deterministic [`pfold`](docs/api-reference.md#zero-capability-pure-concurrency)) needs zero locks and even passes `--caps none`:
@@ -390,7 +400,7 @@ build/alien --acr --file actors.aln --run main
 # => 369
 ```
 
-For massive concurrency (hundreds to 100k+ live actors), supervision trees ([`lib/acr_supervisor.aln`](lib/acr_supervisor.aln)), and non-blocking `epoll` TCP/Unix networking ([`lib/acr_net.aln`](lib/acr_net.aln), `unix-*`), pass `--acr` (zero overhead on default stock builds). See the **[Concurrency Guide](docs/concurrency-guide.md)** for full examples, benchmarks, and guidance on when to pick pure fork-join, stock OS threads, or ACR.
+For massive concurrency (hundreds to 100k+ live actors), supervision trees ([`lib/acr_supervisor.aln`](lib/acr_supervisor.aln)), and non-blocking `epoll` TCP/Unix networking ([`lib/acr_net.aln`](lib/acr_net.aln), `unix-*`), pass `--acr` (zero overhead on default stock builds). See the **[Concurrency Guide](docs/concurrency-guide.md)** for full examples and guidance on when to pick pure fork-join, stock OS threads, or ACR, and compare head-to-head results in the [6-language concurrency benchmarks](#concurrency---acr-vs-go-erlang-nodejs-c--rust).
 
 > **Shorter with hygienic macros (token efficiency):** Because Alien compiles pure S-expressions with staged hygienic [`defmacro`](docs/language-guide.md#staged-hygienic-macros-defmacro) (`var#` auto-gensyms prevent variable capture), recurring concurrency patterns collapse into reusable one-liners with zero runtime overhead. A single 2-worker example does not save many tokens on its own, but `await-sum` is a generic macro that scales to arbitrarily many workers or repetitive spawn/receive patterns across a codebase without repeating `spawn` or `recv-match`:
 >
@@ -483,63 +493,13 @@ build/alien --acr -O2 --lib-dir lib --acr-workers 4 --file tcp_echo.aln --run ma
 
 ---
 
-## Benchmarks at a Glance
-
-> **Note:** Alien's compiler, optimizer, and runtime are undergoing active, ongoing optimization, so the numbers below reflect a point-in-time snapshot and may continue to improve (re-run `make bench` to refresh locally).
-
-Head-to-head across **6 languages** (**Alien `-O1`/`-O2`**, **C11 `gcc -O0`/`-O2`**, **Rust `rustc -O0`/`-O`**, **Go**, **Erlang/OTP**, and **Python**) on the 4-workload **Mini-Alien** core + **Workload 5: Lean 4 Formal Verifiability** (100% bit-for-bit identical stdout across all 9 execution arms and `0 sorry` Lean `4.36.0` proofs; raw data in [`bench/results.json`](bench/results.json) and [`bench/verify/verif_results.json`](bench/verify/verif_results.json); reproduce with `make bench` and `make verify`). **Compile time** and **runtime** are shown separately:
-
-![Compile Time](docs/assets/bench-compile-time.svg)
-
-![Runtime Comparison](docs/assets/bench-steady-state.svg)
-
-<!-- BENCH:HEADLINE_TABLE:START -->
-| Metric (Compile & Runtime Separate) | **Alien `-O1` / `-O2`** | C `-O0` / `-O2` | Rust `-O0` / `-O` | Go (`go1.27.3`) | Erlang (BEAM OTP 26) | Python (CPython 3.12) |
-|---|---:|---:|---:|---:|---:|---:|
-| **Cold Compile** | **110.4 / 135.1 ms** | 205.1 / 898.4 ms | 793.3 / 2,546.8 ms | 99.0 ms | 1,182.2 ms | n/a |
-| **Runtime:** `parse-audit` (`1.36M` nodes) | **170.5 / 105.2 ms** | 259.7 / 121.2 ms | 898.8 / 251.4 ms | 120.5 ms | 651.6 ms | 1,869.8 ms |
-| **Runtime:** `eval-symbolic` (`50k` TCO + HAMT) | **18.6 / 17.6 ms** | 37.0 / 20.8 ms | 90.8 / 26.1 ms | 32.5 ms | 224.3 ms | 594.3 ms |
-| **Runtime:** `parallel-batch` (`56` files, `4.90M` nodes) | **111.3 / 89.6 ms** | 213.3 / 84.7 ms | 585.4 / 196.1 ms | 84.4 ms | 560.9 ms | 1,432.5 ms |
-| **Runtime:** `live-codegen` (`20` fns x `50k`)<sup>1</sup> | **61.1 ms** *(1-shot 224.9)* | 1,068.9 / 1,037.3 ms | 5,203.6 / 4,756.5 ms | 9,308.8 ms | 377.9 ms | 285.7 ms |
-| **Lean 4 Verify** (7 thms / hyps / hazards) | **101 LOC / 1 / 0** | 514 LOC / 53 / 968 | manual / 146 | no verifier / 342 | no verifier / 2 | no verifier / 106 |
-| **Code Tokens / LOC / Binary** | **12.0k tok / 1,173 LOC / 712–721 KB** | 22.5k tok / 2,554 LOC / 66 KB | 22.0k tok / 2,323 LOC / 10.78 MB | 18.2k tok / 2,965 LOC / 5.65 MB | 15.3k tok / 1,484 LOC / 38 KB | 12.3k tok / 1,352 LOC |
-<!-- BENCH:HEADLINE_TABLE:END -->
-
-<!-- BENCH:STEADY_SUMMARY:START -->
-In runtime comparison on the `1.36M`-node corpus, Alien `-O2` beats `rustc -O` by **2.39x** on `parse-audit` (`105.2` vs `251.4 ms`) and **2.19x** on `parallel-batch` (`89.6` vs `196.1 ms`, zero-copy `pmap` + `with-arena`), beats Go by **1.85x** on `eval-symbolic` (`17.6` vs `32.5 ms`), beats Erlang/BEAM by **6.2x–12.8x** and Python by **16.0x–33.8x**, and runs alongside `gcc -O2` (`121.2` / `84.7 ms`), while compiling **6.7x–23.1x faster** than C `-O2` / Rust `-O`, and **8.8x–10.7x** faster than Erlang `erlc`.
-<!-- BENCH:STEADY_SUMMARY:END -->
-
-<sup>1</sup> *`live-codegen` is not a like-for-like compiler comparison: Alien uses its in-process W^X JIT (compile time of the host binary excluded from steady-state), Erlang compiles forms in-VM (`compile:forms` + `code:load_binary`), Python uses `exec`, and C/Rust/Go fork `cc`/`rustc`/`go build -buildmode=plugin`; it measures dynamic-codegen latency rather than general compiler throughput.*
-
-### Concurrency (`--acr` vs. Go, Erlang, C & Rust)
-
-Head-to-head across **5 languages** comparing Alien's opt-in [`--acr`](docs/ACR.md) M:N green-actor runtime (`-O2`, 4 workers) against **Go**, **Erlang/BEAM**, **C (`pthreads`/`epoll`)**, and **Rust (`std`)**, all stdlib-only with zero external packages and verified identical checksums ([raw data](bench/acr/conc_bench/results.json), [methodology](bench/acr/conc_bench/README.md), [Concurrency Guide](docs/concurrency-guide.md)):
-
-![Concurrency Comparison: Alien ACR vs. Go, Erlang, C & Rust](docs/assets/bench-concurrency.svg)
-
-<!-- BENCH:CONCURRENCY_SUMMARY:START -->
-On `W=4` workers (median of 3 runs, zero external packages, verified identical checksums), Alien ACR (`--acr -O2`) leads `pingpong` at **111.5 ns/hop** (**2.47x** faster than Go, **3.45x** faster than Erlang, **85x** faster than C pthreads, and **94x** faster than Rust `std`, at `1.35 MB` VmHWM), delivers **195.8k req/s** on HTTP/1.1 keep-alive (**2.03x** Go `net/http` and **1.42x** Erlang with full actor-per-connection isolation), beats Erlang on both `ring` (`462.6` vs `539.0 ns/hop`, within 11% of Go) and `churn` (`4.37` vs `4.89 us/actor`, **8.3x–8.6x** faster than C/Rust), and scales to `50,000` simultaneously live actors on 4 workers (where C/Rust hit OS-thread limits at `1,000`, while Go and Erlang use `2.71` and `3.88 KB/actor` vs Alien's `27.33 KB/actor` guarded stacks).
-<!-- BENCH:CONCURRENCY_SUMMARY:END -->
-
-### Verifiability & Token Efficiency
-
-Strict immutability, purity by default, and GC let Alien extract unmodified functions straight into **Lean 4** with **0 static hazards** (vs `145` in Rust and `967` in C11), giving free regression-proof guarantees ([`contracts_demo.lean`](bench/verify/contracts_demo.lean), [`alien_proofs.lean`](bench/verify/alien_proofs.lean), [real bugs caught by verification](docs/verification-and-security.md#empirical-proof-real-bugs-caught-by-verification), [full guide](docs/verification-and-security.md#why-formal-verification-and-why-lean-4)) alongside the lowest LLM token and LOC count across all 6 languages:
-
-![Formal Verifiability with Lean 4: Why Purity, Immutability & GC Matter](docs/assets/bench-verification.svg)
-
-![Agent Token Efficiency & Code Compactness](docs/assets/bench-tokens.svg)
-
-For full 6-language steady-state, 5-language concurrency, verification-surface, token, and binary-footprint tables, see **[Full Benchmarks & Charts](docs/benchmarks.md)** (methodology in [`bench/BENCHMARK.md`](bench/BENCHMARK.md) and [`bench/acr/conc_bench/README.md`](bench/acr/conc_bench/README.md)).
-
----
-
 ## Alien-ML: Experimental Unified, Verified & Fast ML Stack
 
-**Alien-ML (`exp.ml`)** is an opt-in experimental ML stack ([`lib/exp/ml/`](lib/exp/ml/), [`ext/ml/`](ext/ml/)) that unifies model authoring, reverse-mode autodiff, GPU kernel compilation, distributed training, and quantized inference in **one pure, immutable S-expression language**, adding zero bytes to core Alien (`src/xa_*.aln` and static ELF64 defaults stay untouched). See the **[Alien-ML User Guide](docs/ML-GUIDE.md)** for full walkthroughs across PyTorch-style models, GPU kernels, distributed training, verification, and `sm_80+` GPU deployment.
+**Alien-ML (`exp.ml`)** is an opt-in experimental ML stack ([`lib/exp/ml/`](lib/exp/ml/), [`ext/ml/`](ext/ml/)) that unifies model authoring, reverse-mode autodiff, GPU kernel compilation, distributed training, and quantized inference in **one pure, immutable S-expression language**, adding zero bytes to core Alien (`src/xa_*.aln` and static ELF64 defaults stay untouched). See the **[Alien-ML User Guide](docs/ML-GUIDE.md)** for full walkthroughs across PyTorch-style models, GPU kernels, distributed training, verification, and `sm_80+` GPU deployment, and jump straight to [Alien-ML benchmarks](#alien-ml-vs-pytorch--quantized-inference) for measured throughput.
 
 - **One AST from Transformers down to PTX (zero LLVM, zero compile-time CUDA/NCCL SDK)**: Pure functional `nn`/`ops`/`AdamW` + higher-order `autograd` (`TagLeaf`, `--caps none`, verified 5-step PyTorch `f32` parity within 1 ULP), HuggingFace GPT-2 & Llama-3/Qwen + BPE + KV-cache + LoRA + strict `.safetensors`, custom SIMT kernels (`Alien-S-GPU` / `def-kernel` and the certifying Triton-like `deftile` DSL emitting direct PTX 7.x for `sm_80`/`sm_90` with `cp.async`, `mma.sync`, and CUDA Graphs, or headerless C11), distributed training (`DDP`, `ZeRO-1`, layer-level `FSDP` at **2.16x** lower peak memory, `1D TP`, `2x2 DPxTP`), and M9 quantized/PagedAttention inference (`q8_0`/`q8_vnni`/`q4`, ACR HTTP server). Runtime `dlopen` loads `libcuda.so.1`, `libcublas`, and `libnccl.so.2` on GPU hosts with no compile-time SDK.
-- **Formally verified & fail-closed**: **123 Lean 4 `0 sorry` theorems** (`1,066` VCs, `811` kernel certs), compile-time SIMT barrier uniformity and 32-bank SMEM bank-conflict analyzers, deterministic SIMT race simulation, 4-way GPU/PTX/C11 differential fuzzing, preflight collective schedule checks (`ERR_DIST_SCHEDULE_MISMATCH`) that prevent silent distributed hangs, and whole-graph `:donate` linear buffer ownership (`ERR_DOUBLE_DONATE`, `ERR_STALE_HANDLE`).
-- **Fast on CPU & GPU, readable by humans**: AVX-512F CPU microkernels hit up to **233 GF/s** (beating 8-thread PyTorch MKL on `gemm_f32_256`), `ptxas`/`nvdisasm` auto-tuned `sm_80`/`sm_90` Tensor Core kernels reach 100% occupancy with 0 register spills, and `alien-render --lang py` (models/autograd) and `--lang cpp` (GPU kernels/verifiers) render idiomatic review views on demand.
+- **Formally verified & fail-closed**: **158 Lean 4 `0 sorry` theorems** (`1,634` VCs, `1,250` kernel certs across 7 pure modules), compile-time SIMT barrier uniformity and 32-bank SMEM bank-conflict analyzers, deterministic SIMT race simulation, 4-way GPU/PTX/C11 differential fuzzing, preflight collective schedule checks (`ERR_DIST_SCHEDULE_MISMATCH`) that prevent silent distributed hangs, and whole-graph `:donate` linear buffer ownership (`ERR_DOUBLE_DONATE`, `ERR_STALE_HANDLE`).
+- **Fast on CPU & GPU, readable by humans**: AVX-512F CPU microkernels and fused kernels compete directly with 8-thread PyTorch MKL (see [Alien-ML vs. PyTorch & Quantized Inference](#alien-ml-vs-pytorch--quantized-inference)), `ptxas`/`nvdisasm` auto-tuned `sm_80`/`sm_90` Tensor Core kernels reach 100% occupancy with 0 register spills, and `alien-render --lang py` (models/autograd) and `--lang cpp` (GPU kernels/verifiers) render idiomatic review views on demand.
 
 **Pure Functional Model Block & Higher-Order Autograd** ([`block-loss`](examples/ml/guide/guide_02_autograd.aln#L20) in [`guide_02_autograd.aln`](examples/ml/guide/guide_02_autograd.aln), `--caps none`, zero `.grad` mutation; see [Track 1: PyTorch Developers](docs/ML-GUIDE.md#track-1-for-pytorch-developers) and the full MiniGPT + AdamW + `:donate` loop in [`guide_01_minigpt.aln`](examples/ml/guide/guide_01_minigpt.aln)):
 
@@ -594,7 +554,69 @@ For full 6-language steady-state, 5-language concurrency, verification-surface, 
 ./build/alien-render --lang cpp --file examples/ml/guide/guide_03_custom_kernel.aln
 ```
 
-**Start here:** **[Alien-ML User Guide](docs/ML-GUIDE.md)** ([60-Second Quickstart](docs/ML-GUIDE.md#60-second-quickstart) · [PyTorch Developers](docs/ML-GUIDE.md#track-1-for-pytorch-developers) · [GPU Kernel Hackers](docs/ML-GUIDE.md#track-2-for-gpu-kernel-hackers) · [Distributed Systems](docs/ML-GUIDE.md#track-3-for-distributed-systems-engineers) · [123 Lean 4 Theorems](docs/ML-GUIDE.md#m8-full-stack-verifiability-and-turnkey-proof-certificates) · [Live `sm_80+` GPU Runbook](docs/ML-GUIDE.md#turnkey-nvidia-gpu-runbook-sm_80)), **[EXP-ML Architecture Spec](docs/EXP-ML.md)**, and **[M9 Inference & RLVR Spec](docs/EXP-ML-INFER.md)**.
+**Start here:** **[Alien-ML User Guide](docs/ML-GUIDE.md)** ([60-Second Quickstart](docs/ML-GUIDE.md#60-second-quickstart) · [PyTorch Developers](docs/ML-GUIDE.md#track-1-for-pytorch-developers) · [GPU Kernel Hackers](docs/ML-GUIDE.md#track-2-for-gpu-kernel-hackers) · [Distributed Systems](docs/ML-GUIDE.md#track-3-for-distributed-systems-engineers) · [158 Lean 4 Theorems](docs/ML-GUIDE.md#m8-full-stack-verifiability-and-turnkey-proof-certificates) · [Alien-ML Benchmarks](#alien-ml-vs-pytorch--quantized-inference) · [Live `sm_80+` GPU Runbook](docs/ML-GUIDE.md#turnkey-nvidia-gpu-runbook-sm_80)), **[EXP-ML Architecture Spec](docs/EXP-ML.md)**, and **[M9 Inference & RLVR Spec](docs/EXP-ML-INFER.md)**.
+
+---
+
+## Benchmarks at a Glance
+
+> **Note:** Alien's compiler, optimizer, and runtime are undergoing active, ongoing optimization, so the numbers below reflect a point-in-time snapshot and may continue to improve (re-run `make bench` to refresh locally).
+
+### Compile Time & Runtime
+
+Head-to-head across **7 languages** (**Alien `-O1`/`-O2`**, **C11 `gcc -O0`/`-O2`**, **Rust `rustc -O0`/`-O`**, **Go**, **Node.js**, **Erlang/OTP**, and **Python**) on the 4-workload **Mini-Alien** core + **Workload 5: Lean 4 Formal Verifiability** (100% bit-for-bit identical stdout across all 10 execution arms and `0 sorry` Lean `4.36.0` proofs; raw data in [`bench/results.json`](bench/results.json) and [`bench/verify/verif_results.json`](bench/verify/verif_results.json); reproduce with `make bench` and `make verify`). **Compile time** and **runtime** are shown separately:
+
+![Compile Time](docs/assets/bench-compile-time.svg)
+
+![Runtime Comparison](docs/assets/bench-steady-state.svg)
+
+<!-- BENCH:HEADLINE_TABLE:START -->
+| Metric (Compile & Runtime Separate) | **Alien `-O1` / `-O2`** | C `-O0` / `-O2` | Rust `-O0` / `-O` | Go (`go1.27.3`) | Node.js (v24) | Erlang (BEAM OTP 26) | Python (CPython 3.12) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **Cold Compile** | **51.1 / 59.8 ms** | 177.3 / 959.1 ms | 992.0 / 2,489.3 ms | 71.6 ms | n/a | 1,118.5 ms | n/a |
+| **Runtime:** `parse-audit` (`1.47M` nodes) | **154.5 / 108.1 ms** | 272.5 / 109.7 ms | 920.4 / 217.7 ms | 101.2 ms | 237.2 ms | 613.6 ms | 2,410.6 ms |
+| **Runtime:** `eval-symbolic` (`50k` TCO + HAMT) | **17.6 / 15.3 ms** | 33.7 / 20.3 ms | 107.9 / 28.9 ms | 38.0 ms | 117.7 ms | 218.1 ms | 476.6 ms |
+| **Runtime:** `parallel-batch` (`56` files, `5.24M` nodes) | **108.8 / 74.8 ms** | 220.6 / 80.1 ms | 625.5 / 206.2 ms | 101.2 ms | 334.5 ms | 631.0 ms | 1,631.4 ms |
+| **Runtime:** `live-codegen` (`20` fns x `50k`)<sup>1</sup> | **39.7 ms** *(1-shot 282.9)* | 957.1 / 1,011.7 ms | 4,280.0 / 4,119.9 ms | 7,359.9 ms | 59.3 ms | 334.7 ms | 180.3 ms |
+| **Lean 4 Verify** (7 thms / hyps / hazards) | **101 LOC / 1 / 0** | 514 LOC / 53 / 968 | manual / 146 | no verifier / 342 | no verifier / 526 | no verifier / 2 | no verifier / 106 |
+| **Code Tokens / LOC / Binary** | **12.0k tok / 1,173 LOC / 689–694 KB** | 22.5k tok / 2,554 LOC / 66 KB | 22.0k tok / 2,323 LOC / 10.78 MB | 18.2k tok / 2,965 LOC / 5.65 MB | 17.5k tok / 1,752 LOC | 15.3k tok / 1,484 LOC / 38 KB | 12.3k tok / 1,352 LOC |
+<!-- BENCH:HEADLINE_TABLE:END -->
+
+<!-- BENCH:STEADY_SUMMARY:START -->
+In runtime comparison on the `1.47M`-node corpus, Alien `-O2` beats `rustc -O` by **2.01x** on `parse-audit` (`108.1` vs `217.7 ms`) and **2.76x** on `parallel-batch` (`74.8` vs `206.2 ms`, zero-copy `pmap` + `with-arena`), beats Go by **2.49x** on `eval-symbolic` (`15.3` vs `38.0 ms`), beats Node.js by **2.2x–7.7x**, Erlang/BEAM by **5.7x–14.3x**, and Python by **21.8x–31.2x**, and beats `gcc -O2` (`109.7` / `80.1 ms`), while compiling **16.0x–48.7x faster** than C `-O2` / Rust `-O`, **1.2x–1.4x** faster than Go, and **18.7x–21.9x** faster than Erlang `erlc`.
+<!-- BENCH:STEADY_SUMMARY:END -->
+
+<sup>1</sup> *`live-codegen` is not a like-for-like compiler comparison: Alien uses its in-process W^X JIT (compile time of the host binary excluded from steady-state), Erlang compiles forms in-VM (`compile:forms` + `code:load_binary`), Node.js uses `new Function`, Python uses `exec`, and C/Rust/Go fork `cc`/`rustc`/`go build -buildmode=plugin`; it measures dynamic-codegen latency rather than general compiler throughput.*
+
+### Concurrency (`--acr` vs. Go, Erlang, Node.js, C & Rust)
+
+Head-to-head across **6 languages** comparing Alien's opt-in [`--acr`](docs/ACR.md) M:N green-actor runtime (`-O2`, 4 workers) against **Go**, **Erlang/BEAM**, **Node.js**, **C (`pthreads`/`epoll`)**, and **Rust (`std`)**, all stdlib-only with zero external packages and verified identical checksums ([raw data](bench/acr/conc_bench/results.json), [methodology](bench/acr/conc_bench/README.md), [Concurrency Guide](docs/concurrency-guide.md)):
+
+![Concurrency Comparison: Alien ACR vs. Go, Erlang, Node.js, C & Rust](docs/assets/bench-concurrency.svg)
+
+<!-- BENCH:CONCURRENCY_SUMMARY:START -->
+On `W=4` workers (median of 3 runs, zero external packages, verified identical checksums), Alien ACR (`--acr -O2`) leads `pingpong` at **94.8 ns/hop** (**1.71x** faster than Go, **2.18x** faster than Node.js, **2.24x** faster than Erlang, **82x** faster than C pthreads, and **88x** faster than Rust `std`, at `1.35 MB` VmHWM), delivers **380.5k req/s** on HTTP/1.1 keep-alive (**3.88x** Node.js, **2.19x** Go `net/http`, and **1.90x** Erlang with full actor-per-connection isolation), runs `ring` (`207.1` vs Erlang `453.8 ns/hop`, **1.87x** faster than Node.js, **1.06x** faster than Go) and `churn` (`3.50 us/actor`, **6.9x–9.9x** faster than C/Rust), and scales to `50,000` simultaneously live actors on 4 workers (where C/Rust hit OS-thread limits at `1,000`, while Go, Node.js, and Erlang use `2.77`, `3.65`, and `4.07 KB/actor` vs Alien's `27.83 KB/actor` guarded stacks).
+<!-- BENCH:CONCURRENCY_SUMMARY:END -->
+
+### Alien-ML vs. PyTorch & Quantized Inference
+
+Head-to-head CPU training and quantized LLM decode benchmarks comparing Alien-ML against PyTorch MKL and across `FP32`/`Q8_0`/`Q8_VNNI`/`Q4_G32` inference modes; note that Alien-ML `peak_bytes` measures the daemon tensor-pool peak while PyTorch reports full-process RSS ([raw data](bench/ml/results.json), [runner](bench/ml/run_bench.aln), [Alien-ML User Guide](docs/ML-GUIDE.md)):
+
+![Alien-ML Benchmarks: vs. PyTorch & Quantized Inference](docs/assets/bench-ml.svg)
+
+<!-- BENCH:ML_BENCH_SUMMARY:START -->
+On `AMD EPYC-Genoa Processor` (`8` threads, median of `20` runs, `0` leaked handles), Alien-ML compiles graph plans **77x–2,228x faster** than PyTorch `2.5.1+cpu` (`0.838`–`2.38 ms` vs `117.1`–`5,295 ms`) and runs unfused eager RMSNorm+GELU **1.75x faster** (`0.133` vs `0.232 ms`) with `256x256` single GEMM parity (`346` vs `342 GF/s`); in quantized inference, it shrinks linear weights by **6.4x** with `Q4_G32` (`180 KiB` vs `1,152 KiB`), accelerates warm TTFT by **24x** with radix prefix caching (`0.97` vs `23.24 ms`), and speeds up CoW fork rollouts by **1.49x** (`19.92` vs `29.63 ms`).
+<!-- BENCH:ML_BENCH_SUMMARY:END -->
+
+### Verifiability & Token Efficiency
+
+Strict immutability, purity by default, and GC let Alien extract unmodified functions straight into **Lean 4** with **0 static hazards** (vs `145` in Rust and `967` in C11), giving free regression-proof guarantees ([`contracts_demo.lean`](bench/verify/contracts_demo.lean), [`alien_proofs.lean`](bench/verify/alien_proofs.lean), [real bugs caught by verification](docs/verification-and-security.md#empirical-proof-real-bugs-caught-by-verification), [full guide](docs/verification-and-security.md#why-formal-verification-and-why-lean-4)) alongside the lowest LLM token and LOC count across all 7 languages (including Node.js):
+
+![Formal Verifiability with Lean 4: Why Purity, Immutability & GC Matter](docs/assets/bench-verification.svg)
+
+![Agent Token Efficiency & Code Compactness](docs/assets/bench-tokens.svg)
+
+For full 7-language steady-state, 6-language concurrency, Alien-ML, verification-surface, token, and binary-footprint tables, see **[Full Benchmarks & Charts](docs/benchmarks.md)** (methodology in [`bench/BENCHMARK.md`](bench/BENCHMARK.md), [`bench/acr/conc_bench/README.md`](bench/acr/conc_bench/README.md), and [`docs/ML-GUIDE.md`](docs/ML-GUIDE.md)).
 
 ---
 
@@ -604,7 +626,7 @@ For full 6-language steady-state, 5-language concurrency, verification-surface, 
 |---|---|
 | **[Documentation Index](docs/README.md)** | Overview and navigation map for all Alien docs |
 | **[Language Guide](docs/language-guide.md)** | Syntax, reader rules, [Execution & Checking Tradeoff Continuum](docs/language-guide.md#execution--checking-tradeoff-continuum), gradual & strict typing (`(? T)` narrowing, `(tuple ...)`, `(future T)`, `(values ...)` & typed `lambda`/`bind`, effect-polymorphic `(fn ... !e)`, `(vec T)`, `(def (swap a b) ...)`, `type`, `newtype`, `do-with`), ADTs & `match`, 3-layer error handling, `!unique` & [`with-arena`](docs/language-guide.md#scoped-pure-bump-arenas-with-arena), modules, hygienic macros, concurrency/actors, exact parity semantics (floats, tail calls, `map-keys`), and **[Coding Best Practices](docs/language-guide.md#coding-best-practices)** |
-| **[Alien-ML User Guide](docs/ML-GUIDE.md)** | Opt-in experimental unified ML stack (`lib/exp/ml/`, `ext/ml/`): pure `nn`/`autograd`, `Alien-S-GPU` & `deftile` PTX 7.x kernels, `DDP`/`FSDP`/`TP`, 123 Lean 4 theorems, M9 inference/PagedAttention ([EXP-ML](docs/EXP-ML.md), [EXP-ML-INFER](docs/EXP-ML-INFER.md)) |
+| **[Alien-ML User Guide](docs/ML-GUIDE.md)** | Opt-in experimental unified ML stack (`lib/exp/ml/`, `ext/ml/`): pure `nn`/`autograd`, `Alien-S-GPU` & `deftile` PTX 7.x kernels, `DDP`/`FSDP`/`TP`, 158 Lean 4 theorems, M9 inference/PagedAttention ([EXP-ML](docs/EXP-ML.md), [EXP-ML-INFER](docs/EXP-ML-INFER.md)) |
 | **[Concurrency Guide](docs/concurrency-guide.md)** | Practical guide (for humans & coding agents) to pure fork-join (`par-let`, `pmap`, `pfold`, `future`), stock OS-thread actors, and opt-in **ACR (`--acr`)** M:N green actors (`acr_supervisor`, `acr_net`, non-blocking `unix-*`, dirty I/O, head-to-head benchmarks, and when to use or skip ACR) |
 | **[ACR Runtime Reference](docs/ACR.md)** | Architecture and tuning for `--acr`, WebSocket/HTTPS libraries, distributed actor registry, and x86-64 and AArch64 verification |
 | **[API & Builtins Reference](docs/api-reference.md)** | Complete reference for canonical builtins, 12 embedded stdlib functions (6 `pvec-*` + 6 safe lookup/parse helpers), 1-token polymorphic ops, HAMT/`pvec`/SIMD vectors, crypto, JIT/sandbox, Linux syscalls, [`lib/macros.aln`](lib/macros.aln) (`16` macros), [`lib/result.aln`](lib/result.aln) / [`lib/result_io.aln`](lib/result_io.aln), and [`lib/exp/`](lib/exp/SCRIPTING.md) |
@@ -613,7 +635,7 @@ For full 6-language steady-state, 5-language concurrency, verification-surface, 
 | **[Verification & Security](docs/verification-and-security.md)** | Contracts & refinements, Lean 4 extraction & model-fidelity policy, native certifying verifier (`--verify-native`), proof-carrying E-graph optimizer, capabilities, W^X + `seccomp-bpf` sandboxing & authenticated TCP actors |
 | **[Compiler Internals & Known Issues](docs/internals.md)** | 29-module compiler layout (18 core + 11 opt-in ACR modules), AIR pipeline & native backends, typechecker & frontend pipeline, `-O1`/`-O2` pass inventory, adaptive GC & symtab, nestable [`xa-try`](docs/api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15) runtime internals, Alien-S runtime authoring, and current known issues |
 | **[AIR Spec](docs/AIR.md)** | The compiler's typed two-level SSA IR: pipeline, value model, operations, GC and calling-convention contracts, and the x86-64 & AArch64 backend kits |
-| **[Benchmarks & Charts](docs/benchmarks.md)** | Auto-updated SVG benchmark charts, 6-language & Lean 4 tables, token efficiency, binary footprint, and reproduction commands (full methodology in [`bench/BENCHMARK.md`](bench/BENCHMARK.md)) |
+| **[Benchmarks & Charts](docs/benchmarks.md)** | Auto-updated SVG benchmark charts, 7-language, 6-language concurrency, Alien-ML & Lean 4 tables, token efficiency, binary footprint, and reproduction commands (full methodology in [`bench/BENCHMARK.md`](bench/BENCHMARK.md)) |
 
 ---
 
@@ -626,7 +648,7 @@ For full 6-language steady-state, 5-language concurrency, verification-surface, 
 - [`scripts/`](scripts/): Executable Alien maintenance scripts ([`scripts/render-src.aln`](scripts/render-src.aln), [`scripts/update-bench-docs.aln`](scripts/update-bench-docs.aln), [`scripts/sync-doc-links.aln`](scripts/sync-doc-links.aln)) and fresh-host dependency setup ([`scripts/setup-deps.sh`](scripts/setup-deps.sh)).
 - [`src_rendered/`](src_rendered/): Auto-generated multi-language views ([`py/`](src_rendered/py/), [`js/`](src_rendered/js/), [`ts/`](src_rendered/ts/), [`rust/`](src_rendered/rust/), [`go/`](src_rendered/go/), [`erlang/`](src_rendered/erlang/)) of all modular Alien sources, incrementally kept up to date by `make all` / `make render-src`.
 - [`docs/`](docs/): User guides, Concurrency Guide, API reference, verification & security specs, compiler internals, AIR specification, ACR runtime reference, and brand/benchmark assets ([`docs/assets/`](docs/assets/)).
-- [`bench/`](bench/): 6-language Mini-Alien benchmark suite (`make bench`), ACR vs. stock actor benchmarks ([`bench/acr/`](bench/acr/), `make bench-acr`), and Workload 5 Lean 4 verification suite ([`bench/verify/`](bench/verify/), `make verify`).
+- [`bench/`](bench/): 7-language Mini-Alien benchmark suite (`make bench`), ACR vs. stock & 6-language concurrency benchmarks ([`bench/acr/`](bench/acr/), `make bench-acr`), Alien-ML CPU & quantized inference benchmarks ([`bench/ml/`](bench/ml/)), and Workload 5 Lean 4 verification suite ([`bench/verify/`](bench/verify/), `make verify`).
 - [`tests/regress/`](tests/regress/README): Regression test corpus executed by the 24-phase `alien-test` suite.
 - [`bootstrap/`](bootstrap/): Minimal Stage-0 C11 bootstrapper used once on a host with no prebuilt compiler binary.
 - [`AGENTS.md`](AGENTS.md): Compiler invariants, branch/worktree workflow, coding best practices, documentation routing, and adversarial review policy.
