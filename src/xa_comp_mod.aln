@@ -2833,7 +2833,9 @@
                                 (and (equal mh "__xa_type_meta")
                                      (xa-ta-valid-meta-p m))
                                 (and (equal mh "__xa_mod_meta")
-                                     (xa-mod-valid-meta-p m)))))))
+                                     (xa-mod-valid-meta-p m))
+                                (and (xa-str-in mh "__xa_trait_meta" "__xa_impl_meta")
+                                     (xa-tr-valid-meta-p m)))))))
             (xa-xao-chk-ifitems (cdr xs))
             (error "Malformed XAO interface meta item")))
          ((xa-xif-item-kind-p it "xif-sig")
@@ -3009,7 +3011,7 @@
                    mod1a
                    (xa-xao-seed-externs (list (cons "xa-std-proper-list-p" 1)) mod1a))))
          (mod1u (xa-check-unique-mod (xa-check-fn-caps-mod mod1 nil)))
-         (mod1s0 (xa-shake-mod mod1u nil))
+         (mod1s0 (xa-shake-mod (xa-trm-keep-impls mod1u) nil))
          (mod1s (if (eq (xa-cmod-xcmfunord mod1s0) (xa-cmod-xcmfunord mod1u))
                   mod1s0
                   (xa-check-fn-caps-mod mod1s0 nil)))
@@ -3301,7 +3303,7 @@
                    mod1a
                    (xa-xao-seed-externs (list (cons "xa-std-proper-list-p" 1)) mod1a))))
          (mod1u (xa-check-unique-mod (xa-check-fn-caps-mod mod1 nil)))
-         (mod1s0 (xa-shake-mod mod1u nil))
+         (mod1s0 (xa-shake-mod (xa-trm-keep-impls mod1u) nil))
          (mod1s (if (eq (xa-cmod-xcmfunord mod1s0) (xa-cmod-xcmfunord mod1u))
                   mod1s0
                   (xa-check-fn-caps-mod mod1s0 nil)))
@@ -3456,6 +3458,175 @@
     (xa-compile-xao7-air-x64-core forms objid (car u) nil (cdr u))))
 
 ;;; ---------------------------------------------------------------------------
+;;; Wave-T9C traits, impls and constrained generic headers.
+;;; Surface forms: (trait (Ord a) (cmp ((x a) (y a)) -> i64) ...),
+;;; (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 ...) ...) and constrained
+;;; generic def headers (def (max-of (a Ord) (b Show) !e) ((x a) (y a) (tag b)) -> a ...).
+;;; An impl method lowers to the global `__xat_impl_<trait>_<type>_<method>` (lowercase, sanitized), the one shape
+;;; the module pipeline below needs to see: interface stubs, dependency scans and tree shaking all work on it.
+;;; ---------------------------------------------------------------------------
+;; Extract the bare type-parameter symbol of a generic header entry: the entry itself for a plain parameter or an
+;; `!e` effect variable, and `a` for a constrained pair `(a Ord ...)` whose tail names the traits it implements.
+(def xa-trm-hdr-tp (p)
+  (if (and (pairp p) (symbolp (car p)) (not (null (car p)))) (car p) p))
+
+;; Drop the trait constraints from a generic header tail, keeping the bare type and effect parameters in order.
+(def xa-trm-hdr-bare-tail (ps acc)
+  (if (null (pairp ps))
+    (reverse acc)
+    (xa-trm-hdr-bare-tail (cdr ps) (cons (xa-trm-hdr-tp (car ps)) acc))))
+
+;; Rebuild a `def` header without its trait constraints, so a walker that only needs `(name a b !e)` reads the
+;; same shape whether or not the source constrained the parameters.
+(def xa-trm-hdr-bare (hdr)
+  (if (and (pairp hdr) (symbolp (car hdr)) (xa-proper-list-p hdr))
+    (cons (car hdr) (xa-trm-hdr-bare-tail (cdr hdr) nil))
+    hdr))
+
+;; Test whether a top-level form head names a function definition that can appear as an impl method.
+(def xa-trm-def-head-p (hn)
+  (or (equal hn "def") (equal hn "defun") (equal hn "def-") (equal hn "defun-local")))
+
+;; Test whether a top-level form is a `(trait ...)` declaration.
+(def xa-trm-trait-form-p (f)
+  (and (pairp f) (symbolp (car f)) (equal (string-downcase (str (car f))) "trait")))
+
+;; Test whether a top-level form is an `(impl ...)` block.
+(def xa-trm-impl-form-p (f)
+  (and (pairp f) (symbolp (car f)) (equal (string-downcase (str (car f))) "impl")))
+
+;; Fold one byte of a lowered impl name: digits, lowercase letters and `_` survive, everything else becomes `_`.
+(def xa-trm-sanitize-loop (s i n acc)
+  (if (fx>= i n)
+    acc
+    (let* ((c (at s i))
+           (okp (or (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 48) (fx<= c 57)) (fx= c 95))))
+      (xa-trm-sanitize-loop s (fx+ i 1) n (cat acc (if okp (sub s i (fx+ i 1)) "_"))))))
+
+;; Lowercase and sanitize one component of a lowered impl function name.
+(def xa-trm-sanitize (s0)
+  (let ((s (string-downcase s0)))
+    (xa-trm-sanitize-loop s 0 (len s) "")))
+
+;; Build the lowered global name `__xat_impl_<trait>_<type>_<method>` of one impl method.
+(def xa-trm-impl-fn-name (trait type method)
+  (cat "__xat_impl_"
+    (cat (xa-trm-sanitize trait)
+      (cat "_" (cat (xa-trm-sanitize type) (cat "_" (xa-trm-sanitize method)))))))
+
+;; Test whether a name is a lowered impl method, the form tree shaking has to keep reachable from constrained
+;; generics and trait calls even when only a dispatch site names it.
+(def xa-trm-impl-fn-p (nm)
+  (and (stringp nm) (fx>= (len nm) 11) (equal (sub nm 0 11) "__xat_impl_")))
+
+;; Lowercased `(trait . type)` names of an `(impl (Ord i64) ...)` header, or nil when the header is malformed;
+;; a parameterized impl type `(list a)` contributes its head name, exactly as the lowering contract spells it.
+(def xa-trm-impl-head (f)
+  (if (and (pairp f) (pairp (cdr f)) (pairp (nth 1 f)) (pairp (cdr (nth 1 f))))
+    (let* ((h (nth 1 f))
+           (tr (car h))
+           (ty0 (nth 1 h))
+           (ty (if (pairp ty0) (car ty0) ty0)))
+      (if (and (symbolp tr) (not (null tr)) (symbolp ty) (not (null ty)))
+        (cons (string-downcase (str tr)) (string-downcase (str ty)))
+        nil))
+    nil))
+
+;; Rewrite one impl method into a top-level definition of its lowered name, keeping the original definition head
+;; (so a `def-` method stays module-private), the generic header tail, parameter list, return type, effects and
+;; body; a malformed method yields nil so the unit's own compile diagnoses it.
+(def xa-trm-lower-method (m trait type)
+  (if (and (pairp m) (symbolp (car m)) (xa-proper-list-p m)
+           (pairp (cdr m)) (pairp (cdr (cdr m)))
+           (xa-trm-def-head-p (string-downcase (str (car m)))))
+    (let* ((hdr (nth 1 m))
+           (nm (xa-def-hdr-name hdr)))
+      (if (null nm)
+        nil
+        (let* ((lname (sym (xa-trm-impl-fn-name trait type (string-downcase (str nm)))))
+               (nhdr (if (pairp hdr) (cons lname (cdr hdr)) lname)))
+          (cons (car m) (cons nhdr (cdr (cdr m)))))))
+    nil))
+
+;; Lower every method of one `(impl ...)` block.
+(def xa-trm-lower-impl-methods (ms trait type acc)
+  (if (null (pairp ms))
+    (reverse acc)
+    (let ((lw (xa-trm-lower-method (car ms) trait type)))
+      (xa-trm-lower-impl-methods (cdr ms) trait type (if (null lw) acc (cons lw acc))))))
+
+;; Lower every `(impl ...)` block of a top-level form list to its `def` methods, in source order.
+(def xa-trm-lower-impls (forms acc)
+  (if (null (pairp forms))
+    (reverse acc)
+    (let ((f (car forms)))
+      (xa-trm-lower-impls (cdr forms)
+        (if (xa-trm-impl-form-p f)
+          (let ((hd (xa-trm-impl-head f)))
+            (if (null hd)
+              acc
+              (xa-rev-prepend (xa-trm-lower-impl-methods (cdr (cdr f)) (car hd) (cdr hd) nil) acc)))
+          acc)))))
+
+;; Collect the method names a `(trait ...)` declaration introduces, so they become interface triggers.
+(def xa-trm-trait-method-names (ms acc)
+  (if (null (pairp ms))
+    acc
+    (let* ((m (car ms))
+           (mh (if (pairp m) (car m) nil))
+           (nm (cond
+                 ((and (symbolp mh) (not (null mh))) mh)
+                 ((and (pairp mh) (symbolp (car mh)) (not (null (car mh)))) (car mh))
+                 (t nil))))
+      (xa-trm-trait-method-names (cdr ms)
+        (if (null nm) acc (cons (string-downcase (str nm)) acc))))))
+
+;; Collect XIF1 trigger names from every `(trait ...)` and `(impl ...)` form of a unit: the trait name, each trait
+;; method name and each impl's trait and type name, so a sibling unit that mentions any of them pulls this
+;; module's interface and its lowered impl signatures.
+(def xa-trm-form-triggers (forms acc)
+  (if (null (pairp forms))
+    acc
+    (let ((f (car forms)))
+      (cond
+        ((xa-trm-trait-form-p f)
+         (let* ((hdr (if (pairp (cdr f)) (nth 1 f) nil))
+                (tn (cond
+                      ((and (symbolp hdr) (not (null hdr))) hdr)
+                      ((and (pairp hdr) (symbolp (car hdr)) (not (null (car hdr)))) (car hdr))
+                      (t nil)))
+                (acc1 (if (null tn) acc (cons (string-downcase (str tn)) acc))))
+           (xa-trm-form-triggers (cdr forms) (xa-trm-trait-method-names (cdr (cdr f)) acc1))))
+        ((xa-trm-impl-form-p f)
+         (let ((hd (xa-trm-impl-head f)))
+           (xa-trm-form-triggers (cdr forms) (if (null hd) acc (cons (car hd) (cons (cdr hd) acc))))))
+        (t (xa-trm-form-triggers (cdr forms) acc))))))
+
+;; Keep only the lowered impl methods of a name list, the tree-shaking roots a trait call or constrained generic
+;; can reach through a dispatch site no reachability scan can name.
+(def xa-trm-impl-roots (names acc)
+  (if (null names)
+    (reverse acc)
+    (xa-trm-impl-roots (cdr names) (if (xa-trm-impl-fn-p (car names)) (cons (car names) acc) acc))))
+
+;; Extend a module's explicit `(export ...)` roots with its lowered impl methods, so `--shake` with an export list
+;; never drops an impl a constrained generic or trait call still selects. A module without an explicit export list
+;; is left alone: its roots are computed from the public (or user) functions, which already cover the impls.
+(def xa-trm-keep-impls (mod)
+  (let ((exps (xa-cmod-xcmexports mod)))
+    (if (null exps)
+      mod
+      (let ((impls (xa-trm-impl-roots (xa-cmod-xcmfunord mod) nil)))
+        (if (null impls)
+          mod
+          (xa-cmod-with-v mod (put (cdr (cdr (cdr mod))) 16 (xa-append-fast exps impls))))))))
+
+;; Public shake roots of a module plus every lowered impl method it defines, private (`def-`) impls included.
+(def xa-trm-pub-impl-roots (mod)
+  (xa-append-fast (xa-shake-collect-pub (xa-cmod-xcmfunord mod) (xa-cmod-xcmlocals mod) nil)
+    (xa-trm-impl-roots (xa-cmod-xcmfunord mod) nil)))
+
+;;; ---------------------------------------------------------------------------
 ;;; Cross-module interface (consumed by the incremental .xao linker).
 ;;; xa-xao-iface derives a module's interface from the compiler's own parse and
 ;;; macro expansion (no textual scanning): the expanded struct/data metas, the
@@ -3567,20 +3738,22 @@
     (symbolp (car p0))
     (equal (string-downcase (str (car p0))) "or")))
 
-;; Build an AVL set of lowercase type-parameter names from a generic function header tail, skipping `!e` effect vars.
+;; Build an AVL set of lowercase type-parameter names from a generic function header tail, skipping `!e` effect
+;; vars and reading the bare parameter out of a Wave-T9C constrained pair `(a Ord ...)`.
 (def xa-xif-hdr-tpset (ps acc)
   (if (null (pairp ps))
     acc
-    (let ((p (car ps)))
+    (let ((p (xa-trm-hdr-tp (car ps))))
       (if (and (symbolp p) (null (xa-sym-bang-p p)))
         (xa-xif-hdr-tpset (cdr ps) (xa-avl-put (string-downcase (str p)) t acc))
         (xa-xif-hdr-tpset (cdr ps) acc)))))
 
-;; Test whether a generic function header tail declares any `!e` effect variable.
+;; Test whether a generic function header tail declares any `!e` effect variable (a constrained `(a Ord)` pair
+;; never is one: effect parameters carry no trait constraints).
 (def xa-xif-hdr-has-effvar-p (ps)
   (cond
     ((null (pairp ps)) nil)
-    ((xa-sym-bang-p (car ps)) t)
+    ((xa-sym-bang-p (xa-trm-hdr-tp (car ps))) t)
     (t (xa-xif-hdr-has-effvar-p (cdr ps)))))
 
 ;; Test whether a raw type worklist contains any effect-annotated `(fn (arg...) ret !caps)` form.
@@ -3671,10 +3844,14 @@
 ;; without validating types against incomplete single-file `stypes` (full validation runs during compilation with all sibling metas).
 ;; A `&rest` definition always gets a line, typed or not: its `&rest` marker is the only record a sibling unit
 ;; has that the call `(g 10 20)` has to pack its extra arguments into the one rest slot of the compiled arity.
+;; A Wave-T9C constrained header `(f (a Ord) !e)` is published with its constraints stripped (`(f a !e)`): the
+;; stub carries the parameter and return types a caller needs, while the trait obligations are checked where the
+;; generic is defined, and the interface stays the plain symbol-tail header the linker validates.
 (def xa-xif-sig-line (f stypes isgen)
   (let* ((hdr (nth 1 f))
          (isgenfn (pairp hdr))
          (hdn (xa-def-hdr-name hdr))
+         (sthdr (xa-trm-hdr-bare hdr))
          (fname (if (symbolp hdn) (string-downcase (str hdn)) (string-downcase (str hdr))))
          (fntpset (if isgenfn (xa-xif-hdr-tpset (cdr hdr) nil) nil))
          (params (nth 2 f))
@@ -3693,17 +3870,17 @@
                              (or (and isgenfn (xa-xif-hdr-has-effvar-p (cdr hdr)))
                                  (xa-xif-raw-has-fn-eff-p rawtypes))))
               (stub (cond
-                      ((and hasret keep-cap) (list 'def hdr sp '-> rawret rawcap nil))
-                      (hasret (list 'def hdr sp '-> rawret nil))
-                      ((and (> mv-cnt 1) keep-cap) (list 'def hdr sp '-> (cons 'values (xa-xif-mk-anys mv-cnt nil)) rawcap nil))
-                      ((> mv-cnt 1) (list 'def hdr sp '-> (cons 'values (xa-xif-mk-anys mv-cnt nil)) nil))
-                      (keep-cap (list 'def hdr sp rawcap nil))
-                      (t (list 'def hdr sp nil)))))
+                      ((and hasret keep-cap) (list 'def sthdr sp '-> rawret rawcap nil))
+                      (hasret (list 'def sthdr sp '-> rawret nil))
+                      ((and (> mv-cnt 1) keep-cap) (list 'def sthdr sp '-> (cons 'values (xa-xif-mk-anys mv-cnt nil)) rawcap nil))
+                      ((> mv-cnt 1) (list 'def sthdr sp '-> (cons 'values (xa-xif-mk-anys mv-cnt nil)) nil))
+                      (keep-cap (list 'def sthdr sp rawcap nil))
+                      (t (list 'def sthdr sp nil)))))
          (xa-cat5 "S " (xa-xao-esc fname) " " (str (xa-xif-param-count params 0))
            (cat " " (xa-xif-esc-line (xa-std-format-sexp stub)) "\n"))))
       ((> mv-cnt 1)
        (let* ((sp (xa-xif-strip-params params nil))
-              (stub (list 'def hdr sp '-> (cons 'values (xa-xif-mk-anys mv-cnt nil)) nil)))
+              (stub (list 'def sthdr sp '-> (cons 'values (xa-xif-mk-anys mv-cnt nil)) nil)))
          (xa-cat5 "S " (xa-xao-esc fname) " " (str (xa-xif-param-count params 0))
            (cat " " (xa-xif-esc-line (xa-std-format-sexp stub)) "\n"))))
       (t nil))))
@@ -3826,6 +4003,10 @@
            f))
         ((and (equal hn "module") (pairp (cdr f)))
          (cons (car f) (cons (nth 1 f) (xa-xif-strip-forms (cdr (cdr f)) nil))))
+        ;; An `(impl ...)` block keeps its header and method signatures, with every method body stripped exactly
+        ;; as a top-level `def` is, so interface extraction never walks impl code it does not need.
+        ((and (equal hn "impl") (pairp (cdr f)))
+         (cons (car f) (cons (nth 1 f) (xa-xif-strip-forms (cdr (cdr f)) nil))))
         (t f)))
     f))
 
@@ -3904,13 +4085,25 @@
          (gdefs (car gpub))
          (gpub-set (cdr gpub))
          (gpub-keys (if (null privmap) nil (xa-avl-keys-stk (list gpub-set) nil)))
-         (udefs (xa-xif-pick mforms (list "def" "defun") nil))
+         (udefs0 (xa-xif-pick mforms (list "def" "defun") nil))
+         ;; Wave-T9C: an `(impl ...)` block exports its methods under their lowered
+         ;; `__xat_impl_<trait>_<type>_<method>` names, so a sibling unit links and typechecks a trait call
+         ;; through the same `S` stubs it gets for any other definition. A `def-` method stays private, exactly
+         ;; as a module-private top-level definition does.
+         (impl-defs (xa-xif-pick (xa-trm-lower-impls mforms nil) (list "def" "defun") nil))
+         (udefs (if (null impl-defs) udefs0 (xa-append-fast udefs0 impl-defs)))
          (sig-types (if (null privmap) nil (xa-xif-udefs-sig-types udefs nil)))
          (pub-metas (xa-mod-filter-pub-metas (xa-append-fast tmetas sdmetas) privmap gpub-set gpub-keys sig-types nil))
-         (metas (xa-append-fast mod-metas pub-metas))
+         ;; Wave-T9C: a unit that declares a `trait` or provides an `impl` publishes one metadata record for
+         ;; each, so a sibling unit's compile seeds its trait table (`xa-tr-seed-ctx`) and resolves trait-method
+         ;; calls and constrained generics exactly as a whole-program build does, and so the linker sees one
+         ;; owner per trait and per `(trait, type)` impl.
+         (metas (xa-append-fast mod-metas (xa-append-fast pub-metas (xa-tr-metas mforms))))
          (r1 (xa-xif-sig-lines (reverse udefs) stypes nil nil nil))
          (r2 (xa-xif-sig-lines (reverse gdefs) stypes t (cdr r1) (car r1)))
-         (trigs0 (xa-xif-def-triggers gdefs (xa-xif-meta-triggers pub-metas nil)))
+         ;; Trait names, trait method names and impl trait/type names are triggers too: mentioning any of them in
+         ;; a sibling unit requires this module's interface (top-level forms only, as module blocks are expanded).
+         (trigs0 (xa-trm-form-triggers mforms (xa-xif-def-triggers gdefs (xa-xif-meta-triggers pub-metas nil))))
          (mtrig (xa-xif-mod-triggers forms0 nil trigs0))
          (trigs (xa-xif-slash-mod-triggers trigs0 (car mtrig) (cdr mtrig)))
          (tline (xa-join-rev (cons "\n" (xa-xif-join-names trigs (list "T")))))
@@ -4895,6 +5088,7 @@
     (equal hn "lambda") (equal hn "progn") (equal hn "and") (equal hn "or")
     (equal hn "def") (equal hn "defun") (equal hn "def-") (equal hn "defun-local")
     (equal hn "defmacro") (equal hn "struct") (equal hn "defstruct") (equal hn "data") (equal hn "type")
+    (equal hn "trait") (equal hn "impl")
     (equal hn "module") (equal hn "import") (equal hn "export") (equal hn "law")
     (equal hn "bidi-law") (equal hn "verify-theorem") (equal hn "requires")
     (equal hn "ensures") (equal hn "decreases") (equal hn "setq") (equal hn "defvar")
@@ -5692,7 +5886,7 @@
       (cons "(def __xam_pred_head_p (p0) (and (pairp p0) (symbolp (car p0)) (let ((s (string-downcase (str (car p0))))) (or (equal s \"=\") (equal s \"<\") (equal s \">\") (equal s \"<=\") (equal s \">=\") (equal s \"fx=\") (equal s \"fx<\") (equal s \"fx>\") (equal s \"fx<=\") (equal s \"fx>=\") (equal s \"f64=\") (equal s \"f64<\") (equal s \"f64>\") (equal s \"f64<=\") (equal s \"f64>=\") (equal s \"and\") (equal s \"or\") (equal s \"not\") (equal s \"eq\") (equal s \"equal\") (equal s \"null\") (equal s \"pairp\") (equal s \"vecp\") (equal s \"pvecp\") (equal s \"mapp\") (equal s \"numberp\") (equal s \"stringp\") (equal s \"symbolp\") (equal s \"futurep\")))))\n")
       (cons "(def __xam_ret_ref_p (rt) (if (and (pairp rt) (fx= (__xam_len rt 0) 2) (pairp (nth 1 rt))) (let ((t0 (car rt)) (p0 (nth 1 rt))) (if (and (symbolp t0) (not (null t0))) (let ((ts (string-downcase (str t0)))) (cond ((or (equal ts \"values\") (equal ts \"fn\") (equal ts \"function\") (equal ts \"struct\") (equal ts \"?\") (equal ts \"tuple\")) nil) ((or (equal ts \"list\") (equal ts \"vec\") (equal ts \"pvec\") (equal ts \"!vec\") (equal ts \"map\") (equal ts \"!map\") (equal ts \"pair\") (equal ts \"future\")) (or (__xam_has_res_l (list p0)) (__xam_pred_head_p p0))) (t t))) t)) nil))\n")
       (cons "(def __xam_exp_rest (rest lex mid tot) (cond ((and (pairp rest) (symbolp (car rest)) (equal (str (car rest)) \"->\") (pairp (cdr rest)) (pairp (cdr (cdr rest)))) (let* ((rt (nth 1 rest)) (aft (cdr (cdr rest))) (rt2 (if (__xam_ret_ref_p rt) (let ((r0 (__xam_ev (nth 1 rt) (map-put lex \"result\" t) 0 mid tot nil))) (list (list (car rt) (car r0)) (nth 1 r0) (nth 2 r0))) (list rt mid tot))) (rtv (car rt2)) (m1 (nth 1 rt2)) (t1 (nth 2 rt2))) (if (and (pairp aft) (__xam_cap_p (car aft)) (pairp (cdr aft))) (let ((r1 (__xam_ev_list (cdr aft) lex m1 t1 nil))) (list (cons (car rest) (cons rtv (cons (car aft) (car r1)))) (nth 1 r1) (nth 2 r1))) (let ((r1 (__xam_ev_list aft lex m1 t1 nil))) (list (cons (car rest) (cons rtv (car r1))) (nth 1 r1) (nth 2 r1)))))) ((and (pairp rest) (__xam_cap_p (car rest)) (pairp (cdr rest))) (let ((r1 (__xam_ev_list (cdr rest) lex mid tot nil))) (list (cons (car rest) (car r1)) (nth 1 r1) (nth 2 r1)))) (t (__xam_ev_list rest lex mid tot nil))))\n")
-      (cons "(def __xam_top_loop (todo mid tot acc) (if (null todo) (list (reverse acc) mid tot) (let ((f (car todo)) (rem (cdr todo))) (if (and (pairp f) (symbolp (car f))) (let ((hn (string-downcase (str (car f))))) (cond ((equal hn \"module\") (error \"Macro expansion cannot emit (module ...) declarations\")) ((equal hn \"import\") (error \"Macro expansion cannot emit (import ...) declarations\")) ((equal hn \"defmacro\") (if (and (pairp (cdr f)) (symbolp (nth 1 f)) (__xam_is (string-downcase (str (nth 1 f))))) (__xam_top_loop rem mid tot acc) (if (and (__xam_has_mac f) (fx>= (__xam_len f 0) 4)) (let* ((lex (__xam_bind_ps (nth 2 f) (make-map))) (r (__xam_ev_list (cdr (cdr (cdr f))) lex mid tot nil))) (__xam_top_loop rem (nth 1 r) (nth 2 r) (cons (cons (car f) (cons (nth 1 f) (cons (nth 2 f) (car r)))) acc))) (__xam_top_loop rem mid tot (cons f acc))))) ((__xam_is hn) (let* ((r (__xam_exp_top_mac f 0 mid tot)) (ef (car r)) (m1 (nth 1 r)) (t1 (nth 2 r))) (if (and (pairp ef) (symbolp (car ef)) (equal (string-downcase (str (car ef))) \"progn\") (fx>= (__xam_len ef 0) 1)) (__xam_top_loop (append (cdr ef) rem) m1 t1 acc) (__xam_top_loop (cons ef rem) m1 t1 acc)))) ((and (equal hn \"progn\") (fx>= (__xam_len f 0) 1)) (__xam_top_loop (append (cdr f) rem) mid tot acc)) ((or (equal hn \"struct\") (equal hn \"defstruct\") (equal hn \"data\") (equal hn \"type\") (equal hn \"export\") (equal hn \"extern-c\") (equal hn \"export-c\") (equal hn \"__xa_struct_meta\") (equal hn \"__xa_data_meta\") (equal hn \"__xa_mod_priv_meta\")) (__xam_top_loop rem mid tot (cons f acc))) ((null (__xam_has_mac f)) (__xam_top_loop rem mid tot (cons f acc))) ((and (or (equal hn \"def\") (equal hn \"defun\") (equal hn \"def-\") (equal hn \"defun-local\")) (fx>= (__xam_len f 0) 4)) (let* ((ps (nth 2 f)) (lex (__xam_bind_ps ps (make-map))) (pr (__xam_exp_ps ps lex mid tot nil)) (rr (__xam_exp_rest (cdr (cdr (cdr f))) lex (nth 1 pr) (nth 2 pr)))) (__xam_top_loop rem (nth 1 rr) (nth 2 rr) (cons (cons (car f) (cons (nth 1 f) (cons (car pr) (car rr)))) acc)))) ((and (or (equal hn \"law\") (equal hn \"bidi-law\") (equal hn \"verify-theorem\")) (fx= (__xam_len f 0) 5)) (let* ((lex (__xam_bind_ps (nth 2 f) (make-map))) (r1 (__xam_ev (nth 3 f) lex 0 mid tot nil)) (r2 (__xam_ev (nth 4 f) lex 0 (nth 1 r1) (nth 2 r1) nil))) (__xam_top_loop rem (nth 1 r2) (nth 2 r2) (cons (list (car f) (nth 1 f) (nth 2 f) (car r1) (car r2)) acc)))) ((and (equal hn \"__xa_mod_top\") (fx= (__xam_len f 0) 3)) (let* ((own (nth 1 f)) (inn (nth 2 f)) (r (__xam_top_loop (list inn) mid tot nil))) (__xam_top_loop rem (nth 1 r) (nth 2 r) (__xam_wrap_mtop_onto own (car r) acc)))) (t (let ((r (__xam_ev f (make-map) 0 mid tot nil))) (__xam_top_loop rem (nth 1 r) (nth 2 r) (cons (car r) acc)))))) (if (null (__xam_has_mac f)) (__xam_top_loop rem mid tot (cons f acc)) (let ((r (__xam_ev f (make-map) 0 mid tot nil))) (__xam_top_loop rem (nth 1 r) (nth 2 r) (cons (car r) acc))))))))\n")
+      (cons "(def __xam_top_loop (todo mid tot acc) (if (null todo) (list (reverse acc) mid tot) (let ((f (car todo)) (rem (cdr todo))) (if (and (pairp f) (symbolp (car f))) (let ((hn (string-downcase (str (car f))))) (cond ((equal hn \"module\") (error \"Macro expansion cannot emit (module ...) declarations\")) ((equal hn \"import\") (error \"Macro expansion cannot emit (import ...) declarations\")) ((equal hn \"defmacro\") (if (and (pairp (cdr f)) (symbolp (nth 1 f)) (__xam_is (string-downcase (str (nth 1 f))))) (__xam_top_loop rem mid tot acc) (if (and (__xam_has_mac f) (fx>= (__xam_len f 0) 4)) (let* ((lex (__xam_bind_ps (nth 2 f) (make-map))) (r (__xam_ev_list (cdr (cdr (cdr f))) lex mid tot nil))) (__xam_top_loop rem (nth 1 r) (nth 2 r) (cons (cons (car f) (cons (nth 1 f) (cons (nth 2 f) (car r)))) acc))) (__xam_top_loop rem mid tot (cons f acc))))) ((__xam_is hn) (let* ((r (__xam_exp_top_mac f 0 mid tot)) (ef (car r)) (m1 (nth 1 r)) (t1 (nth 2 r))) (if (and (pairp ef) (symbolp (car ef)) (equal (string-downcase (str (car ef))) \"progn\") (fx>= (__xam_len ef 0) 1)) (__xam_top_loop (append (cdr ef) rem) m1 t1 acc) (__xam_top_loop (cons ef rem) m1 t1 acc)))) ((and (equal hn \"progn\") (fx>= (__xam_len f 0) 1)) (__xam_top_loop (append (cdr f) rem) mid tot acc)) ((or (equal hn \"struct\") (equal hn \"defstruct\") (equal hn \"data\") (equal hn \"type\") (equal hn \"trait\") (equal hn \"export\") (equal hn \"extern-c\") (equal hn \"export-c\") (equal hn \"__xa_struct_meta\") (equal hn \"__xa_data_meta\") (equal hn \"__xa_mod_priv_meta\")) (__xam_top_loop rem mid tot (cons f acc))) ((null (__xam_has_mac f)) (__xam_top_loop rem mid tot (cons f acc))) ((and (equal hn \"impl\") (fx>= (__xam_len f 0) 2)) (let* ((r (__xam_top_loop (cdr (cdr f)) mid tot nil))) (__xam_top_loop rem (nth 1 r) (nth 2 r) (cons (cons (car f) (cons (nth 1 f) (car r))) acc)))) ((and (or (equal hn \"def\") (equal hn \"defun\") (equal hn \"def-\") (equal hn \"defun-local\")) (fx>= (__xam_len f 0) 4)) (let* ((ps (nth 2 f)) (lex (__xam_bind_ps ps (make-map))) (pr (__xam_exp_ps ps lex mid tot nil)) (rr (__xam_exp_rest (cdr (cdr (cdr f))) lex (nth 1 pr) (nth 2 pr)))) (__xam_top_loop rem (nth 1 rr) (nth 2 rr) (cons (cons (car f) (cons (nth 1 f) (cons (car pr) (car rr)))) acc)))) ((and (or (equal hn \"law\") (equal hn \"bidi-law\") (equal hn \"verify-theorem\")) (fx= (__xam_len f 0) 5)) (let* ((lex (__xam_bind_ps (nth 2 f) (make-map))) (r1 (__xam_ev (nth 3 f) lex 0 mid tot nil)) (r2 (__xam_ev (nth 4 f) lex 0 (nth 1 r1) (nth 2 r1) nil))) (__xam_top_loop rem (nth 1 r2) (nth 2 r2) (cons (list (car f) (nth 1 f) (nth 2 f) (car r1) (car r2)) acc)))) ((and (equal hn \"__xa_mod_top\") (fx= (__xam_len f 0) 3)) (let* ((own (nth 1 f)) (inn (nth 2 f)) (r (__xam_top_loop (list inn) mid tot nil))) (__xam_top_loop rem (nth 1 r) (nth 2 r) (__xam_wrap_mtop_onto own (car r) acc)))) (t (let ((r (__xam_ev f (make-map) 0 mid tot nil))) (__xam_top_loop rem (nth 1 r) (nth 2 r) (cons (car r) acc)))))) (if (null (__xam_has_mac f)) (__xam_top_loop rem mid tot (cons f acc)) (let ((r (__xam_ev f (make-map) 0 mid tot nil))) (__xam_top_loop rem (nth 1 r) (nth 2 r) (cons (car r) acc))))))))\n")
       (cons "(def __xam_expand_batch_l (pairs mid tot acc) (if (null pairs) (list (reverse acc) mid (car tot)) (let* ((p (car pairs)) (r (__xam_top_loop (list (cdr p)) mid tot nil))) (__xam_expand_batch_l (cdr pairs) (nth 1 r) (nth 2 r) (cons (cons (car p) (car r)) acc)))))\n")
       (cons "(def __xam_expand_batch (pairs start-id start-tot seed-mgs) (__xam_expand_batch_l pairs start-id (cons start-tot (__xam_ids_put seed-mgs (__xam_mg_collect (list pairs) (make-map)))) nil))\n")
       (cons "(def __xam_flat_l (stk out) (if (null stk) out (let ((x (car stk)) (rem (cdr stk))) (cond ((pairp x) (__xam_flat_l (cons (cdr x) (cons (car x) rem)) (cons 0 out))) ((vecp x) (__xam_flat_l (__xam_push_vec x 0 (len x) rem) (cons (fx+ (len x) 1) out))) (t (__xam_flat_l rem (cons (list x) out)))))))\n")
@@ -7893,7 +8087,8 @@
 (def xa-air-shake-all-std (mod)
   (let* ((names (xa-cmod-xcmfunord mod))
          (funs (xa-cmod-xcmfuns mod))
-         (pubs (xa-shake-collect-pub names (xa-cmod-xcmlocals mod) nil))
+         (pubs (xa-append-fast (xa-shake-collect-pub names (xa-cmod-xcmlocals mod) nil)
+                 (xa-trm-impl-roots names nil)))
          (stds (list "xa-std-parse-lisp" "xa-std-format-sexp" "xa-std-format-program" "xa-std-sort-keys" "xa-std-f64-parse"))
          (tfn (xa-cmod-trace-fn mod))
          (roots (if (and (not (null tfn)) (fx> (len tfn) 0)) (cons "xa-std-json-str" stds) stds))
@@ -7907,20 +8102,22 @@
             (v (cdr (cdr (cdr mod)))))
         (xa-cmod-with-v mod (put v 1 kept))))))
 
-;; Tree-shake a scanned module for AIR compilation, retaining user roots (or explicit exports) plus required stdlib hook roots.
+;; Tree-shake a scanned module for AIR compilation, retaining user roots (or explicit exports) plus required
+;; stdlib hook roots, and every lowered Wave-T9C impl method the unit defines.
 (def xa-air-shake-mod (mod force std-roots keep-all-std-p)
-  (if keep-all-std-p
-    (if (and force (null (xa-cmod-xcmexports mod)) (not (null (xa-cmod-xcmfuns mod))))
-      (xa-air-shake-all-std mod)
-      (xa-shake-mod-opts mod force t))
-    (let* ((exps (xa-cmod-xcmexports mod))
-           (funs (xa-cmod-xcmfuns mod))
-           (r0 (xa-shake-seed-names std-roots funs nil nil)))
-      (cond
-        ((and (null exps) (null force))
-         (xa-shake-mod-finish mod (xa-air-collect-user-roots (xa-cmod-xcmfunord mod) (xa-cmod-xcmlocals mod) nil) r0))
-        ((null exps) (xa-shake-mod-pub mod r0))
-        (t (xa-shake-mod-finish mod exps r0))))))
+  (let ((mod1 (xa-trm-keep-impls mod)))
+    (if keep-all-std-p
+      (if (and force (null (xa-cmod-xcmexports mod1)) (not (null (xa-cmod-xcmfuns mod1))))
+        (xa-air-shake-all-std mod1)
+        (xa-shake-mod-opts mod1 force t))
+      (let* ((exps (xa-cmod-xcmexports mod1))
+             (funs (xa-cmod-xcmfuns mod1))
+             (r0 (xa-shake-seed-names std-roots funs nil nil)))
+        (cond
+          ((and (null exps) (null force))
+           (xa-shake-mod-finish mod1 (xa-air-collect-user-roots (xa-cmod-xcmfunord mod1) (xa-cmod-xcmlocals mod1) nil) r0))
+          ((null exps) (xa-shake-mod-finish mod1 (xa-trm-pub-impl-roots mod1) r0))
+          (t (xa-shake-mod-finish mod1 exps r0)))))))
 
 ;; Collect, in source order, the user (non-embedded-stdlib) functions of `names` missing from `kept`, the
 ;; order-preserving subsequence of `names` that tree-shaking retained.

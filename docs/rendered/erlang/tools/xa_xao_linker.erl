@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 699 fns, 0 structs | 197 effectful]
+% [Alien pure view (erlang) | 715 fns, 0 structs | 198 effectful]
 % effects: sys-exec=37, spawn=8, pmap=2
 -module(alien_mod).
--export([xal_min2/2, xal_max2/2, xal_list_len_acc/2, xal_list_len/1, xal_rev_append/2, xal_align_pad/2, xal_page_align_4096/1, xal_slice_opt/3, xal_repeat_chunk/3, xal_zeros/1, xal_nops/1, xal_a64_nops/1, xal_bytes_of_loop/2, xal_bytes_of/1, xal_u32_to_i32/1, xal_check_range/4, xal_check_sec_len/2, xal_read_u32_at/2, xal_read_u64_at/2, xal_read_slice_at/4, xal_split_prefix/3, xal_v256_chunks/2, xal_list_to_v256/1, xal_v256_ref/2, xal_str_cmp_byte_loop/4, xal_str_cmp_loop/4, xal_str_lt_/2, xal_merge_str_car/3, xal_merge_str_pass/2, xal_runs_str_car/3, xal_msort_str_runs/1, xal_sort_by_car_str/1, xal_merge_str_list/3, xal_merge_str_list_pass/2, xal_runs_str_list/3, xal_msort_str_list_runs/1, xal_sort_str_list/1, xal_merge_fx_car/3, xal_merge_fx_pass/2, xal_runs_fx_car/3, xal_msort_fx_runs/1, xal_sort_by_car_fx/1, xal_merge_vdesc/4, xal_merge_vdesc_pass/3, xal_runs_vdesc/4, xal_msort_vdesc_runs/2, xal_sort_vdesc/2, xal_rfind_byte/3, xal_path_dirname/1, xal_path_basename/1, xal_path_join/2, xal_strip_ext/1, xal_is_stem_ok/1, xal_safe_stem_loop/5, xal_safe_stem/2, xal_mkdir_p_loop/3, xal_mkdir_p/1, xal_atomic_write_ts/5, xal_atomic_write/4, xal_mac_msg/2, xal_mac_path/1, xal_lstat_or_err/1, xal_stat_quiet/1, xal_lstat_quiet/1, xal_readlink_quiet/1, xal_read_regular/1, xal_read_authentic/2, xal_read_authentic_notry/2, xal_authentic_p/2, xal_read_plan_objects/3, xal_plan_obj_worker/2, xal_spawn_plan_workers/4, xal_plan_pool_loop/3, xal_mk_idx_path_jobs/3, xal_collect_plan_raws/4, xal_atomic_write_auth_ts/6, xal_atomic_write_auth/5, xal_sh_me_script/0, xal_pgsafe_defs_script/0, xal_check_ancestors_script/0, xal_cache_secret_script/0, xal_resolve_cache_secret_with_path/0, xal_resolve_cache_secret/0, xal_output_staging/1, xal_rm_empty_stage/1, xal_publish_elf/2, xal_publish_elf_with_stage/3, xal_hex_ch/1, xal_u32_hex8/1, xal_hash16/1, xal_hash8/1, xal_hash16_multi_loop/2, xal_hash16_multi/1, xal_sha256_hex/1, xal_frame_parts_loop/2, xal_sha256_multi_hex/1, xal_hex_nib/1, xal_hex_dec_tail/4, xal_hex_dec_u32/5, xal_hex_decode/3, xal_hex_enc_loop/4, xal_hex_encode/1, xal_parse_int_digits/4, xal_parse_int_slice/3, xal_all_digits_slice/3, xal_is_int_slice/3, xal_parse_u60_digits/4, xal_parse_u60_slice/3, xal_obj_has_local_pfx/1, xal_body_suffix_p/1, xal_body_name_closures/2, xal_is_private_sym/3, xal_is_private_text_sym/2, xal_split_defs_loop/8, xal_split_defs/7, xal_split_cdata_defs_loop/8, xal_split_cdata_defs/3, xal_intern_rels_loop/6, xal_intern_rels/5, xal_pack_rel_pairs_loop/2, xal_pack_rel_pairs/1, xal_tag_off29/2, xal_untag_rel_pairs/2, xal_pack_rel_pairs_a64/1, xal_pack_syms_loop/2, xal_parse_cdata_ref/3, xal_pack_exports_loop/5, xal_has_start_def/1, xal_pack_u64_map_loop/3, xal_pack_u64_map/1, xal_unpack_u64_map_loop/4, xal_unpack_u64_map/1, xal_build_cdata_off_map/2, xal_pack_btbl_field/5, xal_pack_btbl_loop/4, xal_build_obj_full/17, xal_build_obj_arch/15, xal_build_obj/14, xal_encode_xao2/1, xal_btbl_field_end/5, xal_validate_btbl_bin/4, xal_cchk_mask_valid_p/1, xal_validate_cchk_bin/3, xal_decode_xao2/1, xal_decode_xao2_safe/1, xal_load_xao2_file/2, xal_unpack_syms_v256_loop/4, xal_unpack_syms_v256/1, xal_esc_rep/1, xal_esc_loop/5, xal_esc/1, xal_unesc_loop/5, xal_unesc_slice/3, xal_ser_defs_loop/5, xal_ser_rels_loop/6, xal_read_exp_field_str/2, xal_ser_exports_loop/4, xal_ser_btbl_loop/4, xal_ser_uniq_lines_loop/5, xal_a64_rel_tag/1, xal_ser_a64_rels_loop/5, xal_serialize_xao1/1, xal_is_line_ws/1, xal_skip_ws_l/3, xal_trim_ws_r/3, xal_scan_nonws/3, xal_next_tok/3, xal_parse_def_args/3, xal_parse_rel_args/3, xal_parse_exp_args/3, xal_parse_btbl_args/3, xal_check_btbl_field_bounds/6, xal_check_exports_bounds/4, xal_check_btbl_bounds/4, xal_parse_uniq_args/3, xal_parse_flag_arg/3, xal_check_defs_bounds/5, xal_check_rels_bounds/5, xal_xao1_finish/2, xal_xao1_sec_len_ok/2, xal_parse_a64_rel_line/7, xal_xao1_line/5, xal_parse_xao1_loop/5, xal_parse_xao1/1, xal_is_lisp_ws/1, xal_is_lisp_delim/1, xal_skip_lisp_str/3, xal_skip_bar_sym/3, xal_bar_name/1, xal_scan_lisp_atom/4, xal_cap_name_mask/1, xal_cap_tok_mask/1, xal_put_nonzero_mask/3, xal_rec_defun/7, xal_finalize_mod_defs_loop/8, xal_mdefs_raw_map/2, xal_flush_mod_refs_loop/3, xal_flush_mod_refs/1, xal_rec_form_def/9, xal_push_decl_tok/2, xal_push_mask_decls_loop/4, xal_decl_start/2, xal_finish_scan_decls/3, xal_scan_in_hdr_p/1, xal_scan_loop/14, xal_skip_shebang/2, xal_scan_sigs/1, xal_pack_top_ord_loop/2, xal_pack_ext_cands_loop/6, xal_pack_pruned_refs_loop/6, xal_pack_imports_loop/3, xal_sig_scanner_ver/0, xal_sig_entry_hash/1, xal_scan_summary/4, xal_enc_sig_entries/3, xal_save_sig_cache/3, xal_dec_sig_entries/5, xal_load_sig_cache/2, xal_fmt_extern_items/2, xal_format_externs/1, xal_read_manifest_loop/5, xal_dup_def_name/1, xal_dup_scan_forms/4, xal_dup_scan_files/3, xal_dup_parse/1, xal_dup_extract_defs/2, xal_dup_skip_str/3, xal_dup_skip_bar/3, xal_dup_fast_loop/8, xal_dup_defs_for_src/1, xal_dup_worker_loop/1, xal_spawn_dup_workers/3, xal_dup_pool_loop/4, xal_dup_merge_one/4, xal_dup_merge_all/5, xal_dup_scan_srcs_seq/5, xal_manifest_dup_err_with_srcs/3, xal_manifest_dup_err_par/2, xal_manifest_dup_err/1, xal_read_manifest/1, xal_pack_ehdr_arch/2, xal_pack_ehdr/1, xal_pack_phdr_align/6, xal_pack_phdr/5, xal_reg_defs_loop/8, xal_reg_defs/5, xal_idx_list/3, xal_detect_arch_loop/3, xal_detect_arch/1, xal_collect_top_syms/3, xal_p1_text/9, xal_p1_text_start/3, xal_a64_add_veneer/4, xal_a64_outside_thresh/2, xal_a64_text_vas_loop/5, xal_a64_scan_obj_rels/9, xal_a64_scan_objs/7, xal_a64_scan_inits/7, xal_collect_a64_veneers/7, xal_map_fx_keys_eq/3, xal_map_fx_eq/2, xal_p1_layout_a64_loop/4, xal_p1_layout_text/3, xal_p1_cdata_loop/5, xal_p1_cdata/5, xal_p1_gmdata_loop/8, xal_p1_gmdata_start/5, xal_read_exp_va_or_sym/5, xal_collect_exps_obj/9, xal_exports_term_bytes/1, xal_collect_exps_all/8, xal_collect_exps_fast/3, xal_read_btbl_va_or_sym/5, xal_obj_barrier_va/5, xal_collect_btbl_bin/8, xal_collect_btbl_exp_fallback/7, xal_collect_btbl_all/8, xal_collect_btbl_fast/5, xal_resolve_obj_syms_loop/8, xal_resolve_obj/4, xal_resolve_all_objs_loop/6, xal_resolve_all_objs/2, xal_has_xclo_sym/1, xal_scan_xclo_defs_loop/7, xal_resolve_lazy_xclo/4, xal_reresolve_missed_objs/5, xal_check_sym_list/4, xal_collect_ext_exp_obj/7, xal_collect_ext_exp_all/5, xal_build_exps_slow_obj/10, xal_build_exps_slow_all/9, xal_build_exps_slow/5, xal_collect_ext_btbl_bin/7, xal_collect_ext_btbl_all/5, xal_build_btbl_slow_bin/8, xal_build_btbl_slow_exp/8, xal_build_btbl_slow_all/9, xal_build_btbl_slow/5, xal_take_n/3, xal_format_missing/1, xal_resolve_target/3, xal_patch_text_loop/12, xal_patch_text_a64_loop/14, xal_patch_cdata_loop/10, xal_patch_job_text/9, xal_exec_patch_job/1, xal_patch_worker_loop/1, xal_patch_pool_loop/4, xal_patch_seq_loop/2, xal_spawn_patch_workers/3, xal_sum_patch_work/2, xal_run_patch_jobs/2, xal_build_patch_jobs/9, xal_emit_texts_patched/7, xal_emit_init_calls/4, xal_emit_init_calls_a64/6, xal_emit_a64_veneers/3, xal_emit_cdatas_patched/4, xal_emit_gmdatas/5, xal_count_rels_loop/3, xal_collect_all_uexp_bin/5, xal_collect_all_uexp/2, xal_opt_strip_u/1, xal_parse_rel_sym/1, xal_check_one_uniq/5, xal_check_obj_uniq_rels/6, xal_verify_uniq_links_loop/2, xal_verify_uniq_links/1, xal_collect_cap_info/4, xal_check_one_cap/6, xal_check_obj_cap_rels/7, xal_verify_cap_links_loop/2, xal_verify_cap_links/1, xal_link_xao_objects_with_thresh_staged/6, xal_link_xao_objects_with_thresh/5, xal_link_xao_objects_staged/5, xal_link_xao_objects/4, xal_link_emit_elf64/1, xal_dispatch_init/3, xal_read_input/1, xal_read_input_notry/1, xal_hash_batch_loop/2, xal_hash_worker_fn/2, xal_bucket_add/3, xal_split_batches_loop/4, xal_make_nil_vec_loop/2, xal_spawn_hash_batches/4, xal_insert_hash_batch/2, xal_recv_hash_batches/3, xal_collect_ordered_fstats/4, xal_hash_seq_fstats_srcs/5, xal_hash_seq_fstats/3, xal_hash_all_sources_with_srcs/2, xal_hash_all_sources/2, xal_read_matching_source/2, xal_read_matching_source_notry/2, xal_scan_matching_source_with/2, xal_scan_matching_source/1, xal_scan_worker_loop/1, xal_scan_pool_loop/3, xal_run_scan_seq_with/3, xal_run_scan_seq/2, xal_spawn_scan_workers/3, xal_run_scan_misses_with/3, xal_run_scan_misses/2, xal_tail_str/2, xal_xao6_entry_name/1, xal_xao6_cmd/1, xal_xao6_missing_err_p/2, xal_compile_one_xao_exec/2, xal_compile_one_xao_nt/7, xal_compile_one_xao/6, xal_exec_iface_job_nt/2, xal_exec_mexp_job_nt/2, xal_exec_compile_job_xao_nt/2, xal_cleanup_atomic_tmps/3, xal_cleanup_job_tmps/2, xal_exec_compile_job_nt/2, xal_exec_compile_job/1, xal_comp_worker_loop/1, xal_comp_pool_loop/3, xal_run_compile_seq/1, xal_spawn_comp_workers/3, xal_run_compile_jobs/2, xal_load_xao2_seq_map/5, xal_load_xao2_seq/4, xal_plan_file_name/0, xal_sig_file_name/0, xal_plan_file_name_for/1, xal_sig_file_name_for/1, xal_cache_format_ver/0, xal_compiler_cache_key/2, xal_compiler_cache_key_tc/3, xal_manifest_key_loop/2, xal_manifest_key/2, xal_pack_str_list/2, xal_save_plan/5, xal_has_nul_p/3, xal_try_load_plan_par/5, xal_try_load_plan/4, xal_prep_sources/7, xal_prep_all_sources/3, xal_merge_summaries/7, xal_merge_all_summaries/4, xal_first_missing_scan/2, xal_skip_exp_field/2, xal_seed_stdlib_sigs/4, xal_merge_top_ord_bin/6, xal_merge_all_sigs_loop/4, xal_merge_all_sigs/4, xal_ext_sig_val/4, xal_collect_externs_bin/7, xal_any_imports_p/1, xal_build_mod_sig_map_loop/5, xal_build_mod_sig_map/4, xal_collect_tbin_set/4, xal_collect_externs_map/7, xal_add_mod_sigs/3, xal_collect_import_externs/6, xal_map_to_alist/3, xal_xif_line_end/3, xal_xif_split_sp/5, xal_xif_unesc_line_loop/5, xal_xif_unesc_line/3, xal_xif_str_list_p/1, xal_xif_typ_list_p/1, xal_xif_valid_meta_p/1, xal_xif_sym_list_p/1, xal_xif_proper_list_p/1, xal_xif_param_count/2, xal_xif_valid_stub_ar_p/3, xal_xif_valid_stub_p/2, xal_xif_parse_sig/1, xal_xif_parse_loop/7, xal_xif_parse/1, xal_xif_path/3, xal_prescan_delim_p/1, xal_prescan_atom_end/3, xal_iface_head_kw_p/1, xal_unit_may_have_iface_loop/5, xal_unit_may_have_iface_p/1, xal_xif_push_tok/2, xal_iface_hdr_loop/8, xal_iface_header_key/2, xal_xif_collect_loop_with/12, xal_xif_collect_loop/11, xal_xif_load_all/4, xal_xif_str_in_list/2, xal_xif_has_sib_idx/2, xal_xif_syms_hit_sib/4, xal_xif_last_slash/4, xal_xif_struct_ctor_name/1, xal_xif_find_ctor2_stub/2, xal_xif_one_field_hit_sib/5, xal_xif_sd_meta_needs_p/4, xal_xif_sd_needs_refine_loop/4, xal_xif_sd_needs_refine_p/3, xal_dbase_hash/4, xal_dbase_alloc/3, xal_dbase_meta_nb/1, xal_dbase_unit/4, xal_dbase_pins_loop/5, xal_dbase_pins/2, xal_xif_items_with_pins/2, xal_xif_with_pins/2, xal_xif_pin_for/2, xal_xif_refine_plan/18, xal_xif_refine_load/4, xal_xif_refine_round/16, xal_xif_refine_fp/17, xal_xif_refine/13, xal_ensure_ifaces/9, xal_xif_meta_name_loop/5, xal_xif_meta_name/1, xal_xif_dup_metas/4, xal_xif_dup_check/5, xal_xif_index_trigs/3, xal_xif_index_sigs/4, xal_xif_index_loop/6, xal_xif_context/3, xal_stdlib_overrides/3, xal_stdlib_overrides_bin/5, xal_xif_seed_gmap/3, xal_xif_self_names/2, xal_xif_add_idxs/3, xal_xif_add_sig/4, xal_xif_add_sig_names/4, xal_xif_trig_idxs/2, xal_xif_scan_cands/7, xal_xif_scan_meta_trigs/6, xal_xif_scan_imports/7, xal_xif_meta_items/3, xal_xif_meta_items_one/2, xal_xif_sig_items/3, xal_xif_pairs/2, xal_xif_cars/2, xal_xif_sort_fx/1, xal_xif_text_syms/1, xal_xif_syms_loop/2, xal_xif_closure_seed/5, xal_xif_closure_idxs/5, xal_xif_closure_add/5, xal_xif_meta_closure/4, xal_xif_ustd_scan/5, xal_xif_ustd_items/2, xal_xif_mods_for/5, xal_xif_meta_text_for/5, xal_xif_text_for/5, xal_xif_drop_self/3, xal_collect_global_decls_h16/3, xal_mac_tolower/1, xal_mac_delim_p/1, xal_mac_skip_cmt/3, xal_mac_skip_str/3, xal_mac_match_at_p/3, xal_mac_bar_unesc/1, xal_mac_defmacro_byte/1, xal_mac_scan_bar/5, xal_may_have_defmacro_loop/4, xal_any_has_defmacro_loop_with/2, xal_any_has_defmacro_loop/1, xal_package_unit_srcs_loop/3, xal_prelude_macro_names_loop/2, xal_prelude_macro_names/1, xal_unit_needs_mexp_loop/4, xal_unit_needs_mexp_p/2, xal_xme_path/5, xal_xme_collect_loop/13, xal_xme_load_fstats/5, xal_prepare_macro_fstats_with/8, xal_prelude_memo_path/3, xal_package_all_src/2, xal_extract_macro_prelude/4, xal_macro_fstats_from_prelude/11, xal_prepare_macro_fstats/7, xal_plan_user_objs/23, xal_plan_all_objs/7, xal_ns_to_ms10/1, xal_fmt_ms10/1, xal_cleanup_stage_info/1, xal_finish_build_staged/8, xal_finish_build/6, xal_reap_stale_tmps_script/0, xal_reap_old_format_script/0, xal_hex_run_p/3, xal_legacy_hex16_before_p/2, xal_may_be_legacy_entry_p/1, xal_scan_reap_needs_loop/3, xal_cache_reap_needs/1, xal_check_cache_entries_script/0, xal_has_bad_ctrl_loop/3, xal_has_bad_ctrl_p/1, xal_abs_path_p/1, xal_has_dot_seg_p/1, xal_lstat_symlink_p/1, xal_dir_p/1, xal_match_at_loop/5, xal_proc_env_find_loop/5, xal_getenv/1, xal_current_dir/0, xal_realpath_f_loop/4, xal_realpath_f/1, xal_logical_cwd/0, xal_walk_abs_symlink_stack/2, xal_check_abs_symlink_hit/1, xal_path_symlink_hit/1, xal_prepare_cache_dir/1, xal_strip_trail_slashes_loop/2, xal_strip_trail_slashes/1, xal_split_segs_loop/5, xal_split_segs/1, xal_abs_parent/1, xal_realpath_m_loop/3, xal_realpath_missing/1, xal_resolve_out_native/1, xal_in_dir_p/2, xal_stat_may_be_ef_p/2, xal_read_proc_env/0, xal_env_get_loop/5, xal_env_get/2, xal_default_key_from_env/1, xal_trim_trail_lf/2, xal_sh_resolve_out_script/0, xal_format_cache_alias/1, xal_output_cache_alias_sh/5, xal_native_same_p/4, xal_native_in_dir_p/5, xal_output_cache_alias/5, xal_output_input_alias_loop/3, xal_output_input_alias_native_loop/5, xal_output_input_alias/2, xal_norm_target/1, xal_preflight_build/2, xal_cache_dir_access_err/1, xal_build_manifest_target_tc/7, xal_build_manifest_target/6, xal_build_manifest/5, xal_rt_compile_worker/2, xal_join_rt_actor/1, xal_incr_pipeline/20, xal_run_miss_build/20, xal_ensure_cached_compiler_snap/3, xal_run_miss_with_compiler/21, xal_build_manifest_private/5, xal_emit_rip/5, xal_emit_raw/3, xal_self_test_build_obj2/0, xal_run_self_test_sigs/0, xal_run_self_test_xif/0, xal_run_self_test_t7_types/0, xal_run_self_test_t7_multi_unit_eff/0, xal_run_self_test_w8_fixes/0, xal_run_self_test_t9a_types/0, xal_run_self_test_t9b_types/0, xal_run_self_test_xif_closure/0, xal_st_uniq_link_checks/0, xal_st_dollar_u_checks/0, xal_st_cap_roundtrip/1, xal_st_cap_link_checks/0, xal_st_cap_link_verdicts/16, xal_mktemp_dir/1, xal_rm_temp_dir/1, xal_rc_expected_defs/2, xal_rc_map_same/3, xal_rc_check_text/2, xal_rc_corpus_path/0, xal_st_reader_parity/0, xal_run_self_test/0, xal_parse_cli/2, xalj_hex_nibble/1, xalj_json_esc_char/1, xalj_cont_at_p/5, xalj_utf8_len/3, xalj_json_esc_loop/5, xal_json_esc_loop/4, xal_json_str/1, xal_json_bool/1, xal_print_build_json/1, xal_print_build_text/1, xal_st_name_escape/0, xal_st_hex_ok_p/1, xal_st_cache_checks_1/0, xal_st_cache_dir_checks/1, xal_st_refused_dir_check/1, xal_st_alias_expect_hit/7, xal_st_alias_expect_ok/6, xal_st_cli_alias_reject/8, xal_st_cache_alias_checks/1, xal_st_mk_entries/3, xal_st_cache_entry_checks/1, xal_st_moved_plan_check/1, xal_st_bad_comp_script/0, xal_st_unsigned_p/1, xal_st_compiler_output_check/1, xal_st_cache_checks/0, xal_st_a64_xao6_and_parse/0, xal_st_a64_link_and_relocs/0, xal_st_a64_veneer_and_guards/0, xal_st_a64_fwd_veneer_and_guards/0, xal_st_init_freeze_top_order/0, xal_st_check_btbl_elf/6, xal_st_btbl_short_clo_guards/1, xal_st_btbl_and_xao7/0, xal_st_reloc_slice_bias/0, xal_st_btbl_framing/0, xal_st_a64_tests/0, xal_st_xif_write_units/4, xal_st_xif_backends/7, xal_st_xif_build_on/7, xal_st_xif_build/5, xal_st_which_in/2, xal_st_which_local/1, xal_st_which/1, xal_st_find_qemu/0, xal_st_xif_resolution/1, xal_st_xif_adt_bases/2, xal_st_r16_malformed/0, xal_st_r18_alias_chain_loop/4, xal_st_r18_alias_chain/2, xal_st_r16_xao_checks/2, xal_run_self_test_all/1, xal_usage_line/0, xal_help_arg_p/1, xa_cli_main/0]).
+-export([xal_min2/2, xal_max2/2, xal_list_len_acc/2, xal_list_len/1, xal_rev_append/2, xal_align_pad/2, xal_page_align_4096/1, xal_slice_opt/3, xal_repeat_chunk/3, xal_zeros/1, xal_nops/1, xal_a64_nops/1, xal_bytes_of_loop/2, xal_bytes_of/1, xal_u32_to_i32/1, xal_check_range/4, xal_check_sec_len/2, xal_read_u32_at/2, xal_read_u64_at/2, xal_read_slice_at/4, xal_split_prefix/3, xal_v256_chunks/2, xal_list_to_v256/1, xal_v256_ref/2, xal_str_cmp_byte_loop/4, xal_str_cmp_loop/4, xal_str_lt_/2, xal_merge_str_car/3, xal_merge_str_pass/2, xal_runs_str_car/3, xal_msort_str_runs/1, xal_sort_by_car_str/1, xal_merge_str_list/3, xal_merge_str_list_pass/2, xal_runs_str_list/3, xal_msort_str_list_runs/1, xal_sort_str_list/1, xal_merge_fx_car/3, xal_merge_fx_pass/2, xal_runs_fx_car/3, xal_msort_fx_runs/1, xal_sort_by_car_fx/1, xal_merge_vdesc/4, xal_merge_vdesc_pass/3, xal_runs_vdesc/4, xal_msort_vdesc_runs/2, xal_sort_vdesc/2, xal_rfind_byte/3, xal_path_dirname/1, xal_path_basename/1, xal_path_join/2, xal_strip_ext/1, xal_is_stem_ok/1, xal_safe_stem_loop/5, xal_safe_stem/2, xal_mkdir_p_loop/3, xal_mkdir_p/1, xal_atomic_write_ts/5, xal_atomic_write/4, xal_mac_msg/2, xal_mac_path/1, xal_lstat_or_err/1, xal_stat_quiet/1, xal_lstat_quiet/1, xal_readlink_quiet/1, xal_read_regular/1, xal_read_authentic/2, xal_read_authentic_notry/2, xal_authentic_p/2, xal_read_plan_objects/3, xal_plan_obj_worker/2, xal_spawn_plan_workers/4, xal_plan_pool_loop/3, xal_mk_idx_path_jobs/3, xal_collect_plan_raws/4, xal_atomic_write_auth_ts/6, xal_atomic_write_auth/5, xal_sh_me_script/0, xal_pgsafe_defs_script/0, xal_check_ancestors_script/0, xal_cache_secret_script/0, xal_resolve_cache_secret_with_path/0, xal_resolve_cache_secret/0, xal_output_staging/1, xal_rm_empty_stage/1, xal_publish_elf/2, xal_publish_elf_with_stage/3, xal_hex_ch/1, xal_u32_hex8/1, xal_hash16/1, xal_hash8/1, xal_hash16_multi_loop/2, xal_hash16_multi/1, xal_sha256_hex/1, xal_frame_parts_loop/2, xal_sha256_multi_hex/1, xal_hex_nib/1, xal_hex_dec_tail/4, xal_hex_dec_u32/5, xal_hex_decode/3, xal_hex_enc_loop/4, xal_hex_encode/1, xal_parse_int_digits/4, xal_parse_int_slice/3, xal_all_digits_slice/3, xal_is_int_slice/3, xal_parse_u60_digits/4, xal_parse_u60_slice/3, xal_obj_has_local_pfx/1, xal_body_suffix_p/1, xal_body_name_closures/2, xal_is_private_sym/3, xal_is_private_text_sym/2, xal_split_defs_loop/8, xal_split_defs/7, xal_split_cdata_defs_loop/8, xal_split_cdata_defs/3, xal_intern_rels_loop/6, xal_intern_rels/5, xal_pack_rel_pairs_loop/2, xal_pack_rel_pairs/1, xal_tag_off29/2, xal_untag_rel_pairs/2, xal_pack_rel_pairs_a64/1, xal_pack_syms_loop/2, xal_parse_cdata_ref/3, xal_pack_exports_loop/5, xal_has_start_def/1, xal_pack_u64_map_loop/3, xal_pack_u64_map/1, xal_unpack_u64_map_loop/4, xal_unpack_u64_map/1, xal_build_cdata_off_map/2, xal_pack_btbl_field/5, xal_pack_btbl_loop/4, xal_build_obj_full/17, xal_build_obj_arch/15, xal_build_obj/14, xal_encode_xao2/1, xal_btbl_field_end/5, xal_validate_btbl_bin/4, xal_cchk_mask_valid_p/1, xal_validate_cchk_bin/3, xal_decode_xao2/1, xal_decode_xao2_safe/1, xal_load_xao2_file/2, xal_unpack_syms_v256_loop/4, xal_unpack_syms_v256/1, xal_esc_rep/1, xal_esc_loop/5, xal_esc/1, xal_unesc_loop/5, xal_unesc_slice/3, xal_ser_defs_loop/5, xal_ser_rels_loop/6, xal_read_exp_field_str/2, xal_ser_exports_loop/4, xal_ser_btbl_loop/4, xal_ser_uniq_lines_loop/5, xal_a64_rel_tag/1, xal_ser_a64_rels_loop/5, xal_serialize_xao1/1, xal_is_line_ws/1, xal_skip_ws_l/3, xal_trim_ws_r/3, xal_scan_nonws/3, xal_next_tok/3, xal_parse_def_args/3, xal_parse_rel_args/3, xal_parse_exp_args/3, xal_parse_btbl_args/3, xal_check_btbl_field_bounds/6, xal_check_exports_bounds/4, xal_check_btbl_bounds/4, xal_parse_uniq_args/3, xal_parse_flag_arg/3, xal_check_defs_bounds/5, xal_check_rels_bounds/5, xal_xao1_finish/2, xal_xao1_sec_len_ok/2, xal_parse_a64_rel_line/7, xal_xao1_line/5, xal_parse_xao1_loop/5, xal_parse_xao1/1, xal_is_lisp_ws/1, xal_is_lisp_delim/1, xal_skip_lisp_str/3, xal_skip_bar_sym/3, xal_bar_name/1, xal_scan_lisp_atom/4, xal_cap_name_mask/1, xal_cap_tok_mask/1, xal_put_nonzero_mask/3, xal_rec_defun/7, xal_finalize_mod_defs_loop/8, xal_mdefs_raw_map/2, xal_flush_mod_refs_loop/3, xal_flush_mod_refs/1, xal_rec_form_def/9, xal_push_decl_tok/2, xal_push_mask_decls_loop/4, xal_decl_start/2, xal_finish_scan_decls/3, xal_scan_in_hdr_p/1, xal_scan_loop/14, xal_skip_shebang/2, xal_scan_sigs/1, xal_pack_top_ord_loop/2, xal_pack_ext_cands_loop/6, xal_pack_pruned_refs_loop/6, xal_pack_imports_loop/3, xal_sig_scanner_ver/0, xal_sig_entry_hash/1, xal_scan_summary/4, xal_enc_sig_entries/3, xal_save_sig_cache/3, xal_dec_sig_entries/5, xal_load_sig_cache/2, xal_fmt_extern_items/2, xal_format_externs/1, xal_read_manifest_loop/5, xal_dup_def_name/1, xal_dup_scan_forms/4, xal_dup_scan_files/3, xal_dup_parse/1, xal_dup_extract_defs/2, xal_dup_skip_str/3, xal_dup_skip_bar/3, xal_dup_fast_loop/8, xal_dup_defs_for_src/1, xal_dup_worker_loop/1, xal_spawn_dup_workers/3, xal_dup_pool_loop/4, xal_dup_merge_one/4, xal_dup_merge_all/5, xal_dup_scan_srcs_seq/5, xal_manifest_dup_err_with_srcs/3, xal_manifest_dup_err_par/2, xal_manifest_dup_err/1, xal_read_manifest/1, xal_pack_ehdr_arch/2, xal_pack_ehdr/1, xal_pack_phdr_align/6, xal_pack_phdr/5, xal_reg_defs_loop/8, xal_reg_defs/5, xal_idx_list/3, xal_detect_arch_loop/3, xal_detect_arch/1, xal_collect_top_syms/3, xal_p1_text/9, xal_p1_text_start/3, xal_a64_add_veneer/4, xal_a64_outside_thresh/2, xal_a64_text_vas_loop/5, xal_a64_scan_obj_rels/9, xal_a64_scan_objs/7, xal_a64_scan_inits/7, xal_collect_a64_veneers/7, xal_map_fx_keys_eq/3, xal_map_fx_eq/2, xal_p1_layout_a64_loop/4, xal_p1_layout_text/3, xal_p1_cdata_loop/5, xal_p1_cdata/5, xal_p1_gmdata_loop/8, xal_p1_gmdata_start/5, xal_read_exp_va_or_sym/5, xal_collect_exps_obj/9, xal_exports_term_bytes/1, xal_collect_exps_all/8, xal_collect_exps_fast/3, xal_read_btbl_va_or_sym/5, xal_obj_barrier_va/5, xal_collect_btbl_bin/8, xal_collect_btbl_exp_fallback/7, xal_collect_btbl_all/8, xal_collect_btbl_fast/5, xal_resolve_obj_syms_loop/8, xal_resolve_obj/4, xal_resolve_all_objs_loop/6, xal_resolve_all_objs/2, xal_has_xclo_sym/1, xal_scan_xclo_defs_loop/7, xal_resolve_lazy_xclo/4, xal_reresolve_missed_objs/5, xal_check_sym_list/4, xal_collect_ext_exp_obj/7, xal_collect_ext_exp_all/5, xal_build_exps_slow_obj/10, xal_build_exps_slow_all/9, xal_build_exps_slow/5, xal_collect_ext_btbl_bin/7, xal_collect_ext_btbl_all/5, xal_build_btbl_slow_bin/8, xal_build_btbl_slow_exp/8, xal_build_btbl_slow_all/9, xal_build_btbl_slow/5, xal_take_n/3, xal_format_missing/1, xal_resolve_target/3, xal_patch_text_loop/12, xal_patch_text_a64_loop/14, xal_patch_cdata_loop/10, xal_patch_job_text/9, xal_exec_patch_job/1, xal_patch_worker_loop/1, xal_patch_pool_loop/4, xal_patch_seq_loop/2, xal_spawn_patch_workers/3, xal_sum_patch_work/2, xal_run_patch_jobs/2, xal_build_patch_jobs/9, xal_emit_texts_patched/7, xal_emit_init_calls/4, xal_emit_init_calls_a64/6, xal_emit_a64_veneers/3, xal_emit_cdatas_patched/4, xal_emit_gmdatas/5, xal_count_rels_loop/3, xal_collect_all_uexp_bin/5, xal_collect_all_uexp/2, xal_opt_strip_u/1, xal_parse_rel_sym/1, xal_check_one_uniq/5, xal_check_obj_uniq_rels/6, xal_verify_uniq_links_loop/2, xal_verify_uniq_links/1, xal_collect_cap_info/4, xal_check_one_cap/6, xal_check_obj_cap_rels/7, xal_verify_cap_links_loop/2, xal_verify_cap_links/1, xal_link_xao_objects_with_thresh_staged/6, xal_link_xao_objects_with_thresh/5, xal_link_xao_objects_staged/5, xal_link_xao_objects/4, xal_link_emit_elf64/1, xal_dispatch_init/3, xal_read_input/1, xal_read_input_notry/1, xal_hash_batch_loop/2, xal_hash_worker_fn/2, xal_bucket_add/3, xal_split_batches_loop/4, xal_make_nil_vec_loop/2, xal_spawn_hash_batches/4, xal_insert_hash_batch/2, xal_recv_hash_batches/3, xal_collect_ordered_fstats/4, xal_hash_seq_fstats_srcs/5, xal_hash_seq_fstats/3, xal_hash_all_sources_with_srcs/2, xal_hash_all_sources/2, xal_read_matching_source/2, xal_read_matching_source_notry/2, xal_scan_matching_source_with/2, xal_scan_matching_source/1, xal_scan_worker_loop/1, xal_scan_pool_loop/3, xal_run_scan_seq_with/3, xal_run_scan_seq/2, xal_spawn_scan_workers/3, xal_run_scan_misses_with/3, xal_run_scan_misses/2, xal_tail_str/2, xal_xao6_entry_name/1, xal_xao6_cmd/1, xal_xao6_missing_err_p/2, xal_compile_one_xao_exec/2, xal_compile_one_xao_nt/7, xal_compile_one_xao/6, xal_exec_iface_job_nt/2, xal_exec_mexp_job_nt/2, xal_exec_compile_job_xao_nt/2, xal_cleanup_atomic_tmps/3, xal_cleanup_job_tmps/2, xal_exec_compile_job_nt/2, xal_exec_compile_job/1, xal_comp_worker_loop/1, xal_comp_pool_loop/3, xal_run_compile_seq/1, xal_spawn_comp_workers/3, xal_run_compile_jobs/2, xal_load_xao2_seq_map/5, xal_load_xao2_seq/4, xal_plan_file_name/0, xal_sig_file_name/0, xal_plan_file_name_for/1, xal_sig_file_name_for/1, xal_cache_format_ver/0, xal_compiler_cache_key/2, xal_compiler_cache_key_tc/3, xal_manifest_key_loop/2, xal_manifest_key/2, xal_pack_str_list/2, xal_save_plan/5, xal_has_nul_p/3, xal_try_load_plan_par/5, xal_try_load_plan/4, xal_prep_sources/7, xal_prep_all_sources/3, xal_merge_summaries/7, xal_merge_all_summaries/4, xal_first_missing_scan/2, xal_skip_exp_field/2, xal_seed_stdlib_sigs/4, xal_merge_top_ord_bin/6, xal_merge_all_sigs_loop/4, xal_merge_all_sigs/4, xal_ext_sig_val/4, xal_collect_externs_bin/7, xal_any_imports_p/1, xal_build_mod_sig_map_loop/5, xal_build_mod_sig_map/4, xal_collect_tbin_set/4, xal_collect_externs_map/7, xal_add_mod_sigs/3, xal_collect_import_externs/6, xal_map_to_alist/3, xal_xif_line_end/3, xal_xif_split_sp/5, xal_xif_unesc_line_loop/5, xal_xif_unesc_line/3, xal_xif_str_list_p/1, xal_xif_typ_list_p/1, xal_xif_trait_params_p/1, xal_xif_trait_methods_p/1, xal_xif_impl_methods_p/1, xal_xif_valid_meta_p/1, xal_xif_sym_list_p/1, xal_xif_hdr_tparam_p/1, xal_xif_hdr_tparam_list_p/1, xal_xif_proper_list_p/1, xal_xif_param_count/2, xal_xif_valid_stub_ar_p/3, xal_xif_valid_stub_p/2, xal_xif_parse_sig/1, xal_xif_parse_loop/7, xal_xif_parse/1, xal_xif_path/3, xal_prescan_delim_p/1, xal_prescan_atom_end/3, xal_iface_head_kw_p/1, xal_unit_may_have_iface_loop/5, xal_unit_may_have_iface_p/1, xal_xif_push_tok/2, xal_iface_hdr_loop/8, xal_iface_header_key/2, xal_xif_collect_loop_with/12, xal_xif_collect_loop/11, xal_xif_load_all/4, xal_xif_str_in_list/2, xal_xif_has_sib_idx/2, xal_xif_syms_hit_sib/4, xal_xif_last_slash/4, xal_xif_struct_ctor_name/1, xal_xif_find_ctor2_stub/2, xal_xif_one_field_hit_sib/5, xal_xif_sd_meta_needs_p/4, xal_xif_sd_needs_refine_loop/4, xal_xif_sd_needs_refine_p/3, xal_dbase_hash/4, xal_dbase_alloc/3, xal_dbase_meta_nb/1, xal_dbase_unit/4, xal_dbase_pins_loop/5, xal_dbase_pins/2, xal_xif_items_with_pins/2, xal_xif_with_pins/2, xal_xif_pin_for/2, xal_xif_refine_plan/18, xal_xif_refine_load/4, xal_xif_refine_round/16, xal_xif_refine_fp/17, xal_xif_refine/13, xal_ensure_ifaces/9, xal_xif_meta_name_loop/5, xal_xif_meta_name/1, xal_xif_meta_dup_key/1, xal_xif_dup_kind_msg/1, xal_xif_dup_metas/4, xal_xif_dup_check/5, xal_xif_index_trigs/3, xal_xif_index_sigs/4, xal_xif_index_loop/6, xal_xif_context/3, xal_stdlib_overrides/3, xal_stdlib_overrides_bin/5, xal_xif_seed_gmap/3, xal_xif_self_names/2, xal_xif_add_idxs/3, xal_xif_add_sig/4, xal_xif_add_sig_names/4, xal_xif_trig_idxs/2, xal_xif_scan_cands/7, xal_xif_scan_meta_trigs/6, xal_xif_scan_imports/7, xal_xif_meta_items/3, xal_xif_meta_items_one/2, xal_xif_sig_items/3, xal_xif_pairs/2, xal_xif_cars/2, xal_xif_sort_fx/1, xal_xif_syms_loop/2, xal_xif_syms_str_loop/2, xal_xif_meta_trig_syms/1, xal_xif_closure_seed/5, xal_xif_closure_idxs/5, xal_xif_closure_add/5, xal_xif_meta_closure/4, xal_xif_ustd_scan/5, xal_xif_ustd_items/2, xal_xif_mods_metas/3, xal_xif_impl_names_of/3, xal_xif_impl_names_loop/3, xal_xif_impl_names/3, xal_xif_names_bin/2, xal_xif_mods_for/5, xal_xif_meta_text_for/5, xal_xif_text_for/5, xal_xif_text_of/3, xal_xif_drop_self/3, xal_collect_global_decls_h16/3, xal_mac_tolower/1, xal_mac_delim_p/1, xal_mac_skip_cmt/3, xal_mac_skip_str/3, xal_mac_match_at_p/3, xal_mac_bar_unesc/1, xal_mac_defmacro_byte/1, xal_mac_scan_bar/5, xal_may_have_defmacro_loop/4, xal_any_has_defmacro_loop_with/2, xal_any_has_defmacro_loop/1, xal_package_unit_srcs_loop/3, xal_prelude_macro_names_loop/2, xal_prelude_macro_names/1, xal_unit_needs_mexp_loop/4, xal_unit_needs_mexp_p/2, xal_xme_path/5, xal_xme_collect_loop/13, xal_xme_load_fstats/5, xal_prepare_macro_fstats_with/8, xal_prelude_memo_path/3, xal_package_all_src/2, xal_extract_macro_prelude/4, xal_macro_fstats_from_prelude/11, xal_prepare_macro_fstats/7, xal_plan_user_objs/23, xal_plan_all_objs/7, xal_ns_to_ms10/1, xal_fmt_ms10/1, xal_cleanup_stage_info/1, xal_finish_build_staged/8, xal_finish_build/6, xal_reap_stale_tmps_script/0, xal_reap_old_format_script/0, xal_hex_run_p/3, xal_legacy_hex16_before_p/2, xal_may_be_legacy_entry_p/1, xal_scan_reap_needs_loop/3, xal_cache_reap_needs/1, xal_check_cache_entries_script/0, xal_has_bad_ctrl_loop/3, xal_has_bad_ctrl_p/1, xal_abs_path_p/1, xal_has_dot_seg_p/1, xal_lstat_symlink_p/1, xal_dir_p/1, xal_match_at_loop/5, xal_proc_env_find_loop/5, xal_getenv/1, xal_current_dir/0, xal_realpath_f_loop/4, xal_realpath_f/1, xal_logical_cwd/0, xal_walk_abs_symlink_stack/2, xal_check_abs_symlink_hit/1, xal_path_symlink_hit/1, xal_prepare_cache_dir/1, xal_strip_trail_slashes_loop/2, xal_strip_trail_slashes/1, xal_split_segs_loop/5, xal_split_segs/1, xal_abs_parent/1, xal_realpath_m_loop/3, xal_realpath_missing/1, xal_resolve_out_native/1, xal_in_dir_p/2, xal_stat_may_be_ef_p/2, xal_read_proc_env/0, xal_env_get_loop/5, xal_env_get/2, xal_default_key_from_env/1, xal_trim_trail_lf/2, xal_sh_resolve_out_script/0, xal_format_cache_alias/1, xal_output_cache_alias_sh/5, xal_native_same_p/4, xal_native_in_dir_p/5, xal_output_cache_alias/5, xal_output_input_alias_loop/3, xal_output_input_alias_native_loop/5, xal_output_input_alias/2, xal_norm_target/1, xal_preflight_build/2, xal_cache_dir_access_err/1, xal_build_manifest_target_tc/7, xal_build_manifest_target/6, xal_build_manifest/5, xal_rt_compile_worker/2, xal_join_rt_actor/1, xal_incr_pipeline/20, xal_run_miss_build/20, xal_ensure_cached_compiler_snap/3, xal_run_miss_with_compiler/21, xal_build_manifest_private/5, xal_emit_rip/5, xal_emit_raw/3, xal_self_test_build_obj2/0, xal_run_self_test_sigs/0, xal_run_self_test_xif/0, xal_run_self_test_t7_types/0, xal_run_self_test_t7_multi_unit_eff/0, xal_run_self_test_w8_fixes/0, xal_run_self_test_t9a_types/0, xal_run_self_test_t9b_types/0, xal_run_self_test_t9c_types/0, xal_run_self_test_xif_closure/0, xal_st_uniq_link_checks/0, xal_st_dollar_u_checks/0, xal_st_cap_roundtrip/1, xal_st_cap_link_checks/0, xal_st_cap_link_verdicts/16, xal_mktemp_dir/1, xal_rm_temp_dir/1, xal_rc_expected_defs/2, xal_rc_map_same/3, xal_rc_check_text/2, xal_rc_corpus_path/0, xal_st_reader_parity/0, xal_run_self_test/0, xal_parse_cli/2, xalj_hex_nibble/1, xalj_json_esc_char/1, xalj_cont_at_p/5, xalj_utf8_len/3, xalj_json_esc_loop/5, xal_json_esc_loop/4, xal_json_str/1, xal_json_bool/1, xal_print_build_json/1, xal_print_build_text/1, xal_st_name_escape/0, xal_st_hex_ok_p/1, xal_st_cache_checks_1/0, xal_st_cache_dir_checks/1, xal_st_refused_dir_check/1, xal_st_alias_expect_hit/7, xal_st_alias_expect_ok/6, xal_st_cli_alias_reject/8, xal_st_cache_alias_checks/1, xal_st_mk_entries/3, xal_st_cache_entry_checks/1, xal_st_moved_plan_check/1, xal_st_bad_comp_script/0, xal_st_unsigned_p/1, xal_st_compiler_output_check/1, xal_st_cache_checks/0, xal_st_a64_xao6_and_parse/0, xal_st_a64_link_and_relocs/0, xal_st_a64_veneer_and_guards/0, xal_st_a64_fwd_veneer_and_guards/0, xal_st_init_freeze_top_order/0, xal_st_check_btbl_elf/6, xal_st_btbl_short_clo_guards/1, xal_st_btbl_and_xao7/0, xal_st_reloc_slice_bias/0, xal_st_btbl_framing/0, xal_st_a64_tests/0, xal_st_xif_write_units/4, xal_st_xif_backends/7, xal_st_xif_build_on/7, xal_st_xif_build/5, xal_st_which_in/2, xal_st_which_local/1, xal_st_which/1, xal_st_find_qemu/0, xal_st_xif_resolution/1, xal_st_xif_t9c_cross_unit/1, xal_st_xif_adt_bases/2, xal_st_r16_malformed/0, xal_st_r18_alias_chain_loop/4, xal_st_r18_alias_chain/2, xal_st_r16_xao_checks/2, xal_run_self_test_all/1, xal_usage_line/0, xal_help_arg_p/1, xa_cli_main/0]).
 -export_type([xal_strlist/0, xal_intlist/0, xal_veclist/0, xal_intmap/0, xal_strset/0, xal_vecmap/0, xal_idxintmap/0, xal_idxset/0, xal_idxstrmap/0, xal_idxvecmap/0, xal_uniqstrset/0, xal_uniqintmap/0, xal_uniqvecmap/0, xal_uniqanymap/0, xal_ownermaskmap/0, xal_uniqownermaskmap/0, xal_strpair/0, xal_strintpair/0, xal_intstrpair/0, xal_intpair/0, xal_idxobjpair/0, xal_stranypair/0, xal_strv256/0]).
 
 -type xal_strlist() :: list(string()).
@@ -4018,14 +4018,14 @@ xal_scan_loop(S, I, N, Depth, Tq, Hst, Hkind, Hname, Pc, Defuns, Ldefuns, TopOrd
                                                 Refs,
                                                 al_put(al_put(al_put(Mst, 7, 0), 8, 0), 10, 0)
                                             );
-                                            false -> case ((Depth =:= al_wrap((Bdepth + 1))) andalso (Hst =:= 3)) of
+                                            false -> case ((Depth =:= al_wrap((Bdepth + 2))) andalso (Hst =:= 16)) of
                                                 true -> xal_scan_loop(
                                                     S,
                                                     al_wrap((I + 1)),
                                                     N,
                                                     al_wrap((Depth + 1)),
                                                     nil,
-                                                    4,
+                                                    18,
                                                     Hkind,
                                                     Hname,
                                                     0,
@@ -4033,9 +4033,9 @@ xal_scan_loop(S, I, N, Depth, Tq, Hst, Hkind, Hname, Pc, Defuns, Ldefuns, TopOrd
                                                     Ldefuns,
                                                     TopOrd,
                                                     Refs,
-                                                    al_put(al_put(al_put(Mst, 7, 0), 8, 0), 10, 0)
+                                                    Mst
                                                 );
-                                                false -> case ((Depth =:= al_wrap((Bdepth + 2))) andalso (Hst =:= 4)) of
+                                                false -> case ((Depth =:= al_wrap((Bdepth + 1))) andalso (Hst =:= 3)) of
                                                     true -> xal_scan_loop(
                                                         S,
                                                         al_wrap((I + 1)),
@@ -4045,38 +4045,38 @@ xal_scan_loop(S, I, N, Depth, Tq, Hst, Hkind, Hname, Pc, Defuns, Ldefuns, TopOrd
                                                         4,
                                                         Hkind,
                                                         Hname,
-                                                        al_wrap((Pc + 1)),
+                                                        0,
                                                         Defuns,
                                                         Ldefuns,
                                                         TopOrd,
                                                         Refs,
-                                                        al_put(Mst, 8, 0)
+                                                        al_put(al_put(al_put(Mst, 7, 0), 8, 0), 10, 0)
                                                     );
-                                                    false -> case ((Depth =:= al_wrap((Bdepth + 1))) andalso ((Hst =:= 9) orelse (Hst =:= 12))) of
+                                                    false -> case ((Depth =:= al_wrap((Bdepth + 2))) andalso (Hst =:= 4)) of
                                                         true -> xal_scan_loop(
                                                             S,
                                                             al_wrap((I + 1)),
                                                             N,
                                                             al_wrap((Depth + 1)),
                                                             nil,
-                                                            13,
+                                                            4,
                                                             Hkind,
                                                             Hname,
-                                                            Pc,
+                                                            al_wrap((Pc + 1)),
                                                             Defuns,
                                                             Ldefuns,
                                                             TopOrd,
                                                             Refs,
-                                                            al_put(Mst, 10, 0)
+                                                            al_put(Mst, 8, 0)
                                                         );
-                                                        false -> case ((Depth =:= al_wrap((Bdepth + 1))) andalso (Hst =:= 10)) of
+                                                        false -> case ((Depth =:= al_wrap((Bdepth + 1))) andalso ((Hst =:= 9) orelse (Hst =:= 12))) of
                                                             true -> xal_scan_loop(
                                                                 S,
                                                                 al_wrap((I + 1)),
                                                                 N,
                                                                 al_wrap((Depth + 1)),
                                                                 nil,
-                                                                11,
+                                                                13,
                                                                 Hkind,
                                                                 Hname,
                                                                 Pc,
@@ -4084,58 +4084,16 @@ xal_scan_loop(S, I, N, Depth, Tq, Hst, Hkind, Hname, Pc, Defuns, Ldefuns, TopOrd
                                                                 Ldefuns,
                                                                 TopOrd,
                                                                 Refs,
-                                                                Mst
+                                                                al_put(Mst, 10, 0)
                                                             );
-                                                            false -> case ((Hst =:= 13) orelse (Hst =:= 14) orelse (Hst =:= 17)) of
-                                                                true -> {values, D2_4, Ld2_4, To2_4, Nmst_6} = xal_rec_form_def(
-                                                                    Hkind,
-                                                                    Hname,
-                                                                    Pc,
-                                                                    al_at(Mst, 7),
-                                                                    case (Hst =:= 17) of
-                                                                        true -> al_at(Mst, 10);
-                                                                        false -> 0
-                                                                    end,
-                                                                    Mst,
-                                                                    Defuns,
-                                                                    Ldefuns,
-                                                                    TopOrd
-                                                                ),
-                                                                xal_scan_loop(
+                                                            false -> case ((Depth =:= al_wrap((Bdepth + 1))) andalso (Hst =:= 10)) of
+                                                                true -> xal_scan_loop(
                                                                     S,
                                                                     al_wrap((I + 1)),
                                                                     N,
                                                                     al_wrap((Depth + 1)),
                                                                     nil,
-                                                                    0,
-                                                                    0,
-                                                                    "",
-                                                                    0,
-                                                                    D2_4,
-                                                                    Ld2_4,
-                                                                    To2_4,
-                                                                    Refs,
-                                                                    Nmst_6
-                                                                );
-                                                                false -> Nmst0_3 = case ((Hst =:= 7) orelse (Hst =:= 8)) of
-                                                                    true -> xal_push_decl_tok(Mst, "(");
-                                                                    false -> Mst
-                                                                end,
-                                                                Nmst_7 = case ((Hst =:= 4) andalso (Depth =:= al_wrap((Bdepth + 3)))) of
-                                                                    true -> al_put(Nmst0_3, 8, al_wrap((al_at(Nmst0_3, 8) + 1)));
-                                                                    false -> Nmst0_3
-                                                                end,
-                                                                Nhst_3 = case ((Hst =:= 4) orelse (Hst =:= 7) orelse (Hst =:= 8) orelse (Hst =:= 11)) of
-                                                                    true -> Hst;
-                                                                    false -> 0
-                                                                end,
-                                                                xal_scan_loop(
-                                                                    S,
-                                                                    al_wrap((I + 1)),
-                                                                    N,
-                                                                    al_wrap((Depth + 1)),
-                                                                    nil,
-                                                                    Nhst_3,
+                                                                    11,
                                                                     Hkind,
                                                                     Hname,
                                                                     Pc,
@@ -4143,8 +4101,68 @@ xal_scan_loop(S, I, N, Depth, Tq, Hst, Hkind, Hname, Pc, Defuns, Ldefuns, TopOrd
                                                                     Ldefuns,
                                                                     TopOrd,
                                                                     Refs,
-                                                                    Nmst_7
-                                                                )
+                                                                    Mst
+                                                                );
+                                                                false -> case ((Hst =:= 13) orelse (Hst =:= 14) orelse (Hst =:= 17)) of
+                                                                    true -> {values, D2_4, Ld2_4, To2_4, Nmst_6} = xal_rec_form_def(
+                                                                        Hkind,
+                                                                        Hname,
+                                                                        Pc,
+                                                                        al_at(Mst, 7),
+                                                                        case (Hst =:= 17) of
+                                                                            true -> al_at(Mst, 10);
+                                                                            false -> 0
+                                                                        end,
+                                                                        Mst,
+                                                                        Defuns,
+                                                                        Ldefuns,
+                                                                        TopOrd
+                                                                    ),
+                                                                    xal_scan_loop(
+                                                                        S,
+                                                                        al_wrap((I + 1)),
+                                                                        N,
+                                                                        al_wrap((Depth + 1)),
+                                                                        nil,
+                                                                        0,
+                                                                        0,
+                                                                        "",
+                                                                        0,
+                                                                        D2_4,
+                                                                        Ld2_4,
+                                                                        To2_4,
+                                                                        Refs,
+                                                                        Nmst_6
+                                                                    );
+                                                                    false -> Nmst0_3 = case ((Hst =:= 7) orelse (Hst =:= 8)) of
+                                                                        true -> xal_push_decl_tok(Mst, "(");
+                                                                        false -> Mst
+                                                                    end,
+                                                                    Nmst_7 = case ((Hst =:= 4) andalso (Depth =:= al_wrap((Bdepth + 3)))) of
+                                                                        true -> al_put(Nmst0_3, 8, al_wrap((al_at(Nmst0_3, 8) + 1)));
+                                                                        false -> Nmst0_3
+                                                                    end,
+                                                                    Nhst_3 = case ((Hst =:= 4) orelse (Hst =:= 7) orelse (Hst =:= 8) orelse (Hst =:= 11)) of
+                                                                        true -> Hst;
+                                                                        false -> 0
+                                                                    end,
+                                                                    xal_scan_loop(
+                                                                        S,
+                                                                        al_wrap((I + 1)),
+                                                                        N,
+                                                                        al_wrap((Depth + 1)),
+                                                                        nil,
+                                                                        Nhst_3,
+                                                                        Hkind,
+                                                                        Hname,
+                                                                        Pc,
+                                                                        Defuns,
+                                                                        Ldefuns,
+                                                                        TopOrd,
+                                                                        Refs,
+                                                                        Nmst_7
+                                                                    )
+                                                                end
                                                             end
                                                         end
                                                     end
@@ -4186,122 +4204,140 @@ xal_scan_loop(S, I, N, Depth, Tq, Hst, Hkind, Hname, Pc, Defuns, Ldefuns, TopOrd
                                                         Refs,
                                                         al_put(al_put(al_put(Mst, 7, 0), 8, 0), 10, 0)
                                                     );
-                                                    false -> case ((Depth =:= al_wrap((Bdepth + 2))) andalso (Hst =:= 4)) of
+                                                    false -> case ((Depth =:= al_wrap((Bdepth + 3))) andalso (Hst =:= 18)) of
                                                         true -> xal_scan_loop(
                                                             S,
                                                             al_wrap((I + 1)),
                                                             N,
                                                             al_wrap((Depth - 1)),
                                                             nil,
-                                                            9,
+                                                            16,
                                                             Hkind,
                                                             Hname,
-                                                            Pc,
+                                                            0,
                                                             Defuns,
                                                             Ldefuns,
                                                             TopOrd,
                                                             Refs,
-                                                            al_put(Mst, 10, 0)
+                                                            Mst
                                                         );
-                                                        false -> case ((Depth =:= al_wrap((Bdepth + 1))) andalso
-                                                            ((Hst =:= 9) orelse (Hst =:= 10) orelse (Hst =:= 12) orelse (Hst =:= 17))) of
-                                                            true -> {values, D2_6, Ld2_6, To2_6, Nmst_9} = xal_rec_form_def(Hkind, Hname, Pc, al_at(Mst, 7), 0, Mst, Defuns, Ldefuns, TopOrd),
-                                                            xal_scan_loop(
+                                                        false -> case ((Depth =:= al_wrap((Bdepth + 2))) andalso (Hst =:= 4)) of
+                                                            true -> xal_scan_loop(
                                                                 S,
                                                                 al_wrap((I + 1)),
                                                                 N,
                                                                 al_wrap((Depth - 1)),
                                                                 nil,
-                                                                0,
-                                                                0,
-                                                                "",
-                                                                0,
-                                                                D2_6,
-                                                                Ld2_6,
-                                                                To2_6,
+                                                                9,
+                                                                Hkind,
+                                                                Hname,
+                                                                Pc,
+                                                                Defuns,
+                                                                Ldefuns,
+                                                                TopOrd,
                                                                 Refs,
-                                                                Nmst_9
+                                                                al_put(Mst, 10, 0)
                                                             );
-                                                            false -> case ((Depth =:= al_wrap((Bdepth + 2))) andalso ((Hst =:= 13) orelse (Hst =:= 14))) of
-                                                                true -> Cm = case (Hst =:= 14) of
-                                                                    true -> al_at(Mst, 10);
-                                                                    false -> 0
-                                                                end,
-                                                                case (Cm > 0) of
-                                                                    true ->
-                                                                        xal_scan_loop(
-                                                                            S,
-                                                                            al_wrap((I + 1)),
-                                                                            N,
-                                                                            al_wrap((Depth - 1)),
-                                                                            nil,
-                                                                            17,
-                                                                            Hkind,
-                                                                            Hname,
-                                                                            Pc,
-                                                                            Defuns,
-                                                                            Ldefuns,
-                                                                            TopOrd,
-                                                                            Refs,
-                                                                            al_put(Mst, 10, Cm)
-                                                                        );
-                                                                    false ->
-                                                                        {values, D2_7, Ld2_7, To2_7, Nmst_10} = xal_rec_form_def(Hkind, Hname, Pc, al_at(Mst, 7), 0, Mst, Defuns, Ldefuns, TopOrd),
-                                                                        xal_scan_loop(
-                                                                            S,
-                                                                            al_wrap((I + 1)),
-                                                                            N,
-                                                                            al_wrap((Depth - 1)),
-                                                                            nil,
-                                                                            0,
-                                                                            0,
-                                                                            "",
-                                                                            0,
-                                                                            D2_7,
-                                                                            Ld2_7,
-                                                                            To2_7,
-                                                                            Refs,
-                                                                            Nmst_10
-                                                                        )
-                                                                end;
-                                                                false -> Nd = al_wrap((Depth - 1)),
-                                                                InDecl = ((Hst =:= 6) orelse (Hst =:= 7) orelse (Hst =:= 8)),
-                                                                Nmst_11 = case al_truthy(InDecl) of
-                                                                    true -> xal_push_decl_tok(Mst, ")");
-                                                                    false -> Mst
-                                                                end,
-                                                                Nhst_4 = case ((Hst =:= 4) andalso (Nd >= al_wrap((Bdepth + 2)))) of
-                                                                    true -> 4;
-                                                                    false -> case (Hst =:= 11) of
-                                                                        true -> case (Nd >= al_wrap((Bdepth + 2))) of
-                                                                            true -> 11;
-                                                                            false -> 12
-                                                                        end;
-                                                                        false -> case ((Hst =:= 7) andalso (Nd >= al_wrap((Bdepth + 1)))) of
-                                                                            true -> 7;
-                                                                            false -> case ((Hst =:= 8) andalso (Nd >= al_wrap((Bdepth + 1)))) of
-                                                                                true -> 8;
-                                                                                false -> 0
-                                                                            end
-                                                                        end
-                                                                    end
-                                                                end,
+                                                            false -> case ((Depth =:= al_wrap((Bdepth + 1))) andalso
+                                                                ((Hst =:= 9) orelse (Hst =:= 10) orelse (Hst =:= 12) orelse (Hst =:= 17))) of
+                                                                true -> {values, D2_6, Ld2_6, To2_6, Nmst_9} = xal_rec_form_def(Hkind, Hname, Pc, al_at(Mst, 7), 0, Mst, Defuns, Ldefuns, TopOrd),
                                                                 xal_scan_loop(
                                                                     S,
                                                                     al_wrap((I + 1)),
                                                                     N,
-                                                                    Nd,
+                                                                    al_wrap((Depth - 1)),
                                                                     nil,
-                                                                    Nhst_4,
-                                                                    Hkind,
-                                                                    Hname,
-                                                                    Pc,
-                                                                    Defuns,
-                                                                    Ldefuns,
-                                                                    TopOrd,
+                                                                    0,
+                                                                    0,
+                                                                    "",
+                                                                    0,
+                                                                    D2_6,
+                                                                    Ld2_6,
+                                                                    To2_6,
                                                                     Refs,
-                                                                    Nmst_11
-                                                                )
+                                                                    Nmst_9
+                                                                );
+                                                                false -> case ((Depth =:= al_wrap((Bdepth + 2))) andalso ((Hst =:= 13) orelse (Hst =:= 14))) of
+                                                                    true -> Cm = case (Hst =:= 14) of
+                                                                        true -> al_at(Mst, 10);
+                                                                        false -> 0
+                                                                    end,
+                                                                    case (Cm > 0) of
+                                                                        true ->
+                                                                            xal_scan_loop(
+                                                                                S,
+                                                                                al_wrap((I + 1)),
+                                                                                N,
+                                                                                al_wrap((Depth - 1)),
+                                                                                nil,
+                                                                                17,
+                                                                                Hkind,
+                                                                                Hname,
+                                                                                Pc,
+                                                                                Defuns,
+                                                                                Ldefuns,
+                                                                                TopOrd,
+                                                                                Refs,
+                                                                                al_put(Mst, 10, Cm)
+                                                                            );
+                                                                        false ->
+                                                                            {values, D2_7, Ld2_7, To2_7, Nmst_10} = xal_rec_form_def(Hkind, Hname, Pc, al_at(Mst, 7), 0, Mst, Defuns, Ldefuns, TopOrd),
+                                                                            xal_scan_loop(
+                                                                                S,
+                                                                                al_wrap((I + 1)),
+                                                                                N,
+                                                                                al_wrap((Depth - 1)),
+                                                                                nil,
+                                                                                0,
+                                                                                0,
+                                                                                "",
+                                                                                0,
+                                                                                D2_7,
+                                                                                Ld2_7,
+                                                                                To2_7,
+                                                                                Refs,
+                                                                                Nmst_10
+                                                                            )
+                                                                    end;
+                                                                    false -> Nd = al_wrap((Depth - 1)),
+                                                                    InDecl = ((Hst =:= 6) orelse (Hst =:= 7) orelse (Hst =:= 8)),
+                                                                    Nmst_11 = case al_truthy(InDecl) of
+                                                                        true -> xal_push_decl_tok(Mst, ")");
+                                                                        false -> Mst
+                                                                    end,
+                                                                    Nhst_4 = case ((Hst =:= 4) andalso (Nd >= al_wrap((Bdepth + 2)))) of
+                                                                        true -> 4;
+                                                                        false -> case (Hst =:= 11) of
+                                                                            true -> case (Nd >= al_wrap((Bdepth + 2))) of
+                                                                                true -> 11;
+                                                                                false -> 12
+                                                                            end;
+                                                                            false -> case ((Hst =:= 7) andalso (Nd >= al_wrap((Bdepth + 1)))) of
+                                                                                true -> 7;
+                                                                                false -> case ((Hst =:= 8) andalso (Nd >= al_wrap((Bdepth + 1)))) of
+                                                                                    true -> 8;
+                                                                                    false -> 0
+                                                                                end
+                                                                            end
+                                                                        end
+                                                                    end,
+                                                                    xal_scan_loop(
+                                                                        S,
+                                                                        al_wrap((I + 1)),
+                                                                        N,
+                                                                        Nd,
+                                                                        nil,
+                                                                        Nhst_4,
+                                                                        Hkind,
+                                                                        Hname,
+                                                                        Pc,
+                                                                        Defuns,
+                                                                        Ldefuns,
+                                                                        TopOrd,
+                                                                        Refs,
+                                                                        Nmst_11
+                                                                    )
+                                                                end
                                                             end
                                                         end
                                                     end
@@ -4407,6 +4443,8 @@ xal_scan_loop(S, I, N, Depth, Tq, Hst, Hkind, Hname, Pc, Defuns, Ldefuns, TopOrd
                                                                         (Tok =:= "defstruct") orelse
                                                                         (Tok =:= "data") orelse
                                                                         (Tok =:= "type") orelse
+                                                                        (Tok =:= "trait") orelse
+                                                                        (Tok =:= "impl") orelse
                                                                         (Tok =:= "defmacro") orelse
                                                                         (Tok =:= "extern-c") orelse
                                                                         (Tok =:= "export-c")) of
@@ -4702,20 +4740,26 @@ xal_scan_loop(S, I, N, Depth, Tq, Hst, Hkind, Hname, Pc, Defuns, Ldefuns, TopOrd
                                                                                                                 true -> xal_scan_loop(S, E, N, Depth, nil, 16, Hkind, Hname, 0, Defuns, Ldefuns, TopOrd, Nrefs_1, MstTr);
                                                                                                                 false -> xal_scan_loop(S, E, N, Depth, nil, 0, 0, "", 0, Defuns, Ldefuns, TopOrd, Nrefs_1, MstTr)
                                                                                                             end;
-                                                                                                            false -> case (Hst =:= 17) of
-                                                                                                                true -> {values, D2_11, Ld2_11, To2_11, Nmst_19} = xal_rec_form_def(
-                                                                                                                    Hkind,
-                                                                                                                    Hname,
-                                                                                                                    Pc,
-                                                                                                                    al_at(MstTr, 7),
-                                                                                                                    al_at(MstTr, 10),
-                                                                                                                    MstTr,
-                                                                                                                    Defuns,
-                                                                                                                    Ldefuns,
-                                                                                                                    TopOrd
-                                                                                                                ),
-                                                                                                                xal_scan_loop(S, E, N, Depth, nil, 0, 0, "", 0, D2_11, Ld2_11, To2_11, Nrefs_1, Nmst_19);
-                                                                                                                false -> xal_scan_loop(S, E, N, Depth, nil, 0, 0, "", 0, Defuns, Ldefuns, TopOrd, Nrefs_1, MstTr)
+                                                                                                            false -> case (Hst =:= 18) of
+                                                                                                                true -> case al_truthy(IsSym) of
+                                                                                                                    true -> xal_scan_loop(S, E, N, Depth, nil, 18, Hkind, Hname, 0, Defuns, Ldefuns, TopOrd, Nrefs_1, MstTr);
+                                                                                                                    false -> xal_scan_loop(S, E, N, Depth, nil, 0, 0, "", 0, Defuns, Ldefuns, TopOrd, Nrefs_1, MstTr)
+                                                                                                                end;
+                                                                                                                false -> case (Hst =:= 17) of
+                                                                                                                    true -> {values, D2_11, Ld2_11, To2_11, Nmst_19} = xal_rec_form_def(
+                                                                                                                        Hkind,
+                                                                                                                        Hname,
+                                                                                                                        Pc,
+                                                                                                                        al_at(MstTr, 7),
+                                                                                                                        al_at(MstTr, 10),
+                                                                                                                        MstTr,
+                                                                                                                        Defuns,
+                                                                                                                        Ldefuns,
+                                                                                                                        TopOrd
+                                                                                                                    ),
+                                                                                                                    xal_scan_loop(S, E, N, Depth, nil, 0, 0, "", 0, D2_11, Ld2_11, To2_11, Nrefs_1, Nmst_19);
+                                                                                                                    false -> xal_scan_loop(S, E, N, Depth, nil, 0, 0, "", 0, Defuns, Ldefuns, TopOrd, Nrefs_1, MstTr)
+                                                                                                                end
                                                                                                             end
                                                                                                         end
                                                                                                     end
@@ -4869,7 +4913,7 @@ xal_pack_imports_loop(Keys, SelfMods, Acc) ->
 %% Scanner-semantics version mixed into XSG8 entry hashes and XPL2 plan keys; bump whenever xal-scan-sigs changes.
 % -spec xal_sig_scanner_ver() -> string().
 xal_sig_scanner_ver() ->
-    "xsg8-scan-v4".
+    "xsg8-scan-v5".
 
 %% Mix the active signature scanner version with a source file's SHA-256 so scanner upgrades invalidate stale _sigs_v8.bin entries.
 % -spec xal_sig_entry_hash(string()) -> string().
@@ -10302,6 +10346,71 @@ xal_xif_typ_list_p(Xs) ->
         end
     end.
 
+%% Check the parameter list of one Wave-T9C trait method: `(("<param>" <type>) ...)`, never dotted pairs, so a
+%% record stays readable by the one reader every tool shares.
+% -spec xal_xif_trait_params_p(any()) -> boolean().
+xal_xif_trait_params_p(Ps) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> true;
+        false -> case (is_list(Ps) andalso Ps =/= []) of
+            true -> P = al_car(Ps),
+            case ((is_list(P) andalso P =/= []) andalso
+                al_truthy(xal_xif_proper_list_p(P)) andalso
+                (xal_list_len(P) =:= 2) andalso
+                is_list(al_car(P)) andalso
+                (al_len(al_car(P)) > 0)) of
+                true -> xal_xif_trait_params_p(al_cdr(Ps));
+                false -> nil
+            end;
+            false -> nil
+        end
+    end.
+
+%% Check the method list of a __xa_trait_meta record: each entry is
+%% `("<Method>" (("<param>" <type>) ...) <ret> ("<eff>" ...))` with a declared return type.
+% -spec xal_xif_trait_methods_p(any()) -> boolean().
+xal_xif_trait_methods_p(Ms) ->
+    case (Ms =:= nil orelse Ms =:= []) of
+        true -> true;
+        false -> case (is_list(Ms) andalso Ms =/= []) of
+            true -> M = al_car(Ms),
+            case ((is_list(M) andalso M =/= []) andalso
+                al_truthy(xal_xif_proper_list_p(M)) andalso
+                (xal_list_len(M) =:= 4) andalso
+                is_list(al_nth(0, M)) andalso
+                (al_len(al_nth(0, M)) > 0) andalso
+                al_truthy(xal_xif_trait_params_p(al_nth(1, M))) andalso
+                (not al_null(al_nth(2, M))) andalso
+                al_truthy(xal_xif_str_list_p(al_nth(3, M)))) of
+                true -> xal_xif_trait_methods_p(al_cdr(Ms));
+                false -> nil
+            end;
+            false -> nil
+        end
+    end.
+
+%% Check the method list of a __xa_impl_meta record: each entry is `("<method>" "<mangled>")`, pairing a trait
+%% method with the impl helper name the shared mangling contract gives it.
+% -spec xal_xif_impl_methods_p(any()) -> boolean().
+xal_xif_impl_methods_p(Ms) ->
+    case (Ms =:= nil orelse Ms =:= []) of
+        true -> true;
+        false -> case (is_list(Ms) andalso Ms =/= []) of
+            true -> M = al_car(Ms),
+            case ((is_list(M) andalso M =/= []) andalso
+                al_truthy(xal_xif_proper_list_p(M)) andalso
+                (xal_list_len(M) =:= 2) andalso
+                is_list(al_nth(0, M)) andalso
+                (al_len(al_nth(0, M)) > 0) andalso
+                is_list(al_nth(1, M)) andalso
+                (al_len(al_nth(1, M)) > 0)) of
+                true -> xal_xif_impl_methods_p(al_cdr(Ms));
+                false -> nil
+            end;
+            false -> nil
+        end
+    end.
+
 %% Validate that an unescaped XIF1 'M' payload parses as one well-formed __xa_struct_meta, __xa_data_meta, __xa_data_base, __xa_type_meta, or __xa_mod_meta form.
 %% A __xa_type_meta record must carry its type-parameter list (effect parameters included, as "!e") in slot
 %% 3 with exactly `arity` entries, so a record with tparams and target swapped is rejected here rather than
@@ -10410,20 +10519,28 @@ xal_xif_valid_meta_p(M) ->
                                                                                     end;
                                                                                 false -> nil
                                                                             end;
-                                                                            false -> case (H =:= "__xa_mod_meta") of
-                                                                                true -> case (xal_list_len(F) =:= 6) of
+                                                                            false -> case (H =:= "__xa_trait_meta") of
+                                                                                true -> case (xal_list_len(F) =:= 5) of
                                                                                     true ->
                                                                                         case is_list(al_nth(1, F)) of
                                                                                             true ->
                                                                                                 case (al_len(al_nth(1, F)) > 0) of
                                                                                                     true ->
-                                                                                                        case al_truthy(xal_xif_str_list_p(al_nth(2, F))) of
+                                                                                                        case is_list(al_nth(2, F)) of
                                                                                                             true ->
-                                                                                                                case al_truthy(xal_xif_typ_list_p(al_nth(3, F))) of
+                                                                                                                case (al_len(al_nth(2, F)) > 0) of
                                                                                                                     true ->
-                                                                                                                        case al_truthy(xal_xif_str_list_p(al_nth(4, F))) of
+                                                                                                                        case is_list(al_nth(3, F)) of
                                                                                                                             true ->
-                                                                                                                                xal_xif_str_list_p(al_nth(5, F));
+                                                                                                                                case (al_len(al_nth(3, F)) > 0) of
+                                                                                                                                    true ->
+                                                                                                                                        case al_truthy(xal_xif_proper_list_p(al_nth(4, F))) of
+                                                                                                                                            true ->
+                                                                                                                                                case al_pairp(al_nth(4, F)) of true -> xal_xif_trait_methods_p(al_nth(4, F)); false -> nil end;
+                                                                                                                                            false -> nil
+                                                                                                                                        end;
+                                                                                                                                    false -> nil
+                                                                                                                                end;
                                                                                                                             false -> nil
                                                                                                                         end;
                                                                                                                     false -> nil
@@ -10436,7 +10553,61 @@ xal_xif_valid_meta_p(M) ->
                                                                                         end;
                                                                                     false -> nil
                                                                                 end;
-                                                                                false -> nil
+                                                                                false -> case (H =:= "__xa_impl_meta") of
+                                                                                    true -> case (xal_list_len(F) =:= 4) of
+                                                                                        true ->
+                                                                                            case is_list(al_nth(1, F)) of
+                                                                                                true ->
+                                                                                                    case (al_len(al_nth(1, F)) > 0) of
+                                                                                                        true ->
+                                                                                                            case is_list(al_nth(2, F)) of
+                                                                                                                true ->
+                                                                                                                    case (al_len(al_nth(2, F)) > 0) of
+                                                                                                                        true ->
+                                                                                                                            case al_truthy(xal_xif_proper_list_p(al_nth(3, F))) of
+                                                                                                                                true ->
+                                                                                                                                    case al_pairp(al_nth(3, F)) of true -> xal_xif_impl_methods_p(al_nth(3, F)); false -> nil end;
+                                                                                                                                false -> nil
+                                                                                                                            end;
+                                                                                                                        false -> nil
+                                                                                                                    end;
+                                                                                                                false -> nil
+                                                                                                            end;
+                                                                                                        false -> nil
+                                                                                                    end;
+                                                                                                false -> nil
+                                                                                            end;
+                                                                                        false -> nil
+                                                                                    end;
+                                                                                    false -> case (H =:= "__xa_mod_meta") of
+                                                                                        true -> case (xal_list_len(F) =:= 6) of
+                                                                                            true ->
+                                                                                                case is_list(al_nth(1, F)) of
+                                                                                                    true ->
+                                                                                                        case (al_len(al_nth(1, F)) > 0) of
+                                                                                                            true ->
+                                                                                                                case al_truthy(xal_xif_str_list_p(al_nth(2, F))) of
+                                                                                                                    true ->
+                                                                                                                        case al_truthy(xal_xif_typ_list_p(al_nth(3, F))) of
+                                                                                                                            true ->
+                                                                                                                                case al_truthy(xal_xif_str_list_p(al_nth(4, F))) of
+                                                                                                                                    true ->
+                                                                                                                                        xal_xif_str_list_p(al_nth(5, F));
+                                                                                                                                    false -> nil
+                                                                                                                                end;
+                                                                                                                            false -> nil
+                                                                                                                        end;
+                                                                                                                    false -> nil
+                                                                                                                end;
+                                                                                                            false -> nil
+                                                                                                        end;
+                                                                                                    false -> nil
+                                                                                                end;
+                                                                                            false -> nil
+                                                                                        end;
+                                                                                        false -> nil
+                                                                                    end
+                                                                                end
                                                                             end
                                                                         end
                                                                     end
@@ -10463,6 +10634,34 @@ xal_xif_sym_list_p(Xs) ->
         true -> true;
         false -> case ((is_list(Xs) andalso Xs =/= []) andalso is_atom(al_car(Xs)) andalso (not al_null(al_car(Xs)))) of
             true -> xal_xif_sym_list_p(al_cdr(Xs));
+            false -> nil
+        end
+    end.
+
+%% Check one def header type-parameter entry: a bare `a`/`!e` symbol or a Wave-T9C `(a Trait ...)` constraint.
+% -spec xal_xif_hdr_tparam_p(any()) -> boolean().
+xal_xif_hdr_tparam_p(X) ->
+    case (is_atom(X) andalso (not (X =:= nil orelse X =:= []))) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case (is_list(X) andalso X =/= []) of
+                true ->
+                    case al_truthy(xal_xif_proper_list_p(X)) of
+                        true ->
+                            case al_pairp(al_cdr(X)) of true -> xal_xif_sym_list_p(X); false -> nil end;
+                        false -> nil
+                    end;
+                false -> nil
+            end
+    end.
+
+%% Check a def header's type-parameter list, accepting trait-constrained entries beside plain tparams.
+% -spec xal_xif_hdr_tparam_list_p(any()) -> boolean().
+xal_xif_hdr_tparam_list_p(Xs) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> true;
+        false -> case ((is_list(Xs) andalso Xs =/= []) andalso al_truthy(xal_xif_hdr_tparam_p(al_car(Xs)))) of
+            true -> xal_xif_hdr_tparam_list_p(al_cdr(Xs));
             false -> nil
         end
     end.
@@ -10534,7 +10733,7 @@ xal_xif_valid_stub_ar_p(Name, Ar, Stub) ->
                                                                                                                     is_atom(al_car(Hdr)) andalso
                                                                                                                     (not al_null(al_car(Hdr))) andalso
                                                                                                                     al_pairp(al_cdr(Hdr)) andalso
-                                                                                                                    al_truthy(xal_xif_sym_list_p(al_cdr(Hdr)))) of
+                                                                                                                    al_truthy(xal_xif_hdr_tparam_list_p(al_cdr(Hdr)))) of
                                                                                                                     true -> (string:lowercase(al_str(al_car(Hdr))) =:= string:lowercase(Name));
                                                                                                                     false -> nil
                                                                                                                 end
@@ -10697,6 +10896,8 @@ xal_iface_head_kw_p(Tok) ->
         (Tok =:= "struct") orelse
         (Tok =:= "defstruct") orelse
         (Tok =:= "data") orelse
+        (Tok =:= "trait") orelse
+        (Tok =:= "impl") orelse
         (Tok =:= "type") orelse
         (Tok =:= "extern-c") orelse
         (Tok =:= "export-c")).
@@ -11128,7 +11329,9 @@ end, MayIf};
                                                                             (Tok =:= "export") orelse
                                                                             (Tok =:= "import") orelse
                                                                             (Tok =:= "extern-c") orelse
-                                                                            (Tok =:= "export-c")) of
+                                                                            (Tok =:= "export-c") orelse
+                                                                            (Tok =:= "trait") orelse
+                                                                            (Tok =:= "impl")) of
                                                                             true -> xal_iface_hdr_loop(
                                                                                 S,
                                                                                 E,
@@ -12262,29 +12465,69 @@ xal_xif_meta_name(M) ->
         false -> nil
     end.
 
-%% Check one unit's module and struct/data/type metadata entries against previously seen owners to reject cross-file module or type collisions.
+%% Duplicate-detection kind and display name of one XIF1 'M' metadata record: a module, a struct/data/trait type
+%% name, or a (trait, type) impl pair, which two units must never both provide.
+% -spec xal_xif_meta_dup_key(string()) -> any().
+xal_xif_meta_dup_key(M) ->
+    case al_truthy(string_eq_at(M, 0, "(__xa_impl_meta")) of
+        true ->
+            R = al_try_parse_lisp(M),
+            case (not (al_at(R, 0) =:= ok)) of
+                true -> nil;
+                false ->
+                    Fs = al_at(R, 1),
+                    case (not (is_list(Fs) andalso Fs =/= [])) of
+                        true -> nil;
+                        false ->
+                            F = al_car(Fs),
+                            case ((is_list(F) andalso F =/= []) andalso
+                                (xal_list_len(F) >= 3) andalso
+                                is_list(al_nth(1, F)) andalso
+                                is_list(al_nth(2, F))) of
+                                true -> al_cons("impl", (al_nth(1, F) ++ " for " ++ al_nth(2, F)));
+                                false -> nil
+                            end
+                    end
+            end;
+        false ->
+            Nm = xal_xif_meta_name(M),
+            case (Nm =:= nil orelse Nm =:= []) of
+                true -> nil;
+                false ->
+                    al_cons(case al_truthy(string_eq_at(M, 0, "(__xa_mod_meta")) of
+    true -> "mod";
+    false -> "typ"
+end, Nm)
+            end
+    end.
+
+%% Message prefix naming what a cross-unit metadata collision duplicates.
+% -spec xal_xif_dup_kind_msg(string()) -> string().
+xal_xif_dup_kind_msg(Kind) ->
+    case (Kind =:= "mod") of
+        true -> "Link error: duplicate module ";
+        false -> case (Kind =:= "impl") of
+            true -> "Link error: duplicate impl of trait ";
+            false -> "Link error: duplicate struct/data type "
+        end
+    end.
+
+%% Check one unit's module, struct/data/trait type, and impl metadata entries against previously seen owners to
+%% reject cross-file module, type, or (trait, type) impl collisions.
 % -spec xal_xif_dup_metas(xal_strlist(), integer(), xal_strlist(), xal_intmap()) -> {any(), xal_intmap()}.
 xal_xif_dup_metas(Ms, Idx, Paths, Seen) ->
     case (Ms =:= nil orelse Ms =:= []) of
         true -> al_cons(nil, Seen);
         false ->
             M = al_car(Ms),
-            Nm = xal_xif_meta_name(M),
-            case (Nm =:= nil orelse Nm =:= []) of
+            Kn = xal_xif_meta_dup_key(M),
+            case (Kn =:= nil orelse Kn =:= []) of
                 true -> xal_xif_dup_metas(al_cdr(Ms), Idx, Paths, Seen);
                 false ->
-                    IsMod = string_eq_at(M, 0, "(__xa_mod_meta"),
-                    Key = (case al_truthy(IsMod) of
-    true -> "mod:";
-    false -> "typ:"
-end ++ Nm),
+                    Key = (al_car(Kn) ++ ":" ++ al_cdr(Kn)),
                     Prev = maps:get(Key, Seen, nil),
                     case ((not (Prev =:= nil orelse Prev =:= [])) andalso (not (Prev =:= Idx))) of
-                        true ->
-                            al_cons((case al_truthy(IsMod) of
-    true -> "Link error: duplicate module ";
-    false -> "Link error: duplicate struct/data type "
-end ++ Nm ++ " defined in both " ++ al_nth(Prev, Paths) ++ " and " ++ al_nth(Idx, Paths)), Seen);
+                        true -> al_cons((xal_xif_dup_kind_msg(al_car(Kn)) ++ al_cdr(Kn) ++ " defined in both " ++ al_nth(Prev, Paths) ++ " and " ++ al_nth(Idx, Paths)), Seen);
                         false -> xal_xif_dup_metas(al_cdr(Ms), Idx, Paths, al_put(Seen, Key, Idx))
                     end
             end
@@ -12565,15 +12808,6 @@ xal_xif_cars(Xs, Acc) ->
 xal_xif_sort_fx(Xs) ->
     xal_xif_cars(xal_sort_by_car_fx(xal_xif_pairs(Xs, nil)), nil).
 
-%% Lowercased symbol tokens of one XIF S-expression payload (strings and numbers ignored; nil if unparsable).
-% -spec xal_xif_text_syms(string()) -> xal_strlist().
-xal_xif_text_syms(Txt) ->
-    R = al_try_parse_lisp(Txt),
-    case (al_at(R, 0) =:= ok) of
-        true -> xal_xif_syms_loop([al_at(R, 1)], nil);
-        false -> nil
-    end.
-
 %% Explicit-stack walk collecting the lowercased names of every non-nil symbol in a parsed S-expression.
 % -spec xal_xif_syms_loop(any(), xal_strlist()) -> xal_strlist().
 xal_xif_syms_loop(Stk, Acc) ->
@@ -12588,6 +12822,42 @@ xal_xif_syms_loop(Stk, Acc) ->
                     false -> xal_xif_syms_loop(al_cdr(Stk), Acc)
                 end
             end
+    end.
+
+%% The same walk, also taking string atoms as names. A Wave-T9C trait or impl record spells its trait, its
+%% target type and its methods as strings, and they are exactly the triggers of every unit that declares or
+%% implements that trait, so pulling one of those records must pull all of them: a unit that sees only some
+%% of the program's impls would dispatch differently depending on manifest order.
+% -spec xal_xif_syms_str_loop(any(), xal_strlist()) -> xal_strlist().
+xal_xif_syms_str_loop(Stk, Acc) ->
+    case (Stk =:= nil orelse Stk =:= []) of
+        true -> Acc;
+        false ->
+            X = al_car(Stk),
+            case (is_list(X) andalso X =/= []) of
+                true -> xal_xif_syms_str_loop([al_car(X) | al_cons(al_cdr(X), al_cdr(Stk))], Acc);
+                false -> case (is_atom(X) andalso (not (X =:= nil orelse X =:= []))) of
+                    true -> xal_xif_syms_str_loop(al_cdr(Stk), al_cons(string:lowercase(al_str(X)), Acc));
+                    false -> case (is_list(X) andalso (al_len(X) > 0)) of
+                        true -> xal_xif_syms_str_loop(al_cdr(Stk), al_cons(string:lowercase(X), Acc));
+                        false -> xal_xif_syms_str_loop(al_cdr(Stk), Acc)
+                    end
+                end
+            end
+    end.
+
+%% Trigger tokens of one pulled metadata or stub text: symbols everywhere, and the string-spelled names of a
+%% Wave-T9C trait or impl record as well.
+% -spec xal_xif_meta_trig_syms(string()) -> xal_strlist().
+xal_xif_meta_trig_syms(Txt) ->
+    R = al_try_parse_lisp(Txt),
+    case (not (al_at(R, 0) =:= ok)) of
+        true -> nil;
+        false -> case (al_truthy(string_eq_at(Txt, 0, "(__xa_trait_meta")) orelse
+            al_truthy(string_eq_at(Txt, 0, "(__xa_impl_meta"))) of
+            true -> xal_xif_syms_str_loop([al_at(R, 1)], nil);
+            false -> xal_xif_syms_loop([al_at(R, 1)], nil)
+        end
     end.
 
 %% Seed the transitive meta closure with the stub text of every pulled sibling signature and the metas of
@@ -12654,7 +12924,7 @@ xal_xif_meta_closure(Texts, Self, Ictx, Mods) ->
     case (Texts =:= nil orelse Texts =:= []) of
         true -> Mods;
         false ->
-            R = xal_xif_closure_add(xal_xif_text_syms(al_car(Texts)), Self, Ictx, Mods, al_cdr(Texts)),
+            R = xal_xif_closure_add(xal_xif_meta_trig_syms(al_car(Texts)), Self, Ictx, Mods, al_cdr(Texts)),
             xal_xif_meta_closure(al_cdr(R), Self, Ictx, al_car(R))
     end.
 
@@ -12689,8 +12959,82 @@ xal_xif_ustd_items(Names, Acc) ->
             )
     end.
 
+%% Metadata texts of a set of pulled sibling units, in index order.
+% -spec xal_xif_mods_metas(xal_intlist(), xal_idxvecmap(), xal_strlist()) -> xal_strlist().
+xal_xif_mods_metas(Idxs, Imap, Acc) ->
+    case (Idxs =:= nil orelse Idxs =:= []) of
+        true -> Acc;
+        false -> xal_xif_mods_metas(al_cdr(Idxs), Imap, (al_at(maps:get(al_car(Idxs), Imap, nil), 1) ++ Acc))
+    end.
+
+%% Add the mangled impl-helper names of one `__xa_impl_meta` text that some sibling unit actually defines.
+% -spec xal_xif_impl_names_of(string(), xal_vecmap(), xal_strset()) -> xal_strset().
+xal_xif_impl_names_of(M, Smap, Acc) ->
+    R = al_try_parse_lisp(M),
+    case (not (al_at(R, 0) =:= ok)) of
+        true -> Acc;
+        false ->
+            Fs = al_at(R, 1),
+            F = case (is_list(Fs) andalso Fs =/= []) of
+                true -> al_car(Fs);
+                false -> nil
+            end,
+            case ((is_list(F) andalso F =/= []) andalso (xal_list_len(F) >= 4)) of
+                true -> xal_xif_impl_names_loop(al_nth(3, F), Smap, Acc);
+                false -> Acc
+            end
+    end.
+
+%% Collect each `("<method>" "<mangled>")` pair's mangled name that the manifest's signature map knows.
+% -spec xal_xif_impl_names_loop(any(), xal_vecmap(), xal_strset()) -> xal_strset().
+xal_xif_impl_names_loop(Ps, Smap, Acc) ->
+    case (not (is_list(Ps) andalso Ps =/= [])) of
+        true -> Acc;
+        false ->
+            P = al_car(Ps),
+            Nm = case ((is_list(P) andalso P =/= []) andalso al_pairp(al_cdr(P)) andalso is_list(al_nth(1, P))) of
+                true -> al_nth(1, P);
+                false -> nil
+            end,
+            xal_xif_impl_names_loop(
+                al_cdr(Ps),
+                Smap,
+                case (al_truthy(Nm) andalso maps:is_key(Nm, Smap)) of
+                    true -> al_put(Acc, Nm, true);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Fold every `__xa_impl_meta` of the pulled sibling units into the set of mangled impl-helper names.
+% -spec xal_xif_impl_names(xal_strlist(), xal_vecmap(), xal_strset()) -> xal_strset().
+xal_xif_impl_names(Metas, Smap, Acc) ->
+    case (Metas =:= nil orelse Metas =:= []) of
+        true -> Acc;
+        false ->
+            xal_xif_impl_names(
+                al_cdr(Metas),
+                Smap,
+                case al_truthy(string_eq_at(al_car(Metas), 0, "(__xa_impl_meta")) of
+                    true -> xal_xif_impl_names_of(al_car(Metas), Smap, Acc);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Encode a sorted name list the way a unit's candidate-reference binary does (u32 length, then bytes).
+% -spec xal_xif_names_bin(xal_strlist(), xal_strlist()) -> string().
+xal_xif_names_bin(Names, Acc) ->
+    case (Names =:= nil orelse Names =:= []) of
+        true -> bytes_concat(lists:reverse(Acc));
+        false -> xal_xif_names_bin(al_cdr(Names), al_cons((bytes_u32(al_len(al_car(Names))) ++ al_car(Names)), Acc))
+    end.
+
 %% Sibling units whose metas module `self` pulls (direct triggers from external and locally-pruned tokens, imports, and
-%% the transitive meta closure) plus the sorted sibling signature names it references: `(vec mods snames)`.
+%% the transitive meta closure), the sorted sibling signature names it references, and the mangled Wave-T9C impl-helper
+%% names those units publish: `(vec mods snames impl-bin)`. A unit that calls a trait method never spells an impl
+%% helper, because Pass B rewrites the call to one only after the linker has fixed the unit's externs and stubs, so
+%% those names are added here or the direct dispatch would reach an undeclared symbol.
 % -spec xal_xif_mods_for(integer(), string(), string(), string(), list()) -> list().
 xal_xif_mods_for(Self, Cbin, Pbin, Ibin, Ictx) ->
     R1 = xal_xif_scan_cands(Cbin, 0, al_len(Cbin), Self, Ictx, #{}, #{}),
@@ -12704,7 +13048,25 @@ xal_xif_mods_for(Self, Cbin, Pbin, Ibin, Ictx) ->
     end,
     Snames = xal_sort_str_list(maps:keys(al_at(R2, 1))),
     Seed = xal_xif_closure_seed(Snames, al_at(Ictx, 2), maps:keys(al_at(R2, 0)), al_at(Ictx, 0), nil),
-    al_vec([xal_xif_meta_closure(Seed, Self, Ictx, al_at(R2, 0)), Snames]).
+    Mods = xal_xif_meta_closure(Seed, Self, Ictx, al_at(R2, 0)),
+    Impls = xal_sort_str_list(
+        maps:keys(xal_xif_impl_names(
+            xal_xif_mods_metas(xal_xif_sort_fx(maps:keys(Mods)), al_at(Ictx, 0), nil),
+            al_at(Ictx, 2),
+            #{}
+        ))
+    ),
+    al_vec([
+        Mods,
+        case (Impls =:= nil orelse Impls =:= []) of
+            true -> Snames;
+            false -> xal_sort_str_list((Impls ++ Snames))
+        end,
+        case (Impls =:= nil orelse Impls =:= []) of
+            true -> "";
+            false -> xal_xif_names_bin(Impls, nil)
+        end
+    ]).
 
 %% Only the `(xif-meta ...)` items module `self`'s compile receives (or "" when none), the input of interface phase 2.
 % -spec xal_xif_meta_text_for(integer(), string(), string(), string(), list()) -> string().
@@ -12722,7 +13084,12 @@ xal_xif_meta_text_for(Self, Cbin, Pbin, Ibin, Ictx) ->
 %% Interface item text for module `self` (or "" when it references no sibling interface names)
 % -spec xal_xif_text_for(integer(), string(), string(), string(), list()) -> string().
 xal_xif_text_for(Self, Cbin, Pbin, Ibin, Ictx) ->
-    Ms = xal_xif_mods_for(Self, Cbin, Pbin, Ibin, Ictx),
+    xal_xif_text_of(xal_xif_mods_for(Self, Cbin, Pbin, Ibin, Ictx), Cbin, Ictx).
+
+%% Interface item text from an already computed `xal-xif-mods-for` result, so a caller that also needs its
+%% impl-helper names pays for the closure once.
+% -spec xal_xif_text_of(list(), string(), list()) -> string().
+xal_xif_text_of(Ms, Cbin, Ictx) ->
     Mods = al_at(Ms, 0),
     Snames = al_at(Ms, 1),
     Ustd = xal_xif_ustd_scan(Cbin, 0, al_len(Cbin), al_at(Ictx, 4), #{}),
@@ -13487,17 +13854,22 @@ xal_plan_user_objs(OrigPaths, Paths, Hashes, Sizes, Sums, Idx, CompilerBin, Comp
             Cbin = al_at(Sum, 5),
             Pbin = al_at(Sum, 10),
             Ibin = al_at(Sum, 6),
+            Xms = xal_xif_mods_for(Idx, Cbin, Pbin, Ibin, Ictx),
+            Xcbin = case (al_len(al_at(Xms, 2)) =:= 0) of
+                true -> Cbin;
+                false -> (Cbin ++ al_at(Xms, 2))
+            end,
             ExtsRaw = case (al_len(Ibin) =:= 0) of
-                true -> xal_collect_externs_bin(Cbin, 0, al_len(Cbin), Gmap, Umap, Cmap, nil);
+                true -> xal_collect_externs_bin(Xcbin, 0, al_len(Xcbin), Gmap, Umap, Cmap, nil);
                 false ->
                     SelfSigs = xal_collect_tbin_set(al_at(Sum, 4), 0, al_len(al_at(Sum, 4)), #{}),
-                    Em0 = xal_collect_externs_map(Cbin, 0, al_len(Cbin), Gmap, Umap, Cmap, #{}),
+                    Em0 = xal_collect_externs_map(Xcbin, 0, al_len(Xcbin), Gmap, Umap, Cmap, #{}),
                     Em1 = xal_collect_import_externs(Ibin, 0, al_len(Ibin), ModSigMap, SelfSigs, Em0),
                     xal_map_to_alist(maps:keys(Em1), Em1, nil)
             end,
             Selfrec = maps:get(Idx, al_at(Ictx, 0), nil),
             Exts = xal_sort_by_car_str(xal_xif_drop_self(ExtsRaw, xal_xif_self_names(al_at(Selfrec, 2), #{}), nil)),
-            ExtBytes = (xal_format_externs(Exts) ++ xal_xif_items_with_pins(xal_xif_text_for(Idx, Cbin, Pbin, Ibin, Ictx), xal_xif_pin_for(Ictx, Idx))),
+            ExtBytes = (xal_format_externs(Exts) ++ xal_xif_items_with_pins(xal_xif_text_of(Xms, Cbin, Ictx), xal_xif_pin_for(Ictx, Idx))),
             KeyParts = case (al_len(GlobalDeclsH16) =:= 0) of
                 true -> [CompilerKey, "xif5", ObjId, SrcH16, ExtBytes];
                 false -> [CompilerKey, "xif5", ObjId, SrcH16, ExtBytes, GlobalDeclsH16]
@@ -16280,8 +16652,78 @@ xal_run_self_test_t9b_types() ->
                                                 true -> "Self-test failed: xal-iface-header-key treated an (struct (Name !e) ...) unit as interface-free";
                                                 false -> case ((not al_truthy(Ms2)) orelse (Ks1 =:= Ks2)) of
                                                     true -> "Self-test failed: xal-iface-header-key missed an effect-parameterized struct field change";
-                                                    false -> nil
+                                                    false -> xal_run_self_test_t9c_types()
                                                 end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Verify Wave-T9C linking support: XIF1 validation of trait/impl metadata and trait-constrained generic stubs,
+%% cross-unit duplicate-impl detection that still allows one trait to be implemented for several types, and XSG8
+%% scanning that keeps impl method clauses out of a unit's top-level definition table.
+xal_run_self_test_t9c_types() ->
+    StubCon = "(def (max-of (a Ord) (b Show) !e) ((x a) (y a) (tag b)) -> a nil)",
+    StubBad = "(def (max-of (a Ord) 5) ((x a) (y a)) -> a nil)",
+    MetaTrait = "(__xa_trait_meta \"ord\" \"Ord\" \"a\" ((\"cmp\" ((\"x\" a) (\"y\" a)) i64 nil)))",
+    MetaImplI64 = "(__xa_impl_meta \"ord\" \"i64\" ((\"cmp\" \"__xat_impl_ord_i64_cmp\")))",
+    MetaImplStr = "(__xa_impl_meta \"ord\" \"str\" ((\"cmp\" \"__xat_impl_ord_str_cmp\")))",
+    MetaTraitBad = "(__xa_trait_meta \"ord\" \"Ord\" \"a\" ())",
+    MetaImplBad = "(__xa_impl_meta \"ord\" 5 ((\"cmp\" \"__xat_impl_ord_i64_cmp\")))",
+    MetaTraitOld = "(__xa_trait_meta \"ord\" \"a\" ((\"cmp\" 2)))",
+    MetaImplOld = "(__xa_impl_meta \"ord\" \"i64\" (\"cmp\"))",
+    MetaTraitNoret = "(__xa_trait_meta \"ord\" \"Ord\" \"a\" ((\"cmp\" ((\"x\" a)) nil nil)))",
+    MetaImplDotted = "(__xa_impl_meta \"ord\" \"i64\" ((\"cmp\" . \"__xat_impl_ord_i64_cmp\")))",
+    SrcT9c = ("(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n" ++ "(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (if (< x y) -1 1)))\n" ++ "(def (max-of (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))\n"),
+    SrcT9c2 = ("(trait (Ord a) (cmp ((x a) (y a)) -> str))\n" ++ "(impl (Ord i64) (def cmp ((x i64) (y i64)) -> str \"x\"))\n" ++ "(def (max-of (a Ord)) ((x a) (y a)) -> a (if (> (len (cmp x y)) 0) x y))\n"),
+    SigT9c = xal_scan_sigs(SrcT9c),
+    DfT9c = al_at(SigT9c, 0),
+    Paths = ["u0.aln", "u1.aln"],
+    ImapDup = al_put(al_put(#{}, 0, al_vec([["ord"], [MetaTrait, MetaImplI64], nil])), 1, al_vec([["ord"], [MetaImplI64], nil])),
+    ImapOk = al_put(al_put(#{}, 0, al_vec([["ord"], [MetaTrait, MetaImplI64], nil])), 1, al_vec([["ord"], [MetaImplStr], nil])),
+    XifTxt = ("XIF1\nT ord cmp max-of\n" ++ "M " ++ MetaTrait ++ "\n" ++ "M " ++ MetaImplI64 ++ "\n" ++ "S max-of 3 " ++ StubCon ++ "\n"),
+    {values, Rec, Perr} = xal_xif_parse(XifTxt),
+    case al_truthy(Perr) of
+        true -> ("Self-test failed: T9C interface parse: " ++ Perr);
+        false -> case (not (al_truthy(xal_xif_valid_meta_p(MetaTrait)) andalso
+            al_truthy(xal_xif_valid_meta_p(MetaImplI64)) andalso
+            al_truthy(xal_xif_valid_stub_p("max-of", StubCon)))) of
+            true -> "Self-test failed: XIF1 rejected a T9C trait/impl meta or trait-constrained generic stub";
+            false -> case (al_truthy(xal_xif_valid_meta_p(MetaTraitBad)) orelse
+                al_truthy(xal_xif_valid_meta_p(MetaImplBad)) orelse
+                al_truthy(xal_xif_valid_meta_p(MetaTraitOld)) orelse
+                al_truthy(xal_xif_valid_meta_p(MetaImplOld)) orelse
+                al_truthy(xal_xif_valid_meta_p(MetaTraitNoret)) orelse
+                al_truthy(xal_xif_valid_meta_p(MetaImplDotted))) of
+                true -> "Self-test failed: XIF1 accepted a malformed T9C trait/impl meta";
+                false -> case al_truthy(xal_xif_valid_stub_p("max-of", StubBad)) of
+                    true -> "Self-test failed: XIF1 accepted a constrained generic header with a non-symbol constraint entry";
+                    false -> case (not ((xal_list_len(al_at(Rec, 2)) =:= 1) andalso
+                        (al_at(al_car(al_at(Rec, 2)), 0) =:= "max-of") andalso
+                        (al_at(al_car(al_at(Rec, 2)), 2) =:= StubCon))) of
+                        true -> "Self-test failed: XIF1 did not round-trip the T9C trait-constrained generic stub";
+                        false -> case (not (al_map_get_or(DfT9c, "max-of", -1) =:= 2)) of
+                            true -> "Self-test failed: XSG8 sig scan miscounted a trait-constrained generic def";
+                            false -> case maps:is_key("cmp", DfT9c) of
+                                true -> "Self-test failed: XSG8 sig scan exported an impl method clause as a top-level definition";
+                                false -> case al_null(xal_xif_dup_check(0, 2, ImapDup, Paths, #{})) of
+                                    true -> "Self-test failed: linker accepted the same (trait, type) impl from two units";
+                                    false -> case (not al_null(xal_xif_dup_check(0, 2, ImapOk, Paths, #{}))) of
+                                        true -> "Self-test failed: linker rejected one trait implemented for two different types";
+                                        false -> {values, K1, M1} = xal_iface_header_key(SrcT9c, "c1"),
+                                        {values, K2, M2} = xal_iface_header_key(SrcT9c2, "c2"),
+                                        case (not al_truthy(M1)) of
+                                            true -> "Self-test failed: xal-iface-header-key treated a (trait ...) unit as interface-free";
+                                            false -> case ((not al_truthy(M2)) orelse (K1 =:= K2)) of
+                                                true -> "Self-test failed: xal-iface-header-key missed a trait method signature change";
+                                                false -> nil
                                             end
                                         end
                                     end
@@ -19760,6 +20202,65 @@ xal_st_xif_resolution(Comp) ->
             end
     end.
 
+%% Wave-T9C across real units: a unit declaring `(trait ...)` and `(impl ...)` publishes `__xa_trait_meta` and
+%% `__xa_impl_meta` in its XIF1 interface, so a sibling that declares neither resolves trait-method calls and
+%% constrained generics against it and links and runs; whole-program impl coherence rejects one `(trait, type)`
+%% implemented by two units, while the same trait implemented for two types stays legal.
+% !caps: (!io !fs !exec !actors !try)
+% -spec xal_st_xif_t9c_cross_unit(string()) -> any().
+xal_st_xif_t9c_cross_unit(Comp) ->
+    TraitU = "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n",
+    ImplI64 = "(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n",
+    ImplStr = "(impl (Ord str) (def cmp ((x str) (y str)) -> i64 (- (len x) (len y))))\n",
+    case xal_st_xif_build(
+        Comp,
+        "cross-unit trait call and constrained generic",
+        [
+            (TraitU ++ ImplI64),
+            ("(def (mx (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))\n" ++ "(def main () -> (list i64) (list (cmp 9 2) (mx 3 8)))\n")
+        ],
+        "(7 8)",
+        nil
+    ) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case xal_st_xif_build(
+                Comp,
+                "cross-unit effect-polymorphic constrained generic",
+                [
+                    (TraitU ++ ImplI64),
+                    ("(def (mx (a Ord) !e) ((x a) (y a)) -> a !e (if (> (cmp x y) 0) x y))\n" ++ "(def main () -> i64 (mx 7 3))\n")
+                ],
+                "7",
+                nil
+            ) of
+                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                _ ->
+                    case xal_st_xif_build(
+                        Comp,
+                        "one trait implemented for two types across units",
+                        [TraitU, ImplI64, ImplStr, "(def main () -> (list i64) (list (cmp 9 2) (cmp \"abc\" \"d\")))\n"],
+                        "(7 2)",
+                        nil
+                    ) of
+                        AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                        _ ->
+                            xal_st_xif_build(
+                                Comp,
+                                "duplicate cross-unit impl rejected",
+                                [
+                                    TraitU,
+                                    "(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 111))\n",
+                                    "(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 999))\n",
+                                    "(def main () -> i64 (cmp 1 2))\n"
+                                ],
+                                "duplicate impl of trait",
+                                true
+                            )
+                    end
+            end
+    end.
+
 %% Whole-program ADT tag bases across units on x86-64 AIR and aarch64-linux (run under `qemu`, built only when ""):
 %% taa/tguh share hash slot 23117, tab/tgui slot 23118 and tac slot 23119, so later units' isolated bases are pinned to
 %% the whole-program ones and sibling metas must carry the pinned bases when a pinned unit is refined or compiled.
@@ -20216,11 +20717,15 @@ xal_run_self_test_all(Comp) ->
                     true -> "build/alien-compiler";
                     false -> Comp
                 end,
-                Err = xal_st_xif_resolution(C),
+                Err = case xal_st_xif_resolution(C) of
+                    AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                    _ ->
+                        xal_st_xif_t9c_cross_unit(C)
+                end,
                 case al_truthy(Err) of
                     true -> Err;
                     false ->
-                        _P = print("[PASS] XIF field resolution, Wave-2 aliases, reserved names and untyped cross-unit values (x86-64 AIR)"),
+                        _P = print("[PASS] XIF field resolution, Wave-2 aliases, reserved names, untyped cross-unit values and Wave-T9C cross-unit traits/impl coherence (x86-64 AIR)"),
                         Qemu = xal_st_find_qemu(),
                         Aerr = xal_st_xif_adt_bases(C, Qemu),
                         case al_truthy(Aerr) of

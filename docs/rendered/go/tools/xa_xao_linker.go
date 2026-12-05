@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 699 fns, 0 structs | 197 effectful]
+// [Alien pure view (go) | 715 fns, 0 structs | 198 effectful]
 // effects: sys-exec=37, spawn=8, pmap=2
 package alien
 
@@ -4059,6 +4059,23 @@ func xalScanLoop(s string, i int64, n int64, depth int64, tq bool, hst int64, hk
 					refs,
 					alPut(alPut(alPut(mst, 7, 0), 8, 0), 10, 0),
 				)
+			} else if ((depth == alWrap((bdepth + 2))) && (hst == 16)) {
+				return xalScanLoop(
+					s,
+					alWrap((i + 1)),
+					n,
+					alWrap((depth + 1)),
+					nil,
+					18,
+					hkind,
+					hname,
+					0,
+					defuns,
+					ldefuns,
+					topOrd,
+					refs,
+					mst,
+				)
 			} else if ((depth == alWrap((bdepth + 1))) && (hst == 3)) {
 				return xalScanLoop(
 					s,
@@ -4209,6 +4226,23 @@ func xalScanLoop(s string, i int64, n int64, depth int64, tq bool, hst int64, hk
 					topOrd,
 					refs,
 					alPut(alPut(alPut(mst, 7, 0), 8, 0), 10, 0),
+				)
+			} else if ((depth == alWrap((bdepth + 3))) && (hst == 18)) {
+				return xalScanLoop(
+					s,
+					alWrap((i + 1)),
+					n,
+					alWrap((depth - 1)),
+					nil,
+					16,
+					hkind,
+					hname,
+					0,
+					defuns,
+					ldefuns,
+					topOrd,
+					refs,
+					mst,
 				)
 			} else if ((depth == alWrap((bdepth + 2))) && (hst == 4)) {
 				return xalScanLoop(
@@ -4385,6 +4419,8 @@ func xalScanLoop(s string, i int64, n int64, depth int64, tq bool, hst int64, hk
 					alEqual(tok, "defstruct") ||
 					alEqual(tok, "data") ||
 					alEqual(tok, "type") ||
+					alEqual(tok, "trait") ||
+					alEqual(tok, "impl") ||
 					alEqual(tok, "defmacro") ||
 					alEqual(tok, "extern-c") ||
 					alEqual(tok, "export-c")) {
@@ -4656,6 +4692,12 @@ func xalScanLoop(s string, i int64, n int64, depth int64, tq bool, hst int64, hk
 				} else {
 					return xalScanLoop(s, e, n, depth, nil, 0, 0, "", 0, defuns, ldefuns, topOrd, nrefs, mstTr)
 				}
+			} else if (hst == 18) {
+				if alTruthy(isSym) {
+					return xalScanLoop(s, e, n, depth, nil, 18, hkind, hname, 0, defuns, ldefuns, topOrd, nrefs, mstTr)
+				} else {
+					return xalScanLoop(s, e, n, depth, nil, 0, 0, "", 0, defuns, ldefuns, topOrd, nrefs, mstTr)
+				}
 			} else if (hst == 17) {
 				d2, ld2, to2, nmst := xalRecFormDef(hkind, hname, pc, alAt(mstTr, 7), alAt(mstTr, 10), mstTr, defuns, ldefuns, topOrd)
 				return xalScanLoop(s, e, n, depth, nil, 0, 0, "", 0, d2, ld2, to2, nrefs, nmst)
@@ -4807,7 +4849,7 @@ func xalPackImportsLoop(keys XalStrList, selfMods XalStrSet, acc XalStrList) str
 // 0:size 1:mtime 2:sig-entry-hash 3:has-std-parse 4:top-ord-bin 5:ext-cands-bin 6:imports-bin 7:decls-h16 8:uniq-bin 9:cap-bin 10:pruned-refs-bin
 // Scanner-semantics version mixed into XSG8 entry hashes and XPL2 plan keys; bump whenever xal-scan-sigs changes.
 func xalSigScannerVer() string {
-	return "xsg8-scan-v4"
+	return "xsg8-scan-v5"
 }
 
 // Mix the active signature scanner version with a source file's SHA-256 so scanner upgrades invalidate stale _sigs_v8.bin entries.
@@ -9819,6 +9861,74 @@ func xalXifTypListP(xs any) bool {
 	}
 }
 
+// Check the parameter list of one Wave-T9C trait method: `(("<param>" <type>) ...)`, never dotted pairs, so a
+// record stays readable by the one reader every tool shares.
+func xalXifTraitParamsP(ps any) bool {
+	if (ps == nil) {
+		return true
+	} else if pairp(ps) {
+		p := alHead(ps)
+		if (pairp(p) &&
+			alTruthy(xalXifProperListP(p)) &&
+			(xalListLen(p) == 2) &&
+			stringp(alHead(p)) &&
+			(alLen(alHead(p)) > 0)) {
+			return xalXifTraitParamsP(alTail(ps))
+		} else {
+			panic("non-exhaustive")
+		}
+	} else {
+		return nil
+	}
+}
+
+// Check the method list of a __xa_trait_meta record: each entry is
+// `("<Method>" (("<param>" <type>) ...) <ret> ("<eff>" ...))` with a declared return type.
+func xalXifTraitMethodsP(ms any) bool {
+	if (ms == nil) {
+		return true
+	} else if pairp(ms) {
+		m := alHead(ms)
+		if (pairp(m) &&
+			alTruthy(xalXifProperListP(m)) &&
+			(xalListLen(m) == 4) &&
+			stringp(nth(0, m)) &&
+			(alLen(nth(0, m)) > 0) &&
+			alTruthy(xalXifTraitParamsP(nth(1, m))) &&
+			(!(nth(2, m) == nil)) &&
+			alTruthy(xalXifStrListP(nth(3, m)))) {
+			return xalXifTraitMethodsP(alTail(ms))
+		} else {
+			panic("non-exhaustive")
+		}
+	} else {
+		return nil
+	}
+}
+
+// Check the method list of a __xa_impl_meta record: each entry is `("<method>" "<mangled>")`, pairing a trait
+// method with the impl helper name the shared mangling contract gives it.
+func xalXifImplMethodsP(ms any) bool {
+	if (ms == nil) {
+		return true
+	} else if pairp(ms) {
+		m := alHead(ms)
+		if (pairp(m) &&
+			alTruthy(xalXifProperListP(m)) &&
+			(xalListLen(m) == 2) &&
+			stringp(nth(0, m)) &&
+			(alLen(nth(0, m)) > 0) &&
+			stringp(nth(1, m)) &&
+			(alLen(nth(1, m)) > 0)) {
+			return xalXifImplMethodsP(alTail(ms))
+		} else {
+			panic("non-exhaustive")
+		}
+	} else {
+		return nil
+	}
+}
+
 // Validate that an unescaped XIF1 'M' payload parses as one well-formed __xa_struct_meta, __xa_data_meta, __xa_data_base, __xa_type_meta, or __xa_mod_meta form.
 // A __xa_type_meta record must carry its type-parameter list (effect parameters included, as "!e") in slot
 // 3 with exactly `arity` entries, so a record with tparams and target swapped is rejected here rather than
@@ -9938,6 +10048,80 @@ func xalXifValidMetaP(m string) bool {
 																	)
 																},
 															)
+														} else if alEqual(h, "__xa_trait_meta") {
+															return alAnd(
+																(xalListLen(f) == 5),
+																func() any {
+																	return alAnd(
+																		stringp(nth(1, f)),
+																		func() any {
+																			return alAnd(
+																				(alLen(nth(1, f)) > 0),
+																				func() any {
+																					return alAnd(
+																						stringp(nth(2, f)),
+																						func() any {
+																							return alAnd(
+																								(alLen(nth(2, f)) > 0),
+																								func() any {
+																									return alAnd(
+																										stringp(nth(3, f)),
+																										func() any {
+																											return alAnd(
+																												(alLen(nth(3, f)) > 0),
+																												func() any {
+																													return alAnd(
+																														xalXifProperListP(nth(4, f)),
+																														func() any {
+																															return alAnd(pairp(nth(4, f)), func() any { return xalXifTraitMethodsP(nth(4, f)) })
+																														},
+																													)
+																												},
+																											)
+																										},
+																									)
+																								},
+																							)
+																						},
+																					)
+																				},
+																			)
+																		},
+																	)
+																},
+															)
+														} else if alEqual(h, "__xa_impl_meta") {
+															return alAnd(
+																(xalListLen(f) == 4),
+																func() any {
+																	return alAnd(
+																		stringp(nth(1, f)),
+																		func() any {
+																			return alAnd(
+																				(alLen(nth(1, f)) > 0),
+																				func() any {
+																					return alAnd(
+																						stringp(nth(2, f)),
+																						func() any {
+																							return alAnd(
+																								(alLen(nth(2, f)) > 0),
+																								func() any {
+																									return alAnd(
+																										xalXifProperListP(nth(3, f)),
+																										func() any {
+																											return alAnd(pairp(nth(3, f)), func() any { return xalXifImplMethodsP(nth(3, f)) })
+																										},
+																									)
+																								},
+																							)
+																						},
+																					)
+																				},
+																			)
+																		},
+																	)
+																},
+															)
 														} else if alEqual(h, "__xa_mod_meta") {
 															return alAnd(
 																(xalListLen(f) == 6),
@@ -9989,6 +10173,37 @@ func xalXifSymListP(xs any) bool {
 		return true
 	} else if (pairp(xs) && symbolp(alHead(xs)) && (!(alHead(xs) == nil))) {
 		return xalXifSymListP(alTail(xs))
+	} else {
+		return nil
+	}
+}
+
+// Check one def header type-parameter entry: a bare `a`/`!e` symbol or a Wave-T9C `(a Trait ...)` constraint.
+func xalXifHdrTparamP(x any) bool {
+	return alOr(
+		(symbolp(x) && (!(x == nil))),
+		func() any {
+			return alAnd(
+				pairp(x),
+				func() any {
+					return alAnd(
+						xalXifProperListP(x),
+						func() any {
+							return alAnd(pairp(alTail(x)), func() any { return xalXifSymListP(x) })
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// Check a def header's type-parameter list, accepting trait-constrained entries beside plain tparams.
+func xalXifHdrTparamListP(xs any) bool {
+	if (xs == nil) {
+		return true
+	} else if (pairp(xs) && alTruthy(xalXifHdrTparamP(alHead(xs)))) {
+		return xalXifHdrTparamListP(alTail(xs))
 	} else {
 		return nil
 	}
@@ -10071,7 +10286,7 @@ func xalXifValidStubArP(name string, ar int64, stub string) bool {
 																											symbolp(alHead(hdr)) &&
 																											(!(alHead(hdr) == nil)) &&
 																											pairp(alTail(hdr)) &&
-																											alTruthy(xalXifSymListP(alTail(hdr)))) {
+																											alTruthy(xalXifHdrTparamListP(alTail(hdr)))) {
 																											return alEqual(stringDowncase(alStr(alHead(hdr))), stringDowncase(name))
 																										} else {
 																											return nil
@@ -10240,6 +10455,8 @@ func xalIfaceHeadKwP(tok string) bool {
 		alEqual(tok, "struct") ||
 		alEqual(tok, "defstruct") ||
 		alEqual(tok, "data") ||
+		alEqual(tok, "trait") ||
+		alEqual(tok, "impl") ||
 		alEqual(tok, "type") ||
 		alEqual(tok, "extern-c") ||
 		alEqual(tok, "export-c"))
@@ -10619,7 +10836,9 @@ func xalIfaceHdrLoop(s any, i any, n any, depth any, bdepth any, mode any, mayIf
 					alEqual(tok, "export") ||
 					alEqual(tok, "import") ||
 					alEqual(tok, "extern-c") ||
-					alEqual(tok, "export-c")) {
+					alEqual(tok, "export-c") ||
+					alEqual(tok, "trait") ||
+					alEqual(tok, "impl")) {
 					return xalIfaceHdrLoop(s, e, n, depth, bdepth, 2, true, xalXifPushTok(xalXifPushTok(acc, "("), tok))
 				} else if alEqual(tok, "module") {
 					if (bdepth > 0) {
@@ -11619,21 +11838,62 @@ func xalXifMetaName(m string) any {
 	}
 }
 
-// Check one unit's module and struct/data/type metadata entries against previously seen owners to reject cross-file module or type collisions.
+// Duplicate-detection kind and display name of one XIF1 'M' metadata record: a module, a struct/data/trait type
+// name, or a (trait, type) impl pair, which two units must never both provide.
+func xalXifMetaDupKey(m string) any {
+	if alTruthy(stringEqAt(m, 0, "(__xa_impl_meta")) {
+		r := tryParseLisp(m)
+		if (!(alEq(alAt(r, 0), alSym("ok")))) {
+			return nil
+		} else {
+			fs := alAt(r, 1)
+			if (!pairp(fs)) {
+				return nil
+			} else {
+				f := alHead(fs)
+				if (pairp(f) && (xalListLen(f) >= 3) && stringp(nth(1, f)) && stringp(nth(2, f))) {
+					return alCons("impl", alCat(nth(1, f), " for ", nth(2, f)))
+				} else {
+					return nil
+				}
+			}
+		}
+	} else {
+		nm := xalXifMetaName(m)
+		if (nm == nil) {
+			return nil
+		} else {
+			return alCons(func() any { if alTruthy(stringEqAt(m, 0, "(__xa_mod_meta")) { return "mod" }; return "typ" }(), nm)
+		}
+	}
+}
+
+// Message prefix naming what a cross-unit metadata collision duplicates.
+func xalXifDupKindMsg(kind string) string {
+	if alEqual(kind, "mod") {
+		return "Link error: duplicate module "
+	} else if alEqual(kind, "impl") {
+		return "Link error: duplicate impl of trait "
+	} else {
+		return "Link error: duplicate struct/data type "
+	}
+}
+
+// Check one unit's module, struct/data/trait type, and impl metadata entries against previously seen owners to
+// reject cross-file module, type, or (trait, type) impl collisions.
 func xalXifDupMetas(ms XalStrList, idx int64, paths XalStrList, seen XalIntMap) struct{ Head any; Tail XalIntMap } {
 	if (ms == nil) {
 		return alCons(nil, seen)
 	} else {
 		m := alHead(ms)
-		nm := xalXifMetaName(m)
-		if (nm == nil) {
+		kn := xalXifMetaDupKey(m)
+		if (kn == nil) {
 			return xalXifDupMetas(alTail(ms), idx, paths, seen)
 		} else {
-			isMod := stringEqAt(m, 0, "(__xa_mod_meta")
-			key := alCat(func() any { if alTruthy(isMod) { return "mod:" }; return "typ:" }(), nm)
+			key := alCat(alHead(kn), ":", alTail(kn))
 			prev := alGet(seen, key)
 			if ((!(prev == nil)) && (!(prev == idx))) {
-				return alCons(alCat(func() any { if alTruthy(isMod) { return "Link error: duplicate module " }; return "Link error: duplicate struct/data type " }(), nm, " defined in both ", nth(prev, paths), " and ", nth(idx, paths)), seen)
+				return alCons(alCat(xalXifDupKindMsg(alHead(kn)), alTail(kn), " defined in both ", nth(prev, paths), " and ", nth(idx, paths)), seen)
 			} else {
 				return xalXifDupMetas(alTail(ms), idx, paths, alPut(seen, key, idx))
 			}
@@ -11902,16 +12162,6 @@ func xalXifSortFx(xs XalIntList) XalIntList {
 	return xalXifCars(xalSortByCarFx(xalXifPairs(xs, nil)), nil)
 }
 
-// Lowercased symbol tokens of one XIF S-expression payload (strings and numbers ignored; nil if unparsable).
-func xalXifTextSyms(txt string) XalStrList {
-	r := tryParseLisp(txt)
-	if alEq(alAt(r, 0), alSym("ok")) {
-		return xalXifSymsLoop([]any{alAt(r, 1)}, nil)
-	} else {
-		panic("non-exhaustive")
-	}
-}
-
 // Explicit-stack walk collecting the lowercased names of every non-nil symbol in a parsed S-expression.
 func xalXifSymsLoop(stk any, acc XalStrList) XalStrList {
 	if (stk == nil) {
@@ -11925,6 +12175,41 @@ func xalXifSymsLoop(stk any, acc XalStrList) XalStrList {
 		} else {
 			return xalXifSymsLoop(alTail(stk), acc)
 		}
+	}
+}
+
+// The same walk, also taking string atoms as names. A Wave-T9C trait or impl record spells its trait, its
+// target type and its methods as strings, and they are exactly the triggers of every unit that declares or
+// implements that trait, so pulling one of those records must pull all of them: a unit that sees only some
+// of the program's impls would dispatch differently depending on manifest order.
+func xalXifSymsStrLoop(stk any, acc XalStrList) XalStrList {
+	if (stk == nil) {
+		return acc
+	} else {
+		x := alHead(stk)
+		if pairp(x) {
+			return xalXifSymsStrLoop(alCons(alHead(x), alCons(alTail(x), alTail(stk))), acc)
+		} else if (symbolp(x) && (!(x == nil))) {
+			return xalXifSymsStrLoop(alTail(stk), alCons(stringDowncase(alStr(x)), acc))
+		} else if (stringp(x) && (alLen(x) > 0)) {
+			return xalXifSymsStrLoop(alTail(stk), alCons(stringDowncase(x), acc))
+		} else {
+			return xalXifSymsStrLoop(alTail(stk), acc)
+		}
+	}
+}
+
+// Trigger tokens of one pulled metadata or stub text: symbols everywhere, and the string-spelled names of a
+// Wave-T9C trait or impl record as well.
+func xalXifMetaTrigSyms(txt string) XalStrList {
+	r := tryParseLisp(txt)
+	if (!(alEq(alAt(r, 0), alSym("ok")))) {
+		return nil
+	} else if (alTruthy(stringEqAt(txt, 0, "(__xa_trait_meta")) ||
+		alTruthy(stringEqAt(txt, 0, "(__xa_impl_meta"))) {
+		return xalXifSymsStrLoop([]any{alAt(r, 1)}, nil)
+	} else {
+		return xalXifSymsLoop([]any{alAt(r, 1)}, nil)
 	}
 }
 
@@ -11985,7 +12270,7 @@ func xalXifMetaClosure(texts XalStrList, self int64, ictx []any, mods XalIdxSet)
 	if (texts == nil) {
 		return mods
 	} else {
-		r := xalXifClosureAdd(xalXifTextSyms(alHead(texts)), self, ictx, mods, alTail(texts))
+		r := xalXifClosureAdd(xalXifMetaTrigSyms(alHead(texts)), self, ictx, mods, alTail(texts))
 		return xalXifMetaClosure(alTail(r), self, ictx, alHead(r))
 	}
 }
@@ -12018,15 +12303,94 @@ func xalXifUstdItems(names XalStrList, acc XalStrList) XalStrList {
 	}
 }
 
+// Metadata texts of a set of pulled sibling units, in index order.
+func xalXifModsMetas(idxs XalIntList, imap XalIdxVecMap, acc XalStrList) XalStrList {
+	if (idxs == nil) {
+		return acc
+	} else {
+		return xalXifModsMetas(alTail(idxs), imap, append(alAt(alGet(imap, alHead(idxs)), 1), acc))
+	}
+}
+
+// Add the mangled impl-helper names of one `__xa_impl_meta` text that some sibling unit actually defines.
+func xalXifImplNamesOf(m string, smap XalVecMap, acc XalStrSet) XalStrSet {
+	r := tryParseLisp(m)
+	if (!(alEq(alAt(r, 0), alSym("ok")))) {
+		return acc
+	} else {
+		fs := alAt(r, 1)
+		f := func() any { if pairp(fs) { return alHead(fs) }; return nil }()
+		if (pairp(f) && (xalListLen(f) >= 4)) {
+			return xalXifImplNamesLoop(nth(3, f), smap, acc)
+		} else {
+			return acc
+		}
+	}
+}
+
+// Collect each `("<method>" "<mangled>")` pair's mangled name that the manifest's signature map knows.
+func xalXifImplNamesLoop(ps any, smap XalVecMap, acc XalStrSet) XalStrSet {
+	if (!pairp(ps)) {
+		return acc
+	} else {
+		p := alHead(ps)
+		nm := func() any { if (pairp(p) && pairp(alTail(p)) && stringp(nth(1, p))) { return nth(1, p) }; return nil }()
+		return xalXifImplNamesLoop(
+			alTail(ps),
+			smap,
+			func() any { if (alTruthy(nm) && alHas(smap, nm)) { return alPut(acc, nm, true) }; return acc }(),
+		)
+	}
+}
+
+// Fold every `__xa_impl_meta` of the pulled sibling units into the set of mangled impl-helper names.
+func xalXifImplNames(metas XalStrList, smap XalVecMap, acc XalStrSet) XalStrSet {
+	if (metas == nil) {
+		return acc
+	} else {
+		return xalXifImplNames(
+			alTail(metas),
+			smap,
+			func() any { if alTruthy(stringEqAt(alHead(metas), 0, "(__xa_impl_meta")) { return xalXifImplNamesOf(alHead(metas), smap, acc) }; return acc }(),
+		)
+	}
+}
+
+// Encode a sorted name list the way a unit's candidate-reference binary does (u32 length, then bytes).
+func xalXifNamesBin(names XalStrList, acc XalStrList) string {
+	if (names == nil) {
+		return bytesConcat(reverse(acc))
+	} else {
+		return xalXifNamesBin(alTail(names), alCons(alCat(bytesU32(alLen(alHead(names))), alHead(names)), acc))
+	}
+}
+
 // Sibling units whose metas module `self` pulls (direct triggers from external and locally-pruned tokens, imports, and
-// the transitive meta closure) plus the sorted sibling signature names it references: `(vec mods snames)`.
+// the transitive meta closure), the sorted sibling signature names it references, and the mangled Wave-T9C impl-helper
+// names those units publish: `(vec mods snames impl-bin)`. A unit that calls a trait method never spells an impl
+// helper, because Pass B rewrites the call to one only after the linker has fixed the unit's externs and stubs, so
+// those names are added here or the direct dispatch would reach an undeclared symbol.
 func xalXifModsFor(self int64, cbin string, pbin string, ibin string, ictx []any) []any {
 	r1 := xalXifScanCands(cbin, 0, alLen(cbin), self, ictx, map[any]any{}, map[any]any{})
 	m1 := func() any { if (alLen(pbin) == 0) { return alAt(r1, 0) }; return xalXifScanMetaTrigs(pbin, 0, alLen(pbin), self, alAt(ictx, 1), alAt(r1, 0)) }()
 	r2 := func() any { if (alLen(ibin) == 0) { return []any{m1, alAt(r1, 1)} }; return xalXifScanImports(ibin, 0, alLen(ibin), self, ictx, m1, alAt(r1, 1)) }()
 	snames := xalSortStrList(mapKeys(alAt(r2, 1)))
 	seed := xalXifClosureSeed(snames, alAt(ictx, 2), mapKeys(alAt(r2, 0)), alAt(ictx, 0), nil)
-	return []any{xalXifMetaClosure(seed, self, ictx, alAt(r2, 0)), snames}
+	mods := xalXifMetaClosure(seed, self, ictx, alAt(r2, 0))
+	impls := xalSortStrList(
+		mapKeys(
+			xalXifImplNames(
+				xalXifModsMetas(xalXifSortFx(mapKeys(mods)), alAt(ictx, 0), nil),
+				alAt(ictx, 2),
+				map[any]any{},
+			),
+		),
+	)
+	return []any{
+		mods,
+		func() any { if (impls == nil) { return snames }; return xalSortStrList(append(impls, snames)) }(),
+		func() any { if (impls == nil) { return "" }; return xalXifNamesBin(impls, nil) }(),
+	}
 }
 
 // Only the `(xif-meta ...)` items module `self`'s compile receives (or "" when none), the input of interface phase 2.
@@ -12042,7 +12406,12 @@ func xalXifMetaTextFor(self int64, cbin string, pbin string, ibin string, ictx [
 
 // Interface item text for module `self` (or "" when it references no sibling interface names)
 func xalXifTextFor(self int64, cbin string, pbin string, ibin string, ictx []any) string {
-	ms := xalXifModsFor(self, cbin, pbin, ibin, ictx)
+	return xalXifTextOf(xalXifModsFor(self, cbin, pbin, ibin, ictx), cbin, ictx)
+}
+
+// Interface item text from an already computed `xal-xif-mods-for` result, so a caller that also needs its
+// impl-helper names pays for the closure once.
+func xalXifTextOf(ms []any, cbin string, ictx []any) string {
 	mods := alAt(ms, 0)
 	snames := alAt(ms, 1)
 	ustd := xalXifUstdScan(cbin, 0, alLen(cbin), alAt(ictx, 4), map[any]any{})
@@ -12796,19 +13165,21 @@ func xalPlanUserObjs(origPaths any, paths any, hashes any, sizes any, sums any, 
 		cbin := alAt(sum, 5)
 		pbin := alAt(sum, 10)
 		ibin := alAt(sum, 6)
+		xms := xalXifModsFor(idx, cbin, pbin, ibin, ictx)
+		xcbin := func() any { if (alLen(alAt(xms, 2)) == 0) { return cbin }; return alCat(cbin, alAt(xms, 2)) }()
 		extsRaw := func() any {
 			if (alLen(ibin) == 0) {
-				return xalCollectExternsBin(cbin, 0, alLen(cbin), gmap, umap, cmap, nil)
+				return xalCollectExternsBin(xcbin, 0, alLen(xcbin), gmap, umap, cmap, nil)
 			} else {
 				selfSigs := xalCollectTbinSet(alAt(sum, 4), 0, alLen(alAt(sum, 4)), map[any]any{})
-				var em0 XalUniqAnyMap = xalCollectExternsMap(cbin, 0, alLen(cbin), gmap, umap, cmap, map[any]any{})
+				var em0 XalUniqAnyMap = xalCollectExternsMap(xcbin, 0, alLen(xcbin), gmap, umap, cmap, map[any]any{})
 				em1 := xalCollectImportExterns(ibin, 0, alLen(ibin), modSigMap, selfSigs, em0)
 				return xalMapToAlist(mapKeys(em1), em1, nil)
 			}
 		}()
 		selfrec := alGet(alAt(ictx, 0), idx)
 		exts := xalSortByCarStr(xalXifDropSelf(extsRaw, xalXifSelfNames(alAt(selfrec, 2), map[any]any{}), nil))
-		extBytes := alCat(xalFormatExterns(exts), xalXifItemsWithPins(xalXifTextFor(idx, cbin, pbin, ibin, ictx), xalXifPinFor(ictx, idx)))
+		extBytes := alCat(xalFormatExterns(exts), xalXifItemsWithPins(xalXifTextOf(xms, cbin, ictx), xalXifPinFor(ictx, idx)))
 		keyParts := func() any { if (alLen(globalDeclsH16) == 0) { return []any{compilerKey, "xif5", objId, srcH16, extBytes} }; return []any{compilerKey, "xif5", objId, srcH16, extBytes, globalDeclsH16} }()
 		key16 := xalHash16Multi(keyParts)
 		rawStem := xalStripExt(xalPathBasename(origPath))
@@ -15478,6 +15849,70 @@ func xalRunSelfTestT9bTypes() any {
 			return "Self-test failed: xal-iface-header-key treated an (struct (Name !e) ...) unit as interface-free"
 		} else if ((!alTruthy(ms2)) || alEqual(ks1, ks2)) {
 			return "Self-test failed: xal-iface-header-key missed an effect-parameterized struct field change"
+		} else {
+			return xalRunSelfTestT9cTypes()
+		}
+	}
+}
+
+// Verify Wave-T9C linking support: XIF1 validation of trait/impl metadata and trait-constrained generic stubs,
+// cross-unit duplicate-impl detection that still allows one trait to be implemented for several types, and XSG8
+// scanning that keeps impl method clauses out of a unit's top-level definition table.
+func xalRunSelfTestT9cTypes() any {
+	stubCon := "(def (max-of (a Ord) (b Show) !e) ((x a) (y a) (tag b)) -> a nil)"
+	stubBad := "(def (max-of (a Ord) 5) ((x a) (y a)) -> a nil)"
+	metaTrait := "(__xa_trait_meta \"ord\" \"Ord\" \"a\" ((\"cmp\" ((\"x\" a) (\"y\" a)) i64 nil)))"
+	metaImplI64 := "(__xa_impl_meta \"ord\" \"i64\" ((\"cmp\" \"__xat_impl_ord_i64_cmp\")))"
+	metaImplStr := "(__xa_impl_meta \"ord\" \"str\" ((\"cmp\" \"__xat_impl_ord_str_cmp\")))"
+	metaTraitBad := "(__xa_trait_meta \"ord\" \"Ord\" \"a\" ())"
+	metaImplBad := "(__xa_impl_meta \"ord\" 5 ((\"cmp\" \"__xat_impl_ord_i64_cmp\")))"
+	metaTraitOld := "(__xa_trait_meta \"ord\" \"a\" ((\"cmp\" 2)))"
+	metaImplOld := "(__xa_impl_meta \"ord\" \"i64\" (\"cmp\"))"
+	metaTraitNoret := "(__xa_trait_meta \"ord\" \"Ord\" \"a\" ((\"cmp\" ((\"x\" a)) nil nil)))"
+	metaImplDotted := "(__xa_impl_meta \"ord\" \"i64\" ((\"cmp\" . \"__xat_impl_ord_i64_cmp\")))"
+	srcT9c := alCat("(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n", "(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (if (< x y) -1 1)))\n", "(def (max-of (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))\n")
+	srcT9c2 := alCat("(trait (Ord a) (cmp ((x a) (y a)) -> str))\n", "(impl (Ord i64) (def cmp ((x i64) (y i64)) -> str \"x\"))\n", "(def (max-of (a Ord)) ((x a) (y a)) -> a (if (> (len (cmp x y)) 0) x y))\n")
+	sigT9c := xalScanSigs(srcT9c)
+	dfT9c := alAt(sigT9c, 0)
+	paths := []any{"u0.aln", "u1.aln"}
+	imapDup := alPut(alPut(map[any]any{}, 0, []any{[]any{"ord"}, []any{metaTrait, metaImplI64}, nil}), 1, []any{[]any{"ord"}, []any{metaImplI64}, nil})
+	imapOk := alPut(alPut(map[any]any{}, 0, []any{[]any{"ord"}, []any{metaTrait, metaImplI64}, nil}), 1, []any{[]any{"ord"}, []any{metaImplStr}, nil})
+	xifTxt := alCat("XIF1\nT ord cmp max-of\n", "M ", metaTrait, "\n", "M ", metaImplI64, "\n", "S max-of 3 ", stubCon, "\n")
+	rec, perr := xalXifParse(xifTxt)
+	if alTruthy(perr) {
+		return alCat("Self-test failed: T9C interface parse: ", perr)
+	} else if (!(alTruthy(xalXifValidMetaP(metaTrait)) &&
+		alTruthy(xalXifValidMetaP(metaImplI64)) &&
+		alTruthy(xalXifValidStubP("max-of", stubCon)))) {
+		return "Self-test failed: XIF1 rejected a T9C trait/impl meta or trait-constrained generic stub"
+	} else if (alTruthy(xalXifValidMetaP(metaTraitBad)) ||
+		alTruthy(xalXifValidMetaP(metaImplBad)) ||
+		alTruthy(xalXifValidMetaP(metaTraitOld)) ||
+		alTruthy(xalXifValidMetaP(metaImplOld)) ||
+		alTruthy(xalXifValidMetaP(metaTraitNoret)) ||
+		alTruthy(xalXifValidMetaP(metaImplDotted))) {
+		return "Self-test failed: XIF1 accepted a malformed T9C trait/impl meta"
+	} else if alTruthy(xalXifValidStubP("max-of", stubBad)) {
+		return "Self-test failed: XIF1 accepted a constrained generic header with a non-symbol constraint entry"
+	} else if (!((xalListLen(alAt(rec, 2)) == 1) &&
+		alEqual(alAt(alHead(alAt(rec, 2)), 0), "max-of") &&
+		alEqual(alAt(alHead(alAt(rec, 2)), 2), stubCon))) {
+		return "Self-test failed: XIF1 did not round-trip the T9C trait-constrained generic stub"
+	} else if (!(alMapGetOr(dfT9c, "max-of", -1) == 2)) {
+		return "Self-test failed: XSG8 sig scan miscounted a trait-constrained generic def"
+	} else if alHas(dfT9c, "cmp") {
+		return "Self-test failed: XSG8 sig scan exported an impl method clause as a top-level definition"
+	} else if (xalXifDupCheck(0, 2, imapDup, paths, map[any]any{}) == nil) {
+		return "Self-test failed: linker accepted the same (trait, type) impl from two units"
+	} else if (!(xalXifDupCheck(0, 2, imapOk, paths, map[any]any{}) == nil)) {
+		return "Self-test failed: linker rejected one trait implemented for two different types"
+	} else {
+		k1, m1 := xalIfaceHeaderKey(srcT9c, "c1")
+		k2, m2 := xalIfaceHeaderKey(srcT9c2, "c2")
+		if (!alTruthy(m1)) {
+			return "Self-test failed: xal-iface-header-key treated a (trait ...) unit as interface-free"
+		} else if ((!alTruthy(m2)) || alEqual(k1, k2)) {
+			return "Self-test failed: xal-iface-header-key missed a trait method signature change"
 		} else {
 			return nil
 		}
@@ -18917,6 +19352,73 @@ func xalStXifResolution(comp string) any {
 	)
 }
 
+// Wave-T9C across real units: a unit declaring `(trait ...)` and `(impl ...)` publishes `__xa_trait_meta` and
+// `__xa_impl_meta` in its XIF1 interface, so a sibling that declares neither resolves trait-method calls and
+// constrained generics against it and links and runs; whole-program impl coherence rejects one `(trait, type)`
+// implemented by two units, while the same trait implemented for two types stays legal.
+// !caps: (!io !fs !exec !actors !try)
+func xalStXifT9cCrossUnit(comp string) any {
+	traitU := "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n"
+	implI64 := "(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n"
+	implStr := "(impl (Ord str) (def cmp ((x str) (y str)) -> i64 (- (len x) (len y))))\n"
+	return alOr(
+		xalStXifBuild(
+			comp,
+			"cross-unit trait call and constrained generic",
+			[]any{
+				alCat(traitU, implI64),
+				alCat("(def (mx (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))\n", "(def main () -> (list i64) (list (cmp 9 2) (mx 3 8)))\n"),
+			},
+			"(7 8)",
+			nil,
+		),
+		func() any {
+			return alOr(
+				xalStXifBuild(
+					comp,
+					"cross-unit effect-polymorphic constrained generic",
+					[]any{
+						alCat(traitU, implI64),
+						alCat("(def (mx (a Ord) !e) ((x a) (y a)) -> a !e (if (> (cmp x y) 0) x y))\n", "(def main () -> i64 (mx 7 3))\n"),
+					},
+					"7",
+					nil,
+				),
+				func() any {
+					return alOr(
+						xalStXifBuild(
+							comp,
+							"one trait implemented for two types across units",
+							[]any{
+								traitU,
+								implI64,
+								implStr,
+								"(def main () -> (list i64) (list (cmp 9 2) (cmp \"abc\" \"d\")))\n",
+							},
+							"(7 2)",
+							nil,
+						),
+						func() any {
+							return xalStXifBuild(
+								comp,
+								"duplicate cross-unit impl rejected",
+								[]any{
+									traitU,
+									"(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 111))\n",
+									"(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 999))\n",
+									"(def main () -> i64 (cmp 1 2))\n",
+								},
+								"duplicate impl of trait",
+								true,
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
 // Whole-program ADT tag bases across units on x86-64 AIR and aarch64-linux (run under `qemu`, built only when ""):
 // taa/tguh share hash slot 23117, tab/tgui slot 23118 and tac slot 23119, so later units' isolated bases are pinned to
 // the whole-program ones and sibling metas must carry the pinned bases when a pinned unit is refined or compiled.
@@ -19397,11 +19899,11 @@ func xalRunSelfTestAll(comp string) (any, any) {
 			return alCat("Compiler not found: ", comp)
 		} else if ((!(alEqual(comp, ""))) || alTruthy(xalStatQuiet("build/alien-compiler"))) {
 			c := func() any { if alEqual(comp, "") { return "build/alien-compiler" }; return comp }()
-			err := xalStXifResolution(c)
+			err := alOr(xalStXifResolution(c), func() any { return xalStXifT9cCrossUnit(c) })
 			if alTruthy(err) {
 				return err
 			} else {
-				_p := print("[PASS] XIF field resolution, Wave-2 aliases, reserved names and untyped cross-unit values (x86-64 AIR)")
+				_p := print("[PASS] XIF field resolution, Wave-2 aliases, reserved names, untyped cross-unit values and Wave-T9C cross-unit traits/impl coherence (x86-64 AIR)")
 				qemu := xalStFindQemu()
 				aerr := xalStXifAdtBases(c, qemu)
 				if alTruthy(aerr) {
