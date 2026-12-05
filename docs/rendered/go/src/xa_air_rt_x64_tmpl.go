@@ -971,12 +971,12 @@ func xaAirM4bModUsesJitP(lmod any, bclos any) any {
 	)
 }
 
-// Keep the original CLI and worker implementations when just the unavailable xa-jit-call path is
-// linked: --jit-aln must still report the no-compiler diagnostic and sandbox-worker retain its ABI.
+// Preserve the no-compiler --jit-aln diagnostic for a binary that refers to xa-jit-call but cannot host JIT.
+// A plain call cannot launch an isolated worker; the actual isolated builtin roots its worker separately.
 func xaAirM4bUnbackedJitRoots(refs any, bclos any, roots any) any {
 	if (alTruthy(xaAirRtM4bStrInP("rt_b_xa_jit_call", refs)) ||
 		alTruthy(xaAirRtM4bStrInP("rt_clo_xa_jit_call", bclos))) {
-		return alCons("rt_sandbox_worker_main", alCons("rt_w2s_jit_cli_exec", alCons("rt_w2s_jit_cli_cleanup", roots)))
+		return alCons("rt_w2s_jit_cli_exec", alCons("rt_w2s_jit_cli_cleanup", roots))
 	} else {
 		return roots
 	}

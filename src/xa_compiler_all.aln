@@ -84203,11 +84203,11 @@
       (xa-air-m4b-any-full-runtime-ref-p (xa-air-rt-shake-scan-mod-fns (xa-air-mod-funcs lmod) nil))
       (xa-air-m4b-any-full-runtime-ref-p bclos)))
 
-;; Keep the original CLI and worker implementations when just the unavailable xa-jit-call path is
-;; linked: --jit-aln must still report the no-compiler diagnostic and sandbox-worker retain its ABI.
+;; Preserve the no-compiler --jit-aln diagnostic for a binary that refers to xa-jit-call but cannot host JIT.
+;; A plain call cannot launch an isolated worker; the actual isolated builtin roots its worker separately.
 (def xa-air-m4b-unbacked-jit-roots (refs bclos roots)
   (if (or (xa-air-rt-m4b-str-in-p "rt_b_xa_jit_call" refs) (xa-air-rt-m4b-str-in-p "rt_clo_xa_jit_call" bclos))
-    (cons "rt_sandbox_worker_main" (cons "rt_w2s_jit_cli_exec" (cons "rt_w2s_jit_cli_cleanup" roots)))
+    (cons "rt_w2s_jit_cli_exec" (cons "rt_w2s_jit_cli_cleanup" roots))
     roots))
 
 ;;; xa_air_rt_x64_tmpl_core.aln -- Generated x86-64 template shard for the core runtime (src/xa_air_rt.aln)
@@ -204448,8 +204448,70 @@ JE U2 ^ !JE0 xA8w
       (xa-asm b1 (quad-data 0))
       (xa-emit-data-prof-loop (xa-cmod-xcmfunord mod) mod b1))))
 
-;; Assemble the entire user `.data` IR section: GC-root global ranges, strings, jump tables, closures, exports, and prof table.
-(def xa-build-user-data (mod)
+;; Read whole literal qword records; a relocation or any other directive ends the run.
+(def xa-air-pool-qwords (xs words)
+  (if (and (pairp xs) (eq (caar xs) 46) (numberp (cadr (car xs))))
+    (xa-air-pool-qwords (cdr xs) (cons (cadr (car xs)) words))
+    (cons words xs)))
+
+;; Compare full payloads after the first-word lookup: distinct tables can share the same first word.
+(def xa-air-pool-qwords-find (words bucket)
+  (cond
+    ((null bucket) nil)
+    ((equal words (caar bucket)) (cdar bucket))
+    (t (xa-air-pool-qwords-find words (cdr bucket)))))
+
+;; Move one already-validated literal run onto the reversed output.
+(def xa-air-pool-qwords-copy (xs end acc)
+  (if (eq xs end)
+    acc
+    (xa-air-pool-qwords-copy (cdr xs) end (cons (car xs) acc))))
+
+;; Pool large backend-generated numeric constants, leaving addresses, strings, boxed data and mutable globals alone.
+;; Both native backends emit an align8/xb*_dr_ label/qword run for an address of an immutable raw data literal.
+(def xa-air-pool-raw-data-loop (xs table aliases acc)
+  (if (null xs)
+    (cons aliases acc)
+    (let* ((f (car xs))
+           (lab (cadr xs))
+           (nm (if (eq (car lab) 0) (cadr lab) nil))
+           (body (cddr xs)))
+      (if (and (eq (car f) 50) (stringp nm)
+               (or (string-eq-at nm 0 "xbx_dr_") (string-eq-at nm 0 "xba_dr_"))
+               (eq (caar body) 46))
+        (let* ((run (xa-air-pool-qwords body nil))
+               (words (car run))
+               (rest (cdr run))
+               (acc1 (cons lab (cons f acc))))
+          (if (and (fx>= (xa-list-len words) 16)
+                   (or (null rest) (eq (caar rest) 50) (eq (caar rest) 0)))
+            (let* ((key (cadr (car body)))
+                   (bucket (get table key))
+                   (canon (xa-air-pool-qwords-find words bucket)))
+              (if (null canon)
+                (xa-air-pool-raw-data-loop rest (put table key (cons (cons words nm) bucket)) aliases
+                  (xa-air-pool-qwords-copy body rest acc1))
+                (xa-air-pool-raw-data-loop rest table (put aliases canon (cons lab (get aliases canon))) (cons f acc))))
+            (xa-air-pool-raw-data-loop rest table aliases (xa-air-pool-qwords-copy body rest acc1))))
+        (xa-air-pool-raw-data-loop (cdr xs) table aliases (cons f acc))))))
+
+;; Bind every original relocation target at its canonical payload. Put aliases before the canonical label so the
+;; canonical symbol still spans the full record in object symbol tables.
+(def xa-air-pool-raw-data-aliases (xs aliases acc)
+  (if (null xs)
+    acc
+    (let* ((f (car xs))
+           (more (if (eq (car f) 0) (get aliases (cadr f)) nil)))
+      (xa-air-pool-raw-data-aliases (cdr xs) aliases (xa-rev-prepend more (cons f acc))))))
+
+;; Convert reversed data IR to forward order, sharing raw runtime constants without changing code or relocations.
+(def xa-air-pool-raw-data (xs)
+  (let* ((r (xa-air-pool-raw-data-loop (reverse xs) (map) (map) nil))
+         (aliases (car r)))
+    (if (fx= (map-len aliases) 0) (reverse xs) (xa-air-pool-raw-data-aliases (cdr r) aliases nil))))
+
+;; Assemble user data, optionally pooling native AOT runtime constants before relocation layout.
+(def xa-build-user-data-opts (mod pool-p)
   (let* ((rbigs (reverse (xa-cmod-xcmbigord mod)))
          (rsyms (reverse (xa-cmod-xcmsymord mod)))
          (d0 (xa-asm nil (label "xa_user_globals_start")))
@@ -204465,7 +204527,9 @@ JE U2 ^ !JE0 xA8w
          (d6 (xa-emit-data-symstrs rsyms mod d5))
          (d7 (xa-emit-data-bigstrs rbigs mod d6))
          (d8 (xa-emit-data-strs (reverse (xa-cmod-xcmstrord mod)) mod d7))
-         (d8b (xa-rev-prepend (reverse (xa-cmod-xcmdata mod)) d8))
+         (d8b (xa-rev-prepend
+                (if pool-p (xa-air-pool-raw-data (xa-cmod-xcmdata mod)) (reverse (xa-cmod-xcmdata mod)))
+                d8))
          (d9 (xa-emit-data-fnclos (xa-cmod-xcmfunord mod) mod d8b))
          (d10 (xa-asm d9 (label "xa_exports_table")))
          (expnames (xa-export-names-for mod)))
@@ -204477,6 +204541,14 @@ JE U2 ^ !JE0 xA8w
       xa-emit-exports-term-onto
       (xa-emit-data-prof-table mod)
       reverse)))
+
+;; Preserve the original data layout for JIT and other emitters not using the portable AOT constant pool.
+(def xa-build-user-data (mod)
+  (xa-build-user-data-opts mod nil))
+
+;; Select pooling only for native AOT finalization; code and labels have all been collected at this point.
+(def xa-build-user-data-pooled (mod)
+  (xa-build-user-data-opts mod t))
 
 ;; Run either `-O2` or standard `-O1` IR peephole optimization on a function's instruction list.
 (def xa-peephole-for-mod (insts mod)
@@ -211645,6 +211717,20 @@ JE U2 ^ !JE0 xA8w
             (v (cdr (cdr (cdr mod)))))
         (xa-cmod-with-v mod (put v 1 kept))))))
 
+;; Root user exports and implicit trait dispatch, but not compiler-injected stdlib helpers merely because
+;; their definitions are public. A user override of a public stdlib name remains a normal export.
+(def xa-air-shake-pub-roots (names locals st acc)
+  (if (null names)
+    (reverse acc)
+    (let* ((nm (car names))
+           (local-p (xa-sb-get-val nm locals))
+           (keep (or (xa-trm-impl-fn-p nm)
+                     (and (null local-p)
+                          (or (not (xa-air-embedded-std-fn-p nm locals))
+                              (and (xa-pub-std-name-p nm)
+                                   (xa-sb-get-val (cat " ?user_std:" nm) st)))))))
+      (xa-air-shake-pub-roots (cdr names) locals st (if keep (cons nm acc) acc)))))
+
 ;; Tree-shake a scanned module for AIR compilation, retaining user roots (or explicit exports) plus required
 ;; stdlib hook roots, and every lowered Wave-T9C impl method the unit defines.
 (def xa-air-shake-mod (mod force std-roots keep-all-std-p)
@@ -211659,19 +211745,24 @@ JE U2 ^ !JE0 xA8w
         (cond
           ((and (null exps) (null force))
            (xa-shake-mod-finish mod1 (xa-air-collect-user-roots (xa-cmod-xcmfunord mod1) (xa-cmod-xcmlocals mod1) nil) r0))
-          ((null exps) (xa-shake-mod-finish mod1 (xa-trm-pub-impl-roots mod1) r0))
+          ((null exps)
+           (let* ((tt (xa-cmod-typtbl mod1))
+                  (st (if (null tt) nil (cadr tt)))
+                  (pubs (xa-air-shake-pub-roots (xa-cmod-xcmfunord mod1) (xa-cmod-xcmlocals mod1) st nil)))
+             (xa-shake-mod-finish mod1 pubs r0)))
           (t (xa-shake-mod-finish mod1 exps r0)))))))
 
-;; Collect, in source order, the user (non-embedded-stdlib) functions of `names` missing from `kept`, the
-;; order-preserving subsequence of `names` that tree-shaking retained.
-(def xa-air-dropped-user-fns (names kept locals acc)
+;; Collect, in source order, user functions missing from the retained subsequence. A user override of a
+;; prelude name is still user code and must go through the same dead-definition checking.
+(def xa-air-dropped-user-fns (names kept locals st acc)
   (cond
     ((null names) (reverse acc))
     ((and (pairp kept) (equal (car names) (car kept)))
-     (xa-air-dropped-user-fns (cdr names) (cdr kept) locals acc))
-    ((xa-air-embedded-std-fn-p (car names) locals)
-     (xa-air-dropped-user-fns (cdr names) kept locals acc))
-    (t (xa-air-dropped-user-fns (cdr names) kept locals (cons (car names) acc)))))
+     (xa-air-dropped-user-fns (cdr names) (cdr kept) locals st acc))
+    ((and (xa-air-embedded-std-fn-p (car names) locals)
+          (not (xa-sb-get-val (cat " ?user_std:" (car names)) st)))
+     (xa-air-dropped-user-fns (cdr names) kept locals st acc))
+    (t (xa-air-dropped-user-fns (cdr names) kept locals st (cons (car names) acc)))))
 
 ;; Check user defs the reachability shake dropped (`-O1` name/arity checks, static types, `--strict-types`) like
 ;; `--no-shake` and `--jit-aln`; an explicit `(export ...)` list drops unexported defs in every mode, so it is skipped.
@@ -211680,7 +211771,9 @@ JE U2 ^ !JE0 xA8w
         (kept (xa-cmod-xcmfunord mod1s)))
     (if (or (eq names kept) (not (null (xa-cmod-xcmexports mod1u))))
       t
-      (let ((dead (xa-air-dropped-user-fns names kept (xa-cmod-xcmlocals mod1u) nil)))
+      (let* ((tt (xa-cmod-typtbl mod1u))
+             (st (if (null tt) nil (cadr tt)))
+             (dead (xa-air-dropped-user-fns names kept (xa-cmod-xcmlocals mod1u) st nil)))
         (if (null dead)
           t
           (let* ((_pre (xa-o2-pre-check-defuns-with dead (xa-cmod-xcmfuns mod1u) (xa-cmod-xcmglobs mod1u) nil (map)))
@@ -211747,7 +211840,9 @@ JE U2 ^ !JE0 xA8w
                          (not (null tfn))
                          (not (fx= (fxand hmask 96) 0))))
          (pforms (xa-prep-forms-opts uforms need-embed allow-stash))
-         (std-roots0 (xa-air-std-roots no-std-hooks-p hmask tfn))
+         ;; The portable runtime implements the other hooks itself. Let source reachability select just the
+         ;; referenced prelude helpers instead of rooting the entire public prelude on any stdlib reference.
+         (std-roots0 (xa-air-std-roots no-std-hooks-p (if (and shk no-std-hooks-p) 0 hmask) tfn))
          (std-roots (if needs-plp (cons "xa-std-proper-list-p" std-roots0) std-roots0))
          (mod0a (xa-cmod-new))
          (xcmo2 (if (or o2 (not (null cflags))) (list o2 nil nil cflags) nil))
@@ -213209,8 +213304,8 @@ JE U2 ^ !JE0 xA8w
     (xa-append-fast (xa-air-m4b-rt-data-pal) (reverse (xa-air-m4b-data-z "rt_pal_futex_table" 8192 (xa-asm nil (align8)))))
     (xa-air-m4b-rt-data-pal)))
 
-;; Emit the M4b `_start` entry: pre-scan GC/worker flags, mmap TC+nursery, detect CPU features, run init, dispatch `xa-cli-main` or `--call`.
-(def xa-air-m4b-tramp-start-ir (acc)
+;; Set up the native thread/heap and find xa-cli-main in the finished export table.
+(def xa-air-m4b-tramp-start-prefix-ir (acc)
   (xa-asm acc
     (label "_start")
     (mov-rm 7 4 0)
@@ -213382,8 +213477,11 @@ JE U2 ^ !JE0 xA8w
     (lea-rip 7 "xa_exports_table")
     (lea-rip 6 "m4b_cstr_xa_cli_main")
     (call "rt_find_export")
-    (cmp-ri 0 0)
-    (jcc "e" ".Lm4b_nocli")
+    (cmp-ri 0 0)))
+
+;; Call the custom CLI and preserve its exit status, profiling and GC-stat epilogue.
+(def xa-air-m4b-tramp-start-custom-ir (acc)
+  (xa-asm acc
     (mov-rr 7 0)
     (mov-ri 6 0)
     (mov-rr 2 4)
@@ -213407,7 +213505,11 @@ JE U2 ^ !JE0 xA8w
     (jcc "ne" ".Lm4b_do_exit")
     (mov-rr 7 14)
     (sar-ri 7 3)
-    (jmp ".Lm4b_do_exit")
+    (jmp ".Lm4b_do_exit")))
+
+;; Validate generic runtime flags and dispatch --call, --jit-aln, the REPL or compile daemon.
+(def xa-air-m4b-tramp-start-generic-ir (acc)
+  (xa-asm acc
     (label ".Lm4b_nocli")
     (call "rt_cli_validate_flags")
     (call "m4b_run_cli_call")
@@ -213422,7 +213524,11 @@ JE U2 ^ !JE0 xA8w
     (mov-rrip 0 "m4b_opt_gcstats")
     (cmp-ri 0 0)
     (jcc "e" ".Lm4b_exit0")
-    (call "m4b_print_gc_stats")
+    (call "m4b_print_gc_stats")))
+
+;; Terminate with the selected status, or report startup heap mapping failure.
+(def xa-air-m4b-tramp-start-exit-ir (acc)
+  (xa-asm acc
     (label ".Lm4b_exit0")
     (mov-ri 7 0)
     (label ".Lm4b_do_exit")
@@ -215272,17 +215378,24 @@ JE U2 ^ !JE0 xA8w
     (label ".Lm4b_shani_ret")
     (ret)))
 
-;; Concatenate all seven M4b x86-64 assembly trampoline blocks into a single forward IR list.
+;; Assemble the startup path, leaving out the generic dispatcher only for a proven custom CLI export.
+(def xa-air-m4b-trampoline-ir-opts (cli-main-p)
+  (let* ((a0 (xa-air-m4b-tramp-start-prefix-ir nil))
+         (a1 (xa-asm a0 (jcc "e" (if cli-main-p ".Lm4b_exit0" ".Lm4b_nocli"))))
+         (a2 (xa-air-m4b-tramp-start-custom-ir a1))
+         (a3 (if cli-main-p a2 (xa-air-m4b-tramp-start-generic-ir a2)))
+         (a4 (xa-air-m4b-tramp-cli-helpers-ir (xa-air-m4b-tramp-start-exit-ir a3)))
+         (a5 (if cli-main-p a4 (xa-air-m4b-tramp-cli-call-ir a4))))
+    (reverse
+      (->> a5
+        xa-air-m4b-tramp-clo-ir
+        xa-air-m4b-tramp-try-unwind-ir
+        xa-air-m4b-tramp-par-sb-ir
+        xa-air-m4b-tramp-shani-ir))))
+
+;; General-purpose trampoline layout used by JIT hosts and by template/self-test tooling.
 (def xa-air-m4b-trampoline-ir ()
-  (reverse
-    (->> nil
-      xa-air-m4b-tramp-start-ir
-      xa-air-m4b-tramp-cli-helpers-ir
-      xa-air-m4b-tramp-cli-call-ir
-      xa-air-m4b-tramp-clo-ir
-      xa-air-m4b-tramp-try-unwind-ir
-      xa-air-m4b-tramp-par-sb-ir
-      xa-air-m4b-tramp-shani-ir)))
+  (xa-air-m4b-trampoline-ir-opts nil))
 
 ;;; ============================================================================
 ;;; Lazily fixed static quote images (M4b x86-64 par-fused builds)
@@ -215680,11 +215793,10 @@ JE U2 ^ !JE0 xA8w
              (sst2 (xa-stream-add-ir (xa-qs-routines-ir) 4194304 (cdr ipr))))
         (cons (cons (car ipr) sst2) (xa-qs-data (at ir 0) (reverse (at st1 2)) qmod1))))))
 
-;; `xa-build-user-data` followed by the static image records `qsd` (nil when the module has none).
+;; Build pooled AOT data, then append the separately laid-out static quote images when present.
 (def xa-air-m4b-user-data-qs (mod qsd)
-  (if (null qsd)
-    (xa-build-user-data mod)
-    (xa-append-fast (xa-build-user-data mod) qsd)))
+  (let ((data (xa-build-user-data-pooled mod)))
+    (if (null qsd) data (xa-append-fast data qsd))))
 
 ;; Compile `xa_init_program` for M4b ELF binaries, honoring `rt_opt_sbworker` skip and 16-byte stack alignment.
 (def xa-air-m4b-compile-init-program (cmod top-fn sst)
@@ -215771,20 +215883,33 @@ JE U2 ^ !JE0 xA8w
         "rt_err_type" "rt_err_i64_val" "rt_err_catch_depth" "rt_fatal_str" "rt_b_vec"
         "rt_arena_unwind_to" "rt_arena_unwind_to_depth" "rt_sigaction_ign_pipe" "rt_init_main_stk"
         "rt_w1s_init_heap"
-        "rt_freeze_const_globals" "rt_find_export" "rt_b_format_sexp"
-        "rt_write_cstr" "rt_write_all" "rt_b_string_to_number"
-        "rt_b_number_to_string" "rt_w1s_str_from_cstr" "rt_b_cons"
-        "rt_b_reverse" "rt_b_parse_lisp" "rt_cli_args_list" "rt_b_car" "rt_apply_list"
-        "rt_cstr_to_num" "rt_w2s_cstr_len" "rt_prim_oob"
-        "rt_sb_stack_err" "rt_alloc" "rt_alloc_slow" "rt_rem_slot" "rt_w2p_alloc_vec_nil"
-        "rt_cli_file_arg" "rt_cli_aln_file_arg" "rt_cli_aln_manifest"
-        "rt_cli_env_telemetry" "rt_cli_validate_flags"
-        "rt_cli_run_repl" "rt_cli_run_comp_daemon"
-        "rt_cli_emit_result" "rt_print_profile"))
+        "rt_freeze_const_globals" "rt_find_export" "rt_write_cstr" "rt_write_all"
+        "rt_w1s_str_from_cstr" "rt_b_cons" "rt_b_reverse"
+        ;; The runtime itself can add f64 quote slots during codegen, after the reachability walk.
+        "rt_cstr_to_num" "rt_b_f64" "rt_prim_oob" "rt_sb_stack_err" "rt_alloc" "rt_alloc_slow" "rt_rem_slot"
+        "rt_w2p_alloc_vec_nil" "rt_cli_env_telemetry" "rt_print_profile"))
+
+;; Runtime calls only the generic startup dispatcher emits; an exported xa-cli-main already owns argument handling.
+(def xa-air-m4b-generic-cli-roots ()
+  (list "rt_b_format_sexp" "rt_b_string_to_number" "rt_b_number_to_string"
+        "rt_b_parse_lisp" "rt_cli_args_list" "rt_b_car" "rt_apply_list" "rt_w2s_cstr_len"
+        "rt_cli_file_arg" "rt_cli_aln_file_arg" "rt_cli_aln_manifest" "rt_cli_validate_flags"
+        "rt_cli_run_repl" "rt_cli_run_comp_daemon" "rt_cli_emit_result"))
+
+;; Prove the startup lookup succeeds using the same export rules as xa-build-user-data, not mere name presence.
+(def xa-air-m4b-main-export-p (cmod)
+  (let ((nm "xa-cli-main"))
+    (and (xa-sb-has-p nm (xa-cmod-xcmfuns cmod))
+         (xa-str-in-list-p nm (xa-cmod-xcmfunord cmod))
+         (let ((exps (xa-cmod-xcmexports cmod)))
+           (if (null exps)
+             (null (xa-sb-get-val nm (xa-cmod-xcmlocals cmod)))
+             (xa-str-in-list-p nm exps))))))
 
 ;; Build the set of runtime functions directly called by M4b trampolines, quote/bignum init, and builtin closures for RT tree-shaking.
 (def xa-air-m4b-extra-roots-opts (cmod bclo-refs bclo-tbl uses-jit-p)
-  (let* ((r0a (xa-air-m4b-static-rt-roots))
+  (let* ((base (xa-air-m4b-static-rt-roots))
+         (r0a (if (xa-air-m4b-main-export-p cmod) base (xa-rev-prepend (xa-air-m4b-generic-cli-roots) base)))
          (r0 (if uses-jit-p
                (cons "rt_sandbox_worker_main"
                  (cons "rt_w2s_jit_cli_exec"
@@ -216425,7 +216550,9 @@ JE U2 ^ !JE0 xA8w
            (extra-roots (if has-quos-p
                           (cons "rt_b_cons" (cons "rt_b_map_from_pairs" (cons "rt_b_f64" (cons "rt_cstr_to_num" er0))))
                           er0))
-           (roots (xa-air-m4b-unbacked-jit-roots u-refs bclo-refs0 extra-roots))
+           (roots (if (xa-air-m4b-main-export-p cmod0b)
+                    extra-roots
+                    (xa-air-m4b-unbacked-jit-roots u-refs bclo-refs0 extra-roots)))
            (fast (if (or (null index) (xa-cmod-sandbox-p cmod0b))
                    nil
                    (xa-air-m4b-select-rt-tmpl index u-refs roots bclo-tbl prep))))
@@ -216493,9 +216620,10 @@ JE U2 ^ !JE0 xA8w
          (rt-data (nth 0 raw))
          (rt-rforms (nth 1 raw))
          (rt-fn-lbl-map (nth 3 raw))
-         (sst1a (if (and (not (null prep)) (not jit-note-p))
+         (cli-main-p (and (not uses-jit-p) (xa-air-m4b-main-export-p cmod0b)))
+         (sst1a (if (and (not (null prep)) (not jit-note-p) (equal cli-main-p (at prep 6)))
                   (at prep 0)
-                  (xa-stream-add-ir (xa-air-m4b-trampoline-ir) 4194304
+                  (xa-stream-add-ir (xa-air-m4b-trampoline-ir-opts cli-main-p) 4194304
                     (xa-stream-new (if jit-note-p (xa-elf-air-jit-code-off) 176) nil))))
          (sst1 (if uses-jit-p
                  (xa-stream-add-ir (xa-air-m4b-jit-compat-ir) 4194304 sst1a)
@@ -216948,8 +217076,8 @@ JE U2 ^ !JE0 xA8w
 ;; after the wave: the trampoline stream at the static code offset, the parsed non-PAL portable data records with their
 ;; builtin closures, the builtin closures of a module's data and quotes and of AIR data, the template index and the
 ;; template reachability closure of the roots every static ELF keeps (nil without complete templates). Transferring
-;; them back costs the main thread far less than building them. `task` is (cmodp-or-nil ir-data-or-nil).
-;; Returns #(trampoline-sst data-items cmod-bclos data-bclos visited index).
+;; them back costs the main thread far less than building them. `task` is (cmodp-or-nil ir-data-or-nil cli-main-p).
+;; Returns #(trampoline-sst data-items cmod-bclos data-bclos visited index cli-main-p).
 (def xa-air-m4b-rt-prep (task)
   (xa-air-m4b-rt-prep-index task (xa-comp-tmpl-index (xa-air-m4b-tmpl-texts))))
 
@@ -216957,10 +217085,11 @@ JE U2 ^ !JE0 xA8w
 (def xa-air-m4b-rt-prep-index (task index)
   (let* ((cmodp (nth 0 task))
          (md (nth 1 task))
+         (cli-main-p (nth 2 task))
          (bclo-tbl (xa-air-rt-bclo-table))
          (pal (xa-air-rt-pal-data))
          (li (xa-air-m4b-tmpl-link-info index 0 nil (map))))
-    (vec (xa-stream-add-ir (xa-air-m4b-trampoline-ir) 4194304 (xa-stream-new 176 nil))
+    (vec (xa-stream-add-ir (xa-air-m4b-trampoline-ir-opts cli-main-p) 4194304 (xa-stream-new 176 nil))
          (xa-air-rt-static-data-items (xa-air-rt-full-data-forms-pal pal) (xa-air-m4b-static-pal-labels pal) bclo-tbl nil)
          (if (null cmodp) nil (xa-air-rt-collect-bclo-refs nil cmodp))
          (if (null md) nil (reverse (cdr (xa-air-rt-scan-sexp-bclos md bclo-tbl (map) nil))))
@@ -216969,7 +217098,7 @@ JE U2 ^ !JE0 xA8w
            (xa-air-m4b-tmpl-reach
              (xa-air-m4b-tmpl-err-roots (car li) (xa-rev-prepend (xa-air-rt-shake-core-roots) (xa-air-m4b-static-rt-roots)))
              (map) (at index 3) (cdr li) bclo-tbl index))
-         index)))
+         index cli-main-p)))
 
 ;; The PAL-only data labels a static x86-64 ELF drops unconditionally (keeping `rt_d_ffi_*` gated by `rt_ffi_trap_msg`).
 (def xa-air-m4b-static-pal-labels (pal)
@@ -217091,7 +217220,7 @@ JE U2 ^ !JE0 xA8w
                             (xa-append-fast u-tasks
                               (list (list (+ id0 (* (+ k-user 1) 10000000)) top-hfns cmodw data-kinds fn-lbl-map data-map top-fn wopts)))
                             u-tasks)))
-             (wave (xa-air-m4b-pmap-fused all-tasks 'hfn chk (list nil mod-data)))
+             (wave (xa-air-m4b-pmap-fused all-tasks 'hfn chk (list nil mod-data (xa-air-m4b-main-export-p cmodp))))
              (raw-vec (car wave))
              (prep (cdr wave))
              (top-raw (if has-top (at raw-vec k-user) nil))
@@ -217240,7 +217369,7 @@ JE U2 ^ !JE0 xA8w
                                       (list (list k-user (+ id0 (* (+ k-user 1) 10000000)) (* (+ k-user 1) 1000000)
                                                   top-defs cmodw fn-sigs fn-lbl-map0 top-fn wopts)))
                                     u-tasks)))
-                     (wave (xa-air-m4b-pmap-fused all-tasks 'def chk (list cmodp nil)))
+                     (wave (xa-air-m4b-pmap-fused all-tasks 'def chk (list cmodp nil (xa-air-m4b-main-export-p cmodp))))
                      (raw-vec (car wave))
                      (prep (cdr wave))
                      (top-raw (if has-top (at raw-vec k-user) nil))
@@ -217333,7 +217462,7 @@ JE U2 ^ !JE0 xA8w
                         bclo-refs
                         (xa-air-m4b-merge-bclos bclo-refs (xa-air-rt-collect-bclo-refs nil modf))))
          (rtdata (xa-air-m4b-rt-data-opts bclo-refs-f jit-syms))
-         (udata (xa-build-user-data modf)))
+         (udata (xa-build-user-data-pooled modf)))
     (xa-stream-finish-elf-opts sstf rtdata udata 0 (if jit-note-p (cat "M4B_X64_" "JIT_V01") nil))))
 
 ;; Default-option M4b build (no profiling, contracts, or tracing).
@@ -217439,7 +217568,7 @@ JE U2 ^ !JE0 xA8w
          (needs-plp (xa-air-rest-apply-plp-p uforms))
          (need-embed (or has-user-std needs-plp (not (fx= (fxand hmask 96) 0))))
          (pforms (xa-prep-forms-opts uforms need-embed nil))
-         (std-roots0a (xa-air-std-roots t hmask nil))
+         (std-roots0a (xa-air-std-roots t (if shk 0 hmask) nil))
          (std-roots0 (if needs-plp (cons "xa-std-proper-list-p" std-roots0a) std-roots0a))
          (mod0a (xa-cmod-new))
          (xcmo2 (list o2 nil nil cflags))
@@ -217477,7 +217606,7 @@ JE U2 ^ !JE0 xA8w
                      "rt_pal_init_fsgsbase" "rt_pal_mmap_anon_raw" "rt_pal_munmap_raw"
                      "rt_pal_stack_limit_raw" "rt_pal_futex_table_init"
                      "rt_pal_futex_table_destroy" "rt_pal_exit"))
-         (ffi-roots (if (or lib-p has-ffi-p)
+         (ffi-roots (if has-ffi-p
                       (list "rt_ffi_i64_to_val" "rt_ffi_u64_to_val"
                             "rt_ffi_val_to_i64" "rt_ffi_val_to_u64"
                             "rt_ffi_val_to_i32" "rt_ffi_val_to_u32"
@@ -217490,7 +217619,8 @@ JE U2 ^ !JE0 xA8w
          (mode-roots (if lib-p
                        (list "rt_lib_init" "rt_lib_attach_tc" "rt_lib_thread_detach"
                              "rt_lib_shutdown" "rt_lib_last_error"
-                             "rt_lib_init_globals_on_tc" "rt_lib_tc_destroy")
+                             "rt_lib_init_globals_on_tc" "rt_lib_tc_destroy"
+                             "rt_ffi_cleanup_unwind" "rt_ffi_set_last_err_val")
                        (list "rt_init_main_tc"))))
     (xa-append-fast bclo-flbls (xa-append-fast mode-roots (xa-append-fast ffi-roots base)))))
 
@@ -217877,7 +218007,8 @@ JE U2 ^ !JE0 xA8w
          (bclo-refs1 (xa-air-m4b-merge-bclos bclo-refs0 (xa-air-rt-collect-bclo-refs rt-mod cmod0)))
          (rt-mod-data (xa-air-mod-data rt-mod))
          (rt-dm (xa-air-build-data-map-loop rt-mod-data (map)))
-         (cmod1 (xa-air-preintern-data-loop rt-mod-data cmod0))
+         ;; Object codegen threads one cmod through all functions, so intern only literals it actually emits.
+         (cmod1 cmod0)
          (ur (xa-obj-x64-compile-fns-td (xa-air-mod-funcs lmod) fn-lbl-map data-map cmod1 ra-tgt tgt-desc nil))
          (cmod2 (car ur))
          (u-irs (cdr ur))
@@ -217913,7 +218044,7 @@ JE U2 ^ !JE0 xA8w
                      nil))
          (rt-split (xa-rt-bss-split (xa-append-fast (xa-air-m4b-rt-data-opts bclo-refs nil) (xa-air-m4b-rt-data-pal-for tgt-desc)) 0 49))
          (rt-bss-labels (cddr rt-split))
-         (udata0 (xa-build-user-data modf))
+         (udata0 (xa-build-user-data-pooled modf))
          (udata (if sa-slots-p (xa-append-fast udata0 (xa-obj-x64-sa-anchor-data)) udata0))
          (ncode (xa-norm-insts code-all))
          (ndata (xa-norm-insts (xa-append-fast (car rt-split) udata)))
@@ -217977,7 +218108,9 @@ JE U2 ^ !JE0 xA8w
          (bclo-flbls (xa-be-a64-collect-bclo-flbls bclo-refs0 bclo-tbl nil))
          (cbs (xa-ffi-collect-callbacks cmod0))
          (has-ffi (or (not (null exps)) (not (null exts)) (not (null cbs))))
-         (uses-jit-p (xa-air-rt-mod-uses-jit-p lmod))
+         ;; As on x86-64, bare xa-jit-call checks for the compiler export before using any host symbols.
+         ;; Keep the full symbol table for actual hosts, including first-class sandbox builtin references.
+         (uses-jit-p (xa-air-m4b-mod-uses-jit-p lmod bclo-refs0))
          (extra-roots (xa-obj-a64-jit-roots uses-jit-p
                         (xa-obj-a64-darwin-main-roots apple-p lib-p (xa-obj-rt-roots-for cmod0 lib-p has-ffi bclo-flbls))))
          (rt-pr (xa-air-rt-shaken-mod-and-lbl-map-opts tgt-desc lmod extra-roots nil))
@@ -217986,7 +218119,8 @@ JE U2 ^ !JE0 xA8w
          (bclo-refs1 (xa-be-a64-merge-bclos bclo-refs0 (xa-air-rt-collect-bclo-refs rt-mod cmod0)))
          (rt-mod-data (xa-air-mod-data rt-mod))
          (rt-dm (xa-be-a64-build-data-map-loop rt-mod-data (map)))
-         (cmod1 (xa-air-preintern-data-loop rt-mod-data cmod0))
+         ;; Object codegen threads one cmod through all functions, so intern only literals it actually emits.
+         (cmod1 cmod0)
          (ra-tgt (xa-air-ra-target-a64))
          (ur (xa-obj-a64-compile-fns (xa-air-mod-funcs lmod) fn-lbl-map data-map cmod1 ra-tgt nil))
          (cmod2 (car ur))
@@ -218022,7 +218156,7 @@ JE U2 ^ !JE0 xA8w
                            (xa-obj-flatten-irs-rev rt-irs nil)
                            (xa-obj-flatten-irs-rev u-irs nil) init-ir)
                      nil))
-         (udata0 (xa-be-a64-x86data-to-a64-loop (xa-build-user-data modf) nil))
+         (udata0 (xa-be-a64-x86data-to-a64-loop (xa-build-user-data-pooled modf) nil))
          (udata (if sa-p (xa-append-fast udata0 (xa-obj-a64-sa-anchor-data)) udata0))
          (rt-data-pal (xa-be-a64-rt-data-pal apple-p))
          (jit-syms (xa-obj-a64-jit-syms uses-jit-p rt-lbl-map tramp-ir rt-irs
