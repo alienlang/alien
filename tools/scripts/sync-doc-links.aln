@@ -320,7 +320,7 @@
                (t (scan-paren-target-loop line after n 1 (fx+ k0 1) gt 0)))))))
       (t (scan-paren-target-loop line k0 n 1 k0 -1 0)))))
 
-;; Tail-recursively extracts all non-image inline Markdown links from line outside inline code spans.
+;; Tail-recursively extracts all inline Markdown links and image embeds from line outside inline code spans.
 (def- scan-md-links-loop ((line str) (i i64) (n i64) (acc LinkList)) -> LinkList
   (if (fx>= i n)
     (reverse acc)
@@ -333,13 +333,16 @@
                 (close-bt (find-closing-backticks line end-run n rlen)))
            (scan-md-links-loop line (if (fx>= close-bt 0) close-bt end-run) n acc)))
         ((and (fx= c 33) (fx< (fx+ i 1) n) (fx= (byte line (fx+ i 1)) 91))
-         ;; Skip image embeds ![alt](src) cleanly so inner text is not re-scanned as a link.
+         ;; An image embed ![alt](src) is a file link too (a missing src renders as a broken image); resume after
+         ;; its ')' so the alt text is not re-scanned as a link.
          (let ((cl (scan-bracket-close line (fx+ i 2) n 1)))
            (if (and (fx>= cl 0) (fx< (fx+ cl 1) n) (fx= (byte line (fx+ cl 1)) 40))
              (let ((pt (scan-paren-target line (fx+ cl 1) n)))
                (if (null pt)
                  (scan-md-links-loop line (fx+ i 2) n acc)
-                 (scan-md-links-loop line (fx+ (at pt 2) 1) n acc)))
+                 (let ((tgt (sub line (at pt 0) (at pt 1))))
+                   (scan-md-links-loop line (fx+ (at pt 2) 1) n
+                     (if (fx> (len tgt) 0) (cons (vec (sub line (fx+ i 2) cl) tgt (at pt 0) (at pt 1)) acc) acc)))))
              (scan-md-links-loop line (fx+ i 2) n acc))))
         ((fx= c 91)
          (let ((cl (scan-bracket-close line (fx+ i 1) n 1)))
@@ -358,7 +361,7 @@
              (scan-md-links-loop line (fx+ i 1) n acc))))
         (t (scan-md-links-loop line (fx+ i 1) n acc))))))
 
-;; Extracts all inline Markdown links [label](target) from a single line, ignoring images and inline code.
+;; Extracts all inline Markdown links [label](target) and image embeds ![alt](src) from one line, ignoring inline code.
 (def- scan-md-links ((line str)) -> LinkList
   (if (fx< (bytes-find-byte line 0 91) 0)
     nil

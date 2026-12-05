@@ -115,7 +115,8 @@
               (print-report p o out)
               0))))))))
 
-;; --diff: compare two inputs.
+;; --diff: compare two inputs; profiles whose weight units differ (cycles, ns, samples) are refused with exit 1
+;; instead of printing meaningless deltas.
 (def- run-diff ((o prof/Opts)) -> i64 (!io !fs !try)
   (let* ((ins (prof/opts-inputs o))
          (pa (load-profile (car ins) (prof/opts-fmt o)))
@@ -128,12 +129,14 @@
          ((r/Ok b)
           (let* ((out (prof/opts-out o))
                  (norm (prof/opts-normalize o))
+                 (mismatch (prof/diff-mismatch a b))
                  (title (if (fx> (len (prof/opts-title o)) 0) (prof/opts-title o) (cat "Alien profile diff: " (car ins) " -> " (car (cdr ins)))))
-                 (werr (if (fx= (len out) 0)
+                 (werr (if (or (fx= (len out) 0) (fx> (len mismatch) 0))
                          ""
                          (emit-svg out (prof/render-diff-svg a b title (prof/opts-width o) (prof/opts-js o) norm
                                          (list (cat "before: " (car ins) " | after: " (car (cdr ins)))))))))
             (cond
+              ((fx> (len mismatch) 0) (die o (cat (car ins) " -> " (car (cdr ins)) ": " mismatch) 1))
               ((fx> (len werr) 0) (die o werr 1))
               ((prof/opts-json o)
                (progn
@@ -144,7 +147,7 @@
                  (print-lines o (list (prof/diff-table a b (prof/opts-top o) norm) (wrote-line out)))
                  0))))))))))
 
-;; --check: XML well-formedness of a file (SVG self-test without python or xmllint).
+;; --check: XML well-formedness of a file and its count of script carriers (SVG self-test without python or xmllint).
 (def- run-check ((o prof/Opts)) -> i64 (!io !fs-ro !try)
   (let ((path (car (prof/opts-inputs o))))
     (match (read-input path)
@@ -156,7 +159,7 @@
           (progn
             (if (prof/opts-json o)
               (print (cat "{\"tool\":\"alien-flamegraph\",\"ok\":true,\"file\":" (prof/json-str path) ",\"elements\":" (str (car c)) ",\"scripts\":" (str (cdr c)) "}"))
-              (print (cat "ok: " path " is well-formed XML (" (str (car c)) " elements, " (str (cdr c)) " script elements)")))
+              (print (cat "ok: " path " is well-formed XML (" (str (car c)) " elements, " (str (cdr c)) " script elements, event handlers or script URLs)")))
             0)))))))
 
 ;; Non-empty environment value, or nil.
@@ -257,9 +260,11 @@
          (rc (at res 0))
          (parts (split-stderr (prof/split-lines (at res 2)) nil nil))
          (prof-text (string-join (car parts) "\n"))
-         (pres (if (stringp perf)
-                 (prof/parse-format "perf" (at res 3) (bin-symtab bin))
-                 (let (((e (vec (pair i64 str))) (vec))) (prof/parse-format "profile-json" prof-text (prof/make-symtab "" e))))))
+         (pres (cond
+                 ((and (stringp perf) (fx= (len (prof/trim (at res 3))) 0))
+                  (r/Err "perf recorded no samples (a run this short needs instrumentation: drop --perf)"))
+                 ((stringp perf) (prof/parse-format "perf" (at res 3) (bin-symtab bin)))
+                 (t (let (((e (vec (pair i64 str))) (vec))) (prof/parse-format "profile-json" prof-text (prof/make-symtab "" e)))))))
     (if (fx> (len (at res 1)) 0)
       (if (or (prof/opts-json o) (svg-on-stdout o)) (print-err (prof/trim (at res 1))) (write-stdout (at res 1)))
       nil)
