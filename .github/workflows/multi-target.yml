@@ -14,12 +14,9 @@
 #                  with linux-x64 and gates nothing, so an ACR failure never blocks the cross-target jobs.
 #   linux-aarch64  native ubuntu-24.04-arm: runs the cross-built static ELFs (stock + ACR) and links the
 #                  --lib object into C99 and C++ hosts with the native gcc/g++.
-#   macos-arm64    macos-14: real SDK offsetof/constant assertions, live clang/ld64 link + run of the Darwin
-#                  PAL and kqueue ACR objects, an iOS-simulator staticlib link check (no svc, no
-#                  posix_spawn / JIT symbols), then the native macOS host build: `make bootstrap` from the
-#                  cross-built Mach-O Stage-1 compiler object, the Mach-O Stage-2 == Stage-3 `make compiler` fixed
-#                  point, `make all`, native `build/alien --bin` / `--acr --bin` runs, and `make test-mt`
-#                  (tests/multi_target/macos_host_test.aln + phase2b_apple_test.aln --no-skip with the real SDKROOT).
+#   macos-arm64    macos-15: real SDK layout and live Darwin PAL/kqueue and iOS simulator link checks;
+#                  native bootstrap, Mach-O fixed point and verified cached rebuild; SwiftPM XCFramework tests;
+#                  native NEON/SDOT parity and offline Metal shader compilation; `make test-mt` with the real SDK.
 # The linux-aarch64 job consumes artifacts built by linux-x64. The macOS job links the Stage-1 compiler object that
 # linux-x64 cross-builds (the stage0_vm cold path also works on macOS but is slower). linux-aarch64, macos-arm64
 # and linux-acr therefore all run in parallel once linux-x64's (fast) bootstrap, gates and cross-builds pass.
@@ -48,11 +45,25 @@ jobs:
       - name: Install optional host tools (clang/LLVM, qemu-aarch64, node)
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq build-essential clang llvm qemu-user strace
+          sudo apt-get install -y -qq build-essential bubblewrap clang llvm qemu-user strace
           ./tools/scripts/setup-deps.sh --check || true
           # The Apple / Android suites resolve these through PATH (llvm-nm, llvm-nm-18, /usr/bin, /opt/llvm/bin).
           command -v qemu-aarch64 && command -v clang && command -v node && node -v
           command -v llvm-nm || command -v llvm-nm-18
+          ndk=''
+          for candidate in "${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_ROOT:-}}}" \
+                           /usr/local/lib/android/sdk/ndk/*; do
+            if [ -n "$candidate" ] && [ -x "$candidate/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" ]; then
+              ndk=$candidate
+              break
+            fi
+          done
+          if [ -n "$ndk" ]; then
+            printf 'ANDROID_NDK_HOME=%s\n' "$ndk" >> "$GITHUB_ENV"
+            printf 'Android NDK: %s\n' "$ndk"
+          else
+            echo 'Android NDK: not found on the runner image'
+          fi
 
       - name: Cold bootstrap (README path) and Stage-2 == Stage-3 fixed point
         run: |
@@ -82,6 +93,15 @@ jobs:
             fi
           done
           exit $rc
+
+      - name: NEON/SDOT Linux cross-compile and parity harness
+        run: |
+          set -o pipefail
+          sudo apt-get install -y -qq gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+          command -v timeout && command -v aarch64-linux-gnu-gcc && command -v qemu-aarch64
+          build/alien-run --lib-dir lib tests/ml/m13_aarch64_neon_metal_test.aln | tee m13-linux.txt
+          grep -F '[PASS] qemu-aarch64 live execution' m13-linux.txt
+          grep -Fx M13_AARCH64_NEON_METAL_PASSED m13-linux.txt
 
       - name: Cross-build AArch64 Linux and Apple artifacts
         run: |
@@ -319,6 +339,54 @@ jobs:
           make -j4 all NO_RENDER=1
           file build/alien-compiler build/alien build/alien-run | tee host-tools.txt
           ! grep -v 'Mach-O 64-bit executable arm64' host-tools.txt
+
+      - name: Native macOS cached compiler rebuild
+        run: |
+          set -o pipefail
+          make compiler NO_CACHE=0 | tee compiler-cache.txt
+          grep -F '[CACHE HIT] build/alien-compiler' compiler-cache.txt
+
+      - name: SwiftPM XCFramework integration (macOS slice)
+        run: |
+          set -o pipefail
+          command -v swift && command -v xcodebuild && command -v libtool
+          export PATH="$PWD/build:$PATH"
+          pkg=build/swift-smoke
+          ./tools/scripts/build-xcframework.aln --file ci-artifacts/lib.aln --name AlienSmoke \
+            --lib-prefix smoke_ --out "$pkg" --emit-swift-package "$pkg" -O2 | tee swift-package.txt
+          test -f "$pkg/AlienSmoke.xcframework/Info.plist"
+          if grep -F '[SKIP]' swift-package.txt; then exit 1; fi
+          swift test --disable-sandbox --package-path "$pkg" | tee swift-test.txt
+          grep -F 'Executed 1 test, with 0 failures' swift-test.txt
+
+      - name: Apple Silicon NEON/SDOT parity and Metal shader compile
+        run: |
+          set -o pipefail
+          # The Alien M13 harness also runs Linux-only gcc and cross-compiler stages. Run its
+          # same parity driver natively here and compile its real MSL even on VMs without a GPU.
+          command -v xcrun && command -v xcodebuild
+          if ! xcrun -sdk macosx metal --version; then
+            xcodebuild -downloadComponent MetalToolchain
+          fi
+          xcrun -sdk macosx metal --version
+          xcrun -sdk macosx clang -arch arm64 -march=armv8.2-a+dotprod -fobjc-arc -O2 \
+            -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror -I. -Iext/ml \
+            tests/ml/fixtures/m13_neon_parity_driver.c ext/ml/rt_metal_ops.m \
+            -framework Metal -framework Foundation -lm -o build/m13-metal-live
+          build/m13-metal-live | tee m13-macos.txt
+          grep -Fx 'M13 NEON parity driver: target=aarch64 dotprod=1' m13-macos.txt
+          grep -Fx M13_NEON_PARITY_DRIVER_PASSED m13-macos.txt
+          cat > build/m13-emit-msl.c <<'EOF'
+          #include <stdio.h>
+          #include "ext/ml/rt_metal_ops.h"
+          int main(void) { return fputs(rt_metal_msl_source(), stdout) == EOF; }
+          EOF
+          xcrun -sdk macosx clang -I. build/m13-emit-msl.c -o build/m13-emit-msl
+          build/m13-emit-msl > build/m13-kernels.metal
+          xcrun -sdk macosx metal -c build/m13-kernels.metal -o build/m13-kernels.air
+          if ! grep -F '[PASS] Live Apple Metal GPU probe' m13-macos.txt; then
+            echo '[SKIP] Live Apple Metal GPU parity: Metal device not available; offline MSL compile passed'
+          fi
 
       - name: Native build/alien --bin and --acr --bin runs
         run: |
