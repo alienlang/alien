@@ -119,10 +119,23 @@
   (def- hex-nibble-code ((v i64)) -> i64
     (if (fx< v 10) (fx+ 48 v) (fx+ 87 v)))
 
-  ;; Encode bytes in s[i..n) as lowercase hex chunks packed into 4-byte strings.
-  (def- hex-encode-loop ((s str) (i i64) (n i64) (acc (list str))) -> str
+  ;; Pieces of codec output merged into one page string at a time: the codecs emit a small string per 1 to 4
+  ;; output bytes, and holding all of them until the end cost 20 to 55 times the input in memory.
+  (def- page-pieces () -> i64 1024)
+
+  ;; Sealed output pages (newest first) with the open page's pieces (newest first) sealed on top of them.
+  (def- pages-seal ((pages (list str)) (acc (list str))) -> (list str)
+    (if (null acc) pages (cons (bytes-concat (reverse acc)) pages)))
+
+  ;; Codec output: sealed pages (newest first) followed by the open page's pieces (newest first).
+  (def- pages-finish ((pages (list str)) (acc (list str))) -> str
+    (bytes-concat (reverse (pages-seal pages acc))))
+
+  ;; Encode bytes in s[i..n) as lowercase hex chunks packed into 4-byte strings, cnt pieces in the open page acc.
+  (def- hex-encode-loop ((s str) (i i64) (n i64) (acc (list str)) (cnt i64) (pages (list str))) -> str
     (cond
-      ((fx>= i n) (bytes-concat (reverse acc)))
+      ((fx>= cnt (page-pieces)) (hex-encode-loop s i n nil 0 (pages-seal pages acc)))
+      ((fx>= i n) (pages-finish pages acc))
       ((fx<= (fx+ i 2) n)
        (let* ((b0 (byte s i))
               (b1 (byte s (fx+ i 1)))
@@ -131,16 +144,16 @@
               (c2 (hex-nibble-code (fxshr b1 4)))
               (c3 (hex-nibble-code (fxand b1 15)))
               (w (pack4-le c0 c1 c2 c3)))
-         (hex-encode-loop s (fx+ i 2) n (cons (bytes-u32 w) acc))))
+         (hex-encode-loop s (fx+ i 2) n (cons (bytes-u32 w) acc) (fx+ cnt 1) pages)))
       (t
        (let* ((b0 (byte s i))
               (c0 (hex-nibble-code (fxshr b0 4)))
               (c1 (hex-nibble-code (fxand b0 15))))
-         (bytes-concat (reverse (cons (bytes-byte c1) (cons (bytes-byte c0) acc))))))))
+         (pages-finish pages (cons (bytes-byte c1) (cons (bytes-byte c0) acc)))))))
 
   ;; Encode an arbitrary byte string as lowercase ASCII hexadecimal.
   (def hex-encode ((data str)) -> str
-    (hex-encode-loop data 0 (len data) nil))
+    (hex-encode-loop data 0 (len data) nil 0 nil))
 
   ;; Decode one ASCII hex digit byte code to 0..15, or -1 if invalid.
   (def- hex-digit-val ((c i64)) -> i64
@@ -150,10 +163,12 @@
       ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
       (t -1)))
 
-  ;; Decode even-length hex bytes in s[i..n), failing closed on any non-hex character.
-  (def- hex-decode-loop ((s str) (i i64) (n i64) (acc (list str))) -> (res/Result str str)
+  ;; Decode even-length hex bytes in s[i..n), failing closed on any non-hex character (cnt pieces in the open
+  ;; output page acc).
+  (def- hex-decode-loop ((s str) (i i64) (n i64) (acc (list str)) (cnt i64) (pages (list str))) -> (res/Result str str)
     (cond
-      ((fx>= i n) (res/Ok (bytes-concat (reverse acc))))
+      ((fx>= cnt (page-pieces)) (hex-decode-loop s i n nil 0 (pages-seal pages acc)))
+      ((fx>= i n) (res/Ok (pages-finish pages acc)))
       ((fx<= (fx+ i 8) n)
        (let* ((h0 (hex-digit-val (byte s i)))
               (l0 (hex-digit-val (byte s (fx+ i 1))))
@@ -170,20 +185,20 @@
                   (b2 (fxor (fxshl h2 4) l2))
                   (b3 (fxor (fxshl h3 4) l3))
                   (w (pack4-le b0 b1 b2 b3)))
-             (hex-decode-loop s (fx+ i 8) n (cons (bytes-u32 w) acc))))))
+             (hex-decode-loop s (fx+ i 8) n (cons (bytes-u32 w) acc) (fx+ cnt 1) pages)))))
       (t
        (let ((hi (hex-digit-val (byte s i)))
              (lo (hex-digit-val (byte s (fx+ i 1)))))
          (if (or (fx< hi 0) (fx< lo 0))
            (res/Err "crypto: invalid hex character")
-           (hex-decode-loop s (fx+ i 2) n (cons (bytes-byte (fxor (fxshl hi 4) lo)) acc)))))))
+           (hex-decode-loop s (fx+ i 2) n (cons (bytes-byte (fxor (fxshl hi 4) lo)) acc) (fx+ cnt 1) pages))))))
 
   ;; Decode an even-length ASCII hexadecimal string (upper or lower case) to raw bytes.
   (def hex-decode ((hex str)) -> (res/Result str str)
     (let ((n (len hex)))
       (if (not (fx= (fxand n 1) 0))
         (res/Err "crypto: hex string must have even length")
-        (hex-decode-loop hex 0 n nil))))
+        (hex-decode-loop hex 0 n nil 0 nil))))
 
   ;; Standard RFC 4648 Section 4 Base64 alphabet table.
   (def- b64-std-alphabet () -> str
@@ -193,11 +208,13 @@
   (def- b64-url-alphabet () -> str
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")
 
-  ;; Encode bytes in s[i..n) using alphabet alpha, appending '=' padding when pad is true.
-  (def- b64-encode-loop ((s str) (alpha str) (pad bool) (i i64) (n i64) (acc (list str))) -> str
+  ;; Encode bytes in s[i..n) using alphabet alpha, appending '=' padding when pad is true (cnt pieces in the
+  ;; open output page acc).
+  (def- b64-encode-loop ((s str) (alpha str) (pad bool) (i i64) (n i64) (acc (list str)) (cnt i64) (pages (list str))) -> str
     (let ((rem (fx- n i)))
       (cond
-        ((fx<= rem 0) (bytes-concat (reverse acc)))
+        ((fx>= cnt (page-pieces)) (b64-encode-loop s alpha pad i n nil 0 (pages-seal pages acc)))
+        ((fx<= rem 0) (pages-finish pages acc))
         ((fx>= rem 3)
          (let* ((b0 (byte s i))
                 (b1 (byte s (fx+ i 1)))
@@ -207,7 +224,7 @@
                 (c2 (byte alpha (fxor (fxshl (fxand b1 15) 2) (fxshr b2 6))))
                 (c3 (byte alpha (fxand b2 63)))
                 (w (pack4-le c0 c1 c2 c3)))
-           (b64-encode-loop s alpha pad (fx+ i 3) n (cons (bytes-u32 w) acc))))
+           (b64-encode-loop s alpha pad (fx+ i 3) n (cons (bytes-u32 w) acc) (fx+ cnt 1) pages)))
         ((fx= rem 2)
          (let* ((b0 (byte s i))
                 (b1 (byte s (fx+ i 1)))
@@ -215,15 +232,15 @@
                 (c1 (byte alpha (fxor (fxshl (fxand b0 3) 4) (fxshr b1 4))))
                 (c2 (byte alpha (fxshl (fxand b1 15) 2))))
            (if pad
-             (bytes-concat (reverse (cons (bytes-u32 (pack4-le c0 c1 c2 61)) acc)))
-             (bytes-concat (reverse (cons (bytes-byte c2) (cons (bytes-byte c1) (cons (bytes-byte c0) acc))))))))
+             (pages-finish pages (cons (bytes-u32 (pack4-le c0 c1 c2 61)) acc))
+             (pages-finish pages (cons (bytes-byte c2) (cons (bytes-byte c1) (cons (bytes-byte c0) acc)))))))
         (t
          (let* ((b0 (byte s i))
                 (c0 (byte alpha (fxshr b0 2)))
                 (c1 (byte alpha (fxshl (fxand b0 3) 4))))
            (if pad
-             (bytes-concat (reverse (cons (bytes-u32 (pack4-le c0 c1 61 61)) acc)))
-             (bytes-concat (reverse (cons (bytes-byte c1) (cons (bytes-byte c0) acc))))))))))
+             (pages-finish pages (cons (bytes-u32 (pack4-le c0 c1 61 61)) acc))
+             (pages-finish pages (cons (bytes-byte c1) (cons (bytes-byte c0) acc)))))))))
 
   ;; Decode one Base64 sextet value (0..63) for alphabet chars c62/c63, or -1 if invalid.
   (def- b64-char-val ((c i64) (c62 i64) (c63 i64)) -> i64
@@ -235,21 +252,25 @@
       ((fx= c c63) 63)
       (t -1)))
 
-  ;; Decode complete unpadded 4-character quanta in s[i..limit) into 3-byte chunks.
-  (def- b64-decode-full ((s str) (c62 i64) (c63 i64) (i i64) (limit i64) (acc (list str))) -> (res/Result (list str) str)
-    (if (fx>= i limit)
-      (res/Ok acc)
-      (let ((v0 (b64-char-val (byte s i) c62 c63))
-            (v1 (b64-char-val (byte s (fx+ i 1)) c62 c63))
-            (v2 (b64-char-val (byte s (fx+ i 2)) c62 c63))
-            (v3 (b64-char-val (byte s (fx+ i 3)) c62 c63)))
-        (if (fx< (fxor v0 (fxor v1 (fxor v2 v3))) 0)
-          (res/Err "crypto: invalid base64 character")
-          (let ((b0 (fxor (fxshl v0 2) (fxshr v1 4)))
-                (b1 (fxor (fxshl (fxand v1 15) 4) (fxshr v2 2)))
-                (b2 (fxor (fxshl (fxand v2 3) 6) v3)))
-            (b64-decode-full s c62 c63 (fx+ i 4) limit
-              (cons (bytes-byte b2) (cons (bytes-byte b1) (cons (bytes-byte b0) acc)))))))))
+  ;; Decode complete unpadded 4-character quanta in s[i..limit) into 3-byte chunks, returning the output as page
+  ;; strings, newest first (cnt chunks in the open page acc).
+  (def- b64-decode-full ((s str) (c62 i64) (c63 i64) (i i64) (limit i64) (acc (list str)) (cnt i64) (pages (list str)))
+    -> (res/Result (list str) str)
+    (cond
+      ((fx>= cnt (page-pieces)) (b64-decode-full s c62 c63 i limit nil 0 (pages-seal pages acc)))
+      ((fx>= i limit) (res/Ok (pages-seal pages acc)))
+      (t
+       (let ((v0 (b64-char-val (byte s i) c62 c63))
+             (v1 (b64-char-val (byte s (fx+ i 1)) c62 c63))
+             (v2 (b64-char-val (byte s (fx+ i 2)) c62 c63))
+             (v3 (b64-char-val (byte s (fx+ i 3)) c62 c63)))
+         (if (fx< (fxor v0 (fxor v1 (fxor v2 v3))) 0)
+           (res/Err "crypto: invalid base64 character")
+           (let* ((b0 (fxor (fxshl v0 2) (fxshr v1 4)))
+                  (b1 (fxor (fxshl (fxand v1 15) 4) (fxshr v2 2)))
+                  (b2 (fxor (fxshl (fxand v2 3) 6) v3))
+                  (chunk (sub (bytes-u32 (fxor b0 (fxor (fxshl b1 8) (fxshl b2 16)))) 0 3)))
+             (b64-decode-full s c62 c63 (fx+ i 4) limit (cons chunk acc) (fx+ cnt 1) pages)))))))
 
   ;; Decode a 2-sextet Base64 tail into 1 byte, rejecting non-zero unused low 4 bits.
   (def- b64-finish-2 ((v0 i64) (v1 i64) (acc (list str)) (pad-err str)) -> (res/Result str str)
@@ -273,7 +294,7 @@
         ((not (fx= (fxand n 3) 0)) (res/Err "crypto: invalid base64 length"))
         (t
          (let ((last (fx- n 4)))
-           (match (b64-decode-full s c62 c63 0 last nil)
+           (match (b64-decode-full s c62 c63 0 last nil 0 nil)
              ((res/Err e) (res/Err e))
              ((res/Ok acc)
               (let* ((c0 (byte s last))
@@ -304,7 +325,7 @@
 
   ;; Encode raw bytes as canonical padded RFC 4648 Section 4 Base64.
   (def base64-encode ((data str)) -> str
-    (b64-encode-loop data (b64-std-alphabet) t 0 (len data) nil))
+    (b64-encode-loop data (b64-std-alphabet) t 0 (len data) nil 0 nil))
 
   ;; Decode strict canonical padded RFC 4648 Section 4 Base64, rejecting whitespace and non-zero pad bits.
   (def base64-decode ((s str)) -> (res/Result str str)
@@ -312,7 +333,7 @@
 
   ;; Encode raw bytes as canonical padded RFC 4648 Section 5 Base64url.
   (def base64url-encode ((data str)) -> str
-    (b64-encode-loop data (b64-url-alphabet) t 0 (len data) nil))
+    (b64-encode-loop data (b64-url-alphabet) t 0 (len data) nil 0 nil))
 
   ;; Decode strict canonical padded RFC 4648 Section 5 Base64url, rejecting '+'/'/' and non-zero pad bits.
   (def base64url-decode ((s str)) -> (res/Result str str)
@@ -320,7 +341,7 @@
 
   ;; Encode raw bytes as unpadded RFC 4648 Section 5 Base64url (no '=' padding).
   (def base64url-nopad-encode ((data str)) -> str
-    (b64-encode-loop data (b64-url-alphabet) nil 0 (len data) nil))
+    (b64-encode-loop data (b64-url-alphabet) nil 0 (len data) nil 0 nil))
 
   ;; Decode strict canonical unpadded RFC 4648 Section 5 Base64url, rejecting '=' and non-zero trailing bits.
   (def base64url-nopad-decode ((s str)) -> (res/Result str str)
@@ -331,7 +352,7 @@
         ((fx= n 0) (res/Ok ""))
         ((fx= rem 1) (res/Err "crypto: invalid base64url length"))
         (t
-         (match (b64-decode-full s 45 95 0 full nil)
+         (match (b64-decode-full s 45 95 0 full nil 0 nil)
            ((res/Err e) (res/Err e))
            ((res/Ok acc)
             (cond

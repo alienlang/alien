@@ -20,7 +20,8 @@
 ;;;   deflate  exp.deflate zlib/DEFLATE/gzip suite (--strict-types --caps none; also aarch64-linux -O2 under
 ;;;         qemu-aarch64), a zero-caps compile check of exp.deflate, compression ratios on real files passed with
 ;;;         --file-arg, and the 100 MiB decompression bomb timing check (tests/exp_deflate_bomb_time.aln, < 5 ms).
-;;;   crypto exp.crypto pure cryptography suite (--strict-types --caps none), module compile check, and AArch64 -O2 under qemu-aarch64 ([SKIP] without it)
+;;;   crypto exp.crypto pure cryptography suite (--strict-types --caps none), module compile check, AArch64 -O2 under qemu-aarch64 ([SKIP] without it),
+;;;         and the codec memory bound (tests/exp_crypto_mem_test.aln: 3 MiB through all hex/Base64 codecs, peak RSS growth < 256 MiB).
 ;;;   webauth exp.webauth zero-caps strict JWT, OTP, and URI suites, also AArch64 -O2 under qemu-aarch64.
 ;;;   wasm  exp.wasm zero-caps strict compile check, its suite (--strict-types --caps none; also aarch64-linux -O2 under
 ;;;         qemu-aarch64), the live wasm32 end-to-end test (tests/exp_wasm_e2e_test.aln, -O1/-O2 drivers) and the
@@ -28,8 +29,10 @@
 ;;;   archive exp.archive pure tar/tar.gz/zip codec suite (--strict-types --caps none), zero-caps module compile check,
 ;;;         AArch64 -O2 under qemu-aarch64 ([SKIP] without it), and 100 MiB bomb timing check (tests/exp_archive_bomb_time.aln, < 5 ms).
 ;;;   sat   exp.sat compile and certificate suite (--strict-types --caps none), also aarch64-linux -O2 under qemu-aarch64
-;;;   sql   exp.sql relational engine suite (--strict-types --caps none; also aarch64-linux -O2 under qemu-aarch64)
-;;;         and a zero-caps -O2 compile check of exp.sql.
+;;;   sql   exp.sql relational engine suite (--strict-types --caps none; also aarch64-linux -O2 under qemu-aarch64),
+;;;         a zero-caps -O2 compile check of exp.sql, and the compound/aggregate DoS guard
+;;;         (tests/exp_sql_dos_time.aln: 500-term UNION and UNION ALL/UNION, UNION ALL/EXCEPT alternations each
+;;;         < 2.5 s, 16k aggregate calls rejected < 1 s).
 ;;;   toml  exp.toml pure TOML v1.0.0 parser and canonical serializer suite (--strict-types --caps none), zero-caps
 ;;;         module compile check, AArch64 -O2 under qemu-aarch64 ([SKIP] without it), 1 MiB header + 20k lines
 ;;;         linear-time DoS guard (tests/exp_toml_dos_time.aln, < 1 s), and the 16 MB pathological-input and
@@ -606,7 +609,7 @@
             "ALL_TESTS_PASSED" t1)
           t1)))))
 
-;; Compile the zero-capability module and check the suite in every native and GC mode.
+;; Compile the zero-capability module and check the suite and the codec memory bound in every native and GC mode.
 (def run-crypto (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
   (->> tally
     (run-marker-check repo-dir "exp.crypto compiles with --caps none --strict-types -O2"
@@ -615,6 +618,8 @@
       nil nil)
     (run-modes repo-dir alien "exp_crypto --strict-types --caps none" "tests/exp_crypto_test.aln"
       (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
+    (run-modes repo-dir alien "exp_crypto hex/Base64 codecs on 3 MiB grow peak RSS < 256 MiB" "tests/exp_crypto_mem_test.aln"
+      (list "--strict-types" "--caps" "fs-ro") "CRYPTO_MEM_OK" (all-modes))
     (run-pure-a64 repo-dir alien tmp-dir "exp_crypto" "tests/exp_crypto_test.aln")))
 
 ;; Compile the webauth module with no capabilities, then run the RFC and rejection vectors.
@@ -737,7 +742,7 @@
             (list qemu bin "--call" "main") nil "ALL_TESTS_PASSED" t1)
           t1)))))
 
-;; Section sql: zero-caps compile check of exp.sql and its pure suite in every mode and on AArch64.
+;; Section sql: zero-caps compile check of exp.sql, its pure suite in every mode and on AArch64, and the DoS guard.
 (def run-sql (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
   (->> tally
     (run-marker-check repo-dir "exp.sql compiles with --caps none --strict-types -O2"
@@ -746,7 +751,9 @@
       nil nil)
     (run-modes repo-dir alien "exp_sql --strict-types --caps none" "tests/exp_sql_test.aln"
       (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
-    (run-sql-a64 repo-dir alien tmp-dir)))
+    (run-sql-a64 repo-dir alien tmp-dir)
+    (run-modes repo-dir alien "exp_sql 500-term UNION, UNION ALL/UNION and UNION ALL/EXCEPT each in < 2.5 s, 16k aggregate calls rejected in < 1 s"
+      "tests/exp_sql_dos_time.aln" (list "--strict-types" "--caps" "io") "SQL_DOS_OK" (list 'o1 'o2))))
 
 ;; Returns the decimal value of the digits starting at i in out, or -1 when no digit starts there (seen? nil).
 (def peak-digits (out i acc seen?)
