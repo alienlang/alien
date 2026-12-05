@@ -1782,7 +1782,7 @@
                     (call-void "rt_acr_dio_free_buf" rbuf rcap)
                     (call-void "rt_w1s_fatal_sb_mem")
                     (ret (nil))))))
-            (let* ((out val (call "rt_w1s_str_alloc_large" rlen))
+            (let* ((out val (call "rt_w1s_str_alloc_large" rlen 0))
                    (oo i64 (- (val->i64 out) 2)))
               (call-void "rt_acr_dio_memcpy" (+ oo 16) rbuf rlen)
               (store i64 (i64->ptr oo) 8 rlen)
