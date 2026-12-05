@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 1280 fns, 0 structs | 149 effectful]
+# [Alien pure view (python) | 1286 fns, 0 structs | 150 effectful]
 # effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=2, io=9
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -4567,6 +4567,8 @@ def xae_subst_eff(eff, submap):
         return eff
 
 # Hygienically expands type aliases with simultaneous substitution, cycle detection, and a shared 4096-node budget.
+# A form whose argument list (or `fn` parameter list) is not a proper list is left unexpanded for the caller's
+# validation to report, so an unvalidated annotation such as `(fn i64 str)` never crashes the walker.
 def xae_expand_type_in(texpr, smap, tpset, submap, visiting, budget):
     if (budget <= 0):
         return xae_raise("Type error: type alias expansion limit exceeded")
@@ -4615,15 +4617,16 @@ def xae_expand_type_in(texpr, smap, tpset, submap, visiting, budget):
             hd = head(texpr)
             args = tail(texpr)
             hs = string_downcase(str(hd))
-            if (al_equal(hs, "fn") or al_equal(hs, "function")):
-                if (pairp(args) and pairp(tail(args)) and (tail(tail(args)) is None)):
+            if (xae_proper_list_len_loop(args, 0) < 0):
+                return (texpr, 1, b0)
+            elif (al_equal(hs, "fn") or al_equal(hs, "function")):
+                if (not (pairp(args) and (xae_proper_list_len_loop(head(args), 0) >= 0))):
+                    return (texpr, 1, b0)
+                elif (pairp(tail(args)) and (tail(tail(args)) is None)):
                     eparams, _pszs, psz, b1 = xae_expand_type_list_in(head(args), smap, tpset, submap, visiting, b0, None, None, 0)
                     eret, rsz, b2 = xae_expand_type_in(head(tail(args)), smap, tpset, submap, visiting, b1)
                     return ([hd, eparams, eret], al_wrap((1 + al_wrap((psz + rsz)))), b2)
-                elif (pairp(args) and
-                    pairp(tail(args)) and
-                    pairp(tail(tail(args))) and
-                    (tail(tail(tail(args))) is None)):
+                elif (pairp(tail(args)) and pairp(tail(tail(args))) and (tail(tail(tail(args))) is None)):
                     eparams, _pszs, psz, b1 = xae_expand_type_list_in(head(args), smap, tpset, submap, visiting, b0, None, None, 0)
                     eret, rsz, b2 = xae_expand_type_in(head(tail(args)), smap, tpset, submap, visiting, b1)
                     return ([hd, eparams, eret, xae_subst_eff(nth(2, args), submap)], al_wrap((2 + al_wrap((psz + rsz)))), b2)
@@ -7127,12 +7130,73 @@ def xae_impl_chk_arity(params, rec, mlow: str, tname: str, ty: str):
     else:
         return xae_raise(("Impl error: method " + mlow + " of trait " + tname + " for " + ty + " has the wrong parameter count (takes " + str(n) + ", trait declares " + str(al_at(rec, 5)) + ")"))
 
+# Tests whether every list in a worklist of type annotation trees is proper: the alias expander walks nested lists
+# with car/cdr, so an unvalidated annotation holding a dotted pair anywhere must not reach it.
+def xae_type_tree_proper_p(stk) -> bool:
+    if (not pairp(stk)):
+        return True
+    elif (not pairp(head(stk))):
+        return xae_type_tree_proper_p(tail(stk))
+    elif (xae_proper_list_len_loop(head(stk), 0) < 0):
+        return None
+    else:
+        return xae_type_tree_proper_p(append(head(stk), tail(stk)))
+
+# Recognizes a `(struct X)` reference, the spelling alias expansion writes for a struct type.
+def xae_struct_ref_type_p(ty) -> bool:
+    return (
+        pairp(ty) and
+        (
+            symbolp(head(ty)) and
+            (
+                al_bool((not (head(ty) is None))) and
+                (
+                    al_equal(string_downcase(str(head(ty))), "struct") and
+                    (
+                        pairp(tail(ty)) and
+                        (
+                            al_bool((tail(tail(ty)) is None)) and
+                            (symbolp(head(tail(ty))) and al_bool((not (head(tail(ty)) is None))))
+                        )
+                    )
+                )
+            )
+        )
+    )
+
+# Replaces every `(struct X)` reference inside a type expression with `X`, as the compiler's xa-tr-unstruct does
+# before it compares signature types (a dotted tail is kept as it is).
+def xae_type_unstruct(ty):
+    if al_truthy(xae_struct_ref_type_p(ty)):
+        return head(tail(ty))
+    elif pairp(ty):
+        return xae_type_unstruct_list(ty, None)
+    else:
+        return ty
+
+# Spine walk of xae-type-unstruct over the elements of one type expression.
+def xae_type_unstruct_list(xs, acc):
+    if pairp(xs):
+        return xae_type_unstruct_list(tail(xs), cons(xae_type_unstruct(head(xs)), acc))
+    else:
+        return xae_rev_onto(acc, xs)
+
+# Alias-expanded, struct-unwrapped form of one side of an impl signature check, the type the compiler's
+# xa-tr-exp-ty gives it. A malformed annotation comes back unexpanded (the expander leaves it to validation).
+def xae_impl_sig_type(texpr, smap):
+    return xae_type_unstruct(xae_expand_type(texpr, smap, {}, {}, {}))
+
 # Rejects an impl parameter or return type that is not the trait signature type with the type parameter bound
-# to the impl's concrete type (normalised comparison, so aliases and struct/data spellings agree). `pre` names
-# the offending position and `verb` carries the compiler's wording for it.
+# to the impl's concrete type. Both sides are compared as the compiler's xa-tr-ty-key compares them, by the
+# case-insensitive structure of their alias-expanded, struct-unwrapped forms: aliases and `(struct X)` spellings
+# agree, while a different type and a malformed one (`(fn i64 str)`, `(fn i64)`, `(list Bogus 1 2)`, `(1 2)`, an
+# annotation holding a dotted pair) never equal the validated trait type and are the compiler's mismatch, reported
+# before any later parameter validation. An alias arity error in the annotation is raised by the expansion, as
+# in the compiler. `pre` names the offending position and `verb` carries the compiler's wording for it.
 def xae_impl_chk_type(actual, expected, pre: str, verb: str, tname: str, ty: str, tp: str, tysym, smap):
-    want = xae_subst_tparam(expected, tp, tysym)
-    if al_equal(xae_norm_type(want, {}, smap), xae_norm_type(actual, {}, smap)):
+    want = xae_impl_sig_type(xae_subst_tparam(expected, tp, tysym), smap)
+    if (al_truthy(xae_type_tree_proper_p([actual])) and
+        al_equal(string_downcase(xae_format_sexp(want)), string_downcase(xae_format_sexp(xae_impl_sig_type(actual, smap))))):
         return True
     else:
         return xae_raise(("Impl error: " + pre + " of trait " + tname + " for " + ty + " " + verb + " " + xae_format_sexp(want) + ", got " + xae_format_sexp(actual)))
@@ -7897,9 +7961,10 @@ def xae_xat_chk_cons(cns, ps, args, hn: str, smap):
             return xae_raise(("Type error: cannot infer type argument " + tp + " of constrained generic " + hn))
 
 # Resolves a declared type expression to a concrete impl target type name (expanding aliases and ignoring active
-# type parameters), or "" when the type is generic, container-shaped, or unknown.
+# type parameters), or "" when the type is generic, container-shaped, unknown, or not well formed. The prescan and
+# the audits read unvalidated annotations, so a malformed one (dotted, bad arity) is left to the def's own check.
 def xae_xat_decl_tyname(texpr, tpset, smap) -> str:
-    if (texpr is None):
+    if ((texpr is None) or (not al_truthy(xae_type_expr_p(texpr, smap, tpset)))):
         return ""
     else:
         typ = xae_expand_type(texpr, smap, tpset, {}, {})
@@ -22668,7 +22733,99 @@ def xae_test_t9c_xat():
                                                                                                                                                                                                                 (
                                                                                                                                                                                                                     (
                                                                                                                                                                                                                         (
-                                                                                                                                                                                                                            xae_assert_run("t9c-bind-typed-receiver-ok", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def (max-of (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))\n       (bind ((x i64) (y i64)) (values 1 2) (+ (cmp x y) (max-of x y)))", 1, xae_make_env())
+                                                                                                                                                                                                                            (
+                                                                                                                                                                                                                                (
+                                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                                        (
+                                                                                                                                                                                                                                            (
+                                                                                                                                                                                                                                                (
+                                                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                                                        (
+                                                                                                                                                                                                                                                            (
+                                                                                                                                                                                                                                                                (
+                                                                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                                                                        (
+                                                                                                                                                                                                                                                                            (
+                                                                                                                                                                                                                                                                                (
+                                                                                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                                                                                        (
+                                                                                                                                                                                                                                                                                            (
+                                                                                                                                                                                                                                                                                                (
+                                                                                                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                                                                                                        xae_assert_run("t10-impl-fn-nil-params-ok", "(trait (Mk a) (mk ((x a)) -> (fn () str)))\n       (impl (Mk i64) (def mk ((x i64)) -> (fn nil str) (lambda () -> str \"ok\")))\n       (funcall (mk 1))", "ok", xae_make_env())
+                                                                                                                                                                                                                                                                                                        if al_truthy(xae_assert_run("t10-impl-fn-sig-ok", "(type F (fn (i64) str))\n       (struct Pt (v i64))\n       (trait (Show a) (show ((x a) (f (fn (i64) str))) -> F))\n       (impl (Show i64) (def show ((x i64) (f F)) -> (fn (i64) str) f))\n       (impl (Show Pt) (def show ((x (struct Pt)) (f (FN (I64) STR))) -> F\n         (lambda ((n i64)) -> str (funcall f (+ n (pt-v x))))))\n       (cat (funcall (show 1 (lambda ((n i64)) -> str \"a\")) 0)\n            (funcall (show (make-pt 2) (lambda ((n i64)) -> str (str n))) 3))", "a5", xae_make_env()))
+                                                                                                                                                                                                                                                                                                        else None
+                                                                                                                                                                                                                                                                                                    )
+                                                                                                                                                                                                                                                                                                    if al_truthy(xae_assert_err_msg("t10-impl-alias-arity-type-error", "(type (Box a) (list a))\n       (trait (Show a) (show ((x a)) -> str))\n       (impl (Show i64) (def show ((x Box)) -> str \"i\"))\n       42", "Type error: type box expects 1 type argument, got 0", xae_make_env()))
+                                                                                                                                                                                                                                                                                                    else None
+                                                                                                                                                                                                                                                                                                )
+                                                                                                                                                                                                                                                                                                if al_truthy(xae_assert_err_msg("t10-impl-alias-param-shown-expanded", "(type Num i64)\n       (trait (Show a) (show ((x a) (k Num)) -> str))\n       (impl (Show i64) (def show ((x i64) (k str)) -> str \"i\"))\n       42", "Impl error: parameter k of method show of trait show for i64 must have type i64, got str", xae_make_env()))
+                                                                                                                                                                                                                                                                                                else None
+                                                                                                                                                                                                                                                                                            )
+                                                                                                                                                                                                                                                                                            if al_truthy(xae_assert_err_msg("t10-impl-fn-alias-mismatch-ret", "(type F (fn (i64) str))\n       (trait (Show a) (show ((x a)) -> F))\n       (impl (Show i64) (def show ((x i64)) -> (fn (str) str) (lambda ((n str)) -> str n)))\n       42", "Impl error: method show of trait show for i64 must return (fn (i64) str), got (fn (str) str)", xae_make_env()))
+                                                                                                                                                                                                                                                                                            else None
+                                                                                                                                                                                                                                                                                        )
+                                                                                                                                                                                                                                                                                        if al_truthy(xae_assert_err_msg("t10-impl-list-elem-mismatch-ret", "(trait (Show a) (show ((x a)) -> (list i64)))\n       (impl (Show i64) (def show ((x i64)) -> (list str) nil))\n       42", "Impl error: method show of trait show for i64 must return (list i64), got (list str)", xae_make_env()))
+                                                                                                                                                                                                                                                                                        else None
+                                                                                                                                                                                                                                                                                    )
+                                                                                                                                                                                                                                                                                    if al_truthy(xae_assert_err_msg("t10-impl-fn-param-type-mismatch-ret", "(trait (Show a) (show ((x a)) -> (fn (i64) str)))\n       (impl (Show i64) (def show ((x i64)) -> (fn (str) str) (lambda ((n str)) -> str n)))\n       42", "Impl error: method show of trait show for i64 must return (fn (i64) str), got (fn (str) str)", xae_make_env()))
+                                                                                                                                                                                                                                                                                    else None
+                                                                                                                                                                                                                                                                                )
+                                                                                                                                                                                                                                                                                if al_truthy(xae_assert_err_msg("t10-impl-non-type-ret", "(trait (Show a) (show ((x a)) -> any))\n       (impl (Show i64) (def show ((x i64)) -> (1 2) 42))\n       (show 1)", "Impl error: method show of trait show for i64 must return any, got (1 2)", xae_make_env()))
+                                                                                                                                                                                                                                                                                else None
+                                                                                                                                                                                                                                                                            )
+                                                                                                                                                                                                                                                                            if al_truthy(xae_assert_err_msg("t10-impl-list-bad-arity-ret", "(trait (Show a) (show ((x a)) -> (list i64)))\n       (impl (Show i64) (def show ((x i64)) -> (list Bogus 1 2) nil))\n       (show 1)", "Impl error: method show of trait show for i64 must return (list i64), got (list bogus 1 2)", xae_make_env()))
+                                                                                                                                                                                                                                                                            else None
+                                                                                                                                                                                                                                                                        )
+                                                                                                                                                                                                                                                                        if al_truthy(xae_assert_err_msg("t10-impl-fn-no-ret-vs-fn-param", "(trait (Show a) (show ((x a) (f (fn (i64) str))) -> str))\n       (impl (Show i64) (def show ((x i64) (f (fn i64))) -> str \"i\"))\n       42", "Impl error: parameter f of method show of trait show for i64 must have type (fn (i64) str), got (fn i64)", xae_make_env()))
+                                                                                                                                                                                                                                                                        else None
+                                                                                                                                                                                                                                                                    )
+                                                                                                                                                                                                                                                                    if al_truthy(xae_assert_err_msg("t10-impl-fn-no-ret-vs-fn-ret", "(trait (Show a) (show ((x a)) -> (fn (i64) str)))\n       (impl (Show i64) (def show ((x i64)) -> (fn i64) (lambda ((n i64)) -> str \"i\")))\n       (show 1)", "Impl error: method show of trait show for i64 must return (fn (i64) str), got (fn i64)", xae_make_env()))
+                                                                                                                                                                                                                                                                    else None
+                                                                                                                                                                                                                                                                )
+                                                                                                                                                                                                                                                                if al_truthy(xae_assert_err_msg("t10-impl-fn-nonlist-vs-fn-param", "(trait (Show a) (show ((x a) (f (fn (i64) str))) -> str))\n       (impl (Show i64) (def show ((x i64) (f (fn i64 str))) -> str \"i\"))\n       42", "Impl error: parameter f of method show of trait show for i64 must have type (fn (i64) str), got (fn i64 str)", xae_make_env()))
+                                                                                                                                                                                                                                                                else None
+                                                                                                                                                                                                                                                            )
+                                                                                                                                                                                                                                                            if al_truthy(xae_assert_err_msg("t10-impl-fn-nonlist-vs-fn-ret", "(trait (Show a) (show ((x a)) -> (fn (i64) str)))\n       (impl (Show i64) (def show ((x i64)) -> (fn i64 str) (lambda ((n i64)) -> str \"i\")))\n       42", "Impl error: method show of trait show for i64 must return (fn (i64) str), got (fn i64 str)", xae_make_env()))
+                                                                                                                                                                                                                                                            else None
+                                                                                                                                                                                                                                                        )
+                                                                                                                                                                                                                                                        if al_truthy(xae_assert_impl_sig_rejects("t10-impl-malformed", [
+                                                                                                                                                                                                                                                            "(fn i64 str)",
+                                                                                                                                                                                                                                                            "(fn i64 str !io)",
+                                                                                                                                                                                                                                                            "(function i64 str)",
+                                                                                                                                                                                                                                                            "(fn 123 str)",
+                                                                                                                                                                                                                                                            "(list (fn i64 str))",
+                                                                                                                                                                                                                                                            "(vec (fn i64 str))",
+                                                                                                                                                                                                                                                            "(? (fn i64 str))",
+                                                                                                                                                                                                                                                            "(or (fn i64 str) str)",
+                                                                                                                                                                                                                                                            "(pair i64 (fn i64 str))",
+                                                                                                                                                                                                                                                            "(map str (fn 1 2))",
+                                                                                                                                                                                                                                                            "(fn (i64 . str) str)",
+                                                                                                                                                                                                                                                            "(fn i64)",
+                                                                                                                                                                                                                                                            "(fn)",
+                                                                                                                                                                                                                                                            "(list . i64)",
+                                                                                                                                                                                                                                                            "int"
+                                                                                                                                                                                                                                                        ]))
+                                                                                                                                                                                                                                                        else None
+                                                                                                                                                                                                                                                    )
+                                                                                                                                                                                                                                                    if al_truthy(xae_assert_err_msg("t10-impl-dotted-ret-type-mismatch", "(trait (Show a) (show ((x a)) -> str))\n       (impl (Show i64) (def show ((x i64)) -> (list (str . 1)) \"i\"))\n       42", "Impl error: method show of trait show for i64 must return str, got (list (str . 1))", xae_make_env()))
+                                                                                                                                                                                                                                                    else None
+                                                                                                                                                                                                                                                )
+                                                                                                                                                                                                                                                if al_truthy(xae_assert_err_msg("t10-impl-dotted-param-type-mismatch", "(trait (Show a) (show ((x a)) -> str))\n       (impl (Show i64) (def show ((x (list (i64 . 1)))) -> str \"i\"))\n       42", "Impl error: parameter x of method show of trait show for i64 must have type i64, got (list (i64 . 1))", xae_make_env()))
+                                                                                                                                                                                                                                                else None
+                                                                                                                                                                                                                                            )
+                                                                                                                                                                                                                                            if al_truthy(xae_assert_err_msg("t10-prescan-keeps-def-diagnostic-order", "(type (Box a) (list a))\n       (def f ((x Q)) -> Box 1)\n       42", "Type error: unknown type q", xae_make_env()))
+                                                                                                                                                                                                                                            else None
+                                                                                                                                                                                                                                        )
+                                                                                                                                                                                                                                        if al_truthy(xae_assert_err_msg("t10-prescan-dotted-ret-forward-trait-call", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def g () -> i64 (cmp 1 (f)))\n       (def f () -> (i64 . 1) 1)\n       42", "Type error: invalid type expression (i64 . 1)", xae_make_env()))
+                                                                                                                                                                                                                                        else None
+                                                                                                                                                                                                                                    )
+                                                                                                                                                                                                                                    if al_truthy(xae_assert_err_msg("t10-prescan-dotted-ret-type", "(def f () -> (i64 . 1) 1)\n       42", "Type error: invalid type expression (i64 . 1)", xae_make_env()))
+                                                                                                                                                                                                                                    else None
+                                                                                                                                                                                                                                )
+                                                                                                                                                                                                                                if al_truthy(xae_assert_run("t9c-bind-typed-receiver-ok", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def (max-of (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))\n       (bind ((x i64) (y i64)) (values 1 2) (+ (cmp x y) (max-of x y)))", 1, xae_make_env()))
+                                                                                                                                                                                                                                else None
+                                                                                                                                                                                                                            )
                                                                                                                                                                                                                             if al_truthy(xae_assert_err_msg("t9c-quasiquote-unquote-arity-rejected", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def (max-of (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))\n       (def go () -> i64 (if nil (car `(,(max-of 1))) 5))\n       (go)", "Type error: constrained generic max-of expects 2 arguments", xae_make_env()))
                                                                                                                                                                                                                             else None
                                                                                                                                                                                                                         )
@@ -22831,6 +22988,18 @@ def xae_test_t9c_xat():
         if al_truthy(xae_assert_err_msg("t9c-impl-drops-trait-effect", "(trait (Emit a) (emit ((x a)) -> i64 !io))\n       (impl (Emit i64) (def emit ((x i64)) -> i64 x))", "Impl error: method emit of trait emit for i64 declares effects that differ from the trait", xae_make_env()))
         else None
     )
+
+# Asserts that each impl annotation in `tys` (source text, printed back verbatim) is the compiler's signature
+# mismatch, never an evaluator crash or a silent acceptance, as a parameter and as a return type of a `Show` impl.
+# !caps: (!io !fs !net !exec !actors !jit !try)
+def xae_assert_impl_sig_rejects(label: str, tys):
+    if (not pairp(tys)):
+        return True
+    elif (al_truthy(xae_assert_err_msg((label + "-param " + head(tys)), ("(trait (Show a) (show ((x a)) -> str)) (impl (Show i64) (def show ((x " + head(tys) + ")) -> str \"i\")) 42"), ("Impl error: parameter x of method show of trait show for i64 must have type i64, got " + head(tys)), xae_make_env())) and
+        al_truthy(xae_assert_err_msg((label + "-ret " + head(tys)), ("(trait (Show a) (show ((x a)) -> str)) (impl (Show i64) (def show ((x i64)) -> " + head(tys) + " \"i\")) 42"), ("Impl error: method show of trait show for i64 must return str, got " + head(tys)), xae_make_env()))):
+        return xae_assert_impl_sig_rejects(label, tail(tys))
+    else:
+        return None
 
 # Dispatches a single built-in self-test suite by short name across all 16 verification suites.
 # !caps: (!io !fs !net !exec !actors !jit !try)

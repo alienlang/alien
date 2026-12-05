@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 1158 fns, 0 structs | 6 effectful]
+// [Alien pure view (ts) | 1159 fns, 0 structs | 6 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3124,9 +3124,20 @@ export function xaBeA64PushPhdr(flags: unknown, off: unknown, vaddr: unknown, fi
 }
 
 /**
+ * File offset and virtual address of the RW data segment behind `code-end` code bytes, as (offset . vaddr). The
+ * offset is only 16-byte aligned, so no zero padding fills the file up to a 64 KiB boundary; the address keeps
+ * it congruent modulo the 64 KiB maximum page size and starts past the code segment's last 64 KiB page, so
+ * 4/16/64 KiB page kernels and qemu-aarch64 map the two segments without overlap.
+ */
+export function xaBeA64DataSegLayout(codeEnd: bigint, vbase: bigint): unknown {
+  const off = xaBeA64AlignUp(codeEnd, 16n);
+  return cons(off, ((vbase + xaBeA64AlignUp(codeEnd, 65536n)) + (off & 65535n)));
+}
+
+/**
  * Two-segment static Linux AArch64 ELF64 writer:
  * Segment 0 (RX): ELF header + 2 Phdrs (176B) + code-forms
- * Segment 1 (RW): 64KiB-aligned data-forms + bss
+ * Segment 1 (RW): data-forms + bss, unpadded in the file and 64 KiB page-congruent in memory
  */
 export function xaBeA64EmitElf(codeForms: unknown, dataForms: unknown, bssSize: unknown): unknown {
   const vbase = 4194304n;
@@ -3135,8 +3146,9 @@ export function xaBeA64EmitElf(codeForms: unknown, dataForms: unknown, bssSize: 
   const codeEnd = nth(0n, cinfo);
   const tbl1 = nth(1n, cinfo);
   const wcode = nth(2n, cinfo);
-  const dataOff = xaBeA64AlignUp(codeEnd, 65536n);
-  const dataVaddr = (vbase + dataOff);
+  const dseg = xaBeA64DataSegLayout(codeEnd, vbase);
+  const dataOff = head(dseg);
+  const dataVaddr = tail(dseg);
   const dlay = xaBeA64LayoutLoop(dataForms, 0n, dataVaddr, null, tbl1);
   const dataSz = head(dlay);
   const tbl2 = tail(dlay);
@@ -15141,8 +15153,9 @@ function xaBeA64ParMergePackedBss(codeChunks: unknown, dataForms: unknown, bssSi
   const codeEnd = nth(0n, sh);
   const tbl1 = nth(1n, sh);
   const placed = nth(2n, sh);
-  const dataOff = xaBeA64AlignUp(codeEnd, 65536n);
-  const dataVaddr = (vbase + dataOff);
+  const dseg = xaBeA64DataSegLayout(codeEnd, vbase);
+  const dataOff = head(dseg);
+  const dataVaddr = tail(dseg);
   const dlay = xaBeA64LayoutLoop(dataForms, 0n, dataVaddr, null, tbl1);
   const dataSz = head(dlay);
   const tbl2 = tail(dlay);
@@ -45193,7 +45206,11 @@ export function xaBeA64Selftest(): unknown {
     [sym("svc"), 0n]
   ], [[sym("lbl"), "msg"], [sym("bytes"), "ok"], [sym("zeros"), 6n]], 0n);
   const _e2 = (
-    ((head(rawElf) > 120n) && (head(seg2Elf) > 65536n))
+    ((head(rawElf) > 120n) &&
+      (head(seg2Elf) > 176n) &&
+      (head(seg2Elf) < 65536n) &&
+      al_equal(xaBeA64DataSegLayout(290001n, 4194304n), cons(290016n, 4549856n)) &&
+      al_equal(xaBeA64DataSegLayout(65536n, 4194304n), cons(65536n, 4259840n)))
       ? null
       : (() => { throw new Error("elf size check failed"); })()
   );
@@ -45564,7 +45581,7 @@ export function xaBeA64Selftest(): unknown {
                                                                                       ? (
                                                                                         al_truthy(xaBeA64IrHasLblDefP(trIr, "rt_unwind_return"))
                                                                                           ? (
-                                                                                            (head(trElf) > 65536n)
+                                                                                            (head(trElf) > 176n)
                                                                                               ? (
                                                                                                 al_truthy(nth(3n, xaBeA64RtAbi("rt_b_i64_vec_ref")))
                                                                                                   ? (
@@ -46564,7 +46581,7 @@ export function xaBeA64Selftest(): unknown {
                                                                                                                                                                                             (!(xaAirRtFindFn(xaAirModFuncs(shkF64), "rt_bt_scan_tbl") === null))
                                                                                                                                                                                               ? (
                                                                                                                                                                                                 al_equal(nth(2n, btblA64), [sym("u64"), 1112817986n])
-                                                                                                                                                                                                  ? ((head(pkElf) > 65536n) ? r1Ok : null)
+                                                                                                                                                                                                  ? ((head(pkElf) > 176n) ? ((head(pkElf) < 65536n) ? r1Ok : null) : null)
                                                                                                                                                                                                   : null
                                                                                                                                                                                               )
                                                                                                                                                                                               : null

@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; A trait returning (fn (i64) str) is not matched by an impl returning the malformed (fn i64 str).
+(trait (Show a) (show ((x a)) -> (fn (i64) str)))
+(impl (Show i64) (def show ((x i64)) -> (fn i64 str) (lambda ((n i64)) -> str "i")))
+(def main () (funcall (show 1) 2))
