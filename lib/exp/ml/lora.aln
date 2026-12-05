@@ -51,6 +51,9 @@
         ((fx<= r 0) (error "lora: rank must be positive"))
         ((not (num/f64-finite-p a)) (error "lora: alpha must be finite"))
         ((f64< a 0.0) (error "lora: alpha must be non-negative"))
+        ((let ((sc (f64/ a (f64 r))))
+           (or (not (num/f64-finite-p sc)) (f64> sc 3.4028234663852886e38)))
+         (error "lora: alpha / rank must be finite in f32"))
         (t t))))
 
   ;; Converts an integer seed or Philox key pair into a normalized Philox key pair.

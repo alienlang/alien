@@ -121406,7 +121406,9 @@ zD U2 ^ !zD0 #AA
   (xa-be-x64-compile-jit-from-cmod (car (xa-be-x64-jit-frontend forms)) symalist jitvbase))
 
 ;; Hardened sandbox front end (AST shape/cost budget, purity, no defmacro, no std redefinition, static caps) that
-;; compiles untrusted forms into a fuel-ticked x86-64 AIR W^X JIT package.
+;; compiles untrusted forms into a fuel-ticked x86-64 AIR W^X JIT package. Macros expand once, under the node
+;; budget, and the scan takes that output as is: a second expansion would rerun trait Pass A over its own
+;; `__xat_` helpers and reject them.
 (def xa-be-x64-compile-jit-sandbox (forms0 symalist jitvbase caps) !io
   (let* ((forms (xa-norm-vec-lits forms0))
          (mscratch (xa-macro-scratch-caps-p caps))
@@ -121427,7 +121429,7 @@ zD U2 ^ !zD0 #AA
          (cf (xa-cflags-with-tc (list nil cspec t) (xa-cli-no-typecheck-direct-p) (xa-cli-strict-types-direct-p)))
          (mod0a (xa-cmod-new))
          (mod0 (xa-be-x64-cmod-set-pure-o2 mod0a (list nil nil nil cf)))
-         (mod1 (xa-rstl-lower-cmod (xa-scan-top-loop pforms mod0)))
+         (mod1 (xa-rstl-lower-cmod (xa-scan-top-loop-pre pforms mod0)))
          (mod1u (xa-check-unique-mod (xa-check-fn-caps-mod (xa-check-jit-export-uniq mod1) t)))
          (mod1s (xa-shake-mod mod1u nil))
          (mod1c (xa-check-caps-mod (xa-check-fn-caps-mod mod1s t)))
@@ -149629,6 +149631,7 @@ zD U2 ^ !zD0 #AA
     (xa-be-a64-emit-jit code-forms udata ext-tbl jitvbase)))
 
 ;; Compile raw Alien AST forms (with macro/std expansion and type inference) into an in-process AArch64 JIT image.
+;; The scan takes the already expanded forms as is, like the x86-64 JIT (no second macro expansion).
 (def xa-be-a64-compile-jit (forms symalist jitvbase) (!jit !io !try)
   (let* ((uforms (xa-expand-user-macros forms))
          (mforms (xa-prep-forms-with uforms (or (xa-forms-use-std-p (list uforms)) (xa-air-rest-apply-plp-p uforms))))
@@ -149636,13 +149639,14 @@ zD U2 ^ !zD0 #AA
          (strict-tc (xa-cli-strict-types-p))
          (mod0a (xa-cmod-new))
          (mod0 (if (or no-tc strict-tc) (xa-cmod-upd mod0a :o2 (list nil nil nil (xa-cflags-with-tc nil no-tc strict-tc))) mod0a))
-         (mod1 (xa-rstl-lower-cmod (xa-scan-top-loop mforms mod0)))
+         (mod1 (xa-rstl-lower-cmod (xa-scan-top-loop-pre mforms mod0)))
          (mod1s (xa-shake-mod (xa-check-unique-mod (xa-check-fn-caps-mod (xa-check-jit-export-uniq mod1) nil)) nil))
          (mod1f (xa-infer-fixparams mod1s))
          (mod1ty (xa-infer-types-mod mod1f)))
     (xa-be-a64-compile-jit-from-cmod mod1ty symalist jitvbase)))
 
 ;; Validate AST depth/purity/capabilities and compile untrusted forms into a fuel-checked AArch64 sandbox JIT image.
+;; Macros expand once, under the node budget, and the scan takes that output as is (as on x86-64).
 (def xa-be-a64-compile-jit-sandbox (forms0 symalist jitvbase caps) !io
   (let* ((forms (xa-norm-vec-lits forms0))
          (mscratch (xa-macro-scratch-caps-p caps))
@@ -149663,7 +149667,7 @@ zD U2 ^ !zD0 #AA
          (cf (xa-cflags-with-tc (list nil cspec t) (xa-cli-no-typecheck-direct-p) (xa-cli-strict-types-direct-p)))
          (mod0a (xa-cmod-new))
          (mod0 (xa-cmod-upd mod0a :pure t :o2 (list nil nil nil cf)))
-         (mod1 (xa-rstl-lower-cmod (xa-scan-top-loop pforms mod0)))
+         (mod1 (xa-rstl-lower-cmod (xa-scan-top-loop-pre pforms mod0)))
          (mod1u (xa-check-unique-mod (xa-check-fn-caps-mod (xa-check-jit-export-uniq mod1) t)))
          (mod1s (xa-shake-mod mod1u nil))
          (mod1c (xa-check-caps-mod (xa-check-fn-caps-mod mod1s t)))
@@ -160999,13 +161003,14 @@ zD U2 ^ !zD0 #AA
                 (equal hn "type")
                 (equal hn "trait")
                 (equal hn "impl")
-                (equal hn "__xa_type_meta")
                 (equal hn "def")
                 (equal hn "def-")
                 (equal hn "__xa_mod_priv_meta")
                 (equal hn "__xa_mod_top"))
               t)
-             ((or (equal hn "export") (equal hn "extern-c") (equal hn "export-c")) (xa-mac-top-needs-p (cdr forms)))
+             ((or (equal hn "export") (equal hn "extern-c") (equal hn "export-c")
+                (equal hn "__xa_type_meta") (equal hn "__xa_struct_meta") (equal hn "__xa_data_meta"))
+              (xa-mac-top-needs-p (cdr forms)))
              ((or (equal hn "defun") (equal hn "defun-local"))
               (let ((sig (xa-split-defun-sig (cdr (cdr (cdr f))))))
                 (if (or (pairp (nth 1 f))
@@ -169062,8 +169067,7 @@ zD U2 ^ !zD0 #AA
     ((pairp forms)
      (let ((f (car forms)))
        (if (and (pairp f) (symbolp (car f))
-                (let ((hn (string-downcase (str (car f)))))
-                  (or (equal hn "type") (equal hn "__xa_type_meta"))))
+                (equal (string-downcase (str (car f))) "type"))
          t
          (xa-ta-has-alias-p (cdr forms) ifm))))
     ((pairp ifm)
@@ -169679,10 +169683,10 @@ zD U2 ^ !zD0 #AA
       (if (and (pairp f) (symbolp (car f)))
         (let ((hn (string-downcase (str (car f)))))
           (cond
-            ((or (equal hn "type") (equal hn "__xa_type_meta"))
+            ((equal hn "type")
              (xa-ta-rw-top-loop (cdr forms) sdmap declstbl tamap tlim acc))
             ((or (equal hn "export") (equal hn "extern-c") (equal hn "export-c") (equal hn "__xa_mod_priv_meta")
-                 (equal hn "__xa_struct_meta") (equal hn "__xa_data_meta"))
+                 (equal hn "__xa_struct_meta") (equal hn "__xa_data_meta") (equal hn "__xa_type_meta"))
              (xa-ta-rw-top-loop (cdr forms) sdmap declstbl tamap tlim (cons f acc)))
             ((equal hn "__xa_mod_top")
              (let ((ni (xa-ta-rw-expr-eval (nth 2 f) nil sdmap tamap tlim nil)))

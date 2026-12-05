@@ -30075,7 +30075,9 @@ func xaBeX64CompileJit(forms any, symalist any, jitvbase any) any {
 }
 
 // Hardened sandbox front end (AST shape/cost budget, purity, no defmacro, no std redefinition, static caps) that
-// compiles untrusted forms into a fuel-ticked x86-64 AIR W^X JIT package.
+// compiles untrusted forms into a fuel-ticked x86-64 AIR W^X JIT package. Macros expand once, under the node
+// budget, and the scan takes that output as is: a second expansion would rerun trait Pass A over its own
+// `__xat_` helpers and reject them.
 // !caps: !io
 func xaBeX64CompileJitSandbox(forms0 any, symalist any, jitvbase any, caps any) any {
 	forms := xaNormVecLits(forms0)
@@ -30095,7 +30097,7 @@ func xaBeX64CompileJitSandbox(forms0 any, symalist any, jitvbase any, caps any) 
 	cf := xaCflagsWithTc([]any{nil, cspec, true}, xaCliNoTypecheckDirectP(), xaCliStrictTypesDirectP())
 	mod0a := xaCmodNew()
 	mod0 := xaBeX64CmodSetPureO2(mod0a, []any{nil, nil, nil, cf})
-	mod1 := xaRstlLowerCmod(xaScanTopLoop(pforms, mod0))
+	mod1 := xaRstlLowerCmod(xaScanTopLoopPre(pforms, mod0))
 	mod1u := xaCheckUniqueMod(xaCheckFnCapsMod(xaCheckJitExportUniq(mod1), true))
 	mod1s := xaShakeMod(mod1u, nil)
 	mod1c := xaCheckCapsMod(xaCheckFnCapsMod(mod1s, true))
