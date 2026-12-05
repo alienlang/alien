@@ -43,6 +43,10 @@ typedef enum {
     POP_TBE_FWD,
     POP_TBE_BWD_ADAGRAD,
     POP_TBE_QUANT_FWD,
+    /* CR1-W2 begin */
+    POP_INTERACT_DOT_FWD,
+    POP_INTERACT_DOT_BWD,
+    /* CR1-W2 end */
     POP_KERNEL_LAUNCH
 } RtPlanOpKind;
 
@@ -87,6 +91,9 @@ typedef struct {
     int64_t out_st[8];
     double fparams[4];
     RtPlanKernelLaunch *klaunch;
+    /* CR1-W2 begin */
+    const uint64_t *run_count_ptr;
+    /* CR1-W2 end */
 } RtPlanOp;
 
 typedef struct {
@@ -112,6 +119,9 @@ struct RtCompiledPlan {
     bool cg_disabled;
     uint64_t cg_captures;
     uint64_t cg_replays;
+    /* CR1-W2 begin */
+    uint64_t run_count;
+    /* CR1-W2 end */
     /* Persistent CUDA Graph resources and per-input signature so a shape change
      * triggers a clean re-capture. All dev_ptrs are owned by the plan and freed
      * on rt_plan_free_struct via cuMemFree_v2 (never returned to the pool). */
@@ -195,7 +205,11 @@ static bool rt_plan_is_cgraph_safe(const RtCompiledPlan *pl) {
         RtPlanOpKind k = op->kind;
         if (k == POP_UNIQUE_CONSECUTIVE || k == POP_PADDED_TO_JAGGED ||
             k == POP_HSTU_ATTN_FWD || k == POP_HSTU_ATTN_BWD ||
-            k == POP_TBE_FWD || k == POP_TBE_BWD_ADAGRAD || k == POP_TBE_QUANT_FWD) return false;
+            k == POP_TBE_FWD || k == POP_TBE_BWD_ADAGRAD || k == POP_TBE_QUANT_FWD
+            /* CR1-W2 begin */
+            || k == POP_INTERACT_DOT_FWD || k == POP_INTERACT_DOT_BWD
+            /* CR1-W2 end */
+            ) return false;
         if (k == POP_KERNEL_LAUNCH) {
             if (!op->klaunch) return false;
             if (op->klaunch->checked) return false;
@@ -702,6 +716,76 @@ static bool rt_plan_parse_op(RtState *st, char **toks, int ntoks,
         op->kind = POP_TBE_QUANT_FWD;
         return true;
     }
+    /* CR1-W2 begin */
+    if (strcmp(v, "TBE_BWD_ADAGRAD_SR") == 0) {
+        uint64_t sr_seed = 0, sr_step = 0;
+        if (ntoks != 19 ||
+            !rt_plan_parse_ref(toks[1], n_inputs, cur_op, last_use, &op->refs[0], errbuf, errsz) ||
+            !rt_plan_parse_ref(toks[2], n_inputs, cur_op, last_use, &op->refs[1], errbuf, errsz) ||
+            !rt_plan_parse_ref(toks[3], n_inputs, cur_op, last_use, &op->refs[2], errbuf, errsz) ||
+            !rt_plan_parse_ref(toks[4], n_inputs, cur_op, last_use, &op->refs[3], errbuf, errsz) ||
+            !rt_plan_parse_ref(toks[5], n_inputs, cur_op, last_use, &op->refs[4], errbuf, errsz) ||
+            !rt_plan_parse_ref(toks[6], n_inputs, cur_op, last_use, &op->refs[5], errbuf, errsz) ||
+            !rt_plan_parse_opt_ref(toks[7], n_inputs, cur_op, last_use, &op->refs[6], errbuf, errsz) ||
+            !rt_parse_i64(toks[8], &op->dims[0]) || !rt_parse_i64(toks[9], &op->dims[1]) ||
+            !rt_parse_i64(toks[10], &op->dims[2]) ||
+            !rt_plan_parse_f64_tok(toks[11], &op->fparams[0]) ||
+            !rt_plan_parse_f64_tok(toks[12], &op->fparams[1]) ||
+            !rt_plan_parse_f64_tok(toks[13], &op->fparams[2]) ||
+            !rt_parse_i64(toks[14], &op->dims[3]) || !rt_parse_i64(toks[15], &op->dims[4]) ||
+            !rt_parse_i64(toks[16], &op->dims[5]) ||
+            !rt_parse_u64(toks[17], &sr_seed) ||
+            (op->dims[3] != 0 && op->dims[3] != 1) || op->dims[4] != 1 ||
+            (op->dims[5] != 0 && op->dims[5] != 1)) {
+            if (!errbuf[0]) snprintf(errbuf, errsz, "bad plan TBE_BWD_ADAGRAD_SR (plan mode requires in_place=1)");
+            return false;
+        }
+        /* Step token accepts either a plan ref (p:N / r:N / h:N to an i64 scalar)
+         * or a literal starting step that auto-increments with pl->run_count. */
+        if (strchr(toks[18], ':') != NULL) {
+            if (!rt_plan_parse_ref(toks[18], n_inputs, cur_op, last_use, &op->refs[7], errbuf, errsz)) {
+                if (!errbuf[0]) snprintf(errbuf, errsz, "bad plan TBE_BWD_ADAGRAD_SR step ref");
+                return false;
+            }
+            op->dims[7] = 0;
+        } else {
+            if (!rt_parse_u64(toks[18], &sr_step)) {
+                snprintf(errbuf, errsz, "bad plan TBE_BWD_ADAGRAD_SR step");
+                return false;
+            }
+            op->refs[7].kind = REF_NONE;
+            op->dims[7] = (int64_t)sr_step;
+        }
+        op->dims[6] = (int64_t)sr_seed;
+        op->kind = POP_TBE_BWD_ADAGRAD;
+        return true;
+    }
+    if (strcmp(v, "INTERACT_DOT_FWD") == 0) {
+        if (ntoks != 6 ||
+            !rt_plan_parse_ref(toks[1], n_inputs, cur_op, last_use, &op->refs[0], errbuf, errsz) ||
+            !rt_plan_parse_ref(toks[2], n_inputs, cur_op, last_use, &op->refs[1], errbuf, errsz) ||
+            !rt_parse_i64(toks[3], &op->dims[0]) || !rt_parse_i64(toks[4], &op->dims[1]) ||
+            !rt_parse_i64(toks[5], &op->dims[2])) {
+            if (!errbuf[0]) snprintf(errbuf, errsz, "bad plan INTERACT_DOT_FWD");
+            return false;
+        }
+        op->kind = POP_INTERACT_DOT_FWD;
+        return true;
+    }
+    if (strcmp(v, "INTERACT_DOT_BWD") == 0) {
+        if (ntoks != 7 ||
+            !rt_plan_parse_ref(toks[1], n_inputs, cur_op, last_use, &op->refs[0], errbuf, errsz) ||
+            !rt_plan_parse_ref(toks[2], n_inputs, cur_op, last_use, &op->refs[1], errbuf, errsz) ||
+            !rt_plan_parse_ref(toks[3], n_inputs, cur_op, last_use, &op->refs[2], errbuf, errsz) ||
+            !rt_parse_i64(toks[4], &op->dims[0]) || !rt_parse_i64(toks[5], &op->dims[1]) ||
+            !rt_parse_i64(toks[6], &op->dims[2])) {
+            if (!errbuf[0]) snprintf(errbuf, errsz, "bad plan INTERACT_DOT_BWD");
+            return false;
+        }
+        op->kind = POP_INTERACT_DOT_BWD;
+        return true;
+    }
+    /* CR1-W2 end */
     if (strcmp(v, "KERNEL_LAUNCH") == 0) {
         if (ntoks < 10) {
             snprintf(errbuf, errsz, "bad plan KERNEL_LAUNCH");
@@ -896,6 +980,9 @@ static bool rt_plan_create_buf(RtState *st, const char *raw, size_t raw_len,
             strcpy(errcode, "ERR_PARSE");
             return false;
         }
+        /* CR1-W2 begin */
+        ops[i].run_count_ptr = &pl->run_count;
+        /* CR1-W2 end */
     }
     free(copy);
     for (int i = (int)k - 1; i >= 0; --i) {
@@ -1202,13 +1289,33 @@ static bool rt_plan_exec_op(RtState *st, const RtPlanOp *op,
                 strcpy(errcode, "ERR_STALE_HANDLE"); snprintf(errbuf, errsz, "stale handle"); return false;
             }
             int64_t active_rows = 0;
-            if (!rt_op_tbe_bwd_adagrad_core(st, sw, sa, sd, sro, si, sbo, spsw,
-                                            op->dims[0], op->dims[1], op->dims[2],
-                                            op->fparams[0], op->fparams[1], op->fparams[2],
-                                            (int)op->dims[3], true, NULL, NULL, &active_rows,
-                                            errcode, errbuf, errsz)) {
+            /* CR1-W2 begin */
+            uint64_t plan_run_idx = op->run_count_ptr ? *op->run_count_ptr : 0;
+            uint64_t sr_step = (uint64_t)op->dims[7] + plan_run_idx;
+            if (op->refs[7].kind != REF_NONE) {
+                RtSlot *sstep = rt_plan_resolve_slot(st, &op->refs[7], reg_h, in_slots);
+                if (!sstep) {
+                    strcpy(errcode, "ERR_STALE_HANDLE"); snprintf(errbuf, errsz, "stale step handle"); return false;
+                }
+                if (sstep->is_cuda || sstep->dtype != DT_I64 || sstep->numel < 1) {
+                    strcpy(errcode, "ERR_INVALID_ARG"); snprintf(errbuf, errsz, "plan TBE_BWD_ADAGRAD_SR step ref must be host i64 scalar"); return false;
+                }
+                int64_t raw_step = *(const int64_t *)sstep->host_ptr;
+                if (raw_step < 0) {
+                    strcpy(errcode, "ERR_INVALID_ARG"); snprintf(errbuf, errsz, "plan TBE_BWD_ADAGRAD_SR step must be non-negative"); return false;
+                }
+                sr_step = (uint64_t)raw_step;
+            }
+            if (!rt_op_tbe_bwd_adagrad_ex(st, sw, sa, sd, sro, si, sbo, spsw,
+                                          op->dims[0], op->dims[1], op->dims[2],
+                                          op->fparams[0], op->fparams[1], op->fparams[2],
+                                          (int)op->dims[3], true,
+                                          (int)op->dims[5], (uint64_t)op->dims[6], sr_step,
+                                          NULL, NULL, &active_rows,
+                                          errcode, errbuf, errsz)) {
                 return false;
             }
+            /* CR1-W2 end */
             if ((op->refs[0].kind != REF_REG || op->refs[1].kind != REF_REG) && mutated_ext) {
                 *mutated_ext = true;
             }
@@ -1232,6 +1339,23 @@ static bool rt_plan_exec_op(RtState *st, const RtPlanOp *op,
                                        (int)op->dims[3], (int)op->dims[4],
                                        out_h, errcode, errbuf, errsz);
         }
+        /* CR1-W2 begin */
+        case POP_INTERACT_DOT_FWD: {
+            RtSlot *sd = rt_plan_resolve_slot(st, &op->refs[0], reg_h, in_slots);
+            RtSlot *ss = rt_plan_resolve_slot(st, &op->refs[1], reg_h, in_slots);
+            if (!sd || !ss) { strcpy(errcode, "ERR_STALE_HANDLE"); snprintf(errbuf, errsz, "stale handle"); return false; }
+            return rt_op_interact_dot_fwd(st, sd, ss, op->dims[0], op->dims[1], op->dims[2],
+                                          out_h, errcode, errbuf, errsz);
+        }
+        case POP_INTERACT_DOT_BWD: {
+            RtSlot *sdo = rt_plan_resolve_slot(st, &op->refs[0], reg_h, in_slots);
+            RtSlot *sd = rt_plan_resolve_slot(st, &op->refs[1], reg_h, in_slots);
+            RtSlot *ss = rt_plan_resolve_slot(st, &op->refs[2], reg_h, in_slots);
+            if (!sdo || !sd || !ss) { strcpy(errcode, "ERR_STALE_HANDLE"); snprintf(errbuf, errsz, "stale handle"); return false; }
+            return rt_op_interact_dot_bwd(st, sdo, sd, ss, op->dims[0], op->dims[1], op->dims[2],
+                                          out_h, errcode, errbuf, errsz);
+        }
+        /* CR1-W2 end */
         case POP_KERNEL_LAUNCH: {
             const RtPlanKernelLaunch *kl = op->klaunch;
             if (!kl || kl->kid <= 0 || kl->kid >= RT_MAX_KERNELS || !st->kernels[kl->kid].in_use) {
@@ -1772,6 +1896,9 @@ cg_replay_fail:
     }
     uint64_t eager_out_h[RT_PLAN_MAX_IO] = {0};
     for (int i = 0; i < pl->n_outputs; ++i) eager_out_h[i] = reg_h[pl->out_regs[i]];
+    /* CR1-W2 begin */
+    pl->run_count++;
+    /* CR1-W2 end */
     rt_plan_send_outputs(st, fd, req_id, eager_out_h, pl->n_outputs);
     return;
 
