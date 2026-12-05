@@ -1,4 +1,4 @@
-;;; tests/acr/t_hunt2b_http_te_token.aln -- HTTP Transfer-Encoding token & RFC 9112 Section 6.1 HTTP/1.0 close tests
+;;; tests/acr/t_hunt2b_http_te_token.aln -- HTTP Transfer-Encoding token & RFC 9112 Section 6.1 HTTP/1.0 tests
 
 (import acr_net :as net)
 (import acr_http :as http)
@@ -154,10 +154,138 @@
         (http/acr-http-stop hsrv)
         t))))
 
-;; Run malformed Transfer-Encoding response rejection plus HTTP/1.0 + TE close regressions over TCP and TLS.
+;; Stream "hello " and "world" for /stream through acr-http-stream-start/chunk/end, else 404.
+(def- (stream-handler v w) ((req0 (map sym v))) -> (map sym w) (!io !actors)
+  (let* ((req (if (fx= 0 1) 'req req0))
+         (path (get req ':path)))
+    (if (equal path "/stream")
+      (let ((st (http/acr-http-stream-start req 200 (map "content-type" "text/plain" "connection" "keep-alive"))))
+        (http/acr-http-stream-chunk st "hello ")
+        (http/acr-http-stream-chunk st "world")
+        (http/acr-http-stream-end st))
+      (http/acr-http-text 404 "missing"))))
+
+;; Return the bytes after the first CRLFCRLF of wire, or "" when there is no complete head.
+(def- wire-body ((wire str)) -> str
+  (let ((sep (string-find wire "\r\n\r\n" 0)))
+    (if (fx>= sep 0) (sub wire (fx+ sep 4) (len wire)) "")))
+
+;; Assert an HTTP/1.0 streamed response carries no Transfer-Encoding, a raw body and exactly one Connection: close.
+(def- verify-http10-stream-wire ((tag str) (wire str)) -> bool
+  (check (cat tag ": starts with HTTP/1.1 200 OK") (string-eq-at wire 0 "HTTP/1.1 200 OK\r\n"))
+  (check (cat tag ": zero transfer-encoding for an HTTP/1.0 request") (fx< (string-find wire "transfer-encoding" 0) 0))
+  (check (cat tag ": emits connection: close") (fx>= (string-find wire "connection: close\r\n" 0) 0))
+  (check (cat tag ": zero keep-alive (handler value dropped)") (fx< (string-find wire "keep-alive" 0) 0))
+  (check (cat tag ": raw close-delimited body") (equal (wire-body wire) "hello world")))
+
+;; Verify RFC 9112 Section 6.1 server streaming over plaintext TCP: an HTTP/1.0 request (with or without
+;; Connection: keep-alive) gets a raw close-delimited body, while HTTP/1.1 keeps chunked keep-alive framing.
+(def- test-http10-stream-tcp () -> bool (!io !actors)
+  (let* ((srv (http/acr-http-start 0 stream-handler (map)))
+         (port (http/acr-http-port srv)))
+    (let ((fd1 (net/acr-tcp-connect-opt "127.0.0.1" port 3000)))
+      (if (null fd1)
+        (progn (http/acr-http-stop srv) (error "t_hunt2b_http_te_token FAIL: stream connect 1"))
+        (progn
+          (net/acr-tcp-write-opt fd1 "GET /stream HTTP/1.0\r\n\r\n" 3000)
+          (let ((wire (read-tcp-to-close fd1 nil)))
+            (net/acr-tcp-close fd1)
+            (verify-http10-stream-wire "tcp-http10-stream" wire)))))
+    (let ((fd2 (net/acr-tcp-connect-opt "127.0.0.1" port 3000)))
+      (if (null fd2)
+        (progn (http/acr-http-stop srv) (error "t_hunt2b_http_te_token FAIL: stream connect 2"))
+        (progn
+          (net/acr-tcp-write-opt fd2 "GET /stream HTTP/1.0\r\nConnection: keep-alive\r\n\r\n" 3000)
+          (let ((wire (read-tcp-to-close fd2 nil)))
+            (net/acr-tcp-close fd2)
+            (verify-http10-stream-wire "tcp-http10-ka-stream" wire)))))
+    ;; Control check: HTTP/1.1 streams stay chunked and keep-alive, then serve a pipelined follow-up.
+    (let ((fd3 (net/acr-tcp-connect-opt "127.0.0.1" port 3000)))
+      (if (null fd3)
+        (progn (http/acr-http-stop srv) (error "t_hunt2b_http_te_token FAIL: stream connect 3"))
+        (progn
+          (net/acr-tcp-write-opt fd3
+            (cat "GET /stream HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+                 "GET /missing HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n") 3000)
+          (let ((wire (read-tcp-to-close fd3 nil)))
+            (net/acr-tcp-close fd3)
+            (check "tcp-http11-stream: chunked framing" (fx>= (string-find wire "transfer-encoding: chunked\r\n" 0) 0))
+            (check "tcp-http11-stream: keep-alive" (fx>= (string-find wire "connection: keep-alive\r\n" 0) 0))
+            (check "tcp-http11-stream: chunked body then pipelined 404"
+              (fx>= (string-find wire "\r\n\r\n6\r\nhello \r\n5\r\nworld\r\n0\r\n\r\nHTTP/1.1 404" 0) 0))))))
+    (http/acr-http-stop srv)
+    t))
+
+;; Verify RFC 9112 Section 6.1 server streaming over HTTPS: an HTTP/1.0 request gets a raw body ended by close_notify.
+(def- test-http10-stream-tls () -> bool (!io !fs-ro !actors)
+  (let* ((cp (tls/acr-tls-self-signed-cert))
+         (cert-der (car cp))
+         (seed (cdr cp))
+         (pub (tls/acr-tls-cert-pubkey cert-der))
+         (hsrv (http/acr-https-serve-opts 0 stream-handler cert-der seed
+                 (map ':handshake-timeout-ms 4000 ':read-timeout-ms 4000 ':accept-poll-ms 50))))
+    (check "tls-http10-stream: https server started" (and (mapp hsrv) (not (null pub))))
+    (if (null pub)
+      (progn
+        (if (mapp hsrv) (http/acr-http-stop hsrv) nil)
+        nil)
+      (let* ((hport (http/acr-http-port hsrv))
+             (conn0 (tls/acr-tls-connect-pinned "127.0.0.1" hport pub 10000)))
+        (if (null conn0)
+          (progn
+            (http/acr-http-stop hsrv)
+            (error "t_hunt2b_http_te_token FAIL: stream tls connect"))
+          (let ((conn1 (tls/acr-tls-write conn0 "GET /stream HTTP/1.0\r\nConnection: keep-alive\r\n\r\n")))
+            (if (null conn1)
+              (progn
+                (tls/acr-tls-close conn0)
+                (http/acr-http-stop hsrv)
+                (error "t_hunt2b_http_te_token FAIL: stream tls write"))
+              (verify-http10-stream-wire "tls-http10-stream" (read-tls-to-close conn1 nil)))))
+        (http/acr-http-stop hsrv)
+        t))))
+
+;; Raw HTTP/1.0 upstream: answer one request with a Transfer-Encoding: chunked, Connection: keep-alive response and
+;; hold the socket open, so only the client decides whether the connection is reused.
+(def- http10-te-upstream ((lfd i64) (parent (pid sym))) -> bool (!io !actors)
+  (let ((fd (net/acr-tcp-accept-opt lfd 3000)))
+    (if (null fd)
+      nil
+      (let ((_req (net/acr-tcp-read-opt fd 4096 2000)))
+        (net/acr-tcp-write-opt fd
+          "HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n5\r\nhello\r\n0\r\n\r\n"
+          2000)
+        (recv-timeout 300)
+        (net/acr-tcp-close fd)))
+    (send parent 'upstream-done)
+    t))
+
+;; Verify the RFC 9112 Section 6.1 client rule: the pool decodes an HTTP/1.0 response carrying Transfer-Encoding
+;; but closes its connection instead of caching it for reuse.
+(def- test-pool-http10-te-close () -> bool (!io !actors)
+  (let ((lp (net/acr-tcp-listen-opt 0)))
+    (if (null lp)
+      (error "t_hunt2b_http_te_token FAIL: pool listen")
+      (let* ((lfd (car lp))
+             (port (cdr lp))
+             (_srv (spawn http10-te-upstream (list lfd (self))))
+             (pool (http/acr-http-pool-start 4 30000))
+             (resp (http/acr-http-pool-request pool "127.0.0.1" port "GET" "/" nil "" 3000))
+             (stats (http/acr-http-pool-stats pool)))
+        (http/acr-http-pool-stop pool)
+        (recv-match ('upstream-done t) ((:after 4000) nil))
+        (net/acr-tcp-close lfd)
+        (check "pool-http10-te: chunked body decoded" (and (not (null resp)) (equal (get resp ':body) "hello")))
+        (check "pool-http10-te: connection not retained" (fx= (get stats 'idle) 0))))))
+
+;; Run malformed Transfer-Encoding response rejection plus the RFC 9112 Section 6.1 HTTP/1.0 regressions: TE request
+;; close over TCP and TLS, raw HTTP/1.0 streaming over TCP and TLS, and the client pool close rule.
 (def xa-cli-main () -> i64 (!io !fs-ro !actors !dyn)
   (test-reject-xchunked-response)
   (test-http10-te-close-tcp)
   (test-http10-te-close-tls)
+  (test-http10-stream-tcp)
+  (test-http10-stream-tls)
+  (test-pool-http10-te-close)
   (print "PASS t_hunt2b_http_te_token")
   0)
