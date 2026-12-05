@@ -134,7 +134,25 @@
              "(def ret-mv-single () -> i64 (values 77 88))\n"
              "(def packed-tup () -> (tuple i64 i64) (vec 7 8))\n"
              "(def hide-val (x) x)\n"
-             "(def check-tup-not-int () -> bool (eq (hide-val (packed-tup)) 7))\n"))
+             "(def check-tup-not-int () -> bool (eq (hide-val (packed-tup)) 7))\n"
+             "(type OptCell (? (or str i64 f64)))\n"
+             "(def opt-cell-str (c) -> str (if (stringp c) c (str c)))\n"
+             "(def opt-filter-ne ((xs (list (? str))) (acc (list str))) -> (list str)\n"
+             "  (if (null xs)\n"
+             "    (reverse acc)\n"
+             "    (let ((x (car xs)))\n"
+             "      (cond\n"
+             "        ((null x) (opt-filter-ne (cdr xs) acc))\n"
+             "        ((fx> (len x) 0) (opt-filter-ne (cdr xs) (cons x acc)))\n"
+             "        (t (opt-filter-ne (cdr xs) acc))))))\n"
+             "(def opt-join-any ((xs (list any))) -> str (string-join (opt-filter-ne xs nil) \",\"))\n"
+             "(def opt-cell-use ((row (list OptCell))) -> str (opt-cell-str (car row)))\n"
+             "(def tag-list ((xs (list str))) (cons 'ok xs))\n"
+             "(def vec-truthy-check () -> i64 (if (and (not (null (vec))) (= (if (vec) 1 2) 1) (null (list))) 1 0))\n"
+             "(def opt-vec-null ((ov (? (vec i64)))) -> bool (null ov))\n"
+             "(def count-trues ((bs (list bool)) (acc i64)) -> i64\n"
+             "  (if (null bs) acc (count-trues (cdr bs) (if (car bs) (+ acc 1) acc))))\n"
+             "(def list-bool-truthy ((bs (list bool))) -> i64 (if bs 1 2))\n"))
          (driver
            (cat
              "\n#include <cstdio>\n"
@@ -157,6 +175,14 @@
              "  ok &= (len_alval_str(\"hello!\") == 6 && len_alval_str(std::string(\"a\\0b\", 3)) == 3 && len_alval_str(\"\") == 0);\n"
              "  ok &= (ret_mv_single() == 77);\n"
              "  ok &= (!check_tup_not_int());\n"
+             "  ok &= (opt_join_any(std::vector<AlVal>{AlVal(\"a\"), AlVal(nullptr), AlVal(\"\"), AlVal(\"bc\")}) == \"a,bc\");\n"
+             "  ok &= (opt_cell_use(std::vector<OptCell>{OptCell{AlVal(\"hi\")}}) == \"hi\");\n"
+             "  ok &= (opt_cell_use(std::vector<OptCell>{std::nullopt}) == \"nil\");\n"
+             "  (void)tag_list(std::vector<std::string>{\"x\"});\n"
+             "  ok &= (vec_truthy_check() == 1);\n"
+             "  ok &= (opt_vec_null(std::nullopt) && !opt_vec_null(std::vector<int64_t>{}));\n"
+             "  ok &= (count_trues(std::vector<bool>{true, false, true, true}, 0) == 3 && count_trues(std::vector<bool>{}, 0) == 0);\n"
+             "  ok &= (list_bool_truthy(std::vector<bool>{}) == 2 && list_bool_truthy(std::vector<bool>{false}) == 1);\n"
              "  std::printf(ok ? \"OK\\n\" : \"FAIL\\n\");\n"
              "  return ok ? 0 : 1;\n"
              "}\n"))
@@ -176,7 +202,8 @@
   (let* ((render (sh/abs-path "build/alien-render"))
          (gpp (cr-find-cxx "g++"))
          (clangpp (cr-find-cxx "clang++"))
-         (repo-files (list "lib/result.aln" "lib/exp/str.aln" "examples/hello_pure.aln"
+         (repo-files (list "lib/result.aln" "lib/exp/str.aln" "lib/acr_net.aln"
+                           "tests/regress/opus_r6_datasys_gc_pairs.aln" "examples/hello_pure.aln"
                            "examples/multicore_actors.aln" "examples/tcp_actors.aln" "bench/mini_alien.aln")))
     (if (not (sh/exec-p render))
       (progn (print-err "[FAIL] build/alien-render not found") 1)
@@ -193,9 +220,9 @@
                               (cr-report (cr-check-exec-suite render clangpp dir "c_exec") "clang++ -std=c++20 -Wall -Wextra -Werror compile+run suite")))
                  (ok-g-repo (if (equal gpp "")
                               (progn (print "[SKIP] g++ repo sweep: g++ not found") t)
-                              (cr-report (cr-check-repo-files-loop render gpp dir repo-files 0) "g++ -std=c++20 -Wall -Wextra -Werror repo files (6/6)")))
+                              (cr-report (cr-check-repo-files-loop render gpp dir repo-files 0) "g++ -std=c++20 -Wall -Wextra -Werror repo files (8/8)")))
                  (ok-c-repo (if (equal clangpp "")
                               (progn (print "[SKIP] clang++ repo sweep: clang++ not found") t)
-                              (cr-report (cr-check-repo-files-loop render clangpp dir repo-files 100) "clang++ -std=c++20 -Wall -Wextra -Werror repo files (6/6)")))
+                              (cr-report (cr-check-repo-files-loop render clangpp dir repo-files 100) "clang++ -std=c++20 -Wall -Wextra -Werror repo files (8/8)")))
                  (_clean (sh/rm-rf dir)))
             (if (and ok-dos ok-md ok-g-exec ok-c-exec ok-g-repo ok-c-repo) 0 1)))))))
