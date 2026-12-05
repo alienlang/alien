@@ -638,6 +638,7 @@
                                     "t41_acr_wire_drivers"
                                     "t42_acr_sessions"
                                     "t45_acr_hot_reload"
+                                    "t47_acr_grpc_h2_tls"
                                     "t_hunt_acr_cluster"
                                     "t_hunt_acr_libs_w2"))
              (strict-p (get opts "strict"))

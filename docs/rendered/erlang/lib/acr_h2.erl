@@ -3882,12 +3882,13 @@ cli_dispatch(Cs) ->
             )
     end.
 
-%% Complete stream sid with res, freeing its slot for queued requests.
+%% Complete stream sid with res, dropping any unsent upload body in the writer and freeing its slot.
 % local
 % !caps: !actors
 % -spec cli_stream_done(h2clistate(), integer(), h2result()) -> h2clistate().
 cli_stream_done(Cs, Sid, Res) ->
     St = maps:get(Sid, h2clistate_streams(Cs), nil),
+    (h2clistate_writer(Cs) ! {h2wcancelstream, Sid}),
     (h2clistream_reply_to(St) ! {h2streamdone, self(), Sid, Res}),
     cli_dispatch(h2clistate_with_streams(Cs, maps:remove(Sid, h2clistate_streams(Cs)))).
 
@@ -3915,6 +3916,7 @@ cli_clen_enforced(St) ->
         (not (h2clistream_status(St) =:= 304))).
 
 %% Finish stream sid with H2Ok after verifying the received body against content-length.
+%% Cancel any still-open upload on sid (e.g. early trailers-only rejection) so the writer drops it.
 % local
 % !caps: !actors
 % -spec cli_complete(h2clistate(), integer(), h2clistream(), #{string() => string()}) -> h2clistate().
@@ -3923,6 +3925,7 @@ cli_complete(Cs, Sid, St, Trailers) ->
         (not (h2clistream_clen(St) =:= h2clistream_recv_bytes(St)))) of
         true -> cli_stream_error(Cs, Sid, 1, "content-length mismatch");
         false ->
+            (h2clistate_writer(Cs) ! {h2wresetifopen, Sid, 8}),
             cli_stream_done(
                 Cs,
                 Sid,
