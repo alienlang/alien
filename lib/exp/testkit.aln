@@ -4,6 +4,7 @@
 ;;;   Compile with: build/alien --lib-dir lib --file app.aln ...
 
 (module exp.testkit
+  (import exp.str :as s)
   (export check-assembled backend-entry compile-aln
           skip-scan skip-tools
           expect-eq expect-contains expect-rc)
@@ -37,7 +38,7 @@
   (type AsmCheckResult (pair bool any))
 
   ;; -------------------------------------------------------------------------
-  ;; Internal string, sorting, and filesystem helpers (standalone, zero imports)
+  ;; Internal string and filesystem helpers (sorting delegates to the shared exp.str Ord merge sort)
   ;; -------------------------------------------------------------------------
 
   ;; Check whether a byte is horizontal/vertical ASCII whitespace (excluding LF).
@@ -126,57 +127,9 @@
         (let ((ed (scan-word-end s st n)))
           (split-words-loop s ed n (cons (sub s st ed) acc))))))
 
-  ;; Compare two strings byte-by-byte in ascending unsigned ASCII order (<=).
-  (def- str-le-loop ((a str) (b str) (i i64) (na i64) (nb i64)) -> bool
-    (cond
-      ((and (fx>= i na) (fx>= i nb)) t)
-      ((fx>= i na) t)
-      ((fx>= i nb) nil)
-      (t
-       (let ((ca (at a i))
-             (cb (at b i)))
-         (cond
-           ((fx< ca cb) t)
-           ((fx> ca cb) nil)
-           (t (str-le-loop a b (fx+ i 1) na nb)))))))
-
-  ;; Return t iff string a is lexicographically <= string b by byte value.
-  (def- str-le-p ((a str) (b str)) -> bool
-    (str-le-loop a b 0 (len a) (len b)))
-
-  ;; Split a polymorphic list into two halves by alternating elements for O(n log n) merge sort.
-  (def- (split-alt a) ((xs (list a)) (a-acc (list a)) (b-acc (list a))) -> (pair (list a) (list a))
-    (if (null xs)
-      (cons a-acc b-acc)
-      (split-alt (cdr xs) b-acc (cons (car xs) a-acc))))
-
-  ;; Merge two ascending string lists tail-recursively.
-  (def- merge-strs ((xs StrList) (ys StrList) (acc StrList)) -> StrList
-    (cond
-      ((null xs) (append (reverse acc) ys))
-      ((null ys) (append (reverse acc) xs))
-      ((str-le-p (car xs) (car ys)) (merge-strs (cdr xs) ys (cons (car xs) acc)))
-      (t (merge-strs xs (cdr ys) (cons (car ys) acc)))))
-
-  ;; Sort a list of strings in ascending byte order via merge sort.
-  (def- sort-strs ((xs StrList)) -> StrList
-    (if (or (null xs) (null (cdr xs)))
-      xs
-      (let ((sp (split-alt xs nil nil)))
-        (merge-strs (sort-strs (car sp)) (sort-strs (cdr sp)) nil))))
-
-  ;; Deduplicate an already-sorted list of strings tail-recursively.
-  (def- dedup-sorted-loop ((xs StrList) (prev str) (has-prev bool) (acc StrList)) -> StrList
-    (if (null xs)
-      (reverse acc)
-      (let ((cur (car xs)))
-        (if (and has-prev (equal cur prev))
-          (dedup-sorted-loop (cdr xs) prev t acc)
-          (dedup-sorted-loop (cdr xs) cur t (cons cur acc))))))
-
   ;; Sort and deduplicate a list of strings in ascending ASCII byte order.
   (def- sort-uniq-strs ((xs StrList)) -> StrList
-    (dedup-sorted-loop (sort-strs xs) "" nil nil))
+    (s/uniq-sorted (s/sort-ord xs)))
 
   ;; Truncate s to at most max-n bytes with an ellipsis for concise assertion diagnostics.
   (def- trunc-str ((s str) (max-n i64)) -> str

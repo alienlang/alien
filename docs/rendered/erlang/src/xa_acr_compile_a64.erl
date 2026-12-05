@@ -1753,43 +1753,55 @@ xa_acr_selftest_a64() ->
                             BadFlt = al_try(fun() -> xa_acr_a64_user_frame_bytes([['sub-i', 31, 31, 0.5]], 16) end),
                             BadNeg = al_try(fun() -> xa_acr_a64_user_frame_bytes([['sub-i', 31, 31, -16]], 16) end),
                             BadOvf = al_try(fun() -> xa_acr_a64_user_frame_bytes([['sub-i12', 31, 31, 1]], 1073741824) end),
-                            BadAnd = al_try(fun() -> xa_acr_a64_check_obj_target("aarch64-linux-android") end),
-                            BadAnd2 = al_try(fun() -> xa_acr_a64_check_obj_target("arm64-android") end),
-                            case ((is_tuple(BadAnd) andalso element(1, BadAnd) =:= al_vec) andalso (al_at(BadAnd, 0) =:= ok)) of
-                                true -> error("acr-a64-selftest: Android target accepted by xa-acr-a64-check-obj-target");
-                                false -> case ((is_tuple(BadAnd2) andalso element(1, BadAnd2) =:= al_vec) andalso (al_at(BadAnd2, 0) =:= ok)) of
-                                    true -> error("acr-a64-selftest: arm64-android alias accepted by xa-acr-a64-check-obj-target");
-                                    false -> case (not (Fb =:= ExpectedFb)) of
-                                        true -> error(("acr-a64-selftest: frame bytes " ++ (al_str(Fb) ++ (" != " ++ al_str(ExpectedFb)))));
-                                        false -> case (not (Mf =:= ExpectedFb)) of
-                                            true -> error(("acr-a64-selftest: max frame " ++ (al_str(Mf) ++ (" != " ++ al_str(ExpectedFb)))));
-                                            false -> case (not al_truthy(xa_acr_c_quad_after_p(Pd, "acr_max_frame", 54321))) of
-                                                true -> error("acr-a64-selftest: acr_max_frame was not patched");
-                                                false -> case ((is_tuple(Miss) andalso element(1, Miss) =:= al_vec) andalso (al_at(Miss, 0) =:= ok)) of
-                                                    true -> error("acr-a64-selftest: missing acr_max_frame label accepted");
-                                                    false -> case ((is_tuple(MissNil) andalso element(1, MissNil) =:= al_vec) andalso (al_at(MissNil, 0) =:= ok)) of
-                                                        true -> error("acr-a64-selftest: nil .data accepted");
-                                                        false -> case ((is_tuple(BadQ) andalso element(1, BadQ) =:= al_vec) andalso (al_at(BadQ, 0) =:= ok)) of
-                                                            true -> error("acr-a64-selftest: non-quad successor accepted");
-                                                            false -> case ((is_tuple(BadExt) andalso element(1, BadExt) =:= al_vec) andalso (al_at(BadExt, 0) =:= ok)) of
-                                                                true -> error("acr-a64-selftest: dynamic sub-ext sp update accepted");
-                                                                false -> case ((is_tuple(BadAext) andalso element(1, BadAext) =:= al_vec) andalso (al_at(BadAext, 0) =:= ok)) of
-                                                                    true -> error("acr-a64-selftest: dynamic add-ext sp update accepted");
-                                                                    false -> case ((is_tuple(BadSubr) andalso element(1, BadSubr) =:= al_vec) andalso (al_at(BadSubr, 0) =:= ok)) of
-                                                                        true -> error("acr-a64-selftest: dynamic sub-r sp update accepted");
-                                                                        false -> case ((is_tuple(BadSubsi) andalso element(1, BadSubsi) =:= al_vec) andalso
-                                                                            (al_at(BadSubsi, 0) =:= ok)) of
-                                                                            true -> error("acr-a64-selftest: dynamic subs-i sp update accepted");
-                                                                            false -> case ((is_tuple(BadSubsi12) andalso element(1, BadSubsi12) =:= al_vec) andalso
-                                                                                (al_at(BadSubsi12, 0) =:= ok)) of
-                                                                                true -> error("acr-a64-selftest: dynamic subs-i12 sp update accepted");
-                                                                                false -> case ((is_tuple(BadFlt) andalso element(1, BadFlt) =:= al_vec) andalso (al_at(BadFlt, 0) =:= ok)) of
-                                                                                    true -> error("acr-a64-selftest: fractional f64 immediate accepted");
-                                                                                    false -> case ((is_tuple(BadNeg) andalso element(1, BadNeg) =:= al_vec) andalso (al_at(BadNeg, 0) =:= ok)) of
-                                                                                        true -> error("acr-a64-selftest: negative sub-i immediate accepted");
-                                                                                        false -> case ((is_tuple(BadOvf) andalso element(1, BadOvf) =:= al_vec) andalso (al_at(BadOvf, 0) =:= ok)) of
-                                                                                            true -> error("acr-a64-selftest: >1GiB frame overflow accepted");
-                                                                                            false -> ("acr-a64-selftest ok (" ++ al_str(xa_list_len(OptFns)) ++ " aarch64 routines, " ++ al_str(xa_list_len(xa_acr_man_asm_roots(Man))) ++ " asm roots, CFG + frame-guard verified)")
+                            OkAnd = al_try(fun() -> xa_acr_a64_check_obj_target("aarch64-linux-android") end),
+                            OkAnd2 = al_try(fun() -> xa_acr_a64_check_obj_target("arm64-android") end),
+                            BadX64 = al_try(fun() -> xa_acr_a64_check_obj_target("x86-64-linux") end),
+                            BadWasm = al_try(fun() -> xa_acr_a64_check_obj_target("wasm32-wasi") end),
+                            case (not ((is_tuple(OkAnd) andalso element(1, OkAnd) =:= al_vec) andalso
+                                (al_at(OkAnd, 0) =:= ok) andalso
+                                al_truthy(xa_tgt_android_p(al_at(OkAnd, 1))))) of
+                                true -> error("acr-a64-selftest: aarch64-linux-android rejected by xa-acr-a64-check-obj-target");
+                                false -> case (not ((is_tuple(OkAnd2) andalso element(1, OkAnd2) =:= al_vec) andalso
+                                    (al_at(OkAnd2, 0) =:= ok) andalso
+                                    al_truthy(xa_tgt_android_p(al_at(OkAnd2, 1))))) of
+                                    true -> error("acr-a64-selftest: arm64-android alias rejected by xa-acr-a64-check-obj-target");
+                                    false -> case ((is_tuple(BadX64) andalso element(1, BadX64) =:= al_vec) andalso (al_at(BadX64, 0) =:= ok)) of
+                                        true -> error("acr-a64-selftest: x86-64-linux accepted by xa-acr-a64-check-obj-target");
+                                        false -> case ((is_tuple(BadWasm) andalso element(1, BadWasm) =:= al_vec) andalso (al_at(BadWasm, 0) =:= ok)) of
+                                            true -> error("acr-a64-selftest: wasm32-wasi accepted by xa-acr-a64-check-obj-target");
+                                            false -> case (not (Fb =:= ExpectedFb)) of
+                                                true -> error(("acr-a64-selftest: frame bytes " ++ (al_str(Fb) ++ (" != " ++ al_str(ExpectedFb)))));
+                                                false -> case (not (Mf =:= ExpectedFb)) of
+                                                    true -> error(("acr-a64-selftest: max frame " ++ (al_str(Mf) ++ (" != " ++ al_str(ExpectedFb)))));
+                                                    false -> case (not al_truthy(xa_acr_c_quad_after_p(Pd, "acr_max_frame", 54321))) of
+                                                        true -> error("acr-a64-selftest: acr_max_frame was not patched");
+                                                        false -> case ((is_tuple(Miss) andalso element(1, Miss) =:= al_vec) andalso (al_at(Miss, 0) =:= ok)) of
+                                                            true -> error("acr-a64-selftest: missing acr_max_frame label accepted");
+                                                            false -> case ((is_tuple(MissNil) andalso element(1, MissNil) =:= al_vec) andalso (al_at(MissNil, 0) =:= ok)) of
+                                                                true -> error("acr-a64-selftest: nil .data accepted");
+                                                                false -> case ((is_tuple(BadQ) andalso element(1, BadQ) =:= al_vec) andalso (al_at(BadQ, 0) =:= ok)) of
+                                                                    true -> error("acr-a64-selftest: non-quad successor accepted");
+                                                                    false -> case ((is_tuple(BadExt) andalso element(1, BadExt) =:= al_vec) andalso (al_at(BadExt, 0) =:= ok)) of
+                                                                        true -> error("acr-a64-selftest: dynamic sub-ext sp update accepted");
+                                                                        false -> case ((is_tuple(BadAext) andalso element(1, BadAext) =:= al_vec) andalso (al_at(BadAext, 0) =:= ok)) of
+                                                                            true -> error("acr-a64-selftest: dynamic add-ext sp update accepted");
+                                                                            false -> case ((is_tuple(BadSubr) andalso element(1, BadSubr) =:= al_vec) andalso (al_at(BadSubr, 0) =:= ok)) of
+                                                                                true -> error("acr-a64-selftest: dynamic sub-r sp update accepted");
+                                                                                false -> case ((is_tuple(BadSubsi) andalso element(1, BadSubsi) =:= al_vec) andalso
+                                                                                    (al_at(BadSubsi, 0) =:= ok)) of
+                                                                                    true -> error("acr-a64-selftest: dynamic subs-i sp update accepted");
+                                                                                    false -> case ((is_tuple(BadSubsi12) andalso element(1, BadSubsi12) =:= al_vec) andalso
+                                                                                        (al_at(BadSubsi12, 0) =:= ok)) of
+                                                                                        true -> error("acr-a64-selftest: dynamic subs-i12 sp update accepted");
+                                                                                        false -> case ((is_tuple(BadFlt) andalso element(1, BadFlt) =:= al_vec) andalso (al_at(BadFlt, 0) =:= ok)) of
+                                                                                            true -> error("acr-a64-selftest: fractional f64 immediate accepted");
+                                                                                            false -> case ((is_tuple(BadNeg) andalso element(1, BadNeg) =:= al_vec) andalso (al_at(BadNeg, 0) =:= ok)) of
+                                                                                                true -> error("acr-a64-selftest: negative sub-i immediate accepted");
+                                                                                                false -> case ((is_tuple(BadOvf) andalso element(1, BadOvf) =:= al_vec) andalso (al_at(BadOvf, 0) =:= ok)) of
+                                                                                                    true -> error("acr-a64-selftest: >1GiB frame overflow accepted");
+                                                                                                    false -> ("acr-a64-selftest ok (" ++ al_str(xa_list_len(OptFns)) ++ " aarch64 routines, " ++ al_str(xa_list_len(xa_acr_man_asm_roots(Man))) ++ " asm roots, CFG + frame-guard verified)")
+                                                                                                end
+                                                                                            end
                                                                                         end
                                                                                     end
                                                                                 end
