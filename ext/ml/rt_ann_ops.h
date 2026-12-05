@@ -947,7 +947,8 @@ static void rt_ann_hnsw_greedy(RtAnnIndex *ix, const float *q, int level, int32_
 /* ef-bounded best-first search on one level; results land in sc->res (max-heap keyed by pos). */
 static bool rt_ann_hnsw_search_layer(RtAnnIndex *ix, RtAnnHnswScratch *sc, uint32_t tag, const float *q,
                                      int32_t ep, float ep_s, int level, int64_t ef,
-                                     const uint8_t *filter, int64_t fbits, int64_t nlimit) {
+                                     const uint8_t *filter, int64_t fbits, int64_t nlimit,
+                                     const uint8_t *live) {
     RtAnnHnsw *g = &ix->hnsw;
     sc->cand.n = 0;
     sc->res.n = 0;
@@ -963,7 +964,16 @@ static bool rt_ann_hnsw_search_layer(RtAnnIndex *ix, RtAnnHnswScratch *sc, uint3
         int32_t cnt = lk[0];
         for (int32_t i = 1; i <= cnt; ++i) {
             int32_t e = lk[i];
-            if (e < 0 || e >= nlimit || sc->visited[e] == tag) continue;
+            if (i < cnt) {
+                /* Prefetch the next neighbor's vector and visited tag (hnswlib-style). */
+                int32_t nx = lk[i + 1];
+                if (nx >= 0 && nx < nlimit) {
+                    const char *pv = (const char *)(g->vec + (int64_t)nx * ix->d);
+                    for (int64_t off = 0; off < ix->d * 4 && off < 512; off += 64) __builtin_prefetch(pv + off, 0, 3);
+                    __builtin_prefetch(&sc->visited[nx], 0, 3);
+                }
+            }
+            if (e < 0 || e >= nlimit || sc->visited[e] == tag || (live && !live[e])) continue;
             sc->visited[e] = tag;
             float s = rt_ann_l16_score(q, g->vec + (int64_t)e * ix->d, ix->d, ix->metric);
             if (sc->res.n < ef || rt_ann_after(sc->res.s[0], sc->res.id[0], s, e)) {
@@ -1006,10 +1016,12 @@ static int rt_ann_hnsw_heuristic(RtAnnIndex *ix, const float *cs, const int32_t 
 
 typedef struct {
     RtAnnIndex *ix;
-    int64_t b0, b1;     /* batch positions */
+    const int32_t *ord; /* insertion order (level descending, then position) */
+    int64_t b0, b1;     /* batch range within ord */
     int32_t entry;
     int max_level;
-    int64_t nlimit;     /* nodes visible to the frozen-graph search */
+    int64_t nlimit;     /* storage bound for neighbor ids */
+    const uint8_t *live; /* 1 for nodes already in the frozen graph */
     _Atomic int64_t next;
     _Atomic int oom;
     RtAnnHnswScratch sc[RT_POOL_MAX_THREADS];
@@ -1020,7 +1032,6 @@ static void rt_ann_hnsw_insert_one(RtAnnBuildCtx *c, RtAnnHnswScratch *sc, int t
     RtAnnHnsw *g = &ix->hnsw;
     const float *q = g->vec + pos * ix->d;
     int L = g->levels[pos];
-    for (int l = 0; l <= L; ++l) rt_ann_hnsw_links(g, (int32_t)pos, l)[0] = 0;
     if (c->entry < 0) return;
     int32_t cur = c->entry;
     float cur_s = rt_ann_l16_score(q, g->vec + (int64_t)cur * ix->d, ix->d, ix->metric);
@@ -1028,7 +1039,7 @@ static void rt_ann_hnsw_insert_one(RtAnnBuildCtx *c, RtAnnHnswScratch *sc, int t
     int top = L < c->max_level ? L : c->max_level;
     for (int l = top; l >= 0; --l) {
         uint32_t tag = rt_ann_next_tag(ix, tid);
-        if (!rt_ann_hnsw_search_layer(ix, sc, tag, q, cur, cur_s, l, g->efc, NULL, 0, c->nlimit)) {
+        if (!rt_ann_hnsw_search_layer(ix, sc, tag, q, cur, cur_s, l, g->efc, NULL, 0, c->nlimit, c->live)) {
             atomic_store(&c->oom, 1);
             return;
         }
@@ -1037,7 +1048,8 @@ static void rt_ann_hnsw_insert_one(RtAnnBuildCtx *c, RtAnnHnswScratch *sc, int t
         if (!rt_ann_sel_reserve(sc, nc + 1)) { atomic_store(&c->oom, 1); return; }
         for (int64_t i = 0; i < nc; ++i) { sc->sel_s[i] = sc->res.s[i]; sc->sel_p[i] = (int32_t)sc->res.id[i]; }
         int32_t *lk = rt_ann_hnsw_links(g, (int32_t)pos, l);
-        int n = rt_ann_hnsw_heuristic(ix, sc->sel_s, sc->sel_p, nc, g->M, lk + 1);
+        /* FAISS IndexHNSW: a new node keeps up to 2M neighbors at level 0 and M above. */
+        int n = rt_ann_hnsw_heuristic(ix, sc->sel_s, sc->sel_p, nc, l == 0 ? g->M0 : g->M, lk + 1);
         lk[0] = n;
         if (nc > 0) { cur = sc->sel_p[0]; cur_s = sc->sel_s[0]; }
     }
@@ -1052,7 +1064,7 @@ static void rt_ann_build_search_worker(void *vctx, int tid, int nthreads) {
         int64_t p = atomic_fetch_add_explicit(&c->next, 1, memory_order_relaxed);
         if (p >= c->b1 - c->b0) break;
         if (atomic_load_explicit(&c->oom, memory_order_relaxed)) break;
-        rt_ann_hnsw_insert_one(c, sc, tid, c->b0 + p);
+        rt_ann_hnsw_insert_one(c, sc, tid, c->ord[c->b0 + p]);
     }
 }
 
@@ -1060,13 +1072,14 @@ typedef struct {
     int32_t level;
     int32_t target;
     int32_t src;
+    int32_t seq; /* insertion rank of src within its batch */
 } RtAnnEdge;
 
 static int rt_ann_edge_cmp(const void *a, const void *b) {
     const RtAnnEdge *x = (const RtAnnEdge *)a, *y = (const RtAnnEdge *)b;
     if (x->level != y->level) return x->level < y->level ? -1 : 1;
     if (x->target != y->target) return x->target < y->target ? -1 : 1;
-    if (x->src != y->src) return x->src < y->src ? -1 : 1;
+    if (x->seq != y->seq) return x->seq < y->seq ? -1 : 1;
     return 0;
 }
 
@@ -1124,54 +1137,71 @@ static void rt_ann_scratch_free(RtAnnHnswScratch *sc) {
     memset(sc, 0, sizeof(*sc));
 }
 
-/* Inserts positions [p0, p1) (vectors/ids/levels already stored) in deterministic batches. */
+/* Inserts positions [p0, p1) (vectors/ids/levels already stored) in deterministic batches.
+ * Like FAISS hnsw_add_vertices, nodes are inserted highest level first (ties: position order).
+ * Each batch searches a frozen graph in parallel, then reverse links are applied per
+ * (level, target) group in insertion order, so the graph never depends on the thread count.
+ * Every new node starts with empty link lists, so a mid-build OOM leaves a memory-safe graph
+ * (unlinked nodes are simply unreachable). */
 static bool rt_ann_hnsw_build(RtState *st, RtAnnIndex *ix, int64_t p0, int64_t p1,
                               char *errcode, char *errbuf, size_t errsz) {
     RtAnnHnsw *g = &ix->hnsw;
+    int64_t nn = p1 - p0;
     int nt = rt_ann_threads(st);
+    int32_t *ord = (int32_t *)malloc((size_t)(nn > 0 ? nn : 1) * sizeof(int32_t));
+    uint8_t *live = (uint8_t *)calloc((size_t)(p1 > 0 ? p1 : 1), 1);
     RtAnnBuildCtx *c = (RtAnnBuildCtx *)calloc(1, sizeof(RtAnnBuildCtx));
-    if (!c) return rt_ann_err(errcode, errbuf, errsz, "ERR_OOM", "OOM in HNSW build");
-    bool ok = true;
-    int64_t maxb = RT_ANN_HNSW_MAX_BATCH;
-    RtAnnEdge *edges = NULL;
-    int64_t *gstart = NULL;
-    size_t ecap = 0;
+    bool ok = ord && live && c;
+    for (int64_t p = p0; p < p1 && ok; ++p) {
+        int L = g->levels[p];
+        g->link0[p * (g->M0 + 1)] = 0;
+        if (L > 0) {
+            g->linkup[p] = (int32_t *)calloc((size_t)L * (size_t)(g->M + 1), sizeof(int32_t));
+            if (!g->linkup[p]) ok = false;
+        }
+    }
     for (int t = 0; t < nt && ok; ++t) {
         if (!rt_ann_visited_prepare(ix, t, p1)) ok = false;
         if (ok && !rt_ann_heap_alloc(&c->sc[t].res, (int64_t)g->efc > 2 * g->M0 + 2 ? g->efc : 2 * g->M0 + 2)) ok = false;
     }
     if (!ok) {
-        for (int t = 0; t < nt; ++t) rt_ann_scratch_free(&c->sc[t]);
-        free(c);
-        return rt_ann_err(errcode, errbuf, errsz, "ERR_OOM", "OOM in HNSW build scratch");
+        if (c) for (int t = 0; t < nt; ++t) rt_ann_scratch_free(&c->sc[t]);
+        free(c); free(ord); free(live);
+        return rt_ann_err(errcode, errbuf, errsz, "ERR_OOM", "OOM in HNSW build setup");
     }
-    int64_t pos = p0;
-    while (pos < p1 && ok) {
-        int64_t bs = pos / 16;
+    /* Stable counting sort by level, highest first. */
+    {
+        int64_t cnt[RT_ANN_HNSW_MAX_LEVEL + 2];
+        memset(cnt, 0, sizeof(cnt));
+        for (int64_t p = p0; p < p1; ++p) cnt[RT_ANN_HNSW_MAX_LEVEL - g->levels[p] + 1]++;
+        for (int i = 1; i < RT_ANN_HNSW_MAX_LEVEL + 2; ++i) cnt[i] += cnt[i - 1];
+        for (int64_t p = p0; p < p1; ++p) ord[cnt[RT_ANN_HNSW_MAX_LEVEL - g->levels[p]]++] = (int32_t)p;
+    }
+    for (int64_t p = 0; p < p0; ++p) live[p] = 1;
+    int64_t maxb = RT_ANN_HNSW_MAX_BATCH;
+    RtAnnEdge *edges = NULL;
+    int64_t *gstart = NULL;
+    size_t ecap = 0;
+    int64_t oi = 0;
+    while (oi < nn && ok) {
+        int64_t in_graph = p0 + oi;
+        int64_t bs = in_graph / 16;
         if (bs < 1) bs = 1;
         if (bs > maxb) bs = maxb;
         if (g->entry < 0) bs = 1;
-        int64_t b1 = pos + bs < p1 ? pos + bs : p1;
-        c->ix = ix; c->b0 = pos; c->b1 = b1;
-        c->entry = g->entry; c->max_level = g->max_level; c->nlimit = pos;
+        int64_t ob1 = oi + bs < nn ? oi + bs : nn;
+        c->ix = ix; c->ord = ord; c->b0 = oi; c->b1 = ob1;
+        c->entry = g->entry; c->max_level = g->max_level; c->nlimit = p1; c->live = live;
         atomic_store_explicit(&c->next, 0, memory_order_relaxed);
         atomic_store_explicit(&c->oom, 0, memory_order_relaxed);
-        for (int64_t p = pos; p < b1; ++p) {
-            int L = g->levels[p];
-            if (L > 0) {
-                g->linkup[p] = (int32_t *)calloc((size_t)L * (size_t)(g->M + 1), sizeof(int32_t));
-                if (!g->linkup[p]) { ok = false; break; }
-            }
-        }
-        if (!ok) break;
-        rt_pool_run(&st->pool, (b1 - pos) >= 4 ? nt : 1, rt_ann_build_search_worker, c);
+        rt_pool_run(&st->pool, (ob1 - oi) >= 4 ? nt : 1, rt_ann_build_search_worker, c);
         if (atomic_load(&c->oom)) { ok = false; break; }
         /* Reverse links, grouped by (level, target) and applied in insertion order. */
         size_t ne = 0;
-        for (int64_t p = pos; p < b1; ++p) {
-            int top = g->levels[p] < g->max_level ? g->levels[p] : g->max_level;
-            if (g->entry < 0) top = -1;
-            for (int l = 0; l <= top; ++l) ne += (size_t)rt_ann_hnsw_links(g, (int32_t)p, l)[0];
+        for (int64_t i = oi; i < ob1; ++i) {
+            int32_t p = ord[i];
+            int top = g->entry < 0 ? -1 : (g->levels[p] < g->max_level ? g->levels[p] : g->max_level);
+            for (int l = 0; l <= top; ++l) ne += (size_t)rt_ann_hnsw_links(g, p, l)[0];
         }
         if (ne > ecap) {
             free(edges); free(gstart);
@@ -1181,13 +1211,14 @@ static bool rt_ann_hnsw_build(RtState *st, RtAnnIndex *ix, int64_t p0, int64_t p
             if (!edges || !gstart) { ok = false; break; }
         }
         size_t ei = 0;
-        for (int64_t p = pos; p < b1; ++p) {
-            int top = g->levels[p] < g->max_level ? g->levels[p] : g->max_level;
-            if (g->entry < 0) top = -1;
+        for (int64_t i = oi; i < ob1; ++i) {
+            int32_t p = ord[i];
+            int top = g->entry < 0 ? -1 : (g->levels[p] < g->max_level ? g->levels[p] : g->max_level);
             for (int l = 0; l <= top; ++l) {
-                int32_t *lk = rt_ann_hnsw_links(g, (int32_t)p, l);
-                for (int32_t i = 1; i <= lk[0]; ++i) {
-                    edges[ei].level = l; edges[ei].target = lk[i]; edges[ei].src = (int32_t)p;
+                int32_t *lk = rt_ann_hnsw_links(g, p, l);
+                for (int32_t j = 1; j <= lk[0]; ++j) {
+                    edges[ei].level = l; edges[ei].target = lk[j]; edges[ei].src = p;
+                    edges[ei].seq = (int32_t)(i - oi);
                     ei++;
                 }
             }
@@ -1206,15 +1237,18 @@ static bool rt_ann_hnsw_build(RtState *st, RtAnnIndex *ix, int64_t p0, int64_t p
             rt_pool_run(&st->pool, ng >= 64 ? nt : 1, rt_ann_build_link_worker, &lc);
             if (atomic_load(&lc.oom)) { ok = false; break; }
         }
-        for (int64_t p = pos; p < b1; ++p) {
-            if (g->entry < 0 || g->levels[p] > g->max_level) { g->entry = (int32_t)p; g->max_level = g->levels[p]; }
+        for (int64_t i = oi; i < ob1; ++i) {
+            int32_t p = ord[i];
+            live[p] = 1;
+            if (g->entry < 0 || g->levels[p] > g->max_level) { g->entry = p; g->max_level = g->levels[p]; }
         }
-        pos = b1;
-        ix->ntotal = pos;
+        oi = ob1;
     }
+    /* All new nodes are valid (possibly unlinked) graph members from here on. */
+    ix->ntotal = p1;
     for (int t = 0; t < nt; ++t) rt_ann_scratch_free(&c->sc[t]);
-    free(c); free(edges); free(gstart);
-    if (!ok) return rt_ann_err(errcode, errbuf, errsz, "ERR_OOM", "OOM in HNSW build");
+    free(c); free(edges); free(gstart); free(ord); free(live);
+    if (!ok) return rt_ann_err(errcode, errbuf, errsz, "ERR_OOM", "OOM in HNSW build (graph partially linked)");
     return true;
 }
 
@@ -1289,9 +1323,12 @@ static bool rt_ann_add(RtState *st, RtAnnIndex *ix, const float *x, int64_t n, c
             g->linkup[base + i] = NULL;
         }
         if (!rt_ann_hnsw_build(st, ix, base, base + n, errcode, errbuf, errsz)) {
-            /* Drop the nodes that were not linked; the linked prefix stays a valid graph. */
-            for (int64_t p = ix->ntotal; p < base + n; ++p) { free(g->linkup[p]); g->linkup[p] = NULL; }
-            for (int64_t p = base; p < ix->ntotal; ++p) if (g->ids[p] > ix->max_id) ix->max_id = g->ids[p];
+            if (ix->ntotal == base) {
+                /* Setup failed before any graph change: drop the staged nodes entirely. */
+                for (int64_t p = base; p < base + n; ++p) { free(g->linkup[p]); g->linkup[p] = NULL; }
+            } else {
+                ix->max_id = new_max;
+            }
             return false;
         }
         ix->max_id = new_max;
@@ -1618,7 +1655,7 @@ static void rt_ann_search_hnsw_worker(void *vctx, int tid, int nthreads) {
         float cur_s = rt_ann_l16_score(q, g->vec + (int64_t)cur * ix->d, ix->d, ix->metric);
         for (int l = g->max_level; l > 0; --l) rt_ann_hnsw_greedy(ix, q, l, &cur, &cur_s);
         uint32_t tag = rt_ann_next_tag(ix, tid);
-        if (!rt_ann_hnsw_search_layer(ix, sc, tag, q, cur, cur_s, 0, ef, c->filter, c->fbits, ix->ntotal)) {
+        if (!rt_ann_hnsw_search_layer(ix, sc, tag, q, cur, cur_s, 0, ef, c->filter, c->fbits, ix->ntotal, NULL)) {
             atomic_store(&c->oom, 1);
             break;
         }
