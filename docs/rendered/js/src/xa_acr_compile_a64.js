@@ -1057,8 +1057,7 @@ function xaAcrCompileUserFormsA64(forms, o2P, preemptP) {
       const rtData = xaBeA64RtDataForOpts(bcloRefsF, null);
       const acrData = cons([sym("align8")], xaBeA64X86dataToA64Loop(xaAcrA64PatchMaxFrame(dataNorm, mf, null), null));
       const udata = xaBeA64X86dataToA64Loop(xaBuildUserData(modf), null);
-      const dataForms = xaAppendFast(rtData, xaAppendFast(acrData, udata));
-      return xaBeA64ParMergePackedOpts(codeChunks, dataForms, 0n, null);
+      return xaBeA64LinkAcrPacked(codeChunks, rtData, xaAppendFast(acrData, udata));
     }
   }
 }
