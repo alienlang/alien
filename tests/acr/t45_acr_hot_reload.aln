@@ -181,6 +181,21 @@
     ((StateV2 c _ s) (StateV1 c (fx+ s 100)))
     (_ (error "expected live v2 state"))))
 
+;; Regression: the exported spec accessors stay pure, so a pure helper can read the version, metadata and
+;; artifact record of a spec at any callback effect without declaring that effect itself.
+(def- (spec-label !e) ((spec (reload/VersionSpecE AppState str str str str !e))) -> str
+  (cat (str (reload/versionspec-version spec)) "@" (get-or (reload/versionspec-metadata spec) 'release "?")
+       (if (null (reload/versionspec-xao-info spec)) ":no-xao" ":xao")))
+
+;; Regression: reading a legacy (!dyn) VersionSpec needs no !dyn either, as it did not before the !e port.
+(def- legacy-version ((spec AppSpec)) -> sym
+  (reload/versionspec-version spec))
+
+;; Read a value back through a map so it is gradual any, making a call through it dynamic (!dyn) like a
+;; gradually typed behavior callback's.
+(def- (gradual a b) ((v a)) -> b
+  (get (map 0 v) 0))
+
 ;; Build the standard set of version specs and register them in reg.
 (def- register-all-specs ((reg AppReg)) -> bool (!io !actors !try !dyn)
   (let* (((empty-meta (map sym str)) (map))
@@ -197,6 +212,16 @@
          (s-cc (reload/make-version-spec 'v2-canary-crash canary-crash-call v2-cast v2-code-change nil v2-health m2))
          (s-cc-hook (reload/make-version-spec 'v2-canary-hook canary-crash-call v2-cast v2-code-change
                                               canary-rollback-hook v2-health m2)))
+    (assert-ok "pure spec accessors at the callbacks' effect" (equal (spec-label s-v1) "v1@1.0.0:no-xao"))
+    (assert-ok "pure spec accessors on a legacy !dyn VersionSpec"
+               (eq (legacy-version (reload/make-version-spec 'v1-gradual
+                                     (lambda ((st AppState) (q str)) -> (pair AppState str)
+                                       (funcall (gradual v1-call) st q))
+                                     (lambda ((st AppState) (k str)) -> AppState (funcall (gradual v1-cast) st k))
+                                     (lambda ((v sym) (st AppState) (x str)) -> (res/Result AppState str)
+                                       (funcall (gradual v1-code-change) v st x))
+                                     nil nil m1))
+                   'v1-gradual))
     (require-ok "reg-v1" (reload/reload-register-version reg s-v1))
     (require-ok "reg-v2" (reload/reload-register-version reg s-v2))
     (require-ok "reg-v3" (reload/reload-register-version reg s-v3))
