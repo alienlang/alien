@@ -8064,7 +8064,7 @@ def xa_air_rt_w2p_lock_codec_routines():
                                         sym("progn"),
                                         [
                                             sym("if"),
-                                            [sym(">"), sym("need"), 4096],
+                                            [sym(">"), sym("need"), [sym("if"), [sym("=="), [sym("arch-id")], 1], 16384, 4096]],
                                             [
                                                 sym("progn"),
                                                 [sym("store"), sym("i64"), [sym("i64->ptr"), sym("msg")], 0, 0],
@@ -20970,7 +20970,13 @@ def xa_air_rt_w2p_tcp_routines():
             [
                 sym("let*"),
                 [
-                    [sym("ab"), sym("i64"), [sym("and"), [sym("+"), sym("plen"), 4119], -4096]],
+                    [sym("raw_ab"), sym("i64"), [sym("and"), [sym("+"), sym("plen"), 4119], -4096]],
+                    [sym("nsz"), sym("i64"), [sym("if"), [sym("=="), [sym("arch-id")], 1], 16384, 4096]],
+                    [
+                        sym("ab"),
+                        sym("i64"),
+                        [sym("if"), [sym("<="), sym("raw_ab"), sym("nsz")], sym("nsz"), sym("raw_ab")]
+                    ],
                     [sym("idx"), sym("i64"), [sym("and"), sym("tok"), 255]],
                     [sym("gen"), sym("i64"), [sym("shr"), sym("tok"), 8]],
                     [
@@ -21230,9 +21236,15 @@ def xa_air_rt_w2p_tcp_routines():
                                             sym("if"),
                                             [sym("=="), sym("msg"), 0],
                                             [
-                                                sym("let"),
+                                                sym("let*"),
                                                 [
-                                                    [sym("ab"), sym("i64"), [sym("and"), [sym("+"), sym("plen"), 4119], -4096]],
+                                                    [sym("raw_ab"), sym("i64"), [sym("and"), [sym("+"), sym("plen"), 4119], -4096]],
+                                                    [sym("nsz"), sym("i64"), [sym("if"), [sym("=="), [sym("arch-id")], 1], 16384, 4096]],
+                                                    [
+                                                        sym("ab"),
+                                                        sym("i64"),
+                                                        [sym("if"), [sym("<="), sym("raw_ab"), sym("nsz")], sym("nsz"), sym("raw_ab")]
+                                                    ],
                                                     [sym("cidx"), sym("i64"), [sym("and"), sym("tok"), 255]],
                                                     [sym("cgen0"), sym("i64"), [sym("shr"), sym("tok"), 8]]
                                                 ],

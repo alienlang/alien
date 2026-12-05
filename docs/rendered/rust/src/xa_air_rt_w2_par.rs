@@ -9232,7 +9232,7 @@ pub fn xa_air_rt_w2p_lock_codec_routines() -> Val {
                                         sym("progn"),
                                         vec![
                                             sym("if"),
-                                            vec![sym(">"), sym("need"), 4096],
+                                            vec![sym(">"), sym("need"), vec![sym("if"), vec![sym("=="), vec![sym("arch-id")], 1], 16384, 4096]],
                                             vec![
                                                 sym("progn"),
                                                 vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("msg")], 0, 0],
@@ -24156,7 +24156,13 @@ pub fn xa_air_rt_w2p_tcp_routines() -> Val {
             vec![
                 sym("let*"),
                 vec![
-                    vec![sym("ab"), sym("i64"), vec![sym("and"), vec![sym("+"), sym("plen"), 4119], -4096]],
+                    vec![sym("raw_ab"), sym("i64"), vec![sym("and"), vec![sym("+"), sym("plen"), 4119], -4096]],
+                    vec![sym("nsz"), sym("i64"), vec![sym("if"), vec![sym("=="), vec![sym("arch-id")], 1], 16384, 4096]],
+                    vec![
+                        sym("ab"),
+                        sym("i64"),
+                        vec![sym("if"), vec![sym("<="), sym("raw_ab"), sym("nsz")], sym("nsz"), sym("raw_ab")]
+                    ],
                     vec![sym("idx"), sym("i64"), vec![sym("and"), sym("tok"), 255]],
                     vec![sym("gen"), sym("i64"), vec![sym("shr"), sym("tok"), 8]],
                     vec![
@@ -24446,9 +24452,15 @@ pub fn xa_air_rt_w2p_tcp_routines() -> Val {
                                             sym("if"),
                                             vec![sym("=="), sym("msg"), 0],
                                             vec![
-                                                sym("let"),
+                                                sym("let*"),
                                                 vec![
-                                                    vec![sym("ab"), sym("i64"), vec![sym("and"), vec![sym("+"), sym("plen"), 4119], -4096]],
+                                                    vec![sym("raw_ab"), sym("i64"), vec![sym("and"), vec![sym("+"), sym("plen"), 4119], -4096]],
+                                                    vec![sym("nsz"), sym("i64"), vec![sym("if"), vec![sym("=="), vec![sym("arch-id")], 1], 16384, 4096]],
+                                                    vec![
+                                                        sym("ab"),
+                                                        sym("i64"),
+                                                        vec![sym("if"), vec![sym("<="), sym("raw_ab"), sym("nsz")], sym("nsz"), sym("raw_ab")]
+                                                    ],
                                                     vec![sym("cidx"), sym("i64"), vec![sym("and"), sym("tok"), 255]],
                                                     vec![sym("cgen0"), sym("i64"), vec![sym("shr"), sym("tok"), 8]]
                                                 ],
