@@ -5956,6 +5956,25 @@ static inline void rt_qgemm_vnni_panel_smallk_avx512(const RtQgemmTask *t,
     }
 }
 
+/* Accumulate one K-block into an aligned 8x32 tile. Keep the panel driver's
+ * live state out of the VNNI loop to avoid GCC 11 spilling row pointers. */
+static __attribute__((noinline)) void rt_qgemm_vnni_kblock_8x32_acc(
+        int32_t *acc, const int8_t *a_base, int64_t ks,
+        const __m512i *p0, const __m512i *p1, int64_t kq, bool first_k) {
+    _Alignas(64) static const int32_t zero[8 * 32] = {0};
+    const int32_t *prev = first_k ? zero : acc;
+    __m512i c0[8], c1[8];
+    for (int i = 0; i < 8; ++i) {
+        c0[i] = _mm512_load_si512(prev + i * 32);
+        c1[i] = _mm512_load_si512(prev + i * 32 + 16);
+    }
+    rt_qgemm_vnni_kernel_8x32(c0, c1, a_base, ks, p0, p1, kq);
+    for (int i = 0; i < 8; ++i) {
+        _mm512_store_si512(acc + i * 32, c0[i]);
+        _mm512_store_si512(acc + i * 32 + 16, c1[i]);
+    }
+}
+
 /* K-blocked AVX-512 VNNI panel driver for 512 < K <= 16384 (MB=64, NC=32, KC=512 in L1d). */
 static inline void rt_qgemm_vnni_panel_kblocked_avx512(const RtQgemmTask *t,
                                                        int64_t m0, int64_t m1,
@@ -5982,18 +6001,9 @@ static inline void rt_qgemm_vnni_panel_kblocked_avx512(const RtQgemmTask *t,
                 const __m512i *p1 = (const __m512i *)(const void *)wp1;
                 const bool first_k = (k0 == 0);
                 int64_t r = 0;
-                for (; r + 8 <= bm; r += 8) {
-                    __m512i c0[8], c1[8];
-                    for (int i = 0; i < 8; ++i) {
-                        c0[i] = first_k ? _mm512_setzero_si512() : _mm512_load_si512((const void *)(acc_buf + (r + i) * 32 + 0));
-                        c1[i] = first_k ? _mm512_setzero_si512() : _mm512_load_si512((const void *)(acc_buf + (r + i) * 32 + 16));
-                    }
-                    rt_qgemm_vnni_kernel_8x32(c0, c1, t->a_s8 + (rb + r) * ks + k0, ks, p0, p1, kq);
-                    for (int i = 0; i < 8; ++i) {
-                        _mm512_store_si512((void *)(acc_buf + (r + i) * 32 + 0), c0[i]);
-                        _mm512_store_si512((void *)(acc_buf + (r + i) * 32 + 16), c1[i]);
-                    }
-                }
+                for (; r + 8 <= bm; r += 8)
+                    rt_qgemm_vnni_kblock_8x32_acc(acc_buf + r * 32, t->a_s8 + (rb + r) * ks + k0,
+                                                  ks, p0, p1, kq, first_k);
                 for (; r < bm; ++r) {
                     const int8_t *a0 = t->a_s8 + (rb + r) * ks + k0;
                     __m512i c00 = first_k ? _mm512_setzero_si512() : _mm512_load_si512((const void *)(acc_buf + r * 32 + 0));
@@ -6032,7 +6042,16 @@ static inline void rt_qgemm_vnni_panel_kblocked_avx512(const RtQgemmTask *t,
                 rt_qgemm_vnni_pack_w16(wi + col * k, k, nc, k0, klen, wp0);
                 const __m512i *p0 = (const __m512i *)(const void *)wp0;
                 const bool first_k = (k0 == 0);
-                for (int64_t r = 0; r < bm; ++r) {
+                int64_t r = 0;
+                /* Keep narrow N-splits on the 8-row kernel, not a serial dot per row. */
+                for (; r + 8 <= bm; r += 8) {
+                    __m512i c0[8];
+                    for (int i = 0; i < 8; ++i)
+                        c0[i] = first_k ? _mm512_setzero_si512() : _mm512_load_si512(acc_buf + (r + i) * 32);
+                    rt_qgemm_vnni_kernel_8x16(c0, t->a_s8 + (rb + r) * ks + k0, ks, p0, kq);
+                    for (int i = 0; i < 8; ++i) _mm512_store_si512(acc_buf + (r + i) * 32, c0[i]);
+                }
+                for (; r < bm; ++r) {
                     const int8_t *a0 = t->a_s8 + (rb + r) * ks + k0;
                     __m512i c0 = first_k ? _mm512_setzero_si512() : _mm512_load_si512((const void *)(acc_buf + r * 32));
                     for (int64_t q = 0; q < kq; ++q)

@@ -252,14 +252,15 @@
       "           (r1 (http/acr-http-pool-request p1 \"127.0.0.1\" port \"GET\" \"/init\" nil \"\" 2000))\n"
       "           (co (raw-checkout p1 key 40)))\n"
       "      (if (or (null r1) (null (cdr co))) (error \"1d-i setup failed\") nil)\n"
-      "      ;; Abandon co (never send Claim), wait past 40ms deadline (< 1s sweep, < 64 msgs), then issue normal miss.\n"
+      "      ;; Abandon co, wait past its deadline but within the grace, then issue a normal miss.\n"
       "      (recv-timeout 120)\n"
       "      (let ((r2 (http/acr-http-pool-request p1 \"127.0.0.1\" port \"GET\" \"/miss\" nil \"\" 2000)))\n"
       "        (if (null r2) (error \"1d-i follow-up request failed\") nil))\n"
-      "      (http/acr-http-pool-stop p1)\n"
-      "      (let ((fd1 (wait-fds-settled fd-base 30)))\n"
-      "        (if (fx> fd1 fd-base)\n"
-      "          (error (cat \"1d-i MEDIUM-1 fd leak: fd=\" (str fd1) \" base=\" (str fd-base))) nil)))\n"
+      "      ;; Only the new idle socket and its peer should remain before stop.\n"
+      "      (let* ((limit (fx+ fd-base 2)) (fd1 (wait-fds-settled limit 30)))\n"
+      "        (http/acr-http-pool-stop p1)\n"
+      "        (if (fx> fd1 limit)\n"
+      "          (error (cat \"1d-i MEDIUM-1 fd leak: fd=\" (str fd1) \" limit=\" (str limit))) nil)))\n"
       "    ;; 1d-ii: Nonce-matched Claim: stale Claim(c1) must NOT drop newer checkout c2 from pending.\n"
       "    (let* ((p2 (http/acr-http-pool-start 4 5000))\n"
       "           (me (self))\n"
@@ -270,11 +271,15 @@
       "           (co2 (raw-checkout p2 key 60)))\n"
       "      (if (or (not (fx= ok2 2)) (null (cdr co1)) (null (cdr co2)) (fx= (car co1) (car co2)))\n"
       "        (error \"1d-ii setup failed\") nil)\n"
-      "      ;; Send stale Claim for co1; co2 must remain tracked and be closed by expiry sweep.\n"
+      "      ;; Stats sweeps after the deadline must honor the grace; stop still reclaims co2.\n"
       "      (send p2 (http/HttpPoolClaim (self) (car co1)))\n"
       "      (recv-timeout 120)\n"
-      "      (let ((_st (http/acr-http-pool-stats p2)))\n"
-      "        (http/acr-http-pool-stop p2))\n"
+      "      (http/acr-http-pool-stats p2)\n"
+      "      (let* ((wire \"GET /grace HTTP/1.1\\r\\nHost: localhost\\r\\n\\r\\n\")\n"
+      "             (fd (cdr co2))\n"
+      "             (nw (if (null fd) nil (net/acr-tcp-write-opt fd wire 1000))))\n"
+      "        (if (equal nw (len wire)) nil (error \"1d-ii sweep closed socket within grace\")))\n"
+      "      (http/acr-http-pool-stop p2)\n"
       "      (let ((fd2 (wait-fds-settled fd-base 30)))\n"
       "        (if (fx> fd2 fd-base)\n"
       "          (error (cat \"1d-ii nonce-claim fd leak: fd=\" (str fd2) \" base=\" (str fd-base))) nil)))\n"
@@ -285,9 +290,9 @@
       "      (if (or (null r1) (null (cdr co))) (error \"1d-iii setup failed\") nil)\n"
       "      (send p3 (http/HttpPoolRelease (self) (car co)))\n"
       "      (send p3 (http/HttpPoolRelease (self) (car co)))\n"
-      "      (let ((_st (http/acr-http-pool-stats p3)))\n"
-      "        (http/acr-http-pool-stop p3))\n"
+      "      (http/acr-http-pool-stats p3)\n"
       "      (let ((fd3 (wait-fds-settled fd-base 30)))\n"
+      "        (http/acr-http-pool-stop p3)\n"
       "        (http/acr-http-stop srv)\n"
       "        (if (fx> fd3 fd-base)\n"
       "          (error (cat \"1d-iii release fd leak: fd=\" (str fd3) \" base=\" (str fd-base)))\n"
@@ -487,7 +492,8 @@
                    (list 17 35 19 3)
                    (list 1 32 128 0)
                    (list 3 19 65 0)
-                   (list 16 1024 512 0)
+                   (list 16 1024 512 0)  ;; Serial activation quantization: M*K < 16384.
+                   ;; Parallel activation quantization at the threshold and beyond K-blocking.
                    (list 32 1024 512 0)
                    (list 33 9 16385 0)))
          (_ok (check-qgemm-shapes-loop! s-sc s-1t s-4t shapes 0))
