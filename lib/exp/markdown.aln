@@ -893,17 +893,17 @@
   ;; GFM Pipe Table scanning helpers
   ;; ---------------------------------------------------------------------------
 
-  ;; True when s contains an unescaped '|' character.
+  ;; True when s contains a pipe not immediately preceded by a backslash.
   (def- has-unescaped-pipe-p ((s str) (i i64) (n i64)) -> bool
     (if (fx>= i n)
       nil
       (let ((c (byte s i)))
         (cond
-          ((fx= c 92) (has-unescaped-pipe-p s (fx+ i 2) n))
+          ((and (fx= c 92) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 124)) (has-unescaped-pipe-p s (fx+ i 2) n))
           ((fx= c 124) t)
           (t (has-unescaped-pipe-p s (fx+ i 1) n))))))
 
-  ;; Splits a trimmed GFM table row into cell strings, handling \| escapes cleanly.
+  ;; Splits a trimmed GFM table row, removing only the backslash directly before each escaped pipe.
   (def- split-table-cells-loop ((s str) (i i64) (end i64) (sb !strbuf) (acc (list str))) -> (list str)
     (if (fx>= i end)
       (reverse (cons (trim-hws (strbuf-to-str sb)) acc))
@@ -930,7 +930,7 @@
            (n (len s))
            (lo (if (and (fx> n 0) (fx= (byte s 0) 124)) 1 0))
            (hi (if (and (fx> n lo) (fx= (byte s (fx- n 1)) 124)
-                        (fx= (fxand (count-preceding-bs s lo (fx- n 1) 0) 1) 0))
+                        (fx= (count-preceding-bs s lo (fx- n 1) 0) 0))
                  (fx- n 1)
                  n)))
       (if (fx>= lo hi)
@@ -1771,25 +1771,28 @@
         (fx= c 39) (fx= c 42) (fx= c 43) (fx= c 45) (fx= c 47) (fx= c 61) (fx= c 63)
         (fx= c 94) (fx= c 95) (fx= c 96) (fx= c 123) (fx= c 124) (fx= c 125) (fx= c 126)))
 
-  ;; Scans an email autolink starting after '<', returning index of '>' or -1.
-  (def- scan-email-autolink ((s str) (i i64) (n i64) (lim i64) (saw-at bool) (local-len i64) (dom-len i64)) -> i64
+  ;; Scans DNS-style labels in a CommonMark email autolink; only internal hyphens are allowed.
+  (def- scan-email-domain ((s str) (i i64) (n i64) (lim i64) (label-len i64) (last-alnum bool)) -> i64
     (if (or (fx>= i n) (fx> i lim))
       -1
       (let ((c (byte s i)))
         (cond
-          ((fx= c 62) (if (and saw-at (fx> local-len 0) (fx> dom-len 0)) i -1))
-          ((fx= c 64)
-           (if (or saw-at (fx= local-len 0))
-             -1
-             (scan-email-autolink s (fx+ i 1) n lim t local-len 0)))
-          (saw-at
-           (if (or (alnum-p c) (fx= c 45) (fx= c 46))
-             (scan-email-autolink s (fx+ i 1) n lim t local-len (fx+ dom-len 1))
-             -1))
-          (t
-           (if (email-local-p c)
-             (scan-email-autolink s (fx+ i 1) n lim nil (fx+ local-len 1) 0)
-             -1))))))
+          ((fx= c 62) (if last-alnum i -1))
+          ((and (fx= c 46) last-alnum) (scan-email-domain s (fx+ i 1) n lim 0 nil))
+          ((fx>= label-len 63) -1)
+          ((alnum-p c) (scan-email-domain s (fx+ i 1) n lim (fx+ label-len 1) t))
+          ((and (fx= c 45) (fx> label-len 0)) (scan-email-domain s (fx+ i 1) n lim (fx+ label-len 1) nil))
+          (t -1)))))
+
+  ;; Scans a nonempty email local part and delegates to the domain scanner at '@'.
+  (def- scan-email-autolink ((s str) (i i64) (n i64) (lim i64) (start i64)) -> i64
+    (if (or (fx>= i n) (fx> i lim))
+      -1
+      (let ((c (byte s i)))
+        (cond
+          ((and (fx= c 64) (fx> i start)) (scan-email-domain s (fx+ i 1) n lim 0 nil))
+          ((email-local-p c) (scan-email-autolink s (fx+ i 1) n lim start))
+          (t -1)))))
 
   ;; Parses a safe angle-bracket URI or email autolink at '<' index pos, returning (url, label, next-pos) or nil.
   (def- try-parse-autolink ((s str) (pos i64) (n i64) (last-gt i64)) -> (? (tuple str str i64))
@@ -1803,15 +1806,12 @@
               (let ((url (sub s (fx+ pos 1) gt)))
                 (if (md-safe-url? url) (vec url url (fx+ gt 1)) nil))
               nil))
-          (let ((gt (scan-email-autolink s (fx+ pos 1) n (fx+ pos 256) nil 0 0)))
+          (let* ((start (fx+ pos 1))
+                 (gt (scan-email-autolink s start n (fx+ pos 256) start)))
             (if (fx> gt (fx+ pos 3))
-              (let* ((addr (sub s (fx+ pos 1) gt))
+              (let* ((addr (sub s start gt))
                      (url (cat "mailto:" addr)))
-                (if (and (not (fx= (byte addr 0) 46))
-                         (not (fx= (byte addr (fx- (len addr) 1)) 46))
-                         (md-safe-url? url))
-                  (vec url addr (fx+ gt 1))
-                  nil))
+                (if (md-safe-url? url) (vec url addr (fx+ gt 1)) nil))
               nil))))))
 
   ;; Skips spaces/tabs and at most one newline plus spaces/tabs inside an inline link tail.
@@ -1973,7 +1973,8 @@
           ((fx= c 60)
            (let ((al (try-parse-autolink s pos n last-gt)))
              (if (not (null al))
-               (scan-next (pos (at al 2)) (push (ITokSimpleLink (at al 0) "" (at al 1))))
+               ;; Autolinks are links too: deactivate earlier link openers, but leave images active.
+               (scan-next (pos (at al 2)) (push (ITokSimpleLink (at al 0) "" (at al 1))) (deact-up-to (fx- next-id 1)))
                (scan-next (pos (fx+ pos 1)) (push (ITokText "<"))))))
           ((or (fx= c 42) (fx= c 95) (fx= c 126))
            (let* ((k (count-byte-run s pos n c))
@@ -1987,11 +1988,11 @@
                   (lf (and (not a-ws) (or (not a-p) b-ws b-p)))
                   (rf (and (not b-ws) (or (not b-p) a-ws a-p)))
                   (can-open (cond
-                              ((fx= c 126) (and (fx= k 2) lf))
+                              ((fx= c 126) (and (fx<= k 2) lf))
                               ((fx= c 95) (and lf (or (not rf) b-p)))
                               (t lf)))
                   (can-close (cond
-                               ((fx= c 126) (and (fx= k 2) rf))
+                               ((fx= c 126) (and (fx<= k 2) rf))
                                ((fx= c 95) (and rf (or (not lf) a-p)))
                                (t rf)))
                   (is-delim (or can-open can-close)))
@@ -2154,11 +2155,9 @@
              (o-can-open (not (fx= (fxand o-fl 1) 0)))
              (o-can-close (not (fx= (fxand o-fl 2) 0))))
         (if (and (fx= o-ch c-ch) o-can-open (fx> o-rem 0)
-                 (if (fx= c-ch 126)
-                   (fx= o-rem 2)
-                   (or (and (not c-can-open) (not o-can-close))
-                       (not (fx= (fxmod (fx+ o-orig c-orig) 3) 0))
-                       (and (fx= (fxmod o-orig 3) 0) (fx= (fxmod c-orig 3) 0)))))
+                 (or (and (not c-can-open) (not o-can-close))
+                     (not (fx= (fxmod (fx+ o-orig c-orig) 3) 0))
+                     (and (fx= (fxmod o-orig 3) 0) (fx= (fxmod c-orig 3) 0))))
           (put a 18 opener)
           (let ((prv (at a (fx+ b 5))))
             (find-opener a prv bottom c-ch c-orig c-can-open))))))
@@ -2181,37 +2180,44 @@
              (c-next (at a (fx+ cb 6))))
         (if (or (not c-can-close) (fx<= c-rem 0))
           (match-delims-loop a c-next open-tags close-tags)
+          ;; cmark-gfm shares each tilde length's lower bound across both closer flanking states.
           (let* ((bucket (fx+ (fx* (delim-group c-ch) 6)
-                              (fx+ (fx* (fxmod c-orig 3) 2) (if c-can-open 1 0))))
+                              (fx+ (fx* (fxmod c-orig 3) 2) (if (and c-can-open (not (fx= c-ch 126))) 1 0))))
                  (bottom (at a bucket))
                  ((a !i64-vec) (find-opener a c-prev bottom c-ch c-orig c-can-open))
                  (opener (at a 18)))
             (if (fx>= opener 0)
               (let* ((ob (d-base opener))
-                     (o-rem (at a (fx+ ob 3)))
-                     (use-n (cond
-                              ((fx= c-ch 126) 2)
-                              ((and (fx>= o-rem 2) (fx>= c-rem 2)) 2)
-                              (t 1)))
-                     (kind (cond
-                             ((fx= c-ch 126) 3)
-                             ((fx= use-n 2) 2)
-                             (t 1)))
-                     (ot2 (pvec-set open-tags opener (cons kind (pvec-ref open-tags opener))))
-                     (ct2 (pvec-set close-tags closer (cons kind (pvec-ref close-tags closer))))
-                     ((a !i64-vec) (put a (fx+ ob 6) closer))
-                     ((a !i64-vec) (put a (fx+ cb 5) opener))
-                     (new-o-rem (fx- o-rem use-n))
-                     (new-c-rem (fx- c-rem use-n))
-                     ((a !i64-vec) (put a (fx+ ob 3) new-o-rem))
-                     ((a !i64-vec) (put a (fx+ cb 3) new-c-rem))
-                     ((a !i64-vec) (if (fx= new-o-rem 0) (unlink-delim a opener) a)))
-                (if (fx= new-c-rem 0)
-                  (let* ((nx (at a (fx+ cb 6)))
-                         ((a !i64-vec) (unlink-delim a closer)))
-                    (match-delims-loop a nx ot2 ct2))
-                  (match-delims-loop a closer ot2 ct2)))
-              (let* (((a !i64-vec) (put a bucket c-prev))
+                     (o-rem (at a (fx+ ob 3))))
+                (if (and (fx= c-ch 126) (not (fx= o-rem c-rem)))
+                  ;; GFM discards the whole delimiter span without consuming any text on a size mismatch.
+                  (let* ((o-prev (at a (fx+ ob 5)))
+                         ((a !i64-vec) (if (fx>= o-prev 0) (put a (fx+ (d-base o-prev) 6) c-next) a))
+                         ((a !i64-vec) (if (fx>= c-next 0) (put a (fx+ (d-base c-next) 5) o-prev) a)))
+                    (match-delims-loop a c-next open-tags close-tags))
+                  (let* ((use-n (cond
+                                  ((fx= c-ch 126) c-rem)
+                                  ((and (fx>= o-rem 2) (fx>= c-rem 2)) 2)
+                                  (t 1)))
+                         (kind (cond
+                                 ((fx= c-ch 126) 3)
+                                 ((fx= use-n 2) 2)
+                                 (t 1)))
+                         (ot2 (pvec-set open-tags opener (cons kind (pvec-ref open-tags opener))))
+                         (ct2 (pvec-set close-tags closer (cons kind (pvec-ref close-tags closer))))
+                         ((a !i64-vec) (put a (fx+ ob 6) closer))
+                         ((a !i64-vec) (put a (fx+ cb 5) opener))
+                         (new-o-rem (fx- o-rem use-n))
+                         (new-c-rem (fx- c-rem use-n))
+                         ((a !i64-vec) (put a (fx+ ob 3) new-o-rem))
+                         ((a !i64-vec) (put a (fx+ cb 3) new-c-rem))
+                         ((a !i64-vec) (if (fx= new-o-rem 0) (unlink-delim a opener) a)))
+                    (if (fx= new-c-rem 0)
+                      (let* ((nx (at a (fx+ cb 6)))
+                             ((a !i64-vec) (unlink-delim a closer)))
+                        (match-delims-loop a nx ot2 ct2))
+                      (match-delims-loop a closer ot2 ct2)))))
+              (let* (((a !i64-vec) (put a bucket (if (fx= c-ch 126) (fx- closer 1) c-prev)))
                      ((a !i64-vec) (if (not c-can-open) (unlink-delim a closer) a)))
                 (match-delims-loop a c-next open-tags close-tags))))))))
 
