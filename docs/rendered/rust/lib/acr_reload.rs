@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 105 fns, 22 structs | 69 effectful]
+// [Alien pure view (rust) | 125 fns, 22 structs | 76 effectful]
 // effects: spawn=5
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -9,7 +9,7 @@ fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 pub mod acr_reload {
-    // export: xaoinfo, xaoinfo-format, xaoinfo-obj-id, xaoinfo-arch, xaoinfo-flags, xaoinfo-text-len, xaoinfo-gdata-len, xaoinfo-cdata-len, xaoinfo-sha256-hex, xaoinfo-byte-len, reload-sha256-hex, reload-validate-xao-bytes, reload-validate-xao-file, reload-build-xao7-bytes, versionspec, versionspec-version, versionspec-metadata, versionspec-xao-info, make-version-spec, regmodentry, regmodentry-version, regmodentry-metadata, regmodentry-xao-info, reloadauditentry, reloadauditentry-seq, reloadauditentry-timestamp-ns, reloadauditentry-action, reloadauditentry-from-vsn, reloadauditentry-to-vsn, reloadauditentry-outcome, reloadauditentry-detail, reloadstatus, reloadstatus-version, reloadstatus-suspended, reloadstatus-queued-count, reloadstatus-upgrade-count, reloadstatus-downgrade-count, reloadstatus-rollback-count, reloadstatus-canary-active, reloadstatus-last-error, fleetupgradereport, fleetupgradereport-strategy, fleetupgradereport-target-vsn, fleetupgradereport-upgraded-count, fleetupgradereport-rolled-back-count, fleetupgradereport-completed, fleetupgradereport-committed, fleetupgradereport-error, fleetupgradereport-workers, fleetworkeroutcome, fleetworkeroutcome-version, fleetworkeroutcome-upgrade, fleetworkeroutcome-rollback, fleetworkeroutcome-resume, fleetworkeroutcome-error, modactormsg, modactorpid, reloadregreq, reloadregresp, reloadregpid, reload-registry-start, reload-register-version, reload-load-xao-version, reload-get-version, reload-current-version, reload-history, reload-registry-stop, reloadsrvmsg, reloadsrvreply, reloadsrvpid, srvcall, srvcallreply, srvcallfailed, srvupgrade, srvupgradereply, srvsuspend, srvresume, srvboolreply, srvgetstatus, srvstatusreply, srvstop, srvstopped, reload-server-start, reload-call, reload-call-result, reload-cast, reload-upgrade, reload-downgrade, reload-suspend, reload-suspend-lease, reload-resume, reload-status, reload-server-stop, reload-fleet-start, reload-fleet-upgrade, reload-fleet-stop
+    // export: xaoinfo, xaoinfo-format, xaoinfo-obj-id, xaoinfo-arch, xaoinfo-flags, xaoinfo-text-len, xaoinfo-gdata-len, xaoinfo-cdata-len, xaoinfo-sha256-hex, xaoinfo-byte-len, reload-sha256-hex, reload-validate-xao-bytes, reload-validate-xao-file, reload-build-xao7-bytes, versionspec, versionspec-version, versionspec-metadata, versionspec-xao-info, make-version-spec, regmodentry, regmodentry-version, regmodentry-metadata, regmodentry-xao-info, reloadauditentry, reloadauditentry-seq, reloadauditentry-timestamp-ns, reloadauditentry-action, reloadauditentry-from-vsn, reloadauditentry-to-vsn, reloadauditentry-outcome, reloadauditentry-detail, reloadstatus, reloadstatus-version, reloadstatus-suspended, reloadstatus-queued-count, reloadstatus-upgrade-count, reloadstatus-downgrade-count, reloadstatus-rollback-count, reloadstatus-canary-active, reloadstatus-last-error, reloadstatus-shadow-divergences, fleetupgradereport, fleetupgradereport-strategy, fleetupgradereport-target-vsn, fleetupgradereport-upgraded-count, fleetupgradereport-rolled-back-count, fleetupgradereport-completed, fleetupgradereport-committed, fleetupgradereport-error, fleetupgradereport-workers, fleetworkeroutcome, fleetworkeroutcome-version, fleetworkeroutcome-upgrade, fleetworkeroutcome-rollback, fleetworkeroutcome-resume, fleetworkeroutcome-error, modactormsg, modactorpid, reloadregreq, reloadregresp, reloadregpid, reload-registry-start, reload-register-version, reload-load-xao-version, reload-get-version, reload-current-version, reload-history, reload-registry-stop, reloadsrvmsg, reloadsrvreply, reloadsrvpid, srvcall, srvcallreply, srvcallfailed, srvupgrade, srvupgradereply, srvsuspend, srvresume, srvboolreply, srvgetstatus, srvstatusreply, srvstop, srvstopped, reload-server-start, reload-call, reload-call-result, reload-cast, reload-upgrade, reload-downgrade, reload-suspend, reload-suspend-lease, reload-resume, reload-status, reload-server-stop, reload-fleet-start, reload-fleet-upgrade, reload-fleet-stop
 
     use result as res;
 
@@ -180,6 +180,208 @@ pub mod acr_reload {
         }
     }
 
+    /// Walk packed [u32 off, u32 len, name] definitions exactly to end. Every offset must lie in
+    /// [0, sec-len] below the linker's 29-bit local-reloc limit, and a data section must be non-empty.
+    // local
+    fn xao7_defs_ok(bin: String, pos: i64, end: i64, sec_len: i64, data: bool) -> bool {
+        if (pos == end) {
+            true
+        } else if (al_wrap((pos + 8)) > end) {
+            None
+        } else {
+            let off = bytes_u32_at(bin, pos);
+            let slen = bytes_u32_at(bin, al_wrap((pos + 4)));
+            if (off <= sec_len) {
+                if (off < 536870912) {
+                    if (!(al_truthy(data) && (sec_len == 0))) {
+                        if (slen <= al_wrap((end - al_wrap((pos + 8))))) {
+                            xao7_defs_ok(bin, al_wrap((al_wrap((pos + 8)) + slen)), end, sec_len, data)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+    }
+
+    /// Count the packed [u32 len, bytes] relocation symbol names that exactly fill [pos, end), or -1.
+    // local
+    fn xao7_syms_count(bin: String, pos: i64, end: i64, n: i64) -> i64 {
+        if (pos == end) {
+            n
+        } else if (al_wrap((pos + 4)) > end) {
+            -1
+        } else {
+            let slen = bytes_u32_at(bin, pos);
+            if (slen > al_wrap((end - al_wrap((pos + 4))))) {
+                -1
+            } else {
+                xao7_syms_count(bin, al_wrap((al_wrap((pos + 4)) + slen)), end, al_wrap((n + 1)))
+            }
+        }
+    }
+
+    /// A relocation target is a symbol-table index or a local code 0x80000000 | sec << 29 | off whose
+    /// offset stays inside that section (lens holds the text, gdata, mdata and cdata lengths).
+    // local
+    fn xao7_target_ok(target: i64, nsyms: i64, lens: Vec<i64>) -> bool {
+        if ((target & 2147483648) == 0) {
+            (target < nsyms)
+        } else {
+            ((target & 536870911) <= al_at(lens, ((target >> 29) & 3)))
+        }
+    }
+
+    /// Walk 8-byte [u32 site, u32 target] records. The patched field must fit its section: cdata (mode 0)
+    /// 8 bytes, x86-64 text (mode 1) 4, AArch64 text (mode 2) a word-aligned 4 except kind-3 ABS64 (8).
+    // local
+    fn xao7_rels_ok(bin: String, pos: i64, end: i64, sec_len: i64, mode: i64, nsyms: i64, lens: Vec<i64>) -> bool {
+        if (pos >= end) {
+            (pos == end)
+        } else {
+            let site = bytes_u32_at(bin, pos);
+            let a64 = (mode == 2);
+            let kind = (if al_truthy(a64) { (site >> 29) } else { 0 });
+            let off = (if al_truthy(a64) { (site & 536870911) } else { site });
+            let need = (if ((mode == 0) || (kind == 3)) { 8 } else { 4 });
+            if (kind <= 3) {
+                if ((!al_truthy(a64)) || (kind == 3) || ((off & 3) == 0)) {
+                    if (al_wrap((off + need)) <= sec_len) {
+                        if al_truthy(xao7_target_ok(bytes_u32_at(bin, al_wrap((pos + 4))), nsyms, lens)) {
+                            xao7_rels_ok(bin, al_wrap((pos + 8)), end, sec_len, mode, nsyms, lens)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+    }
+
+    /// Walk packed exports: a [u32 len, name] function, a 16-byte closure and an 8-byte cstring field
+    /// (local .cdata offset or external name, as in BTBL), then a u32 arity, exactly filling [pos, end).
+    // local
+    fn xao7_exports_ok(bin: String, pos: i64, end: i64, clen: i64) -> bool {
+        if (pos == end) {
+            true
+        } else if (al_wrap((pos + 4)) > end) {
+            None
+        } else {
+            let slen = bytes_u32_at(bin, pos);
+            if (slen > al_wrap((end - al_wrap((pos + 4))))) {
+                None
+            } else {
+                let p1 = xao_btbl_field_end(bin, al_wrap((al_wrap((pos + 4)) + slen)), end, clen, 16);
+                let p2 = (if (p1 < 0) { -1 } else { xao_btbl_field_end(bin, p1, end, clen, 8) });
+                if (p2 >= 0) {
+                    if (al_wrap((p2 + 4)) <= end) {
+                        xao7_exports_ok(bin, al_wrap((p2 + 4)), end, clen)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    /// Walk packed [u32 len, name, u64 value] uniqueness or capability entries exactly filling [pos, end).
+    // local
+    fn xao7_u64map_ok(bin: String, pos: i64, end: i64) -> bool {
+        if (pos == end) {
+            true
+        } else if (al_wrap((pos + 12)) > end) {
+            None
+        } else {
+            let slen = bytes_u32_at(bin, pos);
+            if (slen <= al_wrap((end - al_wrap((pos + 12))))) {
+                xao7_u64map_ok(bin, al_wrap((al_wrap((pos + 12)) + slen)), end)
+            } else {
+                None
+            }
+        }
+    }
+
+    /// Validate the internal framing the linker parses after decoding: definition tables, relocation
+    /// tables (sites and targets), relocation symbols, exports, and the uniqueness/capability tables.
+    // local
+    fn xao7_tables_ok(raw: String, pos: Vec<i64>, lens: Vec<i64>, is_a64: bool) -> bool {
+        let nsyms = xao7_syms_count(raw, al_at(pos, 12), al_at(pos, 13), 0);
+        if al_truthy(xao7_defs_ok(raw, al_at(pos, 6), al_at(pos, 7), al_at(lens, 0), None)) {
+            if al_truthy(xao7_defs_ok(raw, al_at(pos, 7), al_at(pos, 8), al_at(lens, 1), true)) {
+                if al_truthy(xao7_defs_ok(raw, al_at(pos, 8), al_at(pos, 9), al_at(lens, 2), true)) {
+                    if al_truthy(xao7_defs_ok(raw, al_at(pos, 9), al_at(pos, 10), al_at(lens, 3), true)) {
+                        if al_truthy(xao7_defs_ok(raw, al_at(pos, 14), al_at(pos, 15), al_at(lens, 3), true)) {
+                            if (nsyms >= 0) {
+                                if al_truthy(xao7_rels_ok(raw, al_at(pos, 10), al_at(pos, 11), al_at(lens, 0), (if al_truthy(is_a64) { 2 } else { 1 }), nsyms, lens)) {
+                                    if al_truthy(xao7_rels_ok(raw, al_at(pos, 11), al_at(pos, 12), al_at(lens, 3), 0, nsyms, lens)) {
+                                        if al_truthy(xao7_exports_ok(raw, al_at(pos, 13), al_at(pos, 14), al_at(lens, 3))) {
+                                            if al_truthy(xao7_u64map_ok(raw, al_at(pos, 15), al_at(pos, 16))) {
+                                                if al_truthy(xao7_u64map_ok(raw, al_at(pos, 16), al_at(pos, 17))) {
+                                                    xao7_u64map_ok(raw, al_at(pos, 17), al_at(pos, 18))
+                                                } else {
+                                                    None
+                                                }
+                                            } else {
+                                                None
+                                            }
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+
+    /// Start offsets of the 20 XAO7 sections (plus the payload end), accumulated from the header lengths.
+    // local
+    fn xao7_positions(raw: String, idx: i64, p: i64, acc: Vec<i64>) -> Vec<i64> {
+        if (idx > 20) {
+            reverse(acc).clone()
+        } else {
+            xao7_positions(raw, al_wrap((idx + 1)), if (idx < 20) {
+                al_wrap((p + bytes_u32_at(raw, al_wrap((8 + al_wrap((idx * 4)))))))
+            } else {
+                p
+            }, cons(p, acc))
+        }
+    }
+
     /// Validate a binary XAO7 (.xao2) payload against header, alignment, framing, and arch rules.
     // local
     fn validate_xao7_bytes(raw: String, actual_sha: String, expected_arch: Option<Symbol>) -> res::Result<XaoInfo, String> {
@@ -204,26 +406,17 @@ pub mod acr_reload {
                 let l_gb = bytes_u32_at(raw, 20);
                 let l_mb = bytes_u32_at(raw, 24);
                 let l_cb = bytes_u32_at(raw, 28);
-                let l_td = bytes_u32_at(raw, 32);
-                let l_gd = bytes_u32_at(raw, 36);
-                let l_md = bytes_u32_at(raw, 40);
-                let l_cd = bytes_u32_at(raw, 44);
                 let l_tr = bytes_u32_at(raw, 48);
                 let l_cr = bytes_u32_at(raw, 52);
-                let l_rs = bytes_u32_at(raw, 56);
-                let l_ex = bytes_u32_at(raw, 60);
-                let l_xc = bytes_u32_at(raw, 64);
-                let l_ue = bytes_u32_at(raw, 68);
-                let l_uc = bytes_u32_at(raw, 72);
-                let l_ce = bytes_u32_at(raw, 76);
-                let l_cc = bytes_u32_at(raw, 80);
-                let l_bt = bytes_u32_at(raw, 84);
                 let ute_raw = bytes_u32_at(raw, 88);
                 let has_ute = (!(ute_raw == 4294967295));
-                let p_cc = al_wrap((92 + al_wrap((l_id + al_wrap((l_in + al_wrap((l_tb + al_wrap((l_gb + al_wrap((l_mb + al_wrap((l_cb + al_wrap((l_td + al_wrap((l_gd + al_wrap((l_md + al_wrap((l_cd + al_wrap((l_tr + al_wrap((l_cr + al_wrap((l_rs + al_wrap((l_ex + al_wrap((l_xc + al_wrap((l_ue + al_wrap((l_uc + l_ce))))))))))))))))))))))))))))))))))));
-                let p_bt = al_wrap((p_cc + l_cc));
+                let pos = xao7_positions(raw, 0, 92, None);
+                let p_cc = al_at(pos, 18);
+                let p_bt = al_at(pos, 19);
                 if (l_id == 0) {
                     res::err("xao7: empty obj_id")
+                } else if (!(al_eq(((flags & 2) == 0), (l_in == 0)))) {
+                    res::err("xao7: init flag does not match init_sym length")
                 } else if (al_truthy(is_a64) && (!((l_tb & 3) == 0))) {
                     res::err("xao7: AArch64 .text length is not 4-byte aligned")
                 } else if ((!((l_tr & 7) == 0)) || (!((l_cr & 7) == 0))) {
@@ -235,6 +428,8 @@ pub mod acr_reload {
                     res::err("xao7: malformed cchk capability section")
                 } else if (!(al_truthy(xao_validate_btbl(raw, p_bt, n, l_cb)))) {
                     res::err("xao7: malformed btbl section")
+                } else if (!(al_truthy(xao7_tables_ok(raw, pos, (vec![l_tb, l_gb, l_mb, l_cb]).clone(), is_a64)))) {
+                    res::err("xao7: malformed definition, relocation, symbol, export or table section")
                 } else if ((!expected_arch.is_none()) && (!(al_eq(arch, expected_arch)))) {
                     res::err(concat("xao7: arch mismatch (got ", arch.to_string(), ", expected ", expected_arch.to_string(), ")"))
                 } else {
@@ -407,7 +602,7 @@ pub mod acr_reload {
                 if al_truthy(xao1_name_ok(a, 0)) {
                     if al_truthy(xao1_name_ok(b, 0)) {
                         if al_truthy(xao1_name_ok(nth(2, args), 0)) {
-                            (parse_nonneg_dec(nth(3, args), 0, 0, 1152921504606846975) >= 0)
+                            (parse_nonneg_dec(nth(3, args), 0, 0, 1000000000000000) >= 0)
                         } else {
                             None
                         }
@@ -458,6 +653,34 @@ pub mod acr_reload {
             }
         } else {
             al_map_get_or(sizes, concat("CDATA_DEF:", name), -2)
+        }
+    }
+
+    /// Key of a directive or definition name that may appear only once, since the linker silently keeps
+    /// the last copy (INIT, flags, any *_DEF symbol, case-folded UNIQ/CAP names); nil when it may repeat.
+    // local
+    fn xao1_once_key(tag: String, a: String) -> Option<String> {
+        if ((tag == "INIT") || (tag == "EFF_ESCAPE") || (tag == "PURE_IND_CALL")) {
+            tag
+        } else if ((tag == "TEXT_DEF") || (tag == "GDATA_DEF") || (tag == "CDATA_DEF") || (tag == "MDATA_DEF")) {
+            concat("DEF:", a)
+        } else if ((tag == "UNIQ_EXPORT") ||
+            (tag == "UNIQ_CHECKED") ||
+            (tag == "CAP_EXPORT") ||
+            (tag == "CAP_CHECKED")) {
+            concat(tag, ":", string_downcase(a))
+        } else {
+            None
+        }
+    }
+
+    /// Record a once-only key in the scan table.
+    // local
+    fn xao1_mark(sizes: HashMap<String, i64>, key: Option<String>) -> HashMap<String, i64> {
+        if key.is_none() {
+            sizes
+        } else {
+            map_put(sizes, key, 1)
         }
     }
 
@@ -555,10 +778,10 @@ pub mod acr_reload {
                         res::err("xao1: duplicate or malformed ARCH")
                     } else if (a == "aarch64") {
                         scan_xao1_lines(raw, next, id, sym("aarch64"), sizes, bounds, None, sha, expected)
-                    } else if ((a == "x86_64") || (a == "x86-64")) {
+                    } else if (a == "x86_64") {
                         scan_xao1_lines(raw, next, id, sym("x86-64"), sizes, bounds, None, sha, expected)
                     } else {
-                        res::err("xao1: unknown ARCH")
+                        res::err("xao1: unknown ARCH (the linker accepts aarch64 or x86_64)")
                     }
                 } else if ((tag == "TEXT_LEN") ||
                     (tag == "GDATA_LEN") ||
@@ -584,13 +807,16 @@ pub mod acr_reload {
                     }
                 } else {
                     let bound = (if (argc == 2) { xao1_bound(tag, a, b) } else { None });
-                    if al_truthy(bound) {
+                    let once = xao1_once_key(tag, a);
+                    if ((!once.is_none()) && sizes.contains_key(once)) {
+                        res::err(concat("xao1: duplicate ", tag, " ", a))
+                    } else if al_truthy(bound) {
                         let table = if (tag == "CDATA_DEF") {
                             map_put(sizes, concat("CDATA_DEF:", a), xao1bound_offset(bound))
                         } else {
                             sizes
                         };
-                        scan_xao1_lines(raw, next, id, arch, table, cons(bound, bounds), None, sha, expected)
+                        scan_xao1_lines(raw, next, id, arch, xao1_mark(table, once), cons(bound, bounds), None, sha, expected)
                     } else if al_truthy(xao1_metadata_ok(tag, argc, a, b, args)) {
                         let export = (tag == "EXPORT");
                         let checked = if (al_truthy(export) || (tag == "BTBL")) {
@@ -610,7 +836,7 @@ pub mod acr_reload {
                         } else {
                             bounds
                         };
-                        scan_xao1_lines(raw, next, id, arch, sizes, checked, None, sha, expected)
+                        scan_xao1_lines(raw, next, id, arch, xao1_mark(sizes, once), checked, None, sha, expected)
                     } else {
                         res::err(concat("xao1: unknown or malformed directive ", tag))
                     }
@@ -769,10 +995,11 @@ pub mod acr_reload {
         pub rollback_count: i64,
         pub canary_active: bool,
         pub last_error: String,
+        pub shadow_divergences: i64,
     }
 
-    pub fn make_reloadstatus(version: Symbol, suspended: bool, queued_count: i64, upgrade_count: i64, downgrade_count: i64, rollback_count: i64, canary_active: bool, last_error: String) -> ReloadStatus {
-        ReloadStatus { version, suspended, queued_count, upgrade_count, downgrade_count, rollback_count, canary_active, last_error }
+    pub fn make_reloadstatus(version: Symbol, suspended: bool, queued_count: i64, upgrade_count: i64, downgrade_count: i64, rollback_count: i64, canary_active: bool, last_error: String, shadow_divergences: i64) -> ReloadStatus {
+        ReloadStatus { version, suspended, queued_count, upgrade_count, downgrade_count, rollback_count, canary_active, last_error, shadow_divergences }
     }
 
     /// Per-worker result in input order, including unconfirmed status/restore/resume.
@@ -832,12 +1059,14 @@ pub mod acr_reload {
         SrvRpcDone(Pid<Symbol>, Option<ReloadSrvReply<R>>),
     }
 
-    /// A worker returns exactly one typed value or a failure before exiting.
+    /// A worker returns exactly one typed value or a failure before exiting. WorkRefused is produced
+    /// only by the server itself, when an operation could not be forwarded and no user code ran.
     #[derive(Debug, Clone, PartialEq)]
     pub enum WorkValue<S, R> {
         WorkCall(S, R),
         WorkState(S),
         WorkHealth,
+        WorkRefused(String),
     }
 
     /// Mailbox commands carry absolute monotonic deadlines on mutations that can arrive late.
@@ -988,10 +1217,50 @@ pub mod acr_reload {
         }
     }
 
-    /// Park until the server has the pid and monitors it. Late workers never enter user code.
+    /// Run the operation once the server sent 'run, unless its exit was already queued, and report back.
+    // local
+    // !caps: (!io !actors !try)
+    fn work_run<S, Q, R, K, X>(spec: VersionSpec<S, Q, R, K, X>, op: WorkOp<S, Q, K, X>, to: ReloadSrvPid<S, Q, R, K, X>, ref_: i64, deadline: i64) -> Symbol {
+        let __xar_msg = recv_timeout(0); // recv-match
+        match __xar_msg {
+            None => {
+                if (remaining_ms(deadline) > 0) {
+                    let tr = xa_try(
+                        (|| {
+                            run_work(spec, op)
+                        })
+                    );
+                    send(
+                        to,
+                        acr_reload::ReloadSrvMsg::SrvWorkDone(
+                            ref_,
+                            (if al_eq(al_at(tr, 0), sym("ok")) { al_at(tr, 1) } else { res::err(try_err_str(tr)) })
+                        )
+                    );
+                }
+                sym("done")
+            }
+            Some(__xar_m) => {
+                if ((is_pair(__xar_m) && (head(__xar_m) == sym("exit")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) &&
+                    (|p| (p == to))(head(tail(__xar_m)))) {
+                    let p = head(tail(__xar_m));
+                    sym("dead")
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    /// Park until the server has the pid and monitors it; late workers never enter user code. The worker
+    /// links the server before parking, trapping exits only while parked, so a server that is already dead
+    /// (noproc) or dies before sending 'run ends it at once instead of leaving it parked until the deadline;
+    /// once running, the untrapped link kills it with its server.
     // local
     // !caps: (!io !actors !try)
     fn work_loop<S, Q, R, K, X>(spec: VersionSpec<S, Q, R, K, X>, op: WorkOp<S, Q, K, X>, to: ReloadSrvPid<S, Q, R, K, X>, ref_: i64, deadline: i64) -> Symbol {
+        sup::trap_exit(true);
+        sup::link(to);
         let __xar_msg = recv_timeout(remaining_ms(deadline)); // recv-match
         match __xar_msg {
             None => {
@@ -999,27 +1268,41 @@ pub mod acr_reload {
             }
             Some(__xar_m) => {
                 if (__xar_m == sym("run")) {
-                    sup::link(to);
-                    if (remaining_ms(deadline) > 0) {
-                        let tr = xa_try(
-                            (|| {
-                                run_work(spec, op)
-                            })
-                        );
-                        send(
-                            to,
-                            acr_reload::ReloadSrvMsg::SrvWorkDone(
-                                ref_,
-                                (if al_eq(al_at(tr, 0), sym("ok")) { al_at(tr, 1) } else { res::err(try_err_str(tr)) })
-                            )
-                        );
-                    }
-                    sym("done")
+                    sup::trap_exit(None);
+                    work_run(spec, op, to, ref_, deadline)
+                } else if ((is_pair(__xar_m) && (head(__xar_m) == sym("exit")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) &&
+                    (|p| (p == to))(head(tail(__xar_m)))) {
+                    let p = head(tail(__xar_m));
+                    sym("dead")
                 } else {
                     None
                 }
             }
         }
+    }
+
+    /// Spawn one parked worker and announce it, killing it when the announcement raises (a dead server is
+    /// caught by the worker's own link); a failed spawn or send never escapes, since every server of this
+    /// version shares the dispatcher.
+    // local
+    // !caps: (!io !actors !try)
+    fn mod_dispatch<S, Q, R, K, X>(spec: VersionSpec<S, Q, R, K, X>, op: WorkOp<S, Q, K, X>, to: ReloadSrvPid<S, Q, R, K, X>, ref_: i64, deadline: i64) -> bool {
+        let r = xa_try(
+            (|| -> bool {
+                let worker: Pid<Symbol> = spawn(
+                    (|| {
+                        work_loop(spec, op, to, ref_, deadline)
+                    }),
+                    None
+                );
+                if al_truthy(srv_send(to, acr_reload::ReloadSrvMsg::SrvWorkStarted(ref_, worker))) {
+                    true
+                } else {
+                    sup::exit_actor(worker, sym("kill"))
+                }
+            })
+        );
+        (vecp(r) && al_eq(al_at(r, 0), sym("ok")))
     }
 
     /// Dispatch without invoking user code or waiting for another server's worker.
@@ -1030,17 +1313,7 @@ pub mod acr_reload {
         match __xar_msg {
             acr_reload::ModActorMsg::ModWork(ref_, to, deadline, op) => {
                 if (remaining_ms(deadline) > 0) {
-                    let worker: Pid<Symbol> = spawn(
-                        (|| {
-                            work_loop(spec, op, to, ref_, deadline)
-                        }),
-                        None
-                    );
-                    if al_truthy(send(to, acr_reload::ReloadSrvMsg::SrvWorkStarted(ref_, worker))) {
-                        true;
-                    } else {
-                        sup::exit_actor(worker, sym("kill"));
-                    }
+                    mod_dispatch(spec, op, to, ref_, deadline);
                 }
                 mod_actor_loop(spec)
             }
@@ -1053,12 +1326,15 @@ pub mod acr_reload {
         }
     }
 
-    /// Spawn a dispatch-only actor encapsulating a registered version's compiled functions.
+    /// Spawn a dispatch-only actor encapsulating a registered version's compiled functions. It traps exits:
+    /// servers link it while they dispatch, and a server killed mid-dispatch must not take the shared
+    /// dispatcher (and with it every other server on the version) down; the exit notices are discarded.
     // local
     // !caps: (!io !actors !try)
     fn spawn_mod_actor<S, Q, R, K, X>(spec: VersionSpec<S, Q, R, K, X>) -> ModActorPid<S, Q, R, K, X> {
         spawn(
             (|| {
+                sup::trap_exit(true);
                 mod_actor_loop(spec)
             }),
             None
@@ -1233,9 +1509,14 @@ pub mod acr_reload {
 
     /// Send local audit events without waiting on the registry from inside the server loop.
     // local
-    // !caps: !actors
+    // !caps: (!actors !try)
     fn reg_audit_async<S, Q, R, K, X>(reg: ReloadRegPid<S, Q, R, K, X>, action: Symbol, from: Option<Symbol>, to: Symbol, outcome: Symbol, detail: String) -> bool {
-        otp::gen_cast(reg, acr_reload::ReloadRegReq::RegRecordAudit(action, from, to, outcome, detail))
+        let r = xa_try(
+            (|| -> bool {
+                otp::gen_cast(reg, acr_reload::ReloadRegReq::RegRecordAudit(action, from, to, outcome, detail))
+            })
+        );
+        (vecp(r) && al_eq(al_at(r, 0), sym("ok")))
     }
 
     /// Apply fire-and-forget registry messages through the same state transition as calls.
@@ -1506,10 +1787,11 @@ pub mod acr_reload {
         pub downs: i64,
         pub rollbacks: i64,
         pub last_error: String,
+        pub divergences: i64,
     }
 
-    pub fn make_srvstate<S, Q, R, K, X>(reg: ReloadRegPid<S, Q, R, K, X>, entry: RegModEntry<S, Q, R, K, X>, app: S, lease: Option<Lease>, queue: ReloadQueue<Q, R, K>, snap: Option<RollbackSnap<S, Q, R, K, X>>, ups: i64, downs: i64, rollbacks: i64, last_error: String) -> SrvState<S, Q, R, K, X> {
-        SrvState { reg, entry, app, lease, queue, snap, ups, downs, rollbacks, last_error }
+    pub fn make_srvstate<S, Q, R, K, X>(reg: ReloadRegPid<S, Q, R, K, X>, entry: RegModEntry<S, Q, R, K, X>, app: S, lease: Option<Lease>, queue: ReloadQueue<Q, R, K>, snap: Option<RollbackSnap<S, Q, R, K, X>>, ups: i64, downs: i64, rollbacks: i64, last_error: String, divergences: i64) -> SrvState<S, Q, R, K, X> {
+        SrvState { reg, entry, app, lease, queue, snap, ups, downs, rollbacks, last_error, divergences }
     }
 
     /// Check whether this lease currently holds business traffic.
@@ -1556,7 +1838,8 @@ pub mod acr_reload {
             srvstate_downs(st),
             srvstate_rollbacks(st),
             srv_canary_active(st),
-            srvstate_last_error(st)
+            srvstate_last_error(st),
+            srvstate_divergences(st)
         )
     }
 
@@ -1573,7 +1856,8 @@ pub mod acr_reload {
             srvstate_ups(st),
             srvstate_downs(st),
             srvstate_rollbacks(st),
-            srvstate_last_error(st)
+            srvstate_last_error(st),
+            srvstate_divergences(st)
         )
     }
 
@@ -1590,13 +1874,58 @@ pub mod acr_reload {
             srvstate_ups(st),
             srvstate_downs(st),
             srvstate_rollbacks(st),
-            err
+            err,
+            srvstate_divergences(st)
         )
+    }
+
+    /// Count one canary request the old version could not replay and record why as the last error.
+    // local
+    fn srv_diverged<S, Q, R, K, X>(st: SrvState<S, Q, R, K, X>, why: String) -> SrvState<S, Q, R, K, X> {
+        make_srvstate(
+            srvstate_reg(st),
+            srvstate_entry(st),
+            srvstate_app(st),
+            srvstate_lease(st),
+            srvstate_queue(st),
+            srvstate_snap(st),
+            srvstate_ups(st),
+            srvstate_downs(st),
+            srvstate_rollbacks(st),
+            concat("canary shadow diverged: ", why),
+            al_wrap((srvstate_divergences(st) + 1))
+        )
+    }
+
+    /// Send from a long-lived server without letting a failed send (a message nested past the wire
+    /// encoder's depth limit, a full mailbox) raise and kill it: t when the runtime took the message, nil
+    /// when the send raised. A send to a dead pid is taken and dropped; links detect dead peers instead.
+    // local
+    // !caps: (!actors !try)
+    fn srv_send<M>(p: Pid<M>, msg: M) -> bool {
+        let r = xa_try(
+            (|| -> bool {
+                send(p, msg)
+            })
+        );
+        (vecp(r) && al_eq(al_at(r, 0), sym("ok")))
+    }
+
+    /// Fire-and-forget registry update that can never raise inside the server loop.
+    // local
+    // !caps: (!actors !try)
+    fn srv_reg_cast<S, Q, R, K, X>(reg: ReloadRegPid<S, Q, R, K, X>, msg: ReloadRegReq<S, Q, R, K, X>) -> bool {
+        let r = xa_try(
+            (|| -> bool {
+                otp::gen_cast(reg, msg)
+            })
+        );
+        (vecp(r) && al_eq(al_at(r, 0), sym("ok")))
     }
 
     /// Reject overflow explicitly for calls; fire-and-forget casts may be dropped and leave a status error.
     // local
-    // !caps: !actors
+    // !caps: (!actors !try)
     fn srv_enqueue<S, Q, R, K, X>(st: SrvState<S, Q, R, K, X>, item: ReloadPending<Q, R, K>) -> SrvState<S, Q, R, K, X> {
         let qu = srvstate_queue(st);
         if (reloadqueue_count(qu) >= 4096) {
@@ -1604,7 +1933,7 @@ pub mod acr_reload {
             {
                 match item {
                     acr_reload::ReloadPending::PendCall(ref_, from, _) => {
-                        send(from, acr_reload::ReloadSrvReply::SrvCallFailed(ref_, err));
+                        srv_send(from, acr_reload::ReloadSrvReply::SrvCallFailed(ref_, err));
                     }
                     _ => {
                         None;
@@ -1623,7 +1952,7 @@ pub mod acr_reload {
 
     /// The worker is monitored only once and is always killed on timeout.
     // local
-    // !caps: (!io !actors)
+    // !caps: (!io !actors !try)
     fn srv_await_work<S, Q, R, K, X>(st: SrvState<S, Q, R, K, X>, ref_: i64, worker: Pid<Symbol>, deadline: i64, phase: String, status_ok: bool) -> res::Result<WorkValue<S, R>, String> {
         let ms = remaining_ms(deadline);
         let timeout = concat(phase, " timed out");
@@ -1662,7 +1991,7 @@ pub mod acr_reload {
                         (|ticket, from| al_truthy(status_ok))(__xar_m.ref_, __xar_m.from)) {
                         let ticket = __xar_m.ref_;
                         let from = __xar_m.from;
-                        send(from, acr_reload::ReloadSrvReply::SrvStatusReply(ticket, srv_make_status(st)));
+                        srv_send(from, acr_reload::ReloadSrvReply::SrvStatusReply(ticket, srv_make_status(st)));
                         srv_await_work(st, ref_, worker, deadline, phase, status_ok)
                     } else {
                         None
@@ -1674,7 +2003,7 @@ pub mod acr_reload {
 
     /// Watch the dispatcher through a removable link until its parked worker has been announced.
     // local
-    // !caps: (!io !actors)
+    // !caps: (!io !actors !try)
     fn srv_await_worker<S, Q, R, K, X>(st: SrvState<S, Q, R, K, X>, ref_: i64, mp: ModActorPid<S, Q, R, K, X>, deadline: i64, status_ok: bool) -> Option<Pid<Symbol>> {
         let ms = remaining_ms(deadline);
         if (ms == 0) {
@@ -1699,7 +2028,7 @@ pub mod acr_reload {
                         (|ticket, from| al_truthy(status_ok))(__xar_m.ref_, __xar_m.from)) {
                         let ticket = __xar_m.ref_;
                         let from = __xar_m.from;
-                        send(from, acr_reload::ReloadSrvReply::SrvStatusReply(ticket, srv_make_status(st)));
+                        srv_send(from, acr_reload::ReloadSrvReply::SrvStatusReply(ticket, srv_make_status(st)));
                         srv_await_worker(st, ref_, mp, deadline, status_ok)
                     } else {
                         None
@@ -1709,9 +2038,10 @@ pub mod acr_reload {
         }
     }
 
-    /// Leave all business and mutating control traffic in the native FIFO mailbox during work.
+    /// Leave all business and mutating control traffic in the native FIFO mailbox during work. An operation
+    /// the runtime cannot forward (its payload nested past the wire depth limit) is WorkRefused: no user code ran.
     // local
-    // !caps: (!io !actors)
+    // !caps: (!io !actors !try)
     fn srv_work<S, Q, R, K, X>(st: SrvState<S, Q, R, K, X>, ent: RegModEntry<S, Q, R, K, X>, ref_: i64, op: WorkOp<S, Q, K, X>, deadline: i64, phase: String, status_ok: bool) -> res::Result<WorkValue<S, R>, String> {
         if (remaining_ms(deadline) == 0) {
             res::err(concat(phase, " timed out"))
@@ -1719,13 +2049,17 @@ pub mod acr_reload {
             let me: ReloadSrvPid<S, Q, R, K, X> = self_();
             let mp = regmodentry_mod_pid(ent);
             let _watch = sup::link(mp);
-            let worker = if al_truthy(send(mp, acr_reload::ModActorMsg::ModWork(ref_, me, deadline, op))) {
-                srv_await_worker(st, ref_, mp, deadline, status_ok)
-            } else {
-                None
-            };
+            let sent = xa_try(
+                (|| -> bool {
+                    send(mp, acr_reload::ModActorMsg::ModWork(ref_, me, deadline, op))
+                })
+            );
+            let refused = (!(vecp(sent) && al_eq(al_at(sent, 0), sym("ok"))));
+            let worker = (if al_truthy(refused) { None } else { srv_await_worker(st, ref_, mp, deadline, status_ok) });
             sup::unlink(mp);
-            if worker.is_none() {
+            if al_truthy(refused) {
+                res::ok(acr_reload::WorkValue::WorkRefused(concat(phase, " request not deliverable: ", try_err_str(sent))))
+            } else if worker.is_none() {
                 res::err(concat(phase, (if (remaining_ms(deadline) == 0) { " timed out" } else { " module unavailable" })))
             } else if (remaining_ms(deadline) == 0) {
                 sup::exit_actor(worker, sym("kill"));
@@ -1744,27 +2078,24 @@ pub mod acr_reload {
         }
     }
 
-    /// Snapshot restoration never runs code-change. A local rollback hook sees the CURRENT live
-    /// state and must preserve its writes; without a successful hook, use the pre-ack replay shadow.
+    /// Snapshot restoration never runs code-change. The failed version's rollback hook, when it has one,
+    /// sees the CURRENT live state and must preserve its writes (local and fleet restores alike); without
+    /// a successful hook the pre-ack replay shadow is restored.
     // local
-    // !caps: (!io !actors)
-    fn srv_restore<S, Q, R, K, X>(st: SrvState<S, Q, R, K, X>, snap: RollbackSnap<S, Q, R, K, X>, ref_: i64, reason: String, use_hook: bool) -> SrvState<S, Q, R, K, X> {
+    // !caps: (!io !actors !try)
+    fn srv_restore<S, Q, R, K, X>(st: SrvState<S, Q, R, K, X>, snap: RollbackSnap<S, Q, R, K, X>, ref_: i64, reason: String) -> SrvState<S, Q, R, K, X> {
         let ent = srvstate_entry(st);
         let old = rollbacksnap_old_entry(snap);
         let failed = regmodentry_version(ent);
         let vsn = regmodentry_version(old);
         let fallback = rollbacksnap_replayed_state(snap);
-        let app = if al_truthy(use_hook) {
-            {
-                let __xar_m = srv_work(st, ent, ref_, acr_reload::WorkOp::DoRollback(failed, vsn, srvstate_app(st)), deadline_in(2000), "rollback hook", true);
-                if false {
-                    v
-                } else {
-                    fallback
-                }
+        let app = {
+            let __xar_m = srv_work(st, ent, ref_, acr_reload::WorkOp::DoRollback(failed, vsn, srvstate_app(st)), deadline_in(2000), "rollback hook", true);
+            if false {
+                v
+            } else {
+                fallback
             }
-        } else {
-            fallback
         };
         let reg = srvstate_reg(st);
         let owner = srv_owner(st);
@@ -1774,7 +2105,7 @@ pub mod acr_reload {
             make_rollbacksnap(old, rollbacksnap_old_state(snap), app, rollbacksnap_canary_deadline(snap), true)
         };
         if owner.is_none() {
-            otp::gen_cast(reg, acr_reload::ReloadRegReq::RegSetCurrent(vsn, 0));
+            srv_reg_cast(reg, acr_reload::ReloadRegReq::RegSetCurrent(vsn, 0));
         }
         reg_audit_async(reg, sym("rollback"), failed, vsn, sym("rolled-back"), reason);
         make_srvstate(
@@ -1787,15 +2118,63 @@ pub mod acr_reload {
             srvstate_ups(st),
             srvstate_downs(st),
             al_wrap((srvstate_rollbacks(st) + 1)),
-            reason
+            reason,
+            srvstate_divergences(st)
         )
     }
 
-    /// Run on the new behavior, and replay each successful pure operation on the old behavior
-    /// before acknowledging it. If replay fails, neither state is committed. This bounds storage
-    /// and ensures a throwing/timed-out rollback hook cannot discard acknowledged writes.
+    /// Replay an operation the new version already served on the old version, advancing the rollback
+    /// shadow. The replay is diagnostic only: when the old version cannot handle it, the divergence is
+    /// reported (second) and the shadow keeps its last replayed state.
     // local
-    // !caps: (!io !actors)
+    // !caps: (!io !actors !try)
+    fn srv_shadow<S, Q, R, K, X>(st: SrvState<S, Q, R, K, X>, snap: RollbackSnap<S, Q, R, K, X>, item: ReloadPending<Q, R, K>, ref_: i64, deadline: i64) -> (RollbackSnap<S, Q, R, K, X>, Option<String>) {
+        let old_app = rollbacksnap_replayed_state(snap);
+        let old_op = {
+            match item {
+                acr_reload::ReloadPending::PendCall(_, _, req) => {
+                    acr_reload::WorkOp::DoCall(old_app, req)
+                }
+                acr_reload::ReloadPending::PendCast(msg) => {
+                    acr_reload::WorkOp::DoCast(old_app, msg)
+                }
+            }
+        };
+        let shadow = srv_work(st, rollbacksnap_old_entry(snap), ref_, old_op, deadline, "canary replay", None);
+        let __xar_m = shadow;
+        if false {
+            cons(srv_replayed(snap, v), None)
+        } else if false {
+            cons(srv_replayed(snap, v), None)
+        } else if false {
+            cons(snap, why)
+        } else if false {
+            cons(snap, "unexpected replay reply")
+        } else if false {
+            cons(snap, why)
+        } else {
+            None
+        }
+    }
+
+    /// Advance the old-schema shadow state, keeping the snapshot's entry, base state and canary window.
+    // local
+    fn srv_replayed<S, Q, R, K, X>(snap: RollbackSnap<S, Q, R, K, X>, replayed: S) -> RollbackSnap<S, Q, R, K, X> {
+        make_rollbacksnap(
+            rollbacksnap_old_entry(snap),
+            rollbacksnap_old_state(snap),
+            replayed,
+            rollbacksnap_canary_deadline(snap),
+            None
+        )
+    }
+
+    /// Run on the new behavior, then replay each successful operation on the old behavior before
+    /// acknowledging it, so a throwing or timed-out rollback hook cannot discard acknowledged writes.
+    /// A handler failure during the canary rolls back and retries on the old version; an operation that
+    /// could not be forwarded is rejected without a rollback (the new version never saw it).
+    // local
+    // !caps: (!io !actors !try)
     fn srv_business<S, Q, R, K, X>(st: SrvState<S, Q, R, K, X>, item: ReloadPending<Q, R, K>, ref_: i64, retry: bool) -> SrvState<S, Q, R, K, X> {
         let ent = srvstate_entry(st);
         let app = srvstate_app(st);
@@ -1815,52 +2194,18 @@ pub mod acr_reload {
         let result = srv_work(st, ent, ref_, op, deadline, "handler", None);
         let __xar_m = result;
         if false {
+            srv_reject(st, item, why)
+        } else if false {
             if (al_truthy(retry) && al_truthy(canary) && (!snap.is_none())) {
-                srv_business(srv_restore(st, snap, al_wrap((ref_ + 1)), concat("canary-crash: ", reason), srv_owner(st).is_none()), item, al_wrap((ref_ + 2)), None)
+                srv_business(srv_restore(st, snap, al_wrap((ref_ + 1)), concat("canary-crash: ", reason)), item, al_wrap((ref_ + 2)), None)
             } else {
                 srv_reject(st, item, reason)
             }
         } else if false {
             if (al_truthy(canary) && (!snap.is_none())) {
-                let old_app = rollbacksnap_replayed_state(snap);
-                let old_op = {
-                    match item {
-                        acr_reload::ReloadPending::PendCall(_, _, req) => {
-                            acr_reload::WorkOp::DoCall(old_app, req)
-                        }
-                        acr_reload::ReloadPending::PendCast(msg) => {
-                            acr_reload::WorkOp::DoCast(old_app, msg)
-                        }
-                    }
-                };
-                let shadow = srv_work(st, rollbacksnap_old_entry(snap), al_wrap((ref_ + 1)), old_op, deadline, "canary replay", None);
-                let __xar_m_2 = shadow;
-                if false {
-                    srv_reject(st, item, reason)
-                } else if false {
-                    let old_new = {
-                        match old_value {
-                            acr_reload::WorkValue::WorkCall(v, _) => {
-                                v
-                            }
-                            acr_reload::WorkValue::WorkState(v) => {
-                                v
-                            }
-                            _ => {
-                                old_app
-                            }
-                        }
-                    };
-                    srv_accept(st, item, value, make_rollbacksnap(
-                        rollbacksnap_old_entry(snap),
-                        rollbacksnap_old_state(snap),
-                        old_new,
-                        rollbacksnap_canary_deadline(snap),
-                        None
-                    ))
-                } else {
-                    None
-                }
+                let sh = srv_shadow(st, snap, item, al_wrap((ref_ + 1)), deadline);
+                let why = tail(sh);
+                srv_accept((if why.is_none() { st } else { srv_diverged(st, why) }), item, value, head(sh))
             } else {
                 srv_accept(st, item, value, snap)
             }
@@ -1871,12 +2216,12 @@ pub mod acr_reload {
 
     /// Report a rejected operation without changing either application state.
     // local
-    // !caps: !actors
+    // !caps: (!actors !try)
     fn srv_reject<S, Q, R, K, X>(st: SrvState<S, Q, R, K, X>, item: ReloadPending<Q, R, K>, reason: String) -> SrvState<S, Q, R, K, X> {
         {
             match item {
                 acr_reload::ReloadPending::PendCall(ref_, from, _) => {
-                    send(from, acr_reload::ReloadSrvReply::SrvCallFailed(ref_, reason));
+                    srv_send(from, acr_reload::ReloadSrvReply::SrvCallFailed(ref_, reason));
                 }
                 _ => {
                     None;
@@ -1888,14 +2233,14 @@ pub mod acr_reload {
 
     /// Publish the result only after both new and rollback states have been computed.
     // local
-    // !caps: !actors
+    // !caps: (!actors !try)
     fn srv_accept<S, Q, R, K, X>(st: SrvState<S, Q, R, K, X>, item: ReloadPending<Q, R, K>, value: WorkValue<S, R>, snap: Option<RollbackSnap<S, Q, R, K, X>>) -> SrvState<S, Q, R, K, X> {
         match value {
             acr_reload::WorkValue::WorkCall(app, answer) => {
                 {
                     match item {
                         acr_reload::ReloadPending::PendCall(ref_, from, _) => {
-                            send(from, acr_reload::ReloadSrvReply::SrvCallReply(ref_, answer));
+                            srv_send(from, acr_reload::ReloadSrvReply::SrvCallReply(ref_, answer));
                         }
                         _ => {
                             None;
@@ -1915,7 +2260,7 @@ pub mod acr_reload {
 
     /// Keep the original state on failed validation and record the reason without blocking the server.
     // local
-    // !caps: !actors
+    // !caps: (!actors !try)
     fn srv_transition_error<S, Q, R, K, X>(st: SrvState<S, Q, R, K, X>, vsn: Symbol, reason: String) -> (SrvState<S, Q, R, K, X>, res::Result<Symbol, String>) {
         reg_audit_async(srvstate_reg(st), sym("rollback"), regmodentry_version(srvstate_entry(st)), vsn, sym("rolled-back"), reason);
         cons(
@@ -1929,7 +2274,8 @@ pub mod acr_reload {
                 srvstate_ups(st),
                 srvstate_downs(st),
                 al_wrap((srvstate_rollbacks(st) + 1)),
-                reason
+                reason,
+                srvstate_divergences(st)
             ),
             res::err(reason)
         )
@@ -1937,7 +2283,7 @@ pub mod acr_reload {
 
     /// Registry lookup, migration and health check all share the caller's absolute deadline.
     // local
-    // !caps: (!io !actors)
+    // !caps: (!io !actors !try)
     fn srv_run_transition<S, Q, R, K, X>(st: SrvState<S, Q, R, K, X>, target: Symbol, extra: X, deadline: i64, canary_ms: i64, owner: Option<Pid<Symbol>>, down: bool, ref_: i64) -> (SrvState<S, Q, R, K, X>, res::Result<Symbol, String>) {
         let lease = srvstate_lease(st);
         let limit = if (al_truthy(owner) && al_truthy(lease) && (lease_deadline(lease) < deadline)) {
@@ -1962,11 +2308,15 @@ pub mod acr_reload {
             } else {
                 let __xar_m = srv_work(st, ent, ref_, acr_reload::WorkOp::DoChange(old_vsn, app, extra), limit, "code-change", None);
                 if false {
+                    cons(st, res::err(why))
+                } else if false {
                     srv_transition_error(st, target, err)
                 } else if false {
                     let __xar_m_2 = srv_work(st, ent, al_wrap((ref_ + 1)), acr_reload::WorkOp::DoHealth(migrated), limit, "health-check", None);
                     if false {
                         srv_transition_error(st, target, err)
+                    } else if false {
+                        srv_transition_error(st, target, why)
                     } else if false {
                         let snap = make_rollbacksnap(old, app, app, deadline_in(canary_ms), None);
                         let next = make_srvstate(
@@ -1979,13 +2329,14 @@ pub mod acr_reload {
                             al_wrap((srvstate_ups(st) + (if al_truthy(down) { 0 } else { 1 }))),
                             al_wrap((srvstate_downs(st) + (if al_truthy(down) { 1 } else { 0 }))),
                             srvstate_rollbacks(st),
-                            ""
+                            "",
+                            srvstate_divergences(st)
                         );
                         if (remaining_ms(limit) == 0) {
                             srv_transition_error(st, target, "reload: upgrade deadline expired")
                         } else {
                             if owner.is_none() {
-                                otp::gen_cast(reg, acr_reload::ReloadRegReq::RegSetCurrent(target, 0));
+                                srv_reg_cast(reg, acr_reload::ReloadRegReq::RegSetCurrent(target, 0));
                             }
                             reg_audit_async(reg, (if al_truthy(down) { sym("downgrade") } else { sym("upgrade") }), old_vsn, target, sym("ok"), "transition committed");
                             cons(next, res::ok(target))
@@ -2002,40 +2353,55 @@ pub mod acr_reload {
 
     /// A single self-tick drains one pending item, then yields to FIFO mailbox controls.
     // local
-    // !caps: !actors
+    // !caps: (!actors !try)
     fn srv_kick<S, Q, R, K, X>(st: SrvState<S, Q, R, K, X>) -> bool {
         if (al_truthy(srv_held(st)) || (reloadqueue_count(srvstate_queue(st)) == 0)) {
             None
         } else {
             let me: ReloadSrvPid<S, Q, R, K, X> = self_();
-            send(me, acr_reload::ReloadSrvMsg::SrvDrain)
+            srv_send(me, acr_reload::ReloadSrvMsg::SrvDrain)
         }
     }
 
-    /// Expired transactions restore the old snapshot and release the queue without a coordinator.
+    /// With the fleet decision unconfirmed (registry unreachable), keep holding the staged version and its
+    /// snapshot and re-check after a short re-lease: guessing either way could split the fleet's versions.
     // local
-    // !caps: (!io !actors)
+    // !caps: !io
+    fn srv_hold_unconfirmed<S, Q, R, K, X>(st: SrvState<S, Q, R, K, X>, lease: Lease) -> SrvState<S, Q, R, K, X> {
+        srv_app(srv_flow(st, make_lease(lease_owner(lease), deadline_in(1000), lease_hold(lease)), srvstate_queue(st)), srvstate_app(st), srvstate_snap(st), "reload: fleet decision unconfirmed; holding staged version")
+    }
+
+    /// An expired fleet lease restores the old snapshot only on a definitive 'aborted decision, keeps the
+    /// staged version on 'committed, and keeps holding while the registry answer is 'unknown.
+    // local
+    // !caps: (!io !actors !try)
     fn srv_expire<S, Q, R, K, X>(st: SrvState<S, Q, R, K, X>, ref_: i64) -> SrvState<S, Q, R, K, X> {
         let lease = srvstate_lease(st);
         let snap = srvstate_snap(st);
         if (al_truthy(lease) && (remaining_ms(lease_deadline(lease)) == 0)) {
             let owner = lease_owner(lease);
-            let old = if (al_truthy(owner) &&
-                    al_truthy(snap) &&
-                    (!al_truthy(rollbacksnap_restored(snap))) &&
-                    (!(al_eq(reg_fleet_decision(srvstate_reg(st), owner), sym("committed"))))) {
-                srv_restore(st, snap, ref_, "fleet lease expired", None)
+            let decision = if (al_truthy(owner) && al_truthy(snap) && (!al_truthy(rollbacksnap_restored(snap)))) {
+                reg_fleet_decision(srvstate_reg(st), owner)
             } else {
-                st
+                sym("released")
             };
-            let released = srv_flow(old, None, srvstate_queue(old));
-            let next = if al_truthy(lease_owner(lease)) {
-                srv_app(released, srvstate_app(old), None, srvstate_last_error(old))
+            if al_eq(decision, sym("unknown")) {
+                srv_hold_unconfirmed(st, lease)
             } else {
-                released
-            };
-            srv_kick(next);
-            next
+                let old = if (al_truthy(snap) && al_eq(decision, sym("aborted"))) {
+                    srv_restore(st, snap, ref_, "fleet lease expired")
+                } else {
+                    st
+                };
+                let released = srv_flow(old, None, srvstate_queue(old));
+                let next = if al_truthy(owner) {
+                    srv_app(released, srvstate_app(old), None, srvstate_last_error(old))
+                } else {
+                    released
+                };
+                srv_kick(next);
+                next
+            }
         } else if (al_truthy(snap) && srv_owner(st).is_none() && (!al_truthy(srv_canary_active(st)))) {
             srv_app(st, srvstate_app(st), None, srvstate_last_error(st))
         } else {
@@ -2081,7 +2447,7 @@ pub mod acr_reload {
     /// Receive all public messages in order; only isolated worker completions use selective receive.
     /// Each turn reserves eight monotonic correlation ids, including for shadow and retry workers.
     // local
-    // !caps: (!io !actors)
+    // !caps: (!io !actors !try)
     fn srv_loop<S, Q, R, K, X>(st0: SrvState<S, Q, R, K, X>, ref_: i64) -> Symbol {
         let st = srv_expire(st0, ref_);
         let next = al_wrap((ref_ + 8));
@@ -2127,7 +2493,7 @@ pub mod acr_reload {
                 }
                 acr_reload::ReloadSrvMsg::SrvUpgrade(ticket, from, target, extra, deadline, canary, owner, down) => {
                     let tr = srv_run_transition(st, target, extra, deadline, canary, owner, down, al_wrap((ref_ + 1)));
-                    send(from, acr_reload::ReloadSrvReply::SrvUpgradeReply(ticket, tail(tr)));
+                    srv_send(from, acr_reload::ReloadSrvReply::SrvUpgradeReply(ticket, tail(tr)));
                     srv_loop(head(tr), next)
                 }
                 acr_reload::ReloadSrvMsg::SrvSuspend(ticket, from, deadline, expires, owner, new_hold) => {
@@ -2141,7 +2507,7 @@ pub mod acr_reload {
                         st
                     };
                     let after = (if al_truthy(ok) { srv_flow(base, make_lease(owner, expires, new_hold), qu) } else { st });
-                    send(from, acr_reload::ReloadSrvReply::SrvBoolReply(ticket, ok));
+                    srv_send(from, acr_reload::ReloadSrvReply::SrvBoolReply(ticket, ok));
                     if (al_truthy(ok) && al_truthy(hold) && (!al_truthy(new_hold))) {
                         srv_kick(after);
                     }
@@ -2152,11 +2518,11 @@ pub mod acr_reload {
                     let belongs = (owner == srv_owner(st));
                     let outcome = (if (!al_truthy(belongs)) { sym("restore-failed") } else { (if snap.is_none() { sym("unchanged") } else { (if al_truthy(rollbacksnap_restored(snap)) { sym("already-restored") } else { sym("restored") }) }) });
                     let after = if (al_truthy(snap) && al_eq(outcome, sym("restored"))) {
-                        srv_restore(st, snap, al_wrap((ref_ + 1)), "fleet aborted", None)
+                        srv_restore(st, snap, al_wrap((ref_ + 1)), "fleet aborted")
                     } else {
                         st
                     };
-                    send(from, acr_reload::ReloadSrvReply::SrvRestored(ticket, outcome));
+                    srv_send(from, acr_reload::ReloadSrvReply::SrvRestored(ticket, outcome));
                     srv_loop(after, next)
                 }
                 acr_reload::ReloadSrvMsg::SrvResume(ticket, from, owner, commit) => {
@@ -2180,26 +2546,26 @@ pub mod acr_reload {
                         st
                     };
                     let after = (if al_truthy(ok) { srv_flow(base, None, qu) } else { st });
-                    send(from, acr_reload::ReloadSrvReply::SrvBoolReply(ticket, ok));
+                    srv_send(from, acr_reload::ReloadSrvReply::SrvBoolReply(ticket, ok));
                     if (al_truthy(ok) && al_truthy(hold)) {
                         srv_kick(after);
                     }
                     srv_loop(after, next)
                 }
                 acr_reload::ReloadSrvMsg::SrvGetStatus(ticket, from) => {
-                    send(from, acr_reload::ReloadSrvReply::SrvStatusReply(ticket, srv_make_status(st)));
+                    srv_send(from, acr_reload::ReloadSrvReply::SrvStatusReply(ticket, srv_make_status(st)));
                     srv_loop(st, next)
                 }
                 acr_reload::ReloadSrvMsg::SrvGetFleetStatus(ticket, from, owner) => {
                     if (owner == srv_owner(st)) {
-                        send(from, acr_reload::ReloadSrvReply::SrvStatusReply(ticket, srv_make_status(st)));
+                        srv_send(from, acr_reload::ReloadSrvReply::SrvStatusReply(ticket, srv_make_status(st)));
                     } else {
-                        send(from, acr_reload::ReloadSrvReply::SrvBoolReply(ticket, None));
+                        srv_send(from, acr_reload::ReloadSrvReply::SrvBoolReply(ticket, None));
                     }
                     srv_loop(st, next)
                 }
                 acr_reload::ReloadSrvMsg::SrvStop(ticket, from) => {
-                    send(from, acr_reload::ReloadSrvReply::SrvStopped(ticket));
+                    srv_send(from, acr_reload::ReloadSrvReply::SrvStopped(ticket));
                     sym("stopped")
                 }
                 acr_reload::ReloadSrvMsg::SrvWorkStarted(_, worker) => {
@@ -2214,14 +2580,14 @@ pub mod acr_reload {
     }
 
     /// Start a server using the registered version and an empty bounded queue.
-    // !caps: (!io !actors)
+    // !caps: (!io !actors !try)
     pub fn reload_server_start<S, Q, R, K, X>(reg: ReloadRegPid<S, Q, R, K, X>, init_vsn: Symbol, app: S) -> res::Result<ReloadSrvPid<S, Q, R, K, X>, String> {
         let ent = reload_get_version(reg, init_vsn);
         if ent.is_none() {
             res::err(concat("reload-server-start: unknown version ", init_vsn.to_string()))
         } else {
             let qu: ReloadQueue<Q, R, K> = make_reloadqueue(None, None, 0);
-            let st = make_srvstate(reg, ent, app, None, qu, None, 0, 0, 0, "");
+            let st = make_srvstate(reg, ent, app, None, qu, None, 0, 0, 0, "", 0);
             let srv: ReloadSrvPid<S, Q, R, K, X> = spawn(
                 (|| {
                     sup::trap_exit(true);
@@ -2234,15 +2600,21 @@ pub mod acr_reload {
     }
 
     /// A one-shot proxy watches the server through a removable link, absorbs late replies and
-    /// identifies itself to the caller by pid, so concurrent actors never share a clock-based ref.
+    /// identifies itself to the caller by pid, so concurrent actors never share a clock-based ref. A request
+    /// the runtime cannot send (nested past the wire depth limit) is answered at once with SrvCallFailed.
     // local
-    // !caps: (!io !actors)
+    // !caps: (!io !actors !try)
     fn srv_rpc_proxy<S, Q, R, K, X>(srv: ReloadSrvPid<S, Q, R, K, X>, request: impl Fn(Pid<ReloadSrvReply<R>>) -> bool, caller: Pid<ReloadSrvReply<R>>, deadline: i64) -> Symbol {
         sup::trap_exit(true);
         sup::link(srv);
         let me: Pid<ReloadSrvReply<R>> = self_();
         let tag: Pid<Symbol> = self_();
-        let answer = if al_truthy(request(me)) {
+        let sent = xa_try(
+            (|| -> bool {
+                request(me)
+            })
+        );
+        let answer = if (vecp(sent) && al_eq(al_at(sent, 0), sym("ok"))) {
             {
                 let __xar_msg = recv_timeout(remaining_ms(deadline)); // recv-match
                 match __xar_msg {
@@ -2262,7 +2634,10 @@ pub mod acr_reload {
                 }
             }
         } else {
-            None
+            acr_reload::ReloadSrvReply::SrvCallFailed(
+                0,
+                concat("reload: request not deliverable: ", try_err_str(sent))
+            )
         };
         sup::unlink(srv);
         send(caller, acr_reload::ReloadSrvReply::SrvRpcDone(tag, answer));
@@ -2296,7 +2671,7 @@ pub mod acr_reload {
 
     /// Use a small bounded grace for scheduling the proxy's final reply.
     // local
-    // !caps: (!io !actors)
+    // !caps: (!io !actors !try)
     fn srv_rpc<S, Q, R, K, X>(srv: ReloadSrvPid<S, Q, R, K, X>, request: impl Fn(Pid<ReloadSrvReply<R>>) -> bool, deadline: i64) -> Option<ReloadSrvReply<R>> {
         let me: Pid<ReloadSrvReply<R>> = self_();
         let proxy: Pid<Symbol> = spawn(
@@ -2308,11 +2683,14 @@ pub mod acr_reload {
         srv_await_rpc(proxy, al_wrap((deadline + 100000000)))
     }
 
-    /// Return the failure reason (including queue overflow) rather than conflating errors with nil.
-    // !caps: (!io !actors)
+    /// Return the failure reason (including queue overflow) rather than conflating errors with nil. A zero
+    /// timeout can never observe a reply, so it fails at once without sending (no unobserved state change).
+    // !caps: (!io !actors !try)
     pub fn reload_call_result<S, Q, R, K, X>(srv: ReloadSrvPid<S, Q, R, K, X>, req: Q, timeout_ms: i64) -> res::Result<R, String> {
         if (timeout_ms < 0) {
             res::err("reload: call timeout must be non-negative")
+        } else if (timeout_ms == 0) {
+            res::err("reload: call timed out (zero timeout; request not sent)")
         } else {
             let reply = srv_rpc(srv, (|from| {
                 send(srv, acr_reload::ReloadSrvMsg::SrvCall(0, from, req))
@@ -2337,7 +2715,7 @@ pub mod acr_reload {
     }
 
     /// Preserve the optional-value call API, rejecting negative timeouts without sending anything.
-    // !caps: (!io !actors)
+    // !caps: (!io !actors !try)
     pub fn reload_call<S, Q, R, K, X>(srv: ReloadSrvPid<S, Q, R, K, X>, req: Q, timeout_ms: i64) -> Option<R> {
         let __xar_m = reload_call_result(srv, req, timeout_ms);
         if false {
@@ -2355,7 +2733,7 @@ pub mod acr_reload {
 
     /// Use the deadline computed before enqueue for both the server and its caller.
     // local
-    // !caps: (!io !actors)
+    // !caps: (!io !actors !try)
     fn request_upgrade<S, Q, R, K, X>(srv: ReloadSrvPid<S, Q, R, K, X>, vsn: Symbol, extra: X, timeout_ms: i64, canary: i64, owner: Option<Pid<Symbol>>, down: bool) -> res::Result<Symbol, String> {
         let deadline = deadline_in(bounded_ms(timeout_ms, 5000));
         let window = bounded_ms(canary, 0);
@@ -2378,20 +2756,20 @@ pub mod acr_reload {
     }
 
     /// Migrate and health-check under one caller deadline, optionally protecting canary writes.
-    // !caps: (!io !actors)
+    // !caps: (!io !actors !try)
     pub fn reload_upgrade<S, Q, R, K, X>(srv: ReloadSrvPid<S, Q, R, K, X>, vsn: Symbol, extra: X, timeout_ms: i64, canary_ms: i64) -> res::Result<Symbol, String> {
         request_upgrade(srv, vsn, extra, timeout_ms, canary_ms, None, None)
     }
 
     /// Explicit downgrade deliberately runs the target code-change, unlike snapshot restoration.
-    // !caps: (!io !actors)
+    // !caps: (!io !actors !try)
     pub fn reload_downgrade<S, Q, R, K, X>(srv: ReloadSrvPid<S, Q, R, K, X>, vsn: Symbol, extra: X, timeout_ms: i64) -> res::Result<Symbol, String> {
         request_upgrade(srv, vsn, extra, timeout_ms, 0, None, true)
     }
 
     /// Reserve or suspend only while this request's deadline and requested lease are still live.
     // local
-    // !caps: (!io !actors)
+    // !caps: (!io !actors !try)
     fn request_suspend<S, Q, R, K, X>(srv: ReloadSrvPid<S, Q, R, K, X>, timeout_ms: i64, lease_ms: i64, owner: Option<Pid<Symbol>>, hold: bool) -> bool {
         let deadline = deadline_in(bounded_ms(timeout_ms, 5000));
         let lease = deadline_in(lease_ms);
@@ -2413,7 +2791,7 @@ pub mod acr_reload {
     }
 
     /// Buffer business traffic until explicitly resumed or the positive suspend lease elapses.
-    // !caps: (!io !actors)
+    // !caps: (!io !actors !try)
     pub fn reload_suspend_lease<S, Q, R, K, X>(srv: ReloadSrvPid<S, Q, R, K, X>, timeout_ms: i64, lease_ms: i64) -> bool {
         if (lease_ms > 0) {
             request_suspend(srv, timeout_ms, bounded_ms(lease_ms, 30000), None, true)
@@ -2423,14 +2801,14 @@ pub mod acr_reload {
     }
 
     /// Default suspension leases expire after 30 seconds; an abandoned controller cannot wedge the server.
-    // !caps: (!io !actors)
+    // !caps: (!io !actors !try)
     pub fn reload_suspend<S, Q, R, K, X>(srv: ReloadSrvPid<S, Q, R, K, X>, timeout_ms: i64) -> bool {
         reload_suspend_lease(srv, timeout_ms, 30000)
     }
 
     /// End a reservation only for its owner and never release an unrestored abort snapshot.
     // local
-    // !caps: (!io !actors)
+    // !caps: (!io !actors !try)
     fn request_resume<S, Q, R, K, X>(srv: ReloadSrvPid<S, Q, R, K, X>, timeout_ms: i64, owner: Option<Pid<Symbol>>, commit: bool) -> bool {
         let reply = srv_rpc(srv, (|from| {
             send(srv, acr_reload::ReloadSrvMsg::SrvResume(0, from, owner, commit))
@@ -2450,13 +2828,13 @@ pub mod acr_reload {
     }
 
     /// Resume pending work in FIFO order without waiting for handlers to finish.
-    // !caps: (!io !actors)
+    // !caps: (!io !actors !try)
     pub fn reload_resume<S, Q, R, K, X>(srv: ReloadSrvPid<S, Q, R, K, X>, timeout_ms: i64) -> bool {
         request_resume(srv, timeout_ms, None, None)
     }
 
     /// Query committed live status, or return nil if the server does not respond.
-    // !caps: (!io !actors)
+    // !caps: (!io !actors !try)
     pub fn reload_status<S, Q, R, K, X>(srv: ReloadSrvPid<S, Q, R, K, X>, timeout_ms: i64) -> Option<ReloadStatus> {
         let reply = srv_rpc(srv, (|from| {
             send(srv, acr_reload::ReloadSrvMsg::SrvGetStatus(0, from))
@@ -2476,7 +2854,7 @@ pub mod acr_reload {
     }
 
     /// Stop at the next FIFO control opportunity, even when business traffic is suspended.
-    // !caps: (!io !actors)
+    // !caps: (!io !actors !try)
     pub fn reload_server_stop<S, Q, R, K, X>(srv: ReloadSrvPid<S, Q, R, K, X>, timeout_ms: i64) -> bool {
         let reply = srv_rpc(srv, (|from| {
             send(srv, acr_reload::ReloadSrvMsg::SrvStop(0, from))
@@ -2495,15 +2873,29 @@ pub mod acr_reload {
         }
     }
 
-    /// Spawn n hot-upgradeable worker actors initialized at init-vsn.
+    /// Kill servers started by a fleet start that failed part-way, so no orphan keeps running.
     // local
-    // !caps: (!io !actors)
+    // !caps: !actors
+    fn fleet_kill_all<S, Q, R, K, X>(srvs: Vec<ReloadSrvPid<S, Q, R, K, X>>) -> bool {
+        if srvs.is_none() {
+            true
+        } else {
+            sup::exit_actor(head(srvs), sym("kill"));
+            fleet_kill_all(tail(srvs))
+        }
+    }
+
+    /// Spawn n hot-upgradeable worker actors initialized at init-vsn; on a failure, the servers already
+    /// started are killed before the error is returned.
+    // local
+    // !caps: (!io !actors !try)
     fn fleet_start_loop<S, Q, R, K, X>(reg: ReloadRegPid<S, Q, R, K, X>, init_vsn: Symbol, init_state: S, rem: i64, acc: Vec<ReloadSrvPid<S, Q, R, K, X>>) -> res::Result<Vec<ReloadSrvPid<S, Q, R, K, X>>, String> {
         if (rem <= 0) {
             res::ok(reverse(acc))
         } else {
             let __xar_m = reload_server_start(reg, init_vsn, init_state);
             if false {
+                fleet_kill_all(acc);
                 res::err(e)
             } else if false {
                 fleet_start_loop(reg, init_vsn, init_state, al_wrap((rem - 1)), cons(srv, acc))
@@ -2513,8 +2905,8 @@ pub mod acr_reload {
         }
     }
 
-    /// Start a managed fleet of count hot-upgradeable worker actors on init-vsn.
-    // !caps: (!io !actors)
+    /// Start a managed fleet of count hot-upgradeable worker actors on init-vsn (all or none).
+    // !caps: (!io !actors !try)
     pub fn reload_fleet_start<S, Q, R, K, X>(reg: ReloadRegPid<S, Q, R, K, X>, init_vsn: Symbol, init_state: S, count: i64) -> res::Result<Vec<ReloadSrvPid<S, Q, R, K, X>>, String> {
         if (count <= 0) {
             res::err("reload-fleet-start: count must be positive")
@@ -2524,7 +2916,7 @@ pub mod acr_reload {
     }
 
     /// Stop all worker actors in a fleet.
-    // !caps: (!io !actors)
+    // !caps: (!io !actors !try)
     pub fn reload_fleet_stop<S, Q, R, K, X>(workers: Vec<ReloadSrvPid<S, Q, R, K, X>>, timeout_ms: i64) -> bool {
         if workers.is_none() {
             true
@@ -2546,9 +2938,21 @@ pub mod acr_reload {
         FleetItem { worker, reserved, upgrade, error }
     }
 
+    /// True when some pid occurs twice in the worker list.
+    // local
+    fn fleet_dup_p<S, Q, R, K, X>(workers: Vec<ReloadSrvPid<S, Q, R, K, X>>) -> bool {
+        if workers.is_none() {
+            None
+        } else if al_truthy(member(head(workers), tail(workers))) {
+            true
+        } else {
+            fleet_dup_p(tail(workers))
+        }
+    }
+
     /// Reserve and query every worker before starting migration; nil status is a failure, not a skip.
     // local
-    // !caps: (!io !actors)
+    // !caps: (!io !actors !try)
     fn fleet_reserve<S, Q, R, K, X>(workers: Vec<ReloadSrvPid<S, Q, R, K, X>>, owner: Pid<Symbol>, timeout: i64, lease_ms: i64, probe_first: bool, blocked: bool, rev: Vec<FleetItem<S, Q, R, K, X>>) -> Vec<FleetItem<S, Q, R, K, X>> {
         if workers.is_none() {
             reverse(rev)
@@ -2658,7 +3062,7 @@ pub mod acr_reload {
 
     /// Ensure the held worker still belongs to this transaction when checking its version.
     // local
-    // !caps: (!io !actors)
+    // !caps: (!io !actors !try)
     fn request_fleet_status<S, Q, R, K, X>(srv: ReloadSrvPid<S, Q, R, K, X>, owner: Pid<Symbol>, timeout: i64) -> Option<ReloadStatus> {
         let reply = srv_rpc(srv, (|from| {
             send(srv, acr_reload::ReloadSrvMsg::SrvGetFleetStatus(0, from, owner))
@@ -2679,7 +3083,7 @@ pub mod acr_reload {
 
     /// Check every held worker and reject missing status or uncommitted versions before publication.
     // local
-    // !caps: (!io !actors)
+    // !caps: (!io !actors !try)
     fn fleet_ready<S, Q, R, K, X>(items: Vec<FleetItem<S, Q, R, K, X>>, owner: Pid<Symbol>, target: Symbol, timeout: i64, rev: Vec<FleetItem<S, Q, R, K, X>>) -> Vec<FleetItem<S, Q, R, K, X>> {
         if items.is_none() {
             reverse(rev)
@@ -2694,7 +3098,7 @@ pub mod acr_reload {
 
     /// Ask the worker to restore its own saved entry and state, and distinguish failure from no-op.
     // local
-    // !caps: (!io !actors)
+    // !caps: (!io !actors !try)
     fn request_restore<S, Q, R, K, X>(srv: ReloadSrvPid<S, Q, R, K, X>, owner: Pid<Symbol>, timeout: i64) -> Symbol {
         let reply = srv_rpc(srv, (|from| {
             send(srv, acr_reload::ReloadSrvMsg::SrvRestoreSnapshot(0, from, owner))
@@ -2715,7 +3119,7 @@ pub mod acr_reload {
 
     /// Verify restore and resume independently, and report unavailable versions explicitly as nil.
     // local
-    // !caps: (!io !actors)
+    // !caps: (!io !actors !try)
     fn fleet_finish<S, Q, R, K, X>(items: Vec<FleetItem<S, Q, R, K, X>>, owner: Pid<Symbol>, timeout: i64, decision: Symbol, rev: Vec<FleetWorkerOutcome>) -> Vec<FleetWorkerOutcome> {
         if items.is_none() {
             reverse(rev)
@@ -2766,6 +3170,8 @@ pub mod acr_reload {
             res::err("reload-fleet-upgrade: empty worker fleet")
         } else if (!(al_eq(strategy, sym("atomic")) || al_eq(strategy, sym("canary")))) {
             res::err("reload-fleet-upgrade: unknown strategy")
+        } else if al_truthy(fleet_dup_p(workers)) {
+            res::err("reload-fleet-upgrade: duplicate worker pid")
         } else {
             let owner: Pid<Symbol> = spawn(
                 (|| {
