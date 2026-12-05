@@ -16,6 +16,8 @@
 ;;;   k) Check the idle-worker nudge path while an infinite UDP wait is live.
 ;;;   l) Close and kill immediately after parking, close 520 distinct parked sockets
 ;;;      in one burst, and close TCP sockets while peers write.
+;;; Set T56_REQUIRE_DEFER=1 to require owner-bound DEFER_TASKRUN; set
+;;; ALIEN_ACR_IO_URING_DEFER=0 to test compatible multishot without DEFER_TASKRUN.
 ;;; Set T56_REQUIRE_URING=1 to require a ring, or T56_REQUIRE_MULTI=1 to require
 ;;; inline multishot. The burst needs a file descriptor limit of at least 600.
 
@@ -900,7 +902,7 @@
     (net/acr-tcp-close (car lp))))
 
 ;; Run on a green worker so W=1 exercises same-shard park, kill, and batched close.
-(def- stress-cancels ((parent pid) (multi i64)) (!io !actors)
+(def- stress-cancels ((multi i64)) (!io !actors)
   (run-immediate-cancels 220 nil multi)
   (run-immediate-cancels 220 t multi)
   (run-close-burst multi)
@@ -908,8 +910,7 @@
     (assert-ok "peer stress listener" (pairp lp))
     (run-peer-closes (car lp) (cdr lp) 64 multi)
     (assert-ok "peer stress listener close" (net/acr-tcp-close (car lp))))
-  (run-backpressure multi)
-  (send parent 'stress-done))
+  (run-backpressure multi))
 
 ;; A lone timeout must wake an otherwise idle shard and also initializes the backend for diagnostics.
 (def- warm-reactor () -> bool !io
@@ -941,6 +942,13 @@
     (recv-match
       ('closed t)
       ((:after 1000) (error "t56 FAIL: nudge waiter did not close")))))
+
+;; A logical forget is not enough: wait for kernel cancels and terminal poll CQEs too.
+(def- await-cancel-drain ((tries i64)) -> bool (!io !actors)
+  (cond
+    ((and (fx= (uring-stat 10) 0) (fx= (uring-stat 12) 0)) t)
+    ((fx= tries 0) nil)
+    (t (nap 1) (await-cancel-drain (fx- tries 1)))))
 
 ;; Give a live waiter time to migrate without letting its own timeout hide a stuck ring.
 (def- await-epoll ((tries i64)) -> bool (!io !actors)
@@ -983,13 +991,16 @@
     0))
 
 ;; Exercise the selected backend, including actual epoll operation when ring setup is denied.
-(def- run-reactor ((probe i64)) -> i64 (!io !actors !dyn !fs-ro !net)
+(def- run-reactor ((probe i64)) -> i64 (!io !actors !dyn !fs-ro !net !try)
   (let* ((requested (uring-requested-p))
          (_cold (assert-ok "status initialized the reactor" (fx= (net/acr-net-uring-shards) 0)))
          (_warm (warm-reactor))
          (shards (net/acr-net-uring-shards))
          (require-uring (equal (env-get "T56_REQUIRE_URING") "1"))
          (multi (uring-stat 0))
+         (defer (uring-stat 7))
+         (require-defer (equal (env-get "T56_REQUIRE_DEFER") "1"))
+         (disable-defer (equal (env-get "ALIEN_ACR_IO_URING_DEFER") "0"))
          (backend
            (cond
              ((fx> shards 0) "uring")
@@ -1000,6 +1011,13 @@
     (assert-ok "required io_uring backend unavailable" (or (not require-uring) (fx> shards 0)))
     (assert-ok "required multishot backend unavailable"
       (or (not (equal (env-get "T56_REQUIRE_MULTI") "1")) (fx> multi 0)))
+    (assert-ok "required SINGLE_ISSUER/DEFER_TASKRUN mode unavailable"
+      (or (not require-defer) (fx> defer 0)))
+    (assert-ok "DEFER_TASKRUN enabled despite override"
+      (or (not disable-defer) (fx= defer 0)))
+    (if (and requested (not disable-defer) (fx> multi 0) (fx= defer 0))
+      (print "[SKIP] DEFER_TASKRUN: using a compatible multishot ring")
+      nil)
     (if (and requested (fx= shards 0))
       (print (cat "[SKIP] live io_uring: no usable ring (setup probe=" (str probe) ")"))
       nil)
@@ -1023,13 +1041,24 @@
           (assert-ok "active multishot watches cancelled on close and kill"
             (and (fx> after-close before-close) (fx> after-kill after-close)))
           nil)
-        (spawn stress-cancels (list (self) multi))
-        (recv-match ('stress-done t) ((:after 30000) (error "t56 FAIL: cancel stress did not finish")))
+        (let ((parent (self)))
+          (spawn (lambda () (send parent (list 'stress-done (xa-try (lambda () (stress-cancels multi)))))) nil))
+        (recv-match
+          ((list 'stress-done result) (assert-ok (cat "cancel stress: " (format-sexp result)) (eq (at result 0) 'ok)))
+          ((:after 30000) (error "t56 FAIL: cancel stress did not finish")))
+        (assert-ok "multiworker close/cleanup did not queue a foreign cancel"
+          (or (fx<= multi 1) (fx> (uring-stat 9) 0)))
         (assert-ok "socket watch leaked" (fx= (uring-stat 4) 0))
+        (assert-ok "kernel cancel completions did not drain" (await-cancel-drain 1000))
+        (assert-ok "io_uring_enter rejected a foreign issuer (EEXIST)" (fx= (uring-stat 8) 0))
+        (assert-ok "configured DEFER ring never enabled on its owner"
+          (or (fx= defer 0) (fx> (uring-stat 11) 0)))
         (assert-ok "backend unexpectedly retired" (fx= (net/acr-net-uring-shards) shards))
         (print (cat "PASS t56_acr_io_uring_reactor: backend=" backend
                     " ring_shards=" (str shards)
                     " multishot_shards=" (str multi)
+                    " defer_shards=" (str (uring-stat 11))
+                    " foreign_cancels=" (str (uring-stat 9))
                     " uring_probe=" (str probe)
                     " tcp_bytes=" (str tcp-bytes)
                     " reuseport_bytes=" (str rp-bytes)
@@ -1043,7 +1072,7 @@
         0))))
 
 ;; Probe-only mode lets the native runner require ring execution when setup is available.
-(def xa-cli-main () -> i64 (!io !actors !dyn !fs-ro !net)
+(def xa-cli-main () -> i64 (!io !actors !dyn !fs-ro !net !try)
   (let ((mode (env-get "T56_PROBE_ONLY")))
     (cond
       ((equal mode "multi") (print (uring-stat 5)) 0)

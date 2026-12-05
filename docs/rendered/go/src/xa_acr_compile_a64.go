@@ -370,11 +370,20 @@ func xaAcrA64ManifestFor(a64AsmIr any, td any) any {
 				asmRoots,
 				xaAppendFast(
 					xaAcrRtDataIr(),
-					xaAppendFast(xaAcrDioDataIr(), xaAppendFast(xaAcrReactorDataIr(), xaAcrParDataIr())),
+					xaAppendFast(
+						xaAcrDioDataIr(),
+						xaAppendFast(xaAcrReactorDataIr(), xaAppendFast(xaAcrParDataIr(), xaAcrUringDataIr())),
+					),
 				),
 				xaAppendFast(
 					xaAcrRtDataLabels(),
-					xaAppendFast(xaAcrDioDataLabels(), xaAppendFast(xaAcrReactorDataLabels(), xaAcrParDataLabels())),
+					xaAppendFast(
+						xaAcrDioDataLabels(),
+						xaAppendFast(
+							xaAcrReactorDataLabels(),
+							xaAppendFast(xaAcrParDataLabels(), xaAcrUringDataLabels()),
+						),
+					),
 				),
 				xaAppendFast(
 					xaAcrRtRelocTargets(),
@@ -1235,8 +1244,9 @@ func xaAcrCompileUserFormsA64(forms any, o2P any, preemptP any) any {
 				xaAppendFast(optChunks, alCons(asmChunk, xaAppendFast(uChunks, alCons(initChunk, topChunks)))),
 			))
 			rtData := xaBeA64RtDataForOpts(bcloRefsF, nil)
-			acrData := alCons([]any{alSym("align8")}, xaBeA64X86dataToA64Loop(xaAcrA64PatchMaxFrame(dataNorm, mf, nil), nil))
-			udata := xaBeA64X86dataToA64Loop(xaBuildUserData(modf), nil)
+			dataSplit := xaAcrUringSplitData(dataNorm)
+			acrData := alCons([]any{alSym("align8")}, xaBeA64X86dataToA64Loop(xaAcrA64PatchMaxFrame(alHead(dataSplit), mf, nil), nil))
+			udata := xaBeA64X86dataToA64Loop(xaAppendFast(xaBuildUserData(modf), alTail(dataSplit)), nil)
 			return xaBeA64LinkAcrPacked(codeChunks, rtData, xaAppendFast(acrData, udata))
 		}
 	}
@@ -1525,12 +1535,20 @@ func xaAcrCompileA64ObjTd(forms any, td any, o2P any, preemptP any, libP any, li
 				alSym("lbl"),
 				alSym("zeros"),
 			)
+			dataSplit := xaAcrUringSplitData(dataNorm)
 			acrData := alCons([]any{alSym("align8")}, xaBeA64X86dataToA64Loop(
-				xaAcrA64PatchMaxFrame(dataNorm, func() any { if (mf > 4096) { return mf }; return 4096 }(), nil),
+				xaAcrA64PatchMaxFrame(
+					alHead(dataSplit),
+					func() any { if (mf > 4096) { return mf }; return 4096 }(),
+					nil,
+				),
 				nil,
 			))
 			udata0 := xaBeA64X86dataToA64Loop(xaBuildUserData(modf), nil)
-			udata := func() any { if alTruthy(saP) { return xaAppendFast(udata0, xaObjA64SaAnchorData()) }; return udata0 }()
+			udata := xaAppendFast(
+				func() any { if alTruthy(saP) { return xaAppendFast(udata0, xaObjA64SaAnchorData()) }; return udata0 }(),
+				xaBeA64X86dataToA64Loop(alTail(dataSplit), nil),
+			)
 			dataAll := xaAppendFast(alHead(rtSplit), xaAppendFast(acrData, udata))
 			expCsyms := xaObjExportCSyms(exps, nil)
 			gdefs := func() any { if alTruthy(libP1) { return xaAppendFast(xaFfiLifecycleNames(pfx), expCsyms) }; return alCons("main", expCsyms) }()

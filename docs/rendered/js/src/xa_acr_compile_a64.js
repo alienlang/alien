@@ -286,11 +286,17 @@ function xaAcrA64ManifestFor(a64AsmIr, td) {
         asmRoots,
         xaAppendFast(
           xaAcrRtDataIr(),
-          xaAppendFast(xaAcrDioDataIr(), xaAppendFast(xaAcrReactorDataIr(), xaAcrParDataIr()))
+          xaAppendFast(
+            xaAcrDioDataIr(),
+            xaAppendFast(xaAcrReactorDataIr(), xaAppendFast(xaAcrParDataIr(), xaAcrUringDataIr()))
+          )
         ),
         xaAppendFast(
           xaAcrRtDataLabels(),
-          xaAppendFast(xaAcrDioDataLabels(), xaAppendFast(xaAcrReactorDataLabels(), xaAcrParDataLabels()))
+          xaAppendFast(
+            xaAcrDioDataLabels(),
+            xaAppendFast(xaAcrReactorDataLabels(), xaAppendFast(xaAcrParDataLabels(), xaAcrUringDataLabels()))
+          )
         ),
         xaAppendFast(
           xaAcrRtRelocTargets(),
@@ -1073,8 +1079,12 @@ function xaAcrCompileUserFormsA64(forms, o2P, preemptP) {
         )
       );
       const rtData = xaBeA64RtDataForOpts(bcloRefsF, null);
-      const acrData = cons([sym("align8")], xaBeA64X86dataToA64Loop(xaAcrA64PatchMaxFrame(dataNorm, mf, null), null));
-      const udata = xaBeA64X86dataToA64Loop(xaBuildUserData(modf), null);
+      const dataSplit = xaAcrUringSplitData(dataNorm);
+      const acrData = cons(
+        [sym("align8")],
+        xaBeA64X86dataToA64Loop(xaAcrA64PatchMaxFrame(head(dataSplit), mf, null), null)
+      );
+      const udata = xaBeA64X86dataToA64Loop(xaAppendFast(xaBuildUserData(modf), tail(dataSplit)), null);
       return xaBeA64LinkAcrPacked(codeChunks, rtData, xaAppendFast(acrData, udata));
     }
   }
@@ -1346,12 +1356,19 @@ function xaAcrCompileA64ObjTd(forms, td, o2P, preemptP, libP, libPfx, nurseryByt
         sym("lbl"),
         sym("zeros")
       );
+      const dataSplit = xaAcrUringSplitData(dataNorm);
       const acrData = cons(
         [sym("align8")],
-        xaBeA64X86dataToA64Loop(xaAcrA64PatchMaxFrame(dataNorm, ((mf > 4096n) ? mf : 4096n), null), null)
+        xaBeA64X86dataToA64Loop(
+          xaAcrA64PatchMaxFrame(head(dataSplit), ((mf > 4096n) ? mf : 4096n), null),
+          null
+        )
       );
       const udata0 = xaBeA64X86dataToA64Loop(xaBuildUserData(modf), null);
-      const udata = (al_truthy(saP) ? xaAppendFast(udata0, xaObjA64SaAnchorData()) : udata0);
+      const udata = xaAppendFast(
+        (al_truthy(saP) ? xaAppendFast(udata0, xaObjA64SaAnchorData()) : udata0),
+        xaBeA64X86dataToA64Loop(tail(dataSplit), null)
+      );
       const dataAll = xaAppendFast(head(rtSplit), xaAppendFast(acrData, udata));
       const expCsyms = xaObjExportCSyms(exps, null);
       const gdefs = (al_truthy(libP1) ? xaAppendFast(xaFfiLifecycleNames(pfx), expCsyms) : cons("main", expCsyms));

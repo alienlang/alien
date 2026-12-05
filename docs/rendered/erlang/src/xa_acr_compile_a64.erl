@@ -262,13 +262,22 @@ xa_acr_a64_manifest_for(A64AsmIr, Td) ->
                         AsmRoots,
                         xa_append_fast(
                             xa_acr_rt_data_ir(),
-                            xa_append_fast(xa_acr_dio_data_ir(), xa_append_fast(xa_acr_reactor_data_ir(), xa_acr_par_data_ir()))
+                            xa_append_fast(
+                                xa_acr_dio_data_ir(),
+                                xa_append_fast(
+                                    xa_acr_reactor_data_ir(),
+                                    xa_append_fast(xa_acr_par_data_ir(), xa_acr_uring_data_ir())
+                                )
+                            )
                         ),
                         xa_append_fast(
                             xa_acr_rt_data_labels(),
                             xa_append_fast(
                                 xa_acr_dio_data_labels(),
-                                xa_append_fast(xa_acr_reactor_data_labels(), xa_acr_par_data_labels())
+                                xa_append_fast(
+                                    xa_acr_reactor_data_labels(),
+                                    xa_append_fast(xa_acr_par_data_labels(), xa_acr_uring_data_labels())
+                                )
                             )
                         ),
                         xa_append_fast(
@@ -1167,8 +1176,9 @@ xa_acr_compile_user_forms_a64(Forms, O2P, PreemptP) ->
     xa_append_fast(OptChunks, al_cons(AsmChunk, xa_append_fast(UChunks, al_cons(InitChunk, TopChunks))))
 )),
                     RtData = xa_be_a64_rt_data_for_opts(BcloRefsF, nil),
-                    AcrData = al_cons([align8], xa_be_a64_x86data_to_a64_loop(xa_acr_a64_patch_max_frame(DataNorm, Mf, nil), nil)),
-                    Udata = xa_be_a64_x86data_to_a64_loop(xa_build_user_data(Modf), nil),
+                    DataSplit = xa_acr_uring_split_data(DataNorm),
+                    AcrData = al_cons([align8], xa_be_a64_x86data_to_a64_loop(xa_acr_a64_patch_max_frame(al_car(DataSplit), Mf, nil), nil)),
+                    Udata = xa_be_a64_x86data_to_a64_loop(xa_append_fast(xa_build_user_data(Modf), al_cdr(DataSplit)), nil),
                     xa_be_a64_link_acr_packed(CodeChunks, RtData, xa_append_fast(AcrData, Udata))
             end
         end
@@ -1476,9 +1486,10 @@ xa_acr_compile_a64_obj_td(Forms, Td, O2P, PreemptP, LibP, LibPfx, NurseryBytes) 
                         lbl,
                         zeros
                     ),
+                    DataSplit = xa_acr_uring_split_data(DataNorm),
                     AcrData = al_cons([align8], xa_be_a64_x86data_to_a64_loop(
     xa_acr_a64_patch_max_frame(
-        DataNorm,
+        al_car(DataSplit),
         case (Mf > 4096) of
             true -> Mf;
             false -> 4096
@@ -1488,10 +1499,13 @@ xa_acr_compile_a64_obj_td(Forms, Td, O2P, PreemptP, LibP, LibPfx, NurseryBytes) 
     nil
 )),
                     Udata0 = xa_be_a64_x86data_to_a64_loop(xa_build_user_data(Modf), nil),
-                    Udata = case al_truthy(SaP) of
-                        true -> xa_append_fast(Udata0, xa_obj_a64_sa_anchor_data());
-                        false -> Udata0
-                    end,
+                    Udata = xa_append_fast(
+                        case al_truthy(SaP) of
+                            true -> xa_append_fast(Udata0, xa_obj_a64_sa_anchor_data());
+                            false -> Udata0
+                        end,
+                        xa_be_a64_x86data_to_a64_loop(al_cdr(DataSplit), nil)
+                    ),
                     DataAll = xa_append_fast(al_car(RtSplit), xa_append_fast(AcrData, Udata)),
                     ExpCsyms = xa_obj_export_c_syms(Exps, nil),
                     Gdefs = case al_truthy(LibP1) of

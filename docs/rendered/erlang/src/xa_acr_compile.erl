@@ -527,13 +527,22 @@ xa_acr_c_full_manifest_r15(R15P) ->
     ),
     AllData = xa_append_fast(
         xa_acr_rt_data_ir(),
-        xa_append_fast(xa_acr_dio_data_ir(), xa_append_fast(xa_acr_reactor_data_ir(), xa_acr_par_data_ir()))
+        xa_append_fast(
+            xa_acr_dio_data_ir(),
+            xa_append_fast(
+                xa_acr_reactor_data_ir(),
+                xa_append_fast(xa_acr_par_data_ir(), xa_acr_uring_data_ir())
+            )
+        )
     ),
     AllDlbls = xa_append_fast(
         xa_acr_rt_data_labels(),
         xa_append_fast(
             xa_acr_dio_data_labels(),
-            xa_append_fast(xa_acr_reactor_data_labels(), xa_acr_par_data_labels())
+            xa_append_fast(
+                xa_acr_reactor_data_labels(),
+                xa_append_fast(xa_acr_par_data_labels(), xa_acr_uring_data_labels())
+            )
         )
     ),
     AllRelocs = xa_append_fast(
@@ -659,11 +668,12 @@ xa_acr_compile_user_forms(Forms, O2P, PreemptP) ->
                     BcloRefsF = xa_air_m4b_merge_bclos(BcloRefs, xa_air_rt_collect_bclo_refs(nil, Modf)),
                     Rtdata0 = xa_air_m4b_rt_data_opts(BcloRefsF, nil),
                     Mf = al_nth(2, Tpr),
-                    Rtdata = case (DataNorm =:= nil orelse DataNorm =:= []) of
-                        true -> Rtdata0;
-                        false -> xa_append_fast(Rtdata0, al_cons([xa_op_id("align8")], xa_acr_c_patch_max_frame(DataNorm, Mf, nil)))
-                    end,
-                    Udata = xa_build_user_data(Modf),
+                    DataSplit = xa_acr_uring_split_data(DataNorm),
+                    Rtdata = xa_append_fast(
+                        Rtdata0,
+                        al_cons([xa_op_id("align8")], xa_acr_c_patch_max_frame(al_car(DataSplit), Mf, nil))
+                    ),
+                    Udata = xa_append_fast(xa_build_user_data(Modf), al_cdr(DataSplit)),
                     xa_stream_finish_elf_opts(Sstf, Rtdata, Udata, 0, nil)
             end
         end
@@ -896,8 +906,9 @@ xa_acr_compile_x64_obj_td(Forms, Td, O2P, PreemptP, LibP, LibPfx, NurseryBytes) 
                         49
                     ),
                     RtBssLabels = al_cdr(al_cdr(RtSplit)),
+                    DataSplit = xa_acr_uring_split_data(DataNorm),
                     AcrData = al_cons([xa_op_id("align8")], xa_acr_c_patch_max_frame(
-    DataNorm,
+    al_car(DataSplit),
     case (Mf > 4096) of
         true -> Mf;
         false -> 4096
@@ -905,10 +916,13 @@ xa_acr_compile_x64_obj_td(Forms, Td, O2P, PreemptP, LibP, LibPfx, NurseryBytes) 
     nil
 )),
                     Udata0 = xa_build_user_data(Modf),
-                    Udata = case al_truthy(SaP) of
-                        true -> xa_append_fast(Udata0, xa_obj_x64_sa_anchor_data());
-                        false -> Udata0
-                    end,
+                    Udata = xa_append_fast(
+                        case al_truthy(SaP) of
+                            true -> xa_append_fast(Udata0, xa_obj_x64_sa_anchor_data());
+                            false -> Udata0
+                        end,
+                        al_cdr(DataSplit)
+                    ),
                     Ncode = xa_norm_insts(CodeAll),
                     Ndata = xa_norm_insts(xa_append_fast(al_car(RtSplit), xa_append_fast(AcrData, Udata))),
                     Watch = xa_obj_str_set_loop(
