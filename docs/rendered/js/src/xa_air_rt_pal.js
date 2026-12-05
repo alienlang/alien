@@ -4787,12 +4787,26 @@ function xaAirRtPalLibRoutines() {
             sym("ne"),
             sym("i64"),
             [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 24n]], 0n]
+          ],
+          [
+            sym("re"),
+            sym("i64"),
+            [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 70088n]], 0n]
           ]
         ],
         [
           sym("if"),
           [sym("and"), [sym("!="), sym("ns"), 0n], [sym("u>"), sym("ne"), sym("ns")]],
-          [sym("call-void"), "rt_pal_munmap_raw", sym("ns"), [sym("-"), sym("ne"), sym("ns")]]
+          [
+            sym("call-void"),
+            "rt_pal_munmap_raw",
+            sym("ns"),
+            [
+              sym("-"),
+              [sym("if"), [sym("=="), [sym("+"), sym("ns"), 16777216n], sym("re")], sym("re"), sym("ne")],
+              sym("ns")
+            ]
+          ]
         ]
       ],
       [sym("call-void"), "rt_pal_munmap_raw", sym("tc"), 131072n]
@@ -4845,7 +4859,31 @@ function xaAirRtPalLibRoutines() {
         ],
         [
           sym("let"),
-          [[sym("nur"), sym("i64"), [sym("call"), "rt_pal_mmap_anon_raw", 4194304n]]],
+          [[sym("nur"), sym("i64"), 0n]],
+          [
+            sym("impl"),
+            [sym("windows"), [sym("set!"), sym("nur"), 0n]],
+            [
+              sym("portable"),
+              [sym("set!"), sym("nur"), [sym("call"), "rt_pal_mmap_anon_raw", 16777216n]],
+              [
+                sym("if"),
+                [sym("and"), [sym(">"), sym("nur"), 0n], [sym("u<="), sym("nur"), -4096n]],
+                [
+                  sym("store"),
+                  sym("i64"),
+                  [sym("i64->ptr"), [sym("+"), sym("tc"), 70088n]],
+                  0n,
+                  [sym("+"), sym("nur"), 16777216n]
+                ]
+              ]
+            ]
+          ],
+          [
+            sym("if"),
+            [sym("or"), [sym("<="), sym("nur"), 0n], [sym("u>"), sym("nur"), -4096n]],
+            [sym("set!"), sym("nur"), [sym("call"), "rt_pal_mmap_anon_raw", 4194304n]]
+          ],
           [
             sym("if"),
             [sym("or"), [sym("<="), sym("nur"), 0n], [sym("u>"), sym("nur"), -4096n]],

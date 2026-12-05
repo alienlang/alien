@@ -1551,12 +1551,22 @@ func xanPureBuiltinP(op any) any {
 	}
 }
 
-// Return true if a symbol is any reserved special form, pure builtin, or impure builtin.
+// Reserve the native byte primitives without treating them as proved or exempting their range checks.
 func xanReservedOpP(sym any) any {
 	return alOr(
 		xanSpecialHeadP(sym),
 		func() any {
-			return alOr(xanPureBuiltinP(sym), func() any { return xanImpureOpP(sym) })
+			return alOr(
+				xanPureBuiltinP(sym),
+				func() any {
+					return alOr(
+						xanImpureOpP(sym),
+						func() any {
+							return (alEq(sym, alSym("bytes-find-non-ascii")) || alEq(sym, alSym("u8-vec-copy-str")))
+						},
+					)
+				},
+			)
 		},
 	)
 }

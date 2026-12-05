@@ -5064,12 +5064,31 @@ pub fn xa_air_rt_pal_lib_routines() -> Val {
                         sym("ne"),
                         sym("i64"),
                         vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 24]], 0]
+                    ],
+                    vec![
+                        sym("re"),
+                        sym("i64"),
+                        vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 70088]], 0]
                     ]
                 ],
                 vec![
                     sym("if"),
                     vec![sym("and"), vec![sym("!="), sym("ns"), 0], vec![sym("u>"), sym("ne"), sym("ns")]],
-                    vec![sym("call-void"), "rt_pal_munmap_raw", sym("ns"), vec![sym("-"), sym("ne"), sym("ns")]]
+                    vec![
+                        sym("call-void"),
+                        "rt_pal_munmap_raw",
+                        sym("ns"),
+                        vec![
+                            sym("-"),
+                            vec![
+                                sym("if"),
+                                vec![sym("=="), vec![sym("+"), sym("ns"), 16777216], sym("re")],
+                                sym("re"),
+                                sym("ne")
+                            ],
+                            sym("ns")
+                        ]
+                    ]
                 ]
             ],
             vec![sym("call-void"), "rt_pal_munmap_raw", sym("tc"), 131072]
@@ -5122,7 +5141,31 @@ pub fn xa_air_rt_pal_lib_routines() -> Val {
                 ],
                 vec![
                     sym("let"),
-                    vec![vec![sym("nur"), sym("i64"), vec![sym("call"), "rt_pal_mmap_anon_raw", 4194304]]],
+                    vec![vec![sym("nur"), sym("i64"), 0]],
+                    vec![
+                        sym("impl"),
+                        vec![sym("windows"), vec![sym("set!"), sym("nur"), 0]],
+                        vec![
+                            sym("portable"),
+                            vec![sym("set!"), sym("nur"), vec![sym("call"), "rt_pal_mmap_anon_raw", 16777216]],
+                            vec![
+                                sym("if"),
+                                vec![sym("and"), vec![sym(">"), sym("nur"), 0], vec![sym("u<="), sym("nur"), -4096]],
+                                vec![
+                                    sym("store"),
+                                    sym("i64"),
+                                    vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 70088]],
+                                    0,
+                                    vec![sym("+"), sym("nur"), 16777216]
+                                ]
+                            ]
+                        ]
+                    ],
+                    vec![
+                        sym("if"),
+                        vec![sym("or"), vec![sym("<="), sym("nur"), 0], vec![sym("u>"), sym("nur"), -4096]],
+                        vec![sym("set!"), sym("nur"), vec![sym("call"), "rt_pal_mmap_anon_raw", 4194304]]
+                    ],
                     vec![
                         sym("if"),
                         vec![sym("or"), vec![sym("<="), sym("nur"), 0], vec![sym("u>"), sym("nur"), -4096]],
