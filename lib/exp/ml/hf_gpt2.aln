@@ -89,12 +89,14 @@
   (def- pure-ones-f32 ((shape (list i64))) -> ten/Tensor
     (ten/ml-eval-pure (ten/tensor-ones shape 'f32)))
 
-  ;; Applies either Conv1D [in, out] matmul or Linear [out, in] projection plus bias.
+  ;; Applies either Conv1D [in, out] matmul or Linear [out, in] projection plus bias (ops/t-proj
+  ;; builds the same primitive graph and adds a GEMM_EPI eager CPU plan for Conv1D weights).
   (def- proj-fwd ((x ten/Tensor) (w ten/Tensor) (b ten/Tensor) (use-conv1d bool)) -> ten/Tensor
-    (if use-conv1d
-      (let ((y (ops/t-matmul x w)))
-        (if (null b) y (ops/t-add y b)))
-      (ops/t-linear x w b)))
+    (ops/t-proj x w b nil (not use-conv1d)))
+
+  ;; Residual projection res + proj-fwd(x): one GEMM_EPI (GEMM, bias and residual epilogue) on CPU.
+  (def- proj-res-fwd ((res ten/Tensor) (x ten/Tensor) (w ten/Tensor) (b ten/Tensor) (use-conv1d bool)) -> ten/Tensor
+    (ops/t-proj x w b res (not use-conv1d)))
 
   ;; Normalizes token-ids (rank-2 Tensor, rank-1 Tensor, or list of i64) into a rank-2 (B, T) Tensor.
   (def- normalize-token-ids ((token-ids any)) -> ten/Tensor
@@ -414,10 +416,10 @@
            (vh (ten/t-contiguous (ten/t-transpose (ten/t-reshape v (list b tlen nh dh)) 1 2)))
            (attn (ops/t-causal-sdpa qh kh vh))
            (merged (ten/t-reshape (ten/t-contiguous (ten/t-transpose attn 1 2)) (list b tlen d)))
-           (x1 (ops/t-add x (proj-fwd merged c-proj-w c-proj-b conv1d)))
+           (x1 (proj-res-fwd x merged c-proj-w c-proj-b conv1d))
            (h2 (ops/t-layer-norm x1 ln2-w ln2-b eps))
            (gr (ops/t-gelu-tanh-cached (proj-fwd h2 mlp-fc-w mlp-fc-b conv1d) gelu-cache))
-           (x2 (ops/t-add x1 (proj-fwd (car gr) mlp-proj-w mlp-proj-b conv1d))))
+           (x2 (proj-res-fwd x1 (car gr) mlp-proj-w mlp-proj-b conv1d)))
       (cons x2 (cons (cons kh vh) (cdr gr)))))
 
   ;; Sequentially applies all GPT-2 blocks for full/prefill sequence, collecting per-layer KV caches.
@@ -527,11 +529,11 @@
            (ar (ops/t-decode-attention-cached q-new k-full v-full (f64/ 1.0 (f64sqrt (f64 dh)))
                                               (if (pairp caches) (car caches) nil)))
            (merged (ten/t-reshape (car ar) (list b 1 d)))
-           (x1 (ops/t-add x (proj-fwd merged c-proj-w c-proj-b conv1d)))
+           (x1 (proj-res-fwd x merged c-proj-w c-proj-b conv1d))
            (h2 (ops/t-layer-norm x1 ln2-w ln2-b eps))
            (gr (ops/t-gelu-tanh-cached (proj-fwd h2 mlp-fc-w mlp-fc-b conv1d)
                                        (if (pairp caches) (cdr caches) nil)))
-           (x2 (ops/t-add x1 (proj-fwd (car gr) mlp-proj-w mlp-proj-b conv1d))))
+           (x2 (proj-res-fwd x1 (car gr) mlp-proj-w mlp-proj-b conv1d)))
       (cons x2 (cons (cons k-full v-full) (cons (cdr ar) (cdr gr))))))
 
   ;; Sequentially applies all GPT-2 blocks for one incremental decode step, updating KV caches.
