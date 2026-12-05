@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 82 fns, 0 structs | 9 effectful]
+% [Alien pure view (erlang) | 83 fns, 0 structs | 9 effectful]
 -module(alien_mod).
 -export([xa_acr_mk_manifest/9, xa_acr_man_name/1, xa_acr_man_rt_forms/1, xa_acr_man_expected_sigs/1, xa_acr_man_bridge_map/1, xa_acr_man_extra_asm_ir/1, xa_acr_man_asm_roots/1, xa_acr_man_extra_data_ir/1, xa_acr_man_data_labels/1, xa_acr_man_reloc_targets/1, xa_acr_ok/1, xa_acr_err/1, xa_acr_ok_p/1, xa_acr_param_types/2, xa_acr_all_val_types_p/1, xa_acr_collect_entry_aliases/2, xa_acr_merge_map_keys/3, xa_acr_merge_map/2, xa_acr_collect_air_data_names/2, xa_acr_prepare_manifest/1, xa_acr_validate_manifest/1, xa_acr_index_expected_sigs/2, xa_acr_scan_asm_ir/3, xa_acr_val_aliases/6, xa_acr_val_rt_forms/11, xa_acr_check_all_sigs_matched/2, xa_acr_check_asm_no_stock_coll/3, xa_acr_join_asm_names/2, xa_acr_val_asm_roots/7, xa_acr_val_data_labels/6, xa_acr_check_no_undeclared_data_lbls/2, xa_acr_val_reloc_targets/3, xa_acr_check_ir_relocs/3, xa_acr_val_bridge_map/3, xa_acr_lfunc_name_set/2, xa_acr_build_bridge_ir/4, xa_acr_filter_bridged_lfuncs/3, xa_acr_index_asm_roots/2, xa_acr_check_asm_calls_m/3, xa_acr_check_asm_calls/2, xa_acr_scan_x64_asm_refs/2, xa_acr_scan_a64_asm_refs/2, xa_acr_shake_opt_bundle/6, xa_acr_p0_stub_ir/0, xa_acr_p0_data_ir/0, xa_acr_p0_rt_forms/0, xa_acr_p0_expected_sigs/0, xa_acr_p0_manifest/0, xa_acr_p0_user_forms/0, xa_acr_build_probe/0, xa_acr_expect_reject/2, xa_acr_selftest_manifest/0, xa_acr_selftest_asm_signature/0, xa_acr_rt_qos_flag_p/1, xa_acr_rt_qos_strip_flag/2, xa_acr_rt_qos_entry/1, xa_acr_rt_qos_env_knobs/0, xa_acr_rt_qos_syscall_nr/2, xa_acr_rt_qos_stamp_forms/1, xa_acr_compile_elf_rt_qos_packed/1, xa_acr_compile_elf_o2_rt_qos_packed/1, xa_acr_compile_elf_coop_rt_qos_packed/1, xa_acr_compile_a64_elf_rt_qos_packed/1, xa_acr_compile_a64_elf_o2_rt_qos_packed/1, xa_acr_compile_a64_elf_coop_rt_qos_packed/1, xa_acr_selftest_rt_qos/0]).
 
@@ -1579,7 +1579,15 @@ xa_acr_rt_qos_syscall_nr(Target, Name) ->
 %% a same-named definition with any other shape (another body, params, or return type) is left alone.
 % local
 xa_acr_rt_qos_flag_def_p(F) ->
-    (F =:= ['def-', 'qos-build-flag-p', nil, '->', bool, nil]).
+    ((F =:= ['def-', 'qos-build-flag-p', nil, '->', bool, nil]) orelse
+        (F =:= ['defun-local', 'qos-build-flag-p', nil, '->', bool, nil])).
+
+%% True iff f is the module-flattened top-level form of lib/acr_qos.aln's compile-time stamp
+%% (produced when Tier-1 macro caching or `--expand-macros` lowers `(module acr_qos ...)` ahead of codegen).
+% local
+xa_acr_rt_qos_flat_flag_def_p(F) ->
+    ((F =:= ['defun-local', 'acr_qos/qos-build-flag-p', nil, '->', bool, nil]) orelse
+        (F =:= ['def-', 'acr_qos/qos-build-flag-p', nil, '->', bool, nil])).
 
 %% Replace the stamp definition inside one module body; returns (cons hit-count new-body).
 % local
@@ -1589,7 +1597,7 @@ xa_acr_rt_qos_stamp_body(Body, Acc, Hits) ->
         false -> case al_truthy(xa_acr_rt_qos_flag_def_p(al_car(Body))) of
             true -> xa_acr_rt_qos_stamp_body(
                 al_cdr(Body),
-                al_cons(['def-', 'qos-build-flag-p', nil, '->', bool, true], Acc),
+                al_cons([al_car(al_car(Body)), 'qos-build-flag-p', nil, '->', bool, true], Acc),
                 (Hits + 1)
             );
             false -> xa_acr_rt_qos_stamp_body(al_cdr(Body), al_cons(al_car(Body), Acc), Hits)
@@ -1604,7 +1612,8 @@ xa_acr_rt_qos_module_p(F) ->
         al_pairp(al_cdr(F)) andalso
         (al_nth(1, F) =:= acr_qos)).
 
-%% Walk top-level forms, stamping the flag inside every acr_qos module; returns (cons hit-count forms).
+%% Walk top-level forms, stamping the flag inside `(module acr_qos ...)` or its flattened top-level lowering;
+%% returns (cons hit-count forms).
 % local
 xa_acr_rt_qos_stamp_loop(Forms, Acc, Hits) ->
     case (Forms =:= nil orelse Forms =:= []) of
@@ -1612,14 +1621,20 @@ xa_acr_rt_qos_stamp_loop(Forms, Acc, Hits) ->
         false ->
             F = al_car(Forms),
             case al_truthy(xa_acr_rt_qos_module_p(F)) of
-                true ->
-                    R = xa_acr_rt_qos_stamp_body(al_cdr(al_cdr(F)), nil, 0),
-                    xa_acr_rt_qos_stamp_loop(
+                true -> R = xa_acr_rt_qos_stamp_body(al_cdr(al_cdr(F)), nil, 0),
+                xa_acr_rt_qos_stamp_loop(
+                    al_cdr(Forms),
+                    al_cons([module | al_cons(acr_qos, al_cdr(R))], Acc),
+                    (Hits + al_car(R))
+                );
+                false -> case al_truthy(xa_acr_rt_qos_flat_flag_def_p(F)) of
+                    true -> xa_acr_rt_qos_stamp_loop(
                         al_cdr(Forms),
-                        al_cons([module | al_cons(acr_qos, al_cdr(R))], Acc),
-                        (Hits + al_car(R))
+                        al_cons([al_car(F), 'acr_qos/qos-build-flag-p', nil, '->', bool, true], Acc),
+                        (Hits + 1)
                     );
-                false -> xa_acr_rt_qos_stamp_loop(al_cdr(Forms), al_cons(F, Acc), Hits)
+                    false -> xa_acr_rt_qos_stamp_loop(al_cdr(Forms), al_cons(F, Acc), Hits)
+                end
             end
     end.
 
@@ -1672,7 +1687,10 @@ xa_acr_selftest_rt_qos() ->
             [def, other, nil, 2]
         ],
         [module, other_mod, ['def-', 'qos-build-flag-p', nil, '->', bool, nil]],
-        [module, acr_qos, ['def-', 'qos-build-flag-p', nil, '->', bool, ['user-hook']]]
+        [module, acr_qos, ['def-', 'qos-build-flag-p', nil, '->', bool, ['user-hook']]],
+        ['defun-local', 'acr_qos/qos-build-flag-p', nil, '->', bool, nil],
+        ['defun-local', 'other_mod/qos-build-flag-p', nil, '->', bool, nil],
+        ['defun-local', 'acr_qos/qos-build-flag-p', nil, '->', bool, ['user-hook']]
     ],
     Res = xa_acr_rt_qos_stamp_loop(Forms, nil, 0),
     Out = al_cdr(Res),
@@ -1695,7 +1713,7 @@ xa_acr_selftest_rt_qos() ->
                             (xa_acr_rt_qos_syscall_nr("aarch64", "getcpu") == 168) andalso
                             (xa_acr_rt_qos_syscall_nr("riscv64", "getcpu") == -1))) of
                             true -> error("acr-rt-qos-selftest: syscall table");
-                            false -> case (not (al_car(Res) == 1)) of
+                            false -> case (not (al_car(Res) == 2)) of
                                 true -> error("acr-rt-qos-selftest: stamp count");
                                 false -> case (not (al_nth(0, Out) =:= [def, keep, nil, 1])) of
                                     true -> error("acr-rt-qos-selftest: unrelated form changed");
@@ -1705,7 +1723,16 @@ xa_acr_selftest_rt_qos() ->
                                             true -> error("acr-rt-qos-selftest: foreign module stamped");
                                             false -> case (not (al_nth(3, Out) =:= [module, acr_qos, ['def-', 'qos-build-flag-p', nil, '->', bool, ['user-hook']]])) of
                                                 true -> error("acr-rt-qos-selftest: non-canonical stamp definition rewritten");
-                                                false -> "acr-rt-qos-selftest ok (flag, entries, syscalls 203/204/309 + 122/123/168, stamp)"
+                                                false -> case (not (al_nth(4, Out) =:= ['defun-local', 'acr_qos/qos-build-flag-p', nil, '->', bool, true])) of
+                                                    true -> error("acr-rt-qos-selftest: flattened macro-cached flag not stamped");
+                                                    false -> case (not (al_nth(5, Out) =:= ['defun-local', 'other_mod/qos-build-flag-p', nil, '->', bool, nil])) of
+                                                        true -> error("acr-rt-qos-selftest: foreign flattened flag stamped");
+                                                        false -> case (not (al_nth(6, Out) =:= ['defun-local', 'acr_qos/qos-build-flag-p', nil, '->', bool, ['user-hook']])) of
+                                                            true -> error("acr-rt-qos-selftest: non-canonical flattened stamp rewritten");
+                                                            false -> "acr-rt-qos-selftest ok (flag, entries, syscalls 203/204/309 + 122/123/168, stamp)"
+                                                        end
+                                                    end
+                                                end
                                             end
                                         end
                                     end

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 82 fns, 0 structs | 9 effectful]
+// [Alien pure view (go) | 83 fns, 0 structs | 9 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1754,7 +1754,23 @@ func xaAcrRtQosSyscallNr(target any, name any) any {
 // a same-named definition with any other shape (another body, params, or return type) is left alone.
 // local
 func xaAcrRtQosFlagDefP(f any) any {
-	return alEqual(f, []any{alSym("def-"), alSym("qos-build-flag-p"), nil, alSym("->"), alSym("bool"), nil})
+	return (alEqual(f, []any{alSym("def-"), alSym("qos-build-flag-p"), nil, alSym("->"), alSym("bool"), nil}) ||
+		alEqual(f, []any{alSym("defun-local"), alSym("qos-build-flag-p"), nil, alSym("->"), alSym("bool"), nil}))
+}
+
+// True iff f is the module-flattened top-level form of lib/acr_qos.aln's compile-time stamp
+// (produced when Tier-1 macro caching or `--expand-macros` lowers `(module acr_qos ...)` ahead of codegen).
+// local
+func xaAcrRtQosFlatFlagDefP(f any) any {
+	return (alEqual(f, []any{
+			alSym("defun-local"),
+			alSym("acr_qos/qos-build-flag-p"),
+			nil,
+			alSym("->"),
+			alSym("bool"),
+			nil,
+		}) ||
+		alEqual(f, []any{alSym("def-"), alSym("acr_qos/qos-build-flag-p"), nil, alSym("->"), alSym("bool"), nil}))
 }
 
 // Replace the stamp definition inside one module body; returns (cons hit-count new-body).
@@ -1765,7 +1781,7 @@ func xaAcrRtQosStampBody(body any, acc any, hits any) any {
 	} else if alTruthy(xaAcrRtQosFlagDefP(alHead(body))) {
 		return xaAcrRtQosStampBody(
 			alTail(body),
-			alCons([]any{alSym("def-"), alSym("qos-build-flag-p"), nil, alSym("->"), alSym("bool"), true}, acc),
+			alCons([]any{alHead(alHead(body)), alSym("qos-build-flag-p"), nil, alSym("->"), alSym("bool"), true}, acc),
 			(hits + 1),
 		)
 	} else {
@@ -1782,7 +1798,8 @@ func xaAcrRtQosModuleP(f any) any {
 		alEq(nth(1, f), alSym("acr_qos")))
 }
 
-// Walk top-level forms, stamping the flag inside every acr_qos module; returns (cons hit-count forms).
+// Walk top-level forms, stamping the flag inside `(module acr_qos ...)` or its flattened top-level lowering;
+// returns (cons hit-count forms).
 // local
 func xaAcrRtQosStampLoop(forms any, acc any, hits any) any {
 	if (forms == nil) {
@@ -1795,6 +1812,12 @@ func xaAcrRtQosStampLoop(forms any, acc any, hits any) any {
 				alTail(forms),
 				alCons(alCons(alSym("module"), alCons(alSym("acr_qos"), alTail(r))), acc),
 				(hits + alHead(r)),
+			)
+		} else if alTruthy(xaAcrRtQosFlatFlagDefP(f)) {
+			return xaAcrRtQosStampLoop(
+				alTail(forms),
+				alCons([]any{alHead(f), alSym("acr_qos/qos-build-flag-p"), nil, alSym("->"), alSym("bool"), true}, acc),
+				(hits + 1),
 			)
 		} else {
 			return xaAcrRtQosStampLoop(alTail(forms), alCons(f, acc), hits)
@@ -1874,6 +1897,30 @@ func xaAcrSelftestRtQos() any {
 				[]any{alSym("user-hook")},
 			},
 		},
+		[]any{
+			alSym("defun-local"),
+			alSym("acr_qos/qos-build-flag-p"),
+			nil,
+			alSym("->"),
+			alSym("bool"),
+			nil,
+		},
+		[]any{
+			alSym("defun-local"),
+			alSym("other_mod/qos-build-flag-p"),
+			nil,
+			alSym("->"),
+			alSym("bool"),
+			nil,
+		},
+		[]any{
+			alSym("defun-local"),
+			alSym("acr_qos/qos-build-flag-p"),
+			nil,
+			alSym("->"),
+			alSym("bool"),
+			[]any{alSym("user-hook")},
+		},
 	}
 	res := xaAcrRtQosStampLoop(forms, nil, 0)
 	out := alTail(res)
@@ -1896,7 +1943,7 @@ func xaAcrSelftestRtQos() any {
 		(xaAcrRtQosSyscallNr("aarch64", "getcpu") == 168) &&
 		(xaAcrRtQosSyscallNr("riscv64", "getcpu") == -1))) {
 		panic("acr-rt-qos-selftest: syscall table")
-	} else if (!(alHead(res) == 1)) {
+	} else if (!(alHead(res) == 2)) {
 		panic("acr-rt-qos-selftest: stamp count")
 	} else if (!(alEqual(nth(0, out), []any{alSym("def"), alSym("keep"), nil, 1}))) {
 		panic("acr-rt-qos-selftest: unrelated form changed")
@@ -1921,6 +1968,33 @@ func xaAcrSelftestRtQos() any {
 		},
 	}))) {
 		panic("acr-rt-qos-selftest: non-canonical stamp definition rewritten")
+	} else if (!(alEqual(nth(4, out), []any{
+		alSym("defun-local"),
+		alSym("acr_qos/qos-build-flag-p"),
+		nil,
+		alSym("->"),
+		alSym("bool"),
+		true,
+	}))) {
+		panic("acr-rt-qos-selftest: flattened macro-cached flag not stamped")
+	} else if (!(alEqual(nth(5, out), []any{
+		alSym("defun-local"),
+		alSym("other_mod/qos-build-flag-p"),
+		nil,
+		alSym("->"),
+		alSym("bool"),
+		nil,
+	}))) {
+		panic("acr-rt-qos-selftest: foreign flattened flag stamped")
+	} else if (!(alEqual(nth(6, out), []any{
+		alSym("defun-local"),
+		alSym("acr_qos/qos-build-flag-p"),
+		nil,
+		alSym("->"),
+		alSym("bool"),
+		[]any{alSym("user-hook")},
+	}))) {
+		panic("acr-rt-qos-selftest: non-canonical flattened stamp rewritten")
 	} else {
 		return "acr-rt-qos-selftest ok (flag, entries, syscalls 203/204/309 + 122/123/168, stamp)"
 	}
