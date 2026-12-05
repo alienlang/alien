@@ -1,5 +1,5 @@
-// [Alien pure view (rust) | 180 fns, 9 structs | 96 effectful]
-// effects: spawn=7
+// [Alien pure view (rust) | 184 fns, 9 structs | 100 effectful]
+// effects: spawn=10
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -60,13 +60,16 @@ pub mod acr_http {
     /// From then on the caller's own copy of the TLS state is stale: encrypting with it would reuse an
     /// AEAD sequence number, so https-conn-serve-loop checks for this marker before writing a response.
     /// TlsStreamGone is the self-addressed stand-in for the stream writer's one down notice (the writer is monitored
-    /// once, at stream start), left by whichever stream wait consumed that notice.
+    /// once, at stream start), left by whichever stream wait consumed that notice. TlsStreamProxyWrite and
+    /// TlsStreamProxyFinish carry replies from the one-shot linked proxy used by non-starter callers.
     #[derive(Debug, Clone, PartialEq)]
     pub enum TlsStreamAns {
         TlsStreamWriteRes(Pid<TlsStreamCmd>, bool),
         TlsStreamFinishRes(Pid<TlsStreamCmd>, bool, Option<tls::Tlsconnection>),
         TlsStreamTaken(Pid<TlsStreamCmd>),
         TlsStreamGone(Pid<TlsStreamCmd>),
+        TlsStreamProxyWrite(Pid<TlsStreamAns>, bool),
+        TlsStreamProxyFinish(Pid<TlsStreamAns>, bool, Option<tls::Tlsconnection>),
     }
 
     /// Mailbox protocol of a per-connection HTTP/HTTPS actor: the reaper only monitors and kills it, so no
@@ -2154,6 +2157,141 @@ pub mod acr_http {
         }
     }
 
+    /// Consume a one-shot non-starter stream proxy's single down notice once it has replied.
+    // local
+    // !caps: !actors
+    fn tls_proxy_reap(proxy: Pid<TlsStreamAns>) -> bool {
+        let __xar_msg = recv_timeout(2000); // recv-match
+        match __xar_msg {
+            None => {
+                None
+            }
+            Some(__xar_m) => {
+                if ((is_pair(__xar_m) && (head(__xar_m) == sym("down")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) &&
+                    (|p| (p == proxy))(head(tail(__xar_m)))) {
+                    let p = head(tail(__xar_m));
+                    true
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    /// Wait for a linked stream writer's exit signal once it has been finished or cancelled.
+    // local
+    // !caps: !actors
+    fn tls_proxy_await_exit(wpid: Pid<TlsStreamCmd>) -> bool {
+        let __xar_msg = recv_timeout(2000); // recv-match
+        match __xar_msg {
+            None => {
+                None
+            }
+            Some(__xar_m) => {
+                if ((is_pair(__xar_m) && (head(__xar_m) == sym("exit")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) &&
+                    (|p| (p == wpid))(head(tail(__xar_m)))) {
+                    let p = head(tail(__xar_m));
+                    true
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    /// One-shot proxy for a non-starter actor's HTTPS stream chunk write: links wpid while trapping exits
+    /// so writer death wakes immediately, then unlinks before exiting so neither wpid's link/monitor list
+    /// nor the caller's mailbox accumulates state across chunks.
+    // local
+    // !caps: !actors
+    fn tls_stream_proxy_write(wpid: Pid<TlsStreamCmd>, caller: Pid<TlsStreamAns>, wait_ms: i64) -> Symbol {
+        sup::trap_exit(true);
+        sup::link(wpid);
+        let pself: Pid<TlsStreamAns> = self_();
+        let ok = {
+            let __xar_msg = recv_timeout(wait_ms); // recv-match
+            match __xar_msg {
+                None => {
+                    send(wpid, acr_http::TlsStreamCmd::TlsStreamCancel);
+                    None
+                }
+                Some(__xar_m) => {
+                    if (matches!(__xar_m, acr_http::TlsStreamAns::TlsStreamWriteRes(..)) &&
+                        (|from, wok| (from == wpid))(__xar_m.from, __xar_m.ok)) {
+                        let from = __xar_m.from;
+                        let wok = __xar_m.ok;
+                        if al_truthy(wok) {
+                            true
+                        } else {
+                            send(wpid, acr_http::TlsStreamCmd::TlsStreamCancel);
+                            None
+                        }
+                    } else if ((is_pair(__xar_m) && (head(__xar_m) == sym("exit")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) &&
+                        (|p| (p == wpid))(head(tail(__xar_m)))) {
+                        let p = head(tail(__xar_m));
+                        None
+                    } else {
+                        None
+                    }
+                }
+            }
+        };
+        sup::unlink(wpid);
+        send(caller, acr_http::TlsStreamAns::TlsStreamProxyWrite(pself, ok));
+        sym("done")
+    }
+
+    /// One-shot proxy for a non-starter actor's HTTPS stream finish (or cancel when cancel-only is set),
+    /// waiting for wpid to exit before unlinking and replying so FD cleanup and keep-alive handoff stay prompt.
+    // local
+    // !caps: !actors
+    fn tls_stream_proxy_finish(wpid: Pid<TlsStreamCmd>, caller: Pid<TlsStreamAns>, wait_ms: i64, cancel_only: bool) -> Symbol {
+        sup::trap_exit(true);
+        sup::link(wpid);
+        let pself: Pid<TlsStreamAns> = self_();
+        if al_truthy(cancel_only) {
+            send(wpid, acr_http::TlsStreamCmd::TlsStreamCancel);
+            tls_proxy_await_exit(wpid);
+            sup::unlink(wpid);
+            send(caller, acr_http::TlsStreamAns::TlsStreamProxyFinish(pself, None, None));
+            sym("done")
+        } else {
+            let __xar_msg = recv_timeout(wait_ms); // recv-match
+            match __xar_msg {
+                None => {
+                    send(wpid, acr_http::TlsStreamCmd::TlsStreamCancel);
+                    tls_proxy_await_exit(wpid);
+                    sup::unlink(wpid);
+                    send(caller, acr_http::TlsStreamAns::TlsStreamProxyFinish(pself, None, None));
+                    sym("done")
+                }
+                Some(__xar_m) => {
+                    if (matches!(__xar_m, acr_http::TlsStreamAns::TlsStreamFinishRes(..)) &&
+                        (|from, ok, final_conn| (from == wpid))(__xar_m.from, __xar_m.ok, __xar_m.conn)) {
+                        let from = __xar_m.from;
+                        let ok = __xar_m.ok;
+                        let final_conn = __xar_m.conn;
+                        if (!final_conn.is_none()) {
+                            send(wpid, acr_http::TlsStreamCmd::TlsStreamFinishAck);
+                        }
+                        tls_proxy_await_exit(wpid);
+                        sup::unlink(wpid);
+                        send(caller, acr_http::TlsStreamAns::TlsStreamProxyFinish(pself, ok, final_conn));
+                        sym("done")
+                    } else if ((is_pair(__xar_m) && (head(__xar_m) == sym("exit")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) &&
+                        (|p| (p == wpid))(head(tail(__xar_m)))) {
+                        let p = head(tail(__xar_m));
+                        sup::unlink(wpid);
+                        send(caller, acr_http::TlsStreamAns::TlsStreamProxyFinish(pself, None, None));
+                        sym("done")
+                    } else {
+                        None
+                    }
+                }
+            }
+        }
+    }
+
     /// Start a chunked/SSE response, or a header-only response when the method or status forbids a body.
     /// Handler framing fields are replaced; an informational status never keeps the connection alive.
     /// For HTTPS requests, only the connection actor may call acr-http-stream-start, passing the unmodified
@@ -2317,41 +2455,61 @@ pub mod acr_http {
                     let me: Pid<TlsStreamAns> = self_();
                     let wpid = st.get(sym(":tls-writer"));
                     let own = (st.contains_key(sym(":tls-starter")) && (me == st.get(sym(":tls-starter"))));
-                    let _m = (if al_truthy(own) { None } else { monitor(wpid) });
                     let wait_ms = (if (tmo > 0) { tmo } else { 15000 });
-                    send(wpid, acr_http::TlsStreamCmd::TlsStreamWrite(me, frame));
-                    let __xar_msg = recv_timeout(wait_ms); // recv-match
-                    match __xar_msg {
-                        None => {
-                            send(wpid, acr_http::TlsStreamCmd::TlsStreamCancel);
-                            None
-                        }
-                        Some(__xar_m) => {
-                            if (matches!(__xar_m, acr_http::TlsStreamAns::TlsStreamWriteRes(..)) &&
-                                (|from, wok| (from == wpid))(__xar_m.from, __xar_m.ok)) {
-                                let from = __xar_m.from;
-                                let wok = __xar_m.ok;
-                                if al_truthy(wok) {
-                                    true
-                                } else {
-                                    send(wpid, acr_http::TlsStreamCmd::TlsStreamCancel);
-                                    None
-                                }
-                            } else if ((is_pair(__xar_m) && (head(__xar_m) == sym("down")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) &&
-                                (|p| (p == wpid))(head(tail(__xar_m)))) {
-                                let p = head(tail(__xar_m));
-                                if al_truthy(own) {
+                    if al_truthy(own) {
+                        send(wpid, acr_http::TlsStreamCmd::TlsStreamWrite(me, frame));
+                        let __xar_msg = recv_timeout(wait_ms); // recv-match
+                        match __xar_msg {
+                            None => {
+                                send(wpid, acr_http::TlsStreamCmd::TlsStreamCancel);
+                                None
+                            }
+                            Some(__xar_m) => {
+                                if (matches!(__xar_m, acr_http::TlsStreamAns::TlsStreamWriteRes(..)) &&
+                                    (|from, wok| (from == wpid))(__xar_m.from, __xar_m.ok)) {
+                                    let from = __xar_m.from;
+                                    let wok = __xar_m.ok;
+                                    if al_truthy(wok) {
+                                        true
+                                    } else {
+                                        send(wpid, acr_http::TlsStreamCmd::TlsStreamCancel);
+                                        None
+                                    }
+                                } else if ((is_pair(__xar_m) && (head(__xar_m) == sym("down")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) &&
+                                    (|p| (p == wpid))(head(tail(__xar_m)))) {
+                                    let p = head(tail(__xar_m));
+                                    tls_writer_gone(me, wpid)
+                                } else if (matches!(__xar_m, acr_http::TlsStreamAns::TlsStreamGone(..)) &&
+                                    (|w| (w == wpid))(__xar_m.writer)) {
+                                    let w = __xar_m.writer;
                                     tls_writer_gone(me, wpid)
                                 } else {
                                     None
                                 }
-                            } else if (matches!(__xar_m, acr_http::TlsStreamAns::TlsStreamGone(..)) &&
-                                (|w| (al_truthy(own) && (w == wpid)))(__xar_m.writer)) {
-                                let w = __xar_m.writer;
-                                tls_writer_gone(me, wpid)
-                            } else {
-                                None
                             }
+                        }
+                    } else {
+                        let proxy: Pid<TlsStreamAns> = spawn(
+                            (|| {
+                                tls_stream_proxy_write(wpid, me, wait_ms)
+                            }),
+                            None
+                        );
+                        let _m = monitor(proxy);
+                        send(wpid, acr_http::TlsStreamCmd::TlsStreamWrite(proxy, frame));
+                        let __xar_msg = recv(); // recv-match
+                        if (matches!(__xar_msg, acr_http::TlsStreamAns::TlsStreamProxyWrite(..)) &&
+                            (|from, wok| (from == proxy))(__xar_msg.from, __xar_msg.ok)) {
+                            let from = __xar_msg.from;
+                            let wok = __xar_msg.ok;
+                            tls_proxy_reap(proxy);
+                            wok
+                        } else if ((is_pair(__xar_msg) && (head(__xar_msg) == sym("down")) && (is_pair(tail(__xar_msg)) && (is_pair(tail(tail(__xar_msg))) && tail(tail(tail(__xar_msg))).is_none()))) &&
+                            (|p| (p == proxy))(head(tail(__xar_msg)))) {
+                            let p = head(tail(__xar_msg));
+                            None
+                        } else {
+                            None
                         }
                     }
                 } else {
@@ -2372,9 +2530,8 @@ pub mod acr_http {
             let me: Pid<TlsStreamAns> = self_();
             let wpid = st.get(sym(":tls-writer"));
             let own = (st.contains_key(sym(":tls-starter")) && (me == st.get(sym(":tls-starter"))));
-            let _m = (if al_truthy(own) { None } else { monitor(wpid) });
             let tmo = st.get(sym(":timeout-ms"));
-            if (!al_truthy(st.get(sym(":ok")))) {
+            if (al_truthy(own) && (!al_truthy(st.get(sym(":ok"))))) {
                 send(wpid, acr_http::TlsStreamCmd::TlsStreamCancel);
                 tls_writer_reap(wpid);
                 hrec(HashMap::from([
@@ -2383,7 +2540,7 @@ pub mod acr_http {
                     (sym(":ok"), None),
                     (sym(":tls-conn"), None)
                 ]))
-            } else {
+            } else if al_truthy(own) {
                 let wait_ms = (if (tmo > 0) { tmo } else { 15000 });
                 send(
                     wpid,
@@ -2419,7 +2576,7 @@ pub mod acr_http {
                                 (sym(":keep-alive"), (if al_truthy(ok) { st.get(sym(":keep-alive")) } else { None })),
                                 (sym(":ok"), ok),
                                 (sym(":tls-conn"), final_conn),
-                                (sym(":tls-reaped"), own)
+                                (sym(":tls-reaped"), true)
                             ]))
                         } else if ((is_pair(__xar_m) && (head(__xar_m) == sym("down")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) &&
                             (|p| (p == wpid))(head(tail(__xar_m)))) {
@@ -2431,7 +2588,7 @@ pub mod acr_http {
                                 (sym(":tls-conn"), None)
                             ]))
                         } else if (matches!(__xar_m, acr_http::TlsStreamAns::TlsStreamGone(..)) &&
-                            (|w| (al_truthy(own) && (w == wpid)))(__xar_m.writer)) {
+                            (|w| (w == wpid))(__xar_m.writer)) {
                             let w = __xar_m.writer;
                             hrec(HashMap::from([
                                 (sym(":streamed"), true),
@@ -2443,6 +2600,81 @@ pub mod acr_http {
                             None
                         }
                     }
+                }
+            } else if (!al_truthy(st.get(sym(":ok")))) {
+                let proxy: Pid<TlsStreamAns> = spawn(
+                    (|| {
+                        tls_stream_proxy_finish(wpid, me, 0, true)
+                    }),
+                    None
+                );
+                let _m = monitor(proxy);
+                let __xar_msg = recv(); // recv-match
+                if (matches!(__xar_msg, acr_http::TlsStreamAns::TlsStreamProxyFinish(..)) &&
+                    (|from, _ok_2, _fc| (from == proxy))(__xar_msg.from, __xar_msg.ok, __xar_msg.conn)) {
+                    let from = __xar_msg.from;
+                    let _ok_2 = __xar_msg.ok;
+                    let _fc = __xar_msg.conn;
+                    tls_proxy_reap(proxy);
+                    hrec(HashMap::from([
+                        (sym(":streamed"), true),
+                        (sym(":keep-alive"), None),
+                        (sym(":ok"), None),
+                        (sym(":tls-conn"), None)
+                    ]))
+                } else if ((is_pair(__xar_msg) && (head(__xar_msg) == sym("down")) && (is_pair(tail(__xar_msg)) && (is_pair(tail(tail(__xar_msg))) && tail(tail(tail(__xar_msg))).is_none()))) &&
+                    (|p| (p == proxy))(head(tail(__xar_msg)))) {
+                    let p = head(tail(__xar_msg));
+                    hrec(HashMap::from([
+                        (sym(":streamed"), true),
+                        (sym(":keep-alive"), None),
+                        (sym(":ok"), None),
+                        (sym(":tls-conn"), None)
+                    ]))
+                } else {
+                    None
+                }
+            } else {
+                let wait_ms = (if (tmo > 0) { tmo } else { 15000 });
+                let proxy: Pid<TlsStreamAns> = spawn(
+                    (|| {
+                        tls_stream_proxy_finish(wpid, me, wait_ms, None)
+                    }),
+                    None
+                );
+                let _m = monitor(proxy);
+                send(
+                    wpid,
+                    acr_http::TlsStreamCmd::TlsStreamFinish(
+                        proxy,
+                        (if al_truthy(st.get(sym(":no-body"))) { "" } else { "0\r\n\r\n" })
+                    )
+                );
+                let __xar_msg = recv(); // recv-match
+                if (matches!(__xar_msg, acr_http::TlsStreamAns::TlsStreamProxyFinish(..)) &&
+                    (|from, ok, final_conn| (from == proxy))(__xar_msg.from, __xar_msg.ok, __xar_msg.conn)) {
+                    let from = __xar_msg.from;
+                    let ok = __xar_msg.ok;
+                    let final_conn = __xar_msg.conn;
+                    tls_proxy_reap(proxy);
+                    hrec(HashMap::from([
+                        (sym(":streamed"), true),
+                        (sym(":keep-alive"), (if al_truthy(ok) { st.get(sym(":keep-alive")) } else { None })),
+                        (sym(":ok"), ok),
+                        (sym(":tls-conn"), final_conn),
+                        (sym(":tls-reaped"), None)
+                    ]))
+                } else if ((is_pair(__xar_msg) && (head(__xar_msg) == sym("down")) && (is_pair(tail(__xar_msg)) && (is_pair(tail(tail(__xar_msg))) && tail(tail(tail(__xar_msg))).is_none()))) &&
+                    (|p| (p == proxy))(head(tail(__xar_msg)))) {
+                    let p = head(tail(__xar_msg));
+                    hrec(HashMap::from([
+                        (sym(":streamed"), true),
+                        (sym(":keep-alive"), None),
+                        (sym(":ok"), None),
+                        (sym(":tls-conn"), None)
+                    ]))
+                } else {
+                    None
                 }
             }
         } else if (!al_truthy(st.get(sym(":ok")))) {
