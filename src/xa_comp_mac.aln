@@ -744,6 +744,10 @@
           ((equal name "funcall") (list -1 "rt_b_funcall" "rt_clo_funcall"))
           ((equal name "futurep") (list 1 "rt_b_futurep" "rt_clo_futurep"))
           (t nil)))
+      ;; `fixnump` is pure, takes 1 argument and returns `bool`. It has no runtime routine of its own: every
+      ;; call lowers inline to the single-op `h.is fix` tag test (`xa-air-l-pred-kind`), on x86-64 and on
+      ;; AArch64 alike, so the runtime template table is untouched.
+      (105 (if (equal name "fixnump") (list 1 "rt_b_fixnump" "rt_clo_fixnump") nil))
       (111
         (cond
           ((equal name "format-sexp")
@@ -951,10 +955,11 @@
      (list 1 "rt_b_i32_vec_sum" "rt_clo_i32_vec_sum"))
     (t nil)))
 
-;; Builtin table partition (`i*`): `int` conversion, unboxed `i64-vec*`, and fallback to `i32-vec*`.
+;; Builtin table partition (`i*`): `int` conversion, the exact-integer predicate, unboxed `i64-vec*`, and fallback to `i32-vec*`.
 (def xa-builtin-info-i (name)
   (cond
     ((equal name "int") (list 1 "rt_b_int" "rt_clo_int"))
+    ((equal name "integerp") (list 1 "rt_b_numberp" "rt_clo_numberp"))
     ((equal name "i64-vec-make")
      (list 2 "rt_b_i64_vec_make" "rt_clo_i64_vec_make"))
     ((equal name "i64-vec-from-list")
@@ -1303,6 +1308,12 @@
     (equal s "pid")
     (equal s "or")))
 
+;; Recognizes the Wave-T11 numeric type names `num` / `number`. They are ordinary built-in types that any
+;; declaration may still shadow (a pre-existing `(trait (Num a) ...)` or `(type num i64)` keeps working), so
+;; they stay out of the reserved-name list and are recognized as atomic type arguments here instead.
+(def xa-numeric-type-name-p (s)
+  (or (equal s "num") (equal s "number")))
+
 ;; Recognizes reserved built-in type names so generic declarations reject them as type parameter names.
 (def xa-builtin-type-name-p (s)
   (xa-str-in s
@@ -1311,6 +1322,39 @@
     "i32-vec" "u8-vec" "vec" "vector" "pvec" "map" "pid" "pair" "list" "fn"
     "function" "values" "struct" "data" "type" "module" "import"
     "?" "tuple" "future" "or"))
+
+;; True for the two Wave-T11 numeric-tower spellings. They name the `num` primitive in every signature, but a
+;; user program may still declare a `Num` struct, ADT, alias or trait that shadows them, so they are kept out
+;; of `xa-builtin-type-name-p`, which is what guards declaration names.
+(def xa-num-prim-name-p (s)
+  (or (equal s "num") (equal s "number")))
+
+;; True for every name a type annotation resolves to a primitive: the builtin type names plus `num` and
+;; `number`. This is the predicate a type-parameter name is rejected against, so `(trait (Ord num) ...)`,
+;; `(def (pick (num Ord)) ...)` and `(impl ((num Show)) ...)` are refused exactly as `alien-eval` and
+;; `alien-verify` refuse them.
+(def xa-prim-type-name-p (s)
+  (or (xa-builtin-type-name-p s) (xa-num-prim-name-p s)))
+
+;; True when the program declares a struct, ADT or type alias named `s`. The normalizer is handed two shapes
+;; of declaration table: the `__typ_decl:` map macro expansion builds, and the `struct:` / `data:` /
+;; ` ?typmeta:` keys of the struct-type table the later passes carry. Only `num` and `number` ever need this
+;; question asked, so both shapes are consulted rather than threading a flag through every caller.
+(def xa-tdecl-any-p (s stbl)
+  (and (not (null stbl))
+    (or (not (null (xa-avl-get (cat "__typ_decl:" s) stbl)))
+      (not (null (xa-sb-get-val (cat " ?typmeta:" s) stbl)))
+      (not (null (xa-sb-has-p (cat "data:" s) stbl)))
+      (not (null (xa-sb-has-p (cat "struct:" s) stbl))))))
+
+;; True when `s` names a primitive *here*: as `xa-prim-type-name-p`, except that a `num` or `number` the
+;; program declares a struct, ADT or alias for resolves to that declaration instead. Recognition sites ask
+;; this one so a user `(struct Num (v i64))` shadows the primitive cleanly.
+(def xa-prim-type-name-in-p (s stbl isstypes)
+  (or (xa-builtin-type-name-p s)
+    (and (xa-num-prim-name-p s)
+      (null (xa-lookup-tdecl-info s stbl isstypes))
+      (null (xa-tdecl-any-p s stbl)))))
 
 ;; Tail-recursive scan locating the final `/` in a qualified name to separate module prefix from local name.
 (def xa-split-mod-prefix-loop ((s str) (i i64) (last i64)) -> xa-comp-ana-str-pair
@@ -1348,7 +1392,7 @@
             ((or (equal (len raw) 0)
                (equal (at raw 0) 33)
                (>= (string-find raw "/" 0) 0)
-               (xa-builtin-type-name-p low))
+               (xa-prim-type-name-p low))
              (error (cat "Type error: invalid type parameter " (cat raw (cat " in " nstr)))))
             ((not (null (xa-sb-has-p low seen)))
              (error (cat "Type error: duplicate type parameter " (cat low (cat " in " nstr)))))
@@ -1382,7 +1426,7 @@
                   (error (cat "Type error: duplicate effect parameter " (cat raw (cat " in " nstr)))))
                  (t
                   (xa-parse-tparams-ord-loop (cdr ps) nstr seen_tp (xa-avl-put ename t seen_eff) (cons low acc))))))
-            ((xa-builtin-type-name-p low)
+            ((xa-prim-type-name-p low)
              (error (cat "Type error: invalid type parameter " (cat raw (cat " in " nstr)))))
             ((not (null (xa-sb-has-p low seen_tp)))
              (error (cat "Type error: duplicate type parameter " (cat low (cat " in " nstr)))))
@@ -1463,7 +1507,7 @@
                   (error (cat "Type error: duplicate effect parameter " (cat raw (cat " in " nstr)))))
                  (t
                   (xa-parse-fn-tparams-loop (cdr ps) nstr seen_tp (xa-avl-put ename t seen_eff) tp_acc (cons ename eff_acc))))))
-            ((xa-builtin-type-name-p low)
+            ((xa-prim-type-name-p low)
              (error (cat "Type error: invalid type parameter " (cat raw (cat " in " nstr)))))
             ((not (null (xa-sb-has-p low seen_tp)))
              (error (cat "Type error: duplicate type parameter " (cat low (cat " in " nstr)))))
@@ -1674,7 +1718,7 @@
                 ((and (null intarg) (xa-type-fbip-base-p (sub s 1 (len s))))
                  (xa-is-type-expr-loop rem stbl isstypes tpset allow_alltp strict))
                 (t nil)))
-             ((xa-builtin-type-name-p s)
+             ((xa-prim-type-name-in-p s stbl isstypes)
               (if (or (equal s "values")
                     (equal s "struct")
                     (equal s "data")
@@ -1792,7 +1836,7 @@
                 (t
                  (let ((_ub (xa-type-unique-base s)))
                    (xa-norm-type-validate-core rem stbl isstypes tpset allow_alltp partial pending)))))
-             ((xa-builtin-type-name-p s)
+             ((xa-prim-type-name-in-p s stbl isstypes)
               (cond
                 ((equal s "?")
                  (error "Type error: Type ? expects 1 type argument, got 0"))
@@ -1821,6 +1865,8 @@
                 (cond
                   ((and (not (null td)) (> (nth 1 td) 0))
                    (error (cat "Type error: Type " (cat s (cat " expects " (cat (str (nth 1 td)) (cat (if (equal (nth 1 td) 1) " type argument" " type arguments") ", got 0")))))))
+                  ((and (null td) intarg (xa-numeric-type-name-p s))
+                   (xa-norm-type-validate-core rem stbl isstypes tpset allow_alltp partial pending))
                   ((and (null td) intarg)
                    (if partial
                      (xa-norm-type-validate-core rem stbl isstypes tpset allow_alltp partial t)
@@ -1896,7 +1942,7 @@
                 (t (error (cat "Type error: invalid type expression " (str expr))))))
              ((null td)
               (cond
-                ((xa-builtin-type-name-p hs)
+                ((xa-prim-type-name-p hs)
                  (error (cat "Type error: Type " (cat hs (cat " expects 0 type arguments, got " (str got))))))
                 (partial
                  (xa-norm-type-validate-core (xa-push-targs-tag (reverse args) t rem) stbl isstypes tpset allow_alltp partial t))
@@ -2004,14 +2050,22 @@
       ((stringp typ)
        (cond
          ((equal typ "any") 0)
-         ((or (equal typ "i64") (equal typ "int") (equal typ "fixnum")) 1)
+         ((or (equal typ "i64") (equal typ "fixnum")) 1)
+         ((equal typ "int") "int")
+         ((or (equal typ "num") (equal typ "number")) "num")
          (t typ)))
       ((symbolp typ)
        (let ((s (string-downcase (str typ))))
-         (if (or (and (not (null tpset)) (not (null (xa-sb-has-p s tpset))))
-                 (and allow_alltp (xa-all-tparams-has-p s stbl isstypes)))
-           0
-           (xa-norm-sym-type s))))
+         (cond
+           ((or (and (not (null tpset)) (not (null (xa-sb-has-p s tpset))))
+              (and allow_alltp (xa-all-tparams-has-p s stbl isstypes)))
+            0)
+           ;; A declared `Num` struct, ADT or alias shadows the `num` primitive, exactly as it shadows it
+           ;; everywhere else a signature names it, so the declaration is consulted before the spelling.
+           ((and (xa-num-prim-name-p s)
+              (or (not (null (xa-lookup-tdecl-info s stbl isstypes))) (xa-tdecl-any-p s stbl)))
+            (cat "struct:" s))
+           (t (xa-norm-sym-type s)))))
       ((and (pairp typ) (symbolp (car typ)))
        (let* ((hs (string-downcase (str (car typ))))
               (td (xa-lookup-tdecl-info hs stbl isstypes)))
@@ -2038,7 +2092,9 @@
 (def xa-norm-sym-type (s)
   (cond
     ((or (equal s "any") (equal s "t") (equal s "nil")) 0)
-    ((or (equal s "i64") (equal s "int") (equal s "fixnum")) 1)
+    ((or (equal s "i64") (equal s "fixnum")) 1)
+    ((equal s "int") "int")
+    ((or (equal s "num") (equal s "number")) "num")
     ((or (equal s "f64") (equal s "float")) "f64")
     ((or (equal s "bool") (equal s "boolean")) "bool")
     ((or (equal s "str") (equal s "string")) "str")
@@ -2115,11 +2171,21 @@
        (or (equal t1 k2)
          (and (equal k2 "vec") (or (xa-typ-is-tup-p t1) (xa-typ-is-struct-p t1))))))))
 
+;; Exact-integer and numeric widening of the mono pass's descriptors: `i64 <: int <: num` and `f64 <: num`
+;; hold one way only, so a `num` or `int` actual never satisfies a narrower `i64`/`f64` slot and only a
+;; predicate refinement (`fixnump`, `integerp`, `f64p`) can recover the narrower type.
+(def xa-typ-num-widen-ok-p (t1 t2)
+  (cond
+    ((equal t2 "num") (or (equal t1 1) (equal t1 "int") (equal t1 "f64") (equal t1 "num")))
+    ((equal t2 "int") (or (equal t1 1) (equal t1 "int")))
+    (t nil)))
+
 ;; Gradual type compatibility predicate for non-optional base types: `any` matches all, structs/tuples match `vec`, and `list`/`pair` interoperate.
 (def xa-typ-compat-core-p (t1 t2)
   (cond
     ((or (equal t1 0) (equal t2 0)) t)
     ((equal t1 t2) t)
+    ((xa-typ-num-widen-ok-p t1 t2) t)
     ((or (xa-typ-is-vecn-p t1) (xa-typ-is-vecn-p t2)) (xa-typ-vecn-compat-p t1 t2))
     ((and (xa-typ-is-struct-p t1) (equal t2 "vec")) t)
     ((and (xa-typ-is-tup-p t1) (equal t2 "vec")) t)
@@ -2145,7 +2211,7 @@
   (cond
     ((or (equal t1 0) (equal t2 0)) t)
     ((and (equal t1 "nil") (xa-norm-or-desc-p t2)) (xa-typ-nil-ok-some-p (cdr t2)))
-    ((xa-norm-or-desc-p t2) (xa-typ-compat-some-p (cdr t2) t1))
+    ((xa-norm-or-desc-p t2) (xa-typ-compat-into-some-p (cdr t2) t1))
     ((xa-norm-or-desc-p t1) (xa-typ-compat-some-p (cdr t1) t2))
     ((and (pairp t2) (eq (car t2) 'opt))
      (or (equal t1 "nil") (xa-typ-compat-p t1 (cdr t2))))
@@ -2160,6 +2226,14 @@
        (if (xa-typ-is-opt-p t1) (xa-typ-opt-inner t1) t1)
        (if (xa-typ-is-opt-p t2) (xa-typ-opt-inner t2) t2)))
     (t (xa-typ-compat-core-p t1 t2))))
+
+;; Tests whether actual type `ta` is mono-compatible with some member of an expected union descriptor,
+;; keeping the widening direction (`i64` flows into `(or int str)`, `int` does not flow into `(or i64 str)`).
+(def xa-typ-compat-into-some-p (ms ta)
+  (cond
+    ((null ms) nil)
+    ((xa-typ-compat-p ta (car ms)) t)
+    (t (xa-typ-compat-into-some-p (cdr ms) ta))))
 
 ;; Tests whether any member of a union descriptor is mono-compatible with `tk`.
 (def xa-typ-compat-some-p (ms tk)
@@ -2299,7 +2373,7 @@
   (cond
     ((and (equal argc 3) (equal hname "bytes-span-eq")) "bool")
     ((equal argc 1)
-     (if (xa-str-in hname "null" "not" "pairp" "numberp" "stringp" "symbolp"
+     (if (xa-str-in hname "null" "not" "pairp" "numberp" "integerp" "fixnump" "stringp" "symbolp"
            "vecp" "pvecp" "mapp" "pidp" "slicep" "f64p" "i64-vecp" "f64-vecp" "f32-vecp"
            "i32-vecp" "u8-vecp" "strbufp" "functionp" "futurep" "unix-close" "ffi-ptr-null?" "shm-ring-close")
        "bool" 0))
@@ -8191,17 +8265,35 @@
       (xa-mod-check-no-slash-sym (car hdr) (cat "trait in module " mname))
       (error (cat "Trait error: expected (trait (Name a) (method ((x a) ...) -> R) ...) in module " mname)))))
 
+;; Recognizes a Wave-T11 default method entry of a trait body, `(def le ((x a) (y a)) -> bool ...)` (also
+;; spelled `defun`), whose member name is its second element and not its head. A trait method is always a
+;; member of the trait, so the private `def-` and `defun-local` heads are not default method entries and
+;; `xa-tr-chk-trait-entry` rejects a trait that uses one.
+(def xa-mod-trait-def-entry-p (m)
+  (and (pairp m) (symbolp (car m)) (not (null (car m)))
+       (xa-tr-trait-def-head-p (string-downcase (str (car m))))
+       (pairp (cdr m)) (symbolp (nth 1 m)) (not (null (nth 1 m)))))
+
 ;; Lowercase method names a module trait declares, each a member of the module callable as `m/<method>`; a
-;; malformed method is left for the trait validator to report.
+;; default method contributes its own name (`le`), never the `def` head that introduces it, so a defaulted
+;; method is exported, kept private and imported exactly as a declared one is. The `:super` clause and its
+;; operand name no method and are skipped; a malformed method is left for the trait validator to report.
 (def xa-mod-trait-method-names (ms mname acc)
-  (if (null (pairp ms))
-    (reverse acc)
-    (let* ((m (car ms))
-           (mh (if (pairp m) (car m) nil)))
-      (xa-mod-trait-method-names (cdr ms) mname
-        (if (and (symbolp mh) (not (null mh)))
-          (cons (xa-mod-check-no-slash-sym mh (cat "trait method in module " mname)) acc)
-          acc)))))
+  (cond
+    ((null (pairp ms)) (reverse acc))
+    ((xa-tr-super-kw-p (car ms))
+     (xa-mod-trait-method-names (if (pairp (cdr ms)) (cdr (cdr ms)) nil) mname acc))
+    (t
+     (let* ((m (car ms))
+            (_pv (xa-tr-chk-trait-entry m (cat "in module " mname)))
+            (mh (cond
+                  ((xa-mod-trait-def-entry-p m) (nth 1 m))
+                  ((pairp m) (car m))
+                  (t nil))))
+       (xa-mod-trait-method-names (cdr ms) mname
+         (if (and (symbolp mh) (not (null mh)))
+           (cons (xa-mod-check-no-slash-sym mh (cat "trait method in module " mname)) acc)
+           acc))))))
 
 ;; Registers a module trait and its methods in the module definition table, so they are qualified, exported,
 ;; kept private and imported exactly as the module's functions and types are.
@@ -10432,22 +10524,60 @@
       (cons (car rest) (cons nret wcap)))))
 
 ;; Qualifies one `(m ((x a) ...) -> R ...)` trait method declaration: its name becomes a member of the enclosing
-;; module and every type and contract expression is resolved in the module's scope.
+;; module and every type and contract expression is resolved in the module's scope. A Wave-T11 default method
+;; `(def le ((x a) (y a)) -> bool ...)` is qualified like an impl method, so the module prefix lands on the
+;; method name (`m/le`, a real exported member) and never on the `def` keyword that heads the entry.
 (def xa-mod-rw-trait-method (m curmod tpset env tdisp)
-  (if (null (and (pairp m) (symbolp (car m)) (not (null (car m))) (xa-proper-list-p m) (pairp (cdr m))))
-    m
-    (let* ((nm (xa-mod-rw-method-name (car m) curmod tdisp))
-           (env1 (xa-mod-env-with-tpset env tpset))
-           (pr (xa-mod-rw-params (nth 1 m) nil env1))
-           (nsig (xa-mod-rw-trait-msig (cdr (cdr m)) (nth 1 pr) env1)))
-      (cons nm (cons (nth 0 pr) nsig)))))
+  (cond
+    ((null (xa-tr-chk-trait-entry m tdisp)) m)
+    ((xa-mod-trait-def-entry-p m)
+     (xa-mod-rw-impl-method m curmod (xa-mod-env-with-tpset env tpset) tdisp))
+    ((null (and (pairp m) (symbolp (car m)) (not (null (car m))) (xa-proper-list-p m) (pairp (cdr m)))) m)
+    (t
+     (let* ((nm (xa-mod-rw-method-name (car m) curmod tdisp))
+            (env1 (xa-mod-env-with-tpset env tpset))
+            (pr (xa-mod-rw-params (nth 1 m) nil env1))
+            (nsig (xa-mod-rw-trait-msig (cdr (cdr m)) (nth 1 pr) env1)))
+       (cons nm (cons (nth 0 pr) nsig))))))
 
-;; Qualifies every method declaration of one trait.
+;; Qualifies every method declaration of one trait, parsing an optional `:super <spec>` clause rather than
+;; mistaking the keyword's spec for a method declaration. The spec's trait names resolve in the module's own
+;; scope, so `:super (Eq a)` written inside `(module m ...)` becomes `:super (m/Eq a)` and `:super (m1/Eq a)`
+;; keeps the one canonical identity of the imported trait; `((Eq a) (Show a))` resolves each entry. Neither the
+;; `:super` keyword nor any entry of its spec is ever qualified as a trait method.
 (def xa-mod-rw-trait-methods (ms curmod tpset env tdisp acc)
-  (if (null (pairp ms))
-    (reverse acc)
-    (xa-mod-rw-trait-methods (cdr ms) curmod tpset env tdisp
-      (cons (xa-mod-rw-trait-method (car ms) curmod tpset env tdisp) acc))))
+  (cond
+    ((null (pairp ms)) (reverse acc))
+    ((and (xa-tr-super-kw-p (car ms)) (pairp (cdr ms)))
+     (xa-mod-rw-trait-methods (cdr (cdr ms)) curmod tpset env tdisp
+       (cons (xa-mod-rw-super-spec (nth 1 ms) env) (cons (car ms) acc))))
+    (t
+     (xa-mod-rw-trait-methods (cdr ms) curmod tpset env tdisp
+       (cons (xa-mod-rw-trait-method (car ms) curmod tpset env tdisp) acc)))))
+
+;; Resolves the trait names of a `:super` clause spec in the module's scope. A single `(Eq a)` entry and the
+;; `((Eq a) (Show a))` list of several are told apart exactly as `xa-tr-split-super` tells them apart, by
+;; whether the spec's first element is the trait name or a nested entry; a malformed spec is left for the
+;; trait validator to report.
+(def xa-mod-rw-super-spec (spec env)
+  (cond
+    ((null (and (pairp spec) (xa-proper-list-p spec))) spec)
+    ((symbolp (car spec)) (xa-mod-rw-super-entry spec env))
+    (t (xa-mod-rw-super-list spec env nil))))
+
+;; Resolves each entry of a multi-supertrait `:super` spec.
+(def xa-mod-rw-super-list (es env acc)
+  (cond
+    ((null es) (reverse acc))
+    ((not (pairp es)) (xa-rev-prepend acc es))
+    (t (xa-mod-rw-super-list (cdr es) env (cons (xa-mod-rw-super-entry (car es) env) acc)))))
+
+;; Resolves one `(Super a)` entry of a `:super` clause: only the trait name is qualified, the declaring trait's
+;; own type parameter stays exactly as written.
+(def xa-mod-rw-super-entry (e env)
+  (if (and (pairp e) (xa-proper-list-p e) (symbolp (car e)) (not (null (car e))))
+    (cons (xa-mod-rw-sym (car e) nil nil env) (cdr e))
+    e))
 
 ;; Qualifies a `(trait (Name a) ...)` declaration written inside `(module m ...)`: the trait becomes `m/Name` and
 ;; each method `m/<method>`, the names an importer of `m` reaches them by, so a trait is exported, kept private
@@ -10490,11 +10620,17 @@
     (xa-mod-rw-impl-methods (cdr ds) curmod env tdisp
       (cons (xa-mod-rw-impl-method (car ds) curmod env tdisp) acc))))
 
-;; Qualifies an `(impl (Trait Type) ...)` declaration: the trait name resolves through the module's own
+;; Qualifies an `(impl ...)` declaration, concrete or parameterized. The two spellings are told apart by the
+;; one shared predicate Pass A uses (`xa-tr-pimpl-form-p`), so module flattening and trait lowering can never
+;; disagree about which shape a form has.
+(def xa-mod-rw-impl-form (f env)
+  (if (xa-tr-pimpl-form-p f) (xa-mod-rw-pimpl-form f env) (xa-mod-rw-cimpl-form f env)))
+
+;; Qualifies a concrete `(impl (Trait Type) ...)` declaration: the trait name resolves through the module's own
 ;; declarations and imports to the one canonical identity `m/Trait` (rejecting a trait module `m` keeps private),
 ;; and the target type through the same type scope every signature uses, so one `(trait, type)` pair names one
 ;; impl across the whole program wherever either side was declared.
-(def xa-mod-rw-impl-form (f env)
+(def xa-mod-rw-cimpl-form (f env)
   (let* ((curmod (nth 0 env))
          (hdr (if (pairp (cdr f)) (nth 1 f) nil))
          (_sh (if (and (xa-proper-list-p f) (pairp hdr) (xa-proper-list-p hdr) (symbolp (car hdr))
@@ -10506,6 +10642,49 @@
          (nty (xa-mod-rw-type (nth 1 hdr) nil env))
          (nds (xa-mod-rw-impl-methods (cdr (cdr f)) curmod env tdisp nil)))
     (cons (car f) (cons (list ntr nty) nds))))
+
+;; Qualifies a parameterized `(impl ((a Trait) ...) (Trait (C a ...)) (def method ...) ...)` declaration, the
+;; bare `(impl (a) ...)` spelling of an unconstrained parameter included. The impl's own type parameters are
+;; put in scope first, so they stay unqualified in the target type and in every method signature, while each
+;; constraint trait, the header trait and the target constructor resolve exactly as in a concrete impl. Before
+;; Wave-T11 this form fell into the concrete shape check and failed any program that declared a module.
+(def xa-mod-rw-pimpl-form (f env)
+  (let* ((curmod (nth 0 env))
+         (tpsraw (nth 1 f))
+         (hdr (nth 2 f))
+         (_sh (if (and (xa-proper-list-p f) (xa-proper-list-p tpsraw) (xa-proper-list-p hdr)
+                    (symbolp (car hdr)) (pairp (cdr hdr)) (null (cdr (cdr hdr))))
+                t
+                (error "Impl error: expected (impl ((a Trait) ...) (Trait (C a ...)) (def method ...) ...)")))
+         (tpset (xa-mod-pimpl-tp-set tpsraw (xa-nth-safe 11 env)))
+         (env1 (xa-mod-env-with-tpset env tpset))
+         (tdisp (string-downcase (str (car hdr))))
+         (ntps (xa-mod-rw-pimpl-tps tpsraw env nil))
+         (ntr (xa-mod-rw-sym (car hdr) nil nil env))
+         (nty (xa-mod-rw-type (nth 1 hdr) tpset env1))
+         (nds (xa-mod-rw-impl-methods (cdr (cdr (cdr f))) curmod env1 tdisp nil)))
+    (cons (car f) (cons ntps (cons (list ntr nty) nds)))))
+
+;; Collects the type-parameter names a parameterized impl declares, the bare `a` and the constrained
+;; `(a Trait ...)` spellings alike, onto the enclosing type-parameter scope.
+(def xa-mod-pimpl-tp-set (ps acc)
+  (if (null (pairp ps))
+    acc
+    (xa-mod-pimpl-tp-set (cdr ps)
+      (let ((p (car ps)))
+        (cond
+          ((and (symbolp p) (not (null p))) (xa-avl-put (string-downcase (str p)) t acc))
+          ((and (pairp p) (symbolp (car p)) (not (null (car p))))
+           (xa-avl-put (string-downcase (str (car p))) t acc))
+          (t acc))))))
+
+;; Resolves the trait names constraining each type parameter of a parameterized impl through the module's
+;; scope, leaving a bare or malformed parameter for the trait validator to report.
+(def xa-mod-rw-pimpl-tps (ps env acc)
+  (cond
+    ((null ps) (reverse acc))
+    ((not (pairp ps)) (xa-rev-prepend acc ps))
+    (t (xa-mod-rw-pimpl-tps (cdr ps) env (cons (xa-mod-rw-hdr-tcon (car ps) env) acc)))))
 
 ;; Explicit-stack Pass 2 of module expansion returning `(rewritten-forms . top-unqual)`: flattens `module` bodies,
 ;; processes `import`s, emits helper copies, and qualifies forms while preserving top-level unqualified imports.
@@ -11673,7 +11852,7 @@
                       (not (null (xa-sb-has-p low seen))))
                   nil
                   (xa-ta-valid-tparams-p (cdr tps) (xa-avl-put low t seen)))))
-             ((xa-builtin-type-name-p low) nil)
+             ((xa-prim-type-name-p low) nil)
              ((not (null (xa-sb-has-p low seen))) nil)
              (t (xa-ta-valid-tparams-p (cdr tps) (xa-avl-put low t seen))))))))))
 
@@ -11932,7 +12111,7 @@
        (let ((s (string-downcase (str etgt))))
          (cond
            ((and (> (len s) 0) (equal (at s 0) 33)) t)
-           ((xa-builtin-type-name-p s)
+           ((xa-prim-type-name-in-p s declstbl nil)
             (if (or (equal s "values") (equal s "struct") (equal s "data") (equal s "type")
                     (equal s "module") (equal s "import") (equal s "t") (equal s "nil") (equal s "_")
                     (equal s "?") (equal s "tuple"))

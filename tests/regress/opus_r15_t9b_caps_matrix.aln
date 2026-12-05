@@ -129,7 +129,7 @@
         (case-src
           (list "(def f ((x (or (Router !io) (Router !pure)))) -> i64 (dispatch x 41))"
                 "(def main () -> i64 !io (f (make-Router io-fn)))"))
-        (list "invariant type" dyn) modes)
+        (list "invariant type" "requires effect !io" dyn) modes)
       ;; CRITICAL-3: an `any` absorbed by an identity lambda's open parameter, then read back as `(Router !pure)`.
       (rejects-all-p src bin
         (case-src

@@ -1408,8 +1408,7 @@ func validNodes(p Protocol, i int64, n int64) bool {
 	if (i >= n) {
 		return true
 	} else {
-		return alAnd(
-			func() any {
+		return (alTruthy(func() any {
 				__xar_m := alAt(p, i)
 				if _, ok := __xar_m.(ProtocolEnd); ok {
 					return true
@@ -1439,11 +1438,8 @@ func validNodes(p Protocol, i int64, n int64) bool {
 					return alAnd(validIndex(l, n), func() any { return validIndex(r, n) })
 				}
 				return nil
-			}(),
-			func() any {
-				return validNodes(p, alWrap((i + 1)), n)
-			},
-		)
+			}()) &&
+			alTruthy(validNodes(p, alWrap((i + 1)), n)))
 	}
 }
 
@@ -1537,32 +1533,16 @@ func dualWork(a Protocol, b Protocol, todo []struct{ Head int64; Tail int64 }, s
 func protocolCompatibleP(a Protocol, b Protocol) bool {
 	na := alLen(a)
 	nb := alLen(b)
-	return alAnd(
-		(na > 0),
-		func() any {
-			return alAnd(
-				(nb > 0),
-				func() any {
-					return alAnd(
-						validNodes(a, 0, na),
-						func() any {
-							return alAnd(
-								validNodes(b, 0, nb),
-								func() any {
-									return dualWork(a, b, []any{alCons(0, 0)}, map[any]any{})
-								},
-							)
-						},
-					)
-				},
-			)
-		},
-	)
+	return ((na > 0) &&
+		(nb > 0) &&
+		alTruthy(validNodes(a, 0, na)) &&
+		alTruthy(validNodes(b, 0, nb)) &&
+		alTruthy(dualWork(a, b, []any{alCons(0, 0)}, map[any]any{})))
 }
 
 // Exact duals with positive credit capacity can step until end under credited
 // session lanes (session-spawn-bounded). This checks descriptors, not callbacks.
 func protocolDeadlockFreeP(a Protocol, b Protocol, capacity int64) bool {
-	return alAnd((capacity > 0), func() any { return protocolCompatibleP(a, b) })
+	return ((capacity > 0) && alTruthy(protocolCompatibleP(a, b)))
 }
 

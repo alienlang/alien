@@ -208,6 +208,25 @@
          (res/err-p (mp/mp-encode (i64-vec-make 1 int-tag)))
          (not (mp/mpopts-p (vec '__struct_exp.msgpack/mpopts 128 200000 67108864 1 1 0))))))
 
+;; Classifies every genuine variant, and reports 'invalid instead of raising for forged ADT vectors.
+(def- kinds? () -> bool
+  (let* ((int-tag (data-tag (val (mp/mp-int 1))))
+         (array-tag (data-tag (val (mp/mp-array nil))))
+         (time-tag (data-tag (val (mp/mp-timestamp 0 0)))))
+    (and (eq (mp/mp-kind (mp/mp-nil)) 'null) (eq (mp/mp-kind (mp/mp-bool t)) 'true)
+         (eq (mp/mp-kind (mp/mp-bool nil)) 'false) (eq (mp/mp-kind (val (mp/mp-int -5))) 'int)
+         (eq (mp/mp-kind (val (mp/mp-float 1.5))) 'float) (eq (mp/mp-kind (val (mp/mp-str "s"))) 'str)
+         (eq (mp/mp-kind (val (mp/mp-bin "b"))) 'bin) (eq (mp/mp-kind (val (mp/mp-array (list (mp/mp-nil))))) 'array)
+         (eq (mp/mp-kind (val (mp/mp-map nil))) 'map) (eq (mp/mp-kind (val (mp/mp-ext 3 "e"))) 'ext)
+         (eq (mp/mp-kind (val (mp/mp-timestamp 1 2))) 'timestamp)
+         (eq (mp/mp-kind (val (mp/mp-decode (wire (list 214 255 0 0 0 1))))) 'timestamp)
+         ;; Before the fix the first two raised "Match error: corrupted ADT arity" and the last two (fields no
+         ;; constructor accepts) were still classified as an int and a timestamp.
+         (eq (mp/mp-kind (as-mpval (vec int-tag))) 'invalid)
+         (eq (mp/mp-kind (as-mpval (vec array-tag 1))) 'invalid)
+         (eq (mp/mp-kind (as-mpval (vec int-tag "not a limb" 0))) 'invalid)
+         (eq (mp/mp-kind (as-mpval (vec time-tag 0 0 1000000000))) 'invalid))))
+
 ;; Checks stream boundaries, global item budgets, and reserved/truncated formats.
 (def- stream-and-limits? () -> bool
   (let* ((d (wire (list 192 146 194 195 0))) (tiny (mp/mp-opts 1 4 5)))
@@ -253,6 +272,7 @@
     ((not (maps?)) "FAIL maps")
     ((not (constructors?)) "FAIL constructors")
     ((not (opaque-values?)) "FAIL opaque value guards")
+    ((not (kinds?)) "FAIL mp-kind classification and forged values")
     ((not (stream-and-limits?)) "FAIL stream and budgets")
     ((not (json?)) "FAIL exp.json bridge")
     (t "ALL_TESTS_PASSED")))

@@ -1,0 +1,7 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T11 Core-H9: `num` may not be taken as a constrained generic's type parameter either, matching
+;; `alien-eval` and `alien-verify`.
+(trait (Ord a) (cmp ((x a) (y a)) -> i64))
+(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))
+(def (pick (num Ord)) ((x num) (y num)) -> i64 (cmp x y))
+(def main () -> i64 (pick 2 1))

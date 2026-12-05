@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 759 fns, 0 structs | 191 effectful]
+// [Alien pure view (ts) | 763 fns, 0 structs | 191 effectful]
 // effects: sys-exec=37, spawn=8, pmap=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -8414,8 +8414,9 @@ export function xalXifTraitCtrsP(cs: unknown): boolean {
 
 /**
  * Check the method list of a __xa_trait_meta record: each entry is
- * `("<Method>" (("<param>" <type>) ...) <ret> ("<eff>" ...) [((requires ...) (ensures ...) ...)])` with a declared
- * return type; the fifth slot carries the method's contracts to impls in sibling units.
+ * `("<Method>" (("<param>" <type>) ...) <ret> ("<eff>" ...) [((requires ...) (ensures ...) ...)] [<default-p>])`
+ * with a declared return type; the fifth slot carries the method's contracts to impls in sibling units and the
+ * optional Wave-T11 sixth slot marks a method the trait declares a default body for.
  */
 export function xalXifTraitMethodsP(ms: unknown): boolean {
   if ((ms === null)) {
@@ -8424,14 +8425,76 @@ export function xalXifTraitMethodsP(ms: unknown): boolean {
     const m = head(ms);
     if ((pairp(m) &&
       al_truthy(xalXifProperListP(m)) &&
-      ((xalListLen(m) === 4n) ||
-        ((xalListLen(m) === 5n) && pairp(nth(4n, m)) && al_truthy(xalXifTraitCtrsP(nth(4n, m))))) &&
+      al_truthy(xalXifTraitMethodShapeP(m)) &&
       stringp(nth(0n, m)) &&
       (al_len(nth(0n, m)) > 0n) &&
       al_truthy(xalXifTraitParamsP(nth(1n, m))) &&
       (!(nth(2n, m) === null)) &&
       al_truthy(xalXifStrListP(nth(3n, m))))) {
       return xalXifTraitMethodsP(tail(ms));
+    } else {
+      return null;
+    }
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Check the slot count and optional tail slots of one trait method entry: 4 bare slots, a 5th carrying the
+ * method's contract clauses, or a Wave-T11 6th marking a method the trait declares a default body for (whose
+ * contract slot may be empty).
+ */
+export function xalXifTraitMethodShapeP(m: unknown): boolean {
+  const n = xalListLen(m);
+  if ((n === 4n)) {
+    return true;
+  } else if ((n === 5n)) {
+    return (pairp(nth(4n, m)) ? xalXifTraitCtrsP(nth(4n, m)) : null);
+  } else if ((n === 6n)) {
+    return (
+      al_truthy(((nth(4n, m) === null) ? true : (pairp(nth(4n, m)) ? xalXifTraitCtrsP(nth(4n, m)) : null)))
+        ? (al_bool((nth(5n, m) === null)) || al_equal(nth(5n, m), true))
+        : null
+    );
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Check the optional Wave-T11 supertrait slot of a __xa_trait_meta record: a proper list of non-empty lowercased
+ * trait names, so `(trait (Ord a) :super (Eq a) ...)` publishes the supertraits an impl of `Ord` also owes.
+ */
+export function xalXifTraitSupersP(ss: unknown): boolean {
+  if ((ss === null)) {
+    return true;
+  } else if (pairp(ss)) {
+    if ((stringp(head(ss)) && (al_len(head(ss)) > 0n))) {
+      return xalXifTraitSupersP(tail(ss));
+    } else {
+      return null;
+    }
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Check the optional Wave-T11 constraint slot of a __xa_impl_meta record: a proper list of
+ * `("<tparam>" "<trait>" ...)` entries, the obligations a parameterized `(impl ((a Ord)) (Ord (list a)) ...)`
+ * places on its type arguments.
+ */
+export function xalXifImplConstraintsP(cs: unknown): boolean {
+  if ((cs === null)) {
+    return true;
+  } else if (pairp(cs)) {
+    const c = head(cs);
+    if ((pairp(c) &&
+      al_truthy(xalXifProperListP(c)) &&
+      (xalListLen(c) >= 2n) &&
+      al_truthy(xalXifStrListP(c)))) {
+      return xalXifImplConstraintsP(tail(cs));
     } else {
       return null;
     }
@@ -8578,22 +8641,38 @@ export function xalXifValidMetaP(m: string): boolean {
                               );
                             } else if (al_equal(h, "__xa_trait_meta")) {
                               return (
-                                (xalListLen(f) === 5n)
+                                (xalListLen(f) >= 5n)
                                   ? (
-                                    stringp(nth(1n, f))
+                                    (xalListLen(f) <= 6n)
                                       ? (
-                                        (al_len(nth(1n, f)) > 0n)
+                                        stringp(nth(1n, f))
                                           ? (
-                                            stringp(nth(2n, f))
+                                            (al_len(nth(1n, f)) > 0n)
                                               ? (
-                                                (al_len(nth(2n, f)) > 0n)
+                                                stringp(nth(2n, f))
                                                   ? (
-                                                    stringp(nth(3n, f))
+                                                    (al_len(nth(2n, f)) > 0n)
                                                       ? (
-                                                        (al_len(nth(3n, f)) > 0n)
+                                                        stringp(nth(3n, f))
                                                           ? (
-                                                            al_truthy(xalXifProperListP(nth(4n, f)))
-                                                              ? (pairp(nth(4n, f)) ? xalXifTraitMethodsP(nth(4n, f)) : null)
+                                                            (al_len(nth(3n, f)) > 0n)
+                                                              ? (
+                                                                al_truthy(xalXifProperListP(nth(4n, f)))
+                                                                  ? (
+                                                                    pairp(nth(4n, f))
+                                                                      ? (
+                                                                        al_truthy(xalXifTraitMethodsP(nth(4n, f)))
+                                                                          ? (
+                                                                            (xalListLen(f) === 5n)
+                                                                              ? true
+                                                                              : (al_truthy(xalXifProperListP(nth(5n, f))) ? xalXifTraitSupersP(nth(5n, f)) : null)
+                                                                          )
+                                                                          : null
+                                                                      )
+                                                                      : null
+                                                                  )
+                                                                  : null
+                                                              )
                                                               : null
                                                           )
                                                           : null
@@ -8612,18 +8691,34 @@ export function xalXifValidMetaP(m: string): boolean {
                               );
                             } else if (al_equal(h, "__xa_impl_meta")) {
                               return (
-                                (xalListLen(f) === 4n)
+                                (xalListLen(f) >= 4n)
                                   ? (
-                                    stringp(nth(1n, f))
+                                    (xalListLen(f) <= 5n)
                                       ? (
-                                        (al_len(nth(1n, f)) > 0n)
+                                        stringp(nth(1n, f))
                                           ? (
-                                            stringp(nth(2n, f))
+                                            (al_len(nth(1n, f)) > 0n)
                                               ? (
-                                                (al_len(nth(2n, f)) > 0n)
+                                                stringp(nth(2n, f))
                                                   ? (
-                                                    al_truthy(xalXifProperListP(nth(3n, f)))
-                                                      ? (pairp(nth(3n, f)) ? xalXifImplMethodsP(nth(3n, f)) : null)
+                                                    (al_len(nth(2n, f)) > 0n)
+                                                      ? (
+                                                        al_truthy(xalXifProperListP(nth(3n, f)))
+                                                          ? (
+                                                            pairp(nth(3n, f))
+                                                              ? (
+                                                                al_truthy(xalXifImplMethodsP(nth(3n, f)))
+                                                                  ? (
+                                                                    (xalListLen(f) === 4n)
+                                                                      ? true
+                                                                      : (al_truthy(xalXifProperListP(nth(4n, f))) ? xalXifImplConstraintsP(nth(4n, f)) : null)
+                                                                  )
+                                                                  : null
+                                                              )
+                                                              : null
+                                                          )
+                                                          : null
+                                                      )
                                                       : null
                                                   )
                                                   : null
@@ -13968,7 +14063,61 @@ export function xalRunSelfTestT9cTypes(): unknown {
     } else if (((!al_truthy(m2)) || al_equal(k1, k2))) {
       return "Self-test failed: xal-iface-header-key missed a trait method signature change";
     } else {
+      return xalRunSelfTestT11Types();
+    }
+  }
+}
+
+/**
+ * Verify Wave-T11 linking support: `int`/`num` primitive types survive an XIF1 stub round trip, a
+ * `__xa_trait_meta` may carry the `:super` supertrait slot and a default-method marker on a method entry, a
+ * `__xa_impl_meta` may carry the constraint slot of a parameterized `(impl ((a Ord)) (Ord (list a)) ...)`, and
+ * XSG8 scanning keeps both an impl method clause and a trait's default method out of the top-level table.
+ */
+export function xalRunSelfTestT11Types(): unknown {
+  const stubInt = "(def t11-f ((x int) (y num)) -> int nil)";
+  const stubIntOr = "(def t11-g ((x (or int str)) (y (? num))) -> (or int f64) nil)";
+  const metaSuper = ("(__xa_trait_meta \"ord\" \"Ord\" \"a\" " + "((\"cmp\" ((\"x\" a) (\"y\" a)) int nil) " + "(\"lt\" ((\"x\" a) (\"y\" a)) bool nil nil t)) (\"eq\"))");
+  const metaSuperBad = ("(__xa_trait_meta \"ord\" \"Ord\" \"a\" " + "((\"cmp\" ((\"x\" a) (\"y\" a)) int nil)) (5))");
+  const metaSuperDotted = ("(__xa_trait_meta \"ord\" \"Ord\" \"a\" " + "((\"cmp\" ((\"x\" a) (\"y\" a)) int nil)) . \"eq\")");
+  const metaImplCon = ("(__xa_impl_meta \"ord\" \"list\" " + "((\"cmp\" \"__xat_impl_ord_list_cmp\")) ((\"a\" \"ord\")))");
+  const metaImplConBad = ("(__xa_impl_meta \"ord\" \"list\" " + "((\"cmp\" \"__xat_impl_ord_list_cmp\")) ((\"a\")))");
+  const metaMethodOver = ("(__xa_trait_meta \"ord\" \"Ord\" \"a\" " + "((\"cmp\" ((\"x\" a) (\"y\" a)) int nil nil t 9)))");
+  const srcT11 = ("(trait (Ord a) :super (Eq a)\n" + "  (cmp ((x a) (y a)) -> int)\n" + "  (def lt ((x a) (y a)) -> bool (fx< (cmp x y) 0)))\n" + "(impl (Ord int) (def cmp ((x int) (y int)) -> int (fx- x y)))\n" + "(impl ((a Ord)) (Ord (list a))\n" + "  (def cmp ((x (list a)) (y (list a))) -> int 0))\n" + "(def (t11-max (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))\n");
+  const sigT11 = xalScanSigs(srcT11);
+  const dfT11 = al_at(sigT11, 0n);
+  const xifT11 = ("XIF1\nT ord eq cmp lt t11-max\n" + "M " + metaSuper + "\n" + "M " + metaImplCon + "\n" + "S t11-f 2 " + stubInt + "\n");
+  const [rec, perr] = xalXifParse(xifT11);
+  if (al_truthy(perr)) {
+    return ("Self-test failed: T11 interface parse: " + perr);
+  } else if ((!(al_truthy(xalXifValidStubP("t11-f", stubInt)) &&
+    al_truthy(xalXifValidStubP("t11-g", stubIntOr))))) {
+    return "Self-test failed: XIF1 rejected an int/num stub";
+  } else if ((!al_truthy(xalXifValidMetaP(metaSuper)))) {
+    return "Self-test failed: XIF1 rejected a T11 trait meta with a :super slot or a default-method marker";
+  } else if ((!al_truthy(xalXifValidMetaP(metaImplCon)))) {
+    return "Self-test failed: XIF1 rejected a T11 parameterized impl meta";
+  } else if ((al_truthy(xalXifValidMetaP(metaSuperBad)) ||
+    al_truthy(xalXifValidMetaP(metaSuperDotted)) ||
+    al_truthy(xalXifValidMetaP(metaImplConBad)) ||
+    al_truthy(xalXifValidMetaP(metaMethodOver)))) {
+    return "Self-test failed: XIF1 accepted a malformed T11 trait/impl meta";
+  } else if ((!((xalListLen(al_at(rec, 2n)) === 1n) &&
+    al_equal(al_at(head(al_at(rec, 2n)), 0n), "t11-f") &&
+    al_equal(al_at(head(al_at(rec, 2n)), 2n), stubInt)))) {
+    return "Self-test failed: XIF1 did not round-trip an int/num stub";
+  } else if ((!(al_map_get_or(dfT11, "t11-max", -1n) === 2n))) {
+    return "Self-test failed: XSG8 sig scan miscounted a T11 trait-constrained generic def";
+  } else if (dfT11.has("cmp")) {
+    return "Self-test failed: XSG8 sig scan exported a T11 impl method clause as a top-level definition";
+  } else if (dfT11.has("lt")) {
+    return "Self-test failed: XSG8 sig scan exported a trait default method as a top-level definition";
+  } else {
+    const [k3, m3] = xalIfaceHeaderKey(srcT11, "c3");
+    if (al_truthy(m3)) {
       return null;
+    } else {
+      return "Self-test failed: xal-iface-header-key treated a T11 trait unit as interface-free";
     }
   }
 }

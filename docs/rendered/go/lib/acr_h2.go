@@ -3041,7 +3041,7 @@ func hdrNameOk(name string) bool {
 	if (n == 0) {
 		return nil
 	} else if (alAt(name, 0) == 58) {
-		return alAnd((n > 1), func() any { return hdrNameOkLoop(name, 1, n) })
+		return ((n > 1) && alTruthy(hdrNameOkLoop(name, 1, n)))
 	} else {
 		return hdrNameOkLoop(name, 0, n)
 	}
@@ -3075,17 +3075,9 @@ func hdrValueOk(v string) bool {
 	if (n == 0) {
 		return true
 	} else {
-		return alAnd(
-			(!(alTruthy(hdrWsP(alAt(v, 0))))),
-			func() any {
-				return alAnd(
-					(!(alTruthy(hdrWsP(alAt(v, alWrap((n - 1))))))),
-					func() any {
-						return hdrValueOkLoop(v, 0, n)
-					},
-				)
-			},
-		)
+		return ((!(alTruthy(hdrWsP(alAt(v, 0))))) &&
+			(!(alTruthy(hdrWsP(alAt(v, alWrap((n - 1))))))) &&
+			alTruthy(hdrValueOkLoop(v, 0, n)))
 	}
 }
 

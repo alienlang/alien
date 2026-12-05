@@ -1988,33 +1988,15 @@ func nodeGroup(groups map[int64]int64, id int64) int64 {
 // Return true when a node id is in range and currently alive.
 // local
 func routerAliveP(rs RaftRouterSt, id int64) bool {
-	return alAnd(
-		(id >= 0),
-		func() any {
-			return alAnd(
-				(id < raftrouterstN(rs)),
-				func() any {
-					return alMapGetOr(raftrouterstAlive(rs), id, nil)
-				},
-			)
-		},
-	)
+	return ((id >= 0) && (id < raftrouterstN(rs)) && alTruthy(alMapGetOr(raftrouterstAlive(rs), id, nil)))
 }
 
 // Return true when two live nodes share a partition component.
 // local
 func routerLinkP(rs RaftRouterSt, a int64, b int64) bool {
-	return alAnd(
-		routerAliveP(rs, a),
-		func() any {
-			return alAnd(
-				routerAliveP(rs, b),
-				func() any {
-					return (nodeGroup(raftrouterstGroups(rs), a) == nodeGroup(raftrouterstGroups(rs), b))
-				},
-			)
-		},
-	)
+	return (alTruthy(routerAliveP(rs, a)) &&
+		alTruthy(routerAliveP(rs, b)) &&
+		(nodeGroup(raftrouterstGroups(rs), a) == nodeGroup(raftrouterstGroups(rs), b)))
 }
 
 // Count live nodes carrying one partition label.

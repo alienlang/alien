@@ -1,6 +1,6 @@
 ;;; tests/multi_target/android/acr_lib.aln -- Android --acr --lib fixture behind acr_lib_host.c: a pure export and an
-;;; export that spawns green actors from the host thread. Once ACR threads started, alien_lib_shutdown fails closed with
-;;; -1 (EBUSY: the detached scheduler / reactor pthreads live for the process, so the host must not dlclose).
+;;; export that spawns green actors from the host thread. alien_lib_shutdown then stops and joins the joinable ACR
+;;; scheduler / reactor pthreads and frees the ACR memory (0), so the host may dlclose the library.
 
 ;; Pure export body.
 (def al-twice ((n i64)) -> i64 (fx* n 2))

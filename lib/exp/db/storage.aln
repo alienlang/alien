@@ -1,0 +1,248 @@
+;;; lib/exp/db/storage.aln -- Thin durable embedded file storage shell (Tier 0 memory + Tier 1 WAL)
+;;; Effects: !fs !fs-ro !try. Implements manifest-selected immutable epoch-paired ckpt.<E>/wal.<E>
+;;; files, post-torn-tail automatic epoch rollover E -> E+1, uncertain-write fencing, and auto-ckpt.
+
+(module exp.db.storage
+  (export
+    DurabilityMode DurableMemory DurableWalBuffered
+    DiskDb make-diskdb diskdb-p diskdb-dir diskdb-mode diskdb-epoch diskdb-wal-bytes
+    diskdb-ckpt-thresh diskdb-engine diskdb-crc-tbl diskdb-snap diskdb-fenced-p
+    DiskTxnOut DiskTxnOk DiskTxnErr
+    disk-db-create disk-db-open disk-db-exec-txn disk-db-exec-txn-checked disk-db-checkpoint disk-db-close)
+
+  (import result :as res)
+  (import exp.db.types :as dbt)
+  (import exp.db.store :as st)
+  (import exp.db.wal :as wal)
+
+  ;; Explicit durability tier (Tier 2 wal-sync lands in Phase 1 with kernel fdatasync/io_uring).
+  (data DurabilityMode
+    (DurableMemory)
+    (DurableWalBuffered))
+
+  ;; Live embedded database handle combining host directory metadata with pure DbEngine state and cached CRC32C table.
+  (struct DiskDb
+    (dir str)
+    (mode DurabilityMode)
+    (epoch i64)
+    (wal-bytes i64)
+    (ckpt-thresh i64)
+    (engine st/DbEngine)
+    (crc-tbl i64-vec))
+
+  ;; Outcome of a durable transaction always returning the updated (possibly FENCED) DiskDb handle.
+  (data (DiskTxnOut a)
+    (DiskTxnOk (db DiskDb) (val a))
+    (DiskTxnErr (db DiskDb) (err dbt/DbErr)))
+
+  ;; Return the current committed immutable DbSnap from handle ddb.
+  (def diskdb-snap ((ddb DiskDb)) -> st/DbSnap
+    (st/dbengine-snap (diskdb-engine ddb)))
+
+  ;; Return t iff the embedded writer handle has been fenced after an uncertain I/O error.
+  (def diskdb-fenced-p ((ddb DiskDb)) -> bool
+    (st/dbengine-fenced (diskdb-engine ddb)))
+
+  ;; Build a joined file path inside directory dir.
+  (def- pjoin ((dir str) (name str)) -> str (cat dir "/" name))
+
+  ;; Build epoch-named checkpoint path.
+  (def- ckpt-path ((dir str) (ep i64)) -> str (pjoin dir (cat "ckpt." (str ep) ".adbc")))
+
+  ;; Build epoch-named WAL path.
+  (def- wal-path ((dir str) (ep i64)) -> str (pjoin dir (cat "wal." (str ep) ".adbw")))
+
+  ;; Perform a checked file write wrapped in xa-try, surfacing I/O failures as DbErrIo.
+  (def- safe-write ((path str) (data str)) -> (res/Result bool dbt/DbErr) (!fs !try)
+    (match (res/from-try (xa-try (lambda () -> bool (bytes-write-file data path 420))))
+      ((res/Ok _) (res/Ok t))
+      ((res/Err msg) (res/Err (dbt/DbErrIo (cat "write failed: " path ": " msg))))))
+
+  ;; Perform a checked file append wrapped in xa-try, surfacing failures as DbErrUncertainWrite.
+  (def- safe-append ((path str) (data str)) -> (res/Result bool dbt/DbErr) (!fs !try)
+    (match (res/from-try (xa-try (lambda () -> bool (append-file path data))))
+      ((res/Ok _) (res/Ok t))
+      ((res/Err msg) (res/Err (dbt/DbErrUncertainWrite (cat "append uncertain: " path ": " msg))))))
+
+  ;; Perform a checked file read wrapped in xa-try.
+  (def- safe-read ((path str)) -> (res/Result str dbt/DbErr) (!fs-ro !try)
+    (match (res/from-try (xa-try (lambda () -> str (read-file path))))
+      ((res/Ok s) (res/Ok s))
+      ((res/Err msg) (res/Err (dbt/DbErrIo (cat "read failed: " path ": " msg))))))
+
+  ;; Perform a checked atomic rename wrapped in xa-try.
+  (def- safe-rename ((src str) (dst str)) -> (res/Result bool dbt/DbErr) (!fs !try)
+    (match (res/from-try (xa-try (lambda () -> bool (sys-rename src dst))))
+      ((res/Ok _) (res/Ok t))
+      ((res/Err msg) (res/Err (dbt/DbErrUncertainWrite (cat "rename uncertain: " dst ": " msg))))))
+
+  ;; Best-effort unlink of an obsolete epoch file (ignored if already absent).
+  (def- try-unlink ((path str)) -> bool (!fs !try)
+    (let ((_ (xa-try (lambda () (sys-unlink path))))) t))
+
+  ;; Ensure directory exists (idempotent).
+  (def- ensure-dir ((dir str)) -> bool (!fs !try)
+    (let ((_ (xa-try (lambda () (sys-mkdir dir))))) t))
+
+  ;; Fence the engine writer after an uncertain I/O error until explicit recovery resolves state.
+  (def- fence-engine ((eng st/DbEngine)) -> st/DbEngine
+    (st/make-dbengine (st/dbengine-snap eng) (st/dbengine-history eng) (st/dbengine-min-retained-tx eng)
+                      (st/dbengine-leases eng) (st/dbengine-next-lease-id eng) t (st/dbengine-max-mem-rows eng)))
+
+  ;; Create a brand-new database at dir (fails closed if MANIFEST already exists in dir).
+  (def disk-db-create ((dir str) (db-uuid str) (mode DurabilityMode) (max-rows i64) (ckpt-thresh i64))
+      -> (res/Result DiskDb dbt/DbErr) (!fs !fs-ro !try)
+    (let ((eng0 (st/db-empty-engine db-uuid max-rows))
+          (ctbl (dbt/crc32c-make-table)))
+      (match mode
+        (DurableMemory (res/Ok (make-diskdb dir mode 1 0 ckpt-thresh eng0 ctbl)))
+        (DurableWalBuffered
+         (let ((exists (xa-try (lambda () (sys-stat (pjoin dir "MANIFEST"))))))
+           (if (and (vecp exists) (eq (vec-ref exists 0) 'ok) (not (null (vec-ref exists 1))))
+             (res/Err (dbt/DbErrConflict (cat "database already exists at: " dir)))
+             (let ((_ (ensure-dir dir))
+                   (snap0 (st/dbengine-snap eng0))
+                   (m1 (wal/make-manifest db-uuid 1 0 0)))
+               (match (wal/ckpt-encode snap0 1)
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok ck-bs)
+                  (match (wal/wal-header-encode db-uuid 1)
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok wh-bs)
+                     (match (wal/manifest-encode m1)
+                       ((res/Err e) (res/Err e))
+                       ((res/Ok m-bs)
+                        (match (safe-write (ckpt-path dir 1) ck-bs)
+                          ((res/Err e) (res/Err e))
+                          ((res/Ok _)
+                           (match (safe-write (wal-path dir 1) wh-bs)
+                             ((res/Err e) (res/Err e))
+                             ((res/Ok _)
+                              (match (safe-write (pjoin dir "MANIFEST.tmp") m-bs)
+                                ((res/Err e) (res/Err e))
+                                ((res/Ok _)
+                                 (match (safe-rename (pjoin dir "MANIFEST.tmp") (pjoin dir "MANIFEST"))
+                                   ((res/Err e) (res/Err e))
+                                   ((res/Ok _)
+                                    (let ((_lk (safe-write (pjoin dir "LOCK") db-uuid)))
+                                      (res/Ok (make-diskdb dir mode 1 36 ckpt-thresh eng0 ctbl))))))))))))))))))))))))
+
+  ;; Execute crash-safe checkpoint + epoch handover E -> E+1 on host filesystem.
+  (def disk-db-checkpoint ((ddb DiskDb)) -> (res/Result DiskDb dbt/DbErr) (!fs !try)
+    (match (diskdb-mode ddb)
+      (DurableMemory (res/Ok ddb))
+      (DurableWalBuffered
+       (let* ((dir (diskdb-dir ddb))
+              (old-ep (diskdb-epoch ddb))
+              (new-ep (fx+ old-ep 1))
+              (snap (diskdb-snap ddb))
+              (m2 (wal/make-manifest (st/dbsnap-db-uuid snap) new-ep
+                                     (st/dbsnap-lsn snap) (st/dbsnap-tx-id snap))))
+         (match (wal/ckpt-encode snap new-ep)
+           ((res/Err e) (res/Err e))
+           ((res/Ok ck-bs)
+            (match (wal/wal-header-encode (st/dbsnap-db-uuid snap) new-ep)
+              ((res/Err e) (res/Err e))
+              ((res/Ok wh-bs)
+               (match (wal/manifest-encode m2)
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok m-bs)
+                  (match (safe-write (ckpt-path dir new-ep) ck-bs)
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok _)
+                     (match (safe-write (wal-path dir new-ep) wh-bs)
+                       ((res/Err e) (res/Err e))
+                       ((res/Ok _)
+                        (match (safe-write (pjoin dir "MANIFEST.tmp") m-bs)
+                          ((res/Err e) (res/Err e))
+                          ((res/Ok _)
+                           (match (safe-rename (pjoin dir "MANIFEST.tmp") (pjoin dir "MANIFEST"))
+                             ((res/Err e) (res/Err e))
+                             ((res/Ok _)
+                              (let ((_1 (try-unlink (ckpt-path dir old-ep)))
+                                    (_2 (try-unlink (wal-path dir old-ep))))
+                                (res/Ok (make-diskdb dir (DurableWalBuffered) new-ep 36
+                                                     (diskdb-ckpt-thresh ddb) (diskdb-engine ddb)
+                                                     (diskdb-crc-tbl ddb))))))))))))))))))))))
+
+  ;; Open and recover an existing Tier 1 database, auto-rolling epoch E -> E+1 if a torn tail was discarded.
+  (def disk-db-open ((dir str) (max-rows i64) (ckpt-thresh i64)) -> (res/Result DiskDb dbt/DbErr) (!fs !fs-ro !try)
+    (match (safe-read (pjoin dir "MANIFEST"))
+      ((res/Err e) (res/Err e))
+      ((res/Ok m-bs)
+       (match (wal/manifest-decode m-bs)
+         ((res/Err e) (res/Err e))
+         ((res/Ok m)
+          (let ((ep (wal/manifest-epoch m)))
+            (match (safe-read (ckpt-path dir ep))
+              ((res/Err e) (res/Err e))
+              ((res/Ok ck-bs)
+               (match (wal/ckpt-decode ck-bs m)
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok ck-snap)
+                  (match (safe-read (wal-path dir ep))
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok w-bs)
+                     (match (wal/wal-replay ck-snap ep w-bs)
+                       ((res/Err e) (res/Err e))
+                       ((res/Ok rec)
+                        (let* ((rsnap (wal/walrecovery-snap rec))
+                               (eng (st/make-dbengine rsnap nil (st/dbsnap-tx-id rsnap) (map) 1 nil max-rows))
+                               (ddb (make-diskdb dir (DurableWalBuffered) ep (wal/walrecovery-last-valid-off rec)
+                                                 ckpt-thresh eng (dbt/crc32c-make-table)))
+                               (_lk (safe-write (pjoin dir "LOCK") (wal/manifest-db-uuid m))))
+                          (if (wal/walrecovery-needs-rollover rec)
+                            (disk-db-checkpoint ddb)
+                            (res/Ok ddb)))))))))))))))))
+
+  ;; Execute a pure transaction always returning updated (possibly FENCED) DiskDb handle; keeps WAL-committed state on auto-ckpt error.
+  (def (disk-db-exec-txn-checked a) ((ddb DiskDb) (body (fn (st/DbTxn) (res/Result (pair st/DbTxn a) dbt/DbErr))))
+      -> (DiskTxnOut a) (!fs !try)
+    (let ((eng0 (diskdb-engine ddb))
+          (snap-before (diskdb-snap ddb)))
+      (match (st/db-exec-txn eng0 body)
+        ((res/Err e) (DiskTxnErr ddb e))
+        ((res/Ok tup)
+         (let ((eng1 (vec-ref tup 0))
+               (ret (vec-ref tup 1))
+               (ops (vec-ref tup 2)))
+           (match (diskdb-mode ddb)
+             (DurableMemory
+              (DiskTxnOk (make-diskdb (diskdb-dir ddb) (DurableMemory) (diskdb-epoch ddb) 0
+                                      (diskdb-ckpt-thresh ddb) eng1 (diskdb-crc-tbl ddb))
+                         ret))
+             (DurableWalBuffered
+              (let ((flsn (fx+ (st/dbsnap-lsn snap-before) 1))
+                    (txid (fx+ (st/dbsnap-tx-id snap-before) 1)))
+                (match (wal/wal-encode-txn-with-table (diskdb-crc-tbl ddb) snap-before flsn txid ops)
+                  ((res/Err e) (DiskTxnErr ddb e))
+                  ((res/Ok fbs)
+                   (match (safe-append (wal-path (diskdb-dir ddb) (diskdb-epoch ddb)) fbs)
+                     ((res/Err e)
+                      (DiskTxnErr (make-diskdb (diskdb-dir ddb) (DurableWalBuffered) (diskdb-epoch ddb)
+                                               (diskdb-wal-bytes ddb) (diskdb-ckpt-thresh ddb)
+                                               (fence-engine eng0) (diskdb-crc-tbl ddb))
+                                  e))
+                     ((res/Ok _)
+                      (let* ((wlen (fx+ (diskdb-wal-bytes ddb) (len fbs)))
+                             (ddb1 (make-diskdb (diskdb-dir ddb) (DurableWalBuffered) (diskdb-epoch ddb)
+                                                wlen (diskdb-ckpt-thresh ddb) eng1 (diskdb-crc-tbl ddb))))
+                        (if (and (fx> (diskdb-ckpt-thresh ddb) 0) (fx>= wlen (diskdb-ckpt-thresh ddb)))
+                          (match (disk-db-checkpoint ddb1)
+                            ((res/Err _) (DiskTxnOk ddb1 ret))
+                            ((res/Ok ddb2) (DiskTxnOk ddb2 ret)))
+                          (DiskTxnOk ddb1 ret)))))))))))))))
+
+  ;; Convenience wrapper returning Result (pair DiskDb a) DbErr over disk-db-exec-txn-checked.
+  (def (disk-db-exec-txn a) ((ddb DiskDb) (body (fn (st/DbTxn) (res/Result (pair st/DbTxn a) dbt/DbErr))))
+      -> (res/Result (pair DiskDb a) dbt/DbErr) (!fs !try)
+    (match (disk-db-exec-txn-checked ddb body)
+      ((DiskTxnOk db2 v) (res/Ok (cons db2 v)))
+      ((DiskTxnErr _ e) (res/Err e))))
+
+  ;; Cleanly close a database handle, removing the advisory LOCK file.
+  (def disk-db-close ((ddb DiskDb)) -> bool (!fs !try)
+    (match (diskdb-mode ddb)
+      (DurableMemory t)
+      (DurableWalBuffered (try-unlink (pjoin (diskdb-dir ddb) "LOCK")))))
+)

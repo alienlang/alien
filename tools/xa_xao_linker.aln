@@ -5768,21 +5768,58 @@
     (t nil)))
 
 ;; Check the method list of a __xa_trait_meta record: each entry is
-;; `("<Method>" (("<param>" <type>) ...) <ret> ("<eff>" ...) [((requires ...) (ensures ...) ...)])` with a declared
-;; return type; the fifth slot carries the method's contracts to impls in sibling units.
+;; `("<Method>" (("<param>" <type>) ...) <ret> ("<eff>" ...) [((requires ...) (ensures ...) ...)] [<default-p>])`
+;; with a declared return type; the fifth slot carries the method's contracts to impls in sibling units and the
+;; optional Wave-T11 sixth slot marks a method the trait declares a default body for.
 (def xal-xif-trait-methods-p (ms) -> bool
   (cond
     ((null ms) t)
     ((pairp ms)
      (let ((m (car ms)))
        (if (and (pairp m) (xal-xif-proper-list-p m)
-                (or (fx= (xal-list-len m) 4)
-                    (and (fx= (xal-list-len m) 5) (pairp (nth 4 m)) (xal-xif-trait-ctrs-p (nth 4 m))))
+                (xal-xif-trait-method-shape-p m)
                 (stringp (nth 0 m)) (fx> (len (nth 0 m)) 0)
                 (xal-xif-trait-params-p (nth 1 m))
                 (not (null (nth 2 m)))
                 (xal-xif-str-list-p (nth 3 m)))
          (xal-xif-trait-methods-p (cdr ms))
+         nil)))
+    (t nil)))
+
+;; Check the slot count and optional tail slots of one trait method entry: 4 bare slots, a 5th carrying the
+;; method's contract clauses, or a Wave-T11 6th marking a method the trait declares a default body for (whose
+;; contract slot may be empty).
+(def xal-xif-trait-method-shape-p (m) -> bool
+  (let ((n (xal-list-len m)))
+    (cond
+      ((fx= n 4) t)
+      ((fx= n 5) (and (pairp (nth 4 m)) (xal-xif-trait-ctrs-p (nth 4 m))))
+      ((fx= n 6)
+       (and (or (null (nth 4 m)) (and (pairp (nth 4 m)) (xal-xif-trait-ctrs-p (nth 4 m))))
+            (or (null (nth 5 m)) (equal (nth 5 m) t))))
+      (t nil))))
+
+;; Check the optional Wave-T11 supertrait slot of a __xa_trait_meta record: a proper list of non-empty lowercased
+;; trait names, so `(trait (Ord a) :super (Eq a) ...)` publishes the supertraits an impl of `Ord` also owes.
+(def xal-xif-trait-supers-p (ss) -> bool
+  (cond
+    ((null ss) t)
+    ((pairp ss)
+     (if (and (stringp (car ss)) (fx> (len (car ss)) 0))
+       (xal-xif-trait-supers-p (cdr ss))
+       nil))
+    (t nil)))
+
+;; Check the optional Wave-T11 constraint slot of a __xa_impl_meta record: a proper list of
+;; `("<tparam>" "<trait>" ...)` entries, the obligations a parameterized `(impl ((a Ord)) (Ord (list a)) ...)`
+;; places on its type arguments.
+(def xal-xif-impl-constraints-p (cs) -> bool
+  (cond
+    ((null cs) t)
+    ((pairp cs)
+     (let ((c (car cs)))
+       (if (and (pairp c) (xal-xif-proper-list-p c) (fx>= (xal-list-len c) 2) (xal-xif-str-list-p c))
+         (xal-xif-impl-constraints-p (cdr cs))
          nil)))
     (t nil)))
 
@@ -5837,20 +5874,26 @@
                               (xal-xif-str-list-p (nth 3 f))
                               (fx= (xal-list-len (nth 3 f)) (nth 2 f))))
                         ((equal h "__xa_trait_meta")
-                         (and (fx= (xal-list-len f) 5)
+                         (and (fx>= (xal-list-len f) 5) (fx<= (xal-list-len f) 6)
                               (stringp (nth 1 f)) (fx> (len (nth 1 f)) 0)
                               (stringp (nth 2 f)) (fx> (len (nth 2 f)) 0)
                               (stringp (nth 3 f)) (fx> (len (nth 3 f)) 0)
                               (xal-xif-proper-list-p (nth 4 f))
                               (pairp (nth 4 f))
-                              (xal-xif-trait-methods-p (nth 4 f))))
+                              (xal-xif-trait-methods-p (nth 4 f))
+                              (or (fx= (xal-list-len f) 5)
+                                  (and (xal-xif-proper-list-p (nth 5 f))
+                                       (xal-xif-trait-supers-p (nth 5 f))))))
                         ((equal h "__xa_impl_meta")
-                         (and (fx= (xal-list-len f) 4)
+                         (and (fx>= (xal-list-len f) 4) (fx<= (xal-list-len f) 5)
                               (stringp (nth 1 f)) (fx> (len (nth 1 f)) 0)
                               (stringp (nth 2 f)) (fx> (len (nth 2 f)) 0)
                               (xal-xif-proper-list-p (nth 3 f))
                               (pairp (nth 3 f))
-                              (xal-xif-impl-methods-p (nth 3 f))))
+                              (xal-xif-impl-methods-p (nth 3 f))
+                              (or (fx= (xal-list-len f) 4)
+                                  (and (xal-xif-proper-list-p (nth 4 f))
+                                       (xal-xif-impl-constraints-p (nth 4 f))))))
                         ((equal h "__xa_mod_meta")
                          (and (fx= (xal-list-len f) 6)
                               (stringp (nth 1 f)) (fx> (len (nth 1 f)) 0)
@@ -9680,7 +9723,69 @@
                 "Self-test failed: xal-iface-header-key treated a (trait ...) unit as interface-free")
                ((or (not m2) (equal k1 k2))
                 "Self-test failed: xal-iface-header-key missed a trait method signature change")
-               (t nil)))))))))
+               (t (xal-run-self-test-t11-types))))))))))
+
+;; Verify Wave-T11 linking support: `int`/`num` primitive types survive an XIF1 stub round trip, a
+;; `__xa_trait_meta` may carry the `:super` supertrait slot and a default-method marker on a method entry, a
+;; `__xa_impl_meta` may carry the constraint slot of a parameterized `(impl ((a Ord)) (Ord (list a)) ...)`, and
+;; XSG8 scanning keeps both an impl method clause and a trait's default method out of the top-level table.
+(def xal-run-self-test-t11-types ()
+  (let* ((stub-int "(def t11-f ((x int) (y num)) -> int nil)")
+         (stub-int-or "(def t11-g ((x (or int str)) (y (? num))) -> (or int f64) nil)")
+         (meta-super (cat "(__xa_trait_meta \"ord\" \"Ord\" \"a\" "
+                          "((\"cmp\" ((\"x\" a) (\"y\" a)) int nil) "
+                          "(\"lt\" ((\"x\" a) (\"y\" a)) bool nil nil t)) (\"eq\"))"))
+         (meta-super-bad (cat "(__xa_trait_meta \"ord\" \"Ord\" \"a\" "
+                              "((\"cmp\" ((\"x\" a) (\"y\" a)) int nil)) (5))"))
+         (meta-super-dotted (cat "(__xa_trait_meta \"ord\" \"Ord\" \"a\" "
+                                 "((\"cmp\" ((\"x\" a) (\"y\" a)) int nil)) . \"eq\")"))
+         (meta-impl-con (cat "(__xa_impl_meta \"ord\" \"list\" "
+                             "((\"cmp\" \"__xat_impl_ord_list_cmp\")) ((\"a\" \"ord\")))"))
+         (meta-impl-con-bad (cat "(__xa_impl_meta \"ord\" \"list\" "
+                                 "((\"cmp\" \"__xat_impl_ord_list_cmp\")) ((\"a\")))"))
+         (meta-method-over (cat "(__xa_trait_meta \"ord\" \"Ord\" \"a\" "
+                                "((\"cmp\" ((\"x\" a) (\"y\" a)) int nil nil t 9)))"))
+         (src-t11 (cat "(trait (Ord a) :super (Eq a)\n"
+                       "  (cmp ((x a) (y a)) -> int)\n"
+                       "  (def lt ((x a) (y a)) -> bool (fx< (cmp x y) 0)))\n"
+                       "(impl (Ord int) (def cmp ((x int) (y int)) -> int (fx- x y)))\n"
+                       "(impl ((a Ord)) (Ord (list a))\n"
+                       "  (def cmp ((x (list a)) (y (list a))) -> int 0))\n"
+                       "(def (t11-max (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))\n"))
+         (sig-t11 (xal-scan-sigs src-t11))
+         (df-t11 (at sig-t11 0))
+         (xif-t11 (cat "XIF1\nT ord eq cmp lt t11-max\n"
+                       "M " meta-super "\n"
+                       "M " meta-impl-con "\n"
+                       "S t11-f 2 " stub-int "\n")))
+    (bind (rec perr) (xal-xif-parse xif-t11)
+      (cond
+        (perr (cat "Self-test failed: T11 interface parse: " perr))
+        ((not (and (xal-xif-valid-stub-p "t11-f" stub-int)
+                   (xal-xif-valid-stub-p "t11-g" stub-int-or)))
+         "Self-test failed: XIF1 rejected an int/num stub")
+        ((not (xal-xif-valid-meta-p meta-super))
+         "Self-test failed: XIF1 rejected a T11 trait meta with a :super slot or a default-method marker")
+        ((not (xal-xif-valid-meta-p meta-impl-con))
+         "Self-test failed: XIF1 rejected a T11 parameterized impl meta")
+        ((or (xal-xif-valid-meta-p meta-super-bad)
+             (xal-xif-valid-meta-p meta-super-dotted)
+             (xal-xif-valid-meta-p meta-impl-con-bad)
+             (xal-xif-valid-meta-p meta-method-over))
+         "Self-test failed: XIF1 accepted a malformed T11 trait/impl meta")
+        ((not (and (fx= (xal-list-len (at rec 2)) 1)
+                   (equal (at (car (at rec 2)) 0) "t11-f")
+                   (equal (at (car (at rec 2)) 2) stub-int)))
+         "Self-test failed: XIF1 did not round-trip an int/num stub")
+        ((not (fx= (map-get-or df-t11 "t11-max" -1) 2))
+         "Self-test failed: XSG8 sig scan miscounted a T11 trait-constrained generic def")
+        ((has df-t11 "cmp")
+         "Self-test failed: XSG8 sig scan exported a T11 impl method clause as a top-level definition")
+        ((has df-t11 "lt")
+         "Self-test failed: XSG8 sig scan exported a trait default method as a top-level definition")
+        (t
+         (bind (k3 m3) (xal-iface-header-key src-t11 "c3")
+           (if m3 nil "Self-test failed: xal-iface-header-key treated a T11 trait unit as interface-free")))))))
 
 ;; Self-test of per-unit XIF selection: a sibling stub naming alias `u` pulls the third unit that defines it (U7),
 ;; pruned local function tokens pull sibling type metas without pulling sibling sigs (B-R04), phase-2 gating skips

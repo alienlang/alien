@@ -1,0 +1,11 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T11 Core-M12: the same rejection inside `(module m ...)`, where the member scanner used to accept a
+;; `defun-local` entry as a default method and publish a member Pass A never creates.
+(module m
+  (export Ord cmp le)
+  (trait (Ord a)
+    (cmp ((x a) (y a)) -> i64)
+    (defun-local le ((x a) (y a)) -> bool (< (cmp x y) 1)))
+  (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y))))
+(import m)
+(def main () -> bool (le 1 2))

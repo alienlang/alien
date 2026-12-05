@@ -1,9 +1,111 @@
 // [Alien pure view (rust) | 90 fns, 4 structs | 0 effectful]
+// Alien `int` is an exact integer; this Rust view spells it i128 (AlienInt): int arithmetic is checked and
+// panics past the i128 range, and an integer literal outside it is a compile error.
+pub type AlienInt = i128;
+pub fn al_int_add(a: impl Into<AlienInt>, b: impl Into<AlienInt>) -> AlienInt {
+    a.into().checked_add(b.into()).expect("Alien int overflow: exceeds the Rust view's i128 range")
+}
+pub fn al_int_sub(a: impl Into<AlienInt>, b: impl Into<AlienInt>) -> AlienInt {
+    a.into().checked_sub(b.into()).expect("Alien int overflow: exceeds the Rust view's i128 range")
+}
+pub fn al_int_mul(a: impl Into<AlienInt>, b: impl Into<AlienInt>) -> AlienInt {
+    a.into().checked_mul(b.into()).expect("Alien int overflow: exceeds the Rust view's i128 range")
+}
+// Alien `num` is any number: an exact integer or an f64; mixing the two in arithmetic or a comparison panics,
+// as Alien raises a type error.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum AlienNum {
+    Int(AlienInt),
+    F64(f64),
+}
+impl From<i32> for AlienNum {
+    fn from(x: i32) -> Self {
+        AlienNum::Int(x as AlienInt)
+    }
+}
+impl From<i64> for AlienNum {
+    fn from(x: i64) -> Self {
+        AlienNum::Int(x as AlienInt)
+    }
+}
+impl From<i128> for AlienNum {
+    fn from(x: i128) -> Self {
+        AlienNum::Int(x)
+    }
+}
+impl From<f64> for AlienNum {
+    fn from(x: f64) -> Self {
+        AlienNum::F64(x)
+    }
+}
+impl PartialOrd for AlienNum {
+    fn partial_cmp(&self, o: &Self) -> Option<std::cmp::Ordering> {
+        match (self, o) {
+            (AlienNum::Int(a), AlienNum::Int(b)) => a.partial_cmp(b),
+            (AlienNum::F64(a), AlienNum::F64(b)) => a.partial_cmp(b),
+            _ => panic!("Alien num comparison: cannot mix int and f64"),
+        }
+    }
+}
+impl std::fmt::Display for AlienNum {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AlienNum::Int(v) => write!(f, "{}", v),
+            AlienNum::F64(v) => write!(f, "{:?}", v),
+        }
+    }
+}
+pub fn al_num_from<T: Into<AlienNum>>(x: T) -> AlienNum {
+    x.into()
+}
+pub fn al_num_arith(a: AlienNum, b: AlienNum, op: char) -> AlienNum {
+    match (a, b) {
+        (AlienNum::Int(x), AlienNum::Int(y)) => AlienNum::Int(match op { '+' => al_int_add(x, y), '-' => al_int_sub(x, y), _ => al_int_mul(x, y) }),
+        (AlienNum::F64(x), AlienNum::F64(y)) => AlienNum::F64(match op { '+' => x + y, '-' => x - y, _ => x * y }),
+        _ => panic!("Alien num arithmetic: cannot mix int and f64 (Alien raises a type error)"),
+    }
+}
+pub fn al_num_add(a: impl Into<AlienNum>, b: impl Into<AlienNum>) -> AlienNum {
+    al_num_arith(a.into(), b.into(), '+')
+}
+impl std::ops::Add for AlienNum {
+    type Output = AlienNum;
+    fn add(self, o: AlienNum) -> AlienNum {
+        al_num_arith(self, o, '+')
+    }
+}
+pub fn al_num_sub(a: impl Into<AlienNum>, b: impl Into<AlienNum>) -> AlienNum {
+    al_num_arith(a.into(), b.into(), '-')
+}
+impl std::ops::Sub for AlienNum {
+    type Output = AlienNum;
+    fn sub(self, o: AlienNum) -> AlienNum {
+        al_num_arith(self, o, '-')
+    }
+}
+pub fn al_num_mul(a: impl Into<AlienNum>, b: impl Into<AlienNum>) -> AlienNum {
+    al_num_arith(a.into(), b.into(), '*')
+}
+impl std::ops::Mul for AlienNum {
+    type Output = AlienNum;
+    fn mul(self, o: AlienNum) -> AlienNum {
+        al_num_arith(self, o, '*')
+    }
+}
+
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
 // al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
+impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
+impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
+impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien
+impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }
+macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
+alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
+fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
@@ -167,7 +269,7 @@ pub mod acr_proto {
             } else {
                 let shift = (7 * (first + i));
                 let bits = (if (shift == 0) { value } else { vec![sym("fxshr"), value, shift] });
-                let group = if (al_truthy(terminal) && (i == last)) {
+                let group = if (al_truthy(&(terminal)) && (i == last)) {
                     bits
                 } else {
                     vec![sym("fxor"), vec![sym("fxand"), bits, 127], 128]
@@ -246,7 +348,7 @@ pub mod acr_proto {
                 let shift = al_wrap((idx * 7));
                 let new_lo = (if (shift < 32) { u32((lo | al_wrap((payload << (shift & 63))))) } else { lo });
                 let new_hi = (if (shift >= 32) { u32((hi | al_wrap((payload << (al_wrap((shift - 32)) & 63))))) } else { (if (al_wrap((shift + 7)) > 32) { u32((hi | (payload >> (al_wrap((32 - shift)) & 63)))) } else { hi }) });
-                if al_truthy(cont) {
+                if al_truthy(&(cont)) {
                     decode_varint_u64_loop(buf, n, al_wrap((pos + 1)), al_wrap((idx + 1)), new_hi, new_lo)
                 } else {
                     ok(cons(make_protou64(new_hi, new_lo), al_wrap((pos + 1))))
@@ -430,7 +532,7 @@ pub mod acr_proto {
 
     /// Decode an unsigned 32-bit little-endian integer starting at pos.
     pub fn proto_decode_fixed32(buf: String, pos: i64) -> Result<(i64, i64), String> {
-        if (!(al_truthy(span_ok(pos, 4, buf.len())))) {
+        if (!(al_truthy(&(span_ok(pos, 4, buf.len()))))) {
             err("fixed32: truncated input")
         } else {
             ok(cons(decode_u32_le(buf, pos), al_wrap((pos + 4))))
@@ -462,7 +564,7 @@ pub mod acr_proto {
 
     /// Decode 8 little-endian bytes starting at pos into a full 64-bit ProtoU64.
     pub fn proto_decode_fixed64_u64(buf: String, pos: i64) -> Result<(ProtoU64, i64), String> {
-        if (!(al_truthy(span_ok(pos, 8, buf.len())))) {
+        if (!(al_truthy(&(span_ok(pos, 8, buf.len()))))) {
             err("fixed64: truncated input")
         } else {
             let lo = decode_u32_le(buf, pos);
@@ -605,7 +707,7 @@ pub mod acr_proto {
 
     /// Encode a boolean field with field number num.
     pub fn proto_field_bool(num: i64, b: bool) -> Result<String, String> {
-        tagged(num, 0, bytes_byte((if al_truthy(b) { 1 } else { 0 })))
+        tagged(num, 0, bytes_byte((if al_truthy(&(b)) { 1 } else { 0 })))
     }
 
     /// Encode a fixed32/sfixed32 field with field number num.
@@ -651,7 +753,7 @@ pub mod acr_proto {
             if (b0 < 128) {
                 valid_utf8_loop(s, al_wrap((pos + 1)), n)
             } else if ((b0 >= 194) && (b0 <= 223)) {
-                if ((al_wrap((pos + 1)) < n) && al_truthy(utf8_cont_p(al_at(s, al_wrap((pos + 1)))))) {
+                if ((al_wrap((pos + 1)) < n) && al_truthy(&(utf8_cont_p(al_at(s, al_wrap((pos + 1))))))) {
                     valid_utf8_loop(s, al_wrap((pos + 2)), n)
                 } else {
                     None
@@ -662,7 +764,7 @@ pub mod acr_proto {
                 } else {
                     let b1 = al_at(s, al_wrap((pos + 1)));
                     let b2 = al_at(s, al_wrap((pos + 2)));
-                    if (!al_truthy(utf8_cont_p(b2))) {
+                    if (!al_truthy(&(utf8_cont_p(b2)))) {
                         None
                     } else if (b0 == 224) {
                         if ((b1 >= 160) && (b1 <= 191)) {
@@ -676,7 +778,7 @@ pub mod acr_proto {
                         } else {
                             None
                         }
-                    } else if al_truthy(utf8_cont_p(b1)) {
+                    } else if al_truthy(&(utf8_cont_p(b1))) {
                         valid_utf8_loop(s, al_wrap((pos + 3)), n)
                     } else {
                         None
@@ -689,7 +791,7 @@ pub mod acr_proto {
                     let b1 = al_at(s, al_wrap((pos + 1)));
                     let b2 = al_at(s, al_wrap((pos + 2)));
                     let b3 = al_at(s, al_wrap((pos + 3)));
-                    if (!(al_truthy(utf8_cont_p(b2)) && al_truthy(utf8_cont_p(b3)))) {
+                    if (!(al_truthy(&(utf8_cont_p(b2))) && al_truthy(&(utf8_cont_p(b3))))) {
                         None
                     } else if (b0 == 240) {
                         if ((b1 >= 144) && (b1 <= 191)) {
@@ -703,7 +805,7 @@ pub mod acr_proto {
                         } else {
                             None
                         }
-                    } else if al_truthy(utf8_cont_p(b1)) {
+                    } else if al_truthy(&(utf8_cont_p(b1))) {
                         valid_utf8_loop(s, al_wrap((pos + 4)), n)
                     } else {
                         None
@@ -723,7 +825,7 @@ pub mod acr_proto {
 
     /// Encode a length-delimited UTF-8 string field with field number num, rejecting invalid UTF-8.
     pub fn proto_field_string(num: i64, s: String) -> Result<String, String> {
-        if (!al_truthy(valid_utf8_p(s))) {
+        if (!al_truthy(&(valid_utf8_p(s)))) {
             err("proto: string field contains invalid UTF-8")
         } else {
             proto_field_bytes(num, s)
@@ -1023,7 +1125,7 @@ pub mod acr_proto {
                 None
             }
         } else if (wire_type == 1) {
-            if al_truthy(span_ok(pos, 8, n)) {
+            if al_truthy(&(span_ok(pos, 8, n))) {
                 ok(al_wrap((pos + 8)))
             } else {
                 err("skip: truncated fixed64")
@@ -1049,7 +1151,7 @@ pub mod acr_proto {
                 None
             }
         } else if (wire_type == 5) {
-            if al_truthy(span_ok(pos, 4, n)) {
+            if al_truthy(&(span_ok(pos, 4, n))) {
                 ok(al_wrap((pos + 4)))
             } else {
                 err("skip: truncated fixed32")
@@ -1098,7 +1200,7 @@ pub mod acr_proto {
                 }
             }
         } else if (wtype == 1) {
-            if (!(al_truthy(span_ok(pos, 8, n)))) {
+            if (!(al_truthy(&(span_ok(pos, 8, n))))) {
                 err("fixed64: truncated input")
             } else {
                 let lo = bytes_u32_at(buf, pos);
@@ -1155,7 +1257,7 @@ pub mod acr_proto {
                 }
             }
         } else if (wtype == 5) {
-            if (!(al_truthy(span_ok(pos, 4, n)))) {
+            if (!(al_truthy(&(span_ok(pos, 4, n))))) {
                 err("fixed32: truncated input")
             } else {
                 decode_msg_loop(buf, n, al_wrap((pos + 4)), al_wrap((count + 1)), cons(make_protofield(fnum, 5, acr_proto::ProtoVal::PbFixed32(bytes_u32_at(buf, pos))), acc))
@@ -1256,7 +1358,7 @@ pub mod acr_proto {
         if (n > 16777216) {
             err("grpc: payload exceeds 16 MiB bound")
         } else {
-            ok(concat(bytes_byte((if al_truthy(compressed) { 1 } else { 0 })), encode_u32_be(n), payload))
+            ok(concat(bytes_byte((if al_truthy(&(compressed)) { 1 } else { 0 })), encode_u32_be(n), payload))
         }
     }
 
@@ -1265,7 +1367,7 @@ pub mod acr_proto {
         let n = buf.len();
         if (pos < 0) {
             err("grpc: negative offset")
-        } else if (!(al_truthy(span_ok(pos, 5, n)))) {
+        } else if (!(al_truthy(&(span_ok(pos, 5, n))))) {
             err("incomplete: gRPC 5-byte header truncated")
         } else {
             let cflag = al_at(buf, pos);

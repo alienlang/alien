@@ -669,10 +669,10 @@
                (and-check s5 n6 (and b-st (fx= (nth 0 r-acr) 0) (and-has-p (nth 1 r-acr) "ACR:PASS")))
                (and-skip s5 n6 tool)))
          (n7 (cat tag ": static Bionic --acr --lib: pure calls shut down cleanly (0); after green actors ran from the"
-                  " host thread alien_lib_shutdown fails closed with -1 (EBUSY, dlclose unsafe)"))
+                  " host thread alien_lib_shutdown joins every ACR pthread (0, thread count restored, re-init -1)"))
          (s7 (if runnable
                (and-check s6 n7 (and b-st (fx= (nth 0 r-lp) 0) (fx= (nth 0 r-lf) 0)
-                                     (and-has-p (nth 1 r-lp) "shutdown=0") (and-has-p (nth 1 r-lf) "shutdown=-1")))
+                                     (and-has-p (nth 1 r-lp) "ACRLIB:PASS") (and-has-p (nth 1 r-lf) "ACRLIB:PASS")))
                (and-skip s6 n7 tool)))
          (n8 (cat tag ": static Bionic stock actors: 32-actor fanout, ping-pong, recv-timeout, trapping actor"
                   " isolated; --lib shutdown stops and joins every actor pthread (0, thread count restored)"))
