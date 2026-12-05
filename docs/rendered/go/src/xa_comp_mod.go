@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 1030 fns, 0 structs | 115 effectful]
+// [Alien pure view (go) | 1033 fns, 0 structs | 115 effectful]
 // effects: sys-exec=2, xa-jit-call=3, io=5
 package alien
 
@@ -21332,6 +21332,43 @@ func xaObjFinishX64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 	}
 }
 
+// Shaker roots for a JIT host object: the JIT CLI entry points, every `rt_jit_symtab` candidate and the target of
+// every builtin closure (all `rt_clo_*` are emitted), so JIT-compiled units, which link against the host runtime by
+// name, find the full runtime, matching the `--out-elf` JIT build.
+func xaObjA64JitRoots(usesJitP any, roots any) any {
+	if alTruthy(usesJitP) {
+		bcloTbl := xaAirRtBcloTable()
+		return alCons("rt_sandbox_worker_main", alCons("rt_w2s_jit_cli_exec", alCons("rt_w2s_jit_cli_cleanup", xaBeA64CollectBcloFlbls(mapKeys(bcloTbl), bcloTbl, xaRevPrepend(xaAirRtJitSyms(), roots)))))
+	} else {
+		return roots
+	}
+}
+
+// Add the labels of every IR list in `irs` to a membership map.
+func xaObjA64IrsLabelSet(irs any, m any) any {
+	if (irs == nil) {
+		return m
+	} else {
+		return xaObjA64IrsLabelSet(alTail(irs), xaObjA64LabelSet(alHead(irs), m))
+	}
+}
+
+// `rt_jit_symtab` entries for a JIT host object: every JIT candidate symbol defined by the runtime trampolines, runtime
+// code, runtime data or .bss (the `--out-elf` rule), or nil for non-JIT objects, which keep the empty `(0, 0)` table.
+func xaObjA64JitSyms(usesJitP any, rtLblMap any, trampIr any, rtIrs any, rtData0 any) any {
+	if alTruthy(usesJitP) {
+		defLbls := func() any {
+			__th_1 := alPut(map[any]any{}, "xa_bss_base", true)
+			__th_2 := xaObjA64LabelSet(trampIr, __th_1)
+			__th_3 := xaObjA64IrsLabelSet(rtIrs, __th_2)
+			return xaObjA64LabelSet(rtData0, __th_3)
+		}()
+		return xaAirRtFilterDefinedSyms(xaAirRtJitSymsFrom(rtLblMap), defLbls, nil)
+	} else {
+		return nil
+	}
+}
+
 // Emit AArch64 relocatable ELF64 or Apple Mach-O .o bytes from prepared cmod, user lmod, and target options.
 func xaObjFinishA64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, libP any, libPfx any, minos any, sdk any, exps any, exts any, tgtDesc any, nurseryBytes any) any {
 	appleP := xaTgtAppleP(tgtDesc)
@@ -21340,7 +21377,11 @@ func xaObjFinishA64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 	bcloFlbls := xaBeA64CollectBcloFlbls(bcloRefs0, bcloTbl, nil)
 	cbs := xaFfiCollectCallbacks(cmod0)
 	hasFfi := ((!(exps == nil)) || (!(exts == nil)) || (!(cbs == nil)))
-	extraRoots := xaObjA64DarwinMainRoots(appleP, libP, xaObjRtRootsFor(cmod0, libP, hasFfi, bcloFlbls))
+	usesJitP := xaAirRtModUsesJitP(lmod)
+	extraRoots := xaObjA64JitRoots(
+		usesJitP,
+		xaObjA64DarwinMainRoots(appleP, libP, xaObjRtRootsFor(cmod0, libP, hasFfi, bcloFlbls)),
+	)
 	rtPr := xaAirRtShakenModAndLblMapOpts(tgtDesc, lmod, extraRoots, nil)
 	rtMod := alHead(rtPr)
 	rtLblMap := alTail(rtPr)
@@ -21362,7 +21403,7 @@ func xaObjFinishA64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 	ipr := xaBeA64InitProgramIr(cmod3, topFn, fnLblMap)
 	modf := alHead(ipr)
 	initIr := alTail(ipr)
-	bcloRefs := xaBeA64MergeBclos(bcloRefs1, xaAirRtCollectBcloRefs(nil, modf))
+	bcloRefs := func() any { if alTruthy(usesJitP) { return mapKeys(bcloTbl) }; return xaBeA64MergeBclos(bcloRefs1, xaAirRtCollectBcloRefs(nil, modf)) }()
 	trampIr := xaAppendFast(
 		xaObjA64RtTramps(
 			alOr(appleP, func() any { return xaTgtAndroidP(tgtDesc) }),
@@ -21406,8 +21447,16 @@ func xaObjFinishA64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 	)
 	udata0 := xaBeA64X86dataToA64Loop(xaBuildUserData(modf), nil)
 	udata := func() any { if alTruthy(saP) { return xaAppendFast(udata0, xaObjA64SaAnchorData()) }; return udata0 }()
+	rtDataPal := xaBeA64RtDataPal(appleP)
+	jitSyms := xaObjA64JitSyms(
+		usesJitP,
+		rtLblMap,
+		trampIr,
+		rtIrs,
+		xaAppendFast(xaBeA64RtDataForOpts(bcloRefs, nil), rtDataPal),
+	)
 	rtSplit := xaRtBssSplit(
-		xaAppendFast(xaBeA64RtDataForOpts(bcloRefs, nil), xaBeA64RtDataPal(appleP)),
+		xaAppendFast(xaBeA64RtDataForOpts(bcloRefs, jitSyms), rtDataPal),
 		alSym("lbl"),
 		alSym("zeros"),
 	)
