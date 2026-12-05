@@ -1,5 +1,5 @@
-// [Alien pure view (rust) | 169 fns, 21 structs | 86 effectful]
-// effects: sys-exec=1, spawn=7
+// [Alien pure view (rust) | 178 fns, 22 structs | 96 effectful]
+// effects: sys-exec=1, spawn=8
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -9,7 +9,7 @@ fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 pub mod acr_qos {
-    // export: qosconfig, qos-build-flag-p, qos-config, qos-config-from-environ, qos-enabled-p, qos-parse-cpu-list, qos-format-cpu-list, qos-affinity-syscall-nr, qos-get-affinity, qos-thread-affinity, qos-cpu-count, qos-threads, qos-thread-cpu, qos-set-thread-affinity, qos-pin-worker, qos-pin-workers, qos-pin-tool, qostask, qosreply, qosworkercmd, qoscmd, qosstats, qosdone, qosfailed, qossubmitted, qosprioack, qoscancelack, qosstatsack, qoslaneack, qosstopack, qos-sched-start, qos-sched-start-opts, qos-sched-start-capped, qos-submit, qos-await, qos-call, qos-spawn-lane, qos-set-priority, qos-stats, qos-sched-stop, qos-lane-norm, qosmeter, qosguardmsg, qosnotice, qosdown, qoshandle, qoshandoff, qoshandoffmsg, qos-spawn-quota, qos-charge, qos-release, qos-check-quota, qos-quota-stats, qoshandle-id, qoshandle-worker, qoshandle-guard, qosconfig-enabled, qosconfig-source, qosconfig-pin-workers, qosconfig-heap-quota-kb, qosconfig-mbox-watermark, qoschancmd, qoschanreply, qoschanstats, qossendresult, qosrecvresult, qosaccepted, qosfull, qostimedout, qosdeadconsumer, qosclosed, qosgot, qosempty, qosrecvtimedout, qosrecvclosed, qosrecvdenied, qos-chan-new, qos-chan-bind, qos-try-send, qos-send-backpressure, qos-recv, qos-chan-stats, qos-chan-close
+    // export: qosconfig, qos-build-flag-p, qos-config, qos-config-from-environ, qos-config-from-file, qos-enabled-p, qos-parse-cpu-list, qos-format-cpu-list, qos-affinity-syscall-nr, qos-get-affinity, qos-thread-affinity, qos-cpu-count, qos-threads, qos-thread-cpu, qos-set-thread-affinity, qos-pin-worker, qos-pin-workers, qos-pin-tool, qostask, qosreply, qosworkercmd, qoscmd, qosstats, qossubmit, qosdone, qosfailed, qossubmitted, qosprioack, qoscancelack, qosstatsack, qoslaneack, qosstopack, qos-sched-start, qos-sched-start-opts, qos-sched-start-capped, qos-submit, qos-await, qos-call, qos-spawn-lane, qos-set-priority, qos-stats, qos-sched-stop, qos-lane-norm, qosmeter, qosguardmsg, qosnotice, qosdown, qoshandle, qoshandoff, qoshandoffmsg, qos-spawn-quota, qos-charge, qos-release, qos-check-quota, qos-quota-stats, qoshandle-id, qoshandle-worker, qoshandle-guard, qosconfig-enabled, qosconfig-source, qosconfig-pin-workers, qosconfig-heap-quota-kb, qosconfig-mbox-watermark, qoschancmd, qoschanreply, qoschanstats, qossendresult, qosrecvresult, qosaccepted, qosfull, qostimedout, qosdeadconsumer, qosclosed, qosgot, qosempty, qosrecvtimedout, qosrecvclosed, qosrecvdenied, qos-chan-new, qos-chan-bind, qos-try-send, qos-send-backpressure, qos-recv, qos-chan-stats, qos-chan-close
 
     use acr_supervisor as sup;
 
@@ -108,25 +108,22 @@ pub mod acr_qos {
         )
     }
 
-    /// Read the process's initial environment, or "" when procfs is unavailable.
-    // local
-    // !caps: !fs-ro
-    fn qos_read_environ() -> String {
-        if sys_stat("/proc/self/environ").is_none() {
-            ""
-        } else {
-            read_file("/proc/self/environ")
-        }
+    /// Configuration from a raw environ image file (as /proc/self/environ); a missing, unreadable or
+    /// non-regular path is trapped and reads as an empty environment instead of raising.
+    // !caps: (!fs-ro !try)
+    pub fn qos_config_from_file(path: String, build_flag: bool) -> QosConfig {
+        let env = qos_read_proc(path);
+        qos_config_from_environ((if env.is_none() { "" } else { env }), build_flag)
     }
 
     /// Effective rt-qos configuration of the running process.
-    // !caps: !fs-ro
+    // !caps: (!fs-ro !try)
     pub fn qos_config() -> QosConfig {
-        qos_config_from_environ(qos_read_environ(), qos_build_flag_p())
+        qos_config_from_file("/proc/self/environ", qos_build_flag_p())
     }
 
     /// True when rt-qos was requested by `--acr-rt-qos` or ALIEN_ACR_RT_QOS=1.
-    // !caps: !fs-ro
+    // !caps: (!fs-ro !try)
     pub fn qos_enabled_p() -> bool {
         qosconfig_enabled(qos_config())
     }
@@ -407,6 +404,49 @@ pub mod acr_qos {
         } else {
             al_wrap((s * 2))
         }
+    }
+
+    /// Whole milliseconds left before deadline (sys-time-ns), rounded UP so a positive sub-millisecond
+    /// remainder still waits 1 ms instead of spinning on `:after 0`; 0 once the deadline has passed.
+    // local
+    // !caps: !io
+    fn qos_ms_left(deadline: i64) -> i64 {
+        let rem = al_wrap((deadline - sys_time_ns()));
+        if (rem <= 0) {
+            0
+        } else {
+            al_wrap((1 + al_wrap(al_div(al_wrap((rem - 1)), 1000000))))
+        }
+    }
+
+    /// Quiet-slice wait before the next liveness probe: the slice, capped by the deadline (< 0: none).
+    // local
+    // !caps: !io
+    fn qos_slice_wait(slice: i64, deadline: i64) -> i64 {
+        if (deadline < 0) {
+            slice
+        } else {
+            let left = qos_ms_left(deadline);
+            if (left < slice) {
+                left
+            } else {
+                slice
+            }
+        }
+    }
+
+    /// Send from a server actor, trapping a raised send failure (a message nested past the wire encoder's
+    /// depth limit, a full mailbox): t when the runtime took the message, nil when the send raised. A send to
+    /// a dead pid is taken and silently dropped, so dead peers are detected through links or probes instead.
+    // local
+    // !caps: (!actors !try)
+    fn qos_send<M>(p: Pid<M>, msg: M) -> bool {
+        let r = xa_try(
+            (|| -> bool {
+                send(p, msg)
+            })
+        );
+        (vecp(r) && al_eq(al_at(r, 0), sym("ok")))
     }
 
     /// Skip spaces and tabs from i.
@@ -797,11 +837,12 @@ pub mod acr_qos {
     }
 
     /// Replies sent by the dispatcher. Every admitted task gets exactly one terminal QosDone or
-    /// QosFailed, unless its caller canceled it first (qos-call timeout).
+    /// QosFailed, unless its caller canceled it first (qos-call timeout). Task ids are only unique per
+    /// scheduler, so terminal replies carry the dispatcher's pid (sched) to keep schedulers apart.
     #[derive(Debug, Clone, PartialEq)]
     pub enum QosReply<R> {
-        QosDone(i64, Symbol, R, i64, i64),
-        QosFailed(i64, Symbol),
+        QosDone(Pid<Symbol>, i64, Symbol, R, i64, i64),
+        QosFailed(Pid<Symbol>, i64, Symbol),
         QosSubmitted(i64, i64, bool),
         QosPrioAck(i64, bool),
         QosCancelAck(i64, Symbol),
@@ -941,12 +982,6 @@ pub mod acr_qos {
         } else {
             cons(head(hit), make_qosqueue(tail(hit), None, al_wrap((qosqueue_n(q) - 1))))
         }
-    }
-
-    /// Remove the task with id from a queue, returning (pair found-task new-queue).
-    // local
-    fn qos_q_remove<A, R>(q: QosQueue<A, R>, id: i64) -> (Option<QosTask<A, R>>, QosQueue<A, R>) {
-        qos_q_remove_for(q, id, None)
     }
 
     /// Add delta to one named counter.
@@ -1093,15 +1128,35 @@ pub mod acr_qos {
         al_map_get_or(qosst_idle(st), cls, None)
     }
 
-    /// Wait of a normalized queue head at now, or -1 when the queue is empty.
+    /// Wait of a normalized queue head at now (clamped at 0, so a stamp ahead of the dispatcher's clock
+    /// never reads as empty), or -1 strictly for an empty queue.
     // local
     fn qos_head_wait<A, R>(q: QosQueue<A, R>, now: i64) -> i64 {
         let h = qos_q_head(q);
         if h.is_none() {
             -1
         } else {
-            al_wrap((now - qostask_submit_ns(h)))
+            let w = al_wrap((now - qostask_submit_ns(h)));
+            if (w < 0) {
+                0
+            } else {
+                w
+            }
         }
+    }
+
+    /// The dispatcher's own pid, stamped on terminal replies (only ever called inside the dispatcher).
+    // local
+    // !caps: !actors
+    fn qos_me() -> Pid<Symbol> {
+        self_()
+    }
+
+    /// Terminal failure reply for task tk.
+    // local
+    // !caps: (!actors !try)
+    fn qos_send_failed<A, R>(tk: QosTask<A, R>) -> bool {
+        qos_send(qostask_reply_to(tk), acr_qos::QosReply::QosFailed(qos_me(), qostask_id(tk), qostask_lane(tk)))
     }
 
     /// Choose the lane a general worker serves next (weighted round-robin with aging) from a state
@@ -1141,15 +1196,21 @@ pub mod acr_qos {
         }
     }
 
-    /// Hand task to worker w, recording it busy and updating wait counters.
+    /// Hand task to worker w, recording it busy and updating wait counters. A task the runtime cannot
+    /// forward (its argument nested past the wire depth limit) fails alone with QosFailed (counter
+    /// "undeliverable") and w is offered the next task, so the dispatcher itself never dies of it.
     // local
-    // !caps: !actors
+    // !caps: (!io !actors !try)
     fn qos_dispatch<A, R>(st: QosSt<A, R>, w: Pid<QosWorkerCmd<A, R>>, task: QosTask<A, R>, now: i64) -> QosSt<A, R> {
-        let lane = qostask_lane(task);
-        let k = qos_lane_key(lane);
-        let ctr = qos_raise(qos_bump(qosst_ctr(st), concat("dispatched.", k), 1), concat("maxwait_us.", k), al_wrap(al_div(al_wrap((now - qostask_submit_ns(task))), 1000)));
-        send(w, acr_qos::QosWorkerCmd::QosRun(task));
-        qos_st_set_workers(qos_st_set_ctr(st, ctr, qosst_streak(st)), qosst_idle(st), map_put(qosst_busy(st), w, task), qosst_classes(st))
+        if (!(al_truthy(qos_send(w, acr_qos::QosWorkerCmd::QosRun(task))))) {
+            qos_send_failed(task);
+            qos_assign(qos_st_bump(st, "undeliverable"), w, al_map_get_or(qosst_classes(st), w, sym(":any")))
+        } else {
+            let lane = qostask_lane(task);
+            let k = qos_lane_key(lane);
+            let ctr = qos_raise(qos_bump(qosst_ctr(st), concat("dispatched.", k), 1), concat("maxwait_us.", k), al_wrap(al_div(al_wrap((now - qostask_submit_ns(task))), 1000)));
+            qos_st_set_workers(qos_st_set_ctr(st, ctr, qosst_streak(st)), qosst_idle(st), map_put(qosst_busy(st), w, task), qosst_classes(st))
+        }
     }
 
     /// Park an idle worker of class cls on its idle list.
@@ -1161,7 +1222,7 @@ pub mod acr_qos {
 
     /// Give an idle worker of class cls its next task, or park it on the idle list for its class.
     // local
-    // !caps: (!io !actors)
+    // !caps: (!io !actors !try)
     fn qos_assign<A, R>(st0: QosSt<A, R>, w: Pid<QosWorkerCmd<A, R>>, cls: Symbol) -> QosSt<A, R> {
         let st = qos_st_norm(st0);
         let now = sys_time_ns();
@@ -1189,7 +1250,7 @@ pub mod acr_qos {
 
     /// Re-offer queued work to each worker in ws (each is parked again when nothing suits it).
     // local
-    // !caps: (!io !actors)
+    // !caps: (!io !actors !try)
     fn qos_assign_all<A, R>(st: QosSt<A, R>, ws: Vec<Pid<QosWorkerCmd<A, R>>>, cls: Symbol) -> QosSt<A, R> {
         if ws.is_none() {
             st
@@ -1200,7 +1261,7 @@ pub mod acr_qos {
 
     /// Re-offer queued work to every idle worker of the given classes, in order.
     // local
-    // !caps: (!io !actors)
+    // !caps: (!io !actors !try)
     fn qos_pump_classes<A, R>(st: QosSt<A, R>, cs: Vec<Symbol>) -> QosSt<A, R> {
         if cs.is_none() {
             st
@@ -1215,7 +1276,7 @@ pub mod acr_qos {
     /// Dispatch queued work onto idle eligible workers (dedicated lanes first, then general workers);
     /// run after a task changes lane so an idle reserved worker picks it up at once.
     // local
-    // !caps: (!io !actors)
+    // !caps: (!io !actors !try)
     fn qos_pump<A, R>(st: QosSt<A, R>) -> QosSt<A, R> {
         qos_pump_classes(st, vec![sym(":high"), sym(":normal"), sym(":low"), sym(":any")])
     }
@@ -1266,7 +1327,7 @@ pub mod acr_qos {
 
     /// Spawn n workers of class cls, registering each and offering it queued work.
     // local
-    // !caps: (!io !actors !e)
+    // !caps: (!io !actors !try !e)
     fn qos_add_workers<A, R>(st: QosSt<A, R>, sched: Pid<QosCmd<A, R>>, worker_fn: impl Fn(A) -> R, cls: Symbol, n: i64) -> QosSt<A, R> {
         if (n <= 0) {
             st
@@ -1296,10 +1357,23 @@ pub mod acr_qos {
 
     /// Admit one submitted task under the next id: acknowledge the submitter (QosSubmitted), then
     /// dispatch it to a suitable idle worker, append it to its lane queue, or reject it with QosFailed
-    /// (counter "rejected") when that queue already holds `cap` tasks.
+    /// (counter "rejected") when that queue already holds `cap` tasks. A submit stamp ahead of the
+    /// dispatcher's clock is clamped to now, so reported waits are never negative.
     // local
-    // !caps: (!io !actors)
-    fn qos_admit<A, R>(st0: QosSt<A, R>, ref_: i64, task: QosTask<A, R>) -> QosSt<A, R> {
+    // !caps: (!io !actors !try)
+    fn qos_admit<A, R>(st0: QosSt<A, R>, ref_: i64, task0: QosTask<A, R>) -> QosSt<A, R> {
+        let now = sys_time_ns();
+        let task = if (qostask_submit_ns(task0) > now) {
+            make_qostask(
+                qostask_id(task0),
+                qostask_lane(task0),
+                qostask_arg(task0),
+                qostask_reply_to(task0),
+                now
+            )
+        } else {
+            task0
+        };
         let lane = qostask_lane(task);
         let id = qostask_id(task);
         let from = qostask_reply_to(task);
@@ -1307,14 +1381,14 @@ pub mod acr_qos {
         let hit = qos_find_idle(st, lane);
         let cls = head(hit);
         if (cls.is_none() && (qosqueue_n(qos_st_queue(st, lane)) >= qosst_cap(st))) {
-            send(from, acr_qos::QosReply::QosSubmitted(ref_, id, None));
-            send(from, acr_qos::QosReply::QosFailed(id, lane));
+            qos_send(from, acr_qos::QosReply::QosSubmitted(ref_, id, None));
+            qos_send_failed(task);
             qos_st_bump(st, "rejected")
         } else if cls.is_none() {
-            send(from, acr_qos::QosReply::QosSubmitted(ref_, id, true));
+            qos_send(from, acr_qos::QosReply::QosSubmitted(ref_, id, true));
             qos_st_set_queue(st, lane, qos_q_push(qos_st_queue(st, lane), task))
         } else {
-            send(from, acr_qos::QosReply::QosSubmitted(ref_, id, true));
+            qos_send(from, acr_qos::QosReply::QosSubmitted(ref_, id, true));
             let ws = tail(hit);
             let st2 = qos_st_set_workers(st, map_put(qosst_idle(st), cls, tail(ws)), qosst_busy(st), qosst_classes(st));
             qos_dispatch(st2, head(ws), task, sys_time_ns())
@@ -1342,17 +1416,12 @@ pub mod acr_qos {
         }
     }
 
-    /// Remove a queued task by id from whichever lane holds it; (pair found-or-nil new-state).
+    /// Move a queued task owned by from (its submitter, like a cancel) to another lane, keeping its submit
+    /// stamp and honoring the target lane cap; (pair outcome new-state) with outcome :moved, :same,
+    /// :capped, or :missing (also for another actor's task, so ids cannot be hijacked).
     // local
-    fn qos_remove_any<A, R>(st: QosSt<A, R>, id: i64) -> (Option<QosTask<A, R>>, QosSt<A, R>) {
-        qos_remove_any_for(st, id, None)
-    }
-
-    /// Move a queued task to another lane, keeping its submit stamp and honoring the target lane cap;
-    /// (pair outcome new-state) with outcome :moved, :same, :capped, or :missing.
-    // local
-    fn qos_reprio<A, R>(st: QosSt<A, R>, id: i64, lane: Symbol) -> (Symbol, QosSt<A, R>) {
-        let rm = qos_remove_any(st, id);
+    fn qos_reprio<A, R>(st: QosSt<A, R>, id: i64, lane: Symbol, from: Pid<QosReply<R>>) -> (Symbol, QosSt<A, R>) {
+        let rm = qos_remove_any_for(st, id, from);
         let found = head(rm);
         if found.is_none() {
             cons(sym(":missing"), st)
@@ -1402,22 +1471,19 @@ pub mod acr_qos {
 
     /// Reply QosFailed to every task in a list.
     // local
-    // !caps: !actors
+    // !caps: (!actors !try)
     fn qos_fail_list<A, R>(xs: Vec<QosTask<A, R>>) -> bool {
         if xs.is_none() {
             true
         } else {
-            send(
-                qostask_reply_to(head(xs)),
-                acr_qos::QosReply::QosFailed(qostask_id(head(xs)), qostask_lane(head(xs)))
-            );
+            qos_send_failed(head(xs));
             qos_fail_list(tail(xs))
         }
     }
 
     /// Fail every queued task of a queue.
     // local
-    // !caps: !actors
+    // !caps: (!actors !try)
     fn qos_fail_queue<A, R>(q: QosQueue<A, R>) -> bool {
         qos_fail_list(qosqueue_front(q));
         qos_fail_list(reverse(qosqueue_back(q)))
@@ -1438,7 +1504,7 @@ pub mod acr_qos {
     /// Complete the task worker w reported: relay QosDone to its submitter unless the caller abandoned
     /// it, count it done, and mark w no longer busy. A stale or duplicate report changes nothing.
     // local
-    // !caps: !actors
+    // !caps: (!actors !try)
     fn qos_complete<A, R>(st: QosSt<A, R>, w: Pid<QosWorkerCmd<A, R>>, id: i64, v: R, wait: i64, run: i64) -> (bool, QosSt<A, R>) {
         let busy = qosst_busy(st);
         if (busy.contains_key(w) && (qostask_id(busy.get(w)) == id)) {
@@ -1448,7 +1514,7 @@ pub mod acr_qos {
             if abd.contains_key(id) {
                 None;
             } else {
-                send(qostask_reply_to(tk), acr_qos::QosReply::QosDone(id, lane, v, wait, run));
+                qos_send(qostask_reply_to(tk), acr_qos::QosReply::QosDone(qos_me(), id, lane, v, wait, run));
             }
             cons(
                 true,
@@ -1462,7 +1528,7 @@ pub mod acr_qos {
     /// Fail the task held by a dead (or abandoned-at-stop) worker w: QosFailed unless its caller already
     /// gave up, counted "failed"; w is no longer busy.
     // local
-    // !caps: !actors
+    // !caps: (!actors !try)
     fn qos_fail_busy<A, R>(st: QosSt<A, R>, w: Pid<QosWorkerCmd<A, R>>) -> QosSt<A, R> {
         let busy = qosst_busy(st);
         if busy.contains_key(w) {
@@ -1472,7 +1538,7 @@ pub mod acr_qos {
             if abd.contains_key(id) {
                 None;
             } else {
-                send(qostask_reply_to(tk), acr_qos::QosReply::QosFailed(id, qostask_lane(tk)));
+                qos_send_failed(tk);
             }
             qos_st_set_ids(qos_st_set_workers(qos_st_bump(st, "failed"), qosst_idle(st), map_del(busy, w), qosst_classes(st)), qosst_seq(st), map_del(abd, id))
         } else {
@@ -1490,7 +1556,7 @@ pub mod acr_qos {
 
     /// Fail the tasks of every worker in ws.
     // local
-    // !caps: !actors
+    // !caps: (!actors !try)
     fn qos_fail_all_busy<A, R>(st: QosSt<A, R>, ws: Vec<Pid<QosWorkerCmd<A, R>>>) -> QosSt<A, R> {
         if ws.is_none() {
             st
@@ -1515,17 +1581,17 @@ pub mod acr_qos {
     /// may cancel it; a queued task is dropped silently (:removed), an in-flight task is marked so its
     /// result is discarded (:abandoned), anything else is :gone.
     // local
-    // !caps: !actors
+    // !caps: (!actors !try)
     fn qos_on_cancel<A, R>(st: QosSt<A, R>, ref_: i64, id: i64, from: Pid<QosReply<R>>) -> QosSt<A, R> {
         let rm = qos_remove_any_for(st, id, from);
         if (!head(rm).is_none()) {
-            send(from, acr_qos::QosReply::QosCancelAck(ref_, sym(":removed")));
+            qos_send(from, acr_qos::QosReply::QosCancelAck(ref_, sym(":removed")));
             qos_st_bump(tail(rm), "canceled")
         } else if al_truthy(qos_busy_id_for_p(map_keys(qosst_busy(st)), qosst_busy(st), id, from)) {
-            send(from, acr_qos::QosReply::QosCancelAck(ref_, sym(":abandoned")));
+            qos_send(from, acr_qos::QosReply::QosCancelAck(ref_, sym(":abandoned")));
             qos_st_set_ids(st, qosst_seq(st), map_put(qosst_abandoned(st), id, true))
         } else {
-            send(from, acr_qos::QosReply::QosCancelAck(ref_, sym(":gone")));
+            qos_send(from, acr_qos::QosReply::QosCancelAck(ref_, sym(":gone")));
             st
         }
     }
@@ -1533,7 +1599,7 @@ pub mod acr_qos {
     /// After stop: reject every message already queued (submits get QosSubmitted nil plus QosFailed,
     /// controls get negative acks), collecting extra stop requesters; ends when the mailbox is empty.
     // local
-    // !caps: (!io !actors)
+    // !caps: (!io !actors !try)
     fn qos_stop_drain<A, R>(st: QosSt<A, R>, stoppers: Vec<(i64, Pid<QosReply<R>>)>) -> Vec<(i64, Pid<QosReply<R>>)> {
         let __xar_msg = recv_timeout(0); // recv-match
         match __xar_msg {
@@ -1544,24 +1610,24 @@ pub mod acr_qos {
                 match __xar_m {
                     acr_qos::QosCmd::QosSubmit(ref_, lane, _, from, _) => {
                         let id = al_wrap((qosst_seq(st) + 1));
-                        send(from, acr_qos::QosReply::QosSubmitted(ref_, id, None));
-                        send(from, acr_qos::QosReply::QosFailed(id, qos_lane_norm(lane)));
+                        qos_send(from, acr_qos::QosReply::QosSubmitted(ref_, id, None));
+                        qos_send(from, acr_qos::QosReply::QosFailed(qos_me(), id, qos_lane_norm(lane)));
                         qos_stop_drain(qos_st_set_ids(st, id, qosst_abandoned(st)), stoppers)
                     }
                     acr_qos::QosCmd::QosSetPrio(ref_, _, _, from) => {
-                        send(from, acr_qos::QosReply::QosPrioAck(ref_, None));
+                        qos_send(from, acr_qos::QosReply::QosPrioAck(ref_, None));
                         qos_stop_drain(st, stoppers)
                     }
                     acr_qos::QosCmd::QosCancel(ref_, _, from) => {
-                        send(from, acr_qos::QosReply::QosCancelAck(ref_, sym(":gone")));
+                        qos_send(from, acr_qos::QosReply::QosCancelAck(ref_, sym(":gone")));
                         qos_stop_drain(st, stoppers)
                     }
                     acr_qos::QosCmd::QosAddLane(ref_, _, _, from) => {
-                        send(from, acr_qos::QosReply::QosLaneAck(ref_, -1));
+                        qos_send(from, acr_qos::QosReply::QosLaneAck(ref_, -1));
                         qos_stop_drain(st, stoppers)
                     }
                     acr_qos::QosCmd::QosStatsReq(ref_, from) => {
-                        send(from, acr_qos::QosReply::QosStatsAck(ref_, qos_snapshot(st)));
+                        qos_send(from, acr_qos::QosReply::QosStatsAck(ref_, qos_snapshot(st)));
                         qos_stop_drain(st, stoppers)
                     }
                     acr_qos::QosCmd::QosSchedStop(ref_, from) => {
@@ -1577,12 +1643,12 @@ pub mod acr_qos {
 
     /// Acknowledge every stop requester with whether all workers were confirmed dead.
     // local
-    // !caps: !actors
+    // !caps: (!actors !try)
     fn qos_ack_stoppers<R>(xs: Vec<(i64, Pid<QosReply<R>>)>, clean: bool) -> bool {
         if xs.is_none() {
             true
         } else {
-            send(tail(head(xs)), acr_qos::QosReply::QosStopAck(head(head(xs)), clean));
+            qos_send(tail(head(xs)), acr_qos::QosReply::QosStopAck(head(head(xs)), clean));
             qos_ack_stoppers(tail(xs), clean)
         }
     }
@@ -1590,7 +1656,7 @@ pub mod acr_qos {
     /// Wait (until deadline-ns) for every killed worker's exit report, relaying results that raced the
     /// kill, so each task gets exactly one terminal outcome; then drain the mailbox and acknowledge.
     // local
-    // !caps: (!io !actors)
+    // !caps: (!io !actors !try)
     fn qos_stop_wait<A, R>(st: QosSt<A, R>, deadline: i64, stoppers: Vec<(i64, Pid<QosReply<R>>)>) -> Symbol {
         if (qosst_classes(st).len() == 0) {
             qos_ack_stoppers(qos_stop_drain(st, stoppers), true);
@@ -1630,7 +1696,7 @@ pub mod acr_qos {
 
     /// Begin stop: fail every queued task, kill every worker, and wait up to 5 s for their exits.
     // local
-    // !caps: (!io !actors)
+    // !caps: (!io !actors !try)
     fn qos_stop_begin<A, R>(st: QosSt<A, R>, ref_: i64, from: Pid<QosReply<R>>) -> Symbol {
         qos_fail_queue(qosst_hi(st));
         qos_fail_queue(qosst_nm(st));
@@ -1643,7 +1709,7 @@ pub mod acr_qos {
     /// cancellation, lane growth, telemetry, crash replacement (an in-flight task of a crashed worker
     /// gets QosFailed), and stop.
     // local
-    // !caps: (!io !actors !e)
+    // !caps: (!io !actors !try !e)
     fn qos_sched_loop<A, R>(me: Pid<QosCmd<A, R>>, worker_fn: impl Fn(A) -> R, st: QosSt<A, R>) -> Symbol {
         let __xar_msg = recv(); // recv-match
         if matches!(__xar_msg, acr_qos::QosCmd::QosSubmit(..)) {
@@ -1670,12 +1736,9 @@ pub mod acr_qos {
             let id = __xar_msg.id;
             let lane = __xar_msg.lane;
             let from = __xar_msg.reply_to;
-            let rp = qos_reprio(st, id, qos_lane_norm(lane));
+            let rp = qos_reprio(st, id, qos_lane_norm(lane), from);
             let out = head(rp);
-            send(
-                from,
-                acr_qos::QosReply::QosPrioAck(ref_, (al_eq(out, sym(":moved")) || al_eq(out, sym(":same"))))
-            );
+            qos_send(from, acr_qos::QosReply::QosPrioAck(ref_, (al_eq(out, sym(":moved")) || al_eq(out, sym(":same")))));
             qos_sched_loop(me, worker_fn, (if al_eq(out, sym(":moved")) { qos_pump(tail(rp)) } else { tail(rp) }))
         } else if matches!(__xar_msg, acr_qos::QosCmd::QosCancel(..)) {
             let ref_ = __xar_msg.ref_;
@@ -1689,12 +1752,12 @@ pub mod acr_qos {
             let from = __xar_msg.reply_to;
             let cls = (if al_eq(lane, sym(":any")) { sym(":any") } else { qos_lane_norm(lane) });
             let st1 = qos_add_workers(st, me, worker_fn, cls, n);
-            send(from, acr_qos::QosReply::QosLaneAck(ref_, qosst_classes(st1).len()));
+            qos_send(from, acr_qos::QosReply::QosLaneAck(ref_, qosst_classes(st1).len()));
             qos_sched_loop(me, worker_fn, st1)
         } else if matches!(__xar_msg, acr_qos::QosCmd::QosStatsReq(..)) {
             let ref_ = __xar_msg.ref_;
             let from = __xar_msg.reply_to;
-            send(from, acr_qos::QosReply::QosStatsAck(ref_, qos_snapshot(st)));
+            qos_send(from, acr_qos::QosReply::QosStatsAck(ref_, qos_snapshot(st)));
             qos_sched_loop(me, worker_fn, st)
         } else if matches!(__xar_msg, acr_qos::QosCmd::QosSchedStop(..)) {
             let ref_ = __xar_msg.ref_;
@@ -1878,47 +1941,74 @@ pub mod acr_qos {
         }
     }
 
-    /// Wait for the reply to one submitted id (any id when id < 0); nil on timeout (timeout-ms < 0
-    /// waits forever, 0 only takes an already-queued reply).
+    /// Take an already-queued terminal reply from sched for id (any id when id < 0) without waiting:
+    /// (pair :ok reply), or (pair :dead nil) when there is none.
+    // local
     // !caps: !actors
-    pub fn qos_await<R>(id: i64, timeout_ms: i64) -> Option<QosReply<R>> {
-        if (timeout_ms < 0) {
-            let __xar_msg = recv(); // recv-match
-            match __xar_msg {
-                acr_qos::QosReply::QosDone(i, l, v, w, x) if ((id < 0) || (i == id)) => {
-                    acr_qos::QosReply::QosDone(i, l, v, w, x)
-                }
-                acr_qos::QosReply::QosFailed(i, l) if ((id < 0) || (i == id)) => {
-                    acr_qos::QosReply::QosFailed(i, l)
-                }
-                _ => None
+    fn qos_await_drain<A, R>(sched: Pid<QosCmd<A, R>>, id: i64) -> (Symbol, Option<QosReply<R>>) {
+        let __xar_msg = recv_timeout(0); // recv-match
+        match __xar_msg {
+            None => {
+                cons(sym(":dead"), None)
             }
-        } else {
-            let __xar_msg = recv_timeout(timeout_ms); // recv-match
-            match __xar_msg {
-                None => {
-                    None
-                }
-                Some(__xar_m) => {
-                    match __xar_m {
-                        acr_qos::QosReply::QosDone(i, l, v, w, x) if ((id < 0) || (i == id)) => {
-                            acr_qos::QosReply::QosDone(i, l, v, w, x)
-                        }
-                        acr_qos::QosReply::QosFailed(i, l) if ((id < 0) || (i == id)) => {
-                            acr_qos::QosReply::QosFailed(i, l)
-                        }
-                        _ => None
+            Some(__xar_m) => {
+                match __xar_m {
+                    acr_qos::QosReply::QosDone(s, i, l, v, w, x) if ((s == sched) && ((id < 0) || (i == id))) => {
+                        cons(sym(":ok"), acr_qos::QosReply::QosDone(s, i, l, v, w, x))
                     }
+                    acr_qos::QosReply::QosFailed(s, i, l) if ((s == sched) && ((id < 0) || (i == id))) => {
+                        cons(sym(":ok"), acr_qos::QosReply::QosFailed(s, i, l))
+                    }
+                    _ => None
                 }
             }
         }
+    }
+
+    /// Wait until deadline (< 0: none) for sched's terminal reply to id (any id when id < 0), matching
+    /// only that scheduler's replies and probing its liveness after each quiet slice: (pair :ok reply),
+    /// (pair :timeout nil), or (pair :dead nil) once the dispatcher is gone with nothing queued.
+    // local
+    // !caps: (!io !actors)
+    fn qos_await_loop<A, R>(sched: Pid<QosCmd<A, R>>, id: i64, slice: i64, deadline: i64) -> (Symbol, Option<QosReply<R>>) {
+        let __xar_msg = recv_timeout(qos_slice_wait(slice, deadline)); // recv-match
+        match __xar_msg {
+            None => {
+                if ((deadline >= 0) && (sys_time_ns() >= deadline)) {
+                    cons(sym(":timeout"), None)
+                } else if al_truthy(qos_alive_p(sched)) {
+                    qos_await_loop(sched, id, qos_next_slice(slice), deadline)
+                } else {
+                    qos_await_drain(sched, id)
+                }
+            }
+            Some(__xar_m) => {
+                match __xar_m {
+                    acr_qos::QosReply::QosDone(s, i, l, v, w, x) if ((s == sched) && ((id < 0) || (i == id))) => {
+                        cons(sym(":ok"), acr_qos::QosReply::QosDone(s, i, l, v, w, x))
+                    }
+                    acr_qos::QosReply::QosFailed(s, i, l) if ((s == sched) && ((id < 0) || (i == id))) => {
+                        cons(sym(":ok"), acr_qos::QosReply::QosFailed(s, i, l))
+                    }
+                    _ => None
+                }
+            }
+        }
+    }
+
+    /// Wait for sched's reply to one submitted id (any id when id < 0); nil on timeout or once the
+    /// dispatcher is gone (timeout-ms < 0 waits until one of those, 0 only takes an already-queued reply).
+    /// Replies from other schedulers are never taken, even when their ids collide.
+    // !caps: (!io !actors)
+    pub fn qos_await<A, R>(sched: Pid<QosCmd<A, R>>, id: i64, timeout_ms: i64) -> Option<QosReply<R>> {
+        tail(qos_await_loop(sched, id, 25, qos_deadline(timeout_ms)))
     }
 
     /// Value of a QosDone reply, or nil.
     // local
     fn qos_reply_val<R>(rep: QosReply<R>) -> Option<R> {
         match rep {
-            acr_qos::QosReply::QosDone(_, _, v, _, _) => {
+            acr_qos::QosReply::QosDone(_, _, _, v, _, _) => {
                 v
             }
             _ => {
@@ -1937,7 +2027,7 @@ pub mod acr_qos {
         let ref_ = qos_fresh_ref();
         send(sched, acr_qos::QosCmd::QosCancel(ref_, id, me));
         qos_ctl_wait(sched, ref_, 25);
-        let late: Option<QosReply<R>> = qos_await(id, 0);
+        let late: Option<QosReply<R>> = tail(qos_await_drain(sched, id));
         if late.is_none() {
             None
         } else {
@@ -1945,19 +2035,22 @@ pub mod acr_qos {
         }
     }
 
-    /// Synchronous submit: the task result, or nil on failure or timeout (a timed-out task is canceled
-    /// and leaves no stray reply behind).
+    /// Synchronous submit: the task result, or nil on failure, timeout (a timed-out task is canceled and
+    /// leaves no stray reply behind), or the dispatcher's death (even with timeout-ms < 0).
     // !caps: (!io !actors)
     pub fn qos_call<A, R>(sched: Pid<QosCmd<A, R>>, lane: Symbol, arg: A, timeout_ms: i64) -> Option<R> {
         let id = qos_submit(sched, lane, arg);
         if (id < 0) {
             None
         } else {
-            let rep: Option<QosReply<R>> = qos_await(id, timeout_ms);
-            if rep.is_none() {
-                qos_call_abandon(sched, id)
-            } else {
+            let w = qos_await_loop(sched, id, 25, qos_deadline(timeout_ms));
+            let rep: Option<QosReply<R>> = tail(w);
+            if (!rep.is_none()) {
                 qos_reply_val(rep)
+            } else if al_eq(head(w), sym(":dead")) {
+                None
+            } else {
+                qos_call_abandon(sched, id)
             }
         }
     }
@@ -2051,34 +2144,40 @@ pub mod acr_qos {
         }
     }
 
-    /// Usage reports sent by a metered actor to its guard.
+    /// Usage reports sent by a metered actor to its guard: absolute used and peak bytes after every change
+    /// (releases included), so the guard's final view is exact; over marks a refused overrun.
     #[derive(Debug, Clone, PartialEq)]
     pub enum QosGuardMsg {
-        QosUsage(i64, bool),
+        QosUsage(i64, i64, bool),
     }
 
-    /// Supervisor notice delivered when a quota-guarded actor terminates (reason :normal, :error,
-    /// :heap_quota_exceeded, or :unknown when only a liveness probe saw it die), with its last reported
-    /// and peak usage and its quota in bytes.
+    /// Supervisor notice delivered exactly once when a quota-guarded actor terminates (reason :normal,
+    /// :error, :heap_quota_exceeded, :guard_down when its guard died first and the actor was killed, or
+    /// :unknown when only a liveness probe saw it die), with its final used and peak bytes and its quota.
     #[derive(Debug, Clone, PartialEq)]
     pub enum QosNotice {
         QosDown(Symbol, Symbol, i64, i64, i64),
     }
 
+    /// Guard-to-notifier messages: the usage shadow after each report, then the final notice fields.
+    #[derive(Debug, Clone, PartialEq)]
+    pub enum QosNotifyMsg {
+        QosShadow(i64, i64),
+        QosFinal(Symbol, i64, i64),
+    }
+
     /// Allocation meter threaded through a quota-guarded actor: charges are checked against the quota
-    /// (invariant 0 <= used <= quota) and progress is reported to the guard every report-step bytes.
+    /// (invariant 0 <= used <= quota) and every change is reported to the guard.
     pub struct QosMeter {
         pub guard: Pid<QosGuardMsg>,
         pub quota: i64,
         pub used: i64,
         pub peak: i64,
         pub charges: i64,
-        pub report_step: i64,
-        pub reported: i64,
     }
 
-    pub fn make_qosmeter(guard: Pid<QosGuardMsg>, quota: i64, used: i64, peak: i64, charges: i64, report_step: i64, reported: i64) -> QosMeter {
-        QosMeter { guard, quota, used, peak, charges, report_step, reported }
+    pub fn make_qosmeter(guard: Pid<QosGuardMsg>, quota: i64, used: i64, peak: i64, charges: i64) -> QosMeter {
+        QosMeter { guard, quota, used, peak, charges }
     }
 
     /// Start-up handoff from a freshly spawned quota-guarded actor to its creator.
@@ -2104,18 +2203,23 @@ pub mod acr_qos {
         1152921504606846975
     }
 
-    /// Send a usage report, retrying up to tries more times (1 ms apart) while the guard's mailbox is
-    /// full; a raised mailbox-full never escapes, so the quota error is always what the caller sees.
+    /// Largest of three byte counts.
+    // local
+    fn qos_max3(a: i64, b: i64, c: i64) -> i64 {
+        let ab = (if (a > b) { a } else { b });
+        if (ab > c) {
+            ab
+        } else {
+            c
+        }
+    }
+
+    /// Send a usage report, retrying up to tries more times (1 ms apart) while the send raises (a full guard
+    /// mailbox); a raised send failure never escapes. t once the runtime took the report.
     // local
     // !caps: (!actors !try)
-    fn qos_report(g: Pid<QosGuardMsg>, used: i64, over: bool, tries: i64) -> bool {
-        let r = xa_try(
-            (|| -> bool {
-                send(g, acr_qos::QosGuardMsg::QosUsage(used, over));
-                true
-            })
-        );
-        if (vecp(r) && al_eq(al_at(r, 0), sym("ok"))) {
+    fn qos_report(g: Pid<QosGuardMsg>, used: i64, peak: i64, over: bool, tries: i64) -> bool {
+        if al_truthy(qos_send(g, acr_qos::QosGuardMsg::QosUsage(used, peak, over))) {
             true
         } else if (tries <= 0) {
             None
@@ -2130,14 +2234,16 @@ pub mod acr_qos {
                                         }
                 }
             }
-            qos_report(g, used, over, al_wrap((tries - 1)))
+            qos_report(g, used, peak, over, al_wrap((tries - 1)))
         }
     }
 
     /// Charge bytes (>= 0) against the meter. The fit test compares against the remaining capacity
     /// before adding, so no charge (even 2^60-1) can wrap the meter. Crossing the quota delivers the
     /// overrun to the guard (retrying while its mailbox is full), which kills the actor even if it
-    /// catches the raised "heap_quota_exceeded". A negative charge raises "qos: negative byte count".
+    /// catches the raised "heap_quota_exceeded". Every accepted charge is reported. The guard's death is
+    /// enforced by its link to the actor (and, for an actor that traps exits, the hidden notifier's
+    /// untrappable kill), not by charges. A negative charge raises "qos: negative byte count".
     // !caps: (!actors !try)
     pub fn qos_charge(m: QosMeter, bytes: i64) -> QosMeter {
         let used0 = qosmeter_used(m);
@@ -2150,43 +2256,30 @@ pub mod acr_qos {
             } else {
                 al_wrap((used0 + bytes))
             };
-            qos_report(qosmeter_guard(m), sat, true, 5000);
+            qos_report(qosmeter_guard(m), sat, sat, true, 5000);
             panic!("{}", "heap_quota_exceeded");
         } else {
             let used = al_wrap((used0 + bytes));
             let peak = (if (used > qosmeter_peak(m)) { used } else { qosmeter_peak(m) });
-            let due = (al_wrap((used - qosmeter_reported(m))) >= qosmeter_report_step(m));
-            if al_truthy(due) {
-                qos_report(qosmeter_guard(m), used, None, 0);
+            if (bytes > 0) {
+                qos_report(qosmeter_guard(m), used, peak, None, 0);
             }
-            make_qosmeter(
-                qosmeter_guard(m),
-                qosmeter_quota(m),
-                used,
-                peak,
-                al_wrap((qosmeter_charges(m) + 1)),
-                qosmeter_report_step(m),
-                (if al_truthy(due) { used } else { qosmeter_reported(m) })
-            )
+            make_qosmeter(qosmeter_guard(m), qosmeter_quota(m), used, peak, al_wrap((qosmeter_charges(m) + 1)))
         }
     }
 
-    /// Return bytes (>= 0) the actor no longer retains to the meter (usage never drops below 0); a
-    /// negative count raises "qos: negative byte count", matching qos-charge.
+    /// Return bytes (>= 0) the actor no longer retains to the meter (usage never drops below 0) and report
+    /// the new usage; a negative count raises "qos: negative byte count", matching qos-charge.
+    // !caps: (!actors !try)
     pub fn qos_release(m: QosMeter, bytes: i64) -> QosMeter {
         if (bytes < 0) {
             panic!("{}", "qos: negative byte count");
         } else {
             let used = (if (bytes > qosmeter_used(m)) { 0 } else { al_wrap((qosmeter_used(m) - bytes)) });
-            make_qosmeter(
-                qosmeter_guard(m),
-                qosmeter_quota(m),
-                used,
-                qosmeter_peak(m),
-                qosmeter_charges(m),
-                qosmeter_report_step(m),
-                (if (used < qosmeter_reported(m)) { used } else { qosmeter_reported(m) })
-            )
+            if (used < qosmeter_used(m)) {
+                qos_report(qosmeter_guard(m), used, qosmeter_peak(m), None, 0);
+            }
+            make_qosmeter(qosmeter_guard(m), qosmeter_quota(m), used, qosmeter_peak(m), qosmeter_charges(m))
         }
     }
 
@@ -2201,7 +2294,7 @@ pub mod acr_qos {
         map_put(map_put(map_put(map_put(map_put(HashMap::new(), "used", qosmeter_used(m)), "peak", qosmeter_peak(m)), "quota", qosmeter_quota(m)), "remaining", al_wrap((qosmeter_quota(m) - qosmeter_used(m)))), "charges", qosmeter_charges(m))
     }
 
-    /// Map a local monitor reason onto the notice reason vocabulary.
+    /// Map a local exit reason onto the notice reason vocabulary.
     // local
     fn qos_down_reason(why: Symbol, over: bool) -> Symbol {
         if al_truthy(over) {
@@ -2213,87 +2306,148 @@ pub mod acr_qos {
         }
     }
 
-    /// Fold reports already queued behind a death into (pair over peak), then send the notice.
+    /// Fold reports already queued behind the actor's exit, then hand the final notice to the notifier,
+    /// which delivers it, so the notice still goes out exactly once if this guard dies right after.
     // local
-    // !caps: !actors
-    fn qos_guard_final<M>(id: Symbol, w: Pid<M>, quota: i64, sup_pid: Pid<QosNotice>, used: i64, peak: i64, over: bool, why: Symbol) -> Symbol {
+    // !caps: (!actors !try)
+    fn qos_guard_final<M>(w: Pid<M>, quota: i64, nt: Pid<QosNotifyMsg>, used: i64, peak: i64, over: bool, why: Symbol) -> Symbol {
         let __xar_msg = recv_timeout(0); // recv-match
         match __xar_msg {
             None => {
-                send(
-                    sup_pid,
-                    acr_qos::QosNotice::QosDown(
-                        id,
-                        (if al_truthy(over) { sym(":heap_quota_exceeded") } else { why }),
-                        used,
-                        peak,
-                        quota
-                    )
-                );
+                qos_send(nt, acr_qos::QosNotifyMsg::QosFinal(
+                    (if al_truthy(over) { sym(":heap_quota_exceeded") } else { why }),
+                    used,
+                    peak
+                ));
                 sym("done")
             }
             Some(__xar_m) => {
                 match __xar_m {
-                    acr_qos::QosGuardMsg::QosUsage(u, o) => {
-                        qos_guard_final(id, w, quota, sup_pid, u, (if (u > peak) { u } else { peak }), (if al_truthy(over) { over } else { (if al_truthy(o) { o } else { (u > quota) }) }), why)
+                    acr_qos::QosGuardMsg::QosUsage(u, p, o) => {
+                        qos_guard_final(w, quota, nt, u, qos_max3(peak, p, u), (if al_truthy(over) { over } else { (if al_truthy(o) { o } else { (u > quota) }) }), why)
                     }
                 }
             }
         }
     }
 
-    /// Guard watchdog loop: tracks reported usage, kills the actor on overrun, and on its exit sends
-    /// exactly one QosDown notice to the supervisor. A liveness probe after 5 s of silence covers a
-    /// `down` the runtime dropped on a full mailbox, so the guard never waits forever.
+    /// Guard watchdog loop: trapping the exit of the actor it is linked to, it tracks reported usage
+    /// (mirroring it to the notifier), kills the actor on overrun, and finalizes once it exits. A
+    /// liveness probe after 5 s of silence covers an exit notice the runtime dropped on a full mailbox.
     // local
-    // !caps: (!io !actors)
-    fn qos_guard_loop<M>(id: Symbol, w: Pid<M>, quota: i64, sup_pid: Pid<QosNotice>, used: i64, peak: i64, over: bool) -> Symbol {
+    // !caps: (!io !actors !try)
+    fn qos_guard_loop<M>(w: Pid<M>, quota: i64, nt: Pid<QosNotifyMsg>, used: i64, peak: i64, over: bool) -> Symbol {
         let __xar_msg = recv_timeout(5000); // recv-match
         match __xar_msg {
             None => {
                 if al_truthy(qos_alive_p(w)) {
-                    qos_guard_loop(id, w, quota, sup_pid, used, peak, over)
+                    qos_guard_loop(w, quota, nt, used, peak, over)
                 } else {
-                    qos_guard_final(id, w, quota, sup_pid, used, peak, over, sym(":unknown"))
+                    qos_guard_final(w, quota, nt, used, peak, over, sym(":unknown"))
                 }
             }
             Some(__xar_m) => {
                 if matches!(__xar_m, acr_qos::QosGuardMsg::QosUsage(..)) {
                     let u = __xar_m.used;
+                    let p = __xar_m.peak;
                     let o = __xar_m.over;
                     let now_over = (if al_truthy(over) { over } else { (if al_truthy(o) { o } else { (u > quota) }) });
+                    let pk = qos_max3(peak, p, u);
                     if (al_truthy(now_over) && (!al_truthy(over))) {
                         sup::exit_actor(w, sym("kill"));
                     }
-                    qos_guard_loop(id, w, quota, sup_pid, u, (if (u > peak) { u } else { peak }), now_over)
-                } else if ((is_pair(__xar_m) && (head(__xar_m) == sym("down")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) &&
+                    qos_send(nt, acr_qos::QosNotifyMsg::QosShadow(u, pk));
+                    qos_guard_loop(w, quota, nt, u, pk, now_over)
+                } else if ((is_pair(__xar_m) && (head(__xar_m) == sym("exit")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) &&
                     (|p, why| (al_truthy(pidp(p)) && (p == w)))(head(tail(__xar_m)), head(tail(tail(__xar_m))))) {
                     let p = head(tail(__xar_m));
                     let why = head(tail(tail(__xar_m)));
-                    qos_guard_final(id, w, quota, sup_pid, used, peak, over, qos_down_reason((if symbolp(why) { why } else { sym("error") }), None))
+                    qos_guard_final(w, quota, nt, used, peak, over, qos_down_reason((if symbolp(why) { why } else { sym("error") }), None))
                 } else {
-                    qos_guard_loop(id, w, quota, sup_pid, used, peak, over)
+                    qos_guard_loop(w, quota, nt, used, peak, over)
                 }
             }
         }
     }
 
+    /// Hidden notifier loop (its pid is never handed out): it sends the single QosDown, either the guard's
+    /// final notice or, when the guard dies first, :guard_down with the last usage shadow after killing
+    /// the guarded actor, which could otherwise keep running without a quota.
+    // local
+    // !caps: (!actors !try)
+    fn qos_notify_loop<M>(id: Symbol, w: Pid<M>, g: Pid<QosGuardMsg>, quota: i64, sup_pid: Pid<QosNotice>, used: i64, peak: i64, w_dead: bool) -> Symbol {
+        let __xar_msg = recv(); // recv-match
+        if matches!(__xar_msg, acr_qos::QosNotifyMsg::QosShadow(..)) {
+            let u = __xar_msg.used;
+            let p = __xar_msg.peak;
+            qos_notify_loop(id, w, g, quota, sup_pid, u, p, w_dead)
+        } else if matches!(__xar_msg, acr_qos::QosNotifyMsg::QosFinal(..)) {
+            let why = __xar_msg.reason;
+            let u = __xar_msg.used;
+            let p = __xar_msg.peak;
+            qos_send(sup_pid, acr_qos::QosNotice::QosDown(id, why, u, p, quota));
+            sym("done")
+        } else if ((is_pair(__xar_msg) && (head(__xar_msg) == sym("down")) && (is_pair(tail(__xar_msg)) && (is_pair(tail(tail(__xar_msg))) && tail(tail(tail(__xar_msg))).is_none()))) &&
+            (|q| (al_truthy(pidp(q)) && (q == w)))(head(tail(__xar_msg)))) {
+            let q = head(tail(__xar_msg));
+            qos_notify_loop(id, w, g, quota, sup_pid, used, peak, true)
+        } else if ((is_pair(__xar_msg) && (head(__xar_msg) == sym("exit")) && (is_pair(tail(__xar_msg)) && (is_pair(tail(tail(__xar_msg))) && tail(tail(tail(__xar_msg))).is_none()))) &&
+            (|q| (al_truthy(pidp(q)) && (q == g)))(head(tail(__xar_msg)))) {
+            let q = head(tail(__xar_msg));
+            sup::exit_actor(w, sym("kill"));
+            if al_truthy(w_dead) {
+                true;
+            } else {
+                let __xar_msg_2 = recv_timeout(5000); // recv-match
+                match __xar_msg_2 {
+                    None => {
+                        true;
+                    }
+                    Some(__xar_m) => {
+                        if ((is_pair(__xar_m) && (head(__xar_m) == sym("down")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) &&
+                            (|q2| (al_truthy(pidp(q2)) && (q2 == w)))(head(tail(__xar_m)))) {
+                            let q2 = head(tail(__xar_m));
+                            true;
+                        }
+                    }
+                }
+            }
+            qos_send(sup_pid, acr_qos::QosNotice::QosDown(id, sym(":guard_down"), used, peak, quota));
+            sym("guard-down")
+        } else {
+            qos_notify_loop(id, w, g, quota, sup_pid, used, peak, w_dead)
+        }
+    }
+
+    /// Guard entry: trap exits and link the actor (so killing the guard also kills the actor), start the
+    /// hidden notifier, then release the actor's start gate.
+    // local
+    // !caps: (!io !actors !try)
+    fn qos_guard_start<M>(id: Symbol, w: Pid<M>, gate: Pid<QosGuardMsg>, quota: i64, sup_pid: Pid<QosNotice>) -> Symbol {
+        sup::trap_exit(true);
+        sup::link(w);
+        let g: Pid<QosGuardMsg> = self_();
+        let nt: Pid<QosNotifyMsg> = spawn(
+            (|| {
+                sup::trap_exit(true);
+                sup::link(g);
+                monitor(w);
+                qos_notify_loop(id, w, g, quota, sup_pid, 0, 0, None)
+            }),
+            None
+        );
+        qos_send(gate, acr_qos::QosGuardMsg::QosUsage(0, 0, None));
+        qos_guard_loop(w, quota, nt, 0, 0, None)
+    }
+
     /// Spawn body under a heap quota (bytes; <= 0 uses ALIEN_ACR_HEAP_QUOTA_KB when rt-qos is enabled,
-    /// else 64 MiB). A guard actor monitors the body; when the body charges past its quota it is
-    /// killed and sup-pid receives (QosDown id :heap_quota_exceeded used peak quota) while siblings
-    /// keep running. Normal and crashed exits are reported as :normal and :error.
-    // !caps: (!io !fs-ro !actors !e)
+    /// else 64 MiB). A guard actor linked to the body kills it when it charges past its quota, and sup-pid
+    /// receives (QosDown id :heap_quota_exceeded used peak quota) while siblings keep running. Normal and
+    /// crashed exits are reported as :normal and :error; killing the guard kills the body (:guard_down).
+    // !caps: (!io !fs-ro !actors !try !e)
     pub fn qos_spawn_quota<M, R>(sup_pid: Pid<QosNotice>, id: Symbol, quota: i64, body: impl Fn(QosMeter) -> R) -> QosHandle<M> {
         let qkb = (if (quota > 0) { 0 } else { qosconfig_heap_quota_kb(qos_config()) });
         let q = (if (quota > 0) { quota } else { (if (qkb > 0) { al_wrap((qkb * 1024)) } else { 67108864 }) });
-        let step = {
-            let s = al_wrap(al_div(q, 16));
-            if (s < 4096) {
-                4096
-            } else {
-                s
-            }
-        };
         let ref_ = qos_fresh_ref();
         let me: Pid<QosHandoff<M>> = self_();
         let w0: Pid<M> = spawn(
@@ -2302,22 +2456,27 @@ pub mod acr_qos {
                 let wm: Pid<M> = self_();
                 let g: Pid<QosGuardMsg> = spawn(
                     (|| {
-                        monitor(wm);
-                        send(wg, acr_qos::QosGuardMsg::QosUsage(0, None));
-                        qos_guard_loop(id, wm, q, sup_pid, 0, 0, None)
+                        qos_guard_start(id, wm, wg, q, sup_pid)
                     }),
                     None
                 );
                 {
-                    let __xar_msg = recv(); // recv-match
+                    let __xar_msg = recv_timeout(10000); // recv-match
                     match __xar_msg {
-                        acr_qos::QosGuardMsg::QosUsage(_, _) => {
-                            true;
+                        None => {
+                            panic!("{}", "qos-spawn-quota: guard failed to start");
+                        }
+                        Some(__xar_m) => {
+                            match __xar_m {
+                                acr_qos::QosGuardMsg::QosUsage(_, _, _) => {
+                                    true;
+                                }
+                            }
                         }
                     }
                 }
                 send(me, acr_qos::QosHandoff::QosHandoffMsg(ref_, wm, g));
-                body(make_qosmeter(g, q, 0, 0, 0, step, 0))
+                body(make_qosmeter(g, q, 0, 0, 0))
             }),
             None
         );
@@ -2363,9 +2522,12 @@ pub mod acr_qos {
     pub type QosChanStats = HashMap<String, i64>;
 
     /// Replies sent by a channel broker (QosRCancelAck canceled=nil means the decision was sent first).
+    /// QosRGot hands over an item at the same nesting depth its QosPut carried it, so any value a producer
+    /// could send can be delivered; QosRItem carries the other receive outcomes.
     #[derive(Debug, Clone, PartialEq)]
     pub enum QosChanReply<V> {
         QosRSent(i64, QosSendResult),
+        QosRGot(i64, V),
         QosRCancelAck(i64, bool),
         QosRItem(i64, QosRecvResult<V>),
         QosRStats(i64, QosChanStats),
@@ -2573,25 +2735,24 @@ pub mod acr_qos {
         }, "sent", 1))
     }
 
-    /// Deliver x straight to the consumer's blocked take, or enqueue it.
+    /// Deliver x straight to the consumer's blocked take, or enqueue it (also when that delivery fails,
+    /// so an accepted item is never lost).
     // local
-    // !caps: !actors
+    // !caps: (!actors !try)
     fn qos_cs_offer<V>(st: QosChanSt<V>, x: V) -> QosChanSt<V> {
         let w = qoschanst_waiter(st);
         if w.is_none() {
             qos_cs_enqueue(st, x)
-        } else {
-            send(
-                qoswaiter_reply_to(w),
-                acr_qos::QosChanReply::QosRItem(qoswaiter_ref(w), acr_qos::QosRecvResult::QosGot(x))
-            );
+        } else if al_truthy(qos_send(qoswaiter_reply_to(w), acr_qos::QosChanReply::QosRGot(qoswaiter_ref(w), x))) {
             qos_cs_bump(qos_cs_bump(qos_cs_wait(st, None), "sent", 1), "received", 1)
+        } else {
+            qos_cs_enqueue(qos_cs_wait(st, None), x)
         }
     }
 
     /// Admit parked producers in FIFO order while back-pressure is released, releasing their watch.
     // local
-    // !caps: !actors
+    // !caps: (!actors !try)
     fn qos_cs_admit<V>(st: QosChanSt<V>) -> QosChanSt<V> {
         let pf0 = qoschanst_pfront(st);
         let pf = (if pf0.is_none() { reverse(qoschanst_pback(st)) } else { pf0 });
@@ -2601,22 +2762,29 @@ pub mod acr_qos {
         } else {
             let p = head(pf);
             let st1 = qos_cs_offer(qos_cs_park(st, tail(pf), pb, al_wrap((qoschanst_npark(st) - 1))), qosparked_val(p));
-            send(
-                qosparked_reply_to(p),
-                acr_qos::QosChanReply::QosRSent(
-                    qosparked_ref(p),
-                    acr_qos::QosSendResult::QosAccepted(qoschanst_depth(st1))
-                )
-            );
-            send(qoschanst_watcher(st), acr_qos::QosWatchCmd::QosUnwatch(qosparked_reply_to(p)));
+            qos_send(qosparked_reply_to(p), acr_qos::QosChanReply::QosRSent(
+                qosparked_ref(p),
+                acr_qos::QosSendResult::QosAccepted(qoschanst_depth(st1))
+            ));
+            qos_send(qoschanst_watcher(st), acr_qos::QosWatchCmd::QosUnwatch(qosparked_reply_to(p)));
             qos_cs_admit(st1)
+        }
+    }
+
+    /// Persist a normalized item FIFO, so a non-empty FIFO always has a non-empty front to peek.
+    // local
+    fn qos_cs_norm<V>(st: QosChanSt<V>) -> QosChanSt<V> {
+        if (qoschanst_front(st).is_none() && (!qoschanst_back(st).is_none())) {
+            qos_cs_items(st, reverse(qoschanst_back(st)), None, qoschanst_depth(st))
+        } else {
+            st
         }
     }
 
     /// Pop the oldest item as (pair (list item) state), with an empty list when the FIFO is empty (so a
     /// nil payload is never mistaken for emptiness), releasing back-pressure at the low watermark.
     // local
-    // !caps: !actors
+    // !caps: (!actors !try)
     fn qos_cs_pop<V>(st: QosChanSt<V>) -> (Vec<V>, QosChanSt<V>) {
         let front0 = qoschanst_front(st);
         let front = (if front0.is_none() { reverse(qoschanst_back(st)) } else { front0 });
@@ -2634,25 +2802,25 @@ pub mod acr_qos {
 
     /// Wake every parked producer with res and release its watch, returning how many were woken.
     // local
-    // !caps: !actors
+    // !caps: (!actors !try)
     fn qos_wake_parked<V>(ps: Vec<QosParked<V>>, res: QosSendResult, watcher: Pid<QosWatchCmd<V>>, n: i64) -> i64 {
         if ps.is_none() {
             n
         } else {
-            send(qosparked_reply_to(head(ps)), acr_qos::QosChanReply::QosRSent(qosparked_ref(head(ps)), res));
-            send(watcher, acr_qos::QosWatchCmd::QosUnwatch(qosparked_reply_to(head(ps))));
+            qos_send(qosparked_reply_to(head(ps)), acr_qos::QosChanReply::QosRSent(qosparked_ref(head(ps)), res));
+            qos_send(watcher, acr_qos::QosWatchCmd::QosUnwatch(qosparked_reply_to(head(ps))));
             qos_wake_parked(tail(ps), res, watcher, al_wrap((n + 1)))
         }
     }
 
     /// Wake the consumer's blocked take, if any, with res.
     // local
-    // !caps: !actors
+    // !caps: (!actors !try)
     fn qos_wake_waiter<V>(w: Option<QosWaiter<V>>, res: QosRecvResult<V>) -> bool {
         if w.is_none() {
             None
         } else {
-            send(qoswaiter_reply_to(w), acr_qos::QosChanReply::QosRItem(qoswaiter_ref(w), res));
+            qos_send(qoswaiter_reply_to(w), acr_qos::QosChanReply::QosRItem(qoswaiter_ref(w), res));
             true
         }
     }
@@ -2683,9 +2851,9 @@ pub mod acr_qos {
 
     /// Bind c as the consumer and watch it so its death wakes blocked producers.
     // local
-    // !caps: !actors
+    // !caps: (!actors !try)
     fn qos_cs_bind<V>(st: QosChanSt<V>, c: Pid<QosChanReply<V>>) -> QosChanSt<V> {
-        send(qoschanst_watcher(st), acr_qos::QosWatchCmd::QosWatch(c));
+        qos_send(qoschanst_watcher(st), acr_qos::QosWatchCmd::QosWatch(c));
         qos_cs_term(st, c, qoschanst_dead(st), qoschanst_closed(st))
     }
 
@@ -2698,65 +2866,61 @@ pub mod acr_qos {
     /// Answer one put request according to the channel state; a blocking put that must wait is parked
     /// and its producer watched, so a producer that dies while parked is pruned.
     // local
-    // !caps: !actors
+    // !caps: (!actors !try)
     fn qos_cs_put<V>(st: QosChanSt<V>, ref_: i64, x: V, block: bool, from: Pid<QosChanReply<V>>) -> QosChanSt<V> {
         if al_truthy(qoschanst_closed(st)) {
-            send(from, acr_qos::QosChanReply::QosRSent(ref_, acr_qos::QosSendResult::QosClosed));
+            qos_send(from, acr_qos::QosChanReply::QosRSent(ref_, acr_qos::QosSendResult::QosClosed));
             st
         } else if al_truthy(qoschanst_dead(st)) {
-            send(from, acr_qos::QosChanReply::QosRSent(ref_, acr_qos::QosSendResult::QosDeadConsumer));
+            qos_send(from, acr_qos::QosChanReply::QosRSent(ref_, acr_qos::QosSendResult::QosDeadConsumer));
             st
         } else if (!al_truthy(qoschanst_bp(st))) {
             let st1 = qos_cs_offer(st, x);
-            send(
-                from,
-                acr_qos::QosChanReply::QosRSent(ref_, acr_qos::QosSendResult::QosAccepted(qoschanst_depth(st1)))
-            );
+            qos_send(from, acr_qos::QosChanReply::QosRSent(ref_, acr_qos::QosSendResult::QosAccepted(qoschanst_depth(st1))));
             st1
         } else if al_truthy(block) {
-            send(qoschanst_watcher(st), acr_qos::QosWatchCmd::QosWatch(from));
+            qos_send(qoschanst_watcher(st), acr_qos::QosWatchCmd::QosWatch(from));
             qos_cs_park(st, qoschanst_pfront(st), cons(make_qosparked(ref_, x, from), qoschanst_pback(st)), al_wrap((qoschanst_npark(st) + 1)))
         } else {
-            send(
-                from,
-                acr_qos::QosChanReply::QosRSent(ref_, acr_qos::QosSendResult::QosFull(qoschanst_depth(st)))
-            );
+            qos_send(from, acr_qos::QosChanReply::QosRSent(ref_, acr_qos::QosSendResult::QosFull(qoschanst_depth(st))));
             qos_cs_bump(st, "full", 1)
         }
     }
 
     /// Answer one take request. Only the bound consumer may take (the first taker binds when nobody
     /// is bound); others get QosRecvDenied. A dead or closed-and-empty channel answers QosRecvClosed.
+    /// The oldest item is removed only once its delivery succeeded, so a failed send never loses it.
     // local
-    // !caps: !actors
+    // !caps: (!actors !try)
     fn qos_cs_take<V>(st0: QosChanSt<V>, ref_: i64, block: bool, from: Pid<QosChanReply<V>>) -> QosChanSt<V> {
         let c = qoschanst_consumer(st0);
         if al_truthy(qoschanst_dead(st0)) {
-            send(from, acr_qos::QosChanReply::QosRItem(ref_, acr_qos::QosRecvResult::QosRecvClosed));
+            qos_send(from, acr_qos::QosChanReply::QosRItem(ref_, acr_qos::QosRecvResult::QosRecvClosed));
             st0
         } else if ((!c.is_none()) && (!(c == from))) {
-            send(from, acr_qos::QosChanReply::QosRItem(ref_, acr_qos::QosRecvResult::QosRecvDenied));
+            qos_send(from, acr_qos::QosChanReply::QosRItem(ref_, acr_qos::QosRecvResult::QosRecvDenied));
             qos_cs_bump(st0, "denied", 1)
         } else {
-            let st = if (c.is_none() && (!al_truthy(qoschanst_closed(st0)))) {
+            let st = qos_cs_norm(if (c.is_none() && (!al_truthy(qoschanst_closed(st0)))) {
                 qos_cs_bind(st0, from)
             } else {
                 st0
-            };
-            let popped = qos_cs_pop(st);
-            let items = head(popped);
-            let st1 = tail(popped);
-            if (!items.is_none()) {
-                send(from, acr_qos::QosChanReply::QosRItem(ref_, acr_qos::QosRecvResult::QosGot(head(items))));
-                st1
-            } else if al_truthy(qoschanst_closed(st1)) {
-                send(from, acr_qos::QosChanReply::QosRItem(ref_, acr_qos::QosRecvResult::QosRecvClosed));
-                st1
+            });
+            let front = qoschanst_front(st);
+            if (!front.is_none()) {
+                if al_truthy(qos_send(from, acr_qos::QosChanReply::QosRGot(ref_, head(front)))) {
+                    tail(qos_cs_pop(st))
+                } else {
+                    st
+                }
+            } else if al_truthy(qoschanst_closed(st)) {
+                qos_send(from, acr_qos::QosChanReply::QosRItem(ref_, acr_qos::QosRecvResult::QosRecvClosed));
+                st
             } else if al_truthy(block) {
-                qos_cs_wait(st1, make_qoswaiter(ref_, from))
+                qos_cs_wait(st, make_qoswaiter(ref_, from))
             } else {
-                send(from, acr_qos::QosChanReply::QosRItem(ref_, acr_qos::QosRecvResult::QosEmpty));
-                st1
+                qos_send(from, acr_qos::QosChanReply::QosRItem(ref_, acr_qos::QosRecvResult::QosEmpty));
+                st
             }
         }
     }
@@ -2764,7 +2928,7 @@ pub mod acr_qos {
     /// React to a watched actor's death: the consumer's death drops queued items and wakes parked
     /// producers with QosDeadConsumer; a dead producer's parked puts are pruned.
     // local
-    // !caps: !actors
+    // !caps: (!actors !try)
     fn qos_cs_down<V>(st: QosChanSt<V>, who: Pid<QosChanReply<V>>) -> QosChanSt<V> {
         let c = qoschanst_consumer(st);
         if ((!c.is_none()) && (c == who) && (!al_truthy(qoschanst_dead(st)))) {
@@ -2785,7 +2949,7 @@ pub mod acr_qos {
     /// Close: wake parked producers with QosClosed and a blocked take with QosRecvClosed; queued items
     /// stay receivable and the broker exits once the FIFO is empty.
     // local
-    // !caps: !actors
+    // !caps: (!actors !try)
     fn qos_cs_close<V>(st: QosChanSt<V>) -> QosChanSt<V> {
         qos_wake_parked(qos_cs_parked(st), acr_qos::QosSendResult::QosClosed, qoschanst_watcher(st), 0);
         qos_wake_waiter(qoschanst_waiter(st), acr_qos::QosRecvResult::QosRecvClosed);
@@ -2795,7 +2959,7 @@ pub mod acr_qos {
     /// Continue the broker loop, or exit (terminating the actor and, through its link, the watcher)
     /// once the channel is closed and drained.
     // local
-    // !caps: !actors
+    // !caps: (!actors !try)
     fn qos_chan_next<V>(st: QosChanSt<V>) -> Symbol {
         if (al_truthy(qoschanst_closed(st)) && (qoschanst_depth(st) == 0)) {
             sym("closed")
@@ -2806,7 +2970,7 @@ pub mod acr_qos {
 
     /// Broker recv-match TCO loop.
     // local
-    // !caps: !actors
+    // !caps: (!actors !try)
     fn qos_chan_loop<V>(st: QosChanSt<V>) -> Symbol {
         let __xar_msg = recv(); // recv-match
         match __xar_msg {
@@ -2815,9 +2979,9 @@ pub mod acr_qos {
             }
             acr_qos::QosChanCmd::QosPutCancel(ref_, from) => {
                 let hit = qos_unpark(qos_cs_parked(st), ref_, from, None);
-                send(from, acr_qos::QosChanReply::QosRCancelAck(ref_, head(hit)));
+                qos_send(from, acr_qos::QosChanReply::QosRCancelAck(ref_, head(hit)));
                 if al_truthy(head(hit)) {
-                    send(qoschanst_watcher(st), acr_qos::QosWatchCmd::QosUnwatch(from));
+                    qos_send(qoschanst_watcher(st), acr_qos::QosWatchCmd::QosUnwatch(from));
                     qos_chan_next(qos_cs_bump(qos_cs_park(st, tail(hit), None, al_wrap((qoschanst_npark(st) - 1))), "timeouts", 1))
                 } else {
                     qos_chan_next(st)
@@ -2829,32 +2993,32 @@ pub mod acr_qos {
             acr_qos::QosChanCmd::QosTakeCancel(ref_, from) => {
                 let w = qoschanst_waiter(st);
                 let hit = ((!w.is_none()) && ((qoswaiter_ref(w) == ref_) && (qoswaiter_reply_to(w) == from)));
-                send(from, acr_qos::QosChanReply::QosRCancelAck(ref_, hit));
+                qos_send(from, acr_qos::QosChanReply::QosRCancelAck(ref_, hit));
                 qos_chan_next((if al_truthy(hit) { qos_cs_bump(qos_cs_wait(st, None), "timeouts", 1) } else { st }))
             }
             acr_qos::QosChanCmd::QosBind(ref_, c) => {
                 let cur = qoschanst_consumer(st);
                 if (al_truthy(qoschanst_dead(st)) || al_truthy(qoschanst_closed(st))) {
-                    send(c, acr_qos::QosChanReply::QosRBind(ref_, None));
+                    qos_send(c, acr_qos::QosChanReply::QosRBind(ref_, None));
                     qos_chan_next(st)
                 } else if cur.is_none() {
-                    send(c, acr_qos::QosChanReply::QosRBind(ref_, true));
+                    qos_send(c, acr_qos::QosChanReply::QosRBind(ref_, true));
                     qos_chan_next(qos_cs_bind(st, c))
                 } else if (cur == c) {
-                    send(c, acr_qos::QosChanReply::QosRBind(ref_, true));
+                    qos_send(c, acr_qos::QosChanReply::QosRBind(ref_, true));
                     qos_chan_next(st)
                 } else {
-                    send(c, acr_qos::QosChanReply::QosRBind(ref_, None));
+                    qos_send(c, acr_qos::QosChanReply::QosRBind(ref_, None));
                     qos_chan_next(qos_cs_bump(st, "bind_rejected", 1))
                 }
             }
             acr_qos::QosChanCmd::QosCStats(ref_, from) => {
-                send(from, acr_qos::QosChanReply::QosRStats(ref_, qos_cs_snapshot(st)));
+                qos_send(from, acr_qos::QosChanReply::QosRStats(ref_, qos_cs_snapshot(st)));
                 qos_chan_next(st)
             }
             acr_qos::QosChanCmd::QosCClose(ref_, from) => {
                 let st1 = qos_cs_close(st);
-                send(from, acr_qos::QosChanReply::QosRAck(ref_));
+                qos_send(from, acr_qos::QosChanReply::QosRAck(ref_));
                 qos_chan_next(st1)
             }
             acr_qos::QosChanCmd::QosWatchDown(who) => {
@@ -2882,7 +3046,7 @@ pub mod acr_qos {
     /// each death to the broker; when the broker exits the watcher unlinks everyone and exits, so a
     /// closed channel leaves no actor, link, or monitor behind.
     // local
-    // !caps: !actors
+    // !caps: (!actors !try)
     fn qos_watch_loop<V>(broker: Pid<QosChanCmd<V>>, cnt: HashMap<Pid<QosChanReply<V>>, i64>) -> Symbol {
         let __xar_msg = recv(); // recv-match
         if matches!(__xar_msg, acr_qos::QosWatchCmd::QosWatch(..)) {
@@ -2910,7 +3074,7 @@ pub mod acr_qos {
                 qos_unlink_all(map_keys(cnt));
                 sym("done")
             } else if cnt.contains_key(q) {
-                send(broker, acr_qos::QosChanCmd::QosWatchDown(q));
+                qos_send(broker, acr_qos::QosChanCmd::QosWatchDown(q));
                 qos_watch_loop(broker, map_del(cnt, q))
             } else {
                 qos_watch_loop(broker, cnt)
@@ -2922,7 +3086,7 @@ pub mod acr_qos {
 
     /// Watcher entry: trap exits and link the broker (a broker that already exited reports noproc).
     // local
-    // !caps: !actors
+    // !caps: (!actors !try)
     fn qos_watch_start<V>(broker: Pid<QosChanCmd<V>>) -> Symbol {
         sup::trap_exit(true);
         sup::link(broker);
@@ -2931,7 +3095,7 @@ pub mod acr_qos {
 
     /// Create a bounded channel: back-pressure engages when depth reaches high (<= 0 uses
     /// ALIEN_ACR_MBOX_WATERMARK under rt-qos, else 1024) and releases at low (clamped below high).
-    // !caps: (!fs-ro !actors)
+    // !caps: (!fs-ro !actors !try)
     pub fn qos_chan_new<V>(high: i64, low: i64) -> Pid<QosChanCmd<V>> {
         let wm = (if (high > 0) { 0 } else { qosconfig_mbox_watermark(qos_config()) });
         let h = (if (high > 0) { high } else { (if (wm > 0) { wm } else { 1024 }) });
@@ -2965,6 +3129,9 @@ pub mod acr_qos {
                     acr_qos::QosChanReply::QosRSent(r2, x) if (r2 == ref_) => {
                         cons(sym(":ok"), acr_qos::QosChanReply::QosRSent(r2, x))
                     }
+                    acr_qos::QosChanReply::QosRGot(r2, x) if (r2 == ref_) => {
+                        cons(sym(":ok"), acr_qos::QosChanReply::QosRGot(r2, x))
+                    }
                     acr_qos::QosChanReply::QosRCancelAck(r2, x) if (r2 == ref_) => {
                         cons(sym(":ok"), acr_qos::QosChanReply::QosRCancelAck(r2, x))
                     }
@@ -2987,22 +3154,21 @@ pub mod acr_qos {
     }
 
     /// Wait for the broker's next reply to ref until deadline-ns (< 0: no deadline), probing broker
-    /// liveness after each quiet slice. Returns (pair :ok reply), (pair :timeout nil), or (pair :dead
-    /// nil) once the broker is gone with nothing queued (a dead broker can admit nothing further).
+    /// liveness after each quiet slice; the wait rounds the remaining time up, so a sub-millisecond rest
+    /// never spins. Returns (pair :ok reply), (pair :timeout nil) only while the broker is alive, or (pair
+    /// :dead nil) once it is gone with nothing queued (a dead broker can admit nothing further).
     // local
     // !caps: (!io !actors)
     fn qos_cw_wait<V>(ch: Pid<QosChanCmd<V>>, ref_: i64, slice: i64, deadline: i64) -> (Symbol, Option<QosChanReply<V>>) {
-        let left = if (deadline < 0) {
-            slice
-        } else {
-            al_wrap(al_div(al_wrap((deadline - sys_time_ns())), 1000000))
-        };
-        let wait = (if (left < 0) { 0 } else { (if (left < slice) { left } else { slice }) });
-        let __xar_msg = recv_timeout(wait); // recv-match
+        let __xar_msg = recv_timeout(qos_slice_wait(slice, deadline)); // recv-match
         match __xar_msg {
             None => {
                 if ((deadline >= 0) && (sys_time_ns() >= deadline)) {
-                    cons(sym(":timeout"), None)
+                    if al_truthy(qos_alive_p(ch)) {
+                        cons(sym(":timeout"), None)
+                    } else {
+                        qos_cw_drain(ref_)
+                    }
                 } else if al_truthy(qos_alive_p(ch)) {
                     qos_cw_wait(ch, ref_, qos_next_slice(slice), deadline)
                 } else {
@@ -3013,6 +3179,9 @@ pub mod acr_qos {
                 match __xar_m {
                     acr_qos::QosChanReply::QosRSent(r2, x) if (r2 == ref_) => {
                         cons(sym(":ok"), acr_qos::QosChanReply::QosRSent(r2, x))
+                    }
+                    acr_qos::QosChanReply::QosRGot(r2, x) if (r2 == ref_) => {
+                        cons(sym(":ok"), acr_qos::QosChanReply::QosRGot(r2, x))
                     }
                     acr_qos::QosChanReply::QosRCancelAck(r2, x) if (r2 == ref_) => {
                         cons(sym(":ok"), acr_qos::QosChanReply::QosRCancelAck(r2, x))
@@ -3070,6 +3239,9 @@ pub mod acr_qos {
             acr_qos::QosRecvResult::QosRecvClosed
         } else {
             match rep {
+                acr_qos::QosChanReply::QosRGot(_, x) => {
+                    acr_qos::QosRecvResult::QosGot(x)
+                }
                 acr_qos::QosChanReply::QosRItem(_, x) => {
                     x
                 }
@@ -3081,9 +3253,9 @@ pub mod acr_qos {
     }
 
     /// Settle a canceled put: wait for the broker's cancel ack (and the decision, which the broker sends
-    /// first when it already admitted or failed the put). Returns that decision, or QosTimedOut only
-    /// when the broker confirmed the put was withdrawn (or died before deciding), so a timed-out value
-    /// is never admitted behind the caller's back.
+    /// first when it already admitted or failed the put). Returns that decision, QosTimedOut only when
+    /// the broker confirmed the put was withdrawn, or QosClosed when it died before deciding, so a
+    /// timed-out value is never admitted behind the caller's back.
     // local
     // !caps: (!io !actors)
     fn qos_send_settle<V>(ch: Pid<QosChanCmd<V>>, ref_: i64, got: Option<QosSendResult>, acked: bool) -> QosSendResult {
@@ -3091,7 +3263,7 @@ pub mod acr_qos {
         let rep = tail(w);
         if ((!(al_eq(head(w), sym(":ok")))) || rep.is_none()) {
             if got.is_none() {
-                acr_qos::QosSendResult::QosTimedOut
+                acr_qos::QosSendResult::QosClosed
             } else {
                 got
             }
@@ -3129,12 +3301,19 @@ pub mod acr_qos {
         let rep = tail(w);
         if ((!(al_eq(head(w), sym(":ok")))) || rep.is_none()) {
             if got.is_none() {
-                acr_qos::QosRecvResult::QosRecvTimedOut
+                acr_qos::QosRecvResult::QosRecvClosed
             } else {
                 got
             }
         } else {
             match rep {
+                acr_qos::QosChanReply::QosRGot(_, x) => {
+                    if al_truthy(acked) {
+                        acr_qos::QosRecvResult::QosGot(x)
+                    } else {
+                        qos_recv_settle(ch, ref_, acr_qos::QosRecvResult::QosGot(x), None)
+                    }
+                }
                 acr_qos::QosChanReply::QosRItem(_, x) => {
                     if al_truthy(acked) {
                         x

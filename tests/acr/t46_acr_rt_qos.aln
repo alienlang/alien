@@ -14,6 +14,10 @@
 ;;;   7. Bounded mailboxes: watermark hysteresis, QosFull, blocking send timeout, admission on
 ;;;      drain, dead-consumer wake, single-consumer binding, dead parked producer pruning, the
 ;;;      cancel-vs-drain race, broker termination on close, and polling a dead broker.
+;;;   8. Wave-3 hardening regressions: colliding task ids across schedulers, a dead dispatcher under
+;;;      an untimed qos-call, owner-only reprioritization, future submit stamps, payloads at the wire
+;;;      depth limit (dispatcher and broker survive), guard kills, exact final quota usage, no
+;;;      sub-millisecond probe spin, dead brokers reporting Closed, and trapped environ reads.
 ;;; Build and run (both modes, x86-64 -O1/-O2, GC64K via `--gc-size 65536`, ALIEN_ACR_WORKERS=1/4,
 ;;; and AArch64 with --target aarch64-linux under qemu-aarch64):
 ;;;   build/alien --acr --acr-rt-qos --strict-types --lib-dir lib --file tests/acr/t46_acr_rt_qos.aln --bin B
@@ -112,7 +116,7 @@
 ;; ---------------------------------------------------------------------------
 
 ;; Verify the pure environ parser, knob gating, and the exact opt-in source of this build/run.
-(def- test-config () -> bool (!io !fs-ro)
+(def- test-config () -> bool (!io !fs-ro !try)
   (let* ((env-on (environ-of "ALIEN_ACR_RT_QOS=1" "ALIEN_ACR_HEAP_QUOTA_KB=512" "ALIEN_ACR_MBOX_WATERMARK=64"))
          (env-off (environ-of "XALIEN_ACR_RT_QOS=1" "ALIEN_ACR_HEAP_QUOTA_KB=512" "ALIEN_ACR_PIN_WORKERS=1"))
          (c-on (qos/qos-config-from-environ env-on nil))
@@ -245,26 +249,26 @@
       (submit-spaced s spin (fx- n 1) gap-ms))))
 
 ;; Collect n scheduler replies in completion order as (lane total-latency-ns) pairs; failures are lane :failed.
-(def- collect ((n i64) (acc (list (pair sym i64)))) -> (list (pair sym i64)) !actors
+(def- collect ((s Sched) (n i64) (acc (list (pair sym i64)))) -> (list (pair sym i64)) (!io !actors)
   (if (fx<= n 0)
     (reverse acc)
-    (let (((rep (? (qos/QosReply i64))) (qos/qos-await -1 60000)))
+    (let (((rep (? (qos/QosReply i64))) (qos/qos-await s -1 60000)))
       (if (null rep)
         (error "t46_acr_rt_qos FAIL: scheduler reply timeout")
         (match rep
-          ((qos/QosDone _ lane _ w r) (collect (fx- n 1) (cons (cons lane (fx+ w r)) acc)))
-          ((qos/QosFailed _ _) (collect (fx- n 1) (cons (cons ':failed 0) acc)))
-          (_ (collect n acc)))))))
+          ((qos/QosDone _ _ lane _ w r) (collect s (fx- n 1) (cons (cons lane (fx+ w r)) acc)))
+          ((qos/QosFailed _ _ _) (collect s (fx- n 1) (cons (cons ':failed 0) acc)))
+          (_ (collect s n acc)))))))
 
 ;; Collect replies until none arrives for quiet-ms, as (id . lane-or-:failed) pairs.
-(def- collect-ids ((quiet-ms i64) (acc (list (pair i64 sym)))) -> (list (pair i64 sym)) !actors
-  (let (((rep (? (qos/QosReply i64))) (qos/qos-await -1 quiet-ms)))
+(def- collect-ids ((s Sched) (quiet-ms i64) (acc (list (pair i64 sym)))) -> (list (pair i64 sym)) (!io !actors)
+  (let (((rep (? (qos/QosReply i64))) (qos/qos-await s -1 quiet-ms)))
     (if (null rep)
       (reverse acc)
       (match rep
-        ((qos/QosDone id lane _ _ _) (collect-ids quiet-ms (cons (cons id lane) acc)))
-        ((qos/QosFailed id _) (collect-ids quiet-ms (cons (cons id ':failed) acc)))
-        (_ (collect-ids quiet-ms acc))))))
+        ((qos/QosDone _ id lane _ _ _) (collect-ids s quiet-ms (cons (cons id lane) acc)))
+        ((qos/QosFailed _ id _) (collect-ids s quiet-ms (cons (cons id ':failed) acc)))
+        (_ (collect-ids s quiet-ms acc))))))
 
 ;; Ids of collected (id . outcome) pairs.
 (def- ids-of ((xs (list (pair i64 sym))) (acc (list i64))) -> (list i64)
@@ -292,7 +296,7 @@
          (nh 30)
          (_lows (submit-n s ':low (fx* ms-spin 4) nl nil))
          (_hs (submit-spaced s (fx/ ms-spin 20) nh 2))
-         (got (collect (fx+ nl nh) nil))
+         (got (collect s (fx+ nl nh) nil))
          (hi (lane-lat got ':high nil))
          (lo (lane-lat got ':low nil))
          (p99 (percentile hi 99))
@@ -322,13 +326,13 @@
          (_blk (qos/qos-submit s ':high (fx* ms-spin 10)))
          (_lows (submit-n s ':low (fx/ ms-spin 5) 10 nil))
          (_his (submit-n s ':high (fx/ ms-spin 5) 200 nil))
-         (got (collect 211 nil))
+         (got (collect s 211 nil))
          (lows-early (before-last got ':low ':high 0 0))
          (st (qos/qos-stats s))
          (_blk2 (qos/qos-submit s ':normal (fx* ms-spin 10)))
          (_lows2 (submit-n s ':low (fx/ ms-spin 5) 10 nil))
          (_nms (submit-n s ':normal (fx/ ms-spin 5) 100 nil))
-         (got2 (collect 111 nil))
+         (got2 (collect s 111 nil))
          (lows-early2 (before-last got2 ':low ':normal 0 0))
          (st2 (qos/qos-stats s)))
     (assert-ok "all low done" (fx= (len (lane-lat got ':low nil)) 10))
@@ -347,8 +351,8 @@
   (if (null rep)
     (cons -1 ':none)
     (match rep
-      ((qos/QosDone id lane _ _ _) (cons id lane))
-      ((qos/QosFailed id _) (cons id ':failed))
+      ((qos/QosDone _ id lane _ _ _) (cons id lane))
+      ((qos/QosFailed _ id _) (cons id ':failed))
       (_ (cons -1 ':none)))))
 
 ;; Reprioritize a queued :low task to :high, check a crashing task fails alone, grow a lane, and
@@ -359,16 +363,16 @@
          (ids (submit-n s ':low 1000 3 nil))
          (moved (qos/qos-set-priority s (nth 2 ids) ':high))
          (missing (qos/qos-set-priority s 4242424 ':high))
-         ((first (? (qos/QosReply i64))) (qos/qos-await -1 30000))
-         ((second (? (qos/QosReply i64))) (qos/qos-await -1 30000)))
+         ((first (? (qos/QosReply i64))) (qos/qos-await s -1 30000))
+         ((second (? (qos/QosReply i64))) (qos/qos-await s -1 30000)))
     (assert-ok "reprioritized" moved)
     (assert-ok "unknown id not found" (not missing))
     (assert-ok "blocker first" (eq (cdr (rep-id-lane first)) ':high))
     (assert-ok "moved task jumps the queue"
       (equal (rep-id-lane second) (cons (nth 2 ids) ':high)))
-    (collect 2 nil)
+    (collect s 2 nil)
     (let* ((bad (qos/qos-submit s ':normal -1))
-           ((rep (? (qos/QosReply i64))) (qos/qos-await bad 30000))
+           ((rep (? (qos/QosReply i64))) (qos/qos-await s bad 30000))
            (after (qos/qos-call s ':normal 123 30000))
            (st (qos/qos-stats s)))
       (assert-ok "crash reported" (equal (rep-id-lane rep) (cons bad ':failed)))
@@ -392,9 +396,9 @@
          (st0 (qos/qos-stats s))
          (t0 (sys-time-ns))
          (moved (qos/qos-set-priority s lo ':high))
-         ((first (? (qos/QosReply i64))) (qos/qos-await -1 30000))
+         ((first (? (qos/QosReply i64))) (qos/qos-await s -1 30000))
          (el (ms-since t0))
-         ((rest (? (qos/QosReply i64))) (qos/qos-await blk 60000)))
+         ((rest (? (qos/QosReply i64))) (qos/qos-await s blk 60000)))
     (assert-ok "low queued behind busy general worker" (fx= (get-or st0 "queued.low" -1) 1))
     (assert-ok "promotion accepted" moved)
     (assert-ok "promoted task runs before blocker" (equal (rep-id-lane first) (cons lo ':high)))
@@ -414,9 +418,9 @@
          (lo (qos/qos-submit s ':low 10))
          (moved (qos/qos-set-priority s lo ':high))
          (h3 (qos/qos-submit s ':high 10))
-         ((rej (? (qos/QosReply i64))) (qos/qos-await h3 5000))
+         ((rej (? (qos/QosReply i64))) (qos/qos-await s h3 5000))
          (st (qos/qos-stats s))
-         (outs (collect-ids 2000 nil))
+         (outs (collect-ids s 2000 nil))
          (ids (sort-asc (ids-of outs nil) nil)))
     (assert-ok "reprio into full lane refused" (not moved))
     (assert-ok "reprio_rejected counted" (fx= (get-or st "reprio_rejected" 0) 1))
@@ -435,7 +439,7 @@
 ;; Helper submitter: submit n tasks, wait for every outcome, and report the ids.
 (def- submitter ((s Sched) (boss (pid SubRep)) (n i64)) -> bool (!io !actors)
   (let* ((ids (submit-n s ':normal 100 n nil))
-         (outs (collect n nil)))
+         (outs (collect s n nil)))
     (send boss (SubIds ids (len outs)))
     t))
 
@@ -458,13 +462,13 @@
            (el (ms-since t0)))
       (assert-ok "qos-call timed out" (and (null late) (fx< el 5000)))
       (sleep-ms 300)
-      (assert-ok "no stray reply after abandoned call" (null (qos/qos-await -1 50))))
+      (assert-ok "no stray reply after abandoned call" (null (qos/qos-await s -1 50))))
     ;; Queued task canceled by a qos-call timeout.
     (let* ((b1 (qos/qos-submit s ':normal (fx* ms-spin 150)))
            (b2 (qos/qos-submit s ':normal (fx* ms-spin 150)))
            (late2 (qos/qos-call s ':low 5 10))
            (st (qos/qos-stats s))
-           (outs (collect-ids 1000 nil)))
+           (outs (collect-ids s 1000 nil)))
       (assert-ok "queued qos-call timed out" (null late2))
       (assert-ok "queued call canceled" (fx= (get-or st "canceled" 0) 1))
       (assert-ok "only blockers reply" (equal (sort-asc (ids-of outs nil) nil) (sort-asc (list b1 b2) nil)))
@@ -472,7 +476,7 @@
     ;; Stop with queued and running work: one outcome per id, nothing afterwards.
     (let* ((ids (submit-n s ':normal (fx* ms-spin 5) 30 nil))
            (stopped (qos/qos-sched-stop s))
-           (outs (collect-ids 500 nil))
+           (outs (collect-ids s 500 nil))
            (got (sort-asc (ids-of outs nil) nil))
            (t1 (sys-time-ns))
            (after (qos/qos-submit s ':high 1))
@@ -552,12 +556,21 @@
       (sleep-ms 60000)
       0)))
 
-;; Gather n QosDown notices into an id -> reason map.
-(def- gather-downs ((n i64) (acc (map sym sym)) (peaks (map sym i64))) -> (pair (map sym sym) (map sym i64)) !actors
+;; QosDown notices gathered by id: reason, peak and final used bytes.
+(struct Downs (why (map sym sym)) (peak (map sym i64)) (used (map sym i64)))
+
+;; Empty notice collection.
+(def- no-downs () -> Downs
+  (make-downs (map) (map) (map)))
+
+;; Gather n QosDown notices into an id-keyed Downs collection.
+(def- gather-downs ((n i64) (acc Downs)) -> Downs !actors
   (if (fx<= n 0)
-    (cons acc peaks)
+    acc
     (recv-match
-      ((qos/QosDown id why _ peak _) (gather-downs (fx- n 1) (put acc id why) (put peaks id peak)))
+      ((qos/QosDown id why used peak _)
+       (gather-downs (fx- n 1) (make-downs (put (downs-why acc) id why) (put (downs-peak acc) id peak)
+                                           (put (downs-used acc) id used))))
       ((:after 30000) (error "t46_acr_rt_qos FAIL: quota notice timeout")))))
 
 ;; Runaway and error-swallowing actors die with :heap_quota_exceeded; the sibling is untouched.
@@ -568,14 +581,17 @@
          ((_s (qos/QosHandle sym)) (qos/qos-spawn-quota me 'swallow 262144 swallower))
          ((_f (qos/QosHandle sym)) (qos/qos-spawn-quota me 'fin 1048576 finisher))
          ((_c (qos/QosHandle sym)) (qos/qos-spawn-quota me 'crash 1048576 crasher))
-         (downs (gather-downs 4 (map) (map)))
-         (rs (car downs))
+         (downs (gather-downs 4 (no-downs)))
+         (rs (downs-why downs))
          ((reply-me (pid SibReply)) (self)))
     (assert-ok "runaway killed" (eq (get rs 'runaway) ':heap_quota_exceeded))
     (assert-ok "swallower killed" (eq (get rs 'swallow) ':heap_quota_exceeded))
     (assert-ok "normal exit" (eq (get rs 'fin) ':normal))
     (assert-ok "crash exit" (eq (get rs 'crash) ':error))
-    (assert-ok "runaway peak above quota" (fx> (get-or (cdr downs) 'runaway 0) 262144))
+    (assert-ok "runaway peak above quota" (fx> (get-or (downs-peak downs) 'runaway 0) 262144))
+    (assert-ok "sub-step usage reported exactly at exit"
+      (and (fx= (get-or (downs-used downs) 'fin -1) 1024) (fx= (get-or (downs-peak downs) 'fin -1) 1024)))
+    (assert-ok "no usage reported for a crash that charged nothing" (fx= (get-or (downs-used downs) 'crash -1) 0))
     (send (qos/qoshandle-worker sib) (SibPing reply-me))
     (recv-match
       ((SibPong used fits)
@@ -590,15 +606,18 @@
          (assert-ok "negative charge rejected" neg-raised)
          (assert-ok "meter unchanged by rejected charges" (fx= used 4096)))
         ((:after 30000) (assert-ok "wrap probe" nil)))
-      (let ((w (gather-downs 1 (map) (map))))
-        (assert-ok "2^60-1 charge kills with heap_quota_exceeded" (eq (get-or (car w) 'wrap ':none) ':heap_quota_exceeded))
-        (assert-ok "wrapped peak saturates, never negative" (fx> (get-or (cdr w) 'wrap 0) 65536)))
+      (let ((w (gather-downs 1 (no-downs))))
+        (assert-ok "2^60-1 charge kills with heap_quota_exceeded" (eq (get-or (downs-why w) 'wrap ':none) ':heap_quota_exceeded))
+        (assert-ok "wrapped peak saturates, never negative" (fx> (get-or (downs-peak w) 'wrap 0) 65536)))
       (recv-match
         ((WrapSurvived u) (assert-ok (cat "wrapped meter survived with used=" (str u)) nil))
         ((:after 50) t)))
     (send (qos/qoshandle-worker sib) (SibStop))
-    (let ((last (gather-downs 1 (map) (map))))
-      (assert-ok "sibling clean exit" (eq (get (car last) 'sib) ':normal)))
+    (let ((last (gather-downs 1 (no-downs))))
+      (assert-ok "sibling clean exit" (eq (get (downs-why last) 'sib) ':normal))
+      (assert-ok "release reflected in final usage, exact peak"
+        (and (fx= (get-or (downs-used last) 'sib -1) 131072) (fx= (get-or (downs-peak last) 'sib -1) 135168))))
+    (test-guard-kill me)
     (print "  heap quotas ok (runaway + swallower + 2^60-1 wrap -> :heap_quota_exceeded, sibling isolated)")
     t))
 
@@ -682,7 +701,7 @@
     ((:after 30000) (error "t46_acr_rt_qos FAIL: helper not ready"))))
 
 ;; Watermarks, QosFull, blocking timeout, admission on drain, FIFO order.
-(def- test-chan-watermarks () -> bool (!io !fs-ro !actors)
+(def- test-chan-watermarks () -> bool (!io !fs-ro !actors !try)
   (let* (((ch Chan) (qos/qos-chan-new 8 2))
          ((boss (pid ChanRep)) (self))
          (r8 (try-send-n ch 1 8 nil))
@@ -738,7 +757,7 @@
   (send boss (ChanRecvRep 'waiter (qos/qos-recv ch -1))))
 
 ;; A blocked producer wakes immediately when the bound consumer dies; close wakes blocked consumers.
-(def- test-chan-dead-close () -> bool (!io !fs-ro !actors)
+(def- test-chan-dead-close () -> bool (!io !fs-ro !actors !try)
   (let* (((ch Chan) (qos/qos-chan-new 4 1))
          ((boss (pid ChanRep)) (self))
          ((c (pid ConsCmd)) (spawn (lambda () (doomed-consumer ch boss)) nil)))
@@ -784,7 +803,7 @@
 
 ;; Only the bound consumer may take; a dead parked producer is pruned and its value never admitted;
 ;; a closed channel with queued items stays alive until drained; a dead broker never hangs a caller.
-(def- test-chan-lifecycle () -> bool (!io !fs-ro !actors)
+(def- test-chan-lifecycle () -> bool (!io !fs-ro !actors !try)
   (let* (((ch Chan) (qos/qos-chan-new 2 0))
          ((boss (pid ChanRep)) (self))
          (b1 (qos/qos-chan-bind ch))
@@ -825,7 +844,13 @@
       (assert-ok "poll of dead broker returns closed" (equal r (qos/QosRecvClosed)))
       (assert-ok "send to dead broker returns closed" (equal s (qos/QosClosed)))
       (assert-ok "dead broker answered promptly" (fx< el 2000))
-      (assert-ok "stats of dead broker empty" (fx= (len (qos/qos-chan-stats ch4)) 0)))
+      (assert-ok "stats of dead broker empty" (fx= (len (qos/qos-chan-stats ch4)) 0))
+      (assert-ok "zero-timeout blocking send to dead broker is closed, not timed out"
+        (equal (qos/qos-send-backpressure ch4 3 0) (qos/QosClosed)))
+      (assert-ok "short-timeout blocking send to dead broker is closed"
+        (equal (qos/qos-send-backpressure ch4 4 10) (qos/QosClosed)))
+      (assert-ok "short-timeout recv on dead broker is closed, not timed out"
+        (equal (qos/qos-recv ch4 10) (qos/QosRecvClosed))))
     (print "  single consumer, dead producer pruning, close drain + exit, dead broker poll ok")
     t))
 
@@ -845,7 +870,7 @@
 ;; One cancel-vs-drain round: the drain releasing back-pressure races the producer's timeout cancel.
 ;; Returns 1 when the put was admitted and 0 when it timed out; either way the value appears in the
 ;; channel exactly as often as the producer was told (1 or 0 times).
-(def- race-round ((i i64)) -> i64 (!io !fs-ro !actors)
+(def- race-round ((i i64)) -> i64 (!io !fs-ro !actors !try)
   (let* (((ch Chan) (qos/qos-chan-new 4 1))
          ((boss (pid ChanRep)) (self))
          (_f (fill-until-full ch 1 0))
@@ -868,14 +893,288 @@
       (_ (progn (assert-ok "race: unexpected send result" nil) 0)))))
 
 ;; Run n race rounds, returning how many were admitted.
-(def- race-loop ((i i64) (n i64) (acc i64)) -> i64 (!io !fs-ro !actors)
+(def- race-loop ((i i64) (n i64) (acc i64)) -> i64 (!io !fs-ro !actors !try)
   (if (fx>= i n) acc (race-loop (fx+ i 1) n (fx+ acc (race-round i)))))
 
 ;; The cancel-vs-drain race never yields QosTimedOut for a value the broker admitted.
-(def- test-chan-race () -> bool (!io !fs-ro !actors)
+(def- test-chan-race () -> bool (!io !fs-ro !actors !try)
   (let* ((n 40)
          (admitted (race-loop 0 n 0)))
     (print (cat "  cancel-vs-drain race ok (" (str admitted) " admitted, " (str (fx- n admitted)) " timed out, all consistent)"))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; 8. Wave-3 hardening regressions
+;; ---------------------------------------------------------------------------
+
+;; Body that traps exits (so a dying guard's exit signal alone cannot stop it), charges, and waits.
+(def- trapper ((m qos/QosMeter)) -> i64 (!actors !try)
+  (sup/trap-exit t)
+  (let ((m1 (qos/qos-charge m 2048)))
+    (sleep-ms 60000)
+    (qosmeter-used-of m1)))
+
+;; Body that does not trap exits: charges, then waits.
+(def- plain-sleeper ((m qos/QosMeter)) -> i64 (!actors !try)
+  (let ((m1 (qos/qos-charge m 4096)))
+    (sleep-ms 60000)
+    (qosmeter-used-of m1)))
+
+;; Kill the guard of a quota actor spawned with body; the actor must die (its pid monitored) and exactly
+;; one :guard_down QosDown with the last usage must follow.
+(def- guard-kill-case ((me (pid qos/QosNotice)) (id sym) (body (fn (qos/QosMeter) i64 (!actors !try))) (used i64)) -> bool (!io !fs-ro !actors !try)
+  (let* (((h (qos/QosHandle sym)) (qos/qos-spawn-quota me id 65536 body))
+         (w (qos/qoshandle-worker h))
+         (_m (monitor w))
+         (_s (sleep-ms 50))
+         (_k (sup/exit-actor (qos/qoshandle-guard h) 'kill))
+         (d (gather-downs 1 (no-downs)))
+         (dead (recv-match ((list 'down p _) :when (equal p w) t) ((:after 10000) nil))))
+    (assert-ok "guard kill still notifies" (eq (get-or (downs-why d) id ':none) ':guard_down))
+    (assert-ok "guard kill reports the last usage" (fx= (get-or (downs-used d) id -1) used))
+    (assert-ok "guard kill kills the guarded actor" dead)
+    (recv-match
+      ((qos/QosDown _ _ _ _ _) (assert-ok "exactly one notice after a guard kill" nil))
+      ((:after 50) t))
+    t))
+
+;; Killing the guard fails closed: through its link for a plain actor, and through the hidden notifier's
+;; untrappable kill for an actor that traps exits; exactly one :guard_down reaches the supervisor.
+(def- test-guard-kill ((me (pid qos/QosNotice))) -> bool (!io !fs-ro !actors !try)
+  (guard-kill-case me 'plain plain-sleeper 4096)
+  (let* (((h (qos/QosHandle sym)) (qos/qos-spawn-quota me 'trap 65536 trapper))
+         (w (qos/qoshandle-worker h))
+         (_m (monitor w))
+         (_s (sleep-ms 50))
+         (_k (sup/exit-actor (qos/qoshandle-guard h) 'kill))
+         (d (gather-downs 1 (no-downs)))
+         (dead (recv-match ((list 'down p _) :when (equal p w) t) ((:after 10000) nil))))
+    (assert-ok "guard kill still notifies" (eq (get-or (downs-why d) 'trap ':none) ':guard_down))
+    (assert-ok "guard kill reports the last usage" (fx= (get-or (downs-used d) 'trap -1) 2048))
+    (assert-ok "guard kill kills the exit-trapping actor" dead)
+    (recv-match
+      ((qos/QosDown _ _ _ _ _) (assert-ok "exactly one notice after a guard kill" nil))
+      ((:after 50) t))
+    (print "  guard kill fails closed (plain + exit-trapping actor killed, :guard_down delivered once)")
+    t))
+
+;; Value of a QosDone reply, or -1.
+(def- rep-val ((rep (? (qos/QosReply i64)))) -> i64
+  (if (null rep) -1 (match rep ((qos/QosDone _ _ _ v _ _) v) (_ -1))))
+
+;; Reported queue wait of a QosDone reply, or -1.
+(def- rep-wait ((rep (? (qos/QosReply i64)))) -> i64
+  (if (null rep) -1 (match rep ((qos/QosDone _ _ _ _ w _) w) (_ -1))))
+
+;; Two schedulers assign colliding ids; qos-call and qos-await take only their own scheduler's replies.
+(def- test-cross-sched () -> bool (!io !fs-ro !exec !try !actors)
+  (let* (((s1 Sched) (qos/qos-sched-start-opts 1 0 5 8 work))
+         ((s2 Sched) (qos/qos-sched-start-opts 1 0 5 8 (lambda ((n i64)) -> i64 (fx+ n 7000000))))
+         (id2 (qos/qos-submit s2 ':normal 5))
+         (_ (sleep-ms 50))
+         (v1 (qos/qos-call s1 ':normal 123 30000))
+         ((rep2 (? (qos/QosReply i64))) (qos/qos-await s2 id2 5000))
+         (id1b (qos/qos-submit s1 ':normal 9))
+         (id2b (qos/qos-submit s2 ':normal 9))
+         (_w (sleep-ms 50))
+         ((a2 (? (qos/QosReply i64))) (qos/qos-await s2 -1 5000))
+         ((a1 (? (qos/QosReply i64))) (qos/qos-await s1 -1 5000)))
+    (assert-ok "scheduler ids collide" (and (fx= id2 1) (fx= id1b id2b)))
+    (assert-ok "qos-call ignores another scheduler's reply with the same id" (equal v1 (work 123)))
+    (assert-ok "other scheduler's reply kept for its own await" (fx= (rep-val rep2) 7000005))
+    (assert-ok "any-id await stays per scheduler" (and (fx= (rep-val a1) (work 9)) (fx= (rep-val a2) 7000009)))
+    (assert-ok "cross sched stop 1" (qos/qos-sched-stop s1))
+    (assert-ok "cross sched stop 2" (qos/qos-sched-stop s2))
+    (print "  colliding ids across schedulers never cross (qos-call + qos-await)")
+    t))
+
+;; Result of a helper's untimed qos-call (-1 for nil) and how long it took.
+(data CallRep
+  (CallDone (val i64) (ms i64)))
+
+;; An untimed qos-call wakes with nil once its dispatcher is killed instead of hanging forever.
+(def- test-dead-sched ((ms-spin i64)) -> bool (!io !fs-ro !exec !try !actors)
+  (let* (((s Sched) (qos/qos-sched-start-opts 1 0 5 8 work))
+         ((boss (pid CallRep)) (self))
+         (_c (spawn (lambda ()
+                      (let* ((t0 (sys-time-ns))
+                             (v (qos/qos-call s ':normal (fx* ms-spin 3000) -1)))
+                        (send boss (CallDone (if (null v) -1 v) (ms-since t0)))))
+                    nil))
+         (_ (sleep-ms 100))
+         (t0 (sys-time-ns))
+         (_k (sup/exit-actor s 'kill))
+         (r (recv-match ((CallDone v ms) (cons v ms)) ((:after 15000) (cons -2 -1))))
+         (el (ms-since t0)))
+    (assert-ok "untimed qos-call on a killed dispatcher returns nil" (fx= (car r) -1))
+    (assert-ok "dead dispatcher noticed promptly" (fx< el 5000))
+    (assert-ok "submit to the dead dispatcher fails" (fx= (qos/qos-submit s ':normal 1) -1))
+    (assert-ok "await on the dead dispatcher returns nil" (null (qos/qos-await s -1 -1)))
+    (print (cat "  untimed qos-call woke " (str el) " ms after its dispatcher was killed"))
+    t))
+
+;; Only a task's submitter may move it between lanes; another actor's qos-set-priority is refused.
+(def- test-reprio-owner ((ms-spin i64)) -> bool (!io !fs-ro !exec !try !actors)
+  (let* (((s Sched) (qos/qos-sched-start-opts 1 0 100000 1000 work))
+         (blk (qos/qos-submit s ':normal (fx* ms-spin 100)))
+         (_ (sleep-ms 10))
+         (lo (qos/qos-submit s ':low 1000))
+         ((boss (pid CallRep)) (self))
+         (_h (spawn (lambda () (send boss (CallDone (if (qos/qos-set-priority s lo ':high) 1 0) 0))) nil))
+         (other (recv-match ((CallDone v _) v) ((:after 30000) -1)))
+         (st (qos/qos-stats s))
+         (mine (qos/qos-set-priority s lo ':normal))
+         (outs (collect-ids s 2000 nil)))
+    (assert-ok "another actor cannot reprioritize a task" (fx= other 0))
+    (assert-ok "foreign reprio leaves the task on its lane" (and (fx= (get-or st "queued.low" -1) 1)
+                                                                (fx= (get-or st "queued.high" -1) 0)))
+    (assert-ok "the submitter can reprioritize" mine)
+    (assert-ok "task ran on the owner's lane" (not (null (member (cons lo ':normal) outs))))
+    (assert-ok "blocker done" (not (null (member (cons blk ':normal) outs))))
+    (assert-ok "owner reprio sched stop" (qos/qos-sched-stop s))
+    (print "  reprioritization is owner-only")
+    t))
+
+;; A submit stamped ahead of the dispatcher's clock still runs (its head wait clamps to 0 instead of
+;; reading as an empty lane) and reports a non-negative wait.
+(def- test-future-stamp ((ms-spin i64)) -> bool (!io !fs-ro !exec !try !actors)
+  (let* (((s Sched) (qos/qos-sched-start-opts 1 0 5 8 work))
+         (blk (qos/qos-submit s ':normal (fx* ms-spin 50)))
+         (_ (sleep-ms 10))
+         ((me (pid (qos/QosReply i64))) (self))
+         (_f (send s (qos/QosSubmit 77 ':high 321 me (fx+ (sys-time-ns) 1000000000000))))
+         (id (recv-match ((qos/QosSubmitted r2 i ok) :when (fx= r2 77) (if ok i -1)) ((:after 5000) -1)))
+         ((rep (? (qos/QosReply i64))) (qos/qos-await s id 30000))
+         ((b (? (qos/QosReply i64))) (qos/qos-await s blk 30000)))
+    (assert-ok "future-stamped submit admitted" (fx> id 0))
+    (assert-ok "future-stamped task runs" (fx= (rep-val rep) (work 321)))
+    (assert-ok "reported wait never negative" (fx>= (rep-wait rep) 0))
+    (assert-ok "blocker completes" (fx= (rep-val b) (work (fx* ms-spin 50))))
+    (assert-ok "future stamp sched stop" (qos/qos-sched-stop s))
+    (print "  future submit stamp clamped (task served, wait >= 0)")
+    t))
+
+;; Arbitrarily deep payload for the wire-depth regressions.
+(data Nest
+  (NLeaf)
+  (NNode (inner Nest)))
+
+;; Scheduler and channel handles carrying Nest payloads.
+(type NestSched (pid (qos/QosCmd Nest i64)))
+(type NestChan (pid (qos/QosChanCmd Nest)))
+
+;; n NNode levels around acc.
+(def- nest ((n i64) (acc Nest)) -> Nest
+  (if (fx<= n 0) acc (nest (fx- n 1) (NNode acc))))
+
+;; Number of NNode levels in x.
+(def- nest-depth ((x Nest) (d i64)) -> i64
+  (match x ((NLeaf) d) ((NNode y) (nest-depth y (fx+ d 1)))))
+
+;; Throwaway mailbox used to find the wire encoder's depth limit.
+(def- drain-forever () -> sym !actors
+  (recv-match (_ (drain-forever))))
+
+;; Largest NNode count a client's QosSubmit can still carry; a server that re-wraps that argument
+;; one level deeper is exactly past the encoder's limit.
+(def- max-submit-depth ((sink NestSched) (me (pid (qos/QosReply i64))) (k i64)) -> i64 (!actors !try)
+  (let ((r (xa-try (lambda () -> bool (send sink (qos/QosSubmit 0 ':normal (nest k (NLeaf)) me 0))))))
+    (if (and (vecp r) (eq (at r 0) 'ok)) (max-submit-depth sink me (fx+ k 1)) (fx- k 1))))
+
+;; Consumer helper blocked in an untimed recv, reporting the depth it received (-1 for anything else).
+(def- deep-waiter ((ch NestChan) (boss (pid CallRep))) -> bool (!io !actors)
+  (qos/qos-chan-bind ch)
+  (send boss (CallDone 0 0))
+  (match (qos/qos-recv ch -1)
+    ((qos/QosGot x) (send boss (CallDone (nest-depth x 0) 1)))
+    (_ (send boss (CallDone -1 1)))))
+
+;; Payloads at the wire encoder's depth limit fail one request at most: the dispatcher fails the task
+;; alone and keeps serving, and the broker delivers the item at the depth its producer sent it.
+(def- test-deep-payload () -> bool (!io !fs-ro !exec !try !actors)
+  (let* (((s NestSched) (qos/qos-sched-start-opts 1 0 5 8 (lambda ((x Nest)) -> i64 (nest-depth x 0))))
+         ((sink NestSched) (spawn (lambda () (drain-forever)) nil))
+         ((me (pid (qos/QosReply i64))) (self))
+         (k (max-submit-depth sink me 200))
+         (deep (qos/qos-call s ':normal (nest k (NLeaf)) 30000))
+         (fine (qos/qos-call s ':normal (nest 3 (NLeaf)) 30000))
+         (st (qos/qos-stats s))
+         ((ch NestChan) (qos/qos-chan-new 4 1))
+         (sent (qos/qos-try-send ch (nest k (NLeaf))))
+         (got (qos/qos-recv ch 0))
+         (st2 (qos/qos-chan-stats ch))
+         ((ch2 NestChan) (qos/qos-chan-new 4 1))
+         ((boss (pid CallRep)) (self))
+         (_w (spawn (lambda () (deep-waiter ch2 boss)) nil))
+         (_r (recv-match ((CallDone 0 0) t) ((:after 30000) nil)))
+         (_p (wait-stat-nest ch2 "waiting" 1 2000))
+         (sent2 (qos/qos-try-send ch2 (nest k (NLeaf))))
+         (got2 (recv-match ((CallDone d 1) d) ((:after 30000) -2))))
+    (sup/exit-actor sink 'kill)
+    (assert-ok "depth probe found the encoder limit" (fx> k 200))
+    (assert-ok "over-deep task fails alone" (null deep))
+    (assert-ok "dispatcher survives an over-deep argument" (equal fine 3))
+    (assert-ok "undeliverable task counted" (fx= (get-or st "undeliverable" 0) 1))
+    (assert-ok "deep item accepted" (match sent ((qos/QosAccepted _) t) (_ nil)))
+    (assert-ok "broker delivers the deep item intact"
+      (match got ((qos/QosGot x) (fx= (nest-depth x 0) k)) (_ nil)))
+    (assert-ok "broker survives a deep take" (fx= (get-or st2 "received" -1) 1))
+    (assert-ok "deep item handed straight to a blocked consumer"
+      (and (match sent2 ((qos/QosAccepted _) t) (_ nil)) (fx= got2 k)))
+    (assert-ok "deep payload chan close" (and (qos/qos-chan-close ch) (qos/qos-chan-close ch2)))
+    (assert-ok "deep payload sched stop" (qos/qos-sched-stop s))
+    (print (cat "  wire-depth payloads (" (str k) " levels) fail closed; dispatcher + broker survive"))
+    t))
+
+;; Poll a Nest channel's stats until key reaches want.
+(def- wait-stat-nest ((ch NestChan) (key str) (want i64) (tries i64)) -> bool (!io !actors)
+  (cond
+    ((fx= (get-or (qos/qos-chan-stats ch) key -1) want) t)
+    ((fx<= tries 0) nil)
+    (t (progn (sleep-ms 5) (wait-stat-nest ch key want (fx- tries 1))))))
+
+;; Local id of a pid printed as "#<pid:N.L>".
+(def- pid-local ((s str) (i i64) (acc i64)) -> i64
+  (cond
+    ((fx>= i (len s)) acc)
+    ((and (fx>= (byte s i) 48) (fx<= (byte s i) 57)) (pid-local s (fx+ i 1) (fx+ (fx* acc 10) (fx- (byte s i) 48))))
+    ((fx= (byte s i) 46) (pid-local s (fx+ i 1) 0))
+    (t (pid-local s (fx+ i 1) acc))))
+
+;; Local id of a freshly spawned marker actor (local ids are allocated sequentially).
+(def- spawn-mark () -> i64 !actors
+  (let (((p (pid sym)) (spawn (lambda () 'mark) nil)))
+    (pid-local (format-sexp p) 0 0)))
+
+;; Timed channel waits round the remaining time up instead of spinning on `:after 0`, so a timeout
+;; costs a couple of liveness probes rather than a burst of probe actors in its last millisecond.
+(def- test-no-probe-spin () -> bool (!io !fs-ro !actors !try)
+  (let* (((ch Chan) (qos/qos-chan-new 2 1))
+         (_b (qos/qos-chan-bind ch))
+         (m0 (spawn-mark))
+         (r (qos/qos-recv ch 30))
+         (m1 (spawn-mark))
+         (_f (fill-until-full ch 1 0))
+         (m2 (spawn-mark))
+         (sr (qos/qos-send-backpressure ch 9 30))
+         (m3 (spawn-mark)))
+    (assert-ok "timed recv times out" (equal r (qos/QosRecvTimedOut)))
+    (assert-ok "timed recv spawns at most a few probes" (fx<= (fx- m1 m0) 8))
+    (assert-ok "timed blocking send times out" (equal sr (qos/QosTimedOut)))
+    (assert-ok "timed blocking send spawns at most a few probes" (fx<= (fx- m3 m2) 8))
+    (assert-ok "no-spin chan close" (qos/qos-chan-close ch))
+    (print (cat "  no sub-ms probe spin (" (str (fx- (fx- m1 m0) 1)) " + " (str (fx- (fx- m3 m2) 1))
+                " probe actors for two 30 ms timeouts)"))
+    t))
+
+;; An unreadable environ path is trapped and reads as an empty environment.
+(def- test-environ-file () -> bool (!io !fs-ro !try)
+  (let ((dir (qos/qos-config-from-file "/proc/self/task" nil))
+        (missing (qos/qos-config-from-file "/nonexistent/acr-qos-environ" t)))
+    (assert-ok "directory environ trapped" (and (not (qos/qosconfig-enabled dir)) (eq (qos/qosconfig-source dir) ':off)))
+    (assert-ok "missing environ trapped" (and (qos/qosconfig-enabled missing) (eq (qos/qosconfig-source missing) ':flag)
+                                              (fx= (qos/qosconfig-heap-quota-kb missing) 0)))
+    (print "  unreadable environ files trapped")
     t))
 
 ;; ---------------------------------------------------------------------------
@@ -898,5 +1197,12 @@
     (assert-ok "chan dead + close" (test-chan-dead-close))
     (assert-ok "chan lifecycle" (test-chan-lifecycle))
     (assert-ok "chan race" (test-chan-race))
+    (assert-ok "cross-scheduler ids" (test-cross-sched))
+    (assert-ok "dead dispatcher" (test-dead-sched ms-spin))
+    (assert-ok "owner-only reprio" (test-reprio-owner ms-spin))
+    (assert-ok "future submit stamp" (test-future-stamp ms-spin))
+    (assert-ok "wire-depth payloads" (test-deep-payload))
+    (assert-ok "no probe spin" (test-no-probe-spin))
+    (assert-ok "environ file" (test-environ-file))
     (print "PASS t46_acr_rt_qos")
     t))
