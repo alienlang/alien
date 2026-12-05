@@ -29,6 +29,19 @@ static void rt_cgraph_mark_failed(RtState *st) {
     }
 }
 
+/* True iff rt_cuda_upload_bytes_cap_safe below can record an nbytes upload as memset nodes
+ * (aligned words up to 1 KiB, or bytes up to 256), so a larger upload is refused up front
+ * during capture instead of allocating a slot and then failing. */
+static bool rt_cuda_upload_capturable(size_t nbytes) {
+    return nbytes == 0 || ((nbytes % 4) == 0 && nbytes <= 1024) || nbytes <= 256;
+}
+
+/* Capture refusals shared by the text verbs and the SHM binary frames (code ERR_CAPTURE; the
+ * failed request then aborts the capture). A readback synchronizes the stream, which CUDA
+ * forbids mid-capture, so it is refused instead of being reported as a poisoned session. */
+#define RT_CGRAPH_NO_DOWNLOAD "download is not allowed during CUDA Graph capture"
+#define RT_CGRAPH_NO_UPLOAD "upload too large to capture in a CUDA Graph (upload before CGRAPH_BEGIN)"
+
 /* Capture constants by value. A synchronous host copy during capture can
  * invalidate the stream; an async copy would retain the caller's temporary. */
 static CUresult rt_cuda_upload_bytes_cap_safe(RtState *st, CUdeviceptr dst,
@@ -130,7 +143,9 @@ static bool rt_cgraph_take_owned(RtCudaGraph *cg, CUdeviceptr p) {
 /* Free-path hook: a block allocated during a live graph's capture is parked with that graph
  * (a later allocation must not alias memory the graph replays into); during capture a
  * pool-full free is parked with the capturing graph, since cuMemFree would invalidate the
- * capture and could release memory the captured work references. */
+ * capture and could release memory the captured work references. PLAN_RUN's own capture has
+ * no graph slot (capturing_gid stays 0), so its pool-full frees are deferred instead and
+ * handle_plan_run drains them once that capture has ended (rev-1 R47 HIGH-1). */
 static bool rt_cgraph_park_free(RtState *st, CUdeviceptr p, size_t alloc_bytes) {
     int cap_gid = st->cu.is_capturing ? st->cu.capturing_gid : 0;
     for (int g = 1; g < RT_MAX_CGRAPHS; ++g) {
@@ -164,6 +179,15 @@ static bool rt_cgraph_park_free(RtState *st, CUdeviceptr p, size_t alloc_bytes) 
             (void)rt_cgraph_pin(st, cap_gid, p, alloc_bytes);
             return true;
         }
+    } else if (st->cu.is_capturing && st->cu_pool_len >= RT_MAX_POOL) {
+        /* Only a failing op frees during a plan's own capture, and the plan ends the capture at
+         * its first failure, so a handful of entries suffices; the list cannot fill up there. */
+        if (st->n_deferred_frees < RT_MAX_DEFERRED_FREES) {
+            st->deferred_frees[st->n_deferred_frees].dev_ptr = p;
+            st->deferred_frees[st->n_deferred_frees].alloc_bytes = alloc_bytes;
+            st->n_deferred_frees++;
+        }
+        return true;
     }
     return false;
 }

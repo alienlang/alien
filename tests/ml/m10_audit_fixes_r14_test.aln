@@ -904,6 +904,16 @@
       (parse-ps-daemon-lines (strx/split-lines (at r 1)) target-bin nil)
       nil)))
 
+;; Polls ps every 20 ms, at most retries times, until no process runs target-bin; returns the last count.
+;; The serve_recsys worker answers a timed-out batch (HTTP 500) before it kills and reaps the hung daemon.
+(def- await-no-daemon-procs! ((target-bin str) (retries i64)) -> i64 (!exec)
+  (let ((n (len (find-daemon-procs! target-bin))))
+    (if (or (fx= n 0) (fx<= retries 0))
+      n
+      (progn
+        (sh/exec-cmd (list "sleep" "0.02") "")
+        (await-no-daemon-procs! target-bin (fx- retries 1))))))
+
 ;; Counts entries in procs whose stat string starts with prefix-ch (e.g. "T" stopped or "Z" zombie).
 (def- count-stat-prefix ((procs (list (pair i64 str))) (prefix str) (acc i64)) -> i64
   (if (null procs)
@@ -1012,7 +1022,7 @@
                      (assert-eq "m1 SIGSTOP daemon" 0 (at (sh/exec-cmd (list "kill" "-STOP" (str old-pid)) "") 0))
                      (let ((r500 (http-request! probe-bin port-m1 "POST" "/v1/predict" body4)))
                        (assert-eq "m1 timed-out predict returns 500" 500 (car r500)))
-                     (assert-eq "m1 0 daemons left after failed restart" 0 (len (find-daemon-procs! m1-rt)))
+                     (assert-eq "m1 0 daemons left after failed restart" 0 (await-no-daemon-procs! m1-rt 500))
                      (let ((rz (http-request! probe-bin port-m1 "GET" "/readyz" ""))
                            (p503 (http-request! probe-bin port-m1 "POST" "/v1/predict" body4)))
                        (assert-eq "m1 readyz 503 after failed restart" 503 (car rz))
