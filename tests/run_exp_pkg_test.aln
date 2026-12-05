@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_exp_pkg_test.aln -- Test runner for the lib/exp experimental package tier
-;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor]
+;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml]
 ;;;   (default: all)
 ;;;   pkg   exp.json/exp.path/exp.jsonl and exp.sse/exp.jsonrpc suites (--caps none) + Lean 4 extraction of exp.path
 ;;;   fs    exp.fs_safe live suite and the round-18 exp.sh/exp.testkit fail-closed and env-order regressions
@@ -44,6 +44,7 @@
 ;;;   template exp.template pure auto-escaping Mustache/Handlebars template compiler and renderer (--strict-types --caps none), AArch64 -O2 under qemu-aarch64, and bomb timing checks.
 ;;;   glob     exp.glob pure anti-ReDoS glob and .gitignore pathspec engine (--strict-types --caps none), AArch64 -O2 under qemu-aarch64, and ReDoS/DoS timing checks.
 ;;;   cbor     exp.cbor pure RFC 8949 deterministic CBOR and IEEE-754 f16/f32/f64 codec (--strict-types --caps none), AArch64 -O2 under qemu-aarch64, and bomb/64 MiB checks.
+;;;   xml      exp.xml pure XML 1.0 parser, canonical serializer, namespace resolver, and path queries (--strict-types --caps none), AArch64 -O2 under qemu-aarch64, and 100k-element scale check.
 ;;; Every suite runs at -O1, -O2 and GC64K (-O1/-O2; os: the -O1 binary). [SKIP] lines printed by a suite
 ;;; (missing optional tools) are passed through and never counted as passes.
 
@@ -977,6 +978,20 @@
     (run-modes repo-dir alien "exp_cbor bombs, 64 MiB caps & linear time" "tests/exp_cbor_bomb_time.aln"
       (list "--strict-types" "--caps" "io") "CBOR_BOMB_OK" (list 'o1 'o2))))
 
+;; Section xml: run pure conformance, hard ceilings, and a native parse-only clock gate.
+(def run-xml ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (->> tally
+    (run-marker-check repo-dir "exp.xml compiles with --caps none --strict-types -O2"
+      (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/exp/xml.aln"
+        "--bin" (sh/path-join tmp-dir "xml_core")) nil nil)
+    (run-modes repo-dir alien "exp_xml --strict-types --caps none" "tests/exp_xml_test.aln"
+      (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
+    (run-pure-a64 repo-dir alien tmp-dir "exp_xml" "tests/exp_xml_test.aln")
+    (run-modes-call repo-dir alien "exp_xml hard allocation ceilings" "tests/exp_xml_test.aln"
+      (list "--strict-types" "--caps" "none") "main-caps" nil "XML_CAPS_OK" (list 'o2))
+    (run-modes repo-dir alien "exp_xml 100k elements in <100 ms" "tests/exp_xml_scale_test.aln"
+      (list "--strict-types" "--caps" "io") "XML_SCALE_OK" (list 'o2))))
+
 ;; Runs the selected experimental test section and returns the (pass . fail) tally.
 (def run-suite (repo-dir alien tmp-dir section) (!io !fs !exec)
   (let* ((all-p (equal section "all"))
@@ -1005,8 +1020,9 @@
          (t22 (if (or all-p (equal section "http1")) (run-http1 repo-dir alien tmp-dir t21) t21))
          (t23 (if (or all-p (equal section "csv")) (run-csv repo-dir alien tmp-dir t22) t22))
          (t24 (if (or all-p (equal section "template")) (run-template repo-dir alien tmp-dir t23) t23))
-         (t25 (if (or all-p (equal section "glob")) (run-glob repo-dir alien tmp-dir t24) t24)))
-    (if (or all-p (equal section "cbor")) (run-cbor repo-dir alien tmp-dir t25) t25)))
+         (t25 (if (or all-p (equal section "glob")) (run-glob repo-dir alien tmp-dir t24) t24))
+         (t26 (if (or all-p (equal section "cbor")) (run-cbor repo-dir alien tmp-dir t25) t25)))
+    (if (or all-p (equal section "xml")) (run-xml repo-dir alien tmp-dir t26) t26)))
 
 ;; Entry point locating alien, running the requested exp suite section, cleaning up temp files, and printing the summary.
 (def xa-cli-main () (!io !fs !exec)
@@ -1014,9 +1030,9 @@
          (section (if (pairp args) (car args) "all"))
          (repo-dir (resolve-repo-dir)))
     (cond
-      ((not (member section (list "all" "pkg" "fs" "pure" "os" "fastpaths" "lsp" "prop" "regex" "deflate" "crypto" "wasm" "archive" "sat" "sql" "webauth" "toml" "graph" "diff" "datetime" "markdown" "semver" "http1" "csv" "template" "glob" "cbor")))
+      ((not (member section (list "all" "pkg" "fs" "pure" "os" "fastpaths" "lsp" "prop" "regex" "deflate" "crypto" "wasm" "archive" "sat" "sql" "webauth" "toml" "graph" "diff" "datetime" "markdown" "semver" "http1" "csv" "template" "glob" "cbor" "xml")))
        (progn
-         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor]")
+         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml]")
          2))
       ((or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/exp_pkg_test.aln"))))
        (progn
