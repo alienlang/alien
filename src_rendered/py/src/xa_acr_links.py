@@ -87,6 +87,131 @@ def xa_acr_links_routines():
         ],
         [
             sym("routine"),
+            "rt_acr_otp_link_remove_lid_locked",
+            [[sym("act"), sym("i64")], [sym("lid"), sym("i64")]],
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("let"),
+                [
+                    [sym("cur"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("act")], 176]],
+                    [sym("prev"), sym("i64"), 0]
+                ],
+                [
+                    sym("while"),
+                    [sym("!="), sym("cur"), 0],
+                    [
+                        sym("let*"),
+                        [
+                            [sym("nxt"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 8]],
+                            [sym("praw"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 0]],
+                            [sym("peer"), sym("i64"), [sym("and"), sym("praw"), -2]]
+                        ],
+                        [
+                            sym("if"),
+                            [
+                                sym("and"),
+                                [sym("!="), sym("peer"), 0],
+                                [
+                                    sym("=="),
+                                    [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("peer")], 0], 4294967295],
+                                    sym("lid")
+                                ]
+                            ],
+                            [
+                                sym("progn"),
+                                [sym("if"), [sym("!="), [sym("and"), sym("praw"), 1], 0], [sym("ret"), 2]],
+                                [
+                                    sym("if"),
+                                    [sym("=="), sym("prev"), 0],
+                                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("act")], 176, sym("nxt")],
+                                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("prev")], 8, sym("nxt")]
+                                ],
+                                [sym("call-void"), "rt_w2p_mon_free", sym("cur")],
+                                [sym("call-void"), "rt_acr_desc_release", sym("peer")],
+                                [sym("ret"), 1]
+                            ]
+                        ],
+                        [sym("set!"), sym("prev"), sym("cur")],
+                        [sym("set!"), sym("cur"), sym("nxt")]
+                    ]
+                ],
+                [sym("ret"), 0]
+            ]
+        ],
+        [
+            sym("routine"),
+            "rt_acr_otp_link_mark_locked",
+            [[sym("act"), sym("i64")], [sym("peer"), sym("i64")]],
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("let"),
+                [[sym("cur"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("act")], 176]]],
+                [
+                    sym("while"),
+                    [sym("!="), sym("cur"), 0],
+                    [
+                        sym("if"),
+                        [sym("=="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 0], sym("peer")],
+                        [
+                            sym("progn"),
+                            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("cur")], 0, [sym("or"), sym("peer"), 1]],
+                            [sym("ret"), 1]
+                        ]
+                    ],
+                    [sym("set!"), sym("cur"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 8]]
+                ],
+                [sym("ret"), 0]
+            ]
+        ],
+        [
+            sym("routine"),
+            "rt_acr_otp_link_unmark_locked",
+            [[sym("act"), sym("i64")], [sym("peer"), sym("i64")]],
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("let"),
+                [
+                    [sym("cur"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("act")], 176]],
+                    [sym("prev"), sym("i64"), 0],
+                    [sym("tag"), sym("i64"), [sym("or"), sym("peer"), 1]]
+                ],
+                [
+                    sym("while"),
+                    [sym("!="), sym("cur"), 0],
+                    [
+                        sym("let"),
+                        [[sym("nxt"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 8]]],
+                        [
+                            sym("if"),
+                            [sym("=="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 0], sym("tag")],
+                            [
+                                sym("progn"),
+                                [
+                                    sym("if"),
+                                    [sym("=="), sym("prev"), 0],
+                                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("act")], 176, sym("nxt")],
+                                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("prev")], 8, sym("nxt")]
+                                ],
+                                [sym("call-void"), "rt_w2p_mon_free", sym("cur")],
+                                [sym("call-void"), "rt_acr_desc_release", sym("peer")],
+                                [sym("ret"), 1]
+                            ]
+                        ],
+                        [sym("set!"), sym("prev"), sym("cur")],
+                        [sym("set!"), sym("cur"), sym("nxt")]
+                    ]
+                ],
+                [sym("ret"), 0]
+            ]
+        ],
+        [
+            sym("routine"),
             "rt_acr_otp_force_exit",
             [[sym("target"), sym("i64")]],
             sym("->"),
@@ -554,7 +679,28 @@ def xa_acr_links_routines():
                                     ]
                                 ]
                             ],
-                            [sym("if"), [sym("!="), sym("target"), 0], [sym("call-void"), "rt_acr_desc_release", sym("target")]]
+                            [sym("if"), [sym("!="), sym("target"), 0], [sym("call-void"), "rt_acr_desc_release", sym("target")]],
+                            [
+                                sym("if"),
+                                [sym("!="), sym("target"), sym("self_act")],
+                                [
+                                    sym("let"),
+                                    [[sym("mlk"), sym("i64"), [sym("+"), sym("self_act"), 64]], [sym("st"), sym("i64"), 0]],
+                                    [
+                                        sym("while"),
+                                        [sym("=="), 1, 1],
+                                        [sym("call-void"), "rt_spin_lock", sym("mlk")],
+                                        [
+                                            sym("set!"),
+                                            sym("st"),
+                                            [sym("call"), "rt_acr_otp_link_remove_lid_locked", sym("self_act"), sym("dst_local")]
+                                        ],
+                                        [sym("call-void"), "rt_spin_unlock", sym("mlk")],
+                                        [sym("if"), [sym("!="), sym("st"), 2], [sym("break")]],
+                                        [sym("sys-void"), sym("sched_yield")]
+                                    ]
+                                ]
+                            ]
                         ]
                     ],
                     [sym("ret"), [sym("true")]]
@@ -838,7 +984,11 @@ def xa_acr_links_routines():
                         [
                             sym("let"),
                             [
-                                [sym("peer"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 0]],
+                                [
+                                    sym("peer"),
+                                    sym("i64"),
+                                    [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 0], -2]
+                                ],
                                 [sym("nxt"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 8]]
                             ],
                             [sym("call-void"), "rt_w2p_mon_free", sym("cur")],
@@ -849,22 +999,22 @@ def xa_acr_links_routines():
                                     sym("let"),
                                     [
                                         [sym("plk"), sym("i64"), [sym("+"), sym("peer"), 64]],
-                                        [sym("removed"), sym("i64"), 0],
+                                        [sym("marked"), sym("i64"), 0],
                                         [sym("palive"), sym("i64"), 0],
                                         [sym("ptrap"), sym("i64"), 0]
                                     ],
                                     [sym("call-void"), "rt_spin_lock", sym("plk")],
                                     [
                                         sym("set!"),
-                                        sym("removed"),
-                                        [sym("call"), "rt_acr_otp_link_remove_locked", sym("peer"), sym("dying_act")]
+                                        sym("marked"),
+                                        [sym("call"), "rt_acr_otp_link_mark_locked", sym("peer"), sym("dying_act")]
                                     ],
                                     [sym("set!"), sym("palive"), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("peer")], 88]],
                                     [sym("set!"), sym("ptrap"), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("peer")], 184]],
                                     [sym("call-void"), "rt_spin_unlock", sym("plk")],
                                     [
                                         sym("if"),
-                                        [sym("and"), [sym("!="), sym("removed"), 0], [sym("!="), sym("palive"), 0]],
+                                        [sym("and"), [sym("!="), sym("marked"), 0], [sym("!="), sym("palive"), 0]],
                                         [
                                             sym("if"),
                                             [sym("!="), sym("ptrap"), 0],
@@ -876,6 +1026,25 @@ def xa_acr_links_routines():
                                                 [sym("if"), [sym("=="), sym("is_err"), 0], 0, 1]
                                             ],
                                             [sym("if"), [sym("!="), sym("is_err"), 0], [sym("call-void"), "rt_acr_otp_force_exit", sym("peer")]]
+                                        ]
+                                    ],
+                                    [
+                                        sym("if"),
+                                        [sym("!="), sym("marked"), 0],
+                                        [
+                                            sym("progn"),
+                                            [sym("call-void"), "rt_spin_lock", sym("plk")],
+                                            [
+                                                sym("let"),
+                                                [
+                                                    [
+                                                        sym("_r"),
+                                                        sym("i64"),
+                                                        [sym("call"), "rt_acr_otp_link_unmark_locked", sym("peer"), sym("dying_act")]
+                                                    ]
+                                                ],
+                                                [sym("call-void"), "rt_spin_unlock", sym("plk")]
+                                            ]
                                         ]
                                     ]
                                 ]
@@ -2099,6 +2268,9 @@ def xa_acr_links_expected_sigs():
     return [
         ["rt_acr_otp_link_has_locked", ["i64", "i64"], ["i64"]],
         ["rt_acr_otp_link_remove_locked", ["i64", "i64"], ["i64"]],
+        ["rt_acr_otp_link_remove_lid_locked", ["i64", "i64"], ["i64"]],
+        ["rt_acr_otp_link_mark_locked", ["i64", "i64"], ["i64"]],
+        ["rt_acr_otp_link_unmark_locked", ["i64", "i64"], ["i64"]],
         ["rt_acr_otp_force_exit", ["i64"], None],
         ["rt_acr_otp_deliver_exit_sym", ["i64", "i64", "i64"], None],
         ["rt_acr_link", ["val"], ["val"]],
