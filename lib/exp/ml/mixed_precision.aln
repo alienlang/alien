@@ -366,9 +366,11 @@
       (if (not (and (num/f64-finite-p sc) (f64> sc 0.0)))
         (error "grad-scaler: invalid non-positive/non-finite scale")
         (let* ((loss-fp (scaler-widen-lp loss))
-               (dt (ten/tensor-dtype loss-fp))
-               (s-t (ten/tensor-full '() dt sc)))
-          (ops/t-mul loss-fp s-t)))))
+               (dt (ten/tensor-dtype loss-fp)))
+          (if (and (eq dt 'f32) (not (num/f64-finite-p (num/f32-round sc))))
+            (error "grad-scaler: scale overflowed binary32 range")
+            (let ((s-t (ten/tensor-full '() dt sc)))
+              (ops/t-mul loss-fp s-t)))))))
 
   ;; Unscales each gradient leaf by 1 / scale, promoting f16/bf16 leaves to f32 before multiplication.
   (def grad-scaler-unscale-grads ((scaler GradScaler) (grads any)) -> any
@@ -378,8 +380,10 @@
         (let ((inv-s (f64/ 1.0 sc)))
           (if (not (num/f64-finite-p inv-s))
             (error "grad-scaler: inverse scale overflowed to non-finite value")
-            (let ((inv-f32 (ten/tensor-full '() 'f32 inv-s))
-                  (inv-f64 (ten/tensor-full '() 'f64 inv-s)))
+            (let* ((inv-f32-ok (and (num/f64-finite-p (num/f32-round sc))
+                                    (num/f64-finite-p (num/f32-round inv-s))))
+                   (inv-f32 (if inv-f32-ok (ten/tensor-full '() 'f32 inv-s) nil))
+                   (inv-f64 (ten/tensor-full '() 'f64 inv-s)))
               (ag/tree-map
                 (lambda ((g ten/Tensor)) -> ten/Tensor
                   (let* ((src-dt (ten/tensor-dtype g))
@@ -388,7 +392,10 @@
                                  g))
                          (dt (ten/tensor-dtype g-fp))
                          (inv-t (cond
-                                  ((eq dt 'f32) inv-f32)
+                                  ((eq dt 'f32)
+                                   (if inv-f32-ok
+                                     inv-f32
+                                     (error "grad-scaler: scale or inverse scale outside binary32 range")))
                                   ((eq dt 'f64) inv-f64)
                                   (t (ten/tensor-full '() dt inv-s)))))
                     (ops/t-mul g-fp inv-t)))

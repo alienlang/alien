@@ -612,7 +612,7 @@ static void rt_ann_assign_all(RtState *st, const float *x, int64_t n, int64_t d,
     RtAnnAssignCtx c;
     c.x = x; c.n = n; c.d = d; c.k = k; c.ct16 = ct16; c.metric = metric; c.assign = assign;
     atomic_store_explicit(&c.next, 0, memory_order_relaxed);
-    int nt = (n * k * d >= (int64_t)1 << 18) ? rt_ann_threads(st) : 1;
+    int nt = ((double)n * (double)k * (double)d >= 262144.0) ? rt_ann_threads(st) : 1;
     rt_pool_run(&st->pool, nt, rt_ann_assign_worker, &c);
 }
 
@@ -760,7 +760,8 @@ static bool rt_ann_list_reserve(RtAnnIndex *ix, RtAnnList *L, int64_t need) {
  * Training
  * ------------------------------------------------------------------------- */
 
-static bool rt_ann_train_pq(RtState *st, RtAnnIndex *ix, const float *x, int64_t n,
+static bool rt_ann_train_pq(RtState *st, const RtAnnIndex *ix, const float *cent, const float *ct16,
+                            const float *x, int64_t n, float **out_cb, float **out_cbt,
                             char *errcode, char *errbuf, size_t errsz) {
     int64_t d = ix->d, M = ix->pq_m, ds = ix->pq_dsub;
     if (n < RT_ANN_PQ_KSUB) return rt_ann_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "IVF-PQ training needs n >= 256");
@@ -772,9 +773,9 @@ static bool rt_ann_train_pq(RtState *st, RtAnnIndex *ix, const float *x, int64_t
         free(assign); free(res); free(sub); free(cb);
         return rt_ann_err(errcode, errbuf, errsz, "ERR_OOM", "OOM in PQ training");
     }
-    rt_ann_assign_all(st, x, n, d, ix->cent_t16, ix->nlist, ix->metric, assign);
+    rt_ann_assign_all(st, x, n, d, ct16, ix->nlist, ix->metric, assign);
     for (int64_t i = 0; i < n; ++i) {
-        const float *c = ix->centroids + (int64_t)assign[i] * d;
+        const float *c = cent + (int64_t)assign[i] * d;
         for (int64_t j = 0; j < d; ++j) res[i * d + j] = x[i * d + j] - c[j];
     }
     if (!rt_ann_check_finite(res, n * d)) {
@@ -797,9 +798,8 @@ static bool rt_ann_train_pq(RtState *st, RtAnnIndex *ix, const float *x, int64_t
         memcpy(cbt + m * RT_ANN_PQ_KSUB * ds, t, (size_t)RT_ANN_PQ_KSUB * (size_t)ds * sizeof(float));
         free(t);
     }
-    free(ix->codebooks); free(ix->cb_t16);
-    ix->codebooks = cb;
-    ix->cb_t16 = cbt;
+    *out_cb = cb;
+    *out_cbt = cbt;
     return true;
 }
 
@@ -808,6 +808,8 @@ static bool rt_ann_train(RtState *st, RtAnnIndex *ix, const float *x, int64_t n,
     if (ix->type == RT_ANN_FLAT || ix->type == RT_ANN_HNSW) return true;
     if (ix->ntotal > 0) return rt_ann_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "cannot retrain a non-empty IVF index");
     if (n < ix->nlist) return rt_ann_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "IVF training needs n >= nlist");
+    if (ix->type == RT_ANN_IVF_PQ && n < RT_ANN_PQ_KSUB)
+        return rt_ann_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "IVF-PQ training needs n >= 256");
     float *cent = (float *)malloc((size_t)ix->nlist * (size_t)ix->d * sizeof(float));
     if (!cent) return rt_ann_err(errcode, errbuf, errsz, "ERR_OOM", "OOM allocating centroids");
     if (!rt_ann_kmeans(st, x, n, ix->d, ix->nlist, ix->iters, ix->seed, ix->metric, cent, errcode, errbuf, errsz)) {
@@ -816,11 +818,20 @@ static bool rt_ann_train(RtState *st, RtAnnIndex *ix, const float *x, int64_t n,
     }
     float *ct16 = rt_ann_pack_t16(cent, ix->nlist, ix->d);
     if (!ct16) { free(cent); return rt_ann_err(errcode, errbuf, errsz, "ERR_OOM", "OOM packing centroids"); }
+    float *cb = NULL, *cbt = NULL;
+    if (ix->type == RT_ANN_IVF_PQ && !rt_ann_train_pq(st, ix, cent, ct16, x, n, &cb, &cbt, errcode, errbuf, errsz)) {
+        free(cent);
+        free(ct16);
+        return false;
+    }
     free(ix->centroids); free(ix->cent_t16);
     ix->centroids = cent;
     ix->cent_t16 = ct16;
-    ix->trained = false;
-    if (ix->type == RT_ANN_IVF_PQ && !rt_ann_train_pq(st, ix, x, n, errcode, errbuf, errsz)) return false;
+    if (ix->type == RT_ANN_IVF_PQ) {
+        free(ix->codebooks); free(ix->cb_t16);
+        ix->codebooks = cb;
+        ix->cb_t16 = cbt;
+    }
     ix->trained = true;
     return true;
 }
@@ -1596,7 +1607,7 @@ static void rt_ann_search_ivf_query(RtAnnSearchCtx *c, RtAnnQScratch *s, int64_t
                 float sc = rt_ann_raw_to_score(tmp[t], ix->metric);
                 if (!rt_ann_heap_admits(ch, sc, id)) continue;
                 if (!rt_ann_allowed(c->filter, c->fbits, id)) continue;
-                rt_ann_heap_push(ch, sc, id, (l << 32) | pos);
+                rt_ann_heap_push(ch, sc, id, (int64_t)(((uint64_t)l << 32) | (uint64_t)pos));
             }
         }
     }
@@ -2059,7 +2070,7 @@ static bool rt_ann_load(RtState *st, const char *path, bool use_mmap, uint64_t *
             M = h.pq_m;
             if (M < 1 || M > RT_ANN_PQ_MAX_M || d % M != 0 || h.pq_nbits != 8) { why = "bad PQ header"; goto fail; }
             ds = d / M;
-        } else if (h.flags != 0) { why = "bad flags"; goto fail; }
+        } else if (h.flags != 0 || h.pq_m != 0 || h.pq_nbits != 0) { why = "bad flags or PQ header"; goto fail; }
         ix->nlist = nlist; ix->pq_m = (int)M; ix->pq_nbits = (int)h.pq_nbits; ix->pq_dsub = (int)ds;
         if (h.type != RT_ANN_FLAT) {
             if (!rt_ann_mul3((uint64_t)nlist, (uint64_t)d, 4u, &sz)) { why = "bad CENT size"; goto fail; }
@@ -2486,8 +2497,8 @@ static int rt_ann_dispatch_impl(RtState *st, const char *verb, char **toks, int 
         if (ntoks != 5) { rt_ann_err(errcode, errbuf, errsz, "ERR_PARSE", "ANN_EXPORT expects index centroids|codebook"); return -1; }
         const float *src = NULL;
         int64_t cnt = 0;
-        if (strcmp(toks[4], "centroids") == 0 && ix->centroids) { src = ix->centroids; cnt = ix->nlist * ix->d; }
-        else if (strcmp(toks[4], "codebook") == 0 && ix->codebooks) { src = ix->codebooks; cnt = (int64_t)ix->pq_m * RT_ANN_PQ_KSUB * ix->pq_dsub; }
+        if (ix->trained && strcmp(toks[4], "centroids") == 0 && ix->centroids) { src = ix->centroids; cnt = ix->nlist * ix->d; }
+        else if (ix->trained && strcmp(toks[4], "codebook") == 0 && ix->codebooks) { src = ix->codebooks; cnt = (int64_t)ix->pq_m * RT_ANN_PQ_KSUB * ix->pq_dsub; }
         else { rt_ann_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "nothing to export (untrained or wrong type)"); return -1; }
         uint64_t h = 0;
         char eb[128];

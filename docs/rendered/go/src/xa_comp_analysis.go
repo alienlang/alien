@@ -22094,7 +22094,7 @@ func xaTrRwLambda(hd any, args any, env any, tps any, ctx any, st any) any {
 }
 
 // Rewrites `bind` / `mv-let`: the producer under the enclosing scope, the body with every bare or typed `(x T)`
-// binder in scope at its declared type (instantiated inside a specialization).
+// binder in scope at its declared type (instantiated inside a specialization); the form takes the body's type.
 func xaTrRwBind(hd any, args any, e any, env any, tps any, ctx any, st any) any {
 	if ((pairp(args) && pairp(alTail(args))) == nil) {
 		return []any{e, nil, st}
@@ -22103,7 +22103,7 @@ func xaTrRwBind(hd any, args any, e any, env any, tps any, ctx any, st any) any 
 		rp := xaTrRwExpr(nth(1, args), env, tps, ctx, st)
 		benv := func() any { if alTruthy(xaProperListP(bnds)) { return xaTrParamsEnv(bnds, env) }; return xaTrPatEnv([]any{bnds}, env) }()
 		r := xaTrRwBody(alTail(alTail(args)), benv, tps, ctx, nth(2, rp), nil)
-		return []any{alCons(hd, alCons(bnds, alCons(nth(0, rp), nth(0, r)))), nil, nth(2, r)}
+		return []any{alCons(hd, alCons(bnds, alCons(nth(0, rp), nth(0, r)))), nth(1, r), nth(2, r)}
 	}
 }
 
