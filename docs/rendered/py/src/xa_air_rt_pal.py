@@ -8710,6 +8710,193 @@ def xa_air_rt_pal_ffi_routines():
                     ]
                 ],
                 [
+                    sym("aarch64"),
+                    [
+                        sym("let"),
+                        [
+                            [sym("a0"), [sym("vec"), sym("f64"), 2], [sym("vzero"), [sym("vec"), sym("f64"), 2]]],
+                            [sym("b0"), [sym("vec"), sym("f64"), 2], [sym("vzero"), [sym("vec"), sym("f64"), 2]]],
+                            [sym("a1"), [sym("vec"), sym("f64"), 2], [sym("vzero"), [sym("vec"), sym("f64"), 2]]],
+                            [sym("b1"), [sym("vec"), sym("f64"), 2], [sym("vzero"), [sym("vec"), sym("f64"), 2]]],
+                            [sym("a2"), [sym("vec"), sym("f64"), 2], [sym("vzero"), [sym("vec"), sym("f64"), 2]]],
+                            [sym("b2"), [sym("vec"), sym("f64"), 2], [sym("vzero"), [sym("vec"), sym("f64"), 2]]],
+                            [sym("a3"), [sym("vec"), sym("f64"), 2], [sym("vzero"), [sym("vec"), sym("f64"), 2]]],
+                            [sym("b3"), [sym("vec"), sym("f64"), 2], [sym("vzero"), [sym("vec"), sym("f64"), 2]]],
+                            [sym("ca"), sym("ptr"), sym("pa")],
+                            [sym("cb"), sym("ptr"), sym("pb")],
+                            [sym("k"), sym("i64"), 0],
+                            [sym("lim16"), sym("i64"), [sym("and"), sym("m"), -16]],
+                            [sym("res"), sym("f64"), [sym("f"), 0.0]]
+                        ],
+                        [
+                            sym("while"),
+                            [sym("<"), sym("k"), sym("lim16")],
+                            [
+                                sym("set!"),
+                                sym("a0"),
+                                [
+                                    sym("vfma"),
+                                    [sym("vload"), [sym("vec"), sym("f64"), 2], sym("ca"), 0],
+                                    [sym("vload"), [sym("vec"), sym("f64"), 2], sym("cb"), 0],
+                                    sym("a0")
+                                ]
+                            ],
+                            [
+                                sym("set!"),
+                                sym("b0"),
+                                [
+                                    sym("vfma"),
+                                    [sym("vload"), [sym("vec"), sym("f64"), 2], sym("ca"), 16],
+                                    [sym("vload"), [sym("vec"), sym("f64"), 2], sym("cb"), 16],
+                                    sym("b0")
+                                ]
+                            ],
+                            [
+                                sym("set!"),
+                                sym("a1"),
+                                [
+                                    sym("vfma"),
+                                    [sym("vload"), [sym("vec"), sym("f64"), 2], sym("ca"), 32],
+                                    [sym("vload"), [sym("vec"), sym("f64"), 2], sym("cb"), 32],
+                                    sym("a1")
+                                ]
+                            ],
+                            [
+                                sym("set!"),
+                                sym("b1"),
+                                [
+                                    sym("vfma"),
+                                    [sym("vload"), [sym("vec"), sym("f64"), 2], sym("ca"), 48],
+                                    [sym("vload"), [sym("vec"), sym("f64"), 2], sym("cb"), 48],
+                                    sym("b1")
+                                ]
+                            ],
+                            [
+                                sym("set!"),
+                                sym("a2"),
+                                [
+                                    sym("vfma"),
+                                    [sym("vload"), [sym("vec"), sym("f64"), 2], sym("ca"), 64],
+                                    [sym("vload"), [sym("vec"), sym("f64"), 2], sym("cb"), 64],
+                                    sym("a2")
+                                ]
+                            ],
+                            [
+                                sym("set!"),
+                                sym("b2"),
+                                [
+                                    sym("vfma"),
+                                    [sym("vload"), [sym("vec"), sym("f64"), 2], sym("ca"), 80],
+                                    [sym("vload"), [sym("vec"), sym("f64"), 2], sym("cb"), 80],
+                                    sym("b2")
+                                ]
+                            ],
+                            [
+                                sym("set!"),
+                                sym("a3"),
+                                [
+                                    sym("vfma"),
+                                    [sym("vload"), [sym("vec"), sym("f64"), 2], sym("ca"), 96],
+                                    [sym("vload"), [sym("vec"), sym("f64"), 2], sym("cb"), 96],
+                                    sym("a3")
+                                ]
+                            ],
+                            [
+                                sym("set!"),
+                                sym("b3"),
+                                [
+                                    sym("vfma"),
+                                    [sym("vload"), [sym("vec"), sym("f64"), 2], sym("ca"), 112],
+                                    [sym("vload"), [sym("vec"), sym("f64"), 2], sym("cb"), 112],
+                                    sym("b3")
+                                ]
+                            ],
+                            [sym("set!"), sym("ca"), [sym("ptr+"), sym("ca"), 128]],
+                            [sym("set!"), sym("cb"), [sym("ptr+"), sym("cb"), 128]],
+                            [sym("set!"), sym("k"), [sym("+"), sym("k"), 16]]
+                        ],
+                        [sym("set!"), sym("a0"), [sym("vadd"), sym("a0"), sym("a1")]],
+                        [sym("set!"), sym("b0"), [sym("vadd"), sym("b0"), sym("b1")]],
+                        [sym("set!"), sym("a2"), [sym("vadd"), sym("a2"), sym("a3")]],
+                        [sym("set!"), sym("b2"), [sym("vadd"), sym("b2"), sym("b3")]],
+                        [sym("set!"), sym("a0"), [sym("vadd"), sym("a0"), sym("a2")]],
+                        [sym("set!"), sym("b0"), [sym("vadd"), sym("b0"), sym("b2")]],
+                        [
+                            sym("while"),
+                            [sym("<="), [sym("+"), sym("k"), 4], sym("m")],
+                            [
+                                sym("set!"),
+                                sym("a0"),
+                                [
+                                    sym("vfma"),
+                                    [sym("vload"), [sym("vec"), sym("f64"), 2], sym("ca"), 0],
+                                    [sym("vload"), [sym("vec"), sym("f64"), 2], sym("cb"), 0],
+                                    sym("a0")
+                                ]
+                            ],
+                            [
+                                sym("set!"),
+                                sym("b0"),
+                                [
+                                    sym("vfma"),
+                                    [sym("vload"), [sym("vec"), sym("f64"), 2], sym("ca"), 16],
+                                    [sym("vload"), [sym("vec"), sym("f64"), 2], sym("cb"), 16],
+                                    sym("b0")
+                                ]
+                            ],
+                            [sym("set!"), sym("ca"), [sym("ptr+"), sym("ca"), 32]],
+                            [sym("set!"), sym("cb"), [sym("ptr+"), sym("cb"), 32]],
+                            [sym("set!"), sym("k"), [sym("+"), sym("k"), 4]]
+                        ],
+                        [
+                            sym("let"),
+                            [[sym("x"), [sym("vec"), sym("f64"), 2], [sym("vadd"), sym("a0"), sym("b0")]]],
+                            [
+                                sym("if"),
+                                [sym("<="), [sym("+"), sym("k"), 2], sym("m")],
+                                [
+                                    sym("progn"),
+                                    [
+                                        sym("set!"),
+                                        sym("x"),
+                                        [
+                                            sym("vadd"),
+                                            sym("x"),
+                                            [
+                                                sym("vmul"),
+                                                [sym("vload"), [sym("vec"), sym("f64"), 2], sym("ca"), 0],
+                                                [sym("vload"), [sym("vec"), sym("f64"), 2], sym("cb"), 0]
+                                            ]
+                                        ]
+                                    ],
+                                    [sym("set!"), sym("ca"), [sym("ptr+"), sym("ca"), 16]],
+                                    [sym("set!"), sym("cb"), [sym("ptr+"), sym("cb"), 16]],
+                                    [sym("set!"), sym("k"), [sym("+"), sym("k"), 2]]
+                                ]
+                            ],
+                            [
+                                sym("set!"),
+                                sym("res"),
+                                [sym("fadd"), [sym("vget"), sym("f64"), sym("x"), 0], [sym("vget"), sym("f64"), sym("x"), 1]]
+                            ],
+                            [
+                                sym("if"),
+                                [sym("<"), sym("k"), sym("m")],
+                                [
+                                    sym("set!"),
+                                    sym("res"),
+                                    [
+                                        sym("fadd"),
+                                        sym("res"),
+                                        [sym("fmul"), [sym("load"), sym("f64"), sym("ca"), 0], [sym("load"), sym("f64"), sym("cb"), 0]]
+                                    ]
+                                ]
+                            ]
+                        ],
+                        [sym("ret"), sym("res")]
+                    ]
+                ],
+                [
                     sym("portable"),
                     [
                         sym("let"),
@@ -9207,6 +9394,141 @@ def xa_air_rt_pal_ffi_routines():
                     ]
                 ],
                 [
+                    sym("aarch64"),
+                    [
+                        sym("let"),
+                        [
+                            [sym("d0"), [sym("vec"), sym("f64"), 2], [sym("vzero"), [sym("vec"), sym("f64"), 2]]],
+                            [sym("d1"), [sym("vec"), sym("f64"), 2], [sym("vzero"), [sym("vec"), sym("f64"), 2]]],
+                            [sym("d2"), [sym("vec"), sym("f64"), 2], [sym("vzero"), [sym("vec"), sym("f64"), 2]]],
+                            [sym("d3"), [sym("vec"), sym("f64"), 2], [sym("vzero"), [sym("vec"), sym("f64"), 2]]],
+                            [sym("n0"), [sym("vec"), sym("f64"), 2], [sym("vzero"), [sym("vec"), sym("f64"), 2]]],
+                            [sym("n1"), [sym("vec"), sym("f64"), 2], [sym("vzero"), [sym("vec"), sym("f64"), 2]]],
+                            [sym("n2"), [sym("vec"), sym("f64"), 2], [sym("vzero"), [sym("vec"), sym("f64"), 2]]],
+                            [sym("n3"), [sym("vec"), sym("f64"), 2], [sym("vzero"), [sym("vec"), sym("f64"), 2]]],
+                            [sym("ca"), sym("ptr"), sym("pa")],
+                            [sym("cb"), sym("ptr"), sym("pb")],
+                            [sym("k"), sym("i64"), 0],
+                            [sym("lim8"), sym("i64"), [sym("and"), sym("m"), -8]],
+                            [sym("dres"), sym("f64"), [sym("f"), 0.0]],
+                            [sym("nres"), sym("f64"), [sym("f"), 0.0]]
+                        ],
+                        [
+                            sym("while"),
+                            [sym("<"), sym("k"), sym("lim8")],
+                            [
+                                sym("let"),
+                                [[sym("vb0"), [sym("vec"), sym("f64"), 2], [sym("vload"), [sym("vec"), sym("f64"), 2], sym("cb"), 0]]],
+                                [
+                                    sym("set!"),
+                                    sym("d0"),
+                                    [sym("vfma"), [sym("vload"), [sym("vec"), sym("f64"), 2], sym("ca"), 0], sym("vb0"), sym("d0")]
+                                ],
+                                [sym("set!"), sym("n0"), [sym("vfma"), sym("vb0"), sym("vb0"), sym("n0")]]
+                            ],
+                            [
+                                sym("let"),
+                                [
+                                    [
+                                        sym("vb1"),
+                                        [sym("vec"), sym("f64"), 2],
+                                        [sym("vload"), [sym("vec"), sym("f64"), 2], sym("cb"), 16]
+                                    ]
+                                ],
+                                [
+                                    sym("set!"),
+                                    sym("d1"),
+                                    [sym("vfma"), [sym("vload"), [sym("vec"), sym("f64"), 2], sym("ca"), 16], sym("vb1"), sym("d1")]
+                                ],
+                                [sym("set!"), sym("n1"), [sym("vfma"), sym("vb1"), sym("vb1"), sym("n1")]]
+                            ],
+                            [
+                                sym("let"),
+                                [
+                                    [
+                                        sym("vb2"),
+                                        [sym("vec"), sym("f64"), 2],
+                                        [sym("vload"), [sym("vec"), sym("f64"), 2], sym("cb"), 32]
+                                    ]
+                                ],
+                                [
+                                    sym("set!"),
+                                    sym("d2"),
+                                    [sym("vfma"), [sym("vload"), [sym("vec"), sym("f64"), 2], sym("ca"), 32], sym("vb2"), sym("d2")]
+                                ],
+                                [sym("set!"), sym("n2"), [sym("vfma"), sym("vb2"), sym("vb2"), sym("n2")]]
+                            ],
+                            [
+                                sym("let"),
+                                [
+                                    [
+                                        sym("vb3"),
+                                        [sym("vec"), sym("f64"), 2],
+                                        [sym("vload"), [sym("vec"), sym("f64"), 2], sym("cb"), 48]
+                                    ]
+                                ],
+                                [
+                                    sym("set!"),
+                                    sym("d3"),
+                                    [sym("vfma"), [sym("vload"), [sym("vec"), sym("f64"), 2], sym("ca"), 48], sym("vb3"), sym("d3")]
+                                ],
+                                [sym("set!"), sym("n3"), [sym("vfma"), sym("vb3"), sym("vb3"), sym("n3")]]
+                            ],
+                            [sym("set!"), sym("ca"), [sym("ptr+"), sym("ca"), 64]],
+                            [sym("set!"), sym("cb"), [sym("ptr+"), sym("cb"), 64]],
+                            [sym("set!"), sym("k"), [sym("+"), sym("k"), 8]]
+                        ],
+                        [sym("set!"), sym("d0"), [sym("vadd"), sym("d0"), sym("d1")]],
+                        [sym("set!"), sym("d2"), [sym("vadd"), sym("d2"), sym("d3")]],
+                        [sym("set!"), sym("d0"), [sym("vadd"), sym("d0"), sym("d2")]],
+                        [sym("set!"), sym("n0"), [sym("vadd"), sym("n0"), sym("n1")]],
+                        [sym("set!"), sym("n2"), [sym("vadd"), sym("n2"), sym("n3")]],
+                        [sym("set!"), sym("n0"), [sym("vadd"), sym("n0"), sym("n2")]],
+                        [
+                            sym("while"),
+                            [sym("<="), [sym("+"), sym("k"), 2], sym("m")],
+                            [
+                                sym("let"),
+                                [[sym("vb"), [sym("vec"), sym("f64"), 2], [sym("vload"), [sym("vec"), sym("f64"), 2], sym("cb"), 0]]],
+                                [
+                                    sym("set!"),
+                                    sym("d0"),
+                                    [sym("vfma"), [sym("vload"), [sym("vec"), sym("f64"), 2], sym("ca"), 0], sym("vb"), sym("d0")]
+                                ],
+                                [sym("set!"), sym("n0"), [sym("vfma"), sym("vb"), sym("vb"), sym("n0")]]
+                            ],
+                            [sym("set!"), sym("ca"), [sym("ptr+"), sym("ca"), 16]],
+                            [sym("set!"), sym("cb"), [sym("ptr+"), sym("cb"), 16]],
+                            [sym("set!"), sym("k"), [sym("+"), sym("k"), 2]]
+                        ],
+                        [
+                            sym("set!"),
+                            sym("dres"),
+                            [sym("fadd"), [sym("vget"), sym("f64"), sym("d0"), 0], [sym("vget"), sym("f64"), sym("d0"), 1]]
+                        ],
+                        [
+                            sym("set!"),
+                            sym("nres"),
+                            [sym("fadd"), [sym("vget"), sym("f64"), sym("n0"), 0], [sym("vget"), sym("f64"), sym("n0"), 1]]
+                        ],
+                        [
+                            sym("if"),
+                            [sym("<"), sym("k"), sym("m")],
+                            [
+                                sym("let"),
+                                [[sym("sb"), sym("f64"), [sym("load"), sym("f64"), sym("cb"), 0]]],
+                                [
+                                    sym("set!"),
+                                    sym("dres"),
+                                    [sym("fadd"), sym("dres"), [sym("fmul"), [sym("load"), sym("f64"), sym("ca"), 0], sym("sb")]]
+                                ],
+                                [sym("set!"), sym("nres"), [sym("fadd"), sym("nres"), [sym("fmul"), sym("sb"), sym("sb")]]]
+                            ]
+                        ],
+                        [sym("ret"), sym("dres"), sym("nres")]
+                    ]
+                ],
+                [
                     sym("portable"),
                     [
                         sym("let"),
@@ -9272,10 +9594,20 @@ def xa_air_rt_pal_ffi_routines():
                     [
                         sym("let*"),
                         [
-                            [sym("bx"), sym("val"), [sym("call"), "rt_f64_box_slow", sym("x")]],
-                            [sym("by"), sym("val"), [sym("call"), "rt_f64_box_slow", sym("y")]]
+                            [sym("xb"), sym("i64"), [sym("f64->bits"), sym("x")]],
+                            [sym("yb"), sym("i64"), [sym("f64->bits"), sym("y")]],
+                            [sym("p"), sym("i64"), [sym("call"), "rt_alloc", 32]],
+                            [sym("pp"), sym("ptr"), [sym("i64->ptr"), sym("p")]]
                         ],
-                        [sym("ret"), sym("bx"), sym("by")]
+                        [sym("store"), sym("i64"), sym("pp"), 0, 4312],
+                        [sym("store"), sym("i64"), sym("pp"), 8, sym("xb")],
+                        [sym("store"), sym("i64"), sym("pp"), 16, 4312],
+                        [sym("store"), sym("i64"), sym("pp"), 24, sym("yb")],
+                        [
+                            sym("ret"),
+                            [sym("i64->val"), [sym("or"), sym("p"), 5]],
+                            [sym("i64->val"), [sym("or"), [sym("+"), sym("p"), 16], 5]]
+                        ]
                     ]
                 ]
             ]
