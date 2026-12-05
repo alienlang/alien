@@ -344,6 +344,8 @@ def xa_acr_p_rewrite_actor_rt(nm):
         return "rt_acr_node_listen"
     elif al_equal(nm, "rt_b_node_connect"):
         return "rt_acr_node_connect"
+    elif al_equal(nm, "rt_b_shm_ring_call"):
+        return "rt_acr_io_shm_ring_call"
     else:
         return None
 
@@ -534,6 +536,11 @@ def xa_acr_p_rewrite_actor_clo(nm):
         al_equal(s, "rt_b_node_connect") or
         al_equal(s, "rt_clo_node_connect")):
         return "__acr_b_node_connect"
+    elif (al_equal(s, "shm-ring-call") or
+        al_equal(s, "shm_ring_call") or
+        al_equal(s, "rt_b_shm_ring_call") or
+        al_equal(s, "rt_clo_shm_ring_call")):
+        return "__acr_b_shm_ring_call"
     else:
         return None
 
@@ -618,7 +625,10 @@ def xa_acr_p_actor_stock_clo_p(lbl):
                                                                                                                                                             al_equal(lbl, "rt_clo_pfold") or
                                                                                                                                                             (
                                                                                                                                                                 al_equal(lbl, "rt_clo_par_run") or
-                                                                                                                                                                (al_equal(lbl, "rt_clo_node_listen") or al_equal(lbl, "rt_clo_node_connect"))
+                                                                                                                                                                (
+                                                                                                                                                                    al_equal(lbl, "rt_clo_node_listen") or
+                                                                                                                                                                    (al_equal(lbl, "rt_clo_node_connect") or al_equal(lbl, "rt_clo_shm_ring_call"))
+                                                                                                                                                                )
                                                                                                                                                             )
                                                                                                                                                         )
                                                                                                                                                     )

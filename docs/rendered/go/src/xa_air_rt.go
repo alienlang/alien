@@ -18265,6 +18265,9 @@ func xaAirRtBcloTable() any {
 			[]any{"unix_write", 2},
 			[]any{"unix_close", 1},
 			[]any{"write_elf_raw", 2},
+			[]any{"shm_ring_attach", 1},
+			[]any{"shm_ring_call", 3},
+			[]any{"shm_ring_close", 1},
 		},
 		map[any]any{},
 	)
@@ -19569,6 +19572,8 @@ func xaAirRtJitSymsFrom(lmap any) any {
 		"rt_ux_fd_lock",
 		"rt_ux_fd_generation",
 		"rt_unix_fd_tab",
+		"rt_shm_generation",
+		"rt_shm_tab",
 		"rt_proc_lock",
 		"rt_proc_generation",
 		"rt_rl_stdin_poison",
