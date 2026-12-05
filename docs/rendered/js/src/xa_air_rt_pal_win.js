@@ -1512,9 +1512,10 @@ function xaAirRtPalWinRoutines() {
             sym("if"),
             [sym(">"), sym("timeout_ns"), 0n],
             [
-              sym("progn"),
-              [sym("set!"), sym("tms"), [sym("sdiv"), [sym("+"), sym("timeout_ns"), 999999n], 1000000n]],
-              [sym("if"), [sym(">"), sym("tms"), 4294967294n], [sym("set!"), sym("tms"), 4294967294n]]
+              sym("if"),
+              [sym(">"), sym("timeout_ns"), 4294967294000000n],
+              [sym("set!"), sym("tms"), 4294967294n],
+              [sym("set!"), sym("tms"), [sym("sdiv"), [sym("+"), sym("timeout_ns"), 999999n], 1000000n]]
             ]
           ],
           [sym("store"), sym("i64"), sym("wc"), 0n, [sym("+"), [sym("load"), sym("i64"), sym("wc"), 0n], 1n]],
@@ -2884,7 +2885,20 @@ function xaAirRtPalWinRoutines() {
                   ],
                   [sym("ret"), -22n]
                 ],
-                [sym("set!"), sym("tns"), [sym("+"), [sym("*"), sym("sec"), 1000000000n], sym("nsec")]]
+                [
+                  sym("set!"),
+                  sym("tns"),
+                  [
+                    sym("if"),
+                    [
+                      sym("or"),
+                      [sym(">"), sym("sec"), 9223372036n],
+                      [sym("and"), [sym("=="), sym("sec"), 9223372036n], [sym(">"), sym("nsec"), 854775807n]]
+                    ],
+                    9223372036854775807n,
+                    [sym("+"), [sym("*"), sym("sec"), 1000000000n], sym("nsec")]
+                  ]
+                ]
               ]
             ],
             [sym("ret"), [sym("call"), "rt_pal_futex_wait", sym("addr"), sym("val"), sym("tns")]]

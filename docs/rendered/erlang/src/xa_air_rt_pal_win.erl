@@ -898,9 +898,10 @@ xa_air_rt_pal_win_routines() ->
                         'if',
                         ['>', timeout_ns, 0],
                         [
-                            progn,
-                            ['set!', tms, [sdiv, ['+', timeout_ns, 999999], 1000000]],
-                            ['if', ['>', tms, 4294967294], ['set!', tms, 4294967294]]
+                            'if',
+                            ['>', timeout_ns, 4294967294000000],
+                            ['set!', tms, 4294967294],
+                            ['set!', tms, [sdiv, ['+', timeout_ns, 999999], 1000000]]
                         ]
                     ],
                     [store, i64, wc, 0, ['+', [load, i64, wc, 0], 1]],
@@ -1779,7 +1780,16 @@ xa_air_rt_pal_win_routines() ->
                                 'let*',
                                 [[tp, ptr, ['i64->ptr', ts_i]], [sec, i64, [load, i64, tp, 0]], [nsec, i64, [load, i64, tp, 8]]],
                                 ['if', ['or', ['<', sec, 0], ['<', nsec, 0], ['>=', nsec, 1000000000]], [ret, -22]],
-                                ['set!', tns, ['+', ['*', sec, 1000000000], nsec]]
+                                [
+                                    'set!',
+                                    tns,
+                                    [
+                                        'if',
+                                        ['or', ['>', sec, 9223372036], ['and', ['==', sec, 9223372036], ['>', nsec, 854775807]]],
+                                        9223372036854775807,
+                                        ['+', ['*', sec, 1000000000], nsec]
+                                    ]
+                                ]
                             ]
                         ],
                         [ret, [call, "rt_pal_futex_wait", addr, val, tns]]
