@@ -1,6 +1,6 @@
 # Alien Experimental Library Tier (`lib/exp/`)
 
-Per Yariv's guidance (*"be wary of adding too many apis to stdlib. maybe add new apis that aren't super fundamental to some experimental package"*), `lib/exp/` provides an **opt-in experimental package tier** (41 documented top-level modules: 35 data, protocol, confinement, testing, text, codec, archive, cryptography, WebAssembly, SAT, database, webauth, TOML, CSV, template, glob, CBOR, MessagePack, XML, CIDR, JSONPath, YAML, and URI modules below plus 6 scripting modules documented in [`SCRIPTING.md`](SCRIPTING.md), in addition to the `exp.ml.*` extension described below).
+Per Yariv's guidance (*"be wary of adding too many apis to stdlib. maybe add new apis that aren't super fundamental to some experimental package"*), `lib/exp/` provides an **opt-in experimental package tier** (42 documented top-level modules: 36 data, protocol, confinement, testing, text, codec, archive, cryptography, WebAssembly, SAT, database, webauth, TOML, CSV, template, glob, CBOR, MessagePack, XML, CIDR, JSONPath, YAML, URI, and Protocol Buffers modules below plus 6 scripting modules documented in [`SCRIPTING.md`](SCRIPTING.md), in addition to the `exp.ml.*` extension described below).
 
 ## Core Invariants
 
@@ -401,6 +401,35 @@ Pure, zero-dependency YAML 1.2.2 Core Schema parser, canonical emitter, and `exp
 For authority hardening, the parser rejects empty ports (`http://host:/`), multiple unescaped `@` delimiters, and escaped controls in userinfo. Other valid userinfo escapes are preserved when parsing. This is not a fetch policy: apply a scheme/authority allowlist and validate the actual connection address after DNS and at every redirect. Do not use reserved template expansion to interpolate untrusted data into an authority.
 
 Run `PATH="$PWD/build:$PATH" ./tests/run_exp_pkg_test.aln uri` for strict zero-capability conformance, AArch64 parity, and native throughput.
+
+### `exp.protobuf` ([`protobuf.aln`](protobuf.aln))
+
+Pure Protocol Buffers v3 wire codec, schema-guided dynamic messages, deterministic serializer and text-format printer. Import with `(import exp.protobuf :as pb)` and compile with `--lib-dir lib --caps none --strict-types` (imports only `result`). Truncated, malformed or oversized input returns `(res/Err "protobuf: ...")`; nothing raises.
+
+```lisp
+(import exp.protobuf :as pb)
+(import macros)
+(import result :as res)
+
+(def main () -> (res/Result str str)
+  (let-result ((s (pb/pb-schema-parse "syntax = \"proto3\"; message P { string name = 1; repeated sint64 v = 2; }"))
+               (m0 (pb/pb-msg-new s "P"))
+               (m1 (pb/pb-set s m0 "name" (pb/PbStr "Ada")))
+               (m (pb/pb-set s m1 "v" (pb/pb-list (list (pb/pb-int64 -2) (pb/pb-int64 2)))))
+               (bytes (pb/pb-encode-deterministic s m))
+               (back (pb/pb-decode-msg s "P" bytes)))
+    (pb/pb-to-text s back)))
+;; => (Ok "name: \"Ada\"\nv: -2\nv: 2\n")
+```
+
+- **Wire layer**: raw `PbField` records hold a `PbWire` value (`WVarint`, `WFixed64`, `WLen`, `WFixed32`) and are built with the validating `pb-field`: `pb-parse-fields`, `pb-encode-fields`, `pb-encode-varint`, `pb-decode-varint`, `pb-encode-tag`. 64-bit values are exact `PbU64` (hi32, lo32) pairs; `pb-u64-from-int` accepts any exact integer in [-2^63, 2^64 - 1] and `pb-u64-to-udec`/`pb-u64-to-sdec` print them. Integer-taking helpers accept any value without raising: `pb-u64`, `pb-u64-from-i64`, `pb-int64`, `pb-zigzag32-*` and `pb-f32-from-bits` keep the low bits of any exact integer (BigInts included) and treat anything else as 0, while `pb-encode-tag`, `pb-decode-varint`, `pb-field`, `pb-encode-fields` and the packers return an `Err` for out-of-range numbers, non-lists, improper lists and wrong element types. Varints over 10 bytes or past 2^64, tags over 5 bytes (as in the C++ and upb parsers), field number 0 or above 536,870,911, wire types 6 and 7, and groups (3 and 4, skipped only with `pbopts-with-skip-groups`) are rejected. Helpers: ZigZag32/64 (`pb-zigzag32-encode` and friends), bit-exact IEEE-754 conversions (`pb-f32-bits`, `pb-f32-from-bits`, `pb-f64-bits`, `pb-f64-from-bits`; signed zeros, subnormals, infinities, nearest-even narrowing), RFC 3629 UTF-8 (`pb-valid-utf8?`) and packed payloads (`pb-pack-*`/`pb-unpack-*` for varints, sint32, sint64, fixed32, fixed64, float and double; at most 500,000 elements, output sized before allocation).
+- **Schemas**: `pb-schema-parse` reads a proto3 subset of `.proto`: package, nested messages and enums resolved with protobuf scoping, scalar, enum and message fields, `optional`, `repeated` (numeric fields packed unless `[packed = false]`), `map<K, V>`, `oneof`, `reserved` and `allow_alias`. Imports, services, extensions, groups, `required` and default values are rejected. Dotted names are limited to 256 segments and 4096 bytes, full declaration names to 4096 bytes (64 MiB in total), and name resolution to a fixed work budget, so hostile schema text stays linear. `pb-schema-fields` returns `PbFieldDef`s whose kinds use the descriptor.proto `TYPE_*` numbers.
+- **Messages**: `PbMsg` values are immutable. `pb-msg-new`, `pb-get` (proto3 default when unset), `pb-has`, `pb-set` (kind and range checked; setting a oneof member clears the previously active one in O(log n)), `pb-clear`, `pb-add` and `pb-map-put`/`pb-map-get` work by field name. A `PbVal` is `PbInt` (32-bit kinds), `PbLong` (64-bit kinds), `PbBool`, `PbFloat`/`PbDouble` (IEEE bits, so NaN payloads survive), `PbStr`, `PbBytes`, `PbMsgV`, `PbList` or `PbMapV`.
+- **Decoding** (`pb-decode-msg`, `pb-decode-msg-opts`, `pb-merge-from-bytes`): the last value of a scalar wins, repeated occurrences of a message field merge recursively, packed and unpacked records of a repeated field both decode, a map entry defaults a missing key or value and a later duplicate key replaces the earlier one, and a record whose wire type does not fit its field is an unknown field. Unknown fields are kept in order (`pbopts-with-reject-unknown` rejects them instead, groups included even with `pbopts-with-skip-groups`).
+- **Encoding**: `pb-encode-msg` keeps insertion order. `pb-encode-deterministic` orders fields by number and map entries by key (numeric for integer keys, false before true, bytewise for strings), omits implicit-presence defaults (floats compare by bits, so -0.0 is written), always writes map keys and values, and appends unknown fields. Every message caches its exact encoded size (`pb-msg-size`, O(1), saturating at 2^56), so an oversized message, such as a deep DAG of shared submessages, fails in O(1); both encoders then size the output exactly and fail before allocating past max-bytes. On 1,200 generated messages without maps, deterministic output matched `protoc` 3.14 decode-and-re-encode byte for byte (protoc 3.14 drops -0.0 from implicit-presence floats, which upb and Go write, as this module does).
+- **Text format** (`pb-to-text`): fields by number, sorted map entries, 2-space indentation, enum names, strings with C escapes (octal for other control and non-ASCII bytes), shortest round-trip floats in Python `repr` layout (binary32 values print the shortest decimal that rounds back to the same float) and unknown fields as `N: value`. Output is capped at max-bytes (string map keys and values included), and a message whose binary size passes 4 x max-bytes fails at once. Error messages clip caller and schema names to 128 bytes.
+- **Limits** (`pb-default-opts`, `pbopts-with-max-bytes`, `pbopts-with-max-depth`, `pbopts-with-max-fields`): 64 MiB input and output, 100 nested messages (a map entry counts as a level) and 500,000 decoded records plus packed elements; these are also the hard ceilings. The setters accept any value: integers, BigInts such as ±2^62 and ±10^100 included, clamp to [0, ceiling], and anything else becomes 0.
+- **Tests**: `./tests/run_exp_pkg_test.aln protobuf` runs the zero-caps compile check, `tests/exp_protobuf_test.aln` (434 checks) at `-O1`, `-O2`, GC64K and AArch64 `-O2` under `qemu-aarch64`, and `tests/exp_protobuf_bomb_time.aln`, which rejects a 100,000-level nesting bomb, 0xffffffff and 2^64 - 1 length prefixes, a claimed 100M-element packed field, a 48 MiB packed array and a depth-30 shared-submessage DAG in under 1 ms, checks the exact 64 MiB encode and decode caps, and times a 20 MiB map key, a 64 MiB type name, a 32k-dot package and 10k-member oneofs. The codec also matched an independent Python implementation on more than 90,000 generated, boundary, raw and mutated messages (encodings, text and cached sizes).
 
 ## Scripting Extensions (`SCRIPTING.md`)
 
