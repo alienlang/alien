@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 30 fns, 0 structs | 20 effectful]
+// [Alien pure view (rust) | 36 fns, 1 structs | 26 effectful]
 // effects: spawn=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -8,7 +8,7 @@
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 pub mod acr_supervisor {
-    // export: link, unlink, trap-exit, exit-actor, start-supervisor, start-supervisor-opts, suppid, supnotice, supctl
+    // export: link, unlink, trap-exit, exit-actor, start-supervisor, start-supervisor-opts, acr-child-spec, start-supervisor-typed, start-supervisor-typed-opts, childspec, suppid, supnotice, supctl
 
     /// Supervised child handle: the supervisor itself only ever sends the 'start gate symbol to a child
     /// (links, monitors, and exit signals carry no mailbox message), so children are (pid sym) handles.
@@ -18,14 +18,25 @@ pub mod acr_supervisor {
     /// (list id fn args) child-spec convention (ids of other types still flow through the gradual lookup).
     pub type ChildId = Symbol;
 
-    /// Running supervised child record carrying live pid, child id, entry function, and argument list.
-    pub type ChildEntry<E> = (SupPid, ChildId, E, E);
+    /// Statically typed supervised child: an id plus the nullary entry thunk the supervisor starts and
+    /// restarts. The !e parameter publishes that thunk's capabilities, so starting it needs no dynamic call.
+    pub struct ChildSpec<I, R> {
+        pub id: I,
+        pub start: Box<dyn Fn() -> R>,
+    }
+
+    pub fn make_childspec<I, R>(id: I, start: Box<dyn Fn() -> R>) -> ChildSpec<I, R> {
+        ChildSpec { id, start }
+    }
+
+    /// Running supervised child record carrying live pid, child id, and the spec that (re)starts it.
+    pub type ChildEntry<I, R> = (SupPid, ChildId, ChildSpec<I, R>);
 
     /// Child summary pair (list id pid) sent in sup-ready, children, and children-restarted notices.
     pub type ChildSummaryItem = (ChildId, Vec<SupPid>);
 
     /// Split result around a crashed child: #(prefix-entries crashed-entry suffix-entries).
-    pub type ChildSplit<E> = (Vec<ChildEntry<E>>, ChildEntry<E>, Vec<ChildEntry<E>>);
+    pub type ChildSplit<I, R> = (Vec<ChildEntry<I, R>>, ChildEntry<I, R>, Vec<ChildEntry<I, R>>);
 
     /// Parent notice protocol: the (list tag ...) notices a supervisor sends to the actor that started it
     /// (sup-ready, children, child-done, child-restarted, children-restarted, sup-max-restarts, sup-stopped),
@@ -104,13 +115,14 @@ pub mod acr_supervisor {
     }
 
     /// Gate the child until its link is installed, even if its body exits immediately.
+    /// The spec's !e instantiation keeps the entry call statically checked instead of dynamic.
     // local
-    // !caps: (!actors !dyn)
-    fn sup_spawn_child<F, A>(fn_: F, args: A) -> SupPid {
+    // !caps: (!actors !e)
+    fn sup_spawn_child<I, R>(spec: ChildSpec<I, R>) -> SupPid {
         let p = spawn(
             (|| {
                 recv();
-                apply(fn_, args)
+                childspec_start(spec)()
             }),
             None
         );
@@ -158,46 +170,37 @@ pub mod acr_supervisor {
         }
     }
 
-    /// Spawn and link every validated child spec (list id fn args), preserving order.
+    /// Spawn and link every validated child spec, preserving declaration order.
     // local
-    // !caps: (!actors !dyn)
-    fn sup_spawn_all<E>(specs: Vec<E>, acc: Vec<ChildEntry<E>>) -> Vec<ChildEntry<E>> {
+    // !caps: (!actors !e)
+    fn sup_spawn_all<I, R>(specs: Vec<ChildSpec<I, R>>, acc: Vec<ChildEntry<I, R>>) -> Vec<ChildEntry<I, R>> {
         if specs.is_none() {
             reverse(acc)
         } else {
-            let sp0 = head(specs);
-            if (!pairp(sp0)) {
-                panic!("{}", "supervisor: child spec must be (list id fn args)");
-            } else {
-                let sp = nth(0, vec![sp0, sym("spec")]);
-                let cid = nth(0, sp);
-                let cfn = nth(1, sp);
-                let cargs = nth(2, sp);
-                let cpid = sup_spawn_child(cfn, cargs);
-                sup_spawn_all(tail(specs), cons(vec![cpid, cid, cfn, cargs], acc))
-            }
+            let sp = head(specs);
+            let cpid = sup_spawn_child(sp);
+            sup_spawn_all(tail(specs), cons(vec![cpid, nth(0, vec![childspec_id(sp), sym("id")]), sp], acc))
         }
     }
 
     /// Respawn and link every child from existing ChildEntry tuples, preserving spec order.
     // local
-    // !caps: (!actors !dyn)
-    fn sup_respawn_all<E>(entries: Vec<ChildEntry<E>>, acc: Vec<ChildEntry<E>>) -> Vec<ChildEntry<E>> {
+    // !caps: (!actors !e)
+    fn sup_respawn_all<I, R>(entries: Vec<ChildEntry<I, R>>, acc: Vec<ChildEntry<I, R>>) -> Vec<ChildEntry<I, R>> {
         if entries.is_none() {
             reverse(acc)
         } else {
             let ent = head(entries);
-            let cid = al_at(ent, 1);
-            let cfn = al_at(ent, 2);
-            let cargs = al_at(ent, 3);
-            let cpid = sup_spawn_child(cfn, cargs);
-            sup_respawn_all(tail(entries), cons(vec![cpid, cid, cfn, cargs], acc))
+            let sp = al_at(ent, 2);
+            let cpid = sup_spawn_child(sp);
+            sup_respawn_all(tail(entries), cons(vec![cpid, al_at(ent, 1), sp], acc))
         }
     }
 
     /// Collect (list id pid) pairs for all currently supervised children.
     // local
-    fn sup_child_summary<E>(children: Vec<ChildEntry<E>>, acc: Vec<ChildSummaryItem>) -> Vec<ChildSummaryItem> {
+    // !caps: !e
+    fn sup_child_summary<I, R>(children: Vec<ChildEntry<I, R>>, acc: Vec<ChildSummaryItem>) -> Vec<ChildSummaryItem> {
         if children.is_none() {
             reverse(acc)
         } else {
@@ -208,7 +211,8 @@ pub mod acr_supervisor {
 
     /// Look up a child entry by pid, or return nil.
     // local
-    fn sup_find_child<E>(children: Vec<ChildEntry<E>>, target_pid: SupPid) -> Option<ChildEntry<E>> {
+    // !caps: !e
+    fn sup_find_child<I, R>(children: Vec<ChildEntry<I, R>>, target_pid: SupPid) -> Option<ChildEntry<I, R>> {
         if children.is_none() {
             None
         } else if (al_at(head(children), 0) == target_pid) {
@@ -220,7 +224,8 @@ pub mod acr_supervisor {
 
     /// Remove the child entry matching dead-pid from children.
     // local
-    fn sup_remove_child<E>(children: Vec<ChildEntry<E>>, dead_pid: SupPid, acc: Vec<ChildEntry<E>>) -> Vec<ChildEntry<E>> {
+    // !caps: !e
+    fn sup_remove_child<I, R>(children: Vec<ChildEntry<I, R>>, dead_pid: SupPid, acc: Vec<ChildEntry<I, R>>) -> Vec<ChildEntry<I, R>> {
         if children.is_none() {
             reverse(acc)
         } else {
@@ -235,13 +240,14 @@ pub mod acr_supervisor {
 
     /// Replace the pid of the child entry matching dead-pid with new-pid.
     // local
-    fn sup_replace_child<E>(children: Vec<ChildEntry<E>>, dead_pid: SupPid, new_pid: SupPid, acc: Vec<ChildEntry<E>>) -> Vec<ChildEntry<E>> {
+    // !caps: !e
+    fn sup_replace_child<I, R>(children: Vec<ChildEntry<I, R>>, dead_pid: SupPid, new_pid: SupPid, acc: Vec<ChildEntry<I, R>>) -> Vec<ChildEntry<I, R>> {
         if children.is_none() {
             reverse(acc)
         } else {
             let ent = head(children);
             if (al_at(ent, 0) == dead_pid) {
-                sup_replace_child(tail(children), dead_pid, new_pid, cons(vec![new_pid, al_at(ent, 1), al_at(ent, 2), al_at(ent, 3)], acc))
+                sup_replace_child(tail(children), dead_pid, new_pid, cons(vec![new_pid, al_at(ent, 1), al_at(ent, 2)], acc))
             } else {
                 sup_replace_child(tail(children), dead_pid, new_pid, cons(ent, acc))
             }
@@ -251,7 +257,7 @@ pub mod acr_supervisor {
     /// Monitor, unlink, and send untrappable 'kill to every child in children order before awaiting exits.
     // local
     // !caps: !actors
-    fn sup_send_kills<E>(children: Vec<ChildEntry<E>>) -> bool {
+    fn sup_send_kills<I, R>(children: Vec<ChildEntry<I, R>>) -> bool {
         if children.is_none() {
             true
         } else {
@@ -295,7 +301,7 @@ pub mod acr_supervisor {
     /// Wait for every child in children to deliver its 'down notice.
     // local
     // !caps: !actors
-    fn sup_await_all<E>(children: Vec<ChildEntry<E>>) -> bool {
+    fn sup_await_all<I, R>(children: Vec<ChildEntry<I, R>>) -> bool {
         if children.is_none() {
             true
         } else {
@@ -308,14 +314,15 @@ pub mod acr_supervisor {
     /// notice so old children are dead before replacements spawn or stop confirmation is sent.
     // local
     // !caps: !actors
-    fn sup_kill_all<E>(children: Vec<ChildEntry<E>>) -> bool {
+    fn sup_kill_all<I, R>(children: Vec<ChildEntry<I, R>>) -> bool {
         sup_send_kills(children);
         sup_await_all(children)
     }
 
     /// Split children around target-pid into #(prefix entry suffix) preserving spec order, or nil if absent.
     // local
-    fn sup_split_at<E>(children: Vec<ChildEntry<E>>, target_pid: SupPid, prefix_rev: Vec<ChildEntry<E>>) -> Option<ChildSplit<E>> {
+    // !caps: !e
+    fn sup_split_at<I, R>(children: Vec<ChildEntry<I, R>>, target_pid: SupPid, prefix_rev: Vec<ChildEntry<I, R>>) -> Option<ChildSplit<I, R>> {
         if children.is_none() {
             None
         } else if (al_at(head(children), 0) == target_pid) {
@@ -355,8 +362,8 @@ pub mod acr_supervisor {
     /// Main supervisor event loop supporting one-for-one, one-for-all, rest-for-one, and sliding restart intensity.
     /// Parent notices are consed so every element checks against the typed SupNotice handle protocol.
     // local
-    // !caps: (!io !actors !dyn)
-    fn sup_loop<E>(parent: Pid<SupNotice>, strategy: Symbol, children: Vec<ChildEntry<E>>, restart_ts: Vec<i64>, max_restarts: i64, max_seconds: i64) -> Symbol {
+    // !caps: (!io !actors !e)
+    fn sup_loop<I, R>(parent: Pid<SupNotice>, strategy: Symbol, children: Vec<ChildEntry<I, R>>, restart_ts: Vec<i64>, max_restarts: i64, max_seconds: i64) -> Symbol {
         let msg = recv();
         if al_eq(msg, sym("stop")) {
             sup_kill_all(reverse(children));
@@ -451,9 +458,8 @@ pub mod acr_supervisor {
                         sup_loop(parent, strategy, next_children, recent, max_restarts, max_seconds)
                     }
                 } else {
-                    let cfn = al_at(entry, 2);
-                    let cargs = al_at(entry, 3);
-                    let new_pid = sup_spawn_child(cfn, cargs);
+                    let sp = al_at(entry, 2);
+                    let new_pid = sup_spawn_child(sp);
                     let next_children = sup_replace_child(children, dead_pid, new_pid, None);
                     send(
                         parent,
@@ -469,19 +475,18 @@ pub mod acr_supervisor {
 
     /// Supervisor actor entry: enables trap-exit, spawns/links children, notifies parent, and loops.
     // local
-    // !caps: (!io !actors !dyn)
-    fn sup_entry<E>(parent: Pid<SupNotice>, strategy: Symbol, child_specs: Vec<E>, max_restarts: i64, max_seconds: i64) -> Symbol {
+    // !caps: (!io !actors !e)
+    fn sup_entry<I, R>(parent: Pid<SupNotice>, strategy: Symbol, child_specs: Vec<ChildSpec<I, R>>, max_restarts: i64, max_seconds: i64) -> Symbol {
         trap_exit(true);
         let children = sup_spawn_all(child_specs, None);
         send(parent, cons(sym("sup-ready"), cons(self_(), cons(sup_child_summary(children, None), None))));
         sup_loop(parent, strategy, children, None, max_restarts, max_seconds)
     }
 
-    /// Validate the complete child list in the caller, then spawn with the requested notification parent.
+    /// Spawn the supervisor actor itself, which owns starting and restarting the given specs.
     // local
-    // !caps: (!io !actors !dyn)
-    fn sup_start<E>(parent: Pid<SupNotice>, strategy: Symbol, child_specs: Vec<E>, max_restarts: i64, max_seconds: i64) -> Pid<SupCtl> {
-        sup_check_child_specs(child_specs);
+    // !caps: (!io !actors !e)
+    fn sup_start<I, R>(parent: Pid<SupNotice>, strategy: Symbol, child_specs: Vec<ChildSpec<I, R>>, max_restarts: i64, max_seconds: i64) -> Pid<SupCtl> {
         spawn(
             (|| {
                 sup_entry(parent, strategy, child_specs, max_restarts, max_seconds)
@@ -490,11 +495,69 @@ pub mod acr_supervisor {
         )
     }
 
+    /// Build a typed child spec for start-supervisor-typed from an id and a nullary entry thunk.
+    /// Taking !e here is what stops a pure caller from smuggling in an effectful child.
+    // !caps: !e
+    pub fn acr_child_spec<I, R>(id: I, start: impl Fn() -> R) -> ChildSpec<I, R> {
+        make_childspec(id, start)
+    }
+
+    /// Start a supervisor over typed child specs with an explicit sliding intensity window
+    /// (max-restarts in max-seconds). Every child start is checked through !e, so nothing here is dynamic.
+    // !caps: (!io !actors !e)
+    pub fn start_supervisor_typed_opts<I, R>(strategy: Symbol, child_specs: Vec<ChildSpec<I, R>>, max_restarts: i64, max_seconds: i64) -> Pid<SupCtl> {
+        sup_start(self_(), sup_check_strategy(strategy), child_specs, max_restarts, max_seconds)
+    }
+
+    /// Start a supervisor over typed child specs with the default 60-second restart-intensity window.
+    // !caps: (!io !actors !e)
+    pub fn start_supervisor_typed<I, R>(strategy: Symbol, child_specs: Vec<ChildSpec<I, R>>, max_restarts: i64) -> Pid<SupCtl> {
+        start_supervisor_typed_opts(strategy, child_specs, max_restarts, 60)
+    }
+
+    /// Child spec built from a legacy untyped (list id fn args) entry: its callable publishes no effects,
+    /// so only this adapter is instantiated at !dyn and pays for dynamic application.
+    pub type LegacySpec<I, R> = ChildSpec<I, R>;
+
+    /// Convert one validated legacy child spec into a ChildSpec whose thunk applies fn to args.
+    // local
+    // !caps: !dyn
+    fn legacy_child_spec<E, I, R>(spec0: E) -> LegacySpec<I, R> {
+        let spec = nth(0, vec![spec0, sym("spec")]);
+        let cfn = nth(1, spec);
+        let cargs = nth(2, spec);
+        make_childspec(
+            nth(0, spec),
+            (|| {
+                apply(cfn, cargs)
+            })
+        )
+    }
+
+    /// Convert a validated legacy child-spec list into typed specs, preserving declaration order.
+    // local
+    // !caps: !dyn
+    fn legacy_child_specs<E, I, R>(specs: Vec<E>, acc: Vec<LegacySpec<I, R>>) -> Vec<LegacySpec<I, R>> {
+        if specs.is_none() {
+            reverse(acc)
+        } else {
+            legacy_child_specs(tail(specs), cons(legacy_child_spec(head(specs)), acc))
+        }
+    }
+
+    /// Validate the complete legacy child list in the caller, then start the supervisor on typed specs.
+    // local
+    // !caps: (!io !actors !dyn)
+    fn sup_start_legacy<E>(parent: Pid<SupNotice>, strategy: Symbol, child_specs: Vec<E>, max_restarts: i64, max_seconds: i64) -> Pid<SupCtl> {
+        sup_check_child_specs(child_specs);
+        sup_start(parent, strategy, legacy_child_specs(child_specs, None), max_restarts, max_seconds)
+    }
+
     /// Start a supervisor actor with strategy ('one-for-one, 'one-for-all, or 'rest-for-one),
     /// child-specs (list of (list id fn args)), and sliding intensity window (max-restarts in max-seconds).
     // !caps: (!io !actors !dyn)
     pub fn start_supervisor_opts<E>(strategy: Symbol, child_specs: Vec<E>, max_restarts: i64, max_seconds: i64) -> Pid<SupCtl> {
-        sup_start(self_(), sup_check_strategy(strategy), child_specs, max_restarts, max_seconds)
+        sup_start_legacy(self_(), sup_check_strategy(strategy), child_specs, max_restarts, max_seconds)
     }
 
     /// Start a supervisor actor with a default 60-second sliding restart-intensity window.
@@ -503,9 +566,9 @@ pub mod acr_supervisor {
     pub fn start_supervisor<S, E>(strategy_or_parent: S, child_specs: Vec<E>, max_restarts: i64) -> Pid<SupCtl> {
         if al_truthy(pidp(strategy_or_parent)) {
             let parent = nth(0, vec![strategy_or_parent, sym("pid")]);
-            sup_start(parent, sym("one-for-one"), child_specs, max_restarts, 60)
+            sup_start_legacy(parent, sym("one-for-one"), child_specs, max_restarts, 60)
         } else if symbolp(strategy_or_parent) {
-            sup_start(self_(), sup_check_strategy(string_to_symbol(strategy_or_parent.to_string())), child_specs, max_restarts, 60)
+            sup_start_legacy(self_(), sup_check_strategy(string_to_symbol(strategy_or_parent.to_string())), child_specs, max_restarts, 60)
         } else {
             panic!("{}", concat("supervisor: expected strategy symbol or parent pid, got: ", strategy_or_parent.to_string()));
         }
