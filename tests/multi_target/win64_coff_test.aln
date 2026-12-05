@@ -5,6 +5,7 @@
 ;;; with gcc -O2 -fomit-frame-pointer -Wall -Wextra -Werror (16-arg extern-c/export-c, callbacks, reentrant GC).
 
 (import exp.sh :as sh)
+(import exp.str :as s)
 
 ;; Record one test check into (pass fail skip) counters and print PASS/FAIL line.
 (def w4-check ((st (list i64)) (name str) (ok bool)) -> (list i64) !io
@@ -155,7 +156,7 @@
                                    (w4-contains-p out "VirtualAlloc")
                                    (w4-contains-p out "TlsAlloc")
                                    (w4-contains-p out "TlsGetValue")
-                                   (w4-contains-p out "InitializeSRWLock")
+                                   (w4-contains-p out "AcquireSRWLockExclusive")
                                    (w4-contains-p out "SleepConditionVariableSRW")
                                    (not (w4-contains-p out "pthread_"))
                                    (not (w4-contains-p out "WaitOnAddress")))))
@@ -215,8 +216,12 @@
        "  (inner (xa-try (lambda () (churn n) (thrower 0))))) (list (funcall f (churn n)) inner))))) "
        "(def loop (i acc) !try (if (= i 0) acc (let* ((a (try-ok 300)) (b (try-err 200)) (c (try-nest i))) "
        "  (loop (- i 1) (+ acc (+ (len (str a)) (+ (len (str b)) (+ (len (str c)) 1)))))))) "
+       "(def find-big (xs) (catch-return (progn (sum-len (mk-list 400 nil) 0) (if (null xs) 0 (return-val (+ 1 (car xs))))))) "
+       "(def deep (n) (if (= n 0) (return-val 77) (+ 1 (deep (- n 1))))) "
+       "(def early2 (n) (catch-return (with-arena (deep n)))) "
+       "(def cr-loop (i acc) (if (= i 0) acc (cr-loop (- i 1) (+ acc (+ (find-big (list i)) (early2 (+ 5 (fxand i 7)))))))) "
        "(def main () (!io !try) (print (try-ok 1000)) (print (try-err 1000)) (print (try-nest 7)) "
-       "  (print (loop 1000 0)) 0))"))
+       "  (print (loop 1000 0)) (print (find-big (list 41))) (print (early2 20)) (print (cr-loop 3000 0)) 0))"))
 
 ;; Prove the tc-r15 2-root GC model LIVE on Linux using x86-64-linux-android objects linked with gcc:
 ;; -O1 == -O2 over forced collections (counted with gdb), xa-try/nested-try unwinding, and zero %gs:/FSGSBASE.
@@ -317,7 +322,7 @@
          (e-ref (if built (w4-exec (list ref-b)) (list 99 "" "")))
          (e-a1 (if built (w4-exec (list a1-b)) (list 99 "" "")))
          (e-a2 (if built (w4-exec (list a2-b)) (list 99 "" "")))
-         (want "#(ok 3917)\n#(err \"boom\")\n#(ok (1038 #(err \"boom\")))\n50000\n")
+         (want "#(ok 3917)\n#(err \"boom\")\n#(ok (1038 #(err \"boom\")))\n50000\n42\n77\n4735500\n")
          (st2 (w4-check st1 "tc-r15 try: reference x86-64-linux output is the expected xa-try result"
                 (and (fx= (nth 0 e-ref) 0) (equal (nth 1 e-ref) want))))
          (st3 (w4-check st2 "tc-r15 try: Android-x64 -O1 xa-try/nested-try output == x86-64-linux"
@@ -400,6 +405,272 @@
         (w4-check st2 "SysV FFI v2 live: gcc -O2 -fomit-frame-pointer -Wall -Wextra -Werror 14-arg + 5-deep reentrant GC"
           (and (fx= (nth 0 g1) 0) (fx= (nth 0 e1) 0) (w4-contains-p (nth 1 e1) "s14=381 re=626250")))))))
 
+;; Return the value of one hex digit byte (0-9, a-f, A-F), or -1.
+(def w4-hex-digit ((c i64)) -> i64
+  (cond
+    ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+    ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+    ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
+    (t -1)))
+
+;; Accumulate hex digits of s from i until the first non-hex byte.
+(def w4-hex-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let ((d (w4-hex-digit (char-code-at s i))))
+      (if (fx< d 0) acc (w4-hex-loop s (fx+ i 1) n (fx+ (fx* acc 16) d))))))
+
+;; Parse a hex number with an optional 0x prefix (llvm-readobj/objdump spelling).
+(def w4-hex ((s str)) -> i64
+  (let ((st (if (s/starts-with s "0x") 2 0)))
+    (w4-hex-loop s st (len s) 0)))
+
+;; Return the text after the first occurrence of needle in s ("" when absent).
+(def w4-after ((s str) (needle str)) -> str
+  (let ((at (string-find s needle 0)))
+    (if (fx< at 0) "" (sub s (fx+ at (len needle)) (len s)))))
+
+;; Parse objdump function headers ("<addr> <name>:") into a name -> address map.
+(def w4-seh-syms ((lines (list str)) (m (map str i64))) -> (map str i64)
+  (if (null lines)
+    m
+    (let* ((ln (car lines))
+           (lt (string-find ln " <" 0)))
+      (if (and (fx> lt 0) (s/ends-with ln ">:"))
+        (w4-seh-syms (cdr lines) (put m (sub ln (fx+ lt 2) (fx- (len ln) 2)) (w4-hex (sub ln 0 lt))))
+        (w4-seh-syms (cdr lines) m)))))
+
+;; Drop an objdump trailing comment ("  # imm = ...") from instruction text.
+(def w4-seh-strip-comment ((tx str)) -> str
+  (let ((h (string-find tx " #" 0)))
+    (if (fx< h 0) tx (s/trim (sub tx 0 h)))))
+
+;; Parse objdump instruction lines ("  addr:  <tab>text") into ascending (addr . text) pairs.
+(def w4-seh-insts ((lines (list str)) (acc (list any))) -> (list any)
+  (if (null lines)
+    (reverse acc)
+    (let* ((ln (car lines))
+           (c (string-find ln ":" 0))
+           (tb (string-find ln "\t" 0)))
+      (if (and (fx> c 0) (fx> tb c) (s/blank-p (sub ln 0 1)))
+        (w4-seh-insts (cdr lines) (cons (cons (w4-hex (s/trim (sub ln 0 c))) (w4-seh-strip-comment (s/trim (sub ln (fx+ tb 1) (len ln))))) acc))
+        (w4-seh-insts (cdr lines) acc)))))
+
+;; Resolve a readobj "name [+0xOFF]" address (tokens after the field name) against the symbol map; -1 if unknown.
+(def w4-seh-addr ((toks (list str)) (syms (map str i64))) -> i64
+  (if (null toks)
+    -1
+    (let ((base (get-or syms (car toks) -1))
+          (off (if (and (pairp (cdr toks)) (s/starts-with (car (cdr toks)) "+0x")) (w4-hex (sub (car (cdr toks)) 1 (len (car (cdr toks))))) 0)))
+      (if (fx< base 0) -1 (fx+ base off)))))
+
+;; Parse llvm-readobj --unwind output into records (start end prolog fp-p frame-off unwind-delta), where unwind-delta
+;; is the total rsp increase described by PUSH_NONVOL (8) and ALLOC_SMALL/ALLOC_LARGE (size) codes.
+(def w4-seh-recs ((lines (list str)) (syms (map str i64)) (cur (list any)) (acc (list any))) -> (list any)
+  (if (null lines)
+    (reverse (if (null cur) acc (cons cur acc)))
+    (let* ((ln (s/trim (car lines)))
+           (toks (s/split-ws ln))
+           (k (if (null toks) "" (car toks))))
+      (cond
+        ((equal k "StartAddress:")
+         (w4-seh-recs (cdr lines) syms (list (w4-seh-addr (cdr toks) syms) -1 0 nil 0 0)
+           (if (null cur) acc (cons cur acc))))
+        ((null cur) (w4-seh-recs (cdr lines) syms cur acc))
+        ((equal k "EndAddress:")
+         (w4-seh-recs (cdr lines) syms (list (nth 0 cur) (w4-seh-addr (cdr toks) syms) (nth 2 cur) (nth 3 cur) (nth 4 cur) (nth 5 cur)) acc))
+        ((equal k "PrologSize:")
+         (w4-seh-recs (cdr lines) syms (list (nth 0 cur) (nth 1 cur) (int (nth 1 toks)) (nth 3 cur) (nth 4 cur) (nth 5 cur)) acc))
+        ((equal k "FrameRegister:")
+         (w4-seh-recs (cdr lines) syms (list (nth 0 cur) (nth 1 cur) (nth 2 cur) (not (equal (nth 1 toks) "-")) (nth 4 cur) (nth 5 cur)) acc))
+        ((and (equal k "FrameOffset:") (s/starts-with (nth 1 toks) "0x"))
+         (w4-seh-recs (cdr lines) syms (list (nth 0 cur) (nth 1 cur) (nth 2 cur) (nth 3 cur) (w4-hex (nth 1 toks)) (nth 5 cur)) acc))
+        ((s/contains ln "PUSH_NONVOL")
+         (w4-seh-recs (cdr lines) syms (list (nth 0 cur) (nth 1 cur) (nth 2 cur) (nth 3 cur) (nth 4 cur) (fx+ (nth 5 cur) 8)) acc))
+        ((or (s/contains ln "ALLOC_SMALL") (s/contains ln "ALLOC_LARGE"))
+         (w4-seh-recs (cdr lines) syms
+           (list (nth 0 cur) (nth 1 cur) (nth 2 cur) (nth 3 cur) (nth 4 cur) (fx+ (nth 5 cur) (int (w4-after ln "size=")))) acc))
+        (t (w4-seh-recs (cdr lines) syms cur acc))))))
+
+;; True when instruction text writes rsp (push/pop, or a non-compare whose destination operand is %rsp); a load of rsp
+;; from memory is a non-local context switch (rt_sb_longjmp, rt_unwind_return) that never returns here.
+(def w4-seh-wr-rsp-p ((tx str)) -> bool
+  (or (s/starts-with tx "push") (s/starts-with tx "pop")
+      (and (s/ends-with tx ", %rsp") (not (s/starts-with tx "cmp")) (not (s/starts-with tx "test"))
+           (not (and (s/starts-with tx "movq") (s/contains tx "(") (s/contains tx "), %rsp"))))))
+
+;; True when instruction text writes rbp (pop %rbp, or a non-compare whose destination operand is %rbp).
+(def w4-seh-wr-rbp-p ((tx str)) -> bool
+  (or (equal tx "popq\t%rbp")
+      (and (s/ends-with tx ", %rbp") (not (s/starts-with tx "cmp")) (not (s/starts-with tx "test")))))
+
+;; True when the instruction list starts an epilogue the Win64 unwinder recognizes: optional add/lea/mov to rsp,
+;; then only pops, then ret or jmp.
+(def w4-seh-epi-p ((insts (list any))) -> bool
+  (let* ((t0 (if (null insts) "" (cdr (car insts))))
+         (r1 (if (and (pairp insts) (s/ends-with t0 ", %rsp") (or (s/starts-with t0 "add") (s/starts-with t0 "lea") (s/starts-with t0 "mov")))
+               (cdr insts) insts)))
+    (w4-seh-epi-pops r1)))
+
+;; Skip pops, then require ret or jmp.
+(def w4-seh-epi-pops ((insts (list any))) -> bool
+  (cond
+    ((null insts) nil)
+    ((s/starts-with (cdr (car insts)) "popq") (w4-seh-epi-pops (cdr insts)))
+    (t (or (s/starts-with (cdr (car insts)) "retq") (s/starts-with (cdr (car insts)) "jmp")))))
+
+;; Parse the immediate of "subq\t$0x..., %rsp".
+(def w4-seh-imm ((tx str)) -> i64
+  (w4-hex (w4-after tx "$")))
+
+;; Simulate a prologue from its first instruction up to end-addr: returns (rsp . rbp) offsets relative to the
+;; return-address slot (rsp starts at 0), with rbp = 1 when never set.
+(def w4-seh-sim ((insts (list any)) (end-addr i64) (rsp i64) (rbp i64)) -> (list i64)
+  (if (or (null insts) (fx>= (car (car insts)) end-addr))
+    (list rsp rbp)
+    (let ((tx (cdr (car insts))))
+      (cond
+        ((s/starts-with tx "push") (w4-seh-sim (cdr insts) end-addr (fx- rsp 8) rbp))
+        ((and (s/starts-with tx "subq\t$") (s/ends-with tx ", %rsp")) (w4-seh-sim (cdr insts) end-addr (fx- rsp (w4-seh-imm tx)) rbp))
+        ((equal tx "movq\t%rsp, %rbp") (w4-seh-sim (cdr insts) end-addr rsp rsp))
+        (t (w4-seh-sim (cdr insts) end-addr rsp rbp))))))
+
+;; Check one record's prologue semantically: the unwind codes must bring rsp (from rbp - 16*F with a frame
+;; register, else from the simulated post-prologue rsp) back to the return-address slot. Continuations
+;; (PrologSize 0, entered with the frame already built) only need a frame register.
+(def w4-seh-rec-ok-p ((rec (list any)) (insts (list any))) -> bool
+  (let* ((start (nth 0 rec))
+         (prolog (nth 2 rec))
+         (fp-p (nth 3 rec))
+         (foff (nth 4 rec))
+         (delta (nth 5 rec)))
+    (if (fx= prolog 0)
+      fp-p
+      (let* ((sim (w4-seh-sim insts (fx+ start prolog) 0 1))
+             (rsp (nth 0 sim))
+             (rbp (nth 1 sim)))
+        (if fp-p
+          (and (fx<= rbp 0) (fx= (fx+ (fx- rbp (fx* 16 foff)) delta) 0))
+          (fx= (fx+ rsp delta) 0))))))
+
+;; Walk every instruction against the sorted records, returning (errors call-sites-in-records records-checked):
+;; outside records no instruction may move rsp; inside a record without a frame register a call may not follow a
+;; non-epilogue rsp move (unless it returns to the next record's start); inside a frame-register record rbp may
+;; only change in epilogues or in a repeated push rbp / mov rbp, rsp prologue copy; every prologue must verify.
+(def w4-seh-walk ((insts (list any)) (recs (list any)) (prev str) (dirty bool) (errs (list str)) (ncall i64)
+                   (nrec i64)) -> (list any)
+  (if (null insts)
+    (list (reverse errs) ncall nrec)
+    (let* ((a (car (car insts)))
+           (tx (cdr (car insts)))
+           (recs1 (w4-seh-drop-recs recs a))
+           (r (if (and (pairp recs1) (fx<= (nth 0 (car recs1)) a)) (car recs1) nil))
+           (at-start (and (not (null r)) (fx= (nth 0 r) a)))
+           (dirty0 (if at-start nil dirty))
+           (errs0 (if (and at-start (not (w4-seh-rec-ok-p r insts)))
+                    (cons (cat "prologue/unwind-code mismatch at offset " (str a)) errs)
+                    errs))
+           (nrec1 (if at-start (fx+ nrec 1) nrec))
+           (in-pro (and (not (null r)) (fx< a (fx+ (nth 0 r) (nth 2 r)))))
+           (call-p (s/starts-with tx "callq"))
+           (next-a (if (pairp (cdr insts)) (car (car (cdr insts))) -1))
+           (ret-new-rec (w4-seh-starts-rec-p recs1 next-a)))
+      (cond
+        ((null r)
+         (w4-seh-walk (cdr insts) recs1 tx nil
+           (if (w4-seh-wr-rsp-p tx) (cons (cat "rsp write outside any SEH record: " (cat (str a) (cat " " tx))) errs0) errs0)
+           ncall nrec1))
+        (in-pro (w4-seh-walk (cdr insts) recs1 tx dirty0 errs0 ncall nrec1))
+        ((nth 3 r)
+         (let ((bad (and (w4-seh-wr-rbp-p tx)
+                         (not (and (equal tx "popq\t%rbp") (w4-seh-epi-pops (cdr insts))))
+                         (not (and (equal tx "movq\t%rsp, %rbp") (equal prev "pushq\t%rbp"))))))
+           (w4-seh-walk (cdr insts) recs1 tx dirty0
+             (if bad (cons (cat "rbp write in frame-register body: " (cat (str a) (cat " " tx))) errs0) errs0)
+             (if call-p (fx+ ncall 1) ncall) nrec1)))
+        (t
+         (let* ((d1 (or dirty0 (and (w4-seh-wr-rsp-p tx) (not (w4-seh-epi-p insts)))))
+                (bad (and call-p d1 (not ret-new-rec))))
+           (w4-seh-walk (cdr insts) recs1 tx d1
+             (if bad (cons (cat "call after unwound rsp move without frame register: " (cat (str a) (cat " " tx))) errs0) errs0)
+             (if call-p (fx+ ncall 1) ncall) nrec1)))))))
+
+;; Drop records that end at or before address a.
+(def w4-seh-drop-recs ((recs (list any)) (a i64)) -> (list any)
+  (if (and (pairp recs) (fx<= (nth 1 (car recs)) a)) (w4-seh-drop-recs (cdr recs) a) recs))
+
+;; True when some remaining record starts exactly at address a.
+(def w4-seh-starts-rec-p ((recs (list any)) (a i64)) -> bool
+  (cond
+    ((null recs) nil)
+    ((fx= (nth 0 (car recs)) a) t)
+    ((fx> (nth 0 (car recs)) a) nil)
+    (t (w4-seh-starts-rec-p (cdr recs) a))))
+
+;; Run the SEH coverage/semantic checker on objdump + readobj text; returns (errors call-sites records).
+(def w4-seh-check ((dis str) (unw str)) -> (list any)
+  (let* ((dl (s/split-lines dis))
+         (syms (w4-seh-syms dl (map)))
+         (insts (w4-seh-insts dl nil))
+         (recs (w4-seh-recs (s/split-lines unw) syms nil nil)))
+    (w4-seh-walk insts recs "" nil nil 0 0)))
+
+;; Build a synthetic one-function objdump text: f pushes rbx and rax, calls g, pops and returns.
+(def w4-seh-fake-dis () -> str
+  (cat "0000000000000000 <f>:\n"
+       "       0:      \tpushq\t%rbx\n"
+       "       1:      \tpushq\t%rax\n"
+       "       2:      \tcallq\t0x10 <g>\n"
+       "       7:      \tpopq\t%rax\n"
+       "       8:      \tpopq\t%rbx\n"
+       "       9:      \tretq\n"
+       "0000000000000010 <g>:\n"
+       "      10:      \tretq\n"))
+
+;; Build a synthetic readobj --unwind text with one record for f (prolog size pro, given code lines).
+(def w4-seh-fake-unw ((pro i64) (codes str)) -> str
+  (cat "  RuntimeFunction {\n    StartAddress: f (0x0)\n    EndAddress: f +0x10 (0x4)\n"
+       "    UnwindInfo {\n      PrologSize: " (cat (str pro) (cat "\n      FrameRegister: -\n      FrameOffset: -\n"
+                                                           (cat "      UnwindCodes [\n" (cat codes "      ]\n    }\n  }\n"))))))
+
+;; Self-test the SEH checker on synthetic input so every rule is proven able to fail, then run it on real Win64
+;; objects (standalone xa-try/catch-return/GC program and the --lib export object) built by this suite.
+(def w4-test-win64-seh ((st (list i64)) (dir str)) -> (list i64) (!io !fs !exec)
+  (let* ((good (w4-seh-check (w4-seh-fake-dis)
+                 (w4-seh-fake-unw 2 "        0x02: ALLOC_SMALL size=8\n        0x01: PUSH_NONVOL reg=RBX\n")))
+         (norec (w4-seh-check (w4-seh-fake-dis) ""))
+         (body (w4-seh-check (w4-seh-fake-dis) (w4-seh-fake-unw 1 "        0x01: PUSH_NONVOL reg=RBX\n")))
+         (sem (w4-seh-check (w4-seh-fake-dis) (w4-seh-fake-unw 2 "        0x01: PUSH_NONVOL reg=RBX\n")))
+         (st1 (w4-check st "win64 SEH checker self-test: correct record passes, missing/partial/wrong records fail"
+                (and (null (nth 0 good)) (fx= (nth 2 good) 1)
+                     (pairp (nth 0 norec)) (pairp (nth 0 body)) (pairp (nth 0 sem)))))
+         (src-obj (cat dir "/win_seh.obj"))
+         (lib-obj (cat dir "/win_lib.obj"))
+         (r (w4-compiler-call "xa-compile-air-obj"
+              (cat "(" (cat (w4-trygc-src)
+                            (cat " \"x86-64-pc-windows-msvc\" \"" (cat src-obj "\" nil \"\" \"\" 0 0 \"all\" t t nil \"auto\")"))))))
+         (st2 (w4-check st1 "win64 SEH: compile standalone xa-try/GC .obj" (fx= (nth 0 r) 0)))
+         (has-tools (and (w4-tool-exists-p "/opt/llvm/bin/llvm-readobj") (w4-tool-exists-p "/opt/llvm/bin/llvm-objdump"))))
+    (if (not has-tools)
+      (w4-skip st2 "win64 SEH: every call site covered by a verified unwind record" "/opt/llvm/bin/llvm-readobj+objdump")
+      (w4-seh-objs st2 (list src-obj lib-obj)))))
+
+;; Run the SEH checker over each object, one PASS/FAIL line per object with call-site and record counts.
+(def w4-seh-objs ((st (list i64)) (objs (list str))) -> (list i64) (!io !exec)
+  (if (null objs)
+    st
+    (let* ((o (car objs))
+           (d (w4-exec (list "/opt/llvm/bin/llvm-objdump" "-d" "--no-show-raw-insn" o)))
+           (u (w4-exec (list "/opt/llvm/bin/llvm-readobj" "--unwind" o)))
+           (res (w4-seh-check (nth 1 d) (nth 1 u)))
+           (errs (nth 0 res))
+           (_ (if (pairp errs) (print (cat "    first SEH error: " (car errs))) nil))
+           (ok (and (fx= (nth 0 d) 0) (fx= (nth 0 u) 0) (null errs) (fx> (nth 1 res) 100) (fx> (nth 2 res) 50))))
+      (w4-seh-objs
+        (w4-check st (cat "win64 SEH: " (cat o (cat ": " (cat (str (nth 1 res)) (cat " call sites in " (cat (str (nth 2 res)) " verified records, 0 uncovered rsp moves"))))))
+          ok)
+        (cdr objs)))))
+
 ;; Entrypoint running all W4 Win64 COFF, tc-r15, and SysV FFI v2 verification suites.
 (def xa-cli-main () (!io !fs !exec)
   (let* ((dir (sh/mktemp-dir "alien-w4-coff"))
@@ -410,8 +681,9 @@
          (st2 (w4-test-win64-coff st1 dir))
          (st3 (w4-test-tc-r15-live st2 dir))
          (st4 (w4-test-sysv-ffi2-live st3 dir))
-         (p (nth 0 st4))
-         (f (nth 1 st4))
-         (sk (nth 2 st4)))
+         (st5 (w4-test-win64-seh st4 dir))
+         (p (nth 0 st5))
+         (f (nth 1 st5))
+         (sk (nth 2 st5)))
     (print (cat "=== SUMMARY: PASS=" (cat (str p) (cat " FAIL=" (cat (str f) (cat " SKIP=" (cat (str sk) " ===")))))))
     (if (fx= f 0) 0 1)))
