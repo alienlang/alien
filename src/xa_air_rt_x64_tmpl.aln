@@ -16,12 +16,13 @@
 ;;; made of newline-terminated lines:
 ;;;   line 1   label dictionary: space-separated labels, referenced by a two-character index
 ;;;   line 2   piece pool: space-separated code runs that several routines share
-;;;   line 3+  one record per routine: NAME HDR EVENT* [%LBL]* [!LBLOFF]* DATA* CODE*; a line starting with * is the
+;;;   line 3+  one record per routine: NAME HDR [^DEPS] EVENT* [%LBL]* [!LBLOFF]* DATA* CODE*; a line starting with * is the
 ;;;            routine's variant for modules that compile at -O2 (the x86-64 backend's -O2 GC-slot pass rewrites some
 ;;;            frames), present only when that emission differs
 ;;;     NAME     dictionary index of the routine name
 ;;;     HDR      A (the layout needs a 16-byte aligned entry) or U (any entry), then the routine's final label-id
 ;;;              counter; the generator compiles each routine with a fresh module whose counter starts at 1
+;;;     ^DEPS    compact list of dictionary indices for the routine's raw x86-64 link dependencies (-O1 row only)
 ;;;     EVENT    a module-state change, in increasing generator label-id order: $ID:STR interns string STR,
 ;;;              'ID:F64 adds an f64 quote written as decimal text, &ID:PFX allocates a label named PFX<id>
 ;;;     %LBL     builtin-closure label referenced by the routine, in first-occurrence order
@@ -319,6 +320,36 @@
       (xa-air-m4b-tmpl-data lut s (fx+ j 1) end dict labels
         (xa-cmod-emit-data (xa-air-m4b-tmpl-data-ins lut s i j dict labels) mod)))))
 
+;; Locate the end of the optional dependency token at record offset i.
+(def xa-air-m4b-tmpl-skip-deps (s i end)
+  (if (and (fx< i end) (fx= (char-code-at s i) 94))
+    (fx+ (xa-air-m4b-tmpl-tok-end s i end) 1)
+    i))
+
+;; Prepend decoded dependencies to the link worklist; all tokens are compiler-generated label indices.
+(def xa-air-m4b-tmpl-push-deps (lut dict s i end wl)
+  (cond
+    ((fx= i end) wl)
+    ((fx> (fx+ i 2) end) (xa-air-m4b-tmpl-corrupt))
+    (t (xa-air-m4b-tmpl-push-deps lut dict s (fx+ i 2) end
+         (cons (at dict (xa-air-m4b-tmpl-idx lut s i)) wl)))))
+
+;; Read a routine's target-specific dependency prefix without decoding code, data, or events.
+;; A missing record/prefix (live bootstrap or an older table) requires the raw-body scanner.
+(def xa-air-m4b-tmpl-deps (index name wl)
+  (let ((start (if (null index) nil (xa-sb-get-val name (at index 3)))))
+    (if (null start)
+      nil
+      (let* ((sub (at (at index 0) (fxand start 15)))
+             (s (at sub 0))
+             (off (fxshr start 4))
+             (end (string-find s "\n" off))
+             (i (fx+ (xa-air-m4b-tmpl-tok-end s (fx+ off 3) end) 1)))
+        (if (and (fx< i end) (fx= (char-code-at s i) 94))
+          (cons t (xa-air-m4b-tmpl-push-deps (at index 4) (at sub 1) s (fx+ i 1)
+                    (xa-air-m4b-tmpl-tok-end s i end) wl))
+          nil)))))
+
 ;; Append a record's code runs, pool pieces and deferred rel32 references at the chunk position, reading the labels
 ;; and pool of the record's own shard sub-index. Returns (pos . acc).
 (def xa-air-m4b-tmpl-code (lut s i end sub pos labels acc)
@@ -356,7 +387,7 @@
          (h (fx+ off 3))
          (hend (xa-air-m4b-tmpl-tok-end s h end))
          (kind (char-code-at s h))
-         (ev (xa-air-m4b-tmpl-events lut s (fx+ hend 1) end dict 1 mod nil))
+         (ev (xa-air-m4b-tmpl-events lut s (xa-air-m4b-tmpl-skip-deps s (fx+ hend 1) end) end dict 1 mod nil))
          (labels (nth 2 ev))
          (bc (xa-air-m4b-tmpl-bclos lut s (car ev) end dict nil))
          (sst1 (cond ((fx= kind 65) (xa-air-m4b-tmpl-align sst)) ((fx= kind 85) sst) (t (xa-air-m4b-tmpl-corrupt))))
@@ -392,3 +423,30 @@
 ;; Test whether an air-m4b compile can link preassembled records instead of lowering the whole runtime.
 (def xa-air-m4b-tmpl-have-p ()
   (xa-air-m4b-tmpl-any-text-p (xa-air-m4b-tmpl-texts)))
+
+;; An xa-jit-call reference by itself does not make a standalone ELF a JIT host. It checks the
+;; immutable export table for xa-jit-compile BEFORE building or consuming the runtime symbol table.
+;; Keep the builtin itself (and its diagnostic) via normal reachability. Any compiler hook or other
+;; JIT/sandbox capability still takes the full-runtime path.
+(def xa-air-m4b-full-runtime-ref-p (ref)
+  (and (xa-air-rt-jit-ref-p ref) (not (equal ref "rt_b_xa_jit_call")) (not (equal ref "rt_clo_xa_jit_call"))))
+
+;; Detect runtime references that require the reflective export table, not just a JIT-related name.
+(def xa-air-m4b-any-full-runtime-ref-p (refs)
+  (cond
+    ((null refs) nil)
+    ((xa-air-m4b-full-runtime-ref-p (car refs)) t)
+    (t (xa-air-m4b-any-full-runtime-ref-p (cdr refs)))))
+
+;; Use the same policy in unfused AIR-L compiles, retaining the full set for embedded compiler hooks.
+(def xa-air-m4b-mod-uses-jit-p (lmod bclos)
+  (or (xa-air-rt-any-jit-fn-p (xa-air-mod-funcs lmod))
+      (xa-air-m4b-any-full-runtime-ref-p (xa-air-rt-shake-scan-mod-fns (xa-air-mod-funcs lmod) nil))
+      (xa-air-m4b-any-full-runtime-ref-p bclos)))
+
+;; Keep the original CLI and worker implementations when just the unavailable xa-jit-call path is
+;; linked: --jit-aln must still report the no-compiler diagnostic and sandbox-worker retain its ABI.
+(def xa-air-m4b-unbacked-jit-roots (refs bclos roots)
+  (if (or (xa-air-rt-m4b-str-in-p "rt_b_xa_jit_call" refs) (xa-air-rt-m4b-str-in-p "rt_clo_xa_jit_call" bclos))
+    (cons "rt_sandbox_worker_main" (cons "rt_w2s_jit_cli_exec" (cons "rt_w2s_jit_cli_cleanup" roots)))
+    roots))
