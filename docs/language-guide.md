@@ -1117,7 +1117,7 @@ Prefixing a supported collection type with `!` marks a value as **affinely uniqu
 !vec   (!vec T)   !map   (!map K V)   !i64-vec   !f64-vec   !f32-vec   !i32-vec   !u8-vec
 ```
 
-When the compiler proves a value is unique, functional updates such as `(put v i x)` or `(del m k)` lower directly to **zero-branch [`rt_fbip_*`](../src/xa_air_rt_w1_data.aln#L5844) in-place mutation** while preserving pure value semantics:
+When the compiler proves a value is unique, functional updates such as `(put v i x)` or `(del m k)` lower directly to **zero-branch [`rt_fbip_*`](../src/xa_air_rt_w1_data_pvec.aln#L214) in-place mutation** while preserving pure value semantics:
 
 ```lisp
 ;; Increments each slot in the supplied range while retaining the unique handle.

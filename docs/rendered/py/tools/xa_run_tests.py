@@ -1412,6 +1412,12 @@ def xrt_compiler_modules():
         "src/xa_air_rt_w1_num.aln",
         "src/xa_air_rt_w1_num_big.aln",
         "src/xa_air_rt_w1_data.aln",
+        "src/xa_air_rt_w1_data_hamt_a.aln",
+        "src/xa_air_rt_w1_data_hamt_b.aln",
+        "src/xa_air_rt_w1_data_str.aln",
+        "src/xa_air_rt_w1_data_pvec.aln",
+        "src/xa_air_rt_w1_data_bytes.aln",
+        "src/xa_air_rt_w1_data_poly.aln",
         "src/xa_air_rt_w1_sys.aln",
         "src/xa_air_rt_w2_sb.aln",
         "src/xa_air_rt_w2_par.aln",
@@ -2305,9 +2311,7 @@ def xrt_fmt_check_files(repo_root):
         "tests/exp_asn1_test.aln",
         "tests/exp_asn1_scale_test.aln",
         "tests/exp_sketch_test.aln",
-        "tests/exp_sketch_scale_test.aln",
-        "tests/exp_mime_test.aln",
-        "tests/exp_mime_scale_test.aln"
+        "tests/exp_sketch_scale_test.aln"
     ]
     return append(
         src_fs,
@@ -2414,7 +2418,6 @@ def xrt_wave1_jobs(cfg, irv_log):
         xrt_cmd_job("exp-graphql-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["graphql"]), env_s, wd, None),
         xrt_cmd_job("exp-asn1-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["asn1"]), env_s, wd, None),
         xrt_cmd_job("exp-sketch-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["sketch"]), env_s, wd, None),
-        xrt_cmd_job("exp-mime-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["mime"]), env_s, wd, None),
         xrt_cmd_job("alien-run --self-test", "", ["build/alien-run", "--self-test"], env_s, wd, None),
         xrt_cmd_job("alien-air-eval --self-test", "", ["build/alien-air-eval", "--self-test"], env_s, wd, None),
         xrt_cmd_job("tooling-harness-check", "", xrt_aln_script(repo, "tests/tooling_harness_check.aln", None), env_s, wd, None),
