@@ -727,6 +727,8 @@
     (->> t2
       (run-modes repo-dir alien "m9_quant_paged_test" "tests/ml/m9_quant_paged_test.aln"
         nil "M9_QUANT_PAGED_ALL_PASSED" (ml-modes))
+      (run-modes repo-dir alien "m9_q4_bitident_r14_test" "tests/ml/m9_q4_bitident_r14_test.aln"
+        nil "M9_Q4_BITIDENT_R14_ALL_PASSED" (ml-modes))
       (run-modes repo-dir alien "m9_formal_infer_test" "tests/ml/m9_formal_infer_test.aln"
         nil "M9_FORMAL_INFER_ALL_PASSED" (ml-modes))
       (run-modes repo-dir alien "m9_sampling_spec_test" "tests/ml/m9_sampling_spec_test.aln"

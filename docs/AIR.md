@@ -610,7 +610,7 @@ Plain accesses are unordered between threads (like C11 relaxed, but with no tear
   8. symbol interning: inserts run under [`rt_sym_lock`](../src/xa_be_a64.aln#L4244) while lookups read the table lock-free → `store.rel` publish and `load.acq` reads (never `load.vol`, which does not guarantee optimizer dependency preservation)
   9. perm-heap objects ([`rt_perm_alloc`](../src/xa_air_rt_w2_par.aln#L331), frozen [`spawn`](api-reference.md#os-thread-actors--distributed-tcp-nodes) arguments) published to other threads → release/acquire
   10. JIT code handed to another thread: the consumer runs `isb` (or `membarrier` SYNC_CORE) before executing it
-  11. error/sandbox lock release ([`rt_sb_unlock_locks`](../src/xa_air_rt_w2_sb.aln#L173)) unlocks [`rt_perm_lock`](../src/xa_be_a64.aln#L4234), `rt_sym_lock` and both pool locks → `store.rel`, and pool scratch-heap publication is ordered the same way
+  11. error/sandbox lock release ([`rt_sb_unlock_locks`](../src/xa_air_rt_w2_sb.aln#L176)) unlocks [`rt_perm_lock`](../src/xa_be_a64.aln#L4234), `rt_sym_lock` and both pool locks → `store.rel`, and pool scratch-heap publication is ordered the same way
 - JIT on AArch64: after writing code, `dc cvau` / `dsb ish` / `ic ivau` / `dsb ish` / `isb` over the range (line sizes from `CTR_EL0`, `l.icache.flush`), then the W^X `mprotect`.
 
 ---

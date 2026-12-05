@@ -22,7 +22,9 @@
 #include "rt_cuda_quant_w4_turbo.h"
 #include "rt_shm.h"
 
-/* Forward decl for 64-bit async stream fill */
+/* Stream-ordered 64-bit fill. CUDA caps gridDim.x at 2^31 - 1, and rt_cuda_grid_1d_capped computes
+ * ceil(work / 256) without overflow and clamps to 131072 (<= INT32_MAX); alien_fill_u64 grid-strides
+ * in 64-bit with vectorized 16B stores, so a capped grid still writes all numel elements. */
 static bool rt_cuda_fill_u64_async(RtState *st, CUdeviceptr dst, uint64_t val, uint64_t numel,
                                    char *errcode, char *errbuf, size_t errsz) {
     if (!rt_cuda_ensure_recsys_mod(st, errcode, errbuf, errsz)) return false;
