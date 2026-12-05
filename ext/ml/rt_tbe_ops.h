@@ -970,12 +970,11 @@ static void rt_tbe_fwd_worker(void *vctx, int tid, int nthreads) {
 
 static void rt_tbe_fwd_worker_guarded(void *vctx, int tid, int nthreads) {
     RtTbeFwdCtx *c = (RtTbeFwdCtx *)vctx;
-    if (RT_SIGBUS_TRY()) {
+    RT_SIGBUS_TRY_BEGIN()
+        rt_tbe_fwd_worker(vctx, tid, nthreads);
+    RT_SIGBUS_CATCH()
         atomic_store_explicit(&c->sigbus_hit, true, memory_order_relaxed);
-        return;
-    }
-    rt_tbe_fwd_worker(vctx, tid, nthreads);
-    RT_SIGBUS_END();
+    RT_SIGBUS_TRY_END()
 }
 
 static bool rt_op_tbe_fwd(RtState *st, const RtSlot *weights, const RtSlot *row_offs,
@@ -1603,12 +1602,11 @@ static void rt_tbe_bwd_table_worker(void *vctx, int tid, int nthreads) {
 
 static void rt_tbe_bwd_table_worker_guarded(void *vctx, int tid, int nthreads) {
     RtTbeBwdTableCtx *c = (RtTbeBwdTableCtx *)vctx;
-    if (RT_SIGBUS_TRY()) {
+    RT_SIGBUS_TRY_BEGIN()
+        rt_tbe_bwd_table_worker(vctx, tid, nthreads);
+    RT_SIGBUS_CATCH()
         atomic_store_explicit(&c->sigbus_hit, true, memory_order_relaxed);
-        return;
-    }
-    rt_tbe_bwd_table_worker(vctx, tid, nthreads);
-    RT_SIGBUS_END();
+    RT_SIGBUS_TRY_END()
 }
 
 static inline int rt_tbe_row_owner(int64_t grow, int nt, int shift) {
@@ -1759,22 +1757,20 @@ static void rt_tbe_bwd_row_worker(void *vctx, int tid, int nthreads) {
 
 static void rt_tbe_bwd_row_count_worker_guarded(void *vctx, int tid, int nthreads) {
     RtTbeBwdRowCtx *c = (RtTbeBwdRowCtx *)vctx;
-    if (RT_SIGBUS_TRY()) {
+    RT_SIGBUS_TRY_BEGIN()
+        rt_tbe_bwd_row_count_worker(vctx, tid, nthreads);
+    RT_SIGBUS_CATCH()
         atomic_store_explicit(&c->sigbus_hit, true, memory_order_relaxed);
-        return;
-    }
-    rt_tbe_bwd_row_count_worker(vctx, tid, nthreads);
-    RT_SIGBUS_END();
+    RT_SIGBUS_TRY_END()
 }
 
 static void rt_tbe_bwd_row_worker_guarded(void *vctx, int tid, int nthreads) {
     RtTbeBwdRowCtx *c = (RtTbeBwdRowCtx *)vctx;
-    if (RT_SIGBUS_TRY()) {
+    RT_SIGBUS_TRY_BEGIN()
+        rt_tbe_bwd_row_worker(vctx, tid, nthreads);
+    RT_SIGBUS_CATCH()
         atomic_store_explicit(&c->sigbus_hit, true, memory_order_relaxed);
-        return;
-    }
-    rt_tbe_bwd_row_worker(vctx, tid, nthreads);
-    RT_SIGBUS_END();
+    RT_SIGBUS_TRY_END()
 }
 
 typedef struct {
@@ -1840,10 +1836,14 @@ static void rt_tbe_bwd_seq_accum_run(RtTbeBwdSeqAccumCtx *c) {
 }
 
 static bool rt_tbe_bwd_seq_accum_guarded(RtTbeBwdSeqAccumCtx *c) {
-    if (RT_SIGBUS_TRY()) return false;
-    rt_tbe_bwd_seq_accum_run(c);
-    RT_SIGBUS_END();
-    return true;
+    volatile bool ok = false;
+    RT_SIGBUS_TRY_BEGIN()
+        rt_tbe_bwd_seq_accum_run(c);
+        ok = true;
+    RT_SIGBUS_CATCH()
+        ok = false;
+    RT_SIGBUS_TRY_END()
+    return ok;
 }
 
 typedef struct {
@@ -1892,10 +1892,14 @@ static void rt_tbe_bwd_seq_update_run(const RtTbeBwdSeqUpdateCtx *c) {
 }
 
 static bool rt_tbe_bwd_seq_update_guarded(const RtTbeBwdSeqUpdateCtx *c) {
-    if (RT_SIGBUS_TRY()) return false;
-    rt_tbe_bwd_seq_update_run(c);
-    RT_SIGBUS_END();
-    return true;
+    volatile bool ok = false;
+    RT_SIGBUS_TRY_BEGIN()
+        rt_tbe_bwd_seq_update_run(c);
+        ok = true;
+    RT_SIGBUS_CATCH()
+        ok = false;
+    RT_SIGBUS_TRY_END()
+    return ok;
 }
 
 /* Sorts non-empty table indices by descending nnz_t using in-place heapsort
@@ -2450,10 +2454,13 @@ static bool rt_tbe_quant_check_finite(const float *wp, int64_t n) {
 }
 
 static int rt_tbe_quant_check_finite_guarded(const float *wp, int64_t n) {
-    if (RT_SIGBUS_TRY()) return -1;
-    bool ok = rt_tbe_quant_check_finite(wp, n);
-    RT_SIGBUS_END();
-    return ok ? 1 : 0;
+    volatile int res = -1;
+    RT_SIGBUS_TRY_BEGIN()
+        res = rt_tbe_quant_check_finite(wp, n) ? 1 : 0;
+    RT_SIGBUS_CATCH()
+        res = -1;
+    RT_SIGBUS_TRY_END()
+    return res;
 }
 
 /* Quantizes a contiguous range of rows using AVX-512 min/max and IEEE-754 double rounding
@@ -2578,12 +2585,11 @@ static void rt_tbe_quant_pack_worker(void *vctx, int tid, int nthreads) {
 
 static void rt_tbe_quant_pack_worker_guarded(void *vctx, int tid, int nthreads) {
     RtTbeQuantPackCtx *c = (RtTbeQuantPackCtx *)vctx;
-    if (RT_SIGBUS_TRY()) {
+    RT_SIGBUS_TRY_BEGIN()
+        rt_tbe_quant_pack_worker(vctx, tid, nthreads);
+    RT_SIGBUS_CATCH()
         atomic_store_explicit(&c->sigbus_hit, true, memory_order_relaxed);
-        return;
-    }
-    rt_tbe_quant_pack_worker(vctx, tid, nthreads);
-    RT_SIGBUS_END();
+    RT_SIGBUS_TRY_END()
 }
 
 static bool rt_op_tbe_quant_pack(RtState *st, const RtSlot *weights,
@@ -2973,12 +2979,11 @@ static void rt_tbe_quant_fwd_worker(void *vctx, int tid, int nthreads) {
 
 static void rt_tbe_quant_fwd_worker_guarded(void *vctx, int tid, int nthreads) {
     RtTbeQuantFwdCtx *c = (RtTbeQuantFwdCtx *)vctx;
-    if (RT_SIGBUS_TRY()) {
+    RT_SIGBUS_TRY_BEGIN()
+        rt_tbe_quant_fwd_worker(vctx, tid, nthreads);
+    RT_SIGBUS_CATCH()
         atomic_store_explicit(&c->sigbus_hit, true, memory_order_relaxed);
-        return;
-    }
-    rt_tbe_quant_fwd_worker(vctx, tid, nthreads);
-    RT_SIGBUS_END();
+    RT_SIGBUS_TRY_END()
 }
 
 static bool rt_op_tbe_quant_fwd(RtState *st, const RtSlot *q_data, const RtSlot *q_params,
@@ -3154,6 +3159,7 @@ static bool rt_op_tbe_mmap_open(RtState *st, const char *path, RtDtype dt,
     s->host_ptr = ptr;
     s->dev_ptr = 0;
     st->active_handles++;
+    st->active_mmap_handles++;
     st->active_bytes += nbytes;
     if (st->active_bytes > st->peak_bytes) st->peak_bytes = st->active_bytes;
     if (out_h) *out_h = rt_make_handle(slot, s->gen);
