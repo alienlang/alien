@@ -176,6 +176,14 @@
       acc
       (zip-to-map (cdr ks) (cdr vs) (put acc (car ks) (car vs)))))
 
+  ;; Drops adjacent duplicates from sorted DDP keys: a repeated key would be reduced twice and its
+  ;; first result handle overwritten (leaked) when the results are put into the gradient map.
+  (def- dedupe-sorted-keys ((ks (list str)) (acc (list str))) -> (list str)
+    (cond
+      ((null ks) (reverse acc))
+      ((and (not (null acc)) (equal (car ks) (car acc))) (dedupe-sorted-keys (cdr ks) acc))
+      (t (dedupe-sorted-keys (cdr ks) (cons (car ks) acc)))))
+
   ;; Returns true only for pre-execution daemon limits on the number of ops or outputs.
   (def- batch-limit-p ((r (pair sym any))) -> bool
     (and (eq (car r) 'err) (stringp (cdr r)) (s/starts-with (cdr r) "ERR ")
@@ -427,15 +435,11 @@
       (let ((out (ops/t-embedding-bag (car tables) (car vals-list) (car offs-list) nil mode)))
         (eval-local-eb-list (cdr tables) (cdr vals-list) (cdr offs-list) mode (cons out acc)))))
 
-  ;; Splits a flat AllToAllv output of rank-major blocks [r_0: (local_b, T_0*D), ..., r_{W-1}: (local_b, T_{W-1}*D)]
-  ;; Returns true iff every element in xs is a non-negative i64.
-  (def- all-nonneg-i64-p ((xs (list i64))) -> bool
-    (if (null xs) t (and (fx>= (car xs) 0) (all-nonneg-i64-p (cdr xs)))))
-
   ;; Sums a list of i64 values with accumulator acc.
   (def- sum-i64-list ((xs (list i64)) (acc i64)) -> i64
     (if (null xs) acc (sum-i64-list (cdr xs) (fx+ acc (car xs)))))
 
+  ;; Splits a flat AllToAllv output of rank-major blocks [r_0: (local_b, T_0*D), ..., r_{W-1}: (local_b, T_{W-1}*D)]
   ;; and concatenates them along feature axis into (local_b, total_T * D).
   (def- unpack-rank-blocks-loop ((flat ten/Tensor)
                                  (rank-table-counts (list i64))
@@ -571,11 +575,11 @@
               (ddp-sync-grads-loop! pg seq1 (cdr ks) local-grads scale
                                     (put acc k (cdr scaled-r)))))))))
 
-  ;; Synchronizes gradients across pg in sorted key order, scaling by 1/global_valid (0 if 0).
+  ;; Synchronizes gradients across pg in sorted, de-duplicated key order, scaling by 1/global_valid (0 if 0).
   (def ddp-sync-grads! ((pg DistGroup) (seq i64) (param-keys (list str))
                         (local-grads any) (local-valid-tokens any)) -> (pair sym any) (!io !fs !net !try)
     (let* ((sess (distgroup-sess pg))
-           (sorted-ks (s/sort-strings param-keys))
+           (sorted-ks (dedupe-sorted-keys (s/sort-strings param-keys) '()))
            (lv-t (ten/tensor-from-f64-list '(1) (list (to-f64 local-valid-tokens))))
            (vr (dist-all-reduce! pg seq lv-t 'sum)))
       (if (eq (car vr) 'err)
@@ -1463,6 +1467,44 @@
       (cons 'ok (ten/tensor-to-list t))
       (ex/ml-to-host-list! sess t)))
 
+  ;; Returns t iff t is a 1D i32/i64 tensor, as EMBEDDING_BAG requires of CSR values and offsets.
+  (def- index-vector-p ((t ten/Tensor)) -> bool
+    (and (fx= (ten/tensor-rank t) 1)
+         (or (eq (ten/tensor-dtype t) 'i32) (eq (ten/tensor-dtype t) 'i64))))
+
+  ;; Returns the last offset if offs is non-decreasing from prev and never exceeds n-vals, else -1.
+  (def- csr-offs-end ((offs (list any)) (prev i64) (n-vals i64)) -> i64
+    (cond
+      ((null offs) prev)
+      ((and (fx>= (car offs) prev) (fx<= (car offs) n-vals)) (csr-offs-end (cdr offs) (car offs) n-vals))
+      (t -1)))
+
+  ;; Drops the first n elements of xs.
+  (def- drop-list ((xs (list any)) (n i64)) -> (list any)
+    (if (or (fx<= n 0) (null xs)) xs (drop-list (cdr xs) (fx- n 1))))
+
+  ;; Returns t iff the first count values of vals all index rows in [0, total-rows).
+  (def- csr-vals-in-range-p ((vals (list any)) (count i64) (total-rows i64)) -> bool
+    (cond
+      ((or (fx<= count 0) (null vals)) t)
+      ((and (fx>= (car vals) 0) (fx< (car vals) total-rows))
+       (csr-vals-in-range-p (cdr vals) (fx- count 1) total-rows))
+      (t nil)))
+
+  ;; Validates a host global CSR like EMBEDDING_BAG does for the table-wise and column-wise paths
+  ;; (offsets non-decreasing within [0, len(vals)], pooled indices in [0, total-rows)); returns the
+  ;; pooled values starting at offs[0] (absolute-offset semantics), or an error string. Every rank
+  ;; holds the same global CSR, so all ranks reject together before any collective.
+  (def- row-wise-pooled-vals ((vals (list any)) (offs (list any)) (total-rows i64)) -> any
+    (let* ((o0 (car offs))
+           (o-end (if (fx>= o0 0) (csr-offs-end offs o0 (length vals)) -1)))
+      (cond
+        ((fx< o-end 0)
+         "sharded-embedding-bag-fwd-bwd!: row-wise global-offs must be non-decreasing within [0, len(global-vals)]")
+        ((not (csr-vals-in-range-p (drop-list vals o0) (fx- o-end o0) total-rows))
+         "sharded-embedding-bag-fwd-bwd!: row-wise global-vals index outside [0, sum(rank-row-counts))")
+        (t (drop-list vals o0)))))
+
   ;; Row-wise sharded EmbeddingBag forward + backward over AllToAllv + AllGather.
   (def- sharded-eb-row-wise! ((pg DistGroup) (seq i64)
                               (local-tables (list ten/Tensor))
@@ -1492,18 +1534,26 @@
                    (fx= (car dout-sh) local-b)
                    (fx= (car (cdr dout-sh)) emb-dim)))
          (cons 'err "sharded-embedding-bag-fwd-bwd!: row-wise local-dout shape mismatch"))
+        ((not (and (index-vector-p (car global-vals)) (index-vector-p (car global-offs))))
+         (cons 'err "sharded-embedding-bag-fwd-bwd!: row-wise global-vals/global-offs must be 1D i32/i64"))
         (t
          (let* ((tbl (car local-tables))
                 (dt (ten/tensor-dtype tbl))
                 (vr (tensor-to-host-list-any! sess (car global-vals)))
-                (or-r (tensor-to-host-list-any! sess (car global-offs))))
+                (or-r (tensor-to-host-list-any! sess (car global-offs)))
+                (offs-ok (and (eq (car vr) 'ok) (eq (car or-r) 'ok)
+                              (fx= (length (cdr or-r)) (fx+ global-b 1))))
+                (pooled (if offs-ok
+                          (row-wise-pooled-vals (cdr vr) (cdr or-r) (sum-i64-list rank-row-counts 0))
+                          nil)))
            (cond
              ((eq (car vr) 'err) vr)
              ((eq (car or-r) 'err) or-r)
-             ((not (fx= (length (cdr or-r)) (fx+ global-b 1)))
+             ((not offs-ok)
               (cons 'err "sharded-embedding-bag-fwd-bwd!: row-wise global-offs length mismatch"))
+             ((stringp pooled) (cons 'err pooled))
              (t
-              (let* ((filt (filter-csr-for-rows-loop (cdr vr) (cdr or-r) r-start r-end '() '(0) '()))
+              (let* ((filt (filter-csr-for-rows-loop pooled (cdr or-r) r-start r-end '() '(0) '()))
                      (l-vals (car filt))
                      (l-offs (car (cdr filt)))
                      (g-lens (car (cdr (cdr filt))))
@@ -1669,9 +1719,14 @@
                                        (mode sym)) -> (pair sym any) (!io !fs !net !try)
     (let ((w (distgroup-world-size pg)))
       (cond
+        ;; Every strategy indexes rank-counts by rank: a synthetic or stale DistGroup with a negative
+        ;; rank would walk nth-i64 forever, and one past the end would raise instead of returning err.
+        ((not (valid-dist-rank-p w (distgroup-rank pg)))
+         (cons 'err "sharded-embedding-bag-fwd-bwd!: invalid rank/world-size"))
         ((not (fx= (length rank-counts) w))
          (cons 'err "sharded-embedding-bag-fwd-bwd!: rank-counts length must equal world-size"))
-        ((or (fx<= local-b 0) (fx<= emb-dim 0) (not (all-nonneg-i64-p rank-counts)))
+        ((or (fx<= local-b 0) (fx<= emb-dim 0)
+             (fx< (sum-bounded-counts rank-counts w 1125899906842623 0) 0))
          (cons 'err "sharded-embedding-bag-fwd-bwd!: local-b/emb-dim must be positive and counts non-negative"))
         ((not (or (eq mode 'sum) (eq mode 'mean)))
          (cons 'err "sharded-embedding-bag-fwd-bwd!: mode must be 'sum or 'mean"))
@@ -1730,10 +1785,10 @@
            (ddp-bucket-plan-loop (cdr ks) local-grads cap-bytes
                                  (list k) kb kdt (cons (reverse cur-keys) acc)))))))
 
-  ;; Pure planner grouping sorted parameter keys into contiguous buckets up to bucket-cap-bytes.
+  ;; Pure planner grouping sorted, de-duplicated parameter keys into contiguous buckets up to bucket-cap-bytes.
   (def ddp-bucket-plan ((param-keys (list str)) (local-grads any) (bucket-cap-bytes i64)) -> (list (list str))
     (let ((cap (if (fx<= bucket-cap-bytes 1) 1 bucket-cap-bytes)))
-      (ddp-bucket-plan-loop (s/sort-strings param-keys) local-grads cap '() 0 'f32 '())))
+      (ddp-bucket-plan-loop (dedupe-sorted-keys (s/sort-strings param-keys) '()) local-grads cap '() 0 'f32 '())))
 
   ;; Flattens all gradient tensors for bucket keys ks into 1D tensors for concatenation.
   (def- flatten-bucket-grads ((ks (list str)) (local-grads any)
@@ -1790,8 +1845,9 @@
                   (ddp-sync-buckets-loop! pg seq1 (cdr buckets) local-grads scale
                                           (zip-to-map bks (cdr r-unp) acc))))))))))
 
-  ;; Coalesced bucketed DDP gradient sync: 1 AllReduce per bucket up to bucket-cap-bytes,
-  ;; numerically matching ddp-sync-grads! while reducing collective RPCs from P to ceil(bytes/cap).
+  ;; Coalesced bucketed DDP gradient sync: 1 AllReduce per bucket up to bucket-cap-bytes instead of P.
+  ;; Matches ddp-sync-grads! bit-for-bit at world-size <= 2 and within 1 ulp beyond: the ring allreduce
+  ;; sums each element in an order set by its chunk position, which bucketing moves.
   (def ddp-sync-grads-bucketed! ((pg DistGroup) (seq i64) (param-keys (list str))
                                  (local-grads any) (local-valid-tokens any)
                                  (bucket-cap-bytes i64)) -> (pair sym any) (!io !fs !net !try)

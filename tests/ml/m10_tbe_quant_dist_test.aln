@@ -720,7 +720,79 @@
     (let ((v (assert-ok "dl ddp" (xrt/ml-to-host-list! sess (get m (car rem))))))
       (dl-ddp-keys! sess m (cdr rem) (cons v acc)))))
 
-;; Runs a single distributed worker rank for scenario ("sharded-emb" or "bucketed-ddp") and writes S-expr result.
+;; Downloads every tensor in ts as host lists, in order.
+(def dl-tensor-list! (sess ts acc) (!io !fs !fs-ro !net !try)
+  (if (null ts)
+    (reverse acc)
+    (dl-tensor-list! sess (cdr ts) (cons (assert-ok "dl tensor" (xrt/ml-to-host-list! sess (car ts))) acc))))
+
+;; Builds table-wise inputs for global table ids [j, j-end) matching tw-ref-loop!: (tables vals offs).
+(def edge-tw-inputs (j j-end d global-b tbls vals offs)
+  (if (fx>= j j-end)
+    (list (reverse tbls) (reverse vals) (reverse offs))
+    (let ((csr (make-dist-csr 6 global-b (fx+ j 3))))
+      (edge-tw-inputs (fx+ j 1) j-end d global-b
+                      (cons (ten/tensor-from-f32-list (list 6 d) (make-det-f64 0 (fx* 6 d) (fx+ j 5) '())) tbls)
+                      (cons (car csr) vals)
+                      (cons (cdr csr) offs)))))
+
+;; Builds rank's row-wise shard of a deterministic (v, d) table split by dist-chunk-bounds.
+(def edge-row-shard (v d seed rank world)
+  (let ((b (dist/dist-chunk-bounds v rank world)))
+    (ten/tensor-from-f32-list (list (fx- (cdr b) (car b)) d)
+                              (slice-rows-2d (make-det-f64 0 (fx* v d) seed '()) (car b) (cdr b) d))))
+
+;; Runs one W=4 worker over uneven rows, zero-lookup ranks, empty row/column shards and a rank
+;; without tables, returning every rank-local output and gradient as host lists.
+(def run-edge-shards-worker! (sess pg rank world) (!io !fs !fs-ro !net !try)
+  (let* ((local-b 2)
+         (global-b (fx* world local-b))
+         (d 4)
+         (lo (fx* rank local-b))
+         (hi (fx* (fx+ rank 1) local-b))
+         (dout (ten/tensor-from-f32-list (list local-b d) (slice-rows-2d (make-det-f64 0 (fx* global-b d) 83 '()) lo hi d)))
+         ;; 1. Row-wise V=10 splits 2/3/2/3 and every lookup hits rows [0, 5): ranks 2 and 3 see none.
+         (r-csr (make-dist-csr 5 global-b 13))
+         (rw (assert-ok "edge rw uneven"
+                        (dist/sharded-embedding-bag-fwd-bwd! pg 1 'row-wise (list (edge-row-shard 10 d 71 rank world))
+                                                             (list (car r-csr)) (list (cdr r-csr)) dout
+                                                             (make-chunk-counts 10 0 world '()) local-b d 'sum)))
+         ;; 2. Row-wise V=3 < W (mean): rank 0 holds an empty shard.
+         (e-csr (make-dist-csr 3 global-b 7))
+         (ew (assert-ok "edge rw empty shard"
+                        (dist/sharded-embedding-bag-fwd-bwd! pg (nth 2 rw) 'row-wise (list (edge-row-shard 3 d 79 rank world))
+                                                             (list (car e-csr)) (list (cdr e-csr)) dout
+                                                             (make-chunk-counts 3 0 world '()) local-b d 'mean)))
+         ;; 3. Column-wise D=3 < W (mean): rank 0 holds no columns.
+         (cb (dist/dist-chunk-bounds 3 rank world))
+         (c-tbl (ten/tensor-from-f32-list (list 5 (fx- (cdr cb) (car cb)))
+                                          (slice-cols-2d (make-det-f64 0 15 89 '()) 5 3 (car cb) (cdr cb) '())))
+         (c-csr (make-dist-csr 5 global-b 11))
+         (c-dout (ten/tensor-from-f32-list (list local-b 3) (slice-rows-2d (make-det-f64 0 (fx* global-b 3) 97 '()) lo hi 3)))
+         (cw (assert-ok "edge cw empty shard"
+                        (dist/sharded-embedding-bag-fwd-bwd! pg (nth 2 ew) 'column-wise (list c-tbl)
+                                                             (list (car c-csr)) (list (cdr c-csr)) c-dout
+                                                             (make-chunk-counts 3 0 world '()) local-b 3 'mean)))
+         ;; 4. Table-wise counts (0 2 1 1): rank 0 holds no table, rank 1 holds two.
+         (t-counts (list 0 2 1 1))
+         (t-first (prefix-sum t-counts rank 0))
+         (t-in (edge-tw-inputs t-first (fx+ t-first (nth rank t-counts)) d global-b '() '() '()))
+         (t-dout (ten/tensor-from-f32-list (list local-b (fx* 4 d))
+                                           (slice-rows-2d (make-det-f64 0 (fx* global-b (fx* 4 d)) 101 '()) lo hi (fx* 4 d))))
+         (tw (assert-ok "edge tw empty rank"
+                        (dist/sharded-embedding-bag-fwd-bwd! pg (nth 2 cw) 'table-wise (nth 0 t-in) (nth 1 t-in) (nth 2 t-in)
+                                                             t-dout t-counts local-b d 'sum))))
+    (list rank
+          (assert-ok "dl edge rw out" (xrt/ml-to-host-list! sess (nth 0 rw)))
+          (assert-ok "dl edge rw dw" (xrt/ml-to-host-list! sess (car (nth 1 rw))))
+          (assert-ok "dl edge ew out" (xrt/ml-to-host-list! sess (nth 0 ew)))
+          (assert-ok "dl edge ew dw" (xrt/ml-to-host-list! sess (car (nth 1 ew))))
+          (assert-ok "dl edge cw out" (xrt/ml-to-host-list! sess (nth 0 cw)))
+          (assert-ok "dl edge cw dw" (xrt/ml-to-host-list! sess (car (nth 1 cw))))
+          (assert-ok "dl edge tw out" (xrt/ml-to-host-list! sess (nth 0 tw)))
+          (dl-tensor-list! sess (nth 1 tw) '()))))
+
+;; Runs a single distributed worker rank for scenario ("sharded-emb", "bucketed-ddp" or "edge-shards") and writes S-expr result.
 (def run-worker! (scenario rank world port rt-bin out-path) (!io !fs !fs-ro !net !exec !try)
   (let* ((sess (assert-ok "worker rt-start" (rt/rt-start rt-bin "cpu")))
          (pg (assert-ok "worker dist-init"
@@ -837,6 +909,8 @@
                      (u-vals (dl-ddp-keys! sess u-map ks '()))
                      (b-vals (dl-ddp-keys! sess b-map ks '())))
                 (list rank u-rpc-cnt b-rpc-cnt (length buckets) u-vals b-vals)))
+             ((equal scenario "edge-shards")
+              (run-edge-shards-worker! sess pg rank world))
              (t (error (cat "unknown worker scenario: " scenario))))))
     (write-file out-path (format-sexp res))
     (dist/dist-destroy! pg)
@@ -992,21 +1066,24 @@
     (print (cat "  [OK] W=" (str world) " table-wise, row-wise, & column-wise sharded-embedding-bag-fwd-bwd! (SUM+MEAN) < 1e-5"))
     t))
 
-;; Verifies parameter-by-parameter parity between unbucketed and bucketed DDP results.
-(def check-ddp-param-lists (us bs idx)
+;; Verifies parameter-by-parameter parity between unbucketed and bucketed DDP results: bit-for-bit
+;; when exact-p (world <= 2, where each element's two-term sum commutes), else within 1e-6.
+(def check-ddp-param-lists (us bs idx exact-p)
   (if (null us)
     t
     (progn
-      (assert-allclose (cat "bucketed DDP p" (str idx)) (car us) (car bs) 1e-6)
-      (check-ddp-param-lists (cdr us) (cdr bs) (fx+ idx 1)))))
+      (if exact-p
+        (assert-eq (cat "bucketed DDP p" (str idx) " bit-exact") (car us) (car bs))
+        (assert-allclose (cat "bucketed DDP p" (str idx)) (car us) (car bs) 1e-6))
+      (check-ddp-param-lists (cdr us) (cdr bs) (fx+ idx 1) exact-p))))
 
 ;; Verifies all ranks' bucketed DDP outputs match unbucketed DDP outputs.
-(def check-ddp-ranks-loop (rs)
+(def check-ddp-ranks-loop (rs exact-p)
   (if (null rs)
     t
     (let ((r (car rs)))
-      (check-ddp-param-lists (nth 4 r) (nth 5 r) 0)
-      (check-ddp-ranks-loop (cdr rs)))))
+      (check-ddp-param-lists (nth 4 r) (nth 5 r) 0 exact-p)
+      (check-ddp-ranks-loop (cdr rs) exact-p))))
 
 ;; Verifies ddp-sync-grads-bucketed! vs ddp-sync-grads! parity and collective RPC reduction for world ranks.
 (def test-bucketed-ddp-dist! (self-bin rt-bin tmpdir world port) (!io !fs !fs-ro !net !exec !try)
@@ -1020,9 +1097,398 @@
     (assert-eq (cat "unbucketed RPC count W=" (str world)) 9 u-rpcs)
     (assert-eq (cat "bucketed RPC count == 1 + n_buckets W=" (str world)) (fx+ 1 n-buckets) b-rpcs)
     (assert-true (cat "bucketed reduces RPCs W=" (str world)) (fx< b-rpcs u-rpcs))
-    (check-ddp-ranks-loop results)
-    (print (cat "  [OK] W=" (str world) " ddp-sync-grads-bucketed! matches ddp-sync-grads! < 1e-6 (RPCs: "
+    (check-ddp-ranks-loop results (fx<= world 2))
+    (print (cat "  [OK] W=" (str world) " ddp-sync-grads-bucketed! matches ddp-sync-grads! "
+                (if (fx<= world 2) "bit-for-bit" "< 1e-6") " (RPCs: "
                 (str u-rpcs) " -> " (str b-rpcs) ", buckets=" (str n-buckets) ")"))
+    t))
+
+;; Evaluates single-rank EmbeddingBag forward + backward on a full table, returning (fwd-vals . grad-vals).
+(def edge-ref! (sess tbl csr dout v mode-sym) (!io !fs !fs-ro !net !try)
+  (let* ((rr (assert-ok "edge ref" (xrt/ml-run! sess (list (ops/t-embedding-bag tbl (car csr) (cdr csr) nil mode-sym)
+                                                         (ops/t-embedding-bag-bwd dout (car csr) (cdr csr) nil v mode-sym))
+                                                nil)))
+         (fv (assert-ok "dl edge ref f" (xrt/ml-to-host-list! sess (car rr))))
+         (gv (assert-ok "dl edge ref g" (xrt/ml-to-host-list! sess (car (cdr rr))))))
+    (rt/rt-free sess (ten/tensor-rt-handle (car rr)))
+    (rt/rt-free sess (ten/tensor-rt-handle (car (cdr rr))))
+    (cons fv gv)))
+
+;; Checks each per-table gradient list against its reference, in global table order.
+(def check-edge-tw-dws (got ref idx)
+  (if (null ref)
+    (assert-eq "edge TW table count" 0 (length got))
+    (progn
+      (assert-allclose (cat "edge TW dw table " (str idx)) (car ref) (car got) 1e-5)
+      (check-edge-tw-dws (cdr got) (cdr ref) (fx+ idx 1)))))
+
+;; Concatenates the per-rank table-wise gradient lists (field 8) in rank order.
+(def edge-tw-dw-lists (results acc)
+  (if (null results)
+    acc
+    (edge-tw-dw-lists (cdr results) (append acc (nth 8 (car results))))))
+
+;; Verifies W=4 uneven-row, zero-lookup, empty-shard and table-less-rank sharded EmbeddingBag runs
+;; against single-rank references.
+(def test-edge-shards-dist! (sess self-bin rt-bin tmpdir world port) (!io !fs !fs-ro !net !exec !try)
+  (let* ((results (run-dist-workers! self-bin rt-bin tmpdir "edge_w4" "edge-shards" world port))
+         (global-b (fx* world 2))
+         (d 4)
+         (dout (ten/tensor-from-f32-list (list global-b d) (make-det-f64 0 (fx* global-b d) 83 '())))
+         (r-ref (edge-ref! sess (ten/tensor-from-f32-list (list 10 d) (make-det-f64 0 (fx* 10 d) 71 '()))
+                           (make-dist-csr 5 global-b 13) dout 10 'sum))
+         (e-ref (edge-ref! sess (ten/tensor-from-f32-list (list 3 d) (make-det-f64 0 (fx* 3 d) 79 '()))
+                           (make-dist-csr 3 global-b 7) dout 3 'mean))
+         (c-ref (edge-ref! sess (ten/tensor-from-f32-list '(5 3) (make-det-f64 0 15 89 '()))
+                           (make-dist-csr 5 global-b 11)
+                           (ten/tensor-from-f32-list (list global-b 3) (make-det-f64 0 (fx* global-b 3) 97 '()))
+                           5 'mean))
+         (t-ref (tw-ref-loop! sess 0 4 global-b d (make-det-f64 0 (fx* global-b (fx* 4 d)) 101 '()) 'sum '() '())))
+    (assert-allclose "edge RW uneven fwd" (car r-ref) (concat-field results 1 '()) 1e-5)
+    (assert-allclose "edge RW uneven dw (zero-lookup ranks)" (cdr r-ref) (concat-field results 2 '()) 1e-5)
+    (assert-allclose "edge RW empty-shard mean fwd" (car e-ref) (concat-field results 3 '()) 1e-5)
+    (assert-allclose "edge RW empty-shard mean dw" (cdr e-ref) (concat-field results 4 '()) 1e-5)
+    (assert-allclose "edge CW empty-shard mean fwd" (car c-ref) (concat-field results 5 '()) 1e-5)
+    (assert-allclose "edge CW empty-shard mean dw" (cdr c-ref)
+                     (hconcat-many-2d (collect-field results 6 '()) (make-chunk-counts 3 0 world '()) 5) 1e-5)
+    (assert-allclose "edge TW table-less rank fwd" (car t-ref) (concat-field results 7 '()) 1e-5)
+    (check-edge-tw-dws (edge-tw-dw-lists results '()) (cdr t-ref) 0)
+    (print (cat "  [OK] W=" (str world) " uneven rows, zero-lookup ranks, empty row/col shards & table-less rank match single-rank refs"))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Gate 6: R22 daemon regressions (in-process C harness, UBSan trap mode)
+;; ---------------------------------------------------------------------------
+
+;; C11 harness driving the production handle_line over a socketpair: CUDA-form TBE routing on a CPU
+;; session, TBE_QUANT_PACK bits narrowing, the T + 1 and INT4 q_stride overflows, infinite-range rows,
+;; and pool engagement.
+(def r22-harness-src () -> str
+  (cat "#define main rt_daemon_main\n"
+       "#include \"alien_ml_rt.c\"\n"
+       "#undef main\n"
+       "static int fds[2];\n"
+       "static RtState *st;\n"
+       "static char resp[4096];\n"
+       "static int fails;\n"
+       "static const char *rpc(char *line) {\n"
+       "  handle_line(st, fds[0], line);\n"
+       "  size_t used = 0;\n"
+       "  while (used < sizeof(resp) - 1) {\n"
+       "    ssize_t n = recv(fds[1], resp + used, sizeof(resp) - 1 - used, 0);\n"
+       "    if (n <= 0) break;\n"
+       "    used += (size_t)n;\n"
+       "    if (memchr(resp, 10, used)) break;\n"
+       "  }\n"
+       "  resp[used] = 0;\n"
+       "  return resp;\n"
+       "}\n"
+       "static uint64_t mk(RtDtype dt, int64_t n, const void *data) {\n"
+       "  uint64_t h = 0;\n"
+       "  char eb[256];\n"
+       "  int s = rt_alloc_slot_ex(st, dt, n, true, &h, eb, sizeof(eb));\n"
+       "  if (s < 0) exit(3);\n"
+       "  if (data && n > 0) memcpy(st->slots[s].host_ptr, data, (size_t)n * rt_dtype_size(dt));\n"
+       "  return h;\n"
+       "}\n"
+       "static void check(const char *name, int ok) {\n"
+       "  if (!ok) { fprintf(stderr, \"R22 FAIL: %s :: %s\", name, resp); fails++; }\n"
+       "}\n"
+       "static RtState *fresh(void) {\n"
+       "  RtState *s = (RtState *)calloc(1, sizeof(RtState));\n"
+       "  if (!s) exit(3);\n"
+       "  s->dir_fd = -1; s->lock_fd = -1; s->handle_seed = 4242;\n"
+       "  return s;\n"
+       "}\n"
+       "static int put_handles(char *line, size_t cap, int pos, uint64_t h, int n) {\n"
+       "  for (int i = 0; i < n; ++i) pos += snprintf(line + pos, cap - (size_t)pos, \" %\" PRIu64, h);\n"
+       "  return pos;\n"
+       "}\n"
+       "int main(void) {\n"
+       "  static char line[1024];\n"
+       "  st = fresh();\n"
+       "  if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds) != 0) return 2;\n"
+       "  uint64_t h = mk(DT_F32, 4, NULL);\n"
+       "  int base = st->active_handles;\n"
+       "  /* 1. The CUDA RecSys wire forms keep the CUDA dispatcher's verdict on a CPU session. */\n"
+       "  int p = snprintf(line, sizeof(line), \"V1 1 TBE_BWD_ADAGRAD\");\n"
+       "  p = put_handles(line, sizeof(line), p, h, 12);\n"
+       "  snprintf(line + p, sizeof(line) - (size_t)p, \" 1 1 4 1 0 0 2 2 0.1 0.01\");\n"
+       "  check(\"25-token CUDA TBE_BWD_ADAGRAD on CPU\", strstr(rpc(line), \"ERR_NO_CUDA\") != NULL);\n"
+       "  p = snprintf(line, sizeof(line), \"V1 2 TBE_FWD\");\n"
+       "  p = put_handles(line, sizeof(line), p, h, 5);\n"
+       "  snprintf(line + p, sizeof(line) - (size_t)p, \" 1 1 4 4 0 0\");\n"
+       "  check(\"14-token CUDA TBE_FWD on CPU\", strstr(rpc(line), \"ERR_NO_CUDA\") != NULL);\n"
+       "  /* 2. bits is validated before it is narrowed to int. */\n"
+       "  snprintf(line, sizeof(line), \"V1 3 TBE_QUANT_PACK %\" PRIu64 \" 1 4 4294967304\", h);\n"
+       "  check(\"TBE_QUANT_PACK bits 2^32+8\", strncmp(rpc(line), \"ERR\", 3) == 0 && st->active_handles == base);\n"
+       "  /* 3. T + 1 cannot overflow when B == 0 (UBSan traps on the unchecked add). */\n"
+       "  int64_t ro[2] = {0, 1};\n"
+       "  int64_t bo[1] = {0};\n"
+       "  uint64_t hro = mk(DT_I64, 2, ro), hbo = mk(DT_I64, 1, bo), hi = mk(DT_I64, 0, NULL);\n"
+       "  base = st->active_handles;\n"
+       "  snprintf(line, sizeof(line), \"V1 4 TBE_FWD %\" PRIu64 \" %\" PRIu64 \" %\" PRIu64 \" %\" PRIu64\n"
+       "           \" none 0 9223372036854775807 4 0\", h, hro, hi, hbo);\n"
+       "  check(\"TBE_FWD T=INT64_MAX B=0\", strstr(rpc(line), \"ERR_INVALID_ARG\") != NULL && st->active_handles == base);\n"
+       "  /* 4. A finite row whose range overflows f32 is rejected, not quantized into NaN. */\n"
+       "  float big[2] = {-3.0e38f, 3.0e38f};\n"
+       "  uint64_t hb = mk(DT_F32, 2, big);\n"
+       "  base = st->active_handles;\n"
+       "  for (int bits = 4; bits <= 8; bits += 4) {\n"
+       "    snprintf(line, sizeof(line), \"V1 5 TBE_QUANT_PACK %\" PRIu64 \" 1 2 %d\", hb, bits);\n"
+       "    check(\"TBE_QUANT_PACK infinite-range row\", strstr(rpc(line), \"ERR_INVALID_ARG\") != NULL && st->active_handles == base);\n"
+       "  }\n"
+       "  /* 5. INT4 q_stride = (D / 2) + (D & 1) avoids (D + 1) signed overflow UB at D = INT64_MAX\n"
+       "   * and rejects undersized 0-byte q_data buffers instead of wrapping q_needed negative. */\n"
+       "  uint64_t hq0 = mk(DT_U8, 0, NULL), hp2 = mk(DT_F32, 2, NULL);\n"
+       "  base = st->active_handles;\n"
+       "  {\n"
+       "    uint64_t q0 = 0, p0 = 0, o0 = 0;\n"
+       "    snprintf(line, sizeof(line), \"V1 9 TBE_QUANT_PACK %\" PRIu64 \" 0 9223372036854775807 4\", h);\n"
+       "    check(\"TBE_QUANT_PACK rows=0 D=INT64_MAX INT4\", sscanf(rpc(line), \"OK %*s %\" SCNu64 \" %\" SCNu64, &q0, &p0) == 2);\n"
+       "    if (q0) rt_free_slot_idx(st, rt_handle_slot(q0));\n"
+       "    if (p0) rt_free_slot_idx(st, rt_handle_slot(p0));\n"
+       "    snprintf(line, sizeof(line), \"V1 10 TBE_QUANT_PACK %\" PRIu64 \" 1 9223372036854775807 4\", h);\n"
+       "    check(\"TBE_QUANT_PACK rows=1 D=INT64_MAX INT4\", strstr(rpc(line), \"ERR_RANGE\") != NULL && st->active_handles == base);\n"
+       "    snprintf(line, sizeof(line), \"V1 11 TBE_QUANT_FWD %\" PRIu64 \" %\" PRIu64 \" %\" PRIu64 \" %\" PRIu64\n"
+       "             \" %\" PRIu64 \" none 0 0 9223372036854775807 4 0\", hq0, hp2, hro, hi, hbo);\n"
+       "    check(\"TBE_QUANT_FWD B=0 T=0 D=INT64_MAX INT4\", sscanf(rpc(line), \"OK %*s %\" SCNu64, &o0) == 1);\n"
+       "    if (o0) rt_free_slot_idx(st, rt_handle_slot(o0));\n"
+       "    snprintf(line, sizeof(line), \"V1 12 TBE_QUANT_FWD %\" PRIu64 \" %\" PRIu64 \" %\" PRIu64 \" %\" PRIu64\n"
+       "             \" %\" PRIu64 \" none 0 1 9223372036854775807 4 0\", hq0, hp2, hro, hi, hbo);\n"
+       "    check(\"TBE_QUANT_FWD total_rows=1 D=INT64_MAX INT4 0-byte q_data\",\n"
+       "          strstr(rpc(line), \"ERR_RANGE\") != NULL && st->active_handles == base);\n"
+       "  }\n"
+       "  /* 6. Large forwards on a fresh session engage the worker pool. */\n"
+       "  static int64_t bo5[64 * 4 + 1];\n"
+       "  for (int k = 0; k <= 64 * 4; ++k) bo5[k] = k;\n"
+       "  int64_t ro5[5] = {0, 8, 16, 24, 32};\n"
+       "  for (int which = 0; which < 2; ++which) {\n"
+       "    st = fresh();\n"
+       "    uint64_t w5 = mk(DT_F32, 32 * 64, NULL), r5 = mk(DT_I64, 5, ro5);\n"
+       "    uint64_t i5 = mk(DT_I64, 64 * 4, NULL), b5 = mk(DT_I64, 64 * 4 + 1, bo5);\n"
+       "    if (which == 0) {\n"
+       "      snprintf(line, sizeof(line), \"V1 6 TBE_FWD %\" PRIu64 \" %\" PRIu64 \" %\" PRIu64 \" %\" PRIu64\n"
+       "               \" none 64 4 64 0\", w5, r5, i5, b5);\n"
+       "      check(\"large TBE_FWD\", strncmp(rpc(line), \"OK\", 2) == 0);\n"
+       "    } else {\n"
+       "      uint64_t q = 0, pr = 0;\n"
+       "      snprintf(line, sizeof(line), \"V1 7 TBE_QUANT_PACK %\" PRIu64 \" 32 64 8\", w5);\n"
+       "      check(\"TBE_QUANT_PACK\", sscanf(rpc(line), \"OK %*s %\" SCNu64 \" %\" SCNu64, &q, &pr) == 2);\n"
+       "      snprintf(line, sizeof(line), \"V1 8 TBE_QUANT_FWD %\" PRIu64 \" %\" PRIu64 \" %\" PRIu64 \" %\" PRIu64\n"
+       "               \" %\" PRIu64 \" none 64 4 64 8 0\", q, pr, r5, i5, b5);\n"
+       "      check(\"large TBE_QUANT_FWD\", strncmp(rpc(line), \"OK\", 2) == 0);\n"
+       "    }\n"
+       "    if (rt_pool_default_threads() > 1) {\n"
+       "      check(which ? \"TBE_QUANT_FWD engages the pool\" : \"TBE_FWD engages the pool\",\n"
+       "            st->pool.initialized && st->pool.nthreads > 1);\n"
+       "    }\n"
+       "    rt_pool_destroy(&st->pool);\n"
+       "  }\n"
+       "  return fails ? 1 : 0;\n"
+       "}\n"))
+
+;; Builds the R22 harness with UBSan in trap mode (no sanitizer runtime needed), falling back to a
+;; plain build when cc lacks trap mode, and fails on any reported or trapped defect.
+(def test-r22-daemon-harness! (tmpdir) (!io !fs !fs-ro !exec)
+  (print "[Gate 6] R22 daemon regressions (CUDA TBE wire forms, bits, T+1, INT4 q_stride, infinite-range rows, pool)...")
+  (let ((cc (sh/which "cc")))
+    (if (null cc)
+      (progn
+        (print "  [SKIP] R22 daemon harness: cc not found")
+        t)
+      (let* ((src (sh/path-join tmpdir "r22_harness.c"))
+             (bin (sh/path-join tmpdir "r22_harness"))
+             (_w (write-file src (r22-harness-src)))
+             (base-args (list "-std=c11" "-O1" "-Wall" "-Wextra" "-Werror" "-Iext/ml" src "-o" bin
+                              "-pthread" "-ldl" "-lm"))
+             (ub (sh/exec-cmd (cons cc (append (list "-fsanitize=undefined,float-cast-overflow"
+                                                     "-fsanitize-undefined-trap-on-error")
+                                               base-args))
+                              ""))
+             (plain (if (fx= (at ub 0) 0) nil (sh/exec-cmd (cons cc base-args) "")))
+             (_skip (if (null plain)
+                      nil
+                      (print "  [SKIP] R22 UBSan trap mode: cc rejected -fsanitize-undefined-trap-on-error (plain build)")))
+             (_crc (assert-eq (cat "R22 harness compile failed: " (if (null plain) (at ub 2) (at plain 2)))
+                              0 (if (null plain) 0 (at plain 0))))
+             (run (sh/exec-cmd (list bin) ""))
+             (_rrc (assert-eq (cat "R22 harness failed: " (at run 2)) 0 (at run 0))))
+        (print "  [OK] CUDA TBE wire forms return ERR_NO_CUDA on CPU; bits, T+1, INT4 q_stride and infinite-range rows clean; pool engaged")
+        t))))
+
+;; ---------------------------------------------------------------------------
+;; Gate 7: R22 sharded EmbeddingBag validation and bucketed DDP duplicate keys (W=1)
+;; ---------------------------------------------------------------------------
+
+;; Returns the daemon's active handle count as reported by INFO.
+(def r22-handles! (sess) (!io !net !try)
+  (get (assert-ok "r22 rt-info" (rt/rt-info sess)) "active_handles"))
+
+;; Frees every runtime-backed tensor in ts.
+(def r22-free-list! (sess ts) (!io !net !try)
+  (if (null ts)
+    t
+    (progn
+      (rt/rt-free sess (ten/tensor-rt-handle (car ts)))
+      (r22-free-list! sess (cdr ts)))))
+
+;; Runs one W=1 'sum strategy on a single table, returning (ok . output-values) with every handle freed.
+(def r22-w1-out! (sess pg strategy tbl vals offs dout counts) (!io !fs !fs-ro !net !try)
+  (let ((r (dist/sharded-embedding-bag-fwd-bwd! pg 1 strategy (list tbl) (list vals) (list offs)
+                                                dout counts 2 2 'sum)))
+    (if (eq (car r) 'err)
+      r
+      (let* ((out (nth 0 (cdr r)))
+             (vs (assert-ok "r22 dl out" (xrt/ml-to-host-list! sess out))))
+        (rt/rt-free sess (ten/tensor-rt-handle out))
+        (r22-free-list! sess (nth 1 (cdr r)))
+        (cons 'ok vs)))))
+
+;; Asserts that every strategy returns err for synthetic DistGroups whose rank lies outside [0, world).
+(def r22-bad-rank-loop! (sess ranks tbl vals offs dout) (!io !fs !fs-ro !net !try)
+  (if (null ranks)
+    t
+    (let ((pg (dist/make-distgroup sess 0 (car ranks) 2 "tcp")))
+      (assert-err-contains (cat "table-wise rank " (str (car ranks)))
+                           (dist/sharded-embedding-bag-fwd-bwd! pg 1 'table-wise (list tbl) (list vals) (list offs)
+                                                                dout '(1 0) 1 2 'sum)
+                           "invalid rank")
+      (assert-err-contains (cat "row-wise rank " (str (car ranks)))
+                           (dist/sharded-embedding-bag-fwd-bwd! pg 1 'row-wise (list tbl) (list vals) (list offs)
+                                                                dout '(3 0) 1 2 'sum)
+                           "invalid rank")
+      (assert-err-contains (cat "column-wise rank " (str (car ranks)))
+                           (dist/sharded-embedding-bag-fwd-bwd! pg 1 'column-wise (list tbl) (list vals) (list offs)
+                                                                dout '(2 0) 1 2 'sum)
+                           "invalid rank")
+      (r22-bad-rank-loop! sess (cdr ranks) tbl vals offs dout))))
+
+;; Runs Gate 7: row-wise CSR validation parity with the other strategies, rank validation, and DDP
+;; duplicate-key de-duplication, with zero leaked handles.
+(def test-r22-dist-validation! (sess) (!io !fs !fs-ro !net !try)
+  (print "[Gate 7] R22 sharded EmbeddingBag CSR/rank validation and bucketed DDP duplicate keys (W=1)...")
+  (let* ((pg (assert-ok "r22 dist-init W=1" (dist/dist-init! sess 7 0 1 "tcp" "127.0.0.1" 29107 "r22_tok" 5000)))
+         (h0 (r22-handles! sess))
+         (tbl (ten/tensor-from-f32-list '(3 2) '(1.0 2.0 3.0 4.0 5.0 6.0)))
+         (dout (ten/tensor-from-f32-list '(2 2) '(1.0 1.0 1.0 1.0)))
+         (offs (ten/tensor-from-i64-list '(3) '(0 2 3)))
+         ;; 1. An out-of-range index is rejected by row-wise exactly as by table-wise (it was dropped).
+         (oob-vals (ten/tensor-from-i64-list '(3) '(0 3 2)))
+         (_o1 (assert-err-contains "row-wise OOB index"
+                                   (dist/sharded-embedding-bag-fwd-bwd! pg 1 'row-wise (list tbl) (list oob-vals) (list offs)
+                                                                        dout '(3) 2 2 'mean)
+                                   "index outside"))
+         (_o2 (assert-err-contains "table-wise OOB index"
+                                   (dist/sharded-embedding-bag-fwd-bwd! pg 1 'table-wise (list tbl) (list oob-vals) (list offs)
+                                                                        dout '(1) 2 2 'mean)
+                                   "OOB"))
+         ;; 2. offs[0] > 0 pools vals[offs[0]:] under every strategy.
+         (vals2 (ten/tensor-from-i64-list '(3) '(2 0 1)))
+         (offs2 (ten/tensor-from-i64-list '(3) '(1 2 3)))
+         (tw-out (assert-ok "table-wise offs[0]=1" (r22-w1-out! sess pg 'table-wise tbl vals2 offs2 dout '(1))))
+         (rw-out (assert-ok "row-wise offs[0]=1" (r22-w1-out! sess pg 'row-wise tbl vals2 offs2 dout '(3))))
+         (cw-out (assert-ok "column-wise offs[0]=1" (r22-w1-out! sess pg 'column-wise tbl vals2 offs2 dout '(2))))
+         (_e1 (assert-eq "offs[0]=1 pools rows 0 and 1" '(1.0 2.0 3.0 4.0) tw-out))
+         (_e2 (assert-eq "row-wise offs[0]=1 == table-wise" tw-out rw-out))
+         (_e3 (assert-eq "column-wise offs[0]=1 == table-wise" tw-out cw-out))
+         ;; 3. Non-monotonic offsets and float index tensors return err instead of garbage or a raise.
+         (bad-offs (ten/tensor-from-i64-list '(3) '(0 3 1)))
+         (_n1 (assert-err-contains "row-wise non-monotonic offs"
+                                   (dist/sharded-embedding-bag-fwd-bwd! pg 1 'row-wise (list tbl) (list vals2) (list bad-offs)
+                                                                        dout '(3) 2 2 'sum)
+                                   "non-decreasing"))
+         (f-vals (ten/tensor-from-f32-list '(3) '(0.0 1.0 2.0)))
+         (_n2 (assert-err-contains "row-wise f32 vals"
+                                   (dist/sharded-embedding-bag-fwd-bwd! pg 1 'row-wise (list tbl) (list f-vals) (list offs)
+                                                                        dout '(3) 2 2 'sum)
+                                   "1D i32/i64"))
+         ;; 4. Ranks outside [0, world) get err from every strategy (rank -1 used to loop forever).
+         (_r (r22-bad-rank-loop! sess (list -1 5) tbl vals2 offs2 dout))
+         ;; 5. A duplicated DDP key is reduced once and leaks no handle.
+         (grads (put (map) "a" (ten/tensor-from-f32-list '(2) '(1.0 2.0))))
+         (_bp (assert-eq "ddp-bucket-plan de-duplicates keys" '(("a"))
+                         (dist/ddp-bucket-plan (list "a" "a") grads 1024)))
+         (bd (assert-ok "bucketed DDP duplicate keys"
+                        (dist/ddp-sync-grads-bucketed! pg 1 (list "a" "a") grads 3 1024)))
+         (bd-t (get (car bd) "a"))
+         (bd-vals (assert-ok "dl bucketed dup" (xrt/ml-to-host-list! sess bd-t)))
+         (_bv (assert-allclose "bucketed DDP duplicate key value" (list (f64/ 1.0 3.0) (f64/ 2.0 3.0)) bd-vals 1e-6))
+         (_fr (rt/rt-free sess (ten/tensor-rt-handle bd-t)))
+         (ud (assert-ok "unbucketed DDP duplicate keys" (dist/ddp-sync-grads! pg (cdr bd) (list "a" "a") grads 3)))
+         (ud-t (get (car ud) "a"))
+         (ud-vals (assert-ok "dl unbucketed dup" (xrt/ml-to-host-list! sess ud-t)))
+         (_uv (assert-eq "unbucketed == bucketed for a duplicated key" bd-vals ud-vals))
+         (_fu (rt/rt-free sess (ten/tensor-rt-handle ud-t)))
+         (h1 (r22-handles! sess)))
+    (assert-eq "R22 dist validation leaves no handles" h0 h1)
+    (dist/dist-destroy! pg)
+    (print "  [OK] row-wise rejects OOB/non-monotonic/float CSR and honors offs[0]; bad ranks return err; DDP keys de-duplicated, 0 leaks")
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Gate 8: R22 tbe.aln regressions (duplicate names, reference validation, bit-exact parity)
+;; ---------------------------------------------------------------------------
+
+;; Generates n deterministic f32-representable weights with irregular mantissas in [-1.7, 2.0].
+(def r22-gen-f64 (i n acc)
+  (if (fx>= i n)
+    (reverse acc)
+    (let ((k (fxmod (fx+ (fx* (fx* i i) 7919) 314587) 1000003)))
+      (r22-gen-f64 (fx+ i 1) n (cons (num/f32-round (f64- (f64* (f64 k) 0.0000037) 1.7)) acc)))))
+
+;; Returns t iff (xa-try thunk) reports an error.
+(def r22-raises-p (thunk) !try
+  (eq (at (xa-try thunk) 0) 'err))
+
+;; Counts positions where two equal-length lists differ (-1 when their lengths differ).
+(def r22-count-diff (xs ys acc)
+  (cond
+    ((and (null xs) (null ys)) acc)
+    ((or (null xs) (null ys)) -1)
+    (t (r22-count-diff (cdr xs) (cdr ys) (if (equal (car xs) (car ys)) acc (fx+ acc 1))))))
+
+;; Packs weights with TBE_QUANT_PACK at bits and returns (codes . params) as host lists, freeing both handles.
+(def r22-c-pack! (sess w-h rows d bits) (!io !fs !fs-ro !net !try)
+  (let* ((qp (assert-ok (cat "r22 pack int" (str bits)) (rt/rt-tbe-quant-pack sess w-h rows d bits)))
+         (raw (assert-ok "r22 dl codes" (rt/rt-download-bytes sess (car qp))))
+         (params (assert-ok "r22 dl params"
+                            (xrt/ml-to-host-list! sess (ten/tensor-from-rt-handle (cdr qp) 'f32 (list rows 2))))))
+    (rt/rt-free sess (car qp))
+    (rt/rt-free sess (cdr qp))
+    (cons (bytes-str-to-u8-list raw 0 (len raw) '()) params)))
+
+;; Runs Gate 8: planner/verifier duplicate-name rejection, reference input validation, and bit-exact
+;; INT8/INT4 code and parameter parity between the pure references and TBE_QUANT_PACK.
+(def test-r22-tbe-pure! (sess) (!io !fs !fs-ro !net !try)
+  (print "[Gate 8] R22 tbe.aln: duplicate table names, reference validation, bit-exact INT8/INT4 reference parity...")
+  (let* ((dup (list (tbe/make-tbetablespec "A" 10 4 1.0) (tbe/make-tbetablespec "A" 10 4 1.0)))
+         (one (list (tbe/make-shardplacement "A" 'table-wise 0 0 10 0 4)))
+         (_d1 (assert-true "verify-shard-plan rejects duplicate table names" (not (tbe/verify-shard-plan dup 2 one))))
+         (_d2 (assert-true "plan-embedding-shards rejects duplicate table names"
+                           (r22-raises-p (lambda () (tbe/plan-embedding-shards dup 2 4096)))))
+         (_q1 (assert-true "int8 ref rejects a NaN-led row"
+                           (r22-raises-p (lambda () (tbe/tbe-quantize-int8-ref (list (f64/ 0.0 0.0) 1.0 2.0) 1 3)))))
+         (_q2 (assert-true "int4 ref rejects a row whose range overflows f32"
+                           (r22-raises-p (lambda () (tbe/tbe-quantize-int4-ref (list -3.0e38 3.0e38) 1 2)))))
+         (_q3 (assert-true "int4 dequant ref rejects byte 300"
+                           (r22-raises-p (lambda () (tbe/tbe-dequantize-int4-ref (list 300) (list 1.0 0.0) 1 2)))))
+         (_q4 (assert-true "int8 dequant ref rejects code 256"
+                           (r22-raises-p (lambda () (tbe/tbe-dequantize-int8-ref (list 256) (list 1.0 0.0) 1 1)))))
+         (rows 400)
+         (d 37)
+         (ws (r22-gen-f64 0 (fx* rows d) '()))
+         (rt-w (assert-ok "r22 up w" (xrt/ml-upload-tensor! sess (ten/tensor-from-f32-list (list rows d) ws))))
+         (c8 (r22-c-pack! sess (ten/tensor-rt-handle rt-w) rows d 8))
+         (c4 (r22-c-pack! sess (ten/tensor-rt-handle rt-w) rows d 4))
+         (_fw (rt/rt-free sess (ten/tensor-rt-handle rt-w)))
+         (r8 (tbe/tbe-quantize-int8-ref ws rows d))
+         (r4 (tbe/tbe-quantize-int4-ref ws rows d)))
+    (assert-eq "INT8 reference code mismatches vs TBE_QUANT_PACK" 0 (r22-count-diff (car c8) (car r8) 0))
+    (assert-eq "INT8 reference param mismatches vs TBE_QUANT_PACK" 0 (r22-count-diff (cdr c8) (cdr r8) 0))
+    (assert-eq "INT4 reference byte mismatches vs TBE_QUANT_PACK" 0 (r22-count-diff (car c4) (car r4) 0))
+    (assert-eq "INT4 reference param mismatches vs TBE_QUANT_PACK" 0 (r22-count-diff (cdr c4) (cdr r4) 0))
+    (print "  [OK] duplicate table names rejected; references validate inputs and match TBE_QUANT_PACK bit-for-bit")
     t))
 
 ;; Finds a contiguous block of free loopback TCP ports.
@@ -1089,6 +1555,10 @@
                                        (test-sharded-emb-dist! sess self-bin rt-bin tmpdir 4 (fx+ base-port 2))
                                        (test-bucketed-ddp-dist! self-bin rt-bin tmpdir 2 (fx+ base-port 4))
                                        (test-bucketed-ddp-dist! self-bin rt-bin tmpdir 4 (fx+ base-port 6))
+                                       (test-edge-shards-dist! sess self-bin rt-bin tmpdir 4 (fx+ base-port 8))
+                                       (test-r22-daemon-harness! tmpdir)
+                                       (test-r22-dist-validation! sess)
+                                       (test-r22-tbe-pure! sess)
                                        t)))
                             (_st (rt/rt-stop sess)))
                        (if (eq (at inner 0) 'ok)
