@@ -1,3 +1,4 @@
+;;; xa_render_erl_forms.aln -- Erlang declarations, runtime helpers and program assembly
 
 ;; Render termination `(decreases ...)` measures as indented `% decreases:` comments inside Erlang function bodies.
 (def xar-erl-render-decreases (decs env stbl acc)

@@ -1,3 +1,4 @@
+;;; xa_render_go_forms.aln -- Go statements, declarations and selective runtime prelude
 
 ;; Emit a rendered Go expression as a `return` statement in return mode or a bare call / `_ =` statement in void mode.
 (def xar-go-emit-ret-str (s mode lvl _multi-ret)
@@ -1118,9 +1119,8 @@
             (cons code (cons doc (cons ann acc)))))))))
 
 ;; ---- Selective Zero-Import Go Prelude ----
-
-;; Emit Go source definitions for only the `Al*` types and `al*` runtime helper functions present in the used set.
-(def xar-go-prelude-code (used)
+;; Emit Go value types, truthiness, equality and fixnum helpers.
+(def- xar-go-prelude-values ((used map)) -> str
   (xar-cge-m-prelude used
     (("AlSym" "alSym") "type AlSym string\n\n")
     ("AlPid" "type AlPid[M any] any\n\n")
@@ -1174,7 +1174,11 @@
     ("alMod" "func alMod(a, b int64) int64 { m := a % b; if m != 0 && (m < 0) != (b < 0) { return m + b }; return m } // floored\n")
     ("alWrap" "func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap\n")
     ("alShl" "func alShl(a, b int64) int64 { return int64(uint64(a) << (uint(b) & 63)) }\n")
-    ("alShr" "func alShr(a, b int64) int64 { return a >> (uint(b) & 63) }\n")
+    ("alShr" "func alShr(a, b int64) int64 { return a >> (uint(b) & 63) }\n")))
+
+;; Emit indexing and vector construction before vector operations.
+(def- xar-go-prelude-vector-access ((used map)) -> str
+  (xar-cge-m-prelude used
     ("alAt" "func alAt(v any, i int64) any {\n"
             "\tswitch x := v.(type) {\n"
             "\tcase string:\n"
@@ -1215,7 +1219,11 @@
                      "\t\txs = p.Tail\n"
                      "\t}\n"
                      "\treturn out\n"
-                     "}\n")
+                     "}\n")))
+
+;; Emit vector reduction, safe lookup, length and slicing helpers.
+(def- xar-go-prelude-vector-ops ((used map)) -> str
+  (xar-cge-m-prelude used
     ("alVecSum" "func alVecSum(v any) any {\n"
                 "\tswitch xs := v.(type) {\n"
                 "\tcase []float64:\n"
@@ -1335,7 +1343,11 @@
              "\tdefault:\n"
              "\t\treturn nil\n"
              "\t}\n"
-             "}\n")
+             "}\n")))
+
+;; Emit conversions, list/map operations and control helpers.
+(def- xar-go-prelude-runtime ((used map)) -> str
+  (xar-cge-m-prelude used
     ("alInt" "func alInt(x any) int64 {\n"
              "\tswitch v := x.(type) {\n"
              "\tcase int64:\n"
@@ -1418,6 +1430,14 @@
     ("alUnquote" "func alUnquote(x any) any { return x }\n")
     ("alUnquoteSplice" "func alUnquoteSplice(x any) any { return x }\n")
     ("alValues" "func alValues(xs ...any) []any { return xs }\n")))
+
+;; Emit selected Go helpers in declaration dependency order.
+(def xar-go-prelude-code (used)
+  (cat
+    (xar-go-prelude-values used)
+    (xar-go-prelude-vector-access used)
+    (xar-go-prelude-vector-ops used)
+    (xar-go-prelude-runtime used)))
 
 ;; Scan rendered Go body text for referenced helpers and types, closing transitive dependencies before emitting the zero-import prelude.
 (def xar-go-render-prelude (body)
