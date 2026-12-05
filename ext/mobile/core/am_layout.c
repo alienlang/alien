@@ -1199,6 +1199,15 @@ static int lay_rows(Lay *L, uint32_t main_count) {
 
 int am_layout_run(AmApp *app) {
     AmTurn *t = &app->turn;
+    /* Viewport dimensions are validated at admission (am_amev_decode and
+     * am_viewport_admit). Fail closed if any other path left one outside the
+     * q4 size envelope, so no root origin or size can leave AMBP frame range
+     * and the safe-area arithmetic below stays exact (R15 H-1). */
+    if (t->vp.w < 0 || t->vp.w > AM_Q4_COORD_MAX || t->vp.h < 0 || t->vp.h > AM_Q4_COORD_MAX ||
+        t->vp.safe_top < 0 || t->vp.safe_top > AM_Q4_COORD_MAX ||
+        t->vp.safe_bot < 0 || t->vp.safe_bot > AM_Q4_COORD_MAX) {
+        return AM_ERR_INVALID;
+    }
     Lay L;
     am_memset(&L, 0, sizeof(L));
     L.app = app;
@@ -1237,8 +1246,11 @@ int am_layout_run(AmApp *app) {
 
     LRoot roots[257];
     uint32_t nr = 0;
-    int32_t content_h = t->vp.h - t->vp.safe_top - t->vp.safe_bot;
-    if (content_h < 0) content_h = 0;
+    /* Exact in int64 (each term is an int32), then clamped into the q4 size
+     * envelope, so no inset combination can overflow int32 here even if a
+     * future caller skips the admission checks above (R15 H-1). */
+    int64_t content_h64 = (int64_t)t->vp.h - (int64_t)t->vp.safe_top - (int64_t)t->vp.safe_bot;
+    int32_t content_h = (int32_t)am_clamp_i64(content_h64, 0, AM_Q4_COORD_MAX);
     if (L.th->main_root != 0U) {
         roots[nr].idx = L.th->main_root - 1U;
         roots[nr].x = 0;
