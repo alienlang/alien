@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 262 fns, 23 structs | 46 effectful]
+# [Alien pure view (python) | 270 fns, 24 structs | 46 effectful]
 # effects: spawn=5
 from __future__ import annotations
 from dataclasses import dataclass
@@ -1153,6 +1153,23 @@ class AcrQuic__QSent:
     size: int
     frames: list[AcrQuic__QFrame]
 
+# Out-of-order reassembly chunks of one CRYPTO or STREAM receive side, ordered by start offset: an AVL
+# tree whose nodes cache their height and chunk count (CkTip is the empty tree).
+@dataclass(frozen=True)
+class AcrQuic__CkTip:
+    pass
+
+@dataclass(frozen=True)
+class AcrQuic__CkNode:
+    l: AcrQuic__ChunkTree
+    k: int
+    v: str
+    r: AcrQuic__ChunkTree
+    h: int
+    n: int
+
+AcrQuic__ChunkTree = AcrQuic__CkTip | AcrQuic__CkNode
+
 # One packet number space: numbering, received ranges and replay floor, sent packets, queued frames, CRYPTO
 # stream state (reassembly chunks, contiguous offset, unparsed handshake bytes) and keys.
 @dataclass(frozen=True)
@@ -1166,7 +1183,7 @@ class AcrQuic__QSpace:
     sent: dict[int, AcrQuic__QSent]
     pending: list[AcrQuic__QFrame]
     crypto_tx: int
-    crypto_rx: dict[int, str]
+    crypto_rx: AcrQuic__ChunkTree
     crypto_rx_off: int
     crypto_buf: str
     tx: AcrQuic__QKeys
@@ -1183,7 +1200,7 @@ class AcrQuic__QStream:
     tx_fin_sent: bool
     tx_max: int
     tx_reset: bool
-    rx_chunks: dict[int, str]
+    rx_chunks: AcrQuic__ChunkTree
     rx_off: int
     rx_ready: list[str]
     rx_ready_len: int
@@ -1312,7 +1329,7 @@ class AcrQuic__QConn:
 # Fresh packet number space with the given keys.
 # local
 def acr_quic__new_space(tx: AcrQuic__QKeys, rx: AcrQuic__QKeys) -> AcrQuic__QSpace:
-    return acr_quic__make_qspace(0, -1, None, 0, None, -1, {}, None, 0, {}, 0, "", tx, rx)
+    return acr_quic__make_qspace(0, -1, None, 0, None, -1, {}, None, 0, AcrQuic__CkTip(), 0, "", tx, rx)
 
 # Fresh stream with the given send and receive limits.
 # local
@@ -1325,7 +1342,7 @@ def acr_quic__new_stream(sid: int, tx_max: int, rx_max: int) -> AcrQuic__QStream
         None,
         tx_max,
         None,
-        {},
+        AcrQuic__CkTip(),
         0,
         None,
         0,
@@ -1617,7 +1634,7 @@ def acr_quic__in_ranges(rs: list[tuple[int, int]], pn: int) -> bool:
 # newly contiguous data, and ok nil when the insert would exceed the chunk-count cap.
 @dataclass(frozen=True)
 class AcrQuic__RxIns:
-    chunks: dict[int, str]
+    chunks: AcrQuic__ChunkTree
     off: int
     data: list[str]
     ok: bool
@@ -1634,90 +1651,222 @@ def acr_quic__stream_chunk_cap() -> int:
 def acr_quic__crypto_chunk_cap() -> int:
     return 256
 
-# Cut the piece d at offset a by the buffered range [k, e), keeping only the parts outside it.
+# Height of a chunk tree (0 when empty).
 # local
-def acr_quic__cut_piece(a: int, d: str, k: int, e: int, acc: list[tuple[int, str]]) -> list[tuple[int, str]]:
-    b = al_wrap((a + al_len(d)))
-    if ((b <= k) or (a >= e)):
-        return cons(cons(a, d), acc)
+def acr_quic__ck_height(ck: AcrQuic__ChunkTree) -> int:
+    match ck:
+        case AcrQuic__CkNode(_, _, _, _, h, _):
+            return h
+        case _:
+            return 0
+
+# Number of chunks in a chunk tree, cached in every node so the chunk-cap check is O(1).
+# local
+def acr_quic__ck_count(ck: AcrQuic__ChunkTree) -> int:
+    match ck:
+        case AcrQuic__CkNode(_, _, _, _, _, n):
+            return n
+        case _:
+            return 0
+
+# Node over two subtrees with its cached height and chunk count.
+# local
+def acr_quic__ck_node(l: AcrQuic__ChunkTree, k: int, v: str, r: AcrQuic__ChunkTree) -> AcrQuic__ChunkTree:
+    return AcrQuic__CkNode(
+        l,
+        k,
+        v,
+        r,
+        al_wrap((1 + acr_quic__imax(acr_quic__ck_height(l), acr_quic__ck_height(r)))),
+        al_wrap((1 + al_wrap((acr_quic__ck_count(l) + acr_quic__ck_count(r)))))
+    )
+
+# Node over subtrees whose heights differ by at most 2, rotated back into AVL balance.
+# local
+def acr_quic__ck_balance(l: AcrQuic__ChunkTree, k: int, v: str, r: AcrQuic__ChunkTree) -> AcrQuic__ChunkTree:
+    hl = acr_quic__ck_height(l)
+    hr = acr_quic__ck_height(r)
+    if (hl > al_wrap((hr + 1))):
+        match l:
+            case AcrQuic__CkNode(ll, lk, lv, lr, _, _):
+                if (acr_quic__ck_height(ll) >= acr_quic__ck_height(lr)):
+                    return acr_quic__ck_node(ll, lk, lv, acr_quic__ck_node(lr, k, v, r))
+                else:
+                    match lr:
+                        case AcrQuic__CkNode(ml, mk, mv, mr, _, _):
+                            return acr_quic__ck_node(acr_quic__ck_node(ll, lk, lv, ml), mk, mv, acr_quic__ck_node(mr, k, v, r))
+                        case _:
+                            return acr_quic__ck_node(l, k, v, r)
+            case _:
+                return acr_quic__ck_node(l, k, v, r)
+    elif (hr > al_wrap((hl + 1))):
+        match r:
+            case AcrQuic__CkNode(rl, rk, rv, rr, _, _):
+                if (acr_quic__ck_height(rr) >= acr_quic__ck_height(rl)):
+                    return acr_quic__ck_node(acr_quic__ck_node(l, k, v, rl), rk, rv, rr)
+                else:
+                    match rl:
+                        case AcrQuic__CkNode(ml, mk, mv, mr, _, _):
+                            return acr_quic__ck_node(acr_quic__ck_node(l, k, v, ml), mk, mv, acr_quic__ck_node(mr, rk, rv, rr))
+                        case _:
+                            return acr_quic__ck_node(l, k, v, r)
+            case _:
+                return acr_quic__ck_node(l, k, v, r)
     else:
-        acc1 = (cons(cons(a, al_sub(d, 0, al_wrap((k - a)))), acc) if (a < k) else acc)
-        if (b > e):
-            return cons(cons(e, al_sub(d, al_wrap((e - a)), al_len(d))), acc1)
+        return acr_quic__ck_node(l, k, v, r)
+
+# Insert the chunk v starting at k (replacing a chunk with an equal start).
+# local
+def acr_quic__ck_put(ck: AcrQuic__ChunkTree, k: int, v: str) -> AcrQuic__ChunkTree:
+    match ck:
+        case AcrQuic__CkNode(l, k0, v0, r, _, _):
+            if (k < k0):
+                return acr_quic__ck_balance(acr_quic__ck_put(l, k, v), k0, v0, r)
+            elif (k > k0):
+                return acr_quic__ck_balance(l, k0, v0, acr_quic__ck_put(r, k, v))
+            else:
+                return acr_quic__ck_node(l, k, v, r)
+        case _:
+            return acr_quic__ck_node(AcrQuic__CkTip(), k, v, AcrQuic__CkTip())
+
+# Lowest chunk as (start . data), or nil when the tree is empty.
+# local
+def acr_quic__ck_min(ck: AcrQuic__ChunkTree) -> tuple[int, str] | None:
+    match ck:
+        case AcrQuic__CkNode(l, k, v, _, _, _):
+            if al_num_eq(acr_quic__ck_count(l), 0):
+                return cons(k, v)
+            else:
+                return acr_quic__ck_min(l)
+        case _:
+            return None
+
+# Tree without its lowest chunk.
+# local
+def acr_quic__ck_drop_min(ck: AcrQuic__ChunkTree) -> AcrQuic__ChunkTree:
+    match ck:
+        case AcrQuic__CkNode(l, k, v, r, _, _):
+            if al_num_eq(acr_quic__ck_count(l), 0):
+                return r
+            else:
+                return acr_quic__ck_balance(acr_quic__ck_drop_min(l), k, v, r)
+        case _:
+            return ck
+
+# Chunk with the greatest start at or below x as (start . data), else best.
+# local
+def acr_quic__ck_floor(ck: AcrQuic__ChunkTree, x: int, best: tuple[int, str] | None) -> tuple[int, str] | None:
+    match ck:
+        case AcrQuic__CkNode(l, k, v, r, _, _):
+            if al_num_eq(k, x):
+                return cons(k, v)
+            elif (k < x):
+                return acr_quic__ck_floor(r, x, cons(k, v))
+            else:
+                return acr_quic__ck_floor(l, x, best)
+        case _:
+            return best
+
+# Chunks starting in [lo, hi) as (start . data) in ascending start order, prepended to acc.
+# local
+def acr_quic__ck_range(ck: AcrQuic__ChunkTree, lo: int, hi: int, acc: list[tuple[int, str]]) -> list[tuple[int, str]]:
+    match ck:
+        case AcrQuic__CkNode(l, k, v, r, _, _):
+            acc1 = (acr_quic__ck_range(r, lo, hi, acc) if (al_wrap((k + 1)) < hi) else acc)
+            acc2 = (cons(cons(k, v), acc1) if ((k >= lo) and (k < hi)) else acc1)
+            if (k > lo):
+                return acr_quic__ck_range(l, lo, hi, acc2)
+            else:
+                return acc2
+        case _:
+            return acc
+
+# Total bytes buffered in a chunk tree.
+# local
+def acr_quic__ck_bytes(ck: AcrQuic__ChunkTree) -> int:
+    match ck:
+        case AcrQuic__CkNode(l, _, v, r, _, _):
+            return al_wrap((al_len(v) + al_wrap((acr_quic__ck_bytes(l) + acr_quic__ck_bytes(r)))))
+        case _:
+            return 0
+
+# Maximal sub-ranges of d (placed at off, ending at end) that the ascending buffered chunks cs leave
+# uncovered from a onward, prepended to acc.
+# local
+def acr_quic__gap_pieces(d: str, off: int, end: int, a: int, cs: list[tuple[int, str]], acc: list[tuple[int, str]]) -> list[tuple[int, str]]:
+    if (cs is None):
+        if (a < end):
+            return cons(cons(a, al_sub(d, al_wrap((a - off)), al_wrap((end - off)))), acc)
         else:
-            return acc1
+            return acc
+    else:
+        k = head(head(cs))
+        acc1 = (cons(cons(a, al_sub(d, al_wrap((a - off)), al_wrap((k - off)))), acc) if (a < k) else acc)
+        return acr_quic__gap_pieces(d, off, end, acr_quic__imax(a, al_wrap((k + al_len(tail(head(cs)))))), tail(cs), acc1)
 
-# Cut every pending piece by the buffered range [k, e).
+# Pieces of d at off that no buffered chunk covers yet. Only the chunk starting at or below off and the
+# chunks starting inside the frame can overlap it, so this costs O(log n) plus the overlapped chunks.
 # local
-def acr_quic__cut_all(ps: list[tuple[int, str]], k: int, e: int, acc: list[tuple[int, str]]) -> list[tuple[int, str]]:
+def acr_quic__uncovered_pieces(ck: AcrQuic__ChunkTree, off: int, d: str) -> list[tuple[int, str]]:
+    end = al_wrap((off + al_len(d)))
+    p = acr_quic__ck_floor(ck, off, None)
+    a = (off if (p is None) else acr_quic__imax(off, al_wrap((head(p) + al_len(tail(p))))))
+    return acr_quic__gap_pieces(d, off, end, a, acr_quic__ck_range(ck, al_wrap((off + 1)), end, None), None)
+
+# Store disjoint pieces in the chunk tree.
+# local
+def acr_quic__put_pieces(ck: AcrQuic__ChunkTree, ps: list[tuple[int, str]]) -> AcrQuic__ChunkTree:
     if (ps is None):
-        return acc
+        return ck
     else:
-        return acr_quic__cut_all(tail(ps), k, e, acr_quic__cut_piece(head(head(ps)), tail(head(ps)), k, e, acc))
+        return acr_quic__put_pieces(acr_quic__ck_put(ck, head(head(ps)), tail(head(ps))), tail(ps))
 
-# Remove every already-buffered byte from the pieces so stored chunks never overlap.
-# local
-def acr_quic__trim_pieces(ks: list[int], chunks: dict[int, str], ps: list[tuple[int, str]]) -> list[tuple[int, str]]:
-    if ((ks is None) or (ps is None)):
-        return ps
-    else:
-        return acr_quic__trim_pieces(tail(ks), chunks, acr_quic__cut_all(ps, head(ks), al_wrap((head(ks) + al_len(chunks.get(head(ks))))), None))
-
-# Store disjoint pieces in the chunk map.
-# local
-def acr_quic__put_pieces(chunks: dict[int, str], ps: list[tuple[int, str]]) -> dict[int, str]:
-    if (ps is None):
-        return chunks
-    else:
-        return acr_quic__put_pieces(map_put(chunks, head(head(ps)), tail(head(ps))), tail(ps))
-
-# Drop buffered chunks that start below end (newly covered by contiguous data), returning
+# Drop buffered chunks that start below end (newly covered by contiguous data), lowest first, returning
 # (chunks . tail) where tail is the part of the one chunk that may straddle end.
 # local
-def acr_quic__absorb(ks: list[int], chunks: dict[int, str], end: int, tail_2: str) -> tuple[dict[int, str], str]:
-    if (ks is None):
-        return cons(chunks, tail_2)
+def acr_quic__absorb(ck: AcrQuic__ChunkTree, end: int, tail_2: str) -> tuple[AcrQuic__ChunkTree, str]:
+    m = acr_quic__ck_min(ck)
+    if (m is None):
+        return cons(ck, tail_2)
     else:
-        k = head(ks)
+        k = head(m)
+        x = tail(m)
         if (k >= end):
-            return acr_quic__absorb(tail(ks), chunks, end, tail_2)
+            return cons(ck, tail_2)
         else:
-            x = chunks.get(k)
-            e = al_wrap((k + al_len(x)))
-            return acr_quic__absorb(tail(ks), map_del(chunks, k), end, (al_sub(x, al_wrap((end - k)), al_len(x)) if (e > end) else tail_2))
+            return acr_quic__absorb(acr_quic__ck_drop_min(ck), end, (al_sub(x, al_wrap((end - k)), al_len(x)) if (al_wrap((k + al_len(x))) > end) else tail_2))
 
-# Pull buffered chunks that start exactly at the contiguous offset rxo (chunks are disjoint).
+# Pull buffered chunks that start exactly at the contiguous offset rxo (chunks are disjoint and above rxo).
 # local
-def acr_quic__reasm_drain(chunks: dict[int, str], rxo: int, acc: list[str]) -> AcrQuic__RxIns:
-    if (not (rxo in chunks)):
-        return acr_quic__make_rxins(chunks, rxo, reverse(acc), True)
+def acr_quic__reasm_drain(ck: AcrQuic__ChunkTree, rxo: int, acc: list[str]) -> AcrQuic__RxIns:
+    m = acr_quic__ck_min(ck)
+    if (m is None):
+        return acr_quic__make_rxins(ck, rxo, reverse(acc), True)
+    elif (not al_num_eq(head(m), rxo)):
+        return acr_quic__make_rxins(ck, rxo, reverse(acc), True)
     else:
-        d = chunks.get(rxo)
-        return acr_quic__reasm_drain(map_del(chunks, rxo), al_wrap((rxo + al_len(d))), cons(d, acc))
+        return acr_quic__reasm_drain(acr_quic__ck_drop_min(ck), al_wrap((rxo + al_len(tail(m)))), cons(tail(m), acc))
 
 # Insert data at off into a reassembly buffer whose contiguous prefix ends at rxo. Overlaps are
 # trimmed on insert so buffered bytes never exceed the receive window, and at most cap chunks are
 # held (ok nil when an insert would exceed it); empty data is a no-op so it never replaces a
-# buffered chunk or spends the chunk cap.
+# buffered chunk or spends the chunk cap. The ordered chunk tree keeps every frame, duplicates
+# included, at O(log n) plus the chunks it overlaps, never a pass over every buffered chunk.
 # local
-def acr_quic__reasm_insert(chunks: dict[int, str], rxo: int, off: int, d: str, cap: int) -> AcrQuic__RxIns:
+def acr_quic__reasm_insert(chunks: AcrQuic__ChunkTree, rxo: int, off: int, d: str, cap: int) -> AcrQuic__RxIns:
     end = al_wrap((off + al_len(d)))
     if (al_num_eq(al_len(d), 0) or (end <= rxo)):
         return acr_quic__make_rxins(chunks, rxo, None, True)
     elif (off <= rxo):
         head_2 = al_sub(d, al_wrap((rxo - off)), al_len(d))
-        ab = (
-            cons(chunks, "")
-            if al_num_eq(al_len(chunks), 0)
-            else acr_quic__absorb(map_keys(chunks), chunks, end, "")
-        )
+        ab = acr_quic__absorb(chunks, end, "")
         first = ([head_2] if al_num_eq(al_len(tail(ab)), 0) else [tail(ab), head_2])
         return acr_quic__reasm_drain(head(ab), al_wrap((end + al_len(tail(ab)))), first)
     else:
-        ps = acr_quic__trim_pieces(map_keys(chunks), chunks, [cons(off, d)])
+        ps = acr_quic__uncovered_pieces(chunks, off, d)
         if (ps is None):
             return acr_quic__make_rxins(chunks, rxo, None, True)
-        elif (al_wrap((al_len(chunks) + al_len(ps))) > cap):
+        elif (al_wrap((acr_quic__ck_count(chunks) + al_len(ps))) > cap):
             return acr_quic__make_rxins(chunks, rxo, None, None)
         else:
             return acr_quic__make_rxins(acr_quic__put_pieces(chunks, ps), rxo, None, True)
@@ -2751,7 +2900,7 @@ def acr_quic__on_reset(c: AcrQuic__QConn, sid: int, code: int, final: int) -> Ac
                     ),
                     0
                 ),
-                {}
+                AcrQuic__CkTip()
             )
             c1 = acr_quic__qconn_with_flow(acr_quic__put_stream(c, st2), acr_quic__qflow_with_rx_data(fl, rxd))
             c2 = acr_quic__consume_credit(c1, st2, acr_quic__imax(0, al_wrap((final - acr_quic__qstream_rx_read(st)))))
@@ -3089,14 +3238,6 @@ def acr_quic__on_dgram(c: AcrQuic__QConn, d: str, ip: str, port: int, now: int) 
         else:
             return c1
 
-# Total bytes buffered in a reassembly chunk map.
-# local
-def acr_quic__map_bytes(m: dict[int, str], ks: list[int], acc: int) -> int:
-    if (ks is None):
-        return acc
-    else:
-        return acr_quic__map_bytes(m, tail(ks), al_wrap((acc + al_len(m.get(head(ks))))))
-
 # Sum (buffered-bytes chunk-count contiguous-offset) over the streams in ks.
 # local
 def acr_quic__stream_totals(c: AcrQuic__QConn, ks: list[int], b: int, n: int, off: int) -> list[int]:
@@ -3105,7 +3246,7 @@ def acr_quic__stream_totals(c: AcrQuic__QConn, ks: list[int], b: int, n: int, of
     else:
         st = acr_quic__qconn_streams(c).get(head(ks))
         ch = acr_quic__qstream_rx_chunks(st)
-        return acr_quic__stream_totals(c, tail(ks), al_wrap((b + acr_quic__map_bytes(ch, map_keys(ch), 0))), al_wrap((n + al_len(ch))), al_wrap((off + acr_quic__qstream_rx_off(st))))
+        return acr_quic__stream_totals(c, tail(ks), al_wrap((b + acr_quic__ck_bytes(ch))), al_wrap((n + acr_quic__ck_count(ch))), al_wrap((off + acr_quic__qstream_rx_off(st))))
 
 # Test hook: process frames as the payload of one packet in space i of a fresh connection (space 2
 # starts established) and report (err-code close-space streams rx-data buffered-bytes chunks
@@ -3123,8 +3264,8 @@ def acr_quic__quic_debug_frames(cfg: AcrQuic__QuicConfig, client: bool, i: int, 
         acr_quic__close_space(c),
         al_len(acr_quic__qconn_streams(c)),
         acr_quic__qflow_rx_data(acr_quic__qconn_flow(c)),
-        al_wrap((nth(0, tot) + acr_quic__map_bytes(cr, map_keys(cr), 0))),
-        al_wrap((nth(1, tot) + al_len(cr))),
+        al_wrap((nth(0, tot) + acr_quic__ck_bytes(cr))),
+        al_wrap((nth(1, tot) + acr_quic__ck_count(cr))),
         al_wrap((nth(2, tot) + acr_quic__qspace_crypto_rx_off(sp))),
         al_len(acr_quic__qconn_new_streams(c)),
         al_len(acr_quic__qspace_pending(acr_quic__qconn_sp2(c)))
