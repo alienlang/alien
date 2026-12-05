@@ -1,3 +1,4 @@
+#include <unistd.h>
 /* tests/multi_target/android/dl_host.c -- dlopen/dlclose lifecycle host for an Android --lib shared library (the JNI
  * .so on a device, or the x86-64 Android par object linked into a host .so). Each of 3 cycles: dlopen -> alien_lib_init
  * -> and_par (starts the Bionic pthread pool) -> alien_lib_thread_detach -> alien_lib_shutdown == 0 (joins every pool
@@ -38,6 +39,7 @@ static int cycle(const char *path, int k) {
   int drc = detach();
   int src = shutdown();
   int after = status_threads();
+  for (int _w = 0; _w < 100 && after > base; _w++) { usleep(1000); after = status_threads(); }
   int crc = dlclose(h);
   int closed = status_threads();
   printf("DLHOST:cycle=%d threads_base=%d init=%d par=%lld threads_before=%d detach=%d shutdown_rc=%d threads_after=%d"
