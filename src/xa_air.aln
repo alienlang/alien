@@ -465,19 +465,18 @@
 (def xa-tgt-cap-deny-android () -> int
   (fxor (xa-air-cap-bit "exec") (fxor (xa-air-cap-bit "actors") (xa-air-cap-bit "jit"))))
 
-;; Return the browser wasm32-unknown-unknown denied capability bitmask (!fs-ro | !fs-rw | !net | !exec | !actors | !jit).
+;; Reject capabilities without a runtime implementation on browser wasm32.
 (def xa-tgt-cap-deny-wasm-unknown () -> int
-  (fxor (xa-air-cap-bit "fs-ro")
-    (fxor (xa-air-cap-bit "fs-rw")
-      (fxor (xa-air-cap-bit "net")
-        (fxor (xa-air-cap-bit "exec")
-          (fxor (xa-air-cap-bit "actors") (xa-air-cap-bit "jit")))))))
+  (fxor (xa-air-cap-bit "try")
+    (fxor (xa-air-cap-bit "fs-ro")
+      (fxor (xa-air-cap-bit "fs-rw")
+        (fxor (xa-air-cap-bit "net")
+          (fxor (xa-air-cap-bit "exec")
+            (fxor (xa-air-cap-bit "actors") (xa-air-cap-bit "jit"))))))))
 
-;; Return the wasm32-wasi denied capability bitmask (!net | !exec | !actors | !jit).
+;; WASI implements stdio and clocks but not filesystem access or xa-try, so use the same deny mask.
 (def xa-tgt-cap-deny-wasm-wasi () -> int
-  (fxor (xa-air-cap-bit "net")
-    (fxor (xa-air-cap-bit "exec")
-      (fxor (xa-air-cap-bit "actors") (xa-air-cap-bit "jit")))))
+  (xa-tgt-cap-deny-wasm-unknown))
 
 ;; Lookup canonical target descriptor (name isa os obj-fmt sym-pfx macho-plat caps-deny impl-chain) or nil.
 (def xa-tgt-lookup (raw-name)
