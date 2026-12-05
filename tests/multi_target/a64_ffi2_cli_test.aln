@@ -751,14 +751,26 @@
 ;; Group 8b: Linux-portable SwiftPM package generation for the ExactMarkdown C export.
 ;; ------------------------------------------------------------------------------------------------
 
-;; Check that dry-run writes a prefixed ExactMarkdown package with separate Swift and Clang module names.
+;; Reject malformed versions or colliding names before writing build or package artifacts.
+(def- check-swift-package-rejections (st (argv (list str)) (out str) (pkg str) cases) (!io !fs-ro !exec)
+  (if (null cases)
+    st
+    (let* ((case (car cases))
+           (r (run (append argv (cdr case))))
+           (next (chk st (and (fx= (at r 0) 2) (s/contains (at r 2) (cat "error: " (car case)))
+                              (not (sh/exists-p out)) (not (sh/exists-p pkg)))
+                     (cat "SwiftPM rejects " (str (cdr case)) " before emitting artifacts"))))
+      (check-swift-package-rejections next argv out pkg (cdr cases)))))
+
+;; Check that dry-run writes an ExactMarkdown package with separate Swift and Clang modules.
 (def- run-swift-package-group (st (bin-dir str) (tdir str)) (!io !fs !exec !try)
   (let* ((out (pj tdir "xcf_exact"))
          (pkg (pj tdir "swift_exact"))
-         (r (run (list (pj bin-dir "alien-run") "--lib-dir" "lib" "tools/scripts/build-xcframework.aln"
-                       "--alien" (pj bin-dir "alien") "--file" "tests/multi_target/exact_markdown_poc/exact_md.aln"
-                       "--name" "ExactMarkdown" "--swift-module" "ExactMarkdownKit" "--lib-prefix" "exact_"
-                       "--out" out "--dry-run" "--emit-swift-package" pkg)))
+         (argv (list (pj bin-dir "alien-run") "--lib-dir" "lib" "tools/scripts/build-xcframework.aln"
+                     "--alien" (pj bin-dir "alien") "--file" "tests/multi_target/exact_markdown_poc/exact_md.aln"
+                     "--swift-module" "ExactMarkdownKit" "--lib-prefix" "exact_" "--dry-run"))
+         (r (run (append argv (list "--name" "ExactMarkdown" "--out" out "--emit-swift-package" pkg
+                                    "--minos-macos" "15.1" "--minos-ios" "18.2"))))
          (manifest (slurp (pj pkg "Package.swift")))
          (runtime (slurp (pj pkg "Sources/ExactMarkdownKitSwift/ExactMarkdownKitRuntime.swift")))
          (suite (slurp (pj pkg "Tests/ExactMarkdownKitSwiftTests/ExactMarkdownKitSwiftTests.swift")))
@@ -770,19 +782,40 @@
                             (not (sh/dir-p (pj pkg "ExactMarkdown.xcframework"))))
                    (cat "ExactMarkdown SwiftPM dry-run never calls xcodebuild"
                         (if (ok-p r) "" (cat ": " (s/trim (combined-out r)))))))
-         (st2 (chk st1 (all-subs manifest (list "// swift-tools-version: 5.9" ".macOS(.v14), .iOS(.v17)"
+         (st2 (chk st1 (all-subs manifest (list "// swift-tools-version: 5.9" ".macOS(\"15.1\"), .iOS(\"18.2\")"
                                                ".binaryTarget(name: \"ExactMarkdown\", path: \"ExactMarkdown.xcframework\")"
                                                ".target(name: \"ExactMarkdownKitSwift\", dependencies: [\"ExactMarkdown\"])"
                                                ".testTarget(name: \"ExactMarkdownKitSwiftTests\", dependencies: [\"ExactMarkdownKitSwift\"])"))
-                   "SwiftPM manifest declares the binary, wrapper and test targets"))
+                   "SwiftPM manifest declares macOS 15.1 and iOS 18.2 and the binary, wrapper and test targets"))
          (st3 (chk st2 (and (all-subs runtime (list "import `ExactMarkdown`" "exact_alien_abi_version()" "exact_alien_lib_init()"
                                                     "exact_alien_lib_shutdown()" "exact_alien_lib_thread_detach()" "exact_alien_last_error()"))
-                             (all-subs suite (list "import ExactMarkdownKitSwift" "XCTAssertNil" "ExactMarkdownKitRuntime.abiVersion"))
                              (all-subs header (list "exact_alien_lib_init(void)" "exact_md_style_wire(")))
-                   "SwiftPM sources use the prefixed lifecycle without renaming the ExactMarkdown export")))
-    (chk st3 (and (all-subs modulemap (list "module ExactMarkdown" "header \"ExactMarkdown.h\""))
-                  (all-subs plist (list "AvailableLibraries" "macos-arm64" "ios-arm64" "ios-arm64-simulator" "SupportedPlatformVariant")))
-         "SwiftPM dry-run emits a matching Clang modulemap and three-slice Info.plist preview")))
+                   "SwiftPM sources use the prefixed lifecycle without renaming the ExactMarkdown export"))
+         (st4 (chk st3 (and (all-subs suite (list "import ExactMarkdownKitSwift"
+                                                 "XCTAssertGreaterThan(ExactMarkdownKitRuntime.abiVersion, 0)"
+                                                 "ExactMarkdownKitRuntime.initialize() == 0"
+                                                 "XCTAssertNil(ExactMarkdownKitRuntime.lastError())"
+                                                 "XCTAssertEqual(ExactMarkdownKitRuntime.detachCurrentThread(), 0)"))
+                             (not (s/contains suite "ExactMarkdownKitRuntime.shutdown(")))
+                   "SwiftPM lifecycle test leaves the runtime usable by other XCTest cases"))
+         (st5 (chk st4 (and (all-subs modulemap (list "module ExactMarkdown" "header \"ExactMarkdown.h\""))
+                             (all-subs plist (list "AvailableLibraries" "macos-arm64" "ios-arm64" "ios-arm64-simulator" "SupportedPlatformVariant")))
+                   "SwiftPM dry-run emits a matching Clang modulemap and three-slice Info.plist preview"))
+         (bad-out (pj tdir "xcf_invalid"))
+         (bad-pkg (pj tdir "swift_invalid"))
+         (bad-argv (append argv (list "--out" bad-out "--emit-swift-package" bad-pkg))))
+    (check-swift-package-rejections st5 bad-argv bad-out bad-pkg
+      (list (list "--minos-macos must be a version" "--name" "ExactMarkdown" "--minos-macos" "")
+            (list "--minos-macos must be a version" "--name" "ExactMarkdown" "--minos-macos" "15..1")
+            (list "--minos-macos must be a version" "--name" "ExactMarkdown" "--minos-macos" "15.1\"\n")
+            (list "--minos-ios must be a version" "--name" "ExactMarkdown" "--minos-ios" ".18")
+            (list "--minos-ios must be a version" "--name" "ExactMarkdown" "--minos-ios" "18.")
+            (list "--minos-ios must be a version" "--name" "ExactMarkdown" "--minos-ios" "18.2.0.1")
+            (list "--name Swift collides" "--name" "Swift")
+            (list "--name XCTest collides" "--name" "XCTest")
+            (list "--name _ collides" "--name" "_")
+            (list "--name ExactMarkdownKitSwift collides" "--name" "ExactMarkdownKitSwift")
+            (list "--name ExactMarkdownKitSwiftTests collides" "--name" "ExactMarkdownKitSwiftTests")))))
 
 ;; ------------------------------------------------------------------------------------------------
 ;; Group 9: standalone export-c / ffi-callback TC anchor (R4 #1, #4): C callers that keep their own values in every
