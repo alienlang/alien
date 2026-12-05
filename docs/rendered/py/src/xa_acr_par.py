@@ -903,7 +903,13 @@ def xa_acr_par_abi_routines():
                                         ]
                                     ],
                                     [sym("call-void"), "rt_w1s_fut_weak_unreg", sym("cell")],
-                                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("cell")], 8, 4096],
+                                    [
+                                        sym("store"),
+                                        sym("i64"),
+                                        [sym("i64->ptr"), sym("cell")],
+                                        8,
+                                        [sym("if"), [sym("=="), [sym("arch-id")], 1], 16384, 4096]
+                                    ],
                                     [sym("store"), sym("i64"), [sym("i64->ptr"), sym("cell")], 16, 0],
                                     [sym("call-void"), "rt_w2p_msg_free", sym("cell")],
                                     [
@@ -919,7 +925,13 @@ def xa_acr_par_abi_routines():
                             ],
                             [
                                 sym("progn"),
-                                [sym("store"), sym("i64"), [sym("i64->ptr"), sym("cell")], 8, 4096],
+                                [
+                                    sym("store"),
+                                    sym("i64"),
+                                    [sym("i64->ptr"), sym("cell")],
+                                    8,
+                                    [sym("if"), [sym("=="), [sym("arch-id")], 1], 16384, 4096]
+                                ],
                                 [sym("store"), sym("i64"), [sym("i64->ptr"), sym("cell")], 16, 0],
                                 [sym("call-void"), "rt_w2p_msg_free", sym("cell")]
                             ]

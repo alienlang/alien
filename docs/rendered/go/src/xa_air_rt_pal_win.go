@@ -1912,16 +1912,13 @@ func xaAirRtPalWinRoutines() any {
 						alSym("if"),
 						[]any{alSym(">"), alSym("timeout_ns"), 0},
 						[]any{
-							alSym("progn"),
+							alSym("if"),
+							[]any{alSym(">"), alSym("timeout_ns"), 4294967294000000},
+							[]any{alSym("set!"), alSym("tms"), 4294967294},
 							[]any{
 								alSym("set!"),
 								alSym("tms"),
 								[]any{alSym("sdiv"), []any{alSym("+"), alSym("timeout_ns"), 999999}, 1000000},
-							},
-							[]any{
-								alSym("if"),
-								[]any{alSym(">"), alSym("tms"), 4294967294},
-								[]any{alSym("set!"), alSym("tms"), 4294967294},
 							},
 						},
 					},
@@ -3655,7 +3652,20 @@ func xaAirRtPalWinRoutines() any {
 								[]any{
 									alSym("set!"),
 									alSym("tns"),
-									[]any{alSym("+"), []any{alSym("*"), alSym("sec"), 1000000000}, alSym("nsec")},
+									[]any{
+										alSym("if"),
+										[]any{
+											alSym("or"),
+											[]any{alSym(">"), alSym("sec"), 9223372036},
+											[]any{
+												alSym("and"),
+												[]any{alSym("=="), alSym("sec"), 9223372036},
+												[]any{alSym(">"), alSym("nsec"), 854775807},
+											},
+										},
+										9223372036854775807,
+										[]any{alSym("+"), []any{alSym("*"), alSym("sec"), 1000000000}, alSym("nsec")},
+									},
 								},
 							},
 						},

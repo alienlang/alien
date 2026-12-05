@@ -374,7 +374,7 @@
                       (store-rel i64 (i64->ptr (- (val->i64 fval) 5)) 16 cell)
                       (ret fval)))
                   (call-void "rt_w1s_fut_weak_unreg" cell)
-                  (store i64 (i64->ptr cell) 8 4096)
+                  (store i64 (i64->ptr cell) 8 (if (== (arch-id) 1) 16384 4096))
                   (store i64 (i64->ptr cell) 16 0)
                   (call-void "rt_w2p_msg_free" cell)
                   (if (== sp_rc -2)
@@ -382,7 +382,7 @@
                       (call-void "rt_fatal_str" (data "acr_d_par_msg_xfer_cell"))
                       (ret (nil))))))
               (progn
-                (store i64 (i64->ptr cell) 8 4096)
+                (store i64 (i64->ptr cell) 8 (if (== (arch-id) 1) 16384 4096))
                 (store i64 (i64->ptr cell) 16 0)
                 (call-void "rt_w2p_msg_free" cell)))
             ;; Soft capacity/weak-reg fallback: lazy future evaluated on force
