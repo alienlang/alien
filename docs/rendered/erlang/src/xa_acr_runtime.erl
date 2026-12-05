@@ -4114,73 +4114,138 @@ xa_acr_rt_sched_routines() ->
                                 while,
                                 ['<', i, nw],
                                 [
-                                    'let*',
+                                    impl,
                                     [
-                                        [w, i64, ['+', warr, ['*', i, 192]]],
-                                        [map_sz, i64, ['if', ['==', slab_en, 0], 2097152, 2228224]],
-                                        [stk, i64, [sys, mmap, 0, map_sz, 3, 34, -1, 0]]
-                                    ],
-                                    [
-                                        'if',
-                                        ['or', ['<=', stk, 0], ['u>', stk, -4096]],
-                                        [
-                                            progn,
-                                            ['call-void', "rt_spin_unlock", slk],
-                                            ['call-void', "rt_fatal_str", [data, "acr_d_msg_sched_err"]],
-                                            [ret]
-                                        ]
-                                    ],
-                                    [
-                                        'if',
-                                        ['<', [sys, mprotect, stk, 4096, 0], 0],
-                                        [
-                                            progn,
-                                            ['sys-void', munmap, stk, map_sz],
-                                            ['call-void', "rt_spin_unlock", slk],
-                                            ['call-void', "rt_fatal_str", [data, "acr_d_msg_sched_err"]],
-                                            [ret]
-                                        ]
-                                    ],
-                                    [
-                                        'let',
-                                        [[tc, i64, [call, "rt_w2p_alloc_thread_tc", 0, 3, 0, ['+', stk, 131072], 0, 0, 0]]],
-                                        [
-                                            'if',
-                                            ['==', tc, 0],
-                                            [
-                                                progn,
-                                                ['sys-void', munmap, stk, map_sz],
-                                                ['call-void', "rt_spin_unlock", slk],
-                                                ['call-void', "rt_fatal_str", [data, "acr_d_msg_sched_err"]],
-                                                [ret]
-                                            ]
-                                        ],
-                                        ['if', ['!=', slab_en, 0], [store, i64, ['i64->ptr', tc], 124104, ['+', stk, 2097152]]],
-                                        [store, i64, ['i64->ptr', w], 72, i],
-                                        [store, i64, ['i64->ptr', w], 184, sim_seed],
-                                        [store, i64, ['i64->ptr', w], 48, tc],
-                                        [store, i64, ['i64->ptr', ['+', tc, 122880]], 0, 1125899906842624],
-                                        [store, i64, ['i64->ptr', ['+', tc, 122888]], 0, 0],
-                                        [store, i64, ['i64->ptr', ['+', tc, 122896]], 0, w],
+                                        apple,
                                         [
                                             'let',
                                             [
+                                                [w, i64, ['+', warr, ['*', i, 192]]],
+                                                [tc, i64, [call, "rt_w2p_alloc_thread_tc", 0, 3, 0, 0, 0, 0, 0]],
+                                                [tid_out, i64, ['ptr->i64', [alloca, 8]]]
+                                            ],
+                                            [
+                                                'if',
+                                                ['==', tc, 0],
                                                 [
-                                                    tid,
-                                                    i64,
-                                                    [call, "rt_clone_thread", ['sym-addr', "rt_acr_worker_entry"], w, ['+', stk, 2097136], tc]
+                                                    progn,
+                                                    ['call-void', "rt_spin_unlock", slk],
+                                                    ['call-void', "rt_fatal_str", [data, "acr_d_msg_sched_err"]],
+                                                    [ret]
                                                 ]
                                             ],
                                             [
                                                 'if',
-                                                ['<', tid, 0],
+                                                ['!=', slab_en, 0],
+                                                [
+                                                    'let',
+                                                    [[etc, i64, [sys, mmap, 0, 131072, 3, 34, -1, 0]]],
+                                                    [
+                                                        'if',
+                                                        ['or', ['<=', etc, 0], ['u>', etc, -4096]],
+                                                        [
+                                                            progn,
+                                                            ['sys-void', munmap, tc, 131072],
+                                                            ['call-void', "rt_spin_unlock", slk],
+                                                            ['call-void', "rt_fatal_str", [data, "acr_d_msg_sched_err"]],
+                                                            [ret]
+                                                        ]
+                                                    ],
+                                                    [store, i64, ['i64->ptr', tc], 124104, etc]
+                                                ]
+                                            ],
+                                            [store, i64, ['i64->ptr', w], 72, i],
+                                            [store, i64, ['i64->ptr', w], 184, sim_seed],
+                                            [store, i64, ['i64->ptr', w], 48, tc],
+                                            [store, i64, ['i64->ptr', ['+', tc, 122880]], 0, 1125899906842624],
+                                            [store, i64, ['i64->ptr', ['+', tc, 122888]], 0, 0],
+                                            [store, i64, ['i64->ptr', ['+', tc, 122896]], 0, w],
+                                            [
+                                                'if',
+                                                ['<', [call, "rt_pal_thread_spawn_tc", ['sym-addr', "rt_acr_worker_entry"], w, tc, tid_out], 0],
                                                 [
                                                     progn,
+                                                    ['if', ['!=', slab_en, 0], ['sys-void', munmap, [load, i64, ['i64->ptr', tc], 124104], 131072]],
                                                     ['sys-void', munmap, tc, 131072],
+                                                    ['call-void', "rt_spin_unlock", slk],
+                                                    ['call-void', "rt_fatal_str", [data, "acr_d_msg_sched_err"]],
+                                                    [ret]
+                                                ]
+                                            ]
+                                        ]
+                                    ],
+                                    [
+                                        portable,
+                                        [
+                                            'let*',
+                                            [
+                                                [w, i64, ['+', warr, ['*', i, 192]]],
+                                                [map_sz, i64, ['if', ['==', slab_en, 0], 2097152, 2228224]],
+                                                [stk, i64, [sys, mmap, 0, map_sz, 3, 34, -1, 0]]
+                                            ],
+                                            [
+                                                'if',
+                                                ['or', ['<=', stk, 0], ['u>', stk, -4096]],
+                                                [
+                                                    progn,
+                                                    ['call-void', "rt_spin_unlock", slk],
+                                                    ['call-void', "rt_fatal_str", [data, "acr_d_msg_sched_err"]],
+                                                    [ret]
+                                                ]
+                                            ],
+                                            [
+                                                'if',
+                                                ['<', [sys, mprotect, stk, 4096, 0], 0],
+                                                [
+                                                    progn,
                                                     ['sys-void', munmap, stk, map_sz],
                                                     ['call-void', "rt_spin_unlock", slk],
                                                     ['call-void', "rt_fatal_str", [data, "acr_d_msg_sched_err"]],
                                                     [ret]
+                                                ]
+                                            ],
+                                            [
+                                                'let',
+                                                [[tc, i64, [call, "rt_w2p_alloc_thread_tc", 0, 3, 0, ['+', stk, 131072], 0, 0, 0]]],
+                                                [
+                                                    'if',
+                                                    ['==', tc, 0],
+                                                    [
+                                                        progn,
+                                                        ['sys-void', munmap, stk, map_sz],
+                                                        ['call-void', "rt_spin_unlock", slk],
+                                                        ['call-void', "rt_fatal_str", [data, "acr_d_msg_sched_err"]],
+                                                        [ret]
+                                                    ]
+                                                ],
+                                                ['if', ['!=', slab_en, 0], [store, i64, ['i64->ptr', tc], 124104, ['+', stk, 2097152]]],
+                                                [store, i64, ['i64->ptr', w], 72, i],
+                                                [store, i64, ['i64->ptr', w], 184, sim_seed],
+                                                [store, i64, ['i64->ptr', w], 48, tc],
+                                                [store, i64, ['i64->ptr', ['+', tc, 122880]], 0, 1125899906842624],
+                                                [store, i64, ['i64->ptr', ['+', tc, 122888]], 0, 0],
+                                                [store, i64, ['i64->ptr', ['+', tc, 122896]], 0, w],
+                                                [
+                                                    'let',
+                                                    [
+                                                        [
+                                                            tid,
+                                                            i64,
+                                                            [call, "rt_clone_thread", ['sym-addr', "rt_acr_worker_entry"], w, ['+', stk, 2097136], tc]
+                                                        ]
+                                                    ],
+                                                    [
+                                                        'if',
+                                                        ['<', tid, 0],
+                                                        [
+                                                            progn,
+                                                            ['sys-void', munmap, tc, 131072],
+                                                            ['sys-void', munmap, stk, map_sz],
+                                                            ['call-void', "rt_spin_unlock", slk],
+                                                            ['call-void', "rt_fatal_str", [data, "acr_d_msg_sched_err"]],
+                                                            [ret]
+                                                        ]
+                                                    ]
                                                 ]
                                             ]
                                         ]

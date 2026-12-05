@@ -147,11 +147,17 @@ xa_acr_a64_strip_svc_apple(Ir, Acc) ->
                         Acc
                     )
                 );
-                false -> case ((al_car(Ir) =:= [movz, 8, 94, 0]) andalso
-                    al_pairp(al_cdr(Ir)) andalso
-                    (al_car(al_cdr(Ir)) =:= [svc, 0])) of
-                    true -> xa_acr_a64_strip_svc_apple(al_cdr(al_cdr(Ir)), al_cons([bl, "_exit"], Acc));
-                    false -> xa_acr_a64_strip_svc_apple(al_cdr(Ir), al_cons(al_car(Ir), Acc))
+                false -> case (al_car(Ir) =:= [lbl, "rt_acr_sys_mremap"]) of
+                    true -> xa_acr_a64_strip_svc_apple(
+                        xa_acr_a64_skip_to_ret(al_cdr(Ir)),
+                        [[ret] | [[movn, 0, 21, 0] | al_cons([lbl, "rt_acr_sys_mremap"], Acc)]]
+                    );
+                    false -> case ((al_car(Ir) =:= [movz, 8, 94, 0]) andalso
+                        al_pairp(al_cdr(Ir)) andalso
+                        (al_car(al_cdr(Ir)) =:= [svc, 0])) of
+                        true -> xa_acr_a64_strip_svc_apple(al_cdr(al_cdr(Ir)), al_cons([bl, "_exit"], Acc));
+                        false -> xa_acr_a64_strip_svc_apple(al_cdr(Ir), al_cons(al_car(Ir), Acc))
+                    end
                 end
             end
         end
