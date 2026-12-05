@@ -795,14 +795,14 @@
     (list "M11-ios-rejects-exec-via-effect-poly-sink" (list "--target" "aarch64-apple-ios" "--lib")
           "(def (sink !e) ((f (fn ((list str) str) any !e))) -> i64 0)\n(def use ((x i64)) -> i64 (sink sys-exec))\n(export-c \"alien_use\" use ((x i64)) -> i64)\n"
           "sys-exec requires capability exec")
-    (list "M11-static-elf-rejects-ffi-via-effect-poly-sink" nil
+    (list "M11-caps-io-rejects-ffi-via-effect-poly-sink" (list "--caps" "io")
           "(def (sink !e) ((f (fn (any i64) i64 !e))) -> i64 0)\n(def main () -> i64 (sink ffi-read-i64))\n"
           "ffi-read-i64 requires capability ffi")
-    (list "M11-static-elf-rejects-ffi-via-typed-callback" nil
+    (list "M11-caps-io-rejects-ffi-via-typed-callback" (list "--caps" "io")
           "(def drop-cb ((f (fn (any i64) i64 !ffi))) -> i64 0)\n(def main () -> i64 (drop-cb ffi-read-i64))\n"
           "ffi-read-i64 requires capability ffi")))
 
-;; Compile each denied-builtin case (an --out-obj object when the case has target flags, else a static ELF) and record
+;; Compile each denied-builtin case (an --out-obj object when the case has --target, else a static ELF) and record
 ;; one check per case: refused with the capability diagnostic, never an assembler error.
 (def h-deny-loop ((cases (list any)) (alien str) (tmp str) (st (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
   (if (null cases)
@@ -810,8 +810,10 @@
     (let* ((c (car cases))
            (src (cat tmp "/deny.aln"))
            (_w (write-file src (nth 2 c)))
-           (out (if (null (nth 1 c)) (list "--out-elf" (cat tmp "/deny_elf")) (list "--out-obj" (cat tmp "/deny.o"))))
-           (res (sys-exec (cons alien (append (nth 1 c) (append out (list "--file" src)))) ""))
+           (flags (nth 1 c))
+           (obj-p (and (not (null flags)) (equal (car flags) "--target")))
+           (out (if obj-p (list "--out-obj" (cat tmp "/deny.o")) (list "--out-elf" (cat tmp "/deny_elf"))))
+           (res (sys-exec (cons alien (append flags (append out (list "--file" src)))) ""))
            (ok (and (h-fail-with-p res (nth 3 c)) (not (h-fail-with-p res "Unknown")))))
       (if ok nil (print-err (cat "  " (nth 0 c) " rc=" (str (nth 0 res)) " err=" (nth 2 res))))
       (h-deny-loop (cdr cases) alien tmp (h-check st (nth 0 c) ok)))))
@@ -972,11 +974,11 @@
            (_wn (write-file nl-src "(def f ((x i64)) -> i64 x)\n(export-c \"nolib_f\" f ((x i64)) -> i64)\n"))
            (rnl (sys-exec (list alien "--target" "x86-64-linux" "--out-obj" (cat tmp "/h3_nolib.o") "--file" nl-src) ""))
            (st3 (h-check st2 "H3-standalone-export-c-defines-rt-lib-enter" (fx= (nth 0 rnl) 0)))
-           ;; M11: functions are pure by default, so declaring !ffi in a static ELF build is rejected up front.
+           ;; M11: functions are pure by default, so calling ffi-alloc-buf without !ffi (or under --caps none) is rejected up front.
            (sf-src (cat tmp "/m11_static_ffi.aln"))
-           (_wsf (write-file sf-src "(def f ((x i64)) -> i64 !ffi x)\n(def main () -> i64 (f 1))\n"))
-           (rsf (sys-exec (list alien "--out-elf" (cat tmp "/m11_static_ffi") "--file" sf-src) ""))
-           (st4a (h-check st3 "M11-static-elf-rejects-ffi-capability" (h-fail-with-p rsf "ffi")))
+           (_wsf (write-file sf-src "(def f ((x i64)) -> i64 !ffi (ffi-alloc-buf x))\n(def main () -> i64 !ffi (f 64))\n"))
+           (rsf (sys-exec (list alien "--out-elf" (cat tmp "/m11_static_ffi") "--caps" "none" "--file" sf-src) ""))
+           (st4a (h-check st3 "M11-caps-none-rejects-ffi-capability" (h-fail-with-p rsf "ffi")))
            (pfx-src (cat tmp "/pfx.aln"))
            (_wpf (write-file pfx-src "(def f ((x i64)) -> i64 x)\n(export-c \"pfx_f\" f ((x i64)) -> i64)\n"))
            (st4b (h-pfx-loop (h-pfx-cases) alien pfx-src tmp st4a))

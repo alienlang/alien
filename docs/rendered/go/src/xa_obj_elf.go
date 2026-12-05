@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 76 fns, 0 structs | 1 effectful]
+// [Alien pure view (go) | 78 fns, 0 structs | 1 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -105,6 +105,16 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	default:
 		return 0
+	}
+}
+func alSub(s any, i, j int64) any {
+	switch x := s.(type) {
+	case string:
+		return x[i:j]
+	case []any:
+		return x[i:j]
+	default:
+		return nil
 	}
 }
 func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
@@ -309,6 +319,15 @@ func xaObjSymSize(s any) any {
 // Return the symbol kind (func or obj) of a symbol definition record.
 func xaObjSymKind(s any) any {
 	return nth(4, s)
+}
+
+// Return the optional human-readable display name of a symbol definition record, falling back to its internal name.
+func xaObjSymDisplayName(s any) any {
+	if (xaListLen(s) >= 6) {
+		return nth(5, s)
+	} else {
+		return nth(0, s)
+	}
 }
 
 // Map a relocation target label to its object-file symbol name: numeric AIR block labels (catch-return handlers,
@@ -644,7 +663,7 @@ func xaObjElfEmitDefSyms(defs any, bind any, symAcc any, strSt any) any {
 		return alCons(symAcc, strSt)
 	} else {
 		d := alHead(defs)
-		nm := xaObjSymName(d)
+		nm := func() any { if (bind == 0) { return xaObjSymDisplayName(d) }; return xaObjSymName(d) }()
 		shndx := xaObjElfSecShndx(xaObjSymSec(d))
 		off := xaObjSymOff(d)
 		sz := xaObjSymSize(d)
@@ -896,16 +915,27 @@ func xaObjElfPushShdr(shName any, shType any, shFlags any, shAddr any, shOff any
 	return xaObjElfPushU64(shEntsz, __th_10)
 }
 
-// Filter out local-defs whose names are already exported in global-defs so .symtab has no duplicate LOCAL+GLOBAL entries.
+// Return true if symbol name nm is a private assembler label (.L*) that should be omitted from .symtab
+// (keeping .Lxa_blk_* catch-return block symbols visible).
+func xaObjElfPrivateLblP(nm any) any {
+	return ((alLen(nm) >= 2) &&
+		(alAt(nm, 0) == 46) &&
+		(alAt(nm, 1) == 76) &&
+		(!((alLen(nm) >= 9) && alEqual(alSub(nm, 0, 9), ".Lxa_blk_"))))
+}
+
+// Filter out local-defs whose internal names are already exported in global-defs, plus private .L* labels,
+// so .symtab has no duplicate LOCAL+GLOBAL entries or trampoline label bloat.
 func xaObjElfFilterLocals(defs any, gseen any, acc any) any {
 	if (defs == nil) {
 		return reverse(acc)
 	} else {
 		d := alHead(defs)
+		nm := xaObjSymName(d)
 		return xaObjElfFilterLocals(
 			alTail(defs),
 			gseen,
-			func() any { if alHas(gseen, xaObjSymName(d)) { return acc }; return alCons(d, acc) }(),
+			func() any { if (alHas(gseen, nm) || alTruthy(xaObjElfPrivateLblP(nm))) { return acc }; return alCons(d, acc) }(),
 		)
 	}
 }

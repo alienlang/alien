@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 1142 fns, 0 structs | 77 effectful]
+// [Alien pure view (js) | 1145 fns, 0 structs | 79 effectful]
 // effects: sys-exec=5, spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -800,7 +800,58 @@ function xalImpureOpP(sym_2) {
                                                                                                                                                                       al_equal(s, "ffi-read-cstr") ||
                                                                                                                                                                       (
                                                                                                                                                                         al_equal(s, "ffi-read-i64") ||
-                                                                                                                                                                        (al_equal(s, "ffi-write-i64") || (al_equal(s, "ffi-read-f64") || al_equal(s, "ffi-write-f64")))
+                                                                                                                                                                        (
+                                                                                                                                                                          al_equal(s, "ffi-write-i64") ||
+                                                                                                                                                                          (
+                                                                                                                                                                            al_equal(s, "ffi-read-f64") ||
+                                                                                                                                                                            (
+                                                                                                                                                                              al_equal(s, "ffi-write-f64") ||
+                                                                                                                                                                              (
+                                                                                                                                                                                al_equal(s, "ffi-read-u8") ||
+                                                                                                                                                                                (
+                                                                                                                                                                                  al_equal(s, "ffi-write-u8") ||
+                                                                                                                                                                                  (
+                                                                                                                                                                                    al_equal(s, "ffi-memcpy") ||
+                                                                                                                                                                                    (
+                                                                                                                                                                                      al_equal(s, "ffi-memset") ||
+                                                                                                                                                                                      (
+                                                                                                                                                                                        al_equal(s, "ffi-read-f64-vec") ||
+                                                                                                                                                                                        (
+                                                                                                                                                                                          al_equal(s, "ffi-read-f64-vec-into!") ||
+                                                                                                                                                                                          (
+                                                                                                                                                                                            al_equal(s, "ffi-write-f64-vec") ||
+                                                                                                                                                                                            (
+                                                                                                                                                                                              al_equal(s, "ffi-read-i64-vec") ||
+                                                                                                                                                                                              (
+                                                                                                                                                                                                al_equal(s, "ffi-write-i64-vec") ||
+                                                                                                                                                                                                (
+                                                                                                                                                                                                  al_equal(s, "ffi-alloc-buf") ||
+                                                                                                                                                                                                  (
+                                                                                                                                                                                                    al_equal(s, "ffi-free-buf") ||
+                                                                                                                                                                                                    (
+                                                                                                                                                                                                      al_equal(s, "sys-fd-read-ptr") ||
+                                                                                                                                                                                                      (
+                                                                                                                                                                                                        al_equal(s, "sys-fd-read-exact-ptr") ||
+                                                                                                                                                                                                        (
+                                                                                                                                                                                                          al_equal(s, "sys-fd-write-ptr") ||
+                                                                                                                                                                                                          (al_equal(s, "sys-fd-read-bytes") || al_equal(s, "sys-fd-write-bytes"))
+                                                                                                                                                                                                        )
+                                                                                                                                                                                                      )
+                                                                                                                                                                                                    )
+                                                                                                                                                                                                  )
+                                                                                                                                                                                                )
+                                                                                                                                                                                              )
+                                                                                                                                                                                            )
+                                                                                                                                                                                          )
+                                                                                                                                                                                        )
+                                                                                                                                                                                      )
+                                                                                                                                                                                    )
+                                                                                                                                                                                  )
+                                                                                                                                                                                )
+                                                                                                                                                                              )
+                                                                                                                                                                            )
+                                                                                                                                                                          )
+                                                                                                                                                                        )
                                                                                                                                                                       )
                                                                                                                                                                     )
                                                                                                                                                                   )
@@ -16713,6 +16764,22 @@ function xalCollectTypedCalleesLoop(work, cg, nf, tsigs, visited, acc) {
   }
 }
 
+/**
+ * Builds a chain of guarded per-callee `(try unfold <c> at *);` tactic fragments.
+ * `unfold` in Lean 4 is strict and aborts when any listed identifier is absent from
+ * the goal, so we must guard each callee individually (a helper called only inside
+ * `(requires ...)` lives in `_h_req*` hypotheses, not the goal; `at *` reaches them).
+ */
+// local
+/** @param {XalStrList} callees @param {string} acc @returns {string} */
+function xalFmtTryUnfolds(callees, acc) {
+  if ((callees === null)) {
+    return acc;
+  } else {
+    return xalFmtTryUnfolds(tail(callees), (acc + "(try unfold " + head(callees) + " at *); "));
+  }
+}
+
 /** Emits a Lean `<name>_spec` theorem (plus `#print axioms`) proving a function's `ensures` contract under its length and `requires` hypotheses. */
 function xalTryEmitSpecTheorem(lname, nm, params, pkinds, vfacts, reqs, ens, retK, vt0, tsigs, tenv, cg, nf, isRec, hasReqs) {
   if ((ens === null)) {
@@ -16753,8 +16820,8 @@ function xalTryEmitSpecTheorem(lname, nm, params, pkinds, vfacts, reqs, ens, ret
         );
         const proofTac = (
           al_truthy(isRec)
-            ? ("  fun_induction " + callRhs + " <;> (try simp_all +zetaDelta) <;>\n" + "    repeat (first | rfl | (split <;> try dsimp only) | apply And.intro | omega | (simp only [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega) | simp_all +zetaDelta | (apply Int.mul_pos <;> omega) | (apply Int.mul_nonneg <;> omega))\n")
-            : ("  dsimp only [" + xalJoin(unfoldCallees, ", ") + "]; repeat (first | rfl | (split <;> try dsimp only) | apply And.intro | omega | (simp only [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega) | simp_all | (apply Int.mul_pos <;> omega) | (apply Int.mul_nonneg <;> omega))\n")
+            ? ("  fun_induction " + callRhs + " <;> (try simp_all +zetaDelta) <;>\n" + "    (repeat (first | rfl | omega | apply And.intro | (split <;> try dsimp only) | simp_all +zetaDelta | (simp only [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega) | (apply Int.mul_pos <;> omega) | (apply Int.mul_nonneg <;> omega) | decide));\n" + "    all_goals (try omega); all_goals (try (simp_all +zetaDelta; omega)); all_goals (try decide)\n")
+            : ("  " + xalFmtTryUnfolds(unfoldCallees, "") + "\n" + "    first\n" + "    | rfl\n" + "    | omega\n" + "    | grind (splits := 32)\n" + "    | ((repeat (first | rfl | omega | apply And.intro | (split <;> try dsimp only) | simp_all | (simp only [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega) | (apply Int.mul_pos <;> omega) | (apply Int.mul_nonneg <;> omega) | decide));\n" + "       all_goals (try omega); all_goals (try (simp_all; omega)); all_goals (try decide))\n")
         );
         return ("set_option linter.unusedSimpArgs false in\n" + "theorem " + lname + "_spec" + sigBinders + " :\n" + "    let " + letBinder + " := " + callRhs + "\n" + "    " + ensProp + " := by\n" + proofTac + "#print axioms " + lname + "_spec\n\n");
       }
@@ -16995,10 +17062,11 @@ function xalTryEmitTypedDefun(d, tsigs, tenv, cg, nf, isRec, inMutual) {
               const allPstr = ((rrstrs === null) ? tpstr : ((al_len(tpstr) === 0n) ? xalJoin(rrstrs, " ") : (tpstr + " " + xalJoin(rrstrs, " "))));
               const rstr = xalKindLeanType(retK);
               const emitBody = tail(bres);
+              const tsimpAttr = (((!al_truthy(isRec)) && (al_len(emitBody) < 512n)) ? "@[simp] " : "");
               const tdef = (
                 (al_len(allPstr) === 0n)
-                  ? ("def " + lname + "_typed : " + rstr + " :=\n  " + emitBody + termStr + "\n\n")
-                  : ("def " + lname + "_typed " + allPstr + " : " + rstr + " :=\n  " + emitBody + termStr + "\n\n")
+                  ? (tsimpAttr + "def " + lname + "_typed : " + rstr + " :=\n  " + emitBody + termStr + "\n\n")
+                  : (tsimpAttr + "def " + lname + "_typed " + allPstr + " : " + rstr + " :=\n  " + emitBody + termStr + "\n\n")
               );
               const vlenThm = (
                 ((!al_truthy(isRec)) && (!al_truthy(hasReqs)) && (!(retVlen === null)))
@@ -26900,6 +26968,96 @@ function xalStFinishThread(leanBin, tmpDir, prep, resMap, usePre) {
   }
 }
 
+/**
+ * Prepares the W5 regression self-test covering (1) nested dependent-`if` auto-discharge
+ * (`agent-check`, mirroring `tests/regress/w5_lean_dependent_if_spec.aln`) and (2) a
+ * `requires`-only helper (`caller`/`helper`) that lives solely in `_h_req*` hypotheses.
+ * Guards the W5 `unfold` -> per-callee guarded `(try unfold <c> at *);` fix so a helper
+ * absent from the main goal never aborts the Lean 4 `_spec` tactic again.
+ */
+/** @caps !fs */
+function xalStPrepDepIfReq(leanBin, tmpDir, usePre) {
+  if ((leanBin === null)) {
+    return [sym("skip")];
+  } else {
+    const src = (";; (1) Nested dependent-if (agent-check) auto-discharge.\n" + "(def strict-eq ((x i64)) -> i64\n" + "  (requires (and (>= x -2) (<= x 1)))\n" + "  (ensures (and (>= result 0) (<= result 1)))\n" + "  (if (= x 1) 1 0))\n" + "(def strict-neq ((x i64)) -> i64\n" + "  (requires (and (>= x -2) (<= x 1)))\n" + "  (ensures (and (>= result 0) (<= result 1)))\n" + "  (if (= x 0) 1 0))\n" + "(def agent-check ((fw i64) (mode i64)) -> i64\n" + "  (requires (and (and (>= fw -2) (<= fw 1)) (and (>= mode -2) (<= mode 1))))\n" + "  (ensures (and (>= result 0) (<= result 1)))\n" + "  (if (= (strict-eq fw) 1) (strict-neq mode) 0))\n" + ";; (2) Helper called ONLY inside (requires ...), never in the body/ensures.\n" + ";; With bare `unfold caller_typed helper_typed`, Lean 4 aborts because\n" + ";; `helper_typed` does not occur in the main goal; guarded per-callee\n" + ";; `(try unfold <c> at *);` emission must keep this `_spec` sorry-free.\n" + "(def helper ((x i64)) -> i64 (+ x 1))\n" + "(def caller ((x i64)) -> i64\n" + "  (requires (> (helper x) 0))\n" + "  (ensures (>= result 0))\n" + "  (if (>= x 0) x 0))\n");
+    const pres = xalParseLisp(src);
+    if ((head(pres) === null)) {
+      return [sym("done"), null, tail(pres)];
+    } else {
+      const [ok, leanCode, dcnt, lcnt] = xalTranslateProgramOpts(tail(pres), "W5DepIfReq", usePre);
+      if ((ok === null)) {
+        return [sym("done"), null, leanCode];
+      } else {
+        const lpath = (tmpDir + "/w5_dep_if_req.lean");
+        const hasAgent = xalStrContainsP(leanCode, "theorem agent_check_spec");
+        const hasCaller = xalStrContainsP(leanCode, "theorem caller_spec");
+        const hasTryUnfold = xalStrContainsP(leanCode, "try unfold");
+        const extraChecks = ("\n-- W5 dependent-if + requires-only helper axiom verification\n" + "#print axioms W5DepIfReq.strict_eq_spec\n" + "#print axioms W5DepIfReq.strict_neq_spec\n" + "#print axioms W5DepIfReq.agent_check_spec\n" + "#print axioms W5DepIfReq.caller_spec\n");
+        const fullLean = (leanCode + xalStLeanModelScope("W5DepIfReq") + extraChecks);
+        const noSorrySrc = al_bool((!(al_truthy(xalStrContainsP(fullLean, "sorry")))));
+        writeFile(lpath, fullLean);
+        return [
+          sym("run"),
+          [["w5_dep_if_req", lpath]],
+          [lpath, dcnt, lcnt, hasAgent, hasCaller, hasTryUnfold, noSorrySrc]
+        ];
+      }
+    }
+  }
+}
+
+/**
+ * Verifies the W5 nested-dependent-if and requires-only-helper `_spec` theorems pass Lean
+ * with zero `sorryAx` and that the extractor emitted guarded `(try unfold ...);` tactics.
+ */
+/** @caps (!io !exec) */
+function xalStFinishDepIfReq(leanBin, tmpDir, prep, resMap, usePre) {
+  const tag = al_at(prep, 0n);
+  if (al_eq(tag, sym("skip"))) {
+    return xalStSkip("w5-dep-if-req-lean4");
+  } else if (al_eq(tag, sym("done"))) {
+    return xalStReport("w5-dep-if-req-lean4", al_at(prep, 1n), al_at(prep, 2n));
+  } else {
+    const st = al_at(prep, 2n);
+    const lpath = al_at(st, 0n);
+    const dcnt = al_at(st, 1n);
+    const lcnt = al_at(st, 2n);
+    const hasAgent = al_at(st, 3n);
+    const hasCaller = al_at(st, 4n);
+    const hasTryUnfold = al_at(st, 5n);
+    const noSorrySrc = al_at(st, 6n);
+    const ex = xalStGetLeanRes(leanBin, tmpDir, resMap, "w5_dep_if_req", lpath, usePre);
+    const rc = nth(0n, ex);
+    const out = nth(1n, ex);
+    const err = nth(2n, ex);
+    const noSorryAx = xalStNoSorryAxP(out, err);
+    const noWarn = xalStNoWarnP(out, err);
+    const pass = (
+      (rc === 0n)
+        ? (
+          al_truthy(hasAgent)
+            ? (
+              al_truthy(hasCaller)
+                ? (
+                  al_truthy(hasTryUnfold)
+                    ? (al_truthy(noSorrySrc) ? (al_truthy(noSorryAx) ? noWarn : null) : null)
+                    : null
+                )
+                : null
+            )
+            : null
+        )
+        : null
+    );
+    return xalStReport("w5-dep-if-req-lean4", pass, (
+      al_truthy(pass)
+        ? ("exit=0 sorry=0 theorems=4 defuns=" + String(dcnt) + " lean_lines=" + String(lcnt))
+        : ("rc=" + String(rc) + " agent=" + (al_truthy(hasAgent) ? "t" : "nil") + " caller=" + (al_truthy(hasCaller) ? "t" : "nil") + " try_unfold=" + (al_truthy(hasTryUnfold) ? "t" : "nil") + " no_sorry=" + (al_truthy(noSorrySrc) ? "t" : "nil") + " no_warn=" + (al_truthy(noWarn) ? "t" : "nil") + " err=" + err + " out=" + out)
+    ));
+  }
+}
+
 /** Unit self-test for SCC and fuel membership across branching dependencies, cycles, and declaration orders. */
 /** @caps !io */
 function xalStCallgraphCycles() {
@@ -29126,6 +29284,7 @@ function xalRunSelfTestSerial(leanBin, tmpDir) {
     const k21 = xalStFinishT9bTypes(leanBin, tmpDir, xalStPrepT9bTypes(leanBin, tmpDir, usePre), null, usePre);
     const k22 = xalStFinishT9cTraits(leanBin, tmpDir, xalStPrepT9cTraits(leanBin, tmpDir, usePre), null, usePre);
     const k23 = xalStKernelTrustReject();
+    const k24 = xalStFinishDepIfReq(leanBin, tmpDir, xalStPrepDepIfReq(leanBin, tmpDir, usePre), null, usePre);
     return (
       al_truthy(xalStCallgraphCycles())
         ? (
@@ -29166,7 +29325,11 @@ function xalRunSelfTestSerial(leanBin, tmpDir) {
                                                                               al_truthy(k18)
                                                                                 ? (
                                                                                   al_truthy(k19)
-                                                                                    ? (al_truthy(k20) ? (al_truthy(k21) ? (al_truthy(k22) ? k23 : null) : null) : null)
+                                                                                    ? (
+                                                                                      al_truthy(k20)
+                                                                                        ? (al_truthy(k21) ? (al_truthy(k22) ? (al_truthy(k23) ? k24 : null) : null) : null)
+                                                                                        : null
+                                                                                    )
                                                                                     : null
                                                                                 )
                                                                                 : null
@@ -29256,7 +29419,8 @@ function xalRunSelfTestParallel(leanBin, tmpDir, njobs, threads) {
     const p20 = xalStPrepT9aTypes(leanBin, tmpDir, true);
     const p21 = xalStPrepT9bTypes(leanBin, tmpDir, true);
     const p22 = xalStPrepT9cTraits(leanBin, tmpDir, true);
-    const jobs = xalStCollectJobs([p9, p8, p3, p12, p16, p19, p20, p21, p22, p15, p4, p7, p17, p6, p2, p5, p13, p18], null);
+    const p24 = xalStPrepDepIfReq(leanBin, tmpDir, true);
+    const jobs = xalStCollectJobs([p9, p8, p3, p12, p16, p19, p20, p21, p22, p15, p4, p7, p17, p6, p2, p5, p13, p18, p24], null);
     const allJobs = xalStPrioritizeJobs(jobs, null, null);
     const resMap = xalStRunLeanPool(leanBin, tmpDir, allJobs, njobs, threads, true);
     const k2 = xalStFinishLive(leanBin, tmpDir, p2, resMap, true);
@@ -29281,6 +29445,7 @@ function xalRunSelfTestParallel(leanBin, tmpDir, njobs, threads) {
     const k21 = xalStFinishT9bTypes(leanBin, tmpDir, p21, resMap, true);
     const k22 = xalStFinishT9cTraits(leanBin, tmpDir, p22, resMap, true);
     const k23 = xalStKernelTrustReject();
+    const k24 = xalStFinishDepIfReq(leanBin, tmpDir, p24, resMap, true);
     return (
       al_truthy(xalStCallgraphCycles())
         ? (
@@ -29321,7 +29486,11 @@ function xalRunSelfTestParallel(leanBin, tmpDir, njobs, threads) {
                                                                               al_truthy(k18)
                                                                                 ? (
                                                                                   al_truthy(k19)
-                                                                                    ? (al_truthy(k20) ? (al_truthy(k21) ? (al_truthy(k22) ? k23 : null) : null) : null)
+                                                                                    ? (
+                                                                                      al_truthy(k20)
+                                                                                        ? (al_truthy(k21) ? (al_truthy(k22) ? (al_truthy(k23) ? k24 : null) : null) : null)
+                                                                                        : null
+                                                                                    )
                                                                                     : null
                                                                                 )
                                                                                 : null
@@ -29413,11 +29582,11 @@ function xalRunSelfTestIn(opts, tmpDir) {
   print(
     ("SELF-TEST " + (
       al_truthy(allOk)
-        ? ((leanBin === null) ? "PASSED WITH 18 SKIPPED CHECKS (lean not found)" : "ALL PASSED")
+        ? ((leanBin === null) ? "PASSED WITH 19 SKIPPED CHECKS (lean not found)" : "ALL PASSED")
         : "FAILED"
     ) + " in " + ms + " ms" + (
       (leanBin === null)
-        ? " (18 lean-dependent checks SKIPPED: lean not found; they are NOT counted as PASS)"
+        ? " (19 lean-dependent checks SKIPPED: lean not found; they are NOT counted as PASS)"
         : ""
     ))
   );

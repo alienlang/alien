@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 2461 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 2465 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -940,6 +940,14 @@ export function xaBuiltinInfoB(name: unknown): unknown {
     return [3n, "rt_b_bytes_find_byte", "rt_clo_bytes_find_byte"];
   } else if (al_equal(name, "bytes-find-non-ascii")) {
     return [2n, "rt_b_bytes_find_non_ascii", "rt_clo_bytes_find_non_ascii"];
+  } else if (al_equal(name, "bytes-find-byte-in")) {
+    return [4n, "rt_b_bytes_find_byte_in", "rt_clo_bytes_find_byte_in"];
+  } else if (al_equal(name, "bytes-find-json-special")) {
+    return [3n, "rt_b_bytes_find_json_special", "rt_clo_bytes_find_json_special"];
+  } else if (al_equal(name, "bytes-skip-json-ws")) {
+    return [3n, "rt_b_bytes_skip_json_ws", "rt_clo_bytes_skip_json_ws"];
+  } else if (al_equal(name, "bytes-span-eq")) {
+    return [3n, "rt_b_string_eq_at", "rt_clo_string_eq_at"];
   } else if (al_equal(name, "bytes-i64-at")) {
     return [2n, "rt_b_bytes_i64_at", "rt_clo_bytes_i64_at"];
   } else {
@@ -1132,6 +1140,28 @@ export function xaBuiltinInfoFfi(name: unknown): unknown {
     return [2n, "rt_ffi_read_f64", "rt_clo_ffi_read_f64"];
   } else if (al_equal(name, "ffi-write-f64")) {
     return [3n, "rt_ffi_write_f64", "rt_clo_ffi_write_f64"];
+  } else if (al_equal(name, "ffi-alloc-buf")) {
+    return [1n, "rt_ffi_alloc_buf", "rt_clo_ffi_alloc_buf"];
+  } else if (al_equal(name, "ffi-free-buf")) {
+    return [2n, "rt_ffi_free_buf", "rt_clo_ffi_free_buf"];
+  } else if (al_equal(name, "ffi-read-u8")) {
+    return [2n, "rt_ffi_read_u8", "rt_clo_ffi_read_u8"];
+  } else if (al_equal(name, "ffi-write-u8")) {
+    return [3n, "rt_ffi_write_u8", "rt_clo_ffi_write_u8"];
+  } else if (al_equal(name, "ffi-memcpy")) {
+    return [3n, "rt_ffi_memcpy", "rt_clo_ffi_memcpy"];
+  } else if (al_equal(name, "ffi-memset")) {
+    return [3n, "rt_ffi_memset", "rt_clo_ffi_memset"];
+  } else if (al_equal(name, "ffi-read-f64-vec")) {
+    return [2n, "rt_ffi_read_f64_vec", "rt_clo_ffi_read_f64_vec"];
+  } else if (al_equal(name, "ffi-read-f64-vec-into!")) {
+    return [3n, "rt_ffi_read_f64_vec_into", "rt_clo_ffi_read_f64_vec_into"];
+  } else if (al_equal(name, "ffi-write-f64-vec")) {
+    return [3n, "rt_ffi_write_f64_vec", "rt_clo_ffi_write_f64_vec"];
+  } else if (al_equal(name, "ffi-read-i64-vec")) {
+    return [2n, "rt_ffi_read_i64_vec", "rt_clo_ffi_read_i64_vec"];
+  } else if (al_equal(name, "ffi-write-i64-vec")) {
+    return [3n, "rt_ffi_write_i64_vec", "rt_clo_ffi_write_i64_vec"];
   } else {
     return null;
   }
@@ -1303,7 +1333,25 @@ export function xaBuiltinInfoR(name: unknown): unknown {
 
 /** Builtin table partition (`st*`): string inspection, search, join, and conversion primitives. */
 export function xaBuiltinInfoSt(name: unknown): unknown {
-  if (al_equal(name, "str")) {
+  if (al_equal(name, "strbuf-new")) {
+    return [1n, "rt_b_strbuf_new", "rt_clo_strbuf_new"];
+  } else if (al_equal(name, "strbufp")) {
+    return [1n, "rt_b_strbufp", "rt_clo_strbufp"];
+  } else if (al_equal(name, "strbuf-len")) {
+    return [1n, "rt_b_strbuf_len", "rt_clo_strbuf_len"];
+  } else if (al_equal(name, "strbuf-push-byte!")) {
+    return [2n, "rt_b_strbuf_push_byte", "rt_clo_strbuf_push_byte"];
+  } else if (al_equal(name, "strbuf-push-str!")) {
+    return [2n, "rt_b_strbuf_push_str", "rt_clo_strbuf_push_str"];
+  } else if (al_equal(name, "strbuf-push-slice!")) {
+    return [4n, "rt_b_strbuf_push_slice", "rt_clo_strbuf_push_slice"];
+  } else if (al_equal(name, "strbuf-push-i64!")) {
+    return [2n, "rt_b_strbuf_push_i64", "rt_clo_strbuf_push_i64"];
+  } else if (al_equal(name, "strbuf-to-str")) {
+    return [1n, "rt_b_strbuf_to_str", "rt_clo_strbuf_to_str"];
+  } else if (al_equal(name, "strbuf-clear!")) {
+    return [1n, "rt_b_strbuf_clear", "rt_clo_strbuf_clear"];
+  } else if (al_equal(name, "str")) {
     return [1n, "rt_b_str", "rt_clo_str"];
   } else if (al_equal(name, "stringp")) {
     return [1n, "rt_b_stringp", "rt_clo_stringp"];
@@ -1360,6 +1408,16 @@ export function xaBuiltinInfoSy(name: unknown): unknown {
     return [1n, "rt_b_sys_readdir", "rt_clo_sys_readdir"];
   } else if (al_equal(name, "sys-exec")) {
     return [2n, "rt_b_sys_exec", "rt_clo_sys_exec"];
+  } else if (al_equal(name, "sys-fd-read-ptr")) {
+    return [3n, "rt_b_sys_fd_read_ptr", "rt_clo_sys_fd_read_ptr"];
+  } else if (al_equal(name, "sys-fd-read-exact-ptr")) {
+    return [3n, "rt_b_sys_fd_read_exact_ptr", "rt_clo_sys_fd_read_exact_ptr"];
+  } else if (al_equal(name, "sys-fd-write-ptr")) {
+    return [3n, "rt_b_sys_fd_write_ptr", "rt_clo_sys_fd_write_ptr"];
+  } else if (al_equal(name, "sys-fd-read-bytes")) {
+    return [2n, "rt_b_sys_fd_read_bytes", "rt_clo_sys_fd_read_bytes"];
+  } else if (al_equal(name, "sys-fd-write-bytes")) {
+    return [4n, "rt_b_sys_fd_write_bytes", "rt_clo_sys_fd_write_bytes"];
   } else {
     return null;
   }
@@ -1825,14 +1883,17 @@ export function xaArityCheck(name: unknown, rng: unknown, argc: unknown): unknow
 /** Recognizes container base types eligible for `!T` affine uniqueness ownership and FBIP in-place updates. */
 export function xaTypeFbipBaseP(s: unknown): unknown {
   return (
-    al_equal(s, "vec") ||
+    al_equal(s, "strbuf") ||
     (
-      al_equal(s, "map") ||
+      al_equal(s, "vec") ||
       (
-        al_equal(s, "i64-vec") ||
+        al_equal(s, "map") ||
         (
-          al_equal(s, "f64-vec") ||
-          (al_equal(s, "f32-vec") || (al_equal(s, "i32-vec") || al_equal(s, "u8-vec")))
+          al_equal(s, "i64-vec") ||
+          (
+            al_equal(s, "f64-vec") ||
+            (al_equal(s, "f32-vec") || (al_equal(s, "i32-vec") || al_equal(s, "u8-vec")))
+          )
         )
       )
     )
@@ -2100,7 +2161,7 @@ export function xaBuiltinTypeCtorP(s: unknown): unknown {
 
 /** Recognizes reserved built-in type names so generic declarations reject them as type parameter names. */
 export function xaBuiltinTypeNameP(s: unknown): unknown {
-  return xaStrIn(s, "any", "t", "nil", "_", "i64", "int", "fixnum", "f64", "float", "bool", "boolean", "str", "string", "sym", "symbol", "slice", "f64-vec", "i64-vec", "f32-vec", "i32-vec", "u8-vec", "vec", "vector", "pvec", "map", "pid", "pair", "list", "fn", "function", "values", "struct", "data", "type", "module", "import", "?", "tuple", "future", "or");
+  return xaStrIn(s, "any", "t", "nil", "_", "i64", "int", "fixnum", "f64", "float", "bool", "boolean", "str", "string", "sym", "symbol", "slice", "strbuf", "f64-vec", "i64-vec", "f32-vec", "i32-vec", "u8-vec", "vec", "vector", "pvec", "map", "pid", "pair", "list", "fn", "function", "values", "struct", "data", "type", "module", "import", "?", "tuple", "future", "or");
 }
 
 /** Tail-recursive scan locating the final `/` in a qualified name to separate module prefix from local name. */
@@ -2597,6 +2658,23 @@ export function xaRetMentionsResultP(expr: unknown): unknown {
   return xaRetMentionsResultLoop([expr]);
 }
 
+/**
+ * Recognizes the list spelling of an effect type argument, `(!io !actors)`, so an effect-parameterized struct,
+ * ADT or alias takes several effects where a bare `!io` token supplies one; `(!vec i64)` stays a uniqueness
+ * annotation because its head is an FBIP base, not a capability or effect variable.
+ */
+export function xaEffListTargP(expr: unknown): unknown {
+  return (
+    pairp(expr)
+      ? (
+        al_truthy(xaProperListP(expr))
+          ? (symbolp(head(expr)) ? xaFnEffListSyntaxP(expr) : null)
+          : null
+      )
+      : null
+  );
+}
+
 /** Explicit-stack predicate verifying syntactic well-formedness and arity of a gradual/generic type expression. */
 export function xaIsTypeExprLoop(stk: unknown, stbl: unknown, isstypes: unknown, tpset: unknown, allow_alltp: unknown, strict: unknown): unknown {
   if ((stk === null)) {
@@ -2655,7 +2733,9 @@ export function xaIsTypeExprLoop(stk: unknown, stbl: unknown, isstypes: unknown,
       const args = tail(expr);
       const argc = xaListLen(args);
       const td = xaLookupTdeclInfo(s, stbl, isstypes);
-      if (((!(td === null)) && (nth(1n, td) > 0n))) {
+      if (((!(intarg === null)) && al_truthy(xaEffListTargP(expr)))) {
+        return xaIsTypeExprLoop(rem, stbl, isstypes, tpset, allow_alltp, strict);
+      } else if (((!(td === null)) && (nth(1n, td) > 0n))) {
         if (al_equal(nth(1n, td), argc)) {
           return xaIsTypeExprLoop(xaPushTargsTag(reverse(args), true, rem), stbl, isstypes, tpset, allow_alltp, strict);
         } else {
@@ -2830,7 +2910,9 @@ export function xaNormTypeValidateCore(stk: unknown, stbl: unknown, isstypes: un
           return xaNormTypeValidateCore(rem, stbl, isstypes, tpset, allow_alltp, partial, pending);
         }
       } else if (((al_len(hs) > 0n) && al_equal(al_at(hs, 0n), 33n))) {
-        if (al_truthy(intarg)) {
+        if (((!(intarg === null)) && al_truthy(xaEffListTargP(expr)))) {
+          return xaNormTypeValidateCore(rem, stbl, isstypes, tpset, allow_alltp, partial, pending);
+        } else if (al_truthy(intarg)) {
           throw new Error("Type error: uniqueness annotation ! is only allowed at top level");
         } else {
           const _ub = xaTypeUniqueBase(expr);
@@ -3143,6 +3225,8 @@ export function xaNormSymType(s: unknown): unknown {
     return "sym";
   } else if (al_equal(s, "slice")) {
     return "slice";
+  } else if (al_equal(s, "strbuf")) {
+    return "strbuf";
   } else if ((al_equal(s, "f64-vec") ||
     al_equal(s, "i64-vec") ||
     al_equal(s, "f32-vec") ||
@@ -3498,19 +3582,25 @@ export function xaTypBuiltinRetFix(hname: unknown, argc: unknown): unknown {
       return 0n;
     }
   } else if (al_equal(argc, 1n)) {
-    if (al_truthy(xaStrIn(hname, "fx-", "string-length", "char-code", "length", "vec-len", "len", "map-len", "pvec-len", "slice-len", "f64-vec-len", "i64-vec-len", "f32-vec-len", "i32-vec-len", "u8-vec-len", "u8-vec-sum"))) {
+    if (al_truthy(xaStrIn(hname, "fx-", "string-length", "char-code", "length", "vec-len", "len", "map-len", "pvec-len", "slice-len", "f64-vec-len", "i64-vec-len", "f32-vec-len", "i32-vec-len", "u8-vec-len", "u8-vec-sum", "strbuf-len", "ffi-alloc-buf"))) {
       return 1n;
     } else {
       return 0n;
     }
   } else if (al_equal(argc, 2n)) {
-    if (al_truthy(xaStrIn(hname, "fx-", "fx+", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "slice-ref", "i32-vec-ref", "u8-vec-ref", "ffi-ptr-add", "ffi-read-i64"))) {
+    if (al_truthy(xaStrIn(hname, "fx-", "fx+", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "slice-ref", "i32-vec-ref", "u8-vec-ref", "ffi-ptr-add", "ffi-read-i64", "ffi-read-u8"))) {
       return 1n;
     } else {
       return 0n;
     }
   } else if (al_equal(argc, 3n)) {
-    if (al_truthy(xaStrIn(hname, "string-find", "bytes-find-byte", "u8-vec-find", "ffi-write-bytes"))) {
+    if (al_truthy(xaStrIn(hname, "string-find", "bytes-find-byte", "u8-vec-find", "ffi-write-bytes", "bytes-find-json-special", "bytes-skip-json-ws", "sys-fd-read-ptr", "sys-fd-read-exact-ptr", "sys-fd-write-ptr", "ffi-memcpy", "ffi-memset", "ffi-write-f64-vec", "ffi-write-i64-vec"))) {
+      return 1n;
+    } else {
+      return 0n;
+    }
+  } else if (al_equal(argc, 4n)) {
+    if (al_truthy(xaStrIn(hname, "bytes-find-byte-in", "sys-fd-write-bytes"))) {
       return 1n;
     } else {
       return 0n;
@@ -3522,8 +3612,10 @@ export function xaTypBuiltinRetFix(hname: unknown, argc: unknown): unknown {
 
 /** Builtin gradual-type return table partition for boolean (`"bool"`) predicates and comparisons by arity. */
 export function xaTypBuiltinRetBool(hname: unknown, argc: unknown): unknown {
-  if (al_equal(argc, 1n)) {
-    if (al_truthy(xaStrIn(hname, "null", "not", "pairp", "numberp", "stringp", "symbolp", "vecp", "pvecp", "mapp", "pidp", "slicep", "f64p", "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp", "functionp", "futurep", "unix-close", "ffi-ptr-null?", "shm-ring-close"))) {
+  if ((al_equal(argc, 3n) && al_equal(hname, "bytes-span-eq"))) {
+    return "bool";
+  } else if (al_equal(argc, 1n)) {
+    if (al_truthy(xaStrIn(hname, "null", "not", "pairp", "numberp", "stringp", "symbolp", "vecp", "pvecp", "mapp", "pidp", "slicep", "f64p", "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp", "strbufp", "functionp", "futurep", "unix-close", "ffi-ptr-null?", "shm-ring-close"))) {
       return "bool";
     } else {
       return 0n;
@@ -3544,7 +3636,7 @@ export function xaTypBuiltinRetStr(hname: unknown, argc: unknown): unknown {
   if (al_truthy(xaStrIn(hname, "string-append", "cat"))) {
     return "str";
   } else if (al_equal(argc, 1n)) {
-    if (al_truthy(xaStrIn(hname, "string-downcase", "number-to-string", "sha256", "symbol-to-string", "slice-to-string", "f64->str", "bytes-concat", "str", "mmap-file"))) {
+    if (al_truthy(xaStrIn(hname, "string-downcase", "number-to-string", "sha256", "symbol-to-string", "slice-to-string", "f64->str", "bytes-concat", "str", "mmap-file", "strbuf-to-str"))) {
       return "str";
     } else {
       return 0n;
@@ -3579,6 +3671,9 @@ export function xaTypBuiltinRet(hname: unknown, argc: unknown): unknown {
       const sr = xaTypBuiltinRetStr(hname, argc);
       if ((!(al_equal(sr, 0n)))) {
         return sr;
+      } else if (((al_equal(argc, 1n) && al_truthy(xaStrIn(hname, "strbuf-new", "strbuf-clear!"))) ||
+        al_truthy(xaStrbufUpdateP(hname, argc)))) {
+        return "strbuf";
       } else if (((al_equal(argc, 1n) &&
           al_truthy(xaStrIn(hname, "f64", "f64sqrt", "f64-vec-sum", "f32-vec-sum"))) ||
         (al_equal(argc, 2n) &&
@@ -3586,7 +3681,9 @@ export function xaTypBuiltinRet(hname: unknown, argc: unknown): unknown {
         return "f64";
       } else if (((al_equal(argc, 1n) && al_equal(hname, "f64-vec-from-list")) ||
         (al_equal(argc, 2n) && al_truthy(xaStrIn(hname, "f64-vec-add", "f64-vec-mul", "f64-vec-scale"))) ||
-        (al_equal(argc, 3n) && al_truthy(xaStrIn(hname, "f64-vec-axpy", "f64-vec-set"))))) {
+        (al_equal(argc, 2n) && al_equal(hname, "ffi-read-f64-vec")) ||
+        (al_equal(argc, 3n) &&
+          al_truthy(xaStrIn(hname, "f64-vec-axpy", "f64-vec-set", "ffi-read-f64-vec-into!"))))) {
         return "f64-vec";
       } else if (((al_equal(argc, 1n) && al_equal(hname, "f32-vec-from-list")) ||
         (al_equal(argc, 2n) &&
@@ -3595,6 +3692,7 @@ export function xaTypBuiltinRet(hname: unknown, argc: unknown): unknown {
         return "f32-vec";
       } else if (((al_equal(argc, 2n) && al_equal(hname, "i64-vec-make")) ||
         (al_equal(argc, 1n) && al_equal(hname, "i64-vec-from-list")) ||
+        (al_equal(argc, 2n) && al_equal(hname, "ffi-read-i64-vec")) ||
         (al_equal(argc, 3n) && al_equal(hname, "i64-vec-set")))) {
         return "i64-vec";
       } else if (((al_equal(argc, 1n) && al_equal(hname, "i32-vec-from-list")) ||
@@ -3602,7 +3700,8 @@ export function xaTypBuiltinRet(hname: unknown, argc: unknown): unknown {
         (al_equal(argc, 3n) && al_equal(hname, "i32-vec-set")))) {
         return "i32-vec";
       } else if (((al_equal(argc, 1n) && al_equal(hname, "u8-vec-from-list")) ||
-        (al_equal(argc, 2n) && al_truthy(xaStrIn(hname, "u8-vec-make", "ffi-read-bytes"))) ||
+        (al_equal(argc, 2n) &&
+          al_truthy(xaStrIn(hname, "u8-vec-make", "ffi-read-bytes", "sys-fd-read-bytes"))) ||
         (al_equal(argc, 3n) && al_equal(hname, "u8-vec-set")))) {
         return "u8-vec";
       } else if ((al_equal(argc, 2n) && al_equal(hname, "ffi-read-cstr"))) {
@@ -18369,16 +18468,34 @@ export function xaTrChkComplete(recs: unknown, seen: unknown, tdisp: unknown, ty
   }
 }
 
-/** Registers each lowered impl method under its `(trait, type, method)` dispatch key. */
+/**
+ * Rejects two distinct `(trait, type, method)` triples that sanitize to one `__xat_impl_` name. Sanitizing
+ * every character outside `[a-z0-9]` to `_` is not injective, so `(impl (Ord A-B) ...)` and `(impl (Ord A_B) ...)`
+ * both lower to `__xat_impl_ord_a_b_cmp`; without this guard the later generated `def` silently answers both
+ * dispatch sites while the evaluator, which binds impl methods per type, still answers correctly.
+ */
+export function xaTrChkImplNameUniq(mangled: unknown, owner: unknown, ctx: unknown): unknown {
+  const prev = xaAvlGet(("mn:" + mangled), ctx);
+  if (((prev === null) || al_equal(tail(prev), owner))) {
+    return xaAvlPut(("mn:" + mangled), owner, ctx);
+  } else {
+    throw new Error(("Impl error: trait impl methods " + (tail(prev) + (" and " + (owner + (" both generate " + (mangled + "; rename one so the generated names stay distinct")))))));
+  }
+}
+
+/**
+ * Binds each of a trait's methods for one impl target to its generated helper name, checking first that no
+ * other impl method already claims that name.
+ */
 export function xaTrRegImplMethods(recs: unknown, tlow: unknown, tylow: unknown, ctx: unknown): unknown {
   if ((recs === null)) {
     return ctx;
   } else {
-    return xaTrRegImplMethods(tail(recs), tlow, tylow, xaAvlPut(
-      ("im:" + (tlow + ("|" + (tylow + ("|" + nth(0n, head(recs))))))),
-      xaTrImplName(tlow, tylow, nth(0n, head(recs))),
-      ctx
-    ));
+    const m = nth(0n, head(recs));
+    const owner = (tlow + ("|" + (tylow + ("|" + m))));
+    const mangled = xaTrImplName(tlow, tylow, m);
+    const ctx1 = xaTrChkImplNameUniq(mangled, owner, ctx);
+    return xaTrRegImplMethods(tail(recs), tlow, tylow, xaAvlPut(("im:" + owner), mangled, ctx1));
   }
 }
 
@@ -23511,7 +23628,18 @@ export function xaOpRequiredCap(hname0: unknown): unknown {
           al_equal(nm, "ffi-read-i64") ||
           al_equal(nm, "ffi-write-i64") ||
           al_equal(nm, "ffi-read-f64") ||
-          al_equal(nm, "ffi-write-f64"))) {
+          al_equal(nm, "ffi-write-f64") ||
+          al_equal(nm, "ffi-alloc-buf") ||
+          al_equal(nm, "ffi-free-buf") ||
+          al_equal(nm, "ffi-read-u8") ||
+          al_equal(nm, "ffi-write-u8") ||
+          al_equal(nm, "ffi-memcpy") ||
+          al_equal(nm, "ffi-memset") ||
+          al_equal(nm, "ffi-read-f64-vec") ||
+          al_equal(nm, "ffi-read-f64-vec-into!") ||
+          al_equal(nm, "ffi-write-f64-vec") ||
+          al_equal(nm, "ffi-read-i64-vec") ||
+          al_equal(nm, "ffi-write-i64-vec"))) {
           return "ffi";
         } else {
           return null;
@@ -23566,8 +23694,15 @@ export function xaOpRequiredCap(hname0: unknown): unknown {
       }
       case 115n:
       {
-        if ((al_equal(nm, "sys-argv") || al_equal(nm, "sys-time-ns"))) {
+        if ((al_equal(nm, "sys-argv") ||
+          al_equal(nm, "sys-time-ns") ||
+          al_equal(nm, "sys-fd-read-bytes") ||
+          al_equal(nm, "sys-fd-write-bytes"))) {
           return "io";
+        } else if ((al_equal(nm, "sys-fd-read-ptr") ||
+          al_equal(nm, "sys-fd-read-exact-ptr") ||
+          al_equal(nm, "sys-fd-write-ptr"))) {
+          return "io+ffi";
         } else if ((al_equal(nm, "sys-stat") ||
           al_equal(nm, "sys-readdir") ||
           al_equal(nm, "sys-lstat") ||
@@ -23658,6 +23793,8 @@ export function xaCapAllowedP(reqcap: string, allowedList: XaCompAnaStrList): bo
     return al_or(xaStrInListP("fs", allowedList), () => xaStrInListP("fs-rw", allowedList));
   } else if (al_equal(reqcap, "fs-rw")) {
     return xaStrInListP("fs", allowedList);
+  } else if (al_equal(reqcap, "io+ffi")) {
+    return (al_truthy(xaStrInListP("io", allowedList)) ? xaStrInListP("ffi", allowedList) : null);
   } else {
     return (
       al_equal(reqcap, "fs")
@@ -23965,17 +24102,11 @@ export function xaCapsFromDenyMask(denyMask: unknown): unknown {
 }
 
 /**
- * Return the capability deny mask enforced on mod: the target's mask, plus ffi (bit 9, 512) for every build that is
- * not a relocatable --out-obj (static ELF binaries contain no C ABI). `fxor` is Alien's bitwise inclusive OR
- * (`fxxor` is exclusive OR), so bit 9 is set whether or not the target already denies it.
+ * Return the target-level capability deny mask enforced on mod. Static zero-libc ELF builds allow PAL-backed
+ * `!ffi` raw-buffer/FD builtins (while `extern-c` / `export-c` remain strictly gated on `--out-obj` / `--lib`).
  */
 export function xaCapsEffDenyMask(mod: unknown): unknown {
-  const denyMask = xaTgtCapsDeny(xaCmodTargetDesc(mod));
-  if (al_truthy(xaCmodOutObjP(mod))) {
-    return denyMask;
-  } else {
-    return (denyMask | 512n);
-  }
+  return xaTgtCapsDeny(xaCmodTargetDesc(mod));
 }
 
 /**
@@ -26021,6 +26152,18 @@ export function xaTypBuiltinVec3Arg(hn: unknown, argc: unknown, idx: unknown): u
   }
 }
 
+/** Recognize the arity of each strbuf append for typing and ownership transfer. */
+export function xaStrbufUpdateP(hn: unknown, argc: unknown): unknown {
+  return al_or(
+    (
+      al_equal(argc, 2n)
+        ? xaStrIn(hn, "strbuf-push-byte!", "strbuf-push-str!", "strbuf-push-i64!")
+        : null
+    ),
+    () => (al_equal(argc, 4n) && al_equal(hn, "strbuf-push-slice!"))
+  );
+}
+
 /** Filters builtin signatures by initial byte before checking arity and argument position. */
 export function xaTypBuiltinArgType(hn: unknown, argc: unknown, idx: unknown): unknown {
   if ((al_len(hn) === 0n)) {
@@ -26109,7 +26252,34 @@ export function xaTypBuiltinArgType(hn: unknown, argc: unknown, idx: unknown): u
       case 115n:
       case 116n:
       {
-        if ((al_truthy(xaStrIn(hn, "string-append", "cat")) ||
+        if ((al_equal(argc, 1n) && al_equal(hn, "strbuf-new"))) {
+          return 1n;
+        } else if ((al_equal(argc, 1n) && al_truthy(xaStrIn(hn, "strbuf-to-str", "strbuf-len", "strbuf-clear!")))) {
+          return "strbuf";
+        } else if (al_truthy(xaStrbufUpdateP(hn, argc))) {
+          if (al_equal(idx, 0n)) {
+            return "strbuf";
+          } else if (al_equal(hn, "strbuf-push-i64!")) {
+            return 0n;
+          } else if ((al_equal(idx, 1n) && al_truthy(xaStrIn(hn, "strbuf-push-str!", "strbuf-push-slice!")))) {
+            return "str";
+          } else {
+            return 1n;
+          }
+        } else if (((al_equal(argc, 4n) && al_equal(hn, "bytes-find-byte-in")) ||
+          (al_equal(argc, 3n) && al_truthy(xaStrIn(hn, "bytes-find-json-special", "bytes-skip-json-ws"))))) {
+          if (al_equal(idx, 0n)) {
+            return "str";
+          } else {
+            return 1n;
+          }
+        } else if ((al_equal(argc, 3n) && al_equal(hn, "bytes-span-eq"))) {
+          if (al_equal(idx, 1n)) {
+            return 1n;
+          } else {
+            return "str";
+          }
+        } else if ((al_truthy(xaStrIn(hn, "string-append", "cat")) ||
           (al_equal(argc, 2n) && al_equal(hn, "hmac-sha256")) ||
           (al_equal(argc, 1n) &&
             al_truthy(xaStrIn(hn, "string-length", "string-downcase", "string-to-symbol", "sha256", "try-parse-lisp"))))) {
@@ -27157,15 +27327,19 @@ export function xaGtypFmtEff(eff: unknown): unknown {
  * effect-parameterized type substitutes the effect its use site supplied, else it stays rigid.
  */
 export function xaGtypEffTerm(x: unknown, tmap: unknown): unknown {
-  const nm = xaEffTokenName(x);
-  if (al_eq(nm, sym("cap"))) {
-    return xaParseFnTypeEff(x, null, null);
+  if (al_truthy(xaEffListTargP(x))) {
+    return xaGtypSubstEff(xaParseFnTypeEff(x, null, null), tmap);
   } else {
-    const hit = xaAvlGet(("!" + nm), tmap);
-    if (((!(hit === null)) && pairp(tail(hit)) && al_equal(head(tail(hit)), "eff"))) {
-      return tail(hit);
+    const nm = xaEffTokenName(x);
+    if (al_eq(nm, sym("cap"))) {
+      return xaParseFnTypeEff(x, null, null);
     } else {
-      return ["eff", 0n, [nm]];
+      const hit = xaAvlGet(("!" + nm), tmap);
+      if (((!(hit === null)) && pairp(tail(hit)) && al_equal(head(tail(hit)), "eff"))) {
+        return tail(hit);
+      } else {
+        return ["eff", 0n, [nm]];
+      }
     }
   }
 }
@@ -27234,7 +27408,7 @@ export function xaGtypChkTargKinds(hs: unknown, params: unknown, args: unknown):
     const p = (pairp(params) ? head(params) : null);
     const pstr = (stringp(p) ? p : "");
     const wantEff = (al_bool((al_len(pstr) > 0n)) && al_equal(al_at(pstr, 0n), 33n));
-    const got = xaEffTokenName(head(args));
+    const got = (al_truthy(xaEffListTargP(head(args))) ? sym("cap") : xaEffTokenName(head(args)));
     if ((al_truthy(wantEff) && (got === null))) {
       return xaGtypKindErr(hs, pstr, head(args), true);
     } else if (((wantEff === null) && (!(got === null)))) {
@@ -27256,6 +27430,8 @@ export function xaGtypRawEval(rawt: unknown, tmap: unknown, st0: unknown, kstk: 
     return xaGtypRawCont("i64", tmap, st0, kstk);
   } else if ((!(xaEffTokenName(rawt) === null))) {
     const _evn = xaGtypChkEffVarName(xaEffTokenName(rawt));
+    return xaGtypRawCont(xaGtypEffTerm(rawt, tmap), tmap, st0, kstk);
+  } else if (al_truthy(xaEffListTargP(rawt))) {
     return xaGtypRawCont(xaGtypEffTerm(rawt, tmap), tmap, st0, kstk);
   } else if ((!(xaVecnParse(rawt) === null))) {
     const pr = xaVecnParse(rawt);
@@ -28632,7 +28808,7 @@ export function xaGtypUnifyLoopN(stk: unknown, subst: unknown, n0: unknown): unk
     const t1 = xaGtypDeref(head(pr), subst);
     const t2 = xaGtypDeref(tail(pr), subst);
     if (al_eq(t1, sym("xa-gtyp-inv-recheck"))) {
-      if (al_truthy(xaGtypInvArgsOkP(nth(0n, t2), nth(1n, t2), nth(2n, t2), subst))) {
+      if (al_truthy(xaGtypInvArgsOkP(nth(0n, t2), nth(1n, t2), nth(2n, t2), nth(3n, t2), subst, 0n))) {
         return xaGtypUnifyLoopN(rem, subst, n);
       } else {
         return cons(null, subst);
@@ -28848,8 +29024,8 @@ export function xaGtypUnifyLoopN(stk: unknown, subst: unknown, n0: unknown): unk
       (al_equal(head(t2), "g") || al_equal(head(t2), "m")))) {
       if ((al_equal(nth(1n, t1), nth(1n, t2)) && al_equal(xaListLen(nth(2n, t1)), xaListLen(nth(2n, t2))))) {
         const mode = xaGtypInvMode(nth(1n, t1));
-        if (al_truthy(xaGtypInvArgsOkP(mode, nth(2n, t1), nth(2n, t2), subst))) {
-          return xaGtypUnifyLoopN(xaGtypPushPairs(nth(2n, t1), nth(2n, t2), xaGtypInvRecheckPush(mode, nth(2n, t1), nth(2n, t2), subst, rem)), subst, n);
+        if (al_truthy(xaGtypInvArgsOkP(nth(1n, t1), mode, nth(2n, t1), nth(2n, t2), subst, 0n))) {
+          return xaGtypUnifyLoopN(xaGtypPushPairs(nth(2n, t1), nth(2n, t2), xaGtypInvRecheckPush(nth(1n, t1), mode, nth(2n, t1), nth(2n, t2), subst, rem)), subst, n);
         } else {
           return cons(null, subst);
         }
@@ -29085,15 +29261,28 @@ export function xaGtypInvEqLoop(stk: unknown, subst: unknown): unknown {
 
 /**
  * Variance of a container's type arguments: `strict` structural equality for `(pid M)` message protocols,
- * `cov` for immutable `list`/`vec` elements, and the closed-union guard for every other container.
+ * `cov` for immutable `list`/`vec`/`pvec` elements, and the closed-union guard for every other container.
  */
 export function xaGtypInvMode(name: unknown): unknown {
   if (al_equal(name, "pid")) {
     return sym("strict");
-  } else if ((al_equal(name, "list") || al_equal(name, "vec"))) {
+  } else if ((al_equal(name, "list") || al_equal(name, "vec") || al_equal(name, "pvec"))) {
     return sym("cov");
   } else {
     return sym("inv");
+  }
+}
+
+/**
+ * Variance of one type-argument position of an `inv` container: a persistent `(map K V)` value widens like an
+ * immutable list element, so `(map str i64)` flows into `(map str (or i64 str))`, while the key stays invariant
+ * and keeps the re-check that rejects `(map a a)` against a map whose key and value types differ.
+ */
+export function xaGtypInvModeAt(name: unknown, mode: unknown, idx: unknown): unknown {
+  if ((al_eq(mode, sym("inv")) && al_equal(name, "map") && al_equal(idx, 1n))) {
+    return sym("cov");
+  } else {
+    return mode;
   }
 }
 
@@ -29108,12 +29297,12 @@ export function xaGtypInvArgModeOkP(mode: unknown, a: unknown, b: unknown, subst
   }
 }
 
-/** Applies the container's variance across two parallel type-argument lists. */
-export function xaGtypInvArgsOkP(mode: unknown, as: unknown, bs: unknown, subst: unknown): unknown {
+/** Applies the container's variance across two parallel type-argument lists, position by position. */
+export function xaGtypInvArgsOkP(name: unknown, mode: unknown, as: unknown, bs: unknown, subst: unknown, idx: unknown): unknown {
   if (((as === null) || (bs === null))) {
     return true;
-  } else if (al_truthy(xaGtypInvArgModeOkP(mode, head(as), head(bs), subst))) {
-    return xaGtypInvArgsOkP(mode, tail(as), tail(bs), subst);
+  } else if (al_truthy(xaGtypInvArgModeOkP(xaGtypInvModeAt(name, mode, idx), head(as), head(bs), subst))) {
+    return xaGtypInvArgsOkP(name, mode, tail(as), tail(bs), subst, (idx + 1n));
   } else {
     return null;
   }
@@ -29127,11 +29316,11 @@ export function xaGtypInvArgsOkP(mode: unknown, as: unknown, bs: unknown, subst:
  * treats variables at any depth as wildcards, and `inv` re-checks only when a top-level argument was still open
  * (otherwise the guard's verdict is final). `cov` element positions need none.
  */
-export function xaGtypInvRecheckPush(mode: unknown, as: unknown, bs: unknown, subst: unknown, rem: unknown): unknown {
+export function xaGtypInvRecheckPush(name: unknown, mode: unknown, as: unknown, bs: unknown, subst: unknown, rem: unknown): unknown {
   if ((al_eq(mode, sym("strict")) ||
     (al_eq(mode, sym("inv")) &&
       (al_truthy(xaGtypAnyOpenUvP(as, subst)) || al_truthy(xaGtypAnyOpenUvP(bs, subst)))))) {
-    return cons(cons(sym("xa-gtyp-inv-recheck"), [mode, as, bs]), rem);
+    return cons(cons(sym("xa-gtyp-inv-recheck"), [name, mode, as, bs]), rem);
   } else {
     return rem;
   }
@@ -29957,6 +30146,8 @@ export function xaGtypPredKindMustP(bn: unknown, k: unknown): unknown {
     return al_equal(k, "sym");
   } else if (al_equal(bn, "slicep")) {
     return al_equal(k, "slice");
+  } else if (al_equal(bn, "strbufp")) {
+    return al_equal(k, "strbuf");
   } else if (al_equal(bn, "pidp")) {
     return al_equal(k, "pid");
   } else if (al_equal(bn, "pairp")) {
@@ -30188,15 +30379,19 @@ export function xaGtypVnPredMatchP(bn: unknown, inner: unknown): unknown {
  * the argument's type and must never narrow it (least of all to the bottom type `"__err__"`).
  */
 export function xaGtypNarrowPredBnP(bn: unknown): unknown {
-  return al_or(
-    xaStrIn(bn, "stringp", "f64p", "numberp", "symbolp", "slicep", "pidp"),
-    () => al_or(
-      xaStrIn(bn, "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp"),
-      () => al_or(
-        xaStrIn(bn, "pvecp", "mapp", "pairp", "functionp", "futurep"),
-        () => xaStrIn(bn, "vecp", "__xa_plain_vec_p")
+  return (
+    al_equal(bn, "strbufp")
+      ? true
+      : al_or(
+        xaStrIn(bn, "stringp", "f64p", "numberp", "symbolp", "slicep", "pidp"),
+        () => al_or(
+          xaStrIn(bn, "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp"),
+          () => al_or(
+            xaStrIn(bn, "pvecp", "mapp", "pairp", "functionp", "futurep"),
+            () => xaStrIn(bn, "vecp", "__xa_plain_vec_p")
+          )
+        )
       )
-    )
   );
 }
 
@@ -30225,6 +30420,7 @@ export function xaGtypNarrowPredType(bn: unknown, cur: unknown, truth: unknown):
         (al_equal(bn, "numberp") && al_equal(inner, "i64")) ||
         (al_equal(bn, "symbolp") && al_equal(inner, "sym")) ||
         (al_equal(bn, "slicep") && al_equal(inner, "slice")) ||
+        (al_equal(bn, "strbufp") && al_equal(inner, "strbuf")) ||
         (al_equal(bn, "pidp") &&
           (al_equal(inner, "pid") ||
             (pairp(inner) && al_equal(head(inner), "g") && al_equal(nth(1n, inner), "pid")))) ||
@@ -30296,6 +30492,12 @@ export function xaGtypNarrowPredType(bn: unknown, cur: unknown, truth: unknown):
   } else if (al_equal(bn, "slicep")) {
     if (al_truthy(xaGtypNarrowScalarOkP(inner, "slice"))) {
       return cons(true, "slice");
+    } else {
+      return cons(true, "__err__");
+    }
+  } else if (al_equal(bn, "strbufp")) {
+    if (al_truthy(xaGtypNarrowScalarOkP(inner, "strbuf"))) {
+      return cons(true, "strbuf");
     } else {
       return cons(true, "__err__");
     }
@@ -38010,6 +38212,8 @@ export function xaInlineTypeGuardBase(vsym: unknown, pt: unknown, st0: unknown):
     return [sym("__xa_b_mapp"), vsym];
   } else if (al_equal(pt, "slice")) {
     return [sym("__xa_b_slicep"), vsym];
+  } else if (al_equal(pt, "strbuf")) {
+    return [sym("__xa_b_strbufp"), vsym];
   } else if (al_equal(pt, "pid")) {
     return [sym("__xa_b_pidp"), vsym];
   } else if (al_equal(pt, "future")) {
@@ -51386,7 +51590,7 @@ export function xaO2FunctionSingleRetP(callee: unknown, funs: unknown, globs: un
  * `actors`=32, `jit`=64, `try`=128, `dyn`=256, `ffi`=512).
  */
 export function xaCapOneMask(c: unknown): unknown {
-  return xaStrCase(c, "io"(1n), "fs-ro"(2n), "fs-rw"(4n), "fs"(6n), "net"(8n), "exec"(16n), "actors"(32n), "jit"(64n), "try"(128n), "dyn"(256n), "ffi"(512n), t(0n));
+  return xaStrCase(c, "io"(1n), "fs-ro"(2n), "fs-rw"(4n), "fs"(6n), "net"(8n), "exec"(16n), "actors"(32n), "jit"(64n), "try"(128n), "dyn"(256n), "ffi"(512n), "io+ffi"(513n), t(0n));
 }
 
 /** Folds a list of capability names into a combined capability bitmask. */
@@ -55474,7 +55678,7 @@ export function xaUqJoinVals(v1: unknown, v2: unknown): unknown {
 
 /** Unary read-only builtins (predicates, lengths, sums) that borrow a `!T` argument without consuming ownership. */
 export function xaUqRo1argP(hn: unknown): unknown {
-  return xaStrIn(hn, "null", "not", "pairp", "symbolp", "stringp", "numberp", "functionp", "futurep", "vecp", "pvecp", "__xa_plain_vec_p", "mapp", "pidp", "slicep", "f64p", "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp", "len", "length", "vec-len", "i64-vec-len", "f64-vec-len", "f32-vec-len", "i32-vec-len", "u8-vec-len", "map-len", "map-keys", "i64-vec-sum", "f64-vec-sum", "f32-vec-sum", "i32-vec-sum", "u8-vec-sum");
+  return xaStrIn(hn, "null", "not", "pairp", "symbolp", "stringp", "numberp", "functionp", "futurep", "vecp", "pvecp", "__xa_plain_vec_p", "mapp", "pidp", "slicep", "f64p", "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp", "len", "length", "vec-len", "i64-vec-len", "f64-vec-len", "f32-vec-len", "i32-vec-len", "u8-vec-len", "map-len", "map-keys", "strbuf-len", "strbuf-to-str", "strbufp", "i64-vec-sum", "f64-vec-sum", "f32-vec-sum", "i32-vec-sum", "u8-vec-sum");
 }
 
 /**
@@ -55490,7 +55694,9 @@ export function xaUqRo2argP(hn: unknown): unknown {
  * to their `!T` base type.
  */
 export function xaUqFreshProdType(hn: unknown, argc: unknown): unknown {
-  if (al_truthy(xaStrIn(hn, "vec", "__xa_par_vec"))) {
+  if ((al_equal(argc, 1n) && al_equal(hn, "strbuf-new"))) {
+    return "strbuf";
+  } else if (al_truthy(xaStrIn(hn, "vec", "__xa_par_vec"))) {
     return "vec";
   } else if ((al_truthy(xaStrIn(hn, "make-map", "map")) && al_equal(argc, 0n))) {
     return "map";
@@ -55530,7 +55736,9 @@ export function xaUqFreshRoP(hn: unknown, argc: unknown): unknown {
 export function xaUqUpdResultBase(hn: unknown, vbase: unknown): unknown {
   if (al_equal(hn, "i64-vec-set")) {
     return "i64-vec";
-  } else if ((al_equal(hn, "f64-vec-set") || al_equal(hn, "f64-vec-axpy"))) {
+  } else if ((al_equal(hn, "f64-vec-set") ||
+    al_equal(hn, "f64-vec-axpy") ||
+    al_equal(hn, "ffi-read-f64-vec-into!"))) {
     return "f64-vec";
   } else if (al_equal(hn, "f32-vec-set")) {
     return "f32-vec";
@@ -55552,7 +55760,9 @@ export function xaUqUpdResultBase(hn: unknown, vbase: unknown): unknown {
  * `f64-vec-axpy`, `0` for `*-set`/`put`/`del`, else `-1`).
  */
 export function xaUqUpdTargetIdx(hn: unknown, argc: unknown): unknown {
-  if ((al_equal(argc, 3n) && al_equal(hn, "f64-vec-axpy"))) {
+  if ((al_truthy(xaStrbufUpdateP(hn, argc)) || (al_equal(argc, 1n) && al_equal(hn, "strbuf-clear!")))) {
+    return 0n;
+  } else if ((al_equal(argc, 3n) && al_equal(hn, "f64-vec-axpy"))) {
     return 2n;
   } else if (((al_equal(argc, 3n) &&
       (al_equal(hn, "put") ||
@@ -55563,7 +55773,8 @@ export function xaUqUpdTargetIdx(hn: unknown, argc: unknown): unknown {
         al_equal(hn, "i32-vec-set") ||
         al_equal(hn, "u8-vec-set") ||
         al_equal(hn, "u8-vec-copy-str") ||
-        al_equal(hn, "map-put"))) ||
+        al_equal(hn, "map-put") ||
+        al_equal(hn, "ffi-read-f64-vec-into!"))) ||
     (al_equal(argc, 2n) && (al_equal(hn, "map-del") || al_equal(hn, "del"))))) {
     return 0n;
   } else {

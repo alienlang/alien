@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 581 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 584 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -979,18 +979,51 @@ export function xaAirOptBlkSuccsArgs(args: unknown, blkidx: unknown, acc: unknow
   }
 }
 
-/** Scans block instructions for h.catch.enter handler targets without allocating per-block maps. */
+/** Scans block instructions for h.catch.enter and h.case targets without allocating per-block maps. */
 export function xaAirOptBlkSuccsInsts(insts: unknown, i: unknown, n: unknown, blkidx: unknown, acc: unknown, seen: unknown, cnt: unknown): unknown {
   if ((i >= n)) {
     return acc;
   } else {
     const ins = al_vec_ref(insts, i);
     const op = xaAirInstOp(ins);
-    if ((al_equal(op, "h.catch.enter") || al_eq(op, sym("h.catch.enter")))) {
+    if ((al_equal(op, "h.catch.enter") ||
+      al_eq(op, sym("h.catch.enter")) ||
+      al_equal(op, "h.case") ||
+      al_eq(op, sym("h.case")))) {
       const res = xaAirOptBlkSuccsArgs(xaAirInstArgs(ins), blkidx, acc, seen, cnt);
       return xaAirOptBlkSuccsInsts(insts, al_wrap((i + 1n)), n, blkidx, nth(0n, res), nth(1n, res), nth(2n, res));
     } else {
       return xaAirOptBlkSuccsInsts(insts, al_wrap((i + 1n)), n, blkidx, acc, seen, cnt);
+    }
+  }
+}
+
+/** Checks whether any instruction in insts[i..n) is an h.case body-level dispatch. */
+// local
+function xaAirOptInstsHasHcaseP(insts: readonly unknown[], i: bigint, n: bigint): boolean {
+  if ((i >= n)) {
+    return null;
+  } else {
+    const op = xaAirInstOp(al_vec_ref(insts, i));
+    if ((al_equal(op, "h.case") || al_eq(op, sym("h.case")))) {
+      return true;
+    } else {
+      return xaAirOptInstsHasHcaseP(insts, al_wrap((i + 1n)), n);
+    }
+  }
+}
+
+/** Checks whether any block in `rpo` contains an h.case instruction whose arm targets must remain live. */
+// local
+function xaAirOptRpoHasHcaseP(rpo: unknown, blocks: readonly unknown[]): boolean {
+  if ((rpo === null)) {
+    return null;
+  } else {
+    const insts = xaAirBlkInsts(al_vec_ref(blocks, head(rpo)));
+    if (al_truthy(xaAirOptInstsHasHcaseP(insts, 0n, al_len(insts)))) {
+      return true;
+    } else {
+      return xaAirOptRpoHasHcaseP(tail(rpo), blocks);
     }
   }
 }
@@ -1441,7 +1474,12 @@ export function xaAirOptPruneUnreachableWithRpo(blocks: unknown, blkidx: unknown
   if ((nb <= 1n)) {
     return [blocks, blkidx, null, ((nb === 1n) ? [0n] : null)];
   } else {
-    const rr = ((rrOpt === null) ? xaAirOptBlksRpo(blocks, blkidx) : rrOpt);
+    const rr0 = ((rrOpt === null) ? xaAirOptBlksRpo(blocks, blkidx) : rrOpt);
+    const rr = (
+      ((xaAirOptRnCount(tail(rr0)) < nb) && al_truthy(xaAirOptRpoHasHcaseP(head(rr0), blocks)))
+        ? xaAirOptBlksRpoOpt(blocks, blkidx, true)
+        : rr0
+    );
     const rpo = head(rr);
     const rpoNum = tail(rr);
     if ((xaAirOptRnCount(rpoNum) === nb)) {
@@ -5514,7 +5552,20 @@ export function xaAirOptHFn(fn: unknown): unknown {
   const gvRr = (al_truthy(preChg) ? null : nth(3n, gv));
   const cr = xaAirOptHCfoldWithRpo(preBlks, blkidx1, ((gvRr === null) ? null : head(gvRr)));
   const pr = xaAirOptPruneUnreachableWithRpo(head(cr), blkidx1, ((al_truthy(preChg) || al_truthy(tail(cr))) ? null : gvRr));
-  const dr = xaAirOptDceAfterPrune(pr, hasHnd);
+  const hasHcase = (
+    (!al_truthy(hasHnd))
+      ? (
+        (al_len(nth(0n, pr)) > 1n)
+          ? (
+            (!(al_eq(nth(3n, pr), ((gvRr === null) ? null : head(gvRr)))))
+              ? xaAirOptRpoHasHcaseP(nth(3n, pr), nth(0n, pr))
+              : null
+          )
+          : null
+      )
+      : null
+  );
+  const dr = xaAirOptDceAfterPrune(pr, (al_truthy(hasHnd) ? hasHnd : hasHcase));
   const rf = (
     (al_truthy(tail(pt)) ||
       al_truthy(nth(2n, gv)) ||
@@ -12195,11 +12246,11 @@ export function xaAirOptLFn(fn0: unknown): unknown {
   const srRr = nth(2n, sr);
   const hasHcase = nth(3n, sr);
   const tr = ((nb <= 1n) ? cons(srBlks, null) : xaAirOptLJumpThreadCoreOpt(srBlks, hasHcase));
-  const rr0 = (al_truthy(tail(tr)) ? null : srRr);
+  const rr0 = ((al_truthy(tail(tr)) || al_truthy(hasHcase)) ? null : srRr);
   const sc = (
     (nb <= 1n)
       ? [head(tr), blkidx0, null, ((nb === 1n) ? cons([0n], mapPut(new Map(), 0n, 0n)) : null)]
-      : xaAirOptLSimpCfgCore(head(tr), blocks0, blkidx0, valtbl0, rr0, hasHnd, hasHcase)
+      : xaAirOptLSimpCfgCore(head(tr), blocks0, blkidx0, valtbl0, rr0, (al_truthy(hasHnd) ? hasHnd : hasHcase), hasHcase)
   );
   const scBlks = nth(0n, sc);
   const scBlkidx = nth(1n, sc);
@@ -13433,7 +13484,8 @@ export function xaAirOptSelftest(): unknown {
     xaAirOptStCheck((() => {
       const er = xaAirOptBlksRpoOpt([], null, null);
       return (al_bool((head(er) === null)) && al_bool((xaAirOptRnCount(tail(er)) === 0n)));
-    })(), "rpo-empty-blocks")
+    })(), "rpo-empty-blocks"),
+    xaAirOptStCheck(xaAirOptStHcaseKeptP(), "h-l-hcase-targets-kept")
   ];
   const fails = xaAirOptStCollectFails(checks, null);
   if ((fails === null)) {
@@ -13441,6 +13493,32 @@ export function xaAirOptSelftest(): unknown {
   } else {
     return [null, "xa-air-opt-selftest", fails];
   }
+}
+
+/** Self-test: both AIR-H and AIR-L optimizers preserve h.case arm target blocks and stay verifier-clean. */
+// local
+function xaAirOptStHcaseKeptP(): unknown {
+  const src = "(air-module st_hcase (func f ((x val)) -> (val) (attrs (effects trap) (caps)) (block entry ((x val)) (= (r val) (h.case x (foo (b1)) (default (b2)))) (ret r)) (block b1 () (ret x)) (block b2 () (ret x))))";
+  const pr = xaAirParseStr(src);
+  const ho = (al_truthy(xaAirErrP(pr)) ? pr : xaAirOptHMod(tail(pr)));
+  const hv = (al_truthy(xaAirErrP(ho)) ? [null, null] : xaAirVerifyMod(tail(ho)));
+  const hfn = (al_truthy(xaAirErrP(ho)) ? null : xaAirOptStFindFn(tail(ho), "f"));
+  const lo = (al_truthy(xaAirErrP(pr)) ? pr : xaAirOptLMod(tail(pr)));
+  const lv = (al_truthy(xaAirErrP(lo)) ? [null, null] : xaAirVerifyMod(tail(lo)));
+  const lfn = (al_truthy(xaAirErrP(lo)) ? null : xaAirOptStFindFn(tail(lo), "f"));
+  return (
+    al_bool((!(head(hv) === null))) &&
+    (
+      al_bool((!(hfn === null))) &&
+      (
+        al_bool((al_len(xaAirFnBlocks(hfn)) === 3n)) &&
+        (
+          al_bool((!(head(lv) === null))) &&
+          (al_bool((!(lfn === null))) && al_bool((al_len(xaAirFnBlocks(lfn)) === 3n)))
+        )
+      )
+    )
+  );
 }
 
 /**

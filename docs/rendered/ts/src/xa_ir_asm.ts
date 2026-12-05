@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 396 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 397 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -354,6 +354,8 @@ export function xaOpIdP(op: string): bigint {
     return 153n;
   } else if (al_equal(op, "paddd-xx")) {
     return 154n;
+  } else if (al_equal(op, "paddb-xx")) {
+    return 179n;
   } else if (al_equal(op, "pshufd-xxi")) {
     return 155n;
   } else if (al_equal(op, "pshufb-xx")) {
@@ -2493,6 +2495,7 @@ export function xaPeepOpModifiesRegP(ins: unknown, reg: unknown): unknown {
     case 175n:
     case 176n:
     case 178n:
+    case 179n:
     {
       return null;
     }
@@ -3791,6 +3794,7 @@ export function xaGcdRegpos(op: unknown): unknown {
     case 174n:
     case 175n:
     case 176n:
+    case 179n:
     {
       return null;
     }
@@ -5377,6 +5381,10 @@ export function xaGasInst(ins: unknown): unknown {
     {
       return xaGasXx("  paddd ", nth(1n, ins), nth(2n, ins));
     }
+    case 179n:
+    {
+      return xaGasXx("  paddb ", nth(1n, ins), nth(2n, ins));
+    }
     case 155n:
     {
       return xaCat5("  pshufd ", xaXmmName(nth(1n, ins)), ", ", xaXmmName(nth(2n, ins)), xaCat3(", ", String(nth(3n, ins)), "\n"));
@@ -5989,6 +5997,7 @@ export function xaInstSize(ins: unknown, pos: unknown): unknown {
     case 158n:
     case 159n:
     case 160n:
+    case 179n:
     {
       if (((nth(1n, ins) >= 8n) || (nth(2n, ins) >= 8n))) {
         return 5n;
@@ -6841,6 +6850,10 @@ export function xaEncInstRaw(ins: unknown, vaddr: unknown, lbls: unknown, acc: u
     case 154n:
     {
       return xaEncXxRaw(102n, 254n, nth(1n, ins), nth(2n, ins), acc);
+    }
+    case 179n:
+    {
+      return xaEncXxRaw(102n, 252n, nth(1n, ins), nth(2n, ins), acc);
     }
     case 155n:
     {
@@ -9619,6 +9632,17 @@ export function xaObjX64OptGet(opts: unknown, key: unknown, defval: unknown): un
   }
 }
 
+/** Attach optional human-readable display names (6th tuple element) to local symbol definitions for .symtab profiling. */
+export function xaObjX64ApplySymNames(syms: unknown, nameM: unknown, acc: unknown): unknown {
+  if ((syms === null)) {
+    return reverse(acc);
+  } else {
+    const s = head(syms);
+    const hit = ((nameM === null) ? null : nameM.get(nth(0n, s)));
+    return xaObjX64ApplySymNames(tail(syms), nameM, cons((stringp(hit) ? [nth(0n, s), nth(1n, s), nth(2n, s), nth(3n, s), nth(4n, s), hit] : s), acc));
+  }
+}
+
 /** Assemble x86-64 code/data IR into a relocatable ObjBundle ready for xa-obj-elf-emit. */
 export function xaEmitX64ObjBundle(codeInsts: unknown, dataInsts: unknown, bssSize: unknown, globalDefs: unknown, extSyms: unknown, opts: unknown): unknown {
   const ncode = xaNormInsts(codeInsts);
@@ -9642,7 +9666,9 @@ export function xaEmitX64ObjBundle(codeInsts: unknown, dataInsts: unknown, bssSi
   const bssM = xaRtBssBindLabels(rtBssLabels, 0n, head(bssR));
   const bssSyms = xaAppendFast(tail(bssR), xaObjX64MkSecSyms(rtBssLabels, sym("bss"), bssSize, sym("obj"), null));
   const extM = xaObjX64StrSet(extSyms, new Map());
-  const textSyms = xaObjX64MkSecSyms(textOrd, sym("text"), textSz, sym("func"), null);
+  const symNames = xaObjX64OptGet(opts, sym("sym-names"), null);
+  const textSyms0 = xaObjX64MkSecSyms(textOrd, sym("text"), textSz, sym("func"), null);
+  const textSyms = ((symNames === null) ? textSyms0 : xaObjX64ApplySymNames(textSyms0, symNames, null));
   const dataSyms = xaObjX64MkSecSyms(dataOrd, sym("data"), dataSz, sym("obj"), null);
   const localDefs = append(textSyms, append(dataSyms, bssSyms));
   const symM = xaObjX64SymMap(localDefs, new Map());

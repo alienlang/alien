@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 996 fns, 0 structs | 111 effectful]
+# [Alien pure view (python) | 1003 fns, 0 structs | 111 effectful]
 # effects: sys-exec=2, xa-jit-call=3, io=5
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -11408,21 +11408,23 @@ def xa_comp_tmpl_pieces(lut, s, i, end, acc):
         r = xa_comp_tmpl_run_direct(lut, s, i, end, 0, None)
         return xa_comp_tmpl_pieces(lut, s, nth(0, r), end, cons(cons(nth(1, r), reverse(nth(2, r))), acc))
 
-# Fast drop-in replacement for `xa-air-m4b-tmpl-shard` returning the identical 3-element shard sub-index.
+# Fast drop-in replacement for `xa-air-m4b-tmpl-shard` returning the identical 4-element shard sub-index.
 def xa_comp_tmpl_shard(lut, text, shard, o1, o2):
     n = al_len(text)
     if al_num_eq(n, 0):
-        return [[text, [], []], o1, o2]
+        return [[text, [], [], -1], o1, o2]
     else:
         e1 = string_find(text, "\n", 0)
         e2 = (-1 if (e1 < 0) else string_find(text, "\n", al_wrap((e1 + 1))))
         if ((e2 < 0) or (not al_num_eq(al_at(text, al_wrap((n - 1))), 10))):
             return xa_air_m4b_tmpl_corrupt()
         else:
+            lk = xa_air_m4b_tmpl_link_at(text, al_wrap((e2 + 1)), n)
+            r0 = (al_wrap((e2 + 1)) if (lk < 0) else al_wrap((string_find(text, "\n", lk) + 1)))
             dict_2 = xa_comp_tmpl_words(text, 0, e1, None)
-            recs = xa_air_m4b_tmpl_records(lut, text, al_wrap((e2 + 1)), n, dict_2, shard, o1, o2)
+            recs = xa_air_m4b_tmpl_records(lut, text, r0, n, dict_2, shard, o1, o2)
             return [
-                [text, dict_2, xa_comp_tmpl_pieces(lut, text, al_wrap((e1 + 1)), e2, None)],
+                [text, dict_2, xa_comp_tmpl_pieces(lut, text, al_wrap((e1 + 1)), e2, None), lk],
                 head(recs),
                 tail(recs)
             ]
@@ -11568,12 +11570,14 @@ def xa_comp_rt_full_fast():
     r = xa_comp_rt_full_fast_loop(xa_air_rt_full_merged_forms(), None, None, {})
     return [nth(0, r), nth(1, r), None, nth(2, r)]
 
-# Resolve every routine form in `rforms` to its template byte offset; returns nil if any routine lacks a template.
+# Resolve every routine (a raw form, or the name a template-selected runtime carries) to its template byte offset;
+# returns nil if any routine lacks a template.
 def xa_comp_rt_tmpl_starts(rforms, tmpl, mod, acc):
     if (rforms is None):
         return reverse(acc)
     else:
-        st = xa_air_m4b_tmpl_find(tmpl, xa_air_rt_routine_name(head(rforms)), mod)
+        f = head(rforms)
+        st = xa_air_m4b_tmpl_find(tmpl, (f if stringp(f) else xa_air_rt_routine_name(f)), mod)
         if (st is None):
             return None
         else:
@@ -11653,6 +11657,7 @@ def xa_comp_rt_build_tmpl_tasks(bmap, k, nworkers, id0, id_step, cmodw, tmpl, co
 
 # Lower raw runtime routines and compile them like `xa-air-par-compile-fns` (identical code, IDs and chunking),
 # preferring fast template-only workers when every routine hits the template table and falling back lazily otherwise.
+# `rforms` holds raw forms or, from the template-only selection, routine names (mapped back to forms before lowering).
 # Returns (cmod sst per-routine-bclo-lists-in-module-order); the lists are nil when `bclo-tbl` is nil.
 def xa_air_par_lower_compile_rt(rforms, target_s, sigs, bclo_tbl, mod_data, fn_lbl_map, data_map, cmod, sst0, tmpl):
     n = xa_list_len(rforms)
@@ -11682,7 +11687,7 @@ def xa_air_par_lower_compile_rt(rforms, target_s, sigs, bclo_tbl, mod_data, fn_l
                                             (
                                                 lambda tasks:
                                                     pmap_vec(xa_air_par_rt_lower_compile_chunk, tasks)
-                                            )(xa_air_split_chunks_rr(rforms, nworkers, id0, 10000000, cmodw, flm1, dm1, sigs1, [target_s, bclo_tbl, tmpl]))
+                                            )(xa_air_split_chunks_rr(xa_air_rt_named_forms(rforms), nworkers, id0, 10000000, cmodw, flm1, dm1, sigs1, [target_s, bclo_tbl, tmpl]))
                                     )((xa_be_x64_build_data_map_loop(mod_data, {}) if (data_map is None) else data_map))
                             )((
                                     xa_air_rt_add_tramp_lbls(xa_air_rt_hdr_lbl_loop(full_forms, {}))
@@ -11715,7 +11720,7 @@ def xa_air_par_lower_compile_rt(rforms, target_s, sigs, bclo_tbl, mod_data, fn_l
             else fn_lbl_map
         )
         dm1 = (xa_be_x64_build_data_map_loop(mod_data, {}) if (data_map is None) else data_map)
-        fns = xa_air_rt_lower_routines(rforms, target_s, sigs1)
+        fns = xa_air_rt_lower_routines(xa_air_rt_named_forms(rforms), target_s, sigs1)
         cpr = xa_air_compile_fns_loop(fns, flm1, dm1, cmod, None, sst0)
         return [
             head(cpr),
@@ -12214,16 +12219,19 @@ def xa_air_m4b_rt_data_pal():
                                                                                                     lambda __th_12:
                                                                                                         (
                                                                                                             lambda __th_13:
-                                                                                                                xa_air_m4b_data_z("rt_lib_init_errbuf", 256, __th_13)
-                                                                                                        )(xa_air_m4b_data_z("rt_lib_pool_thr", 128, __th_12))
-                                                                                                )(xa_rt_data_q("rt_has_fsgsbase", 0, __th_11))
-                                                                                        )(xa_rt_data_q("rt_lib_orphan_msgs", 0, __th_10))
-                                                                                )(xa_rt_data_q("rt_pool_stop", 0, __th_9))
-                                                                        )(xa_rt_data_q("rt_lib_stopping", 0, __th_8))
-                                                                )(xa_rt_data_q("rt_lib_thr_live", 0, __th_7))
-                                                        )(xa_rt_data_q("rt_lib_tc_key", 0, __th_6))
-                                                )(xa_rt_data_q("rt_lib_tc_count", 0, __th_5))
-                                        )(xa_rt_data_q("rt_lib_init_owner", 0, __th_4))
+                                                                                                                (
+                                                                                                                    lambda __th_14:
+                                                                                                                        xa_air_m4b_data_z("rt_lib_init_errbuf", 256, __th_14)
+                                                                                                                )(xa_air_m4b_data_z("rt_lib_pool_thr", 128, __th_13))
+                                                                                                        )(xa_rt_data_q("rt_has_fsgsbase", 0, __th_12))
+                                                                                                )(xa_rt_data_q("rt_lib_orphan_msgs", 0, __th_11))
+                                                                                        )(xa_rt_data_q("rt_pool_stop", 0, __th_10))
+                                                                                )(xa_rt_data_q("rt_lib_stopping", 0, __th_9))
+                                                                        )(xa_rt_data_q("rt_lib_thr_live", 0, __th_8))
+                                                                )(xa_rt_data_q("rt_lib_tc_key", 0, __th_7))
+                                                        )(xa_rt_data_q("rt_lib_tc_count", 0, __th_6))
+                                                )(xa_rt_data_q("rt_lib_init_owner", 0, __th_5))
+                                        )(xa_rt_data_q("rt_lib_err_active", 0, __th_4))
                                 )(xa_rt_data_q("rt_lib_init_state", 0, __th_3))
                         )(xa_rt_data_q("rt_lib_lifecycle_lock", 0, __th_2))
                 )(xa_rt_data_q("rt_perm_chunk_head", 0, __th_1))
@@ -14884,9 +14892,9 @@ def xa_air_m4b_merge_bclos_loop(xs, seen, acc):
 def xa_air_m4b_merge_bclos(a, b):
     return xa_air_m4b_merge_bclos_loop(xa_append_fast(a, b), {}, None)
 
-# Build the set of runtime functions directly called by M4b trampolines, quote/bignum init, and builtin closures for RT tree-shaking.
-def xa_air_m4b_extra_roots_opts(cmod, bclo_refs, bclo_tbl, uses_jit_p):
-    r0a = [
+# Runtime functions the fixed M4b trampolines, startup and CLI paths call in every static ELF, whatever the program.
+def xa_air_m4b_static_rt_roots():
+    return [
         "rt_gc_run",
         "rt_intern_buf",
         "rt_err_notfn",
@@ -14933,6 +14941,10 @@ def xa_air_m4b_extra_roots_opts(cmod, bclo_refs, bclo_tbl, uses_jit_p):
         "rt_cli_emit_result",
         "rt_print_profile"
     ]
+
+# Build the set of runtime functions directly called by M4b trampolines, quote/bignum init, and builtin closures for RT tree-shaking.
+def xa_air_m4b_extra_roots_opts(cmod, bclo_refs, bclo_tbl, uses_jit_p):
+    r0a = xa_air_m4b_static_rt_roots()
     r0 = (
         cons("rt_sandbox_worker_main", cons("rt_w2s_jit_cli_exec", cons("rt_w2s_jit_cli_cleanup", r0a)))
         if al_truthy(uses_jit_p)
@@ -15813,7 +15825,14 @@ def xa_air_m4b_select_rt_raw(u_refs, cmod0b, uses_jit_p, bclo_refs0, has_quos_p,
     return xa_air_m4b_select_rt_raw_indexed(u_refs, cmod0b, uses_jit_p, bclo_refs0, has_quos_p, bclo_tbl, None)
 
 # Use dependency prefixes from the same index used by the linker, falling back to the raw graph for missing records.
+# With a complete index (every shard has its link line and every reached routine a record) a non-sandbox compile
+# selects, orders and filters the runtime from the tables alone (`xa-air-m4b-select-rt-tmpl`).
 def xa_air_m4b_select_rt_raw_indexed(u_refs, cmod0b, uses_jit_p, bclo_refs0, has_quos_p, bclo_tbl, index):
+    return xa_air_m4b_select_rt_raw_prep(u_refs, cmod0b, uses_jit_p, bclo_refs0, has_quos_p, bclo_tbl, index, None)
+
+# `xa-air-m4b-select-rt-raw-indexed` handing a fused wave's runtime preparation `prep` (`xa-air-m4b-rt-prep`, or nil)
+# to the template-only selection.
+def xa_air_m4b_select_rt_raw_prep(u_refs, cmod0b, uses_jit_p, bclo_refs0, has_quos_p, bclo_tbl, index, prep):
     if al_truthy(uses_jit_p):
         if al_truthy(xa_air_m4b_tmpl_have_p()):
             return xa_comp_rt_full_fast()
@@ -15827,33 +15846,109 @@ def xa_air_m4b_select_rt_raw_indexed(u_refs, cmod0b, uses_jit_p, bclo_refs0, has
             else er0
         )
         roots = xa_air_m4b_unbacked_jit_roots(u_refs, bclo_refs0, extra_roots)
-        r1 = xa_air_rt_shaken_raw_from_refs_opts("x86-64", u_refs, roots, True, index)
-        nm1 = xa_air_rt_rform_names_map(nth(1, r1), {})
-        if (al_truthy(xa_sb_has_p("rt_b_xa_jit_sandbox_isolated", nm1)) and
-            (not al_truthy(xa_sb_has_p("rt_sandbox_worker_main", nm1)))):
-            r2 = xa_air_rt_shaken_raw_from_refs_opts(
-                "x86-64",
-                u_refs,
-                cons("rt_sandbox_worker_main", roots),
-                True,
-                index
-            )
-            return xa_append_fast(r2, [xa_air_rt_rform_names_map(nth(1, r2), {})])
+        fast = (
+            None
+            if ((index is None) or al_truthy(xa_cmod_sandbox_p(cmod0b)))
+            else xa_air_m4b_select_rt_tmpl(index, u_refs, roots, bclo_tbl, prep)
+        )
+        if (not (fast is None)):
+            return fast
         else:
-            return xa_append_fast(r1, [nm1])
+            r1 = xa_air_rt_shaken_raw_from_refs_opts("x86-64", u_refs, roots, True, index)
+            nm1 = xa_air_rt_rform_names_map(nth(1, r1), {})
+            if (al_truthy(xa_sb_has_p("rt_b_xa_jit_sandbox_isolated", nm1)) and
+                (not al_truthy(xa_sb_has_p("rt_sandbox_worker_main", nm1)))):
+                r2 = xa_air_rt_shaken_raw_from_refs_opts(
+                    "x86-64",
+                    u_refs,
+                    cons("rt_sandbox_worker_main", roots),
+                    True,
+                    index
+                )
+                return xa_append_fast(r2, [xa_air_rt_rform_names_map(nth(1, r2), {})])
+            else:
+                return xa_append_fast(r1, [nm1])
+
+# Template-only runtime selection for a static x86-64 compile: walk the dependency prefixes, order the reached routines
+# by the shards' link lines and keep only the portable data they reference, never loading the raw routine forms (their
+# lazily fixed quote images, merge and per-routine maps cost the critical path milliseconds and megabytes). Returns
+# (data routine-names nil nil visited), the shape of `xa-air-m4b-select-rt-raw-indexed` with names in place of forms
+# and the visited set (a superset that agrees on every routine name) as the kept-name set, or nil when a shard lacks
+# its link line, a reached routine lacks a record, or the template workers would not link the whole runtime. With the
+# wave's preparation `prep` the walk starts from its closed set, the data records come pre-parsed and a sixth element
+# holds (per-record-closure-lists) for the closure merge.
+def xa_air_m4b_select_rt_tmpl(index, u_refs, roots, bclo_tbl, prep):
+    li = xa_air_m4b_tmpl_link_info(index, 0, None, {})
+    if (li is None):
+        return None
+    else:
+        rnames = head(li)
+        recs = al_at(index, 3)
+        wl0 = xa_air_m4b_tmpl_err_roots(
+            rnames,
+            xa_rev_prepend(xa_air_rt_shake_core_roots(), xa_rev_prepend(roots, u_refs))
+        )
+        v0 = xa_air_m4b_tmpl_reach(
+            wl0,
+            ({} if ((prep is None) or (al_at(prep, 4) is None)) else al_at(prep, 4)),
+            recs,
+            tail(li),
+            bclo_tbl,
+            index
+        )
+        v1 = (
+            xa_air_m4b_tmpl_reach(["rt_sandbox_worker_main"], v0, recs, tail(li), bclo_tbl, index)
+            if ((not (v0 is None)) and
+                al_truthy(xa_sb_has_p("rt_b_xa_jit_sandbox_isolated", v0)) and
+                (not al_truthy(xa_sb_has_p("rt_sandbox_worker_main", v0))))
+            else v0
+        )
+        kept = (None if (v1 is None) else xa_air_m4b_tmpl_kept(rnames, v1, recs, None))
+        if (xa_list_len(kept) < 48):
+            return None
+        elif (prep is None):
+            pal = xa_air_rt_pal_data()
+            return [
+                xa_air_rt_live_data_forms(
+                    xa_air_rt_full_data_forms_pal(pal),
+                    xa_air_m4b_static_pal_labels(pal),
+                    v1,
+                    None
+                ),
+                kept,
+                None,
+                None,
+                v1
+            ]
+        else:
+            live = xa_air_rt_live_data_items(al_at(prep, 1), v1, None, None)
+            return [head(live), kept, None, None, v1, [tail(live)]]
 
 # M4b Stage 2 from pre-scanned user runtime refs: shake (or keep whole for JIT hosts) and lower-compile the runtime,
 # stream trampolines + compat/stubs from offset 176 (or 272 when `jit-note-p` reserves the AIR JIT ELF note), and
 # collect `rt_jit_symtab` entries; returns (cmod sst bclo-refs jit-syms).
 def xa_air_m4b_stage2_rt_from_refs(u_refs, cmod0b, uses_jit_p, bclo_refs0, has_quos_p, jit_note_p):
+    return xa_air_m4b_stage2_rt_prep(u_refs, cmod0b, uses_jit_p, bclo_refs0, has_quos_p, jit_note_p, None)
+
+# `xa-air-m4b-stage2-rt-from-refs` reusing a fused wave's runtime preparation `prep` (`xa-air-m4b-rt-prep`, or nil):
+# its template index, its trampoline stream when no JIT note moves the code offset, and its closed root set and parsed
+# data records for the selection.
+def xa_air_m4b_stage2_rt_prep(u_refs, cmod0b, uses_jit_p, bclo_refs0, has_quos_p, jit_note_p, prep):
     bclo_tbl = xa_air_rt_bclo_table()
-    index = xa_comp_tmpl_index(xa_air_m4b_tmpl_texts())
-    raw = xa_air_m4b_select_rt_raw_indexed(u_refs, cmod0b, uses_jit_p, bclo_refs0, has_quos_p, bclo_tbl, index)
+    index = (xa_comp_tmpl_index(xa_air_m4b_tmpl_texts()) if (prep is None) else al_at(prep, 5))
+    raw = xa_air_m4b_select_rt_raw_prep(u_refs, cmod0b, uses_jit_p, bclo_refs0, has_quos_p, bclo_tbl, index, prep)
     rt_data = nth(0, raw)
     rt_rforms = nth(1, raw)
     rt_fn_lbl_map = nth(3, raw)
-    sst0 = xa_stream_new((xa_elf_air_jit_code_off() if al_truthy(jit_note_p) else 176), None)
-    sst1a = xa_stream_add_ir(xa_air_m4b_trampoline_ir(), 4194304, sst0)
+    sst1a = (
+        al_at(prep, 0)
+        if ((not (prep is None)) and (not al_truthy(jit_note_p)))
+        else xa_stream_add_ir(
+            xa_air_m4b_trampoline_ir(),
+            4194304,
+            xa_stream_new((xa_elf_air_jit_code_off() if al_truthy(jit_note_p) else 176), None)
+        )
+    )
     sst1 = (
         xa_stream_add_ir(xa_air_m4b_jit_compat_ir(), 4194304, sst1a)
         if al_truthy(uses_jit_p)
@@ -15865,11 +15960,7 @@ def xa_air_m4b_stage2_rt_from_refs(u_refs, cmod0b, uses_jit_p, bclo_refs0, has_q
     rpr = xa_air_par_lower_compile_rt(rt_rforms, "x86-64", nth(2, raw), (None if al_truthy(uses_jit_p) else bclo_tbl), rt_data, rt_fn_lbl_map, None, cmod0b, sst1, index)
     cmod0d = nth(0, rpr)
     sst2 = nth(1, rpr)
-    bclo_refs = (
-        map_keys(bclo_tbl)
-        if al_truthy(uses_jit_p)
-        else xa_air_m4b_merge_bclos(bclo_refs0, xa_air_rt_bclo_refs_from_fn_lists(nth(2, rpr), rt_data, cmod0b, bclo_tbl))
-    )
+    bclo_refs = (map_keys(bclo_tbl) if al_truthy(uses_jit_p) else (xa_air_m4b_merge_bclos(bclo_refs0, xa_air_rt_bclo_refs_from_lists(nth(2, rpr), head(nth(5, raw)))) if pairp(nth(5, raw)) else xa_air_m4b_merge_bclos(bclo_refs0, xa_air_rt_bclo_refs_from_fn_lists(nth(2, rpr), rt_data, None, bclo_tbl))))
     jit_syms = (
         (
             lambda rt_data0:
@@ -16475,16 +16566,71 @@ def xa_air_m4b_mk_hfn_tasks(chunks, k, id0, cmodw, data_kinds, fn_lbl_map, data_
         item = (raw if (tag is None) else cons(tag, raw))
         return xa_air_m4b_mk_hfn_tasks(tail(chunks), al_wrap((k + 1)), id0, cmodw, data_kinds, fn_lbl_map, data_map, top_fn, wopts, tag, cons(item, acc))
 
-# `pmap-vec` worker for a non-JIT fused wave that carries a deferred type check: `(tychk . chk)` runs the check,
-# `(hfn . task)` and `(def . task)` return the complete fused AIR-H / def chunk results.
+# `pmap-vec` worker for a non-JIT fused wave: `(tychk . chk)` runs a deferred type check, `(rtprep . task)` the runtime
+# preparation (`xa-air-m4b-rt-prep`), and `(hfn . task)` and `(def . task)` return the complete fused AIR-H / def chunk
+# results.
 def xa_air_m4b_chk_wave_worker(task):
     tag = head(task)
     if al_eq(tag, sym("tychk")):
         return xa_air_run_deferred_chk(tail(task))
+    elif al_eq(tag, sym("rtprep")):
+        return xa_air_m4b_rt_prep(tail(task))
     elif al_eq(tag, sym("hfn")):
         return xa_air_m4b_par_fused_hfunc_chunk(tail(task))
     else:
         return xa_air_m4b_par_fused_chunk(tail(task))
+
+# Runtime work a shaken static M4b compile needs from no user runtime reference, run as one more task of the fused user
+# wave (a worker that finished its chunks takes it while the slowest chunk finishes) instead of on the critical path
+# after the wave: the trampoline stream at the static code offset, the parsed non-PAL portable data records with their
+# builtin closures, the builtin closures of a module's data and quotes and of AIR data, the template index and the
+# template reachability closure of the roots every static ELF keeps (nil without complete templates). Transferring
+# them back costs the main thread far less than building them. `task` is (cmodp-or-nil ir-data-or-nil).
+# Returns #(trampoline-sst data-items cmod-bclos data-bclos visited index).
+def xa_air_m4b_rt_prep(task):
+    return xa_air_m4b_rt_prep_index(task, xa_comp_tmpl_index(xa_air_m4b_tmpl_texts()))
+
+# `xa-air-m4b-rt-prep` over a given template index (the template generator checks freshly built tables with it).
+def xa_air_m4b_rt_prep_index(task, index):
+    cmodp = nth(0, task)
+    md = nth(1, task)
+    bclo_tbl = xa_air_rt_bclo_table()
+    pal = xa_air_rt_pal_data()
+    li = xa_air_m4b_tmpl_link_info(index, 0, None, {})
+    return [
+        xa_stream_add_ir(xa_air_m4b_trampoline_ir(), 4194304, xa_stream_new(176, None)),
+        xa_air_rt_static_data_items(
+            xa_air_rt_full_data_forms_pal(pal),
+            xa_air_m4b_static_pal_labels(pal),
+            bclo_tbl,
+            None
+        ),
+        (None if (cmodp is None) else xa_air_rt_collect_bclo_refs(None, cmodp)),
+        (None if (md is None) else reverse(tail(xa_air_rt_scan_sexp_bclos(md, bclo_tbl, {}, None)))),
+        (
+            None
+            if (li is None)
+            else xa_air_m4b_tmpl_reach(
+                xa_air_m4b_tmpl_err_roots(
+                    head(li),
+                    xa_rev_prepend(xa_air_rt_shake_core_roots(), xa_air_m4b_static_rt_roots())
+                ),
+                {},
+                al_at(index, 3),
+                tail(li),
+                bclo_tbl,
+                index
+            )
+        ),
+        index
+    ]
+
+# The PAL-only data labels a static x86-64 ELF drops unconditionally (keeping `rt_d_ffi_*` gated by `rt_ffi_trap_msg`).
+def xa_air_m4b_static_pal_labels(pal):
+    if al_truthy(xa_air_rt_static_target_p("x86-64")):
+        return xa_air_rt_pal_nonffi_label_set(pal, {})
+    else:
+        return {}
 
 # Collect `v[i..k)` into a fresh vector, walking `k` down (used to drop the deferred-check slot from wave results).
 def xa_air_vec_from_loop(v, i, k, acc):
@@ -16493,19 +16639,19 @@ def xa_air_vec_from_loop(v, i, k, acc):
     else:
         return xa_air_vec_from_loop(v, i, al_wrap((k - 1)), cons(al_at(v, al_wrap((k - 1))), acc))
 
-# Results of a fused wave `tasks` (`hfn` or `def` chunk tasks). A pending deferred type check `chk` runs as the last
-# task, so the heaviest (first) chunk still starts at once on the calling thread; any wave error sends
+# Results of a fused wave `tasks` (`hfn` or `def` chunk tasks) plus the runtime preparation task `prep`
+# ((cmodp ir-data), see `xa-air-m4b-rt-prep`) queued after the chunks. A pending deferred type check `chk` runs as the
+# last task, so the heaviest (first) chunk still starts at once on the calling thread; any wave error sends
 # `xa-compile-air-m4b-elf-full-prof` to its canonical fallback, so a type error still outranks every codegen trap.
-def xa_air_m4b_pmap_fused(tasks, tag, chk):
-    if (not (chk is None)):
-        n = al_len(tasks)
-        tl = xa_air_m4b_tag_tasks_loop(tasks, tag, al_wrap((n - 1)), [cons(sym("tychk"), chk)])
-        rv = pmap_vec(xa_air_m4b_chk_wave_worker, xa_air_list_to_vec(tl))
-        return xa_air_vec_from_loop(rv, 0, n, None)
-    elif al_eq(tag, sym("hfn")):
-        return pmap_vec(xa_air_m4b_par_fused_hfunc_chunk, tasks)
-    else:
-        return pmap_vec(xa_air_m4b_par_fused_chunk, tasks)
+# Returns (chunk-results . preparation).
+def xa_air_m4b_pmap_fused(tasks, tag, chk, prep):
+    n = al_len(tasks)
+    tail_2 = cons(cons(sym("rtprep"), prep), (None if (chk is None) else [cons(sym("tychk"), chk)]))
+    rv = pmap_vec(
+        xa_air_m4b_chk_wave_worker,
+        xa_air_list_to_vec(xa_air_m4b_tag_tasks_loop(tasks, tag, al_wrap((n - 1)), tail_2))
+    )
+    return cons(xa_air_vec_from_loop(rv, 0, n, None), al_at(rv, n))
 
 # Tag every task of `tasks[0..i]` with `tag`, preserving order.
 def xa_air_m4b_tag_tasks_loop(tasks, tag, i, acc):
@@ -16585,10 +16731,9 @@ def xa_air_m4b_finish_hmod_par(cmod0, top_fn, prof, hfuncs, mod_data, chk):
     f_sp = xa_air_split_top_fn(hfuncs, top_fn, xa_cmod_xcmfuns(cmodp), None, None)
     u_hfns = head(f_sp)
     top_hfns = tail(f_sp)
-    pre_jit_p = al_or(
-        xa_air_m4b_hfuncs_jit_p(hfuncs),
-        lambda: xa_air_m4b_any_full_runtime_ref_p(xa_air_rt_collect_bclo_refs(None, cmodp))
-    )
+    hjit = xa_air_m4b_hfuncs_jit_p(hfuncs)
+    cmod_bclos0 = (None if al_truthy(hjit) else xa_air_rt_collect_bclo_refs(None, cmodp))
+    pre_jit_p = (hjit if al_truthy(hjit) else xa_air_m4b_any_full_runtime_ref_p(cmod_bclos0))
     cmodw = xa_air_m4b_worker_cmod(cmodp, prof)
     id0 = xa_cmod_xcmid(cmodp)
     n_u = xa_list_len(u_hfns)
@@ -16640,7 +16785,9 @@ def xa_air_m4b_finish_hmod_par(cmod0, top_fn, prof, hfuncs, mod_data, chk):
                 else u_tasks
             )
         )
-        raw_vec = xa_air_m4b_pmap_fused(all_tasks, sym("hfn"), chk)
+        wave = xa_air_m4b_pmap_fused(all_tasks, sym("hfn"), chk, [None, mod_data])
+        raw_vec = head(wave)
+        prep = tail(wave)
         top_raw = (al_at(raw_vec, k_user) if al_truthy(has_top) else None)
         unp0 = xa_air_m4b_unpack_fused_loop(raw_vec, 0, k_user, None, pre_jit_p, {}, None, {}, None, None)
         unp = (
@@ -16666,12 +16813,8 @@ def xa_air_m4b_finish_hmod_par(cmod0, top_fn, prof, hfuncs, mod_data, chk):
         chunk_bclos = nth(2, unp)
         u_refs = nth(3, unp)
         has_quos_p = nth(4, unp)
-        md_bclos = (
-            None
-            if al_truthy(jit_chunks)
-            else reverse(tail(xa_air_rt_scan_sexp_bclos(mod_data, xa_air_rt_bclo_table(), {}, None)))
-        )
-        cmod_bclos = (None if al_truthy(jit_chunks) else xa_air_rt_collect_bclo_refs(None, cmodp))
+        md_bclos = (None if al_truthy(jit_chunks) else al_at(prep, 3))
+        cmod_bclos = (None if al_truthy(jit_chunks) else cmod_bclos0)
         bclo_refs0 = (
             None
             if al_truthy(jit_chunks)
@@ -16680,7 +16823,7 @@ def xa_air_m4b_finish_hmod_par(cmod0, top_fn, prof, hfuncs, mod_data, chk):
         uses_jit_p = (jit_chunks if al_truthy(jit_chunks) else xa_air_m4b_any_full_runtime_ref_p(bclo_refs0))
         jit_note_p = xa_air_m4b_jit_note_p(uses_jit_p, cmodp)
         cmod_rt0 = xa_cmod_upd(cmodp, _id, (id0 + ((k_user + 3) * 10000000)))
-        s2 = xa_air_m4b_stage2_rt_from_refs(u_refs, cmod_rt0, uses_jit_p, bclo_refs0, has_quos_p, jit_note_p)
+        s2 = xa_air_m4b_stage2_rt_prep(u_refs, cmod_rt0, uses_jit_p, bclo_refs0, has_quos_p, jit_note_p, prep)
         cmod0d = nth(0, s2)
         sst2 = nth(1, s2)
         bclo_refs = nth(2, s2)
@@ -16875,7 +17018,9 @@ def xa_compile_air_m4b_cmod_elf_plan(cmod0, prof, chk):
                         else u_tasks
                     )
                 )
-                raw_vec = xa_air_m4b_pmap_fused(all_tasks, sym("def"), chk)
+                wave = xa_air_m4b_pmap_fused(all_tasks, sym("def"), chk, [cmodp, None])
+                raw_vec = head(wave)
+                prep = tail(wave)
                 top_raw = (al_at(raw_vec, k_user) if al_truthy(has_top) else None)
                 unp0 = xa_air_m4b_unpack_fused_loop(raw_vec, 0, k_user, None, pre_jit_p, {}, None, {}, None, None)
                 unp = (
@@ -16901,12 +17046,12 @@ def xa_compile_air_m4b_cmod_elf_plan(cmod0, prof, chk):
                 chunk_bclos = nth(2, unp)
                 u_refs = nth(3, unp)
                 has_quos_p = nth(4, unp)
-                cmod_bclos = (None if al_truthy(jit_chunks) else xa_air_rt_collect_bclo_refs(None, cmodp))
+                cmod_bclos = (None if al_truthy(jit_chunks) else al_at(prep, 2))
                 bclo_refs0 = (None if al_truthy(jit_chunks) else xa_air_m4b_merge_bclos(chunk_bclos, cmod_bclos))
                 uses_jit_p = (jit_chunks if al_truthy(jit_chunks) else xa_air_m4b_any_full_runtime_ref_p(bclo_refs0))
                 jit_note_p = xa_air_m4b_jit_note_p(uses_jit_p, cmodp)
                 cmod_rt0 = xa_cmod_upd(cmodp, _id, (id0 + ((k_user + 3) * 10000000)))
-                s2 = xa_air_m4b_stage2_rt_from_refs(u_refs, cmod_rt0, uses_jit_p, bclo_refs0, has_quos_p, jit_note_p)
+                s2 = xa_air_m4b_stage2_rt_prep(u_refs, cmod_rt0, uses_jit_p, bclo_refs0, has_quos_p, jit_note_p, prep)
                 cmod0d = nth(0, s2)
                 sst2 = nth(1, s2)
                 bclo_refs = nth(2, s2)

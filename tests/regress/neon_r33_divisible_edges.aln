@@ -1,0 +1,62 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Adversarial parity coverage for #209 (fx= (fxmod x C) 0) Granlund-Montgomery divisibility lowering:
+;; maximum power-of-two shift s=58 (d = +/-3*2^58), literal and runtime non-fixnum traps when the mod
+;; result goes dead, nested fxmod, cross-block and refined dividends, and zero-divisor trap preservation.
+
+;; Check divisibility by the largest even odd-factor fixnum divisor (+3 * 2^58, s = 58, q = 3).
+(def- dv-max-shift (x) (fx= (fxmod x 864691128455135232) 0))
+
+;; Check divisibility by the negative counterpart (-3 * 2^58, s = 58, q = 3).
+(def- dv-max-shift-neg (x) (fx= 0 (fxmod x -864691128455135232)))
+
+;; Trap when a runtime non-fixnum reaches a rewritten (fx= (fxmod x 3) 0) whose remainder goes dead.
+(def- dv3-dyn (x) (fx= (fxmod x 3) 0))
+
+;; Trap on literal non-fixnum dividends so DCE never drops the dominating fixnum tag check.
+(def- trap-str () (fx= (fxmod "bad" 3) 0))
+
+;; Trap on a literal float dividend under rewritten divisibility.
+(def- trap-f64 () (fx= (fxmod 1.5 3) 0))
+
+;; Trap on a literal BigInt dividend just above FX_MAX.
+(def- trap-big () (fx= (fxmod 1152921504606846976 3) 0))
+
+;; Exercise nested fxmod where the outer divisibility depends on the inner remainder.
+(def- nested-mod (x)
+  (let* ((m1 (fxmod x 15))
+         (m2 (fxmod m1 3)))
+    (list (fx= m1 0) (fx= m2 0) m1 m2)))
+
+;; Exercise cross-block h.fx.mod -> h.fx.eq and refined dividends across branches.
+(def- refined-cross (x flag)
+  (if (numberp x)
+    (let ((m (fxmod x 9)))
+      (cond
+        (flag (if (fx= m 0) 100 200))
+        ((fx= 0 m) 300)
+        (t 400)))
+    -1))
+
+;; Ensure a constant-propagated zero divisor is never rewritten and still traps with div0.
+(def- zero-div (x)
+  (let ((c 0))
+    (fx= (fxmod x c) 0)))
+
+;; Verify all edge divisibility cases agree across -O1, -O2, GC64K, AArch64, and alien-eval.
+(def main () !try
+  (let ((mn (fx- -1152921504606846975 1))
+        (mx 1152921504606846975)
+        (d 864691128455135232))
+    (list
+      (list (dv-max-shift 0) (dv-max-shift d) (dv-max-shift (fx- 0 d))
+            (dv-max-shift (fx- d 1)) (dv-max-shift mn) (dv-max-shift mx))
+      (list (dv-max-shift-neg 0) (dv-max-shift-neg d) (dv-max-shift-neg (fx- 0 d))
+            (dv-max-shift-neg (fx+ d 1)) (dv-max-shift-neg mn) (dv-max-shift-neg mx))
+      (list (at (xa-try trap-str) 0)
+            (at (xa-try trap-f64) 0)
+            (at (xa-try trap-big) 0)
+            (at (xa-try (lambda () (dv3-dyn "dyn"))) 0)
+            (at (xa-try (lambda () (dv3-dyn nil))) 0)
+            (at (xa-try (lambda () (zero-div 12))) 0))
+      (list (nested-mod 0) (nested-mod 30) (nested-mod 9) (nested-mod -9) (nested-mod 7))
+      (list (refined-cross 18 t) (refined-cross 19 t) (refined-cross -27 nil) (refined-cross "x" t)))))
