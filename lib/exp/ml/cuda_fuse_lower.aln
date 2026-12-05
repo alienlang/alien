@@ -300,12 +300,12 @@
         ((and (view-op-p op) (fx= (length (node-inputs tn)) 1)) (const-of (car (node-inputs tn))))
         (t nil))))
 
-  ;; Returns t iff constant c is numerically zero for its dtype.
-  (def- const-zero-p ((c any)) -> bool
+  ;; Returns t iff constant c numerically equals fv (float fills) or iv (integer fills), e.g. 0 or 1.
+  (def- const-is-p ((c any) (fv f64) (iv i64)) -> bool
     (let ((v (car (cdr c))))
       (cond
-        ((f64p v) (f64= v 0.0))
-        ((numberp v) (fx= v 0))
+        ((f64p v) (f64= v fv))
+        ((numberp v) (fx= v iv))
         (t nil))))
 
   ;; Returns t iff constant c is an integer zero or a float +0.0 (x - (+0.0) == x for every x, including -0.0).
@@ -316,18 +316,15 @@
         ((numberp v) (fx= v 0))
         (t nil))))
 
-  ;; Returns t iff constant c is exactly one for its dtype.
-  (def- const-one-p ((c any)) -> bool
-    (let ((v (car (cdr c))))
-      (cond
-        ((f64p v) (f64= v 1.0))
-        ((numberp v) (fx= v 1))
-        (t nil))))
-
   ;; Returns t iff dt is a numeric dtype for which x+0, x-0, x*1 and x/1 equal x.
   (def- fold-dt-p ((dt sym)) -> bool
     (or (eq dt 'f32) (eq dt 'f64) (eq dt 'f16) (eq dt 'bf16)
         (eq dt 'i32) (eq dt 'i64)))
+
+  ;; Returns t iff x has tn's shape and dtype, so aliasing x for tn is type-exact.
+  (def- same-meta-p ((x ten/Tensor) (tn ten/Tensor)) -> bool
+    (and (equal (ten/tensor-shape x) (ten/tensor-shape tn))
+         (eq (ten/tensor-dtype x) (ten/tensor-dtype tn))))
 
   ;; Returns x when tn is an identity add/sub/mul/div of x with a constant fill (0 or 1), else nil. Exact except
   ;; that x + (+0.0) keeps a -0.0 input as -0.0 and the folded ops do not canonicalize NaN payloads.
@@ -341,17 +338,15 @@
                (b (car (cdr ins)))
                (ca (const-of a))
                (cb (const-of b))
-               (same-a (and (equal (ten/tensor-shape a) (ten/tensor-shape tn))
-                            (eq (ten/tensor-dtype a) (ten/tensor-dtype tn))))
-               (same-b (and (equal (ten/tensor-shape b) (ten/tensor-shape tn))
-                            (eq (ten/tensor-dtype b) (ten/tensor-dtype tn)))))
+               (same-a (same-meta-p a tn))
+               (same-b (same-meta-p b tn)))
           (cond
-            ((and (eq op 'add) (not (null cb)) (const-zero-p cb) same-a) a)
-            ((and (eq op 'add) (not (null ca)) (const-zero-p ca) same-b) b)
+            ((and (eq op 'add) (not (null cb)) (const-is-p cb 0.0 0) same-a) a)
+            ((and (eq op 'add) (not (null ca)) (const-is-p ca 0.0 0) same-b) b)
             ((and (eq op 'sub) (not (null cb)) (const-pos-zero-p cb) same-a) a)
-            ((and (eq op 'mul) (not (null cb)) (const-one-p cb) same-a) a)
-            ((and (eq op 'mul) (not (null ca)) (const-one-p ca) same-b) b)
-            ((and (eq op 'div) (not (null cb)) (const-one-p cb) same-a) a)
+            ((and (eq op 'mul) (not (null cb)) (const-is-p cb 1.0 1) same-a) a)
+            ((and (eq op 'mul) (not (null ca)) (const-is-p ca 1.0 1) same-b) b)
+            ((and (eq op 'div) (not (null cb)) (const-is-p cb 1.0 1) same-a) a)
             (t nil))))))
 
   ;; ---------------------------------------------------------------------------
@@ -1019,12 +1014,16 @@
   (def- ksym ((parts (list str))) -> sym
     (sym (string-join parts "")))
 
+  ;; Builds the indexed kernel variable symbol <pfx><n> (v0, a1, out2, ...).
+  (def- kvar ((pfx str) (n any)) -> sym
+    (sym (cat pfx (str n))))
+
   ;; Returns the operand variable symbol for an operand code.
   (def- operand-sym ((c any)) -> sym
     (cond
-      ((eq (car c) 'm) (ksym (list "v" (str (cdr c)))))
-      ((eq (car c) 'l) (ksym (list "a" (str (cdr c)))))
-      (t (ksym (list "k" (str (cdr c)))))))
+      ((eq (car c) 'm) (kvar "v" (cdr c)))
+      ((eq (car c) 'l) (kvar "a" (cdr c)))
+      (t (kvar "k" (cdr c)))))
 
   ;; Builds the param declarations for leaves, output, n, dims, leaf strides/offsets and constants.
   (def- kernel-params ((p FzPlan)) -> (list any)
@@ -1039,28 +1038,26 @@
            (const-ps (const-param-loop (fzplan-consts p) 0 nil)))
       (append leaf-ps (append out-p (append dim-ps (append val-ps const-ps))))))
 
+  ;; Emit one AST form per list element with a running numeric suffix and a tail call.
+  (defmacro fz-indexed-form (again xs index acc form)
+    `(if (null ,xs)
+       (reverse ,acc)
+       (,again (cdr ,xs) (fx+ ,index 1) (cons ,form ,acc))))
+
   ;; Builds (out<k> (slice dt global mut)) params for stored extra outputs.
   (def- stored-param-loop ((sms (list any)) (k i64) (acc (list any))) -> (list any)
-    (if (null sms)
-      (reverse acc)
-      (stored-param-loop (cdr sms) (fx+ k 1)
-                         (cons (list (ksym (list "out" (str k))) (list 'slice (ten/tensor-dtype (cdr (car sms))) 'global 'mut))
-                               acc))))
+    (fz-indexed-form stored-param-loop sms k acc
+      (list (kvar "out" k) (list 'slice (ten/tensor-dtype (cdr (car sms))) 'global 'mut))))
 
   ;; Builds (put! out<k> idx v<i>) stores for stored extra outputs.
   (def- stored-put-loop ((sms (list any)) (k i64) (acc (list any))) -> (list any)
-    (if (null sms)
-      (reverse acc)
-      (stored-put-loop (cdr sms) (fx+ k 1)
-                       (cons (list 'put! (ksym (list "out" (str k))) 'idx (ksym (list "v" (str (car (car sms)))))) acc))))
+    (fz-indexed-form stored-put-loop sms k acc
+      (list 'put! (kvar "out" k) 'idx (kvar "v" (car (car sms))))))
 
   ;; Builds (l<j> (slice dt global)) leaf params.
   (def- leaf-param-loop ((dts (list sym)) (j i64) (acc (list any))) -> (list any)
-    (if (null dts)
-      (reverse acc)
-      (leaf-param-loop (cdr dts) (fx+ j 1)
-                       (cons (list (ksym (list "l" (str j))) (list 'slice (if (half-dt-p (car dts)) 'u32 (car dts)) 'global))
-                             acc))))
+    (fz-indexed-form leaf-param-loop dts j acc
+      (list (kvar "l" j) (list 'slice (if (half-dt-p (car dts)) 'u32 (car dts)) 'global))))
 
   ;; Builds (d<k> ity) params for coordinate dims kmin..rank-1 (dim 0 never needs its extent).
   (def- dim-param-loop ((rank i64) (kmin i64) (k i64) (ity sym) (acc (list any))) -> (list any)
@@ -1068,7 +1065,7 @@
       (reverse acc)
       (dim-param-loop rank kmin (fx+ k 1) ity
                       (if (and (fx>= k kmin) (fx> k 0))
-                        (cons (list (ksym (list "d" (str k))) ity) acc)
+                        (cons (list (kvar "d" k) ity) acc)
                         acc))))
 
   ;; Builds stride (s<j>_<k>) and offset (o<j>) params for strided and scalar leaves.
@@ -1077,9 +1074,9 @@
       (reverse acc)
       (let* ((m (car modes))
              (acc1 (cond
-                     ((eq (car m) 'scalar) (cons (list (ksym (list "o" (str j))) ity) acc))
+                     ((eq (car m) 'scalar) (cons (list (kvar "o" j) ity) acc))
                      ((eq (car m) 'strided)
-                      (cons (list (ksym (list "o" (str j))) ity)
+                      (cons (list (kvar "o" j) ity)
                             (stride-param-loop (car (cdr m)) j 0 ity acc)))
                      (t acc))))
         (leaf-val-param-loop (cdr modes) (fx+ j 1) ity acc1))))
@@ -1095,9 +1092,7 @@
 
   ;; Builds (k<q> dt) constant params.
   (def- const-param-loop ((cs (list any)) (q i64) (acc (list any))) -> (list any)
-    (if (null cs)
-      (reverse acc)
-      (const-param-loop (cdr cs) (fx+ q 1) (cons (list (ksym (list "k" (str q))) (car (car cs))) acc))))
+    (fz-indexed-form const-param-loop cs q acc (list (kvar "k" q) (car (car cs)))))
 
   ;; Builds coordinate bindings c<k> (k >= kmin) from the linear index via a div/mod chain.
   (def- coord-binds ((p FzPlan)) -> (list any)
@@ -1111,9 +1106,9 @@
 
   ;; Emits c<k> = q % d<k> and q' = q / d<k> from dim k down to kmin (c0 = q at dim 0).
   (def- coord-chain ((k i64) (kmin i64) (ity sym) (q sym) (acc (list any))) -> (list any)
-    (let ((ck (ksym (list "c" (str k))))
-          (dk (ksym (list "d" (str k))))
-          (qn (ksym (list "q" (str k)))))
+    (let ((ck (kvar "c" k))
+          (dk (kvar "d" k))
+          (qn (kvar "q" k)))
       (cond
         ((fx= k 0) (reverse (cons (list ck ity q) acc)))
         ((fx= k kmin) (reverse (cons (list ck ity (list '% q dk)) acc)))
@@ -1127,7 +1122,7 @@
       acc
       (strided-index (cdr codes) j (fx+ k 1)
                      (if (eq (car codes) 'p)
-                       (list '+ acc (list '* (ksym (list "c" (str k))) (ksym (list "s" (str j) "_" (str k)))))
+                       (list '+ acc (list '* (kvar "c" k) (ksym (list "s" (str j) "_" (str k)))))
                        acc))))
 
   ;; Builds leaf load bindings a<j> = l<j>[index].
@@ -1135,8 +1130,8 @@
     (if (null dts)
       (reverse acc)
       (let* ((m (car modes))
-             (lj (ksym (list "l" (str j))))
-             (oj (ksym (list "o" (str j))))
+             (lj (kvar "l" j))
+             (oj (kvar "o" j))
              (idx-e (cond
                       ((eq (car m) 'contig) 'idx)
                       ((eq (car m) 'scalar) (if (eq ity 'i32) (list 'cast 'i64 oj) oj))
@@ -1144,8 +1139,8 @@
                            (if (eq ity 'i32) (list 'cast 'i64 e) e))))))
         (leaf-load-binds (cdr dts) (cdr modes) (fx+ j 1) ity
                          (cons (if (half-dt-p (car dts))
-                                 (list (ksym (list "a" (str j))) 'f32 (half-load-expr (car dts) lj idx-e))
-                                 (list (ksym (list "a" (str j))) (car dts) (list 'at lj idx-e)))
+                                 (list (kvar "a" j) 'f32 (half-load-expr (car dts) lj idx-e))
+                                 (list (kvar "a" j) (car dts) (list 'at lj idx-e)))
                                acc)))))
 
   ;; Loads element e of a bf16/f16 buffer viewed as packed u32 words and widens it exactly to f32. Every device
@@ -1176,7 +1171,7 @@
     (if (null ms)
       (reverse acc)
       (member-binds (cdr ms) (fx+ i 1)
-                    (cons (list (ksym (list "v" (str i))) (car (cdr (car ms))) (member-expr (car ms))) acc))))
+                    (cons (list (kvar "v" i) (car (cdr (car ms))) (member-expr (car ms))) acc))))
 
   ;; Returns the complete (def-kernel ...) Alien-S-GPU AST for plan p.
   (def fz-kernel-ast ((p FzPlan)) -> any
@@ -1184,7 +1179,7 @@
            (binds (append (coord-binds p)
                           (append (leaf-load-binds (fzplan-leaf-dts p) (fzplan-leaf-modes p) 0 (fzplan-ity p) nil)
                                   (member-binds (fzplan-members p) 0 nil))))
-           (last-v (ksym (list "v" (str (fx- n-m 1))))))
+           (last-v (kvar "v" (fx- n-m 1))))
       (list 'def-kernel (sym (fzplan-name p))
             (kernel-params p)
             (list ':block (list (fzplan-block p) 1 1))

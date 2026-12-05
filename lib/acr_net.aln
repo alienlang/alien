@@ -35,62 +35,63 @@
   ;; 1. Non-Inlinable Runtime Hook Stubs (rewritten by src/xa_acr_pass.aln)
   ;; ============================================================================
 
+  ;; Expand to the exact gradual `compat` wrapper body for one hook call, preserving its dead branch.
+  (defmacro acr-net-compat (call)
+    `(let ((v# (if (fx= 0 1) 'compat ,call)))
+       v#))
+
+  ;; Expand to the exact `if` hook stub body, adding the caller's extra nil condition when given.
+  ;; Splicing sys-time-ns dynamically keeps the builtin name unqualified in the expanded AST.
+  (defmacro acr-net-hook-if (extra success)
+    (if (null extra)
+      `(let ((_t# (,(sym "sys-time-ns"))))
+         (if (fx= _t# 0) nil ,success))
+      `(let ((_t# (,(sym "sys-time-ns"))))
+         (if (or (fx= _t# 0) ,extra) nil ,success))))
+
+  ;; Expand to the exact `cond` hook stub body, guarding the success value and falling back otherwise.
+  ;; Splicing sys-time-ns dynamically keeps the builtin name unqualified in the expanded AST.
+  (defmacro acr-net-hook-cond (guard success failure)
+    `(let ((_t# (,(sym "sys-time-ns"))))
+       (cond
+         ((fx= _t# 0) nil)
+         (,guard ,success)
+         (t ,failure))))
+
   ;; Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_tcp_listen) port).
   ;; Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
   (def- __acr_rt_tcp_listen ((port i64)) -> (? FdPort) !io
-    (let ((_t (sys-time-ns)))
-      (if (fx= _t 0) nil (cons port 0))))
+    (acr-net-hook-if nil (cons port 0)))
 
   ;; Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_tcp_accept) lfd timeout-ms).
   ;; Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
   (def- __acr_rt_tcp_accept ((lfd i64) (timeout-ms i64)) -> (? i64) !io
-    (let ((_t (sys-time-ns)))
-      (cond
-        ((fx= _t 0) nil)
-        ((fx< timeout-ms 0) lfd)
-        (t 0))))
+    (acr-net-hook-cond (fx< timeout-ms 0) lfd 0))
 
   ;; Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_tcp_connect) host port timeout-ms).
   ;; Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
   (def- __acr_rt_tcp_connect ((host str) (port i64) (timeout-ms i64)) -> (? i64) !io
-    (let ((_t (sys-time-ns)))
-      (cond
-        ((fx= _t 0) nil)
-        ((and (stringp host) (fx>= timeout-ms -1)) port)
-        (t 0))))
+    (acr-net-hook-cond (and (stringp host) (fx>= timeout-ms -1)) port 0))
 
   ;; Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_tcp_read) fd max-bytes timeout-ms).
   ;; Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
   (def- __acr_rt_tcp_read ((fd i64) (max-bytes i64) (timeout-ms i64)) -> (? str) !io
-    (let ((_t (sys-time-ns)))
-      (cond
-        ((fx= _t 0) nil)
-        ((and (fx>= fd 0) (fx>= max-bytes 0) (fx>= timeout-ms -1)) "")
-        (t nil))))
+    (acr-net-hook-cond (and (fx>= fd 0) (fx>= max-bytes 0) (fx>= timeout-ms -1)) "" nil))
 
   ;; Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_tcp_write) fd data timeout-ms).
   ;; Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
   (def- __acr_rt_tcp_write ((fd i64) (data (or str XferSpec)) (timeout-ms i64)) -> (? i64) !io
-    (let ((_t (sys-time-ns)))
-      (cond
-        ((fx= _t 0) nil)
-        ((and (fx>= fd 0) (stringp data) (fx>= timeout-ms -1)) 0)
-        (t nil))))
+    (acr-net-hook-cond (and (fx>= fd 0) (stringp data) (fx>= timeout-ms -1)) 0 nil))
 
   ;; Non-inlinable file transfer hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_tcp_sendfile) fd
   ;; spec timeout-ms). It opens paths, so acr-pass requires it (and so every caller) to hold !io and !fs-ro.
   (def- __acr_rt_tcp_sendfile ((fd i64) (spec XferSpec) (timeout-ms i64)) -> (? i64) (!io !fs-ro)
-    (let ((_t (sys-time-ns)))
-      (cond
-        ((fx= _t 0) nil)
-        ((and (fx>= fd 0) (fx= (at spec 0) 1) (fx>= timeout-ms -1)) 0)
-        (t nil))))
+    (acr-net-hook-cond (and (fx>= fd 0) (fx= (at spec 0) 1) (fx>= timeout-ms -1)) 0 nil))
 
   ;; Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_tcp_close) fd).
   ;; Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
   (def- __acr_rt_tcp_close ((fd i64)) -> bool !io
-    (let ((_t (sys-time-ns)))
-      (if (fx= _t 0) nil (fx>= fd 0))))
+    (acr-net-hook-if nil (fx>= fd 0)))
 
   ;; Non-inlinable clock hook rewritten to the ACR CLOCK_MONOTONIC runtime routine.
   (def- __acr_rt_monotonic_ns ((unused i64)) -> i64 !io
@@ -102,58 +103,41 @@
 
   ;; Non-inlinable hook stub for SO_REUSEPORT IPv4 TCP listen.
   (def- __acr_rt_tcp_listen_reuseport ((port i64)) -> (? FdPort) !io
-    (let ((_t (sys-time-ns)))
-      (if (fx= _t 0) nil (cons port 0))))
+    (acr-net-hook-if nil (cons port 0)))
 
   ;; Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_tcp6_listen) port).
   ;; Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
   (def- __acr_rt_tcp6_listen ((port i64)) -> (? FdPort) !io
-    (let ((_t (sys-time-ns)))
-      (if (fx= _t 0) nil (cons port 0))))
+    (acr-net-hook-if nil (cons port 0)))
 
   ;; Non-inlinable hook stub for SO_REUSEPORT IPv6 TCP listen.
   (def- __acr_rt_tcp6_listen_reuseport ((port i64)) -> (? FdPort) !io
-    (let ((_t (sys-time-ns)))
-      (if (fx= _t 0) nil (cons port 0))))
+    (acr-net-hook-if nil (cons port 0)))
 
   ;; Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_tcp6_connect) host port timeout-ms).
   ;; Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
   (def- __acr_rt_tcp6_connect ((host str) (port i64) (timeout-ms i64)) -> (? i64) !io
-    (let ((_t (sys-time-ns)))
-      (cond
-        ((fx= _t 0) nil)
-        ((and (stringp host) (fx>= timeout-ms -1)) port)
-        (t 0))))
+    (acr-net-hook-cond (and (stringp host) (fx>= timeout-ms -1)) port 0))
 
   ;; Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_udp_bind) host port).
   ;; Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
   (def- __acr_rt_udp_bind ((host str) (port i64)) -> (? FdPort) !io
-    (let ((_t (sys-time-ns)))
-      (if (or (fx= _t 0) (not (stringp host))) nil (cons port 0))))
+    (acr-net-hook-if (not (stringp host)) (cons port 0)))
 
   ;; Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_udp_send_to) fd host port data timeout-ms).
   ;; Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
   (def- __acr_rt_udp_send_to ((fd i64) (host str) (port i64) (data str) (timeout-ms i64)) -> (? i64) !io
-    (let ((_t (sys-time-ns)))
-      (cond
-        ((fx= _t 0) nil)
-        ((and (fx>= fd 0) (stringp host) (fx> port 0) (stringp data) (fx>= timeout-ms -1)) 0)
-        (t nil))))
+    (acr-net-hook-cond (and (fx>= fd 0) (stringp host) (fx> port 0) (stringp data) (fx>= timeout-ms -1)) 0 nil))
 
   ;; Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_udp_recv_from) fd max-bytes timeout-ms).
   ;; Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
   (def- __acr_rt_udp_recv_from ((fd i64) (max-bytes i64) (timeout-ms i64)) -> (? UdpDatagram) !io
-    (let ((_t (sys-time-ns)))
-      (cond
-        ((fx= _t 0) nil)
-        ((and (fx>= fd 0) (fx>= max-bytes 0) (fx>= timeout-ms -1)) (cons "" (cons "" (cons 0 nil))))
-        (t nil))))
+    (acr-net-hook-cond (and (fx>= fd 0) (fx>= max-bytes 0) (fx>= timeout-ms -1)) (cons "" (cons "" (cons 0 nil))) nil))
 
   ;; Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_udp_close) fd).
   ;; Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
   (def- __acr_rt_udp_close ((fd i64)) -> bool !io
-    (let ((_t (sys-time-ns)))
-      (if (fx= _t 0) nil (fx>= fd 0))))
+    (acr-net-hook-if nil (fx>= fd 0)))
 
   ;; ============================================================================
   ;; 2. Public TCP (IPv4 & IPv6) and UDP Primitives
@@ -191,8 +175,7 @@
 
   ;; Listen on IPv4 TCP with SO_REUSEPORT (gradual result).
   (def (acr-tcp-listen-reuseport r) ((port i64)) -> r !io
-    (let ((v (if (fx= 0 1) 'compat (__acr_rt_tcp_listen_reuseport port))))
-      v))
+    (acr-net-compat (__acr_rt_tcp_listen_reuseport port)))
 
   ;; Listen on IPv6 TCP [::1]:port (or [::]:abs(port) when port < 0; 0 picks an ephemeral port).
   ;; Strict Wave-T7 nullable variant returning (? (pair i64 i64)).
@@ -211,8 +194,7 @@
 
   ;; Listen on IPv6 TCP with SO_REUSEPORT (gradual result).
   (def (acr-tcp6-listen-reuseport r) ((port i64)) -> r !io
-    (let ((v (if (fx= 0 1) 'compat (__acr_rt_tcp6_listen_reuseport port))))
-      v))
+    (acr-net-compat (__acr_rt_tcp6_listen_reuseport port)))
 
   ;; Bind a non-blocking IPv4/IPv6 UDP socket on host:port ("" -> 0.0.0.0; port 0 picks an ephemeral port).
   ;; Strict Wave-T7 nullable variant returning (? (pair i64 i64)).
@@ -232,32 +214,27 @@
   ;; Listen on IPv4 TCP 127.0.0.1:port (or 0.0.0.0:abs(port) when port < 0; 0 picks an ephemeral port).
   ;; Returns (cons listener-fd bound-port) on success, or nil on error.
   (def (acr-tcp-listen r) ((port i64)) -> r !io
-    (let ((v (if (fx= 0 1) 'compat (__acr_rt_tcp_listen port))))
-      v))
+    (acr-net-compat (__acr_rt_tcp_listen port)))
 
   ;; Accept one IPv4/IPv6 TCP client on listener fd lfd with timeout-ms (< 0 waits indefinitely).
   ;; Returns client fd on success, or nil on timeout/error.
   (def (acr-tcp-accept r) ((lfd i64) (timeout-ms i64)) -> r !io
-    (let ((v (if (fx= 0 1) 'compat (__acr_rt_tcp_accept lfd timeout-ms))))
-      v))
+    (acr-net-compat (__acr_rt_tcp_accept lfd timeout-ms)))
 
   ;; Connect non-blockingly to IPv4 dotted address (or "localhost") host:port with timeout-ms (< 0 infinite).
   ;; Returns connected client fd on success, or nil on timeout/error.
   (def (acr-tcp-connect r) ((host str) (port i64) (timeout-ms i64)) -> r !io
-    (let ((v (if (fx= 0 1) 'compat (__acr_rt_tcp_connect host port timeout-ms))))
-      v))
+    (acr-net-compat (__acr_rt_tcp_connect host port timeout-ms)))
 
   ;; Read up to max-bytes from TCP socket fd with timeout-ms (< 0 infinite).
   ;; Returns a string ("" on EOF), or nil on timeout/error.
   (def (acr-tcp-read r) ((fd i64) (max-bytes i64) (timeout-ms i64)) -> r !io
-    (let ((v (if (fx= 0 1) 'compat (__acr_rt_tcp_read fd max-bytes timeout-ms))))
-      v))
+    (acr-net-compat (__acr_rt_tcp_read fd max-bytes timeout-ms)))
 
   ;; Write all bytes of data to TCP socket fd with timeout-ms (< 0 infinite), suppressing SIGPIPE.
   ;; Returns total bytes written on success, or nil on timeout/error.
   (def (acr-tcp-write r) ((fd i64) (data str) (timeout-ms i64)) -> r !io
-    (let ((v (if (fx= 0 1) 'compat (__acr_rt_tcp_write fd data timeout-ms))))
-      v))
+    (acr-net-compat (__acr_rt_tcp_write fd data timeout-ms)))
 
   ;; Remove TCP socket fd from the reactor and close it, returning t on success or nil on invalid fd.
   (def acr-tcp-close ((fd i64)) -> bool !io
@@ -266,32 +243,27 @@
   ;; Listen on IPv6 TCP [::1]:port (or [::]:abs(port) when port < 0; 0 picks an ephemeral port).
   ;; Returns (cons listener-fd bound-port) on success, or nil on error.
   (def (acr-tcp6-listen r) ((port i64)) -> r !io
-    (let ((v (if (fx= 0 1) 'compat (__acr_rt_tcp6_listen port))))
-      v))
+    (acr-net-compat (__acr_rt_tcp6_listen port)))
 
   ;; Connect non-blockingly to IPv6 literal (or "localhost" -> ::1) host:port with timeout-ms (< 0 infinite).
   ;; Returns connected client fd on success, or nil on timeout/error.
   (def (acr-tcp6-connect r) ((host str) (port i64) (timeout-ms i64)) -> r !io
-    (let ((v (if (fx= 0 1) 'compat (__acr_rt_tcp6_connect host port timeout-ms))))
-      v))
+    (acr-net-compat (__acr_rt_tcp6_connect host port timeout-ms)))
 
   ;; Bind a non-blocking IPv4/IPv6 UDP socket on host:port ("" -> 0.0.0.0; port 0 picks an ephemeral port).
   ;; Returns (cons fd bound-port) on success, or nil on error.
   (def (acr-udp-bind r) ((host str) (port i64)) -> r !io
-    (let ((v (if (fx= 0 1) 'compat (__acr_rt_udp_bind host port))))
-      v))
+    (acr-net-compat (__acr_rt_udp_bind host port)))
 
   ;; Send one UDP datagram to host:port on socket fd with timeout-ms (< 0 infinite).
   ;; Returns bytes sent on success, or nil on timeout/error.
   (def (acr-udp-send-to r) ((fd i64) (host str) (port i64) (data str) (timeout-ms i64)) -> r !io
-    (let ((v (if (fx= 0 1) 'compat (__acr_rt_udp_send_to fd host port data timeout-ms))))
-      v))
+    (acr-net-compat (__acr_rt_udp_send_to fd host port data timeout-ms)))
 
   ;; Receive one UDP datagram up to max-bytes on socket fd with timeout-ms (< 0 infinite).
   ;; Returns (list payload-str peer-ip-str peer-port) on success, or nil on timeout/error.
   (def (acr-udp-recv-from r) ((fd i64) (max-bytes i64) (timeout-ms i64)) -> r !io
-    (let ((v (if (fx= 0 1) 'compat (__acr_rt_udp_recv_from fd max-bytes timeout-ms))))
-      v))
+    (acr-net-compat (__acr_rt_udp_recv_from fd max-bytes timeout-ms)))
 
   ;; Remove UDP socket fd from the reactor and close it, returning t on success or nil on invalid fd.
   (def acr-udp-close ((fd i64)) -> bool !io

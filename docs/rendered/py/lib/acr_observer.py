@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 121 fns, 17 structs | 52 effectful]
+# [Alien pure view (python) | 120 fns, 17 structs | 52 effectful]
 # effects: spawn=1
 from __future__ import annotations
 from dataclasses import dataclass
@@ -977,42 +977,26 @@ def acr_observer__json_str_list_loop(xs: list[str], acc: list[str]) -> str:
     else:
         return acr_observer__json_str_list_loop(tail(xs), cons(acr_observer__json_str(head(xs)), acc))
 
+# Build static JSON field prefixes; values must already be JSON-encoded expressions.
+# macro
+def acr_observer__obs_json_object(*fields):
+    parts = (lambda loop, remaining, prefix, acc: (
+        reverse(cons("}", acc))
+        if (remaining is None)
+        else (
+            lambda field:
+                loop(loop, tail(remaining), ",", cons(head(tail(field)), cons((prefix + "\"" + head(field) + "\":"), acc)))
+        )(head(remaining))
+    ))
+    if (fields is None):
+        return "{}"
+    else:
+        return [sym("bytes-concat"), [sym("list"), *(parts(parts, fields, "{", None))]]
+
 # Serialize an ObsSummary record into a JSON object string.
 # local
 def acr_observer__summary_to_json(s: AcrObserver__ObsSummary, node_name: str, allow_kill: bool) -> str:
-    return bytes_concat(
-        [
-            "{\"node\":",
-            acr_observer__json_str(node_name),
-            ",\"live\":",
-            str(acr_observer__obssummary_live(s)),
-            ",\"dead\":",
-            str(acr_observer__obssummary_dead(s)),
-            ",\"crashes\":",
-            str(acr_observer__obssummary_crashes(s)),
-            ",\"total_registered\":",
-            str(acr_observer__obssummary_total_registered(s)),
-            ",\"total_messages\":",
-            str(acr_observer__obssummary_total_messages(s)),
-            ",\"total_events\":",
-            str(acr_observer__obssummary_total_events(s)),
-            ",\"event_count\":",
-            str(acr_observer__obssummary_event_count(s)),
-            ",\"event_cap\":",
-            str(acr_observer__obssummary_event_cap(s)),
-            ",\"uptime_ms\":",
-            str(acr_observer__obssummary_uptime_ms(s)),
-            ",\"throughput_per_sec\":",
-            str(acr_observer__obssummary_throughput_per_sec(s)),
-            ",\"supervisors\":",
-            str(acr_observer__obssummary_supervisors(s)),
-            ",\"ws_clients\":",
-            str(acr_observer__obssummary_ws_clients(s)),
-            ",\"allow_kill\":",
-            ("true" if al_truthy(allow_kill) else "false"),
-            "}"
-        ]
-    )
+    return acr_observer__obs_json_object("node"(acr_observer__json_str(node_name)), "live"(str(acr_observer__obssummary_live(s))), "dead"(str(acr_observer__obssummary_dead(s))), "crashes"(str(acr_observer__obssummary_crashes(s))), "total_registered"(str(acr_observer__obssummary_total_registered(s))), "total_messages"(str(acr_observer__obssummary_total_messages(s))), "total_events"(str(acr_observer__obssummary_total_events(s))), "event_count"(str(acr_observer__obssummary_event_count(s))), "event_cap"(str(acr_observer__obssummary_event_cap(s))), "uptime_ms"(str(acr_observer__obssummary_uptime_ms(s))), "throughput_per_sec"(str(acr_observer__obssummary_throughput_per_sec(s))), "supervisors"(str(acr_observer__obssummary_supervisors(s))), "ws_clients"(str(acr_observer__obssummary_ws_clients(s))), "allow_kill"(("true" if al_truthy(allow_kill) else "false")))
 
 # Serialize one ObsProcess record into a JSON object string with live uptime calculation.
 # local
@@ -1021,35 +1005,7 @@ def acr_observer__process_to_json(p: AcrObserver__ObsProcess, now_ms: int) -> st
     end_ms = (now_ms if al_truthy(alive_p) else acr_observer__obsprocess_exited_ms(p))
     up0 = al_wrap((end_ms - acr_observer__obsprocess_registered_ms(p)))
     up_ms = (0 if (up0 < 0) else up0)
-    return bytes_concat(
-        [
-            "{\"id\":",
-            str(acr_observer__obsprocess_id(p)),
-            ",\"pid\":",
-            acr_observer__json_str(("pid#" + str(acr_observer__obsprocess_id(p)))),
-            ",\"name\":",
-            acr_observer__json_str(acr_observer__obsprocess_name(p)),
-            ",\"status\":",
-            acr_observer__json_str(("alive" if al_truthy(alive_p) else "dead")),
-            ",\"role\":",
-            acr_observer__json_str(acr_observer__obsprocess_role(p)),
-            ",\"tags\":",
-            acr_observer__json_str_list_loop(acr_observer__obsprocess_tags(p), None),
-            ",\"msg_count\":",
-            str(acr_observer__obsprocess_msg_count(p)),
-            ",\"latency_us\":",
-            str(acr_observer__obsprocess_latency_us(p)),
-            ",\"uptime_ms\":",
-            str(up_ms),
-            ",\"registered_ms\":",
-            str(acr_observer__obsprocess_registered_ms(p)),
-            ",\"exited_ms\":",
-            str(acr_observer__obsprocess_exited_ms(p)),
-            ",\"exit_reason\":",
-            acr_observer__json_str(acr_observer__obsprocess_exit_reason(p)),
-            "}"
-        ]
-    )
+    return acr_observer__obs_json_object("id"(str(acr_observer__obsprocess_id(p))), "pid"(acr_observer__json_str(("pid#" + str(acr_observer__obsprocess_id(p))))), "name"(acr_observer__json_str(acr_observer__obsprocess_name(p))), "status"(acr_observer__json_str(("alive" if al_truthy(alive_p) else "dead"))), "role"(acr_observer__json_str(acr_observer__obsprocess_role(p))), "tags"(acr_observer__json_str_list_loop(acr_observer__obsprocess_tags(p), None)), "msg_count"(str(acr_observer__obsprocess_msg_count(p))), "latency_us"(str(acr_observer__obsprocess_latency_us(p))), "uptime_ms"(str(up_ms)), "registered_ms"(str(acr_observer__obsprocess_registered_ms(p))), "exited_ms"(str(acr_observer__obsprocess_exited_ms(p))), "exit_reason"(acr_observer__json_str(acr_observer__obsprocess_exit_reason(p))))
 
 # Serialize a list of ObsProcess records into a JSON array string.
 # local
@@ -1062,25 +1018,7 @@ def acr_observer__processes_to_json_loop(ps: list[AcrObserver__ObsProcess], now_
 # Serialize one ObsEvent record into a JSON object string.
 # local
 def acr_observer__event_to_json(ev: AcrObserver__ObsEvent) -> str:
-    return bytes_concat(
-        [
-            "{\"seq\":",
-            str(acr_observer__obsevent_seq(ev)),
-            ",\"ts_ms\":",
-            str(acr_observer__obsevent_ts_ms(ev)),
-            ",\"kind\":",
-            acr_observer__json_str(acr_observer__obsevent_kind(ev)),
-            ",\"pid_id\":",
-            str(acr_observer__obsevent_pid_id(ev)),
-            ",\"name\":",
-            acr_observer__json_str(acr_observer__obsevent_name(ev)),
-            ",\"detail\":",
-            acr_observer__json_str(acr_observer__obsevent_detail(ev)),
-            ",\"latency_us\":",
-            str(acr_observer__obsevent_latency_us(ev)),
-            "}"
-        ]
-    )
+    return acr_observer__obs_json_object("seq"(str(acr_observer__obsevent_seq(ev))), "ts_ms"(str(acr_observer__obsevent_ts_ms(ev))), "kind"(acr_observer__json_str(acr_observer__obsevent_kind(ev))), "pid_id"(str(acr_observer__obsevent_pid_id(ev))), "name"(acr_observer__json_str(acr_observer__obsevent_name(ev))), "detail"(acr_observer__json_str(acr_observer__obsevent_detail(ev))), "latency_us"(str(acr_observer__obsevent_latency_us(ev))))
 
 # Serialize a list of ObsEvent records into a JSON array string.
 # local
@@ -2109,6 +2047,16 @@ def acr_observer__rpc_json_opt(engine: Pid[AcrObserver__ObsCmd], ref: int, cmd: 
                 case _:
                     return None
 
+# Pre-render the fixed table skeleton from trusted literal column labels and a body id.
+# macro
+def acr_observer__obs_dashboard_table(body_id, *labels):
+    cells = (lambda loop, remaining, acc: (
+        acc
+        if (remaining is None)
+        else loop(loop, tail(remaining), (acc + "<th>" + head(remaining) + "</th>"))
+    ))
+    return (cells(cells, labels, "<table><thead><tr>") + "</tr></thead><tbody id=\"" + body_id + "\"></tbody></table>")
+
 # Render the self-contained HTML+CSS+JS Erlang :observer-style dashboard with XSS-safe node name.
 # local
 def acr_observer__render_dashboard_html(opts: AcrObserver__ObsOpts, ws_port: int, kill_token: str) -> str:
@@ -2150,13 +2098,10 @@ def acr_observer__render_dashboard_html(opts: AcrObserver__ObsOpts, ws_port: int
             "<button onclick=\"refreshAll()\">Refresh</button></div></div>",
             "<div class=\"cards\" id=\"cards\"></div>",
             "<h2>Processes / Actors</h2>",
-            "<table><thead><tr><th>ID</th><th>Name</th><th>Role</th><th>Status</th><th>Tags</th>",
-            "<th>Msgs</th><th>Lat(us)</th><th>Uptime(ms)</th><th>Exit</th><th>Action</th></tr></thead>",
-            "<tbody id=\"procs\"></tbody></table>",
+            acr_observer__obs_dashboard_table("procs", "ID", "Name", "Role", "Status", "Tags", "Msgs", "Lat(us)", "Uptime(ms)", "Exit", "Action"),
             "<h2>Supervisor Tree</h2><div class=\"tree\" id=\"tree\"></div>",
             "<h2>Recent Events</h2>",
-            "<table><thead><tr><th>Seq</th><th>Time(ms)</th><th>Kind</th><th>Actor</th><th>Detail</th><th>Lat(us)</th></tr></thead>",
-            "<tbody id=\"events\"></tbody></table>",
+            acr_observer__obs_dashboard_table("events", "Seq", "Time(ms)", "Kind", "Actor", "Detail", "Lat(us)"),
             "<script>",
             "const WS_PORT=",
             str(ws_port),
@@ -2465,11 +2410,6 @@ def acr_observer__observer_port(o: AcrObserver__Observer) -> int:
 
 # Return the bound WebSocket TCP port of a running observer (0 if WebSocket stream is disabled).
 def acr_observer__observer_ws_port(o: AcrObserver__Observer) -> int:
-    return acr_observer__observer_ws_port_raw(o)
-
-# Internal accessor helper avoiding name clash with exported observer-ws-port.
-# local
-def acr_observer__observer_ws_port_raw(o: AcrObserver__Observer) -> int:
     match o:
         case AcrObserver__Observer(_, _, _, wp, _, _, _, _):
             return wp
@@ -2611,179 +2551,85 @@ def acr_observer__observer_stop(o: AcrObserver__Observer) -> bool:
             case [_xa_m0, p] if (_xa_m0 == sym("sup-stopped") and al_equal(p, eng_sup)):
                 return True
 
+# Send a typed observer request and extract its reply payload, with a per-call fallback.
+# macro
+def acr_observer__obs_call(engine, command, args, reply, fallback):
+    return [
+        sym("let"),
+        [[sym("ref#"), [sym("next-rpc-ref")]]],
+        [sym("send"), engine, cons(command, cons([sym("self")], cons(sym("ref#"), args)))],
+        [
+            sym("match"),
+            [sym("await-obs-reply"), sym("ref#")],
+            [[reply, sym("_"), sym("value#")], sym("value#")],
+            [sym("_"), fallback]
+        ]
+    ]
+
 # Register actor target with name, role, and tags; automatically monitors target for DOWN notices.
 # Returns the assigned stable integer process ID.
 # !caps: (!io !actors)
 def acr_observer__observer_register[M](o: AcrObserver__Observer, target: Pid[M], name: str, role: str, tags: list[str]) -> int:
-    ref = acr_observer__next_rpc_ref()
-    send(
-        acr_observer__observer_engine(o),
-        AcrObserver__ObsReg(self(), ref, acr_observer__as_target_pid(target), name, role, tags)
-    )
-    match acr_observer__await_obs_reply(ref):
-        case AcrObserver__ObsIdReply(_, id):
-            return id
-        case _:
-            return 0
+    return acr_observer__obs_call(acr_observer__observer_engine(o), acr_observer__obsreg, acr_observer__as_target_pid(target)(name, role, tags), acr_observer__obsidreply, 0)
 
 # Remove actor target from the observer registry and log an unregister event.
 # !caps: (!io !actors)
 def acr_observer__observer_unregister[M](o: AcrObserver__Observer, target: Pid[M]) -> bool:
-    ref = acr_observer__next_rpc_ref()
-    send(
-        acr_observer__observer_engine(o),
-        AcrObserver__ObsUnreg(self(), ref, acr_observer__as_target_pid(target))
-    )
-    match acr_observer__await_obs_reply(ref):
-        case AcrObserver__ObsAck(_, ok):
-            return ok
-        case _:
-            return None
+    return acr_observer__obs_call(acr_observer__observer_engine(o), acr_observer__obsunreg, acr_observer__as_target_pid(target)(), acr_observer__obsack, None)
 
 # Record message count delta and optional latency sample (microseconds) for target actor.
 # !caps: (!io !actors)
 def acr_observer__observer_record_metric[M](o: AcrObserver__Observer, target: Pid[M], msg_delta: int, latency_us: int) -> bool:
-    ref = acr_observer__next_rpc_ref()
-    send(
-        acr_observer__observer_engine(o),
-        AcrObserver__ObsMetric(self(), ref, acr_observer__as_target_pid(target), msg_delta, latency_us)
-    )
-    match acr_observer__await_obs_reply(ref):
-        case AcrObserver__ObsAck(_, ok):
-            return ok
-        case _:
-            return None
+    return acr_observer__obs_call(acr_observer__observer_engine(o), acr_observer__obsmetric, acr_observer__as_target_pid(target)(msg_delta, latency_us), acr_observer__obsack, None)
 
 # Append a custom trace or latency event to the bounded ring buffer, returning its sequence number.
 # !caps: (!io !actors)
 def acr_observer__observer_record_event(o: AcrObserver__Observer, kind: str, pid_id: int, name: str, detail: str, latency_us: int) -> int:
-    ref = acr_observer__next_rpc_ref()
-    send(
-        acr_observer__observer_engine(o),
-        AcrObserver__ObsRecordEvent(self(), ref, kind, pid_id, name, detail, latency_us)
-    )
-    match acr_observer__await_obs_reply(ref):
-        case AcrObserver__ObsIdReply(_, seq):
-            return seq
-        case _:
-            return 0
+    return acr_observer__obs_call(acr_observer__observer_engine(o), acr_observer__obsrecordevent, kind(pid_id, name, detail, latency_us), acr_observer__obsidreply, 0)
 
 # Return all currently tracked process records ordered by registration ID.
 # !caps: (!io !actors)
 def acr_observer__observer_processes(o: AcrObserver__Observer) -> list[AcrObserver__ObsProcess]:
-    ref = acr_observer__next_rpc_ref()
-    send(acr_observer__observer_engine(o), AcrObserver__ObsGetProcesses(self(), ref))
-    match acr_observer__await_obs_reply(ref):
-        case AcrObserver__ObsProcessesReply(_, ps):
-            return ps
-        case _:
-            return None
+    return acr_observer__obs_call(acr_observer__observer_engine(o), acr_observer__obsgetprocesses, None, acr_observer__obsprocessesreply, None)
 
 # Return the tracked ObsProcess record for target actor, or nil if not registered.
 # !caps: (!io !actors)
 def acr_observer__observer_process_info[M](o: AcrObserver__Observer, target: Pid[M]) -> AcrObserver__ObsProcess | None:
-    ref = acr_observer__next_rpc_ref()
-    send(
-        acr_observer__observer_engine(o),
-        AcrObserver__ObsGetProcessInfo(self(), ref, acr_observer__as_target_pid(target))
-    )
-    match acr_observer__await_obs_reply(ref):
-        case AcrObserver__ObsProcInfoReply(_, p):
-            return p
-        case _:
-            return None
+    return acr_observer__obs_call(acr_observer__observer_engine(o), acr_observer__obsgetprocessinfo, acr_observer__as_target_pid(target)(), acr_observer__obsprocinforeply, None)
 
 # Return aggregate live/dead/crash/throughput/ring-buffer summary metrics.
 # !caps: (!io !actors)
 def acr_observer__observer_summary(o: AcrObserver__Observer) -> AcrObserver__ObsSummary:
-    ref = acr_observer__next_rpc_ref()
-    send(acr_observer__observer_engine(o), AcrObserver__ObsGetSummary(self(), ref))
-    match acr_observer__await_obs_reply(ref):
-        case AcrObserver__ObsSummaryReply(_, s):
-            return s
-        case _:
-            return acr_observer__make_obssummary(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    return acr_observer__obs_call(acr_observer__observer_engine(o), acr_observer__obsgetsummary, None, acr_observer__obssummaryreply, acr_observer__make_obssummary(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
 
 # Return internal dead-queue and monitor-table telemetry for verifying bounded memory invariants.
 # !caps: (!io !actors)
 def acr_observer__observer_internals(o: AcrObserver__Observer) -> AcrObserver__ObsInternals:
-    ref = acr_observer__next_rpc_ref()
-    send(acr_observer__observer_engine(o), AcrObserver__ObsGetInternals(self(), ref))
-    match acr_observer__await_obs_reply(ref):
-        case AcrObserver__ObsInternalsReply(_, iv):
-            return iv
-        case _:
-            return acr_observer__make_obsinternals(0, 0, 0, 0)
+    return acr_observer__obs_call(acr_observer__observer_engine(o), acr_observer__obsgetinternals, None, acr_observer__obsinternalsreply, acr_observer__make_obsinternals(0, 0, 0, 0))
 
 # Register or update a supervisor node in the topology tree and monitor its pid.
 # Returns the assigned supervisor ID.
 # !caps: (!io !actors)
 def acr_observer__observer_register_supervisor[M](o: AcrObserver__Observer, sup_pid: Pid[M], name: str, strategy: str, parent_id: int, children: list[int], restarts: int, health: str) -> int:
-    ref = acr_observer__next_rpc_ref()
-    send(
-        acr_observer__observer_engine(o),
-        AcrObserver__ObsRegSup(
-            self(),
-            ref,
-            acr_observer__as_target_pid(sup_pid),
-            name,
-            strategy,
-            parent_id,
-            children,
-            restarts,
-            health
-        )
-    )
-    match acr_observer__await_obs_reply(ref):
-        case AcrObserver__ObsIdReply(_, sid):
-            return sid
-        case _:
-            return 0
+    return acr_observer__obs_call(acr_observer__observer_engine(o), acr_observer__obsregsup, acr_observer__as_target_pid(sup_pid)(name, strategy, parent_id, children, restarts, health), acr_observer__obsidreply, 0)
 
 # Remove supervisor node sup-pid from the observer topology registry.
 # !caps: (!io !actors)
 def acr_observer__observer_unregister_supervisor[M](o: AcrObserver__Observer, sup_pid: Pid[M]) -> bool:
-    ref = acr_observer__next_rpc_ref()
-    send(
-        acr_observer__observer_engine(o),
-        AcrObserver__ObsUnregSup(self(), ref, acr_observer__as_target_pid(sup_pid))
-    )
-    match acr_observer__await_obs_reply(ref):
-        case AcrObserver__ObsAck(_, ok):
-            return ok
-        case _:
-            return None
+    return acr_observer__obs_call(acr_observer__observer_engine(o), acr_observer__obsunregsup, acr_observer__as_target_pid(sup_pid)(), acr_observer__obsack, None)
 
 # Increment the restart counter of supervisor sup-id and record a restart event in the ring buffer.
 # !caps: (!io !actors)
 def acr_observer__observer_record_restart(o: AcrObserver__Observer, sup_id: int, detail: str) -> bool:
-    ref = acr_observer__next_rpc_ref()
-    send(acr_observer__observer_engine(o), AcrObserver__ObsRecordRestart(self(), ref, sup_id, detail))
-    match acr_observer__await_obs_reply(ref):
-        case AcrObserver__ObsAck(_, ok):
-            return ok
-        case _:
-            return None
+    return acr_observer__obs_call(acr_observer__observer_engine(o), acr_observer__obsrecordrestart, sup_id(detail), acr_observer__obsack, None)
 
 # Return all registered supervisor nodes ordered by supervisor ID.
 # !caps: (!io !actors)
 def acr_observer__observer_tree(o: AcrObserver__Observer) -> list[AcrObserver__ObsSupNode]:
-    ref = acr_observer__next_rpc_ref()
-    send(acr_observer__observer_engine(o), AcrObserver__ObsGetTree(self(), ref))
-    match acr_observer__await_obs_reply(ref):
-        case AcrObserver__ObsTreeReply(_, ns):
-            return ns
-        case _:
-            return None
+    return acr_observer__obs_call(acr_observer__observer_engine(o), acr_observer__obsgettree, None, acr_observer__obstreereply, None)
 
 # Return the latest retained events from the bounded ring buffer in chronological order.
 # !caps: (!io !actors)
 def acr_observer__observer_events(o: AcrObserver__Observer) -> list[AcrObserver__ObsEvent]:
-    ref = acr_observer__next_rpc_ref()
-    send(acr_observer__observer_engine(o), AcrObserver__ObsGetEvents(self(), ref))
-    match acr_observer__await_obs_reply(ref):
-        case AcrObserver__ObsEventsReply(_, evs):
-            return evs
-        case _:
-            return None
+    return acr_observer__obs_call(acr_observer__observer_engine(o), acr_observer__obsgetevents, None, acr_observer__obseventsreply, None)
 

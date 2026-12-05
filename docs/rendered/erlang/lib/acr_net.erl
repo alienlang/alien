@@ -25,17 +25,33 @@
 
 % module acr_net
 
+%% Expand to the exact gradual `compat` wrapper body for one hook call, preserving its dead branch.
+% @macro
+acr_net_compat(Call) ->
+    ['let', [['v#', ['if', ['fx=', 0, 1], [quote, compat], Call]]], 'v#'].
+
+%% Expand to the exact `if` hook stub body, adding the caller's extra nil condition when given.
+%% Splicing sys-time-ns dynamically keeps the builtin name unqualified in the expanded AST.
+% @macro
+acr_net_hook_if(Extra, Success) ->
+    case (Extra =:= nil orelse Extra =:= []) of
+        true -> ['let', [['_t#', [al_sym("sys-time-ns")]]], ['if', ['fx=', '_t#', 0], nil, Success]];
+        false -> ['let', [['_t#', [al_sym("sys-time-ns")]]], ['if', ['or', ['fx=', '_t#', 0], Extra], nil, Success]]
+    end.
+
+%% Expand to the exact `cond` hook stub body, guarding the success value and falling back otherwise.
+%% Splicing sys-time-ns dynamically keeps the builtin name unqualified in the expanded AST.
+% @macro
+acr_net_hook_cond(Guard, Success, Failure) ->
+    ['let', [['_t#', [al_sym("sys-time-ns")]]], ['cond', [['fx=', '_t#', 0], nil], [Guard, Success], [true, Failure]]].
+
 %% Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_tcp_listen) port).
 %% Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
 % local
 % !caps: !io
 % -spec a___acr_rt_tcp_listen(integer()) -> fdport() | nil.
 a___acr_rt_tcp_listen(Port) ->
-    _T = sys_time_ns(),
-    case (_T =:= 0) of
-        true -> nil;
-        false -> al_cons(Port, 0)
-    end.
+    acr_net_hook_if(nil, al_cons(Port, 0)).
 
 %% Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_tcp_accept) lfd timeout-ms).
 %% Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
@@ -43,14 +59,7 @@ a___acr_rt_tcp_listen(Port) ->
 % !caps: !io
 % -spec a___acr_rt_tcp_accept(integer(), integer()) -> integer() | nil.
 a___acr_rt_tcp_accept(Lfd, TimeoutMs) ->
-    _T = sys_time_ns(),
-    case (_T =:= 0) of
-        true -> nil;
-        false -> case (TimeoutMs < 0) of
-            true -> Lfd;
-            false -> 0
-        end
-    end.
+    acr_net_hook_cond((TimeoutMs < 0), Lfd, 0).
 
 %% Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_tcp_connect) host port timeout-ms).
 %% Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
@@ -58,14 +67,7 @@ a___acr_rt_tcp_accept(Lfd, TimeoutMs) ->
 % !caps: !io
 % -spec a___acr_rt_tcp_connect(string(), integer(), integer()) -> integer() | nil.
 a___acr_rt_tcp_connect(Host, Port, TimeoutMs) ->
-    _T = sys_time_ns(),
-    case (_T =:= 0) of
-        true -> nil;
-        false -> case (is_list(Host) andalso (TimeoutMs >= -1)) of
-            true -> Port;
-            false -> 0
-        end
-    end.
+    acr_net_hook_cond((is_list(Host) andalso (TimeoutMs >= -1)), Port, 0).
 
 %% Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_tcp_read) fd max-bytes timeout-ms).
 %% Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
@@ -73,14 +75,7 @@ a___acr_rt_tcp_connect(Host, Port, TimeoutMs) ->
 % !caps: !io
 % -spec a___acr_rt_tcp_read(integer(), integer(), integer()) -> string() | nil.
 a___acr_rt_tcp_read(Fd, MaxBytes, TimeoutMs) ->
-    _T = sys_time_ns(),
-    case (_T =:= 0) of
-        true -> nil;
-        false -> case ((Fd >= 0) andalso (MaxBytes >= 0) andalso (TimeoutMs >= -1)) of
-            true -> "";
-            false -> nil
-        end
-    end.
+    acr_net_hook_cond(((Fd >= 0) andalso (MaxBytes >= 0) andalso (TimeoutMs >= -1)), "", nil).
 
 %% Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_tcp_write) fd data timeout-ms).
 %% Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
@@ -88,14 +83,7 @@ a___acr_rt_tcp_read(Fd, MaxBytes, TimeoutMs) ->
 % !caps: !io
 % -spec a___acr_rt_tcp_write(integer(), string() | xferspec(), integer()) -> integer() | nil.
 a___acr_rt_tcp_write(Fd, Data, TimeoutMs) ->
-    _T = sys_time_ns(),
-    case (_T =:= 0) of
-        true -> nil;
-        false -> case ((Fd >= 0) andalso is_list(Data) andalso (TimeoutMs >= -1)) of
-            true -> 0;
-            false -> nil
-        end
-    end.
+    acr_net_hook_cond(((Fd >= 0) andalso is_list(Data) andalso (TimeoutMs >= -1)), 0, nil).
 
 %% Non-inlinable file transfer hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_tcp_sendfile) fd
 %% spec timeout-ms). It opens paths, so acr-pass requires it (and so every caller) to hold !io and !fs-ro.
@@ -103,14 +91,7 @@ a___acr_rt_tcp_write(Fd, Data, TimeoutMs) ->
 % !caps: (!io !fs-ro)
 % -spec a___acr_rt_tcp_sendfile(integer(), xferspec(), integer()) -> integer() | nil.
 a___acr_rt_tcp_sendfile(Fd, Spec, TimeoutMs) ->
-    _T = sys_time_ns(),
-    case (_T =:= 0) of
-        true -> nil;
-        false -> case ((Fd >= 0) andalso (al_at(Spec, 0) =:= 1) andalso (TimeoutMs >= -1)) of
-            true -> 0;
-            false -> nil
-        end
-    end.
+    acr_net_hook_cond(((Fd >= 0) andalso (al_at(Spec, 0) =:= 1) andalso (TimeoutMs >= -1)), 0, nil).
 
 %% Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_tcp_close) fd).
 %% Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
@@ -118,11 +99,7 @@ a___acr_rt_tcp_sendfile(Fd, Spec, TimeoutMs) ->
 % !caps: !io
 % -spec a___acr_rt_tcp_close(integer()) -> boolean().
 a___acr_rt_tcp_close(Fd) ->
-    _T = sys_time_ns(),
-    case (_T =:= 0) of
-        true -> nil;
-        false -> (Fd >= 0)
-    end.
+    acr_net_hook_if(nil, (Fd >= 0)).
 
 %% Non-inlinable clock hook rewritten to the ACR CLOCK_MONOTONIC runtime routine.
 % local
@@ -142,11 +119,7 @@ acr_monotonic_ns() ->
 % !caps: !io
 % -spec a___acr_rt_tcp_listen_reuseport(integer()) -> fdport() | nil.
 a___acr_rt_tcp_listen_reuseport(Port) ->
-    _T = sys_time_ns(),
-    case (_T =:= 0) of
-        true -> nil;
-        false -> al_cons(Port, 0)
-    end.
+    acr_net_hook_if(nil, al_cons(Port, 0)).
 
 %% Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_tcp6_listen) port).
 %% Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
@@ -154,22 +127,14 @@ a___acr_rt_tcp_listen_reuseport(Port) ->
 % !caps: !io
 % -spec a___acr_rt_tcp6_listen(integer()) -> fdport() | nil.
 a___acr_rt_tcp6_listen(Port) ->
-    _T = sys_time_ns(),
-    case (_T =:= 0) of
-        true -> nil;
-        false -> al_cons(Port, 0)
-    end.
+    acr_net_hook_if(nil, al_cons(Port, 0)).
 
 %% Non-inlinable hook stub for SO_REUSEPORT IPv6 TCP listen.
 % local
 % !caps: !io
 % -spec a___acr_rt_tcp6_listen_reuseport(integer()) -> fdport() | nil.
 a___acr_rt_tcp6_listen_reuseport(Port) ->
-    _T = sys_time_ns(),
-    case (_T =:= 0) of
-        true -> nil;
-        false -> al_cons(Port, 0)
-    end.
+    acr_net_hook_if(nil, al_cons(Port, 0)).
 
 %% Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_tcp6_connect) host port timeout-ms).
 %% Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
@@ -177,14 +142,7 @@ a___acr_rt_tcp6_listen_reuseport(Port) ->
 % !caps: !io
 % -spec a___acr_rt_tcp6_connect(string(), integer(), integer()) -> integer() | nil.
 a___acr_rt_tcp6_connect(Host, Port, TimeoutMs) ->
-    _T = sys_time_ns(),
-    case (_T =:= 0) of
-        true -> nil;
-        false -> case (is_list(Host) andalso (TimeoutMs >= -1)) of
-            true -> Port;
-            false -> 0
-        end
-    end.
+    acr_net_hook_cond((is_list(Host) andalso (TimeoutMs >= -1)), Port, 0).
 
 %% Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_udp_bind) host port).
 %% Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
@@ -192,11 +150,7 @@ a___acr_rt_tcp6_connect(Host, Port, TimeoutMs) ->
 % !caps: !io
 % -spec a___acr_rt_udp_bind(string(), integer()) -> fdport() | nil.
 a___acr_rt_udp_bind(Host, Port) ->
-    _T = sys_time_ns(),
-    case ((_T =:= 0) orelse (not is_list(Host))) of
-        true -> nil;
-        false -> al_cons(Port, 0)
-    end.
+    acr_net_hook_if((not is_list(Host)), al_cons(Port, 0)).
 
 %% Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_udp_send_to) fd host port data timeout-ms).
 %% Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
@@ -204,18 +158,15 @@ a___acr_rt_udp_bind(Host, Port) ->
 % !caps: !io
 % -spec a___acr_rt_udp_send_to(integer(), string(), integer(), string(), integer()) -> integer() | nil.
 a___acr_rt_udp_send_to(Fd, Host, Port, Data, TimeoutMs) ->
-    _T = sys_time_ns(),
-    case (_T =:= 0) of
-        true -> nil;
-        false -> case ((Fd >= 0) andalso
+    acr_net_hook_cond(
+        ((Fd >= 0) andalso
             is_list(Host) andalso
             (Port > 0) andalso
             is_list(Data) andalso
-            (TimeoutMs >= -1)) of
-            true -> 0;
-            false -> nil
-        end
-    end.
+            (TimeoutMs >= -1)),
+        0,
+        nil
+    ).
 
 %% Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_udp_recv_from) fd max-bytes timeout-ms).
 %% Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
@@ -223,14 +174,11 @@ a___acr_rt_udp_send_to(Fd, Host, Port, Data, TimeoutMs) ->
 % !caps: !io
 % -spec a___acr_rt_udp_recv_from(integer(), integer(), integer()) -> udpdatagram() | nil.
 a___acr_rt_udp_recv_from(Fd, MaxBytes, TimeoutMs) ->
-    _T = sys_time_ns(),
-    case (_T =:= 0) of
-        true -> nil;
-        false -> case ((Fd >= 0) andalso (MaxBytes >= 0) andalso (TimeoutMs >= -1)) of
-            true -> ["" | ["" | [0]]];
-            false -> nil
-        end
-    end.
+    acr_net_hook_cond(
+        ((Fd >= 0) andalso (MaxBytes >= 0) andalso (TimeoutMs >= -1)),
+        ["" | ["" | [0]]],
+        nil
+    ).
 
 %% Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_udp_close) fd).
 %% Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
@@ -238,11 +186,7 @@ a___acr_rt_udp_recv_from(Fd, MaxBytes, TimeoutMs) ->
 % !caps: !io
 % -spec a___acr_rt_udp_close(integer()) -> boolean().
 a___acr_rt_udp_close(Fd) ->
-    _T = sys_time_ns(),
-    case (_T =:= 0) of
-        true -> nil;
-        false -> (Fd >= 0)
-    end.
+    acr_net_hook_if(nil, (Fd >= 0)).
 
 %% Listen on IPv4 TCP 127.0.0.1:port (or 0.0.0.0:abs(port) when port < 0; 0 picks an ephemeral port).
 %% Strict Wave-T7 nullable variant returning (? (pair i64 i64)).
@@ -290,11 +234,7 @@ acr_tcp_listen_reuseport_opt(Port) ->
 % !caps: !io
 % -spec acr_tcp_listen_reuseport(integer()) -> R.
 acr_tcp_listen_reuseport(Port) ->
-    V = case (0 =:= 1) of
-        true -> compat;
-        false -> a___acr_rt_tcp_listen_reuseport(Port)
-    end,
-    V.
+    acr_net_compat(a___acr_rt_tcp_listen_reuseport(Port)).
 
 %% Listen on IPv6 TCP [::1]:port (or [::]:abs(port) when port < 0; 0 picks an ephemeral port).
 %% Strict Wave-T7 nullable variant returning (? (pair i64 i64)).
@@ -321,11 +261,7 @@ acr_tcp6_listen_reuseport_opt(Port) ->
 % !caps: !io
 % -spec acr_tcp6_listen_reuseport(integer()) -> R.
 acr_tcp6_listen_reuseport(Port) ->
-    V = case (0 =:= 1) of
-        true -> compat;
-        false -> a___acr_rt_tcp6_listen_reuseport(Port)
-    end,
-    V.
+    acr_net_compat(a___acr_rt_tcp6_listen_reuseport(Port)).
 
 %% Bind a non-blocking IPv4/IPv6 UDP socket on host:port ("" -> 0.0.0.0; port 0 picks an ephemeral port).
 %% Strict Wave-T7 nullable variant returning (? (pair i64 i64)).
@@ -353,55 +289,35 @@ acr_udp_recv_from_opt(Fd, MaxBytes, TimeoutMs) ->
 % !caps: !io
 % -spec acr_tcp_listen(integer()) -> R.
 acr_tcp_listen(Port) ->
-    V = case (0 =:= 1) of
-        true -> compat;
-        false -> a___acr_rt_tcp_listen(Port)
-    end,
-    V.
+    acr_net_compat(a___acr_rt_tcp_listen(Port)).
 
 %% Accept one IPv4/IPv6 TCP client on listener fd lfd with timeout-ms (< 0 waits indefinitely).
 %% Returns client fd on success, or nil on timeout/error.
 % !caps: !io
 % -spec acr_tcp_accept(integer(), integer()) -> R.
 acr_tcp_accept(Lfd, TimeoutMs) ->
-    V = case (0 =:= 1) of
-        true -> compat;
-        false -> a___acr_rt_tcp_accept(Lfd, TimeoutMs)
-    end,
-    V.
+    acr_net_compat(a___acr_rt_tcp_accept(Lfd, TimeoutMs)).
 
 %% Connect non-blockingly to IPv4 dotted address (or "localhost") host:port with timeout-ms (< 0 infinite).
 %% Returns connected client fd on success, or nil on timeout/error.
 % !caps: !io
 % -spec acr_tcp_connect(string(), integer(), integer()) -> R.
 acr_tcp_connect(Host, Port, TimeoutMs) ->
-    V = case (0 =:= 1) of
-        true -> compat;
-        false -> a___acr_rt_tcp_connect(Host, Port, TimeoutMs)
-    end,
-    V.
+    acr_net_compat(a___acr_rt_tcp_connect(Host, Port, TimeoutMs)).
 
 %% Read up to max-bytes from TCP socket fd with timeout-ms (< 0 infinite).
 %% Returns a string ("" on EOF), or nil on timeout/error.
 % !caps: !io
 % -spec acr_tcp_read(integer(), integer(), integer()) -> R.
 acr_tcp_read(Fd, MaxBytes, TimeoutMs) ->
-    V = case (0 =:= 1) of
-        true -> compat;
-        false -> a___acr_rt_tcp_read(Fd, MaxBytes, TimeoutMs)
-    end,
-    V.
+    acr_net_compat(a___acr_rt_tcp_read(Fd, MaxBytes, TimeoutMs)).
 
 %% Write all bytes of data to TCP socket fd with timeout-ms (< 0 infinite), suppressing SIGPIPE.
 %% Returns total bytes written on success, or nil on timeout/error.
 % !caps: !io
 % -spec acr_tcp_write(integer(), string(), integer()) -> R.
 acr_tcp_write(Fd, Data, TimeoutMs) ->
-    V = case (0 =:= 1) of
-        true -> compat;
-        false -> a___acr_rt_tcp_write(Fd, Data, TimeoutMs)
-    end,
-    V.
+    acr_net_compat(a___acr_rt_tcp_write(Fd, Data, TimeoutMs)).
 
 %% Remove TCP socket fd from the reactor and close it, returning t on success or nil on invalid fd.
 % !caps: !io
@@ -414,55 +330,35 @@ acr_tcp_close(Fd) ->
 % !caps: !io
 % -spec acr_tcp6_listen(integer()) -> R.
 acr_tcp6_listen(Port) ->
-    V = case (0 =:= 1) of
-        true -> compat;
-        false -> a___acr_rt_tcp6_listen(Port)
-    end,
-    V.
+    acr_net_compat(a___acr_rt_tcp6_listen(Port)).
 
 %% Connect non-blockingly to IPv6 literal (or "localhost" -> ::1) host:port with timeout-ms (< 0 infinite).
 %% Returns connected client fd on success, or nil on timeout/error.
 % !caps: !io
 % -spec acr_tcp6_connect(string(), integer(), integer()) -> R.
 acr_tcp6_connect(Host, Port, TimeoutMs) ->
-    V = case (0 =:= 1) of
-        true -> compat;
-        false -> a___acr_rt_tcp6_connect(Host, Port, TimeoutMs)
-    end,
-    V.
+    acr_net_compat(a___acr_rt_tcp6_connect(Host, Port, TimeoutMs)).
 
 %% Bind a non-blocking IPv4/IPv6 UDP socket on host:port ("" -> 0.0.0.0; port 0 picks an ephemeral port).
 %% Returns (cons fd bound-port) on success, or nil on error.
 % !caps: !io
 % -spec acr_udp_bind(string(), integer()) -> R.
 acr_udp_bind(Host, Port) ->
-    V = case (0 =:= 1) of
-        true -> compat;
-        false -> a___acr_rt_udp_bind(Host, Port)
-    end,
-    V.
+    acr_net_compat(a___acr_rt_udp_bind(Host, Port)).
 
 %% Send one UDP datagram to host:port on socket fd with timeout-ms (< 0 infinite).
 %% Returns bytes sent on success, or nil on timeout/error.
 % !caps: !io
 % -spec acr_udp_send_to(integer(), string(), integer(), string(), integer()) -> R.
 acr_udp_send_to(Fd, Host, Port, Data, TimeoutMs) ->
-    V = case (0 =:= 1) of
-        true -> compat;
-        false -> a___acr_rt_udp_send_to(Fd, Host, Port, Data, TimeoutMs)
-    end,
-    V.
+    acr_net_compat(a___acr_rt_udp_send_to(Fd, Host, Port, Data, TimeoutMs)).
 
 %% Receive one UDP datagram up to max-bytes on socket fd with timeout-ms (< 0 infinite).
 %% Returns (list payload-str peer-ip-str peer-port) on success, or nil on timeout/error.
 % !caps: !io
 % -spec acr_udp_recv_from(integer(), integer(), integer()) -> R.
 acr_udp_recv_from(Fd, MaxBytes, TimeoutMs) ->
-    V = case (0 =:= 1) of
-        true -> compat;
-        false -> a___acr_rt_udp_recv_from(Fd, MaxBytes, TimeoutMs)
-    end,
-    V.
+    acr_net_compat(a___acr_rt_udp_recv_from(Fd, MaxBytes, TimeoutMs)).
 
 %% Remove UDP socket fd from the reactor and close it, returning t on success or nil on invalid fd.
 % !caps: !io
@@ -1807,6 +1703,9 @@ al_str(X) when is_float(X) -> float_to_list(X, [{decimals, 16}, compact]);
 al_str(X) when is_atom(X) -> atom_to_list(X);
 al_str(X) when is_list(X) -> X;
 al_str(X) -> lists:flatten(io_lib:format("~p", [X])).
+
+al_sym(S) when is_list(S) -> list_to_atom(S);
+al_sym(A) when is_atom(A) -> A.
 
 al_try(Thunk) ->
     try {al_vec, [ok, Thunk()]}

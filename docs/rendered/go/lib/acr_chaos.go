@@ -580,55 +580,51 @@ func simWorldTrace(w SimWorld) SimTrace {
 	return reverse(simworldTraceRev(w))
 }
 
+// Copy a named world with only the specified (:field expression) overrides.
+// macro
+func chaosWorldWith(w any, changes ...any) any {
+	field := func(key any, keep any) any {
+		change := assoc(key, changes)
+		if alTruthy(change) {
+			return alHead(alTail(change))
+		} else {
+			return keep
+		}
+	}
+	return []any{
+		alSym("make-simworld"),
+		field(alSym(":now-ms"), []any{alSym("simworld-now-ms"), w}),
+		field(alSym(":step"), []any{alSym("simworld-step"), w}),
+		field(alSym(":next-seq"), []any{alSym("simworld-next-seq"), w}),
+		field(alSym(":rng"), []any{alSym("simworld-rng"), w}),
+		field(alSym(":cfg"), []any{alSym("simworld-cfg"), w}),
+		field(alSym(":queue"), []any{alSym("simworld-queue"), w}),
+		field(alSym(":partitions"), []any{alSym("simworld-partitions"), w}),
+		field(alSym(":crashed"), []any{alSym("simworld-crashed"), w}),
+		field(alSym(":clock-skew"), []any{alSym("simworld-clock-skew"), w}),
+		field(alSym(":trace-rev"), []any{alSym("simworld-trace-rev"), w}),
+	}
+}
+
 // Record control faults and dispatches without advancing the dispatch step.
 // local
 func record(w SimWorld, kind AlSym, a string, b string, payload string) SimWorld {
-	return makeSimworld(
-		simworldNowMs(w),
-		simworldStep(w),
-		simworldNextSeq(w),
-		simworldRng(w),
-		simworldCfg(w),
-		simworldQueue(w),
-		simworldPartitions(w),
-		simworldCrashed(w),
-		simworldClockSkew(w),
-		alCons(makeTraceentry(simworldStep(w), simworldNowMs(w), kind, a, b, payload), simworldTraceRev(w)),
+	return chaosWorldWith(
+		w,
+		_traceRev(alCons(makeTraceentry(simworldStep(w), simworldNowMs(w), kind, a, b, payload), simworldTraceRev(w))),
 	)
 }
 
 // Replace network partitions while retaining every other world component.
 // local
 func setParts(w SimWorld, parts map[string]bool) SimWorld {
-	return makeSimworld(
-		simworldNowMs(w),
-		simworldStep(w),
-		simworldNextSeq(w),
-		simworldRng(w),
-		simworldCfg(w),
-		simworldQueue(w),
-		parts,
-		simworldCrashed(w),
-		simworldClockSkew(w),
-		simworldTraceRev(w),
-	)
+	return chaosWorldWith(w, _partitions(parts))
 }
 
 // Set and trace local skew; it never changes the global scheduler's monotonic ordering.
 func simWorldSetSkew(w SimWorld, node string, skew int64) SimWorld {
 	return record(
-		makeSimworld(
-			simworldNowMs(w),
-			simworldStep(w),
-			simworldNextSeq(w),
-			simworldRng(w),
-			simworldCfg(w),
-			simworldQueue(w),
-			simworldPartitions(w),
-			simworldCrashed(w),
-			alPut(simworldClockSkew(w), node, skew),
-			simworldTraceRev(w),
-		),
+		chaosWorldWith(w, _clockSkew(alPut(simworldClockSkew(w), node, skew))),
 		alSym("skew"),
 		node,
 		node,
@@ -708,17 +704,11 @@ func nodeStatus(w SimWorld, node string, down bool) SimWorld {
 	seq := simworldNextSeq(w)
 	kind := func() any { if alTruthy(down) { return alSym("crash") }; return alSym("restart") }()
 	return record(
-		makeSimworld(
-			simworldNowMs(w),
-			simworldStep(w),
-			(seq + 1),
-			simworldRng(w),
-			simworldCfg(w),
-			eventInsert(makeSimevent(simWorldNow(w), seq, kind, node, node, ""), q, nil),
-			simworldPartitions(w),
-			alPut(simworldCrashed(w), node, down),
-			simworldClockSkew(w),
-			simworldTraceRev(w),
+		chaosWorldWith(
+			w,
+			_nextSeq((seq + 1)),
+			_queue(eventInsert(makeSimevent(simWorldNow(w), seq, kind, node, node, ""), q, nil)),
+			_crashed(alPut(simworldCrashed(w), node, down)),
 		),
 		kind,
 		node,
@@ -764,18 +754,7 @@ func eventInsert(ev SimEvent, q []SimEvent, acc []SimEvent) []SimEvent {
 // Replace queue, RNG, and next sequence together after scheduling.
 // local
 func setQueue(w SimWorld, q []SimEvent, rng ChaosRng, seq int64) SimWorld {
-	return makeSimworld(
-		simworldNowMs(w),
-		simworldStep(w),
-		seq,
-		rng,
-		simworldCfg(w),
-		q,
-		simworldPartitions(w),
-		simworldCrashed(w),
-		simworldClockSkew(w),
-		simworldTraceRev(w),
-	)
+	return chaosWorldWith(w, _nextSeq(seq), _rng(rng), _queue(q))
 }
 
 // Sample transport jitter; reorder extends a subset of deadlines by up to four jitter spans,
@@ -797,27 +776,13 @@ func sampleDelay(rng ChaosRng, cfg FaultConfig) struct{ Head int64; Tail ChaosRn
 	}
 }
 
-// Enqueue a message at an absolute deadline with a fresh deterministic identity.
+// Queue a transport message or timer with a clamped deadline and a fresh sequence number.
 // local
-func enqueueMsg(w SimWorld, a string, b string, payload string, delay int64, rng ChaosRng) SimWorld {
+func enqueueEvent(w SimWorld, kind AlSym, a string, b string, payload string, delay int64, rng ChaosRng) SimWorld {
 	seq := simworldNextSeq(w)
-	return setQueue(
-		w,
-		eventInsert(
-			makeSimevent(
-				satAddNonneg(simWorldNow(w), func() any { if (delay < 0) { return 0 }; return delay }()),
-				seq,
-				alSym("msg"),
-				a,
-				b,
-				payload,
-			),
-			simworldQueue(w),
-			nil,
-		),
-		rng,
-		(seq + 1),
-	)
+	due := satAddNonneg(simWorldNow(w), func() any { if (delay < 0) { return 0 }; return delay }())
+	ev := makeSimevent(due, seq, kind, a, b, payload)
+	return setQueue(w, eventInsert(ev, simworldQueue(w), nil), rng, (seq + 1))
 }
 
 // Apply send-time faults and independently jitter duplicates; blocked sends are traced and consume no RNG draws.
@@ -840,10 +805,16 @@ func simWorldSend(w SimWorld, a string, b string, payload string) SimWorld {
 		} else {
 			delay := sampleDelay(alTail(drop), cfg)
 			dup := chaosRngProb(alTail(delay), faultconfigDupPct(cfg))
-			w1 := enqueueMsg(w, a, b, payload, alHead(delay), alTail(dup))
+			w1 := enqueueEvent(w, alSym("msg"), a, b, payload, alHead(delay), alTail(dup))
 			if alTruthy(alHead(dup)) {
 				d2 := sampleDelay(alTail(dup), cfg)
-				return record(enqueueMsg(w1, a, b, payload, alHead(d2), alTail(d2)), alSym("dup"), a, b, payload)
+				return record(
+					enqueueEvent(w1, alSym("msg"), a, b, payload, alHead(d2), alTail(d2)),
+					alSym("dup"),
+					a,
+					b,
+					payload,
+				)
 			} else {
 				return w1
 			}
@@ -856,24 +827,7 @@ func simWorldScheduleTimer(w SimWorld, delay int64, node string, payload string)
 	if alTruthy(chaosIsCrashed(w, node)) {
 		return record(w, alSym("drop"), node, node, payload)
 	} else {
-		seq := simworldNextSeq(w)
-		return setQueue(
-			w,
-			eventInsert(
-				makeSimevent(
-					satAddNonneg(simWorldNow(w), func() any { if (delay < 0) { return 0 }; return delay }()),
-					seq,
-					alSym("timer"),
-					node,
-					node,
-					payload,
-				),
-				simworldQueue(w),
-				nil,
-			),
-			simworldRng(w),
-			(seq + 1),
-		)
+		return enqueueEvent(w, alSym("timer"), node, node, payload, delay, simworldRng(w))
 	}
 }
 
@@ -886,17 +840,11 @@ func simWorldStep(w SimWorld) struct{ Head *SimEvent; Tail SimWorld } {
 		ev := alHead(q)
 		atMs := simeventDeliverMs(ev)
 		now := simWorldNow(w)
-		w1 := makeSimworld(
-			func() any { if (atMs > now) { return atMs }; return now }(),
-			(simworldStep(w) + 1),
-			simworldNextSeq(w),
-			simworldRng(w),
-			simworldCfg(w),
-			alTail(q),
-			simworldPartitions(w),
-			simworldCrashed(w),
-			simworldClockSkew(w),
-			simworldTraceRev(w),
+		w1 := chaosWorldWith(
+			w,
+			_nowMs(func() any { if (atMs > now) { return atMs }; return now }()),
+			_step((simworldStep(w) + 1)),
+			_queue(alTail(q)),
 		)
 		blocked := alAnd(
 			(!(alEq(simeventKind(ev), alSym("crash")) || alEq(simeventKind(ev), alSym("restart")))),
@@ -1775,12 +1723,25 @@ func awaitAck(ref int64, expected AlSym) bool {
 	}
 }
 
+// Send a live proxy control command and await its correlated status acknowledgement.
+// macro
+func chaosProxyAckCall(proxy any, command any, status any, args ...any) any {
+	return []any{
+		alSym("let"),
+		[]any{[]any{alSym("ref#"), []any{alSym("fresh-ref")}}},
+		[]any{
+			alSym("send"),
+			proxy,
+			alCons(command, append(args, []any{alSym("ref#"), []any{alSym("self")}})),
+		},
+		[]any{alSym("await-ack"), alSym("ref#"), status},
+	}
+}
+
 // Register or replace a typed target; correlates the reply with a fresh monotonic ref.
 // !caps: (!io !actors)
 func chaosProxyRegister(proxy ChaosProxyPid, name string, target ChaosNodePid) bool {
-	ref := freshRef()
-	send(proxy, ProxyRegister{Name: name, Target: target, Ref: ref, ReplyTo: self()})
-	return awaitAck(ref, alSym("ok"))
+	return chaosProxyAckCall(proxy, proxyregister, alSym("ok"), name, target)
 }
 
 // Submit an envelope; true reflects runtime send invocation, not proxy liveness or target receipt.
@@ -1793,33 +1754,25 @@ func chaosProxySend(proxy ChaosProxyPid, a string, b string, payload string) boo
 // Acknowledge installation of a bidirectional live partition using a correlated ref.
 // !caps: (!io !actors)
 func chaosProxyPartition(proxy ChaosProxyPid, a string, b string) bool {
-	ref := freshRef()
-	send(proxy, ProxyPartition{A: a, B: b, Ref: ref, ReplyTo: self()})
-	return awaitAck(ref, alSym("ok"))
+	return chaosProxyAckCall(proxy, proxypartition, alSym("ok"), a, b)
 }
 
 // Acknowledge installation of a one-way live partition (a -> b only) using a correlated ref.
 // !caps: (!io !actors)
 func chaosProxyPartitionOneway(proxy ChaosProxyPid, a string, b string) bool {
-	ref := freshRef()
-	send(proxy, ProxyPartitionOneway{A: a, B: b, Ref: ref, ReplyTo: self()})
-	return awaitAck(ref, alSym("ok"))
+	return chaosProxyAckCall(proxy, proxypartitiononeway, alSym("ok"), a, b)
 }
 
 // Acknowledge healing both directed live links using a correlated ref.
 // !caps: (!io !actors)
 func chaosProxyHeal(proxy ChaosProxyPid, a string, b string) bool {
-	ref := freshRef()
-	send(proxy, ProxyHeal{A: a, B: b, Ref: ref, ReplyTo: self()})
-	return awaitAck(ref, alSym("ok"))
+	return chaosProxyAckCall(proxy, proxyheal, alSym("ok"), a, b)
 }
 
 // Acknowledge healing a single directed live link (a -> b only) using a correlated ref.
 // !caps: (!io !actors)
 func chaosProxyHealOneway(proxy ChaosProxyPid, a string, b string) bool {
-	ref := freshRef()
-	send(proxy, ProxyHealOneway{A: a, B: b, Ref: ref, ReplyTo: self()})
-	return awaitAck(ref, alSym("ok"))
+	return chaosProxyAckCall(proxy, proxyhealoneway, alSym("ok"), a, b)
 }
 
 // Read current counters via correlated ref; negative counters signal a control timeout.
@@ -1848,8 +1801,6 @@ func chaosProxyStats(proxy ChaosProxyPid) ChaosProxyStats {
 // Stop drops outstanding delayed messages and acknowledges loop termination via correlated ref.
 // !caps: (!io !actors)
 func chaosProxyStop(proxy ChaosProxyPid) bool {
-	ref := freshRef()
-	send(proxy, ProxyStop{Ref: ref, ReplyTo: self()})
-	return awaitAck(ref, alSym("stopped"))
+	return chaosProxyAckCall(proxy, proxystop, alSym("stopped"))
 }
 

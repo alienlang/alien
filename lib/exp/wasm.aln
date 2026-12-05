@@ -351,6 +351,12 @@
     (start i64) (elems (list WElem)) (datacount i64) (codes (list WCode)) (ncodes i64) (datas (list WData))
     (customs (list WCustom)) (nentries i64))
 
+  ;; Binds a reader's results (the last binder is its next offset) and records the reader diagnostic for what at offset
+  ;; at in dm when that offset is a negative error code, else evaluates body.
+  (defmacro dm-read (dm bnds expr what at body)
+    (let ((q (car (car (reverse bnds)))))
+      `(bind ,bnds ,expr (if (fx< ,q 0) (dm-fail ,dm (rd-err ,q ,what ,at)) ,body))))
+
   ;; Records the first decoding error.
   (def- dm-fail ((dm Dm) (msg str)) -> Dm
     (if (fx> (len (dm-err dm)) 0) dm (dm-with-err dm msg)))
@@ -377,9 +383,8 @@
       ((fx>= p n) dm)
       (t
        (let ((id (byte s p)))
-         (bind ((size i64) (q i64)) (rd-u32 s (fx+ p 1) n)
+         (dm-read dm ((size i64) (q i64)) (rd-u32 s (fx+ p 1) n) "section size" (fx+ p 1)
            (cond
-             ((fx< q 0) (dm-fail dm (rd-err q "section size" (fx+ p 1))))
              ((fx> size (fx- n q)) (dm-fail dm (cat "wasm: malformed: unexpected end (section " (str id) " at offset " (str p) ")")))
              (t
               (let ((rk (sec-rank id (wasmconfig-mvp cfg))))
@@ -395,33 +400,29 @@
   (def- dec-section ((s str) (cfg WasmConfig) (id i64) (p i64) (end i64) (dm Dm)) -> Dm
     (cond
       ((fx= id 0)
-       (bind ((nm str) (q i64)) (rd-name s p end)
-         (if (fx< q 0)
-           (dm-fail dm (rd-err q "custom section name" p))
-           (dm-with-customs dm (cons (make-wcustom nm q end) (dm-customs dm))))))
+       (dm-read dm ((nm str) (q i64)) (rd-name s p end) "custom section name" p
+         (dm-with-customs dm (cons (make-wcustom nm q end) (dm-customs dm)))))
       ((fx= id 8)
-       (bind ((f i64) (q i64)) (rd-u32 s p end)
-         (if (fx< q 0) (dm-fail dm (rd-err q "start function" p)) (dm-end (dm-with-start dm f) q end "start"))))
+       (dm-read dm ((f i64) (q i64)) (rd-u32 s p end) "start function" p
+         (dm-end (dm-with-start dm f) q end "start")))
       ((fx= id 12)
-       (bind ((c i64) (q i64)) (rd-u32 s p end)
-         (if (fx< q 0) (dm-fail dm (rd-err q "data count" p)) (dm-end (dm-with-datacount dm c) q end "data count"))))
+       (dm-read dm ((c i64) (q i64)) (rd-u32 s p end) "data count" p
+         (dm-end (dm-with-datacount dm c) q end "data count")))
       (t
-       (bind ((k i64) (q i64)) (sec-count s p end (sec-limit cfg id))
-         (if (fx< q 0)
-           (dm-fail dm (rd-err q (cat "section " (str id) " count") p))
-           (let ((dm2 (dm-with-nentries dm k)))
-             (case id
-               (1 (dec-types s cfg q end k dm2))
-               (2 (dec-imports s cfg q end k dm2))
-               (3 (dec-funcs s q end k (dm-with-nfuncs dm2 k)))
-               (4 (dec-tables s q end k dm2))
-               (5 (dec-mems s q end k dm2))
-               (13 (dec-tags s q end k dm2))
-               (6 (dec-globals s cfg q end k dm2))
-               (7 (dec-exports s cfg q end k dm2))
-               (9 (dec-elems s cfg q end k dm2))
-               (10 (dec-codes s cfg q end k (dm-with-ncodes dm2 k)))
-               (else (dec-datas s cfg q end k dm2)))))))))
+       (dm-read dm ((k i64) (q i64)) (sec-count s p end (sec-limit cfg id)) (cat "section " (str id) " count") p
+         (let ((dm2 (dm-with-nentries dm k)))
+           (case id
+             (1 (dec-types s cfg q end k dm2))
+             (2 (dec-imports s cfg q end k dm2))
+             (3 (dec-funcs s q end k (dm-with-nfuncs dm2 k)))
+             (4 (dec-tables s q end k dm2))
+             (5 (dec-mems s q end k dm2))
+             (13 (dec-tags s q end k dm2))
+             (6 (dec-globals s cfg q end k dm2))
+             (7 (dec-exports s cfg q end k dm2))
+             (9 (dec-elems s cfg q end k dm2))
+             (10 (dec-codes s cfg q end k (dm-with-ncodes dm2 k)))
+             (else (dec-datas s cfg q end k dm2))))))))
 
   ;; Entry-count limit of a vector section.
   (def- sec-limit ((cfg WasmConfig) (id i64)) -> i64
@@ -445,13 +446,10 @@
                        (cat "wasm: unsupported: GC type definition at offset " (str p))
                        (cat "wasm: malformed: malformed functype 0x" (hex b) " at offset " (str p))))))
       (t
-       (bind ((ps (list i64)) (q1 i64)) (rd-valtypes s (fx+ p 1) end (wasmconfig-max-params cfg))
-         (if (fx< q1 0)
-           (dm-fail dm (rd-err q1 "function type parameters" p))
-           (bind ((rs (list i64)) (q2 i64)) (rd-valtypes s q1 end (wasmconfig-max-params cfg))
-             (if (fx< q2 0)
-               (dm-fail dm (rd-err q2 "function type results" q1))
-               (dec-types s cfg q2 end (fx- k 1) (dm-with-types dm (cons (make-ftype ps rs) (dm-types dm)))))))))))
+       (dm-read dm ((ps (list i64)) (q1 i64)) (rd-valtypes s (fx+ p 1) end (wasmconfig-max-params cfg))
+         "function type parameters" p
+         (dm-read dm ((rs (list i64)) (q2 i64)) (rd-valtypes s q1 end (wasmconfig-max-params cfg)) "function type results" q1
+           (dec-types s cfg q2 end (fx- k 1) (dm-with-types dm (cons (make-ftype ps rs) (dm-types dm)))))))))
 
   ;; Table type at p: reference type byte (funcref only) and limits.
   (def- rd-tabletype ((s str) (p i64) (end i64)) -> (values WLimits i64)
@@ -483,32 +481,23 @@
   (def- dec-imports ((s str) (cfg WasmConfig) (p i64) (end i64) (k i64) (dm Dm)) -> Dm
     (if (fx= k 0)
       (dm-end dm p end "import")
-      (bind ((mn str) (q1 i64)) (rd-name s p end)
-        (if (fx< q1 0)
-          (dm-fail dm (rd-err q1 "import module name" p))
-          (bind ((fname str) (q2 i64)) (rd-name s q1 end)
-            (cond
-              ((fx< q2 0) (dm-fail dm (rd-err q2 "import field name" q1)))
-              ((fx>= q2 end) (dm-fail dm (rd-err -1 "import kind" q2)))
-              (t (dec-import-desc s cfg (fx+ q2 1) end k (byte s q2) mn fname dm))))))))
+      (dm-read dm ((mn str) (q1 i64)) (rd-name s p end) "import module name" p
+        (dm-read dm ((fname str) (q2 i64)) (rd-name s q1 end) "import field name" q1
+          (cond
+            ((fx>= q2 end) (dm-fail dm (rd-err -1 "import kind" q2)))
+            (t (dec-import-desc s cfg (fx+ q2 1) end k (byte s q2) mn fname dm)))))))
 
   ;; Import descriptor of kind for module mn and field fname, then the remaining entries.
   (def- dec-import-desc ((s str) (cfg WasmConfig) (q i64) (end i64) (k i64) (kind i64) (mn str) (fname str) (dm Dm))
     -> Dm
     (let ((nolim (make-wlimits 0 -1)))
       (case kind
-        (0 (bind ((ti i64) (q2 i64)) (rd-u32 s q end)
-             (if (fx< q2 0)
-               (dm-fail dm (rd-err q2 "import type index" q))
-               (dec-imports s cfg q2 end (fx- k 1) (dm-add-import dm (make-wimport mn fname 0 ti nolim 0 nil))))))
-        (1 (bind ((lim WLimits) (q2 i64)) (rd-tabletype s q end)
-             (if (fx< q2 0)
-               (dm-fail dm (rd-err q2 "import table type" q))
-               (dec-imports s cfg q2 end (fx- k 1) (dm-add-import dm (make-wimport mn fname 1 0 lim 0 nil))))))
-        (2 (bind ((lim WLimits) (q2 i64)) (rd-limits s q end)
-             (if (fx< q2 0)
-               (dm-fail dm (rd-err q2 "import memory type" q))
-               (dec-imports s cfg q2 end (fx- k 1) (dm-add-import dm (make-wimport mn fname 2 0 lim 0 nil))))))
+        (0 (dm-read dm ((ti i64) (q2 i64)) (rd-u32 s q end) "import type index" q
+             (dec-imports s cfg q2 end (fx- k 1) (dm-add-import dm (make-wimport mn fname 0 ti nolim 0 nil)))))
+        (1 (dm-read dm ((lim WLimits) (q2 i64)) (rd-tabletype s q end) "import table type" q
+             (dec-imports s cfg q2 end (fx- k 1) (dm-add-import dm (make-wimport mn fname 1 0 lim 0 nil)))))
+        (2 (dm-read dm ((lim WLimits) (q2 i64)) (rd-limits s q end) "import memory type" q
+             (dec-imports s cfg q2 end (fx- k 1) (dm-add-import dm (make-wimport mn fname 2 0 lim 0 nil)))))
         (3 (bind ((vt i64) (mut bool) (q2 i64)) (rd-globaltype s q end)
              (if (fx< q2 0)
                (dm-fail dm (gt-err q2 q))
@@ -517,39 +506,31 @@
              ((wasmconfig-mvp cfg) (dm-fail dm (cat "wasm: malformed: malformed import kind 4 at offset " (str q))))
              ((fx>= q end) (dm-fail dm (rd-err -1 "tag attribute" q)))
              ((not (fx= (byte s q) 0)) (dm-fail dm (cat "wasm: malformed: invalid tag attribute at offset " (str q))))
-             (t (bind ((ti i64) (q2 i64)) (rd-u32 s (fx+ q 1) end)
-                  (if (fx< q2 0)
-                    (dm-fail dm (rd-err q2 "tag type index" q))
-                    (dec-imports s cfg q2 end (fx- k 1) (dm-add-import dm (make-wimport mn fname 4 ti nolim 0 nil))))))))
+             (t (dm-read dm ((ti i64) (q2 i64)) (rd-u32 s (fx+ q 1) end) "tag type index" q
+                  (dec-imports s cfg q2 end (fx- k 1) (dm-add-import dm (make-wimport mn fname 4 ti nolim 0 nil)))))))
         (else (dm-fail dm (cat "wasm: malformed: malformed import kind " (str kind) " at offset " (str (fx- q 1))))))))
 
   ;; Function section entries: type indices.
   (def- dec-funcs ((s str) (p i64) (end i64) (k i64) (dm Dm)) -> Dm
     (if (fx= k 0)
       (dm-end dm p end "function")
-      (bind ((ti i64) (q i64)) (rd-u32 s p end)
-        (if (fx< q 0)
-          (dm-fail dm (rd-err q "function type index" p))
-          (dec-funcs s q end (fx- k 1) (dm-with-funcs dm (cons ti (dm-funcs dm))))))))
+      (dm-read dm ((ti i64) (q i64)) (rd-u32 s p end) "function type index" p
+        (dec-funcs s q end (fx- k 1) (dm-with-funcs dm (cons ti (dm-funcs dm)))))))
 
   ;; Table section entries.
   (def- dec-tables ((s str) (p i64) (end i64) (k i64) (dm Dm)) -> Dm
     (cond
       ((fx= k 0) (dm-end dm p end "table"))
       ((and (fx< p end) (fx= (byte s p) 64)) (dm-fail dm (cat "wasm: unsupported: table initializer at offset " (str p))))
-      (t (bind ((lim WLimits) (q i64)) (rd-tabletype s p end)
-           (if (fx< q 0)
-             (dm-fail dm (rd-err q "table type" p))
-             (dec-tables s q end (fx- k 1) (dm-with-tables dm (cons lim (dm-tables dm)))))))))
+      (t (dm-read dm ((lim WLimits) (q i64)) (rd-tabletype s p end) "table type" p
+           (dec-tables s q end (fx- k 1) (dm-with-tables dm (cons lim (dm-tables dm))))))))
 
   ;; Memory section entries.
   (def- dec-mems ((s str) (p i64) (end i64) (k i64) (dm Dm)) -> Dm
     (if (fx= k 0)
       (dm-end dm p end "memory")
-      (bind ((lim WLimits) (q i64)) (rd-limits s p end)
-        (if (fx< q 0)
-          (dm-fail dm (rd-err q "memory type" p))
-          (dec-mems s q end (fx- k 1) (dm-with-mems dm (cons lim (dm-mems dm))))))))
+      (dm-read dm ((lim WLimits) (q i64)) (rd-limits s p end) "memory type" p
+        (dec-mems s q end (fx- k 1) (dm-with-mems dm (cons lim (dm-mems dm)))))))
 
   ;; Tag section entries: attribute 0 and a type index.
   (def- dec-tags ((s str) (p i64) (end i64) (k i64) (dm Dm)) -> Dm
@@ -557,10 +538,8 @@
       ((fx= k 0) (dm-end dm p end "tag"))
       ((fx>= p end) (dm-fail dm (rd-err -1 "tag" p)))
       ((not (fx= (byte s p) 0)) (dm-fail dm (cat "wasm: malformed: invalid tag attribute at offset " (str p))))
-      (t (bind ((ti i64) (q i64)) (rd-u32 s (fx+ p 1) end)
-           (if (fx< q 0)
-             (dm-fail dm (rd-err q "tag type index" p))
-             (dec-tags s q end (fx- k 1) (dm-with-tags dm (cons ti (dm-tags dm)))))))))
+      (t (dm-read dm ((ti i64) (q i64)) (rd-u32 s (fx+ p 1) end) "tag type index" p
+           (dec-tags s q end (fx- k 1) (dm-with-tags dm (cons ti (dm-tags dm))))))))
 
   ;; Constant expression at p up to and including its end opcode (-8 for a non-constant instruction).
   (def- rd-cexpr ((s str) (p i64) (end i64) (acc (list CI))) -> (values (list CI) i64)
@@ -612,17 +591,14 @@
   (def- dec-exports ((s str) (cfg WasmConfig) (p i64) (end i64) (k i64) (dm Dm)) -> Dm
     (if (fx= k 0)
       (dm-end dm p end "export")
-      (bind ((nm str) (q i64)) (rd-name s p end)
+      (dm-read dm ((nm str) (q i64)) (rd-name s p end) "export name" p
         (cond
-          ((fx< q 0) (dm-fail dm (rd-err q "export name" p)))
           ((fx>= q end) (dm-fail dm (rd-err -1 "export kind" q)))
           ((fx> (byte s q) (if (wasmconfig-mvp cfg) 3 4))
            (dm-fail dm (cat "wasm: malformed: malformed export kind " (str (byte s q)) " at offset " (str q))))
-          (t (bind ((ix i64) (q2 i64)) (rd-u32 s (fx+ q 1) end)
-               (if (fx< q2 0)
-                 (dm-fail dm (rd-err q2 "export index" q))
-                 (dec-exports s cfg q2 end (fx- k 1)
-                   (dm-with-exports dm (cons (make-wexport nm (byte s q) ix) (dm-exports dm)))))))))))
+          (t (dm-read dm ((ix i64) (q2 i64)) (rd-u32 s (fx+ q 1) end) "export index" q
+               (dec-exports s cfg q2 end (fx- k 1)
+                 (dm-with-exports dm (cons (make-wexport nm (byte s q) ix) (dm-exports dm))))))))))
 
   ;; Function indices of an element segment (k left).
   (def- rd-funcidxs ((s str) (p i64) (end i64) (k i64) (acc (list i64))) -> (values (list i64) i64)
@@ -649,9 +625,8 @@
   (def- dec-elems ((s str) (cfg WasmConfig) (p i64) (end i64) (k i64) (dm Dm)) -> Dm
     (if (fx= k 0)
       (dm-end dm p end "element")
-      (bind ((fl i64) (q i64)) (rd-u32 s p end)
+      (dm-read dm ((fl i64) (q i64)) (rd-u32 s p end) "element segment flags" p
         (cond
-          ((fx< q 0) (dm-fail dm (rd-err q "element segment flags" p)))
           ((fx> fl 7) (dm-fail dm (cat "wasm: malformed: malformed elements segment kind " (str fl) " at offset " (str p))))
           ((and (wasmconfig-mvp cfg) (not (fx= fl 0)))
            (dm-fail dm (cat "wasm: invalid: unknown table " (str fl) " (element segment at offset " (str p) ")")))
@@ -660,40 +635,36 @@
   ;; Element segment after its flags: optional table index and offset, element kind and payload.
   (def- dec-elem-table ((s str) (cfg WasmConfig) (p i64) (end i64) (k i64) (fl i64) (dm Dm)) -> Dm
     (let ((active (fx= (fxand fl 1) 0)))
-      (bind ((tab i64) (q i64)) (if (and active (fx= (fxand fl 2) 2)) (rd-u32 s p end) (values 0 p))
-        (if (fx< q 0)
-          (dm-fail dm (rd-err q "element table index" p))
-          (bind ((off (list CI)) (q2 i64)) (if active (rd-cexpr s q end nil) (values nil q))
-            (cond
-              ((fx< q2 0) (dm-fail dm (cx-err q2 q)))
-              ((and (not (fx= (fxand fl 3) 0)) (fx>= q2 end)) (dm-fail dm (rd-err -1 "element kind" q2)))
-              ((and (not (fx= (fxand fl 3) 0)) (fx= (fxand fl 4) 0) (not (fx= (byte s q2) 0)))
-               (dm-fail dm (cat "wasm: malformed: malformed element kind at offset " (str q2))))
-              ((and (not (fx= (fxand fl 3) 0)) (fx= (fxand fl 4) 4) (not (fx= (byte s q2) 112)))
-               (dm-fail dm (rd-err (if (and (fx>= (byte s q2) 99) (fx<= (byte s q2) 123)) -7 -5) "element type" q2)))
-              (t (dec-elem-items s cfg (if (fx= (fxand fl 3) 0) q2 (fx+ q2 1)) end k fl tab off dm))))))))
+      (dm-read dm ((tab i64) (q i64)) (if (and active (fx= (fxand fl 2) 2)) (rd-u32 s p end) (values 0 p))
+        "element table index" p
+        (bind ((off (list CI)) (q2 i64)) (if active (rd-cexpr s q end nil) (values nil q))
+          (cond
+            ((fx< q2 0) (dm-fail dm (cx-err q2 q)))
+            ((and (not (fx= (fxand fl 3) 0)) (fx>= q2 end)) (dm-fail dm (rd-err -1 "element kind" q2)))
+            ((and (not (fx= (fxand fl 3) 0)) (fx= (fxand fl 4) 0) (not (fx= (byte s q2) 0)))
+             (dm-fail dm (cat "wasm: malformed: malformed element kind at offset " (str q2))))
+            ((and (not (fx= (fxand fl 3) 0)) (fx= (fxand fl 4) 4) (not (fx= (byte s q2) 112)))
+             (dm-fail dm (rd-err (if (and (fx>= (byte s q2) 99) (fx<= (byte s q2) 123)) -7 -5) "element type" q2)))
+            (t (dec-elem-items s cfg (if (fx= (fxand fl 3) 0) q2 (fx+ q2 1)) end k fl tab off dm)))))))
 
   ;; Element segment payload: function indices (flags 0..3) or element expressions (flags 4..7).
   (def- dec-elem-items ((s str) (cfg WasmConfig) (p i64) (end i64) (k i64) (fl i64) (tab i64) (off (list CI)) (dm Dm))
     -> Dm
-    (bind ((n i64) (q i64)) (sec-count s p end (wasmconfig-max-table cfg))
-      (if (fx< q 0)
-        (dm-fail dm (rd-err q "element count" p))
-        (bind ((fs (list i64)) (q2 i64)) (if (fx= (fxand fl 4) 0) (rd-funcidxs s q end n nil) (rd-elemexprs s q end n nil))
-          (if (fx< q2 0)
-            (dm-fail dm (if (fx= q2 -10)
-                          (cat "wasm: invalid: element expression must be ref.func or ref.null (offset " (str q) ")")
-                          (cx-err q2 q)))
-            (let ((mode (cond ((fx= (fxand fl 1) 0) 0) ((fx= (fxand fl 2) 0) 1) (t 2))))
-              (dec-elems s cfg q2 end (fx- k 1) (dm-with-elems dm (cons (make-welem mode tab off fs) (dm-elems dm))))))))))
+    (dm-read dm ((n i64) (q i64)) (sec-count s p end (wasmconfig-max-table cfg)) "element count" p
+      (bind ((fs (list i64)) (q2 i64)) (if (fx= (fxand fl 4) 0) (rd-funcidxs s q end n nil) (rd-elemexprs s q end n nil))
+        (if (fx< q2 0)
+          (dm-fail dm (if (fx= q2 -10)
+                        (cat "wasm: invalid: element expression must be ref.func or ref.null (offset " (str q) ")")
+                        (cx-err q2 q)))
+          (let ((mode (cond ((fx= (fxand fl 1) 0) 0) ((fx= (fxand fl 2) 0) 1) (t 2))))
+            (dec-elems s cfg q2 end (fx- k 1) (dm-with-elems dm (cons (make-welem mode tab off fs) (dm-elems dm)))))))))
 
   ;; Code section entries: size-prefixed bodies.
   (def- dec-codes ((s str) (cfg WasmConfig) (p i64) (end i64) (k i64) (dm Dm)) -> Dm
     (if (fx= k 0)
       (dm-end dm p end "code")
-      (bind ((sz i64) (q i64)) (rd-u32 s p end)
+      (dm-read dm ((sz i64) (q i64)) (rd-u32 s p end) "function body size" p
         (cond
-          ((fx< q 0) (dm-fail dm (rd-err q "function body size" p)))
           ((fx> sz (fx- end q)) (dm-fail dm (rd-err -1 "function body" q)))
           ((fx> sz (wasmconfig-max-body cfg)) (dm-fail dm (cat "wasm: malformed: function body too large at offset " (str p))))
           (t (dec-codes s cfg (fx+ q sz) end (fx- k 1) (dm-with-codes dm (cons (make-wcode q (fx+ q sz)) (dm-codes dm)))))))))
@@ -702,17 +673,16 @@
   (def- dec-datas ((s str) (cfg WasmConfig) (p i64) (end i64) (k i64) (dm Dm)) -> Dm
     (if (fx= k 0)
       (dm-end dm p end "data")
-      (bind ((fl i64) (q i64)) (rd-u32 s p end)
+      (dm-read dm ((fl i64) (q i64)) (rd-u32 s p end) "data segment flags" p
         (cond
-          ((fx< q 0) (dm-fail dm (rd-err q "data segment flags" p)))
           ((wasmconfig-mvp cfg)
            (if (fx= fl 0)
              (dec-data-off s cfg q end k 0 0 dm)
              (dm-fail dm (cat "wasm: invalid: unknown memory " (str fl) " (data segment at offset " (str p) ")"))))
           ((fx= fl 0) (dec-data-off s cfg q end k 0 0 dm))
           ((fx= fl 1) (dec-data-bytes s cfg q end k 1 0 nil dm))
-          ((fx= fl 2) (bind ((mi i64) (q2 i64)) (rd-u32 s q end)
-                        (if (fx< q2 0) (dm-fail dm (rd-err q2 "data memory index" q)) (dec-data-off s cfg q2 end k 0 mi dm))))
+          ((fx= fl 2) (dm-read dm ((mi i64) (q2 i64)) (rd-u32 s q end) "data memory index" q
+                        (dec-data-off s cfg q2 end k 0 mi dm)))
           (t (dm-fail dm (cat "wasm: malformed: malformed data segment kind " (str fl) " at offset " (str p))))))))
 
   ;; Offset expression of an active data segment.
@@ -723,9 +693,8 @@
   ;; Payload bytes of a data segment, then the remaining entries.
   (def- dec-data-bytes ((s str) (cfg WasmConfig) (p i64) (end i64) (k i64) (mode i64) (mi i64) (off (list CI)) (dm Dm))
     -> Dm
-    (bind ((n i64) (q i64)) (rd-u32 s p end)
+    (dm-read dm ((n i64) (q i64)) (rd-u32 s p end) "data segment size" p
       (cond
-        ((fx< q 0) (dm-fail dm (rd-err q "data segment size" p)))
         ((fx> n (fx- end q)) (dm-fail dm (rd-err -1 "data segment bytes" q)))
         (t (dec-datas s cfg (fx+ q n) end (fx- k 1) (dm-with-datas dm (cons (make-wdata mode mi off q n) (dm-datas dm))))))))
 
@@ -1089,6 +1058,11 @@
     (let ((f (car (cs-ctrls cs))))
       (and (ctrl-live f) (not (ctrl-unreach f)))))
 
+  ;; Evaluates body (which emits code from cs) only while the instruction is live (lv) and no error is recorded in the
+  ;; compile state cs; otherwise cs is returned unchanged.
+  (defmacro when-live (lv cs body)
+    `(if (and ,lv (not (cerr-p ,cs))) ,body ,cs))
+
   ;; Replaces the type stack and slot height (tracking the maximum slot height).
   (def- cs-stack ((cs Cs) (vals (list i64)) (nvals i64) (slots i64)) -> Cs
     (make-cs (cs-p cs) (cs-err cs) vals nvals slots (if (fx> slots (cs-maxs cs)) slots (cs-maxs cs)) (cs-ctrls cs)
@@ -1264,7 +1238,7 @@
                (ts (label-types f))
                (keep (tl-slots ts 0))
                (cs1 (popvs cs ts))
-               (cs2 (if (and lv (not (cerr-p cs1))) (emit-branch fx cs1 f keep (cs-slots cs1) 0) cs1)))
+               (cs2 (when-live lv cs1 (emit-branch fx cs1 f keep (cs-slots cs1) 0))))
           (set-unreach cs2)))))
 
   ;; Conditional branch to label depth d.
@@ -1277,7 +1251,7 @@
                (keep (tl-slots ts 0))
                (cs0 (popv cs 127))
                (cs1 (popvs cs0 ts))
-               (cs2 (if (and lv (not (cerr-p cs1))) (emit-branch fx cs1 f keep (cs-slots cs1) 1) cs1)))
+               (cs2 (when-live lv cs1 (emit-branch fx cs1 f keep (cs-slots cs1) 1))))
           (pushvs cs2 ts)))))
 
   ;; Reads n br_table label depths.
@@ -1348,10 +1322,9 @@
                        (cs4 (check-table-targets (popv cs3 127) ds arity ts (mv-mvp (fx-mv fx)) (map)))
                        (cs5 (popvs cs4 ts))
                        (keep (tl-slots ts 0))
-                       (cs6 (if (and lv (not (cerr-p cs5)))
+                       (cs6 (when-live lv cs5
                               (emit-table-entries fx (emit cs5 (list 7 n (fx-nres fx) (fx-nls fx)))
-                                (append ds (list dflt)) keep)
-                              cs5)))
+                                (append ds (list dflt)) keep))))
                   (set-unreach cs6)))))))))
 
   ;; Opens a block, loop or if (if pops its i32 condition first and emits a conditional jump to the else part).
@@ -1377,7 +1350,7 @@
         (cfail cs "wasm: invalid: else without matching if")
         (let* ((lv (live cs))
                (cs1 (pop-results cs f))
-               (cs2 (if (and lv (not (cerr-p cs1))) (emit-lab (emit cs1 (list 2)) (ctrl-lab f)) cs1))
+               (cs2 (when-live lv cs1 (emit-lab (emit cs1 (list 2)) (ctrl-lab f))))
                (cs3 (resolve cs2 (ctrl-elab f))))
           (restart-frame cs3 f 3 (ctrl-ins f) 0)))))
 
@@ -1449,7 +1422,7 @@
                        (add-region cs2 (ctrl-reg f) (ctrl-lpc f) 0 (ctrl-trb f)
                          (fx+ (ob fx) (ctrl-sh f)))
                        cs2))
-                (cs4 (if (and lv (not (cerr-p cs3))) (emit-lab (emit cs3 (list 2)) (ctrl-lab f)) cs3))
+                (cs4 (when-live lv cs3 (emit-lab (emit cs3 (list 2)) (ctrl-lab f))))
                 (cs5 (add-handler cs4 (ctrl-reg f) tag))
                 (ps (if (fx>= tag 0) (ftype-params (type-at (mv-m mv) (at (wasmmodule-tags (mv-m mv)) tag))) nil)))
            (restart-frame cs5 f (if (fx>= tag 0) 5 6) ps hid))))))
@@ -1476,7 +1449,7 @@
         (cfail cs (cat "wasm: invalid: unknown tag " (str tag)))
         (let* ((lv (live cs))
                (cs1 (popvs cs (ftype-params (type-at (mv-m mv) (at (wasmmodule-tags (mv-m mv)) tag)))))
-               (cs2 (if (and lv (not (cerr-p cs1))) (emit cs1 (list 8 tag)) cs1)))
+               (cs2 (when-live lv cs1 (emit cs1 (list 8 tag)))))
           (set-unreach cs2)))))
 
   ;; rethrow d: d must name a catch or catch_all frame.
@@ -1499,10 +1472,10 @@
             ((and tail (not (tl-equal (ftype-results ft) (fx-results fx))))
              (cfail cs "wasm: invalid: type mismatch: return_call results differ from the caller's"))
             (tail (let* ((cs1 (popvs cs (ftype-params ft)))
-                         (cs2 (if (and lv (not (cerr-p cs1))) (emit cs1 (list 13 f (fx-nls fx))) cs1)))
+                         (cs2 (when-live lv cs1 (emit cs1 (list 13 f (fx-nls fx))))))
                     (set-unreach cs2)))
             (t (let* ((cs1 (popvs cs (ftype-params ft)))
-                      (cs2 (if (and lv (not (cerr-p cs1))) (emit cs1 (list 11 f)) cs1)))
+                      (cs2 (when-live lv cs1 (emit cs1 (list 11 f)))))
                  (pushvs cs2 (ftype-results ft)))))))))
 
   ;; call_indirect / return_call_indirect: type index, then the table (a zero byte in Wasm 1.0).
@@ -1527,10 +1500,10 @@
                  ((and tail (not (tl-equal (ftype-results ft) (fx-results fx))))
                   (cfail cs3 "wasm: invalid: type mismatch: return_call_indirect results differ from the caller's"))
                  (tail (let* ((cs4 (popvs cs3 (ftype-params ft)))
-                              (cs5 (if (and lv (not (cerr-p cs4))) (emit cs4 (list 14 canon tab (fx-nls fx))) cs4)))
+                              (cs5 (when-live lv cs4 (emit cs4 (list 14 canon tab (fx-nls fx))))))
                          (set-unreach cs5)))
                  (t (let* ((cs4 (popvs cs3 (ftype-params ft)))
-                           (cs5 (if (and lv (not (cerr-p cs4))) (emit cs4 (list 12 canon tab)) cs4)))
+                           (cs5 (when-live lv cs4 (emit cs4 (list 12 canon tab)))))
                       (pushvs cs5 (ftype-results ft))))))))))))
 
   ;; drop.
@@ -1538,7 +1511,7 @@
     (let* ((t (peekv cs))
            (lv (live cs))
            (cs1 (popv cs 0)))
-      (if (and lv (not (cerr-p cs1))) (emit cs1 (list 15 (tslots t))) cs1)))
+      (when-live lv cs1 (emit cs1 (list 15 (tslots t))))))
 
   ;; select (untyped operands must be numeric and equal) and select t (explicit type).
   (def- c-select ((fx Fx) (cs Cs) (typed bool)) -> Cs
@@ -1577,7 +1550,7 @@
                   (lv (live cs1))
                   (w (case (tslots t) (2 (fx+ op 5)) (4 (fx+ op 188)) (else op)))
                   (cs2 (case op (32 (pushv cs1 t)) (33 (popv cs1 t)) (else (pushv (popv cs1 t) t)))))
-             (if (and lv (not (cerr-p cs2))) (emit cs2 (list w (at (fx-loff fx) x))) cs2))))))
+             (when-live lv cs2 (emit cs2 (list w (at (fx-loff fx) x)))))))))
 
   ;; global.get / global.set (op 35, 36; set requires a mutable global).
   (def- c-global ((fx Fx) (cs Cs) (op i64)) -> Cs
@@ -1591,7 +1564,7 @@
                     (lv (live cs1))
                     (w (if (fx= (tslots t) 2) (fx+ op 162) op))
                     (cs2 (if (fx= op 35) (pushv cs1 t) (popv cs1 t))))
-               (if (and lv (not (cerr-p cs2))) (emit cs2 (list w (at (mv-gslot mv) x))) cs2)))))))
+               (when-live lv cs2 (emit cs2 (list w (at (mv-gslot mv) x))))))))))
 
   ;; Natural alignment exponent of a load/store opcode.
   (def- natural-align ((op i64)) -> i64
@@ -1637,7 +1610,7 @@
                 (t (let* ((lv (live cs3))
                           (vt (mem-vt op))
                           (cs4 (if (fx< op 54) (pushv (popv cs3 127) vt) (popv (popv cs3 vt) 127))))
-                     (if (and lv (not (cerr-p cs4))) (emit cs4 (list (mem-op op) off)) cs4))))))))))
+                     (when-live lv cs4 (emit cs4 (list (mem-op op) off))))))))))))
 
   ;; Operand and result types of a numeric opcode 69..196 (b is 0 for unary operators).
   (def- numsig ((op i64)) -> (values i64 i64 i64)
@@ -1682,7 +1655,7 @@
       (let* ((lv (live cs))
              (cs1 (if (fx= b 0) (popv cs a) (popv (popv cs b) a)))
              (cs2 (pushv cs1 rt)))
-        (if (and lv (not (cerr-p cs2)) (not (and (fx>= op 188) (fx<= op 191)))) (emit cs2 (list op)) cs2))))
+        (if (and (fx>= op 188) (fx<= op 191)) cs2 (when-live lv cs2 (emit cs2 (list op)))))))
 
   ;; Constants (f32/f64 constants reuse the 32/64-bit bit-pattern forms).
   (def- c-const ((fx Fx) (cs Cs) (op i64)) -> Cs
@@ -1713,7 +1686,7 @@
     (let* ((lv (live cs))
            (cs1 (imm-memidx fx cs))
            (cs2 (if (fx= op 63) (pushv cs1 127) (pushv (popv cs1 127) 127))))
-      (if (and lv (not (cerr-p cs2))) (emit cs2 (list op)) cs2)))
+      (when-live lv cs2 (emit cs2 (list op)))))
 
   ;; 0xFC prefix: saturating truncation and bulk memory.
   (def- c-fc ((fx Fx) (cs Cs)) -> Cs
@@ -1726,7 +1699,7 @@
            (let* ((src (if (fx= (fxand sub 2) 0) 125 124))
                   (dst (if (fx< sub 4) 127 126))
                   (cs2 (pushv (popv cs1 src) dst)))
-             (if (and lv (not (cerr-p cs2))) (emit cs2 (list (fx+ 208 sub))) cs2)))
+             (when-live lv cs2 (emit cs2 (list (fx+ 208 sub))))))
           ((or (fx= sub 8) (fx= sub 9))
            (bind ((seg i64) (cs2 Cs)) (imm-u32 fx cs1 "data index")
              (let ((cs3 (if (fx= sub 8) (popvs (imm-memidx fx cs2) (list 127 127 127)) cs2)))
@@ -1738,10 +1711,10 @@
                  (t cs3)))))
           ((fx= sub 10)
            (let ((cs2 (popvs (imm-memidx fx (imm-memidx fx cs1)) (list 127 127 127))))
-             (if (and lv (not (cerr-p cs2))) (emit cs2 (list 218)) cs2)))
+             (when-live lv cs2 (emit cs2 (list 218)))))
           ((fx= sub 11)
            (let ((cs2 (popvs (imm-memidx fx cs1) (list 127 127 127))))
-             (if (and lv (not (cerr-p cs2))) (emit cs2 (list 219)) cs2)))
+             (when-live lv cs2 (emit cs2 (list 219)))))
           ((fx<= sub 17) (cfail cs1 "wasm: unsupported: table instructions"))
           (t (cfail cs1 (cat "wasm: malformed: illegal opcode 0xfc " (str sub))))))))
 
@@ -1751,49 +1724,62 @@
 
   ;; Compiles one instruction whose opcode byte op has been consumed.
   (def- c-ins ((fx Fx) (cs Cs) (op i64)) -> Cs
-    (let ((mvp (mv-mvp (fx-mv fx))))
-      (cond
-        ((and (fx>= op 69) (fx<= op 191)) (c-num cs op))
-        ((and (fx>= op 192) (fx<= op 196)) (if mvp (illegal cs op) (c-num cs op)))
-        ((and (fx>= op 40) (fx<= op 62)) (c-mem fx cs op))
-        (t
-         (case op
-           (0 (set-unreach (if (live cs) (emit cs (list 0)) cs)))
-           (1 cs)
-           (2 (c-block fx cs 0))
-           (3 (c-block fx cs 1))
-           (4 (c-block fx cs 2))
-           (5 (c-else fx cs))
-           (6 (if mvp (illegal cs op) (c-try fx cs)))
-           (7 (if mvp (illegal cs op) (bind ((tg i64) (cs1 Cs)) (imm-u32 fx cs "tag index") (if (cerr-p cs1) cs1 (c-catch fx cs1 tg)))))
-           (8 (if mvp (illegal cs op) (bind ((tg i64) (cs1 Cs)) (imm-u32 fx cs "tag index") (if (cerr-p cs1) cs1 (c-throw fx cs1 tg)))))
-           (9 (if mvp (illegal cs op) (bind ((d i64) (cs1 Cs)) (imm-u32 fx cs "label") (if (cerr-p cs1) cs1 (c-rethrow fx cs1 d)))))
-           (11 (c-end fx cs))
-           (12 (bind ((d i64) (cs1 Cs)) (imm-u32 fx cs "label") (if (cerr-p cs1) cs1 (c-br fx cs1 d))))
-           (13 (bind ((d i64) (cs1 Cs)) (imm-u32 fx cs "label") (if (cerr-p cs1) cs1 (c-br-if fx cs1 d))))
-           (14 (c-br-table fx cs))
-           (15 (let* ((lv (live cs))
-                      (cs1 (popvs cs (fx-results fx)))
-                      (cs2 (if (and lv (not (cerr-p cs1))) (emit cs1 (list 10 (fx-nres fx) (fx-nls fx))) cs1)))
-                 (set-unreach cs2)))
-           (16 (bind ((f i64) (cs1 Cs)) (imm-u32 fx cs "function index") (if (cerr-p cs1) cs1 (c-call fx cs1 f nil))))
-           (17 (c-call-indirect fx cs nil))
-           (18 (if mvp (illegal cs op) (bind ((f i64) (cs1 Cs)) (imm-u32 fx cs "function index") (if (cerr-p cs1) cs1 (c-call fx cs1 f t)))))
-           (19 (if mvp (illegal cs op) (c-call-indirect fx cs t)))
-           (24 (if mvp (illegal cs op) (bind ((d i64) (cs1 Cs)) (imm-u32 fx cs "label") (if (cerr-p cs1) cs1 (c-delegate fx cs1 d)))))
-           (25 (if mvp (illegal cs op) (c-catch fx cs -1)))
-           (26 (c-drop cs))
-           (27 (c-select fx cs nil))
-           (28 (if mvp (illegal cs op) (c-select fx cs t)))
-           ((32 33 34) (c-local fx cs op))
-           ((35 36) (c-global fx cs op))
-           ((63 64) (c-memsize fx cs op))
-           ((65 66 67 68) (c-const fx cs op))
-           (252 (if mvp (illegal cs op) (c-fc fx cs)))
-           (253 (if mvp (illegal cs op) (c-fd fx cs)))
-           ((10 20 21 31 37 38 208 209 210 211 212 213 214 251 254)
-            (if mvp (illegal cs op) (cfail cs (cat "wasm: unsupported: opcode 0x" (hexw op 2)))))
-           (else (illegal cs op)))))))
+    (cond
+      ((and (mv-mvp (fx-mv fx)) (ext-op? op)) (illegal cs op))
+      ((and (fx>= op 69) (fx<= op 196)) (c-num cs op))
+      ((and (fx>= op 40) (fx<= op 62)) (c-mem fx cs op))
+      (t
+       (case op
+         (0 (set-unreach (if (live cs) (emit cs (list 0)) cs)))
+         (1 cs)
+         (2 (c-block fx cs 0))
+         (3 (c-block fx cs 1))
+         (4 (c-block fx cs 2))
+         (5 (c-else fx cs))
+         (6 (c-try fx cs))
+         ((7 8 9 12 13 16 18 24) (c-imm-op fx cs op))
+         (11 (c-end fx cs))
+         (14 (c-br-table fx cs))
+         (15 (let* ((lv (live cs))
+                    (cs1 (popvs cs (fx-results fx)))
+                    (cs2 (when-live lv cs1 (emit cs1 (list 10 (fx-nres fx) (fx-nls fx))))))
+               (set-unreach cs2)))
+         (17 (c-call-indirect fx cs nil))
+         (19 (c-call-indirect fx cs t))
+         (25 (c-catch fx cs -1))
+         (26 (c-drop cs))
+         (27 (c-select fx cs nil))
+         (28 (c-select fx cs t))
+         ((32 33 34) (c-local fx cs op))
+         ((35 36) (c-global fx cs op))
+         ((63 64) (c-memsize fx cs op))
+         ((65 66 67 68) (c-const fx cs op))
+         (252 (c-fc fx cs))
+         (253 (c-fd fx cs))
+         ((10 20 21 31 37 38 208 209 210 211 212 213 214 251 254)
+          (cfail cs (cat "wasm: unsupported: opcode 0x" (hexw op 2))))
+         (else (illegal cs op))))))
+
+  ;; True for the opcodes outside Wasm 1.0 (sign extension, exceptions, tail calls, typed select, the 0xfc/0xfd
+  ;; prefixes and the recognized but unsupported proposals), which the Wasm 1.0 config rejects as illegal.
+  (def- ext-op? ((op i64)) -> bool
+    (or (and (fx>= op 192) (fx<= op 196))
+        (case op ((6 7 8 9 10 18 19 20 21 24 25 28 31 37 38 208 209 210 211 212 213 214 251 252 253 254) t) (else nil))))
+
+  ;; Instructions with one u32 immediate (a tag, label or function index) that is read before dispatching.
+  (def- c-imm-op ((fx Fx) (cs Cs) (op i64)) -> Cs
+    (bind ((x i64) (cs1 Cs)) (imm-u32 fx cs (case op ((7 8) "tag index") ((16 18) "function index") (else "label")))
+      (if (cerr-p cs1)
+        cs1
+        (case op
+          (7 (c-catch fx cs1 x))
+          (8 (c-throw fx cs1 x))
+          (9 (c-rethrow fx cs1 x))
+          (12 (c-br fx cs1 x))
+          (13 (c-br-if fx cs1 x))
+          (16 (c-call fx cs1 x nil))
+          (18 (c-call fx cs1 x t))
+          (else (c-delegate fx cs1 x))))))
 
   ;; Compiles instructions until the function frame closes.
   (def- c-loop ((fx Fx) (cs Cs)) -> Cs
@@ -1896,7 +1882,7 @@
               ((fx> a 4) (cfail cs3 "wasm: invalid: alignment must not be larger than natural"))
               (t (let* ((lv (live cs3))
                         (cs4 (if (fx= sub 0) (pushv (popv cs3 127) 123) (popv (popv cs3 123) 127))))
-                   (if (and lv (not (cerr-p cs4))) (emit cs4 (list (if (fx= sub 0) 223 224) off)) cs4)))))))))
+                   (when-live lv cs4 (emit cs4 (list (if (fx= sub 0) 223 224) off)))))))))))
 
   ;; 0xFD prefix: the v128.load, v128.store and v128.const subset (other SIMD instructions are unsupported).
   (def- c-fd ((fx Fx) (cs Cs)) -> Cs
@@ -2557,6 +2543,24 @@
   ;; mem: linear memory as 32-bit lanes; every value slot holds a u32)
   ;; ---------------------------------------------------------------------------
 
+  ;; Continues the dispatch loop at pc with a new stack, stack pointer and fuel; the frame, memory and depth carry over
+  ;; from the expansion site (every interpreter arm binds px, code, fp, mem, msz and depth). px is built with sym
+  ;; because a quoted px would resolve to the module's Px struct (symbols are case-insensitive).
+  (defmacro continue-at (pc st sp fuel)
+    `(run ,(sym "px") code ,pc ,st ,sp fp mem msz ,fuel depth))
+
+  ;; Continues the dispatch loop after a store: the value stack st is unchanged and only the memory is new.
+  (defmacro store-at (pc sp mem fuel)
+    `(run ,(sym "px") code ,pc st ,sp fp ,mem msz ,fuel depth))
+
+  ;; Binds names to the top value-stack slots in order, the last name to the slot just below sp.
+  (defmacro with-top (names body)
+    (let ((go (lambda (self xs k acc)
+                (if (null xs)
+                  (reverse acc)
+                  (self self (cdr xs) (- k 1) (cons (list (car xs) (list 'at 'st (list 'fx- 'sp k))) acc))))))
+      (list 'let* (go go names (length names) nil) body)))
+
   ;; Stops the interpreter with status (0 returned, 1 trapped), message and the results' base and slot count.
   (def- halt ((st !i64-vec) (mem !i32-vec) (msz i64) (fuel i64) (status i64) (msg str) (base i64) (nres i64)) -> RunOut
     (make-runout status msg st base nres mem msz fuel))
@@ -2646,124 +2650,90 @@
       (let ((f1 (fx- fuel 1)))
         (case (at code pc)
           (32 (let ((v (at st (fx+ fp (at code (fx+ pc 1))))))
-                (run px code (fx+ pc 2) (put st sp v) (fx+ sp 1) fp mem msz f1 depth)))
+                (continue-at (fx+ pc 2) (put st sp v) (fx+ sp 1) f1)))
           (37 (let* ((o (fx+ fp (at code (fx+ pc 1))))
                      (lo (at st o))
                      (hi (at st (fx+ o 1))))
-                (run px code (fx+ pc 2) (put (put st sp lo) (fx+ sp 1) hi) (fx+ sp 2) fp mem msz f1 depth)))
-          (33 (let ((v (at st (fx- sp 1))))
-                (run px code (fx+ pc 2) (put st (fx+ fp (at code (fx+ pc 1))) v) (fx- sp 1) fp mem msz f1 depth)))
+                (continue-at (fx+ pc 2) (put (put st sp lo) (fx+ sp 1) hi) (fx+ sp 2) f1)))
+          (33 (with-top (v) (continue-at (fx+ pc 2) (put st (fx+ fp (at code (fx+ pc 1))) v) (fx- sp 1) f1)))
           (38 (let* ((o (fx+ fp (at code (fx+ pc 1))))
                      (lo (at st (fx- sp 2)))
                      (hi (at st (fx- sp 1))))
-                (run px code (fx+ pc 2) (put (put st o lo) (fx+ o 1) hi) (fx- sp 2) fp mem msz f1 depth)))
-          (34 (let ((v (at st (fx- sp 1))))
-                (run px code (fx+ pc 2) (put st (fx+ fp (at code (fx+ pc 1))) v) sp fp mem msz f1 depth)))
+                (continue-at (fx+ pc 2) (put (put st o lo) (fx+ o 1) hi) (fx- sp 2) f1)))
+          (34 (with-top (v) (continue-at (fx+ pc 2) (put st (fx+ fp (at code (fx+ pc 1))) v) sp f1)))
           (39 (let* ((o (fx+ fp (at code (fx+ pc 1))))
                      (lo (at st (fx- sp 2)))
                      (hi (at st (fx- sp 1))))
-                (run px code (fx+ pc 2) (put (put st o lo) (fx+ o 1) hi) sp fp mem msz f1 depth)))
+                (continue-at (fx+ pc 2) (put (put st o lo) (fx+ o 1) hi) sp f1)))
           (35 (let ((v (at st (at code (fx+ pc 1)))))
-                (run px code (fx+ pc 2) (put st sp v) (fx+ sp 1) fp mem msz f1 depth)))
+                (continue-at (fx+ pc 2) (put st sp v) (fx+ sp 1) f1)))
           (197 (let* ((o (at code (fx+ pc 1)))
                       (lo (at st o))
                       (hi (at st (fx+ o 1))))
-                 (run px code (fx+ pc 2) (put (put st sp lo) (fx+ sp 1) hi) (fx+ sp 2) fp mem msz f1 depth)))
-          (36 (let ((v (at st (fx- sp 1))))
-                (run px code (fx+ pc 2) (put st (at code (fx+ pc 1)) v) (fx- sp 1) fp mem msz f1 depth)))
+                 (continue-at (fx+ pc 2) (put (put st sp lo) (fx+ sp 1) hi) (fx+ sp 2) f1)))
+          (36 (with-top (v) (continue-at (fx+ pc 2) (put st (at code (fx+ pc 1)) v) (fx- sp 1) f1)))
           (198 (let* ((o (at code (fx+ pc 1)))
                       (lo (at st (fx- sp 2)))
                       (hi (at st (fx- sp 1))))
-                 (run px code (fx+ pc 2) (put (put st o lo) (fx+ o 1) hi) (fx- sp 2) fp mem msz f1 depth)))
-          (65 (run px code (fx+ pc 2) (put st sp (at code (fx+ pc 1))) (fx+ sp 1) fp mem msz f1 depth))
+                 (continue-at (fx+ pc 2) (put (put st o lo) (fx+ o 1) hi) (fx- sp 2) f1)))
+          (65 (continue-at (fx+ pc 2) (put st sp (at code (fx+ pc 1))) (fx+ sp 1) f1))
           (66 (let ((lo (at code (fx+ pc 1)))
                     (hi (at code (fx+ pc 2))))
-                (run px code (fx+ pc 3) (put (put st sp lo) (fx+ sp 1) hi) (fx+ sp 2) fp mem msz f1 depth)))
-          (2 (run px code (at code (fx+ pc 1)) st sp fp mem msz f1 depth))
+                (continue-at (fx+ pc 3) (put (put st sp lo) (fx+ sp 1) hi) (fx+ sp 2) f1)))
+          (2 (continue-at (at code (fx+ pc 1)) st sp f1))
           (3 (let ((dst (fx+ fp (at code (fx+ pc 3))))
                    (keep (at code (fx+ pc 2))))
                (if (fx< f1 (fxshr keep 6))
                  (trap st mem msz f1 "wasm: out of fuel")
-                 (run px code (at code (fx+ pc 1)) (move-slots st (fx- sp keep) dst keep) (fx+ dst keep) fp mem msz
-                   (fx- f1 (fxshr keep 6)) depth))))
+                 (continue-at (at code (fx+ pc 1)) (move-slots st (fx- sp keep) dst keep) (fx+ dst keep)
+                   (fx- f1 (fxshr keep 6))))))
           (4 (if (fx= (at st (fx- sp 1)) 0)
-               (run px code (fx+ pc 4) st (fx- sp 1) fp mem msz f1 depth)
+               (continue-at (fx+ pc 4) st (fx- sp 1) f1)
                (let ((dst (fx+ fp (at code (fx+ pc 3))))
                      (keep (at code (fx+ pc 2))))
                  (if (fx< f1 (fxshr keep 6))
                    (trap st mem msz f1 "wasm: out of fuel")
-                   (run px code (at code (fx+ pc 1)) (move-slots st (fx- (fx- sp 1) keep) dst keep) (fx+ dst keep) fp mem msz
-                     (fx- f1 (fxshr keep 6)) depth)))))
+                   (continue-at (at code (fx+ pc 1)) (move-slots st (fx- (fx- sp 1) keep) dst keep) (fx+ dst keep)
+                     (fx- f1 (fxshr keep 6)))))))
           (5 (if (fx= (at st (fx- sp 1)) 0)
-               (run px code (fx+ pc 2) st (fx- sp 1) fp mem msz f1 depth)
-               (run px code (at code (fx+ pc 1)) st (fx- sp 1) fp mem msz f1 depth)))
+               (continue-at (fx+ pc 2) st (fx- sp 1) f1)
+               (continue-at (at code (fx+ pc 1)) st (fx- sp 1) f1)))
           (6 (if (fx= (at st (fx- sp 1)) 0)
-               (run px code (at code (fx+ pc 1)) st (fx- sp 1) fp mem msz f1 depth)
-               (run px code (fx+ pc 2) st (fx- sp 1) fp mem msz f1 depth)))
+               (continue-at (at code (fx+ pc 1)) st (fx- sp 1) f1)
+               (continue-at (fx+ pc 2) st (fx- sp 1) f1)))
           (10 (do-return px code st sp fp mem msz f1 depth (at code (fx+ pc 1)) (at code (fx+ pc 2))))
           (11 (do-call px code (fx+ pc 2) st sp fp mem msz f1 depth (at code (fx+ pc 1)) nil))
-          (15 (run px code (fx+ pc 2) st (fx- sp (at code (fx+ pc 1))) fp mem msz f1 depth))
-          (69 (let ((a (at st (fx- sp 1))))
-                (run px code (fx+ pc 1) (put st (fx- sp 1) (if (fx= a 0) 1 0)) sp fp mem msz f1 depth)))
-          (80 (let ((lo (at st (fx- sp 2)))
-                    (hi (at st (fx- sp 1))))
-                (run px code (fx+ pc 1) (put st (fx- sp 2) (if (and (fx= lo 0) (fx= hi 0)) 1 0)) (fx- sp 1) fp mem msz f1
-                  depth)))
-          (106 (let ((a (at st (fx- sp 2)))
-                     (b (at st (fx- sp 1))))
-                 (run px code (fx+ pc 1) (put st (fx- sp 2) (fxand (fx+ a b) 4294967295)) (fx- sp 1) fp mem msz f1 depth)))
-          (107 (let ((a (at st (fx- sp 2)))
-                     (b (at st (fx- sp 1))))
-                 (run px code (fx+ pc 1) (put st (fx- sp 2) (fxand (fx- a b) 4294967295)) (fx- sp 1) fp mem msz f1 depth)))
-          (113 (let ((a (at st (fx- sp 2)))
-                     (b (at st (fx- sp 1))))
-                 (run px code (fx+ pc 1) (put st (fx- sp 2) (fxand a b)) (fx- sp 1) fp mem msz f1 depth)))
-          (114 (let ((a (at st (fx- sp 2)))
-                     (b (at st (fx- sp 1))))
-                 (run px code (fx+ pc 1) (put st (fx- sp 2) (fxor a b)) (fx- sp 1) fp mem msz f1 depth)))
-          (124 (let* ((al (at st (fx- sp 4)))
-                      (ah (at st (fx- sp 3)))
-                      (bl (at st (fx- sp 2)))
-                      (bh (at st (fx- sp 1)))
-                      (lo (fx+ al bl)))
-                 (run px code (fx+ pc 1)
-                   (put (put st (fx- sp 4) (fxand lo 4294967295)) (fx- sp 3) (fxand (fx+ (fx+ ah bh) (fxshr lo 32)) 4294967295))
-                   (fx- sp 2) fp mem msz f1 depth)))
-          (125 (let* ((al (at st (fx- sp 4)))
-                      (ah (at st (fx- sp 3)))
-                      (bl (at st (fx- sp 2)))
-                      (bh (at st (fx- sp 1)))
-                      (lo (fx- al bl)))
-                 (run px code (fx+ pc 1)
-                   (put (put st (fx- sp 4) (fxand lo 4294967295)) (fx- sp 3)
-                     (fxand (fx- (fx- ah bh) (if (fx< lo 0) 1 0)) 4294967295))
-                   (fx- sp 2) fp mem msz f1 depth)))
-          (131 (let* ((al (at st (fx- sp 4)))
-                      (ah (at st (fx- sp 3)))
-                      (bl (at st (fx- sp 2)))
-                      (bh (at st (fx- sp 1))))
-                 (run px code (fx+ pc 1) (put (put st (fx- sp 4) (fxand al bl)) (fx- sp 3) (fxand ah bh)) (fx- sp 2) fp mem msz
-                   f1 depth)))
-          (132 (let* ((al (at st (fx- sp 4)))
-                      (ah (at st (fx- sp 3)))
-                      (bl (at st (fx- sp 2)))
-                      (bh (at st (fx- sp 1))))
-                 (run px code (fx+ pc 1) (put (put st (fx- sp 4) (fxor al bl)) (fx- sp 3) (fxor ah bh)) (fx- sp 2) fp mem msz
-                   f1 depth)))
-          (81 (let* ((al (at st (fx- sp 4)))
-                     (ah (at st (fx- sp 3)))
-                     (bl (at st (fx- sp 2)))
-                     (bh (at st (fx- sp 1))))
-                (run px code (fx+ pc 1) (put st (fx- sp 4) (if (and (fx= al bl) (fx= ah bh)) 1 0)) (fx- sp 3) fp mem msz f1
-                  depth)))
-          (82 (let* ((al (at st (fx- sp 4)))
-                     (ah (at st (fx- sp 3)))
-                     (bl (at st (fx- sp 2)))
-                     (bh (at st (fx- sp 1))))
-                (run px code (fx+ pc 1) (put st (fx- sp 4) (if (and (fx= al bl) (fx= ah bh)) 0 1)) (fx- sp 3) fp mem msz f1
-                  depth)))
-          (167 (run px code (fx+ pc 1) st (fx- sp 1) fp mem msz f1 depth))
-          (173 (run px code (fx+ pc 1) (put st sp 0) (fx+ sp 1) fp mem msz f1 depth))
+          (15 (continue-at (fx+ pc 2) st (fx- sp (at code (fx+ pc 1))) f1))
+          (69 (with-top (a) (continue-at (fx+ pc 1) (put st (fx- sp 1) (if (fx= a 0) 1 0)) sp f1)))
+          (80 (with-top (lo hi)
+                (continue-at (fx+ pc 1) (put st (fx- sp 2) (if (and (fx= lo 0) (fx= hi 0)) 1 0)) (fx- sp 1) f1)))
+          (106 (with-top (a b)
+                 (continue-at (fx+ pc 1) (put st (fx- sp 2) (fxand (fx+ a b) 4294967295)) (fx- sp 1) f1)))
+          (107 (with-top (a b)
+                 (continue-at (fx+ pc 1) (put st (fx- sp 2) (fxand (fx- a b) 4294967295)) (fx- sp 1) f1)))
+          (113 (with-top (a b) (continue-at (fx+ pc 1) (put st (fx- sp 2) (fxand a b)) (fx- sp 1) f1)))
+          (114 (with-top (a b) (continue-at (fx+ pc 1) (put st (fx- sp 2) (fxor a b)) (fx- sp 1) f1)))
+          (124 (with-top (al ah bl bh)
+                 (let ((lo (fx+ al bl)))
+                   (continue-at (fx+ pc 1)
+                     (put (put st (fx- sp 4) (fxand lo 4294967295)) (fx- sp 3)
+                       (fxand (fx+ (fx+ ah bh) (fxshr lo 32)) 4294967295)) (fx- sp 2) f1))))
+          (125 (with-top (al ah bl bh)
+                 (let ((lo (fx- al bl)))
+                   (continue-at (fx+ pc 1)
+                     (put (put st (fx- sp 4) (fxand lo 4294967295)) (fx- sp 3)
+                       (fxand (fx- (fx- ah bh) (if (fx< lo 0) 1 0)) 4294967295)) (fx- sp 2) f1))))
+          (131 (with-top (al ah bl bh)
+                 (continue-at (fx+ pc 1) (put (put st (fx- sp 4) (fxand al bl)) (fx- sp 3) (fxand ah bh)) (fx- sp 2)
+                   f1)))
+          (132 (with-top (al ah bl bh)
+                 (continue-at (fx+ pc 1) (put (put st (fx- sp 4) (fxor al bl)) (fx- sp 3) (fxor ah bh)) (fx- sp 2) f1)))
+          (81 (with-top (al ah bl bh)
+                (continue-at (fx+ pc 1) (put st (fx- sp 4) (if (and (fx= al bl) (fx= ah bh)) 1 0)) (fx- sp 3) f1)))
+          (82 (with-top (al ah bl bh)
+                (continue-at (fx+ pc 1) (put st (fx- sp 4) (if (and (fx= al bl) (fx= ah bh)) 0 1)) (fx- sp 3) f1)))
+          (167 (continue-at (fx+ pc 1) st (fx- sp 1) f1))
+          (173 (continue-at (fx+ pc 1) (put st sp 0) (fx+ sp 1) f1))
           (41 (let ((ea (fx+ (at st (fx- sp 1)) (at code (fx+ pc 1)))))
                 (if (fx> (fx+ ea 8) msz)
                   (trap st mem msz f1 "wasm: trap: out of bounds memory access")
@@ -2774,7 +2744,7 @@
                          (l2 (if (fx= sh 0) 0 (at mem (fx+ w 2))))
                          (lo (rd-lanes l0 l1 sh 4))
                          (hi (if (fx= sh 0) (fxand l1 4294967295) (rd-lanes l1 l2 sh 4))))
-                    (run px code (fx+ pc 2) (put (put st (fx- sp 1) lo) sp hi) (fx+ sp 1) fp mem msz f1 depth)))))
+                    (continue-at (fx+ pc 2) (put (put st (fx- sp 1) lo) sp hi) (fx+ sp 1) f1)))))
           (55 (let* ((ea (fx+ (at st (fx- sp 3)) (at code (fx+ pc 1))))
                      (lo (at st (fx- sp 2)))
                      (hi (at st (fx- sp 1))))
@@ -2783,15 +2753,14 @@
                   (let ((w (fxshr ea 2))
                         (sh (fxand ea 3)))
                     (if (fx= sh 0)
-                      (run px code (fx+ pc 2) st (fx- sp 3) fp (put (put mem w (s32 lo)) (fx+ w 1) (s32 hi)) msz f1 depth)
+                      (store-at (fx+ pc 2) (fx- sp 3) (put (put mem w (s32 lo)) (fx+ w 1) (s32 hi)) f1)
                       (let* ((l0 (at mem w))
                              (l1 (at mem (fx+ w 1)))
                              (l2 (at mem (fx+ w 2)))
                              (n0 (wr-lane-lo l0 lo sh 4))
                              (n1 (wr-lane-lo (wr-lane-hi l1 lo sh 4) hi sh 4))
                              (n2 (wr-lane-hi l2 hi sh 4)))
-                        (run px code (fx+ pc 2) st (fx- sp 3) fp (put (put (put mem w n0) (fx+ w 1) n1) (fx+ w 2) n2) msz f1
-                          depth)))))))
+                        (store-at (fx+ pc 2) (fx- sp 3) (put (put (put mem w n0) (fx+ w 1) n1) (fx+ w 2) n2) f1)))))))
           ((40 44 45 46 47 48 49 50 51 52 53)
             (let* ((ea (fx+ (at st (fx- sp 1)) (at code (fx+ pc 1))))
                    (op (at code pc))
@@ -2803,14 +2772,14 @@
                        (l1 (if (fx> (fx+ sh w) 4) (at mem (fx+ (fxshr ea 2) 1)) 0))
                        (raw (rd-lanes l0 l1 sh w)))
                   (case op
-                    ((40 45 47) (run px code (fx+ pc 2) (put st (fx- sp 1) raw) sp fp mem msz f1 depth))
-                    (44 (run px code (fx+ pc 2) (put st (fx- sp 1) (sext32 raw 8)) sp fp mem msz f1 depth))
-                    (46 (run px code (fx+ pc 2) (put st (fx- sp 1) (sext32 raw 16)) sp fp mem msz f1 depth))
-                    ((49 51 53) (run px code (fx+ pc 2) (put (put st (fx- sp 1) raw) sp 0) (fx+ sp 1) fp mem msz f1 depth))
+                    ((40 45 47) (continue-at (fx+ pc 2) (put st (fx- sp 1) raw) sp f1))
+                    (44 (continue-at (fx+ pc 2) (put st (fx- sp 1) (sext32 raw 8)) sp f1))
+                    (46 (continue-at (fx+ pc 2) (put st (fx- sp 1) (sext32 raw 16)) sp f1))
+                    ((49 51 53) (continue-at (fx+ pc 2) (put (put st (fx- sp 1) raw) sp 0) (fx+ sp 1) f1))
                     (else
                      (let ((v (case op (48 (sext32 raw 8)) (50 (sext32 raw 16)) (else raw))))
-                       (run px code (fx+ pc 2) (put (put st (fx- sp 1) v) sp (if (fx>= v 2147483648) 4294967295 0)) (fx+ sp 1)
-                         fp mem msz f1 depth))))))))
+                       (continue-at (fx+ pc 2) (put (put st (fx- sp 1) v) sp (if (fx>= v 2147483648) 4294967295 0))
+                         (fx+ sp 1) f1))))))))
           ((54 58 59 60 61 62)
            (let* ((op (at code pc))
                   (two (fx>= op 60))
@@ -2825,8 +2794,8 @@
                       (n0 (wr-lane-lo l0 v sh w)))
                  (if (fx> (fx+ sh w) 4)
                    (let ((n1 (wr-lane-hi (at mem (fx+ wi 1)) v sh w)))
-                     (run px code (fx+ pc 2) st (fx- sp (if two 3 2)) fp (put (put mem wi n0) (fx+ wi 1) n1) msz f1 depth))
-                   (run px code (fx+ pc 2) st (fx- sp (if two 3 2)) fp (put mem wi n0) msz f1 depth))))))
+                     (store-at (fx+ pc 2) (fx- sp (if two 3 2)) (put (put mem wi n0) (fx+ wi 1) n1) f1))
+                   (store-at (fx+ pc 2) (fx- sp (if two 3 2)) (put mem wi n0) f1))))))
           (else (run-x px code pc st sp fp mem msz fuel depth))))))
 
   ;; Second-level dispatch for the less frequent instructions.
@@ -2845,11 +2814,10 @@
   (def- run-i32 ((px Px) (code i64-vec) (pc i64) (st !i64-vec) (sp i64) (fp i64) (mem !i32-vec) (msz i64) (fuel i64)
                  (depth i64) (op i64)) -> RunOut
     (if (and (fx>= op 103) (fx<= op 105))
-      (let ((a (at st (fx- sp 1))))
-        (run px code (fx+ pc 1) (put st (fx- sp 1) (case op (103 (clz32 a)) (104 (ctz32 a)) (else (popcnt32 a)))) sp fp mem msz
-          fuel depth))
-      (let ((a (at st (fx- sp 2)))
-            (b (at st (fx- sp 1))))
+      (with-top (a)
+        (continue-at (fx+ pc 1) (put st (fx- sp 1) (case op (103 (clz32 a)) (104 (ctz32 a)) (else (popcnt32 a)))) sp
+          fuel))
+      (with-top (a b)
         (cond
           ((and (or (fx= op 109) (fx= op 110) (fx= op 111) (fx= op 112)) (fx= b 0))
            (trap st mem msz fuel "wasm: trap: integer divide by zero"))
@@ -2881,23 +2849,19 @@
                       (118 (fxshr a (fxand b 31)))
                       (119 (rotl32 a b))
                       (else (rotl32 a (fx- 32 (fxand b 31)))))))
-             (run px code (fx+ pc 1) (put st (fx- sp 2) r) (fx- sp 1) fp mem msz fuel depth)))))))
+             (continue-at (fx+ pc 1) (put st (fx- sp 2) r) (fx- sp 1) fuel)))))))
 
   ;; i64 comparisons and arithmetic (0x51..0x5a, 0x79..0x8a).
   (def- run-i64 ((px Px) (code i64-vec) (pc i64) (st !i64-vec) (sp i64) (fp i64) (mem !i32-vec) (msz i64) (fuel i64)
                  (depth i64) (op i64)) -> RunOut
     (if (and (fx>= op 121) (fx<= op 123))
-      (let* ((lo (at st (fx- sp 2)))
-             (hi (at st (fx- sp 1)))
-             (n (case op
-                  (121 (if (fx= hi 0) (fx+ 32 (clz32 lo)) (clz32 hi)))
-                  (122 (if (fx= lo 0) (fx+ 32 (ctz32 hi)) (ctz32 lo)))
-                  (else (fx+ (popcnt32 lo) (popcnt32 hi))))))
-        (run px code (fx+ pc 1) (put (put st (fx- sp 2) n) (fx- sp 1) 0) sp fp mem msz fuel depth))
-      (let* ((al (at st (fx- sp 4)))
-             (ah (at st (fx- sp 3)))
-             (bl (at st (fx- sp 2)))
-             (bh (at st (fx- sp 1))))
+      (with-top (lo hi)
+        (let ((n (case op
+                   (121 (if (fx= hi 0) (fx+ 32 (clz32 lo)) (clz32 hi)))
+                   (122 (if (fx= lo 0) (fx+ 32 (ctz32 hi)) (ctz32 lo)))
+                   (else (fx+ (popcnt32 lo) (popcnt32 hi))))))
+          (continue-at (fx+ pc 1) (put (put st (fx- sp 2) n) (fx- sp 1) 0) sp fuel)))
+      (with-top (al ah bl bh)
         (cond
           ((fx<= op 90)
            (let ((r (case op
@@ -2911,7 +2875,7 @@
                       (88 (not (ltu64 bl bh al ah)))
                       (89 (not (lts64 al ah bl bh)))
                       (else (not (ltu64 al ah bl bh))))))
-             (run px code (fx+ pc 1) (put st (fx- sp 4) (if r 1 0)) (fx- sp 3) fp mem msz fuel depth)))
+             (continue-at (fx+ pc 1) (put st (fx- sp 4) (if r 1 0)) (fx- sp 3) fuel)))
           ((and (fx>= op 127) (fx<= op 130) (fx= bl 0) (fx= bh 0)) (trap st mem msz fuel "wasm: trap: integer divide by zero"))
           ((and (fx= op 127) (fx= al 0) (fx= ah 2147483648) (fx= bl 4294967295) (fx= bh 4294967295))
            (trap st mem msz fuel "wasm: trap: integer overflow"))
@@ -2933,7 +2897,7 @@
                    (136 (shr-u64 al ah (fxand bl 63)))
                    (137 (rotl64 al ah bl))
                    (else (rotl64 al ah (fx- 64 (fxand bl 63)))))
-             (run px code (fx+ pc 1) (put (put st (fx- sp 4) rl) (fx- sp 3) rh) (fx- sp 2) fp mem msz fuel depth)))))))
+             (continue-at (fx+ pc 1) (put (put st (fx- sp 4) rl) (fx- sp 3) rh) (fx- sp 2) fuel)))))))
 
   ;; Float comparisons and arithmetic (0x5b..0x66, 0x8b..0xa6).
   (def- run-flt ((px Px) (code i64-vec) (pc i64) (st !i64-vec) (sp i64) (fp i64) (mem !i32-vec) (msz i64) (fuel i64)
@@ -2941,35 +2905,23 @@
     (let ((tab (px-pow2 px)))
       (cond
         ((fx<= op 96)
-         (let ((a (at st (fx- sp 2)))
-               (b (at st (fx- sp 1))))
-           (run px code (fx+ pc 1) (put st (fx- sp 2) (fcmp-op (fx- op 91) (fcmp32 a b))) (fx- sp 1) fp mem msz fuel depth)))
+         (with-top (a b)
+           (continue-at (fx+ pc 1) (put st (fx- sp 2) (fcmp-op (fx- op 91) (fcmp32 a b))) (fx- sp 1) fuel)))
         ((fx<= op 102)
-         (let* ((al (at st (fx- sp 4)))
-                (ah (at st (fx- sp 3)))
-                (bl (at st (fx- sp 2)))
-                (bh (at st (fx- sp 1))))
-           (run px code (fx+ pc 1) (put st (fx- sp 4) (fcmp-op (fx- op 97) (fcmp64 al ah bl bh))) (fx- sp 3) fp mem msz fuel
-             depth)))
+         (with-top (al ah bl bh)
+           (continue-at (fx+ pc 1) (put st (fx- sp 4) (fcmp-op (fx- op 97) (fcmp64 al ah bl bh))) (fx- sp 3) fuel)))
         ((fx<= op 145)
-         (let ((a (at st (fx- sp 1))))
-           (run px code (fx+ pc 1) (put st (fx- sp 1) (f32-unop tab op a)) sp fp mem msz fuel depth)))
+         (with-top (a) (continue-at (fx+ pc 1) (put st (fx- sp 1) (f32-unop tab op a)) sp fuel)))
         ((fx<= op 152)
-         (let ((a (at st (fx- sp 2)))
-               (b (at st (fx- sp 1))))
-           (run px code (fx+ pc 1) (put st (fx- sp 2) (f32-binop tab op a b)) (fx- sp 1) fp mem msz fuel depth)))
+         (with-top (a b) (continue-at (fx+ pc 1) (put st (fx- sp 2) (f32-binop tab op a b)) (fx- sp 1) fuel)))
         ((fx<= op 159)
-         (let ((lo (at st (fx- sp 2)))
-               (hi (at st (fx- sp 1))))
+         (with-top (lo hi)
            (bind ((rl i64) (rh i64)) (f64-unop tab op lo hi)
-             (run px code (fx+ pc 1) (put (put st (fx- sp 2) rl) (fx- sp 1) rh) sp fp mem msz fuel depth))))
+             (continue-at (fx+ pc 1) (put (put st (fx- sp 2) rl) (fx- sp 1) rh) sp fuel))))
         (t
-         (let* ((al (at st (fx- sp 4)))
-                (ah (at st (fx- sp 3)))
-                (bl (at st (fx- sp 2)))
-                (bh (at st (fx- sp 1))))
+         (with-top (al ah bl bh)
            (bind ((rl i64) (rh i64)) (f64-binop tab op al ah bl bh)
-             (run px code (fx+ pc 1) (put (put st (fx- sp 4) rl) (fx- sp 3) rh) (fx- sp 2) fp mem msz fuel depth)))))))
+             (continue-at (fx+ pc 1) (put (put st (fx- sp 4) rl) (fx- sp 3) rh) (fx- sp 2) fuel)))))))
 
   ;; Trap message of a failed float-to-integer conversion status.
   (def- cvt-msg ((status i64)) -> str
@@ -2981,8 +2933,7 @@
     (let ((tab (px-pow2 px))
           (n1 (fx+ pc 1)))
       (case op
-        (172 (let ((a (at st (fx- sp 1))))
-               (run px code n1 (put st sp (if (fx>= a 2147483648) 4294967295 0)) (fx+ sp 1) fp mem msz fuel depth)))
+        (172 (with-top (a) (continue-at n1 (put st sp (if (fx>= a 2147483648) 4294967295 0)) (fx+ sp 1) fuel)))
         ((168 169 170 171 174 175 176 177 208 209 210 211 212 213 214 215)
          (let* ((k (case op ((168 170 208 210) 0) ((169 171 209 211) 1) ((174 176 212 214) 2) (else 3)))
                 (src32 (case op ((168 169 174 175 208 209 212 213) t) (else nil)))
@@ -2994,39 +2945,34 @@
              (bind ((status i64) (rl i64) (rh i64)) (f2i lo hi k sat)
                (cond
                  ((fx> status 0) (trap st mem msz fuel (cvt-msg status)))
-                 ((fx< k 2) (run px code n1 (put st (fx- sp np) rl) (fx+ (fx- sp np) 1) fp mem msz fuel depth))
-                 (t (run px code n1 (put (put st (fx- sp np) rl) (fx+ (fx- sp np) 1) rh) (fx+ (fx- sp np) 2) fp mem msz fuel
-                      depth)))))))
+                 ((fx< k 2) (continue-at n1 (put st (fx- sp np) rl) (fx+ (fx- sp np) 1) fuel))
+                 (t (continue-at n1 (put (put st (fx- sp np) rl) (fx+ (fx- sp np) 1) rh) (fx+ (fx- sp np) 2) fuel)))))))
         ((178 179 183 184)
          (let* ((a (at st (fx- sp 1)))
                 (neg (and (or (fx= op 178) (fx= op 183)) (fx>= a 2147483648)))
                 (mag (if neg (fx- 4294967296 a) a)))
            (bind ((lo i64) (hi i64)) (int-to-float mag 0 neg (if (fx< op 180) 24 53))
              (if (fx< op 180)
-               (run px code n1 (put st (fx- sp 1) lo) sp fp mem msz fuel depth)
-               (run px code n1 (put (put st (fx- sp 1) lo) sp hi) (fx+ sp 1) fp mem msz fuel depth)))))
+               (continue-at n1 (put st (fx- sp 1) lo) sp fuel)
+               (continue-at n1 (put (put st (fx- sp 1) lo) sp hi) (fx+ sp 1) fuel)))))
         ((180 181 185 186)
-         (let* ((al (at st (fx- sp 2)))
-                (ah (at st (fx- sp 1)))
-                (neg (and (or (fx= op 180) (fx= op 185)) (fx>= ah 2147483648))))
-           (bind ((ml i64) (mh i64)) (if neg (neg64 al ah) (values al ah))
-             (bind ((lo i64) (hi i64)) (int-to-float ml mh neg (if (fx< op 182) 24 53))
-               (if (fx< op 182)
-                 (run px code n1 (put st (fx- sp 2) lo) (fx- sp 1) fp mem msz fuel depth)
-                 (run px code n1 (put (put st (fx- sp 2) lo) (fx- sp 1) hi) sp fp mem msz fuel depth))))))
-        (182 (let ((lo (at st (fx- sp 2)))
-                   (hi (at st (fx- sp 1))))
-               (run px code n1 (put st (fx- sp 2) (demote-bits lo hi)) (fx- sp 1) fp mem msz fuel depth)))
-        (187 (let ((a (at st (fx- sp 1))))
+         (with-top (al ah)
+           (let ((neg (and (or (fx= op 180) (fx= op 185)) (fx>= ah 2147483648))))
+             (bind ((ml i64) (mh i64)) (if neg (neg64 al ah) (values al ah))
+               (bind ((lo i64) (hi i64)) (int-to-float ml mh neg (if (fx< op 182) 24 53))
+                 (if (fx< op 182)
+                   (continue-at n1 (put st (fx- sp 2) lo) (fx- sp 1) fuel)
+                   (continue-at n1 (put (put st (fx- sp 2) lo) (fx- sp 1) hi) sp fuel)))))))
+        (182 (with-top (lo hi) (continue-at n1 (put st (fx- sp 2) (demote-bits lo hi)) (fx- sp 1) fuel)))
+        (187 (with-top (a)
                (bind ((lo i64) (hi i64)) (promote-bits a)
-                 (run px code n1 (put (put st (fx- sp 1) lo) sp hi) (fx+ sp 1) fp mem msz fuel depth))))
-        (192 (let ((a (at st (fx- sp 1)))) (run px code n1 (put st (fx- sp 1) (sext32 a 8)) sp fp mem msz fuel depth)))
-        (193 (let ((a (at st (fx- sp 1)))) (run px code n1 (put st (fx- sp 1) (sext32 a 16)) sp fp mem msz fuel depth)))
+                 (continue-at n1 (put (put st (fx- sp 1) lo) sp hi) (fx+ sp 1) fuel))))
+        (192 (with-top (a) (continue-at n1 (put st (fx- sp 1) (sext32 a 8)) sp fuel)))
+        (193 (with-top (a) (continue-at n1 (put st (fx- sp 1) (sext32 a 16)) sp fuel)))
         ((194 195 196)
          (let* ((a (at st (fx- sp 2)))
                 (lo (case op (194 (sext32 a 8)) (195 (sext32 a 16)) (else a))))
-           (run px code n1 (put (put st (fx- sp 2) lo) (fx- sp 1) (if (fx>= lo 2147483648) 4294967295 0)) sp fp mem msz fuel
-             depth)))
+           (continue-at n1 (put (put st (fx- sp 2) lo) (fx- sp 1) (if (fx>= lo 2147483648) 4294967295 0)) sp fuel)))
         (else (trap st mem msz fuel (cat "wasm: internal: bad opcode " (str op)))))))
 
   ;; Returns from the frame at fp: the nres result slots move to fp, for one more unit of fuel per 64 slots, and
@@ -3097,8 +3043,9 @@
              (if (fx> top (px-maxslots px))
                (trap st mem msz fuel "wasm: call stack exhausted")
                (do-tail px code (grow-st st top (px-maxslots px)) sp fp mem msz fuel depth f cur-nls)))
-            (t (run px code (at (wcomp-fentry c) f) (frame-init (move-slots st (fx- sp nps) fp nps) fp nps nls ret cfp)
-                 (fx+ fp (fx+ nls 2)) fp mem msz (fx- fuel zcost) depth)))))))
+            (t (continue-at (at (wcomp-fentry c) f)
+                 (frame-init (move-slots st (fx- sp nps) fp nps) fp nps nls ret cfp) (fx+ fp (fx+ nls 2))
+                 (fx- fuel zcost))))))))
 
   ;; Wasm value of up to four slot words (words past the type's slot count are ignored).
   (def- slot-val ((t i64) (w0 i64) (w1 i64) (w2 i64) (w3 i64)) -> WasmVal
@@ -3150,18 +3097,19 @@
     (if (null vals)
       (if tail
         (do-return px code st sp fp mem msz fuel depth (at (wcomp-fnrs (px-c px)) f) (fxshr ret 1))
-        (run px code ret st sp fp mem msz fuel depth))
-      (match (car vals)
-        ((WI32 v) (host-push px code ret (put st sp (fxand v 4294967295)) (fx+ sp 1) fp mem msz fuel depth f tail (cdr vals)))
-        ((WF32 b) (host-push px code ret (put st sp (fxand b 4294967295)) (fx+ sp 1) fp mem msz fuel depth f tail (cdr vals)))
-        ((WI64 lo hi)
-         (host-push px code ret (put (put st sp (fxand lo 4294967295)) (fx+ sp 1) (fxand hi 4294967295)) (fx+ sp 2) fp mem msz
-           fuel depth f tail (cdr vals)))
-        ((WF64 lo hi)
-         (host-push px code ret (put (put st sp (fxand lo 4294967295)) (fx+ sp 1) (fxand hi 4294967295)) (fx+ sp 2) fp mem msz
-           fuel depth f tail (cdr vals)))
-        ((WV128 w0 w1 w2 w3)
-         (host-push px code ret (put4 st sp w0 w1 w2 w3) (fx+ sp 4) fp mem msz fuel depth f tail (cdr vals))))))
+        (continue-at ret st sp fuel))
+      (let ((v (car vals)))
+        (host-push px code ret (put-val st sp v) (fx+ sp (tslots (wasm-val-type v))) fp mem msz fuel depth f tail
+          (cdr vals)))))
+
+  ;; Writes the u32 words of v into slots from p (one for i32 and f32, two for i64 and f64, four for v128).
+  (def- put-val ((st !i64-vec) (p i64) (v WasmVal)) -> !i64-vec
+    (match v
+      ((WI32 x) (put st p (fxand x 4294967295)))
+      ((WF32 b) (put st p (fxand b 4294967295)))
+      ((WI64 lo hi) (put (put st p (fxand lo 4294967295)) (fx+ p 1) (fxand hi 4294967295)))
+      ((WF64 lo hi) (put (put st p (fxand lo 4294967295)) (fx+ p 1) (fxand hi 4294967295)))
+      ((WV128 w0 w1 w2 w3) (put4 st p w0 w1 w2 w3))))
 
   ;; Writes four u32 words from slot p.
   (def- put4 ((st !i64-vec) (p i64) (w0 i64) (w1 i64) (w2 i64) (w3 i64)) -> !i64-vec
@@ -3237,8 +3185,8 @@
                  (t
                   (let* (((st1 !i64-vec) (move-slots st src (fx+ dst 1) np))
                          ((st2 !i64-vec) (if catch-tag (move-slots st1 (fx+ dst 1) (fx+ dst hid) np) st1)))
-                    (run px code (at (wcomp-hpc c) h) (put st2 dst tag) (fx+ (fx+ dst hid) (if catch-tag np 0)) fp mem msz
-                      (fx- fuel mcost) depth)))))))))))
+                    (continue-at (at (wcomp-hpc c) h) (put st2 dst tag) (fx+ (fx+ dst hid) (if catch-tag np 0))
+                      (fx- fuel mcost))))))))))))
 
   ;; Byte at address a.
   (def- mem-byte ((l i64) (a i64)) -> i64
@@ -3305,8 +3253,8 @@
            (cond
              ((fx< tgt 0) (do-return px code st (fx- sp 1) fp mem msz fuel depth (at code (fx+ pc 2)) (at code (fx+ pc 3))))
              ((fx< fuel (fxshr keep 6)) (trap st mem msz fuel "wasm: out of fuel"))
-             (t (run px code tgt (move-slots st (fx- (fx- sp 1) keep) dst keep) (fx+ dst keep) fp mem msz (fx- fuel (fxshr keep 6))
-                  depth)))))
+             (t (continue-at tgt (move-slots st (fx- (fx- sp 1) keep) dst keep) (fx+ dst keep)
+                  (fx- fuel (fxshr keep 6)))))))
       (8
         (let* ((tag (at code (fx+ pc 1)))
                (np (at (wcomp-tagslots (px-c px)) tag)))
@@ -3330,29 +3278,27 @@
             (cond
               ((fx= n 1)
                (let ((v (if (fx= c 0) (at st (fx- sp 2)) (at st (fx- sp 3)))))
-                 (run px code (fx+ pc 2) (put st (fx- sp 3) v) (fx- sp 2) fp mem msz fuel depth)))
+                 (continue-at (fx+ pc 2) (put st (fx- sp 3) v) (fx- sp 2) fuel)))
               ((fx= n 2)
                (let ((lo (if (fx= c 0) (at st (fx- sp 3)) (at st (fx- sp 5))))
                      (hi (if (fx= c 0) (at st (fx- sp 2)) (at st (fx- sp 4)))))
-                 (run px code (fx+ pc 2) (put (put st (fx- sp 5) lo) (fx- sp 4) hi) (fx- sp 3) fp mem msz fuel depth)))
+                 (continue-at (fx+ pc 2) (put (put st (fx- sp 5) lo) (fx- sp 4) hi) (fx- sp 3) fuel)))
               (t (let ((a (fx- (fx- sp 1) (fx* 2 n))))
-                   (run px code (fx+ pc 2) (if (fx= c 0) (move-slots st (fx+ a n) a n) st) (fx- (fx- sp 1) n) fp mem msz fuel
-                     depth))))))
+                   (continue-at (fx+ pc 2) (if (fx= c 0) (move-slots st (fx+ a n) a n) st) (fx- (fx- sp 1) n) fuel))))))
       (17 (let ((dst (fx+ fp (at code (fx+ pc 2))))
                 (keep (at code (fx+ pc 1))))
             (if (fx< fuel (fxshr keep 6))
               (trap st mem msz fuel "wasm: out of fuel")
-              (run px code (fx+ pc 3) (move-slots st (fx- sp keep) dst keep) (fx+ dst keep) fp mem msz (fx- fuel (fxshr keep 6))
-                depth))))
+              (continue-at (fx+ pc 3) (move-slots st (fx- sp keep) dst keep) (fx+ dst keep) (fx- fuel (fxshr keep 6))))))
       (18 (if (fx= (at st (fx- sp 1)) 0)
-            (run px code (fx+ pc 3) st (fx- sp 1) fp mem msz fuel depth)
+            (continue-at (fx+ pc 3) st (fx- sp 1) fuel)
             (do-return px code st (fx- sp 1) fp mem msz fuel depth (at code (fx+ pc 1)) (at code (fx+ pc 2)))))
-      (63 (run px code (fx+ pc 1) (put st sp (fxshr msz 16)) (fx+ sp 1) fp mem msz fuel depth))
+      (63 (continue-at (fx+ pc 1) (put st sp (fxshr msz 16)) (fx+ sp 1) fuel))
       (64 (let* ((n (at st (fx- sp 1)))
                  (old (fxshr msz 16))
                  (new (fx+ old n)))
             (if (fx> new (px-maxpages px))
-              (run px code (fx+ pc 1) (put st (fx- sp 1) 4294967295) sp fp mem msz fuel depth)
+              (continue-at (fx+ pc 1) (put st (fx- sp 1) 4294967295) sp fuel)
               (let ((lanes (fxshl new 14)))
                 (if (fx<= lanes (len mem))
                   (run px code (fx+ pc 1) (put st (fx- sp 1) old) sp fp mem (fxshl new 16) fuel depth)
@@ -3362,35 +3308,33 @@
                     (run px code (fx+ pc 1) (put st (fx- sp 1) old) sp fp (grow-mem mem (if (fx> want cap) cap want) (fxshr msz 2))
                       (fxshl new 16) fuel depth)))))))
       ((216 218 219)
-       (let* ((d (at st (fx- sp 3)))
-              (s (at st (fx- sp 2)))
-              (n (at st (fx- sp 1)))
-              (cost (fxshr n 6)))
-         (case op
-           (216 (let* ((seg (at code (fx+ pc 1)))
-                       (dd (wcomp-ngslots (px-c px)))
-                       (wd (at (wasmmodule-datas (px-m px)) seg))
-                       (slen (if (fx= (at st (fx+ dd seg)) 0) (wdata-len wd) 0)))
-                  (cond
-                    ((or (fx> (fx+ s n) slen) (fx> (fx+ d n) msz))
+       (with-top (d s n)
+         (let ((cost (fxshr n 6)))
+           (case op
+             (216 (let* ((seg (at code (fx+ pc 1)))
+                         (dd (wcomp-ngslots (px-c px)))
+                         (wd (at (wasmmodule-datas (px-m px)) seg))
+                         (slen (if (fx= (at st (fx+ dd seg)) 0) (wdata-len wd) 0)))
+                    (cond
+                      ((or (fx> (fx+ s n) slen) (fx> (fx+ d n) msz))
+                       (trap st mem msz fuel "wasm: trap: out of bounds memory access"))
+                      ((fx< fuel cost) (trap st mem msz fuel "wasm: out of fuel"))
+                      (t (store-at (fx+ pc 2) (fx- sp 3)
+                           (init-mem mem d (wasmmodule-bytes (px-m px)) (fx+ (wdata-start wd) s) n) (fx- fuel cost))))))
+             (218 (cond
+                    ((or (fx> (fx+ s n) msz) (fx> (fx+ d n) msz))
                      (trap st mem msz fuel "wasm: trap: out of bounds memory access"))
                     ((fx< fuel cost) (trap st mem msz fuel "wasm: out of fuel"))
-                    (t (run px code (fx+ pc 2) st (fx- sp 3) fp
-                         (init-mem mem d (wasmmodule-bytes (px-m px)) (fx+ (wdata-start wd) s) n) msz (fx- fuel cost) depth)))))
-           (218 (cond
-                  ((or (fx> (fx+ s n) msz) (fx> (fx+ d n) msz))
-                   (trap st mem msz fuel "wasm: trap: out of bounds memory access"))
-                  ((fx< fuel cost) (trap st mem msz fuel "wasm: out of fuel"))
-                  (t (run px code (fx+ pc 1) st (fx- sp 3) fp (if (fx<= d s) (copy-up mem d s n) (copy-down mem d s n)) msz
-                       (fx- fuel cost) depth))))
-           (else (cond
-                   ((fx> (fx+ d n) msz) (trap st mem msz fuel "wasm: trap: out of bounds memory access"))
-                   ((fx< fuel cost) (trap st mem msz fuel "wasm: out of fuel"))
-                   (t (run px code (fx+ pc 1) st (fx- sp 3) fp (fill-mem mem d (fxand s 255) n) msz (fx- fuel cost) depth)))))))
-      (217 (run px code (fx+ pc 2) (put st (fx+ (wcomp-ngslots (px-c px)) (at code (fx+ pc 1))) 1) sp fp mem msz fuel depth))
-      (220 (run px code (fx+ pc 2) (move-slots st (fx+ fp (at code (fx+ pc 1))) sp 4) (fx+ sp 4) fp mem msz fuel depth))
-      (221 (run px code (fx+ pc 2) (move-slots st (fx- sp 4) (fx+ fp (at code (fx+ pc 1))) 4) (fx- sp 4) fp mem msz fuel depth))
-      (222 (run px code (fx+ pc 2) (move-slots st (fx- sp 4) (fx+ fp (at code (fx+ pc 1))) 4) sp fp mem msz fuel depth))
+                    (t (store-at (fx+ pc 1) (fx- sp 3) (if (fx<= d s) (copy-up mem d s n) (copy-down mem d s n))
+                         (fx- fuel cost)))))
+             (else (cond
+                     ((fx> (fx+ d n) msz) (trap st mem msz fuel "wasm: trap: out of bounds memory access"))
+                     ((fx< fuel cost) (trap st mem msz fuel "wasm: out of fuel"))
+                     (t (store-at (fx+ pc 1) (fx- sp 3) (fill-mem mem d (fxand s 255) n) (fx- fuel cost)))))))))
+      (217 (continue-at (fx+ pc 2) (put st (fx+ (wcomp-ngslots (px-c px)) (at code (fx+ pc 1))) 1) sp fuel))
+      (220 (continue-at (fx+ pc 2) (move-slots st (fx+ fp (at code (fx+ pc 1))) sp 4) (fx+ sp 4) fuel))
+      (221 (continue-at (fx+ pc 2) (move-slots st (fx- sp 4) (fx+ fp (at code (fx+ pc 1))) 4) (fx- sp 4) fuel))
+      (222 (continue-at (fx+ pc 2) (move-slots st (fx- sp 4) (fx+ fp (at code (fx+ pc 1))) 4) sp fuel))
       (223 (let ((ea (fx+ (at st (fx- sp 1)) (at code (fx+ pc 1)))))
              (if (fx> (fx+ ea 16) msz)
                (trap st mem msz fuel "wasm: trap: out of bounds memory access")
@@ -3401,9 +3345,9 @@
                       (l2 (at mem (fx+ w 2)))
                       (l3 (at mem (fx+ w 3)))
                       (l4 (if (fx= sh 0) 0 (at mem (fx+ w 4)))))
-                 (run px code (fx+ pc 2)
-                   (put4 st (fx- sp 1) (rd-lanes l0 l1 sh 4) (rd-lanes l1 l2 sh 4) (rd-lanes l2 l3 sh 4) (rd-lanes l3 l4 sh 4))
-                   (fx+ sp 3) fp mem msz fuel depth)))))
+                 (continue-at (fx+ pc 2)
+                   (put4 st (fx- sp 1) (rd-lanes l0 l1 sh 4) (rd-lanes l1 l2 sh 4) (rd-lanes l2 l3 sh 4)
+                     (rd-lanes l3 l4 sh 4)) (fx+ sp 3) fuel)))))
       (224 (let* ((ea (fx+ (at st (fx- sp 5)) (at code (fx+ pc 1))))
                   (v0 (at st (fx- sp 4)))
                   (v1 (at st (fx- sp 3)))
@@ -3414,20 +3358,21 @@
                (let ((w (fxshr ea 2))
                      (sh (fxand ea 3)))
                  (if (fx= sh 0)
-                   (run px code (fx+ pc 2) st (fx- sp 5) fp
-                     (put (put (put (put mem w (s32 v0)) (fx+ w 1) (s32 v1)) (fx+ w 2) (s32 v2)) (fx+ w 3) (s32 v3)) msz fuel depth)
+                   (store-at (fx+ pc 2) (fx- sp 5)
+                     (put (put (put (put mem w (s32 v0)) (fx+ w 1) (s32 v1)) (fx+ w 2) (s32 v2)) (fx+ w 3) (s32 v3))
+                     fuel)
                    (let* ((n0 (wr-lane-lo (at mem w) v0 sh 4))
                           (n1 (wr-lane-lo (wr-lane-hi (at mem (fx+ w 1)) v0 sh 4) v1 sh 4))
                           (n2 (wr-lane-lo (wr-lane-hi (at mem (fx+ w 2)) v1 sh 4) v2 sh 4))
                           (n3 (wr-lane-lo (wr-lane-hi (at mem (fx+ w 3)) v2 sh 4) v3 sh 4))
                           (n4 (wr-lane-hi (at mem (fx+ w 4)) v3 sh 4)))
-                     (run px code (fx+ pc 2) st (fx- sp 5) fp
-                       (put (put (put (put (put mem w n0) (fx+ w 1) n1) (fx+ w 2) n2) (fx+ w 3) n3) (fx+ w 4) n4) msz fuel depth)))))))
+                     (store-at (fx+ pc 2) (fx- sp 5)
+                       (put (put (put (put (put mem w n0) (fx+ w 1) n1) (fx+ w 2) n2) (fx+ w 3) n3) (fx+ w 4) n4) fuel)))))))
       (225 (let ((w0 (at code (fx+ pc 1)))
                  (w1 (at code (fx+ pc 2)))
                  (w2 (at code (fx+ pc 3)))
                  (w3 (at code (fx+ pc 4))))
-             (run px code (fx+ pc 5) (put4 st sp w0 w1 w2 w3) (fx+ sp 4) fp mem msz fuel depth)))
+             (continue-at (fx+ pc 5) (put4 st sp w0 w1 w2 w3) (fx+ sp 4) fuel)))
       (else (trap st mem msz fuel (cat "wasm: internal: bad opcode " (str op))))))
 
   ;; ---------------------------------------------------------------------------
@@ -3612,12 +3557,8 @@
   (def- push-args ((st !i64-vec) (pos i64) (args (list WasmVal))) -> !i64-vec
     (if (null args)
       st
-      (match (car args)
-        ((WI32 v) (push-args (put st pos (fxand v 4294967295)) (fx+ pos 1) (cdr args)))
-        ((WF32 b) (push-args (put st pos (fxand b 4294967295)) (fx+ pos 1) (cdr args)))
-        ((WI64 lo hi) (push-args (put (put st pos (fxand lo 4294967295)) (fx+ pos 1) (fxand hi 4294967295)) (fx+ pos 2) (cdr args)))
-        ((WF64 lo hi) (push-args (put (put st pos (fxand lo 4294967295)) (fx+ pos 1) (fxand hi 4294967295)) (fx+ pos 2) (cdr args)))
-        ((WV128 w0 w1 w2 w3) (push-args (put4 st pos w0 w1 w2 w3) (fx+ pos 4) (cdr args))))))
+      (let ((v (car args)))
+        (push-args (put-val st pos v) (fx+ pos (tslots (wasm-val-type v))) (cdr args)))))
 
   ;; Result values of types ts read from slot pos.
   (def- read-results ((st i64-vec) (pos i64) (ts (list i64)) (acc (list WasmVal))) -> (list WasmVal)

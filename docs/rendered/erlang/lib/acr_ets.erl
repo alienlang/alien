@@ -294,77 +294,72 @@ ets_flush_stale() ->
         true
     end.
 
+%% Emit a scalar shard call with a fresh ref, matching only its reply and optional error.
+% @macro
+ets_key_rpc(Tbl, Key, Command, Args, Reply, Field, ErrorReply) ->
+    Guard = ['fx=', 'r2#', 'ref#'],
+    Pat = case al_truthy(Field) of
+        true -> [Reply, 'r2#', Field];
+        false -> [Reply, 'r2#']
+    end,
+    Ok = [
+        Pat,
+        ':when',
+        Guard,
+        case al_truthy(Field) of
+            true -> Field;
+            false -> true
+        end
+    ],
+    Timeout = [[':after', ['ets-wait-ms']], nil],
+    Clauses = case al_truthy(ErrorReply) of
+        true -> [Ok, [[ErrorReply, 'r2#', '_'], ':when', Guard, nil], Timeout];
+        false -> [Ok, Timeout]
+    end,
+    [
+        progn,
+        ['ets-flush-stale'],
+        [
+            'let*',
+            [[['me#', [pid, etsshardreply]], [self]], ['ref#', ['sys-time-ns']]],
+            [
+                send,
+                ['ets-shard-for', Tbl, Key],
+                [Command | al_cons(Key, (Args ++ ['me#', 'ref#', ['ets-deadline']]))]
+            ],
+            al_cons('recv-match', Clauses)
+        ]
+    ].
+
 %% Insert or update a key-value pair in the sharded ETS table.
 % !caps: (!io !actors)
 % -spec ets_put(etstable(), string(), string()) -> boolean().
 ets_put(Tbl, Key, Val) ->
-    ets_flush_stale(),
-    Me = self(),
-    Ref = sys_time_ns(),
-    (ets_shard_for(Tbl, Key) ! {etscmdput, Key, Val, Me, Ref, ets_deadline()}),
-    receive
-        {etsreplyok, R2} when (R2 =:= Ref) -> true
-    after ets_wait_ms() ->
-        nil
-    end.
+    ets_key_rpc(Tbl, Key, etscmdput, Val(), etsreplyok, nil, nil).
 
 %% Retrieve the value for a key, or nil if absent.
 % !caps: (!io !actors)
 % -spec ets_get(etstable(), string()) -> string() | nil.
 ets_get(Tbl, Key) ->
-    ets_flush_stale(),
-    Me = self(),
-    Ref = sys_time_ns(),
-    (ets_shard_for(Tbl, Key) ! {etscmdget, Key, Me, Ref, ets_deadline()}),
-    receive
-        {etsreplyval, R2, Val} when (R2 =:= Ref) -> Val
-    after ets_wait_ms() ->
-        nil
-    end.
+    ets_key_rpc(Tbl, Key, etscmdget, nil, etsreplyval, val, nil).
 
 %% Check whether a key exists in the sharded ETS table.
 % !caps: (!io !actors)
 % -spec ets_has(etstable(), string()) -> boolean().
 ets_has(Tbl, Key) ->
-    ets_flush_stale(),
-    Me = self(),
-    Ref = sys_time_ns(),
-    (ets_shard_for(Tbl, Key) ! {etscmdhas, Key, Me, Ref, ets_deadline()}),
-    receive
-        {etsreplybool, R2, Flag} when (R2 =:= Ref) -> Flag
-    after ets_wait_ms() ->
-        nil
-    end.
+    ets_key_rpc(Tbl, Key, etscmdhas, nil, etsreplybool, flag, nil).
 
 %% Delete a key from the sharded ETS table.
 % !caps: (!io !actors)
 % -spec ets_del(etstable(), string()) -> boolean().
 ets_del(Tbl, Key) ->
-    ets_flush_stale(),
-    Me = self(),
-    Ref = sys_time_ns(),
-    (ets_shard_for(Tbl, Key) ! {etscmddel, Key, Me, Ref, ets_deadline()}),
-    receive
-        {etsreplyok, R2} when (R2 =:= Ref) -> true
-    after ets_wait_ms() ->
-        nil
-    end.
+    ets_key_rpc(Tbl, Key, etscmddel, nil, etsreplyok, nil, nil).
 
-%% Atomically add delta to a decimal counter key, returning the new value, or nil when the stored
-%% value is not a decimal fixnum, the result would leave the fixnum range, or the call timed out.
+%% Atomically add delta to a decimal counter key, returning nil on invalid input, overflow or timeout.
 % !caps: (!io !actors)
 % -spec ets_update_counter(etstable(), string(), integer()) -> integer() | nil.
 ets_update_counter(Tbl, Key, Delta) ->
-    ets_flush_stale(),
-    Me = self(),
-    Ref = sys_time_ns(),
-    (ets_shard_for(Tbl, Key) ! {etscmdupdatecounter, Key, Delta, Me, Ref, ets_deadline()}),
-    receive
-        {etsreplyint, R2, Val} when (R2 =:= Ref) -> Val;
-        {etsreplyerr, R2_1, _} when (R2_1 =:= Ref) -> nil
-    after ets_wait_ms() ->
-        nil
-    end.
+    ets_key_rpc(Tbl, Key, etscmdupdatecounter, Delta(), etsreplyint, val, etsreplyerr).
 
 %% Group keys by shard; a read does not need to preserve input order.
 % local

@@ -13,6 +13,17 @@
           csv-col csv-select csv-filter-rows csv-group-count csv-sum-col csv-stats-col csv-infer-schema)
   (import result :as res)
 
+  ;; Sequential Result binder: binds each (var expr) to the res/Ok payload of expr in order and returns the first
+  ;; res/Err unchanged; expands to the nested match forms it replaces.
+  (defmacro ok-let (bnds body)
+    (let ((go (lambda (self bs)
+                (if (null bs)
+                  body
+                  (list 'match (car (cdr (car bs)))
+                        (list (list 'res/Err 'ok-let-err) (list 'res/Err 'ok-let-err))
+                        (list (list 'res/Ok (car (car bs))) (self self (cdr bs))))))))
+      (go go bnds)))
+
   (type Row (vec str))
   (type Rows (vec Row))
 
@@ -270,11 +281,15 @@
                     (res/Err "csv: escaped field exceeds max-field-bytes")
                     (measure-row row (fx+ i 1) n o sep q (fx+ size width))))))))))
 
+  ;; Output row i, where index -1 is the separately stored table header.
+  (def- row-at ((rows Rows) (hdr (? Row)) (i i64)) -> Row
+    (if (fx= i -1) (if (null hdr) (vec) hdr) (at rows i)))
+
   ;; Measure rows in output order, including an optional table header stored separately.
   (def- measure-rows ((rows Rows) (hdr (? Row)) (i i64) (n i64) (o CsvOpts)
                       (sep i64) (q i64) (size i64) (cells i64) (expected i64)) -> (res/Result i64 str)
     (if (fx= i n) (res/Ok size)
-      (let ((row (if (fx= i -1) (if (null hdr) (vec) hdr) (at rows i))))
+      (let ((row (row-at rows hdr i)))
         (if (not (vecp row)) (res/Err "csv: row must be a vector")
           (let ((width (len row)))
             (cond
@@ -282,12 +297,10 @@
               ((fx> width (csvopts-limit-cols o)) (res/Err "csv: row exceeds max-cols"))
               ((fx> (fx+ cells width) (csvopts-limit-cells o)) (res/Err "csv: output exceeds max-cells"))
               ((and (fx>= expected 0) (not (fx= width expected))) (res/Err "csv: nonrectangular rows"))
-              (t (match (measure-row row 0 width o sep q
-                          (fx+ size (fx+ (fx- width 1) (if (csvopts-crlf o) 2 1))))
-                   ((res/Err msg) (res/Err msg))
-                   ((res/Ok next-size)
-                    (measure-rows rows hdr (fx+ i 1) n o sep q next-size (fx+ cells width)
-                      (if (csvopts-strict-cols o) width -1)))))))))))
+              (t (ok-let ((next-size (measure-row row 0 width o sep q
+                                       (fx+ size (fx+ (fx- width 1) (if (csvopts-crlf o) 2 1))))))
+                   (measure-rows rows hdr (fx+ i 1) n o sep q next-size (fx+ cells width)
+                     (if (csvopts-strict-cols o) width -1))))))))))
 
   ;; Emit a measured quoted field in whole runs, doubling each internal quote byte.
   (def- write-quoted ((s str) (i i64) (n i64) (q i64) (out !strbuf)) -> !strbuf
@@ -320,7 +333,7 @@
   (def- write-rows ((rows Rows) (hdr (? Row)) (i i64) (n i64) (o CsvOpts) (sep i64) (q i64)
                     (eol str) (out !strbuf)) -> str
     (if (fx= i n) (strbuf-to-str out)
-      (let ((row (if (fx= i -1) (if (null hdr) (vec) hdr) (at rows i))))
+      (let ((row (row-at rows hdr i)))
         (write-rows rows hdr (fx+ i 1) n o sep q eol (write-row row 0 (len row) o sep q eol out)))))
 
   ;; Validate shape, dialect and total encoded size before assembling any output strings.
@@ -331,10 +344,9 @@
         ((not (valid-dialect? sep q)) (res/Err "csv: invalid delimiter or quote"))
         (t (let* ((start (if (null hdr) 0 -1)) (n (len rows)) (d (byte sep 0)) (qb (byte q 0)))
              (if (fx> (fx- n start) (csvopts-limit-rows o)) (res/Err "csv: output exceeds max-rows")
-               (match (measure-rows rows hdr start n o d qb 0 0 -1)
-                 ((res/Err msg) (res/Err msg))
-                 ((res/Ok size) (res/Ok (write-rows rows hdr start n o d qb
-                                          (if (csvopts-crlf o) "\r\n" "\n") (strbuf-new size)))))))))))
+               (ok-let ((size (measure-rows rows hdr start n o d qb 0 0 -1)))
+                 (res/Ok (write-rows rows hdr start n o d qb
+                           (if (csvopts-crlf o) "\r\n" "\n") (strbuf-new size))))))))))
 
   ;; Encode rows using minimal quoting, except when quote-all is requested.
   (def csv-format-opts ((rows Rows) (opts CsvOpts)) -> (res/Result str str)
@@ -390,13 +402,9 @@
       (cond
         ((fx= n 0) (res/Err "csv: select at least one column"))
         ((fx> n (len (csvtable-columns table))) (res/Err "csv: too many selected columns"))
-        (t (match (index-names names 0 n (make-map))
-             ((res/Err msg) (res/Err msg))
-             ((res/Ok idx)
-              (match (selection table names (fx- n 1) nil)
-                ((res/Err msg) (res/Err msg))
-                ((res/Ok cols)
-                 (res/Ok (make-csvtable names (project-rows rows cols (fx- (len rows) 1) nil) idx))))))))))
+        (t (ok-let ((idx (index-names names 0 n (make-map)))
+                    (cols (selection table names (fx- n 1) nil)))
+             (res/Ok (make-csvtable names (project-rows rows cols (fx- (len rows) 1) nil) idx)))))))
 
   ;; Invoke the predicate in input order and keep only matching rows.
   (def- filter-rows ((rows Rows) (i i64) (n i64) (keep (fn (Row) bool !pure)) (acc (list Row))) -> Rows
@@ -554,7 +562,6 @@
 
   ;; Return the numeric sum without requiring the caller to unpack the statistics record.
   (def csv-sum-col ((table CsvTable) (name str)) -> (res/Result CsvNumber str)
-    (match (csv-stats-col table name)
-      ((res/Err msg) (res/Err msg))
-      ((res/Ok stats) (res/Ok (csvstats-sum stats)))))
+    (ok-let ((stats (csv-stats-col table name)))
+      (res/Ok (csvstats-sum stats))))
 )

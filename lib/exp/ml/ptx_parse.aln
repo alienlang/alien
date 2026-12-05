@@ -56,6 +56,37 @@
   (def- ok-p ((r (pair sym any))) -> bool
     (eq (car r) 'ok))
 
+  ;; Binds one parse result and returns it unchanged unless it is ok, so dependent steps read flat.
+  (defmacro with-ok (binding body)
+    `(let (,binding)
+       (if (not (ok-p ,(car binding)))
+         ,(car binding)
+         ,body)))
+
+  ;; Like with-ok, then binds names to the successive list fields of the ok payload.
+  (defmacro with-ok-fields (binding names body)
+    (let* ((r (car binding))
+           (go (lambda (self xs i acc)
+                 (if (null xs)
+                   (reverse acc)
+                   (self self (cdr xs) (fx+ i 1) (cons `(,(car xs) (nth ,i (cdr ,r))) acc))))))
+      `(let (,binding)
+         (if (not (ok-p ,r))
+           ,r
+           (let* ,(go go names 0 nil) ,body)))))
+
+  ;; Expands to a cond mapping each ".<ty>" token string in tys to (ok '<ty>), else an unknown-type error.
+  (defmacro ptx-ty-table (s tys)
+    (let ((go (lambda (self xs acc)
+                (if (null xs)
+                  (reverse (cons `(t (err (cat "unknown PTX type: " ,s))) acc))
+                  (self self (cdr xs) (cons `((equal ,s ,(cat "." (str (car xs)))) (ok ',(car xs))) acc))))))
+      (cons 'cond (go go tys nil))))
+
+  ;; Reports an empty slot in a comma-separated list s.
+  (def- empty-elem-err ((s str)) -> (pair sym any)
+    (err (cat "empty comma-separated element in: " s)))
+
   ;; Tests whether byte code b is ASCII whitespace.
   (def- ws-p ((b i64)) -> bool
     (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)))
@@ -117,12 +148,12 @@
       ((fx>= i n)
        (let ((part (trim-str (sub s start n))))
          (if (fx= (len part) 0)
-           (err (cat "empty comma-separated element in: " s))
+           (empty-elem-err s)
            (ok (reverse (cons part acc))))))
       ((fx= (byte s i) sep)
        (let ((part (trim-str (sub s start i))))
          (if (fx= (len part) 0)
-           (err (cat "empty comma-separated element in: " s))
+           (empty-elem-err s)
            (split-byte-strict-loop s sep (fx+ i 1) (fx+ i 1) n (cons part acc)))))
       (t (split-byte-strict-loop s sep (fx+ i 1) start n acc))))
 
@@ -134,7 +165,7 @@
          (err (cat "unbalanced braces in operands: " s))
          (let ((part (trim-str (sub s start n))))
            (if (fx= (len part) 0)
-             (err (cat "empty comma-separated element in: " s))
+             (empty-elem-err s)
              (ok (reverse (cons part acc)))))))
       ((fx= (byte s i) 123)
        (split-args-strict-loop s (fx+ i 1) start n (fx+ depth 1) acc))
@@ -145,7 +176,7 @@
       ((and (fx= (byte s i) 44) (fx= depth 0))
        (let ((part (trim-str (sub s start i))))
          (if (fx= (len part) 0)
-           (err (cat "empty comma-separated element in: " s))
+           (empty-elem-err s)
            (split-args-strict-loop s (fx+ i 1) (fx+ i 1) n depth (cons part acc)))))
       (t (split-args-strict-loop s (fx+ i 1) start n depth acc))))
 
@@ -271,21 +302,7 @@
 
   ;; Maps a PTX type token string (e.g. ".f32", ".u64", ".pred") to its symbol.
   (def- parse-ptx-ty ((s str)) -> (pair sym any)
-    (cond
-      ((equal s ".pred") (ok 'pred))
-      ((equal s ".s32") (ok 's32))
-      ((equal s ".u32") (ok 'u32))
-      ((equal s ".s64") (ok 's64))
-      ((equal s ".u64") (ok 'u64))
-      ((equal s ".f32") (ok 'f32))
-      ((equal s ".f64") (ok 'f64))
-      ((equal s ".b32") (ok 'b32))
-      ((equal s ".b64") (ok 'b64))
-      ((equal s ".b16") (ok 'b16))
-      ((equal s ".u16") (ok 'u16))
-      ((equal s ".b8") (ok 'b8))
-      ((equal s ".u8") (ok 'u8))
-      (t (err (cat "unknown PTX type: " s)))))
+    (ptx-ty-table s (pred s32 u32 s64 u64 f32 f64 b32 b64 b16 u16 b8 u8)))
 
   ;; Maps a PTX special register name string to its sreg symbol, or nil if not an sreg.
   (def- parse-sreg ((s str)) -> any
@@ -307,30 +324,24 @@
 
   ;; Parses one ".param .<ty> <name>" declaration line into a PtxParam.
   (def- parse-param-line ((line str)) -> (pair sym any)
-    (let ((cr (strip-opt-comma line)))
-      (if (not (ok-p cr))
-        cr
-        (let* ((clean (cdr cr))
-               (toks (split-ws-loop clean 0 (len clean) nil)))
-          (cond
-            ((not (fx= (length toks) 3))
-             (err (cat "malformed .param line: " line)))
-            ((not (equal (nth 0 toks) ".param"))
-             (err (cat "expected .param: " line)))
-            (t
-             (let ((tr (parse-ptx-ty (nth 1 toks))))
-               (if (not (ok-p tr))
-                 tr
-                 (ok (make-ptxparam (nth 2 toks) (cdr tr)))))))))))
+    (with-ok (cr (strip-opt-comma line))
+      (let* ((clean (cdr cr))
+             (toks (split-ws-loop clean 0 (len clean) nil)))
+        (cond
+          ((not (fx= (length toks) 3))
+           (err (cat "malformed .param line: " line)))
+          ((not (equal (nth 0 toks) ".param"))
+           (err (cat "expected .param: " line)))
+          (t
+           (with-ok (tr (parse-ptx-ty (nth 1 toks)))
+             (ok (make-ptxparam (nth 2 toks) (cdr tr)))))))))
 
   ;; Parses ".maxntid bx, by, bz" into a 3-element fixnum list (bx by bz), requiring all > 0.
   (def- parse-maxntid ((line str)) -> (pair sym any)
-    (let* ((rest (trim-str (sub line 8 (len line))))
-           (pr (if (fx= (len rest) 0)
-                 (err (cat "malformed .maxntid: " line))
-                 (split-byte-strict-loop rest 44 0 0 (len rest) nil))))
-      (if (not (ok-p pr))
-        pr
+    (let ((rest (trim-str (sub line 8 (len line)))))
+      (with-ok (pr (if (fx= (len rest) 0)
+                     (err (cat "malformed .maxntid: " line))
+                     (split-byte-strict-loop rest 44 0 0 (len rest) nil)))
         (let ((parts (cdr pr)))
           (if (not (fx= (length parts) 3))
             (err (cat "malformed .maxntid: " line))
@@ -363,36 +374,32 @@
 
   ;; Parses a ".reg .<ty> %<pfx><count>;" line and extends the register table.
   (def- parse-reg-decl ((line str) (slot i64) (rmap any) (tys-rev (list sym))) -> (pair sym any)
-    (let ((sr (strip-req-semi line)))
-      (if (not (ok-p sr))
-        sr
-        (let* ((clean (cdr sr))
-               (toks (split-ws-loop clean 0 (len clean) nil)))
-          (if (not (fx= (length toks) 3))
-            (err (cat "malformed .reg decl: " line))
-            (let ((tr (parse-ptx-ty (nth 1 toks))))
-              (if (not (ok-p tr))
-                tr
-                (let* ((spec (nth 2 toks))
-                       (n (len spec))
-                       (lt (find-byte spec 60 0 n))
-                       (gt (find-byte spec 62 0 n)))
-                  (cond
-                    ((and (fx> lt 0) (fx> gt (fx+ lt 1)) (fx= gt (fx- n 1)))
-                     (let* ((pfx (sub spec 0 lt))
-                            (cr (parse-uint (sub spec (fx+ lt 1) gt))))
-                       (cond
-                         ((not (ok-p cr)) cr)
-                         ((fx<= (cdr cr) 0) (err (cat ".reg count must be positive: " line)))
-                         ((fx> (cdr cr) (fx- (max-reg-slots) slot))
-                          (err (cat "too many PTX registers (limit 65536): " line)))
-                         (t (add-regs-loop pfx (cdr tr) 0 (cdr cr) slot rmap tys-rev)))))
-                    ((has rmap spec) (err (cat "duplicate .reg name: " spec)))
-                    ((fx>= slot (max-reg-slots)) (err (cat "too many PTX registers (limit 65536): " line)))
-                    (t
-                     (ok (list (fx+ slot 1)
-                               (put rmap spec (cons slot (cdr tr)))
-                               (cons (cdr tr) tys-rev)))))))))))))
+    (with-ok (sr (strip-req-semi line))
+      (let* ((clean (cdr sr))
+             (toks (split-ws-loop clean 0 (len clean) nil)))
+        (if (not (fx= (length toks) 3))
+          (err (cat "malformed .reg decl: " line))
+          (with-ok (tr (parse-ptx-ty (nth 1 toks)))
+            (let* ((spec (nth 2 toks))
+                   (n (len spec))
+                   (lt (find-byte spec 60 0 n))
+                   (gt (find-byte spec 62 0 n)))
+              (cond
+                ((and (fx> lt 0) (fx> gt (fx+ lt 1)) (fx= gt (fx- n 1)))
+                 (let* ((pfx (sub spec 0 lt))
+                        (cr (parse-uint (sub spec (fx+ lt 1) gt))))
+                   (cond
+                     ((not (ok-p cr)) cr)
+                     ((fx<= (cdr cr) 0) (err (cat ".reg count must be positive: " line)))
+                     ((fx> (cdr cr) (fx- (max-reg-slots) slot))
+                      (err (cat "too many PTX registers (limit 65536): " line)))
+                     (t (add-regs-loop pfx (cdr tr) 0 (cdr cr) slot rmap tys-rev)))))
+                ((has rmap spec) (err (cat "duplicate .reg name: " spec)))
+                ((fx>= slot (max-reg-slots)) (err (cat "too many PTX registers (limit 65536): " line)))
+                (t
+                 (ok (list (fx+ slot 1)
+                           (put rmap spec (cons slot (cdr tr)))
+                           (cons (cdr tr) tys-rev)))))))))))
 
   ;; Tests whether n is a power of two >= 1.
   (def- pow2-p ((n i64)) -> bool
@@ -413,56 +420,47 @@
 
   ;; Parses a ".shared [.align N] .<ty> <name>[<count>];" declaration line.
   (def- parse-smem-decl ((line str) (cur-off i64)) -> (pair sym any)
-    (let ((sr (strip-req-semi line)))
-      (if (not (ok-p sr))
-        sr
-        (let* ((clean (cdr sr))
-               (toks (split-ws-loop clean 0 (len clean) nil))
-               (nt (length toks))
-               (parsed-hdr
-                 (cond
-                   ((and (fx= nt 5) (equal (nth 1 toks) ".align"))
-                    (let ((ar (parse-uint (nth 2 toks))))
+    (with-ok (sr (strip-req-semi line))
+      (let* ((clean (cdr sr))
+             (toks (split-ws-loop clean 0 (len clean) nil))
+             (nt (length toks)))
+        (with-ok-fields (parsed-hdr
+                         (cond
+                           ((and (fx= nt 5) (equal (nth 1 toks) ".align"))
+                            (let ((ar (parse-uint (nth 2 toks))))
+                              (cond
+                                ((not (ok-p ar)) ar)
+                                ((not (pow2-p (cdr ar)))
+                                 (err (cat "invalid .shared .align (must be power-of-two >= 1): " line)))
+                                (t (ok (list (cdr ar) (nth 3 toks) (nth 4 toks)))))))
+                           ((fx= nt 3)
+                            (ok (list 0 (nth 1 toks) (nth 2 toks))))
+                           (t (err (cat "malformed .shared decl: " line)))))
+                        (req-align ty-tok spec)
+          (with-ok (tr (parse-ptx-ty ty-tok))
+            (let ((ew (smem-ty-width (cdr tr))))
+              (if (fx< ew 0)
+                (err (cat "unsupported .shared element type: " ty-tok))
+                (let* ((sn (len spec))
+                       (lb (find-byte spec 91 0 sn))
+                       (rb (find-byte spec 93 0 sn)))
+                  (if (or (fx<= lb 0) (fx<= rb (fx+ lb 1)) (not (fx= rb (fx- sn 1))))
+                    (err (cat "malformed .shared decl: " line))
+                    (let* ((sname (sub spec 0 lb))
+                           (br (parse-uint (sub spec (fx+ lb 1) rb))))
+                      ;; Bound the count and alignment before multiplying: an unchecked count * ew
+                      ;; wraps the fixnum (e.g. .b64 x[2^58] became a 0-byte array).
                       (cond
-                        ((not (ok-p ar)) ar)
-                        ((not (pow2-p (cdr ar)))
-                         (err (cat "invalid .shared .align (must be power-of-two >= 1): " line)))
-                        (t (ok (list (cdr ar) (nth 3 toks) (nth 4 toks)))))))
-                   ((fx= nt 3)
-                    (ok (list 0 (nth 1 toks) (nth 2 toks))))
-                   (t (err (cat "malformed .shared decl: " line))))))
-          (if (not (ok-p parsed-hdr))
-            parsed-hdr
-            (let* ((hd (cdr parsed-hdr))
-                   (req-align (nth 0 hd))
-                   (ty-tok (nth 1 hd))
-                   (spec (nth 2 hd))
-                   (tr (parse-ptx-ty ty-tok)))
-              (if (not (ok-p tr))
-                tr
-                (let ((ew (smem-ty-width (cdr tr))))
-                  (if (fx< ew 0)
-                    (err (cat "unsupported .shared element type: " ty-tok))
-                    (let* ((sn (len spec))
-                           (lb (find-byte spec 91 0 sn))
-                           (rb (find-byte spec 93 0 sn)))
-                      (if (or (fx<= lb 0) (fx<= rb (fx+ lb 1)) (not (fx= rb (fx- sn 1))))
-                        (err (cat "malformed .shared decl: " line))
-                        (let* ((sname (sub spec 0 lb))
-                               (br (parse-uint (sub spec (fx+ lb 1) rb))))
-                          ;; Bound the count and alignment before multiplying: an unchecked count * ew
-                          ;; wraps the fixnum (e.g. .b64 x[2^58] became a 0-byte array).
-                          (cond
-                            ((not (ok-p br)) br)
-                            ((or (fx> (cdr br) (max-static-smem)) (fx> req-align (max-static-smem)))
-                             (err (cat "shared memory exceeds 49152 bytes: " line)))
-                            (t
-                             (let* ((al (if (fx> req-align 0) req-align ew))
-                                    (base (align-up cur-off al))
-                                    (nb (fx* (cdr br) ew)))
-                               (if (fx> (fx+ base nb) (max-static-smem))
-                                 (err (cat "total shared memory exceeds 49152 bytes: " line))
-                                 (ok (cons (make-ptxsmem sname base nb) (fx+ base nb)))))))))))))))))))
+                        ((not (ok-p br)) br)
+                        ((or (fx> (cdr br) (max-static-smem)) (fx> req-align (max-static-smem)))
+                         (err (cat "shared memory exceeds 49152 bytes: " line)))
+                        (t
+                         (let* ((al (if (fx> req-align 0) req-align ew))
+                                (base (align-up cur-off al))
+                                (nb (fx* (cdr br) ew)))
+                           (if (fx> (fx+ base nb) (max-static-smem))
+                             (err (cat "total shared memory exceeds 49152 bytes: " line))
+                             (ok (cons (make-ptxsmem sname base nb) (fx+ base nb)))))))))))))))))
 
   ;; Parses header lines (.version, .target, .address_size, .entry, params, .maxntid) up to "{".
   (def- parse-header-loop ((lines (list str)) (ver str) (tgt str) (ename str) (in-params bool) (params-rev (list PtxParam)) (bdims (list i64))) -> (pair sym any)
@@ -519,17 +517,13 @@
           ((starts-with-p line ".param ")
            (if (not in-params)
              (err (cat ".param outside parameter list: " line))
-             (let ((pr (parse-param-line line)))
-               (if (not (ok-p pr))
-                 pr
-                 (parse-header-loop rest ver tgt ename in-params (cons (cdr pr) params-rev) bdims)))))
+             (with-ok (pr (parse-param-line line))
+               (parse-header-loop rest ver tgt ename in-params (cons (cdr pr) params-rev) bdims))))
           ((starts-with-p line ".maxntid ")
            (if in-params
              (err "unexpected .maxntid inside parameter list")
-             (let ((mr (parse-maxntid line)))
-               (if (not (ok-p mr))
-                 mr
-                 (parse-header-loop rest ver tgt ename in-params params-rev (cdr mr))))))
+             (with-ok (mr (parse-maxntid line))
+               (parse-header-loop rest ver tgt ename in-params params-rev (cdr mr)))))
           (t (err (cat "unexpected header line: " line)))))))
 
   ;; Pass 1 over body lines: parses .shared/.reg decls, maps labels to PC, and collects raw inst lines.
@@ -544,23 +538,17 @@
              (err (cat "unexpected trailing line after '}': " (car rest)))
              (ok (list (reverse smem-rev) smem-map smem-off rslot rmap (reverse rtys-rev) lmap (reverse raw-rev)))))
           ((starts-with-p line ".shared ")
-           (let ((sr (parse-smem-decl line smem-off)))
-             (if (not (ok-p sr))
-               sr
-               (let ((sm (car (cdr sr)))
-                     (noff (cdr (cdr sr))))
-                 (if (has smem-map (ptxsmem-name sm))
-                   (err (cat "duplicate .shared name: " (ptxsmem-name sm)))
-                   (body-pass1-loop rest (cons sm smem-rev)
-                                    (put smem-map (ptxsmem-name sm) (ptxsmem-base sm))
-                                    noff rslot rmap rtys-rev lmap pc raw-rev))))))
+           (with-ok (sr (parse-smem-decl line smem-off))
+             (let ((sm (car (cdr sr)))
+                   (noff (cdr (cdr sr))))
+               (if (has smem-map (ptxsmem-name sm))
+                 (err (cat "duplicate .shared name: " (ptxsmem-name sm)))
+                 (body-pass1-loop rest (cons sm smem-rev)
+                                  (put smem-map (ptxsmem-name sm) (ptxsmem-base sm))
+                                  noff rslot rmap rtys-rev lmap pc raw-rev)))))
           ((starts-with-p line ".reg ")
-           (let ((rr (parse-reg-decl line rslot rmap rtys-rev)))
-             (if (not (ok-p rr))
-               rr
-               (let ((d (cdr rr)))
-                 (body-pass1-loop rest smem-rev smem-map smem-off
-                                  (nth 0 d) (nth 1 d) (nth 2 d) lmap pc raw-rev)))))
+           (with-ok-fields (rr (parse-reg-decl line rslot rmap rtys-rev)) (rslot1 rmap1 rtys1)
+             (body-pass1-loop rest smem-rev smem-map smem-off rslot1 rmap1 rtys1 lmap pc raw-rev)))
           ((ends-with-p line ":")
            (let ((lname (trim-str (sub line 0 (fx- (len line) 1)))))
              (if (has lmap lname)
@@ -586,16 +574,14 @@
         ((fx= n 0) (err "empty operand"))
         ((and (fx>= n 2) (fx= (byte s 0) 123) (fx= (byte s (fx- n 1)) 125))
          (let* ((inner (trim-str (sub s 1 (fx- n 1))))
-                (in (len inner))
-                ;; Vector operands hold registers only: reject nested braces up front instead of
-                ;; recursing once per level (quadratic time and deep recursion on hostile input).
-                (pr (cond
-                      ((fx= in 0) (err (cat "empty register vector operand: " s)))
-                      ((or (fx>= (find-byte inner 123 0 in) 0) (fx>= (find-byte inner 125 0 in) 0))
-                       (err (cat "nested braces in register vector operand: " s)))
-                      (t (split-byte-strict-loop inner 44 0 0 in nil)))))
-           (if (not (ok-p pr))
-             pr
+                (in (len inner)))
+           ;; Vector operands hold registers only: reject nested braces up front instead of
+           ;; recursing once per level (quadratic time and deep recursion on hostile input).
+           (with-ok (pr (cond
+                          ((fx= in 0) (err (cat "empty register vector operand: " s)))
+                          ((or (fx>= (find-byte inner 123 0 in) 0) (fx>= (find-byte inner 125 0 in) 0))
+                           (err (cat "nested braces in register vector operand: " s)))
+                          (t (split-byte-strict-loop inner 44 0 0 in nil))))
              (let ((er (parse-operands-loop (cdr pr) rmap smem-map lmap pmap nil nil)))
                (cond
                  ((not (ok-p er)) er)
@@ -611,15 +597,11 @@
               (ok (list 'param inner)))
              (t (err (cat "unknown memory/param operand: " s))))))
         ((and (fx= n 10) (or (starts-with-p s "0f") (starts-with-p s "0F")))
-         (let ((hr (parse-u64-hex-loop s 2 10 (num/u64-make 0 0))))
-           (if (not (ok-p hr))
-             hr
-             (ok (list 'imm-f32 (bc/bits-to-f32 (num/u64-lo (cdr hr))))))))
+         (with-ok (hr (parse-u64-hex-loop s 2 10 (num/u64-make 0 0)))
+           (ok (list 'imm-f32 (bc/bits-to-f32 (num/u64-lo (cdr hr)))))))
         ((and (fx= n 18) (or (starts-with-p s "0d") (starts-with-p s "0D")))
-         (let ((hr (parse-u64-hex-loop s 2 18 (num/u64-make 0 0))))
-           (if (not (ok-p hr))
-             hr
-             (ok (list 'imm-f64 (bc/bits-to-f64 (cdr hr)))))))
+         (with-ok (hr (parse-u64-hex-loop s 2 18 (num/u64-make 0 0)))
+           (ok (list 'imm-f64 (bc/bits-to-f64 (cdr hr))))))
         ((fx= (byte s 0) 37)
          (let ((sr (parse-sreg s)))
            (cond
@@ -633,76 +615,60 @@
         ((and allow-label (has lmap s))
          (ok (list 'label (get lmap s))))
         (t
-          (let ((ir (parse-u64-lit s)))
-            (if (not (ok-p ir))
-              ir
-              (let* ((u (cdr ir))
-                     (fx-opt (num/u64-to-fixnum-opt u))
-                     (raw-fx (if (null fx-opt) 0 (cdr fx-opt))))
-                (ok (list 'imm-int u raw-fx)))))))))
+          (with-ok (ir (parse-u64-lit s))
+            (let* ((u (cdr ir))
+                   (fx-opt (num/u64-to-fixnum-opt u))
+                   (raw-fx (if (null fx-opt) 0 (cdr fx-opt))))
+              (ok (list 'imm-int u raw-fx))))))))
 
   ;; Parses a list of comma-separated PTX operand strings.
   (def- parse-operands-loop ((ops (list str)) (rmap any) (smem-map any) (lmap any) (pmap any) (allow-label bool) (acc (list any))) -> (pair sym any)
     (if (null ops)
       (ok (reverse acc))
-      (let ((r (parse-operand (car ops) rmap smem-map lmap pmap allow-label)))
-        (if (not (ok-p r))
-          r
-          (parse-operands-loop (cdr ops) rmap smem-map lmap pmap allow-label (cons (cdr r) acc))))))
+      (with-ok (r (parse-operand (car ops) rmap smem-map lmap pmap allow-label))
+        (parse-operands-loop (cdr ops) rmap smem-map lmap pmap allow-label (cons (cdr r) acc)))))
 
   ;; Parses one raw PTX instruction line into a PtxInst.
   (def- parse-one-inst ((line str) (rmap any) (smem-map any) (lmap any) (pmap any)) -> (pair sym any)
-    (let ((sr (strip-req-semi line)))
-      (if (not (ok-p sr))
-        sr
-        (let* ((clean (cdr sr))
-               (n (len clean)))
-          (if (fx= n 0)
-            (err "empty instruction line")
-            (let* ((has-pred (fx= (byte clean 0) 64))
-                   (pr (if has-pred
-                         (let* ((sp (scan-non-ws clean 0 n))
-                                (ptok (sub clean 0 sp))
-                                (neg (and (fx>= (len ptok) 2) (fx= (byte ptok 1) 33)))
-                                (rname (sub ptok (if neg 2 1) (len ptok))))
-                           (if (not (has rmap rname))
-                             (err (cat "undeclared predicate register: " rname))
-                             (let ((rinfo (get rmap rname)))
-                               (if (not (eq (cdr rinfo) 'pred))
-                                 (err (cat "predicate register must have type .pred: " rname))
-                                 (ok (list (car rinfo) neg (trim-str (sub clean sp n))))))))
-                         (ok (list -1 nil clean)))))
-              (if (not (ok-p pr))
-                pr
-                (let* ((pd (cdr pr))
-                       (pslot (nth 0 pd))
-                       (pneg (nth 1 pd))
-                       (body (nth 2 pd))
-                       (bn (len body))
-                       (op-end (scan-non-ws body 0 bn))
-                       (op (sub body 0 op-end))
-                       (arg-str (trim-str (sub body op-end bn)))
-                       (arg-res (if (fx= (len arg-str) 0)
-                                  (ok nil)
-                                  (split-args-strict-loop arg-str 0 0 (len arg-str) 0 nil))))
-                  (cond
-                    ((fx= (len op) 0) (err (cat "missing opcode in instruction: " line)))
-                    ((not (ok-p arg-res)) arg-res)
-                    (t
-                     (let ((ar (parse-operands-loop (cdr arg-res) rmap smem-map lmap pmap
-                                                    (equal op "bra") nil)))
-                       (if (not (ok-p ar))
-                         ar
-                         (ok (make-ptxinst pslot pneg op (cdr ar)))))))))))))))
+    (with-ok (sr (strip-req-semi line))
+      (let* ((clean (cdr sr))
+             (n (len clean)))
+        (if (fx= n 0)
+          (err "empty instruction line")
+          (with-ok-fields (pr (if (fx= (byte clean 0) 64)
+                                (let* ((sp (scan-non-ws clean 0 n))
+                                       (ptok (sub clean 0 sp))
+                                       (neg (and (fx>= (len ptok) 2) (fx= (byte ptok 1) 33)))
+                                       (rname (sub ptok (if neg 2 1) (len ptok))))
+                                  (if (not (has rmap rname))
+                                    (err (cat "undeclared predicate register: " rname))
+                                    (let ((rinfo (get rmap rname)))
+                                      (if (not (eq (cdr rinfo) 'pred))
+                                        (err (cat "predicate register must have type .pred: " rname))
+                                        (ok (list (car rinfo) neg (trim-str (sub clean sp n))))))))
+                                (ok (list -1 nil clean))))
+                          (pslot pneg body)
+            (let* ((bn (len body))
+                   (op-end (scan-non-ws body 0 bn))
+                   (op (sub body 0 op-end))
+                   (arg-str (trim-str (sub body op-end bn)))
+                   (arg-res (if (fx= (len arg-str) 0)
+                              (ok nil)
+                              (split-args-strict-loop arg-str 0 0 (len arg-str) 0 nil))))
+              (cond
+                ((fx= (len op) 0) (err (cat "missing opcode in instruction: " line)))
+                ((not (ok-p arg-res)) arg-res)
+                (t
+                 (with-ok (ar (parse-operands-loop (cdr arg-res) rmap smem-map lmap pmap
+                                                   (equal op "bra") nil))
+                   (ok (make-ptxinst pslot pneg op (cdr ar))))))))))))
 
   ;; Pass 2 over raw instruction lines: parses every instruction into a list of PtxInst.
   (def- parse-insts-loop ((raws (list str)) (rmap any) (smem-map any) (lmap any) (pmap any) (acc (list PtxInst))) -> (pair sym any)
     (if (null raws)
       (ok (reverse acc))
-      (let ((r (parse-one-inst (car raws) rmap smem-map lmap pmap)))
-        (if (not (ok-p r))
-          r
-          (parse-insts-loop (cdr raws) rmap smem-map lmap pmap (cons (cdr r) acc))))))
+      (with-ok (r (parse-one-inst (car raws) rmap smem-map lmap pmap))
+        (parse-insts-loop (cdr raws) rmap smem-map lmap pmap (cons (cdr r) acc)))))
 
   ;; Builds a parameter-name lookup map from a list of PtxParam structs, rejecting duplicates.
   (def- build-pmap ((ps (list PtxParam)) (acc any)) -> (pair sym any)
@@ -722,36 +688,14 @@
     (let ((lines (split-lines-loop ptx-str 0 0 (len ptx-str) nil)))
       (if (null lines)
         (err "empty PTX source")
-        (let ((hr (parse-header-loop lines "" "" "" nil nil (list 0 0 0))))
-          (if (not (ok-p hr))
-            hr
-            (let* ((hd (cdr hr))
-                   (ver (nth 0 hd))
-                   (tgt (nth 1 hd))
-                   (ename (nth 2 hd))
-                   (params (nth 3 hd))
-                   (bdims (nth 4 hd))
-                   (body-lines (nth 5 hd))
-                   (pmap-res (build-pmap params (make-map))))
-              (if (not (ok-p pmap-res))
-                pmap-res
-                (let ((p1 (body-pass1-loop body-lines nil (make-map) 0 0 (make-map) nil (make-map) 0 nil)))
-                  (if (not (ok-p p1))
-                    p1
-                    (let* ((d1 (cdr p1))
-                           (smems (nth 0 d1))
-                           (smem-map (nth 1 d1))
-                           (smem-tot (nth 2 d1))
-                           (nregs (nth 3 d1))
-                           (rmap (nth 4 d1))
-                           (rtys (nth 5 d1))
-                           (lmap (nth 6 d1))
-                           (raw-insts (nth 7 d1))
-                           (ir (parse-insts-loop raw-insts rmap smem-map lmap (cdr pmap-res) nil)))
-                      (if (not (ok-p ir))
-                        ir
-                        (ok (make-ptxprog ver tgt ename params
-                                          (nth 0 bdims) (nth 1 bdims) (nth 2 bdims)
-                                          smems smem-tot nregs
-                                          (list-to-vec rtys)
-                                          (list-to-vec (cdr ir))))))))))))))))
+        (with-ok-fields (hr (parse-header-loop lines "" "" "" nil nil (list 0 0 0)))
+                        (ver tgt ename params bdims body-lines)
+          (with-ok (pmap-res (build-pmap params (make-map)))
+            (with-ok-fields (p1 (body-pass1-loop body-lines nil (make-map) 0 0 (make-map) nil (make-map) 0 nil))
+                            (smems smem-map smem-tot nregs rmap rtys lmap raw-insts)
+              (with-ok (ir (parse-insts-loop raw-insts rmap smem-map lmap (cdr pmap-res) nil))
+                (ok (make-ptxprog ver tgt ename params
+                                  (nth 0 bdims) (nth 1 bdims) (nth 2 bdims)
+                                  smems smem-tot nregs
+                                  (list-to-vec rtys)
+                                  (list-to-vec (cdr ir))))))))))))

@@ -361,6 +361,19 @@ pub mod acr_supervisor {
         }
     }
 
+    /// Build a typed parent notice as cons cells, preserving the wire order without a runtime builder.
+    // macro
+    pub fn sup_send_notice(parent: Val, tag: Val, fields: Val) -> Val {
+        let cells = (|loop_, xs, acc| {
+            if xs.is_none() {
+                acc
+            } else {
+                loop_(loop_, tail(xs), vec![sym("cons"), head(xs), acc])
+            }
+        });
+        vec![sym("send"), parent, vec![sym("cons"), tag, cells(cells, reverse(fields), None)]]
+    }
+
     /// Main supervisor event loop supporting one-for-one, one-for-all, rest-for-one, and sliding restart intensity.
     /// Parent notices are consed so every element checks against the typed SupNotice handle protocol.
     // local
@@ -369,7 +382,7 @@ pub mod acr_supervisor {
         let msg = recv();
         if al_eq(msg, sym("stop")) {
             sup_kill_all(reverse(children));
-            send(parent, cons(sym("sup-stopped"), cons(self_(), None)));
+            sup_send_notice(parent, sym("sup-stopped"), self_());
             sym("stopped")
         } else if (!pairp(msg)) {
             sup_loop(parent, strategy, children, restart_ts, max_restarts, window_ns)
@@ -399,7 +412,7 @@ pub mod acr_supervisor {
                         let child_pid = al_at(entry, 0);
                         let cid = al_at(entry, 1);
                         if al_eq(reason, sym("normal")) {
-                            send(parent, cons(sym("child-done"), cons(cid, cons(child_pid, None))));
+                            sup_send_notice(parent, sym("child-done"), cid, child_pid);
                             sup_loop(parent, strategy, sup_rev_append(prefix_rev, suffix), restart_ts, max_restarts, window_ns)
                         } else {
                             let now = sys_time_ns();
@@ -407,49 +420,25 @@ pub mod acr_supervisor {
                             let recent_count = recent.len();
                             if (recent_count > max_restarts) {
                                 sup_kill_all(sup_rev_append(suffix, prefix_rev));
-                                send(
-                                    parent,
-                                    cons(sym("sup-max-restarts"), cons(cid, cons(child_pid, cons(al_wrap((recent_count - 1)), None))))
-                                );
+                                sup_send_notice(parent, sym("sup-max-restarts"), cid, child_pid, al_wrap((recent_count - 1)));
                                 sym("max-restarts")
-                            } else if al_eq(strategy, sym("one-for-all")) {
-                                let _kill = sup_kill_all(sup_rev_append(suffix, prefix_rev));
-                                let next_children = sup_respawn_all(children, None);
-                                send(
-                                    parent,
-                                    cons(
-                                        sym("children-restarted"),
-                                        cons(
-                                            strategy,
-                                            cons(cid, cons(child_pid, cons(sup_child_summary(next_children, None), cons(recent_count, None))))
-                                        )
-                                    )
-                                );
-                                sup_loop(parent, strategy, next_children, recent, max_restarts, window_ns)
-                            } else if al_eq(strategy, sym("rest-for-one")) {
-                                let _kill = sup_kill_all(reverse(suffix));
-                                let restarted = sup_respawn_all(cons(entry, suffix), None);
-                                let next_children = sup_rev_append(prefix_rev, restarted);
-                                send(
-                                    parent,
-                                    cons(
-                                        sym("children-restarted"),
-                                        cons(
-                                            strategy,
-                                            cons(cid, cons(child_pid, cons(sup_child_summary(next_children, None), cons(recent_count, None))))
-                                        )
-                                    )
-                                );
+                            } else if (al_eq(strategy, sym("one-for-all")) || al_eq(strategy, sym("rest-for-one"))) {
+                                let whole_p = al_eq(strategy, sym("one-for-all"));
+                                let victims = (if al_truthy(whole_p) { sup_rev_append(suffix, prefix_rev) } else { reverse(suffix) });
+                                let _kill = sup_kill_all(victims);
+                                let next_children = if al_truthy(whole_p) {
+                                    sup_respawn_all(children, None)
+                                } else {
+                                    sup_rev_append(prefix_rev, sup_respawn_all(cons(entry, suffix), None))
+                                };
+                                sup_send_notice(parent, sym("children-restarted"), strategy, cid, child_pid, sup_child_summary(next_children, None), recent_count);
                                 sup_loop(parent, strategy, next_children, recent, max_restarts, window_ns)
                             } else {
                                 let spec = al_at(entry, 2);
                                 let new_pid = sup_spawn_child(spec);
                                 let new_entry = vec![new_pid, cid, spec];
                                 let next_children = sup_rev_append(prefix_rev, cons(new_entry, suffix));
-                                send(
-                                    parent,
-                                    cons(sym("child-restarted"), cons(cid, cons(child_pid, cons(new_pid, cons(recent_count, None)))))
-                                );
+                                sup_send_notice(parent, sym("child-restarted"), cid, child_pid, new_pid, recent_count);
                                 sup_loop(parent, strategy, next_children, recent, max_restarts, window_ns)
                             }
                         }
@@ -470,7 +459,7 @@ pub mod acr_supervisor {
                     if al_truthy(pidp(reply_to)) {
                         send(reply_to, vec![sym("sup-stopped"), self_()]);
                     } else {
-                        send(parent, cons(sym("sup-stopped"), cons(self_(), None)));
+                        sup_send_notice(parent, sym("sup-stopped"), self_());
                     }
                 }
                 sym("stopped")
@@ -489,7 +478,7 @@ pub mod acr_supervisor {
         let win_sec = (if (max_seconds < 1) { 1 } else { (if (max_seconds > 1000000000) { 1000000000 } else { max_seconds }) });
         let window_ns = al_wrap((win_sec * 1000000000));
         let children = sup_spawn_all(child_specs, None);
-        send(parent, cons(sym("sup-ready"), cons(self_(), cons(sup_child_summary(children, None), None))));
+        sup_send_notice(parent, sym("sup-ready"), self_(), sup_child_summary(children, None));
         sup_loop(parent, strategy, children, None, max_restarts, window_ns)
     }
 

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 62 fns, 3 structs | 46 effectful]
+// [Alien pure view (js) | 61 fns, 3 structs | 45 effectful]
 // effects: spawn=4
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -210,33 +210,18 @@ function acr_cluster__broadcastPeers(peers, msg) {
   return acr_cluster__broadcastPeersLoop(mapKeys(peers), peers, msg);
 }
 
-/** Demonitor every remote monitor ref stored in a string->ref map. */
+/** Retire monitor refs at shutdown, regardless of whether the index uses names or node IDs. */
 // local
-/** @param {readonly string[]} ks @param {ReadonlyMap<string, bigint>} m @caps !actors @returns {boolean} */
-function acr_cluster__demonitorStrRefs(ks, m) {
-  if ((ks === null)) {
+/** @template K @param {readonly K[]} keys @param {ReadonlyMap<K, bigint>} refs @caps !actors @returns {boolean} */
+function acr_cluster__demonitorMapRefs(keys, refs) {
+  if ((keys === null)) {
     return true;
   } else {
-    const k = head(ks);
-    if (m.has(k)) {
-      acr_cluster__demonitor(m.get(k));
+    const key = head(keys);
+    if (refs.has(key)) {
+      acr_cluster__demonitor(refs.get(key));
     }
-    return acr_cluster__demonitorStrRefs(tail(ks), m);
-  }
-}
-
-/** Demonitor every remote monitor ref stored in an i64->ref map. */
-// local
-/** @param {readonly bigint[]} ks @param {ReadonlyMap<bigint, bigint>} m @caps !actors @returns {boolean} */
-function acr_cluster__demonitorI64Refs(ks, m) {
-  if ((ks === null)) {
-    return true;
-  } else {
-    const k = head(ks);
-    if (m.has(k)) {
-      acr_cluster__demonitor(m.get(k));
-    }
-    return acr_cluster__demonitorI64Refs(tail(ks), m);
+    return acr_cluster__demonitorMapRefs(tail(keys), refs);
   }
 }
 
@@ -580,13 +565,26 @@ function acr_cluster__regLoop(myNid, myPort, state, peers, peerRmons, nodeRmons,
   if ((isPair(__xar_m) && (head(__xar_m) === sym("cmd-stop")) && (isPair(tail(__xar_m)) && true && (tail(tail(__xar_m)) === null)))) {
     const replyTo = head(tail(__xar_m));
     if (al_truthy(pidp(replyTo))) {
-      acr_cluster__demonitorStrRefs(mapKeys(al_at(state, 2n)), al_at(state, 2n));
-      acr_cluster__demonitorI64Refs(mapKeys(nodeRmons), nodeRmons);
+      acr_cluster__demonitorMapRefs(mapKeys(al_at(state, 2n)), al_at(state, 2n));
+      acr_cluster__demonitorMapRefs(mapKeys(nodeRmons), nodeRmons);
       acr_cluster__regSend(replyTo, [sym("stopped"), true]);
       return sym("stopped");
     }
   }
   return acr_cluster__regLoop(myNid, myPort, state, peers, peerRmons, nodeRmons, pending);
+}
+
+/**
+ * Emit a registry request followed by a selective receive with the common five-second timeout.
+ * The caller supplies the reply pattern, guard, and timeout fallback.
+ */
+// macro
+function acr_cluster__clusterRegRpc(cluster, msgForm, clause, fallback) {
+  return [
+    sym("progn"),
+    [sym("send-wire"), [sym("clusternode-reg-pid"), cluster], msgForm],
+    [sym("recv-match"), clause, [[sym(":after"), 5000n], fallback]]
+  ];
 }
 
 /** Start a local ACR distributed node listener on (node-id, port) and spawn its registry actor. */
@@ -688,99 +686,31 @@ function acr_cluster__clusterConnect(cluster, peerNodeId, host, peerPort, peerRe
 /** Register target-pid under global cluster name, replicating to peers and monitoring target-pid for exit. */
 /** @template M @param {AcrCluster__ClusterNode} cluster @param {string} name @param {Pid<M>} targetPid @caps !actors @returns {boolean} */
 function acr_cluster__clusterRegister(cluster, name, targetPid) {
-  acr_cluster__sendWire(acr_cluster__clusternodeRegPid(cluster), [sym("cmd-register"), self(), name, targetPid]);
-  const __xar_msg = recvTimeout(5000n); // recv-match
-  if (__xar_msg === null) {
-    return null;
-  } else {
-    const __xar_m = __xar_msg[1];
-    if ((isPair(__xar_m) && (head(__xar_m) === sym("reg-ok")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
-      const nm = head(tail(__xar_m));
-      const ok = head(tail(tail(__xar_m)));
-      if (al_equal(nm, name)) {
-        return al_bool((!(ok === null)));
-      }
-    }
-    return null;
-  }
+  return acr_cluster__clusterRegRpc(cluster, [sym("cmd-register"), self(), name, targetPid], [sym("reg-ok"), nm, ok](_when, al_equal(nm, name), al_bool((!(ok === null)))), null);
 }
 
 /** Look up the live pid (local or remote) registered under name across the cluster, or return nil. */
 /** @template M @param {AcrCluster__ClusterNode} cluster @param {string} name @caps !actors @returns {(Pid<M> | null)} */
 function acr_cluster__clusterWhereis(cluster, name) {
-  acr_cluster__sendWire(acr_cluster__clusternodeRegPid(cluster), [sym("cmd-whereis"), self(), name]);
-  const __xar_msg = recvTimeout(5000n); // recv-match
-  if (__xar_msg === null) {
-    return null;
-  } else {
-    const __xar_m = __xar_msg[1];
-    if ((isPair(__xar_m) && (head(__xar_m) === sym("whereis-reply")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
-      const nm = head(tail(__xar_m));
-      const res = head(tail(tail(__xar_m)));
-      if (al_equal(nm, name)) {
-        if (al_truthy(pidp(res))) {
-          return res;
-        } else {
-          return null;
-        }
-      }
-    }
-    return null;
-  }
+  return acr_cluster__clusterRegRpc(cluster, [sym("cmd-whereis"), self(), name], [sym("whereis-reply"), nm, res](_when, al_equal(nm, name), (al_truthy(pidp(res)) ? res : null)), null);
 }
 
 /** Remove name from the cluster registry and propagate unregistration to connected peers. */
 /** @param {AcrCluster__ClusterNode} cluster @param {string} name @caps !actors @returns {boolean} */
 function acr_cluster__clusterUnregister(cluster, name) {
-  acr_cluster__sendWire(acr_cluster__clusternodeRegPid(cluster), [sym("cmd-unregister"), self(), name]);
-  const __xar_msg = recvTimeout(5000n); // recv-match
-  if (__xar_msg === null) {
-    return null;
-  } else {
-    const __xar_m = __xar_msg[1];
-    if ((isPair(__xar_m) && (head(__xar_m) === sym("unreg-ok")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
-      const nm = head(tail(__xar_m));
-      const ok = head(tail(tail(__xar_m)));
-      if (al_equal(nm, name)) {
-        return al_bool((!(ok === null)));
-      }
-    }
-    return null;
-  }
+  return acr_cluster__clusterRegRpc(cluster, [sym("cmd-unregister"), self(), name], [sym("unreg-ok"), nm, ok](_when, al_equal(nm, name), al_bool((!(ok === null)))), null);
 }
 
 /** Return the list of currently connected live cluster node IDs (including this node). */
 /** @param {AcrCluster__ClusterNode} cluster @caps !actors @returns {readonly bigint[]} */
 function acr_cluster__clusterNodes(cluster) {
-  acr_cluster__sendWire(acr_cluster__clusternodeRegPid(cluster), [sym("cmd-nodes"), self()]);
-  const __xar_msg = recvTimeout(5000n); // recv-match
-  if (__xar_msg === null) {
-    return [acr_cluster__clusternodeNodeId(cluster)];
-  } else {
-    const __xar_m = __xar_msg[1];
-    if ((isPair(__xar_m) && (head(__xar_m) === sym("nodes-reply")) && (isPair(tail(__xar_m)) && true && (tail(tail(__xar_m)) === null)))) {
-      const ns = head(tail(__xar_m));
-      return ns;
-    }
-    return null;
-  }
+  return acr_cluster__clusterRegRpc(cluster, [sym("cmd-nodes"), self()], [sym("nodes-reply"), ns](ns), [acr_cluster__clusternodeNodeId(cluster)]);
 }
 
 /** Cleanly stop the local cluster registry actor and cancel its active remote monitors. */
 /** @param {AcrCluster__ClusterNode} cluster @caps !actors @returns {boolean} */
 function acr_cluster__clusterStop(cluster) {
-  acr_cluster__sendWire(acr_cluster__clusternodeRegPid(cluster), [sym("cmd-stop"), self()]);
-  const __xar_msg = recvTimeout(5000n); // recv-match
-  if (__xar_msg === null) {
-    return null;
-  } else {
-    const __xar_m = __xar_msg[1];
-    if ((isPair(__xar_m) && (head(__xar_m) === sym("stopped")) && (isPair(tail(__xar_m)) && true && (tail(tail(__xar_m)) === null)))) {
-      const ok = head(tail(__xar_m));
-      return al_bool((!(ok === null)));
-    }
-    return null;
-  }
+  return acr_cluster__clusterRegRpc(cluster, [sym("cmd-stop"), self()], [sym("stopped"), ok](al_bool((!(ok === null)))), null);
 }
 
 /** Reverse the low four bytes for big-endian frame lengths using one word read or write. */
@@ -923,6 +853,12 @@ function acr_cluster__tlsReadFrame(conn, timeoutMs, cursor) {
   return acr_cluster__tlsFrameInBuffer(conn, acr_cluster__tlsFrameDeadline(timeoutMs), head(cursor), tail(cursor), 16n);
 }
 
+/** Close a TLS connection and yield nil on terminal frame or RPC failures. */
+// macro
+function acr_cluster__tlsCloseNil(conn) {
+  return [sym("progn"), [sym("tls/acr-tls-close"), conn], null];
+}
+
 /**
  * Write one length-prefixed frame ([u32-be len][payload], max 4 MiB) over TLS 1.3.
  * Packs header and payload into minimum TLS records so each frame avoids extra record crypto/syscalls.
@@ -933,8 +869,7 @@ function acr_cluster__tlsReadFrame(conn, timeoutMs, cursor) {
 function acr_cluster__tlsWriteFrame(conn, payload) {
   const plen = al_len(payload);
   if (((plen < 0n) || (plen > 4194304n))) {
-    tls.acrTlsClose(conn);
-    return null;
+    return acr_cluster__tlsCloseNil(conn);
   } else {
     return tls.acrTlsWrite(conn, (bytesU32(acr_cluster__tlsSwapU32(plen)) + payload));
   }
@@ -960,8 +895,7 @@ function acr_cluster__tlsConnLoop(conn, handler, cursor) {
       })
     );
     if ((!(vecp(hr) && al_eq(al_at(hr, 0n), sym("ok")) && stringp(al_at(hr, 1n))))) {
-      tls.acrTlsClose(conn1);
-      return null;
+      return acr_cluster__tlsCloseNil(conn1);
     } else {
       const resp = al_at(hr, 1n);
       const conn2 = acr_cluster__tlsWriteFrame(conn1, resp);
@@ -1348,16 +1282,14 @@ function acr_cluster__clusterTlsSend(conn, payload, timeoutMs) {
   } else {
     const fr = acr_cluster__tlsReadFrame(conn1, timeoutMs, cons("", 0n));
     if ((fr === null)) {
-      tls.acrTlsClose(conn1);
-      return null;
+      return acr_cluster__tlsCloseNil(conn1);
     } else {
       const data = tail(fr);
       const cursor = tail(data);
       if (al_equal(head(cursor), "")) {
         return cons(head(fr), head(data));
       } else {
-        tls.acrTlsClose(head(fr));
-        return null;
+        return acr_cluster__tlsCloseNil(head(fr));
       }
     }
   }

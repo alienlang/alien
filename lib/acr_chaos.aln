@@ -194,19 +194,34 @@
   (def sim-world-pending ((w SimWorld)) -> i64 (len (simworld-queue w)))
   ;; Return chronological immutable records.
   (def sim-world-trace ((w SimWorld)) -> SimTrace (reverse (simworld-trace-rev w)))
+  ;; Copy a named world with only the specified (:field expression) overrides.
+  (defmacro chaos-world-with (w &rest changes)
+    (let ((field (lambda (key keep)
+                   (let ((change (assoc key changes)))
+                     (if change (car (cdr change)) keep)))))
+      (list 'make-simworld
+        (field ':now-ms (list 'simworld-now-ms w))
+        (field ':step (list 'simworld-step w))
+        (field ':next-seq (list 'simworld-next-seq w))
+        (field ':rng (list 'simworld-rng w))
+        (field ':cfg (list 'simworld-cfg w))
+        (field ':queue (list 'simworld-queue w))
+        (field ':partitions (list 'simworld-partitions w))
+        (field ':crashed (list 'simworld-crashed w))
+        (field ':clock-skew (list 'simworld-clock-skew w))
+        (field ':trace-rev (list 'simworld-trace-rev w)))))
+
   ;; Record control faults and dispatches without advancing the dispatch step.
   (def- record ((w SimWorld) (kind sym) (a str) (b str) (payload str)) -> SimWorld
-    (make-SimWorld (simworld-now-ms w) (simworld-step w) (simworld-next-seq w) (simworld-rng w) (simworld-cfg w)
-      (simworld-queue w) (simworld-partitions w) (simworld-crashed w) (simworld-clock-skew w)
-      (cons (make-TraceEntry (simworld-step w) (simworld-now-ms w) kind a b payload) (simworld-trace-rev w))))
+    (chaos-world-with w
+      (:trace-rev (cons (make-TraceEntry (simworld-step w) (simworld-now-ms w) kind a b payload)
+                           (simworld-trace-rev w)))))
   ;; Replace network partitions while retaining every other world component.
   (def- set-parts ((w SimWorld) (parts (map str bool))) -> SimWorld
-    (make-SimWorld (simworld-now-ms w) (simworld-step w) (simworld-next-seq w) (simworld-rng w) (simworld-cfg w)
-      (simworld-queue w) parts (simworld-crashed w) (simworld-clock-skew w) (simworld-trace-rev w)))
+    (chaos-world-with w (:partitions parts)))
   ;; Set and trace local skew; it never changes the global scheduler's monotonic ordering.
   (def sim-world-set-skew ((w SimWorld) (node str) (skew i64)) -> SimWorld
-    (record (make-SimWorld (simworld-now-ms w) (simworld-step w) (simworld-next-seq w) (simworld-rng w) (simworld-cfg w)
-      (simworld-queue w) (simworld-partitions w) (simworld-crashed w) (put (simworld-clock-skew w) node skew) (simworld-trace-rev w))
+    (record (chaos-world-with w (:clock-skew (put (simworld-clock-skew w) node skew)))
       'skew node node (str skew)))
   ;; Local perceived time may be negative; positive overflow saturates at i64 max.
   (def sim-world-node-time ((w SimWorld) (node str)) -> i64
@@ -238,9 +253,10 @@
   (def- node-status ((w SimWorld) (node str) (down bool)) -> SimWorld
     (let* ((q (if down (purge-node-timers node (simworld-queue w) nil) (simworld-queue w)))
            (seq (simworld-next-seq w)) (kind (if down 'crash 'restart)))
-      (record (make-SimWorld (simworld-now-ms w) (simworld-step w) (+ seq 1) (simworld-rng w) (simworld-cfg w)
-        (event-insert (make-SimEvent (sim-world-now w) seq kind node node "") q nil)
-        (simworld-partitions w) (put (simworld-crashed w) node down) (simworld-clock-skew w) (simworld-trace-rev w))
+      (record (chaos-world-with w
+                (:next-seq (+ seq 1))
+                (:queue (event-insert (make-SimEvent (sim-world-now w) seq kind node node "") q nil))
+                (:crashed (put (simworld-crashed w) node down)))
         kind node node "")))
   ;; Crash purges this node's timers; in-flight packets to other nodes retain their transport semantics.
   (def chaos-crash ((w SimWorld) (node str)) -> SimWorld (node-status w node t))
@@ -259,8 +275,7 @@
           (t (event-insert ev (cdr q) (cons (car q) acc)))))
   ;; Replace queue, RNG, and next sequence together after scheduling.
   (def- set-queue ((w SimWorld) (q (list SimEvent)) (rng ChaosRng) (seq i64)) -> SimWorld
-    (make-SimWorld (simworld-now-ms w) (simworld-step w) seq rng (simworld-cfg w) q
-      (simworld-partitions w) (simworld-crashed w) (simworld-clock-skew w) (simworld-trace-rev w)))
+    (chaos-world-with w (:next-seq seq) (:rng rng) (:queue q)))
   ;; Sample transport jitter; reorder extends a subset of deadlines by up to four jitter spans,
   ;; clamping span products and sums to 61-bit i64 max so extreme FaultConfigs never overflow.
   (def- sample-delay ((rng ChaosRng) (cfg FaultConfig)) -> (pair i64 ChaosRng)
@@ -275,11 +290,12 @@
                (extra (chaos-rng-range (cdr r) span extra-hi)))
           (cons (sat-add-nonneg (car p) (car extra)) (cdr extra)))
         (cons (car p) (cdr r)))))
-  ;; Enqueue a message at an absolute deadline with a fresh deterministic identity.
-  (def- enqueue-msg ((w SimWorld) (a str) (b str) (payload str) (delay i64) (rng ChaosRng)) -> SimWorld
-    (let ((seq (simworld-next-seq w)))
-      (set-queue w (event-insert (make-SimEvent (sat-add-nonneg (sim-world-now w) (if (< delay 0) 0 delay)) seq 'msg a b payload)
-        (simworld-queue w) nil) rng (+ seq 1))))
+  ;; Queue a transport message or timer with a clamped deadline and a fresh sequence number.
+  (def- enqueue-event ((w SimWorld) (kind sym) (a str) (b str) (payload str) (delay i64) (rng ChaosRng)) -> SimWorld
+    (let* ((seq (simworld-next-seq w))
+           (due (sat-add-nonneg (sim-world-now w) (if (< delay 0) 0 delay)))
+           (ev (make-SimEvent due seq kind a b payload)))
+      (set-queue w (event-insert ev (simworld-queue w) nil) rng (+ seq 1))))
   ;; Apply send-time faults and independently jitter duplicates; blocked sends are traced and consume no RNG draws.
   (def sim-world-send ((w SimWorld) (a str) (b str) (payload str)) -> SimWorld
     (if (or (chaos-is-crashed w a) (chaos-is-crashed w b) (chaos-is-partitioned w a b))
@@ -288,25 +304,23 @@
         (if (car drop)
           (record (set-queue w (simworld-queue w) (cdr drop) (simworld-next-seq w)) 'drop a b payload)
           (let* ((delay (sample-delay (cdr drop) cfg)) (dup (chaos-rng-prob (cdr delay) (faultconfig-dup-pct cfg)))
-                 (w1 (enqueue-msg w a b payload (car delay) (cdr dup))))
+                 (w1 (enqueue-event w 'msg a b payload (car delay) (cdr dup))))
             (if (car dup)
               (let ((d2 (sample-delay (cdr dup) cfg)))
-                (record (enqueue-msg w1 a b payload (car d2) (cdr d2)) 'dup a b payload))
+                (record (enqueue-event w1 'msg a b payload (car d2) (cdr d2)) 'dup a b payload))
               w1))))))
   ;; Node timers bypass partitions; attempts to schedule while crashed are dropped immediately.
   (def sim-world-schedule-timer ((w SimWorld) (delay i64) (node str) (payload str)) -> SimWorld
-    (if (chaos-is-crashed w node) (record w 'drop node node payload)
-      (let ((seq (simworld-next-seq w)))
-        (set-queue w (event-insert (make-SimEvent (sat-add-nonneg (sim-world-now w) (if (< delay 0) 0 delay)) seq 'timer node node payload)
-          (simworld-queue w) nil) (simworld-rng w) (+ seq 1)))))
+    (if (chaos-is-crashed w node)
+      (record w 'drop node node payload)
+      (enqueue-event w 'timer node node payload delay (simworld-rng w))))
   ;; Dispatch exactly one queue entry. nil means empty OR blocked; callers inspect pending count to continue.
   (def sim-world-step ((w SimWorld)) -> (pair (? SimEvent) SimWorld)
     (let ((q (simworld-queue w)))
       (if (null q) (cons nil w)
         (let* ((ev (car q)) (at-ms (simevent-deliver-ms ev)) (now (sim-world-now w))
-               (w1 (make-SimWorld (if (> at-ms now) at-ms now) (+ (simworld-step w) 1) (simworld-next-seq w)
-                 (simworld-rng w) (simworld-cfg w) (cdr q) (simworld-partitions w) (simworld-crashed w)
-                 (simworld-clock-skew w) (simworld-trace-rev w)))
+               (w1 (chaos-world-with w (:now-ms (if (> at-ms now) at-ms now))
+                     (:step (+ (simworld-step w) 1)) (:queue (cdr q))))
                (blocked (and (not (or (eq (simevent-kind ev) 'crash) (eq (simevent-kind ev) 'restart)))
                  (or (chaos-is-crashed w (simevent-dst ev))
                    (and (eq (simevent-kind ev) 'msg) (chaos-is-partitioned w (simevent-src ev) (simevent-dst ev)))))))
@@ -559,34 +573,30 @@
     (recv-match
       ((ChaosProxyAck r status) :when (and (fx= r ref) (eq status expected)) t)
       ((:after 5000) nil)))
+  ;; Send a live proxy control command and await its correlated status acknowledgement.
+  (defmacro chaos-proxy-ack-call (proxy command status &rest args)
+    (list 'let (list (list 'ref# (list 'fresh-ref)))
+      (list 'send proxy (cons command (append args '(ref# (self)))))
+      (list 'await-ack 'ref# status)))
+
   ;; Register or replace a typed target; correlates the reply with a fresh monotonic ref.
   (def chaos-proxy-register ((proxy ChaosProxyPid) (name str) (target ChaosNodePid)) -> bool (!io !actors)
-    (let ((ref (fresh-ref)))
-      (send proxy (ProxyRegister name target ref (self)))
-      (await-ack ref 'ok)))
+    (chaos-proxy-ack-call proxy ProxyRegister 'ok name target))
   ;; Submit an envelope; true reflects runtime send invocation, not proxy liveness or target receipt.
   (def chaos-proxy-send ((proxy ChaosProxyPid) (a str) (b str) (payload str)) -> bool !actors
     (send proxy (ProxySend a b payload)) t)
   ;; Acknowledge installation of a bidirectional live partition using a correlated ref.
   (def chaos-proxy-partition ((proxy ChaosProxyPid) (a str) (b str)) -> bool (!io !actors)
-    (let ((ref (fresh-ref)))
-      (send proxy (ProxyPartition a b ref (self)))
-      (await-ack ref 'ok)))
+    (chaos-proxy-ack-call proxy ProxyPartition 'ok a b))
   ;; Acknowledge installation of a one-way live partition (a -> b only) using a correlated ref.
   (def chaos-proxy-partition-oneway ((proxy ChaosProxyPid) (a str) (b str)) -> bool (!io !actors)
-    (let ((ref (fresh-ref)))
-      (send proxy (ProxyPartitionOneway a b ref (self)))
-      (await-ack ref 'ok)))
+    (chaos-proxy-ack-call proxy ProxyPartitionOneway 'ok a b))
   ;; Acknowledge healing both directed live links using a correlated ref.
   (def chaos-proxy-heal ((proxy ChaosProxyPid) (a str) (b str)) -> bool (!io !actors)
-    (let ((ref (fresh-ref)))
-      (send proxy (ProxyHeal a b ref (self)))
-      (await-ack ref 'ok)))
+    (chaos-proxy-ack-call proxy ProxyHeal 'ok a b))
   ;; Acknowledge healing a single directed live link (a -> b only) using a correlated ref.
   (def chaos-proxy-heal-oneway ((proxy ChaosProxyPid) (a str) (b str)) -> bool (!io !actors)
-    (let ((ref (fresh-ref)))
-      (send proxy (ProxyHealOneway a b ref (self)))
-      (await-ack ref 'ok)))
+    (chaos-proxy-ack-call proxy ProxyHealOneway 'ok a b))
   ;; Read current counters via correlated ref; negative counters signal a control timeout.
   (def chaos-proxy-stats ((proxy ChaosProxyPid)) -> ChaosProxyStats (!io !actors)
     (let ((ref (fresh-ref)))
@@ -596,6 +606,4 @@
         ((:after 5000) (make-ChaosProxyStats -1 -1 -1 -1 -1)))))
   ;; Stop drops outstanding delayed messages and acknowledges loop termination via correlated ref.
   (def chaos-proxy-stop ((proxy ChaosProxyPid)) -> bool (!io !actors)
-    (let ((ref (fresh-ref)))
-      (send proxy (ProxyStop ref (self)))
-      (await-ack ref 'stopped))))
+    (chaos-proxy-ack-call proxy ProxyStop 'stopped)))

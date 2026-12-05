@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 1072 fns, 0 structs | 35 effectful]
+// [Alien pure view (go) | 1090 fns, 0 structs | 35 effectful]
 // effects: pmap=2
 package alien
 
@@ -372,17 +372,7 @@ func xanLawFormValidP(f any) any {
 	return alAnd(
 		(xanProperListLen(f) == 5),
 		func() any {
-			return alAnd(
-				symbolp(alHead(alTail(f))),
-				func() any {
-					return alAnd(
-						(!(alHead(alTail(f)) == nil)),
-						func() any {
-							return alAnd((!(alEq(alHead(alTail(f)), true))), func() any { return xanAllSymbolsP(nth(2, f)) })
-						},
-					)
-				},
-			)
+			return alAnd(xanNameSymP(alHead(alTail(f))), func() any { return xanAllSymbolsP(nth(2, f)) })
 		},
 	)
 }
@@ -453,11 +443,6 @@ func xanStrStartsWithP(s string, pfx string) bool {
 // Return true if a literal byte substring is present.
 func xanStrContainsP(hay string, needle string) bool {
 	return (stringFind(hay, needle, 0) >= 0)
-}
-
-// Join fragments without allocating a second list for separators.
-func xanJoin(items XanStrList, sep string) string {
-	return stringJoin(items, sep)
 }
 
 // Escape quotes, backslashes, and control characters for --json diagnostic output.
@@ -750,6 +735,11 @@ func xanKnownPrimTypeP(sym any) any {
 	}
 }
 
+// Return true if x is a bindable name: a symbol other than nil and t.
+func xanNameSymP(x any) any {
+	return (symbolp(x) && (!(x == nil)) && (!(alEq(x, true))))
+}
+
 // Return true if a token is the '->' return-type separator symbol.
 func xanArrowSymP(x any) any {
 	return (symbolp(x) && alEqual(alStr(x), "->"))
@@ -786,42 +776,32 @@ func xanCapNameValidP(low any) any {
 // Recognize an effect variable (!e): '!' followed by a non-builtin-cap, non-pure, non-unique-base name.
 func xanEffVarP(x any) any {
 	return alAnd(
-		symbolp(x),
+		xanNameSymP(x),
 		func() any {
-			return alAnd(
-				(!(x == nil)),
-				func() any {
-					return alAnd(
-						(!(alEq(x, true))),
-						func() any {
-							return func() any {
-								raw := alStr(x)
+			return func() any {
+				raw := alStr(x)
+				return alAnd(
+					(alLen(raw) > 1),
+					func() any {
+						return alAnd(
+							(alAt(raw, 0) == 33),
+							func() any {
 								return alAnd(
-									(alLen(raw) > 1),
+									(!alTruthy(xanHasSlashP(raw))),
 									func() any {
-										return alAnd(
-											(alAt(raw, 0) == 33),
-											func() any {
-												return alAnd(
-													(!alTruthy(xanHasSlashP(raw))),
-													func() any {
-														return func() any {
-															low := stringDowncase(alSub(raw, 1, alLen(raw)))
-															return ((!(alEqual(low, "pure"))) &&
-																(!alTruthy(xanCapNameValidP(low))) &&
-																(!alTruthy(xanBangBaseP(low))))
-														}()
-													},
-												)
-											},
-										)
+										return func() any {
+											low := stringDowncase(alSub(raw, 1, alLen(raw)))
+											return ((!(alEqual(low, "pure"))) &&
+												(!alTruthy(xanCapNameValidP(low))) &&
+												(!alTruthy(xanBangBaseP(low))))
+										}()
 									},
 								)
-							}()
-						},
-					)
-				},
-			)
+							},
+						)
+					},
+				)
+			}()
 		},
 	)
 }
@@ -997,24 +977,6 @@ func xanNormFnEffList(xs any, acc any) any {
 	}
 }
 
-// Normalize a validated (fn ...) effect annotation to nil (pure) or a canonical sorted effect-name list.
-func xanNormFnEff(eff any) any {
-	if (eff == nil) {
-		return nil
-	} else if symbolp(eff) {
-		s := stringDowncase(alStr(eff))
-		if alEqual(s, "!pure") {
-			return nil
-		} else {
-			return []any{s}
-		}
-	} else if pairp(eff) {
-		return xanNormFnEffList(eff, nil)
-	} else {
-		return nil
-	}
-}
-
 // Recognize the ':when' guard keyword inside match clauses.
 func xanWhenKwP(x any) any {
 	return (symbolp(x) && alEqual(stringDowncase(alStr(x)), ":when"))
@@ -1043,44 +1005,14 @@ func xanSplitMatchClause(cl any) any {
 
 // Recognize all Alien special forms and top-level keywords that cannot be redefined or used as bare values.
 func xanSpecialHeadP(op any) any {
+	return alOr(xanPureSpecialP(op), func() any { return xanSpecialDeclHeadP(op) })
+}
+
+// Recognize the non-expression special heads: ->>, definition, declaration, module, and contract keywords.
+// local
+func xanSpecialDeclHeadP(op any) any {
 	__xar_case_k := op
 	switch __xar_case_k {
-	case alSym("quote"):
-		return true
-	case alSym("__xa_vec_lit"):
-		return true
-	case alSym("__xan_float"):
-		return true
-	case alSym("if"):
-		return true
-	case alSym("let"):
-		return true
-	case alSym("par-let"):
-		return true
-	case alSym("let*"):
-		return true
-	case alSym("mv-let"):
-		return true
-	case alSym("bind"):
-		return true
-	case alSym("values"):
-		return true
-	case alSym("progn"):
-		return true
-	case alSym("with-arena"):
-		return true
-	case alSym("and"):
-		return true
-	case alSym("or"):
-		return true
-	case alSym("cond"):
-		return true
-	case alSym("case"):
-		return true
-	case alSym("match"):
-		return true
-	case alSym("lambda"):
-		return true
 	case alSym("->>"):
 		return true
 	case alSym("def"):
@@ -1684,14 +1616,12 @@ func xanModHasFormsP(forms any) any {
 
 // Parse a plain or parameterized struct/data/type header into (name . type-params).
 func xanParseTypeHeader(hdr any) any {
-	if (symbolp(hdr) && (!(hdr == nil)) && (!(alEq(hdr, true)))) {
+	if alTruthy(xanNameSymP(hdr)) {
 		return alCons(hdr, nil)
 	} else if (pairp(hdr) &&
 		alTruthy(xanProperListP(hdr)) &&
 		(xanProperListLen(hdr) >= 2) &&
-		symbolp(alHead(hdr)) &&
-		(!(alHead(hdr) == nil)) &&
-		(!(alEq(alHead(hdr), true))) &&
+		alTruthy(xanNameSymP(alHead(hdr))) &&
 		alTruthy(xanAllSymbolsP(alTail(hdr)))) {
 		return hdr
 	} else {
@@ -1849,7 +1779,7 @@ func xanParseBindSpecsLoop(specs any, seen any, names any, hasT any, acc any, ct
 		return alCons(true, []any{reverse(names), reverse(acc), hasT})
 	} else {
 		s := alHead(specs)
-		if (symbolp(s) && (!(s == nil)) && (!(alEq(s, true))) && (!alTruthy(xanRestKwP(s)))) {
+		if (alTruthy(xanNameSymP(s)) && (!alTruthy(xanRestKwP(s)))) {
 			if alHas(seen, s) {
 				return alCons(nil, alCat("Duplicate binder '", alStr(s), "' in ", ctx))
 			} else {
@@ -1865,9 +1795,7 @@ func xanParseBindSpecsLoop(specs any, seen any, names any, hasT any, acc any, ct
 		} else if (pairp(s) &&
 			alTruthy(xanProperListP(s)) &&
 			(xanProperListLen(s) == 2) &&
-			symbolp(alHead(s)) &&
-			(!(alHead(s) == nil)) &&
-			(!(alEq(alHead(s), true))) &&
+			alTruthy(xanNameSymP(alHead(s))) &&
 			(!alTruthy(xanRestKwP(alHead(s))))) {
 			nm := alHead(s)
 			ty := alHead(alTail(s))
@@ -1904,7 +1832,7 @@ func xanParseLambdaRest(tail any, seen any, names any, hasT any, acc any, ctx an
 		return alCons(nil, alCat("Malformed &rest parameter in ", ctx, ": expected exactly one trailing parameter"))
 	} else {
 		p := alHead(tail)
-		if (symbolp(p) && (!(p == nil)) && (!(alEq(p, true))) && (!alTruthy(xanRestKwP(p)))) {
+		if (alTruthy(xanNameSymP(p)) && (!alTruthy(xanRestKwP(p)))) {
 			if alHas(seen, p) {
 				return alCons(nil, alCat("Duplicate lambda parameter '", alStr(p), "' in ", ctx))
 			} else {
@@ -1913,9 +1841,7 @@ func xanParseLambdaRest(tail any, seen any, names any, hasT any, acc any, ctx an
 		} else if (pairp(p) &&
 			alTruthy(xanProperListP(p)) &&
 			(xanProperListLen(p) == 2) &&
-			symbolp(alHead(p)) &&
-			(!(alHead(p) == nil)) &&
-			(!(alEq(alHead(p), true))) &&
+			alTruthy(xanNameSymP(alHead(p))) &&
 			(!alTruthy(xanRestKwP(alHead(p))))) {
 			nm := alHead(p)
 			ty := alHead(alTail(p))
@@ -1938,7 +1864,7 @@ func xanParseLambdaParamsLoop(ps any, seen any, names any, hasT any, acc any, ct
 		p := alHead(ps)
 		if alTruthy(xanRestKwP(p)) {
 			return xanParseLambdaRest(alTail(ps), seen, names, hasT, acc, ctx)
-		} else if (symbolp(p) && (!(p == nil)) && (!(alEq(p, true)))) {
+		} else if alTruthy(xanNameSymP(p)) {
 			if alHas(seen, p) {
 				return alCons(nil, alCat("Duplicate lambda parameter '", alStr(p), "' in ", ctx))
 			} else {
@@ -1954,9 +1880,7 @@ func xanParseLambdaParamsLoop(ps any, seen any, names any, hasT any, acc any, ct
 		} else if (pairp(p) &&
 			alTruthy(xanProperListP(p)) &&
 			(xanProperListLen(p) == 2) &&
-			symbolp(alHead(p)) &&
-			(!(alHead(p) == nil)) &&
-			(!(alEq(alHead(p), true))) &&
+			alTruthy(xanNameSymP(alHead(p))) &&
 			(!alTruthy(xanRestKwP(alHead(p))))) {
 			nm := alHead(p)
 			ty := alHead(alTail(p))
@@ -2582,7 +2506,7 @@ func xanModRwExprList(xs any, curMod any, ldefs any, ltyps any, impenv any, mods
 
 // Parse a let/let*/par-let binding LHS as either a bare symbol or a typed `(sym type)` pair, rejecting `&rest`.
 func xanLetLhsParts(lhs any) any {
-	if (symbolp(lhs) && (!(lhs == nil)) && (!(alEq(lhs, true))) && (!alTruthy(xanRestKwP(lhs)))) {
+	if (alTruthy(xanNameSymP(lhs)) && (!alTruthy(xanRestKwP(lhs)))) {
 		return alCons(lhs, nil)
 	} else if (pairp(lhs) &&
 		(xanProperListLen(lhs) == 2) &&
@@ -2743,22 +2667,6 @@ func xanFindLastDunderLoop(s any, i any, n any, last any) any {
 		return xanFindLastDunderLoop(s, alWrap((i + 2)), n, i)
 	} else {
 		return xanFindLastDunderLoop(s, alWrap((i + 1)), n, last)
-	}
-}
-
-// Check whether a flattened mod__variant string names a nullary ADT constructor.
-func xanModIsNullaryQualP(qstr any, mods any) any {
-	du := xanFindLastDunderLoop(qstr, 0, alLen(qstr), -1)
-	if (du < 0) {
-		return nil
-	} else {
-		mn := alSub(qstr, 0, du)
-		vn := alSub(qstr, alWrap((du + 2)), alLen(qstr))
-		if alHas(mods, mn) {
-			return alEq(alGet(alAt(alGet(mods, mn), 3), vn), alSym("nullary"))
-		} else {
-			return nil
-		}
 	}
 }
 
@@ -3088,7 +2996,7 @@ func xanModRwParams(ps any, curMod any, ldefs any, ltyps any, impenv any, mods a
 				return alCons(nil, "Module error: malformed &rest parameter")
 			} else {
 				rp := alHead(alTail(ps))
-				if (symbolp(rp) && (!(rp == nil)) && (!(alEq(rp, true))) && (!alTruthy(xanRestKwP(rp)))) {
+				if (alTruthy(xanNameSymP(rp)) && (!alTruthy(xanRestKwP(rp)))) {
 					return alCons(true, alCons(reverse(alCons(rp, alCons(p, acc))), alPut(bnd, rp, true)))
 				} else if (pairp(rp) &&
 					(xanProperListLen(rp) == 2) &&
@@ -3308,18 +3216,6 @@ func xanModIsTypeHeadP(sym any, curMod any, ltyps any, impenv any, mods any) any
 	}
 }
 
-// Check whether a flattened mod__type string names a declared module type.
-func xanModIsTypeQualP(qstr any, mods any) any {
-	du := xanFindLastDunderLoop(qstr, 0, alLen(qstr), -1)
-	if (du < 0) {
-		return nil
-	} else {
-		mn := alSub(qstr, 0, du)
-		tn := alSub(qstr, alWrap((du + 2)), alLen(qstr))
-		return (alHas(mods, mn) && alHas(alAt(alGet(mods, mn), 2), tn))
-	}
-}
-
 // Explicit-stack walk checking whether an expression contains an unquoted value reference to 'result',
 // skipping declared type heads like (Result i64 str) so ADT/type names named Result are not confused with 'result'.
 func xanRetMentionsResultLoop(stk any, curMod any, ltyps any, impenv any, mods any) any {
@@ -3533,6 +3429,17 @@ func xanModRwClausesAndBody(rest any, curMod any, ldefs any, ltyps any, impenv a
 	}
 }
 
+// Qualify a type/struct/data header name into the current module, keeping its type parameters.
+// local
+func xanModQualTypeHdr(tn any, tps any, curMod any) any {
+	ntn := func() any { if (curMod == nil) { return tn }; return xanModQualSym(curMod, stringDowncase(alStr(tn))) }()
+	if (tps == nil) {
+		return ntn
+	} else {
+		return alCons(ntn, tps)
+	}
+}
+
 // Flatten one top-level or module-body declaration (def, struct, data, law) into qualified top-level form.
 func xanModRwForm(f any, curMod any, ldefs any, ltyps any, impenv any, mods any) any {
 	if ((!pairp(f)) || (!alTruthy(xanProperListP(f))) || (!symbolp(alHead(f)))) {
@@ -3600,9 +3507,8 @@ func xanModRwForm(f any, curMod any, ldefs any, ltyps any, impenv any, mods any)
 				return alCons(nil, "Module error: malformed type alias")
 			} else {
 				tn := alHead(hdr)
-				ntn := func() any { if (curMod == nil) { return tn }; return xanModQualSym(curMod, stringDowncase(alStr(tn))) }()
 				tps := alTail(hdr)
-				nhdr := func() any { if (tps == nil) { return ntn }; return alCons(ntn, tps) }()
+				nhdr := xanModQualTypeHdr(tn, tps, curMod)
 				tpSet := xanModBindSyms(tps, map[any]any{})
 				return xanLetOk(
 					(_tchk(xanValidateTparams(tps, alCat("type ", alStr(tn)))))(tr(xanModRwType(nth(2, f), curMod, ltyps, impenv, mods, tpSet))),
@@ -3615,9 +3521,8 @@ func xanModRwForm(f any, curMod any, ldefs any, ltyps any, impenv any, mods any)
 				return alCons(nil, "Module error: malformed struct")
 			} else {
 				tn := alHead(hdr)
-				ntn := func() any { if (curMod == nil) { return tn }; return xanModQualSym(curMod, stringDowncase(alStr(tn))) }()
 				tps := alTail(hdr)
-				nhdr := func() any { if (tps == nil) { return ntn }; return alCons(ntn, tps) }()
+				nhdr := xanModQualTypeHdr(tn, tps, curMod)
 				tpSet := xanModBindSyms(tps, map[any]any{})
 				return xanLetOk(
 					(_tchk(xanValidateTparams(tps, alCat("struct ", alStr(tn)))))(fr(xanModRwStructFields(alTail(alTail(f)), curMod, ltyps, impenv, mods, tpSet, nil))),
@@ -3630,9 +3535,8 @@ func xanModRwForm(f any, curMod any, ldefs any, ltyps any, impenv any, mods any)
 				return alCons(nil, "Module error: malformed data")
 			} else {
 				tn := alHead(hdr)
-				ntn := func() any { if (curMod == nil) { return tn }; return xanModQualSym(curMod, stringDowncase(alStr(tn))) }()
 				tps := alTail(hdr)
-				nhdr := func() any { if (tps == nil) { return ntn }; return alCons(ntn, tps) }()
+				nhdr := xanModQualTypeHdr(tn, tps, curMod)
 				tpSet := xanModBindSyms(tps, map[any]any{})
 				return xanLetOk(
 					(_tchk(xanValidateTparams(tps, alCat("data ", alStr(tn)))))(vr(xanModRwDataVars(alTail(alTail(f)), curMod, ltyps, impenv, mods, tpSet, nil))),
@@ -3981,10 +3885,7 @@ func xanThreadApplyStep(st any, tsym any) any {
 		}
 	} else if (pairp(st) && alTruthy(xanProperListP(st))) {
 		shd := alHead(st)
-		if (symbolp(shd) &&
-			(!(shd == nil)) &&
-			(!(alEq(shd, true))) &&
-			(!alTruthy(xanThreadBadHeadP(stringDowncase(alStr(shd)))))) {
+		if (alTruthy(xanNameSymP(shd)) && (!alTruthy(xanThreadBadHeadP(stringDowncase(alStr(shd)))))) {
 			return alCons(true, xanAppendFast(st, []any{tsym}))
 		} else {
 			return xanErrCat("Invalid ->> step: ", formatSexp(st))
@@ -4784,13 +4685,17 @@ func xanTypeExprPIn(expr any, tmap any, tparams any, epSet any, intarg any, allo
 		bs := xanUnbangTypeStr(hd)
 		n := xanProperListLen(args)
 		if (alTruthy(allowNom) && alEq(hd, alSym("__xan_nom"))) {
-			return ((n == 1) &&
-				symbolp(alHead(args)) &&
-				(!(alHead(args) == nil)) &&
-				(!(alEq(alHead(args), true))) &&
-				(!(tmap == nil)) &&
-				alHas(tmap, alHead(args)) &&
-				(xanTmapArity(tmap, alHead(args)) == 0))
+			return alAnd(
+				(n == 1),
+				func() any {
+					return alAnd(
+						xanNameSymP(alHead(args)),
+						func() any {
+							return ((!(tmap == nil)) && alHas(tmap, alHead(args)) && (xanTmapArity(tmap, alHead(args)) == 0))
+						},
+					)
+				},
+			)
 		} else if alTruthy(xanSymBangP(hd)) {
 			if (!(intarg == nil)) {
 				return nil
@@ -4872,14 +4777,20 @@ func xanTypeExprPIn(expr any, tmap any, tparams any, epSet any, intarg any, allo
 				},
 			)
 		} else if alEqual(s, "struct") {
-			return ((n == 1) &&
-				symbolp(alHead(args)) &&
-				(!(alHead(args) == nil)) &&
-				(!(alEq(alHead(args), true))) &&
-				(!alTruthy(xanSymBangP(alHead(args)))) &&
-				(!(tmap == nil)) &&
-				alHas(tmap, alHead(args)) &&
-				(xanTmapArity(tmap, alHead(args)) == 0))
+			return alAnd(
+				(n == 1),
+				func() any {
+					return alAnd(
+						xanNameSymP(alHead(args)),
+						func() any {
+							return ((!alTruthy(xanSymBangP(alHead(args)))) &&
+								(!(tmap == nil)) &&
+								alHas(tmap, alHead(args)) &&
+								(xanTmapArity(tmap, alHead(args)) == 0))
+						},
+					)
+				},
+			)
 		} else if alEqual(s, "fn") {
 			return alAnd(
 				((n == 2) || (n == 3)),
@@ -5058,22 +4969,12 @@ func xanTypeKindIn(expr any, smap any, dmap any, tpBind any, intarg any) any {
 				return nil
 			} else {
 				s := xanUnbangTypeStr(expr)
-				if alEqual(s, "i64-vec") {
-					return alSym("i64vec")
-				} else if alEqual(s, "i32-vec") {
-					return alSym("i32vec")
-				} else if alEqual(s, "u8-vec") {
-					return alSym("u8vec")
-				} else if alEqual(s, "f32-vec") {
-					return alSym("f32vec")
-				} else if alEqual(s, "f64-vec") {
-					return alSym("f64vec")
-				} else if alEqual(s, "vec") {
+				if alEqual(s, "vec") {
 					return alSym("vec")
 				} else if alEqual(s, "map") {
 					return alSym("map")
 				} else {
-					return nil
+					return xanPackedVecKind(s)
 				}
 			}
 		} else {
@@ -5762,6 +5663,21 @@ func xanKindGuardCompatP(actual any, expected any, allowBool any) any {
 	}
 }
 
+// Reject a reserved or already-declared struct/data/type name (case-insensitively), then validate its type parameters.
+// local
+func xanCheckTypeDecl(tn any, tps any, tlow any, tmap any, seenLow any, ctx any) any {
+	if (alTruthy(xanSymBangP(tn)) ||
+		alTruthy(xanHasSlashP(alStr(tn))) ||
+		alTruthy(xanReservedOpP(tn)) ||
+		alTruthy(xanBuiltinTypeNameP(tlow))) {
+		return alCons(nil, alCat("Cannot redefine reserved type/op '", alStr(tn), "'"))
+	} else if (alHas(tmap, tn) || alHas(seenLow, tlow)) {
+		return alCons(nil, alCat("Duplicate type declaration '", alStr(tn), "'"))
+	} else {
+		return xanValidateTparams(tps, ctx)
+	}
+}
+
 // First pass: collect type arities (tmap: sym -> arity) and raw type aliases (amap: sym -> (vec tparams target)),
 // rejecting case-insensitive duplicate type names across struct, data, and type declarations.
 func xanCollectTypeArities(forms any, tmap any, amap any, anames any, seenLow any) any {
@@ -5782,26 +5698,16 @@ func xanCollectTypeArities(forms any, tmap any, amap any, anames any, seenLow an
 						tn := alHead(hdr)
 						tps := alTail(hdr)
 						tlow := stringDowncase(alStr(tn))
-						ar := xanTmapEntry(tps)
-						if (alTruthy(xanSymBangP(tn)) ||
-							alTruthy(xanHasSlashP(alStr(tn))) ||
-							alTruthy(xanReservedOpP(tn)) ||
-							alTruthy(xanBuiltinTypeNameP(tlow))) {
-							return alCons(nil, alCat("Cannot redefine reserved type/op '", alStr(tn), "'"))
-						} else if (alHas(tmap, tn) || alHas(seenLow, tlow)) {
-							return alCons(nil, alCat("Duplicate type declaration '", alStr(tn), "'"))
-						} else {
-							return xanLetOk(
-								(_tc(xanValidateTparams(tps, alCat(alStr(hd), " ", alStr(tn)))))(),
-								xanCollectTypeArities(
-									alTail(forms),
-									alPut(tmap, tn, ar),
-									amap,
-									anames,
-									alPut(seenLow, tlow, true),
-								),
-							)
-						}
+						return xanLetOk(
+							(_tc(xanCheckTypeDecl(tn, tps, tlow, tmap, seenLow, alCat(alStr(hd), " ", alStr(tn)))))(),
+							xanCollectTypeArities(
+								alTail(forms),
+								alPut(tmap, tn, xanTmapEntry(tps)),
+								amap,
+								anames,
+								alPut(seenLow, tlow, true),
+							),
+						)
 					}
 				}
 			} else if alEq(hd, alSym("type")) {
@@ -5815,26 +5721,16 @@ func xanCollectTypeArities(forms any, tmap any, amap any, anames any, seenLow an
 						tn := alHead(hdr)
 						tps := alTail(hdr)
 						tlow := stringDowncase(alStr(tn))
-						ar := xanTmapEntry(tps)
-						if (alTruthy(xanSymBangP(tn)) ||
-							alTruthy(xanHasSlashP(alStr(tn))) ||
-							alTruthy(xanReservedOpP(tn)) ||
-							alTruthy(xanBuiltinTypeNameP(tlow))) {
-							return alCons(nil, alCat("Cannot redefine reserved type/op '", alStr(tn), "'"))
-						} else if (alHas(tmap, tn) || alHas(seenLow, tlow)) {
-							return alCons(nil, alCat("Duplicate type declaration '", alStr(tn), "'"))
-						} else {
-							return xanLetOk(
-								(_tc(xanValidateTparams(tps, alCat("type ", alStr(tn)))))(),
-								xanCollectTypeArities(
-									alTail(forms),
-									alPut(tmap, tn, ar),
-									alPut(amap, tn, []any{tps, nth(2, f)}),
-									alCons(tn, anames),
-									alPut(seenLow, tlow, true),
-								),
-							)
-						}
+						return xanLetOk(
+							(_tc(xanCheckTypeDecl(tn, tps, tlow, tmap, seenLow, alCat("type ", alStr(tn)))))(),
+							xanCollectTypeArities(
+								alTail(forms),
+								alPut(tmap, tn, xanTmapEntry(tps)),
+								alPut(amap, tn, []any{tps, nth(2, f)}),
+								alCons(tn, anames),
+								alPut(seenLow, tlow, true),
+							),
+						)
 					}
 				}
 			} else {
@@ -5956,6 +5852,43 @@ func xanNormTypeExprList(xs any, tmap any, amap any, tpSet any, visiting any, no
 	}
 }
 
+// Expand a nullary use of a normalized alias record (vec tparams target), rejecting a missing type argument list.
+// local
+func xanAliasNullary(an any, narec any) any {
+	atps := alAt(narec, 0)
+	if (!(atps == nil)) {
+		return alCons(nil, alCat("Type alias '", alStr(an), "' expects ", alStr(xanProperListLen(atps)), " type argument(s)"))
+	} else {
+		return alCons(true, alAt(narec, 1))
+	}
+}
+
+// Instantiate a normalized parameterized alias record with expanded arguments, enforcing arity and the size cap.
+// local
+func xanAliasInstantiate(an any, narec any, expArgs any) any {
+	atps := alAt(narec, 0)
+	if (!(xanProperListLen(expArgs) == xanProperListLen(atps))) {
+		return alCons(nil, alCat("Type alias '", alStr(an), "' arity mismatch"))
+	} else {
+		inst := xanSubstType(alAt(narec, 1), xanBindTparams(atps, expArgs, map[any]any{}))
+		if (!alTruthy(xanTypeSizeOkP(inst))) {
+			return alCons(nil, alCat("Type alias expansion size limit exceeded for '", alStr(an), "'"))
+		} else {
+			return alCons(true, inst)
+		}
+	}
+}
+
+// Unwrap a (__xan_nom T) nominal marker to T so (struct T) names the struct itself; other types pass through.
+// local
+func xanStripNom(ty any) any {
+	if (pairp(ty) && (xanProperListLen(ty) == 2) && alEq(alHead(ty), alSym("__xan_nom"))) {
+		return alHead(alTail(ty))
+	} else {
+		return ty
+	}
+}
+
 // Expand all type alias references within a type expression while detecting alias cycles via DFS,
 // wrapping 0-arity nominal struct/data references in (__xan_nom S) so outer type parameters never capture them.
 func xanNormTypeExpr(ty any, tmap any, amap any, tpSet any, visiting any, normMap any) any {
@@ -5964,17 +5897,8 @@ func xanNormTypeExpr(ty any, tmap any, amap any, tpSet any, visiting any, normMa
 			return alCons(true, alCons(ty, normMap))
 		} else if alHas(amap, ty) {
 			return xanLetOk(
-				(nm1(xanNormOneAlias(ty, tmap, amap, visiting, normMap)))(),
-				func() any {
-					narec := alGet(nm1, ty)
-					atps := alAt(narec, 0)
-					anorm := alAt(narec, 1)
-					if (!(atps == nil)) {
-						return alCons(nil, alCat("Type alias '", alStr(ty), "' expects ", alStr(xanProperListLen(atps)), " type argument(s)"))
-					} else {
-						return alCons(true, alCons(anorm, nm1))
-					}
-				}(),
+				(nm1(xanNormOneAlias(ty, tmap, amap, visiting, normMap)))(anorm(xanAliasNullary(ty, alGet(nm1, ty)))),
+				alCons(true, alCons(anorm, nm1)),
 			)
 		} else if ((!(tmap == nil)) && alHas(tmap, ty) && (xanTmapArity(tmap, ty) == 0)) {
 			return alCons(true, alCons([]any{alSym("__xan_nom"), ty}, normMap))
@@ -6004,32 +5928,15 @@ func xanNormTypeExpr(ty any, tmap any, amap any, tpSet any, visiting any, normMa
 		} else if (alEqual(hs, "struct") && (n == 2) && symbolp(alHead(args))) {
 			return xanLetOk(
 				(sr(xanNormTypeExpr(alHead(args), tmap, amap, nil, visiting, normMap)))(),
-				func() any {
-					sraw := alHead(sr)
-					sarg := func() any { if (pairp(sraw) && (xanProperListLen(sraw) == 2) && alEq(alHead(sraw), alSym("__xan_nom"))) { return alHead(alTail(sraw)) }; return sraw }()
-					return alCons(true, alCons([]any{alSym("struct"), sarg}, alTail(sr)))
-				}(),
+				alCons(true, alCons([]any{alSym("struct"), xanStripNom(alHead(sr))}, alTail(sr))),
 			)
 		} else if alHas(amap, hd) {
 			return xanLetOk(
-				(nm1(xanNormOneAlias(hd, tmap, amap, visiting, normMap)))(ar(xanNormTypeExprList(args, tmap, amap, tpSet, visiting, nm1, nil))),
-				func() any {
-					expArgs := alHead(ar)
-					nm2 := alTail(ar)
-					narec := alGet(nm2, hd)
-					atps := alAt(narec, 0)
-					anorm := alAt(narec, 1)
-					if (!(xanProperListLen(expArgs) == xanProperListLen(atps))) {
-						return alCons(nil, alCat("Type alias '", alStr(hd), "' arity mismatch"))
-					} else {
-						inst := xanSubstType(anorm, xanBindTparams(atps, expArgs, map[any]any{}))
-						if (!alTruthy(xanTypeSizeOkP(inst))) {
-							return alCons(nil, alCat("Type alias expansion size limit exceeded for '", alStr(hd), "'"))
-						} else {
-							return alCons(true, alCons(inst, nm2))
-						}
-					}
-				}(),
+				(nm1(xanNormOneAlias(hd, tmap, amap, visiting, normMap)))(
+					ar(xanNormTypeExprList(args, tmap, amap, tpSet, visiting, nm1, nil)),
+					inst(xanAliasInstantiate(hd, alGet(alTail(ar), hd), alHead(ar))),
+				),
+				alCons(true, alCons(inst, alTail(ar))),
 			)
 		} else {
 			return xanLetOk(
@@ -6130,14 +6037,7 @@ func xanExpandType(ty any, normAmap any, tpSet any) any {
 		if ((!(tpSet == nil)) && alHas(tpSet, ty)) {
 			return alCons(true, ty)
 		} else if alHas(normAmap, ty) {
-			narec := alGet(normAmap, ty)
-			atps := alAt(narec, 0)
-			anorm := alAt(narec, 1)
-			if (!(atps == nil)) {
-				return alCons(nil, alCat("Type alias '", alStr(ty), "' expects ", alStr(xanProperListLen(atps)), " type argument(s)"))
-			} else {
-				return alCons(true, anorm)
-			}
+			return xanAliasNullary(ty, alGet(normAmap, ty))
 		} else {
 			return alCons(true, ty)
 		}
@@ -6166,29 +6066,12 @@ func xanExpandType(ty any, normAmap any, tpSet any) any {
 		} else if (alEqual(hs, "struct") && (n == 2) && symbolp(alHead(args))) {
 			return xanLetOk(
 				(sr(xanExpandType(alHead(args), normAmap, nil)))(),
-				func() any {
-					sarg := func() any { if (pairp(sr) && (xanProperListLen(sr) == 2) && alEq(alHead(sr), alSym("__xan_nom"))) { return alHead(alTail(sr)) }; return sr }()
-					return alCons(true, []any{alSym("struct"), sarg})
-				}(),
+				alCons(true, []any{alSym("struct"), xanStripNom(sr)}),
 			)
 		} else if alHas(normAmap, hd) {
 			return xanLetOk(
 				(expArgs(xanExpandTypeList(args, normAmap, tpSet, nil)))(),
-				func() any {
-					narec := alGet(normAmap, hd)
-					atps := alAt(narec, 0)
-					anorm := alAt(narec, 1)
-					if (!(xanProperListLen(expArgs) == xanProperListLen(atps))) {
-						return alCons(nil, alCat("Type alias '", alStr(hd), "' arity mismatch"))
-					} else {
-						inst := xanSubstType(anorm, xanBindTparams(atps, expArgs, map[any]any{}))
-						if (!alTruthy(xanTypeSizeOkP(inst))) {
-							return alCons(nil, alCat("Type alias expansion size limit exceeded for '", alStr(hd), "'"))
-						} else {
-							return alCons(true, inst)
-						}
-					}
-				}(),
+				xanAliasInstantiate(hd, alGet(normAmap, hd), expArgs),
 			)
 		} else {
 			return xanLetOk(
@@ -6305,6 +6188,18 @@ func xanTylenPosOkP(ty any, allowTop any) any {
 	}
 }
 
+// Admit an expanded type only if every length index is on a modelled base and sits where the caller discharges it.
+// local
+func xanCheckTylenExp(exp any, ctx any, allowLen any) any {
+	if (!alTruthy(xanTylenModelledOkP(exp))) {
+		return alCons(nil, alCat("Unmodelled float-lane length index in ", ctx, ": ", alStr(exp)))
+	} else if (!(alTruthy(xanTylenPosOkP(exp, allowLen)))) {
+		return alCons(nil, alCat("Unchecked vector length index in ", ctx, ": ", alStr(exp)))
+	} else {
+		return alCons(true, exp)
+	}
+}
+
 // Validate a raw value-position type expression (forbidding top-level (values ...)), expand aliases, and re-validate,
 // admitting a top-level length index only where the caller discharges it.
 func xanResolveTypeExprIn(ty any, tmap any, normAmap any, tpSet any, epSet any, ctx any, allowLen any) any {
@@ -6313,17 +6208,7 @@ func xanResolveTypeExprIn(ty any, tmap any, normAmap any, tpSet any, epSet any, 
 	} else {
 		return xanLetOk(
 			(exp(xanExpandType(ty, normAmap, tpSet)))(),
-			func() any {
-				if (!(alTruthy(xanTypeExprExpandedP(exp, tmap, tpSet, epSet, nil)))) {
-					return alCons(nil, alCat("Invalid expanded type in ", ctx, ": ", alStr(exp)))
-				} else if (!alTruthy(xanTylenModelledOkP(exp))) {
-					return alCons(nil, alCat("Unmodelled float-lane length index in ", ctx, ": ", alStr(exp)))
-				} else if (!(alTruthy(xanTylenPosOkP(exp, allowLen)))) {
-					return alCons(nil, alCat("Unchecked vector length index in ", ctx, ": ", alStr(exp)))
-				} else {
-					return alCons(true, exp)
-				}
-			}(),
+			func() any { if (!(alTruthy(xanTypeExprExpandedP(exp, tmap, tpSet, epSet, nil)))) { return alCons(nil, alCat("Invalid expanded type in ", ctx, ": ", alStr(exp))) }; return xanCheckTylenExp(exp, ctx, allowLen) }(),
 		)
 	}
 }
@@ -6346,17 +6231,7 @@ func xanResolveRetTypeExprIn(ty any, tmap any, normAmap any, tpSet any, epSet an
 	} else {
 		return xanLetOk(
 			(exp(xanExpandType(ty, normAmap, tpSet)))(),
-			func() any {
-				if (!(alTruthy(xanTypeExprExpandedP(exp, tmap, tpSet, epSet, true)))) {
-					return alCons(nil, alCat("Invalid expanded return type in ", ctx, ": ", alStr(exp)))
-				} else if (!alTruthy(xanTylenModelledOkP(exp))) {
-					return alCons(nil, alCat("Unmodelled float-lane length index in ", ctx, ": ", alStr(exp)))
-				} else if (!(alTruthy(xanTylenPosOkP(exp, allowLen)))) {
-					return alCons(nil, alCat("Unchecked vector length index in ", ctx, ": ", alStr(exp)))
-				} else {
-					return alCons(true, exp)
-				}
-			}(),
+			func() any { if (!(alTruthy(xanTypeExprExpandedP(exp, tmap, tpSet, epSet, true)))) { return alCons(nil, alCat("Invalid expanded return type in ", ctx, ": ", alStr(exp))) }; return xanCheckTylenExp(exp, ctx, allowLen) }(),
 		)
 	}
 }
@@ -6393,11 +6268,7 @@ func xanParseFieldSpecs(fs any, tmap any, normAmap any, tpSet any, ctx any, seen
 		return alCons(true, reverse(acc))
 	} else {
 		f := alHead(fs)
-		if (!(pairp(f) &&
-			(xanProperListLen(f) == 2) &&
-			symbolp(alHead(f)) &&
-			(!(alHead(f) == nil)) &&
-			(!(alEq(alHead(f), true))))) {
+		if (!(pairp(f) && (xanProperListLen(f) == 2) && alTruthy(xanNameSymP(alHead(f))))) {
 			return xanErrCat("Malformed field spec in ", ctx)
 		} else {
 			fnm := alHead(f)
@@ -6428,7 +6299,7 @@ func xanParseDataVariants(dname any, vs any, tmap any, normAmap any, tpSet any, 
 		return alCons(true, alCons(reverse(acc), vmap))
 	} else {
 		v := alHead(vs)
-		if (symbolp(v) && (!(v == nil)) && (!(alEq(v, true)))) {
+		if alTruthy(xanNameSymP(v)) {
 			if alTruthy(xanReservedOpP(v)) {
 				return alCons(nil, alCat("Data variant cannot shadow builtin '", alStr(v), "'"))
 			} else if alHas(vmap, v) {
@@ -6596,9 +6467,7 @@ func xanParseRestParam(tail any, tmap any, normAmap any, tpSet any, epSet any, c
 			}
 		} else if (pairp(p) &&
 			((xanProperListLen(p) == 2) || (xanProperListLen(p) == 3)) &&
-			symbolp(alHead(p)) &&
-			(!(alHead(p) == nil)) &&
-			(!(alEq(alHead(p), true))) &&
+			alTruthy(xanNameSymP(alHead(p))) &&
 			(!alTruthy(xanRestKwP(alHead(p))))) {
 			pn := alHead(p)
 			pt := alHead(alTail(p))
@@ -6656,9 +6525,7 @@ func xanParseParams(ps any, tmap any, normAmap any, tpSet any, epSet any, ctx an
 			}
 		} else if (pairp(p) &&
 			((xanProperListLen(p) == 2) || (xanProperListLen(p) == 3)) &&
-			symbolp(alHead(p)) &&
-			(!(alHead(p) == nil)) &&
-			(!(alEq(alHead(p), true))) &&
+			alTruthy(xanNameSymP(alHead(p))) &&
 			(!alTruthy(xanRestKwP(alHead(p))))) {
 			pn := alHead(p)
 			pt := alHead(alTail(p))
@@ -7639,7 +7506,7 @@ func xanPatCheckOrAlts(alts any, vmap any, smap any, outerSeen any, ctx any, ref
 func xanPatIrrefutableP(pat any, vmap any) any {
 	if alEq(pat, alSym("_")) {
 		return true
-	} else if (symbolp(pat) && (!(pat == nil)) && (!(alEq(pat, true)))) {
+	} else if alTruthy(xanNameSymP(pat)) {
 		return (!(alHas(vmap, pat) && (alAt(alGet(vmap, pat), 2) == nil)))
 	} else {
 		return nil
@@ -8261,6 +8128,39 @@ func xanAuditRestSpec(hasRest any, rsp any, tctx any, ctx any) any {
 	}
 }
 
+// Split a lambda and audit its parameter, &rest, and return annotations (no unique '!' return), yielding the split vec.
+// local
+func xanAuditLambdaSig(expr any, tctx any, ctx any) any {
+	return xanLetOk(
+		(lv(xanSplitLambda(expr, ctx)))(
+			_pt(xanAuditTypedSpecs(alAt(lv, 1), tctx, "lambda parameter", ctx)),
+			_rst(xanAuditRestSpec(alAt(lv, 6), alAt(lv, 7), tctx, ctx)),
+			_rt(
+				func() any {
+					if alTruthy(alAt(lv, 3)) {
+						return xanLetOk(
+							(rexp(
+								xanResolveRetTypeExpr(
+									alAt(lv, 4),
+									alAt(tctx, 0),
+									alAt(tctx, 1),
+									alAt(tctx, 2),
+									alAt(tctx, 3),
+									alCat("lambda return type in ", ctx),
+								),
+							))(),
+							func() any { if alTruthy(xanTypeIsUniqueP(rexp)) { return alCons(nil, alCat("Unique '!' type is forbidden in lambda return type in ", ctx, ": ", alStr(rexp))) }; return alCons(true, rexp) }(),
+						)
+					} else {
+						return alCons(true, nil)
+					}
+				}(),
+			),
+		),
+		alCons(true, lv),
+	)
+}
+
 // Validate embedded typed bind/mv-let, let annotations, and lambda annotations inside let/let*/par-let bindings of effectful bodies.
 func xanAuditEffLetBinds(binds any, bnd any, seqP any, tctx any, ctx any) any {
 	if (!pairp(binds)) {
@@ -8418,31 +8318,7 @@ func xanAuditEffExpr(expr any, bnd any, tctx any, ctx any) any {
 			}
 		} else if alEq(hd, alSym("lambda")) {
 			return xanLetOk(
-				(lv(xanSplitLambda(expr, ctx)))(
-					_pt(xanAuditTypedSpecs(alAt(lv, 1), tctx, "lambda parameter", ctx)),
-					_rst(xanAuditRestSpec(alAt(lv, 6), alAt(lv, 7), tctx, ctx)),
-					_rt(
-						func() any {
-							if alTruthy(alAt(lv, 3)) {
-								return xanLetOk(
-									(rexp(
-										xanResolveRetTypeExpr(
-											alAt(lv, 4),
-											alAt(tctx, 0),
-											alAt(tctx, 1),
-											alAt(tctx, 2),
-											alAt(tctx, 3),
-											alCat("lambda return type in ", ctx),
-										),
-									))(),
-									func() any { if alTruthy(xanTypeIsUniqueP(rexp)) { return alCons(nil, alCat("Unique '!' type is forbidden in lambda return type in ", ctx, ": ", alStr(rexp))) }; return alCons(true, rexp) }(),
-								)
-							} else {
-								return alCons(true, nil)
-							}
-						}(),
-					),
-				),
+				(lv(xanAuditLambdaSig(expr, tctx, ctx)))(),
 				xanAuditEffExprList(alAt(lv, 5), xanModBindSyms(alAt(lv, 0), bnd), tctx, ctx),
 			)
 		} else {
@@ -8589,7 +8465,7 @@ func xanAuditExpr(expr any, bnd any, ctx any, allowed any, effects any, dmap any
 	if vecp(expr) {
 		return alCons(true, nil)
 	} else if (!pairp(expr)) {
-		if (symbolp(expr) && (!(expr == nil)) && (!(alEq(expr, true))) && (!(alHas(bnd, expr)))) {
+		if (alTruthy(xanNameSymP(expr)) && (!(alHas(bnd, expr)))) {
 			if (alTruthy(xanImpureOpP(expr)) || alHas(effects, expr)) {
 				return alCons(nil, alCat("Purity violation in ", ctx, ": effectful op/function cannot be used as value: ", alStr(expr)))
 			} else if alTruthy(xanSpecialHeadP(expr)) {
@@ -8667,31 +8543,7 @@ func xanAuditExpr(expr any, bnd any, ctx any, allowed any, effects any, dmap any
 			}
 		} else if alEq(hd, alSym("lambda")) {
 			return xanLetOk(
-				(lv(xanSplitLambda(expr, ctx)))(
-					_pt(xanAuditTypedSpecs(alAt(lv, 1), tctx, "lambda parameter", ctx)),
-					_rst(xanAuditRestSpec(alAt(lv, 6), alAt(lv, 7), tctx, ctx)),
-					_rt(
-						func() any {
-							if alTruthy(alAt(lv, 3)) {
-								return xanLetOk(
-									(rexp(
-										xanResolveRetTypeExpr(
-											alAt(lv, 4),
-											alAt(tctx, 0),
-											alAt(tctx, 1),
-											alAt(tctx, 2),
-											alAt(tctx, 3),
-											alCat("lambda return type in ", ctx),
-										),
-									))(),
-									func() any { if alTruthy(xanTypeIsUniqueP(rexp)) { return alCons(nil, alCat("Unique '!' type is forbidden in lambda return type in ", ctx, ": ", alStr(rexp))) }; return alCons(true, rexp) }(),
-								)
-							} else {
-								return alCons(true, nil)
-							}
-						}(),
-					),
-				),
+				(lv(xanAuditLambdaSig(expr, tctx, ctx)))(),
 				func() any {
 					if alTruthy(alAt(lv, 6)) {
 						return alCons(nil, alCat("Verification error in ", ctx, ": variadic &rest lambda is not modeled in pure verification (fails closed)"))
@@ -9126,6 +8978,16 @@ func xanLinSub(l1 any, l2 any) any {
 	return xanLinAdd(l1, xanLinNeg(l2))
 }
 
+// Linear form v1 - v2 over two term variables (v1 <= v2 when asserted as <= 0).
+func xanLinDiff(v1 any, v2 any) any {
+	return xanLinSub(xanLinVar(v1), xanLinVar(v2))
+}
+
+// Linear form v1 - v2 + 1 over two term variables (strict v1 < v2 when asserted as <= 0).
+func xanLinLt(v1 any, v2 any) any {
+	return xanLinAdd(xanLinDiff(v1, v2), xanLinConst(1))
+}
+
 // Return true if a canonical linear inequality is a constant contradiction (c0 <= 0 with c0 > 0).
 func xanLinIsContraP(l any) any {
 	return ((alTail(l) == nil) && (alHead(l) > 0))
@@ -9408,7 +9270,7 @@ func xanPolyMul(p1 any, p2 any) any {
 // Standalone Kernel Check for Pure Ring Polynomial Laws (law / bidi-law / verify-theorem)
 // Kernel check ensuring a polynomial law variable or let binder is a non-reserved symbol.
 func xanKPolyValidBinderP(s any) any {
-	return (symbolp(s) && (!(s == nil)) && (!(alEq(s, true))) && (!alTruthy(xanReservedOpP(s))))
+	return alAnd(xanNameSymP(s), func() any { return (!alTruthy(xanReservedOpP(s))) })
 }
 
 // Kernel ring evaluator compiling a pure (+, -, *, let, let*, progn) AST into a canonical polynomial over Z.
@@ -9836,8 +9698,8 @@ func xanKCheckTeq(hypsLe any, hypsTeq any, terms any, pf any, t1 any, t2 any, de
 			if (!(alTruthy(xanTermIsIntP(t1, terms)) && alTruthy(xanTermIsIntP(t2, terms)))) {
 				return nil
 			} else {
-				ltIneq := xanLinAdd(xanLinSub(xanLinVar(t1), xanLinVar(t2)), xanLinConst(1))
-				gtIneq := xanLinAdd(xanLinSub(xanLinVar(t2), xanLinVar(t1)), xanLinConst(1))
+				ltIneq := xanLinLt(t1, t2)
+				gtIneq := xanLinLt(t2, t1)
 				return alAnd(
 					xanKCheckRefutation(
 						alCons(ltIneq, hypsLe),
@@ -9946,7 +9808,7 @@ func xanKCheckTeq(hypsLe any, hypsTeq any, terms any, pf any, t1 any, t2 any, de
 															),
 															func() any {
 																return xanKCheckRefutation(
-																	alCons(xanLinSub(xanLinVar(vlenId), xanLinVar(i)), hypsLe),
+																	alCons(xanLinDiff(vlenId, i), hypsLe),
 																	hypsTeq,
 																	nil,
 																	terms,
@@ -10013,7 +9875,7 @@ func xanKCheckTeq(hypsLe any, hypsTeq any, terms any, pf any, t1 any, t2 any, de
 													),
 													func() any {
 														return xanKCheckRefutation(
-															alCons(xanLinSub(xanLinVar(n), xanLinVar(j)), hypsLe),
+															alCons(xanLinDiff(n, j), hypsLe),
 															hypsTeq,
 															nil,
 															terms,
@@ -10390,9 +10252,9 @@ func xanKReplayCg(steps any, bank any, bankN any, hypsLe any, hypsTeq any, terms
 					d := alAt(tr, 2)
 					res := func() any {
 						if (w == 1) {
-							return xanLinAdd(xanLinSub(xanLinVar(rv), xanLinVar(va)), xanLinVarC(qv, d))
+							return xanLinAdd(xanLinDiff(rv, va), xanLinVarC(qv, d))
 						} else if (w == 2) {
-							return xanLinSub(xanLinSub(xanLinVar(va), xanLinVar(rv)), xanLinVarC(qv, d))
+							return xanLinSub(xanLinDiff(va, rv), xanLinVarC(qv, d))
 						} else if (w == 3) {
 							if (d > 0) {
 								return xanLinVarC(rv, -1)
@@ -10473,9 +10335,9 @@ func xanKReplayCg(steps any, bank any, bankN any, hypsLe any, hypsTeq any, terms
 								}
 							} else {
 								if alTruthy(isPos) {
-									return xanLinAdd(xanLinSub(xanLinVar(rv), xanLinVar(vd)), xanLinConst(1))
+									return xanLinLt(rv, vd)
 								} else {
-									return xanLinAdd(xanLinSub(xanLinVar(vd), xanLinVar(rv)), xanLinConst(1))
+									return xanLinLt(vd, rv)
 								}
 							}
 						}()
@@ -10500,7 +10362,7 @@ func xanKReplayCg(steps any, bank any, bankN any, hypsLe any, hypsTeq any, terms
 				((side == 1) || (side == -1)) &&
 				alTruthy(xanProperListP(dsteps)) &&
 				alTruthy(xanKCheckPolyDefEq(bank, bankN, terms, v1, v2, dsteps))) {
-				res := func() any { if (side == 1) { return xanLinSub(xanLinVar(v1), xanLinVar(v2)) }; return xanLinSub(xanLinVar(v2), xanLinVar(v1)) }()
+				res := func() any { if (side == 1) { return xanLinDiff(v1, v2) }; return xanLinDiff(v2, v1) }()
 				return xanKReplayCg(
 					alTail(steps),
 					alPut(bank, bankN, res),
@@ -10523,7 +10385,7 @@ func xanKReplayCg(steps any, bank any, bankN any, hypsLe any, hypsTeq any, terms
 				alTruthy(xanTermIsIntP(v1, terms)) &&
 				alTruthy(xanTermIsIntP(v2, terms)) &&
 				alTruthy(xanKCheckTeq(hypsLe, hypsTeq, terms, epf, v1, v2, alWrap((depth + 1))))) {
-				res := func() any { if (side == 1) { return xanLinSub(xanLinVar(v1), xanLinVar(v2)) }; return xanLinSub(xanLinVar(v2), xanLinVar(v1)) }()
+				res := func() any { if (side == 1) { return xanLinDiff(v1, v2) }; return xanLinDiff(v2, v1) }()
 				return xanKReplayCg(
 					alTail(steps),
 					alPut(bank, bankN, res),
@@ -10970,11 +10832,6 @@ func xanSCcSaturateBuckets(buckets any, terms any, adj any, rounds any) any {
 	}
 }
 
-// Iterate congruence and injectivity rounds up to a fixed cap until no new proof edges are added.
-func xanSCcSaturate(tids any, terms any, adj any, rounds any) any {
-	return xanSCcSaturateBuckets(xanSCcBuildBuckets(tids, terms), terms, adj, rounds)
-}
-
 // Scan disequality hypotheses for any pair proved equal in CC, emitting a 'teq-contra certificate.
 func xanSCcCheckTne(hypsTne any, adj any) any {
 	if (hypsTne == nil) {
@@ -11117,12 +10974,8 @@ func xanSInjectCcEqs(eqs any, st any) any {
 		v1 := alAt(e, 0)
 		v2 := alAt(e, 1)
 		pf := alAt(e, 2)
-		st1 := xanSEmitStep(st, []any{alSym("teq-le"), v1, v2, pf, 1}, xanLinSub(xanLinVar(v1), xanLinVar(v2)))
-		st2 := xanSEmitStep(
-			st1,
-			[]any{alSym("teq-le"), v1, v2, pf, -1},
-			xanLinSub(xanLinVar(v2), xanLinVar(v1)),
-		)
+		st1 := xanSEmitStep(st, []any{alSym("teq-le"), v1, v2, pf, 1}, xanLinDiff(v1, v2))
+		st2 := xanSEmitStep(st1, []any{alSym("teq-le"), v1, v2, pf, -1}, xanLinDiff(v2, v1))
 		return xanSInjectCcEqs(alTail(eqs), st2)
 	}
 }
@@ -11177,8 +11030,8 @@ func xanSInjectStaticNl(tids any, allTids any, terms any, st any) any {
 			if (qv == nil) {
 				return xanSInjectStaticNl(alTail(tids), allTids, terms, st)
 			} else {
-				l1 := xanLinAdd(xanLinSub(xanLinVar(tid), xanLinVar(va)), xanLinVarC(qv, d))
-				l2 := xanLinSub(xanLinSub(xanLinVar(va), xanLinVar(tid)), xanLinVarC(qv, d))
+				l1 := xanLinAdd(xanLinDiff(tid, va), xanLinVarC(qv, d))
+				l2 := xanLinSub(xanLinDiff(va, tid), xanLinVarC(qv, d))
 				l3 := func() any { if (d > 0) { return xanLinVarC(tid, -1) }; return xanLinVar(tid) }()
 				l4 := func() any { if (d > 0) { return xanLinAdd(xanLinVar(tid), xanLinConst((1 - d))) }; return xanLinAdd(xanLinVarC(tid, -1), xanLinConst((d + 1))) }()
 				st1 := xanSEmitStep(st, []any{alSym("fmod-c"), tid, qv, 1}, l1)
@@ -11740,7 +11593,7 @@ func xanSEnrichNl(tids any, allTids any, terms any, lom any, him any, st any, do
 					l1 := xanLinSub(xanLinAdd(xanLinVar(pv), xanLinVar(rv)), xanLinVar(va))
 					l2 := xanLinSub(xanLinVar(va), xanLinAdd(xanLinVar(pv), xanLinVar(rv)))
 					l3 := func() any { if alTruthy(isPos) { return xanLinVarC(rv, -1) }; return xanLinVar(rv) }()
-					l4 := func() any { if alTruthy(isPos) { return xanLinAdd(xanLinSub(xanLinVar(rv), xanLinVar(vd)), xanLinConst(1)) }; return xanLinAdd(xanLinSub(xanLinVar(vd), xanLinVar(rv)), xanLinConst(1)) }()
+					l4 := func() any { if alTruthy(isPos) { return xanLinLt(rv, vd) }; return xanLinLt(vd, rv) }()
 					s1 := xanSEmitStep(st, []any{alSym("fdiv-var"), tid, rv, pv, isign, 1}, l1)
 					s2 := xanSEmitStep(s1, []any{alSym("fdiv-var"), tid, rv, pv, isign, 2}, l2)
 					s3 := xanSEmitStep(s2, []any{alSym("fdiv-var"), tid, rv, pv, isign, 3}, l3)
@@ -12015,7 +11868,7 @@ func xanSScanPolyStrict(act any, pmap any, dsteps any, st any) any {
 				pv2 := alMapGetOr(pmap, v2, xanPolyVar(v2))
 				if alEqual(pv1, pv2) {
 					side := func() any { if (c1 == 1) { return -1 }; return 1 }()
-					peqLin := func() any { if (c1 == 1) { return xanLinSub(xanLinVar(v2), xanLinVar(v1)) }; return xanLinSub(xanLinVar(v1), xanLinVar(v2)) }()
+					peqLin := func() any { if (c1 == 1) { return xanLinDiff(v2, v1) }; return xanLinDiff(v1, v2) }()
 					st1 := xanSEmitStep(st, []any{alSym("poly-eq"), v1, v2, dsteps, side}, peqLin)
 					peqIdx := alWrap((alAt(st1, 1) - 1))
 					cLin := xanLinAdd(lin, peqLin)
@@ -12845,11 +12698,6 @@ func xanSRefuteLiaEx(hypsLe any, hypsTeq any, allTids any, terms any, ccEqs any,
 	}
 }
 
-// Run LIA refutation with on-demand nonlinear term classification before delegating to `xan-s-refute-lia-ex`.
-func xanSRefuteLia(hypsLe any, hypsTeq any, allTids any, terms any, ccEqs any, bbDepth any) any {
-	return xanSRefuteLiaEx(hypsLe, hypsTeq, allTids, terms, ccEqs, xanSClassifyNl(allTids, terms), bbDepth)
-}
-
 // Full VC Refuter: CC + Vector Read-Over-Write + LIA + Mandatory Kernel Gate
 // Build the ordered term ID list without allocating a second copy to reverse it.
 // local
@@ -12967,20 +12815,8 @@ func xanSCcAddVecAxioms(tids any, allTids any, hypsLe any, hypsTeq any, terms an
 					if (i == j) {
 						return []any{alSym("refl"), i}
 					} else {
-						clt := xanSProveLiaOnlyEx(
-							alCons(xanLinAdd(xanLinSub(xanLinVar(i), xanLinVar(j)), xanLinConst(1)), hypsLe),
-							hypsTeq,
-							allTids,
-							terms,
-							nlInfo,
-						)
-						cgt := xanSProveLiaOnlyEx(
-							alCons(xanLinAdd(xanLinSub(xanLinVar(j), xanLinVar(i)), xanLinConst(1)), hypsLe),
-							hypsTeq,
-							allTids,
-							terms,
-							nlInfo,
-						)
+						clt := xanSProveLiaOnlyEx(alCons(xanLinLt(i, j), hypsLe), hypsTeq, allTids, terms, nlInfo)
+						cgt := xanSProveLiaOnlyEx(alCons(xanLinLt(j, i), hypsLe), hypsTeq, allTids, terms, nlInfo)
 						if ((!(clt == nil)) && (!(cgt == nil))) {
 							return []any{alSym("lia-eq"), clt, cgt}
 						} else {
@@ -12996,13 +12832,7 @@ func xanSCcAddVecAxioms(tids any, allTids any, hypsLe any, hypsTeq any, terms an
 						terms,
 						nlInfo,
 					)
-					cLt := xanSProveLiaOnlyEx(
-						alCons(xanLinSub(xanLinVar(vlenId), xanLinVar(i)), hypsLe),
-						hypsTeq,
-						allTids,
-						terms,
-						nlInfo,
-					)
+					cLt := xanSProveLiaOnlyEx(alCons(xanLinDiff(vlenId, i), hypsLe), hypsTeq, allTids, terms, nlInfo)
 					if ((!(cGe0 == nil)) && (!(cLt == nil))) {
 						return xanSCcAddVecAxioms(
 							alTail(tids),
@@ -13033,13 +12863,7 @@ func xanSCcAddVecAxioms(tids any, allTids any, hypsLe any, hypsTeq any, terms an
 					terms,
 					nlInfo,
 				)
-				cLt := xanSProveLiaOnlyEx(
-					alCons(xanLinSub(xanLinVar(n), xanLinVar(j)), hypsLe),
-					hypsTeq,
-					allTids,
-					terms,
-					nlInfo,
-				)
+				cLt := xanSProveLiaOnlyEx(alCons(xanLinDiff(n, j), hypsLe), hypsTeq, allTids, terms, nlInfo)
 				if ((!(cGe0 == nil)) && (!(cLt == nil))) {
 					return xanSCcAddVecAxioms(
 						alTail(tids),
@@ -13141,23 +12965,11 @@ func xanSCcAddLiaEqsInner(id1 any, rest any, hypsLe any, hypsTeq any, allTids an
 	} else {
 		id2 := alHead(rest)
 		if (xanSCcFindProof(adj, id1, id2) == nil) {
-			clt := xanSProveLiaOnlyEx(
-				alCons(xanLinAdd(xanLinSub(xanLinVar(id1), xanLinVar(id2)), xanLinConst(1)), hypsLe),
-				hypsTeq,
-				allTids,
-				terms,
-				nlInfo,
-			)
+			clt := xanSProveLiaOnlyEx(alCons(xanLinLt(id1, id2), hypsLe), hypsTeq, allTids, terms, nlInfo)
 			if (clt == nil) {
 				return xanSCcAddLiaEqsInner(id1, alTail(rest), hypsLe, hypsTeq, allTids, terms, nlInfo, adj, chg)
 			} else {
-				cgt := xanSProveLiaOnlyEx(
-					alCons(xanLinAdd(xanLinSub(xanLinVar(id2), xanLinVar(id1)), xanLinConst(1)), hypsLe),
-					hypsTeq,
-					allTids,
-					terms,
-					nlInfo,
-				)
+				cgt := xanSProveLiaOnlyEx(alCons(xanLinLt(id2, id1), hypsLe), hypsTeq, allTids, terms, nlInfo)
 				if (cgt == nil) {
 					return xanSCcAddLiaEqsInner(id1, alTail(rest), hypsLe, hypsTeq, allTids, terms, nlInfo, adj, chg)
 				} else {
@@ -13390,7 +13202,7 @@ func xanStAddTeq(st any, t1 any, t2 any) any {
 		}
 		terms := alAt(s1, 1)
 		if (alTruthy(xanTermIsIntP(t1, terms)) && alTruthy(xanTermIsIntP(t2, terms))) {
-			return xanStAddEqInt(s1, xanLinSub(xanLinVar(t1), xanLinVar(t2)))
+			return xanStAddEqInt(s1, xanLinDiff(t1, t2))
 		} else {
 			return s1
 		}
@@ -13529,16 +13341,10 @@ func xanStCheckDead(st any) any {
 	}
 }
 
-// Prove a single linear inequality lin <= 0 on state st (by refuting -lin + 1 <= 0, i.e., lin >= 1)
-func xanVcProveLe(st any, lin any, desc any) any {
-	negGoal := xanLinAdd(xanLinNeg(lin), xanLinConst(1))
-	r := xanProveRefutation(
-		alCons(negGoal, alAt(st, 3)),
-		alAt(st, 4),
-		alAt(st, 5),
-		alAt(st, 0),
-		alAt(st, 1),
-	)
+// Discharge one VC by refuting the state's facts plus the negated-goal hypotheses `hyps`, counting one certified VC.
+// local
+func xanVcProveByRefuting(st any, hyps any, desc any) any {
+	r := xanProveRefutation(hyps, alAt(st, 4), alAt(st, 5), alAt(st, 0), alAt(st, 1))
 	if alEq(alHead(r), alSym("ok")) {
 		return alCons(true, xanStBumpVc(st, 1, 1))
 	} else if alEq(alHead(r), alSym("kernel-err")) {
@@ -13548,24 +13354,30 @@ func xanVcProveLe(st any, lin any, desc any) any {
 	}
 }
 
+// Prove a single linear inequality lin <= 0 on state st (by refuting -lin + 1 <= 0, i.e., lin >= 1)
+func xanVcProveLe(st any, lin any, desc any) any {
+	return xanVcProveByRefuting(st, alCons(xanLinAdd(xanLinNeg(lin), xanLinConst(1)), alAt(st, 3)), desc)
+}
+
 // Prove integer non-zero (v != 0) by refuting v = 0
 func xanVcProveNz(st any, vid any, desc any) any {
-	hyps1 := alCons(xanLinVar(vid), alCons(xanLinVarC(vid, -1), alAt(st, 3)))
-	r := xanProveRefutation(hyps1, alAt(st, 4), alAt(st, 5), alAt(st, 0), alAt(st, 1))
-	if alEq(alHead(r), alSym("ok")) {
-		return alCons(true, xanStBumpVc(st, 1, 1))
-	} else if alEq(alHead(r), alSym("kernel-err")) {
-		return alCons(nil, alTail(r))
-	} else {
-		return xanErrCat("Verification failed: could not prove ", desc)
-	}
+	return xanVcProveByRefuting(st, alCons(xanLinVar(vid), alCons(xanLinVarC(vid, -1), alAt(st, 3))), desc)
+}
+
+// Prove 0 <= idx < len for a vector/tuple access, labelling both VCs with the access description prefix.
+// local
+func xanVcProveIndex(st any, idx any, lenId any, what any) any {
+	return xanLetOk(
+		(r1(xanVcProveLe(st, xanLinVarC(idx, -1), alCat(what, " index >= 0"))))(),
+		xanVcProveLe(r1, xanLinLt(idx, lenId), alCat(what, " index < len")),
+	)
 }
 
 // Prove integer equality v1 = v2
 func xanVcProveIntEq(st any, v1 any, v2 any, desc any) any {
 	return xanLetOk(
-		(r1(xanVcProveLe(st, xanLinSub(xanLinVar(v1), xanLinVar(v2)), desc)))(),
-		xanVcProveLe(r1, xanLinSub(xanLinVar(v2), xanLinVar(v1)), desc),
+		(r1(xanVcProveLe(st, xanLinDiff(v1, v2), desc)))(),
+		xanVcProveLe(r1, xanLinDiff(v2, v1), desc),
 	)
 }
 
@@ -14000,11 +13812,6 @@ func xanStEvOff(st any) any {
 	return xanStWithEvs(st, xanStEvs(st), alSym("off"))
 }
 
-// True only in equivalence check mode, where trap-based assumptions are skipped until their event is justified.
-func xanStCheckingP(st any) any {
-	return alEq(xanStMode(st), true)
-}
-
 // Restore the trap-event log and mode of `from` onto `st` after a silenced contract evaluation.
 func xanStEvRestore(st any, from any) any {
 	return xanStWithEvs(st, xanStEvs(from), xanStMode(from))
@@ -14167,11 +13974,15 @@ func xanGeForLambda(g any) any {
 	}
 }
 
-// Constrain vlen(vid) = N for a fixed-arity (tuple T1 ... TN) symbolic term.
-func xanStAssumeTupleLen(st any, vid any, tk any) any {
-	n := xanProperListLen(alTail(tk))
+// Constrain vlen(vid) = n exactly (a literal or fixed-arity vector/tuple term).
+func xanStAssumeVlen(st any, vid any, n any) any {
 	lr := xanStVlen(st, vid)
 	return xanStAddEqInt(alTail(lr), xanLinAdd(xanLinVar(alHead(lr)), xanLinConst((0 - n))))
+}
+
+// Constrain vlen(vid) = N for a fixed-arity (tuple T1 ... TN) symbolic term.
+func xanStAssumeTupleLen(st any, vid any, tk any) any {
+	return xanStAssumeVlen(st, vid, xanProperListLen(alTail(tk)))
 }
 
 // Resolve a raw type expression inside a function body (bind/mv-let/lambda) into (expanded-type . kind).
@@ -14786,13 +14597,25 @@ func xanVcCondOverEnvSts(body any, ests any, genv any, tacc any, facc any) any {
 	}
 }
 
+// Finish a condition split: prune the reversed true/false state accumulators and return (cons t (true . false)).
+// local
+func xanVcPruneSplit(tacc any, facc any) any {
+	return xanLetOk(
+		(tp(xanVcPruneStates(reverse(tacc), nil)))(fp(xanVcPruneStates(reverse(facc), nil))),
+		alCons(true, alCons(tp, fp)),
+	)
+}
+
+// Prepend the two strict-inequality states a < b and b < a (the integer disequality a != b) onto acc.
+// local
+func xanStIntNeStates(st any, a any, b any, acc any) any {
+	return alCons(xanStAddLe(st, xanLinLt(b, a)), alCons(xanStAddLe(st, xanLinLt(a, b)), acc))
+}
+
 // Split bool-valued expression branches into truthy (val != nil) and falsy (val = nil) path states.
 func xanVcCondFromBoolBrs(brs any, tacc any, facc any) any {
 	if (brs == nil) {
-		return xanLetOk(
-			(tp(xanVcPruneStates(reverse(tacc), nil)))(fp(xanVcPruneStates(reverse(facc), nil))),
-			alCons(true, alCons(tp, fp)),
-		)
+		return xanVcPruneSplit(tacc, facc)
 	} else {
 		b := alHead(brs)
 		vid := alAt(b, 0)
@@ -14846,10 +14669,7 @@ func xanArithResultKind(ka any, kb any, isFx any) any {
 // Split numeric comparison branches (<, <=, >, >=, =, fx*) into true/false linear constraints, proving fixnum bounds on fx*.
 func xanVcCondCmpBrs(op any, isFx any, brs any, tacc any, facc any) any {
 	if (brs == nil) {
-		return xanLetOk(
-			(tp(xanVcPruneStates(reverse(tacc), nil)))(fp(xanVcPruneStates(reverse(facc), nil))),
-			alCons(true, alCons(tp, fp)),
-		)
+		return xanVcPruneSplit(tacc, facc)
 	} else {
 		b := alHead(brs)
 		a := nth(0, alAt(b, 0))
@@ -14879,39 +14699,33 @@ func xanVcCondCmpBrs(op any, isFx any, brs any, tacc any, facc any) any {
 				))(),
 				func() any {
 					st := sr
-					dAb := xanLinSub(xanLinVar(a), xanLinVar(v2))
-					dBa := xanLinSub(xanLinVar(v2), xanLinVar(a))
-					if (alEq(op, alSym("<")) || alEq(op, alSym("fx<"))) {
+					isLt := (alEq(op, alSym("<")) ||
+						alEq(op, alSym("fx<")) ||
+						alEq(op, alSym("<=")) ||
+						alEq(op, alSym("fx<=")))
+					isGt := (alEq(op, alSym(">")) ||
+						alEq(op, alSym("fx>")) ||
+						alEq(op, alSym(">=")) ||
+						alEq(op, alSym("fx>=")))
+					strict := (alEq(op, alSym("<")) ||
+						alEq(op, alSym("fx<")) ||
+						alEq(op, alSym(">")) ||
+						alEq(op, alSym("fx>")))
+					x := func() any { if alTruthy(isGt) { return v2 }; return a }()
+					y := func() any { if alTruthy(isGt) { return a }; return v2 }()
+					if (alTruthy(isLt) || alTruthy(isGt)) {
 						return xanVcCondCmpBrs(
 							op,
 							isFx,
 							alTail(brs),
-							alCons(xanStAddLe(st, xanLinAdd(dAb, xanLinConst(1))), tacc),
-							alCons(xanStAddLe(st, dBa), facc),
-						)
-					} else if (alEq(op, alSym("<=")) || alEq(op, alSym("fx<="))) {
-						return xanVcCondCmpBrs(
-							op,
-							isFx,
-							alTail(brs),
-							alCons(xanStAddLe(st, dAb), tacc),
-							alCons(xanStAddLe(st, xanLinAdd(dBa, xanLinConst(1))), facc),
-						)
-					} else if (alEq(op, alSym(">")) || alEq(op, alSym("fx>"))) {
-						return xanVcCondCmpBrs(
-							op,
-							isFx,
-							alTail(brs),
-							alCons(xanStAddLe(st, xanLinAdd(dBa, xanLinConst(1))), tacc),
-							alCons(xanStAddLe(st, dAb), facc),
-						)
-					} else if (alEq(op, alSym(">=")) || alEq(op, alSym("fx>="))) {
-						return xanVcCondCmpBrs(
-							op,
-							isFx,
-							alTail(brs),
-							alCons(xanStAddLe(st, dBa), tacc),
-							alCons(xanStAddLe(st, xanLinAdd(dAb, xanLinConst(1))), facc),
+							alCons(xanStAddLe(
+								st,
+								func() any { if alTruthy(strict) { return xanLinLt(x, y) }; return xanLinDiff(x, y) }(),
+							), tacc),
+							alCons(xanStAddLe(
+								st,
+								func() any { if alTruthy(strict) { return xanLinDiff(y, x) }; return xanLinLt(y, x) }(),
+							), facc),
 						)
 					} else {
 						return xanVcCondCmpBrs(
@@ -14919,7 +14733,7 @@ func xanVcCondCmpBrs(op any, isFx any, brs any, tacc any, facc any) any {
 							isFx,
 							alTail(brs),
 							alCons(xanStAddTeq(st, a, v2), tacc),
-							alCons(xanStAddLe(st, xanLinAdd(dBa, xanLinConst(1))), alCons(xanStAddLe(st, xanLinAdd(dAb, xanLinConst(1))), facc)),
+							xanStIntNeStates(st, a, v2, facc),
 						)
 					}
 				}(),
@@ -15036,10 +14850,7 @@ func xanKindRuntimeEqualP(k any) any {
 // Split (equal a b) branches into equality and disequality states, failing closed on floats or mismatched types.
 func xanVcCondEqualBrs(brs any, genv any, tacc any, facc any) any {
 	if (brs == nil) {
-		return xanLetOk(
-			(tp(xanVcPruneStates(reverse(tacc), nil)))(fp(xanVcPruneStates(reverse(facc), nil))),
-			alCons(true, alCons(tp, fp)),
-		)
+		return xanVcPruneSplit(tacc, facc)
 	} else {
 		b := alHead(brs)
 		a := nth(0, alAt(b, 0))
@@ -15064,13 +14875,11 @@ func xanVcCondEqualBrs(brs any, genv any, tacc any, facc any) any {
 			(alTruthy(xanKindRuntimeEqualP(ka)) && alTruthy(xanKindRuntimeEqualP(kb))))) {
 			return alCons(nil, alCat("equal is unmodeled on float/container/struct/ADT type: ", alStr(ka), " / ", alStr(kb)))
 		} else if alEq(ka, alSym("int")) {
-			dAb := xanLinSub(xanLinVar(a), xanLinVar(v2))
-			dBa := xanLinSub(xanLinVar(v2), xanLinVar(a))
 			return xanVcCondEqualBrs(
 				alTail(brs),
 				genv,
 				alCons(xanStAddTeq(st, a, v2), tacc),
-				alCons(xanStAddLe(st, xanLinAdd(dBa, xanLinConst(1))), alCons(xanStAddLe(st, xanLinAdd(dAb, xanLinConst(1))), facc)),
+				xanStIntNeStates(st, a, v2, facc),
 			)
 		} else {
 			return xanVcCondEqualBrs(
@@ -15086,10 +14895,7 @@ func xanVcCondEqualBrs(brs any, genv any, tacc any, facc any) any {
 // Split (eq a b) branches safely on proven 61-bit fixnums, booleans, and symbols, rejecting heap/BigInt eq.
 func xanVcCondEqBrs(brs any, tacc any, facc any) any {
 	if (brs == nil) {
-		return xanLetOk(
-			(tp(xanVcPruneStates(reverse(tacc), nil)))(fp(xanVcPruneStates(reverse(facc), nil))),
-			alCons(true, alCons(tp, fp)),
-		)
+		return xanVcPruneSplit(tacc, facc)
 	} else {
 		b := alHead(brs)
 		a := nth(0, alAt(b, 0))
@@ -15100,16 +14906,11 @@ func xanVcCondEqBrs(brs any, tacc any, facc any) any {
 		if (alEq(ka, alSym("int")) && alEq(kb, alSym("int"))) {
 			return xanLetOk(
 				(r1(xanVcProveRange(st0, a, xanFxMin(), xanFxMax(), "eq lhs fixnum")))(r2(xanVcProveRange(r1, v2, xanFxMin(), xanFxMax(), "eq rhs fixnum"))),
-				func() any {
-					st := r2
-					dAb := xanLinSub(xanLinVar(a), xanLinVar(v2))
-					dBa := xanLinSub(xanLinVar(v2), xanLinVar(a))
-					return xanVcCondEqBrs(
-						alTail(brs),
-						alCons(xanStAddTeq(st, a, v2), tacc),
-						alCons(xanStAddLe(st, xanLinAdd(dBa, xanLinConst(1))), alCons(xanStAddLe(st, xanLinAdd(dAb, xanLinConst(1))), facc)),
-					)
-				}(),
+				xanVcCondEqBrs(
+					alTail(brs),
+					alCons(xanStAddTeq(r2, a, v2), tacc),
+					xanStIntNeStates(r2, a, v2, facc),
+				),
 			)
 		} else if (((alEq(ka, alSym("bool")) || alEq(ka, alSym("null"))) &&
 				(alEq(kb, alSym("bool")) || alEq(kb, alSym("null")))) ||
@@ -15579,10 +15380,7 @@ func xanVcSplitTypePredOne(op any, vid any, k any, st any) any {
 // unvalidated (utd) operands never prune branches as dead so unverified container elements cannot prove false VCs.
 func xanVcCondTypePred(op any, brs any, tacc any, facc any) any {
 	if (brs == nil) {
-		return xanLetOk(
-			(tp(xanVcPruneStates(reverse(tacc), nil)))(fp(xanVcPruneStates(reverse(facc), nil))),
-			alCons(true, alCons(tp, fp)),
-		)
+		return xanVcPruneSplit(tacc, facc)
 	} else {
 		b := alHead(brs)
 		vid := alAt(b, 0)
@@ -15605,10 +15403,7 @@ func xanVcCondTypePred(op any, brs any, tacc any, facc any) any {
 // Split (null x) and (pairp x) branches using exact list-length, nullable (? T), union (or ...), or bool nil constraints.
 func xanVcCondListPred(op any, brs any, tacc any, facc any) any {
 	if (brs == nil) {
-		return xanLetOk(
-			(tp(xanVcPruneStates(reverse(tacc), nil)))(fp(xanVcPruneStates(reverse(facc), nil))),
-			alCons(true, alCons(tp, fp)),
-		)
+		return xanVcPruneSplit(tacc, facc)
 	} else {
 		b := alHead(brs)
 		vid := alAt(b, 0)
@@ -15908,6 +15703,85 @@ func xanVcGuardIntArgs(aids any, aks any, ks any, gs any, lo any, hi any, st any
 	}
 }
 
+// Allocate a fresh int term named nm constrained equal to linear form x, returning (term-id . state).
+// local
+func xanStFreshIntEq(st any, nm any, x any) any {
+	ar := xanStAllocFresh(st, []any{alSym("var"), nm, alSym("int")})
+	rid := alHead(ar)
+	return alCons(rid, xanStAddEqInt(alTail(ar), xanLinSub(xanLinVar(rid), x)))
+}
+
+// Result term of an exact-integer arithmetic op on validated operands a, v2: Ok (term-id . state) after proving any
+// nonzero divisor, or an error for a non-constant fxshl count or an unsupported op. Fixnum range checks are the caller's.
+// local
+func xanVcArithIntTerm(op any, a any, v2 any, st any) any {
+	if (alEq(op, alSym("+")) || alEq(op, alSym("fx+"))) {
+		return alCons(true, xanStFreshIntEq(st, "__add", xanLinAdd(xanLinVar(a), xanLinVar(v2))))
+	} else if (alEq(op, alSym("-")) || alEq(op, alSym("fx-"))) {
+		return alCons(true, xanStFreshIntEq(st, "__sub", xanLinDiff(a, v2)))
+	} else if (alEq(op, alSym("*")) || alEq(op, alSym("fx*"))) {
+		ca := xanVcKnownConst(a, alAt(st, 3))
+		cb := xanVcKnownConst(v2, alAt(st, 3))
+		return alCons(true, func() any {
+			if (!(ca == nil)) {
+				return xanStFreshIntEq(st, "__mulc", xanLinVarC(v2, ca))
+			} else if (!(cb == nil)) {
+				return xanStFreshIntEq(st, "__mulc", xanLinVarC(a, cb))
+			} else {
+				return xanStAllocCached(st, alCat("mul:", alStr(a), ":", alStr(v2)), []any{alSym("mul"), a, v2})
+			}
+		}())
+	} else if (alEq(op, alSym("/")) ||
+		alEq(op, alSym("mod")) ||
+		alEq(op, alSym("fx/")) ||
+		alEq(op, alSym("fxmod"))) {
+		return xanLetOk(
+			(s1(xanVcProveNz(st, v2, alCat(alStr(op), " divisor != 0"))))(),
+			func() any {
+				cd := xanVcKnownConst(v2, alAt(s1, 3))
+				isDiv := (alEq(op, alSym("/")) || alEq(op, alSym("fx/")))
+				return alCons(true, func() any {
+					if ((!(cd == nil)) && (!(cd == 0))) {
+						qr := xanStAllocCached(s1, alCat("fdivc:", alStr(a), ":", alStr(cd)), []any{alSym("fdiv-c"), a, cd})
+						if alTruthy(isDiv) {
+							return qr
+						} else {
+							return xanStAllocCached(
+								alTail(qr),
+								alCat("fmodc:", alStr(a), ":", alStr(cd)),
+								[]any{alSym("fmod-c"), a, cd},
+							)
+						}
+					} else {
+						qr := xanStAllocCached(s1, alCat("fdiv:", alStr(a), ":", alStr(v2)), []any{alSym("fdiv"), a, v2})
+						qid := alHead(qr)
+						rr := xanStAllocCached(
+							alTail(qr),
+							alCat("fmod:", alStr(a), ":", alStr(v2)),
+							[]any{alSym("fmod"), a, v2},
+						)
+						pr := xanStAllocCached(
+							alTail(rr),
+							alCat("mul:", alStr(qid), ":", alStr(v2)),
+							[]any{alSym("mul"), qid, v2},
+						)
+						return alCons(func() any { if alTruthy(isDiv) { return qid }; return alHead(rr) }(), alTail(pr))
+					}
+				}())
+			}(),
+		)
+	} else if alEq(op, alSym("fxshl")) {
+		ck := xanVcKnownConst(v2, alAt(st, 3))
+		if ((ck == nil) || (ck < 0) || (ck > 60)) {
+			return alCons(nil, "fxshl requires provably constant shift count in 0..60")
+		} else {
+			return alCons(true, xanStFreshIntEq(st, "__fxshl", xanLinVarC(a, xanPow2Loop(ck, 1))))
+		}
+	} else {
+		return alCons(nil, alCat("Unsupported arithmetic op: ", alStr(op)))
+	}
+}
+
 // Symbolically evaluate exact and fixnum arithmetic (+, -, *, /, mod, fx*, fxshl), generating overflow and div!=0 VCs.
 func xanVcEvalArithOp(op any, isFx any, brs any, acc any) any {
 	if (brs == nil) {
@@ -15970,107 +15844,18 @@ func xanVcEvalArithOp(op any, isFx any, brs any, acc any) any {
 								return xanVcEvalArithOp(op, isFx, alTail(brs), alCons([]any{alHead(ar), rk, s2}, acc))
 							}(),
 						)
-					} else if (alEq(op, alSym("+")) || alEq(op, alSym("fx+"))) {
-						ar := xanStAllocFresh(st, []any{alSym("var"), "__add", alSym("int")})
-						rid := alHead(ar)
-						s1 := xanStAddEqInt(alTail(ar), xanLinSub(xanLinVar(rid), xanLinAdd(xanLinVar(a), xanLinVar(v2))))
+					} else {
 						return xanLetOk(
-							(sr1(func() any { if alTruthy(isFx) { return xanVcProveRange(s1, rid, xanFxMin(), xanFxMax(), "fx+ result fixnum") }; return alCons(true, s1) }()))(),
-							xanVcEvalArithOp(op, isFx, alTail(brs), alCons([]any{rid, rk, sr1}, acc)),
-						)
-					} else if (alEq(op, alSym("-")) || alEq(op, alSym("fx-"))) {
-						ar := xanStAllocFresh(st, []any{alSym("var"), "__sub", alSym("int")})
-						rid := alHead(ar)
-						s1 := xanStAddEqInt(alTail(ar), xanLinSub(xanLinVar(rid), xanLinSub(xanLinVar(a), xanLinVar(v2))))
-						return xanLetOk(
-							(sr1(func() any { if alTruthy(isFx) { return xanVcProveRange(s1, rid, xanFxMin(), xanFxMax(), "fx- result fixnum") }; return alCons(true, s1) }()))(),
-							xanVcEvalArithOp(op, isFx, alTail(brs), alCons([]any{rid, rk, sr1}, acc)),
-						)
-					} else if (alEq(op, alSym("*")) || alEq(op, alSym("fx*"))) {
-						ca := xanVcKnownConst(a, alAt(st, 3))
-						cb := xanVcKnownConst(v2, alAt(st, 3))
-						resPair := func() any {
-							if (!(ca == nil)) {
-								ar := xanStAllocFresh(st, []any{alSym("var"), "__mulc", alSym("int")})
-								rid := alHead(ar)
-								s1 := xanStAddEqInt(alTail(ar), xanLinSub(xanLinVar(rid), xanLinVarC(v2, ca)))
-								return alCons(rid, s1)
-							} else if (!(cb == nil)) {
-								ar := xanStAllocFresh(st, []any{alSym("var"), "__mulc", alSym("int")})
-								rid := alHead(ar)
-								s1 := xanStAddEqInt(alTail(ar), xanLinSub(xanLinVar(rid), xanLinVarC(a, cb)))
-								return alCons(rid, s1)
-							} else {
-								k := alCat("mul:", alStr(a), ":", alStr(v2))
-								return xanStAllocCached(st, k, []any{alSym("mul"), a, v2})
-							}
-						}()
-						rid := alHead(resPair)
-						s1 := alTail(resPair)
-						return xanLetOk(
-							(sr1(func() any { if alTruthy(isFx) { return xanVcProveRange(s1, rid, xanFxMin(), xanFxMax(), "fx* result fixnum") }; return alCons(true, s1) }()))(),
-							xanVcEvalArithOp(op, isFx, alTail(brs), alCons([]any{rid, rk, sr1}, acc)),
-						)
-					} else if (alEq(op, alSym("/")) ||
-						alEq(op, alSym("mod")) ||
-						alEq(op, alSym("fx/")) ||
-						alEq(op, alSym("fxmod"))) {
-						return xanLetOk(
-							(s1(xanVcProveNz(st, v2, alCat(alStr(op), " divisor != 0"))))(),
+							(rp(xanVcArithIntTerm(op, a, v2, st)))(),
 							func() any {
-								cd := xanVcKnownConst(v2, alAt(s1, 3))
-								isDiv := (alEq(op, alSym("/")) || alEq(op, alSym("fx/")))
-								pair := func() any {
-									if ((!(cd == nil)) && (!(cd == 0))) {
-										qr := xanStAllocCached(s1, alCat("fdivc:", alStr(a), ":", alStr(cd)), []any{alSym("fdiv-c"), a, cd})
-										qid := alHead(qr)
-										s2 := alTail(qr)
-										if alTruthy(isDiv) {
-											return alCons(qid, s2)
-										} else {
-											return xanStAllocCached(s2, alCat("fmodc:", alStr(a), ":", alStr(cd)), []any{alSym("fmod-c"), a, cd})
-										}
-									} else {
-										qr := xanStAllocCached(s1, alCat("fdiv:", alStr(a), ":", alStr(v2)), []any{alSym("fdiv"), a, v2})
-										qid := alHead(qr)
-										rr := xanStAllocCached(
-											alTail(qr),
-											alCat("fmod:", alStr(a), ":", alStr(v2)),
-											[]any{alSym("fmod"), a, v2},
-										)
-										rid := alHead(rr)
-										pr := xanStAllocCached(
-											alTail(rr),
-											alCat("mul:", alStr(qid), ":", alStr(v2)),
-											[]any{alSym("mul"), qid, v2},
-										)
-										return alCons(func() any { if alTruthy(isDiv) { return qid }; return rid }(), alTail(pr))
-									}
-								}()
-								rid := alHead(pair)
-								s2 := alTail(pair)
+								rid := alHead(rp)
+								s1 := alTail(rp)
 								return xanLetOk(
-									(sr1(func() any { if alTruthy(isFx) { return xanVcProveRange(s2, rid, xanFxMin(), xanFxMax(), alCat(alStr(op), " result fixnum")) }; return alCons(true, s2) }()))(),
+									(sr1(func() any { if (alTruthy(isFx) || alEq(op, alSym("fxshl"))) { return xanVcProveRange(s1, rid, xanFxMin(), xanFxMax(), alCat(alStr(op), " result fixnum")) }; return alCons(true, s1) }()))(),
 									xanVcEvalArithOp(op, isFx, alTail(brs), alCons([]any{rid, rk, sr1}, acc)),
 								)
 							}(),
 						)
-					} else if alEq(op, alSym("fxshl")) {
-						ck := xanVcKnownConst(v2, alAt(st, 3))
-						if ((ck == nil) || (ck < 0) || (ck > 60)) {
-							return alCons(nil, "fxshl requires provably constant shift count in 0..60")
-						} else {
-							mult := xanPow2Loop(ck, 1)
-							ar := xanStAllocFresh(st, []any{alSym("var"), "__fxshl", alSym("int")})
-							rid := alHead(ar)
-							s1 := xanStAddEqInt(alTail(ar), xanLinSub(xanLinVar(rid), xanLinVarC(a, mult)))
-							return xanLetOk(
-								(sr1(xanVcProveRange(s1, rid, xanFxMin(), xanFxMax(), "fxshl result fixnum")))(),
-								xanVcEvalArithOp(op, isFx, alTail(brs), alCons([]any{rid, rk, sr1}, acc)),
-							)
-						}
-					} else {
-						return alCons(nil, alCat("Unsupported arithmetic op: ", alStr(op)))
 					}
 				}(),
 			)
@@ -16154,6 +15939,16 @@ func xanAllKindsEqualP(ks any) any {
 	return alAnd(pairp(ks), func() any { return xanAllKindsEqualLoop(alHead(ks), alTail(ks)) })
 }
 
+// Length branch (vec len-id 'int st) of a vector/str/list operand, first pinning a tuple operand's fixed length.
+// local
+func xanVcLenBr(st any, vid any, k any) any {
+	lr := xanStVlen(
+		func() any { if alTruthy(xanTupleKindP(k)) { return xanStAssumeTupleLen(st, vid, k) }; return st }(),
+		vid,
+	)
+	return []any{alHead(lr), alSym("int"), alTail(lr)}
+}
+
 // Symbolically evaluate typed vector ops, tuple vec-len/vec-ref, and len/length, discharging bounds, cap, and domain VCs.
 func xanVcEvalVecOp(op any, brs any, acc any) any {
 	if (brs == nil) {
@@ -16184,8 +15979,7 @@ func xanVcEvalVecOp(op any, brs any, acc any) any {
 			if (!((nargs == 1) && alEq(nth(0, ks), want))) {
 				return alCons(nil, alCat(alStr(op), " requires 1 arg of type ", alStr(want)))
 			} else {
-				lr := xanStVlen(st, nth(0, ids))
-				return xanVcEvalVecOp(op, alTail(brs), alCons([]any{alHead(lr), alSym("int"), alTail(lr)}, acc))
+				return xanVcEvalVecOp(op, alTail(brs), alCons(xanVcLenBr(st, nth(0, ids), want), acc))
 			}
 		} else if alEq(op, alSym("vec-len")) {
 			if (!(nargs == 1)) {
@@ -16193,13 +15987,8 @@ func xanVcEvalVecOp(op any, brs any, acc any) any {
 			} else {
 				k0 := nth(0, ks)
 				v0 := nth(0, ids)
-				if alTruthy(xanTupleKindP(k0)) {
-					s1 := xanStAssumeTupleLen(st, v0, k0)
-					lr := xanStVlen(s1, v0)
-					return xanVcEvalVecOp(op, alTail(brs), alCons([]any{alHead(lr), alSym("int"), alTail(lr)}, acc))
-				} else if alTruthy(xanVecKindP(k0)) {
-					lr := xanStVlen(st, v0)
-					return xanVcEvalVecOp(op, alTail(brs), alCons([]any{alHead(lr), alSym("int"), alTail(lr)}, acc))
+				if (alTruthy(xanTupleKindP(k0)) || alTruthy(xanVecKindP(k0))) {
+					return xanVcEvalVecOp(op, alTail(brs), alCons(xanVcLenBr(st, v0, k0), acc))
 				} else {
 					return xanErrCat("vec-len unsupported on type ", alStr(k0))
 				}
@@ -16227,15 +16016,7 @@ func xanVcEvalVecOp(op any, brs any, acc any) any {
 							return alCons(nil, alCat("vec-ref tuple index ", alStr(c), " out of bounds for tuple of length ", alStr(tn)))
 						} else {
 							return xanLetOk(
-								(r1(xanVcProveLe(s1b, xanLinVarC(iId, -1), "vec-ref tuple index >= 0")))(
-									r2(
-										xanVcProveLe(
-											r1,
-											xanLinAdd(xanLinSub(xanLinVar(iId), xanLinVar(lid)), xanLinConst(1)),
-											"vec-ref tuple index < len",
-										),
-									),
-								),
+								(r2(xanVcProveIndex(s1b, iId, lid, "vec-ref tuple")))(),
 								func() any {
 									ek := nth(c, elemKs)
 									vd := alGet(alAt(r2, 1), vId)
@@ -16254,15 +16035,7 @@ func xanVcEvalVecOp(op any, brs any, acc any) any {
 						return alCons(nil, "vec-ref on heterogeneous tuple requires a provably constant index")
 					} else {
 						return xanLetOk(
-							(r1(xanVcProveLe(s1b, xanLinVarC(iId, -1), "vec-ref tuple index >= 0")))(
-								r2(
-									xanVcProveLe(
-										r1,
-										xanLinAdd(xanLinSub(xanLinVar(iId), xanLinVar(lid)), xanLinConst(1)),
-										"vec-ref tuple index < len",
-									),
-								),
-							),
+							(r2(xanVcProveIndex(s1b, iId, lid, "vec-ref tuple")))(),
 							func() any {
 								ek := alHead(elemKs)
 								ar := xanStApp(r2, "vref:tuple", alCons(alSym("vref"), alSym("tuple")), []any{vId, iId}, ek)
@@ -16276,15 +16049,7 @@ func xanVcEvalVecOp(op any, brs any, acc any) any {
 					lid := alHead(lr)
 					s1 := alTail(lr)
 					return xanLetOk(
-						(r1(xanVcProveLe(s1, xanLinVarC(iId, -1), "vec-ref index >= 0")))(
-							r2(
-								xanVcProveLe(
-									r1,
-									xanLinAdd(xanLinSub(xanLinVar(iId), xanLinVar(lid)), xanLinConst(1)),
-									"vec-ref index < len",
-								),
-							),
-						),
+						(r2(xanVcProveIndex(s1, iId, lid, "vec-ref")))(),
 						func() any {
 							ar := xanStApp(r2, "vref:vec", alCons(alSym("vref"), alSym("vec")), []any{vId, iId}, ek)
 							return xanVcEvalVecOp(op, alTail(brs), alCons([]any{alHead(ar), xanUtdKind(ek), alTail(ar)}, acc))
@@ -16300,11 +16065,8 @@ func xanVcEvalVecOp(op any, brs any, acc any) any {
 			} else {
 				k0 := nth(0, ks)
 				v0 := nth(0, ids)
-				if alTruthy(xanTupleKindP(k0)) {
-					s1 := xanStAssumeTupleLen(st, v0, k0)
-					lr := xanStVlen(s1, v0)
-					return xanVcEvalVecOp(op, alTail(brs), alCons([]any{alHead(lr), alSym("int"), alTail(lr)}, acc))
-				} else if (alEq(k0, alSym("i64vec")) ||
+				if (alTruthy(xanTupleKindP(k0)) ||
+					alEq(k0, alSym("i64vec")) ||
 					alEq(k0, alSym("i32vec")) ||
 					alEq(k0, alSym("u8vec")) ||
 					alEq(k0, alSym("f32vec")) ||
@@ -16312,8 +16074,7 @@ func xanVcEvalVecOp(op any, brs any, acc any) any {
 					alEq(k0, alSym("str")) ||
 					alTruthy(xanVecKindP(k0)) ||
 					alTruthy(xanListKindP(k0))) {
-					lr := xanStVlen(st, v0)
-					return xanVcEvalVecOp(op, alTail(brs), alCons([]any{alHead(lr), alSym("int"), alTail(lr)}, acc))
+					return xanVcEvalVecOp(op, alTail(brs), alCons(xanVcLenBr(st, v0, k0), acc))
 				} else {
 					return xanErrCat("len unsupported on type ", alStr(k0))
 				}
@@ -16324,13 +16085,11 @@ func xanVcEvalVecOp(op any, brs any, acc any) any {
 			} else {
 				k0 := nth(0, ks)
 				v0 := nth(0, ids)
-				if alTruthy(xanTupleKindP(k0)) {
-					s1 := xanStAssumeTupleLen(st, v0, k0)
-					lr := xanStVlen(s1, v0)
-					return xanVcEvalVecOp(op, alTail(brs), alCons([]any{alHead(lr), alSym("int"), alTail(lr)}, acc))
-				} else if (alEq(k0, alSym("str")) || alTruthy(xanVecKindP(k0)) || alTruthy(xanListKindP(k0))) {
-					lr := xanStVlen(st, v0)
-					return xanVcEvalVecOp(op, alTail(brs), alCons([]any{alHead(lr), alSym("int"), alTail(lr)}, acc))
+				if (alTruthy(xanTupleKindP(k0)) ||
+					alEq(k0, alSym("str")) ||
+					alTruthy(xanVecKindP(k0)) ||
+					alTruthy(xanListKindP(k0))) {
+					return xanVcEvalVecOp(op, alTail(brs), alCons(xanVcLenBr(st, v0, k0), acc))
 				} else {
 					return alCons(nil, alCat("length unsupported on typed vector/type ", alStr(k0), " (use len)"))
 				}
@@ -16401,15 +16160,7 @@ func xanVcEvalVecOp(op any, brs any, acc any) any {
 					lid := alHead(lr)
 					s1 := alTail(lr)
 					return xanLetOk(
-						(r1(xanVcProveLe(s1, xanLinVarC(iId, -1), alCat(alStr(op), " index >= 0"))))(
-							r2(
-								xanVcProveLe(
-									r1,
-									xanLinAdd(xanLinSub(xanLinVar(iId), xanLinVar(lid)), xanLinConst(1)),
-									alCat(alStr(op), " index < len"),
-								),
-							),
-						),
+						(r2(xanVcProveIndex(s1, iId, lid, alStr(op))))(),
 						func() any {
 							ek := xanVcVecElemKind(vt)
 							ar := xanStApp(r2, alCat("vref:", alStr(vt)), alCons(alSym("vref"), vt), []any{vId, iId}, ek)
@@ -16464,16 +16215,7 @@ func xanVcEvalVecOp(op any, brs any, acc any) any {
 					lid := alHead(lr)
 					s1 := alTail(lr)
 					return xanLetOk(
-						(r1(xanVcProveLe(s1, xanLinVarC(iId, -1), alCat(alStr(op), " index >= 0"))))(
-							r2(
-								xanVcProveLe(
-									r1,
-									xanLinAdd(xanLinSub(xanLinVar(iId), xanLinVar(lid)), xanLinConst(1)),
-									alCat(alStr(op), " index < len"),
-								),
-							),
-							r3(xanVcProveVecElemRange(r2, vt, xId, nth(2, ks))),
-						),
+						(r2(xanVcProveIndex(s1, iId, lid, alStr(op))))(r3(xanVcProveVecElemRange(r2, vt, xId, nth(2, ks)))),
 						func() any {
 							ar := xanStApp(r3, alCat("vset:", alStr(vt)), alCons(alSym("vset"), vt), []any{vId, iId, xId}, vt)
 							nid := alHead(ar)
@@ -16550,13 +16292,13 @@ func xanVcEvalVecOp(op any, brs any, acc any) any {
 					return xanLetOk(
 						(r1(xanVcProveRange(s1, bId, 0, 255, "u8-vec-find byte")))(
 							r2(xanVcProveLe(r1, xanLinVarC(sId, -1), "u8-vec-find start >= 0")),
-							r3(xanVcProveLe(r2, xanLinSub(xanLinVar(sId), xanLinVar(lid)), "u8-vec-find start <= len")),
+							r3(xanVcProveLe(r2, xanLinDiff(sId, lid), "u8-vec-find start <= len")),
 						),
 						func() any {
 							ar := xanStApp(r3, "u8find", alSym("u8find"), []any{vId, bId, sId}, alSym("int"))
 							rid := alHead(ar)
 							s4 := xanStAddLe(alTail(ar), xanLinAdd(xanLinVarC(rid, -1), xanLinConst(-1)))
-							s5 := xanStAddLe(s4, xanLinAdd(xanLinSub(xanLinVar(rid), xanLinVar(lid)), xanLinConst(1)))
+							s5 := xanStAddLe(s4, xanLinLt(rid, lid))
 							return xanVcEvalVecOp(op, alTail(brs), alCons([]any{rid, alSym("int"), s5}, acc))
 						}(),
 					)
@@ -16614,6 +16356,19 @@ func xanVcEvalVecOp(op any, brs any, acc any) any {
 	}
 }
 
+// Shared result of the *-get-or / list-head-or lookups: prove an int default fix61 where the element kind ek may
+// hold an int, then return the lookup branch, whose value is unvalidated (stored values are never checked against T).
+// local
+func xanVcGetOrBr(op any, appOp any, ids any, dfltId any, dk any, ek any, st any) any {
+	return xanLetOk(
+		(s1(func() any { if (alEq(dk, alSym("int")) && (alEq(ek, alSym("int")) || alTruthy(xanKindOptOrUnionHasIntP(ek)))) { return xanVcProveRange(st, dfltId, xanFxMin(), xanFxMax(), alCat(alStr(op), " default fix61")) }; return alCons(true, st) }()))(),
+		func() any {
+			ar := xanStApp(s1, alStr(appOp), appOp, ids, ek)
+			return alCons(true, []any{alHead(ar), xanUtdKind(ek), alTail(ar)})
+		}(),
+	)
+}
+
 // Symbolically evaluate safe stdlib helpers (map-get-or, get-or, vec-get-or, pvec-get-or, list-head-or, try-parse-lisp),
 // checking argument types and fix61 defaults; element results are opaque terms of unvalidated (utd) kind.
 func xanVcEvalSafeStdlib(op any, brs any, acc any) any {
@@ -16634,80 +16389,33 @@ func xanVcEvalSafeStdlib(op any, brs any, acc any) any {
 				dk := nth(2, ks)
 				if (!(pairp(mk) && alEq(alHead(mk), alSym("map")) && pairp(alTail(mk)))) {
 					return xanErrCat(alStr(op), " requires parameterized (map K V) container")
+				} else if (!(alTruthy(xanKindCompatP(kk, alHead(alTail(mk)))) &&
+					alTruthy(xanKindCompatP(dk, alTail(alTail(mk)))))) {
+					return xanErrCat(alStr(op), " key/default type mismatch")
 				} else {
-					expKk := alHead(alTail(mk))
-					expVk := alTail(alTail(mk))
-					if (!(alTruthy(xanKindCompatP(kk, expKk)) && alTruthy(xanKindCompatP(dk, expVk)))) {
-						return xanErrCat(alStr(op), " key/default type mismatch")
-					} else {
-						return xanLetOk(
-							(s1(
-								func() any {
-									if (alEq(dk, alSym("int")) &&
-										(alEq(expVk, alSym("int")) || alTruthy(xanKindOptOrUnionHasIntP(expVk)))) {
-										return xanVcProveRange(st, nth(2, ids), xanFxMin(), xanFxMax(), alCat(alStr(op), " default fix61"))
-									} else {
-										return alCons(true, st)
-									}
-								}(),
-							))(),
-							func() any {
-								ar := xanStApp(s1, "map-get-or", alSym("map-get-or"), ids, expVk)
-								rid := alHead(ar)
-								return xanVcEvalSafeStdlib(op, alTail(brs), alCons([]any{rid, xanUtdKind(expVk), alTail(ar)}, acc))
-							}(),
-						)
-					}
+					return xanLetOk(
+						(br(xanVcGetOrBr(op, alSym("map-get-or"), ids, nth(2, ids), dk, alTail(alTail(mk)), st)))(),
+						xanVcEvalSafeStdlib(op, alTail(brs), alCons(br, acc)),
+					)
 				}
 			}
-		} else if alEq(op, alSym("vec-get-or")) {
+		} else if (alEq(op, alSym("vec-get-or")) || alEq(op, alSym("pvec-get-or"))) {
 			if (!(nargs == 3)) {
-				return alCons(nil, "vec-get-or requires 3 args")
+				return xanErrCat(alStr(op), " requires 3 args")
 			} else {
+				tag := func() any { if alEq(op, alSym("vec-get-or")) { return alSym("vec") }; return alSym("pvec") }()
 				vk := nth(0, ks)
 				ik := nth(1, ks)
 				dk := nth(2, ks)
-				if (!(pairp(vk) && alEq(alHead(vk), alSym("vec")) && alEq(ik, alSym("int")))) {
-					return alCons(nil, "vec-get-or requires parameterized (vec T) and i64 index")
+				if (!(pairp(vk) && alEq(alHead(vk), tag) && alEq(ik, alSym("int")))) {
+					return alCons(nil, alCat(alStr(op), " requires parameterized (", alStr(tag), " T) and i64 index"))
+				} else if (!(alTruthy(xanKindCompatP(dk, alTail(vk))))) {
+					return xanErrCat(alStr(op), " default type mismatch")
 				} else {
-					ek := alTail(vk)
-					if (!(alTruthy(xanKindCompatP(dk, ek)))) {
-						return alCons(nil, "vec-get-or default type mismatch")
-					} else {
-						return xanLetOk(
-							(s1(func() any { if (alEq(dk, alSym("int")) && (alEq(ek, alSym("int")) || alTruthy(xanKindOptOrUnionHasIntP(ek)))) { return xanVcProveRange(st, nth(2, ids), xanFxMin(), xanFxMax(), "vec-get-or default fix61") }; return alCons(true, st) }()))(),
-							func() any {
-								ar := xanStApp(s1, "vec-get-or", alSym("vec-get-or"), ids, ek)
-								rid := alHead(ar)
-								return xanVcEvalSafeStdlib(op, alTail(brs), alCons([]any{rid, xanUtdKind(ek), alTail(ar)}, acc))
-							}(),
-						)
-					}
-				}
-			}
-		} else if alEq(op, alSym("pvec-get-or")) {
-			if (!(nargs == 3)) {
-				return alCons(nil, "pvec-get-or requires 3 args")
-			} else {
-				pvk := nth(0, ks)
-				ik := nth(1, ks)
-				dk := nth(2, ks)
-				if (!(pairp(pvk) && alEq(alHead(pvk), alSym("pvec")) && alEq(ik, alSym("int")))) {
-					return alCons(nil, "pvec-get-or requires parameterized (pvec T) and i64 index")
-				} else {
-					ek := alTail(pvk)
-					if (!(alTruthy(xanKindCompatP(dk, ek)))) {
-						return alCons(nil, "pvec-get-or default type mismatch")
-					} else {
-						return xanLetOk(
-							(s1(func() any { if (alEq(dk, alSym("int")) && (alEq(ek, alSym("int")) || alTruthy(xanKindOptOrUnionHasIntP(ek)))) { return xanVcProveRange(st, nth(2, ids), xanFxMin(), xanFxMax(), "pvec-get-or default fix61") }; return alCons(true, st) }()))(),
-							func() any {
-								ar := xanStApp(s1, "pvec-get-or", alSym("pvec-get-or"), ids, ek)
-								rid := alHead(ar)
-								return xanVcEvalSafeStdlib(op, alTail(brs), alCons([]any{rid, xanUtdKind(ek), alTail(ar)}, acc))
-							}(),
-						)
-					}
+					return xanLetOk(
+						(br(xanVcGetOrBr(op, op, ids, nth(2, ids), dk, alTail(vk), st)))(),
+						xanVcEvalSafeStdlib(op, alTail(brs), alCons(br, acc)),
+					)
 				}
 			}
 		} else if alEq(op, alSym("list-head-or")) {
@@ -16724,12 +16432,8 @@ func xanVcEvalSafeStdlib(op any, brs any, acc any) any {
 						return alCons(nil, "list-head-or default type mismatch")
 					} else {
 						return xanLetOk(
-							(s1(func() any { if (alEq(dk, alSym("int")) && (alEq(ek, alSym("int")) || alTruthy(xanKindOptOrUnionHasIntP(ek)))) { return xanVcProveRange(st, nth(1, ids), xanFxMin(), xanFxMax(), "list-head-or default fix61") }; return alCons(true, st) }()))(),
-							func() any {
-								ar := xanStApp(s1, "list-head-or", alSym("list-head-or"), ids, ek)
-								rid := alHead(ar)
-								return xanVcEvalSafeStdlib(op, alTail(brs), alCons([]any{rid, xanUtdKind(ek), alTail(ar)}, acc))
-							}(),
+							(br(xanVcGetOrBr(op, op, ids, nth(1, ids), dk, ek, st)))(),
+							xanVcEvalSafeStdlib(op, alTail(brs), alCons(br, acc)),
 						)
 					}
 				} else {
@@ -16843,7 +16547,7 @@ func xanVcMatchPat(pat any, sv any, sk0 any, env any, st any, genv any, fromOr a
 		return alCons(nil, alCat("Literal pattern on an unvalidated value (payload, element or generic field) is unmodeled: ", alStr(sk)))
 	} else if alEq(pat, alSym("_")) {
 		return alCons(true, []any{[]any{alCons(env, st)}, nil})
-	} else if (symbolp(pat) && (!(pat == nil)) && (!(alEq(pat, true)))) {
+	} else if alTruthy(xanNameSymP(pat)) {
 		vmap := xanGeVmap(genv)
 		if (alHas(vmap, pat) && (alAt(alGet(vmap, pat), 2) == nil)) {
 			if (!(pairp(sk) &&
@@ -17319,7 +17023,7 @@ func xanStEventList(sts any, kind any, tids any, acc any) any {
 // Canonical arity-check shape of a match pattern: binders become `_` (they never trap), constructor heads and
 // literals stay, so matches differing only in binder names share one trap-event kind.
 func xanEvPatShape(pat any, vmap any) any {
-	if (symbolp(pat) && (!(pat == nil)) && (!(alEq(pat, true)))) {
+	if alTruthy(xanNameSymP(pat)) {
 		if (alHas(vmap, pat) && (alAt(alGet(vmap, pat), 2) == nil)) {
 			return pat
 		} else {
@@ -17664,9 +17368,9 @@ func xanVcProveLexDec(curIds any, argIds any, st any) any {
 		c0 := alHead(curIds)
 		a0 := alHead(argIds)
 		return xanLetOk(
-			(st1(xanVcProveLe(st, xanLinSub(xanLinVar(a0), xanLinVar(c0)), "decreases measure <= previous")))(),
+			(st1(xanVcProveLe(st, xanLinDiff(a0, c0), "decreases measure <= previous")))(),
 			func() any {
-				stEq := xanStAddEqInt(st1, xanLinSub(xanLinVar(a0), xanLinVar(c0)))
+				stEq := xanStAddEqInt(st1, xanLinDiff(a0, c0))
 				if (alTail(curIds) == nil) {
 					dr := xanStCheckDead(stEq)
 					if alEq(alHead(dr), alSym("dead")) {
@@ -17985,10 +17689,7 @@ func xanVcCheckArgKinds(aks any, pkinds any, fnNm any) any {
 // Elements can be heterogeneous quoted datums, so do NOT assert element types.
 func xanVcEvalVecLit(st any, n any) any {
 	ar := xanStAllocFresh(st, []any{alSym("var"), "__vec_lit", alSym("vec")})
-	vid := alHead(ar)
-	lr := xanStVlen(alTail(ar), vid)
-	s2 := xanStAddEqInt(alTail(lr), xanLinAdd(xanLinVar(alHead(lr)), xanLinConst((0 - n))))
-	return alCons(true, []any{[]any{vid, alSym("vec"), s2}})
+	return alCons(true, []any{[]any{alHead(ar), alSym("vec"), xanStAssumeVlen(alTail(ar), alHead(ar), n)}})
 }
 
 // Evaluate one quoted datum inside a vector literal against an expected tuple slot kind.
@@ -18197,18 +17898,22 @@ func xanVcEvalVecCtorBrs(brs any, mode any, targetK any, acc any) any {
 				(s1(xanVcCheckVecHomogElems(aids, aks, ek, st)))(),
 				func() any {
 					ar := xanStApp(s1, "vec", alSym("vec"), aids, targetK)
-					vid := alHead(ar)
-					lr := xanStVlen(alTail(ar), vid)
-					s2 := xanStAddEqInt(alTail(lr), xanLinAdd(xanLinVar(alHead(lr)), xanLinConst((0 - n))))
-					return xanVcEvalVecCtorBrs(alTail(brs), mode, targetK, alCons([]any{vid, targetK, s2}, acc))
+					return xanVcEvalVecCtorBrs(
+						alTail(brs),
+						mode,
+						targetK,
+						alCons([]any{alHead(ar), targetK, xanStAssumeVlen(alTail(ar), alHead(ar), n)}, acc),
+					)
 				}(),
 			)
 		} else if alEq(mode, alSym("raw-vec")) {
 			ar := xanStAllocFresh(st, []any{alSym("var"), "__vec", alSym("vec")})
-			vid := alHead(ar)
-			lr := xanStVlen(alTail(ar), vid)
-			s2 := xanStAddEqInt(alTail(lr), xanLinAdd(xanLinVar(alHead(lr)), xanLinConst((0 - n))))
-			return xanVcEvalVecCtorBrs(alTail(brs), mode, targetK, alCons([]any{vid, alSym("vec"), s2}, acc))
+			return xanVcEvalVecCtorBrs(
+				alTail(brs),
+				mode,
+				targetK,
+				alCons([]any{alHead(ar), alSym("vec"), xanStAssumeVlen(alTail(ar), alHead(ar), n)}, acc),
+			)
 		} else {
 			return xanLetOk(
 				(ir(xanVcInferTupleKinds(aks, nil, nil)))(),
@@ -19086,38 +18791,14 @@ func xanVcEval(expr any, env any, st any, genv any, expK any) any {
 					return alCons(true, xanAppendFast(tbrs, fbrs))
 				}(),
 			)
-		} else if (alEq(hd, alSym("+")) && (alen >= 2)) {
-			if (alen == 2) {
-				return xanLetOk((ar(xanVcEvalArgs(args, env, st, genv)))(), xanVcEvalArithOp(alSym("+"), nil, ar, nil))
-			} else {
-				return xanVcEval(
-					alCons(alSym("+"), alCons([]any{alSym("+"), nth(0, args), nth(1, args)}, alTail(alTail(args)))),
-					env,
-					st,
-					genv,
-					expK,
-				)
-			}
-		} else if (alEq(hd, alSym("*")) && (alen >= 2)) {
-			if (alen == 2) {
-				return xanLetOk((ar(xanVcEvalArgs(args, env, st, genv)))(), xanVcEvalArithOp(alSym("*"), nil, ar, nil))
-			} else {
-				return xanVcEval(
-					alCons(alSym("*"), alCons([]any{alSym("*"), nth(0, args), nth(1, args)}, alTail(alTail(args)))),
-					env,
-					st,
-					genv,
-					expK,
-				)
-			}
 		} else if (alEq(hd, alSym("-")) && (alen == 1)) {
 			return xanVcEval([]any{alSym("-"), 0, alHead(args)}, env, st, genv, expK)
-		} else if (alEq(hd, alSym("-")) && (alen >= 2)) {
+		} else if ((alEq(hd, alSym("+")) || alEq(hd, alSym("*")) || alEq(hd, alSym("-"))) && (alen >= 2)) {
 			if (alen == 2) {
-				return xanLetOk((ar(xanVcEvalArgs(args, env, st, genv)))(), xanVcEvalArithOp(alSym("-"), nil, ar, nil))
+				return xanLetOk((ar(xanVcEvalArgs(args, env, st, genv)))(), xanVcEvalArithOp(hd, nil, ar, nil))
 			} else {
 				return xanVcEval(
-					alCons(alSym("-"), alCons([]any{alSym("-"), nth(0, args), nth(1, args)}, alTail(alTail(args)))),
+					alCons(hd, alCons([]any{hd, nth(0, args), nth(1, args)}, alTail(alTail(args)))),
 					env,
 					st,
 					genv,
@@ -21053,6 +20734,12 @@ func xanUntypedSafetyBinds(bs any, bvars any, outBvars any, env any, outEnv any,
 	}
 }
 
+// Fail an untyped-function safety audit with a "Safety error in untyped <ctx>: <msg>" Result.
+// local
+func xanUsFail(ctx any, msg any) any {
+	return alCons(nil, alCat("Safety error in untyped ", ctx, ": ", msg))
+}
+
 // Strict fail-closed safety checker for untyped pure functions, rejecting trapping ops, recursion, and typed-callee calls.
 func xanUntypedSafetyExpr(expr any, bvars any, env any, tsigs any, vmap any, sopmap any, fnmap any, ctx any) any {
 	if (numberp(expr) || stringp(expr) || (expr == nil) || alEq(expr, true) || vecp(expr)) {
@@ -21061,14 +20748,17 @@ func xanUntypedSafetyExpr(expr any, bvars any, env any, tsigs any, vmap any, sop
 		if alHas(bvars, expr) {
 			return alCons(true, nil)
 		} else if alHas(vmap, expr) {
-			return alCons(nil, alCat("Safety error in untyped ", ctx, ": nullary/ADT constructor '", alStr(expr), "' cannot be used bare in expression position"))
+			return xanUsFail(
+				ctx,
+				alCat("nullary/ADT constructor '", alStr(expr), "' cannot be used bare in expression position"),
+			)
 		} else {
-			return alCons(nil, alCat("Safety error in untyped ", ctx, ": unbound or unverified symbol '", alStr(expr), "'"))
+			return xanUsFail(ctx, alCat("unbound or unverified symbol '", alStr(expr), "'"))
 		}
 	} else if (!pairp(expr)) {
-		return alCons(nil, alCat("Safety error in untyped ", ctx, ": unsupported literal value"))
+		return xanUsFail(ctx, "unsupported literal value")
 	} else if (!alTruthy(xanProperListP(expr))) {
-		return alCons(nil, alCat("Safety error in untyped ", ctx, ": improper list expression"))
+		return xanUsFail(ctx, "improper list expression")
 	} else {
 		hd := alHead(expr)
 		args := alTail(expr)
@@ -21076,7 +20766,7 @@ func xanUntypedSafetyExpr(expr any, bvars any, env any, tsigs any, vmap any, sop
 		if (alEq(hd, alSym("quote")) || alEq(hd, alSym("__xa_vec_lit"))) {
 			return alCons(true, nil)
 		} else if alEq(hd, alSym("__xan_float")) {
-			return alCons(nil, alCat("Safety error in untyped ", ctx, ": unsupported float literal syntax in Alien"))
+			return xanUsFail(ctx, "unsupported float literal syntax in Alien")
 		} else if (alEq(hd, alSym("let")) || alEq(hd, alSym("par-let")) || alEq(hd, alSym("let*"))) {
 			return xanLetOk(
 				(br(
@@ -21104,12 +20794,15 @@ func xanUntypedSafetyExpr(expr any, bvars any, env any, tsigs any, vmap any, sop
 				(bv(xanParseBindSpecs(rawVars, alCat(alStr(hd), " in ", ctx))))(),
 				func() any {
 					if alTruthy(alAt(bv, 2)) {
-						return alCons(nil, alCat("Safety error in untyped ", ctx, ": typed ", alStr(hd), " binders require type annotations on enclosing function"))
+						return xanUsFail(
+							ctx,
+							alCat("typed ", alStr(hd), " binders require type annotations on enclosing function"),
+						)
 					} else if (!(pairp(prod) &&
 						alEq(alHead(prod), alSym("values")) &&
 						alTruthy(xanProperListP(prod)) &&
 						(xanProperListLen(alAt(bv, 0)) == xanProperListLen(alTail(prod))))) {
-						return alCons(nil, alCat("Safety error in untyped ", ctx, ": ", alStr(hd), " requires (values ...) producer with matching arity"))
+						return xanUsFail(ctx, alCat(alStr(hd), " requires (values ...) producer with matching arity"))
 					} else {
 						return xanLetOk(
 							(pr(xanUntypedSafetyList(alTail(prod), bvars, env, tsigs, vmap, sopmap, fnmap, ctx)))(),
@@ -21144,7 +20837,7 @@ func xanUntypedSafetyExpr(expr any, bvars any, env any, tsigs any, vmap any, sop
 			)
 		} else if (alEq(hd, alSym("match")) && (alen >= 2)) {
 			if (!(alTruthy(xanUntypedMatchHasCatchallP(alTail(args), vmap)))) {
-				return alCons(nil, alCat("Safety error in untyped ", ctx, ": match requires an unconditional wildcard/variable catch-all clause"))
+				return xanUsFail(ctx, "match requires an unconditional wildcard/variable catch-all clause")
 			} else {
 				return xanLetOk(
 					(sr(xanUntypedSafetyExpr(alHead(args), bvars, env, tsigs, vmap, sopmap, fnmap, ctx)))(),
@@ -21156,7 +20849,10 @@ func xanUntypedSafetyExpr(expr any, bvars any, env any, tsigs any, vmap any, sop
 			if ((alAt(sig, 0) == nil) && (alAt(sig, 3) == nil) && (alAt(sig, 8) == nil) && (alen == 0)) {
 				return alCons(true, nil)
 			} else {
-				return alCons(nil, alCat("Safety error in untyped ", ctx, ": cannot call typed/contracted function '", alStr(hd), "' from untyped function (add type annotations to caller)"))
+				return xanUsFail(
+					ctx,
+					alCat("cannot call typed/contracted function '", alStr(hd), "' from untyped function (add type annotations to caller)"),
+				)
 			}
 		} else if ((alEq(hd, alSym("null")) ||
 				alEq(hd, alSym("pairp")) ||
@@ -21206,7 +20902,7 @@ func xanUntypedSafetyExpr(expr any, bvars any, env any, tsigs any, vmap any, sop
 			if alTruthy(xanUntypedFxConstOkP(hd, args)) {
 				return xanUntypedSafetyList(args, bvars, env, tsigs, vmap, sopmap, fnmap, ctx)
 			} else {
-				return alCons(nil, alCat("Safety error in untyped ", ctx, ": unprovable fixnum bounds/overflow in (", alStr(hd), " ...)"))
+				return xanUsFail(ctx, alCat("unprovable fixnum bounds/overflow in (", alStr(hd), " ...)"))
 			}
 		} else if (alEq(hd, alSym("+")) ||
 			alEq(hd, alSym("-")) ||
@@ -21216,7 +20912,7 @@ func xanUntypedSafetyExpr(expr any, bvars any, env any, tsigs any, vmap any, sop
 			if alTruthy(xanUntypedIntConstExprP(expr)) {
 				return xanUntypedSafetyList(args, bvars, env, tsigs, vmap, sopmap, fnmap, ctx)
 			} else {
-				return alCons(nil, alCat("Safety error in untyped ", ctx, ": unprovable integer operands/divisor in (", alStr(hd), " ...)"))
+				return xanUsFail(ctx, alCat("unprovable integer operands/divisor in (", alStr(hd), " ...)"))
 			}
 		} else if (alEq(hd, alSym("<")) ||
 			alEq(hd, alSym("<=")) ||
@@ -21226,7 +20922,7 @@ func xanUntypedSafetyExpr(expr any, bvars any, env any, tsigs any, vmap any, sop
 			if ((alen == 2) && alTruthy(xanUntypedIntConstListP(args))) {
 				return xanUntypedSafetyList(args, bvars, env, tsigs, vmap, sopmap, fnmap, ctx)
 			} else {
-				return alCons(nil, alCat("Safety error in untyped ", ctx, ": unprovable integer comparison in (", alStr(hd), " ...)"))
+				return xanUsFail(ctx, alCat("unprovable integer comparison in (", alStr(hd), " ...)"))
 			}
 		} else if (alEq(hd, alSym("eq")) && (alen == 2)) {
 			a := nth(0, args)
@@ -21241,7 +20937,7 @@ func xanUntypedSafetyExpr(expr any, bvars any, env any, tsigs any, vmap any, sop
 				alTruthy(xanUntypedIsFxLit(b))) {
 				return xanUntypedSafetyList(args, bvars, env, tsigs, vmap, sopmap, fnmap, ctx)
 			} else {
-				return alCons(nil, alCat("Safety error in untyped ", ctx, ": eq on potentially heap/bigint values"))
+				return xanUsFail(ctx, "eq on potentially heap/bigint values")
 			}
 		} else if (alEq(hd, alSym("i64-vec-make")) ||
 			alEq(hd, alSym("i32-vec-make")) ||
@@ -21270,7 +20966,7 @@ func xanUntypedSafetyExpr(expr any, bvars any, env any, tsigs any, vmap any, sop
 				alTruthy(xanUntypedElemConstOkP(vt, nth(1, args)))) {
 				return xanUntypedSafetyList(args, bvars, env, tsigs, vmap, sopmap, fnmap, ctx)
 			} else {
-				return alCons(nil, alCat("Safety error in untyped ", ctx, ": unprovable cap/element domain in ", alStr(hd)))
+				return xanUsFail(ctx, alCat("unprovable cap/element domain in ", alStr(hd)))
 			}
 		} else if (alEq(hd, alSym("i64-vec-from-list")) ||
 			alEq(hd, alSym("i32-vec-from-list")) ||
@@ -21280,7 +20976,7 @@ func xanUntypedSafetyExpr(expr any, bvars any, env any, tsigs any, vmap any, sop
 			if (!(xanUntypedConstVecInfo(expr, env) == nil)) {
 				return xanUntypedSafetyList(args, bvars, env, tsigs, vmap, sopmap, fnmap, ctx)
 			} else {
-				return alCons(nil, alCat("Safety error in untyped ", ctx, ": unprovable literal list/domain in ", alStr(hd)))
+				return xanUsFail(ctx, alCat("unprovable literal list/domain in ", alStr(hd)))
 			}
 		} else if (alEq(hd, alSym("i64-vec-len")) ||
 			alEq(hd, alSym("i32-vec-len")) ||
@@ -21311,7 +21007,7 @@ func xanUntypedSafetyExpr(expr any, bvars any, env any, tsigs any, vmap any, sop
 			if ((!(vi == nil)) && alEq(alHead(vi), want)) {
 				return xanUntypedSafetyList(args, bvars, env, tsigs, vmap, sopmap, fnmap, ctx)
 			} else {
-				return alCons(nil, alCat("Safety error in untyped ", ctx, ": unprovable vector type in ", alStr(hd)))
+				return xanUsFail(ctx, alCat("unprovable vector type in ", alStr(hd)))
 			}
 		} else if (alEq(hd, alSym("i64-vec-ref")) ||
 			alEq(hd, alSym("i32-vec-ref")) ||
@@ -21338,7 +21034,7 @@ func xanUntypedSafetyExpr(expr any, bvars any, env any, tsigs any, vmap any, sop
 			if ((!(vi == nil)) && alEq(alHead(vi), want) && numberp(idx) && (idx >= 0) && (idx < alTail(vi))) {
 				return xanUntypedSafetyList(args, bvars, env, tsigs, vmap, sopmap, fnmap, ctx)
 			} else {
-				return alCons(nil, alCat("Safety error in untyped ", ctx, ": unprovable kind/bounds in ", alStr(hd)))
+				return xanUsFail(ctx, alCat("unprovable kind/bounds in ", alStr(hd)))
 			}
 		} else if (alEq(hd, alSym("i64-vec-set")) ||
 			alEq(hd, alSym("i32-vec-set")) ||
@@ -21371,7 +21067,7 @@ func xanUntypedSafetyExpr(expr any, bvars any, env any, tsigs any, vmap any, sop
 				alTruthy(xanUntypedElemConstOkP(want, val))) {
 				return xanUntypedSafetyList(args, bvars, env, tsigs, vmap, sopmap, fnmap, ctx)
 			} else {
-				return alCons(nil, alCat("Safety error in untyped ", ctx, ": unprovable kind/bounds/domain in ", alStr(hd)))
+				return xanUsFail(ctx, alCat("unprovable kind/bounds/domain in ", alStr(hd)))
 			}
 		} else if (alEq(hd, alSym("i32-vec-add")) ||
 			alEq(hd, alSym("f32-vec-add")) ||
@@ -21399,7 +21095,7 @@ func xanUntypedSafetyExpr(expr any, bvars any, env any, tsigs any, vmap any, sop
 				(alTail(v1) == alTail(v2))) {
 				return xanUntypedSafetyList(args, bvars, env, tsigs, vmap, sopmap, fnmap, ctx)
 			} else {
-				return alCons(nil, alCat("Safety error in untyped ", ctx, ": unprovable kind/equal lengths in ", alStr(hd)))
+				return xanUsFail(ctx, alCat("unprovable kind/equal lengths in ", alStr(hd)))
 			}
 		} else if (alEq(hd, alSym("f32-vec-scale")) || alEq(hd, alSym("f64-vec-scale"))) {
 			want := func() any { if alEq(hd, alSym("f32-vec-scale")) { return alSym("f32vec") }; return alSym("f64vec") }()
@@ -21408,7 +21104,7 @@ func xanUntypedSafetyExpr(expr any, bvars any, env any, tsigs any, vmap any, sop
 			if ((!(vi == nil)) && alEq(alHead(vi), want) && alTruthy(xanUntypedF64LitP(k))) {
 				return xanUntypedSafetyList(args, bvars, env, tsigs, vmap, sopmap, fnmap, ctx)
 			} else {
-				return alCons(nil, alCat("Safety error in untyped ", ctx, ": unprovable kind/float scalar in ", alStr(hd)))
+				return xanUsFail(ctx, alCat("unprovable kind/float scalar in ", alStr(hd)))
 			}
 		} else if alEq(hd, alSym("u8-vec-find")) {
 			vi := func() any { if (alen == 3) { return xanUntypedConstVecInfo(nth(0, args), env) }; return nil }()
@@ -21424,22 +21120,25 @@ func xanUntypedSafetyExpr(expr any, bvars any, env any, tsigs any, vmap any, sop
 				(s <= alTail(vi))) {
 				return xanUntypedSafetyList(args, bvars, env, tsigs, vmap, sopmap, fnmap, ctx)
 			} else {
-				return alCons(nil, alCat("Safety error in untyped ", ctx, ": unprovable kind/bounds in u8-vec-find"))
+				return xanUsFail(ctx, "unprovable kind/bounds in u8-vec-find")
 			}
 		} else if alTruthy(xanIsTypedVecOpP(hd)) {
-			return alCons(nil, alCat("Safety error in untyped ", ctx, ": unverified typed vector op ", alStr(hd)))
+			return xanUsFail(ctx, alCat("unverified typed vector op ", alStr(hd)))
 		} else if (alHas(fnmap, hd) && (!(alHas(tsigs, hd))) && (!(alHas(sopmap, hd))) && (!(alHas(vmap, hd)))) {
 			fd := alGet(fnmap, hd)
 			wantN := xanProperListLen(alAt(fd, 1))
 			if alTruthy(alAt(fd, 12)) {
-				return alCons(nil, alCat("Safety error in untyped ", ctx, ": cannot call variadic &rest function ", alStr(hd)))
+				return xanUsFail(ctx, alCat("cannot call variadic &rest function ", alStr(hd)))
 			} else if (!(alen == wantN)) {
-				return alCons(nil, alCat("Safety error in untyped ", ctx, ": arity mismatch calling ", alStr(hd)))
+				return xanUsFail(ctx, alCat("arity mismatch calling ", alStr(hd)))
 			} else {
 				return xanUntypedSafetyList(args, bvars, env, tsigs, vmap, sopmap, fnmap, ctx)
 			}
 		} else {
-			return alCons(nil, alCat("Safety error in untyped ", ctx, ": unverified or potentially trapping op (", alStr(hd), " ...) requires type annotations"))
+			return xanUsFail(
+				ctx,
+				alCat("unverified or potentially trapping op (", alStr(hd), " ...) requires type annotations"),
+			)
 		}
 	}
 }
@@ -22023,22 +21722,12 @@ func xanT9cScalarTypeP(s any) any {
 // the modelled scalars plus the declared pure struct and data types collected in `mts`.
 func xanT9cModeledTypeP(ty any, mts any) any {
 	return alAnd(
-		symbolp(ty),
+		xanNameSymP(ty),
 		func() any {
-			return alAnd(
-				(!(ty == nil)),
-				func() any {
-					return alAnd(
-						(!(alEq(ty, true))),
-						func() any {
-							return func() any {
-								s := xanT9cLc(ty)
-								return alOr(xanT9cScalarTypeP(s), func() any { return alHas(mts, s) })
-							}()
-						},
-					)
-				},
-			)
+			return func() any {
+				s := xanT9cLc(ty)
+				return alOr(xanT9cScalarTypeP(s), func() any { return alHas(mts, s) })
+			}()
 		},
 	)
 }
@@ -22046,7 +21735,7 @@ func xanT9cModeledTypeP(ty any, mts any) any {
 // A readable type expression: a plain symbol, or a proper list of such shapes and numeric lengths. Anything
 // else (a sigil, a qualified name, a value) is refused so no junk can reach the receiver resolver.
 func xanT9cTypeExprP(ty any) any {
-	if (symbolp(ty) && (!(ty == nil)) && (!(alEq(ty, true)))) {
+	if alTruthy(xanNameSymP(ty)) {
 		return ((!alTruthy(xanSymBangP(ty))) && (!alTruthy(xanHasSlashP(alStr(ty)))))
 	} else if (pairp(ty) && alTruthy(xanProperListP(ty))) {
 		return xanT9cTypeExprsP(ty)
@@ -22077,11 +21766,6 @@ func xanT9cTyHead(ty any) any {
 	} else {
 		return ""
 	}
-}
-
-// True for the `(list T)` spine `cdr` preserves and `cons` rebuilds.
-func xanT9cListTyP(ty any) any {
-	return (alEqual(xanT9cTyHead(ty), "list") && (xanProperListLen(ty) == 2))
 }
 
 // Type `car` reads: the element of a `(list T)` or `(pvec T)`, or the left component of a `(pair A B)`.
@@ -22167,7 +21851,7 @@ func xanT9cMtsSfields(fs any, acc any) any {
 func xanT9cMtsDfields(vars any, acc any) any {
 	if (vars == nil) {
 		return alCons(true, acc)
-	} else if (symbolp(alHead(vars)) && (!(alHead(vars) == nil)) && (!(alEq(alHead(vars), true)))) {
+	} else if alTruthy(xanNameSymP(alHead(vars))) {
 		return xanT9cMtsDfields(alTail(vars), acc)
 	} else if (pairp(alHead(vars)) &&
 		alTruthy(xanProperListP(alHead(vars))) &&
@@ -22198,9 +21882,7 @@ func xanT9cMtsCands(forms any, acc any) any {
 					alTruthy(xanProperListP(f)) &&
 					symbolp(alHead(f)) &&
 					pairp(alTail(f)) &&
-					symbolp(alHead(alTail(f))) &&
-					(!(alHead(alTail(f)) == nil)) &&
-					(!(alEq(alHead(alTail(f)), true))))) {
+					alTruthy(xanNameSymP(alHead(alTail(f)))))) {
 					return acc
 				} else {
 					hd := alHead(f)
@@ -22241,9 +21923,7 @@ func xanT9cMtsSeed(keys any, acc any) any {
 func xanT9cMtsFieldsOkP(tys any, cur any) any {
 	if (tys == nil) {
 		return true
-	} else if (!(symbolp(alHead(tys)) &&
-		(!(alHead(tys) == nil)) &&
-		(!(alEq(alHead(tys), true))) &&
+	} else if (!(alTruthy(xanNameSymP(alHead(tys))) &&
 		alTruthy(func() any {
 			s := xanT9cLc(alHead(tys))
 			return alOr(xanT9cScalarTypeP(s), func() any { return alHas(cur, s) })
@@ -22317,7 +21997,7 @@ func xanT9cSopStruct(nm any, fs any, acc any) any {
 
 // Result types of the constructor, predicate and accessors of one data variant.
 func xanT9cSopVar(dnm any, v any, acc any) any {
-	if (symbolp(v) && (!(v == nil)) && (!(alEq(v, true)))) {
+	if alTruthy(xanNameSymP(v)) {
 		return alPut(alPut(acc, xanT9cLc(v), dnm), alCat(xanT9cLc(v), "-p"), alSym("bool"))
 	} else {
 		vstr := xanT9cLc(alHead(v))
@@ -22366,9 +22046,7 @@ func xanT9cSops(forms any, acc any) any {
 					alTruthy(xanProperListP(f)) &&
 					symbolp(alHead(f)) &&
 					pairp(alTail(f)) &&
-					symbolp(alHead(alTail(f))) &&
-					(!(alHead(alTail(f)) == nil)) &&
-					(!(alEq(alHead(alTail(f)), true))))) {
+					alTruthy(xanNameSymP(alHead(alTail(f)))))) {
 					return acc
 				} else {
 					hd := alHead(f)
@@ -22731,7 +22409,7 @@ func xanT9cReservedNameP(nm any) any {
 // A trait method parameter or return type is either the trait's own type variable or a modelled type.
 func xanT9cMtypeOkP(ty any, tvlc any, mts any) any {
 	return alOr(
-		(symbolp(ty) && (!(ty == nil)) && (!(alEq(ty, true))) && alEqual(xanT9cLc(ty), tvlc)),
+		alAnd(xanNameSymP(ty), func() any { return alEqual(xanT9cLc(ty), tvlc) }),
 		func() any {
 			return xanT9cModeledTypeP(ty, mts)
 		},
@@ -22749,9 +22427,7 @@ func xanT9cParseMparams(ps any, tvlc any, seen any, acc any, ctx any, mts any) a
 		if (!(pairp(p) &&
 			alTruthy(xanProperListP(p)) &&
 			(xanProperListLen(p) == 2) &&
-			symbolp(alHead(p)) &&
-			(!(alHead(p) == nil)) &&
-			(!(alEq(alHead(p), true))) &&
+			alTruthy(xanNameSymP(alHead(p))) &&
 			(!alTruthy(xanSymBangP(alHead(p)))))) {
 			return xanErrCat("Every parameter must be a typed (name type) pair in ", ctx)
 		} else if alHas(seen, xanT9cLc(alHead(p))) {
@@ -22800,9 +22476,7 @@ func xanT9cParseMethod(spec any, tvlc any, tname any, mts any) any {
 	ctx := alCat("trait method in trait ", alStr(tname))
 	if (!(pairp(spec) && alTruthy(xanProperListP(spec)) && (xanProperListLen(spec) >= 4))) {
 		return xanErrCat("Malformed ", ctx)
-	} else if (!(symbolp(alHead(spec)) &&
-		(!(alHead(spec) == nil)) &&
-		(!(alEq(alHead(spec), true))) &&
+	} else if (!(alTruthy(xanNameSymP(alHead(spec))) &&
 		(!alTruthy(xanSymBangP(alHead(spec)))) &&
 		(!alTruthy(xanHasSlashP(alStr(alHead(spec))))))) {
 		return xanErrCat("Invalid method name in ", ctx)
@@ -22982,9 +22656,7 @@ func xanT9cParseImplDef(d any, trec any, trlc any, tylc any, tname any) any {
 		symbolp(alHead(d)) &&
 		alEq(alHead(d), alSym("def")))) {
 		return xanErrCat("Every member must be a plain typed (def ...) method in ", ctx)
-	} else if (!(symbolp(alHead(alTail(d))) &&
-		(!(alHead(alTail(d)) == nil)) &&
-		(!(alEq(alHead(alTail(d)), true))))) {
+	} else if (!alTruthy(xanNameSymP(alHead(alTail(d))))) {
 		return xanErrCat("An impl method may not carry type parameters in ", ctx)
 	} else if (xanT9cFindMethod(alAt(trec, 2), xanT9cLc(alHead(alTail(d)))) == nil) {
 		return xanErrCat("Unknown trait method in ", alCat(ctx, alCat(": ", alStr(alHead(alTail(d))))))
@@ -23118,7 +22790,7 @@ func xanT9cParseTraitBounds(ts any, traits any, seen any, ctx any, acc any) any 
 		return alCons(true, reverse(acc))
 	} else {
 		tr := alHead(ts)
-		if (!(symbolp(tr) && (!(tr == nil)) && (!(alEq(tr, true))))) {
+		if (!alTruthy(xanNameSymP(tr))) {
 			return xanErrCat("Malformed trait constraint in ", ctx)
 		} else if (!(alHas(traits, xanT9cLc(tr)))) {
 			return xanErrCat("Undeclared trait constraint in ", alCat(ctx, alCat(": ", alStr(tr))))
@@ -23535,7 +23207,7 @@ func xanT9cHdrTvs(xs any, acc any) any {
 		return reverse(acc)
 	} else if (!pairp(xs)) {
 		return nil
-	} else if (!(symbolp(alHead(xs)) && (!(alHead(xs) == nil)) && (!(alEq(alHead(xs), true))))) {
+	} else if (!alTruthy(xanNameSymP(alHead(xs)))) {
 		return nil
 	} else if alTruthy(xanSymBangP(alHead(xs))) {
 		return xanT9cHdrTvs(alTail(xs), acc)
@@ -23858,6 +23530,7 @@ func xanT9cRingOpP(s any) any {
 	return (alEqual(s, "+") || alEqual(s, "-") || alEqual(s, "*"))
 }
 
+// True when every argument expression statically types as i64 (an empty list counts), so a ring op stays i64.
 func xanT9cAllI64P(args any, env any, gt any) any {
 	if (args == nil) {
 		return true
@@ -24002,7 +23675,7 @@ func xanT9cSigRet(sig any, args any, env any, gt any) any {
 // Lowercase names of the type variables of `tvs` a type expression mentions, so a constraint carried by a
 // container element is checked and an unsolved parameter is detected.
 func xanT9cTyTvs(ty any, tvs any, acc any) any {
-	if (symbolp(ty) && (!(ty == nil)) && (!(alEq(ty, true)))) {
+	if alTruthy(xanNameSymP(ty)) {
 		if (alTruthy(xanT9cMemberLcP(ty, tvs)) && (!(alTruthy(xanT9cStrMemP(xanT9cLc(ty), acc))))) {
 			return alCons(xanT9cLc(ty), acc)
 		} else {
@@ -25146,7 +24819,7 @@ func xanT9cEmitDef(f any, gt0 any) any {
 func xanT9cMaskMts(names any, mts any) any {
 	if (!pairp(names)) {
 		return mts
-	} else if (symbolp(alHead(names)) && (!(alHead(names) == nil)) && (!(alEq(alHead(names), true)))) {
+	} else if alTruthy(xanNameSymP(alHead(names))) {
 		return xanT9cMaskMts(alTail(names), alDel(mts, xanT9cLc(alHead(names))))
 	} else if (pairp(alHead(names)) && symbolp(alHead(alHead(names))) && (!(alHead(alHead(names)) == nil))) {
 		return xanT9cMaskMts(alTail(names), alDel(mts, xanT9cLc(alHead(alHead(names)))))
@@ -25627,6 +25300,19 @@ func xanVcProveValEqList(st any, ids1 any, ks1 any, ids2 any, ks2 any, gEq any, 
 	}
 }
 
+// Prove id1 = id2 on a decidable-equality kind by showing the disequality state is dead (kernel-certified CC refutation).
+// local
+func xanVcProveTneDead(st any, id1 any, id2 any, nm any) any {
+	dr := xanStCheckDead(xanStAddTne(st, id1, id2))
+	if alEq(alHead(dr), alSym("dead")) {
+		return alCons(true, xanStBumpVc(st, 1, 1))
+	} else if alEq(alHead(dr), alSym("kernel-err")) {
+		return alCons(nil, alTail(dr))
+	} else {
+		return alCons(nil, alCat("Equivalence failed in ", alStr(nm), ": could not prove optimized value equals original"))
+	}
+}
+
 // Prove certified semantic equality between two symbolic values (ints via LIA/poly, values/tuples componentwise, pure lambdas extensionally, decidable kinds via CC).
 func xanVcProveValEq(st any, id1 any, k1 any, id2 any, k2 any, gEq any, smap any, dmap any, nm any, polyOk any, lamDepth any) any {
 	sk1 := xanUnwrapSingleVal(xanStripUtd(k1))
@@ -25665,14 +25351,7 @@ func xanVcProveValEq(st any, id1 any, k1 any, id2 any, k2 any, gEq any, smap any
 				lamDepth,
 			)
 		} else if alTruthy(xanKindDecidableEqP(sk1, smap, dmap, map[any]any{})) {
-			dr := xanStCheckDead(xanStAddTne(st, id1, id2))
-			if alEq(alHead(dr), alSym("dead")) {
-				return alCons(true, xanStBumpVc(st, 1, 1))
-			} else if alEq(alHead(dr), alSym("kernel-err")) {
-				return alCons(nil, alTail(dr))
-			} else {
-				return alCons(nil, alCat("Equivalence failed in ", alStr(nm), ": could not prove optimized value equals original"))
-			}
+			return xanVcProveTneDead(st, id1, id2, nm)
 		} else {
 			return alCons(nil, alCat("Equivalence failed in ", alStr(nm), ": unmodeled float/opaque equivalence"))
 		}
@@ -25749,14 +25428,7 @@ func xanVcProveValEq(st any, id1 any, k1 any, id2 any, k2 any, gEq any, smap any
 			}
 		}
 	} else if alTruthy(xanKindDecidableEqP(sk1, smap, dmap, map[any]any{})) {
-		dr := xanStCheckDead(xanStAddTne(st, id1, id2))
-		if alEq(alHead(dr), alSym("dead")) {
-			return alCons(true, xanStBumpVc(st, 1, 1))
-		} else if alEq(alHead(dr), alSym("kernel-err")) {
-			return alCons(nil, alTail(dr))
-		} else {
-			return alCons(nil, alCat("Equivalence failed in ", alStr(nm), ": could not prove optimized value equals original"))
-		}
+		return xanVcProveTneDead(st, id1, id2, nm)
 	} else {
 		return alCons(nil, alCat("Equivalence failed in ", alStr(nm), ": unmodeled float/opaque equivalence"))
 	}
@@ -26345,6 +26017,46 @@ func xanVerifyOptEquiv(origSrc string, optSrc string) XanResPair {
 	)
 }
 
+// Prove every good (orig . opt) equivalence pair and reject every bad one: nil when all hold, else the first
+// failure, "<tag><n> failed: <reason>" for the n-th good pair or bad-msg for an accepted bad pair.
+// local
+func xanStEquivSuiteFail(good []any, bad []any, tag string, badMsg string, n int64) any {
+	if pairp(good) {
+		r := xanVerifyOptEquiv(alHead(alHead(good)), alTail(alHead(good)))
+		if alTruthy(alHead(r)) {
+			return xanStEquivSuiteFail(alTail(good), bad, tag, badMsg, alWrap((n + 1)))
+		} else {
+			return alCat(tag, alStr(n), " failed: ", alStr(alTail(r)))
+		}
+	} else if (bad == nil) {
+		return nil
+	} else if alTruthy(alHead(xanVerifyOptEquiv(alHead(alHead(bad)), alTail(alHead(bad))))) {
+		return badMsg
+	} else {
+		return xanStEquivSuiteFail(nil, alTail(bad), tag, badMsg, n)
+	}
+}
+
+// Summarize an equivalence suite's passing counts as " equiv_valid=G/G equiv_bad_rejected=B/B".
+// local
+func xanStEquivCounts(good []any, bad []any) string {
+	g := alStr(xanProperListLen(good))
+	b := alStr(xanProperListLen(bad))
+	return alCat(" equiv_valid=", g, "/", g, " equiv_bad_rejected=", b, "/", b)
+}
+
+// Summarize a passing positive suite's verifier counts as "defuns=D specs=S vcs=V".
+// local
+func xanStVstats(v any) string {
+	return alCat("defuns=", alStr(alAt(v, 0)), " specs=", alStr(alAt(v, 1)), " vcs=", alStr(alAt(v, 3)))
+}
+
+// Summarize an all-rejected negative suite as "rejected=N/M".
+// local
+func xanStRejCount(badR any, srcs XanStrList) string {
+	return alCat("rejected=", alStr(alTail(badR)), "/", alStr(xanProperListLen(srcs)))
+}
+
 // Print a [PASS]/[FAIL] self-test result line and return its boolean outcome.
 // !caps: !io
 func xanStReport(name any, pass any, detail any) any {
@@ -26728,165 +26440,167 @@ func xanStKernelForgeries() any {
 	h1 := xanLinVarC(1, -1)
 	h2 := xanLinAdd(xanLinVar(0), xanLinConst(-10))
 	hyps := []any{h0, h1, h2}
-	a1 := xanKCheckRefutation(
-		hyps,
-		nil,
-		nil,
-		terms1,
-		[]any{alSym("cg"), []any{[]any{alSym("comb"), []any{alCons(0, -1), alCons(2, -1)}}}, 3},
-		0,
-	)
-	a2 := xanKCheckRefutation(
-		hyps,
-		nil,
-		nil,
-		terms1,
-		[]any{alSym("cg"), []any{[]any{alSym("comb"), []any{alCons(0, 0)}}}, 3},
-		0,
-	)
-	a3 := xanKCheckRefutation(
-		hyps,
-		nil,
-		nil,
-		terms1,
-		[]any{alSym("cg"), []any{[]any{alSym("comb"), []any{alCons(99, 1)}}}, 3},
-		0,
-	)
-	a4 := xanKCheckRefutation(
-		hyps,
-		nil,
-		nil,
-		terms1,
-		[]any{alSym("cg"), []any{[]any{alSym("div"), 0, 2}}, 3},
-		0,
-	)
-	a5 := xanKCheckRefutation(
-		hyps,
-		nil,
-		nil,
-		terms1,
-		[]any{alSym("cg"), []any{[]any{alSym("div"), 0, 0}}, 3},
-		0,
-	)
-	a6 := xanKCheckRefutation(
-		hyps,
-		nil,
-		nil,
-		terms1,
-		[]any{alSym("cg"), []any{[]any{alSym("div"), 0, -1}}, 3},
-		0,
-	)
-	a7 := xanKCheckRefutation(hyps, nil, nil, terms1, []any{alSym("cg"), nil, 0}, 0)
-	a8 := xanKCheckRefutation(
-		hyps,
-		nil,
-		nil,
-		terms1,
-		[]any{alSym("cg"), []any{[]any{alSym("mccormick"), 0, 0, 1}}, 3},
-		0,
-	)
-	a9 := xanKCheckRefutation(
-		hyps,
-		nil,
-		nil,
-		terms1,
-		[]any{alSym("cg"), []any{[]any{alSym("mul-sq"), 2}}, 3},
-		0,
-	)
-	a10 := xanKCheckRefutation(
-		hyps,
-		nil,
-		nil,
-		terms1,
-		[]any{alSym("split"), xanLinVar(3), 0, []any{alSym("cg"), nil, 0}, []any{alSym("cg"), nil, 0}},
-		0,
-	)
-	a11 := xanKCheckRefutation(
-		hyps,
-		[]any{alCons(0, 1)},
-		nil,
-		terms1,
-		[]any{alSym("teq-contra"), 0, 1, []any{alSym("hyp")}},
-		0,
-	)
-	a12 := xanKCheckTeq(
-		hyps,
-		nil,
-		terms1,
-		[]any{
-			alSym("vec-ref-set-same"),
-			[]any{alSym("refl"), 0},
-			4,
-			[]any{alSym("cg"), nil, 0},
-			[]any{alSym("cg"), nil, 0},
-		},
-		6,
-		1,
-		0,
-	)
-	a13 := xanKCheckPolyLaw(
-		[]any{alSym("x"), alSym("y")},
-		[]any{alSym("+"), []any{alSym("*"), alSym("x"), alSym("y")}, 1},
-		[]any{alSym("+"), []any{alSym("*"), alSym("x"), alSym("y")}, 2},
-	)
-	a14 := xanKCheckPolyLaw([]any{true}, true, true)
-	a15 := xanKCheckPolyLaw([]any{alSym("x"), alSym("x")}, alSym("x"), alSym("x"))
-	a16 := xanKCheckPolyLaw(
-		[]any{alSym("x")},
-		[]any{alSym("let"), []any{[]any{alSym("+"), 99}}, []any{alSym("+"), 1, 2}},
-		3,
-	)
-	a17 := xanKCheckRefutation(
-		hyps,
-		nil,
-		nil,
-		terms1,
-		[]any{alSym("cg"), nil, alBigInt("100000000000000000000")},
-		0,
-	)
-	a18 := xanKCheckRefutation(
-		hyps,
-		nil,
-		nil,
-		terms1,
-		[]any{alSym("cg"), alCons([]any{alSym("div"), 0, 2}, 99), 0},
-		0,
-	)
 	terms2 := alPut(alPut(alPut(alPut(terms1, 7, []any{alSym("var"), "f", alSym("float")}), 8, []any{alSym("var"), "fv", alSym("f32vec")}), 9, []any{alSym("app"), alCons(alSym("vset"), alSym("f32vec")), []any{8, 0, 7}, alSym("f32vec")}), 10, []any{alSym("app"), alCons(alSym("vref"), alSym("f32vec")), []any{9, 0}, alSym("float")})
-	a19 := xanKCheckTeq(
-		hyps,
-		nil,
-		terms2,
-		[]any{alSym("eq-from-lin"), []any{alSym("cg"), nil, 0}, []any{alSym("cg"), nil, 0}},
-		0,
-		7,
-		0,
-	)
-	a20 := xanKCheckTeq(
-		hyps,
-		nil,
-		terms2,
-		[]any{
-			alSym("vec-ref-set-same"),
-			[]any{alSym("refl"), 0},
-			4,
-			[]any{alSym("cg"), []any{[]any{alSym("comb"), []any{alCons(0, 1)}}}, 3},
-			[]any{alSym("cg"), []any{[]any{alSym("comb"), []any{alCons(0, 1)}}}, 3},
-		},
-		10,
-		7,
-		0,
-	)
-	a21 := xanKCheckRefutation(
-		nil,
-		nil,
-		[]any{alCons(0, 1)},
-		terms1,
-		[]any{alSym("teq-contra"), alBigInt("100000000000000000000"), 1, []any{alSym("refl"), 1}},
-		0,
-	)
-	a22 := (!(xanLinCoeff([]any{alCons(0, 1)}, alBigInt("100000000000000000000")) == 0))
-	a23 := (xanLinMergeCoeffs([]any{alCons(0, 1)}, []any{alCons(alBigInt("100000000000000000000"), 1)}, nil) == nil)
+	forged := []any{
+		xanKCheckRefutation(
+			hyps,
+			nil,
+			nil,
+			terms1,
+			[]any{alSym("cg"), []any{[]any{alSym("comb"), []any{alCons(0, -1), alCons(2, -1)}}}, 3},
+			0,
+		),
+		xanKCheckRefutation(
+			hyps,
+			nil,
+			nil,
+			terms1,
+			[]any{alSym("cg"), []any{[]any{alSym("comb"), []any{alCons(0, 0)}}}, 3},
+			0,
+		),
+		xanKCheckRefutation(
+			hyps,
+			nil,
+			nil,
+			terms1,
+			[]any{alSym("cg"), []any{[]any{alSym("comb"), []any{alCons(99, 1)}}}, 3},
+			0,
+		),
+		xanKCheckRefutation(
+			hyps,
+			nil,
+			nil,
+			terms1,
+			[]any{alSym("cg"), []any{[]any{alSym("div"), 0, 2}}, 3},
+			0,
+		),
+		xanKCheckRefutation(
+			hyps,
+			nil,
+			nil,
+			terms1,
+			[]any{alSym("cg"), []any{[]any{alSym("div"), 0, 0}}, 3},
+			0,
+		),
+		xanKCheckRefutation(
+			hyps,
+			nil,
+			nil,
+			terms1,
+			[]any{alSym("cg"), []any{[]any{alSym("div"), 0, -1}}, 3},
+			0,
+		),
+		xanKCheckRefutation(hyps, nil, nil, terms1, []any{alSym("cg"), nil, 0}, 0),
+		xanKCheckRefutation(
+			hyps,
+			nil,
+			nil,
+			terms1,
+			[]any{alSym("cg"), []any{[]any{alSym("mccormick"), 0, 0, 1}}, 3},
+			0,
+		),
+		xanKCheckRefutation(
+			hyps,
+			nil,
+			nil,
+			terms1,
+			[]any{alSym("cg"), []any{[]any{alSym("mul-sq"), 2}}, 3},
+			0,
+		),
+		xanKCheckRefutation(
+			hyps,
+			nil,
+			nil,
+			terms1,
+			[]any{alSym("split"), xanLinVar(3), 0, []any{alSym("cg"), nil, 0}, []any{alSym("cg"), nil, 0}},
+			0,
+		),
+		xanKCheckRefutation(
+			hyps,
+			[]any{alCons(0, 1)},
+			nil,
+			terms1,
+			[]any{alSym("teq-contra"), 0, 1, []any{alSym("hyp")}},
+			0,
+		),
+		xanKCheckTeq(
+			hyps,
+			nil,
+			terms1,
+			[]any{
+				alSym("vec-ref-set-same"),
+				[]any{alSym("refl"), 0},
+				4,
+				[]any{alSym("cg"), nil, 0},
+				[]any{alSym("cg"), nil, 0},
+			},
+			6,
+			1,
+			0,
+		),
+		xanKCheckPolyLaw(
+			[]any{alSym("x"), alSym("y")},
+			[]any{alSym("+"), []any{alSym("*"), alSym("x"), alSym("y")}, 1},
+			[]any{alSym("+"), []any{alSym("*"), alSym("x"), alSym("y")}, 2},
+		),
+		xanKCheckPolyLaw([]any{true}, true, true),
+		xanKCheckPolyLaw([]any{alSym("x"), alSym("x")}, alSym("x"), alSym("x")),
+		xanKCheckPolyLaw(
+			[]any{alSym("x")},
+			[]any{alSym("let"), []any{[]any{alSym("+"), 99}}, []any{alSym("+"), 1, 2}},
+			3,
+		),
+		xanKCheckRefutation(
+			hyps,
+			nil,
+			nil,
+			terms1,
+			[]any{alSym("cg"), nil, alBigInt("100000000000000000000")},
+			0,
+		),
+		xanKCheckRefutation(
+			hyps,
+			nil,
+			nil,
+			terms1,
+			[]any{alSym("cg"), alCons([]any{alSym("div"), 0, 2}, 99), 0},
+			0,
+		),
+		xanKCheckTeq(
+			hyps,
+			nil,
+			terms2,
+			[]any{alSym("eq-from-lin"), []any{alSym("cg"), nil, 0}, []any{alSym("cg"), nil, 0}},
+			0,
+			7,
+			0,
+		),
+		xanKCheckTeq(
+			hyps,
+			nil,
+			terms2,
+			[]any{
+				alSym("vec-ref-set-same"),
+				[]any{alSym("refl"), 0},
+				4,
+				[]any{alSym("cg"), []any{[]any{alSym("comb"), []any{alCons(0, 1)}}}, 3},
+				[]any{alSym("cg"), []any{[]any{alSym("comb"), []any{alCons(0, 1)}}}, 3},
+			},
+			10,
+			7,
+			0,
+		),
+		xanKCheckRefutation(
+			nil,
+			nil,
+			[]any{alCons(0, 1)},
+			terms1,
+			[]any{alSym("teq-contra"), alBigInt("100000000000000000000"), 1, []any{alSym("refl"), 1}},
+			0,
+		),
+		(!(xanLinCoeff([]any{alCons(0, 1)}, alBigInt("100000000000000000000")) == 0)),
+		(xanLinMergeCoeffs([]any{alCons(0, 1)}, []any{alCons(alBigInt("100000000000000000000"), 1)}, nil) == nil),
+	}
 	hOdd1 := xanLinAdd(xanLinVarC(0, 2), xanLinConst(-1))
 	hOdd2 := xanLinAdd(xanLinVarC(0, -2), xanLinConst(1))
 	validCg := xanKCheckRefutation(
@@ -26919,125 +26633,20 @@ func xanStKernelForgeries() any {
 		},
 	)
 	allRej := alAnd(
-		(a1 == nil),
+		xanListAllP(
+			func(r any) any {
+				return (r == nil)
+			},
+			forged,
+		),
 		func() any {
-			return alAnd(
-				(a2 == nil),
-				func() any {
-					return alAnd(
-						(a3 == nil),
-						func() any {
-							return alAnd(
-								(a4 == nil),
-								func() any {
-									return alAnd(
-										(a5 == nil),
-										func() any {
-											return alAnd(
-												(a6 == nil),
-												func() any {
-													return alAnd(
-														(a7 == nil),
-														func() any {
-															return alAnd(
-																(a8 == nil),
-																func() any {
-																	return alAnd(
-																		(a9 == nil),
-																		func() any {
-																			return alAnd(
-																				(a10 == nil),
-																				func() any {
-																					return alAnd(
-																						(a11 == nil),
-																						func() any {
-																							return alAnd(
-																								(a12 == nil),
-																								func() any {
-																									return alAnd(
-																										(a13 == nil),
-																										func() any {
-																											return alAnd(
-																												(a14 == nil),
-																												func() any {
-																													return alAnd(
-																														(a15 == nil),
-																														func() any {
-																															return alAnd(
-																																(a16 == nil),
-																																func() any {
-																																	return alAnd(
-																																		(a17 == nil),
-																																		func() any {
-																																			return alAnd(
-																																				(a18 == nil),
-																																				func() any {
-																																					return alAnd(
-																																						(a19 == nil),
-																																						func() any {
-																																							return alAnd(
-																																								(a20 == nil),
-																																								func() any {
-																																									return alAnd(
-																																										(a21 == nil),
-																																										func() any {
-																																											return alAnd(
-																																												(a22 == nil),
-																																												func() any {
-																																													return alAnd(
-																																														(a23 == nil),
-																																														func() any {
-																																															return alAnd(validCg, func() any { return alAnd(validD3, func() any { return xanStSolverKeys() }) })
-																																														},
-																																													)
-																																												},
-																																											)
-																																										},
-																																									)
-																																								},
-																																							)
-																																						},
-																																					)
-																																				},
-																																			)
-																																		},
-																																	)
-																																},
-																															)
-																														},
-																													)
-																												},
-																											)
-																										},
-																									)
-																								},
-																							)
-																						},
-																					)
-																				},
-																			)
-																		},
-																	)
-																},
-															)
-														},
-													)
-												},
-											)
-										},
-									)
-								},
-							)
-						},
-					)
-				},
-			)
+			return alAnd(validCg, func() any { return alAnd(validD3, func() any { return xanStSolverKeys() }) })
 		},
 	)
 	return xanStReport(
 		"kernel-forgeries-rejected",
 		allRej,
-		func() any { if alTruthy(allRej) { return "rejected=23/23 valid_cg=t valid_deg3=t" }; return "a forged certificate was accepted or valid proof failed" }(),
+		func() any { if alTruthy(allRej) { return alCat("rejected=", alStr(xanProperListLen(forged)), "/", alStr(xanProperListLen(forged)), " valid_cg=t valid_deg3=t") }; return "a forged certificate was accepted or valid proof failed" }(),
 	)
 }
 
@@ -27049,14 +26658,7 @@ func xanStContracts() any {
 	return xanStReport(
 		"contracts-lia-vec-div",
 		alHead(r),
-		func() any {
-			if alTruthy(alHead(r)) {
-				v := alTail(r)
-				return alCat("defuns=", alStr(alAt(v, 0)), " specs=", alStr(alAt(v, 1)), " vcs=", alStr(alAt(v, 3)), " kernel_certs=", alStr(alAt(v, 4)))
-			} else {
-				return alTail(r)
-			}
-		}(),
+		func() any { if alTruthy(alHead(r)) { return alCat(xanStVstats(alTail(r)), " kernel_certs=", alStr(alAt(alTail(r), 4))) }; return alTail(r) }(),
 	)
 }
 
@@ -27433,102 +27035,28 @@ func xanStHardening() any {
 // Test 7: Kernel-Certified Optimizer Equivalence (--equiv-orig)
 // !caps: !io
 func xanStOptEquiv() any {
-	ok1 := xanVerifyOptEquiv(
-		"(def mul2 ((x i64)) -> i64 (requires (and (>= x -1000) (<= x 1000))) (ensures (= result (* x 2))) (fx* x 2))",
-		"(def mul2 ((x i64)) -> i64 (requires (and (>= x -1000) (<= x 1000))) (ensures (= result (* x 2))) (fxshl x 1))",
-	)
-	ok2 := xanVerifyOptEquiv(
-		"(def dist ((x i64) (y i64) (z i64)) -> i64 (requires (and (>= x -100) (<= x 100) (>= y -100) (<= y 100) (>= z -100) (<= z 100))) (fx+ (fx* x y) (fx* x z)))",
-		"(def dist ((x i64) (y i64) (z i64)) -> i64 (requires (and (>= x -100) (<= x 100) (>= y -100) (<= y 100) (>= z -100) (<= z 100))) (fx* x (fx+ y z)))",
-	)
-	ok3 := xanVerifyOptEquiv(
-		"(def sum-to ((n i64)) -> i64 (requires (and (>= n 0) (<= n 1000))) (decreases n) (ensures (and (>= result 0) (<= result (* n 1000)))) (if (= n 0) 0 (+ (+ n 0) (sum-to (- n 1)))))",
-		"(def sum-to ((n i64)) -> i64 (requires (and (>= n 0) (<= n 1000))) (decreases n) (ensures (and (>= result 0) (<= result (* n 1000)))) (if (= n 0) 0 (+ n (sum-to (- n 1)))))",
-	)
-	ok4 := xanVerifyOptEquiv(
-		"(def h ((x i64)) -> i64 (requires (< x 1000)) (+ x 1)) (def f ((x i64)) -> i64 (requires (< x 1000)) (h (+ x 0)))",
-		"(def h ((x i64)) -> i64 (requires (< x 1000)) (+ x 1)) (def f ((x i64)) -> i64 (requires (< x 1000)) (h x))",
-	)
-	ok5 := xanVerifyOptEquiv(
-		"(def f ((x i64)) -> i64 (requires (and (>= x -100) (<= x 100))) (ensures (= result (+ (* 2 x) 2))) (->> x (+ 1) (* 2)))",
-		"(def f ((x i64)) -> i64 (requires (and (>= x -100) (<= x 100))) (ensures (= result (+ (* 2 x) 2))) (+ (* 2 x) 2))",
-	)
-	bad1 := xanVerifyOptEquiv(
-		"(def mul2 ((x i64)) -> i64 (requires (and (>= x -1000) (<= x 1000))) (fx* x 2))",
-		"(def mul2 ((x i64)) -> i64 (requires (and (>= x -1000) (<= x 1000))) (fxshl x 2))",
-	)
-	bad2 := xanVerifyOptEquiv(
-		"(def f ((x i64)) -> i64 (ensures (= result x)) x)",
-		"(def f ((x i64)) -> i64 x)",
-	)
-	bad3 := xanVerifyOptEquiv("(def e ((x i64)) -> i64 !io (print x) x)", "(def e ((x i64)) -> i64 !io x)")
-	bad4 := xanVerifyOptEquiv("(def u (x) (if t x 0))", "(def u (x) x)")
-	bad5 := xanVerifyOptEquiv("(def f ((x i64)) -> i64 (fx* x 1))", "(def f ((x i64)) -> i64 (fxshl x 1))")
-	bad6 := xanVerifyOptEquiv(
-		"(def h ((x i64)) -> i64 (ensures (= result 1)) 2) (def f ((x i64)) -> i64 (h x))",
-		"(def h ((x i64)) -> i64 (ensures (= result 1)) 2) (def f ((x i64)) -> i64 1)",
-	)
-	bad7 := xanVerifyOptEquiv(
-		"(def loop ((x i64)) -> i64 (loop x)) (def f ((x i64)) -> i64 (let ((dead (loop x))) 42))",
-		"(def loop ((x i64)) -> i64 (loop x)) (def f ((x i64)) -> i64 42)",
-	)
-	bad8 := xanVerifyOptEquiv(
-		"(def f ((x i64)) -> i64 x) (law bogus (x) (+ x 1) (+ x 2))",
-		"(def f ((x i64)) -> i64 x) (law bogus (x) (+ x 1) (+ x 2))",
-	)
-	ok := alAnd(
-		alHead(ok1),
-		func() any {
-			return alAnd(
-				alHead(ok2),
-				func() any {
-					return alAnd(
-						alHead(ok3),
-						func() any {
-							return alAnd(
-								alHead(ok4),
-								func() any {
-									return alAnd(
-										alHead(ok5),
-										func() any {
-											return ((alHead(bad1) == nil) &&
-												(alHead(bad2) == nil) &&
-												(alHead(bad3) == nil) &&
-												(alHead(bad4) == nil) &&
-												(alHead(bad5) == nil) &&
-												(alHead(bad6) == nil) &&
-												(alHead(bad7) == nil) &&
-												(alHead(bad8) == nil))
-										},
-									)
-								},
-							)
-						},
-					)
-				},
-			)
-		},
-	)
+	good := []any{
+		alCons("(def mul2 ((x i64)) -> i64 (requires (and (>= x -1000) (<= x 1000))) (ensures (= result (* x 2))) (fx* x 2))", "(def mul2 ((x i64)) -> i64 (requires (and (>= x -1000) (<= x 1000))) (ensures (= result (* x 2))) (fxshl x 1))"),
+		alCons("(def dist ((x i64) (y i64) (z i64)) -> i64 (requires (and (>= x -100) (<= x 100) (>= y -100) (<= y 100) (>= z -100) (<= z 100))) (fx+ (fx* x y) (fx* x z)))", "(def dist ((x i64) (y i64) (z i64)) -> i64 (requires (and (>= x -100) (<= x 100) (>= y -100) (<= y 100) (>= z -100) (<= z 100))) (fx* x (fx+ y z)))"),
+		alCons("(def sum-to ((n i64)) -> i64 (requires (and (>= n 0) (<= n 1000))) (decreases n) (ensures (and (>= result 0) (<= result (* n 1000)))) (if (= n 0) 0 (+ (+ n 0) (sum-to (- n 1)))))", "(def sum-to ((n i64)) -> i64 (requires (and (>= n 0) (<= n 1000))) (decreases n) (ensures (and (>= result 0) (<= result (* n 1000)))) (if (= n 0) 0 (+ n (sum-to (- n 1)))))"),
+		alCons("(def h ((x i64)) -> i64 (requires (< x 1000)) (+ x 1)) (def f ((x i64)) -> i64 (requires (< x 1000)) (h (+ x 0)))", "(def h ((x i64)) -> i64 (requires (< x 1000)) (+ x 1)) (def f ((x i64)) -> i64 (requires (< x 1000)) (h x))"),
+		alCons("(def f ((x i64)) -> i64 (requires (and (>= x -100) (<= x 100))) (ensures (= result (+ (* 2 x) 2))) (->> x (+ 1) (* 2)))", "(def f ((x i64)) -> i64 (requires (and (>= x -100) (<= x 100))) (ensures (= result (+ (* 2 x) 2))) (+ (* 2 x) 2))"),
+	}
+	bad := []any{
+		alCons("(def mul2 ((x i64)) -> i64 (requires (and (>= x -1000) (<= x 1000))) (fx* x 2))", "(def mul2 ((x i64)) -> i64 (requires (and (>= x -1000) (<= x 1000))) (fxshl x 2))"),
+		alCons("(def f ((x i64)) -> i64 (ensures (= result x)) x)", "(def f ((x i64)) -> i64 x)"),
+		alCons("(def e ((x i64)) -> i64 !io (print x) x)", "(def e ((x i64)) -> i64 !io x)"),
+		alCons("(def u (x) (if t x 0))", "(def u (x) x)"),
+		alCons("(def f ((x i64)) -> i64 (fx* x 1))", "(def f ((x i64)) -> i64 (fxshl x 1))"),
+		alCons("(def h ((x i64)) -> i64 (ensures (= result 1)) 2) (def f ((x i64)) -> i64 (h x))", "(def h ((x i64)) -> i64 (ensures (= result 1)) 2) (def f ((x i64)) -> i64 1)"),
+		alCons("(def loop ((x i64)) -> i64 (loop x)) (def f ((x i64)) -> i64 (let ((dead (loop x))) 42))", "(def loop ((x i64)) -> i64 (loop x)) (def f ((x i64)) -> i64 42)"),
+		alCons("(def f ((x i64)) -> i64 x) (law bogus (x) (+ x 1) (+ x 2))", "(def f ((x i64)) -> i64 x) (law bogus (x) (+ x 1) (+ x 2))"),
+	}
+	fail := xanStEquivSuiteFail(good, bad, "ok", "an invalid equivalence was unexpectedly accepted", 1)
 	return xanStReport(
 		"opt-equiv-kernel",
-		ok,
-		func() any {
-			if alTruthy(ok) {
-				return "valid=5/5 invalid_rejected=8/8"
-			} else if (alHead(ok1) == nil) {
-				return alCat("ok1 failed: ", alTail(ok1))
-			} else if (alHead(ok2) == nil) {
-				return alCat("ok2 failed: ", alTail(ok2))
-			} else if (alHead(ok3) == nil) {
-				return alCat("ok3 failed: ", alTail(ok3))
-			} else if (alHead(ok4) == nil) {
-				return alCat("ok4 failed: ", alTail(ok4))
-			} else if (alHead(ok5) == nil) {
-				return alCat("ok5 failed: ", alTail(ok5))
-			} else {
-				return "an invalid equivalence was unexpectedly accepted"
-			}
-		}(),
+		(fail == nil),
+		func() any { if (fail == nil) { return alCat("valid=", alStr(xanProperListLen(good)), "/", alStr(xanProperListLen(good)), " invalid_rejected=", alStr(xanProperListLen(bad)), "/", alStr(xanProperListLen(bad))) }; return fail }(),
 	)
 }
 
@@ -27757,8 +27285,7 @@ func xanStW2AliasesPolyContainers() any {
 		ok,
 		func() any {
 			if alTruthy(ok) {
-				v := alTail(okR)
-				return alCat("defuns=", alStr(alAt(v, 0)), " specs=", alStr(alAt(v, 1)), " vcs=", alStr(alAt(v, 3)), " rejected=", alStr(alTail(badR)), "/", alStr(xanProperListLen(badSrcs)))
+				return alCat(xanStVstats(alTail(okR)), " ", xanStRejCount(badR, badSrcs))
 			} else if (alHead(okR) == nil) {
 				return alCat("positive suite failed: ", alTail(okR))
 			} else {
@@ -27840,8 +27367,7 @@ func xanStTypesAuditSoundness() any {
 		ok,
 		func() any {
 			if alTruthy(ok) {
-				v := alTail(okR)
-				return alCat("defuns=", alStr(alAt(v, 0)), " specs=", alStr(alAt(v, 1)), " vcs=", alStr(alAt(v, 3)), " rejected=", alStr(alTail(badR)), "/", alStr(xanProperListLen(badSrcs)))
+				return alCat(xanStVstats(alTail(okR)), " ", xanStRejCount(badR, badSrcs))
 			} else if (alHead(okR) == nil) {
 				return alCat("positive suite failed: ", alTail(okR))
 			} else {
@@ -28064,8 +27590,7 @@ func xanStT7Types() any {
 		ok,
 		func() any {
 			if alTruthy(ok) {
-				v := alTail(okR)
-				return alCat("defuns=", alStr(alAt(v, 0)), " specs=", alStr(alAt(v, 1)), " vcs=", alStr(alAt(v, 3)), " rejected=", alStr(alTail(badR)), "/", alStr(xanProperListLen(badSrcs)), " equiv_m1=ok")
+				return alCat(xanStVstats(alTail(okR)), " ", xanStRejCount(badR, badSrcs), " equiv_m1=ok")
 			} else if (alHead(okR) == nil) {
 				return alCat("positive suite failed: ", alTail(okR))
 			} else if (alHead(eqM1) == nil) {
@@ -28099,7 +27624,7 @@ func xanStR6SoundnessAndRegressions() any {
 		func() any {
 			if alTruthy(ok) {
 				v := alTail(okR)
-				return alCat("defuns=", alStr(alAt(v, 0)), " specs=", alStr(alAt(v, 1)), " rejected=", alStr(alTail(badR)), "/", alStr(xanProperListLen(badSrcs)))
+				return alCat("defuns=", alStr(alAt(v, 0)), " specs=", alStr(alAt(v, 1)), " ", xanStRejCount(badR, badSrcs))
 			} else if (alHead(okR) == nil) {
 				return alCat("positive suite failed: ", alStr(alTail(okR)))
 			} else {
@@ -28162,82 +27687,44 @@ func xanStW8BugFixes() any {
 		"(def bad-or-bool ((b (? bool))) -> bool (or (null b) (equal b t)))",
 	}
 	badR := xanStAllRejected(badSrcs, 0)
-	eq1 := xanVerifyOptEquiv(
-		"(def f-val ((n i64)) -> (values i64 str) (values (fx+ n 0) \"ok\"))\n(def f-tup ((n i64)) -> (tuple i64 str) (vec (fx+ n 0) \"ok\"))",
-		"(def f-val ((n i64)) -> (values i64 str) (values n \"ok\"))\n(def f-tup ((n i64)) -> (tuple i64 str) (vec n \"ok\"))",
+	eqGood := []any{
+		alCons("(def f-val ((n i64)) -> (values i64 str) (values (fx+ n 0) \"ok\"))\n(def f-tup ((n i64)) -> (tuple i64 str) (vec (fx+ n 0) \"ok\"))", "(def f-val ((n i64)) -> (values i64 str) (values n \"ok\"))\n(def f-tup ((n i64)) -> (tuple i64 str) (vec n \"ok\"))"),
+		alCons("(def lam-f ((n i64)) -> (fn (i64) i64) (lambda ((x i64)) -> i64 (fx+ n 0)))", "(def lam-f ((n i64)) -> (fn (i64) i64) (lambda ((x i64)) -> i64 n))"),
+		alCons("(def (eff-f !e) ((g (fn (i64) i64 !e)) (n i64)) -> i64 !e (fx+ n 0))", "(def (eff-f !e) ((g (fn (i64) i64 !e)) (n i64)) -> i64 !e n)"),
+	}
+	eqBad := []any{
+		alCons("(def f-val ((n i64)) -> (values i64 str) (values (fx+ n 0) \"ok\"))", "(def f-val ((n i64)) -> (values i64 str) (values (fx+ n 1) \"ok\"))"),
+		alCons("(def f-tup ((n i64)) -> (tuple i64 str) (vec (fx+ n 0) \"ok\"))", "(def f-tup ((n i64)) -> (tuple i64 str) (vec n \"bad\"))"),
+		alCons("(def lam-f ((n i64)) -> (fn (i64) i64) (lambda ((x i64)) -> i64 (fx+ n 0)))", "(def lam-f ((n i64)) -> (fn (i64) i64) (lambda ((x i64)) -> i64 (fx+ n 1)))"),
+		alCons("(def (eff-f !e) ((g (fn (i64) i64 !e)) (n i64)) -> i64 !e (fx+ n 0))", "(def (eff-f !e) ((g (fn (i64) i64 !e)) (n i64)) -> i64 !e (fx+ n 1))"),
+		alCons("(def (eff-imp !e) ((g (fn (i64) i64 !e)) (n i64)) -> i64 !e (funcall g (fx+ n 0)))", "(def (eff-imp !e) ((g (fn (i64) i64 !e)) (n i64)) -> i64 !e (funcall g n))"),
+		alCons("(type Foo i64)\n(def (f !e) ((n i64)) -> (fn (i64) i64) !e (lambda ((x Foo)) -> i64 0))", "(type Foo any)\n(def (f !e) ((n i64)) -> (fn (i64) i64) !e (lambda ((x Foo)) -> i64 (if (> x 1152921504606846975) (/ 1 0) 0)))"),
+	}
+	eqFail := xanStEquivSuiteFail(
+		eqGood,
+		eqBad,
+		"eq",
+		"an invalid T7 equivalence was unexpectedly accepted",
+		1,
 	)
-	eq2 := xanVerifyOptEquiv(
-		"(def lam-f ((n i64)) -> (fn (i64) i64) (lambda ((x i64)) -> i64 (fx+ n 0)))",
-		"(def lam-f ((n i64)) -> (fn (i64) i64) (lambda ((x i64)) -> i64 n))",
-	)
-	eq3 := xanVerifyOptEquiv(
-		"(def (eff-f !e) ((g (fn (i64) i64 !e)) (n i64)) -> i64 !e (fx+ n 0))",
-		"(def (eff-f !e) ((g (fn (i64) i64 !e)) (n i64)) -> i64 !e n)",
-	)
-	eqBad1 := xanVerifyOptEquiv(
-		"(def f-val ((n i64)) -> (values i64 str) (values (fx+ n 0) \"ok\"))",
-		"(def f-val ((n i64)) -> (values i64 str) (values (fx+ n 1) \"ok\"))",
-	)
-	eqBad2 := xanVerifyOptEquiv(
-		"(def f-tup ((n i64)) -> (tuple i64 str) (vec (fx+ n 0) \"ok\"))",
-		"(def f-tup ((n i64)) -> (tuple i64 str) (vec n \"bad\"))",
-	)
-	eqBad3 := xanVerifyOptEquiv(
-		"(def lam-f ((n i64)) -> (fn (i64) i64) (lambda ((x i64)) -> i64 (fx+ n 0)))",
-		"(def lam-f ((n i64)) -> (fn (i64) i64) (lambda ((x i64)) -> i64 (fx+ n 1)))",
-	)
-	eqBad4 := xanVerifyOptEquiv(
-		"(def (eff-f !e) ((g (fn (i64) i64 !e)) (n i64)) -> i64 !e (fx+ n 0))",
-		"(def (eff-f !e) ((g (fn (i64) i64 !e)) (n i64)) -> i64 !e (fx+ n 1))",
-	)
-	eqBad5 := xanVerifyOptEquiv(
-		"(def (eff-imp !e) ((g (fn (i64) i64 !e)) (n i64)) -> i64 !e (funcall g (fx+ n 0)))",
-		"(def (eff-imp !e) ((g (fn (i64) i64 !e)) (n i64)) -> i64 !e (funcall g n))",
-	)
-	eqBad6 := xanVerifyOptEquiv(
-		"(type Foo i64)\n(def (f !e) ((n i64)) -> (fn (i64) i64) !e (lambda ((x Foo)) -> i64 0))",
-		"(type Foo any)\n(def (f !e) ((n i64)) -> (fn (i64) i64) !e (lambda ((x Foo)) -> i64 (if (> x 1152921504606846975) (/ 1 0) 0)))",
-	)
-	eqOk := alAnd(
-		alHead(eq1),
+	ok := alAnd(
+		alHead(okR),
 		func() any {
-			return alAnd(
-				alHead(eq2),
-				func() any {
-					return alAnd(
-						alHead(eq3),
-						func() any {
-							return ((alHead(eqBad1) == nil) &&
-								(alHead(eqBad2) == nil) &&
-								(alHead(eqBad3) == nil) &&
-								(alHead(eqBad4) == nil) &&
-								(alHead(eqBad5) == nil) &&
-								(alHead(eqBad6) == nil))
-						},
-					)
-				},
-			)
+			return alAnd(alHead(badR), func() any { return (eqFail == nil) })
 		},
 	)
-	ok := alAnd(alHead(okR), func() any { return alAnd(alHead(badR), func() any { return eqOk }) })
 	return xanStReport(
 		"w8-bug-fixes",
 		ok,
 		func() any {
 			if alTruthy(ok) {
-				return alCat("positive=ok rejected=", alStr(alTail(badR)), "/", alStr(xanProperListLen(badSrcs)), " equiv_valid=3/3 equiv_bad_rejected=6/6")
+				return alCat("positive=ok ", xanStRejCount(badR, badSrcs), xanStEquivCounts(eqGood, eqBad))
 			} else if (alHead(okR) == nil) {
 				return alCat("positive suite failed: ", alStr(alTail(okR)))
 			} else if (alHead(badR) == nil) {
 				return alTail(badR)
-			} else if (alHead(eq1) == nil) {
-				return alCat("eq1 failed: ", alStr(alTail(eq1)))
-			} else if (alHead(eq2) == nil) {
-				return alCat("eq2 failed: ", alStr(alTail(eq2)))
-			} else if (alHead(eq3) == nil) {
-				return alCat("eq3 failed: ", alStr(alTail(eq3)))
 			} else {
-				return "an invalid T7 equivalence was unexpectedly accepted"
+				return eqFail
 			}
 		}(),
 	)
@@ -28321,96 +27808,45 @@ func xanStT9aUnionsPidRest() any {
 		"(module mrest (def bad () -> i64 (let ((&rest 1)) 0)))",
 	}
 	badR := xanStAllRejected(badSrcs, 0)
-	eq1 := xanVerifyOptEquiv(
-		"(def f ((x (or i64 (or str sym)))) -> (or i64 str sym) x)",
-		"(def f ((x (or i64 str sym))) -> (or (or i64 str) sym) x)",
+	eqGood := []any{
+		alCons("(def f ((x (or i64 (or str sym)))) -> (or i64 str sym) x)", "(def f ((x (or i64 str sym))) -> (or (or i64 str) sym) x)"),
+		alCons("(def f ((x (or i64 nil))) -> (or nil i64) (if (null x) nil x))", "(def f ((x (? i64))) -> (? i64) (if (null x) nil x))"),
+		alCons("(def f ((x (or i64 i64))) -> i64 (requires (and (>= x 0) (< x 100))) (+ x 0))", "(def f ((x i64)) -> i64 (requires (and (>= x 0) (< x 100))) x)"),
+		alCons("(def f ((x (or i64 str))) -> i64 (if (numberp x) (fx+ x 0) (len x)))", "(def f ((x (or i64 str))) -> i64 (if (stringp x) (len x) x))"),
+		alCons("(def f ((x (or i64 int))) -> i64 x)", "(def f ((x i64)) -> i64 x)"),
+	}
+	eqBad := []any{
+		alCons("(def f ((x (or i64 str))) -> (or i64 str) x)", "(def f ((x (or i64 sym))) -> (or i64 sym) x)"),
+		alCons("(def f ((x (or i64 str))) -> i64 (if (numberp x) (if (and (>= x 0) (< x 100)) (+ x 0) 0) (len x)))", "(def f ((x (or i64 str))) -> i64 (if (numberp x) (if (and (>= x 0) (< x 100)) (+ x 1) 0) (len x)))"),
+		alCons("(def f ((p (pid i64))) -> (pid i64) p)", "(def f ((p (pid str))) -> (pid str) p)"),
+		alCons("(def f ((xs (list i64))) -> i64 !io 0)", "(def f (&rest (xs (list i64))) -> i64 !io 0)"),
+		alCons("(def f ((a i64)) -> i64 (if (symbolp (= a 0)) 1 0))", "(def f ((a i64)) -> i64 0)"),
+	}
+	eqFail := xanStEquivSuiteFail(
+		eqGood,
+		eqBad,
+		"eq",
+		"an invalid T9A equivalence was unexpectedly accepted",
+		1,
 	)
-	eq2 := xanVerifyOptEquiv(
-		"(def f ((x (or i64 nil))) -> (or nil i64) (if (null x) nil x))",
-		"(def f ((x (? i64))) -> (? i64) (if (null x) nil x))",
-	)
-	eq3 := xanVerifyOptEquiv(
-		"(def f ((x (or i64 i64))) -> i64 (requires (and (>= x 0) (< x 100))) (+ x 0))",
-		"(def f ((x i64)) -> i64 (requires (and (>= x 0) (< x 100))) x)",
-	)
-	eq4 := xanVerifyOptEquiv(
-		"(def f ((x (or i64 str))) -> i64 (if (numberp x) (fx+ x 0) (len x)))",
-		"(def f ((x (or i64 str))) -> i64 (if (stringp x) (len x) x))",
-	)
-	eq5 := xanVerifyOptEquiv("(def f ((x (or i64 int))) -> i64 x)", "(def f ((x i64)) -> i64 x)")
-	eqBad1 := xanVerifyOptEquiv(
-		"(def f ((x (or i64 str))) -> (or i64 str) x)",
-		"(def f ((x (or i64 sym))) -> (or i64 sym) x)",
-	)
-	eqBad2 := xanVerifyOptEquiv(
-		"(def f ((x (or i64 str))) -> i64 (if (numberp x) (if (and (>= x 0) (< x 100)) (+ x 0) 0) (len x)))",
-		"(def f ((x (or i64 str))) -> i64 (if (numberp x) (if (and (>= x 0) (< x 100)) (+ x 1) 0) (len x)))",
-	)
-	eqBad3 := xanVerifyOptEquiv(
-		"(def f ((p (pid i64))) -> (pid i64) p)",
-		"(def f ((p (pid str))) -> (pid str) p)",
-	)
-	eqBad4 := xanVerifyOptEquiv(
-		"(def f ((xs (list i64))) -> i64 !io 0)",
-		"(def f (&rest (xs (list i64))) -> i64 !io 0)",
-	)
-	eqBad5 := xanVerifyOptEquiv(
-		"(def f ((a i64)) -> i64 (if (symbolp (= a 0)) 1 0))",
-		"(def f ((a i64)) -> i64 0)",
-	)
-	eqOk := alAnd(
-		alHead(eq1),
+	ok := alAnd(
+		alHead(okR),
 		func() any {
-			return alAnd(
-				alHead(eq2),
-				func() any {
-					return alAnd(
-						alHead(eq3),
-						func() any {
-							return alAnd(
-								alHead(eq4),
-								func() any {
-									return alAnd(
-										alHead(eq5),
-										func() any {
-											return ((alHead(eqBad1) == nil) &&
-												(alHead(eqBad2) == nil) &&
-												(alHead(eqBad3) == nil) &&
-												(alHead(eqBad4) == nil) &&
-												(alHead(eqBad5) == nil))
-										},
-									)
-								},
-							)
-						},
-					)
-				},
-			)
+			return alAnd(alHead(badR), func() any { return (eqFail == nil) })
 		},
 	)
-	ok := alAnd(alHead(okR), func() any { return alAnd(alHead(badR), func() any { return eqOk }) })
 	return xanStReport(
 		"t9a-unions-pid-rest",
 		ok,
 		func() any {
 			if alTruthy(ok) {
-				return alCat("positive=ok rejected=", alStr(alTail(badR)), "/", alStr(xanProperListLen(badSrcs)), " equiv_valid=5/5 equiv_bad_rejected=5/5")
+				return alCat("positive=ok ", xanStRejCount(badR, badSrcs), xanStEquivCounts(eqGood, eqBad))
 			} else if (alHead(okR) == nil) {
 				return alCat("positive suite failed: ", alStr(alTail(okR)))
 			} else if (alHead(badR) == nil) {
 				return alTail(badR)
-			} else if (alHead(eq1) == nil) {
-				return alCat("eq1 failed: ", alStr(alTail(eq1)))
-			} else if (alHead(eq2) == nil) {
-				return alCat("eq2 failed: ", alStr(alTail(eq2)))
-			} else if (alHead(eq3) == nil) {
-				return alCat("eq3 failed: ", alStr(alTail(eq3)))
-			} else if (alHead(eq4) == nil) {
-				return alCat("eq4 failed: ", alStr(alTail(eq4)))
-			} else if (alHead(eq5) == nil) {
-				return alCat("eq5 failed: ", alStr(alTail(eq5)))
 			} else {
-				return "an invalid T9A equivalence was unexpectedly accepted"
+				return eqFail
 			}
 		}(),
 	)
@@ -28500,72 +27936,42 @@ func xanStT9bEffDataAndLenVecs() any {
 		"(def bad ((v (f64-vec 4))) -> f64 (f64-vec-ref v 0))",
 	}
 	badR := xanStAllRejected(badSrcs, 0)
-	eq1 := xanVerifyOptEquiv(
-		"(def f ((v (i64-vec 4))) -> i64 (+ (i64-vec-len v) 0))",
-		"(def f ((v (i64-vec 4))) -> i64 4)",
+	eqGood := []any{
+		alCons("(def f ((v (i64-vec 4))) -> i64 (+ (i64-vec-len v) 0))", "(def f ((v (i64-vec 4))) -> i64 4)"),
+		alCons(alCat("(struct (Router !e) (tag i64))", " (def (f !e) ((r (Router !e)) (x i64)) -> i64", " (requires (and (>= x 0) (< x 100))) (+ x 0))"), alCat("(struct (Router !e) (tag i64))", " (def (f !e) ((r (Router !e)) (x i64)) -> i64", " (requires (and (>= x 0) (< x 100))) x)")),
+		alCons("(def f ((v (vec i64 3))) -> i64 (vec-len v))", "(def f ((v (vec i64 3))) -> i64 3)"),
+	}
+	eqBad := []any{
+		alCons("(def f ((v (i64-vec 4))) -> i64 (i64-vec-len v))", "(def f ((v (i64-vec 4))) -> i64 5)"),
+		alCons("(def f ((v (i64-vec 4))) -> i64 (i64-vec-len v))", "(def f ((v (i64-vec 5))) -> i64 (i64-vec-len v))"),
+		alCons("(def f ((v (u8-vec 4))) -> i64 (u8-vec-ref v 3))", "(def f ((v (u8-vec 4))) -> i64 (u8-vec-ref v 2))"),
+		alCons(alCat("(struct (Router !e) (tag i64))", " (def f ((r (Router !io)) (x i64)) -> i64", " (requires (and (>= x 0) (< x 100))) x)"), alCat("(struct (Router !e) (tag i64))", " (def f ((r (Router ())) (x i64)) -> i64", " (requires (and (>= x 0) (< x 100))) x)")),
+	}
+	eqFail := xanStEquivSuiteFail(
+		eqGood,
+		eqBad,
+		"eq",
+		"an invalid T9B equivalence was unexpectedly accepted",
+		1,
 	)
-	eq2 := xanVerifyOptEquiv(
-		alCat("(struct (Router !e) (tag i64))", " (def (f !e) ((r (Router !e)) (x i64)) -> i64", " (requires (and (>= x 0) (< x 100))) (+ x 0))"),
-		alCat("(struct (Router !e) (tag i64))", " (def (f !e) ((r (Router !e)) (x i64)) -> i64", " (requires (and (>= x 0) (< x 100))) x)"),
-	)
-	eq3 := xanVerifyOptEquiv(
-		"(def f ((v (vec i64 3))) -> i64 (vec-len v))",
-		"(def f ((v (vec i64 3))) -> i64 3)",
-	)
-	eqBad1 := xanVerifyOptEquiv(
-		"(def f ((v (i64-vec 4))) -> i64 (i64-vec-len v))",
-		"(def f ((v (i64-vec 4))) -> i64 5)",
-	)
-	eqBad2 := xanVerifyOptEquiv(
-		"(def f ((v (i64-vec 4))) -> i64 (i64-vec-len v))",
-		"(def f ((v (i64-vec 5))) -> i64 (i64-vec-len v))",
-	)
-	eqBad3 := xanVerifyOptEquiv(
-		"(def f ((v (u8-vec 4))) -> i64 (u8-vec-ref v 3))",
-		"(def f ((v (u8-vec 4))) -> i64 (u8-vec-ref v 2))",
-	)
-	eqBad4 := xanVerifyOptEquiv(
-		alCat("(struct (Router !e) (tag i64))", " (def f ((r (Router !io)) (x i64)) -> i64", " (requires (and (>= x 0) (< x 100))) x)"),
-		alCat("(struct (Router !e) (tag i64))", " (def f ((r (Router ())) (x i64)) -> i64", " (requires (and (>= x 0) (< x 100))) x)"),
-	)
-	eqOk := alAnd(
-		alHead(eq1),
+	ok := alAnd(
+		alHead(okR),
 		func() any {
-			return alAnd(
-				alHead(eq2),
-				func() any {
-					return alAnd(
-						alHead(eq3),
-						func() any {
-							return ((alHead(eqBad1) == nil) &&
-								(alHead(eqBad2) == nil) &&
-								(alHead(eqBad3) == nil) &&
-								(alHead(eqBad4) == nil))
-						},
-					)
-				},
-			)
+			return alAnd(alHead(badR), func() any { return (eqFail == nil) })
 		},
 	)
-	ok := alAnd(alHead(okR), func() any { return alAnd(alHead(badR), func() any { return eqOk }) })
 	return xanStReport(
 		"t9b-eff-data-and-len-vecs",
 		ok,
 		func() any {
 			if alTruthy(ok) {
-				return alCat("positive=ok rejected=", alStr(alTail(badR)), "/", alStr(xanProperListLen(badSrcs)), " equiv_valid=3/3 equiv_bad_rejected=4/4")
+				return alCat("positive=ok ", xanStRejCount(badR, badSrcs), xanStEquivCounts(eqGood, eqBad))
 			} else if (alHead(okR) == nil) {
 				return alCat("positive suite failed: ", alStr(alTail(okR)))
 			} else if (alHead(badR) == nil) {
 				return alTail(badR)
-			} else if (alHead(eq1) == nil) {
-				return alCat("eq1 failed: ", alStr(alTail(eq1)))
-			} else if (alHead(eq2) == nil) {
-				return alCat("eq2 failed: ", alStr(alTail(eq2)))
-			} else if (alHead(eq3) == nil) {
-				return alCat("eq3 failed: ", alStr(alTail(eq3)))
 			} else {
-				return "an invalid T9B equivalence was unexpectedly accepted"
+				return eqFail
 			}
 		}(),
 	)
@@ -28712,57 +28118,33 @@ func xanStT9cTraitsConstrainedGenerics() any {
 		alCat(ord, ordImpl, "(module m (export g) (def g ((x i64)) -> i64 (cmp x x)))"),
 	}
 	badR := xanStAllRejected(badSrcs, 0)
-	eq1 := xanVerifyOptEquiv(
-		alCat(tag, "(def h ((p i64)) -> i64 (+ (tg p) 0))"),
-		alCat(tag, "(def h ((p i64)) -> i64 (tg p))"),
-	)
-	eq2 := xanVerifyOptEquiv(
-		alCat("(trait (Tag c) (tg ((x c)) -> i64))", " (impl (Tag i64) (def tg ((x i64)) -> i64 (+ 7 0)))", " (def h ((p i64)) -> i64 (tg p))"),
-		alCat(tag, "(def h ((p i64)) -> i64 (tg p))"),
-	)
-	eq3 := xanVerifyOptEquiv(
-		alCat(tag, "(def (gg (c Tag)) ((x c)) -> i64 (+ (tg x) 0))", " (def h ((p i64)) -> i64 (gg p))"),
-		alCat(tag, "(def (gg (c Tag)) ((x c)) -> i64 (tg x))", " (def h ((p i64)) -> i64 (gg p))"),
-	)
-	eqBad1 := xanVerifyOptEquiv(
-		alCat(tag, "(def h ((p i64)) -> i64 (tg p))"),
-		alCat("(trait (Tag c) (tg ((x c)) -> i64))", " (impl (Tag i64) (def tg ((x i64)) -> i64 8))", " (def h ((p i64)) -> i64 (tg p))"),
-	)
-	eqBad2 := xanVerifyOptEquiv(
-		alCat(tag, "(def (gg (c Tag)) ((x c)) -> i64 (tg x))", " (def h ((p i64)) -> i64 (gg p))"),
-		alCat(tag, "(def (gg (c Tag)) ((x c)) -> i64 (+ (tg x) 1))", " (def h ((p i64)) -> i64 (gg p))"),
-	)
-	eqBad3 := xanVerifyOptEquiv(
-		alCat(tag, "(def h ((p i64)) -> i64 (tg p))"),
-		alCat("(trait (Tag c) (tg ((x c)) -> i64 (ensures (>= result 7))))", " (impl (Tag i64) (def tg ((x i64)) -> i64 7))", " (def h ((p i64)) -> i64 (tg p))"),
-	)
-	eqBad4 := xanVerifyOptEquiv(
-		alCat(tag, "(def h ((p i64)) -> i64 (tg p))"),
-		alCat("(trait (Tag c) (tg ((x c)) -> i64))", " (impl (Tag i64) (def tg ((x i64)) -> i64 7))", " (impl (Tag str) (def tg ((x str)) -> i64 7))", " (def h ((p i64)) -> i64 (tg p))"),
-	)
-	eqOk := alAnd(
-		alHead(eq1),
-		func() any {
-			return alAnd(
-				alHead(eq2),
-				func() any {
-					return alAnd(
-						alHead(eq3),
-						func() any {
-							return ((alHead(eqBad1) == nil) &&
-								(alHead(eqBad2) == nil) &&
-								(alHead(eqBad3) == nil) &&
-								(alHead(eqBad4) == nil))
-						},
-					)
-				},
-			)
-		},
+	eqGood := []any{
+		alCons(alCat(tag, "(def h ((p i64)) -> i64 (+ (tg p) 0))"), alCat(tag, "(def h ((p i64)) -> i64 (tg p))")),
+		alCons(alCat("(trait (Tag c) (tg ((x c)) -> i64))", " (impl (Tag i64) (def tg ((x i64)) -> i64 (+ 7 0)))", " (def h ((p i64)) -> i64 (tg p))"), alCat(tag, "(def h ((p i64)) -> i64 (tg p))")),
+		alCons(alCat(tag, "(def (gg (c Tag)) ((x c)) -> i64 (+ (tg x) 0))", " (def h ((p i64)) -> i64 (gg p))"), alCat(tag, "(def (gg (c Tag)) ((x c)) -> i64 (tg x))", " (def h ((p i64)) -> i64 (gg p))")),
+	}
+	eqBad := []any{
+		alCons(alCat(tag, "(def h ((p i64)) -> i64 (tg p))"), alCat("(trait (Tag c) (tg ((x c)) -> i64))", " (impl (Tag i64) (def tg ((x i64)) -> i64 8))", " (def h ((p i64)) -> i64 (tg p))")),
+		alCons(alCat(tag, "(def (gg (c Tag)) ((x c)) -> i64 (tg x))", " (def h ((p i64)) -> i64 (gg p))"), alCat(tag, "(def (gg (c Tag)) ((x c)) -> i64 (+ (tg x) 1))", " (def h ((p i64)) -> i64 (gg p))")),
+		alCons(alCat(tag, "(def h ((p i64)) -> i64 (tg p))"), alCat("(trait (Tag c) (tg ((x c)) -> i64 (ensures (>= result 7))))", " (impl (Tag i64) (def tg ((x i64)) -> i64 7))", " (def h ((p i64)) -> i64 (tg p))")),
+		alCons(alCat(tag, "(def h ((p i64)) -> i64 (tg p))"), alCat("(trait (Tag c) (tg ((x c)) -> i64))", " (impl (Tag i64) (def tg ((x i64)) -> i64 7))", " (impl (Tag str) (def tg ((x str)) -> i64 7))", " (def h ((p i64)) -> i64 (tg p))")),
+	}
+	eqFail := xanStEquivSuiteFail(
+		eqGood,
+		eqBad,
+		"eq",
+		"an invalid T9C equivalence was unexpectedly accepted",
+		1,
 	)
 	ok := alAnd(
 		alHead(okR),
 		func() any {
-			return alAnd(alHead(strR), func() any { return alAnd(alHead(badR), func() any { return eqOk }) })
+			return alAnd(
+				alHead(strR),
+				func() any {
+					return alAnd(alHead(badR), func() any { return (eqFail == nil) })
+				},
+			)
 		},
 	)
 	return xanStReport(
@@ -28770,21 +28152,15 @@ func xanStT9cTraitsConstrainedGenerics() any {
 		ok,
 		func() any {
 			if alTruthy(ok) {
-				return alCat("positive=ok defuns=", alStr(alAt(alTail(okR), 0)), " kernel_certs=", alStr(alAt(alTail(okR), 4)), " struct_adt_container_positive=ok defuns=", alStr(alAt(alTail(strR), 0)), " kernel_certs=", alStr(alAt(alTail(strR), 4)), " rejected=", alStr(alTail(badR)), "/", alStr(xanProperListLen(badSrcs)), " equiv_valid=3/3 equiv_bad_rejected=4/4")
+				return alCat("positive=ok defuns=", alStr(alAt(alTail(okR), 0)), " kernel_certs=", alStr(alAt(alTail(okR), 4)), " struct_adt_container_positive=ok defuns=", alStr(alAt(alTail(strR), 0)), " kernel_certs=", alStr(alAt(alTail(strR), 4)), " ", xanStRejCount(badR, badSrcs), xanStEquivCounts(eqGood, eqBad))
 			} else if (alHead(okR) == nil) {
 				return alCat("positive suite failed: ", alStr(alTail(okR)))
 			} else if (alHead(strR) == nil) {
 				return alCat("struct/ADT/container suite failed: ", alStr(alTail(strR)))
 			} else if (alHead(badR) == nil) {
 				return alTail(badR)
-			} else if (alHead(eq1) == nil) {
-				return alCat("eq1 failed: ", alStr(alTail(eq1)))
-			} else if (alHead(eq2) == nil) {
-				return alCat("eq2 failed: ", alStr(alTail(eq2)))
-			} else if (alHead(eq3) == nil) {
-				return alCat("eq3 failed: ", alStr(alTail(eq3)))
 			} else {
-				return "an invalid T9C equivalence was unexpectedly accepted"
+				return eqFail
 			}
 		}(),
 	)

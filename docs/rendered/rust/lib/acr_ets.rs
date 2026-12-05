@@ -350,126 +350,65 @@ pub mod acr_ets {
         }
     }
 
+    /// Emit a scalar shard call with a fresh ref, matching only its reply and optional error.
+    // macro
+    pub fn ets_key_rpc(tbl: Val, key: Val, command: Val, args: Val, reply: Val, field: Val, error_reply: Val) -> Val {
+        let guard = vec![sym("fx="), sym("r2#"), sym("ref#")];
+        let pat = (if al_truthy(field) { vec![reply, sym("r2#"), field] } else { vec![reply, sym("r2#")] });
+        let ok = vec![pat, sym(":when"), guard, (if al_truthy(field) { field } else { true })];
+        let timeout = vec![vec![sym(":after"), vec![sym("ets-wait-ms")]], None];
+        let clauses = if al_truthy(error_reply) {
+            vec![ok, vec![vec![error_reply, sym("r2#"), sym("_")], sym(":when"), guard, None], timeout]
+        } else {
+            vec![ok, timeout]
+        };
+        vec![
+            sym("progn"),
+            vec![sym("ets-flush-stale")],
+            vec![
+                sym("let*"),
+                vec![
+                    vec![vec![sym("me#"), vec![sym("pid"), sym("etsshardreply")]], vec![sym("self")]],
+                    vec![sym("ref#"), vec![sym("sys-time-ns")]]
+                ],
+                vec![
+                    sym("send"),
+                    vec![sym("ets-shard-for"), tbl, key],
+                    cons(command, cons(key, append(args, vec![sym("me#"), sym("ref#"), vec![sym("ets-deadline")]])))
+                ],
+                cons(sym("recv-match"), clauses)
+            ]
+        ]
+    }
+
     /// Insert or update a key-value pair in the sharded ETS table.
     // !caps: (!io !actors)
     pub fn ets_put(tbl: EtsTable, key: String, val: String) -> bool {
-        ets_flush_stale();
-        let me: Pid<EtsShardReply> = self_();
-        let ref_ = sys_time_ns();
-        send(ets_shard_for(tbl, key), acr_ets::EtsShardCmd::EtsCmdPut(key, val, me, ref_, ets_deadline()));
-        let __xar_msg = recv_timeout(ets_wait_ms()); // recv-match
-        match __xar_msg {
-            None => {
-                None
-            }
-            Some(__xar_m) => {
-                match __xar_m {
-                    acr_ets::EtsShardReply::EtsReplyOk(r2) if (r2 == ref_) => {
-                        true
-                    }
-                    _ => None
-                }
-            }
-        }
+        ets_key_rpc(tbl, key, etscmdput, val(), etsreplyok, None, None)
     }
 
     /// Retrieve the value for a key, or nil if absent.
     // !caps: (!io !actors)
     pub fn ets_get(tbl: EtsTable, key: String) -> Option<String> {
-        ets_flush_stale();
-        let me: Pid<EtsShardReply> = self_();
-        let ref_ = sys_time_ns();
-        send(ets_shard_for(tbl, key), acr_ets::EtsShardCmd::EtsCmdGet(key, me, ref_, ets_deadline()));
-        let __xar_msg = recv_timeout(ets_wait_ms()); // recv-match
-        match __xar_msg {
-            None => {
-                None
-            }
-            Some(__xar_m) => {
-                match __xar_m {
-                    acr_ets::EtsShardReply::EtsReplyVal(r2, val) if (r2 == ref_) => {
-                        val
-                    }
-                    _ => None
-                }
-            }
-        }
+        ets_key_rpc(tbl, key, etscmdget, None, etsreplyval, val, None)
     }
 
     /// Check whether a key exists in the sharded ETS table.
     // !caps: (!io !actors)
     pub fn ets_has(tbl: EtsTable, key: String) -> bool {
-        ets_flush_stale();
-        let me: Pid<EtsShardReply> = self_();
-        let ref_ = sys_time_ns();
-        send(ets_shard_for(tbl, key), acr_ets::EtsShardCmd::EtsCmdHas(key, me, ref_, ets_deadline()));
-        let __xar_msg = recv_timeout(ets_wait_ms()); // recv-match
-        match __xar_msg {
-            None => {
-                None
-            }
-            Some(__xar_m) => {
-                match __xar_m {
-                    acr_ets::EtsShardReply::EtsReplyBool(r2, flag) if (r2 == ref_) => {
-                        flag
-                    }
-                    _ => None
-                }
-            }
-        }
+        ets_key_rpc(tbl, key, etscmdhas, None, etsreplybool, flag, None)
     }
 
     /// Delete a key from the sharded ETS table.
     // !caps: (!io !actors)
     pub fn ets_del(tbl: EtsTable, key: String) -> bool {
-        ets_flush_stale();
-        let me: Pid<EtsShardReply> = self_();
-        let ref_ = sys_time_ns();
-        send(ets_shard_for(tbl, key), acr_ets::EtsShardCmd::EtsCmdDel(key, me, ref_, ets_deadline()));
-        let __xar_msg = recv_timeout(ets_wait_ms()); // recv-match
-        match __xar_msg {
-            None => {
-                None
-            }
-            Some(__xar_m) => {
-                match __xar_m {
-                    acr_ets::EtsShardReply::EtsReplyOk(r2) if (r2 == ref_) => {
-                        true
-                    }
-                    _ => None
-                }
-            }
-        }
+        ets_key_rpc(tbl, key, etscmddel, None, etsreplyok, None, None)
     }
 
-    /// Atomically add delta to a decimal counter key, returning the new value, or nil when the stored
-    /// value is not a decimal fixnum, the result would leave the fixnum range, or the call timed out.
+    /// Atomically add delta to a decimal counter key, returning nil on invalid input, overflow or timeout.
     // !caps: (!io !actors)
     pub fn ets_update_counter(tbl: EtsTable, key: String, delta: i64) -> Option<i64> {
-        ets_flush_stale();
-        let me: Pid<EtsShardReply> = self_();
-        let ref_ = sys_time_ns();
-        send(
-            ets_shard_for(tbl, key),
-            acr_ets::EtsShardCmd::EtsCmdUpdateCounter(key, delta, me, ref_, ets_deadline())
-        );
-        let __xar_msg = recv_timeout(ets_wait_ms()); // recv-match
-        match __xar_msg {
-            None => {
-                None
-            }
-            Some(__xar_m) => {
-                match __xar_m {
-                    acr_ets::EtsShardReply::EtsReplyInt(r2, val) if (r2 == ref_) => {
-                        val
-                    }
-                    acr_ets::EtsShardReply::EtsReplyErr(r2, _) if (r2 == ref_) => {
-                        None
-                    }
-                    _ => None
-                }
-            }
-        }
+        ets_key_rpc(tbl, key, etscmdupdatecounter, delta(), etsreplyint, val, etsreplyerr)
     }
 
     /// Group keys by shard; a read does not need to preserve input order.

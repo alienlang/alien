@@ -343,6 +343,10 @@
     (let (((v (or (list ShapeElem) str)) xs))
       (cons 'ok v)))
 
+  ;; Keep the shared view result layout in one place for transpose, permute, and expand.
+  (def- ok-view-info ((shape (list i64)) (strides (list i64))) -> ShapeInfoRes
+    (ok-shape-info (push-se (se-ints shape) (push-se (se-ints strides) '()))))
+
   ;; Wrap an error message into a typed ShapeInfoRes error pair.
   (def- err-shape-info ((msg str)) -> ShapeInfoRes
     (let (((v (or (list ShapeElem) str)) msg))
@@ -457,6 +461,10 @@
                                (push-se (se-i64 n) '()))))))
                      (err-shape-info "matmul: output shape overflow")))))))))))
 
+  ;; Resolve a relative negative axis before callers check its bounds.
+  (def- normalize-shape-axis ((axis i64) (rank i64)) -> i64
+    (if (< axis 0) (+ axis rank) axis))
+
   ;; Validate and compute output shape and loop extents for an axis reduction.
   (def shape-reduce ((shape (list i64)) (axis i64) (keepdim bool)) -> ShapeInfoRes
     (let ((rank (length shape)))
@@ -466,7 +474,7 @@
         ((not (shape-valid-p shape))
          (err-shape-info "reduce: invalid input shape"))
         (t
-         (let ((norm-axis (if (< axis 0) (+ axis rank) axis)))
+         (let ((norm-axis (normalize-shape-axis axis rank)))
            (if (or (< norm-axis 0) (>= norm-axis rank))
              (err-shape-info "reduce: axis out of range")
              (let* ((outer (shape-numel (take-ints shape norm-axis)))
@@ -487,8 +495,8 @@
     (let ((rank (length shape)))
       (if (not (= rank (length strides)))
         (err-shape-info "transpose: shape and strides rank mismatch")
-        (let ((a0 (if (< d0 0) (+ d0 rank) d0))
-              (a1 (if (< d1 0) (+ d1 rank) d1)))
+        (let ((a0 (normalize-shape-axis d0 rank))
+              (a1 (normalize-shape-axis d1 rank)))
           (if (or (< a0 0) (>= a0 rank) (< a1 0) (>= a1 rank))
             (err-shape-info "transpose: axis out of range")
             (let* ((s0 (nth-int shape a0))
@@ -497,7 +505,7 @@
                    (st1 (nth-int strides a1))
                    (ns (set-nth-int (set-nth-int shape a0 s1) a1 s0))
                    (nst (set-nth-int (set-nth-int strides a0 st1) a1 st0)))
-              (ok-shape-info (push-se (se-ints ns) (push-se (se-ints nst) '())))))))))
+              (ok-view-info ns nst)))))))
 
   ;; Check that dims is a valid permutation of 0..rank-1 with no duplicates.
   (def- valid-perm-p ((dims (list i64)) (rank i64) (seen (list i64))) -> bool
@@ -523,8 +531,7 @@
         ((or (not (= (length dims) rank)) (not (valid-perm-p dims rank '())))
          (err-shape-info "permute: invalid permutation"))
         (t
-         (ok-shape-info (push-se (se-ints (gather-by-dims shape dims))
-                          (push-se (se-ints (gather-by-dims strides dims)) '())))))))
+         (ok-view-info (gather-by-dims shape dims) (gather-by-dims strides dims))))))
 
   ;; Slice a tensor view along an axis (supporting negative axis), returning new shape, strides, and offset.
   (def shape-slice ((shape (list i64))
@@ -536,7 +543,7 @@
     (let ((rank (length shape)))
       (if (not (= rank (length strides)))
         (err-shape-info "slice: shape and strides rank mismatch")
-        (let ((norm-axis (if (< axis 0) (+ axis rank) axis)))
+        (let ((norm-axis (normalize-shape-axis axis rank)))
           (if (or (< norm-axis 0) (>= norm-axis rank))
             (err-shape-info "slice: axis out of range")
             (let ((dim (nth-int shape norm-axis))
@@ -619,4 +626,4 @@
              (rval (cdr res)))
         (if (or (eq (car res) 'err) (stringp rval))
           (err-shape-info (if (stringp rval) rval "expand: broadcast-strides failed"))
-          (ok-shape-info (push-se (se-ints target-shape) (push-se (se-ints rval) '()))))))))
+          (ok-view-info target-shape rval))))))

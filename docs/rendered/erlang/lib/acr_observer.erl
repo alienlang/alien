@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 121 fns, 17 structs | 52 effectful]
+% [Alien pure view (erlang) | 120 fns, 17 structs | 52 effectful]
 % effects: spawn=1
 -module(acr_observer).
 -export([obs_json_escape/1, obs_html_escape/1, observer_default_opts/0, observer_port/1, observer_ws_port/1, observer_kill_token/1, observer_pid/1, observer_start_opts_with_token/3, observer_start_opts/2, observer_start/1, observer_stop/1, observer_register/5, observer_unregister/2, observer_record_metric/4, observer_record_event/6, observer_processes/1, observer_process_info/2, observer_summary/1, observer_internals/1, observer_register_supervisor/8, observer_unregister_supervisor/2, observer_record_restart/3, observer_tree/1, observer_events/1]).
@@ -954,45 +954,29 @@ json_str_list_loop(Xs, Acc) ->
         false -> json_str_list_loop(al_cdr(Xs), al_cons(json_str(al_car(Xs)), Acc))
     end.
 
+%% Build static JSON field prefixes; values must already be JSON-encoded expressions.
+% @macro
+obs_json_object(Fields) ->
+    Parts = fun(Loop, Remaining, Prefix, Acc) -> case (Remaining =:= nil orelse Remaining =:= []) of
+            true -> lists:reverse(al_cons("}", Acc));
+            false ->
+                Field = al_car(Remaining),
+                Loop(Loop, al_cdr(Remaining), ",", [al_car(al_cdr(Field)) | al_cons((Prefix ++ "\"" ++ al_car(Field) ++ "\":"), Acc)])
+        end end,
+    case (Fields =:= nil orelse Fields =:= []) of
+        true -> "{}";
+        false -> ['bytes-concat', ([list] ++ Parts(Parts, Fields, "{", nil))]
+    end.
+
 %% Serialize an ObsSummary record into a JSON object string.
 % local
 % -spec summary_to_json(obssummary(), string(), boolean()) -> string().
 summary_to_json(S, NodeName, AllowKill) ->
-    bytes_concat(
-        [
-            "{\"node\":",
-            json_str(NodeName),
-            ",\"live\":",
-            al_str(obssummary_live(S)),
-            ",\"dead\":",
-            al_str(obssummary_dead(S)),
-            ",\"crashes\":",
-            al_str(obssummary_crashes(S)),
-            ",\"total_registered\":",
-            al_str(obssummary_total_registered(S)),
-            ",\"total_messages\":",
-            al_str(obssummary_total_messages(S)),
-            ",\"total_events\":",
-            al_str(obssummary_total_events(S)),
-            ",\"event_count\":",
-            al_str(obssummary_event_count(S)),
-            ",\"event_cap\":",
-            al_str(obssummary_event_cap(S)),
-            ",\"uptime_ms\":",
-            al_str(obssummary_uptime_ms(S)),
-            ",\"throughput_per_sec\":",
-            al_str(obssummary_throughput_per_sec(S)),
-            ",\"supervisors\":",
-            al_str(obssummary_supervisors(S)),
-            ",\"ws_clients\":",
-            al_str(obssummary_ws_clients(S)),
-            ",\"allow_kill\":",
-            case al_truthy(AllowKill) of
-                true -> "true";
-                false -> "false"
-            end,
-            "}"
-        ]
+    obs_json_object(
+        [("node")(json_str(NodeName)), ("live")(al_str(obssummary_live(S))), ("dead")(al_str(obssummary_dead(S))), ("crashes")(al_str(obssummary_crashes(S))), ("total_registered")(al_str(obssummary_total_registered(S))), ("total_messages")(al_str(obssummary_total_messages(S))), ("total_events")(al_str(obssummary_total_events(S))), ("event_count")(al_str(obssummary_event_count(S))), ("event_cap")(al_str(obssummary_event_cap(S))), ("uptime_ms")(al_str(obssummary_uptime_ms(S))), ("throughput_per_sec")(al_str(obssummary_throughput_per_sec(S))), ("supervisors")(al_str(obssummary_supervisors(S))), ("ws_clients")(al_str(obssummary_ws_clients(S))), ("allow_kill")(case al_truthy(AllowKill) of
+            true -> "true";
+            false -> "false"
+        end)]
     ).
 
 %% Serialize one ObsProcess record into a JSON object string with live uptime calculation.
@@ -1009,39 +993,13 @@ process_to_json(P, NowMs) ->
         true -> 0;
         false -> Up0
     end,
-    bytes_concat(
-        [
-            "{\"id\":",
-            al_str(obsprocess_id(P)),
-            ",\"pid\":",
-            json_str(("pid#" ++ al_str(obsprocess_id(P)))),
-            ",\"name\":",
-            json_str(obsprocess_name(P)),
-            ",\"status\":",
-            json_str(
-                case al_truthy(AliveP) of
-                    true -> "alive";
-                    false -> "dead"
-                end
-            ),
-            ",\"role\":",
-            json_str(obsprocess_role(P)),
-            ",\"tags\":",
-            json_str_list_loop(obsprocess_tags(P), nil),
-            ",\"msg_count\":",
-            al_str(obsprocess_msg_count(P)),
-            ",\"latency_us\":",
-            al_str(obsprocess_latency_us(P)),
-            ",\"uptime_ms\":",
-            al_str(UpMs),
-            ",\"registered_ms\":",
-            al_str(obsprocess_registered_ms(P)),
-            ",\"exited_ms\":",
-            al_str(obsprocess_exited_ms(P)),
-            ",\"exit_reason\":",
-            json_str(obsprocess_exit_reason(P)),
-            "}"
-        ]
+    obs_json_object(
+        [("id")(al_str(obsprocess_id(P))), ("pid")(json_str(("pid#" ++ al_str(obsprocess_id(P))))), ("name")(json_str(obsprocess_name(P))), ("status")(json_str(
+            case al_truthy(AliveP) of
+                true -> "alive";
+                false -> "dead"
+            end
+        )), ("role")(json_str(obsprocess_role(P))), ("tags")(json_str_list_loop(obsprocess_tags(P), nil)), ("msg_count")(al_str(obsprocess_msg_count(P))), ("latency_us")(al_str(obsprocess_latency_us(P))), ("uptime_ms")(al_str(UpMs)), ("registered_ms")(al_str(obsprocess_registered_ms(P))), ("exited_ms")(al_str(obsprocess_exited_ms(P))), ("exit_reason")(json_str(obsprocess_exit_reason(P)))]
     ).
 
 %% Serialize a list of ObsProcess records into a JSON array string.
@@ -1057,25 +1015,7 @@ processes_to_json_loop(Ps, NowMs, Acc) ->
 % local
 % -spec event_to_json(obsevent()) -> string().
 event_to_json(Ev) ->
-    bytes_concat(
-        [
-            "{\"seq\":",
-            al_str(obsevent_seq(Ev)),
-            ",\"ts_ms\":",
-            al_str(obsevent_ts_ms(Ev)),
-            ",\"kind\":",
-            json_str(obsevent_kind(Ev)),
-            ",\"pid_id\":",
-            al_str(obsevent_pid_id(Ev)),
-            ",\"name\":",
-            json_str(obsevent_name(Ev)),
-            ",\"detail\":",
-            json_str(obsevent_detail(Ev)),
-            ",\"latency_us\":",
-            al_str(obsevent_latency_us(Ev)),
-            "}"
-        ]
-    ).
+    obs_json_object([("seq")(al_str(obsevent_seq(Ev))), ("ts_ms")(al_str(obsevent_ts_ms(Ev))), ("kind")(json_str(obsevent_kind(Ev))), ("pid_id")(al_str(obsevent_pid_id(Ev))), ("name")(json_str(obsevent_name(Ev))), ("detail")(json_str(obsevent_detail(Ev))), ("latency_us")(al_str(obsevent_latency_us(Ev)))]).
 
 %% Serialize a list of ObsEvent records into a JSON array string.
 % local
@@ -2265,6 +2205,15 @@ rpc_json_opt(Engine, Ref, Cmd, TimeoutMs) ->
             end
     end.
 
+%% Pre-render the fixed table skeleton from trusted literal column labels and a body id.
+% @macro
+obs_dashboard_table(BodyId, Labels) ->
+    Cells = fun(Loop, Remaining, Acc) -> case (Remaining =:= nil orelse Remaining =:= []) of
+            true -> Acc;
+            false -> Loop(Loop, al_cdr(Remaining), (Acc ++ "<th>" ++ al_car(Remaining) ++ "</th>"))
+        end end,
+    (Cells(Cells, Labels, "<table><thead><tr>") ++ "</tr></thead><tbody id=\"" ++ BodyId ++ "\"></tbody></table>").
+
 %% Render the self-contained HTML+CSS+JS Erlang :observer-style dashboard with XSS-safe node name.
 % local
 % -spec render_dashboard_html(obsopts(), integer(), string()) -> string().
@@ -2315,13 +2264,13 @@ render_dashboard_html(Opts, WsPort, KillToken) ->
             "<button onclick=\"refreshAll()\">Refresh</button></div></div>",
             "<div class=\"cards\" id=\"cards\"></div>",
             "<h2>Processes / Actors</h2>",
-            "<table><thead><tr><th>ID</th><th>Name</th><th>Role</th><th>Status</th><th>Tags</th>",
-            "<th>Msgs</th><th>Lat(us)</th><th>Uptime(ms)</th><th>Exit</th><th>Action</th></tr></thead>",
-            "<tbody id=\"procs\"></tbody></table>",
+            obs_dashboard_table(
+                "procs",
+                ["ID", "Name", "Role", "Status", "Tags", "Msgs", "Lat(us)", "Uptime(ms)", "Exit", "Action"]
+            ),
             "<h2>Supervisor Tree</h2><div class=\"tree\" id=\"tree\"></div>",
             "<h2>Recent Events</h2>",
-            "<table><thead><tr><th>Seq</th><th>Time(ms)</th><th>Kind</th><th>Actor</th><th>Detail</th><th>Lat(us)</th></tr></thead>",
-            "<tbody id=\"events\"></tbody></table>",
+            obs_dashboard_table("events", ["Seq", "Time(ms)", "Kind", "Actor", "Detail", "Lat(us)"]),
             "<script>",
             "const WS_PORT=",
             al_str(WsPort),
@@ -2670,12 +2619,6 @@ observer_port(O) ->
 %% Return the bound WebSocket TCP port of a running observer (0 if WebSocket stream is disabled).
 % -spec observer_ws_port(observer()) -> integer().
 observer_ws_port(O) ->
-    observer_ws_port_raw(O).
-
-%% Internal accessor helper avoiding name clash with exported observer-ws-port.
-% local
-% -spec observer_ws_port_raw(observer()) -> integer().
-observer_ws_port_raw(O) ->
     case O of
         #observer{ws_port = Wp} -> Wp;
         _ -> nil
@@ -2817,150 +2760,107 @@ observer_stop(O) ->
         nil
     end.
 
+%% Send a typed observer request and extract its reply payload, with a per-call fallback.
+% @macro
+obs_call(Engine, Command, Args, Reply, Fallback) ->
+    [
+        'let',
+        [['ref#', ['next-rpc-ref']]],
+        [send, Engine, [Command | [[self] | al_cons('ref#', Args)]]],
+        [match, ['await-obs-reply', 'ref#'], [[Reply, '_', 'value#'], 'value#'], ['_', Fallback]]
+    ].
+
 %% Register actor target with name, role, and tags; automatically monitors target for DOWN notices.
 %% Returns the assigned stable integer process ID.
 % !caps: (!io !actors)
 % -spec observer_register(observer(), pid(), string(), string(), list(string())) -> integer().
 observer_register(O, Target, Name, Role, Tags) ->
-    Ref = next_rpc_ref(),
-    (observer_engine(O) ! {obsreg, self(), Ref, as_target_pid(Target), Name, Role, Tags}),
-    case await_obs_reply(Ref) of
-        {obsidreply, _, Id} -> Id;
-        _ -> 0
-    end.
+    obs_call(observer_engine(O), obsreg, (as_target_pid(Target))(Name, Role, Tags), obsidreply, 0).
 
 %% Remove actor target from the observer registry and log an unregister event.
 % !caps: (!io !actors)
 % -spec observer_unregister(observer(), pid()) -> boolean().
 observer_unregister(O, Target) ->
-    Ref = next_rpc_ref(),
-    (observer_engine(O) ! {obsunreg, self(), Ref, as_target_pid(Target)}),
-    case await_obs_reply(Ref) of
-        {obsack, _, Ok} -> Ok;
-        _ -> nil
-    end.
+    obs_call(observer_engine(O), obsunreg, (as_target_pid(Target))(), obsack, nil).
 
 %% Record message count delta and optional latency sample (microseconds) for target actor.
 % !caps: (!io !actors)
 % -spec observer_record_metric(observer(), pid(), integer(), integer()) -> boolean().
 observer_record_metric(O, Target, MsgDelta, LatencyUs) ->
-    Ref = next_rpc_ref(),
-    (observer_engine(O) ! {obsmetric, self(), Ref, as_target_pid(Target), MsgDelta, LatencyUs}),
-    case await_obs_reply(Ref) of
-        {obsack, _, Ok} -> Ok;
-        _ -> nil
-    end.
+    obs_call(observer_engine(O), obsmetric, (as_target_pid(Target))(MsgDelta, LatencyUs), obsack, nil).
 
 %% Append a custom trace or latency event to the bounded ring buffer, returning its sequence number.
 % !caps: (!io !actors)
 % -spec observer_record_event(observer(), string(), integer(), string(), string(), integer()) -> integer().
 observer_record_event(O, Kind, PidId, Name, Detail, LatencyUs) ->
-    Ref = next_rpc_ref(),
-    (observer_engine(O) ! {obsrecordevent, self(), Ref, Kind, PidId, Name, Detail, LatencyUs}),
-    case await_obs_reply(Ref) of
-        {obsidreply, _, Seq} -> Seq;
-        _ -> 0
-    end.
+    obs_call(observer_engine(O), obsrecordevent, Kind(PidId, Name, Detail, LatencyUs), obsidreply, 0).
 
 %% Return all currently tracked process records ordered by registration ID.
 % !caps: (!io !actors)
 % -spec observer_processes(observer()) -> list(obsprocess()).
 observer_processes(O) ->
-    Ref = next_rpc_ref(),
-    (observer_engine(O) ! {obsgetprocesses, self(), Ref}),
-    case await_obs_reply(Ref) of
-        {obsprocessesreply, _, Ps} -> Ps;
-        _ -> nil
-    end.
+    obs_call(observer_engine(O), obsgetprocesses, nil, obsprocessesreply, nil).
 
 %% Return the tracked ObsProcess record for target actor, or nil if not registered.
 % !caps: (!io !actors)
 % -spec observer_process_info(observer(), pid()) -> obsprocess() | nil.
 observer_process_info(O, Target) ->
-    Ref = next_rpc_ref(),
-    (observer_engine(O) ! {obsgetprocessinfo, self(), Ref, as_target_pid(Target)}),
-    case await_obs_reply(Ref) of
-        {obsprocinforeply, _, P} -> P;
-        _ -> nil
-    end.
+    obs_call(observer_engine(O), obsgetprocessinfo, (as_target_pid(Target))(), obsprocinforeply, nil).
 
 %% Return aggregate live/dead/crash/throughput/ring-buffer summary metrics.
 % !caps: (!io !actors)
 % -spec observer_summary(observer()) -> obssummary().
 observer_summary(O) ->
-    Ref = next_rpc_ref(),
-    (observer_engine(O) ! {obsgetsummary, self(), Ref}),
-    case await_obs_reply(Ref) of
-        {obssummaryreply, _, S} -> S;
-        _ -> make_obssummary(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
-    end.
+    obs_call(
+        observer_engine(O),
+        obsgetsummary,
+        nil,
+        obssummaryreply,
+        make_obssummary(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    ).
 
 %% Return internal dead-queue and monitor-table telemetry for verifying bounded memory invariants.
 % !caps: (!io !actors)
 % -spec observer_internals(observer()) -> obsinternals().
 observer_internals(O) ->
-    Ref = next_rpc_ref(),
-    (observer_engine(O) ! {obsgetinternals, self(), Ref}),
-    case await_obs_reply(Ref) of
-        {obsinternalsreply, _, Iv} -> Iv;
-        _ -> make_obsinternals(0, 0, 0, 0)
-    end.
+    obs_call(observer_engine(O), obsgetinternals, nil, obsinternalsreply, make_obsinternals(0, 0, 0, 0)).
 
 %% Register or update a supervisor node in the topology tree and monitor its pid.
 %% Returns the assigned supervisor ID.
 % !caps: (!io !actors)
 % -spec observer_register_supervisor(observer(), pid(), string(), string(), integer(), list(integer()), integer(), string()) -> integer().
 observer_register_supervisor(O, SupPid, Name, Strategy, ParentId, Children, Restarts, Health) ->
-    Ref = next_rpc_ref(),
-    (observer_engine(O) ! {obsregsup, self(), Ref, as_target_pid(SupPid), Name, Strategy, ParentId, Children, Restarts, Health}),
-    case await_obs_reply(Ref) of
-        {obsidreply, _, Sid} -> Sid;
-        _ -> 0
-    end.
+    obs_call(
+        observer_engine(O),
+        obsregsup,
+        (as_target_pid(SupPid))(Name, Strategy, ParentId, Children, Restarts, Health),
+        obsidreply,
+        0
+    ).
 
 %% Remove supervisor node sup-pid from the observer topology registry.
 % !caps: (!io !actors)
 % -spec observer_unregister_supervisor(observer(), pid()) -> boolean().
 observer_unregister_supervisor(O, SupPid) ->
-    Ref = next_rpc_ref(),
-    (observer_engine(O) ! {obsunregsup, self(), Ref, as_target_pid(SupPid)}),
-    case await_obs_reply(Ref) of
-        {obsack, _, Ok} -> Ok;
-        _ -> nil
-    end.
+    obs_call(observer_engine(O), obsunregsup, (as_target_pid(SupPid))(), obsack, nil).
 
 %% Increment the restart counter of supervisor sup-id and record a restart event in the ring buffer.
 % !caps: (!io !actors)
 % -spec observer_record_restart(observer(), integer(), string()) -> boolean().
 observer_record_restart(O, SupId, Detail) ->
-    Ref = next_rpc_ref(),
-    (observer_engine(O) ! {obsrecordrestart, self(), Ref, SupId, Detail}),
-    case await_obs_reply(Ref) of
-        {obsack, _, Ok} -> Ok;
-        _ -> nil
-    end.
+    obs_call(observer_engine(O), obsrecordrestart, SupId(Detail), obsack, nil).
 
 %% Return all registered supervisor nodes ordered by supervisor ID.
 % !caps: (!io !actors)
 % -spec observer_tree(observer()) -> list(obssupnode()).
 observer_tree(O) ->
-    Ref = next_rpc_ref(),
-    (observer_engine(O) ! {obsgettree, self(), Ref}),
-    case await_obs_reply(Ref) of
-        {obstreereply, _, Ns} -> Ns;
-        _ -> nil
-    end.
+    obs_call(observer_engine(O), obsgettree, nil, obstreereply, nil).
 
 %% Return the latest retained events from the bounded ring buffer in chronological order.
 % !caps: (!io !actors)
 % -spec observer_events(observer()) -> list(obsevent()).
 observer_events(O) ->
-    Ref = next_rpc_ref(),
-    (observer_engine(O) ! {obsgetevents, self(), Ref}),
-    case await_obs_reply(Ref) of
-        {obseventsreply, _, Evs} -> Evs;
-        _ -> nil
-    end.
+    obs_call(observer_engine(O), obsgetevents, nil, obseventsreply, nil).
 
 %% Alien semantics helpers
 

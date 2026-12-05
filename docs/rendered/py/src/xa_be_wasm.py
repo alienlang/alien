@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 316 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 322 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -204,16 +204,81 @@ def xa_be_wasm_mput(k, v, m):
 def xa_be_wasm_mg(m, k):
     return m.get(k)
 
-# Concatenate three strings.
-def xa_be_wasm_cat3(a, b, c):
-    return (a + (b + c))
-
 # Prepend every element of a forward list onto a reversed accumulator.
 def xa_be_wasm_revcat(xs, acc):
     if (xs is None):
         return acc
     else:
         return xa_be_wasm_revcat(tail(xs), cons(head(xs), acc))
+
+# Expand a list of string keys into (equal v ...) tests for xa-be-wasm-str-case.
+# local
+def xa_be_wasm_str_eqs(v, ks, acc):
+    if (ks is None):
+        return reverse(acc)
+    else:
+        return xa_be_wasm_str_eqs(v, tail(ks), cons([sym("equal"), v, head(ks)], acc))
+
+# Lower xa-be-wasm-str-case clauses into cond clauses (supports string, list of strings, or else/t).
+# local
+def xa_be_wasm_str_clauses(v, cls, acc):
+    if (cls is None):
+        return reverse(acc)
+    else:
+        cl = head(cls)
+        pat = head(cl)
+        body = tail(cl)
+        if (symbolp(pat) and (al_eq(pat, True) or al_equal(string_downcase(str(pat)), "else"))):
+            return xa_be_wasm_str_clauses(v, tail(cls), cons(cons(True, body), acc))
+        elif stringp(pat):
+            return xa_be_wasm_str_clauses(v, tail(cls), cons(cons([sym("equal"), v, pat], body), acc))
+        elif (pairp(pat) and (tail(pat) is None) and stringp(head(pat))):
+            return xa_be_wasm_str_clauses(v, tail(cls), cons(cons([sym("equal"), v, head(pat)], body), acc))
+        elif pairp(pat):
+            return xa_be_wasm_str_clauses(v, tail(cls), cons(cons(cons(sym("or"), xa_be_wasm_str_eqs(v, pat, None)), body), acc))
+        else:
+            raise RuntimeError("xa-be-wasm-str-case: invalid key pattern")
+
+# Stage-0 string dispatch macro expanding to cond over equal tests with single scrutinee evaluation.
+# macro
+def xa_be_wasm_str_case(v, *clauses):
+    if (symbolp(v) and (not (v is None)) and (not al_eq(v, True))):
+        return cons(sym("cond"), xa_be_wasm_str_clauses(v, clauses, None))
+    else:
+        sv = sym("v#")
+        return [sym("let"), [[sv, v]], cons(sym("cond"), xa_be_wasm_str_clauses(sv, clauses, None))]
+
+# Lower one xa-be-wasm-asm step into a forward list of ->> pipeline forms; unknown forms pass through unchanged.
+# local
+def xa_be_wasm_asm_step(form):
+    if (symbolp(form) and (not (form is None)) and (not al_eq(form, True))):
+        return [form]
+    elif (pairp(form) and symbolp(head(form))):
+        h = string_downcase(str(head(form)))
+        a = tail(form)
+        return xa_be_wasm_str_case(h, "lget"([cons(sym("xa-obj-wasm-local-get"), a)]), "lset"([cons(sym("xa-obj-wasm-local-set"), a)]), "ltee"([cons(sym("xa-obj-wasm-local-tee"), a)]), "gget"([cons(sym("xa-obj-wasm-global-get"), a)]), "gset"([cons(sym("xa-obj-wasm-global-set"), a)]), "i32"([cons(sym("xa-obj-wasm-i32-const"), a)]), "i64"([cons(sym("xa-obj-wasm-i64-const"), a)]), "f64b"([cons(sym("xa-obj-wasm-f64-const-bits"), a)]), "op"([cons(sym("xa-obj-wasm-op"), a)]), "mem"([cons(sym("xa-obj-wasm-mem"), a)]), "call"([cons(sym("xa-obj-wasm-call"), a)]), "call-fn"([[sym("xa-obj-wasm-call"), [sym("xa-be-wasm-fidx"), head(a), head(tail(a))]]]), "rcall"([cons(sym("xa-obj-wasm-return-call"), a)]), "icall"([cons(sym("xa-obj-wasm-call-indirect"), a)]), "ricall"([cons(sym("xa-obj-wasm-return-call-indirect"), a)]), "if"([cons(sym("xa-obj-wasm-if"), a)]), "else"([[sym("xa-obj-wasm-else")]]), "end"([[sym("xa-obj-wasm-end")]]), "br"([cons(sym("xa-obj-wasm-br"), a)]), "drop"([[sym("xa-obj-wasm-drop")]]), "ret"([[sym("xa-obj-wasm-return")]]), "unreach"([[sym("xa-obj-wasm-unreachable")]]), "select"([[sym("xa-obj-wasm-select")]]), "try"([cons(sym("xa-obj-wasm-try"), a)]), "catch"([cons(sym("xa-obj-wasm-catch"), a)]), "catch-all"([[sym("xa-obj-wasm-catch-all")]]), "rethrow"([cons(sym("xa-obj-wasm-rethrow"), a)]), "throw"([cons(sym("xa-obj-wasm-throw"), a)]), "mcopy"([[sym("xa-obj-wasm-memory-copy")]]), "mfill"([[sym("xa-obj-wasm-memory-fill")]]), "msize"([[sym("xa-obj-wasm-memory-size")]]), "mgrow"([[sym("xa-obj-wasm-memory-grow")]]), "trap-if"(
+            [
+                [sym("xa-obj-wasm-if"), 64],
+                [sym("xa-obj-wasm-call"), [sym("xa-be-wasm-fidx"), head(a), head(tail(a))]],
+                [sym("xa-obj-wasm-unreachable")],
+                [sym("xa-obj-wasm-end")]
+            ]
+        ), else_([form]))
+    else:
+        raise RuntimeError("xa-be-wasm-asm: invalid instruction form")
+
+# Tail-recursively lower all xa-be-wasm-asm forms into a forward list of ->> steps.
+# local
+def xa_be_wasm_asm_steps(ops, acc):
+    if (ops is None):
+        return reverse(acc)
+    else:
+        return xa_be_wasm_asm_steps(tail(ops), xa_be_wasm_revcat(xa_be_wasm_asm_step(head(ops)), acc))
+
+# Stage-0 macro threading concise Wasm instructions and helpers onto a reversed byte accumulator via ->>.
+# macro
+def xa_be_wasm_asm(acc, *ops):
+    return cons(sym("->>"), cons(acc, xa_be_wasm_asm_steps(ops, None)))
 
 # Append a reversed-accumulator fragment (newest first) onto another reversed accumulator.
 def xa_be_wasm_acc_append(frag_rev, acc):
@@ -1703,58 +1768,7 @@ def xa_be_wasm_emit_call(ins, bi, ii, fx, mc, acc):
 def xa_be_wasm_clo_callee(clo, argc, tail_p, fx, mc, acc):
     r = xa_be_wasm_op(clo, 126, None, fx, mc, acc)
     ta = fx.get("ta")
-    a1 = (
-        lambda __th_1:
-            (
-                lambda __th_2:
-                    (
-                        lambda __th_3:
-                            (
-                                lambda __th_4:
-                                    (
-                                        lambda __th_5:
-                                            (
-                                                lambda __th_6:
-                                                    (
-                                                        lambda __th_7:
-                                                            (
-                                                                lambda __th_8:
-                                                                    (
-                                                                        lambda __th_9:
-                                                                            (
-                                                                                lambda __th_10:
-                                                                                    (
-                                                                                        lambda __th_11:
-                                                                                            (
-                                                                                                lambda __th_12:
-                                                                                                    (
-                                                                                                        lambda __th_13:
-                                                                                                            (
-                                                                                                                lambda __th_14:
-                                                                                                                    (
-                                                                                                                        lambda __th_15:
-                                                                                                                            (
-                                                                                                                                lambda __th_16:
-                                                                                                                                    (
-                                                                                                                                        lambda __th_17:
-                                                                                                                                            (lambda __th_18: xa_obj_wasm_op(167, __th_18))(xa_obj_wasm_mem(41, 3, 8, __th_17))
-                                                                                                                                    )(xa_be_wasm_chk_addr(16, fx, mc, __th_16))
-                                                                                                                            )(xa_obj_wasm_op(131, __th_15))
-                                                                                                                    )(xa_obj_wasm_i64_const(-8, __th_14))
-                                                                                                            )(xa_obj_wasm_local_get(ta, __th_13))
-                                                                                                    )(xa_obj_wasm_i32_const(argc, __th_12))
-                                                                                            )(xa_be_wasm_clo_argv(tail_p, fx, __th_11))
-                                                                                    )(xa_obj_wasm_local_get(ta, __th_10))
-                                                                            )(xa_obj_wasm_end(__th_9))
-                                                                    )(xa_obj_wasm_unreachable(__th_8))
-                                                            )(xa_obj_wasm_call(nth(0, xa_be_wasm_fn_info("rt_err_notfn", mc)), __th_7))
-                                                    )(xa_obj_wasm_if(64, __th_6))
-                                            )(xa_obj_wasm_op(82, __th_5))
-                                    )(xa_obj_wasm_i64_const(4, __th_4))
-                            )(xa_obj_wasm_op(131, __th_3))
-                    )(xa_obj_wasm_i64_const(7, __th_2))
-            )(xa_obj_wasm_local_tee(ta, __th_1))
-    )(head(r))
+    a1 = xa_be_wasm_asm(head(r), ltee(ta), i64(7), op(131), i64(4), op(82), if_(64), call(nth(0, xa_be_wasm_fn_info("rt_err_notfn", mc))), unreach(), end(), lget(ta), xa_be_wasm_clo_argv(tail_p, fx), i32(argc), xa_be_wasm_load_clo_index(ta, fx, mc))
     return cons(a1, tail(r))
 
 # Tail calls use a dedicated handoff buffer; ordinary calls retain their counted shadow frame.
@@ -1793,61 +1807,7 @@ def xa_be_wasm_emit_alloc(ins, bi, ii, fx, mc, acc):
         (
             lambda sz:
                 cons(
-                    (
-                        lambda __th_1:
-                            (
-                                lambda __th_2:
-                                    (
-                                        lambda __th_3:
-                                            (
-                                                lambda __th_4:
-                                                    (
-                                                        lambda __th_5:
-                                                            (
-                                                                lambda __th_6:
-                                                                    (
-                                                                        lambda __th_7:
-                                                                            (
-                                                                                lambda __th_8:
-                                                                                    (
-                                                                                        lambda __th_9:
-                                                                                            (
-                                                                                                lambda __th_10:
-                                                                                                    (
-                                                                                                        lambda __th_11:
-                                                                                                            (
-                                                                                                                lambda __th_12:
-                                                                                                                    (
-                                                                                                                        lambda __th_13:
-                                                                                                                            (
-                                                                                                                                lambda __th_14:
-                                                                                                                                    (
-                                                                                                                                        lambda __th_15:
-                                                                                                                                            (
-                                                                                                                                                lambda __th_16:
-                                                                                                                                                    (
-                                                                                                                                                        lambda __th_17:
-                                                                                                                                                            (
-                                                                                                                                                                lambda __th_18:
-                                                                                                                                                                    (lambda __th_19: xa_obj_wasm_end(__th_19))(xa_be_wasm_reload(xs, fx, __th_18))
-                                                                                                                                                            )(xa_obj_wasm_call(slow_idx, __th_17))
-                                                                                                                                                    )(xa_obj_wasm_i64_const(sz, __th_16))
-                                                                                                                                            )(xa_be_wasm_spill(xs, fx, __th_15))
-                                                                                                                                    )(xa_obj_wasm_else(__th_14))
-                                                                                                                            )(xa_obj_wasm_global_set(xa_be_wasm_g_hp(), __th_13))
-                                                                                                                    )(xa_obj_wasm_local_get(ta, __th_12))
-                                                                                                            )(xa_obj_wasm_global_get(xa_be_wasm_g_hp(), __th_11))
-                                                                                                    )(xa_obj_wasm_if(126, __th_10))
-                                                                                            )(xa_obj_wasm_op(113, __th_9))
-                                                                                    )(xa_obj_wasm_op(69, __th_8))
-                                                                            )(xa_obj_wasm_global_get(xa_be_wasm_g_gc_stress(), __th_7))
-                                                                    )(xa_obj_wasm_op(88, __th_6))
-                                                            )(xa_obj_wasm_global_get(xa_be_wasm_g_hl(), __th_5))
-                                                    )(xa_obj_wasm_local_tee(ta, __th_4))
-                                            )(xa_obj_wasm_op(124, __th_3))
-                                    )(xa_obj_wasm_i64_const(sz, __th_2))
-                            )(xa_obj_wasm_global_get(xa_be_wasm_g_hp(), __th_1))
-                    )(acc),
+                    xa_be_wasm_asm(acc, gget(xa_be_wasm_g_hp()), i64(sz), op(124), ltee(ta), gget(xa_be_wasm_g_hl()), op(88), gget(xa_be_wasm_g_gc_stress()), op(69), op(113), if_(126), gget(xa_be_wasm_g_hp()), lget(ta), gset(xa_be_wasm_g_hp()), else_(), xa_be_wasm_spill(xs, fx), i64(sz), call(slow_idx), xa_be_wasm_reload(xs, fx), end()),
                     mc
                 )
         )(xa_be_wasm_align(xa_air_v_op_arg1(op_n), 8))
@@ -1863,15 +1823,9 @@ def xa_be_wasm_emit_alloc(ins, bi, ii, fx, mc, acc):
                 )(xa_be_wasm_op(op_n, 126, None, fx, mc, a1))
         )(xa_be_wasm_spill(xs, fx, acc))
     )
-    a2 = (
-        lambda __th_1:
-            (lambda __th_2: xa_obj_wasm_op(167, __th_2))(xa_obj_wasm_local_tee(tb, __th_1))
-    )(head(r0))
+    a2 = xa_be_wasm_asm(head(r0), ltee(tb), op(167))
     r3 = xa_be_wasm_op(op_h, 126, None, fx, tail(r0), a2)
-    a4 = (
-        lambda __th_1:
-            (lambda __th_2: xa_obj_wasm_local_get(tb, __th_2))(xa_obj_wasm_mem(55, 3, 0, __th_1))
-    )(head(r3))
+    a4 = xa_be_wasm_asm(head(r3), mem(55, 3, 0), lget(tb))
     return cons(xa_be_wasm_set(xa_air_v_dst_name(head(xa_air_inst_dsts(ins))), 126, fx, a4), tail(r3))
 
 # Lower l.alloc.fill N HDR v: allocate through rt_alloc, store the header, then fill and barrier via rt_wasm_alloc_fill.
@@ -2065,178 +2019,7 @@ def xa_be_wasm_ovf(ins, kind, fx, mc, acc):
     a0 = xa_obj_wasm_local_set(ta, head(r0))
     r1 = xa_be_wasm_op(nth(1, args), 126, None, fx, tail(r0), a0)
     a1 = xa_obj_wasm_local_set(tb, head(r1))
-    a2 = ((
-        lambda __th_1:
-            (
-                lambda __th_2:
-                    (
-                        lambda __th_3:
-                            (
-                                lambda __th_4:
-                                    (
-                                        lambda __th_5:
-                                            (
-                                                lambda __th_6:
-                                                    (
-                                                        lambda __th_7:
-                                                            (
-                                                                lambda __th_8:
-                                                                    (
-                                                                        lambda __th_9:
-                                                                            (
-                                                                                lambda __th_10:
-                                                                                    (
-                                                                                        lambda __th_11:
-                                                                                            (lambda __th_12: xa_obj_wasm_op(83, __th_12))(xa_obj_wasm_i64_const(0, __th_11))
-                                                                                    )(xa_obj_wasm_op(131, __th_10))
-                                                                            )(xa_obj_wasm_op(133, __th_9))
-                                                                    )(xa_obj_wasm_local_get(tb, __th_8))
-                                                            )(xa_obj_wasm_local_get(tc, __th_7))
-                                                    )(xa_obj_wasm_op(133, __th_6))
-                                            )(xa_obj_wasm_local_get(ta, __th_5))
-                                    )(xa_obj_wasm_local_tee(tc, __th_4))
-                            )(xa_obj_wasm_op(124, __th_3))
-                    )(xa_obj_wasm_local_get(tb, __th_2))
-            )(xa_obj_wasm_local_get(ta, __th_1))
-    )(a1) if al_equal(kind, "add") else ((
-        lambda __th_1:
-            (
-                lambda __th_2:
-                    (
-                        lambda __th_3:
-                            (
-                                lambda __th_4:
-                                    (
-                                        lambda __th_5:
-                                            (
-                                                lambda __th_6:
-                                                    (
-                                                        lambda __th_7:
-                                                            (
-                                                                lambda __th_8:
-                                                                    (
-                                                                        lambda __th_9:
-                                                                            (
-                                                                                lambda __th_10:
-                                                                                    (
-                                                                                        lambda __th_11:
-                                                                                            (
-                                                                                                lambda __th_12:
-                                                                                                    (lambda __th_13: xa_obj_wasm_op(83, __th_13))(xa_obj_wasm_i64_const(0, __th_12))
-                                                                                            )(xa_obj_wasm_op(131, __th_11))
-                                                                                    )(xa_obj_wasm_op(133, __th_10))
-                                                                            )(xa_obj_wasm_local_get(tc, __th_9))
-                                                                    )(xa_obj_wasm_local_get(ta, __th_8))
-                                                            )(xa_obj_wasm_op(133, __th_7))
-                                                    )(xa_obj_wasm_local_get(tb, __th_6))
-                                            )(xa_obj_wasm_local_get(ta, __th_5))
-                                    )(xa_obj_wasm_local_set(tc, __th_4))
-                            )(xa_obj_wasm_op(125, __th_3))
-                    )(xa_obj_wasm_local_get(tb, __th_2))
-            )(xa_obj_wasm_local_get(ta, __th_1))
-    )(a1) if al_equal(kind, "sub") else ((
-        lambda __th_1:
-            (
-                lambda __th_2:
-                    (
-                        lambda __th_3:
-                            (
-                                lambda __th_4:
-                                    (
-                                        lambda __th_5:
-                                            (lambda __th_6: xa_obj_wasm_op(84, __th_6))(xa_obj_wasm_local_get(ta, __th_5))
-                                    )(xa_obj_wasm_local_tee(tc, __th_4))
-                            )(xa_obj_wasm_op(124, __th_3))
-                    )(xa_obj_wasm_local_get(tb, __th_2))
-            )(xa_obj_wasm_local_get(ta, __th_1))
-    )(a1) if al_equal(kind, "addc") else ((
-        lambda __th_1:
-            (
-                lambda __th_2:
-                    (
-                        lambda __th_3:
-                            (
-                                lambda __th_4:
-                                    (
-                                        lambda __th_5:
-                                            (
-                                                lambda __th_6:
-                                                    (lambda __th_7: xa_obj_wasm_op(84, __th_7))(xa_obj_wasm_local_get(tb, __th_6))
-                                            )(xa_obj_wasm_local_get(ta, __th_5))
-                                    )(xa_obj_wasm_local_set(tc, __th_4))
-                            )(xa_obj_wasm_op(125, __th_3))
-                    )(xa_obj_wasm_local_get(tb, __th_2))
-            )(xa_obj_wasm_local_get(ta, __th_1))
-    )(a1) if al_equal(kind, "subc") else (
-        lambda __th_1:
-            (
-                lambda __th_2:
-                    (
-                        lambda __th_3:
-                            (
-                                lambda __th_4:
-                                    (
-                                        lambda __th_5:
-                                            (
-                                                lambda __th_6:
-                                                    (
-                                                        lambda __th_7:
-                                                            (
-                                                                lambda __th_8:
-                                                                    (
-                                                                        lambda __th_9:
-                                                                            (
-                                                                                lambda __th_10:
-                                                                                    (
-                                                                                        lambda __th_11:
-                                                                                            (
-                                                                                                lambda __th_12:
-                                                                                                    (
-                                                                                                        lambda __th_13:
-                                                                                                            (
-                                                                                                                lambda __th_14:
-                                                                                                                    (
-                                                                                                                        lambda __th_15:
-                                                                                                                            (
-                                                                                                                                lambda __th_16:
-                                                                                                                                    (
-                                                                                                                                        lambda __th_17:
-                                                                                                                                            (
-                                                                                                                                                lambda __th_18:
-                                                                                                                                                    (
-                                                                                                                                                        lambda __th_19:
-                                                                                                                                                            (
-                                                                                                                                                                lambda __th_20:
-                                                                                                                                                                    (
-                                                                                                                                                                        lambda __th_21:
-                                                                                                                                                                            (
-                                                                                                                                                                                lambda __th_22:
-                                                                                                                                                                                    (
-                                                                                                                                                                                        lambda __th_23:
-                                                                                                                                                                                            (lambda __th_24: xa_obj_wasm_end(__th_24))(xa_obj_wasm_end(__th_23))
-                                                                                                                                                                                    )(xa_obj_wasm_op(82, __th_22))
-                                                                                                                                                                            )(xa_obj_wasm_local_get(tb, __th_21))
-                                                                                                                                                                    )(xa_obj_wasm_op(127, __th_20))
-                                                                                                                                                            )(xa_obj_wasm_local_get(ta, __th_19))
-                                                                                                                                                    )(xa_obj_wasm_local_get(tc, __th_18))
-                                                                                                                                            )(xa_obj_wasm_else(__th_17))
-                                                                                                                                    )(xa_obj_wasm_op(81, __th_16))
-                                                                                                                            )(xa_obj_wasm_i64_const(-9223372036854775808, __th_15))
-                                                                                                                    )(xa_obj_wasm_local_get(tb, __th_14))
-                                                                                                            )(xa_obj_wasm_if(127, __th_13))
-                                                                                                    )(xa_obj_wasm_op(81, __th_12))
-                                                                                            )(xa_obj_wasm_i64_const(-1, __th_11))
-                                                                                    )(xa_obj_wasm_local_get(ta, __th_10))
-                                                                            )(xa_obj_wasm_else(__th_9))
-                                                                    )(xa_obj_wasm_i32_const(0, __th_8))
-                                                            )(xa_obj_wasm_if(127, __th_7))
-                                                    )(xa_obj_wasm_op(80, __th_6))
-                                            )(xa_obj_wasm_local_get(ta, __th_5))
-                                    )(xa_obj_wasm_local_set(tc, __th_4))
-                            )(xa_obj_wasm_op(126, __th_3))
-                    )(xa_obj_wasm_local_get(tb, __th_2))
-            )(xa_obj_wasm_local_get(ta, __th_1))
-    )(a1)))))
+    a2 = xa_be_wasm_str_case(kind, "add"(xa_be_wasm_asm(a1, lget(ta), lget(tb), op(124), ltee(tc), lget(ta), op(133), lget(tc), lget(tb), op(133), op(131), i64(0), op(83))), "sub"(xa_be_wasm_asm(a1, lget(ta), lget(tb), op(125), lset(tc), lget(ta), lget(tb), op(133), lget(ta), lget(tc), op(133), op(131), i64(0), op(83))), "addc"(xa_be_wasm_asm(a1, lget(ta), lget(tb), op(124), ltee(tc), lget(ta), op(84))), "subc"(xa_be_wasm_asm(a1, lget(ta), lget(tb), op(125), lset(tc), lget(ta), lget(tb), op(84))), else_(xa_be_wasm_asm(a1, lget(ta), lget(tb), op(126), lset(tc), lget(ta), op(80), if_(127), i32(0), else_(), lget(ta), i64(-1), op(81), if_(127), lget(tb), i64(-9223372036854775808), op(81), else_(), lget(tc), lget(ta), op(127), lget(tb), op(82), end(), end())))
     a3 = (xa_obj_wasm_drop(a2) if (fn0 is None) else xa_be_wasm_set(fn0, 127, fx, a2))
     a4 = xa_be_wasm_set(rn, 126, fx, xa_obj_wasm_local_get(tc, a3))
     return cons(a4, tail(r1))
@@ -2268,74 +2051,8 @@ def xa_be_wasm_divrem(ins, kind, fx, mc, acc):
             else head(r1)
         )
     )
-    a2 = (
-        lambda __th_1:
-            (
-                lambda __th_2:
-                    (
-                        lambda __th_3:
-                            (
-                                lambda __th_4:
-                                    (
-                                        lambda __th_5:
-                                            (lambda __th_6: xa_obj_wasm_end(__th_6))(xa_obj_wasm_unreachable(__th_5))
-                                    )(xa_obj_wasm_call(nth(0, xa_be_wasm_fn_info("rt_div_zero", mc)), __th_4))
-                            )(xa_obj_wasm_if(64, __th_3))
-                    )(xa_obj_wasm_op(80, __th_2))
-            )(xa_obj_wasm_local_get(tb, __th_1))
-    )(a1)
-    a3 = ((
-        lambda __th_1:
-            (
-                lambda __th_2:
-                    (lambda __th_3: xa_obj_wasm_op(128, __th_3))(xa_obj_wasm_local_get(tb, __th_2))
-            )(xa_obj_wasm_local_get(ta, __th_1))
-    )(a2) if al_equal(kind, "udiv") else ((
-        lambda __th_1:
-            (
-                lambda __th_2:
-                    (lambda __th_3: xa_obj_wasm_op(130, __th_3))(xa_obj_wasm_local_get(tb, __th_2))
-            )(xa_obj_wasm_local_get(ta, __th_1))
-    )(a2) if al_equal(kind, "urem") else (
-        lambda __th_1:
-            (
-                lambda __th_2:
-                    (
-                        lambda __th_3:
-                            (
-                                lambda __th_4:
-                                    (
-                                        lambda __th_5:
-                                            (
-                                                lambda __th_6:
-                                                    (
-                                                        lambda __th_7:
-                                                            (
-                                                                lambda __th_8:
-                                                                    (
-                                                                        lambda __th_9:
-                                                                            (
-                                                                                lambda __th_10:
-                                                                                    (
-                                                                                        lambda __th_11:
-                                                                                            (
-                                                                                                lambda __th_12:
-                                                                                                    (
-                                                                                                        lambda __th_13:
-                                                                                                            xa_obj_wasm_end(__th_13)
-                                                                                                    )(xa_obj_wasm_op((127 if al_equal(kind, "sdiv") else 129), __th_12))
-                                                                                            )(xa_obj_wasm_local_get(tb, __th_11))
-                                                                                    )(xa_obj_wasm_local_get(ta, __th_10))
-                                                                            )(xa_obj_wasm_else(__th_9))
-                                                                    )(xa_be_wasm_sdiv_m1_fix(kind, __th_8))
-                                                            )(xa_obj_wasm_op(125, __th_7))
-                                                    )(xa_obj_wasm_local_get(ta, __th_6))
-                                            )(xa_obj_wasm_i64_const(0, __th_5))
-                                    )(xa_obj_wasm_if(126, __th_4))
-                            )(xa_obj_wasm_op(81, __th_3))
-                    )(xa_obj_wasm_i64_const(-1, __th_2))
-            )(xa_obj_wasm_local_get(tb, __th_1))
-    )(a2)))
+    a2 = xa_be_wasm_asm(a1, lget(tb), op(80), if_(64), call(nth(0, xa_be_wasm_fn_info("rt_div_zero", mc))), unreach(), end())
+    a3 = xa_be_wasm_str_case(kind, "udiv"(xa_be_wasm_asm(a2, lget(ta), lget(tb), op(128))), "urem"(xa_be_wasm_asm(a2, lget(ta), lget(tb), op(130))), else_(xa_be_wasm_asm(a2, lget(tb), i64(-1), op(81), if_(126), i64(0), lget(ta), op(125), xa_be_wasm_sdiv_m1_fix(kind), else_(), lget(ta), lget(tb), op((127 if al_equal(kind, "sdiv") else 129)), end())))
     return cons(xa_be_wasm_set(xa_air_v_dst_name(d), 126, fx, xa_be_wasm_wrap(dt, a3)), tail(r1))
 
 # For srem by -1 the result is 0: replace the negation result with 0 (sdiv keeps 0 - a, wrapping MIN).
@@ -2361,7 +2078,7 @@ def xa_be_wasm_fcmp(ins, fx, mc, acc):
     args = xa_air_inst_args(ins)
     has_pred = (pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym")))
     p0 = (string_downcase(xa_air_v_op_arg1(head(args))) if al_truthy(has_pred) else "eq")
-    pred = ("eq" if al_equal(p0, "==") else ("une" if al_equal(p0, "!=") else ("olt" if al_equal(p0, "<") else ("ole" if al_equal(p0, "<=") else ("ogt" if al_equal(p0, ">") else ("oge" if al_equal(p0, ">=") else p0))))))
+    pred = xa_be_wasm_str_case(p0, "=="("eq"), "!="("une"), "<"("olt"), "<="("ole"), ">"("ogt"), ">="("oge"), else_(p0))
     rem = (tail(args) if al_truthy(has_pred) else args)
     f32p = (
         al_equal(xa_be_wasm_opty(nth(0, rem), fx), "f32") or
@@ -2376,52 +2093,15 @@ def xa_be_wasm_fcmp(ins, fx, mc, acc):
     a1 = xa_obj_wasm_local_set(tf2, head(r1))
     o = (-6 if al_truthy(f32p) else 0)
     ab = xa_obj_wasm_local_get(tf2, xa_obj_wasm_local_get(tf, None))
-    a2 = (xa_be_wasm_acc_append(cons((97 + o), ab), a1) if (al_equal(pred, "eq") or al_equal(pred, "oeq")) else (xa_be_wasm_acc_append(cons((98 + o), ab), a1) if (al_equal(pred, "ne") or al_equal(pred, "une")) else (xa_be_wasm_acc_append(cons((99 + o), ab), a1) if (al_equal(pred, "lt") or al_equal(pred, "olt")) else (xa_be_wasm_acc_append(cons((100 + o), ab), a1) if (al_equal(pred, "gt") or al_equal(pred, "ogt")) else (xa_be_wasm_acc_append(cons((101 + o), ab), a1) if (al_equal(pred, "le") or al_equal(pred, "ole")) else (xa_be_wasm_acc_append(cons((102 + o), ab), a1) if (al_equal(pred, "ge") or al_equal(pred, "oge")) else (xa_be_wasm_acc_append(cons(69, cons((102 + o), ab)), a1) if al_equal(pred, "ult") else (xa_be_wasm_acc_append(cons(69, cons((100 + o), ab)), a1) if al_equal(pred, "ule") else (xa_be_wasm_acc_append(cons(69, cons((101 + o), ab)), a1) if al_equal(pred, "ugt") else (xa_be_wasm_acc_append(cons(69, cons((99 + o), ab)), a1) if al_equal(pred, "uge") else ((
-        lambda ord:
-            (
-                lambda one:
-                    (xa_be_wasm_acc_append(ord, a1) if al_equal(pred, "ord") else (xa_be_wasm_acc_append(cons(69, ord), a1) if al_equal(pred, "uno") else (xa_be_wasm_acc_append(one, a1) if al_equal(pred, "one") else xa_be_wasm_acc_append(cons(69, one), a1))))
-            )((
-                    lambda __th_1:
-                        (
-                            lambda __th_2:
-                                (
-                                    lambda __th_3:
-                                        (
-                                            lambda __th_4:
-                                                (
-                                                    lambda __th_5:
-                                                        (
-                                                            lambda __th_6:
-                                                                (lambda __th_7: cons(114, __th_7))(cons((100 + o), __th_6))
-                                                        )(xa_obj_wasm_local_get(tf2, __th_5))
-                                                )(xa_obj_wasm_local_get(tf, __th_4))
-                                        )(cons((99 + o), __th_3))
-                                )(xa_obj_wasm_local_get(tf2, __th_2))
-                        )(xa_obj_wasm_local_get(tf, __th_1))
-                )(None))
-    )((
-            lambda __th_1:
+    a2 = xa_be_wasm_str_case(pred, "eq"("oeq")(xa_be_wasm_acc_append(cons((97 + o), ab), a1)), "ne"("une")(xa_be_wasm_acc_append(cons((98 + o), ab), a1)), "lt"("olt")(xa_be_wasm_acc_append(cons((99 + o), ab), a1)), "gt"("ogt")(xa_be_wasm_acc_append(cons((100 + o), ab), a1)), "le"("ole")(xa_be_wasm_acc_append(cons((101 + o), ab), a1)), "ge"("oge")(xa_be_wasm_acc_append(cons((102 + o), ab), a1)), "ult"(xa_be_wasm_acc_append(cons(69, cons((102 + o), ab)), a1)), "ule"(xa_be_wasm_acc_append(cons(69, cons((100 + o), ab)), a1)), "ugt"(xa_be_wasm_acc_append(cons(69, cons((101 + o), ab)), a1)), "uge"(xa_be_wasm_acc_append(cons(69, cons((99 + o), ab)), a1)), ("ord"("uno", "ueq", "one"))(
+        (
+            lambda ord:
                 (
-                    lambda __th_2:
-                        (
-                            lambda __th_3:
-                                (
-                                    lambda __th_4:
-                                        (
-                                            lambda __th_5:
-                                                (
-                                                    lambda __th_6:
-                                                        (lambda __th_7: cons(113, __th_7))(cons((97 + o), __th_6))
-                                                )(xa_obj_wasm_local_get(tf2, __th_5))
-                                        )(xa_obj_wasm_local_get(tf2, __th_4))
-                                )(cons((97 + o), __th_3))
-                        )(xa_obj_wasm_local_get(tf, __th_2))
-                )(xa_obj_wasm_local_get(tf, __th_1))
-        )(None)) if (al_equal(pred, "ord") or
-        al_equal(pred, "uno") or
-        al_equal(pred, "ueq") or
-        al_equal(pred, "one")) else raise_err(("unsupported on wasm32: fcmp predicate " + pred)))))))))))))
+                    lambda one:
+                        xa_be_wasm_str_case(pred, "ord"(xa_be_wasm_acc_append(ord, a1)), "uno"(xa_be_wasm_acc_append(cons(69, ord), a1)), "one"(xa_be_wasm_acc_append(one, a1)), else_(xa_be_wasm_acc_append(cons(69, one), a1)))
+                )(xa_be_wasm_asm(None, lget(tf), lget(tf2), cons((99 + o)), lget(tf), lget(tf2), cons((100 + o)), cons(114)))
+        )(xa_be_wasm_asm(None, lget(tf), lget(tf), cons((97 + o)), lget(tf2), lget(tf2), cons((97 + o)), cons(113)))
+    ), else_(raise_err(("unsupported on wasm32: fcmp predicate " + pred))))
     return cons(xa_be_wasm_set(xa_air_v_dst_name(head(xa_air_inst_dsts(ins))), 127, fx, a2), tail(r1))
 
 # AIR type name of an operand (vars from the value table, immediates by tag).
@@ -2430,15 +2110,6 @@ def xa_be_wasm_opty(op, fx):
         return xa_be_wasm_vty(xa_air_v_op_arg1(op), fx.get("valtbl"))
     else:
         return xa_be_wasm_tyname(xa_air_v_op_type(op, None))
-
-# Lower a unary op that calls a one-argument wasm runtime helper with i64 operand and result.
-def xa_be_wasm_unary_call(ins, helper, fx, mc, acc):
-    r = xa_be_wasm_op(head(xa_air_inst_args(ins)), 126, None, fx, mc, acc)
-    d = head(xa_air_inst_dsts(ins))
-    return cons(
-        xa_be_wasm_set(xa_air_v_dst_name(d), 126, fx, xa_obj_wasm_call(nth(0, xa_be_wasm_fn_info(helper, mc)), head(r))),
-        tail(r)
-    )
 
 # Lower a plain move-like op (val.bits, ptr<->i64, refine, fix.word with tag0) into the destination.
 def xa_be_wasm_move(ins, fx, mc, acc):
@@ -2564,37 +2235,7 @@ def xa_be_wasm_emit_mem_bulk(ins, copy_p, fx, mc, acc):
     args = xa_air_inst_args(ins)
     tc = fx.get("tc")
     r0 = xa_be_wasm_op(nth(2, args), 126, None, fx, mc, acc)
-    a0 = (
-        lambda __th_1:
-            (
-                lambda __th_2:
-                    (
-                        lambda __th_3:
-                            (
-                                lambda __th_4:
-                                    (
-                                        lambda __th_5:
-                                            (
-                                                lambda __th_6:
-                                                    (
-                                                        lambda __th_7:
-                                                            (
-                                                                lambda __th_8:
-                                                                    (
-                                                                        lambda __th_9:
-                                                                            (
-                                                                                lambda __th_10:
-                                                                                    (lambda __th_11: xa_obj_wasm_end(__th_11))(xa_obj_wasm_unreachable(__th_10))
-                                                                            )(xa_obj_wasm_call(xa_be_wasm_fidx("rt_wasm_oob_trap", mc), __th_9))
-                                                                    )(xa_obj_wasm_if(64, __th_8))
-                                                            )(xa_obj_wasm_op(86, __th_7))
-                                                    )(xa_obj_wasm_global_get(xa_be_wasm_g_memlim(), __th_6))
-                                            )(xa_obj_wasm_local_get(tc, __th_5))
-                                    )(xa_obj_wasm_if(64, __th_4))
-                            )(xa_obj_wasm_op(85, __th_3))
-                    )(xa_obj_wasm_i64_const(0, __th_2))
-            )(xa_obj_wasm_local_tee(tc, __th_1))
-    )(head(r0))
+    a0 = xa_be_wasm_asm(head(r0), ltee(tc), i64(0), op(85), if_(64), lget(tc), gget(xa_be_wasm_g_memlim()), op(86), trap_if("rt_wasm_oob_trap", mc))
     r1 = xa_be_wasm_op(nth(0, args), 126, None, fx, tail(r0), a0)
     a1 = xa_be_wasm_chk_range(tc, fx, tail(r1), xa_be_wasm_chk_addr(1, fx, tail(r1), head(r1)))
     r2 = (
@@ -2605,10 +2246,7 @@ def xa_be_wasm_emit_mem_bulk(ins, copy_p, fx, mc, acc):
         if al_truthy(copy_p)
         else xa_be_wasm_op(nth(1, args), 127, None, fx, tail(r1), a1)
     )
-    a3 = (
-        lambda __th_1:
-            (lambda __th_2: xa_obj_wasm_op(167, __th_2))(xa_obj_wasm_local_get(tc, __th_1))
-    )(head(r2))
+    a3 = xa_be_wasm_asm(head(r2), lget(tc), op(167))
     a4 = (xa_obj_wasm_memory_copy(a3) if al_truthy(copy_p) else xa_obj_wasm_memory_fill(a3))
     return cons(xa_obj_wasm_end(a4), tail(r2))
 
@@ -2685,30 +2323,25 @@ def xa_be_wasm_sys_routine_p(nm):
 
 # Model the few portable runtime probes with defined single-instance behavior.
 def xa_be_wasm_sys_const(nm):
-    if (al_equal(nm, "futex") or
-        al_equal(nm, "sched_yield") or
-        al_equal(nm, "nanosleep") or
-        al_equal(nm, "madvise") or
-        al_equal(nm, "mprotect") or
-        al_equal(nm, "rt_sigaction") or
-        al_equal(nm, "rt_sigprocmask") or
-        al_equal(nm, "sigaltstack") or
-        al_equal(nm, "close") or
-        al_equal(nm, "fsync") or
-        al_equal(nm, "membarrier") or
-        al_equal(nm, "set_robust_list") or
-        al_equal(nm, "munlock") or
-        al_equal(nm, "mlock")):
-        return 0
-    elif (al_equal(nm, "getpid") or al_equal(nm, "gettid") or al_equal(nm, "getppid")):
-        return 1
-    elif (al_equal(nm, "getuid") or
-        al_equal(nm, "geteuid") or
-        al_equal(nm, "getgid") or
-        al_equal(nm, "getegid")):
-        return 0
-    else:
-        return None
+    return xa_be_wasm_str_case(nm, ("futex"(
+        "sched_yield",
+        "nanosleep",
+        "madvise",
+        "mprotect",
+        "rt_sigaction",
+        "rt_sigprocmask",
+        "sigaltstack",
+        "close",
+        "fsync",
+        "membarrier",
+        "set_robust_list",
+        "munlock",
+        "mlock",
+        "getuid",
+        "geteuid",
+        "getgid",
+        "getegid"
+    ))(0), ("getpid"("gettid", "getppid"))(1), else_(None))
 
 # Format a user-facing diagnostic for an unsupported syscall on wasm32.
 def xa_be_wasm_unsup_sys_msg(nm, wasi):
@@ -2885,146 +2518,165 @@ def xa_be_wasm_emit_unary(ins, op, fx, mc, acc):
     dn = xa_air_v_dst_name(d)
     dt = xa_be_wasm_tyname(xa_air_v_dst_type(d))
     sty = xa_be_wasm_opty(src, fx)
-    if al_equal(op, "l.zext"):
-        if al_equal(sty, "b1"):
-            r = xa_be_wasm_op(src, 127, None, fx, mc, acc)
-            return cons(xa_be_wasm_set(dn, 126, fx, cons(173, head(r))), tail(r))
-        else:
-            r = xa_be_wasm_op(src, 126, None, fx, mc, acc)
-            zm = xa_be_wasm_zmask(sty)
-            return cons(
-                xa_be_wasm_set(dn, 126, fx, (head(r) if (zm is None) else cons(131, xa_obj_wasm_i64_const(zm, head(r))))),
-                tail(r)
-            )
-    elif al_equal(op, "l.sext"):
-        if al_equal(sty, "b1"):
-            r = xa_be_wasm_op(src, 127, None, fx, mc, xa_obj_wasm_i64_const(0, acc))
-            return cons(xa_be_wasm_set(dn, 126, fx, cons(125, cons(173, head(r)))), tail(r))
-        else:
-            r = xa_be_wasm_op(src, 126, None, fx, mc, acc)
-            return cons(xa_be_wasm_set(dn, 126, fx, xa_be_wasm_wrap(dt, xa_be_wasm_wrap(sty, head(r)))), tail(r))
-    elif al_equal(op, "l.trunc"):
-        if al_equal(dt, "b1"):
-            r = xa_be_wasm_op(src, 126, None, fx, mc, acc)
-            return cons(xa_be_wasm_set(dn, 127, fx, cons(113, xa_obj_wasm_i32_const(1, cons(167, head(r))))), tail(r))
-        else:
-            r = xa_be_wasm_op(src, 126, None, fx, mc, acc)
-            return cons(xa_be_wasm_set(dn, 126, fx, xa_be_wasm_wrap(dt, head(r))), tail(r))
-    elif al_equal(op, "l.bitcast"):
-        svt = xa_be_wasm_vt(sty)
-        dvt = xa_be_wasm_vt(dt)
-        r = xa_be_wasm_op(src, svt, None, fx, mc, acc)
-        a1 = (cons(172, cons(188, head(r))) if (al_num_eq(svt, 125) and al_num_eq(dvt, 126)) else (cons(190, cons(167, head(r))) if (al_num_eq(svt, 126) and al_num_eq(dvt, 125)) else xa_be_wasm_conv(svt, dvt, head(r))))
-        a2 = (
-            cons(196, a1)
-            if (al_num_eq(dvt, 126) and al_equal(dt, "i32") and (not al_num_eq(svt, 125)))
-            else a1
+    return xa_be_wasm_str_case(op, "l.zext"(
+        (
+            (
+                lambda r:
+                    cons(xa_be_wasm_set(dn, 126, fx, cons(173, head(r))), tail(r))
+            )(xa_be_wasm_op(src, 127, None, fx, mc, acc))
+            if al_equal(sty, "b1")
+            else (
+                lambda r:
+                    (
+                        lambda zm:
+                            cons(
+                                xa_be_wasm_set(dn, 126, fx, (head(r) if (zm is None) else cons(131, xa_obj_wasm_i64_const(zm, head(r))))),
+                                tail(r)
+                            )
+                    )(xa_be_wasm_zmask(sty))
+            )(xa_be_wasm_op(src, 126, None, fx, mc, acc))
         )
-        return cons(xa_be_wasm_set(dn, dvt, fx, a2), tail(r))
-    elif al_equal(op, "l.not"):
-        if al_equal(dt, "b1"):
-            r = xa_be_wasm_op(src, 127, None, fx, mc, acc)
-            return cons(xa_be_wasm_set(dn, 127, fx, cons(69, head(r))), tail(r))
-        else:
-            r = xa_be_wasm_op(src, 126, None, fx, mc, acc)
-            return cons(
-                xa_be_wasm_set(dn, 126, fx, xa_be_wasm_wrap(dt, cons(133, xa_obj_wasm_i64_const(-1, head(r))))),
-                tail(r)
-            )
-    elif al_equal(op, "l.neg"):
-        r = xa_be_wasm_op(src, 126, None, fx, mc, xa_obj_wasm_i64_const(0, acc))
-        return cons(xa_be_wasm_set(dn, 126, fx, xa_be_wasm_wrap(dt, cons(125, head(r)))), tail(r))
-    elif al_equal(op, "l.clz"):
-        r = xa_be_wasm_op(src, 126, None, fx, mc, acc)
-        return cons(xa_be_wasm_set(dn, 126, fx, cons(121, head(r))), tail(r))
-    elif al_equal(op, "l.ctz"):
-        r = xa_be_wasm_op(src, 126, None, fx, mc, acc)
-        return cons(xa_be_wasm_set(dn, 126, fx, cons(122, head(r))), tail(r))
-    elif al_equal(op, "l.popcnt"):
-        r = xa_be_wasm_op(src, 126, None, fx, mc, acc)
-        zm = xa_be_wasm_zmask(dt)
-        a1 = (head(r) if (zm is None) else cons(131, xa_obj_wasm_i64_const(zm, head(r))))
-        return cons(xa_be_wasm_set(dn, 126, fx, cons(123, a1)), tail(r))
-    elif al_equal(op, "l.bswap"):
-        r = xa_be_wasm_op(src, 126, None, fx, mc, acc)
-        a1 = xa_obj_wasm_call(nth(0, xa_be_wasm_fn_info("rt_wasm_bswap64", mc)), head(r))
-        a2 = (cons(194, head(r)) if al_equal(dt, "i8") else (cons(195, cons(135, xa_obj_wasm_i64_const(48, a1))) if al_equal(dt, "i16") else (cons(196, cons(135, xa_obj_wasm_i64_const(32, a1))) if al_equal(dt, "i32") else a1)))
-        return cons(xa_be_wasm_set(dn, 126, fx, a2), tail(r))
-    elif al_equal(op, "l.fsqrt"):
-        f32p = al_equal(dt, "f32")
-        r = xa_be_wasm_op(src, (125 if al_truthy(f32p) else 124), None, fx, mc, acc)
-        return cons(
-            xa_be_wasm_set(dn, (125 if al_truthy(f32p) else 124), fx, cons((145 if al_truthy(f32p) else 159), head(r))),
-            tail(r)
+    ), "l.sext"(
+        (
+            (
+                lambda r:
+                    cons(xa_be_wasm_set(dn, 126, fx, cons(125, cons(173, head(r)))), tail(r))
+            )(xa_be_wasm_op(src, 127, None, fx, mc, xa_obj_wasm_i64_const(0, acc)))
+            if al_equal(sty, "b1")
+            else (
+                lambda r:
+                    cons(xa_be_wasm_set(dn, 126, fx, xa_be_wasm_wrap(dt, xa_be_wasm_wrap(sty, head(r)))), tail(r))
+            )(xa_be_wasm_op(src, 126, None, fx, mc, acc))
         )
-    elif al_equal(op, "l.cvt.i64.f64"):
-        tf = fx.get("tf")
-        r = xa_be_wasm_op(src, 124, None, fx, mc, acc)
-        a1 = (
-            lambda __th_1:
+    ), "l.trunc"(
+        (
+            (
+                lambda r:
+                    cons(xa_be_wasm_set(dn, 127, fx, cons(113, xa_obj_wasm_i32_const(1, cons(167, head(r))))), tail(r))
+            )(xa_be_wasm_op(src, 126, None, fx, mc, acc))
+            if al_equal(dt, "b1")
+            else (
+                lambda r:
+                    cons(xa_be_wasm_set(dn, 126, fx, xa_be_wasm_wrap(dt, head(r))), tail(r))
+            )(xa_be_wasm_op(src, 126, None, fx, mc, acc))
+        )
+    ), "l.bitcast"(
+        (
+            lambda svt:
                 (
-                    lambda __th_2:
+                    lambda dvt:
                         (
-                            lambda __th_3:
+                            lambda r:
                                 (
-                                    lambda __th_4:
+                                    lambda a1:
                                         (
-                                            lambda __th_5:
-                                                (
-                                                    lambda __th_6:
-                                                        (
-                                                            lambda __th_7:
-                                                                (
-                                                                    lambda __th_8:
-                                                                        (
-                                                                            lambda __th_9:
-                                                                                (
-                                                                                    lambda __th_10:
-                                                                                        (
-                                                                                            lambda __th_11:
-                                                                                                (
-                                                                                                    lambda __th_12:
-                                                                                                        (
-                                                                                                            lambda __th_13:
-                                                                                                                (
-                                                                                                                    lambda __th_14:
-                                                                                                                        (
-                                                                                                                            lambda __th_15:
-                                                                                                                                (
-                                                                                                                                    lambda __th_16:
-                                                                                                                                        (lambda __th_17: xa_obj_wasm_end(__th_17))(xa_obj_wasm_i64_const(-9223372036854775808, __th_16))
-                                                                                                                                )(xa_obj_wasm_else(__th_15))
-                                                                                                                        )(xa_obj_wasm_op(176, __th_14))
-                                                                                                                )(xa_obj_wasm_local_get(tf, __th_13))
-                                                                                                        )(xa_obj_wasm_if(126, __th_12))
-                                                                                                )(xa_obj_wasm_op(113, __th_11))
-                                                                                        )(xa_obj_wasm_op(99, __th_10))
-                                                                                )(xa_obj_wasm_f64_const_bits(4890909195324358656, __th_9))
-                                                                        )(xa_obj_wasm_local_get(tf, __th_8))
-                                                                )(xa_obj_wasm_op(113, __th_7))
-                                                        )(xa_obj_wasm_op(102, __th_6))
-                                                )(xa_obj_wasm_f64_const_bits(-4332462841530417152, __th_5))
-                                        )(xa_obj_wasm_local_get(tf, __th_4))
-                                )(xa_obj_wasm_op(97, __th_3))
-                        )(xa_obj_wasm_local_get(tf, __th_2))
-                )(xa_obj_wasm_local_tee(tf, __th_1))
-        )(head(r))
-        return cons(xa_be_wasm_set(dn, 126, fx, a1), tail(r))
-    elif al_equal(op, "l.cvt.f64.i64"):
-        f32p = al_equal(dt, "f32")
-        r = xa_be_wasm_op(src, 126, None, fx, mc, acc)
-        return cons(
-            xa_be_wasm_set(dn, (125 if al_truthy(f32p) else 124), fx, cons((180 if al_truthy(f32p) else 185), head(r))),
-            tail(r)
+                                            lambda a2:
+                                                cons(xa_be_wasm_set(dn, dvt, fx, a2), tail(r))
+                                        )((
+                                                cons(196, a1)
+                                                if (al_num_eq(dvt, 126) and al_equal(dt, "i32") and (not al_num_eq(svt, 125)))
+                                                else a1
+                                            ))
+                                )((cons(172, cons(188, head(r))) if (al_num_eq(svt, 125) and al_num_eq(dvt, 126)) else (cons(190, cons(167, head(r))) if (al_num_eq(svt, 126) and al_num_eq(dvt, 125)) else xa_be_wasm_conv(svt, dvt, head(r)))))
+                        )(xa_be_wasm_op(src, svt, None, fx, mc, acc))
+                )(xa_be_wasm_vt(dt))
+        )(xa_be_wasm_vt(sty))
+    ), "l.not"(
+        (
+            (
+                lambda r:
+                    cons(xa_be_wasm_set(dn, 127, fx, cons(69, head(r))), tail(r))
+            )(xa_be_wasm_op(src, 127, None, fx, mc, acc))
+            if al_equal(dt, "b1")
+            else (
+                lambda r:
+                    cons(
+                        xa_be_wasm_set(dn, 126, fx, xa_be_wasm_wrap(dt, cons(133, xa_obj_wasm_i64_const(-1, head(r))))),
+                        tail(r)
+                    )
+            )(xa_be_wasm_op(src, 126, None, fx, mc, acc))
         )
-    elif al_equal(op, "l.cvt.f32.f64"):
-        r = xa_be_wasm_op(src, 124, None, fx, mc, acc)
-        return cons(xa_be_wasm_set(dn, 125, fx, cons(182, head(r))), tail(r))
-    elif al_equal(op, "l.cvt.f64.f32"):
-        r = xa_be_wasm_op(src, 125, None, fx, mc, acc)
-        return cons(xa_be_wasm_set(dn, 124, fx, cons(187, head(r))), tail(r))
-    else:
-        raise RuntimeError(("unsupported on wasm32: " + op))
+    ), "l.neg"(
+        (
+            lambda r:
+                cons(xa_be_wasm_set(dn, 126, fx, xa_be_wasm_wrap(dt, cons(125, head(r)))), tail(r))
+        )(xa_be_wasm_op(src, 126, None, fx, mc, xa_obj_wasm_i64_const(0, acc)))
+    ), "l.clz"(
+        (
+            lambda r:
+                cons(xa_be_wasm_set(dn, 126, fx, cons(121, head(r))), tail(r))
+        )(xa_be_wasm_op(src, 126, None, fx, mc, acc))
+    ), "l.ctz"(
+        (
+            lambda r:
+                cons(xa_be_wasm_set(dn, 126, fx, cons(122, head(r))), tail(r))
+        )(xa_be_wasm_op(src, 126, None, fx, mc, acc))
+    ), "l.popcnt"(
+        (
+            lambda r:
+                (
+                    lambda zm:
+                        (
+                            lambda a1:
+                                cons(xa_be_wasm_set(dn, 126, fx, cons(123, a1)), tail(r))
+                        )((head(r) if (zm is None) else cons(131, xa_obj_wasm_i64_const(zm, head(r)))))
+                )(xa_be_wasm_zmask(dt))
+        )(xa_be_wasm_op(src, 126, None, fx, mc, acc))
+    ), "l.bswap"(
+        (
+            lambda r:
+                (
+                    lambda a1:
+                        (
+                            lambda a2:
+                                cons(xa_be_wasm_set(dn, 126, fx, a2), tail(r))
+                        )(xa_be_wasm_str_case(dt, "i8"(cons(194, head(r))), "i16"(cons(195, cons(135, xa_obj_wasm_i64_const(48, a1)))), "i32"(cons(196, cons(135, xa_obj_wasm_i64_const(32, a1)))), else_(a1)))
+                )(xa_obj_wasm_call(nth(0, xa_be_wasm_fn_info("rt_wasm_bswap64", mc)), head(r)))
+        )(xa_be_wasm_op(src, 126, None, fx, mc, acc))
+    ), "l.fsqrt"(
+        (
+            lambda f32p:
+                (
+                    lambda r:
+                        cons(
+                            xa_be_wasm_set(dn, (125 if al_truthy(f32p) else 124), fx, cons((145 if al_truthy(f32p) else 159), head(r))),
+                            tail(r)
+                        )
+                )(xa_be_wasm_op(src, (125 if al_truthy(f32p) else 124), None, fx, mc, acc))
+        )(al_equal(dt, "f32"))
+    ), "l.cvt.i64.f64"(
+        (
+            lambda tf:
+                (
+                    lambda r:
+                        (
+                            lambda a1:
+                                cons(xa_be_wasm_set(dn, 126, fx, a1), tail(r))
+                        )(xa_be_wasm_asm(head(r), ltee(tf), lget(tf), op(97), lget(tf), f64b(-4332462841530417152), op(102), op(113), lget(tf), f64b(4890909195324358656), op(99), op(113), if_(126), lget(tf), op(176), else_(), i64(-9223372036854775808), end()))
+                )(xa_be_wasm_op(src, 124, None, fx, mc, acc))
+        )(fx.get("tf"))
+    ), "l.cvt.f64.i64"(
+        (
+            lambda f32p:
+                (
+                    lambda r:
+                        cons(
+                            xa_be_wasm_set(dn, (125 if al_truthy(f32p) else 124), fx, cons((180 if al_truthy(f32p) else 185), head(r))),
+                            tail(r)
+                        )
+                )(xa_be_wasm_op(src, 126, None, fx, mc, acc))
+        )(al_equal(dt, "f32"))
+    ), "l.cvt.f32.f64"(
+        (
+            lambda r:
+                cons(xa_be_wasm_set(dn, 125, fx, cons(182, head(r))), tail(r))
+        )(xa_be_wasm_op(src, 124, None, fx, mc, acc))
+    ), "l.cvt.f64.f32"(
+        (
+            lambda r:
+                cons(xa_be_wasm_set(dn, 124, fx, cons(187, head(r))), tail(r))
+        )(xa_be_wasm_op(src, 125, None, fx, mc, acc))
+    ), else_(raise_err(("unsupported on wasm32: " + op))))
 
 # Lower l.rotr32 x k (32-bit rotate; sign-extended for i32 destinations, zero-extended otherwise).
 def xa_be_wasm_emit_rotr32(ins, fx, mc, acc):
@@ -3097,237 +2749,99 @@ def xa_be_wasm_lower_inst(ins, bi, ii, fx, mc, acc):
     args = xa_air_inst_args(ins)
     dsts = xa_air_inst_dsts(ins)
     d0 = (xa_air_v_dst_name(head(dsts)) if pairp(dsts) else None)
-    if al_equal(op, "h.const"):
-        r = xa_be_wasm_op(head(args), xa_be_wasm_lvt(d0, fx), True, fx, mc, acc)
-        return cons(xa_be_wasm_set(d0, xa_be_wasm_lvt(d0, fx), fx, head(r)), tail(r))
-    elif al_equal(op, "l.add"):
-        return xa_be_wasm_alu(ins, 124, 106, fx, mc, acc)
-    elif al_equal(op, "l.sub"):
-        return xa_be_wasm_alu(ins, 125, 107, fx, mc, acc)
-    elif al_equal(op, "l.mul"):
-        return xa_be_wasm_alu(ins, 126, 108, fx, mc, acc)
-    elif al_equal(op, "l.and"):
-        return xa_be_wasm_alu(ins, 131, 113, fx, mc, acc)
-    elif al_equal(op, "l.or"):
-        return xa_be_wasm_alu(ins, 132, 114, fx, mc, acc)
-    elif al_equal(op, "l.xor"):
-        return xa_be_wasm_alu(ins, 133, 115, fx, mc, acc)
-    elif al_equal(op, "l.ptr.add"):
-        return xa_be_wasm_alu(ins, 124, 106, fx, mc, acc)
-    elif al_equal(op, "l.eq"):
-        return xa_be_wasm_cmp(ins, 81, 70, fx, mc, acc)
-    elif al_equal(op, "l.ne"):
-        return xa_be_wasm_cmp(ins, 82, 71, fx, mc, acc)
-    elif al_equal(op, "l.lt"):
-        return xa_be_wasm_cmp(ins, 83, 72, fx, mc, acc)
-    elif al_equal(op, "l.le"):
-        return xa_be_wasm_cmp(ins, 87, 76, fx, mc, acc)
-    elif al_equal(op, "l.gt"):
-        return xa_be_wasm_cmp(ins, 85, 74, fx, mc, acc)
-    elif al_equal(op, "l.ge"):
-        return xa_be_wasm_cmp(ins, 89, 78, fx, mc, acc)
-    elif al_equal(op, "l.ult"):
-        return xa_be_wasm_cmp(ins, 84, 73, fx, mc, acc)
-    elif al_equal(op, "l.ule"):
-        return xa_be_wasm_cmp(ins, 88, 77, fx, mc, acc)
-    elif al_equal(op, "l.ugt"):
-        return xa_be_wasm_cmp(ins, 86, 75, fx, mc, acc)
-    elif al_equal(op, "l.uge"):
-        return xa_be_wasm_cmp(ins, 90, 79, fx, mc, acc)
-    elif al_equal(op, "l.shl"):
-        return xa_be_wasm_shift(ins, "shl", fx, mc, acc)
-    elif al_equal(op, "l.shr"):
-        return xa_be_wasm_shift(ins, "shr", fx, mc, acc)
-    elif al_equal(op, "l.sar"):
-        return xa_be_wasm_shift(ins, "sar", fx, mc, acc)
-    elif al_equal(op, "l.add.ovf"):
-        return xa_be_wasm_ovf(ins, "add", fx, mc, acc)
-    elif al_equal(op, "l.sub.ovf"):
-        return xa_be_wasm_ovf(ins, "sub", fx, mc, acc)
-    elif al_equal(op, "l.mul.ovf"):
-        return xa_be_wasm_ovf(ins, "mul", fx, mc, acc)
-    elif al_equal(op, "l.add.c"):
-        return xa_be_wasm_ovf(ins, "addc", fx, mc, acc)
-    elif al_equal(op, "l.sub.c"):
-        return xa_be_wasm_ovf(ins, "subc", fx, mc, acc)
-    elif al_equal(op, "l.sdiv"):
-        return xa_be_wasm_divrem(ins, "sdiv", fx, mc, acc)
-    elif al_equal(op, "l.udiv"):
-        return xa_be_wasm_divrem(ins, "udiv", fx, mc, acc)
-    elif al_equal(op, "l.srem"):
-        return xa_be_wasm_divrem(ins, "srem", fx, mc, acc)
-    elif al_equal(op, "l.urem"):
-        return xa_be_wasm_divrem(ins, "urem", fx, mc, acc)
-    elif (al_equal(op, "l.mulh") or al_equal(op, "l.umulh")):
-        r = xa_be_wasm_op2(args, 126, fx, mc, acc)
-        return cons(
-            xa_be_wasm_set(d0, 126, fx, xa_obj_wasm_call(
-                nth(0, xa_be_wasm_fn_info(("rt_wasm_mulh" if al_equal(op, "l.mulh") else "rt_wasm_umulh"), mc)),
-                head(r)
-            )),
-            tail(r)
+    return xa_be_wasm_str_case(op, "h.const"(
+        (
+            lambda r:
+                cons(xa_be_wasm_set(d0, xa_be_wasm_lvt(d0, fx), fx, head(r)), tail(r))
+        )(xa_be_wasm_op(head(args), xa_be_wasm_lvt(d0, fx), True, fx, mc, acc))
+    ), "l.add"("l.ptr.add")(xa_be_wasm_alu(ins, 124, 106, fx, mc, acc)), "l.sub"(xa_be_wasm_alu(ins, 125, 107, fx, mc, acc)), "l.mul"(xa_be_wasm_alu(ins, 126, 108, fx, mc, acc)), "l.and"(xa_be_wasm_alu(ins, 131, 113, fx, mc, acc)), "l.or"(xa_be_wasm_alu(ins, 132, 114, fx, mc, acc)), "l.xor"(xa_be_wasm_alu(ins, 133, 115, fx, mc, acc)), "l.eq"(xa_be_wasm_cmp(ins, 81, 70, fx, mc, acc)), "l.ne"(xa_be_wasm_cmp(ins, 82, 71, fx, mc, acc)), "l.lt"(xa_be_wasm_cmp(ins, 83, 72, fx, mc, acc)), "l.le"(xa_be_wasm_cmp(ins, 87, 76, fx, mc, acc)), "l.gt"(xa_be_wasm_cmp(ins, 85, 74, fx, mc, acc)), "l.ge"(xa_be_wasm_cmp(ins, 89, 78, fx, mc, acc)), "l.ult"(xa_be_wasm_cmp(ins, 84, 73, fx, mc, acc)), "l.ule"(xa_be_wasm_cmp(ins, 88, 77, fx, mc, acc)), "l.ugt"(xa_be_wasm_cmp(ins, 86, 75, fx, mc, acc)), "l.uge"(xa_be_wasm_cmp(ins, 90, 79, fx, mc, acc)), "l.shl"(xa_be_wasm_shift(ins, "shl", fx, mc, acc)), "l.shr"(xa_be_wasm_shift(ins, "shr", fx, mc, acc)), "l.sar"(xa_be_wasm_shift(ins, "sar", fx, mc, acc)), "l.add.ovf"(xa_be_wasm_ovf(ins, "add", fx, mc, acc)), "l.sub.ovf"(xa_be_wasm_ovf(ins, "sub", fx, mc, acc)), "l.mul.ovf"(xa_be_wasm_ovf(ins, "mul", fx, mc, acc)), "l.add.c"(xa_be_wasm_ovf(ins, "addc", fx, mc, acc)), "l.sub.c"(xa_be_wasm_ovf(ins, "subc", fx, mc, acc)), "l.sdiv"(xa_be_wasm_divrem(ins, "sdiv", fx, mc, acc)), "l.udiv"(xa_be_wasm_divrem(ins, "udiv", fx, mc, acc)), "l.srem"(xa_be_wasm_divrem(ins, "srem", fx, mc, acc)), "l.urem"(xa_be_wasm_divrem(ins, "urem", fx, mc, acc)), "l.mulh"("l.umulh")(
+        (
+            lambda r:
+                cons(
+                    xa_be_wasm_set(d0, 126, fx, xa_obj_wasm_call(
+                        nth(0, xa_be_wasm_fn_info(("rt_wasm_mulh" if al_equal(op, "l.mulh") else "rt_wasm_umulh"), mc)),
+                        head(r)
+                    )),
+                    tail(r)
+                )
+        )(xa_be_wasm_op2(args, 126, fx, mc, acc))
+    ), "l.select"(xa_be_wasm_emit_select(ins, fx, mc, acc)), ("l.val.bits"("l.ptr.to.i64", "l.i64.to.ptr", "l.val.from.i64", "h.refine"))(xa_be_wasm_move(ins, fx, mc, acc)), "l.fix.word"(
+        (
+            xa_be_wasm_move(ins, fx, mc, acc)
+            if (not (xa_air_v_get_attr(xa_air_inst_attrs(ins), "tag0") is None))
+            else (
+                lambda r:
+                    cons(xa_be_wasm_set(d0, 126, fx, cons(131, xa_obj_wasm_i64_const(-8, head(r)))), tail(r))
+            )(xa_be_wasm_op(head(args), 126, None, fx, mc, acc))
         )
-    elif al_equal(op, "l.select"):
-        return xa_be_wasm_emit_select(ins, fx, mc, acc)
-    elif (al_equal(op, "l.val.bits") or
-        al_equal(op, "l.ptr.to.i64") or
-        al_equal(op, "l.i64.to.ptr") or
-        al_equal(op, "l.val.from.i64") or
-        al_equal(op, "h.refine")):
-        return xa_be_wasm_move(ins, fx, mc, acc)
-    elif al_equal(op, "l.fix.word"):
-        if (not (xa_air_v_get_attr(xa_air_inst_attrs(ins), "tag0") is None)):
-            return xa_be_wasm_move(ins, fx, mc, acc)
-        else:
-            r = xa_be_wasm_op(head(args), 126, None, fx, mc, acc)
-            return cons(xa_be_wasm_set(d0, 126, fx, cons(131, xa_obj_wasm_i64_const(-8, head(r)))), tail(r))
-    elif al_equal(op, "l.tag"):
-        r = xa_be_wasm_op(head(args), 126, None, fx, mc, acc)
-        return cons(
-            xa_be_wasm_set(d0, 126, fx, cons(124, xa_obj_wasm_i64_const(xa_air_v_op_arg1(nth(1, args)), head(r)))),
-            tail(r)
-        )
-    elif al_equal(op, "l.addr"):
-        r = xa_be_wasm_op(head(args), 126, None, fx, mc, acc)
-        return cons(xa_be_wasm_set(d0, 126, fx, cons(131, xa_obj_wasm_i64_const(-8, head(r)))), tail(r))
-    elif (al_equal(op, "l.load") or
-        al_equal(op, "l.load.imm") or
-        al_equal(op, "l.load.vol") or
-        al_equal(op, "l.load.acq") or
-        al_equal(op, "l.load.sc")):
-        return xa_be_wasm_emit_load(ins, fx, mc, acc)
-    elif (al_equal(op, "l.store") or al_equal(op, "l.store.rel") or al_equal(op, "l.store.sc")):
-        return xa_be_wasm_emit_store(ins, fx, mc, acc)
-    elif al_equal(op, "l.loadx"):
-        return xa_be_wasm_emit_loadx(ins, fx, mc, acc)
-    elif al_equal(op, "l.storex"):
-        return xa_be_wasm_emit_storex(ins, fx, mc, acc)
-    elif al_equal(op, "l.store.wb"):
-        return xa_be_wasm_emit_store_wb(ins, fx, mc, acc)
-    elif al_equal(op, "l.alloc"):
-        return xa_be_wasm_emit_alloc(ins, bi, ii, fx, mc, acc)
-    elif al_equal(op, "l.alloc.fill"):
-        return xa_be_wasm_emit_alloc_fill(ins, bi, ii, fx, mc, acc)
-    elif al_equal(op, "l.alloca"):
-        off = fx.get("alloca").get(d0)
-        return cons(
-            xa_be_wasm_set(d0, 126, fx, (
-                lambda __th_1:
-                    (
-                        lambda __th_2:
-                            (
-                                lambda __th_3:
-                                    (lambda __th_4: xa_obj_wasm_op(124, __th_4))(xa_obj_wasm_i64_const(off, __th_3))
-                            )(xa_obj_wasm_op(173, __th_2))
-                    )(xa_obj_wasm_local_get(fx.get("tlow"), __th_1))
-            )(acc)),
-            mc
-        )
-    elif al_equal(op, "l.hp.get"):
-        return cons(xa_be_wasm_set(d0, 126, fx, xa_obj_wasm_global_get(xa_be_wasm_g_hp(), acc)), mc)
-    elif al_equal(op, "l.hl.get"):
-        return cons(xa_be_wasm_set(d0, 126, fx, xa_obj_wasm_global_get(xa_be_wasm_g_hl(), acc)), mc)
-    elif al_equal(op, "l.fp.get"):
-        return cons(xa_be_wasm_set(d0, 126, fx, xa_obj_wasm_global_get(xa_be_wasm_g_fp(), acc)), mc)
-    elif al_equal(op, "l.clo.self"):
-        return cons(xa_be_wasm_set(d0, 126, fx, xa_obj_wasm_global_get(xa_be_wasm_g_clo(), acc)), mc)
-    elif al_equal(op, "l.hp.set"):
-        r = xa_be_wasm_op(head(args), 126, None, fx, mc, acc)
-        return cons(xa_obj_wasm_global_set(xa_be_wasm_g_hp(), head(r)), tail(r))
-    elif al_equal(op, "l.hl.set"):
-        r = xa_be_wasm_op(head(args), 126, None, fx, mc, acc)
-        return cons(xa_obj_wasm_global_set(xa_be_wasm_g_hl(), head(r)), tail(r))
-    elif al_equal(op, "l.sym.addr"):
-        return xa_be_wasm_emit_sym_addr(ins, fx, mc, acc)
-    elif al_equal(op, "l.tc.load"):
-        return xa_be_wasm_emit_tc_load(ins, fx, mc, acc)
-    elif al_equal(op, "l.tc.store"):
-        return xa_be_wasm_emit_tc_store(ins, fx, mc, acc)
-    elif al_equal(op, "l.memcpy"):
-        return xa_be_wasm_emit_mem_bulk(ins, True, fx, mc, acc)
-    elif al_equal(op, "l.memset"):
-        return xa_be_wasm_emit_mem_bulk(ins, None, fx, mc, acc)
-    elif al_equal(op, "l.cas"):
-        return xa_be_wasm_emit_atomic(ins, "cas", fx, mc, acc)
-    elif al_equal(op, "l.xadd"):
-        return xa_be_wasm_emit_atomic(ins, "xadd", fx, mc, acc)
-    elif al_equal(op, "l.xchg"):
-        return xa_be_wasm_emit_atomic(ins, "xchg", fx, mc, acc)
-    elif al_equal(op, "l.fadd"):
-        return xa_be_wasm_fbin(ins, 160, 146, fx, mc, acc)
-    elif al_equal(op, "l.fsub"):
-        return xa_be_wasm_fbin(ins, 161, 147, fx, mc, acc)
-    elif al_equal(op, "l.fmul"):
-        return xa_be_wasm_fbin(ins, 162, 148, fx, mc, acc)
-    elif al_equal(op, "l.fdiv"):
-        return xa_be_wasm_fbin(ins, 163, 149, fx, mc, acc)
-    elif al_equal(op, "l.fma"):
-        return xa_be_wasm_emit_fma(ins, fx, mc, acc)
-    elif al_equal(op, "l.fcmp"):
-        return xa_be_wasm_fcmp(ins, fx, mc, acc)
-    elif (al_equal(op, "l.zext") or
-        al_equal(op, "l.sext") or
-        al_equal(op, "l.trunc") or
-        al_equal(op, "l.bitcast") or
-        al_equal(op, "l.not") or
-        al_equal(op, "l.neg") or
-        al_equal(op, "l.clz") or
-        al_equal(op, "l.ctz") or
-        al_equal(op, "l.popcnt") or
-        al_equal(op, "l.bswap") or
-        al_equal(op, "l.fsqrt") or
-        al_equal(op, "l.cvt.i64.f64") or
-        al_equal(op, "l.cvt.f64.i64") or
-        al_equal(op, "l.cvt.f32.f64") or
-        al_equal(op, "l.cvt.f64.f32")):
-        return xa_be_wasm_emit_unary(ins, op, fx, mc, acc)
-    elif al_equal(op, "l.rotr32"):
-        return xa_be_wasm_emit_rotr32(ins, fx, mc, acc)
-    elif al_equal(op, "l.cycles"):
-        return xa_be_wasm_emit_nullary_call(ins, "rt_wasm_clock_ns", xa_obj_wasm_i64_const(1, None), fx, mc, acc)
-    elif al_equal(op, "l.cpu.has"):
-        return cons(xa_be_wasm_set(d0, 126, fx, xa_obj_wasm_i64_const(0, acc)), mc)
-    elif (al_equal(op, "l.fence") or
-        al_equal(op, "l.spin-hint") or
-        al_equal(op, "l.icache.flush") or
-        al_equal(op, "v.zeroupper")):
-        return cons(acc, mc)
-    elif al_equal(op, "l.sys"):
-        return xa_be_wasm_emit_sys(ins, bi, ii, fx, mc, acc)
-    elif (al_equal(op, "call") or al_equal(op, "call.u") or al_equal(op, "call.rt")):
-        return xa_be_wasm_emit_call(ins, bi, ii, fx, mc, acc)
-    elif (al_equal(op, "call.clo") or al_equal(op, "h.mv.call")):
-        return xa_be_wasm_emit_call_clo(ins, bi, ii, fx, mc, acc)
-    elif (al_equal(op, "call.ext") or al_equal(op, "call.ext.raw")):
-        return xa_be_wasm_emit_call_ext(ins, bi, ii, fx, mc, acc)
-    elif al_equal(op, "h.clo.new"):
-        return xa_be_wasm_emit_clo_new(ins, bi, ii, fx, mc, acc)
-    elif al_equal(op, "h.arena.enter"):
-        xs = xa_be_wasm_across(bi, ii, fx)
-        return cons(
-            (
-                lambda __th_1:
-                    (
-                        lambda __th_2:
-                            (
-                                lambda __th_3:
-                                    xa_be_wasm_reload(xs, fx, __th_3)
-                            )(xa_obj_wasm_call(nth(0, xa_be_wasm_fn_info("rt_arena_enter", mc)), __th_2))
-                    )(xa_be_wasm_spill(xs, fx, __th_1))
-            )(acc),
-            mc
-        )
-    elif al_equal(op, "h.arena.exit"):
-        return xa_be_wasm_emit_arena_exit(ins, bi, ii, fx, mc, acc)
-    elif al_equal(op, "v.load"):
-        r = xa_be_wasm_addr(nth(1, args), nth(2, args), 16, fx, mc, acc)
-        return cons(xa_be_wasm_set(d0, 123, fx, xa_be_wasm_load_ty("vec", head(r))), tail(r))
-    elif al_equal(op, "v.store"):
-        r0 = xa_be_wasm_addr(nth(1, args), nth(2, args), 16, fx, mc, acc)
-        r1 = xa_be_wasm_op(nth(3, args), 123, None, fx, tail(r0), head(r0))
-        return cons(xa_be_wasm_store_ty("vec", head(r1)), tail(r1))
-    else:
-        raise RuntimeError(("unsupported on wasm32: AIR-L op " + op))
+    ), "l.tag"(
+        (
+            lambda r:
+                cons(
+                    xa_be_wasm_set(d0, 126, fx, cons(124, xa_obj_wasm_i64_const(xa_air_v_op_arg1(nth(1, args)), head(r)))),
+                    tail(r)
+                )
+        )(xa_be_wasm_op(head(args), 126, None, fx, mc, acc))
+    ), "l.addr"(
+        (
+            lambda r:
+                cons(xa_be_wasm_set(d0, 126, fx, cons(131, xa_obj_wasm_i64_const(-8, head(r)))), tail(r))
+        )(xa_be_wasm_op(head(args), 126, None, fx, mc, acc))
+    ), ("l.load"("l.load.imm", "l.load.vol", "l.load.acq", "l.load.sc"))(xa_be_wasm_emit_load(ins, fx, mc, acc)), ("l.store"("l.store.rel", "l.store.sc"))(xa_be_wasm_emit_store(ins, fx, mc, acc)), "l.loadx"(xa_be_wasm_emit_loadx(ins, fx, mc, acc)), "l.storex"(xa_be_wasm_emit_storex(ins, fx, mc, acc)), "l.store.wb"(xa_be_wasm_emit_store_wb(ins, fx, mc, acc)), "l.alloc"(xa_be_wasm_emit_alloc(ins, bi, ii, fx, mc, acc)), "l.alloc.fill"(xa_be_wasm_emit_alloc_fill(ins, bi, ii, fx, mc, acc)), "l.alloca"(
+        (
+            lambda off:
+                cons(
+                    xa_be_wasm_set(d0, 126, fx, xa_be_wasm_asm(acc, lget(fx.get("tlow")), op(173), i64(off), op(124))),
+                    mc
+                )
+        )(fx.get("alloca").get(d0))
+    ), "l.hp.get"(cons(xa_be_wasm_set(d0, 126, fx, xa_obj_wasm_global_get(xa_be_wasm_g_hp(), acc)), mc)), "l.hl.get"(cons(xa_be_wasm_set(d0, 126, fx, xa_obj_wasm_global_get(xa_be_wasm_g_hl(), acc)), mc)), "l.fp.get"(cons(xa_be_wasm_set(d0, 126, fx, xa_obj_wasm_global_get(xa_be_wasm_g_fp(), acc)), mc)), "l.clo.self"(cons(xa_be_wasm_set(d0, 126, fx, xa_obj_wasm_global_get(xa_be_wasm_g_clo(), acc)), mc)), "l.hp.set"(
+        (
+            lambda r:
+                cons(xa_obj_wasm_global_set(xa_be_wasm_g_hp(), head(r)), tail(r))
+        )(xa_be_wasm_op(head(args), 126, None, fx, mc, acc))
+    ), "l.hl.set"(
+        (
+            lambda r:
+                cons(xa_obj_wasm_global_set(xa_be_wasm_g_hl(), head(r)), tail(r))
+        )(xa_be_wasm_op(head(args), 126, None, fx, mc, acc))
+    ), "l.sym.addr"(xa_be_wasm_emit_sym_addr(ins, fx, mc, acc)), "l.tc.load"(xa_be_wasm_emit_tc_load(ins, fx, mc, acc)), "l.tc.store"(xa_be_wasm_emit_tc_store(ins, fx, mc, acc)), "l.memcpy"(xa_be_wasm_emit_mem_bulk(ins, True, fx, mc, acc)), "l.memset"(xa_be_wasm_emit_mem_bulk(ins, None, fx, mc, acc)), "l.cas"(xa_be_wasm_emit_atomic(ins, "cas", fx, mc, acc)), "l.xadd"(xa_be_wasm_emit_atomic(ins, "xadd", fx, mc, acc)), "l.xchg"(xa_be_wasm_emit_atomic(ins, "xchg", fx, mc, acc)), "l.fadd"(xa_be_wasm_fbin(ins, 160, 146, fx, mc, acc)), "l.fsub"(xa_be_wasm_fbin(ins, 161, 147, fx, mc, acc)), "l.fmul"(xa_be_wasm_fbin(ins, 162, 148, fx, mc, acc)), "l.fdiv"(xa_be_wasm_fbin(ins, 163, 149, fx, mc, acc)), "l.fma"(xa_be_wasm_emit_fma(ins, fx, mc, acc)), "l.fcmp"(xa_be_wasm_fcmp(ins, fx, mc, acc)), ("l.zext"(
+        "l.sext",
+        "l.trunc",
+        "l.bitcast",
+        "l.not",
+        "l.neg",
+        "l.clz",
+        "l.ctz",
+        "l.popcnt",
+        "l.bswap",
+        "l.fsqrt",
+        "l.cvt.i64.f64",
+        "l.cvt.f64.i64",
+        "l.cvt.f32.f64",
+        "l.cvt.f64.f32"
+    ))(xa_be_wasm_emit_unary(ins, op, fx, mc, acc)), "l.rotr32"(xa_be_wasm_emit_rotr32(ins, fx, mc, acc)), "l.cycles"(xa_be_wasm_emit_nullary_call(ins, "rt_wasm_clock_ns", xa_obj_wasm_i64_const(1, None), fx, mc, acc)), "l.cpu.has"(cons(xa_be_wasm_set(d0, 126, fx, xa_obj_wasm_i64_const(0, acc)), mc)), ("l.fence"("l.spin-hint", "l.icache.flush", "v.zeroupper"))(cons(acc, mc)), "l.sys"(xa_be_wasm_emit_sys(ins, bi, ii, fx, mc, acc)), ("call"("call.u", "call.rt"))(xa_be_wasm_emit_call(ins, bi, ii, fx, mc, acc)), "call.clo"("h.mv.call")(xa_be_wasm_emit_call_clo(ins, bi, ii, fx, mc, acc)), "call.ext"("call.ext.raw")(xa_be_wasm_emit_call_ext(ins, bi, ii, fx, mc, acc)), "h.clo.new"(xa_be_wasm_emit_clo_new(ins, bi, ii, fx, mc, acc)), "h.arena.enter"(
+        (
+            lambda xs:
+                cons(
+                    xa_be_wasm_asm(acc, xa_be_wasm_spill(xs, fx), call(nth(0, xa_be_wasm_fn_info("rt_arena_enter", mc))), xa_be_wasm_reload(xs, fx)),
+                    mc
+                )
+        )(xa_be_wasm_across(bi, ii, fx))
+    ), "h.arena.exit"(xa_be_wasm_emit_arena_exit(ins, bi, ii, fx, mc, acc)), "v.load"(
+        (
+            lambda r:
+                cons(xa_be_wasm_set(d0, 123, fx, xa_be_wasm_load_ty("vec", head(r))), tail(r))
+        )(xa_be_wasm_addr(nth(1, args), nth(2, args), 16, fx, mc, acc))
+    ), "v.store"(
+        (
+            lambda r0:
+                (
+                    lambda r1:
+                        cons(xa_be_wasm_store_ty("vec", head(r1)), tail(r1))
+                )(xa_be_wasm_op(nth(3, args), 123, None, fx, tail(r0), head(r0)))
+        )(xa_be_wasm_addr(nth(1, args), nth(2, args), 16, fx, mc, acc))
+    ), else_(raise_err(("unsupported on wasm32: AIR-L op " + op))))
 
 # Wasm valtype of an FFI scalar type at the host boundary (i64/u64/int -> i64, f64, f32, else i32).
 def xa_be_wasm_ffi_vt(ty):
@@ -3385,65 +2899,14 @@ def xa_be_wasm_ext_args(ops, vts, fx, mc, acc):
 # rt_wasm_host_return pops the record once the import returns.
 def xa_be_wasm_host_enter(fx, mc, acc):
     ta = fx.get("ta")
-    __th_1 = acc
-    __th_2 = xa_obj_wasm_global_get(xa_be_wasm_g_ssp(), __th_1)
-    __th_3 = xa_obj_wasm_i64_const(xa_be_wasm_host_rec_size(), __th_2)
-    __th_4 = xa_obj_wasm_op(125, __th_3)
-    __th_5 = xa_obj_wasm_local_tee(ta, __th_4)
-    __th_6 = xa_obj_wasm_i64_const(xa_be_wasm_shadow_soft(), __th_5)
-    __th_7 = xa_obj_wasm_op(83, __th_6)
-    __th_8 = xa_obj_wasm_if(64, __th_7)
-    __th_9 = xa_obj_wasm_call(xa_be_wasm_fidx("rt_sb_stack_err", mc), __th_8)
-    __th_10 = xa_obj_wasm_unreachable(__th_9)
-    __th_11 = xa_obj_wasm_end(__th_10)
-    __th_12 = xa_obj_wasm_local_get(ta, __th_11)
-    __th_13 = xa_obj_wasm_global_set(xa_be_wasm_g_ssp(), __th_12)
-    __th_14 = xa_obj_wasm_local_get(ta, __th_13)
-    __th_15 = xa_obj_wasm_op(167, __th_14)
-    __th_16 = xa_obj_wasm_global_get(xa_be_wasm_g_imp_rec(), __th_15)
-    __th_17 = xa_obj_wasm_mem(55, 3, 0, __th_16)
-    __th_18 = xa_obj_wasm_local_get(ta, __th_17)
-    __th_19 = xa_obj_wasm_op(167, __th_18)
-    __th_20 = xa_obj_wasm_global_get(xa_be_wasm_g_fp(), __th_19)
-    __th_21 = xa_obj_wasm_mem(55, 3, 8, __th_20)
-    __th_22 = xa_obj_wasm_local_get(ta, __th_21)
-    __th_23 = xa_obj_wasm_op(167, __th_22)
-    __th_24 = xa_obj_wasm_i32_const(xa_be_wasm_tc_arena_depth(), __th_23)
-    __th_25 = xa_obj_wasm_mem(41, 3, 0, __th_24)
-    __th_26 = xa_obj_wasm_mem(55, 3, 16, __th_25)
-    __th_27 = xa_obj_wasm_local_get(ta, __th_26)
-    __th_28 = xa_obj_wasm_op(167, __th_27)
-    __th_29 = xa_obj_wasm_i32_const(xa_be_wasm_tc_ffi_top(), __th_28)
-    __th_30 = xa_obj_wasm_mem(41, 3, 0, __th_29)
-    __th_31 = xa_obj_wasm_mem(55, 3, 24, __th_30)
-    __th_32 = xa_obj_wasm_local_get(ta, __th_31)
-    __th_33 = xa_obj_wasm_op(167, __th_32)
-    __th_34 = xa_obj_wasm_i32_const(xa_be_wasm_tc_cstr_top(), __th_33)
-    __th_35 = xa_obj_wasm_mem(41, 3, 0, __th_34)
-    __th_36 = xa_obj_wasm_mem(55, 3, 32, __th_35)
-    __th_37 = xa_obj_wasm_local_get(ta, __th_36)
-    __th_38 = xa_obj_wasm_op(167, __th_37)
-    __th_39 = xa_obj_wasm_global_get(xa_be_wasm_g_act(), __th_38)
-    __th_40 = xa_obj_wasm_op(173, __th_39)
-    __th_41 = xa_obj_wasm_mem(55, 3, 40, __th_40)
-    __th_42 = xa_obj_wasm_local_get(ta, __th_41)
-    __th_43 = xa_obj_wasm_global_set(xa_be_wasm_g_imp_rec(), __th_42)
-    __th_44 = xa_obj_wasm_i32_const(0, __th_43)
-    return xa_obj_wasm_global_set(xa_be_wasm_g_act(), __th_44)
+    return xa_be_wasm_asm(acc, gget(xa_be_wasm_g_ssp()), i64(xa_be_wasm_host_rec_size()), op(125), ltee(ta), i64(xa_be_wasm_shadow_soft()), op(83), trap_if("rt_sb_stack_err", mc), lget(ta), gset(xa_be_wasm_g_ssp()), lget(ta), op(167), gget(xa_be_wasm_g_imp_rec()), mem(55, 3, 0), lget(ta), op(167), gget(xa_be_wasm_g_fp()), mem(55, 3, 8), lget(ta), op(167), i32(xa_be_wasm_tc_arena_depth()), mem(41, 3, 0), mem(55, 3, 16), lget(ta), op(167), i32(xa_be_wasm_tc_ffi_top()), mem(41, 3, 0), mem(55, 3, 24), lget(ta), op(167), i32(xa_be_wasm_tc_cstr_top()), mem(41, 3, 0), mem(55, 3, 32), lget(ta), op(167), gget(xa_be_wasm_g_act()), op(173), mem(55, 3, 40), lget(ta), gset(xa_be_wasm_g_imp_rec()), i32(0), gset(xa_be_wasm_g_act()))
 
 # Emit the frame epilogue (restore $fp and $ssp) when the function owns a shadow frame.
 def xa_be_wasm_epi(fx, acc):
     if (not al_truthy(fx.get("framed"))):
         return acc
     else:
-        __th_1 = acc
-        __th_2 = xa_obj_wasm_local_get(fx.get("tprev"), __th_1)
-        __th_3 = xa_obj_wasm_global_set(xa_be_wasm_g_fp(), __th_2)
-        __th_4 = xa_obj_wasm_local_get(fx.get("tsb"), __th_3)
-        __th_5 = xa_obj_wasm_op(173, __th_4)
-        __th_6 = xa_obj_wasm_i64_const(al_wrap((8 * al_wrap((fx.get("N") + 2)))), __th_5)
-        __th_7 = xa_obj_wasm_op(124, __th_6)
-        return xa_obj_wasm_global_set(xa_be_wasm_g_ssp(), __th_7)
+        return xa_be_wasm_asm(acc, lget(fx.get("tprev")), gset(xa_be_wasm_g_fp()), lget(fx.get("tsb")), op(173), i64(al_wrap((8 * al_wrap((fx.get("N") + 2))))), op(124), gset(xa_be_wasm_g_ssp()))
 
 # Emit the frame prologue: check the shadow stack, allocate [raw area | N GC slots | N | prev-fp], zero slots, link
 # $fp. Ordinary functions must stay above the 64 KiB red zone (rt_sb_stack_err raises the recoverable Stack overflow
@@ -3461,99 +2924,9 @@ def xa_be_wasm_pro(fx, mc, acc):
         ng = fx.get("noguard")
         lim = (xa_be_wasm_shadow_lo() if al_truthy(ng) else xa_be_wasm_shadow_soft())
         err = xa_be_wasm_fidx(("rt_wasm_stack_trap" if al_truthy(ng) else "rt_sb_stack_err"), mc)
-        a0 = (
-            lambda __th_1:
-                (
-                    lambda __th_2:
-                        (
-                            lambda __th_3:
-                                (
-                                    lambda __th_4:
-                                        (
-                                            lambda __th_5:
-                                                (
-                                                    lambda __th_6:
-                                                        (
-                                                            lambda __th_7:
-                                                                (
-                                                                    lambda __th_8:
-                                                                        (
-                                                                            lambda __th_9:
-                                                                                (
-                                                                                    lambda __th_10:
-                                                                                        (
-                                                                                            lambda __th_11:
-                                                                                                (
-                                                                                                    lambda __th_12:
-                                                                                                        (
-                                                                                                            lambda __th_13:
-                                                                                                                (
-                                                                                                                    lambda __th_14:
-                                                                                                                        (
-                                                                                                                            lambda __th_15:
-                                                                                                                                (
-                                                                                                                                    lambda __th_16:
-                                                                                                                                        (
-                                                                                                                                            lambda __th_17:
-                                                                                                                                                (
-                                                                                                                                                    lambda __th_18:
-                                                                                                                                                        (
-                                                                                                                                                            lambda __th_19:
-                                                                                                                                                                (
-                                                                                                                                                                    lambda __th_20:
-                                                                                                                                                                        (
-                                                                                                                                                                            lambda __th_21:
-                                                                                                                                                                                (
-                                                                                                                                                                                    lambda __th_22:
-                                                                                                                                                                                        (
-                                                                                                                                                                                            lambda __th_23:
-                                                                                                                                                                                                (
-                                                                                                                                                                                                    lambda __th_24:
-                                                                                                                                                                                                        (
-                                                                                                                                                                                                            lambda __th_25:
-                                                                                                                                                                                                                (
-                                                                                                                                                                                                                    lambda __th_26:
-                                                                                                                                                                                                                        xa_obj_wasm_mem(55, 3, al_wrap((8 * n)), __th_26)
-                                                                                                                                                                                                                )(xa_obj_wasm_i64_const(n, __th_25))
-                                                                                                                                                                                                        )(xa_obj_wasm_local_get(fx.get("tsb"), __th_24))
-                                                                                                                                                                                                )(xa_obj_wasm_mem(55, 3, al_wrap((8 * al_wrap((n + 1)))), __th_23))
-                                                                                                                                                                                        )(xa_obj_wasm_local_get(fx.get("tprev"), __th_22))
-                                                                                                                                                                                )(xa_obj_wasm_local_get(fx.get("tsb"), __th_21))
-                                                                                                                                                                        )(xa_obj_wasm_local_set(fx.get("tprev"), __th_20))
-                                                                                                                                                                )(xa_obj_wasm_global_get(xa_be_wasm_g_fp(), __th_19))
-                                                                                                                                                        )(xa_obj_wasm_local_set(fx.get("tsb"), __th_18))
-                                                                                                                                                )(xa_obj_wasm_op(167, __th_17))
-                                                                                                                                        )(xa_obj_wasm_op(124, __th_16))
-                                                                                                                                )(xa_obj_wasm_i64_const(rb, __th_15))
-                                                                                                                        )(xa_obj_wasm_local_get(ta, __th_14))
-                                                                                                                )(xa_obj_wasm_local_set(fx.get("tlow"), __th_13))
-                                                                                                        )(xa_obj_wasm_op(167, __th_12))
-                                                                                                )(xa_obj_wasm_local_get(ta, __th_11))
-                                                                                        )(xa_obj_wasm_end(__th_10))
-                                                                                )(xa_obj_wasm_unreachable(__th_9))
-                                                                        )(xa_obj_wasm_call(err, __th_8))
-                                                                )(xa_obj_wasm_if(64, __th_7))
-                                                        )(xa_obj_wasm_op(83, __th_6))
-                                                )(xa_obj_wasm_i64_const(lim, __th_5))
-                                        )(xa_obj_wasm_local_tee(ta, __th_4))
-                                )(xa_obj_wasm_op(125, __th_3))
-                        )(xa_obj_wasm_i64_const(tot, __th_2))
-                )(xa_obj_wasm_global_get(xa_be_wasm_g_ssp(), __th_1))
-        )(acc)
+        a0 = xa_be_wasm_asm(acc, gget(xa_be_wasm_g_ssp()), i64(tot), op(125), ltee(ta), i64(lim), op(83), if_(64), call(err), unreach(), end(), lget(ta), op(167), lset(fx.get("tlow")), lget(ta), i64(rb), op(124), op(167), lset(fx.get("tsb")), gget(xa_be_wasm_g_fp()), lset(fx.get("tprev")), lget(fx.get("tsb")), lget(fx.get("tprev")), mem(55, 3, al_wrap((8 * al_wrap((n + 1))))), lget(fx.get("tsb")), i64(n), mem(55, 3, al_wrap((8 * n))))
         a1 = (
-            (
-                lambda __th_1:
-                    (
-                        lambda __th_2:
-                            (
-                                lambda __th_3:
-                                    (
-                                        lambda __th_4:
-                                            xa_obj_wasm_memory_fill(__th_4)
-                                    )(xa_obj_wasm_i32_const(al_wrap((8 * n)), __th_3))
-                            )(xa_obj_wasm_i32_const(0, __th_2))
-                    )(xa_obj_wasm_local_get(fx.get("tsb"), __th_1))
-            )(a0)
+            xa_be_wasm_asm(a0, lget(fx.get("tsb")), i32(0), i32(al_wrap((8 * n))), mfill())
             if (n > 0)
             else a0
         )
@@ -4649,55 +4022,21 @@ def xa_be_wasm_stub_specs():
         ["rt_wasm_host_return", None, None, None, None]
     ]
 
+# Append bytes [lsrc, lsrc+ln) into a capped linear-memory buffer whose i32 length lives at len-addr, optionally NUL-terminating.
+def xa_be_wasm_buf_append(buf, cap, len_addr, lsrc, ln, lt, nul_term_p, acc):
+    base = xa_be_wasm_asm(acc, i32(cap), i32(len_addr), mem(40, 2, 0), op(107), lget(ln), op(167), ltee(lt), i32(cap), i32(len_addr), mem(40, 2, 0), op(107), lget(lt), op(73), select(), lset(lt), i32(buf), i32(len_addr), mem(40, 2, 0), op(106), lget(lsrc), op(167), lget(lt), mcopy(), i32(len_addr), i32(len_addr), mem(40, 2, 0), lget(lt), op(106))
+    if al_truthy(nul_term_p):
+        return xa_be_wasm_asm(base, ltee(lt), mem(54, 2, 0), i32(buf), lget(lt), op(106), i32(0), mem(58, 0, 0))
+    else:
+        return xa_obj_wasm_mem(54, 2, 0, base)
+
 # Append bytes copying [src, src+n) (i64 locals) to the last-error buffer (capped at 4095, NUL-terminated).
 def xa_be_wasm_lasterr_append(lsrc, ln, lt, acc):
-    scr = xa_be_wasm_scratch()
-    __th_1 = acc
-    __th_2 = xa_obj_wasm_i32_const(4095, __th_1)
-    __th_3 = xa_obj_wasm_i32_const((scr + 24), __th_2)
-    __th_4 = xa_obj_wasm_mem(40, 2, 0, __th_3)
-    __th_5 = xa_obj_wasm_op(107, __th_4)
-    __th_6 = xa_obj_wasm_local_get(ln, __th_5)
-    __th_7 = xa_obj_wasm_op(167, __th_6)
-    __th_8 = xa_obj_wasm_local_tee(lt, __th_7)
-    __th_9 = xa_obj_wasm_i32_const(4095, __th_8)
-    __th_10 = xa_obj_wasm_i32_const((scr + 24), __th_9)
-    __th_11 = xa_obj_wasm_mem(40, 2, 0, __th_10)
-    __th_12 = xa_obj_wasm_op(107, __th_11)
-    __th_13 = xa_obj_wasm_local_get(lt, __th_12)
-    __th_14 = xa_obj_wasm_op(73, __th_13)
-    __th_15 = xa_obj_wasm_select(__th_14)
-    __th_16 = xa_obj_wasm_local_set(lt, __th_15)
-    __th_17 = xa_obj_wasm_i32_const(xa_be_wasm_lasterr(), __th_16)
-    __th_18 = xa_obj_wasm_i32_const((scr + 24), __th_17)
-    __th_19 = xa_obj_wasm_mem(40, 2, 0, __th_18)
-    __th_20 = xa_obj_wasm_op(106, __th_19)
-    __th_21 = xa_obj_wasm_local_get(lsrc, __th_20)
-    __th_22 = xa_obj_wasm_op(167, __th_21)
-    __th_23 = xa_obj_wasm_local_get(lt, __th_22)
-    __th_24 = xa_obj_wasm_memory_copy(__th_23)
-    __th_25 = xa_obj_wasm_i32_const((scr + 24), __th_24)
-    __th_26 = xa_obj_wasm_i32_const((scr + 24), __th_25)
-    __th_27 = xa_obj_wasm_mem(40, 2, 0, __th_26)
-    __th_28 = xa_obj_wasm_local_get(lt, __th_27)
-    __th_29 = xa_obj_wasm_op(106, __th_28)
-    __th_30 = xa_obj_wasm_local_tee(lt, __th_29)
-    __th_31 = xa_obj_wasm_mem(54, 2, 0, __th_30)
-    __th_32 = xa_obj_wasm_i32_const(xa_be_wasm_lasterr(), __th_31)
-    __th_33 = xa_obj_wasm_local_get(lt, __th_32)
-    __th_34 = xa_obj_wasm_op(106, __th_33)
-    __th_35 = xa_obj_wasm_i32_const(0, __th_34)
-    return xa_obj_wasm_mem(58, 0, 0, __th_35)
+    return xa_be_wasm_buf_append(xa_be_wasm_lasterr(), 4095, (xa_be_wasm_scratch() + 24), lsrc, ln, lt, True, acc)
 
 # Load the table index only after checking the untagged closure address.
 def xa_be_wasm_load_clo_index(clo, fx, mc, acc):
-    __th_1 = acc
-    __th_2 = xa_obj_wasm_local_get(clo, __th_1)
-    __th_3 = xa_obj_wasm_i64_const(-8, __th_2)
-    __th_4 = xa_obj_wasm_op(131, __th_3)
-    __th_5 = xa_be_wasm_chk_addr(16, fx, mc, __th_4)
-    __th_6 = xa_obj_wasm_mem(41, 3, 8, __th_5)
-    return xa_obj_wasm_op(167, __th_6)
+    return xa_be_wasm_asm(acc, lget(clo), i64(-8), op(131), xa_be_wasm_chk_addr(16, fx, mc), mem(41, 3, 8), op(167))
 
 # Dispatch apply's vector through a counted, non-moving copy of its argument values.
 def xa_be_wasm_call_vector_body(mc):
@@ -4706,807 +4045,71 @@ def xa_be_wasm_call_vector_body(mc):
     argc = fx.get("ti2")
     return [
         xa_be_wasm_gen_locals(),
-        (
-            lambda __th_1:
-                (
-                    lambda __th_2:
-                        (
-                            lambda __th_3:
-                                (
-                                    lambda __th_4:
-                                        (
-                                            lambda __th_5:
-                                                (
-                                                    lambda __th_6:
-                                                        (
-                                                            lambda __th_7:
-                                                                (
-                                                                    lambda __th_8:
-                                                                        (
-                                                                            lambda __th_9:
-                                                                                (
-                                                                                    lambda __th_10:
-                                                                                        (
-                                                                                            lambda __th_11:
-                                                                                                (
-                                                                                                    lambda __th_12:
-                                                                                                        (
-                                                                                                            lambda __th_13:
-                                                                                                                (
-                                                                                                                    lambda __th_14:
-                                                                                                                        (
-                                                                                                                            lambda __th_15:
-                                                                                                                                (
-                                                                                                                                    lambda __th_16:
-                                                                                                                                        (
-                                                                                                                                            lambda __th_17:
-                                                                                                                                                (
-                                                                                                                                                    lambda __th_18:
-                                                                                                                                                        (
-                                                                                                                                                            lambda __th_19:
-                                                                                                                                                                (
-                                                                                                                                                                    lambda __th_20:
-                                                                                                                                                                        (
-                                                                                                                                                                            lambda __th_21:
-                                                                                                                                                                                (
-                                                                                                                                                                                    lambda __th_22:
-                                                                                                                                                                                        (
-                                                                                                                                                                                            lambda __th_23:
-                                                                                                                                                                                                (
-                                                                                                                                                                                                    lambda __th_24:
-                                                                                                                                                                                                        (
-                                                                                                                                                                                                            lambda __th_25:
-                                                                                                                                                                                                                (
-                                                                                                                                                                                                                    lambda __th_26:
-                                                                                                                                                                                                                        (
-                                                                                                                                                                                                                            lambda __th_27:
-                                                                                                                                                                                                                                (
-                                                                                                                                                                                                                                    lambda __th_28:
-                                                                                                                                                                                                                                        (
-                                                                                                                                                                                                                                            lambda __th_29:
-                                                                                                                                                                                                                                                (
-                                                                                                                                                                                                                                                    lambda __th_30:
-                                                                                                                                                                                                                                                        (
-                                                                                                                                                                                                                                                            lambda __th_31:
-                                                                                                                                                                                                                                                                (
-                                                                                                                                                                                                                                                                    lambda __th_32:
-                                                                                                                                                                                                                                                                        (
-                                                                                                                                                                                                                                                                            lambda __th_33:
-                                                                                                                                                                                                                                                                                (
-                                                                                                                                                                                                                                                                                    lambda __th_34:
-                                                                                                                                                                                                                                                                                        (
-                                                                                                                                                                                                                                                                                            lambda __th_35:
-                                                                                                                                                                                                                                                                                                (
-                                                                                                                                                                                                                                                                                                    lambda __th_36:
-                                                                                                                                                                                                                                                                                                        (
-                                                                                                                                                                                                                                                                                                            lambda __th_37:
-                                                                                                                                                                                                                                                                                                                (
-                                                                                                                                                                                                                                                                                                                    lambda __th_38:
-                                                                                                                                                                                                                                                                                                                        (
-                                                                                                                                                                                                                                                                                                                            lambda __th_39:
-                                                                                                                                                                                                                                                                                                                                (
-                                                                                                                                                                                                                                                                                                                                    lambda __th_40:
-                                                                                                                                                                                                                                                                                                                                        (
-                                                                                                                                                                                                                                                                                                                                            lambda __th_41:
-                                                                                                                                                                                                                                                                                                                                                (
-                                                                                                                                                                                                                                                                                                                                                    lambda __th_42:
-                                                                                                                                                                                                                                                                                                                                                        (
-                                                                                                                                                                                                                                                                                                                                                            lambda __th_43:
-                                                                                                                                                                                                                                                                                                                                                                (
-                                                                                                                                                                                                                                                                                                                                                                    lambda __th_44:
-                                                                                                                                                                                                                                                                                                                                                                        (
-                                                                                                                                                                                                                                                                                                                                                                            lambda __th_45:
-                                                                                                                                                                                                                                                                                                                                                                                (
-                                                                                                                                                                                                                                                                                                                                                                                    lambda __th_46:
-                                                                                                                                                                                                                                                                                                                                                                                        (
-                                                                                                                                                                                                                                                                                                                                                                                            lambda __th_47:
-                                                                                                                                                                                                                                                                                                                                                                                                (
-                                                                                                                                                                                                                                                                                                                                                                                                    lambda __th_48:
-                                                                                                                                                                                                                                                                                                                                                                                                        (
-                                                                                                                                                                                                                                                                                                                                                                                                            lambda __th_49:
-                                                                                                                                                                                                                                                                                                                                                                                                                (
-                                                                                                                                                                                                                                                                                                                                                                                                                    lambda __th_50:
-                                                                                                                                                                                                                                                                                                                                                                                                                        (
-                                                                                                                                                                                                                                                                                                                                                                                                                            lambda __th_51:
-                                                                                                                                                                                                                                                                                                                                                                                                                                (
-                                                                                                                                                                                                                                                                                                                                                                                                                                    lambda __th_52:
-                                                                                                                                                                                                                                                                                                                                                                                                                                        (
-                                                                                                                                                                                                                                                                                                                                                                                                                                            lambda __th_53:
-                                                                                                                                                                                                                                                                                                                                                                                                                                                (
-                                                                                                                                                                                                                                                                                                                                                                                                                                                    lambda __th_54:
-                                                                                                                                                                                                                                                                                                                                                                                                                                                        (
-                                                                                                                                                                                                                                                                                                                                                                                                                                                            lambda __th_55:
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                (
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                    lambda __th_56:
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                        (
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                            lambda __th_57:
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                (
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    lambda __th_58:
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        (
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            lambda __th_59:
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                (
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    lambda __th_60:
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        (
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            lambda __th_61:
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                (
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    lambda __th_62:
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        (
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            lambda __th_63:
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                (
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    lambda __th_64:
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        (
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            lambda __th_65:
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                (
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    lambda __th_66:
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        (
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            lambda __th_67:
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                (
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    lambda __th_68:
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        (
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            lambda __th_69:
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                (
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    lambda __th_70:
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        (
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            lambda __th_71:
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                (
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    lambda __th_72:
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        (
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            lambda __th_73:
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                xa_be_wasm_epi(fx, __th_73)
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        )(xa_obj_wasm_call_indirect(xa_be_wasm_clo_type(), __th_72))
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                )(xa_be_wasm_load_clo_index(0, fx, mc, __th_71))
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        )(xa_obj_wasm_local_get(argc, __th_70))
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                )(xa_obj_wasm_local_get(fx.get("tsb"), __th_69))
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        )(xa_obj_wasm_local_get(0, __th_68))
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                )(xa_obj_wasm_memory_copy(__th_67))
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        )(xa_obj_wasm_op(116, __th_66))
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                )(xa_obj_wasm_i32_const(3, __th_65))
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        )(xa_obj_wasm_local_get(argc, __th_64))
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                )(xa_obj_wasm_op(106, __th_63))
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        )(xa_obj_wasm_i32_const(16, __th_62))
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                )(xa_obj_wasm_local_get(vec_2, __th_61))
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        )(xa_obj_wasm_local_get(fx.get("tsb"), __th_60))
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                )(xa_be_wasm_pro(fx, mc, __th_59))
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        )(xa_obj_wasm_end(__th_58))
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                )(xa_obj_wasm_unreachable(__th_57))
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                        )(xa_obj_wasm_call(xa_be_wasm_fidx("rt_wasm_oob_trap", mc), __th_56))
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                )(xa_obj_wasm_if(64, __th_55))
-                                                                                                                                                                                                                                                                                                                                                                                                                                                        )(xa_obj_wasm_op(86, __th_54))
-                                                                                                                                                                                                                                                                                                                                                                                                                                                )(xa_obj_wasm_global_get(xa_be_wasm_g_memlim(), __th_53))
-                                                                                                                                                                                                                                                                                                                                                                                                                                        )(xa_obj_wasm_op(124, __th_52))
-                                                                                                                                                                                                                                                                                                                                                                                                                                )(xa_obj_wasm_op(134, __th_51))
-                                                                                                                                                                                                                                                                                                                                                                                                                        )(xa_obj_wasm_i64_const(3, __th_50))
-                                                                                                                                                                                                                                                                                                                                                                                                                )(xa_obj_wasm_local_get(fx.get("tb"), __th_49))
-                                                                                                                                                                                                                                                                                                                                                                                                        )(xa_obj_wasm_op(125, __th_48))
-                                                                                                                                                                                                                                                                                                                                                                                                )(xa_obj_wasm_i64_const(4080, __th_47))
-                                                                                                                                                                                                                                                                                                                                                                                        )(xa_obj_wasm_op(173, __th_46))
-                                                                                                                                                                                                                                                                                                                                                                                )(xa_obj_wasm_local_get(vec_2, __th_45))
-                                                                                                                                                                                                                                                                                                                                                                        )(xa_obj_wasm_local_set(argc, __th_44))
-                                                                                                                                                                                                                                                                                                                                                                )(xa_obj_wasm_op(167, __th_43))
-                                                                                                                                                                                                                                                                                                                                                        )(xa_obj_wasm_local_get(fx.get("tb"), __th_42))
-                                                                                                                                                                                                                                                                                                                                                )(xa_obj_wasm_end(__th_41))
-                                                                                                                                                                                                                                                                                                                                        )(xa_obj_wasm_unreachable(__th_40))
-                                                                                                                                                                                                                                                                                                                                )(xa_obj_wasm_call(xa_be_wasm_fidx("rt_prim_oob", mc), __th_39))
-                                                                                                                                                                                                                                                                                                                        )(xa_obj_wasm_if(64, __th_38))
-                                                                                                                                                                                                                                                                                                                )(xa_obj_wasm_op(86, __th_37))
-                                                                                                                                                                                                                                                                                                        )(xa_obj_wasm_i64_const(1030, __th_36))
-                                                                                                                                                                                                                                                                                                )(xa_obj_wasm_local_tee(fx.get("tb"), __th_35))
-                                                                                                                                                                                                                                                                                        )(xa_obj_wasm_mem(41, 3, 8, __th_34))
-                                                                                                                                                                                                                                                                                )(xa_obj_wasm_local_get(vec_2, __th_33))
-                                                                                                                                                                                                                                                                        )(xa_obj_wasm_end(__th_32))
-                                                                                                                                                                                                                                                                )(xa_obj_wasm_unreachable(__th_31))
-                                                                                                                                                                                                                                                        )(xa_obj_wasm_call(xa_be_wasm_fidx("rt_err_not_vec", mc), __th_30))
-                                                                                                                                                                                                                                                )(xa_obj_wasm_if(64, __th_29))
-                                                                                                                                                                                                                                        )(xa_obj_wasm_op(82, __th_28))
-                                                                                                                                                                                                                                )(xa_obj_wasm_i64_const(104, __th_27))
-                                                                                                                                                                                                                        )(xa_obj_wasm_op(131, __th_26))
-                                                                                                                                                                                                                )(xa_obj_wasm_i64_const(248, __th_25))
-                                                                                                                                                                                                        )(xa_obj_wasm_mem(41, 3, 0, __th_24))
-                                                                                                                                                                                                )(xa_obj_wasm_local_tee(vec_2, __th_23))
-                                                                                                                                                                                        )(xa_be_wasm_chk_addr(16, fx, mc, __th_22))
-                                                                                                                                                                                )(xa_obj_wasm_op(125, __th_21))
-                                                                                                                                                                        )(xa_obj_wasm_i64_const(5, __th_20))
-                                                                                                                                                                )(xa_obj_wasm_local_get(1, __th_19))
-                                                                                                                                                        )(xa_obj_wasm_end(__th_18))
-                                                                                                                                                )(xa_obj_wasm_unreachable(__th_17))
-                                                                                                                                        )(xa_obj_wasm_call(xa_be_wasm_fidx("rt_err_not_vec", mc), __th_16))
-                                                                                                                                )(xa_obj_wasm_if(64, __th_15))
-                                                                                                                        )(xa_obj_wasm_op(82, __th_14))
-                                                                                                                )(xa_obj_wasm_i64_const(5, __th_13))
-                                                                                                        )(xa_obj_wasm_op(131, __th_12))
-                                                                                                )(xa_obj_wasm_i64_const(7, __th_11))
-                                                                                        )(xa_obj_wasm_local_get(1, __th_10))
-                                                                                )(xa_obj_wasm_end(__th_9))
-                                                                        )(xa_obj_wasm_unreachable(__th_8))
-                                                                )(xa_obj_wasm_call(xa_be_wasm_fidx("rt_err_notfn", mc), __th_7))
-                                                        )(xa_obj_wasm_if(64, __th_6))
-                                                )(xa_obj_wasm_op(82, __th_5))
-                                        )(xa_obj_wasm_i64_const(4, __th_4))
-                                )(xa_obj_wasm_op(131, __th_3))
-                        )(xa_obj_wasm_i64_const(7, __th_2))
-                )(xa_obj_wasm_local_get(0, __th_1))
-        )(None)
+        xa_be_wasm_asm(None, lget(0), i64(7), op(131), i64(4), op(82), trap_if("rt_err_notfn", mc), lget(1), i64(7), op(131), i64(5), op(82), trap_if("rt_err_not_vec", mc), lget(1), i64(5), op(125), xa_be_wasm_chk_addr(16, fx, mc), ltee(vec_2), mem(41, 3, 0), i64(248), op(131), i64(104), op(82), trap_if("rt_err_not_vec", mc), lget(vec_2), mem(41, 3, 8), ltee(fx.get("tb")), i64(1030), op(86), trap_if("rt_prim_oob", mc), lget(fx.get("tb")), op(167), lset(argc), lget(vec_2), op(173), i64(4080), op(125), lget(fx.get("tb")), i64(3), op(134), op(124), gget(xa_be_wasm_g_memlim()), op(86), trap_if("rt_wasm_oob_trap", mc), xa_be_wasm_pro(fx, mc), lget(fx.get("tsb")), lget(vec_2), i32(16), op(106), lget(argc), i32(3), op(116), mcopy(), lget(0), lget(fx.get("tsb")), lget(argc), xa_be_wasm_load_clo_index(0, fx, mc), icall(xa_be_wasm_clo_type()), xa_be_wasm_epi(fx))
     ]
+
+# Emit a WASI preview1 fd_write/fd_read call using one ciovec at scratch+16 and nwritten/nread at scratch+32.
+def xa_be_wasm_wasi_fd_io(scr, wasi_fn, mc, pre):
+    return [
+        [127],
+        xa_be_wasm_asm(pre, i32((scr + 16)), lget(1), op(167), mem(54, 2, 0), i32((scr + 20)), lget(2), op(167), mem(54, 2, 0), lget(0), op(167), i32((scr + 16)), i32(1), i32((scr + 32)), call_fn(wasi_fn, mc), ltee(3), if_(126), i64(0), lget(3), op(173), op(125), else_(), i32((scr + 32)), mem(53, 2, 0), end())
+    ]
+
+# Refresh the checked-access memory limit global from the current page count (top of stack: i64 pages).
+def xa_be_wasm_sync_memlim(acc):
+    return xa_be_wasm_asm(acc, i64(16), op(134), i64(4096), op(125), gset(xa_be_wasm_g_memlim()))
 
 # Build the wasm body (reversed) of a handwritten runtime intrinsic; returns (locals body-rev).
 def xa_be_wasm_stub_body(nm, mc):
     wasi = mc.get("wasi")
     scr = xa_be_wasm_scratch()
-    if al_equal(nm, "rt_gc_entry"):
-        return [None, xa_obj_wasm_call(xa_be_wasm_fidx("rt_gc_run", mc), None)]
-    elif al_equal(nm, "rt_call_clo"):
-        return [
+    return xa_be_wasm_str_case(nm, "rt_gc_entry"([None, xa_obj_wasm_call(xa_be_wasm_fidx("rt_gc_run", mc), None)]), "rt_call_clo"(
+        [
             [126],
-            (
-                lambda __th_1:
-                    (
-                        lambda __th_2:
-                            (
-                                lambda __th_3:
-                                    (
-                                        lambda __th_4:
-                                            (
-                                                lambda __th_5:
-                                                    (
-                                                        lambda __th_6:
-                                                            (
-                                                                lambda __th_7:
-                                                                    (
-                                                                        lambda __th_8:
-                                                                            (
-                                                                                lambda __th_9:
-                                                                                    (
-                                                                                        lambda __th_10:
-                                                                                            (
-                                                                                                lambda __th_11:
-                                                                                                    (
-                                                                                                        lambda __th_12:
-                                                                                                            (
-                                                                                                                lambda __th_13:
-                                                                                                                    (
-                                                                                                                        lambda __th_14:
-                                                                                                                            (
-                                                                                                                                lambda __th_15:
-                                                                                                                                    (
-                                                                                                                                        lambda __th_16:
-                                                                                                                                            xa_obj_wasm_return_call_indirect(xa_be_wasm_clo_type(), __th_16)
-                                                                                                                                    )(xa_be_wasm_load_clo_index(0, map_put({}, "ta", 3), mc, __th_15))
-                                                                                                                            )(xa_obj_wasm_op(167, __th_14))
-                                                                                                                    )(xa_obj_wasm_local_get(1, __th_13))
-                                                                                                            )(xa_obj_wasm_op(167, __th_12))
-                                                                                                    )(xa_obj_wasm_local_get(2, __th_11))
-                                                                                            )(xa_obj_wasm_local_get(0, __th_10))
-                                                                                    )(xa_obj_wasm_end(__th_9))
-                                                                            )(xa_obj_wasm_unreachable(__th_8))
-                                                                    )(xa_obj_wasm_call(xa_be_wasm_fidx("rt_err_notfn", mc), __th_7))
-                                                            )(xa_obj_wasm_if(64, __th_6))
-                                                    )(xa_obj_wasm_op(82, __th_5))
-                                            )(xa_obj_wasm_i64_const(4, __th_4))
-                                    )(xa_obj_wasm_op(131, __th_3))
-                            )(xa_obj_wasm_i64_const(7, __th_2))
-                    )(xa_obj_wasm_local_get(0, __th_1))
-            )(None)
+            xa_be_wasm_asm(None, lget(0), i64(7), op(131), i64(4), op(82), trap_if("rt_err_notfn", mc), lget(0), lget(2), op(167), lget(1), op(167), xa_be_wasm_load_clo_index(0, map_put({}, "ta", 3), mc), ricall(xa_be_wasm_clo_type()))
         ]
-    elif al_equal(nm, "rt_call_clo_vec"):
-        return xa_be_wasm_call_vector_body(mc)
-    elif (al_equal(nm, "rt_sha256_blocks_shani") or
-        al_equal(nm, "rt_sb_longjmp") or
-        al_equal(nm, "rt_jit_invoke_tramp") or
-        al_equal(nm, "rt_lib_run_init_on_tc")):
-        return [None, xa_obj_wasm_unreachable(None)]
-    elif al_equal(nm, "rt_clone_thread"):
-        return [None, xa_obj_wasm_i64_const(-38, None)]
-    elif al_equal(nm, "rt_wasm_memory_size"):
-        return [
-            [126],
-            (
-                lambda __th_1:
-                    (
-                        lambda __th_2:
-                            (
-                                lambda __th_3:
-                                    (
-                                        lambda __th_4:
-                                            (
-                                                lambda __th_5:
-                                                    (
-                                                        lambda __th_6:
-                                                            (
-                                                                lambda __th_7:
-                                                                    (
-                                                                        lambda __th_8:
-                                                                            (
-                                                                                lambda __th_9:
-                                                                                    xa_obj_wasm_local_get(0, __th_9)
-                                                                            )(xa_obj_wasm_global_set(xa_be_wasm_g_memlim(), __th_8))
-                                                                    )(xa_obj_wasm_op(125, __th_7))
-                                                            )(xa_obj_wasm_i64_const(4096, __th_6))
-                                                    )(xa_obj_wasm_op(134, __th_5))
-                                            )(xa_obj_wasm_i64_const(16, __th_4))
-                                    )(xa_obj_wasm_local_tee(0, __th_3))
-                            )(xa_obj_wasm_op(173, __th_2))
-                    )(xa_obj_wasm_memory_size(__th_1))
-            )(None)
-        ]
-    elif al_equal(nm, "rt_wasm_memory_grow"):
-        return [
+    ), "rt_call_clo_vec"(xa_be_wasm_call_vector_body(mc)), ("rt_sha256_blocks_shani"("rt_sb_longjmp", "rt_jit_invoke_tramp", "rt_lib_run_init_on_tc"))([None, xa_obj_wasm_unreachable(None)]), "rt_clone_thread"([None, xa_obj_wasm_i64_const(-38, None)]), "rt_wasm_memory_size"([[126], xa_be_wasm_asm(None, msize(), op(173), ltee(0), xa_be_wasm_sync_memlim(), lget(0))]), "rt_wasm_memory_grow"(
+        [
             [127],
-            (
-                lambda __th_1:
-                    (
-                        lambda __th_2:
-                            (
-                                lambda __th_3:
-                                    (
-                                        lambda __th_4:
-                                            (
-                                                lambda __th_5:
-                                                    (
-                                                        lambda __th_6:
-                                                            (
-                                                                lambda __th_7:
-                                                                    (
-                                                                        lambda __th_8:
-                                                                            (
-                                                                                lambda __th_9:
-                                                                                    (
-                                                                                        lambda __th_10:
-                                                                                            (
-                                                                                                lambda __th_11:
-                                                                                                    (
-                                                                                                        lambda __th_12:
-                                                                                                            (
-                                                                                                                lambda __th_13:
-                                                                                                                    (
-                                                                                                                        lambda __th_14:
-                                                                                                                            (
-                                                                                                                                lambda __th_15:
-                                                                                                                                    (
-                                                                                                                                        lambda __th_16:
-                                                                                                                                            (lambda __th_17: xa_obj_wasm_op(172, __th_17))(xa_obj_wasm_local_get(1, __th_16))
-                                                                                                                                    )(xa_obj_wasm_end(__th_15))
-                                                                                                                            )(xa_obj_wasm_global_set(xa_be_wasm_g_memlim(), __th_14))
-                                                                                                                    )(xa_obj_wasm_op(125, __th_13))
-                                                                                                            )(xa_obj_wasm_i64_const(4096, __th_12))
-                                                                                                    )(xa_obj_wasm_op(134, __th_11))
-                                                                                            )(xa_obj_wasm_i64_const(16, __th_10))
-                                                                                    )(xa_obj_wasm_op(173, __th_9))
-                                                                            )(xa_obj_wasm_memory_size(__th_8))
-                                                                    )(xa_obj_wasm_if(64, __th_7))
-                                                            )(xa_obj_wasm_op(71, __th_6))
-                                                    )(xa_obj_wasm_i32_const(-1, __th_5))
-                                            )(xa_obj_wasm_local_tee(1, __th_4))
-                                    )(xa_obj_wasm_memory_grow(__th_3))
-                            )(xa_obj_wasm_op(167, __th_2))
-                    )(xa_obj_wasm_local_get(0, __th_1))
-            )(None)
+            xa_be_wasm_asm(None, lget(0), op(167), mgrow(), ltee(1), i32(-1), op(71), if_(64), msize(), op(173), xa_be_wasm_sync_memlim(), end(), lget(1), op(172))
         ]
-    elif al_equal(nm, "rt_wasm_host_write"):
-        pre = (
-            lambda __th_1:
+    ), "rt_wasm_host_write"(
+        (
+            lambda pre:
                 (
-                    lambda __th_2:
-                        (
-                            lambda __th_3:
-                                (
-                                    lambda __th_4:
-                                        (
-                                            lambda __th_5:
-                                                (lambda __th_6: xa_obj_wasm_end(__th_6))(xa_be_wasm_lasterr_append(1, 2, 3, __th_5))
-                                        )(xa_obj_wasm_if(64, __th_4))
-                                )(xa_obj_wasm_op(81, __th_3))
-                        )(xa_obj_wasm_i64_const(2, __th_2))
-                )(xa_obj_wasm_local_get(0, __th_1))
-        )(None)
-        if al_truthy(wasi):
-            return [
-                [127],
-                (
-                    lambda __th_1:
-                        (
-                            lambda __th_2:
-                                (
-                                    lambda __th_3:
-                                        (
-                                            lambda __th_4:
-                                                (
-                                                    lambda __th_5:
-                                                        (
-                                                            lambda __th_6:
-                                                                (
-                                                                    lambda __th_7:
-                                                                        (
-                                                                            lambda __th_8:
-                                                                                (
-                                                                                    lambda __th_9:
-                                                                                        (
-                                                                                            lambda __th_10:
-                                                                                                (
-                                                                                                    lambda __th_11:
-                                                                                                        (
-                                                                                                            lambda __th_12:
-                                                                                                                (
-                                                                                                                    lambda __th_13:
-                                                                                                                        (
-                                                                                                                            lambda __th_14:
-                                                                                                                                (
-                                                                                                                                    lambda __th_15:
-                                                                                                                                        (
-                                                                                                                                            lambda __th_16:
-                                                                                                                                                (
-                                                                                                                                                    lambda __th_17:
-                                                                                                                                                        (
-                                                                                                                                                            lambda __th_18:
-                                                                                                                                                                (
-                                                                                                                                                                    lambda __th_19:
-                                                                                                                                                                        (
-                                                                                                                                                                            lambda __th_20:
-                                                                                                                                                                                (
-                                                                                                                                                                                    lambda __th_21:
-                                                                                                                                                                                        (
-                                                                                                                                                                                            lambda __th_22:
-                                                                                                                                                                                                (
-                                                                                                                                                                                                    lambda __th_23:
-                                                                                                                                                                                                        (lambda __th_24: xa_obj_wasm_end(__th_24))(xa_obj_wasm_mem(53, 2, 0, __th_23))
-                                                                                                                                                                                                )(xa_obj_wasm_i32_const((scr + 32), __th_22))
-                                                                                                                                                                                        )(xa_obj_wasm_else(__th_21))
-                                                                                                                                                                                )(xa_obj_wasm_op(125, __th_20))
-                                                                                                                                                                        )(xa_obj_wasm_op(173, __th_19))
-                                                                                                                                                                )(xa_obj_wasm_local_get(3, __th_18))
-                                                                                                                                                        )(xa_obj_wasm_i64_const(0, __th_17))
-                                                                                                                                                )(xa_obj_wasm_if(126, __th_16))
-                                                                                                                                        )(xa_obj_wasm_local_tee(3, __th_15))
-                                                                                                                                )(xa_obj_wasm_call(xa_be_wasm_fidx("wasi_fd_write", mc), __th_14))
-                                                                                                                        )(xa_obj_wasm_i32_const((scr + 32), __th_13))
-                                                                                                                )(xa_obj_wasm_i32_const(1, __th_12))
-                                                                                                        )(xa_obj_wasm_i32_const((scr + 16), __th_11))
-                                                                                                )(xa_obj_wasm_op(167, __th_10))
-                                                                                        )(xa_obj_wasm_local_get(0, __th_9))
-                                                                                )(xa_obj_wasm_mem(54, 2, 0, __th_8))
-                                                                        )(xa_obj_wasm_op(167, __th_7))
-                                                                )(xa_obj_wasm_local_get(2, __th_6))
-                                                        )(xa_obj_wasm_i32_const((scr + 20), __th_5))
-                                                )(xa_obj_wasm_mem(54, 2, 0, __th_4))
-                                        )(xa_obj_wasm_op(167, __th_3))
-                                )(xa_obj_wasm_local_get(1, __th_2))
-                        )(xa_obj_wasm_i32_const((scr + 16), __th_1))
-                )(pre)
-            ]
-        else:
-            return [
-                [127],
-                (
-                    lambda __th_1:
-                        (
-                            lambda __th_2:
-                                (
-                                    lambda __th_3:
-                                        (
-                                            lambda __th_4:
-                                                (
-                                                    lambda __th_5:
-                                                        (
-                                                            lambda __th_6:
-                                                                (
-                                                                    lambda __th_7:
-                                                                        (
-                                                                            lambda __th_8:
-                                                                                (
-                                                                                    lambda __th_9:
-                                                                                        (
-                                                                                            lambda __th_10:
-                                                                                                (
-                                                                                                    lambda __th_11:
-                                                                                                        (
-                                                                                                            lambda __th_12:
-                                                                                                                (
-                                                                                                                    lambda __th_13:
-                                                                                                                        (
-                                                                                                                            lambda __th_14:
-                                                                                                                                (
-                                                                                                                                    lambda __th_15:
-                                                                                                                                        (
-                                                                                                                                            lambda __th_16:
-                                                                                                                                                (
-                                                                                                                                                    lambda __th_17:
-                                                                                                                                                        (
-                                                                                                                                                            lambda __th_18:
-                                                                                                                                                                (
-                                                                                                                                                                    lambda __th_19:
-                                                                                                                                                                        (
-                                                                                                                                                                            lambda __th_20:
-                                                                                                                                                                                (
-                                                                                                                                                                                    lambda __th_21:
-                                                                                                                                                                                        (
-                                                                                                                                                                                            lambda __th_22:
-                                                                                                                                                                                                (
-                                                                                                                                                                                                    lambda __th_23:
-                                                                                                                                                                                                        (
-                                                                                                                                                                                                            lambda __th_24:
-                                                                                                                                                                                                                (
-                                                                                                                                                                                                                    lambda __th_25:
-                                                                                                                                                                                                                        (
-                                                                                                                                                                                                                            lambda __th_26:
-                                                                                                                                                                                                                                (
-                                                                                                                                                                                                                                    lambda __th_27:
-                                                                                                                                                                                                                                        (
-                                                                                                                                                                                                                                            lambda __th_28:
-                                                                                                                                                                                                                                                (
-                                                                                                                                                                                                                                                    lambda __th_29:
-                                                                                                                                                                                                                                                        (
-                                                                                                                                                                                                                                                            lambda __th_30:
-                                                                                                                                                                                                                                                                (
-                                                                                                                                                                                                                                                                    lambda __th_31:
-                                                                                                                                                                                                                                                                        (
-                                                                                                                                                                                                                                                                            lambda __th_32:
-                                                                                                                                                                                                                                                                                (
-                                                                                                                                                                                                                                                                                    lambda __th_33:
-                                                                                                                                                                                                                                                                                        (
-                                                                                                                                                                                                                                                                                            lambda __th_34:
-                                                                                                                                                                                                                                                                                                (
-                                                                                                                                                                                                                                                                                                    lambda __th_35:
-                                                                                                                                                                                                                                                                                                        (
-                                                                                                                                                                                                                                                                                                            lambda __th_36:
-                                                                                                                                                                                                                                                                                                                (
-                                                                                                                                                                                                                                                                                                                    lambda __th_37:
-                                                                                                                                                                                                                                                                                                                        (
-                                                                                                                                                                                                                                                                                                                            lambda __th_38:
-                                                                                                                                                                                                                                                                                                                                (
-                                                                                                                                                                                                                                                                                                                                    lambda __th_39:
-                                                                                                                                                                                                                                                                                                                                        (
-                                                                                                                                                                                                                                                                                                                                            lambda __th_40:
-                                                                                                                                                                                                                                                                                                                                                (
-                                                                                                                                                                                                                                                                                                                                                    lambda __th_41:
-                                                                                                                                                                                                                                                                                                                                                        (lambda __th_42: xa_obj_wasm_local_get(2, __th_42))(xa_obj_wasm_mem(54, 2, 0, __th_41))
-                                                                                                                                                                                                                                                                                                                                                )(xa_obj_wasm_op(106, __th_40))
-                                                                                                                                                                                                                                                                                                                                        )(xa_obj_wasm_local_get(3, __th_39))
-                                                                                                                                                                                                                                                                                                                                )(xa_obj_wasm_mem(40, 2, 0, __th_38))
-                                                                                                                                                                                                                                                                                                                        )(xa_obj_wasm_i32_const(scr, __th_37))
-                                                                                                                                                                                                                                                                                                                )(xa_obj_wasm_i32_const(scr, __th_36))
-                                                                                                                                                                                                                                                                                                        )(xa_obj_wasm_memory_copy(__th_35))
-                                                                                                                                                                                                                                                                                                )(xa_obj_wasm_local_get(3, __th_34))
-                                                                                                                                                                                                                                                                                        )(xa_obj_wasm_op(167, __th_33))
-                                                                                                                                                                                                                                                                                )(xa_obj_wasm_local_get(1, __th_32))
-                                                                                                                                                                                                                                                                        )(xa_obj_wasm_op(106, __th_31))
-                                                                                                                                                                                                                                                                )(xa_obj_wasm_mem(40, 2, 0, __th_30))
-                                                                                                                                                                                                                                                        )(xa_obj_wasm_i32_const(scr, __th_29))
-                                                                                                                                                                                                                                                )(xa_obj_wasm_i32_const(xa_be_wasm_outbuf(), __th_28))
-                                                                                                                                                                                                                                        )(xa_obj_wasm_local_set(3, __th_27))
-                                                                                                                                                                                                                                )(xa_obj_wasm_select(__th_26))
-                                                                                                                                                                                                                        )(xa_obj_wasm_op(73, __th_25))
-                                                                                                                                                                                                                )(xa_obj_wasm_local_get(3, __th_24))
-                                                                                                                                                                                                        )(xa_obj_wasm_op(107, __th_23))
-                                                                                                                                                                                                )(xa_obj_wasm_mem(40, 2, 0, __th_22))
-                                                                                                                                                                                        )(xa_obj_wasm_i32_const(scr, __th_21))
-                                                                                                                                                                                )(xa_obj_wasm_i32_const(xa_be_wasm_outbuf_cap(), __th_20))
-                                                                                                                                                                        )(xa_obj_wasm_local_tee(3, __th_19))
-                                                                                                                                                                )(xa_obj_wasm_op(167, __th_18))
-                                                                                                                                                        )(xa_obj_wasm_local_get(2, __th_17))
-                                                                                                                                                )(xa_obj_wasm_op(107, __th_16))
-                                                                                                                                        )(xa_obj_wasm_mem(40, 2, 0, __th_15))
-                                                                                                                                )(xa_obj_wasm_i32_const(scr, __th_14))
-                                                                                                                        )(xa_obj_wasm_i32_const(xa_be_wasm_outbuf_cap(), __th_13))
-                                                                                                                )(xa_obj_wasm_end(__th_12))
-                                                                                                        )(xa_obj_wasm_return(__th_11))
-                                                                                                )(xa_obj_wasm_i64_const(-9, __th_10))
-                                                                                        )(xa_obj_wasm_if(64, __th_9))
-                                                                                )(xa_obj_wasm_op(69, __th_8))
-                                                                        )(xa_obj_wasm_op(114, __th_7))
-                                                                )(xa_obj_wasm_op(81, __th_6))
-                                                        )(xa_obj_wasm_i64_const(2, __th_5))
-                                                )(xa_obj_wasm_local_get(0, __th_4))
-                                        )(xa_obj_wasm_op(81, __th_3))
-                                )(xa_obj_wasm_i64_const(1, __th_2))
-                        )(xa_obj_wasm_local_get(0, __th_1))
-                )(pre)
-            ]
-    elif al_equal(nm, "rt_wasm_host_read"):
-        if al_truthy(wasi):
-            return [
-                [127],
-                (
-                    lambda __th_1:
-                        (
-                            lambda __th_2:
-                                (
-                                    lambda __th_3:
-                                        (
-                                            lambda __th_4:
-                                                (
-                                                    lambda __th_5:
-                                                        (
-                                                            lambda __th_6:
-                                                                (
-                                                                    lambda __th_7:
-                                                                        (
-                                                                            lambda __th_8:
-                                                                                (
-                                                                                    lambda __th_9:
-                                                                                        (
-                                                                                            lambda __th_10:
-                                                                                                (
-                                                                                                    lambda __th_11:
-                                                                                                        (
-                                                                                                            lambda __th_12:
-                                                                                                                (
-                                                                                                                    lambda __th_13:
-                                                                                                                        (
-                                                                                                                            lambda __th_14:
-                                                                                                                                (
-                                                                                                                                    lambda __th_15:
-                                                                                                                                        (
-                                                                                                                                            lambda __th_16:
-                                                                                                                                                (
-                                                                                                                                                    lambda __th_17:
-                                                                                                                                                        (
-                                                                                                                                                            lambda __th_18:
-                                                                                                                                                                (
-                                                                                                                                                                    lambda __th_19:
-                                                                                                                                                                        (
-                                                                                                                                                                            lambda __th_20:
-                                                                                                                                                                                (
-                                                                                                                                                                                    lambda __th_21:
-                                                                                                                                                                                        (
-                                                                                                                                                                                            lambda __th_22:
-                                                                                                                                                                                                (
-                                                                                                                                                                                                    lambda __th_23:
-                                                                                                                                                                                                        (lambda __th_24: xa_obj_wasm_end(__th_24))(xa_obj_wasm_mem(53, 2, 0, __th_23))
-                                                                                                                                                                                                )(xa_obj_wasm_i32_const((scr + 32), __th_22))
-                                                                                                                                                                                        )(xa_obj_wasm_else(__th_21))
-                                                                                                                                                                                )(xa_obj_wasm_op(125, __th_20))
-                                                                                                                                                                        )(xa_obj_wasm_op(173, __th_19))
-                                                                                                                                                                )(xa_obj_wasm_local_get(3, __th_18))
-                                                                                                                                                        )(xa_obj_wasm_i64_const(0, __th_17))
-                                                                                                                                                )(xa_obj_wasm_if(126, __th_16))
-                                                                                                                                        )(xa_obj_wasm_local_tee(3, __th_15))
-                                                                                                                                )(xa_obj_wasm_call(xa_be_wasm_fidx("wasi_fd_read", mc), __th_14))
-                                                                                                                        )(xa_obj_wasm_i32_const((scr + 32), __th_13))
-                                                                                                                )(xa_obj_wasm_i32_const(1, __th_12))
-                                                                                                        )(xa_obj_wasm_i32_const((scr + 16), __th_11))
-                                                                                                )(xa_obj_wasm_op(167, __th_10))
-                                                                                        )(xa_obj_wasm_local_get(0, __th_9))
-                                                                                )(xa_obj_wasm_mem(54, 2, 0, __th_8))
-                                                                        )(xa_obj_wasm_op(167, __th_7))
-                                                                )(xa_obj_wasm_local_get(2, __th_6))
-                                                        )(xa_obj_wasm_i32_const((scr + 20), __th_5))
-                                                )(xa_obj_wasm_mem(54, 2, 0, __th_4))
-                                        )(xa_obj_wasm_op(167, __th_3))
-                                )(xa_obj_wasm_local_get(1, __th_2))
-                        )(xa_obj_wasm_i32_const((scr + 16), __th_1))
-                )(None)
-            ]
-        else:
-            return [None, xa_obj_wasm_i64_const(0, None)]
-    elif al_equal(nm, "rt_wasm_host_exit"):
-        if (al_truthy(wasi) and (not al_truthy(mc.get("lib-p")))):
-            return [
+                    xa_be_wasm_wasi_fd_io(scr, "wasi_fd_write", mc, pre)
+                    if al_truthy(wasi)
+                    else [
+                        [127],
+                        xa_be_wasm_asm(pre, lget(0), i64(1), op(81), lget(0), i64(2), op(81), op(114), op(69), if_(64), i64(-9), ret(), end(), xa_be_wasm_buf_append(xa_be_wasm_outbuf(), xa_be_wasm_outbuf_cap(), scr, 1, 2, 3, None), lget(2))
+                    ]
+                )
+        )(xa_be_wasm_asm(None, lget(0), i64(2), op(81), if_(64), xa_be_wasm_lasterr_append(1, 2, 3), end()))
+    ), "rt_wasm_host_read"(
+        (
+            xa_be_wasm_wasi_fd_io(scr, "wasi_fd_read", mc, None)
+            if al_truthy(wasi)
+            else [None, xa_obj_wasm_i64_const(0, None)]
+        )
+    ), "rt_wasm_host_exit"(
+        (
+            [None, xa_be_wasm_asm(None, lget(0), op(167), call_fn("wasi_proc_exit", mc), unreach())]
+            if (al_truthy(wasi) and (not al_truthy(mc.get("lib-p"))))
+            else [None, xa_be_wasm_asm(None, i32((scr + 8)), lget(0), mem(55, 3, 0), throw(xa_be_wasm_exit_tag()))]
+        )
+    ), "rt_wasm_clock_ns"(
+        (
+            [
                 None,
-                (
-                    lambda __th_1:
-                        (
-                            lambda __th_2:
-                                (
-                                    lambda __th_3:
-                                        (
-                                            lambda __th_4:
-                                                xa_obj_wasm_unreachable(__th_4)
-                                        )(xa_obj_wasm_call(xa_be_wasm_fidx("wasi_proc_exit", mc), __th_3))
-                                )(xa_obj_wasm_op(167, __th_2))
-                        )(xa_obj_wasm_local_get(0, __th_1))
-                )(None)
+                xa_be_wasm_asm(None, lget(0), i64(3), op(86), if_(127), i32(1), else_(), lget(0), op(167), end(), i64(1), i32((scr + 48)), call_fn("wasi_clock_time_get", mc), if_(126), i64(-5), else_(), i32((scr + 48)), mem(41, 3, 0), end())
             ]
-        else:
-            return [
+            if al_truthy(wasi)
+            else [
                 None,
-                (
-                    lambda __th_1:
-                        (
-                            lambda __th_2:
-                                (
-                                    lambda __th_3:
-                                        (
-                                            lambda __th_4:
-                                                xa_obj_wasm_throw(xa_be_wasm_exit_tag(), __th_4)
-                                        )(xa_obj_wasm_mem(55, 3, 0, __th_3))
-                                )(xa_obj_wasm_local_get(0, __th_2))
-                        )(xa_obj_wasm_i32_const((scr + 8), __th_1))
-                )(None)
+                xa_be_wasm_asm(None, i32((scr + 48)), i32((scr + 48)), mem(41, 3, 0), i64(1000), op(124), mem(55, 3, 0), i32((scr + 48)), mem(41, 3, 0))
             ]
-    elif al_equal(nm, "rt_wasm_clock_ns"):
-        if al_truthy(wasi):
-            return [
-                None,
-                (
-                    lambda __th_1:
-                        (
-                            lambda __th_2:
-                                (
-                                    lambda __th_3:
-                                        (
-                                            lambda __th_4:
-                                                (
-                                                    lambda __th_5:
-                                                        (
-                                                            lambda __th_6:
-                                                                (
-                                                                    lambda __th_7:
-                                                                        (
-                                                                            lambda __th_8:
-                                                                                (
-                                                                                    lambda __th_9:
-                                                                                        (
-                                                                                            lambda __th_10:
-                                                                                                (
-                                                                                                    lambda __th_11:
-                                                                                                        (
-                                                                                                            lambda __th_12:
-                                                                                                                (
-                                                                                                                    lambda __th_13:
-                                                                                                                        (
-                                                                                                                            lambda __th_14:
-                                                                                                                                (
-                                                                                                                                    lambda __th_15:
-                                                                                                                                        (
-                                                                                                                                            lambda __th_16:
-                                                                                                                                                (
-                                                                                                                                                    lambda __th_17:
-                                                                                                                                                        (lambda __th_18: xa_obj_wasm_end(__th_18))(xa_obj_wasm_mem(41, 3, 0, __th_17))
-                                                                                                                                                )(xa_obj_wasm_i32_const((scr + 48), __th_16))
-                                                                                                                                        )(xa_obj_wasm_else(__th_15))
-                                                                                                                                )(xa_obj_wasm_i64_const(-5, __th_14))
-                                                                                                                        )(xa_obj_wasm_if(126, __th_13))
-                                                                                                                )(xa_obj_wasm_call(xa_be_wasm_fidx("wasi_clock_time_get", mc), __th_12))
-                                                                                                        )(xa_obj_wasm_i32_const((scr + 48), __th_11))
-                                                                                                )(xa_obj_wasm_i64_const(1, __th_10))
-                                                                                        )(xa_obj_wasm_end(__th_9))
-                                                                                )(xa_obj_wasm_op(167, __th_8))
-                                                                        )(xa_obj_wasm_local_get(0, __th_7))
-                                                                )(xa_obj_wasm_else(__th_6))
-                                                        )(xa_obj_wasm_i32_const(1, __th_5))
-                                                )(xa_obj_wasm_if(127, __th_4))
-                                        )(xa_obj_wasm_op(86, __th_3))
-                                )(xa_obj_wasm_i64_const(3, __th_2))
-                        )(xa_obj_wasm_local_get(0, __th_1))
-                )(None)
-            ]
-        else:
-            return [
-                None,
-                (
-                    lambda __th_1:
-                        (
-                            lambda __th_2:
-                                (
-                                    lambda __th_3:
-                                        (
-                                            lambda __th_4:
-                                                (
-                                                    lambda __th_5:
-                                                        (
-                                                            lambda __th_6:
-                                                                (
-                                                                    lambda __th_7:
-                                                                        (lambda __th_8: xa_obj_wasm_mem(41, 3, 0, __th_8))(xa_obj_wasm_i32_const((scr + 48), __th_7))
-                                                                )(xa_obj_wasm_mem(55, 3, 0, __th_6))
-                                                        )(xa_obj_wasm_op(124, __th_5))
-                                                )(xa_obj_wasm_i64_const(1000, __th_4))
-                                        )(xa_obj_wasm_mem(41, 3, 0, __th_3))
-                                )(xa_obj_wasm_i32_const((scr + 48), __th_2))
-                        )(xa_obj_wasm_i32_const((scr + 48), __th_1))
-                )(None)
-            ]
-    elif al_equal(nm, "rt_wasm_oob_trap"):
-        return [None, xa_be_wasm_fatal_stub_body("rt_wasm_msg_oob", al_len(xa_be_wasm_msg_oob()), mc)]
-    elif al_equal(nm, "rt_wasm_stack_trap"):
-        return [None, xa_be_wasm_fatal_stub_body("rt_wasm_msg_stk", al_len(xa_be_wasm_msg_stk()), mc)]
-    elif al_equal(nm, "rt_wasm_reset_state"):
-        return [[127], xa_be_wasm_reset_state_body(mc)]
-    elif al_equal(nm, "rt_wasm_restore_state"):
-        return [None, xa_be_wasm_restore_state_body(mc)]
-    elif al_equal(nm, "rt_wasm_host_return"):
-        return [[127], xa_be_wasm_host_return_body(mc)]
-    else:
-        raise RuntimeError(("xa-be-wasm: no stub body for " + nm))
+        )
+    ), "rt_wasm_oob_trap"([None, xa_be_wasm_fatal_stub_body("rt_wasm_msg_oob", al_len(xa_be_wasm_msg_oob()), mc)]), "rt_wasm_stack_trap"([None, xa_be_wasm_fatal_stub_body("rt_wasm_msg_stk", al_len(xa_be_wasm_msg_stk()), mc)]), "rt_wasm_reset_state"([[127], xa_be_wasm_reset_state_body(mc)]), "rt_wasm_restore_state"([None, xa_be_wasm_restore_state_body(mc)]), "rt_wasm_host_return"([[127], xa_be_wasm_host_return_body(mc)]), else_(raise_err(("xa-be-wasm: no stub body for " + nm))))
 
 # Report a fatal runtime error from the static message at data label lbl (n bytes) without touching the shadow stack:
 # write it to stderr (also the last-error buffer of export-c callers), then leave through rt_wasm_host_exit (WASI
@@ -5559,111 +4162,31 @@ def xa_be_wasm_set_cstr_top(tgt, acc):
 # Body of rt_wasm_restore_state(ssp fp ad fc cs ir): reinstate the activation state an export-c wrapper or the entry
 # point saved on entry, releasing the arenas and FFI buffers the activation left behind.
 def xa_be_wasm_restore_state_body(mc):
-    __th_1 = None
-    __th_2 = xa_obj_wasm_local_get(0, __th_1)
-    __th_3 = xa_obj_wasm_global_set(xa_be_wasm_g_ssp(), __th_2)
-    __th_4 = xa_obj_wasm_local_get(1, __th_3)
-    __th_5 = xa_obj_wasm_global_set(xa_be_wasm_g_fp(), __th_4)
-    __th_6 = xa_be_wasm_unwind_arena_to(xa_obj_wasm_local_get(2, None), mc, __th_5)
-    __th_7 = xa_be_wasm_unwind_ffi_to(xa_obj_wasm_local_get(3, None), mc, __th_6)
-    __th_8 = xa_be_wasm_set_cstr_top(xa_obj_wasm_local_get(4, None), __th_7)
-    __th_9 = xa_obj_wasm_local_get(5, __th_8)
-    return xa_obj_wasm_global_set(xa_be_wasm_g_imp_rec(), __th_9)
+    return xa_be_wasm_asm(None, lget(0), gset(xa_be_wasm_g_ssp()), lget(1), gset(xa_be_wasm_g_fp()), xa_be_wasm_unwind_arena_to(xa_obj_wasm_local_get(2, None), mc), xa_be_wasm_unwind_ffi_to(xa_obj_wasm_local_get(3, None), mc), xa_be_wasm_set_cstr_top(xa_obj_wasm_local_get(4, None)), lget(5), gset(xa_be_wasm_g_imp_rec()))
+
+# Load the innermost host import record into local 0 and restore $ssp, $fp, arena depth, FFI cleanup head, and c-str top.
+def xa_be_wasm_restore_imp_rec(mc, acc):
+    rec = xa_obj_wasm_local_get(0, None)
+    return xa_be_wasm_asm(acc, gget(xa_be_wasm_g_imp_rec()), op(167), lset(0), lget(0), op(173), gset(xa_be_wasm_g_ssp()), lget(0), mem(41, 3, 8), gset(xa_be_wasm_g_fp()), xa_be_wasm_unwind_arena_to(xa_obj_wasm_mem(41, 3, 16, rec), mc), xa_be_wasm_unwind_ffi_to(xa_obj_wasm_mem(41, 3, 24, rec), mc), xa_be_wasm_set_cstr_top(xa_obj_wasm_mem(41, 3, 32, rec)))
 
 # Body of rt_wasm_host_return: pop the host import record at $imp_rec once the import returned, restoring the caller's
 # $ssp, $fp and in-wasm flag and unwinding arena or FFI state a nested export left behind if the host caught its trap
 # (the import result stays on the caller's operand stack). $fp is back on the caller's live frame before the unwind
 # routines run (a collection they trigger walks that chain), and the record stays reserved until its fields are read.
 def xa_be_wasm_host_return_body(mc):
-    rec = xa_obj_wasm_local_get(0, None)
-    __th_1 = None
-    __th_2 = xa_obj_wasm_global_get(xa_be_wasm_g_imp_rec(), __th_1)
-    __th_3 = xa_obj_wasm_op(167, __th_2)
-    __th_4 = xa_obj_wasm_local_set(0, __th_3)
-    __th_5 = xa_obj_wasm_local_get(0, __th_4)
-    __th_6 = xa_obj_wasm_op(173, __th_5)
-    __th_7 = xa_obj_wasm_global_set(xa_be_wasm_g_ssp(), __th_6)
-    __th_8 = xa_obj_wasm_local_get(0, __th_7)
-    __th_9 = xa_obj_wasm_mem(41, 3, 8, __th_8)
-    __th_10 = xa_obj_wasm_global_set(xa_be_wasm_g_fp(), __th_9)
-    __th_11 = xa_be_wasm_unwind_arena_to(xa_obj_wasm_mem(41, 3, 16, rec), mc, __th_10)
-    __th_12 = xa_be_wasm_unwind_ffi_to(xa_obj_wasm_mem(41, 3, 24, rec), mc, __th_11)
-    __th_13 = xa_be_wasm_set_cstr_top(xa_obj_wasm_mem(41, 3, 32, rec), __th_12)
-    __th_14 = xa_obj_wasm_local_get(0, __th_13)
-    __th_15 = xa_obj_wasm_mem(41, 3, 40, __th_14)
-    __th_16 = xa_obj_wasm_op(167, __th_15)
-    __th_17 = xa_obj_wasm_global_set(xa_be_wasm_g_act(), __th_16)
-    __th_18 = xa_obj_wasm_local_get(0, __th_17)
-    __th_19 = xa_obj_wasm_mem(41, 3, 0, __th_18)
-    __th_20 = xa_obj_wasm_global_set(xa_be_wasm_g_imp_rec(), __th_19)
-    __th_21 = xa_obj_wasm_local_get(0, __th_20)
-    __th_22 = xa_obj_wasm_op(173, __th_21)
-    __th_23 = xa_obj_wasm_i64_const(xa_be_wasm_host_rec_size(), __th_22)
-    __th_24 = xa_obj_wasm_op(124, __th_23)
-    return xa_obj_wasm_global_set(xa_be_wasm_g_ssp(), __th_24)
+    return xa_be_wasm_asm(None, xa_be_wasm_restore_imp_rec(mc), lget(0), mem(41, 3, 40), op(167), gset(xa_be_wasm_g_act()), lget(0), mem(41, 3, 0), gset(xa_be_wasm_g_imp_rec()), lget(0), op(173), i64(xa_be_wasm_host_rec_size()), op(124), gset(xa_be_wasm_g_ssp()))
 
 # Body of rt_wasm_reset_state, run when a host entry finds the in-wasm flag still set (an uncatchable trap killed the
 # previous activation): with no suspended host import return to the idle baseline, else roll back to the innermost
 # import record, whose caller may still be live. Clears the flag.
 def xa_be_wasm_reset_state_body(mc):
-    rec = xa_obj_wasm_local_get(0, None)
     zero = xa_obj_wasm_i64_const(0, None)
-    __th_1 = None
-    __th_2 = xa_obj_wasm_global_get(xa_be_wasm_g_imp_rec(), __th_1)
-    __th_3 = xa_obj_wasm_op(80, __th_2)
-    __th_4 = xa_obj_wasm_if(64, __th_3)
-    __th_5 = xa_obj_wasm_i64_const(xa_be_wasm_shadow_hi(), __th_4)
-    __th_6 = xa_obj_wasm_global_set(xa_be_wasm_g_ssp(), __th_5)
-    __th_7 = xa_obj_wasm_i64_const(0, __th_6)
-    __th_8 = xa_obj_wasm_global_set(xa_be_wasm_g_fp(), __th_7)
-    __th_9 = xa_be_wasm_unwind_arena_to(zero, mc, __th_8)
-    __th_10 = xa_be_wasm_unwind_ffi_to(zero, mc, __th_9)
-    __th_11 = xa_be_wasm_set_cstr_top(zero, __th_10)
-    __th_12 = xa_obj_wasm_else(__th_11)
-    __th_13 = xa_obj_wasm_global_get(xa_be_wasm_g_imp_rec(), __th_12)
-    __th_14 = xa_obj_wasm_op(167, __th_13)
-    __th_15 = xa_obj_wasm_local_set(0, __th_14)
-    __th_16 = xa_obj_wasm_local_get(0, __th_15)
-    __th_17 = xa_obj_wasm_op(173, __th_16)
-    __th_18 = xa_obj_wasm_global_set(xa_be_wasm_g_ssp(), __th_17)
-    __th_19 = xa_obj_wasm_local_get(0, __th_18)
-    __th_20 = xa_obj_wasm_mem(41, 3, 8, __th_19)
-    __th_21 = xa_obj_wasm_global_set(xa_be_wasm_g_fp(), __th_20)
-    __th_22 = xa_be_wasm_unwind_arena_to(xa_obj_wasm_mem(41, 3, 16, rec), mc, __th_21)
-    __th_23 = xa_be_wasm_unwind_ffi_to(xa_obj_wasm_mem(41, 3, 24, rec), mc, __th_22)
-    __th_24 = xa_be_wasm_set_cstr_top(xa_obj_wasm_mem(41, 3, 32, rec), __th_23)
-    __th_25 = xa_obj_wasm_end(__th_24)
-    __th_26 = xa_obj_wasm_i32_const(0, __th_25)
-    return xa_obj_wasm_global_set(xa_be_wasm_g_act(), __th_26)
+    return xa_be_wasm_asm(None, gget(xa_be_wasm_g_imp_rec()), op(80), if_(64), i64(xa_be_wasm_shadow_hi()), gset(xa_be_wasm_g_ssp()), i64(0), gset(xa_be_wasm_g_fp()), xa_be_wasm_unwind_arena_to(zero, mc), xa_be_wasm_unwind_ffi_to(zero, mc), xa_be_wasm_set_cstr_top(zero), else_(), xa_be_wasm_restore_imp_rec(mc), end(), i32(0), gset(xa_be_wasm_g_act()))
 
 # Root a variadic tail handoff before calling code that can allocate or enter another closure.
 def xa_be_wasm_thunk_var(info, rvt, mc, acc):
     fx = xa_be_wasm_gen_fx(3, 1024)
-    __th_1 = acc
-    __th_2 = xa_obj_wasm_local_get(1, __th_1)
-    __th_3 = xa_be_wasm_addr32("rt_wasm_tail_argv", 0, __th_2)
-    __th_4 = xa_obj_wasm_op(70, __th_3)
-    __th_5 = xa_obj_wasm_if((64 if (rvt is None) else rvt), __th_4)
-    __th_6 = xa_be_wasm_pro(fx, mc, __th_5)
-    __th_7 = xa_obj_wasm_local_get(fx.get("tsb"), __th_6)
-    __th_8 = xa_obj_wasm_local_get(1, __th_7)
-    __th_9 = xa_obj_wasm_local_get(2, __th_8)
-    __th_10 = xa_obj_wasm_i32_const(3, __th_9)
-    __th_11 = xa_obj_wasm_op(116, __th_10)
-    __th_12 = xa_obj_wasm_memory_copy(__th_11)
-    __th_13 = xa_obj_wasm_local_get(2, __th_12)
-    __th_14 = xa_obj_wasm_op(173, __th_13)
-    __th_15 = xa_obj_wasm_local_get(fx.get("tsb"), __th_14)
-    __th_16 = xa_obj_wasm_op(173, __th_15)
-    __th_17 = xa_obj_wasm_call(nth(0, info), __th_16)
-    __th_18 = xa_be_wasm_epi(fx, __th_17)
-    __th_19 = xa_obj_wasm_else(__th_18)
-    __th_20 = xa_obj_wasm_local_get(2, __th_19)
-    __th_21 = xa_obj_wasm_op(173, __th_20)
-    __th_22 = xa_obj_wasm_local_get(1, __th_21)
-    __th_23 = xa_obj_wasm_op(173, __th_22)
-    __th_24 = xa_obj_wasm_call(nth(0, info), __th_23)
-    return xa_obj_wasm_end(__th_24)
+    return xa_be_wasm_asm(acc, lget(1), xa_be_wasm_addr32("rt_wasm_tail_argv", 0), op(70), if_((64 if (rvt is None) else rvt)), xa_be_wasm_pro(fx, mc), lget(fx.get("tsb")), lget(1), lget(2), i32(3), op(116), mcopy(), lget(2), op(173), lget(fx.get("tsb")), op(173), call(nth(0, info)), xa_be_wasm_epi(fx), else_(), lget(2), op(173), lget(1), op(173), call(nth(0, info)), end())
 
 # Build the closure-entry thunk (env i64, argv i32, argc i32) -> i64 for callable `nm`.
 def xa_be_wasm_thunk_body(nm, mc):
@@ -5672,55 +4195,10 @@ def xa_be_wasm_thunk_body(nm, mc):
     n = xa_list_len(ptys)
     rvt = xa_be_wasm_info_rvt(info)
     if al_truthy(xa_be_wasm_variadic_p(nm, mc)):
-        a = (
-            lambda __th_1:
-                (
-                    lambda __th_2:
-                        (
-                            lambda __th_3:
-                                xa_be_wasm_thunk_var(info, rvt, mc, __th_3)
-                        )(xa_obj_wasm_global_set(xa_be_wasm_g_clo(), __th_2))
-                )(xa_obj_wasm_local_get(0, __th_1))
-        )(None)
+        a = xa_be_wasm_asm(None, lget(0), gset(xa_be_wasm_g_clo()), xa_be_wasm_thunk_var(info, rvt, mc))
         return xa_be_wasm_thunk_ret(rvt, a)
     else:
-        a0 = (
-            lambda __th_1:
-                (
-                    lambda __th_2:
-                        (
-                            lambda __th_3:
-                                (
-                                    lambda __th_4:
-                                        (
-                                            lambda __th_5:
-                                                (
-                                                    lambda __th_6:
-                                                        (
-                                                            lambda __th_7:
-                                                                (
-                                                                    lambda __th_8:
-                                                                        (
-                                                                            lambda __th_9:
-                                                                                (
-                                                                                    lambda __th_10:
-                                                                                        (
-                                                                                            lambda __th_11:
-                                                                                                (
-                                                                                                    lambda __th_12:
-                                                                                                        xa_obj_wasm_global_set(xa_be_wasm_g_clo(), __th_12)
-                                                                                                )(xa_obj_wasm_local_get(0, __th_11))
-                                                                                        )(xa_obj_wasm_end(__th_10))
-                                                                                )(xa_obj_wasm_unreachable(__th_9))
-                                                                        )(xa_obj_wasm_call(xa_be_wasm_fidx("rt_err_arity_clo", mc), __th_8))
-                                                                )(xa_obj_wasm_op(173, __th_7))
-                                                        )(xa_obj_wasm_local_get(2, __th_6))
-                                                )(xa_obj_wasm_local_get(0, __th_5))
-                                        )(xa_obj_wasm_if(64, __th_4))
-                                )(xa_obj_wasm_op(71, __th_3))
-                        )(xa_obj_wasm_i32_const(n, __th_2))
-                )(xa_obj_wasm_local_get(2, __th_1))
-        )(None)
+        a0 = xa_be_wasm_asm(None, lget(2), i32(n), op(71), if_(64), lget(0), lget(2), op(173), call_fn("rt_err_arity_clo", mc), unreach(), end(), lget(0), gset(xa_be_wasm_g_clo()))
         a1 = xa_be_wasm_thunk_args(ptys, 0, a0)
         if ((not (rvt is None)) and al_num_eq(rvt, 126)):
             return xa_obj_wasm_return_call(nth(0, info), a1)
@@ -6287,166 +4765,13 @@ def xa_be_wasm_gen_init_program(top_fn, mc0):
 # recorded in mc, program init).
 def xa_be_wasm_gen_rt_init(mc):
     tc = xa_be_wasm_tc_base()
-    a = (
-        lambda __th_1:
-            (
-                lambda __th_2:
-                    (
-                        lambda __th_3:
-                            (
-                                lambda __th_4:
-                                    (
-                                        lambda __th_5:
-                                            (
-                                                lambda __th_6:
-                                                    (
-                                                        lambda __th_7:
-                                                            (
-                                                                lambda __th_8:
-                                                                    (
-                                                                        lambda __th_9:
-                                                                            (
-                                                                                lambda __th_10:
-                                                                                    (
-                                                                                        lambda __th_11:
-                                                                                            (
-                                                                                                lambda __th_12:
-                                                                                                    (
-                                                                                                        lambda __th_13:
-                                                                                                            (
-                                                                                                                lambda __th_14:
-                                                                                                                    (
-                                                                                                                        lambda __th_15:
-                                                                                                                            (
-                                                                                                                                lambda __th_16:
-                                                                                                                                    (
-                                                                                                                                        lambda __th_17:
-                                                                                                                                            (
-                                                                                                                                                lambda __th_18:
-                                                                                                                                                    (
-                                                                                                                                                        lambda __th_19:
-                                                                                                                                                            (
-                                                                                                                                                                lambda __th_20:
-                                                                                                                                                                    (
-                                                                                                                                                                        lambda __th_21:
-                                                                                                                                                                            (
-                                                                                                                                                                                lambda __th_22:
-                                                                                                                                                                                    (
-                                                                                                                                                                                        lambda __th_23:
-                                                                                                                                                                                            (
-                                                                                                                                                                                                lambda __th_24:
-                                                                                                                                                                                                    (
-                                                                                                                                                                                                        lambda __th_25:
-                                                                                                                                                                                                            (
-                                                                                                                                                                                                                lambda __th_26:
-                                                                                                                                                                                                                    (
-                                                                                                                                                                                                                        lambda __th_27:
-                                                                                                                                                                                                                            (
-                                                                                                                                                                                                                                lambda __th_28:
-                                                                                                                                                                                                                                    (
-                                                                                                                                                                                                                                        lambda __th_29:
-                                                                                                                                                                                                                                            (
-                                                                                                                                                                                                                                                lambda __th_30:
-                                                                                                                                                                                                                                                    (
-                                                                                                                                                                                                                                                        lambda __th_31:
-                                                                                                                                                                                                                                                            (
-                                                                                                                                                                                                                                                                lambda __th_32:
-                                                                                                                                                                                                                                                                    (
-                                                                                                                                                                                                                                                                        lambda __th_33:
-                                                                                                                                                                                                                                                                            (
-                                                                                                                                                                                                                                                                                lambda __th_34:
-                                                                                                                                                                                                                                                                                    (
-                                                                                                                                                                                                                                                                                        lambda __th_35:
-                                                                                                                                                                                                                                                                                            (
-                                                                                                                                                                                                                                                                                                lambda __th_36:
-                                                                                                                                                                                                                                                                                                    (
-                                                                                                                                                                                                                                                                                                        lambda __th_37:
-                                                                                                                                                                                                                                                                                                            (
-                                                                                                                                                                                                                                                                                                                lambda __th_38:
-                                                                                                                                                                                                                                                                                                                    (
-                                                                                                                                                                                                                                                                                                                        lambda __th_39:
-                                                                                                                                                                                                                                                                                                                            (
-                                                                                                                                                                                                                                                                                                                                lambda __th_40:
-                                                                                                                                                                                                                                                                                                                                    (
-                                                                                                                                                                                                                                                                                                                                        lambda __th_41:
-                                                                                                                                                                                                                                                                                                                                            (
-                                                                                                                                                                                                                                                                                                                                                lambda __th_42:
-                                                                                                                                                                                                                                                                                                                                                    (
-                                                                                                                                                                                                                                                                                                                                                        lambda __th_43:
-                                                                                                                                                                                                                                                                                                                                                            (
-                                                                                                                                                                                                                                                                                                                                                                lambda __th_44:
-                                                                                                                                                                                                                                                                                                                                                                    (
-                                                                                                                                                                                                                                                                                                                                                                        lambda __th_45:
-                                                                                                                                                                                                                                                                                                                                                                            (
-                                                                                                                                                                                                                                                                                                                                                                                lambda __th_46:
-                                                                                                                                                                                                                                                                                                                                                                                    (
-                                                                                                                                                                                                                                                                                                                                                                                        lambda __th_47:
-                                                                                                                                                                                                                                                                                                                                                                                            (
-                                                                                                                                                                                                                                                                                                                                                                                                lambda __th_48:
-                                                                                                                                                                                                                                                                                                                                                                                                    (
-                                                                                                                                                                                                                                                                                                                                                                                                        lambda __th_49:
-                                                                                                                                                                                                                                                                                                                                                                                                            (lambda __th_50: xa_obj_wasm_end(__th_50))(xa_obj_wasm_rethrow(0, __th_49))
-                                                                                                                                                                                                                                                                                                                                                                                                    )(xa_obj_wasm_global_set(xa_be_wasm_g_inited(), __th_48))
-                                                                                                                                                                                                                                                                                                                                                                                            )(xa_obj_wasm_i32_const(-1, __th_47))
-                                                                                                                                                                                                                                                                                                                                                                                    )(xa_obj_wasm_catch_all(__th_46))
-                                                                                                                                                                                                                                                                                                                                                                            )(xa_obj_wasm_global_set(xa_be_wasm_g_inited(), __th_45))
-                                                                                                                                                                                                                                                                                                                                                                    )(xa_obj_wasm_i32_const(2, __th_44))
-                                                                                                                                                                                                                                                                                                                                                            )(xa_obj_wasm_call(xa_be_wasm_fidx("xa_init_program", mc), __th_43))
-                                                                                                                                                                                                                                                                                                                                                    )(xa_obj_wasm_call(xa_be_wasm_fidx("rt_init_main_tc", mc), __th_42))
-                                                                                                                                                                                                                                                                                                                                            )(xa_obj_wasm_i64_const(xa_be_wasm_mg(mc, "nursery"), __th_41))
-                                                                                                                                                                                                                                                                                                                                    )(xa_obj_wasm_i64_const(0, __th_40))
-                                                                                                                                                                                                                                                                                                                            )(xa_obj_wasm_i64_const(0, __th_39))
-                                                                                                                                                                                                                                                                                                                    )(xa_obj_wasm_global_set(xa_be_wasm_g_fp(), __th_38))
-                                                                                                                                                                                                                                                                                                            )(xa_obj_wasm_i64_const(0, __th_37))
-                                                                                                                                                                                                                                                                                                    )(xa_obj_wasm_global_set(xa_be_wasm_g_ssp(), __th_36))
-                                                                                                                                                                                                                                                                                            )(xa_obj_wasm_i64_const(xa_be_wasm_shadow_hi(), __th_35))
-                                                                                                                                                                                                                                                                                    )(xa_obj_wasm_mem(55, 3, 8, __th_34))
-                                                                                                                                                                                                                                                                            )(xa_obj_wasm_i64_const((xa_be_wasm_ffi_size() - 16), __th_33))
-                                                                                                                                                                                                                                                                    )(xa_be_wasm_addr32("rt_wasm_ffi_base", 16, __th_32))
-                                                                                                                                                                                                                                                            )(xa_obj_wasm_mem(55, 3, 0, __th_31))
-                                                                                                                                                                                                                                                    )(xa_be_wasm_addr64("rt_wasm_ffi_base", 16, __th_30))
-                                                                                                                                                                                                                                            )(xa_be_wasm_addr32("rt_wasm_ffi_free_head", 0, __th_29))
-                                                                                                                                                                                                                                    )(xa_obj_wasm_mem(55, 3, 8, __th_28))
-                                                                                                                                                                                                                            )(xa_be_wasm_addr64("rt_wasm_ffi_limit", 0, __th_27))
-                                                                                                                                                                                                                    )(xa_be_wasm_addr32("rt_wasm_ffi_base", 0, __th_26))
-                                                                                                                                                                                                            )(xa_obj_wasm_mem(55, 3, 0, __th_25))
-                                                                                                                                                                                                    )(xa_be_wasm_addr64("rt_wasm_ffi_base", 0, __th_24))
-                                                                                                                                                                                            )(xa_be_wasm_addr32("rt_wasm_ffi_extent", 0, __th_23))
-                                                                                                                                                                                    )(xa_obj_wasm_mem(55, 3, 0, __th_22))
-                                                                                                                                                                            )(xa_be_wasm_addr64("rt_wasm_mmap_base", 0, __th_21))
-                                                                                                                                                                    )(xa_be_wasm_addr32("rt_wasm_mm_brk", 0, __th_20))
-                                                                                                                                                            )(xa_obj_wasm_mem(55, 3, 0, __th_19))
-                                                                                                                                                    )(xa_obj_wasm_i64_const(266240, __th_18))
-                                                                                                                                            )(xa_obj_wasm_i32_const((tc + 504), __th_17))
-                                                                                                                                    )(xa_obj_wasm_mem(55, 3, 0, __th_16))
-                                                                                                                            )(xa_obj_wasm_i64_const(tc, __th_15))
-                                                                                                                    )(xa_obj_wasm_i32_const(tc, __th_14))
-                                                                                                            )(xa_obj_wasm_try(64, __th_13))
-                                                                                                    )(xa_obj_wasm_global_set(xa_be_wasm_g_inited(), __th_12))
-                                                                                            )(xa_obj_wasm_i32_const(1, __th_11))
-                                                                                    )(xa_obj_wasm_end(__th_10))
-                                                                            )(xa_obj_wasm_throw(xa_be_wasm_exit_tag(), __th_9))
-                                                                    )(xa_obj_wasm_if(64, __th_8))
-                                                            )(xa_obj_wasm_global_get(xa_be_wasm_g_inited(), __th_7))
-                                                    )(xa_obj_wasm_end(__th_6))
-                                            )(xa_obj_wasm_return(__th_5))
-                                    )(xa_obj_wasm_if(64, __th_4))
-                            )(xa_obj_wasm_op(70, __th_3))
-                    )(xa_obj_wasm_i32_const(2, __th_2))
-            )(xa_obj_wasm_global_get(xa_be_wasm_g_inited(), __th_1))
-    )(None)
+    a = xa_be_wasm_asm(None, gget(xa_be_wasm_g_inited()), i32(2), op(70), if_(64), ret(), end(), gget(xa_be_wasm_g_inited()), if_(64), throw(xa_be_wasm_exit_tag()), end(), i32(1), gset(xa_be_wasm_g_inited()), try_(64), i32(tc), i64(tc), mem(55, 3, 0), i32((tc + 504)), i64(266240), mem(55, 3, 0), xa_be_wasm_addr32("rt_wasm_mm_brk", 0), xa_be_wasm_addr64("rt_wasm_mmap_base", 0), mem(55, 3, 0), xa_be_wasm_addr32("rt_wasm_ffi_extent", 0), xa_be_wasm_addr64("rt_wasm_ffi_base", 0), mem(55, 3, 0), xa_be_wasm_addr32("rt_wasm_ffi_base", 0), xa_be_wasm_addr64("rt_wasm_ffi_limit", 0), mem(55, 3, 8), xa_be_wasm_addr32("rt_wasm_ffi_free_head", 0), xa_be_wasm_addr64("rt_wasm_ffi_base", 16), mem(55, 3, 0), xa_be_wasm_addr32("rt_wasm_ffi_base", 16), i64((xa_be_wasm_ffi_size() - 16)), mem(55, 3, 8), i64(xa_be_wasm_shadow_hi()), gset(xa_be_wasm_g_ssp()), i64(0), gset(xa_be_wasm_g_fp()), i64(0), i64(0), i64(xa_be_wasm_mg(mc, "nursery")), call_fn("rt_init_main_tc", mc), call_fn("xa_init_program", mc), i32(2), gset(xa_be_wasm_g_inited()), catch_all(), i32(-1), gset(xa_be_wasm_g_inited()), rethrow(0), end())
     return ["__wasm_rt_init", None, None, None, a]
 
 # Enter wasm from the host: when the in-wasm flag is still set, an uncatchable trap killed the previous activation, so
 # rt_wasm_reset_state recovers its shadow stack, arenas and FFI buffers first; then mark wasm code as running.
 def xa_be_wasm_enter(mc, acc):
-    __th_1 = acc
-    __th_2 = xa_obj_wasm_global_get(xa_be_wasm_g_act(), __th_1)
-    __th_3 = xa_obj_wasm_if(64, __th_2)
-    __th_4 = xa_obj_wasm_call(xa_be_wasm_fidx("rt_wasm_reset_state", mc), __th_3)
-    __th_5 = xa_obj_wasm_end(__th_4)
-    __th_6 = xa_obj_wasm_i32_const(1, __th_5)
-    return xa_obj_wasm_global_set(xa_be_wasm_g_act(), __th_6)
+    return xa_be_wasm_asm(acc, gget(xa_be_wasm_g_act()), if_(64), call_fn("rt_wasm_reset_state", mc), end(), i32(1), gset(xa_be_wasm_g_act()))
 
 # Leave wasm for the host: clear the in-wasm flag.
 def xa_be_wasm_leave(acc):
@@ -6455,33 +4780,11 @@ def xa_be_wasm_leave(acc):
 # Save the activation state into six i64 locals from sv: $ssp, $fp, the with-arena depth, the FFI cleanup list head,
 # the c-str scratch top and the host import record ($imp_rec).
 def xa_be_wasm_save_state(sv, acc):
-    __th_1 = acc
-    __th_2 = xa_obj_wasm_global_get(xa_be_wasm_g_ssp(), __th_1)
-    __th_3 = xa_obj_wasm_local_set(sv, __th_2)
-    __th_4 = xa_obj_wasm_global_get(xa_be_wasm_g_fp(), __th_3)
-    __th_5 = xa_obj_wasm_local_set(al_wrap((sv + 1)), __th_4)
-    __th_6 = xa_obj_wasm_i32_const(xa_be_wasm_tc_arena_depth(), __th_5)
-    __th_7 = xa_obj_wasm_mem(41, 3, 0, __th_6)
-    __th_8 = xa_obj_wasm_local_set(al_wrap((sv + 2)), __th_7)
-    __th_9 = xa_obj_wasm_i32_const(xa_be_wasm_tc_ffi_top(), __th_8)
-    __th_10 = xa_obj_wasm_mem(41, 3, 0, __th_9)
-    __th_11 = xa_obj_wasm_local_set(al_wrap((sv + 3)), __th_10)
-    __th_12 = xa_obj_wasm_i32_const(xa_be_wasm_tc_cstr_top(), __th_11)
-    __th_13 = xa_obj_wasm_mem(41, 3, 0, __th_12)
-    __th_14 = xa_obj_wasm_local_set(al_wrap((sv + 4)), __th_13)
-    __th_15 = xa_obj_wasm_global_get(xa_be_wasm_g_imp_rec(), __th_14)
-    return xa_obj_wasm_local_set(al_wrap((sv + 5)), __th_15)
+    return xa_be_wasm_asm(acc, gget(xa_be_wasm_g_ssp()), lset(sv), gget(xa_be_wasm_g_fp()), lset(al_wrap((sv + 1))), i32(xa_be_wasm_tc_arena_depth()), mem(41, 3, 0), lset(al_wrap((sv + 2))), i32(xa_be_wasm_tc_ffi_top()), mem(41, 3, 0), lset(al_wrap((sv + 3))), i32(xa_be_wasm_tc_cstr_top()), mem(41, 3, 0), lset(al_wrap((sv + 4))), gget(xa_be_wasm_g_imp_rec()), lset(al_wrap((sv + 5))))
 
 # Restore the state xa-be-wasm-save-state stored at sv (stack-neutral, so a pending result stays on the stack).
 def xa_be_wasm_restore_state(sv, mc, acc):
-    __th_1 = acc
-    __th_2 = xa_obj_wasm_local_get(sv, __th_1)
-    __th_3 = xa_obj_wasm_local_get(al_wrap((sv + 1)), __th_2)
-    __th_4 = xa_obj_wasm_local_get(al_wrap((sv + 2)), __th_3)
-    __th_5 = xa_obj_wasm_local_get(al_wrap((sv + 3)), __th_4)
-    __th_6 = xa_obj_wasm_local_get(al_wrap((sv + 4)), __th_5)
-    __th_7 = xa_obj_wasm_local_get(al_wrap((sv + 5)), __th_6)
-    return xa_obj_wasm_call(xa_be_wasm_fidx("rt_wasm_restore_state", mc), __th_7)
+    return xa_be_wasm_asm(acc, lget(sv), lget(al_wrap((sv + 1))), lget(al_wrap((sv + 2))), lget(al_wrap((sv + 3))), lget(al_wrap((sv + 4))), lget(al_wrap((sv + 5))), call_fn("rt_wasm_restore_state", mc))
 
 # Wasm valtypes of the six saved-state locals of an export-c wrapper or the entry point.
 def xa_be_wasm_state_locals():
@@ -6501,107 +4804,16 @@ def xa_be_wasm_gen_main(entry, mc):
         else True
     )
     call_entry = (xa_obj_wasm_i64_const(7, None) if (einfo is None) else (xa_obj_wasm_i64_const(7, xa_obj_wasm_call(nth(0, einfo), None)) if (xa_be_wasm_info_rvt(einfo) is None) else xa_be_wasm_conv(xa_be_wasm_info_rvt(einfo), 126, xa_obj_wasm_call(nth(0, einfo), None))))
-    a0 = (
-        lambda __th_1:
-            (
-                lambda __th_2:
-                    (
-                        lambda __th_3:
-                            (
-                                lambda __th_4:
-                                    (
-                                        lambda __th_5:
-                                            (
-                                                lambda __th_6:
-                                                    (
-                                                        lambda __th_7:
-                                                            (
-                                                                lambda __th_8:
-                                                                    (
-                                                                        lambda __th_9:
-                                                                            (
-                                                                                lambda __th_10:
-                                                                                    (
-                                                                                        lambda __th_11:
-                                                                                            (
-                                                                                                lambda __th_12:
-                                                                                                    (
-                                                                                                        lambda __th_13:
-                                                                                                            (
-                                                                                                                lambda __th_14:
-                                                                                                                    (
-                                                                                                                        lambda __th_15:
-                                                                                                                            (
-                                                                                                                                lambda __th_16:
-                                                                                                                                    (
-                                                                                                                                        lambda __th_17:
-                                                                                                                                            (
-                                                                                                                                                lambda __th_18:
-                                                                                                                                                    (
-                                                                                                                                                        lambda __th_19:
-                                                                                                                                                            (
-                                                                                                                                                                lambda __th_20:
-                                                                                                                                                                    (
-                                                                                                                                                                        lambda __th_21:
-                                                                                                                                                                            (
-                                                                                                                                                                                lambda __th_22:
-                                                                                                                                                                                    (
-                                                                                                                                                                                        lambda __th_23:
-                                                                                                                                                                                            (
-                                                                                                                                                                                                lambda __th_24:
-                                                                                                                                                                                                    (
-                                                                                                                                                                                                        lambda __th_25:
-                                                                                                                                                                                                            (
-                                                                                                                                                                                                                lambda __th_26:
-                                                                                                                                                                                                                    (lambda __th_27: xa_be_wasm_leave(__th_27))(xa_be_wasm_restore_state(sv, mc, __th_26))
-                                                                                                                                                                                                            )(xa_obj_wasm_end(__th_25))
-                                                                                                                                                                                                    )(xa_obj_wasm_rethrow(0, __th_24))
-                                                                                                                                                                                            )(xa_be_wasm_leave(__th_23))
-                                                                                                                                                                                    )(xa_be_wasm_restore_state(sv, mc, __th_22))
-                                                                                                                                                                            )(xa_obj_wasm_catch_all(__th_21))
-                                                                                                                                                                    )(xa_obj_wasm_mem(40, 2, 0, __th_20))
-                                                                                                                                                            )(xa_obj_wasm_i32_const((scr + 8), __th_19))
-                                                                                                                                                    )(xa_obj_wasm_catch(xa_be_wasm_exit_tag(), __th_18))
-                                                                                                                                            )(xa_obj_wasm_end(__th_17))
-                                                                                                                                    )(xa_obj_wasm_i32_const(0, __th_16))
-                                                                                                                            )(xa_obj_wasm_else(__th_15))
-                                                                                                                    )(xa_obj_wasm_op(167, __th_14))
-                                                                                                            )(xa_obj_wasm_op(135, __th_13))
-                                                                                                    )(xa_obj_wasm_i64_const(3, __th_12))
-                                                                                            )(xa_obj_wasm_local_get(0, __th_11))
-                                                                                    )(xa_obj_wasm_if(127, __th_10))
-                                                                            )(xa_obj_wasm_op(80, __th_9))
-                                                                    )(xa_obj_wasm_op(131, __th_8))
-                                                            )(xa_obj_wasm_i64_const(7, __th_7))
-                                                    )(xa_obj_wasm_local_tee(0, __th_6))
-                                            )(xa_be_wasm_acc_append(call_entry, __th_5))
-                                    )(xa_obj_wasm_call(xa_be_wasm_fidx("__wasm_rt_init", mc), __th_4))
-                            )(xa_obj_wasm_try(127, __th_3))
-                    )(xa_be_wasm_save_state(sv, __th_2))
-            )(xa_be_wasm_enter(mc, __th_1))
-    )(None)
+    body = xa_be_wasm_asm(None, call_fn("__wasm_rt_init", mc), xa_be_wasm_acc_append(call_entry), ltee(0), i64(7), op(131), op(80), if_(127), lget(0), i64(3), op(135), op(167), else_(), i32(0), end())
+    dflt = xa_be_wasm_asm(None, i32((scr + 8)), mem(40, 2, 0))
+    a0 = xa_be_wasm_helper_guard(sv, 127, body, dflt, mc)
     if al_truthy(wasi):
         return [
             "_start",
             None,
             None,
             xa_append_fast([126, 127], xa_be_wasm_state_locals()),
-            (
-                lambda __th_1:
-                    (
-                        lambda __th_2:
-                            (
-                                lambda __th_3:
-                                    (
-                                        lambda __th_4:
-                                            (
-                                                lambda __th_5:
-                                                    xa_obj_wasm_end(__th_5)
-                                            )(xa_obj_wasm_call(xa_be_wasm_fidx("wasi_proc_exit", mc), __th_4))
-                                    )(xa_obj_wasm_local_get(1, __th_3))
-                            )(xa_obj_wasm_if(64, __th_2))
-                    )(xa_obj_wasm_local_tee(1, __th_1))
-            )(a0)
+            xa_be_wasm_asm(a0, ltee(1), if_(64), lget(1), call_fn("wasi_proc_exit", mc), end())
         ]
     else:
         return ["main", None, [127], cons(126, xa_be_wasm_state_locals()), a0]
@@ -6610,54 +4822,12 @@ def xa_be_wasm_gen_main(entry, mc):
 # its C ABI low byte (as the native movzbq / ldrb loads do), so dirty upper bits never read as true.
 def xa_be_wasm_ffi_in(ty, mc, acc):
     s = str(ty)
-    if (al_equal(s, "i64") or al_equal(s, "int")):
-        return xa_obj_wasm_call(xa_be_wasm_fidx("rt_ffi_i64_to_val", mc), acc)
-    elif al_equal(s, "u64"):
-        return xa_obj_wasm_call(xa_be_wasm_fidx("rt_ffi_u64_to_val", mc), acc)
-    elif al_equal(s, "i32"):
-        return xa_obj_wasm_call(xa_be_wasm_fidx("rt_ffi_i64_to_val", mc), cons(172, acc))
-    elif (al_equal(s, "u32") or al_equal(s, "c-ptr")):
-        return xa_obj_wasm_call(xa_be_wasm_fidx("rt_ffi_u64_to_val", mc), cons(173, acc))
-    elif al_equal(s, "bool"):
-        __th_1 = acc
-        __th_2 = xa_obj_wasm_i32_const(255, __th_1)
-        __th_3 = cons(113, __th_2)
-        __th_4 = cons(173, __th_3)
-        return xa_obj_wasm_call(xa_be_wasm_fidx("rt_ffi_bool_to_val", mc), __th_4)
-    elif al_equal(s, "f64"):
-        return xa_obj_wasm_call(xa_be_wasm_fidx("rt_ffi_box_f64", mc), acc)
-    elif al_equal(s, "f32"):
-        return xa_obj_wasm_call(xa_be_wasm_fidx("rt_ffi_box_f64", mc), cons(187, acc))
-    elif al_equal(s, "c-str"):
-        return xa_obj_wasm_call(xa_be_wasm_fidx("rt_ffi_cstr_to_val", mc), cons(173, acc))
-    else:
-        raise RuntimeError(("unsupported on wasm32: export-c parameter type " + s))
+    return xa_be_wasm_str_case(s, "i64"("int")(xa_obj_wasm_call(xa_be_wasm_fidx("rt_ffi_i64_to_val", mc), acc)), "u64"(xa_obj_wasm_call(xa_be_wasm_fidx("rt_ffi_u64_to_val", mc), acc)), "i32"(xa_obj_wasm_call(xa_be_wasm_fidx("rt_ffi_i64_to_val", mc), cons(172, acc))), "u32"("c-ptr")(xa_obj_wasm_call(xa_be_wasm_fidx("rt_ffi_u64_to_val", mc), cons(173, acc))), "bool"(xa_be_wasm_asm(acc, i32(255), cons(113), cons(173), call_fn("rt_ffi_bool_to_val", mc))), "f64"(xa_obj_wasm_call(xa_be_wasm_fidx("rt_ffi_box_f64", mc), acc)), "f32"(xa_obj_wasm_call(xa_be_wasm_fidx("rt_ffi_box_f64", mc), cons(187, acc))), "c-str"(xa_obj_wasm_call(xa_be_wasm_fidx("rt_ffi_cstr_to_val", mc), cons(173, acc))), else_(raise_err(("unsupported on wasm32: export-c parameter type " + s))))
 
 # Convert the val on the stack to an FFI result of type ty (wasm valtype), or drop for void.
 def xa_be_wasm_ffi_out(ty, mc, acc):
     s = str(ty)
-    if (al_equal(s, "i64") or al_equal(s, "int")):
-        return xa_obj_wasm_call(xa_be_wasm_fidx("rt_ffi_val_to_i64", mc), acc)
-    elif al_equal(s, "u64"):
-        return xa_obj_wasm_call(xa_be_wasm_fidx("rt_ffi_val_to_u64", mc), acc)
-    elif al_equal(s, "i32"):
-        return cons(167, xa_obj_wasm_call(xa_be_wasm_fidx("rt_ffi_val_to_i32", mc), acc))
-    elif al_equal(s, "u32"):
-        return cons(167, xa_obj_wasm_call(xa_be_wasm_fidx("rt_ffi_val_to_u32", mc), acc))
-    elif al_equal(s, "c-ptr"):
-        return cons(167, xa_obj_wasm_call(xa_be_wasm_fidx("rt_ffi_val_to_u32", mc), acc))
-    elif al_equal(s, "bool"):
-        return cons(167, xa_obj_wasm_call(xa_be_wasm_fidx("rt_ffi_val_to_bool", mc), acc))
-    elif al_equal(s, "f64"):
-        return xa_obj_wasm_call(xa_be_wasm_fidx("rt_ffi_val_to_f64", mc), acc)
-    elif al_equal(s, "f32"):
-        return xa_obj_wasm_call(xa_be_wasm_fidx("rt_ffi_val_to_f32", mc), acc)
-    elif al_equal(s, "void"):
-        return xa_obj_wasm_drop(acc)
-    elif al_equal(s, "c-str"):
-        raise RuntimeError("unsupported on wasm32: export-c returning c-str (moving-heap pointers never cross wasm exports)")
-    else:
-        raise RuntimeError(("unsupported on wasm32: export-c result type " + s))
+    return xa_be_wasm_str_case(s, "i64"("int")(xa_obj_wasm_call(xa_be_wasm_fidx("rt_ffi_val_to_i64", mc), acc)), "u64"(xa_obj_wasm_call(xa_be_wasm_fidx("rt_ffi_val_to_u64", mc), acc)), "i32"(cons(167, xa_obj_wasm_call(xa_be_wasm_fidx("rt_ffi_val_to_i32", mc), acc))), "u32"("c-ptr")(cons(167, xa_obj_wasm_call(xa_be_wasm_fidx("rt_ffi_val_to_u32", mc), acc))), "bool"(cons(167, xa_obj_wasm_call(xa_be_wasm_fidx("rt_ffi_val_to_bool", mc), acc))), "f64"(xa_obj_wasm_call(xa_be_wasm_fidx("rt_ffi_val_to_f64", mc), acc)), "f32"(xa_obj_wasm_call(xa_be_wasm_fidx("rt_ffi_val_to_f32", mc), acc)), "void"(xa_obj_wasm_drop(acc)), "c-str"(raise_err("unsupported on wasm32: export-c returning c-str (moving-heap pointers never cross wasm exports)")), else_(raise_err(("unsupported on wasm32: export-c result type " + s))))
 
 # Zero/sentinel value of an FFI result valtype for error returns.
 def xa_be_wasm_ffi_zero(ty, acc):
@@ -6712,73 +4882,8 @@ def xa_be_wasm_gen_export(d, mc):
                 else xa_be_wasm_conv(xa_be_wasm_info_rvt(info), 126, a)
             )
     )(xa_obj_wasm_call(nth(0, info), xa_be_wasm_push_slots(0, np, fx, None)))
-    a0 = (
-        lambda __th_1:
-            (
-                lambda __th_2:
-                    (
-                        lambda __th_3:
-                            (
-                                lambda __th_4:
-                                    (
-                                        lambda __th_5:
-                                            (
-                                                lambda __th_6:
-                                                    (
-                                                        lambda __th_7:
-                                                            (
-                                                                lambda __th_8:
-                                                                    (
-                                                                        lambda __th_9:
-                                                                            (
-                                                                                lambda __th_10:
-                                                                                    (
-                                                                                        lambda __th_11:
-                                                                                            (
-                                                                                                lambda __th_12:
-                                                                                                    (
-                                                                                                        lambda __th_13:
-                                                                                                            (
-                                                                                                                lambda __th_14:
-                                                                                                                    (
-                                                                                                                        lambda __th_15:
-                                                                                                                            (
-                                                                                                                                lambda __th_16:
-                                                                                                                                    (
-                                                                                                                                        lambda __th_17:
-                                                                                                                                            (
-                                                                                                                                                lambda __th_18:
-                                                                                                                                                    (
-                                                                                                                                                        lambda __th_19:
-                                                                                                                                                            (
-                                                                                                                                                                lambda __th_20:
-                                                                                                                                                                    (
-                                                                                                                                                                        lambda __th_21:
-                                                                                                                                                                            (
-                                                                                                                                                                                lambda __th_22:
-                                                                                                                                                                                    (lambda __th_23: xa_be_wasm_leave(__th_23))(xa_be_wasm_restore_state(sv, mc, __th_22))
-                                                                                                                                                                            )(xa_obj_wasm_end(__th_21))
-                                                                                                                                                                    )(xa_obj_wasm_rethrow(0, __th_20))
-                                                                                                                                                            )(xa_be_wasm_leave(__th_19))
-                                                                                                                                                    )(xa_be_wasm_restore_state(sv, mc, __th_18))
-                                                                                                                                            )(xa_obj_wasm_catch_all(__th_17))
-                                                                                                                                    )(xa_be_wasm_ffi_zero(ret, __th_16))
-                                                                                                                            )(xa_obj_wasm_catch(xa_be_wasm_exit_tag(), __th_15))
-                                                                                                                    )(xa_be_wasm_ffi_out(ret, mc, __th_14))
-                                                                                                            )(xa_be_wasm_acc_append(call, __th_13))
-                                                                                                    )(xa_be_wasm_exp_params(ps, 0, fx, mc, __th_12))
-                                                                                            )(xa_be_wasm_pro(fx, mc, __th_11))
-                                                                                    )(xa_obj_wasm_mem(58, 0, 0, __th_10))
-                                                                            )(xa_obj_wasm_i32_const(0, __th_9))
-                                                                    )(xa_obj_wasm_i32_const(xa_be_wasm_lasterr(), __th_8))
-                                                            )(xa_obj_wasm_mem(54, 2, 0, __th_7))
-                                                    )(xa_obj_wasm_i32_const(0, __th_6))
-                                            )(xa_obj_wasm_i32_const((xa_be_wasm_scratch() + 24), __th_5))
-                                    )(xa_obj_wasm_call(xa_be_wasm_fidx("__wasm_rt_init", mc), __th_4))
-                            )(xa_obj_wasm_try(bt, __th_3))
-                    )(xa_be_wasm_save_state(sv, __th_2))
-            )(xa_be_wasm_enter(mc, __th_1))
-    )(None)
+    body = xa_be_wasm_asm(None, call_fn("__wasm_rt_init", mc), i32((xa_be_wasm_scratch() + 24)), i32(0), mem(54, 2, 0), i32(xa_be_wasm_lasterr()), i32(0), mem(58, 0, 0), xa_be_wasm_pro(fx, mc), xa_be_wasm_exp_params(ps, 0, fx, mc), xa_be_wasm_acc_append(call), xa_be_wasm_ffi_out(ret, mc))
+    a0 = xa_be_wasm_helper_guard(sv, bt, body, xa_be_wasm_ffi_zero(ret, None), mc)
     return [
         csym,
         pvts,
@@ -6798,20 +4903,7 @@ def xa_be_wasm_ffi_pvts(ps, acc):
 # save the state into the six locals from sv, run the reversed fragment body (leaving a bt-typed value) inside try,
 # yield the reversed fragment dflt on the exit tag, and restore the state on every exit.
 def xa_be_wasm_helper_guard(sv, bt, body, dflt, mc):
-    __th_1 = None
-    __th_2 = xa_be_wasm_enter(mc, __th_1)
-    __th_3 = xa_be_wasm_save_state(sv, __th_2)
-    __th_4 = xa_obj_wasm_try(bt, __th_3)
-    __th_5 = xa_be_wasm_acc_append(body, __th_4)
-    __th_6 = xa_obj_wasm_catch(xa_be_wasm_exit_tag(), __th_5)
-    __th_7 = xa_be_wasm_acc_append(dflt, __th_6)
-    __th_8 = xa_obj_wasm_catch_all(__th_7)
-    __th_9 = xa_be_wasm_restore_state(sv, mc, __th_8)
-    __th_10 = xa_be_wasm_leave(__th_9)
-    __th_11 = xa_obj_wasm_rethrow(0, __th_10)
-    __th_12 = xa_obj_wasm_end(__th_11)
-    __th_13 = xa_be_wasm_restore_state(sv, mc, __th_12)
-    return xa_be_wasm_leave(__th_13)
+    return xa_be_wasm_asm(None, xa_be_wasm_enter(mc), xa_be_wasm_save_state(sv), try_(bt), xa_be_wasm_acc_append(body), catch(xa_be_wasm_exit_tag()), xa_be_wasm_acc_append(dflt), catch_all(), xa_be_wasm_restore_state(sv, mc), xa_be_wasm_leave(), rethrow(0), end(), xa_be_wasm_restore_state(sv, mc), xa_be_wasm_leave())
 
 # Generate the host helper exports (allocator, prefixed lifecycle, last error, output capture, exit code, and the
 # alien_wasm_reset recovery call). The helpers that run wasm code follow the export-c activation protocol.
@@ -6825,63 +4917,21 @@ def xa_be_wasm_gen_helpers(mc, lib_pfx):
             [127],
             [127],
             xa_be_wasm_state_locals(),
-            xa_be_wasm_helper_guard(1, 127, (
-                lambda __th_1:
-                    (
-                        lambda __th_2:
-                            (
-                                lambda __th_3:
-                                    (
-                                        lambda __th_4:
-                                            (
-                                                lambda __th_5:
-                                                    xa_obj_wasm_op(167, __th_5)
-                                            )(xa_obj_wasm_call(xa_be_wasm_fidx("rt_wasm_ffi_alloc", mc), __th_4))
-                                    )(xa_obj_wasm_op(173, __th_3))
-                            )(xa_obj_wasm_local_get(0, __th_2))
-                    )(xa_obj_wasm_call(init, __th_1))
-            )(None), xa_obj_wasm_i32_const(0, None), mc)
+            xa_be_wasm_helper_guard(1, 127, xa_be_wasm_asm(None, call(init), lget(0), op(173), call_fn("rt_wasm_ffi_alloc", mc), op(167)), xa_obj_wasm_i32_const(0, None), mc)
         ],
         [
             "alien_wasm_free",
             [127, 127],
             None,
             xa_be_wasm_state_locals(),
-            xa_be_wasm_helper_guard(2, 64, (
-                lambda __th_1:
-                    (
-                        lambda __th_2:
-                            (
-                                lambda __th_3:
-                                    (
-                                        lambda __th_4:
-                                            (
-                                                lambda __th_5:
-                                                    (
-                                                        lambda __th_6:
-                                                            xa_obj_wasm_call(xa_be_wasm_fidx("rt_wasm_ffi_free", mc), __th_6)
-                                                    )(xa_obj_wasm_op(173, __th_5))
-                                            )(xa_obj_wasm_local_get(1, __th_4))
-                                    )(xa_obj_wasm_op(173, __th_3))
-                            )(xa_obj_wasm_local_get(0, __th_2))
-                    )(xa_obj_wasm_call(init, __th_1))
-            )(None), None, mc)
+            xa_be_wasm_helper_guard(2, 64, xa_be_wasm_asm(None, call(init), lget(0), op(173), lget(1), op(173), call_fn("rt_wasm_ffi_free", mc)), None, mc)
         ],
         [
             "alien_wasm_reset",
             None,
             None,
             None,
-            (
-                lambda __th_1:
-                    (
-                        lambda __th_2:
-                            (
-                                lambda __th_3:
-                                    xa_obj_wasm_call(xa_be_wasm_fidx("rt_wasm_reset_state", mc), __th_3)
-                            )(xa_obj_wasm_global_set(xa_be_wasm_g_imp_rec(), __th_2))
-                    )(xa_obj_wasm_i64_const(0, __th_1))
-            )(None)
+            xa_be_wasm_asm(None, i64(0), gset(xa_be_wasm_g_imp_rec()), call_fn("rt_wasm_reset_state", mc))
         ],
         [(pfx + "alien_abi_version"), None, [127], None, xa_obj_wasm_i32_const(1, None)],
         [
@@ -6889,25 +4939,7 @@ def xa_be_wasm_gen_helpers(mc, lib_pfx):
             None,
             [127],
             None,
-            (
-                lambda __th_1:
-                    (
-                        lambda __th_2:
-                            (
-                                lambda __th_3:
-                                    (
-                                        lambda __th_4:
-                                            (
-                                                lambda __th_5:
-                                                    (
-                                                        lambda __th_6:
-                                                            (lambda __th_7: xa_obj_wasm_end(__th_7))(xa_obj_wasm_i32_const(0, __th_6))
-                                                    )(xa_obj_wasm_else(__th_5))
-                                            )(xa_obj_wasm_i32_const(xa_be_wasm_lasterr(), __th_4))
-                                    )(xa_obj_wasm_if(127, __th_3))
-                            )(xa_obj_wasm_mem(45, 0, 0, __th_2))
-                    )(xa_obj_wasm_i32_const(xa_be_wasm_lasterr(), __th_1))
-            )(None)
+            xa_be_wasm_asm(None, i32(xa_be_wasm_lasterr()), mem(45, 0, 0), if_(127), i32(xa_be_wasm_lasterr()), else_(), i32(0), end())
         ],
         [
             "alien_wasm_gc_stress",
@@ -6925,19 +4957,7 @@ def xa_be_wasm_gen_helpers(mc, lib_pfx):
         ],
         ["alien_out_ptr", None, [127], None, xa_obj_wasm_i32_const(xa_be_wasm_outbuf(), None)],
         ["alien_out_len", None, [127], None, xa_obj_wasm_mem(40, 2, 0, xa_obj_wasm_i32_const(scr, None))],
-        [
-            "alien_out_reset",
-            None,
-            None,
-            None,
-            (
-                lambda __th_1:
-                    (
-                        lambda __th_2:
-                            (lambda __th_3: xa_obj_wasm_mem(54, 2, 0, __th_3))(xa_obj_wasm_i32_const(0, __th_2))
-                    )(xa_obj_wasm_i32_const(scr, __th_1))
-            )(None)
-        ],
+        ["alien_out_reset", None, None, None, xa_be_wasm_asm(None, i32(scr), i32(0), mem(54, 2, 0))],
         [
             "alien_exit_code",
             None,
@@ -6950,10 +4970,7 @@ def xa_be_wasm_gen_helpers(mc, lib_pfx):
             None,
             [127],
             xa_be_wasm_state_locals(),
-            xa_be_wasm_helper_guard(0, 127, (
-                lambda __th_1:
-                    (lambda __th_2: xa_obj_wasm_i32_const(0, __th_2))(xa_obj_wasm_call(init, __th_1))
-            )(None), xa_obj_wasm_i32_const(-1, None), mc)
+            xa_be_wasm_helper_guard(0, 127, xa_be_wasm_asm(None, call(init), i32(0)), xa_obj_wasm_i32_const(-1, None), mc)
         ],
         [(pfx + "alien_lib_thread_detach"), None, [127], None, xa_obj_wasm_i32_const(0, None)],
         [(pfx + "alien_lib_shutdown"), None, [127], None, xa_obj_wasm_i32_const(0, None)]

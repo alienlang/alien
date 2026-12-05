@@ -335,6 +335,12 @@ def acr_supervisor__sup_check_strategy(strategy: str) -> str:
     else:
         raise RuntimeError(("supervisor: unsupported strategy: " + str(strategy)))
 
+# Build a typed parent notice as cons cells, preserving the wire order without a runtime builder.
+# macro
+def acr_supervisor__sup_send_notice(parent, tag, *fields):
+    cells = (lambda loop, xs, acc: (acc if (xs is None) else loop(loop, tail(xs), [sym("cons"), head(xs), acc])))
+    return [sym("send"), parent, [sym("cons"), tag, cells(cells, reverse(fields), None)]]
+
 # Main supervisor event loop supporting one-for-one, one-for-all, rest-for-one, and sliding restart intensity.
 # Parent notices are consed so every element checks against the typed SupNotice handle protocol.
 # local
@@ -343,7 +349,7 @@ def acr_supervisor__sup_loop[I, R](parent: Pid[AcrSupervisor__SupNotice], strate
     msg = recv()
     if al_eq(msg, sym("stop")):
         acr_supervisor__sup_kill_all(reverse(children))
-        send(parent, cons(sym("sup-stopped"), cons(self(), None)))
+        acr_supervisor__sup_send_notice(parent, sym("sup-stopped"), self())
         return sym("stopped")
     elif (not pairp(msg)):
         return acr_supervisor__sup_loop(parent, strategy, children, restart_ts, max_restarts, window_ns)
@@ -372,7 +378,7 @@ def acr_supervisor__sup_loop[I, R](parent: Pid[AcrSupervisor__SupNotice], strate
                     child_pid = al_at(entry, 0)
                     cid = al_at(entry, 1)
                     if al_eq(reason, sym("normal")):
-                        send(parent, cons(sym("child-done"), cons(cid, cons(child_pid, None))))
+                        acr_supervisor__sup_send_notice(parent, sym("child-done"), cid, child_pid)
                         return acr_supervisor__sup_loop(parent, strategy, acr_supervisor__sup_rev_append(prefix_rev, suffix), restart_ts, max_restarts, window_ns)
                     else:
                         now = sys_time_ns()
@@ -380,61 +386,25 @@ def acr_supervisor__sup_loop[I, R](parent: Pid[AcrSupervisor__SupNotice], strate
                         recent_count = al_len(recent)
                         if (recent_count > max_restarts):
                             acr_supervisor__sup_kill_all(acr_supervisor__sup_rev_append(suffix, prefix_rev))
-                            send(
-                                parent,
-                                cons(sym("sup-max-restarts"), cons(cid, cons(child_pid, cons(al_wrap((recent_count - 1)), None))))
-                            )
+                            acr_supervisor__sup_send_notice(parent, sym("sup-max-restarts"), cid, child_pid, al_wrap((recent_count - 1)))
                             return sym("max-restarts")
-                        elif al_eq(strategy, sym("one-for-all")):
-                            _kill = acr_supervisor__sup_kill_all(acr_supervisor__sup_rev_append(suffix, prefix_rev))
-                            next_children = acr_supervisor__sup_respawn_all(children, None)
-                            send(
-                                parent,
-                                cons(
-                                    sym("children-restarted"),
-                                    cons(
-                                        strategy,
-                                        cons(
-                                            cid,
-                                            cons(
-                                                child_pid,
-                                                cons(acr_supervisor__sup_child_summary(next_children, None), cons(recent_count, None))
-                                            )
-                                        )
-                                    )
-                                )
+                        elif (al_eq(strategy, sym("one-for-all")) or al_eq(strategy, sym("rest-for-one"))):
+                            whole_p = al_eq(strategy, sym("one-for-all"))
+                            victims = (acr_supervisor__sup_rev_append(suffix, prefix_rev) if al_truthy(whole_p) else reverse(suffix))
+                            _kill = acr_supervisor__sup_kill_all(victims)
+                            next_children = (
+                                acr_supervisor__sup_respawn_all(children, None)
+                                if al_truthy(whole_p)
+                                else acr_supervisor__sup_rev_append(prefix_rev, acr_supervisor__sup_respawn_all(cons(entry, suffix), None))
                             )
-                            return acr_supervisor__sup_loop(parent, strategy, next_children, recent, max_restarts, window_ns)
-                        elif al_eq(strategy, sym("rest-for-one")):
-                            _kill = acr_supervisor__sup_kill_all(reverse(suffix))
-                            restarted = acr_supervisor__sup_respawn_all(cons(entry, suffix), None)
-                            next_children = acr_supervisor__sup_rev_append(prefix_rev, restarted)
-                            send(
-                                parent,
-                                cons(
-                                    sym("children-restarted"),
-                                    cons(
-                                        strategy,
-                                        cons(
-                                            cid,
-                                            cons(
-                                                child_pid,
-                                                cons(acr_supervisor__sup_child_summary(next_children, None), cons(recent_count, None))
-                                            )
-                                        )
-                                    )
-                                )
-                            )
+                            acr_supervisor__sup_send_notice(parent, sym("children-restarted"), strategy, cid, child_pid, acr_supervisor__sup_child_summary(next_children, None), recent_count)
                             return acr_supervisor__sup_loop(parent, strategy, next_children, recent, max_restarts, window_ns)
                         else:
                             spec = al_at(entry, 2)
                             new_pid = acr_supervisor__sup_spawn_child(spec)
                             new_entry = [new_pid, cid, spec]
                             next_children = acr_supervisor__sup_rev_append(prefix_rev, cons(new_entry, suffix))
-                            send(
-                                parent,
-                                cons(sym("child-restarted"), cons(cid, cons(child_pid, cons(new_pid, cons(recent_count, None)))))
-                            )
+                            acr_supervisor__sup_send_notice(parent, sym("child-restarted"), cid, child_pid, new_pid, recent_count)
                             return acr_supervisor__sup_loop(parent, strategy, next_children, recent, max_restarts, window_ns)
         elif (al_eq(tag, sym("which-children")) and pairp(rest1)):
             reply_to = head(rest1)
@@ -447,7 +417,7 @@ def acr_supervisor__sup_loop[I, R](parent: Pid[AcrSupervisor__SupNotice], strate
             if al_truthy(pidp(reply_to)):
                 send(reply_to, [sym("sup-stopped"), self()])
             else:
-                send(parent, cons(sym("sup-stopped"), cons(self(), None)))
+                acr_supervisor__sup_send_notice(parent, sym("sup-stopped"), self())
             return sym("stopped")
         else:
             return acr_supervisor__sup_loop(parent, strategy, children, restart_ts, max_restarts, window_ns)
@@ -461,10 +431,7 @@ def acr_supervisor__sup_entry[I, R](parent: Pid[AcrSupervisor__SupNotice], strat
     win_sec = (1 if (max_seconds < 1) else (1000000000 if (max_seconds > 1000000000) else max_seconds))
     window_ns = al_wrap((win_sec * 1000000000))
     children = acr_supervisor__sup_spawn_all(child_specs, None)
-    send(
-        parent,
-        cons(sym("sup-ready"), cons(self(), cons(acr_supervisor__sup_child_summary(children, None), None)))
-    )
+    acr_supervisor__sup_send_notice(parent, sym("sup-ready"), self(), acr_supervisor__sup_child_summary(children, None))
     return acr_supervisor__sup_loop(parent, strategy, children, None, max_restarts, window_ns)
 
 # Spawn the supervisor actor itself, which owns starting and restarting the given specs.

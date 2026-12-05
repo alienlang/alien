@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 62 fns, 3 structs | 46 effectful]
+% [Alien pure view (erlang) | 61 fns, 3 structs | 45 effectful]
 % effects: spawn=4
 -module(acr_cluster).
 -export([demonitor_2/1, cluster_start/2, cluster_reg_pid/1, cluster_connect/5, cluster_register/3, cluster_whereis/2, cluster_unregister/2, cluster_nodes/1, cluster_stop/1, cluster_tls_listen/4, cluster_tls_port/1, cluster_tls_stop/1, cluster_tls_connect_pinned/4, cluster_tls_send/3, cluster_tls_close/1]).
@@ -152,36 +152,20 @@ broadcast_peers_loop(Ks, Peers, Msg) ->
 broadcast_peers(Peers, Msg) ->
     broadcast_peers_loop(maps:keys(Peers), Peers, Msg).
 
-%% Demonitor every remote monitor ref stored in a string->ref map.
+%% Retire monitor refs at shutdown, regardless of whether the index uses names or node IDs.
 % local
 % !caps: !actors
-% -spec demonitor_str_refs(list(string()), #{string() => integer()}) -> boolean().
-demonitor_str_refs(Ks, M) ->
-    case (Ks =:= nil orelse Ks =:= []) of
+% -spec demonitor_map_refs(list(K), #{K => integer()}) -> boolean().
+demonitor_map_refs(Keys, Refs) ->
+    case (Keys =:= nil orelse Keys =:= []) of
         true -> true;
         false ->
-            K = al_car(Ks),
-            case maps:is_key(K, M) of
-                true -> erlang:demonitor(maps:get(K, M, nil));
+            Key = al_car(Keys),
+            case maps:is_key(Key, Refs) of
+                true -> erlang:demonitor(maps:get(Key, Refs, nil));
                 false -> nil
             end,
-            demonitor_str_refs(al_cdr(Ks), M)
-    end.
-
-%% Demonitor every remote monitor ref stored in an i64->ref map.
-% local
-% !caps: !actors
-% -spec demonitor_i64_refs(list(integer()), #{integer() => integer()}) -> boolean().
-demonitor_i64_refs(Ks, M) ->
-    case (Ks =:= nil orelse Ks =:= []) of
-        true -> true;
-        false ->
-            K = al_car(Ks),
-            case maps:is_key(K, M) of
-                true -> erlang:demonitor(maps:get(K, M, nil));
-                false -> nil
-            end,
-            demonitor_i64_refs(al_cdr(Ks), M)
+            demonitor_map_refs(al_cdr(Keys), Refs)
     end.
 
 %% Pre-listen PIDs use node 0 as a local alias, but exit notices use the current node ID.
@@ -538,8 +522,8 @@ reg_loop(MyNid, MyPort, State, Peers, PeerRmons, NodeRmons, Pending) ->
                                                     NodeRmons1,
                                                     Pending
                                                 );
-                                                ['cmd-stop', ReplyTo_4] when is_pid(ReplyTo_4) -> demonitor_str_refs(maps:keys(al_at(State, 2)), al_at(State, 2)),
-                                                demonitor_i64_refs(maps:keys(NodeRmons), NodeRmons),
+                                                ['cmd-stop', ReplyTo_4] when is_pid(ReplyTo_4) -> demonitor_map_refs(maps:keys(al_at(State, 2)), al_at(State, 2)),
+                                                demonitor_map_refs(maps:keys(NodeRmons), NodeRmons),
                                                 reg_send(ReplyTo_4, [stopped, true]),
                                                 stopped;
                                                 _ -> reg_loop(MyNid, MyPort, State, Peers, PeerRmons, NodeRmons, Pending)
@@ -614,8 +598,8 @@ reg_loop(MyNid, MyPort, State, Peers, PeerRmons, NodeRmons, Pending) ->
                                             NodeRmons1_1,
                                             Pending
                                         );
-                                        ['cmd-stop', ReplyTo_5] when is_pid(ReplyTo_5) -> demonitor_str_refs(maps:keys(al_at(State, 2)), al_at(State, 2)),
-                                        demonitor_i64_refs(maps:keys(NodeRmons), NodeRmons),
+                                        ['cmd-stop', ReplyTo_5] when is_pid(ReplyTo_5) -> demonitor_map_refs(maps:keys(al_at(State, 2)), al_at(State, 2)),
+                                        demonitor_map_refs(maps:keys(NodeRmons), NodeRmons),
                                         reg_send(ReplyTo_5, [stopped, true]),
                                         stopped;
                                         _ -> reg_loop(MyNid, MyPort, State, Peers, PeerRmons, NodeRmons, Pending)
@@ -716,8 +700,8 @@ reg_loop(MyNid, MyPort, State, Peers, PeerRmons, NodeRmons, Pending) ->
                                             NodeRmons1_2,
                                             Pending
                                         );
-                                        ['cmd-stop', ReplyTo_6] when is_pid(ReplyTo_6) -> demonitor_str_refs(maps:keys(al_at(State, 2)), al_at(State, 2)),
-                                        demonitor_i64_refs(maps:keys(NodeRmons), NodeRmons),
+                                        ['cmd-stop', ReplyTo_6] when is_pid(ReplyTo_6) -> demonitor_map_refs(maps:keys(al_at(State, 2)), al_at(State, 2)),
+                                        demonitor_map_refs(maps:keys(NodeRmons), NodeRmons),
                                         reg_send(ReplyTo_6, [stopped, true]),
                                         stopped;
                                         _ -> reg_loop(MyNid, MyPort, State, Peers, PeerRmons, NodeRmons, Pending)
@@ -792,8 +776,8 @@ reg_loop(MyNid, MyPort, State, Peers, PeerRmons, NodeRmons, Pending) ->
                                     NodeRmons1_3,
                                     Pending
                                 );
-                                ['cmd-stop', ReplyTo_7] when is_pid(ReplyTo_7) -> demonitor_str_refs(maps:keys(al_at(State, 2)), al_at(State, 2)),
-                                demonitor_i64_refs(maps:keys(NodeRmons), NodeRmons),
+                                ['cmd-stop', ReplyTo_7] when is_pid(ReplyTo_7) -> demonitor_map_refs(maps:keys(al_at(State, 2)), al_at(State, 2)),
+                                demonitor_map_refs(maps:keys(NodeRmons), NodeRmons),
                                 reg_send(ReplyTo_7, [stopped, true]),
                                 stopped;
                                 _ -> reg_loop(MyNid, MyPort, State, Peers, PeerRmons, NodeRmons, Pending)
@@ -917,8 +901,8 @@ reg_loop(MyNid, MyPort, State, Peers, PeerRmons, NodeRmons, Pending) ->
                                             NodeRmons1_4,
                                             Pending
                                         );
-                                        ['cmd-stop', ReplyTo_8] when is_pid(ReplyTo_8) -> demonitor_str_refs(maps:keys(al_at(State, 2)), al_at(State, 2)),
-                                        demonitor_i64_refs(maps:keys(NodeRmons), NodeRmons),
+                                        ['cmd-stop', ReplyTo_8] when is_pid(ReplyTo_8) -> demonitor_map_refs(maps:keys(al_at(State, 2)), al_at(State, 2)),
+                                        demonitor_map_refs(maps:keys(NodeRmons), NodeRmons),
                                         reg_send(ReplyTo_8, [stopped, true]),
                                         stopped;
                                         _ -> reg_loop(MyNid, MyPort, State, Peers, PeerRmons, NodeRmons, Pending)
@@ -993,8 +977,8 @@ reg_loop(MyNid, MyPort, State, Peers, PeerRmons, NodeRmons, Pending) ->
                                     NodeRmons1_5,
                                     Pending
                                 );
-                                ['cmd-stop', ReplyTo_9] when is_pid(ReplyTo_9) -> demonitor_str_refs(maps:keys(al_at(State, 2)), al_at(State, 2)),
-                                demonitor_i64_refs(maps:keys(NodeRmons), NodeRmons),
+                                ['cmd-stop', ReplyTo_9] when is_pid(ReplyTo_9) -> demonitor_map_refs(maps:keys(al_at(State, 2)), al_at(State, 2)),
+                                demonitor_map_refs(maps:keys(NodeRmons), NodeRmons),
                                 reg_send(ReplyTo_9, [stopped, true]),
                                 stopped;
                                 _ -> reg_loop(MyNid, MyPort, State, Peers, PeerRmons, NodeRmons, Pending)
@@ -1095,8 +1079,8 @@ reg_loop(MyNid, MyPort, State, Peers, PeerRmons, NodeRmons, Pending) ->
                                     NodeRmons1_6,
                                     Pending
                                 );
-                                ['cmd-stop', ReplyTo_10] when is_pid(ReplyTo_10) -> demonitor_str_refs(maps:keys(al_at(State, 2)), al_at(State, 2)),
-                                demonitor_i64_refs(maps:keys(NodeRmons), NodeRmons),
+                                ['cmd-stop', ReplyTo_10] when is_pid(ReplyTo_10) -> demonitor_map_refs(maps:keys(al_at(State, 2)), al_at(State, 2)),
+                                demonitor_map_refs(maps:keys(NodeRmons), NodeRmons),
                                 reg_send(ReplyTo_10, [stopped, true]),
                                 stopped;
                                 _ -> reg_loop(MyNid, MyPort, State, Peers, PeerRmons, NodeRmons, Pending)
@@ -1171,8 +1155,8 @@ reg_loop(MyNid, MyPort, State, Peers, PeerRmons, NodeRmons, Pending) ->
                             NodeRmons1_7,
                             Pending
                         );
-                        ['cmd-stop', ReplyTo_11] when is_pid(ReplyTo_11) -> demonitor_str_refs(maps:keys(al_at(State, 2)), al_at(State, 2)),
-                        demonitor_i64_refs(maps:keys(NodeRmons), NodeRmons),
+                        ['cmd-stop', ReplyTo_11] when is_pid(ReplyTo_11) -> demonitor_map_refs(maps:keys(al_at(State, 2)), al_at(State, 2)),
+                        demonitor_map_refs(maps:keys(NodeRmons), NodeRmons),
                         reg_send(ReplyTo_11, [stopped, true]),
                         stopped;
                         _ -> reg_loop(MyNid, MyPort, State, Peers, PeerRmons, NodeRmons, Pending)
@@ -1317,8 +1301,8 @@ reg_loop(MyNid, MyPort, State, Peers, PeerRmons, NodeRmons, Pending) ->
                                             NodeRmons1_8,
                                             Pending
                                         );
-                                        ['cmd-stop', ReplyTo_12] when is_pid(ReplyTo_12) -> demonitor_str_refs(maps:keys(al_at(State, 2)), al_at(State, 2)),
-                                        demonitor_i64_refs(maps:keys(NodeRmons), NodeRmons),
+                                        ['cmd-stop', ReplyTo_12] when is_pid(ReplyTo_12) -> demonitor_map_refs(maps:keys(al_at(State, 2)), al_at(State, 2)),
+                                        demonitor_map_refs(maps:keys(NodeRmons), NodeRmons),
                                         reg_send(ReplyTo_12, [stopped, true]),
                                         stopped;
                                         _ -> reg_loop(MyNid, MyPort, State, Peers, PeerRmons, NodeRmons, Pending)
@@ -1393,8 +1377,8 @@ reg_loop(MyNid, MyPort, State, Peers, PeerRmons, NodeRmons, Pending) ->
                                     NodeRmons1_9,
                                     Pending
                                 );
-                                ['cmd-stop', ReplyTo_13] when is_pid(ReplyTo_13) -> demonitor_str_refs(maps:keys(al_at(State, 2)), al_at(State, 2)),
-                                demonitor_i64_refs(maps:keys(NodeRmons), NodeRmons),
+                                ['cmd-stop', ReplyTo_13] when is_pid(ReplyTo_13) -> demonitor_map_refs(maps:keys(al_at(State, 2)), al_at(State, 2)),
+                                demonitor_map_refs(maps:keys(NodeRmons), NodeRmons),
                                 reg_send(ReplyTo_13, [stopped, true]),
                                 stopped;
                                 _ -> reg_loop(MyNid, MyPort, State, Peers, PeerRmons, NodeRmons, Pending)
@@ -1495,8 +1479,8 @@ reg_loop(MyNid, MyPort, State, Peers, PeerRmons, NodeRmons, Pending) ->
                                     NodeRmons1_10,
                                     Pending
                                 );
-                                ['cmd-stop', ReplyTo_14] when is_pid(ReplyTo_14) -> demonitor_str_refs(maps:keys(al_at(State, 2)), al_at(State, 2)),
-                                demonitor_i64_refs(maps:keys(NodeRmons), NodeRmons),
+                                ['cmd-stop', ReplyTo_14] when is_pid(ReplyTo_14) -> demonitor_map_refs(maps:keys(al_at(State, 2)), al_at(State, 2)),
+                                demonitor_map_refs(maps:keys(NodeRmons), NodeRmons),
                                 reg_send(ReplyTo_14, [stopped, true]),
                                 stopped;
                                 _ -> reg_loop(MyNid, MyPort, State, Peers, PeerRmons, NodeRmons, Pending)
@@ -1571,8 +1555,8 @@ reg_loop(MyNid, MyPort, State, Peers, PeerRmons, NodeRmons, Pending) ->
                             NodeRmons1_11,
                             Pending
                         );
-                        ['cmd-stop', ReplyTo_15] when is_pid(ReplyTo_15) -> demonitor_str_refs(maps:keys(al_at(State, 2)), al_at(State, 2)),
-                        demonitor_i64_refs(maps:keys(NodeRmons), NodeRmons),
+                        ['cmd-stop', ReplyTo_15] when is_pid(ReplyTo_15) -> demonitor_map_refs(maps:keys(al_at(State, 2)), al_at(State, 2)),
+                        demonitor_map_refs(maps:keys(NodeRmons), NodeRmons),
                         reg_send(ReplyTo_15, [stopped, true]),
                         stopped;
                         _ -> reg_loop(MyNid, MyPort, State, Peers, PeerRmons, NodeRmons, Pending)
@@ -1696,8 +1680,8 @@ reg_loop(MyNid, MyPort, State, Peers, PeerRmons, NodeRmons, Pending) ->
                                     NodeRmons1_12,
                                     Pending
                                 );
-                                ['cmd-stop', ReplyTo_16] when is_pid(ReplyTo_16) -> demonitor_str_refs(maps:keys(al_at(State, 2)), al_at(State, 2)),
-                                demonitor_i64_refs(maps:keys(NodeRmons), NodeRmons),
+                                ['cmd-stop', ReplyTo_16] when is_pid(ReplyTo_16) -> demonitor_map_refs(maps:keys(al_at(State, 2)), al_at(State, 2)),
+                                demonitor_map_refs(maps:keys(NodeRmons), NodeRmons),
                                 reg_send(ReplyTo_16, [stopped, true]),
                                 stopped;
                                 _ -> reg_loop(MyNid, MyPort, State, Peers, PeerRmons, NodeRmons, Pending)
@@ -1772,8 +1756,8 @@ reg_loop(MyNid, MyPort, State, Peers, PeerRmons, NodeRmons, Pending) ->
                             NodeRmons1_13,
                             Pending
                         );
-                        ['cmd-stop', ReplyTo_17] when is_pid(ReplyTo_17) -> demonitor_str_refs(maps:keys(al_at(State, 2)), al_at(State, 2)),
-                        demonitor_i64_refs(maps:keys(NodeRmons), NodeRmons),
+                        ['cmd-stop', ReplyTo_17] when is_pid(ReplyTo_17) -> demonitor_map_refs(maps:keys(al_at(State, 2)), al_at(State, 2)),
+                        demonitor_map_refs(maps:keys(NodeRmons), NodeRmons),
                         reg_send(ReplyTo_17, [stopped, true]),
                         stopped;
                         _ -> reg_loop(MyNid, MyPort, State, Peers, PeerRmons, NodeRmons, Pending)
@@ -1874,8 +1858,8 @@ reg_loop(MyNid, MyPort, State, Peers, PeerRmons, NodeRmons, Pending) ->
                             NodeRmons1_14,
                             Pending
                         );
-                        ['cmd-stop', ReplyTo_18] when is_pid(ReplyTo_18) -> demonitor_str_refs(maps:keys(al_at(State, 2)), al_at(State, 2)),
-                        demonitor_i64_refs(maps:keys(NodeRmons), NodeRmons),
+                        ['cmd-stop', ReplyTo_18] when is_pid(ReplyTo_18) -> demonitor_map_refs(maps:keys(al_at(State, 2)), al_at(State, 2)),
+                        demonitor_map_refs(maps:keys(NodeRmons), NodeRmons),
                         reg_send(ReplyTo_18, [stopped, true]),
                         stopped;
                         _ -> reg_loop(MyNid, MyPort, State, Peers, PeerRmons, NodeRmons, Pending)
@@ -1950,8 +1934,8 @@ reg_loop(MyNid, MyPort, State, Peers, PeerRmons, NodeRmons, Pending) ->
                     NodeRmons1_15,
                     Pending
                 );
-                ['cmd-stop', ReplyTo_19] when is_pid(ReplyTo_19) -> demonitor_str_refs(maps:keys(al_at(State, 2)), al_at(State, 2)),
-                demonitor_i64_refs(maps:keys(NodeRmons), NodeRmons),
+                ['cmd-stop', ReplyTo_19] when is_pid(ReplyTo_19) -> demonitor_map_refs(maps:keys(al_at(State, 2)), al_at(State, 2)),
+                demonitor_map_refs(maps:keys(NodeRmons), NodeRmons),
                 reg_send(ReplyTo_19, [stopped, true]),
                 stopped;
                 _ -> reg_loop(MyNid, MyPort, State, Peers, PeerRmons, NodeRmons, Pending)
@@ -2108,8 +2092,8 @@ reg_loop(MyNid, MyPort, State, Peers, PeerRmons, NodeRmons, Pending) ->
                                             NodeRmons1_16,
                                             Pending
                                         );
-                                        ['cmd-stop', ReplyTo_20] when is_pid(ReplyTo_20) -> demonitor_str_refs(maps:keys(al_at(State, 2)), al_at(State, 2)),
-                                        demonitor_i64_refs(maps:keys(NodeRmons), NodeRmons),
+                                        ['cmd-stop', ReplyTo_20] when is_pid(ReplyTo_20) -> demonitor_map_refs(maps:keys(al_at(State, 2)), al_at(State, 2)),
+                                        demonitor_map_refs(maps:keys(NodeRmons), NodeRmons),
                                         reg_send(ReplyTo_20, [stopped, true]),
                                         stopped;
                                         _ -> reg_loop(MyNid, MyPort, State, Peers, PeerRmons, NodeRmons, Pending)
@@ -2184,8 +2168,8 @@ reg_loop(MyNid, MyPort, State, Peers, PeerRmons, NodeRmons, Pending) ->
                                     NodeRmons1_17,
                                     Pending
                                 );
-                                ['cmd-stop', ReplyTo_21] when is_pid(ReplyTo_21) -> demonitor_str_refs(maps:keys(al_at(State, 2)), al_at(State, 2)),
-                                demonitor_i64_refs(maps:keys(NodeRmons), NodeRmons),
+                                ['cmd-stop', ReplyTo_21] when is_pid(ReplyTo_21) -> demonitor_map_refs(maps:keys(al_at(State, 2)), al_at(State, 2)),
+                                demonitor_map_refs(maps:keys(NodeRmons), NodeRmons),
                                 reg_send(ReplyTo_21, [stopped, true]),
                                 stopped;
                                 _ -> reg_loop(MyNid, MyPort, State, Peers, PeerRmons, NodeRmons, Pending)
@@ -2286,8 +2270,8 @@ reg_loop(MyNid, MyPort, State, Peers, PeerRmons, NodeRmons, Pending) ->
                                     NodeRmons1_18,
                                     Pending
                                 );
-                                ['cmd-stop', ReplyTo_22] when is_pid(ReplyTo_22) -> demonitor_str_refs(maps:keys(al_at(State, 2)), al_at(State, 2)),
-                                demonitor_i64_refs(maps:keys(NodeRmons), NodeRmons),
+                                ['cmd-stop', ReplyTo_22] when is_pid(ReplyTo_22) -> demonitor_map_refs(maps:keys(al_at(State, 2)), al_at(State, 2)),
+                                demonitor_map_refs(maps:keys(NodeRmons), NodeRmons),
                                 reg_send(ReplyTo_22, [stopped, true]),
                                 stopped;
                                 _ -> reg_loop(MyNid, MyPort, State, Peers, PeerRmons, NodeRmons, Pending)
@@ -2362,8 +2346,8 @@ reg_loop(MyNid, MyPort, State, Peers, PeerRmons, NodeRmons, Pending) ->
                             NodeRmons1_19,
                             Pending
                         );
-                        ['cmd-stop', ReplyTo_23] when is_pid(ReplyTo_23) -> demonitor_str_refs(maps:keys(al_at(State, 2)), al_at(State, 2)),
-                        demonitor_i64_refs(maps:keys(NodeRmons), NodeRmons),
+                        ['cmd-stop', ReplyTo_23] when is_pid(ReplyTo_23) -> demonitor_map_refs(maps:keys(al_at(State, 2)), al_at(State, 2)),
+                        demonitor_map_refs(maps:keys(NodeRmons), NodeRmons),
                         reg_send(ReplyTo_23, [stopped, true]),
                         stopped;
                         _ -> reg_loop(MyNid, MyPort, State, Peers, PeerRmons, NodeRmons, Pending)
@@ -2487,8 +2471,8 @@ reg_loop(MyNid, MyPort, State, Peers, PeerRmons, NodeRmons, Pending) ->
                                     NodeRmons1_20,
                                     Pending
                                 );
-                                ['cmd-stop', ReplyTo_24] when is_pid(ReplyTo_24) -> demonitor_str_refs(maps:keys(al_at(State, 2)), al_at(State, 2)),
-                                demonitor_i64_refs(maps:keys(NodeRmons), NodeRmons),
+                                ['cmd-stop', ReplyTo_24] when is_pid(ReplyTo_24) -> demonitor_map_refs(maps:keys(al_at(State, 2)), al_at(State, 2)),
+                                demonitor_map_refs(maps:keys(NodeRmons), NodeRmons),
                                 reg_send(ReplyTo_24, [stopped, true]),
                                 stopped;
                                 _ -> reg_loop(MyNid, MyPort, State, Peers, PeerRmons, NodeRmons, Pending)
@@ -2563,8 +2547,8 @@ reg_loop(MyNid, MyPort, State, Peers, PeerRmons, NodeRmons, Pending) ->
                             NodeRmons1_21,
                             Pending
                         );
-                        ['cmd-stop', ReplyTo_25] when is_pid(ReplyTo_25) -> demonitor_str_refs(maps:keys(al_at(State, 2)), al_at(State, 2)),
-                        demonitor_i64_refs(maps:keys(NodeRmons), NodeRmons),
+                        ['cmd-stop', ReplyTo_25] when is_pid(ReplyTo_25) -> demonitor_map_refs(maps:keys(al_at(State, 2)), al_at(State, 2)),
+                        demonitor_map_refs(maps:keys(NodeRmons), NodeRmons),
                         reg_send(ReplyTo_25, [stopped, true]),
                         stopped;
                         _ -> reg_loop(MyNid, MyPort, State, Peers, PeerRmons, NodeRmons, Pending)
@@ -2665,8 +2649,8 @@ reg_loop(MyNid, MyPort, State, Peers, PeerRmons, NodeRmons, Pending) ->
                             NodeRmons1_22,
                             Pending
                         );
-                        ['cmd-stop', ReplyTo_26] when is_pid(ReplyTo_26) -> demonitor_str_refs(maps:keys(al_at(State, 2)), al_at(State, 2)),
-                        demonitor_i64_refs(maps:keys(NodeRmons), NodeRmons),
+                        ['cmd-stop', ReplyTo_26] when is_pid(ReplyTo_26) -> demonitor_map_refs(maps:keys(al_at(State, 2)), al_at(State, 2)),
+                        demonitor_map_refs(maps:keys(NodeRmons), NodeRmons),
                         reg_send(ReplyTo_26, [stopped, true]),
                         stopped;
                         _ -> reg_loop(MyNid, MyPort, State, Peers, PeerRmons, NodeRmons, Pending)
@@ -2741,8 +2725,8 @@ reg_loop(MyNid, MyPort, State, Peers, PeerRmons, NodeRmons, Pending) ->
                     NodeRmons1_23,
                     Pending
                 );
-                ['cmd-stop', ReplyTo_27] when is_pid(ReplyTo_27) -> demonitor_str_refs(maps:keys(al_at(State, 2)), al_at(State, 2)),
-                demonitor_i64_refs(maps:keys(NodeRmons), NodeRmons),
+                ['cmd-stop', ReplyTo_27] when is_pid(ReplyTo_27) -> demonitor_map_refs(maps:keys(al_at(State, 2)), al_at(State, 2)),
+                demonitor_map_refs(maps:keys(NodeRmons), NodeRmons),
                 reg_send(ReplyTo_27, [stopped, true]),
                 stopped;
                 _ -> reg_loop(MyNid, MyPort, State, Peers, PeerRmons, NodeRmons, Pending)
@@ -2887,8 +2871,8 @@ reg_loop(MyNid, MyPort, State, Peers, PeerRmons, NodeRmons, Pending) ->
                                     NodeRmons1_24,
                                     Pending
                                 );
-                                ['cmd-stop', ReplyTo_28] when is_pid(ReplyTo_28) -> demonitor_str_refs(maps:keys(al_at(State, 2)), al_at(State, 2)),
-                                demonitor_i64_refs(maps:keys(NodeRmons), NodeRmons),
+                                ['cmd-stop', ReplyTo_28] when is_pid(ReplyTo_28) -> demonitor_map_refs(maps:keys(al_at(State, 2)), al_at(State, 2)),
+                                demonitor_map_refs(maps:keys(NodeRmons), NodeRmons),
                                 reg_send(ReplyTo_28, [stopped, true]),
                                 stopped;
                                 _ -> reg_loop(MyNid, MyPort, State, Peers, PeerRmons, NodeRmons, Pending)
@@ -2963,8 +2947,8 @@ reg_loop(MyNid, MyPort, State, Peers, PeerRmons, NodeRmons, Pending) ->
                             NodeRmons1_25,
                             Pending
                         );
-                        ['cmd-stop', ReplyTo_29] when is_pid(ReplyTo_29) -> demonitor_str_refs(maps:keys(al_at(State, 2)), al_at(State, 2)),
-                        demonitor_i64_refs(maps:keys(NodeRmons), NodeRmons),
+                        ['cmd-stop', ReplyTo_29] when is_pid(ReplyTo_29) -> demonitor_map_refs(maps:keys(al_at(State, 2)), al_at(State, 2)),
+                        demonitor_map_refs(maps:keys(NodeRmons), NodeRmons),
                         reg_send(ReplyTo_29, [stopped, true]),
                         stopped;
                         _ -> reg_loop(MyNid, MyPort, State, Peers, PeerRmons, NodeRmons, Pending)
@@ -3065,8 +3049,8 @@ reg_loop(MyNid, MyPort, State, Peers, PeerRmons, NodeRmons, Pending) ->
                             NodeRmons1_26,
                             Pending
                         );
-                        ['cmd-stop', ReplyTo_30] when is_pid(ReplyTo_30) -> demonitor_str_refs(maps:keys(al_at(State, 2)), al_at(State, 2)),
-                        demonitor_i64_refs(maps:keys(NodeRmons), NodeRmons),
+                        ['cmd-stop', ReplyTo_30] when is_pid(ReplyTo_30) -> demonitor_map_refs(maps:keys(al_at(State, 2)), al_at(State, 2)),
+                        demonitor_map_refs(maps:keys(NodeRmons), NodeRmons),
                         reg_send(ReplyTo_30, [stopped, true]),
                         stopped;
                         _ -> reg_loop(MyNid, MyPort, State, Peers, PeerRmons, NodeRmons, Pending)
@@ -3141,8 +3125,8 @@ reg_loop(MyNid, MyPort, State, Peers, PeerRmons, NodeRmons, Pending) ->
                     NodeRmons1_27,
                     Pending
                 );
-                ['cmd-stop', ReplyTo_31] when is_pid(ReplyTo_31) -> demonitor_str_refs(maps:keys(al_at(State, 2)), al_at(State, 2)),
-                demonitor_i64_refs(maps:keys(NodeRmons), NodeRmons),
+                ['cmd-stop', ReplyTo_31] when is_pid(ReplyTo_31) -> demonitor_map_refs(maps:keys(al_at(State, 2)), al_at(State, 2)),
+                demonitor_map_refs(maps:keys(NodeRmons), NodeRmons),
                 reg_send(ReplyTo_31, [stopped, true]),
                 stopped;
                 _ -> reg_loop(MyNid, MyPort, State, Peers, PeerRmons, NodeRmons, Pending)
@@ -3266,8 +3250,8 @@ reg_loop(MyNid, MyPort, State, Peers, PeerRmons, NodeRmons, Pending) ->
                             NodeRmons1_28,
                             Pending
                         );
-                        ['cmd-stop', ReplyTo_32] when is_pid(ReplyTo_32) -> demonitor_str_refs(maps:keys(al_at(State, 2)), al_at(State, 2)),
-                        demonitor_i64_refs(maps:keys(NodeRmons), NodeRmons),
+                        ['cmd-stop', ReplyTo_32] when is_pid(ReplyTo_32) -> demonitor_map_refs(maps:keys(al_at(State, 2)), al_at(State, 2)),
+                        demonitor_map_refs(maps:keys(NodeRmons), NodeRmons),
                         reg_send(ReplyTo_32, [stopped, true]),
                         stopped;
                         _ -> reg_loop(MyNid, MyPort, State, Peers, PeerRmons, NodeRmons, Pending)
@@ -3342,8 +3326,8 @@ reg_loop(MyNid, MyPort, State, Peers, PeerRmons, NodeRmons, Pending) ->
                     NodeRmons1_29,
                     Pending
                 );
-                ['cmd-stop', ReplyTo_33] when is_pid(ReplyTo_33) -> demonitor_str_refs(maps:keys(al_at(State, 2)), al_at(State, 2)),
-                demonitor_i64_refs(maps:keys(NodeRmons), NodeRmons),
+                ['cmd-stop', ReplyTo_33] when is_pid(ReplyTo_33) -> demonitor_map_refs(maps:keys(al_at(State, 2)), al_at(State, 2)),
+                demonitor_map_refs(maps:keys(NodeRmons), NodeRmons),
                 reg_send(ReplyTo_33, [stopped, true]),
                 stopped;
                 _ -> reg_loop(MyNid, MyPort, State, Peers, PeerRmons, NodeRmons, Pending)
@@ -3444,8 +3428,8 @@ reg_loop(MyNid, MyPort, State, Peers, PeerRmons, NodeRmons, Pending) ->
                     NodeRmons1_30,
                     Pending
                 );
-                ['cmd-stop', ReplyTo_34] when is_pid(ReplyTo_34) -> demonitor_str_refs(maps:keys(al_at(State, 2)), al_at(State, 2)),
-                demonitor_i64_refs(maps:keys(NodeRmons), NodeRmons),
+                ['cmd-stop', ReplyTo_34] when is_pid(ReplyTo_34) -> demonitor_map_refs(maps:keys(al_at(State, 2)), al_at(State, 2)),
+                demonitor_map_refs(maps:keys(NodeRmons), NodeRmons),
                 reg_send(ReplyTo_34, [stopped, true]),
                 stopped;
                 _ -> reg_loop(MyNid, MyPort, State, Peers, PeerRmons, NodeRmons, Pending)
@@ -3520,12 +3504,22 @@ reg_loop(MyNid, MyPort, State, Peers, PeerRmons, NodeRmons, Pending) ->
             NodeRmons1_31,
             Pending
         );
-        ['cmd-stop', ReplyTo_35] when is_pid(ReplyTo_35) -> demonitor_str_refs(maps:keys(al_at(State, 2)), al_at(State, 2)),
-        demonitor_i64_refs(maps:keys(NodeRmons), NodeRmons),
+        ['cmd-stop', ReplyTo_35] when is_pid(ReplyTo_35) -> demonitor_map_refs(maps:keys(al_at(State, 2)), al_at(State, 2)),
+        demonitor_map_refs(maps:keys(NodeRmons), NodeRmons),
         reg_send(ReplyTo_35, [stopped, true]),
         stopped;
         _ -> reg_loop(MyNid, MyPort, State, Peers, PeerRmons, NodeRmons, Pending)
     end.
+
+%% Emit a registry request followed by a selective receive with the common five-second timeout.
+%% The caller supplies the reply pattern, guard, and timeout fallback.
+% @macro
+cluster_reg_rpc(Cluster, MsgForm, Clause, Fallback) ->
+    [
+        progn,
+        ['send-wire', ['clusternode-reg-pid', Cluster], MsgForm],
+        ['recv-match', Clause, [[':after', 5000], Fallback]]
+    ].
 
 %% Start a local ACR distributed node listener on (node-id, port) and spawn its registry actor.
 % !caps: (!net !actors !try)
@@ -3600,59 +3594,59 @@ cluster_connect(Cluster, PeerNodeId, Host, PeerPort, PeerRegPid) ->
 % !caps: !actors
 % -spec cluster_register(clusternode(), string(), pid()) -> boolean().
 cluster_register(Cluster, Name, TargetPid) ->
-    send_wire(clusternode_reg_pid(Cluster), ['cmd-register', self(), Name, TargetPid]),
-    receive
-        ['reg-ok', Nm, Ok] when (Nm =:= Name) -> (not (Ok =:= nil orelse Ok =:= []))
-    after 5000 ->
+    cluster_reg_rpc(
+        Cluster,
+        ['cmd-register', self(), Name, TargetPid],
+        (['reg-ok', nm, ok])(':when', (nm =:= Name), (not (ok =:= nil orelse ok =:= []))),
         nil
-    end.
+    ).
 
 %% Look up the live pid (local or remote) registered under name across the cluster, or return nil.
 % !caps: !actors
 % -spec cluster_whereis(clusternode(), string()) -> pid() | nil.
 cluster_whereis(Cluster, Name) ->
-    send_wire(clusternode_reg_pid(Cluster), ['cmd-whereis', self(), Name]),
-    receive
-        ['whereis-reply', Nm, Res] when (Nm =:= Name) -> case is_pid(Res) of
-            true -> Res;
+    cluster_reg_rpc(
+        Cluster,
+        ['cmd-whereis', self(), Name],
+        (['whereis-reply', nm, res])(':when', (nm =:= Name), case is_pid(res) of
+            true -> res;
             false -> nil
-        end
-    after 5000 ->
+        end),
         nil
-    end.
+    ).
 
 %% Remove name from the cluster registry and propagate unregistration to connected peers.
 % !caps: !actors
 % -spec cluster_unregister(clusternode(), string()) -> boolean().
 cluster_unregister(Cluster, Name) ->
-    send_wire(clusternode_reg_pid(Cluster), ['cmd-unregister', self(), Name]),
-    receive
-        ['unreg-ok', Nm, Ok] when (Nm =:= Name) -> (not (Ok =:= nil orelse Ok =:= []))
-    after 5000 ->
+    cluster_reg_rpc(
+        Cluster,
+        ['cmd-unregister', self(), Name],
+        (['unreg-ok', nm, ok])(':when', (nm =:= Name), (not (ok =:= nil orelse ok =:= []))),
         nil
-    end.
+    ).
 
 %% Return the list of currently connected live cluster node IDs (including this node).
 % !caps: !actors
 % -spec cluster_nodes(clusternode()) -> list(integer()).
 cluster_nodes(Cluster) ->
-    send_wire(clusternode_reg_pid(Cluster), ['cmd-nodes', self()]),
-    receive
-        ['nodes-reply', Ns] -> Ns
-    after 5000 ->
+    cluster_reg_rpc(
+        Cluster,
+        ['cmd-nodes', self()],
+        (['nodes-reply', ns])(ns),
         [clusternode_node_id(Cluster)]
-    end.
+    ).
 
 %% Cleanly stop the local cluster registry actor and cancel its active remote monitors.
 % !caps: !actors
 % -spec cluster_stop(clusternode()) -> boolean().
 cluster_stop(Cluster) ->
-    send_wire(clusternode_reg_pid(Cluster), ['cmd-stop', self()]),
-    receive
-        [stopped, Ok] -> (not (Ok =:= nil orelse Ok =:= []))
-    after 5000 ->
+    cluster_reg_rpc(
+        Cluster,
+        ['cmd-stop', self()],
+        ([stopped, ok])((not (ok =:= nil orelse ok =:= []))),
         nil
-    end.
+    ).
 
 %% Reverse the low four bytes for big-endian frame lengths using one word read or write.
 % local
@@ -3817,6 +3811,11 @@ tls_frame_in_buffer(Conn, Deadline, Buf, Off, EmptyLeft) ->
 tls_read_frame(Conn, TimeoutMs, Cursor) ->
     tls_frame_in_buffer(Conn, tls_frame_deadline(TimeoutMs), al_car(Cursor), al_cdr(Cursor), 16).
 
+%% Close a TLS connection and yield nil on terminal frame or RPC failures.
+% @macro
+tls_close_nil(Conn) ->
+    [progn, ['tls/acr-tls-close', Conn], nil].
+
 %% Write one length-prefixed frame ([u32-be len][payload], max 4 MiB) over TLS 1.3.
 %% Packs header and payload into minimum TLS records so each frame avoids extra record crypto/syscalls.
 %% Returning nil is always terminal and closes the underlying socket (including >4 MiB errors).
@@ -3826,9 +3825,7 @@ tls_read_frame(Conn, TimeoutMs, Cursor) ->
 tls_write_frame(Conn, Payload) ->
     Plen = al_len(Payload),
     case ((Plen < 0) orelse (Plen > 4194304)) of
-        true ->
-            acr_tls:acr_tls_close(Conn),
-            nil;
+        true -> tls_close_nil(Conn);
         false -> acr_tls:acr_tls_write(Conn, (bytes_u32(tls_swap_u32(Plen)) ++ Payload))
     end.
 
@@ -3849,9 +3846,7 @@ tls_conn_loop(Conn, Handler, Cursor) ->
             case (not ((is_tuple(Hr) andalso element(1, Hr) =:= al_vec) andalso
                 (al_at(Hr, 0) =:= ok) andalso
                 is_list(al_at(Hr, 1)))) of
-                true ->
-                    acr_tls:acr_tls_close(Conn1),
-                    nil;
+                true -> tls_close_nil(Conn1);
                 false ->
                     Resp = al_at(Hr, 1),
                     Conn2 = tls_write_frame(Conn1, Resp),
@@ -4191,17 +4186,13 @@ cluster_tls_send(Conn, Payload, TimeoutMs) ->
             false ->
                 Fr = tls_read_frame(Conn1, TimeoutMs, ["" | 0]),
                 case (Fr =:= nil orelse Fr =:= []) of
-                    true ->
-                        acr_tls:acr_tls_close(Conn1),
-                        nil;
+                    true -> tls_close_nil(Conn1);
                     false ->
                         Data = al_cdr(Fr),
                         Cursor = al_cdr(Data),
                         case (al_car(Cursor) =:= "") of
                             true -> al_cons(al_car(Fr), al_car(Data));
-                            false ->
-                                acr_tls:acr_tls_close(al_car(Fr)),
-                                nil
+                            false -> tls_close_nil(al_car(Fr))
                         end
                 end
         end

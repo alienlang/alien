@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 121 fns, 17 structs | 52 effectful]
+// [Alien pure view (js) | 120 fns, 17 structs | 52 effectful]
 // effects: spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -1018,43 +1018,29 @@ function acr_observer__jsonStrListLoop(xs, acc) {
   }
 }
 
+/** Build static JSON field prefixes; values must already be JSON-encoded expressions. */
+// macro
+function acr_observer__obsJsonObject(...fields) {
+  const parts = ((loop, remaining, prefix, acc) => {
+    if ((remaining === null)) {
+      return reverse(cons("}", acc));
+    } else {
+      const field = head(remaining);
+      return loop(loop, tail(remaining), ",", cons(head(tail(field)), cons((prefix + "\"" + head(field) + "\":"), acc)));
+    }
+  });
+  if ((fields === null)) {
+    return "{}";
+  } else {
+    return [sym("bytes-concat"), [sym("list"), ...(parts(parts, fields, "{", null))]];
+  }
+}
+
 /** Serialize an ObsSummary record into a JSON object string. */
 // local
 /** @param {AcrObserver__ObsSummary} s @param {string} nodeName @param {boolean} allowKill @returns {string} */
 function acr_observer__summaryToJson(s, nodeName, allowKill) {
-  return bytesConcat(
-    [
-      "{\"node\":",
-      acr_observer__jsonStr(nodeName),
-      ",\"live\":",
-      al_str(acr_observer__obssummaryLive(s)),
-      ",\"dead\":",
-      al_str(acr_observer__obssummaryDead(s)),
-      ",\"crashes\":",
-      al_str(acr_observer__obssummaryCrashes(s)),
-      ",\"total_registered\":",
-      al_str(acr_observer__obssummaryTotalRegistered(s)),
-      ",\"total_messages\":",
-      al_str(acr_observer__obssummaryTotalMessages(s)),
-      ",\"total_events\":",
-      al_str(acr_observer__obssummaryTotalEvents(s)),
-      ",\"event_count\":",
-      al_str(acr_observer__obssummaryEventCount(s)),
-      ",\"event_cap\":",
-      al_str(acr_observer__obssummaryEventCap(s)),
-      ",\"uptime_ms\":",
-      al_str(acr_observer__obssummaryUptimeMs(s)),
-      ",\"throughput_per_sec\":",
-      al_str(acr_observer__obssummaryThroughputPerSec(s)),
-      ",\"supervisors\":",
-      al_str(acr_observer__obssummarySupervisors(s)),
-      ",\"ws_clients\":",
-      al_str(acr_observer__obssummaryWsClients(s)),
-      ",\"allow_kill\":",
-      (al_truthy(allowKill) ? "true" : "false"),
-      "}"
-    ]
-  );
+  return acr_observer__obsJsonObject("node"(acr_observer__jsonStr(nodeName)), "live"(al_str(acr_observer__obssummaryLive(s))), "dead"(al_str(acr_observer__obssummaryDead(s))), "crashes"(al_str(acr_observer__obssummaryCrashes(s))), "total_registered"(al_str(acr_observer__obssummaryTotalRegistered(s))), "total_messages"(al_str(acr_observer__obssummaryTotalMessages(s))), "total_events"(al_str(acr_observer__obssummaryTotalEvents(s))), "event_count"(al_str(acr_observer__obssummaryEventCount(s))), "event_cap"(al_str(acr_observer__obssummaryEventCap(s))), "uptime_ms"(al_str(acr_observer__obssummaryUptimeMs(s))), "throughput_per_sec"(al_str(acr_observer__obssummaryThroughputPerSec(s))), "supervisors"(al_str(acr_observer__obssummarySupervisors(s))), "ws_clients"(al_str(acr_observer__obssummaryWsClients(s))), "allow_kill"((al_truthy(allowKill) ? "true" : "false")));
 }
 
 /** Serialize one ObsProcess record into a JSON object string with live uptime calculation. */
@@ -1065,35 +1051,7 @@ function acr_observer__processToJson(p, nowMs) {
   const endMs = (al_truthy(aliveP) ? nowMs : acr_observer__obsprocessExitedMs(p));
   const up0 = al_wrap((endMs - acr_observer__obsprocessRegisteredMs(p)));
   const upMs = ((up0 < 0n) ? 0n : up0);
-  return bytesConcat(
-    [
-      "{\"id\":",
-      al_str(acr_observer__obsprocessId(p)),
-      ",\"pid\":",
-      acr_observer__jsonStr(("pid#" + al_str(acr_observer__obsprocessId(p)))),
-      ",\"name\":",
-      acr_observer__jsonStr(acr_observer__obsprocessName(p)),
-      ",\"status\":",
-      acr_observer__jsonStr((al_truthy(aliveP) ? "alive" : "dead")),
-      ",\"role\":",
-      acr_observer__jsonStr(acr_observer__obsprocessRole(p)),
-      ",\"tags\":",
-      acr_observer__jsonStrListLoop(acr_observer__obsprocessTags(p), null),
-      ",\"msg_count\":",
-      al_str(acr_observer__obsprocessMsgCount(p)),
-      ",\"latency_us\":",
-      al_str(acr_observer__obsprocessLatencyUs(p)),
-      ",\"uptime_ms\":",
-      al_str(upMs),
-      ",\"registered_ms\":",
-      al_str(acr_observer__obsprocessRegisteredMs(p)),
-      ",\"exited_ms\":",
-      al_str(acr_observer__obsprocessExitedMs(p)),
-      ",\"exit_reason\":",
-      acr_observer__jsonStr(acr_observer__obsprocessExitReason(p)),
-      "}"
-    ]
-  );
+  return acr_observer__obsJsonObject("id"(al_str(acr_observer__obsprocessId(p))), "pid"(acr_observer__jsonStr(("pid#" + al_str(acr_observer__obsprocessId(p))))), "name"(acr_observer__jsonStr(acr_observer__obsprocessName(p))), "status"(acr_observer__jsonStr((al_truthy(aliveP) ? "alive" : "dead"))), "role"(acr_observer__jsonStr(acr_observer__obsprocessRole(p))), "tags"(acr_observer__jsonStrListLoop(acr_observer__obsprocessTags(p), null)), "msg_count"(al_str(acr_observer__obsprocessMsgCount(p))), "latency_us"(al_str(acr_observer__obsprocessLatencyUs(p))), "uptime_ms"(al_str(upMs)), "registered_ms"(al_str(acr_observer__obsprocessRegisteredMs(p))), "exited_ms"(al_str(acr_observer__obsprocessExitedMs(p))), "exit_reason"(acr_observer__jsonStr(acr_observer__obsprocessExitReason(p))));
 }
 
 /** Serialize a list of ObsProcess records into a JSON array string. */
@@ -1111,25 +1069,7 @@ function acr_observer__processesToJsonLoop(ps, nowMs, acc) {
 // local
 /** @param {AcrObserver__ObsEvent} ev @returns {string} */
 function acr_observer__eventToJson(ev) {
-  return bytesConcat(
-    [
-      "{\"seq\":",
-      al_str(acr_observer__obseventSeq(ev)),
-      ",\"ts_ms\":",
-      al_str(acr_observer__obseventTsMs(ev)),
-      ",\"kind\":",
-      acr_observer__jsonStr(acr_observer__obseventKind(ev)),
-      ",\"pid_id\":",
-      al_str(acr_observer__obseventPidId(ev)),
-      ",\"name\":",
-      acr_observer__jsonStr(acr_observer__obseventName(ev)),
-      ",\"detail\":",
-      acr_observer__jsonStr(acr_observer__obseventDetail(ev)),
-      ",\"latency_us\":",
-      al_str(acr_observer__obseventLatencyUs(ev)),
-      "}"
-    ]
-  );
+  return acr_observer__obsJsonObject("seq"(al_str(acr_observer__obseventSeq(ev))), "ts_ms"(al_str(acr_observer__obseventTsMs(ev))), "kind"(acr_observer__jsonStr(acr_observer__obseventKind(ev))), "pid_id"(al_str(acr_observer__obseventPidId(ev))), "name"(acr_observer__jsonStr(acr_observer__obseventName(ev))), "detail"(acr_observer__jsonStr(acr_observer__obseventDetail(ev))), "latency_us"(al_str(acr_observer__obseventLatencyUs(ev))));
 }
 
 /** Serialize a list of ObsEvent records into a JSON array string. */
@@ -2415,6 +2355,19 @@ function acr_observer__rpcJsonOpt(engine, ref, cmd, timeoutMs) {
   }
 }
 
+/** Pre-render the fixed table skeleton from trusted literal column labels and a body id. */
+// macro
+function acr_observer__obsDashboardTable(bodyId, ...labels) {
+  const cells = ((loop, remaining, acc) => {
+    if ((remaining === null)) {
+      return acc;
+    } else {
+      return loop(loop, tail(remaining), (acc + "<th>" + head(remaining) + "</th>"));
+    }
+  });
+  return (cells(cells, labels, "<table><thead><tr>") + "</tr></thead><tbody id=\"" + bodyId + "\"></tbody></table>");
+}
+
 /** Render the self-contained HTML+CSS+JS Erlang :observer-style dashboard with XSS-safe node name. */
 // local
 /** @param {AcrObserver__ObsOpts} opts @param {bigint} wsPort @param {string} killToken @returns {string} */
@@ -2457,13 +2410,10 @@ function acr_observer__renderDashboardHtml(opts, wsPort, killToken) {
       "<button onclick=\"refreshAll()\">Refresh</button></div></div>",
       "<div class=\"cards\" id=\"cards\"></div>",
       "<h2>Processes / Actors</h2>",
-      "<table><thead><tr><th>ID</th><th>Name</th><th>Role</th><th>Status</th><th>Tags</th>",
-      "<th>Msgs</th><th>Lat(us)</th><th>Uptime(ms)</th><th>Exit</th><th>Action</th></tr></thead>",
-      "<tbody id=\"procs\"></tbody></table>",
+      acr_observer__obsDashboardTable("procs", "ID", "Name", "Role", "Status", "Tags", "Msgs", "Lat(us)", "Uptime(ms)", "Exit", "Action"),
       "<h2>Supervisor Tree</h2><div class=\"tree\" id=\"tree\"></div>",
       "<h2>Recent Events</h2>",
-      "<table><thead><tr><th>Seq</th><th>Time(ms)</th><th>Kind</th><th>Actor</th><th>Detail</th><th>Lat(us)</th></tr></thead>",
-      "<tbody id=\"events\"></tbody></table>",
+      acr_observer__obsDashboardTable("events", "Seq", "Time(ms)", "Kind", "Actor", "Detail", "Lat(us)"),
       "<script>",
       "const WS_PORT=",
       al_str(wsPort),
@@ -2838,13 +2788,6 @@ function acr_observer__observerPort(o) {
 /** Return the bound WebSocket TCP port of a running observer (0 if WebSocket stream is disabled). */
 /** @param {AcrObserver__Observer} o @returns {bigint} */
 function acr_observer__observerWsPort(o) {
-  return acr_observer__observerWsPortRaw(o);
-}
-
-/** Internal accessor helper avoiding name clash with exported observer-ws-port. */
-// local
-/** @param {AcrObserver__Observer} o @returns {bigint} */
-function acr_observer__observerWsPortRaw(o) {
   const __xar_m = o;
   if (isStruct(__xar_m, "AcrObserver__Observer")) {
     const wp = __xar_m.wsPort;
@@ -3026,126 +2969,71 @@ function acr_observer__observerStop(o) {
   }
 }
 
+/** Send a typed observer request and extract its reply payload, with a per-call fallback. */
+// macro
+function acr_observer__obsCall(engine, command, args, reply, fallback) {
+  return [
+    sym("let"),
+    [[sym("ref#"), [sym("next-rpc-ref")]]],
+    [sym("send"), engine, cons(command, cons([sym("self")], cons(sym("ref#"), args)))],
+    [
+      sym("match"),
+      [sym("await-obs-reply"), sym("ref#")],
+      [[reply, sym("_"), sym("value#")], sym("value#")],
+      [sym("_"), fallback]
+    ]
+  ];
+}
+
 /**
  * Register actor target with name, role, and tags; automatically monitors target for DOWN notices.
  * Returns the assigned stable integer process ID.
  */
 /** @template M @param {AcrObserver__Observer} o @param {Pid<M>} target @param {string} name @param {string} role @param {readonly string[]} tags @caps (!io !actors) @returns {bigint} */
 function acr_observer__observerRegister(o, target, name, role, tags) {
-  const ref = acr_observer__nextRpcRef();
-  send(
-    acr_observer__observerEngine(o),
-    AcrObserver__ObsReg(self(), ref, acr_observer__asTargetPid(target), name, role, tags)
-  );
-  const __xar_m = acr_observer__awaitObsReply(ref);
-  if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrObserver__ObsIdReply")) {
-    const id = __xar_m.id;
-    return id;
-  }
-  return 0n;
+  return acr_observer__obsCall(acr_observer__observerEngine(o), acr_observer__obsreg, acr_observer__asTargetPid(target)(name, role, tags), acr_observer__obsidreply, 0n);
 }
 
 /** Remove actor target from the observer registry and log an unregister event. */
 /** @template M @param {AcrObserver__Observer} o @param {Pid<M>} target @caps (!io !actors) @returns {boolean} */
 function acr_observer__observerUnregister(o, target) {
-  const ref = acr_observer__nextRpcRef();
-  send(
-    acr_observer__observerEngine(o),
-    AcrObserver__ObsUnreg(self(), ref, acr_observer__asTargetPid(target))
-  );
-  const __xar_m = acr_observer__awaitObsReply(ref);
-  if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrObserver__ObsAck")) {
-    const ok = __xar_m.ok;
-    return ok;
-  }
-  return null;
+  return acr_observer__obsCall(acr_observer__observerEngine(o), acr_observer__obsunreg, acr_observer__asTargetPid(target)(), acr_observer__obsack, null);
 }
 
 /** Record message count delta and optional latency sample (microseconds) for target actor. */
 /** @template M @param {AcrObserver__Observer} o @param {Pid<M>} target @param {bigint} msgDelta @param {bigint} latencyUs @caps (!io !actors) @returns {boolean} */
 function acr_observer__observerRecordMetric(o, target, msgDelta, latencyUs) {
-  const ref = acr_observer__nextRpcRef();
-  send(
-    acr_observer__observerEngine(o),
-    AcrObserver__ObsMetric(self(), ref, acr_observer__asTargetPid(target), msgDelta, latencyUs)
-  );
-  const __xar_m = acr_observer__awaitObsReply(ref);
-  if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrObserver__ObsAck")) {
-    const ok = __xar_m.ok;
-    return ok;
-  }
-  return null;
+  return acr_observer__obsCall(acr_observer__observerEngine(o), acr_observer__obsmetric, acr_observer__asTargetPid(target)(msgDelta, latencyUs), acr_observer__obsack, null);
 }
 
 /** Append a custom trace or latency event to the bounded ring buffer, returning its sequence number. */
 /** @param {AcrObserver__Observer} o @param {string} kind @param {bigint} pidId @param {string} name @param {string} detail @param {bigint} latencyUs @caps (!io !actors) @returns {bigint} */
 function acr_observer__observerRecordEvent(o, kind, pidId, name, detail, latencyUs) {
-  const ref = acr_observer__nextRpcRef();
-  send(
-    acr_observer__observerEngine(o),
-    AcrObserver__ObsRecordEvent(self(), ref, kind, pidId, name, detail, latencyUs)
-  );
-  const __xar_m = acr_observer__awaitObsReply(ref);
-  if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrObserver__ObsIdReply")) {
-    const seq = __xar_m.id;
-    return seq;
-  }
-  return 0n;
+  return acr_observer__obsCall(acr_observer__observerEngine(o), acr_observer__obsrecordevent, kind(pidId, name, detail, latencyUs), acr_observer__obsidreply, 0n);
 }
 
 /** Return all currently tracked process records ordered by registration ID. */
 /** @param {AcrObserver__Observer} o @caps (!io !actors) @returns {readonly AcrObserver__ObsProcess[]} */
 function acr_observer__observerProcesses(o) {
-  const ref = acr_observer__nextRpcRef();
-  send(acr_observer__observerEngine(o), AcrObserver__ObsGetProcesses(self(), ref));
-  const __xar_m = acr_observer__awaitObsReply(ref);
-  if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrObserver__ObsProcessesReply")) {
-    const ps = __xar_m.procs;
-    return ps;
-  }
-  return null;
+  return acr_observer__obsCall(acr_observer__observerEngine(o), acr_observer__obsgetprocesses, null, acr_observer__obsprocessesreply, null);
 }
 
 /** Return the tracked ObsProcess record for target actor, or nil if not registered. */
 /** @template M @param {AcrObserver__Observer} o @param {Pid<M>} target @caps (!io !actors) @returns {(AcrObserver__ObsProcess | null)} */
 function acr_observer__observerProcessInfo(o, target) {
-  const ref = acr_observer__nextRpcRef();
-  send(
-    acr_observer__observerEngine(o),
-    AcrObserver__ObsGetProcessInfo(self(), ref, acr_observer__asTargetPid(target))
-  );
-  const __xar_m = acr_observer__awaitObsReply(ref);
-  if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrObserver__ObsProcInfoReply")) {
-    const p = __xar_m.proc;
-    return p;
-  }
-  return null;
+  return acr_observer__obsCall(acr_observer__observerEngine(o), acr_observer__obsgetprocessinfo, acr_observer__asTargetPid(target)(), acr_observer__obsprocinforeply, null);
 }
 
 /** Return aggregate live/dead/crash/throughput/ring-buffer summary metrics. */
 /** @param {AcrObserver__Observer} o @caps (!io !actors) @returns {AcrObserver__ObsSummary} */
 function acr_observer__observerSummary(o) {
-  const ref = acr_observer__nextRpcRef();
-  send(acr_observer__observerEngine(o), AcrObserver__ObsGetSummary(self(), ref));
-  const __xar_m = acr_observer__awaitObsReply(ref);
-  if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrObserver__ObsSummaryReply")) {
-    const s = __xar_m.summary;
-    return s;
-  }
-  return acr_observer__makeObssummary(0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n);
+  return acr_observer__obsCall(acr_observer__observerEngine(o), acr_observer__obsgetsummary, null, acr_observer__obssummaryreply, acr_observer__makeObssummary(0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n));
 }
 
 /** Return internal dead-queue and monitor-table telemetry for verifying bounded memory invariants. */
 /** @param {AcrObserver__Observer} o @caps (!io !actors) @returns {AcrObserver__ObsInternals} */
 function acr_observer__observerInternals(o) {
-  const ref = acr_observer__nextRpcRef();
-  send(acr_observer__observerEngine(o), AcrObserver__ObsGetInternals(self(), ref));
-  const __xar_m = acr_observer__awaitObsReply(ref);
-  if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrObserver__ObsInternalsReply")) {
-    const iv = __xar_m.internals;
-    return iv;
-  }
-  return acr_observer__makeObsinternals(0n, 0n, 0n, 0n);
+  return acr_observer__obsCall(acr_observer__observerEngine(o), acr_observer__obsgetinternals, null, acr_observer__obsinternalsreply, acr_observer__makeObsinternals(0n, 0n, 0n, 0n));
 }
 
 /**
@@ -3154,81 +3042,30 @@ function acr_observer__observerInternals(o) {
  */
 /** @template M @param {AcrObserver__Observer} o @param {Pid<M>} supPid @param {string} name @param {string} strategy @param {bigint} parentId @param {readonly bigint[]} children @param {bigint} restarts @param {string} health @caps (!io !actors) @returns {bigint} */
 function acr_observer__observerRegisterSupervisor(o, supPid, name, strategy, parentId, children, restarts, health) {
-  const ref = acr_observer__nextRpcRef();
-  send(
-    acr_observer__observerEngine(o),
-    AcrObserver__ObsRegSup(
-      self(),
-      ref,
-      acr_observer__asTargetPid(supPid),
-      name,
-      strategy,
-      parentId,
-      children,
-      restarts,
-      health
-    )
-  );
-  const __xar_m = acr_observer__awaitObsReply(ref);
-  if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrObserver__ObsIdReply")) {
-    const sid = __xar_m.id;
-    return sid;
-  }
-  return 0n;
+  return acr_observer__obsCall(acr_observer__observerEngine(o), acr_observer__obsregsup, acr_observer__asTargetPid(supPid)(name, strategy, parentId, children, restarts, health), acr_observer__obsidreply, 0n);
 }
 
 /** Remove supervisor node sup-pid from the observer topology registry. */
 /** @template M @param {AcrObserver__Observer} o @param {Pid<M>} supPid @caps (!io !actors) @returns {boolean} */
 function acr_observer__observerUnregisterSupervisor(o, supPid) {
-  const ref = acr_observer__nextRpcRef();
-  send(
-    acr_observer__observerEngine(o),
-    AcrObserver__ObsUnregSup(self(), ref, acr_observer__asTargetPid(supPid))
-  );
-  const __xar_m = acr_observer__awaitObsReply(ref);
-  if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrObserver__ObsAck")) {
-    const ok = __xar_m.ok;
-    return ok;
-  }
-  return null;
+  return acr_observer__obsCall(acr_observer__observerEngine(o), acr_observer__obsunregsup, acr_observer__asTargetPid(supPid)(), acr_observer__obsack, null);
 }
 
 /** Increment the restart counter of supervisor sup-id and record a restart event in the ring buffer. */
 /** @param {AcrObserver__Observer} o @param {bigint} supId @param {string} detail @caps (!io !actors) @returns {boolean} */
 function acr_observer__observerRecordRestart(o, supId, detail) {
-  const ref = acr_observer__nextRpcRef();
-  send(acr_observer__observerEngine(o), AcrObserver__ObsRecordRestart(self(), ref, supId, detail));
-  const __xar_m = acr_observer__awaitObsReply(ref);
-  if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrObserver__ObsAck")) {
-    const ok = __xar_m.ok;
-    return ok;
-  }
-  return null;
+  return acr_observer__obsCall(acr_observer__observerEngine(o), acr_observer__obsrecordrestart, supId(detail), acr_observer__obsack, null);
 }
 
 /** Return all registered supervisor nodes ordered by supervisor ID. */
 /** @param {AcrObserver__Observer} o @caps (!io !actors) @returns {readonly AcrObserver__ObsSupNode[]} */
 function acr_observer__observerTree(o) {
-  const ref = acr_observer__nextRpcRef();
-  send(acr_observer__observerEngine(o), AcrObserver__ObsGetTree(self(), ref));
-  const __xar_m = acr_observer__awaitObsReply(ref);
-  if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrObserver__ObsTreeReply")) {
-    const ns = __xar_m.nodes;
-    return ns;
-  }
-  return null;
+  return acr_observer__obsCall(acr_observer__observerEngine(o), acr_observer__obsgettree, null, acr_observer__obstreereply, null);
 }
 
 /** Return the latest retained events from the bounded ring buffer in chronological order. */
 /** @param {AcrObserver__Observer} o @caps (!io !actors) @returns {readonly AcrObserver__ObsEvent[]} */
 function acr_observer__observerEvents(o) {
-  const ref = acr_observer__nextRpcRef();
-  send(acr_observer__observerEngine(o), AcrObserver__ObsGetEvents(self(), ref));
-  const __xar_m = acr_observer__awaitObsReply(ref);
-  if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrObserver__ObsEventsReply")) {
-    const evs = __xar_m.events;
-    return evs;
-  }
-  return null;
+  return acr_observer__obsCall(acr_observer__observerEngine(o), acr_observer__obsgetevents, null, acr_observer__obseventsreply, null);
 }
 
