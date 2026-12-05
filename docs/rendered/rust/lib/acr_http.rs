@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 145 fns, 8 structs | 77 effectful]
+// [Alien pure view (rust) | 150 fns, 9 structs | 82 effectful]
 // effects: spawn=7
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -10,7 +10,7 @@ fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 pub mod acr_http {
-    // export: acr-http-start, acr-http-listen, acr-http-serve, acr-http-serve-multi, acr-http-stop, acr-http-port, acr-http-response, acr-http-json, acr-http-text, acr-http-stream-start, acr-http-stream-chunk, acr-http-stream-end, acr-http-router, acr-http-request, acr-http-get, acr-http-post, acr-http-pool-start, acr-http-pool-request, acr-http-pool-stats, acr-http-pool-stop, httppoolcmd, httpssession, acr-https-serve, acr-https-serve-opts, acr-https-serve-routes, acr-https-serve-routes-opts, acr-https-fetch-pinned, acr-https-connect-pinned, acr-https-session-request, acr-https-session-close
+    // export: acr-http-start, acr-http-listen, acr-http-serve, acr-http-serve-multi, acr-http-stop, acr-http-port, acr-http-response, acr-http-json, acr-http-text, acr-http-stream-start, acr-http-stream-chunk, acr-http-stream-end, acr-http-router, acr-http-router-typed, acr-http-route, acr-http-route-prefix, route, acr-http-request, acr-http-get, acr-http-post, acr-http-pool-start, acr-http-pool-request, acr-http-pool-stats, acr-http-pool-stop, httppoolcmd, httpssession, acr-https-serve, acr-https-serve-opts, acr-https-serve-routes, acr-https-serve-routes-opts, acr-https-fetch-pinned, acr-https-connect-pinned, acr-https-session-request, acr-https-session-close
 
     use acr_net as net;
 
@@ -2081,77 +2081,122 @@ pub mod acr_http {
         ((route_method == "*") || (route_method == req_method))
     }
 
-    /// Normalizes trailing-star patterns at router construction, not on every request.
+    /// One dispatch entry: its method ("*" matches any), match path, prefix flag and request handler.
+    /// The !e parameter publishes the handler's capabilities, so dispatch needs no dynamic call.
+    pub struct Route<V, W> {
+        pub method: String,
+        pub path: String,
+        pub prefix: bool,
+        pub handler: Box<dyn Fn(HashMap<Symbol, V>) -> HashMap<Symbol, W>>,
+    }
+
+    pub fn make_route<V, W>(method: String, path: String, prefix: bool, handler: Box<dyn Fn(HashMap<Symbol, V>) -> HashMap<Symbol, W>>) -> Route<V, W> {
+        Route { method, path, prefix, handler }
+    }
+
+    /// Builds an exact-path route for acr-http-router-typed ("*" as the method matches every method).
+    // !caps: !e
+    pub fn acr_http_route<V, W>(method: String, path: String, handler: impl Fn(HashMap<Symbol, V>) -> HashMap<Symbol, W>) -> Route<V, W> {
+        make_route(method, path, None, handler)
+    }
+
+    /// Builds a prefix route matching every request path that starts with path.
+    // !caps: !e
+    pub fn acr_http_route_prefix<V, W>(method: String, path: String, handler: impl Fn(HashMap<Symbol, V>) -> HashMap<Symbol, W>) -> Route<V, W> {
+        make_route(method, path, true, handler)
+    }
+
+    /// Dispatches exact and prefix routes in original declaration order, 404 when none matches.
+    /// Each handler call is statically effect-checked through the route table's !e parameter.
     // local
-    fn normalize_routes<R>(routes: Vec<R>, acc: Vec<R>) -> Vec<R> {
+    // !caps: (!io !actors !e)
+    fn route_dispatch_loop<V, W>(routes: Vec<Route<V, W>>, req: HashMap<Symbol, V>, method: String, path: String) -> HashMap<Symbol, W> {
         if routes.is_none() {
-            reverse(acc)
+            acr_http_text(404, "Not Found")
         } else {
-            let route = (if (0 == 1) { sym("route") } else { head(routes) });
-            if (pairp(route) && (!(al_eq(head(route), sym("prefix"))))) {
-                let pattern = nth(1, route);
-                let n = (if stringp(pattern) { pattern.len() } else { 0 });
-                if ((n > 0) && (al_at(pattern, al_wrap((n - 1))) == 42)) {
-                    let normalized = if (0 == 1) {
-                        sym("route")
-                    } else {
-                        vec![
-                            sym("prefix"),
-                            nth(0, route),
-                            (&pattern[0..al_wrap((n - 1))] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
-                            nth(2, route)
-                        ]
-                    };
-                    normalize_routes(tail(routes), cons(normalized, acc))
+            let r0 = head(routes);
+            if (al_truthy(route_method_ok_p(route_method(r0), method)) &&
+                al_truthy(if al_truthy(route_prefix(r0)) {
+                    starts_with_p(path, route_path(r0))
                 } else {
-                    normalize_routes(tail(routes), cons(head(routes), acc))
-                }
+                    (path == route_path(r0))
+                })) {
+                route_handler(r0)(req)
             } else {
-                normalize_routes(tail(routes), cons(head(routes), acc))
+                route_dispatch_loop(tail(routes), req, method, path)
             }
         }
     }
 
-    /// Dispatches exact and normalized prefix routes in original declaration order.
+    /// Builds a request handler closure over a statically typed route table, with zero dynamic dispatch.
+    // !caps: (!io !actors !e)
+    pub fn acr_http_router_typed<V, W>(routes: Vec<Route<V, W>>) -> impl Fn(HashMap<Symbol, V>) -> HashMap<Symbol, W> {
+        (|req: HashMap<Symbol, V>| -> HashMap<Symbol, W> {
+            let rq = (if (0 == 1) { sym("req") } else { req });
+            route_dispatch_loop(routes, req, rq.get(sym(":method")), rq.get(sym(":path")))
+        })
+    }
+
+    /// Route table built from a legacy untyped route list: its handlers publish no effects, so the
+    /// table is instantiated at !dyn and only the legacy adapter below pays for dynamic dispatch.
+    pub type LegacyRoute<V, W> = Route<V, W>;
+
+    /// Keeps a legacy route's method/path typed: a non-string field can never match a request.
     // local
-    // !caps: (!io !actors !dyn)
-    fn router_dispatch_loop<R, V, W>(routes: Vec<R>, req: HashMap<Symbol, V>, method: String, path: String) -> HashMap<Symbol, W> {
-        if routes.is_none() {
-            acr_http_text(404, "Not Found")
+    fn route_field_str<A>(field0: A) -> String {
+        let field = (if (0 == 1) { sym("field") } else { field0 });
+        if stringp(field) {
+            field
         } else {
-            let r0 = (if (0 == 1) { sym("route") } else { head(routes) });
-            if (pairp(r0) && al_eq(head(r0), sym("prefix"))) {
-                let rm = nth(1, r0);
-                let rp = nth(2, r0);
-                let rfn = nth(3, r0);
-                if (al_truthy(route_method_ok_p(rm, method)) && al_truthy(starts_with_p(path, rp))) {
-                    rfn(req)
-                } else {
-                    router_dispatch_loop(tail(routes), req, method, path)
-                }
-            } else if pairp(r0) {
-                let rm = nth(0, r0);
-                let rp = nth(1, r0);
-                let rfn = nth(2, r0);
-                if (al_truthy(route_method_ok_p(rm, method)) && (path == rp)) {
-                    rfn(req)
-                } else {
-                    router_dispatch_loop(tail(routes), req, method, path)
-                }
+            ""
+        }
+    }
+
+    /// Converts one legacy (method path handler) or ('prefix method path handler) list into a Route,
+    /// normalizing a trailing-star pattern to a prefix match; nil for a malformed entry.
+    // local
+    // !caps: !dyn
+    fn legacy_route<R, V, W>(route0: R) -> Option<LegacyRoute<V, W>> {
+        let route = (if (0 == 1) { sym("route") } else { route0 });
+        if (!pairp(route)) {
+            None
+        } else if al_eq(head(route), sym("prefix")) {
+            make_route(route_field_str(nth(1, route)), route_field_str(nth(2, route)), true, nth(3, route))
+        } else {
+            let pattern = route_field_str(nth(1, route));
+            let n = pattern.len();
+            if ((n > 0) && (al_at(pattern, al_wrap((n - 1))) == 42)) {
+                make_route(
+                    route_field_str(nth(0, route)),
+                    (&pattern[0..al_wrap((n - 1))] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
+                    true,
+                    nth(2, route)
+                )
             } else {
-                router_dispatch_loop(tail(routes), req, method, path)
+                make_route(route_field_str(nth(0, route)), pattern, None, nth(2, route))
             }
+        }
+    }
+
+    /// Builds the typed route table of a legacy route list, preserving declaration order and
+    /// skipping malformed entries exactly as the untyped dispatcher used to skip them.
+    // local
+    // !caps: !dyn
+    fn legacy_routes<R, V, W>(routes: Vec<R>, acc: Vec<LegacyRoute<V, W>>) -> Vec<LegacyRoute<V, W>> {
+        if routes.is_none() {
+            reverse(acc)
+        } else {
+            let rt = legacy_route(head(routes));
+            legacy_routes(tail(routes), (if rt.is_none() { acc } else { cons(rt, acc) }))
         }
     }
 
     /// Builds an HTTP request handler closure dispatching exact and prefix routes with 404 fallback.
+    /// Legacy route lists carry untyped handlers, so their effects stay dynamic; acr-http-router-typed
+    /// takes the same tables statically.
     // !caps: (!io !actors !dyn)
     pub fn acr_http_router<R, V, W>(routes: Vec<R>) -> impl Fn(HashMap<Symbol, V>) -> HashMap<Symbol, W> {
-        let normalized = normalize_routes(routes, None);
-        (|req: HashMap<Symbol, V>| -> HashMap<Symbol, W> {
-            let rq = (if (0 == 1) { sym("req") } else { req });
-            router_dispatch_loop(normalized, req, rq.get(sym(":method")), rq.get(sym(":path")))
-        })
+        acr_http_router_typed(legacy_routes(routes, None))
     }
 
     /// Parses one complete HTTP/1.1 request from fd + leftover buf, returning #('ok "" req next-buf)
@@ -2276,7 +2321,7 @@ pub mod acr_http {
     /// Serves sequential HTTP/1.1 keep-alive requests on one accepted TCP connection. A 1xx handler response
     /// ends it, or the peer would take the answer to its next pipelined request as this one's final response.
     // local
-    // !caps: (!io !actors !dyn)
+    // !caps: (!io !actors !e)
     fn conn_serve_loop<V, W>(fd: i64, buf: String, handler: impl Fn(HashMap<Symbol, V>) -> HashMap<Symbol, W>, cfg: HashMap<Symbol, i64>, rem_reqs: i64) -> Symbol {
         if (rem_reqs <= 0) {
             sym("max-requests")
@@ -2339,7 +2384,7 @@ pub mod acr_http {
 
     /// Per-connection green actor: serves requests, closes fd cleanly, and notifies reaper before exiting.
     // local
-    // !caps: (!io !actors !dyn)
+    // !caps: (!io !actors !e)
     fn conn_actor<V, W>(fd: i64, handler: impl Fn(HashMap<Symbol, V>) -> HashMap<Symbol, W>, cfg: HashMap<Symbol, i64>, reaper: Pid<HttpReaperMsg>) -> Symbol {
         conn_serve_loop(fd, "", handler, cfg, cfg.get(sym(":max-keep-alive-requests")));
         net::acr_tcp_close(fd);
@@ -2404,7 +2449,7 @@ pub mod acr_http {
     /// Connection spawner & crash-cleanup reaper: spawns unlinked connection actors, monitors them,
     /// and immediately closes any client fd whose connection actor crashed before normal cleanup.
     // local
-    // !caps: (!io !actors !dyn)
+    // !caps: (!io !actors !e)
     fn conn_reaper_loop<V, W>(handler: impl Fn(HashMap<Symbol, V>) -> HashMap<Symbol, W>, cfg: HashMap<Symbol, i64>, reaper_self: Pid<HttpReaperMsg>, active: HashMap<Pid<HttpConnMsg>, i64>) -> Symbol {
         let msg = recv();
         if (numberp(msg) && (!f64p(msg))) {
@@ -2503,6 +2548,7 @@ pub mod acr_http {
     }
 
     /// Builds supervisor specs for all listeners so shutdown covers the entire group.
+    /// The supervisor spawns each spec's actor dynamically, so the escaping accept actor needs !dyn here.
     // local
     // !caps: (!io !actors !dyn)
     fn http_listener_specs<E>(listeners: Vec<i64>, reaper: Pid<HttpReaperMsg>, poll_ms: i64, acc: Vec<E>) -> Vec<E> {
@@ -2520,7 +2566,7 @@ pub mod acr_http {
 
     /// Acquires all listeners before starting actors, returning nil if any bind fails.
     // local
-    // !caps: (!io !actors !dyn)
+    // !caps: (!io !actors !dyn !e)
     fn http_start_impl<U, V, W, X>(port: i64, handler: impl Fn(HashMap<Symbol, V>) -> HashMap<Symbol, W>, opts: Option<HashMap<Symbol, U>>, n: i64, reuseport: bool) -> Option<HashMap<Symbol, X>> {
         let lp = if al_truthy(reuseport) {
             net::acr_tcp_listen_reuseport_opt(port)
@@ -2586,7 +2632,7 @@ pub mod acr_http {
 
     /// Starts an exclusive HTTP server with concurrent acceptors sharing one listener by default.
     /// :reuseport t explicitly permits kernel port sharing; :acceptors sets the count (1..16).
-    // !caps: (!io !actors !dyn)
+    // !caps: (!io !actors !dyn !e)
     pub fn acr_http_start<U, V, W, R>(port: i64, handler: impl Fn(HashMap<Symbol, V>) -> HashMap<Symbol, W>, opts: Option<HashMap<Symbol, U>>) -> R {
         let n = opt_i64(opts, sym(":acceptors"), (if (port < 0) { 1 } else { 4 }));
         let reuseport = (
@@ -2602,13 +2648,13 @@ pub mod acr_http {
     }
 
     /// Starts a green-actor HTTP/1.1 server on port with default options, returning a server handle map.
-    // !caps: (!io !actors !dyn)
+    // !caps: (!io !actors !dyn !e)
     pub fn acr_http_listen<V, W, R>(port: i64, handler: impl Fn(HashMap<Symbol, V>) -> HashMap<Symbol, W>) -> R {
         acr_http_start(port, handler, HashMap::new())
     }
 
     /// Alias for acr-http-listen starting a green-actor HTTP/1.1 server on port with default options.
-    // !caps: (!io !actors !dyn)
+    // !caps: (!io !actors !dyn !e)
     pub fn acr_http_serve<V, W, R>(port: i64, handler: impl Fn(HashMap<Symbol, V>) -> HashMap<Symbol, W>) -> R {
         acr_http_start(port, handler, HashMap::new())
     }
@@ -2811,7 +2857,7 @@ pub mod acr_http {
     /// Serves sequential HTTP/1.1 keep-alive requests over one accepted TLS 1.3 connection.
     /// Returns the latest usable TLSConnection for authenticated close_notify, or nil if already closed.
     // local
-    // !caps: (!io !actors !dyn)
+    // !caps: (!io !actors !e)
     fn https_conn_serve_loop<V, W>(conn: tls::Tlsconnection, buf: String, handler: impl Fn(HashMap<Symbol, V>) -> HashMap<Symbol, W>, cfg: HashMap<Symbol, i64>, rem_reqs: i64, reaper: Pid<HttpsReaperMsg>) -> Option<tls::Tlsconnection> {
         if (rem_reqs <= 0) {
             conn
@@ -2875,7 +2921,7 @@ pub mod acr_http {
 
     /// Per-connection green actor for HTTPS: serves keep-alive requests, sends close_notify, and notifies reaper.
     // local
-    // !caps: (!io !actors !dyn)
+    // !caps: (!io !actors !e)
     fn https_conn_actor<V, W>(conn: tls::Tlsconnection, handler: impl Fn(HashMap<Symbol, V>) -> HashMap<Symbol, W>, cfg: HashMap<Symbol, i64>, reaper: Pid<HttpsReaperMsg>) -> Symbol {
         let final_conn = https_conn_serve_loop(conn, "", handler, cfg, cfg.get(sym(":max-keep-alive-requests")), reaper);
         if (!final_conn.is_none()) {
@@ -2922,7 +2968,7 @@ pub mod acr_http {
     /// Connection spawner & crash-cleanup reaper for HTTPS connections.
     /// Tracks only raw TCP fds (never stale TLSConnection seq state) so crash/stop cleanup cannot reuse an AEAD nonce.
     // local
-    // !caps: (!io !actors !dyn)
+    // !caps: (!io !actors !e)
     fn https_reaper_loop<V, W>(handler: impl Fn(HashMap<Symbol, V>) -> HashMap<Symbol, W>, cfg: HashMap<Symbol, i64>, reaper_self: Pid<HttpsReaperMsg>, active: HashMap<Pid<HttpsTracked>, i64>) -> Symbol {
         let msg = recv();
         if (pairp(msg) && al_eq(head(msg), sym("accept-tls"))) {
@@ -2979,7 +3025,7 @@ pub mod acr_http {
 
     /// Binds, supervises and wires the server actors for acr-https-serve-opts, returning handle map or nil.
     // local
-    // !caps: (!io !fs-ro !actors !dyn)
+    // !caps: (!io !fs-ro !actors !dyn !e)
     fn https_start_impl<U, V, W, X>(port: i64, handler: impl Fn(HashMap<Symbol, V>) -> HashMap<Symbol, W>, cert_der: String, priv_seed: String, opts: Option<HashMap<Symbol, U>>) -> Option<HashMap<Symbol, X>> {
         let lp = net::acr_tcp_listen_opt(port);
         if lp.is_none() {
@@ -3032,7 +3078,7 @@ pub mod acr_http {
 
     /// Starts a supervised green-actor HTTPS (TLS 1.3) server on port with handler, Ed25519 cert/seed, and opts.
     /// Returned server handle works with acr-http-port and acr-http-stop.
-    // !caps: (!io !fs-ro !actors !dyn)
+    // !caps: (!io !fs-ro !actors !dyn !e)
     pub fn acr_https_serve_opts<U, V, W, R>(port: i64, handler: impl Fn(HashMap<Symbol, V>) -> HashMap<Symbol, W>, cert_der: String, priv_seed: String, opts: Option<HashMap<Symbol, U>>) -> R {
         let srv = if (0 == 1) {
             sym("server")
@@ -3043,7 +3089,7 @@ pub mod acr_http {
     }
 
     /// Starts a supervised green-actor HTTPS (TLS 1.3) server on port with default options.
-    // !caps: (!io !fs-ro !actors !dyn)
+    // !caps: (!io !fs-ro !actors !dyn !e)
     pub fn acr_https_serve<V, W, R>(port: i64, handler: impl Fn(HashMap<Symbol, V>) -> HashMap<Symbol, W>, cert_der: String, priv_seed: String) -> R {
         acr_https_serve_opts(port, handler, cert_der, priv_seed, HashMap::new())
     }
@@ -3515,7 +3561,7 @@ pub mod acr_http {
     }
 
     /// Starts a supervised HTTP/1.1 server with 1..16 listeners on the same bind address.
-    // !caps: (!io !actors !dyn)
+    // !caps: (!io !actors !dyn !e)
     pub fn acr_http_serve_multi<U, V, W, R>(port: i64, handler: impl Fn(HashMap<Symbol, V>) -> HashMap<Symbol, W>, n_acceptors: i64, opts: Option<HashMap<Symbol, U>>) -> R {
         let srv = if (0 == 1) {
             sym("server")
