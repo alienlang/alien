@@ -251,10 +251,9 @@ xa_ffi_raw_type_atom(RawTy) ->
         end
     end.
 
-%% Check exact §3.2 Alien type compatibility between an FFI boundary type and an Alien param/return annotation. `any` or
-%% unannotated targets carry the full 64-bit range of `i64`/`u64`/`c-ptr` (BigInt outside the fixnum range); `int`,
-%% `i64` and `fixnum` targets are the 61-bit checked form, so a value outside [-2^60, 2^60-1] fails cleanly with the
-%% i64 overflow error.
+%% Check exact §3.2 Alien type compatibility between an FFI boundary type and an Alien param/return annotation. `any`,
+%% unannotated, and exact `int` (`norm-ty = "int"`) targets carry the full 64-bit range of `i64`/`u64`/`c-ptr` (BigInt
+%% outside the fixnum range); `i64` and `fixnum` (`norm-ty = 1`) are the 61-bit checked form, rejected for `u64`/`c-ptr`.
 xa_ffi_alien_type_compat_p(FfiTy, NormTy, RawTy, IsRetP) ->
     Ratom = xa_ffi_raw_type_atom(RawTy),
     case (al_truthy(IsRetP) andalso (FfiTy =:= "void")) of
@@ -262,15 +261,15 @@ xa_ffi_alien_type_compat_p(FfiTy, NormTy, RawTy, IsRetP) ->
         false -> case ((NormTy =:= 0) andalso ((Ratom =:= nil orelse Ratom =:= []) orelse (Ratom =:= "any"))) of
             true -> true;
             false -> case (FfiTy =:= "i64") of
-                true -> ((NormTy =:= 1) andalso
+                true -> (((NormTy =:= 1) orelse (NormTy =:= "int")) andalso
                     ((Ratom =:= nil orelse Ratom =:= []) orelse
                         (Ratom =:= "int") orelse
                         (Ratom =:= "i64") orelse
                         (Ratom =:= "fixnum")));
                 false -> case ((FfiTy =:= "u64") orelse (FfiTy =:= "c-ptr")) of
-                    true -> ((NormTy =:= 1) andalso ((Ratom =:= nil orelse Ratom =:= []) orelse (Ratom =:= "int")));
+                    true -> ((NormTy =:= "int") andalso ((Ratom =:= nil orelse Ratom =:= []) orelse (Ratom =:= "int")));
                     false -> case ((FfiTy =:= "i32") orelse (FfiTy =:= "u32")) of
-                        true -> ((NormTy =:= 1) andalso
+                        true -> (((NormTy =:= 1) orelse (NormTy =:= "int")) andalso
                             ((Ratom =:= nil orelse Ratom =:= []) orelse
                                 (Ratom =:= "i64") orelse
                                 (Ratom =:= "int") orelse

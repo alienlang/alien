@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 1327 fns, 0 structs | 147 effectful]
+% [Alien pure view (erlang) | 1457 fns, 0 structs | 161 effectful]
 % effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=2, io=9
 -module(alien_mod).
--export([xae_ok_sentinel/0, xae_ret_sentinel/0, xae_err_sentinel/0, xae_mv_sentinel/0, xae_lam_ret_tag/0, xae_future_sentinel/0, xae_raw_struct_tag/0, xae_nan_map_tag/0, xae_make_raw_struct/2, xae_raw_struct_p/1, xae_raw_struct_rkind/1, xae_raw_struct_inner/1, xae_make_nan_map/2, xae_nan_map_p/1, xae_nan_map_base/1, xae_nan_map_entries/1, xae_mapp/1, xae_vecp/1, xae_plain_vec_p/1, xae_map_len_val/1, xae_vec_unwrap/1, xae_raise/1, xae_raise_nonl/1, xae_err_text/1, xae_mvp/1, xae_single/1, xae_fix61p/1, xae_to_fix61/1, xae_clo_flags/6, xae_make_clo_tr/11, xae_make_clo_t/10, xae_make_lam_clo/7, xae_make_clo_cd/8, xae_make_clo_c/7, xae_make_clo/5, xae_make_builtin/1, xae_make_raw_ctor/6, xae_make_future_id/2, xae_make_future/1, xae_futurep/1, xae_genv_node/1, xae_genv_peers/1, xae_genv_crashed/1, xae_genv_is_child/1, xae_genv_structs/1, xae_genv_stash/1, xae_genv_id/1, xae_genv_pure_p/1, xae_genv_ctr/1, xae_genv_chk/1, xae_genv_fcache/1, xae_genv_barrier/1, xae_genv_try_depth/1, xae_genv_nest_try/1, xae_genv_arena_depth/1, xae_genv_with_bindings/2, xae_genv_with_node/2, xae_genv_with_peers/2, xae_genv_with_crashed/2, xae_genv_with_structs/2, xae_genv_with_stash/2, xae_genv_with_depth/2, xae_genv_with_ctr/2, xae_genv_with_chk/2, xae_genv_with_fcache/2, xae_genv_with_barrier/2, xae_genv_with_try_depth/2, xae_genv_with_nest_try/2, xae_genv_with_arena_depth/2, xae_lenv_find/2, xae_unbound_sentinel/0, xae_hot_bi_p/1, xae_env_define_global/3, xae_list_all_p/2, xae_list_any_p/2, xae_list_map_acc/3, xae_proper_list_len_loop/2, xae_check_proper_list/2, xae_type_name/1, xae_arity_display_name/1, xae_raise_arity/3, xae_raise_arity_min/3, xae_len_gt_p/2, xae_arity0/2, xae_arity1/2, xae_arity2/2, xae_arity3/2, xae_arity4/2, xae_expect_int/2, xae_expect_idx/2, xae_expect_cidx/2, xae_expect_i64/2, xae_expect_str/2, xae_expect_vec/2, xae_expect_map/2, xae_expect_pid/2, xae_expect_slice/2, xae_expect_f64num/2, xae_check_str_list/2, xae_check_str_list_long/1, xae_check_sym_list/2, xae_esc_char/2, xae_esc_loop/4, xae_escape_str/1, xae_is_quote_form/1, xae_collect_list/2, xae_push_rev_elems/2, xae_push_vec_elems/3, xae_fmt_loop/2, xae_format_sexp/1, xae_spaces_loop/2, xae_spaces/1, xae_fmt_list_sep/3, xae_fmt_pretty_items/4, xae_format_pretty/2, xae_format_program_loop/2, xae_format_program/1, xae_unesc_char/2, xae_scan_str/6, xae_all_digits/3, xae_is_int_str/1, xae_fl_digits/3, xae_fl_exp_end/3, xae_fl_lit_p/1, xae_wrap_quotes/2, xae_dot_marker/0, xae_dot_p/1, xae_undot/1, xae_fix_dots/2, xae_build_dotted_rev/2, xae_has_dot_penult/1, xae_close_frame/2, xae_skip_shebang/2, xae_parse_lisp/1, xae_assq/2, xae_eqt_new/0, xae_eqt_has/2, xae_eqt_add/2, xae_eqt_get/2, xae_eqt_put/3, xae_push_vec_work/3, xae_push_map_work/3, xae_push_entries_work/2, xae_pure_loop/2, xae_is_pure_p/1, xae_check_pure/2, xae_wire_needs_pack_loop/2, xae_wire_needs_pack_p/1, xae_wp_take/3, xae_wp_split/3, xae_wp_pair_slots/2, xae_wp_push_vec/3, xae_wp_push_map/3, xae_wp_push_entries/2, xae_wp_build/2, xae_wire_pack_loop/5, xae_wire_pack_go/4, xae_wire_pack/1, xae_dag_resolve/2, xae_dag_resolve_list/3, xae_dag_resolve_map/3, xae_dag_resolve_entries/3, xae_wire_unpack_dag_loop/4, xae_wire_unpack/1, xae_pid_node_id/1, xae_pid_local_id/1, xae_snap_clo/2, xae_snap_lenv/3, xae_snap_fn/1, xae_snap_genv_loop/3, xae_snap_genv/1, xae_restore_lenv/3, xae_restore_val/2, xae_restore_genv_loop/3, xae_actor_entry/4, xae_recv_raw_blocking/1, xae_recv_raw_timeout/2, xae_recv_mbox_until/2, xae_recv_loop/1, xae_recv_timeout_loop/2, xae_depth_limit_p/2, xae_sync_depth/2, xae_unsync_depth/3, xae_eval_nt_raw_d/4, xae_eval_nt_raw/3, xae_eval_nt/3, xae_apply_nt/3, xae_apply_task/3, xae_apply_task_nt/3, xae_eval_seq_d/4, xae_eval_args_loop_d/5, xae_extract_bind_lhs/1, xae_eval_let_bnds_d/7, xae_eval_letstar_bnds_d/4, xae_bind_mv_vars/3, xae_case_match_list/2, xae_case_check_datums/1, xae_case_proper_p/1, xae_case_float_key_p/1, xae_cond_default_p/3, xae_eval_par_let_bnds_d/4, xae_eval_catch/3, xae_eval_with_arena_d/4, xae_bind_params_loop/5, xae_pack_rest_args_loop/5, xae_pack_rest_args/3, xae_large_apply_builtin_p/1, xae_callee_apply_name/1, xae_raise_apply_limit/1, xae_walk_apply_tail/3, xae_walk_apply_tail_unbounded/2, xae_flatten_apply_args/4, xae_check_contract_list/5, xae_check_decreases_list/4, xae_bind_params_fast/4, xae_apply_tail/3, xae_match_list_elems/4, xae_match_vec_elems/6, xae_match_or_pats/4, xae_struct_lookup/2, xae_dvar_lookup/2, xae_is_adt_variant_sym_p/2, xae_is_adt_match_p/2, xae_norm_top_pat/2, xae_match_pat/4, xae_pat_check_dups_list/3, xae_pat_check_dups_or/4, xae_pat_check_dups/3, xae_pat_or_vars/3, xae_pat_or_vars_list/3, xae_var_keys_in_p/2, xae_pat_check_or_alts/3, xae_pat_check_ors/2, xae_pat_check_ors_list/2, xae_split_match_clause/1, xae_validate_match_clauses/3, xae_eval_match_clauses_d/6, xae_known_type_sym_p/1, xae_atomic_type_sym_p/1, xae_type_fbip_base_p/1, xae_sym_bang_p/1, xae_type_has_top_bang_p/1, xae_fn_eff_sym_shape_p/1, xae_fn_eff_list_shape_p/1, xae_fn_eff_shape_p/1, xae_validate_fn_eff_shape/1, xae_validate_fn_eff_list/2, xae_validate_fn_eff/2, xae_check_bang_type/1, xae_validate_type_expr_list/2, xae_validate_type_expr_bangs_in/3, xae_validate_type_expr_bangs/1, xae_vec_len_max/0, xae_vec_len_index_p/2, xae_vec_len_ok_p/1, xae_typed_vec_head_p/1, xae_typed_vec_pfx/1, xae_vec_len_form_p/3, xae_typed_vec_len_form_p/3, xae_eff_sym_shape_p/1, xae_eff_list_elems_shape_p/1, xae_eff_arg_shape_p/1, xae_eff_list_type_arg_p/2, xae_eff_list_shape_p/1, xae_tparam_is_eff_p/1, xae_eff_type_arg_p/2, xae_validate_targ_pos/7, xae_validate_targ_list_pos/7, xae_validate_targ_list_shape/1, xae_parse_tparams_loop/4, xae_parse_tcon_traits/5, xae_parse_tcon_entry/3, xae_parse_fn_tparams_loop/6, xae_parse_type_hdr/2, xae_def_hdr_name/1, xae_parse_fn_hdr/1, xae_parse_type_alias_hdr/1, xae_split_mod_prefix_loop/3, xae_split_mod_prefix/1, xae_lookup_tdecl_arity/2, xae_lookup_tdecl_params/2, xae_lookup_alias/2, xae_alias_refs_list/4, xae_alias_refs_loop/4, xae_alias_check_dfs_list/4, xae_alias_check_dfs/4, xae_alias_check_all/3, xae_union_has_nonnil_p/1, xae_union_nonnil_members/2, xae_validate_union_members/4, xae_validate_union_members_shape/1, xae_validate_type_list/5, xae_validate_type_expr/6, xae_bind_tparam_sub/4, xae_expand_type_list_in/9, xae_subst_eff_list/3, xae_subst_eff/2, xae_alias_eff_item_ok_p/2, xae_alias_eff_list_ok_p/1, xae_alias_eff_syntax_p/1, xae_subst_fn_eff/2, xae_subst_eff_elems/3, xae_expand_type_in/6, xae_expand_type/5, xae_validate_and_expand_type_opts/5, xae_validate_and_expand_type/4, xae_validate_and_expand_ret_type/4, xae_chk_not_values_type/1, xae_validate_type_nobang/4, xae_validate_ret_type_nobang/4, xae_validate_qq_vec_types/7, xae_validate_qq_types/5, xae_validate_cond_types/4, xae_validate_let_bnds_types/4, xae_validate_case_types/4, xae_validate_match_types/5, xae_validate_exprs_types/4, xae_validate_expr_types/4, xae_validate_top_types/2, xae_unbang_type_str/1, xae_type_expr_list_p/3, xae_type_expr_p/3, xae_targ_list_p/3, xae_ret_mentions_result_loop/1, xae_ret_mentions_result_p/1, xae_ret_pred_head_p/1, xae_or_head_p/1, xae_or_members_type_p/3, xae_or_type_expr_p/3, xae_split_ret_refinement/3, xae_cap_name_valid_p/1, xae_check_one_cap/2, xae_check_cap_list_loop/2, xae_check_cap_spec/2, xae_split_defun_cap/2, xae_rev_append/2, xae_split_contracts_loop/4, xae_rest_marker_p/1, xae_list_type_p/1, xae_validate_rest_type/6, xae_parse_rest_binder/6, xae_strip_param_types_loop/5, xae_strip_param_types/4, xae_parse_params_with_reqs_loop/8, xae_parse_lambda_bind_params_loop/8, xae_parse_lambda_params_rest/5, xae_parse_lambda_bind_params/5, xae_parse_params_with_reqs/5, xae_struct_pt/1, xae_norm_sym_type/1, xae_str_pfx_p/2, xae_opt_inner_pt/1, xae_or_pt_p/1, xae_opt_pt_p/1, xae_union_pt_p/1, xae_pt_member_p/2, xae_pt_dedup/2, xae_pts_any_trivial_p/1, xae_union_add_member/3, xae_norm_union_members/5, xae_norm_union_type/3, xae_norm_opt_type/1, xae_norm_type/3, xae_values_type_p/1, xae_ret_marker/3, xae_norm_types_list/4, xae_lam_ret_marker/3, xae_fix64p/1, xae_parse_uint_loop/4, xae_raw_struct_kind/2, xae_raw_struct_fields_ok_p/4, xae_union_ok_p/3, xae_union_name/2, xae_type_expected_name/1, xae_type_ok_p/3, xae_check_ptypes/4, xae_check_lam_ptypes/4, xae_check_ret_values_arity/3, xae_mv_pt_p/1, xae_lam_pt_p/1, xae_check_mv_slots/5, xae_check_rets/4, xae_pt_trivial_p/1, xae_pt_remove/3, xae_eval_seq_rt_d/6, xae_norm_rest_ptype/3, xae_params_ptypes/3, xae_all_trivial_p/1, xae_field_texpr_p/3, xae_defstruct_raw_fields/3, xae_field_pts/3, xae_all_i64_pts_p/1, xae_all_f64_pts_p/1, xae_raw_i64_pts/1, xae_opt_pts/1, xae_collect_sym_strs/2, xae_filter_val_tparams/2, xae_smap_add_all_tparams/2, xae_tparam_set/2, xae_chk_reserved_name/1, xae_defstruct_fields_loop/7, xae_validate_fields/4, xae_chk_struct_redecl/2, xae_eval_defstruct/2, xae_data_hash_loop/4, xae_data_alloc_base_loop/3, xae_data_base_tag/2, xae_data_fields_loop/8, xae_data_precheck_loop/3, xae_data_validate_loop/7, xae_data_commit_loop/6, xae_eval_data/2, xae_eval_type/2, xae_trait_key/1, xae_trait_m_key/1, xae_impl_key/2, xae_lookup_trait/2, xae_trait_of_method/2, xae_impl_fn_sym/3, xae_lookup_impl/3, xae_trait_method_rec/2, xae_impl_target_ok_p/2, xae_trait_tag_tyname/2, xae_trait_val_tyname/2, xae_trait_param_want/4, xae_trait_chk_arg_loop/7, xae_trait_chk_arg_tys/5, xae_make_trait_disp/4, xae_parse_trait_hdr/2, xae_trait_self_idx/3, xae_trait_chk_params/5, xae_trait_cap_form_p/1, xae_trait_chk_contracts/3, xae_parse_trait_method/5, xae_parse_trait_methods/6, xae_trait_register_methods/3, xae_trait_chk_free/3, xae_trait_chk_method_mods/2, xae_eval_trait/2, xae_subst_tparam/3, xae_eff_names/2, xae_eff_member_p/2, xae_eff_subset_p/2, xae_eff_same_p/2, xae_defun_cap_spec/1, xae_type_has_unique_p/1, xae_trait_chk_unique/4, xae_impl_def_head_p/1, xae_impl_chk_arity/5, xae_type_tree_proper_p/1, xae_struct_ref_type_p/1, xae_type_unstruct/1, xae_type_unstruct_list/2, xae_impl_sig_type/2, xae_impl_chk_type/9, xae_impl_chk_param_types/8, xae_params_bind_result_p/1, xae_trait_ctr_binds/3, xae_trait_wrap_preds/3, xae_trait_ctr_preds/4, xae_impl_build_method/7, xae_impl_methods_loop/8, xae_impl_chk_complete/4, xae_eval_impl/2, xae_tcon_params_of/3, xae_tcon_spec/3, xae_validate_constraint_traits/4, xae_validate_constraints/3, xae_tcon_chk_traits/4, xae_tcon_arg_tyname/5, xae_tcon_check_one/3, xae_tcon_check/3, xae_tcon_traits_of/2, xae_tcon_has_trait_p/2, xae_tcall_pmap/4, xae_tcall_drop_let/2, xae_tcall_drop_params/2, xae_tcall_chk_args/4, xae_tcall_chk_call/4, xae_tcall_walk/3, xae_tcall_walk_let_bnds/5, xae_tcall_walk_cond/3, xae_tcall_walk_case/3, xae_tcall_drop_pat_loop/3, xae_tcall_drop_pat/3, xae_tcall_walk_match_cls/4, xae_tcall_walk_qq/4, xae_tcall_walk_one/3, xae_tcall_chk_body/5, xae_chk_not_trait_method/2, xae_xat_hex/1, xae_xat_sanitize_loop/4, xae_xat_sanitize/1, xae_xat_hex_val/1, xae_xat_unsanitize_loop/4, xae_xat_helper_trait/1, xae_xat_impl_name/3, xae_xat_rfind_loop/4, xae_xat_rfind/2, xae_xat_split_us/4, xae_xat_impls_all_p/3, xae_xat_spec_tys_ok_p/3, xae_xat_comp_type/2, xae_xat_comp_prim/2, xae_xat_comp_decl/2, xae_xat_comp_types/3, xae_xat_spec_lookup/2, xae_xat_heads/2, xae_xat_heads_l/2, xae_xat_heads_all/1, xae_xat_ty_known_p/2, xae_xat_tp_inferable_p/4, xae_xat_chk_cons/5, xae_xat_decl_tyname/3, xae_xat_dvar_owner/2, xae_xat_quote_ty/1, xae_xat_all_ty_p/2, xae_xat_call_ret_ty/3, xae_xat_shadow_params/4, xae_xat_pat_push/2, xae_xat_shadow_pat_loop/3, xae_xat_shadow_pat/3, xae_xat_trait_param_want/4, xae_xat_chk_trait_args/7, xae_xat_chk_gen_tp_ty/4, xae_xat_chk_gen_impls/5, xae_xat_audit_call/6, xae_xat_audit_args/5, xae_xat_audit_thread/6, xae_xat_audit_case_cls/4, xae_xat_audit_cond_cls/6, xae_xat_audit_match_cls/5, xae_xat_audit_let_bnds/6, xae_xat_audit_qq/5, xae_xat_audit_form/4, xae_xat_audit_seq/4, xae_xat_audit_def_parts/8, xae_xat_depth_cap/0, xae_xat_expand_one/4, xae_xat_expand/4, xae_xat_bfs/4, xae_xat_roots/4, xae_xat_put/3, xae_xat_decl_head_p/1, xae_xat_param_preds/2, xae_xat_hdr_tpset_loop/2, xae_xat_prescan_def/2, xae_xat_prescan_defs/2, xae_xat_register_def/11, xae_xat_audit_top_def/2, xae_xat_audit_top_impl/2, xae_xat_audit_top_form/2, xae_xat_audit_program/2, xae_tcon_wrap_body/2, xae_parse_recv_clauses_loop/4, xae_recv_match_adt_p/2, xae_recv_check_pcls/3, xae_recv_reconcile_prefix/4, xae_recv_reconcile/5, xae_recv_match_first_arm_d/10, xae_recv_match_loop_d/11, xae_eval_recv_match_d/4, xae_mtp_shielded_bi_p/1, xae_shielded_bi_alias_name/1, xae_eval_and_d/4, xae_eval_or_d/4, xae_eval_cond_clauses_d/4, xae_vec_to_list/4, xae_eval_case_clauses_d/5, xae_eval_qq_vec_loop/7, xae_eval_qq_veclit_loop/5, xae_eval_qq/4, xae_proper_list_p/1, xae_thread_bad_head_p/1, xae_thread_validate_step/1, xae_thread_validate_steps/1, xae_thread_build_step/2, xae_eval_thread_steps_d/5, xae_eval_raw/3, xae_eval_top_progn/3, xae_eval/2, xae_bmac_wrap_arg/3, xae_bmac_build/7, xae_safe_car/2, xae_safe_cdr/2, xae_b_car/2, xae_b_cdr/2, xae_b_cadr/2, xae_b_cddr/2, xae_b_caar/2, xae_b_cdar/2, xae_b_list/2, xae_b_functionp/2, xae_push_eq_vec/5, xae_map_find_eq_key_loop/4, xae_map_find_eq_key/3, xae_f64_vec_has_nan_p/3, xae_f32_vec_has_nan_p/3, xae_host_map_vals_have_nan_p/2, xae_host_map_get_eq/4, xae_map_get_eq/4, xae_map_has_eq/3, xae_host_map_put_eq/4, xae_map_put_eq/4, xae_host_map_del_eq/3, xae_map_del_eq/3, xae_equal_map_get/3, xae_equal_map_key_order/3, xae_equal_map_entries/8, xae_equal_depth_hit/1, xae_memq/2, xae_equal_loop/5, xae_equal/2, xae_b_equal/2, xae_append_check_prefix/1, xae_append_chk_long_rev/1, xae_b_append/2, xae_length_val/1, xae_nth_walk/2, xae_b_nth/2, xae_b_elt/2, xae_assoc_loop/2, xae_member_loop/2, xae_expect_f64/2, xae_add_loop/2, xae_f64_add_loop/2, xae_b_add/2, xae_sub_loop/2, xae_f64_sub_loop/2, xae_b_sub/2, xae_mul_loop/2, xae_f64_mul_loop/2, xae_b_mul/2, xae_b_div/2, xae_b_mod/2, xae_b_string_append/2, xae_b_symbol_to_string/2, xae_b_string_eq_at/2, xae_b_string_find/2, xae_check_join_list/1, xae_b_string_join/2, xae_b_funcall/2, xae_b_apply/2, xae_b_read_file/2, xae_b_parse_lisp/2, xae_b_try_parse_lisp/2, xae_b_xa_std_parse_lisp_try/2, xae_fmt_print_items/3, xae_b_print/2, xae_b_print_err/2, xae_b_error/2, xae_b_vec/2, xae_vec_len_val/1, xae_vec_ref_val/2, xae_b_vec_set/2, xae_b_map_get/2, xae_val_has_raw_loop/2, xae_unwrap_raw_vec/5, xae_unwrap_raw_map/4, xae_unwrap_raw_entries/3, xae_unwrap_raw_go/2, xae_unwrap_raw_deep/1, xae_deco_keys_loop/2, xae_raw_ms_merge/3, xae_raw_ms_pass/2, xae_raw_ms_loop/1, xae_raw_undeco/2, xae_raw_singles/2, xae_prepend_entry_keys/2, xae_map_keys/2, xae_b_bytes_concat/2, xae_b_bytes_patch_u32/2, xae_b_fx_sub/2, xae_check_spawn_args/1, xae_b_spawn/2, xae_b_make_pid/2, xae_b_send/2, xae_b_recv/2, xae_b_recv_timeout/2, xae_b_node_listen/2, xae_b_node_connect/2, xae_mod_alpha_p/1, xae_mod_rest_p/1, xae_mod_valid_seg_loop/3, xae_mod_valid_seg_p/1, xae_mod_valid_name_loop/5, xae_mod_valid_name_p/1, xae_mod_last_slash/3, xae_base_name/1, xae_name_mod/1, xae_qual_name_ok_p/1, xae_mod_has_forms_p/1, xae_mod_check_no_slash_sym/2, xae_mod_add_struct_defs/3, xae_mod_add_data_var_defs/3, xae_mod_add_data_vars/4, xae_mod_add_exports_loop/3, xae_mod_field_texpr_p/3, xae_mod_raw_struct_fields/3, xae_mod_sym_list_len/2, xae_mod_try_type_hdr/1, xae_mod_prescan_types_safe/2, xae_mod_prescan_exp_syms/2, xae_mod_prescan_mod_exports/2, xae_mod_filter_exp_types/4, xae_mod_prescan_mod_exptyps/2, xae_mod_scan_imp_opts/4, xae_mod_put_imp_types/5, xae_mod_scan_imp_types/3, xae_mod_prescan_types/2, xae_mod_scan_body/8, xae_mod_trait_decl_name/2, xae_mod_trait_method_names/3, xae_mod_add_trait_defs/2, xae_mod_trait_exp_map/3, xae_mod_add_trait_exports/3, xae_mod_verify_exports/4, xae_mod_macro_names/2, xae_mod_collect_loop/7, xae_mod_parse_only_list/4, xae_mod_parse_imp_opts/6, xae_mod_bind_unqual_keys/6, xae_mod_process_import/6, xae_mod_is_exported_type_p/3, xae_mod_is_adt_ctor_p/3, xae_mod_rw_sym/4, xae_mod_env_tpset/1, xae_mod_env_with_tpset/2, xae_mod_rw_type/3, xae_mod_rw_type_list/4, xae_mod_pat_eval/4, xae_mod_subpat_eval/4, xae_mod_pat_list/4, xae_mod_add_syms_lex/2, xae_mod_rw_bnd_pair/3, xae_mod_rw_bnd_names/2, xae_mod_rw_let_bnds/6, xae_mod_rw_cond_cls/4, xae_mod_rw_case_cls/4, xae_mod_rw_match_cls/5, xae_mod_rw_params/3, xae_mod_params_binders/2, xae_mod_rw_params_loop/4, xae_mod_rw_param_spec/3, xae_mfl_consume_p/1, xae_mfl_derive_p/1, xae_mfl_lookup_p/1, xae_mfl_memq/2, xae_mfl_name_in_p/2, xae_mfl_names_in_p/2, xae_mfl_quote_form_p/1, xae_mfl_definer_quote_p/1, xae_mfl_sub/4, xae_mfl_list/4, xae_mfl_call_form_p/1, xae_mfl_any_quote_p/1, xae_mfl_lookup_args_in/5, xae_mfl_lookup_args/4, xae_mfl_list_args/3, xae_mfl_push_vec/4, xae_mfl_qq_loop/4, xae_mfl_clauses/4, xae_mfl_body_clauses/4, xae_mfl_let_bnds/3, xae_mfl_call/7, xae_mfl_expr/4, xae_mfl_body_loop/3, xae_mfl_def_body/1, xae_mfl_specs/2, xae_mfl_has_macro_p/1, xae_mfl_pass/3, xae_mfl_grow/2, xae_mfl_nodes/2, xae_mfl_fix/2, xae_mfl_module/1, xae_mtp_hole_p/1, xae_mtp_hole/3, xae_mtp_opaque/3, xae_mtp_sym/3, xae_mtp_bind/2, xae_mtp_rev_onto/2, xae_mtp_sub/4, xae_mtp_list_loop/5, xae_mtp_list/4, xae_mtp_params_ok/1, xae_mtp_rw_type_list/4, xae_mtp_rw_type/3, xae_mtp_hdr_tps_ok/1, xae_mtp_hdr_ok/1, xae_mtp_hdr_tpset/2, xae_mtp_rw_hdr_list/4, xae_mtp_rw_hdr/3, xae_mtp_rw_ret/4, xae_mtp_params_scope/2, xae_mtp_params_loop/5, xae_mtp_params/4, xae_mtp_lambda/4, xae_mtp_contracts_body/5, xae_mtp_def/4, xae_mtp_bnds_ok/1, xae_mtp_bnds_loop/7, xae_mtp_let/4, xae_mtp_bind_form/4, xae_mtp_cond_cls/5, xae_mtp_case_cls/5, xae_mtp_pat_has_hole/1, xae_mtp_pat_syms/2, xae_mtp_match_cls/6, xae_mtp_call_head/3, xae_mtp_expr/4, xae_mtp_def_names/2, xae_mod_tpl_root/3, xae_mod_rw_qq_vec/7, xae_mod_rw_qq/4, xae_mod_rw_csym/4, xae_mod_bnds_pair_list_p/1, xae_mod_all_proper_pairs_p/1, xae_mod_rw_expr/3, xae_mod_rw_exprs_loop/4, xae_mod_rw_exprs/3, xae_mod_all_types_map/1, xae_mod_collect_typs_unqual/4, xae_mod_lookup_type_arity/4, xae_mod_type_expr_list_p/5, xae_mod_type_expr_p/5, xae_mod_rw_ret_sig/3, xae_mod_rw_contracts_body/4, xae_mod_env_mt/1, xae_mfl_copyset/3, xae_mod_rw_def_form/2, xae_mod_rw_struct_fields/4, xae_rev_onto/2, xae_mod_rw_data_vars/5, xae_mod_rw_top_hdr/2, xae_mod_rw_def_copy/2, xae_mod_rw_trait_ctrs/4, xae_mod_rw_trait_msig/4, xae_mod_rw_trait_method/5, xae_mod_rw_trait_methods/6, xae_mod_rw_trait_form/2, xae_mod_tp_set/2, xae_mod_rw_impl_method/4, xae_mod_rw_impl_methods/5, xae_mod_rw_impl_form/2, xae_mod_rw_hdr_tnames/3, xae_mod_rw_hdr_tcon/2, xae_mod_rw_hdr_tcons/3, xae_mod_rw_def_hdr_cons/2, xae_mod_rw_top_list_u/5, xae_mod_ac_inc/2, xae_mod_ac_consume/2, xae_mod_build_authcounts/2, xae_mod_chk_mtop_inner_def/1, xae_mod_add_privs_for/4, xae_mod_build_privmap_loop/3, xae_mod_priv_of_fn/1, xae_mod_chk_priv_stk/3, xae_mod_enforce_privs_loop/5, xae_mod_imp_only_set/2, xae_mod_imp_unqual_opts/3, xae_mod_imp_add_types/6, xae_mod_imp_types_step/3, xae_mod_top_decl_defs/4, xae_expand_modules_with_privs_u/1, xae_prescan_collect_loop/5, xae_prescan_validate_aliases/2, xae_prescan_type_decls_soft/2, xae_prescan_type_decls_loop/2, xae_pv_plen/2, xae_pv_member/2, xae_pv_internal_op_p/1, xae_pv_xa_pfx_p/1, xae_pv_licm_pfx_p/1, xae_pv_bad_bind_p/2, xae_pv_bad_val_sym_p/1, xae_pv_bad_op_head_p/1, xae_pv_forbid/1, xae_pv_case_else_p/1, xae_pv_shape_special_p/1, xae_pv_shape_let_bnds/2, xae_pv_shape_params/1, xae_pv_shape_lambda_bind_params/1, xae_pv_shape_case_cls/2, xae_pv_shape_cond_cls/1, xae_pv_shape_match_cls/1, xae_pv_shape_form_b/3, xae_pv_shape_form_a/3, xae_pv_shape_form/2, xae_pv_shape_form_c/2, xae_pv_decl/1, xae_pv_decl_list/1, xae_pv_exprs/2, xae_pv_clauses_bodies/1, xae_pv_clauses_all/1, xae_pv_recv_clauses/1, xae_pv_let_bnds/1, xae_pv_syms_or_exprs/2, xae_pv_typed_params/1, xae_pv_param_list_p/1, xae_pv_chk_xat_name/1, xae_pv_def_form/1, xae_pv_chk_dotted_params/1, xae_pv_chk_dotted_entries/1, xae_pv_impl_body/1, xae_pv_impl_clauses/1, xae_pv_trait_form/2, xae_pv_form_b/3, xae_pv_qq_list/2, xae_pv_qq_vec/4, xae_pv_qq_walk/2, xae_pv_binder_name/1, xae_pv_dup_binders/4, xae_pv_dup_let_bnds/3, xae_pv_case_key_tag/1, xae_pv_case_keys/2, xae_pv_case_dups/2, xae_pv_dup_form/2, xae_pv_form/4, xae_pv_expr/2, xae_prevalidate/1, xae_pvi_qq_list/2, xae_pvi_qq_vec/4, xae_pvi_qq_walk/2, xae_pvi_let_bnds/1, xae_pvi_list/1, xae_pvi_mac_params/1, xae_pvi_def_params/1, xae_pvi_expr/1, xae_pvi_top/1, xae_pvi_top_list/1, xae_pvi_forms/1, xae_eval_forms_loop/3, xae_mac_bind_one/2, xae_mac_bind_ps/2, xae_has_defmacro_p/1, xae_mac_cap_spec_p/1, xae_mac_xam_pfx_p/1, xae_mac_reserved_p/1, xae_mac_mgid_loop/4, xae_mac_mg_collect/2, xae_mac_ids_put/2, xae_mac_derived_p/4, xae_mac_sym_in_loop/2, xae_mac_chk_out_loop/8, xae_mac_tag_forms/3, xae_mac_chk_progn_defmacro/1, xae_mac_chk_no_xam/1, xae_mac_parse_params/4, xae_mac_rw_gs_vec/5, xae_mac_rw_gs/3, xae_mac_parse_mg_id/4, xae_mac_mg_ids/2, xae_mac_max_mg/2, xae_mac_uses_code_qq_vec/6, xae_mac_uses_code_qq/4, xae_mac_push_lex/3, xae_mac_uses_let_bnds/5, xae_mac_uses_case_cls/3, xae_mac_uses_match_cls/4, xae_mac_uses_code/2, xae_mac_uses_any/2, xae_mac_collect_set/2, xae_mac_bind_args/5, xae_mac_apply/5, xae_mac_exp_list/7, xae_mac_exp_qq_vec/10, xae_mac_exp_qq/7, xae_mac_exp_let_bnds/9, xae_mac_exp_cond/7, xae_mac_exp_case/7, xae_mac_push_any/2, xae_mac_pat_lex/2, xae_mac_clause_pat_lex/2, xae_mac_exp_match/8, xae_mac_exp_tsteps/7, xae_mac_exp_expr/7, xae_mac_exp_top_mac/6, xae_mac_exp_params/7, xae_mac_wrap_mtop_onto/3, xae_mac_ret_refinement_p/1, xae_mac_exp_impl_members/6, xae_mac_exp_top_loop/6, xae_mac_def_has_cap_p/1, xae_mac_blocked_pass/3, xae_mac_blocked_closure/2, xae_mac_try_eval/2, xae_mac_prep_wave/7, xae_mac_chk_fn_clash/2, xae_mac_run_waves_acc/8, xae_mod_chk_all_privs_pre/2, xae_nfl_has_f64/1, xae_nfl_push_vec_elems/4, xae_nfl_rev_kids/2, xae_nfl_pk3/6, xae_nfl_list_len/2, xae_nfl_list_tail/1, xae_nfl_pop_n/3, xae_nfl_f64_atom/2, xae_nfl_vec_mode/1, xae_nfl_modes/2, xae_nfl_visit_qq_pair/4, xae_nfl_visit_pair/4, xae_nfl_visit/4, xae_nfl_loop/2, xae_norm_f64_lits/1, xae_mh_copy_form_p/1, xae_mh_strip_loop/2, xae_smv_table/2, xae_smv_decl_loop/2, xae_smv_table_loop/3, xae_smv_table_form/3, xae_smv_type_hdr/1, xae_smv_add_tps/2, xae_smv_table_struct/4, xae_smv_table_data/3, xae_smv_variants/4, xae_smv_raw_ftypes/4, xae_smv_put_vars/3, xae_smv_id_sub/2, xae_smv_expand_type/3, xae_smv_ta/5, xae_smv_ta_list/5, xae_smv_bind_sub/3, xae_smv_var/2, xae_smv_pvar_p/3, xae_smv_dup_loop/8, xae_smv_dup_push_or/5, xae_smv_flat_vars/4, xae_smv_collect_ors/2, xae_smv_check_or_vars/3, xae_smv_check_or_list/3, xae_smv_check_or_alts/4, xae_smv_split_all/2, xae_smv_check_dups/3, xae_smv_detect_pat/2, xae_smv_detect/2, xae_smv_any_adt_pat/2, xae_smv_any_adt/2, xae_smv_simple_fields_p/2, xae_smv_member_p/2, xae_smv_chk_arity/3, xae_smv_or_check/8, xae_smv_adt_validate/6, xae_smv_sub_or/3, xae_smv_ung_rows/3, xae_smv_targ_for/4, xae_smv_subst/3, xae_smv_domains/3, xae_smv_resolve/3, xae_smv_wild_p/2, xae_smv_wild_row_p/2, xae_smv_all_wild_p/2, xae_smv_wilds/2, xae_smv_replace_col/4, xae_smv_flat_ors/2, xae_smv_expand_rows/3, xae_smv_expand_alts/4, xae_smv_find_col/4, xae_smv_col_nonwild_p/3, xae_smv_spec_rows/6, xae_smv_push_vars/8, xae_smv_exhaust/3, xae_smv_check_exhaust/8, xae_smv_pt_chk/3, xae_smv_pt_chk_list/3, xae_smv_has_or_vars/3, xae_smv_find_or/2, xae_smv_find_or_cont/2, xae_smv_plug_alts/3, xae_smv_plug/2, xae_smv_dist_ors/3, xae_smv_arm_chk/3, xae_smv_arms_chk/3, xae_smv_norm_adt/2, xae_smv_scrut_targs/3, xae_smv_adt_pat_chk/2, xae_smv_adt_pat_chk_list/2, xae_smv_adt_arm_chk/2, xae_smv_adt_arms_chk/2, xae_smv_match/3, xae_smv_parse_recv/4, xae_smv_detect_recv/2, xae_smv_any_adt_recv/2, xae_smv_recv_loop/3, xae_smv_chk_bnd/1, xae_smv_walk/2, xae_smv_walk_list/2, xae_smv_walk_cond/2, xae_smv_walk_bodies/2, xae_smv_walk_recv_bodies/2, xae_smv_walk_bnds/2, xae_smv_chk_bnds/1, xae_smv_walk_bnd_inits/2, xae_smv_walk_qq_vec/5, xae_smv_walk_qq/3, xae_smv_lambda_body/1, xae_smv_binders/2, xae_smv_push_any/2, xae_smv_param_names/2, xae_smv_bnd_names/2, xae_smv_cls_pat_syms/2, xae_smv_pat_syms/2, xae_smv_typed_params/5, xae_smv_scope/4, xae_smv_def/2, xae_smv_walk_param_preds/2, xae_smv_top_form/2, xae_smv_top/2, xae_smv_program/2, xae_unwrap_mod_top/1, xae_has_trait_p/1, xae_top_head/1, xae_trait_order_loop/4, xae_trait_order/1, xae_xat_bind_chk/1, xae_xat_chk_params/1, xae_xat_chk_bnds/1, xae_xat_chk_pat/1, xae_xat_chk_clauses/1, xae_xat_bnd_inits/2, xae_xat_push_param_preds/2, xae_xat_cls_exprs/2, xae_xat_chk_locals/1, xae_trait_macro_names/2, xae_trait_macro_hit_ms/3, xae_trait_chk_macros/2, xae_trait_chk_unqual_imports/2, xae_eval_program/2, xae_b_xa_jit_call/2, xae_b_sys_exec/2, xae_b_proc_spawn/2, xae_b_proc_write/2, xae_b_proc_read_line/2, xae_b_proc_wait/2, xae_pmap_loop/4, xae_b_pmap/2, xae_b_force/2, xae_pmap_vec_loop/6, xae_b_pmap_vec/2, xae_pfold_step/5, xae_pfold_list_loop/5, xae_pfold_elem/3, xae_pfold_idx_loop/8, xae_pfold_k/1, xae_pfold_chunks/11, xae_pfold_run/7, xae_b_pfold/2, xae_b_byte_scan/3, xae_b_bytes_skip_ws/2, xae_b_bytes_scan_atom/2, xae_b_bytes_find_byte/2, xae_b_bytes_find_non_ascii/2, xae_b_bounded_scan/3, xae_b_slice/2, xae_b_slice_eq/2, xae_check_alist/1, xae_map_from_pairs_loop/3, xae_b_map_from_pairs/2, xae_map_merge_loop/4, xae_map_merge_entries/3, xae_b_map_merge/2, xae_check_f64num_list/2, xae_expect_f64vec/2, xae_b_f64_vec_from_list/2, xae_b_f64_vec_axpy/2, xae_expect_i64vec/2, xae_expect_i64_elem/1, xae_check_i64_list/1, xae_b_i64_vec_make/2, xae_b_i64_vec_from_list/2, xae_b_i64_vec_set/2, xae_expect_f32vec/2, xae_expect_i32vec/2, xae_expect_u8vec/2, xae_expect_i32/2, xae_expect_u8/2, xae_check_i32_list/3, xae_check_u8_list/3, xae_check_f32_list/3, xae_b_f32_vec_make/2, xae_b_f32_vec_from_list/2, xae_b_i32_vec_make/2, xae_b_i32_vec_from_list/2, xae_i32_dot_loop/5, xae_b_i32_vec_dot/2, xae_b_u8_vec_make/2, xae_b_u8_vec_from_list/2, xae_b_u8_vec_copy_str/2, xae_b_u8_vec_find/2, xae_b_f64/2, xae_expect_pvec/2, xae_b_xa_pvec_ok_p/2, xae_b_xa_pvec_len/2, xae_b_xa_pvec_ref/2, xae_map_kv_loop/3, xae_b_map/2, xae_b_len/2, xae_b_at/2, xae_b_put/2, xae_b_str/2, xae_b_sym/2, xae_b_int/2, xae_b_byte/2, xae_b_map_get_or/2, xae_b_vec_get_or/2, xae_b_pvec_get_or/2, xae_b_list_head_or/2, xae_probe_native_nest_try/0, xae_try_unwrap/2, xae_b_xa_try/2, xae_dispatch_pure_2/3, xae_dispatch_pure_1/3, xae_unwrap_guard_mv/1, xae_dispatch_leaf/3, xae_dispatch_builtin/3, xae_reg_builtins/2, xae_make_env_ex/1, xae_del_syms/2, xae_make_pure_env/0, xae_make_env/0, xae_make_env_ct/0, xae_strip_trailing_nl/1, xae_try_run_ex/2, xae_try_run/2, xae_try_call/3, xae_try_parse_args/1, xae_assert_ok/3, xae_assert_run_ex/4, xae_assert_run/4, xae_assert_err/3, xae_test_vec/0, xae_test_mv/0, xae_test_fx/0, xae_test_case/0, xae_test_pmap/0, xae_test_bytes/0, xae_test_str/0, xae_test_vis/0, xae_assert_err_msg/4, xae_test_jit/0, xae_test_actor/0, xae_run_dist_node2/3, xae_dist_child_runner/5, xae_test_dist/0, xae_test_dist_try/1, xae_test_dist_at/1, xae_test_sys/0, xae_test_v2/0, xae_test_sprint234/0, xae_test_t9c/0, xae_test_t9c_xat/0, xae_assert_impl_sig_rejects/2, xae_run_suite_by_name/1, xae_parity_state_reuse/0, xae_parity_error_wording/0, xae_test_reserved_twins/0, xae_test_parity/0, xae_parity_wave2_typing/0, xae_parity_t7_types/0, xae_run_all_suites/3, xae_run_self_test/0, xae_cli_parse/9, xae_print_result/2, xae_cli_eval_file/5, xae_cli_eval_expr/3, xae_usage_line/0, xa_cli_main/0, al_toplevel/0]).
+-export([xae_ok_sentinel/0, xae_ret_sentinel/0, xae_err_sentinel/0, xae_mv_sentinel/0, xae_lam_ret_tag/0, xae_future_sentinel/0, xae_raw_struct_tag/0, xae_nan_map_tag/0, xae_make_raw_struct/2, xae_raw_struct_p/1, xae_raw_struct_rkind/1, xae_raw_struct_inner/1, xae_make_nan_map/2, xae_nan_map_p/1, xae_nan_map_base/1, xae_nan_map_entries/1, xae_mapp/1, xae_vecp/1, xae_plain_vec_p/1, xae_map_len_val/1, xae_vec_unwrap/1, xae_raise/1, xae_raise_nonl/1, xae_err_text/1, xae_mvp/1, xae_single/1, xae_fix61p/1, xae_to_fix61/1, xae_clo_flags/6, xae_make_clo_tr/11, xae_make_clo_t/10, xae_make_lam_clo/7, xae_make_clo_cd/8, xae_make_clo_c/7, xae_make_clo/5, xae_make_builtin/1, xae_make_raw_ctor/6, xae_make_future_id/2, xae_make_future/1, xae_futurep/1, xae_genv_node/1, xae_genv_peers/1, xae_genv_crashed/1, xae_genv_is_child/1, xae_genv_structs/1, xae_genv_stash/1, xae_genv_id/1, xae_genv_pure_p/1, xae_genv_ctr/1, xae_genv_chk/1, xae_genv_fcache/1, xae_genv_barrier/1, xae_genv_try_depth/1, xae_genv_nest_try/1, xae_genv_arena_depth/1, xae_genv_with_bindings/2, xae_genv_with_node/2, xae_genv_with_peers/2, xae_genv_with_crashed/2, xae_genv_with_structs/2, xae_genv_with_stash/2, xae_genv_with_depth/2, xae_genv_with_ctr/2, xae_genv_with_chk/2, xae_genv_with_fcache/2, xae_genv_with_barrier/2, xae_genv_with_try_depth/2, xae_genv_with_nest_try/2, xae_genv_with_arena_depth/2, xae_lenv_find/2, xae_unbound_sentinel/0, xae_hot_bi_p/1, xae_env_define_global/3, xae_list_all_p/2, xae_list_any_p/2, xae_list_map_acc/3, xae_proper_list_len_loop/2, xae_check_proper_list/2, xae_type_name/1, xae_arity_display_name/1, xae_raise_arity/3, xae_raise_arity_min/3, xae_len_gt_p/2, xae_arity0/2, xae_arity1/2, xae_arity2/2, xae_arity3/2, xae_arity4/2, xae_expect_int/2, xae_expect_idx/2, xae_expect_cidx/2, xae_expect_i64/2, xae_expect_str/2, xae_expect_vec/2, xae_expect_map/2, xae_expect_pid/2, xae_expect_slice/2, xae_expect_f64num/2, xae_check_str_list/2, xae_check_str_list_long/1, xae_check_sym_list/2, xae_esc_char/2, xae_esc_loop/4, xae_escape_str/1, xae_is_quote_form/1, xae_collect_list/2, xae_push_rev_elems/2, xae_push_vec_elems/3, xae_fmt_loop/2, xae_format_sexp/1, xae_spaces_loop/2, xae_spaces/1, xae_fmt_list_sep/3, xae_fmt_pretty_items/4, xae_format_pretty/2, xae_format_program_loop/2, xae_format_program/1, xae_unesc_char/2, xae_scan_str/6, xae_all_digits/3, xae_is_int_str/1, xae_fl_digits/3, xae_fl_exp_end/3, xae_fl_lit_p/1, xae_wrap_quotes/2, xae_dot_marker/0, xae_dot_p/1, xae_undot/1, xae_fix_dots/2, xae_build_dotted_rev/2, xae_has_dot_penult/1, xae_close_frame/2, xae_skip_shebang/2, xae_parse_lisp/1, xae_assq/2, xae_eqt_new/0, xae_eqt_has/2, xae_eqt_add/2, xae_eqt_get/2, xae_eqt_put/3, xae_push_vec_work/3, xae_push_map_work/3, xae_push_entries_work/2, xae_pure_loop/2, xae_is_pure_p/1, xae_check_pure/2, xae_wire_needs_pack_loop/2, xae_wire_needs_pack_p/1, xae_wp_take/3, xae_wp_split/3, xae_wp_pair_slots/2, xae_wp_push_vec/3, xae_wp_push_map/3, xae_wp_push_entries/2, xae_wp_build/2, xae_wire_pack_loop/5, xae_wire_pack_go/4, xae_wire_pack/1, xae_dag_resolve/2, xae_dag_resolve_list/3, xae_dag_resolve_map/3, xae_dag_resolve_entries/3, xae_wire_unpack_dag_loop/4, xae_wire_unpack/1, xae_pid_node_id/1, xae_pid_local_id/1, xae_snap_clo/2, xae_snap_lenv/3, xae_snap_fn/1, xae_snap_genv_loop/3, xae_snap_genv/1, xae_restore_lenv/3, xae_restore_val/2, xae_restore_genv_loop/3, xae_actor_entry/4, xae_recv_raw_blocking/1, xae_recv_raw_timeout/2, xae_recv_mbox_until/2, xae_recv_loop/1, xae_recv_timeout_loop/2, xae_depth_limit_p/2, xae_sync_depth/2, xae_unsync_depth/3, xae_eval_nt_raw_d/4, xae_eval_nt_raw/3, xae_eval_nt/3, xae_apply_nt/3, xae_apply_task/3, xae_apply_task_nt/3, xae_eval_seq_d/4, xae_eval_args_loop_d/5, xae_extract_bind_lhs/1, xae_eval_let_bnds_d/7, xae_eval_letstar_bnds_d/4, xae_bind_mv_vars/3, xae_case_match_list/2, xae_case_check_datums/1, xae_case_proper_p/1, xae_case_float_key_p/1, xae_cond_default_p/3, xae_eval_par_let_bnds_d/4, xae_eval_catch/3, xae_eval_with_arena_d/4, xae_bind_params_loop/5, xae_pack_rest_args_loop/5, xae_pack_rest_args/3, xae_large_apply_builtin_p/1, xae_callee_apply_name/1, xae_raise_apply_limit/1, xae_walk_apply_tail/3, xae_walk_apply_tail_unbounded/2, xae_flatten_apply_args/4, xae_check_contract_list/5, xae_check_decreases_list/4, xae_bind_params_fast/4, xae_apply_tail/3, xae_match_list_elems/4, xae_match_vec_elems/6, xae_match_or_pats/4, xae_struct_lookup/2, xae_dvar_lookup/2, xae_is_adt_variant_sym_p/2, xae_is_adt_match_p/2, xae_norm_top_pat/2, xae_match_pat/4, xae_pat_check_dups_list/3, xae_pat_check_dups_or/4, xae_pat_check_dups/3, xae_pat_or_vars/3, xae_pat_or_vars_list/3, xae_var_keys_in_p/2, xae_pat_check_or_alts/3, xae_pat_check_ors/2, xae_pat_check_ors_list/2, xae_split_match_clause/1, xae_validate_match_clauses/3, xae_eval_match_clauses_d/6, xae_known_type_sym_p/1, xae_atomic_type_sym_p/1, xae_user_type_name_clash_p/1, xae_type_fbip_base_p/1, xae_sym_bang_p/1, xae_type_has_top_bang_p/1, xae_fn_eff_sym_shape_p/1, xae_fn_eff_list_shape_p/1, xae_fn_eff_shape_p/1, xae_validate_fn_eff_shape/1, xae_validate_fn_eff_list/2, xae_validate_fn_eff/2, xae_check_bang_type/1, xae_validate_type_expr_list/2, xae_validate_type_expr_bangs_in/3, xae_validate_type_expr_bangs/1, xae_builtin_type_ctor_p/1, xae_vec_len_max/0, xae_vec_len_index_p/2, xae_vec_len_ok_p/1, xae_typed_vec_head_p/1, xae_typed_vec_pfx/1, xae_vec_len_form_p/3, xae_typed_vec_len_form_p/3, xae_eff_sym_shape_p/1, xae_eff_list_elems_shape_p/1, xae_eff_arg_shape_p/1, xae_eff_list_type_arg_p/2, xae_eff_list_shape_p/1, xae_tparam_is_eff_p/1, xae_eff_type_arg_p/2, xae_validate_targ_pos/7, xae_validate_targ_list_pos/7, xae_validate_targ_list_shape/1, xae_parse_tparams_loop/4, xae_parse_tcon_traits/5, xae_parse_tcon_entry/3, xae_parse_fn_tparams_loop/6, xae_parse_type_hdr/2, xae_def_hdr_name/1, xae_parse_fn_hdr/1, xae_parse_type_alias_hdr/1, xae_split_mod_prefix_loop/3, xae_split_mod_prefix/1, xae_lookup_tdecl_arity/2, xae_lookup_tdecl_params/2, xae_lookup_alias/2, xae_alias_refs_list/4, xae_alias_refs_loop/4, xae_alias_check_dfs_list/4, xae_alias_check_dfs/4, xae_alias_check_all/3, xae_union_has_nonnil_p/1, xae_union_nonnil_members/2, xae_validate_union_members/4, xae_validate_union_members_shape/1, xae_validate_type_list/5, xae_validate_type_expr/6, xae_bind_tparam_sub/4, xae_expand_type_list_in/9, xae_subst_eff_list/3, xae_subst_eff/2, xae_alias_eff_item_ok_p/2, xae_alias_eff_list_ok_p/1, xae_alias_eff_syntax_p/1, xae_subst_fn_eff/2, xae_subst_eff_elems/3, xae_expand_type_in/6, xae_expand_type/5, xae_validate_and_expand_type_opts/5, xae_validate_and_expand_type/4, xae_validate_and_expand_ret_type/4, xae_chk_not_values_type/1, xae_validate_type_nobang/4, xae_validate_ret_type_nobang/4, xae_validate_qq_vec_types/7, xae_validate_qq_types/5, xae_validate_cond_types/4, xae_validate_let_bnds_types/4, xae_validate_case_types/4, xae_validate_match_types/5, xae_validate_exprs_types/4, xae_validate_expr_types/4, xae_validate_top_types/2, xae_unbang_type_str/1, xae_type_expr_list_p/3, xae_type_expr_p/3, xae_targ_list_p/3, xae_ret_mentions_result_loop/1, xae_ret_mentions_result_p/1, xae_ret_pred_head_p/1, xae_or_head_p/1, xae_or_members_type_p/3, xae_or_type_expr_p/3, xae_split_ret_refinement/3, xae_cap_name_valid_p/1, xae_check_one_cap/2, xae_check_cap_list_loop/2, xae_check_cap_spec/2, xae_split_defun_cap/2, xae_rev_append/2, xae_split_contracts_loop/4, xae_rest_marker_p/1, xae_list_type_p/1, xae_validate_rest_type/6, xae_parse_rest_binder/6, xae_strip_param_types_loop/5, xae_strip_param_types/4, xae_parse_params_with_reqs_loop/8, xae_parse_lambda_bind_params_loop/8, xae_parse_lambda_params_rest/5, xae_parse_lambda_bind_params/5, xae_parse_params_with_reqs/5, xae_struct_pt/1, xae_norm_sym_type/1, xae_norm_sym_type_in/2, xae_str_pfx_p/2, xae_opt_inner_pt/1, xae_or_pt_p/1, xae_opt_pt_p/1, xae_union_pt_p/1, xae_pt_member_p/2, xae_pt_dedup/2, xae_pts_any_trivial_p/1, xae_union_add_member/3, xae_norm_union_members/5, xae_norm_union_type/3, xae_norm_opt_type/1, xae_norm_type/3, xae_values_type_p/1, xae_ret_marker/3, xae_norm_types_list/4, xae_lam_ret_marker/3, xae_fix64p/1, xae_parse_uint_loop/4, xae_raw_struct_kind/2, xae_raw_struct_fields_ok_p/4, xae_union_ok_p/3, xae_union_name/2, xae_type_expected_name/1, xae_type_ok_p/3, xae_exact_num_pt_p/1, xae_check_ptypes/4, xae_check_lam_ptypes/4, xae_check_ret_values_arity/3, xae_mv_pt_p/1, xae_lam_pt_p/1, xae_check_mv_slots/5, xae_check_rets/4, xae_pt_trivial_p/1, xae_pt_remove/3, xae_eval_seq_rt_d/6, xae_norm_rest_ptype/3, xae_params_ptypes/3, xae_all_trivial_p/1, xae_field_texpr_p/3, xae_defstruct_raw_fields/3, xae_field_pts/3, xae_all_i64_pts_p/1, xae_all_f64_pts_p/1, xae_raw_i64_pts/1, xae_opt_pts/1, xae_collect_sym_strs/2, xae_filter_val_tparams/2, xae_smap_add_all_tparams/2, xae_tparam_set/2, xae_chk_reserved_name/1, xae_defstruct_fields_loop/7, xae_validate_fields/4, xae_chk_struct_redecl/2, xae_eval_defstruct/2, xae_str_index/3, xae_gslot_desc/2, xae_gslot_wrap/2, xae_gslot_descs_of/3, xae_gslot_descs/3, xae_gslot_variants/3, xae_data_hash_loop/4, xae_data_alloc_base_loop/3, xae_data_base_tag/2, xae_data_fields_loop/8, xae_data_precheck_loop/3, xae_data_validate_loop/7, xae_data_commit_loop/6, xae_eval_data/2, xae_eval_type/2, xae_trait_key/1, xae_trait_m_key/1, xae_impl_key/2, xae_lookup_trait/2, xae_trait_of_method/2, xae_impl_fn_sym/3, xae_lookup_impl/3, xae_trait_method_rec/2, xae_impl_target_ok_p/2, xae_trait_tag_tyname/2, xae_trait_val_tyname/2, xae_trait_val_cands/2, xae_trait_cand_ok_p/2, xae_trait_pick_impl_val/4, xae_trait_name_cands/1, xae_trait_pick_impl/3, xae_trait_resolve_name/3, xae_trait_resolve_val/3, xae_tyname_sub_p/2, xae_tyname_join/2, xae_trait_val_fits_p/3, xae_trait_arg_key/3, xae_trait_join_keys/6, xae_trait_disp_key/5, xae_impl_par_key/2, xae_trait_sat_chk/6, xae_map_first_val/1, xae_trait_desc_head/2, xae_trait_desc_chk/7, xae_trait_tup_chk/8, xae_trait_slots_chk/8, xae_trait_user_par_chk/6, xae_trait_par_chk/4, xae_trait_supers_of/2, xae_trait_super_par_chk/3, xae_trait_param_want/4, xae_trait_chk_arg_loop/8, xae_trait_chk_arg_tys/5, xae_make_trait_disp/4, xae_parse_trait_hdr/2, xae_trait_self_idx/3, xae_trait_chk_params/5, xae_trait_cap_form_p/1, xae_trait_chk_contracts/3, xae_parse_trait_method/5, xae_trait_split_ctrs/2, xae_parse_trait_default/5, xae_list_head/2, xae_parse_trait_methods/6, xae_trait_register_methods/3, xae_trait_chk_free/3, xae_trait_chk_method_mods/2, xae_super_kw_p/1, xae_trait_body_items/1, xae_trait_item_head/1, xae_super_spec_entries/1, xae_parse_super_entries/5, xae_trait_split_super/3, xae_trait_chk_supers/3, xae_trait_chk_defaults/5, xae_eval_trait/2, xae_subst_tparam/3, xae_eff_names/2, xae_eff_member_p/2, xae_eff_subset_p/2, xae_eff_same_p/2, xae_eff_set/1, xae_eff_drop_pure/2, xae_eff_sub_spec_p/2, xae_ty_same_p/2, xae_ty_list_flows_p/3, xae_evar_key/1, xae_ty_args_flows_p/3, xae_fn_ty_flows_p/3, xae_ty_flows_p/3, xae_eff_union_arg/2, xae_syms_of/2, xae_ty_list_join/4, xae_ty_join/3, xae_evar_pol_or/2, xae_evar_flip/1, xae_evar_mark/4, xae_evar_walk_l/6, xae_evar_walk_args/8, xae_evar_walk/6, xae_evar_list/3, xae_evar_register/4, xae_evar_effps/2, xae_evar_expand/4, xae_field_types/2, xae_variant_field_types/2, xae_defun_cap_spec/1, xae_type_has_unique_p/1, xae_params_have_unique_p/1, xae_type_list_has_unique_p/2, xae_trait_chk_unique/4, xae_impl_def_head_p/1, xae_impl_chk_arity/5, xae_type_tree_proper_p/1, xae_struct_ref_type_p/1, xae_type_unstruct/1, xae_type_unstruct_list/2, xae_impl_sig_type/2, xae_impl_chk_type/10, xae_impl_chk_param_types/8, xae_params_bind_result_p/1, xae_trait_ctr_binds/3, xae_trait_wrap_preds/3, xae_trait_ctr_preds/4, xae_impl_build_method/8, xae_impl_methods_loop/9, xae_subst_param_types/4, xae_trait_default_form/3, xae_impl_fill_defaults/8, xae_trait_all_default_p/1, xae_impl_chk_supers/4, xae_impl_defer_supers/4, xae_impl_chk_pending/2, xae_impl_finish/8, xae_impl_chk_complete/4, xae_eval_impl/2, xae_impl_par_form_p/1, xae_impl_plain_hdr_p/2, xae_impl_par_ctor/2, xae_impl_par_chk_cons/4, xae_impl_first_unknown_trait/2, xae_impl_par_targs/6, xae_impl_par_chk_used/4, xae_impl_par_traits/3, xae_eval_impl_par/2, xae_tcon_params_of/3, xae_tcon_spec/3, xae_validate_constraint_traits/4, xae_validate_constraints/3, xae_tcon_chk_traits/4, xae_tcon_arg_vals/3, xae_tcon_bind_key/3, xae_tcon_bind_loop/5, xae_tcon_vals_chk/4, xae_tcon_val_traits_chk/4, xae_tcon_check_one/3, xae_tcon_check/3, xae_tcon_traits_of/2, xae_tcon_has_trait_p/2, xae_trait_closure/3, xae_tcall_pmap/5, xae_tcall_drop_let/2, xae_tcall_drop_params/2, xae_tcall_chk_args/4, xae_tcall_chk_call/4, xae_tcall_walk/3, xae_tcall_walk_let_bnds/5, xae_tcall_walk_cond/3, xae_tcall_walk_case/3, xae_tcall_drop_pat_loop/3, xae_tcall_drop_pat/3, xae_tcall_walk_match_cls/4, xae_tcall_walk_qq/4, xae_tcall_walk_one/3, xae_tcall_chk_body/5, xae_chk_not_trait_method/2, xae_xat_hex/1, xae_xat_sanitize_loop/4, xae_xat_sanitize/1, xae_xat_hex_val/1, xae_xat_unsanitize_loop/4, xae_xat_helper_trait/1, xae_xat_impl_name/3, xae_xat_rfind_loop/4, xae_xat_rfind/2, xae_xat_split_us/4, xae_xat_impls_all_p/3, xae_xat_spec_tys_ok_p/3, xae_xat_comp_type/2, xae_xat_comp_prim/2, xae_xat_comp_decl/2, xae_xat_comp_types/3, xae_xat_spec_lookup/2, xae_xat_heads/2, xae_xat_heads_l/2, xae_xat_heads_all/1, xae_xat_ty_known_p/2, xae_xat_tp_inferable_p/4, xae_xat_chk_cons/5, xae_xat_decl_tyname/3, xae_xat_dvar_owner/2, xae_xat_quote_ty/1, xae_xat_all_ty_p/2, xae_xat_call_ret_ty/3, xae_xat_shadow_params/4, xae_xat_pat_push/2, xae_xat_shadow_pat_loop/3, xae_xat_shadow_pat/3, xae_xat_trait_param_want/4, xae_xat_chk_trait_args/7, xae_xat_chk_gen_tp_ty/6, xae_xat_chk_gen_impls/5, xae_xat_arg_key/3, xae_xat_join_keys/6, xae_xat_disp_ty/7, xae_xat_audit_call/6, xae_xat_audit_args/5, xae_xat_audit_thread/6, xae_xat_audit_case_cls/4, xae_xat_audit_cond_cls/6, xae_xat_audit_match_cls/5, xae_xat_audit_let_bnds/6, xae_xat_audit_qq/5, xae_xat_audit_form/4, xae_xat_audit_seq/4, xae_xat_audit_def_parts/8, xae_xat_depth_cap/0, xae_xat_expand_one/4, xae_xat_expand/4, xae_xat_bfs/4, xae_xat_roots/4, xae_xat_put/3, xae_xat_decl_head_p/1, xae_xat_param_preds/2, xae_xat_hdr_tpset_loop/2, xae_xat_prescan_def/2, xae_xat_prescan_defs/2, xae_xat_register_def/11, xae_xat_audit_top_def/2, xae_xat_audit_top_impl/2, xae_xat_audit_top_form/2, xae_xat_audit_program/2, xae_tcon_wrap_body/2, xae_parse_recv_clauses_loop/4, xae_recv_match_adt_p/2, xae_recv_check_pcls/3, xae_recv_reconcile_prefix/4, xae_recv_reconcile/5, xae_recv_match_first_arm_d/10, xae_recv_match_loop_d/11, xae_eval_recv_match_d/4, xae_mtp_shielded_bi_p/1, xae_shielded_bi_alias_name/1, xae_eval_and_d/4, xae_eval_or_d/4, xae_eval_cond_clauses_d/4, xae_vec_to_list/4, xae_eval_case_clauses_d/5, xae_eval_qq_vec_loop/7, xae_eval_qq_veclit_loop/5, xae_eval_qq/4, xae_proper_list_p/1, xae_thread_bad_head_p/1, xae_thread_validate_step/1, xae_thread_validate_steps/1, xae_thread_build_step/2, xae_eval_thread_steps_d/5, xae_eval_raw/3, xae_eval_top_progn/3, xae_eval/2, xae_bmac_wrap_arg/3, xae_bmac_build/7, xae_safe_car/2, xae_safe_cdr/2, xae_b_car/2, xae_b_cdr/2, xae_b_cadr/2, xae_b_cddr/2, xae_b_caar/2, xae_b_cdar/2, xae_b_list/2, xae_b_fixnump/2, xae_b_functionp/2, xae_push_eq_vec/5, xae_map_find_eq_key_loop/4, xae_map_find_eq_key/3, xae_f64_vec_has_nan_p/3, xae_f32_vec_has_nan_p/3, xae_host_map_vals_have_nan_p/2, xae_host_map_get_eq/4, xae_map_get_eq/4, xae_map_has_eq/3, xae_host_map_put_eq/4, xae_map_put_eq/4, xae_host_map_del_eq/3, xae_map_del_eq/3, xae_equal_map_get/3, xae_equal_map_key_order/3, xae_equal_map_entries/8, xae_equal_depth_hit/1, xae_memq/2, xae_equal_loop/5, xae_equal/2, xae_b_equal/2, xae_append_check_prefix/1, xae_append_chk_long_rev/1, xae_b_append/2, xae_length_val/1, xae_nth_walk/2, xae_b_nth/2, xae_b_elt/2, xae_assoc_loop/2, xae_member_loop/2, xae_expect_f64/2, xae_add_loop/2, xae_f64_add_loop/2, xae_b_add/2, xae_sub_loop/2, xae_f64_sub_loop/2, xae_b_sub/2, xae_mul_loop/2, xae_f64_mul_loop/2, xae_b_mul/2, xae_b_div/2, xae_b_mod/2, xae_b_string_append/2, xae_b_symbol_to_string/2, xae_b_string_eq_at/2, xae_b_string_find/2, xae_check_join_list/1, xae_b_string_join/2, xae_b_funcall/2, xae_b_apply/2, xae_b_read_file/2, xae_b_parse_lisp/2, xae_b_try_parse_lisp/2, xae_b_xa_std_parse_lisp_try/2, xae_fmt_print_items/3, xae_b_print/2, xae_b_print_err/2, xae_b_error/2, xae_b_vec/2, xae_vec_len_val/1, xae_vec_ref_val/2, xae_b_vec_set/2, xae_b_map_get/2, xae_val_has_raw_loop/2, xae_unwrap_raw_vec/5, xae_unwrap_raw_map/4, xae_unwrap_raw_entries/3, xae_unwrap_raw_go/2, xae_unwrap_raw_deep/1, xae_deco_keys_loop/2, xae_raw_ms_merge/3, xae_raw_ms_pass/2, xae_raw_ms_loop/1, xae_raw_undeco/2, xae_raw_singles/2, xae_prepend_entry_keys/2, xae_map_keys/2, xae_b_bytes_concat/2, xae_b_bytes_patch_u32/2, xae_b_fx_sub/2, xae_check_spawn_args/1, xae_b_spawn/2, xae_b_make_pid/2, xae_b_send/2, xae_b_recv/2, xae_b_recv_timeout/2, xae_b_node_listen/2, xae_b_node_connect/2, xae_mod_alpha_p/1, xae_mod_rest_p/1, xae_mod_valid_seg_loop/3, xae_mod_valid_seg_p/1, xae_mod_valid_name_loop/5, xae_mod_valid_name_p/1, xae_mod_last_slash/3, xae_base_name/1, xae_name_mod/1, xae_qual_name_ok_p/1, xae_mod_has_forms_p/1, xae_mod_check_no_slash_sym/2, xae_mod_add_struct_defs/3, xae_mod_add_data_var_defs/3, xae_mod_add_data_vars/4, xae_mod_add_exports_loop/3, xae_mod_field_texpr_p/3, xae_mod_raw_struct_fields/3, xae_mod_sym_list_len/2, xae_mod_try_type_hdr/1, xae_mod_prescan_types_safe/2, xae_mod_prescan_exp_syms/2, xae_mod_prescan_mod_exports/2, xae_mod_filter_exp_types/4, xae_mod_prescan_mod_exptyps/2, xae_mod_scan_imp_opts/4, xae_mod_put_imp_types/5, xae_mod_scan_imp_types/3, xae_mod_prescan_types/2, xae_mod_scan_body/8, xae_mod_trait_decl_name/2, xae_mod_trait_method_names/3, xae_mod_trait_method_names_l/3, xae_mod_add_trait_defs/2, xae_mod_trait_exp_map/3, xae_mod_add_trait_exports/3, xae_mod_verify_exports/4, xae_mod_macro_names/2, xae_mod_collect_loop/7, xae_mod_parse_only_list/4, xae_mod_parse_imp_opts/6, xae_mod_bind_unqual_keys/6, xae_mod_process_import/6, xae_mod_is_exported_type_p/3, xae_mod_is_adt_ctor_p/3, xae_mod_rw_sym/4, xae_mod_env_tpset/1, xae_mod_env_with_tpset/2, xae_mod_rw_type/3, xae_mod_rw_type_list/4, xae_mod_pat_eval/4, xae_mod_subpat_eval/4, xae_mod_pat_list/4, xae_mod_add_syms_lex/2, xae_mod_rw_bnd_pair/3, xae_mod_rw_bnd_names/2, xae_mod_rw_let_bnds/6, xae_mod_rw_cond_cls/4, xae_mod_rw_case_cls/4, xae_mod_rw_match_cls/5, xae_mod_rw_params/3, xae_mod_params_binders/2, xae_mod_rw_params_loop/4, xae_mod_rw_param_spec/3, xae_mfl_consume_p/1, xae_mfl_derive_p/1, xae_mfl_lookup_p/1, xae_mfl_memq/2, xae_mfl_name_in_p/2, xae_mfl_names_in_p/2, xae_mfl_quote_form_p/1, xae_mfl_definer_quote_p/1, xae_mfl_sub/4, xae_mfl_list/4, xae_mfl_call_form_p/1, xae_mfl_any_quote_p/1, xae_mfl_lookup_args_in/5, xae_mfl_lookup_args/4, xae_mfl_list_args/3, xae_mfl_push_vec/4, xae_mfl_qq_loop/4, xae_mfl_clauses/4, xae_mfl_body_clauses/4, xae_mfl_let_bnds/3, xae_mfl_call/7, xae_mfl_expr/4, xae_mfl_body_loop/3, xae_mfl_def_body/1, xae_mfl_specs/2, xae_mfl_has_macro_p/1, xae_mfl_pass/3, xae_mfl_grow/2, xae_mfl_nodes/2, xae_mfl_fix/2, xae_mfl_module/1, xae_mtp_hole_p/1, xae_mtp_hole/3, xae_mtp_opaque/3, xae_mtp_sym/3, xae_mtp_bind/2, xae_mtp_rev_onto/2, xae_mtp_sub/4, xae_mtp_list_loop/5, xae_mtp_list/4, xae_mtp_params_ok/1, xae_mtp_rw_type_list/4, xae_mtp_rw_type/3, xae_mtp_hdr_tps_ok/1, xae_mtp_hdr_ok/1, xae_mtp_hdr_tpset/2, xae_mtp_rw_hdr_list/4, xae_mtp_rw_hdr/3, xae_mtp_rw_ret/4, xae_mtp_params_scope/2, xae_mtp_params_loop/5, xae_mtp_params/4, xae_mtp_lambda/4, xae_mtp_contracts_body/5, xae_mtp_def/4, xae_mtp_bnds_ok/1, xae_mtp_bnds_loop/7, xae_mtp_let/4, xae_mtp_bind_form/4, xae_mtp_cond_cls/5, xae_mtp_case_cls/5, xae_mtp_pat_has_hole/1, xae_mtp_pat_syms/2, xae_mtp_match_cls/6, xae_mtp_call_head/3, xae_mtp_expr/4, xae_mtp_def_names/2, xae_mod_tpl_root/3, xae_mod_rw_qq_vec/7, xae_mod_rw_qq/4, xae_mod_rw_csym/4, xae_mod_bnds_pair_list_p/1, xae_mod_all_proper_pairs_p/1, xae_mod_rw_expr/3, xae_mod_rw_exprs_loop/4, xae_mod_rw_exprs/3, xae_mod_all_types_map/1, xae_mod_collect_typs_unqual/4, xae_mod_lookup_type_arity/4, xae_mod_type_expr_list_p/5, xae_mod_type_expr_p/5, xae_mod_rw_ret_sig/3, xae_mod_rw_contracts_body/4, xae_mod_env_mt/1, xae_mfl_copyset/3, xae_mod_rw_def_form/2, xae_mod_rw_struct_fields/4, xae_rev_onto/2, xae_mod_rw_data_vars/5, xae_mod_rw_top_hdr/2, xae_mod_rw_def_copy/2, xae_mod_rw_trait_ctrs/4, xae_mod_rw_trait_msig/4, xae_mod_rw_trait_method/5, xae_mod_rw_super_spec/2, xae_mod_rw_super_list/3, xae_mod_rw_trait_methods/6, xae_mod_rw_trait_form/2, xae_mod_tp_set/2, xae_mod_rw_impl_method/4, xae_mod_rw_impl_methods/5, xae_mod_rw_impl_form/2, xae_mod_cs_tp_set/2, xae_mod_rw_impl_par_form/2, xae_mod_rw_impl_plain_form/2, xae_mod_rw_hdr_tnames/3, xae_mod_rw_hdr_tcon/2, xae_mod_rw_hdr_tcons/3, xae_mod_rw_def_hdr_cons/2, xae_mod_rw_top_list_u/5, xae_mod_ac_inc/2, xae_mod_ac_consume/2, xae_mod_build_authcounts/2, xae_mod_chk_mtop_inner_def/1, xae_mod_decl_own/1, xae_mod_add_privs_for/4, xae_mod_build_privmap_loop/3, xae_mod_priv_of_fn/1, xae_mod_chk_priv_stk/3, xae_mod_enforce_privs_loop/5, xae_mod_imp_only_set/2, xae_mod_imp_unqual_opts/3, xae_mod_imp_add_types/6, xae_mod_imp_types_step/3, xae_mod_top_decl_defs/4, xae_expand_modules_with_privs_u/1, xae_prescan_collect_loop/5, xae_prescan_validate_aliases/2, xae_prescan_type_decls_soft/2, xae_prescan_type_decls_loop/2, xae_pv_plen/2, xae_pv_member/2, xae_pv_internal_op_p/1, xae_pv_xa_pfx_p/1, xae_pv_licm_pfx_p/1, xae_pv_bad_bind_p/2, xae_pv_bad_val_sym_p/1, xae_pv_bad_op_head_p/1, xae_pv_forbid/1, xae_pv_case_else_p/1, xae_pv_shape_special_p/1, xae_pv_shape_let_bnds/2, xae_pv_shape_params/1, xae_pv_shape_lambda_bind_params/1, xae_pv_shape_case_cls/2, xae_pv_shape_cond_cls/1, xae_pv_shape_match_cls/1, xae_pv_shape_form_b/3, xae_pv_shape_form_a/3, xae_pv_shape_form/2, xae_pv_shape_form_c/2, xae_pv_decl/1, xae_pv_decl_list/1, xae_pv_exprs/2, xae_pv_clauses_bodies/1, xae_pv_clauses_all/1, xae_pv_recv_clauses/1, xae_pv_let_bnds/1, xae_pv_syms_or_exprs/2, xae_pv_typed_params/1, xae_pv_param_list_p/1, xae_pv_chk_xat_name/1, xae_pv_def_form/1, xae_pv_chk_dotted_params/1, xae_pv_chk_dotted_entries/1, xae_pv_impl_body/1, xae_pv_impl_clauses/1, xae_pv_trait_form/2, xae_pv_def_items/2, xae_pv_form_b/3, xae_pv_qq_list/2, xae_pv_qq_vec/4, xae_pv_qq_walk/2, xae_pv_binder_name/1, xae_pv_dup_binders/4, xae_pv_dup_let_bnds/3, xae_pv_case_key_tag/1, xae_pv_case_keys/2, xae_pv_case_dups/2, xae_pv_dup_form/2, xae_pv_form/4, xae_pv_expr/2, xae_prevalidate/1, xae_pvi_qq_list/2, xae_pvi_qq_vec/4, xae_pvi_qq_walk/2, xae_pvi_let_bnds/1, xae_pvi_list/1, xae_pvi_mac_params/1, xae_pvi_def_params/1, xae_pvi_expr/1, xae_pvi_top/1, xae_pvi_top_list/1, xae_pvi_forms/1, xae_eval_forms_loop/3, xae_mac_bind_one/2, xae_mac_bind_ps/2, xae_has_defmacro_p/1, xae_mac_cap_spec_p/1, xae_mac_xam_pfx_p/1, xae_mac_reserved_p/1, xae_mac_mgid_loop/4, xae_mac_mg_collect/2, xae_mac_ids_put/2, xae_mac_derived_p/4, xae_mac_sym_in_loop/2, xae_mac_chk_out_loop/8, xae_mac_tag_forms/3, xae_mac_chk_progn_defmacro/1, xae_mac_chk_no_xam/1, xae_mac_parse_params/4, xae_mac_rw_gs_vec/5, xae_mac_rw_gs/3, xae_mac_parse_mg_id/4, xae_mac_mg_ids/2, xae_mac_max_mg/2, xae_mac_uses_code_qq_vec/6, xae_mac_uses_code_qq/4, xae_mac_push_lex/3, xae_mac_uses_let_bnds/5, xae_mac_uses_case_cls/3, xae_mac_uses_match_cls/4, xae_mac_uses_code/2, xae_mac_uses_any/2, xae_mac_collect_set/2, xae_mac_bind_args/5, xae_mac_apply/5, xae_mac_exp_list/7, xae_mac_exp_qq_vec/10, xae_mac_exp_qq/7, xae_mac_exp_let_bnds/9, xae_mac_exp_cond/7, xae_mac_exp_case/7, xae_mac_push_any/2, xae_mac_pat_lex/2, xae_mac_clause_pat_lex/2, xae_mac_exp_match/8, xae_mac_exp_tsteps/7, xae_mac_exp_expr/7, xae_mac_exp_top_mac/6, xae_mac_exp_params/7, xae_mac_wrap_mtop_onto/3, xae_mac_ret_refinement_p/1, xae_mac_exp_impl_members/6, xae_mac_exp_top_loop/6, xae_mac_def_has_cap_p/1, xae_mac_blocked_pass/3, xae_mac_blocked_closure/2, xae_mac_try_eval/2, xae_mac_prep_wave/7, xae_mac_chk_fn_clash/2, xae_mac_run_waves_acc/8, xae_mod_chk_all_privs_pre/2, xae_nfl_has_f64/1, xae_nfl_push_vec_elems/4, xae_nfl_rev_kids/2, xae_nfl_pk3/6, xae_nfl_list_len/2, xae_nfl_list_tail/1, xae_nfl_pop_n/3, xae_nfl_f64_atom/2, xae_nfl_vec_mode/1, xae_nfl_modes/2, xae_nfl_visit_qq_pair/4, xae_nfl_visit_pair/4, xae_nfl_visit/4, xae_nfl_loop/2, xae_norm_f64_lits/1, xae_mh_copy_form_p/1, xae_mh_strip_loop/2, xae_smv_table/2, xae_smv_decl_loop/2, xae_smv_table_loop/3, xae_smv_table_form/3, xae_smv_type_hdr/1, xae_smv_add_tps/2, xae_smv_table_struct/4, xae_smv_table_data/3, xae_smv_variants/4, xae_smv_raw_ftypes/4, xae_smv_put_vars/3, xae_smv_id_sub/2, xae_smv_expand_type/3, xae_smv_ta/5, xae_smv_ta_list/5, xae_smv_bind_sub/3, xae_smv_var/2, xae_smv_pvar_p/3, xae_smv_dup_loop/8, xae_smv_dup_push_or/5, xae_smv_flat_vars/4, xae_smv_collect_ors/2, xae_smv_check_or_vars/3, xae_smv_check_or_list/3, xae_smv_check_or_alts/4, xae_smv_split_all/2, xae_smv_check_dups/3, xae_smv_detect_pat/2, xae_smv_detect/2, xae_smv_any_adt_pat/2, xae_smv_any_adt/2, xae_smv_simple_fields_p/2, xae_smv_member_p/2, xae_smv_chk_arity/3, xae_smv_or_check/8, xae_smv_adt_validate/6, xae_smv_sub_or/3, xae_smv_ung_rows/3, xae_smv_targ_for/4, xae_smv_subst/3, xae_smv_domains/3, xae_smv_resolve/3, xae_smv_wild_p/2, xae_smv_wild_row_p/2, xae_smv_all_wild_p/2, xae_smv_wilds/2, xae_smv_replace_col/4, xae_smv_flat_ors/2, xae_smv_expand_rows/3, xae_smv_expand_alts/4, xae_smv_find_col/4, xae_smv_col_nonwild_p/3, xae_smv_spec_rows/6, xae_smv_push_vars/8, xae_smv_exhaust/3, xae_smv_check_exhaust/8, xae_smv_pt_chk/3, xae_smv_pt_chk_list/3, xae_smv_has_or_vars/3, xae_smv_find_or/2, xae_smv_find_or_cont/2, xae_smv_plug_alts/3, xae_smv_plug/2, xae_smv_dist_ors/3, xae_smv_arm_chk/3, xae_smv_arms_chk/3, xae_smv_norm_adt/2, xae_smv_scrut_targs/3, xae_smv_adt_pat_chk/2, xae_smv_adt_pat_chk_list/2, xae_smv_adt_arm_chk/2, xae_smv_adt_arms_chk/2, xae_smv_match/3, xae_smv_parse_recv/4, xae_smv_detect_recv/2, xae_smv_any_adt_recv/2, xae_smv_recv_loop/3, xae_smv_chk_bnd/1, xae_smv_walk/2, xae_smv_walk_list/2, xae_smv_walk_cond/2, xae_smv_walk_bodies/2, xae_smv_walk_recv_bodies/2, xae_smv_walk_bnds/2, xae_smv_chk_bnds/1, xae_smv_walk_bnd_inits/2, xae_smv_walk_qq_vec/5, xae_smv_walk_qq/3, xae_smv_lambda_body/1, xae_smv_binders/2, xae_smv_push_any/2, xae_smv_param_names/2, xae_smv_bnd_names/2, xae_smv_cls_pat_syms/2, xae_smv_pat_syms/2, xae_smv_typed_params/5, xae_smv_scope/4, xae_smv_def/2, xae_smv_walk_param_preds/2, xae_smv_top_form/2, xae_smv_top/2, xae_smv_program/2, xae_unwrap_mod_top/1, xae_has_trait_p/1, xae_top_head/1, xae_trait_order_loop/4, xae_trait_form_name/1, xae_trait_form_supers/1, xae_trait_entry_names/2, xae_trait_name_map/2, xae_trait_cycle_str/3, xae_trait_topo_visit/5, xae_trait_topo_supers/5, xae_trait_topo_loop/4, xae_trait_topo/1, xae_trait_order/1, xae_xat_bind_chk/1, xae_xat_chk_params/1, xae_xat_chk_bnds/1, xae_xat_chk_pat/1, xae_xat_chk_clauses/1, xae_xat_bnd_inits/2, xae_xat_push_param_preds/2, xae_xat_cls_exprs/2, xae_xat_chk_locals/1, xae_trait_macro_names/2, xae_trait_macro_hit_ms/3, xae_trait_macro_hit_l/3, xae_trait_chk_macros/2, xae_trait_chk_unqual_imports/2, xae_eval_program/2, xae_b_xa_jit_call/2, xae_b_sys_exec/2, xae_b_proc_spawn/2, xae_b_proc_write/2, xae_b_proc_read_line/2, xae_b_proc_wait/2, xae_pmap_loop/4, xae_b_pmap/2, xae_b_force/2, xae_pmap_vec_loop/6, xae_b_pmap_vec/2, xae_pfold_step/5, xae_pfold_list_loop/5, xae_pfold_elem/3, xae_pfold_idx_loop/8, xae_pfold_k/1, xae_pfold_chunks/11, xae_pfold_run/7, xae_b_pfold/2, xae_b_byte_scan/3, xae_b_bytes_skip_ws/2, xae_b_bytes_scan_atom/2, xae_b_bytes_find_byte/2, xae_b_bytes_find_non_ascii/2, xae_b_bounded_scan/3, xae_b_slice/2, xae_b_slice_eq/2, xae_check_alist/1, xae_map_from_pairs_loop/3, xae_b_map_from_pairs/2, xae_map_merge_loop/4, xae_map_merge_entries/3, xae_b_map_merge/2, xae_check_f64num_list/2, xae_expect_f64vec/2, xae_b_f64_vec_from_list/2, xae_b_f64_vec_axpy/2, xae_expect_i64vec/2, xae_expect_i64_elem/1, xae_check_i64_list/1, xae_b_i64_vec_make/2, xae_b_i64_vec_from_list/2, xae_b_i64_vec_set/2, xae_expect_f32vec/2, xae_expect_i32vec/2, xae_expect_u8vec/2, xae_expect_i32/2, xae_expect_u8/2, xae_check_i32_list/3, xae_check_u8_list/3, xae_check_f32_list/3, xae_b_f32_vec_make/2, xae_b_f32_vec_from_list/2, xae_b_i32_vec_make/2, xae_b_i32_vec_from_list/2, xae_i32_dot_loop/5, xae_b_i32_vec_dot/2, xae_b_u8_vec_make/2, xae_b_u8_vec_from_list/2, xae_b_u8_vec_copy_str/2, xae_b_u8_vec_find/2, xae_b_f64/2, xae_expect_pvec/2, xae_b_xa_pvec_ok_p/2, xae_b_xa_pvec_len/2, xae_b_xa_pvec_ref/2, xae_map_kv_loop/3, xae_b_map/2, xae_b_len/2, xae_b_at/2, xae_b_put/2, xae_b_str/2, xae_b_sym/2, xae_b_int/2, xae_b_byte/2, xae_b_map_get_or/2, xae_b_vec_get_or/2, xae_b_pvec_get_or/2, xae_b_list_head_or/2, xae_probe_native_nest_try/0, xae_try_unwrap/2, xae_b_xa_try/2, xae_dispatch_pure_2/3, xae_dispatch_pure_1/3, xae_unwrap_guard_mv/1, xae_dispatch_leaf/3, xae_dispatch_builtin/3, xae_reg_builtins/2, xae_make_env_ex/1, xae_del_syms/2, xae_make_pure_env/0, xae_make_env/0, xae_make_env_ct/0, xae_strip_trailing_nl/1, xae_try_run_ex/2, xae_try_run/2, xae_try_call/3, xae_try_parse_args/1, xae_assert_ok/3, xae_assert_run_ex/4, xae_assert_run/4, xae_assert_err/3, xae_test_vec/0, xae_test_mv/0, xae_test_fx/0, xae_test_case/0, xae_test_pmap/0, xae_test_bytes/0, xae_test_str/0, xae_test_vis/0, xae_assert_err_msg/4, xae_test_jit/0, xae_test_actor/0, xae_run_dist_node2/3, xae_dist_child_runner/5, xae_test_dist/0, xae_test_dist_try/1, xae_test_dist_at/1, xae_test_sys/0, xae_test_v2/0, xae_test_sprint234/0, xae_test_t9c/0, xae_test_t9c_xat/0, xae_assert_impl_sig_rejects/2, xae_run_suite_by_name/1, xae_parity_state_reuse/0, xae_parity_error_wording/0, xae_test_reserved_twins/0, xae_test_parity/0, xae_parity_wave2_typing/0, xae_parity_t7_types/0, xae_test_t11/0, xae_test_t11_fix/0, xae_test_t11_num/0, xae_test_t11_num_pos/0, xae_test_t11_num_trait/0, xae_test_t11_cov/0, xae_test_t11_super/0, xae_test_t11_dflt/0, xae_test_t11_par/0, xae_test_t11_par_dispatch/0, xae_test_t11_par_coherence/0, xae_test_t11_review/0, xae_test_t11_review_names_eff/0, xae_test_t11_review_constraints/0, xae_run_all_suites/3, xae_run_self_test/0, xae_cli_parse/9, xae_print_result/2, xae_cli_eval_file/5, xae_cli_eval_expr/3, xae_usage_line/0, xa_cli_main/0, al_toplevel/0]).
 -export_type([xae_str_list/0, xae_sym_list/0, xae_str_set/0, xae_str_map/0, xae_str_int_map/0, xae_sym_map/0, xae_str_pair/0, xae_lenv/0, xae_tagged_list/0, xae_callable/0, xae_try_res/0, xae_pred/1]).
 
 %% List of strings (escaped chunks, formatted lines, exports, CLI argv, suite names).
@@ -3408,8 +3408,16 @@ end}
                         true -> xae_raise(("Type error: trait method " ++ M ++ " expects " ++ al_str(Ar) ++ " arguments"));
                         false ->
                             Smap_1 = xae_genv_structs(Genv),
-                            Ty = xae_trait_val_tyname(al_nth(Self, ArgVals), Smap_1),
-                            Impl = xae_lookup_impl(Tr, Ty, Smap_1),
+                            Sv = al_nth(Self, ArgVals),
+                            Rty = xae_trait_disp_key(Tr, M, Self, ArgVals, Smap_1),
+                            Ty = case (Rty =:= nil orelse Rty =:= []) of
+                                true -> xae_trait_val_tyname(Sv, Smap_1);
+                                false -> Rty
+                            end,
+                            Impl = case (Rty =:= nil orelse Rty =:= []) of
+                                true -> nil;
+                                false -> xae_lookup_impl(Tr, Ty, Smap_1)
+                            end,
                             case (Impl =:= nil orelse Impl =:= []) of
                                 true -> xae_raise(("Type error: type " ++ Ty ++ " does not implement trait " ++ Tr ++ " (calling trait method " ++ M ++ ")"));
                                 false ->
@@ -4068,6 +4076,8 @@ xae_known_type_sym_p(Sym) ->
             ((S =:= "i64") orelse
                 (S =:= "int") orelse
                 (S =:= "fixnum") orelse
+                (S =:= "num") orelse
+                (S =:= "number") orelse
                 (S =:= "f64") orelse
                 (S =:= "float") orelse
                 (S =:= "bool") orelse
@@ -4116,6 +4126,8 @@ xae_atomic_type_sym_p(Sym) ->
             ((S =:= "i64") orelse
                 (S =:= "int") orelse
                 (S =:= "fixnum") orelse
+                (S =:= "num") orelse
+                (S =:= "number") orelse
                 (S =:= "f64") orelse
                 (S =:= "float") orelse
                 (S =:= "bool") orelse
@@ -4145,6 +4157,21 @@ xae_atomic_type_sym_p(Sym) ->
                 (S =:= "function") orelse
                 (S =:= "future") orelse
                 (S =:= "strbuf"))
+    end.
+
+%% Built-in type names a user declaration (a trait, a trait constraint or a `(type ...)` alias) may not take.
+%% `num` / `number` became builtin types in Wave-T11, but the compiler deliberately keeps them out of its reserved
+%% list (`xa-numeric-type-name-p`), so any declaration may shadow them and a pre-existing `(trait (Num a) ...)` or
+%% `(type num i64)` keeps working in `alien-eval` exactly as it does natively.
+% -spec xae_user_type_name_clash_p(any()) -> boolean().
+xae_user_type_name_clash_p(Sym) ->
+    case al_truthy(xae_known_type_sym_p(Sym)) of
+        true ->
+            begin
+                S = string:lowercase(al_str(Sym)),
+                (not ((S =:= "num") orelse (S =:= "number")))
+            end;
+        false -> nil
     end.
 
 %% Lists the container base types eligible for ! uniqueness/FBIP annotations.
@@ -4460,6 +4487,23 @@ xae_validate_type_expr_bangs_in(Texpr, AllowBang, AllowVal) ->
 xae_validate_type_expr_bangs(Texpr) ->
     xae_validate_type_expr_bangs_in(Texpr, true, nil).
 
+%% Recognizes built-in parameterized type constructors (vec, pvec, list, map, pair, values, fn, function, struct, ?, tuple, future, pid, or).
+xae_builtin_type_ctor_p(S) ->
+    ((S =:= "vec") orelse
+        (S =:= "pvec") orelse
+        (S =:= "list") orelse
+        (S =:= "map") orelse
+        (S =:= "pair") orelse
+        (S =:= "values") orelse
+        (S =:= "fn") orelse
+        (S =:= "function") orelse
+        (S =:= "struct") orelse
+        (S =:= "?") orelse
+        (S =:= "tuple") orelse
+        (S =:= "future") orelse
+        (S =:= "pid") orelse
+        (S =:= "or")).
+
 %% Largest element count a length-indexed vector type may declare, matching the compiler's static bound.
 % -spec xae_vec_len_max() -> integer().
 xae_vec_len_max() ->
@@ -4747,7 +4791,7 @@ xae_parse_tcon_traits(Ts, Nstr, Low, Seen, Acc) ->
                 (Tr =:= nil orelse Tr =:= []) orelse
                 (Tr =:= true) orelse
                 al_truthy(xae_sym_bang_p(Tr)) orelse
-                al_truthy(xae_known_type_sym_p(Tr))) of
+                al_truthy(xae_user_type_name_clash_p(Tr))) of
                 true -> xae_raise(("Type error: invalid trait constraint on type parameter " ++ Low ++ " in " ++ Nstr));
                 false ->
                     Tlow = string:lowercase(al_str(Tr)),
@@ -4904,7 +4948,7 @@ xae_parse_type_alias_hdr(Hdr) ->
         Low = string:lowercase(Raw),
         case ((al_len(Raw) =:= 0) orelse
             al_truthy(xae_sym_bang_p(Hdr)) orelse
-            al_truthy(xae_known_type_sym_p(Hdr))) of
+            al_truthy(xae_user_type_name_clash_p(Hdr))) of
             true -> xae_raise(("Type error: invalid type alias name " ++ Raw));
             false -> al_vec([Low, 0, nil])
         end;
@@ -4917,7 +4961,7 @@ xae_parse_type_alias_hdr(Hdr) ->
                     Low_1 = string:lowercase(Raw_1),
                     case ((al_len(Raw_1) =:= 0) orelse
                         al_truthy(xae_sym_bang_p(al_car(Hdr))) orelse
-                        al_truthy(xae_known_type_sym_p(al_car(Hdr)))) of
+                        al_truthy(xae_user_type_name_clash_p(al_car(Hdr)))) of
                         true -> xae_raise(("Type error: invalid type alias name " ++ Raw_1));
                         false -> case (not al_pairp(al_cdr(Hdr))) of
                             true -> xae_raise(("Type error: generic " ++ Low_1 ++ " expects at least 1 type parameter"));
@@ -6481,7 +6525,7 @@ xae_validate_rest_type(Texpr, Nm, Who, Smap, Tpset, Effset) ->
             Et = xae_validate_and_expand_type(Texpr, Smap, Tpset, Effset),
             case al_truthy(xae_list_type_p(Et)) of
                 true -> Et;
-                false -> xae_raise(("Type error: &rest parameter " ++ al_str(Nm) ++ " in " ++ Who ++ " expects a list type"))
+                false -> xae_raise(("Type error: &rest parameter annotation must be a list type (" ++ al_str(Nm) ++ " in " ++ Who ++ ")"))
             end
     end.
 
@@ -6714,6 +6758,7 @@ xae_parse_params_with_reqs(Xs, Who, Smap, Tpset, Effset) ->
 
 %% Runtime type descriptors (mirror of the compiler's normalised types):
 %%   0 any / 1 i64 (fixnum) / "i64raw" (raw all-i64 struct field: any int64)
+%%   "int" exact integer (fixnum or BigInt) / "num" any number (fixnum, BigInt or f64)
 %%   "f64" "bool" "str" "sym" "slice" "f64-vec" "i64-vec" "f32-vec" "i32-vec"
 %%   "u8-vec" "vec" "pvec" "map" "pid" "pair" "list" "fn" "future" "strbuf"
 %%   "tup:<N>" fixed-length tuple / "opt:<inner>" nullable type
@@ -6727,36 +6772,42 @@ xae_struct_pt(S) ->
 xae_norm_sym_type(S) ->
     case ((S =:= "any") orelse (S =:= "t") orelse (S =:= "nil") orelse (S =:= "_")) of
         true -> 0;
-        false -> case ((S =:= "i64") orelse (S =:= "int") orelse (S =:= "fixnum")) of
+        false -> case ((S =:= "i64") orelse (S =:= "fixnum")) of
             true -> 1;
-            false -> case ((S =:= "f64") orelse (S =:= "float")) of
-                true -> "f64";
-                false -> case ((S =:= "bool") orelse (S =:= "boolean")) of
-                    true -> "bool";
-                    false -> case ((S =:= "str") orelse (S =:= "string")) of
-                        true -> "str";
-                        false -> case ((S =:= "sym") orelse (S =:= "symbol")) of
-                            true -> "sym";
-                            false -> case ((S =:= "slice") orelse
-                                (S =:= "strbuf") orelse
-                                (S =:= "f64-vec") orelse
-                                (S =:= "i64-vec") orelse
-                                (S =:= "f32-vec") orelse
-                                (S =:= "i32-vec") orelse
-                                (S =:= "u8-vec")) of
-                                true -> S;
-                                false -> case ((S =:= "vec") orelse (S =:= "vector")) of
-                                    true -> "vec";
-                                    false -> case ((S =:= "pvec") orelse
-                                        (S =:= "map") orelse
-                                        (S =:= "pid") orelse
-                                        (S =:= "pair") orelse
-                                        (S =:= "list") orelse
-                                        (S =:= "future")) of
+            false -> case (S =:= "int") of
+                true -> "int";
+                false -> case ((S =:= "num") orelse (S =:= "number")) of
+                    true -> "num";
+                    false -> case ((S =:= "f64") orelse (S =:= "float")) of
+                        true -> "f64";
+                        false -> case ((S =:= "bool") orelse (S =:= "boolean")) of
+                            true -> "bool";
+                            false -> case ((S =:= "str") orelse (S =:= "string")) of
+                                true -> "str";
+                                false -> case ((S =:= "sym") orelse (S =:= "symbol")) of
+                                    true -> "sym";
+                                    false -> case ((S =:= "slice") orelse
+                                        (S =:= "strbuf") orelse
+                                        (S =:= "f64-vec") orelse
+                                        (S =:= "i64-vec") orelse
+                                        (S =:= "f32-vec") orelse
+                                        (S =:= "i32-vec") orelse
+                                        (S =:= "u8-vec")) of
                                         true -> S;
-                                        false -> case ((S =:= "fn") orelse (S =:= "function")) of
-                                            true -> "fn";
-                                            false -> xae_struct_pt(S)
+                                        false -> case ((S =:= "vec") orelse (S =:= "vector")) of
+                                            true -> "vec";
+                                            false -> case ((S =:= "pvec") orelse
+                                                (S =:= "map") orelse
+                                                (S =:= "pid") orelse
+                                                (S =:= "pair") orelse
+                                                (S =:= "list") orelse
+                                                (S =:= "future")) of
+                                                true -> S;
+                                                false -> case ((S =:= "fn") orelse (S =:= "function")) of
+                                                    true -> "fn";
+                                                    false -> xae_struct_pt(S)
+                                                end
+                                            end
                                         end
                                     end
                                 end
@@ -6766,6 +6817,17 @@ xae_norm_sym_type(S) ->
                 end
             end
         end
+    end.
+
+%% Normalizes an atomic type name in a program's declaration scope. An explicit user `struct` or `data`
+%% declaration named `num` or `number` shadows the Wave-T11 numeric builtin, exactly as a `(type Num i64)`
+%% alias already does and as the compiler and `lib/exp/semver.aln` expect; every other name is unaffected.
+% -spec xae_norm_sym_type_in(string(), any()) -> any().
+xae_norm_sym_type_in(S, Smap) ->
+    case (((S =:= "num") orelse (S =:= "number")) andalso
+        (not al_null(maps:get(al_sym(("__typ_decl:" ++ S)), Smap, nil)))) of
+        true -> xae_struct_pt(S);
+        false -> xae_norm_sym_type(S)
     end.
 
 %% Checks whether a runtime descriptor value is a string starting with the given prefix.
@@ -6928,10 +6990,10 @@ xae_norm_type(Typ0, Tpset, Smap) ->
         false -> case is_atom(Typ) of
             true -> S = string:lowercase(al_str(Typ)),
             case ((al_len(S) > 1) andalso (al_at(S, 0) =:= 33)) of
-                true -> xae_norm_sym_type(al_sub(S, 1, al_len(S)));
+                true -> xae_norm_sym_type_in(al_sub(S, 1, al_len(S)), Smap);
                 false -> case maps:is_key(S, Tpset) of
                     true -> 0;
-                    false -> xae_norm_sym_type(S)
+                    false -> xae_norm_sym_type_in(S, Smap)
                 end
             end;
             false -> case ((is_list(Typ) andalso Typ =/= []) andalso is_atom(al_car(Typ))) of
@@ -7197,158 +7259,164 @@ xae_type_ok_p(Pt, V, Smap) ->
             true -> true;
             false -> case (Pt =:= 1) of
                 true -> case is_number(V) of true -> xae_fix61p(V); false -> nil end;
-                false -> case al_truthy(xae_or_pt_p(Pt)) of
-                    true -> xae_union_ok_p(al_cdr(Pt), V, Smap);
-                    false -> case al_truthy(xae_opt_pt_p(Pt)) of
-                        true -> case (V =:= nil orelse V =:= []) of
-                            AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                            _ ->
-                                xae_type_ok_p(al_cdr(Pt), V, Smap)
-                        end;
-                        false -> case (is_list(Pt) andalso Pt =/= []) of
-                            true -> St = maps:get(al_car(Pt), Smap, nil),
-                            case ((not (St =:= nil orelse St =:= [])) andalso is_atom(al_car(St))) of
-                                true ->
-                                    Rk = xae_raw_struct_kind(al_car(St), Smap),
-                                    case (Rk =:= nil orelse Rk =:= []) of
+                false -> case (Pt =:= "int") of
+                    true -> (is_number(V) andalso (not is_float(V)));
+                    false -> case (Pt =:= "num") of
+                        true -> (is_float(V) orelse is_number(V));
+                        false -> case al_truthy(xae_or_pt_p(Pt)) of
+                            true -> xae_union_ok_p(al_cdr(Pt), V, Smap);
+                            false -> case al_truthy(xae_opt_pt_p(Pt)) of
+                                true -> case (V =:= nil orelse V =:= []) of
+                                    AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                    _ ->
+                                        xae_type_ok_p(al_cdr(Pt), V, Smap)
+                                end;
+                                false -> case (is_list(Pt) andalso Pt =/= []) of
+                                    true -> St = maps:get(al_car(Pt), Smap, nil),
+                                    case ((not (St =:= nil orelse St =:= [])) andalso is_atom(al_car(St))) of
                                         true ->
-                                            case al_truthy(xae_plain_vec_p(V)) of
+                                            Rk = xae_raw_struct_kind(al_car(St), Smap),
+                                            case (Rk =:= nil orelse Rk =:= []) of
                                                 true ->
-                                                    ((al_len(V) =:= al_wrap((al_cdr(St) + 1))) andalso (al_at(V, 0) =:= al_car(St)));
-                                                false -> nil
+                                                    case al_truthy(xae_plain_vec_p(V)) of
+                                                        true ->
+                                                            ((al_len(V) =:= al_wrap((al_cdr(St) + 1))) andalso (al_at(V, 0) =:= al_car(St)));
+                                                        false -> nil
+                                                    end;
+                                                false ->
+                                                    case al_truthy(xae_raw_struct_p(V)) of
+                                                        true ->
+                                                            case (xae_raw_struct_rkind(V) =:= Rk) of
+                                                                true ->
+                                                                    begin
+                                                                        Iv = xae_raw_struct_inner(V),
+                                                                        case (al_len(Iv) =:= al_wrap((al_cdr(St) + 1))) of
+                                                                            true ->
+                                                                                case (al_at(Iv, 0) =:= al_car(St)) of
+                                                                                    true ->
+                                                                                        xae_raw_struct_fields_ok_p(Iv, 1, al_cdr(St), Rk);
+                                                                                    false -> nil
+                                                                                end;
+                                                                            false -> nil
+                                                                        end
+                                                                    end;
+                                                                false -> nil
+                                                            end;
+                                                        false -> nil
+                                                    end
                                             end;
                                         false ->
-                                            case al_truthy(xae_raw_struct_p(V)) of
-                                                true ->
-                                                    case (xae_raw_struct_rkind(V) =:= Rk) of
+                                            Dt = maps:get(al_cdr(Pt), Smap, nil),
+                                            case (Dt =:= nil orelse Dt =:= []) of
+                                                true -> true;
+                                                false ->
+                                                    case al_truthy(xae_plain_vec_p(V)) of
                                                         true ->
-                                                            begin
-                                                                Iv = xae_raw_struct_inner(V),
-                                                                case (al_len(Iv) =:= al_wrap((al_cdr(St) + 1))) of
-                                                                    true ->
-                                                                        case (al_at(Iv, 0) =:= al_car(St)) of
+                                                            case (al_len(V) >= 1) of
+                                                                true ->
+                                                                    begin
+                                                                        Tg = al_at(V, 0),
+                                                                        case is_number(Tg) of
                                                                             true ->
-                                                                                xae_raw_struct_fields_ok_p(Iv, 1, al_cdr(St), Rk);
+                                                                                case al_truthy(xae_fix61p(Tg)) of
+                                                                                    true ->
+                                                                                        ((Tg >= al_car(Dt)) andalso (Tg < al_wrap((al_car(Dt) + al_cdr(Dt)))));
+                                                                                    false -> nil
+                                                                                end;
                                                                             false -> nil
-                                                                        end;
-                                                                    false -> nil
-                                                                end
+                                                                        end
+                                                                    end;
+                                                                false -> nil
                                                             end;
                                                         false -> nil
-                                                    end;
-                                                false -> nil
+                                                    end
                                             end
                                     end;
-                                false ->
-                                    Dt = maps:get(al_cdr(Pt), Smap, nil),
-                                    case (Dt =:= nil orelse Dt =:= []) of
-                                        true -> true;
-                                        false ->
-                                            case al_truthy(xae_plain_vec_p(V)) of
-                                                true ->
-                                                    case (al_len(V) >= 1) of
-                                                        true ->
-                                                            begin
-                                                                Tg = al_at(V, 0),
-                                                                case is_number(Tg) of
-                                                                    true ->
-                                                                        case al_truthy(xae_fix61p(Tg)) of
-                                                                            true ->
-                                                                                ((Tg >= al_car(Dt)) andalso (Tg < al_wrap((al_car(Dt) + al_cdr(Dt)))));
-                                                                            false -> nil
-                                                                        end;
-                                                                    false -> nil
-                                                                end
-                                                            end;
-                                                        false -> nil
-                                                    end;
-                                                false -> nil
-                                            end
-                                    end
-                            end;
-                            false -> case (Pt =:= "f64") of
-                                true -> is_float(V);
-                                false -> case (Pt =:= "str") of
-                                    true -> is_list(V);
-                                    false -> case (Pt =:= "sym") of
-                                        true -> is_atom(V);
-                                        false -> case (Pt =:= "bool") of
-                                            true -> true;
-                                            false -> case (Pt =:= "list") of
-                                                true -> ((V =:= nil orelse V =:= []) orelse (is_list(V) andalso V =/= []));
-                                                false -> case (Pt =:= "pair") of
-                                                    true -> (is_list(V) andalso V =/= []);
-                                                    false -> case (Pt =:= "fn") of
-                                                        true -> case al_truthy(functionp(V)) of true -> (not al_truthy(xae_futurep(V))); false -> nil end;
-                                                        false -> case (Pt =:= "future") of
-                                                            true -> xae_futurep(V);
-                                                            false -> case (Pt =:= "vec") of
-                                                                true -> xae_vecp(V);
-                                                                false -> case (Pt =:= "pvec") of
-                                                                    true -> case al_truthy(xae_plain_vec_p(V)) of true -> al_vecp(V); false -> nil end;
-                                                                    false -> case (Pt =:= "map") of
-                                                                        true -> xae_mapp(V);
-                                                                        false -> case (Pt =:= "slice") of
-                                                                            true -> slicep(V);
-                                                                            false -> case (Pt =:= "pid") of
-                                                                                true -> is_pid(V);
-                                                                                false -> case (Pt =:= "i64-vec") of
-                                                                                    true -> (is_tuple(V) andalso element(1, V) =:= al_vec);
-                                                                                    false -> case (Pt =:= "f32-vec") of
-                                                                                        true -> (is_tuple(V) andalso element(1, V) =:= al_vec);
-                                                                                        false -> case (Pt =:= "i32-vec") of
+                                    false -> case (Pt =:= "f64") of
+                                        true -> is_float(V);
+                                        false -> case (Pt =:= "str") of
+                                            true -> is_list(V);
+                                            false -> case (Pt =:= "sym") of
+                                                true -> is_atom(V);
+                                                false -> case (Pt =:= "bool") of
+                                                    true -> true;
+                                                    false -> case (Pt =:= "list") of
+                                                        true -> ((V =:= nil orelse V =:= []) orelse (is_list(V) andalso V =/= []));
+                                                        false -> case (Pt =:= "pair") of
+                                                            true -> (is_list(V) andalso V =/= []);
+                                                            false -> case (Pt =:= "fn") of
+                                                                true -> case al_truthy(functionp(V)) of true -> (not al_truthy(xae_futurep(V))); false -> nil end;
+                                                                false -> case (Pt =:= "future") of
+                                                                    true -> xae_futurep(V);
+                                                                    false -> case (Pt =:= "vec") of
+                                                                        true -> xae_vecp(V);
+                                                                        false -> case (Pt =:= "pvec") of
+                                                                            true -> case al_truthy(xae_plain_vec_p(V)) of true -> al_vecp(V); false -> nil end;
+                                                                            false -> case (Pt =:= "map") of
+                                                                                true -> xae_mapp(V);
+                                                                                false -> case (Pt =:= "slice") of
+                                                                                    true -> slicep(V);
+                                                                                    false -> case (Pt =:= "pid") of
+                                                                                        true -> is_pid(V);
+                                                                                        false -> case (Pt =:= "i64-vec") of
                                                                                             true -> (is_tuple(V) andalso element(1, V) =:= al_vec);
-                                                                                            false -> case (Pt =:= "u8-vec") of
+                                                                                            false -> case (Pt =:= "f32-vec") of
                                                                                                 true -> (is_tuple(V) andalso element(1, V) =:= al_vec);
-                                                                                                false -> case (Pt =:= "strbuf") of
-                                                                                                    true -> strbufp(V);
-                                                                                                    false -> case (Pt =:= "f64-vec") of
+                                                                                                false -> case (Pt =:= "i32-vec") of
+                                                                                                    true -> (is_tuple(V) andalso element(1, V) =:= al_vec);
+                                                                                                    false -> case (Pt =:= "u8-vec") of
                                                                                                         true -> (is_tuple(V) andalso element(1, V) =:= al_vec);
-                                                                                                        false -> case (Pt =:= "i64raw") of
-                                                                                                            true -> xae_fix64p(V);
-                                                                                                            false -> case al_truthy(xae_str_pfx_p(Pt, "vecn:")) of
-                                                                                                                true -> N = xae_parse_uint_loop(Pt, 5, al_len(Pt), 0),
-                                                                                                                case (N >= 0) of
-                                                                                                                    true ->
-                                                                                                                        case al_truthy(xae_plain_vec_p(V)) of true -> (al_len(V) =:= N); false -> nil end;
-                                                                                                                    false -> nil
-                                                                                                                end;
-                                                                                                                false -> case al_truthy(xae_str_pfx_p(Pt, "f64vn:")) of
-                                                                                                                    true -> N_1 = xae_parse_uint_loop(Pt, 6, al_len(Pt), 0),
-                                                                                                                    ((N_1 >= 0) andalso (is_tuple(V) andalso element(1, V) =:= al_vec) andalso (al_len(V) =:= N_1));
-                                                                                                                    false -> case al_truthy(xae_str_pfx_p(Pt, "i64vn:")) of
-                                                                                                                        true -> N_2 = xae_parse_uint_loop(Pt, 6, al_len(Pt), 0),
-                                                                                                                        ((N_2 >= 0) andalso (is_tuple(V) andalso element(1, V) =:= al_vec) andalso (al_len(V) =:= N_2));
-                                                                                                                        false -> case al_truthy(xae_str_pfx_p(Pt, "f32vn:")) of
-                                                                                                                            true -> N_3 = xae_parse_uint_loop(Pt, 6, al_len(Pt), 0),
-                                                                                                                            ((N_3 >= 0) andalso (is_tuple(V) andalso element(1, V) =:= al_vec) andalso (al_len(V) =:= N_3));
-                                                                                                                            false -> case al_truthy(xae_str_pfx_p(Pt, "i32vn:")) of
-                                                                                                                                true -> N_4 = xae_parse_uint_loop(Pt, 6, al_len(Pt), 0),
-                                                                                                                                ((N_4 >= 0) andalso (is_tuple(V) andalso element(1, V) =:= al_vec) andalso (al_len(V) =:= N_4));
-                                                                                                                                false -> case al_truthy(xae_str_pfx_p(Pt, "u8vn:")) of
-                                                                                                                                    true -> N_5 = xae_parse_uint_loop(Pt, 5, al_len(Pt), 0),
-                                                                                                                                    ((N_5 >= 0) andalso (is_tuple(V) andalso element(1, V) =:= al_vec) andalso (al_len(V) =:= N_5));
-                                                                                                                                    false -> case (is_list(Pt) andalso (al_len(Pt) > 4) andalso (al_sub(Pt, 0, 4) =:= "tup:")) of
-                                                                                                                                        true -> Tn = xae_parse_uint_loop(Pt, 4, al_len(Pt), 0),
-                                                                                                                                        case (Tn >= 1) of
-                                                                                                                                            true ->
-                                                                                                                                                case al_truthy(xae_plain_vec_p(V)) of true -> (al_len(V) =:= Tn); false -> nil end;
-                                                                                                                                            false -> nil
-                                                                                                                                        end;
-                                                                                                                                        false -> case (is_list(Pt) andalso (al_len(Pt) > 4) andalso (al_sub(Pt, 0, 4) =:= "opt:")) of
-                                                                                                                                            true -> case (V =:= nil orelse V =:= []) of
-                                                                                                                                                true -> true;
-                                                                                                                                                false ->
-                                                                                                                                                    InS = al_sub(Pt, 4, al_len(Pt)),
-                                                                                                                                                    case (InS =:= "i64") of
-                                                                                                                                                        true -> xae_type_ok_p(1, V, Smap);
-                                                                                                                                                        false -> case ((al_len(InS) > 7) andalso (al_sub(InS, 0, 7) =:= "struct:")) of
-                                                                                                                                                            true -> xae_type_ok_p(xae_struct_pt(al_sub(InS, 7, al_len(InS))), V, Smap);
-                                                                                                                                                            false -> xae_type_ok_p(InS, V, Smap)
-                                                                                                                                                        end
-                                                                                                                                                    end
-                                                                                                                                            end;
-                                                                                                                                            false -> true
+                                                                                                        false -> case (Pt =:= "strbuf") of
+                                                                                                            true -> strbufp(V);
+                                                                                                            false -> case (Pt =:= "f64-vec") of
+                                                                                                                true -> (is_tuple(V) andalso element(1, V) =:= al_vec);
+                                                                                                                false -> case (Pt =:= "i64raw") of
+                                                                                                                    true -> xae_fix64p(V);
+                                                                                                                    false -> case al_truthy(xae_str_pfx_p(Pt, "vecn:")) of
+                                                                                                                        true -> N = xae_parse_uint_loop(Pt, 5, al_len(Pt), 0),
+                                                                                                                        case (N >= 0) of
+                                                                                                                            true ->
+                                                                                                                                case al_truthy(xae_plain_vec_p(V)) of true -> (al_len(V) =:= N); false -> nil end;
+                                                                                                                            false -> nil
+                                                                                                                        end;
+                                                                                                                        false -> case al_truthy(xae_str_pfx_p(Pt, "f64vn:")) of
+                                                                                                                            true -> N_1 = xae_parse_uint_loop(Pt, 6, al_len(Pt), 0),
+                                                                                                                            ((N_1 >= 0) andalso (is_tuple(V) andalso element(1, V) =:= al_vec) andalso (al_len(V) =:= N_1));
+                                                                                                                            false -> case al_truthy(xae_str_pfx_p(Pt, "i64vn:")) of
+                                                                                                                                true -> N_2 = xae_parse_uint_loop(Pt, 6, al_len(Pt), 0),
+                                                                                                                                ((N_2 >= 0) andalso (is_tuple(V) andalso element(1, V) =:= al_vec) andalso (al_len(V) =:= N_2));
+                                                                                                                                false -> case al_truthy(xae_str_pfx_p(Pt, "f32vn:")) of
+                                                                                                                                    true -> N_3 = xae_parse_uint_loop(Pt, 6, al_len(Pt), 0),
+                                                                                                                                    ((N_3 >= 0) andalso (is_tuple(V) andalso element(1, V) =:= al_vec) andalso (al_len(V) =:= N_3));
+                                                                                                                                    false -> case al_truthy(xae_str_pfx_p(Pt, "i32vn:")) of
+                                                                                                                                        true -> N_4 = xae_parse_uint_loop(Pt, 6, al_len(Pt), 0),
+                                                                                                                                        ((N_4 >= 0) andalso (is_tuple(V) andalso element(1, V) =:= al_vec) andalso (al_len(V) =:= N_4));
+                                                                                                                                        false -> case al_truthy(xae_str_pfx_p(Pt, "u8vn:")) of
+                                                                                                                                            true -> N_5 = xae_parse_uint_loop(Pt, 5, al_len(Pt), 0),
+                                                                                                                                            ((N_5 >= 0) andalso (is_tuple(V) andalso element(1, V) =:= al_vec) andalso (al_len(V) =:= N_5));
+                                                                                                                                            false -> case (is_list(Pt) andalso (al_len(Pt) > 4) andalso (al_sub(Pt, 0, 4) =:= "tup:")) of
+                                                                                                                                                true -> Tn = xae_parse_uint_loop(Pt, 4, al_len(Pt), 0),
+                                                                                                                                                case (Tn >= 1) of
+                                                                                                                                                    true ->
+                                                                                                                                                        case al_truthy(xae_plain_vec_p(V)) of true -> (al_len(V) =:= Tn); false -> nil end;
+                                                                                                                                                    false -> nil
+                                                                                                                                                end;
+                                                                                                                                                false -> case (is_list(Pt) andalso (al_len(Pt) > 4) andalso (al_sub(Pt, 0, 4) =:= "opt:")) of
+                                                                                                                                                    true -> case (V =:= nil orelse V =:= []) of
+                                                                                                                                                        true -> true;
+                                                                                                                                                        false ->
+                                                                                                                                                            InS = al_sub(Pt, 4, al_len(Pt)),
+                                                                                                                                                            case (InS =:= "i64") of
+                                                                                                                                                                true -> xae_type_ok_p(1, V, Smap);
+                                                                                                                                                                false -> case ((al_len(InS) > 7) andalso (al_sub(InS, 0, 7) =:= "struct:")) of
+                                                                                                                                                                    true -> xae_type_ok_p(xae_struct_pt(al_sub(InS, 7, al_len(InS))), V, Smap);
+                                                                                                                                                                    false -> xae_type_ok_p(InS, V, Smap)
+                                                                                                                                                                end
+                                                                                                                                                            end
+                                                                                                                                                    end;
+                                                                                                                                                    false -> true
+                                                                                                                                                end
+                                                                                                                                            end
                                                                                                                                         end
                                                                                                                                     end
                                                                                                                                 end
@@ -7384,6 +7452,12 @@ xae_type_ok_p(Pt, V, Smap) ->
         end
     end.
 
+%% Recognizes the Wave-T11 exact-numeric descriptors (int, num and their nullable forms), whose guard failures report
+%% "Type error: expected <name>, got <name>" like a union instead of the bare "Runtime type error".
+% -spec xae_exact_num_pt_p(any()) -> boolean().
+xae_exact_num_pt_p(Pt) ->
+    ((Pt =:= "int") orelse (Pt =:= "num") orelse (Pt =:= "opt:int") orelse (Pt =:= "opt:num")).
+
 %% Checks all typed call arguments against parameter descriptors, raising compiler-parity overflow or type errors (only a
 %% plain i64 parameter reports the i64-specific message; a nullable (? i64) one fails with "Runtime type error" like compiled code).
 xae_check_ptypes(Pts, Vals, Smap, Cname) ->
@@ -7401,7 +7475,7 @@ xae_check_ptypes(Pts, Vals, Smap, Cname) ->
                         true -> xae_raise("i64 overflow: value is outside the 64-bit raw i64 range (-9223372036854775808 to 9223372036854775807)");
                         false -> xae_raise(("Type error: expected i64, got " ++ xae_type_name(al_car(Vals))))
                     end;
-                    false -> case al_truthy(xae_union_pt_p(al_car(Pts))) of
+                    false -> case (al_truthy(xae_union_pt_p(al_car(Pts))) orelse al_truthy(xae_exact_num_pt_p(al_car(Pts)))) of
                         true -> xae_raise(("Type error: expected " ++ xae_type_expected_name(al_car(Pts)) ++ ", got " ++ xae_type_name(al_car(Vals))));
                         false -> xae_raise("Runtime type error")
                     end
@@ -7498,7 +7572,7 @@ xae_check_rets(Pend, V, Smap, Cname) ->
                                     true -> xae_raise("i64 overflow: value is outside the 64-bit raw i64 range (-9223372036854775808 to 9223372036854775807)");
                                     false -> xae_raise(("Type error: expected i64, got " ++ xae_type_name(Sv_1)))
                                 end;
-                                false -> case al_truthy(xae_union_pt_p(Pt)) of
+                                false -> case (al_truthy(xae_union_pt_p(Pt)) orelse al_truthy(xae_exact_num_pt_p(Pt))) of
                                     true -> xae_raise(("Type error: expected " ++ xae_type_expected_name(Pt) ++ ", got " ++ xae_type_name(Sv_1)));
                                     false -> xae_raise("Runtime type error")
                                 end
@@ -7888,7 +7962,17 @@ xae_eval_defstruct(Args, Genv) ->
             Predsym = al_sym((Nstr ++ "-p")),
             _Rm = xae_chk_reserved_name(Mksym),
             _Rp = xae_chk_reserved_name(Predsym),
-            Smap1 = al_put(al_put(al_put(Smap0, Sname, al_cons(Tag, Nf)), al_sym(("__raw_tag:" ++ al_str(Tag))), RawKind), al_sym(("__stype:" ++ Nstr)), true),
+            Smap1a = al_put(al_put(al_put(Smap0, Sname, al_cons(Tag, Nf)), al_sym(("__raw_tag:" ++ al_str(Tag))), RawKind), al_sym(("__stype:" ++ Nstr)), true),
+            Smap1 = case (Ntparams =:= 0) of
+                true -> Smap1a;
+                false ->
+                    xae_evar_register(
+                        al_put(Smap1a, al_sym(("__gslots:" ++ Nstr)), al_vec([struct, xae_gslot_descs(RawFields, Tparams, nil)])),
+                        Nstr,
+                        Tparams,
+                        xae_field_types(RawFields, nil)
+                    )
+            end,
             G1 = xae_genv_with_structs(Genv, Smap1),
             G2 = xae_env_define_global(
                 Mksym,
@@ -7939,6 +8023,105 @@ xae_eval_defstruct(Args, Genv) ->
             ),
             G4 = xae_defstruct_fields_loop(Nstr, Fields, 1, G3, Pts, Cpts, Rawi64),
             {values, Sname, G4}
+    end.
+
+%% Index of a string in a list of strings, or -1.
+% -spec xae_str_index(string(), any(), integer()) -> integer().
+xae_str_index(S, Xs, I) ->
+    case (not (is_list(Xs) andalso Xs =/= [])) of
+        true -> -1;
+        false -> case (al_car(Xs) =:= S) of
+            true -> I;
+            false -> xae_str_index(S, al_cdr(Xs), al_wrap((I + 1)))
+        end
+    end.
+
+%% Slot descriptor of one generic struct/variant field for parameterized-impl element checks: the header index k of a
+%% bare type parameter; (list . d) / (vec . d) / (pvec . d) / (map . d) for an element (map: value) of descriptor d;
+%% (opt . d) for `(? T)`; (pair d1 . d2); (tup d ...); or -1 for a field no constraint reaches. A `(fn ...)` field
+%% holds no inspectable element, so it is deliberately -1 (as are unions and nested user types).
+xae_gslot_desc(Texpr, Tparams) ->
+    case (is_atom(Texpr) andalso (not (Texpr =:= nil orelse Texpr =:= []))) of
+        true -> xae_str_index(string:lowercase(al_str(Texpr)), Tparams, 0);
+        false -> case ((is_list(Texpr) andalso Texpr =/= []) andalso
+            al_truthy(xae_proper_list_p(Texpr)) andalso
+            is_atom(al_car(Texpr)) andalso
+            (not al_null(al_car(Texpr)))) of
+            true -> H = xae_unbang_type_str(al_car(Texpr)),
+            As = al_cdr(Texpr),
+            case (((H =:= "list") orelse (H =:= "vec") orelse (H =:= "pvec")) andalso
+                (is_list(As) andalso As =/= [])) of
+                true -> xae_gslot_wrap(al_sym(H), xae_gslot_desc(al_car(As), Tparams));
+                false -> case ((H =:= "map") andalso (is_list(As) andalso As =/= []) andalso al_pairp(al_cdr(As))) of
+                    true -> xae_gslot_wrap(map, xae_gslot_desc(al_car(al_cdr(As)), Tparams));
+                    false -> case ((H =:= "?") andalso (is_list(As) andalso As =/= [])) of
+                        true -> xae_gslot_wrap(opt, xae_gslot_desc(al_car(As), Tparams));
+                        false -> case ((H =:= "pair") andalso (is_list(As) andalso As =/= []) andalso al_pairp(al_cdr(As))) of
+                            true -> D1 = xae_gslot_desc(al_car(As), Tparams),
+                            D2 = xae_gslot_desc(al_car(al_cdr(As)), Tparams),
+                            case ((D1 =:= -1) andalso (D2 =:= -1)) of
+                                true -> -1;
+                                false -> [pair | al_cons(D1, D2)]
+                            end;
+                            false -> case (H =:= "tuple") of
+                                true -> Ds = xae_gslot_descs_of(As, Tparams, nil),
+                                case al_truthy(xae_list_all_p(fun(D) -> (D =:= -1) end, Ds)) of
+                                    true -> -1;
+                                    false -> al_cons(tup, Ds)
+                                end;
+                                false -> -1
+                            end
+                        end
+                    end
+                end
+            end;
+            false -> -1
+        end
+    end.
+
+%% Wraps an element descriptor in a container descriptor, or -1 when the element is unconstrained.
+% -spec xae_gslot_wrap(atom(), any()) -> any().
+xae_gslot_wrap(Kind, D) ->
+    case (D =:= -1) of
+        true -> -1;
+        false -> al_cons(Kind, D)
+    end.
+
+%% Descriptors of a list of type expressions.
+xae_gslot_descs_of(Ts, Tparams, Acc) ->
+    case (not (is_list(Ts) andalso Ts =/= [])) of
+        true -> lists:reverse(Acc);
+        false -> xae_gslot_descs_of(al_cdr(Ts), Tparams, al_cons(xae_gslot_desc(al_car(Ts), Tparams), Acc))
+    end.
+
+%% Slot descriptors of every declared field in order (an untyped field gets -1).
+xae_gslot_descs(Fields, Tparams, Acc) ->
+    case (not (is_list(Fields) andalso Fields =/= [])) of
+        true -> lists:reverse(Acc);
+        false ->
+            xae_gslot_descs(
+                al_cdr(Fields),
+                Tparams,
+                al_cons(case (al_pairp(al_car(Fields)) andalso al_pairp(al_cdr(al_car(Fields)))) of
+                    true -> xae_gslot_desc(al_car(al_cdr(al_car(Fields))), Tparams);
+                    false -> -1
+                end, Acc)
+            )
+    end.
+
+%% Per-variant slot descriptors of a generic data declaration, in variant (tag) order.
+xae_gslot_variants(Vs, Tparams, Acc) ->
+    case (not (is_list(Vs) andalso Vs =/= [])) of
+        true -> lists:reverse(Acc);
+        false ->
+            xae_gslot_variants(
+                al_cdr(Vs),
+                Tparams,
+                al_cons(case al_pairp(al_car(Vs)) of
+                    true -> xae_gslot_descs(al_cdr(al_car(Vs)), Tparams, nil);
+                    false -> nil
+                end, Acc)
+            )
     end.
 
 %% Computes the polynomial rolling hash over an ADT type name matching the compiler's variant tag base.
@@ -8098,20 +8281,13 @@ xae_data_commit_loop(Vspecs, BaseTag, K, Genv, AritiesRev, Tpt) ->
                 Genv,
                 al_put(xae_genv_structs(Genv), al_sym(("__dvar:" ++ Vlow)), al_cons(Vtag, Nf))
             ),
+            CtorBody = case (Nf =:= 0) of
+                true -> al_vec([Vtag]);
+                false -> ['__xae_b_vec' | al_cons(Vtag, Fields)]
+            end,
             G2 = xae_env_define_global(
                 Vsym,
-                xae_make_clo_t(
-                    Fields,
-                    [['__xae_b_vec' | al_cons(Vtag, Fields)]],
-                    nil,
-                    G1,
-                    Vlow,
-                    nil,
-                    nil,
-                    nil,
-                    xae_opt_pts(Fpts),
-                    nil
-                ),
+                xae_make_clo_t(Fields, [CtorBody], nil, G1, Vlow, nil, nil, nil, xae_opt_pts(Fpts), nil),
                 G1
             ),
             G3 = xae_env_define_global(
@@ -8168,9 +8344,19 @@ xae_eval_data(Args, Genv) ->
                     ),
                     _Vchk = xae_data_precheck_loop(Tlow, al_cdr(Args), 0),
                     Vspecs = xae_data_validate_loop(Tlow, al_cdr(Args), 0, Smap0, #{}, nil, xae_tparam_set(al_at(Hinfo, 2), #{})),
+                    Smapd = al_put(al_put(Smap0, Bkey, Tlow), al_sym(("__dtype:" ++ Tlow)), al_cons(BaseTag, xae_proper_list_len_loop(Vspecs, 0))),
                     G1 = xae_genv_with_structs(
                         Genv,
-                        al_put(al_put(Smap0, Bkey, Tlow), al_sym(("__dtype:" ++ Tlow)), al_cons(BaseTag, xae_proper_list_len_loop(Vspecs, 0)))
+                        case (Ntparams =:= 0) of
+                            true -> Smapd;
+                            false ->
+                                xae_evar_register(
+                                    al_put(Smapd, al_sym(("__gslots:" ++ Tlow)), al_vec([data, xae_gslot_variants(al_cdr(Args), al_at(Hinfo, 2), nil)])),
+                                    Tlow,
+                                    al_at(Hinfo, 2),
+                                    xae_variant_field_types(al_cdr(Args), nil)
+                                )
+                        end
                     ),
                     {values, Arities, G2} = xae_data_commit_loop(Vspecs, BaseTag, 0, G1, nil, xae_struct_pt(Tlow)),
                     Nv = xae_proper_list_len_loop(Arities, 0),
@@ -8297,7 +8483,8 @@ xae_trait_method_rec(Ms, Nm) ->
         end
     end.
 
-%% Impl targets are the five primitive type names plus any struct or data type already declared.
+%% Impl targets are the five primitive type names, the Wave-T11 numeric types int and num, and any struct or data
+%% type already declared.
 % -spec xae_impl_target_ok_p(string(), any()) -> boolean().
 xae_impl_target_ok_p(Ty, Smap) ->
     ((Ty =:= "i64") orelse
@@ -8305,6 +8492,8 @@ xae_impl_target_ok_p(Ty, Smap) ->
         (Ty =:= "str") orelse
         (Ty =:= "sym") orelse
         (Ty =:= "bool") orelse
+        (Ty =:= "int") orelse
+        (Ty =:= "num") orelse
         (not al_null(maps:get(al_sym(("__stype:" ++ Ty)), Smap, nil))) orelse
         (not al_null(maps:get(al_sym(("__dtype:" ++ Ty)), Smap, nil)))).
 
@@ -8332,7 +8521,8 @@ xae_trait_tag_tyname(Tg, Smap) ->
     end.
 
 %% Concrete type name a value dispatches on: the five primitives plus the declared struct/data type of a tagged
-%% instance. t and nil dispatch as bool (never as sym), matching the typechecker's view of boolean literals.
+%% instance (a BigInt names int). t and nil dispatch as bool (never as sym), matching the typechecker's view of
+%% boolean literals.
 % -spec xae_trait_val_tyname(any(), any()) -> string().
 xae_trait_val_tyname(V, Smap) ->
     case (V =:= nil orelse V =:= []) of
@@ -8342,7 +8532,10 @@ xae_trait_val_tyname(V, Smap) ->
             false -> case is_float(V) of
                 true -> "f64";
                 false -> case is_number(V) of
-                    true -> "i64";
+                    true -> case al_truthy(xae_fix61p(V)) of
+                        true -> "i64";
+                        false -> "int"
+                    end;
                     false -> case is_list(V) of
                         true -> "str";
                         false -> case is_atom(V) of
@@ -8368,6 +8561,383 @@ xae_trait_val_tyname(V, Smap) ->
         end
     end.
 
+%% Wave-T11 most-specific-impl rule. A value may dispatch to several impl keys; the candidates are listed most
+%% specific first and the first registered impl wins: an exact i64 or f64 impl beats int, int beats num (a BigInt
+%% starts at int and falls back to an i64 impl last, whose parameter guard then reports the i64 overflow as before),
+%% nil is a bool before it is the empty list, and a cons is a list (only when it is a proper list, see
+%% xae-trait-cand-ok-p) before it is a pair.
+xae_trait_val_cands(V, Smap) ->
+    case (V =:= nil orelse V =:= []) of
+        true -> ["bool", "list"];
+        false -> case (V =:= true) of
+            true -> ["bool"];
+            false -> case is_float(V) of
+                true -> ["f64", "num"];
+                false -> case is_number(V) of
+                    true -> case al_truthy(xae_fix61p(V)) of
+                        true -> ["i64", "int", "num"];
+                        false -> ["int", "num", "i64"]
+                    end;
+                    false -> case is_list(V) of
+                        true -> ["str"];
+                        false -> case is_atom(V) of
+                            true -> ["sym"];
+                            false -> case (is_list(V) andalso V =/= []) of
+                                true -> ["list", "pair"];
+                                false -> [xae_trait_val_tyname(V, Smap)]
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Whether candidate key `c` really applies to the value: the list key takes nil and a cons whose cdr is nil or another
+%% cons (one step, O(1), the same shallow view the `list` parameter guard takes), so a dotted `(cons 1 2)` is a pair.
+% -spec xae_trait_cand_ok_p(string(), any()) -> boolean().
+xae_trait_cand_ok_p(C, V) ->
+    ((not (C =:= "list")) orelse
+        (not (is_list(V) andalso V =/= [])) orelse
+        al_null(al_cdr(V)) orelse
+        al_pairp(al_cdr(V))).
+
+%% First candidate key with a registered impl of the trait that applies to the runtime value, or nil.
+% -spec xae_trait_pick_impl_val(string(), any(), any(), any()) -> any().
+xae_trait_pick_impl_val(Tr, Cands, V, Smap) ->
+    case (not (is_list(Cands) andalso Cands =/= [])) of
+        true -> nil;
+        false -> case ((not al_null(xae_lookup_impl(Tr, al_car(Cands), Smap))) andalso
+            al_truthy(xae_trait_cand_ok_p(al_car(Cands), V))) of
+            true -> al_car(Cands);
+            false -> xae_trait_pick_impl_val(Tr, al_cdr(Cands), V, Smap)
+        end
+    end.
+
+%% Static mirror of xae-trait-val-cands: the impl keys a value statically typed `ty` may select, most specific first.
+% -spec xae_trait_name_cands(string()) -> any().
+xae_trait_name_cands(Ty) ->
+    case (Ty =:= "i64") of
+        true -> ["i64", "int", "num"];
+        false -> case (Ty =:= "int") of
+            true -> ["int", "num"];
+            false -> case (Ty =:= "f64") of
+                true -> ["f64", "num"];
+                false -> [Ty]
+            end
+        end
+    end.
+
+%% First candidate key holding a registered impl of the trait, or nil when none does.
+% -spec xae_trait_pick_impl(string(), any(), any()) -> any().
+xae_trait_pick_impl(Tr, Cands, Smap) ->
+    case (not (is_list(Cands) andalso Cands =/= [])) of
+        true -> nil;
+        false -> case (not al_null(xae_lookup_impl(Tr, al_car(Cands), Smap))) of
+            true -> al_car(Cands);
+            false -> xae_trait_pick_impl(Tr, al_cdr(Cands), Smap)
+        end
+    end.
+
+%% Impl key a statically typed value selects for a trait under the most-specific rule, or nil.
+% -spec xae_trait_resolve_name(string(), string(), any()) -> any().
+xae_trait_resolve_name(Tr, Ty, Smap) ->
+    xae_trait_pick_impl(Tr, xae_trait_name_cands(Ty), Smap).
+
+%% Impl key a runtime value selects for a trait under the most-specific rule, or nil.
+% -spec xae_trait_resolve_val(string(), any(), any()) -> any().
+xae_trait_resolve_val(Tr, V, Smap) ->
+    xae_trait_pick_impl_val(Tr, xae_trait_val_cands(V, Smap), V, Smap).
+
+%% Static numeric subtype order of type names (i64 <: int <: num, f64 <: num); any other name is only itself.
+% -spec xae_tyname_sub_p(string(), string()) -> boolean().
+xae_tyname_sub_p(A, B) ->
+    ((A =:= B) orelse
+        ((B =:= "int") andalso (A =:= "i64")) orelse
+        ((B =:= "num") andalso ((A =:= "i64") orelse (A =:= "int") orelse (A =:= "f64")))).
+
+%% Least upper bound of two type names in that order, or "" when they do not join (i64 and f64 stay a conflict).
+% -spec xae_tyname_join(string(), string()) -> string().
+xae_tyname_join(A, B) ->
+    case al_truthy(xae_tyname_sub_p(A, B)) of
+        true -> B;
+        false -> case al_truthy(xae_tyname_sub_p(B, A)) of
+            true -> A;
+            false -> ""
+        end
+    end.
+
+%% Whether a runtime value may stand where a trait signature demands type key `want`. An i64 slot takes any exact
+%% integer so the impl's own parameter guard still reports a BigInt with the i64 overflow message.
+% -spec xae_trait_val_fits_p(any(), string(), any()) -> boolean().
+xae_trait_val_fits_p(V, Want, Smap) ->
+    case case al_truthy(xae_eff_member_p(Want, xae_trait_val_cands(V, Smap))) of
+        true ->
+            xae_trait_cand_ok_p(Want, V);
+        false -> nil
+    end of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            ((Want =:= "i64") andalso is_number(V))
+    end.
+
+%% Impl key of one argument for a trait: the impl it selects, else its own runtime type name.
+% -spec xae_trait_arg_key(string(), any(), any()) -> string().
+xae_trait_arg_key(Tr, V, Smap) ->
+    K = xae_trait_resolve_val(Tr, V, Smap),
+    case (K =:= nil orelse K =:= []) of
+        true -> xae_trait_val_tyname(V, Smap);
+        false -> K
+    end.
+
+%% Joins the impl keys of every argument a trait method declares with the trait's type variable, or "" on conflict.
+% -spec xae_trait_join_keys(any(), any(), string(), string(), any(), string()) -> string().
+xae_trait_join_keys(Ps, Args, Tp, Tr, Smap, Acc) ->
+    case ((not (is_list(Ps) andalso Ps =/= [])) orelse (not (is_list(Args) andalso Args =/= []))) of
+        true -> Acc;
+        false ->
+            P = al_car(Ps),
+            case ((is_list(P) andalso P =/= []) andalso
+                al_pairp(al_cdr(P)) andalso
+                is_atom(al_car(al_cdr(P))) andalso
+                (not al_null(al_car(al_cdr(P)))) andalso
+                (string:lowercase(al_str(al_car(al_cdr(P)))) =:= Tp)) of
+                true ->
+                    K = xae_trait_arg_key(Tr, al_car(Args), Smap),
+                    J = case (Acc =:= "") of
+                        true -> K;
+                        false -> xae_tyname_join(Acc, K)
+                    end,
+                    case (J =:= "") of
+                        true -> "";
+                        false -> xae_trait_join_keys(al_cdr(Ps), al_cdr(Args), Tp, Tr, Smap, J)
+                    end;
+                false -> xae_trait_join_keys(al_cdr(Ps), al_cdr(Args), Tp, Tr, Smap, Acc)
+            end
+    end.
+
+%% Wave-T11 order-independent dispatch: the impl is chosen from every argument declared with the trait's type
+%% variable, joining their keys with the most-specific join of xae-tcon-bind-loop (fixnum with BigInt selects int,
+%% an int or i64 with an f64 under a num impl selects num). When the keys do not join (or the join has no impl) the
+%% self argument decides, and the argument checks then report the mismatch. Returns nil when no impl applies.
+% -spec xae_trait_disp_key(string(), string(), integer(), any(), any()) -> any().
+xae_trait_disp_key(Tr, M, Self, ArgVals, Smap) ->
+    Trec = xae_lookup_trait(Tr, Smap),
+    Rec = case (Trec =:= nil orelse Trec =:= []) of
+        true -> nil;
+        false -> xae_trait_method_rec(al_at(Trec, 2), M)
+    end,
+    J = case (Rec =:= nil orelse Rec =:= []) of
+        true -> "";
+        false -> xae_trait_join_keys(al_at(Rec, 1), ArgVals, al_at(Trec, 1), Tr, Smap, "")
+    end,
+    case ((not (J =:= "")) andalso (not al_null(xae_lookup_impl(Tr, J, Smap)))) of
+        true -> J;
+        false -> xae_trait_resolve_val(Tr, al_nth(Self, ArgVals), Smap)
+    end.
+
+%% Registry key of a parameterized impl's element constraints #(kind position-names position-traits).
+% -spec xae_impl_par_key(string(), string()) -> atom().
+xae_impl_par_key(Tr, Ty) ->
+    al_sym(("__impl_par:" ++ Tr ++ ":" ++ Ty)).
+
+%% Rejects a value at one parameterized-impl position whose type lacks an impl of a constraint trait, then checks the
+%% selected impl's own element constraints, so `(list (list Point))` is validated down its head elements.
+% -spec xae_trait_sat_chk(any(), string(), any(), string(), string(), any()) -> boolean().
+xae_trait_sat_chk(V, Tpn, Traits, Tr, Key, Smap) ->
+    case (not (is_list(Traits) andalso Traits =/= [])) of
+        true -> true;
+        false ->
+            K = xae_trait_resolve_val(al_car(Traits), V, Smap),
+            case (K =:= nil orelse K =:= []) of
+                true -> xae_raise(("Type error: type " ++ xae_trait_val_tyname(V, Smap) ++ " does not implement trait " ++ al_car(Traits) ++ " (required by type parameter " ++ Tpn ++ " of impl " ++ Tr ++ " for " ++ Key ++ ")"));
+                false ->
+                    xae_trait_par_chk(al_car(Traits), K, V, Smap),
+                    xae_trait_sat_chk(V, Tpn, al_cdr(Traits), Tr, Key, Smap)
+            end
+    end.
+
+%% First value of a host map or wrapped nan-map (enumerating its keys), or the unbound sentinel when it is empty.
+xae_map_first_val(M) ->
+    Ks = maps:keys(case al_truthy(xae_nan_map_p(M)) of
+    true -> xae_nan_map_base(M);
+    false -> M
+end),
+    case (is_list(Ks) andalso Ks =/= []) of
+        true -> maps:get(al_car(Ks), case al_truthy(xae_nan_map_p(M)) of
+    true -> xae_nan_map_base(M);
+    false -> M
+end, nil);
+        false -> case (al_truthy(xae_nan_map_p(M)) andalso al_pairp(xae_nan_map_entries(M))) of
+            true -> al_cdr(al_car(xae_nan_map_entries(M)));
+            false -> fun xae_unbound_sentinel/0
+        end
+    end.
+
+%% Head element a container-shaped slot is probed through (list car, vec/pvec slot 0, first map value), or the unbound
+%% sentinel for an empty or mis-shaped container.
+% -spec xae_trait_desc_head(atom(), any()) -> any().
+xae_trait_desc_head(Kind, X) ->
+    case (Kind =:= list) of
+        true -> case (is_list(X) andalso X =/= []) of
+            true -> al_car(X);
+            false -> fun xae_unbound_sentinel/0
+        end;
+        false -> case (Kind =:= map) of
+            true -> case al_truthy(xae_mapp(X)) of
+                true -> xae_map_first_val(X);
+                false -> fun xae_unbound_sentinel/0
+            end;
+            false -> case al_truthy(al_vecp(X)) of
+                true -> al_vec_get_or(X, 0, fun xae_unbound_sentinel/0);
+                false -> case (al_truthy(xae_plain_vec_p(X)) andalso (al_len(X) > 0)) of
+                    true -> al_at(X, 0);
+                    false -> fun xae_unbound_sentinel/0
+                end
+            end
+        end
+    end.
+
+%% Checks one slot value against its descriptor (see xae-gslot-desc). Directly typed positions (a bare parameter,
+%% `(? u)`, the car and cdr of `(pair ...)`, tuple slots) are checked in full; a list/vec/pvec/map-valued position
+%% probes only its head element (O(1) in its length); a later element is checked when dispatch reaches it.
+% -spec xae_trait_desc_chk(any(), any(), any(), any(), string(), string(), any()) -> boolean().
+xae_trait_desc_chk(X, D, Names, Trss, Tr, Key, Smap) ->
+    case (is_number(D) andalso (D >= 0)) of
+        true -> xae_trait_sat_chk(X, al_nth(D, Names), al_nth(D, Trss), Tr, Key, Smap);
+        false -> case (not (is_list(D) andalso D =/= [])) of
+            true -> true;
+            false -> case (al_car(D) =:= opt) of
+                true -> case (X =:= nil orelse X =:= []) of
+                    true -> true;
+                    false -> xae_trait_desc_chk(X, al_cdr(D), Names, Trss, Tr, Key, Smap)
+                end;
+                false -> case (al_car(D) =:= pair) of
+                    true -> case (is_list(X) andalso X =/= []) of
+                        true ->
+                            case al_truthy(xae_trait_desc_chk(al_car(X), al_car(al_cdr(D)), Names, Trss, Tr, Key, Smap)) of
+                                true ->
+                                    xae_trait_desc_chk(al_cdr(X), al_cdr(al_cdr(D)), Names, Trss, Tr, Key, Smap);
+                                false -> nil
+                            end;
+                        false -> true
+                    end;
+                    false -> case (al_car(D) =:= tup) of
+                        true -> case al_truthy(xae_plain_vec_p(X)) of
+                            true -> xae_trait_tup_chk(X, 0, al_cdr(D), Names, Trss, Tr, Key, Smap);
+                            false -> true
+                        end;
+                        false -> H = xae_trait_desc_head(al_car(D), X),
+                        case (H =:= fun xae_unbound_sentinel/0) of
+                            true -> true;
+                            false -> xae_trait_desc_chk(H, al_cdr(D), Names, Trss, Tr, Key, Smap)
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Checks the slots of a tuple value against per-position descriptors.
+% -spec xae_trait_tup_chk(any(), integer(), any(), any(), any(), string(), string(), any()) -> boolean().
+xae_trait_tup_chk(X, I, Ds, Names, Trss, Tr, Key, Smap) ->
+    case ((not (is_list(Ds) andalso Ds =/= [])) orelse (I >= al_len(X))) of
+        true -> true;
+        false -> case al_truthy(xae_trait_desc_chk(al_at(X, I), al_car(Ds), Names, Trss, Tr, Key, Smap)) of
+            true ->
+                xae_trait_tup_chk(X, al_wrap((I + 1)), al_cdr(Ds), Names, Trss, Tr, Key, Smap);
+            false -> nil
+        end
+    end.
+
+%% Checks the field slots of a generic struct/ADT instance from slot i against their descriptors.
+% -spec xae_trait_slots_chk(any(), any(), integer(), any(), any(), string(), string(), any()) -> boolean().
+xae_trait_slots_chk(V, Descs, I, Names, Trss, Tr, Key, Smap) ->
+    case ((not (is_list(Descs) andalso Descs =/= [])) orelse (I >= al_len(V))) of
+        true -> true;
+        false ->
+            case al_truthy(xae_trait_desc_chk(al_at(V, I), al_car(Descs), Names, Trss, Tr, Key, Smap)) of
+                true ->
+                    xae_trait_slots_chk(V, al_cdr(Descs), al_wrap((I + 1)), Names, Trss, Tr, Key, Smap);
+                false -> nil
+            end
+    end.
+
+%% Element-constraint check of a generic struct or ADT value through its `__gslots:` descriptors.
+% -spec xae_trait_user_par_chk(any(), string(), any(), any(), string(), any()) -> boolean().
+xae_trait_user_par_chk(V, Key, Names, Trss, Tr, Smap) ->
+    Gs = maps:get(al_sym(("__gslots:" ++ Key)), Smap, nil),
+    case ((Gs =:= nil orelse Gs =:= []) orelse
+        (not al_truthy(xae_plain_vec_p(V))) orelse
+        (al_len(V) < 1)) of
+        true -> true;
+        false -> case (al_at(Gs, 0) =:= struct) of
+            true -> xae_trait_slots_chk(V, al_at(Gs, 1), 1, Names, Trss, Tr, Key, Smap);
+            false -> Tg = al_at(V, 0),
+            Dt = maps:get(al_sym(("__dtype:" ++ Key)), Smap, nil),
+            case (is_number(Tg) andalso
+                (not is_float(Tg)) andalso
+                (is_list(Dt) andalso Dt =/= []) andalso
+                (Tg >= al_car(Dt)) andalso
+                (Tg < (al_car(Dt) + al_cdr(Dt)))) of
+                true -> xae_trait_slots_chk(V, al_nth((Tg - al_car(Dt)), al_at(Gs, 1)), 1, Names, Trss, Tr, Key, Smap);
+                false -> true
+            end
+        end
+    end.
+
+%% Validates, for one value a trait dispatches through impl `key`, the element constraints of that impl and of the
+%% impls the trait's supertraits select for the same value (so a `(Ord (list e))` call also meets the constraints of
+%% the `(Eq (list e))` impl its supertrait needs). Wave-T11 rule: each dispatch to a parameterized impl checks the
+%% values in directly typed positions in full and only the first element of each list, vector, pvec or map-valued
+%% position (recursively through nested parameterized impls), so the check is O(1) in container length; any later
+%% element of the wrong type is rejected when a trait method is dispatched on it. An empty container is vacuously valid.
+% -spec xae_trait_par_chk(string(), string(), any(), any()) -> boolean().
+xae_trait_par_chk(Tr, Key, V, Smap) ->
+    Par = maps:get(xae_impl_par_key(Tr, Key), Smap, nil),
+    case (Par =:= nil orelse Par =:= []) of
+        true -> true;
+        false ->
+            Kind = al_at(Par, 0),
+            Names = al_at(Par, 1),
+            Trss = al_at(Par, 2),
+            case (Kind =:= "list") of
+                true -> xae_trait_desc_chk(V, al_cons(list, 0), Names, Trss, Tr, Key, Smap);
+                false -> case (Kind =:= "vec") of
+                    true -> xae_trait_desc_chk(V, al_cons(vec, 0), Names, Trss, Tr, Key, Smap);
+                    false -> case (Kind =:= "pair") of
+                        true -> xae_trait_desc_chk(V, [pair | al_cons(0, 1)], Names, Trss, Tr, Key, Smap);
+                        false -> xae_trait_user_par_chk(V, Key, Names, Trss, Tr, Smap)
+                    end
+                end
+            end
+    end,
+    xae_trait_super_par_chk(xae_trait_supers_of(Tr, Smap), V, Smap).
+
+%% Direct supertraits of a declared trait (nil for an unknown one).
+% -spec xae_trait_supers_of(string(), any()) -> any().
+xae_trait_supers_of(Tr, Smap) ->
+    Trec = xae_lookup_trait(Tr, Smap),
+    case ((is_tuple(Trec) andalso element(1, Trec) =:= al_vec) andalso (al_len(Trec) >= 4)) of
+        true -> al_at(Trec, 3);
+        false -> nil
+    end.
+
+%% Runs the element-constraint check of the impl each supertrait selects for the value (a missing supertrait impl is
+%% reported by the end-of-program supertrait audit instead).
+% -spec xae_trait_super_par_chk(any(), any(), any()) -> boolean().
+xae_trait_super_par_chk(Sups, V, Smap) ->
+    case (not (is_list(Sups) andalso Sups =/= [])) of
+        true -> true;
+        false ->
+            K = xae_trait_resolve_val(al_car(Sups), V, Smap),
+            case (K =:= nil orelse K =:= []) of
+                true -> true;
+                false -> xae_trait_par_chk(al_car(Sups), K, V, Smap)
+            end,
+            xae_trait_super_par_chk(al_cdr(Sups), V, Smap)
+    end.
+
 %% Concrete type one trait method parameter demands at a dispatched call, or "" when the evaluator cannot compare
 %% it against a runtime value: the trait's own type parameter resolves to the impl target, a bare primitive or
 %% declared struct/data name stands for itself, and anything else (container, fn type, alias) is left to the
@@ -8390,24 +8960,29 @@ xae_trait_param_want(Pty, Tp, Ty, Smap) ->
             end
     end.
 
-%% Rejects an argument whose runtime type differs from the one the trait signature demands at a dispatched call:
-%% one argument picks the impl, and every comparable parameter must then agree with the instantiated signature.
-% -spec xae_trait_chk_arg_loop(any(), any(), string(), string(), string(), integer(), any()) -> boolean().
-xae_trait_chk_arg_loop(Ps, Args, Tp, Ty, M, I, Smap) ->
+%% Rejects an argument whose runtime type cannot stand where the trait signature demands at a dispatched call: one
+%% argument picks the impl, every comparable parameter must then fit the instantiated signature, and every
+%% argument at the impl's own type is checked against a parameterized impl's element constraints.
+% -spec xae_trait_chk_arg_loop(any(), any(), string(), string(), string(), string(), integer(), any()) -> boolean().
+xae_trait_chk_arg_loop(Ps, Args, Tp, Ty, Tr, M, I, Smap) ->
     case ((not (is_list(Ps) andalso Ps =/= [])) orelse (not (is_list(Args) andalso Args =/= []))) of
         true -> true;
         false -> P = al_car(Ps),
+        V = al_car(Args),
         Want = case ((is_list(P) andalso P =/= []) andalso al_pairp(al_cdr(P))) of
             true -> xae_trait_param_want(al_car(al_cdr(P)), Tp, Ty, Smap);
             false -> ""
         end,
-        Got = case (Want =:= "") of
-            true -> "";
-            false -> xae_trait_val_tyname(al_car(Args), Smap)
-        end,
-        case ((not (Want =:= "")) andalso (not (Want =:= Got))) of
-            true -> xae_raise(("Type error: argument " ++ al_str(I) ++ " of trait method " ++ M ++ " expects " ++ Want ++ " but got " ++ Got));
-            false -> xae_trait_chk_arg_loop(al_cdr(Ps), al_cdr(Args), Tp, Ty, M, al_wrap((I + 1)), Smap)
+        case (Want =:= "") of
+            true -> xae_trait_chk_arg_loop(al_cdr(Ps), al_cdr(Args), Tp, Ty, Tr, M, al_wrap((I + 1)), Smap);
+            false -> case (not al_truthy(xae_trait_val_fits_p(V, Want, Smap))) of
+                true -> xae_raise(("Type error: argument " ++ al_str(I) ++ " of trait method " ++ M ++ " expects " ++ Want ++ " but got " ++ xae_trait_val_tyname(V, Smap)));
+                false -> case (Want =:= Ty) of
+                    true -> xae_trait_par_chk(Tr, Ty, V, Smap);
+                    false -> true
+                end,
+                xae_trait_chk_arg_loop(al_cdr(Ps), al_cdr(Args), Tp, Ty, Tr, M, al_wrap((I + 1)), Smap)
+            end
         end
     end.
 
@@ -8422,7 +8997,7 @@ xae_trait_chk_arg_tys(Tr, M, Ty, ArgVals, Smap) ->
             Rec = xae_trait_method_rec(al_at(Trec, 2), M),
             case (Rec =:= nil orelse Rec =:= []) of
                 true -> true;
-                false -> xae_trait_chk_arg_loop(al_at(Rec, 1), ArgVals, al_at(Trec, 1), Ty, M, 1, Smap)
+                false -> xae_trait_chk_arg_loop(al_at(Rec, 1), ArgVals, al_at(Trec, 1), Ty, Tr, M, 1, Smap)
             end
     end.
 
@@ -8457,7 +9032,7 @@ xae_parse_trait_hdr(Hdr, Smap) ->
                     false -> case al_truthy(xae_known_type_sym_p(al_car(al_cdr(Hdr)))) of
                         true -> xae_raise(("Trait error: invalid type parameter " ++ Tplow ++ " in trait " ++ Low));
                         false -> case (al_truthy(xae_sym_bang_p(al_car(Hdr))) orelse
-                            al_truthy(xae_known_type_sym_p(al_sym(xae_base_name(Low)))) orelse
+                            al_truthy(xae_user_type_name_clash_p(al_sym(xae_base_name(Low)))) orelse
                             (not al_truthy(xae_qual_name_ok_p(Low)))) of
                             true -> xae_raise(("Trait error: invalid trait name " ++ Low));
                             false -> case (not al_null(xae_lookup_trait(Low, Smap))) of
@@ -8604,7 +9179,12 @@ xae_parse_trait_method(Msig, Tname, Tp, Seen, Smap) ->
                                     end,
                                     _Uq = xae_trait_chk_unique(Params, Ret, Mlow, Tname),
                                     _Pc = xae_trait_chk_params(Params, Mlow, Tname, Smap, Tpset),
-                                    _Rt = xae_validate_and_expand_ret_type(Ret, Smap, Tpset, #{}),
+                                    _Rt = xae_validate_and_expand_ret_type(
+                                        al_car(xae_split_ret_refinement(Ret, Smap, Tpset)),
+                                        Smap,
+                                        Tpset,
+                                        #{}
+                                    ),
                                     Self = xae_trait_self_idx(Params, Tp, 0),
                                     case (Self < 0) of
                                         true -> xae_raise(("Trait error: method " ++ Mlow ++ " of trait " ++ Tname ++ " must take a parameter of type " ++ Tp));
@@ -8618,14 +9198,88 @@ xae_parse_trait_method(Msig, Tname, Tp, Seen, Smap) ->
             end
     end.
 
-%% Parses every method signature of a trait declaration in order, threading the duplicate-name set.
+%% Splits the leading `(requires e)` / `(ensures e)` / `(decreases e ...)` clauses off a default method's body.
+xae_trait_split_ctrs(Xs, Acc) ->
+    case ((is_list(Xs) andalso Xs =/= []) andalso
+        al_pairp(al_car(Xs)) andalso
+        is_atom(al_car(al_car(Xs))) andalso
+        (not al_null(al_car(al_car(Xs)))) andalso
+        al_truthy(begin
+            H = string:lowercase(al_str(al_car(al_car(Xs)))),
+            ((H =:= "requires") orelse (H =:= "ensures") orelse (H =:= "decreases"))
+        end)) of
+        true -> xae_trait_split_ctrs(al_cdr(Xs), al_cons(al_car(Xs), Acc));
+        false -> {values, lists:reverse(Acc), Xs}
+    end.
+
+%% Parses a Wave-T11 default method `(def m ((x a) ...) -> R [!eff] [contracts ...] body ...)`: its signature gets
+%% every check a bodyless one gets, its body is validated in the trait's type scope, and the record gains slot 7
+%% #(effect-clause-list body) that an impl omitting the method inherits. A capability form right after the return
+%% type is always the effect clause, so `(def m ((x a)) -> i64 !io)` is a default with no body.
+% -spec xae_parse_trait_default(any(), string(), string(), any(), any()) -> any().
+xae_parse_trait_default(Dform, Tname, Tp, Seen, Smap) ->
+    case ((xae_proper_list_len_loop(Dform, 0) < 3) orelse
+        (not is_atom(al_car(al_cdr(Dform)))) orelse
+        al_null(al_car(al_cdr(Dform)))) of
+        true -> xae_raise(("Trait error: default method of trait " ++ Tname ++ " expects (def <method> ((x a) ...) -> R body ...)"));
+        false ->
+            After = al_cdr(al_cdr(al_cdr(Dform))),
+            Tail = case ((is_list(After) andalso After =/= []) andalso al_pairp(al_cdr(After))) of
+                true -> al_cdr(al_cdr(After));
+                false -> nil
+            end,
+            HasEff = case (is_list(Tail) andalso Tail =/= []) of
+                true ->
+                    xae_trait_cap_form_p(al_car(Tail));
+                false -> nil
+            end,
+            EffL = case al_truthy(HasEff) of
+                true -> [al_car(Tail)];
+                false -> nil
+            end,
+            Rest = case al_truthy(HasEff) of
+                true -> al_cdr(Tail);
+                false -> Tail
+            end,
+            {values, Ctrs, Body} = xae_trait_split_ctrs(Rest, nil),
+            Sig = ([al_car(al_cdr(Dform)), al_nth(2, Dform)] ++ (xae_list_head(After, 2) ++ (EffL ++ Ctrs))),
+            Rec = xae_parse_trait_method(Sig, Tname, Tp, Seen, Smap),
+            case (not (is_list(Body) andalso Body =/= [])) of
+                true -> xae_raise(("Trait error: default method " ++ al_at(Rec, 0) ++ " of trait " ++ Tname ++ " has no body"));
+                false ->
+                    _Bv = xae_validate_exprs_types(Body, Smap, xae_tparam_set([Tp], #{}), #{}),
+                    al_vec([
+                        al_at(Rec, 0),
+                        al_at(Rec, 1),
+                        al_at(Rec, 2),
+                        al_at(Rec, 3),
+                        al_at(Rec, 4),
+                        al_at(Rec, 5),
+                        al_at(Rec, 6),
+                        al_vec([EffL, Body])
+                    ])
+            end
+    end.
+
+%% First n elements of a list (fewer when it is shorter).
+% -spec xae_list_head(any(), integer()) -> any().
+xae_list_head(Xs, N) ->
+    case ((N =< 0) orelse (not (is_list(Xs) andalso Xs =/= []))) of
+        true -> nil;
+        false -> al_cons(al_car(Xs), xae_list_head(al_cdr(Xs), al_wrap((N - 1))))
+    end.
+
+%% Parses every method signature or default method of a trait declaration in order, threading the duplicate set.
 % -spec xae_parse_trait_methods(any(), string(), string(), any(), any(), any()) -> any().
 xae_parse_trait_methods(Sigs, Tname, Tp, Seen, Smap, Acc) ->
     case (Sigs =:= nil orelse Sigs =:= []) of
         true -> lists:reverse(Acc);
         false -> case (not (is_list(Sigs) andalso Sigs =/= [])) of
             true -> xae_raise(("Trait error: malformed method list in trait " ++ Tname));
-            false -> Rec = xae_parse_trait_method(al_car(Sigs), Tname, Tp, Seen, Smap),
+            false -> Rec = case (al_pairp(al_car(Sigs)) andalso al_truthy(xae_impl_def_head_p(al_car(al_car(Sigs))))) of
+                true -> xae_parse_trait_default(al_car(Sigs), Tname, Tp, Seen, Smap);
+                false -> xae_parse_trait_method(al_car(Sigs), Tname, Tp, Seen, Smap)
+            end,
             xae_parse_trait_methods(
                 al_cdr(Sigs),
                 Tname,
@@ -8694,25 +9348,155 @@ xae_trait_chk_method_mods(Ms, Tname) ->
         end
     end.
 
-%% Evaluates a `(trait (Name a) (m ((x a) ...) -> T) ...)` declaration, registering the trait, its method
-%% signatures, and one dispatcher per method.
+%% Recognizes the `:super` keyword that introduces a trait's supertrait clause.
+% -spec xae_super_kw_p(any()) -> boolean().
+xae_super_kw_p(X) ->
+    (is_atom(X) andalso
+        (not (X =:= nil orelse X =:= [])) andalso
+        (string:lowercase(al_str(X)) =:= ":super")).
+
+%% Method items of a trait body with its leading `:super <spec>` clause removed.
+xae_trait_body_items(Xs) ->
+    case ((is_list(Xs) andalso Xs =/= []) andalso al_truthy(xae_super_kw_p(al_car(Xs)))) of
+        true ->
+            case al_pairp(al_cdr(Xs)) of
+                true -> al_cdr(al_cdr(Xs));
+                false -> nil
+            end;
+        false -> Xs
+    end.
+
+%% Name symbol one trait body item declares: a signature's head or a default `(def m ...)`'s method name, or nil.
+xae_trait_item_head(M) ->
+    case (not (is_list(M) andalso M =/= [])) of
+        true -> nil;
+        false -> case (al_truthy(xae_impl_def_head_p(al_car(M))) andalso
+            al_pairp(al_cdr(M)) andalso
+            is_atom(al_car(al_cdr(M))) andalso
+            (not al_null(al_car(al_cdr(M))))) of
+            true -> al_car(al_cdr(M));
+            false -> case is_atom(al_car(M)) of
+                true -> al_car(M);
+                false -> nil
+            end
+        end
+    end.
+
+%% Normalizes a `:super` spec, either one `(Eq a)` or a list `((Eq a) (Show a))`, into its list of entries.
+xae_super_spec_entries(Spec) ->
+    case ((is_list(Spec) andalso Spec =/= []) andalso
+        is_atom(al_car(Spec)) andalso
+        (not al_null(al_car(Spec)))) of
+        true -> [Spec];
+        false -> case ((is_list(Spec) andalso Spec =/= []) andalso al_truthy(xae_proper_list_p(Spec))) of
+            true -> Spec;
+            false -> nil
+        end
+    end.
+
+%% Validates each `(Name a)` supertrait entry (applied to the trait's own type parameter, no repeats) and returns the
+%% lowercase supertrait names in declaration order.
+% -spec xae_parse_super_entries(any(), string(), string(), any(), any()) -> any().
+xae_parse_super_entries(Es, Tname, Tp, Seen, Acc) ->
+    case (not (is_list(Es) andalso Es =/= [])) of
+        true -> lists:reverse(Acc);
+        false ->
+            E = al_car(Es),
+            case (not ((is_list(E) andalso E =/= []) andalso
+                (xae_proper_list_len_loop(E, 0) =:= 2) andalso
+                is_atom(al_car(E)) andalso
+                (not al_null(al_car(E))) andalso
+                is_atom(al_car(al_cdr(E))) andalso
+                (not al_null(al_car(al_cdr(E)))))) of
+                true -> xae_raise(("Trait error: malformed supertrait " ++ xae_format_sexp(E) ++ " in trait " ++ Tname ++ " (expected (Super " ++ Tp ++ "))"));
+                false ->
+                    Sn = string:lowercase(al_str(al_car(E))),
+                    case (not (string:lowercase(al_str(al_car(al_cdr(E)))) =:= Tp)) of
+                        true -> xae_raise(("Trait error: supertrait " ++ Sn ++ " of trait " ++ Tname ++ " must be applied to type parameter " ++ Tp));
+                        false -> case maps:is_key(Sn, Seen) of
+                            true -> xae_raise(("Trait error: duplicate supertrait " ++ Sn ++ " in trait " ++ Tname));
+                            false -> xae_parse_super_entries(al_cdr(Es), Tname, Tp, al_put(Seen, Sn, true), al_cons(Sn, Acc))
+                        end
+                    end
+            end
+    end.
+
+%% Splits a trait body into (values supertrait-names method-items), parsing its optional leading `:super` clause.
+% -spec xae_trait_split_super(any(), string(), string()) -> any().
+xae_trait_split_super(Body, Tname, Tp) ->
+    case ((is_list(Body) andalso Body =/= []) andalso al_truthy(xae_super_kw_p(al_car(Body)))) of
+        true ->
+            case (not al_pairp(al_cdr(Body))) of
+                true -> xae_raise(("Trait error: :super of trait " ++ Tname ++ " names no supertrait"));
+                false ->
+                    Es = xae_super_spec_entries(al_car(al_cdr(Body))),
+                    case (Es =:= nil orelse Es =:= []) of
+                        true -> xae_raise(("Trait error: malformed :super clause in trait " ++ Tname));
+                        false -> {values, xae_parse_super_entries(Es, Tname, Tp, #{}, nil), al_cdr(al_cdr(Body))}
+                    end
+            end;
+        false -> {values, nil, Body}
+    end.
+
+%% Rejects a supertrait naming the trait itself or a trait that is not declared. Declared traits form an acyclic
+%% graph (each is registered after its supertraits), so a longer cycle is caught by xae-trait-order before any
+%% trait runs and can only reach here as an undeclared name.
+% -spec xae_trait_chk_supers(any(), string(), any()) -> boolean().
+xae_trait_chk_supers(Sups, Tname, Smap) ->
+    case (not (is_list(Sups) andalso Sups =/= [])) of
+        true -> true;
+        false -> case (al_car(Sups) =:= Tname) of
+            true -> xae_raise(("Trait error: supertrait cycle: " ++ Tname ++ " -> " ++ Tname));
+            false -> case al_null(xae_lookup_trait(al_car(Sups), Smap)) of
+                true -> xae_raise(("Trait error: unknown supertrait " ++ al_car(Sups) ++ " of trait " ++ Tname));
+                false -> xae_trait_chk_supers(al_cdr(Sups), Tname, Smap)
+            end
+        end
+    end.
+
+%% Audits every default method body of a newly registered trait for trait calls on its type parameter: the trait
+%% itself and its transitive supertraits are granted, any other trait's method is the unconstrained-call error.
+% -spec xae_trait_chk_defaults(any(), string(), string(), any(), any()) -> boolean().
+xae_trait_chk_defaults(Ms, Tname, Tp, Sups, Smap) ->
+    case (not (is_list(Ms) andalso Ms =/= [])) of
+        true -> true;
+        false -> case ((al_len(al_car(Ms)) >= 8) andalso al_vecp(al_at(al_car(Ms), 7))) of
+            true -> xae_tcall_chk_body(
+                al_at(al_at(al_car(Ms), 7), 1),
+                al_at(al_car(Ms), 1),
+                xae_tparam_set([Tp], #{}),
+                [[Tp | al_cons(Tname, Sups)]],
+                Smap
+            ),
+            xae_trait_chk_defaults(al_cdr(Ms), Tname, Tp, Sups, Smap);
+            false -> xae_trait_chk_defaults(al_cdr(Ms), Tname, Tp, Sups, Smap)
+        end
+    end.
+
+%% Evaluates a `(trait (Name a) [:super spec] (m ((x a) ...) -> T) (def d ((x a) ...) -> T body) ...)` declaration,
+%% registering the trait record #(name tparam methods supertraits), its method signatures and default bodies, and
+%% one dispatcher per method. A trait with supertraits may declare no methods of its own.
 xae_eval_trait(Args, Genv) ->
     case ((not (is_list(Args) andalso Args =/= [])) orelse (not al_truthy(xae_proper_list_p(Args)))) of
         true -> xae_raise("Trait error: expected (trait (Name a) (method ((x a) ...) -> T) ...)");
         false ->
             Smap = xae_genv_structs(Genv),
             {values, Tname, Tp} = xae_parse_trait_hdr(al_car(Args), Smap),
-            case (not al_pairp(al_cdr(Args))) of
+            {values, Sups, Items} = xae_trait_split_super(al_cdr(Args), Tname, Tp),
+            case ((not (is_list(Items) andalso Items =/= [])) andalso (Sups =:= nil orelse Sups =:= [])) of
                 true -> xae_raise(("Trait error: trait " ++ Tname ++ " declares no methods"));
                 false ->
-                    Ms = xae_parse_trait_methods(al_cdr(Args), Tname, Tp, #{}, Smap, nil),
+                    _Sp = xae_trait_chk_supers(Sups, Tname, Smap),
+                    Ms = xae_parse_trait_methods(Items, Tname, Tp, #{}, Smap, nil),
                     _Mm = xae_trait_chk_method_mods(Ms, Tname),
                     _Fr = xae_trait_chk_free(Ms, Tname, Genv),
                     G1 = xae_genv_with_structs(
                         Genv,
-                        al_put(al_put(Smap, '__xat_any_trait', true), xae_trait_key(Tname), al_vec([Tname, Tp, Ms]))
+                        al_put(al_put(Smap, '__xat_any_trait', true), xae_trait_key(Tname), al_vec([Tname, Tp, Ms, Sups]))
                     ),
-                    {values, al_sym(Tname), xae_trait_register_methods(Ms, Tname, G1)}
+                    G2 = xae_trait_register_methods(Ms, Tname, G1),
+                    _Dc = xae_trait_chk_defaults(Ms, Tname, Tp, Sups, xae_genv_structs(G2)),
+                    {values, al_sym(Tname), G2}
             end
     end.
 
@@ -8771,6 +9555,479 @@ xae_eff_same_p(A, B) ->
     Ys = xae_eff_names(B, nil),
     case al_truthy(xae_eff_subset_p(Xs, Ys)) of true -> xae_eff_subset_p(Ys, Xs); false -> nil end.
 
+%% Effect set of a capability specification or effect type argument: its effect names in source order with `!pure`
+%% (no effect) dropped, so `!pure`, `()` and an absent clause all denote the empty set.
+xae_eff_set(C0) ->
+    xae_eff_drop_pure(lists:reverse(xae_eff_names(C0, nil)), nil).
+
+%% Removes `!pure` from a flattened effect-name list.
+xae_eff_drop_pure(Xs, Acc) ->
+    case (not (is_list(Xs) andalso Xs =/= [])) of
+        true -> lists:reverse(Acc);
+        false -> case (al_car(Xs) =:= "!pure") of
+            true -> xae_eff_drop_pure(al_cdr(Xs), Acc);
+            false -> xae_eff_drop_pure(al_cdr(Xs), al_cons(al_car(Xs), Acc))
+        end
+    end.
+
+%% Wave-T11 covariant effects: whether effect argument `a` (a value's) performs no effect outside `b` (the expected
+%% position's).
+% -spec xae_eff_sub_spec_p(any(), any()) -> boolean().
+xae_eff_sub_spec_p(A, B) ->
+    xae_eff_subset_p(xae_eff_set(A), xae_eff_set(B)).
+
+%% Case-insensitive structural identity of two type expressions (the pre-T11 impl signature comparison).
+% -spec xae_ty_same_p(any(), any()) -> boolean().
+xae_ty_same_p(A, B) ->
+    (string:lowercase(xae_format_sexp(A)) =:= string:lowercase(xae_format_sexp(B))).
+
+%% Pairwise xae-ty-flows-p over two type-argument lists of equal length.
+% -spec xae_ty_list_flows_p(any(), any(), any()) -> boolean().
+xae_ty_list_flows_p(Xs, Ys, Smap) ->
+    case ((Xs =:= nil orelse Xs =:= []) andalso (Ys =:= nil orelse Ys =:= [])) of
+        true -> true;
+        false -> case ((is_list(Xs) andalso Xs =/= []) andalso (is_list(Ys) andalso Ys =/= [])) of
+            true -> case al_truthy(xae_ty_flows_p(al_car(Xs), al_car(Ys), Smap)) of
+                true ->
+                    xae_ty_list_flows_p(al_cdr(Xs), al_cdr(Ys), Smap);
+                false -> nil
+            end;
+            false -> nil
+        end
+    end.
+
+%% Registry key of the per-type-parameter variance list of a struct or data type ('co for an effect parameter that
+%% occurs only in positive positions of its fields, 'inv otherwise; value type parameters are always 'inv).
+% -spec xae_evar_key(string()) -> atom().
+xae_evar_key(Nm) ->
+    al_sym(("__eff_var:" ++ Nm)).
+
+%% Type-argument lists of one constructor under its variance list `vl`: an effect argument at a 'co position may widen
+%% (subset), any other effect argument and every value type argument must match exactly.
+% -spec xae_ty_args_flows_p(any(), any(), any()) -> boolean().
+xae_ty_args_flows_p(Xs, Ys, Vl) ->
+    case ((Xs =:= nil orelse Xs =:= []) andalso (Ys =:= nil orelse Ys =:= [])) of
+        true -> true;
+        false -> case ((is_list(Xs) andalso Xs =/= []) andalso (is_list(Ys) andalso Ys =/= [])) of
+            true -> case al_truthy(case (al_truthy(xae_eff_arg_shape_p(al_car(Xs))) andalso al_truthy(xae_eff_arg_shape_p(al_car(Ys)))) of
+                true ->
+                    case ((is_list(Vl) andalso Vl =/= []) andalso (al_car(Vl) =:= co)) of
+                        true -> xae_eff_sub_spec_p(al_car(Xs), al_car(Ys));
+                        false ->
+                            case al_truthy(xae_eff_sub_spec_p(al_car(Xs), al_car(Ys))) of
+                                true ->
+                                    xae_eff_sub_spec_p(al_car(Ys), al_car(Xs));
+                                false -> nil
+                            end
+                    end;
+                false -> xae_ty_same_p(al_car(Xs), al_car(Ys))
+            end) of
+                true ->
+                    xae_ty_args_flows_p(
+                        al_cdr(Xs),
+                        al_cdr(Ys),
+                        case (is_list(Vl) andalso Vl =/= []) of
+                            true -> al_cdr(Vl);
+                            false -> nil
+                        end
+                    );
+                false -> nil
+            end;
+            false -> nil
+        end
+    end.
+
+%% Flow check of `(fn (A ...) R [eff])` bodies: parameters are contravariant, the result covariant, and the effect
+%% clause covariant (an absent clause is the empty effect set).
+% -spec xae_fn_ty_flows_p(any(), any(), any()) -> boolean().
+xae_fn_ty_flows_p(Sa, Da, Smap) ->
+    case (is_list(Sa) andalso Sa =/= []) of
+        true ->
+            case (is_list(Da) andalso Da =/= []) of
+                true ->
+                    case al_pairp(al_cdr(Sa)) of
+                        true ->
+                            case al_pairp(al_cdr(Da)) of
+                                true ->
+                                    case (al_null(al_car(Sa)) orelse al_pairp(al_car(Sa))) of
+                                        true ->
+                                            case (al_null(al_car(Da)) orelse al_pairp(al_car(Da))) of
+                                                true ->
+                                                    case (xae_proper_list_len_loop(Sa, 0) =< 3) of
+                                                        true ->
+                                                            case (xae_proper_list_len_loop(Da, 0) =< 3) of
+                                                                true ->
+                                                                    case al_truthy(xae_ty_list_flows_p(al_car(Da), al_car(Sa), Smap)) of
+                                                                        true ->
+                                                                            case al_truthy(xae_ty_flows_p(al_car(al_cdr(Sa)), al_car(al_cdr(Da)), Smap)) of
+                                                                                true ->
+                                                                                    xae_eff_sub_spec_p(
+                                                                                        case al_pairp(al_cdr(al_cdr(Sa))) of
+                                                                                            true -> al_car(al_cdr(al_cdr(Sa)));
+                                                                                            false -> nil
+                                                                                        end,
+                                                                                        case al_pairp(al_cdr(al_cdr(Da))) of
+                                                                                            true -> al_car(al_cdr(al_cdr(Da)));
+                                                                                            false -> nil
+                                                                                        end
+                                                                                    );
+                                                                                false -> nil
+                                                                            end;
+                                                                        false -> nil
+                                                                    end;
+                                                                false -> nil
+                                                            end;
+                                                        false -> nil
+                                                    end;
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Wave-T11 covariant `!e`: whether a value of type `src` may flow where type `dst` is expected. Types agree by
+%% case-insensitive structure except that an effect argument may widen (src's effect set a subset of dst's) only at a
+%% position the declared type's variance marks 'co (its effect parameter occurs only positively, xae-evar-of), and a
+%% fn type is contravariant in its parameters and covariant in its result and effects; every other effect argument
+%% and every value type argument stays invariant. A narrower effect set flows into a wider position, never the reverse.
+% -spec xae_ty_flows_p(any(), any(), any()) -> boolean().
+xae_ty_flows_p(Src, Dst, Smap) ->
+    case ((is_list(Src) andalso Src =/= []) andalso
+        (is_list(Dst) andalso Dst =/= []) andalso
+        is_atom(al_car(Src)) andalso
+        is_atom(al_car(Dst)) andalso
+        (not al_null(al_car(Src))) andalso
+        (not al_null(al_car(Dst))) andalso
+        al_truthy(xae_proper_list_p(Src)) andalso
+        al_truthy(xae_proper_list_p(Dst)) andalso
+        (string:lowercase(al_str(al_car(Src))) =:= string:lowercase(al_str(al_car(Dst))))) of
+        true -> H = string:lowercase(al_str(al_car(Src))),
+        case ((H =:= "fn") orelse (H =:= "function")) of
+            true -> xae_fn_ty_flows_p(al_cdr(Src), al_cdr(Dst), Smap);
+            false -> xae_ty_args_flows_p(al_cdr(Src), al_cdr(Dst), maps:get(xae_evar_key(H), Smap, nil))
+        end;
+        false -> xae_ty_same_p(Src, Dst)
+    end.
+
+%% Union of two effect sets as an effect argument: `!pure` when empty, the single effect, or the effect list.
+xae_eff_union_arg(A, B) ->
+    Xs = xae_pt_dedup((xae_eff_set(A) ++ xae_eff_set(B)), nil),
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> '!pure';
+        false -> case al_null(al_cdr(Xs)) of
+            true -> al_sym(al_car(Xs));
+            false -> xae_syms_of(Xs, nil)
+        end
+    end.
+
+%% Interns a list of effect-name strings as symbols.
+xae_syms_of(Xs, Acc) ->
+    case (not (is_list(Xs) andalso Xs =/= [])) of
+        true -> lists:reverse(Acc);
+        false -> xae_syms_of(al_cdr(Xs), al_cons(al_sym(al_car(Xs)), Acc))
+    end.
+
+%% Joins the type arguments of one constructor under its variance list: effect arguments at 'co positions union
+%% their sets, every other argument must be identical (equal effect sets for an invariant effect argument);
+%% returns the marker 'xae-no-join when one argument pair has no join.
+xae_ty_list_join(Xs, Ys, Vl, Acc) ->
+    case ((Xs =:= nil orelse Xs =:= []) andalso (Ys =:= nil orelse Ys =:= [])) of
+        true -> lists:reverse(Acc);
+        false -> case ((is_list(Xs) andalso Xs =/= []) andalso (is_list(Ys) andalso Ys =/= [])) of
+            true -> Co = ((is_list(Vl) andalso Vl =/= []) andalso (al_car(Vl) =:= co)),
+            J = case (al_truthy(xae_eff_arg_shape_p(al_car(Xs))) andalso al_truthy(xae_eff_arg_shape_p(al_car(Ys)))) of
+                true -> case (al_truthy(Co) orelse
+                    (al_truthy(xae_eff_sub_spec_p(al_car(Xs), al_car(Ys))) andalso
+                        al_truthy(xae_eff_sub_spec_p(al_car(Ys), al_car(Xs))))) of
+                    true -> xae_eff_union_arg(al_car(Xs), al_car(Ys));
+                    false -> 'xae-no-join'
+                end;
+                false -> case al_truthy(xae_ty_same_p(al_car(Xs), al_car(Ys))) of
+                    true -> al_car(Xs);
+                    false -> 'xae-no-join'
+                end
+            end,
+            case (J =:= 'xae-no-join') of
+                true -> J;
+                false ->
+                    xae_ty_list_join(
+                        al_cdr(Xs),
+                        al_cdr(Ys),
+                        case (is_list(Vl) andalso Vl =/= []) of
+                            true -> al_cdr(Vl);
+                            false -> nil
+                        end,
+                        al_cons(J, Acc)
+                    )
+            end;
+            false -> 'xae-no-join'
+        end
+    end.
+
+%% Wave-T11 join of two effect-parameterized types under covariant `!e`: effect arguments of a shared constructor
+%% join to the union of their effect sets where the constructor's variance allows it ('co), value type arguments must
+%% agree (invariant), and anything else (fn types included) joins only when identical. Returns 'xae-no-join when the
+%% types have no join.
+xae_ty_join(A, B, Smap) ->
+    case al_truthy(xae_ty_same_p(A, B)) of
+        true -> A;
+        false -> case ((is_list(A) andalso A =/= []) andalso
+            (is_list(B) andalso B =/= []) andalso
+            is_atom(al_car(A)) andalso
+            is_atom(al_car(B)) andalso
+            (not al_null(al_car(A))) andalso
+            (not al_null(al_car(B))) andalso
+            al_truthy(xae_proper_list_p(A)) andalso
+            al_truthy(xae_proper_list_p(B)) andalso
+            (string:lowercase(al_str(al_car(A))) =:= string:lowercase(al_str(al_car(B)))) andalso
+            (not al_truthy(begin
+                H = string:lowercase(al_str(al_car(A))),
+                ((H =:= "fn") orelse (H =:= "function"))
+            end))) of
+            true -> Js = xae_ty_list_join(
+                al_cdr(A),
+                al_cdr(B),
+                maps:get(xae_evar_key(string:lowercase(al_str(al_car(A)))), Smap, nil),
+                nil
+            ),
+            case (Js =:= 'xae-no-join') of
+                true -> Js;
+                false -> al_cons(al_car(A), Js)
+            end;
+            false -> 'xae-no-join'
+        end
+    end.
+
+%% Combines a recorded polarity (0 none, 1 positive, 2 negative, 3 both) with a new occurrence.
+% -spec xae_evar_pol_or(integer(), integer()) -> integer().
+xae_evar_pol_or(Old, Pol) ->
+    case ((Old =:= 0) orelse (Old =:= Pol)) of
+        true -> Pol;
+        false -> 3
+    end.
+
+%% Opposite polarity of a contravariant position (both stays both).
+% -spec xae_evar_flip(integer()) -> integer().
+xae_evar_flip(Pol) ->
+    case (Pol =:= 1) of
+        true -> 2;
+        false -> case (Pol =:= 2) of
+            true -> 1;
+            false -> 3
+        end
+    end.
+
+%% Records one occurrence of an effect symbol at a polarity when it is one of the declaration's effect parameters.
+% -spec xae_evar_mark(any(), integer(), any(), any()) -> any().
+xae_evar_mark(X, Pol, Effps, Acc) ->
+    Low = string:lowercase(al_str(X)),
+    case maps:is_key(Low, Effps) of
+        true -> al_put(Acc, Low, xae_evar_pol_or(al_map_get_or(Acc, Low, 0), Pol));
+        false -> Acc
+    end.
+
+%% Walks a list of type expressions at one polarity.
+% -spec xae_evar_walk_l(any(), integer(), any(), string(), any(), any()) -> any().
+xae_evar_walk_l(Ts, Pol, Effps, Self, Smap, Acc) ->
+    case (not (is_list(Ts) andalso Ts =/= [])) of
+        true -> Acc;
+        false ->
+            xae_evar_walk_l(
+                al_cdr(Ts),
+                Pol,
+                Effps,
+                Self,
+                Smap,
+                xae_evar_walk(al_car(Ts), Pol, Effps, Self, Smap, Acc)
+            )
+    end.
+
+%% Walks the arguments of a user type application: an effect argument at a 'co position of that type keeps the
+%% polarity (the declaration being registered, `self`, is assumed covariant: positivity is then checked by its own
+%% fields), any other effect argument and every value argument occur both ways (invariant).
+% -spec xae_evar_walk_args(any(), any(), integer(), any(), string(), boolean(), any(), any()) -> any().
+xae_evar_walk_args(As, Vl, Pol, Effps, Self, Isself, Smap, Acc) ->
+    case (not (is_list(As) andalso As =/= [])) of
+        true -> Acc;
+        false ->
+            P = case (al_truthy(xae_eff_arg_shape_p(al_car(As))) andalso
+                (al_truthy(Isself) orelse ((is_list(Vl) andalso Vl =/= []) andalso (al_car(Vl) =:= co)))) of
+                true -> Pol;
+                false -> 3
+            end,
+            xae_evar_walk_args(
+                al_cdr(As),
+                case (is_list(Vl) andalso Vl =/= []) of
+                    true -> al_cdr(Vl);
+                    false -> nil
+                end,
+                Pol,
+                Effps,
+                Self,
+                Isself,
+                Smap,
+                xae_evar_walk(al_car(As), P, Effps, Self, Smap, Acc)
+            )
+    end.
+
+%% Polarity walk of one alias-expanded field type for effect-parameter variance: fn parameters are negative, a fn
+%% result and effect clause keep the polarity, the mutable vec/map containers are invariant, the other builtin
+%% constructors keep it, and user type arguments follow that type's own variance.
+% -spec xae_evar_walk(any(), integer(), any(), string(), any(), any()) -> any().
+xae_evar_walk(Ty, Pol, Effps, Self, Smap, Acc) ->
+    case al_truthy(xae_sym_bang_p(Ty)) of
+        true -> xae_evar_mark(Ty, Pol, Effps, Acc);
+        false -> case (not (is_list(Ty) andalso Ty =/= [])) of
+            true -> Acc;
+            false -> case (not al_truthy(xae_proper_list_p(Ty))) of
+                true -> Acc;
+                false -> case al_truthy(xae_eff_arg_shape_p(Ty)) of
+                    true -> xae_evar_walk_l(Ty, Pol, Effps, Self, Smap, Acc);
+                    false -> case (not (is_atom(al_car(Ty)) andalso (not al_null(al_car(Ty))))) of
+                        true -> xae_evar_walk_l(Ty, 3, Effps, Self, Smap, Acc);
+                        false -> H = xae_unbang_type_str(al_car(Ty)),
+                        As = al_cdr(Ty),
+                        case ((H =:= "fn") orelse (H =:= "function")) of
+                            true -> A1 = xae_evar_walk_l(
+                                case ((is_list(As) andalso As =/= []) andalso al_pairp(al_car(As))) of
+                                    true -> al_car(As);
+                                    false -> nil
+                                end,
+                                xae_evar_flip(Pol),
+                                Effps,
+                                Self,
+                                Smap,
+                                Acc
+                            ),
+                            A2 = case ((is_list(As) andalso As =/= []) andalso al_pairp(al_cdr(As))) of
+                                true -> xae_evar_walk(al_car(al_cdr(As)), Pol, Effps, Self, Smap, A1);
+                                false -> A1
+                            end,
+                            case ((is_list(As) andalso As =/= []) andalso
+                                al_pairp(al_cdr(As)) andalso
+                                al_pairp(al_cdr(al_cdr(As)))) of
+                                true -> xae_evar_walk(al_car(al_cdr(al_cdr(As))), Pol, Effps, Self, Smap, A2);
+                                false -> A2
+                            end;
+                            false -> case ((H =:= "vec") orelse (H =:= "map")) of
+                                true -> xae_evar_walk_l(As, 3, Effps, Self, Smap, Acc);
+                                false -> case al_truthy(xae_builtin_type_ctor_p(H)) of
+                                    true -> xae_evar_walk_l(As, Pol, Effps, Self, Smap, Acc);
+                                    false -> xae_evar_walk_args(
+                                        As,
+                                        maps:get(xae_evar_key(H), Smap, nil),
+                                        Pol,
+                                        Effps,
+                                        Self,
+                                        (H =:= Self),
+                                        Smap,
+                                        Acc
+                                    )
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Variance list of a declaration's type parameters from the polarities recorded for its effect parameters.
+xae_evar_list(Tparams, Pols, Acc) ->
+    case (not (is_list(Tparams) andalso Tparams =/= [])) of
+        true -> lists:reverse(Acc);
+        false ->
+            xae_evar_list(
+                al_cdr(Tparams),
+                Pols,
+                al_cons(case ((al_len(al_car(Tparams)) > 0) andalso
+                    (al_at(al_car(Tparams), 0) =:= 33) andalso
+                    (al_map_get_or(Pols, al_car(Tparams), 0) =< 1)) of
+                    true -> co;
+                    false -> inv
+                end, Acc)
+            )
+    end.
+
+%% Registers the variance of a struct/data declaration's effect parameters (nothing for one without any): an effect
+%% parameter is covariant only when every occurrence in the alias-expanded field types is positive, and invariant as
+%% soon as one occurrence is negative (a fn parameter) or under a mutable container (conservative, never inferred
+%% partially).
+% -spec xae_evar_register(any(), string(), any(), any()) -> any().
+xae_evar_register(Smap, Nm, Tparams, Ftypes) ->
+    Effps = xae_evar_effps(Tparams, #{}),
+    case (al_len(Effps) =:= 0) of
+        true -> Smap;
+        false ->
+            Pols = xae_evar_walk_l(
+                xae_evar_expand(Ftypes, Smap, xae_tparam_set(Tparams, #{}), nil),
+                1,
+                Effps,
+                Nm,
+                Smap,
+                #{}
+            ),
+            al_put(Smap, xae_evar_key(Nm), xae_evar_list(Tparams, Pols, nil))
+    end.
+
+%% The `!`-prefixed effect parameters of a declaration header as a set.
+xae_evar_effps(Tparams, Acc) ->
+    case (not (is_list(Tparams) andalso Tparams =/= [])) of
+        true -> Acc;
+        false -> case ((al_len(al_car(Tparams)) > 0) andalso (al_at(al_car(Tparams), 0) =:= 33)) of
+            true -> xae_evar_effps(al_cdr(Tparams), al_put(Acc, al_car(Tparams), true));
+            false -> xae_evar_effps(al_cdr(Tparams), Acc)
+        end
+    end.
+
+%% Alias-expands each field type so an alias such as `(Cb !e)` contributes its fn type's polarities.
+xae_evar_expand(Ts, Smap, Tpset, Acc) ->
+    case (not (is_list(Ts) andalso Ts =/= [])) of
+        true -> lists:reverse(Acc);
+        false ->
+            xae_evar_expand(
+                al_cdr(Ts),
+                Smap,
+                Tpset,
+                al_cons(xae_expand_type(al_car(Ts), Smap, Tpset, #{}, #{}), Acc)
+            )
+    end.
+
+%% Declared field types of a struct's or variant's raw field list (untyped fields contribute nothing).
+xae_field_types(Fields, Acc) ->
+    case (not (is_list(Fields) andalso Fields =/= [])) of
+        true -> Acc;
+        false ->
+            xae_field_types(
+                al_cdr(Fields),
+                case (al_pairp(al_car(Fields)) andalso al_pairp(al_cdr(al_car(Fields)))) of
+                    true -> al_cons(al_car(al_cdr(al_car(Fields))), Acc);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Declared field types of every variant of a data declaration.
+xae_variant_field_types(Vs, Acc) ->
+    case (not (is_list(Vs) andalso Vs =/= [])) of
+        true -> Acc;
+        false ->
+            xae_variant_field_types(
+                al_cdr(Vs),
+                case al_pairp(al_car(Vs)) of
+                    true -> xae_field_types(al_cdr(al_car(Vs)), Acc);
+                    false -> Acc
+                end
+            )
+    end.
+
 %% Reads back the optional capability specification xae-split-defun-cap consumes, without validating it twice.
 xae_defun_cap_spec(Rest) ->
     case ((is_list(Rest) andalso Rest =/= []) andalso al_pairp(al_cdr(Rest))) of
@@ -8784,16 +10041,90 @@ xae_defun_cap_spec(Rest) ->
         false -> nil
     end.
 
-%% Tests whether a surface type expression mentions a `!` uniqueness annotation anywhere inside it.
+%% Tests whether a surface type expression mentions a `!` uniqueness annotation anywhere inside it. Any `!` type in a
+%% type position (`!io` or `!vec` as a whole type, a `(!vec T)` head) counts, as in the compiler; only an effect
+%% argument of a user-declared type (`(Router !io)`, `(Router (!io !fs))`) and a fn effect clause are not annotations.
 % -spec xae_type_has_unique_p(any()) -> boolean().
 xae_type_has_unique_p(Texpr) ->
     case al_truthy(xae_sym_bang_p(Texpr)) of
         true -> true;
         false -> case (not (is_list(Texpr) andalso Texpr =/= [])) of
             true -> nil;
-            false -> case al_truthy(xae_type_has_unique_p(al_car(Texpr))) of
+            false -> case (not al_truthy(xae_proper_list_p(Texpr))) of
+                true -> case xae_type_has_unique_p(al_car(Texpr)) of
+                    AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                    _ ->
+                        xae_type_has_unique_p(al_cdr(Texpr))
+                end;
+                false -> case al_truthy(xae_sym_bang_p(al_car(Texpr))) of
+                    true -> true;
+                    false -> case (is_atom(al_car(Texpr)) andalso
+                        (not al_null(al_car(Texpr))) andalso
+                        al_truthy(begin
+                            H = string:lowercase(al_str(al_car(Texpr))),
+                            ((H =:= "fn") orelse (H =:= "function"))
+                        end)) of
+                        true -> case xae_type_list_has_unique_p(
+                            case al_pairp(al_cdr(Texpr)) of
+                                true -> al_car(al_cdr(Texpr));
+                                false -> nil
+                            end,
+                            nil
+                        ) of
+                            AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                            _ ->
+                                case al_pairp(al_cdr(Texpr)) of
+                                    true ->
+                                        case al_pairp(al_cdr(al_cdr(Texpr))) of
+                                            true ->
+                                                xae_type_has_unique_p(al_car(al_cdr(al_cdr(Texpr))));
+                                            false -> nil
+                                        end;
+                                    false -> nil
+                                end
+                        end;
+                        false -> case (is_atom(al_car(Texpr)) andalso
+                            (not al_null(al_car(Texpr))) andalso
+                            (not al_truthy(xae_builtin_type_ctor_p(string:lowercase(al_str(al_car(Texpr))))))) of
+                            true -> xae_type_list_has_unique_p(al_cdr(Texpr), true);
+                            false -> xae_type_list_has_unique_p(Texpr, nil)
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Tests whether any `(name type)` entry of a signature parameter list has a uniqueness annotation in its type (a
+%% malformed entry is checked as a whole, as before).
+% -spec xae_params_have_unique_p(any()) -> boolean().
+xae_params_have_unique_p(Ps) ->
+    case (not (is_list(Ps) andalso Ps =/= [])) of
+        true -> xae_type_has_unique_p(Ps);
+        false -> case (al_pairp(al_car(Ps)) andalso is_atom(al_car(al_car(Ps))) andalso al_pairp(al_cdr(al_car(Ps)))) of
+            true -> case xae_type_has_unique_p(al_cdr(al_car(Ps))) of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    xae_params_have_unique_p(al_cdr(Ps))
+            end;
+            false -> case xae_type_has_unique_p(al_car(Ps)) of
+                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                _ ->
+                    xae_params_have_unique_p(al_cdr(Ps))
+            end
+        end
+    end.
+
+%% Element walk of xae-type-has-unique-p; with `eff-ok` an effect-argument element (a user type's `!e` slot) is skipped.
+% -spec xae_type_list_has_unique_p(any(), boolean()) -> boolean().
+xae_type_list_has_unique_p(Xs, EffOk) ->
+    case (not (is_list(Xs) andalso Xs =/= [])) of
+        true -> xae_type_has_unique_p(Xs);
+        false -> case (al_truthy(EffOk) andalso al_truthy(xae_eff_arg_shape_p(al_car(Xs)))) of
+            true -> xae_type_list_has_unique_p(al_cdr(Xs), EffOk);
+            false -> case al_truthy(xae_type_has_unique_p(al_car(Xs))) of
                 true -> true;
-                false -> xae_type_has_unique_p(al_cdr(Texpr))
+                false -> xae_type_list_has_unique_p(al_cdr(Xs), EffOk)
             end
         end
     end.
@@ -8802,7 +10133,7 @@ xae_type_has_unique_p(Texpr) ->
 %% honour the affine ownership transfer the annotation promises.
 % -spec xae_trait_chk_unique(any(), any(), string(), string()) -> boolean().
 xae_trait_chk_unique(Params, Ret, Mlow, Tname) ->
-    case (al_truthy(xae_type_has_unique_p(Params)) orelse al_truthy(xae_type_has_unique_p(Ret))) of
+    case (al_truthy(xae_params_have_unique_p(Params)) orelse al_truthy(xae_type_has_unique_p(Ret))) of
         true -> xae_raise(("Trait error: uniqueness annotation ! is not supported in the signature of method " ++ Mlow ++ " of trait " ++ Tname));
         false -> true
     end.
@@ -8888,23 +10219,36 @@ xae_impl_sig_type(Texpr, Smap) ->
 %% agree, while a different type and a malformed one (`(fn i64 str)`, `(fn i64)`, `(list Bogus 1 2)`, `(1 2)`, an
 %% annotation holding a dotted pair) never equal the validated trait type and are the compiler's mismatch, reported
 %% before any later parameter validation. An alias arity error in the annotation is raised by the expansion, as
-%% in the compiler. `pre` names the offending position and `verb` carries the compiler's wording for it.
-% -spec xae_impl_chk_type(any(), any(), string(), string(), string(), string(), string(), any(), any()) -> any().
-xae_impl_chk_type(Actual, Expected, Pre, Verb, Tname, Ty, Tp, Tysym, Smap) ->
+%% in the compiler. `pre` names the offending position and `verb` carries the compiler's wording for it. Wave-T11
+%% makes positively occurring effect arguments covariant: an impl return may narrow the trait's effects and an impl
+%% parameter may widen them (xae-ty-flows-p), so only the unsound direction is the mismatch.
+% -spec xae_impl_chk_type(any(), any(), string(), string(), string(), string(), string(), any(), any(), boolean()) -> any().
+xae_impl_chk_type(Actual, Expected, Pre, Verb, Tname, Ty, Tp, Tysym, Smap, IsRet) ->
     Want = xae_impl_sig_type(xae_subst_tparam(Expected, Tp, Tysym), Smap),
     case (al_truthy(xae_type_tree_proper_p([Actual])) andalso
-        (string:lowercase(xae_format_sexp(Want)) =:= string:lowercase(xae_format_sexp(xae_impl_sig_type(Actual, Smap))))) of
+        al_truthy(begin
+            Got = xae_impl_sig_type(Actual, Smap),
+            case al_truthy(IsRet) of
+                true -> xae_ty_flows_p(Got, Want, Smap);
+                false -> xae_ty_flows_p(Want, Got, Smap)
+            end
+        end)) of
         true -> true;
         false -> xae_raise(("Impl error: " ++ Pre ++ " of trait " ++ Tname ++ " for " ++ Ty ++ " " ++ Verb ++ " " ++ xae_format_sexp(Want) ++ ", got " ++ xae_format_sexp(Actual)))
     end.
 
 %% Checks each parameter type of an impl method against the substituted trait signature in declaration order.
+%% A `(name type pred)` entry is an inline parameter refinement (Wave-T11): its type is checked here and the
+%% predicate becomes a `requires` of the lowered method, exactly as it does on a plain typed `def`.
 % -spec xae_impl_chk_param_types(any(), any(), string(), string(), string(), string(), any(), any()) -> any().
 xae_impl_chk_param_types(Ps, Sigs, Mlow, Tname, Ty, Tp, Tysym, Smap) ->
     case ((not (is_list(Ps) andalso Ps =/= [])) orelse (not (is_list(Sigs) andalso Sigs =/= []))) of
         true -> true;
         false -> case ((not al_pairp(al_car(Ps))) orelse
-            (not (xae_proper_list_len_loop(al_car(Ps), 0) =:= 2)) orelse
+            (not al_truthy(begin
+                Pn = xae_proper_list_len_loop(al_car(Ps), 0),
+                ((Pn =:= 2) orelse ((Pn =:= 3) andalso al_pairp(al_nth(2, al_car(Ps)))))
+            end)) orelse
             (not is_atom(al_car(al_car(Ps)))) orelse
             al_null(al_car(al_car(Ps)))) of
             true -> xae_raise(("Impl error: method " ++ Mlow ++ " of trait " ++ Tname ++ " for " ++ Ty ++ " requires typed parameters"));
@@ -8917,7 +10261,8 @@ xae_impl_chk_param_types(Ps, Sigs, Mlow, Tname, Ty, Tp, Tysym, Smap) ->
                 Ty,
                 Tp,
                 Tysym,
-                Smap
+                Smap,
+                nil
             ),
             xae_impl_chk_param_types(al_cdr(Ps), al_cdr(Sigs), Mlow, Tname, Ty, Tp, Tysym, Smap)
         end
@@ -9008,11 +10353,13 @@ xae_trait_ctr_preds(Cs, Kind, Binds, Acc) ->
     end.
 
 %% Builds the closure of one `(def m ((x T) ...) -> R body ...)` impl clause after checking it against the trait
-%% signature, giving it the same runtime parameter and return guards an ordinary typed def gets. Its own
+%% signature, giving it the same runtime parameter and return guards an ordinary typed def gets. `btp` is the type
+%% scope of a parameterized impl's type parameters (and a default body's trait parameter). Its declared effects must
+%% equal the trait method's as a set (compiler parity; covariance applies to effect type arguments only). Its own
 %% `requires`/`ensures`/`decreases` clauses are split off like a def's, and the trait's contracts (renamed onto the
 %% impl's parameters) precede them, so `--check-contracts` checks an impl exactly as the compiler does.
-% -spec xae_impl_build_method(any(), any(), string(), string(), any(), string(), any()) -> any().
-xae_impl_build_method(Dform, Rec, Tname, Ty, Tysym, Tp, Genv) ->
+% -spec xae_impl_build_method(any(), any(), string(), string(), any(), string(), any(), any()) -> any().
+xae_impl_build_method(Dform, Rec, Tname, Ty, Tysym, Tp, Btp, Genv) ->
     N = xae_proper_list_len_loop(Dform, 0),
     case ((N < 4) orelse (not al_truthy(xae_impl_def_head_p(al_car(Dform))))) of
         true -> xae_raise(("Impl error: impl of trait " ++ Tname ++ " for " ++ Ty ++ " expects (def <method> ((x T) ...) -> R body ...)"));
@@ -9034,7 +10381,10 @@ xae_impl_build_method(Dform, Rec, Tname, Ty, Tysym, Tp, Genv) ->
                             al_pairp(al_cdr(al_cdr(After))))) of
                             true -> xae_raise(("Impl error: method " ++ Mlow ++ " of trait " ++ Tname ++ " for " ++ Ty ++ " requires a -> return type and a body"));
                             false -> Smap = xae_genv_structs(Genv),
-                            Ret = al_car(al_cdr(After)),
+                            Rawret = al_car(al_cdr(After)),
+                            Rpair = xae_split_ret_refinement(Rawret, Smap, Btp),
+                            Ret = al_car(Rpair),
+                            Rpred = al_cdr(Rpair),
                             Rem = xae_split_defun_cap(al_cdr(al_cdr(After)), #{}),
                             Cinfo = xae_split_contracts_loop(Rem, nil, nil, nil),
                             Body = al_at(Cinfo, 3),
@@ -9049,44 +10399,51 @@ xae_impl_build_method(Dform, Rec, Tname, Ty, Tysym, Tp, Genv) ->
                             _Pt = xae_impl_chk_param_types(Params, al_at(Rec, 1), Mlow, Tname, Ty, Tp, Tysym, Smap),
                             _Rt = xae_impl_chk_type(
                                 Ret,
-                                al_at(Rec, 2),
+                                al_car(xae_split_ret_refinement(al_at(Rec, 2), Smap, Btp)),
                                 ("method " ++ Mlow),
                                 "must return",
                                 Tname,
                                 Ty,
                                 Tp,
                                 Tysym,
-                                Smap
+                                Smap,
+                                true
                             ),
                             _Ec = case al_truthy(xae_eff_same_p(xae_defun_cap_spec(al_cdr(al_cdr(After))), al_at(Rec, 3))) of
                                 true -> true;
                                 false -> xae_raise(("Impl error: method " ++ Mlow ++ " of trait " ++ Tname ++ " for " ++ Ty ++ " declares effects that differ from the trait"))
                             end,
-                            Pinfo = xae_parse_params_with_reqs(Params, "impl method", Smap, #{}, #{}),
+                            Pinfo = xae_parse_params_with_reqs(Params, "impl method", Smap, Btp, #{}),
                             _Rv = case (al_at(Pinfo, 2) >= 0) of
                                 true -> xae_raise(("Impl error: method " ++ Mlow ++ " of trait " ++ Tname ++ " cannot take &rest parameters"));
                                 false -> true
                             end,
                             Reqs = (al_at(Pinfo, 1) ++ (Treqs ++ al_at(Cinfo, 0))),
-                            Ens = (Tens ++ al_at(Cinfo, 1)),
+                            Ens = (Tens ++ (al_at(Cinfo, 1) ++ case (Rpred =:= nil orelse Rpred =:= []) of
+    true -> nil;
+    false -> [Rpred]
+end)),
                             Decs = al_at(Cinfo, 2),
-                            _Bv = xae_validate_exprs_types(Body, Smap, #{}, #{}),
-                            _Qv = xae_validate_exprs_types(Reqs, Smap, #{}, #{}),
-                            _Ev = xae_validate_exprs_types(Ens, Smap, #{}, #{}),
-                            _Dv = xae_validate_exprs_types(Decs, Smap, #{}, #{}),
-                            Sh0 = xae_xat_shadow_params(Params, #{}, #{}, Smap),
-                            _Au = xae_xat_audit_def_parts(Body, Reqs, Ens, Decs, Sh0, xae_xat_decl_tyname(Ret, #{}, Smap), Smap, nil),
+                            _Bv = xae_validate_exprs_types(Body, Smap, Btp, #{}),
+                            _Qv = xae_validate_exprs_types(Reqs, Smap, Btp, #{}),
+                            _Ev = xae_validate_exprs_types(Ens, Smap, Btp, #{}),
+                            _Dv = xae_validate_exprs_types(Decs, Smap, Btp, #{}),
+                            Sh0 = xae_xat_shadow_params(Params, #{}, Btp, Smap),
+                            _Au = xae_xat_audit_def_parts(Body, Reqs, Ens, Decs, Sh0, xae_xat_decl_tyname(Ret, Btp, Smap), Smap, nil),
                             xae_make_clo_tr(
                                 al_at(Pinfo, 0),
                                 Body,
-                                nil,
+                                case (al_len(Btp) =:= 0) of
+                                    true -> nil;
+                                    false -> [['__xa_tscope' | al_cons(Btp, #{})]]
+                                end,
                                 Genv,
                                 Mlow,
                                 Reqs,
                                 Ens,
                                 Decs,
-                                xae_opt_pts(xae_params_ptypes(Params, #{}, Smap)),
-                                xae_ret_marker(Ret, #{}, Smap),
+                                xae_opt_pts(xae_params_ptypes(Params, Btp, Smap)),
+                                xae_ret_marker(Ret, Btp, Smap),
                                 -1
                             )
                         end
@@ -9097,8 +10454,8 @@ xae_impl_build_method(Dform, Rec, Tname, Ty, Tysym, Tp, Genv) ->
 
 %% Builds the method-name set of an impl and defines each method closure in the global binding map, rejecting
 %% unknown method names and duplicate definitions.
-% -spec xae_impl_methods_loop(any(), any(), string(), string(), any(), string(), any(), any()) -> any().
-xae_impl_methods_loop(Dfs, Trec, Tname, Ty, Tysym, Tp, Genv, Acc) ->
+% -spec xae_impl_methods_loop(any(), any(), string(), string(), any(), string(), any(), any(), any()) -> any().
+xae_impl_methods_loop(Dfs, Trec, Tname, Ty, Tysym, Tp, Btp, Genv, Acc) ->
     case (Dfs =:= nil orelse Dfs =:= []) of
         true -> {values, Acc, Genv};
         false -> case (not (is_list(Dfs) andalso Dfs =/= [])) of
@@ -9125,7 +10482,7 @@ xae_impl_methods_loop(Dfs, Trec, Tname, Ty, Tysym, Tp, Genv, Acc) ->
                     true -> xae_raise(("Impl error: trait " ++ Tname ++ " has no method " ++ Mraw));
                     false -> case maps:is_key(al_sym(Mnm), Acc) of
                         true -> xae_raise(("Impl error: duplicate method " ++ Mnm ++ " in impl of trait " ++ Tname ++ " for " ++ Ty));
-                        false -> Clo = xae_impl_build_method(Dform, Rec, Tname, Ty, Tysym, Tp, Genv),
+                        false -> Clo = xae_impl_build_method(Dform, Rec, Tname, Ty, Tysym, Tp, Btp, Genv),
                         xae_impl_methods_loop(
                             al_cdr(Dfs),
                             Trec,
@@ -9133,6 +10490,7 @@ xae_impl_methods_loop(Dfs, Trec, Tname, Ty, Tysym, Tp, Genv, Acc) ->
                             Ty,
                             Tysym,
                             Tp,
+                            Btp,
                             xae_env_define_global(
                                 al_sym(xae_xat_impl_name(Tname, Ty, Mnm)),
                                 Clo,
@@ -9146,6 +10504,148 @@ xae_impl_methods_loop(Dfs, Trec, Tname, Ty, Tysym, Tp, Genv, Acc) ->
         end
     end.
 
+%% Substitutes the trait's type parameter inside the type of every `(name type)` parameter (never inside a name).
+% -spec xae_subst_param_types(any(), string(), any(), any()) -> any().
+xae_subst_param_types(Ps, Tp, Tysym, Acc) ->
+    case (not (is_list(Ps) andalso Ps =/= [])) of
+        true -> lists:reverse(Acc);
+        false ->
+            P = al_car(Ps),
+            xae_subst_param_types(
+                al_cdr(Ps),
+                Tp,
+                Tysym,
+                al_cons(case ((is_list(P) andalso P =/= []) andalso al_pairp(al_cdr(P))) of
+                    true -> [al_car(P) | al_cons(xae_subst_tparam(al_car(al_cdr(P)), Tp, Tysym), al_cdr(al_cdr(P)))];
+                    false -> P
+                end, Acc)
+            )
+    end.
+
+%% The impl clause a trait's default method stands for at one impl: `(def m <params> -> <ret> [eff] body ...)` with
+%% the trait's type parameter bound to the impl target in its signature.
+% -spec xae_trait_default_form(any(), string(), any()) -> any().
+xae_trait_default_form(Rec, Tp, Tysym) ->
+    Dflt = al_at(Rec, 7),
+    ([
+    def,
+    al_sym(al_at(Rec, 0)),
+    xae_subst_param_types(al_at(Rec, 1), Tp, Tysym, nil),
+    '->',
+    xae_subst_tparam(al_at(Rec, 2), Tp, Tysym)
+] ++ (al_at(Dflt, 0) ++ al_at(Dflt, 1))).
+
+%% Inherits every default method an impl omits: each is built as the impl's own clause (same checks, guards and
+%% published names), and a method the impl defines overrides its default.
+% -spec xae_impl_fill_defaults(any(), string(), string(), any(), string(), any(), any(), any()) -> any().
+xae_impl_fill_defaults(Ms, Tname, Ty, Tysym, Tp, Btp, Genv, Tbl) ->
+    case (not (is_list(Ms) andalso Ms =/= [])) of
+        true -> {values, Tbl, Genv};
+        false ->
+            Rec = al_car(Ms),
+            Mnm = al_at(Rec, 0),
+            case (maps:is_key(al_sym(Mnm), Tbl) orelse (al_len(Rec) < 8) orelse (not al_vecp(al_at(Rec, 7)))) of
+                true -> xae_impl_fill_defaults(al_cdr(Ms), Tname, Ty, Tysym, Tp, Btp, Genv, Tbl);
+                false ->
+                    Clo = xae_impl_build_method(
+                        xae_trait_default_form(Rec, Tp, Tysym),
+                        Rec,
+                        Tname,
+                        Ty,
+                        Tysym,
+                        Tp,
+                        al_put(Btp, Tp, true),
+                        Genv
+                    ),
+                    xae_impl_fill_defaults(
+                        al_cdr(Ms),
+                        Tname,
+                        Ty,
+                        Tysym,
+                        Tp,
+                        Btp,
+                        xae_env_define_global(
+                            al_sym(xae_xat_impl_name(Tname, Ty, Mnm)),
+                            Clo,
+                            xae_env_define_global(xae_impl_fn_sym(Tname, Ty, Mnm), Clo, Genv)
+                        ),
+                        al_put(Tbl, al_sym(Mnm), true)
+                    )
+            end
+    end.
+
+%% True when every method of a trait carries a default body, so an impl block may define none of them.
+% -spec xae_trait_all_default_p(any()) -> boolean().
+xae_trait_all_default_p(Ms) ->
+    case (not (is_list(Ms) andalso Ms =/= [])) of
+        true -> true;
+        false -> case ((al_len(al_car(Ms)) >= 8) andalso al_vecp(al_at(al_car(Ms), 7))) of
+            true -> xae_trait_all_default_p(al_cdr(Ms));
+            false -> nil
+        end
+    end.
+
+%% Rejects an impl whose target lacks an impl of a direct supertrait (each supertrait impl is itself checked against
+%% its own supertraits, so the whole chain holds).
+% -spec xae_impl_chk_supers(any(), string(), string(), any()) -> boolean().
+xae_impl_chk_supers(Sups, Tname, Ty, Smap) ->
+    case (not (is_list(Sups) andalso Sups =/= [])) of
+        true -> true;
+        false -> case al_null(xae_trait_resolve_name(al_car(Sups), Ty, Smap)) of
+            true -> xae_raise(("Impl error: impl of trait " ++ Tname ++ " for " ++ Ty ++ " requires an impl of supertrait " ++ al_car(Sups) ++ " for " ++ Ty));
+            false -> xae_impl_chk_supers(al_cdr(Sups), Tname, Ty, Smap)
+        end
+    end.
+
+%% Records an impl whose supertraits must have impls once every top-level impl is registered (impls are evaluated in
+%% source order, so the check is deferred to xae-impl-chk-pending and declaration order never matters).
+% -spec xae_impl_defer_supers(any(), string(), string(), any()) -> any().
+xae_impl_defer_supers(Sups, Tname, Ty, Smap) ->
+    case (not (is_list(Sups) andalso Sups =/= [])) of
+        true -> Smap;
+        false -> al_put(Smap, '__xat_pending_sup', al_cons(al_vec([Tname, Ty, Sups]), al_map_get_or(Smap, '__xat_pending_sup', nil)))
+    end.
+
+%% End-of-load supertrait audit over every deferred impl, in source order.
+% -spec xae_impl_chk_pending(any(), any()) -> boolean().
+xae_impl_chk_pending(Ps, Smap) ->
+    case (not (is_list(Ps) andalso Ps =/= [])) of
+        true -> true;
+        false ->
+            xae_impl_chk_supers(al_at(al_car(Ps), 2), al_at(al_car(Ps), 0), al_at(al_car(Ps), 1), Smap),
+            xae_impl_chk_pending(al_cdr(Ps), Smap)
+    end.
+
+%% Shared tail of plain and parameterized impls: method clauses, inherited defaults, completeness, then registration
+%% of the method table (and of a parameterized impl's element constraints `par`) plus the deferred supertrait audit.
+% -spec xae_impl_finish(any(), any(), string(), string(), any(), any(), any(), any()) -> any().
+xae_impl_finish(Dfs, Trec, Tname, Ty, Tysym, Btp, Par, Genv) ->
+    Smap = xae_genv_structs(Genv),
+    _Nm = case ((not (is_list(Dfs) andalso Dfs =/= [])) andalso
+        (not al_truthy(xae_trait_all_default_p(al_at(Trec, 2))))) of
+        true -> xae_raise(("Impl error: impl of trait " ++ Tname ++ " for " ++ Ty ++ " defines no methods"));
+        false -> true
+    end,
+    {values, Tbl, G1} = xae_impl_methods_loop(Dfs, Trec, Tname, Ty, Tysym, al_at(Trec, 1), Btp, Genv, #{}),
+    {values, Tbl2, G2} = xae_impl_fill_defaults(al_at(Trec, 2), Tname, Ty, Tysym, al_at(Trec, 1), Btp, G1, Tbl),
+    _Cc = xae_impl_chk_complete(al_at(Trec, 2), Tbl2, Tname, Ty),
+    S2 = xae_impl_defer_supers(
+        case (al_len(Trec) >= 4) of
+            true -> al_at(Trec, 3);
+            false -> nil
+        end,
+        Tname,
+        Ty,
+        al_put(xae_genv_structs(G2), xae_impl_key(Tname, Ty), Tbl2)
+    ),
+    {values, al_sym((Tname ++ "/" ++ Ty)), xae_genv_with_structs(
+    G2,
+    case (Par =:= nil orelse Par =:= []) of
+        true -> S2;
+        false -> al_put(S2, xae_impl_par_key(Tname, Ty), Par)
+    end
+)}.
+
 %% Rejects an impl that omits any method the trait declares.
 % -spec xae_impl_chk_complete(any(), any(), string(), string()) -> any().
 xae_impl_chk_complete(Ms, Tbl, Tname, Ty) ->
@@ -9158,17 +10658,20 @@ xae_impl_chk_complete(Ms, Tbl, Tname, Ty) ->
     end.
 
 %% Evaluates an `(impl (Trait Type) (def m ...) ...)` declaration: validates the target type, rejects duplicate or
-%% unknown traits, checks every method against the trait signature, and registers the impl for dispatch.
+%% unknown traits, checks every method against the trait signature, and registers the impl for dispatch. The
+%% parameterized `(impl ((a Ord) ...) (Trait (Ctor a ...)) ...)` shape is handled by xae-eval-impl-par.
 xae_eval_impl(Args, Genv) ->
-    case ((not (is_list(Args) andalso Args =/= [])) orelse
-        (not al_truthy(xae_proper_list_p(Args))) orelse
-        (not al_pairp(al_car(Args))) orelse
-        (not (xae_proper_list_len_loop(al_car(Args), 0) =:= 2)) orelse
-        (not is_atom(al_car(al_car(Args)))) orelse
-        al_null(al_car(al_car(Args)))) of
-        true -> xae_raise("Impl error: expected (impl (Trait Type) (def method ((x Type) ...) -> R body ...) ...)");
-        false ->
-            Smap = xae_genv_structs(Genv),
+    case (al_truthy(xae_impl_par_form_p(Args)) andalso
+        (not al_truthy(xae_impl_plain_hdr_p(al_car(Args), xae_genv_structs(Genv))))) of
+        true -> xae_eval_impl_par(Args, Genv);
+        false -> case ((not (is_list(Args) andalso Args =/= [])) orelse
+            (not al_truthy(xae_proper_list_p(Args))) orelse
+            (not al_pairp(al_car(Args))) orelse
+            (not (xae_proper_list_len_loop(al_car(Args), 0) =:= 2)) orelse
+            (not is_atom(al_car(al_car(Args)))) orelse
+            al_null(al_car(al_car(Args)))) of
+            true -> xae_raise("Impl error: expected (impl (Trait Type) (def method ((x Type) ...) -> R body ...) ...)");
+            false -> Smap = xae_genv_structs(Genv),
             Tname = string:lowercase(al_str(al_car(al_car(Args)))),
             Tysym = al_car(al_cdr(al_car(Args))),
             Tyok = (is_atom(Tysym) andalso (not (Tysym =:= nil orelse Tysym =:= []))),
@@ -9185,16 +10688,183 @@ xae_eval_impl(Args, Genv) ->
                         true -> xae_raise(("Impl error: invalid target type " ++ Ty ++ " for trait " ++ Tname));
                         false -> case (not al_null(xae_lookup_impl(Tname, Ty, Smap))) of
                             true -> xae_raise(("Impl error: duplicate impl of trait " ++ Tname ++ " for " ++ Ty));
-                            false -> case (not al_pairp(al_cdr(Args))) of
-                                true -> xae_raise(("Impl error: impl of trait " ++ Tname ++ " for " ++ Ty ++ " defines no methods"));
-                                false -> {values, Tbl, G1} = xae_impl_methods_loop(al_cdr(Args), Trec, Tname, Ty, Tysym, al_at(Trec, 1), Genv, #{}),
-                                _Cc = xae_impl_chk_complete(al_at(Trec, 2), Tbl, Tname, Ty),
-                                {values, al_sym((Tname ++ "/" ++ Ty)), xae_genv_with_structs(G1, al_put(xae_genv_structs(G1), xae_impl_key(Tname, Ty), Tbl))}
+                            false -> xae_impl_finish(al_cdr(Args), Trec, Tname, Ty, Tysym, #{}, nil, Genv)
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Recognizes the Wave-T11 parameterized impl shape `(impl ((a Ord) ...) (Trait (Ctor a ...)) defs ...)`: a type
+%% parameter list followed by a `(Trait <type application>)` header (a plain impl's second item is a def clause).
+% -spec xae_impl_par_form_p(any()) -> boolean().
+xae_impl_par_form_p(Args) ->
+    case (is_list(Args) andalso Args =/= []) of
+        true ->
+            case al_pairp(al_cdr(Args)) of
+                true ->
+                    case al_truthy(xae_proper_list_p(Args)) of
+                        true ->
+                            case al_truthy(xae_proper_list_p(al_car(Args))) of
+                                true ->
+                                    begin
+                                        H = al_car(al_cdr(Args)),
+                                        ((is_list(H) andalso H =/= []) andalso
+                                            (xae_proper_list_len_loop(H, 0) =:= 2) andalso
+                                            is_atom(al_car(H)) andalso
+                                            (not al_null(al_car(H))) andalso
+                                            al_pairp(al_car(al_cdr(H))))
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Recognizes a plain `(KnownTrait Type)` impl header, so a malformed plain impl whose first method clause happens to
+%% look like a `(Trait (Ctor a))` header still reports the plain impl's own diagnostic.
+% -spec xae_impl_plain_hdr_p(any(), any()) -> boolean().
+xae_impl_plain_hdr_p(H, Smap) ->
+    ((is_list(H) andalso H =/= []) andalso
+        (xae_proper_list_len_loop(H, 0) =:= 2) andalso
+        is_atom(al_car(H)) andalso
+        (not al_null(al_car(H))) andalso
+        is_atom(al_car(al_cdr(H))) andalso
+        (not al_null(al_car(al_cdr(H)))) andalso
+        (not al_null(xae_lookup_trait(string:lowercase(al_str(al_car(H))), Smap)))).
+
+%% Kind and type-argument count of a parameterized impl's type constructor: list, vec and pair are built in, any
+%% other name must be a declared generic struct or data type; (values "" 0) when it is none of them.
+% -spec xae_impl_par_ctor(string(), any()) -> any().
+xae_impl_par_ctor(Ctor, Smap) ->
+    case ((Ctor =:= "list") orelse (Ctor =:= "vec")) of
+        true -> {values, Ctor, 1};
+        false -> case (Ctor =:= "pair") of
+            true -> {values, Ctor, 2};
+            false -> case (((not al_null(maps:get(al_sym(("__stype:" ++ Ctor)), Smap, nil))) orelse
+                    (not al_null(maps:get(al_sym(("__dtype:" ++ Ctor)), Smap, nil)))) andalso
+                is_number(xae_lookup_tdecl_arity(Ctor, Smap)) andalso
+                (xae_lookup_tdecl_arity(Ctor, Smap) > 0)) of
+                true -> {values, "user", xae_lookup_tdecl_arity(Ctor, Smap)};
+                false -> {values, "", 0}
+            end
+        end
+    end.
+
+%% Rejects a constraint naming an undeclared trait in a parameterized impl's type-parameter list.
+% -spec xae_impl_par_chk_cons(any(), string(), string(), any()) -> boolean().
+xae_impl_par_chk_cons(Cns, Tname, Key, Smap) ->
+    case (not (is_list(Cns) andalso Cns =/= [])) of
+        true -> true;
+        false -> Bad = xae_impl_first_unknown_trait(al_cdr(al_car(Cns)), Smap),
+        case (Bad =:= nil orelse Bad =:= []) of
+            true -> xae_impl_par_chk_cons(al_cdr(Cns), Tname, Key, Smap);
+            false -> xae_raise(("Impl error: unknown trait " ++ Bad ++ " in constraint on type parameter " ++ al_car(al_car(Cns)) ++ " of impl " ++ Tname ++ " for " ++ Key))
+        end
+    end.
+
+%% First trait of a list that is not declared, or nil.
+xae_impl_first_unknown_trait(Trs, Smap) ->
+    case (not (is_list(Trs) andalso Trs =/= [])) of
+        true -> nil;
+        false -> case al_null(xae_lookup_trait(al_car(Trs), Smap)) of
+            true -> al_car(Trs);
+            false -> xae_impl_first_unknown_trait(al_cdr(Trs), Smap)
+        end
+    end.
+
+%% Validates the type arguments of a parameterized impl target, each a distinct impl type parameter (an effect
+%% argument such as `!e` is erased and binds nothing), returning the per-position parameter names ("" for effects).
+% -spec xae_impl_par_targs(any(), any(), string(), string(), any(), any()) -> any().
+xae_impl_par_targs(Targs, Tpset, Tname, Key, Seen, Acc) ->
+    case (not (is_list(Targs) andalso Targs =/= [])) of
+        true -> lists:reverse(Acc);
+        false ->
+            A = al_car(Targs),
+            case al_truthy(xae_eff_sym_shape_p(A)) of
+                true -> xae_impl_par_targs(al_cdr(Targs), Tpset, Tname, Key, Seen, al_cons("", Acc));
+                false -> case (is_atom(A) andalso
+                    (not (A =:= nil orelse A =:= [])) andalso
+                    maps:is_key(string:lowercase(al_str(A)), Tpset) andalso
+                    (not maps:is_key(string:lowercase(al_str(A)), Seen))) of
+                    true -> Nm = string:lowercase(al_str(A)),
+                    xae_impl_par_targs(al_cdr(Targs), Tpset, Tname, Key, al_put(Seen, Nm, true), al_cons(Nm, Acc));
+                    false -> xae_raise(("Impl error: type argument " ++ xae_format_sexp(A) ++ " of the target of impl " ++ Tname ++ " for " ++ Key ++ " must be a distinct type parameter of the impl"))
+                end
+            end
+    end.
+
+%% Rejects a parameterized impl type parameter that its target type never mentions (nothing could bind it).
+% -spec xae_impl_par_chk_used(any(), any(), string(), string()) -> boolean().
+xae_impl_par_chk_used(Tps, Names, Tname, Key) ->
+    case (not (is_list(Tps) andalso Tps =/= [])) of
+        true -> true;
+        false -> case al_truthy(xae_eff_member_p(al_car(Tps), Names)) of
+            true -> xae_impl_par_chk_used(al_cdr(Tps), Names, Tname, Key);
+            false -> xae_raise(("Impl error: type parameter " ++ al_car(Tps) ++ " of impl " ++ Tname ++ " for " ++ Key ++ " does not appear in its target type"))
+        end
+    end.
+
+%% Constraint traits of each target position (nil for an unconstrained parameter or an effect argument).
+xae_impl_par_traits(Names, Cns, Acc) ->
+    case (not (is_list(Names) andalso Names =/= [])) of
+        true -> lists:reverse(Acc);
+        false ->
+            xae_impl_par_traits(
+                al_cdr(Names),
+                Cns,
+                al_cons(case (al_car(Names) =:= "") of
+                    true -> nil;
+                    false -> xae_tcon_traits_of(Cns, al_car(Names))
+                end, Acc)
+            )
+    end.
+
+%% Evaluates a Wave-T11 parameterized impl `(impl ((a Ord) ...) (Trait (Ctor a ...)) defs ...)`. The impl is keyed by
+%% its type constructor (list, vec, pair or a generic struct/ADT), so a second impl of the same trait for the same
+%% constructor (parameterized or not) is the duplicate-impl coherence error. Each dispatch validates the elements
+%% the constrained positions hold against their traits (xae-trait-par-chk); an empty container is vacuously valid.
+xae_eval_impl_par(Args, Genv) ->
+    Smap = xae_genv_structs(Genv),
+    Hdr = al_car(al_cdr(Args)),
+    Tname = string:lowercase(al_str(al_car(Hdr))),
+    Tysym = al_car(al_cdr(Hdr)),
+    Trec = xae_lookup_trait(Tname, Smap),
+    case (Trec =:= nil orelse Trec =:= []) of
+        true -> xae_raise(("Impl error: unknown trait " ++ Tname));
+        false -> case ((not al_truthy(xae_proper_list_p(Tysym))) orelse
+            (not is_atom(al_car(Tysym))) orelse
+            al_null(al_car(Tysym))) of
+            true -> xae_raise(("Impl error: invalid target type " ++ xae_format_sexp(Tysym) ++ " for trait " ++ Tname));
+            false -> Key = string:lowercase(al_str(al_car(Tysym))),
+            {values, Kind, Arity} = xae_impl_par_ctor(Key, Smap),
+            {values, Tps, Eps, Cns} = xae_parse_fn_tparams_loop(al_car(Args), ("impl " ++ Tname), #{}, nil, nil, nil),
+            case (Kind =:= "") of
+                true -> xae_raise(("Impl error: invalid target type " ++ xae_format_sexp(Tysym) ++ " for trait " ++ Tname));
+                false -> case (is_list(Eps) andalso Eps =/= []) of
+                    true -> xae_raise(("Impl error: effect parameters are not supported in the type parameters of impl " ++ Tname ++ " for " ++ Key));
+                    false -> case (Tps =:= nil orelse Tps =:= []) of
+                        true -> xae_raise(("Impl error: parameterized impl of trait " ++ Tname ++ " for " ++ Key ++ " declares no type parameters"));
+                        false -> case (not (xae_proper_list_len_loop(al_cdr(Tysym), 0) =:= Arity)) of
+                            true -> xae_raise(("Impl error: target type " ++ xae_format_sexp(Tysym) ++ " of impl " ++ Tname ++ " expects " ++ al_str(Arity) ++ " type arguments"));
+                            false -> case (not al_null(xae_lookup_impl(Tname, Key, Smap))) of
+                                true -> xae_raise(("Impl error: duplicate impl of trait " ++ Tname ++ " for " ++ Key));
+                                false -> _Cv = xae_impl_par_chk_cons(Cns, Tname, Key, Smap),
+                                Tpset = xae_tparam_set(Tps, #{}),
+                                Names = xae_impl_par_targs(al_cdr(Tysym), Tpset, Tname, Key, #{}, nil),
+                                _Us = xae_impl_par_chk_used(Tps, Names, Tname, Key),
+                                Par = al_vec([Kind, Names, xae_impl_par_traits(Names, Cns, nil)]),
+                                xae_impl_finish(al_cdr(al_cdr(Args)), Trec, Tname, Key, Tysym, Tpset, Par, Genv)
                             end
                         end
                     end
                 end
             end
+        end
     end.
 
 %% Collects the parameter names a constrained generic header declares with exactly one type parameter.
@@ -9259,49 +10929,97 @@ xae_validate_constraints(Cs, Fname, Smap) ->
             xae_validate_constraints(al_cdr(Cs), Fname, Smap)
     end.
 
-%% Rejects a constrained generic call whose concrete type implements none of the required traits.
+%% Rejects a constrained generic call whose concrete type implements none of the required traits (an int or num
+%% impl covers a narrower numeric type under the most-specific-impl rule).
 % -spec xae_tcon_chk_traits(any(), string(), string(), any()) -> any().
 xae_tcon_chk_traits(Traits, Tp, Ty, Smap) ->
     case (not (is_list(Traits) andalso Traits =/= [])) of
         true -> true;
-        false -> case al_null(xae_lookup_impl(al_car(Traits), Ty, Smap)) of
+        false -> case al_null(xae_trait_resolve_name(al_car(Traits), Ty, Smap)) of
             true -> xae_raise(("Type error: type " ++ Ty ++ " does not implement trait " ++ al_car(Traits) ++ " (required by type parameter " ++ Tp ++ ")"));
             false -> xae_tcon_chk_traits(al_cdr(Traits), Tp, Ty, Smap)
         end
     end.
 
-%% Resolves the single concrete type a constrained type parameter is bound to in this call, rejecting a call that
-%% binds one type parameter to two different types.
-% -spec xae_tcon_arg_tyname(any(), string(), any(), any(), any()) -> any().
-xae_tcon_arg_tyname(Names, Tp, Lenv, Smap, Found) ->
+%% Collects the values the calling frame binds to the parameters declared with one constrained type parameter.
+xae_tcon_arg_vals(Names, Lenv, Acc) ->
     case (not (is_list(Names) andalso Names =/= [])) of
-        true -> Found;
+        true -> lists:reverse(Acc);
         false ->
             Ent = xae_lenv_find(al_car(Names), Lenv),
-            Ty = case (Ent =:= nil orelse Ent =:= []) of
-                true -> nil;
-                false -> xae_trait_val_tyname(al_cdr(Ent), Smap)
-            end,
-            case (Ty =:= nil orelse Ty =:= []) of
-                true -> xae_tcon_arg_tyname(al_cdr(Names), Tp, Lenv, Smap, Found);
-                false -> case (Found =:= nil orelse Found =:= []) of
-                    true -> xae_tcon_arg_tyname(al_cdr(Names), Tp, Lenv, Smap, Ty);
-                    false -> case (Found =:= Ty) of
-                        true -> xae_tcon_arg_tyname(al_cdr(Names), Tp, Lenv, Smap, Found);
-                        false -> xae_raise(("Type error: type parameter " ++ Tp ++ " is bound to both " ++ Found ++ " and " ++ Ty ++ " in the same call"))
-                    end
+            xae_tcon_arg_vals(
+                al_cdr(Names),
+                Lenv,
+                case (Ent =:= nil orelse Ent =:= []) of
+                    true -> Acc;
+                    false -> al_cons(al_cdr(Ent), Acc)
                 end
+            )
+    end.
+
+%% Type key one argument binds a constrained type parameter to: the impl its first trait selects, else its own
+%% runtime type name.
+% -spec xae_tcon_bind_key(any(), any(), any()) -> string().
+xae_tcon_bind_key(V, Traits, Smap) ->
+    K = case (is_list(Traits) andalso Traits =/= []) of
+        true -> xae_trait_resolve_val(al_car(Traits), V, Smap);
+        false -> nil
+    end,
+    case (K =:= nil orelse K =:= []) of
+        true -> xae_trait_val_tyname(V, Smap);
+        false -> K
+    end.
+
+%% Resolves the single type a constrained type parameter is bound to in this call, joining fixnum and BigInt
+%% arguments to int and rejecting a call that binds the parameter to two types that do not join.
+% -spec xae_tcon_bind_loop(any(), any(), string(), any(), string()) -> string().
+xae_tcon_bind_loop(Vals, Traits, Tp, Smap, Found) ->
+    case (not (is_list(Vals) andalso Vals =/= [])) of
+        true -> Found;
+        false ->
+            K = xae_tcon_bind_key(al_car(Vals), Traits, Smap),
+            J = case (Found =:= "") of
+                true -> K;
+                false -> xae_tyname_join(Found, K)
+            end,
+            case (J =:= "") of
+                true -> xae_raise(("Type error: type parameter " ++ Tp ++ " is bound to both " ++ Found ++ " and " ++ K ++ " in the same call"));
+                false -> xae_tcon_bind_loop(al_cdr(Vals), Traits, Tp, Smap, J)
             end
     end.
 
-%% Checks one constrained type parameter of the calling frame against its traits.
+%% Checks every argument bound to one constrained type parameter against each required trait, including the
+%% element constraints of a parameterized impl it selects.
+% -spec xae_tcon_vals_chk(any(), any(), string(), any()) -> boolean().
+xae_tcon_vals_chk(Vals, Traits, Tp, Smap) ->
+    case (not (is_list(Vals) andalso Vals =/= [])) of
+        true -> true;
+        false ->
+            xae_tcon_val_traits_chk(al_car(Vals), Traits, Tp, Smap),
+            xae_tcon_vals_chk(al_cdr(Vals), Traits, Tp, Smap)
+    end.
+
+%% Checks one argument against each trait a constrained type parameter requires.
+% -spec xae_tcon_val_traits_chk(any(), any(), string(), any()) -> boolean().
+xae_tcon_val_traits_chk(V, Traits, Tp, Smap) ->
+    case (not (is_list(Traits) andalso Traits =/= [])) of
+        true -> true;
+        false ->
+            K = xae_trait_resolve_val(al_car(Traits), V, Smap),
+            case (K =:= nil orelse K =:= []) of
+                true -> xae_raise(("Type error: type " ++ xae_trait_val_tyname(V, Smap) ++ " does not implement trait " ++ al_car(Traits) ++ " (required by type parameter " ++ Tp ++ ")"));
+                false ->
+                    xae_trait_par_chk(al_car(Traits), K, V, Smap),
+                    xae_tcon_val_traits_chk(V, al_cdr(Traits), Tp, Smap)
+            end
+    end.
+
+%% Checks one constrained type parameter of the calling frame: a consistent binding first, then its traits.
 xae_tcon_check_one(Ent, Lenv, Genv) ->
     Smap = xae_genv_structs(Genv),
-    Ty = xae_tcon_arg_tyname(al_nth(2, Ent), al_car(Ent), Lenv, Smap, nil),
-    case (Ty =:= nil orelse Ty =:= []) of
-        true -> true;
-        false -> xae_tcon_chk_traits(al_car(al_cdr(Ent)), al_car(Ent), Ty, Smap)
-    end.
+    Vals = xae_tcon_arg_vals(al_nth(2, Ent), Lenv, nil),
+    _B = xae_tcon_bind_loop(Vals, al_car(al_cdr(Ent)), al_car(Ent), Smap, ""),
+    xae_tcon_vals_chk(Vals, al_car(al_cdr(Ent)), al_car(Ent), Smap).
 
 %% Verifies every trait constraint of a constrained generic call before its body runs.
 xae_tcon_check(Spec, Lenv, Genv) ->
@@ -9334,8 +11052,27 @@ xae_tcon_has_trait_p(Tr, Xs) ->
         end
     end.
 
-%% Maps each parameter whose declared type is a generic type parameter to `(tparam . traits)` for the audit below.
-xae_tcall_pmap(Ps, Tpset, Cs, Acc) ->
+%% Transitive supertrait closure of a trait list, deduplicated: a `(a Ord)` constraint grants every trait Ord inherits.
+xae_trait_closure(Todo, Smap, Acc) ->
+    case (not (is_list(Todo) andalso Todo =/= [])) of
+        true -> lists:reverse(Acc);
+        false -> case al_truthy(xae_eff_member_p(al_car(Todo), Acc)) of
+            true -> xae_trait_closure(al_cdr(Todo), Smap, Acc);
+            false -> Trec = xae_lookup_trait(al_car(Todo), Smap),
+            xae_trait_closure(
+                (case ((is_tuple(Trec) andalso element(1, Trec) =:= al_vec) andalso (al_len(Trec) >= 4)) of
+                    true -> al_at(Trec, 3);
+                    false -> nil
+                end ++ al_cdr(Todo)),
+                Smap,
+                al_cons(al_car(Todo), Acc)
+            )
+        end
+    end.
+
+%% Maps each parameter whose declared type is a generic type parameter to `(tparam . traits)` for the audit below,
+%% the traits being the transitive supertrait closure of the declared constraints.
+xae_tcall_pmap(Ps, Tpset, Cs, Smap, Acc) ->
     case (not (is_list(Ps) andalso Ps =/= [])) of
         true -> Acc;
         false ->
@@ -9344,6 +11081,7 @@ xae_tcall_pmap(Ps, Tpset, Cs, Acc) ->
                 al_cdr(Ps),
                 Tpset,
                 Cs,
+                Smap,
                 case ((is_list(P) andalso P =/= []) andalso
                     is_atom(al_car(P)) andalso
                     (not al_null(al_car(P))) andalso
@@ -9353,7 +11091,7 @@ xae_tcall_pmap(Ps, Tpset, Cs, Acc) ->
                     maps:is_key(string:lowercase(al_str(al_car(al_cdr(P)))), Tpset)) of
                     true ->
                         Tp = string:lowercase(al_str(al_car(al_cdr(P)))),
-                        al_put(Acc, string:lowercase(al_str(al_car(P))), al_cons(Tp, xae_tcon_traits_of(Cs, Tp)));
+                        al_put(Acc, string:lowercase(al_str(al_car(P))), al_cons(Tp, xae_trait_closure(xae_tcon_traits_of(Cs, Tp), Smap, nil)));
                     false -> Acc
                 end
             )
@@ -9664,7 +11402,7 @@ xae_tcall_walk_one(F, Pmap, Smap) ->
 
 %% Audits a generic def body for trait calls on unconstrained type parameters (a no-op without type parameters).
 xae_tcall_chk_body(Body, Params, Tpset, Cs, Smap) ->
-    Pmap = xae_tcall_pmap(Params, Tpset, Cs, #{}),
+    Pmap = xae_tcall_pmap(Params, Tpset, Cs, Smap, #{}),
     case (al_len(Pmap) =:= 0) of
         true -> true;
         false -> xae_tcall_walk(Body, Pmap, Smap)
@@ -9807,7 +11545,7 @@ xae_xat_split_us(S, I, St, Acc) ->
 xae_xat_impls_all_p(Traits, Ty, Smap) ->
     case (not (is_list(Traits) andalso Traits =/= [])) of
         true -> true;
-        false -> case al_null(xae_lookup_impl(al_car(Traits), Ty, Smap)) of
+        false -> case al_null(xae_trait_resolve_name(al_car(Traits), Ty, Smap)) of
             true -> nil;
             false -> xae_xat_impls_all_p(al_cdr(Traits), Ty, Smap)
         end
@@ -9831,7 +11569,7 @@ xae_xat_spec_tys_ok_p(Cns, Tys, Smap) ->
 %% type whose encoded name equals it (the encoding is injective, so at most one does), or nil.
 % -spec xae_xat_comp_type(string(), any()) -> any().
 xae_xat_comp_type(Comp, Smap) ->
-    Prim = xae_xat_comp_prim(Comp, ["i64", "f64", "str", "sym", "bool"]),
+    Prim = xae_xat_comp_prim(Comp, ["i64", "f64", "str", "sym", "bool", "int", "num"]),
     case (Prim =:= nil orelse Prim =:= []) of
         true -> xae_xat_comp_decl(Comp, maps:keys(Smap));
         false -> Prim
@@ -9995,22 +11733,25 @@ xae_xat_decl_tyname(Texpr, Tpset, Smap) ->
                     Nm = string:lowercase(al_str(Typ)),
                     case maps:is_key(Nm, Tpset) of
                         true -> "";
-                        false -> case ((Nm =:= "int") orelse (Nm =:= "fixnum")) of
+                        false -> case (Nm =:= "fixnum") of
                             true -> "i64";
-                            false -> case (Nm =:= "float") of
-                                true -> "f64";
-                                false -> case (Nm =:= "string") of
-                                    true -> "str";
-                                    false -> case (Nm =:= "symbol") of
-                                        true -> "sym";
-                                        false -> case (Nm =:= "boolean") of
-                                            true -> "bool";
-                                            false -> case al_truthy(xae_impl_target_ok_p(Nm, Smap)) of
-                                                true -> Nm;
-                                                false -> case (al_null(xae_lookup_alias(Nm, Smap)) andalso
-                                                    (maps:get(al_sym(("__typ_decl:" ++ Nm)), Smap, nil) =:= 0)) of
+                            false -> case (Nm =:= "number") of
+                                true -> "num";
+                                false -> case (Nm =:= "float") of
+                                    true -> "f64";
+                                    false -> case (Nm =:= "string") of
+                                        true -> "str";
+                                        false -> case (Nm =:= "symbol") of
+                                            true -> "sym";
+                                            false -> case (Nm =:= "boolean") of
+                                                true -> "bool";
+                                                false -> case al_truthy(xae_impl_target_ok_p(Nm, Smap)) of
                                                     true -> Nm;
-                                                    false -> ""
+                                                    false -> case (al_null(xae_lookup_alias(Nm, Smap)) andalso
+                                                        (maps:get(al_sym(("__typ_decl:" ++ Nm)), Smap, nil) =:= 0)) of
+                                                        true -> Nm;
+                                                        false -> ""
+                                                    end
                                                 end
                                             end
                                         end
@@ -10276,15 +12017,19 @@ xae_xat_chk_trait_args(Ps, Atys, Tp, Dty, Hn, I, Smap) ->
                 false -> ""
             end,
             Got = al_car(Atys),
-            case ((not (Want =:= "")) andalso (not (Got =:= "")) andalso (not (Want =:= Got))) of
+            case ((not (Want =:= "")) andalso
+                (not (Got =:= "")) andalso
+                (not al_truthy(xae_tyname_sub_p(Got, Want)))) of
                 true -> xae_raise(("Type error: argument " ++ al_str(I) ++ " of trait method " ++ Hn ++ " expects " ++ Want ++ " but got " ++ Got));
                 false -> xae_xat_chk_trait_args(al_cdr(Ps), al_cdr(Atys), Tp, Dty, Hn, al_wrap((I + 1)), Smap)
             end
     end.
 
-%% Resolves the unique concrete type a constrained generic type parameter is bound to by statically typed args.
-% -spec xae_xat_chk_gen_tp_ty(any(), any(), string(), string()) -> string().
-xae_xat_chk_gen_tp_ty(Ps, Atys, Tp, Found) ->
+%% Resolves the unique type a constrained generic type parameter is bound to by statically typed args, each argument
+%% standing for the impl key its type selects under the first constraint trait (as at run time), joined up the
+%% i64 <: int <: num order; two keys that do not join (i64 and f64 impls both present) are the conflict error.
+% -spec xae_xat_chk_gen_tp_ty(any(), any(), string(), any(), any(), string()) -> string().
+xae_xat_chk_gen_tp_ty(Ps, Atys, Tp, Traits, Smap, Found) ->
     case ((not (is_list(Ps) andalso Ps =/= [])) orelse (not (is_list(Atys) andalso Atys =/= []))) of
         true -> Found;
         false ->
@@ -10294,16 +12039,19 @@ xae_xat_chk_gen_tp_ty(Ps, Atys, Tp, Found) ->
                 is_atom(al_car(al_cdr(P))) andalso
                 (not al_null(al_car(al_cdr(P)))) andalso
                 (string:lowercase(al_str(al_car(al_cdr(P)))) =:= Tp)),
-            Got = case al_truthy(Matches) of
-                true -> al_car(Atys);
-                false -> ""
+            Got = case (al_truthy(Matches) andalso (is_list(Traits) andalso Traits =/= [])) of
+                true -> xae_xat_arg_key(al_car(Traits), al_car(Atys), Smap);
+                false -> case al_truthy(Matches) of
+                    true -> al_car(Atys);
+                    false -> ""
+                end
             end,
             case (Got =:= "") of
-                true -> xae_xat_chk_gen_tp_ty(al_cdr(Ps), al_cdr(Atys), Tp, Found);
+                true -> xae_xat_chk_gen_tp_ty(al_cdr(Ps), al_cdr(Atys), Tp, Traits, Smap, Found);
                 false -> case (Found =:= "") of
-                    true -> xae_xat_chk_gen_tp_ty(al_cdr(Ps), al_cdr(Atys), Tp, Got);
-                    false -> case (Found =:= Got) of
-                        true -> xae_xat_chk_gen_tp_ty(al_cdr(Ps), al_cdr(Atys), Tp, Found);
+                    true -> xae_xat_chk_gen_tp_ty(al_cdr(Ps), al_cdr(Atys), Tp, Traits, Smap, Got);
+                    false -> case (not (xae_tyname_join(Found, Got) =:= "")) of
+                        true -> xae_xat_chk_gen_tp_ty(al_cdr(Ps), al_cdr(Atys), Tp, Traits, Smap, xae_tyname_join(Found, Got));
                         false -> xae_raise(("Type error: type parameter " ++ Tp ++ " is bound to both " ++ Found ++ " and " ++ Got ++ " in the same call"))
                     end
                 end
@@ -10317,12 +12065,66 @@ xae_xat_chk_gen_impls(Cns, Ps, Atys, Smap, ChkImpls) ->
         true -> true;
         false ->
             Tp = al_car(al_car(Cns)),
-            Ty = xae_xat_chk_gen_tp_ty(Ps, Atys, Tp, ""),
+            Ty = xae_xat_chk_gen_tp_ty(Ps, Atys, Tp, al_cdr(al_car(Cns)), Smap, ""),
             case (al_truthy(ChkImpls) andalso (not (Ty =:= ""))) of
                 true -> xae_tcon_chk_traits(al_cdr(al_car(Cns)), Tp, Ty, Smap);
                 false -> true
             end,
             xae_xat_chk_gen_impls(al_cdr(Cns), Ps, Atys, Smap, ChkImpls)
+    end.
+
+%% Static impl key of one statically typed argument: the impl its type selects, else the type itself ("" unknown).
+% -spec xae_xat_arg_key(string(), string(), any()) -> string().
+xae_xat_arg_key(Tr, Ty, Smap) ->
+    case (Ty =:= "") of
+        true -> "";
+        false ->
+            K = xae_trait_resolve_name(Tr, Ty, Smap),
+            case (K =:= nil orelse K =:= []) of
+                true -> Ty;
+                false -> K
+            end
+    end.
+
+%% Joins the static impl keys of the arguments declared with the trait's type variable (unknown ones skipped), or ""
+%% on conflict; the static mirror of xae-trait-join-keys.
+% -spec xae_xat_join_keys(any(), any(), string(), string(), any(), string()) -> string().
+xae_xat_join_keys(Ps, Atys, Tp, Tr, Smap, Acc) ->
+    case ((not (is_list(Ps) andalso Ps =/= [])) orelse (not (is_list(Atys) andalso Atys =/= []))) of
+        true -> Acc;
+        false ->
+            P = al_car(Ps),
+            K = case ((is_list(P) andalso P =/= []) andalso
+                al_pairp(al_cdr(P)) andalso
+                is_atom(al_car(al_cdr(P))) andalso
+                (not al_null(al_car(al_cdr(P)))) andalso
+                (string:lowercase(al_str(al_car(al_cdr(P)))) =:= Tp)) of
+                true -> xae_xat_arg_key(Tr, al_car(Atys), Smap);
+                false -> ""
+            end,
+            case (K =:= "") of
+                true -> xae_xat_join_keys(al_cdr(Ps), al_cdr(Atys), Tp, Tr, Smap, Acc);
+                false -> case (Acc =:= "") of
+                    true -> xae_xat_join_keys(al_cdr(Ps), al_cdr(Atys), Tp, Tr, Smap, K);
+                    false -> case (xae_tyname_join(Acc, K) =:= "") of
+                        true -> "";
+                        false -> xae_xat_join_keys(al_cdr(Ps), al_cdr(Atys), Tp, Tr, Smap, xae_tyname_join(Acc, K))
+                    end
+                end
+            end
+    end.
+
+%% Static dispatch type of a trait call, mirroring xae-trait-disp-key: the joined key of the type-variable arguments
+%% when it joins, else the self argument's static type ("" when unknown).
+% -spec xae_xat_disp_ty(any(), any(), string(), string(), integer(), integer(), any()) -> string().
+xae_xat_disp_ty(Ps, Atys, Tp, Tr, Self, Got, Smap) ->
+    J = xae_xat_join_keys(Ps, Atys, Tp, Tr, Smap, ""),
+    case (not (J =:= "")) of
+        true -> J;
+        false -> case ((Self >= 0) andalso (Self < Got)) of
+            true -> al_nth(Self, Atys);
+            false -> ""
+        end
     end.
 
 %% Audits one call head: checks unshadowed trait methods (arity, missing impl when `chk-impls`, arg types) and
@@ -10352,11 +12154,10 @@ xae_xat_audit_call(Hn, Args, Atys, Sh, Smap, ChkImpls) ->
                             case (not (Got =:= Ar)) of
                                 true -> xae_raise(("Type error: trait method " ++ Hn ++ " expects " ++ al_str(Ar) ++ " arguments"));
                                 false ->
-                                    Dty = case ((Self >= 0) andalso (Self < Got)) of
-                                        true -> al_nth(Self, Atys);
-                                        false -> ""
-                                    end,
-                                    case (al_truthy(ChkImpls) andalso (not (Dty =:= "")) andalso al_null(xae_lookup_impl(Tr, Dty, Smap))) of
+                                    Dty = xae_xat_disp_ty(Ps, Atys, Tp, Tr, Self, Got, Smap),
+                                    case (al_truthy(ChkImpls) andalso
+                                        (not (Dty =:= "")) andalso
+                                        al_null(xae_trait_resolve_name(Tr, Dty, Smap))) of
                                         true -> xae_raise(("Type error: type " ++ Dty ++ " does not implement trait " ++ Tr ++ " (calling trait method " ++ Hn ++ ")"));
                                         false -> true
                                     end,
@@ -12640,6 +14441,20 @@ xae_b_cdar(Args, Genv) ->
 xae_b_list(Args, Genv) ->
     Args.
 
+%% Builtin handler for fixnump: `t` only for an exact integer inside Alien's 61-bit tagged-fixnum
+%% range [-2^60, 2^60 - 1]; a wider BigInt, an f64 and every non-number answer `nil`.
+xae_b_fixnump(Args, Genv) ->
+    V = xae_arity1(Args, "fixnump"),
+    case is_number(V) of
+        true ->
+            case (not is_float(V)) of
+                true ->
+                    case al_truthy(xae_fix61p(V)) of true -> true; false -> nil end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
 %% Builtin handler for functionp that excludes interpreted futures from matching as functions.
 xae_b_functionp(Args, Genv) ->
     V = xae_arity1(Args, "functionp"),
@@ -14708,19 +16523,21 @@ xae_mod_trait_decl_name(F, Mname) ->
         false -> xae_raise(("Trait error: expected (trait (Name a) (method ((x a) ...) -> T) ...) in module " ++ Mname))
     end.
 
-%% Lowercase method names a module trait declares, each a member of the module callable as `m/<method>`; a
-%% malformed method is left for the trait validator to report.
+%% Lowercase method names a module trait declares (signatures and default methods, a `:super` clause skipped),
+%% each a member of the module callable as `m/<method>`; a malformed method is left for the trait validator.
 % -spec xae_mod_trait_method_names(any(), string(), xae_str_list()) -> xae_str_list().
-xae_mod_trait_method_names(Ms, Mname, Acc) ->
+xae_mod_trait_method_names(Ms0, Mname, Acc) ->
+    xae_mod_trait_method_names_l(xae_trait_body_items(Ms0), Mname, Acc).
+
+%% Spine walk of xae-mod-trait-method-names over the method items.
+% -spec xae_mod_trait_method_names_l(any(), string(), xae_str_list()) -> xae_str_list().
+xae_mod_trait_method_names_l(Ms, Mname, Acc) ->
     case (not (is_list(Ms) andalso Ms =/= [])) of
         true -> lists:reverse(Acc);
         false ->
             M = al_car(Ms),
-            Mh = case (is_list(M) andalso M =/= []) of
-                true -> al_car(M);
-                false -> nil
-            end,
-            xae_mod_trait_method_names(
+            Mh = xae_trait_item_head(M),
+            xae_mod_trait_method_names_l(
                 al_cdr(Ms),
                 Mname,
                 case (is_atom(Mh) andalso (not (Mh =:= nil orelse Mh =:= []))) of
@@ -17783,21 +19600,53 @@ xae_mod_rw_trait_msig(Rest, Lex, Tpset, Env) ->
     end.
 
 %% Qualifies one `(m ((x a) ...) -> R ...)` trait method declaration: its name becomes a member of the enclosing
-%% module and every type and contract expression is resolved in the module's scope.
+%% module and every type and contract expression is resolved in the module's scope. A default `(def m ...)` method
+%% is qualified like an impl method, with the trait's type parameter kept unqualified.
 % -spec xae_mod_rw_trait_method(any(), any(), any(), any(), string()) -> any().
 xae_mod_rw_trait_method(M, Curmod, Tpset, Env, Tdisp) ->
-    case (not ((is_list(M) andalso M =/= []) andalso
-        is_atom(al_car(M)) andalso
-        (not al_null(al_car(M))) andalso
-        al_truthy(xae_proper_list_p(M)) andalso
-        al_pairp(al_cdr(M)))) of
-        true -> M;
-        false ->
-            Nm = xae_mod_qualify_trait_binder(al_car(M), Curmod, Tdisp),
+    case ((is_list(M) andalso M =/= []) andalso al_truthy(xae_impl_def_head_p(al_car(M)))) of
+        true -> xae_mod_rw_impl_method(M, Curmod, xae_mod_env_with_tpset(Env, Tpset), Tdisp);
+        false -> case (not ((is_list(M) andalso M =/= []) andalso
+            is_atom(al_car(M)) andalso
+            (not al_null(al_car(M))) andalso
+            al_truthy(xae_proper_list_p(M)) andalso
+            al_pairp(al_cdr(M)))) of
+            true -> M;
+            false -> Nm = xae_mod_qualify_trait_binder(al_car(M), Curmod, Tdisp),
             Env1 = xae_mod_env_with_tpset(Env, Tpset),
             Pr = xae_mod_rw_params(al_car(al_cdr(M)), #{}, Env1),
             Nsig = xae_mod_rw_trait_msig(al_cdr(al_cdr(M)), al_cdr(Pr), Tpset, Env1),
             [Nm | al_cons(al_car(Pr), Nsig)]
+        end
+    end.
+
+%% Resolves the trait names of a `:super` spec (one `(Eq a)` entry or a list of them) in the module's scope.
+xae_mod_rw_super_spec(Spec, Env) ->
+    case ((is_list(Spec) andalso Spec =/= []) andalso
+        is_atom(al_car(Spec)) andalso
+        (not al_null(al_car(Spec)))) of
+        true -> al_cons(xae_mod_rw_sym(al_car(Spec), #{}, nil, Env), al_cdr(Spec));
+        false -> case ((is_list(Spec) andalso Spec =/= []) andalso al_truthy(xae_proper_list_p(Spec))) of
+            true -> xae_mod_rw_super_list(Spec, Env, nil);
+            false -> Spec
+        end
+    end.
+
+%% Resolves each entry of a supertrait list.
+xae_mod_rw_super_list(Es, Env, Acc) ->
+    case (not (is_list(Es) andalso Es =/= [])) of
+        true -> lists:reverse(Acc);
+        false ->
+            xae_mod_rw_super_list(
+                al_cdr(Es),
+                Env,
+                al_cons(case (al_pairp(al_car(Es)) andalso
+                    is_atom(al_car(al_car(Es))) andalso
+                    (not al_null(al_car(al_car(Es))))) of
+                    true -> al_cons(xae_mod_rw_sym(al_car(al_car(Es)), #{}, nil, Env), al_cdr(al_car(Es)));
+                    false -> al_car(Es)
+                end, Acc)
+            )
     end.
 
 %% Qualifies every method declaration of one trait.
@@ -17835,8 +19684,28 @@ xae_mod_rw_trait_form(F, Env) ->
             Tdisp = string:lowercase(al_str(al_car(Hdr))),
             Nname = xae_mod_qualify_trait_binder(al_car(Hdr), Curmod, nil),
             Tpset = xae_mod_tp_set(al_cdr(Hdr), #{}),
-            Nms = xae_mod_rw_trait_methods(al_cdr(al_cdr(F)), Curmod, Tpset, Env, Tdisp, nil),
-            [al_car(F) | al_cons(al_cons(Nname, al_cdr(Hdr)), Nms)]
+            Body = al_cdr(al_cdr(F)),
+            Sup = case (is_list(Body) andalso Body =/= []) of
+                true ->
+                    case al_truthy(xae_super_kw_p(al_car(Body))) of true -> al_pairp(al_cdr(Body)); false -> nil end;
+                false -> nil
+            end,
+            Nsup = case al_truthy(Sup) of
+                true -> [al_car(Body), xae_mod_rw_super_spec(al_car(al_cdr(Body)), Env)];
+                false -> nil
+            end,
+            Nms = xae_mod_rw_trait_methods(
+                case al_truthy(Sup) of
+                    true -> al_cdr(al_cdr(Body));
+                    false -> Body
+                end,
+                Curmod,
+                Tpset,
+                Env,
+                Tdisp,
+                nil
+            ),
+            [al_car(F) | al_cons(al_cons(Nname, al_cdr(Hdr)), (Nsup ++ Nms))]
     end.
 
 %% Collects the type-parameter names of a `(Name a)` trait header, so the trait's own type parameter stays
@@ -17930,6 +19799,48 @@ xae_mod_rw_impl_methods(Ds, Curmod, Env, Tdisp, Acc) ->
 %% private), and the target type through the same type scope every signature uses, so one `(trait, type)` pair
 %% names one impl across the whole program wherever either side was declared.
 xae_mod_rw_impl_form(F, Env) ->
+    case al_truthy(xae_impl_par_form_p(al_cdr(F))) of
+        true -> xae_mod_rw_impl_par_form(F, Env);
+        false -> xae_mod_rw_impl_plain_form(F, Env)
+    end.
+
+%% Type-parameter names of a parameterized impl's `(a (b Ord) ...)` list.
+% -spec xae_mod_cs_tp_set(any(), xae_str_set()) -> xae_str_set().
+xae_mod_cs_tp_set(Cs, Acc) ->
+    case (not (is_list(Cs) andalso Cs =/= [])) of
+        true -> Acc;
+        false ->
+            xae_mod_cs_tp_set(
+                al_cdr(Cs),
+                case (is_atom(al_car(Cs)) andalso (not al_null(al_car(Cs)))) of
+                    true -> al_put(Acc, string:lowercase(al_str(al_car(Cs))), true);
+                    false -> case (al_pairp(al_car(Cs)) andalso
+                        is_atom(al_car(al_car(Cs))) andalso
+                        (not al_null(al_car(al_car(Cs))))) of
+                        true -> al_put(Acc, string:lowercase(al_str(al_car(al_car(Cs)))), true);
+                        false -> Acc
+                    end
+                end
+            )
+    end.
+
+%% Qualifies a parameterized `(impl ((a Ord) ...) (Trait (Ctor a ...)) defs ...)`: constraint and trait names resolve
+%% in the module's scope, the target and method signatures keep the impl's type parameters unqualified.
+xae_mod_rw_impl_par_form(F, Env) ->
+    Curmod = al_at(Env, 0),
+    Cs = al_car(al_cdr(F)),
+    H = al_nth(2, F),
+    Tdisp = string:lowercase(al_str(al_car(H))),
+    Tpset = xae_mod_cs_tp_set(Cs, #{}),
+    Env1 = xae_mod_env_with_tpset(Env, Tpset),
+    Ncs = xae_mod_rw_hdr_tcons(Cs, Env, nil),
+    Ntr = xae_mod_rw_sym(al_car(H), #{}, nil, Env),
+    Nty = xae_mod_rw_type(al_car(al_cdr(H)), Tpset, Env1),
+    Nds = xae_mod_rw_impl_methods(al_cdr(al_cdr(al_cdr(F))), Curmod, Env1, Tdisp, nil),
+    [al_car(F) | [Ncs | al_cons([Ntr, Nty], Nds)]].
+
+%% Qualifies a plain `(impl (Trait Type) defs ...)` (see xae-mod-rw-impl-form).
+xae_mod_rw_impl_plain_form(F, Env) ->
     Curmod = al_at(Env, 0),
     Hdr = case al_pairp(al_cdr(F)) of
         true -> al_car(al_cdr(F));
@@ -18282,6 +20193,40 @@ xae_mod_chk_mtop_inner_def(Inner) ->
                 false -> true
             end;
         false -> true
+    end.
+
+%% Module that wrote one surface `(trait ...)` or `(impl ...)` block, read from the names module flattening
+%% qualified: a trait declares itself under its module, and an impl defines its methods under the module that
+%% wrote it, whichever module declared the trait. A top-level declaration is owned by no module.
+xae_mod_decl_own(F) ->
+    Hn = string:lowercase(al_str(al_car(F))),
+    case (Hn =:= "trait") of
+        true ->
+            Hdr = case al_pairp(al_cdr(F)) of
+                true -> al_car(al_cdr(F));
+                false -> nil
+            end,
+            case ((is_list(Hdr) andalso Hdr =/= []) andalso
+                is_atom(al_car(Hdr)) andalso
+                (not al_null(al_car(Hdr)))) of
+                true -> xae_name_mod(string:lowercase(al_str(al_car(Hdr))));
+                false -> nil
+            end;
+        false ->
+            D = case (al_truthy(xae_impl_par_form_p(al_cdr(F))) andalso al_pairp(al_cdr(al_cdr(al_cdr(F))))) of
+                true -> al_nth(3, F);
+                false -> case (al_pairp(al_cdr(F)) andalso al_pairp(al_cdr(al_cdr(F)))) of
+                    true -> al_nth(2, F);
+                    false -> nil
+                end
+            end,
+            case ((is_list(D) andalso D =/= []) andalso
+                al_pairp(al_cdr(D)) andalso
+                is_atom(al_car(al_cdr(D))) andalso
+                (not al_null(al_car(al_cdr(D))))) of
+                true -> xae_name_mod(string:lowercase(al_str(al_car(al_cdr(D)))));
+                false -> nil
+            end
     end.
 
 %% Records all non-exported module definitions as qualified private keys mapped to their owning module.
@@ -19490,10 +21435,22 @@ xae_pv_impl_clauses(Cls) ->
             xae_pv_impl_clauses(al_cdr(Cls))
     end.
 
-%% Up-front validation of a Wave-T9C declaration: a trait block holds only signatures, an impl holds method bodies.
+%% Up-front validation of a Wave-T9C declaration: a trait block holds signatures and (Wave-T11) default method
+%% bodies, an impl holds method bodies; every body is validated like any other top-level code.
 xae_pv_trait_form(Hn, Args) ->
     case (Hn =:= "trait") of
-        true -> true;
+        true ->
+            xae_pv_impl_clauses(
+                xae_pv_def_items(
+                    xae_trait_body_items(
+                        case (is_list(Args) andalso Args =/= []) of
+                            true -> al_cdr(Args);
+                            false -> nil
+                        end
+                    ),
+                    nil
+                )
+            );
         false ->
             xae_pv_impl_clauses(
                 case (is_list(Args) andalso Args =/= []) of
@@ -19501,6 +21458,16 @@ xae_pv_trait_form(Hn, Args) ->
                     false -> nil
                 end
             )
+    end.
+
+%% The `(def ...)` default-method items of a trait body.
+xae_pv_def_items(Xs, Acc) ->
+    case (not (is_list(Xs) andalso Xs =/= [])) of
+        true -> lists:reverse(Acc);
+        false -> case (al_pairp(al_car(Xs)) andalso al_truthy(xae_impl_def_head_p(al_car(al_car(Xs))))) of
+            true -> xae_pv_def_items(al_cdr(Xs), al_cons(al_car(Xs), Acc));
+            false -> xae_pv_def_items(al_cdr(Xs), Acc)
+        end
     end.
 
 %% Dispatches AST validation for lambda, bind, setq/defvar, top-level defs, struct/data/type, export, and module forms.
@@ -21605,7 +23572,7 @@ xae_mac_exp_top_loop(Todo, Mmap, Mid, Tot, Menv, Acc) ->
                                     end;
                                     false -> case ((Hn =:= "progn") andalso al_truthy(xae_proper_list_p(F))) of
                                         true -> xae_mac_exp_top_loop((al_cdr(F) ++ Rem), Mmap, Mid, Tot, Menv, Acc);
-                                        false -> case ((Hn =:= "impl") andalso
+                                        false -> case (((Hn =:= "impl") orelse (Hn =:= "trait")) andalso
                                             al_truthy(xae_proper_list_p(F)) andalso
                                             al_pairp(al_cdr(F)) andalso
                                             al_truthy(xae_mac_uses_any([F], Mmap))) of
@@ -24454,7 +26421,7 @@ xae_top_head(F) ->
 %% Partitions top-level forms into type declarations, traits, and everything else, each kept in source order.
 xae_trait_order_loop(Forms, Decls, Traits, Rest) ->
     case (not (is_list(Forms) andalso Forms =/= [])) of
-        true -> (lists:reverse(Decls) ++ (lists:reverse(Traits) ++ lists:reverse(Rest)));
+        true -> (lists:reverse(Decls) ++ (xae_trait_topo(lists:reverse(Traits)) ++ lists:reverse(Rest)));
         false ->
             F = al_car(Forms),
             H = xae_top_head(F),
@@ -24466,6 +26433,121 @@ xae_trait_order_loop(Forms, Decls, Traits, Rest) ->
                 end
             end
     end.
+
+%% Lowercase name a top-level trait form declares, or "" when its header is malformed (eval reports that).
+% -spec xae_trait_form_name(any()) -> string().
+xae_trait_form_name(F) ->
+    Hdr = case al_pairp(al_cdr(F)) of
+        true -> al_car(al_cdr(F));
+        false -> nil
+    end,
+    case ((is_list(Hdr) andalso Hdr =/= []) andalso
+        is_atom(al_car(Hdr)) andalso
+        (not al_null(al_car(Hdr)))) of
+        true -> string:lowercase(al_str(al_car(Hdr)));
+        false -> ""
+    end.
+
+%% Lowercase direct supertrait names of a top-level trait form, read loosely (xae-eval-trait validates the clause).
+xae_trait_form_supers(F) ->
+    Body = case al_pairp(al_cdr(F)) of
+        true -> al_cdr(al_cdr(F));
+        false -> nil
+    end,
+    case ((is_list(Body) andalso Body =/= []) andalso
+        al_truthy(xae_super_kw_p(al_car(Body))) andalso
+        al_pairp(al_cdr(Body))) of
+        true -> xae_trait_entry_names(xae_super_spec_entries(al_car(al_cdr(Body))), nil);
+        false -> nil
+    end.
+
+%% Lowercase head names of well-shaped `(Name a)` supertrait entries.
+xae_trait_entry_names(Es, Acc) ->
+    case (not (is_list(Es) andalso Es =/= [])) of
+        true -> lists:reverse(Acc);
+        false ->
+            xae_trait_entry_names(
+                al_cdr(Es),
+                case (al_pairp(al_car(Es)) andalso
+                    is_atom(al_car(al_car(Es))) andalso
+                    (not al_null(al_car(al_car(Es))))) of
+                    true -> al_cons(string:lowercase(al_str(al_car(al_car(Es)))), Acc);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Maps each trait name to its first declaring form.
+xae_trait_name_map(Fs, Acc) ->
+    case (not (is_list(Fs) andalso Fs =/= [])) of
+        true -> Acc;
+        false ->
+            Nm = xae_trait_form_name(al_car(Fs)),
+            xae_trait_name_map(
+                al_cdr(Fs),
+                case ((Nm =:= "") orelse maps:is_key(Nm, Acc)) of
+                    true -> Acc;
+                    false -> al_put(Acc, Nm, al_car(Fs))
+                end
+            )
+    end.
+
+%% Renders the supertrait cycle that closes on `nm` from the active visit path (most recent first).
+% -spec xae_trait_cycle_str(any(), string(), string()) -> string().
+xae_trait_cycle_str(Path, Nm, Acc) ->
+    case (not (is_list(Path) andalso Path =/= [])) of
+        true -> Acc;
+        false -> case (al_car(Path) =:= Nm) of
+            true -> (Nm ++ " -> " ++ Acc);
+            false -> xae_trait_cycle_str(al_cdr(Path), Nm, (al_car(Path) ++ " -> " ++ Acc))
+        end
+    end.
+
+%% Depth-first visit of one trait name: its supertraits are emitted first, and meeting a name already on the visit
+%% path is the cycle error. Returns (values done emitted-reversed).
+% -spec xae_trait_topo_visit(string(), any(), any(), any(), any()) -> any().
+xae_trait_topo_visit(Nm, Nmap, Path, Done, Acc) ->
+    case maps:is_key(Nm, Done) of
+        true -> {values, Done, Acc};
+        false -> case al_truthy(xae_eff_member_p(Nm, Path)) of
+            true -> xae_raise(("Trait error: supertrait cycle: " ++ xae_trait_cycle_str(Path, Nm, Nm)));
+            false -> case (not maps:is_key(Nm, Nmap)) of
+                true -> {values, Done, Acc};
+                false -> F = maps:get(Nm, Nmap, nil),
+                {values, D2, A2} = xae_trait_topo_supers(xae_trait_form_supers(F), Nmap, al_cons(Nm, Path), Done, Acc),
+                {values, al_put(D2, Nm, true), al_cons(F, A2)}
+            end
+        end
+    end.
+
+%% Visits every supertrait of one trait in declaration order.
+xae_trait_topo_supers(Sups, Nmap, Path, Done, Acc) ->
+    case (not (is_list(Sups) andalso Sups =/= [])) of
+        true -> {values, Done, Acc};
+        false ->
+            {values, D2, A2} = xae_trait_topo_visit(al_car(Sups), Nmap, Path, Done, Acc),
+            xae_trait_topo_supers(al_cdr(Sups), Nmap, Path, D2, A2)
+    end.
+
+%% Walks the trait forms in source order; a malformed or duplicate declaration is kept in place for eval to reject.
+xae_trait_topo_loop(Fs, Nmap, Done, Acc) ->
+    case (not (is_list(Fs) andalso Fs =/= [])) of
+        true -> lists:reverse(Acc);
+        false ->
+            F = al_car(Fs),
+            Nm = xae_trait_form_name(F),
+            case ((Nm =:= "") orelse (not (maps:get(Nm, Nmap, nil) =:= F))) of
+                true -> xae_trait_topo_loop(al_cdr(Fs), Nmap, Done, al_cons(F, Acc));
+                false ->
+                    {values, D2, A2} = xae_trait_topo_visit(Nm, Nmap, nil, Done, Acc),
+                    xae_trait_topo_loop(al_cdr(Fs), Nmap, D2, A2)
+            end
+    end.
+
+%% Orders trait declarations so every supertrait precedes the traits extending it (a stable topological sort that
+%% keeps source order otherwise), rejecting a supertrait cycle of any length with the names on the cycle.
+xae_trait_topo(Fs) ->
+    xae_trait_topo_loop(Fs, xae_trait_name_map(Fs, #{}), #{}, nil).
 
 %% Gives a trait program the compiler's whole-program view: every struct, ADT, alias and trait is declared before
 %% any impl, definition or expression runs, so an impl may precede the trait or type it names, and a trait's
@@ -24689,17 +26771,26 @@ xae_trait_macro_names(Forms, Acc) ->
             end
     end.
 
-%% First method of one trait signature list named like a macro, as `(method . trait)`, or nil.
+%% First method of one trait body (signatures and default methods, a `:super` clause skipped) named like a macro,
+%% as `(method . trait)`, or nil.
 % -spec xae_trait_macro_hit_ms(any(), string(), any()) -> any().
-xae_trait_macro_hit_ms(Ms, Tlow, Mset) ->
+xae_trait_macro_hit_ms(Ms0, Tlow, Mset) ->
+    xae_trait_macro_hit_l(xae_trait_body_items(Ms0), Tlow, Mset).
+
+%% Spine walk of xae-trait-macro-hit-ms over the method items.
+% -spec xae_trait_macro_hit_l(any(), string(), any()) -> any().
+xae_trait_macro_hit_l(Ms, Tlow, Mset) ->
+    H = case (is_list(Ms) andalso Ms =/= []) of
+        true -> xae_trait_item_head(al_car(Ms));
+        false -> nil
+    end,
     case (not (is_list(Ms) andalso Ms =/= [])) of
         true -> nil;
-        false -> case (al_pairp(al_car(Ms)) andalso
-            is_atom(al_car(al_car(Ms))) andalso
-            (not al_null(al_car(al_car(Ms)))) andalso
-            maps:is_key(string:lowercase(al_str(al_car(al_car(Ms)))), Mset)) of
-            true -> al_cons(string:lowercase(al_str(al_car(al_car(Ms)))), Tlow);
-            false -> xae_trait_macro_hit_ms(al_cdr(Ms), Tlow, Mset)
+        false -> case (is_atom(H) andalso
+            (not (H =:= nil orelse H =:= [])) andalso
+            maps:is_key(string:lowercase(al_str(H)), Mset)) of
+            true -> al_cons(string:lowercase(al_str(H)), Tlow);
+            false -> xae_trait_macro_hit_l(al_cdr(Ms), Tlow, Mset)
         end
     end.
 
@@ -24828,6 +26919,7 @@ end);
     end,
     {values, V, Ng} = xae_eval_forms_loop(xae_trait_order(Expanded), G2, nil),
     Smap2 = xae_genv_structs(Ng),
+    xae_impl_chk_pending(lists:reverse(al_map_get_or(Smap2, '__xat_pending_sup', nil)), Smap2),
     case ((not al_null(maps:get('__xat_any_gen', Smap2, nil))) orelse
         (not al_null(maps:get('__xat_any_trait', Smap2, nil)))) of
         true -> xae_xat_audit_program(Expanded, Smap2);
@@ -26048,6 +28140,7 @@ xae_dispatch_pure_1(Bname, ArgVals, Genv) ->
         symbolp -> xae_b_symbolp(ArgVals, Genv);
         stringp -> xae_b_stringp(ArgVals, Genv);
         numberp -> xae_b_numberp(ArgVals, Genv);
+        fixnump -> xae_b_fixnump(ArgVals, Genv);
         functionp -> xae_b_functionp(ArgVals, Genv);
         eq -> xae_b_eq(ArgVals, Genv);
         equal -> xae_b_equal(ArgVals, Genv);
@@ -26273,6 +28366,7 @@ xae_make_env_ex(IsChild) ->
             symbolp,
             stringp,
             numberp,
+            fixnump,
             functionp,
             eq,
             equal,
@@ -28785,7 +30879,7 @@ xae_assert_impl_sig_rejects(Label, Tys) ->
         end
     end.
 
-%% Dispatches a single built-in self-test suite by short name across all 16 verification suites.
+%% Dispatches a single built-in self-test suite by short name across all 17 verification suites.
 % !caps: (!io !fs !net !exec !actors !jit !try)
 xae_run_suite_by_name(Nm) ->
     case (Nm =:= "vec") of
@@ -28818,9 +30912,12 @@ xae_run_suite_by_name(Nm) ->
                                                             true -> xae_test_sprint234();
                                                             false -> case (Nm =:= "t9c") of
                                                                 true -> xae_test_t9c();
-                                                                false -> case (Nm =:= "parity") of
-                                                                    true -> xae_test_parity();
-                                                                    false -> nil
+                                                                false -> case (Nm =:= "t11") of
+                                                                    true -> xae_test_t11();
+                                                                    false -> case (Nm =:= "parity") of
+                                                                        true -> xae_test_parity();
+                                                                        false -> nil
+                                                                    end
                                                                 end
                                                             end
                                                         end
@@ -30859,13 +32956,13 @@ xae_parity_t7_types() ->
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             case al_truthy(xae_check_error_msg(
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 "t9a-rest-non-list-rejected",
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 "(def f ((a i64) &rest (xs i64)) a) 1",
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                "Type error: &rest parameter xs in defun expects a list type"
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                "Type error: &rest parameter annotation must be a list type (xs in defun)"
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             )) of
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 true ->
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     case al_truthy(xae_check_error_msg(
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         "t9a-rest-vec-rejected",
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         "(def f (&rest (xs (vec i64))) xs) 1",
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        "Type error: &rest parameter xs in defun expects a list type"
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        "Type error: &rest parameter annotation must be a list type (xs in defun)"
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     )) of
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         true ->
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             case al_truthy(xae_check_error_msg(
@@ -30877,7 +32974,7 @@ xae_parity_t7_types() ->
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     case al_truthy(xae_check_error_msg(
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         "t9a-rest-unique-alias-rejected",
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         "(type UV (!vec i64)) (def f (&rest (xs UV)) xs) 1",
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        "Type error: &rest parameter xs in defun expects a list type"
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        "Type error: &rest parameter annotation must be a list type (xs in defun)"
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     )) of
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         true ->
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             case al_truthy(xae_check_error_msg(
@@ -30915,7 +33012,7 @@ xae_parity_t7_types() ->
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     case al_truthy(xae_check_error_msg(
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         "t9a-rest-refined-non-list-rejected",
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         "(def f ((a i64) &rest (xs i64 (>= (len xs) 0))) a) 1",
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        "Type error: &rest parameter xs in defun expects a list type"
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        "Type error: &rest parameter annotation must be a list type (xs in defun)"
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     )) of
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         true ->
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             case al_truthy(xae_check_error_msg(
@@ -30933,7 +33030,7 @@ xae_parity_t7_types() ->
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             case al_truthy(xae_check_error_msg(
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 "t9a-lam-rest-non-list-rejected",
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 "(lambda ((a i64) &rest (xs (vec i64))) a)",
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                "Type error: &rest parameter xs in lambda expects a list type"
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                "Type error: &rest parameter annotation must be a list type (xs in lambda)"
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             )) of
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 true ->
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     case al_truthy(xae_check_eval(
@@ -31553,6 +33650,1489 @@ xae_parity_t7_types() ->
         false -> nil
     end.
 
+%% Suite 17: Wave-T11 evaluator parity: the exact numeric types `int` (fixnum or BigInt) and `num` (any number) in
+%% every type position, covariant effect arguments, supertraits, default methods and parameterized impls.
+% !caps: (!io !fs !net !exec !actors !jit !try)
+xae_test_t11() ->
+    case al_truthy(xae_test_t11_num()) of
+        true ->
+            case al_truthy(xae_test_t11_num_pos()) of
+                true ->
+                    case al_truthy(xae_test_t11_num_trait()) of
+                        true ->
+                            case al_truthy(xae_test_t11_cov()) of
+                                true ->
+                                    case al_truthy(xae_test_t11_super()) of
+                                        true ->
+                                            case al_truthy(xae_test_t11_dflt()) of
+                                                true ->
+                                                    case al_truthy(xae_test_t11_par()) of
+                                                        true ->
+                                                            case al_truthy(xae_test_t11_review()) of true -> xae_test_t11_fix(); false -> nil end;
+                                                        false -> nil
+                                                    end;
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Suite 17 part 9 (Wave-T11 adversarial review fixes): the real `fixnump` builtin and its narrowing
+%% (Tools-H4), and inline refinement contracts on trait default and impl methods (Tools-H5).
+% !caps: (!io !fs !net !exec !actors !jit !try)
+xae_test_t11_fix() ->
+    case al_truthy(xae_assert_run(
+        "t11-fix-fixnump-basics",
+        "(list (fixnump 42) (fixnump 0) (fixnump -7)\n             (fixnump 1000000000000000000000000) (fixnump -1000000000000000000000000)\n             (fixnump 1.5) (fixnump \"42\") (fixnump 'k) (fixnump nil) (fixnump (list 1)))",
+        [true, true, true, nil, nil, nil, nil, nil, nil, nil],
+        xae_make_env()
+    )) of
+        true ->
+            case al_truthy(xae_assert_run(
+                "t11-fix-fixnump-boundaries",
+                "(list (fixnump 1152921504606846975) (fixnump 1152921504606846976)\n             (fixnump -1152921504606846976) (fixnump -1152921504606846977))",
+                [true, nil, true, nil],
+                xae_make_env()
+            )) of
+                true ->
+                    case al_truthy(xae_assert_run(
+                        "t11-fix-fixnump-narrowing",
+                        "(def f ((x int)) -> int (if (fixnump x) (fx+ x 1) 0))\n       (list (f 41) (f 1000000000000000000000000))",
+                        [42, 0],
+                        xae_make_env()
+                    )) of
+                        true ->
+                            case al_truthy(xae_assert_run("t11-fix-fixnump-shadowed-locally", "(let ((fixnump 7)) fixnump)", 7, xae_make_env())) of
+                                true ->
+                                    case al_truthy(xae_assert_run(
+                                        "t11-fix-default-ret-refinement",
+                                        "(trait (Ab a) (v ((x a)) -> i64)\n         (def absv ((x a)) -> (i64 (>= result 0))\n           (let ((n (v x))) (if (fx>= n 0) n (fx- 0 n)))))\n       (impl (Ab i64) (def v ((x i64)) -> i64 x))\n       (list (absv 5) (absv -5))",
+                                        [5, 5],
+                                        xae_make_env_ct()
+                                    )) of
+                                        true ->
+                                            case al_truthy(xae_assert_err_msg(
+                                                "t11-fix-default-ret-refinement-enforced",
+                                                "(trait (Ab a) (v ((x a)) -> i64) (def absv ((x a)) -> (i64 (>= result 0)) -1))\n       (impl (Ab i64) (def v ((x i64)) -> i64 x))\n       (absv 5)",
+                                                "Contract violation (ensures) in absv: (>= result 0)",
+                                                xae_make_env_ct()
+                                            )) of
+                                                true ->
+                                                    case al_truthy(xae_assert_run(
+                                                        "t11-fix-impl-param-refinement",
+                                                        "(trait (Sc a) (sc ((x a) (y i64)) -> i64))\n       (impl (Sc i64) (def sc ((x i64) (y i64 (> y 0))) -> i64 (fx+ x y)))\n       (sc 1 2)",
+                                                        3,
+                                                        xae_make_env_ct()
+                                                    )) of
+                                                        true ->
+                                                            case al_truthy(xae_assert_err_msg(
+                                                                "t11-fix-impl-param-refinement-enforced",
+                                                                "(trait (Sc a) (sc ((x a) (y i64)) -> i64))\n       (impl (Sc i64) (def sc ((x i64) (y i64 (> y 0))) -> i64 (fx+ x y)))\n       (sc 1 0)",
+                                                                "Contract violation (requires) in sc: (> y 0)",
+                                                                xae_make_env_ct()
+                                                            )) of
+                                                                true ->
+                                                                    xae_assert_run(
+                                                                        "t11-fix-impl-ret-refinement",
+                                                                        "(trait (Sc a) (sc ((x a)) -> i64))\n       (impl (Sc i64) (def sc ((x i64)) -> (i64 (>= result 0)) 7))\n       (sc 1)",
+                                                                        7,
+                                                                        xae_make_env_ct()
+                                                                    );
+                                                                false -> nil
+                                                            end;
+                                                        false -> nil
+                                                    end;
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Suite 17 part 1: the `int` and `num` runtime guards on def parameters and returns, with their error wording.
+% !caps: (!io !fs !net !exec !actors !jit !try)
+xae_test_t11_num() ->
+    case al_truthy(xae_assert_run(
+        "t11-int-accepts-fixnum-and-bigint",
+        "(def f ((x int)) -> int x)\n       (let ((big (* 1000000000000 1000000000000 1000)))\n         (list (f 5) (f -7) (equal (f big) big) (equal (f (- 0 big)) (- 0 big))))",
+        [5, -7, true, true],
+        xae_make_env()
+    )) of
+        true ->
+            case al_truthy(xae_assert_err_msg(
+                "t11-int-rejects-f64",
+                "(def f ((x int)) x) (f 1.5)",
+                "Type error: expected int, got f64",
+                xae_make_env()
+            )) of
+                true ->
+                    case al_truthy(xae_assert_err_msg(
+                        "t11-int-rejects-str",
+                        "(def f ((x int)) x) (f \"7\")",
+                        "Type error: expected int, got string",
+                        xae_make_env()
+                    )) of
+                        true ->
+                            case al_truthy(xae_assert_err_msg(
+                                "t11-int-rejects-sym",
+                                "(def f ((x int)) x) (f 'k)",
+                                "Type error: expected int, got symbol",
+                                xae_make_env()
+                            )) of
+                                true ->
+                                    case al_truthy(xae_assert_run(
+                                        "t11-num-accepts-all-number-kinds",
+                                        "(def g ((x num)) -> num x)\n       (let ((big (* 1000000000000 1000000000000 1000)))\n         (list (g 1) (g 2.5) (equal (g big) big) (g -0.5)))",
+                                        [1, 2.5, true, -0.5],
+                                        xae_make_env()
+                                    )) of
+                                        true ->
+                                            case al_truthy(xae_assert_err_msg(
+                                                "t11-num-rejects-str",
+                                                "(def g ((x num)) x) (g \"1\")",
+                                                "Type error: expected num, got string",
+                                                xae_make_env()
+                                            )) of
+                                                true ->
+                                                    case al_truthy(xae_assert_err_msg(
+                                                        "t11-num-rejects-nil",
+                                                        "(def g ((x num)) x) (g nil)",
+                                                        "Type error: expected num, got nil",
+                                                        xae_make_env()
+                                                    )) of
+                                                        true ->
+                                                            case al_truthy(xae_assert_err_msg(
+                                                                "t11-int-return-rejects-f64",
+                                                                "(def h (x) -> int x) (h 2.5)",
+                                                                "Type error: expected int, got f64",
+                                                                xae_make_env()
+                                                            )) of
+                                                                true ->
+                                                                    case al_truthy(xae_assert_err_msg(
+                                                                        "t11-num-return-rejects-str",
+                                                                        "(def h (x) -> num x) (h \"s\")",
+                                                                        "Type error: expected num, got string",
+                                                                        xae_make_env()
+                                                                    )) of
+                                                                        true ->
+                                                                            case al_truthy(xae_assert_run(
+                                                                                "t11-int-widens-i64-annotations",
+                                                                                "(def add ((a int) (b int)) -> int (+ a b))\n       (def via-i64 ((x i64)) -> int (add x x))\n       (list (via-i64 21) (equal (add (* 1000000000000 1000000000000) 0) (* 1000000000000 1000000000000)))",
+                                                                                [42, true],
+                                                                                xae_make_env()
+                                                                            )) of
+                                                                                true ->
+                                                                                    case al_truthy(xae_assert_err_msg(
+                                                                                        "t11-i64-overflow-message-kept",
+                                                                                        "(def f ((x i64)) x) (f (* 1000000000000 1000000000000))",
+                                                                                        "i64 overflow: value is outside the 61-bit i64 range",
+                                                                                        xae_make_env()
+                                                                                    )) of
+                                                                                        true ->
+                                                                                            case al_truthy(xae_assert_err_msg(
+                                                                                                "t11-fixnum-overflow-message-kept",
+                                                                                                "(def f (x) -> fixnum x) (f (* 1000000000000 1000000000000))",
+                                                                                                "i64 overflow: value is outside the 61-bit i64 range",
+                                                                                                xae_make_env()
+                                                                                            )) of
+                                                                                                true ->
+                                                                                                    case al_truthy(xae_assert_run(
+                                                                                                        "t11-number-is-num-synonym",
+                                                                                                        "(def f ((x number)) -> number x) (list (f 1) (f 1.5))",
+                                                                                                        [1, 1.5],
+                                                                                                        xae_make_env()
+                                                                                                    )) of
+                                                                                                        true ->
+                                                                                                            case al_truthy(xae_assert_run(
+                                                                                                                "t11-num-alias-shadows-builtin",
+                                                                                                                "(type num i64) (def f ((k num)) -> num (+ k 1)) (f 41)",
+                                                                                                                42,
+                                                                                                                xae_make_env()
+                                                                                                            )) of
+                                                                                                                true ->
+                                                                                                                    case al_truthy(xae_assert_run(
+                                                                                                                        "t11-num-alias-mixed-case-shadows-builtin",
+                                                                                                                        "(type Num i64) (def f ((k Num)) -> Num (+ k 1)) (f 41)",
+                                                                                                                        42,
+                                                                                                                        xae_make_env()
+                                                                                                                    )) of
+                                                                                                                        true ->
+                                                                                                                            xae_assert_err_msg(
+                                                                                                                                "t11-num-alias-shadow-rejects-f64",
+                                                                                                                                "(type num i64) (def f ((k num)) -> num (+ k 1)) (f 1.5)",
+                                                                                                                                "Type error",
+                                                                                                                                xae_make_env()
+                                                                                                                            );
+                                                                                                                        false -> nil
+                                                                                                                    end;
+                                                                                                                false -> nil
+                                                                                                            end;
+                                                                                                        false -> nil
+                                                                                                    end;
+                                                                                                false -> nil
+                                                                                            end;
+                                                                                        false -> nil
+                                                                                    end;
+                                                                                false -> nil
+                                                                            end;
+                                                                        false -> nil
+                                                                    end;
+                                                                false -> nil
+                                                            end;
+                                                        false -> nil
+                                                    end;
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Suite 17 part 2: `int` / `num` in lambda, binder, field, optional, union, container, fn, tuple, values, alias and
+%% effect-parameterized positions.
+% !caps: (!io !fs !net !exec !actors !jit !try)
+xae_test_t11_num_pos() ->
+    case al_truthy(xae_assert_run(
+        "t11-lambda-params-and-returns",
+        "(let ((f (lambda ((x int) (y num)) -> num (if (f64p y) y (+ x y))))\n             (g (lambda ((x num)) -> int 3)))\n         (list (f 1 2) (f 1 0.5) (g 2.5)))",
+        [3, 0.5, 3],
+        xae_make_env()
+    )) of
+        true ->
+            case al_truthy(xae_assert_err_msg(
+                "t11-lambda-int-param-rejects-f64",
+                "((lambda ((x int)) x) 1.5)",
+                "Type error: lambda parameter x failed runtime type check",
+                xae_make_env()
+            )) of
+                true ->
+                    case al_truthy(xae_assert_err_msg(
+                        "t11-lambda-num-return-rejects-str",
+                        "((lambda (x) -> num x) \"s\")",
+                        "Type error: expected num, got string",
+                        xae_make_env()
+                    )) of
+                        true ->
+                            case al_truthy(xae_assert_run(
+                                "t11-typed-binders",
+                                "(let (((a int) 1) ((b num) 2.5))\n         (let* (((c int) (+ a 1)) ((d (? int)) nil))\n           (bind ((x int) (y num)) (values 4 0.5)\n             (mv-let ((p int) (q num)) (values 5 6)\n               (list a b c d x y p q)))))",
+                                [1, 2.5, 2, nil, 4, 0.5, 5, 6],
+                                xae_make_env()
+                            )) of
+                                true ->
+                                    case al_truthy(xae_assert_err_msg(
+                                        "t11-binder-type-validated",
+                                        "(let (((a (list nope)) nil)) a)",
+                                        "Type error: unknown type nope",
+                                        xae_make_env()
+                                    )) of
+                                        true ->
+                                            case al_truthy(xae_assert_run(
+                                                "t11-struct-and-data-fields",
+                                                "(struct Acct (id int) (bal num))\n       (data Amt (Whole (n int)) (Frac (x num)))\n       (let ((a (make-acct (* 1000000000000 1000000000000) 2.5)))\n         (list (acct-bal a) (equal (acct-id a) (* 1000000000000 1000000000000))\n               (whole-n (Whole 3)) (frac-x (Frac 0.25))))",
+                                                [2.5, true, 3, 0.25],
+                                                xae_make_env()
+                                            )) of
+                                                true ->
+                                                    case al_truthy(xae_assert_err_msg(
+                                                        "t11-struct-int-field-rejects-f64",
+                                                        "(struct Acct (id int)) (make-acct 1.5)",
+                                                        "Type error: expected int, got f64",
+                                                        xae_make_env()
+                                                    )) of
+                                                        true ->
+                                                            case al_truthy(xae_assert_err_msg(
+                                                                "t11-data-num-field-rejects-str",
+                                                                "(data Amt (Frac (x num))) (Frac \"q\")",
+                                                                "Type error: expected num, got string",
+                                                                xae_make_env()
+                                                            )) of
+                                                                true ->
+                                                                    case al_truthy(xae_assert_run(
+                                                                        "t11-optional-int",
+                                                                        "(def f ((x (? int))) -> (? int) x) (list (f nil) (f 4) (equal (f (* 1000000000000 1000000000000)) (* 1000000000000 1000000000000)))",
+                                                                        [nil, 4, true],
+                                                                        xae_make_env()
+                                                                    )) of
+                                                                        true ->
+                                                                            case al_truthy(xae_assert_err_msg(
+                                                                                "t11-optional-int-rejects-f64",
+                                                                                "(def f ((x (? int))) x) (f 1.5)",
+                                                                                "Type error: expected (? int), got f64",
+                                                                                xae_make_env()
+                                                                            )) of
+                                                                                true ->
+                                                                                    case al_truthy(xae_assert_err_msg(
+                                                                                        "t11-optional-num-rejects-str",
+                                                                                        "(def f ((x (? num))) x) (f \"s\")",
+                                                                                        "Type error: expected (? num), got string",
+                                                                                        xae_make_env()
+                                                                                    )) of
+                                                                                        true ->
+                                                                                            case al_truthy(xae_assert_run(
+                                                                                                "t11-union-int-str",
+                                                                                                "(def f ((x (or int str))) -> (or int str) x) (list (f 1) (f \"s\") (equal (f (* 1000000000000 1000000000000)) (* 1000000000000 1000000000000)))",
+                                                                                                [1, "s", true],
+                                                                                                xae_make_env()
+                                                                                            )) of
+                                                                                                true ->
+                                                                                                    case al_truthy(xae_assert_err_msg(
+                                                                                                        "t11-union-int-str-rejects-f64",
+                                                                                                        "(def f ((x (or int str))) x) (f 1.5)",
+                                                                                                        "Type error: expected int | str, got f64",
+                                                                                                        xae_make_env()
+                                                                                                    )) of
+                                                                                                        true ->
+                                                                                                            case al_truthy(xae_assert_err_msg(
+                                                                                                                "t11-union-num-sym-rejects-str",
+                                                                                                                "(def f ((x (or num sym))) x) (f \"s\")",
+                                                                                                                "Type error: expected num | sym, got string",
+                                                                                                                xae_make_env()
+                                                                                                            )) of
+                                                                                                                true ->
+                                                                                                                    case al_truthy(xae_assert_run(
+                                                                                                                        "t11-containers-fn-tuple-values",
+                                                                                                                        "(def l ((xs (list int))) -> (list num) xs)\n       (def v ((xs (vec num))) -> (vec num) xs)\n       (def m ((xs (map str int))) -> (map str int) xs)\n       (def p ((xs (pvec int))) -> (pvec int) xs)\n       (def ap ((f (fn (int) num)) (x int)) -> num (funcall f x))\n       (def tp ((x (tuple int num))) -> (tuple int num) x)\n       (def two ((x int)) -> (values int num) (values x 0.5))\n       (mv-let (a b) (two 7)\n         (list (l (list 1 2)) (len (v (vec 1 2.5))) (len (m (map))) (pvec-len (p (pvec-push (pvec-push (pvec-empty) 1) 2)))\n               (ap (lambda ((n int)) -> num (+ n n)) 4) (len (tp (vec 1 2.5))) a b))",
+                                                                                                                        [[1, 2], 2, 0, 2, 8, 2, 7, 0.5],
+                                                                                                                        xae_make_env()
+                                                                                                                    )) of
+                                                                                                                        true ->
+                                                                                                                            case al_truthy(xae_assert_run(
+                                                                                                                                "t11-alias-and-effect-parameterized",
+                                                                                                                                "(type I int)\n       (type (Cb !e) (fn (int) num !e))\n       (struct (Job !e) (cb (Cb !e)) (n int))\n       (def run ((j (Job !io)) (k I)) -> num (funcall (job-cb j) (+ k (job-n j))))\n       (run (make-job (lambda ((x int)) -> num x) 2) 3)",
+                                                                                                                                5,
+                                                                                                                                xae_make_env()
+                                                                                                                            )) of
+                                                                                                                                true ->
+                                                                                                                                    xae_assert_err_msg(
+                                                                                                                                        "t11-alias-int-rejects-f64",
+                                                                                                                                        "(type I int) (def f ((x I)) x) (f 1.5)",
+                                                                                                                                        "Type error: expected int, got f64",
+                                                                                                                                        xae_make_env()
+                                                                                                                                    );
+                                                                                                                                false -> nil
+                                                                                                                            end;
+                                                                                                                        false -> nil
+                                                                                                                    end;
+                                                                                                                false -> nil
+                                                                                                            end;
+                                                                                                        false -> nil
+                                                                                                    end;
+                                                                                                false -> nil
+                                                                                            end;
+                                                                                        false -> nil
+                                                                                    end;
+                                                                                false -> nil
+                                                                            end;
+                                                                        false -> nil
+                                                                    end;
+                                                                false -> nil
+                                                            end;
+                                                        false -> nil
+                                                    end;
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Suite 17 part 3: trait dispatch on `int` / `num` impls under the most-specific-impl rule.
+% !caps: (!io !fs !net !exec !actors !jit !try)
+xae_test_t11_num_trait() ->
+    case al_truthy(xae_assert_run(
+        "t11-impl-int-catches-fixnum-and-bigint",
+        "(trait (Show a) (shw ((x a)) -> str))\n       (impl (Show int) (def shw ((x int)) -> str \"int\"))\n       (impl (Show f64) (def shw ((x f64)) -> str \"f64\"))\n       (list (shw 1) (shw (* 1000000000000 1000000000000)) (shw 1.5))",
+        ["int", "int", "f64"],
+        xae_make_env()
+    )) of
+        true ->
+            case al_truthy(xae_assert_run(
+                "t11-impl-num-catches-every-number",
+                "(trait (Show a) (shw ((x a)) -> str))\n       (impl (Show num) (def shw ((x num)) -> str \"num\"))\n       (list (shw 1) (shw (* 1000000000000 1000000000000)) (shw 1.5))",
+                ["num", "num", "num"],
+                xae_make_env()
+            )) of
+                true ->
+                    case al_truthy(xae_assert_run(
+                        "t11-most-specific-impl-wins",
+                        "(trait (Show a) (shw ((x a)) -> str))\n       (impl (Show num) (def shw ((x num)) -> str \"num\"))\n       (impl (Show int) (def shw ((x int)) -> str \"int\"))\n       (impl (Show i64) (def shw ((x i64)) -> str \"i64\"))\n       (list (shw 1) (shw (* 1000000000000 1000000000000)) (shw 1.5))",
+                        ["i64", "int", "num"],
+                        xae_make_env()
+                    )) of
+                        true ->
+                            case al_truthy(xae_assert_err_msg(
+                                "t11-num-impl-does-not-catch-str",
+                                "(trait (Show a) (shw ((x a)) -> str))\n       (impl (Show num) (def shw ((x num)) -> str \"num\"))\n       (shw \"s\")",
+                                "Type error: type str does not implement trait show (calling trait method shw)",
+                                xae_make_env()
+                            )) of
+                                true ->
+                                    case al_truthy(xae_assert_run(
+                                        "t11-constrained-generic-on-int",
+                                        "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord int) (def cmp ((x int) (y int)) -> i64 (if (< x y) -1 (if (= x y) 0 1))))\n       (def (mx (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))\n       (def wrap ((p int) (q int)) -> int (mx p q))\n       (list (mx 3 9) (equal (mx 3 (* 1000000000000 1000000000000)) (* 1000000000000 1000000000000)) (wrap 4 2))",
+                                        [9, true, 4],
+                                        xae_make_env()
+                                    )) of
+                                        true ->
+                                            case al_truthy(xae_assert_run(
+                                                "t11-constrained-generic-on-num",
+                                                "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord num) (def cmp ((x num) (y num)) -> i64 (if (f64p x) -1 1)))\n       (def (mx (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))\n       (def wrap ((p num) (q num)) -> num (mx p q))\n       (list (wrap 1 2.5) (wrap 3.5 2))",
+                                                [1, 2],
+                                                xae_make_env()
+                                            )) of
+                                                true ->
+                                                    case al_truthy(xae_assert_err_msg(
+                                                        "t11-int-impl-rejects-f64-generic-arg",
+                                                        "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord int) (def cmp ((x int) (y int)) -> i64 0))\n       (def (mx (a Ord)) ((x a)) -> a x)\n       (def wrap ((p any)) (mx p))\n       (wrap 1.5)",
+                                                        "Type error: type f64 does not implement trait ord (required by type parameter a)",
+                                                        xae_make_env()
+                                                    )) of
+                                                        true ->
+                                                            case al_truthy(xae_assert_err_msg(
+                                                                "t11-int-impl-param-rejects-f64-second-arg",
+                                                                "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord int) (def cmp ((x int) (y int)) -> i64 0))\n       (def g ((p any) (q any)) (cmp p q))\n       (g 1 2.5)",
+                                                                "Type error: argument 2 of trait method cmp expects int but got f64",
+                                                                xae_make_env()
+                                                            )) of
+                                                                true ->
+                                                                    case al_truthy(xae_assert_err_msg(
+                                                                        "t11-bigint-into-i64-impl-keeps-overflow-message",
+                                                                        "(trait (Show a) (shw ((x a)) -> str))\n       (impl (Show i64) (def shw ((x i64)) -> str \"i\"))\n       (def g ((v any)) (shw v))\n       (g (* 1000000000000 1000000000000))",
+                                                                        "i64 overflow: value is outside the 61-bit i64 range",
+                                                                        xae_make_env()
+                                                                    )) of
+                                                                        true ->
+                                                                            case al_truthy(xae_assert_run(
+                                                                                "t11-static-join-i64-into-int",
+                                                                                "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord int) (def cmp ((x int) (y int)) -> i64 (if (< x y) -1 1)))\n       (def (mx (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))\n       (def w ((p int)) -> int (mx p 1))\n       (list (w 5) (w -5))",
+                                                                                [5, 1],
+                                                                                xae_make_env()
+                                                                            )) of
+                                                                                true ->
+                                                                                    case al_truthy(xae_assert_err_msg(
+                                                                                        "t11-static-i64-f64-impls-conflict",
+                                                                                        "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 0))\n       (impl (Ord f64) (def cmp ((x f64) (y f64)) -> i64 0))\n       (def (mx (a Ord)) ((x a) (y a)) -> a x)\n       (def main () (mx 1 2.5))",
+                                                                                        "Type error: type parameter a is bound to both i64 and f64 in the same call",
+                                                                                        xae_make_env()
+                                                                                    )) of
+                                                                                        true ->
+                                                                                            case al_truthy(xae_assert_run(
+                                                                                                "t11-static-i64-f64-join-under-num-impl",
+                                                                                                "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord num) (def cmp ((x num) (y num)) -> i64 (if (f64p x) 1 -1)))\n       (def (mx (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))\n       (list (mx 1 2.5) (mx 2.5 1) (cmp 1 2.5) (cmp 2.5 1))",
+                                                                                                [2.5, 2.5, -1, 1],
+                                                                                                xae_make_env()
+                                                                                            )) of
+                                                                                                true ->
+                                                                                                    case al_truthy(xae_assert_err_msg(
+                                                                                                        "t11-static-int-arg-into-i64-impl",
+                                                                                                        "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 0))\n       (def g ((p int)) -> i64 (cmp 1 p))\n       1",
+                                                                                                        "Type error: type int does not implement trait ord (calling trait method cmp)",
+                                                                                                        xae_make_env()
+                                                                                                    )) of
+                                                                                                        true ->
+                                                                                                            xae_assert_run(
+                                                                                                                "t11-int-and-num-publish-impl-names",
+                                                                                                                "(trait (Show a) (shw ((x a)) -> str))\n       (impl (Show int) (def shw ((x int)) -> str \"int\"))\n       (impl (Show num) (def shw ((x num)) -> str \"num\"))\n       (list (__xat_impl_show_int_shw 1) (__xat_impl_show_num_shw 1.5))",
+                                                                                                                ["int", "num"],
+                                                                                                                xae_make_env()
+                                                                                                            );
+                                                                                                        false -> nil
+                                                                                                    end;
+                                                                                                false -> nil
+                                                                                            end;
+                                                                                        false -> nil
+                                                                                    end;
+                                                                                false -> nil
+                                                                            end;
+                                                                        false -> nil
+                                                                    end;
+                                                                false -> nil
+                                                            end;
+                                                        false -> nil
+                                                    end;
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Suite 17 part 4: covariant effect arguments in impl signatures (narrower flows into wider, never the reverse).
+% !caps: (!io !fs !net !exec !actors !jit !try)
+xae_test_t11_cov() ->
+    case al_truthy(xae_assert_run(
+        "t11-cov-return-narrower-effects-accepted",
+        "(struct (Router !e) (h (fn (i64) i64 !e)))\n       (trait (Mk a) (mk ((x a)) -> (Router (!io !fs))))\n       (impl (Mk i64) (def mk ((x i64)) -> (Router !io) (make-router (lambda ((n i64)) -> i64 (+ n x)))))\n       (funcall (router-h (mk 2)) 40)",
+        42,
+        xae_make_env()
+    )) of
+        true ->
+            case al_truthy(xae_assert_run(
+                "t11-cov-pure-flows-anywhere",
+                "(struct (Router !e) (h (fn (i64) i64 !e)))\n       (trait (Mk a) (mk ((x a)) -> (Router !io)))\n       (impl (Mk i64) (def mk ((x i64)) -> (Router !pure) (make-router (lambda ((n i64)) -> i64 n))))\n       (funcall (router-h (mk 1)) 7)",
+                7,
+                xae_make_env()
+            )) of
+                true ->
+                    case al_truthy(xae_assert_err_msg(
+                        "t11-cov-return-wider-effects-rejected",
+                        "(struct (Router !e) (h (fn (i64) i64 !e)))\n       (trait (Mk a) (mk ((x a)) -> (Router !io)))\n       (impl (Mk i64) (def mk ((x i64)) -> (Router (!io !fs)) (make-router (lambda ((n i64)) -> i64 n))))\n       1",
+                        "Impl error: method mk of trait mk for i64 must return (router !io), got (router (!io !fs))",
+                        xae_make_env()
+                    )) of
+                        true ->
+                            case al_truthy(xae_assert_run(
+                                "t11-cov-param-wider-effects-accepted",
+                                "(struct (Router !e) (h (fn (i64) i64 !e)))\n       (trait (Run a) (run ((x a) (r (Router !io))) -> i64))\n       (impl (Run i64) (def run ((x i64) (r (Router (!io !net)))) -> i64 (funcall (router-h r) x)))\n       (run 5 (make-router (lambda ((n i64)) -> i64 (* n 2))))",
+                                10,
+                                xae_make_env()
+                            )) of
+                                true ->
+                                    case al_truthy(xae_assert_err_msg(
+                                        "t11-cov-param-narrower-effects-rejected",
+                                        "(struct (Router !e) (h (fn (i64) i64 !e)))\n       (trait (Run a) (run ((x a) (r (Router (!io !net)))) -> i64))\n       (impl (Run i64) (def run ((x i64) (r (Router !io))) -> i64 1))\n       1",
+                                        "Impl error: parameter r of method run of trait run for i64 must have type (router (!io !net)), got (router !io)",
+                                        xae_make_env()
+                                    )) of
+                                        true ->
+                                            case al_truthy(xae_assert_run(
+                                                "t11-cov-fn-effect-clause",
+                                                "(trait (Mk a) (mk ((x a)) -> (fn (i64) i64 !io)))\n       (impl (Mk i64) (def mk ((x i64)) -> (fn (i64) i64) (lambda ((n i64)) -> i64 (+ n x))))\n       (funcall (mk 1) 2)",
+                                                3,
+                                                xae_make_env()
+                                            )) of
+                                                true ->
+                                                    case al_truthy(xae_assert_err_msg(
+                                                        "t11-cov-fn-effect-clause-reverse-rejected",
+                                                        "(trait (Mk a) (mk ((x a)) -> (fn (i64) i64)))\n       (impl (Mk i64) (def mk ((x i64)) -> (fn (i64) i64 !io) (lambda ((n i64)) -> i64 n)))\n       1",
+                                                        "Impl error: method mk of trait mk for i64 must return (fn (i64) i64), got (fn (i64) i64 !io)",
+                                                        xae_make_env()
+                                                    )) of
+                                                        true ->
+                                                            case al_truthy(xae_assert_err_msg(
+                                                                "t11-cov-impl-extra-effect-rejected",
+                                                                "(trait (Emit a) (emit ((x a)) -> i64 !io))\n       (impl (Emit i64) (def emit ((x i64)) -> i64 (!io !fs) x))\n       1",
+                                                                "Impl error: method emit of trait emit for i64 declares effects that differ from the trait",
+                                                                xae_make_env()
+                                                            )) of
+                                                                true ->
+                                                                    case al_truthy(xae_assert_err_msg(
+                                                                        "t11-cov-pure-arg-into-pure-only-rejected",
+                                                                        "(struct (Router !e) (h (fn (i64) i64 !e)))\n       (trait (Mk a) (mk ((x a)) -> (Router !pure)))\n       (impl (Mk i64) (def mk ((x i64)) -> (Router !io) (make-router (lambda ((n i64)) -> i64 n))))\n       1",
+                                                                        "Impl error: method mk of trait mk for i64 must return (router !pure), got (router !io)",
+                                                                        xae_make_env()
+                                                                    )) of
+                                                                        true ->
+                                                                            case al_truthy(xae_assert_err_msg(
+                                                                                "t11-cov-impl-effect-subset-still-rejected",
+                                                                                "(trait (Emit a) (emit ((x a)) -> i64 (!io !fs)))\n       (impl (Emit i64) (def emit ((x i64)) -> i64 !fs (+ x 1)))\n       1",
+                                                                                "Impl error: method emit of trait emit for i64 declares effects that differ from the trait",
+                                                                                xae_make_env()
+                                                                            )) of
+                                                                                true ->
+                                                                                    case al_truthy(xae_assert_err_msg(
+                                                                                        "t11-cov-impl-dropped-effect-still-rejected",
+                                                                                        "(trait (Emit a) (emit ((x a)) -> i64 !io))\n       (impl (Emit i64) (def emit ((x i64)) -> i64 x))\n       1",
+                                                                                        "Impl error: method emit of trait emit for i64 declares effects that differ from the trait",
+                                                                                        xae_make_env()
+                                                                                    )) of
+                                                                                        true ->
+                                                                                            begin
+                                                                                                Sm = al_put(al_put(al_put(#{}, xae_evar_key("router"), [co]), xae_evar_key("box"), [inv, co]), xae_evar_key("sink"), [inv]),
+                                                                                                case al_truthy(xae_assert_ok(
+                                                                                                    "t11-cov-flows-helper",
+                                                                                                    [
+                                                                                                        xae_ty_flows_p([router, '!io'], [router, ['!io', '!fs']], Sm),
+                                                                                                        xae_ty_flows_p([router, ['!io', '!fs']], [router, '!io'], Sm),
+                                                                                                        xae_ty_flows_p([router, '!pure'], [router, '!io'], Sm),
+                                                                                                        xae_ty_flows_p([list, [router, '!pure']], [list, [router, '!io']], Sm),
+                                                                                                        xae_ty_flows_p([box, i64, '!io'], [box, i64, ['!io', '!fs']], Sm),
+                                                                                                        xae_ty_flows_p([box, i64, '!io'], [box, int, '!io'], Sm),
+                                                                                                        xae_ty_flows_p(
+                                                                                                            [fn, [[router, ['!io', '!fs']]], [router, '!pure']],
+                                                                                                            [fn, [[router, '!io']], [router, '!io']],
+                                                                                                            Sm
+                                                                                                        ),
+                                                                                                        xae_ty_flows_p([fn, [[router, '!io']], i64], [fn, [[router, ['!io', '!fs']]], i64], Sm),
+                                                                                                        xae_ty_flows_p([sink, '!pure'], [sink, '!io'], Sm),
+                                                                                                        xae_ty_flows_p([sink, ['!fs', '!io']], [sink, ['!io', '!fs']], Sm),
+                                                                                                        xae_ty_flows_p([undeclared, '!pure'], [undeclared, '!io'], Sm)
+                                                                                                    ],
+                                                                                                    [true, nil, true, nil, true, nil, true, nil, nil, true, nil]
+                                                                                                )) of
+                                                                                                    true ->
+                                                                                                        xae_assert_ok(
+                                                                                                            "t11-cov-join-unions-effects",
+                                                                                                            [
+                                                                                                                string:lowercase(xae_format_sexp(xae_ty_join([router, '!io'], [router, '!fs'], Sm))),
+                                                                                                                string:lowercase(xae_format_sexp(xae_ty_join([router, '!pure'], [router, '!io'], Sm))),
+                                                                                                                string:lowercase(xae_format_sexp(xae_ty_join([box, i64, ['!io', '!fs']], [box, i64, '!net'], Sm))),
+                                                                                                                xae_ty_join([router, '!io'], [other, '!io'], Sm),
+                                                                                                                xae_ty_join([box, i64, '!io'], [box, str, '!io'], Sm),
+                                                                                                                xae_ty_join([list, [router, '!io']], [list, [router, '!fs']], Sm),
+                                                                                                                xae_ty_join([sink, '!io'], [sink, '!fs'], Sm),
+                                                                                                                string:lowercase(xae_format_sexp(xae_ty_join([sink, ['!io', '!fs']], [sink, ['!fs', '!io']], Sm)))
+                                                                                                            ],
+                                                                                                            [
+                                                                                                                "(router (!io !fs))",
+                                                                                                                "(router !io)",
+                                                                                                                "(box i64 (!io !fs !net))",
+                                                                                                                'xae-no-join',
+                                                                                                                'xae-no-join',
+                                                                                                                'xae-no-join',
+                                                                                                                'xae-no-join',
+                                                                                                                "(sink (!io !fs))"
+                                                                                                            ]
+                                                                                                        );
+                                                                                                    false -> nil
+                                                                                                end
+                                                                                            end;
+                                                                                        false -> nil
+                                                                                    end;
+                                                                                false -> nil
+                                                                            end;
+                                                                        false -> nil
+                                                                    end;
+                                                                false -> nil
+                                                            end;
+                                                        false -> nil
+                                                    end;
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Suite 17 part 5: supertraits (validation, cycles, required supertrait impls and transitive constraint grants).
+% !caps: (!io !fs !net !exec !actors !jit !try)
+xae_test_t11_super() ->
+    case al_truthy(xae_assert_run(
+        "t11-super-transitive-grant",
+        "(trait (Eq a) (eqv ((x a) (y a)) -> bool))\n       (trait (Show a) (shw ((x a)) -> str))\n       (trait (Ord a) :super ((Eq a) (Show a)) (cmp ((x a) (y a)) -> i64))\n       (trait (Rank a) :super (Ord a) (rank ((x a)) -> i64))\n       (impl (Eq i64) (def eqv ((x i64) (y i64)) -> bool (= x y)))\n       (impl (Show i64) (def shw ((x i64)) -> str (str x)))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (if (< x y) -1 (if (= x y) 0 1))))\n       (impl (Rank i64) (def rank ((x i64)) -> i64 x))\n       (def (desc (a Rank)) ((x a) (y a)) -> str\n         (cat (if (eqv x y) \"eq\" \"ne\") \":\" (shw x) \":\" (str (cmp x y)) \":\" (str (rank y))))\n       (list (desc 1 1) (desc 1 2))",
+        ["eq:1:0:1", "ne:1:-1:2"],
+        xae_make_env()
+    )) of
+        true ->
+            case al_truthy(xae_assert_run(
+                "t11-super-declared-after-use",
+                "(trait (Ord a) :super (Eq a) (cmp ((x a) (y a)) -> i64))\n       (trait (Eq a) (eqv ((x a) (y a)) -> bool))\n       (impl (Eq str) (def eqv ((x str) (y str)) -> bool (equal x y)))\n       (impl (Ord str) (def cmp ((x str) (y str)) -> i64 (if (equal x y) 0 1)))\n       (def (same (a Ord)) ((x a) (y a)) -> bool (eqv x y))\n       (list (same \"a\" \"a\") (same \"a\" \"b\"))",
+                [true, nil],
+                xae_make_env()
+            )) of
+                true ->
+                    case al_truthy(xae_assert_err_msg(
+                        "t11-super-grant-excludes-unrelated-trait",
+                        "(trait (Eq a) (eqv ((x a) (y a)) -> bool))\n       (trait (Hash a) (hsh ((x a)) -> i64))\n       (trait (Ord a) :super (Eq a) (cmp ((x a) (y a)) -> i64))\n       (def (f (a Ord)) ((x a)) -> i64 (hsh x))\n       1",
+                        "Type error: type parameter a lacks required trait constraint hash",
+                        xae_make_env()
+                    )) of
+                        true ->
+                            case al_truthy(xae_assert_err_msg(
+                                "t11-super-unknown",
+                                "(trait (Ord a) :super (Nope a) (cmp ((x a) (y a)) -> i64)) 1",
+                                "Trait error: unknown supertrait nope of trait ord",
+                                xae_make_env()
+                            )) of
+                                true ->
+                                    case al_truthy(xae_assert_err_msg(
+                                        "t11-super-cycle-two",
+                                        "(trait (A x) :super (B x) (fa ((v x)) -> i64))\n       (trait (B x) :super (A x) (fb ((v x)) -> i64))\n       1",
+                                        "Trait error: supertrait cycle: a -> b -> a",
+                                        xae_make_env()
+                                    )) of
+                                        true ->
+                                            case al_truthy(xae_assert_err_msg(
+                                                "t11-super-cycle-three",
+                                                "(trait (A x) :super (B x) (fa ((v x)) -> i64))\n       (trait (B x) :super (C x) (fb ((v x)) -> i64))\n       (trait (C x) :super (A x) (fc ((v x)) -> i64))\n       1",
+                                                "Trait error: supertrait cycle: a -> b -> c -> a",
+                                                xae_make_env()
+                                            )) of
+                                                true ->
+                                                    case al_truthy(xae_assert_err_msg(
+                                                        "t11-super-cycle-self",
+                                                        "(trait (A x) :super (A x) (fa ((v x)) -> i64)) 1",
+                                                        "Trait error: supertrait cycle: a -> a",
+                                                        xae_make_env()
+                                                    )) of
+                                                        true ->
+                                                            case al_truthy(xae_assert_err_msg(
+                                                                "t11-super-cycle-behind-chain",
+                                                                "(trait (Top x) :super (A x) (ft ((v x)) -> i64))\n       (trait (A x) :super (B x) (fa ((v x)) -> i64))\n       (trait (B x) :super (A x) (fb ((v x)) -> i64))\n       1",
+                                                                "Trait error: supertrait cycle: a -> b -> a",
+                                                                xae_make_env()
+                                                            )) of
+                                                                true ->
+                                                                    case al_truthy(xae_assert_err_msg(
+                                                                        "t11-super-impl-required",
+                                                                        "(struct Pt (x i64))\n       (trait (Eq a) (eqv ((x a) (y a)) -> bool))\n       (trait (Ord a) :super (Eq a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord Pt) (def cmp ((x Pt) (y Pt)) -> i64 0))\n       1",
+                                                                        "Impl error: impl of trait ord for pt requires an impl of supertrait eq for pt",
+                                                                        xae_make_env()
+                                                                    )) of
+                                                                        true ->
+                                                                            case al_truthy(xae_assert_run(
+                                                                                "t11-super-impl-satisfied-by-wider-numeric-impl",
+                                                                                "(trait (Eq a) (eqv ((x a) (y a)) -> bool))\n       (trait (Ord a) :super (Eq a) (cmp ((x a) (y a)) -> i64))\n       (impl (Eq num) (def eqv ((x num) (y num)) -> bool (= x y)))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (if (< x y) -1 1)))\n       (list (cmp 1 2) (eqv 2 2))",
+                                                                                [-1, true],
+                                                                                xae_make_env()
+                                                                            )) of
+                                                                                true ->
+                                                                                    case al_truthy(xae_assert_err_msg(
+                                                                                        "t11-super-wrong-type-parameter",
+                                                                                        "(trait (Eq a) (eqv ((x a) (y a)) -> bool))\n       (trait (Ord a) :super (Eq b) (cmp ((x a) (y a)) -> i64))\n       1",
+                                                                                        "Trait error: supertrait eq of trait ord must be applied to type parameter a",
+                                                                                        xae_make_env()
+                                                                                    )) of
+                                                                                        true ->
+                                                                                            case al_truthy(xae_assert_err_msg(
+                                                                                                "t11-super-duplicate",
+                                                                                                "(trait (Eq a) (eqv ((x a) (y a)) -> bool))\n       (trait (Ord a) :super ((Eq a) (Eq a)) (cmp ((x a) (y a)) -> i64))\n       1",
+                                                                                                "Trait error: duplicate supertrait eq in trait ord",
+                                                                                                xae_make_env()
+                                                                                            )) of
+                                                                                                true ->
+                                                                                                    xae_assert_run(
+                                                                                                        "t11-super-only-marker-trait",
+                                                                                                        "(trait (Eq a) (eqv ((x a) (y a)) -> bool))\n       (trait (Show a) (shw ((x a)) -> str))\n       (trait (Both a) :super ((Eq a) (Show a)))\n       (impl (Eq i64) (def eqv ((x i64) (y i64)) -> bool (= x y)))\n       (impl (Show i64) (def shw ((x i64)) -> str (str x)))\n       (impl (Both i64))\n       (def (f (a Both)) ((x a)) -> str (if (eqv x x) (shw x) \"?\"))\n       (f 9)",
+                                                                                                        "9",
+                                                                                                        xae_make_env()
+                                                                                                    );
+                                                                                                false -> nil
+                                                                                            end;
+                                                                                        false -> nil
+                                                                                    end;
+                                                                                false -> nil
+                                                                            end;
+                                                                        false -> nil
+                                                                    end;
+                                                                false -> nil
+                                                            end;
+                                                        false -> nil
+                                                    end;
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Suite 17 part 6: default methods (inherited, overridden, calling own and supertrait methods, and their checks).
+% !caps: (!io !fs !net !exec !actors !jit !try)
+xae_test_t11_dflt() ->
+    case al_truthy(xae_assert_run(
+        "t11-default-inherited-and-overridden",
+        "(trait (Eq a)\n         (eqv ((x a) (y a)) -> bool)\n         (def neqv ((x a) (y a)) -> bool (not (eqv x y))))\n       (impl (Eq i64) (def eqv ((x i64) (y i64)) -> bool (= x y)))\n       (impl (Eq str)\n         (def eqv ((x str) (y str)) -> bool (equal x y))\n         (def neqv ((x str) (y str)) -> bool t))\n       (list (neqv 1 1) (neqv 1 2) (neqv \"a\" \"a\") (__xat_impl_eq_i64_neqv 3 4))",
+        [nil, true, true, true],
+        xae_make_env()
+    )) of
+        true ->
+            case al_truthy(xae_assert_run(
+                "t11-default-calls-supertrait-method",
+                "(trait (Show a) (shw ((x a)) -> str))\n       (trait (Pretty a) :super (Show a)\n         (def pretty ((x a)) -> str (cat \"<\" (shw x) \">\"))\n         (def twice ((x a)) -> str (cat (pretty x) (pretty x))))\n       (impl (Show i64) (def shw ((x i64)) -> str (str x)))\n       (impl (Pretty i64))\n       (impl (Show sym) (def shw ((x sym)) -> str (str x)))\n       (impl (Pretty sym) (def pretty ((x sym)) -> str \"S\"))\n       (list (pretty 5) (twice 6) (twice 'q))",
+                ["<5>", "<6><6>", "SS"],
+                xae_make_env()
+            )) of
+                true ->
+                    case al_truthy(xae_assert_run(
+                        "t11-default-in-constrained-generic",
+                        "(trait (Eq a) (eqv ((x a) (y a)) -> bool) (def neqv ((x a) (y a)) -> bool (not (eqv x y))))\n       (impl (Eq i64) (def eqv ((x i64) (y i64)) -> bool (= x y)))\n       (def (diff (a Eq)) ((x a) (y a)) -> bool (neqv x y))\n       (list (diff 1 2) (diff 3 3))",
+                        [true, nil],
+                        xae_make_env()
+                    )) of
+                        true ->
+                            case al_truthy(xae_assert_err_msg(
+                                "t11-default-unrelated-trait-call-rejected",
+                                "(trait (Hash a) (hsh ((x a)) -> i64))\n       (trait (Eq a) (eqv ((x a) (y a)) -> bool) (def h2 ((x a)) -> i64 (hsh x)))\n       1",
+                                "Type error: type parameter a lacks required trait constraint hash",
+                                xae_make_env()
+                            )) of
+                                true ->
+                                    case al_truthy(xae_assert_err_msg(
+                                        "t11-default-needs-body",
+                                        "(trait (Eq a) (eqv ((x a) (y a)) -> bool) (def neqv ((x a) (y a)) -> bool)) 1",
+                                        "Trait error: default method neqv of trait eq has no body",
+                                        xae_make_env()
+                                    )) of
+                                        true ->
+                                            case al_truthy(xae_assert_err_msg(
+                                                "t11-default-needs-return-type",
+                                                "(trait (Eq a) (def neqv ((x a) (y a)) t)) 1",
+                                                "Trait error: method neqv of trait eq must declare a return type",
+                                                xae_make_env()
+                                            )) of
+                                                true ->
+                                                    case al_truthy(xae_assert_err_msg(
+                                                        "t11-default-needs-self-param",
+                                                        "(trait (Eq a) (def neqv ((x i64)) -> bool t)) 1",
+                                                        "Trait error: method neqv of trait eq must take a parameter of type a",
+                                                        xae_make_env()
+                                                    )) of
+                                                        true ->
+                                                            case al_truthy(xae_assert_err_msg(
+                                                                "t11-default-duplicate-name",
+                                                                "(trait (Eq a) (eqv ((x a) (y a)) -> bool) (def eqv ((x a) (y a)) -> bool t)) 1",
+                                                                "Trait error: duplicate method eqv in trait eq",
+                                                                xae_make_env()
+                                                            )) of
+                                                                true ->
+                                                                    case al_truthy(xae_assert_err_msg(
+                                                                        "t11-default-return-guard",
+                                                                        "(trait (Show a) (def shw ((x a)) -> str 5))\n       (impl (Show i64))\n       (shw 1)",
+                                                                        "Runtime type error",
+                                                                        xae_make_env()
+                                                                    )) of
+                                                                        true ->
+                                                                            case al_truthy(xae_assert_err_msg(
+                                                                                "t11-non-default-still-required",
+                                                                                "(trait (Eq a) (eqv ((x a) (y a)) -> bool) (def neqv ((x a) (y a)) -> bool (not (eqv x y))))\n       (impl (Eq i64) (def neqv ((x i64) (y i64)) -> bool t))\n       1",
+                                                                                "Impl error: impl of trait eq for i64 is missing method eqv",
+                                                                                xae_make_env()
+                                                                            )) of
+                                                                                true ->
+                                                                                    case al_truthy(xae_assert_err_msg(
+                                                                                        "t11-empty-impl-needs-all-defaults",
+                                                                                        "(trait (Eq a) (eqv ((x a) (y a)) -> bool) (def neqv ((x a) (y a)) -> bool t))\n       (impl (Eq i64))\n       1",
+                                                                                        "Impl error: impl of trait eq for i64 defines no methods",
+                                                                                        xae_make_env()
+                                                                                    )) of
+                                                                                        true ->
+                                                                                            xae_assert_run(
+                                                                                                "t11-default-in-module-trait",
+                                                                                                "(module Cmp\n         (export Eq eqv neqv)\n         (trait (Eq a) (eqv ((x a) (y a)) -> bool) (def neqv ((x a) (y a)) -> bool (not (eqv x y)))))\n       (import Cmp)\n       (impl (Cmp/Eq i64) (def eqv ((x i64) (y i64)) -> bool (= x y)))\n       (list (Cmp/neqv 1 2) (Cmp/eqv 1 1))",
+                                                                                                [true, true],
+                                                                                                xae_make_env()
+                                                                                            );
+                                                                                        false -> nil
+                                                                                    end;
+                                                                                false -> nil
+                                                                            end;
+                                                                        false -> nil
+                                                                    end;
+                                                                false -> nil
+                                                            end;
+                                                        false -> nil
+                                                    end;
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Suite 17 part 7: parameterized impls (recursive element dispatch, element constraints, empty containers,
+%% coherence and target validation), run as two halves in sequence.
+% !caps: (!io !fs !net !exec !actors !jit !try)
+xae_test_t11_par() ->
+    case al_truthy(xae_test_t11_par_dispatch()) of
+        true ->
+            xae_test_t11_par_coherence();
+        false -> nil
+    end.
+
+%% First half of suite 17 part 7: recursive element dispatch over lists, pairs, vectors, generic structs and
+%% ADTs, plus the missing-element-impl constraint errors each of those shapes reports.
+% !caps: (!io !fs !net !exec !actors !jit !try)
+xae_test_t11_par_dispatch() ->
+    case al_truthy(xae_assert_run(
+        "t11-par-list-recursive-dispatch",
+        "(struct Pt (x i64))\n       (trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord Pt) (def cmp ((p Pt) (q Pt)) -> i64 (if (< (pt-x p) (pt-x q)) -1 (if (= (pt-x p) (pt-x q)) 0 1))))\n       (impl ((a Ord)) (Ord (list a))\n         (def cmp ((xs (list a)) (ys (list a))) -> i64\n           (cond\n             ((null xs) (if (null ys) 0 -1))\n             ((null ys) 1)\n             (t (let ((c (cmp (car xs) (car ys)))) (if (= c 0) (cmp (cdr xs) (cdr ys)) c))))))\n       (list (cmp (list (make-pt 1) (make-pt 2)) (list (make-pt 1) (make-pt 3)))\n             (cmp (list (make-pt 4)) (list (make-pt 4)))\n             (cmp (list (list (make-pt 2))) (list (list (make-pt 1))))\n             (cmp nil nil)\n             (cmp nil (list (make-pt 1))))",
+        [-1, 0, 1, 0, -1],
+        xae_make_env()
+    )) of
+        true ->
+            case al_truthy(xae_assert_err_msg(
+                "t11-par-list-missing-element-impl",
+                "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 0))\n       (impl ((a Ord)) (Ord (list a)) (def cmp ((xs (list a)) (ys (list a))) -> i64 0))\n       (cmp (list \"s\") (list \"t\"))",
+                "Type error: type str does not implement trait ord (required by type parameter a of impl ord for list)",
+                xae_make_env()
+            )) of
+                true ->
+                    case al_truthy(xae_assert_err_msg(
+                        "t11-par-list-missing-impl-in-second-arg",
+                        "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 0))\n       (impl ((a Ord)) (Ord (list a)) (def cmp ((xs (list a)) (ys (list a))) -> i64 0))\n       (cmp (list 1) (list 'k))",
+                        "Type error: type sym does not implement trait ord (required by type parameter a of impl ord for list)",
+                        xae_make_env()
+                    )) of
+                        true ->
+                            case al_truthy(xae_assert_run(
+                                "t11-par-empty-list-vacuous",
+                                "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl ((a Ord)) (Ord (list a)) (def cmp ((xs (list a)) (ys (list a))) -> i64 (len xs)))\n       (cmp nil nil)",
+                                0,
+                                xae_make_env()
+                            )) of
+                                true ->
+                                    case al_truthy(xae_assert_run(
+                                        "t11-par-pair-and-vec",
+                                        "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (if (< x y) -1 (if (= x y) 0 1))))\n       (impl (Ord str) (def cmp ((x str) (y str)) -> i64 (if (equal x y) 0 1)))\n       (impl ((a Ord) (b Ord)) (Ord (pair a b))\n         (def cmp ((p (pair a b)) (q (pair a b))) -> i64\n           (let ((c (cmp (car p) (car q)))) (if (= c 0) (cmp (cdr p) (cdr q)) c))))\n       (impl ((a Ord)) (Ord (vec a))\n         (def cmp ((v (vec a)) (w (vec a))) -> i64 (if (= (len v) 0) 0 (cmp (at v 0) (at w 0)))))\n       (list (cmp (cons 1 \"x\") (cons 1 \"x\")) (cmp (cons 1 2) (cons 1 3)) (cmp (vec 5) (vec 4)) (cmp (vec) (vec)))",
+                                        [0, -1, 1, 0],
+                                        xae_make_env()
+                                    )) of
+                                        true ->
+                                            case al_truthy(xae_assert_run(
+                                                "t11-par-list-vs-pair-vs-bool",
+                                                "(trait (Kind a) (kind ((x a)) -> str))\n       (impl (Kind bool) (def kind ((x bool)) -> str \"bool\"))\n       (impl ((a Kind)) (Kind (list a)) (def kind ((x (list a))) -> str \"list\"))\n       (impl ((a Kind) (b Kind)) (Kind (pair a b)) (def kind ((x (pair a b))) -> str \"pair\"))\n       (list (kind nil) (kind t) (kind (list t nil)) (kind (cons t t)) (kind (cons t (cons t t))))",
+                                                ["bool", "bool", "list", "pair", "list"],
+                                                xae_make_env()
+                                            )) of
+                                                true ->
+                                                    case al_truthy(xae_assert_err_msg(
+                                                        "t11-par-pair-missing-second-impl",
+                                                        "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 0))\n       (impl ((a Ord) (b Ord)) (Ord (pair a b)) (def cmp ((p (pair a b)) (q (pair a b))) -> i64 0))\n       (cmp (cons 1 'k) (cons 1 'k))",
+                                                        "Type error: type sym does not implement trait ord (required by type parameter b of impl ord for pair)",
+                                                        xae_make_env()
+                                                    )) of
+                                                        true ->
+                                                            case al_truthy(xae_assert_run(
+                                                                "t11-par-generic-struct-and-adt",
+                                                                "(struct (Box a) (v a))\n       (data (Opt a) (Some (v a)) (None))\n       (trait (Show a) (shw ((x a)) -> str))\n       (impl (Show i64) (def shw ((x i64)) -> str (str x)))\n       (impl ((a Show)) (Show (Box a)) (def shw ((b (Box a))) -> str (cat \"[\" (shw (box-v b)) \"]\")))\n       (impl ((a Show)) (Show (Opt a))\n         (def shw ((o (Opt a))) -> str (if (some-p o) (cat \"Some \" (shw (some-v o))) \"None\")))\n       (list (shw (make-box (make-box 7))) (shw (Some (make-box 2))) (shw (None)) (__xat_impl_show_box_shw (make-box 1)))",
+                                                                ["[[7]]", "Some [2]", "None", "[1]"],
+                                                                xae_make_env()
+                                                            )) of
+                                                                true ->
+                                                                    case al_truthy(xae_assert_err_msg(
+                                                                        "t11-par-generic-struct-missing-impl",
+                                                                        "(struct (Box a) (v a))\n       (trait (Show a) (shw ((x a)) -> str))\n       (impl ((a Show)) (Show (Box a)) (def shw ((b (Box a))) -> str \"box\"))\n       (shw (make-box \"s\"))",
+                                                                        "Type error: type str does not implement trait show (required by type parameter a of impl show for box)",
+                                                                        xae_make_env()
+                                                                    )) of
+                                                                        true ->
+                                                                            xae_assert_err_msg(
+                                                                                "t11-par-adt-missing-impl",
+                                                                                "(data (Opt a) (Some (v a)) (None))\n       (trait (Show a) (shw ((x a)) -> str))\n       (impl ((a Show)) (Show (Opt a)) (def shw ((o (Opt a))) -> str \"o\"))\n       (list (shw (None)) (shw (Some 1.5)))",
+                                                                                "Type error: type f64 does not implement trait show (required by type parameter a of impl show for opt)",
+                                                                                xae_make_env()
+                                                                            );
+                                                                        false -> nil
+                                                                    end;
+                                                                false -> nil
+                                                            end;
+                                                        false -> nil
+                                                    end;
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Second half of suite 17 part 7: impl coherence (duplicate and overlapping impls), target-type validation,
+%% constraint and type-parameter well-formedness, supertrait requirements, trait defaults and module impls.
+% !caps: (!io !fs !net !exec !actors !jit !try)
+xae_test_t11_par_coherence() ->
+    case al_truthy(xae_assert_err_msg(
+        "t11-par-overlap-rejected",
+        "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl ((a Ord)) (Ord (list a)) (def cmp ((xs (list a)) (ys (list a))) -> i64 0))\n       (impl ((b Ord)) (Ord (list b)) (def cmp ((xs (list b)) (ys (list b))) -> i64 1))\n       1",
+        "Impl error: duplicate impl of trait ord for list",
+        xae_make_env()
+    )) of
+        true ->
+            case al_truthy(xae_assert_err_msg(
+                "t11-par-overlaps-plain-generic-impl",
+                "(struct (Box a) (v a))\n       (trait (Show a) (shw ((x a)) -> str))\n       (impl ((a Show)) (Show (Box a)) (def shw ((b (Box a))) -> str \"par\"))\n       (impl (Show Box) (def shw ((b Box)) -> str \"plain\"))\n       1",
+                "Impl error: duplicate impl of trait show for box",
+                xae_make_env()
+            )) of
+                true ->
+                    case al_truthy(xae_assert_err_msg(
+                        "t11-par-target-arity",
+                        "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl ((a Ord)) (Ord (pair a)) (def cmp ((p (pair a)) (q (pair a))) -> i64 0))\n       1",
+                        "Impl error: target type (pair a) of impl ord expects 2 type arguments",
+                        xae_make_env()
+                    )) of
+                        true ->
+                            case al_truthy(xae_assert_err_msg(
+                                "t11-par-target-arg-not-a-parameter",
+                                "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl ((a Ord)) (Ord (list i64)) (def cmp ((p (list i64)) (q (list i64))) -> i64 0))\n       1",
+                                "Impl error: type argument i64 of the target of impl ord for list must be a distinct type parameter of the impl",
+                                xae_make_env()
+                            )) of
+                                true ->
+                                    case al_truthy(xae_assert_err_msg(
+                                        "t11-par-unknown-constraint-trait",
+                                        "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl ((a Nope)) (Ord (list a)) (def cmp ((p (list a)) (q (list a))) -> i64 0))\n       1",
+                                        "Impl error: unknown trait nope in constraint on type parameter a of impl ord for list",
+                                        xae_make_env()
+                                    )) of
+                                        true ->
+                                            case al_truthy(xae_assert_err_msg(
+                                                "t11-par-unknown-constructor",
+                                                "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl ((a Ord)) (Ord (Nope a)) (def cmp ((p (Nope a)) (q (Nope a))) -> i64 0))\n       1",
+                                                "Impl error: invalid target type (nope a) for trait ord",
+                                                xae_make_env()
+                                            )) of
+                                                true ->
+                                                    case al_truthy(xae_assert_err_msg(
+                                                        "t11-par-unused-type-parameter",
+                                                        "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl ((a Ord) (b Ord)) (Ord (list a)) (def cmp ((p (list a)) (q (list a))) -> i64 0))\n       1",
+                                                        "Impl error: type parameter b of impl ord for list does not appear in its target type",
+                                                        xae_make_env()
+                                                    )) of
+                                                        true ->
+                                                            case al_truthy(xae_assert_err_msg(
+                                                                "t11-par-super-impl-required",
+                                                                "(trait (Eq a) (eqv ((x a) (y a)) -> bool))\n       (trait (Ord a) :super (Eq a) (cmp ((x a) (y a)) -> i64))\n       (impl ((a Ord)) (Ord (list a)) (def cmp ((p (list a)) (q (list a))) -> i64 0))\n       1",
+                                                                "Impl error: impl of trait ord for list requires an impl of supertrait eq for list",
+                                                                xae_make_env()
+                                                            )) of
+                                                                true ->
+                                                                    case al_truthy(xae_assert_run(
+                                                                        "t11-par-generic-and-defaults",
+                                                                        "(trait (Show a) (shw ((x a)) -> str) (def shw2 ((x a)) -> str (cat (shw x) (shw x))))\n       (impl (Show i64) (def shw ((x i64)) -> str (str x)))\n       (impl ((a Show)) (Show (list a))\n         (def shw ((xs (list a))) -> str (if (null xs) \"\" (cat (shw (car xs)) \",\" (shw (cdr xs))))))\n       (def (both (a Show)) ((x a)) -> str (shw2 x))\n       (list (shw (list 1 2)) (both (list 3)) (both 4) (__xat_impl_show_list_shw2 (list 5)))",
+                                                                        ["1,2,", "3,3,", "44", "5,5,"],
+                                                                        xae_make_env()
+                                                                    )) of
+                                                                        true ->
+                                                                            case al_truthy(xae_assert_err_msg(
+                                                                                "t11-par-generic-arg-constraint",
+                                                                                "(trait (Show a) (shw ((x a)) -> str))\n       (impl (Show i64) (def shw ((x i64)) -> str (str x)))\n       (impl ((a Show)) (Show (list a)) (def shw ((xs (list a))) -> str \"l\"))\n       (def (f (a Show)) ((x a)) -> str (shw x))\n       (def g ((v any)) (f v))\n       (g (list \"s\" 1))",
+                                                                                "Type error: type str does not implement trait show (required by type parameter a of impl show for list)",
+                                                                                xae_make_env()
+                                                                            )) of
+                                                                                true ->
+                                                                                    xae_assert_run(
+                                                                                        "t11-par-impl-in-module",
+                                                                                        "(module Sh\n         (export Show shw)\n         (trait (Show a) (shw ((x a)) -> str))\n         (impl (Show i64) (def shw ((x i64)) -> str (str x)))\n         (impl ((a Show)) (Show (list a))\n           (def shw ((xs (list a))) -> str (if (null xs) \".\" (cat (shw (car xs)) (shw (cdr xs)))))))\n       (import Sh)\n       (Sh/shw (list 1 2))",
+                                                                                        "12.",
+                                                                                        xae_make_env()
+                                                                                    );
+                                                                                false -> nil
+                                                                            end;
+                                                                        false -> nil
+                                                                    end;
+                                                                false -> nil
+                                                            end;
+                                                        false -> nil
+                                                    end;
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Suite 17 part 8: regression cases for the Wave-T11 adversarial review (reserved type names, effect-parameter
+%% variance, order-independent supertrait audit and dispatch, element-constraint shapes and cost, impl type
+%% scopes), run as two halves in sequence.
+% !caps: (!io !fs !net !exec !actors !jit !try)
+xae_test_t11_review() ->
+    case al_truthy(xae_test_t11_review_names_eff()) of
+        true ->
+            xae_test_t11_review_constraints();
+        false -> nil
+    end.
+
+%% First half of suite 17 part 8: user declarations shadowing the `num`/`number` builtins, rejected type
+%% parameter names, effect-parameter variance, and the order-independent supertrait audit and dispatch.
+% !caps: (!io !fs !net !exec !actors !jit !try)
+xae_test_t11_review_names_eff() ->
+    case al_truthy(xae_assert_run(
+        "t11-h1-struct-num-shadows-builtin",
+        "(struct Num (a i64)) (def f ((x Num)) -> i64 (num-a x)) (f (make-num 5))",
+        5,
+        xae_make_env()
+    )) of
+        true ->
+            case al_truthy(xae_assert_run(
+                "t11-h1-data-number-shadows-builtin",
+                "(data Number (Lit (v i64))) (def f ((x Number)) -> i64 (match x ((Lit v) v))) (f (Lit 7))",
+                7,
+                xae_make_env()
+            )) of
+                true ->
+                    case al_truthy(xae_assert_run(
+                        "t11-h1-generic-struct-num-shadows-builtin",
+                        "(struct (Num a) (v a)) (def f ((x (Num i64))) -> i64 (num-v x)) (f (make-num 4))",
+                        4,
+                        xae_make_env()
+                    )) of
+                        true ->
+                            case al_truthy(xae_assert_run(
+                                "t11-h1-trait-num-shadows-builtin",
+                                "(trait (Num a) (f ((x a)) -> i64)) (impl (Num i64) (def f ((x i64)) -> i64 x)) (f 3)",
+                                3,
+                                xae_make_env()
+                            )) of
+                                true ->
+                                    case al_truthy(xae_assert_run(
+                                        "t11-h1-undeclared-num-stays-builtin",
+                                        "(def g ((x num)) -> num x) (list (g 1) (g 2.5))",
+                                        [1, 2.5],
+                                        xae_make_env()
+                                    )) of
+                                        true ->
+                                            case al_truthy(xae_assert_err_msg(
+                                                "t11-h3-trait-tyvar-num-rejected",
+                                                "(trait (Ord num) (f ((x num)) -> i64)) 1",
+                                                "Trait error: invalid type parameter num in trait ord",
+                                                xae_make_env()
+                                            )) of
+                                                true ->
+                                                    case al_truthy(xae_assert_err_msg(
+                                                        "t11-h3-trait-tyvar-number-rejected",
+                                                        "(trait (Ord number) (f ((x number)) -> i64)) 1",
+                                                        "Trait error: invalid type parameter number in trait ord",
+                                                        xae_make_env()
+                                                    )) of
+                                                        true ->
+                                                            case al_truthy(xae_assert_err_msg(
+                                                                "t11-h3-generic-tparam-num-rejected",
+                                                                "(def (pick (num Show)) ((x num)) -> i64 1) 1",
+                                                                "Type error: invalid type parameter num in pick",
+                                                                xae_make_env()
+                                                            )) of
+                                                                true ->
+                                                                    case al_truthy(xae_assert_err_msg(
+                                                                        "t11-h3-param-impl-tparam-num-rejected",
+                                                                        "(trait (Show a) (shw ((x a)) -> str))\n       (impl ((num Show)) (Show (list num)) (def shw ((x (list num))) -> str \"k\")) 1",
+                                                                        "Type error: invalid type parameter num in impl show",
+                                                                        xae_make_env()
+                                                                    )) of
+                                                                        true ->
+                                                                            case al_truthy(xae_assert_run(
+                                                                                "t11-h1-module-struct-num-kept",
+                                                                                "(module M (export Num make-num num-val mk) (struct Num (val i64)) (def mk ((x i64)) -> Num (make-num x)))\n       (import M)\n       (M/num-val (M/mk 3))",
+                                                                                3,
+                                                                                xae_make_env()
+                                                                            )) of
+                                                                                true ->
+                                                                                    case al_truthy(xae_assert_run("t11-h1-older-shadowing-unchanged", "(struct int (val i64)) 7", 7, xae_make_env())) of
+                                                                                        true ->
+                                                                                            case al_truthy(xae_assert_run(
+                                                                                                "t11-h2-positive-only-widening-accepted",
+                                                                                                "(struct (Src !e) (h (fn (i64) i64 !e)) (k (list (fn () i64 !e))))\n       (trait (Mk a) (mk ((x a)) -> (Src !io)))\n       (impl (Mk i64) (def mk ((x i64)) -> (Src !pure) (make-src (lambda ((n i64)) -> i64 (+ n x)) nil)))\n       (funcall (src-h (mk 1)) 2)",
+                                                                                                3,
+                                                                                                xae_make_env()
+                                                                                            )) of
+                                                                                                true ->
+                                                                                                    case al_truthy(xae_assert_err_msg(
+                                                                                                        "t11-h2-negative-occurrence-widening-rejected",
+                                                                                                        "(struct (Sink !e) (h (fn ((fn (i64) i64 !e)) i64)))\n       (trait (Mk a) (mk ((x a)) -> (Sink !io)))\n       (impl (Mk i64) (def mk ((x i64)) -> (Sink !pure) (make-sink (lambda ((cb (fn (i64) i64))) -> i64 (funcall cb x)))))\n       1",
+                                                                                                        "Impl error: method mk of trait mk for i64 must return (sink !io), got (sink !pure)",
+                                                                                                        xae_make_env()
+                                                                                                    )) of
+                                                                                                        true ->
+                                                                                                            case al_truthy(xae_assert_err_msg(
+                                                                                                                "t11-h2-review-leak-program-rejected",
+                                                                                                                "(struct (Sink !e) (h (fn ((fn (i64) i64 !e)) i64)))\n       (trait (Mk a) (mk ((x a)) -> (Sink !io)))\n       (impl (Mk i64) (def mk ((x i64)) -> (Sink !pure) (make-sink (lambda ((cb (fn (i64) i64))) -> i64 (funcall cb x)))))\n       (def run-pure ((s (Sink !io))) -> i64\n         (funcall (sink-h s) (lambda ((n i64)) -> i64 (progn (print \"LEAKED-IO\") n))))\n       (run-pure (mk 1))",
+                                                                                                                "Impl error: method mk of trait mk for i64 must return (sink !io), got (sink !pure)",
+                                                                                                                xae_make_env()
+                                                                                                            )) of
+                                                                                                                true ->
+                                                                                                                    case al_truthy(xae_assert_err_msg(
+                                                                                                                        "t11-h2-mutable-container-invariant",
+                                                                                                                        "(struct (Bag !e) (v (vec (fn () i64 !e))))\n       (trait (Mk a) (mk ((x a)) -> (Bag !io)))\n       (impl (Mk i64) (def mk ((x i64)) -> (Bag !pure) (make-bag (vec))))\n       1",
+                                                                                                                        "Impl error: method mk of trait mk for i64 must return (bag !io), got (bag !pure)",
+                                                                                                                        xae_make_env()
+                                                                                                                    )) of
+                                                                                                                        true ->
+                                                                                                                            case al_truthy(xae_assert_err_msg(
+                                                                                                                                "t11-h2-negative-via-nested-type-invariant",
+                                                                                                                                "(struct (Sink !e) (h (fn ((fn (i64) i64 !e)) i64)))\n       (data (Wrap !e) (W (s (Sink !e))))\n       (trait (Mk a) (mk ((x a)) -> (Wrap !io)))\n       (impl (Mk i64) (def mk ((x i64)) -> (Wrap !pure) (W (make-sink (lambda ((cb (fn (i64) i64))) -> i64 1)))))\n       1",
+                                                                                                                                "Impl error: method mk of trait mk for i64 must return (wrap !io), got (wrap !pure)",
+                                                                                                                                xae_make_env()
+                                                                                                                            )) of
+                                                                                                                                true ->
+                                                                                                                                    case al_truthy(xae_assert_run(
+                                                                                                                                        "t11-h2-exact-match-under-invariance-accepted",
+                                                                                                                                        "(struct (Sink !e) (h (fn ((fn (i64) i64 !e)) i64)))\n       (trait (Mk a) (mk ((x a)) -> (Sink (!io !fs))))\n       (impl (Mk i64) (def mk ((x i64)) -> (Sink (!fs !io)) (make-sink (lambda ((cb (fn (i64) i64 (!fs !io)))) -> i64 x))))\n       (sink-p (mk 1))",
+                                                                                                                                        true,
+                                                                                                                                        xae_make_env()
+                                                                                                                                    )) of
+                                                                                                                                        true ->
+                                                                                                                                            case al_truthy(xae_assert_run(
+                                                                                                                                                "t11-m1-subtrait-impl-before-supertrait-impl",
+                                                                                                                                                "(trait (B a) :super (A a) (fb ((x a)) -> i64))\n       (trait (A a) (fa ((x a)) -> i64))\n       (impl (B i64) (def fb ((x i64)) -> i64 2))\n       (impl (A i64) (def fa ((x i64)) -> i64 1))\n       (def (g (q B)) ((x q)) -> i64 (+ (fa x) (fb x)))\n       (g 1)",
+                                                                                                                                                3,
+                                                                                                                                                xae_make_env()
+                                                                                                                                            )) of
+                                                                                                                                                true ->
+                                                                                                                                                    case al_truthy(xae_assert_run(
+                                                                                                                                                        "t11-m1-supertrait-impl-first",
+                                                                                                                                                        "(trait (B a) :super (A a) (fb ((x a)) -> i64))\n       (trait (A a) (fa ((x a)) -> i64))\n       (impl (A i64) (def fa ((x i64)) -> i64 1))\n       (impl (B i64) (def fb ((x i64)) -> i64 2))\n       (def (g (q B)) ((x q)) -> i64 (+ (fa x) (fb x)))\n       (g 1)",
+                                                                                                                                                        3,
+                                                                                                                                                        xae_make_env()
+                                                                                                                                                    )) of
+                                                                                                                                                        true ->
+                                                                                                                                                            case al_truthy(xae_assert_run(
+                                                                                                                                                                "t11-m2-bigint-and-fixnum-either-order",
+                                                                                                                                                                "(trait (Ord a) (cmp ((x a) (y a)) -> str))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> str \"i64\"))\n       (impl (Ord int) (def cmp ((x int) (y int)) -> str \"int\"))\n       (def id (x) x)\n       (let ((big (* 1000000000000 1000000000000 1000)))\n         (list (cmp (id big) (id 1)) (cmp (id 1) (id big)) (cmp (id 1) (id 2))))",
+                                                                                                                                                                ["int", "int", "i64"],
+                                                                                                                                                                xae_make_env()
+                                                                                                                                                            )) of
+                                                                                                                                                                true ->
+                                                                                                                                                                    case al_truthy(xae_assert_run(
+                                                                                                                                                                        "t11-m2-f64-and-fixnum-either-order",
+                                                                                                                                                                        "(trait (Ord a) (cmp ((x a) (y a)) -> str))\n       (impl (Ord num) (def cmp ((x num) (y num)) -> str \"num\"))\n       (impl (Ord f64) (def cmp ((x f64) (y f64)) -> str \"f64\"))\n       (def id (x) x)\n       (list (cmp (id 1) (id 2.5)) (cmp (id 2.5) (id 1)) (cmp (id 1.5) (id 2.5)))",
+                                                                                                                                                                        ["num", "num", "f64"],
+                                                                                                                                                                        xae_make_env()
+                                                                                                                                                                    )) of
+                                                                                                                                                                        true ->
+                                                                                                                                                                            case al_truthy(xae_assert_run(
+                                                                                                                                                                                "t11-m2-generic-binding-dispatches-on-join",
+                                                                                                                                                                                "(trait (Ord a) (cmp ((x a) (y a)) -> str))\n       (impl (Ord int) (def cmp ((x int) (y int)) -> str \"int\"))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> str \"i64\"))\n       (def (g (a Ord)) ((x a) (y a)) -> str (cmp x y))\n       (let ((big (* 1000000000000 1000000000000 1000)))\n         (list (g 1 big) (g big 1) (g 1 2)))",
+                                                                                                                                                                                ["int", "int", "i64"],
+                                                                                                                                                                                xae_make_env()
+                                                                                                                                                                            )) of
+                                                                                                                                                                                true ->
+                                                                                                                                                                                    xae_assert_err_msg(
+                                                                                                                                                                                        "t11-m2-non-joining-args-still-rejected",
+                                                                                                                                                                                        "(trait (Ord a) (cmp ((x a) (y a)) -> str))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> str \"i64\"))\n       (impl (Ord str) (def cmp ((x str) (y str)) -> str \"str\"))\n       (def id (x) x)\n       (cmp (id \"s\") (id 1))",
+                                                                                                                                                                                        "Type error: argument 2 of trait method cmp expects str but got i64",
+                                                                                                                                                                                        xae_make_env()
+                                                                                                                                                                                    );
+                                                                                                                                                                                false -> nil
+                                                                                                                                                                            end;
+                                                                                                                                                                        false -> nil
+                                                                                                                                                                    end;
+                                                                                                                                                                false -> nil
+                                                                                                                                                            end;
+                                                                                                                                                        false -> nil
+                                                                                                                                                    end;
+                                                                                                                                                false -> nil
+                                                                                                                                            end;
+                                                                                                                                        false -> nil
+                                                                                                                                    end;
+                                                                                                                                false -> nil
+                                                                                                                            end;
+                                                                                                                        false -> nil
+                                                                                                                    end;
+                                                                                                                false -> nil
+                                                                                                            end;
+                                                                                                        false -> nil
+                                                                                                    end;
+                                                                                                false -> nil
+                                                                                            end;
+                                                                                        false -> nil
+                                                                                    end;
+                                                                                false -> nil
+                                                                            end;
+                                                                        false -> nil
+                                                                    end;
+                                                                false -> nil
+                                                            end;
+                                                        false -> nil
+                                                    end;
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Second half of suite 17 part 8: the element constraint carried by every container-shaped field, supertrait
+%% impl constraints, lambdas typed with a trait or impl type parameter, dispatch cost, and signature errors.
+% !caps: (!io !fs !net !exec !actors !jit !try)
+xae_test_t11_review_constraints() ->
+    case al_truthy(xae_assert_err_msg(
+        "t11-m3-review-box-all-shapes",
+        "(trait (Ord a) (cmp ((x a)) -> str))\n       (impl (Ord i64) (def cmp ((x i64)) -> str \"i64\"))\n       (struct (Box u) (v (vec u)) (m (map str u)) (o (? u)) (f (fn (u) u)) (p (pair u u)))\n       (impl ((e Ord)) (Ord (Box e)) (def cmp ((x (Box e))) -> str \"box\"))\n       (cmp (make-box (vec \"s\") (put (map) \"k\" \"s\") \"s\" (lambda (q) q) (cons \"a\" \"b\")))",
+        "Type error: type str does not implement trait ord (required by type parameter e of impl ord for box)",
+        xae_make_env()
+    )) of
+        true ->
+            case al_truthy(xae_assert_run(
+                "t11-m3-shapes-accepted-when-valid",
+                "(trait (Ord a) (cmp ((x a)) -> str))\n       (impl (Ord i64) (def cmp ((x i64)) -> str \"i64\"))\n       (struct (Box u) (v (vec u)) (m (map str u)) (o (? u)) (f (fn (u) u)) (p (pair u u)) (q (pvec u))\n         (t (tuple u str)) (n (list (list u))))\n       (impl ((e Ord)) (Ord (Box e)) (def cmp ((x (Box e))) -> str \"box\"))\n       (list (cmp (make-box (vec 1) (put (map) \"k\" 2) nil (lambda (q) \"s\") (cons 3 4) (pvec-push (pvec-empty) 5)\n                            (vec 6 \"x\") (list (list 7))))\n             (cmp (make-box (vec) (map) 1 (lambda (q) q) (cons 1 2) (pvec-empty) (vec 1 \"y\") nil)))",
+                ["box", "box"],
+                xae_make_env()
+            )) of
+                true ->
+                    case al_truthy(xae_assert_err_msg(
+                        "t11-m3-vec-field",
+                        "(trait (Ord a) (cmp ((x a)) -> str)) (impl (Ord i64) (def cmp ((x i64)) -> str \"i\"))\n       (struct (Box u) (v (vec u))) (impl ((e Ord)) (Ord (Box e)) (def cmp ((x (Box e))) -> str \"b\"))\n       (cmp (make-box (vec 'k)))",
+                        "Type error: type sym does not implement trait ord (required by type parameter e of impl ord for box)",
+                        xae_make_env()
+                    )) of
+                        true ->
+                            case al_truthy(xae_assert_err_msg(
+                                "t11-m3-map-value-field",
+                                "(trait (Ord a) (cmp ((x a)) -> str)) (impl (Ord i64) (def cmp ((x i64)) -> str \"i\"))\n       (struct (Box u) (m (map str u))) (impl ((e Ord)) (Ord (Box e)) (def cmp ((x (Box e))) -> str \"b\"))\n       (cmp (make-box (put (map) \"k\" 1.5)))",
+                                "Type error: type f64 does not implement trait ord (required by type parameter e of impl ord for box)",
+                                xae_make_env()
+                            )) of
+                                true ->
+                                    case al_truthy(xae_assert_err_msg(
+                                        "t11-m3-optional-field",
+                                        "(trait (Ord a) (cmp ((x a)) -> str)) (impl (Ord i64) (def cmp ((x i64)) -> str \"i\"))\n       (struct (Box u) (o (? u))) (impl ((e Ord)) (Ord (Box e)) (def cmp ((x (Box e))) -> str \"b\"))\n       (cmp (make-box \"s\"))",
+                                        "Type error: type str does not implement trait ord (required by type parameter e of impl ord for box)",
+                                        xae_make_env()
+                                    )) of
+                                        true ->
+                                            case al_truthy(xae_assert_err_msg(
+                                                "t11-m3-pair-cdr-field",
+                                                "(trait (Ord a) (cmp ((x a)) -> str)) (impl (Ord i64) (def cmp ((x i64)) -> str \"i\"))\n       (struct (Box u) (p (pair i64 u))) (impl ((e Ord)) (Ord (Box e)) (def cmp ((x (Box e))) -> str \"b\"))\n       (cmp (make-box (cons \"not-checked\" 'k)))",
+                                                "Type error: type sym does not implement trait ord (required by type parameter e of impl ord for box)",
+                                                xae_make_env()
+                                            )) of
+                                                true ->
+                                                    case al_truthy(xae_assert_err_msg(
+                                                        "t11-m3-nested-list-field",
+                                                        "(trait (Ord a) (cmp ((x a)) -> str)) (impl (Ord i64) (def cmp ((x i64)) -> str \"i\"))\n       (data (Tree u) (Node (kids (list (list u)))))\n       (impl ((e Ord)) (Ord (Tree e)) (def cmp ((x (Tree e))) -> str \"t\"))\n       (cmp (Node (list (list \"s\"))))",
+                                                        "Type error: type str does not implement trait ord (required by type parameter e of impl ord for tree)",
+                                                        xae_make_env()
+                                                    )) of
+                                                        true ->
+                                                            case al_truthy(xae_assert_err_msg(
+                                                                "t11-m4-supertrait-impl-constraints",
+                                                                "(trait (Show a) (sh ((x a)) -> str))\n       (trait (Eq a) (eqv ((x a) (y a)) -> bool))\n       (trait (Ord a) :super (Eq a) (cmp ((x a)) -> str))\n       (impl (Eq i64) (def eqv ((x i64) (y i64)) -> bool (= x y)))\n       (impl (Ord i64) (def cmp ((x i64)) -> str \"i64\"))\n       (impl ((e Show)) (Eq (list e)) (def eqv ((x (list e)) (y (list e))) -> bool t))\n       (impl ((e Ord)) (Ord (list e)) (def cmp ((x (list e))) -> str \"list\"))\n       (cmp (list 1))",
+                                                                "Type error: type i64 does not implement trait show (required by type parameter e of impl eq for list)",
+                                                                xae_make_env()
+                                                            )) of
+                                                                true ->
+                                                                    case al_truthy(xae_assert_run(
+                                                                        "t11-m4-supertrait-impl-constraints-met",
+                                                                        "(trait (Show a) (sh ((x a)) -> str))\n       (trait (Eq a) (eqv ((x a) (y a)) -> bool))\n       (trait (Ord a) :super (Eq a) (cmp ((x a)) -> str))\n       (impl (Show i64) (def sh ((x i64)) -> str (str x)))\n       (impl (Eq i64) (def eqv ((x i64) (y i64)) -> bool (= x y)))\n       (impl (Ord i64) (def cmp ((x i64)) -> str \"i64\"))\n       (impl ((e Show)) (Eq (list e)) (def eqv ((x (list e)) (y (list e))) -> bool t))\n       (impl ((e Ord)) (Ord (list e)) (def cmp ((x (list e))) -> str \"list\"))\n       (def (g (q Ord)) ((x q)) -> str (if (eqv x x) (cmp x) \"ne\"))\n       (list (cmp (list 1)) (g (list 1)))",
+                                                                        ["list", "list"],
+                                                                        xae_make_env()
+                                                                    )) of
+                                                                        true ->
+                                                                            case al_truthy(xae_assert_run(
+                                                                                "t11-m5-default-body-lambda-typed-with-trait-param",
+                                                                                "(trait (A a) (def fd ((x a)) -> i64 (let ((f (lambda ((y a)) -> i64 1))) (funcall f x))))\n       (impl (A str))\n       (fd \"s\")",
+                                                                                1,
+                                                                                xae_make_env()
+                                                                            )) of
+                                                                                true ->
+                                                                                    case al_truthy(xae_assert_run(
+                                                                                        "t11-m5-par-impl-body-lambda-typed-with-impl-param",
+                                                                                        "(trait (Ord a) (cmp ((x a)) -> str))\n       (impl (Ord i64) (def cmp ((x i64)) -> str \"i64\"))\n       (impl ((e Ord)) (Ord (list e))\n         (def cmp ((x (list e))) -> str (let ((f (lambda ((y e)) -> str (cmp y)))) (funcall f (car x)))))\n       (cmp (list 1))",
+                                                                                        "i64",
+                                                                                        xae_make_env()
+                                                                                    )) of
+                                                                                        true ->
+                                                                                            case al_truthy(xae_assert_run(
+                                                                                                "t11-m7-50k-element-recursive-traversal",
+                                                                                                "(trait (Sum a) (total ((x a) (acc i64)) -> i64))\n       (impl (Sum i64) (def total ((x i64) (acc i64)) -> i64 (+ x acc)))\n       (impl ((a Sum)) (Sum (list a))\n         (def total ((xs (list a)) (acc i64)) -> i64 (if (null xs) acc (total (cdr xs) (total (car xs) acc)))))\n       (def mk ((n i64) (acc (list i64))) -> (list i64) (if (= n 0) acc (mk (- n 1) (cons n acc))))\n       (total (mk 50000 nil) 0)",
+                                                                                                1250025000,
+                                                                                                xae_make_env()
+                                                                                            )) of
+                                                                                                true ->
+                                                                                                    case al_truthy(xae_assert_err_msg(
+                                                                                                        "t11-m7-bad-late-element-rejected-when-reached",
+                                                                                                        "(trait (Sum a) (total ((x a) (acc i64)) -> i64))\n       (impl (Sum i64) (def total ((x i64) (acc i64)) -> i64 (+ x acc)))\n       (impl ((a Sum)) (Sum (list a))\n         (def total ((xs (list a)) (acc i64)) -> i64 (if (null xs) acc (total (cdr xs) (total (car xs) acc)))))\n       (total (list 1 2 3 \"s\" 5) 0)",
+                                                                                                        "Type error: type str does not implement trait sum (required by type parameter a of impl sum for list)",
+                                                                                                        xae_make_env()
+                                                                                                    )) of
+                                                                                                        true ->
+                                                                                                            case al_truthy(xae_assert_err_msg(
+                                                                                                                "t11-l1-effect-shaped-bang-type-in-signature",
+                                                                                                                "(trait (Tq a) (m ((x a) (v !io)) -> i64)) 1",
+                                                                                                                "Trait error: uniqueness annotation ! is not supported in the signature of method m of trait tq",
+                                                                                                                xae_make_env()
+                                                                                                            )) of
+                                                                                                                true ->
+                                                                                                                    case al_truthy(xae_assert_err_msg(
+                                                                                                                        "t11-l1-bang-return-in-signature",
+                                                                                                                        "(trait (Tq a) (m ((x a)) -> !a)) 1",
+                                                                                                                        "Trait error: uniqueness annotation ! is not supported in the signature of method m of trait tq",
+                                                                                                                        xae_make_env()
+                                                                                                                    )) of
+                                                                                                                        true ->
+                                                                                                                            xae_assert_err_msg(
+                                                                                                                                "t11-l5-bodyless-default-with-effect",
+                                                                                                                                "(trait (A a) (fa ((x a)) -> i64) (def fd ((x a)) -> i64 !io)) 1",
+                                                                                                                                "Trait error: default method fd of trait a has no body",
+                                                                                                                                xae_make_env()
+                                                                                                                            );
+                                                                                                                        false -> nil
+                                                                                                                    end;
+                                                                                                                false -> nil
+                                                                                                            end;
+                                                                                                        false -> nil
+                                                                                                    end;
+                                                                                                false -> nil
+                                                                                            end;
+                                                                                        false -> nil
+                                                                                    end;
+                                                                                false -> nil
+                                                                            end;
+                                                                        false -> nil
+                                                                    end;
+                                                                false -> nil
+                                                            end;
+                                                        false -> nil
+                                                    end;
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
 %% Runs the list of self-test suite names, tallying passes and failures and printing the aggregate summary.
 % !caps: (!io !fs !net !exec !actors !jit !try)
 % -spec xae_run_all_suites(xae_str_list(), xae_str_list(), xae_str_list()) -> integer().
@@ -31561,7 +35141,7 @@ xae_run_all_suites(Suites, Passed, Failed) ->
         true ->
             case (Failed =:= nil orelse Failed =:= []) of
                 true ->
-                    print(("xa_eval_ext self-test PASS (16/16 suites: " ++ string_join(lists:reverse(Passed), ", ") ++ ")")),
+                    print(("xa_eval_ext self-test PASS (" ++ al_str(al_len(Passed)) ++ "/" ++ al_str(al_len(Passed)) ++ " suites: " ++ string_join(lists:reverse(Passed), ", ") ++ ")")),
                     0;
                 false ->
                     print(("xa_eval_ext self-test FAIL (failed: " ++ string_join(lists:reverse(Failed), ", ") ++ ")")),
@@ -31576,7 +35156,7 @@ xae_run_all_suites(Suites, Passed, Failed) ->
             end
     end.
 
-%% Runs all 16 built-in reference-evaluator verification suites for CLI --self-test.
+%% Runs all 17 built-in reference-evaluator verification suites for CLI --self-test (parity last).
 % !caps: (!io !fs !net !exec !actors !jit !try)
 % -spec xae_run_self_test() -> integer().
 xae_run_self_test() ->
@@ -31597,6 +35177,7 @@ xae_run_self_test() ->
             "v2",
             "sprint234",
             "t9c",
+            "t11",
             "parity"
         ],
         nil,

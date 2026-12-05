@@ -10,18 +10,18 @@ For tutorials, runnable examples, and guidance on when to pick ACR vs. stock OS-
 
 Stock Alien keeps its default OS-thread actor runtime completely unchanged. Default builds (`build/alien` without `--acr`) never invoke ACR codegen or runtime lowering and pay **zero runtime overhead**.
 
-- **Compiler & runtime modules (`src/`, 11 of 48 `COMPILER_MODULES`)**: `src/xa_acr_driver.aln`, `src/xa_acr_x64_switch.aln`, `src/xa_acr_a64_switch.aln`, `src/xa_acr_links.aln`, `src/xa_acr_runtime.aln`, `src/xa_acr_dirty_io.aln`, `src/xa_acr_reactor.aln`, [`src/xa_acr_par.aln`](../src/xa_acr_par.aln), `src/xa_acr_pass.aln`, `src/xa_acr_compile.aln`, and `src/xa_acr_compile_a64.aln`.
+- **Compiler & runtime modules (`src/`, 12 of 57 `COMPILER_MODULES`)**: `src/xa_acr_driver.aln`, `src/xa_acr_x64_switch.aln`, `src/xa_acr_a64_switch.aln`, `src/xa_acr_links.aln`, `src/xa_acr_runtime.aln`, `src/xa_acr_dirty_io.aln`, `src/xa_acr_dirty_io_pool.aln`, `src/xa_acr_reactor.aln`, [`src/xa_acr_par.aln`](../src/xa_acr_par.aln), `src/xa_acr_pass.aln`, `src/xa_acr_compile.aln`, and `src/xa_acr_compile_a64.aln`.
 - **Standard libraries (`lib/`)**:
   - `lib/acr_supervisor.aln` (`(import acr_supervisor)`): `link`, `unlink`, `trap-exit`, `exit-actor`, `start-supervisor`, `start-supervisor-opts` (`one-for-one`, `one-for-all`, `rest-for-one`, sliding restart-intensity windows `max-restarts` within `max-seconds`).
   - [`lib/acr_net.aln`](../lib/acr_net.aln) (`(import acr_net)`): TCP over IPv4/IPv6, UDP over IPv4/IPv6, and DNS (A and AAAA queries).
-  - [`lib/acr_http.aln`](../lib/acr_http.aln) (`(import acr_http)`): HTTP/1.1 client and supervised server, unified HTTP/HTTPS routing, keep-alive, chunked output, and Server-Sent Events (SSE). On HTTPS connections, only the connection actor may call `acr-http-stream-start` (passing the unmodified map of the current request; missing or mismatched `:tls-owner` is refused fail-closed without writing), while any actor may write chunks to and end the returned stream handle.
-  - [`lib/acr_tls.aln`](../lib/acr_tls.aln) (`(import acr_tls)`): Zero-dependency pure-Alien RFC 8446 TLS 1.3 (`TLS_CHACHA20_POLY1305_SHA256`, X25519, HKDF-SHA256, SHA-512, Ed25519, ECDSA-P256, RSA-PSS/PKCS1v15-SHA256, full X.509 v3 chain + PEM CA bundle validation with RFC 6125 SNI, typed DNS/IP SANs, leaf/intermediate EKU & NamedBitList `keyUsage`, fail-closed `NameConstraints`, structural SPKI key pinning, OpenSSL 3.x interop) and HTTPS client/server. It handles `KeyUpdate` in both directions (`acr-tls-key-update` starts one), answers a ClientHello without an X25519 share with one HelloRetryRequest, and signs with constant-time fixed-window Ed25519 scalar multiplication. A `timeout-ms` bounds the whole handshake or `acr-tls-read` call, not each record. The HTTPS server closes the socket of any handler that crashes, rejects CR/LF in request lines and response headers, and caps header blocks at 64 KiB.
+  - [`lib/acr_http.aln`](../lib/acr_http.aln) (`(import acr_http)`): HTTP/1.1 client and supervised server, unified HTTP/HTTPS routing, keep-alive, chunked output, and Server-Sent Events (SSE). On HTTPS connections, only the connection actor may call `acr-http-stream-start` (passing the unmodified map of the current request; missing or mismatched `:tls-owner` is refused fail-closed without writing), while any actor may write chunks to and end the returned stream handle. When the server ends a connection that still has unanswered client input queued (requests pipelined past `:max-keep-alive-requests` or in their own TLS records after `Connection: close`, or the rest of an upload refused with 413), it lingers before closing (RFC 9112 Section 9.6): HTTPS sends `close_notify` first, then input is discarded until the client closes or pauses for 100 ms (at most 1 s), so the close cannot reset the connection and drop the final response.
+  - [`lib/acr_tls.aln`](../lib/acr_tls.aln) (`(import acr_tls)`): Zero-dependency pure-Alien RFC 8446 TLS 1.3 (`TLS_CHACHA20_POLY1305_SHA256`, X25519, HKDF-SHA256, SHA-512, Ed25519, ECDSA-P256, RSA-PSS/PKCS1v15-SHA256, full X.509 v3 chain + PEM CA bundle validation with RFC 6125 SNI, typed DNS/IP SANs, leaf/intermediate EKU & NamedBitList `keyUsage`, fail-closed `NameConstraints`, structural SPKI key pinning, OpenSSL 3.x interop) and HTTPS client/server. It handles `KeyUpdate` in both directions (`acr-tls-key-update` starts one), answers a ClientHello without an X25519 share with one HelloRetryRequest, and signs with constant-time fixed-window Ed25519 scalar multiplication. `acr-tls-close-notify` sends `close_notify` without closing the socket (`acr-tls-close` sends it and closes). A `timeout-ms` bounds the whole handshake or `acr-tls-read` call, not each record. The HTTPS server closes the socket of any handler that crashes, rejects CR/LF in request lines and response headers, and caps header blocks at 64 KiB.
   - [`lib/acr_ws.aln`](../lib/acr_ws.aln) (`(import acr_ws)`): Zero-dependency pure-Alien RFC 6455 WebSocket client and server (framing, masking, fragmentation, UTF-8 validation, SHA-1/Base64 upgrade handshake, ping/pong/close lifecycle, pub-sub), plus WSS over TLS 1.3. A WSS connection keeps at most one automatic Pong in flight and answers only the most recent unanswered Ping (RFC 6455 section 5.5.3), so a Ping flood cannot grow its queues.
   - [`lib/acr_cluster.aln`](../lib/acr_cluster.aln) (`(import acr_cluster)`): Distributed ACR v2 with location-transparent remote `monitor`/`demonitor`, `:DOWN :noconnection` on peer disconnect, cluster named process registry, and TLS 1.3 node bridge.
 - **Tests & benchmarks**:
   - `tests/acr/` (`make test-acr`, `make test-acr-a64`, `tests/acr/run-acr-tests.aln`, `tests/acr/run-acr-a64-tests.aln`).
   - [`bench/acr/`](../bench/acr/): `make bench-acr` runs the [harness](../bench/acr/run_acr_bench.aln) against the [actor workloads](../bench/acr/acr_vs_stock.aln); [`bench/acr/conc_bench/`](../bench/acr/conc_bench/README.md) compares Alien ACR against Go, Erlang, C, and Rust with zero external dependencies.
-- **Actor-free fast-path delegation**: The driver can delegate standalone x86-64 `--file` builds to stock compilation if the [`xac-acr-source-actor-free-p`](../tools/xa_cli.aln#L4139) sees no actor, import, parallelism, socket, or supported blocking-I/O markers (matched case-insensitively, because the reader folds symbol case). AArch64, `--acr-coop`, `--acr-workers`, and `--no-actor-fastpath` bypass delegation.
+- **Actor-free fast-path delegation**: The driver can delegate standalone x86-64 `--file` builds to stock compilation if the [`xac-acr-source-actor-free-p`](../tools/xa_cli.aln#L4166) sees no actor, import, parallelism, socket, or supported blocking-I/O markers (matched case-insensitively, because the reader folds symbol case). AArch64, `--acr-coop`, `--acr-workers`, and `--no-actor-fastpath` bypass delegation.
 - **Verification of runtime routines**: ACR Alien-S v2 runtime routines are lowered via `xa-air-rt-lower-routines`, verified by `xa-air-verify-mod-opts` (`privileged`), and linked against stock runtime routines shaken from merged user + ACR references without overriding stock runtime routines or x64 template table entries.
 
 ## 2. Architecture and runtime design
@@ -63,7 +63,7 @@ Stock Alien maps a 131,072-byte (128 KiB) Thread Context (TC) and uses offsets u
 
 ACR uses two I/O subsystems to park green actors waiting on supported kernel operations without blocking their scheduler workers:
 
-- **Bounded dirty I/O thread pool ([`src/xa_acr_dirty_io.aln`](../src/xa_acr_dirty_io.aln))**: `ALIEN_ACR_DIRTY_WORKERS` OS threads offload file reads/writes, directory and metadata operations, `read-line`, `sys-exec`, and `proc-spawn`/`proc-write`/`proc-read-line`/`proc-wait`. Calls from green actors park in `ST_WAITING_IO`; the pool works with off-heap arguments, and the caller builds the result on its own heap. A slow operation can still occupy a dirty worker.
+- **Bounded dirty I/O thread pool ([worker routines](../src/xa_acr_dirty_io_pool.aln), [ABI wrappers](../src/xa_acr_dirty_io.aln))**: `ALIEN_ACR_DIRTY_WORKERS` OS threads offload file reads/writes, directory and metadata operations, `read-line`, `sys-exec`, and `proc-spawn`/`proc-write`/`proc-read-line`/`proc-wait`. Calls from green actors park in `ST_WAITING_IO`; the pool works with off-heap arguments, and the caller builds the result on its own heap. A slow operation can still occupy a dirty worker.
 - **Linux socket reactor ([`src/xa_acr_reactor.aln`](../src/xa_acr_reactor.aln))**: Worker-local `epoll` shards and dedicated fallback reactors multiplex the eight `unix-*` builtins, TCP/UDP sockets for both address families, zero-copy `sendfile(2)`/`splice(2)` transfers (`acr-net-sendfile`, `acr-net-sendfile-status`, `acr-net-sendfile-with-head`, `acr-net-splice` with whole-relay timeout and dual-endpoint close cancellation, `acr-net-uring-probe`, and `acr-http-send-file` in `lib/acr_http.aln`), and distributed ACR v2 node transport. The socket handle table has 4,096 slots, each with a 48-bit generation, protected by 8 cache-line-separated lock stripes with lock-free CAS borrow/release (`rt_acr_tcp_fd_get`/`put`, reserving one ref at `>= 4294967294` for close) and indexed per-fd waiter lists; writes use `MSG_NOSIGNAL`. Each shard has a deadline min-heap, so finding the next timeout takes O(1), and registering or removing one takes O(log N). Positive waits use `epoll_pwait2` for nanosecond timeouts when available and fall back to millisecond-rounded `epoll_pwait` when the kernel or sandbox rejects it. File transfers route through the dedicated `__acr_rt_tcp_sendfile` hook requiring both `!io` and `!fs-ro`, open with `O_NONBLOCK|O_CLOEXEC` (plus `O_NOFOLLOW` in sandbox mode) before validating regular-file mode, and enforce whole-transfer deadlines and kill checks. On both x86-64 (packed 12-byte `epoll_event`) and AArch64 (aligned 16-byte `epoll_event`), readiness uses `fd + 1` (tagged with a registration generation for persistent edge-triggered registrations) rather than a waiter pointer. Close retires the handle before canceling pending waiters on either key and releasing the slot for reuse.
 
 ### Structured parallelism on green actors
@@ -103,7 +103,7 @@ build/alien-run --lib-dir lib tests/acr/run-acr-a64-tests.aln --qemu "$(command 
 
 ### `ALIEN_ACR_*` runtime environment variables
 
-Scheduler settings are read at initialization by [`rt_acr_ensure_sched`](../src/xa_acr_runtime.aln#L3543). The dirty pool reads its own setting when the pool starts.
+Scheduler settings are read at initialization by [`rt_acr_ensure_sched`](../src/xa_acr_runtime.aln#L3556). The dirty pool reads its own setting when the pool starts.
 
 | Environment variable | Range | Default | Purpose |
 |---|---|---|---|
@@ -159,7 +159,7 @@ Zero external dependencies across all 6 languages (`Alien ACR -O2`, `Go 1.27.3`,
 
 ### Head-to-head ACR vs. Stock OS-Thread Benchmark (`make bench-acr`, Linux x86-64, `-O2`)
 
-These single-run Linux x86-64 measurements were recorded on `devvm53963` at `199b4b14`; they are not pass thresholds. The `make bench-acr` wall column includes process overhead, while its primary metrics are timed inside the workloads. The separate [HTTP benchmark](../bench/acr/acr_http_bench.aln) uses a different load from the six-language benchmark and has no stock baseline. For encrypted protocols, Raft, and up to 500,000 live actors, see the [Protocol & Scale Showcase](../bench/acr/proto_bench/README.md).
+These single-run Linux x86-64 measurements were recorded on Linux x86-64 (AMD EPYC Genoa) at `199b4b14`; they are not pass thresholds. The `make bench-acr` wall column includes process overhead, while its primary metrics are timed inside the workloads. The separate [HTTP benchmark](../bench/acr/acr_http_bench.aln) uses a different load from the six-language benchmark and has no stock baseline. For encrypted protocols, Raft, and up to 500,000 live actors, see the [Protocol & Scale Showcase](../bench/acr/proto_bench/README.md).
 
 | Benchmark | Metric | Stock OS threads | ACR configuration and result |
 | --- | --- | ---: | --- |
@@ -173,3 +173,65 @@ These single-run Linux x86-64 measurements were recorded on `devvm53963` at `199
 | `hog 200` | p50 / p99 / max us | 13 / 22 / 49 | `W=1`: **6 / 12 / 25**; `W=4`: **1 / 17 / 27** |
 | HTTP/1.1 keep-alive (64 x 100) | req/s (p50 / p99 us; elapsed ms) | not run | `W=4`: **301,151** (149 / 695; 21) |
 | HTTP/1.1 fresh connection (32 x 50) | req/s (p50 / p99 us; elapsed ms) | not run | `W=4`: **23,310** (1,288 / 2,507; 68) |
+
+### Embedding ACR in a host process (`--acr --lib`)
+
+`--acr --lib` builds a relocatable library object for `x86-64-linux`, `aarch64-linux`, `aarch64-linux-android`, `x86-64-linux-android`, `aarch64-apple-darwin`, `aarch64-apple-ios` and `aarch64-apple-ios-sim` (iOS objects are always libraries). Linux libraries use the same pthread runtime as Android (Bionic-compatible `pthread_create`, raw `epoll`, no raw `clone`, `%gs` or `TPIDR_EL0` writes; `!exec` and `!jit` are denied as on Android), and Apple libraries use the `kqueue` reactor with an `EVFILT_USER` wakeup and libSystem pthreads. `--lib-prefix`, `--emit-header` and `--emit-modulemap` work exactly as for stock objects:
+
+```bash
+build/alien --acr --lib --lib-dir lib --lib-prefix m4_ --target aarch64-apple-ios --file app.aln \
+  --out-obj app.o --emit-header app.h --emit-modulemap module.modulemap
+```
+
+In a library every scheduler worker, reactor, dirty-I/O and control thread is a joinable pthread recorded in a bounded thread table, and the never-unmapped allocator chunks are recorded in a ledger. `<pfx>alien_lib_shutdown()` then:
+
+1. fails closed with `-1` (`EBUSY`) while a host thread is still attached (call `<pfx>alien_lib_thread_detach()` first), while a `node-listen` listener or a node peer exists, or while green actors are still alive after a ~2 s drain;
+2. raises the stop flag, wakes every idle thread (futex bumps, eventfd writes or `NOTE_TRIGGER`), waits for each one to leave the runtime and `pthread_join`s it;
+3. closes the reactor and wakeup fds and every socket still in the ACR handle table, unmaps the shards, fd tables, worker array, timer heaps, actor table and every ledger chunk, and resets the ACR globals;
+4. runs the stock teardown (library threads, pool, TLS key, permanent slabs) and returns `0`, so the host may `dlclose()` the library. Reloading it starts from a fresh image; without unloading, a later `<pfx>alien_lib_init()` fails closed as for every stock library. A runtime thread that does not stop within ~5 s makes shutdown return `-1` and leaves the library refusing new attaches.
+
+Executables and non-library objects never reference this machinery: its runtime routines are tree-shaken out and the stop checks sit in `(impl (acr-lib ...))` arms that only library builds select, so their code and data bytes are unchanged. [`tests/multi_target/acr_lib_mobile_test.aln`](../tests/multi_target/acr_lib_mobile_test.aln) runs 3 `dlopen` / workload / shutdown / `dlclose` cycles on x86-64 Linux (thread and fd counts restored, 0 leaked bytes under `strace`), static Bionic runs for both Android ISAs, and Mach-O audits for the three Apple targets.
+
+`--acr` fails closed (non-zero exit, no ELF) on compile flags its compile entries cannot honor: a restrictive `--caps` (anything but `all`), `--check-contracts`, `--trace`, and `--profile`/`--profile-json`. Without this, an `--acr --caps none` build could still perform I/O. `--acr` is likewise rejected with `--jit-aln`, `--sandbox`/`--safe-jit`, `--fast`, `--xao-cache`/`--auto-xao`, `--eval-fast`, daemon modes and non-compiling modes, and `--acr-coop` cannot be combined with `-O2`.
+
+If QEMU is installed outside `/usr/local/bin`, pass its path to the test runner and make sure `build/alien` can also find it on `PATH` for the module-importing examples:
+
+```bash
+build/alien-run --lib-dir lib tests/acr/run-acr-a64-tests.aln --qemu "$(command -v qemu-aarch64)"
+```
+
+### `ALIEN_ACR_*` runtime environment variables
+
+Scheduler settings are read at initialization by [`rt_acr_ensure_sched`](../src/xa_acr_runtime.aln#L3556). The dirty pool reads its own setting when the pool starts.
+
+| Environment variable | Range | Default | Purpose |
+|---|---|---|---|
+| `ALIEN_ACR_WORKERS` | `1..64` | `max(1, min(online CPUs, 4))` | Scheduler OS worker threads |
+| `ALIEN_ACR_BUDGET` | `1..100000000` | `2000` | Reductions per preemptive time slice |
+| `ALIEN_ACR_STACK_KB` | `64..2048` | `256` | Usable demand-paged stack (KiB) per green actor above the overflow trap (the guard margin is mapped below it) |
+| `ALIEN_ACR_MAX_LIVE` | `1..1000000` | `100000` | Maximum simultaneous live green actors |
+| `ALIEN_ACR_MAX_MBOX` | `1..100000000` | `1000000` | Maximum queued messages per actor mailbox |
+| `ALIEN_ACR_FSGSBASE` | `0..1` | `1` (auto) | Enable `wrgsbase` when kernel `HWCAP2_FSGSBASE` is present |
+| `ALIEN_ACR_POOL_CAP` | `0..256` | `256` | Legacy per-worker recycled `(stack, TC, nursery, remset)` freelist capacity (`ALIEN_ACR_SLAB=0` / `ALIEN_ACR_GUARD_PAGES=1`) |
+| `ALIEN_ACR_SLAB` | `0..1` | `1` | Enable 256-slot slab actor regions and per-worker magazines (`0` selects per-actor mappings) |
+| `ALIEN_ACR_GUARD_PAGES` | `0..1` | `0` | Force per-actor mappings with a `PROT_NONE` guard page below every actor stack |
+| `ALIEN_ACR_NURSERY_KB` | `16..256` | `16` | Initial per-actor nursery size in KiB |
+| `ALIEN_ACR_TC_CACHE` | `0..1000000` | `1024` | Max attached pooled TCs retained across `recv` parks (`0` detaches every clean `recv`-parked slab actor) |
+| `ALIEN_ACR_SIM_SEED` | `0..2^60` | `0` (off) | Deterministic single-worker seeded scheduling for repeatable actor-batch simulation |
+| `ALIEN_ACR_SIM_TC_OOM` | `0..1` | `0` | Test-only (active when `ALIEN_ACR_SIM_SEED!=0`): inject TC re-attach OOM to verify force-kill teardown |
+| `ALIEN_ACR_WORK_STEAL` | `0..1` | `1` | Enable non-blocking `cmpxchg` work-stealing with Dekker idle-worker wakeup |
+| `ALIEN_ACR_DIRTY_WORKERS` | `1..16` | `2` | Bounded dirty I/O worker pool size |
+| `ALIEN_ACR_REACTOR_SPIN` | `0..4096` | `0` | Opt-in non-blocking `epoll_pwait(0)` busy-poll rounds before reactor sleep |
+| `ALIEN_ACR_IO_URING` | `0..1` | `0` | Opt in to the native Linux `io_uring` readiness reactor; fall back to epoll if ring initialization fails |
+| `ALIEN_ACR_TEST_URING_GEN` | `0..2147483646` | `0` | Test-only: seed the `io_uring` token generation counter near its 31-bit wrap boundary |
+| `ALIEN_ACR_TEST_URING_FAIL_AFTER` | `0..N` | `0` | Test-only: force mid-flight `io_uring` -> `epoll` waiter migration after `N` polls |
+| `ALIEN_ACR_RT_QOS` | `0..1` | `0` | Opt-in runtime enable for soft-real-time QoS (`lib/acr_qos.aln`, alternative to `--acr-rt-qos`) |
+| `ALIEN_ACR_PIN_WORKERS` | `0..1` | `0` | Pin QoS scheduler worker threads to distinct allowed CPUs (requires rt-qos) |
+| `ALIEN_ACR_HEAP_QUOTA_KB` | `1..1048576` | unset | Default per-actor heap quota in KiB for `qos-spawn-quoted` (requires rt-qos) |
+| `ALIEN_ACR_MBOX_WATERMARK` | `1..1048576` | `1024` | Default high watermark for bounded QoS mailboxes (requires rt-qos) |
+
+Global slab reclamation retains up to 64 warm spilled slots at slab pool caps above 16. At caps of 16 or below it retains none; idle reclaim discards the pages while keeping the slab addresses available for reuse.
+
+On Linux x86-64 and AArch64, `ALIEN_ACR_IO_URING=1` tries a 256-entry multishot ring per worker. Owned TCP and UDP sockets reuse their existing descriptor borrow and keep a read watch across waits; the runtime adds write interest only while a writer is blocked. Workers drain ready completions directly from the mapped ring, even with no parked actors, and batch submissions with timed waits. There are no SQPOLL kernel threads. Raw descriptor readiness and scheduler nudges still go through epoll, which the ring watches.
+
+If multishot is unavailable, or `ALIEN_ACR_REACTORS` explicitly requests dedicated reactors, the runtime tries dedicated one-shot rings before falling back to epoll. Rings require `IORING_FEAT_NODROP`, `IORING_FEAT_EXT_ARG`, and `POLL_ADD`, plus `ASYNC_CANCEL` for multishot or `POLL_REMOVE` for one-shot. A failed running ring migrates live waits to epoll with their original deadlines. `acr-net-uring-probe` checks setup only; `acr-net-uring-shards` counts active rings without starting the reactor. Epoll remains the default.

@@ -46,7 +46,7 @@
       (case-p "map_val" "argument to store expected (router ())") (case-p "eff_poly" "calling call-eff requires effect !io")
       (case-p "none_list" pw) (case-p "none_pick" pw) (case-p "none_cons" pw) (case-p "none_ctor" pw) (case-p "none_vecset" pw)
       (case-p "none_pvec" pw) (case-p "none_getor" pw) (case-p "empty_nested" pw) (case-p "append" pw)
-      (case-p "hvec_list" "argument to use-tup expected") (case-p "hvec_if" "branches disagree on the invariant effect argument")
+      (case-p "hvec_list" "argument to use-tup expected") (case-p "hvec_if" "argument to use-tup expected (tuple (opt (router ())) i64)")
       (case-p "hvec_pick" "argument to pick expected") (case-p "contra" "argument to app3 expected (opt (router ()))")
       (case-p "contra_opt" "argument to app3 expected (opt (router ()))")
       (case-p "contra_or" "argument to app3 expected (opt (router ()))") (strict-runs-p nil) (strict-runs-p (list "-O2")) (strict-builds-a64-p bp))))

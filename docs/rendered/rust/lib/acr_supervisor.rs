@@ -5,6 +5,14 @@
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
 // al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
+impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
+impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
+impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien
+impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }
+macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
+alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
+fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 pub mod acr_supervisor {
@@ -69,7 +77,7 @@ pub mod acr_supervisor {
     // !caps: !actors
     fn __acr_rt_trap_exit(flag: bool) -> bool {
         let _s = self_();
-        if al_truthy(flag) {
+        if al_truthy(&(flag)) {
             true
         } else {
             None
@@ -170,11 +178,11 @@ pub mod acr_supervisor {
             let sp = (if (0 == 1) { sym("spec") } else { sp0 });
             if (!(pairp(sp) && pairp(tail(sp)) && pairp(tail(tail(sp))) && tail(tail(tail(sp))).is_none())) {
                 panic!("{}", "supervisor: child spec must be (list id fn args)");
-            } else if (!(al_truthy(functionp(nth(1, sp))))) {
+            } else if (!(al_truthy(&(functionp(nth(1, sp)))))) {
                 panic!("{}", concat("supervisor: child fn must be callable for id: ", (nth(0, sp)).to_string()));
-            } else if (!(al_truthy(sup_proper_list_p(nth(2, sp))))) {
+            } else if (!(al_truthy(&(sup_proper_list_p(nth(2, sp)))))) {
                 panic!("{}", concat("supervisor: child args must be a proper list for id: ", (nth(0, sp)).to_string()));
-            } else if al_truthy(sup_id_mem_p(nth(0, sp), seen)) {
+            } else if al_truthy(&(sup_id_mem_p(nth(0, sp), seen))) {
                 panic!("{}", concat("supervisor: duplicate child id: ", (nth(0, sp)).to_string()));
             } else {
                 sup_validate_specs(tail(specs), cons(nth(0, sp), seen))
@@ -188,7 +196,7 @@ pub mod acr_supervisor {
     fn sup_check_typed_ids<I, R>(specs: Vec<ChildSpec<I, R>>, seen: Vec<I>) -> bool {
         if specs.is_none() {
             true
-        } else if al_truthy(sup_id_mem_p(childspec_id(head(specs)), seen)) {
+        } else if al_truthy(&(sup_id_mem_p(childspec_id(head(specs)), seen))) {
             panic!("{}", concat("supervisor: duplicate child id: ", childspec_id(head(specs)).to_string()));
         } else {
             sup_check_typed_ids(tail(specs), cons(childspec_id(head(specs)), seen))
@@ -279,7 +287,7 @@ pub mod acr_supervisor {
                 }
             }
         };
-        if al_truthy(done) {
+        if al_truthy(&(done)) {
             {
                 let __xar_msg = recv_timeout(0); // recv-match
                 match __xar_msg {
@@ -392,7 +400,7 @@ pub mod acr_supervisor {
             if (al_eq(tag, sym("exit")) && pairp(rest1) && pairp(tail(rest1))) {
                 let dead_pid = head(rest1);
                 let reason = head(tail(rest1));
-                if (!al_truthy(pidp(dead_pid))) {
+                if (!al_truthy(&(pidp(dead_pid)))) {
                     sup_loop(parent, strategy, children, restart_ts, max_restarts, window_ns)
                 } else if (dead_pid == parent) {
                     sup_kill_all(reverse(children));
@@ -424,9 +432,9 @@ pub mod acr_supervisor {
                                 sym("max-restarts")
                             } else if (al_eq(strategy, sym("one-for-all")) || al_eq(strategy, sym("rest-for-one"))) {
                                 let whole_p = al_eq(strategy, sym("one-for-all"));
-                                let victims = (if al_truthy(whole_p) { sup_rev_append(suffix, prefix_rev) } else { reverse(suffix) });
+                                let victims = (if al_truthy(&(whole_p)) { sup_rev_append(suffix, prefix_rev) } else { reverse(suffix) });
                                 let _kill = sup_kill_all(victims);
-                                let next_children = if al_truthy(whole_p) {
+                                let next_children = if al_truthy(&(whole_p)) {
                                     sup_respawn_all(children, None)
                                 } else {
                                     sup_rev_append(prefix_rev, sup_respawn_all(cons(entry, suffix), None))
@@ -447,7 +455,7 @@ pub mod acr_supervisor {
             } else if (al_eq(tag, sym("which-children")) && pairp(rest1)) {
                 {
                     let reply_to = head(rest1);
-                    if al_truthy(pidp(reply_to)) {
+                    if al_truthy(&(pidp(reply_to))) {
                         send(reply_to, vec![sym("children"), sup_child_summary(children, None)]);
                     }
                 }
@@ -456,7 +464,7 @@ pub mod acr_supervisor {
                 sup_kill_all(reverse(children));
                 {
                     let reply_to = head(rest1);
-                    if al_truthy(pidp(reply_to)) {
+                    if al_truthy(&(pidp(reply_to))) {
                         send(reply_to, vec![sym("sup-stopped"), self_()]);
                     } else {
                         sup_send_notice(parent, sym("sup-stopped"), self_());
@@ -510,7 +518,7 @@ pub mod acr_supervisor {
             true
         } else if (!pairp(specs)) {
             panic!("{}", "supervisor: typed child specs must be a proper list");
-        } else if al_truthy(sup_typed_spec_p(head(specs))) {
+        } else if al_truthy(&(sup_typed_spec_p(head(specs)))) {
             sup_check_typed_specs_loop(tail(specs))
         } else {
             panic!("{}", "supervisor: typed child spec must be a ChildSpec created by acr-child-spec");
@@ -598,7 +606,7 @@ pub mod acr_supervisor {
     /// Accepts (strategy specs max-restarts) or legacy (parent-pid specs max-restarts) as one-for-one.
     // !caps: (!io !actors !dyn)
     pub fn start_supervisor<S, E>(strategy_or_parent: S, child_specs: Vec<E>, max_restarts: i64) -> Pid<SupCtl> {
-        if al_truthy(pidp(strategy_or_parent)) {
+        if al_truthy(&(pidp(strategy_or_parent))) {
             let parent = nth(0, vec![strategy_or_parent, sym("pid")]);
             sup_start_legacy(parent, sym("one-for-one"), child_specs, max_restarts, 60)
         } else if symbolp(strategy_or_parent) {

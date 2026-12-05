@@ -1,0 +1,13 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Wave-T11 traits v2: a parameterized impl over the nullable constructor ?. Instantiating it at (? i64)
+;; checks the element constraint Width i64 before the method template is monomorphized.
+(trait (Width a) (width ((x a)) -> i64))
+(impl (Width i64) (def width ((x i64)) -> i64 1))
+
+(impl ((a Width)) (Width (? a))
+  (def width ((x (? a))) -> i64 (if (null x) 0 2)))
+
+(def some ((v i64)) -> (? i64) v)
+(def none () -> (? i64) nil)
+
+(def main () -> (list i64) (list (width (some 7)) (width (none)) (width 5)))
