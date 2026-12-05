@@ -292,6 +292,22 @@
       (jcc "le" "rt_acr_poll_slow")
       (ret))))
 
+;; Subtract one reduction from the r15-pinned TC (tc-r15 x86-64 Android) without touching %gs or a register.
+(def- xa-acr-x64-decrement-reds-r15 (acc)
+  ;; sub qword ptr [r15 + 0x1e000], 1 (REX.WB 83 /5, ModRM 10 101 111, disp32, imm8).
+  (xa-op1 "ascii"
+    (bytes-concat (list (bytes-byte 73) (bytes-byte 131) (bytes-byte 175) (bytes-u32 122880) (bytes-byte 1)))
+    acc))
+
+;; Emit the tc-r15 poll fast path (x86-64 Android), with the same signed <= 0 slow-path check.
+(def- xa-acr-x64-poll-ir-r15 ()
+  (reverse
+    (xa-asm nil
+      (label "rt_acr_poll")
+      xa-acr-x64-decrement-reds-r15
+      (jcc "le" "rt_acr_poll_slow")
+      (ret))))
+
 ;; Drop a lookup/owner reference; only the last reference takes the freelist lock.
 (def- xa-acr-x64-desc-release-ir ()
   (reverse
@@ -361,6 +377,14 @@
   (xa-acr-rt-concat
     (list (xa-acr-x64-switch-ir) (xa-acr-x64-trampoline-ir)
       (xa-acr-x64-init-frame-ir) (xa-acr-x64-poll-ir)
+      (xa-acr-x64-desc-release-ir) (xa-acr-x64-clear-ir) (xa-acr-x64-mremap-ir))))
+
+;; Combine the tc-r15 (x86-64 Android) context switch and poll with the shared x86-64 ACR stubs: zero %gs access,
+;; FSGSBASE or arch_prctl.
+(def xa-acr-rt-asm-ir-r15 ()
+  (xa-acr-rt-concat
+    (list (xa-acr-x64-switch-ir-r15) (xa-acr-x64-trampoline-ir)
+      (xa-acr-x64-init-frame-ir) (xa-acr-x64-poll-ir-r15)
       (xa-acr-x64-desc-release-ir) (xa-acr-x64-clear-ir) (xa-acr-x64-mremap-ir))))
 
 ;; Declare handwritten ASM root signatures checked by xa-acr-check-asm-calls.
@@ -3335,6 +3359,40 @@
                           (call-void "rt_spin_unlock" slk)
                           (call-void "rt_fatal_str" (data "acr_d_msg_sched_err"))
                           (ret)))))
+                  ;; Android: Bionic pthread_create via rt_pal_thread_spawn_tc (never raw clone, TPIDR_EL0 or %gs writes).
+                  (android
+                    ;; Android: Bionic pthread owns the 8 MiB worker stack (rt_pal_thread_spawn_tc sets the tc guard);
+                    ;; the slab emergency TC gets its own 128 KiB mapping (workers live for the process lifetime).
+                    (let ((w i64 (+ warr (* i 192)))
+                          (tc i64 (call "rt_w2p_alloc_thread_tc" 0 3 0 0 0 0 0))
+                          (tid_out i64 (ptr->i64 (alloca 8))))
+                      (if (== tc 0)
+                        (progn
+                          (call-void "rt_spin_unlock" slk)
+                          (call-void "rt_fatal_str" (data "acr_d_msg_sched_err"))
+                          (ret)))
+                      (if (!= slab_en 0)
+                        (let ((etc i64 (sys mmap 0 131072 3 34 -1 0)))
+                          (if (or (<= etc 0) (u> etc -4096))
+                            (progn
+                              (sys-void munmap tc 131072)
+                              (call-void "rt_spin_unlock" slk)
+                              (call-void "rt_fatal_str" (data "acr_d_msg_sched_err"))
+                              (ret)))
+                          (store i64 (i64->ptr tc) 124104 etc)))
+                      (store i64 (i64->ptr w) 72 i)
+                      (store i64 (i64->ptr w) 184 sim_seed)
+                      (store i64 (i64->ptr w) 48 tc)
+                      (store i64 (i64->ptr (+ tc 122880)) 0 1125899906842624)
+                      (store i64 (i64->ptr (+ tc 122888)) 0 0)
+                      (store i64 (i64->ptr (+ tc 122896)) 0 w)
+                      (if (< (call "rt_pal_thread_spawn_tc" (sym-addr "rt_acr_worker_entry") w tc tid_out) 0)
+                        (progn
+                          (if (!= slab_en 0) (sys-void munmap (load i64 (i64->ptr tc) 124104) 131072))
+                          (sys-void munmap tc 131072)
+                          (call-void "rt_spin_unlock" slk)
+                          (call-void "rt_fatal_str" (data "acr_d_msg_sched_err"))
+                          (ret)))))
                   (portable
                     (let* ((w i64 (+ warr (* i 192)))
                            ;; Append a dedicated emergency TC after the OS stack, without reducing stack headroom.
@@ -4707,6 +4765,25 @@
               (if (== rc 0)
                 (call-void "rt_acr_deliver_rmon_down" self_act ref raw_pid 3)))
             (ret (fix-word (shl ref 3)))))))
+
+    ;; Android --acr --lib alien_lib_shutdown gate (host thread, no TC): ACR scheduler workers, reactor, control,
+    ;; dirty-I/O and node threads are detached Bionic pthreads that live for the process, so once any of them started
+    ;; (or a node peer exists) shutdown fails closed with -1 (EBUSY) and the host must not dlclose the library;
+    ;; otherwise it is the stock rt_lib_shutdown (pool workers joined, globals released).
+    (routine "rt_acr_lib_shutdown" () -> (i64)
+      (attrs noguard no-tc)
+      (if (!= (load-acq i64 (i64->ptr (sym-addr "acr_inited")) 0) 0) (ret -1))
+      (if (!= (load-acq i64 (i64->ptr (sym-addr "acr_reactor_inited")) 0) 0) (ret -1))
+      (if (!= (load-acq i64 (i64->ptr (sym-addr "acr_ctrl_inited")) 0) 0) (ret -1))
+      (if (!= (load-acq i64 (i64->ptr (sym-addr "acr_dio_inited")) 0) 0) (ret -1))
+      (if (!= (load-acq i64 (i64->ptr (sym-addr "acr_dio_fast_inited")) 0) 0) (ret -1))
+      (if (!= (load-acq i64 (i64->ptr (sym-addr "acr_node_listen_claimed")) 0) 0) (ret -1))
+      (let ((bk i64 (sym-addr "rt_peer_buckets"))
+            (b i64 0))
+        (while (< b 256)
+          (if (!= (load-acq i64 (i64->ptr (+ bk (shl b 3))) 0) 0) (ret -1))
+          (set! b (+ b 1))))
+      (tailcall "rt_lib_shutdown"))
    ))
 
 ;; Return the complete list of trusted Alien-S v2 (data ...) and (routine ...) forms for the ACR runtime.
@@ -4831,7 +4908,8 @@
       (list "rt_acr_recv" nil (list "val"))
       (list "rt_acr_recv_timeout" (list "val") (list "val"))
       (list "rt_acr_recv_mbox_raw" (list "val") (list "val"))
-      (list "rt_acr_monitor" (list "val") (list "val")))
+      (list "rt_acr_monitor" (list "val") (list "val"))
+      (list "rt_acr_lib_shutdown" nil (list "i64")))
     (xa-acr-links-expected-sigs)))
 
 ;;; ============================================================================

@@ -3,7 +3,8 @@
 ;;; Part 1 builds --lib ELF64 objects for both Android triples from the repo root and audits them with llvm-readobj,
 ;;; llvm-objdump and llvm-nm: machine type, .note.GNU-stack, no text relocation that would force TEXTREL in a
 ;;; shared library, zero glibc-only symbols, zero gs:/FSGSBASE/arch_prctl on x86-64 Android (seccomp-safe TC),
-;;; fail-closed !exec / !actors / !jit, and a generated C99 JNI bridge syntax check against a minimal local jni.h.
+;;; fail-closed !exec (actors compile: Bionic pthread actors and --acr), and a generated C99 JNI bridge syntax check
+;;; against a minimal local jni.h.
 ;;; Part 2 runs when an Android NDK is found (ANDROID_NDK_HOME, ANDROID_NDK_ROOT, ANDROID_NDK or a well-known
 ;;; install directory): it links real Bionic shared libraries (libalien_jni_test.so, -shared -fPIC -llog) and PIE
 ;;; executables (android_smoke, android_libhost, android_jnihost, android_dlhost) with NDK clang for API 26 on both ISAs, audits
@@ -16,8 +17,15 @@
 ;;; executables and shared libraries there for a live device or emulator run. The mt2 audit 45871a80 section pins
 ;;; the AArch64 (arch-id) open flags / stat layout on aarch64-linux-android and aarch64-linux --lib objects, the
 ;;; Android newfstatat-only stat path (no seccomp-killed statx), a zero-leak alien_lib_shutdown under strace, and
-;;; --gc-size reaching the pool / actor nurseries of an x86-64 Linux object. Every optional tool is preflighted;
-;;; a missing one prints [SKIP] and never counts as a pass.
+;;; --gc-size reaching the pool / actor nurseries of an x86-64 Linux object. The --acr section builds the Android ACR
+;;; green-actor fixtures (epoll reactor on Bionic pthreads, tc-r15 on x86-64, zero TPIDR_EL0 writes on AArch64) and
+;;; stock OS-thread actor fixtures for both ISAs, links PIE android_acr_* / android_actors_* / android_acrlib_* /
+;;; android_actorslib_* executables, audits them (UND symbols, GLIBC, TEXTREL, %gs / arch_prctl / TPIDR_EL0 / x18 /
+;;; raw clone, statx / io_uring / epoll_pwait2 syscalls) and runs their static Bionic builds on the host. The Java
+;;; section compiles tests/multi_target/android/AlienBridge.java with javac, runs it on the host JVM against a JNI
+;;; library built from the x86-64 Android object (System.loadLibrary, 4 java.lang.Thread callers) and dexes it with
+;;; d8 (d8 on PATH, or ALIEN_R8_JAR with ALIEN_D8_JAVA) into AlienBridge.dex for Android ART. Every optional tool is
+;;; preflighted; a missing one prints [SKIP] and never counts as a pass.
 
 (import exp.sh :as sh)
 (import exp.str :as s)
@@ -153,12 +161,12 @@
     "  printf(\"AND_PAR:%lld:%lld:%lld\\n\", (long long)a, (long long)b, (long long)c);\n"
     "  alien_lib_shutdown();\n  return (a == 95 && b == 45 && c == 70) ? 0 : 1;\n}\n"))
 
-;; Source using a capability Android denies (cap is "exec" or "actors").
+;; Source using !exec (denied on Android) or !actors (allowed: Bionic pthread actors), selected by cap.
 (def and-denied-src ((cap str)) -> str
   (if (equal cap "exec")
     (cat "(def bad-exec () -> i64 !exec\n  (nth 0 (sys-exec (list \"/bin/true\") \"\")))\n"
          "(export-c \"alien_bad_exec\" bad-exec () -> i64)\n")
-    (cat "(def bad-actor () -> i64 !actors\n  (let ((p (spawn (lambda () 1)))) 1))\n"
+    (cat "(def bad-actor () -> i64 !actors\n  (let ((p (spawn (lambda () 1) nil))) 1))\n"
          "(export-c \"alien_bad_actor\" bad-actor () -> i64)\n")))
 
 ;; Minimal local jni.h for the -fsyntax-only JNI bridge check (works without an NDK on the host).
@@ -505,8 +513,268 @@
              (art0 (sh/getenv "ALIEN_ANDROID_ARTIFACTS"))
              (art (if (null art0) "" art0))
              (_p (print (cat "  [INFO] Android NDK: " root))))
-        (and-ndk-isa (and-ndk-isa st comp bin sysroot (nth 0 (and-isas)) tmp qemu host-m art)
-          comp bin sysroot (nth 1 (and-isas)) tmp qemu host-m art)))))
+        (and-java-suite
+          (and-acr-isa
+            (and-acr-isa
+              (and-ndk-isa (and-ndk-isa st comp bin sysroot (nth 0 (and-isas)) tmp qemu host-m art)
+                comp bin sysroot (nth 1 (and-isas)) tmp qemu host-m art)
+              bin sysroot (nth 0 (and-isas)) tmp qemu host-m art)
+            bin sysroot (nth 1 (and-isas)) tmp qemu host-m art)
+          comp bin tmp host-m art)))))
+
+;; ------------------------------------------------------------------------------------------------
+;; --acr on Android: ACR green actors (epoll reactor, Bionic pthreads) and stock OS-thread actors.
+;; ------------------------------------------------------------------------------------------------
+
+;; Build one Android object through build/alien (extra holds --acr / --lib / --lib-dir flags), returning t on success.
+(def and-cli-build ((tgt str) (src str) (obj str) (extra (list str))) -> bool (!io !exec !fs-ro)
+  (let* ((cmd (append (list "build/alien" "--target" tgt) (append extra (list "--file" src "--out-obj" obj))))
+         (r (sh/exec-timeout 900 nil cmd "")))
+    (if (and (fx= (at r 0) 0) (and-nonempty-p obj))
+      t
+      (progn (print-err (cat "  [CMD] " (str cmd) "\n" (at r 2))) nil))))
+
+;; Compile the four actor fixtures of one ISA into dir: ACR exe + ACR --lib, stock-actor exe + stock-actor --lib.
+(def and-acr-objs ((isa (list str)) (dir str)) -> bool (!io !exec !fs-ro)
+  (let ((tgt (nth 3 isa)))
+    (and (and-cli-build tgt (and-fx "acr.aln") (cat dir "/acr.o") (list "--acr" "--lib-dir" "lib"))
+         (and-cli-build tgt (and-fx "acr_lib.aln") (cat dir "/acrlib.o") (list "--acr" "--lib"))
+         (and-cli-build tgt (and-fx "actors.aln") (cat dir "/actors.o") nil)
+         (and-cli-build tgt (and-fx "actors_lib.aln") (cat dir "/actlib.o") (list "--lib")))))
+
+;; Link the four Bionic API 26 PIE executables of one ISA in dir (16 KiB-aligned LOAD segments); t on success.
+(def and-acr-link ((clang str) (isa (list str)) (dir str)) -> bool (!io !exec)
+  (let ((tg (cat "--target=" (nth 1 isa)))
+        (w (list "-O2" "-Wall" "-Wextra" "-Werror" "-Wl,-z,max-page-size=16384" "-fPIE" "-pie"))
+        (tag (nth 0 isa)))
+    (and (and-run-ok (append (list clang tg) (append w (list (cat dir "/acr.o") "-o" (cat dir "/android_acr_" tag)))))
+         (and-run-ok (append (list clang tg)
+                       (append w (list (and-fx "acr_lib_host.c") (cat dir "/acrlib.o")
+                                       "-o" (cat dir "/android_acrlib_" tag)))))
+         (and-run-ok (append (list clang tg)
+                       (append w (list (cat dir "/actors.o") "-o" (cat dir "/android_actors_" tag)))))
+         (and-run-ok (append (list clang tg)
+                       (append w (list (and-fx "actors_lib_host.c") (cat dir "/actlib.o")
+                                       "-o" (cat dir "/android_actorslib_" tag))))))))
+
+;; Link static Bionic builds of the four executables for a host run (AArch64 at API 29, as in and-ndk-link-static).
+(def and-acr-link-static ((clang str) (isa (list str)) (dir str)) -> bool (!io !exec)
+  (let ((tg (cat "--target=" (nth 2 isa))))
+    (and (and-run-ok (list clang tg "-O2" "-static" (cat dir "/acr.o") "-o" (cat dir "/static_acr")))
+         (and-run-ok (list clang tg "-O2" "-static" (and-fx "acr_lib_host.c") (cat dir "/acrlib.o")
+                           "-o" (cat dir "/static_acrlib")))
+         (and-run-ok (list clang tg "-O2" "-static" (cat dir "/actors.o") "-o" (cat dir "/static_actors")))
+         (and-run-ok (list clang tg "-O2" "-static" (and-fx "actors_lib_host.c") (cat dir "/actlib.o")
+                           "-o" (cat dir "/static_actorslib"))))))
+
+;; The four linked actor executables of one ISA in dir.
+(def and-acr-elfs ((isa (list str)) (dir str)) -> (list str)
+  (let ((tag (nth 0 isa)))
+    (list (cat dir "/android_acr_" tag) (cat dir "/android_acrlib_" tag) (cat dir "/android_actors_" tag)
+          (cat dir "/android_actorslib_" tag))))
+
+;; Disassembly needles an Android object must never contain: TC / TLS clobbers, raw thread creation and syscalls the
+;; app seccomp policy kills (AArch64: clone 220, clone3 435, statx 291, io_uring 425-427, epoll_pwait2 441; x86-64:
+;; clone 56, clone3 435, arch_prctl 158, statx 332, the same io_uring / epoll_pwait2 numbers).
+(def and-acr-bad-needles ((a64-p bool)) -> (list str)
+  (if a64-p
+    (list "msr\ttpidr_el0" "x8, #0xdc " "x8, #0x1b3 " "x8, #0x123 " "x8, #0x1a9 " "x8, #0x1aa " "x8, #0x1ab "
+          "x8, #0x1b9 ")
+    (list "%gs:" "rdgsbase" "wrgsbase" "$0x9e, %eax" "$0x38, %eax" "$0x1b3, %eax" "$0x14c, %eax" "$0x1a9, %eax"
+          "$0x1aa, %eax" "$0x1ab, %eax" "$0x1b9, %eax")))
+
+;; True when some line of an AArch64 disassembly names x18 / w18 as an operand (the Android platform register).
+(def and-x18-p ((ls (list str))) -> bool
+  (cond
+    ((null ls) nil)
+    ((let ((l (car ls)))
+       (or (and-has-p l "\tx18") (and-has-p l " x18,") (and-has-p l " x18]") (and-has-p l "[x18")
+           (and-has-p l "\tw18") (and-has-p l " w18,") (s/ends-with l " x18") (s/ends-with l " w18")))
+     t)
+    (t (and-x18-p (cdr ls)))))
+
+;; Concatenated llvm-objdump -d disassembly of every object in objs.
+(def and-dis-all ((od str) (objs (list str)) (acc str)) -> str !exec
+  (if (null objs)
+    acc
+    (and-dis-all od (cdr objs) (cat acc "\n" (nth 1 (and-run (list od "-d" "--no-show-raw-insn" (car objs))))))))
+
+;; Android --acr and stock-actor checks for one ISA; returns the updated counters.
+(def and-acr-isa ((st (list i64)) (bin str) (sysroot str) (isa (list str)) (tmp str) (qemu str) (host-m str)
+                  (art str)) -> (list i64) (!io !fs !exec)
+  (let* ((tag (nth 0 isa))
+         (dir (cat tmp "/acr_" tag))
+         (_d (sh/mkdir-p dir))
+         (clang (cat bin "/clang"))
+         (ro (cat bin "/llvm-readobj"))
+         (nm (cat bin "/llvm-nm"))
+         (od (cat bin "/llvm-objdump"))
+         (a64-p (equal tag "arm64"))
+         (b-obj (and-acr-objs isa dir))
+         (s1 (and-check st (cat (nth 3 isa) ": --acr exe + --acr --lib and stock-actor exe + --lib objects build"
+                             " (build/alien)")
+               b-obj))
+         (b-link (and b-obj (and-acr-link clang isa dir)))
+         (s2 (and-check s1 (cat tag ": NDK r27c clang links PIE android_acr / android_acrlib / android_actors /"
+                             " android_actorslib (API 26)")
+               b-link))
+         (elfs (and-acr-elfs isa dir))
+         (libdir (cat sysroot "/usr/lib/" (if a64-p "aarch64-linux-android" "x86_64-linux-android") "/26"))
+         (defs (and-defined-set nm (list (cat libdir "/libc.so") (cat libdir "/libm.so") (cat libdir "/libdl.so")
+                                         (cat libdir "/liblog.so"))
+                 (map)))
+         (s3 (and-check s2 (cat tag ": actor PIEs: every strong UND symbol resolved by Bionic API 26, zero GLIBC"
+                             " versions, zero TEXTREL, no W+E / PT_TLS segment")
+               (and b-link (fx> (len defs) 100) (and-all-resolved nm elfs defs) (and-no-glibc ro nm elfs)
+                    (and-no-textrel ro elfs) (and-no-wx-tls ro elfs))))
+         (objs (list (cat dir "/acr.o") (cat dir "/acrlib.o") (cat dir "/actors.o") (cat dir "/actlib.o")))
+         (dis (if b-obj
+                (and-dis-all od objs "")
+                ""))
+         (lc (string-downcase dis))
+         (u-acr (nth 1 (and-run (list nm "-u" (cat dir "/acr.o")))))
+         (u-act (nth 1 (and-run (list nm "-u" (cat dir "/actors.o")))))
+         (d-acr (nth 1 (and-run (list nm (cat dir "/acr.o")))))
+         (s4 (and-check s3 (if a64-p
+                             (cat "arm64: actor objects: zero msr TPIDR_EL0, zero x18 use, zero raw clone/clone3,"
+                                  " statx, io_uring and epoll_pwait2 svc")
+                             (cat "x64: actor objects: zero %gs:, rdgsbase/wrgsbase, arch_prctl, raw clone/clone3,"
+                                  " statx, io_uring and epoll_pwait2 syscalls (tc-r15)"))
+               (and b-obj (fx> (len dis) 1000) (and-none-p lc (and-acr-bad-needles a64-p))
+                    ;; Positive control: the scan sees the raw epoll_pwait reactor syscall (22 / 281).
+                    (and-has-p lc (if a64-p "x8, #0x16 " "$0x119, %eax"))
+                    (or (not a64-p) (not (and-x18-p (s/split-lines lc)))))))
+         (s5 (and-check s4 (cat tag ": ACR + stock actors start threads through Bionic pthread_create and the"
+                             " machine-level rt_pal_pthread_trampoline (epoll reactor stubs, zero abort import)")
+               (and b-obj (and-has-p u-acr "pthread_create") (and-has-p u-act "pthread_create")
+                    (and-has-p d-acr " t rt_pal_pthread_trampoline\n") (and-has-p d-acr "rt_acr_sys_epoll_pwait")
+                    (not (member "abort" (and-nm-names u-acr))) (not (member "abort" (and-nm-names u-act))))))
+         (runnable (if a64-p (or (equal host-m "aarch64") (fx> (len qemu) 0)) (equal host-m "x86_64")))
+         (pre (if (and a64-p (not (equal host-m "aarch64"))) (list qemu) nil))
+         (tool (if a64-p "qemu-aarch64" "x86_64 host"))
+         (b-st (and runnable b-obj (and-acr-link-static clang isa dir)))
+         (r-acr (if b-st (and-host-run pre (list (cat dir "/static_acr") dir)) (list 1 "")))
+         (r-act (if b-st (and-host-run pre (list (cat dir "/static_actors"))) (list 1 "")))
+         (r-lp (if b-st (and-host-run pre (list (cat dir "/static_acrlib") "pure")) (list 1 "")))
+         (r-lf (if b-st (and-host-run pre (list (cat dir "/static_acrlib") "fan")) (list 1 "")))
+         (r-al (if b-st (and-host-run pre (list (cat dir "/static_actorslib"))) (list 1 "")))
+         (_i (if b-st
+               (print (cat "  [INFO] " tag " acr: " (s/replace-all (s-trim-nl (nth 1 r-acr)) "\n" " | ") " || "
+                           (s-trim-nl (nth 1 r-lp)) " | " (s-trim-nl (nth 1 r-lf)) " | " (s-trim-nl (nth 1 r-al))))
+               nil))
+         (n6 (cat tag ": static Bionic --acr run (256-actor fanout, 2000-round ping-pong, capture copy, recv-timeout"
+                  " timers, TCP 127.0.0.1 + AF_UNIX echo on the epoll reactor, several scheduler pthreads)"))
+         (s6 (if runnable
+               (and-check s5 n6 (and b-st (fx= (nth 0 r-acr) 0) (and-has-p (nth 1 r-acr) "ACR:PASS")))
+               (and-skip s5 n6 tool)))
+         (n7 (cat tag ": static Bionic --acr --lib: pure calls shut down cleanly (0); after green actors ran from the"
+                  " host thread alien_lib_shutdown fails closed with -1 (EBUSY, dlclose unsafe)"))
+         (s7 (if runnable
+               (and-check s6 n7 (and b-st (fx= (nth 0 r-lp) 0) (fx= (nth 0 r-lf) 0)
+                                     (and-has-p (nth 1 r-lp) "shutdown=0") (and-has-p (nth 1 r-lf) "shutdown=-1")))
+               (and-skip s6 n7 tool)))
+         (n8 (cat tag ": static Bionic stock actors: 32-actor fanout, ping-pong, recv-timeout, trapping actor"
+                  " isolated; --lib shutdown stops and joins every actor pthread (0, thread count restored)"))
+         (s8 (if runnable
+               (and-check s7 n8 (and b-st (fx= (nth 0 r-act) 0) (and-has-p (nth 1 r-act) "ACTORS:PASS")
+                                     (fx= (nth 0 r-al) 0) (and-has-p (nth 1 r-al) "ACTLIB:PASS")))
+               (and-skip s7 n8 tool)))
+         (_a (if (and b-link (fx> (len art) 0))
+               (progn
+                 (sh/mkdir-p (cat art "/" tag))
+                 (print (cat "  [INFO] " tag " actor artifacts "
+                             (if (and-copy-all elfs (cat art "/" tag)) "copied to " "FAILED to copy to ") art "/" tag)))
+               nil)))
+    s8))
+
+;; ------------------------------------------------------------------------------------------------
+;; Java: com.example.AlienBridge over libalien_jni_test (javac, host JVM JNI run, d8 dex for Android ART).
+;; ------------------------------------------------------------------------------------------------
+
+;; JDK home of a javac path (its realpath's grandparent directory), or "".
+(def and-jdk-home ((javac str)) -> str !exec
+  (let ((r (and-run (list "realpath" javac))))
+    (if (fx= (nth 0 r) 0) (sh/dirname (sh/dirname (s-trim-nl (nth 1 r)))) "")))
+
+;; d8 command prefix: d8 on the tool path, else ALIEN_R8_JAR run by ALIEN_D8_JAVA (default java); nil when absent.
+(def and-d8-cmd () -> any (!fs-ro !exec)
+  (let ((d8 (and-tool (list "d8")))
+        (jar (sh/getenv "ALIEN_R8_JAR"))
+        (jv (sh/getenv "ALIEN_D8_JAVA")))
+    (cond
+      ((fx> (len d8) 0) (list d8))
+      ((and (stringp jar) (and-file-p jar)) (list (if (stringp jv) jv "java") "-cp" jar "com.android.tools.r8.D8"))
+      (t nil))))
+
+;; Java checks: javac compile, host JVM JNI run (x86-64 hosts) and d8 dex; returns the updated counters.
+(def and-java-suite ((st (list i64)) (comp str) (bin str) (tmp str) (host-m str) (art str)) -> (list i64)
+  (!io !fs !exec)
+  (let* ((javac (and-tool (list "javac")))
+         (java (and-tool (list "java")))
+         (cc (and-tool (list "cc" "gcc" "clang")))
+         (dir (cat tmp "/java"))
+         (_d (sh/mkdir-p (cat dir "/cls")))
+         (jsrc (and-fx "AlienBridge.java"))
+         (cls (cat dir "/cls/com/example/AlienBridge.class"))
+         (rc (if (fx> (len javac) 0)
+               (and-run (list javac "-source" "8" "-target" "8" "-nowarn" "-d" (cat dir "/cls") jsrc))
+               (list 1 "" "no javac")))
+         (b-cls (and (fx= (nth 0 rc) 0) (and-nonempty-p cls)))
+         (s1 (if (fx= (len javac) 0)
+               (and-skip st "javac compiles com.example.AlienBridge (System.loadLibrary + 4 java.lang.Thread)" "javac")
+               (and-check st "javac compiles com.example.AlienBridge (System.loadLibrary + 4 java.lang.Thread)" b-cls)))
+         (jdk (if (fx> (len javac) 0) (and-jdk-home javac) ""))
+         (shim (cat dir "/shim/android"))
+         (_s (sh/mkdir-p shim))
+         (_h (write-file (cat shim "/log.h")
+               (cat "#ifndef ALIEN_SHIM_ANDROID_LOG_H\n#define ALIEN_SHIM_ANDROID_LOG_H\n#define ANDROID_LOG_ERROR 6\n"
+                    "int __android_log_print(int prio, const char *tag, const char *fmt, ...);\n#endif\n")))
+         (jvm-name (cat "host JVM: System.loadLibrary(\"alien_jni_test\") over the x86-64-linux-android --lib object,"
+                        " compute(1)=227, sum16()=136, 4 concurrent java.lang.Thread callers"))
+         (host-ok (equal host-m "x86_64"))
+         (s2 (cond
+               ((not host-ok) (and-skip s1 jvm-name "x86_64 host"))
+               ((fx= (len java) 0) (and-skip s1 jvm-name "java"))
+               ((fx= (len cc) 0) (and-skip s1 jvm-name "cc"))
+               (t (let* ((obj (cat dir "/lib_x64.o"))
+                         (b (and-build comp "x86-64-linux-android" (and-fx "lib.aln") obj (cat dir "/and_lib.h")))
+                         (so (cat dir "/libalien_jni_test.so"))
+                         (rl (if b
+                               (and-run (list cc "-shared" "-fPIC" "-O2" "-pthread" "-I" (cat jdk "/include")
+                                              "-I" (cat jdk "/include/linux") "-I" (cat dir "/shim") "-I" dir
+                                              (and-fx "jni_bridge.c") (and-fx "log_stub.c") obj "-o" so))
+                               (list 1 "" "not built")))
+                         (rr (if (and b-cls (fx= (nth 0 rl) 0))
+                               (sh/exec-timeout 120 nil (list java (cat "-Djava.library.path=" dir) "-cp" (cat dir "/cls")
+                                                              "com.example.AlienBridge") "")
+                               (vec 1 "" (nth 2 rl))))
+                         (_p (print (cat "  [INFO] " (s-trim-nl (at rr 1))))))
+                    (and-check s1 jvm-name (and (fx= (at rr 0) 0) (and-has-p (at rr 1) "ALIENBRIDGE:PASS")))))))
+         (d8 (and-d8-cmd))
+         (dex (cat dir "/dex/classes.dex"))
+         (_m (sh/mkdir-p (cat dir "/dex")))
+         (rt-jar (cat jdk "/jre/lib/rt.jar"))
+         (libargs (if (and-file-p rt-jar) (list "--lib" rt-jar) nil))
+         (rd (if (and b-cls (not (null d8)))
+               (sh/exec-timeout 600 nil
+                 (append d8 (append (list "--release" "--min-api" "26" "--output" (cat dir "/dex"))
+                              (append libargs (list cls (cat dir "/cls/com/example/AlienBridge$1.class")))))
+                 "")
+               (vec 1 "" "no d8")))
+         (magic (if (and-file-p dex) (sub (read-file dex) 0 4) ""))
+         (d8-name "d8 dexes AlienBridge into AlienBridge.dex (dex 03x magic, --min-api 26) for Android ART dalvikvm")
+         (s3 (if (null d8)
+               (and-skip s2 d8-name "d8 (or ALIEN_R8_JAR)")
+               (and-check s2 d8-name (and (fx= (at rd 0) 0) (equal magic "dex\n")))))
+         (_a (if (and (fx> (len art) 0) (and-file-p dex))
+               (progn
+                 (sh/mkdir-p (cat art "/arm64"))
+                 (sh/mkdir-p (cat art "/x64"))
+                 (sh/cp-file dex (cat art "/arm64/AlienBridge.dex"))
+                 (sh/cp-file dex (cat art "/x64/AlienBridge.dex"))
+                 (print (cat "  [INFO] AlienBridge.dex copied to " art "/{arm64,x64}")))
+               nil)))
+    s3))
 
 ;; mt2 audit 45871a80 (C1/H2): --lib source reaching sys-readdir (O_DIRECTORY|O_CLOEXEC), append-file (O_NOFOLLOW)
 ;; and sys-stat (statx / newfstatat).
@@ -852,10 +1120,11 @@
                           "--file" (cat tmp "/bad_exec.aln") "--out-obj" (cat tmp "/bad1.o"))))
          (r-ac (and-run (list comp "--call" "xa-compile-air-obj-cli" "--" "--target" "x86-64-linux-android" "--lib"
                           "--file" (cat tmp "/bad_actors.aln") "--out-obj" (cat tmp "/bad2.o"))))
-         (st3 (and-check st2 "Android rejects !exec and !actors at compile time (CAP-DENY-ANDROID)"
+         (st3 (and-check st2 (cat "Android rejects !exec at compile time (CAP-DENY-ANDROID) and compiles !actors"
+                                  " (Bionic pthread actors)")
                 (and (and-has-p (nth 2 r-ex) "capability not supported on target: exec")
-                     (and-has-p (nth 2 r-ac) "capability not supported on target: actors")
-                     (not (and-file-p (cat tmp "/bad1.o"))) (not (and-file-p (cat tmp "/bad2.o"))))))
+                     (fx= (nth 0 r-ac) 0) (and-nonempty-p (cat tmp "/bad2.o"))
+                     (not (and-file-p (cat tmp "/bad1.o"))))))
          (st4 (if (not (and-file-p ro))
                 (and-skip st3 "Android ELF64 readobj checks" "llvm-readobj")
                 (let* ((ra (nth 1 (and-run (list ro "-h" "-S" "-r" a64-obj))))

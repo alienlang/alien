@@ -2420,6 +2420,21 @@ func xaAirRtW2pLockCodecRoutines() any {
 					},
 					[]any{alSym("ret")},
 				},
+				[]any{
+					alSym("android"),
+					[]any{
+						alSym("if"),
+						[]any{alSym("<"), alSym("tid"), 0},
+						[]any{
+							alSym("xadd"),
+							alSym("i64"),
+							[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "rt_lib_thr_live"}},
+							0,
+							-1,
+						},
+					},
+					[]any{alSym("ret")},
+				},
 				[]any{alSym("portable"), []any{alSym("ret")}},
 			},
 		},
@@ -2704,6 +2719,11 @@ func xaAirRtW2pLockCodecRoutines() any {
 														alSym("i64"),
 														[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("cur")}, 16},
 													},
+												},
+												[]any{
+													alSym("if"),
+													[]any{alSym("<"), alSym("tid"), 0},
+													[]any{alSym("call-void"), "rt_pal_thread_join", alSym("tid")},
 												},
 												[]any{
 													alSym("if"),
@@ -26090,6 +26110,7 @@ func xaAirRtW2pActorRoutines() any {
 					[]any{alSym("call-void"), "rt_lib_thr_key_clear", []any{alSym("tc-load"), alSym("base")}},
 				},
 				[]any{alSym("apple"), []any{alSym("call-void"), "rt_ffi_cleanup_unwind", 0}},
+				[]any{alSym("android"), []any{alSym("call-void"), "rt_ffi_cleanup_unwind", 0}},
 			},
 			[]any{
 				alSym("let"),
@@ -26191,6 +26212,7 @@ func xaAirRtW2pActorRoutines() any {
 				[]any{alSym("static"), []any{alSym("progn")}},
 				[]any{alSym("linux"), []any{alSym("call-void"), "rt_lib_stop_check"}},
 				[]any{alSym("apple"), []any{alSym("call-void"), "rt_lib_stop_check"}},
+				[]any{alSym("android"), []any{alSym("call-void"), "rt_lib_stop_check"}},
 			},
 			[]any{alSym("call-void"), "rt_w2p_reap_dead_threads"},
 			[]any{alSym("call-void"), "rt_w2p_enter_multicore"},
@@ -27329,6 +27351,28 @@ func xaAirRtW2pActorRoutines() any {
 													},
 													[]any{
 														alSym("apple"),
+														[]any{
+															alSym("if"),
+															[]any{
+																alSym("!="),
+																[]any{
+																	alSym("load-acq"),
+																	alSym("i64"),
+																	[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "rt_lib_stopping"}},
+																	0,
+																},
+																0,
+															},
+															[]any{
+																alSym("progn"),
+																[]any{alSym("xadd"), alSym("i64"), alSym("ap"), 32, -1},
+																[]any{alSym("call-void"), "rt_lib_stop_check"},
+																[]any{alSym("ret"), []any{nil}, 0},
+															},
+														},
+													},
+													[]any{
+														alSym("android"),
 														[]any{
 															alSym("if"),
 															[]any{
@@ -28894,6 +28938,57 @@ func xaAirRtW2pTcpRoutines() any {
 						[]any{alSym("static"), []any{alSym("progn")}},
 						[]any{
 							alSym("linux"),
+							[]any{
+								alSym("if"),
+								[]any{
+									alSym("!="),
+									[]any{
+										alSym("load-acq"),
+										alSym("i64"),
+										[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "rt_lib_stopping"}},
+										0,
+									},
+									0,
+								},
+								[]any{alSym("ret"), 0},
+							},
+							[]any{
+								alSym("store"),
+								alSym("i32"),
+								alSym("pfd"),
+								0,
+								[]any{alSym("trunc"), alSym("i32"), alSym("fd")},
+							},
+							[]any{alSym("store"), alSym("i16"), alSym("pfd"), 4, []any{alSym("trunc"), alSym("i16"), 1}},
+							[]any{alSym("store"), alSym("i16"), alSym("pfd"), 6, []any{alSym("trunc"), alSym("i16"), 0}},
+							[]any{alSym("store"), alSym("i64"), alSym("ts"), 0, 0},
+							[]any{alSym("store"), alSym("i64"), alSym("ts"), 8, 100000000},
+							[]any{
+								alSym("let"),
+								[]any{
+									[]any{
+										alSym("prc"),
+										alSym("i64"),
+										[]any{
+											alSym("sys"),
+											alSym("ppoll"),
+											[]any{alSym("ptr->i64"), alSym("pfd")},
+											1,
+											[]any{alSym("ptr->i64"), alSym("ts")},
+											0,
+											8,
+										},
+									},
+								},
+								[]any{
+									alSym("if"),
+									[]any{alSym("or"), []any{alSym("=="), alSym("prc"), 0}, []any{alSym("=="), alSym("prc"), -4}},
+									[]any{alSym("continue")},
+								},
+							},
+						},
+						[]any{
+							alSym("android"),
 							[]any{
 								alSym("if"),
 								[]any{

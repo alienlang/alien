@@ -10952,9 +10952,10 @@
 (def xa-tgt-cap-deny-win64 () -> int
   (xa-air-cap-bit "jit"))
 
-;; Return the Android NDK denied capability bitmask (!exec | !actors | !jit).
+;; Return the Android NDK denied capability bitmask (!exec | !jit): app sandboxes forbid exec and W^X JIT pages, while
+;; actors run on Bionic pthreads (stock OS-thread actors and the --acr epoll green-actor runtime).
 (def xa-tgt-cap-deny-android () -> int
-  (fxor (xa-air-cap-bit "exec") (fxor (xa-air-cap-bit "actors") (xa-air-cap-bit "jit"))))
+  (fxor (xa-air-cap-bit "exec") (xa-air-cap-bit "jit")))
 
 ;; Reject capabilities without a runtime implementation on browser wasm32.
 (def xa-tgt-cap-deny-wasm-unknown () -> int
@@ -44757,11 +44758,21 @@
                     (xadd i64 (i64->ptr (sym-addr "rt_lib_thr_live")) 0 -1))
                   (ret (- 0 (call "rt_pal_map_os_errno" crc)))))
               (ret (load i64 (i64->ptr hout_i) 0)))))
-        ;; Android: caller-owned-stack runtime threads are never raw-cloned (the clone trampoline would overwrite
-        ;; Bionic's TPIDR_EL0 / leave tc-r15 threads without a TCB), so report -ENOSYS. The pool starts its workers
-        ;; through Bionic pthread_create instead (rt_pal_thread_spawn_tc); actor and node threads are compile-time
-        ;; denied on Android (!actors).
-        (android (ret -38))
+        ;; Android: never raw-cloned (the clone trampoline would overwrite Bionic's TPIDR_EL0 / leave tc-r15 threads
+        ;; without a TCB, and app seccomp policy expects Bionic threads). Actor and node threads start through Bionic
+        ;; pthread_create on a pthread-owned 8 MiB stack (rt_pal_thread_spawn_tc_opts and the machine-level start
+        ;; trampoline); the caller's mapping stays unused until the reaper unmaps it after [tc+192] = 1. While a library
+        ;; is initialized a counted thread is joinable and counted in rt_lib_thr_live (rt_pal_thread_handle tags it with
+        ;; bit 63) so alien_lib_shutdown can wait for and pthread_join it. Returns the pthread_t or -PAL_E*.
+        (android
+          (let* ((hout_i i64 (ptr->i64 (alloca 16)))
+                 (lib_p i64 (if (and (!= counted 0)
+                                     (!= (load-acq i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0) 0)) 1 0))
+                 (rc i64 0))
+            (store i64 (i64->ptr hout_i) 0 0)
+            (set! rc (call "rt_pal_thread_spawn_tc_opts" entry arg tc hout_i lib_p lib_p))
+            (if (< rc 0) (ret rc))
+            (ret (load i64 (i64->ptr hout_i) 0))))
         (portable
           (tailcall "rt_clone_thread" entry arg (+ sbase (- ssz 16)) tc))))
 
@@ -44775,6 +44786,12 @@
         (static (ret (sys gettid)))
         (linux (ret (call-ext-raw "pthread_self" 0)))
         (apple
+          (if (!= (load-acq i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0) 0)
+            (ret (or (call-ext-raw "pthread_self" 0) (shl 1 63))))
+          (ret 0))
+        ;; Android: the same tagging for the joinable library threads rt_pal_spawn_thread starts (Bionic recycles kernel
+        ;; tids, so the reaper keys on the trampoline's [tc+192] flag, never on a tid).
+        (android
           (if (!= (load-acq i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0) 0)
             (ret (or (call-ext-raw "pthread_self" 0) (shl 1 63))))
           (ret 0))
@@ -44801,7 +44818,10 @@
         (linux
           (if (!= h 0) (call-ext-raw-void "pthread_join" 0 h 0))
           (ret))
+        ;; Android: a raw pool-worker pthread_t (positive) or a bit-63 tagged rt_pal_thread_handle value.
         (android
+          (if (< h 0)
+            (progn (call-ext-raw-void "pthread_join" 0 (and h 9223372036854775807) 0) (ret)))
           (if (!= h 0) (call-ext-raw-void "pthread_join" 0 h 0))
           (ret))
         (apple
@@ -44891,8 +44911,8 @@
     ;; {entry_fn, arg, tc, flags}, launching the machine-level rt_pal_pthread_trampoline (xa-air-rt-pal-a64-pthread-tramp-ir,
     ;; xa-air-rt-pal-x64-pthread-tramp-ir) so pthread owns and reclaims the stack on exit. Apple: joinable == 0 detaches
     ;; the thread; otherwise it stays joinable and must be reaped with pthread_join, and counted != 0 adds it to
-    ;; rt_lib_thr_live before it can run (undone when pthread_create fails). Android ignores both: its pool workers
-    ;; stay joinable and every other thread is detached. Writes the pthread_t to out_tid; returns 0 or -PAL_E*.
+    ;; rt_lib_thr_live before it can run (undone when pthread_create fails). Android honors both the same way, and its
+    ;; pool workers always stay joinable. Writes the pthread_t to out_tid; returns 0 or -PAL_E*.
     (routine "rt_pal_thread_spawn_tc_opts" ((entry_fn i64) (arg i64) (tc i64) (out_tid i64) (joinable i64)
                                             (counted i64)) -> (i64)
       (attrs noguard)
@@ -44961,8 +44981,10 @@
               ;; Bionic PTHREAD_CREATE_DETACHED is 1 (libSystem uses 2); Bionic reclaims the 8 MiB stack and thread
               ;; record when the start routine returns. Pool workers stay joinable (the default): rt_pool_ensure_init
               ;; records their pthread_t in rt_lib_pool_thr and alien_lib_shutdown joins them (rt_lib_stop_pool), so
-              ;; no worker is still in library code once it returns. sizeof(pthread_attr_t) is 56 on LP64 Bionic.
-              (if (!= entry_fn (sym-addr "rt_pool_worker_entry"))
+              ;; no worker is still in library code once it returns. Library actor and node threads (joinable != 0,
+              ;; from rt_pal_spawn_thread) stay joinable too and are joined by the reaper or rt_lib_reap_all; ACR and
+              ;; other runtime threads are detached. sizeof(pthread_attr_t) is 56 on LP64 Bionic.
+              (if (and (== joinable 0) (!= entry_fn (sym-addr "rt_pool_worker_entry")))
                 (call-ext-raw-void "pthread_attr_setdetachstate" 0 attr_i 1))
               (let ((rc2 i64 (sext i64 (trunc i32 (call-ext-raw "pthread_attr_setstacksize" 0 attr_i 8388608)))))
                 (if (!= rc2 0)
@@ -44970,11 +44992,15 @@
                     (call-ext-raw-void "pthread_attr_destroy" 0 attr_i)
                     (call-ext-raw-void "free" 0 pkt)
                     (ret (- 0 (call "rt_pal_map_os_errno" rc2)))))
+                (if (!= counted 0)
+                  (xadd i64 (i64->ptr (sym-addr "rt_lib_thr_live")) 0 1))
                 (let ((rc3 i64 (sext i64 (trunc i32 (call-ext-raw "pthread_create" 0 out_tid attr_i
                                                        (sym-addr "rt_pal_pthread_trampoline") pkt)))))
                   (call-ext-raw-void "pthread_attr_destroy" 0 attr_i)
                   (if (!= rc3 0)
                     (progn
+                      (if (!= counted 0)
+                        (xadd i64 (i64->ptr (sym-addr "rt_lib_thr_live")) 0 -1))
                       (call-ext-raw-void "free" 0 pkt)
                       (ret (- 0 (call "rt_pal_map_os_errno" rc3)))))
                   (ret 0))))))
@@ -47343,8 +47369,8 @@
           (ret))
         (portable (ret))))
 
-    ;; Trap the calling runtime thread once alien_lib_shutdown started stopping library threads (Linux and Apple
-    ;; --lib/.o): blocked receivers, spawn, and node readers unwind through their normal exit paths.
+    ;; Trap the calling runtime thread once alien_lib_shutdown started stopping library threads (Linux, Apple and
+    ;; Android --lib/.o): blocked receivers, spawn, and node readers unwind through their normal exit paths.
     (routine "rt_lib_stop_check" () -> ()
       (attrs noguard)
       (impl
@@ -47354,6 +47380,10 @@
             (call-void "rt_fatal_str" (data "rt_d_lib_stopping_msg")))
           (ret))
         (apple
+          (if (!= (load-acq i64 (i64->ptr (sym-addr "rt_lib_stopping")) 0) 0)
+            (call-void "rt_fatal_str" (data "rt_d_lib_stopping_msg")))
+          (ret))
+        (android
           (if (!= (load-acq i64 (i64->ptr (sym-addr "rt_lib_stopping")) 0) 0)
             (call-void "rt_fatal_str" (data "rt_d_lib_stopping_msg")))
           (ret))
@@ -47367,6 +47397,22 @@
       (impl
         (static (ret))
         (linux
+          (let ((alp i64 (sym-addr "rt_actor_lock"))
+                (bkts i64 (sym-addr "rt_actor_buckets"))
+                (b i64 0))
+            (while (!= (xchg i64 (i64->ptr alp) 0 1) 0)
+              (spin-hint))
+            (while (< b 1024)
+              (let ((cur i64 (load-acq i64 (i64->ptr (+ bkts (shl b 3))) 0)))
+                (while (!= cur 0)
+                  (xadd i64 (i64->ptr cur) 32 2)
+                  (sys-void futex (+ cur 32) 129 2147483647 0 0 0)
+                  (set! cur (load-acq i64 (i64->ptr cur) 8))))
+              (set! b (+ b 1)))
+            (store-rel i64 (i64->ptr alp) 0 0))
+          (ret))
+        ;; Android: Linux kernel futexes, exactly as on Linux.
+        (android
           (let ((alp i64 (sym-addr "rt_actor_lock"))
                 (bkts i64 (sym-addr "rt_actor_buckets"))
                 (b i64 0))
@@ -47420,6 +47466,21 @@
                         (store-rel i64 (i64->ptr sp) 0 (or cur (shl 1 41))))))))
               (set! i (+ i 1))))
           (ret))
+        (android
+          (let ((slots i64 (sym-addr "rt_hs_slots"))
+                (e_bit i64 (shl 1 40))
+                (i i64 0))
+            (while (< i 32)
+              (let* ((sp i64 (+ slots (shl i 3)))
+                     (cur i64 (load-acq i64 (i64->ptr sp) 0)))
+                (if (and (!= cur 0) (u< cur e_bit))
+                  (let-mv ((old i64) (ok b1)) (cas i64 (i64->ptr sp) 0 cur (or cur e_bit))
+                    (if ok
+                      (progn
+                        (sys-void shutdown (- cur 1) 2)
+                        (store-rel i64 (i64->ptr sp) 0 (or cur (shl 1 41))))))))
+              (set! i (+ i 1))))
+          (ret))
         (apple
           (let ((slots i64 (sym-addr "rt_hs_slots"))
                 (e_bit i64 (shl 1 40))
@@ -47439,8 +47500,8 @@
 
     ;; Join and unmap every runtime thread on the dead-thread list (stack mapping + TC with any heaps left). Called by
     ;; alien_lib_shutdown only after rt_lib_thr_live reached 0, i.e. every counted thread already pushed its node. An
-    ;; Apple node without a joinable handle (a detached ACR thread) is freed only once its pthread trampoline
-    ;; published the [tc+192] exit flag, its last access to the TC.
+    ;; Apple or Android node without a joinable handle (a detached ACR thread) is freed only once its pthread
+    ;; trampoline published the [tc+192] exit flag, its last access to the TC.
     (routine "rt_lib_reap_all" () -> ()
       (attrs noguard no-tc)
       (impl
@@ -47465,6 +47526,30 @@
                   (set! cur nxt)))))
           (ret))
         (apple
+          (let ((lk ptr (i64->ptr (sym-addr "rt_dead_thr_lock")))
+                (hd ptr (i64->ptr (sym-addr "rt_dead_thr_head"))))
+            (while (!= (xchg i64 lk 0 1) 0)
+              (spin-hint))
+            (let ((cur i64 (load i64 hd 0)))
+              (store i64 hd 0 0)
+              (store-rel i64 lk 0 0)
+              (while (!= cur 0)
+                (let ((nxt i64 (load i64 (i64->ptr cur) 32))
+                      (sb i64 (load i64 (i64->ptr cur) 0))
+                      (ssz i64 (load i64 (i64->ptr cur) 8))
+                      (tc i64 (load i64 (i64->ptr cur) 16))
+                      (h i64 (load i64 (i64->ptr cur) 24)))
+                  (call-void "rt_pal_thread_join" h)
+                  ;; A detached ACR thread has no joinable handle: wait for its trampoline's [tc+192] exit flag.
+                  (if (and (>= h 0) (!= tc 0))
+                    (while (== (load-acq i64 (i64->ptr (+ tc 192)) 0) 0)
+                      (call-void "rt_pal_sched_yield_raw")))
+                  (if (!= tc 0) (call-void "rt_lib_tc_free" tc))
+                  (if (and (!= sb 0) (> ssz 0)) (call-void "rt_pal_munmap_raw" sb ssz))
+                  (set! cur nxt)))))
+          (ret))
+        ;; Android: joinable library threads (bit 63 handles) are joined; detached ACR threads wait for [tc+192].
+        (android
           (let ((lk ptr (i64->ptr (sym-addr "rt_dead_thr_lock")))
                 (hd ptr (i64->ptr (sym-addr "rt_dead_thr_head"))))
             (while (!= (xchg i64 lk 0 1) 0)
@@ -47696,10 +47781,34 @@
           (call-void "rt_lib_stop_pool")
           (store-rel i64 (i64->ptr (sym-addr "rt_lib_stopping")) 0 0)
           (ret 0))
-        ;; Android: actor and node threads are compile-time denied (!actors), so the joinable pool workers are the
-        ;; only library-created threads; rt_lib_stop_pool joins every one before shutdown frees anything.
+        ;; Android: the Apple protocol (joinable, counted library actor and node threads; Linux futex wakes).
         (android
           (store-rel i64 (i64->ptr (sym-addr "rt_lib_stopping")) 0 1)
+          (call-void "rt_lib_wake_actors")
+          (let ((lfd i64 (load-acq i64 (i64->ptr (sym-addr "rt_listen_fd")) 0)))
+            (if (>= lfd 0) (sys-void shutdown lfd 2)))
+          (call-void "rt_lib_evict_handshakes")
+          (let ((waited i64 0)
+                (ts i64 (ptr->i64 (alloca 16))))
+            (store i64 (i64->ptr ts) 0 0)
+            (store i64 (i64->ptr ts) 8 1000000)
+            (while (!= (load-acq i64 (i64->ptr (sym-addr "rt_lib_thr_live")) 0) 0)
+              (if (>= waited 5000)
+                (progn
+                  (store-rel i64 (i64->ptr (sym-addr "rt_lib_stopping")) 0 0)
+                  (ret -1)))
+              (if (== (and waited 63) 0)
+                (progn
+                  (call-void "rt_lib_wake_actors")
+                  (call-void "rt_lib_evict_handshakes")))
+              (sys-void nanosleep ts 0)
+              (set! waited (+ waited 1))))
+          (call-void "rt_lib_reap_all")
+          (let ((lfd2 i64 (load-acq i64 (i64->ptr (sym-addr "rt_listen_fd")) 0)))
+            (if (>= lfd2 0)
+              (progn
+                (store-rel i64 (i64->ptr (sym-addr "rt_listen_fd")) 0 -1)
+                (sys-void close lfd2))))
           (call-void "rt_lib_stop_pool")
           (store-rel i64 (i64->ptr (sym-addr "rt_lib_stopping")) 0 0)
           (ret 0))
@@ -76479,6 +76588,12 @@
           (if (< tid 0)
             (xadd i64 (i64->ptr (sym-addr "rt_lib_thr_live")) 0 -1))
           (ret))
+        ;; Android: only joinable (bit 63 tagged) library actor and node threads were counted; ACR threads push their
+        ;; positive kernel tid.
+        (android
+          (if (< tid 0)
+            (xadd i64 (i64->ptr (sym-addr "rt_lib_thr_live")) 0 -1))
+          (ret))
         (portable (ret))))
 
     ;; Return 1 once the exited runtime thread `tid` no longer uses its stack/TC: /proc/self/task/<tid> is gone, or on
@@ -76547,12 +76662,14 @@
                         (store i64 (i64->ptr cur) 32 keep)
                         (set! keep cur))))
                   (android
-                    ;; Android: detached Bionic pthreads (rt_pal_thread_spawn_tc) recycle their kernel tid, so the
-                    ;; trampoline's [tc+192] = 1 release store is the only safe "left Alien code" signal.
+                    ;; Android: Bionic pthreads recycle their kernel tid, so the trampoline's [tc+192] = 1 release
+                    ;; store is the only safe "left Alien code" signal; a joinable library thread (bit 63 handle from
+                    ;; rt_pal_thread_handle) is then pthread_join'ed, which returns at once.
                     (if (!= (load-acq i64 (i64->ptr (+ (load i64 (i64->ptr cur) 16) 192)) 0) 0)
                       (let ((sb i64 (load i64 (i64->ptr cur) 0))
                             (ssz i64 (load i64 (i64->ptr cur) 8))
                             (tc i64 (load i64 (i64->ptr cur) 16)))
+                        (if (< tid 0) (call-void "rt_pal_thread_join" tid))
                         (if (and (!= sb 0) (> ssz 0)) (sys-void munmap sb ssz))
                         (if (!= tc 0) (sys-void munmap tc 131072)))
                       (progn
@@ -82054,6 +82171,8 @@
           (call-void "rt_ffi_cleanup_unwind" 0)
           (call-void "rt_lib_thr_key_clear" (tc-load base)))
         (apple
+          (call-void "rt_ffi_cleanup_unwind" 0))
+        (android
           (call-void "rt_ffi_cleanup_unwind" 0)))
       (let ((sb i64 (load i64 (i64->ptr act) 64))
             (ssz i64 (load i64 (i64->ptr act) 72))
@@ -82080,7 +82199,8 @@
       (impl
         (static (progn))
         (linux (call-void "rt_lib_stop_check"))
-        (apple (call-void "rt_lib_stop_check")))
+        (apple (call-void "rt_lib_stop_check"))
+        (android (call-void "rt_lib_stop_check")))
       (call-void "rt_w2p_reap_dead_threads")
       (call-void "rt_w2p_enter_multicore")
       ;; Pre-intern 'ok, 'err, 'down, 'normal, 'error, 'noproc permanently so rt_b_xa_try /
@@ -82424,6 +82544,12 @@
                                 (call-void "rt_lib_stop_check")
                                 (ret (nil) 0))))
                           (apple
+                            (if (!= (load-acq i64 (i64->ptr (sym-addr "rt_lib_stopping")) 0) 0)
+                              (progn
+                                (xadd i64 ap 32 -1)
+                                (call-void "rt_lib_stop_check")
+                                (ret (nil) 0))))
+                          (android
                             (if (!= (load-acq i64 (i64->ptr (sym-addr "rt_lib_stopping")) 0) 0)
                               (progn
                                 (xadd i64 ap 32 -1)
@@ -82802,7 +82928,7 @@
           (set! d (+ d 1)))
         (ret 0)))
 
-    ;; Read exactly n bytes from fd into buf; returns 1, or 0 on EOF/error. On Linux and Apple --lib/.o the reader waits
+    ;; Read exactly n bytes from fd into buf; returns 1, or 0 on EOF/error. On Linux, Apple and Android --lib/.o the reader waits
     ;; in 100 ms ppoll slices and gives up once alien_lib_shutdown raised rt_lib_stopping, so node readers can be joined.
     (routine "rt_w2p_read_exact" ((fd i64) (buf i64) (n i64)) -> (i64)
       (attrs noguard)
@@ -82815,6 +82941,15 @@
           (impl
             (static (progn))
             (linux
+              (if (!= (load-acq i64 (i64->ptr (sym-addr "rt_lib_stopping")) 0) 0) (ret 0))
+              (store i32 pfd 0 (trunc i32 fd))
+              (store i16 pfd 4 (trunc i16 1))
+              (store i16 pfd 6 (trunc i16 0))
+              (store i64 ts 0 0)
+              (store i64 ts 8 100000000)
+              (let ((prc i64 (sys ppoll (ptr->i64 pfd) 1 (ptr->i64 ts) 0 8)))
+                (if (or (== prc 0) (== prc -4)) (continue))))
+            (android
               (if (!= (load-acq i64 (i64->ptr (sym-addr "rt_lib_stopping")) 0) 0) (ret 0))
               (store i32 pfd 0 (trunc i32 fd))
               (store i16 pfd 4 (trunc i16 1))
@@ -215578,6 +215713,40 @@ KE U2 ^ !KE0 xA8w
       (ret))
     (xa-air-m4b-tramp-try-unwind-ir-opts acc ffi-p)))
 
+;; Emit M4b concurrency and sandbox trampolines for target flags: x86-64 Android (android-p, tc-r15) gets a raw-mode
+;; `rt_jit_invoke_tramp` that tail-jumps to the entry with its arguments unpacked (the actor error hook runs through
+;; it, so a trapping actor unwinds to its catch point instead of exiting the process) and returns nil for every
+;; sandboxed (!jit) mode; Win64 and SysV keep xa-air-m4b-tramp-par-sb-ir-opts.
+(def xa-air-m4b-tramp-par-sb-ir-td (acc tc-r15-p android-p)
+  (if (and tc-r15-p android-p)
+    (xa-asm acc
+      ;; rt_clone_thread: disabled (x86-64 Android starts every thread through Bionic pthread_create).
+      (label "rt_clone_thread")
+      (mov-ri 0 -38)
+      (ret)
+      ;; rt_sb_longjmp(rdi=msg) [noreturn]: never clobber r15 (TC base).
+      (label "rt_sb_longjmp")
+      (mov-rr 0 7)
+      (mov-rgs 5 344)
+      (mov-rgs 4 352)
+      (mov-rgs 3 376)
+      (mov-rgs 14 384)
+      (mov-rgs 11 360)
+      (jmp-r 11)
+      ;; rt_jit_invoke_tramp(rdi=entry, rsi=argc, rdx=argv_i, rcx=sb_mode): raw mode (rcx = 0) clears TC+200 and
+      ;; tail-jumps through the shared closure unpacker like SysV; any sandbox mode returns nil (!jit is denied).
+      (label "rt_jit_invoke_tramp")
+      (cmp-ri 1 0)
+      (jcc "ne" ".Lm4b_jit_r15_deny")
+      (mov-ri 0 0)
+      (mov-gsr 200 0)
+      (mov-rr 11 7)
+      (jmp ".Lm4b_cclo_unpack")
+      (label ".Lm4b_jit_r15_deny")
+      (mov-ri 0 7)
+      (ret))
+    (xa-air-m4b-tramp-par-sb-ir-opts acc tc-r15-p)))
+
 ;; Emit M4b concurrency and sandbox trampolines with optional tc-r15 mode (no Linux syscall/arch_prctl or r15 clobber).
 (def xa-air-m4b-tramp-par-sb-ir-opts (acc tc-r15-p)
   (if tc-r15-p
@@ -218581,7 +218750,7 @@ KE U2 ^ !KE0 xA8w
          (bclo-refs (xa-air-m4b-merge-bclos bclo-refs1 (xa-air-rt-collect-bclo-refs nil modf)))
          (t0 (xa-air-m4b-tramp-clo-ir-opts nil tc-r15-p))
          (t1 (xa-air-m4b-tramp-try-unwind-ir-td t0 tc-r15-p (or lib-p has-ffi)))
-         (t2 (xa-air-m4b-tramp-par-sb-ir-opts t1 tc-r15-p))
+         (t2 (xa-air-m4b-tramp-par-sb-ir-td t1 tc-r15-p (and (not (null tgt-desc)) (xa-tgt-android-p tgt-desc))))
          (tramp-ir (xa-append-fast (reverse (xa-air-m4b-tramp-shani-ir t2)) (cdr pswap)))
          (exp-ir (xa-be-x64-emit-export-c-tramps-td exps lib-pfx tgt-desc fn-lbl-map lib-p (xa-air-mod-funcs lmod) u-irs))
          (cb-ir (xa-be-x64-emit-callback-tramps (xa-obj-norm-cbs-for-x64-loop cbs nil) tgt-desc fn-lbl-map))
@@ -220858,6 +221027,49 @@ KE U2 ^ !KE0 xA8w
       (syscall)
       (jmp "rt_acr_ctx_switch.fail"))))
 
+;; Emit forward normalized x86-64 IR for the tc-r15 rt_acr_ctx_switch (x86-64 Android): the same contract checks and
+;; saved frame, but the incoming TC is installed by `mov r15, rdx` after the callee-save restore instead of a GS base
+;; write, so it never executes wrgsbase, arch_prctl or any %gs access (Bionic owns the thread's TLS).
+(def xa-acr-x64-switch-ir-r15 ()
+  (reverse
+    (xa-asm nil
+      (label "rt_acr_ctx_switch")
+      (test-rr 7 7)
+      (jcc "e" "rt_acr_ctx_switch.fail")
+      (test-rr 2 2)
+      (jcc "e" "rt_acr_ctx_switch.fail")
+      (mov-rr 0 7)
+      (or-rr 0 2)
+      (test-ri 0 7)
+      (jcc "ne" "rt_acr_ctx_switch.fail")
+      (lea-rm 0 6 -8)
+      (lea-rm 8 4 -8)
+      (or-rr 0 8)
+      (test-ri 0 15)
+      (jcc "ne" "rt_acr_ctx_switch.fail")
+      (push 5)
+      (push 3)
+      (push 12)
+      (push 13)
+      (push 14)
+      (push 15)
+      (mov-mr 7 0 4)
+      (mov-rr 4 6)
+      (pop 15)
+      (pop 14)
+      (pop 13)
+      (pop 12)
+      (pop 3)
+      (pop 5)
+      ;; r15 is the pinned TC register: the incoming context's TC replaces whatever its frame saved.
+      (mov-rr 15 2)
+      (ret)
+      (label "rt_acr_ctx_switch.fail")
+      (mov-ri 0 231)
+      (mov-ri 7 125)
+      (syscall)
+      (jmp "rt_acr_ctx_switch.fail"))))
+
 ;; Emit forward normalized x86-64 IR for rt_acr_ctx_trampoline, which invokes a fresh context entry_fn
 ;; with SysV 16-byte stack alignment and fail-stops deterministically if entry_fn ever returns.
 (def xa-acr-x64-trampoline-ir ()
@@ -222666,6 +222878,22 @@ KE U2 ^ !KE0 xA8w
       (jcc "le" "rt_acr_poll_slow")
       (ret))))
 
+;; Subtract one reduction from the r15-pinned TC (tc-r15 x86-64 Android) without touching %gs or a register.
+(def- xa-acr-x64-decrement-reds-r15 (acc)
+  ;; sub qword ptr [r15 + 0x1e000], 1 (REX.WB 83 /5, ModRM 10 101 111, disp32, imm8).
+  (xa-op1 "ascii"
+    (bytes-concat (list (bytes-byte 73) (bytes-byte 131) (bytes-byte 175) (bytes-u32 122880) (bytes-byte 1)))
+    acc))
+
+;; Emit the tc-r15 poll fast path (x86-64 Android), with the same signed <= 0 slow-path check.
+(def- xa-acr-x64-poll-ir-r15 ()
+  (reverse
+    (xa-asm nil
+      (label "rt_acr_poll")
+      xa-acr-x64-decrement-reds-r15
+      (jcc "le" "rt_acr_poll_slow")
+      (ret))))
+
 ;; Drop a lookup/owner reference; only the last reference takes the freelist lock.
 (def- xa-acr-x64-desc-release-ir ()
   (reverse
@@ -222735,6 +222963,14 @@ KE U2 ^ !KE0 xA8w
   (xa-acr-rt-concat
     (list (xa-acr-x64-switch-ir) (xa-acr-x64-trampoline-ir)
       (xa-acr-x64-init-frame-ir) (xa-acr-x64-poll-ir)
+      (xa-acr-x64-desc-release-ir) (xa-acr-x64-clear-ir) (xa-acr-x64-mremap-ir))))
+
+;; Combine the tc-r15 (x86-64 Android) context switch and poll with the shared x86-64 ACR stubs: zero %gs access,
+;; FSGSBASE or arch_prctl.
+(def xa-acr-rt-asm-ir-r15 ()
+  (xa-acr-rt-concat
+    (list (xa-acr-x64-switch-ir-r15) (xa-acr-x64-trampoline-ir)
+      (xa-acr-x64-init-frame-ir) (xa-acr-x64-poll-ir-r15)
       (xa-acr-x64-desc-release-ir) (xa-acr-x64-clear-ir) (xa-acr-x64-mremap-ir))))
 
 ;; Declare handwritten ASM root signatures checked by xa-acr-check-asm-calls.
@@ -225709,6 +225945,40 @@ KE U2 ^ !KE0 xA8w
                           (call-void "rt_spin_unlock" slk)
                           (call-void "rt_fatal_str" (data "acr_d_msg_sched_err"))
                           (ret)))))
+                  ;; Android: Bionic pthread_create via rt_pal_thread_spawn_tc (never raw clone, TPIDR_EL0 or %gs writes).
+                  (android
+                    ;; Android: Bionic pthread owns the 8 MiB worker stack (rt_pal_thread_spawn_tc sets the tc guard);
+                    ;; the slab emergency TC gets its own 128 KiB mapping (workers live for the process lifetime).
+                    (let ((w i64 (+ warr (* i 192)))
+                          (tc i64 (call "rt_w2p_alloc_thread_tc" 0 3 0 0 0 0 0))
+                          (tid_out i64 (ptr->i64 (alloca 8))))
+                      (if (== tc 0)
+                        (progn
+                          (call-void "rt_spin_unlock" slk)
+                          (call-void "rt_fatal_str" (data "acr_d_msg_sched_err"))
+                          (ret)))
+                      (if (!= slab_en 0)
+                        (let ((etc i64 (sys mmap 0 131072 3 34 -1 0)))
+                          (if (or (<= etc 0) (u> etc -4096))
+                            (progn
+                              (sys-void munmap tc 131072)
+                              (call-void "rt_spin_unlock" slk)
+                              (call-void "rt_fatal_str" (data "acr_d_msg_sched_err"))
+                              (ret)))
+                          (store i64 (i64->ptr tc) 124104 etc)))
+                      (store i64 (i64->ptr w) 72 i)
+                      (store i64 (i64->ptr w) 184 sim_seed)
+                      (store i64 (i64->ptr w) 48 tc)
+                      (store i64 (i64->ptr (+ tc 122880)) 0 1125899906842624)
+                      (store i64 (i64->ptr (+ tc 122888)) 0 0)
+                      (store i64 (i64->ptr (+ tc 122896)) 0 w)
+                      (if (< (call "rt_pal_thread_spawn_tc" (sym-addr "rt_acr_worker_entry") w tc tid_out) 0)
+                        (progn
+                          (if (!= slab_en 0) (sys-void munmap (load i64 (i64->ptr tc) 124104) 131072))
+                          (sys-void munmap tc 131072)
+                          (call-void "rt_spin_unlock" slk)
+                          (call-void "rt_fatal_str" (data "acr_d_msg_sched_err"))
+                          (ret)))))
                   (portable
                     (let* ((w i64 (+ warr (* i 192)))
                            ;; Append a dedicated emergency TC after the OS stack, without reducing stack headroom.
@@ -227081,6 +227351,25 @@ KE U2 ^ !KE0 xA8w
               (if (== rc 0)
                 (call-void "rt_acr_deliver_rmon_down" self_act ref raw_pid 3)))
             (ret (fix-word (shl ref 3)))))))
+
+    ;; Android --acr --lib alien_lib_shutdown gate (host thread, no TC): ACR scheduler workers, reactor, control,
+    ;; dirty-I/O and node threads are detached Bionic pthreads that live for the process, so once any of them started
+    ;; (or a node peer exists) shutdown fails closed with -1 (EBUSY) and the host must not dlclose the library;
+    ;; otherwise it is the stock rt_lib_shutdown (pool workers joined, globals released).
+    (routine "rt_acr_lib_shutdown" () -> (i64)
+      (attrs noguard no-tc)
+      (if (!= (load-acq i64 (i64->ptr (sym-addr "acr_inited")) 0) 0) (ret -1))
+      (if (!= (load-acq i64 (i64->ptr (sym-addr "acr_reactor_inited")) 0) 0) (ret -1))
+      (if (!= (load-acq i64 (i64->ptr (sym-addr "acr_ctrl_inited")) 0) 0) (ret -1))
+      (if (!= (load-acq i64 (i64->ptr (sym-addr "acr_dio_inited")) 0) 0) (ret -1))
+      (if (!= (load-acq i64 (i64->ptr (sym-addr "acr_dio_fast_inited")) 0) 0) (ret -1))
+      (if (!= (load-acq i64 (i64->ptr (sym-addr "acr_node_listen_claimed")) 0) 0) (ret -1))
+      (let ((bk i64 (sym-addr "rt_peer_buckets"))
+            (b i64 0))
+        (while (< b 256)
+          (if (!= (load-acq i64 (i64->ptr (+ bk (shl b 3))) 0) 0) (ret -1))
+          (set! b (+ b 1))))
+      (tailcall "rt_lib_shutdown"))
    ))
 
 ;; Return the complete list of trusted Alien-S v2 (data ...) and (routine ...) forms for the ACR runtime.
@@ -227205,7 +227494,8 @@ KE U2 ^ !KE0 xA8w
       (list "rt_acr_recv" nil (list "val"))
       (list "rt_acr_recv_timeout" (list "val") (list "val"))
       (list "rt_acr_recv_mbox_raw" (list "val") (list "val"))
-      (list "rt_acr_monitor" (list "val") (list "val")))
+      (list "rt_acr_monitor" (list "val") (list "val"))
+      (list "rt_acr_lib_shutdown" nil (list "i64")))
     (xa-acr-links-expected-sigs)))
 
 ;;; ============================================================================
@@ -227700,28 +227990,43 @@ KE U2 ^ !KE0 xA8w
     ;; Populates 40-byte out_i buffer: [0]=mode, [8]=size, [16]=mtime_sec.
     (routine "rt_acr_dio_stat_at" ((dirfd i64) (cpath i64) (stx_flags i64) (fstat_flags i64) (out_i i64)) -> (i64)
       (attrs noguard)
-      (let ((buf ptr (alloca 256)))
-        (memset buf 0 256)
-        (let ((rc i64 (sys statx dirfd cpath stx_flags 2047 (ptr->i64 buf))))
-          (if (== rc 0)
-            (progn
-              (store i64 (i64->ptr out_i) 0 (and (zext i64 (load i16 buf 28)) 65535))
-              (store i64 (i64->ptr out_i) 8 (load i64 buf 40))
-              (store i64 (i64->ptr out_i) 16 (load i64 buf 112))
-              (ret 0)))
-          (if (or (== rc -38) (== rc -1))
-            (progn
-              (memset buf 0 256)
-              (set! rc (sys newfstatat dirfd cpath (ptr->i64 buf) fstat_flags))
+      ;; Android: newfstatat only (the API 26-29 app seccomp filter kills the process with SIGSYS on statx).
+      (impl
+        (android
+          (let ((buf ptr (alloca 256)))
+            (memset buf 0 256)
+            (let ((rc i64 (sys newfstatat dirfd cpath (ptr->i64 buf) fstat_flags)))
+              (if (!= rc 0) (ret rc))
+              (let ((mode i64 (if (== (arch-id) 0)
+                                (and (zext i64 (load i32 buf 24)) 4294967295)
+                                (and (zext i64 (load i32 buf 16)) 4294967295))))
+                (store i64 (i64->ptr out_i) 0 mode)
+                (store i64 (i64->ptr out_i) 8 (load i64 buf 48))
+                (store i64 (i64->ptr out_i) 16 (load i64 buf 88))
+                (ret 0)))))
+        (portable
+          (let ((buf ptr (alloca 256)))
+            (memset buf 0 256)
+            (let ((rc i64 (sys statx dirfd cpath stx_flags 2047 (ptr->i64 buf))))
               (if (== rc 0)
-                (let ((mode i64 (if (== (arch-id) 0)
-                                  (and (zext i64 (load i32 buf 24)) 4294967295)
-                                  (and (zext i64 (load i32 buf 16)) 4294967295))))
-                  (store i64 (i64->ptr out_i) 0 mode)
-                  (store i64 (i64->ptr out_i) 8 (load i64 buf 48))
-                  (store i64 (i64->ptr out_i) 16 (load i64 buf 88))
-                  (ret 0)))))
-          (ret rc))))
+                (progn
+                  (store i64 (i64->ptr out_i) 0 (and (zext i64 (load i16 buf 28)) 65535))
+                  (store i64 (i64->ptr out_i) 8 (load i64 buf 40))
+                  (store i64 (i64->ptr out_i) 16 (load i64 buf 112))
+                  (ret 0)))
+              (if (or (== rc -38) (== rc -1))
+                (progn
+                  (memset buf 0 256)
+                  (set! rc (sys newfstatat dirfd cpath (ptr->i64 buf) fstat_flags))
+                  (if (== rc 0)
+                    (let ((mode i64 (if (== (arch-id) 0)
+                                      (and (zext i64 (load i32 buf 24)) 4294967295)
+                                      (and (zext i64 (load i32 buf 16)) 4294967295))))
+                      (store i64 (i64->ptr out_i) 0 mode)
+                      (store i64 (i64->ptr out_i) 8 (load i64 buf 48))
+                      (store i64 (i64->ptr out_i) 16 (load i64 buf 88))
+                      (ret 0)))))
+              (ret rc))))))
 
     ;; Stat an open fd via AT_EMPTY_PATH (4096) into 48-byte i64 buffer out_i.
     (routine "rt_acr_dio_stat_fd" ((fd i64) (out_i i64)) -> (i64)
@@ -229303,16 +229608,23 @@ KE U2 ^ !KE0 xA8w
           (progn
             (call-void "rt_acr_dio_fd_read_line" 0 0 arg0 job)
             (ret)))
-        ;; OP 15: sys-exec
-        (if (== op 15)
-          (progn
-            (call-void "rt_acr_dio_exec_sys_exec" job)
-            (ret)))
-        ;; OP 16: proc-spawn
-        (if (== op 16)
-          (progn
-            (call-void "rt_acr_dio_exec_proc_spawn" job)
-            (ret)))
+        ;; OP 15: sys-exec / OP 16: proc-spawn. Android denies !exec at compile time and its app sandbox forbids
+        ;; fork + execve, so both fail closed there without linking the raw clone(SIGCHLD) child path.
+        (impl
+          (android
+            (if (or (== op 15) (== op 16))
+              (progn
+                (store i64 (i64->ptr job) 88 1)
+                (ret))))
+          (portable
+            (if (== op 15)
+              (progn
+                (call-void "rt_acr_dio_exec_sys_exec" job)
+                (ret)))
+            (if (== op 16)
+              (progn
+                (call-void "rt_acr_dio_exec_proc_spawn" job)
+                (ret)))))
         ;; OP 17: proc-write
         (if (== op 17)
           (progn
@@ -229390,6 +229702,18 @@ KE U2 ^ !KE0 xA8w
       (impl
         (apple
           ;; Apple: libSystem pthread owns the 8 MiB stack (rt_pal_thread_spawn_tc); tc gets no guard base.
+          (let ((tc i64 (call "rt_w2p_alloc_thread_tc" 0 3 0 0 0 0 0))
+                (tid_out i64 (ptr->i64 (alloca 8)))
+                (entry i64 (if (!= lane 0)
+                             (sym-addr "rt_acr_dio_fast_worker_entry")
+                             (sym-addr "rt_acr_dio_worker_entry"))))
+            (if (== tc 0) (ret -1))
+            (if (< (call "rt_pal_thread_spawn_tc" entry wid tc tid_out) 0)
+              (progn (sys-void munmap tc 131072) (ret -1)))
+            (ret 0)))
+        ;; Android: Bionic pthread_create via rt_pal_thread_spawn_tc (never raw clone, TPIDR_EL0 or %gs writes).
+        (android
+          ;; Android: Bionic pthread owns the 8 MiB stack (rt_pal_thread_spawn_tc); tc gets no guard base.
           (let ((tc i64 (call "rt_w2p_alloc_thread_tc" 0 3 0 0 0 0 0))
                 (tid_out i64 (ptr->i64 (alloca 8)))
                 (entry i64 (if (!= lane 0)
@@ -230875,6 +231199,52 @@ KE U2 ^ !KE0 xA8w
     (list 'svc 0)
     (list 'ret)))
 
+;; True for the raw syscall stubs Android app seccomp policy kills with SIGSYS (io_uring setup/enter/register on every
+;; release, epoll_pwait2 before Android 15); Android objects replace their bodies with an -ENOSYS return.
+(def xa-acr-android-blocked-stub-p (lbl)
+  (or (equal lbl "rt_acr_sys_io_uring_setup") (equal lbl "rt_acr_sys_io_uring_enter")
+      (equal lbl "rt_acr_sys_io_uring_register") (equal lbl "rt_acr_sys_epoll_pwait2")))
+
+;; Drop normalized x86-64 IR up to and including the next ret (op 21).
+(def- xa-acr-x64-drop-to-ret (ir)
+  (cond
+    ((null ir) nil)
+    ((fx= (car (car ir)) 21) (cdr ir))
+    (t (xa-acr-x64-drop-to-ret (cdr ir)))))
+
+;; Rewrite Android-blocked x86-64 stubs in normalized IR to `mov rax, -38; ret` (zero blocked syscall instructions).
+(def- xa-acr-x64-android-stub-loop (ir acc)
+  (cond
+    ((null ir) (reverse acc))
+    ((and (fx= (car (car ir)) 0) (xa-acr-android-blocked-stub-p (nth 1 (car ir))))
+     (xa-acr-x64-android-stub-loop (xa-acr-x64-drop-to-ret (cdr ir))
+       (cons (list 21) (cons (list 4 0 -38) (cons (car ir) acc)))))
+    (t (xa-acr-x64-android-stub-loop (cdr ir) (cons (car ir) acc)))))
+
+;; x86-64 reactor syscall stubs for x86-64 Android: io_uring and epoll_pwait2 return -ENOSYS without a syscall.
+(def xa-acr-reactor-x64-asm-ir-android ()
+  (xa-acr-x64-android-stub-loop (xa-acr-reactor-x64-asm-ir) nil))
+
+;; Drop AArch64 ASM IR up to and including the next (ret).
+(def- xa-acr-a64-drop-to-ret (ir)
+  (cond
+    ((null ir) nil)
+    ((equal (car ir) (list 'ret)) (cdr ir))
+    (t (xa-acr-a64-drop-to-ret (cdr ir)))))
+
+;; Rewrite Android-blocked AArch64 stubs to `movn x0, #37; ret` (-ENOSYS, zero blocked svc instructions).
+(def- xa-acr-a64-android-stub-loop (ir acc)
+  (cond
+    ((null ir) (reverse acc))
+    ((and (eq (car (car ir)) 'lbl) (xa-acr-android-blocked-stub-p (nth 1 (car ir))))
+     (xa-acr-a64-android-stub-loop (xa-acr-a64-drop-to-ret (cdr ir))
+       (cons (list 'ret) (cons (list 'movn 0 37 0) (cons (car ir) acc)))))
+    (t (xa-acr-a64-android-stub-loop (cdr ir) (cons (car ir) acc)))))
+
+;; AArch64 reactor syscall stubs for aarch64-linux-android: io_uring and epoll_pwait2 return -ENOSYS without an svc.
+(def xa-acr-reactor-a64-asm-ir-android ()
+  (xa-acr-a64-android-stub-loop (xa-acr-reactor-a64-asm-ir) nil))
+
 ;; Declare handwritten ASM root signatures checked by xa-acr-c-check-asm-calls.
 (def xa-acr-reactor-asm-roots ()
   (list
@@ -231809,19 +232179,25 @@ KE U2 ^ !KE0 xA8w
         (ret (if (>= d 1000000000) 1000000000 d))))
 
     ;; Use nanosecond waits only for positive timeouts. Cache kernel/policy rejection process-wide
-    ;; and retry the same wait using rounded-up milliseconds. The 1s cap encodes as {1, 0}.
+    ;; and retry the same wait using rounded-up milliseconds. The 1s cap encodes as {1, 0}. Android always waits in
+    ;; milliseconds: app seccomp policies before Android 15 kill the process (SIGSYS) on epoll_pwait2.
     (routine "rt_acr_reactor_epoll_wait" ((epfd i64) (buf i64) (ns i64) (ts i64)) -> (i64)
       (attrs noguard)
-      (if (<= ns 0) (tailcall "rt_acr_sys_epoll_pwait" epfd buf 64 ns 0 8))
-      (let ((disabled i64 (sym-addr "acr_reactor_no_pwait2")))
-        (if (== (load-acq i64 (i64->ptr disabled) 0) 0)
-          (let ((sec i64 (if (>= ns 1000000000) 1 0)))
-            (store i64 (i64->ptr ts) 0 sec)
-            (store i64 (i64->ptr ts) 8 (- ns (* sec 1000000000)))
-            (let ((rc i64 (call "rt_acr_sys_epoll_pwait2" epfd buf 64 ts 0 8)))
-              (if (and (!= rc -38) (!= rc -1) (!= rc -13)) (ret rc))
-              (store-rel i64 (i64->ptr disabled) 0 1)))))
-      (tailcall "rt_acr_sys_epoll_pwait" epfd buf 64 (sdiv (+ ns 999999) 1000000) 0 8))
+      (impl
+        (android
+          (if (<= ns 0) (tailcall "rt_acr_sys_epoll_pwait" epfd buf 64 ns 0 8))
+          (tailcall "rt_acr_sys_epoll_pwait" epfd buf 64 (sdiv (+ ns 999999) 1000000) 0 8))
+        (portable
+          (if (<= ns 0) (tailcall "rt_acr_sys_epoll_pwait" epfd buf 64 ns 0 8))
+          (let ((disabled i64 (sym-addr "acr_reactor_no_pwait2")))
+            (if (== (load-acq i64 (i64->ptr disabled) 0) 0)
+              (let ((sec i64 (if (>= ns 1000000000) 1 0)))
+                (store i64 (i64->ptr ts) 0 sec)
+                (store i64 (i64->ptr ts) 8 (- ns (* sec 1000000000)))
+                (let ((rc i64 (call "rt_acr_sys_epoll_pwait2" epfd buf 64 ts 0 8)))
+                  (if (and (!= rc -38) (!= rc -1) (!= rc -13)) (ret rc))
+                  (store-rel i64 (i64->ptr disabled) 0 1)))))
+          (tailcall "rt_acr_sys_epoll_pwait" epfd buf 64 (sdiv (+ ns 999999) 1000000) 0 8))))
 
     ;; Poll an integrated epoll shard on its owning worker, or steal-poll it without blocking.
     ;; Preserve #236's wait_until/sleep-mode handshake; only the owner drains its eventfd.
@@ -232312,6 +232688,9 @@ KE U2 ^ !KE0 xA8w
                 (impl
                   (apple
                     (progn))
+                  ;; Android: app seccomp policy kills io_uring_setup (SIGSYS), so Android shards always run epoll.
+                  (android
+                    (progn))
                   (portable
                     (if (!= uring_req 0)
                       (call-void "rt_acr_uring_init_shards" shards nshards))))
@@ -232323,6 +232702,19 @@ KE U2 ^ !KE0 xA8w
                             (tc i64 (call "rt_w2p_alloc_thread_tc" 0 3 0 0 0 0 0))
                             (tid_out i64 (ptr->i64 (alloca 8))))
                         ;; Apple: libSystem pthreads own the reactor thread stack (rt_pal_thread_spawn_tc).
+                        (if (== tc 0)
+                          (progn (call-void "rt_spin_unlock" lk)
+                                 (call-void "rt_fatal_str" (data "acr_d_msg_reactor_init_err")) (ret)))
+                        (if (< (call "rt_pal_thread_spawn_tc" (sym-addr "rt_acr_reactor_entry") sb tc tid_out) 0)
+                          (progn (sys-void munmap tc 131072)
+                                 (call-void "rt_spin_unlock" lk)
+                                 (call-void "rt_fatal_str" (data "acr_d_msg_reactor_init_err")) (ret)))))
+                    ;; Android: Bionic pthread_create via rt_pal_thread_spawn_tc (never raw clone, TPIDR_EL0 or %gs writes).
+                    (android
+                      (let ((sb i64 (+ shards (shl si 7)))
+                            (tc i64 (call "rt_w2p_alloc_thread_tc" 0 3 0 0 0 0 0))
+                            (tid_out i64 (ptr->i64 (alloca 8))))
+                        ;; Android: Bionic pthreads own the reactor thread stack (rt_pal_thread_spawn_tc).
                         (if (== tc 0)
                           (progn (call-void "rt_spin_unlock" lk)
                                  (call-void "rt_fatal_str" (data "acr_d_msg_reactor_init_err")) (ret)))
@@ -232732,35 +233124,55 @@ KE U2 ^ !KE0 xA8w
     ;; Portable nofollow lstat helper taking i64 out_i (mode@0, ino@24, dev@32) with statx -> newfstatat fallback.
     (routine "rt_acr_ux_lstat" ((cpath i64) (out_i i64)) -> (i64)
       (attrs noguard)
-      (let ((buf ptr (alloca 256)))
-        (memset buf 0 256)
-        (let ((rc i64 (sys statx -100 cpath 2304 2047 (ptr->i64 buf))))
-          (if (== rc 0)
-            (progn
-              (store i64 (i64->ptr out_i) 0 (and (zext i64 (load i16 buf 28)) 65535))
-              (store i64 (i64->ptr out_i) 24 (load i64 buf 32))
-              (store i64 (i64->ptr out_i) 32
-                (or (shl (zext i64 (load i32 buf 136)) 32)
-                    (and (zext i64 (load i32 buf 140)) 4294967295)))
-              (ret 0)))
-          (if (or (== rc -38) (== rc -1))
-            (progn
-              (memset buf 0 256)
-              (set! rc (sys newfstatat -100 cpath (ptr->i64 buf) 256))
+      ;; Android: newfstatat only (the API 26-29 app seccomp filter kills the process with SIGSYS on statx).
+      (impl
+        (android
+          (let ((buf ptr (alloca 256)))
+            (memset buf 0 256)
+            (let ((rc i64 (sys newfstatat -100 cpath (ptr->i64 buf) 256)))
+              (if (!= rc 0) (ret rc))
+              (let* ((st_dev i64 (load i64 buf 0))
+                     (maj i64 (or (and (shr st_dev 8) 4095)
+                                  (and (shr st_dev 32) 4294963200)))
+                     (min i64 (or (and st_dev 255)
+                                  (and (shr st_dev 12) 4294967040)))
+                     (mode i64 (if (== (arch-id) 0)
+                                 (and (zext i64 (load i32 buf 24)) 4294967295)
+                                 (and (zext i64 (load i32 buf 16)) 4294967295))))
+                (store i64 (i64->ptr out_i) 0 mode)
+                (store i64 (i64->ptr out_i) 24 (load i64 buf 8))
+                (store i64 (i64->ptr out_i) 32 (or (shl maj 32) min))
+                (ret 0)))))
+        (portable
+          (let ((buf ptr (alloca 256)))
+            (memset buf 0 256)
+            (let ((rc i64 (sys statx -100 cpath 2304 2047 (ptr->i64 buf))))
               (if (== rc 0)
-                (let* ((st_dev i64 (load i64 buf 0))
-                       (maj i64 (or (and (shr st_dev 8) 4095)
-                                    (and (shr st_dev 32) 4294963200)))
-                       (min i64 (or (and st_dev 255)
-                                    (and (shr st_dev 12) 4294967040)))
-                       (mode i64 (if (== (arch-id) 0)
-                                   (and (zext i64 (load i32 buf 24)) 4294967295)
-                                   (and (zext i64 (load i32 buf 16)) 4294967295))))
-                  (store i64 (i64->ptr out_i) 0 mode)
-                  (store i64 (i64->ptr out_i) 24 (load i64 buf 8))
-                  (store i64 (i64->ptr out_i) 32 (or (shl maj 32) min))
-                  (ret 0)))))
-          (ret rc))))
+                (progn
+                  (store i64 (i64->ptr out_i) 0 (and (zext i64 (load i16 buf 28)) 65535))
+                  (store i64 (i64->ptr out_i) 24 (load i64 buf 32))
+                  (store i64 (i64->ptr out_i) 32
+                    (or (shl (zext i64 (load i32 buf 136)) 32)
+                        (and (zext i64 (load i32 buf 140)) 4294967295)))
+                  (ret 0)))
+              (if (or (== rc -38) (== rc -1))
+                (progn
+                  (memset buf 0 256)
+                  (set! rc (sys newfstatat -100 cpath (ptr->i64 buf) 256))
+                  (if (== rc 0)
+                    (let* ((st_dev i64 (load i64 buf 0))
+                           (maj i64 (or (and (shr st_dev 8) 4095)
+                                        (and (shr st_dev 32) 4294963200)))
+                           (min i64 (or (and st_dev 255)
+                                        (and (shr st_dev 12) 4294967040)))
+                           (mode i64 (if (== (arch-id) 0)
+                                       (and (zext i64 (load i32 buf 24)) 4294967295)
+                                       (and (zext i64 (load i32 buf 16)) 4294967295))))
+                      (store i64 (i64->ptr out_i) 0 mode)
+                      (store i64 (i64->ptr out_i) 24 (load i64 buf 8))
+                      (store i64 (i64->ptr out_i) 32 (or (shl maj 32) min))
+                      (ret 0)))))
+              (ret rc))))))
 
     ;; Non-blocking green-actor wrapper for (unix-listen path).
     (routine "rt_acr_unix_listen" ((path val)) -> (val)
@@ -233973,18 +234385,22 @@ KE U2 ^ !KE0 xA8w
 
     ;; Probe native io_uring support with a throwaway 4-entry ring (io_uring_setup, then close). Returns 1
     ;; when the kernel grants a ring, else its negative errno (-ENOSYS, -EPERM under a sysctl or seccomp
-    ;; policy, ...). This does not initialize reactors or report the backend actually selected.
+    ;; policy, ...; always -ENOSYS on Android). This does not initialize reactors or report the backend actually selected.
     (routine "rt_acr_uring_probe" () -> (i64)
       (attrs noguard)
-      (let ((params i64 (ptr->i64 (alloca 128)))
-            (i i64 0))
-        (while (< i 128)
-          (store i64 (i64->ptr (+ params i)) 0 0)
-          (set! i (+ i 8)))
-        (let ((rfd i64 (call "rt_acr_sys_io_uring_setup" 4 params)))
-          (if (< rfd 0) (ret rfd))
-          (sys-void close rfd)
-          (ret 1))))
+      ;; Android: never issue io_uring_setup (app seccomp policy kills the process with SIGSYS); report -ENOSYS.
+      (impl
+        (android (ret -38))
+        (portable
+          (let ((params i64 (ptr->i64 (alloca 128)))
+                (i i64 0))
+            (while (< i 128)
+              (store i64 (i64->ptr (+ params i)) 0 0)
+              (set! i (+ i 8)))
+            (let ((rfd i64 (call "rt_acr_sys_io_uring_setup" 4 params)))
+              (if (< rfd 0) (ret rfd))
+              (sys-void close rfd)
+              (ret 1))))))
 
     ;; Close an owned TCP/UDP handle: mark it CLOSING, wake reactor waiters parked under it, and shut
     ;; the socket down so every in-flight syscall on it completes (EOF/EPIPE/EINVAL); whoever drops the
@@ -235009,6 +235425,18 @@ KE U2 ^ !KE0 xA8w
                   (sys-void munmap tc 131072)
                   (call-void "rt_spin_unlock" lk)
                   (ret)))))
+          ;; Android: Bionic pthread_create via rt_pal_thread_spawn_tc (never raw clone, TPIDR_EL0 or %gs writes).
+          (android
+            ;; Android: Bionic pthread (8 MiB stack owned by pthreads) via rt_pal_thread_spawn_tc.
+            (let ((tc i64 (call "rt_w2p_alloc_thread_tc" 0 3 0 0 0 0 0))
+                  (tid_out i64 (ptr->i64 (alloca 8))))
+              (if (== tc 0)
+                (progn (call-void "rt_spin_unlock" lk) (ret)))
+              (if (< (call "rt_pal_thread_spawn_tc" (sym-addr "rt_acr_ctrl_worker_entry") 0 tc tid_out) 0)
+                (progn
+                  (sys-void munmap tc 131072)
+                  (call-void "rt_spin_unlock" lk)
+                  (ret)))))
           (portable
             (let ((stk i64 (sys mmap 0 524288 3 34 -1 0)))
               (if (or (<= stk 0) (u> stk -4096))
@@ -235193,6 +235621,10 @@ KE U2 ^ !KE0 xA8w
             (apple
               (if (> tid 0)
                 (call-void "rt_w2p_dead_push" sb ssz tc tid)))
+            ;; Android: Bionic pthread stacks too (sb = 0); the reaper keys on the trampoline [tc+192] flag.
+            (android
+              (if (> tid 0)
+                (call-void "rt_w2p_dead_push" sb ssz tc tid)))
             (portable
               (if (and (!= sb 0) (> tid 0))
                 (call-void "rt_w2p_dead_push" sb ssz tc tid)))))))
@@ -235366,6 +235798,10 @@ KE U2 ^ !KE0 xA8w
             (apple
               (if (> tid 0)
                 (call-void "rt_w2p_dead_push" sb ssz tc tid)))
+            ;; Android: Bionic pthread stacks too (sb = 0); the reaper keys on the trampoline [tc+192] flag.
+            (android
+              (if (> tid 0)
+                (call-void "rt_w2p_dead_push" sb ssz tc tid)))
             (portable
               (if (and (!= sb 0) (> tid 0))
                 (call-void "rt_w2p_dead_push" sb ssz tc tid)))))))
@@ -235394,6 +235830,23 @@ KE U2 ^ !KE0 xA8w
             (impl
               (apple
                 ;; Apple: pthread-owned stack (tc +584/+592 stay 0 so the reaper never unmaps one).
+                (let ((tc i64 (call "rt_w2p_alloc_thread_tc" 0 3 0 0 0 0 0))
+                      (tid_out i64 (ptr->i64 (alloca 8))))
+                  (if (== tc 0)
+                    (progn
+                      (call "rt_w2p_hs_rel" cfd)
+                      (sys-void close cfd)
+                      (continue)))
+                  (store i64 (i64->ptr tc) 584 0)
+                  (store i64 (i64->ptr tc) 592 0)
+                  (if (< (call "rt_pal_thread_spawn_tc" (sym-addr "rt_acr_node_conn_loop") cfd tc tid_out) 0)
+                    (progn
+                      (sys-void munmap tc 131072)
+                      (call "rt_w2p_hs_rel" cfd)
+                      (sys-void close cfd)))))
+              ;; Android: Bionic pthread_create via rt_pal_thread_spawn_tc (never raw clone, TPIDR_EL0 or %gs writes).
+              (android
+                ;; Android: pthread-owned stack (tc +584/+592 stay 0 so the reaper never unmaps one).
                 (let ((tc i64 (call "rt_w2p_alloc_thread_tc" 0 3 0 0 0 0 0))
                       (tid_out i64 (ptr->i64 (alloca 8))))
                   (if (== tc 0)
@@ -235530,6 +235983,27 @@ KE U2 ^ !KE0 xA8w
                                (call-void "rt_fatal_str" (data "acr_d_node_msg_clone_err")) (ret (nil)))))
                     (store-rel i64 (i64->ptr (sym-addr "acr_node_listen_claimed")) 0 2)
                     (ret (true)))
+                  ;; Android: Bionic pthread_create via rt_pal_thread_spawn_tc (never raw clone, TPIDR_EL0 or %gs writes).
+                  (android
+                    ;; Android: pthread-owned accept-loop stack via rt_pal_thread_spawn_tc.
+                    (let ((tc i64 (call "rt_w2p_alloc_thread_tc" 0 3 0 0 0 0 0))
+                          (tid_out i64 (ptr->i64 (alloca 8))))
+                      (if (== tc 0)
+                        (progn (sys-void close fd)
+                               (store-rel i64 (i64->ptr (sym-addr "acr_node_listen_claimed")) 0 0)
+                               (call-void "rt_fatal_str" (data "acr_d_node_msg_clone_err")) (ret (nil))))
+                      (store-rel i64 (i64->ptr (sym-addr "rt_node_id")) 0 ni)
+                      (store-rel i64 (i64->ptr (sym-addr "rt_listen_port")) 0 bport)
+                      (store-rel i64 (i64->ptr (sym-addr "rt_listen_fd")) 0 fd)
+                      (if (< (call "rt_pal_thread_spawn_tc" (sym-addr "rt_acr_node_accept_loop") fd tc tid_out) 0)
+                        (progn (store-rel i64 (i64->ptr (sym-addr "rt_listen_fd")) 0 -1)
+                               (store-rel i64 (i64->ptr (sym-addr "rt_listen_port")) 0 0)
+                               (store-rel i64 (i64->ptr (sym-addr "rt_node_id")) 0 0)
+                               (sys-void munmap tc 131072) (sys-void close fd)
+                               (store-rel i64 (i64->ptr (sym-addr "acr_node_listen_claimed")) 0 0)
+                               (call-void "rt_fatal_str" (data "acr_d_node_msg_clone_err")) (ret (nil)))))
+                    (store-rel i64 (i64->ptr (sym-addr "acr_node_listen_claimed")) 0 2)
+                    (ret (true)))
                   (portable
                     (let ((stk i64 (sys mmap 0 2097152 3 34 -1 0)))
                       (if (or (<= stk 0) (u> stk -4096))
@@ -235609,6 +236083,67 @@ KE U2 ^ !KE0 xA8w
                 (impl
                   (apple
                     ;; Apple: same publish protocol, with a pthread-owned watcher stack (tc +584/+592 = 0).
+                    (let ((ctx i64 (call "rt_acr_conn_alloc")))
+                      (if (== ctx 0)
+                        (progn
+                          (sys-void close fd)
+                          (call-void "rt_fatal_str" (data "acr_d_node_msg_clone_err"))
+                          (ret (nil))))
+                      (let ((tc i64 (call "rt_w2p_alloc_thread_tc" 0 3 0 0 0 0 0))
+                            (tid_out i64 (ptr->i64 (alloca 8))))
+                        (if (== tc 0)
+                          (progn
+                            (call-void "rt_acr_conn_release" ctx)
+                            (sys-void close fd)
+                            (call-void "rt_fatal_str" (data "acr_d_node_msg_clone_err"))
+                            (ret (nil))))
+                        (store i64 (i64->ptr tc) 584 0)
+                        (store i64 (i64->ptr tc) 592 0)
+                        (let ((now i64 (call "rt_w1s_now_ns")))
+                          (if (or (< now 0) (!= (call "rt_acr_node_lock_peer" peer (+ now 10000000000)) 0))
+                            (progn
+                              (call-void "rt_acr_conn_release" ctx)
+                              (sys-void munmap tc 131072)
+                              (sys-void close fd)
+                              (call-void "rt_fatal_str" (data "acr_d_node_msg_net_err"))
+                              (ret (nil)))))
+                        (let* ((old_fd i64 (load-acq i64 (i64->ptr peer) 8))
+                               (old_gen i64 (load-acq i64 (i64->ptr peer) 32))
+                               (new_gen i64 (+ old_gen 1)))
+                          (store i64 (i64->ptr ctx) 0 fd)
+                          (store i64 (i64->ptr ctx) 8 peer)
+                          (store i64 (i64->ptr ctx) 24 ni)
+                          (store i64 (i64->ptr ctx) 32 new_gen)
+                          (store-rel i64 (i64->ptr peer) 32 new_gen)
+                          (store-rel i64 (i64->ptr peer) 8 fd)
+                          (if (>= old_fd 0)
+                            (progn
+                              (call-void "rt_acr_reactor_del_fd" old_fd)
+                              (sys-void shutdown old_fd 2)))
+                          (call-void "rt_spin_unlock" (+ peer 16))
+                          (if (>= old_fd 0)
+                            (call-void "rt_acr_rmon_flush_node_gen" ni old_gen))
+                          (if (< (call "rt_pal_thread_spawn_tc" (sym-addr "rt_acr_peer_watch_loop") ctx tc tid_out) 0)
+                            (progn
+                              (let ((now2 i64 (call "rt_w1s_now_ns")))
+                                (if (and (>= now2 0) (== (call "rt_acr_node_lock_peer" peer (+ now2 2000000000)) 0))
+                                  (progn
+                                    (if (and (== (load-acq i64 (i64->ptr peer) 8) fd)
+                                             (== (load-acq i64 (i64->ptr peer) 32) new_gen))
+                                      (progn
+                                        (store-rel i64 (i64->ptr peer) 8 -1)
+                                        (call-void "rt_acr_reactor_del_fd" fd)))
+                                    (call-void "rt_spin_unlock" (+ peer 16)))))
+                              (call-void "rt_acr_conn_release" ctx)
+                              (sys-void munmap tc 131072)
+                              (sys-void close fd)
+                              (call-void "rt_acr_rmon_flush_node_gen" ni new_gen)
+                              (call-void "rt_fatal_str" (data "acr_d_node_msg_clone_err"))
+                              (ret (nil)))))
+                        (ret (true)))))
+                  ;; Android: Bionic pthread_create via rt_pal_thread_spawn_tc (never raw clone, TPIDR_EL0 or %gs writes).
+                  (android
+                    ;; Android: same publish protocol, with a pthread-owned watcher stack (tc +584/+592 = 0).
                     (let ((ctx i64 (call "rt_acr_conn_alloc")))
                       (if (== ctx 0)
                         (progn
@@ -239598,6 +240133,12 @@ KE U2 ^ !KE0 xA8w
 
 ;; Construct the combined ACR runtime + dirty I/O + epoll reactor + par manifest for x86-64 compilation.
 (def- xa-acr-c-full-manifest ()
+  (xa-acr-c-full-manifest-r15 nil))
+
+;; Build the x86-64 ACR manifest; r15-p selects the tc-r15 (x86-64 Android) context switch and poll, which never
+;; touch %gs, FSGSBASE or arch_prctl, in place of the GS-based Linux ones, and the Android reactor stubs (io_uring and
+;; epoll_pwait2 return -ENOSYS without a syscall).
+(def- xa-acr-c-full-manifest-r15 (r15-p)
   (let* ((dio-forms (xa-acr-c-drop-dio-epoll-forms (xa-acr-dio-forms) nil))
          (dio-sigs (xa-acr-c-drop-dio-epoll-sigs (xa-acr-dio-expected-sigs) nil))
          (all-forms (xa-append-fast (xa-acr-rt-forms)
@@ -239606,8 +240147,9 @@ KE U2 ^ !KE0 xA8w
          (all-sigs (xa-append-fast (xa-acr-rt-expected-sigs)
                      (xa-append-fast dio-sigs
                        (xa-append-fast (xa-acr-reactor-expected-sigs) (xa-acr-par-expected-sigs)))))
-         (all-asm (xa-append-fast (xa-acr-rt-asm-ir)
-                    (xa-append-fast (xa-acr-reactor-x64-asm-ir) (xa-acr-c-legacy-epoll-wait-asm))))
+         (all-asm (xa-append-fast (if r15-p (xa-acr-rt-asm-ir-r15) (xa-acr-rt-asm-ir))
+                    (xa-append-fast (if r15-p (xa-acr-reactor-x64-asm-ir-android) (xa-acr-reactor-x64-asm-ir))
+                      (xa-acr-c-legacy-epoll-wait-asm))))
          (all-roots (xa-append-fast (xa-acr-rt-asm-roots)
                       (xa-append-fast (xa-acr-reactor-asm-roots)
                         (list (list "rt_acr_sys_epoll_wait"
@@ -239708,6 +240250,215 @@ KE U2 ^ !KE0 xA8w
              (xa-stream-finish-elf-opts sstf rtdata udata 0 nil))))))))
 
 ;;; ============================================================================
+;;; 3b. x86-64 Android (tc-r15) ACR Relocatable Object Pipeline
+;;; ============================================================================
+
+;; Compile user AIR-L functions to peepholed x86-64 IR lists for target td (tc-r15 register target), verifying the
+;; post-RA preemption CFG when preempt-p is set. Returns (list cmod irs-rev max-frame-bytes).
+(def- xa-acr-x64-obj-compile-user (funcs fn-lbl-map data-map cmod preempt-p ra-tgt td irs mf)
+  (if (null funcs)
+    (list cmod irs mf)
+    (let* ((afn (car funcs))
+           (old-data (xa-cmod-xcmdata cmod))
+           (res (xa-be-x64-compile-fn-td afn fn-lbl-map data-map cmod nil nil ra-tgt td)))
+      (if (xa-air-err-p res)
+        (error (cdr res))
+        (let* ((payload (cdr res))
+               (new-cmod (nth 1 payload))
+               (ir (xa-peephole-for-mod (nth 0 payload) new-cmod))
+               (jtbl-map (if preempt-p
+                           (xa-acr-extract-jtbls (xa-cmod-xcmdata new-cmod) old-data nil (map))
+                           nil)))
+          (xa-acr-c-verify-user-ir (xa-air-fn-name afn) ir jtbl-map preempt-p)
+          (xa-acr-x64-obj-compile-user (cdr funcs) fn-lbl-map data-map (xa-cmod-upd new-cmod :code nil)
+            preempt-p ra-tgt td (cons ir irs) (xa-acr-c-max-frame mf ir)))))))
+
+;; Point the tc-r15 x86-64 `<pfx>alien_lib_shutdown` lifecycle wrapper (jmp, op 7) at rt_acr_lib_shutdown, which fails
+;; closed with -1 once detached ACR threads started.
+(def xa-acr-lib-shutdown-gate-x64 (ir acc)
+  (cond
+    ((null ir) (reverse acc))
+    ((equal (car ir) (list 7 "rt_lib_shutdown"))
+     (xa-acr-lib-shutdown-gate-x64 (cdr ir) (cons (list 7 "rt_acr_lib_shutdown") acc)))
+    (t (xa-acr-lib-shutdown-gate-x64 (cdr ir) (cons (car ir) acc)))))
+
+;; Compile user Alien forms with the x86-64 ACR runtime into a relocatable ELF64 .o for x86-64-linux-android: tc-r15
+;; TC register (zero %gs / FSGSBASE / arch_prctl), the Linux epoll reactor over raw syscalls, every scheduler,
+;; reactor, dirty-I/O and node thread started by Bionic pthread_create through the machine-level tc-r15 trampoline.
+;; Mirrors xa-acr-compile-a64-obj-td (optional routine shaking, post-RA CFG checks, acr_max_frame patch) and
+;; xa-obj-finish-x64 (object layout, .bss split); nursery-bytes sizes the main TC nursery of an executable.
+(def xa-acr-compile-x64-obj-td (forms td o2-p preempt-p lib-p lib-pfx nursery-bytes) (!jit !io !try)
+  (let* ((td1 (if (stringp td) (xa-tgt-lookup td) td))
+         (_tchk (if (null td1) (error (cat "acr-compile-x64-obj: unknown target: " (str td))) t))
+         (_achk (if (and (xa-tgt-x64-p td1) (xa-tgt-android-p td1)) t
+                  (error (cat "acr-compile-x64-obj: not an x86-64 Android target: " (str td)))))
+         (pfx (if (stringp lib-pfx) lib-pfx ""))
+         (s1 (xa-air-m4b-stage1-user-mt forms "all" t t o2-p (xa-mt-opts-mk td1 t lib-p pfx nil nil)))
+         (top-fn (nth 0 s1))
+         (fn-lbl-map0 (nth 1 s1))
+         (cmod0b (nth 2 s1))
+         (data-map (nth 3 s1))
+         (lmod0 (nth 4 s1))
+         (uses-jit-p (nth 5 s1))
+         (bclo-refs0 (nth 6 s1)))
+    (if uses-jit-p
+      (error "acr-compile-x64-obj: JIT-host compilation is not supported by the ACR runtime")
+      (let* ((pass-res (xa-acr-audit-and-rewrite-mod lmod0 cmod0b bclo-refs0 preempt-p))
+             (lmod1 (nth 0 pass-res))
+             (bclo-refs1 (nth 1 pass-res))
+             (fn-lbl-map (xa-acr-par-bclo-fn-lbls
+                           (xa-acr-reactor-bclo-fn-lbls
+                             (xa-acr-dio-bclo-fn-lbls (xa-acr-rt-bclo-fn-lbls fn-lbl-map0)))))
+             (man (xa-acr-c-full-manifest-r15 t))
+             (manifest (xa-acr-prepare-manifest man))
+             (stock-raw (cdr manifest))
+             (vr (car manifest)))
+        (cond
+          ((not (xa-acr-ok-p vr)) (error (cdr vr)))
+          ((not (null (xa-acr-man-bridge-map man)))
+           (error "acr-compile-x64-obj: unexpected bridge-map in bundled ACR runtime manifest"))
+          (t
+           (let* ((vv (cdr vr))
+                  (opt-data (nth 0 vv))
+                  (opt-rforms0 (nth 1 vv))
+                  (opt-sigs (nth 2 vv))
+                  (opt-lbls (nth 3 vv))
+                  (asm-norm (nth 4 vv))
+                  (data-norm0 (nth 5 vv))
+                  (user-lfuncs (xa-air-mod-funcs lmod1))
+                  (u-refs0 (xa-air-rt-shake-scan-mod-fns user-lfuncs nil))
+                  (opt-user-refs0 (if (null bclo-refs1) u-refs0 (xa-rev-prepend bclo-refs1 u-refs0)))
+                  (opt-user-refs (if lib-p (cons "rt_acr_lib_shutdown" opt-user-refs0) opt-user-refs0))
+                  (asm-opt-refs (xa-acr-scan-x64-asm-refs asm-norm nil))
+                  (shaken (xa-acr-shake-opt-bundle opt-rforms0 data-norm0 asm-opt-refs opt-user-refs fn-lbl-map td1))
+                  (opt-rforms (nth 0 shaken))
+                  (data-norm (nth 1 shaken))
+                  (merged-sigs (xa-acr-merge-map opt-sigs (nth 2 stock-raw)))
+                  (merged-lbls (xa-acr-merge-map opt-lbls (nth 3 stock-raw)))
+                  (opt-fns0 (xa-air-rt-lower-routines opt-rforms td1 merged-sigs))
+                  (opt-fns (xa-air-l-fix-effects-opts opt-fns0 t))
+                  (_asm-ok (xa-acr-c-check-asm-calls opt-fns (xa-acr-man-asm-roots man)))
+                  (opt-lmod (xa-air-mk-mod (xa-acr-man-name man) opt-data opt-fns (list "privileged")))
+                  (ver (xa-acr-verify-mod-par opt-lmod t))
+                  (_ver (if (null (nth 0 ver))
+                          (error (cat "acr-compile-x64-obj: optional AIR verification failed: "
+                                   (xa-be-x64-join-errs (nth 1 ver))))
+                          t))
+                  (ra-tgt (xa-air-ra-target-for-x64-td td1))
+                  (cmod0p (xa-air-preintern-data-loop (xa-air-mod-data lmod1) cmod0b))
+                  (ur (xa-acr-x64-obj-compile-user user-lfuncs fn-lbl-map data-map cmod0p preempt-p ra-tgt td1 nil 0))
+                  (cmod0c (nth 0 ur))
+                  (u-irs (reverse (nth 1 ur)))
+                  (mf (nth 2 ur))
+                  (bclo-tbl (xa-air-rt-bclo-table))
+                  (bclo-refs2 (xa-air-m4b-merge-bclos bclo-refs1 (xa-air-rt-collect-bclo-refs opt-lmod cmod0c)))
+                  (bclo-flbls (xa-be-a64-collect-bclo-flbls bclo-refs2 bclo-tbl nil))
+                  (u-refs1 (xa-air-rt-shake-scan-mod-fns opt-fns u-refs0))
+                  (asm-refs (xa-acr-rt-stock-asm-refs))
+                  (u-refs (if (null asm-refs) u-refs1 (xa-append-fast asm-refs u-refs1)))
+                  ;; export-c / extern-c / ffi-callback declarations, exactly as xa-obj-finish-x64 consumes them.
+                  (ffi (xa-cmod-ffi cmod0b))
+                  (exts (if (pairp ffi) (car ffi) nil))
+                  (exps (if (pairp ffi) (cdr ffi) nil))
+                  (cbs (xa-ffi-collect-callbacks cmod0b))
+                  (has-ffi (or (not (null exps)) (not (null exts)) (not (null cbs))))
+                  (extra-roots (xa-append-fast u-refs (xa-obj-rt-roots-for cmod0c lib-p has-ffi bclo-flbls)))
+                  (rt-pr (xa-air-rt-shaken-mod-and-lbl-map-opts td1 nil extra-roots nil))
+                  (rt-mod (car rt-pr))
+                  (rt-lbl-map (cdr rt-pr))
+                  (bclo-refs3 (xa-air-m4b-merge-bclos bclo-refs2 (xa-air-rt-collect-bclo-refs rt-mod cmod0c)))
+                  (rt-mod-data (xa-air-mod-data rt-mod))
+                  (rt-dm (xa-air-build-data-map-loop rt-mod-data (map)))
+                  (cmod0r (xa-air-preintern-data-loop rt-mod-data cmod0c))
+                  ;; Bionic pthread_create start: the machine-level tc-r15 trampoline replaces the AIR placeholder.
+                  (pswap (xa-obj-x64-android-pthread-swap t (xa-air-mod-funcs rt-mod)))
+                  (rr (xa-obj-x64-compile-fns-td (car pswap) rt-lbl-map rt-dm cmod0r ra-tgt td1 nil))
+                  (cmod1 (car rr))
+                  (rt-irs (cdr rr))
+                  (opt-dm (xa-air-build-data-map-loop opt-data (map)))
+                  (cmod1p (xa-air-preintern-data-loop opt-data cmod1))
+                  (or1 (xa-obj-x64-compile-fns-td opt-fns merged-lbls opt-dm cmod1p ra-tgt td1 nil))
+                  (cmod2 (car or1))
+                  (opt-irs (cdr or1))
+                  (ipr (xa-obj-x64-init-program-ir-opts cmod2 top-fn t))
+                  (modf (car ipr))
+                  (init-ir (cdr ipr))
+                  (bclo-refs (xa-air-m4b-merge-bclos bclo-refs3 (xa-air-rt-collect-bclo-refs nil modf)))
+                  (t0 (xa-air-m4b-tramp-clo-ir-opts nil t))
+                  (t1 (xa-air-m4b-tramp-try-unwind-ir-td t0 t (or lib-p has-ffi)))
+                  (t2 (xa-air-m4b-tramp-par-sb-ir-td t1 t t))
+                  (tramp-ir (xa-append-fast (reverse (xa-air-m4b-tramp-shani-ir t2)) (cdr pswap)))
+                  (exp-ir (xa-be-x64-emit-export-c-tramps-td exps pfx td1 fn-lbl-map lib-p user-lfuncs u-irs))
+                  (cb-ir (xa-be-x64-emit-callback-tramps (xa-obj-norm-cbs-for-x64-loop cbs nil) td1 fn-lbl-map))
+                  (sa-p (xa-obj-sa-anchor-p lib-p exps cbs))
+                  (cb-enter-ir (if sa-p (xa-obj-x64-standalone-cb-enter-ir t) nil))
+                  (main-ir0 (if lib-p nil (xa-be-x64-emit-x64-c-main-td (xa-obj-pick-entry-lbl fn-lbl-map) td1 nursery-bytes)))
+                  (entry-ir (cond
+                              (lib-p (xa-acr-lib-shutdown-gate-x64 (xa-be-x64-emit-lib-lifecycle-wrappers-td pfx td1) nil))
+                              (sa-p (xa-obj-x64-sa-anchor-main main-ir0))
+                              (t main-ir0)))
+                  (code-all (xa-obj-flatten-irs-rev
+                              (list entry-ir cb-enter-ir exp-ir cb-ir tramp-ir asm-norm
+                                    (xa-obj-flatten-irs-rev rt-irs nil)
+                                    (xa-obj-flatten-irs-rev opt-irs nil)
+                                    (xa-obj-flatten-irs-rev u-irs nil) init-ir)
+                              nil))
+                  (rt-split (xa-rt-bss-split (xa-append-fast (xa-air-m4b-rt-data-opts bclo-refs nil)
+                                               (xa-air-m4b-rt-data-pal-for td1))
+                              0 49))
+                  (rt-bss-labels (cddr rt-split))
+                  ;; Patch acr_max_frame (fails closed if missing); the guard margin covers at least one 4 KiB page.
+                  (acr-data (cons (list (xa-op-id "align8"))
+                              (xa-acr-c-patch-max-frame data-norm (if (> mf 4096) mf 4096) nil)))
+                  (udata0 (xa-build-user-data modf))
+                  (udata (if sa-p (xa-append-fast udata0 (xa-obj-x64-sa-anchor-data)) udata0))
+                  (ncode (xa-norm-insts code-all))
+                  (ndata (xa-norm-insts (xa-append-fast (car rt-split) (xa-append-fast acr-data udata))))
+                  (watch (xa-obj-str-set-loop (if lib-p (xa-ffi-lifecycle-names pfx) (list "main"))
+                           (xa-obj-str-set-loop (xa-obj-export-c-syms exps nil) (map))))
+                  (_dup (xa-obj-x64-check-dup-labels ndata watch (xa-obj-x64-check-dup-labels ncode watch (map))))
+                  (def-m (->> (put (map) "xa_bss_base" t)
+                           (xa-rt-bss-bind-labels rt-bss-labels 0)
+                           (xa-obj-x64-collect-defs ncode)
+                           (xa-obj-x64-collect-defs ndata)))
+                  (_xcol (xa-obj-check-extern-collisions exts def-m))
+                  (ext-syms (xa-obj-x64-collect-exts ncode def-m (map) nil))
+                  ;; Fail closed on any unresolved internal symbol: legitimate imports are the PAL / user extern-c set and
+                  ;; every call-ext of the ACR runtime routines.
+                  (acr-exts (xa-air-rt-pal-ext-names-loop opt-rforms0 nil))
+                  (_xchk (xa-obj-check-exts ext-syms (xa-obj-str-set-loop acr-exts (xa-obj-allowed-exts-td exts td1))))
+                  (exp-csyms (xa-obj-export-c-syms exps nil))
+                  (gdefs (if lib-p
+                           (xa-append-fast (xa-ffi-lifecycle-names pfx) exp-csyms)
+                           (cons "main" exp-csyms))))
+             (xa-obj-elf-emit
+               (xa-emit-x64-obj-bundle-opts ncode ndata (cadr rt-split) gdefs ext-syms
+                 (list (cons 'lib-p lib-p) (cons 'lib-pfx pfx) (cons 'rt-bss-labels rt-bss-labels)
+                       (cons 'tc-r15 t) (cons 'win64 nil) (cons 'target td1)))))))))))
+
+;; CLI entrypoint compiling an x86-64 Android ACR source file to a relocatable ELF64 .o (tc-r15, epoll reactor,
+;; Bionic pthreads); --gc-size sets the executable's main nursery.
+(def xa-acr-compile-x64-obj-cli () (!io !fs !try !jit)
+  (let* ((av (xa-obj-cli-after-dd (sys-argv)))
+         (defaults (put (put (map) "target" "x86-64-linux-android") "lib-prefix" ""))
+         (opts (xa-obj-cli-parse av defaults))
+         (tgt (get opts "target"))
+         (out-obj (get opts "out-obj"))
+         (file-path (get opts "file"))
+         (lib-p (not (null (get opts "lib"))))
+         (lib-pfx (get opts "lib-prefix"))
+         (o2 (not (null (get opts "o2"))))
+         (_chk1 (if (and (stringp out-obj) (fx> (len out-obj) 0)) t
+                  (error "xa-acr-compile-x64-obj-cli: missing --out-obj <path.o>")))
+         (_chk2 (if (and (stringp file-path) (fx> (len file-path) 0)) t
+                  (error "xa-acr-compile-x64-obj-cli: missing --file <path.aln>")))
+         (forms (xa-obj-read-forms-loop (list file-path) nil))
+         (nursery-bytes (xa-obj-main-nursery-bytes-td (get opts "gc-size") (xa-tgt-lookup tgt)))
+         (bytes (xa-acr-compile-x64-obj-td forms tgt o2 t lib-p lib-pfx nursery-bytes)))
+    (xa-obj-write-file out-obj bytes)
+    out-obj))
+
+;;; ============================================================================
 ;;; 4. Public Compiler Entrypoints & Aggregated Self-Test
 ;;; ============================================================================
 
@@ -239758,8 +240509,39 @@ KE U2 ^ !KE0 xA8w
        (error "acr-frame-guard-selftest: missing acr_max_frame label accepted"))
       (t "acr-frame-guard-selftest ok (frame=4344, patch + fail-closed)"))))
 
+;; True when normalized x86-64 IR contains a raw byte run starting with the GS segment prefix (0x65, the GS poll) or
+;; FSGSBASE, or a `syscall` right after `mov eax, n` for n in nums.
+(def- xa-acr-x64-ir-bad-android-p (ir nums prev)
+  (cond
+    ((null ir) nil)
+    ((let ((ins (car ir)))
+       (and (fx= (car ins) (xa-op-id "ascii")) (stringp (nth 1 ins)) (fx> (len (nth 1 ins)) 0)
+            (or (fx= (char-code-at (nth 1 ins) 0) 101)
+                (and (fx> (len (nth 1 ins)) 3) (fx= (char-code-at (nth 1 ins) 0) 243)
+                     (fx= (char-code-at (nth 1 ins) 2) 15) (fx= (char-code-at (nth 1 ins) 3) 174)))))
+     t)
+    ((and (fx= (car (car ir)) (xa-op-id "syscall")) (pairp prev) (fx= (car prev) (xa-op-id "mov-ri"))
+          (equal (nth 1 prev) 0) (not (null (member (nth 2 prev) nums))))
+     t)
+    (t (xa-acr-x64-ir-bad-android-p (cdr ir) nums (car ir)))))
+
+;; Self-test the x86-64 Android (tc-r15) ACR manifest: it validates, its handwritten IR has zero %gs / FSGSBASE bytes
+;; and zero arch_prctl / clone / clone3 / io_uring / epoll_pwait2 syscalls, and the Linux manifest keeps the GS poll.
+(def xa-acr-selftest-x64-android () (!jit !io !try)
+  (let* ((man (xa-acr-c-full-manifest-r15 t))
+         (vr (xa-acr-validate-manifest man))
+         (asm-r15 (xa-norm-insts (xa-acr-man-extra-asm-ir man)))
+         (asm-lnx (xa-norm-insts (xa-acr-man-extra-asm-ir (xa-acr-c-full-manifest)))))
+    (cond
+      ((not (xa-acr-ok-p vr)) (error (cat "acr-x64-android-selftest: manifest failed: " (cdr vr))))
+      ((xa-acr-x64-ir-bad-android-p asm-r15 (list 158 56 435 425 426 427 441) nil)
+       (error "acr-x64-android-selftest: tc-r15 ACR IR touches %gs/FSGSBASE or issues a seccomp-blocked syscall"))
+      ((not (xa-acr-x64-ir-bad-android-p asm-lnx (list 158) nil))
+       (error "acr-x64-android-selftest: Linux ACR IR lost its GS poll / ARCH_SET_GS fallback (detector broken)"))
+      (t "acr-x64-android-selftest ok (tc-r15 switch + poll, zero %gs / arch_prctl / blocked syscalls)"))))
+
 ;; Run all ACR compiler self-tests (manifest validation, ASM signatures, runtime, dirty-io, reactor, pass,
-;; par, green-stack frame-guard accounting, and opt-in soft-real-time QoS).
+;; par, green-stack frame-guard accounting, opt-in soft-real-time QoS, and the x86-64 Android tc-r15 manifest).
 (def xa-acr-selftest-all () (!jit !io !try)
   (let* ((r1 (xa-acr-selftest-manifest))
          (_1 (xa-acr-c-show-selftest r1))
@@ -239778,8 +240560,10 @@ KE U2 ^ !KE0 xA8w
          (r8 (xa-acr-selftest-frame-guard))
          (_8 (xa-acr-c-show-selftest r8))
          (r9 (xa-acr-selftest-rt-qos))
-         (_9 (xa-acr-c-show-selftest r9)))
-    "acr-selftest-all ok (9/9)"))
+         (_9 (xa-acr-c-show-selftest r9))
+         (r10 (xa-acr-selftest-x64-android))
+         (_10 (xa-acr-c-show-selftest r10)))
+    "acr-selftest-all ok (10/10)"))
 
 ;;; src/xa_acr_compile_a64.aln -- End-to-end AArch64 ACR green-actor compiler pipeline
 ;;; Assumes src/xa_compiler_all.aln + driver.aln + x64-switch.aln + a64-switch.aln +
@@ -239913,12 +240697,24 @@ KE U2 ^ !KE0 xA8w
     ((equal (car ir) (list 'ret)) (cdr ir))
     (t (xa-acr-a64-skip-to-ret (cdr ir)))))
 
+;; Drop every `msr TPIDR_EL0` from AArch64 ACR ASM IR for Android: Bionic owns TPIDR_EL0 (its TLS, errno and
+;; pthread_self), and the green-context switch only needs x28 to name the incoming TC.
+(def- xa-acr-a64-strip-tpidr (ir acc)
+  (cond
+    ((null ir) (reverse acc))
+    ((and (pairp (car ir)) (eq (car (car ir)) 'msr-tpidr)) (xa-acr-a64-strip-tpidr (cdr ir) acc))
+    (t (xa-acr-a64-strip-tpidr (cdr ir) (cons (car ir) acc)))))
+
 ;; Build the combined AArch64 ACR runtime + dirty-I/O + optional Linux epoll reactor handwritten ASM IR.
-;; Emits the 6 raw Linux svc reactor stubs ONLY when td is nil or a Linux-kernel target (zero svc on Apple).
+;; Emits the raw Linux svc reactor stubs ONLY when td is nil or a Linux-kernel target (zero svc on Apple); Android keeps
+;; the Linux epoll stubs (io_uring / epoll_pwait2 stubbed to -ENOSYS) but never writes TPIDR_EL0.
 (def- xa-acr-a64-full-asm-ir-for (td)
-  (if (or (null td) (xa-tgt-linux-kernel-p td))
-    (xa-append-fast (xa-acr-a64-switch-runtime-ir) (xa-acr-reactor-a64-asm-ir))
-    (xa-acr-a64-strip-svc-apple (xa-acr-a64-switch-runtime-ir) nil)))
+  (cond
+    ((and (not (null td)) (xa-tgt-android-p td))
+     (xa-acr-a64-strip-tpidr (xa-append-fast (xa-acr-a64-switch-runtime-ir) (xa-acr-reactor-a64-asm-ir-android)) nil))
+    ((or (null td) (xa-tgt-linux-kernel-p td))
+     (xa-append-fast (xa-acr-a64-switch-runtime-ir) (xa-acr-reactor-a64-asm-ir)))
+    (t (xa-acr-a64-strip-svc-apple (xa-acr-a64-switch-runtime-ir) nil))))
 
 ;; Build the default Linux AArch64 ACR handwritten ASM IR (context switch + Linux epoll svc stubs).
 (def- xa-acr-a64-full-asm-ir ()
@@ -240616,8 +241412,19 @@ KE U2 ^ !KE0 xA8w
             (xa-be-a64-cmod-reset-code new-cmod) preempt-p ra-tgt sv-m
             (cons ir-list irs) (xa-acr-a64-max-frame mf ir-list)))))))
 
+;; Point the AArch64 `<pfx>alien_lib_shutdown` lifecycle wrapper at rt_acr_lib_shutdown on Android (gate-p), which
+;; fails closed with -1 once detached ACR threads started; other targets keep the wrapper IR unchanged.
+(def xa-acr-lib-shutdown-gate-a64 (gate-p ir acc)
+  (cond
+    ((not gate-p) ir)
+    ((null ir) (reverse acc))
+    ((equal (car ir) (list 'b "rt_lib_shutdown"))
+     (xa-acr-lib-shutdown-gate-a64 gate-p (cdr ir) (cons (list 'b "rt_acr_lib_shutdown") acc)))
+    (t (xa-acr-lib-shutdown-gate-a64 gate-p (cdr ir) (cons (car ir) acc)))))
+
 ;; Compile user Alien forms with the AArch64 ACR runtime into a relocatable .o (Mach-O on Apple with the kqueue
-;; reactor, pthread trampoline and zero svc; ELF64 on Linux). Mirrors xa-acr-compile-user-forms-a64 (optional
+;; reactor, pthread trampoline and zero svc; ELF64 on Linux; ELF64 on Android with the Linux epoll reactor, Bionic
+;; pthread_create threads and zero TPIDR_EL0 writes). Mirrors xa-acr-compile-user-forms-a64 (optional
 ;; routine shaking, post-RA CFG checks, acr_max_frame patch) and xa-obj-finish-a64 (object layout, .bss split);
 ;; nursery-bytes (--gc-size, xa-obj-main-nursery-bytes-td) sizes the main TC nursery of a non-library entry point.
 (def xa-acr-compile-a64-obj-td (forms td o2-p preempt-p lib-p lib-pfx nursery-bytes) (!jit !io !try)
@@ -240626,6 +241433,9 @@ KE U2 ^ !KE0 xA8w
          (_achk (if (equal (xa-tgt-isa td1) "aarch64") t
                   (error (cat "acr-compile-a64-obj: not an AArch64 target: " (str td)))))
          (apple-p (xa-tgt-apple-p td1))
+         (android-p (xa-tgt-android-p td1))
+         ;; Apple and Android start every runtime thread with pthread_create through the machine-level trampoline.
+         (pthread-p (or apple-p android-p))
          ;; iOS / iOS-sim objects are always libraries (no process entry point), as in the stock CLI.
          (lib-p1 (or lib-p (xa-tgt-ios-p td1)))
          (pfx (if (stringp lib-pfx) lib-pfx ""))
@@ -240664,7 +241474,9 @@ KE U2 ^ !KE0 xA8w
                   (data-norm0 (nth 5 vv))
                   (user-lfuncs (xa-air-mod-funcs lmod1))
                   (u-refs0 (xa-air-rt-shake-scan-mod-fns user-lfuncs nil))
-                  (opt-user-refs (if (null bclo-refs1) u-refs0 (xa-rev-prepend bclo-refs1 u-refs0)))
+                  (opt-user-refs0 (if (null bclo-refs1) u-refs0 (xa-rev-prepend bclo-refs1 u-refs0)))
+                  ;; Android libraries route alien_lib_shutdown through the ACR thread gate (rt_acr_lib_shutdown).
+                  (opt-user-refs (if (and android-p lib-p1) (cons "rt_acr_lib_shutdown" opt-user-refs0) opt-user-refs0))
                   (asm-opt-refs (xa-acr-scan-a64-asm-refs a64-asm-ir nil))
                   (shaken (xa-acr-shake-opt-bundle opt-rforms0 data-norm0 asm-opt-refs opt-user-refs fn-lbl-map td1))
                   (opt-rforms (nth 0 shaken))
@@ -240702,9 +241514,9 @@ KE U2 ^ !KE0 xA8w
                   (rt-mod-data (xa-air-mod-data rt-mod))
                   (rt-dm (xa-be-a64-build-data-map-loop rt-mod-data (map)))
                   (cmod0r (xa-air-preintern-data-loop rt-mod-data cmod0c))
-                  ;; Apple: the machine-level pthread trampoline replaces the fail-closed AIR placeholder, only when the
+                  ;; Apple and Android: the machine-level pthread trampoline replaces the fail-closed AIR placeholder, only when the
                   ;; shaker kept it (objects that never start a thread must not reference its prep/fini helpers).
-                  (pswap (xa-obj-a64-apple-pthread-swap apple-p (xa-air-mod-funcs rt-mod)))
+                  (pswap (xa-obj-a64-apple-pthread-swap pthread-p (xa-air-mod-funcs rt-mod)))
                   (rt-fns (car pswap))
                   (rr (xa-obj-a64-compile-fns rt-fns rt-fn-lbl-map rt-dm cmod0r ra-tgt nil))
                   (cmod1 (car rr))
@@ -240718,8 +241530,9 @@ KE U2 ^ !KE0 xA8w
                   (modf (car ipr))
                   (init-ir (cdr ipr))
                   (bclo-refs-f (xa-be-a64-merge-bclos bclo-refs3 (xa-air-rt-collect-bclo-refs nil modf)))
-                  ;; Apple objects that start threads also carry the machine-level pthread start trampoline (pswap).
-                  (tramp-ir (xa-append-fast (xa-obj-a64-rt-tramps apple-p (or lib-p1 has-ffi)) (cdr pswap)))
+                  ;; Apple and Android objects that start threads also carry the machine-level pthread start trampoline
+                  ;; (pswap); both drop the raw clone trampoline (its msr TPIDR_EL0 would clobber Bionic's TLS).
+                  (tramp-ir (xa-append-fast (xa-obj-a64-rt-tramps pthread-p (or lib-p1 has-ffi)) (cdr pswap)))
                   ;; export-c entry points and ffi-callback trampolines (R8 #3), as in xa-obj-finish-a64.
                   (exp-ir (xa-obj-a64-emit-tramps-opts exps pfx td1 fn-lbl-map lib-p1 nil))
                   (cb-ir (xa-be-a64-emit-callback-tramps cbs lib-p1 td1 fn-lbl-map))
@@ -240730,7 +241543,8 @@ KE U2 ^ !KE0 xA8w
                                          nursery-bytes))
                               (t (xa-be-a64-emit-linux-c-main (xa-obj-pick-entry-lbl fn-lbl-map) nursery-bytes))))
                   (entry-ir (cond
-                              (lib-p1 (xa-be-a64-emit-lib-lifecycle-wrappers pfx))
+                              (lib-p1 (xa-acr-lib-shutdown-gate-a64 android-p (xa-be-a64-emit-lib-lifecycle-wrappers pfx)
+                                        nil))
                               (sa-p (xa-obj-a64-sa-anchor-main main-ir0))
                               (t main-ir0)))
                   (code-all (xa-obj-flatten-irs-rev
@@ -240798,10 +241612,35 @@ KE U2 ^ !KE0 xA8w
     ((and (pairp (car ir)) (eq (car (car ir)) 'svc)) t)
     (t (xa-acr-a64-ir-has-svc-p (cdr ir)))))
 
-;; Verify AArch64 ACR manifest, ASM IR legality, "aarch64" and "aarch64-apple-darwin" Alien-S live-lowering + AIR verification,
-;; and positive/negative post-RA AArch64 preemption CFG checks.
+;; True when AArch64 ASM IR contains an `msr TPIDR_EL0` or an svc preceded by `movz x8, #n` for n in nums.
+(def- xa-acr-a64-ir-bad-android-p (ir nums prev)
+  (cond
+    ((null ir) nil)
+    ((and (pairp (car ir)) (eq (car (car ir)) 'msr-tpidr)) t)
+    ((and (pairp (car ir)) (eq (car (car ir)) 'svc) (pairp prev) (eq (car prev) 'movz) (equal (nth 1 prev) 8)
+          (not (null (member (nth 2 prev) nums))))
+     t)
+    (t (xa-acr-a64-ir-bad-android-p (cdr ir) nums (car ir)))))
+
+;; Verify AArch64 ACR manifest, ASM IR legality, "aarch64", "aarch64-apple-darwin" and "aarch64-linux-android" Alien-S
+;; live-lowering + AIR verification (Android: zero TPIDR_EL0 writes, zero clone / io_uring / epoll_pwait2 svc), and
+;; positive/negative post-RA AArch64 preemption CFG checks.
 (def xa-acr-selftest-a64 () (!jit !io !try)
-  (let* ((darwin-td (xa-tgt-lookup "aarch64-apple-darwin"))
+  (let* ((and-td (xa-tgt-lookup "aarch64-linux-android"))
+         (and-asm-ir (xa-acr-a64-full-asm-ir-for and-td))
+         (_and-ir (if (xa-acr-a64-ir-bad-android-p and-asm-ir (list 220 435 425 426 427 441) nil)
+                    (error "acr-a64-selftest: Android ACR ASM IR writes TPIDR_EL0 or issues a seccomp-blocked svc")
+                    t))
+         (and-man (xa-acr-a64-manifest-for and-asm-ir and-td))
+         (and-vr (xa-acr-validate-manifest and-man))
+         (_and-ok (if (not (xa-acr-ok-p and-vr))
+                    (error (cat "acr-a64-selftest: Android manifest failed: " (cdr and-vr)))
+                    (let* ((avv (cdr and-vr))
+                           (araw (xa-air-rt-full-raw-and-lbl-map))
+                           (asigs (xa-acr-merge-map (nth 2 avv) (nth 2 araw)))
+                           (_alv (xa-acr-a64-lower-and-verify-opt and-man (nth 0 avv) (nth 1 avv) asigs and-td)))
+                      t)))
+         (darwin-td (xa-tgt-lookup "aarch64-apple-darwin"))
          (darwin-asm-ir (xa-acr-a64-full-asm-ir-for darwin-td))
          (_no-svc (if (xa-acr-a64-ir-has-svc-p darwin-asm-ir)
                     (error "acr-a64-selftest: Apple ACR ASM IR must contain zero svc instructions")

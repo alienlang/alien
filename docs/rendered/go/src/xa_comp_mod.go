@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 1085 fns, 0 structs | 117 effectful]
+// [Alien pure view (go) | 1086 fns, 0 structs | 117 effectful]
 // effects: sys-exec=2, xa-jit-call=3, io=5
 package alien
 
@@ -16990,6 +16990,41 @@ func xaAirM4bTrampTryUnwindIrTd(acc any, tcR15P any, ffiP any) any {
 	}
 }
 
+// Emit M4b concurrency and sandbox trampolines for target flags: x86-64 Android (android-p, tc-r15) gets a raw-mode
+// `rt_jit_invoke_tramp` that tail-jumps to the entry with its arguments unpacked (the actor error hook runs through
+// it, so a trapping actor unwinds to its catch point instead of exiting the process) and returns nil for every
+// sandboxed (!jit) mode; Win64 and SysV keep xa-air-m4b-tramp-par-sb-ir-opts.
+func xaAirM4bTrampParSbIrTd(acc any, tcR15P any, androidP any) any {
+	if (alTruthy(tcR15P) && alTruthy(androidP)) {
+		return xaAsm(
+			acc,
+			label("rt_clone_thread"),
+			movRi(0, -38),
+			ret(),
+			label("rt_sb_longjmp"),
+			movRr(0, 7),
+			movRgs(5, 344),
+			movRgs(4, 352),
+			movRgs(3, 376),
+			movRgs(14, 384),
+			movRgs(11, 360),
+			jmpR(11),
+			label("rt_jit_invoke_tramp"),
+			cmpRi(1, 0),
+			jcc("ne", ".Lm4b_jit_r15_deny"),
+			movRi(0, 0),
+			movGsr(200, 0),
+			movRr(11, 7),
+			jmp(".Lm4b_cclo_unpack"),
+			label(".Lm4b_jit_r15_deny"),
+			movRi(0, 7),
+			ret(),
+		)
+	} else {
+		return xaAirM4bTrampParSbIrOpts(acc, tcR15P)
+	}
+}
+
 // Emit M4b concurrency and sandbox trampolines with optional tc-r15 mode (no Linux syscall/arch_prctl or r15 clobber).
 func xaAirM4bTrampParSbIrOpts(acc any, tcR15P any) any {
 	if alTruthy(tcR15P) {
@@ -21573,7 +21608,11 @@ func xaObjFinishX64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 	bcloRefs := xaAirM4bMergeBclos(bcloRefs1, xaAirRtCollectBcloRefs(nil, modf))
 	t0 := xaAirM4bTrampCloIrOpts(nil, tcR15P)
 	t1 := xaAirM4bTrampTryUnwindIrTd(t0, tcR15P, alOr(libP, func() any { return hasFfi }))
-	t2 := xaAirM4bTrampParSbIrOpts(t1, tcR15P)
+	t2 := xaAirM4bTrampParSbIrTd(
+		t1,
+		tcR15P,
+		alAnd((!(tgtDesc == nil)), func() any { return xaTgtAndroidP(tgtDesc) }),
+	)
 	trampIr := xaAppendFast(reverse(xaAirM4bTrampShaniIr(t2)), alTail(pswap))
 	expIr := xaBeX64EmitExportCTrampsTd(exps, libPfx, tgtDesc, fnLblMap, libP, xaAirModFuncs(lmod), uIrs)
 	cbIr := xaBeX64EmitCallbackTramps(xaObjNormCbsForX64Loop(cbs, nil), tgtDesc, fnLblMap)

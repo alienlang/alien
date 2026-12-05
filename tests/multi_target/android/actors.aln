@@ -1,0 +1,66 @@
+;;; tests/multi_target/android/actors.aln -- stock OS-thread actor fixture (android_actors_arm64 / android_actors_x64)
+;;; Without --acr every actor is its own Bionic pthread (rt_pal_spawn_thread): a 32-actor spawn/send/recv fanout, a
+;;; 500-round ping-pong, recv-timeout, and a trapping actor that unwinds to its catch point (monitor reports down) while
+;;; the process keeps running. Prints one OK/BAD line per check and ACTORS:PASS or ACTORS:FAIL.
+
+;; Print one check line and return the updated failure count.
+(def- act-ok ((bad i64) (name str) (ok bool)) -> i64 !io
+  (progn
+    (print (cat (if ok "OK " "BAD ") name))
+    (if ok bad (fx+ bad 1))))
+
+;; Fanout child: reply i*i to the parent.
+(def- act-sq ((parent pid) (i i64)) !actors
+  (send parent (fx* i i)))
+
+;; Spawn n fanout children.
+(def- act-spawn-n ((me pid) (i i64) (n i64)) -> i64 !actors
+  (if (fx>= i n)
+    n
+    (progn
+      (spawn act-sq (list me i))
+      (act-spawn-n me (fx+ i 1) n))))
+
+;; Sum n integer replies (-1 on a timeout).
+(def- act-collect ((n i64) (acc i64)) -> i64 !actors
+  (if (fx<= n 0)
+    acc
+    (let ((r (recv-timeout 20000)))
+      (if (pairp r) (act-collect (fx- n 1) (fx+ acc (cdr r))) -1))))
+
+;; Echo n messages back to parent.
+(def- act-echo ((parent pid) (n i64)) !actors
+  (if (fx<= n 0)
+    nil
+    (progn
+      (send parent (recv))
+      (act-echo parent (fx- n 1)))))
+
+;; Ping-pong rounds against peer; returns the number of matching round trips.
+(def- act-rounds ((peer pid) (i i64) (n i64) (good i64)) -> i64 !actors
+  (if (fx>= i n)
+    good
+    (let* ((payload (list i (cat "p-" (str i))))
+           (_s (send peer payload))
+           (reply (recv)))
+      (act-rounds peer (fx+ i 1) n (if (equal reply payload) (fx+ good 1) good)))))
+
+;; An actor body that traps.
+(def- act-crash () !actors
+  (error "android actor crash"))
+
+;; Entry point: run every check and exit 0 only when all pass.
+(def xa-cli-main () (!io !actors)
+  (let* ((me (self))
+         (_n (act-spawn-n me 0 32))
+         (b0 (act-ok 0 "32 OS-thread actors spawn/send/recv fanout" (fx= (act-collect 32 0) 10416)))
+         (peer (spawn act-echo (list me 500)))
+         (b1 (act-ok b0 "500-round ping-pong" (fx= (act-rounds peer 0 500 0) 500)))
+         (b2 (act-ok b1 "recv-timeout on an empty mailbox" (null (recv-timeout 20))))
+         (c (spawn act-crash nil))
+         (_m (monitor c))
+         (d (recv-timeout 10000))
+         (b3 (act-ok b2 "trapping actor unwinds (monitor down), process survives"
+               (and (pairp d) (pairp (cdr d)) (eq (car (cdr d)) 'down)))))
+    (print (if (fx= b3 0) "ACTORS:PASS" "ACTORS:FAIL"))
+    (if (fx= b3 0) 0 1)))
