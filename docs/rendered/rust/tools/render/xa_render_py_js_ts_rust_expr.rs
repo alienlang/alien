@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 170 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 172 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1676,76 +1676,10 @@ fn xar_pjtr_m_call_list(fn_: String, args: Val, env: Val, stbl: Val, lang: Val) 
     concat(fn_, "(", string_join(xar_render_expr_list(args, env, stbl, lang, None), ", "), ")")
 }
 
-/// Dispatch any symbol-headed S-expression through local shadowing, builtins, typed arrays, compound
-/// forms, ADT constructors, or user calls.
-pub fn xar_render_builtin_expr(expr: Val, env: Val, stbl: Val, lang: Val) -> Val {
-    let hd = head(expr);
-    let args = tail(expr);
-    let hn = hd.to_string();
-    let n = xar_proper_list_len(args);
-    if ((!al_truthy(&(xar_special_head_p(hn)))) && (!xar_env_rmap(env).get(hn).is_none())) {
-        let vals0 = xar_render_expr_list(args, env, stbl, lang, None);
-        let vals = if (lang == "rust") {
-            xar_rust_pack_args(vals0, xar_varfn_call_k(hn, env, stbl, lang))
-        } else {
-            vals0
-        };
-        let fn_ = xar_env_lookup_in_opt(hn, env, stbl, lang, None);
-        concat(fn_, "(", string_join(vals, ", "), ")")
-    } else if (hn == "quote") {
-        if pairp(args) {
-            xar_render_quote(head(args), lang)
-        } else {
-            xar_lit_nil(lang)
-        }
-    } else if (hn == "quasiquote") {
-        if pairp(args) {
-            xar_render_qq(head(args), env, stbl, lang, 1)
-        } else {
-            xar_lit_nil(lang)
-        }
-    } else if ((hn == "unquote") && (n == 1)) {
-        concat("unquote(", xar_render_expr(head(args), env, stbl, lang), ")")
-    } else if ((hn == "unquote-splicing") && (n == 1)) {
-        concat("unquote_splicing(", xar_render_expr(head(args), env, stbl, lang), ")")
-    } else if (hn == "->>") {
-        xar_render_expr(xar_desugar_thread(args, env), env, stbl, lang)
-    } else if (hn == "__xa_vec_lit") {
-        let inner = string_join(xar_render_expr_list(args, env, stbl, lang, None), ", ");
-        if (lang == "rust") {
-            concat("vec![", inner, "]")
-        } else {
-            concat("[", inner, "]")
-        }
-    } else if al_truthy(&(xar_str_eq2(hn, "and", "or"))) {
-        xar_render_andor(hn, args, env, stbl, lang)
-    } else if ((hn == "eq") && (n == 2)) {
-        xar_pjtr_m_call_list("al_eq", args, env, stbl, lang)
-    } else if ((hn == "equal") && (n == 2) && ((lang == "py") || al_truthy(&(xar_str_eq2(lang, "js", "ts"))))) {
-        xar_pjtr_m_call_list("al_equal", args, env, stbl, lang)
-    } else if ((hn == "f64/") && (lang == "py") && (n >= 2)) {
-        let vals = xar_py_float_vals(args, xar_render_expr_list(args, env, stbl, lang, None), None);
-        xar_render_helper_fold("al_div", tail(vals), head(vals))
-    } else if ((hn == "/") && (n >= 2)) {
-        let vals = xar_render_expr_list(args, env, stbl, lang, None);
-        xar_render_helper_fold("al_div", tail(vals), head(vals))
-    } else if ((hn == "fx/") && (n >= 2) && (!(lang == "py"))) {
-        let vals = xar_render_expr_list(args, env, stbl, lang, None);
-        xar_fx_wrap(xar_render_helper_fold("al_div", tail(vals), head(vals)))
-    } else if (al_truthy(&(xar_str_eq2(hn, "mod", "fxmod"))) && (n >= 2) && (!(lang == "py"))) {
-        let vals = xar_render_expr_list(args, env, stbl, lang, None);
-        xar_render_helper_fold("al_mod", tail(vals), head(vals))
-    } else if al_truthy(&(xar_raw_bool_call_p(hn, n))) {
-        xar_wrap_al_bool(xar_render_raw_bool_call(hn, args, n, env, stbl, lang), lang)
-    } else if al_truthy(&(xar_infix_op(hn, lang))) {
-        xar_render_infix(hn, args, env, stbl, lang)
-    } else if ((hn == "if") && (n >= 2)) {
-        xar_fmt_cond_expr(xar_render_cond(head(args), env, stbl, lang), xar_render_expr(head(tail(args)), env, stbl, lang), if (n >= 3) {
-            xar_render_expr(head(tail(tail(args))), env, stbl, lang)
-        } else {
-            xar_lit_nil(lang)
-        }, lang)
-    } else if (al_truthy(&(xar_pjtr_m_str_in(hn, "vec-ref", "at", "i64-vec-ref", "f64-vec-ref", "f32-vec-ref", "i32-vec-ref", "u8-vec-ref"))) &&
+/// Render typed arrays, indexing, maps and scalar conversions for the shared targets.
+// local
+fn xar_render_primitive_call(expr: Val, hd: Val, hn: String, args: Val, n: i64, env: Val, stbl: Val, lang: String) -> String {
+    if (al_truthy(&(xar_pjtr_m_str_in(hn, "vec-ref", "at", "i64-vec-ref", "f64-vec-ref", "f32-vec-ref", "i32-vec-ref", "u8-vec-ref"))) &&
         (n == 2)) {
         let v0 = xar_render_expr(head(args), env, stbl, lang);
         let i = xar_render_expr(head(tail(args)), env, stbl, lang);
@@ -1862,7 +1796,15 @@ pub fn xar_render_builtin_expr(expr: Val, env: Val, stbl: Val, lang: Val) -> Val
         } else {
             concat("al_int(", x, ")")
         }
-    } else if ((hn == "car") && (n == 1)) {
+    } else {
+        xar_render_compound_call(expr, hd, hn, args, n, env, stbl, lang)
+    }
+}
+
+/// Render compound and constructor calls before falling back to the scoped function.
+// local
+fn xar_render_compound_call(expr: Val, hd: Val, hn: String, args: Val, n: i64, env: Val, stbl: Val, lang: String) -> String {
+    if ((hn == "car") && (n == 1)) {
         concat("head(", xar_render_expr(head(args), env, stbl, lang), ")")
     } else if ((hn == "cdr") && (n == 1)) {
         concat("tail(", xar_render_expr(head(args), env, stbl, lang), ")")
@@ -1961,6 +1903,79 @@ pub fn xar_render_builtin_expr(expr: Val, env: Val, stbl: Val, lang: Val) -> Val
                 (if (!tl.is_none()) { xar_trait_owns_method_p(tl, mlow, stbl) } else { None })
             }))) { xar_rust_coerce_trait_str_args(args, vals1, stbl, None) } else { vals1 }) });
         xar_fmt_delim(concat(fn_, "("), ")", vals, xar_lang_unit(lang), None, 100)
+    }
+}
+
+/// Resolve local call shadowing, syntax and operators before dispatching other shared-backend calls.
+pub fn xar_render_builtin_expr(expr: Val, env: Val, stbl: Val, lang: Val) -> Val {
+    let hd = head(expr);
+    let args = tail(expr);
+    let hn = hd.to_string();
+    let n = xar_proper_list_len(args);
+    if ((!al_truthy(&(xar_special_head_p(hn)))) && (!xar_env_rmap(env).get(hn).is_none())) {
+        let vals0 = xar_render_expr_list(args, env, stbl, lang, None);
+        let vals = if (lang == "rust") {
+            xar_rust_pack_args(vals0, xar_varfn_call_k(hn, env, stbl, lang))
+        } else {
+            vals0
+        };
+        let fn_ = xar_env_lookup_in_opt(hn, env, stbl, lang, None);
+        concat(fn_, "(", string_join(vals, ", "), ")")
+    } else if (hn == "quote") {
+        if pairp(args) {
+            xar_render_quote(head(args), lang)
+        } else {
+            xar_lit_nil(lang)
+        }
+    } else if (hn == "quasiquote") {
+        if pairp(args) {
+            xar_render_qq(head(args), env, stbl, lang, 1)
+        } else {
+            xar_lit_nil(lang)
+        }
+    } else if ((hn == "unquote") && (n == 1)) {
+        concat("unquote(", xar_render_expr(head(args), env, stbl, lang), ")")
+    } else if ((hn == "unquote-splicing") && (n == 1)) {
+        concat("unquote_splicing(", xar_render_expr(head(args), env, stbl, lang), ")")
+    } else if (hn == "->>") {
+        xar_render_expr(xar_desugar_thread(args, env), env, stbl, lang)
+    } else if (hn == "__xa_vec_lit") {
+        let inner = string_join(xar_render_expr_list(args, env, stbl, lang, None), ", ");
+        if (lang == "rust") {
+            concat("vec![", inner, "]")
+        } else {
+            concat("[", inner, "]")
+        }
+    } else if al_truthy(&(xar_str_eq2(hn, "and", "or"))) {
+        xar_render_andor(hn, args, env, stbl, lang)
+    } else if ((hn == "eq") && (n == 2)) {
+        xar_pjtr_m_call_list("al_eq", args, env, stbl, lang)
+    } else if ((hn == "equal") && (n == 2) && ((lang == "py") || al_truthy(&(xar_str_eq2(lang, "js", "ts"))))) {
+        xar_pjtr_m_call_list("al_equal", args, env, stbl, lang)
+    } else if ((hn == "f64/") && (lang == "py") && (n >= 2)) {
+        let vals = xar_py_float_vals(args, xar_render_expr_list(args, env, stbl, lang, None), None);
+        xar_render_helper_fold("al_div", tail(vals), head(vals))
+    } else if ((hn == "/") && (n >= 2)) {
+        let vals = xar_render_expr_list(args, env, stbl, lang, None);
+        xar_render_helper_fold("al_div", tail(vals), head(vals))
+    } else if ((hn == "fx/") && (n >= 2) && (!(lang == "py"))) {
+        let vals = xar_render_expr_list(args, env, stbl, lang, None);
+        xar_fx_wrap(xar_render_helper_fold("al_div", tail(vals), head(vals)))
+    } else if (al_truthy(&(xar_str_eq2(hn, "mod", "fxmod"))) && (n >= 2) && (!(lang == "py"))) {
+        let vals = xar_render_expr_list(args, env, stbl, lang, None);
+        xar_render_helper_fold("al_mod", tail(vals), head(vals))
+    } else if al_truthy(&(xar_raw_bool_call_p(hn, n))) {
+        xar_wrap_al_bool(xar_render_raw_bool_call(hn, args, n, env, stbl, lang), lang)
+    } else if al_truthy(&(xar_infix_op(hn, lang))) {
+        xar_render_infix(hn, args, env, stbl, lang)
+    } else if ((hn == "if") && (n >= 2)) {
+        xar_fmt_cond_expr(xar_render_cond(head(args), env, stbl, lang), xar_render_expr(head(tail(args)), env, stbl, lang), if (n >= 3) {
+            xar_render_expr(head(tail(tail(args))), env, stbl, lang)
+        } else {
+            xar_lit_nil(lang)
+        }, lang)
+    } else {
+        xar_render_primitive_call(expr, hd, hn, args, n, env, stbl, lang)
     }
 }
 
