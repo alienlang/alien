@@ -2367,9 +2367,10 @@ def xa_air_l_quote_eval(qval, st):
     else:
         return xa_air_l_emit_nil(st)
 
-# Builtins the lowerer only ever expands inline, so they carry no `rt_clo_*` closure to reference as a value.
-# `fixnump` is the whole list: it compiles to one `h.is fix` tag test on x86-64 and on AArch64 alike and
-# deliberately owns no runtime routine, so naming it as a value is rejected with a message that says so.
+# Builtins the lowerer expands inline rather than via a runtime `rt_clo_*` symbol. `fixnump` is the whole list:
+# direct calls lower to one `h.is fix` tag test on x86-64 and AArch64, and value-position references synthesize
+# a zero-capture pure lambda `(lambda (__xa_fp_x) (__xa_b_fixnump __xa_fp_x))` so `(map fixnump xs)` and
+# Phase 19 builtin parity work without adding a runtime template entry.
 def xa_air_l_inline_only_builtin_p(bnm):
     return al_equal(bnm, "fixnump")
 
@@ -7373,10 +7374,11 @@ def xa_air_l_eval(expr, env, in_tail, want_mv, kstk, st):
             r = xa_air_l_emit1_attrs("clo", "val", "h.clo.new", [[sym("imm-sym"), nm]], attrs, st0)
             return xa_air_l_return([sym("ok"), head(r)], in_tail, want_mv, kstk, tail(r))
         elif (al_truthy(xa_air_l_builtin_sym_p(bnm)) and al_truthy(xa_air_l_inline_only_builtin_p(bnm))):
-            return xa_air_l_cont([
-                sym("err"),
-                ("Builtin " + (bnm + (" has no first-class value; call it directly, as (" + (bnm + " x)"))))
-            ], kstk, st)
+            lr = xa_air_l_lower_lambda([sym("__xa_fp_x")], [[string_to_symbol(("__xa_b_" + bnm)), sym("__xa_fp_x")]], None, st)
+            if al_truthy(xa_air_err_p(head(lr))):
+                return xa_air_l_cont([sym("err"), tail(head(lr))], kstk, tail(lr))
+            else:
+                return xa_air_l_return([sym("ok"), tail(head(lr))], in_tail, want_mv, kstk, tail(lr))
         elif al_truthy(xa_air_l_builtin_sym_p(bnm)):
             bi = xa_air_l_rt_builtin(bnm)
             cap0 = (xa_op_required_cap(bnm) if (bi is None) else nth(3, bi))
