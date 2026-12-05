@@ -619,6 +619,7 @@ static bool fp_exec(const FpRpc *r, char **s, int nt) {
         fp_run(st, t.n, 1024, fp_dense_worker, &t);
         if (atomic_load_explicit(&t.invalid, memory_order_relaxed)) {
             rt_free_slot_idx(st, slot);
+            *r->out = 0;
             return rt_op_err(r->code, r->err, r->errsz, "ERR_INVALID_ARG", "dense output exceeds finite f32 range");
         }
         return true;
@@ -662,6 +663,7 @@ static bool fp_exec(const FpRpc *r, char **s, int nt) {
         fp_run(st, t.n, 4096, fp_vocab_worker, &t);
         if (atomic_load_explicit(&t.invalid, memory_order_relaxed)) {
             rt_free_slot_idx(st, slot);
+            *r->out = 0;
             goto invalid;
         }
         return true;
