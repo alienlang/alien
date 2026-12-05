@@ -2543,15 +2543,11 @@
             (if (xa-air-err-p fr)
               (error (cdr fr))
               (xa-air-rt-apply-k-val (cons (cdr fr) "f64") kstk st))))
-         ;; arch-id: 1 on the legacy "aarch64" ISA string and on aarch64-linux-android (whose raw openat calls need the
-         ;; arm64 uapi O_DIRECTORY / O_NOFOLLOW encodings), 0 elsewhere.
+         ;; (arch-id) is 1 for every AArch64 target (legacy "aarch64" string or an aarch64-* descriptor such as
+         ;; aarch64-apple-darwin, aarch64-linux-android or an aarch64-linux --lib object, whose raw syscalls need the
+         ;; arm64 uapi O_DIRECTORY / O_NOFOLLOW encodings and struct layouts), 0 for x86-64.
          ((equal hd "arch-id")
-          (let* ((tg (xa-air-rt-st-target st))
-                 (ch (xa-air-rt-target-chain tg))
-                 (aid (cond
-                        ((equal tg "aarch64") 1)
-                        ((and (xa-air-rt-in-list-p "android" ch) (xa-air-rt-in-list-p "aarch64" ch)) 1)
-                        (t 0))))
+          (let ((aid (if (xa-air-rt-in-list-p "aarch64" (xa-air-rt-target-chain (xa-air-rt-st-target st))) 1 0)))
             (xa-air-rt-apply-k-val (cons (list 'imm-i aid) "i64") kstk st)))
          ((equal hd "alloca")
           (let ((sz (nth 1 form)))
@@ -7659,6 +7655,14 @@
   (let ((blocks (xa-air-fn-blocks fn)))
     (xa-air-rt-blks-ret-op blocks 0 (xa-air-v-nblks blocks))))
 
+;; Selftest probe: lowers a one-routine module returning (arch-id) for the named target descriptor and reports
+;; whether it folded to the constant want (1 for AArch64 targets, 0 for x86-64).
+(def xa-air-rt-selftest-arch-td-p (tname want)
+  (let* ((m (xa-air-rt-lower-mod-groups "m4b_arch_td" (xa-tgt-lookup tname) nil
+              (list '((routine "f_arch_td" () -> (i64) (ret (arch-id)))))))
+         (f (xa-air-rt-find-fn (xa-air-mod-funcs m) "f_arch_td")))
+    (and (not (null f)) (equal (xa-air-rt-fn-ret-op f) (list 'imm-i want)))))
+
 ;; Self-test suite verifying M4a core and M4b Alien-S v2 lowering, print/parse roundtrip, noguard GC invariants, and regressions.
 (def xa-air-rt-selftest ()
   (let* ((m-x64 (xa-air-rt-core-mod "x86-64"))
@@ -7824,10 +7828,20 @@
                      ((routine "c" 4) (routine b 5) (extra form) (routine "c" 6))) nil))
          (e12 (if (equal merged '((routine b 5) (routine a 2) "b" nil (routine "c" 6) (extra form)))
                 e11
-                (cons "indexed runtime merge changed declaration order or override semantics" e11))))
-    (if (null e12)
+                (cons "indexed runtime merge changed declaration order or override semantics" e11)))
+         ;; (arch-id) follows the ISA of a target descriptor too: AArch64 objects (Apple, Android, aarch64-linux
+         ;; --lib) take the arm64 uapi encodings, x86-64 descriptors keep 0.
+         (e13 (if (and (xa-air-rt-selftest-arch-td-p "aarch64-apple-darwin" 1)
+                       (xa-air-rt-selftest-arch-td-p "aarch64-apple-ios" 1)
+                       (xa-air-rt-selftest-arch-td-p "aarch64-linux-android" 1)
+                       (xa-air-rt-selftest-arch-td-p "aarch64-linux" 1)
+                       (xa-air-rt-selftest-arch-td-p "x86-64-linux-android" 0)
+                       (xa-air-rt-selftest-arch-td-p "x86-64-linux" 0))
+                e12
+                (cons "(arch-id) ignored the ISA of a target descriptor" e12))))
+    (if (null e13)
       (list t "xa-air-rt-selftest" (xa-list-len (xa-air-mod-funcs m-x64)))
-      (list nil "xa-air-rt-selftest" (reverse e12)))))
+      (list nil "xa-air-rt-selftest" (reverse e13)))))
 
 ;; Index each named routine once: keep its first position and last definition, and retain unnamed forms in place.
 (def xa-air-rt-index-routine-groups (groups forms by-name order)

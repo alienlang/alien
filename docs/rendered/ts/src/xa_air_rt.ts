@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 326 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 327 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3454,9 +3454,7 @@ export function xaAirRtStepExpr(form: unknown, kstk: unknown, st: unknown): unkn
         return xaAirRtApplyKVal(cons(tail(fr), "f64"), kstk, st);
       }
     } else if (al_equal(hd, "arch-id")) {
-      const tg = xaAirRtStTarget(st);
-      const ch = xaAirRtTargetChain(tg);
-      const aid = (al_equal(tg, "aarch64") ? 1n : ((al_truthy(xaAirRtInListP("android", ch)) && al_truthy(xaAirRtInListP("aarch64", ch))) ? 1n : 0n));
+      const aid = (al_truthy(xaAirRtInListP("aarch64", xaAirRtTargetChain(xaAirRtStTarget(st)))) ? 1n : 0n);
       return xaAirRtApplyKVal(cons([sym("imm-i"), aid], "i64"), kstk, st);
     } else if (al_equal(hd, "alloca")) {
       const sz = nth(1n, form);
@@ -15740,6 +15738,16 @@ export function xaAirRtFnRetOp(fn: unknown): unknown {
   return xaAirRtBlksRetOp(blocks, 0n, xaAirVNblks(blocks));
 }
 
+/**
+ * Selftest probe: lowers a one-routine module returning (arch-id) for the named target descriptor and reports
+ * whether it folded to the constant want (1 for AArch64 targets, 0 for x86-64).
+ */
+export function xaAirRtSelftestArchTdP(tname: unknown, want: unknown): unknown {
+  const m = xaAirRtLowerModGroups("m4b_arch_td", xaTgtLookup(tname), null, [[[sym("routine"), "f_arch_td", null, sym("->"), [sym("i64")], [sym("ret"), [sym("arch-id")]]]]]);
+  const f = xaAirRtFindFn(xaAirModFuncs(m), "f_arch_td");
+  return (al_bool((!(f === null))) && al_equal(xaAirRtFnRetOp(f), [sym("imm-i"), want]));
+}
+
 /** Self-test suite verifying M4a core and M4b Alien-S v2 lowering, print/parse roundtrip, noguard GC invariants, and regressions. */
 export function xaAirRtSelftest(): unknown {
   const mX64 = xaAirRtCoreMod("x86-64");
@@ -16112,10 +16120,20 @@ export function xaAirRtSelftest(): unknown {
       ? e11
       : cons("indexed runtime merge changed declaration order or override semantics", e11)
   );
-  if ((e12 === null)) {
+  const e13 = (
+    (al_truthy(xaAirRtSelftestArchTdP("aarch64-apple-darwin", 1n)) &&
+      al_truthy(xaAirRtSelftestArchTdP("aarch64-apple-ios", 1n)) &&
+      al_truthy(xaAirRtSelftestArchTdP("aarch64-linux-android", 1n)) &&
+      al_truthy(xaAirRtSelftestArchTdP("aarch64-linux", 1n)) &&
+      al_truthy(xaAirRtSelftestArchTdP("x86-64-linux-android", 0n)) &&
+      al_truthy(xaAirRtSelftestArchTdP("x86-64-linux", 0n)))
+      ? e12
+      : cons("(arch-id) ignored the ISA of a target descriptor", e12)
+  );
+  if ((e13 === null)) {
     return [true, "xa-air-rt-selftest", xaListLen(xaAirModFuncs(mX64))];
   } else {
-    return [null, "xa-air-rt-selftest", reverse(e12)];
+    return [null, "xa-air-rt-selftest", reverse(e13)];
   }
 }
 

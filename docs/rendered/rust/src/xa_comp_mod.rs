@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 1033 fns, 0 structs | 115 effectful]
+// [Alien pure view (rust) | 1034 fns, 0 structs | 115 effectful]
 // effects: sys-exec=2, xa-jit-call=3, io=5
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -20575,7 +20575,19 @@ pub fn xa_compile_air_obj_opts(forms: Val, tgt_desc: Val, out_obj_path: Val, lib
     let data_map = xa_air_build_data_map_loop(mod_data, HashMap::new());
     let lmod = xa_air_opt_compile_hmod_opts(None, hmod, None);
     let isa = xa_tgt_isa(td);
-    let obj_bytes = (if (isa == "x86-64") { xa_obj_finish_x64(cmod0p, lmod, top_fn, fn_lbl_map, data_map, lib_p, pfx, exps, exts, td, nursery_bytes) } else { (if (isa == "aarch64") { xa_obj_finish_a64(cmod0p, lmod, top_fn, fn_lbl_map, data_map, lib_p, pfx, minos, sdk, exps, exts, td, nursery_bytes) } else { (if (isa == "wasm32") { xa_be_wasm_compile_mod(cmod0p, lmod, top_fn, fn_lbl_map, data_map, lib_p, pfx, exps, exts, td) } else { panic!("{}", concat("xa-compile-air-obj: unsupported target ISA: ", isa.to_string())) }) }) });
+    let obj_bytes = (if (isa == "x86-64") { xa_obj_finish_x64(cmod0p, lmod, top_fn, fn_lbl_map, data_map, lib_p, pfx, exps, exts, td, nursery_bytes) } else { (if (isa == "aarch64") { xa_obj_finish_a64(cmod0p, lmod, top_fn, fn_lbl_map, data_map, lib_p, pfx, minos, sdk, exps, exts, td, nursery_bytes) } else { (if (isa == "wasm32") { xa_be_wasm_compile_mod(
+        cmod0p,
+        lmod,
+        top_fn,
+        fn_lbl_map,
+        data_map,
+        lib_p,
+        pfx,
+        exps,
+        exts,
+        td,
+        nursery_bytes
+    ) } else { panic!("{}", concat("xa-compile-air-obj: unsupported target ISA: ", isa.to_string())) }) }) });
     xa_obj_write_file(out_obj_path, obj_bytes);
     out_obj_path
 }
@@ -20695,6 +20707,18 @@ pub fn xa_obj_main_nursery_bytes(raw: Val) -> Val {
     }
 }
 
+/// Target-aware --gc-size nursery for an object's process entry point: xa-obj-main-nursery-bytes, rounded up to the
+/// 16 KiB page of Apple Silicon (Darwin / iOS arm64) so the nursery ends on a page boundary there (the 1 GiB cap and
+/// the 4 MiB default are already 16 KiB multiples).
+pub fn xa_obj_main_nursery_bytes_td(raw: Val, td: Val) -> Val {
+    let nb = xa_obj_main_nursery_bytes(raw);
+    if (pairp(td) && al_truthy(xa_tgt_apple_p(td))) {
+        (al_wrap((nb + 16383)) & -16384)
+    } else {
+        nb
+    }
+}
+
 /// 0-arg CLI entrypoint invoked via `alien-compiler --call xa-compile-air-obj-cli -- ...`.
 // !caps: (!io !fs !try !jit)
 pub fn xa_compile_air_obj_cli() -> Val {
@@ -20723,7 +20747,7 @@ pub fn xa_compile_air_obj_cli() -> Val {
     let o2 = (!opts.get("o2").is_none());
     let contracts = (!opts.get("contracts").is_none());
     let tc_mode = opts.get("tc");
-    let nursery_bytes = xa_obj_main_nursery_bytes(opts.get("gc-size"));
+    let nursery_bytes = xa_obj_main_nursery_bytes_td(opts.get("gc-size"), td);
     xa_compile_air_obj_opts(forms, td, out_obj, lib_p, lib_pfx, hdr, modmap, minos, sdk, caps, shk, o2, contracts, tc_mode, nursery_bytes);
     0
 }

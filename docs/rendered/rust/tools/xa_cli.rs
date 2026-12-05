@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 560 fns, 0 structs | 209 effectful]
+// [Alien pure view (rust) | 561 fns, 0 structs | 209 effectful]
 // effects: sys-exec=64, io=3
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -1775,7 +1775,7 @@ pub fn xac_print_help() -> i64 {
     print("  --format-program          Format returned Lisp forms as program");
     print("  --bench <N>               Run benchmark loop N iterations");
     print("  --gc-stats                Print GC statistics");
-    print("  --gc-size <bytes>         Override semispace GC heap size in bytes");
+    print("  --gc-size <bytes>         Override the GC nursery size (1..4294967296 bytes; clamped to 64 KiB..1 GiB)");
     print("  --help, -h                Show this help message");
     0
 }
@@ -1824,6 +1824,23 @@ pub fn xac_take_uint(flag: String, rest: XacStrList, opts: XacOpts, key: String)
             cons(None, concat("invalid non-negative integer for ", flag, ": ", raw))
         } else {
             xac_parse_args_loop(tail(rest), map_put(opts, key, raw))
+        }
+    }
+}
+
+/// Consume --gc-size: a positive byte count up to 4294967296, forwarded unchanged to every build and run mode, each
+/// of which clamps it to the runtime's 64 KiB..1 GiB nursery range. 0 is rejected (it used to mean the default heap for
+/// --file / --jit-aln runs but a 64 KiB nursery for --out-obj objects).
+pub fn xac_take_gc_size(flag: String, rest: XacStrList, opts: XacOpts) -> XacResult<Val> {
+    if rest.is_none() {
+        cons(None, concat("missing integer value for ", flag))
+    } else {
+        let raw = head(rest);
+        let val = xac_parse_uint(raw);
+        if (val.is_none() || (val < 1) || (val > 4294967296)) {
+            cons(None, concat("invalid ", flag, " (expected a byte count from 1 to 4294967296): ", raw))
+        } else {
+            xac_parse_args_loop(tail(rest), map_put(opts, "gc-size", raw))
         }
     }
 }
@@ -2482,7 +2499,7 @@ pub fn xac_parse_args_loop(args: XacStrList, opts: XacOpts) -> XacResult<Val> {
         } else if (a == "--gc-stats") {
             xac_parse_args_loop(rest, map_put(opts, "gc-stats", true))
         } else if (a == "--gc-size") {
-            xac_take_uint(a, rest, opts, "gc-size")
+            xac_take_gc_size(a, rest, opts)
         } else if (a == "--opt") {
             xac_parse_args_loop(rest, map_put(opts, "opt", true))
         } else if (a == "--opt-laws") {
@@ -4716,7 +4733,8 @@ pub fn xac_apple_acr_obj_argv(opts: XacOpts, compiler: String, obj_path: String)
     );
     let r1 = xac_push_opt_flag(r0, "--lib", xac_effective_lib_p(opts));
     let r2 = xac_push_opt_kv(r1, "--lib-prefix", opts.get("lib-prefix"));
-    let r3 = cons((if al_truthy(opts.get("o2")) { "-O2" } else { "-O1" }), r2);
+    let r2a = xac_push_opt_kv(r2, "--gc-size", opts.get("gc-size"));
+    let r3 = cons((if al_truthy(opts.get("o2")) { "-O2" } else { "-O1" }), r2a);
     let r4 = xac_push_opt_kv(r3, "--file", opts.get("file"));
     reverse(r4)
 }
@@ -11482,7 +11500,7 @@ pub fn xac_acr_conflict_err(opts: XacOpts) -> Val {
             (!opts.get("sdk-version").is_none()))) {
         cons(
             "compile",
-            concat("--acr on ", opts.get("target"), " supports only --file, --lib, --lib-prefix and -O2 (emit headers with a stock --out-obj build)")
+            concat("--acr on ", opts.get("target"), " supports only --file, --lib, --lib-prefix, --gc-size and -O2 (emit headers with a stock", " --out-obj build)")
         )
     } else if (al_truthy(xac_apple_target_p(opts)) &&
         (al_truthy(opts.get("strict-types")) || al_truthy(opts.get("no-typecheck")))) {

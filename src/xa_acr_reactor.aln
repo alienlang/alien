@@ -5164,17 +5164,21 @@
         (store i64 kp 16 0)
         (store i64 kp 24 udata)))
 
-    ;; Submit nch changes from kevs with EV_RECEIPT so every change is applied and reported in place.
+    ;; Submit nch changes from kevs with EV_RECEIPT so every change is applied and reported in place, retrying a
+    ;; signal-interrupted kevent (EINTR; re-applying the same EV_ADD / EV_DELETE set is idempotent).
     ;; Returns 0, or the first add failure as -PAL_errno (delete misses, ENOENT, are ignored).
     (routine "rt_acr_kqueue_apply" ((kq i64) (kevs i64) (nch i64)) -> (i64)
       (attrs noguard)
-      (let ((ts ptr (alloca 16))
+      (let ((ts i64 (ptr->i64 (alloca 16)))
             (rc i64 0)
             (i i64 0))
-        (store i64 ts 0 0)
-        (store i64 ts 8 0)
-        (set! rc (sext i64 (trunc i32 (call-ext-raw "kevent" 0 kq kevs nch kevs nch (ptr->i64 ts)))))
-        (if (< rc 0) (tailcall "rt_pal_neg_errno"))
+        (store i64 (i64->ptr ts) 0 0)
+        (store i64 (i64->ptr ts) 8 0)
+        (while (== 1 1)
+          (set! rc (sext i64 (trunc i32 (call-ext-raw "kevent" 0 kq kevs nch kevs nch ts))))
+          (if (>= rc 0) (break))
+          (let ((e i64 (call "rt_pal_neg_errno")))
+            (if (!= e -4) (ret e))))
         (while (< i rc)
           (let* ((kp i64 (+ kevs (shl i 5)))
                  (kfl i64 (and (zext i64 (load i16 (i64->ptr kp) 10)) 65535))
@@ -5216,26 +5220,35 @@
         (call-void "rt_acr_kqueue_apply" kq kevs 2)
         (ret 0)))
 
-    ;; Wake a shard's reactor thread: trigger EVFILT_USER (-10) ident 1 with NOTE_TRIGGER (0x01000000).
+    ;; Wake a shard's reactor thread: trigger EVFILT_USER (-10) ident 1 with NOTE_TRIGGER (0x01000000), retrying a
+    ;; signal-interrupted kevent (EINTR) so the wake is never lost.
     (routine "rt_acr_kqueue_wake" ((kq i64)) -> ()
       (attrs noguard)
       (let ((kev i64 (ptr->i64 (alloca 32))))
         (call-void "rt_acr_kqueue_pack_ev" kev 1 -10 0 16777216 0)
-        (call-ext-raw-void "kevent" 0 kq kev 1 0 0 0)))
+        (while (< (sext i64 (trunc i32 (call-ext-raw "kevent" 0 kq kev 1 0 0 0))) 0)
+          (if (!= (call "rt_pal_neg_errno") -4) (break)))))
 
     ;; Apple epoll_create1: kqueue() marked close-on-exec with its persistent EVFILT_USER wake event
-    ;; {ident 1, EV_ADD|EV_CLEAR = 0x21}. Returns the kqueue fd or -PAL_errno.
+    ;; {ident 1, EV_ADD|EV_CLEAR = 0x21}; a signal-interrupted kqueue or kevent (EINTR) is retried.
+    ;; Returns the kqueue fd or -PAL_errno.
     (routine "rt_acr_sys_epoll_create1" ((flags i64)) -> (i64)
       (attrs noguard)
-      (let ((kq i64 (sext i64 (trunc i32 (call-ext-raw "kqueue" 0))))
+      (let ((kq i64 -1)
             (kev i64 (ptr->i64 (alloca 32))))
-        (if (< kq 0) (tailcall "rt_pal_neg_errno"))
+        (while (== 1 1)
+          (set! kq (sext i64 (trunc i32 (call-ext-raw "kqueue" 0))))
+          (if (>= kq 0) (break))
+          (let ((e i64 (call "rt_pal_neg_errno")))
+            (if (!= e -4) (ret e))))
         (call-void "rt_pal_fcntl_cloexec" kq)
         (call-void "rt_acr_kqueue_pack_ev" kev 1 -10 33 0 0)
-        (if (< (sext i64 (trunc i32 (call-ext-raw "kevent" 0 kq kev 1 0 0 0))) 0)
+        (while (< (sext i64 (trunc i32 (call-ext-raw "kevent" 0 kq kev 1 0 0 0))) 0)
           (let ((e i64 (call "rt_pal_neg_errno")))
-            (sys-void close kq)
-            (ret e)))
+            (if (!= e -4)
+              (progn
+                (sys-void close kq)
+                (ret e)))))
         (ret kq)))
 
     ;; Apple epoll_ctl over kqueue: op 2 (DEL) deletes both filters; op 1 (ADD) / 3 (MOD) arm the
@@ -5247,40 +5260,54 @@
              (dat i64 (load i64 (i64->ptr (+ ev (if (== (arch-id) 0) 4 8))) 0)))
         (tailcall "rt_acr_reactor_arm_fd" kq fd em dat (if (!= (and em 2147483648) 0) 1 0))))
 
-    ;; Apple epoll_pwait over kevent: waits up to tmo ms (< 0 = forever) for maxev / 2 kevents in buf
-    ;; (the caller's maxev epoll_event buffer), then rewrites them in place as epoll_event records
-    ;; (READ = EPOLLIN 1, WRITE = EPOLLOUT 4, EV_ERROR = EPOLLERR 8, EV_EOF = EPOLLHUP 16, data = udata),
-    ;; dropping EVFILT_USER wakes. Record o is written at or below kevent i >= o, so no unread kevent is
-    ;; overwritten. Returns the record count or -PAL_errno (-4 on EINTR).
+    ;; Apple epoll_pwait over kevent: waits up to tmo ms (< 0 = forever) for maxev / 2 kevents in buf (the caller's
+    ;; maxev 16-byte AArch64 epoll_event buffer; maxev 1 decodes one kevent from a 32-byte stack buffer instead, so a
+    ;; kevent never overruns a single record), then rewrites them in place as epoll_event records (READ = EPOLLIN 1,
+    ;; WRITE = EPOLLOUT 4, EV_ERROR = EPOLLERR 8, data = udata), dropping EVFILT_USER wakes. EV_EOF is EPOLLHUP 16
+    ;; on EVFILT_READ only: on EVFILT_WRITE (a local SHUT_WR) it adds EPOLLERR only with a pending socket error in
+    ;; fflags, so a half-close never wakes EPOLLIN waiters. Record o is written at or below kevent i >= o, so no unread
+    ;; kevent is overwritten. Returns the record count, -PAL_EINVAL for maxev < 1, or -PAL_errno (-4 on EINTR).
     (routine "rt_acr_sys_epoll_pwait" ((kq i64) (buf i64) (maxev i64) (tmo i64) (sm i64) (ssz i64)) -> (i64)
       (attrs noguard)
       (let ((ts ptr (alloca 16))
+            (one ptr (alloca 32))
             (ts_i i64 0)
             (nk i64 (shr maxev 1))
+            (kbuf i64 buf)
             (stride i64 (if (== (arch-id) 0) 12 16))
             (n i64 0)
             (i i64 0)
             (o i64 0))
+        (if (< maxev 1) (ret -22))
         (if (>= tmo 0)
           (progn
             (store i64 ts 0 (sdiv tmo 1000))
             (store i64 ts 8 (* (srem tmo 1000) 1000000))
             (set! ts_i (ptr->i64 ts))))
-        (if (< nk 1) (set! nk 1))
-        (set! n (sext i64 (trunc i32 (call-ext-raw "kevent" 0 kq 0 0 buf nk ts_i))))
+        (if (< nk 1)
+          (progn
+            (set! nk 1)
+            (set! kbuf (ptr->i64 one))))
+        (set! n (sext i64 (trunc i32 (call-ext-raw "kevent" 0 kq 0 0 kbuf nk ts_i))))
         (if (< n 0) (tailcall "rt_pal_neg_errno"))
         (while (< i n)
-          (let* ((kp i64 (+ buf (shl i 5)))
+          (let* ((kp i64 (+ kbuf (shl i 5)))
                  (filt i64 (sext i64 (load i16 (i64->ptr kp) 8)))
                  (kfl i64 (and (zext i64 (load i16 (i64->ptr kp) 10)) 65535))
+                 (kff i64 (zext i64 (load i32 (i64->ptr kp) 12)))
                  (ud i64 (load i64 (i64->ptr kp) 24))
                  (rev i64 0))
             (if (!= filt -10)
               (progn
-                (if (== filt -1) (set! rev 1))
-                (if (== filt -2) (set! rev 4))
+                (if (== filt -1)
+                  (progn
+                    (set! rev 1)
+                    (if (!= (and kfl 32768) 0) (set! rev (or rev 16)))))
+                (if (== filt -2)
+                  (progn
+                    (set! rev 4)
+                    (if (and (!= (and kfl 32768) 0) (!= kff 0)) (set! rev (or rev 8)))))
                 (if (!= (and kfl 16384) 0) (set! rev (or rev 8)))
-                (if (!= (and kfl 32768) 0) (set! rev (or rev 16)))
                 (call-void "rt_acr_reactor_pack_ev" (+ buf (* o stride)) rev ud)
                 (set! o (+ o 1)))))
           (set! i (+ i 1)))

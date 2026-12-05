@@ -9653,15 +9653,16 @@ xa_acr_reactor_apple_routines() ->
             [attrs, noguard],
             [
                 'let',
-                [[ts, ptr, [alloca, 16]], [rc, i64, 0], [i, i64, 0]],
-                [store, i64, ts, 0, 0],
-                [store, i64, ts, 8, 0],
+                [[ts, i64, ['ptr->i64', [alloca, 16]]], [rc, i64, 0], [i, i64, 0]],
+                [store, i64, ['i64->ptr', ts], 0, 0],
+                [store, i64, ['i64->ptr', ts], 8, 0],
                 [
-                    'set!',
-                    rc,
-                    [sext, i64, [trunc, i32, ['call-ext-raw', "kevent", 0, kq, kevs, nch, kevs, nch, ['ptr->i64', ts]]]]
+                    while,
+                    ['==', 1, 1],
+                    ['set!', rc, [sext, i64, [trunc, i32, ['call-ext-raw', "kevent", 0, kq, kevs, nch, kevs, nch, ts]]]],
+                    ['if', ['>=', rc, 0], [break]],
+                    ['let', [[e, i64, [call, "rt_pal_neg_errno"]]], ['if', ['!=', e, -4], [ret, e]]]
                 ],
-                ['if', ['<', rc, 0], [tailcall, "rt_pal_neg_errno"]],
                 [
                     while,
                     ['<', i, rc],
@@ -9737,7 +9738,11 @@ xa_acr_reactor_apple_routines() ->
                 'let',
                 [[kev, i64, ['ptr->i64', [alloca, 32]]]],
                 ['call-void', "rt_acr_kqueue_pack_ev", kev, 1, -10, 0, 16777216, 0],
-                ['call-ext-raw-void', "kevent", 0, kq, kev, 1, 0, 0, 0]
+                [
+                    while,
+                    ['<', [sext, i64, [trunc, i32, ['call-ext-raw', "kevent", 0, kq, kev, 1, 0, 0, 0]]], 0],
+                    ['if', ['!=', [call, "rt_pal_neg_errno"], -4], [break]]
+                ]
             ]
         ],
         [
@@ -9749,17 +9754,24 @@ xa_acr_reactor_apple_routines() ->
             [attrs, noguard],
             [
                 'let',
+                [[kq, i64, -1], [kev, i64, ['ptr->i64', [alloca, 32]]]],
                 [
-                    [kq, i64, [sext, i64, [trunc, i32, ['call-ext-raw', "kqueue", 0]]]],
-                    [kev, i64, ['ptr->i64', [alloca, 32]]]
+                    while,
+                    ['==', 1, 1],
+                    ['set!', kq, [sext, i64, [trunc, i32, ['call-ext-raw', "kqueue", 0]]]],
+                    ['if', ['>=', kq, 0], [break]],
+                    ['let', [[e, i64, [call, "rt_pal_neg_errno"]]], ['if', ['!=', e, -4], [ret, e]]]
                 ],
-                ['if', ['<', kq, 0], [tailcall, "rt_pal_neg_errno"]],
                 ['call-void', "rt_pal_fcntl_cloexec", kq],
                 ['call-void', "rt_acr_kqueue_pack_ev", kev, 1, -10, 33, 0, 0],
                 [
-                    'if',
+                    while,
                     ['<', [sext, i64, [trunc, i32, ['call-ext-raw', "kevent", 0, kq, kev, 1, 0, 0, 0]]], 0],
-                    ['let', [[e, i64, [call, "rt_pal_neg_errno"]]], ['sys-void', close, kq], [ret, e]]
+                    [
+                        'let',
+                        [[e, i64, [call, "rt_pal_neg_errno"]]],
+                        ['if', ['!=', e, -4], [progn, ['sys-void', close, kq], [ret, e]]]
+                    ]
                 ],
                 [ret, kq]
             ]
@@ -9800,13 +9812,16 @@ xa_acr_reactor_apple_routines() ->
                 'let',
                 [
                     [ts, ptr, [alloca, 16]],
+                    [one, ptr, [alloca, 32]],
                     [ts_i, i64, 0],
                     [nk, i64, [shr, maxev, 1]],
+                    [kbuf, i64, buf],
                     [stride, i64, ['if', ['==', ['arch-id'], 0], 12, 16]],
                     [n, i64, 0],
                     [i, i64, 0],
                     [o, i64, 0]
                 ],
+                ['if', ['<', maxev, 1], [ret, -22]],
                 [
                     'if',
                     ['>=', tmo, 0],
@@ -9817,8 +9832,8 @@ xa_acr_reactor_apple_routines() ->
                         ['set!', ts_i, ['ptr->i64', ts]]
                     ]
                 ],
-                ['if', ['<', nk, 1], ['set!', nk, 1]],
-                ['set!', n, [sext, i64, [trunc, i32, ['call-ext-raw', "kevent", 0, kq, 0, 0, buf, nk, ts_i]]]],
+                ['if', ['<', nk, 1], [progn, ['set!', nk, 1], ['set!', kbuf, ['ptr->i64', one]]]],
+                ['set!', n, [sext, i64, [trunc, i32, ['call-ext-raw', "kevent", 0, kq, 0, 0, kbuf, nk, ts_i]]]],
                 ['if', ['<', n, 0], [tailcall, "rt_pal_neg_errno"]],
                 [
                     while,
@@ -9826,9 +9841,10 @@ xa_acr_reactor_apple_routines() ->
                     [
                         'let*',
                         [
-                            [kp, i64, ['+', buf, [shl, i, 5]]],
+                            [kp, i64, ['+', kbuf, [shl, i, 5]]],
                             [filt, i64, [sext, i64, [load, i16, ['i64->ptr', kp], 8]]],
                             [kfl, i64, ['and', [zext, i64, [load, i16, ['i64->ptr', kp], 10]], 65535]],
+                            [kff, i64, [zext, i64, [load, i32, ['i64->ptr', kp], 12]]],
                             [ud, i64, [load, i64, ['i64->ptr', kp], 24]],
                             [rev, i64, 0]
                         ],
@@ -9837,10 +9853,21 @@ xa_acr_reactor_apple_routines() ->
                             ['!=', filt, -10],
                             [
                                 progn,
-                                ['if', ['==', filt, -1], ['set!', rev, 1]],
-                                ['if', ['==', filt, -2], ['set!', rev, 4]],
+                                [
+                                    'if',
+                                    ['==', filt, -1],
+                                    [progn, ['set!', rev, 1], ['if', ['!=', ['and', kfl, 32768], 0], ['set!', rev, ['or', rev, 16]]]]
+                                ],
+                                [
+                                    'if',
+                                    ['==', filt, -2],
+                                    [
+                                        progn,
+                                        ['set!', rev, 4],
+                                        ['if', ['and', ['!=', ['and', kfl, 32768], 0], ['!=', kff, 0]], ['set!', rev, ['or', rev, 8]]]
+                                    ]
+                                ],
                                 ['if', ['!=', ['and', kfl, 16384], 0], ['set!', rev, ['or', rev, 8]]],
-                                ['if', ['!=', ['and', kfl, 32768], 0], ['set!', rev, ['or', rev, 16]]],
                                 ['call-void', "rt_acr_reactor_pack_ev", ['+', buf, ['*', o, stride]], rev, ud],
                                 ['set!', o, ['+', o, 1]]
                             ]
