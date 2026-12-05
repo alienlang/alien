@@ -12,7 +12,7 @@
           t-relu t-silu t-gelu t-sin t-cos t-cast
           t-add t-sub t-mul t-div t-pow t-max t-min
           t-eq t-ne t-lt t-le t-gt t-ge t-where
-          t-matmul t-bmm t-linear
+          t-matmul t-bmm t-linear t-proj
           t-sum t-mean t-reduce-max
           t-embedding t-scatter-add t-concat t-tril-mask
           t-embedding-bag t-embedding-bag-bwd
@@ -353,6 +353,49 @@
           (if (fx> m 0)
             (with-cpu-fusion out 'linear-bias (list x w bias) (list m (car ws) k))
             out))
+        out)))
+
+  ;; Returns the input list of an op node with the given opcode, or nil for any other node.
+  (def- op-inputs-of ((y ten/Tensor) (op sym)) -> any
+    (let ((n (ten/tensor-node y)))
+      (if (and (pairp n) (eq (car n) 'op) (eq (cadr n) op)) (at n 2) nil)))
+
+  ;; True iff mm is the plain (x @ w) matmul node, or with trans-w (x @ transpose(w)), that
+  ;; t-matmul / t-linear build; a LoRA low-rank rewrite is not a matmul node and fails.
+  (def- plain-proj-matmul-p ((mm ten/Tensor) (x ten/Tensor) (w ten/Tensor) (trans-w bool)) -> bool
+    (let ((ins (op-inputs-of mm 'matmul)))
+      (and (pairp ins) (eq (car ins) x) (pairp (cdr ins)) (null (cddr ins))
+           (if trans-w
+             (let ((tins (op-inputs-of (cadr ins) 'transpose)))
+               (and (pairp tins) (eq (car tins) w)))
+             (eq (cadr ins) w)))))
+
+  ;; Projection with optional bias and residual: res + (x @ op(w) + bias), where op(w) is w (a
+  ;; Conv1D [in, out] weight) or, with trans-w, w^T (a Linear [out, in] weight). The primitive
+  ;; graph is exactly (t-add res (t-add (t-matmul x w) bias)), or t-linear for trans-w. f32
+  ;; rank-2 weights with a bias or residual also get a GEMM_EPI eager CPU plan, whose epilogue
+  ;; rounds exactly like that GEMM -> add bias -> add residual chain.
+  (def t-proj ((x ten/Tensor) (w ten/Tensor) (bias any) (res any) (trans-w bool)) -> ten/Tensor
+    (let* ((y (if trans-w (t-linear x w bias) (t-matmul x w)))
+           (yb (if (or trans-w (null bias)) y (t-add y bias)))
+           (out (if (null res) yb (t-add res yb)))
+           (ws (ten/tensor-shape w))
+           (rank2 (fx= (length ws) 2))
+           (k (if rank2 (if trans-w (cadr ws) (car ws)) 0))
+           (n (if rank2 (if trans-w (car ws) (cadr ws)) 0))
+           (m (if (fx> k 0) (fx/ (ten/tensor-numel x) k) 0))
+           (mm (if (null bias) yb (car (op-inputs-of yb 'add)))))
+      (if (and (or (not (null res)) (not (null bias)))
+               (not (and trans-w (null res)))
+               (eq (ten/tensor-dtype x) 'f32) (eq (ten/tensor-dtype w) 'f32)
+               (fx>= (ten/tensor-rank x) 2) (fx> k 0) (fx> n 0) (fx> m 0)
+               (not (null mm)) (plain-proj-matmul-p mm x w trans-w)
+               (or (null bias)
+                   (and (eq (ten/tensor-dtype bias) 'f32) (list-i64-eq (ten/tensor-shape bias) (list n))))
+               (or (null res)
+                   (and (eq (ten/tensor-dtype res) 'f32)
+                        (list-i64-eq (ten/tensor-shape res) (ten/tensor-shape yb)))))
+        (with-cpu-fusion out 'gemm-epi (list x w bias res) (list m n k nil trans-w))
         out)))
 
   ;; ---------------------------------------------------------------------------

@@ -213,13 +213,20 @@
   ;; Applies SwiGLU feed-forward network: linear(w_down, silu(linear(w_gate, x)) * linear(w_up, x)).
   (def swiglu-fwd ((w-gate ten/Tensor) (w-up ten/Tensor)
                    (w-down ten/Tensor) (x ten/Tensor)) -> ten/Tensor
-    (let* ((gate (linear-fwd w-gate nil x))
-           (up (linear-fwd w-up nil x)))
-      (linear-fwd w-down nil (ops/t-swiglu gate up))))
+    (linear-fwd w-down nil (swiglu-hidden w-gate w-up x)))
+
+  ;; Computes the SwiGLU hidden activation silu(linear(w_gate, x)) * linear(w_up, x).
+  (def- swiglu-hidden ((w-gate ten/Tensor) (w-up ten/Tensor) (x ten/Tensor)) -> ten/Tensor
+    (ops/t-swiglu (linear-fwd w-gate nil x) (linear-fwd w-up nil x)))
 
   ;; Applies causal multi-head self-attention with NeoX RoPE on x of shape (B, S, D).
   (def causal-mha-fwd ((wq ten/Tensor) (wk ten/Tensor) (wv ten/Tensor) (wo ten/Tensor)
                        (n-heads i64) (rope-base f64) (x ten/Tensor)) -> ten/Tensor
+    (linear-fwd wo nil (causal-mha-merged wq wk wv n-heads rope-base x)))
+
+  ;; Computes the merged (B, S, D) attention heads of causal-mha-fwd before the output projection.
+  (def- causal-mha-merged ((wq ten/Tensor) (wk ten/Tensor) (wv ten/Tensor)
+                           (n-heads i64) (rope-base f64) (x ten/Tensor)) -> ten/Tensor
     (let* ((xsh (ten/tensor-shape x)))
       (cond
         ((not (fx= (ten/tensor-rank x) 3))
@@ -249,7 +256,7 @@
                      (attn (ops/t-causal-sdpa (car rotated) (cdr rotated) v))
                      (merged (ten/t-reshape (ten/t-contiguous (ten/t-transpose attn 1 2))
                                             (list b s d))))
-                (linear-fwd wo nil merged)))))))))
+                merged))))))))
 
   ;; Applies one pre-norm Transformer block (RMSNorm + CausalMHA + RMSNorm + SwiGLU).
   (def transformer-block-fwd ((params (map str ten/Tensor)) (prefix str)
@@ -265,9 +272,10 @@
            (w-up (param-get params (cat prefix ".mlp.w_up")))
            (w-down (param-get params (cat prefix ".mlp.w_down")))
            (h1 (rmsnorm-fwd norm1-w eps x))
-           (x1 (ops/t-add x (causal-mha-fwd wq wk wv wo n-heads rope-base h1)))
+           ;; Residual adds use ops/t-proj: the same primitive graph plus one GEMM_EPI on CPU.
+           (x1 (ops/t-proj (causal-mha-merged wq wk wv n-heads rope-base h1) wo nil x t))
            (h2 (rmsnorm-fwd norm2-w eps x1)))
-      (ops/t-add x1 (swiglu-fwd w-gate w-up w-down h2))))
+      (ops/t-proj (swiglu-hidden w-gate w-up h2) w-down nil x1 t)))
 
   ;; Applies transformer blocks li .. n-layers - 1 sequentially to hidden state x.
   (def- minigpt-blocks-fwd-loop ((cfg MiniGptCfg) (params (map str ten/Tensor))
