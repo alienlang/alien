@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 898 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 895 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -8071,23 +8071,26 @@ def xa_air_l_reg_dsts_vt(dsts, op, facts, blk_id, idx, valtbl, valord_rev, vid):
         dty = nth(1, d)
         return xa_air_l_reg_dsts_vt(tail(dsts), op, facts, blk_id, idx, map_put(valtbl, dname, [vid, dty, facts, blk_id, idx, op]), cons(dname, valord_rev), al_wrap((vid + 1)))
 
-# Iterate over a block's instruction vector to populate `valtbl` and `valord`, inlining the common 0-dst and
-# 1-dst cases directly without tuple allocation.
+# Index destinations in AIR instruction order, reading the fixed record spine once per nonempty destination list.
 def xa_air_l_reg_insts_vt(insts, i, n, blk_id, valtbl, valord_rev, vid):
     if (i >= n):
         return [valtbl, valord_rev, vid]
     else:
-        ins = al_vec_ref(insts, i)
-        dsts = xa_air_inst_dsts(ins)
+        fields = tail(al_vec_ref(insts, i))
+        dsts = head(fields)
         if (dsts is None):
             return xa_air_l_reg_insts_vt(insts, al_wrap((i + 1)), n, blk_id, valtbl, valord_rev, vid)
-        elif (tail(dsts) is None):
-            d = head(dsts)
-            dname = head(d)
-            return xa_air_l_reg_insts_vt(insts, al_wrap((i + 1)), n, blk_id, map_put(valtbl, dname, [vid, head(tail(d)), xa_air_inst_facts(ins), blk_id, i, xa_air_inst_op(ins)]), cons(dname, valord_rev), al_wrap((vid + 1)))
         else:
-            st = xa_air_l_reg_dsts_vt(dsts, xa_air_inst_op(ins), xa_air_inst_facts(ins), blk_id, i, valtbl, valord_rev, vid)
-            return xa_air_l_reg_insts_vt(insts, al_wrap((i + 1)), n, blk_id, nth(0, st), nth(1, st), nth(2, st))
+            tail_2 = tail(fields)
+            op = head(tail_2)
+            facts = head(tail(tail(tail_2)))
+            if (tail(dsts) is None):
+                d = head(dsts)
+                dname = head(d)
+                return xa_air_l_reg_insts_vt(insts, al_wrap((i + 1)), n, blk_id, map_put(valtbl, dname, [vid, head(tail(d)), facts, blk_id, i, op]), cons(dname, valord_rev), al_wrap((vid + 1)))
+            else:
+                st = xa_air_l_reg_dsts_vt(dsts, op, facts, blk_id, i, valtbl, valord_rev, vid)
+                return xa_air_l_reg_insts_vt(insts, al_wrap((i + 1)), n, blk_id, head(st), head(tail(st)), nth(2, st))
 
 # Finalize raw lowered blocks into indexed AIR block records, attaching `loop-header` where needed and
 # building `valtbl`, `valord`, and `blkidx`.
@@ -8108,12 +8111,15 @@ def xa_air_l_build_blks_loop(raw_blks, blk_id, loophdr, self_tgt, blk_acc, valtb
         )
         blk = xa_air_mk_blk(blk_id, bname, bparams, insts_vec, term, battrs)
         nblkidx = map_put(blkidx, bname, blk_id)
-        stp = (
-            [valtbl, valord_rev, vid]
+        inst_n = al_len(insts_vec)
+        sti = (
+            xa_air_l_reg_insts_vt(insts_vec, 0, inst_n, blk_id, valtbl, valord_rev, vid)
             if (bparams is None)
-            else xa_air_l_reg_params_vt(bparams, blk_id, valtbl, valord_rev, vid)
+            else (
+                lambda stp:
+                    xa_air_l_reg_insts_vt(insts_vec, 0, inst_n, blk_id, head(stp), head(tail(stp)), nth(2, stp))
+            )(xa_air_l_reg_params_vt(bparams, blk_id, valtbl, valord_rev, vid))
         )
-        sti = xa_air_l_reg_insts_vt(insts_vec, 0, al_len(insts_vec), blk_id, nth(0, stp), nth(1, stp), nth(2, stp))
         return xa_air_l_build_blks_loop(tail(raw_blks), al_wrap((blk_id + 1)), loophdr, self_tgt, cons(blk, blk_acc), nth(0, sti), nth(1, sti), nth(2, sti), nblkidx)
 
 # Populate an identity lexical environment and reserved-name set from a function's SSA parameter specs.
@@ -12099,30 +12105,6 @@ def xa_air_h2l_st_ublks(st):
 def xa_air_h2l_st_subst(st):
     return st[5][2]
 
-# Read the label of the currently open AIR-L basic block, or nil when closed.
-def xa_air_h2l_st_bname(st):
-    h = st[4]
-    if (h is None):
-        return None
-    else:
-        return h[0]
-
-# Read the SSA block-parameter list of the currently open AIR-L basic block.
-def xa_air_h2l_st_bparams(st):
-    h = st[4]
-    if (h is None):
-        return None
-    else:
-        return h[1]
-
-# Read the attribute list of the currently open AIR-L basic block.
-def xa_air_h2l_st_battrs(st):
-    h = st[4]
-    if (h is None):
-        return None
-    else:
-        return h[2]
-
 # Read the source-location metadata attached to the AIR-H instruction currently being lowered.
 def xa_air_h2l_st_src(st):
     return st[5][3]
@@ -12161,7 +12143,7 @@ def xa_air_h2l_st_set_vid_inst(st, vid, ins):
 
 # Prepend a lowered AIR-L instruction onto the currently open block's reversed instruction list.
 def xa_air_h2l_st_push_inst(st, ins):
-    return [st[0], cons(ins, st[1]), st[2], st[3], st[4], st[5]]
+    return vec_set(st, 1, cons(ins, st[1]))
 
 # Update the next `lb_*` basic-block ID counter in the hot H->L state.
 def xa_air_h2l_st_set_bid(st, bid):
@@ -12291,15 +12273,11 @@ def xa_air_h2l_open_blk(bname, bparams, battrs, st):
 def xa_air_h2l_emit_inst(ins, st):
     return xa_air_h2l_st_push_inst(st, ins)
 
-# Finalize the currently open AIR-L basic block with a terminator, reversing instructions into order.
+# Record a raw block in lowering order, unpacking the shared header only once.
 def xa_air_h2l_close_blk(term, st):
-    fblk = [
-        xa_air_h2l_st_bname(st),
-        xa_air_h2l_st_bparams(st),
-        reverse(xa_air_h2l_st_insts(st)),
-        term,
-        xa_air_h2l_st_battrs(st)
-    ]
+    hdr = st[4]
+    insts = reverse(xa_air_h2l_st_insts(st))
+    fblk = ([None, None, insts, term, None] if (hdr is None) else [hdr[0], hdr[1], insts, term, hdr[2]])
     return xa_air_h2l_st_add_fblk(st, fblk)
 
 # Emit an AIR-L instruction carrying the current source location and empty fact list.
@@ -12466,6 +12444,27 @@ def xa_air_h2l_inst_kind(op, args, facts, kind_map, data_map):
     fk = xa_air_h2l_extract_fact_kind(facts)
     if (not (fk is None)):
         return fk
+    elif al_equal(op, "h.const"):
+        if (args is None):
+            return None
+        else:
+            tg = xa_air_v_op_tag(head(args))
+            if al_eq(tg, sym("imm-i")):
+                return "fix"
+            elif al_eq(tg, sym("imm-nil")):
+                return "nil"
+            elif al_eq(tg, sym("imm-sym")):
+                return "symbol"
+            elif al_eq(tg, sym("imm-str")):
+                return "string"
+            elif al_eq(tg, sym("imm-data")):
+                return xa_sb_get_val(str(xa_air_v_op_arg1(head(args))), data_map)
+            else:
+                return None
+    elif al_equal(op, "l.fix.word"):
+        return "fix"
+    elif al_truthy(string_eq_at(op, 0, "l.")):
+        return None
     elif al_equal(op, "h.refine"):
         f1 = (xa_air_v_op_arg1(nth(1, args)) if pairp(tail(args)) else None)
         rk = (None if (f1 is None) else xa_air_h2l_extract_fact_kind([f1]))
@@ -12477,26 +12476,9 @@ def xa_air_h2l_inst_kind(op, args, facts, kind_map, data_map):
             return None
     elif al_equal(op, "h.check"):
         if pairp(args):
-            return str(xa_air_v_op_arg1(nth(0, args)))
+            return str(xa_air_v_op_arg1(head(args)))
         else:
             return None
-    elif al_equal(op, "h.const"):
-        if (args is None):
-            return None
-        else:
-            tg = xa_air_v_op_tag(nth(0, args))
-            if al_eq(tg, sym("imm-i")):
-                return "fix"
-            elif al_eq(tg, sym("imm-nil")):
-                return "nil"
-            elif al_eq(tg, sym("imm-sym")):
-                return "symbol"
-            elif al_eq(tg, sym("imm-str")):
-                return "string"
-            elif al_eq(tg, sym("imm-data")):
-                return xa_sb_get_val(str(xa_air_v_op_arg1(nth(0, args))), data_map)
-            else:
-                return None
     elif al_equal(op, "h.cons"):
         return "pair"
     elif al_equal(op, "h.vec.new"):
@@ -12512,7 +12494,6 @@ def xa_air_h2l_inst_kind(op, args, facts, kind_map, data_map):
                 al_equal(op, "h.fx.shr") or
                 al_equal(op, "h.fx.div") or
                 al_equal(op, "h.fx.mod"))) or
-        al_equal(op, "l.fix.word") or
         al_equal(op, "h.vec.len") or
         al_equal(op, "h.str.len") or
         al_equal(op, "h.str.byte")):
@@ -12738,9 +12719,10 @@ def xa_air_h2l_mark_inst_blkrefs(ops, acc):
         return acc
     else:
         o = head(ops)
-        if al_eq(xa_air_v_op_tag(o), sym("blk-ref")):
-            return xa_air_h2l_mark_inst_blkrefs(tail(ops), xa_sb_put(nth(1, o), True, acc))
-        elif (pairp(o) and al_eq(head(o), sym("sw-arm"))):
+        tag = (head(o) if pairp(o) else None)
+        if al_eq(tag, sym("blk-ref")):
+            return xa_air_h2l_mark_inst_blkrefs(tail(ops), xa_sb_put(head(tail(o)), True, acc))
+        elif al_eq(tag, sym("sw-arm")):
             return xa_air_h2l_mark_inst_blkrefs(cons(nth(2, o), tail(ops)), acc)
         else:
             return xa_air_h2l_mark_inst_blkrefs(tail(ops), acc)
@@ -13287,24 +13269,28 @@ def xa_air_h2l_const_fixnum(opnd, valtbl, blocks):
         if (ve is None):
             return None
         else:
-            ve4 = tail(tail(tail(tail(ve))))
-            def_op = str(head(tail(ve4)))
-            def_blk = nth(3, ve)
-            def_idx = head(ve4)
-            if (al_equal(def_op, "h.const") and (def_blk >= 0) and (def_idx >= 0)):
-                blk = xa_air_v_blk_at(blocks, def_blk)
-                inst = xa_air_v_inst_at(xa_air_blk_insts(blk), def_idx)
-                iargs = xa_air_inst_args(inst)
-                if (pairp(iargs) and al_eq(xa_air_v_op_tag(head(iargs)), sym("imm-i"))):
-                    n = xa_air_v_op_arg1(head(iargs))
-                    if (numberp(n) and (not f64p(n)) and al_truthy(xa_air_l_fixnum_fits(n))):
-                        return cons(True, n)
+            def_site = tail(tail(tail(ve)))
+            def_inst = tail(def_site)
+            op0 = head(tail(def_inst))
+            if (not al_equal((op0 if stringp(op0) else str(op0)), "h.const")):
+                return None
+            else:
+                b = head(def_site)
+                i = head(def_inst)
+                if ((b >= 0) and (i >= 0)):
+                    blk = xa_air_v_blk_at(blocks, b)
+                    inst = xa_air_v_inst_at(xa_air_blk_insts(blk), i)
+                    iargs = xa_air_inst_args(inst)
+                    if (pairp(iargs) and al_eq(xa_air_v_op_tag(head(iargs)), sym("imm-i"))):
+                        n = xa_air_v_op_arg1(head(iargs))
+                        if (numberp(n) and (not f64p(n)) and al_truthy(xa_air_l_fixnum_fits(n))):
+                            return cons(True, n)
+                        else:
+                            return None
                     else:
                         return None
                 else:
                     return None
-            else:
-                return None
 
 # Check whether an operand is statically known to hold a tagged fixnum via immediate, `fix` fact chain,
 # or `h.const`.
@@ -13997,7 +13983,7 @@ def xa_air_h2l_emit_gen_divmod(is_div, a_op, b_op, dst, a_fix, b_fix, a_const, b
             return xa_air_h2l_open_blk(jblk, [[dst, "val", None]], None, st6)
 
 # Direct runtime-mapped H ops (fallback for larger vec.new or ops without inline fast paths)
-def xa_air_h2l_rt_op_name(op, nargs):
+def xa_air_h2l_rt_op_name(op, args):
     if al_equal(op, "h.div"):
         return "rt_div2"
     elif al_equal(op, "h.mod"):
@@ -14017,7 +14003,7 @@ def xa_air_h2l_rt_op_name(op, nargs):
     elif al_equal(op, "h.str.byte"):
         return "rt_b_char_code_at"
     elif al_equal(op, "h.str.cat"):
-        if al_num_eq(nargs, 2):
+        if al_num_eq(xa_list_len(args), 2):
             return "rt_str_append2"
         else:
             return "rt_b_string_append"
@@ -15769,29 +15755,47 @@ def xa_air_h2l_emit_f64_to_str(ins, args, orig_args, dsts, facts, attrs, kmap, k
     else:
         return xa_air_h2l_emit_inst(xa_air_mk_inst(dsts, xa_air_inst_op(ins), args, facts, src, attrs), st)
 
-# Dispatch one AIR-H instruction -> AIR-L, fast-pathing pass-through (`l.*`, `h.const`, `call`, `call.clo`)
-# and simple H-ops before computing arithmetic/kind/constant metadata needed only by numeric/indexing ops.
+# Dispatch one AIR-H instruction. Walk the fixed record spine once, and do not unpack
+# facts or attributes when an unchanged instruction can be forwarded verbatim.
 def xa_air_h2l_inst(ins, valtbl, blocks, st):
-    op0 = xa_air_inst_op(ins)
+    fields = tail(ins)
+    op_args = tail(fields)
+    arg_meta = tail(op_args)
+    meta = tail(arg_meta)
+    op0 = head(op_args)
     op = (op0 if stringp(op0) else str(op0))
-    dsts = xa_air_inst_dsts(ins)
-    subst = xa_air_h2l_st_subst(st)
-    orig_args = xa_air_inst_args(ins)
-    args = (orig_args if al_num_eq(al_len(subst), 0) else xa_air_h2l_subst_ops(orig_args, subst))
-    facts = xa_air_inst_facts(ins)
-    src = xa_air_inst_src(ins)
-    attrs = xa_air_inst_attrs(ins)
+    dsts = head(fields)
+    src = head(tail(meta))
     st0 = xa_air_h2l_st_set_src(st, src)
-    if al_truthy(xa_air_h2l_vs_skip_p(dsts, st0)):
+    action = xa_air_h2l_vs_action(dsts, xa_air_h2l_st_vs(st0))
+    if al_eq(action, sym("skip")):
         return st0
-    elif (not (xa_air_h2l_vs_cmp_known(dsts, st0) is None)):
-        return xa_air_h2l_emit_dst(head(head(dsts)), "b1", "l.eq", [[sym("imm-i"), 0], [sym("imm-i"), (0 if al_eq(xa_air_h2l_vs_cmp_known(dsts, st0), True) else 1)]], None, st0)
-    elif (((al_len(op) >= 2) and al_num_eq(al_at(op, 0), 108) and al_num_eq(al_at(op, 1), 46)) or
-        al_equal(op, "h.const") or
-        al_equal(op, "call") or
-        al_equal(op, "call.clo")):
-        return xa_air_h2l_emit_inst((ins if al_eq(args, orig_args) else xa_air_mk_inst(dsts, op0, args, facts, src, attrs)), st0)
-    elif al_equal(op, "h.refine"):
+    elif (not (action is None)):
+        return xa_air_h2l_emit_dst(head(head(dsts)), "b1", "l.eq", [[sym("imm-i"), 0], [sym("imm-i"), (0 if al_eq(action, True) else 1)]], None, st0)
+    else:
+        orig_args = head(arg_meta)
+        subst = xa_air_h2l_st_subst(st0)
+        args = (
+            orig_args
+            if ((orig_args is None) or al_num_eq(al_len(subst), 0))
+            else xa_air_h2l_subst_scan(orig_args, orig_args, subst)
+        )
+        if (al_truthy(string_eq_at(op, 0, "l.")) or
+            al_equal(op, "h.const") or
+            al_equal(op, "call") or
+            al_equal(op, "call.clo")):
+            return xa_air_h2l_emit_inst((
+                ins
+                if al_eq(args, orig_args)
+                else xa_air_mk_inst(dsts, op0, args, head(meta), src, nth(2, meta))
+            ), st0)
+        else:
+            return xa_air_h2l_inst_h(ins, op0, op, dsts, orig_args, args, head(meta), src, nth(2, meta), subst, valtbl, blocks, st0)
+
+# Lower simple H-ops before handing arithmetic and runtime specializations to the slow dispatch.
+# local
+def xa_air_h2l_inst_h(ins, op0, op, dsts, orig_args, args, facts, src, attrs, subst, valtbl, blocks, st0):
+    if al_equal(op, "h.refine"):
         a0 = nth(0, args)
         if (al_eq(xa_air_v_op_tag(a0), sym("var")) and
             pairp(dsts) and
@@ -15905,25 +15909,20 @@ def xa_air_h2l_inst(ins, valtbl, blocks, st):
     else:
         return xa_air_h2l_inst_slow(ins, op, dsts, orig_args, args, facts, src, attrs, valtbl, blocks, st0)
 
-# Compute whether argument `j` is statically known to be a fixnum via attribute `ak`, `kmap`, or fact chain.
+# Check the kind attribute and the operand's aliases before looking up its defining AIR instruction.
 def xa_air_h2l_arg_fix_p(j, ak, orig_args, args, kmap, valtbl, blocks):
     return (
         True
         if al_equal(ak, "fix")
         else al_or(
-            (
-                xa_air_h2l_op_is_kind_p(nth(j, orig_args), kmap, "fix")
-                if (j < xa_list_len(orig_args))
-                else None
-            ),
+            xa_air_h2l_op_is_kind_p(nth(j, orig_args), kmap, "fix"),
             lambda: (
-                al_or(
-                    xa_air_h2l_op_is_kind_p(nth(j, args), kmap, "fix"),
-                    lambda: xa_air_h2l_op_known_fix_p(nth(j, args), valtbl, blocks)
-                )
-                if (j < xa_list_len(args))
-                else None
-            )
+                lambda a:
+                    al_or(
+                        xa_air_h2l_op_is_kind_p(a, kmap, "fix"),
+                        lambda: xa_air_h2l_op_known_fix_p(a, valtbl, blocks)
+                    )
+            )(nth(j, args))
         )
     )
 
@@ -15936,12 +15935,9 @@ def xa_air_h2l_inst_slow(ins, op, dsts, orig_args, args, facts, src, attrs, valt
     d0ty = (xa_air_v_dst_type(head(dsts)) if pairp(dsts) else None)
     has_a0 = pairp(args)
     has_a1 = (pairp(tail(args)) if al_truthy(has_a0) else None)
-    ak0h = xa_air_v_get_attr(attrs, "k0")
-    ak0 = (None if (ak0h is None) else tail(ak0h))
-    ak1h = xa_air_v_get_attr(attrs, "k1")
-    ak1 = (None if (ak1h is None) else tail(ak1h))
-    ak2h = xa_air_v_get_attr(attrs, "k2")
-    ak2 = (None if (ak2h is None) else tail(ak2h))
+    ak0 = (None if (attrs is None) else tail(xa_air_v_get_attr(attrs, "k0")))
+    ak1 = (None if (attrs is None) else tail(xa_air_v_get_attr(attrs, "k1")))
+    ak2 = (None if (attrs is None) else tail(xa_air_v_get_attr(attrs, "k2")))
     if (al_equal(op, "h.vec.len") and (not (xa_air_h2l_vs_len_known(dst, st0) is None))):
         return xa_air_h2l_emit_const_len(xa_air_h2l_vs_len_known(dst, st0), dst, st0)
     elif (al_equal(op, "h.vec.len") and
@@ -16383,16 +16379,17 @@ def xa_air_h2l_inst_slow(ins, op, dsts, orig_args, args, facts, src, attrs, valt
         else:
             return xa_air_h2l_emit_inst(xa_air_mk_inst(dsts, xa_air_inst_op(ins), args, facts, src, attrs), st0)
     else:
-        rtn = xa_air_h2l_rt_op_name(op, xa_list_len(args))
-        gai = xa_air_h2l_gen_arith_info_attrs(op, attrs)
-        gci = xa_air_h2l_gen_cmp_info(op)
-        if ((not (xa_air_h2l_fx_bin_l_op(op) is None)) or
-            (not (xa_air_h2l_fx_cmp_l_op(op) is None)) or
-            al_equal(op, "h.fx.mul") or
-            al_equal(op, "h.fx.shl") or
-            al_equal(op, "h.fx.shr") or
-            al_equal(op, "h.fx.div") or
-            al_equal(op, "h.fx.mod") or
+        fx_p = string_eq_at(op, 0, "h.fx.")
+        gai = (None if al_truthy(fx_p) else xa_air_h2l_gen_arith_info_attrs(op, attrs))
+        gci = (None if al_truthy(fx_p) else xa_air_h2l_gen_cmp_info(op))
+        if ((al_truthy(fx_p) and
+                ((not (xa_air_h2l_fx_bin_l_op(op) is None)) or
+                    (not (xa_air_h2l_fx_cmp_l_op(op) is None)) or
+                    al_equal(op, "h.fx.mul") or
+                    al_equal(op, "h.fx.shl") or
+                    al_equal(op, "h.fx.shr") or
+                    al_equal(op, "h.fx.div") or
+                    al_equal(op, "h.fx.mod"))) or
             (not (gai is None)) or
             (not (gci is None)) or
             al_equal(op, "h.div") or
@@ -16424,14 +16421,20 @@ def xa_air_h2l_inst_slow(ins, op, dsts, orig_args, args, facts, src, attrs, valt
                 return xa_air_h2l_emit_gen_divmod(al_equal(op, "h.div"), nth(0, args), nth(1, args), dst, kfix0, kfix1, a_const, b_const, st0)
             else:
                 return xa_air_h2l_emit_fx(op, nth(0, args), nth(1, args), dst, attrs, kfix0, kfix1, a_const, b_const, st0)
-        elif (not (rtn is None)):
-            br = xa_air_h2l_box_i64_idx_op(op, args, valtbl, st0)
-            rargs = head(br)
-            st1 = tail(br)
-            rattrs = xa_air_h2l_reuse_attrs(op, attrs)
-            return xa_air_h2l_emit_facts(dsts, "call.rt", cons([sym("imm-sym"), rtn], rargs), facts, rattrs, st1)
         else:
-            return xa_air_h2l_emit_inst(xa_air_mk_inst(dsts, xa_air_inst_op(ins), args, facts, src, attrs), st0)
+            rtn = xa_air_h2l_rt_op_name(op, args)
+            if (rtn is None):
+                return xa_air_h2l_emit_inst((
+                    ins
+                    if al_eq(args, orig_args)
+                    else xa_air_mk_inst(dsts, xa_air_inst_op(ins), args, facts, src, attrs)
+                ), st0)
+            else:
+                br = xa_air_h2l_box_i64_idx_op(op, args, valtbl, st0)
+                rargs = head(br)
+                st1 = tail(br)
+                rattrs = xa_air_h2l_reuse_attrs(op, attrs)
+                return xa_air_h2l_emit_facts(dsts, "call.rt", cons([sym("imm-sym"), rtn], rargs), facts, rattrs, st1)
 
 # Classify an instruction as an inline unboxed-f64 consumer (`'unbox`, `'sqrt`, `'f64-to-str`, or
 # `'bin`) that can read `f64-unbox-map` directly.
@@ -18037,27 +18040,17 @@ def xa_air_h2l_vs_inb_p(dst, st):
     vs = xa_air_h2l_st_vs(st)
     return ((xa_sb_has_p(dst, vs[1]) if (not (dst is None)) else None) if (not (vs is None)) else None)
 
-# Truth ('t or 'f) of the length comparison producing the single destination `dsts`, decided by the dominating length
-# facts (`xa-air-h2l-vs-cmp-truth`), else nil.
-def xa_air_h2l_vs_cmp_known(dsts, st):
-    vs = xa_air_h2l_st_vs(st)
+# Skip a read replaced by a dominating one, fold a decided length comparison ('t / 'f), or lower normally (nil).
+# local
+def xa_air_h2l_vs_action(dsts, vs):
     if ((not (vs is None)) and pairp(dsts) and (tail(dsts) is None)):
-        return xa_sb_get_val(head(head(dsts)), vs[5])
+        dst = head(head(dsts))
+        if al_truthy(xa_sb_has_p(dst, vs[0])):
+            return sym("skip")
+        else:
+            return xa_sb_get_val(dst, vs[5])
     else:
         return None
-
-# True when the instruction producing `dst` is a read replaced by a dominating one (emit nothing).
-def xa_air_h2l_vs_skip_p(dsts, st):
-    vs = xa_air_h2l_st_vs(st)
-    return (
-        (
-            (xa_sb_has_p(head(head(dsts)), vs[0]) if (tail(dsts) is None) else None)
-            if pairp(dsts)
-            else None
-        )
-        if (not (vs is None))
-        else None
-    )
 
 # Start lowering block `b`: the published headers are those at the end of its immediate dominator when that block
 # was already lowered (blocks lower in index order), else none; plus the subtag a fused vector test published for its
