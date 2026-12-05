@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 1468 fns, 0 structs | 105 effectful]
+// [Alien pure view (js) | 1477 fns, 0 structs | 105 effectful]
 // effects: sys-exec=53, spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -12361,9 +12361,121 @@ function xarFfiFmtParamsLoop(ps, lang, kw, acc) {
         ? xarSanitizeIdent(String(head(p)), lang, kw)
         : xarSanitizeIdent(String(p), lang, kw)
     );
-    const pt = ((pairp(p) && pairp(tail(p))) ? stringDowncase(String(head(tail(p)))) : "i64");
-    const ts = (al_equal(lang, "rust") ? xarFfiRustTy(pt) : pt);
+    const pty = ((pairp(p) && pairp(tail(p))) ? head(tail(p)) : null);
+    const ts = (al_truthy(xarFfiCfnTyP(pty)) ? xarFfiCfnText(pty, lang) : ((pty === null) ? "i64" : (al_equal(lang, "rust") ? xarFfiRustTy(stringDowncase(String(pty))) : stringDowncase(String(pty)))));
     return xarFfiFmtParamsLoop(tail(ps), lang, kw, cons((pn + ": " + ts), acc));
+  }
+}
+
+/** Recognize a structured FFI v2 callback type `(c-fn ((p t) ...) -> ret)` in an extern-c parameter position. */
+/** @returns {boolean} */
+function xarFfiCfnTyP(ty) {
+  return (
+    pairp(ty) &&
+    (
+      symbolp(head(ty)) &&
+      (
+        al_equal(stringDowncase(String(head(ty))), "c-fn") &&
+        (pairp(tail(ty)) && (pairp(tail(tail(ty))) && pairp(tail(tail(tail(ty))))))
+      )
+    )
+  );
+}
+
+/** Collect the member type spellings of a `c-fn` parameter list (Rust C-ABI types for `rust`, Alien names otherwise). */
+function xarFfiCfnMemberTys(ps, lang, acc) {
+  if ((!pairp(ps))) {
+    return reverse(acc);
+  } else {
+    const p = head(ps);
+    const t0 = ((pairp(p) && pairp(tail(p))) ? stringDowncase(String(head(tail(p)))) : "i64");
+    return xarFfiCfnMemberTys(tail(ps), lang, cons((al_equal(lang, "rust") ? xarFfiRustTy(t0) : t0), acc));
+  }
+}
+
+/** Render a `c-fn` callback type: a Rust `extern "C" fn(..) -> R` pointer type, or `c-fn(..) -> R` text in comments. */
+/** @param {string} lang @returns {string} */
+function xarFfiCfnText(ty, lang) {
+  const ps = head(tail(ty));
+  const rty = stringDowncase(String(nth(3n, ty)));
+  const mts = stringJoin(xarFfiCfnMemberTys(ps, lang, null), ", ");
+  if (al_equal(lang, "rust")) {
+    return ("extern \"C\" fn(" + mts + ")" + (al_equal(rty, "void") ? "" : (" -> " + xarFfiRustTy(rty))));
+  } else {
+    return ("c-fn(" + mts + ") -> " + rty);
+  }
+}
+
+/** Render-side canonical callback signature text `t1,t2->ret` for an `ffi-callback` parameter list and return type. */
+/** @returns {string} */
+function xarFfiCbSigText(ps, rty) {
+  return (stringJoin(xarFfiCfnMemberTys(ps, "alien", null), ",") + "->" + stringDowncase(String(rty)));
+}
+
+/**
+ * Rewrite one expression so every well-formed `(ffi-callback f ((p t) ...) -> r)` becomes `(ffi-callback f "sig")`,
+ * letting every target-language renderer print it as an ordinary call taking a function reference.
+ */
+function xarFfiCbNormExpr(e) {
+  if ((!pairp(e))) {
+    return e;
+  } else if ((symbolp(head(e)) && al_equal(String(head(e)), "quote"))) {
+    return e;
+  } else if ((symbolp(head(e)) &&
+    al_equal(String(head(e)), "ffi-callback") &&
+    (xarProperListLen(e) === 5n) &&
+    symbolp(head(tail(e))) &&
+    symbolp(nth(3n, e)) &&
+    al_equal(String(nth(3n, e)), "->"))) {
+    return [head(e), head(tail(e)), xarFfiCbSigText(nth(2n, e), nth(4n, e))];
+  } else {
+    return xarFfiCbNormList(e, null);
+  }
+}
+
+/** Rewrite each element of (possibly improper) list `xs` with `xar-ffi-cb-norm-expr`, preserving any dotted tail. */
+function xarFfiCbNormList(xs, acc) {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else if (pairp(xs)) {
+    return xarFfiCbNormList(tail(xs), cons(xarFfiCbNormExpr(head(xs)), acc));
+  } else {
+    return xarFfiCbRevOnto(acc, xarFfiCbNormExpr(xs));
+  }
+}
+
+/** Cons reversed accumulator `racc` back onto tail `tl`, rebuilding a dotted list in original order. */
+function xarFfiCbRevOnto(racc, tl) {
+  if ((racc === null)) {
+    return tl;
+  } else {
+    return xarFfiCbRevOnto(tail(racc), cons(head(racc), tl));
+  }
+}
+
+/** Test whether any `ffi-callback` head occurs in `stk` (iterative), so callback-free programs skip normalization. */
+/** @returns {boolean} */
+function xarFfiCbAnyP(stk) {
+  if ((stk === null)) {
+    return null;
+  } else {
+    const e = head(stk);
+    if ((!pairp(e))) {
+      return xarFfiCbAnyP(tail(stk));
+    } else if ((symbolp(head(e)) && al_equal(String(head(e)), "ffi-callback"))) {
+      return true;
+    } else {
+      return xarFfiCbAnyP(cons(head(e), cons(tail(e), tail(stk))));
+    }
+  }
+}
+
+/** Normalize `ffi-callback` forms in a whole program before rendering (identity when the program has none). */
+function xarFfiCbNormForms(forms) {
+  if (al_truthy(xarFfiCbAnyP([forms]))) {
+    return xarFfiCbNormList(forms, null);
+  } else {
+    return forms;
   }
 }
 
@@ -14913,7 +15025,7 @@ function xarPyNeedsFutureAnnP(body, stbl) {
  * fix, TS import disambiguation, banner, body, minimal `al_*` prelude, and UTF-8 byte escaping.
  */
 function xarRenderProgramWithCases(forms0, lang, annotate, cases, docmap) {
-  const forms = (al_equal(lang, "compact") ? forms0 : xarMnormForms(forms0, lang));
+  const forms = (al_equal(lang, "compact") ? forms0 : xarMnormForms(xarFfiCbNormForms(forms0), lang));
   return xarRenderProgramDispatch(forms, lang, annotate, cases, docmap);
 }
 
@@ -28877,7 +28989,11 @@ function xarCppPartitionScope(forms, idx, rawVals, p1, p2, splitMods) {
         return xarCppPartitionScope(rem, al_wrap((idx + 1n)), rawVals, cons(cons(idx, f), p1), p2, splitMods);
       }
     } else if ((al_truthy(xarCppTypeDeclFormP(f)) ||
-      (al_truthy(isPair) && (al_equal(hn, "import") || al_equal(hn, "export"))))) {
+      (al_truthy(isPair) &&
+        (al_equal(hn, "import") ||
+          al_equal(hn, "export") ||
+          al_equal(hn, "extern-c") ||
+          al_equal(hn, "export-c"))))) {
       return xarCppPartitionScope(rem, al_wrap((idx + 1n)), rawVals, cons(cons(idx, f), p1), p2, splitMods);
     } else {
       return xarCppPartitionScope(rem, al_wrap((idx + 1n)), rawVals, p1, cons(cons(idx, f), p2), splitMods);

@@ -8593,6 +8593,10 @@ function xaeEvalSpecialD(hd, args, lenv, genv, d) {
         return xaeRaise("quote expects 1 arg");
       }
     }
+    case sym("ffi-callback"):
+    {
+      return xaeRaise(("FFI error: cannot execute ffi-callback '" + ((pairp(args) && symbolp(head(args))) ? String(head(args)) : "?") + "' in alien-eval interpreter (static C callbacks are an opaque !ffi effect; compile with --out-obj)"));
+    }
     case sym("let"):
     {
       if (((!pairp(args)) || (!pairp(tail(args))))) {

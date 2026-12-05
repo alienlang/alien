@@ -1536,29 +1536,32 @@ xal_check_expr_pure_loop(Stk, Ctx, Allowed, Effects, Vmap, Tmap, Epset) ->
                                                                             end;
                                                                             false -> case ((not (Effects =:= nil orelse Effects =:= [])) andalso maps:is_key(Hd, Effects)) of
                                                                                 true -> al_cons(nil, ("purity violation in " ++ Ctx ++ ": pure code cannot call effectful function " ++ al_str(Hd) ++ " (" ++ maps:get(Hd, Effects, nil) ++ ")"));
-                                                                                false -> case (al_truthy(xal_proper_list_p(al_cdr(Expr))) andalso
-                                                                                    al_truthy(xal_pure_builtin_p(Hd)) andalso
-                                                                                    (not maps:is_key(Hd, Bnd)) andalso
-                                                                                    (not ((not (Allowed =:= nil orelse Allowed =:= [])) andalso maps:is_key(Hd, Allowed))) andalso
-                                                                                    al_truthy(xal_builtin_arity_problem(Hd, al_cdr(Expr)))) of
-                                                                                    true -> al_cons(nil, xal_builtin_arity_problem(Hd, al_cdr(Expr)));
-                                                                                    false -> case (al_truthy(xal_pure_special_p(Hd)) orelse
-                                                                                        al_truthy(xal_pure_builtin_p(Hd)) orelse
-                                                                                        ((not (Allowed =:= nil orelse Allowed =:= [])) andalso maps:is_key(Hd, Allowed))) of
-                                                                                        true -> case al_truthy(xal_proper_list_p(al_cdr(Expr))) of
-                                                                                            true ->
-                                                                                                xal_check_expr_pure_loop(
-                                                                                                    xal_pure_push(lists:reverse(al_cdr(Expr)), Bnd, Rem),
-                                                                                                    Ctx,
-                                                                                                    Allowed,
-                                                                                                    Effects,
-                                                                                                    Vmap,
-                                                                                                    Tmap,
-                                                                                                    Epset
-                                                                                                );
-                                                                                            false -> al_cons(nil, ("purity violation in " ++ Ctx ++ ": improper call form (" ++ al_str(Hd) ++ " ...)"))
-                                                                                        end;
-                                                                                        false -> al_cons(nil, ("purity violation in " ++ Ctx ++ ": disallowed or unmodeled op (" ++ al_str(Hd) ++ " ...)"))
+                                                                                false -> case ((Hd =:= 'ffi-callback') andalso (not maps:is_key(Hd, Bnd))) of
+                                                                                    true -> al_cons(nil, ("purity violation in " ++ Ctx ++ ": ffi-callback is an opaque !ffi effect (static C callback address) with no Lean 4 model; annotate the function !ffi"));
+                                                                                    false -> case (al_truthy(xal_proper_list_p(al_cdr(Expr))) andalso
+                                                                                        al_truthy(xal_pure_builtin_p(Hd)) andalso
+                                                                                        (not maps:is_key(Hd, Bnd)) andalso
+                                                                                        (not ((not (Allowed =:= nil orelse Allowed =:= [])) andalso maps:is_key(Hd, Allowed))) andalso
+                                                                                        al_truthy(xal_builtin_arity_problem(Hd, al_cdr(Expr)))) of
+                                                                                        true -> al_cons(nil, xal_builtin_arity_problem(Hd, al_cdr(Expr)));
+                                                                                        false -> case (al_truthy(xal_pure_special_p(Hd)) orelse
+                                                                                            al_truthy(xal_pure_builtin_p(Hd)) orelse
+                                                                                            ((not (Allowed =:= nil orelse Allowed =:= [])) andalso maps:is_key(Hd, Allowed))) of
+                                                                                            true -> case al_truthy(xal_proper_list_p(al_cdr(Expr))) of
+                                                                                                true ->
+                                                                                                    xal_check_expr_pure_loop(
+                                                                                                        xal_pure_push(lists:reverse(al_cdr(Expr)), Bnd, Rem),
+                                                                                                        Ctx,
+                                                                                                        Allowed,
+                                                                                                        Effects,
+                                                                                                        Vmap,
+                                                                                                        Tmap,
+                                                                                                        Epset
+                                                                                                    );
+                                                                                                false -> al_cons(nil, ("purity violation in " ++ Ctx ++ ": improper call form (" ++ al_str(Hd) ++ " ...)"))
+                                                                                            end;
+                                                                                            false -> al_cons(nil, ("purity violation in " ++ Ctx ++ ": disallowed or unmodeled op (" ++ al_str(Hd) ++ " ...)"))
+                                                                                        end
                                                                                     end
                                                                                 end
                                                                             end

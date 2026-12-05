@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 2164 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 2166 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -1576,6 +1576,8 @@ function xaBuiltinInfoUnder(name) {
     return [2n, "rt_b_vec_ref", "rt_clo_vec_ref"];
   } else if (al_equal(name, "__xa_future")) {
     return [1n, "rt_b_future", "rt_clo_future"];
+  } else if (al_equal(name, "__xa_ffi_cb")) {
+    return [3n, "rt_ffi_cb_addr", "rt_clo_ffi_cb_addr"];
   } else {
     return null;
   }
@@ -8933,7 +8935,7 @@ function xaMacExpandTopLoop(forms, stbl, gid, acc) {
 
 /** Whitelist of compiler-synthesized `__xa_*` internal ops forbidden in raw user source code. */
 function xaInternalOpNameP(hn) {
-  return xaStrIn(hn, "__xa_raw_f64_struct", "__xa_raw_f64_ref", "__xa_raw_i64_struct", "__xa_raw_i64_ref", "__xa_raw_f64_struct_p", "__xa_raw_i64_struct_p", "__xa_plain_vec_p", "__xa_lam_ret", "__xa_recv_stash_take", "__xa_recv_stash_put", "__xa_recv_deadline", "__xa_recv_mbox_raw", "__xa_uniq", "__xa_while", "__xa_setq", "__xa_str_range_to_sym", "__xa_map_get_str_range", "__xa_mod_priv_meta", "__xa_mod_meta", "__xa_mod_top", "__xa_contract_fail", "__xa_contract_nonnegative", "__xa_str_range_eq", "__xa_str_range_to_str", "__xa_slice_chk", "__xa_struct_meta", "__xa_data_meta", "__xa_type_meta", "__xa_par_run", "__xa_future", "__xa_par_vec", "__xa_par_ref");
+  return xaStrIn(hn, "__xa_raw_f64_struct", "__xa_raw_f64_ref", "__xa_raw_i64_struct", "__xa_raw_i64_ref", "__xa_raw_f64_struct_p", "__xa_raw_i64_struct_p", "__xa_plain_vec_p", "__xa_lam_ret", "__xa_recv_stash_take", "__xa_recv_stash_put", "__xa_recv_deadline", "__xa_recv_mbox_raw", "__xa_uniq", "__xa_while", "__xa_setq", "__xa_str_range_to_sym", "__xa_map_get_str_range", "__xa_mod_priv_meta", "__xa_mod_meta", "__xa_mod_top", "__xa_contract_fail", "__xa_contract_nonnegative", "__xa_str_range_eq", "__xa_str_range_to_str", "__xa_slice_chk", "__xa_struct_meta", "__xa_data_meta", "__xa_type_meta", "__xa_par_run", "__xa_future", "__xa_par_vec", "__xa_par_ref", "__xa_ffi_cb");
 }
 
 /** Tests whether an identifier uses the `__xa_licm_` prefix exempted for compiler-hoisted LICM bindings. */
@@ -19323,37 +19325,87 @@ function xaScanTopRaw(forms, mod) {
     const mod1 = (pairp(ffi0) ? xaCmodSetFfi(mod0, cons(reverse(head(ffi0)), reverse(tail(ffi0)))) : mod0);
     return xaScanFinishPendingContracts(mod1);
   } else {
-    const f = head(forms);
-    const rem = tail(forms);
-    if ((pairp(f) &&
-      (al_equal(head(f), sym("__xa_struct_meta")) ||
-        al_equal(head(f), sym("__xa_type_meta")) ||
-        al_equal(head(f), sym("__xa_mod_priv_meta")) ||
-        al_equal(head(f), sym("__xa_std_begin")) ||
-        al_equal(head(f), sym("__xa_std_end"))))) {
-      return xaScanTopRaw(rem, mod);
-    } else if ((pairp(f) && al_equal(head(f), sym("__xa_data_meta")))) {
-      return xaScanTopRaw(rem, mod);
-    } else if ((pairp(f) && al_equal(head(f), sym("__xa_mod_top")))) {
-      return xaScanTopRaw(cons(nth(2n, f), rem), mod);
-    } else if ((pairp(f) && al_equal(head(f), sym("defun")))) {
-      return xaScanDefun(f, null, rem, mod);
-    } else if ((pairp(f) && al_equal(head(f), sym("defun-local")))) {
-      return xaScanDefun(f, true, rem, mod);
-    } else if ((pairp(f) && al_equal(head(f), sym("export")))) {
-      return xaScanExport(tail(f), rem, mod);
-    } else if ((pairp(f) && al_equal(head(f), sym("extern-c")))) {
-      return xaScanExternC(f, rem, mod);
-    } else if ((pairp(f) && al_equal(head(f), sym("export-c")))) {
-      return xaScanExportC(f, rem, mod);
-    } else if ((pairp(f) && al_equal(head(f), sym("defvar")))) {
-      return xaScanDefvar(f, rem, mod);
+    const rw = xaScanCbRewriteTop(head(forms));
+    if ((!(tail(rw) === null))) {
+      return xaScanTopRaw(cons(head(rw), tail(forms)), xaScanCbNote(tail(rw), mod));
     } else {
-      const v = tail(tail(tail(mod)));
-      const mod2 = xaCmodWithV(mod, mapPut(v, 4n, cons(f, al_at(v, 4n))));
-      return xaScanTopRaw(rem, mod2);
+      const f = head(forms);
+      const rem = tail(forms);
+      if ((pairp(f) &&
+        (al_equal(head(f), sym("__xa_struct_meta")) ||
+          al_equal(head(f), sym("__xa_type_meta")) ||
+          al_equal(head(f), sym("__xa_mod_priv_meta")) ||
+          al_equal(head(f), sym("__xa_std_begin")) ||
+          al_equal(head(f), sym("__xa_std_end"))))) {
+        return xaScanTopRaw(rem, mod);
+      } else if ((pairp(f) && al_equal(head(f), sym("__xa_data_meta")))) {
+        return xaScanTopRaw(rem, mod);
+      } else if ((pairp(f) && al_equal(head(f), sym("__xa_mod_top")))) {
+        return xaScanTopRaw(cons(nth(2n, f), rem), mod);
+      } else if ((pairp(f) && al_equal(head(f), sym("defun")))) {
+        return xaScanDefun(f, null, rem, mod);
+      } else if ((pairp(f) && al_equal(head(f), sym("defun-local")))) {
+        return xaScanDefun(f, true, rem, mod);
+      } else if ((pairp(f) && al_equal(head(f), sym("export")))) {
+        return xaScanExport(tail(f), rem, mod);
+      } else if ((pairp(f) && al_equal(head(f), sym("extern-c")))) {
+        return xaScanExternC(f, rem, mod);
+      } else if ((pairp(f) && al_equal(head(f), sym("export-c")))) {
+        return xaScanExportC(f, rem, mod);
+      } else if ((pairp(f) && al_equal(head(f), sym("defvar")))) {
+        return xaScanDefvar(f, rem, mod);
+      } else {
+        const v = tail(tail(tail(mod)));
+        const mod2 = xaCmodWithV(mod, mapPut(v, 4n, cons(f, al_at(v, 4n))));
+        return xaScanTopRaw(rem, mod2);
+      }
     }
   }
+}
+
+/**
+ * Rewrites raw `(ffi-callback ...)` forms in the code of top-level form `f` into opaque `__xa_ffi_cb` forms,
+ * returning `(new-form . callback-target-names)` (names nil when nothing was rewritten).
+ */
+function xaScanCbRewriteTop(f) {
+  if ((pairp(f) === null)) {
+    return cons(f, null);
+  } else if (((al_eq(head(f), sym("defun")) || al_eq(head(f), sym("defun-local"))) &&
+    pairp(tail(f)) &&
+    pairp(tail(tail(f))))) {
+    const r = xaFfiCbRewriteBody(tail(tail(tail(f))));
+    if ((tail(r) === null)) {
+      return cons(f, null);
+    } else {
+      return cons(cons(head(f), cons(nth(1n, f), cons(nth(2n, f), head(r)))), tail(r));
+    }
+  } else if ((al_eq(head(f), sym("extern-c")) ||
+    al_eq(head(f), sym("export-c")) ||
+    al_eq(head(f), sym("export")))) {
+    return cons(f, null);
+  } else if (al_eq(head(f), sym("__xa_mod_top"))) {
+    return cons(f, null);
+  } else {
+    const r = xaFfiCbRewriteBody([f]);
+    if ((tail(r) === null)) {
+      return cons(f, null);
+    } else {
+      return cons(head(head(r)), tail(r));
+    }
+  }
+}
+
+/**
+ * Records callback target functions as export roots (kept by tree shaking, excluded from closed-world rewrites)
+ * and sets the `" ?ffi_cb_used"` marker in `stypes` so callback collection can skip callback-free modules.
+ */
+function xaScanCbNote(afns, mod) {
+  const v = tail(tail(tail(mod)));
+  const mod1 = xaCmodWithV(mod, mapPut(v, 16n, xaRevPrepend(afns, al_at(v, 16n))));
+  const tt = xaCmodTyptbl(mod1);
+  const ft = ((tt === null) ? null : head(tt));
+  const st = ((tt === null) ? null : head(tail(tt)));
+  return xaCmodSetTyptbl(mod1, [ft, xaSbPut(" ?ffi_cb_used", true, st)]);
 }
 
 /** Maps FFI parameter descriptors `((name . ffi-ty) ...)` into normalized gradual parameter types for `ftypes`. */
@@ -20458,6 +20510,8 @@ function xaOpRequiredCap(hname0) {
           al_equal(nm, "__xa_recv_deadline") ||
           al_equal(nm, "__xa_recv_mbox_raw"))) {
           return "actors";
+        } else if (al_equal(nm, "__xa_ffi_cb")) {
+          return "ffi";
         } else {
           return null;
         }
@@ -21036,6 +21090,8 @@ function xaRefScanLoop(stk, funs, vis, work) {
         const hname = String(hd);
         if ((al_equal(hname, "quote") || al_equal(hname, "__xa_vec_lit"))) {
           return xaRefScanLoop(rem, funs, vis, work);
+        } else if ((al_equal(hname, "__xa_ffi_cb") && pairp(args) && stringp(head(args)))) {
+          return xaRefScanSym(head(args), rem, funs, vis, work);
         } else if (al_equal(hname, "__xa_uniq")) {
           return xaRefScanLoop((pairp(tail(args)) ? cons(nth(1n, args), rem) : rem), funs, vis, work);
         } else if (al_equal(hname, "case")) {
@@ -49800,6 +49856,7 @@ function xaFncapMarkAllCloOk(names, info, globs, acc) {
  */
 function xaCheckFnCapsMod(mod, checkModP) {
   "Enforce pure-by-default functions, effect-checked closures, !dyn, and cross-XAO2 caps across module.";
+  const _cbv = xaFfiCheckCallbacksEarly(mod);
   const names = xaCmodXcmfunord(mod);
   const funs = xaCmodXcmfuns(mod);
   const globs0 = xaCmodXcmglobs(mod);
