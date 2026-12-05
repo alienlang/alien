@@ -31,7 +31,7 @@ export namespace result_io {
     return [sym("let"), [[[sym("rio-path#"), sym("str")], path]], [sym("let"), [[[sym("rio-res#"), [sym("result"), sym("str"), sym("str")]], [sym("from-try"), [sym("xa-try"), [sym("lambda"), null, sym("->"), sym("str"), [sym("read-file"), sym("rio-path#")]]]]]], sym("rio-res#")]];
   }
 
-  /** Memory-maps a file read-only into Ok string content or Err message on failure (caller needs !fs-ro !try). */
+  /** Reads a GC-managed mmap-file snapshot into Ok string content or Err message on failure (caller needs !fs-ro !try). */
   // macro
   export function tryMmapFile(path: unknown): unknown {
     return [sym("let"), [[[sym("rio-path#"), sym("str")], path]], [sym("let"), [[[sym("rio-res#"), [sym("result"), sym("str"), sym("str")]], [sym("from-try"), [sym("xa-try"), [sym("lambda"), null, sym("->"), sym("str"), [sym("mmap-file"), sym("rio-path#")]]]]]], sym("rio-res#")]];

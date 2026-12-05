@@ -1,5 +1,5 @@
-// [Alien pure view (ts) | 200 fns, 0 structs | 82 effectful]
-// effects: sys-exec=34, io=6
+// [Alien pure view (ts) | 219 fns, 0 structs | 90 effectful]
+// effects: sys-exec=35, io=6
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2708,6 +2708,218 @@ export function xarCollectScriptDeps(scriptPath: string, libDir: unknown): XarRe
   ));
 }
 
+/** Classify a top-level definition head as 'pub (def/defun), 'priv (def-/defun-local), or nil for any other head. */
+// local
+function xarDefKind(hd: unknown): unknown {
+  if ((al_eq(hd, sym("def")) || al_eq(hd, sym("defun")))) {
+    return sym("pub");
+  } else if ((al_eq(hd, sym("def-")) || al_eq(hd, sym("defun-local")))) {
+    return sym("priv");
+  } else {
+    return null;
+  }
+}
+
+/** Return the name a `(def name ...)` or generic `(def (name tvar ...) ...)` form defines, or nil when it has none. */
+// local
+function xarDefName(f: unknown): unknown {
+  if ((!pairp(tail(f)))) {
+    return null;
+  } else {
+    const h = head(tail(f));
+    if (symbolp(h)) {
+      return String(h);
+    } else if ((pairp(h) && symbolp(head(h)))) {
+      return String(head(h));
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Recognize declaration heads (functions, macros, types, exports, FFI) that never run code at program init. */
+// local
+function xarInertHeadP(hd: unknown): boolean {
+  return (
+    al_bool((!(xarDefKind(hd) === null))) ||
+    (
+      al_eq(hd, sym("defmacro")) ||
+      (
+        al_eq(hd, sym("struct")) ||
+        (
+          al_eq(hd, sym("data")) ||
+          (
+            al_eq(hd, sym("type")) ||
+            (al_eq(hd, sym("export")) || (al_eq(hd, sym("export-c")) || al_eq(hd, sym("extern-c"))))
+          )
+        )
+      )
+    )
+  );
+}
+
+/** True when every form of a list is a declaration or an `(import ...)`, so evaluating it at init runs no code. */
+// local
+function xarInertFormsP(forms: unknown): boolean {
+  if ((!pairp(forms))) {
+    return al_bool((forms === null));
+  } else {
+    const f = head(forms);
+    return (
+      pairp(f)
+        ? (
+          al_truthy(al_or(xarInertHeadP(head(f)), () => al_eq(head(f), sym("import"))))
+            ? xarInertFormsP(tail(forms))
+            : null
+        )
+        : null
+    );
+  }
+}
+
+/** Collect the compiler's export names from an `(export ...)` element list (it applies `str` to every element). */
+// local
+function xarExportNamesLoop(xs: unknown, acc: XarStrList): XarStrList {
+  if ((!pairp(xs))) {
+    return acc;
+  } else {
+    const x = head(xs);
+    return xarExportNamesLoop(tail(xs), cons(((symbolp(x) || stringp(x)) ? String(x) : ""), acc));
+  }
+}
+
+/** True when a `(module name ...)` body directly defines xa-cli-main, which stays module-scoped and is never exported. */
+// local
+function xarModDefinesCliP(forms: unknown): boolean {
+  if ((!pairp(forms))) {
+    return null;
+  } else {
+    const f = head(forms);
+    return (
+      (pairp(f) && (!(xarDefKind(head(f)) === null)) && al_equal(xarDefName(f), "xa-cli-main"))
+        ? true
+        : xarModDefinesCliP(tail(forms))
+    );
+  }
+}
+
+/**
+ * Fold entry-script top-level forms into #(cli-kind cli-in-mod main-def export-names active-p), where active-p
+ * marks a form (expression, macro call, defvar, code-running module) that runs or may generate code at init.
+ */
+// local
+function xarEntryScanLoop(forms: unknown, cliKind: unknown, cliInMod: boolean, mainDef: boolean, exps: XarStrList, active: boolean): XarVecRes {
+  if ((!pairp(forms))) {
+    return [cliKind, cliInMod, mainDef, exps, active];
+  } else {
+    const f = head(forms);
+    const rest = tail(forms);
+    const hd = (pairp(f) ? head(f) : null);
+    const kind = xarDefKind(hd);
+    const nm = ((kind === null) ? null : xarDefName(f));
+    if ((!pairp(f))) {
+      return xarEntryScanLoop(rest, cliKind, cliInMod, mainDef, exps, true);
+    } else if (((!(kind === null)) && al_equal(nm, "xa-cli-main"))) {
+      return xarEntryScanLoop(rest, (al_eq(cliKind, sym("pub")) ? sym("pub") : kind), cliInMod, mainDef, exps, active);
+    } else if (((!(kind === null)) && al_equal(nm, "main"))) {
+      return xarEntryScanLoop(rest, cliKind, cliInMod, true, exps, active);
+    } else if (al_eq(hd, sym("export"))) {
+      return xarEntryScanLoop(rest, cliKind, cliInMod, mainDef, xarExportNamesLoop(tail(f), exps), active);
+    } else if (al_eq(hd, sym("export-c"))) {
+      const afn = (
+        (pairp(tail(f)) && pairp(tail(tail(f))) && symbolp(head(tail(tail(f)))))
+          ? String(head(tail(tail(f))))
+          : ""
+      );
+      return xarEntryScanLoop(rest, cliKind, cliInMod, mainDef, cons(afn, exps), active);
+    } else if ((al_truthy(xarInertHeadP(hd)) || al_eq(hd, sym("import")))) {
+      return xarEntryScanLoop(rest, cliKind, cliInMod, mainDef, exps, active);
+    } else if (al_eq(hd, sym("module"))) {
+      const body = (pairp(tail(f)) ? tail(tail(f)) : null);
+      return xarEntryScanLoop(rest, cliKind, (al_truthy(cliInMod) ? cliInMod : xarModDefinesCliP(body)), mainDef, exps, (al_truthy(active) ? active : al_bool((!al_truthy(xarInertFormsP(body))))));
+    } else {
+      return xarEntryScanLoop(rest, cliKind, cliInMod, mainDef, exps, true);
+    }
+  }
+}
+
+/** True when every transitively imported module source parses to declarations only (no init-time code). */
+// local
+function xarModsInertP(mods: readonly XarVecRes[]): boolean {
+  if ((mods === null)) {
+    return true;
+  } else {
+    const r = tryParseLisp(al_vec_get_or(head(mods), 2n, ""));
+    return (
+      al_eq(al_vec_get_or(r, 0n, sym("err")), sym("ok"))
+        ? (al_truthy(xarModsFormsInertP(al_vec_get_or(r, 1n, null))) ? xarModsInertP(tail(mods)) : null)
+        : null
+    );
+  }
+}
+
+/** True when a module file's top-level forms are declarations, imports, or `(module name ...)` forms of declarations. */
+// local
+function xarModsFormsInertP(forms: unknown): boolean {
+  if ((!pairp(forms))) {
+    return al_bool((forms === null));
+  } else {
+    const f = head(forms);
+    return (
+      pairp(f)
+        ? (
+          al_truthy(al_or(
+            xarInertHeadP(head(f)),
+            () => (
+              al_eq(head(f), sym("import"))
+                ? true
+                : (al_eq(head(f), sym("module")) ? (pairp(tail(f)) ? xarInertFormsP(tail(tail(f))) : null) : null)
+            )
+          ))
+            ? xarModsFormsInertP(tail(forms))
+            : null
+        )
+        : null
+    );
+  }
+}
+
+/**
+ * Diagnose an entry script whose compiled binary would never call an exported `(def xa-cli-main () ...)`: the
+ * runtime then runs only top-level init code and exits 0, so a `main`/private/unexported entry silently does nothing.
+ * Returns nil when xa-cli-main is exported, the source does not parse (the compiler reports it), or init code may run
+ * (mods-known nil means the imported modules were not resolved, so they may hold init code).
+ */
+export function xarEntryDiagnostic(label: string, src: string, mods: readonly XarVecRes[], modsKnown: boolean): unknown {
+  const r = tryParseLisp(src);
+  if ((!(al_eq(al_vec_get_or(r, 0n, sym("err")), sym("ok"))))) {
+    return null;
+  } else {
+    const sc = xarEntryScanLoop(al_vec_get_or(r, 1n, null), null, null, null, null, null);
+    const cliKind = al_vec_get_or(sc, 0n, null);
+    const exps = al_vec_get_or(sc, 3n, null);
+    const active = al_vec_get_or(sc, 4n, null);
+    const listed = xarStrListContainsP(exps, "xa-cli-main");
+    const pfx = (label + ": ");
+    const hint = " (alien-run calls (def xa-cli-main () ...), whose integer result is the exit code)";
+    if ((al_eq(cliKind, sym("pub")) && ((exps === null) || al_truthy(listed)))) {
+      return null;
+    } else if (al_eq(cliKind, sym("pub"))) {
+      return (pfx + "a top-level (export ...) or (export-c ...) form omits xa-cli-main, so it is not exported and" + " the script would exit 0 without running it; add xa-cli-main to the export list");
+    } else if (al_eq(cliKind, sym("priv"))) {
+      return (pfx + "xa-cli-main is defined with def- or defun-local, so it is not exported and the script would" + " exit 0 without running it; define it with def");
+    } else if (al_truthy(al_vec_get_or(sc, 1n, null))) {
+      return (pfx + "xa-cli-main is defined inside a (module ...) form, where it is module-scoped and never run;" + " define it at top level");
+    } else if ((al_truthy(al_vec_get_or(sc, 2n, null)) && (!al_truthy(active)))) {
+      return (pfx + "defines main but no xa-cli-main entrypoint, so the script would exit 0 without running main;" + " rename main to xa-cli-main" + hint + ", or run: alien --file " + label + " --run main");
+    } else if (((!al_truthy(active)) && al_truthy(modsKnown) && al_truthy(xarModsInertP(mods)))) {
+      return (pfx + "defines no xa-cli-main entrypoint and no top-level expressions, so the script would exit 0" + " without running anything; define (def xa-cli-main () ...)" + hint);
+    } else {
+      return null;
+    }
+  }
+}
+
 /** Append length-framed module name and source byte entries onto the SHA-256 preimage list. */
 export function xarKeyAppendMods(mods: readonly XarVecRes[], acc: XarStrList): XarStrList {
   if ((mods === null)) {
@@ -2811,7 +3023,10 @@ export function xarComputeHintKey(opts: XarOpts, rp1: string, st1: unknown, rp2:
   return xarComputeHintKeyBlob(opts, rp1, st1, rp2, st2, xarBuildKeyBodyBlob(src, mods));
 }
 
-/** Compute the alien-run-v2 SHA-256 hex cache key reusing a pre-built script+mods payload blob. */
+/**
+ * Compute the alien-run-v3 SHA-256 hex cache key reusing a pre-built script+mods payload blob (v3 retires v2
+ * entries, which predate the entrypoint check and could cache a silently no-op entrypoint-less binary).
+ */
 // local
 function xarComputeCacheKeyBlob(opts: XarOpts, toolFp: string, bodyBlob: string): string {
   const tier = (al_truthy(al_map_get_or(opts, "o2", null)) ? "O2" : "O1");
@@ -2822,7 +3037,7 @@ function xarComputeCacheKeyBlob(opts: XarOpts, toolFp: string, bodyBlob: string)
   const fastK = (al_truthy(al_map_get_or(opts, "fast", null)) ? "1" : "0");
   const shakeK = (al_truthy(al_map_get_or(opts, "shake", null)) ? "1" : "0");
   const parts = [
-    "alien-run-v2\n",
+    "alien-run-v3\n",
     "tier:",
     String(al_len(tier)),
     ":",
@@ -2863,7 +3078,7 @@ function xarComputeCacheKeyBlob(opts: XarOpts, toolFp: string, bodyBlob: string)
   return xarSha256Hex(bytesConcat(parts));
 }
 
-/** Compute the alien-run-v2 SHA-256 hex cache key covering all compilation flags, typecheck mode, tool fingerprint, script, and transitive modules. */
+/** Compute the alien-run-v3 SHA-256 hex cache key covering all compilation flags, typecheck mode, tool fingerprint, script, and transitive modules. */
 export function xarComputeCacheKey(opts: XarOpts, toolFp: string, src: string, mods: readonly XarVecRes[]): string {
   return xarComputeCacheKeyBlob(opts, toolFp, xarBuildKeyBodyBlob(src, mods));
 }
@@ -3197,10 +3412,93 @@ export function xarRefreshHintBestEffort(cacheDir: string, hintKey: unknown, ful
   }
 }
 
-/** Compile script into a private staging directory inside cache-dir and atomically publish sidecar, binary, and optional hint. */
+/**
+ * True when the script and every transitively imported module still hash to key after compilation, proving the
+ * compiler read the exact sources the key covers (a concurrent edit must never be cached under the old key).
+ */
+// local
+/** @caps (!fs-ro !try) */
+function xarSourcesStillMatchP(key: string, opts: XarOpts, toolFp: string, scriptPath: string, libDir: unknown): boolean {
+  const dr = xarCollectScriptDeps(scriptPath, libDir);
+  return (
+    al_truthy(head(dr))
+      ? al_equal(xarComputeCacheKey(opts, toolFp, al_vec_get_or(tail(dr), 0n, ""), al_vec_get_or(tail(dr), 1n, null)), key)
+      : null
+  );
+}
+
+/** True for cache-dir temporaries that only a killed alien-run leaves behind (staging dirs, hint and owner temps). */
+// local
+function xarStaleTempNameP(name: string): boolean {
+  return (
+    (al_len(name) > 5n)
+      ? (
+        al_truthy(stringEqAt(name, 0n, ".tmp."))
+          ? al_or(
+            stringEqAt(name, 5n, "stage."),
+            () => al_or(stringEqAt(name, 5n, "hint-"), () => stringEqAt(name, 5n, "owner."))
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/** Remove listed alien-run temporaries whose mtime is over a day older than now-sec (no live compile runs that long). */
+// local
 /** @caps (!fs !exec !try) */
-export function xarCacheCompileStore(cacheDir: string, key: string, hintKey: unknown, cli: string, compiler: string, libDir: unknown, opts: XarOpts, scriptPath: string): XarVecRes {
+function xarSweepStaleLoop(cacheDir: string, names: XarStrList, nowSec: bigint): unknown {
+  if ((names === null)) {
+    return null;
+  } else {
+    const nm = head(names);
+    if ((!al_truthy(xarStaleTempNameP(nm)))) {
+      return xarSweepStaleLoop(cacheDir, tail(names), nowSec);
+    } else {
+      const p = xarPathJoin(cacheDir, nm);
+      const st = xarTryLstat(p);
+      if (((st === null) || (!((nth(1n, st) + 86400n) < nowSec)))) {
+        return xarSweepStaleLoop(cacheDir, tail(names), nowSec);
+      } else if (al_truthy(xarDirStatP(st))) {
+        xarRmTempDir(p);
+        return xarSweepStaleLoop(cacheDir, tail(names), nowSec);
+      } else {
+        const _u = xaTry(
+          (() => {
+            return sysUnlink(p);
+          })
+        );
+        return xarSweepStaleLoop(cacheDir, tail(names), nowSec);
+      }
+    }
+  }
+}
+
+/** Best-effort sweep of day-old temporaries left in cache-dir by runs killed mid-compile, timed by the fresh stage dir. */
+// local
+/** @caps (!fs !exec !try) */
+function xarSweepStaleTemps(cacheDir: string, stageDir: string): unknown {
+  const st = xarTryLstat(stageDir);
+  const r = xaTry(
+    (() => {
+      return sysReaddir(cacheDir);
+    })
+  );
+  if ((al_truthy(xarDirStatP(st)) && al_eq(al_vec_get_or(r, 0n, sym("err")), sym("ok")))) {
+    return xarSweepStaleLoop(cacheDir, al_vec_get_or(r, 1n, null), nth(1n, st));
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Compile script into a private staging directory inside cache-dir and atomically publish sidecar, binary, and optional
+ * hint; returns #(changed) without publishing when a source changed while compiling, so the caller re-hashes and retries.
+ */
+/** @caps (!fs !exec !try) */
+export function xarCacheCompileStore(cacheDir: string, key: string, hintKey: unknown, cli: string, compiler: string, libDir: unknown, opts: XarOpts, scriptPath: string, toolFp: string): XarVecRes {
   return xarLetOkWith(e([sym("sys-err"), e]), (stageDir(xarMktempDirIn(cacheDir, ".tmp.stage")))(), (() => {
+    const _sw = xarSweepStaleTemps(cacheDir, stageDir);
     const stagedBin = xarPathJoin(stageDir, "script");
     const stagedSha = xarPathJoin(stageDir, "script.sha256");
     const entry = xarPathJoin(cacheDir, ("script-" + key));
@@ -3209,44 +3507,56 @@ export function xarCacheCompileStore(cacheDir: string, key: string, hintKey: unk
     if ((!(al_eq(al_vec_get_or(cres, 0n, sym("err")), sym("ok"))))) {
       xarRmTempDir(stageDir);
       return cres;
-    } else if ((!al_truthy(xarRegularFileP(stagedBin)))) {
+    } else if ((!(al_truthy(xarSourcesStillMatchP(key, opts, toolFp, scriptPath, libDir))))) {
       xarRmTempDir(stageDir);
-      return [sym("sys-err"), "compiler succeeded but produced no binary"];
-    } else if ((!(al_truthy(xarEnsureFileMode(stagedBin, 448n, "00700"))))) {
-      xarRmTempDir(stageDir);
-      return [sym("sys-err"), "failed to chmod 0700 staged script binary"];
+      return [sym("changed"), null];
     } else {
-      const br = xarTryMmapFile(stagedBin);
-      if ((head(br) === null)) {
-        xarRmTempDir(stageDir);
-        return [sym("sys-err"), tail(br)];
-      } else {
-        const bsha = xarSha256Hex(tail(br));
-        const wr = xaTry(
-          (() => {
-            return bytesWriteFile((bsha + "\n"), stagedSha, 384n);
-          })
-        );
-        if ((!(al_eq(al_vec_get_or(wr, 0n, sym("err")), sym("ok"))))) {
-          xarRmTempDir(stageDir);
-          return [sym("sys-err"), "failed to write cache sha256 sidecar"];
-        } else if ((!(al_truthy(xarEnsureFileMode(stagedSha, 384n, "00600"))))) {
-          xarRmTempDir(stageDir);
-          return [sym("sys-err"), "failed to chmod 0600 cache sha256 sidecar"];
-        } else if ((!(al_truthy(sysRename(stagedSha, sidecar))))) {
-          xarRmTempDir(stageDir);
-          return [sym("sys-err"), "failed to publish cache sha256 sidecar"];
-        } else if ((!(al_truthy(sysRename(stagedBin, entry))))) {
-          xarRmTempDir(stageDir);
-          return [sym("sys-err"), "failed to publish cached script binary"];
-        } else {
-          xarPublishHintInStage(stageDir, cacheDir, hintKey, key);
-          xarRmTempDir(stageDir);
-          return [sym("ok"), entry];
-        }
-      }
+      return xarCachePublishStaged(stageDir, stagedBin, stagedSha, entry, sidecar, cacheDir, hintKey, key);
     }
   })());
+}
+
+/** Verify the staged binary, write its mode-0600 SHA-256 sidecar, and publish sidecar, binary, and hint by atomic renames. */
+// local
+/** @caps (!fs !exec !try) */
+function xarCachePublishStaged(stageDir: string, stagedBin: string, stagedSha: string, entry: string, sidecar: string, cacheDir: string, hintKey: unknown, key: string): XarVecRes {
+  if ((!al_truthy(xarRegularFileP(stagedBin)))) {
+    xarRmTempDir(stageDir);
+    return [sym("sys-err"), "compiler succeeded but produced no binary"];
+  } else if ((!(al_truthy(xarEnsureFileMode(stagedBin, 448n, "00700"))))) {
+    xarRmTempDir(stageDir);
+    return [sym("sys-err"), "failed to chmod 0700 staged script binary"];
+  } else {
+    const br = xarTryMmapFile(stagedBin);
+    if ((head(br) === null)) {
+      xarRmTempDir(stageDir);
+      return [sym("sys-err"), tail(br)];
+    } else {
+      const bsha = xarSha256Hex(tail(br));
+      const wr = xaTry(
+        (() => {
+          return bytesWriteFile((bsha + "\n"), stagedSha, 384n);
+        })
+      );
+      if ((!(al_eq(al_vec_get_or(wr, 0n, sym("err")), sym("ok"))))) {
+        xarRmTempDir(stageDir);
+        return [sym("sys-err"), "failed to write cache sha256 sidecar"];
+      } else if ((!(al_truthy(xarEnsureFileMode(stagedSha, 384n, "00600"))))) {
+        xarRmTempDir(stageDir);
+        return [sym("sys-err"), "failed to chmod 0600 cache sha256 sidecar"];
+      } else if ((!(al_truthy(sysRename(stagedSha, sidecar))))) {
+        xarRmTempDir(stageDir);
+        return [sym("sys-err"), "failed to publish cache sha256 sidecar"];
+      } else if ((!(al_truthy(sysRename(stagedBin, entry))))) {
+        xarRmTempDir(stageDir);
+        return [sym("sys-err"), "failed to publish cached script binary"];
+      } else {
+        xarPublishHintInStage(stageDir, cacheDir, hintKey, key);
+        xarRmTempDir(stageDir);
+        return [sym("ok"), entry];
+      }
+    }
+  }
 }
 
 /** Shield an executable path containing '=' from env's NAME=VALUE argument parser. */
@@ -3322,23 +3632,48 @@ export function xarReportCompileFail(cres: XarVecRes): bigint {
   }
 }
 
+/**
+ * Entrypoint diagnostic for --no-cache runs, which compile without alien-run's import resolver: when that resolver
+ * fails, only the import-independent cases are diagnosed and the compiler still reports the real error.
+ */
+// local
+/** @caps (!fs-ro !try) */
+function xarNoCacheEntryDiagnostic(scriptPath: string, libDir: unknown): unknown {
+  const dr = xarCollectScriptDeps(scriptPath, libDir);
+  if (al_truthy(head(dr))) {
+    return xarEntryDiagnostic(scriptPath, al_vec_get_or(tail(dr), 0n, ""), al_vec_get_or(tail(dr), 1n, null), true);
+  } else {
+    const sr = xarTryReadFile(scriptPath);
+    if (al_truthy(head(sr))) {
+      return xarEntryDiagnostic(scriptPath, tail(sr), null, null);
+    } else {
+      return null;
+    }
+  }
+}
+
 /** Execute a script in --no-cache mode inside a private temp directory that is always removed after execution. */
 /** @caps (!io !fs !exec !try) */
 export function xarRunNoCache(opts: XarOpts, cli: string, compiler: string, libDir: unknown): bigint {
   const scriptPath = al_map_get_or(opts, "script", "");
   const scriptArgs = al_map_get_or(opts, "script-args", null);
-  return xarLetOkWith(e(xarErr(e, 1n)), tmpDir(xarMktempDir("alien-run"))(), (() => {
-    const tmpBin = xarPathJoin(tmpDir, "script");
-    const cres = xarCompileToBin(cli, compiler, libDir, opts, scriptPath, tmpBin);
-    if ((!(al_eq(al_vec_get_or(cres, 0n, sym("err")), sym("ok"))))) {
-      xarRmTempDir(tmpDir);
-      return xarReportCompileFail(cres);
-    } else {
-      const rc = xarRunCompiled(tmpBin, scriptPath, scriptArgs);
-      xarRmTempDir(tmpDir);
-      return rc;
-    }
-  })());
+  const diag = xarNoCacheEntryDiagnostic(scriptPath, libDir);
+  if ((!(diag === null))) {
+    return xarErr(diag, 1n);
+  } else {
+    return xarLetOkWith(e(xarErr(e, 1n)), tmpDir(xarMktempDir("alien-run"))(), (() => {
+      const tmpBin = xarPathJoin(tmpDir, "script");
+      const cres = xarCompileToBin(cli, compiler, libDir, opts, scriptPath, tmpBin);
+      if ((!(al_eq(al_vec_get_or(cres, 0n, sym("err")), sym("ok"))))) {
+        xarRmTempDir(tmpDir);
+        return xarReportCompileFail(cres);
+      } else {
+        const rc = xarRunCompiled(tmpBin, scriptPath, scriptArgs);
+        xarRmTempDir(tmpDir);
+        return rc;
+      }
+    })());
+  }
 }
 
 /** Compute the candidate raw cache directory path without creating or mutating anything, for single-stat warm-hit probing. */
@@ -3522,6 +3857,13 @@ export function xarTryFastWarmHit(rawDir: unknown, opts: XarOpts, compiler: stri
 /** Compile/fetch a script in cached mode, then either print the binary path (--build-only) or execute it. */
 /** @caps (!io !fs !exec !try) */
 export function xarRunCached(opts: XarOpts, cli: string, compiler: string, libDir: unknown, repoRoot: unknown, procEnv: unknown, procSt: XarVecRes, mnts: unknown): bigint {
+  return xarRunCachedTry(opts, cli, compiler, libDir, repoRoot, procEnv, procSt, mnts, 1n);
+}
+
+/** One cached-mode attempt; re-hashes and recompiles (at most 3 attempts) when a source changed during compilation. */
+// local
+/** @caps (!io !fs !exec !try) */
+function xarRunCachedTry(opts: XarOpts, cli: string, compiler: string, libDir: unknown, repoRoot: unknown, procEnv: unknown, procSt: XarVecRes, mnts: unknown, attempt: bigint): bigint {
   const scriptPath = al_map_get_or(opts, "script", "");
   const scriptArgs = al_map_get_or(opts, "script-args", null);
   const buildOnly = al_map_get_or(opts, "build-only", null);
@@ -3555,19 +3897,28 @@ export function xarRunCached(opts: XarOpts, cli: string, compiler: string, libDi
             return xarRunCompiled(binPath, scriptPath, scriptArgs);
           }
         } else {
-          const sres = xarCacheCompileStore(cacheDir, key, hkey, cli, compiler, libDir, opts, scriptPath);
-          if (al_eq(al_vec_get_or(sres, 0n, sym("sys-err")), sym("ok"))) {
-            const binPath = al_vec_get_or(sres, 1n, "");
-            if (al_truthy(buildOnly)) {
-              print(binPath);
-              return 0n;
-            } else {
-              return xarRunCompiled(binPath, scriptPath, scriptArgs);
-            }
-          } else if (al_eq(al_vec_get_or(sres, 0n, sym("sys-err")), sym("err"))) {
-            return xarReportCompileFail(sres);
+          const diag = xarEntryDiagnostic(scriptPath, src, mods, true);
+          if ((!(diag === null))) {
+            return xarErr(diag, 1n);
           } else {
-            return xarErr(al_vec_get_or(sres, 1n, "cache compile error"), 1n);
+            const sres = xarCacheCompileStore(cacheDir, key, hkey, cli, compiler, libDir, opts, scriptPath, toolFp);
+            if (al_eq(al_vec_get_or(sres, 0n, sym("sys-err")), sym("ok"))) {
+              const binPath = al_vec_get_or(sres, 1n, "");
+              if (al_truthy(buildOnly)) {
+                print(binPath);
+                return 0n;
+              } else {
+                return xarRunCompiled(binPath, scriptPath, scriptArgs);
+              }
+            } else if (al_eq(al_vec_get_or(sres, 0n, sym("sys-err")), sym("err"))) {
+              return xarReportCompileFail(sres);
+            } else if ((al_eq(al_vec_get_or(sres, 0n, sym("sys-err")), sym("changed")) && (attempt < 3n))) {
+              return xarRunCachedTry(opts, cli, compiler, libDir, repoRoot, procEnv, procSt, mnts, al_wrap((attempt + 1n)));
+            } else if (al_eq(al_vec_get_or(sres, 0n, sym("sys-err")), sym("changed"))) {
+              return xarErr(("script or imported module sources kept changing during compilation (" + String(attempt) + " attempts); refusing to cache a binary that does not match them"), 1n);
+            } else {
+              return xarErr(al_vec_get_or(sres, 1n, "cache compile error"), 1n);
+            }
           }
         }
       })());
@@ -4040,6 +4391,192 @@ export function xarStRunAuditChecks(selfExe: string, cli: string, compiler: stri
   return st22;
 }
 
+/** Run one entrypoint-diagnostic case and require exit status 1 with diag-sub on stderr and empty stdout. */
+// local
+/** @caps (!io !exec) */
+function xarStEntryRejectedP(base: XarStrList, flags: XarStrList, script: string, diagSub: string): boolean {
+  const r = xarStExec(append(base, append(flags, [script])));
+  return (
+    (al_vec_get_or(r, 0n, 0n) === 1n)
+      ? (
+        al_equal(al_vec_get_or(r, 1n, "x"), "")
+          ? xarStrContainsP(al_vec_get_or(r, 2n, ""), diagSub)
+          : null
+      )
+      : null
+  );
+}
+
+/**
+ * Run self-test checks 24..26: scripts lacking an exported xa-cli-main fail closed instead of silently exiting 0,
+ * a source edited while it compiles is never cached under the key alien-run hashed, and killed runs' temps are swept.
+ */
+/** @caps (!io !fs !exec !try) */
+export function xarStRunEntryChecks(cli: string, base: XarStrList, work: string, st0: readonly bigint[]): readonly bigint[] {
+  const epMain = xarPathJoin(work, "ep_main.aln");
+  const epPriv = xarPathJoin(work, "ep_priv.aln");
+  const epUnexp = xarPathJoin(work, "ep_unexported.aln");
+  const epMod = xarPathJoin(work, "ep_module.aln");
+  const epNone = xarPathJoin(work, "ep_none.aln");
+  const epTop = xarPathJoin(work, "ep_toplevel.aln");
+  const epCall = xarPathJoin(work, "ep_main_called.aln");
+  const epMac = xarPathJoin(work, "ep_macro.aln");
+  const epGen = xarPathJoin(work, "ep_generic.aln");
+  const epCache = xarPathJoin(work, "ep_cache");
+  const _w1 = writeFile(epMain, "(def main () -> i64 !io (print \"main-ran\") 7)\n");
+  const _w2 = writeFile(epPriv, "(def- xa-cli-main () -> i64 !io (print \"priv-ran\") 7)\n");
+  const _w3 = writeFile(
+    epUnexp,
+    "(export helper)\n(def helper () 1)\n(def xa-cli-main () -> i64 !io (print \"unexp-ran\") 7)\n"
+  );
+  const _w4 = writeFile(
+    epMod,
+    "(module m (export xa-cli-main) (def xa-cli-main () -> i64 !io (print \"mod-ran\") 7))\n"
+  );
+  const _w5 = writeFile(epNone, "(def helper () 1)\n(def run () -> i64 !io (print \"run-ran\") 7)\n");
+  const _w6 = writeFile(epTop, "(def helper () 1)\n(print \"top-ran\")\n");
+  const _w7 = writeFile(epCall, "(def main () -> i64 !io (print \"called-ran\") 0)\n(main)\n");
+  const _w8 = writeFile(
+    epMac,
+    "(defmacro mk () '(def xa-cli-main () -> i64 !io (print \"macro-ran\") 5))\n(mk)\n"
+  );
+  const _w9 = writeFile(epGen, "(def (xa-cli-main a) () -> i64 !io (print \"generic-ran\") 6)\n");
+  const cf = ["--cache-dir", epCache];
+  const rejOk = (
+    al_truthy(xarStEntryRejectedP(base, cf, epMain, "defines main but no xa-cli-main entrypoint"))
+      ? (
+        al_truthy(xarStEntryRejectedP(base, ["--no-cache"], epMain, "defines main but no xa-cli-main entrypoint"))
+          ? (
+            al_truthy(xarStEntryRejectedP(base, append(cf, ["--build-only"]), epMain, "defines main but no xa-cli-main"))
+              ? (
+                al_truthy(xarStEntryRejectedP(base, cf, epPriv, "defined with def- or defun-local"))
+                  ? (
+                    al_truthy(xarStEntryRejectedP(base, cf, epUnexp, "omits xa-cli-main"))
+                      ? (
+                        al_truthy(xarStEntryRejectedP(base, cf, epMod, "module-scoped"))
+                          ? xarStEntryRejectedP(base, cf, epNone, "defines no xa-cli-main entrypoint")
+                          : null
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+  const rTop = xarStExec(append(base, append(cf, [epTop])));
+  const rCall = xarStExec(append(base, append(cf, [epCall])));
+  const rMac = xarStExec(append(base, append(cf, [epMac])));
+  const rGen = xarStExec(append(base, append(cf, [epGen])));
+  const left = (al_truthy(xarDirP(epCache)) ? xarStDirEntryCount(epCache) : 0n);
+  const ok24 = (
+    al_truthy(rejOk)
+      ? (
+        al_bool((al_vec_get_or(rTop, 0n, 1n) === 0n)) &&
+        (
+          al_equal(al_vec_get_or(rTop, 1n, ""), "top-ran\n") &&
+          (
+            al_bool((al_vec_get_or(rCall, 0n, 1n) === 0n)) &&
+            (
+              al_equal(al_vec_get_or(rCall, 1n, ""), "called-ran\n") &&
+              (
+                al_bool((al_vec_get_or(rMac, 0n, 1n) === 5n)) &&
+                (
+                  al_equal(al_vec_get_or(rMac, 1n, ""), "macro-ran\n") &&
+                  (
+                    al_bool((al_vec_get_or(rGen, 0n, 1n) === 6n)) &&
+                    al_equal(al_vec_get_or(rGen, 1n, ""), "generic-ran\n")
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+      : null
+  );
+  const st24 = xarStRecord(ok24, "missing/private/unexported xa-cli-main fails closed (rc=1) instead of a silent exit 0", (
+    al_truthy(ok24)
+      ? "5 no-op entrypoints rejected; top-level, (main) call, macro & generic entrypoints still run"
+      : ("rejected=" + (al_truthy(rejOk) ? "ok" : "FAIL") + " top=" + String(al_vec_get_or(rTop, 0n, -1n)) + " call=" + String(al_vec_get_or(rCall, 0n, -1n)) + " macro=" + String(al_vec_get_or(rMac, 0n, -1n)) + " generic=" + String(al_vec_get_or(rGen, 0n, -1n)) + " cache-entries=" + String(left))
+  ), st0);
+  const ttDir = xarPathJoin(work, "toctou");
+  const _md = sysMkdir(ttDir);
+  const ttScript = xarPathJoin(ttDir, "s.aln");
+  const ttCli = xarPathJoin(ttDir, "fakecli");
+  const ttCache = xarPathJoin(ttDir, "cache");
+  const v1Src = "(def xa-cli-main () -> i64 !io (print \"v1\") 0)\n";
+  const _wv1 = writeFile(ttScript, v1Src);
+  const _wfc = writeFile(
+    ttCli,
+    ("#!/bin/sh\n" + "if [ ! -e \"$XAR_TT_DIR/marker\" ]; then : > \"$XAR_TT_DIR/marker\"; " + "printf '%s\\n' '(def xa-cli-main () -> i64 !io (print \"v2\") 0)' > \"$XAR_TT_DIR/s.aln\"; fi\n" + "exec \"$XAR_TT_CLI\" \"$@\"\n")
+  );
+  const _cfc = sysExec(["chmod", "755", "--", ttCli], "");
+  const ttEnv = ["/usr/bin/env", ("XAR_TT_DIR=" + ttDir), ("XAR_TT_CLI=" + cli)];
+  const ttCmd = append(ttEnv, append(base, ["--cli", ttCli, "--cache-dir", ttCache, ttScript]));
+  const r25a = xarStExec(ttCmd);
+  const _wv2 = writeFile(ttScript, v1Src);
+  const r25b = xarStExec(ttCmd);
+  const ok25 = (
+    al_bool((al_vec_get_or(r25a, 0n, 1n) === 0n)) &&
+    (
+      al_equal(al_vec_get_or(r25a, 1n, ""), "v2\n") &&
+      (al_bool((al_vec_get_or(r25b, 0n, 1n) === 0n)) && al_equal(al_vec_get_or(r25b, 1n, ""), "v1\n"))
+    )
+  );
+  const st25 = xarStRecord(ok25, "source edited mid-compile is never cached under the pre-edit key", (
+    al_truthy(ok25)
+      ? "edit re-hashed & recompiled; restored source recompiled"
+      : ("run1=" + xarStripOneNl(al_vec_get_or(r25a, 1n, "")) + " run2=" + xarStripOneNl(al_vec_get_or(r25b, 1n, "")) + " " + al_vec_get_or(r25a, 2n, "") + al_vec_get_or(r25b, 2n, ""))
+  ), st24);
+  const swCache = xarPathJoin(work, "sweep_cache");
+  const swScript = xarPathJoin(work, "sweep_s.aln");
+  const _ws1 = writeFile(swScript, "(def xa-cli-main () -> i64 !io (print \"sw1\") 0)\n");
+  const r26a = xarStExec(append(base, ["--cache-dir", swCache, swScript]));
+  const swSh = ("set -eu; c=\"$1\"; mkdir -- \"$c/.tmp.stage.OLDX\" \"$c/.tmp.stage.NEWX\"; : > \"$c/.tmp.stage.OLDX/script\"; " + ": > \"$c/.tmp.hint-1\"; : > \"$c/.tmp.keep\"; " + "touch -d '2 days ago' -- \"$c/.tmp.stage.OLDX\" \"$c/.tmp.hint-1\" \"$c/.tmp.keep\"");
+  const r26s = xarStExec(["/bin/sh", "-c", swSh, "_", swCache]);
+  const _ws2 = writeFile(swScript, "(def xa-cli-main () -> i64 !io (print \"sw2\") 0)\n");
+  const r26b = xarStExec(append(base, ["--cache-dir", swCache, swScript]));
+  const ok26 = (
+    (al_vec_get_or(r26a, 0n, 1n) === 0n)
+      ? (
+        (al_vec_get_or(r26s, 0n, 1n) === 0n)
+          ? (
+            (al_vec_get_or(r26b, 0n, 1n) === 0n)
+              ? (
+                al_equal(al_vec_get_or(r26b, 1n, ""), "sw2\n")
+                  ? (
+                    (xarTryLstat(xarPathJoin(swCache, ".tmp.stage.OLDX")) === null)
+                      ? (
+                        (xarTryLstat(xarPathJoin(swCache, ".tmp.hint-1")) === null)
+                          ? (
+                            al_truthy(xarDirP(xarPathJoin(swCache, ".tmp.stage.NEWX")))
+                              ? al_bool((!(xarTryLstat(xarPathJoin(swCache, ".tmp.keep")) === null)))
+                              : null
+                          )
+                          : null
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+  const st26 = xarStRecord(ok26, "day-old staging dirs/temps of killed runs are swept on the next cold compile", (
+    al_truthy(ok26)
+      ? "stale stage dir & hint temp removed; fresh stage dir kept"
+      : ("rc=" + String(al_vec_get_or(r26a, 0n, -1n)) + "/" + String(al_vec_get_or(r26s, 0n, -1n)) + "/" + String(al_vec_get_or(r26b, 0n, -1n)) + " " + al_vec_get_or(r26s, 2n, ""))
+  ), st25);
+  return st26;
+}
+
 /** Run self-test checks 10..13 covering --caps, --check-contracts, flag cache separation, and warm cache latency. */
 /** @caps (!io !fs !exec !try) */
 export function xarStRunSafetyAndSpeed(base: XarStrList, work: string, cacheDir: string, st0: readonly bigint[]): readonly bigint[] {
@@ -4191,7 +4728,7 @@ export function xarStRunSafetyAndSpeed(base: XarStrList, work: string, cacheDir:
   return st13;
 }
 
-/** Execute the 20-check built-in self-test suite in an isolated temporary workspace. */
+/** Execute the 26-check built-in self-test suite in an isolated temporary workspace. */
 /** @caps (!io !fs !exec !try) */
 export function xarRunSelfTest(opts: XarOpts, selfExe: string, selfDir: string, mnts: unknown): bigint {
   return xarLetOkWith(e(xarErr(e, 1n)), (cli(xarResolveTool(al_map_get_or(opts, "cli", null), selfDir, ["alien"], "alien CLI", "--cli", mnts)))(
@@ -4667,7 +5204,8 @@ export function xarRunSelfTest(opts: XarOpts, selfExe: string, selfDir: string, 
         ? "3 distinct tc/no-tc/strict cache keys"
         : ("cf=" + String(al_vec_get_or(r15Cf, 0n, -1n)) + " run=" + String(al_vec_get_or(r15Run, 0n, -1n)))
     ), st14);
-    const stFinal = xarStRunAuditChecks(selfExe, cliAbs, compAbs, base, work, cacheDir, xarPathJoin(work, "fast_hello.aln"), st15s);
+    const st23 = xarStRunAuditChecks(selfExe, cliAbs, compAbs, base, work, cacheDir, xarPathJoin(work, "fast_hello.aln"), st15s);
+    const stFinal = xarStRunEntryChecks(cliAbs, base, work, st23);
     xarRmTempDir(work);
     print(("alien-run self-test: " + String(al_vec_get_or(stFinal, 0n, 0n)) + " passed, " + String(al_vec_get_or(stFinal, 1n, 1n)) + " failed"));
     if ((al_vec_get_or(stFinal, 1n, 1n) === 0n)) {

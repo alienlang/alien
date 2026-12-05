@@ -1766,6 +1766,142 @@
               (xar-let-ok ((mods (xar-resolve-dfs-loop init-st (map) nil (map) 0 nil entry-dir lib-dir)))
                 (cons t (vec src mods))))))))))
 
+;; ---------------------------------------------------------------------------
+;; Script Entrypoint Diagnostics (fail closed instead of a silent exit 0)
+;; ---------------------------------------------------------------------------
+
+;; Classify a top-level definition head as 'pub (def/defun), 'priv (def-/defun-local), or nil for any other head.
+(def- xar-def-kind ((hd any)) -> any
+  (cond
+    ((or (eq hd 'def) (eq hd 'defun)) 'pub)
+    ((or (eq hd 'def-) (eq hd 'defun-local)) 'priv)
+    (t nil)))
+
+;; Return the name a `(def name ...)` or generic `(def (name tvar ...) ...)` form defines, or nil when it has none.
+(def- xar-def-name ((f any)) -> any
+  (if (not (pairp (cdr f)))
+    nil
+    (let ((h (cadr f)))
+      (cond
+        ((symbolp h) (str h))
+        ((and (pairp h) (symbolp (car h))) (str (car h)))
+        (t nil)))))
+
+;; Recognize declaration heads (functions, macros, types, exports, FFI) that never run code at program init.
+(def- xar-inert-head-p ((hd any)) -> bool
+  (or (not (null (xar-def-kind hd)))
+      (eq hd 'defmacro) (eq hd 'struct) (eq hd 'data) (eq hd 'type)
+      (eq hd 'export) (eq hd 'export-c) (eq hd 'extern-c)))
+
+;; True when every form of a list is a declaration or an `(import ...)`, so evaluating it at init runs no code.
+(def- xar-inert-forms-p ((forms any)) -> bool
+  (if (not (pairp forms))
+    (null forms)
+    (let ((f (car forms)))
+      (and (pairp f)
+           (or (xar-inert-head-p (car f)) (eq (car f) 'import))
+           (xar-inert-forms-p (cdr forms))))))
+
+;; Collect the compiler's export names from an `(export ...)` element list (it applies `str` to every element).
+(def- xar-export-names-loop ((xs any) (acc xar-StrList)) -> xar-StrList
+  (if (not (pairp xs))
+    acc
+    (let ((x (car xs)))
+      (xar-export-names-loop (cdr xs) (cons (if (or (symbolp x) (stringp x)) (str x) "") acc)))))
+
+;; True when a `(module name ...)` body directly defines xa-cli-main, which stays module-scoped and is never exported.
+(def- xar-mod-defines-cli-p ((forms any)) -> bool
+  (if (not (pairp forms))
+    nil
+    (let ((f (car forms)))
+      (or (and (pairp f)
+               (not (null (xar-def-kind (car f))))
+               (equal (xar-def-name f) "xa-cli-main"))
+          (xar-mod-defines-cli-p (cdr forms))))))
+
+;; Fold entry-script top-level forms into #(cli-kind cli-in-mod main-def export-names active-p), where active-p
+;; marks a form (expression, macro call, defvar, code-running module) that runs or may generate code at init.
+(def- xar-entry-scan-loop ((forms any) (cli-kind any) (cli-in-mod bool) (main-def bool) (exps xar-StrList) (active bool)) -> xar-VecRes
+  (if (not (pairp forms))
+    (vec cli-kind cli-in-mod main-def exps active)
+    (let* ((f (car forms))
+           (rest (cdr forms))
+           (hd (if (pairp f) (car f) nil))
+           (kind (xar-def-kind hd))
+           (nm (if (null kind) nil (xar-def-name f))))
+      (cond
+        ((not (pairp f)) (xar-entry-scan-loop rest cli-kind cli-in-mod main-def exps t))
+        ((and (not (null kind)) (equal nm "xa-cli-main"))
+         (xar-entry-scan-loop rest (if (eq cli-kind 'pub) 'pub kind) cli-in-mod main-def exps active))
+        ((and (not (null kind)) (equal nm "main"))
+         (xar-entry-scan-loop rest cli-kind cli-in-mod t exps active))
+        ((eq hd 'export)
+         (xar-entry-scan-loop rest cli-kind cli-in-mod main-def (xar-export-names-loop (cdr f) exps) active))
+        ((eq hd 'export-c)
+         (let ((afn (if (and (pairp (cdr f)) (pairp (cddr f)) (symbolp (car (cddr f)))) (str (car (cddr f))) "")))
+           (xar-entry-scan-loop rest cli-kind cli-in-mod main-def (cons afn exps) active)))
+        ((or (xar-inert-head-p hd) (eq hd 'import))
+         (xar-entry-scan-loop rest cli-kind cli-in-mod main-def exps active))
+        ((eq hd 'module)
+         (let ((body (if (pairp (cdr f)) (cddr f) nil)))
+           (xar-entry-scan-loop rest cli-kind (or cli-in-mod (xar-mod-defines-cli-p body)) main-def exps
+                                (or active (not (xar-inert-forms-p body))))))
+        (t (xar-entry-scan-loop rest cli-kind cli-in-mod main-def exps t))))))
+
+;; True when every transitively imported module source parses to declarations only (no init-time code).
+(def- xar-mods-inert-p ((mods (list xar-VecRes))) -> bool
+  (if (null mods)
+    t
+    (let ((r (try-parse-lisp (vec-get-or (car mods) 2 ""))))
+      (and (eq (vec-get-or r 0 'err) 'ok)
+           (xar-mods-forms-inert-p (vec-get-or r 1 nil))
+           (xar-mods-inert-p (cdr mods))))))
+
+;; True when a module file's top-level forms are declarations, imports, or `(module name ...)` forms of declarations.
+(def- xar-mods-forms-inert-p ((forms any)) -> bool
+  (if (not (pairp forms))
+    (null forms)
+    (let ((f (car forms)))
+      (and (pairp f)
+           (or (xar-inert-head-p (car f))
+               (eq (car f) 'import)
+               (and (eq (car f) 'module) (pairp (cdr f)) (xar-inert-forms-p (cddr f))))
+           (xar-mods-forms-inert-p (cdr forms))))))
+
+;; Diagnose an entry script whose compiled binary would never call an exported `(def xa-cli-main () ...)`: the
+;; runtime then runs only top-level init code and exits 0, so a `main`/private/unexported entry silently does nothing.
+;; Returns nil when xa-cli-main is exported, the source does not parse (the compiler reports it), or init code may run
+;; (mods-known nil means the imported modules were not resolved, so they may hold init code).
+(def xar-entry-diagnostic ((label str) (src str) (mods (list xar-VecRes)) (mods-known bool)) -> any
+  (let ((r (try-parse-lisp src)))
+    (if (not (eq (vec-get-or r 0 'err) 'ok))
+      nil
+      (let* ((sc (xar-entry-scan-loop (vec-get-or r 1 nil) nil nil nil nil nil))
+             (cli-kind (vec-get-or sc 0 nil))
+             (exps (vec-get-or sc 3 nil))
+             (active (vec-get-or sc 4 nil))
+             (listed (xar-str-list-contains-p exps "xa-cli-main"))
+             (pfx (cat label ": "))
+             (hint " (alien-run calls (def xa-cli-main () ...), whose integer result is the exit code)"))
+        (cond
+          ((and (eq cli-kind 'pub) (or (null exps) listed)) nil)
+          ((eq cli-kind 'pub)
+           (cat pfx "a top-level (export ...) or (export-c ...) form omits xa-cli-main, so it is not exported and"
+                " the script would exit 0 without running it; add xa-cli-main to the export list"))
+          ((eq cli-kind 'priv)
+           (cat pfx "xa-cli-main is defined with def- or defun-local, so it is not exported and the script would"
+                " exit 0 without running it; define it with def"))
+          ((vec-get-or sc 1 nil)
+           (cat pfx "xa-cli-main is defined inside a (module ...) form, where it is module-scoped and never run;"
+                " define it at top level"))
+          ((and (vec-get-or sc 2 nil) (not active))
+           (cat pfx "defines main but no xa-cli-main entrypoint, so the script would exit 0 without running main;"
+                " rename main to xa-cli-main" hint ", or run: alien --file " label " --run main"))
+          ((and (not active) mods-known (xar-mods-inert-p mods))
+           (cat pfx "defines no xa-cli-main entrypoint and no top-level expressions, so the script would exit 0"
+                " without running anything; define (def xa-cli-main () ...)" hint))
+          (t nil))))))
+
 ;; Append length-framed module name and source byte entries onto the SHA-256 preimage list.
 (def xar-key-append-mods ((mods (list xar-VecRes)) (acc xar-StrList)) -> xar-StrList
   (if (null mods)
@@ -1820,7 +1956,8 @@
 (def xar-compute-hint-key ((opts xar-Opts) (rp1 str) (st1 any) (rp2 str) (st2 any) (src str) (mods (list xar-VecRes))) -> str
   (xar-compute-hint-key-blob opts rp1 st1 rp2 st2 (xar-build-key-body-blob src mods)))
 
-;; Compute the alien-run-v2 SHA-256 hex cache key reusing a pre-built script+mods payload blob.
+;; Compute the alien-run-v3 SHA-256 hex cache key reusing a pre-built script+mods payload blob (v3 retires v2
+;; entries, which predate the entrypoint check and could cache a silently no-op entrypoint-less binary).
 (def- xar-compute-cache-key-blob ((opts xar-Opts) (tool-fp str) (body-blob str)) -> str
   (let* ((tier (if (get-or opts "o2" nil) "O2" "O1"))
          (tc (cond ((get-or opts "no-typecheck" nil) "no-tc")
@@ -1832,7 +1969,7 @@
          (fast-k (if (get-or opts "fast" nil) "1" "0"))
          (shake-k (if (get-or opts "shake" nil) "1" "0"))
          (parts (list
-                  "alien-run-v2\n"
+                  "alien-run-v3\n"
                   "tier:" (str (len tier)) ":" tier "\n"
                   "tc:" (str (len tc)) ":" tc "\n"
                   "caps:" (str (len caps-k)) ":" caps-k "\n"
@@ -1843,7 +1980,7 @@
                   body-blob)))
     (xar-sha256-hex (bytes-concat parts))))
 
-;; Compute the alien-run-v2 SHA-256 hex cache key covering all compilation flags, typecheck mode, tool fingerprint, script, and transitive modules.
+;; Compute the alien-run-v3 SHA-256 hex cache key covering all compilation flags, typecheck mode, tool fingerprint, script, and transitive modules.
 (def xar-compute-cache-key ((opts xar-Opts) (tool-fp str) (src str) (mods (list xar-VecRes))) -> str
   (xar-compute-cache-key-blob opts tool-fp (xar-build-key-body-blob src mods)))
 
@@ -2099,54 +2236,111 @@
             (let ((_u (xa-try (lambda () (sys-unlink tmp-path))))) nil)))
         nil))))
 
-;; Compile script into a private staging directory inside cache-dir and atomically publish sidecar, binary, and optional hint.
-(def xar-cache-compile-store ((cache-dir str) (key str) (hint-key any) (cli str) (compiler str) (lib-dir any) (opts xar-Opts) (script-path str)) -> xar-VecRes (!fs !exec !try)
+;; True when the script and every transitively imported module still hash to key after compilation, proving the
+;; compiler read the exact sources the key covers (a concurrent edit must never be cached under the old key).
+(def- xar-sources-still-match-p ((key str) (opts xar-Opts) (tool-fp str) (script-path str) (lib-dir any)) -> bool (!fs-ro !try)
+  (let ((dr (xar-collect-script-deps script-path lib-dir)))
+    (and (car dr)
+         (equal (xar-compute-cache-key opts tool-fp (vec-get-or (cdr dr) 0 "") (vec-get-or (cdr dr) 1 nil)) key))))
+
+;; True for cache-dir temporaries that only a killed alien-run leaves behind (staging dirs, hint and owner temps).
+(def- xar-stale-temp-name-p ((name str)) -> bool
+  (and (fx> (len name) 5)
+       (string-eq-at name 0 ".tmp.")
+       (or (string-eq-at name 5 "stage.") (string-eq-at name 5 "hint-") (string-eq-at name 5 "owner."))))
+
+;; Remove listed alien-run temporaries whose mtime is over a day older than now-sec (no live compile runs that long).
+(def- xar-sweep-stale-loop ((cache-dir str) (names xar-StrList) (now-sec i64)) -> any (!fs !exec !try)
+  (if (null names)
+    nil
+    (let ((nm (car names)))
+      (if (not (xar-stale-temp-name-p nm))
+        (xar-sweep-stale-loop cache-dir (cdr names) now-sec)
+        (let* ((p (xar-path-join cache-dir nm))
+               (st (xar-try-lstat p)))
+          (cond
+            ((or (null st) (not (< (+ (nth 1 st) 86400) now-sec)))
+             (xar-sweep-stale-loop cache-dir (cdr names) now-sec))
+            ((xar-dir-stat-p st)
+             (progn
+               (xar-rm-temp-dir p)
+               (xar-sweep-stale-loop cache-dir (cdr names) now-sec)))
+            (t
+             (let ((_u (xa-try (lambda () (sys-unlink p)))))
+               (xar-sweep-stale-loop cache-dir (cdr names) now-sec)))))))))
+
+;; Best-effort sweep of day-old temporaries left in cache-dir by runs killed mid-compile, timed by the fresh stage dir.
+(def- xar-sweep-stale-temps ((cache-dir str) (stage-dir str)) -> any (!fs !exec !try)
+  (let ((st (xar-try-lstat stage-dir))
+        (r (xa-try (lambda () (sys-readdir cache-dir)))))
+    (if (and (xar-dir-stat-p st) (eq (vec-get-or r 0 'err) 'ok))
+      (xar-sweep-stale-loop cache-dir (vec-get-or r 1 nil) (nth 1 st))
+      nil)))
+
+;; Compile script into a private staging directory inside cache-dir and atomically publish sidecar, binary, and optional
+;; hint; returns #(changed) without publishing when a source changed while compiling, so the caller re-hashes and retries.
+(def xar-cache-compile-store ((cache-dir str) (key str) (hint-key any) (cli str) (compiler str) (lib-dir any) (opts xar-Opts) (script-path str) (tool-fp str)) -> xar-VecRes (!fs !exec !try)
   (xar-let-ok-with (e (vec 'sys-err e))
     ((stage-dir (xar-mktemp-dir-in cache-dir ".tmp.stage")))
-    (let* ((staged-bin (xar-path-join stage-dir "script"))
+    (let* ((_sw (xar-sweep-stale-temps cache-dir stage-dir))
+           (staged-bin (xar-path-join stage-dir "script"))
            (staged-sha (xar-path-join stage-dir "script.sha256"))
            (entry (xar-path-join cache-dir (cat "script-" key)))
            (sidecar (cat entry ".sha256"))
            (cres (xar-compile-to-bin cli compiler lib-dir opts script-path staged-bin)))
-      (if (not (eq (vec-get-or cres 0 'err) 'ok))
-        (progn
-          (xar-rm-temp-dir stage-dir)
-          cres)
-        (if (not (xar-regular-file-p staged-bin))
-          (progn
-            (xar-rm-temp-dir stage-dir)
-            (vec 'sys-err "compiler succeeded but produced no binary"))
-          (if (not (xar-ensure-file-mode staged-bin 448 "00700"))
-            (progn
-              (xar-rm-temp-dir stage-dir)
-              (vec 'sys-err "failed to chmod 0700 staged script binary"))
-            (let ((br (xar-try-mmap-file staged-bin)))
-              (if (null (car br))
-                (progn
-                  (xar-rm-temp-dir stage-dir)
-                  (vec 'sys-err (cdr br)))
-                (let* ((bsha (xar-sha256-hex (cdr br)))
-                       (wr (xa-try (lambda () (bytes-write-file (cat bsha "\n") staged-sha 384)))))
-                  (if (not (eq (vec-get-or wr 0 'err) 'ok))
-                    (progn
-                      (xar-rm-temp-dir stage-dir)
-                      (vec 'sys-err "failed to write cache sha256 sidecar"))
-                    (if (not (xar-ensure-file-mode staged-sha 384 "00600"))
-                      (progn
-                        (xar-rm-temp-dir stage-dir)
-                        (vec 'sys-err "failed to chmod 0600 cache sha256 sidecar"))
-                      (if (not (sys-rename staged-sha sidecar))
-                        (progn
-                          (xar-rm-temp-dir stage-dir)
-                          (vec 'sys-err "failed to publish cache sha256 sidecar"))
-                        (if (not (sys-rename staged-bin entry))
-                          (progn
-                            (xar-rm-temp-dir stage-dir)
-                            (vec 'sys-err "failed to publish cached script binary"))
-                          (progn
-                            (xar-publish-hint-in-stage stage-dir cache-dir hint-key key)
-                            (xar-rm-temp-dir stage-dir)
-                            (vec 'ok entry)))))))))))))))
+      (cond
+        ((not (eq (vec-get-or cres 0 'err) 'ok))
+         (progn
+           (xar-rm-temp-dir stage-dir)
+           cres))
+        ((not (xar-sources-still-match-p key opts tool-fp script-path lib-dir))
+         (progn
+           (xar-rm-temp-dir stage-dir)
+           (vec 'changed nil)))
+        (t
+         (xar-cache-publish-staged stage-dir staged-bin staged-sha entry sidecar cache-dir hint-key key))))))
+
+;; Verify the staged binary, write its mode-0600 SHA-256 sidecar, and publish sidecar, binary, and hint by atomic renames.
+(def- xar-cache-publish-staged ((stage-dir str) (staged-bin str) (staged-sha str) (entry str) (sidecar str) (cache-dir str) (hint-key any) (key str)) -> xar-VecRes (!fs !exec !try)
+  (cond
+    ((not (xar-regular-file-p staged-bin))
+     (progn
+       (xar-rm-temp-dir stage-dir)
+       (vec 'sys-err "compiler succeeded but produced no binary")))
+    ((not (xar-ensure-file-mode staged-bin 448 "00700"))
+     (progn
+       (xar-rm-temp-dir stage-dir)
+       (vec 'sys-err "failed to chmod 0700 staged script binary")))
+    (t
+     (let ((br (xar-try-mmap-file staged-bin)))
+       (if (null (car br))
+         (progn
+           (xar-rm-temp-dir stage-dir)
+           (vec 'sys-err (cdr br)))
+         (let* ((bsha (xar-sha256-hex (cdr br)))
+                (wr (xa-try (lambda () (bytes-write-file (cat bsha "\n") staged-sha 384)))))
+           (cond
+             ((not (eq (vec-get-or wr 0 'err) 'ok))
+              (progn
+                (xar-rm-temp-dir stage-dir)
+                (vec 'sys-err "failed to write cache sha256 sidecar")))
+             ((not (xar-ensure-file-mode staged-sha 384 "00600"))
+              (progn
+                (xar-rm-temp-dir stage-dir)
+                (vec 'sys-err "failed to chmod 0600 cache sha256 sidecar")))
+             ((not (sys-rename staged-sha sidecar))
+              (progn
+                (xar-rm-temp-dir stage-dir)
+                (vec 'sys-err "failed to publish cache sha256 sidecar")))
+             ((not (sys-rename staged-bin entry))
+              (progn
+                (xar-rm-temp-dir stage-dir)
+                (vec 'sys-err "failed to publish cached script binary")))
+             (t
+              (progn
+                (xar-publish-hint-in-stage stage-dir cache-dir hint-key key)
+                (xar-rm-temp-dir stage-dir)
+                (vec 'ok entry))))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Execution Modes (Cached, --build-only, --no-cache)
@@ -2211,22 +2405,34 @@
       (xar-forward-io out err)
       (if (fx= rc 0) 1 rc))))
 
+;; Entrypoint diagnostic for --no-cache runs, which compile without alien-run's import resolver: when that resolver
+;; fails, only the import-independent cases are diagnosed and the compiler still reports the real error.
+(def- xar-no-cache-entry-diagnostic ((script-path str) (lib-dir any)) -> any (!fs-ro !try)
+  (let ((dr (xar-collect-script-deps script-path lib-dir)))
+    (if (car dr)
+      (xar-entry-diagnostic script-path (vec-get-or (cdr dr) 0 "") (vec-get-or (cdr dr) 1 nil) t)
+      (let ((sr (xar-try-read-file script-path)))
+        (if (car sr) (xar-entry-diagnostic script-path (cdr sr) nil nil) nil)))))
+
 ;; Execute a script in --no-cache mode inside a private temp directory that is always removed after execution.
 (def xar-run-no-cache ((opts xar-Opts) (cli str) (compiler str) (lib-dir any)) -> i64 (!io !fs !exec !try)
-  (let ((script-path (get-or opts "script" ""))
-        (script-args (get-or opts "script-args" nil)))
-    (xar-let-ok-with (e (xar-err e 1))
-      ((tmp-dir (xar-mktemp-dir "alien-run")))
-      (let* ((tmp-bin (xar-path-join tmp-dir "script"))
-             (cres (xar-compile-to-bin cli compiler lib-dir opts script-path tmp-bin)))
-        (if (not (eq (vec-get-or cres 0 'err) 'ok))
-          (progn
-            (xar-rm-temp-dir tmp-dir)
-            (xar-report-compile-fail cres))
-          (let ((rc (xar-run-compiled tmp-bin script-path script-args)))
+  (let* ((script-path (get-or opts "script" ""))
+         (script-args (get-or opts "script-args" nil))
+         (diag (xar-no-cache-entry-diagnostic script-path lib-dir)))
+    (if (not (null diag))
+      (xar-err diag 1)
+      (xar-let-ok-with (e (xar-err e 1))
+        ((tmp-dir (xar-mktemp-dir "alien-run")))
+        (let* ((tmp-bin (xar-path-join tmp-dir "script"))
+               (cres (xar-compile-to-bin cli compiler lib-dir opts script-path tmp-bin)))
+          (if (not (eq (vec-get-or cres 0 'err) 'ok))
             (progn
               (xar-rm-temp-dir tmp-dir)
-              rc)))))))
+              (xar-report-compile-fail cres))
+            (let ((rc (xar-run-compiled tmp-bin script-path script-args)))
+              (progn
+                (xar-rm-temp-dir tmp-dir)
+                rc))))))))
 
 ;; Compute the candidate raw cache directory path without creating or mutating anything, for single-stat warm-hit probing.
 (def xar-pick-fast-cache-dir ((explicit any) (repo-root any) (proc-env any) (proc-st xar-VecRes)) -> any !exec
@@ -2362,6 +2568,10 @@
 
 ;; Compile/fetch a script in cached mode, then either print the binary path (--build-only) or execute it.
 (def xar-run-cached ((opts xar-Opts) (cli str) (compiler str) (lib-dir any) (repo-root any) (proc-env any) (proc-st xar-VecRes) (mnts any)) -> i64 (!io !fs !exec !try)
+  (xar-run-cached-try opts cli compiler lib-dir repo-root proc-env proc-st mnts 1))
+
+;; One cached-mode attempt; re-hashes and recompiles (at most 3 attempts) when a source changed during compilation.
+(def- xar-run-cached-try ((opts xar-Opts) (cli str) (compiler str) (lib-dir any) (repo-root any) (proc-env any) (proc-st xar-VecRes) (mnts any) (attempt i64)) -> i64 (!io !fs !exec !try)
   (let ((script-path (get-or opts "script" ""))
         (script-args (get-or opts "script-args" nil))
         (build-only (get-or opts "build-only" nil)))
@@ -2391,16 +2601,25 @@
                    (if build-only
                      (progn (print bin-path) 0)
                      (xar-run-compiled bin-path script-path script-args)))
-                 (let ((sres (xar-cache-compile-store cache-dir key hkey cli compiler lib-dir opts script-path)))
-                   (cond
-                     ((eq (vec-get-or sres 0 'sys-err) 'ok)
-                      (let ((bin-path (vec-get-or sres 1 "")))
-                        (if build-only
-                          (progn (print bin-path) 0)
-                          (xar-run-compiled bin-path script-path script-args))))
-                     ((eq (vec-get-or sres 0 'sys-err) 'err)
-                      (xar-report-compile-fail sres))
-                     (t (xar-err (vec-get-or sres 1 "cache compile error") 1)))))))))))))
+                 (let ((diag (xar-entry-diagnostic script-path src mods t)))
+                   (if (not (null diag))
+                     (xar-err diag 1)
+                     (let ((sres (xar-cache-compile-store cache-dir key hkey cli compiler lib-dir opts script-path tool-fp)))
+                       (cond
+                         ((eq (vec-get-or sres 0 'sys-err) 'ok)
+                          (let ((bin-path (vec-get-or sres 1 "")))
+                            (if build-only
+                              (progn (print bin-path) 0)
+                              (xar-run-compiled bin-path script-path script-args))))
+                         ((eq (vec-get-or sres 0 'sys-err) 'err)
+                          (xar-report-compile-fail sres))
+                         ((and (eq (vec-get-or sres 0 'sys-err) 'changed) (fx< attempt 3))
+                          (xar-run-cached-try opts cli compiler lib-dir repo-root proc-env proc-st mnts (fx+ attempt 1)))
+                         ((eq (vec-get-or sres 0 'sys-err) 'changed)
+                          (xar-err (cat "script or imported module sources kept changing during compilation ("
+                                        (str attempt) " attempts); refusing to cache a binary that does not match them")
+                                   1))
+                         (t (xar-err (vec-get-or sres 1 "cache compile error") 1)))))))))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; CLI Option Parsing, Capability Validation & Help Text
@@ -2779,6 +2998,121 @@
                               st21)))
     st22))
 
+;; Run one entrypoint-diagnostic case and require exit status 1 with diag-sub on stderr and empty stdout.
+(def- xar-st-entry-rejected-p ((base xar-StrList) (flags xar-StrList) (script str) (diag-sub str)) -> bool (!io !exec)
+  (let ((r (xar-st-exec (append base (append flags (list script))))))
+    (and (fx= (vec-get-or r 0 0) 1)
+         (equal (vec-get-or r 1 "x") "")
+         (xar-str-contains-p (vec-get-or r 2 "") diag-sub))))
+
+;; Run self-test checks 24..26: scripts lacking an exported xa-cli-main fail closed instead of silently exiting 0,
+;; a source edited while it compiles is never cached under the key alien-run hashed, and killed runs' temps are swept.
+(def xar-st-run-entry-checks ((cli str) (base xar-StrList) (work str) (st0 (vec i64))) -> (vec i64) (!io !fs !exec !try)
+  (let* ((ep-main (xar-path-join work "ep_main.aln"))
+         (ep-priv (xar-path-join work "ep_priv.aln"))
+         (ep-unexp (xar-path-join work "ep_unexported.aln"))
+         (ep-mod (xar-path-join work "ep_module.aln"))
+         (ep-none (xar-path-join work "ep_none.aln"))
+         (ep-top (xar-path-join work "ep_toplevel.aln"))
+         (ep-call (xar-path-join work "ep_main_called.aln"))
+         (ep-mac (xar-path-join work "ep_macro.aln"))
+         (ep-gen (xar-path-join work "ep_generic.aln"))
+         (ep-cache (xar-path-join work "ep_cache"))
+         (_w1 (write-file ep-main "(def main () -> i64 !io (print \"main-ran\") 7)\n"))
+         (_w2 (write-file ep-priv "(def- xa-cli-main () -> i64 !io (print \"priv-ran\") 7)\n"))
+         (_w3 (write-file ep-unexp "(export helper)\n(def helper () 1)\n(def xa-cli-main () -> i64 !io (print \"unexp-ran\") 7)\n"))
+         (_w4 (write-file ep-mod "(module m (export xa-cli-main) (def xa-cli-main () -> i64 !io (print \"mod-ran\") 7))\n"))
+         (_w5 (write-file ep-none "(def helper () 1)\n(def run () -> i64 !io (print \"run-ran\") 7)\n"))
+         (_w6 (write-file ep-top "(def helper () 1)\n(print \"top-ran\")\n"))
+         (_w7 (write-file ep-call "(def main () -> i64 !io (print \"called-ran\") 0)\n(main)\n"))
+         (_w8 (write-file ep-mac "(defmacro mk () '(def xa-cli-main () -> i64 !io (print \"macro-ran\") 5))\n(mk)\n"))
+         (_w9 (write-file ep-gen "(def (xa-cli-main a) () -> i64 !io (print \"generic-ran\") 6)\n"))
+         (cf (list "--cache-dir" ep-cache))
+         (rej-ok (and (xar-st-entry-rejected-p base cf ep-main "defines main but no xa-cli-main entrypoint")
+                      (xar-st-entry-rejected-p base (list "--no-cache") ep-main "defines main but no xa-cli-main entrypoint")
+                      (xar-st-entry-rejected-p base (append cf (list "--build-only")) ep-main "defines main but no xa-cli-main")
+                      (xar-st-entry-rejected-p base cf ep-priv "defined with def- or defun-local")
+                      (xar-st-entry-rejected-p base cf ep-unexp "omits xa-cli-main")
+                      (xar-st-entry-rejected-p base cf ep-mod "module-scoped")
+                      (xar-st-entry-rejected-p base cf ep-none "defines no xa-cli-main entrypoint")))
+         (r-top (xar-st-exec (append base (append cf (list ep-top)))))
+         (r-call (xar-st-exec (append base (append cf (list ep-call)))))
+         (r-mac (xar-st-exec (append base (append cf (list ep-mac)))))
+         (r-gen (xar-st-exec (append base (append cf (list ep-gen)))))
+         (left (if (xar-dir-p ep-cache) (xar-st-dir-entry-count ep-cache) 0))
+         (ok24 (and rej-ok
+                    (fx= (vec-get-or r-top 0 1) 0)
+                    (equal (vec-get-or r-top 1 "") "top-ran\n")
+                    (fx= (vec-get-or r-call 0 1) 0)
+                    (equal (vec-get-or r-call 1 "") "called-ran\n")
+                    (fx= (vec-get-or r-mac 0 1) 5)
+                    (equal (vec-get-or r-mac 1 "") "macro-ran\n")
+                    (fx= (vec-get-or r-gen 0 1) 6)
+                    (equal (vec-get-or r-gen 1 "") "generic-ran\n")))
+         (st24 (xar-st-record ok24 "missing/private/unexported xa-cli-main fails closed (rc=1) instead of a silent exit 0"
+                              (if ok24
+                                "5 no-op entrypoints rejected; top-level, (main) call, macro & generic entrypoints still run"
+                                (cat "rejected=" (if rej-ok "ok" "FAIL") " top=" (str (vec-get-or r-top 0 -1))
+                                     " call=" (str (vec-get-or r-call 0 -1)) " macro=" (str (vec-get-or r-mac 0 -1))
+                                     " generic=" (str (vec-get-or r-gen 0 -1)) " cache-entries=" (str left)))
+                              st0))
+         ;; Mid-compile edit (#25): a fake CLI rewrites the script before compiling; the binary must not be cached
+         ;; under the key of the hashed (pre-edit) source, so restoring that source must recompile it.
+         (tt-dir (xar-path-join work "toctou"))
+         (_md (sys-mkdir tt-dir))
+         (tt-script (xar-path-join tt-dir "s.aln"))
+         (tt-cli (xar-path-join tt-dir "fakecli"))
+         (tt-cache (xar-path-join tt-dir "cache"))
+         (v1-src "(def xa-cli-main () -> i64 !io (print \"v1\") 0)\n")
+         (_wv1 (write-file tt-script v1-src))
+         (_wfc (write-file tt-cli (cat "#!/bin/sh\n"
+                                       "if [ ! -e \"$XAR_TT_DIR/marker\" ]; then : > \"$XAR_TT_DIR/marker\"; "
+                                       "printf '%s\\n' '(def xa-cli-main () -> i64 !io (print \"v2\") 0)' > \"$XAR_TT_DIR/s.aln\"; fi\n"
+                                       "exec \"$XAR_TT_CLI\" \"$@\"\n")))
+         (_cfc (sys-exec (list "chmod" "755" "--" tt-cli) ""))
+         (tt-env (list "/usr/bin/env" (cat "XAR_TT_DIR=" tt-dir) (cat "XAR_TT_CLI=" cli)))
+         (tt-cmd (append tt-env (append base (list "--cli" tt-cli "--cache-dir" tt-cache tt-script))))
+         (r25a (xar-st-exec tt-cmd))
+         (_wv2 (write-file tt-script v1-src))
+         (r25b (xar-st-exec tt-cmd))
+         (ok25 (and (fx= (vec-get-or r25a 0 1) 0)
+                    (equal (vec-get-or r25a 1 "") "v2\n")
+                    (fx= (vec-get-or r25b 0 1) 0)
+                    (equal (vec-get-or r25b 1 "") "v1\n")))
+         (st25 (xar-st-record ok25 "source edited mid-compile is never cached under the pre-edit key"
+                              (if ok25
+                                "edit re-hashed & recompiled; restored source recompiled"
+                                (cat "run1=" (xar-strip-one-nl (vec-get-or r25a 1 "")) " run2=" (xar-strip-one-nl (vec-get-or r25b 1 ""))
+                                     " " (vec-get-or r25a 2 "") (vec-get-or r25b 2 "")))
+                              st24))
+         ;; Killed-run temporaries (#26): a day-old staging dir and hint temp are swept by the next cold compile,
+         ;; while fresh ones (a concurrent compile) and unrelated dotfiles stay.
+         (sw-cache (xar-path-join work "sweep_cache"))
+         (sw-script (xar-path-join work "sweep_s.aln"))
+         (_ws1 (write-file sw-script "(def xa-cli-main () -> i64 !io (print \"sw1\") 0)\n"))
+         (r26a (xar-st-exec (append base (list "--cache-dir" sw-cache sw-script))))
+         (sw-sh (cat "set -eu; c=\"$1\"; mkdir -- \"$c/.tmp.stage.OLDX\" \"$c/.tmp.stage.NEWX\"; : > \"$c/.tmp.stage.OLDX/script\"; "
+                     ": > \"$c/.tmp.hint-1\"; : > \"$c/.tmp.keep\"; "
+                     "touch -d '2 days ago' -- \"$c/.tmp.stage.OLDX\" \"$c/.tmp.hint-1\" \"$c/.tmp.keep\""))
+         (r26s (xar-st-exec (list "/bin/sh" "-c" sw-sh "_" sw-cache)))
+         (_ws2 (write-file sw-script "(def xa-cli-main () -> i64 !io (print \"sw2\") 0)\n"))
+         (r26b (xar-st-exec (append base (list "--cache-dir" sw-cache sw-script))))
+         (ok26 (and (fx= (vec-get-or r26a 0 1) 0)
+                    (fx= (vec-get-or r26s 0 1) 0)
+                    (fx= (vec-get-or r26b 0 1) 0)
+                    (equal (vec-get-or r26b 1 "") "sw2\n")
+                    (null (xar-try-lstat (xar-path-join sw-cache ".tmp.stage.OLDX")))
+                    (null (xar-try-lstat (xar-path-join sw-cache ".tmp.hint-1")))
+                    (xar-dir-p (xar-path-join sw-cache ".tmp.stage.NEWX"))
+                    (not (null (xar-try-lstat (xar-path-join sw-cache ".tmp.keep"))))))
+         (st26 (xar-st-record ok26 "day-old staging dirs/temps of killed runs are swept on the next cold compile"
+                              (if ok26
+                                "stale stage dir & hint temp removed; fresh stage dir kept"
+                                (cat "rc=" (str (vec-get-or r26a 0 -1)) "/" (str (vec-get-or r26s 0 -1)) "/" (str (vec-get-or r26b 0 -1))
+                                     " " (vec-get-or r26s 2 "")))
+                              st25)))
+    st26))
+
 ;; Run self-test checks 10..13 covering --caps, --check-contracts, flag cache separation, and warm cache latency.
 (def xar-st-run-safety-and-speed ((base xar-StrList) (work str) (cache-dir str) (st0 (vec i64))) -> (vec i64) (!io !fs !exec !try)
   (let ((pure-script (xar-path-join work "pure_ok.aln"))
@@ -2879,7 +3213,7 @@
                                   st12)))
         st13))))
 
-;; Execute the 20-check built-in self-test suite in an isolated temporary workspace.
+;; Execute the 26-check built-in self-test suite in an isolated temporary workspace.
 (def xar-run-self-test ((opts xar-Opts) (self-exe str) (self-dir str) (mnts any)) -> i64 (!io !fs !exec !try)
   (xar-let-ok-with (e (xar-err e 1))
     ((cli (xar-resolve-tool (get-or opts "cli" nil) self-dir (list "alien") "alien CLI" "--cli" mnts))
@@ -3142,7 +3476,8 @@
                                            "3 distinct tc/no-tc/strict cache keys"
                                            (cat "cf=" (str (vec-get-or r15-cf 0 -1)) " run=" (str (vec-get-or r15-run 0 -1))))
                                          st14))
-                   (st-final (xar-st-run-audit-checks self-exe cli-abs comp-abs base work cache-dir (xar-path-join work "fast_hello.aln") st15s)))
+                   (st23 (xar-st-run-audit-checks self-exe cli-abs comp-abs base work cache-dir (xar-path-join work "fast_hello.aln") st15s))
+                   (st-final (xar-st-run-entry-checks cli-abs base work st23)))
               (xar-rm-temp-dir work)
               (print (cat "alien-run self-test: " (str (vec-get-or st-final 0 0)) " passed, " (str (vec-get-or st-final 1 1)) " failed"))
               (if (fx= (vec-get-or st-final 1 1) 0) 0 1))))))))
