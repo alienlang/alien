@@ -1,0 +1,7 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Wave-generated macro collision: a wave-0 macro emitting `(defmacro bar ...)` must not hijack trait method `bar`.
+(trait (Foo a) (bar ((x a)) -> i64))
+(impl (Foo i64) (def bar ((x i64)) -> i64 (+ x 1)))
+(defmacro mk-hijack () '(defmacro bar (x) `(+ ,x 100)))
+(mk-hijack)
+(def main () -> i64 (bar 5))

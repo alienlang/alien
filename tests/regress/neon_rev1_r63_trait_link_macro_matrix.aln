@@ -1,0 +1,47 @@
+;; regress: modes=o1,o2,gc64k,noa64
+;; Cross-unit trait/macro hijack prevention in alien-link: uppercase DEFMACRO, pipe-escaped |de\fmacro|, and
+;; wave-generated macros from the shared .xmp prelude must all be rejected when colliding with a sibling trait method.
+
+;; Runs a command, requiring its exit status (any nonzero status when `want` is -1) and a token in its output.
+(def- lmm-expect ((cmd (list str)) (want i64) (token str)) -> str !exec
+  (let* ((r (sys-exec cmd ""))
+         (text (cat (cadr r) (nth 2 r))))
+    (if (and (if (fx< want 0) (not (fx= (car r) 0)) (fx= (car r) want)) (fx>= (string-find text token 0) 0))
+      (cadr r)
+      (error (cat "r63 trait link macro matrix: expected " token " rc=" (str want) " from " (str cmd) ": " text)))))
+
+;; Writes each `(name . source)` unit of scenario `tag` and a manifest listing them; returns the manifest path.
+(def- lmm-units ((dir str) (tag str) (units (list any)) (lines (list str))) -> str !fs
+  (if (null units)
+    (let ((mp (cat dir "/" tag ".manifest")))
+      (write-file mp (bytes-concat (reverse lines)))
+      mp)
+    (let ((p (cat dir "/" tag "_" (car (car units)) ".aln")))
+      (write-file p (cdr (car units)))
+      (lmm-units dir tag (cdr units) (cons (cat p "\n") lines)))))
+
+;; Links scenario `tag` under a 120 s watchdog, requiring status `want` and `token` in the linker's output.
+(def- lmm-link ((dir str) (tag str) (units (list any)) (want i64) (token str)) -> str (!fs !exec)
+  (lmm-expect (list "/usr/bin/timeout" "120" "/usr/bin/env" (cat "ALIEN_XAO_KEY_FILE=" dir "/key")
+                    "./build/alien-link" "--compiler" "./build/alien-compiler"
+                    "--manifest" (lmm-units dir tag units nil)
+                    "--out-elf" (cat dir "/" tag ".bin") "--cache-dir" (cat dir "/" tag ".cache"))
+              want token))
+
+;; Runs all three cross-unit macro-hijacking rejections in a private temporary directory.
+(def main () -> str (!fs !exec)
+  (let* ((d0 (lmm-expect (list "/usr/bin/mktemp" "-d" "/tmp/r63_trait_link_XXXXXX") 0 "/tmp/"))
+         (dir (sub d0 0 (fx- (len d0) 1)))
+         (tr (cat "(trait (Foo a) (bar ((x a)) -> i64))\n"
+                  "(impl (Foo i64) (def bar ((x i64)) -> i64 (+ x 1)))\n")))
+    (lmm-link dir "upper"
+      (list (cons "a" tr) (cons "b" "(DEFMACRO bar (x) `(+ ,x 100))\n(def main () -> i64 (bar 5))\n"))
+      -1 "collides with the definition of macro bar")
+    (lmm-link dir "escaped"
+      (list (cons "a" tr) (cons "b" "(|de\\fmacro| bar (x) `(+ ,x 100))\n(def main () -> i64 (bar 5))\n"))
+      -1 "collides with the definition of macro bar")
+    (lmm-link dir "wavegen"
+      (list (cons "a" tr) (cons "b" "(defmacro mk () '(defmacro bar (x) `(+ ,x 100)))\n(mk)\n(def main () -> i64 (bar 5))\n"))
+      -1 "collides with the definition of macro bar")
+    (sys-exec (list "/bin/rm" "-rf" "--" dir) "")
+    "ok"))
