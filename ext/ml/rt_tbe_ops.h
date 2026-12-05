@@ -479,6 +479,7 @@ typedef struct {
     int64_t D;
     int mode;
     int pf_dist;
+    _Atomic bool sigbus_hit;
 } RtTbeFwdCtx;
 
 static inline int64_t rt_tbe_idx_at(const int64_t *idx64, const int32_t *idx32, int64_t k) {
@@ -748,6 +749,16 @@ static void rt_tbe_fwd_worker(void *vctx, int tid, int nthreads) {
     }
 }
 
+static void rt_tbe_fwd_worker_guarded(void *vctx, int tid, int nthreads) {
+    RtTbeFwdCtx *c = (RtTbeFwdCtx *)vctx;
+    if (RT_SIGBUS_TRY()) {
+        atomic_store_explicit(&c->sigbus_hit, true, memory_order_relaxed);
+        return;
+    }
+    rt_tbe_fwd_worker(vctx, tid, nthreads);
+    RT_SIGBUS_END();
+}
+
 static bool rt_op_tbe_fwd(RtState *st, const RtSlot *weights, const RtSlot *row_offs,
                           const RtSlot *indices, const RtSlot *bag_offs, const RtSlot *psw,
                           int64_t B, int64_t T, int64_t D, int mode,
@@ -789,13 +800,24 @@ static bool rt_op_tbe_fwd(RtState *st, const RtSlot *weights, const RtSlot *row_
     ctx.D = D;
     ctx.mode = mode;
     ctx.pf_dist = rt_tbe_prefetch_distance(weights->nbytes);
+    atomic_init(&ctx.sigbus_hit, false);
+
+    bool has_mmap = weights->is_mmap || row_offs->is_mmap || indices->is_mmap ||
+                    bag_offs->is_mmap || (psw && psw->is_mmap);
+    if (has_mmap) rt_sigbus_init();
 
     int64_t work_elems = out_numel, nnz_d = 0;
     if (!__builtin_mul_overflow(active_nnz, D, &nnz_d) && nnz_d > work_elems) {
         work_elems = nnz_d;
     }
     int nt = rt_tbe_choose_threads(st, work_elems, tb, 8192, 4);
-    rt_pool_run(&st->pool, nt, rt_tbe_fwd_worker, &ctx);
+    rt_pool_run(&st->pool, nt, has_mmap ? rt_tbe_fwd_worker_guarded : rt_tbe_fwd_worker, &ctx);
+    if (has_mmap && atomic_load_explicit(&ctx.sigbus_hit, memory_order_relaxed)) {
+        rt_free_slot_idx(st, slot);
+        if (out_h) *out_h = 0;
+        return rt_op_err(errcode, errbuf, errsz, "ERR_IO",
+                         "TBE_FWD mmap I/O error (SIGBUS: backing file truncated or unreadable)");
+    }
     return true;
 }
 
@@ -1091,6 +1113,7 @@ typedef struct {
     uint32_t sr_k0;
     uint32_t sr_k1;
     int pf_dist;
+    _Atomic bool sigbus_hit;
 } RtTbeBwdTableCtx;
 
 /* Processes each thread's strictly disjoint table set through fused dedup+grad
@@ -1192,6 +1215,16 @@ static void rt_tbe_bwd_table_worker(void *vctx, int tid, int nthreads) {
     c->thr_active[tid] = local_total_active;
 }
 
+static void rt_tbe_bwd_table_worker_guarded(void *vctx, int tid, int nthreads) {
+    RtTbeBwdTableCtx *c = (RtTbeBwdTableCtx *)vctx;
+    if (RT_SIGBUS_TRY()) {
+        atomic_store_explicit(&c->sigbus_hit, true, memory_order_relaxed);
+        return;
+    }
+    rt_tbe_bwd_table_worker(vctx, tid, nthreads);
+    RT_SIGBUS_END();
+}
+
 static inline int rt_tbe_row_owner(int64_t grow, int nt, int shift) {
     return (int)(((uint64_t)grow >> shift) % (uint64_t)nt);
 }
@@ -1223,6 +1256,7 @@ typedef struct {
     int pf_dist;
     int shift;
     int nt;
+    _Atomic bool sigbus_hit;
 } RtTbeBwdRowCtx;
 
 /* Counts how many active indices belong to each thread's disjoint cyclic row blocks. */
@@ -1335,6 +1369,145 @@ static void rt_tbe_bwd_row_worker(void *vctx, int tid, int nthreads) {
     c->thr_active[tid] = n_act;
 }
 
+static void rt_tbe_bwd_row_count_worker_guarded(void *vctx, int tid, int nthreads) {
+    RtTbeBwdRowCtx *c = (RtTbeBwdRowCtx *)vctx;
+    if (RT_SIGBUS_TRY()) {
+        atomic_store_explicit(&c->sigbus_hit, true, memory_order_relaxed);
+        return;
+    }
+    rt_tbe_bwd_row_count_worker(vctx, tid, nthreads);
+    RT_SIGBUS_END();
+}
+
+static void rt_tbe_bwd_row_worker_guarded(void *vctx, int tid, int nthreads) {
+    RtTbeBwdRowCtx *c = (RtTbeBwdRowCtx *)vctx;
+    if (RT_SIGBUS_TRY()) {
+        atomic_store_explicit(&c->sigbus_hit, true, memory_order_relaxed);
+        return;
+    }
+    rt_tbe_bwd_row_worker(vctx, tid, nthreads);
+    RT_SIGBUS_END();
+}
+
+typedef struct {
+    const RtSlot *row_offs;
+    const RtSlot *indices;
+    const RtSlot *bag_offs;
+    const float *dout_p;
+    const float *psw_p;
+    int64_t *ht_keys;
+    int64_t *ht_vals;
+    int64_t *active_rows;
+    float *active_grads;
+    size_t ht_mask;
+    int64_t B;
+    int64_t T;
+    int64_t D;
+    int mode;
+    int64_t out_n_active;
+} RtTbeBwdSeqAccumCtx;
+
+static void rt_tbe_bwd_seq_accum_run(RtTbeBwdSeqAccumCtx *c) {
+    const int64_t *idx64 = (c->indices->dtype == DT_I64) ? (const int64_t *)c->indices->host_ptr : NULL;
+    const int32_t *idx32 = (c->indices->dtype == DT_I32) ? (const int32_t *)c->indices->host_ptr : NULL;
+    int64_t B = c->B, T = c->T, D = c->D;
+    int64_t n_active = 0;
+    for (int64_t t = 0; t < T; ++t) {
+        int64_t row_base = rt_read_idx_elem(c->row_offs, t);
+        for (int64_t b = 0; b < B; ++b) {
+            int64_t tb_idx = t * B + b;
+            int64_t s0 = rt_read_idx_elem(c->bag_offs, tb_idx);
+            int64_t s1 = rt_read_idx_elem(c->bag_offs, tb_idx + 1);
+            if (s0 >= s1) continue;
+            const float *gsrc = c->dout_p + (b * T + t) * D;
+            float inv_cnt = (c->mode == 1) ? (1.0f / (float)(s1 - s0)) : 1.0f;
+            for (int64_t k = s0; k < s1; ++k) {
+                int64_t grow = row_base + rt_tbe_idx_at(idx64, idx32, k);
+                size_t h = (size_t)rt_tbe_hash_row(grow) & c->ht_mask;
+                int64_t slot_id = -1;
+                for (;;) {
+                    int64_t key = c->ht_keys[h];
+                    if (key == grow) {
+                        slot_id = c->ht_vals[h];
+                        break;
+                    }
+                    if (key == -1) {
+                        slot_id = n_active++;
+                        c->ht_keys[h] = grow;
+                        c->ht_vals[h] = slot_id;
+                        c->active_rows[slot_id] = grow;
+                        memset(c->active_grads + slot_id * D, 0, (size_t)D * sizeof(float));
+                        break;
+                    }
+                    h = (h + 1) & c->ht_mask;
+                }
+                float scale = c->psw_p ? (c->psw_p[k] * inv_cnt) : inv_cnt;
+                rt_tbe_accum_grad(c->active_grads + slot_id * D, gsrc, D, scale);
+            }
+        }
+    }
+    c->out_n_active = n_active;
+}
+
+static bool rt_tbe_bwd_seq_accum_guarded(RtTbeBwdSeqAccumCtx *c) {
+    if (RT_SIGBUS_TRY()) return false;
+    rt_tbe_bwd_seq_accum_run(c);
+    RT_SIGBUS_END();
+    return true;
+}
+
+typedef struct {
+    void *w_out;
+    RtDtype w_dtype;
+    float *acc_out;
+    const int64_t *active_rows;
+    const float *active_grads;
+    float *wf32;
+    int64_t n_active;
+    int64_t D;
+    float lrf;
+    float epsf;
+    float wdf;
+    float inv_d;
+    int sr_mode;
+    uint32_t sr_k0;
+    uint32_t sr_k1;
+    int pf_dist;
+} RtTbeBwdSeqUpdateCtx;
+
+static void rt_tbe_bwd_seq_update_run(const RtTbeBwdSeqUpdateCtx *c) {
+    const size_t w_elem_sz = (c->w_dtype == DT_F32) ? 4u : 2u;
+    const int64_t w_row_bytes = c->D * (int64_t)w_elem_sz;
+    uint8_t *w_bytes = (uint8_t *)c->w_out;
+    if (c->pf_dist > 0) {
+        int64_t pf_lim = (c->pf_dist < c->n_active) ? c->pf_dist : c->n_active;
+        for (int64_t up = 0; up < pf_lim; ++up) {
+            int64_t pf_row = c->active_rows[up];
+            rt_tbe_prefetch_row(w_bytes + pf_row * w_row_bytes, w_row_bytes);
+            rt_tbe_prefetch_t0(c->acc_out + pf_row);
+        }
+    }
+    for (int64_t u = 0; u < c->n_active; ++u) {
+        if (c->pf_dist > 0 && u + c->pf_dist < c->n_active) {
+            int64_t pf_row = c->active_rows[u + c->pf_dist];
+            rt_tbe_prefetch_row(w_bytes + pf_row * w_row_bytes, w_row_bytes);
+            rt_tbe_prefetch_t0(c->acc_out + pf_row);
+        }
+        int64_t row = c->active_rows[u];
+        rt_tbe_adagrad_update_row_ex(c->w_out, c->w_dtype, row, &c->acc_out[row],
+                                     c->active_grads + u * c->D, c->wf32, c->D,
+                                     c->lrf, c->epsf, c->wdf, c->inv_d,
+                                     c->sr_mode, c->sr_k0, c->sr_k1);
+    }
+}
+
+static bool rt_tbe_bwd_seq_update_guarded(const RtTbeBwdSeqUpdateCtx *c) {
+    if (RT_SIGBUS_TRY()) return false;
+    rt_tbe_bwd_seq_update_run(c);
+    RT_SIGBUS_END();
+    return true;
+}
+
 /* Sorts non-empty table indices by descending nnz_t using in-place heapsort
  * so greedy min-load thread assignment balances skewed tables cleanly. */
 static void rt_tbe_sort_tables_desc(int64_t *order, const int64_t *nnz_by_t, int64_t n) {
@@ -1388,11 +1561,48 @@ static bool rt_tbe_bwd_prepare_outputs(RtState *st, RtSlot *weights, RtSlot *row
         *out_w_h = 0;
         return rt_op_err(errcode, NULL, 0, "ERR_OOM", "");
     }
-    if (weights->nbytes > 0) memcpy(st->slots[ws].host_ptr, weights->host_ptr, weights->nbytes);
-    if (row_acc->nbytes > 0) memcpy(st->slots[as].host_ptr, row_acc->host_ptr, row_acc->nbytes);
+    if (weights->nbytes > 0) {
+        bool ok = weights->is_mmap
+            ? rt_memcpy_sigbus_guarded(st->slots[ws].host_ptr, weights->host_ptr, weights->nbytes)
+            : (memcpy(st->slots[ws].host_ptr, weights->host_ptr, weights->nbytes), true);
+        if (!ok) {
+            rt_free_slot_idx(st, as);
+            rt_free_slot_idx(st, ws);
+            *out_w_h = 0;
+            *out_acc_h = 0;
+            return rt_op_err(errcode, errbuf, errsz, "ERR_IO",
+                             "TBE_BWD_ADAGRAD mmap I/O error (SIGBUS: backing file truncated)");
+        }
+    }
+    if (row_acc->nbytes > 0) {
+        bool ok = row_acc->is_mmap
+            ? rt_memcpy_sigbus_guarded(st->slots[as].host_ptr, row_acc->host_ptr, row_acc->nbytes)
+            : (memcpy(st->slots[as].host_ptr, row_acc->host_ptr, row_acc->nbytes), true);
+        if (!ok) {
+            rt_free_slot_idx(st, as);
+            rt_free_slot_idx(st, ws);
+            *out_w_h = 0;
+            *out_acc_h = 0;
+            return rt_op_err(errcode, errbuf, errsz, "ERR_IO",
+                             "TBE_BWD_ADAGRAD mmap I/O error (SIGBUS: backing file truncated)");
+        }
+    }
     *out_w_ptr = st->slots[ws].host_ptr;
     *out_acc_ptr = (float *)st->slots[as].host_ptr;
     return true;
+}
+
+static void rt_tbe_bwd_cleanup_outputs(RtState *st, bool in_place,
+                                       uint64_t *out_w_h, uint64_t *out_acc_h) {
+    if (in_place) return;
+    if (out_w_h && *out_w_h) {
+        rt_free_slot_idx(st, rt_handle_slot(*out_w_h));
+        *out_w_h = 0;
+    }
+    if (out_acc_h && *out_acc_h) {
+        rt_free_slot_idx(st, rt_handle_slot(*out_acc_h));
+        *out_acc_h = 0;
+    }
 }
 
 /* Extended sparse O(nnz) parallel deterministic TBE backward + RowWiseAdagrad update.
@@ -1423,10 +1633,10 @@ static bool rt_op_tbe_bwd_adagrad_ex(RtState *st,
         !isfinite(wd) || wd < 0.0 || wd > FLT_MAX) {
         return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "invalid TBE_BWD_ADAGRAD args");
     }
-    if ((weights->is_mmap && !weights->mmap_writable) ||
-        (row_acc->is_mmap && !row_acc->mmap_writable)) {
+    if (in_place && ((weights->is_mmap && !weights->mmap_writable) ||
+                     (row_acc->is_mmap && !row_acc->mmap_writable))) {
         return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG",
-                         "TBE_BWD_ADAGRAD rejected on read-only mmap table");
+                         "TBE_BWD_ADAGRAD in_place rejected on read-only mmap table");
     }
     /* Check the values the f32 update will actually use, before even the
      * empty-CSR fast path. A positive f64 epsilon can narrow to zero. */
@@ -1479,6 +1689,11 @@ static bool rt_op_tbe_bwd_adagrad_ex(RtState *st,
     }
     int pf_dist = rt_tbe_prefetch_distance(weights->nbytes);
     size_t need_wf32 = (weights->dtype != DT_F32 && D > 256) ? (size_t)D : 0u;
+
+    bool has_mmap = weights->is_mmap || row_acc->is_mmap || dout->is_mmap ||
+                    row_offs->is_mmap || indices->is_mmap || bag_offs->is_mmap ||
+                    (psw && psw->is_mmap);
+    if (has_mmap) rt_sigbus_init();
 
     int64_t work_elems = 0;
     if (__builtin_mul_overflow(active_nnz, D, &work_elems)) work_elems = INT64_MAX;
@@ -1590,8 +1805,16 @@ static bool rt_op_tbe_bwd_adagrad_ex(RtState *st,
                                             &tctx.w_out, &tctx.acc_out, errcode, errbuf, errsz)) {
                 return false;
             }
+            atomic_init(&tctx.sigbus_hit, false);
 
-            rt_pool_run(&st->pool, nt, rt_tbe_bwd_table_worker, &tctx);
+            rt_pool_run(&st->pool, nt,
+                        has_mmap ? rt_tbe_bwd_table_worker_guarded : rt_tbe_bwd_table_worker,
+                        &tctx);
+            if (has_mmap && atomic_load_explicit(&tctx.sigbus_hit, memory_order_relaxed)) {
+                rt_tbe_bwd_cleanup_outputs(st, in_place, out_w_h, out_acc_h);
+                return rt_op_err(errcode, errbuf, errsz, "ERR_IO",
+                                 "TBE_BWD_ADAGRAD mmap I/O error (SIGBUS: backing file truncated or ENOSPC)");
+            }
 
             int64_t total_active = 0;
             for (int r = 0; r < nt; ++r) {
@@ -1640,8 +1863,15 @@ static bool rt_op_tbe_bwd_adagrad_ex(RtState *st,
         rctx.pf_dist = pf_dist;
         rctx.shift = shift;
         rctx.nt = nt;
+        atomic_init(&rctx.sigbus_hit, false);
 
-        rt_pool_run(&st->pool, nt, rt_tbe_bwd_row_count_worker, &rctx);
+        rt_pool_run(&st->pool, nt,
+                    has_mmap ? rt_tbe_bwd_row_count_worker_guarded : rt_tbe_bwd_row_count_worker,
+                    &rctx);
+        if (has_mmap && atomic_load_explicit(&rctx.sigbus_hit, memory_order_relaxed)) {
+            return rt_op_err(errcode, errbuf, errsz, "ERR_IO",
+                             "TBE_BWD_ADAGRAD mmap I/O error (SIGBUS: backing file truncated)");
+        }
 
         for (int r = 0; r < nt; ++r) {
             int64_t cap_r = (rctx.thr_nnz[r] < max_owned) ? rctx.thr_nnz[r] : max_owned;
@@ -1666,7 +1896,14 @@ static bool rt_op_tbe_bwd_adagrad_ex(RtState *st,
             return false;
         }
 
-        rt_pool_run(&st->pool, nt, rt_tbe_bwd_row_worker, &rctx);
+        rt_pool_run(&st->pool, nt,
+                    has_mmap ? rt_tbe_bwd_row_worker_guarded : rt_tbe_bwd_row_worker,
+                    &rctx);
+        if (has_mmap && atomic_load_explicit(&rctx.sigbus_hit, memory_order_relaxed)) {
+            rt_tbe_bwd_cleanup_outputs(st, in_place, out_w_h, out_acc_h);
+            return rt_op_err(errcode, errbuf, errsz, "ERR_IO",
+                             "TBE_BWD_ADAGRAD mmap I/O error (SIGBUS: backing file truncated or ENOSPC)");
+        }
 
         int64_t total_active = 0;
         for (int r = 0; r < nt; ++r) {
@@ -1698,44 +1935,31 @@ static bool rt_op_tbe_bwd_adagrad_ex(RtState *st,
     float *active_grads = ta->active_grads;
     memset(ht_keys, 0xFF, ht_cap * sizeof(int64_t));
 
-    const int64_t *idx64 = (indices->dtype == DT_I64) ? (const int64_t *)indices->host_ptr : NULL;
-    const int32_t *idx32 = (indices->dtype == DT_I32) ? (const int32_t *)indices->host_ptr : NULL;
-
-    int64_t n_active = 0;
-    for (int64_t t = 0; t < T; ++t) {
-        int64_t row_base = rt_read_idx_elem(row_offs, t);
-        for (int64_t b = 0; b < B; ++b) {
-            int64_t tb_idx = t * B + b;
-            int64_t s0 = rt_read_idx_elem(bag_offs, tb_idx);
-            int64_t s1 = rt_read_idx_elem(bag_offs, tb_idx + 1);
-            if (s0 >= s1) continue;
-            const float *gsrc = dout_p + (b * T + t) * D;
-            float inv_cnt = (mode == 1) ? (1.0f / (float)(s1 - s0)) : 1.0f;
-            for (int64_t k = s0; k < s1; ++k) {
-                int64_t grow = row_base + rt_tbe_idx_at(idx64, idx32, k);
-                size_t h = (size_t)rt_tbe_hash_row(grow) & ht_mask;
-                int64_t slot_id = -1;
-                for (;;) {
-                    int64_t key = ht_keys[h];
-                    if (key == grow) {
-                        slot_id = ht_vals[h];
-                        break;
-                    }
-                    if (key == -1) {
-                        slot_id = n_active++;
-                        ht_keys[h] = grow;
-                        ht_vals[h] = slot_id;
-                        active_rows[slot_id] = grow;
-                        memset(active_grads + slot_id * D, 0, (size_t)D * sizeof(float));
-                        break;
-                    }
-                    h = (h + 1) & ht_mask;
-                }
-                float scale = psw_p ? (psw_p[k] * inv_cnt) : inv_cnt;
-                rt_tbe_accum_grad(active_grads + slot_id * D, gsrc, D, scale);
-            }
+    RtTbeBwdSeqAccumCtx actx;
+    actx.row_offs = row_offs;
+    actx.indices = indices;
+    actx.bag_offs = bag_offs;
+    actx.dout_p = dout_p;
+    actx.psw_p = psw_p;
+    actx.ht_keys = ht_keys;
+    actx.ht_vals = ht_vals;
+    actx.active_rows = active_rows;
+    actx.active_grads = active_grads;
+    actx.ht_mask = ht_mask;
+    actx.B = B;
+    actx.T = T;
+    actx.D = D;
+    actx.mode = mode;
+    actx.out_n_active = 0;
+    if (has_mmap) {
+        if (!rt_tbe_bwd_seq_accum_guarded(&actx)) {
+            return rt_op_err(errcode, errbuf, errsz, "ERR_IO",
+                             "TBE_BWD_ADAGRAD mmap I/O error (SIGBUS: backing file truncated)");
         }
+    } else {
+        rt_tbe_bwd_seq_accum_run(&actx);
     }
+    int64_t n_active = actx.out_n_active;
 
     void *w_out = NULL;
     float *acc_out = NULL;
@@ -1744,28 +1968,31 @@ static bool rt_op_tbe_bwd_adagrad_ex(RtState *st,
         return false;
     }
 
-    const size_t w_elem_sz = (weights->dtype == DT_F32) ? 4u : 2u;
-    const int64_t w_row_bytes = D * (int64_t)w_elem_sz;
-    uint8_t *w_bytes = (uint8_t *)w_out;
-    if (pf_dist > 0) {
-        int64_t pf_lim = (pf_dist < n_active) ? pf_dist : n_active;
-        for (int64_t up = 0; up < pf_lim; ++up) {
-            int64_t pf_row = active_rows[up];
-            rt_tbe_prefetch_row(w_bytes + pf_row * w_row_bytes, w_row_bytes);
-            rt_tbe_prefetch_t0(acc_out + pf_row);
+    RtTbeBwdSeqUpdateCtx uctx;
+    uctx.w_out = w_out;
+    uctx.w_dtype = weights->dtype;
+    uctx.acc_out = acc_out;
+    uctx.active_rows = active_rows;
+    uctx.active_grads = active_grads;
+    uctx.wf32 = ta->wf32;
+    uctx.n_active = n_active;
+    uctx.D = D;
+    uctx.lrf = lrf;
+    uctx.epsf = epsf;
+    uctx.wdf = wdf;
+    uctx.inv_d = inv_d;
+    uctx.sr_mode = sr_mode;
+    uctx.sr_k0 = sr_k0;
+    uctx.sr_k1 = sr_k1;
+    uctx.pf_dist = pf_dist;
+    if (has_mmap) {
+        if (!rt_tbe_bwd_seq_update_guarded(&uctx)) {
+            rt_tbe_bwd_cleanup_outputs(st, in_place, out_w_h, out_acc_h);
+            return rt_op_err(errcode, errbuf, errsz, "ERR_IO",
+                             "TBE_BWD_ADAGRAD mmap I/O error (SIGBUS: backing file truncated or ENOSPC)");
         }
-    }
-    for (int64_t u = 0; u < n_active; ++u) {
-        if (pf_dist > 0 && u + pf_dist < n_active) {
-            int64_t pf_row = active_rows[u + pf_dist];
-            rt_tbe_prefetch_row(w_bytes + pf_row * w_row_bytes, w_row_bytes);
-            rt_tbe_prefetch_t0(acc_out + pf_row);
-        }
-        int64_t row = active_rows[u];
-        rt_tbe_adagrad_update_row_ex(w_out, weights->dtype, row, &acc_out[row],
-                                     active_grads + u * D, ta->wf32, D,
-                                     lrf, epsf, wdf, inv_d,
-                                     sr_mode, sr_k0, sr_k1);
+    } else {
+        rt_tbe_bwd_seq_update_run(&uctx);
     }
 
     if (out_active_rows) *out_active_rows = n_active;
@@ -1802,6 +2029,76 @@ static inline uint8_t rt_tbe_quant_scalar(float v, float mn, double scale_d, dou
     return (uint8_t)(int)qf;
 }
 
+typedef struct {
+    const float *wp;
+    uint8_t *qp;
+    float *pp;
+    int64_t rows;
+    int64_t D;
+    int64_t q_stride;
+    int bits;
+} RtTbeQuantPackCtx;
+
+static int rt_tbe_quant_check_finite_guarded(const float *wp, int64_t n) {
+    if (RT_SIGBUS_TRY()) return -1;
+    for (int64_t i = 0; i < n; ++i) {
+        if (!isfinite(wp[i])) {
+            RT_SIGBUS_END();
+            return 0;
+        }
+    }
+    RT_SIGBUS_END();
+    return 1;
+}
+
+static void rt_tbe_quant_pack_rows(const RtTbeQuantPackCtx *c) {
+    double qmax_d = (c->bits == 8) ? 255.0 : 15.0;
+    for (int64_t r = 0; r < c->rows; ++r) {
+        const float *row = c->wp + r * c->D;
+        float mn = row[0], mx = row[0];
+        for (int64_t d = 1; d < c->D; ++d) {
+            float v = row[d];
+            if (v < mn) mn = v;
+            if (v > mx) mx = v;
+        }
+        double range = (double)mx - (double)mn;
+        double scale_d = (range > 0.0) ? (range / qmax_d) : 0.0;
+        float scale_f = (float)scale_d;
+        c->pp[2 * r] = scale_f;
+        c->pp[2 * r + 1] = mn;
+
+        uint8_t *qrow = c->qp + r * c->q_stride;
+        if (c->bits == 8) {
+            if (scale_f == 0.0f) {
+                memset(qrow, 0, (size_t)c->D);
+            } else {
+                for (int64_t d = 0; d < c->D; ++d) {
+                    qrow[d] = rt_tbe_quant_scalar(row[d], mn, scale_d, qmax_d);
+                }
+            }
+        } else {
+            if (scale_f == 0.0f) {
+                memset(qrow, 0, (size_t)c->q_stride);
+            } else {
+                for (int64_t j = 0; j < c->q_stride; ++j) {
+                    int64_t d0 = 2 * j;
+                    int64_t d1 = d0 + 1;
+                    uint8_t q0 = rt_tbe_quant_scalar(row[d0], mn, scale_d, qmax_d);
+                    uint8_t q1 = (d1 < c->D) ? rt_tbe_quant_scalar(row[d1], mn, scale_d, qmax_d) : 0u;
+                    qrow[j] = (uint8_t)((q0 & 0x0Fu) | ((q1 & 0x0Fu) << 4));
+                }
+            }
+        }
+    }
+}
+
+static bool rt_tbe_quant_pack_rows_guarded(const RtTbeQuantPackCtx *c) {
+    if (RT_SIGBUS_TRY()) return false;
+    rt_tbe_quant_pack_rows(c);
+    RT_SIGBUS_END();
+    return true;
+}
+
 static bool rt_op_tbe_quant_pack(RtState *st, const RtSlot *weights,
                                  int64_t rows, int64_t D, int bits,
                                  uint64_t *out_q_h, uint64_t *out_p_h,
@@ -1823,9 +2120,21 @@ static bool rt_op_tbe_quant_pack(RtState *st, const RtSlot *weights,
 
     /* Validate all values are finite before allocating outputs. */
     const float *wp = (const float *)weights->host_ptr;
-    for (int64_t i = 0; i < w_needed; ++i) {
-        if (!isfinite(wp[i])) {
+    if (weights->is_mmap) {
+        rt_sigbus_init();
+        int fin = rt_tbe_quant_check_finite_guarded(wp, w_needed);
+        if (fin < 0) {
+            return rt_op_err(errcode, errbuf, errsz, "ERR_IO",
+                             "TBE_QUANT_PACK mmap I/O error (SIGBUS: backing file truncated)");
+        }
+        if (fin == 0) {
             return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "TBE_QUANT_PACK non-finite weight");
+        }
+    } else {
+        for (int64_t i = 0; i < w_needed; ++i) {
+            if (!isfinite(wp[i])) {
+                return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "TBE_QUANT_PACK non-finite weight");
+            }
         }
     }
 
@@ -1839,46 +2148,26 @@ static bool rt_op_tbe_quant_pack(RtState *st, const RtSlot *weights,
     }
     if (rows == 0) return true;
 
-    uint8_t *qp = (uint8_t *)st->slots[qslot].host_ptr;
-    float *pp = (float *)st->slots[pslot].host_ptr;
-    double qmax_d = (bits == 8) ? 255.0 : 15.0;
+    RtTbeQuantPackCtx pctx;
+    pctx.wp = wp;
+    pctx.qp = (uint8_t *)st->slots[qslot].host_ptr;
+    pctx.pp = (float *)st->slots[pslot].host_ptr;
+    pctx.rows = rows;
+    pctx.D = D;
+    pctx.q_stride = q_stride;
+    pctx.bits = bits;
 
-    for (int64_t r = 0; r < rows; ++r) {
-        const float *row = wp + r * D;
-        float mn = row[0], mx = row[0];
-        for (int64_t d = 1; d < D; ++d) {
-            float v = row[d];
-            if (v < mn) mn = v;
-            if (v > mx) mx = v;
+    if (weights->is_mmap) {
+        if (!rt_tbe_quant_pack_rows_guarded(&pctx)) {
+            rt_free_slot_idx(st, pslot);
+            rt_free_slot_idx(st, qslot);
+            *out_q_h = 0;
+            *out_p_h = 0;
+            return rt_op_err(errcode, errbuf, errsz, "ERR_IO",
+                             "TBE_QUANT_PACK mmap I/O error (SIGBUS: backing file truncated)");
         }
-        double range = (double)mx - (double)mn;
-        double scale_d = (range > 0.0) ? (range / qmax_d) : 0.0;
-        float scale_f = (float)scale_d;
-        pp[2 * r] = scale_f;
-        pp[2 * r + 1] = mn;
-
-        uint8_t *qrow = qp + r * q_stride;
-        if (bits == 8) {
-            if (scale_f == 0.0f) {
-                memset(qrow, 0, (size_t)D);
-            } else {
-                for (int64_t d = 0; d < D; ++d) {
-                    qrow[d] = rt_tbe_quant_scalar(row[d], mn, scale_d, qmax_d);
-                }
-            }
-        } else {
-            if (scale_f == 0.0f) {
-                memset(qrow, 0, (size_t)q_stride);
-            } else {
-                for (int64_t j = 0; j < q_stride; ++j) {
-                    int64_t d0 = 2 * j;
-                    int64_t d1 = d0 + 1;
-                    uint8_t q0 = rt_tbe_quant_scalar(row[d0], mn, scale_d, qmax_d);
-                    uint8_t q1 = (d1 < D) ? rt_tbe_quant_scalar(row[d1], mn, scale_d, qmax_d) : 0u;
-                    qrow[j] = (uint8_t)((q0 & 0x0Fu) | ((q1 & 0x0Fu) << 4));
-                }
-            }
-        }
+    } else {
+        rt_tbe_quant_pack_rows(&pctx);
     }
     return true;
 }
@@ -1902,6 +2191,7 @@ typedef struct {
     int bits;
     int mode;
     int pf_dist;
+    _Atomic bool sigbus_hit;
 } RtTbeQuantFwdCtx;
 
 static inline void rt_tbe_quant_fwd_one_bag(const RtTbeQuantFwdCtx *c, int64_t t, int64_t b,
@@ -2076,6 +2366,16 @@ static void rt_tbe_quant_fwd_worker(void *vctx, int tid, int nthreads) {
     }
 }
 
+static void rt_tbe_quant_fwd_worker_guarded(void *vctx, int tid, int nthreads) {
+    RtTbeQuantFwdCtx *c = (RtTbeQuantFwdCtx *)vctx;
+    if (RT_SIGBUS_TRY()) {
+        atomic_store_explicit(&c->sigbus_hit, true, memory_order_relaxed);
+        return;
+    }
+    rt_tbe_quant_fwd_worker(vctx, tid, nthreads);
+    RT_SIGBUS_END();
+}
+
 static bool rt_op_tbe_quant_fwd(RtState *st, const RtSlot *q_data, const RtSlot *q_params,
                                 const RtSlot *row_offs, const RtSlot *indices,
                                 const RtSlot *bag_offs, const RtSlot *psw,
@@ -2126,13 +2426,26 @@ static bool rt_op_tbe_quant_fwd(RtState *st, const RtSlot *q_data, const RtSlot 
     ctx.bits = bits;
     ctx.mode = mode;
     ctx.pf_dist = rt_tbe_prefetch_distance(q_data->nbytes);
+    atomic_init(&ctx.sigbus_hit, false);
+
+    bool has_mmap = q_data->is_mmap || q_params->is_mmap || row_offs->is_mmap ||
+                    indices->is_mmap || bag_offs->is_mmap || (psw && psw->is_mmap);
+    if (has_mmap) rt_sigbus_init();
 
     int64_t work_elems = out_numel, nnz_d = 0;
     if (!__builtin_mul_overflow(active_nnz, D, &nnz_d) && nnz_d > work_elems) {
         work_elems = nnz_d;
     }
     int nt = rt_tbe_choose_threads(st, work_elems, tb, 8192, 4);
-    rt_pool_run(&st->pool, nt, rt_tbe_quant_fwd_worker, &ctx);
+    rt_pool_run(&st->pool, nt,
+                has_mmap ? rt_tbe_quant_fwd_worker_guarded : rt_tbe_quant_fwd_worker,
+                &ctx);
+    if (has_mmap && atomic_load_explicit(&ctx.sigbus_hit, memory_order_relaxed)) {
+        rt_free_slot_idx(st, slot);
+        if (out_h) *out_h = 0;
+        return rt_op_err(errcode, errbuf, errsz, "ERR_IO",
+                         "TBE_QUANT_FWD mmap I/O error (SIGBUS: backing file truncated or unreadable)");
+    }
     return true;
 }
 
@@ -2140,7 +2453,8 @@ static bool rt_op_tbe_quant_fwd(RtState *st, const RtSlot *q_data, const RtSlot 
  * 5. Out-of-Core mmap-Backed TBE Tables (TBE_MMAP_OPEN)
  *    Maps a regular file directly into an RtSlot with zero heap copy,
  *    madvise(MADV_RANDOM), strict file-size/S_IFREG/overflow validation,
- *    and clean munmap on FREE / EPOCH_POP / daemon shutdown.
+ *    posix_fallocate backing check for writable=1, scoped SIGBUS recovery,
+ *    and msync(MS_SYNC) (when writable) + munmap on FREE / EPOCH_POP / shutdown.
  * ------------------------------------------------------------------------- */
 
 static inline bool rt_tbe_is_mmap_dtype(RtDtype dt) {
@@ -2197,6 +2511,16 @@ static bool rt_op_tbe_mmap_open(RtState *st, const char *path, RtDtype dt,
         close(fd);
         return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG",
                          "TBE_MMAP_OPEN file smaller than requested numel * dtype_size");
+    }
+    /* Ensure backing blocks are allocated for writable maps so sparse-hole
+     * writes cannot fail later with ENOSPC/SIGBUS. */
+    if (writable) {
+        int fa = posix_fallocate(fd, 0, (off_t)nbytes);
+        if (fa != 0 && fa != EOPNOTSUPP && fa != EINVAL) {
+            close(fd);
+            return rt_op_err(errcode, errbuf, errsz, "ERR_IO",
+                             "TBE_MMAP_OPEN posix_fallocate failed (insufficient disk space or I/O error)");
+        }
     }
 
     int prot = writable ? (PROT_READ | PROT_WRITE) : PROT_READ;
