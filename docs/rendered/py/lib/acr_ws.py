@@ -1924,7 +1924,7 @@ def acr_ws__ws_accept_loop(lfd: int, reaper: Pid[AcrWs__WsReaperMsg], poll_ms: i
     return acr_ws__ws_accept_loop(lfd, reaper, poll_ms)
 
 # Start a supervised green-actor WebSocket server on port (0 = ephemeral) with custom WsOpts.
-# !caps: (!io !fs-ro !actors !dyn !e)
+# !caps: (!io !fs-ro !actors !e)
 def acr_ws__acr_ws_serve_opts[R](port: int, handler: Callable[[AcrWs__WsConn], R], opts: AcrWs__WsOpts) -> AcrWs__WsServer | None:
     lp = net.acr_tcp_listen_opt(port)
     if (lp is None):
@@ -1934,8 +1934,8 @@ def acr_ws__acr_ws_serve_opts[R](port: int, handler: Callable[[AcrWs__WsConn], R
         bound_port = tail(lp)
         poll_ms = acr_ws__wsopts_accept_poll_ms(opts)
         reaper = spawn((lambda : acr_ws__ws_reaper_loop(handler, opts, self(), {})), None)
-        specs = [[sym("ws-listener"), acr_ws__ws_accept_loop, [lfd, reaper, poll_ms]]]
-        sup_pid: Pid[AcrWs__WsSupCmd] = sup.start_supervisor_opts(sym("one-for-one"), specs, 100, 60)
+        specs = [sup.acr_child_spec(sym("ws-listener"), (lambda : acr_ws__ws_accept_loop(lfd, reaper, poll_ms)))]
+        sup_pid: Pid[AcrWs__WsSupCmd] = sup.start_supervisor_typed_opts(sym("one-for-one"), specs, 100, 60)
         _ready = (
             lambda __xar_msg:
                 (
@@ -1954,7 +1954,7 @@ def acr_ws__acr_ws_serve_opts[R](port: int, handler: Callable[[AcrWs__WsConn], R
         return acr_ws__make_wsserver(lfd, bound_port, sup_pid, reaper)
 
 # Start a supervised green-actor WebSocket server on port (0 = ephemeral) with default WsOpts.
-# !caps: (!io !fs-ro !actors !dyn !e)
+# !caps: (!io !fs-ro !actors !e)
 def acr_ws__acr_ws_serve[R](port: int, handler: Callable[[AcrWs__WsConn], R]) -> AcrWs__WsServer | None:
     return acr_ws__acr_ws_serve_opts(port, handler, acr_ws__acr_ws_default_opts())
 
@@ -2889,7 +2889,7 @@ def acr_ws__wss_reaper_loop[R](cert_der: str, priv_seed: str, handler: Callable[
 # Start a supervised green-actor WSS server on port (0 = ephemeral) with custom WsOpts. The accept loop
 # only accepts raw TCP (polling every accept-poll-ms); each TLS handshake runs in its own actor, bounded
 # by read-timeout-ms (15 s when <= 0). TLS record writes use acr_tls's fixed per-record write timeout.
-# !caps: (!io !fs-ro !actors !dyn !e)
+# !caps: (!io !fs-ro !actors !e)
 def acr_ws__acr_wss_serve_opts[R](port: int, cert_der: str, priv_seed: str, handler: Callable[[AcrWs__WsConn], R], opts: AcrWs__WsOpts) -> AcrWs__WsServer | None:
     lp = net.acr_tcp_listen_opt(port)
     if (lp is None):
@@ -2899,8 +2899,8 @@ def acr_ws__acr_wss_serve_opts[R](port: int, cert_der: str, priv_seed: str, hand
         bound_port = tail(lp)
         poll_ms = acr_ws__wsopts_accept_poll_ms(opts)
         reaper = spawn((lambda : acr_ws__wss_reaper_loop(cert_der, priv_seed, handler, opts, self(), {})), None)
-        specs = [[sym("wss-listener"), acr_ws__ws_accept_loop, [lfd, reaper, poll_ms]]]
-        sup_pid: Pid[AcrWs__WsSupCmd] = sup.start_supervisor_opts(sym("one-for-one"), specs, 100, 60)
+        specs = [sup.acr_child_spec(sym("wss-listener"), (lambda : acr_ws__ws_accept_loop(lfd, reaper, poll_ms)))]
+        sup_pid: Pid[AcrWs__WsSupCmd] = sup.start_supervisor_typed_opts(sym("one-for-one"), specs, 100, 60)
         _ready = (
             lambda __xar_msg:
                 (
@@ -2919,7 +2919,7 @@ def acr_ws__acr_wss_serve_opts[R](port: int, cert_der: str, priv_seed: str, hand
         return acr_ws__make_wsserver(lfd, bound_port, sup_pid, reaper)
 
 # Start a supervised green-actor WSS server on port (0 = ephemeral) with default WsOpts.
-# !caps: (!io !fs-ro !actors !dyn !e)
+# !caps: (!io !fs-ro !actors !e)
 def acr_ws__acr_wss_serve[R](port: int, cert_der: str, priv_seed: str, handler: Callable[[AcrWs__WsConn], R]) -> AcrWs__WsServer | None:
     return acr_ws__acr_wss_serve_opts(port, cert_der, priv_seed, handler, acr_ws__acr_ws_default_opts())
 

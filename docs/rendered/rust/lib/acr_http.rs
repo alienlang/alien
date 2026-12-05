@@ -2548,25 +2548,30 @@ pub mod acr_http {
     }
 
     /// Builds supervisor specs for all listeners so shutdown covers the entire group.
-    /// The supervisor spawns each spec's actor dynamically, so the escaping accept actor needs !dyn here.
+    /// Each spec carries the listener's accept-actor thunk, so the supervisor starts it statically.
     // local
-    // !caps: (!io !actors !dyn)
-    fn http_listener_specs<E>(listeners: Vec<i64>, reaper: Pid<HttpReaperMsg>, poll_ms: i64, acc: Vec<E>) -> Vec<E> {
-        if listeners.is_none() {
-            acc
+    // !caps: (!io !actors !e)
+    fn http_listener_specs(listeners: Vec<i64>, reaper: Pid<HttpReaperMsg>, poll_ms: i64) -> Vec<Val> {
+        let result = if listeners.is_none() {
+            None
         } else {
-            let spec = if (0 == 1) {
-                sym("spec")
-            } else {
-                vec![sym("http-listener"), accept_loop_actor, vec![head(listeners), reaper, poll_ms]]
-            };
-            http_listener_specs(tail(listeners), reaper, poll_ms, cons(spec, acc))
-        }
+            cons(
+                sup::acr_child_spec(
+                    sym("http-listener"),
+                    (|| {
+                        accept_loop_actor(head(listeners), reaper, poll_ms)
+                    })
+                ),
+                http_listener_specs(tail(listeners), reaper, poll_ms)
+            )
+        };
+        debug_assert!(al_truthy(sup::childspec(sym, sym, _bange)));
+        result
     }
 
     /// Acquires all listeners before starting actors, returning nil if any bind fails.
     // local
-    // !caps: (!io !actors !dyn !e)
+    // !caps: (!io !actors !e)
     fn http_start_impl<U, V, W, X>(port: i64, handler: impl Fn(HashMap<Symbol, V>) -> HashMap<Symbol, W>, opts: Option<HashMap<Symbol, U>>, n: i64, reuseport: bool) -> Option<HashMap<Symbol, X>> {
         let lp = if al_truthy(reuseport) {
             net::acr_tcp_listen_reuseport_opt(port)
@@ -2601,8 +2606,8 @@ pub mod acr_http {
                     }),
                     None
                 );
-                let specs = http_listener_specs(accept_listeners, reaper, poll_ms, None);
-                let sup_pid = sup::start_supervisor_opts(sym("one-for-one"), specs, 100, 60);
+                let specs = http_listener_specs(accept_listeners, reaper, poll_ms);
+                let sup_pid = sup::start_supervisor_typed_opts(sym("one-for-one"), specs, 100, 60);
                 let handle = hrec(HashMap::from([
                     (sym(":lfd"), lfd),
                     (sym(":listeners"), listeners),
@@ -2632,7 +2637,7 @@ pub mod acr_http {
 
     /// Starts an exclusive HTTP server with concurrent acceptors sharing one listener by default.
     /// :reuseport t explicitly permits kernel port sharing; :acceptors sets the count (1..16).
-    // !caps: (!io !actors !dyn !e)
+    // !caps: (!io !actors !e)
     pub fn acr_http_start<U, V, W, R>(port: i64, handler: impl Fn(HashMap<Symbol, V>) -> HashMap<Symbol, W>, opts: Option<HashMap<Symbol, U>>) -> R {
         let n = opt_i64(opts, sym(":acceptors"), (if (port < 0) { 1 } else { 4 }));
         let reuseport = (
@@ -2648,13 +2653,13 @@ pub mod acr_http {
     }
 
     /// Starts a green-actor HTTP/1.1 server on port with default options, returning a server handle map.
-    // !caps: (!io !actors !dyn !e)
+    // !caps: (!io !actors !e)
     pub fn acr_http_listen<V, W, R>(port: i64, handler: impl Fn(HashMap<Symbol, V>) -> HashMap<Symbol, W>) -> R {
         acr_http_start(port, handler, HashMap::new())
     }
 
     /// Alias for acr-http-listen starting a green-actor HTTP/1.1 server on port with default options.
-    // !caps: (!io !actors !dyn !e)
+    // !caps: (!io !actors !e)
     pub fn acr_http_serve<V, W, R>(port: i64, handler: impl Fn(HashMap<Symbol, V>) -> HashMap<Symbol, W>) -> R {
         acr_http_start(port, handler, HashMap::new())
     }
@@ -3025,7 +3030,7 @@ pub mod acr_http {
 
     /// Binds, supervises and wires the server actors for acr-https-serve-opts, returning handle map or nil.
     // local
-    // !caps: (!io !fs-ro !actors !dyn !e)
+    // !caps: (!io !fs-ro !actors !e)
     fn https_start_impl<U, V, W, X>(port: i64, handler: impl Fn(HashMap<Symbol, V>) -> HashMap<Symbol, W>, cert_der: String, priv_seed: String, opts: Option<HashMap<Symbol, U>>) -> Option<HashMap<Symbol, X>> {
         let lp = net::acr_tcp_listen_opt(port);
         if lp.is_none() {
@@ -3048,8 +3053,15 @@ pub mod acr_http {
                 }),
                 None
             );
-            let specs = vec![vec![sym("https-listener"), https_accept_loop_actor, vec![lfd, cert_der, priv_seed, reaper, hs_tmo]]];
-            let sup_pid = sup::start_supervisor_opts(sym("one-for-one"), specs, 100, 60);
+            let specs = vec![
+                sup::acr_child_spec(
+                    sym("https-listener"),
+                    (|| {
+                        https_accept_loop_actor(lfd, cert_der, priv_seed, reaper, hs_tmo)
+                    })
+                )
+            ];
+            let sup_pid = sup::start_supervisor_typed_opts(sym("one-for-one"), specs, 100, 60);
             let _ready = {
                 let __xar_msg = recv_timeout(5000); // recv-match
                 match __xar_msg {
@@ -3078,7 +3090,7 @@ pub mod acr_http {
 
     /// Starts a supervised green-actor HTTPS (TLS 1.3) server on port with handler, Ed25519 cert/seed, and opts.
     /// Returned server handle works with acr-http-port and acr-http-stop.
-    // !caps: (!io !fs-ro !actors !dyn !e)
+    // !caps: (!io !fs-ro !actors !e)
     pub fn acr_https_serve_opts<U, V, W, R>(port: i64, handler: impl Fn(HashMap<Symbol, V>) -> HashMap<Symbol, W>, cert_der: String, priv_seed: String, opts: Option<HashMap<Symbol, U>>) -> R {
         let srv = if (0 == 1) {
             sym("server")
@@ -3089,7 +3101,7 @@ pub mod acr_http {
     }
 
     /// Starts a supervised green-actor HTTPS (TLS 1.3) server on port with default options.
-    // !caps: (!io !fs-ro !actors !dyn !e)
+    // !caps: (!io !fs-ro !actors !e)
     pub fn acr_https_serve<V, W, R>(port: i64, handler: impl Fn(HashMap<Symbol, V>) -> HashMap<Symbol, W>, cert_der: String, priv_seed: String) -> R {
         acr_https_serve_opts(port, handler, cert_der, priv_seed, HashMap::new())
     }
@@ -3561,7 +3573,7 @@ pub mod acr_http {
     }
 
     /// Starts a supervised HTTP/1.1 server with 1..16 listeners on the same bind address.
-    // !caps: (!io !actors !dyn !e)
+    // !caps: (!io !actors !e)
     pub fn acr_http_serve_multi<U, V, W, R>(port: i64, handler: impl Fn(HashMap<Symbol, V>) -> HashMap<Symbol, W>, n_acceptors: i64, opts: Option<HashMap<Symbol, U>>) -> R {
         let srv = if (0 == 1) {
             sym("server")
