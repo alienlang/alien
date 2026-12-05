@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 2668 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 2699 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -11905,6 +11905,76 @@ pub fn xa_mod_check_no_slash_sym(sym_2: Val, what: Val) -> Val {
     }
 }
 
+/// Lowercase name of a `(trait (Name a) ...)` declaration inside a module, rejecting a hand-written `/`.
+pub fn xa_mod_trait_decl_name(f: Val, mname: Val) -> Val {
+    let hdr = (if pairp(tail(f)) { nth(1, f) } else { None });
+    if (pairp(hdr) && symbolp(head(hdr))) {
+        xa_mod_check_no_slash_sym(head(hdr), concat("trait in module ", mname))
+    } else {
+        panic!("{}", concat("Trait error: expected (trait (Name a) (method ((x a) ...) -> R) ...) in module ", mname));
+    }
+}
+
+/// Lowercase method names a module trait declares, each a member of the module callable as `m/<method>`; a
+/// malformed method is left for the trait validator to report.
+pub fn xa_mod_trait_method_names(ms: Val, mname: Val, acc: Val) -> Val {
+    if pairp(ms).is_none() {
+        reverse(acc)
+    } else {
+        let m = head(ms);
+        let mh = (if pairp(m) { head(m) } else { None });
+        xa_mod_trait_method_names(tail(ms), mname, if (symbolp(mh) && (!mh.is_none())) {
+            cons(xa_mod_check_no_slash_sym(mh, concat("trait method in module ", mname)), acc)
+        } else {
+            acc
+        })
+    }
+}
+
+/// Registers a module trait and its methods in the module definition table, so they are qualified, exported,
+/// kept private and imported exactly as the module's functions and types are.
+pub fn xa_mod_add_trait_defs(names: Val, defmap: Val) -> Val {
+    if names.is_none() {
+        defmap
+    } else {
+        xa_mod_add_trait_defs(tail(names), xa_avl_put(head(names), true, defmap))
+    }
+}
+
+/// Maps each trait a module declares to its method names, so `(export Ord)` exports the trait's methods with it.
+pub fn xa_mod_trait_exp_map(body: Val, mname: Val, acc: Val) -> Val {
+    if body.is_none() {
+        acc
+    } else {
+        let f = head(body);
+        if (pairp(f) &&
+            symbolp(head(f)) &&
+            (string_downcase(head(f).to_string()) == "trait") &&
+            pairp(tail(f))) {
+            xa_mod_trait_exp_map(tail(body), mname, xa_avl_put(
+                xa_mod_trait_decl_name(f, mname),
+                xa_mod_trait_method_names(tail(tail(f)), mname, None),
+                acc
+            ))
+        } else {
+            xa_mod_trait_exp_map(tail(body), mname, acc)
+        }
+    }
+}
+
+/// Extends an export list with the methods of every exported trait: exporting a trait exports the interface it
+/// declares, while an unexported trait and its methods stay private to the module.
+pub fn xa_mod_add_trait_exports(exps: Val, tmap: Val, acc: Val) -> Val {
+    if exps.is_none() {
+        reverse(acc)
+    } else {
+        let e = head(exps);
+        let hit = xa_avl_get(e, tmap);
+        let nacc = (if hit.is_none() { cons(e, acc) } else { xa_rev_prepend(tail(hit), cons(e, acc)) });
+        xa_mod_add_trait_exports(tail(exps), tmap, nacc)
+    }
+}
+
 /// Registers generated `<struct>-<field>` and `<struct>-with-<field>` names in a module's definition table, stopping
 /// at an improper tail so the field validator (not a car of a non-pair) reports a malformed field list.
 pub fn xa_mod_add_struct_defs(nstr: Val, fields: Val, defmap: Val) -> Val {
@@ -12268,6 +12338,8 @@ pub fn xa_mod_scan_body(body: Val, mname: Val, exps: Val, defmap: Val, typmap: V
                     let _bchk = xa_mod_chk_type_name(tname, mname);
                     xa_mod_scan_body(tail(body), mname, exps, xa_avl_put(tname, true, defmap), xa_avl_put(tname, nth(1, hinfo), typmap), adtset, field_decls, mod_exptyps)
                 }
+            } else if (hn == "trait") {
+                xa_mod_scan_body(tail(body), mname, exps, xa_mod_add_trait_defs(cons(xa_mod_trait_decl_name(f, mname), xa_mod_trait_method_names(tail(tail(f)), mname, None)), defmap), typmap, adtset, field_decls, mod_exptyps)
             } else {
                 xa_mod_scan_body(tail(body), mname, exps, defmap, typmap, adtset, field_decls, mod_exptyps)
             }
@@ -12329,7 +12401,7 @@ pub fn xa_mod_collect_loop(forms: Val, modmap: Val, topdefs: Val, toptypes: Val,
                     } else {
                         let pretyps = xa_mod_prescan_types(tail(tail(f)), None);
                         let sc = xa_mod_scan_body(tail(tail(f)), mname, None, None, pretyps, None, global_decls, mod_exptyps);
-                        let exps = nth(0, sc);
+                        let exps = xa_mod_add_trait_exports(nth(0, sc), xa_mod_trait_exp_map(tail(tail(f)), mname, None), None);
                         let defmap = nth(1, sc);
                         let typmap = nth(2, sc);
                         let adtset = nth(3, sc);
@@ -14892,6 +14964,47 @@ pub fn xa_mod_env_with_tpset(env: Val, tpset: Val) -> Val {
     ]
 }
 
+/// Resolves the trait names of one `(a Ord ...)` constrained type parameter of a `def` header in the module's
+/// scope, so a generic constrained by a module trait names the one canonical trait `m/Ord`.
+pub fn xa_mod_rw_hdr_tnames(ts: Val, env: Val, acc: Val) -> Val {
+    if ts.is_none() {
+        reverse(acc)
+    } else if (!pairp(ts)) {
+        xa_rev_prepend(acc, ts)
+    } else {
+        xa_mod_rw_hdr_tnames(tail(ts), env, cons((if symbolp(head(ts)) { xa_mod_rw_sym(head(ts), None, None, env) } else { head(ts) }), acc))
+    }
+}
+
+/// Resolves the trait constraints of one header type parameter, leaving a plain or malformed one untouched.
+pub fn xa_mod_rw_hdr_tcon(p: Val, env: Val) -> Val {
+    if (pairp(p) && al_truthy(xa_proper_list_p(p)) && symbolp(head(p)) && pairp(tail(p))) {
+        cons(head(p), xa_mod_rw_hdr_tnames(tail(p), env, None))
+    } else {
+        p
+    }
+}
+
+/// Resolves every trait constraint of a `(f (a Ord) !e)` generic header; a plain `f` header has none.
+pub fn xa_mod_rw_hdr_tcons(ps: Val, env: Val, acc: Val) -> Val {
+    if ps.is_none() {
+        reverse(acc)
+    } else if (!pairp(ps)) {
+        xa_rev_prepend(acc, ps)
+    } else {
+        xa_mod_rw_hdr_tcons(tail(ps), env, cons(xa_mod_rw_hdr_tcon(head(ps), env), acc))
+    }
+}
+
+/// Resolves the trait constraints of a definition header before it is qualified.
+pub fn xa_mod_rw_def_hdr_cons(hdr: Val, env: Val) -> Val {
+    if (pairp(hdr) && al_truthy(xa_proper_list_p(hdr)) && symbolp(head(hdr))) {
+        cons(head(hdr), xa_mod_rw_hdr_tcons(tail(hdr), env, None))
+    } else {
+        hdr
+    }
+}
+
 /// Rewrites a `def`/`defun` form: qualifies its name, marks non-exported module defs `defun-local`, and
 /// qualifies signature/body.
 pub fn xa_mod_rw_def_form(f: Val, env: Val) -> Val {
@@ -14901,7 +15014,7 @@ pub fn xa_mod_rw_def_form(f: Val, env: Val) -> Val {
     let isgen = pairp(hdr);
     let hinfo = (if al_truthy(isgen) { xa_parse_fn_hdr(hdr, "Function error") } else { None });
     let lowfn = (if al_truthy(isgen) { nth(0, hinfo) } else { string_downcase(hdr.to_string()) });
-    let nhdr = xa_mod_rw_top_hdr(hdr, curmod);
+    let nhdr = xa_mod_rw_top_hdr(xa_mod_rw_def_hdr_cons(hdr, env), curmod);
     let env1 = if al_truthy(isgen) {
         xa_mod_env_with_tpset(env, xa_str_list_to_avl(nth(2, hinfo), None))
     } else {
@@ -15037,6 +15150,211 @@ pub fn xa_mod_rw_defmacro_form(f: Val, env: Val) -> Val {
     }
 }
 
+/// Qualifies the name a `trait` declaration binds inside a module (`Ord` -> `m/Ord`). A declared name is a
+/// binder, never a reference, so a `/` written by hand is rejected with the trait pass's own diagnostic: a
+/// qualified binder would otherwise claim a name another module owns.
+pub fn xa_mod_rw_trait_name(s: Val, curmod: Val) -> Val {
+    let nm = string_downcase(s.to_string());
+    if (string_find(nm, "/", 0) >= 0) {
+        panic!("{}", concat("Trait error: invalid trait name ", nm));
+    } else if curmod.is_none() {
+        string_to_symbol(nm)
+    } else {
+        string_to_symbol(concat(curmod, concat("/", nm)))
+    }
+}
+
+/// Qualifies a method name a `trait` or `impl` block declares inside a module (`cmp` -> `m/cmp`). An impl of
+/// another module's trait defines its methods under the module writing it, which is what keeps each impl body
+/// with the privacy of its own module; a `/` written by hand is rejected as in a trait declaration.
+pub fn xa_mod_rw_method_name(s: Val, curmod: Val, tdisp: Val) -> Val {
+    let nm = string_downcase(s.to_string());
+    if (string_find(nm, "/", 0) >= 0) {
+        panic!("{}", concat("Trait error: invalid method name ", concat(nm, concat(" in trait ", tdisp))));
+    } else if curmod.is_none() {
+        string_to_symbol(nm)
+    } else {
+        string_to_symbol(concat(curmod, concat("/", nm)))
+    }
+}
+
+/// Collects the type-parameter names of a `(Name a)` trait header into a lexical set, so the trait's own type
+/// parameter stays unqualified in every method signature.
+pub fn xa_mod_tp_set(ps: Val, acc: Val) -> Val {
+    if pairp(ps).is_none() {
+        acc
+    } else {
+        xa_mod_tp_set(tail(ps), if symbolp(head(ps)) {
+            xa_avl_put(string_downcase(head(ps).to_string()), true, acc)
+        } else {
+            acc
+        })
+    }
+}
+
+/// Qualifies the `requires` / `ensures` / `decreases` clauses that may follow a trait method's signature (no body
+/// follows them, so unlike a function's contracts every remaining clause is one).
+pub fn xa_mod_rw_trait_ctrs(cs: Val, lex: Val, env: Val, acc: Val) -> Val {
+    if pairp(cs).is_none() {
+        reverse(acc)
+    } else {
+        let c = head(cs);
+        if (pairp(c) && symbolp(head(c)) && al_truthy(xa_proper_list_p(c))) {
+            let elex = if (string_downcase(head(c).to_string()) == "ensures") {
+                xa_avl_put("result", true, lex)
+            } else {
+                lex
+            };
+            xa_mod_rw_trait_ctrs(tail(cs), lex, env, cons(cons(head(c), xa_mod_rw_exprs(tail(c), elex, env)), acc))
+        } else {
+            xa_mod_rw_trait_ctrs(tail(cs), lex, env, cons(c, acc))
+        }
+    }
+}
+
+/// Qualifies the `-> R [!eff] [contracts ...]` tail of one trait method signature, leaving a malformed tail for
+/// the trait validator to report.
+pub fn xa_mod_rw_trait_msig(rest: Val, lex: Val, env: Val) -> Val {
+    if (
+        pairp(rest) &&
+        (symbolp(head(rest)) && ((head(rest).to_string() == "->") && pairp(tail(rest))))
+    ).is_none() {
+        rest
+    } else {
+        let nret = xa_mod_rw_type(nth(1, rest), xa_nth_safe(11, env), env);
+        let tail_2 = tail(tail(rest));
+        let has = (if pairp(tail_2) { xa_tr_cap_spec_p(head(tail_2)) } else { None });
+        let ctrs = xa_mod_rw_trait_ctrs((if al_truthy(has) { tail(tail_2) } else { tail_2 }), lex, env, None);
+        let wcap = (if al_truthy(has) { cons(head(tail_2), ctrs) } else { ctrs });
+        cons(head(rest), cons(nret, wcap))
+    }
+}
+
+/// Qualifies one `(m ((x a) ...) -> R ...)` trait method declaration: its name becomes a member of the enclosing
+/// module and every type and contract expression is resolved in the module's scope.
+pub fn xa_mod_rw_trait_method(m: Val, curmod: Val, tpset: Val, env: Val, tdisp: Val) -> Val {
+    if (if pairp(m) {
+        if symbolp(head(m)) {
+            if (!head(m).is_none()) {
+                (if al_truthy(xa_proper_list_p(m)) { pairp(tail(m)) } else { None })
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }).is_none() {
+        m
+    } else {
+        let nm = xa_mod_rw_method_name(head(m), curmod, tdisp);
+        let env1 = xa_mod_env_with_tpset(env, tpset);
+        let pr = xa_mod_rw_params(nth(1, m), None, env1);
+        let nsig = xa_mod_rw_trait_msig(tail(tail(m)), nth(1, pr), env1);
+        cons(nm, cons(nth(0, pr), nsig))
+    }
+}
+
+/// Qualifies every method declaration of one trait.
+pub fn xa_mod_rw_trait_methods(ms: Val, curmod: Val, tpset: Val, env: Val, tdisp: Val, acc: Val) -> Val {
+    if pairp(ms).is_none() {
+        reverse(acc)
+    } else {
+        xa_mod_rw_trait_methods(tail(ms), curmod, tpset, env, tdisp, cons(xa_mod_rw_trait_method(head(ms), curmod, tpset, env, tdisp), acc))
+    }
+}
+
+/// Qualifies a `(trait (Name a) ...)` declaration written inside `(module m ...)`: the trait becomes `m/Name` and
+/// each method `m/<method>`, the names an importer of `m` reaches them by, so a trait is exported, kept private
+/// and aliased exactly as a struct or a function of the same module is.
+pub fn xa_mod_rw_trait_form(f: Val, env: Val) -> Val {
+    let curmod = nth(0, env);
+    let hdr = (if pairp(tail(f)) { nth(1, f) } else { None });
+    let _sh = if (al_truthy(xa_proper_list_p(f)) &&
+            pairp(hdr) &&
+            al_truthy(xa_proper_list_p(hdr)) &&
+            symbolp(head(hdr))) {
+        true
+    } else {
+        panic!("{}", "Trait error: expected (trait (Name a) (method ((x a) ...) -> R) ...)")
+    };
+    let tdisp = string_downcase(head(hdr).to_string());
+    let nname = xa_mod_rw_trait_name(head(hdr), curmod);
+    let tpset = xa_mod_tp_set(tail(hdr), None);
+    let nms = xa_mod_rw_trait_methods(tail(tail(f)), curmod, tpset, env, tdisp, None);
+    cons(head(f), cons(cons(nname, tail(hdr)), nms))
+}
+
+/// Qualifies one `(def method ((x T) ...) -> R body)` of an impl block: the method name is qualified by the
+/// module writing the impl, and its signature, contracts and body are resolved in that module's scope.
+pub fn xa_mod_rw_impl_method(d: Val, curmod: Val, env: Val, tdisp: Val) -> Val {
+    if (if pairp(d) {
+        if symbolp(head(d)) {
+            if al_truthy(xa_proper_list_p(d)) {
+                if al_truthy(xa_str_in(string_downcase(head(d).to_string()), "def", "defun")) {
+                    (pairp(tail(d)) && (symbolp(nth(1, d)) && ((!(nth(1, d)).is_none()) && pairp(tail(tail(d))))))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }).is_none() {
+        d
+    } else {
+        let nm = xa_mod_rw_method_name(nth(1, d), curmod, tdisp);
+        let pr = xa_mod_rw_params(nth(2, d), None, env);
+        let lex = nth(1, pr);
+        let sig = xa_split_defun_sig(tail(tail(tail(d))));
+        let hasret = nth(0, sig);
+        let nret = (if al_truthy(hasret) { xa_mod_rw_ret_sig(nth(1, sig), lex, env) } else { None });
+        let hascap = nth(2, sig);
+        let nbody = xa_mod_rw_contracts_body(nth(4, sig), lex, env, None);
+        let withcap = (if al_truthy(hascap) { cons(nth(3, sig), nbody) } else { nbody });
+        let nrest = (if al_truthy(hasret) { cons(sym("->"), cons(nret, withcap)) } else { withcap });
+        cons(head(d), cons(nm, cons(nth(0, pr), nrest)))
+    }
+}
+
+/// Qualifies every method of one impl block.
+pub fn xa_mod_rw_impl_methods(ds: Val, curmod: Val, env: Val, tdisp: Val, acc: Val) -> Val {
+    if pairp(ds).is_none() {
+        reverse(acc)
+    } else {
+        xa_mod_rw_impl_methods(tail(ds), curmod, env, tdisp, cons(xa_mod_rw_impl_method(head(ds), curmod, env, tdisp), acc))
+    }
+}
+
+/// Qualifies an `(impl (Trait Type) ...)` declaration: the trait name resolves through the module's own
+/// declarations and imports to the one canonical identity `m/Trait` (rejecting a trait module `m` keeps private),
+/// and the target type through the same type scope every signature uses, so one `(trait, type)` pair names one
+/// impl across the whole program wherever either side was declared.
+pub fn xa_mod_rw_impl_form(f: Val, env: Val) -> Val {
+    let curmod = nth(0, env);
+    let hdr = (if pairp(tail(f)) { nth(1, f) } else { None });
+    let _sh = if (al_truthy(xa_proper_list_p(f)) &&
+            pairp(hdr) &&
+            al_truthy(xa_proper_list_p(hdr)) &&
+            symbolp(head(hdr)) &&
+            pairp(tail(hdr)) &&
+            tail(tail(hdr)).is_none()) {
+        true
+    } else {
+        panic!("{}", "Impl error: expected (impl (Trait Type) (def method ((x T) ...) -> R body) ...)")
+    };
+    let tdisp = string_downcase(head(hdr).to_string());
+    let ntr = xa_mod_rw_sym(head(hdr), None, None, env);
+    let nty = xa_mod_rw_type(nth(1, hdr), None, env);
+    let nds = xa_mod_rw_impl_methods(tail(tail(f)), curmod, env, tdisp, None);
+    cons(head(f), cons(vec![ntr, nty], nds))
+}
+
 /// Explicit-stack Pass 2 of module expansion: flattens `module` bodies, processes `import`s, emits helper
 /// copies, and qualifies forms.
 pub fn xa_mod_rw_top_list(global_decls: Val, partial: Val, forms: Val, env: Val, stk: Val, acc: Val) -> Val {
@@ -15105,12 +15423,10 @@ pub fn xa_mod_rw_top_list(global_decls: Val, partial: Val, forms: Val, env: Val,
                 } else {
                     cons(cp, cons(xa_mod_rw_def_form(f, env), acc))
                 })
-            } else if ((hn == "trait") || (hn == "impl")) {
-                if curmod.is_none() {
-                    xa_mod_rw_top_list(global_decls, partial, tail(forms), env, stk, cons(f, acc))
-                } else {
-                    panic!("{}", "Trait error: trait and impl declarations must appear outside (module ...)");
-                }
+            } else if (hn == "trait") {
+                xa_mod_rw_top_list(global_decls, partial, tail(forms), env, stk, cons(xa_mod_rw_trait_form(f, env), acc))
+            } else if (hn == "impl") {
+                xa_mod_rw_top_list(global_decls, partial, tail(forms), env, stk, cons(xa_mod_rw_impl_form(f, env), acc))
             } else if (hn == "defmacro") {
                 xa_mod_rw_top_list(global_decls, partial, tail(forms), env, stk, cons(xa_mod_rw_defmacro_form(f, env), acc))
             } else if ((hn == "struct") || (hn == "defstruct")) {
@@ -16397,6 +16713,54 @@ pub fn xa_mod_xam_mangled_p(nm: Val) -> Val {
     }
 }
 
+/// Owning module of a definition the enforcement pass walks: the module prefix of a `mod/name` definition, or,
+/// for an impl helper the trait lowering generated under the shared global naming contract, the module whose
+/// `(impl ...)` wrote it, recorded by Pass B under `__xat_own:<helper>`.
+pub fn xa_mod_own_of_def(lowfn: Val, hassl: Val, privmap: Val) -> Val {
+    if al_truthy(hassl) {
+        xa_mod_priv_of_fn(lowfn)
+    } else {
+        let hit = if al_truthy(xa_tr_impl_helper_p(lowfn)) {
+            xa_avl_get(concat("__xat_own:", lowfn), privmap)
+        } else {
+            None
+        };
+        if hit.is_none() {
+            None
+        } else {
+            tail(hit)
+        }
+    }
+}
+
+/// Tests whether a name is one of the `__xat_impl_` helpers the trait lowering owns.
+pub fn xa_tr_impl_helper_p(nm: Val) -> Val {
+    (
+        stringp(nm) &&
+        (
+            (nm.len() >= 11) &&
+            ((&nm[0..11] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "__xat_impl_")
+        )
+    )
+}
+
+/// Module that wrote one surface `(trait ...)` or `(impl ...)` block, read from the names module flattening
+/// qualified: a trait declares itself under its module, and an impl defines its methods under the module that
+/// wrote it, whichever module declared the trait. A top-level declaration is owned by no module.
+pub fn xa_mod_decl_own(f: Val) -> Val {
+    let hn = string_downcase(head(f).to_string());
+    if (hn == "trait") {
+        let hdr = (if pairp(tail(f)) { nth(1, f) } else { None });
+        if (pairp(hdr) && symbolp(head(hdr))) {
+            xa_tr_name_mod(string_downcase(head(hdr).to_string()))
+        } else {
+            None
+        }
+    } else {
+        xa_tr_impl_owner(f)
+    }
+}
+
 /// Post-expansion module security pass stripping `__xa_mod_*` wrappers, enforcing privacy, and verifying
 /// authorized `/` defs (`chk-types-p` enables type-annotation privacy checks before type-alias expansion).
 pub fn xa_mod_enforce_loop(forms: Val, privmap: Val, hasauth: Val, authcounts: Val, chk_types_p: Val, acc: Val) -> Val {
@@ -16432,7 +16796,7 @@ pub fn xa_mod_enforce_loop(forms: Val, privmap: Val, hasauth: Val, authcounts: V
                     } else {
                         true
                     };
-                    let ownmod = (if al_truthy(hassl) { xa_mod_priv_of_fn(lowfn) } else { None });
+                    let ownmod = xa_mod_own_of_def(lowfn, hassl, privmap);
                     let _ok = xa_mod_chk_defun_priv_in_ex(f, privmap, ownmod, chk_types_p);
                     let nf = if (((hn == "defun") || (hn == "def")) && (!(xa_sb_has_p(lowfn, privmap)).is_none())) {
                         cons(sym("defun-local"), tail(f))
@@ -16490,6 +16854,9 @@ pub fn xa_mod_enforce_loop(forms: Val, privmap: Val, hasauth: Val, authcounts: V
                 }
             } else if (hn == "export") {
                 let _ok = xa_mod_chk_export_priv(tail(f), privmap);
+                xa_mod_enforce_loop(tail(forms), privmap, hasauth, authcounts, chk_types_p, cons(f, acc))
+            } else if ((hn == "trait") || (hn == "impl")) {
+                let _ok = xa_mod_chk_priv_loop_ex(vec![f], privmap, xa_mod_decl_own(f), chk_types_p);
                 xa_mod_enforce_loop(tail(forms), privmap, hasauth, authcounts, chk_types_p, cons(f, acc))
             } else if ((hn == "__xa_struct_meta") || (hn == "__xa_data_meta")) {
                 if (al_truthy(hasauth) && pairp(tail(f)) && stringp(nth(1, f))) {
@@ -17671,9 +18038,53 @@ pub fn xa_tr_zenc(s: Val) -> Val {
     xa_tr_zenc_loop(low, 0, low.len(), "")
 }
 
-/// Builds the impl helper name `__xat_impl_<trait>_<type>_<method>` of the shared naming contract.
+/// Base name of a possibly module-qualified lowercase name: everything after the last `/`, the name itself when
+/// it carries no module prefix.
+pub fn xa_tr_base_name(nm: Val) -> Val {
+    let sl = xa_mod_last_slash(nm, 0, -1);
+    if (sl < 0) {
+        nm
+    } else {
+        (&nm[(sl + 1)..nm.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+    }
+}
+
+/// Module a qualified lowercase name belongs to, or nil for an unqualified one.
+pub fn xa_tr_name_mod(nm: Val) -> Val {
+    let sl = xa_mod_last_slash(nm, 0, -1);
+    if (sl <= 0) {
+        None
+    } else {
+        (&nm[0..sl] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+    }
+}
+
+/// Tests whether a declared trait or trait-method name is a plain name, or the `mod/name` form module flattening
+/// gives a declaration written inside `(module ...)`: one `/`, a valid module name before it and a non-empty base
+/// name after it. User source can spell neither (`xa-mod-rw-mem-name` rejects a `/` in a declared name), so this
+/// keeps a forged qualified name out of the trait table.
+pub fn xa_tr_qual_name_ok_p(nm: Val) -> Val {
+    let sl = xa_mod_last_slash(nm, 0, -1);
+    if (nm.len() == 0) {
+        None
+    } else if (sl < 0) {
+        true
+    } else if ((sl == 0) || (sl == (nm.len() - 1))) {
+        None
+    } else if (string_find((&nm[0..sl] /* approximate: byte-string sub, panics off a UTF-8 boundary */), "/", 0) >= 0) {
+        None
+    } else {
+        xa_mod_valid_name_p((&nm[0..sl] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
+    }
+}
+
+/// Builds the impl helper name `__xat_impl_<trait>_<type>_<method>` of the shared naming contract. The method
+/// component is the trait's own base name: a trait declared inside `(module m ...)` names its methods `m/cmp`
+/// and an impl written inside another module defines them under its own prefix, while both describe the one
+/// method `cmp` of the one trait `m/Ord`, whose qualified name already keeps the helper apart from every other
+/// trait's.
 pub fn xa_tr_impl_name(tr: Val, ty: Val, m: Val) -> Val {
-    concat("__xat_impl_", concat(xa_tr_zenc(tr), concat("_", concat(xa_tr_zenc(ty), concat("_", xa_tr_zenc(m))))))
+    concat("__xat_impl_", concat(xa_tr_zenc(tr), concat("_", concat(xa_tr_zenc(ty), concat("_", xa_tr_zenc(xa_tr_base_name(m)))))))
 }
 
 /// Appends one `_<type>` component per concrete type argument of a monomorphized instance.
@@ -18129,7 +18540,9 @@ pub fn xa_tr_parse_method(m: Val, tdisp: Val, tp: Val) -> Val {
     };
     let mdisp = head(m).to_string();
     let mlow = string_downcase(mdisp);
-    let _nm = (if ((mdisp.len() == 0) || (string_find(mdisp, "/", 0) >= 0) || al_truthy(xa_sym_bang_p(head(m)))) { panic!("{}", concat("Trait error: invalid method name ", concat(mdisp, concat(" in trait ", tdisp)))) } else { (if al_truthy(xa_tr_reserved_name_p(mlow)) { panic!("{}", concat("Trait error: forbidden internal compiler name ", concat(mlow, ": the __xat_ prefix is reserved for trait lowering"))) } else { (if al_truthy(xa_tr_builtin_name_p(mlow)) { panic!("{}", concat("Trait error: method ", concat(mdisp, concat(" of trait ", concat(tdisp, " may not take the name of a builtin, special form or keyword"))))) } else { true }) }) });
+    let _nm = (if ((mdisp.len() == 0) ||
+        xa_tr_qual_name_ok_p(mlow).is_none() ||
+        al_truthy(xa_sym_bang_p(head(m)))) { panic!("{}", concat("Trait error: invalid method name ", concat(mdisp, concat(" in trait ", tdisp)))) } else { (if al_truthy(xa_tr_reserved_name_p(mlow)) { panic!("{}", concat("Trait error: forbidden internal compiler name ", concat(mlow, ": the __xat_ prefix is reserved for trait lowering"))) } else { (if al_truthy(xa_tr_builtin_name_p(xa_tr_base_name(mlow))) { panic!("{}", concat("Trait error: method ", concat(mdisp, concat(" of trait ", concat(tdisp, " may not take the name of a builtin, special form or keyword"))))) } else { true }) }) });
     let ps = nth(1, m);
     let rest = tail(tail(m));
     let _ret = if (pairp(rest) && symbolp(head(rest)) && (head(rest).to_string() == "->") && pairp(tail(rest))) {
@@ -18191,6 +18604,19 @@ pub fn xa_tr_add_methods(recs: Val, tlow: Val, ctx: Val) -> Val {
     }
 }
 
+/// Fails closed when a trait method is not owned by the trait's own module: module flattening qualifies every
+/// method of a trait declared inside `(module m ...)` with that module, so a record naming another module (or a
+/// qualified method on an unqualified trait) could only come from a forged lowered form.
+pub fn xa_tr_chk_method_mods(recs: Val, tmod: Val, tdisp: Val) -> Val {
+    if recs.is_none() {
+        true
+    } else if (xa_tr_name_mod(nth(0, head(recs))) == tmod) {
+        xa_tr_chk_method_mods(tail(recs), tmod, tdisp)
+    } else {
+        panic!("{}", concat("Trait error: method ", concat(nth(1, head(recs)), concat(" of trait ", concat(tdisp, " is not owned by the module declaring the trait")))));
+    }
+}
+
 /// Validates one `(trait (Name a) (method ...) ...)` declaration into the shared trait table.
 pub fn xa_tr_add_trait(f: Val, ctx: Val) -> Val {
     let hdr = (if pairp(tail(f)) { nth(1, f) } else { None });
@@ -18222,7 +18648,7 @@ pub fn xa_tr_add_trait(f: Val, ctx: Val) -> Val {
     } else {
         true
     };
-    let _nmok = if (al_truthy(xa_builtin_type_name_p(low)) || (string_find(disp, "/", 0) >= 0)) {
+    let _nmok = if (al_truthy(xa_builtin_type_name_p(xa_tr_base_name(low))) || xa_tr_qual_name_ok_p(low).is_none()) {
         panic!("{}", concat("Trait error: invalid trait name ", disp))
     } else {
         true
@@ -18239,6 +18665,7 @@ pub fn xa_tr_add_trait(f: Val, ctx: Val) -> Val {
         panic!("{}", concat("Trait error: trait ", concat(disp, " declares no methods")))
     };
     let recs = xa_tr_exp_recs(xa_tr_parse_methods(ms, disp, tp, ctx, None, None), tp, ctx, None);
+    let _mm = xa_tr_chk_method_mods(recs, xa_tr_name_mod(low), disp);
     let ctx1 = xa_avl_put(concat("t:", low), vec![disp, tp, recs], ctx);
     xa_tr_add_methods(recs, low, ctx1)
 }
@@ -18354,6 +18781,8 @@ pub fn xa_tr_find_method(recs: Val, mlow: Val) -> Val {
         None
     } else if (nth(0, head(recs)) == mlow) {
         head(recs)
+    } else if (xa_tr_base_name(nth(0, head(recs))) == xa_tr_base_name(mlow)) {
+        head(recs)
     } else {
         xa_tr_find_method(tail(recs), mlow)
     }
@@ -18397,9 +18826,10 @@ pub fn xa_tr_lower_method(d: Val, trec: Val, tlow: Val, tdisp: Val, tylow: Val, 
         panic!("{}", concat("Impl error: expected (def method ((x T) ...) -> R body) in impl of trait ", concat(tdisp, concat(" for ", tydisp))))
     };
     let mdisp = (nth(1, d)).to_string();
-    let mlow = string_downcase(mdisp);
+    let mlow0 = string_downcase(mdisp);
     let tp = nth(1, trec);
-    let mrec = xa_tr_find_method(nth(2, trec), mlow);
+    let mrec = xa_tr_find_method(nth(2, trec), mlow0);
+    let mlow = (if mrec.is_none() { mlow0 } else { nth(0, mrec) });
     let _known = if mrec.is_none() {
         panic!("{}", concat("Impl error: trait ", concat(tdisp, concat(" has no method ", mdisp))))
     } else {
@@ -18819,6 +19249,39 @@ pub fn xa_tr_ifm_needs_p(ifm: Val) -> Val {
     }
 }
 
+/// Module a surface `(impl ...)` block was written in: the prefix module flattening gave its method definitions,
+/// or nil for an impl written at the top level. The lowered helpers of a module's impl keep that module's
+/// privacy, so its methods may call the module's own private helpers exactly as its functions do.
+pub fn xa_tr_impl_owner(f: Val) -> Val {
+    if (pairp(f) && (pairp(tail(f)) && pairp(tail(tail(f))))).is_none() {
+        None
+    } else {
+        let d = nth(2, f);
+        let nm = if (pairp(d) && pairp(tail(d)) && symbolp(nth(1, d))) {
+            string_downcase((nth(1, d)).to_string())
+        } else {
+            None
+        };
+        if nm.is_none() {
+            None
+        } else {
+            xa_tr_name_mod(nm)
+        }
+    }
+}
+
+/// Records the module that wrote one impl against each helper its methods lowered to, under the `io:` keys
+/// `xa-tr-own-privs` reads back. The helpers carry the shared global naming contract, so their own names cannot
+/// say which module's private helpers their bodies may call.
+pub fn xa_tr_note_owners(ds: Val, owner: Val, ctx: Val) -> Val {
+    if ds.is_none() {
+        ctx
+    } else {
+        let nm = xa_tr_def_name(head(ds));
+        xa_tr_note_owners(tail(ds), owner, (if nm.is_none() { ctx } else { xa_avl_put(concat("io:", nm), owner, ctx) }))
+    }
+}
+
 /// Rewrites the program, dropping trait declarations and replacing each impl with its lowered methods.
 pub fn xa_tr_lower_loop(forms: Val, ctx: Val, acc: Val) -> Val {
     if forms.is_none() {
@@ -18831,7 +19294,9 @@ pub fn xa_tr_lower_loop(forms: Val, ctx: Val, acc: Val) -> Val {
                 xa_tr_lower_loop(tail(forms), ctx, acc)
             } else if (hn == "impl") {
                 let r = xa_tr_lower_impl(f, ctx);
-                xa_tr_lower_loop(tail(forms), tail(r), xa_append_fast(reverse(head(r)), acc))
+                let own = xa_tr_impl_owner(f);
+                let ctx1 = (if own.is_none() { tail(r) } else { xa_tr_note_owners(head(r), own, tail(r)) });
+                xa_tr_lower_loop(tail(forms), ctx1, xa_append_fast(reverse(head(r)), acc))
             } else {
                 xa_tr_lower_loop(tail(forms), ctx, cons(f, acc))
             }
@@ -18916,7 +19381,7 @@ pub fn xa_tr_impl_meta_methods(ds: Val, tlow: Val, tylow: Val, acc: Val) -> Val 
                 pairp(tail(d)) &&
                 symbolp(nth(1, d)) &&
                 al_truthy(xa_str_in(string_downcase(head(d).to_string()), "def", "defun"))) {
-            string_downcase((nth(1, d)).to_string())
+            xa_tr_base_name(string_downcase((nth(1, d)).to_string()))
         } else {
             None
         };
@@ -20593,9 +21058,9 @@ pub fn xa_tr_chk_collisions(ks: Val, ctx: Val) -> Val {
         ((&head(ks)[0..2] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "m:")) {
         let nm = (&head(ks)[2..head(ks).len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
         let tlow = tail(xa_avl_get(head(ks), ctx));
-        if ((string_find(nm, "/", 0) >= 0) ||
+        if (xa_tr_qual_name_ok_p(nm).is_none() ||
             al_truthy(xa_tr_reserved_name_p(nm)) ||
-            al_truthy(xa_tr_builtin_name_p(nm))) {
+            al_truthy(xa_tr_builtin_name_p(xa_tr_base_name(nm)))) {
             panic!("{}", concat("Trait error: invalid method name ", concat(nm, concat(" in trait ", tlow))));
         } else if (al_truthy(xa_sb_has_p(concat("f:", nm), ctx)) ||
             al_truthy(xa_sb_has_p(concat("g:", nm), ctx)) ||
@@ -20873,36 +21338,72 @@ pub fn xa_tr_auth_priv(names: Val, pm: Val) -> Val {
     }
 }
 
-/// Rewrites the first module privacy record with the generated names authorized.
-pub fn xa_tr_auth_mod_loop(forms: Val, names: Val, done: Val, acc: Val) -> Val {
+/// Carries the owning module of every impl helper Pass A lowered into the module privacy map, under the
+/// `__xat_own:<helper>` keys the enforcement pass reads. A key of that shape names no symbol a program can
+/// reference, so it extends the map without changing what it says about any name.
+pub fn xa_tr_own_privs(owners: Val, pm: Val) -> Val {
+    if owners.is_none() {
+        pm
+    } else {
+        xa_tr_own_privs(tail(owners), xa_avl_put(concat("__xat_own:", head(head(owners))), tail(head(owners)), pm))
+    }
+}
+
+/// Rewrites the first module privacy record with the generated names authorized and every module impl helper's
+/// owning module recorded.
+pub fn xa_tr_auth_mod_loop(forms: Val, names: Val, owners: Val, done: Val, acc: Val) -> Val {
     if forms.is_none() {
         reverse(acc)
     } else {
         let f = head(forms);
         if (done.is_none() && pairp(f) && (head(f) == sym("__xa_mod_priv_meta")) && pairp(tail(f))) {
-            xa_tr_auth_mod_loop(tail(forms), names, true, cons(
+            xa_tr_auth_mod_loop(tail(forms), names, owners, true, cons(
                 vec![
                     sym("__xa_mod_priv_meta"),
-                    xa_tr_auth_priv(names, nth(1, f)),
+                    xa_tr_auth_priv(names, xa_tr_own_privs(owners, nth(1, f))),
                     xa_tr_auth_counts(names, xa_nth_safe(2, f))
                 ],
                 acc
             ))
         } else {
-            xa_tr_auth_mod_loop(tail(forms), names, done, cons(f, acc))
+            xa_tr_auth_mod_loop(tail(forms), names, owners, done, cons(f, acc))
         }
     }
 }
 
 /// Module flattening authorizes every `mod/name` definition it emits, and the enforcement pass rejects any other
 /// one as forged. A constrained generic declared inside a `(module ...)` is specialized under its qualified
-/// name, so the generated names are authorized here, keeping each owned by its module for privacy.
-pub fn xa_tr_auth_mod(forms: Val) -> Val {
+/// name, so the generated names are authorized here, keeping each owned by its module for privacy; the impl
+/// helpers of a module's `(impl ...)` keep that module's privacy through their recorded owner.
+pub fn xa_tr_auth_mod(forms: Val, ctx: Val) -> Val {
     let names = xa_tr_gen_qual_names(forms, None);
-    if names.is_none() {
+    let owners = xa_tr_own_ks(xa_avl_keys_stk(vec![ctx], None), ctx, None);
+    if (names.is_none() && owners.is_none()) {
         forms
     } else {
-        xa_tr_auth_mod_loop(forms, names, None, None)
+        xa_tr_auth_mod_loop(forms, names, owners, None, None)
+    }
+}
+
+/// The impl helpers a module's impl lowered to, each paired with the module that wrote it, read back from the
+/// `io:` keys of the trait table.
+pub fn xa_tr_own_ks(ks: Val, ctx: Val, acc: Val) -> Val {
+    if ks.is_none() {
+        reverse(acc)
+    } else {
+        let k = head(ks);
+        xa_tr_own_ks(tail(ks), ctx, if ((k.len() > 3) &&
+                ((&k[0..3] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "io:")) {
+            cons(
+                cons(
+                    (&k[3..k.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
+                    tail(xa_avl_get(k, ctx))
+                ),
+                acc
+            )
+        } else {
+            acc
+        })
     }
 }
 
@@ -20913,7 +21414,7 @@ pub fn xa_tr_pass_b(forms: Val, ctx0: Val) -> Val {
     let _col = xa_tr_chk_collisions(xa_avl_keys_stk(vec![ctx], None), ctx);
     let r = xa_tr_rw_top(forms, ctx, vec![None, None, 0], None);
     let d = xa_tr_drain(nth(1, r), ctx, None);
-    xa_tr_auth_mod(xa_append_fast(nth(0, r), head(d)))
+    xa_tr_auth_mod(xa_append_fast(nth(0, r), head(d)), ctx)
 }
 
 /// Seeds the macro table with a sibling module's `__xa_struct_meta` declaration for separate `.xao` compilation.

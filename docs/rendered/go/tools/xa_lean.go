@@ -22709,8 +22709,8 @@ func xalT9cAnyP(forms any) bool {
 	}
 }
 
-// Traits, impls and constrained generics are top level only: inside a `(module ...)` body they are rejected
-// instead of being silently rewritten into unmodelled expressions by the flattener.
+// Lean 4 extraction models top-level traits, impls and constrained generics only: fail closed on module-scoped
+// trait/impl forms so the module flattener never rewrites them into unmodelled expressions.
 // local
 func xalT9cCheckModules(forms any, inmod bool) XalResPair {
 	if (!pairp(forms)) {
@@ -22719,7 +22719,7 @@ func xalT9cCheckModules(forms any, inmod bool) XalResPair {
 		f := alHead(forms)
 		k := xalT9cKind(f)
 		if (alTruthy(inmod) && (!(k == nil))) {
-			return alCons(nil, alCat("Trait error: ", alStr(k), " declarations are only allowed at top level, not inside a module"))
+			return alCons(nil, alCat("Trait error: ", alStr(k), " declarations inside a module are not yet modelled by Lean 4 extraction"))
 		} else if (alEqual(xalT9cHead(f), "module") && alTruthy(xalProperListP(f)) && pairp(alTail(f))) {
 			return xalLetOk(
 				(_r(xalT9cCheckModules(alTail(alTail(f)), true)))(),

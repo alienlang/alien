@@ -21982,8 +21982,8 @@ function xalT9cAnyP(forms) {
 }
 
 /**
- * Traits, impls and constrained generics are top level only: inside a `(module ...)` body they are rejected
- * instead of being silently rewritten into unmodelled expressions by the flattener.
+ * Lean 4 extraction models top-level traits, impls and constrained generics only: fail closed on module-scoped
+ * trait/impl forms so the module flattener never rewrites them into unmodelled expressions.
  */
 // local
 /** @param {unknown} forms @param {boolean} inmod @returns {XalResPair} */
@@ -21996,7 +21996,7 @@ function xalT9cCheckModules(forms, inmod) {
     if ((al_truthy(inmod) && (!(k === null)))) {
       return cons(
         null,
-        ("Trait error: " + al_str(k) + " declarations are only allowed at top level, not inside a module")
+        ("Trait error: " + al_str(k) + " declarations inside a module are not yet modelled by Lean 4 extraction")
       );
     } else if ((al_equal(xalT9cHead(f), "module") && al_truthy(xalProperListP(f)) && pairp(tail(f)))) {
       return xalLetOk((_r(xalT9cCheckModules(tail(tail(f)), true)))(), xalT9cCheckModules(tail(forms), inmod));

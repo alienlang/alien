@@ -18850,8 +18850,8 @@ def xal_t9c_any_p(forms: Any) -> bool:
     else:
         return xal_t9c_any_p(tail(forms))
 
-# Traits, impls and constrained generics are top level only: inside a `(module ...)` body they are rejected
-# instead of being silently rewritten into unmodelled expressions by the flattener.
+# Lean 4 extraction models top-level traits, impls and constrained generics only: fail closed on module-scoped
+# trait/impl forms so the module flattener never rewrites them into unmodelled expressions.
 # local
 def xal_t9c_check_modules(forms: Any, inmod: bool) -> XalResPair:
     if (not pairp(forms)):
@@ -18862,7 +18862,7 @@ def xal_t9c_check_modules(forms: Any, inmod: bool) -> XalResPair:
         if (al_truthy(inmod) and (not (k is None))):
             return cons(
                 None,
-                ("Trait error: " + str(k) + " declarations are only allowed at top level, not inside a module")
+                ("Trait error: " + str(k) + " declarations inside a module are not yet modelled by Lean 4 extraction")
             )
         elif (al_equal(xal_t9c_head(f), "module") and al_truthy(xal_proper_list_p(f)) and pairp(tail(f))):
             return xal_let_ok((_r(xal_t9c_check_modules(tail(tail(f)), True)))(), xal_t9c_check_modules(tail(forms), inmod))
