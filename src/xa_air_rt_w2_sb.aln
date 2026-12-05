@@ -982,7 +982,11 @@
     ;;   * AArch64 (arch-id == 1): NEVER passes MAP_32BIT; always uses flags=34.
     ;;   * macOS: a 32 MiB MAP_JIT RWX region (rt_pal_jit_alloc) whose last 64 KiB (the node trailer, written before
     ;;     install) is remapped as ordinary RW memory, flagged at +33554344 for rt_w2s_install_jit; falls back to the
-    ;;     plain RW mapping when MAP_JIT is refused (hardened runtime without the allow-jit entitlement).
+    ;;     plain RW mapping when MAP_JIT is refused (hardened runtime without the allow-jit entitlement) or when XNU
+    ;;     refuses the overlay. Code and data must be contiguous, and XNU rejects MAP_JIT|MAP_FIXED (EINVAL in mmap()),
+    ;;     so the JIT region comes first and MAP_FIXED replaces its tail atomically: XNU's mmap overwrite path
+    ;;     (vm_map_enter -> vm_map_delete) has no used_for_jit restriction (only vm_map_copy_overwrite and mprotect
+    ;;     refuse JIT entries), and an unmap-then-remap would race other threads for the freed range.
     (routine "rt_w2s_jit_mmap" () -> (i64)
       (attrs noguard)
       (impl

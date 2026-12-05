@@ -1251,7 +1251,7 @@ export function xaAcrCompileA64ObjTd(forms: unknown, td: unknown, o2P: unknown, 
       const extraRoots = xaObjA64DarwinMainRoots(
         appleP,
         libP1,
-        xaAppendFast(uRefs, xaObjRtExtraRoots(libP1, hasFfi, bcloFlbls))
+        xaAppendFast(uRefs, xaObjRtRootsFor(cmod0c, libP1, hasFfi, bcloFlbls))
       );
       const rtPr = xaAirRtShakenModAndLblMapOpts(td1, null, extraRoots, null);
       const rtMod = head(rtPr);
@@ -1260,11 +1260,8 @@ export function xaAcrCompileA64ObjTd(forms: unknown, td: unknown, o2P: unknown, 
       const rtModData = xaAirModData(rtMod);
       const rtDm = xaBeA64BuildDataMapLoop(rtModData, new Map());
       const cmod0r = xaAirPreinternDataLoop(rtModData, cmod0c);
-      const rtFns = (
-        al_truthy(appleP)
-          ? xaAirRtPalDropFallbackTramp(xaAirModFuncs(rtMod), null)
-          : xaAirModFuncs(rtMod)
-      );
+      const pswap = xaObjA64ApplePthreadSwap(appleP, xaAirModFuncs(rtMod));
+      const rtFns = head(pswap);
       const rr = xaObjA64CompileFns(rtFns, rtFnLblMap, rtDm, cmod0r, raTgt, null);
       const cmod1 = head(rr);
       const rtIrs = tail(rr);
@@ -1277,14 +1274,7 @@ export function xaAcrCompileA64ObjTd(forms: unknown, td: unknown, o2P: unknown, 
       const modf = head(ipr);
       const initIr = tail(ipr);
       const bcloRefsF = xaBeA64MergeBclos(bcloRefs3, xaAirRtCollectBcloRefs(null, modf));
-      const trampIr = (
-        al_truthy(appleP)
-          ? xaAppendFast(
-            xaObjA64RtTramps(true, (al_truthy(libP1) ? libP1 : hasFfi)),
-            xaAirRtPalA64PthreadTrampIr()
-          )
-          : xaObjA64RtTramps(null, (al_truthy(libP1) ? libP1 : hasFfi))
-      );
+      const trampIr = xaAppendFast(xaObjA64RtTramps(appleP, (al_truthy(libP1) ? libP1 : hasFfi)), tail(pswap));
       const expIr = xaObjA64EmitTrampsOpts(exps, pfx, td1, fnLblMap, libP1, null);
       const cbIr = xaBeA64EmitCallbackTramps(cbs, libP1, td1, fnLblMap);
       const saP = xaObjSaAnchorP(libP1, exps, cbs);
@@ -1327,6 +1317,8 @@ export function xaAcrCompileA64ObjTd(forms: unknown, td: unknown, o2P: unknown, 
         cons(sym("bss-lbls"), tail(tail(rtSplit)))
       ];
       const bundle = xaBeA64EmitObjBundle(codeAll, dataAll, head(tail(rtSplit)), gdefs, null, td1, opts);
+      const acrExts = xaAirRtPalExtNamesLoop(optRforms0, ["madvise", "_exit"]);
+      const _xchk = xaObjCheckExts(xaObjBExts(bundle), xaObjStrSetLoop(acrExts, xaObjAllowedExtsTd(exts, td1)));
       if (al_truthy(appleP)) {
         return xaObjMachoEmit(bundle);
       } else {
