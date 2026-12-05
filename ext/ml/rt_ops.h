@@ -1,6 +1,8 @@
 #ifndef ALIEN_ML_RT_OPS_H
 #define ALIEN_ML_RT_OPS_H
 
+#include <float.h>
+
 #if defined(__AVX512F__) || defined(__AVX2__)
 #include <immintrin.h>
 #endif
@@ -3693,13 +3695,13 @@ static inline bool rt_quant_compute_scale_f32(const float *data, int64_t len, fl
     int64_t i = 0;
 #if defined(__AVX512F__)
     if (len >= 16) {
-        const __m512 sign_mask = _mm512_castsi512_ps(_mm512_set1_epi32(0x7FFFFFFF));
+        const __m512i sign_mask = _mm512_set1_epi32(0x7FFFFFFF);
         const __m512 vinf = _mm512_set1_ps(INFINITY);
         __m512 vmax0 = _mm512_setzero_ps();
         __m512 vmax1 = _mm512_setzero_ps();
         for (; i + 32 <= len; i += 32) {
-            __m512 a0 = _mm512_and_ps(_mm512_loadu_ps(data + i), sign_mask);
-            __m512 a1 = _mm512_and_ps(_mm512_loadu_ps(data + i + 16), sign_mask);
+            __m512 a0 = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(_mm512_loadu_ps(data + i)), sign_mask));
+            __m512 a1 = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(_mm512_loadu_ps(data + i + 16)), sign_mask));
             if (_mm512_cmp_ps_mask(a0, vinf, _CMP_LT_OQ) != 0xFFFFu ||
                 _mm512_cmp_ps_mask(a1, vinf, _CMP_LT_OQ) != 0xFFFFu) {
                 return false;
@@ -3708,17 +3710,16 @@ static inline bool rt_quant_compute_scale_f32(const float *data, int64_t len, fl
             vmax1 = _mm512_max_ps(vmax1, a1);
         }
         for (; i + 16 <= len; i += 16) {
-            __m512 a0 = _mm512_and_ps(_mm512_loadu_ps(data + i), sign_mask);
+            __m512 a0 = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(_mm512_loadu_ps(data + i)), sign_mask));
             if (_mm512_cmp_ps_mask(a0, vinf, _CMP_LT_OQ) != 0xFFFFu) {
                 return false;
             }
             vmax0 = _mm512_max_ps(vmax0, a0);
         }
         __m512 vm = _mm512_max_ps(vmax0, vmax1);
-        __m256 lo = _mm512_castps512_ps256(vm);
-        __m256 hi = _mm512_extractf32x8_ps(vm, 1);
-        __m256 m8 = _mm256_max_ps(lo, hi);
-        __m128 m4 = _mm_max_ps(_mm256_castps256_ps128(m8), _mm256_extractf128_ps(m8, 1));
+        __m128 lo4 = _mm_max_ps(_mm512_castps512_ps128(vm), _mm512_extractf32x4_ps(vm, 2));
+        __m128 hi4 = _mm_max_ps(_mm512_extractf32x4_ps(vm, 1), _mm512_extractf32x4_ps(vm, 3));
+        __m128 m4 = _mm_max_ps(lo4, hi4);
         m4 = _mm_max_ps(m4, _mm_movehl_ps(m4, m4));
         m4 = _mm_max_ss(m4, _mm_movehdup_ps(m4));
         amax = _mm_cvtss_f32(m4);
@@ -3736,18 +3737,17 @@ static inline bool rt_quant_compute_scale_f32(const float *data, int64_t len, fl
         *out_scale = 1.0f;
     } else {
         float sc = amax / qmax;
-        *out_scale = (sc > 0.0f && isfinite(sc)) ? sc : 1.0f;
+        /* Distinguish a nonzero row with an underflowed scale from an all-zero row. */
+        *out_scale = sc > 0.0f ? sc : FLT_TRUE_MIN;
     }
     return true;
 }
 
 #if defined(__AVX512F__)
 static inline float rt_avx512_hsum_ps(__m512 v) {
-    __m256 lo = _mm512_castps512_ps256(v);
-    __m256 hi = _mm512_extractf32x8_ps(v, 1);
-    __m256 s8 = _mm256_add_ps(lo, hi);
-    __m128 lo4 = _mm256_castps256_ps128(s8);
-    __m128 hi4 = _mm256_extractf128_ps(s8, 1);
+    /* Use 128-bit extracts so this path needs AVX-512F, not AVX-512DQ. */
+    __m128 lo4 = _mm_add_ps(_mm512_castps512_ps128(v), _mm512_extractf32x4_ps(v, 2));
+    __m128 hi4 = _mm_add_ps(_mm512_extractf32x4_ps(v, 1), _mm512_extractf32x4_ps(v, 3));
     __m128 s4 = _mm_add_ps(lo4, hi4);
     __m128 shuf = _mm_movehdup_ps(s4);
     s4 = _mm_add_ps(s4, shuf);
@@ -3759,11 +3759,8 @@ static inline float rt_avx512_hsum_ps(__m512 v) {
 
 #if defined(__AVX512VNNI__) && defined(__AVX512BW__) && defined(__AVX512F__)
 static inline int32_t rt_avx512_hsum_epi32(__m512i v) {
-    __m256i lo = _mm512_castsi512_si256(v);
-    __m256i hi = _mm512_extracti32x8_epi32(v, 1);
-    __m256i s8 = _mm256_add_epi32(lo, hi);
-    __m128i lo4 = _mm256_castsi256_si128(s8);
-    __m128i hi4 = _mm256_extracti128_si256(s8, 1);
+    __m128i lo4 = _mm_add_epi32(_mm512_castsi512_si128(v), _mm512_extracti32x4_epi32(v, 2));
+    __m128i hi4 = _mm_add_epi32(_mm512_extracti32x4_epi32(v, 1), _mm512_extracti32x4_epi32(v, 3));
     __m128i s4 = _mm_add_epi32(lo4, hi4);
     s4 = _mm_add_epi32(s4, _mm_srli_si128(s4, 8));
     s4 = _mm_add_epi32(s4, _mm_srli_si128(s4, 4));
@@ -4048,6 +4045,37 @@ static inline float rt_dot_q4_group_f32(const float *ag, const uint8_t *wg, int6
     return acc;
 }
 
+/* Keep the f32 fast path, but do not let an unscaled overflow spoil a finite result. */
+static inline float rt_scale_q8_dot(float dot, float scale, const float *a, const int8_t *w, int64_t k) {
+    float y = dot * scale;
+    if (isfinite(y)) return y;
+    double wide = 0.0;
+    for (int64_t j = 0; j < k; ++j) wide += (double)a[j] * (double)w[j];
+    return (float)(wide * (double)scale);
+}
+
+static inline double rt_dot_q4_group_f64(const float *a, const uint8_t *w, int64_t gsz) {
+    double wide = 0.0;
+    for (int64_t j = 0; j < gsz; j += 2) {
+        uint8_t b = w[j >> 1];
+        wide += (double)a[j] * ((int)(b & 0x0Fu) - 8);
+        wide += (double)a[j + 1] * ((int)(b >> 4) - 8);
+    }
+    return wide;
+}
+
+/* Retry an exceptional result from scratch, including cross-group cancellation. */
+static inline float rt_q4_finish_f32(float y, const float *a, const uint8_t *w, const float *s,
+                                     int64_t ng, int64_t gsz) {
+    if (isfinite(y)) return y;
+    double acc = 0.0;
+    int64_t half_g = gsz / 2;
+    for (int64_t g = 0; g < ng; ++g) {
+        acc += rt_dot_q4_group_f64(a + g * gsz, w + g * half_g, gsz) * (double)s[g];
+    }
+    return (float)acc;
+}
+
 /* Overflow-safe chunked u8 * i8 - 128 * w_sum integer dot product (bit-identical across tiers). */
 static inline int64_t rt_dot_q8_vnni_row(const uint8_t *au, const int8_t *wi, int64_t k, RtQgemmImpl impl) {
     const int64_t CHUNK = 16384;
@@ -4266,10 +4294,22 @@ static void rt_qgemm_worker(void *arg, int tid, int nthreads) {
                     float *o1 = t->out + (mi + 1) * n + ni;
                     float *o2 = t->out + (mi + 2) * n + ni;
                     float *o3 = t->out + (mi + 3) * n + ni;
-                    o0[0] = r00 * sw0; o0[1] = r01 * sw1; o0[2] = r02 * sw2; o0[3] = r03 * sw3;
-                    o1[0] = r10 * sw0; o1[1] = r11 * sw1; o1[2] = r12 * sw2; o1[3] = r13 * sw3;
-                    o2[0] = r20 * sw0; o2[1] = r21 * sw1; o2[2] = r22 * sw2; o2[3] = r23 * sw3;
-                    o3[0] = r30 * sw0; o3[1] = r31 * sw1; o3[2] = r32 * sw2; o3[3] = r33 * sw3;
+                    o0[0] = rt_scale_q8_dot(r00, sw0, ar0, w0, k);
+                    o0[1] = rt_scale_q8_dot(r01, sw1, ar0, w1, k);
+                    o0[2] = rt_scale_q8_dot(r02, sw2, ar0, w2, k);
+                    o0[3] = rt_scale_q8_dot(r03, sw3, ar0, w3, k);
+                    o1[0] = rt_scale_q8_dot(r10, sw0, ar1, w0, k);
+                    o1[1] = rt_scale_q8_dot(r11, sw1, ar1, w1, k);
+                    o1[2] = rt_scale_q8_dot(r12, sw2, ar1, w2, k);
+                    o1[3] = rt_scale_q8_dot(r13, sw3, ar1, w3, k);
+                    o2[0] = rt_scale_q8_dot(r20, sw0, ar2, w0, k);
+                    o2[1] = rt_scale_q8_dot(r21, sw1, ar2, w1, k);
+                    o2[2] = rt_scale_q8_dot(r22, sw2, ar2, w2, k);
+                    o2[3] = rt_scale_q8_dot(r23, sw3, ar2, w3, k);
+                    o3[0] = rt_scale_q8_dot(r30, sw0, ar3, w0, k);
+                    o3[1] = rt_scale_q8_dot(r31, sw1, ar3, w1, k);
+                    o3[2] = rt_scale_q8_dot(r32, sw2, ar3, w2, k);
+                    o3[3] = rt_scale_q8_dot(r33, sw3, ar3, w3, k);
                 }
                 for (; mi < m; ++mi) {
                     const float *arow = t->a + mi * k;
@@ -4313,16 +4353,18 @@ static void rt_qgemm_worker(void *arg, int tid, int nthreads) {
                         a2 += av * (float)w2[j];
                         a3 += av * (float)w3[j];
                     }
-                    crow[0] = a0 * sw0;
-                    crow[1] = a1 * sw1;
-                    crow[2] = a2 * sw2;
-                    crow[3] = a3 * sw3;
+                    crow[0] = rt_scale_q8_dot(a0, sw0, arow, w0, k);
+                    crow[1] = rt_scale_q8_dot(a1, sw1, arow, w1, k);
+                    crow[2] = rt_scale_q8_dot(a2, sw2, arow, w2, k);
+                    crow[3] = rt_scale_q8_dot(a3, sw3, arow, w3, k);
                 }
             }
             for (; ni < n1; ++ni) {
                 for (int64_t mi = 0; mi < m; ++mi) {
-                    float dot = rt_dot_q8_f32_row(t->a + mi * k, wi + ni * k, k, impl);
-                    t->out[mi * n + ni] = dot * t->sw[ni];
+                    const float *arow = t->a + mi * k;
+                    const int8_t *wrow = wi + ni * k;
+                    float dot = rt_dot_q8_f32_row(arow, wrow, k, impl);
+                    t->out[mi * n + ni] = rt_scale_q8_dot(dot, t->sw[ni], arow, wrow, k);
                 }
             }
             return;
@@ -4332,8 +4374,9 @@ static void rt_qgemm_worker(void *arg, int tid, int nthreads) {
             const float *arow = t->a + mi * k;
             float *crow = t->out + mi * n;
             for (int64_t ni = n0; ni < n1; ++ni) {
-                float dot = rt_dot_q8_f32_row(arow, wi + ni * k, k, impl);
-                crow[ni] = dot * t->sw[ni];
+                const int8_t *wrow = wi + ni * k;
+                float dot = rt_dot_q8_f32_row(arow, wrow, k, impl);
+                crow[ni] = rt_scale_q8_dot(dot, t->sw[ni], arow, wrow, k);
             }
         }
     } else if (t->mode == RT_QUANT_Q8_VNNI) {
@@ -4797,14 +4840,14 @@ static void rt_qgemm_worker(void *arg, int tid, int nthreads) {
                             c31 = _mm512_add_ps(c31, _mm512_mul_ps(g31, vsb));
                         }
                         int64_t noff = ni + pair * 2;
-                        t->out[(mi + 0) * n + noff + 0] = rt_avx512_hsum_ps(c00);
-                        t->out[(mi + 0) * n + noff + 1] = rt_avx512_hsum_ps(c01);
-                        t->out[(mi + 1) * n + noff + 0] = rt_avx512_hsum_ps(c10);
-                        t->out[(mi + 1) * n + noff + 1] = rt_avx512_hsum_ps(c11);
-                        t->out[(mi + 2) * n + noff + 0] = rt_avx512_hsum_ps(c20);
-                        t->out[(mi + 2) * n + noff + 1] = rt_avx512_hsum_ps(c21);
-                        t->out[(mi + 3) * n + noff + 0] = rt_avx512_hsum_ps(c30);
-                        t->out[(mi + 3) * n + noff + 1] = rt_avx512_hsum_ps(c31);
+                        t->out[(mi + 0) * n + noff + 0] = rt_q4_finish_f32(rt_avx512_hsum_ps(c00), ar0, wa, sa, ng, gsz);
+                        t->out[(mi + 0) * n + noff + 1] = rt_q4_finish_f32(rt_avx512_hsum_ps(c01), ar0, wb, sb, ng, gsz);
+                        t->out[(mi + 1) * n + noff + 0] = rt_q4_finish_f32(rt_avx512_hsum_ps(c10), ar1, wa, sa, ng, gsz);
+                        t->out[(mi + 1) * n + noff + 1] = rt_q4_finish_f32(rt_avx512_hsum_ps(c11), ar1, wb, sb, ng, gsz);
+                        t->out[(mi + 2) * n + noff + 0] = rt_q4_finish_f32(rt_avx512_hsum_ps(c20), ar2, wa, sa, ng, gsz);
+                        t->out[(mi + 2) * n + noff + 1] = rt_q4_finish_f32(rt_avx512_hsum_ps(c21), ar2, wb, sb, ng, gsz);
+                        t->out[(mi + 3) * n + noff + 0] = rt_q4_finish_f32(rt_avx512_hsum_ps(c30), ar3, wa, sa, ng, gsz);
+                        t->out[(mi + 3) * n + noff + 1] = rt_q4_finish_f32(rt_avx512_hsum_ps(c31), ar3, wb, sb, ng, gsz);
                     }
                 }
                 for (; mi < m; ++mi) {
@@ -4860,10 +4903,10 @@ static void rt_qgemm_worker(void *arg, int tid, int nthreads) {
                         tot2 = _mm512_add_ps(tot2, _mm512_mul_ps(v2, _mm512_set1_ps(sc2[g])));
                         tot3 = _mm512_add_ps(tot3, _mm512_mul_ps(v3, _mm512_set1_ps(sc3[g])));
                     }
-                    crow[0] = rt_avx512_hsum_ps(tot0);
-                    crow[1] = rt_avx512_hsum_ps(tot1);
-                    crow[2] = rt_avx512_hsum_ps(tot2);
-                    crow[3] = rt_avx512_hsum_ps(tot3);
+                    crow[0] = rt_q4_finish_f32(rt_avx512_hsum_ps(tot0), arow, w0, sc0, ng, gsz);
+                    crow[1] = rt_q4_finish_f32(rt_avx512_hsum_ps(tot1), arow, w1, sc1, ng, gsz);
+                    crow[2] = rt_q4_finish_f32(rt_avx512_hsum_ps(tot2), arow, w2, sc2, ng, gsz);
+                    crow[3] = rt_q4_finish_f32(rt_avx512_hsum_ps(tot3), arow, w3, sc3, ng, gsz);
                 }
             }
             for (; ni < n1; ++ni) {
@@ -4876,7 +4919,7 @@ static void rt_qgemm_worker(void *arg, int tid, int nthreads) {
                         float gdot = rt_dot_q4_group_f32(arow + g * gsz, wrow + g * half_g, gsz, impl);
                         acc += gdot * srow[g];
                     }
-                    t->out[mi * n + ni] = acc;
+                    t->out[mi * n + ni] = rt_q4_finish_f32(acc, arow, wrow, srow, ng, gsz);
                 }
             }
             return;
@@ -4893,7 +4936,7 @@ static void rt_qgemm_worker(void *arg, int tid, int nthreads) {
                     float gdot = rt_dot_q4_group_f32(arow + g * gsz, wrow + g * half_g, gsz, impl);
                     acc += gdot * srow[g];
                 }
-                crow[ni] = acc;
+                crow[ni] = rt_q4_finish_f32(acc, arow, wrow, srow, ng, gsz);
             }
         }
     }
@@ -5366,6 +5409,7 @@ typedef struct {
     const int64_t *tok_to_qlocal;
     float *out;
     float *scratch; /* NULL when head_dim <= 256 */
+    double *scratch_f64;
     int64_t total_tokens;
     int64_t n_heads;
     int64_t n_kv_heads;
@@ -5513,37 +5557,112 @@ static inline void rt_acc_add1_f32(float *acc, const float *v0, float p0, int64_
     for (; i < d; ++i) acc[i] += p0 * v0[i];
 }
 
-/* Compute block softmax weights probs[0..blk_len-1] = exp(scores[i] - m_new) and return their sum. */
+/* Keep the SIMD score dot and recover an overflowed dot before scaling. */
+static inline double rt_paged_score(const float *q, const float *k, int64_t d, float scale) {
+    float dot = rt_dot_f32_vec(q, k, d);
+    if (isfinite(dot)) return (double)dot * (double)scale;
+    double wide = 0.0;
+    for (int64_t i = 0; i < d; ++i) wide += (double)q[i] * (double)k[i];
+    return wide * (double)scale;
+}
+
+/* An unnormalized weighted sum can exceed f32 even when its final mean fits. */
+static inline void rt_online_acc_update(double *acc, const float *v, double alpha, double p, int64_t d) {
+    for (int64_t i = 0; i < d; ++i) acc[i] = acc[i] * alpha + p * (double)v[i];
+}
+
+/* Retry the whole head using wide softmax state and skipping masked V rows. */
+static void rt_paged_attn_head_f64(const float *q_row, const float *k_pool, const float *v_pool,
+                                  const int32_t *bt_row, int64_t n_kv_heads, int64_t kv_h,
+                                  int64_t S, int64_t D, int64_t k_limit, float scale,
+                                  double *scratch_f64, float *out_row) {
+    double stack_acc[256];
+    double *acc = scratch_f64 ? scratch_f64 : stack_acc;
+    double m = -INFINITY;
+    double l = 0.0;
+    for (int64_t kp = 0; kp < k_limit; ++kp) {
+        int64_t phys = (int64_t)bt_row[kp / S];
+        int64_t kv_off = (((phys * n_kv_heads + kv_h) * S + kp % S) * D);
+        double s = rt_paged_score(q_row, k_pool + kv_off, D, scale);
+        if (s == -INFINITY) continue;
+        if (isnan(s)) {
+            l = NAN;
+            break;
+        }
+        const float *v = v_pool + kv_off;
+        if (l == 0.0) {
+            m = s;
+            l = 1.0;
+            for (int64_t d = 0; d < D; ++d) acc[d] = (double)v[d];
+        } else {
+            double m_new = s > m ? s : m;
+            double alpha = m == m_new ? 1.0 : exp(m - m_new);
+            double p = s == m_new ? 1.0 : exp(s - m_new);
+            l = l * alpha + p;
+            rt_online_acc_update(acc, v, alpha, p, D);
+            m = m_new;
+        }
+    }
+    if (l > 0.0) {
+        for (int64_t d = 0; d < D; ++d) out_row[d] = (float)(acc[d] / l);
+    } else {
+        float empty = isnan(l) ? NAN : 0.0f;
+        for (int64_t d = 0; d < D; ++d) out_row[d] = empty;
+    }
+}
+
+/* Check every score: a finite block maximum can hide a negative overflow or mask. */
+static inline bool rt_paged_scores_finite(const float *scores, int64_t len, float *blk_max) {
+    float m = -INFINITY;
+    for (int64_t i = 0; i < len; ++i) {
+        float s = scores[i];
+        if (!isfinite(s)) return false;
+        if (s > m) m = s;
+    }
+    *blk_max = m;
+    return true;
+}
+
+static inline bool rt_paged_out_finite(const float *out_row, int64_t d, float l) {
+    if (!(l > 0.0f) || !isfinite(l)) return false;
+    int64_t i = 0;
+#if defined(__AVX512F__)
+    const __m512i sign_mask = _mm512_set1_epi32(0x7FFFFFFF);
+    const __m512 vinf = _mm512_set1_ps(INFINITY);
+    for (; i + 16 <= d; i += 16) {
+        __m512i bits = _mm512_castps_si512(_mm512_loadu_ps(out_row + i));
+        __m512 abs_out = _mm512_castsi512_ps(_mm512_and_si512(bits, sign_mask));
+        if (_mm512_cmp_ps_mask(abs_out, vinf, _CMP_LT_OQ) != 0xFFFFu) return false;
+    }
+#endif
+    for (; i < d; ++i) {
+        if (!isfinite(out_row[i])) return false;
+    }
+    return true;
+}
+
+/* Compute block softmax weights for finite scores and return their sum. */
 static inline float rt_paged_block_exp(const float *scores, float *probs, int64_t blk_len, float m_new) {
     float blk_l = 0.0f;
-    if (isfinite(m_new)) {
-        int64_t ti = 0;
+    int64_t ti = 0;
 #if defined(__AVX512F__)
-        if (blk_len >= 16) {
-            __m512 vm = _mm512_set1_ps(m_new);
-            __m512 vl = _mm512_setzero_ps();
-            for (; ti + 16 <= blk_len; ti += 16) {
-                __m512 vs = _mm512_loadu_ps(scores + ti);
-                __m512 vp = rt_avx512_expf_neg_ps(_mm512_sub_ps(vs, vm));
-                _mm512_storeu_ps(probs + ti, vp);
-                vl = _mm512_add_ps(vl, vp);
-            }
-            blk_l = rt_avx512_hsum_ps(vl);
+    if (blk_len >= 16) {
+        __m512 vm = _mm512_set1_ps(m_new);
+        __m512 vl = _mm512_setzero_ps();
+        for (; ti + 16 <= blk_len; ti += 16) {
+            __m512 vs = _mm512_loadu_ps(scores + ti);
+            __m512 vp = rt_avx512_expf_neg_ps(_mm512_sub_ps(vs, vm));
+            _mm512_storeu_ps(probs + ti, vp);
+            vl = _mm512_add_ps(vl, vp);
         }
+        blk_l = rt_avx512_hsum_ps(vl);
+    }
 #endif
-        for (; ti < blk_len; ++ti) {
-            float s = scores[ti];
-            float p = (s == m_new) ? 1.0f : expf(s - m_new);
-            probs[ti] = p;
-            blk_l += p;
-        }
-    } else {
-        for (int64_t ti = 0; ti < blk_len; ++ti) {
-            float s = scores[ti];
-            float p = (s == m_new && !isnan(s)) ? 1.0f : expf(s - m_new);
-            probs[ti] = p;
-            blk_l += p;
-        }
+    for (; ti < blk_len; ++ti) {
+        float s = scores[ti];
+        float p = (s == m_new) ? 1.0f : expf(s - m_new);
+        probs[ti] = p;
+        blk_l += p;
     }
     return blk_l;
 }
@@ -5552,7 +5671,7 @@ static inline float rt_paged_block_exp(const float *scores, float *probs, int64_
 static inline void rt_paged_attn_head(const float *q_row, const float *k_pool, const float *v_pool,
                                       const int32_t *bt_row, int64_t n_kv_heads, int64_t kv_h,
                                       int64_t S, int64_t D, int64_t k_limit, float scale,
-                                      float *acc, float *out_row) {
+                                      float *acc, double *scratch_f64, float *out_row) {
     int64_t nblk = (k_limit + S - 1) / S;
     int64_t kv_stride = S * D;
     float scores[64];
@@ -5624,18 +5743,15 @@ static inline void rt_paged_attn_head(const float *q_row, const float *k_pool, c
                 scores[ti] = rt_avx512_hsum_ps(d0) * scale;
             }
 
-            float blk_max = scores[0];
-            for (int64_t i = 1; i < blk_len; ++i) {
-                float s = scores[i];
-                if (s > blk_max || isnan(s)) blk_max = s;
-            }
+            float blk_max;
+            if (!rt_paged_scores_finite(scores, blk_len, &blk_max)) goto fallback;
 
             float m_new;
             if (blk == 0) {
                 m_new = blk_max;
             } else {
-                m_new = (blk_max > m || isnan(blk_max)) ? blk_max : m;
-                float alpha = (m == m_new && !isnan(m)) ? 1.0f : expf(m - m_new);
+                m_new = blk_max > m ? blk_max : m;
+                float alpha = m == m_new ? 1.0f : expf(m - m_new);
                 if (alpha != 1.0f) {
                     __m512 valpha = _mm512_set1_ps(alpha);
                     va0 = _mm512_mul_ps(va0, valpha);
@@ -5693,6 +5809,7 @@ static inline void rt_paged_attn_head(const float *q_row, const float *k_pool, c
         _mm512_storeu_ps(out_row + 16, _mm512_div_ps(va1, vl));
         _mm512_storeu_ps(out_row + 32, _mm512_div_ps(va2, vl));
         _mm512_storeu_ps(out_row + 48, _mm512_div_ps(va3, vl));
+        if (!rt_paged_out_finite(out_row, D, l)) goto fallback;
         return;
     }
     if (D == 128) {
@@ -5760,18 +5877,15 @@ static inline void rt_paged_attn_head(const float *q_row, const float *k_pool, c
                                                              _mm512_add_ps(s45, s67))) * scale;
             }
 
-            float blk_max = scores[0];
-            for (int64_t i = 1; i < blk_len; ++i) {
-                float s = scores[i];
-                if (s > blk_max || isnan(s)) blk_max = s;
-            }
+            float blk_max;
+            if (!rt_paged_scores_finite(scores, blk_len, &blk_max)) goto fallback;
 
             float m_new;
             if (blk == 0) {
                 m_new = blk_max;
             } else {
-                m_new = (blk_max > m || isnan(blk_max)) ? blk_max : m;
-                float alpha = (m == m_new && !isnan(m)) ? 1.0f : expf(m - m_new);
+                m_new = blk_max > m ? blk_max : m;
+                float alpha = m == m_new ? 1.0f : expf(m - m_new);
                 if (alpha != 1.0f) {
                     __m512 valpha = _mm512_set1_ps(alpha);
                     va0 = _mm512_mul_ps(va0, valpha); va1 = _mm512_mul_ps(va1, valpha);
@@ -5806,6 +5920,7 @@ static inline void rt_paged_attn_head(const float *q_row, const float *k_pool, c
         _mm512_storeu_ps(out_row + 80,  _mm512_div_ps(va5, vl));
         _mm512_storeu_ps(out_row + 96,  _mm512_div_ps(va6, vl));
         _mm512_storeu_ps(out_row + 112, _mm512_div_ps(va7, vl));
+        if (!rt_paged_out_finite(out_row, D, l)) goto fallback;
         return;
     }
 #endif
@@ -5836,18 +5951,15 @@ static inline void rt_paged_attn_head(const float *q_row, const float *k_pool, c
             scores[ti] = rt_dot_f32_vec(q_row, k_blk + ti * D, D) * scale;
         }
 
-        float blk_max = scores[0];
-        for (int64_t i = 1; i < blk_len; ++i) {
-            float s = scores[i];
-            if (s > blk_max || isnan(s)) blk_max = s;
-        }
+        float blk_max;
+        if (!rt_paged_scores_finite(scores, blk_len, &blk_max)) goto fallback;
 
         float m_new;
         if (blk == 0) {
             m_new = blk_max;
         } else {
-            m_new = (blk_max > m || isnan(blk_max)) ? blk_max : m;
-            float alpha = (m == m_new && !isnan(m)) ? 1.0f : expf(m - m_new);
+            m_new = blk_max > m ? blk_max : m;
+            float alpha = m == m_new ? 1.0f : expf(m - m_new);
             if (alpha != 1.0f) rt_acc_scale_f32(acc, alpha, D);
             l *= alpha;
         }
@@ -5868,6 +5980,11 @@ static inline void rt_paged_attn_head(const float *q_row, const float *k_pool, c
     for (int64_t d = 0; d < D; ++d) {
         out_row[d] = acc[d] / l;
     }
+    if (rt_paged_out_finite(out_row, D, l)) return;
+
+fallback:
+    rt_paged_attn_head_f64(q_row, k_pool, v_pool, bt_row, n_kv_heads, kv_h,
+                           S, D, k_limit, scale, scratch_f64, out_row);
 }
 
 #if defined(__AVX512F__)
@@ -5881,6 +5998,7 @@ static inline void rt_paged_attn_gqa4_d64_avx512(const float *q_base, const floa
     memset(acc4, 0, sizeof(acc4));
     float m[4] = { -INFINITY, -INFINITY, -INFINITY, -INFINITY };
     float l[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    uint8_t bad[4] = { 0 };
     _Alignas(64) float scores[4][64];
     _Alignas(64) float probs[4][64];
 
@@ -5928,17 +6046,18 @@ static inline void rt_paged_attn_gqa4_d64_avx512(const float *q_base, const floa
 
         /* Phase 2: Online softmax update + rescale per head. */
         for (int g = 0; g < 4; ++g) {
-            float blk_max = scores[g][0];
-            for (int64_t ti = 1; ti < blk_len; ++ti) {
-                float s = scores[g][ti];
-                if (s > blk_max || isnan(s)) blk_max = s;
+            float blk_max;
+            if (bad[g] || !rt_paged_scores_finite(scores[g], blk_len, &blk_max)) {
+                bad[g] = 1;
+                memset(probs[g], 0, (size_t)blk_len * sizeof(float));
+                continue;
             }
             float m_new;
             if (blk == 0) {
                 m_new = blk_max;
             } else {
-                m_new = (blk_max > m[g] || isnan(blk_max)) ? blk_max : m[g];
-                float alpha = (m[g] == m_new && !isnan(m[g])) ? 1.0f : expf(m[g] - m_new);
+                m_new = blk_max > m[g] ? blk_max : m[g];
+                float alpha = m[g] == m_new ? 1.0f : expf(m[g] - m_new);
                 if (alpha != 1.0f) {
                     __m512 va = _mm512_set1_ps(alpha);
                     _mm512_store_ps(acc4[g] + 0,  _mm512_mul_ps(_mm512_load_ps(acc4[g] + 0),  va));
@@ -5991,12 +6110,17 @@ static inline void rt_paged_attn_gqa4_d64_avx512(const float *q_base, const floa
     }
 
     for (int g = 0; g < 4; ++g) {
-        __m512 vl = _mm512_set1_ps(l[g]);
         float *o = out_base + g * 64;
-        _mm512_storeu_ps(o + 0,  _mm512_div_ps(_mm512_load_ps(acc4[g] + 0),  vl));
-        _mm512_storeu_ps(o + 16, _mm512_div_ps(_mm512_load_ps(acc4[g] + 16), vl));
-        _mm512_storeu_ps(o + 32, _mm512_div_ps(_mm512_load_ps(acc4[g] + 32), vl));
-        _mm512_storeu_ps(o + 48, _mm512_div_ps(_mm512_load_ps(acc4[g] + 48), vl));
+        if (!bad[g]) {
+            __m512 vl = _mm512_set1_ps(l[g]);
+            _mm512_storeu_ps(o + 0,  _mm512_div_ps(_mm512_load_ps(acc4[g] + 0),  vl));
+            _mm512_storeu_ps(o + 16, _mm512_div_ps(_mm512_load_ps(acc4[g] + 16), vl));
+            _mm512_storeu_ps(o + 32, _mm512_div_ps(_mm512_load_ps(acc4[g] + 32), vl));
+            _mm512_storeu_ps(o + 48, _mm512_div_ps(_mm512_load_ps(acc4[g] + 48), vl));
+            if (rt_paged_out_finite(o, 64, l[g])) continue;
+        }
+        rt_paged_attn_head_f64(q_base + g * 64, k_pool, v_pool, bt_row, n_kv_heads, kv_h,
+                               S, 64, k_limit, scale, NULL, o);
     }
 }
 
@@ -6010,6 +6134,7 @@ static inline void rt_paged_attn_gqa4_d128_avx512(const float *q_base, const flo
     memset(acc4, 0, sizeof(acc4));
     float m[4] = { -INFINITY, -INFINITY, -INFINITY, -INFINITY };
     float l[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    uint8_t bad[4] = { 0 };
     _Alignas(64) float scores[4][64];
     _Alignas(64) float probs[4][64];
 
@@ -6049,17 +6174,18 @@ static inline void rt_paged_attn_gqa4_d128_avx512(const float *q_base, const flo
         }
 
         for (int g = 0; g < 4; ++g) {
-            float blk_max = scores[g][0];
-            for (int64_t ti = 1; ti < blk_len; ++ti) {
-                float s = scores[g][ti];
-                if (s > blk_max || isnan(s)) blk_max = s;
+            float blk_max;
+            if (bad[g] || !rt_paged_scores_finite(scores[g], blk_len, &blk_max)) {
+                bad[g] = 1;
+                memset(probs[g], 0, (size_t)blk_len * sizeof(float));
+                continue;
             }
             float m_new;
             if (blk == 0) {
                 m_new = blk_max;
             } else {
-                m_new = (blk_max > m[g] || isnan(blk_max)) ? blk_max : m[g];
-                float alpha = (m[g] == m_new && !isnan(m[g])) ? 1.0f : expf(m[g] - m_new);
+                m_new = blk_max > m[g] ? blk_max : m[g];
+                float alpha = m[g] == m_new ? 1.0f : expf(m[g] - m_new);
                 if (alpha != 1.0f) {
                     __m512 va = _mm512_set1_ps(alpha);
                     for (int64_t c = 0; c < 128; c += 16)
@@ -6101,10 +6227,15 @@ static inline void rt_paged_attn_gqa4_d128_avx512(const float *q_base, const flo
     }
 
     for (int g = 0; g < 4; ++g) {
-        __m512 vl = _mm512_set1_ps(l[g]);
         float *o = out_base + g * 128;
-        for (int64_t c = 0; c < 128; c += 16)
-            _mm512_storeu_ps(o + c, _mm512_div_ps(_mm512_load_ps(acc4[g] + c), vl));
+        if (!bad[g]) {
+            __m512 vl = _mm512_set1_ps(l[g]);
+            for (int64_t c = 0; c < 128; c += 16)
+                _mm512_storeu_ps(o + c, _mm512_div_ps(_mm512_load_ps(acc4[g] + c), vl));
+            if (rt_paged_out_finite(o, 128, l[g])) continue;
+        }
+        rt_paged_attn_head_f64(q_base + g * 128, k_pool, v_pool, bt_row, n_kv_heads, kv_h,
+                               S, 128, k_limit, scale, NULL, o);
     }
 }
 #endif
@@ -6120,6 +6251,7 @@ static void rt_paged_attn_worker(void *arg, int tid, int nthreads) {
     float scale = t->scale;
     float stack_acc[256];
     float *acc = t->scratch ? (t->scratch + (size_t)tid * (size_t)D) : stack_acc;
+    double *scratch_f64 = t->scratch_f64 ? (t->scratch_f64 + (size_t)tid * (size_t)D) : NULL;
 
     int64_t total_kv_work = t->total_tokens * n_kv_heads;
     if (gqa_ratio > 1 && total_kv_work >= (int64_t)nthreads) {
@@ -6161,7 +6293,7 @@ static void rt_paged_attn_worker(void *arg, int tid, int nthreads) {
                 const float *q_row = t->q + (tok * n_heads + qh) * D;
                 float *out_row = t->out + (tok * n_heads + qh) * D;
                 rt_paged_attn_head(q_row, t->k_pool, t->v_pool, bt_row,
-                                   n_kv_heads, kv_h, S, D, k_limit, scale, acc, out_row);
+                                   n_kv_heads, kv_h, S, D, k_limit, scale, acc, scratch_f64, out_row);
             }
         }
         return;
@@ -6184,7 +6316,7 @@ static void rt_paged_attn_worker(void *arg, int tid, int nthreads) {
         const int32_t *bt_row = t->block_table + b * max_blk;
         float *out_row = t->out + (tok * n_heads + qh) * D;
         rt_paged_attn_head(q_row, t->k_pool, t->v_pool, bt_row,
-                           n_kv_heads, kv_h, S, D, k_limit, scale, acc, out_row);
+                           n_kv_heads, kv_h, S, D, k_limit, scale, acc, scratch_f64, out_row);
     }
 }
 
@@ -6284,15 +6416,20 @@ static bool rt_op_paged_attn(RtState *st,
 
     int max_t = (th >= 2) ? (th < RT_POOL_MAX_THREADS ? (int)th : RT_POOL_MAX_THREADS) : 1;
     float *scratch = NULL;
+    double *scratch_f64 = NULL;
     if (D > 256) {
-        size_t sc_cnt = 0;
-        if (__builtin_mul_overflow((size_t)RT_POOL_MAX_THREADS, (size_t)D, &sc_cnt) ||
-            __builtin_mul_overflow(sc_cnt, sizeof(float), &sc_cnt)) {
+        size_t sc_cnt, sc_bytes, sc_f64_bytes;
+        if (__builtin_mul_overflow((size_t)max_t, (size_t)D, &sc_cnt) ||
+            __builtin_mul_overflow(sc_cnt, sizeof(*scratch), &sc_bytes) ||
+            __builtin_mul_overflow(sc_cnt, sizeof(*scratch_f64), &sc_f64_bytes)) {
             if (heap_tokmap) { free(tok_to_b); free(tok_to_qlocal); }
             return rt_op_err(errcode, errbuf, errsz, "OVERFLOW", "PAGED_ATTN scratch overflow");
         }
-        scratch = (float *)malloc(sc_cnt);
-        if (!scratch) {
+        scratch = (float *)malloc(sc_bytes);
+        scratch_f64 = (double *)malloc(sc_f64_bytes);
+        if (!scratch || !scratch_f64) {
+            free(scratch);
+            free(scratch_f64);
             if (heap_tokmap) { free(tok_to_b); free(tok_to_qlocal); }
             return rt_op_err(errcode, errbuf, errsz, "OOM", "PAGED_ATTN scratch OOM");
         }
@@ -6301,6 +6438,7 @@ static bool rt_op_paged_attn(RtState *st,
     int slot = rt_alloc_slot_ex(st, DT_F32, q_numel, false, out_h, errbuf, errsz);
     if (slot < 0) {
         free(scratch);
+        free(scratch_f64);
         if (heap_tokmap) { free(tok_to_b); free(tok_to_qlocal); }
         return rt_op_err(errcode, NULL, 0, "OOM", "");
     }
@@ -6317,6 +6455,7 @@ static bool rt_op_paged_attn(RtState *st,
     task.tok_to_qlocal = tok_to_qlocal;
     task.out = (float *)out->host_ptr;
     task.scratch = scratch;
+    task.scratch_f64 = scratch_f64;
     task.total_tokens = total_tokens;
     task.n_heads = n_heads;
     task.n_kv_heads = n_kv_heads;
@@ -6329,6 +6468,7 @@ static bool rt_op_paged_attn(RtState *st,
     rt_pool_run(&st->pool, max_t, rt_paged_attn_worker, &task);
 
     free(scratch);
+    free(scratch_f64);
     if (heap_tokmap) { free(tok_to_b); free(tok_to_qlocal); }
     return true;
 }

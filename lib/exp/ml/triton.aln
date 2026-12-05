@@ -2346,22 +2346,22 @@
                        red-stmts
                        (append
                          (list
-                           (list 'let*
-                             (list '(s f32 (* dot scale))
-                                   '(empty-p bool (= kp 0))
-                                   '(m-new f32 (if empty-p s (max m-i s)))
-                                   '(alpha f32 (if empty-p 0.0
-                                                 (if (= m-i m-new) 1.0 (exp2-approx (* (- m-i m-new) log2e)))))
-                                   '(p f32 (if (= s m-new) 1.0 (exp2-approx (* (- s m-new) log2e))))
-                                   '(l-new f32 (if empty-p p (fma l-i alpha p)))
-                                   '(d-o i32 tid))
-                             (list 'while '(< d-o head-dim)
-                               (list 'let (list (list 'vv 'f32 v-read-e))
-                                 '(shared-put! so d-o
-                                               (if empty-p (if (= p p) vv p) (fma (shared-at so d-o) alpha (* p vv)))))
-                               (list 'set! 'd-o (list '+ 'd-o block-threads)))
-                             '(set! m-i m-new)
-                             '(set! l-i l-new)))
+                           (list 'let '((s f32 (* dot scale)))
+                             (list 'if '(not (< s -3.4028234663852886e38))
+                               (list 'let*
+                                 (list '(empty-p bool (= l-i 0.0))
+                                       '(m-new f32 (if empty-p s (max m-i s)))
+                                       '(alpha f32 (if empty-p 0.0 (if (= m-i m-new) 1.0 (exp2-approx (* (- m-i m-new) log2e)))))
+                                       '(p f32 (if (= s m-new) 1.0 (exp2-approx (* (- s m-new) log2e))))
+                                       '(l-new f32 (fma l-i alpha p))
+                                       '(d-o i32 tid))
+                                 (list 'while '(< d-o head-dim)
+                                   (list 'let (list (list 'vv 'f32 v-read-e))
+                                     '(shared-put! so d-o
+                                                   (if empty-p vv (fma (shared-at so d-o) alpha (* p vv)))))
+                                   (list 'set! 'd-o (list '+ 'd-o block-threads)))
+                                 '(set! m-i m-new)
+                                 '(set! l-i l-new)))))
                          (if use-smem-kv (list '(sync-threads)) nil))))))
                 (kname-sym (sym (tilespec-name spec)))
                 (ast
@@ -2422,7 +2422,7 @@
                                            kp-step-stmts))
                                    '(set! kp (+ kp 1)))
                                  '(sync-threads)
-                                 (list 'if '(> sl 0)
+                                 (list 'if '(not (= l-i 0.0))
                                    (list 'let '((inv-l f32 (/ 1.0 l-i))
                                                 (d-out i32 tid))
                                      (list 'while '(< d-out head-dim)
