@@ -705,13 +705,19 @@ AMUIKitOps am_uikit_host_ops(void) {
 
 @implementation AMUIKitViewController
 - (instancetype)initWithPolicyMask:(uint32_t)mask {
+  return [self initWithPolicyMask:mask slabConfig:&AM_SLAB_MAX];
+}
+- (instancetype)initWithPolicyMask:(uint32_t)mask
+                        slabConfig:(const AmSlabConfig *)cfg {
   if ((self = [super init])) {
     _nodes = [NSMutableDictionary new];
     _modalViews = [NSMutableArray new];
     _modalScreenIds = [NSMutableArray new];
     _displayScaleQ4 = AM_SCALE_Q4_MIN;
     AMUIKitOps o = am_uikit_host_ops();
-    _alienHost = am_ios_host_create(mask, &o, (__bridge void *)self);
+    const AmSlabConfig *effective = (cfg != NULL) ? cfg : &AM_SLAB_MAX;
+    _alienHost = am_ios_host_create_with_config(mask, &o,
+                                                (__bridge void *)self, effective);
     [NSNotificationCenter.defaultCenter
         addObserver:self
            selector:@selector(contentSizeCategoryDidChange:)

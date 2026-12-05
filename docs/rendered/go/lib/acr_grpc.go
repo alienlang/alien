@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 252 fns, 28 structs | 121 effectful]
+// [Alien pure view (go) | 183 fns, 25 structs | 110 effectful]
 // effects: spawn=12
 package acr_grpc
 
@@ -58,10 +58,7 @@ func alEqual(a, b any) bool { // structural equality
 	}
 }
 func alDiv(a, b int64) int64 { q := a / b; if a%b != 0 && (a < 0) != (b < 0) { return q - 1 }; return q } // floored
-func alMod(a, b int64) int64 { m := a % b; if m != 0 && (m < 0) != (b < 0) { return m + b }; return m } // floored
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
-func alShl(a, b int64) int64 { return int64(uint64(a) << (uint(b) & 63)) }
-func alShr(a, b int64) int64 { return a >> (uint(b) & 63) }
 func alAt(v any, i int64) any {
 	switch x := v.(type) {
 	case string:
@@ -154,6 +151,7 @@ func alDel(m map[any]any, k any) map[any]any {
 	for mk, mv := range m { if mk != k { out[mk] = mv } }
 	return out
 }
+func alAssert(ok bool, kind string) { if !ok { panic(kind + " contract failed") } }
 func alRecv() any { return nil }
 func alRecvTimeout(ms int64) any { _ = ms; return nil }
 func alQuasiquote(x any) any { return x }
@@ -174,6 +172,10 @@ func alUnquote(x any) any { return x }
 // import acr_supervisor as sup
 
 // import result
+
+// import acr_grpc_codec as gc
+
+// import acr_grpc_tls as gt
 
 // gRPC status 0: the call completed successfully.
 func grpcOk() int64 {
@@ -692,17 +694,6 @@ func makeGsconn(tr h2.H2transport, dec h2.Hpackctx, enc h2.Hpackctx, streams map
 	return GsConn{Tr: tr, Dec: dec, Enc: enc, Streams: streams, LastSid: lastSid, ContSid: contSid, ContChunks: contChunks, ContEs: contEs, ConnRecvWin: connRecvWin, ConnUnacked: connUnacked, ConnSendWin: connSendWin, PeerInitWin: peerInitWin, PeerMaxFrame: peerMaxFrame, GotSettings: gotSettings, GoawayIn: goawayIn, Wbuf: wbuf, RoutesDispatch: routesDispatch, RoutesPaths: routesPaths, Opts: opts, PeerCert: peerCert, PrefaceUntil: prefaceUntil, ContAt: contAt, ProgressAt: progressAt, Activity: activity, RxProgress: rxProgress, Watchers: watchers}
 }
 
-// Validated request header block: err is "" when well-formed.
-type GsReqHdrs struct {
-	Err string
-	Pseudo map[string]string
-	Headers map[string]string
-}
-
-func makeGsreqhdrs(err string, pseudo map[string]string, headers map[string]string) GsReqHdrs {
-	return GsReqHdrs{Err: err, Pseudo: pseudo, Headers: headers}
-}
-
 // Result of applying a SETTINGS payload: err is 0 or an HTTP/2 error code.
 type GsSet struct {
 	Err int64
@@ -723,536 +714,46 @@ func makeGspass(st GsConn, progressed bool) GsPass {
 	return GsPass{St: st, Progressed: progressed}
 }
 
-// Smaller of two integers.
-// local
-func imin(a int64, b int64) int64 {
-	if (a < b) {
-		return a
-	} else {
-		return b
-	}
-}
-
-// Convert a monotonic deadline to a receive timeout without expiring early.
-// local
-func msUntil(deadline int64, now int64) int64 {
-	if (deadline <= now) {
-		return 0
-	} else {
-		return ceilDiv(alWrap((deadline - now)), 1000000)
-	}
-}
-
-// Emit a flat concatenation of octets, most significant first, for fixed-width wire fields.
-// macro
-func grpcBeBytes(value any, width any) any {
-	octets := func(self any, i any, acc any) any {
-		if (i == width) {
-			return acc
-		} else {
-			v := func() any { if (i == 0) { return value }; return []any{alSym("fxshr"), value, (i * 8)} }()
-			return self(self, (i + 1), alCons([]any{alSym("bytes-byte"), []any{alSym("fxand"), v, 255}}, acc))
-		}
-	}
-	return alCons(alSym("cat"), octets(octets, 0, nil))
-}
-
-// Encode v as 4 big-endian bytes.
-// local
-func u32Be(v int64) string {
-	return grpcBeBytes(v, 4)
-}
-
-// Encode v as 2 big-endian bytes.
-// local
-func u16Be(v int64) string {
-	return grpcBeBytes(v, 2)
-}
-
-// Read a big-endian 16-bit integer at off.
-// local
-func rdU16(s string, off int64) int64 {
-	return (alWrap(alShl(alAt(s, off), 8)) | alAt(s, alWrap((off + 1))))
-}
-
-// Read a big-endian 32-bit integer at off.
-// local
-func rdU32(s string, off int64) int64 {
-	return (alWrap(alShl(alAt(s, off), 24)) | (alWrap(alShl(alAt(s, alWrap((off + 1))), 16)) | (alWrap(alShl(alAt(s, alWrap((off + 2))), 8)) | alAt(s, alWrap((off + 3))))))
-}
-
-// True when s begins with prefix.
-// local
-func startsWith(s string, prefix string) bool {
-	return ((alLen(s) >= alLen(prefix)) && alEqual(alSub(s, 0, alLen(prefix)), prefix))
-}
-
-// True when s ends with suffix.
-// local
-func endsWith(s string, suffix string) bool {
-	n := alLen(s)
-	k := alLen(suffix)
-	return ((n >= k) && alEqual(alSub(s, alWrap((n - k)), n), suffix))
-}
-
-// Upper-case hexadecimal digit for a nibble.
-// local
-func hexChar(n int64) string {
-	return alSub("0123456789ABCDEF", n, alWrap((n + 1)))
-}
-
-// Value of an ASCII hexadecimal digit, or -1.
-// local
-func hexVal(c int64) int64 {
-	if ((c >= 48) && (c <= 57)) {
-		return alWrap((c - 48))
-	} else if ((c >= 65) && (c <= 70)) {
-		return alWrap((c - 55))
-	} else if ((c >= 97) && (c <= 102)) {
-		return alWrap((c - 87))
-	} else {
-		return -1
-	}
-}
-
-// Percent-encode bytes outside printable ASCII and '%' (gRPC grpc-message encoding), plus a leading
-// or trailing space, which RFC 9113 Section 8.2.1 forbids at the edges of a field value.
-// local
-func pctEncLoop(s string, i int64, n int64, acc []string) string {
-	if (i >= n) {
-		return bytesConcat(reverse(acc))
-	} else {
-		c := alAt(s, i)
-		return pctEncLoop(
-			s,
-			alWrap((i + 1)),
-			n,
-			alCons(func() any { if ((c < 32) || (c > 126) || (c == 37) || ((c == 32) && ((i == 0) || (i == alWrap((n - 1)))))) { return alCat("%", hexChar(alShr(c, 4)), hexChar((c & 15))) }; return alSub(s, i, alWrap((i + 1))) }(), acc),
-		)
-	}
-}
-
 // Percent-encode a status message for the grpc-message header.
 func grpcPctEncode(s string) string {
-	return pctEncLoop(s, 0, alLen(s), nil)
-}
-
-// Decode %XX escapes; malformed escapes are kept verbatim as the gRPC spec requires.
-// local
-func pctDecLoop(s string, i int64, n int64, acc []string) string {
-	if (i >= n) {
-		return bytesConcat(reverse(acc))
-	} else {
-		c := alAt(s, i)
-		if ((c == 37) &&
-			(alWrap((i + 2)) < n) &&
-			(hexVal(alAt(s, alWrap((i + 1)))) >= 0) &&
-			(hexVal(alAt(s, alWrap((i + 2)))) >= 0)) {
-			return pctDecLoop(
-				s,
-				alWrap((i + 3)),
-				n,
-				alCons(bytesByte((alWrap(alShl(hexVal(alAt(s, alWrap((i + 1)))), 4)) | hexVal(alAt(s, alWrap((i + 2)))))), acc),
-			)
-		} else {
-			return pctDecLoop(s, alWrap((i + 1)), n, alCons(alSub(s, i, alWrap((i + 1))), acc))
-		}
-	}
+	return gc.grpcPctEncode(s)
 }
 
 // Decode a percent-encoded grpc-message value.
 func grpcPctDecode(s string) string {
-	return pctDecLoop(s, 0, alLen(s), nil)
-}
-
-// The standard Base64 alphabet.
-// local
-func b64Alpha() string {
-	return "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
-}
-
-// One Base64 output character for a 6-bit value.
-// local
-func b64Char(v int64) string {
-	return alSub(b64Alpha(), v, alWrap((v + 1)))
-}
-
-// Padded Base64 encoding, three input bytes per step.
-// local
-func b64EncLoop(s string, i int64, n int64, acc []string) string {
-	if (i >= n) {
-		return bytesConcat(reverse(acc))
-	} else {
-		r := alWrap((n - i))
-		b0 := alAt(s, i)
-		b1 := func() any { if (r > 1) { return alAt(s, alWrap((i + 1))) }; return 0 }()
-		b2 := func() any { if (r > 2) { return alAt(s, alWrap((i + 2))) }; return 0 }()
-		chunk := alCat(b64Char(alShr(b0, 2)), b64Char((alWrap(alShl((b0 & 3), 4)) | alShr(b1, 4))), func() any { if (r > 1) { return b64Char((alWrap(alShl((b1 & 15), 2)) | alShr(b2, 6))) }; return "=" }(), func() any { if (r > 2) { return b64Char((b2 & 63)) }; return "=" }())
-		return b64EncLoop(s, alWrap((i + 3)), n, alCons(chunk, acc))
-	}
+	return gc.grpcPctDecode(s)
 }
 
 // Base64-encode binary metadata ("-bin" header values).
 func grpcBase64Encode(s string) string {
-	return b64EncLoop(s, 0, alLen(s), nil)
-}
-
-// Value of a standard RFC 4648 Base64 character, or -1.
-// local
-func b64Val(c int64) int64 {
-	if ((c >= 65) && (c <= 90)) {
-		return alWrap((c - 65))
-	} else if ((c >= 97) && (c <= 122)) {
-		return alWrap((c - 71))
-	} else if ((c >= 48) && (c <= 57)) {
-		return alWrap((c + 4))
-	} else if (c == 43) {
-		return 62
-	} else if (c == 47) {
-		return 63
-	} else {
-		return -1
-	}
-}
-
-// Decode Base64 sextets from i, accumulating bits; nil on any invalid character.
-// local
-func b64DecLoop(s string, i int64, n int64, bits int64, nbits int64, acc []string) *string {
-	if (i >= n) {
-		if ((nbits >= 6) || (!((bits & alWrap((alWrap(alShl(1, nbits)) - 1))) == 0))) {
-			return nil
-		} else {
-			return bytesConcat(reverse(acc))
-		}
-	} else {
-		v := b64Val(alAt(s, i))
-		if (v < 0) {
-			return nil
-		} else {
-			b := ((alWrap(alShl(bits, 6)) | v) & 4095)
-			nb := alWrap((nbits + 6))
-			if (nb >= 8) {
-				return b64DecLoop(
-					s,
-					alWrap((i + 1)),
-					n,
-					b,
-					alWrap((nb - 8)),
-					alCons(bytesByte((alShr(b, alWrap((nb - 8))) & 255)), acc),
-				)
-			} else {
-				return b64DecLoop(s, alWrap((i + 1)), n, b, nb, acc)
-			}
-		}
-	}
-}
-
-// Strip trailing '=' padding (at most two) before decoding.
-// local
-func b64UnpaddedLen(s string, n int64, k int64) int64 {
-	if ((n > 0) && (k < 2) && (alAt(s, alWrap((n - 1))) == 61)) {
-		return b64UnpaddedLen(s, alWrap((n - 1)), alWrap((k + 1)))
-	} else {
-		return n
-	}
+	return gc.grpcBase64Encode(s)
 }
 
 // Decode padded or unpadded Base64 (gRPC binary metadata); nil when malformed.
 func grpcBase64Decode(s string) *string {
-	n := b64UnpaddedLen(s, alLen(s), 0)
-	r := alMod(n, 4)
-	pad := alWrap((alLen(s) - n))
-	if ((r == 1) || ((pad > 0) && ((r < 2) || (!(pad == alWrap((4 - r))))))) {
-		return nil
-	} else {
-		return b64DecLoop(s, 0, n, 0, 0, nil)
-	}
-}
-
-// Parse decimal digits s[i..n) into an integer; -1 when any byte is not a digit.
-// local
-func parseDigits(s string, i int64, n int64, acc int64) int64 {
-	if (i >= n) {
-		return acc
-	} else {
-		c := alAt(s, i)
-		if ((c >= 48) && (c <= 57)) {
-			return parseDigits(s, alWrap((i + 1)), n, alWrap((alWrap((acc * 10)) + alWrap((c - 48)))))
-		} else {
-			return -1
-		}
-	}
-}
-
-// Ceiling division for non-negative operands.
-// local
-func ceilDiv(a int64, b int64) int64 {
-	return alWrap(alDiv(alWrap((a + alWrap((b - 1)))), b))
-}
-
-// Parse a grpc-timeout value (1..8 ASCII digits plus unit H, M, S, m, u or n) into milliseconds,
-// rounding sub-millisecond units up; -1 when malformed.
-func grpcParseTimeout(s string) int64 {
-	n := alLen(s)
-	if ((n < 2) || (n > 9)) {
-		return -1
-	} else {
-		v := parseDigits(s, 0, alWrap((n - 1)), 0)
-		unit := alAt(s, alWrap((n - 1)))
-		if (v < 0) {
-			return -1
-		} else if (unit == 72) {
-			return alWrap((v * 3600000))
-		} else if (unit == 77) {
-			return alWrap((v * 60000))
-		} else if (unit == 83) {
-			return alWrap((v * 1000))
-		} else if (unit == 109) {
-			return v
-		} else if (unit == 117) {
-			return ceilDiv(v, 1000)
-		} else if (unit == 110) {
-			return ceilDiv(v, 1000000)
-		} else {
-			return -1
-		}
-	}
-}
-
-// Format a millisecond deadline as grpc-timeout ("250m", or whole seconds when too large); a non-positive
-// one is "0m" and seconds round up without overflowing, so the value is always 1..8 digits plus a unit.
-func grpcFormatTimeout(ms int64) string {
-	if (ms <= 0) {
-		return "0m"
-	} else if (ms <= 99999999) {
-		return alCat(alStr(ms), "m")
-	} else {
-		return alCat(alStr(imin(
-			alWrap((alWrap(alDiv(ms, 1000)) + func() any { if (alMod(ms, 1000) == 0) { return 0 }; return 1 }())),
-			99999999,
-		)), "S")
-	}
-}
-
-// Map a non-200 HTTP status to a gRPC code (gRPC HTTP-to-gRPC status mapping).
-func grpcHttpStatusToCode(status int64) int64 {
-	if (status == 400) {
-		return 13
-	} else if (status == 401) {
-		return 16
-	} else if (status == 403) {
-		return 7
-	} else if (status == 404) {
-		return 12
-	} else if ((status == 429) || (status == 502) || (status == 503) || (status == 504)) {
-		return 14
-	} else {
-		return 2
-	}
-}
-
-// True for a valid lowercase metadata name byte: a-z, 0-9, '-', '_', '.'.
-// local
-func mdNameByteOk(c int64) bool {
-	return (((c >= 97) && (c <= 122)) || ((c >= 48) && (c <= 57)) || (c == 45) || (c == 95) || (c == 46))
-}
-
-// Check every byte of a metadata name from i.
-// local
-func mdNameLoop(s string, i int64, n int64) bool {
-	if (i >= n) {
-		return true
-	} else if alTruthy(mdNameByteOk(alAt(s, i))) {
-		return mdNameLoop(s, alWrap((i + 1)), n)
-	} else {
-		return nil
-	}
-}
-
-// True for a non-empty, lowercase gRPC metadata name.
-// local
-func mdNameOk(s string) bool {
-	return alAnd((alLen(s) > 0), func() any { return mdNameLoop(s, 0, alLen(s)) })
-}
-
-// Check every byte of an ASCII metadata value from i (printable ASCII and space only).
-// local
-func mdValueLoop(s string, i int64, n int64) bool {
-	if (i >= n) {
-		return true
-	} else if ((alAt(s, i) >= 32) && (alAt(s, i) <= 126)) {
-		return mdValueLoop(s, alWrap((i + 1)), n)
-	} else {
-		return nil
-	}
-}
-
-// True for a printable-ASCII metadata value.
-// local
-func mdValueOk(s string) bool {
-	return mdValueLoop(s, 0, alLen(s))
-}
-
-// Names an application may never set as custom metadata (transport and gRPC-reserved headers).
-// local
-func mdReserved(k string) bool {
-	return alOr(
-		startsWith(k, "grpc-"),
-		func() any {
-			return (alEqual(k, "content-type") ||
-				alEqual(k, "te") ||
-				alEqual(k, "user-agent") ||
-				alEqual(k, "host") ||
-				alEqual(k, "connection") ||
-				alEqual(k, "keep-alive") ||
-				alEqual(k, "proxy-connection") ||
-				alEqual(k, "transfer-encoding") ||
-				alEqual(k, "upgrade") ||
-				alEqual(k, "content-length"))
-		},
-	)
-}
-
-// Encode custom metadata into wire header pairs: names are lowercased, reserved or invalid names
-// are dropped, "-bin" values are Base64-encoded, and other values have surrounding SP/HTAB trimmed
-// (RFC 9113 Section 8.2.1 forbids them on the wire) and must be printable ASCII.
-// local
-func mdToWire(md map[string]string, keys []string, acc []struct{ Head string; Tail string }) []struct{ Head string; Tail string } {
-	if (keys == nil) {
-		return reverse(acc)
-	} else {
-		k0 := alHead(keys)
-		k := stringDowncase(k0)
-		v0 := alGet(md, k0)
-		start := mdLeft(v0, 0, alLen(v0))
-		v := func() any { if alTruthy(endsWith(k, "-bin")) { return v0 }; return alSub(v0, start, mdRight(v0, start, alLen(v0))) }()
-		if ((!alTruthy(mdNameOk(k))) || alTruthy(mdReserved(k))) {
-			return mdToWire(md, alTail(keys), acc)
-		} else if alTruthy(endsWith(k, "-bin")) {
-			return mdToWire(md, alTail(keys), alCons(alCons(k, grpcBase64Encode(v)), acc))
-		} else if alTruthy(mdValueOk(v)) {
-			return mdToWire(md, alTail(keys), alCons(alCons(k, v), acc))
-		} else {
-			return mdToWire(md, alTail(keys), acc)
-		}
-	}
-}
-
-// Trim HTTP optional whitespace from the left of one metadata value.
-// local
-func mdLeft(s string, i int64, end int64) int64 {
-	if ((i < end) && ((alAt(s, i) == 32) || (alAt(s, i) == 9))) {
-		return mdLeft(s, alWrap((i + 1)), end)
-	} else {
-		return i
-	}
-}
-
-// Trim HTTP optional whitespace from the right of one metadata value.
-// local
-func mdRight(s string, start int64, end int64) int64 {
-	if ((start < end) && ((alAt(s, alWrap((end - 1))) == 32) || (alAt(s, alWrap((end - 1))) == 9))) {
-		return mdRight(s, start, alWrap((end - 1)))
-	} else {
-		return end
-	}
-}
-
-// Decode each comma-separated binary metadata occurrence; nil if any occurrence is malformed.
-// local
-func mdBinDecode(s string, i int64, acc []string) []string {
-	comma := bytesFindByte(s, i, 44)
-	end := func() any { if (comma < 0) { return alLen(s) }; return comma }()
-	start := mdLeft(s, i, end)
-	v := grpcBase64Decode(alSub(s, start, mdRight(s, start, end)))
-	if (v == nil) {
-		return nil
-	} else if (comma < 0) {
-		return reverse(alCons(v, acc))
-	} else {
-		return mdBinDecode(s, alWrap((comma + 1)), alCons(v, acc))
-	}
-}
-
-// Use a key that cannot occur on the wire to retain repeated binary values alongside the first.
-// local
-func mdBinKey(k string) string {
-	return alCat(":grpc-bin:", k)
+	return gc.grpcBase64Decode(s)
 }
 
 // Read all decoded occurrences of a binary metadata key, in wire order.
 // The ordinary metadata lookup still returns the first occurrence for compatibility.
 func grpcBinaryMetadataValues(md map[string]string, k string) []string {
-	multi := mdBinKey(k)
-	if alHas(md, multi) {
-		return mdBinDecode(alGet(md, multi), 0, nil)
-	} else if (alTruthy(endsWith(k, "-bin")) && alHas(md, k)) {
-		return []any{alGet(md, k)}
-	} else {
-		return nil
-	}
+	return gc.grpcBinaryMetadataValues(md, k)
 }
 
-// Decode binary metadata, retaining repeated occurrences and dropping malformed values.
-// local
-func mdFromWire(hdrs map[string]string, keys []string, acc map[string]string) map[string]string {
-	if (keys == nil) {
-		return acc
-	} else {
-		k := alHead(keys)
-		v := alGet(hdrs, k)
-		if alTruthy(endsWith(k, "-bin")) {
-			ds := mdBinDecode(v, 0, nil)
-			return mdFromWire(
-				hdrs,
-				alTail(keys),
-				func() any {
-					if (ds == nil) {
-						return acc
-					} else if (alTail(ds) == nil) {
-						return alPut(acc, k, alHead(ds))
-					} else {
-						return alPut(alPut(acc, k, alHead(ds)), mdBinKey(k), v)
-					}
-				}(),
-			)
-		} else {
-			return mdFromWire(hdrs, alTail(keys), alPut(acc, k, v))
-		}
-	}
+// Parse a grpc-timeout value (1..8 ASCII digits plus unit H, M, S, m, u or n) into milliseconds,
+// rounding sub-millisecond units up; -1 when malformed.
+func grpcParseTimeout(s string) int64 {
+	return gc.grpcParseTimeout(s)
 }
 
-// Decode all "-bin" values of a header map.
-// local
-func mdDecode(hdrs map[string]string) map[string]string {
-	return mdFromWire(hdrs, mapKeys(hdrs), map[any]any{})
+// Format a millisecond deadline as grpc-timeout ("250m", or whole seconds when too large).
+func grpcFormatTimeout(ms int64) string {
+	return gc.grpcFormatTimeout(ms)
 }
 
-// Convert a list of header pairs into a map (later duplicates overwrite earlier ones).
-// local
-func pairsToMap(ps []struct{ Head string; Tail string }, acc map[string]string) map[string]string {
-	if (ps == nil) {
-		return acc
-	} else {
-		return pairsToMap(alTail(ps), alPut(acc, alHead(alHead(ps)), alTail(alHead(ps))))
-	}
-}
-
-// True when a content-type names the gRPC protocol ("application/grpc", "+proto", ";params").
-// local
-func grpcContentTypeP(ct string) bool {
-	c := stringDowncase(ct)
-	return alOr(
-		alEqual(c, "application/grpc"),
-		func() any {
-			return alOr(
-				startsWith(c, "application/grpc+"),
-				func() any {
-					return startsWith(c, "application/grpc;")
-				},
-			)
-		},
-	)
+// Map a non-200 HTTP status to a gRPC code (gRPC HTTP-to-gRPC status mapping).
+func grpcHttpStatusToCode(status int64) int64 {
+	return gc.grpcHttpStatusToCode(status)
 }
 
 // Build a unary handler reply.
@@ -1351,144 +852,24 @@ func gsNormOpts(o GrpcServerOpts) GrpcServerOpts {
 		clampOpt(grpcserveroptsMaxRecv(o), 4194304, 1, grpcMaxMessage()),
 		clampOpt(grpcserveroptsMaxSend(o), 4194304, 1, grpcMaxMessage()),
 		clampOpt(grpcserveroptsMaxStreams(o), 100, 1, 2147483647),
-		func() any { if (grpcserveroptsMaxHandlerMs(o) > 0) { return imin(grpcserveroptsMaxHandlerMs(o), 1000000000) }; return 0 }(),
+		func() any { if (grpcserveroptsMaxHandlerMs(o) > 0) { return gc.imin(grpcserveroptsMaxHandlerMs(o), 1000000000) }; return 0 }(),
 		clampOpt(grpcserveroptsAcceptors(o), 4, 1, 256),
 		clampOpt(grpcserveroptsHandshakeMs(o), 10000, 1, 86400000),
 		clampOpt(grpcserveroptsIdleMs(o), 15000, 1, 86400000),
 	)
 }
 
-// A single TLS application direction; each actor owns only its own record keys and sequence.
-type GrpcTlsDir struct {
-	Secret string
-	Key string
-	Iv string
-	SeqHi int64
-	SeqLo int64
-}
-
-func makeGrpctlsdir(secret string, key string, iv string, seqHi int64, seqLo int64) GrpcTlsDir {
-	return GrpcTlsDir{Secret: secret, Key: key, Iv: iv, SeqHi: seqHi, SeqLo: seqLo}
-}
-
-// Create an I/O deadline once, not once per record or TCP wait.
-// local
-// !caps: !io
-func tlsUntil(ms int64) int64 {
-	if (ms < 0) {
-		return -1
-	} else {
-		return alWrap((net.acrMonotonicNs() + alWrap((imin(ms, 86400000) * 1000000))))
-	}
-}
-
-// Get the remaining budget for a record-layer socket operation.
-// local
-// !caps: !io
-func tlsLeft(until int64) int64 {
-	if (until < 0) {
-		return -1
-	} else {
-		return msUntil(until, net.acrMonotonicNs())
-	}
-}
-
-// Reserve the final record number to detect exhaustion before nonce reuse.
-// local
-func tlsDirLive(d GrpcTlsDir) bool {
-	return (!((grpctlsdirSeqHi(d) == 4294967295) && (grpctlsdirSeqLo(d) == 4294967295)))
-}
-
-// Advance after exactly one successfully authenticated or transmitted record.
-// local
-func tlsDirNext(d GrpcTlsDir) GrpcTlsDir {
-	lo := alWrap((grpctlsdirSeqLo(d) + 1))
-	if (lo > 4294967295) {
-		return grpctlsdirWithSeqHi(grpctlsdirWithSeqLo(d, 0), alWrap((grpctlsdirSeqHi(d) + 1)))
-	} else {
-		return grpctlsdirWithSeqLo(d, lo)
-	}
-}
-
-// KeyUpdate installs the next traffic secret and restarts this direction at sequence zero.
-// local
-func tlsDirRotate(d GrpcTlsDir) GrpcTlsDir {
-	sec := tls.hkdfExpandLabel(grpctlsdirSecret(d), "traffic upd", "", 32)
-	return makeGrpctlsdir(
-		sec,
-		tls.hkdfExpandLabel(sec, "key", "", alLen(grpctlsdirKey(d))),
-		tls.hkdfExpandLabel(sec, "iv", "", 12),
-		0,
-		0,
-	)
-}
-
-// XOR the TLS static IV and padded sequence number, both exactly twelve bytes.
-// local
-func tlsNonceXor(iv string, seq string, i int64, acc []string) string {
-	if (i < 0) {
-		return bytesConcat(acc)
-	} else {
-		return tlsNonceXor(iv, seq, alWrap((i - 1)), alCons(bytesByte((alAt(iv, i) ^ alAt(seq, i))), acc))
-	}
-}
-
-// Derive the nonce from the current direction's record sequence.
-// local
-func tlsDirNonce(d GrpcTlsDir) string {
-	return tlsNonceXor(
-		grpctlsdirIv(d),
-		alCat(u32Be(0), u32Be(grpctlsdirSeqHi(d)), u32Be(grpctlsdirSeqLo(d))),
-		11,
-		nil,
-	)
-}
-
-// Encrypt one TLSInnerPlaintext using the negotiated cipher's key and the exact outer header as AAD.
-// local
-// !caps: !io
-func tlsRecordWrite(fd int64, d GrpcTlsDir, typ int64, body string, until int64) bool {
-	if (!alTruthy(tlsDirLive(d))) {
-		return nil
-	} else {
-		key := grpctlsdirKey(d)
-		nonce := tlsDirNonce(d)
-		header := alCat(bytesByte(23), u16Be(771), u16Be(alWrap((alLen(body) + 17))))
-		inner := alCat(body, bytesByte(typ))
-		wire := alCat(header, func() any { if (alLen(key) == 16) { return tls.aes128GcmEncrypt(key, nonce, header, inner) }; return tls.aeadEncrypt(key, nonce, header, inner) }())
-		left := tlsLeft(until)
-		return ((!(left == 0)) && alEqual(net.acrTcpWriteOpt(fd, wire, left), alLen(wire)))
-	}
-}
-
-// Emit one KeyUpdate under the old key; return the next write epoch only on success.
-// local
-// !caps: !io
-func tlsWriteUpdate(fd int64, d GrpcTlsDir, request bool, until int64) *GrpcTlsDir {
-	if alTruthy(tlsRecordWrite(
-		fd,
-		d,
-		22,
-		alCat(bytesByte(24), u32Be(func() any { if alTruthy(request) { return 257 }; return 256 }())),
-		until,
-	)) {
-		return tlsDirRotate(d)
-	} else {
-		panic("non-exhaustive")
-	}
-}
-
 // Give each authenticated requested KeyUpdate priority over the next application record.
 // local
 // !caps: (!io !actors)
-func tlsWriteOwed(fd int64, d GrpcTlsDir, until int64) *GrpcTlsDir {
+func tlsWriteOwed(fd int64, d gt.Grpctlsdir, until int64) *gt.Grpctlsdir {
 	__xar_msg := alRecvTimeout(0) // recv-match
 	if __xar_msg == nil {
 		return d
 	} else {
 		__xar_m := alAt(__xar_msg, 1)
 		if _, ok := __xar_m.(GrpcTlsPeerUpdated); ok {
-			next := tlsWriteUpdate(fd, d, nil, until)
+			next := gt.tlsWriteUpdate(fd, d, nil, until)
 			if (next == nil) {
 				return nil
 			} else {
@@ -1502,14 +883,14 @@ func tlsWriteOwed(fd int64, d GrpcTlsDir, until int64) *GrpcTlsDir {
 // Chunk a transport write into TLS records, sharing the same deadline throughout.
 // local
 // !caps: (!io !actors)
-func tlsWriteData(fd int64, d GrpcTlsDir, data string, off int64, until int64) *GrpcTlsDir {
+func tlsWriteData(fd int64, d gt.Grpctlsdir, data string, off int64, until int64) *gt.Grpctlsdir {
 	if (off == alLen(data)) {
 		return d
 	} else {
-		end := imin(alLen(data), alWrap((off + 16384)))
+		end := gc.imin(alLen(data), alWrap((off + 16384)))
 		ready := tlsWriteOwed(fd, d, until)
-		if ((!(ready == nil)) && alTruthy(tlsRecordWrite(fd, ready, 23, alSub(data, off, end), until))) {
-			return tlsWriteData(fd, tlsDirNext(ready), data, end, until)
+		if ((!(ready == nil)) && alTruthy(gt.tlsRecordWrite(fd, ready, 23, alSub(data, off, end), until))) {
+			return tlsWriteData(fd, gt.tlsDirNext(ready), data, end, until)
 		} else {
 			panic("non-exhaustive")
 		}
@@ -1520,13 +901,13 @@ func tlsWriteData(fd int64, d GrpcTlsDir, data string, off int64, until int64) *
 // without attempting another encrypted record at that record number.
 // local
 // !caps: (!io !actors !try)
-func tlsWriterLoop(fd int64, d *GrpcTlsDir, closed bool) AlSym {
+func tlsWriterLoop(fd int64, d *gt.Grpctlsdir, closed bool) AlSym {
 	me := self()
 	__xar_msg := alRecv() // recv-match
 	if false {
-		next := func() any { if (d == nil) { return nil }; return tlsWriteData(fd, d, data, 0, tlsUntil(ms)) }()
+		next := func() any { if (d == nil) { return nil }; return tlsWriteData(fd, d, data, 0, gt.tlsUntil(ms)) }()
 		done := func() any { if ((d == nil) || (!(next == nil))) { return closed }; return net.acrTcpClose(fd) }()
-		if alTruthy(grpcSend(
+		if alTruthy(gt.grpcSend(
 			reply,
 			h2.h2trwriteres(me, func() any { if (next == nil) { return nil }; return alLen(data) }()),
 		)) {
@@ -1549,7 +930,7 @@ func tlsWriterLoop(fd int64, d *GrpcTlsDir, closed bool) AlSym {
 		return tlsWriterUpdate(fd, d, closed, nil)
 	}
 	if false {
-		grpcSend(reply, h2.h2trreadres(me, nil))
+		gt.grpcSend(reply, h2.h2trreadres(me, nil))
 		return tlsWriterLoop(fd, d, closed)
 	}
 	if false {
@@ -1557,11 +938,11 @@ func tlsWriterLoop(fd int64, d *GrpcTlsDir, closed bool) AlSym {
 			if (d == nil) {
 				return closed
 			} else {
-				tlsRecordWrite(fd, d, 21, u16Be(256), tlsUntil(500))
+				gt.tlsRecordWrite(fd, d, 21, gc.u16Be(256), gt.tlsUntil(500))
 				return net.acrTcpClose(fd)
 			}
 		}()
-		grpcSend(reply, h2.h2trcloseres(me, done))
+		gt.grpcSend(reply, h2.h2trcloseres(me, done))
 		if alTruthy(done) {
 			return alSym("closed")
 		} else {
@@ -1574,11 +955,11 @@ func tlsWriterLoop(fd int64, d *GrpcTlsDir, closed bool) AlSym {
 // An explicit or peer-requested update follows the same failure-to-close rule as application writes.
 // local
 // !caps: (!io !actors !try)
-func tlsWriterUpdate(fd int64, d *GrpcTlsDir, closed bool, request bool) AlSym {
+func tlsWriterUpdate(fd int64, d *gt.Grpctlsdir, closed bool, request bool) AlSym {
 	if (d == nil) {
 		return tlsWriterLoop(fd, nil, closed)
 	} else {
-		next := tlsWriteUpdate(fd, d, request, tlsUntil(1500))
+		next := gt.tlsWriteUpdate(fd, d, request, gt.tlsUntil(1500))
 		return tlsWriterLoop(
 			fd,
 			next,
@@ -1587,228 +968,111 @@ func tlsWriterUpdate(fd int64, d *GrpcTlsDir, closed bool, request bool) AlSym {
 	}
 }
 
-// Read exact record bytes under one absolute deadline, even if bytes arrive a little at a time.
-// local
-// !caps: !io
-func tlsReadExact(fd int64, n int64, until int64, acc []string) *string {
-	if (n == 0) {
-		return bytesConcat(reverse(acc))
-	} else {
-		left := tlsLeft(until)
-		c := func() any { if (left == 0) { return nil }; return net.acrTcpReadOpt(fd, n, left) }()
-		if ((c == nil) || (alLen(c) == 0)) {
-			return nil
-		} else {
-			return tlsReadExact(fd, alWrap((n - alLen(c))), until, alCons(c, acc))
-		}
-	}
-}
-
-// Remove authenticated padding and reject invalid inner types or oversized content.
-// local
-func tlsInner(s string, i int64) *struct{ Head int64; Tail string } {
-	if (i < 0) {
-		return nil
-	} else {
-		typ := alAt(s, i)
-		if (typ == 0) {
-			return tlsInner(s, alWrap((i - 1)))
-		} else if ((i <= 16384) && ((typ == 23) || ((i > 0) && ((typ == 21) || (typ == 22))))) {
-			return alCons(typ, alSub(s, 0, i))
-		} else {
-			return nil
-		}
-	}
-}
-
-// Authenticate exactly one encrypted application-epoch record, keeping its type visible.
-// local
-// !caps: !io
-func tlsRecordRead(fd int64, d GrpcTlsDir, until int64) *struct{ Head int64; Tail string } {
-	header := func() any { if alTruthy(tlsDirLive(d)) { return tlsReadExact(fd, 5, until, nil) }; return nil }()
-	if ((header == nil) || (!(alAt(header, 0) == 23)) || (!(rdU16(header, 1) == 771))) {
-		return nil
-	} else {
-		n := rdU16(header, 3)
-		wire := func() any { if ((n >= 17) && (n <= 16640)) { return tlsReadExact(fd, n, until, nil) }; return nil }()
-		key := grpctlsdirKey(d)
-		nonce := tlsDirNonce(d)
-		inner := func() any {
-			if (wire == nil) {
-				return nil
-			} else if (alLen(key) == 16) {
-				return tls.aes128GcmDecrypt(key, nonce, header, wire)
-			} else {
-				return tls.aeadDecrypt(key, nonce, header, wire)
-			}
-		}()
-		if (inner == nil) {
-			return nil
-		} else {
-			return tlsInner(inner, alWrap((alLen(inner) - 1)))
-		}
-	}
-}
-
-// Skip length-prefixed NewSessionTicket extensions, rejecting any truncated extension.
-// local
-func tlsTicketExtensions(msg string, off int64, end int64) bool {
-	if (off == end) {
-		return true
-	} else if (alWrap((off + 4)) > end) {
-		return nil
-	} else {
-		return tlsTicketExtensions(msg, alWrap((alWrap((off + 4)) + rdU16(msg, alWrap((off + 2))))), end)
-	}
-}
-
-// Tickets are deliberately not cached, but must still have well-formed vectors.
-// local
-func tlsTicketOk(msg string) bool {
-	end := alLen(msg)
-	return alAnd(
-		(end >= 17),
-		func() any {
-			return func() any {
-				ticket := alWrap((13 + alAt(msg, 12)))
-				return alAnd(
-					(alWrap((ticket + 2)) <= end),
-					func() any {
-						return func() any {
-							n := rdU16(msg, ticket)
-							ext := alWrap((alWrap((ticket + 2)) + n))
-							return alAnd(
-								(n > 0),
-								func() any {
-									return alAnd(
-										(alWrap((ext + 2)) <= end),
-										func() any {
-											return alAnd(
-												(alWrap((alWrap((ext + 2)) + rdU16(msg, ext))) == end),
-												func() any {
-													return tlsTicketExtensions(msg, alWrap((ext + 2)), end)
-												},
-											)
-										},
-									)
-								},
-							)
-						}()
-					},
-				)
-			}()
-		},
-	)
-}
-
-// A bounded in-progress post-handshake message, with fragments held newest first.
-type GrpcTlsPost struct {
-	Parts []string
-	Have int64
-	Need int64
-}
-
-func makeGrpctlspost(parts []string, have int64, need int64) GrpcTlsPost {
-	return GrpcTlsPost{Parts: parts, Have: have, Need: need}
-}
-
 // Consume post-handshake messages in order. KeyUpdate changes read epochs immediately and
 // queues exactly one write notification for each update_requested, never for an unrequested update.
 // local
 // !caps: (!actors !try)
-func tlsPostRead(d GrpcTlsDir, body string, off int64, p GrpcTlsPost, client bool, writer AlPid[GrpcTlsCtl]) *struct{ Head GrpcTlsDir; Tail GrpcTlsPost } {
-	if (off == alLen(body)) {
-		return alCons(d, p)
-	} else {
-		have := grpctlspostHave(p)
-		need := grpctlspostNeed(p)
-		n := imin(alWrap((need - have)), alWrap((alLen(body) - off)))
-		end := alWrap((off + n))
-		parts := alCons(alSub(body, off, end), grpctlspostParts(p))
-		total := alWrap((have + n))
-		if (total < need) {
-			return alCons(d, makeGrpctlspost(parts, total, need))
-		} else if (need == 4) {
-			hdr := bytesConcat(reverse(parts))
-			typ := alAt(hdr, 0)
-			size := alWrap((4 + (rdU32(hdr, 0) & 16777215)))
-			if ((alTruthy(client) && (typ == 4) && (size >= 17) && (size <= 131850)) ||
-				((typ == 24) && (size == 5))) {
-				return tlsPostRead(d, body, end, makeGrpctlspost([]any{hdr}, 4, size), client, writer)
-			} else {
-				panic("non-exhaustive")
-			}
+func tlsPostRead(d gt.Grpctlsdir, body string, off int64, p gt.Grpctlspost, client bool, writer AlPid[GrpcTlsCtl]) P {
+	result_2 := func() P {
+		if (off == alLen(body)) {
+			return alCons(d, p)
 		} else {
-			msg := bytesConcat(reverse(parts))
-			empty := makeGrpctlspost(nil, 0, 4)
-			if (alAt(msg, 0) == 4) {
-				if alTruthy(tlsTicketOk(msg)) {
-					return tlsPostRead(d, body, end, empty, client, writer)
+			have := gt.grpctlspostHave(p)
+			need := gt.grpctlspostNeed(p)
+			n := gc.imin(alWrap((need - have)), alWrap((alLen(body) - off)))
+			end := alWrap((off + n))
+			parts := alCons(alSub(body, off, end), gt.grpctlspostParts(p))
+			total := alWrap((have + n))
+			if (total < need) {
+				return alCons(d, gt.makeGrpctlspost(parts, total, need))
+			} else if (need == 4) {
+				hdr := bytesConcat(reverse(parts))
+				typ := alAt(hdr, 0)
+				size := alWrap((4 + (gc.rdU32(hdr, 0) & 16777215)))
+				if ((alTruthy(client) && (typ == 4) && (size >= 17) && (size <= 131850)) ||
+					((typ == 24) && (size == 5))) {
+					return tlsPostRead(d, body, end, gt.makeGrpctlspost([]any{hdr}, 4, size), client, writer)
 				} else {
 					panic("non-exhaustive")
 				}
 			} else {
-				request := alAt(msg, 4)
-				if ((end == alLen(body)) &&
-					(request <= 1) &&
-					((request == 0) || alTruthy(grpcSend(writer, GrpcTlsPeerUpdated{})))) {
-					return alCons(tlsDirRotate(d), empty)
+				msg := bytesConcat(reverse(parts))
+				empty := gt.makeGrpctlspost(nil, 0, 4)
+				if (alAt(msg, 0) == 4) {
+					if alTruthy(gt.tlsTicketOk(msg)) {
+						return tlsPostRead(d, body, end, empty, client, writer)
+					} else {
+						panic("non-exhaustive")
+					}
 				} else {
-					panic("non-exhaustive")
+					request := alAt(msg, 4)
+					if ((end == alLen(body)) &&
+						(request <= 1) &&
+						((request == 0) || alTruthy(gt.grpcSend(writer, GrpcTlsPeerUpdated{})))) {
+						return alCons(gt.tlsDirRotate(d), empty)
+					} else {
+						panic("non-exhaustive")
+					}
 				}
 			}
 		}
-	}
+	}()
+	alAssert(alTruthy(pair(gt.grpctlsdir, gt.grpctlspost)), "ensures")
+	return result_2
 }
 
 // Read through post-handshake records while reporting updates immediately, even without HTTP/2 data.
 // local
 // !caps: (!io !actors !try)
-func tlsReadData(fd int64, d GrpcTlsDir, client bool, writer AlPid[GrpcTlsCtl], until int64, p GrpcTlsPost, budget int64) *struct{ Head GrpcTlsDir; Tail string } {
-	r := func() any { if (budget > 0) { return tlsRecordRead(fd, d, until) }; return nil }()
-	if (r == nil) {
-		return nil
-	} else {
-		next := tlsDirNext(d)
-		typ := alHead(r)
-		body := alTail(r)
-		if (typ == 22) {
-			up := tlsPostRead(next, body, 0, p, client, writer)
-			if (up == nil) {
-				return nil
-			} else {
-				return tlsReadData(fd, alHead(up), client, writer, until, alTail(up), alWrap((budget - 1)))
-			}
-		} else if (!(grpctlspostHave(p) == 0)) {
+func tlsReadData(fd int64, d gt.Grpctlsdir, client bool, writer AlPid[GrpcTlsCtl], until int64, p gt.Grpctlspost, budget int64) P {
+	result_2 := func() P {
+		r := func() any { if (budget > 0) { return gt.tlsRecordRead(fd, d, until) }; return nil }()
+		if (r == nil) {
 			return nil
-		} else if ((typ == 23) && (alLen(body) > 0)) {
-			return alCons(next, body)
-		} else if (typ == 23) {
-			return tlsReadData(fd, next, client, writer, until, p, alWrap((budget - 1)))
-		} else if alEqual(body, u16Be(256)) {
-			return alCons(next, "")
 		} else {
-			return nil
+			next := gt.tlsDirNext(d)
+			typ := alHead(r)
+			body := alTail(r)
+			if (typ == 22) {
+				up := tlsPostRead(next, body, 0, p, client, writer)
+				if (up == nil) {
+					return nil
+				} else {
+					return tlsReadData(fd, alHead(up), client, writer, until, alTail(up), alWrap((budget - 1)))
+				}
+			} else if (!(gt.grpctlspostHave(p) == 0)) {
+				return nil
+			} else if ((typ == 23) && (alLen(body) > 0)) {
+				return alCons(next, body)
+			} else if (typ == 23) {
+				return tlsReadData(fd, next, client, writer, until, p, alWrap((budget - 1)))
+			} else if alEqual(body, gc.u16Be(256)) {
+				return alCons(next, "")
+			} else {
+				return nil
+			}
 		}
-	}
+	}()
+	alAssert(alTruthy(pair(gt.grpctlsdir, str)), "ensures")
+	return result_2
 }
 
 // Read for the H2 consumer; terminal reads end the actor, which the consumer can monitor.
 // local
 // !caps: (!io !actors !try)
-func tlsReaderLoop(fd int64, d GrpcTlsDir, buf string, client bool, writer AlPid[GrpcTlsCtl]) AlSym {
+func tlsReaderLoop(fd int64, d gt.Grpctlsdir, buf string, client bool, writer AlPid[GrpcTlsCtl]) AlSym {
 	me := self()
 	__xar_msg := alRecv() // recv-match
 	if false {
-		r := func() any { if (alLen(buf) > 0) { return alCons(d, buf) }; return tlsReadData(fd, d, client, writer, tlsUntil(ms), makeGrpctlspost(nil, 0, 4), 32) }()
+		r := func() any { if (alLen(buf) > 0) { return alCons(d, buf) }; return tlsReadData(fd, d, client, writer, gt.tlsUntil(ms), gt.makeGrpctlspost(nil, 0, 4), 32) }()
 		if ((r == nil) || (alLen(alTail(r)) == 0)) {
-			grpcSend(reply, h2.h2trreadres(me, func() any { if (r == nil) { return nil }; return "" }()))
+			gt.grpcSend(reply, h2.h2trreadres(me, func() any { if (r == nil) { return nil }; return "" }()))
 			return alSym("input-ended")
 		} else {
 			data := alTail(r)
 			n := alLen(data)
-			take := func() any { if (maxBytes > 0) { return imin(n, maxBytes) }; return n }()
-			if alTruthy(grpcSend(reply, h2.h2trreadres(me, alSub(data, 0, take)))) {
+			take := func() any { if (maxBytes > 0) { return gc.imin(n, maxBytes) }; return n }()
+			if alTruthy(gt.grpcSend(reply, h2.h2trreadres(me, alSub(data, 0, take)))) {
 				return tlsReaderLoop(fd, alHead(r), alSub(data, take, n), client, writer)
 			} else {
 				return alSym("reply-failed")
@@ -1816,11 +1080,11 @@ func tlsReaderLoop(fd int64, d GrpcTlsDir, buf string, client bool, writer AlPid
 		}
 	}
 	if false {
-		grpcSend(reply, h2.h2trcloseres(me, true))
+		gt.grpcSend(reply, h2.h2trcloseres(me, true))
 		return alSym("closed")
 	}
 	if false {
-		grpcSend(reply, h2.h2trwriteres(me, nil))
+		gt.grpcSend(reply, h2.h2trwriteres(me, nil))
 		return tlsReaderLoop(fd, d, buf, client, writer)
 	}
 	return tlsReaderLoop(fd, d, buf, client, writer)
@@ -1833,8 +1097,8 @@ func tlsReaderLoop(fd int64, d GrpcTlsDir, buf string, client bool, writer AlPid
 func tlsSplit(conn tls.Tlsconnection) struct{ Head h2.H2transport; Tail AlPid[GrpcTlsCtl] } {
 	_ = conn
 	if false {
-		c := makeGrpctlsdir(cs, ck, ci, alAt(cq, 1), alAt(cq, 2))
-		s := makeGrpctlsdir(ss, sk, si, alAt(sq, 1), alAt(sq, 2))
+		c := gt.makeGrpctlsdir(cs, ck, ci, alAt(cq, 1), alAt(cq, 2))
+		s := gt.makeGrpctlsdir(ss, sk, si, alAt(sq, 1), alAt(sq, 2))
 		out := func() any { if alTruthy(client) { return c }; return s }()
 		in := func() any { if alTruthy(client) { return s }; return c }()
 		wp := spawn(
@@ -1916,145 +1180,16 @@ func grpcH2TlsRekey(ctl AlPid[GrpcTlsCtl], requestPeer bool) bool {
 	return true
 }
 
-// Monitor an actor-backed transport's reader so a blocked read wakes if it exits.
-// local
-// !caps: !actors
-func trWatch(tr h2.H2transport) bool {
-	_ = tr
-	if false {
-		monitor(reader)
-		return true
-	}
-	return nil
-}
-
-// Read up to max-bytes from tr waiting indefinitely; "" on EOF and nil on error.
-// local
-// !caps: (!io !actors)
-func trRead(tr h2.H2transport, maxBytes int64) *string {
-	__xar_m := tr
-	if false {
-		return net.acrTcpReadOpt(fd, maxBytes, -1)
-	}
-	if false {
-		var me AlPid[h2.H2transportreply] = self()
-		send(reader, h2.h2trread(me, maxBytes, -1))
-		__xar_msg := alRecv() // recv-match
-		if false {
-			if alEqual(from, reader) {
-				return data
-			}
-		}
-		if (alIsPair(__xar_msg) &&
-			(alHead(__xar_msg) == alSym("down")) &&
-			(alIsPair(alTail(__xar_msg)) &&
-				(alIsPair(alTail(alTail(__xar_msg))) && (alTail(alTail(alTail(__xar_msg))) == nil)))) {
-			p := alHead(alTail(__xar_msg))
-			_ = p
-			if alEqual(p, reader) {
-				return nil
-			}
-		}
-		panic("non-exhaustive")
-	}
-	panic("non-exhaustive")
-}
-
-// Write all bytes under one budget, treating a full writer mailbox as a transport failure.
-// local
-// !caps: (!io !actors !try)
-func trWriteAll(tr h2.H2transport, data string, tmo int64) bool {
-	__xar_m := tr
-	if false {
-		w := net.acrTcpWriteOpt(fd, data, tmo)
-		return ((!(w == nil)) && (w >= alLen(data)))
-	}
-	if false {
-		var me AlPid[h2.H2transportreply] = self()
-		return alAnd(
-			grpcSend(writer, h2.h2trwrite(me, data, tmo)),
-			func() any {
-				return func() any {
-					w := func() any {
-						__xar_msg := alRecvTimeout(tmo) // recv-match
-						if __xar_msg == nil {
-							return nil
-						} else {
-							__xar_m_2 := alAt(__xar_msg, 1)
-							if false {
-								if alEqual(from, writer) {
-									return wrote
-								}
-							}
-							return nil
-						}
-					}()
-					return ((!(w == nil)) && (w >= alLen(data)))
-				}()
-			},
-		)
-	}
-	panic("non-exhaustive")
-}
-
-// Close the transport and report success only when its socket closure is confirmed.
-// local
-// !caps: (!io !actors !try)
-func trClose(tr h2.H2transport) bool {
-	__xar_m := tr
-	if false {
-		return net.acrTcpClose(fd)
-	}
-	if false {
-		var me AlPid[h2.H2transportreply] = self()
-		ok := alAnd(
-			grpcSend(writer, h2.h2trclose(me)),
-			func() any {
-				return func() any {
-					__xar_msg := alRecvTimeout(5000) // recv-match
-					if __xar_msg == nil {
-						return nil
-					} else {
-						__xar_m_2 := alAt(__xar_msg, 1)
-						if false {
-							if alEqual(from, writer) {
-								return res
-							}
-						}
-						return nil
-					}
-				}()
-			},
-		)
-		grpcSend(reader, h2.h2trclose(me))
-		return ok
-	}
-	panic("non-exhaustive")
-}
-
-// Catch mailbox-full errors on control paths that must still release ownership.
-// local
-// !caps: (!actors !try)
-func grpcSend[M any](to_2 AlPid[M], msg M) bool {
-	r := xaTry(
-		func() bool {
-			send(to_2, msg)
-			return true
-		},
-	)
-	return (vecp(r) && alEq(alAt(r, 0), alSym("ok")))
-}
-
 // Decode frames, preserving the stream ID of a zero WINDOW_UPDATE for scoped validation.
 // local
 func gsDecodeFrame(buf string) h2.H2framedecoderes {
 	if ((alLen(buf) >= 13) &&
 		(alAt(buf, 0) == 0) &&
-		(rdU16(buf, 1) == 4) &&
+		(gc.rdU16(buf, 1) == 4) &&
 		(alAt(buf, 3) == 8) &&
-		((rdU32(buf, 9) & 2147483647) == 0)) {
+		((gc.rdU32(buf, 9) & 2147483647) == 0)) {
 		return h2.h2frameok(
-			h2.makeH2frame(8, alAt(buf, 4), (rdU32(buf, 5) & 2147483647), alSub(buf, 9, 13)),
+			h2.makeH2frame(8, alAt(buf, 4), (gc.rdU32(buf, 5) & 2147483647), alSub(buf, 9, 13)),
 			alSub(buf, 13, alLen(buf)),
 		)
 	} else {
@@ -2075,7 +1210,7 @@ func gsReaderAbort(coord AlPid[GsMsg]) AlSym {
 // local
 // !caps: (!actors !try)
 func gsReaderEnd(coord AlPid[GsMsg], code int64, detail string) AlSym {
-	if alTruthy(grpcSend(coord, GsInEnd{Code: code, Detail: detail})) {
+	if alTruthy(gt.grpcSend(coord, GsInEnd{Code: code, Detail: detail})) {
 		return alSym("input-ended")
 	} else {
 		return gsReaderAbort(coord)
@@ -2088,7 +1223,7 @@ func gsReaderEnd(coord AlPid[GsMsg], code int64, detail string) AlSym {
 func gsReaderLoop(tr h2.H2transport, buf string, coord AlPid[GsMsg]) AlSym {
 	__xar_m := gsDecodeFrame(buf)
 	if false {
-		if (!(alTruthy(grpcSend(coord, GsInFrame{Frame: frame, AtNs: net.acrMonotonicNs()})))) {
+		if (!(alTruthy(gt.grpcSend(coord, GsInFrame{Frame: frame, AtNs: net.acrMonotonicNs()})))) {
 			return gsReaderAbort(coord)
 		} else {
 			__xar_msg := alRecvTimeout(20000) // recv-match
@@ -2117,7 +1252,7 @@ func gsReaderLoop(tr h2.H2transport, buf string, coord AlPid[GsMsg]) AlSym {
 		return gsReaderEnd(coord, code, detail)
 	}
 	if false {
-		chunk := trRead(tr, 65536)
+		chunk := gt.trRead(tr, 65536)
 		if ((chunk == nil) || (alLen(chunk) == 0)) {
 			return gsReaderEnd(coord, 0, "eof")
 		} else {
@@ -2132,13 +1267,13 @@ func gsReaderLoop(tr h2.H2transport, buf string, coord AlPid[GsMsg]) AlSym {
 // !caps: (!io !actors !try)
 func gsReaderPreface(tr h2.H2transport, buf string, coord AlPid[GsMsg]) AlSym {
 	pre := h2.acrH2Preface()
-	n := imin(alLen(buf), 24)
+	n := gc.imin(alLen(buf), 24)
 	if (!(alEqual(alSub(buf, 0, n), alSub(pre, 0, n)))) {
 		return gsReaderEnd(coord, 1, "invalid connection preface")
 	} else if (alLen(buf) >= 24) {
 		return gsReaderLoop(tr, alSub(buf, 24, alLen(buf)), coord)
 	} else {
-		chunk := trRead(tr, 65536)
+		chunk := gt.trRead(tr, 65536)
 		if ((chunk == nil) || (alLen(chunk) == 0)) {
 			return gsReaderEnd(coord, 0, "eof")
 		} else {
@@ -2176,7 +1311,7 @@ func gsPush(st GsConn, wire string) GsConn {
 // local
 func gsHeaderFrames(sid int64, block string, off int64, maxFrame int64, es bool, first bool, acc []string) string {
 	n := alLen(block)
-	take := imin(alWrap((n - off)), maxFrame)
+	take := gc.imin(alWrap((n - off)), maxFrame)
 	last := (alWrap((off + take)) >= n)
 	flags := (func() any { if (alTruthy(first) && alTruthy(es)) { return 1 }; return 0 }() | func() any { if alTruthy(last) { return 4 }; return 0 }())
 	frame := h2.acrH2EncodeFrame(
@@ -2207,7 +1342,7 @@ func gsEmitHeaders(st GsConn, sid int64, pairs []struct{ Head string; Tail strin
 // Validated custom trailer pairs from handler metadata (same rules as client metadata).
 // local
 func gsCustomPairs(md map[string]string) []struct{ Head string; Tail string } {
-	return mdToWire(md, mapKeys(md), nil)
+	return gc.mdToWire(md, mapKeys(md), nil)
 }
 
 // Trailer pairs carrying grpc-status, an optional percent-encoded grpc-message, and custom metadata.
@@ -2333,9 +1468,9 @@ func gsSendOne(st GsConn, sid int64, s GsStream) GsPass {
 		head := alHead(out)
 		off := gsstreamOutOff(s)
 		rem := alWrap((alLen(head) - off))
-		avail := imin(
-			imin(gsconnConnSendWin(st), gsstreamSendWin(s)),
-			imin(imin(gsconnPeerMaxFrame(st), gsDataFrameMax()), rem),
+		avail := gc.imin(
+			gc.imin(gsconnConnSendWin(st), gsstreamSendWin(s)),
+			gc.imin(gc.imin(gsconnPeerMaxFrame(st), gsDataFrameMax()), rem),
 		)
 		if (avail <= 0) {
 			return makeGspass(st, nil)
@@ -2618,7 +1753,7 @@ func grpcDispatchStream(coord AlPid[GsMsg], sid int64, f func(string, map[string
 // local
 // !caps: (!io !actors)
 func gsAwaitEmit(coord AlPid[GsMsg], sid int64, token int64, until int64) bool {
-	left := msUntil(until, net.acrMonotonicNs())
+	left := gc.msUntil(until, net.acrMonotonicNs())
 	if (left == 0) {
 		send(coord, GsEmitCancel{Sid: sid, Token: token})
 		return nil
@@ -2727,7 +1862,7 @@ func gsWatch(coord AlPid[GsMsg], sid int64, hp AlPid[GsAck]) AlSym {
 		p := alHead(alTail(__xar_msg))
 		_ = p
 		if alEqual(p, hp) {
-			if alTruthy(grpcSend(
+			if alTruthy(gt.grpcSend(
 				coord,
 				GsFinish{Sid: sid, Status: 2, Message: "handler crashed", Payload: "", Unary: nil, Trailers: map[any]any{}},
 			)) {
@@ -2769,7 +1904,7 @@ func gsSpawnHandler(coord AlPid[GsMsg], sid int64, dispatch GsDispatchOf, path s
 // local
 // !caps: !e
 func gsHandlerMd(st GsConn, hdrs map[string]string) map[string]string {
-	md := mdDecode(alDel(alDel(hdrs, "grpc-peer-cert-bin"), "grpc-peer-cert"))
+	md := gc.mdDecode(alDel(alDel(hdrs, "grpc-peer-cert-bin"), "grpc-peer-cert"))
 	if (alLen(gsconnPeerCert(st)) == 0) {
 		return md
 	} else {
@@ -2792,7 +1927,7 @@ func gsDeadline(st GsConn, hdrs map[string]string, atNs int64) int64 {
 				return -1
 			}
 		} else if (cap_2 > 0) {
-			return imin(cap_2, tmo)
+			return gc.imin(cap_2, tmo)
 		} else {
 			return tmo
 		}
@@ -2898,169 +2033,22 @@ func gsDispatch(st GsConn, sid int64, s GsStream) GsConn {
 	}
 }
 
-// Connection-specific header names forbidden in HTTP/2 (RFC 9113 Section 8.2.2).
-// local
-func connSpecificP(k string) bool {
-	return (alEqual(k, "connection") ||
-		alEqual(k, "keep-alive") ||
-		alEqual(k, "proxy-connection") ||
-		alEqual(k, "transfer-encoding") ||
-		alEqual(k, "upgrade"))
-}
-
-// True when a header value holds no NUL, CR or LF byte.
-// local
-func hvOkLoop(v string, i int64, n int64) bool {
-	if (i >= n) {
-		return true
-	} else if alTruthy(func() any {
-		c := alAt(v, i)
-		return ((c == 0) || (c == 10) || (c == 13))
-	}()) {
-		return nil
-	} else {
-		return hvOkLoop(v, alWrap((i + 1)), n)
-	}
-}
-
-// True for ASCII SP or HTAB.
-// local
-func wsByteP(c int64) bool {
-	return ((c == 32) || (c == 9))
-}
-
-// RFC 9113 Section 8.2.1 field value check: no NUL, CR or LF anywhere and no leading or trailing
-// SP or HTAB.
-// local
-func hvOk(v string) bool {
-	n := alLen(v)
-	return alAnd(
-		hvOkLoop(v, 0, n),
-		func() any {
-			return ((n == 0) || (!(alTruthy(wsByteP(alAt(v, 0))) || alTruthy(wsByteP(alAt(v, alWrap((n - 1))))))))
-		},
-	)
-}
-
-// True when a header name holds no uppercase, control, space, DEL, non-ASCII or colon byte.
-// local
-func hnOkLoop(k string, i int64, n int64) bool {
-	if (i >= n) {
-		return true
-	} else if alTruthy(func() any {
-		c := alAt(k, i)
-		return ((c <= 32) || (c >= 127) || ((c >= 65) && (c <= 90)) || (c == 58))
-	}()) {
-		return nil
-	} else {
-		return hnOkLoop(k, alWrap((i + 1)), n)
-	}
-}
-
-// A failed header validation result carrying detail d.
-// local
-func makeGsreqhdrsErr(ps map[string]string, hs map[string]string, d string) GsReqHdrs {
-	return makeGsreqhdrs(d, ps, hs)
-}
-
-// Join each field once, in wire order, keeping cookies' distinct HTTP/2 separator.
-// local
-func gsJoinHdrs(frags map[string][]string, ks []string, out map[string]string) map[string]string {
-	if (ks == nil) {
-		return out
-	} else {
-		k := alHead(ks)
-		parts := alGet(frags, k)
-		return gsJoinHdrs(frags, alTail(ks), alPut(out, k, bytesConcat(reverse(parts))))
-	}
-}
-
-// Validate decoded fields in wire order; hold duplicates as fragments until the entire list is valid.
-// local
-func gsParseHdrs(pairs []struct{ Head string; Tail string }, trailersP bool, seenReg bool, r GsReqHdrs, frags map[string][]string) GsReqHdrs {
-	if (pairs == nil) {
-		return gsreqhdrsWithHeaders(
-			r,
-			func() any { if alTruthy(trailersP) { return map[any]any{} }; return gsJoinHdrs(frags, mapKeys(frags), map[any]any{}) }(),
-		)
-	} else {
-		k := alHead(alHead(pairs))
-		v := alTail(alHead(pairs))
-		ps := gsreqhdrsPseudo(r)
-		hs := gsreqhdrsHeaders(r)
-		if (alLen(k) == 0) {
-			return makeGsreqhdrsErr(ps, hs, "empty header name")
-		} else if (!alTruthy(hvOk(v))) {
-			return makeGsreqhdrsErr(ps, hs, "invalid header value")
-		} else if (alAt(k, 0) == 58) {
-			if alTruthy(trailersP) {
-				return makeGsreqhdrsErr(ps, hs, "pseudo-header in trailers")
-			} else if alTruthy(seenReg) {
-				return makeGsreqhdrsErr(ps, hs, "pseudo-header after regular header")
-			} else if (!(alEqual(k, ":method") ||
-				alEqual(k, ":scheme") ||
-				alEqual(k, ":path") ||
-				alEqual(k, ":authority"))) {
-				return makeGsreqhdrsErr(ps, hs, alCat("unknown pseudo-header ", k))
-			} else if alHas(ps, k) {
-				return makeGsreqhdrsErr(ps, hs, alCat("duplicate pseudo-header ", k))
-			} else {
-				return gsParseHdrs(alTail(pairs), trailersP, nil, gsreqhdrsWithPseudo(r, alPut(ps, k, v)), frags)
-			}
-		} else if (!(alTruthy(hnOkLoop(k, 0, alLen(k))))) {
-			return makeGsreqhdrsErr(ps, hs, "invalid header name")
-		} else if alTruthy(connSpecificP(k)) {
-			return makeGsreqhdrsErr(ps, hs, alCat("connection-specific header ", k))
-		} else if (alEqual(k, "te") && (!(alEqual(v, "trailers")))) {
-			return makeGsreqhdrsErr(ps, hs, "te other than trailers")
-		} else {
-			prev := alMapGetOr(frags, k, nil)
-			parts := func() any { if (prev == nil) { return []any{v} }; return alCons(v, alCons(func() any { if alEqual(k, "cookie") { return "; " }; return ", " }(), prev)) }()
-			return gsParseHdrs(
-				alTail(pairs),
-				trailersP,
-				true,
-				r,
-				func() any { if alTruthy(trailersP) { return frags }; return alPut(frags, k, parts) }(),
-			)
-		}
-	}
-}
-
-// Check required request pseudo-headers after parsing (RFC 9113 Section 8.3.1).
-// local
-func gsReqHdrs(pairs []struct{ Head string; Tail string }) GsReqHdrs {
-	r := gsParseHdrs(pairs, nil, nil, makeGsreqhdrs("", map[any]any{}, map[any]any{}), map[any]any{})
-	ps := gsreqhdrsPseudo(r)
-	if (!(alEqual(gsreqhdrsErr(r), ""))) {
-		return r
-	} else if (!(alHas(ps, ":method") && alHas(ps, ":scheme") && alHas(ps, ":path"))) {
-		return gsreqhdrsWithErr(r, "missing required pseudo-header")
-	} else if ((alLen(alGet(ps, ":method")) == 0) ||
-		(alLen(alGet(ps, ":scheme")) == 0) ||
-		(alLen(alGet(ps, ":path")) == 0)) {
-		return gsreqhdrsWithErr(r, "empty required pseudo-header")
-	} else {
-		return r
-	}
-}
-
 // Open a validated new stream: answer HTTP and gRPC protocol errors at once, otherwise record it
 // (dispatching immediately when the HEADERS already ended the stream).
 // local
 // !caps: (!io !actors !e !try)
 func gsOpenStream(st GsConn, sid int64, pairs []struct{ Head string; Tail string }, es bool, atNs int64) GsConn {
-	r := gsReqHdrs(pairs)
-	ps := gsreqhdrsPseudo(r)
-	hs := gsreqhdrsHeaders(r)
+	r := gc.gsReqHdrs(pairs)
+	ps := gc.gsreqhdrsPseudo(r)
+	hs := gc.gsreqhdrsHeaders(r)
 	path := alMapGetOr(ps, ":path", "")
 	tmoS := alMapGetOr(hs, "grpc-timeout", "")
 	enc := alMapGetOr(hs, "grpc-encoding", "identity")
-	if (!(alEqual(gsreqhdrsErr(r), ""))) {
+	if (!(alEqual(gc.gsreqhdrsErr(r), ""))) {
 		return gsPush(st, h2.acrH2FrameRstStream(sid, 1))
 	} else if (!(alEqual(alGet(ps, ":method"), "POST"))) {
 		return gsRejectHttp(st, sid, es, 405)
-	} else if (!(alTruthy(grpcContentTypeP(alMapGetOr(hs, "content-type", ""))))) {
+	} else if (!(alTruthy(gc.grpcContentTypeP(alMapGetOr(hs, "content-type", ""))))) {
 		return gsRejectHttp(st, sid, es, 415)
 	} else if (!(alEqual(alMapGetOr(hs, "te", ""), "trailers"))) {
 		return gsReject(st, sid, es, 13, "te: trailers required")
@@ -3102,101 +2090,11 @@ func gsOpenStream(st GsConn, sid int64, pairs []struct{ Head string; Tail string
 	}
 }
 
-// Skip a length-prefixed HPACK literal without decoding its string bytes.
-// local
-func gsHpackSkipStr(block string, pos int64) int64 {
-	_ = h2.acrH2HpackIntDecode(block, pos, 7)
-	if false {
-		return -1
-	}
-	if false {
-		if (size > alWrap((alLen(block) - start))) {
-			return -1
-		} else {
-			return alWrap((start + size))
-		}
-	}
-	panic("non-exhaustive")
-}
-
-// Locate the end of a literal field; indexed fields and size updates end at the prefix integer.
-// local
-func gsHpackFieldEnd(block string, pos int64, prefix int64) int64 {
-	_ = h2.acrH2HpackIntDecode(block, pos, prefix)
-	if false {
-		return -1
-	}
-	if false {
-		if ((prefix == 7) || (prefix == 5)) {
-			return next
-		} else {
-			val := func() any { if (idx == 0) { return gsHpackSkipStr(block, next) }; return next }()
-			if (val < 0) {
-				return -1
-			} else {
-				return gsHpackSkipStr(block, val)
-			}
-		}
-	}
-	panic("non-exhaustive")
-}
-
-// Decode one representation at a time, charging RFC 7541 field sizes and bounding leading dynamic
-// table size updates before retaining any pair. On overflow close the connection.
-// local
-func gsHpackDecode(ctx h2.Hpackctx, block string, pos int64, size int64, count int64, upds int64, acc []struct{ Head string; Tail string }) h2.Hpackdecoderes {
-	if (pos == alLen(block)) {
-		return h2.hpackok(reverse(acc), ctx)
-	} else {
-		b := alAt(block, pos)
-		prefix := func() any {
-			if (b >= 128) {
-				return 7
-			} else if (b >= 64) {
-				return 6
-			} else if (b >= 32) {
-				return 5
-			} else {
-				return 4
-			}
-		}()
-		next := gsHpackFieldEnd(block, pos, prefix)
-		if (next < 0) {
-			return h2.hpackerr("truncated HPACK representation")
-		} else if ((prefix == 5) && (count > 0)) {
-			return h2.hpackerr("HPACK size update after header field")
-		} else if ((prefix == 5) && (upds >= 32)) {
-			return h2.hpackerr("too many HPACK dynamic table size updates")
-		} else if ((!(prefix == 5)) && (count >= 128)) {
-			return h2.hpackerr("too many decoded header fields")
-		} else {
-			_ = h2.acrH2HpackDecode(ctx, alSub(block, pos, next))
-			if false {
-				return h2.hpackerr(detail)
-			}
-			if false {
-				if (fields == nil) {
-					return gsHpackDecode(ctx1, block, next, size, count, alWrap((upds + 1)), acc)
-				} else {
-					p := alHead(fields)
-					total := alWrap((size + alWrap((32 + alWrap((alLen(alHead(p)) + alLen(alTail(p))))))))
-					if (total > 65536) {
-						return h2.hpackerr("decoded header list exceeds 64 KiB")
-					} else {
-						return gsHpackDecode(ctx1, block, next, total, alWrap((count + 1)), upds, alCons(p, acc))
-					}
-				}
-			}
-			panic("non-exhaustive")
-		}
-	}
-}
-
 // Decode before admitting the stream, since all header blocks share a dynamic table.
 // local
 // !caps: (!io !actors !e !try)
 func gsFinishHeaders(st GsConn, sid int64, block string, es bool, atNs int64) *GsConn {
-	_ = gsHpackDecode(gsconnDec(st), block, 0, 0, 0, 0, nil)
+	_ = gc.gsHpackDecode(gsconnDec(st), block, 0, 0, 0, 0, nil)
 	if false {
 		return gsFatal(st, 9, detail)
 	}
@@ -3209,7 +2107,15 @@ func gsFinishHeaders(st GsConn, sid int64, block string, es bool, atNs int64) *G
 				return gsReset(st1, sid, 5)
 			} else if (!alTruthy(es)) {
 				return gsReset(st1, sid, 1)
-			} else if (!(alEqual(gsreqhdrsErr(gsParseHdrs(pairs, true, nil, makeGsreqhdrs("", map[any]any{}, map[any]any{}), map[any]any{})), ""))) {
+			} else if (!(alEqual(gc.gsreqhdrsErr(
+				gc.gsParseHdrs(
+					pairs,
+					true,
+					nil,
+					gc.makeGsreqhdrs("", map[any]any{}, map[any]any{}),
+					map[any]any{},
+				),
+			), ""))) {
 				return gsReset(st1, sid, 1)
 			} else {
 				s1 := gsstreamWithRemoteClosed(s, true)
@@ -3234,26 +2140,6 @@ func gsFinishHeaders(st GsConn, sid int64, block string, es bool, atNs int64) *G
 	panic("non-exhaustive")
 }
 
-// Strip PADDED and PRIORITY fields from a validated HEADERS payload.
-// local
-func stripHeaders(flags int64, payload string) string {
-	padded := (!((flags & 8) == 0))
-	prio := (!((flags & 32) == 0))
-	pad := func() any { if alTruthy(padded) { return alAt(payload, 0) }; return 0 }()
-	start := alWrap((func() any { if alTruthy(padded) { return 1 }; return 0 }() + func() any { if alTruthy(prio) { return 5 }; return 0 }()))
-	return alSub(payload, start, alWrap((alLen(payload) - pad)))
-}
-
-// Strip PADDED bytes from a validated DATA payload.
-// local
-func stripData(flags int64, payload string) string {
-	if ((flags & 8) == 0) {
-		return payload
-	} else {
-		return alSub(payload, 1, alWrap((alLen(payload) - alAt(payload, 0))))
-	}
-}
-
 // Handle HEADERS: start a CONTINUATION sequence or finish the block now.
 // local
 // !caps: (!io !actors !e !try)
@@ -3261,7 +2147,7 @@ func gsOnHeaders(st GsConn, frame h2.H2frame, atNs int64) *GsConn {
 	flags := h2.h2frameFlags(frame)
 	sid := h2.h2frameStreamId(frame)
 	es := (!((flags & 1) == 0))
-	block := stripHeaders(flags, h2.h2framePayload(frame))
+	block := gc.stripHeaders(flags, h2.h2framePayload(frame))
 	if ((flags & 4) == 0) {
 		return gsconnWithContAt(
 			gsconnWithContEs(gsconnWithContChunks(gsconnWithContSid(st, sid), []any{block}), es),
@@ -3269,16 +2155,6 @@ func gsOnHeaders(st GsConn, frame h2.H2frame, atNs int64) *GsConn {
 		)
 	} else {
 		return gsFinishHeaders(st, sid, block, es, atNs)
-	}
-}
-
-// Sum of fragment lengths.
-// local
-func chunksLen(xs []string, acc int64) int64 {
-	if (xs == nil) {
-		return acc
-	} else {
-		return chunksLen(alTail(xs), alWrap((acc + alLen(alHead(xs)))))
 	}
 }
 
@@ -3292,7 +2168,7 @@ func gsOnContinuation(st GsConn, frame h2.H2frame) *GsConn {
 		return gsFatal(st, 1, "expected CONTINUATION")
 	} else {
 		chunks := alCons(h2.h2framePayload(frame), gsconnContChunks(st))
-		if ((alLen(chunks) > 64) || (chunksLen(chunks, 0) > 262144)) {
+		if ((alLen(chunks) > 64) || (gc.chunksLen(chunks, 0) > 262144)) {
 			return gsFatal(st, 11, "header block too large")
 		} else if ((h2.h2frameFlags(frame) & 4) == 0) {
 			return gsconnWithContChunks(st, chunks)
@@ -3376,7 +2252,7 @@ func gsOnData(st GsConn, frame h2.H2frame, atNs int64) *GsConn {
 			return gsReset(st0, sid, 3)
 		} else {
 			s := alGet(ss, sid)
-			data := stripData(flags, payload)
+			data := gc.stripData(flags, payload)
 			total := alWrap((gsstreamRecvBytes(s) + alLen(data)))
 			if (total > alWrap((grpcserveroptsMaxRecv(gsconnOpts(st0)) + 5))) {
 				return gsReject(st0, sid, es, 8, "request exceeds max receive message size")
@@ -3445,8 +2321,8 @@ func gsSettingsLoop(st GsConn, p string, off int64) GsSet {
 	if (off >= alLen(p)) {
 		return makeGsset(0, st)
 	} else {
-		id := rdU16(p, off)
-		v := rdU32(p, alWrap((off + 2)))
+		id := gc.rdU16(p, off)
+		v := gc.rdU32(p, alWrap((off + 2)))
 		next := alWrap((off + 6))
 		if (id == 1) {
 			return gsSettingsLoop(gsconnWithEnc(st, h2.acrH2HpackSetProtoMax(gsconnEnc(st), v)), p, next)
@@ -3565,7 +2441,7 @@ func gsOnFrame(st GsConn, frame h2.H2frame, atNs int64) *GsConn {
 	} else if (ftype == 7) {
 		return gsconnWithGoawayIn(st, true)
 	} else if (ftype == 8) {
-		return gsOnWindowUpdate(st, sid, (rdU32(payload, 0) & 2147483647))
+		return gsOnWindowUpdate(st, sid, (gc.rdU32(payload, 0) & 2147483647))
 	} else if (ftype == 9) {
 		return gsFatal(st, 1, "unexpected CONTINUATION")
 	} else {
@@ -3605,9 +2481,9 @@ func gsWriteLoop(tr h2.H2transport, data string, off int64, ms int64) bool {
 	if (off >= alLen(data)) {
 		return true
 	} else {
-		end := imin(alLen(data), alWrap((off + gsWriteChunk())))
+		end := gc.imin(alLen(data), alWrap((off + gsWriteChunk())))
 		return alAnd(
-			trWriteAll(tr, alSub(data, off, end), ms),
+			gt.trWriteAll(tr, alSub(data, off, end), ms),
 			func() any {
 				return gsWriteLoop(tr, data, end, ms)
 			},
@@ -3639,7 +2515,7 @@ func gsWriteOutMs(st GsConn, ms int64) bool {
 func gsWriteOut(st GsConn) bool {
 	return gsWriteOutMs(
 		st,
-		func() any { if alTruthy(gsconnGotSettings(st)) { return gsWriteMs() }; return msUntil(gsconnPrefaceUntil(st), net.acrMonotonicNs()) }(),
+		func() any { if alTruthy(gsconnGotSettings(st)) { return gsWriteMs() }; return gc.msUntil(gsconnPrefaceUntil(st), net.acrMonotonicNs()) }(),
 	)
 }
 
@@ -3648,7 +2524,7 @@ func gsWriteOut(st GsConn) bool {
 // !caps: (!io !actors !try !e)
 func gsShutdown(st GsConn) bool {
 	gsCancelAll(st, mapKeys(gsconnStreams(st)))
-	return trClose(gsconnTr(st))
+	return gt.trClose(gsconnTr(st))
 }
 
 // Connection error: queue GOAWAY with code and detail, write it (1 s budget: the peer may be the
@@ -3721,8 +2597,8 @@ func gsNextDeadline(streams map[int64]GsStream, keys []int64, until int64, idleN
 	} else {
 		s := alGet(streams, alHead(keys))
 		d := gsstreamDeadline(s)
-		u1 := func() any { if (d > 0) { return imin(until, d) }; return until }()
-		u2 := func() any { if alTruthy(gsAwaitingP(s)) { return imin(u1, alWrap((gsstreamRxAt(s) + idleNs))) }; return u1 }()
+		u1 := func() any { if (d > 0) { return gc.imin(until, d) }; return until }()
+		u2 := func() any { if alTruthy(gsAwaitingP(s)) { return gc.imin(u1, alWrap((gsstreamRxAt(s) + idleNs))) }; return u1 }()
 		return gsNextDeadline(streams, alTail(keys), u2, idleNs)
 	}
 }
@@ -3792,7 +2668,7 @@ func gsLoop(st GsConn, reader AlPid[GsReadAck], seen int64) AlSym {
 			return gsNextDeadline(
 				ss,
 				mapKeys(ss),
-				func() any { if alTruthy(inCont) { return imin(baseUntil, contUntil) }; return baseUntil }(),
+				func() any { if alTruthy(inCont) { return gc.imin(baseUntil, contUntil) }; return baseUntil }(),
 				idleNs,
 			)
 		}
@@ -3812,7 +2688,7 @@ func gsLoop(st GsConn, reader AlPid[GsReadAck], seen int64) AlSym {
 	} else {
 		s1 := gsconnWithWbuf(s, nil)
 		r := func() any {
-			__xar_msg := alRecvTimeout(msUntil(until, net.acrMonotonicNs())) // recv-match
+			__xar_msg := alRecvTimeout(gc.msUntil(until, net.acrMonotonicNs())) // recv-match
 			if __xar_msg == nil {
 				return s1
 			} else {
@@ -3822,7 +2698,7 @@ func gsLoop(st GsConn, reader AlPid[GsReadAck], seen int64) AlSym {
 					_ = frame
 					atNs := __xar_v.AtNs
 					_ = atNs
-					if alTruthy(grpcSend(reader, GsReadNext{})) {
+					if alTruthy(gt.grpcSend(reader, GsReadNext{})) {
 						return gsOnFrame(gsCheckDeadlines(s1), frame, atNs)
 					} else {
 						gsShutdown(s1)
@@ -3922,7 +2798,7 @@ func gsConnRun(tr h2.H2transport, dispatch GsDispatchOf, paths map[string]bool, 
 	var reader AlPid[GsReadAck] = spawn(
 		func() any {
 			monitor(me)
-			trWatch(tr)
+			gt.trWatch(tr)
 			return gsReaderPreface(tr, "", me)
 		},
 		nil,
@@ -3990,7 +2866,7 @@ func gsStopConns(ks []AlPid[GsMsg]) bool {
 	if (ks == nil) {
 		return true
 	} else {
-		if alTruthy(grpcSend(alHead(ks), GsStop{})) {
+		if alTruthy(gt.grpcSend(alHead(ks), GsStop{})) {
 			_ = nil
 		} else {
 			sup.exitActor(alHead(ks), alSym("kill"))
@@ -4013,7 +2889,7 @@ func gsConnDown(conns GsConns, p AlPid[GsMsg], reason AlSym) GsConns {
 		} else {
 			spawn(
 				func() any {
-					return trClose(tr)
+					return gt.trClose(tr)
 				},
 				nil,
 			)
@@ -4042,7 +2918,7 @@ func gsMgrDrain(m GsMgr, deadlineNs int64) bool {
 				_ = acceptor
 				deadline := __xar_v.Deadline
 				_ = deadline
-				grpcSend(acceptor, GsAcceptAcked{Deadline: deadline, Owned: nil})
+				gt.grpcSend(acceptor, GsAcceptAcked{Deadline: deadline, Owned: nil})
 				return gsMgrDrain(m, deadlineNs)
 			}
 			if _, ok := __xar_m.(GsMgrAcceptorDone); ok {
@@ -4069,7 +2945,7 @@ func gsMgrDrain(m GsMgr, deadlineNs int64) bool {
 // !caps: (!io !actors !e !try)
 func gsMgrAdmit(m GsMgr, tr h2.H2transport, pc string, acceptor AlPid[GsAcceptAck], deadline int64) GsMgr {
 	if ((!(net.acrMonotonicNs() < deadline)) || (alLen(gsmgrConns(m)) >= gsConnCap())) {
-		grpcSend(acceptor, GsAcceptAcked{Deadline: deadline, Owned: nil})
+		gt.grpcSend(acceptor, GsAcceptAcked{Deadline: deadline, Owned: nil})
 		return m
 	} else {
 		dispatch := gsmgrRoutesDispatch(m)
@@ -4082,9 +2958,9 @@ func gsMgrAdmit(m GsMgr, tr h2.H2transport, pc string, acceptor AlPid[GsAcceptAc
 			nil,
 		)
 		monitor(c)
-		if alTruthy(grpcSend(acceptor, GsAcceptAcked{Deadline: deadline, Owned: true})) {
+		if alTruthy(gt.grpcSend(acceptor, GsAcceptAcked{Deadline: deadline, Owned: true})) {
 			_ = nil
-		} else if alTruthy(grpcSend(c, GsStop{})) {
+		} else if alTruthy(gt.grpcSend(c, GsStop{})) {
 			_ = nil
 		} else {
 			sup.exitActor(c, alSym("kill"))
@@ -4131,7 +3007,7 @@ func gsMgrLoop(m GsMgr) AlSym {
 			m,
 			alWrap((net.acrMonotonicNs() + alWrap((alWrap((grpcserveroptsHandshakeMs(gsmgrOpts(m)) + 3000)) * 1000000)))),
 		)
-		grpcSend(replyTo, GsMgrStopped{Ok: ok})
+		gt.grpcSend(replyTo, GsMgrStopped{Ok: ok})
 		return alSym("stopped")
 	}
 	panic("non-exhaustive")
@@ -4154,7 +3030,7 @@ type GsHs = map[AlPid[GsAcceptAck]]int64
 func gsTlsHsOne(fd int64, cfg tls.Tlsservercfg, tmo int64, mgr AlPid[GsMgrMsg], lp AlPid[GsPoolMsg]) AlSym {
 	link := tlsLink(tls.acrTlsAcceptFdOpts(fd, cfg, tmo))
 	var me AlPid[GsAcceptAck] = self()
-	grpcSend(lp, GsHsDone{Acceptor: me})
+	gt.grpcSend(lp, GsHsDone{Acceptor: me})
 	if (link == nil) {
 		return alSym("failed")
 	} else {
@@ -4209,7 +3085,7 @@ func gsHsCancel(hs GsHs, ks []AlPid[GsAcceptAck]) bool {
 // local
 // !caps: (!io !actors)
 func gsHsDrain(hs GsHs, until int64) bool {
-	left := msUntil(until, net.acrMonotonicNs())
+	left := gc.msUntil(until, net.acrMonotonicNs())
 	if ((alLen(hs) == 0) || (left == 0)) {
 		return (alLen(hs) == 0)
 	} else {
@@ -4263,7 +3139,7 @@ func gsTlsAcceptLoop(lfd int64, cfg tls.Tlsservercfg, tmo int64, mgr AlPid[GsMgr
 	} else if (net.acrTcpReadOpt(lfd, 0, 0) == nil) {
 		gsHsCancel(hs1, mapKeys(hs1))
 		gsHsDrain(hs1, alWrap((net.acrMonotonicNs() + 2000000000)))
-		grpcSend(mgr, GsMgrAcceptorDone{})
+		gt.grpcSend(mgr, GsMgrAcceptorDone{})
 		return alSym("stopped")
 	} else {
 		{
@@ -4284,7 +3160,7 @@ func gsTlsAcceptLoop(lfd int64, cfg tls.Tlsservercfg, tmo int64, mgr AlPid[GsMgr
 // !caps: (!io !actors !try)
 func gsHandoff(mgr AlPid[GsMgrMsg], tr h2.H2transport, pc string) bool {
 	deadline := alWrap((net.acrMonotonicNs() + 1000000000))
-	if (alTruthy(grpcSend(mgr, GsMgrAccept{Tr: tr, PeerCert: pc, Acceptor: self(), Deadline: deadline})) &&
+	if (alTruthy(gt.grpcSend(mgr, GsMgrAccept{Tr: tr, PeerCert: pc, Acceptor: self(), Deadline: deadline})) &&
 		alTruthy(func() any {
 			__xar_msg := alRecv() // recv-match
 			if __xar_v, ok := __xar_msg.(GsAcceptAcked); ok {
@@ -4310,7 +3186,7 @@ func gsHandoff(mgr AlPid[GsMgrMsg], tr h2.H2transport, pc string) bool {
 		}())) {
 		return true
 	} else {
-		trClose(tr)
+		gt.trClose(tr)
 		return nil
 	}
 }
@@ -4324,7 +3200,7 @@ func gsTcpAcceptLoop(lfd int64, mgr AlPid[GsMgrMsg]) AlSym {
 		gsHandoff(mgr, h2.h2tcptransport(fd), "")
 		return gsTcpAcceptLoop(lfd, mgr)
 	} else if (net.acrTcpReadOpt(lfd, 0, 0) == nil) {
-		grpcSend(mgr, GsMgrAcceptorDone{})
+		gt.grpcSend(mgr, GsMgrAcceptorDone{})
 		return alSym("stopped")
 	} else {
 		{
@@ -4405,7 +3281,7 @@ func gsHsMs(topts map[AlSym]string, dflt int64) int64 {
 	} else if ((alLen(s) == 0) || (alLen(s) > 9)) {
 		return -1
 	} else {
-		return parseDigits(s, 0, alLen(s), 0)
+		return gc.parseDigits(s, 0, alLen(s), 0)
 	}
 }
 
@@ -4593,7 +3469,7 @@ func callHeaders(md map[string]string, timeoutMs int64) map[string]string {
 		"user-agent": "alien-grpc/1.0",
 	}
 	b1 := func() any { if (timeoutMs > 0) { return alPut(base, "grpc-timeout", grpcFormatTimeout(timeoutMs)) }; return base }()
-	return pairsToMap(mdToWire(md, mapKeys(md), nil), b1)
+	return gc.pairsToMap(gc.mdToWire(md, mapKeys(md), nil), b1)
 }
 
 // Parse a grpc-status value: a decimal code, or -1 when malformed.
@@ -4602,7 +3478,7 @@ func parseStatus(s string) int64 {
 	if ((alLen(s) == 0) || (alLen(s) > 2)) {
 		return -1
 	} else {
-		v := parseDigits(s, 0, alLen(s), 0)
+		v := gc.parseDigits(s, 0, alLen(s), 0)
 		if (v > 16) {
 			return -1
 		} else {
@@ -4623,8 +3499,8 @@ func grpcStreamError(code any, detail any) any {
 func interpret(res h2.H2result) GrpcStreamResponse {
 	_ = res
 	if false {
-		headers := mdDecode(hdrs)
-		trailers := mdDecode(trl)
+		headers := gc.mdDecode(hdrs)
+		trailers := gc.mdDecode(trl)
 		src := func() any { if ((alLen(trl) == 0) && (alLen(body) == 0)) { return hdrs }; return trl }()
 		code := parseStatus(alMapGetOr(src, "grpc-status", ""))
 		msg := grpcPctDecode(alMapGetOr(src, "grpc-message", ""))
@@ -4636,7 +3512,7 @@ func interpret(res h2.H2result) GrpcStreamResponse {
 				headers,
 				trailers,
 			)
-		} else if ((!(alTruthy(grpcContentTypeP(alMapGetOr(hdrs, "content-type", ""))))) &&
+		} else if ((!(alTruthy(gc.grpcContentTypeP(alMapGetOr(hdrs, "content-type", ""))))) &&
 			((code < 0) || (code == 0))) {
 			return makeGrpcstreamresponse(2, "invalid response content-type", nil, headers, trailers)
 		} else if (code < 0) {
@@ -4723,7 +3599,7 @@ func (GrpcCallDone) isGrpcCallReply() {}
 // local
 // !caps: (!io !actors)
 func callH2(client h2.H2client, path string, body string, md map[string]string, timeoutP bool, until int64) h2.H2result {
-	left := msUntil(until, net.acrMonotonicNs())
+	left := gc.msUntil(until, net.acrMonotonicNs())
 	if (left == 0) {
 		return h2.h2err("request timeout")
 	} else {
@@ -4735,7 +3611,7 @@ func callH2(client h2.H2client, path string, body string, md map[string]string, 
 			body,
 			left,
 		)
-		remaining := msUntil(until, net.acrMonotonicNs())
+		remaining := gc.msUntil(until, net.acrMonotonicNs())
 		r := func() any { if (remaining == 0) { return h2.h2err("request timeout") }; return h2.acrH2Await(handle, remaining) }()
 		sid := h2.h2streamhandleStreamId(handle)
 		{
@@ -4849,7 +3725,7 @@ func callWindDown(proxy AlPid[GrpcCallReply]) h2.H2result {
 // local
 // !caps: (!io !actors)
 func callAwait(proxy AlPid[GrpcCallReply], until int64) h2.H2result {
-	__xar_msg := alRecvTimeout(msUntil(until, net.acrMonotonicNs())) // recv-match
+	__xar_msg := alRecvTimeout(gc.msUntil(until, net.acrMonotonicNs())) // recv-match
 	if __xar_msg == nil {
 		return callWindDown(proxy)
 	} else {
@@ -4893,13 +3769,13 @@ func grpcCallRaw(c GrpcClient, path string, body string, md map[string]string, t
 	if (!alTruthy(grpcPathOk(path))) {
 		return grpcStreamError(3, "invalid grpc request path")
 	} else {
-		wait := func() any { if (timeoutMs > 0) { return imin(timeoutMs, 86400000) }; return 3600000 }()
+		wait := func() any { if (timeoutMs > 0) { return gc.imin(timeoutMs, 86400000) }; return 3600000 }()
 		until := alWrap((net.acrMonotonicNs() + alWrap((wait * 1000000))))
 		var me AlPid[GrpcCallReply] = self()
 		var proxy AlPid[GrpcCallReply] = spawn(
 			func() any {
 				r := callH2(grpcclientH2(c), path, body, md, (timeoutMs > 0), until)
-				if (msUntil(until, net.acrMonotonicNs()) > 0) {
+				if (gc.msUntil(until, net.acrMonotonicNs()) > 0) {
 					send(me, GrpcCallDone{From: self(), Res: r})
 				}
 				return alSym("done")
@@ -4965,10 +3841,10 @@ func grpcClose(c GrpcClient) bool {
 		return h2.acrH2Close(grpcclientH2(c))
 	}
 	if false {
-		until := tlsUntil(5000)
+		until := gt.tlsUntil(5000)
 		monitor(writer)
 		ok := h2.acrH2Close(grpcclientH2(c))
-		__xar_msg := alRecvTimeout(tlsLeft(until)) // recv-match
+		__xar_msg := alRecvTimeout(gt.tlsLeft(until)) // recv-match
 		if __xar_msg == nil {
 			return nil
 		} else {

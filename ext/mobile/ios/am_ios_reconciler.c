@@ -1161,12 +1161,17 @@ static bool ops_ok(const AMUIKitOps *o) {
 }
 
 AmIosHost *am_ios_host_create(uint32_t mask, const AMUIKitOps *ops, void *ctx) {
-  if (!ops_ok(ops))
+  return am_ios_host_create_with_config(mask, ops, ctx, &AM_SLAB_MAX);
+}
+
+AmIosHost *am_ios_host_create_with_config(uint32_t mask, const AMUIKitOps *ops,
+                                           void *ctx, const AmSlabConfig *cfg) {
+  if (!ops_ok(ops) || !am_slab_config_valid(cfg))
     return NULL;
   AmIosHost *h = (AmIosHost *)ios_calloc(1, sizeof(*h));
   if (!h)
     return NULL;
-  h->app = am_app_create(mask);
+  h->app = am_app_create_with_config(mask, cfg);
   if (!h->app) {
     ios_free(h);
     return NULL;

@@ -171,8 +171,21 @@ public final class AlienJniBridge {
         return new StepResponse(meta, payload, receipts);
     }
 
+    /* ---------------------------------------------------------------------- */
+    /* feat-compact-slab: AmSlabConfig tier enum passed to nativeCreateWithTier */
+    /* ---------------------------------------------------------------------- */
+    /** Historical worst-case slab (~114 MiB). Default for nativeCreate(). */
+    public static final int SLAB_TIER_MAX     = 0;
+    /** Compact slab (<4 MiB) for simple control-surface apps (counter, forms). */
+    public static final int SLAB_TIER_COMPACT = 1;
+    /** Feed slab (<8 MiB) for virtualized lists up to 2^24 logical rows. */
+    public static final int SLAB_TIER_FEED    = 2;
+
     /* 12 core EXP-MOBILE §5.2 JNI methods */
     public static native long    nativeCreate(int hostPolicyMask);
+    /** feat-compact-slab: create with an explicit slab tier (see SLAB_TIER_*).
+     * Unknown tier values fall back to SLAB_TIER_MAX. */
+    public static native long    nativeCreateWithTier(int hostPolicyMask, int tier);
     public static native int     nativeLoadBytecode(long handle, byte[] ambc);
     public static native int     nativeRegisterAot(long handle, String moduleName);
     public static native byte[]  nativeHotReload(long handle, byte[] ambc, byte[] optViewportAmev,

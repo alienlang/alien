@@ -10,6 +10,8 @@
 ;;; with column affinity, three-valued logic, hash joins, grouping and aggregates, subqueries, CTEs, compound
 ;;; selects, hash indexes and constraints. Every failure is a (res/Err "sql: ...") value; division by zero is an
 ;;; error (SQL standard) instead of SQLite's NULL. lib/exp/README.md lists the dialect and the resource limits.
+;;; Macro-free internal helpers live in lib/exp/sql_{util,num,text,scope,lex}.aln; this module keeps every public
+;;; type, constructor and export, so callers only ever import exp.sql.
 
 (module exp.sql
   (export Int64 make-int64 int64-v SqlValue SqlNull SqlInt SqlReal SqlText SqlBool
@@ -20,6 +22,11 @@
           sql-in-transaction sql-table-names sql-max-rows sql-max-depth sql-max-length)
 
   (import result :as res)
+  (import exp.sql_util)
+  (import exp.sql_num)
+  (import exp.sql_text)
+  (import exp.sql_scope)
+  (import exp.sql_lex)
 
   ;; ---------------------------------------------------------------------------
   ;; Values
@@ -59,99 +66,9 @@
   (def- nan-p ((x f64)) -> bool
     (not (f64= x x)))
 
-  ;; Positive infinity.
-  (def- f64-inf () -> f64
-    (f64 "inf"))
-
   ;; ---------------------------------------------------------------------------
   ;; Number parsing (sqlite3AtoF / sqlite3Atoi64 rules)
   ;; ---------------------------------------------------------------------------
-
-  ;; True for the bytes SQLite treats as space: space, \t, \n, \v, \f, \r.
-  (def- space-p ((c i64)) -> bool
-    (or (fx= c 32) (and (fx>= c 9) (fx<= c 13))))
-
-  ;; True for an ASCII digit.
-  (def- digit-p ((c i64)) -> bool
-    (and (fx>= c 48) (fx<= c 57)))
-
-  ;; Offset of the first non-space byte at or after i.
-  (def- skip-sp ((s str) (i i64) (n i64)) -> i64
-    (if (and (fx< i n) (space-p (byte s i))) (skip-sp s (fx+ i 1) n) i))
-
-  ;; Offset of the first non-digit byte at or after i.
-  (def- skip-digits ((s str) (i i64) (n i64)) -> i64
-    (if (and (fx< i n) (digit-p (byte s i))) (skip-digits s (fx+ i 1) n) i))
-
-  ;; Offset of the first byte at or after i that is not '0'.
-  (def- skip-zeros ((s str) (i i64) (n i64)) -> i64
-    (if (and (fx< i n) (fx= (byte s i) 48)) (skip-zeros s (fx+ i 1) n) i))
-
-  ;; Shape of a numeric prefix: SQLite's sqlite3AtoF return code (1 integer, 2+ real, 0 or -1 not a number), the
-  ;; offsets of the significand [st, me), whether digits were seen, and the offset after the parsed prefix.
-  (struct NumScan (rc i64) (st i64) (me i64) (ee i64) (digits bool))
-
-  ;; Scans s like sqlite3AtoF: leading spaces, sign, digits, fraction, exponent, trailing spaces.
-  (def- scan-num ((s str)) -> NumScan
-    (let* ((n (len s))
-           (i0 (skip-sp s 0 n)))
-      (if (fx>= i0 n)
-        (make-numscan 0 i0 i0 i0 nil)
-        (let* ((c0 (byte s i0))
-               (i1 (if (or (fx= c0 45) (fx= c0 43)) (fx+ i0 1) i0))
-               (i2 (skip-digits s i1 n))
-               (int-digits (fx> i2 i1))
-               (has-dot (and (fx< i2 n) (fx= (byte s i2) 46)))
-               (i3 (if has-dot (skip-digits s (fx+ i2 1) n) i2))
-               (frac-digits (and has-dot (fx> i3 (fx+ i2 1))))
-               (any-digits (or int-digits frac-digits))
-               (has-e (and (fx< i3 n) (or (fx= (byte s i3) 101) (fx= (byte s i3) 69))))
-               (i4 (if has-e
-                     (let ((j (if (and (fx< (fx+ i3 1) n) (or (fx= (byte s (fx+ i3 1)) 45) (fx= (byte s (fx+ i3 1)) 43)))
-                                (fx+ i3 2)
-                                (fx+ i3 1))))
-                       (skip-digits s j n))
-                     i3))
-               (e-valid (or (not has-e) (and (fx> i4 0) (digit-p (byte s (fx- i4 1))))))
-               (etype (fx+ 1 (fx+ (if has-dot 1 0) (if has-e 1 0))))
-               (val-end (if (and has-e e-valid) i4 i3))
-               (i5 (skip-sp s i4 n))
-               (rc (cond
-                     ((and (fx= i5 n) any-digits e-valid) etype)
-                     ((and (fx>= etype 2) (or (fx= etype 3) e-valid) any-digits) -1)
-                     (t 0))))
-          (make-numscan rc i0 (if any-digits val-end i0) i5 any-digits)))))
-
-  ;; Real value of the numeric prefix of s (0.0 when there is none), as sqlite3AtoF computes it.
-  (def- text-to-real ((s str)) -> f64
-    (let ((sc (scan-num s)))
-      (cond
-        ((numscan-digits sc)
-         (let* ((raw (sub s (numscan-st sc) (numscan-me sc)))
-                (fixed (fix-num-text raw)))
-           (f64 fixed)))
-        ((and (fx< (numscan-st sc) (len s)) (fx= (byte s (numscan-st sc)) 45))
-         (f64 "-0.0"))
-        (t 0.0))))
-
-  ;; Number text made acceptable to the f64 reader: digits around the point and after an exponent sign.
-  (def- fix-num-text ((t0 str)) -> str
-    (let* ((n (len t0))
-           (dot (string-find t0 "." 0))
-           (epos (let ((a (string-find t0 "e" 0))) (if (fx>= a 0) a (string-find t0 "E" 0))))
-           (mant (if (fx>= epos 0) (sub t0 0 epos) t0))
-           (expo (if (fx>= epos 0) (sub t0 epos n) ""))
-           (m1 (if (and (fx>= dot 0) (or (fx< epos 0) (fx< dot epos))) (fix-mant mant) mant)))
-      (cat m1 expo)))
-
-  ;; Mantissa with a 0 inserted before a leading point and after a trailing point.
-  (def- fix-mant ((m str)) -> str
-    (let* ((n (len m))
-           (sgn (if (and (fx> n 0) (or (fx= (byte m 0) 45) (fx= (byte m 0) 43))) (sub m 0 1) ""))
-           (body (sub m (len sgn) n))
-           (b1 (if (and (fx> (len body) 0) (fx= (byte body 0) 46)) (cat "0" body) body))
-           (b2 (if (and (fx> (len b1) 0) (fx= (byte b1 (fx- (len b1) 1)) 46)) (cat b1 "0") b1)))
-      (cat sgn b2)))
 
   ;; sqlite3Atoi64: the integer prefix of s, clamped to the 64-bit range, and its return code (0 exact,
   ;; 1 trailing text, 2 overflow, 3 exactly 2^63, -1 no digits).
@@ -217,175 +134,6 @@
         (and (not (f64< r -2251799813685248.0)) (f64< r 2251799813685248.0) (f64= r (f64 (f64->int r))))))
 
   ;; ---------------------------------------------------------------------------
-  ;; Exact decimal expansion of doubles (for SQLite's %!.15g and round())
-  ;; ---------------------------------------------------------------------------
-
-  ;; Little-endian base 10^9 limbs of a big natural number multiplied by k (k <= 2^28).
-  (def- big-mul ((xs (list i64)) (k i64) (carry i64) (acc (list i64))) -> (list i64)
-    (cond
-      ((pairp xs)
-       (let ((p (fx+ (fx* (car xs) k) carry)))
-         (big-mul (cdr xs) k (fx/ p 1000000000) (cons (fxmod p 1000000000) acc))))
-      ((fx> carry 0) (big-mul nil k (fx/ carry 1000000000) (cons (fxmod carry 1000000000) acc)))
-      (t (reverse acc))))
-
-  ;; Limbs multiplied by 2^e.
-  (def- big-shl ((xs (list i64)) (e i64)) -> (list i64)
-    (cond
-      ((fx>= e 28) (big-shl (big-mul xs 268435456 0 nil) (fx- e 28)))
-      ((fx> e 0) (big-mul xs (fxshl 1 e) 0 nil))
-      (t xs)))
-
-  ;; Limbs multiplied by 5^e.
-  (def- big-mul5 ((xs (list i64)) (e i64)) -> (list i64)
-    (cond
-      ((fx>= e 12) (big-mul5 (big-mul xs 244140625 0 nil) (fx- e 12)))
-      ((fx> e 0) (big-mul5 (big-mul xs 5 0 nil) (fx- e 1)))
-      (t xs)))
-
-  ;; Limbs multiplied by 10^e.
-  (def- big-mul10 ((xs (list i64)) (e i64)) -> (list i64)
-    (cond
-      ((fx>= e 8) (big-mul10 (big-mul xs 100000000 0 nil) (fx- e 8)))
-      ((fx> e 0) (big-mul10 (big-mul xs 10 0 nil) (fx- e 1)))
-      (t xs)))
-
-  ;; Sum of two limb lists.
-  (def- big-add ((a (list i64)) (b (list i64)) (carry i64) (acc (list i64))) -> (list i64)
-    (if (and (null a) (null b))
-      (reverse (if (fx> carry 0) (cons carry acc) acc))
-      (let ((s (fx+ (fx+ (if (pairp a) (car a) 0) (if (pairp b) (car b) 0)) carry)))
-        (big-add (cdr a) (cdr b) (fx/ s 1000000000) (cons (fxmod s 1000000000) acc)))))
-
-  ;; Limbs of a natural number below 10^18.
-  (def- big-of ((n i64)) -> (list i64)
-    (if (fx< n 1000000000) (list n) (list (fxmod n 1000000000) (fx/ n 1000000000))))
-
-  ;; Nine-digit zero-padded text of a limb.
-  (def- pad9 ((x i64)) -> str
-    (let ((s (str x)))
-      (cat (sub "000000000" 0 (fx- 9 (len s))) s)))
-
-  ;; Decimal text of limbs (most significant limb unpadded), "0" for zero.
-  (def- big-text ((xs (list i64))) -> str
-    (let ((r (big-trim (reverse xs))))
-      (if (null r) "0" (string-join (cons (str (car r)) (big-pad (cdr r) nil)) ""))))
-
-  ;; Most-significant-first limbs without leading zero limbs.
-  (def- big-trim ((r (list i64))) -> (list i64)
-    (if (and (pairp r) (fx= (car r) 0)) (big-trim (cdr r)) r))
-
-  ;; Padded texts of the remaining limbs, in order.
-  (def- big-pad ((r (list i64)) (acc (list str))) -> (list str)
-    (if (null r) (reverse acc) (big-pad (cdr r) (cons (pad9 (car r)) acc))))
-
-  ;; Mantissa M (2^52 <= M < 2^53) and exponent E of a positive finite x = M * 2^E.
-  (struct Fparts (m i64) (e i64))
-
-  ;; Mantissa and exponent of a positive finite double.
-  (def- fparts ((x f64)) -> Fparts
-    (fsplit-exact x 0))
-
-  ;; Exact scaling by powers of two only (2^60 steps, then single steps); zero, negative, infinite and NaN
-  ;; inputs give mantissa 0 instead of looping.
-  (def- fsplit-exact ((x f64) (e i64)) -> Fparts
-    (cond
-      ((or (not (f64> x 0.0)) (f64= x (f64-inf))) (make-fparts 0 0))
-      ((not (f64< x 9007199254740992.0))
-       (if (f64< x 1.0e30) (fsplit-exact (f64* x 0.5) (fx+ e 1)) (fsplit-exact (f64* x 8.673617379884035e-19) (fx+ e 60))))
-      ((f64< x 4503599627370496.0)
-       (if (f64> x 1.0e-20) (fsplit-exact (f64* x 2.0) (fx- e 1)) (fsplit-exact (f64* x 1.152921504606847e+18) (fx- e 60))))
-      (t (make-fparts (f64->int x) e))))
-
-  ;; Exact decimal digits D (no leading zeros) and exponent X of a positive finite x = D * 10^X.
-  (struct Dec (digits str) (exp i64))
-
-  ;; Exact decimal expansion of a positive finite double.
-  (def- dec-exact ((x f64)) -> Dec
-    (let* ((p (fparts x))
-           (m (fparts-m p))
-           (e (fparts-e p)))
-      (if (fx>= e 0)
-        (make-dec (big-text (big-shl (big-of m) e)) 0)
-        (make-dec (big-text (big-mul5 (big-of m) (fx- e))) e))))
-
-  ;; Limbs of D * 10^(X - base) for a decimal at exponent X >= base.
-  (def- dec-limbs ((d Dec) (base i64)) -> (list i64)
-    (big-mul10 (digits-limbs (dec-digits d) (len (dec-digits d)) nil) (fx- (dec-exp d) base)))
-
-  ;; Limbs of a decimal digit string, from its end.
-  (def- digits-limbs ((s str) (end i64) (acc (list i64))) -> (list i64)
-    (if (fx<= end 0)
-      (reverse acc)
-      (let ((st (if (fx> end 9) (fx- end 9) 0)))
-        (digits-limbs s st (cons (int (sub s st end)) acc)))))
-
-  ;; Text with trailing '0' bytes removed.
-  (def- strip-zeros ((s str)) -> str
-    (let ((n (len s)))
-      (if (and (fx> n 0) (fx= (byte s (fx- n 1)) 48)) (strip-zeros (sub s 0 (fx- n 1))) s)))
-
-  ;; n copies of "0".
-  (def- zeros ((n i64)) -> str
-    (if (fx<= n 0) "" (string-join (zeros-loop n nil) "")))
-
-  ;; List of n "0" strings.
-  (def- zeros-loop ((n i64) (acc (list str))) -> (list str)
-    (if (fx<= n 0) acc (zeros-loop (fx- n 1) (cons "0" acc))))
-
-  ;; Digit string rounded half-up to k digits; the result has k digits, or k + 1 after a carry out.
-  (def- round-digits ((d str) (k i64)) -> str
-    (if (fx<= (len d) k)
-      (cat d (zeros (fx- k (len d))))
-      (let ((head (sub d 0 k)))
-        (if (fx>= (byte d k) 53) (incr-digits head) head))))
-
-  ;; Decimal digit string plus one.
-  (def- incr-digits ((d str)) -> str
-    (let ((n (len d)))
-      (cond
-        ((fx= n 0) "1")
-        ((fx= (byte d (fx- n 1)) 57) (cat (incr-digits (sub d 0 (fx- n 1))) "0"))
-        (t (cat (sub d 0 (fx- n 1)) (bytes-byte (fx+ (byte d (fx- n 1)) 1)))))))
-
-  ;; Two-digit (or more) exponent suffix of SQLite's printf.
-  (def- exp-suffix ((x i64)) -> str
-    (let ((a (if (fx< x 0) (fx- x) x)))
-      (cat (if (fx< x 0) "e-" "e+") (if (fx< a 10) "0" "") (str a))))
-
-  ;; SQLite's "%!.15g" text of a double: 15 significant digits, trailing zeros trimmed but ".0" kept, exponent
-  ;; form below 1e-4 and at or above 1e15.
-  (def- real-text ((r f64)) -> str
-    (cond
-      ((nan-p r) "NaN")
-      ((f64= r 0.0) "0.0")
-      ((f64< r 0.0) (cat "-" (real-text-pos (f64* r -1.0))))
-      (t (real-text-pos r))))
-
-  ;; "%!.15g" text of a positive double.
-  (def- real-text-pos ((r f64)) -> str
-    (if (f64= r (f64-inf))
-      "Inf"
-      (let* ((d (dec-exact r))
-             (ds (dec-digits d))
-             (x10 (fx+ (dec-exp d) (fx- (len ds) 1)))
-             (rd (round-digits ds 15))
-             (carry (fx> (len rd) 15))
-             (digits (if carry (sub rd 0 15) rd))
-             (ex (if carry (fx+ x10 1) x10)))
-        (cond
-          ((or (fx< ex -4) (fx> ex 14))
-           (let ((frac (strip-zeros (sub digits 1 15))))
-             (cat (sub digits 0 1) "." (if (fx= (len frac) 0) "0" frac) (exp-suffix ex))))
-          ((fx< ex 0)
-           (let ((frac (strip-zeros (cat (zeros (fx- (fx- ex) 1)) digits))))
-             (cat "0." frac)))
-          (t
-           (let ((ip (sub digits 0 (fx+ ex 1)))
-                 (frac (strip-zeros (sub digits (fx+ ex 1) 15))))
-             (cat ip "." (if (fx= (len frac) 0) "0" frac))))))))
-
-  ;; ---------------------------------------------------------------------------
   ;; Value semantics: conversions, affinity, comparison, arithmetic
   ;; ---------------------------------------------------------------------------
 
@@ -447,15 +195,6 @@
       ((SqlText s) (cat "T:" (hex-text s 0 (len s) nil)))
       ((SqlBool b) (if b "I:1" "I:0"))))
 
-  ;; Lowercase hex of s[i .. n).
-  (def- hex-text ((s str) (i i64) (n i64) (acc (list str))) -> str
-    (if (fx>= i n)
-      (string-join (reverse acc) "")
-      (let ((c (byte s i)))
-        (hex-text s (fx+ i 1) n (cons (cat (sub "0123456789abcdef" (fxshr c 4) (fx+ (fxshr c 4) 1))
-                                           (sub "0123456789abcdef" (fxand c 15) (fx+ (fxand c 15) 1)))
-                                      acc)))))
-
   ;; Truth value of a predicate result: 0 false, 1 true, 2 unknown (NULL), as sqlite3VdbeBooleanValue.
   (def- truth ((v SqlValue)) -> i64
     (match v
@@ -471,20 +210,6 @@
       ((fx= k 1) (SqlBool t))
       ((fx= k 0) (SqlBool nil))
       (t (SqlNull))))
-
-  ;; True when s contains needle (ASCII case-insensitive needle given in lowercase).
-  (def- has-ci ((s str) (needle str)) -> bool
-    (fx>= (string-find (string-downcase s) needle 0) 0))
-
-  ;; Column affinity of a declared type name (SQLite section 3.1 rules): 1 blob, 2 text, 3 numeric, 4 integer,
-  ;; 5 real (0 means no affinity).
-  (def- decl-affinity ((decl str)) -> i64
-    (cond
-      ((has-ci decl "int") 4)
-      ((or (has-ci decl "char") (has-ci decl "clob") (has-ci decl "text")) 2)
-      ((or (has-ci decl "blob") (fx= (len decl) 0)) 1)
-      ((or (has-ci decl "real") (has-ci decl "floa") (has-ci decl "doub")) 5)
-      (t 3)))
 
   ;; Integer affinity of a real: integral values strictly inside the 64-bit range become integers.
   (def- int-aff-real ((r f64)) -> SqlValue
@@ -542,13 +267,6 @@
          ((SqlBool _b) (SqlText (to-text v)))
          (_ v)))
       (t v)))
-
-  ;; sqlite3CompareAffinity: numeric when either side is numeric and both have one, else the side that has one.
-  (def- cmp-aff ((a i64) (b i64)) -> i64
-    (cond
-      ((and (fx> a 0) (fx> b 0)) (if (or (fx>= a 3) (fx>= b 3)) 3 1))
-      ((fx> a 0) a)
-      (t b)))
 
   ;; Bytewise comparison of two strings (BINARY collation): -1, 0 or 1.
   (def- str-cmp ((a str) (b str)) -> i64
@@ -720,140 +438,6 @@
     16777216)
 
   ;; ---------------------------------------------------------------------------
-  ;; Lexer
-  ;; ---------------------------------------------------------------------------
-
-  ;; Token: kind (1 identifier, 2 quoted identifier, 3 integer, 4 real, 5 string, 6 operator, 7 parameter,
-  ;; 8 end), text (identifiers lowercased), source span [pos, end) and parameter number (0 for a bare ?).
-  (struct Tok (kind i64) (text str) (pos i64) (end i64) (num i64))
-
-  ;; Raises a lexer error that quotes the offending source text.
-  (def- lex-fail ((src str) (i i64) (j i64)) -> (list Tok)
-    (fail (cat "unrecognized token: \"" (sub src i (if (fx> j (len src)) (len src) j)) "\"")))
-
-  ;; True for a byte that may start an unquoted identifier.
-  (def- ident-start-p ((c i64)) -> bool
-    (or (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 65) (fx<= c 90)) (fx= c 95) (fx>= c 128)))
-
-  ;; True for a byte that may continue an unquoted identifier.
-  (def- ident-char-p ((c i64)) -> bool
-    (or (ident-start-p c) (digit-p c) (fx= c 36)))
-
-  ;; Offset after the identifier bytes starting at i.
-  (def- skip-ident ((s str) (i i64) (n i64)) -> i64
-    (if (and (fx< i n) (ident-char-p (byte s i))) (skip-ident s (fx+ i 1) n) i))
-
-  ;; Offset just after the closing quote q of a quoted token whose body starts at i ("" doubling escapes), or -1.
-  (def- quote-end ((s str) (i i64) (n i64) (q i64)) -> i64
-    (cond
-      ((fx>= i n) -1)
-      ((fx= (byte s i) q)
-       (if (and (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) q)) (quote-end s (fx+ i 2) n q) (fx+ i 1)))
-      (t (quote-end s (fx+ i 1) n q))))
-
-  ;; Body of a quoted token with doubled quotes collapsed.
-  (def- dequote ((body str) (q str)) -> str
-    (let ((qq (cat q q)))
-      (if (fx< (string-find body qq 0) 0) body (string-join (split-on body qq 0 nil) q))))
-
-  ;; Pieces of s between occurrences of sep.
-  (def- split-on ((s str) (sep str) (i i64) (acc (list str))) -> (list str)
-    (let ((j (string-find s sep i)))
-      (if (fx< j 0)
-        (reverse (cons (sub s i (len s)) acc))
-        (split-on s sep (fx+ j (len sep)) (cons (sub s i j) acc)))))
-
-  ;; Offset after a block comment opened at i (to the end when unterminated).
-  (def- comment-end ((s str) (i i64) (n i64)) -> i64
-    (let ((j (string-find s "*/" i)))
-      (if (fx< j 0) n (fx+ j 2))))
-
-  ;; Offset of the end of a numeric literal starting at i, and whether it is real.
-  (struct NumTok (end i64) (real bool))
-
-  ;; Scans a numeric literal: digits, optional fraction, optional exponent.
-  (def- lex-number ((s str) (i i64) (n i64)) -> NumTok
-    (let* ((i1 (skip-digits s i n))
-           (dot (and (fx< i1 n) (fx= (byte s i1) 46)))
-           (i2 (if dot (skip-digits s (fx+ i1 1) n) i1))
-           (e (and (fx< i2 n) (or (fx= (byte s i2) 101) (fx= (byte s i2) 69))))
-           (j (if (and e (fx< (fx+ i2 1) n) (or (fx= (byte s (fx+ i2 1)) 43) (fx= (byte s (fx+ i2 1)) 45)))
-                (fx+ i2 2)
-                (fx+ i2 1)))
-           (ed (and e (fx< j n) (digit-p (byte s j))))
-           (i3 (if ed (skip-digits s j n) i2)))
-      (make-numtok (if (and e (not ed)) -1 i3) (or dot ed))))
-
-  ;; Two-byte operators recognized by the lexer.
-  (def- op2-p ((s str)) -> bool
-    (or (equal s "||") (equal s "<=") (equal s ">=") (equal s "<>") (equal s "!=") (equal s "==")
-        (equal s "<<") (equal s ">>")))
-
-  ;; Tokens of SQL text src, ending with an end token; raises on unterminated strings and stray bytes.
-  (def- lex ((src str)) -> (vec Tok)
-    (apply vec (number-params (lex-loop src 0 (len src) nil) 0 nil)))
-
-  ;; Numbers bare ? parameters after the largest number seen so far, as SQLite does.
-  (def- number-params ((ts (list Tok)) (mx i64) (acc (list Tok))) -> (list Tok)
-    (if (null ts)
-      (reverse acc)
-      (let ((t0 (car ts)))
-        (cond
-          ((not (fx= (tok-kind t0) 7)) (number-params (cdr ts) mx (cons t0 acc)))
-          ((fx= (tok-num t0) 0)
-           (number-params (cdr ts) (fx+ mx 1) (cons (make-tok 7 (tok-text t0) (tok-pos t0) (tok-end t0) (fx+ mx 1)) acc)))
-          (t (number-params (cdr ts) (if (fx> (tok-num t0) mx) (tok-num t0) mx) (cons t0 acc)))))))
-
-  ;; Lexer loop accumulating tokens in reverse.
-  (def- lex-loop ((s str) (i i64) (n i64) (acc (list Tok))) -> (list Tok)
-    (if (fx>= i n)
-      (reverse (cons (make-tok 8 "" n n 0) acc))
-      (let ((c (byte s i))
-            (c2 (if (fx< (fx+ i 1) n) (byte s (fx+ i 1)) 0)))
-        (cond
-          ((space-p c) (lex-loop s (fx+ i 1) n acc))
-          ((and (fx= c 45) (fx= c2 45))
-           (let ((j (bytes-find-byte s i 10)))
-             (lex-loop s (if (fx< j 0) n (fx+ j 1)) n acc)))
-          ((and (fx= c 47) (fx= c2 42)) (lex-loop s (comment-end s (fx+ i 2) n) n acc))
-          ((or (fx= c 39) (fx= c 34) (fx= c 96))
-           (let ((j (quote-end s (fx+ i 1) n c)))
-             (if (fx< j 0)
-               (lex-fail s i n)
-               (let ((body (dequote (sub s (fx+ i 1) (fx- j 1)) (bytes-byte c))))
-                 (lex-loop s j n (cons (make-tok (if (fx= c 39) 5 2) body i j 0) acc))))))
-          ((fx= c 91)
-           (let ((j (bytes-find-byte s i 93)))
-             (if (fx< j 0)
-               (lex-fail s i n)
-               (lex-loop s (fx+ j 1) n (cons (make-tok 2 (sub s (fx+ i 1) j) i (fx+ j 1) 0) acc)))))
-          ((and (or (fx= c 120) (fx= c 88)) (fx= c2 39)) (fail "blob literals are not supported"))
-          ((ident-start-p c)
-           (let ((j (skip-ident s i n)))
-             (lex-loop s j n (cons (make-tok 1 (string-downcase (sub s i j)) i j 0) acc))))
-          ((or (digit-p c) (and (fx= c 46) (digit-p c2)))
-           (let* ((nt (lex-number s i n))
-                  (j (numtok-end nt)))
-             (if (or (fx< j 0) (and (fx< j n) (ident-char-p (byte s j))))
-               (lex-fail s i (if (fx< j 0) (skip-ident s i n) (skip-ident s j n)))
-               (lex-loop s j n (cons (make-tok (if (numtok-real nt) 4 3) (sub s i j) i j 0) acc)))))
-          ((or (fx= c 63) (fx= c 36))
-           (let ((j (skip-digits s (fx+ i 1) n)))
-             (cond
-               ((and (fx= c 36) (fx= j (fx+ i 1))) (lex-fail s i (skip-ident s (fx+ i 1) n)))
-               ((and (fx< j n) (ident-char-p (byte s j))) (lex-fail s i (skip-ident s j n)))
-               ((fx> (fx- j i) 7) (fail "variable number must be between ?1 and ?32766"))
-               (t (let ((num (if (fx= j (fx+ i 1)) 0 (int (sub s (fx+ i 1) j)))))
-                    (if (or (fx> num 32766) (and (fx= num 0) (fx> j (fx+ i 1))))
-                      (fail "variable number must be between ?1 and ?32766")
-                      (lex-loop s j n (cons (make-tok 7 (sub s i j) i j num) acc))))))))
-          ((op2-p (sub s i (if (fx< (fx+ i 2) n) (fx+ i 2) n)))
-           (lex-loop s (fx+ i 2) n (cons (make-tok 6 (sub s i (fx+ i 2)) i (fx+ i 2) 0) acc)))
-          ((fx>= (string-find "+-*/%=<>(),.;&|~" (bytes-byte c) 0) 0)
-           (lex-loop s (fx+ i 1) n (cons (make-tok 6 (bytes-byte c) i (fx+ i 1) 0) acc)))
-          (t (lex-fail s i (fx+ i 1)))))))
-
-  ;; ---------------------------------------------------------------------------
   ;; Abstract syntax
   ;; ---------------------------------------------------------------------------
 
@@ -950,13 +534,6 @@
   ;; Index after the required keyword or operator s at i.
   (def- expect ((p Ps) (i i64) (s str)) -> i64
     (if (is p i s) (fx+ i 1) (perr p i)))
-
-  ;; Words that cannot be used as bare identifiers.
-  (def- reserved-p ((w str)) -> bool
-    (fx>= (string-find
-            "|select|from|where|group|by|having|order|limit|offset|union|all|intersect|except|join|inner|left|right|full|outer|cross|natural|on|using|as|and|or|not|null|is|in|between|like|escape|case|when|then|else|end|exists|distinct|insert|into|values|update|set|delete|create|table|drop|index|primary|unique|default|check|references|foreign|constraint|with|asc|desc|cast|collate|glob|isnull|notnull|true|false|"
-            (cat "|" w "|") 0)
-          0))
 
   ;; True when token i can be an identifier (quoted, or an unquoted non-reserved word).
   (def- ident-p ((p Ps) (i i64)) -> bool
@@ -1853,13 +1430,6 @@
            (let ((rest (remove-slot (get-or ents k nil) slot nil)))
              (Index name cols uq auto (if (null rest) (del ents k) (put ents k rest)))))))))
 
-  ;; Slot list without one slot.
-  (def- remove-slot ((xs (list i64)) (slot i64) (acc (list i64))) -> (list i64)
-    (cond
-      ((null xs) (reverse acc))
-      ((fx= (car xs) slot) (append (reverse acc) (cdr xs)))
-      (t (remove-slot (cdr xs) slot (cons (car xs) acc)))))
-
   ;; Error text of a failed UNIQUE or PRIMARY KEY check, naming table.column pairs.
   (def- unique-msg ((tb Table) (ix Index)) -> str
     (match ix
@@ -2000,17 +1570,6 @@
       ((Table _n _c rows _l ipk _m _o _x)
        (if (fx< ipk 0) (sort-slots slots) (sort-by-ipk rows ipk slots (length slots))))))
 
-  ;; Slots sorted ascending.
-  (def- sort-slots ((xs (list i64))) -> (list i64)
-    (if (or (null xs) (null (cdr xs)) (slots-sorted xs)) xs (sort-ints xs)))
-
-  ;; True when slots are already ascending.
-  (def- slots-sorted ((xs (list i64))) -> bool
-    (cond
-      ((or (null xs) (null (cdr xs))) t)
-      ((fx< (car (cdr xs)) (car xs)) nil)
-      (t (slots-sorted (cdr xs)))))
-
   ;; Merge sort of slots by their rowid alias value.
   (def- sort-by-ipk ((rows (pvec (vec SqlValue))) (ipk i64) (xs (list i64)) (n i64)) -> (list i64)
     (if (fx<= n 1)
@@ -2094,10 +1653,6 @@
   (data Plan (Plan (cores (list CorePlan)) (ops (list i64)) (sort (list SortKey)) (limit (list BExpr))
                    (offset (list BExpr)) (ncols i64) (names (list str)) (affs (list i64)) (oaggs (list (pair i64 Expr)))
                    (weight i64)))
-
-  ;; Name-resolution source: alias, column lookup names, display names, affinities, offset in the joined row and
-  ;; the USING columns hidden from unqualified lookup and *.
-  (data Source (Source (alias str) (cols (list str)) (names (list str)) (affs (list i64)) (base i64) (hidden (list str))))
 
   ;; Visible common table expression with the number of enclosing query levels where it was defined.
   (data CteDef (CteDef (name str) (plan Plan) (depth i64)))
@@ -2210,41 +1765,6 @@
   ;; Name resolution
   ;; ---------------------------------------------------------------------------
 
-  ;; Position of x in xs from i, or -1.
-  (def- str-pos ((xs (list str)) (x str) (i i64)) -> i64
-    (cond
-      ((null xs) -1)
-      ((equal (car xs) x) i)
-      (t (str-pos (cdr xs) x (fx+ i 1)))))
-
-  ;; Matches of an unqualified column in a scope level: (base + position . affinity) pairs.
-  (def- find-unqual ((srcs (list Source)) (col str) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
-    (if (null srcs)
-      acc
-      (match (car srcs)
-        ((Source _al cols _nm affs base hidden)
-         (let ((k (str-pos cols col 0)))
-           (find-unqual (cdr srcs) col
-                        (if (and (fx>= k 0) (fx< (str-pos hidden col 0) 0)) (cons (cons (fx+ base k) (nth k affs)) acc) acc)))))))
-
-  ;; Source with the given alias in a scope level, or nil.
-  (def- find-source ((srcs (list Source)) (alias str)) -> (? Source)
-    (cond
-      ((null srcs) nil)
-      ((match (car srcs) ((Source al _c _n _a _b _h) (equal al alias))) (car srcs))
-      (t (find-source (cdr srcs) alias))))
-
-  ;; Lookup names of a source's columns.
-  (def- source-cols ((s Source)) -> (list str)
-    (match s
-      ((Source _al cols _n _a _b _h) cols)))
-
-  ;; Number of sources with the given alias.
-  (def- count-alias ((srcs (list Source)) (alias str) (n i64)) -> i64
-    (if (null srcs)
-      n
-      (count-alias (cdr srcs) alias (if (match (car srcs) ((Source al _c _n _a _b _h) (equal al alias))) (fx+ n 1) n))))
-
   ;; Resolves a column reference through the scopes (depth counts levels outward).
   (def- resolve-col ((tbl str) (col str) (scopes (list (list Source))) (depth i64) (cx Bctx)) -> BExpr
     (cond
@@ -2288,48 +1808,6 @@
   ;; ---------------------------------------------------------------------------
   ;; Functions
   ;; ---------------------------------------------------------------------------
-
-  ;; Aggregate function code of a name with argument count n (0 when not an aggregate call).
-  (def- agg-code ((name str) (n i64) (star bool)) -> i64
-    (cond
-      ((equal name "count")
-       (cond
-         (star 1)
-         ((fx= n 1) 2)
-         (t -1)))
-      ((equal name "sum") (if (fx= n 1) 3 -1))
-      ((equal name "avg") (if (fx= n 1) 4 -1))
-      ((equal name "min") (if (fx= n 1) 5 0))
-      ((equal name "max") (if (fx= n 1) 6 0))
-      ((equal name "total") (if (fx= n 1) 7 -1))
-      ((equal name "group_concat") (if (or (fx= n 1) (fx= n 2)) 8 -1))
-      (t 0)))
-
-  ;; Scalar function code, minimum and maximum argument counts (-1 maximum for variadic), or code 0 if unknown.
-  (def- scalar-spec ((name str)) -> (vec i64)
-    (cond
-      ((equal name "length") (vec 1 1 1))
-      ((equal name "lower") (vec 2 1 1))
-      ((equal name "upper") (vec 3 1 1))
-      ((or (equal name "substr") (equal name "substring")) (vec 4 2 3))
-      ((equal name "trim") (vec 5 1 2))
-      ((equal name "ltrim") (vec 6 1 2))
-      ((equal name "rtrim") (vec 7 1 2))
-      ((equal name "abs") (vec 8 1 1))
-      ((equal name "round") (vec 9 1 2))
-      ((equal name "coalesce") (vec 10 2 -1))
-      ((equal name "ifnull") (vec 11 2 2))
-      ((equal name "nullif") (vec 12 2 2))
-      ((equal name "typeof") (vec 13 1 1))
-      ((equal name "min") (vec 14 2 -1))
-      ((equal name "max") (vec 15 2 -1))
-      ((equal name "instr") (vec 16 2 2))
-      ((equal name "replace") (vec 17 3 3))
-      ((equal name "iif") (vec 18 3 3))
-      ((equal name "like") (vec 19 2 3))
-      ((equal name "quote") (vec 20 1 1))
-      ((equal name "hex") (vec 21 1 1))
-      (t (vec 0 0 0))))
 
   ;; True when e is an aggregate call (count(*), or an aggregate name with a fitting argument count).
   (def- agg-call-p ((e Expr)) -> bool
@@ -2414,10 +1892,6 @@
   ;; Relative reference depths of a list of expressions.
   (def- ref-levels-list ((es (list BExpr)) (n i64) (acc (list i64))) -> (list i64)
     (if (null es) acc (ref-levels-list (cdr es) n (ref-levels (car es) n acc))))
-
-  ;; Smallest element of a non-empty list.
-  (def- list-min ((xs (list i64)) (m i64)) -> i64
-    (if (null xs) m (list-min (cdr xs) (if (fx< (car xs) m) (car xs) m))))
 
   ;; Query level an aggregate with these bound arguments belongs to: 0 for this level (some argument column is
   ;; local, or there are no columns), else the outward depth of the nearest level its columns come from.
@@ -2583,10 +2057,6 @@
   ;; Query binding
   ;; ---------------------------------------------------------------------------
 
-  ;; Lowercased copies of names.
-  (def- lower-all ((xs (list str)) (acc (list str))) -> (list str)
-    (if (null xs) (reverse acc) (lower-all (cdr xs) (cons (string-downcase (car xs)) acc))))
-
   ;; Visible CTE plan named name as seen from a query nested depth levels deep (outer references are rebased
   ;; when the reference sits deeper than the definition), or nil.
   (def- find-cte ((ctes (list CteDef)) (name str) (depth i64)) -> (? Plan)
@@ -2689,10 +2159,6 @@
              ((Bctx sc scopes defs aggs ok w al gk lv op cm)
               (bind-ctes (cdr ctes) (Bctx sc scopes (cons (CteDef name p (length scopes)) defs) aggs ok w al gk lv op cm)))))))))
 
-  ;; Source of a named relation (CTE or table) at row offset base.
-  (def- table-source ((alias str) (cols (list str)) (affs (list i64)) (base i64)) -> Source
-    (Source alias (lower-all cols nil) cols affs base nil))
-
   ;; Display names of a table's columns.
   (def- col-names ((cols (vec Column)) (i i64) (acc (list str))) -> (list str)
     (if (fx< i 0) acc (col-names cols (fx- i 1) (cons (col-name (at cols i)) acc))))
@@ -2730,22 +2196,6 @@
                   (conds (append eqs (split-and-list onb nil))))
              (values (SrcJoin kind sl sr wl wr nil nil nil conds -1) all (fx+ wl wr))))))))
 
-  ;; Visible column names of the left sources that the right sources also have (NATURAL JOIN).
-  (def- common-cols ((ls (list Source)) (rs (list Source)) (acc (list str))) -> (list str)
-    (if (null ls)
-      (reverse acc)
-      (match (car ls)
-        ((Source _al cols _n _a _b hidden)
-         (common-cols (cdr ls) rs (common-cols-1 cols hidden rs acc))))))
-
-  ;; Names from cols (not hidden) present in some right source, appended to acc without duplicates.
-  (def- common-cols-1 ((cols (list str)) (hidden (list str)) (rs (list Source)) (acc (list str))) -> (list str)
-    (cond
-      ((null cols) acc)
-      ((and (fx< (str-pos hidden (car cols) 0) 0) (pairp (find-unqual rs (car cols) nil)) (not (member (car cols) acc)))
-       (common-cols-1 (cdr cols) hidden rs (cons (car cols) acc)))
-      (t (common-cols-1 (cdr cols) hidden rs acc))))
-
   ;; Equality conditions of USING columns.
   (def- using-conds ((names (list str)) (ls (list Source)) (rs (list Source)) (acc (list BExpr))) -> (list BExpr)
     (if (null names)
@@ -2756,14 +2206,6 @@
           (fail (cat "cannot join using column " (car names) " - column not present in both tables"))
           (using-conds (cdr names) ls rs
                        (cons (mk-cmp 7 (BCol 0 (car (car lm)) (cdr (car lm))) (BCol 0 (car (car rm)) (cdr (car rm)))) acc))))))
-
-  ;; Sources with the given names hidden from unqualified lookup.
-  (def- hide-cols ((srcs (list Source)) (names (list str)) (acc (list Source))) -> (list Source)
-    (if (null srcs)
-      (reverse acc)
-      (match (car srcs)
-        ((Source al cols nm affs base hidden)
-         (hide-cols (cdr srcs) names (cons (Source al cols nm affs base (append hidden names)) acc))))))
 
   ;; Conjuncts of AND trees, in order.
   (def- split-and ((e BExpr) (acc (list BExpr))) -> (list BExpr)
@@ -2839,14 +2281,6 @@
   ;; Shifted list of expressions.
   (def- shift-list ((es (list BExpr)) (delta i64) (acc (list BExpr))) -> (list BExpr)
     (if (null es) (reverse acc) (shift-list (cdr es) delta (cons (shift-cols (car es) delta) acc))))
-
-  ;; True when a column of affinity caff can be probed through a hash index under comparison affinity kaff (the
-  ;; comparison conversion must leave stored values unchanged).
-  (def- index-compatible ((caff i64) (kaff i64)) -> bool
-    (cond
-      ((fx>= kaff 3) (fx>= caff 3))
-      ((fx= kaff 2) (fx= caff 2))
-      (t t)))
 
   ;; Splits join conditions into equi-join keys (left expression, right expression shifted to the right row,
   ;; affinity) and residual conditions.
@@ -3022,30 +2456,6 @@
                   (t (expand-cols (cdr rcs) srcs (star-source s t acc)))))))
            (_ (expand-cols (cdr rcs) srcs (cons (car rcs) acc))))))))
 
-  ;; True when two sources that both show columns to * share a non-empty alias (unaliased subqueries never clash,
-  ;; and a source whose columns USING or NATURAL hides adds nothing, as in SQLite).
-  (def- dup-alias ((srcs (list Source))) -> bool
-    (cond
-      ((null srcs) nil)
-      ((match (car srcs)
-         ((Source al cols _n _a _b hidden) (and (not (equal al "")) (shows-cols cols hidden) (fx> (count-showing srcs al 0) 1))))
-       t)
-      (t (dup-alias (cdr srcs)))))
-
-  ;; Number of sources named alias that show at least one column to *.
-  (def- count-showing ((srcs (list Source)) (alias str) (n i64)) -> i64
-    (if (null srcs)
-      n
-      (count-showing (cdr srcs) alias
-                     (match (car srcs) ((Source al cols _n _a _b hidden) (if (and (equal al alias) (shows-cols cols hidden)) (fx+ n 1) n))))))
-
-  ;; True when some column is not hidden.
-  (def- shows-cols ((cols (list str)) (hidden (list str))) -> bool
-    (cond
-      ((null cols) nil)
-      ((fx< (str-pos hidden (car cols) 0) 0) t)
-      (t (shows-cols (cdr cols) hidden))))
-
   ;; Visible columns of every source, prepended (reversed) to acc.
   (def- star-all ((srcs (list Source)) (acc (list ResCol))) -> (list ResCol)
     (if (null srcs) acc (star-all (cdr srcs) (star-source (car srcs) nil acc))))
@@ -3073,14 +2483,6 @@
   (def- order-exprs ((ts (list OrderTerm)) (acc (list Expr))) -> (list Expr)
     (if (null ts) (reverse acc) (order-exprs (cdr ts) (cons (match (car ts) ((OrderTerm e _d _n) e)) acc))))
 
-  ;; Display name of a column reference resolved in the current sources, or "".
-  (def- ref-name ((srcs (list Source)) (tbl str) (col str)) -> str
-    (cond
-      ((null srcs) "")
-      ((match (car srcs) ((Source al cols _n _a _b _h) (and (or (equal tbl "") (equal tbl al)) (fx>= (str-pos cols col 0) 0))))
-       (match (car srcs) ((Source _al cols names _a _b _h) (nth (str-pos cols col 0) names))))
-      (t (ref-name (cdr srcs) tbl col))))
-
   ;; Result column names: alias, the declared name of a column reference, or the source text.
   (def- rc-names ((rcs (list ResCol)) (srcs (list Source)) (acc (list str))) -> (list str)
     (if (null rcs)
@@ -3098,17 +2500,6 @@
   ;; Affinities of bound expressions.
   (def- bexpr-affs ((es (list BExpr)) (acc (list i64))) -> (list i64)
     (if (null es) (reverse acc) (bexpr-affs (cdr es) (cons (bexpr-aff (car es)) acc))))
-
-  ;; English ordinal of n (1st, 2nd, 3rd, 4th, ...), as in SQLite's messages.
-  (def- ordinal ((n i64)) -> str
-    (let ((m (fxmod n 100)))
-      (cat (str n)
-           (cond
-             ((and (fx>= m 11) (fx<= m 13)) "th")
-             ((fx= (fxmod n 10) 1) "st")
-             ((fx= (fxmod n 10) 2) "nd")
-             ((fx= (fxmod n 10) 3) "rd")
-             (t "th")))))
 
   ;; Integer value of an integer literal expression clamped to [-100000001, 100000001] (still out of any result
   ;; range when clamped), or -1000000000 for anything else.
@@ -3171,13 +2562,6 @@
       ((equal (car xs) e) i)
       (t (bexpr-pos (cdr xs) e (fx+ i 1)))))
 
-  ;; NULLs-first flag of an ORDER BY term.
-  (def- nulls-first ((desc bool) (nulls i64)) -> bool
-    (cond
-      ((fx= nulls 1) t)
-      ((fx= nulls 2) nil)
-      (t (not desc))))
-
   ;; ORDER BY of a simple SELECT: positions and aliases select outputs; other terms bind as expressions, reusing
   ;; an equal output or adding a hidden sort column.
   (def- bind-order-single ((ts (list OrderTerm)) (rcs (list ResCol)) (outs (list BExpr)) (cx Bctx) (k i64)
@@ -3214,14 +2598,6 @@
              (fail "DISTINCT aggregates must have exactly one argument")
              (bind-aggspecs (cdr aggs) cx (cons (AggSpec code (bind-list args (cx-aggok cx nil) nil) dist) acc)))))
         (_ (bind-aggspecs (cdr aggs) cx acc)))))
-
-  ;; Names column1..columnN of a VALUES list.
-  (def- values-names ((i i64) (n i64) (acc (list str))) -> (list str)
-    (if (fx> i n) (reverse acc) (values-names (fx+ i 1) n (cons (cat "column" (str i)) acc))))
-
-  ;; n zeros.
-  (def- zero-list ((n i64) (acc (list i64))) -> (list i64)
-    (if (fx<= n 0) acc (zero-list (fx- n 1) (cons 0 acc))))
 
   ;; Bound VALUES rows (all of the same width).
   (def- bind-rows ((rows (list (list Expr))) (n i64) (cx Bctx) (acc (list (list BExpr)))) -> (list (list BExpr))
@@ -3860,26 +3236,6 @@
   (def- slot-rows ((tb Table) (slots (list i64))) -> (list (vec SqlValue))
     (rows-at (table-rows tb) (rowid-order tb slots) nil))
 
-  ;; Integers sorted ascending (merge sort).
-  (def- sort-ints ((xs (list i64))) -> (list i64)
-    (if (or (null xs) (null (cdr xs))) xs (merge-ints (sort-ints (take-half xs (fx/ (length xs) 2) nil)) (sort-ints (drop-n xs (fx/ (length xs) 2))) nil)))
-
-  ;; First n elements of xs.
-  (def- take-half ((xs (list i64)) (n i64) (acc (list i64))) -> (list i64)
-    (if (fx<= n 0) (reverse acc) (take-half (cdr xs) (fx- n 1) (cons (car xs) acc))))
-
-  ;; xs without its first n elements.
-  (def- drop-n ((xs (list i64)) (n i64)) -> (list i64)
-    (if (fx<= n 0) xs (drop-n (cdr xs) (fx- n 1))))
-
-  ;; Merge of two ascending integer lists.
-  (def- merge-ints ((a (list i64)) (b (list i64)) (acc (list i64))) -> (list i64)
-    (cond
-      ((null a) (append (reverse acc) b))
-      ((null b) (append (reverse acc) a))
-      ((fx<= (car a) (car b)) (merge-ints (cdr a) b (cons (car a) acc)))
-      (t (merge-ints a (cdr b) (cons (car b) acc)))))
-
   ;; Live row count of a table.
   (def- table-live ((tb Table)) -> i64
     (match tb
@@ -4478,13 +3834,6 @@
           (check-rows (comp-count st2) env)
           (comp-loop st2 (cdr cores) (cdr ops) (if (fx= op 2) sets (fx- sets 1)) n sorted env)))))
 
-  ;; Number of set operators (codes 1, 3 and 4; 2 is UNION ALL) in ops, plus k.
-  (def- count-sets ((ops (list i64)) (k i64)) -> i64
-    (cond
-      ((null ops) k)
-      ((fx= (car ops) 2) (count-sets (cdr ops) k))
-      (t (count-sets (cdr ops) (fx+ k 1)))))
-
   ;; Combines core results with compound operators; set operators return distinct rows in sorted order. Without
   ;; ORDER BY, SQLite ignores the DISTINCT of every term up to the last set operator, whose rows go straight into
   ;; that operator's index (so SELECT 5 UNION SELECT DISTINCT a over the rows 1.0 and 1 keeps the later 1).
@@ -4535,33 +3884,6 @@
   ;; Scalar functions, CAST and LIKE
   ;; ---------------------------------------------------------------------------
 
-  ;; Byte length of the UTF-8 character starting at i (SQLite's SQLITE_SKIP_UTF8 rule).
-  (def- char-len ((s str) (i i64) (n i64)) -> i64
-    (if (fx< (byte s i) 192) 1 (fx- (skip-cont s (fx+ i 1) n) i)))
-
-  ;; Offset after the continuation bytes starting at i.
-  (def- skip-cont ((s str) (i i64) (n i64)) -> i64
-    (if (and (fx< i n) (fx= (fxand (byte s i) 192) 128)) (skip-cont s (fx+ i 1) n) i))
-
-  ;; Number of characters in s[i .. n), stopping at a NUL byte.
-  (def- char-count ((s str) (i i64) (n i64) (k i64)) -> i64
-    (if (or (fx>= i n) (fx= (byte s i) 0)) k (char-count s (fx+ i (char-len s i n)) n (fx+ k 1))))
-
-  ;; Byte offset after skipping k characters from i (stopping at the end or a NUL byte).
-  (def- skip-chars ((s str) (i i64) (n i64) (k i64)) -> i64
-    (if (or (fx<= k 0) (fx>= i n) (fx= (byte s i) 0)) i (skip-chars s (fx+ i (char-len s i n)) n (fx- k 1))))
-
-  ;; ASCII case mapping of every byte from i: lower when down, else upper.
-  (def- ascii-case ((s str) (down bool)) -> str
-    (if down (string-downcase s) (string-join (upper-loop s 0 (len s) nil) "")))
-
-  ;; Uppercased byte strings of s from i.
-  (def- upper-loop ((s str) (i i64) (n i64) (acc (list str))) -> (list str)
-    (if (fx>= i n)
-      (reverse acc)
-      (let ((c (byte s i)))
-        (upper-loop s (fx+ i 1) n (cons (if (and (fx>= c 97) (fx<= c 122)) (bytes-byte (fx- c 32)) (sub s i (fx+ i 1))) acc)))))
-
   ;; substr(x, start [, len]) with SQLite's character semantics for negative and zero arguments.
   (def- substr-fn ((x SqlValue) (a SqlValue) (b (list SqlValue))) -> SqlValue
     (if (or (null-p x) (null-p a) (and (pairp b) (null-p (car b))))
@@ -4582,51 +3904,11 @@
                    (en (skip-chars s st n q2)))
               (SqlText (sub s st en))))))))
 
-  ;; Start offset and length after SQLite's p1 adjustment (negative counts from the end, 0 shortens by one).
-  (def- substr-adjust ((p1 i64) (p2 i64) (slen i64)) -> (values i64 i64)
-    (cond
-      ((fx< p1 0)
-       (let ((q (fx+ p1 slen)))
-         (if (fx< q 0)
-           (let ((r (fx+ p2 q))) (values 0 (if (fx< r 0) 0 r)))
-           (values q p2))))
-      ((fx> p1 0) (values (fx- p1 1) p2))
-      ((fx> p2 0) (values 0 (fx- p2 1)))
-      (t (values 0 p2))))
-
   ;; sqlite3_value_int: the low 32 bits of the integer value as a signed int.
   (def- clamp32 ((n Int64)) -> i64
     (let* ((x (int64-v n))
            (m (mod x 4294967296)))
       (if (>= m 2147483648) (- m 4294967296) m)))
-
-  ;; Characters of a trim set as byte strings.
-  (def- char-list ((s str) (i i64) (n i64) (acc (list str))) -> (list str)
-    (if (fx>= i n)
-      (reverse acc)
-      (let ((l (char-len s i n)))
-        (char-list s (fx+ i l) n (cons (sub s i (fx+ i l)) acc)))))
-
-  ;; Offset of the first character from i not in the set.
-  (def- trim-left ((s str) (i i64) (n i64) (set (list str))) -> i64
-    (if (fx>= i n)
-      i
-      (let ((l (char-len s i n)))
-        (if (member (sub s i (fx+ i l)) set) (trim-left s (fx+ i l) n set) i))))
-
-  ;; End offset after removing set characters from the end (no earlier than lo).
-  (def- trim-right ((s str) (lo i64) (e i64) (set (list str))) -> i64
-    (if (fx<= e lo)
-      e
-      (let ((m (trim-right-match s lo e set)))
-        (if (fx< m 0) e (trim-right s lo m set)))))
-
-  ;; Start offset of a set character that ends exactly at e, or -1.
-  (def- trim-right-match ((s str) (lo i64) (e i64) (set (list str))) -> i64
-    (cond
-      ((null set) -1)
-      ((let ((c (car set))) (and (fx<= (fx+ lo (len c)) e) (string-eq-at s (fx- e (len c)) c))) (fx- e (len (car set))))
-      (t (trim-right-match s lo e (cdr set)))))
 
   ;; trim/ltrim/rtrim (mode 1 both, 2 left, 3 right) with an optional character set (default space).
   (def- trim-fn ((x SqlValue) (cs (list SqlValue)) (mode i64)) -> SqlValue
@@ -4662,11 +3944,6 @@
              (fail "string length limit exceeded")
              (SqlText (string-join (split-on xs ys 0 nil) zs)))))))
 
-  ;; Number of non-overlapping occurrences of a non-empty sep in s from i.
-  (def- count-occ ((s str) (sep str) (i i64) (k i64)) -> i64
-    (let ((j (string-find s sep i)))
-      (if (fx< j 0) k (count-occ s sep (fx+ j (len sep)) (fx+ k 1)))))
-
   ;; quote(x): SQL literal of a value; integers are returned as they are and reals as text that reads back
   ;; exactly ("%!.15g", else 21 significant digits in exponent form).
   (def- quote-fn ((x SqlValue)) -> SqlValue
@@ -4682,22 +3959,6 @@
       ((SqlBool b) (sql-int (if b 1 0)))
       (_ x)))
 
-  ;; "%!.20e" text of a non-zero double: 21 significant digits, trailing zeros trimmed ("Inf" for infinity).
-  (def- real-text-e20 ((r f64)) -> str
-    (cond
-      ((f64< r 0.0) (cat "-" (real-text-e20 (f64* r -1.0))))
-      ((not (f64< r (f64-inf))) "Inf")
-      (t
-       (let* ((d (dec-exact r))
-             (ds (dec-digits d))
-             (x10 (fx+ (dec-exp d) (fx- (len ds) 1)))
-             (rd (round-digits ds 21))
-             (carry (fx> (len rd) 21))
-             (digits (if carry (sub rd 0 21) rd))
-             (ex (if carry (fx+ x10 1) x10))
-             (frac (strip-zeros (sub digits 1 21))))
-        (cat (sub digits 0 1) "." (if (fx= (len frac) 0) "0" frac) (exp-suffix ex))))))
-
   ;; abs(x): integers stay integers (abs of the minimum overflows), everything else becomes a real.
   (def- abs-fn ((x SqlValue)) -> SqlValue
     (match x
@@ -4710,34 +3971,6 @@
            (t x))))
       ((SqlBool _b) (sql-int (if (fx= (truth x) 1) 1 0)))
       (_ (let ((r (to-real x))) (SqlReal (if (f64< r 0.0) (f64* r -1.0) r))))))
-
-  ;; Truncating integer division by 3 (C semantics).
-  (def- tdiv3 ((x i64)) -> i64
-    (if (fx< x 0) (fx- 0 (fx/ (fx- 0 x) 3)) (fx/ x 3)))
-
-  ;; SQLite's "%.nf" rounding of a non-negative double as decimal text: x + 0.5e-n (plus x * 3e-16 when
-  ;; n + ex/3 < 15 and that product does not underflow) truncated to n decimals and at most 16 significant digits.
-  (def- fmt-fixed ((x f64) (n i64)) -> str
-    (if (f64= x 0.0)
-      "0"
-      (let* ((p (fparts x))
-             (ex (fx+ (fparts-e p) 52))
-             (xf (f64* x 3.0e-16))
-             (fudge (and (f64> xf 0.0) (fx< (fx+ n (tdiv3 (if (fx< ex -1022) -1023 ex))) 15)))
-             (dx (dec-exact x))
-             (df (if fudge (dec-exact xf) (make-dec "0" 0)))
-             (base (let ((b0 (if (fx< (dec-exp dx) (fx- -1 n)) (dec-exp dx) (fx- -1 n))))
-                     (if (and fudge (fx< (dec-exp df) b0)) (dec-exp df) b0)))
-             (sum0 (big-add (dec-limbs dx base) (big-mul10 (list 5) (fx- (fx- -1 n) base)) 0 nil))
-             (sum (if fudge (big-add sum0 (dec-limbs df base) 0 nil) sum0))
-             (digits (big-text sum))
-             (fracn (fx- 0 base))
-             (keep (fx- (len digits) (fx- fracn n)))
-             (kept (if (fx> keep 0) (sub digits 0 keep) "0"))
-             (capped (if (fx> (len kept) 16) (cat (sub kept 0 16) (zeros (fx- (len kept) 16))) kept))
-             (padded (if (fx<= (len capped) n) (cat (zeros (fx- (fx+ n 1) (len capped))) capped) capped))
-             (ip (sub padded 0 (fx- (len padded) n))))
-        (cat ip "." (sub padded (fx- (len padded) n) (len padded))))))
 
   ;; round(x [, n]): always a real; n is clamped to 0..30 and uses SQLite's printf rounding.
   (def- round-fn ((x SqlValue) (nd (list SqlValue))) -> SqlValue
@@ -4774,55 +4007,6 @@
                      (t (SqlReal r)))))
                 ((SqlBool b) (sql-int (if b 1 0)))
                 (_ v)))))))
-
-  ;; True when byte c is an ASCII uppercase letter.
-  (def- upper-p ((c i64)) -> bool
-    (and (fx>= c 65) (fx<= c 90)))
-
-  ;; ASCII case-insensitive equality of the characters at s[i] and p[j] (non-ASCII bytes compare exactly).
-  (def- like-char-eq ((s str) (i i64) (li i64) (p str) (j i64) (lj i64)) -> bool
-    (if (and (fx= li 1) (fx= lj 1))
-      (let ((a (byte s i))
-            (b (byte p j)))
-        (fx= (if (upper-p a) (fx+ a 32) a) (if (upper-p b) (fx+ b 32) b)))
-      (and (fx= li lj) (equal (sub s i (fx+ i li)) (sub p j (fx+ j lj))))))
-
-  ;; Resumes LIKE matching after a mismatch: the last % absorbs one more character, or the match fails.
-  (def- like-retry ((s str) (ns i64) (p str) (np i64) (esc str) (sp i64) (ss i64)) -> bool
-    (if (and (fx>= sp 0) (fx< ss ns))
-      (let ((ss2 (fx+ ss (char-len s ss ns))))
-        (like-match s ns p np esc ss2 sp sp ss2))
-      nil))
-
-  ;; LIKE matcher with % / _ wildcards and an optional escape character (backtracking to the last %).
-  (def- like-match ((s str) (ns i64) (p str) (np i64) (esc str) (si i64) (pj i64) (sp i64) (ss i64)) -> bool
-    (cond
-      ((fx>= pj np) (if (fx>= si ns) t (like-retry s ns p np esc sp ss)))
-      ((and (fx> (len esc) 0) (string-eq-at p pj esc))
-       (let ((j2 (fx+ pj (len esc))))
-         (cond
-           ((fx>= j2 np) nil)
-           ((fx>= si ns) (like-retry s ns p np esc sp ss))
-           (t (let ((lj (char-len p j2 np))
-                    (li (char-len s si ns)))
-                (if (like-char-eq s si li p j2 lj)
-                  (like-match s ns p np esc (fx+ si li) (fx+ j2 lj) sp ss)
-                  (like-retry s ns p np esc sp ss)))))))
-      ((fx= (byte p pj) 37) (like-match s ns p np esc si (fx+ pj 1) (fx+ pj 1) si))
-      ((fx= (byte p pj) 95)
-       (if (fx< si ns)
-         (like-match s ns p np esc (fx+ si (char-len s si ns)) (fx+ pj 1) sp ss)
-         (like-retry s ns p np esc sp ss)))
-      ((fx>= si ns) (like-retry s ns p np esc sp ss))
-      (t (let ((lj (char-len p pj np))
-               (li (char-len s si ns)))
-           (if (like-char-eq s si li p pj lj)
-             (like-match s ns p np esc (fx+ si li) (fx+ pj lj) sp ss)
-             (like-retry s ns p np esc sp ss))))))
-
-  ;; Number of UTF-8 characters in s[i, n), NUL bytes included.
-  (def- char-count-all ((s str) (i i64) (n i64) (k i64)) -> i64
-    (if (fx>= i n) k (char-count-all s (fx+ i (char-len s i n)) n (fx+ k 1))))
 
   ;; x LIKE pattern [ESCAPE e]: NULL when an operand is NULL; the escape must be a single character.
   (def- like-op ((x SqlValue) (pat SqlValue) (esc SqlValue) (has-esc bool)) -> SqlValue
@@ -4954,24 +4138,11 @@
         ((TblCons _kind names)
          (cons-indexes (cdr cs) cols tname (fx+ k 1) (cons (auto-index tname k (col-positions cols names tname nil)) acc))))))
 
-  ;; Declared type of a CREATE TABLE ... AS column from its affinity.
-  (def- aff-decl ((a i64)) -> str
-    (cond
-      ((fx= a 2) "TEXT")
-      ((fx= a 3) "NUM")
-      ((fx= a 4) "INT")
-      ((fx= a 5) "REAL")
-      (t "")))
-
   ;; Column definitions of a CREATE TABLE ... AS query.
   (def- ctas-defs ((names (list str)) (affs (list i64)) (acc (list ColDef))) -> (list ColDef)
     (if (null names)
       (reverse acc)
       (ctas-defs (cdr names) (cdr affs) (cons (ColDef (car names) (aff-decl (car affs)) nil nil nil nil nil) acc))))
-
-  ;; True when a declared type names the rowid alias type exactly ("INTEGER").
-  (def- integer-type-p ((decl str)) -> bool
-    (equal (string-downcase decl) "integer"))
 
   ;; Builds a table from column definitions and constraints.
   (def- build-table ((name str) (defs (list ColDef)) (tcons (list TblCons))) -> Table
@@ -5022,22 +4193,11 @@
              (v (if (fx>= k 0) (at vals k) (default-value (at cols i) env))))
         (insert-vals cols pos vals (fx- i 1) env (cons (apply-col-aff v (col-aff (at cols i))) acc)))))
 
-  ;; Position of x in xs from i, or -1.
-  (def- int-pos ((xs (list i64)) (x i64) (i i64)) -> i64
-    (cond
-      ((null xs) -1)
-      ((fx= (car xs) x) i)
-      (t (int-pos (cdr xs) x (fx+ i 1)))))
-
   ;; Inserts source rows one by one (each checked against the rows before it).
   (def- insert-all ((tb Table) (pos (list i64)) (rows (list (vec SqlValue))) (env Ctx)) -> Table
     (if (null rows)
       tb
       (insert-all (table-insert tb (insert-row (table-cols tb) pos (car rows) env)) pos (cdr rows) env)))
-
-  ;; Integers 0 .. n-1.
-  (def- iota ((n i64) (acc (list i64))) -> (list i64)
-    (if (fx<= n 0) acc (iota (fx- n 1) (cons (fx- n 1) acc))))
 
   ;; Name-resolution scope of a single table (UPDATE and DELETE).
   (def- table-scope ((tb Table)) -> (list Source)
@@ -5177,13 +4337,6 @@
                     (rows (table-rows tb))
                     (slots (matching-slots rows (scan-slots tb) conds env nil)))
                (values (db-with db (schema-put sc (delete-all tb slots))) (no-rows (length slots))))))))))
-
-  ;; Index map without the indexes of a dropped table.
-  (def- drop-table-indexes ((ixs (map str str)) (ks (list str)) (tk str)) -> (map str str)
-    (cond
-      ((null ks) ixs)
-      ((equal (get ixs (car ks)) tk) (drop-table-indexes (del ixs (car ks)) (cdr ks) tk))
-      (t (drop-table-indexes ixs (cdr ks) tk))))
 
   ;; Index list without the user index named k (constraint indexes cannot be dropped).
   (def- remove-index ((xs (list Index)) (k str) (acc (list Index))) -> (list Index)

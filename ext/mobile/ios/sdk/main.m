@@ -25,17 +25,32 @@ static int compareDouble(const void *a, const void *b) {
   (void)application;
   (void)options;
   self.window = [[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
-  self.hostController =
-      [[AMUIKitViewController alloc] initWithPolicyMask:AM_CAP_NONE];
   int rc = AM_ERR_INVALID;
 #ifdef ALIEN_MOBILE_EMBED_AOT
+  /* Embedded AOT: schema is linked in; feed tier is the safe default here
+   * (keeps virtualized-list apps happy while still well under the historical
+   * worst-case). Hosts needing the full slab can bump this to &AM_SLAB_MAX. */
+  self.hostController =
+      [[AMUIKitViewController alloc] initWithPolicyMask:AM_CAP_NONE
+                                             slabConfig:&AM_SLAB_FEED];
   rc = am_ios_host_register_aot(self.hostController.alienHost,
                                 &alien_mobile_aot_vtable);
 #else
   NSBundle *b = NSBundle.mainBundle;
+  /* feat-compact-slab: default pulse_feed to the <8 MiB FEED tier and
+   * counter to the <4 MiB COMPACT tier, falling back to the historical
+   * worst-case only when neither fixture is present. */
+  const AmSlabConfig *cfg = &AM_SLAB_MAX;
   NSString *p = [b pathForResource:@"pulse_feed" ofType:@"ambc"];
-  if (!p)
+  if (p) {
+    cfg = &AM_SLAB_FEED;
+  } else {
     p = [b pathForResource:@"counter" ofType:@"ambc"];
+    if (p) cfg = &AM_SLAB_COMPACT;
+  }
+  self.hostController =
+      [[AMUIKitViewController alloc] initWithPolicyMask:AM_CAP_NONE
+                                             slabConfig:cfg];
   NSData *d = p ? [NSData dataWithContentsOfFile:p] : nil;
   if (d)
     rc = [self.hostController loadBytecodeData:d];

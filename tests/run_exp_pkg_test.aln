@@ -1,16 +1,20 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_exp_pkg_test.aln -- Test runner for the lib/exp experimental package tier
-;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql]
+;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1]
 ;;;   (default: all)
 ;;;   pkg   exp.json/exp.path/exp.jsonl and exp.sse/exp.jsonrpc suites (--caps none) + Lean 4 extraction of exp.path,
-;;;         and the escape-heavy JSON codec heap bound (tests/exp_json_mem_test.aln: every exp.sjson, exp.json,
-;;;         exp.jsonl, exp.jsonrpc and exp.lsp case in its own process under --gc-stats, PEAK_LIVE <= 96 MiB, -O1/-O2)
+;;;         the escape-heavy JSON codec heap bound (tests/exp_json_mem_test.aln: every exp.sjson, exp.json,
+;;;         exp.jsonl, exp.jsonrpc and exp.lsp case in its own process under --gc-stats, PEAK_LIVE <= 96 MiB, -O1/-O2),
+;;;         and the exp.sse heap bound (tests/exp_sse_mem_test.aln: 8-21 MB of invalid UTF-8 and short data lines
+;;;         through parse-events, sse-feed-chunk and sse-feed-line, each case in its own process, PEAK_LIVE <= 96 MiB)
 ;;;   fs    exp.fs_safe live suite and the round-18 exp.sh/exp.testkit fail-closed and env-order regressions
 ;;;   pure  exp.str/exp.sjson/exp.cli suite (--caps none), their raising-path regressions, the round-24
 ;;;         exp.str/exp.bench typed-surface regressions, the exp.prof profiler/flamegraph suite (--strict-types),
 ;;;         the exp.lsp language-server suite (--strict-types --caps none; it also indexes bench/mini_alien.aln and
-;;;         lib/result.aln passed with --file-arg), and the exp.str hex/replace-all heap bound
-;;;         (tests/exp_str_mem_test.aln: each case in its own process under --gc-stats, PEAK_LIVE <= 96 MiB, -O1/-O2)
+;;;         lib/result.aln passed with --file-arg), the exp.str hex/replace-all heap bound
+;;;         (tests/exp_str_mem_test.aln: each case in its own process under --gc-stats, PEAK_LIVE <= 96 MiB, -O1/-O2),
+;;;         and the exp.prof JSON decoder heap bound (tests/exp_prof_mem_test.aln: 16 MB escape-heavy strings through
+;;;         json-decode and parse-profile-json, each case in its own process, PEAK_LIVE <= 96 MiB, -O1/-O2)
 ;;;   os    exp.sh/exp.bench/exp.testkit live suite (built ELF run with --call main; GC64K via --gc-size 65536)
 ;;;   fastpaths  cross-library regressions (tests/exp_lib_fastpaths_test.aln), plus atomic writes with a 255-byte
 ;;;         basename and the exp.fs_safe contract when CWD has been removed (-O1 and -O1 GC64K binaries).
@@ -54,7 +58,7 @@
 ;;;   xml      exp.xml pure XML 1.0 parser, canonical serializer, namespace resolver, and path queries (--strict-types --caps none), AArch64 -O2 under qemu-aarch64, and 100k-element scale check.
 ;;;   cidr     exp.cidr pure IPv4/IPv6 and persistent routing suite, AArch64 -O2 under qemu-aarch64, and a native LPM scale check.
 ;;;   jsonpath exp.jsonpath pure RFC 9535 JSONPath, RFC 6901 pointer, RFC 6902 patch/diff and RFC 7396 merge suite (--strict-types --caps none), AArch64 -O2 under qemu-aarch64, the query/copy/equality bomb timing guard, and the escape-heavy string-builder heap bound (tests/exp_jsonpath_mem_test.aln: each case in its own process under --gc-stats, PEAK_LIVE <= 96 MiB, -O1/-O2).
-;;;   yaml     exp.yaml pure YAML 1.2 Core Schema parser, canonical emitter, and exp.json bridge (--strict-types --caps none), AArch64 -O2 under qemu-aarch64, 64 MiB ceiling check, and Billion Laughs bomb timing guard (< 2 ms).
+;;;   yaml     exp.yaml pure YAML 1.2 Core Schema parser, canonical emitter, and exp.json bridge (--strict-types --caps none), AArch64 -O2 under qemu-aarch64, 64 MiB ceiling check, Billion Laughs bomb timing guard (< 2 ms), R41 YAML Test Suite regressions (%TAG handles, split properties, alias keys, reserved directives), and the 16 MB block scalar heap bound (PEAK_LIVE <= 128 MiB).
 ;;;   uri      exp.uri pure URI, Punycode and URI Template conformance, AArch64 -O2 and a native scale check.
 ;;;   msgpack  exp.msgpack pure MessagePack v5 and exp.json bridge, including AArch64 and native scale/bomb gates.
 ;;;   protobuf exp.protobuf pure Protocol Buffers v3 wire codec, schema-guided dynamic messages, deterministic encoder and
@@ -63,6 +67,7 @@
 ;;;   graphql  exp.graphql pure October 2021 parser, graphql-js-exact printer, validator and analyzer (--strict-types --caps none),
 ;;;         AArch64 -O2 under qemu-aarch64, and the bomb (< 5 ms; 1,000-fragment cycle ring < 15 ms) and parse/print
 ;;;         throughput timing guard.
+;;;   asn1     exp.asn1 strict DER, PEM and X.509/SPKI, including AArch64 and native scale/bomb gates.
 ;;; Every suite runs at -O1, -O2 and GC64K (-O1/-O2; os: the -O1 binary). [SKIP] lines printed by a suite
 ;;; (missing optional tools) are passed through and never counted as passes.
 
@@ -206,7 +211,8 @@
   (list 'o1 'o2 'o1gc 'o2gc))
 
 ;; Section pkg: exp.json/exp.path/exp.jsonl and exp.sse/exp.jsonrpc in every mode, Lean 4 extraction of exp.path, and
-;; the escape-heavy JSON codec heap bound (each tests/exp_json_mem_test.aln case in its own process, PEAK_LIVE <= 96 MiB).
+;; the escape-heavy JSON codec and exp.sse heap bounds (each tests/exp_json_mem_test.aln and tests/exp_sse_mem_test.aln
+;; case in its own process, PEAK_LIVE <= 96 MiB).
 (def run-pkg (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
   (->> tally
     (run-modes repo-dir alien "exp_pkg --caps none" "tests/exp_pkg_test.aln" (list "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
@@ -220,7 +226,9 @@
       nil
       nil)
     (run-peak-live-cases repo-dir alien tmp-dir "exp_json_mem" "tests/exp_json_mem_test.aln" (list "--caps" "none")
-      (json-mem-cases) "JSON_MEM_OK" 100663296 (list 'o1 'o2))))
+      (json-mem-cases) "JSON_MEM_OK" 100663296 (list 'o1 'o2))
+    (run-peak-live-cases repo-dir alien tmp-dir "exp_sse_mem" "tests/exp_sse_mem_test.aln" (list "--caps" "none")
+      (sse-mem-cases) "SSE_MEM_OK" 100663296 (list 'o1 'o2))))
 
 ;; Section fs: exp.fs_safe live suite and the round-18 exp.sh/exp.testkit regressions, in every mode.
 (def run-fs (repo-dir alien tally) (!io !exec)
@@ -250,7 +258,8 @@
        (print (cat "[PASS] " desc))
        (cons (fx+ p-cnt 1) f-cnt)))))
 
-;; Section pure: exp.str/exp.sjson/exp.cli, exp.prof and stdlib regression tests, in every mode.
+;; Section pure: exp.str/exp.sjson/exp.cli, exp.prof and stdlib regression tests, in every mode, plus the exp.str and
+;; exp.prof heap bounds (each case in its own process, PEAK_LIVE <= 96 MiB).
 (def run-pure (repo-dir alien tmp-dir tally) (!io !fs !exec)
   (->> tally
     (run-modes repo-dir alien "exp_script_pure --caps none" "tests/exp_script_pure_test.aln" (list "--caps" "none") "wave1-cli-ok)" (all-modes))
@@ -284,7 +293,9 @@
       "(import macros)\n(newtype (Box tuple) (list tuple))\n(def main () -> i64 0)\n"
       "newtype: invalid type parameter")
     (run-peak-live-cases repo-dir alien tmp-dir "exp_str_mem" "tests/exp_str_mem_test.aln" (list "--caps" "none")
-      (str-mem-cases) "STR_MEM_OK" 100663296 (list 'o1 'o2))))
+      (str-mem-cases) "STR_MEM_OK" 100663296 (list 'o1 'o2))
+    (run-peak-live-cases repo-dir alien tmp-dir "exp_prof_mem" "tests/exp_prof_mem_test.aln"
+      (list "--strict-types" "--caps" "none") (prof-mem-cases) "PROF_MEM_OK" 100663296 (list 'o1 'o2))))
 
 ;; Section lsp: live end-to-end sessions of tools/scripts/alien-lsp.aln over piped stdio, from -O1 and -O2 drivers.
 (def run-lsp (repo-dir alien tally) (!io !exec)
@@ -857,6 +868,14 @@
         "lsp-escapes" "lsp-unicode" "lsp-reader-escapes" "sjson-encode" "sjson-encode-pretty" "sjson-json-escape"
         "json-quote-str" "json-stringify" "json-invalid-key" "lsp-json-quote" "lsp-json-encode" "jsonrpc-encode-result"))
 
+;; Case functions of tests/exp_prof_mem_test.aln: 16 MB escape-heavy JSON strings through the exp.prof decoder.
+(def prof-mem-cases ()
+  (list "json-escapes" "json-unicode" "json-surrogates" "profile-json"))
+
+;; Case functions of tests/exp_sse_mem_test.aln: 8-21 MB of invalid UTF-8 and short data lines through exp.sse.
+(def sse-mem-cases ()
+  (list "ff-events" "alt-events" "ff-chunk" "ff-line" "held-tail" "data-lines" "data-empty" "chunk-lines"))
+
 ;; Case functions of tests/exp_jsonpath_mem_test.aln: escape-heavy stringify, pointer, normalized-path, query-literal
 ;; and patch inputs of 5-16 MB through the exp.jsonpath string builders.
 (def jsonpath-mem-cases ()
@@ -1133,7 +1152,11 @@
     (run-modes-call repo-dir alien "exp_yaml 64 MiB parse/emit ceilings" "tests/exp_yaml_test.aln"
       (list "--strict-types" "--caps" "none") "main-caps" nil "YAML_CAPS_OK" (list 'o2))
     (run-modes repo-dir alien "exp_yaml Billion Laughs & nesting bombs rejected in < 2 ms" "tests/exp_yaml_bomb_time.aln"
-      (list "--strict-types" "--caps" "io") "YAML_BOMB_OK" (list 'o1 'o2))))
+      (list "--strict-types" "--caps" "io") "YAML_BOMB_OK" (list 'o1 'o2))
+    (run-modes repo-dir alien "exp_yaml R41 %TAG/split-props/alias-key/directive regressions" "tests/exp_yaml_r41_test.aln"
+      (list "--strict-types" "--caps" "none") "YAML_R41_REGRESS_OK" (all-modes))
+    (run-peak-live-modes repo-dir alien "exp_yaml 16 MB block scalars (16.7M empty / 4.19M short lines) PEAK_LIVE <= 128 MiB"
+      "tests/exp_yaml_mem_test.aln" (list "--strict-types" "--caps" "none") "YAML_MEM_OK" 134217728 (list 'o1 'o2))))
 
 ;; Section uri: strict RFC conformance and a native throughput and rejection budget.
 (def run-uri ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
@@ -1188,6 +1211,18 @@
     (run-modes repo-dir alien "exp_graphql bombs < 5 ms, cycle ring < 15 ms and parse/print throughput" "tests/exp_graphql_dos_time.aln"
       (list "--strict-types" "--caps" "io") "GQL_DOS_OK" (list 'o1 'o2))))
 
+;; Section asn1: strict zero-capability conformance on both targets plus native throughput and rejection budgets.
+(def run-asn1 ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (->> tally
+    (run-marker-check repo-dir "exp.asn1 compiles with --caps none --strict-types -O2"
+      (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/exp/asn1.aln"
+            "--bin" (sh/path-join tmp-dir "asn1_core")) nil nil)
+    (run-modes repo-dir alien "exp_asn1 --strict-types --caps none" "tests/exp_asn1_test.aln"
+      (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
+    (run-pure-a64 repo-dir alien tmp-dir "exp_asn1" "tests/exp_asn1_test.aln")
+    (run-modes repo-dir alien "exp_asn1 50k mixed rounds in <100 ms and each bomb in <1 ms" "tests/exp_asn1_scale_test.aln"
+      (list "--strict-types" "--caps" "io") "ASN1_SCALE_OK" (list 'o2))))
+
 ;; Runs the selected experimental test section and returns the (pass . fail) tally.
 (def run-suite (repo-dir alien tmp-dir section) (!io !fs !exec)
   (let* ((all-p (equal section "all"))
@@ -1225,8 +1260,9 @@
          (t31 (if (or all-p (equal section "uri")) (run-uri repo-dir alien tmp-dir t30) t30))
          (t32 (if (or all-p (equal section "msgpack")) (run-msgpack repo-dir alien tmp-dir t31) t31))
          (t33 (if (or all-p (equal section "protobuf")) (run-protobuf repo-dir alien tmp-dir t32) t32))
-         (t34 (if (or all-p (equal section "dns")) (run-dns repo-dir alien tmp-dir t33) t33)))
-    (if (or all-p (equal section "graphql")) (run-graphql repo-dir alien tmp-dir t34) t34)))
+         (t34 (if (or all-p (equal section "dns")) (run-dns repo-dir alien tmp-dir t33) t33))
+         (t35 (if (or all-p (equal section "graphql")) (run-graphql repo-dir alien tmp-dir t34) t34)))
+    (if (or all-p (equal section "asn1")) (run-asn1 repo-dir alien tmp-dir t35) t35)))
 
 ;; Entry point locating alien, running the requested exp suite section, cleaning up temp files, and printing the summary.
 (def xa-cli-main () (!io !fs !exec)
@@ -1234,9 +1270,9 @@
          (section (if (pairp args) (car args) "all"))
          (repo-dir (resolve-repo-dir)))
     (cond
-      ((not (member section (list "all" "pkg" "fs" "pure" "os" "fastpaths" "lsp" "prop" "regex" "deflate" "crypto" "wasm" "archive" "sat" "sql" "webauth" "toml" "graph" "diff" "datetime" "markdown" "semver" "http1" "csv" "template" "glob" "cbor" "xml" "cidr" "jsonpath" "yaml" "uri" "msgpack" "protobuf" "dns" "graphql")))
+      ((not (member section (list "all" "pkg" "fs" "pure" "os" "fastpaths" "lsp" "prop" "regex" "deflate" "crypto" "wasm" "archive" "sat" "sql" "webauth" "toml" "graph" "diff" "datetime" "markdown" "semver" "http1" "csv" "template" "glob" "cbor" "xml" "cidr" "jsonpath" "yaml" "uri" "msgpack" "protobuf" "dns" "graphql" "asn1")))
        (progn
-         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql]")
+         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1]")
          2))
       ((or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/exp_pkg_test.aln"))))
        (progn
