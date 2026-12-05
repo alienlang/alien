@@ -298,13 +298,20 @@
     (xa-obj-write-file path elf)
     t))
 
+;; Create and return a fresh time-suffixed scratch directory under /tmp, so concurrent runs never share artifacts.
+(def ws3-tmp-dir () (!io !fs-rw)
+  (let ((d (cat "/tmp/ws3_elf_obj_" (str (sys-time-ns)))))
+    (sys-mkdir d)
+    d))
+
 ;; Run all WS-3 unit, fail-closed, AIR lowering, trampoline, and ELF64 .o emission tests.
 (def ws3-run-all () (!io !fs-rw !try)
   (ws3-test-gsbase-enc)
   (ws3-test-elf-fail-closed)
   (ws3-test-air-call-ext)
   (ws3-test-export-tramp-ir)
-  (ws3-emit-a64-test-obj "/tmp/ws3_a64.o")
-  (ws3-emit-x64-link-obj "/tmp/ws3_x64.o")
+  (let ((dir (ws3-tmp-dir)))
+    (ws3-emit-a64-test-obj (cat dir "/ws3_a64.o"))
+    (ws3-emit-x64-link-obj (cat dir "/ws3_x64.o")))
   (print "WS-3_TESTS_OK")
   0)

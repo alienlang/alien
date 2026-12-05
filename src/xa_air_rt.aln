@@ -6890,8 +6890,30 @@
             (if (null (xa-sb-get nm visited)) acc (cons f acc))))
         (xa-air-rt-raw-filter-forms (cdr forms) visited (cons f acc))))))
 
+;; Reports whether target lowers runtime impl arms through the static zero-libc chain (legacy static ELF builds).
+(def xa-air-rt-static-target-p (target)
+  (not (null (xa-air-rt-in-list-p "static" (xa-air-rt-target-chain target)))))
+
+;; Maps every label declared by a PAL data form list to t.
+(def xa-air-rt-pal-data-label-set (ds m)
+  (if (null ds) m (xa-air-rt-pal-data-label-set (cdr ds) (xa-sb-put (nth 1 (car ds)) t m))))
+
+;; Drops the PAL-only data forms (labels in pal-m: --lib lifecycle and library-thread state, FFI and library error
+;; strings, the Darwin futex table) from a raw runtime form list. Static zero-libc builds reach no routine that
+;; references them, so they never enter a static binary.
+(def xa-air-rt-drop-pal-data (forms pal-m acc)
+  (if (null forms)
+    (reverse acc)
+    (let ((f (car forms)))
+      (xa-air-rt-drop-pal-data (cdr forms) pal-m
+        (if (and (pairp f) (equal (xa-air-rt-kw-str (car f)) "data") (pairp (cdr f)) (stringp (nth 1 f))
+                 (xa-sb-has-p (nth 1 f) pal-m))
+          acc
+          (cons f acc))))))
+
 ;; Pre-shakes raw merged runtime routines WITHOUT lowering them, returning (data kept-rforms sigs full-lbl-map)
-;; so callers can lower the kept routines lazily (e.g. inside parallel codegen workers).
+;; so callers can lower the kept routines lazily (e.g. inside parallel codegen workers). Static targets also drop
+;; the PAL-only data forms.
 (def xa-air-rt-shaken-raw-from-refs (target u-refs extra-roots)
   (let* ((forms (xa-air-rt-full-merged-forms))
          (maps (xa-air-rt-raw-build-maps-and-lbls forms (map) (map) (xa-air-rt-default-sigs) nil (map)))
@@ -6914,7 +6936,10 @@
                   (xa-rev-prepend extra-roots u-refs))))
          (bclo-tbl (xa-air-rt-bclo-table))
          (visited (xa-air-rt-raw-worklist wl0 (map) alias-m body-m target bclo-tbl))
-         (kept-forms (xa-air-rt-raw-filter-forms forms visited nil))
+         (kept-forms0 (xa-air-rt-raw-filter-forms forms visited nil))
+         (kept-forms (if (xa-air-rt-static-target-p target)
+                       (xa-air-rt-drop-pal-data kept-forms0 (xa-air-rt-pal-data-label-set (xa-air-rt-pal-data) (map)) nil)
+                       kept-forms0))
          (dr (xa-air-rt-split-mod-items kept-forms nil nil)))
     (list (car dr) (cdr dr) sigs lbl-map)))
 

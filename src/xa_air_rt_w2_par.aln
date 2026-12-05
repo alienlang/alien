@@ -713,26 +713,39 @@
             (store i64 tp 69648 0)
             (ret tc)))))
 
-    ;; Dead thread stack/TC reaper (safely unmaps after kernel destroys /proc/self/task/<tid>)
+    ;; Dead thread stack/TC reaper (safely unmaps after kernel destroys /proc/self/task/<tid>, or once
+    ;; pthread_tryjoin_np joined the thread on Linux --lib/.o). The exiting thread's last runtime act on Linux --lib/.o is
+    ;; leaving rt_lib_thr_live, after its node is visible, so alien_lib_shutdown can join every counted thread.
     (routine "rt_w2p_dead_push" ((sbase i64) (ssz i64) (tc i64) (tid i64)) -> ()
       (attrs noguard)
       (let ((node i64 (call "rt_perm_alloc_try" 40)))
-        (if (== node 0) (ret))
-        (let ((np ptr (i64->ptr node))
-              (lk i64 (sym-addr "rt_dead_thr_lock"))
-              (hd_addr ptr (i64->ptr (sym-addr "rt_dead_thr_head"))))
-          (store i64 np 0 sbase)
-          (store i64 np 8 ssz)
-          (store i64 np 16 tc)
-          (store i64 np 24 tid)
-          (call-void "rt_spin_lock" lk)
-          (store i64 np 32 (load i64 hd_addr 0))
-          (store i64 hd_addr 0 node)
-          (call-void "rt_spin_unlock" lk))))
+        (if (!= node 0)
+          (let ((np ptr (i64->ptr node))
+                (lk i64 (sym-addr "rt_dead_thr_lock"))
+                (hd_addr ptr (i64->ptr (sym-addr "rt_dead_thr_head"))))
+            (store i64 np 0 sbase)
+            (store i64 np 8 ssz)
+            (store i64 np 16 tc)
+            (store i64 np 24 tid)
+            (call-void "rt_spin_lock" lk)
+            (store i64 np 32 (load i64 hd_addr 0))
+            (store i64 hd_addr 0 node)
+            (call-void "rt_spin_unlock" lk))))
+      (impl
+        (static (ret))
+        (linux
+          (xadd i64 (i64->ptr (sym-addr "rt_lib_thr_live")) 0 -1)
+          (ret))
+        (portable (ret))))
 
+    ;; Return 1 once the exited runtime thread `tid` no longer uses its stack/TC: /proc/self/task/<tid> is gone, or on
+    ;; Linux --lib/.o pthread_tryjoin_np joined the pthread_t (glibc keeps its TCB on the caller-owned stack until then).
     (routine "rt_w2p_tid_dead_p" ((tid i64)) -> (i64)
       (attrs noguard)
-      (if (<= tid 0) (ret 0))
+      (if (== tid 0) (ret 0))
+      (impl
+        (static (progn))
+        (linux (ret (call "rt_pal_thread_tryjoin" tid))))
       (let ((pbuf ptr (alloca 64))
             (pfx ptr (i64->ptr (val->i64 (data "rt_d_w2p_proc_task")))))
         (memcpy pbuf pfx 16)
@@ -760,6 +773,9 @@
 
     (routine "rt_w2p_reap_dead_threads" () -> ()
       (attrs noguard)
+      (impl
+        (static (progn))
+        (portable (call-void "rt_lib_drain_orphans")))
       (let ((lk i64 (sym-addr "rt_dead_thr_lock"))
             (hd_addr ptr (i64->ptr (sym-addr "rt_dead_thr_head"))))
         (if (== (load-acq i64 hd_addr 0) 0) (ret))
@@ -4723,11 +4739,16 @@
               (call-void "rt_w2p_fut_release_blk" blk)
               (ret payload))))))
 
-    ;; Worker thread entrypoint (arg_i64 unused = 0)
+    ;; Worker thread entrypoint (arg_i64 unused = 0). On Linux --lib/.o alien_lib_shutdown raises rt_pool_stop: the
+    ;; worker leaves its loop and returns, so the pthread exits and shutdown joins it.
     (routine "rt_pool_worker_entry" ((arg i64)) -> ()
       (attrs noguard)
       (let ((l0_gen_seen i64 0))
         (while (== 1 1)
+          (impl
+            (static (progn))
+            (linux
+              (if (!= (load-acq i64 (i64->ptr (sym-addr "rt_pool_stop")) 0) 0) (break))))
           (let ((l0_gen i64 (load-acq i64 (i64->ptr (sym-addr "rt_pool_l0_gen")) 0))
                 (did_work i64 0))
             (if (!= l0_gen l0_gen_seen)
@@ -4813,7 +4834,13 @@
                         (if (or (== r3 0)
                                 (== (load-acq i64 (i64->ptr (sym-addr "rt_pool_fut_head")) 0)
                                     (load-acq i64 (i64->ptr (sym-addr "rt_pool_fut_tail")) 0)))
-                          (sys-void futex (sym-addr "rt_pool_wake_seq") 128 ws2 0 0 0))))))))))))
+                          ;; ws2 was read before rt_pool_stop: a stop raised after it also bumped wake_seq.
+                          (impl
+                            (static (sys-void futex (sym-addr "rt_pool_wake_seq") 128 ws2 0 0 0))
+                            (linux
+                              (if (== (load-acq i64 (i64->ptr (sym-addr "rt_pool_stop")) 0) 0)
+                                (sys-void futex (sym-addr "rt_pool_wake_seq") 128 ws2 0 0 0)))
+                            (portable (sys-void futex (sym-addr "rt_pool_wake_seq") 128 ws2 0 0 0))))))))))))))
 
     ;; Keep any successfully cloned workers usable after a catch. No job has been published yet.
     (routine "rt_w2p_pool_init_abort" ((spawned i64) (plk i64)) -> ()
@@ -4934,14 +4961,22 @@
                       (store i64 dp 24 os)
                       (store i64 dp 32 oe)))))
               (set! i (+ i 1)))
-            ;; Pass 2: pure back-to-back clone calls (zero mmap/mprotect contention with active workers)
+            ;; Pass 2: pure back-to-back thread starts (zero mmap/mprotect contention with active workers); Linux
+            ;; --lib/.o records each {pthread_t, tc} in rt_lib_pool_thr for alien_lib_shutdown to join.
             (set! i 0)
             (while (< i nw)
               (let* ((dp ptr (i64->ptr (+ descs (* i 40))))
                      (blk i64 (load i64 dp 0))
                      (tc i64 (+ blk 2097152))
-                     (tid i64 (call "rt_clone_thread" (sym-addr "rt_pool_worker_entry") 0 (+ blk 2097136) tc)))
-                (if (< tid 0)
+                     (tid i64 (call "rt_pal_spawn_thread" (sym-addr "rt_pool_worker_entry") 0 blk 2097152 tc 0)))
+                (impl
+                  (static (progn))
+                  (linux
+                    (if (u<= tid -4096)
+                      (let ((ep ptr (i64->ptr (+ (sym-addr "rt_lib_pool_thr") (shl i 4)))))
+                        (store i64 ep 0 tid)
+                        (store i64 ep 8 tc)))))
+                (if (u> tid -4096)
                   (let ((k i64 i))
                     (while (< k nw)
                       (let* ((dp2 ptr (i64->ptr (+ descs (* k 40))))
@@ -5755,10 +5790,12 @@
               (nid i64 (load-acq i64 (i64->ptr (sym-addr "rt_node_id")) 0))
               (lid i64 0))
           (set! lid (and tk 4294967295))
+          ;; The main thread owns local id 1. Library host threads (non-main TCs from alien_lib attach) each mint a
+          ;; fresh id, so concurrent host threads never share a mailbox.
           (if (== lid 0)
             (progn
-              (set! lid 1)
-              (tc-store thread-kind (or (shl nid 32) 1))))
+              (set! lid (if (!= (tc-load non-main) 0) (call "rt_w2p_alloc_local_id") 1))
+              (tc-store thread-kind (or (shl nid 32) lid))))
           (let ((act i64 (call "rt_perm_alloc" 120)))
             (if (== act 0) (progn (call-void "rt_gc_oom") (ret 0)))
             (memset (i64->ptr act) (trunc i8 0) 120)
@@ -6090,10 +6127,14 @@
                             (call-void "rt_w2p_msg_free" enc)))))))
                 (set! mc nxt)))))))
 
-    ;; Child thread entry for spawned actors
+    ;; Child thread entry for spawned actors. On Linux --lib/.o the actor's own TC is its rt_lib_tc_key value while it
+    ;; runs (nested C->Alien callbacks reuse it) and is cleared before the thread exits.
     (routine "rt_w2p_actor_child_entry" ((act i64)) -> ()
       (let ((tc i64 (tc-load base)))
         (store i64 (i64->ptr (+ tc 264)) 0 act)
+        (impl
+          (static (progn))
+          (linux (call-void "rt_lib_thr_key_set" tc)))
         ;; Allocate a 0-env wrapper in the fresh nursery before decoding spawn args so
         ;; rt_wire_decode runs inside rt_b_xa_try under rt_w2p_actor_catch protection.
         (let* ((wclo val (call "rt_alloc_clo" (sym-addr "rt_w2p_apply_list_entry") 0 0 (nil)))
@@ -6133,11 +6174,16 @@
                   (sys-void munmap alt_s (- alt_e alt_s)))
                 (if (and (!= rb 0) (> rc 0)) (sys-void munmap rb (shl rc 3)))))
             (call-void "rt_w2p_actor_exit_cleanup" act is_err))))
-      ;; Push stack/TC onto dead-thread reaper
+      ;; Release c-str buffers still linked on TC[70064], then push stack/TC onto dead-thread reaper
+      (impl
+        (static (progn))
+        (linux
+          (call-void "rt_ffi_cleanup_unwind" 0)
+          (call-void "rt_lib_thr_key_clear" (tc-load base))))
       (let ((sb i64 (load i64 (i64->ptr act) 64))
             (ssz i64 (load i64 (i64->ptr act) 72))
             (tc i64 (tc-load base))
-            (tid i64 (sys gettid)))
+            (tid i64 (call "rt_pal_thread_handle")))
         (call-void "rt_w2p_dead_push" sb ssz tc tid)))
 
     ;; spawn(fn, args)
@@ -6156,6 +6202,9 @@
           (set! cur (val->i64 (load val (i64->ptr (- cur 1)) 16))))
         (if (!= cur 7)
           (progn (call-void "rt_err_expects" (data "rt_d_w2p_spawn_list") cur) (ret (nil)))))
+      (impl
+        (static (progn))
+        (linux (call-void "rt_lib_stop_check")))
       (call-void "rt_w2p_reap_dead_threads")
       (call-void "rt_w2p_enter_multicore")
       ;; Pre-intern 'ok, 'err, 'down, 'normal, 'error, 'noproc permanently so rt_b_xa_try /
@@ -6240,8 +6289,8 @@
                   (store i64 (i64->ptr act) 8 (load i64 slot 0))
                   (store-rel i64 slot 0 act)
                   (call-void "rt_spin_unlock" alk))
-                (let ((tid i64 (call "rt_clone_thread" (sym-addr "rt_w2p_actor_child_entry") act (+ stk 2097136) tc)))
-                  (if (< tid 0)
+                (let ((tid i64 (call "rt_pal_spawn_thread" (sym-addr "rt_w2p_actor_child_entry") act stk 2097152 tc 1)))
+                  (if (u> tid -4096)
                     (progn
                       (call-void "rt_w2p_actor_unlink" act)
                       (store-rel i64 (i64->ptr act) 40 0)
@@ -6402,6 +6451,16 @@
                           (progn
                             (xadd i64 ap 32 -1)
                             (continue)))
+                        ;; Linux --lib/.o: alien_lib_shutdown raises rt_lib_stopping, then bumps act+32 and wakes, so a
+                        ;; receiver checking here either sees the flag or fails its futex wait and loops back.
+                        (impl
+                          (static (progn))
+                          (linux
+                            (if (!= (load-acq i64 (i64->ptr (sym-addr "rt_lib_stopping")) 0) 0)
+                              (progn
+                                (xadd i64 ap 32 -1)
+                                (call-void "rt_lib_stop_check")
+                                (ret (nil) 0)))))
                         (if (> dl_ns 0)
                           (let ((now i64 (call "rt_w1s_now_ns")))
                             (if (or (< now 0) (>= now dl_ns))
@@ -6776,10 +6835,25 @@
           (set! d (+ d 1)))
         (ret 0)))
 
+    ;; Read exactly n bytes from fd into buf; returns 1, or 0 on EOF/error. On Linux --lib/.o the reader waits in
+    ;; 100 ms ppoll slices and gives up once alien_lib_shutdown raised rt_lib_stopping, so node readers can be joined.
     (routine "rt_w2p_read_exact" ((fd i64) (buf i64) (n i64)) -> (i64)
       (attrs noguard)
-      (let ((off i64 0))
+      (let ((off i64 0)
+            (pfd ptr (alloca 8))
+            (ts ptr (alloca 16)))
         (while (< off n)
+          (impl
+            (static (progn))
+            (linux
+              (if (!= (load-acq i64 (i64->ptr (sym-addr "rt_lib_stopping")) 0) 0) (ret 0))
+              (store i32 pfd 0 (trunc i32 fd))
+              (store i16 pfd 4 (trunc i16 1))
+              (store i16 pfd 6 (trunc i16 0))
+              (store i64 ts 0 0)
+              (store i64 ts 8 100000000)
+              (let ((prc i64 (sys ppoll (ptr->i64 pfd) 1 (ptr->i64 ts) 0 8)))
+                (if (or (== prc 0) (== prc -4)) (continue)))))
           (let ((rc i64 (sys read fd (+ buf off) (- n off))))
             (if (== rc -4) (continue))
             (if (<= rc 0) (ret 0))
@@ -7216,9 +7290,8 @@
         (let* ((tc i64 (tc-load base))
                (sb i64 (load i64 (i64->ptr tc) 584))
                (ssz i64 (load i64 (i64->ptr tc) 592))
-               (tid i64 (sys gettid)))
-          (if (and (!= sb 0) (> tid 0))
-            (call-void "rt_w2p_dead_push" sb ssz tc tid)))))
+               (tid i64 (call "rt_pal_thread_handle")))
+          (call-void "rt_w2p_dead_push" sb ssz tc tid))))
 
     ;; TCP listener accept loop thread entry
     (routine "rt_w2p_tcp_accept_loop" ((lfd i64)) -> ()
@@ -7257,13 +7330,17 @@
                     (continue)))
                 (store i64 (i64->ptr tc) 584 stk)
                 (store i64 (i64->ptr tc) 592 2097152)
-                (let ((tid i64 (call "rt_clone_thread" (sym-addr "rt_w2p_tcp_conn_loop") cfd (+ stk 2097136) tc)))
-                  (if (< tid 0)
+                (let ((tid i64 (call "rt_pal_spawn_thread" (sym-addr "rt_w2p_tcp_conn_loop") cfd stk 2097152 tc 1)))
+                  (if (u> tid -4096)
                     (progn
                       (sys-void munmap tc 131072)
                       (sys-void munmap stk 2097152)
                       (call "rt_w2p_hs_rel" cfd)
-                      (sys-void close cfd))))))))))
+                      (sys-void close cfd))))))))
+        ;; Listener closed or shut down (alien_lib_shutdown): hand this thread's stack/TC to the dead-thread reaper.
+        (let ((tc i64 (tc-load base)))
+          (call-void "rt_w2p_dead_push" (load i64 (i64->ptr tc) 584) (load i64 (i64->ptr tc) 592) tc
+            (call "rt_pal_thread_handle")))))
 
     ;; node-listen(node_id, port). Node ids 0 (the local alias of pids minted before node-listen) and 4294967295 (the
     ;; unroutable node a remote node-0 pid decodes to) are reserved, exactly as under --acr: a listener with id
@@ -7321,8 +7398,10 @@
                     (if (== tc 0)
                       (progn (sys-void munmap stk 2097152) (sys-void close fd)
                              (call-void "rt_fatal_str" (data "rt_d_w2p_msg_clone_err")) (ret (nil))))
-                    (let ((tid i64 (call "rt_clone_thread" (sym-addr "rt_w2p_tcp_accept_loop") fd (+ stk 2097136) tc)))
-                      (if (< tid 0)
+                    (store i64 (i64->ptr tc) 584 stk)
+                    (store i64 (i64->ptr tc) 592 2097152)
+                    (let ((tid i64 (call "rt_pal_spawn_thread" (sym-addr "rt_w2p_tcp_accept_loop") fd stk 2097152 tc 1)))
+                      (if (u> tid -4096)
                         (progn (sys-void munmap tc 131072) (sys-void munmap stk 2097152) (sys-void close fd)
                                (call-void "rt_fatal_str" (data "rt_d_w2p_msg_clone_err")) (ret (nil))))))
                   (ret (true)))))))))

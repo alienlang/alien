@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 1026 fns, 0 structs | 6 effectful]
+// [Alien pure view (js) | 1033 fns, 0 structs | 6 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3475,15 +3475,17 @@ function xaBeA64EmitObjBundle(codeForms, dataForms, bssSize, globalDefs, extSyms
   const appleP = ((!(tgtDesc === null)) ? xaTgtAppleP(tgtDesc) : null);
   const cres = xaBeA64ObjEncodeCode(wcode, 0n, textLbls, dataLbls, bssLbls, extSet0, appleP, null, null, extSyms);
   const textBytes = nth(0n, cres);
-  const textRelocs = nth(1n, cres);
   const allExts = nth(2n, cres);
   const dres = xaBeA64ObjEncodeData(dataForms, 0n, textLbls, dataLbls, bssLbls, extSet0, null, null);
   const dataBytes = head(dres);
-  const dataRelocs = tail(dres);
+  const tmap = xaObjMapNumTrelocs(nth(1n, cres), textLbls, dataLbls, new Map(), null, null);
+  const dmap = xaObjMapNumDrelocs(tail(dres), textLbls, dataLbls, nth(2n, tmap), nth(1n, tmap), null);
+  const textRelocs = nth(0n, tmap);
+  const dataRelocs = nth(0n, dmap);
   const tDefs = xaBeA64ObjCollectDefs(wcode, sym("text"), textLbls, sym("func"), new Map(), null);
   const dDefs = xaBeA64ObjCollectDefs(dataForms, sym("data"), dataLbls, sym("obj"), new Map(), null);
   const bDefs = xaBeA64ObjCollectBssDefs(bssPairs, new Map(), null);
-  const localDefs = xaAppendFast(tDefs, xaAppendFast(dDefs, bDefs));
+  const localDefs = xaAppendFast(tDefs, xaAppendFast(dDefs, xaAppendFast(bDefs, reverse(nth(1n, dmap)))));
   const resolvedGlobals = xaBeA64ObjResolveGlobals(globalDefs, textLbls, dataLbls, bssLbls, null);
   const os = xaTgtOs(tgtDesc);
   const objFmt = xaTgtObjFmt(tgtDesc);
@@ -33422,27 +33424,55 @@ function xaBeA64RtDataForOpts(bcloRefs, jitSyms) {
       [sym("u64"), 0n],
       [sym("u64"), 0n],
       [sym("lbl"), "rt_val_empty_str"],
-      [sym("u64"), 7n],
+      [sym("u64"), 7n]
+    ],
+    xaAppendFast(
+      xaBeA64RtDataStrs(),
+      xaAppendFast(xaBeA64RtDataGlobalsBase(), xaAppendFast(bcloData, symtabData))
+    )
+  );
+}
+
+/**
+ * Emit the PAL-only `.data` globals (tracked perm slabs, --lib lifecycle and library-thread state, pool worker
+ * handle table, init error buffer) for relocatable AArch64 objects; the 8 KiB futex parking table only on Apple
+ * targets. Static zero-libc ELF binaries never reference any of them.
+ */
+function xaBeA64RtDataPal(appleP) {
+  return xaAppendFast(
+    [
+      [sym("align8")],
       [sym("lbl"), "rt_perm_chunk_head"],
       [sym("u64"), 0n],
       [sym("lbl"), "rt_lib_lifecycle_lock"],
       [sym("u64"), 0n],
       [sym("lbl"), "rt_lib_init_state"],
       [sym("u64"), 0n],
+      [sym("lbl"), "rt_lib_init_owner"],
+      [sym("u64"), 0n],
       [sym("lbl"), "rt_lib_tc_count"],
       [sym("u64"), 0n],
       [sym("lbl"), "rt_lib_tc_key"],
       [sym("u64"), 0n],
+      [sym("lbl"), "rt_lib_thr_live"],
+      [sym("u64"), 0n],
+      [sym("lbl"), "rt_lib_stopping"],
+      [sym("u64"), 0n],
+      [sym("lbl"), "rt_pool_stop"],
+      [sym("u64"), 0n],
+      [sym("lbl"), "rt_lib_orphan_msgs"],
+      [sym("u64"), 0n],
       [sym("lbl"), "rt_has_fsgsbase"],
       [sym("u64"), 0n],
+      [sym("lbl"), "rt_lib_pool_thr"],
+      [sym("zeros"), 128n],
       [sym("lbl"), "rt_lib_init_errbuf"],
-      [sym("zeros"), 256n],
-      [sym("lbl"), "rt_pal_futex_table"],
-      [sym("zeros"), 8192n]
+      [sym("zeros"), 256n]
     ],
-    xaAppendFast(
-      xaBeA64RtDataStrs(),
-      xaAppendFast(xaBeA64RtDataGlobalsBase(), xaAppendFast(bcloData, symtabData))
+    (
+      al_truthy(appleP)
+        ? [[sym("align16")], [sym("lbl"), "rt_pal_futex_table"], [sym("zeros"), 8192n]]
+        : null
     )
   );
 }
@@ -34927,6 +34957,46 @@ function xaBeA64TrampCoreIr() {
  * `rt_bad_ret`, and `rt_unwind_return` (saving/restoring callee regs, catch barrier, and arena depth).
  */
 function xaBeA64TrampTryIr() {
+  return xaBeA64TrampTryIrOpts(null);
+}
+
+/**
+ * Emit the AArch64 try trampolines. ffi-p (relocatable objects with C FFI or --lib) also saves TC[70064]
+ * (ffi-cleanup-top) at try entry in the free frame slot [x29-248] and, when the try catches a trap, unwinds the
+ * c-str buffers marshaled inside the thunk back to that saved top (static builds keep the plain trampoline).
+ */
+function xaBeA64TrampTryIrOpts(ffiP) {
+  return xaAppendFast(
+    xaBeA64TrampTryIrA(),
+    xaAppendFast(
+      (
+        al_truthy(ffiP)
+          ? [[sym("add-i12"), 16n, 28n, 17n], [sym("ldr-x"), 16n, 16n, 432n], [sym("stur-x"), 16n, 29n, -248n]]
+          : null
+      ),
+      xaAppendFast(
+        xaBeA64TrampTryIrB(),
+        xaAppendFast((al_truthy(ffiP) ? xaBeA64TrampTryFfiUnwind() : null), xaBeA64TrampTryIrC())
+      )
+    )
+  );
+}
+
+/** On a caught trap, unwind the c-str cleanup list (TC[70064]) back to the top saved at try entry. */
+function xaBeA64TrampTryFfiUnwind() {
+  return [
+    [sym("add-i12"), 16n, 28n, 17n],
+    [sym("ldr-x"), 16n, 16n, 432n],
+    [sym("ldur-x"), 0n, 29n, -248n],
+    [sym("cmp-r"), 16n, 0n],
+    [sym("bcond"), "eq", ".La_try_noffi"],
+    [sym("bl"), "rt_ffi_cleanup_unwind"],
+    [sym("lbl"), ".La_try_noffi"]
+  ];
+}
+
+/** Try trampoline segment A: rt_b_xa_try entry, frame setup, and the callee-saved register and TC state saves. */
+function xaBeA64TrampTryIrA() {
   return [
     [sym("lbl"), "rt_b_xa_try"],
     [sym("ldr-x"), 16n, 28n, 320n],
@@ -34988,7 +35058,16 @@ function xaBeA64TrampTryIr() {
     [sym("stur-x"), 16n, 29n, -240n],
     [sym("add-i12"), 17n, 28n, 15n],
     [sym("ldr-x"), 16n, 17n, 4056n],
-    [sym("stur-x"), 16n, 29n, -232n],
+    [sym("stur-x"), 16n, 29n, -232n]
+  ];
+}
+
+/**
+ * Try trampoline segment B: catch barrier and handler install, thunk call, normal-return restore, and the
+ * rt_try_catch TC restore.
+ */
+function xaBeA64TrampTryIrB() {
+  return [
     [sym("ldr-x"), 16n, 17n, 1960n],
     [sym("str-x"), 16n, 31n, 0n],
     [sym("ldr-x"), 16n, 17n, 4088n],
@@ -35173,7 +35252,13 @@ function xaBeA64TrampTryIr() {
     [sym("str-x"), 16n, 17n, 48n],
     [sym("ldr-x"), 16n, 31n, 64n],
     [sym("str-x"), 16n, 17n, 56n],
-    [sym("str-x"), 31n, 28n, 200n],
+    [sym("str-x"), 31n, 28n, 200n]
+  ];
+}
+
+/** Try trampoline segment C: arena unwind, result vector build, epilogue, rt_bad_ret, and rt_unwind_return. */
+function xaBeA64TrampTryIrC() {
+  return [
     [sym("add-i12"), 16n, 28n, 15n],
     [sym("ldr-x"), 16n, 16n, 4056n],
     [sym("ldur-x"), 17n, 29n, -232n],
@@ -37194,16 +37279,20 @@ function xaBeA64TrampRestoreTcLoop(specs, base, acc) {
     const sp = head(specs);
     const tcOff = nth(0n, sp);
     const stOff = al_wrap((base + nth(1n, sp)));
-    const a1 = xaBeA64EmitLoadOffOnto(sym("x"), 16n, 31n, stOff, 17n, acc);
-    const a2 = xaBeA64EmitStoreOffOnto(sym("x"), 16n, 28n, tcOff, 17n, a1);
-    return xaBeA64TrampRestoreTcLoop(tail(specs), base, a2);
+    const __th_1 = acc;
+    const __th_2 = xaBeA64EmitLoadOffOnto(sym("x"), 16n, 31n, stOff, 17n, __th_1);
+    const __th_3 = xaBeA64EmitStoreOffOnto(sym("x"), 16n, 28n, tcOff, 17n, __th_2);
+    return xaBeA64TrampRestoreTcLoop(tail(specs), base, __th_3);
   }
 }
 
-/** Return the canonical 15-entry reentrant TC save/restore specification (tc-off frame-rel-off reset-or-nil). */
+/**
+ * Return the canonical 15-entry reentrant TC save/restore specification (tc-off frame-rel-off reset-or-nil).
+ * catch-top (208) is saved but never zeroed: the trampoline pushes a barrier record above the outer records instead.
+ */
 function xaBeA64TrampTcSpecs() {
   return [
-    [208n, 288n, 0n],
+    [208n, 288n, null],
     [63392n, 296n, 0n],
     [320n, 304n, 3n],
     [504n, 312n, null],
@@ -37242,49 +37331,57 @@ function xaBeA64TrampMarshalArgs(params, idx, gidx, fidx, base, acc) {
     const gprOff = al_wrap((base + al_wrap((160n + al_wrap((gidx * 8n))))));
     const fprOff = al_wrap((base + al_wrap((224n + al_wrap((fidx * 8n))))));
     if (al_equal(fty, "i64")) {
-      const a1 = xaBeA64EmitLoadOffOnto(sym("x"), 0n, 31n, gprOff, 17n, acc);
-      const a2 = cons([sym("bl"), "rt_ffi_i64_to_val"], a1);
-      const a3 = xaBeA64EmitStoreOffOnto(sym("x"), 0n, 29n, slotOff, 17n, a2);
-      return xaBeA64TrampMarshalArgs(tail(params), al_wrap((idx + 1n)), al_wrap((gidx + 1n)), fidx, base, a3);
+      const __th_1 = acc;
+      const __th_2 = xaBeA64EmitLoadOffOnto(sym("x"), 0n, 31n, gprOff, 17n, __th_1);
+      const __th_3 = cons([sym("bl"), "rt_ffi_i64_to_val"], __th_2);
+      const __th_4 = xaBeA64EmitStoreOffOnto(sym("x"), 0n, 29n, slotOff, 17n, __th_3);
+      return xaBeA64TrampMarshalArgs(tail(params), al_wrap((idx + 1n)), al_wrap((gidx + 1n)), fidx, base, __th_4);
     } else if ((al_equal(fty, "u64") || al_equal(fty, "c-ptr"))) {
-      const a1 = xaBeA64EmitLoadOffOnto(sym("x"), 0n, 31n, gprOff, 17n, acc);
-      const a2 = cons([sym("bl"), "rt_ffi_u64_to_val"], a1);
-      const a3 = xaBeA64EmitStoreOffOnto(sym("x"), 0n, 29n, slotOff, 17n, a2);
-      return xaBeA64TrampMarshalArgs(tail(params), al_wrap((idx + 1n)), al_wrap((gidx + 1n)), fidx, base, a3);
+      const __th_1 = acc;
+      const __th_2 = xaBeA64EmitLoadOffOnto(sym("x"), 0n, 31n, gprOff, 17n, __th_1);
+      const __th_3 = cons([sym("bl"), "rt_ffi_u64_to_val"], __th_2);
+      const __th_4 = xaBeA64EmitStoreOffOnto(sym("x"), 0n, 29n, slotOff, 17n, __th_3);
+      return xaBeA64TrampMarshalArgs(tail(params), al_wrap((idx + 1n)), al_wrap((gidx + 1n)), fidx, base, __th_4);
     } else if (al_equal(fty, "i32")) {
-      const a1 = xaBeA64EmitLoadOffOnto(sym("sw"), 0n, 31n, gprOff, 17n, acc);
-      const a2 = cons([sym("ubfm"), 0n, 0n, 61n, 60n], a1);
-      const a3 = xaBeA64EmitStoreOffOnto(sym("x"), 0n, 29n, slotOff, 17n, a2);
-      return xaBeA64TrampMarshalArgs(tail(params), al_wrap((idx + 1n)), al_wrap((gidx + 1n)), fidx, base, a3);
+      const __th_1 = acc;
+      const __th_2 = xaBeA64EmitLoadOffOnto(sym("sw"), 0n, 31n, gprOff, 17n, __th_1);
+      const __th_3 = cons([sym("ubfm"), 0n, 0n, 61n, 60n], __th_2);
+      const __th_4 = xaBeA64EmitStoreOffOnto(sym("x"), 0n, 29n, slotOff, 17n, __th_3);
+      return xaBeA64TrampMarshalArgs(tail(params), al_wrap((idx + 1n)), al_wrap((gidx + 1n)), fidx, base, __th_4);
     } else if (al_equal(fty, "u32")) {
-      const a1 = xaBeA64EmitLoadOffOnto(sym("w"), 0n, 31n, gprOff, 17n, acc);
-      const a2 = cons([sym("ubfm"), 0n, 0n, 61n, 60n], a1);
-      const a3 = xaBeA64EmitStoreOffOnto(sym("x"), 0n, 29n, slotOff, 17n, a2);
-      return xaBeA64TrampMarshalArgs(tail(params), al_wrap((idx + 1n)), al_wrap((gidx + 1n)), fidx, base, a3);
+      const __th_1 = acc;
+      const __th_2 = xaBeA64EmitLoadOffOnto(sym("w"), 0n, 31n, gprOff, 17n, __th_1);
+      const __th_3 = cons([sym("ubfm"), 0n, 0n, 61n, 60n], __th_2);
+      const __th_4 = xaBeA64EmitStoreOffOnto(sym("x"), 0n, 29n, slotOff, 17n, __th_3);
+      return xaBeA64TrampMarshalArgs(tail(params), al_wrap((idx + 1n)), al_wrap((gidx + 1n)), fidx, base, __th_4);
     } else if (al_equal(fty, "bool")) {
-      const a1 = xaBeA64EmitLoadOffOnto(sym("b"), 0n, 31n, gprOff, 17n, acc);
-      const a2 = cons([sym("adr-ldr-x"), 16n, "rt_val_t"], a1);
-      const a3 = cons([sym("movz"), 17n, 7n, 0n], a2);
-      const a4 = cons([sym("cmp-i"), 0n, 0n], a3);
-      const a5 = cons([sym("csel"), 0n, 16n, 17n, "ne"], a4);
-      const a6 = xaBeA64EmitStoreOffOnto(sym("x"), 0n, 29n, slotOff, 17n, a5);
-      return xaBeA64TrampMarshalArgs(tail(params), al_wrap((idx + 1n)), al_wrap((gidx + 1n)), fidx, base, a6);
+      const __th_1 = acc;
+      const __th_2 = xaBeA64EmitLoadOffOnto(sym("b"), 0n, 31n, gprOff, 17n, __th_1);
+      const __th_3 = cons([sym("adr-ldr-x"), 16n, "rt_val_t"], __th_2);
+      const __th_4 = cons([sym("movz"), 17n, 7n, 0n], __th_3);
+      const __th_5 = cons([sym("cmp-i"), 0n, 0n], __th_4);
+      const __th_6 = cons([sym("csel"), 0n, 16n, 17n, "ne"], __th_5);
+      const __th_7 = xaBeA64EmitStoreOffOnto(sym("x"), 0n, 29n, slotOff, 17n, __th_6);
+      return xaBeA64TrampMarshalArgs(tail(params), al_wrap((idx + 1n)), al_wrap((gidx + 1n)), fidx, base, __th_7);
     } else if (al_equal(fty, "f64")) {
-      const a1 = xaBeA64EmitLoadOffOnto(sym("d"), 0n, 31n, fprOff, 17n, acc);
-      const a2 = cons([sym("bl"), "rt_ffi_box_f64"], a1);
-      const a3 = xaBeA64EmitStoreOffOnto(sym("x"), 0n, 29n, slotOff, 17n, a2);
-      return xaBeA64TrampMarshalArgs(tail(params), al_wrap((idx + 1n)), gidx, al_wrap((fidx + 1n)), base, a3);
+      const __th_1 = acc;
+      const __th_2 = xaBeA64EmitLoadOffOnto(sym("d"), 0n, 31n, fprOff, 17n, __th_1);
+      const __th_3 = cons([sym("bl"), "rt_ffi_box_f64"], __th_2);
+      const __th_4 = xaBeA64EmitStoreOffOnto(sym("x"), 0n, 29n, slotOff, 17n, __th_3);
+      return xaBeA64TrampMarshalArgs(tail(params), al_wrap((idx + 1n)), gidx, al_wrap((fidx + 1n)), base, __th_4);
     } else if (al_equal(fty, "f32")) {
-      const a1 = xaBeA64EmitLoadOffOnto(sym("s"), 0n, 31n, fprOff, 17n, acc);
-      const a2 = cons([sym("fcvt-ds"), 0n, 0n], a1);
-      const a3 = cons([sym("bl"), "rt_ffi_box_f64"], a2);
-      const a4 = xaBeA64EmitStoreOffOnto(sym("x"), 0n, 29n, slotOff, 17n, a3);
-      return xaBeA64TrampMarshalArgs(tail(params), al_wrap((idx + 1n)), gidx, al_wrap((fidx + 1n)), base, a4);
+      const __th_1 = acc;
+      const __th_2 = xaBeA64EmitLoadOffOnto(sym("s"), 0n, 31n, fprOff, 17n, __th_1);
+      const __th_3 = cons([sym("fcvt-ds"), 0n, 0n], __th_2);
+      const __th_4 = cons([sym("bl"), "rt_ffi_box_f64"], __th_3);
+      const __th_5 = xaBeA64EmitStoreOffOnto(sym("x"), 0n, 29n, slotOff, 17n, __th_4);
+      return xaBeA64TrampMarshalArgs(tail(params), al_wrap((idx + 1n)), gidx, al_wrap((fidx + 1n)), base, __th_5);
     } else if (al_equal(fty, "c-str")) {
-      const a1 = xaBeA64EmitLoadOffOnto(sym("x"), 0n, 31n, gprOff, 17n, acc);
-      const a2 = cons([sym("bl"), "rt_ffi_cstr_to_val"], a1);
-      const a3 = xaBeA64EmitStoreOffOnto(sym("x"), 0n, 29n, slotOff, 17n, a2);
-      return xaBeA64TrampMarshalArgs(tail(params), al_wrap((idx + 1n)), al_wrap((gidx + 1n)), fidx, base, a3);
+      const __th_1 = acc;
+      const __th_2 = xaBeA64EmitLoadOffOnto(sym("x"), 0n, 31n, gprOff, 17n, __th_1);
+      const __th_3 = cons([sym("bl"), "rt_ffi_cstr_to_val"], __th_2);
+      const __th_4 = xaBeA64EmitStoreOffOnto(sym("x"), 0n, 29n, slotOff, 17n, __th_3);
+      return xaBeA64TrampMarshalArgs(tail(params), al_wrap((idx + 1n)), al_wrap((gidx + 1n)), fidx, base, __th_4);
     } else {
       throw new Error(("xa-be-a64-emit-export-c-tramp: unsupported FFI param type: " + String(fty)));
     }
@@ -37306,9 +37403,10 @@ function xaBeA64TrampLoadAlienArgs(i, m, acc) {
       return xaBeA64TrampLoadAlienArgs(al_wrap((i + 1n)), m, xaBeA64EmitLoadOffOnto(sym("x"), i, 29n, slotOff, 17n, acc));
     } else {
       const exOff = al_wrap((512n + al_wrap((al_wrap((i - 8n)) * 8n))));
-      const a1 = xaBeA64EmitLoadOffOnto(sym("x"), 16n, 29n, slotOff, 17n, acc);
-      const a2 = xaBeA64EmitStoreOffOnto(sym("x"), 16n, 28n, exOff, 17n, a1);
-      return xaBeA64TrampLoadAlienArgs(al_wrap((i + 1n)), m, a2);
+      const __th_1 = acc;
+      const __th_2 = xaBeA64EmitLoadOffOnto(sym("x"), 16n, 29n, slotOff, 17n, __th_1);
+      const __th_3 = xaBeA64EmitStoreOffOnto(sym("x"), 16n, 28n, exOff, 17n, __th_2);
+      return xaBeA64TrampLoadAlienArgs(al_wrap((i + 1n)), m, __th_3);
     }
   }
 }
@@ -37326,15 +37424,17 @@ function xaBeA64TrampMarshalRet(retTy, retOff, acc) {
   } else if (al_equal(retTy, "u32")) {
     return xaBeA64EmitStoreOffOnto(sym("x"), 0n, 31n, retOff, 17n, cons([sym("bl"), "rt_ffi_val_to_u32"], acc));
   } else if (al_equal(retTy, "bool")) {
-    const a1 = cons([sym("cmp-i"), 0n, 7n], acc);
-    const a2 = cons([sym("cset"), 0n, "ne"], a1);
-    return xaBeA64EmitStoreOffOnto(sym("x"), 0n, 31n, retOff, 17n, a2);
+    const __th_1 = acc;
+    const __th_2 = cons([sym("cmp-i"), 0n, 7n], __th_1);
+    const __th_3 = cons([sym("cset"), 0n, "ne"], __th_2);
+    return xaBeA64EmitStoreOffOnto(sym("x"), 0n, 31n, retOff, 17n, __th_3);
   } else if (al_equal(retTy, "f64")) {
     return xaBeA64EmitStoreOffOnto(sym("d"), 0n, 31n, retOff, 17n, cons([sym("bl"), "rt_ffi_val_to_f64"], acc));
   } else if (al_equal(retTy, "f32")) {
-    const a1 = cons([sym("bl"), "rt_ffi_val_to_f64"], acc);
-    const a2 = cons([sym("fcvt-sd"), 0n, 0n], a1);
-    return xaBeA64EmitStoreOffOnto(sym("s"), 0n, 31n, retOff, 17n, a2);
+    const __th_1 = acc;
+    const __th_2 = cons([sym("bl"), "rt_ffi_val_to_f64"], __th_1);
+    const __th_3 = cons([sym("fcvt-sd"), 0n, 0n], __th_2);
+    return xaBeA64EmitStoreOffOnto(sym("s"), 0n, 31n, retOff, 17n, __th_3);
   } else {
     throw new Error(("xa-be-a64-emit-export-c-tramp: unsupported FFI return type: " + String(retTy)));
   }
@@ -37369,6 +37469,9 @@ function xaBeA64EmitExportCTrampLbl(exportDecl, libPfx, tgtDesc, alienFnLbl) {
   const failLbl = (".Ltramp_fail_" + cSym);
   const catchLbl = (".Ltramp_catch_" + cSym);
   const epiLbl = (".Ltramp_epi_" + cSym);
+  const cbZero = (".Ltramp_cbz_" + cSym);
+  const cbNj = (".Ltramp_cbn_" + cSym);
+  const cbPush = (".Ltramp_cbp_" + cSym);
   const cGprs = xaAppendFast(
     [cons(29n, base), cons(30n, al_wrap((base + 8n)))],
     xaBeA64TrampRegPairs(19n, 28n, al_wrap((base + 16n)), null)
@@ -37418,7 +37521,34 @@ function xaBeA64EmitExportCTrampLbl(exportDecl, libPfx, tgtDesc, alienFnLbl) {
     const __th_3 = cons([sym("add-i"), 16n, 31n, 0n], __th_2);
     const __th_4 = xaBeA64EmitStoreOffOnto(sym("x"), 16n, 28n, 352n, 17n, __th_3);
     const __th_5 = cons([sym("adr-lbl"), 16n, catchLbl], __th_4);
-    return xaBeA64EmitStoreOffOnto(sym("x"), 16n, 28n, 360n, 17n, __th_5);
+    const __th_6 = xaBeA64EmitStoreOffOnto(sym("x"), 16n, 28n, 360n, 17n, __th_5);
+    const __th_7 = cons([sym("ldr-x"), 9n, 28n, 208n], __th_6);
+    const __th_8 = cons([sym("cmp-i"), 9n, 0n], __th_7);
+    const __th_9 = cons([sym("bcond"), "eq", cbZero], __th_8);
+    const __th_10 = cons([sym("add-i"), 10n, 9n, 32n], __th_9);
+    const __th_11 = cons([sym("add-i12"), 11n, 28n, 15n], __th_10);
+    const __th_12 = cons([sym("add-i"), 11n, 11n, 1952n], __th_11);
+    const __th_13 = cons([sym("cmp-r"), 10n, 11n], __th_12);
+    const __th_14 = cons([sym("bcond"), "ne", cbNj], __th_13);
+    const __th_15 = cons([sym("add-i12"), 10n, 28n, 16n], __th_14);
+    const __th_16 = cons([sym("add-i"), 10n, 10n, 1088n], __th_15);
+    const __th_17 = cons([sym("b"), cbPush], __th_16);
+    const __th_18 = cons([sym("lbl"), cbNj], __th_17);
+    const __th_19 = cons([sym("add-i12"), 11n, 28n, 17n], __th_18);
+    const __th_20 = cons([sym("cmp-r"), 10n, 11n], __th_19);
+    const __th_21 = cons([sym("bcond"), "cs", "rt_err_catch_depth"], __th_20);
+    const __th_22 = cons([sym("b"), cbPush], __th_21);
+    const __th_23 = cons([sym("lbl"), cbZero], __th_22);
+    const __th_24 = cons([sym("add-i12"), 10n, 28n, 2n], __th_23);
+    const __th_25 = cons([sym("add-i"), 10n, 10n, 512n], __th_24);
+    const __th_26 = cons([sym("lbl"), cbPush], __th_25);
+    const __th_27 = cons([sym("str-x"), 9n, 10n, 0n], __th_26);
+    const __th_28 = cons([sym("str-x"), 29n, 10n, 8n], __th_27);
+    const __th_29 = cons([sym("add-i"), 16n, 31n, 0n], __th_28);
+    const __th_30 = cons([sym("str-x"), 16n, 10n, 16n], __th_29);
+    const __th_31 = cons([sym("adr-lbl"), 16n, "rt_bad_ret"], __th_30);
+    const __th_32 = cons([sym("str-x"), 16n, 10n, 24n], __th_31);
+    return cons([sym("str-x"), 10n, 28n, 208n], __th_32);
   })();
   const a10 = (() => {
     const __th_1 = a9;
@@ -37553,6 +37683,49 @@ function xaBeA64EmitLibLifecycleWrappers(libPfx) {
     ],
     reverse(a1)
   );
+}
+
+/**
+ * Emit the C-ABI `rt_thr_pthread_start(desc)` start routine for Linux --lib/.o runtime threads created with
+ * pthread_create: desc is the {entry, arg, tc, 0} block from rt_pal_spawn_thread. Saves x19..x30 and d8..d15, installs
+ * x28 = tc (TPIDR_EL0 stays glibc's thread pointer), loads hp/hl, defaults the stack guard, scrubs the root registers,
+ * runs entry(arg) with x29 = 0, restores, and returns NULL so the thread exits through glibc and stays joinable.
+ */
+function xaBeA64EmitPthreadStartTramp() {
+  const gprs = xaAppendFast([cons(29n, 0n), cons(30n, 8n)], xaBeA64TrampRegPairs(19n, 28n, 16n, null));
+  const fprs = xaBeA64TrampRegPairs(8n, 15n, 96n, null);
+  const a0 = [[sym("lbl"), "rt_thr_pthread_start"]];
+  const a1 = (() => {
+    const __th_1 = a0;
+    const __th_2 = xaBeA64EmitAddOffOnto(31n, 31n, -176n, 17n, __th_1);
+    const __th_3 = xaBeA64TrampSaveRegs(sym("x"), gprs, __th_2);
+    const __th_4 = xaBeA64TrampSaveRegs(sym("d"), fprs, __th_3);
+    const __th_5 = cons([sym("str-x"), 0n, 31n, 160n], __th_4);
+    const __th_6 = cons([sym("ldr-x"), 28n, 0n, 16n], __th_5);
+    const __th_7 = cons([sym("str-x"), 28n, 28n, 0n], __th_6);
+    const __th_8 = cons([sym("ldr-x"), 27n, 28n, 16n], __th_7);
+    const __th_9 = cons([sym("ldr-x"), 26n, 28n, 24n], __th_8);
+    const __th_10 = cons([sym("ldr-x"), 16n, 28n, 504n], __th_9);
+    const __th_11 = cons([sym("cmp-i"), 16n, 0n], __th_10);
+    const __th_12 = cons([sym("bcond"), "ne", ".La_thr_start_sg_ok"], __th_11);
+    const __th_13 = cons([sym("sub-i12"), 16n, 31n, 64n], __th_12);
+    const __th_14 = cons([sym("str-x"), 16n, 28n, 504n], __th_13);
+    const __th_15 = cons([sym("lbl"), ".La_thr_start_sg_ok"], __th_14);
+    const __th_16 = cons([sym("ldr-x"), 9n, 0n, 0n], __th_15);
+    const __th_17 = cons([sym("ldr-x"), 0n, 0n, 8n], __th_16);
+    const __th_18 = cons([sym("movz"), 29n, 0n, 0n], __th_17);
+    const __th_19 = cons([sym("movz"), 19n, 7n, 0n], __th_18);
+    const __th_20 = cons([sym("movz"), 20n, 7n, 0n], __th_19);
+    const __th_21 = cons([sym("movz"), 21n, 7n, 0n], __th_20);
+    const __th_22 = cons([sym("movz"), 22n, 7n, 0n], __th_21);
+    const __th_23 = cons([sym("blr"), 9n], __th_22);
+    const __th_24 = xaBeA64TrampLoadRegs(sym("d"), fprs, __th_23);
+    const __th_25 = xaBeA64TrampLoadRegs(sym("x"), gprs, __th_24);
+    const __th_26 = xaBeA64EmitAddOffOnto(31n, 31n, 176n, 17n, __th_25);
+    const __th_27 = cons([sym("movz"), 0n, 0n, 0n], __th_26);
+    return cons([sym("ret")], __th_27);
+  })();
+  return reverse(a1);
 }
 
 /** Emit the Darwin standalone C-ABI `_main(argc, argv)` entrypoint using public libSystem APIs (zero `svc`, x18 preserved). */

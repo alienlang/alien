@@ -3,10 +3,10 @@
 ;; lowering resolves that binding before any builtin of the same name. A lambda calling one cannot be typed pure
 ;; `(fn (i64) i64 ())`, and a binding named after an effectful (`print`), higher-order (`xa-try`) or pure (`fx+`)
 ;; builtin is charged `!ffi`, never that builtin's capability, higher-order rule or purity: in a lambda body, as the
-;; callee of a higher-order call and in a function body. `extern-c` needs `--out-obj`, which the regress harness
-;; cannot pass to a case, so each source is built here by `./build/alien --out-obj`, plain and with `--strict-types`,
-;; at -O1 and -O2: every bypass is rejected with its diagnostic, and lambdas typed `!ffi` and `!ffi` functions over
-;; the same bindings still build.
+;; callee of a higher-order call and in a function body. `extern-c` needs `--out-obj` and `export-c` needs `--lib`,
+;; which the regress harness cannot pass to a case, so each source is built here by `./build/alien --out-obj --lib`,
+;; plain and with `--strict-types`, at -O1 and -O2: every bypass is rejected with its diagnostic, and lambdas typed
+;; `!ffi` and `!ffi` functions over the same bindings still build.
 
 ;; Source binding `nm` to `labs` with a lambda typed with effect list `eff` that evaluates `call`, inside functions
 ;; declaring capabilities `caps`.
@@ -44,7 +44,7 @@
 
 ;; `(rc . stdout+stderr)` of building `path` to an object file with the `extra` flags.
 (def- build ((path str) (obj str) (extra (list str))) -> list !exec
-  (let ((r (sys-exec (append (list "./build/alien" "--file" path) (append extra (list "--out-obj" obj))) "")))
+  (let ((r (sys-exec (append (list "./build/alien" "--file" path) (append extra (list "--out-obj" obj "--lib"))) "")))
     (cons (car r) (cat (cadr r) (nth 2 r)))))
 
 ;; `t` when building `path` with each flag set in `sets` fails with a diagnostic containing `diag`.

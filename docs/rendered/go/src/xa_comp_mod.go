@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 903 fns, 0 structs | 107 effectful]
+// [Alien pure view (go) | 921 fns, 0 structs | 107 effectful]
 // effects: sys-exec=2, xa-jit-call=3, io=5
 package alien
 
@@ -14156,84 +14156,76 @@ func xaAirM4bRtDataScalars(acc any) any {
 	__th_7 := xaRtDataQ("rt_perm_lock", 0, __th_6)
 	__th_8 := xaRtDataQ("rt_perm_ptr", 0, __th_7)
 	__th_9 := xaRtDataQ("rt_perm_end", 0, __th_8)
-	__th_10 := xaRtDataQ("rt_perm_chunk_head", 0, __th_9)
-	__th_11 := xaRtDataQ("rt_lib_lifecycle_lock", 0, __th_10)
-	__th_12 := xaRtDataQ("rt_lib_init_state", 0, __th_11)
-	__th_13 := xaRtDataQ("rt_lib_tc_count", 0, __th_12)
-	__th_14 := xaRtDataQ("rt_lib_tc_key", 0, __th_13)
-	__th_15 := xaRtDataQ("rt_has_fsgsbase", 0, __th_14)
-	__th_16 := xaAirM4bDataZ("rt_lib_init_errbuf", 256, __th_15)
-	__th_17 := xaAirM4bDataZ("rt_pal_futex_table", 8192, __th_16)
-	__th_18 := xaRtDataQ("rt_sym_lock", 0, __th_17)
-	__th_19 := xaRtDataQ("rt_hash_seed", 0, __th_18)
-	__th_20 := xaRtDataQ("rt_semi_size", 33554432, __th_19)
-	__th_21 := xaRtDataQ("rt_multicore_active", 0, __th_20)
-	__th_22 := xaRtDataQ("rt_weak_swept", 0, __th_21)
-	__th_23 := xaRtDataQ("rt_node_id", 0, __th_22)
-	__th_24 := xaRtDataQ("rt_next_local_id", 2, __th_23)
-	__th_25 := xaRtDataQ("rt_actor_lock", 0, __th_24)
-	__th_26 := xaRtDataQ("rt_mon_fl_lock", 0, __th_25)
-	__th_27 := xaRtDataQ("rt_mon_freelist", 0, __th_26)
-	__th_28 := xaRtDataQ("rt_msg_slab_lock", 0, __th_27)
-	__th_29 := xaRtDataQ("rt_msg_slab_head", 0, __th_28)
-	__th_30 := xaRtDataQ("rt_msg_slab_cnt", 0, __th_29)
-	__th_31 := xaRtDataQ("rt_xf_blk_lock", 0, __th_30)
-	__th_32 := xaAirM4bDataZ("rt_xf_blk_head", 40, __th_31)
-	__th_33 := xaAirM4bDataZ("rt_xf_blk_cnt", 40, __th_32)
-	__th_34 := xaRtDataQ("rt_dead_thr_lock", 0, __th_33)
-	__th_35 := xaRtDataQ("rt_dead_thr_head", 0, __th_34)
-	__th_36 := xaRtDataQ("rt_pool_lock", 0, __th_35)
-	__th_37 := xaRtDataQ("rt_pool_inited", 0, __th_36)
-	__th_38 := xaRtDataQ("rt_pool_nworkers", 0, __th_37)
-	__th_39 := xaRtDataQ("rt_pool_wake_seq", 0, __th_38)
-	__th_40 := xaRtDataQ("rt_pool_l0_lock", 0, __th_39)
-	__th_41 := xaRtDataQ("rt_pool_l0_job", 0, __th_40)
-	__th_42 := xaRtDataQ("rt_pool_l0_gen", 0, __th_41)
-	__th_43 := xaRtDataQ("rt_pool_l0_done", 0, __th_42)
-	__th_44 := xaRtDataQ("rt_pool_l0_scratch", 0, __th_43)
-	__th_45 := xaRtDataQ("rt_pool_l1_lock", 0, __th_44)
-	__th_46 := xaRtDataQ("rt_pool_l1_job", 0, __th_45)
-	__th_47 := xaRtDataQ("rt_pool_l1_done", 0, __th_46)
-	__th_48 := xaRtDataQ("rt_pool_l1_helpers", 0, __th_47)
-	__th_49 := xaRtDataQ("rt_pool_fut_lock", 0, __th_48)
-	__th_50 := xaRtDataQ("rt_pool_fut_ring", 0, __th_49)
-	__th_51 := xaRtDataQ("rt_pool_fut_head", 0, __th_50)
-	__th_52 := xaRtDataQ("rt_pool_fut_tail", 0, __th_51)
-	__th_53 := xaRtDataQ("rt_peer_lock", 0, __th_52)
-	__th_54 := xaRtDataQ("rt_listen_fd", -1, __th_53)
-	__th_55 := xaRtDataQ("rt_listen_port", 0, __th_54)
-	__th_56 := xaRtDataQ("rt_tcp_conn_cnt", 0, __th_55)
-	__th_57 := xaRtDataQ("rt_remote_pend", 0, __th_56)
-	__th_58 := xaRtDataQ("rt_cpend_next", 0, __th_57)
-	__th_59 := xaRtDataQ("rt_hs_next", 0, __th_58)
-	__th_60 := xaRtDataQ("rt_ux_fd_lock", 0, __th_59)
-	__th_61 := xaRtDataQ("rt_ux_fd_generation", 0, __th_60)
-	__th_62 := xaRtDataQ("rt_shm_generation", 0, __th_61)
-	__th_63 := xaRtDataQ("rt_proc_lock", 0, __th_62)
-	__th_64 := xaRtDataQ("rt_proc_generation", 0, __th_63)
-	__th_65 := xaRtDataQ("rt_rl_stdin_poison", 0, __th_64)
-	__th_66 := xaRtDataQ("rt_opt_sbworker", 0, __th_65)
-	__th_67 := xaRtDataQ("m4b_opt_call_cstr", 0, __th_66)
-	__th_68 := xaRtDataQ("m4b_opt_out_cstr", 0, __th_67)
-	__th_69 := xaRtDataQ("m4b_opt_outelf_cstr", 0, __th_68)
-	__th_70 := xaRtDataQ("m4b_opt_outelfhex_cstr", 0, __th_69)
-	__th_71 := xaRtDataQ("m4b_opt_jit_cstr", 0, __th_70)
-	__th_72 := xaRtDataQ("m4b_opt_bench", 0, __th_71)
-	__th_73 := xaRtDataQ("m4b_opt_gcstats", 0, __th_72)
-	__th_74 := xaRtDataQ("m4b_opt_raw", 0, __th_73)
-	__th_75 := xaRtDataQ("m4b_opt_fmtprog", 0, __th_74)
-	__th_76 := xaRtDataQ("m4b_opt_profile", 0, __th_75)
-	__th_77 := xaRtDataQ("m4b_opt_profjson", 0, __th_76)
-	__th_78 := xaRtDataQ("m4b_opt_compd", 0, __th_77)
-	__th_79 := xaRtDataQ("m4b_opt_rinit", 0, __th_78)
-	__th_80 := xaRtDataQ("m4b_opt_rstep", 0, __th_79)
-	__th_81 := xaRtDataQ("m4b_opt_rreply", 0, __th_80)
-	__th_82 := xaRtDataQ("m4b_opt_tsep", 0, __th_81)
-	__th_83 := xaRtDataQ("m4b_opt_sfile", 0, __th_82)
-	__th_84 := xaRtDataQ("rt_has_avx2_fma", 0, __th_83)
-	__th_85 := xaRtDataQ("rt_has_sha_ni", 0, __th_84)
-	__th_86 := xaRtDataQ("rt_nur_rsv_base", 0, __th_85)
-	return xaRtDataQ("rt_nur_rsv_end", 0, __th_86)
+	__th_10 := xaRtDataQ("rt_sym_lock", 0, __th_9)
+	__th_11 := xaRtDataQ("rt_hash_seed", 0, __th_10)
+	__th_12 := xaRtDataQ("rt_semi_size", 33554432, __th_11)
+	__th_13 := xaRtDataQ("rt_multicore_active", 0, __th_12)
+	__th_14 := xaRtDataQ("rt_weak_swept", 0, __th_13)
+	__th_15 := xaRtDataQ("rt_node_id", 0, __th_14)
+	__th_16 := xaRtDataQ("rt_next_local_id", 2, __th_15)
+	__th_17 := xaRtDataQ("rt_actor_lock", 0, __th_16)
+	__th_18 := xaRtDataQ("rt_mon_fl_lock", 0, __th_17)
+	__th_19 := xaRtDataQ("rt_mon_freelist", 0, __th_18)
+	__th_20 := xaRtDataQ("rt_msg_slab_lock", 0, __th_19)
+	__th_21 := xaRtDataQ("rt_msg_slab_head", 0, __th_20)
+	__th_22 := xaRtDataQ("rt_msg_slab_cnt", 0, __th_21)
+	__th_23 := xaRtDataQ("rt_xf_blk_lock", 0, __th_22)
+	__th_24 := xaAirM4bDataZ("rt_xf_blk_head", 40, __th_23)
+	__th_25 := xaAirM4bDataZ("rt_xf_blk_cnt", 40, __th_24)
+	__th_26 := xaRtDataQ("rt_dead_thr_lock", 0, __th_25)
+	__th_27 := xaRtDataQ("rt_dead_thr_head", 0, __th_26)
+	__th_28 := xaRtDataQ("rt_pool_lock", 0, __th_27)
+	__th_29 := xaRtDataQ("rt_pool_inited", 0, __th_28)
+	__th_30 := xaRtDataQ("rt_pool_nworkers", 0, __th_29)
+	__th_31 := xaRtDataQ("rt_pool_wake_seq", 0, __th_30)
+	__th_32 := xaRtDataQ("rt_pool_l0_lock", 0, __th_31)
+	__th_33 := xaRtDataQ("rt_pool_l0_job", 0, __th_32)
+	__th_34 := xaRtDataQ("rt_pool_l0_gen", 0, __th_33)
+	__th_35 := xaRtDataQ("rt_pool_l0_done", 0, __th_34)
+	__th_36 := xaRtDataQ("rt_pool_l0_scratch", 0, __th_35)
+	__th_37 := xaRtDataQ("rt_pool_l1_lock", 0, __th_36)
+	__th_38 := xaRtDataQ("rt_pool_l1_job", 0, __th_37)
+	__th_39 := xaRtDataQ("rt_pool_l1_done", 0, __th_38)
+	__th_40 := xaRtDataQ("rt_pool_l1_helpers", 0, __th_39)
+	__th_41 := xaRtDataQ("rt_pool_fut_lock", 0, __th_40)
+	__th_42 := xaRtDataQ("rt_pool_fut_ring", 0, __th_41)
+	__th_43 := xaRtDataQ("rt_pool_fut_head", 0, __th_42)
+	__th_44 := xaRtDataQ("rt_pool_fut_tail", 0, __th_43)
+	__th_45 := xaRtDataQ("rt_peer_lock", 0, __th_44)
+	__th_46 := xaRtDataQ("rt_listen_fd", -1, __th_45)
+	__th_47 := xaRtDataQ("rt_listen_port", 0, __th_46)
+	__th_48 := xaRtDataQ("rt_tcp_conn_cnt", 0, __th_47)
+	__th_49 := xaRtDataQ("rt_remote_pend", 0, __th_48)
+	__th_50 := xaRtDataQ("rt_cpend_next", 0, __th_49)
+	__th_51 := xaRtDataQ("rt_hs_next", 0, __th_50)
+	__th_52 := xaRtDataQ("rt_ux_fd_lock", 0, __th_51)
+	__th_53 := xaRtDataQ("rt_ux_fd_generation", 0, __th_52)
+	__th_54 := xaRtDataQ("rt_shm_generation", 0, __th_53)
+	__th_55 := xaRtDataQ("rt_proc_lock", 0, __th_54)
+	__th_56 := xaRtDataQ("rt_proc_generation", 0, __th_55)
+	__th_57 := xaRtDataQ("rt_rl_stdin_poison", 0, __th_56)
+	__th_58 := xaRtDataQ("rt_opt_sbworker", 0, __th_57)
+	__th_59 := xaRtDataQ("m4b_opt_call_cstr", 0, __th_58)
+	__th_60 := xaRtDataQ("m4b_opt_out_cstr", 0, __th_59)
+	__th_61 := xaRtDataQ("m4b_opt_outelf_cstr", 0, __th_60)
+	__th_62 := xaRtDataQ("m4b_opt_outelfhex_cstr", 0, __th_61)
+	__th_63 := xaRtDataQ("m4b_opt_jit_cstr", 0, __th_62)
+	__th_64 := xaRtDataQ("m4b_opt_bench", 0, __th_63)
+	__th_65 := xaRtDataQ("m4b_opt_gcstats", 0, __th_64)
+	__th_66 := xaRtDataQ("m4b_opt_raw", 0, __th_65)
+	__th_67 := xaRtDataQ("m4b_opt_fmtprog", 0, __th_66)
+	__th_68 := xaRtDataQ("m4b_opt_profile", 0, __th_67)
+	__th_69 := xaRtDataQ("m4b_opt_profjson", 0, __th_68)
+	__th_70 := xaRtDataQ("m4b_opt_compd", 0, __th_69)
+	__th_71 := xaRtDataQ("m4b_opt_rinit", 0, __th_70)
+	__th_72 := xaRtDataQ("m4b_opt_rstep", 0, __th_71)
+	__th_73 := xaRtDataQ("m4b_opt_rreply", 0, __th_72)
+	__th_74 := xaRtDataQ("m4b_opt_tsep", 0, __th_73)
+	__th_75 := xaRtDataQ("m4b_opt_sfile", 0, __th_74)
+	__th_76 := xaRtDataQ("rt_has_avx2_fma", 0, __th_75)
+	__th_77 := xaRtDataQ("rt_has_sha_ni", 0, __th_76)
+	__th_78 := xaRtDataQ("rt_nur_rsv_base", 0, __th_77)
+	return xaRtDataQ("rt_nur_rsv_end", 0, __th_78)
 }
 
 // Emit CLI flag C-strings and tagged runtime error/bench/GC-stats messages for M4b.
@@ -14407,6 +14399,30 @@ func xaAirM4bRtDataOpts(bcloRefs any, jitSyms any) any {
 	__th_4 := xaAirM4bDataBclos(bcloRefs, xaAirRtBcloTable(), __th_3)
 	__th_5 := xaAirM4bRtSymtabOnto(jitSyms, __th_4)
 	return reverse(__th_5)
+}
+
+// Emit the PAL-only `.data` globals (tracked perm slabs, --lib lifecycle and library-thread state, pool worker
+// handle table, init error buffer) appended only to relocatable x86-64-linux objects: static zero-libc ELF binaries
+// never reference them, and the 8 KiB Darwin futex table is never needed on Linux.
+func xaAirM4bRtDataPal() any {
+	return reverse(
+		func() any {
+			__th_1 := xaAsm(nil, align8())
+			__th_2 := xaRtDataQ("rt_perm_chunk_head", 0, __th_1)
+			__th_3 := xaRtDataQ("rt_lib_lifecycle_lock", 0, __th_2)
+			__th_4 := xaRtDataQ("rt_lib_init_state", 0, __th_3)
+			__th_5 := xaRtDataQ("rt_lib_init_owner", 0, __th_4)
+			__th_6 := xaRtDataQ("rt_lib_tc_count", 0, __th_5)
+			__th_7 := xaRtDataQ("rt_lib_tc_key", 0, __th_6)
+			__th_8 := xaRtDataQ("rt_lib_thr_live", 0, __th_7)
+			__th_9 := xaRtDataQ("rt_lib_stopping", 0, __th_8)
+			__th_10 := xaRtDataQ("rt_pool_stop", 0, __th_9)
+			__th_11 := xaRtDataQ("rt_lib_orphan_msgs", 0, __th_10)
+			__th_12 := xaRtDataQ("rt_has_fsgsbase", 0, __th_11)
+			__th_13 := xaAirM4bDataZ("rt_lib_pool_thr", 128, __th_12)
+			return xaAirM4bDataZ("rt_lib_init_errbuf", 256, __th_13)
+		}(),
+	)
 }
 
 // Emit the M4b `_start` entry: pre-scan GC/worker flags, mmap TC+nursery, detect CPU features, run init, dispatch `xa-cli-main` or `--call`.
@@ -15689,6 +15705,29 @@ func xaAirM4bTrampCloIr(acc any) any {
 
 // Emit M4b structured unwind and error-trapping trampolines: `rt_catch_barrier`, `rt_unwind_return`, and `rt_b_xa_try`.
 func xaAirM4bTrampTryUnwindIr(acc any) any {
+	return xaAirM4bTrampTryUnwindIrOpts(acc, nil)
+}
+
+// Argument-order adapter of xa-air-m4b-tramp-try-unwind-ir-opts for `->>` pipelines.
+func xaAirM4bTrampTryUnwindIrOptsAcc(ffiP any, acc any) any {
+	return xaAirM4bTrampTryUnwindIrOpts(acc, ffiP)
+}
+
+// Emit the M4b unwind and try trampolines. ffi-p (relocatable objects with C FFI or --lib) also saves TC[70064]
+// (ffi-cleanup-top) at try entry and, when the try catches a trap, unwinds the c-str buffers marshaled inside the
+// thunk back to that saved top (static builds never marshal C strings and keep the plain trampoline).
+func xaAirM4bTrampTryUnwindIrOpts(acc any, ffiP any) any {
+	__th_1 := acc
+	__th_2 := xaAirM4bTrampTryIrA(__th_1)
+	__th_3 := xaAirM4bTrampTryFfiSave(ffiP, __th_2)
+	__th_4 := xaAirM4bTrampTryIrB(__th_3)
+	__th_5 := xaAirM4bTrampTryFfiUnwind(ffiP, __th_4)
+	return xaAirM4bTrampTryIrC(__th_5)
+}
+
+// Try trampoline segment A: rt_catch_barrier, rt_bad_ret, rt_unwind_return, and rt_b_xa_try entry through the
+// TC state saves into its frame.
+func xaAirM4bTrampTryIrA(acc any) any {
 	return xaAsm(
 		acc,
 		label("rt_catch_barrier"),
@@ -15829,6 +15868,23 @@ func xaAirM4bTrampTryUnwindIr(acc any) any {
 		movMr(5, -208, 8),
 		movRgs(8, 69688),
 		movMr(5, -216, 8),
+	)
+}
+
+// Save TC[70064] (ffi-cleanup-top) into the free try-frame slot [rbp-224] when ffi-p.
+func xaAirM4bTrampTryFfiSave(ffiP any, acc any) any {
+	if alTruthy(ffiP) {
+		return xaAsm(acc, movRgs(8, 70064), movMr(5, -224, 8))
+	} else {
+		return acc
+	}
+}
+
+// Try trampoline segment B: catch barrier and handler install, thunk call, normal-return restore, and the
+// rt_try_catch TC restore.
+func xaAirM4bTrampTryIrB(acc any) any {
+	return xaAsm(
+		acc,
 		call("rt_catch_barrier"),
 		movGsr(344, 5),
 		movGsr(352, 4),
@@ -15961,6 +16017,30 @@ func xaAirM4bTrampTryUnwindIr(acc any) any {
 		movGsr(69688, 8),
 		movRi(8, 0),
 		movGsr(200, 8),
+	)
+}
+
+// On a caught trap, unwind the c-str cleanup list back to the top saved at try entry when ffi-p.
+func xaAirM4bTrampTryFfiUnwind(ffiP any, acc any) any {
+	if alTruthy(ffiP) {
+		return xaAsm(
+			acc,
+			movRgs(0, 70064),
+			movRm(7, 5, -224),
+			cmpRr(0, 7),
+			jcc("e", ".Lm4b_try_noffi"),
+			call("rt_ffi_cleanup_unwind"),
+			label(".Lm4b_try_noffi"),
+		)
+	} else {
+		return acc
+	}
+}
+
+// Try trampoline segment C: arena unwind, result vector build, epilogue, and the error entry stubs.
+func xaAirM4bTrampTryIrC(acc any) any {
+	return xaAsm(
+		acc,
 		movRgs(0, 65496),
 		movRm(1, 5, -136),
 		cmpRr(0, 1),
@@ -19644,6 +19724,7 @@ func xaAirPrepCmodMt(forms any, capsStr any, shk any, o2 any, contracts any, tcM
 }
 
 // Build the extra runtime root list required by --out-obj (--lib lifecycle, FFI marshalers, PAL, and main init).
+// BigInt literals (xa_init_program decodes them with rt_cstr_to_num) add that root in xa-obj-rt-roots-for.
 func xaObjRtExtraRoots(libP any, hasFfiP any, bcloFlbls any) any {
 	base := []any{
 		"rt_gc_run",
@@ -19708,6 +19789,127 @@ func xaObjRtExtraRoots(libP any, hasFfiP any, bcloFlbls any) any {
 		}
 	}()
 	return xaAppendFast(bcloFlbls, xaAppendFast(modeRoots, xaAppendFast(ffiRoots, base)))
+}
+
+// Extend the --out-obj runtime roots with rt_cstr_to_num whenever cmod interned BigInt literals.
+func xaObjRtRootsFor(cmod any, libP any, hasFfiP any, bcloFlbls any) any {
+	roots := xaObjRtExtraRoots(libP, hasFfiP, bcloFlbls)
+	if (xaCmodXcmbigord(cmod) == nil) {
+		return roots
+	} else {
+		return alCons("rt_cstr_to_num", roots)
+	}
+}
+
+// Build the set of legitimate external symbols of a relocatable object: every libc/libSystem symbol the runtime
+// imports (PAL call-ext targets) plus the user's extern-c C symbols.
+func xaObjAllowedExts(exts any) any {
+	m0 := xaObjStrSetLoop(xaAirRtPalImportNames(), map[any]any{})
+	return xaObjStrSetLoop(xaObjExternCSyms(exts, nil), m0)
+}
+
+// Insert every string of xs into map m as a key mapped to t.
+func xaObjStrSetLoop(xs any, m any) any {
+	if (xs == nil) {
+		return m
+	} else {
+		return xaObjStrSetLoop(alTail(xs), alPut(m, alHead(xs), true))
+	}
+}
+
+// Collect the C symbols of extern-c declarations.
+func xaObjExternCSyms(exts any, acc any) any {
+	if (exts == nil) {
+		return reverse(acc)
+	} else {
+		return xaObjExternCSyms(alTail(exts), alCons(xaFfiExtCSym(alHead(exts)), acc))
+	}
+}
+
+// Fail closed at compile time when an undefined reference is not a runtime import or user extern-c symbol: a
+// missing internal rt_*/xa_* routine or label must never become an undefined import resolved by the host link.
+func xaObjCheckExts(extSyms any, allowed any) any {
+	if (extSyms == nil) {
+		return true
+	} else if alHas(allowed, alHead(extSyms)) {
+		return xaObjCheckExts(alTail(extSyms), allowed)
+	} else {
+		panic(alCat("xa-compile-air-obj: unresolved internal symbol ", alCat(alStr(alHead(extSyms)), " (not a runtime libc import or extern-c symbol)")))
+	}
+}
+
+// Reject extern-c C symbols that name a label defined inside the object: the call would bind to the internal
+// routine with the C ABI instead of the foreign function.
+func xaObjCheckExternCollisions(exts any, defM any) any {
+	if (exts == nil) {
+		return true
+	} else if alHas(defM, xaFfiExtCSym(alHead(exts))) {
+		panic(alCat("FFI error: extern-c symbol ", alCat(xaFfiExtCSym(alHead(exts)), " collides with an internal symbol of the compiled object")))
+	} else {
+		return xaObjCheckExternCollisions(alTail(exts), defM)
+	}
+}
+
+// Fail closed when an exported global name (export-c or lifecycle/main symbol, the keys of watch) is defined twice
+// in a normalized x86-64 IR stream: an export colliding with an internal label would otherwise silently resolve to
+// whichever definition the assembler saw last. Returns the updated seen map.
+func xaObjX64CheckDupLabels(insts any, watch any, seen any) any {
+	if (insts == nil) {
+		return seen
+	} else {
+		ins := alHead(insts)
+		if (pairp(ins) && (alHead(ins) == 0) && alHas(watch, nth(1, ins))) {
+			lbl := nth(1, ins)
+			if alHas(seen, lbl) {
+				panic(alCat("FFI error: exported symbol ", alCat(alStr(lbl), " collides with an internal symbol")))
+			} else {
+				return xaObjX64CheckDupLabels(alTail(insts), watch, alPut(seen, lbl, true))
+			}
+		} else {
+			return xaObjX64CheckDupLabels(alTail(insts), watch, seen)
+		}
+	}
+}
+
+// AArch64 twin of xa-obj-x64-check-dup-labels over `(lbl NAME)` code/data forms.
+func xaObjA64CheckDupLabels(forms any, watch any, seen any) any {
+	if (forms == nil) {
+		return seen
+	} else {
+		f := alHead(forms)
+		if (pairp(f) && alEq(alHead(f), alSym("lbl")) && alHas(watch, nth(1, f))) {
+			lbl := nth(1, f)
+			if alHas(seen, lbl) {
+				panic(alCat("FFI error: exported symbol ", alCat(alStr(lbl), " collides with an internal symbol")))
+			} else {
+				return xaObjA64CheckDupLabels(alTail(forms), watch, alPut(seen, lbl, true))
+			}
+		} else {
+			return xaObjA64CheckDupLabels(alTail(forms), watch, seen)
+		}
+	}
+}
+
+// Insert the car of every (label . offset) pair (relocated .bss buffers) into map m as a key mapped to t.
+func xaObjPairKeySet(pairs any, m any) any {
+	if (pairs == nil) {
+		return m
+	} else {
+		return xaObjPairKeySet(alTail(pairs), alPut(m, alHead(alHead(pairs)), true))
+	}
+}
+
+// Index every `(lbl NAME)` of an AArch64 code/data form list into map m.
+func xaObjA64LabelSet(forms any, m any) any {
+	if (forms == nil) {
+		return m
+	} else {
+		f := alHead(forms)
+		return xaObjA64LabelSet(
+			alTail(forms),
+			func() any { if (pairp(f) && alEq(alHead(f), alSym("lbl"))) { return alPut(m, nth(1, f), true) }; return m }(),
+		)
+	}
 }
 
 // Resolve an export-c alien-fn symbol to its mangled AIR function label from fn-lbl-map.
@@ -19882,10 +20084,11 @@ func xaObjA64StripCloneLoop(ir any, acc any) any {
 	}
 }
 
-// Return AArch64 runtime trampolines without Linux _start (and with zero svc on Apple targets).
-func xaObjA64RtTramps(appleP any) any {
+// Return AArch64 runtime trampolines without Linux _start (and with zero svc on Apple targets); ffi-p selects the
+// try trampoline that also unwinds c-str FFI buffers when a try catches a trap.
+func xaObjA64RtTramps(appleP any, ffiP any) any {
 	core := func() any { if alTruthy(appleP) { return xaObjA64StripCloneLoop(xaBeA64TrampCoreIr(), nil) }; return xaBeA64TrampCoreIr() }()
-	return xaAppendFast(core, xaAppendFast(xaBeA64TrampTryIr(), xaBeA64TrampSbIr()))
+	return xaAppendFast(core, xaAppendFast(xaBeA64TrampTryIrOpts(ffiP), xaBeA64TrampSbIr()))
 }
 
 // Emit x86-64 relocatable ELF64 .o bytes from prepared cmod, user lmod, and target options.
@@ -19894,7 +20097,7 @@ func xaObjFinishX64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 	bcloRefs0 := xaAirRtCollectBcloRefs(lmod, cmod0)
 	bcloFlbls := xaBeA64CollectBcloFlbls(bcloRefs0, bcloTbl, nil)
 	hasFfi := ((!(exps == nil)) || (!(exts == nil)))
-	extraRoots := xaObjRtExtraRoots(libP, hasFfi, bcloFlbls)
+	extraRoots := xaObjRtRootsFor(cmod0, libP, hasFfi, bcloFlbls)
 	rtPr := xaAirRtShakenModAndLblMapOpts(tgtDesc, lmod, extraRoots, nil)
 	rtMod := alHead(rtPr)
 	rtLblMap := alTail(rtPr)
@@ -19916,7 +20119,7 @@ func xaObjFinishX64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 		func() any {
 			__th_1 := nil
 			__th_2 := xaAirM4bTrampCloIr(__th_1)
-			__th_3 := xaAirM4bTrampTryUnwindIr(__th_2)
+			__th_3 := xaAirM4bTrampTryUnwindIrOptsAcc(alOr(libP, func() any { return hasFfi }), __th_2)
 			__th_4 := xaAirM4bTrampParSbIr(__th_3)
 			return xaAirM4bTrampShaniIr(__th_4)
 		}(),
@@ -19928,24 +20131,32 @@ func xaObjFinishX64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 			entryIr,
 			expIr,
 			trampIr,
+			xaBeX64EmitPthreadStartTramp(),
 			xaObjFlattenIrsRev(rtIrs, nil),
 			xaObjFlattenIrsRev(uIrs, nil),
 			initIr,
 		},
 		nil,
 	)
-	rtSplit := xaRtBssSplit(xaAirM4bRtDataOpts(bcloRefs, nil), 0, 49)
+	rtSplit := xaRtBssSplit(xaAppendFast(xaAirM4bRtDataOpts(bcloRefs, nil), xaAirM4bRtDataPal()), 0, 49)
 	rtBssLabels := alTail(alTail(rtSplit))
 	udata := xaBuildUserData(modf)
 	ncode := xaNormInsts(codeAll)
 	ndata := xaNormInsts(xaAppendFast(alHead(rtSplit), udata))
+	watch := xaObjStrSetLoop(
+		func() any { if alTruthy(libP) { return xaFfiLifecycleNames(libPfx) }; return []any{"main"} }(),
+		xaObjStrSetLoop(xaObjExportCSyms(exps, nil), map[any]any{}),
+	)
+	_dup := xaObjX64CheckDupLabels(ndata, watch, xaObjX64CheckDupLabels(ncode, watch, map[any]any{}))
 	defM := func() any {
 		__th_1 := alPut(map[any]any{}, "xa_bss_base", true)
 		__th_2 := xaRtBssBindLabels(rtBssLabels, 0, __th_1)
 		__th_3 := xaObjX64CollectDefs(ncode, __th_2)
 		return xaObjX64CollectDefs(ndata, __th_3)
 	}()
+	_xcol := xaObjCheckExternCollisions(exts, defM)
 	extSyms := xaObjX64CollectExts(ncode, defM, map[any]any{}, nil)
+	_xchk := xaObjCheckExts(extSyms, xaObjAllowedExts(exts))
 	expCsyms := xaObjExportCSyms(exps, nil)
 	gdefs := func() any { if alTruthy(libP) { return xaAppendFast(xaFfiLifecycleNames(libPfx), expCsyms) }; return alCons("main", expCsyms) }()
 	__th_1 := []any{
@@ -19964,7 +20175,7 @@ func xaObjFinishA64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 	bcloRefs0 := xaAirRtCollectBcloRefs(lmod, cmod0)
 	bcloFlbls := xaBeA64CollectBcloFlbls(bcloRefs0, bcloTbl, nil)
 	hasFfi := ((!(exps == nil)) || (!(exts == nil)))
-	extraRoots := xaObjRtExtraRoots(libP, hasFfi, bcloFlbls)
+	extraRoots := xaObjRtRootsFor(cmod0, libP, hasFfi, bcloFlbls)
 	rtPr := xaAirRtShakenModAndLblMapOpts(tgtDesc, lmod, extraRoots, nil)
 	rtMod := alHead(rtPr)
 	rtLblMap := alTail(rtPr)
@@ -19983,7 +20194,7 @@ func xaObjFinishA64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 	modf := alHead(ipr)
 	initIr := alTail(ipr)
 	bcloRefs := xaBeA64MergeBclos(bcloRefs1, xaAirRtCollectBcloRefs(nil, modf))
-	trampIr := xaObjA64RtTramps(appleP)
+	trampIr := xaObjA64RtTramps(appleP, alOr(libP, func() any { return hasFfi }))
 	expIr := xaObjA64EmitTramps(exps, libPfx, tgtDesc, fnLblMap, nil)
 	entryIr := func() any {
 		if alTruthy(libP) {
@@ -19999,6 +20210,7 @@ func xaObjFinishA64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 			entryIr,
 			expIr,
 			trampIr,
+			func() any { if alTruthy(appleP) { return nil }; return xaBeA64EmitPthreadStartTramp() }(),
 			xaObjFlattenIrsRev(rtIrs, nil),
 			xaObjFlattenIrsRev(uIrs, nil),
 			initIr,
@@ -20006,10 +20218,23 @@ func xaObjFinishA64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 		nil,
 	)
 	udata := xaBeA64X86dataToA64Loop(xaBuildUserData(modf), nil)
-	rtSplit := xaRtBssSplit(xaBeA64RtDataForOpts(bcloRefs, nil), alSym("lbl"), alSym("zeros"))
+	rtSplit := xaRtBssSplit(
+		xaAppendFast(xaBeA64RtDataForOpts(bcloRefs, nil), xaBeA64RtDataPal(appleP)),
+		alSym("lbl"),
+		alSym("zeros"),
+	)
 	dataAll := xaAppendFast(alHead(rtSplit), udata)
 	expCsyms := xaObjExportCSyms(exps, nil)
 	gdefs := func() any { if alTruthy(libP) { return xaAppendFast(xaFfiLifecycleNames(libPfx), expCsyms) }; return alCons("main", expCsyms) }()
+	watch := xaObjStrSetLoop(gdefs, map[any]any{})
+	_dup := xaObjA64CheckDupLabels(dataAll, watch, xaObjA64CheckDupLabels(codeAll, watch, map[any]any{}))
+	_xcol := xaObjCheckExternCollisions(
+		exts,
+		xaObjA64LabelSet(
+			dataAll,
+			xaObjA64LabelSet(codeAll, xaObjPairKeySet(alTail(alTail(rtSplit)), map[any]any{})),
+		),
+	)
 	opts := []any{
 		alCons(alSym("lib-p"), libP),
 		alCons(alSym("lib-pfx"), func() any { if stringp(libPfx) { return libPfx }; return "" }()),
@@ -20018,6 +20243,7 @@ func xaObjFinishA64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 		alCons(alSym("bss-lbls"), alTail(alTail(rtSplit))),
 	}
 	bundle := xaBeA64EmitObjBundle(codeAll, dataAll, alHead(alTail(rtSplit)), gdefs, nil, tgtDesc, opts)
+	_xchk := xaObjCheckExts(xaObjBExts(bundle), xaObjAllowedExts(exts))
 	if alTruthy(appleP) {
 		return xaObjMachoEmit(bundle)
 	} else {
