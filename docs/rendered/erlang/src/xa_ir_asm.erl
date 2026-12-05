@@ -7921,7 +7921,7 @@ xa_enc_mov_r15i64_raw(Off, Imm, Acc) ->
     _Th2 = al_cons(xa_pk3_u32(73, 199, 135, O32), _Th1),
     al_cons(xa_pk_u32(I32), _Th2).
 
-%% Return exact encoded byte length of an IR instruction, honoring tc-r15 sizing for ops 70/71/150.
+%% Return exact encoded byte length of an IR instruction, honoring tc-r15 sizing for ops 70/71/150 and Win64 probe op 180.
 xa_inst_size_opts(Ins, Pos, TcR15P) ->
     case al_truthy(TcR15P) of
         true ->
@@ -7930,7 +7930,7 @@ xa_inst_size_opts(Ins, Pos, TcR15P) ->
                 true -> 7;
                 false -> case (Op =:= 150) of
                     true -> 11;
-                    false -> case (Op =:= 179) of
+                    false -> case (Op =:= 180) of
                         true -> 8;
                         false -> xa_inst_size(Ins, Pos)
                     end
@@ -7952,7 +7952,7 @@ xa_enc_inst_raw_opts(Ins, Vaddr, Lbls, Acc, TcR15P, Win64P) ->
                     true -> xa_enc_r15op_raw(137, al_nth(2, Ins), al_nth(1, Ins), Acc);
                     false -> case (al_truthy(TcR15P) andalso (Op =:= 150)) of
                         true -> xa_enc_mov_r15i64_raw(al_nth(1, Ins), al_nth(2, Ins), Acc);
-                        false -> case (al_truthy(Win64P) andalso (Op =:= 179)) of
+                        false -> case (al_truthy(Win64P) andalso (Op =:= 180)) of
                             true -> [xa_pk_u32(xa_chk_i32(al_nth(1, Ins), "win64-probe")) | al_cons(xa_pk4(72, 133, 164, 36), Acc)];
                             false -> xa_enc_inst_raw(Ins, Vaddr, Lbls, Acc)
                         end
@@ -8468,7 +8468,7 @@ xa_obj_x64_collect_unwind(Insts, Pos, TcR15P, Fn, Start, Mode, Pro, Ops, Nk, Acc
                                                 Nk,
                                                 Acc
                                             );
-                                            false -> case (Op =:= 179) of
+                                            false -> case (Op =:= 180) of
                                                 true -> xa_obj_x64_collect_unwind(al_cdr(Insts), Npos, TcR15P, Fn, Start, nofp, Pro, Ops, Nk, Acc);
                                                 false -> case ((Op =:= 1) andalso (al_nth(1, Ins) =:= 5) andalso (al_nth(2, Ins) =:= 4)) of
                                                     true -> xa_obj_x64_collect_unwind(
@@ -8549,15 +8549,15 @@ xa_obj_x64_collect_unwind(Insts, Pos, TcR15P, Fn, Start, Mode, Pro, Ops, Nk, Acc
             end
     end.
 
-%% Emit Win64 page probes (op 179 = test [rsp+d], rsp) for every 4 KiB page from rsp-4096 down to rsp-n.
+%% Emit Win64 page probes (op 180 = test [rsp+d], rsp) for every 4 KiB page from rsp-4096 down to rsp-n.
 xa_obj_x64_win64_probes(K, N, Acc) ->
     case (K > N) of
         true ->
             case ((N band 4095) =:= 0) of
                 true -> Acc;
-                false -> al_cons([179, al_wrap((0 - N))], Acc)
+                false -> al_cons([180, al_wrap((0 - N))], Acc)
             end;
-        false -> xa_obj_x64_win64_probes(al_wrap((K + 4096)), N, al_cons([179, al_wrap((0 - K))], Acc))
+        false -> xa_obj_x64_win64_probes(al_wrap((K + 4096)), N, al_cons([180, al_wrap((0 - K))], Acc))
     end.
 
 %% Precede each Win64 `sub rsp, N` with N >= 4096 by page probes (the __chkstk rule) so a large frame can never

@@ -1364,9 +1364,11 @@ def xa_air_rt_w2p_lock_codec_routines():
                         [sym("ne"), sym("i64"), [sym("tc-load"), sym("nursery-end")]],
                         [sym("os"), sym("i64"), [sym("tc-load"), sym("old-start")]],
                         [sym("oe"), sym("i64"), [sym("tc-load"), sym("old-end")]],
+                        [sym("sb_mc"), sym("i64"), [sym("tc-load"), sym("sandbox")]],
                         [sym("need_gc"), sym("i64"), 0],
                         [sym("bkt"), sym("i64"), 0]
                     ],
+                    [sym("if"), [sym("=="), sym("sb_mc"), 3], [sym("tc-store"), sym("sandbox"), 0]],
                     [
                         sym("while"),
                         [sym("<"), sym("bkt"), 16384],
@@ -1562,7 +1564,8 @@ def xa_air_rt_w2p_lock_codec_routines():
                         sym("if"),
                         [sym("!="), [sym("or"), [sym("call"), "rt_w2s_freeze_chain_roots"], sym("need_gc")], 0],
                         [sym("progn"), [sym("tc-store"), sym("is-major"), 1], [sym("call-void"), "rt_gc_entry"]]
-                    ]
+                    ],
+                    [sym("if"), [sym("=="), sym("sb_mc"), 3], [sym("tc-store"), sym("sandbox"), 3]]
                 ]
             ]
         ],
