@@ -658,28 +658,28 @@ function acr_session__chanCtrlOwnerDead(worker, reason, sent) {
 }
 
 /**
- * After the consumer dies, immediately answer further sends with SessionClosed
- * and exit once the producer closes or terminates.
+ * After the consumer dies or close completes, keep answering further sends and closes
+ * immediately with SessionClosed and exit once the producer terminates.
  */
 // local
 /** @param {Pid<AcrSession__ChanReply>} owner @param {string} reason @caps !actors @returns {boolean} */
-function acr_session__chanCtrlDead(owner, reason) {
+function acr_session__chanCtrlClosed(owner, reason) {
   const __xar_msg = recv(); // recv-match
   if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrSession__ChanSendReq")) {
     const reply = __xar_msg.reply;
     send(reply, AcrSession__ChanAck(self(), acr_session__makeSessionclosed(reason)));
-    return acr_session__chanCtrlDead(owner, reason);
+    return acr_session__chanCtrlClosed(owner, reason);
   }
   if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrSession__ChanCloseReq")) {
     const reply = __xar_msg.reply;
     send(reply, AcrSession__ChanAck(self(), acr_session__makeSessionclosed(reason)));
-    return true;
+    return acr_session__chanCtrlClosed(owner, reason);
   }
   if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrSession__ChanCredit")) {
-    return acr_session__chanCtrlDead(owner, reason);
+    return acr_session__chanCtrlClosed(owner, reason);
   }
   if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrSession__ChanDrained")) {
-    return acr_session__chanCtrlDead(owner, reason);
+    return acr_session__chanCtrlClosed(owner, reason);
   }
   if ((isPair(__xar_msg) && (head(__xar_msg) === sym("down")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (tail(tail(tail(__xar_msg))) === null))))) {
     const from = head(tail(__xar_msg));
@@ -716,10 +716,11 @@ function acr_session__chanCtrlJoining(owner, worker, drained) {
     if (al_equal(from, worker)) {
       if ((al_truthy(drained) && al_eq(reason, sym("normal")))) {
         send(owner, AcrSession__ChanAck(self(), true));
+        return acr_session__chanCtrlClosed(owner, sym("closed"));
       } else {
         send(owner, AcrSession__ChanAck(self(), acr_session__makeSessionclosed(reason)));
+        return acr_session__chanCtrlClosed(owner, reason);
       }
-      return true;
     }
   }
   if ((isPair(__xar_msg) && (head(__xar_msg) === sym("down")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (tail(tail(tail(__xar_msg))) === null))))) {
@@ -767,15 +768,10 @@ function acr_session__chanCtrlRecv(owner, worker, credits, pendingSend, waitingC
     const from = head(tail(__xar_msg));
     const reason = head(tail(tail(__xar_msg)));
     if (al_equal(from, worker)) {
-      if (al_truthy(waitingClose)) {
+      if ((al_truthy(waitingClose) || al_truthy(acr_session__pendingSendP(pendingSend)))) {
         send(owner, AcrSession__ChanAck(self(), acr_session__makeSessionclosed(reason)));
-        return true;
-      } else if (al_truthy(acr_session__pendingSendP(pendingSend))) {
-        send(owner, AcrSession__ChanAck(self(), acr_session__makeSessionclosed(reason)));
-        return acr_session__chanCtrlDead(owner, reason);
-      } else {
-        return acr_session__chanCtrlDead(owner, reason);
       }
+      return acr_session__chanCtrlClosed(owner, reason);
     }
   }
   if ((isPair(__xar_msg) && (head(__xar_msg) === sym("down")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (tail(tail(tail(__xar_msg))) === null))))) {
@@ -869,7 +865,7 @@ function acr_session__boundedChanNew(capacity, consume) {
 
 /**
  * Atomically enqueue an item through the coordinator, blocking only when no credit is available.
- * Repeated sends after SessionClosed return SessionClosed immediately without blocking.
+ * Repeated sends after SessionClosed or after close return SessionClosed immediately without blocking.
  */
 /** @template A @param {AcrSession__BoundedChan<A>} ch @param {A} value @caps !actors @returns {(boolean | AcrSession__SessionClosed)} */
 function acr_session__boundedChanSend(ch, value) {
@@ -957,8 +953,9 @@ function acr_session__boundedChanRecv(receiver) {
 }
 
 /**
- * Atomically send credited EOF through the coordinator and join the consumer. Closing after
- * SessionClosed returns SessionClosed immediately without blocking and cleans up the coordinator.
+ * Atomically send credited EOF through the coordinator and join the consumer. Repeated closes
+ * or sends after close or SessionClosed return SessionClosed immediately without blocking;
+ * the coordinator exits automatically once the owner terminates.
  */
 /** @template A @param {AcrSession__BoundedChan<A>} ch @caps !actors @returns {(boolean | AcrSession__SessionClosed)} */
 function acr_session__boundedChanClose(ch) {
@@ -973,7 +970,6 @@ function acr_session__boundedChanClose(ch) {
       const from = __xar_msg.from;
       const res = __xar_msg.result;
       if (al_equal(from, ctrl)) {
-        acr_session__awaitDown(ctrl);
         return res;
       }
     }

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 178 fns, 9 structs | 94 effectful]
+// [Alien pure view (ts) | 180 fns, 9 structs | 96 effectful]
 // effects: spawn=7
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -114,11 +114,14 @@ export namespace acr_http {
    * caller's mailbox the moment it hands that connection's TLSConnection to a stream writer actor.
    * From then on the caller's own copy of the TLS state is stale: encrypting with it would reuse an
    * AEAD sequence number, so https-conn-serve-loop checks for this marker before writing a response.
+   * TlsStreamGone is the self-addressed stand-in for the stream writer's one down notice (the writer is monitored
+   * once, at stream start), left by whichever stream wait consumed that notice.
    */
-  export type TlsStreamAns = { tag: "TlsStreamWriteRes"; from: Pid<TlsStreamCmd>; ok: boolean } | { tag: "TlsStreamFinishRes"; from: Pid<TlsStreamCmd>; ok: boolean; conn: tls.Tlsconnection | null } | { tag: "TlsStreamTaken"; writer: Pid<TlsStreamCmd> };
+  export type TlsStreamAns = { tag: "TlsStreamWriteRes"; from: Pid<TlsStreamCmd>; ok: boolean } | { tag: "TlsStreamFinishRes"; from: Pid<TlsStreamCmd>; ok: boolean; conn: tls.Tlsconnection | null } | { tag: "TlsStreamTaken"; writer: Pid<TlsStreamCmd> } | { tag: "TlsStreamGone"; writer: Pid<TlsStreamCmd> };
   export function TlsStreamWriteRes(from: Pid<TlsStreamCmd>, ok: boolean): TlsStreamAns { return { tag: "TlsStreamWriteRes", from, ok }; }
   export function TlsStreamFinishRes(from: Pid<TlsStreamCmd>, ok: boolean, conn: tls.Tlsconnection | null): TlsStreamAns { return { tag: "TlsStreamFinishRes", from, ok, conn }; }
   export function TlsStreamTaken(writer: Pid<TlsStreamCmd>): TlsStreamAns { return { tag: "TlsStreamTaken", writer }; }
+  export function TlsStreamGone(writer: Pid<TlsStreamCmd>): TlsStreamAns { return { tag: "TlsStreamGone", writer }; }
 
   /**
    * Mailbox protocol of a per-connection HTTP/HTTPS actor: the reaper only monitors and kills it, so no
@@ -2217,8 +2220,50 @@ export namespace acr_http {
   }
 
   /**
+   * A stream wait consumed writer wpid's one down notice: leave a TlsStreamGone marker in its place so every later
+   * wait on this stream fails at once instead of timing out, and fail this one (nil).
+   */
+  // local
+  /** @caps !actors */
+  function tlsWriterGone(me: Pid<TlsStreamAns>, wpid: Pid<TlsStreamCmd>): boolean {
+    send(me, TlsStreamGone(wpid));
+    return null;
+  }
+
+  /**
+   * Consume writer wpid's down notice (or the TlsStreamGone marker standing in for it) once the writer is exiting,
+   * so a finished or cancelled stream leaves nothing behind in the connection actor's mailbox.
+   */
+  // local
+  /** @caps !actors */
+  function tlsWriterReap(wpid: Pid<TlsStreamCmd>): boolean {
+    const __xar_msg = recvTimeout(2000n); // recv-match
+    if (__xar_msg === null) {
+      return null;
+    } else {
+      const __xar_m = __xar_msg[1];
+      if ((isPair(__xar_m) && (head(__xar_m) === sym("down")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
+        const p = head(tail(__xar_m));
+        if (al_equal(p, wpid)) {
+          return true;
+        }
+      }
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "TlsStreamGone")) {
+        const w = __xar_m.writer;
+        if (al_equal(w, wpid)) {
+          return true;
+        }
+      }
+      return null;
+    }
+  }
+
+  /**
    * Start a chunked/SSE response, or a header-only response when the method or status forbids a body.
    * Handler framing fields are replaced; an informational status never keeps the connection alive.
+   * For HTTPS requests, only the connection actor may call acr-http-stream-start, passing the unmodified
+   * map of the current request (missing or mismatched :tls-owner is refused fail-closed without writing);
+   * the returned stream handle may then be written and ended from another actor.
    */
   /** @caps (!io !actors) */
   export function acrHttpStreamStart<A, K, U, V>(reqOrFd: A, status: bigint, headers: ReadonlyMap<K, U> | null): ReadonlyMap<string, V> {
@@ -2253,62 +2298,97 @@ export namespace acr_http {
     );
     const wire = bytesConcat(reverse(cons("\r\n", h3)));
     if ((al_truthy(isReq) && rq.has(sym(":tls-conn")))) {
-      const me = self();
-      const tlsConn = rq.get(sym(":tls-conn"));
-      const reaperOpt = (
-        (rq.has(sym(":tls-reaper")) && al_truthy(pidp(rq.get(sym(":tls-reaper")))))
-          ? rq.get(sym(":tls-reaper"))
-          : null
-      );
-      const reaperOwned = al_bool((!(reaperOpt === null)));
-      const waitMs = ((tmo > 0n) ? tmo : 15000n);
-      const wpid = spawn(
-        (() => {
-          monitor(me);
-          return tlsStreamWriterLoop(tlsConn, me, reaperOwned);
-        }),
-        null
-      );
-      const _reg = (al_truthy(reaperOwned) ? send(reaperOpt, [sym("track-writer"), wpid]) : null);
-      const _m = monitor(wpid);
-      const _taken = send(me, TlsStreamTaken(wpid));
-      const _s = send(wpid, TlsStreamWrite(me, wire));
-      const ok = (() => {
-        const __xar_msg = recvTimeout(waitMs); // recv-match
-        if (__xar_msg === null) {
-          send(wpid, TlsStreamCancel());
-          return null;
-        } else {
-          const __xar_m = __xar_msg[1];
-          if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "TlsStreamWriteRes")) {
-            const from = __xar_m.from;
-            const wok = __xar_m.ok;
-            if (al_equal(from, wpid)) {
-              if (al_truthy(wok)) {
-                return true;
-              } else {
-                send(wpid, TlsStreamCancel());
-                return null;
-              }
+      const me: Pid<TlsStreamAns> = self();
+      if (((!rq.has(sym(":tls-owner"))) || (!(al_equal(me, rq.get(sym(":tls-owner"))))))) {
+        return hrec(new Map([
+          [sym(":fd"), fd],
+          [sym(":keep-alive"), null],
+          [sym(":timeout-ms"), tmo],
+          [sym(":ok"), null],
+          [sym(":no-body"), noBody]
+        ]));
+      } else {
+        const prior = (() => {
+          const __xar_msg = recvTimeout(0n); // recv-match
+          if (__xar_msg === null) {
+            return null;
+          } else {
+            const __xar_m = __xar_msg[1];
+            if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "TlsStreamTaken")) {
+              const w = __xar_m.writer;
+              return w;
             }
+            return null;
           }
-          if ((isPair(__xar_m) && (head(__xar_m) === sym("down")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
-            const p = head(tail(__xar_m));
-            if (al_equal(p, wpid)) {
+        })();
+        if ((!(prior === null))) {
+          send(me, TlsStreamTaken(prior));
+          return hrec(new Map([
+            [sym(":fd"), fd],
+            [sym(":keep-alive"), null],
+            [sym(":timeout-ms"), tmo],
+            [sym(":ok"), null],
+            [sym(":no-body"), noBody]
+          ]));
+        } else {
+          const tlsConn = rq.get(sym(":tls-conn"));
+          const reaperOpt = (
+            (rq.has(sym(":tls-reaper")) && al_truthy(pidp(rq.get(sym(":tls-reaper")))))
+              ? rq.get(sym(":tls-reaper"))
+              : null
+          );
+          const reaperOwned = al_bool((!(reaperOpt === null)));
+          const waitMs = ((tmo > 0n) ? tmo : 15000n);
+          const wpid = spawn(
+            (() => {
+              monitor(me);
+              return tlsStreamWriterLoop(tlsConn, me, reaperOwned);
+            }),
+            null
+          );
+          const _reg = (al_truthy(reaperOwned) ? send(reaperOpt, [sym("track-writer"), wpid]) : null);
+          const _m = monitor(wpid);
+          const _taken = send(me, TlsStreamTaken(wpid));
+          const _s = send(wpid, TlsStreamWrite(me, wire));
+          const ok = (() => {
+            const __xar_msg = recvTimeout(waitMs); // recv-match
+            if (__xar_msg === null) {
+              send(wpid, TlsStreamCancel());
+              return null;
+            } else {
+              const __xar_m = __xar_msg[1];
+              if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "TlsStreamWriteRes")) {
+                const from = __xar_m.from;
+                const wok = __xar_m.ok;
+                if (al_equal(from, wpid)) {
+                  if (al_truthy(wok)) {
+                    return true;
+                  } else {
+                    send(wpid, TlsStreamCancel());
+                    return null;
+                  }
+                }
+              }
+              if ((isPair(__xar_m) && (head(__xar_m) === sym("down")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
+                const p = head(tail(__xar_m));
+                if (al_equal(p, wpid)) {
+                  return tlsWriterGone(me, wpid);
+                }
+              }
               return null;
             }
-          }
-          return null;
+          })();
+          return hrec(new Map([
+            [sym(":fd"), fd],
+            [sym(":keep-alive"), kaEff],
+            [sym(":timeout-ms"), tmo],
+            [sym(":ok"), ok],
+            [sym(":no-body"), noBody],
+            [sym(":tls-writer"), wpid],
+            [sym(":tls-starter"), me]
+          ]));
         }
-      })();
-      return hrec(new Map([
-        [sym(":fd"), fd],
-        [sym(":keep-alive"), kaEff],
-        [sym(":timeout-ms"), tmo],
-        [sym(":ok"), ok],
-        [sym(":no-body"), noBody],
-        [sym(":tls-writer"), wpid]
-      ]));
+      }
     } else {
       const nw = net.acrTcpWriteOpt(fd, wire, tmo);
       const ok = (al_bool((!(nw === null))) && al_bool((nw === al_len(wire))));
@@ -2336,10 +2416,11 @@ export namespace acr_http {
         const tmo = st.get(sym(":timeout-ms"));
         const frame = (intToHex(n) + "\r\n" + data + "\r\n");
         if (st.has(sym(":tls-writer"))) {
-          const me = self();
+          const me: Pid<TlsStreamAns> = self();
           const wpid = st.get(sym(":tls-writer"));
+          const own = (al_bool(st.has(sym(":tls-starter"))) && al_equal(me, st.get(sym(":tls-starter"))));
+          const _m = (al_truthy(own) ? null : monitor(wpid));
           const waitMs = ((tmo > 0n) ? tmo : 15000n);
-          monitor(wpid);
           send(wpid, TlsStreamWrite(me, frame));
           const __xar_msg = recvTimeout(waitMs); // recv-match
           if (__xar_msg === null) {
@@ -2362,7 +2443,17 @@ export namespace acr_http {
             if ((isPair(__xar_m) && (head(__xar_m) === sym("down")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
               const p = head(tail(__xar_m));
               if (al_equal(p, wpid)) {
-                return null;
+                if (al_truthy(own)) {
+                  return tlsWriterGone(me, wpid);
+                } else {
+                  return null;
+                }
+              }
+            }
+            if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "TlsStreamGone")) {
+              const w = __xar_m.writer;
+              if ((al_truthy(own) && al_equal(w, wpid))) {
+                return tlsWriterGone(me, wpid);
               }
             }
             return null;
@@ -2384,11 +2475,14 @@ export namespace acr_http {
   export function acrHttpStreamEnd<U, V>(st0: ReadonlyMap<string, U>): ReadonlyMap<string, V> {
     const st = ((0n === 1n) ? sym("stream") : st0);
     if (st.has(sym(":tls-writer"))) {
-      const me = self();
+      const me: Pid<TlsStreamAns> = self();
       const wpid = st.get(sym(":tls-writer"));
+      const own = (al_bool(st.has(sym(":tls-starter"))) && al_equal(me, st.get(sym(":tls-starter"))));
+      const _m = (al_truthy(own) ? null : monitor(wpid));
       const tmo = st.get(sym(":timeout-ms"));
       if ((!al_truthy(st.get(sym(":ok"))))) {
         send(wpid, TlsStreamCancel());
+        tlsWriterReap(wpid);
         return hrec(new Map([
           [sym(":streamed"), true],
           [sym(":keep-alive"), null],
@@ -2397,11 +2491,11 @@ export namespace acr_http {
         ]));
       } else {
         const waitMs = ((tmo > 0n) ? tmo : 15000n);
-        monitor(wpid);
         send(wpid, TlsStreamFinish(me, (al_truthy(st.get(sym(":no-body"))) ? "" : "0\r\n\r\n")));
         const __xar_msg = recvTimeout(waitMs); // recv-match
         if (__xar_msg === null) {
           send(wpid, TlsStreamCancel());
+          tlsWriterReap(wpid);
           return hrec(new Map([
             [sym(":streamed"), true],
             [sym(":keep-alive"), null],
@@ -2418,30 +2512,30 @@ export namespace acr_http {
               if ((!(finalConn === null))) {
                 send(wpid, TlsStreamFinishAck());
               }
-              {
-                const __xar_msg_2 = recvTimeout(200n); // recv-match
-                if (__xar_msg_2 === null) {
-                  null;
-                } else {
-                  const __xar_m_2 = __xar_msg_2[1];
-                  if (((isPair(__xar_m_2) && (head(__xar_m_2) === sym("down")) && (isPair(tail(__xar_m_2)) && true && (isPair(tail(tail(__xar_m_2))) && true && (tail(tail(tail(__xar_m_2))) === null)))) &&
-                    ((p) => al_equal(p, wpid))(head(tail(__xar_m_2))))) {
-                    const p = head(tail(__xar_m_2));
-                    true;
-                  }
-                }
-              }
+              tlsWriterReap(wpid);
               return hrec(new Map([
                 [sym(":streamed"), true],
                 [sym(":keep-alive"), (al_truthy(ok) ? st.get(sym(":keep-alive")) : null)],
                 [sym(":ok"), ok],
-                [sym(":tls-conn"), finalConn]
+                [sym(":tls-conn"), finalConn],
+                [sym(":tls-reaped"), own]
               ]));
             }
           }
           if ((isPair(__xar_m) && (head(__xar_m) === sym("down")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
             const p = head(tail(__xar_m));
             if (al_equal(p, wpid)) {
+              return hrec(new Map([
+                [sym(":streamed"), true],
+                [sym(":keep-alive"), null],
+                [sym(":ok"), null],
+                [sym(":tls-conn"), null]
+              ]));
+            }
+          }
+          if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "TlsStreamGone")) {
+            const w = __xar_m.writer;
+            if ((al_truthy(own) && al_equal(w, wpid))) {
               return hrec(new Map([
                 [sym(":streamed"), true],
                 [sym(":keep-alive"), null],
@@ -3608,16 +3702,25 @@ export namespace acr_http {
         const nextBuf = al_at(rr, 3n);
         const ka = (al_truthy(req1.get(sym(":keep-alive"))) ? al_bool((remReqs > 1n)) : null);
         const req2 = (al_eq(req1.get(sym(":keep-alive")), ka) ? req1 : mapPut(req1, sym(":keep-alive"), ka));
-        const req = mapPut(req2, sym(":tls-reaper"), reaper);
+        const req = mapPut(mapPut(req2, sym(":tls-reaper"), reaper), sym(":tls-owner"), self());
         const headP = al_equal(req.get(sym(":method")), "HEAD");
         const resp = ((0n === 1n) ? sym("resp") : handler(req));
         const taken = tlsDrainTaken(null);
         if ((mapp(resp) && al_truthy(resp.get(sym(":streamed"))))) {
           const c2 = (resp.has(sym(":tls-conn")) ? resp.get(sym(":tls-conn")) : null);
           if ((al_truthy(ka) && al_truthy(resp.get(sym(":keep-alive"))) && (!(c2 === null)))) {
+            if (((!(taken === null)) &&
+              (!(resp.has(sym(":tls-reaped")) && al_truthy(resp.get(sym(":tls-reaped"))))))) {
+              tlsWriterReap(taken);
+            }
             return httpsConnServeLoop(c2, nextBuf, handler, cfg, al_wrap((remReqs - 1n)), reaper);
-          } else {
+          } else if ((!(c2 === null))) {
             return c2;
+          } else {
+            if ((!(taken === null))) {
+              send(taken, TlsStreamCancel());
+            }
+            return null;
           }
         } else if ((!(taken === null))) {
           send(taken, TlsStreamCancel());
@@ -3656,12 +3759,15 @@ export namespace acr_http {
   function httpsConnActor<V, W>(cfd: bigint, certDer: string, privSeed: string, handler: ((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>), cfg: ReadonlyMap<string, bigint>, reaper: Pid<HttpsReaperMsg>): string {
     const conn = tls.acrTlsAcceptFd(cfd, certDer, privSeed, cfg.get(sym(":handshake-timeout-ms")));
     if ((conn === null)) {
+      net.acrTcpClose(cfd);
       send(reaper, cons(sym("closed"), cons(self(), null)));
       return sym("bad-handshake");
     } else {
       const finalConn = httpsConnServeLoop(conn, "", handler, cfg, cfg.get(sym(":max-keep-alive-requests")), reaper);
       if ((!(finalConn === null))) {
         tls.acrTlsClose(finalConn);
+      } else {
+        net.acrTcpClose(cfd);
       }
       send(reaper, cons(sym("closed"), cons(self(), null)));
       return sym("ok");

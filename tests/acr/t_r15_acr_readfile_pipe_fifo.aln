@@ -619,6 +619,19 @@
     (check-fifo-pairs me dir "pair64wf" 64 t big128k)
     ;; f3) 56 subprocesses reading FIFOs + 56 proc-wait (cap saturated) + 56x 1 MiB writers -> 112/112.
     (check-56-procs-1m-write me dir big1m)
+    ;; f4) Fresh-process slow-lane growth under closed-stdout proc-wait (waitid) + open-stdout sys-exec (ppoll)
+    ;;     for both default dirty workers and ALIEN_ACR_DIRTY_WORKERS=1.
+    (make-many-fifos dir "csw" 6)
+    (let* ((csw-def (sys-exec (append (list "/usr/bin/timeout" "30") pre (list exe "--" "--closed-stdout-wait" dir)) ""))
+           (csw-w1 (sys-exec (append (list "/usr/bin/timeout" "30" "/usr/bin/env" "ALIEN_ACR_DIRTY_WORKERS=1")
+                                     pre (list exe "--" "--closed-stdout-wait" dir)) "")))
+      (unlink-many-fifos dir "csw" 0 6)
+      (assert-ok (cat "closed-stdout-wait-default rc=" (str (nth 0 csw-def)) " out=" (format-sexp (nth 1 csw-def))
+                      " err=" (format-sexp (nth 2 csw-def)))
+        (and (fx= (nth 0 csw-def) 0) (fx>= (string-find (nth 1 csw-def) "CLOSED-STDOUT-WAIT-OK" 0) 0)))
+      (assert-ok (cat "closed-stdout-wait-w1 rc=" (str (nth 0 csw-w1)) " out=" (format-sexp (nth 1 csw-w1))
+                      " err=" (format-sexp (nth 2 csw-w1)))
+        (and (fx= (nth 0 csw-w1) 0) (fx>= (string-find (nth 1 csw-w1) "CLOSED-STDOUT-WAIT-OK" 0) 0))))
     ;; Unlink all single FIFO files and helper file.
     (sys-unlink half-path)
     (sys-unlink f-small)
@@ -642,7 +655,67 @@
     (sys-unlink f-cap57)
     15))
 
-;; Entry point: dispatch --probe/--read-stdin/--write-fifo-w1 child modes or run the full regression suite.
+;; Wait for a subprocess handle in a child actor and report ProcWaited(rc) to parent.
+(def- closed-stdout-wait-actor ((parent (pid FifoNote)) (h i64)) -> bool (!exec !actors)
+  (send parent (ProcWaited (proc-wait h)))
+  t)
+
+;; Run sys-exec reading a late-written FIFO in a child actor and report ProcWaited(rc) to parent.
+(def- sysexec-fifo-actor ((parent (pid FifoNote)) (fifo str)) -> bool (!exec !actors)
+  (let ((res (sys-exec (list "/bin/sh" "-c" "sleep 0.12; cat \"$1\" >/dev/null" "sh" fifo) "")))
+    (send parent (ProcWaited (nth 0 res)))
+    t))
+
+;; Write a small wakeup token to a readerless FIFO (hands off to slow-lane OP 22).
+(def- fifo-wake-writer ((fifo str)) -> bool (!fs !actors)
+  (write-file fifo "wake-ok"))
+
+;; Collect n ProcWaited notifications, asserting every child exited 0 within 10 s.
+(def- await-proc-waited-ok ((label str) (rem i64)) -> bool !actors
+  (if (fx<= rem 0)
+    t
+    (let ((rc (recv-match
+                ((ProcWaited c) c)
+                ((:after 10000) -999))))
+      (assert-ok (cat label " rc=" (str rc)) (fx= rc 0))
+      (await-proc-waited-ok label (fx- rem 1)))))
+
+;; Fresh-process regression: 4 closed-stdout proc-wait children (immediate EOF -> blocking waitid) and
+;; 2 open-stdout sys-exec children (ppoll idle slices) must grow the slow lane instead of deadlocking OP 22 writers.
+(def- run-closed-stdout-wait-child ((dir str)) -> i64 (!io !fs !exec !actors !try)
+  (let* (((me (pid FifoNote)) (self))
+         (fd0 (length (sys-readdir "/proc/self/fd")))
+         (f0 (cat dir "/csw_0.fifo"))
+         (f1 (cat dir "/csw_1.fifo"))
+         (f2 (cat dir "/csw_2.fifo"))
+         (f3 (cat dir "/csw_3.fifo"))
+         (f4 (cat dir "/csw_4.fifo"))
+         (f5 (cat dir "/csw_5.fifo"))
+         (h0 (proc-spawn (list "/bin/sh" "-c" "exec >&- 2>&-; sleep 0.12; cat \"$1\" >/dev/null" "sh" f0)))
+         (h1 (proc-spawn (list "/bin/sh" "-c" "exec >&- 2>&-; sleep 0.12; cat \"$1\" >/dev/null" "sh" f1)))
+         (h2 (proc-spawn (list "/bin/sh" "-c" "exec >&- 2>&-; sleep 0.12; cat \"$1\" >/dev/null" "sh" f2)))
+         (h3 (proc-spawn (list "/bin/sh" "-c" "exec >&- 2>&-; sleep 0.12; cat \"$1\" >/dev/null" "sh" f3))))
+    (recv-timeout 50)
+    (spawn closed-stdout-wait-actor (list me h0))
+    (spawn closed-stdout-wait-actor (list me h1))
+    (spawn closed-stdout-wait-actor (list me h2))
+    (spawn closed-stdout-wait-actor (list me h3))
+    (spawn sysexec-fifo-actor (list me f4))
+    (spawn sysexec-fifo-actor (list me f5))
+    (recv-timeout 40)
+    (spawn fifo-wake-writer (list f0))
+    (spawn fifo-wake-writer (list f1))
+    (spawn fifo-wake-writer (list f2))
+    (spawn fifo-wake-writer (list f3))
+    (spawn fifo-wake-writer (list f4))
+    (spawn fifo-wake-writer (list f5))
+    (await-proc-waited-ok "closed-stdout-wait" 6)
+    (let ((fd1 (length (sys-readdir "/proc/self/fd"))))
+      (assert-ok (cat "closed-stdout-wait fds=" (str fd0) "->" (str fd1)) (fx= fd1 fd0)))
+    (print "CLOSED-STDOUT-WAIT-OK")
+    0))
+
+;; Entry point: dispatch --probe/--read-stdin/--write-fifo-w1/--closed-stdout-wait child modes or run the full suite.
 (def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
   (let ((args (cli-args)))
     (cond
@@ -652,6 +725,8 @@
        (progn (print (cat "STDIN_BEGIN:" (read-file "/dev/stdin") ":STDIN_END")) 0))
       ((and (not (null args)) (equal (car args) "--write-fifo-w1"))
        (run-write-fifo-w1-child (nth 1 args) (nth 2 args) (int (nth 3 args))))
+      ((and (not (null args)) (equal (car args) "--closed-stdout-wait"))
+       (run-closed-stdout-wait-child (nth 1 args)))
       (t
        (let* ((exe (nth 0 (sys-argv)))
               (pre (exec-prefix exe))

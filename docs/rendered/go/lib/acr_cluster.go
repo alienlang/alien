@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 62 fns, 3 structs | 47 effectful]
+// [Alien pure view (go) | 62 fns, 3 structs | 46 effectful]
 // effects: spawn=4
 package acr_cluster
 
@@ -257,7 +257,7 @@ func namesToAlist(names map[string]ServicePid) NameSnapshot {
 
 // Preserve the existing heterogeneous wire lists at the gradual mailbox boundary.
 // local
-// !caps: (!actors !dyn)
+// !caps: !actors
 func sendWire[M any, N any](p AlPid[M], msg N) bool {
 	wire := func() any { if (0 == 1) { return alSym("wire") }; return msg }()
 	send(p, wire)
@@ -266,7 +266,7 @@ func sendWire[M any, N any](p AlPid[M], msg N) bool {
 
 // Keep a failed asynchronous reply or gossip send from taking down the registry.
 // local
-// !caps: (!actors !try !dyn)
+// !caps: (!actors !try)
 func regSend[M any, N any](p AlPid[M], msg N) bool {
 	res := xaTry(
 		func() any {
@@ -278,7 +278,7 @@ func regSend[M any, N any](p AlPid[M], msg N) bool {
 
 // Broadcast a wire message to every connected peer registry actor in peers.
 // local
-// !caps: (!actors !try !dyn)
+// !caps: (!actors !try)
 func broadcastPeersLoop[M any](ks []int64, peers map[int64]RegistryPid, msg M) bool {
 	if (ks == nil) {
 		return true
@@ -293,7 +293,7 @@ func broadcastPeersLoop[M any](ks []int64, peers map[int64]RegistryPid, msg M) b
 
 // Best-effort broadcast to all peer registry actors without failing on a racing disconnect.
 // local
-// !caps: (!actors !try !dyn)
+// !caps: (!actors !try)
 func broadcastPeers[M any](peers map[int64]RegistryPid, msg M) bool {
 	return broadcastPeersLoop(mapKeys(peers), peers, msg)
 }
@@ -372,7 +372,7 @@ func regUnbindName(name string, state RegistryNames) RegistryNames {
 
 // Retire all bindings for an exited local actor, including any monitor index entries.
 // local
-// !caps: (!actors !try !dyn)
+// !caps: (!actors !try)
 func evictNamesLoop(ks []string, state RegistryNames, peers map[int64]RegistryPid) RegistryNames {
 	if (ks == nil) {
 		return state
@@ -385,7 +385,7 @@ func evictNamesLoop(ks []string, state RegistryNames, peers map[int64]RegistryPi
 
 // Rearm remote monitors across reconnects, but reuse local watchers until their actors exit.
 // local
-// !caps: (!actors !dyn)
+// !caps: !actors
 func regBindName(name string, target ServicePid, nid int64, state RegistryNames) RegistryNames {
 	rmonNames := alAt(state, 1)
 	nameRmons := alAt(state, 2)
@@ -411,7 +411,7 @@ func regBindName(name string, target ServicePid, nid int64, state RegistryNames)
 
 // Merge the peer's snapshot through the same monitor bookkeeping as a local bind.
 // local
-// !caps: (!actors !dyn)
+// !caps: !actors
 func regMergeAlist(entries NameSnapshot, nid int64, state RegistryNames) RegistryNames {
 	if (!pairp(entries)) {
 		return state
@@ -432,7 +432,7 @@ func regMergeAlist(entries NameSnapshot, nid int64, state RegistryNames) Registr
 // Add or replace a peer registry actor entry, installing a remote monitor on peer-reg-pid.
 // Returns (vec peers2 peer-rmons2 node-rmons2).
 // local
-// !caps: (!actors !dyn)
+// !caps: !actors
 func regTrackPeer(peerNid int64, peerReg RegistryPid, peers map[int64]RegistryPid, peerRmons map[int64]int64, nodeRmons map[int64]int64) []any {
 	hadOld := alHas(nodeRmons, peerNid)
 	oldRef := func() any { if alTruthy(hadOld) { return alGet(nodeRmons, peerNid) }; return 0 }()
@@ -451,7 +451,6 @@ func regTrackPeer(peerNid int64, peerReg RegistryPid, peers map[int64]RegistryPi
 
 // Bound dynamic wire integers before passing them to fixnum operations.
 // local
-// !caps: !dyn
 func wireIdOk[A any](field A, minVal int64, maxVal int64) bool {
 	n := func() any { if (0 == 1) { return alSym("wire") }; return field }()
 	return (numberp(n) && (n >= minVal) && (n <= maxVal))
@@ -465,7 +464,7 @@ func pidOnNode[M any](p AlPid[M], nid int64) bool {
 
 // Main registry actor event loop handling local commands, peer gossip, and :DOWN eviction.
 // local
-// !caps: (!net !actors !try !dyn)
+// !caps: (!net !actors !try)
 func regLoop(myNid int64, myPort int64, state RegistryNames, peers map[int64]RegistryPid, peerRmons map[int64]int64, nodeRmons map[int64]int64, pending map[string]PendingPeer) AlSym {
 	names := alAt(state, 0)
 	__xar_m := recv()
@@ -785,7 +784,7 @@ func regLoop(myNid int64, myPort int64, state RegistryNames, peers map[int64]Reg
 }
 
 // Start a local ACR distributed node listener on (node-id, port) and spawn its registry actor.
-// !caps: (!net !actors !try !dyn)
+// !caps: (!net !actors !try)
 func clusterStart(nodeId int64, port int64) ClusterNode {
 	nodeListen(nodeId, port)
 	var names map[string]ServicePid = map[any]any{}
@@ -831,7 +830,7 @@ func clusterRegPid(cluster ClusterNode) RegistryPid {
 
 // A private wire waiter bounds ACK delivery and isolates responses from later attempts.
 // local
-// !caps: (!actors !dyn)
+// !caps: !actors
 func awaitPeer[M any](caller AlPid[M]) bool {
 	ok := func() any {
 		__xar_msg := alRecvTimeout(5000) // recv-match
@@ -853,7 +852,7 @@ func awaitPeer[M any](caller AlPid[M]) bool {
 }
 
 // Connect a remote registry, publishing it only after its matching handshake ack.
-// !caps: (!net !actors !dyn)
+// !caps: (!net !actors)
 func clusterConnect(cluster ClusterNode, peerNodeId int64, host string, peerPort int64, peerRegPid RegistryPid) bool {
 	reg := clusternodeRegPid(cluster)
 	if ((peerNodeId < 1) ||
@@ -905,7 +904,7 @@ func clusterConnect(cluster ClusterNode, peerNodeId int64, host string, peerPort
 }
 
 // Register target-pid under global cluster name, replicating to peers and monitoring target-pid for exit.
-// !caps: (!actors !dyn)
+// !caps: !actors
 func clusterRegister[M any](cluster ClusterNode, name string, targetPid AlPid[M]) bool {
 	sendWire(clusternodeRegPid(cluster), []any{alSym("cmd-register"), self(), name, targetPid})
 	__xar_msg := alRecvTimeout(5000) // recv-match
@@ -930,7 +929,7 @@ func clusterRegister[M any](cluster ClusterNode, name string, targetPid AlPid[M]
 }
 
 // Look up the live pid (local or remote) registered under name across the cluster, or return nil.
-// !caps: (!actors !dyn)
+// !caps: !actors
 func clusterWhereis[M any](cluster ClusterNode, name string) *AlPid[M] {
 	sendWire(clusternodeRegPid(cluster), []any{alSym("cmd-whereis"), self(), name})
 	__xar_msg := alRecvTimeout(5000) // recv-match
@@ -959,7 +958,7 @@ func clusterWhereis[M any](cluster ClusterNode, name string) *AlPid[M] {
 }
 
 // Remove name from the cluster registry and propagate unregistration to connected peers.
-// !caps: (!actors !dyn)
+// !caps: !actors
 func clusterUnregister(cluster ClusterNode, name string) bool {
 	sendWire(clusternodeRegPid(cluster), []any{alSym("cmd-unregister"), self(), name})
 	__xar_msg := alRecvTimeout(5000) // recv-match
@@ -984,7 +983,7 @@ func clusterUnregister(cluster ClusterNode, name string) bool {
 }
 
 // Return the list of currently connected live cluster node IDs (including this node).
-// !caps: (!actors !dyn)
+// !caps: !actors
 func clusterNodes(cluster ClusterNode) []int64 {
 	sendWire(clusternodeRegPid(cluster), []any{alSym("cmd-nodes"), self()})
 	__xar_msg := alRecvTimeout(5000) // recv-match
@@ -1004,7 +1003,7 @@ func clusterNodes(cluster ClusterNode) []int64 {
 }
 
 // Cleanly stop the local cluster registry actor and cancel its active remote monitors.
-// !caps: (!actors !dyn)
+// !caps: !actors
 func clusterStop(cluster ClusterNode) bool {
 	sendWire(clusternodeRegPid(cluster), []any{alSym("cmd-stop"), self()})
 	__xar_msg := alRecvTimeout(5000) // recv-match
@@ -1193,7 +1192,7 @@ func tlsWriteFrame(conn tls.Tlsconnection, payload string) *tls.Tlsconnection {
 // Serve persistent length-prefixed encrypted RPC frames on one accepted TLS 1.3 connection.
 // Closes the accepted socket on EOF, read/frame errors, handler exceptions, and >4 MiB replies.
 // local
-// !caps: (!io !try !dyn)
+// !caps: (!io !try !e)
 func tlsConnLoop(conn tls.Tlsconnection, handler func(string) string, cursor TlsCursor) bool {
 	fr := tlsReadFrame(conn, 30000, cursor)
 	if (fr == nil) {
@@ -1269,7 +1268,7 @@ func makeTlsaccstate(stop bool, hs map[int64]int64, conns map[int64]AlPid[AlSym]
 // Complete one accepted socket's TLS 1.3 handshake off the accept loop, report completion to the
 // accept actor, then serve its frames (a failed handshake or an unreportable completion closes the fd).
 // local
-// !caps: (!io !fs-ro !actors !try !dyn)
+// !caps: (!io !fs-ro !actors !try !e)
 func tlsHandshakeConn(fd int64, certDer string, privSeed string, handler func(string) string, acceptor AlPid[TlsAccMsg]) bool {
 	xaTry(
 		func() any {
@@ -1407,7 +1406,7 @@ func tlsAccShutdown(conns map[int64]AlPid[AlSym], ks []int64) bool {
 // Admit one accepted socket: close it when at the handshake cap or when spawning or monitoring its
 // worker fails, otherwise start a gated, monitored handshake actor and record it.
 // local
-// !caps: (!io !fs-ro !actors !try !dyn)
+// !caps: (!io !fs-ro !actors !try !e)
 func tlsAdmit(st TlsAccState, fd int64, certDer string, privSeed string, handler func(string) string) TlsAccState {
 	if (alLen(tlsaccstateHs(st)) >= tlsMaxHandshakes()) {
 		net.acrTcpClose(fd)
@@ -1468,7 +1467,7 @@ func tlsStopAcceptor(lfd int64, st TlsAccState) bool {
 // 'stop or a closed lfd after killing every connection; transient accept failures (EMFILE) back off
 // after 8 fast errors, and a 'stop arriving during that backoff is never lost.
 // local
-// !caps: (!io !fs-ro !actors !try !dyn)
+// !caps: (!io !fs-ro !actors !try !e)
 func tlsAcceptLoop(lfd int64, certDer string, privSeed string, handler func(string) string, fastErrs int64, st0 TlsAccState) bool {
 	st := tlsAccDrain(st0, 0)
 	if alTruthy(tlsaccstateStop(st)) {
@@ -1508,7 +1507,7 @@ func tlsAcceptLoop(lfd int64, certDer string, privSeed string, handler func(stri
 
 // Start a TLS 1.3 encrypted inter-node RPC listener (port=0 picks an ephemeral port).
 // Validates certificate, 32-byte Ed25519 private seed, and listener bind synchronously before spawning.
-// !caps: (!io !fs-ro !actors !try !dyn)
+// !caps: (!io !fs-ro !actors !try !e)
 func clusterTlsListen(port int64, certDer string, privSeed string, handler func(string) string) ClusterTlsListener {
 	pub := tls.acrTlsCertPubkey(certDer)
 	if ((alLen(certDer) > 262131) || (pub == nil) || (!(alLen(pub) == 32))) {

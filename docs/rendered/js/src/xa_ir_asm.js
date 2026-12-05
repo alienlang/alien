@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 401 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 405 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -952,8 +952,12 @@ function xaRtProSlots(extra, acc) {
   }
 }
 
-/** Emit the standard Alien runtime GC-scannable frame prologue: push rbp, nslots tag, rbx/r14/r15, nil slots, and raw scratch. */
+/**
+ * Emit the standard Alien runtime GC-scannable frame prologue: push rbp, nslots tag, rbx/r14/r15, nil slots, and raw scratch.
+ * A frame needing more GC slots than the walkers scan fails the compile (`xa-frame-slots-check`).
+ */
 function xaRtProWith(nslots, rawb, acc) {
+  const _n = xaFrameSlotsCheck(nslots);
   const buf = xaAsm(acc, push(5n));
   const buf_2 = xaAsm(buf, movRr(5n, 4n));
   const buf_3 = xaAsm(buf_2, pushI(nslots));
@@ -996,6 +1000,49 @@ function xaRtDataQ(lbl, val, acc) {
 function xaSlotOff(slot) {
   const s8 = (slot * 8n);
   return (-40n - s8);
+}
+
+/**
+ * Largest GC slot count a counted frame may declare in its `[fp-8]` header: the runtime GC stack walkers scan a frame
+ * only while that header is below 65536, so the slots of a larger frame would never be traced or updated.
+ */
+/** @returns {bigint} */
+function xaFrameMaxSlots() {
+  return 65535n;
+}
+
+/**
+ * Return `nslots` when a counted frame of that many GC slots stays within `xa-frame-max-slots`; otherwise fail the
+ * compile, since the GC would silently skip the whole frame and leave its objects stale after the first collection.
+ */
+/** @param {bigint} nslots @returns {bigint} */
+function xaFrameSlotsCheck(nslots) {
+  if ((nslots > xaFrameMaxSlots())) {
+    throw new Error(("Frame error: a counted GC frame needs " + (al_str(nslots) + " slots, above the 65535 the GC stack walkers scan (nest quoted literals less deeply or split the function)")));
+  } else {
+    return nslots;
+  }
+}
+
+/**
+ * Highest init-frame GC slot a quoted `#(...)` literal may stage its elements in for one `rt_b_vec` call (16 KiB of
+ * slots, half the 4096-slot sandbox frame cap). A literal whose `n` staging slots would end past it is built in place in
+ * a heap vector instead (one slot), which keeps every startup init frame small and far below `xa-frame-max-slots`
+ * however wide its quoted vectors are.
+ */
+/** @returns {bigint} */
+function xaInitQvecSlotBudget() {
+  return 2048n;
+}
+
+/**
+ * True when a quoted vector literal of `n` elements whose staging slots start at init-frame slot `slot` evaluates its
+ * elements into consecutive GC slots for `rt_b_vec`; nil selects the in-place build (`rt_w2p_alloc_vec_nil`, then one
+ * `rt_rem_slot` barrier store per element). Every x86-64 and AArch64 quote emitter and slot counter uses this test.
+ */
+/** @param {bigint} slot @param {bigint} n @returns {boolean} */
+function xaInitQvecStagedP(slot, n) {
+  return al_bool((al_wrap((slot + n)) <= xaInitQvecSlotBudget()));
 }
 
 /**
