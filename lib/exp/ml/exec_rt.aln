@@ -98,6 +98,9 @@
       ((eq verb 'adamw-m) '("CPU_ADAMW_M" ref ref opt-ref f64 f64))
       ((eq verb 'adamw-v) '("CPU_ADAMW_V" ref ref opt-ref f64 f64))
       ((eq verb 'adamw-param) '("CPU_ADAMW_PARAM" ref ref ref f64 f64 f64 f64 f64))
+      ;; x w bias|none res|none M N K trans-a trans-b; C = (x @ op(w) + bias) + res, rounded like
+      ;; GEMM then EW_BINARY add (see ops/t-proj).
+      ((eq verb 'gemm-epi) '("GEMM_EPI none" ref ref none-ref none-ref i64 i64 i64 flag flag))
       (t nil)))
 
   ;; True iff bytes i..n-1 of s are all ASCII digits.
@@ -133,7 +136,8 @@
               (arg (car args))
               (token (cond
                        ((and (eq kind 'opt-ref) (null arg)) "0")
-                       ((and (or (eq kind 'ref) (eq kind 'opt-ref)) (cpu-fused-ref-p arg)) arg)
+                       ((and (eq kind 'none-ref) (null arg)) "none")
+                       ((and (or (eq kind 'ref) (eq kind 'opt-ref) (eq kind 'none-ref)) (cpu-fused-ref-p arg)) arg)
                        ((and (eq kind 'f64) (f64p arg)) (cdr (format-fill-scalar 'f64 arg)))
                        ((and (eq kind 'i64) (numberp arg)
                              (>= arg -9223372036854775808) (<= arg 9223372036854775807)) (str arg))
@@ -784,10 +788,14 @@
                     (ns (car info))
                     (nst (car (cdr info)))
                     (noff (if (eq op 'slice) (car (cdr (cdr info))) 0))
-                    (out-n (sh/shape-numel ns))
-                    (out-st (sh/shape-contiguous-strides ns))
-                    (line (fmt-copy-strided (car in-refs) noff ns nst out-n 0 out-st)))
-               (cons 'ok (emit-op st line))))))
+                    (out-n (sh/shape-numel ns)))
+               ;; A view that keeps every element of the packed source in place (an expand or
+               ;; slice that only adds or keeps size-1 axes) is the source buffer itself.
+               (if (and (fx= noff 0) (fx= out-n (sh/shape-numel src-sh)) (sh/shape-is-contiguous-p ns nst))
+                 (cons 'ok (cons (car in-refs) st))
+                 (let ((line (fmt-copy-strided (car in-refs) noff ns nst out-n 0
+                                               (sh/shape-contiguous-strides ns))))
+                   (cons 'ok (emit-op st line))))))))
         ((or (eq op 'neg) (eq op 'abs) (eq op 'exp) (eq op 'log)
              (eq op 'sqrt) (eq op 'rsqrt) (eq op 'tanh) (eq op 'sigmoid)
              (eq op 'relu) (eq op 'silu) (eq op 'gelu) (eq op 'sin) (eq op 'cos))
