@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 1187 fns, 0 structs | 6 effectful]
+// [Alien pure view (go) | 1195 fns, 0 structs | 6 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4996,33 +4996,111 @@ func xaBeA64PeepMidReadsP(mid any, r any) any {
 	}
 }
 
-// Zero-alloc prescan testing whether `xs` contains any adjacent or 1-insn-apart pairable load/store.
+// A pure register instruction can cross a load/store only if it preserves the base and transferred value.
 // local
-func xaBeA64PeepHasPairP(xs any) any {
-	if ((xs == nil) || (alTail(xs) == nil)) {
+func xaBeA64PeepMemCrossP(mem any, mid any) any {
+	d := alHead(alTail(mid))
+	r := nth(2, mem)
+	return ((!(alEqual(d, nth(3, mem)))) &&
+		((!(alEq(alHead(mem), alSym("x")))) ||
+			((!(alEqual(d, r))) &&
+				((!(alTruthy(nth(1, mem)))) || (!(alTruthy(xaBeA64PeepMidReadsP(mid, r))))))))
+}
+
+// Pair across one pure instruction, sinking the first op if possible. Return (suffix . replacement).
+// local
+func xaBeA64PeepPairOverOne(i0 any, m0 any, r1 any) any {
+	mid := alHead(r1)
+	i2 := alHead(alTail(r1))
+	p := xaBeA64PeepTryPairLdst(i0, i2)
+	if (p == nil) {
+		return nil
+	} else if alTruthy(xaBeA64PeepMemCrossP(m0, mid)) {
+		return alCons(alTail(alTail(r1)), []any{mid, p})
+	} else if alTruthy(xaBeA64PeepMemCrossP(xaBeA64PeepMemInfo(i2), mid)) {
+		return alCons(alTail(alTail(r1)), []any{p, mid})
+	} else {
+		return nil
+	}
+}
+
+// Pair across two pure instructions without swapping the two middle instructions.
+// local
+func xaBeA64PeepPairOverTwo(i0 any, m0 any, mid0 any, r2 any) any {
+	mid1 := alHead(r2)
+	i3 := alHead(alTail(r2))
+	p := xaBeA64PeepTryPairLdst(i0, i3)
+	if (p == nil) {
 		return nil
 	} else {
-		i0 := alHead(xs)
-		r1 := alTail(xs)
-		m0 := xaBeA64PeepMemInfo(i0)
-		if (m0 == nil) {
-			return xaBeA64PeepHasPairP(r1)
+		sink0 := xaBeA64PeepMemCrossP(m0, mid0)
+		m3 := xaBeA64PeepMemInfo(i3)
+		if (alTruthy(sink0) && alTruthy(xaBeA64PeepMemCrossP(m0, mid1))) {
+			return alCons(alTail(alTail(r2)), []any{mid0, mid1, p})
+		} else if (alTruthy(sink0) && alTruthy(xaBeA64PeepMemCrossP(m3, mid1))) {
+			return alCons(alTail(alTail(r2)), []any{mid0, p, mid1})
+		} else if (alTruthy(xaBeA64PeepMemCrossP(m3, mid0)) && alTruthy(xaBeA64PeepMemCrossP(m3, mid1))) {
+			return alCons(alTail(alTail(r2)), []any{p, mid0, mid1})
 		} else {
-			i1 := alHead(r1)
-			if (!(xaBeA64PeepTryPairLdst(i0, i1) == nil)) {
-				return true
-			} else if (pairp(alTail(r1)) &&
-				alTruthy(xaBeA64PeepPureRegMidP(i1)) &&
-				(!(xaBeA64PeepTryPairLdst(i0, alHead(alTail(r1))) == nil))) {
-				return true
-			} else {
-				return xaBeA64PeepHasPairP(r1)
-			}
+			return nil
 		}
 	}
 }
 
-// Linear post-peephole pass pairing adjacent or 1-insn-apart same-base loads/stores into `ldp`/`stp` (`X`, `D`, `Q`).
+// Prefer the nearest pair; never cross a label, branch, flag op, or other memory access.
+// local
+func xaBeA64PeepPairAt(xs any) any {
+	i0 := alHead(xs)
+	m0 := xaBeA64PeepMemInfo(i0)
+	r1 := alTail(xs)
+	if ((m0 == nil) || (r1 == nil)) {
+		return nil
+	} else {
+		i1 := alHead(r1)
+		r2 := alTail(r1)
+		p := xaBeA64PeepTryPairLdst(i0, i1)
+		if alTruthy(p) {
+			return alCons(r2, []any{p})
+		} else if (pairp(r2) && alTruthy(xaBeA64PeepPureRegMidP(i1))) {
+			return alOr(
+				xaBeA64PeepPairOverOne(i0, m0, r1),
+				func() any {
+					return alAnd(
+						pairp(alTail(r2)),
+						func() any {
+							return alAnd(
+								xaBeA64PeepPureRegMidP(alHead(r2)),
+								func() any {
+									return xaBeA64PeepPairOverTwo(i0, m0, i1, r2)
+								},
+							)
+						},
+					)
+				},
+			)
+		} else {
+			return nil
+		}
+	}
+}
+
+// Scan for the first pair so pair-free functions can retain their original list.
+// local
+func xaBeA64PeepHasPairP(xs any) any {
+	return alAnd(
+		pairp(xs),
+		func() any {
+			return alAnd(
+				pairp(alTail(xs)),
+				func() any {
+					return alOr(xaBeA64PeepPairAt(xs), func() any { return xaBeA64PeepHasPairP(alTail(xs)) })
+				},
+			)
+		},
+	)
+}
+
+// Linear post-peephole X/D/Q pairing across up to two pure register ops.
 func xaBeA64PeepPairLdst(xs any, acc any) any {
 	if ((acc == nil) && (!alTruthy(xaBeA64PeepHasPairP(xs)))) {
 		return xs
@@ -5031,64 +5109,17 @@ func xaBeA64PeepPairLdst(xs any, acc any) any {
 	}
 }
 
-// Rewriting loop for `xa-be-a64-peep-pair-ldst` invoked only when at least one pairable load/store exists.
+// Emit each replacement in order and advance past its consumed instructions.
 // local
 func xaBeA64PeepPairLdstLoop(xs any, acc any) any {
 	if (xs == nil) {
 		return reverse(acc)
-	} else if (alTail(xs) == nil) {
-		return reverse(alCons(alHead(xs), acc))
 	} else {
-		i0 := alHead(xs)
-		r1 := alTail(xs)
-		m0 := xaBeA64PeepMemInfo(i0)
-		if (m0 == nil) {
-			return xaBeA64PeepPairLdstLoop(r1, alCons(i0, acc))
+		paired := xaBeA64PeepPairAt(xs)
+		if (paired == nil) {
+			return xaBeA64PeepPairLdstLoop(alTail(xs), alCons(alHead(xs), acc))
 		} else {
-			i1 := alHead(r1)
-			p := xaBeA64PeepTryPairLdst(i0, i1)
-			if (!(p == nil)) {
-				return xaBeA64PeepPairLdstLoop(alTail(r1), alCons(p, acc))
-			} else if (pairp(alTail(r1)) && alTruthy(xaBeA64PeepPureRegMidP(i1))) {
-				i2 := alHead(alTail(r1))
-				p2 := xaBeA64PeepTryPairLdst(i0, i2)
-				if (p2 == nil) {
-					return xaBeA64PeepPairLdstLoop(r1, alCons(i0, acc))
-				} else {
-					m2 := xaBeA64PeepMemInfo(i2)
-					k0 := nth(0, m0)
-					ld0 := nth(1, m0)
-					rt0 := nth(2, m0)
-					rn0 := nth(3, m0)
-					rt2 := nth(2, m2)
-					md := alHead(alTail(i1))
-					if alEqual(md, rn0) {
-						return xaBeA64PeepPairLdstLoop(r1, alCons(i0, acc))
-					} else if alTruthy(func() any {
-						if alTruthy(ld0) {
-							return ((!(alEq(k0, alSym("x")))) ||
-								((!(alEqual(md, rt0))) && (!(alTruthy(xaBeA64PeepMidReadsP(i1, rt0))))))
-						} else {
-							return ((!(alEq(k0, alSym("x")))) || (!(alEqual(md, rt0))))
-						}
-					}()) {
-						return xaBeA64PeepPairLdstLoop(alTail(alTail(r1)), alCons(p2, alCons(i1, acc)))
-					} else if alTruthy(func() any {
-						if alTruthy(ld0) {
-							return ((!(alEq(k0, alSym("x")))) ||
-								((!(alEqual(md, rt2))) && (!(alTruthy(xaBeA64PeepMidReadsP(i1, rt2))))))
-						} else {
-							return ((!(alEq(k0, alSym("x")))) || (!(alEqual(md, rt2))))
-						}
-					}()) {
-						return xaBeA64PeepPairLdstLoop(alTail(alTail(r1)), alCons(i1, alCons(p2, acc)))
-					} else {
-						return xaBeA64PeepPairLdstLoop(r1, alCons(i0, acc))
-					}
-				}
-			} else {
-				return xaBeA64PeepPairLdstLoop(r1, alCons(i0, acc))
-			}
+			return xaBeA64PeepPairLdstLoop(alHead(paired), xaRevPrepend(alTail(paired), acc))
 		}
 	}
 }
@@ -14333,17 +14364,23 @@ func xaBeA64ParMergePackedOpts(codeChunks any, dataForms any, bssSize any, jitNo
 	return xaBeA64ParMergePackedBss(codeChunks, dataForms, bssSize, jitNoteP, 0, nil)
 }
 
-// Move only allowlisted standalone zero buffers out of file-backed runtime data, reusing the object policy.
-func xaBeA64LinkAcrPacked(codeChunks any, rtData any, acrAndUserData any) any {
+// Link initialized runtime and user data, moving only allowlisted zero buffers into the RW segment's NOBITS tail.
+// local
+func xaBeA64LinkRuntimePacked(codeChunks any, rtData any, userData any, jitNoteP any) any {
 	split := xaRtBssSplit(rtData, alSym("lbl"), alSym("zeros"))
 	return xaBeA64ParMergePackedBss(
 		codeChunks,
-		xaAppendFast(alHead(split), acrAndUserData),
+		xaAppendFast(alHead(split), userData),
 		0,
-		nil,
+		jitNoteP,
 		alHead(alTail(split)),
 		alTail(alTail(split)),
 	)
+}
+
+// Apply the same runtime-buffer layout to ACR, leaving its extra data untouched.
+func xaBeA64LinkAcrPacked(codeChunks any, rtData any, acrAndUserData any) any {
+	return xaBeA64LinkRuntimePacked(codeChunks, rtData, acrAndUserData, nil)
 }
 
 // Link parallel-assembled AArch64 packed code chunks, data forms, and BSS into a plain 2-PHDR static ELF64 image.
@@ -36732,32 +36769,23 @@ func xaBeA64TrampStartIr() any {
 		[]any{alSym("lbl"), "a64_cstr_eq"},
 		[]any{alSym("movz"), 2, 0, 0},
 		[]any{alSym("lbl"), ".La_ceq_lp"},
-		[]any{alSym("add-r"), 16, 0, 2},
-		[]any{alSym("ldr-b"), 3, 16, 0},
-		[]any{alSym("add-r"), 16, 1, 2},
-		[]any{alSym("ldr-b"), 4, 16, 0},
+		[]any{alSym("ldr-rb"), 3, 0, 2, 0},
+		[]any{alSym("ldr-rb"), 4, 1, 2, 0},
 		[]any{alSym("cmp-r"), 3, 4},
 		[]any{alSym("bcond"), "ne", ".La_ceq_no"},
-		[]any{alSym("cmp-i"), 3, 0},
-		[]any{alSym("bcond"), "eq", ".La_ceq_yes"},
 		[]any{alSym("add-i"), 2, 2, 1},
-		[]any{alSym("b"), ".La_ceq_lp"},
-		[]any{alSym("lbl"), ".La_ceq_yes"},
+		[]any{alSym("cbnz"), 3, ".La_ceq_lp"},
 		[]any{alSym("movz"), 0, 1, 0},
 		[]any{alSym("ret")},
 		[]any{alSym("lbl"), ".La_ceq_no"},
 		[]any{alSym("movz"), 0, 0, 0},
 		[]any{alSym("ret")},
 		[]any{alSym("lbl"), "a64_write_cstr_raw"},
-		[]any{alSym("movz"), 2, 0, 0},
+		[]any{alSym("movn"), 2, 0, 0},
 		[]any{alSym("lbl"), ".La_wcr_lp"},
-		[]any{alSym("add-r"), 16, 1, 2},
-		[]any{alSym("ldr-b"), 3, 16, 0},
-		[]any{alSym("cmp-i"), 3, 0},
-		[]any{alSym("bcond"), "eq", ".La_wcr_go"},
 		[]any{alSym("add-i"), 2, 2, 1},
-		[]any{alSym("b"), ".La_wcr_lp"},
-		[]any{alSym("lbl"), ".La_wcr_go"},
+		[]any{alSym("ldr-rb"), 3, 1, 2, 0},
+		[]any{alSym("cbnz"), 3, ".La_wcr_lp"},
 		[]any{alSym("movz"), 8, 64, 0},
 		[]any{alSym("svc"), 0},
 		[]any{alSym("ret")},
@@ -36777,8 +36805,7 @@ func xaBeA64TrampStartIr() any {
 		[]any{alSym("str-b"), 7, 3, 0},
 		[]any{alSym("add-i"), 5, 5, 1},
 		[]any{alSym("mov-rr"), 1, 6},
-		[]any{alSym("cmp-i"), 1, 0},
-		[]any{alSym("bcond"), "ne", ".La_wu_lp"},
+		[]any{alSym("cbnz"), 1, ".La_wu_lp"},
 		[]any{alSym("lbl"), ".La_wu_pad"},
 		[]any{alSym("cmp-r"), 5, 2},
 		[]any{alSym("bcond"), "ge", ".La_wu_wr"},
@@ -39804,9 +39831,9 @@ func xaBeA64FinishElfFromUserOpts(uChunks any, topChunks any, cmod0c any, usesJi
 	}()
 	codeChunks := alCons(pfxChunk, xaAppendFast(rtChunks, xaAppendFast(uChunks, alCons(initChunk, topChunks))))
 	udata := xaBeA64X86dataToA64Loop(xaBuildUserData(modf), nil)
-	dataForms := xaAppendFast(xaBeA64RtDataForOpts(bcloRefsF, jitSyms), udata)
+	rtData := xaBeA64RtDataForOpts(bcloRefsF, jitSyms)
 	jitNoteP := alAnd(usesJitP, func() any { return xaStrInListP("xa-jit-compile", xaExportNamesFor(modf)) })
-	return xaBeA64ParMergePackedOpts(codeChunks, dataForms, 0, jitNoteP)
+	return xaBeA64LinkRuntimePacked(codeChunks, rtData, udata, jitNoteP)
 }
 
 // Link compiled user chunks into an AArch64 ELF64 binary with no separate post-init top chunks.
@@ -46264,9 +46291,152 @@ func xaBeA64AcrBssSelftest() any {
 		(xaBeA64TestReadU32(s, dataOff) == alWrap((dataVa + 16))))
 }
 
+// Exercise a split pair, both GPR dependencies, and the signed scaled offset limits.
+// local
+func xaBeA64R16PairSelftest() any {
+	split := []any{
+		[]any{alSym("ldur-x"), 1, 29, -16},
+		[]any{alSym("add-i"), 5, 2, 1},
+		[]any{alSym("add-i"), 6, 1, 2},
+		[]any{alSym("ldur-x"), 2, 29, -8},
+	}
+	blocked := []any{
+		[]any{alSym("ldur-x"), 1, 29, -16},
+		[]any{alSym("add-i"), 5, 1, 1},
+		[]any{alSym("add-i"), 6, 2, 2},
+		[]any{alSym("ldur-x"), 2, 29, -8},
+	}
+	outOfRange := []any{
+		[]any{alSym("ldr-x"), 1, 0, 512},
+		[]any{alSym("movz"), 4, 1, 0},
+		[]any{alSym("movz"), 5, 1, 0},
+		[]any{alSym("ldr-x"), 2, 0, 520},
+	}
+	baseChanged := []any{
+		[]any{alSym("str-x"), 1, 3, 0},
+		[]any{alSym("add-i"), 3, 3, 8},
+		[]any{alSym("movz"), 4, 1, 0},
+		[]any{alSym("str-x"), 2, 3, 8},
+	}
+	return (alEqual(xaBeA64PeepPairLdst(split, nil), []any{
+			[]any{alSym("add-i"), 5, 2, 1},
+			[]any{alSym("ldp-off"), 1, 2, 29, -2},
+			[]any{alSym("add-i"), 6, 1, 2},
+		}) &&
+		alEqual(xaBeA64PeepPairLdst(blocked, nil), blocked) &&
+		alEqual(xaBeA64PeepPairLdst(baseChanged, nil), baseChanged) &&
+		alEqual(xaBeA64PeepPairLdst(outOfRange, nil), outOfRange) &&
+		alEqual(xaBeA64PeepPairLdst(
+			[]any{
+				[]any{alSym("ldr-x"), 1, 0, 512},
+				[]any{alSym("movz"), 4, 1, 0},
+				[]any{alSym("movz"), 5, 1, 0},
+				[]any{alSym("ldr-x"), 2, 0, 504},
+			},
+			nil,
+		), []any{
+			[]any{alSym("movz"), 4, 1, 0},
+			[]any{alSym("movz"), 5, 1, 0},
+			[]any{alSym("ldp-off"), 2, 1, 0, 63},
+		}))
+}
+
+// Place one branch at an exact signed displacement and check both streaming and non-streaming layout.
+// local
+func xaBeA64R16BranchLimit(op any, farOp any, limit any, delta any) any {
+	bitP := alEq(op, alSym("tbz"))
+	br := func() any { if alTruthy(bitP) { return []any{op, 0, 63, 2} }; return []any{op, 0, 2} }()
+	forms := func() any {
+		if (delta < 0) {
+			return []any{
+				[]any{alSym("lbl"), 2},
+				[]any{alSym("ret")},
+				[]any{alSym("zeros"), alWrap((alWrap((0 - delta)) - 4))},
+				br,
+				[]any{alSym("ret")},
+			}
+		} else {
+			return []any{
+				br,
+				[]any{alSym("zeros"), alWrap((delta - 4))},
+				[]any{alSym("lbl"), 2},
+				[]any{alSym("ret")},
+			}
+		}
+	}()
+	layout := xaBeA64FnLayoutFixpoint(forms, 0, 4194304, map[any]any{}, nil)
+	raw := xaBeA64LayoutCodeFixpoint(forms, 0, 4194304)
+	expected := func() any { if ((delta >= alWrap((0 - limit))) && (delta < limit)) { return op }; return farOp }()
+	pos := func() any { if (delta < 0) { return 3 }; return 0 }()
+	return (alEq(alHead(nth(pos, nth(4, layout))), expected) &&
+		alEq(alHead(nth(pos, nth(2, raw))), expected))
+}
+
+// Check both endpoints, and require a second layout round when a long CBZ pushes TBZ out of range.
+// local
+func xaBeA64R16BranchSelftest() any {
+	cascade := []any{
+		[]any{alSym("tbz"), 0, 63, 1},
+		[]any{alSym("cbnz"), 1, 2},
+		[]any{alSym("zeros"), 32756},
+		[]any{alSym("lbl"), 1},
+		[]any{alSym("ret")},
+		[]any{alSym("zeros"), 1048576},
+		[]any{alSym("lbl"), 2},
+		[]any{alSym("ret")},
+	}
+	wide := nth(4, xaBeA64FnLayoutFixpoint(cascade, 0, 4194304, map[any]any{}, nil))
+	wideRaw := nth(2, xaBeA64LayoutCodeFixpoint(cascade, 0, 4194304))
+	return alAnd(
+		xaBeA64R16BranchLimit(alSym("tbz"), alSym("tbz-far"), 32768, 32764),
+		func() any {
+			return alAnd(
+				xaBeA64R16BranchLimit(alSym("tbz"), alSym("tbz-far"), 32768, 32768),
+				func() any {
+					return alAnd(
+						xaBeA64R16BranchLimit(alSym("tbz"), alSym("tbz-far"), 32768, -32768),
+						func() any {
+							return alAnd(
+								xaBeA64R16BranchLimit(alSym("tbz"), alSym("tbz-far"), 32768, -32772),
+								func() any {
+									return alAnd(
+										xaBeA64R16BranchLimit(alSym("cbnz"), alSym("cbnz-far"), 1048576, 1048572),
+										func() any {
+											return alAnd(
+												xaBeA64R16BranchLimit(alSym("cbnz"), alSym("cbnz-far"), 1048576, 1048576),
+												func() any {
+													return alAnd(
+														xaBeA64R16BranchLimit(alSym("cbnz"), alSym("cbnz-far"), 1048576, -1048576),
+														func() any {
+															return alAnd(
+																xaBeA64R16BranchLimit(alSym("cbnz"), alSym("cbnz-far"), 1048576, -1048580),
+																func() any {
+																	return (alEqual(alHead(wide), []any{alSym("tbz-far"), 0, 63, 1}) &&
+																		alEqual(alHead(alTail(wide)), []any{alSym("cbnz-far"), 1, 2}) &&
+																		alEqual(wideRaw, wide))
+																},
+															)
+														},
+													)
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
 // Comprehensive AArch64 backend self-test covering ARMv8 word encodings, 2-segment & packed ELF64,
 // full/fast RA, peephole, bitmask N=0, branch widening/fusion, atomics, trampolines, and runtime shaker.
 func xaBeA64Selftest() any {
+	_r16Pair := func() any { if alTruthy(xaBeA64R16PairSelftest()) { return true }; return func() any { panic("a64 R16 pairing selftest failed") }() }()
+	_r16Branch := func() any { if alTruthy(xaBeA64R16BranchSelftest()) { return true }; return func() any { panic("a64 R16 branch range selftest failed") }() }()
 	_acrBssCheck := func() any { if alTruthy(xaBeA64AcrBssSelftest()) { return true }; return func() any { panic("a64 ACR BSS layout selftest failed") }() }()
 	_tailFrameCheck := xaBeX64TailFrameSelftest(true)
 	_localPeepCheck := func() any { if alTruthy(xaBeA64R5LocalPeepSelftest()) { return true }; return func() any { panic("a64 R5 local peephole selftest failed") }() }()

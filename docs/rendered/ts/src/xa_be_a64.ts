@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 1187 fns, 0 structs | 6 effectful]
+// [Alien pure view (ts) | 1195 fns, 0 structs | 6 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -6332,33 +6332,103 @@ export function xaBeA64PeepMidReadsP(mid: unknown, r: unknown): unknown {
   }
 }
 
-/** Zero-alloc prescan testing whether `xs` contains any adjacent or 1-insn-apart pairable load/store. */
+/** A pure register instruction can cross a load/store only if it preserves the base and transferred value. */
 // local
-function xaBeA64PeepHasPairP(xs: unknown): unknown {
-  if (((xs === null) || (tail(xs) === null))) {
+function xaBeA64PeepMemCrossP(mem: unknown, mid: unknown): unknown {
+  const d = head(tail(mid));
+  const r = nth(2n, mem);
+  return (
+    al_bool((!(al_equal(d, nth(3n, mem))))) &&
+    (
+      al_bool((!(al_eq(head(mem), sym("x"))))) ||
+      (
+        al_bool((!(al_equal(d, r)))) &&
+        (al_bool((!(al_truthy(nth(1n, mem))))) || al_bool((!(al_truthy(xaBeA64PeepMidReadsP(mid, r))))))
+      )
+    )
+  );
+}
+
+/** Pair across one pure instruction, sinking the first op if possible. Return (suffix . replacement). */
+// local
+function xaBeA64PeepPairOverOne(i0: unknown, m0: unknown, r1: unknown): unknown {
+  const mid = head(r1);
+  const i2 = head(tail(r1));
+  const p = xaBeA64PeepTryPairLdst(i0, i2);
+  if ((p === null)) {
+    return null;
+  } else if (al_truthy(xaBeA64PeepMemCrossP(m0, mid))) {
+    return cons(tail(tail(r1)), [mid, p]);
+  } else if (al_truthy(xaBeA64PeepMemCrossP(xaBeA64PeepMemInfo(i2), mid))) {
+    return cons(tail(tail(r1)), [p, mid]);
+  } else {
+    return null;
+  }
+}
+
+/** Pair across two pure instructions without swapping the two middle instructions. */
+// local
+function xaBeA64PeepPairOverTwo(i0: unknown, m0: unknown, mid0: unknown, r2: unknown): unknown {
+  const mid1 = head(r2);
+  const i3 = head(tail(r2));
+  const p = xaBeA64PeepTryPairLdst(i0, i3);
+  if ((p === null)) {
     return null;
   } else {
-    const i0 = head(xs);
-    const r1 = tail(xs);
-    const m0 = xaBeA64PeepMemInfo(i0);
-    if ((m0 === null)) {
-      return xaBeA64PeepHasPairP(r1);
+    const sink0 = xaBeA64PeepMemCrossP(m0, mid0);
+    const m3 = xaBeA64PeepMemInfo(i3);
+    if ((al_truthy(sink0) && al_truthy(xaBeA64PeepMemCrossP(m0, mid1)))) {
+      return cons(tail(tail(r2)), [mid0, mid1, p]);
+    } else if ((al_truthy(sink0) && al_truthy(xaBeA64PeepMemCrossP(m3, mid1)))) {
+      return cons(tail(tail(r2)), [mid0, p, mid1]);
+    } else if ((al_truthy(xaBeA64PeepMemCrossP(m3, mid0)) && al_truthy(xaBeA64PeepMemCrossP(m3, mid1)))) {
+      return cons(tail(tail(r2)), [p, mid0, mid1]);
     } else {
-      const i1 = head(r1);
-      if ((!(xaBeA64PeepTryPairLdst(i0, i1) === null))) {
-        return true;
-      } else if ((pairp(tail(r1)) &&
-        al_truthy(xaBeA64PeepPureRegMidP(i1)) &&
-        (!(xaBeA64PeepTryPairLdst(i0, head(tail(r1))) === null)))) {
-        return true;
-      } else {
-        return xaBeA64PeepHasPairP(r1);
-      }
+      return null;
     }
   }
 }
 
-/** Linear post-peephole pass pairing adjacent or 1-insn-apart same-base loads/stores into `ldp`/`stp` (`X`, `D`, `Q`). */
+/** Prefer the nearest pair; never cross a label, branch, flag op, or other memory access. */
+// local
+function xaBeA64PeepPairAt(xs: unknown): unknown {
+  const i0 = head(xs);
+  const m0 = xaBeA64PeepMemInfo(i0);
+  const r1 = tail(xs);
+  if (((m0 === null) || (r1 === null))) {
+    return null;
+  } else {
+    const i1 = head(r1);
+    const r2 = tail(r1);
+    const p = xaBeA64PeepTryPairLdst(i0, i1);
+    if (al_truthy(p)) {
+      return cons(r2, [p]);
+    } else if ((pairp(r2) && al_truthy(xaBeA64PeepPureRegMidP(i1)))) {
+      return al_or(
+        xaBeA64PeepPairOverOne(i0, m0, r1),
+        () => (
+          pairp(tail(r2))
+            ? (al_truthy(xaBeA64PeepPureRegMidP(head(r2))) ? xaBeA64PeepPairOverTwo(i0, m0, i1, r2) : null)
+            : null
+        )
+      );
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Scan for the first pair so pair-free functions can retain their original list. */
+// local
+function xaBeA64PeepHasPairP(xs: unknown): unknown {
+  return (
+    pairp(xs)
+      ? (pairp(tail(xs)) ? al_or(xaBeA64PeepPairAt(xs), () => xaBeA64PeepHasPairP(tail(xs))) : null)
+      : null
+  );
+}
+
+/** Linear post-peephole X/D/Q pairing across up to two pure register ops. */
 export function xaBeA64PeepPairLdst(xs: unknown, acc: unknown): unknown {
   if (((acc === null) && (!al_truthy(xaBeA64PeepHasPairP(xs))))) {
     return xs;
@@ -6367,64 +6437,17 @@ export function xaBeA64PeepPairLdst(xs: unknown, acc: unknown): unknown {
   }
 }
 
-/** Rewriting loop for `xa-be-a64-peep-pair-ldst` invoked only when at least one pairable load/store exists. */
+/** Emit each replacement in order and advance past its consumed instructions. */
 // local
 function xaBeA64PeepPairLdstLoop(xs: unknown, acc: unknown): unknown {
   if ((xs === null)) {
     return reverse(acc);
-  } else if ((tail(xs) === null)) {
-    return reverse(cons(head(xs), acc));
   } else {
-    const i0 = head(xs);
-    const r1 = tail(xs);
-    const m0 = xaBeA64PeepMemInfo(i0);
-    if ((m0 === null)) {
-      return xaBeA64PeepPairLdstLoop(r1, cons(i0, acc));
+    const paired = xaBeA64PeepPairAt(xs);
+    if ((paired === null)) {
+      return xaBeA64PeepPairLdstLoop(tail(xs), cons(head(xs), acc));
     } else {
-      const i1 = head(r1);
-      const p = xaBeA64PeepTryPairLdst(i0, i1);
-      if ((!(p === null))) {
-        return xaBeA64PeepPairLdstLoop(tail(r1), cons(p, acc));
-      } else if ((pairp(tail(r1)) && al_truthy(xaBeA64PeepPureRegMidP(i1)))) {
-        const i2 = head(tail(r1));
-        const p2 = xaBeA64PeepTryPairLdst(i0, i2);
-        if ((p2 === null)) {
-          return xaBeA64PeepPairLdstLoop(r1, cons(i0, acc));
-        } else {
-          const m2 = xaBeA64PeepMemInfo(i2);
-          const k0 = nth(0n, m0);
-          const ld0 = nth(1n, m0);
-          const rt0 = nth(2n, m0);
-          const rn0 = nth(3n, m0);
-          const rt2 = nth(2n, m2);
-          const md = head(tail(i1));
-          if (al_equal(md, rn0)) {
-            return xaBeA64PeepPairLdstLoop(r1, cons(i0, acc));
-          } else if (al_truthy((
-            al_truthy(ld0)
-              ? (
-                al_bool((!(al_eq(k0, sym("x"))))) ||
-                (al_bool((!(al_equal(md, rt0)))) && al_bool((!(al_truthy(xaBeA64PeepMidReadsP(i1, rt0))))))
-              )
-              : (al_bool((!(al_eq(k0, sym("x"))))) || al_bool((!(al_equal(md, rt0)))))
-          ))) {
-            return xaBeA64PeepPairLdstLoop(tail(tail(r1)), cons(p2, cons(i1, acc)));
-          } else if (al_truthy((
-            al_truthy(ld0)
-              ? (
-                al_bool((!(al_eq(k0, sym("x"))))) ||
-                (al_bool((!(al_equal(md, rt2)))) && al_bool((!(al_truthy(xaBeA64PeepMidReadsP(i1, rt2))))))
-              )
-              : (al_bool((!(al_eq(k0, sym("x"))))) || al_bool((!(al_equal(md, rt2)))))
-          ))) {
-            return xaBeA64PeepPairLdstLoop(tail(tail(r1)), cons(i1, cons(p2, acc)));
-          } else {
-            return xaBeA64PeepPairLdstLoop(r1, cons(i0, acc));
-          }
-        }
-      } else {
-        return xaBeA64PeepPairLdstLoop(r1, cons(i0, acc));
-      }
+      return xaBeA64PeepPairLdstLoop(head(paired), xaRevPrepend(tail(paired), acc));
     }
   }
 }
@@ -15164,10 +15187,16 @@ export function xaBeA64ParMergePackedOpts(codeChunks: unknown, dataForms: unknow
   return xaBeA64ParMergePackedBss(codeChunks, dataForms, bssSize, jitNoteP, 0n, null);
 }
 
-/** Move only allowlisted standalone zero buffers out of file-backed runtime data, reusing the object policy. */
-export function xaBeA64LinkAcrPacked(codeChunks: unknown, rtData: unknown, acrAndUserData: unknown): unknown {
+/** Link initialized runtime and user data, moving only allowlisted zero buffers into the RW segment's NOBITS tail. */
+// local
+function xaBeA64LinkRuntimePacked(codeChunks: unknown, rtData: unknown, userData: unknown, jitNoteP: unknown): unknown {
   const split = xaRtBssSplit(rtData, sym("lbl"), sym("zeros"));
-  return xaBeA64ParMergePackedBss(codeChunks, xaAppendFast(head(split), acrAndUserData), 0n, null, head(tail(split)), tail(tail(split)));
+  return xaBeA64ParMergePackedBss(codeChunks, xaAppendFast(head(split), userData), 0n, jitNoteP, head(tail(split)), tail(tail(split)));
+}
+
+/** Apply the same runtime-buffer layout to ACR, leaving its extra data untouched. */
+export function xaBeA64LinkAcrPacked(codeChunks: unknown, rtData: unknown, acrAndUserData: unknown): unknown {
+  return xaBeA64LinkRuntimePacked(codeChunks, rtData, acrAndUserData, null);
 }
 
 /** Link parallel-assembled AArch64 packed code chunks, data forms, and BSS into a plain 2-PHDR static ELF64 image. */
@@ -37065,32 +37094,23 @@ export function xaBeA64TrampStartIr(): unknown {
     [sym("lbl"), "a64_cstr_eq"],
     [sym("movz"), 2n, 0n, 0n],
     [sym("lbl"), ".La_ceq_lp"],
-    [sym("add-r"), 16n, 0n, 2n],
-    [sym("ldr-b"), 3n, 16n, 0n],
-    [sym("add-r"), 16n, 1n, 2n],
-    [sym("ldr-b"), 4n, 16n, 0n],
+    [sym("ldr-rb"), 3n, 0n, 2n, 0n],
+    [sym("ldr-rb"), 4n, 1n, 2n, 0n],
     [sym("cmp-r"), 3n, 4n],
     [sym("bcond"), "ne", ".La_ceq_no"],
-    [sym("cmp-i"), 3n, 0n],
-    [sym("bcond"), "eq", ".La_ceq_yes"],
     [sym("add-i"), 2n, 2n, 1n],
-    [sym("b"), ".La_ceq_lp"],
-    [sym("lbl"), ".La_ceq_yes"],
+    [sym("cbnz"), 3n, ".La_ceq_lp"],
     [sym("movz"), 0n, 1n, 0n],
     [sym("ret")],
     [sym("lbl"), ".La_ceq_no"],
     [sym("movz"), 0n, 0n, 0n],
     [sym("ret")],
     [sym("lbl"), "a64_write_cstr_raw"],
-    [sym("movz"), 2n, 0n, 0n],
+    [sym("movn"), 2n, 0n, 0n],
     [sym("lbl"), ".La_wcr_lp"],
-    [sym("add-r"), 16n, 1n, 2n],
-    [sym("ldr-b"), 3n, 16n, 0n],
-    [sym("cmp-i"), 3n, 0n],
-    [sym("bcond"), "eq", ".La_wcr_go"],
     [sym("add-i"), 2n, 2n, 1n],
-    [sym("b"), ".La_wcr_lp"],
-    [sym("lbl"), ".La_wcr_go"],
+    [sym("ldr-rb"), 3n, 1n, 2n, 0n],
+    [sym("cbnz"), 3n, ".La_wcr_lp"],
     [sym("movz"), 8n, 64n, 0n],
     [sym("svc"), 0n],
     [sym("ret")],
@@ -37110,8 +37130,7 @@ export function xaBeA64TrampStartIr(): unknown {
     [sym("str-b"), 7n, 3n, 0n],
     [sym("add-i"), 5n, 5n, 1n],
     [sym("mov-rr"), 1n, 6n],
-    [sym("cmp-i"), 1n, 0n],
-    [sym("bcond"), "ne", ".La_wu_lp"],
+    [sym("cbnz"), 1n, ".La_wu_lp"],
     [sym("lbl"), ".La_wu_pad"],
     [sym("cmp-r"), 5n, 2n],
     [sym("bcond"), "ge", ".La_wu_wr"],
@@ -40161,9 +40180,9 @@ export function xaBeA64FinishElfFromUserOpts(uChunks: unknown, topChunks: unknow
   );
   const codeChunks = cons(pfxChunk, xaAppendFast(rtChunks, xaAppendFast(uChunks, cons(initChunk, topChunks))));
   const udata = xaBeA64X86dataToA64Loop(xaBuildUserData(modf), null);
-  const dataForms = xaAppendFast(xaBeA64RtDataForOpts(bcloRefsF, jitSyms), udata);
+  const rtData = xaBeA64RtDataForOpts(bcloRefsF, jitSyms);
   const jitNoteP = (al_truthy(usesJitP) ? xaStrInListP("xa-jit-compile", xaExportNamesFor(modf)) : null);
-  return xaBeA64ParMergePackedOpts(codeChunks, dataForms, 0n, jitNoteP);
+  return xaBeA64LinkRuntimePacked(codeChunks, rtData, udata, jitNoteP);
 }
 
 /** Link compiled user chunks into an AArch64 ELF64 binary with no separate post-init top chunks. */
@@ -46118,11 +46137,147 @@ function xaBeA64AcrBssSelftest(): unknown {
   );
 }
 
+/** Exercise a split pair, both GPR dependencies, and the signed scaled offset limits. */
+// local
+function xaBeA64R16PairSelftest(): unknown {
+  const split = [
+    [sym("ldur-x"), 1n, 29n, -16n],
+    [sym("add-i"), 5n, 2n, 1n],
+    [sym("add-i"), 6n, 1n, 2n],
+    [sym("ldur-x"), 2n, 29n, -8n]
+  ];
+  const blocked = [
+    [sym("ldur-x"), 1n, 29n, -16n],
+    [sym("add-i"), 5n, 1n, 1n],
+    [sym("add-i"), 6n, 2n, 2n],
+    [sym("ldur-x"), 2n, 29n, -8n]
+  ];
+  const outOfRange = [
+    [sym("ldr-x"), 1n, 0n, 512n],
+    [sym("movz"), 4n, 1n, 0n],
+    [sym("movz"), 5n, 1n, 0n],
+    [sym("ldr-x"), 2n, 0n, 520n]
+  ];
+  const baseChanged = [
+    [sym("str-x"), 1n, 3n, 0n],
+    [sym("add-i"), 3n, 3n, 8n],
+    [sym("movz"), 4n, 1n, 0n],
+    [sym("str-x"), 2n, 3n, 8n]
+  ];
+  return (
+    al_equal(xaBeA64PeepPairLdst(split, null), [[sym("add-i"), 5n, 2n, 1n], [sym("ldp-off"), 1n, 2n, 29n, -2n], [sym("add-i"), 6n, 1n, 2n]]) &&
+    (
+      al_equal(xaBeA64PeepPairLdst(blocked, null), blocked) &&
+      (
+        al_equal(xaBeA64PeepPairLdst(baseChanged, null), baseChanged) &&
+        (
+          al_equal(xaBeA64PeepPairLdst(outOfRange, null), outOfRange) &&
+          al_equal(xaBeA64PeepPairLdst([
+            [sym("ldr-x"), 1n, 0n, 512n],
+            [sym("movz"), 4n, 1n, 0n],
+            [sym("movz"), 5n, 1n, 0n],
+            [sym("ldr-x"), 2n, 0n, 504n]
+          ], null), [[sym("movz"), 4n, 1n, 0n], [sym("movz"), 5n, 1n, 0n], [sym("ldp-off"), 2n, 1n, 0n, 63n]])
+        )
+      )
+    )
+  );
+}
+
+/** Place one branch at an exact signed displacement and check both streaming and non-streaming layout. */
+// local
+function xaBeA64R16BranchLimit(op: unknown, farOp: unknown, limit: unknown, delta: unknown): unknown {
+  const bitP = al_eq(op, sym("tbz"));
+  const br = (al_truthy(bitP) ? [op, 0n, 63n, 2n] : [op, 0n, 2n]);
+  const forms = (
+    (delta < 0n)
+      ? [
+        [sym("lbl"), 2n],
+        [sym("ret")],
+        [sym("zeros"), al_wrap((al_wrap((0n - delta)) - 4n))],
+        br,
+        [sym("ret")]
+      ]
+      : [br, [sym("zeros"), al_wrap((delta - 4n))], [sym("lbl"), 2n], [sym("ret")]]
+  );
+  const layout = xaBeA64FnLayoutFixpoint(forms, 0n, 4194304n, new Map(), null);
+  const raw = xaBeA64LayoutCodeFixpoint(forms, 0n, 4194304n);
+  const expected = (((delta >= al_wrap((0n - limit))) && (delta < limit)) ? op : farOp);
+  const pos = ((delta < 0n) ? 3n : 0n);
+  return (
+    al_eq(head(nth(pos, nth(4n, layout))), expected) &&
+    al_eq(head(nth(pos, nth(2n, raw))), expected)
+  );
+}
+
+/** Check both endpoints, and require a second layout round when a long CBZ pushes TBZ out of range. */
+// local
+function xaBeA64R16BranchSelftest(): unknown {
+  const cascade = [
+    [sym("tbz"), 0n, 63n, 1n],
+    [sym("cbnz"), 1n, 2n],
+    [sym("zeros"), 32756n],
+    [sym("lbl"), 1n],
+    [sym("ret")],
+    [sym("zeros"), 1048576n],
+    [sym("lbl"), 2n],
+    [sym("ret")]
+  ];
+  const wide = nth(4n, xaBeA64FnLayoutFixpoint(cascade, 0n, 4194304n, new Map(), null));
+  const wideRaw = nth(2n, xaBeA64LayoutCodeFixpoint(cascade, 0n, 4194304n));
+  return (
+    al_truthy(xaBeA64R16BranchLimit(sym("tbz"), sym("tbz-far"), 32768n, 32764n))
+      ? (
+        al_truthy(xaBeA64R16BranchLimit(sym("tbz"), sym("tbz-far"), 32768n, 32768n))
+          ? (
+            al_truthy(xaBeA64R16BranchLimit(sym("tbz"), sym("tbz-far"), 32768n, -32768n))
+              ? (
+                al_truthy(xaBeA64R16BranchLimit(sym("tbz"), sym("tbz-far"), 32768n, -32772n))
+                  ? (
+                    al_truthy(xaBeA64R16BranchLimit(sym("cbnz"), sym("cbnz-far"), 1048576n, 1048572n))
+                      ? (
+                        al_truthy(xaBeA64R16BranchLimit(sym("cbnz"), sym("cbnz-far"), 1048576n, 1048576n))
+                          ? (
+                            al_truthy(xaBeA64R16BranchLimit(sym("cbnz"), sym("cbnz-far"), 1048576n, -1048576n))
+                              ? (
+                                al_truthy(xaBeA64R16BranchLimit(sym("cbnz"), sym("cbnz-far"), 1048576n, -1048580n))
+                                  ? (
+                                    al_equal(head(wide), [sym("tbz-far"), 0n, 63n, 1n]) &&
+                                    (al_equal(head(tail(wide)), [sym("cbnz-far"), 1n, 2n]) && al_equal(wideRaw, wide))
+                                  )
+                                  : null
+                              )
+                              : null
+                          )
+                          : null
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
 /**
  * Comprehensive AArch64 backend self-test covering ARMv8 word encodings, 2-segment & packed ELF64,
  * full/fast RA, peephole, bitmask N=0, branch widening/fusion, atomics, trampolines, and runtime shaker.
  */
 export function xaBeA64Selftest(): unknown {
+  const _r16Pair = (
+    al_truthy(xaBeA64R16PairSelftest())
+      ? true
+      : (() => { throw new Error("a64 R16 pairing selftest failed"); })()
+  );
+  const _r16Branch = (
+    al_truthy(xaBeA64R16BranchSelftest())
+      ? true
+      : (() => { throw new Error("a64 R16 branch range selftest failed"); })()
+  );
   const _acrBssCheck = (
     al_truthy(xaBeA64AcrBssSelftest())
       ? true
