@@ -16,6 +16,23 @@ XAO_WORKERS ?= 4
 NO_CACHE ?= 0
 NO_RENDER ?= 0
 RENDER_JOBS ?= 4
+# Shared content-addressable cache for derived files: the generated x86-64 template table (`make templates`) and the
+# rendered views written by tools/scripts/render-src.aln. It lives in the git common directory, so every worktree of one
+# checkout shares a single copy and a fresh worktree, branch switch or rebase installs those files instead of
+# regenerating them. $ALIEN_DERIVED_CACHE overrides the location; NO_CACHE=1, $ALIEN_NO_DERIVED_CACHE=1 and
+# $ALIEN_SCRIPT_NO_CACHE=1 bypass it. `make assemble` is a plain concatenation (about 0.1 s) and is never cached.
+GIT_COMMON_DIR := $(shell git rev-parse --git-common-dir 2>/dev/null || true)
+ifneq ($(strip $(ALIEN_DERIVED_CACHE)),)
+DERIVED_CACHE_DIR ?= $(ALIEN_DERIVED_CACHE)
+else ifneq ($(strip $(GIT_COMMON_DIR)),)
+DERIVED_CACHE_DIR ?= $(GIT_COMMON_DIR)/alien-derived-cache
+else
+DERIVED_CACHE_DIR ?= $(BUILD_CACHE_DIR)/derived
+endif
+export DERIVED_CACHE_DIR
+TMPL_SHARDS := $(addprefix src/xa_air_rt_x64_tmpl_,core.aln num.aln data.aln sys.aln sb.aln par.aln pal.aln)
+TMPL_GEN_SRCS := tests/run_air_m4b_gen_templates.aln tests/air_m4b_gen_templates.aln \
+	lib/exp/str.aln lib/exp/cli.aln lib/exp/sh.aln lib/exp/testkit.aln
 COMPILER_MODULES := $(addprefix src/xa_,ir_asm.aln obj_elf.aln obj_macho.aln stdlib.aln stdlib_embed.aln air.aln air_lower.aln ffi_abi.aln air_rt.aln air_rt_pal.aln air_rt_w1_num.aln air_rt_w1_data.aln air_rt_w1_sys.aln air_rt_w2_sb.aln air_rt_w2_par.aln air_rt_x64_tmpl.aln air_rt_x64_tmpl_core.aln air_rt_x64_tmpl_num.aln air_rt_x64_tmpl_data.aln air_rt_x64_tmpl_sys.aln air_rt_x64_tmpl_sb.aln air_rt_x64_tmpl_par.aln air_rt_x64_tmpl_pal.aln air_opt.aln air_ra.aln be_x64.aln be_a64.aln comp_analysis.aln comp_mod.aln acr_driver.aln acr_x64_switch.aln acr_a64_switch.aln acr_links.aln acr_runtime.aln acr_dirty_io.aln acr_reactor.aln acr_par.aln acr_pass.aln acr_compile.aln acr_compile_a64.aln)
 
 # Shell helpers for the build/XAO caches (expanded at the top of each cache recipe).
@@ -32,6 +49,59 @@ cache_fetch() { tmp=$$(mktemp "$$3"); if cp -P -- "$$1" "$$tmp" 2>/dev/null && [
 comp_sha() { _cid=$$(stat -Lc '%d.%i.%s.%y.%z' -- "$$1" 2>/dev/null | tr ' :+/' '____'); _cf="$$2/.comp-sha.$$_cid"; if [ -n "$$_cid" ] && [ -f "$$_cf" ] && [ ! -L "$$_cf" ]; then _cs=$$(cat -- "$$_cf" 2>/dev/null || true); case "$$_cs" in *[!0-9a-f]*) ;; *) if [ "$${\#_cs}" = 64 ]; then printf '%s' "$$_cs"; return 0; fi ;; esac; fi; _cs=$$(sha256sum -- "$$1" | cut -d' ' -f1); if [ -n "$$_cid" ]; then _ct=$$(mktemp "$$2/.tmp.cs.XXXXXX" 2>/dev/null || true); if [ -n "$$_ct" ]; then if printf '%s\n' "$$_cs" > "$$_ct" && chmod 600 -- "$$_ct" && mv -f -- "$$_ct" "$$_cf" 2>/dev/null; then _ct=""; else rm -f -- "$$_ct"; _ct=""; fi; fi; fi; printf '%s' "$$_cs"; }
 
 TOOL_PATH := $(CURDIR)/build:$$HOME/.local/bin:$$HOME/.local/lean4/bin:$$HOME/.elan/bin:$$HOME/.cargo/bin:$$PATH
+
+# Shell helpers for the shared derived cache (expanded at the top of each derived-cache recipe). DERIVED_CACHE_DIR is
+# exported, so the recipes read it from the environment and a path holding shell metacharacters is never re-expanded.
+#  derived_dir SUB: print a prepared mode-0700 $DERIVED_CACHE_DIR/SUB owned by this user, or nothing when the cache is
+#     bypassed (NO_CACHE=1, $ALIEN_NO_DERIVED_CACHE=1, $ALIEN_SCRIPT_NO_CACHE=1) or the directory is unusable. It drops
+#     the .alien-cache-marker that `make clean-cache` requires only into a directory holding nothing but cache entries.
+#  derived_fetch ENTRY DEST TMPL: install ENTRY into DEST by atomic rename, only when its 64-hex ENTRY.sha256 sidecar
+#     matches the bytes actually copied.
+#  derived_store SRC ENTRY: copy first, then hash the copy, and publish ENTRY.sha256 BEFORE ENTRY, so a concurrent
+#     reader never sees an entry whose sidecar is missing, stale or unverifiable.
+#  derived_trim DIR KEEP: drop the least recently modified entries of DIR beyond KEEP, each with its sidecar.
+DERIVED_SH = derived_dir() { _dc="$${DERIVED_CACHE_DIR:-}"; \
+	if [ "$(NO_CACHE)" != 0 ] || [ "$${ALIEN_NO_DERIVED_CACHE:-0}" = 1 ] || [ "$${ALIEN_SCRIPT_NO_CACHE:-0}" = 1 ]; then return 0; fi; \
+	while [ -n "$$_dc" ] && [ "$$_dc" != / ] && [ "$$_dc" != "$${_dc%/}" ]; do _dc="$${_dc%/}"; done; \
+	{ [ -n "$$_dc" ] && [ "$$_dc" != / ] && [ ! -L "$$_dc" ]; } || return 0; \
+	case "$$_dc" in /*) [ "$$(realpath -m -- "$$_dc" 2>/dev/null)" = "$$_dc" ] || return 0 ;; esac; \
+	_fresh=0; [ -e "$$_dc" ] || _fresh=1; \
+	( umask 077; mkdir -p -- "$$_dc/$$1" ) 2>/dev/null || return 0; \
+	{ [ -d "$$_dc" ] && [ ! -L "$$_dc" ] && [ -d "$$_dc/$$1" ] && [ ! -L "$$_dc/$$1" ]; } || return 0; \
+	{ [ "$$(stat -c '%u:%a' -- "$$_dc" 2>/dev/null)" = "$$(id -u):700" ] && [ "$$(stat -c %u -- "$$_dc/$$1" 2>/dev/null)" = "$$(id -u)" ]; } || { chmod 700 -- "$$_dc" "$$_dc/$$1" 2>/dev/null || return 0; }; \
+	[ "$$(stat -c '%u:%a' -- "$$_dc" 2>/dev/null)" = "$$(id -u):700" ] || return 0; \
+	derived_mark "$$_dc" "$$_fresh"; \
+	printf '%s' "$$_dc/$$1"; }; \
+derived_mark() { { [ -e "$$1/.alien-cache-marker" ] || [ -L "$$1/.alien-cache-marker" ]; } && return 0; \
+	if [ "$$2" != 1 ]; then \
+		for _e in "$$1"/* "$$1"/.[!.]*; do [ -e "$$_e" ] || [ -L "$$_e" ] || continue; \
+			case "$${_e\#\#*/}" in assemble|templates|render|doclinks|.tmp.*) ;; *) return 0;; esac; \
+		done; \
+	fi; \
+	_mt=$$(mktemp "$$1/.tmp.mark.XXXXXX" 2>/dev/null) || return 0; \
+	if ( umask 077; printf 'alien cache directory created by the Makefile; make clean-cache may delete it\n' > "$$_mt" ) && chmod 600 -- "$$_mt" && mv -f -- "$$_mt" "$$1/.alien-cache-marker"; then _mt=""; else rm -f -- "$$_mt"; _mt=""; fi; \
+	return 0; }; \
+derived_fetch() { { [ -n "$$1" ] && [ -f "$$1" ] && [ ! -L "$$1" ] && [ -f "$$1.sha256" ] && [ ! -L "$$1.sha256" ] && [ ! -L "$$2" ]; } || return 1; \
+	_want=$$(cat -- "$$1.sha256" 2>/dev/null) || _want=""; \
+	case "$$_want" in *[!0-9a-f]*|"") return 1 ;; esac; \
+	[ "$${\#_want}" = 64 ] || return 1; \
+	dtmp=$$(mktemp "$$3") || return 1; \
+	if cp -- "$$1" "$$dtmp" && _got=$$(sha256sum -- "$$dtmp" | cut -d' ' -f1) && [ "$$_want" = "$$_got" ] && chmod 644 -- "$$dtmp" && mv -f -- "$$dtmp" "$$2"; then dtmp=""; return 0; fi; \
+	rm -f -- "$$dtmp"; dtmp=""; echo "[CACHE] derived entry $$1 failed its sha256 check; regenerating" >&2; return 1; }; \
+derived_store() { { [ -n "$$2" ] && [ -f "$$1" ] && [ ! -L "$$1" ]; } || return 1; _sd=$$(dirname -- "$$2"); \
+	s1=$$(mktemp "$$_sd/.tmp.XXXXXX") || return 1; \
+	s2=$$(mktemp "$$_sd/.tmp.XXXXXX") || { rm -f -- "$$s1"; s1=""; return 1; }; \
+	if cp -- "$$1" "$$s2" && _sum=$$(sha256sum -- "$$s2" | cut -d' ' -f1) && [ -n "$$_sum" ] && \
+	   printf '%s\n' "$$_sum" > "$$s1" && chmod 600 -- "$$s1" "$$s2" && mv -f -- "$$s1" "$$2.sha256"; then \
+		s1=""; if mv -f -- "$$s2" "$$2"; then s2=""; return 0; fi; rm -f -- "$$2.sha256"; \
+	fi; \
+	[ -z "$$s1" ] || rm -f -- "$$s1"; [ -z "$$s2" ] || rm -f -- "$$s2"; s1=""; s2=""; return 1; }; \
+derived_trim() { { [ -n "$$1" ] && [ -d "$$1" ] && [ ! -L "$$1" ]; } || return 0; \
+	_n=$$(ls -1 -- "$$1" 2>/dev/null | grep -c '\.aln$$' || true); \
+	[ "$$_n" -gt "$$2" ] || return 0; \
+	ls -1t -- "$$1" 2>/dev/null | grep '\.aln$$' | tail -n +$$(($$2 + 1)) | while IFS= read -r _f; do \
+		case "$$_f" in ''|.*) continue;; esac; rm -f -- "$$1/$$_f" "$$1/$$_f.sha256"; \
+	done; return 0; }
 
 SCRIPT_CACHE_SH = cache_dir="$(BUILD_CACHE_DIR)"; \
 if [ "$(NO_CACHE)" = "1" ]; then \
@@ -62,7 +132,7 @@ else \
 fi
 endef
 
-.PHONY: all check deps compiler compiler-fast tools render-src test test-exp test-acr test-acr-a64 verify-acr bench-acr fuzz verify examples bench update-bench-docs sync-doc-links bootstrap assemble air-m2-selftest air-m3-selftest air-m4b-selftest air-m4b-jit-selftest air-m5a-selftest air-m5b-selftest air-m6-selftest air-m6-selfhost check-deps setup-deps clean clean-cache
+.PHONY: all check deps compiler compiler-fast tools render-src test test-exp test-acr test-acr-a64 verify-acr bench-acr fuzz verify examples bench update-bench-docs sync-doc-links bootstrap assemble air-m2-selftest air-m3-selftest air-m4b-selftest air-m4b-jit-selftest air-m5a-selftest air-m5b-selftest air-m6-selftest air-m6-selfhost check-deps setup-deps setup-git-merge clean clean-cache
 
 all: build/alien-compiler tools
 ifeq ($(NO_RENDER),0)
@@ -285,10 +355,43 @@ assemble: src/xa_compiler_all.aln
 # (tests/run_air_m4b_gen_templates.aln: strict BEGIN/END markers per shard, everything outside the regions kept, and
 # only the shards whose bytes changed rewritten). Run it after any change to the portable runtime, the AIR pipeline or
 # the x86-64 backend; tests/run_air_m4b_selftest.aln fails while stale.
-# air-m4b-templates / air-m4b-templates-check are aliases.
+# air-m4b-templates / air-m4b-templates-check are aliases. A regeneration is also published to the shared derived
+# cache (keyed by the compiler, build/alien, build/alien-run, the generator sources and every compiler module), so the
+# same regeneration in another worktree or after a branch switch is installed in milliseconds. The shards are cached
+# and installed as one all-or-nothing set; NO_CACHE=1 always re-runs the generator and templates-check never consults
+# the cache.
 .PHONY: templates templates-check air-m4b-templates air-m4b-templates-check
 templates: assemble | build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" COMPILER="$(COMPILER)" ./tests/run_air_m4b_gen_templates.aln
+	@set -eu; $(DERIVED_SH); dtmp=""; s1=""; s2=""; stage=""; \
+	trap '[ -z "$$dtmp" ] || rm -f -- "$$dtmp"; [ -z "$$s1" ] || rm -f -- "$$s1"; [ -z "$$s2" ] || rm -f -- "$$s2"; [ -z "$$stage" ] || rm -rf -- "$$stage"' EXIT; \
+	trap 'exit 1' HUP INT TERM; \
+	cdir=$$(derived_dir templates); key=""; hit=0; keysrc=""; \
+	if [ -n "$$cdir" ] && [ -x "$(COMPILER)" ] && [ -x build/alien ] && [ -x build/alien-run ] && \
+	   keysrc=$$(sha256sum -- Makefile "$(COMPILER)" build/alien build/alien-run $(TMPL_GEN_SRCS) $(COMPILER_MODULES) 2>/dev/null); then \
+		key=$$(printf 'templates-v3\n%s\n' "$$keysrc" | sha256sum | cut -d' ' -f1); \
+		stage=$$(mktemp -d src/.tmplstage.XXXXXX); \
+		hit=1; \
+		for m in $(TMPL_SHARDS); do \
+			b=$${m##*/}; \
+			derived_fetch "$$cdir/$$key.$$b" "$$stage/$$b" "$$stage/.tmp.XXXXXX" || { hit=0; break; }; \
+		done; \
+		if [ "$$hit" = 1 ]; then \
+			for m in $(TMPL_SHARDS); do \
+				b=$${m##*/}; \
+				if ! cmp -s "$$stage/$$b" "$$m"; then mv -fT -- "$$stage/$$b" "$$m"; fi; \
+			done; \
+			echo "[CACHE HIT] $(words $(TMPL_SHARDS)) x86-64 template shards from $$cdir (restored from the shared derived cache; use NO_CACHE=1 to re-run the generator)"; \
+		fi; \
+		rm -rf -- "$$stage"; stage=""; \
+	fi; \
+	if [ "$$hit" = 0 ]; then \
+		$(SCRIPT_CACHE_SH); \
+		PATH="$(TOOL_PATH)" COMPILER="$(COMPILER)" ./tests/run_air_m4b_gen_templates.aln; \
+		if [ -n "$$key" ]; then \
+			for m in $(TMPL_SHARDS); do b=$${m##*/}; derived_store "$$m" "$$cdir/$$key.$$b" || true; done; \
+			derived_trim "$$cdir" 28; \
+		fi; \
+	fi
 	@$(MAKE) assemble
 
 templates-check: assemble | build/alien-run
@@ -424,12 +527,29 @@ check-deps:
 setup-deps:
 	./tools/scripts/setup-deps.sh
 
+# Register the zero-conflict merge driver for the generated files .gitattributes marks merge=alien-derived
+# (src/xa_compiler_all.aln, src/xa_air_rt_x64_tmpl*.aln, docs/rendered/*/**). Idempotent, local to this checkout.
+setup-git-merge:
+	@set -eu; \
+	command -v git >/dev/null 2>&1 || { echo "[setup-git-merge] git not found in PATH" >&2; exit 1; }; \
+	git rev-parse --git-dir >/dev/null 2>&1 || { echo "[setup-git-merge] not inside a git checkout" >&2; exit 1; }; \
+	[ -x tools/scripts/git-merge-derived.sh ] || { echo "[setup-git-merge] tools/scripts/git-merge-derived.sh is missing or not executable" >&2; exit 1; }; \
+	git config --local merge.alien-derived.driver 'if [ -x ./tools/scripts/git-merge-derived.sh ]; then ./tools/scripts/git-merge-derived.sh %O %A %B %P; else git merge-file -L ours -L base -L theirs %A %O %B; fi'; \
+	git config --local merge.alien-derived.name "Alien generated/derived file resolver (regenerate after merging)"; \
+	echo "[setup-git-merge] merge.alien-derived installed in $$(git rev-parse --git-common-dir)/config"; \
+	echo "[setup-git-merge] generated files now merge without conflict markers; rerun the regen target the driver names"
+
 clean:
 	rm -rf build .xao_cache
 
 clean-cache:
-	@set -u; for d in "$(BUILD_CACHE_DIR)" "$(XAO_CACHE_DIR)"; do \
-		if [ -z "$$d" ] || [ "$$d" = "/" ] || [ "$$d" = "$$HOME" ]; then echo "[clean-cache] refusing unsafe cache dir '$$d'" >&2; continue; fi; \
+	@set -u; for d in "$(BUILD_CACHE_DIR)" "$(XAO_CACHE_DIR)" "$$DERIVED_CACHE_DIR"; do \
+		[ -n "$$d" ] || continue; \
+		d=$$(realpath -m -- "$$d" 2>/dev/null || printf '%s' "$$d"); \
+		cur=$$(realpath -m -- "$(CURDIR)" 2>/dev/null || printf '%s' "$(CURDIR)"); \
+		home=$$(realpath -m -- "$$HOME" 2>/dev/null || printf '%s' "$$HOME"); \
+		case "$$cur/" in "$$d"/*) echo "[clean-cache] refusing '$$d': it contains the working tree" >&2; continue;; esac; \
+		if [ "$$d" = "/" ] || [ "$$d" = "$$home" ] || [ "$$d" = "$$cur" ]; then echo "[clean-cache] refusing unsafe cache dir '$$d'" >&2; continue; fi; \
 		[ -e "$$d" ] || continue; \
 		if [ -L "$$d" ] || [ ! -d "$$d" ]; then echo "[clean-cache] refusing '$$d': not a plain directory" >&2; continue; fi; \
 		if [ -f "$$d/.alien-cache-marker" ] && [ ! -L "$$d/.alien-cache-marker" ]; then rm -rf -- "$$d"; echo "[clean-cache] removed $$d"; \
