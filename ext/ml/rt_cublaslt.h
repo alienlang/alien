@@ -88,6 +88,10 @@ struct RtCublasLt {
     RtLtTransform transpose;
     RtLtStreamBufs bufs[RT_CUBLAS_MAX_WORKSPACES];
     int n_bufs;
+    /* Buffers of freed streams that a live CUDA Graph may still replay against: detached from
+     * bufs (so a recycled CUstream address gets fresh buffers) and freed once no graph is live. */
+    RtLtStreamBufs *retired;
+    int n_retired, cap_retired;
     uint64_t clock;
     RtLtEntry entries[RT_LT_CACHE_SIZE];
     cublasStatus_t (*create)(RtLtHandle *);
@@ -129,6 +133,60 @@ static void rt_lt_free_scratch(RtState *st, RtLtScratch *scratch) {
     }
 }
 
+/* Frees one stream's workspace and every scratch generation it still holds. */
+static void rt_lt_free_bufs(RtState *st, RtLtStreamBufs *bufs) {
+    if (bufs->workspace) st->cu.cuMemFree_v2(bufs->workspace);
+    rt_lt_free_scratch(st, bufs->scratch);
+    bufs->workspace = 0;
+    bufs->scratch = NULL;
+}
+
+/* True while any CUDA Graph exec exists, since a replay may use any stream's Lt buffers. */
+static bool rt_lt_graphs_live(const RtState *st) {
+    for (int i = 1; i < RT_MAX_CGRAPHS; ++i) {
+        if (st->cgraphs[i].in_use) return true;
+    }
+    return false;
+}
+
+/* Frees the retired buffers of freed streams once no CUDA Graph can replay against them. Called
+ * from rt_cgraph_discard; a capture defers it because cuMemFree would invalidate the capture. */
+static void rt_cublaslt_reap_retired(RtState *st) {
+    struct RtCublasLt *lt = st->cublaslt;
+    if (!lt || lt->n_retired == 0 || st->cu.is_capturing || rt_lt_graphs_live(st)) return;
+    for (int i = 0; i < lt->n_retired; ++i) rt_lt_free_bufs(st, &lt->retired[i]);
+    lt->n_retired = 0;
+}
+
+/* STREAM_FREE hook (the stream is already synchronized): detaches the stream's workspace and
+ * scratch so neither the 20-entry table nor a recycled CUstream address keeps them. They are
+ * freed now, or retired until the last live CUDA Graph is destroyed. */
+static void rt_cublaslt_on_stream_free(RtState *st, CUstream stream) {
+    struct RtCublasLt *lt = st->cublaslt;
+    if (!lt) return;
+    rt_cublaslt_reap_retired(st);
+    for (int i = 0; i < lt->n_bufs; ++i) {
+        if (lt->bufs[i].stream != stream) continue;
+        RtLtStreamBufs gone = lt->bufs[i];
+        lt->bufs[i] = lt->bufs[--lt->n_bufs];
+        memset(&lt->bufs[lt->n_bufs], 0, sizeof(lt->bufs[lt->n_bufs]));
+        if (!rt_lt_graphs_live(st) && !st->cu.is_capturing) {
+            rt_lt_free_bufs(st, &gone);
+            return;
+        }
+        if (lt->n_retired == lt->cap_retired) {
+            int cap = lt->cap_retired ? lt->cap_retired * 2 : 8;
+            RtLtStreamBufs *grown = (RtLtStreamBufs *)realloc(lt->retired, (size_t)cap * sizeof(*grown));
+            if (!grown) return; /* Leak rather than free VRAM a live graph may still use. */
+            lt->retired = grown;
+            lt->cap_retired = cap;
+        }
+        gone.stream = NULL;
+        lt->retired[lt->n_retired++] = gone;
+        return;
+    }
+}
+
 static void rt_cublaslt_shutdown(RtState *st) {
     struct RtCublasLt *lt = st->cublaslt;
     if (!lt) return;
@@ -136,10 +194,9 @@ static void rt_cublaslt_shutdown(RtState *st) {
     if (lt->pref) lt->pref_destroy(lt->pref);
     if (lt->transpose) lt->transform_destroy(lt->transpose);
     if (lt->handle) lt->destroy(lt->handle);
-    for (int i = 0; i < lt->n_bufs; ++i) {
-        if (lt->bufs[i].workspace) st->cu.cuMemFree_v2(lt->bufs[i].workspace);
-        rt_lt_free_scratch(st, lt->bufs[i].scratch);
-    }
+    for (int i = 0; i < lt->n_bufs; ++i) rt_lt_free_bufs(st, &lt->bufs[i]);
+    for (int i = 0; i < lt->n_retired; ++i) rt_lt_free_bufs(st, &lt->retired[i]);
+    free(lt->retired);
     if (lt->lib) dlclose(lt->lib);
     free(lt);
     st->cublaslt = NULL;
@@ -517,6 +574,7 @@ static int rt_cublaslt_try_dispatch(RtState *st, const char *verb, char **toks, 
         return -1;
     }
     struct RtCublasLt *lt = st->cublaslt;
+    rt_cublaslt_reap_retired(st);
     RtLtStreamBufs *bufs = NULL;
     if (lt && !(bufs = rt_lt_stream_bufs(st, errbuf, errsz))) {
         strcpy(errcode, st->cu.is_capturing ? "ERR_CAPTURE" : "ERR_CUDA");
