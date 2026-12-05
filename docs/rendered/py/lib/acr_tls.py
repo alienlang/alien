@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 413 fns, 11 structs | 61 effectful]
+# [Alien pure view (python) | 415 fns, 12 structs | 61 effectful]
 # effects: spawn=3
 from __future__ import annotations
 from dataclasses import dataclass
@@ -4923,16 +4923,27 @@ def acr_tls__x509_issuer_valid(cert: AcrTls__X509Certificate, now: int) -> bool:
         else None
     )
 
-# Return t if issuer is a valid CA within pathLenConstraint that verifies cert's signature.
+# Outcome of one path search: ok when a trusted path was found, budget the signature-verification
+# allowance left, so an exhaustive search can never cost more checks than it started with.
+@dataclass(frozen=True)
+class AcrTls__X509PathRes:
+    ok: bool
+    budget: int
+
+# Signature verifications one chain validation may spend in total (matching Go's crypto/x509 budget).
+# Colliding CA candidates would otherwise make path building factorial in the chain length.
 # local
-def acr_tls__x509_issuer_signs_cert(cert: AcrTls__X509Certificate, issuer: AcrTls__X509Certificate, now: int, ca_below: int) -> bool:
+def acr_tls__x509_max_sig_checks() -> int:
+    return 100
+
+# Signature-free issuer preconditions: name chaining, validity, CA role and pathLenConstraint.
+# local
+def acr_tls__x509_issuer_eligible(cert: AcrTls__X509Certificate, issuer: AcrTls__X509Certificate, now: int, ca_below: int) -> bool:
     return (
         (
             (
-                acr_tls__x509_verify_signature(cert, issuer)
-                if ((acr_tls__x509certificate_path_len(issuer) < 0) or
-                    (ca_below <= acr_tls__x509certificate_path_len(issuer)))
-                else None
+                al_bool((acr_tls__x509certificate_path_len(issuer) < 0)) or
+                al_bool((ca_below <= acr_tls__x509certificate_path_len(issuer)))
             )
             if al_truthy(acr_tls__x509_issuer_valid(issuer, now))
             else None
@@ -4941,15 +4952,20 @@ def acr_tls__x509_issuer_signs_cert(cert: AcrTls__X509Certificate, issuer: AcrTl
         else None
     )
 
-# Try every matching trust anchor in roots so key-rotated bundles with duplicate Subject DNs succeed.
+# Try every matching trust anchor in roots so key-rotated bundles with duplicate Subject DNs succeed,
+# charging each signature check against budget.
 # local
-def acr_tls__x509_try_roots(cert: AcrTls__X509Certificate, roots: list[AcrTls__X509Certificate], now: int, ca_below: int) -> bool:
+def acr_tls__x509_try_roots(cert: AcrTls__X509Certificate, roots: list[AcrTls__X509Certificate], now: int, ca_below: int, budget: int) -> AcrTls__X509PathRes:
     if (roots is None):
-        return None
-    elif al_truthy(acr_tls__x509_issuer_signs_cert(cert, head(roots), now, ca_below)):
-        return True
+        return acr_tls__make_x509pathres(None, budget)
+    elif (budget <= 0):
+        return acr_tls__make_x509pathres(None, 0)
+    elif (not al_truthy(acr_tls__x509_issuer_eligible(cert, head(roots), now, ca_below))):
+        return acr_tls__x509_try_roots(cert, tail(roots), now, ca_below, budget)
+    elif al_truthy(acr_tls__x509_verify_signature(cert, head(roots))):
+        return acr_tls__make_x509pathres(True, al_wrap((budget - 1)))
     else:
-        return acr_tls__x509_try_roots(cert, tail(roots), now, ca_below)
+        return acr_tls__x509_try_roots(cert, tail(roots), now, ca_below, al_wrap((budget - 1)))
 
 # EKU permits purpose: clientAuth when client-auth, else serverAuth (both hold when EKU is absent).
 # local
@@ -4971,29 +4987,42 @@ def acr_tls__x509_without(certs: list[AcrTls__X509Certificate], used: AcrTls__X5
 
 # Try every matching intermediate candidate in cands and continue path building toward roots; each
 # intermediate's EKU, when present, must permit the leaf's purpose. A used intermediate is removed
-# from the remaining pool, so cross-signing peer-supplied CAs cannot loop and the search is bounded by
-# the pool size (which mTLS servers cap via tls-max-client-chain).
+# from the remaining pool, so cross-signing peer-supplied CAs cannot loop, and every signature check
+# is charged against budget: a pool of interchangeable CAs costs at most budget checks in total
+# rather than exploring its orderings. Candidates are never skipped on identity, so a cross-signed
+# or renewed intermediate sharing a subject and key with a rejected one is still tried.
 # local
-def acr_tls__x509_try_intermediates(cert: AcrTls__X509Certificate, cands: list[AcrTls__X509Certificate], all_inter: list[AcrTls__X509Certificate], roots: list[AcrTls__X509Certificate], now: int, ca_below: int, depth: int, client_auth: bool) -> bool:
+def acr_tls__x509_try_intermediates(cert: AcrTls__X509Certificate, cands: list[AcrTls__X509Certificate], all_inter: list[AcrTls__X509Certificate], roots: list[AcrTls__X509Certificate], now: int, ca_below: int, depth: int, client_auth: bool, budget: int) -> AcrTls__X509PathRes:
     if (cands is None):
-        return None
-    elif (al_truthy(acr_tls__x509_eku_permits(head(cands), client_auth)) and
-        al_truthy(acr_tls__x509_issuer_signs_cert(cert, head(cands), now, ca_below)) and
-        al_truthy(acr_tls__x509_validate_path_loop(head(cands), acr_tls__x509_without(all_inter, head(cands), None), roots, now, al_wrap((ca_below + 1)), al_wrap((depth + 1)), client_auth))):
-        return True
+        return acr_tls__make_x509pathres(None, budget)
+    elif (budget <= 0):
+        return acr_tls__make_x509pathres(None, 0)
     else:
-        return acr_tls__x509_try_intermediates(cert, tail(cands), all_inter, roots, now, ca_below, depth, client_auth)
+        cand = head(cands)
+        if ((not al_truthy(acr_tls__x509_eku_permits(cand, client_auth))) or
+            (not al_truthy(acr_tls__x509_issuer_eligible(cert, cand, now, ca_below)))):
+            return acr_tls__x509_try_intermediates(cert, tail(cands), all_inter, roots, now, ca_below, depth, client_auth, budget)
+        elif (not al_truthy(acr_tls__x509_verify_signature(cert, cand))):
+            return acr_tls__x509_try_intermediates(cert, tail(cands), all_inter, roots, now, ca_below, depth, client_auth, al_wrap((budget - 1)))
+        else:
+            deeper = acr_tls__x509_validate_path_loop(cand, acr_tls__x509_without(all_inter, cand, None), roots, now, al_wrap((ca_below + 1)), al_wrap((depth + 1)), client_auth, al_wrap((budget - 1)))
+            if al_truthy(acr_tls__x509pathres_ok(deeper)):
+                return deeper
+            else:
+                return acr_tls__x509_try_intermediates(cert, tail(cands), all_inter, roots, now, ca_below, depth, client_auth, acr_tls__x509pathres_budget(deeper))
 
-# Validate a leaf-to-anchor path across all matching roots and intermediates with CA and pathLen constraints.
+# Validate a leaf-to-anchor path across all matching roots and intermediates with CA and pathLen
+# constraints, bounded by the depth limit and the shared signature-verification budget.
 # local
-def acr_tls__x509_validate_path_loop(cert: AcrTls__X509Certificate, intermediates: list[AcrTls__X509Certificate], roots: list[AcrTls__X509Certificate], now: int, ca_below: int, depth: int, client_auth: bool) -> bool:
-    if (depth > 16):
-        return None
+def acr_tls__x509_validate_path_loop(cert: AcrTls__X509Certificate, intermediates: list[AcrTls__X509Certificate], roots: list[AcrTls__X509Certificate], now: int, ca_below: int, depth: int, client_auth: bool, budget: int) -> AcrTls__X509PathRes:
+    if ((depth > 16) or (budget <= 0)):
+        return acr_tls__make_x509pathres(None, (0 if (budget <= 0) else budget))
     else:
-        return al_or(
-            acr_tls__x509_try_roots(cert, roots, now, ca_below),
-            lambda: acr_tls__x509_try_intermediates(cert, intermediates, intermediates, roots, now, ca_below, depth, client_auth)
-        )
+        r = acr_tls__x509_try_roots(cert, roots, now, ca_below, budget)
+        if al_truthy(acr_tls__x509pathres_ok(r)):
+            return r
+        else:
+            return acr_tls__x509_try_intermediates(cert, intermediates, intermediates, roots, now, ca_below, depth, client_auth, acr_tls__x509pathres_budget(r))
 
 # Require leaf digitalSignature when keyUsage is present and the purpose EKU when EKU is present.
 # local
@@ -5008,32 +5037,37 @@ def acr_tls__x509_leaf_usage_ok(cert: AcrTls__X509Certificate, client_auth: bool
         else None
     )
 
-# Validate endpoint identity, validity, usage constraints and its path to one PEM trust anchor.
+# Validate endpoint identity, validity, usage constraints and its path to one PEM trust anchor,
+# spending at most x509-max-sig-checks signature verifications on the whole search.
 # local
 def acr_tls__x509_validate_chain(chain: list[AcrTls__X509Certificate], roots: list[AcrTls__X509Certificate], hostname: str, now: int) -> bool:
     return (
         (
             (
                 (
-                    lambda leaf:
-                        (
+                    (
+                        lambda leaf:
                             (
                                 (
                                     (
-                                        acr_tls__x509_validate_path_loop(leaf, tail(chain), roots, now, 0, 0, None)
-                                        if al_truthy(acr_tls__x509_endpoint_match(hostname, acr_tls__x509certificate_san_dns_names(leaf), acr_tls__x509certificate_san_ip_names(leaf), acr_tls__x509certificate_common_name(leaf), acr_tls__x509certificate_san_present(leaf)))
+                                        (
+                                            acr_tls__x509pathres_ok(acr_tls__x509_validate_path_loop(leaf, tail(chain), roots, now, 0, 0, None, acr_tls__x509_max_sig_checks()))
+                                            if al_truthy(acr_tls__x509_endpoint_match(hostname, acr_tls__x509certificate_san_dns_names(leaf), acr_tls__x509certificate_san_ip_names(leaf), acr_tls__x509certificate_common_name(leaf), acr_tls__x509certificate_san_present(leaf)))
+                                            else None
+                                        )
+                                        if al_truthy(acr_tls__x509_leaf_usage_ok(leaf, None))
                                         else None
                                     )
-                                    if al_truthy(acr_tls__x509_leaf_usage_ok(leaf, None))
+                                    if (now <= acr_tls__x509certificate_not_after(leaf))
                                     else None
                                 )
-                                if (now <= acr_tls__x509certificate_not_after(leaf))
+                                if (now >= acr_tls__x509certificate_not_before(leaf))
                                 else None
                             )
-                            if (now >= acr_tls__x509certificate_not_before(leaf))
-                            else None
-                        )
-                )(head(chain))
+                    )(head(chain))
+                    if (al_len(chain) <= acr_tls__tls_max_peer_chain())
+                    else None
+                )
                 if (now >= 0)
                 else None
             )
@@ -5052,21 +5086,25 @@ def acr_tls__x509_validate_client_chain(chain: list[AcrTls__X509Certificate], ro
         (
             (
                 (
-                    lambda leaf:
-                        (
+                    (
+                        lambda leaf:
                             (
                                 (
-                                    acr_tls__x509_validate_path_loop(leaf, tail(chain), roots, now, 0, 0, True)
-                                    if al_truthy(acr_tls__x509_leaf_usage_ok(leaf, True))
+                                    (
+                                        acr_tls__x509pathres_ok(acr_tls__x509_validate_path_loop(leaf, tail(chain), roots, now, 0, 0, True, acr_tls__x509_max_sig_checks()))
+                                        if al_truthy(acr_tls__x509_leaf_usage_ok(leaf, True))
+                                        else None
+                                    )
+                                    if (now <= acr_tls__x509certificate_not_after(leaf))
                                     else None
                                 )
-                                if (now <= acr_tls__x509certificate_not_after(leaf))
+                                if (now >= acr_tls__x509certificate_not_before(leaf))
                                 else None
                             )
-                            if (now >= acr_tls__x509certificate_not_before(leaf))
-                            else None
-                        )
-                )(head(chain))
+                    )(head(chain))
+                    if (al_len(chain) <= acr_tls__tls_max_peer_chain())
+                    else None
+                )
                 if (now >= 0)
                 else None
             )
@@ -5247,7 +5285,8 @@ def acr_tls__tls_client_flight(fd: int, hk: dict[str, str], tr: str, cfg: AcrTls
         elif al_num_eq(al_at(msg, 0), 11):
             require_ca = acr_tls__tlsclientcfg_require_ca(cfg)
             pin = acr_tls__tlsclientcfg_pin(cfg)
-            ders = acr_tls__tls_extract_cert_chain(msg)
+            ders0 = acr_tls__tls_extract_cert_chain(msg)
+            ders = (None if ((ders0 is None) or (al_len(ders0) > acr_tls__tls_max_peer_chain())) else ders0)
             ed_key = (None if (ders is None) else acr_tls__tls_extract_cert_ed25519_pub(head(ders)))
             fast_key = (None if (ed_key is None) else acr_tls__make_x509publickey(sym("ed25519"), ed_key, 0))
             chain = (
@@ -5656,6 +5695,12 @@ def acr_tls__tls_server_read_fin(fd: int, cfg: AcrTls__TLSServerCfg, hk: dict[st
 # local
 def acr_tls__tls_max_client_chain() -> int:
     return 5
+
+# Most certificates any peer chain (server or client) may carry before it is rejected unparsed, so a
+# chain of colliding CA candidates cannot drive path building at all.
+# local
+def acr_tls__tls_max_peer_chain() -> int:
+    return 16
 
 # Authenticate a client Certificate: the chain must validate to a client root for clientAuth, then its
 # CertificateVerify must sign the transcript through that Certificate with the client context.

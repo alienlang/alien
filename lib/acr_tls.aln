@@ -2999,20 +2999,32 @@
          (x509certificate-is-ca cert)
          (or (not (x509certificate-key-usage-present cert)) (x509certificate-key-cert-sign cert))))
 
-  ;; Return t if issuer is a valid CA within pathLenConstraint that verifies cert's signature.
-  (def- x509-issuer-signs-cert ((cert X509Certificate) (issuer X509Certificate) (now i64) (ca-below i64)) -> bool
+  ;; Outcome of one path search: ok when a trusted path was found, budget the signature-verification
+  ;; allowance left, so an exhaustive search can never cost more checks than it started with.
+  (struct X509PathRes (ok bool) (budget i64))
+
+  ;; Signature verifications one chain validation may spend in total (matching Go's crypto/x509 budget).
+  ;; Colliding CA candidates would otherwise make path building factorial in the chain length.
+  (def- x509-max-sig-checks () -> i64 100)
+
+  ;; Signature-free issuer preconditions: name chaining, validity, CA role and pathLenConstraint.
+  (def- x509-issuer-eligible ((cert X509Certificate) (issuer X509Certificate) (now i64) (ca-below i64)) -> bool
     (and (equal (x509certificate-issuer cert) (x509certificate-subject issuer))
          (x509-issuer-valid issuer now)
          (or (fx< (x509certificate-path-len issuer) 0)
-             (fx<= ca-below (x509certificate-path-len issuer)))
-         (x509-verify-signature cert issuer)))
+             (fx<= ca-below (x509certificate-path-len issuer)))))
 
-  ;; Try every matching trust anchor in roots so key-rotated bundles with duplicate Subject DNs succeed.
-  (def- x509-try-roots ((cert X509Certificate) (roots (list X509Certificate)) (now i64) (ca-below i64)) -> bool
+  ;; Try every matching trust anchor in roots so key-rotated bundles with duplicate Subject DNs succeed,
+  ;; charging each signature check against budget.
+  (def- x509-try-roots ((cert X509Certificate) (roots (list X509Certificate)) (now i64) (ca-below i64)
+                        (budget i64)) -> X509PathRes
     (cond
-      ((null roots) nil)
-      ((x509-issuer-signs-cert cert (car roots) now ca-below) t)
-      (t (x509-try-roots cert (cdr roots) now ca-below))))
+      ((null roots) (make-x509pathres nil budget))
+      ((fx<= budget 0) (make-x509pathres nil 0))
+      ((not (x509-issuer-eligible cert (car roots) now ca-below))
+       (x509-try-roots cert (cdr roots) now ca-below budget))
+      ((x509-verify-signature cert (car roots)) (make-x509pathres t (fx- budget 1)))
+      (t (x509-try-roots cert (cdr roots) now ca-below (fx- budget 1)))))
 
   ;; EKU permits purpose: clientAuth when client-auth, else serverAuth (both hold when EKU is absent).
   (def- x509-eku-permits ((cert X509Certificate) (client-auth bool)) -> bool
@@ -3028,54 +3040,79 @@
 
   ;; Try every matching intermediate candidate in cands and continue path building toward roots; each
   ;; intermediate's EKU, when present, must permit the leaf's purpose. A used intermediate is removed
-  ;; from the remaining pool, so cross-signing peer-supplied CAs cannot loop and the search is bounded by
-  ;; the pool size (which mTLS servers cap via tls-max-client-chain).
+  ;; from the remaining pool, so cross-signing peer-supplied CAs cannot loop, and every signature check
+  ;; is charged against budget: a pool of interchangeable CAs costs at most budget checks in total
+  ;; rather than exploring its orderings. Candidates are never skipped on identity, so a cross-signed
+  ;; or renewed intermediate sharing a subject and key with a rejected one is still tried.
   (def- x509-try-intermediates ((cert X509Certificate) (cands (list X509Certificate))
                                 (all-inter (list X509Certificate)) (roots (list X509Certificate))
-                                (now i64) (ca-below i64) (depth i64) (client-auth bool)) -> bool
+                                (now i64) (ca-below i64) (depth i64) (client-auth bool)
+                                (budget i64)) -> X509PathRes
     (cond
-      ((null cands) nil)
-      ((and (x509-eku-permits (car cands) client-auth)
-            (x509-issuer-signs-cert cert (car cands) now ca-below)
-            (x509-validate-path-loop (car cands) (x509-without all-inter (car cands) nil) roots now (fx+ ca-below 1)
-              (fx+ depth 1) client-auth))
-       t)
-      (t (x509-try-intermediates cert (cdr cands) all-inter roots now ca-below depth client-auth))))
+      ((null cands) (make-x509pathres nil budget))
+      ((fx<= budget 0) (make-x509pathres nil 0))
+      (t
+       (let ((cand (car cands)))
+         (cond
+           ;; Eligibility and EKU are signature-free, so a rejection here costs no budget.
+           ((or (not (x509-eku-permits cand client-auth))
+                (not (x509-issuer-eligible cert cand now ca-below)))
+            (x509-try-intermediates cert (cdr cands) all-inter roots now ca-below depth client-auth
+              budget))
+           ((not (x509-verify-signature cert cand))
+            (x509-try-intermediates cert (cdr cands) all-inter roots now ca-below depth client-auth
+              (fx- budget 1)))
+           (t
+            (let ((deeper (x509-validate-path-loop cand (x509-without all-inter cand nil) roots now
+                            (fx+ ca-below 1) (fx+ depth 1) client-auth (fx- budget 1))))
+              (if (x509pathres-ok deeper)
+                deeper
+                (x509-try-intermediates cert (cdr cands) all-inter roots now ca-below depth client-auth
+                  (x509pathres-budget deeper))))))))))
 
-  ;; Validate a leaf-to-anchor path across all matching roots and intermediates with CA and pathLen constraints.
+  ;; Validate a leaf-to-anchor path across all matching roots and intermediates with CA and pathLen
+  ;; constraints, bounded by the depth limit and the shared signature-verification budget.
   (def- x509-validate-path-loop ((cert X509Certificate) (intermediates (list X509Certificate))
                                  (roots (list X509Certificate)) (now i64) (ca-below i64) (depth i64)
-                                 (client-auth bool)) -> bool
-    (if (fx> depth 16)
-      nil
-      (or (x509-try-roots cert roots now ca-below)
-          (x509-try-intermediates cert intermediates intermediates roots now ca-below depth client-auth))))
+                                 (client-auth bool) (budget i64)) -> X509PathRes
+    (if (or (fx> depth 16) (fx<= budget 0))
+      (make-x509pathres nil (if (fx<= budget 0) 0 budget))
+      (let ((r (x509-try-roots cert roots now ca-below budget)))
+        (if (x509pathres-ok r)
+          r
+          (x509-try-intermediates cert intermediates intermediates roots now ca-below depth client-auth
+            (x509pathres-budget r))))))
 
   ;; Require leaf digitalSignature when keyUsage is present and the purpose EKU when EKU is present.
   (def- x509-leaf-usage-ok ((cert X509Certificate) (client-auth bool)) -> bool
     (and (or (not (x509certificate-key-usage-present cert)) (x509certificate-digital-signature cert))
          (x509-eku-permits cert client-auth)))
 
-  ;; Validate endpoint identity, validity, usage constraints and its path to one PEM trust anchor.
+  ;; Validate endpoint identity, validity, usage constraints and its path to one PEM trust anchor,
+  ;; spending at most x509-max-sig-checks signature verifications on the whole search.
   (def- x509-validate-chain ((chain (list X509Certificate)) (roots (list X509Certificate))
                              (hostname str) (now i64)) -> bool
     (and (not (null chain)) (not (null roots)) (fx>= now 0)
+         (fx<= (len chain) (tls-max-peer-chain))
          (let ((leaf (car chain)))
            (and (fx>= now (x509certificate-not-before leaf)) (fx<= now (x509certificate-not-after leaf))
                 (x509-leaf-usage-ok leaf nil)
                 (x509-endpoint-match hostname (x509certificate-san-dns-names leaf)
                   (x509certificate-san-ip-names leaf)
                   (x509certificate-common-name leaf) (x509certificate-san-present leaf))
-                (x509-validate-path-loop leaf (cdr chain) roots now 0 0 nil)))))
+                (x509pathres-ok
+                  (x509-validate-path-loop leaf (cdr chain) roots now 0 0 nil (x509-max-sig-checks)))))))
 
   ;; Validate an mTLS client chain (no endpoint name): leaf validity, digitalSignature and clientAuth usage,
   ;; and a path to one client trust anchor whose intermediates also permit clientAuth.
   (def- x509-validate-client-chain ((chain (list X509Certificate)) (roots (list X509Certificate)) (now i64)) -> bool
     (and (not (null chain)) (not (null roots)) (fx>= now 0)
+         (fx<= (len chain) (tls-max-peer-chain))
          (let ((leaf (car chain)))
            (and (fx>= now (x509certificate-not-before leaf)) (fx<= now (x509certificate-not-after leaf))
                 (x509-leaf-usage-ok leaf t)
-                (x509-validate-path-loop leaf (cdr chain) roots now 0 0 t)))))
+                (x509pathres-ok
+                  (x509-validate-path-loop leaf (cdr chain) roots now 0 0 t (x509-max-sig-checks)))))))
 
   ;; Parse all certificates in a DER list, failing closed if any is malformed.
   (def- x509-parse-list ((ders (list str)) (acc (list X509Certificate))) -> (? (list X509Certificate))
@@ -3179,7 +3216,9 @@
                  (tls-client-flight fd hk (cat tr msg) cfg deadline 11 next rest pub cipher alpn algs peer))))
             ((fx= (byte msg 0) 11)
              (let* ((require-ca (tlsclientcfg-require-ca cfg)) (pin (tlsclientcfg-pin cfg))
-                    (ders (tls-extract-cert-chain msg))
+                    (ders0 (tls-extract-cert-chain msg))
+                    ;; Reject an over-long server chain before parsing or path building touches it.
+                    (ders (if (or (null ders0) (fx> (len ders0) (tls-max-peer-chain))) nil ders0))
                     (ed-key (if (null ders) nil (tls-extract-cert-ed25519-pub (car ders))))
                     (fast-key (if (null ed-key) nil (make-x509publickey 'ed25519 ed-key 0)))
                     (chain (if (or require-ca (null fast-key))
@@ -3416,6 +3455,10 @@
   ;; Most certificates (leaf plus intermediates) an unauthenticated mTLS client may present; this bounds
   ;; path-building work done before any client signature is checked.
   (def- tls-max-client-chain () -> i64 5)
+
+  ;; Most certificates any peer chain (server or client) may carry before it is rejected unparsed, so a
+  ;; chain of colliding CA candidates cannot drive path building at all.
+  (def- tls-max-peer-chain () -> i64 16)
 
   ;; Authenticate a client Certificate: the chain must validate to a client root for clientAuth, then its
   ;; CertificateVerify must sign the transcript through that Certificate with the client context.

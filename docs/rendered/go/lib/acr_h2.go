@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 205 fns, 40 structs | 80 effectful]
+// [Alien pure view (go) | 225 fns, 41 structs | 95 effectful]
 // effects: spawn=12
 package acr_h2
 
@@ -57,6 +57,7 @@ func alEqual(a, b any) bool { // structural equality
 		return alEq(a, b)
 	}
 }
+func alDiv(a, b int64) int64 { q := a / b; if a%b != 0 && (a < 0) != (b < 0) { return q - 1 }; return q } // floored
 func alMod(a, b int64) int64 { m := a % b; if m != 0 && (m < 0) != (b < 0) { return m + b }; return m } // floored
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
 func alShl(a, b int64) int64 { return int64(uint64(a) << (uint(b) & 63)) }
@@ -158,7 +159,7 @@ func alRecvTimeout(ms int64) any { _ = ms; return nil }
 
 // module acr_h2
 
-// export: h2transport, h2tcptransport, h2actortransport, h2transportcmd, h2trread, h2trwrite, h2trclose, h2transportreply, h2trreadres, h2trwriteres, h2trcloseres, h2frame, h2framedecoderes, h2frameok, h2frameneedmore, h2frameerr, hpackintres, hpackintok, hpackinterr, hpackctx, hpackdecoderes, hpackok, hpackerr, h2val, h2vint, h2vstr, h2vhdrs, h2reqmap, h2respmap, h2result, h2ok, h2streamreset, h2goawayerr, h2err, h2client, h2streamhandle, h2server, make-h2frame, h2frame-ftype, h2frame-flags, h2frame-stream-id, h2frame-payload, h2streamhandle-stream-id, hpackctx-entries, hpackctx-size, hpackctx-max-size, acr-h2-preface, acr-h2-encode-frame, acr-h2-decode-frame, acr-h2-frame-settings, acr-h2-frame-settings-ack, acr-h2-frame-ping, acr-h2-frame-goaway, acr-h2-frame-rst-stream, acr-h2-frame-window-update, acr-h2-hpack-int-encode, acr-h2-hpack-int-decode, acr-h2-huffman-encode, acr-h2-huffman-decode, acr-h2-hpack-new, acr-h2-hpack-set-max-size, acr-h2-hpack-set-proto-max, acr-h2-hpack-encode, acr-h2-hpack-decode, acr-h2-tcp-transport, acr-h2-make-transport, acr-h2-response, acr-h2-req-method, acr-h2-req-path, acr-h2-req-scheme, acr-h2-req-authority, acr-h2-req-headers, acr-h2-req-body, acr-h2-req-trailers, acr-h2-default-max-body, acr-h2-max-header-list, acr-h2-resp-status, acr-h2-resp-headers, acr-h2-resp-body, acr-h2-serve-transport, acr-h2-serve-transport-opts, acr-h2-start, acr-h2-start-opts, acr-h2-serve, acr-h2-port, acr-h2-stop, acr-h2-connect-transport, acr-h2-connect-transport-opts, acr-h2-connect, acr-h2-connect-opts, acr-h2-request, acr-h2-request-timeout, acr-h2-request-async, acr-h2-await, acr-h2-reset-stream, acr-h2-ping, acr-h2-close
+// export: h2transport, h2tcptransport, h2actortransport, h2transportcmd, h2trread, h2trwrite, h2trclose, h2transportreply, h2trreadres, h2trwriteres, h2trcloseres, h2frame, h2framedecoderes, h2frameok, h2frameneedmore, h2frameerr, hpackintres, hpackintok, hpackinterr, hpackctx, hpackdecoderes, hpackok, hpackerr, h2val, h2vint, h2vstr, h2vhdrs, h2reqmap, h2respmap, h2result, h2ok, h2streamreset, h2goawayerr, h2err, h2client, h2streamhandle, h2server, make-h2frame, h2frame-ftype, h2frame-flags, h2frame-stream-id, h2frame-payload, h2streamhandle-stream-id, hpackctx-entries, hpackctx-size, hpackctx-max-size, acr-h2-preface, acr-h2-encode-frame, acr-h2-decode-frame, acr-h2-frame-settings, acr-h2-frame-settings-ack, acr-h2-frame-ping, acr-h2-frame-goaway, acr-h2-frame-rst-stream, acr-h2-frame-window-update, acr-h2-hpack-int-encode, acr-h2-hpack-int-decode, acr-h2-huffman-encode, acr-h2-huffman-decode, acr-h2-hpack-new, acr-h2-hpack-set-max-size, acr-h2-hpack-set-proto-max, acr-h2-hpack-encode, acr-h2-hpack-decode, acr-h2-tcp-transport, acr-h2-make-transport, acr-h2-response, acr-h2-req-method, acr-h2-req-path, acr-h2-req-scheme, acr-h2-req-authority, acr-h2-req-headers, acr-h2-req-body, acr-h2-req-trailers, acr-h2-default-max-body, acr-h2-max-header-list, acr-h2-max-conn-buffer, acr-h2-max-pending-ctl, acr-h2-max-ctl-frames, acr-h2-reader-window, acr-h2-resp-status, acr-h2-resp-headers, acr-h2-resp-body, acr-h2-serve-transport, acr-h2-serve-transport-opts, acr-h2-start, acr-h2-start-opts, acr-h2-serve, acr-h2-port, acr-h2-stop, acr-h2-connect-transport, acr-h2-connect-transport-opts, acr-h2-connect, acr-h2-connect-opts, acr-h2-request, acr-h2-request-timeout, acr-h2-request-async, acr-h2-await, acr-h2-reset-stream, acr-h2-ping, acr-h2-close
 
 // import acr_net as net
 
@@ -424,6 +425,12 @@ type H2WSendRaw struct {
 
 func (H2WSendRaw) isH2WriterCmd() {}
 
+type H2WSendCtl struct {
+	Wire string
+}
+
+func (H2WSendCtl) isH2WriterCmd() {}
+
 type H2WOpenStream struct {
 	Sid int64
 }
@@ -485,6 +492,14 @@ type H2WResetIfOpen struct {
 }
 
 func (H2WResetIfOpen) isH2WriterCmd() {}
+
+type H2WGoAway struct {
+	LastSid int64
+	ErrCode int64
+	Debug string
+}
+
+func (H2WGoAway) isH2WriterCmd() {}
 
 type H2WGoAwayAndClose struct {
 	LastSid int64
@@ -616,6 +631,10 @@ type H2CliWriterEv struct {
 
 func (H2CliWriterEv) isH2ClientCmd() {}
 
+type H2CliCtlAck struct{}
+
+func (H2CliCtlAck) isH2ClientCmd() {}
+
 type H2CliInFrame struct {
 	Frame H2Frame
 }
@@ -675,9 +694,12 @@ func makeH2pingwait(token int64, replyTo *AlPid[H2ClientReply]) H2PingWait {
 	return H2PingWait{Token: token, ReplyTo: replyTo}
 }
 
-// Complete client coordinator state threaded through its actor loop.
+// Complete client coordinator state threaded through its actor loop; ctl-pending counts control
+// replies handed to the writer but not yet flushed, ctl-recv counts PING/SETTINGS frames received,
+// and rd-consumed counts frames awaiting a reader credit refill.
 type H2CliState struct {
 	Writer AlPid[H2WriterCmd]
+	Reader AlPid[H2ReaderMsg]
 	Authority string
 	Scheme string
 	NextSid int64
@@ -699,10 +721,13 @@ type H2CliState struct {
 	GotSettings bool
 	GoawayRecvd bool
 	MaxBody int64
+	CtlPending int64
+	CtlRecv int64
+	RdConsumed int64
 }
 
-func makeH2clistate(writer AlPid[H2WriterCmd], authority string, scheme string, nextSid int64, lastSent int64, hpack HpackCtx, streams map[int64]H2CliStream, queue []H2CliQueued, pings map[string]H2PingWait, pingSeq int64, contSid int64, contChunks []string, contEs bool, connWin int64, connConsumed int64, peerInitWin int64, peerMaxFrame int64, peerHdrTbl int64, peerMaxStreams int64, gotSettings bool, goawayRecvd bool, maxBody int64) H2CliState {
-	return H2CliState{Writer: writer, Authority: authority, Scheme: scheme, NextSid: nextSid, LastSent: lastSent, Hpack: hpack, Streams: streams, Queue: queue, Pings: pings, PingSeq: pingSeq, ContSid: contSid, ContChunks: contChunks, ContEs: contEs, ConnWin: connWin, ConnConsumed: connConsumed, PeerInitWin: peerInitWin, PeerMaxFrame: peerMaxFrame, PeerHdrTbl: peerHdrTbl, PeerMaxStreams: peerMaxStreams, GotSettings: gotSettings, GoawayRecvd: goawayRecvd, MaxBody: maxBody}
+func makeH2clistate(writer AlPid[H2WriterCmd], reader AlPid[H2ReaderMsg], authority string, scheme string, nextSid int64, lastSent int64, hpack HpackCtx, streams map[int64]H2CliStream, queue []H2CliQueued, pings map[string]H2PingWait, pingSeq int64, contSid int64, contChunks []string, contEs bool, connWin int64, connConsumed int64, peerInitWin int64, peerMaxFrame int64, peerHdrTbl int64, peerMaxStreams int64, gotSettings bool, goawayRecvd bool, maxBody int64, ctlPending int64, ctlRecv int64, rdConsumed int64) H2CliState {
+	return H2CliState{Writer: writer, Reader: reader, Authority: authority, Scheme: scheme, NextSid: nextSid, LastSent: lastSent, Hpack: hpack, Streams: streams, Queue: queue, Pings: pings, PingSeq: pingSeq, ContSid: contSid, ContChunks: contChunks, ContEs: contEs, ConnWin: connWin, ConnConsumed: connConsumed, PeerInitWin: peerInitWin, PeerMaxFrame: peerMaxFrame, PeerHdrTbl: peerHdrTbl, PeerMaxStreams: peerMaxStreams, GotSettings: gotSettings, GoawayRecvd: goawayRecvd, MaxBody: maxBody, CtlPending: ctlPending, CtlRecv: ctlRecv, RdConsumed: rdConsumed}
 }
 
 // Handle to a multiplexed HTTP/2 client connection.
@@ -773,6 +798,10 @@ type H2SrvWriterEv struct {
 
 func (H2SrvWriterEv) isH2SrvCoordMsg() {}
 
+type H2SrvCtlAck struct{}
+
+func (H2SrvCtlAck) isH2SrvCoordMsg() {}
+
 type H2SrvHandlerDone struct {
 	Sid int64
 }
@@ -783,10 +812,30 @@ type H2SrvStopConn struct{}
 
 func (H2SrvStopConn) isH2SrvCoordMsg() {}
 
+// Receive credit a coordinator grants its frame reader actor, bounding frames in flight between them
+// so a flood cannot grow the coordinator mailbox without limit.
+type H2ReaderMsg interface {
+	isH2ReaderMsg()
+}
+
+type H2RdCredit struct {
+	N int64
+}
+
+func (H2RdCredit) isH2ReaderMsg() {}
+
+type H2RdStop struct{}
+
+func (H2RdStop) isH2ReaderMsg() {}
+
 // Complete server connection coordinator state; active maps a stream ID to a bit set
-// (1 = stream open until its response ends or it is reset, 2 = handler still running).
+// (1 = stream open until its response ends or it is reset, 2 = handler still running). buffered is
+// the total request-body bytes held across live streams (bounded by buf-max), ctl-pending counts
+// control replies handed to the writer but not yet flushed, ctl-recv counts PING/SETTINGS frames
+// received on this connection, and rd-consumed counts frames awaiting a reader credit refill.
 type H2SrvState struct {
 	Writer AlPid[H2WriterCmd]
+	Reader AlPid[H2ReaderMsg]
 	Hpack HpackCtx
 	Streams map[int64]H2SrvStream
 	Active map[int64]int64
@@ -802,10 +851,15 @@ type H2SrvState struct {
 	GotSettings bool
 	MaxBody int64
 	MaxStreams int64
+	Buffered int64
+	BufMax int64
+	CtlPending int64
+	CtlRecv int64
+	RdConsumed int64
 }
 
-func makeH2srvstate(writer AlPid[H2WriterCmd], hpack HpackCtx, streams map[int64]H2SrvStream, active map[int64]int64, contSid int64, contChunks []string, contEs bool, connWin int64, connConsumed int64, lastSid int64, peerInitWin int64, peerMaxFrame int64, peerHdrTbl int64, gotSettings bool, maxBody int64, maxStreams int64) H2SrvState {
-	return H2SrvState{Writer: writer, Hpack: hpack, Streams: streams, Active: active, ContSid: contSid, ContChunks: contChunks, ContEs: contEs, ConnWin: connWin, ConnConsumed: connConsumed, LastSid: lastSid, PeerInitWin: peerInitWin, PeerMaxFrame: peerMaxFrame, PeerHdrTbl: peerHdrTbl, GotSettings: gotSettings, MaxBody: maxBody, MaxStreams: maxStreams}
+func makeH2srvstate(writer AlPid[H2WriterCmd], reader AlPid[H2ReaderMsg], hpack HpackCtx, streams map[int64]H2SrvStream, active map[int64]int64, contSid int64, contChunks []string, contEs bool, connWin int64, connConsumed int64, lastSid int64, peerInitWin int64, peerMaxFrame int64, peerHdrTbl int64, gotSettings bool, maxBody int64, maxStreams int64, buffered int64, bufMax int64, ctlPending int64, ctlRecv int64, rdConsumed int64) H2SrvState {
+	return H2SrvState{Writer: writer, Reader: reader, Hpack: hpack, Streams: streams, Active: active, ContSid: contSid, ContChunks: contChunks, ContEs: contEs, ConnWin: connWin, ConnConsumed: connConsumed, LastSid: lastSid, PeerInitWin: peerInitWin, PeerMaxFrame: peerMaxFrame, PeerHdrTbl: peerHdrTbl, GotSettings: gotSettings, MaxBody: maxBody, MaxStreams: maxStreams, Buffered: buffered, BufMax: bufMax, CtlPending: ctlPending, CtlRecv: ctlRecv, RdConsumed: rdConsumed}
 }
 
 // Signal from a handler actor to its watcher that the response was handed to the writer.
@@ -2517,7 +2571,8 @@ func hpackDecodeEmit(ctx HpackCtx, block string, pos int64, blen int64, name str
 	}
 }
 
-// Decode an HPACK header block byte-by-byte, enforcing RFC 7541 rules and size update placement.
+// Decode an HPACK header block byte-by-byte, enforcing RFC 7541 rules, size update placement, and
+// the acr-h2-max-header-list budget (used) that bounds dynamic-table bombs before they allocate.
 // local
 func hpackDecodeLoop(ctx HpackCtx, block string, pos int64, blen int64, allowSizeUpd bool, acc []struct{ Head string; Tail string }, used int64) HpackDecodeRes {
 	if (pos >= blen) {
@@ -2971,6 +3026,37 @@ func acrH2DefaultMaxBody() int64 {
 	return 16777216
 }
 
+// Aggregate request-body bytes one connection may buffer across all of its streams before the server
+// withholds connection-level WINDOW_UPDATE credit (16 MiB), so unread uploads cannot grow unbounded.
+func acrH2MaxConnBuffer() int64 {
+	return 16777216
+}
+
+// Control replies (PING ACK / SETTINGS ACK) a coordinator may hand to its writer before the writer
+// has flushed them. Past this the peer is flooding faster than the socket drains: GOAWAY
+// ENHANCE_YOUR_CALM (0x0b) and close instead of queueing without bound.
+func acrH2MaxPendingCtl() int64 {
+	return 128
+}
+
+// PING and SETTINGS frames one connection may send in total; a keep-alive peer needs a handful, so a
+// flood past this earns GOAWAY ENHANCE_YOUR_CALM even when it drains every answer.
+func acrH2MaxCtlFrames() int64 {
+	return 1024
+}
+
+// Frames a reader actor may push to its coordinator before waiting for credit, and the batch size the
+// coordinator refills after consuming. The window bounds the coordinator's mailbox under any flood.
+func acrH2ReaderWindow() int64 {
+	return 64
+}
+
+// Frames a coordinator consumes before granting the reader another batch of credit.
+// local
+func readerRefill() int64 {
+	return 32
+}
+
 // Check field-name bytes from i: no control/space/DEL/non-ASCII, uppercase, or colon.
 // local
 func hdrNameOkLoop(s string, i int64, n int64) bool {
@@ -3195,7 +3281,8 @@ func parseHdrLoop(pairs []struct{ Head string; Tail string }, mode int64, seenRe
 	}
 }
 
-// Apply the required pseudo-header rules once all fields of a block were validated.
+// Apply the required pseudo-header rules once all fields of a block were validated, joining any
+// repeated field exactly once.
 // local
 func finishParsedHeaders(ph H2ParsedHeaders, mode int64, seen map[string]bool) H2ParsedHeaders {
 	method := h2parsedheadersMethod(ph)
@@ -3362,6 +3449,21 @@ func writerNotify(ws H2WState, sid int64, kind int64) bool {
 	}
 	if (!(co == nil)) {
 		send(co, H2CliWriterEv{Sid: sid, Kind: kind})
+	}
+	return true
+}
+
+// Tell the owning coordinator that one control reply left the writer, returning its credit.
+// local
+// !caps: !actors
+func writerCtlAck(ws H2WState) bool {
+	so := h2wstateSrvOwner(ws)
+	co := h2wstateCliOwner(ws)
+	if (!(so == nil)) {
+		send(so, H2SrvCtlAck{})
+	}
+	if (!(co == nil)) {
+		send(co, H2CliCtlAck{})
 	}
 	return true
 }
@@ -3585,6 +3687,13 @@ func h2WriterLoop(ws H2WState) AlSym {
 		_ = wire
 		return h2WriterLoop(writerWrite(ws, wire, 15000))
 	}
+	if __xar_v, ok := __xar_msg.(H2WSendCtl); ok {
+		wire := __xar_v.Wire
+		_ = wire
+		ws1 := writerWrite(ws, wire, 15000)
+		writerCtlAck(ws1)
+		return h2WriterLoop(ws1)
+	}
 	if __xar_v, ok := __xar_msg.(H2WOpenStream); ok {
 		sid := __xar_v.Sid
 		_ = sid
@@ -3689,6 +3798,15 @@ func h2WriterLoop(ws H2WState) AlSym {
 			return h2WriterLoop(ws)
 		}
 	}
+	if __xar_v, ok := __xar_msg.(H2WGoAway); ok {
+		lastSid := __xar_v.LastSid
+		_ = lastSid
+		errCode := __xar_v.ErrCode
+		_ = errCode
+		debug := __xar_v.Debug
+		_ = debug
+		return h2WriterLoop(writerWrite(ws, acrH2FrameGoaway(lastSid, errCode, debug), 3000))
+	}
 	if __xar_v, ok := __xar_msg.(H2WGoAwayAndClose); ok {
 		lastSid := __xar_v.LastSid
 		_ = lastSid
@@ -3756,41 +3874,80 @@ func readFrameFromTransport(tr H2Transport, buf string, maxFrame int64) ReadFram
 	panic("non-exhaustive")
 }
 
-// Reader actor for a client connection: pushes decoded frames to the client coordinator.
+// Block until the coordinator grants more read credit, returning -1 once it tells this reader to
+// stop. Every coordinator exit path sends that stop, so a parked reader never outlives its
+// connection; the timeout is only a last resort for a coordinator that died without one.
 // local
-// !caps: (!io !actors)
-func h2CliReaderLoop(tr H2Transport, buf string, maxFrame int64, coord AlPid[H2ClientCmd]) AlSym {
-	r := readFrameFromTransport(tr, buf, maxFrame)
-	tag := readframeresTag(r)
-	mframe := readframeresFrame(r)
-	if (alEq(tag, alSym("ok")) && (!(mframe == nil))) {
-		send(coord, H2CliInFrame{Frame: mframe})
-		return h2CliReaderLoop(tr, readframeresRest(r), maxFrame, coord)
-	} else if alEq(tag, alSym("err")) {
-		send(coord, H2CliInErr{Code: readframeresErrCode(r), Detail: readframeresErrDetail(r)})
-		return alSym("err")
+// !caps: !actors
+func readerAwaitCredit(credits int64) int64 {
+	if (credits > 0) {
+		return credits
 	} else {
-		send(coord, H2CliInEof{})
-		return alSym("eof")
+		__xar_msg := alRecvTimeout(30000) // recv-match
+		if __xar_msg == nil {
+			return 1
+		} else {
+			__xar_m := alAt(__xar_msg, 1)
+			if __xar_v, ok := __xar_m.(H2RdCredit); ok {
+				n := __xar_v.N
+				_ = n
+				return alWrap((credits + n))
+			}
+			if _, ok := __xar_m.(H2RdStop); ok {
+				return -1
+			}
+			panic("non-exhaustive")
+		}
 	}
 }
 
-// Reader actor for a server connection: pushes decoded frames to the server coordinator.
+// Reader actor for a client connection: pushes decoded frames to the client coordinator, never more
+// than acr-h2-reader-window ahead of it.
 // local
 // !caps: (!io !actors)
-func h2SrvReaderLoop(tr H2Transport, buf string, maxFrame int64, coord AlPid[H2SrvCoordMsg]) AlSym {
-	r := readFrameFromTransport(tr, buf, maxFrame)
-	tag := readframeresTag(r)
-	mframe := readframeresFrame(r)
-	if (alEq(tag, alSym("ok")) && (!(mframe == nil))) {
-		send(coord, H2SrvInFrame{Frame: mframe})
-		return h2SrvReaderLoop(tr, readframeresRest(r), maxFrame, coord)
-	} else if alEq(tag, alSym("err")) {
-		send(coord, H2SrvInErr{Code: readframeresErrCode(r), Detail: readframeresErrDetail(r)})
-		return alSym("err")
+func h2CliReaderLoop(tr H2Transport, buf string, maxFrame int64, coord AlPid[H2ClientCmd], credits int64) AlSym {
+	cr := readerAwaitCredit(credits)
+	if (cr < 0) {
+		return alSym("stopped")
 	} else {
-		send(coord, H2SrvInEof{})
-		return alSym("eof")
+		r := readFrameFromTransport(tr, buf, maxFrame)
+		tag := readframeresTag(r)
+		mframe := readframeresFrame(r)
+		if (alEq(tag, alSym("ok")) && (!(mframe == nil))) {
+			send(coord, H2CliInFrame{Frame: mframe})
+			return h2CliReaderLoop(tr, readframeresRest(r), maxFrame, coord, alWrap((cr - 1)))
+		} else if alEq(tag, alSym("err")) {
+			send(coord, H2CliInErr{Code: readframeresErrCode(r), Detail: readframeresErrDetail(r)})
+			return alSym("err")
+		} else {
+			send(coord, H2CliInEof{})
+			return alSym("eof")
+		}
+	}
+}
+
+// Reader actor for a server connection: pushes decoded frames to the server coordinator, never more
+// than acr-h2-reader-window ahead of it.
+// local
+// !caps: (!io !actors)
+func h2SrvReaderLoop(tr H2Transport, buf string, maxFrame int64, coord AlPid[H2SrvCoordMsg], credits int64) AlSym {
+	cr := readerAwaitCredit(credits)
+	if (cr < 0) {
+		return alSym("stopped")
+	} else {
+		r := readFrameFromTransport(tr, buf, maxFrame)
+		tag := readframeresTag(r)
+		mframe := readframeresFrame(r)
+		if (alEq(tag, alSym("ok")) && (!(mframe == nil))) {
+			send(coord, H2SrvInFrame{Frame: mframe})
+			return h2SrvReaderLoop(tr, readframeresRest(r), maxFrame, coord, alWrap((cr - 1)))
+		} else if alEq(tag, alSym("err")) {
+			send(coord, H2SrvInErr{Code: readframeresErrCode(r), Detail: readframeresErrDetail(r)})
+			return alSym("err")
+		} else {
+			send(coord, H2SrvInEof{})
+			return alSym("eof")
+		}
 	}
 }
 
@@ -3838,6 +3995,15 @@ func srvIdleP(ss H2SrvState, sid int64) bool {
 	return (((sid & 1) == 0) || (sid > h2srvstateLastSid(ss)))
 }
 
+// Tell this connection's reader to exit, so a reader parked on credit never outlives its
+// coordinator. Harmless when the reader already exited: a send to a dead actor is dropped.
+// local
+// !caps: !actors
+func srvWakeReader(ss H2SrvState) bool {
+	send(h2srvstateReader(ss), H2RdStop{})
+	return true
+}
+
 // Send a connection error GOAWAY and end the coordinator (nil result).
 // local
 // !caps: !actors
@@ -3846,7 +4012,128 @@ func srvGoaway(ss H2SrvState, code int64, detail string) *H2SrvState {
 		h2srvstateWriter(ss),
 		H2WGoAwayAndClose{LastSid: h2srvstateLastSid(ss), ErrCode: code, Debug: detail, ReplyTo: nil},
 	)
+	srvWakeReader(ss)
 	return nil
+}
+
+// Drop stream sid's receive state, returning its buffered request-body bytes to the connection budget.
+// local
+func srvDropStream(ss H2SrvState, sid int64) H2SrvState {
+	streams := h2srvstateStreams(ss)
+	if (!(alHas(streams, sid))) {
+		return ss
+	} else {
+		return h2srvstateWithStreams(
+			h2srvstateWithBuffered(
+				ss,
+				fxMax(0, alWrap((h2srvstateBuffered(ss) - h2srvstreamRecvBytes(alGet(streams, sid))))),
+			),
+			alDel(streams, sid),
+		)
+	}
+}
+
+// Discard incoming frames, keeping the reader credited, until deadline-ns. A socket closed while the
+// peer still has frames in flight is reset, which would discard the GOAWAY the peer must read, so a
+// flooding peer is drained briefly (and its frames thrown away) before the connection goes down.
+// local
+// !caps: (!io !actors)
+func srvLingerDrain(ss H2SrvState, deadlineNs int64) bool {
+	rem := alWrap(alDiv(alWrap((deadlineNs - sysTimeNs())), 1000000))
+	if (rem <= 0) {
+		return true
+	} else {
+		__xar_msg := alRecvTimeout(rem) // recv-match
+		if __xar_msg == nil {
+			return true
+		} else {
+			__xar_m := alAt(__xar_msg, 1)
+			if __xar_v, ok := __xar_m.(H2SrvInFrame); ok {
+				_f := __xar_v.Frame
+				_ = _f
+				send(h2srvstateReader(ss), H2RdCredit{N: 1})
+				return srvLingerDrain(ss, deadlineNs)
+			}
+			if _, ok := __xar_m.(H2SrvInEof); ok {
+				return true
+			}
+			if __xar_v, ok := __xar_m.(H2SrvInErr); ok {
+				_code := __xar_v.Code
+				_ = _code
+				_detail := __xar_v.Detail
+				_ = _detail
+				return true
+			}
+			panic("non-exhaustive")
+		}
+	}
+}
+
+// Answer an excessive-load peer with GOAWAY ENHANCE_YOUR_CALM, let it drain for a grace period so it
+// actually receives that frame, then close. Ends the coordinator (nil result).
+// local
+// !caps: (!io !actors)
+func srvGoawayCalm(ss H2SrvState, detail string) *H2SrvState {
+	send(
+		h2srvstateWriter(ss),
+		H2WGoAway{LastSid: h2srvstateLastSid(ss), ErrCode: 11, Debug: detail},
+	)
+	srvLingerDrain(ss, alWrap((sysTimeNs() + 300000000)))
+	send(h2srvstateWriter(ss), H2WStop{ReplyTo: nil})
+	srvWakeReader(ss)
+	return nil
+}
+
+// Reserve credit for one control reply (PING ACK / SETTINGS ACK): past acr-h2-max-pending-ctl
+// replies the writer has not flushed, or acr-h2-max-ctl-frames control frames on this connection,
+// the peer is generating excessive load, so answer GOAWAY ENHANCE_YOUR_CALM (0x0b) and end the
+// connection instead of queueing replies without bound.
+// local
+// !caps: (!io !actors)
+func srvCtlReserve(ss H2SrvState) *H2SrvState {
+	nrecv := alWrap((h2srvstateCtlRecv(ss) + 1))
+	if ((h2srvstateCtlPending(ss) >= acrH2MaxPendingCtl()) || (nrecv > acrH2MaxCtlFrames())) {
+		return srvGoawayCalm(ss, "control frame flood")
+	} else {
+		return h2srvstateWithCtlRecv(
+			h2srvstateWithCtlPending(ss, alWrap((h2srvstateCtlPending(ss) + 1))),
+			nrecv,
+		)
+	}
+}
+
+// Queue one reserved control reply for the writer.
+// local
+// !caps: !actors
+func srvCtlEmit(ss H2SrvState, wire string) H2SrvState {
+	send(h2srvstateWriter(ss), H2WSendCtl{Wire: wire})
+	return ss
+}
+
+// Reserve credit for one control reply and queue it.
+// local
+// !caps: (!io !actors)
+func srvSendCtl(ss H2SrvState, wire string) *H2SrvState {
+	res := srvCtlReserve(ss)
+	if (res == nil) {
+		return nil
+	} else {
+		return srvCtlEmit(res, wire)
+	}
+}
+
+// Count one consumed frame and refill the reader's credit window in batches, bounding how far the
+// reader may run ahead of this coordinator.
+// local
+// !caps: !actors
+func srvGrantCredit(ss H2SrvState) H2SrvState {
+	n := alWrap((h2srvstateRdConsumed(ss) + 1))
+	if (n < readerRefill()) {
+		return h2srvstateWithRdConsumed(ss, n)
+	} else {
+		send(h2srvstateReader(ss), H2RdCredit{N: n})
+		return h2srvstateWithRdConsumed(ss, 0)
+	}
 }
 
 // Reset stream sid with err-code and drop its receive state and open bit.
@@ -3854,10 +4141,7 @@ func srvGoaway(ss H2SrvState, code int64, detail string) *H2SrvState {
 // !caps: !actors
 func srvResetStream(ss H2SrvState, sid int64, errCode int64) H2SrvState {
 	send(h2srvstateWriter(ss), H2WCancelAndReset{Sid: sid, ErrCode: errCode})
-	return h2srvstateWithActive(
-		h2srvstateWithStreams(ss, alDel(h2srvstateStreams(ss), sid)),
-		activeClear(h2srvstateActive(ss), sid, 1),
-	)
+	return h2srvstateWithActive(srvDropStream(ss, sid), activeClear(h2srvstateActive(ss), sid, 1))
 }
 
 // Spawn a watched green actor running handler on req; the watcher resets the stream if the handler
@@ -3909,18 +4193,16 @@ func spawnSrvHandler(sid int64, req H2ReqMap, handler func(H2ReqMap) H2RespMap, 
 func srvDispatch(ss H2SrvState, sid int64, method string, path string, scheme string, authority string, headers map[string]string, trailers map[string]string, body string, handler func(H2ReqMap) H2RespMap) H2SrvState {
 	req := makeReqMap(method, path, scheme, authority, headers, trailers, body)
 	spawnSrvHandler(sid, req, handler, h2srvstateWriter(ss), self())
-	return h2srvstateWithActive(
-		h2srvstateWithStreams(ss, alDel(h2srvstateStreams(ss), sid)),
-		activeSet(h2srvstateActive(ss), sid, 2),
-	)
+	return h2srvstateWithActive(srvDropStream(ss, sid), activeSet(h2srvstateActive(ss), sid, 2))
 }
 
 // Apply a writer lifecycle event: the stream is no longer open (kind 1 also drops receive state).
 // local
+// !caps: !actors
 func srvApplyWriterEv(ss H2SrvState, sid int64, kind int64) H2SrvState {
 	ss1 := h2srvstateWithActive(ss, activeClear(h2srvstateActive(ss), sid, 1))
 	if (kind == 1) {
-		return h2srvstateWithStreams(ss1, alDel(h2srvstateStreams(ss1), sid))
+		return srvDropStream(ss1, sid)
 	} else {
 		return ss1
 	}
@@ -4116,8 +4398,8 @@ func srvOnHeaders(ss H2SrvState, frame H2Frame, handler func(H2ReqMap) H2RespMap
 	}
 }
 
-// Handle a DATA frame: connection flow control, idle/closed checks, stream window, max-body and
-// content-length enforcement, and dispatch on END_STREAM.
+// Handle a DATA frame: connection flow control, idle/closed checks, stream window, max-body,
+// content-length enforcement, the per-connection buffered-body budget, and dispatch on END_STREAM.
 // local
 // !caps: (!io !actors !e)
 func srvOnData(ss H2SrvState, frame H2Frame, handler func(H2ReqMap) H2RespMap) *H2SrvState {
@@ -4150,10 +4432,12 @@ func srvOnData(ss H2SrvState, frame H2Frame, handler func(H2ReqMap) H2RespMap) *
 		} else {
 			st := alGet(h2srvstateStreams(ss1), sid)
 			data := stripDataPadding(flags, payload)
-			nbytes := alWrap((h2srvstreamRecvBytes(st) + alLen(data)))
+			dlen := alLen(data)
+			nbytes := alWrap((h2srvstreamRecvBytes(st) + dlen))
+			nbuffered := alWrap((h2srvstateBuffered(ss1) + dlen))
 			clen := h2srvstreamClen(st)
 			es := (!((flags & 1) == 0))
-			chunks1 := func() any { if (alLen(data) == 0) { return h2srvstreamBodyChunks(st) }; return alCons(data, h2srvstreamBodyChunks(st)) }()
+			chunks1 := func() any { if (dlen == 0) { return h2srvstreamBodyChunks(st) }; return alCons(data, h2srvstreamBodyChunks(st)) }()
 			if (flen > h2srvstreamRecvWin(st)) {
 				return srvResetStream(ss1, sid, 3)
 			} else if (nbytes > h2srvstateMaxBody(ss1)) {
@@ -4175,6 +4459,8 @@ func srvOnData(ss H2SrvState, frame H2Frame, handler func(H2ReqMap) H2RespMap) *
 					bytesConcat(reverse(chunks1)),
 					handler,
 				)
+			} else if (nbuffered > h2srvstateBufMax(ss1)) {
+				return srvResetStream(ss1, sid, 11)
 			} else {
 				swin1 := alWrap((h2srvstreamRecvWin(st) - flen))
 				scons1 := alWrap((h2srvstreamRecvConsumed(st) + flen))
@@ -4194,7 +4480,10 @@ func srvOnData(ss H2SrvState, frame H2Frame, handler func(H2ReqMap) H2RespMap) *
 				if alTruthy(updS) {
 					send(writer, H2WSendRaw{Wire: acrH2FrameWindowUpdate(sid, scons1)})
 				}
-				return h2srvstateWithStreams(ss1, alPut(h2srvstateStreams(ss1), sid, st1))
+				return h2srvstateWithBuffered(
+					h2srvstateWithStreams(ss1, alPut(h2srvstateStreams(ss1), sid, st1)),
+					nbuffered,
+				)
 			}
 		}
 	}
@@ -4202,7 +4491,7 @@ func srvOnData(ss H2SrvState, frame H2Frame, handler func(H2ReqMap) H2RespMap) *
 
 // Handle a non-ACK SETTINGS frame from the client.
 // local
-// !caps: !actors
+// !caps: (!io !actors)
 func srvOnSettings(ss H2SrvState, payload string) *H2SrvState {
 	sv := parseSettingsLoop(
 		payload,
@@ -4220,22 +4509,27 @@ func srvOnSettings(ss H2SrvState, payload string) *H2SrvState {
 	if (!alTruthy(h2settingsvalsOk(sv))) {
 		return srvGoaway(ss, h2settingsvalsErrCode(sv), "invalid SETTINGS")
 	} else {
-		writer := h2srvstateWriter(ss)
-		send(
-			writer,
-			H2WPeerSettings{MaxFrame: h2settingsvalsMaxFrame(sv), InitWin: h2settingsvalsInitWin(sv), HdrTbl: h2settingsvalsHdrTbl(sv)},
-		)
-		send(writer, H2WSendRaw{Wire: acrH2FrameSettingsAck()})
-		return h2srvstateWithGotSettings(
-			h2srvstateWithPeerHdrTbl(
-				h2srvstateWithPeerInitWin(
-					h2srvstateWithPeerMaxFrame(ss, h2settingsvalsMaxFrame(sv)),
-					h2settingsvalsInitWin(sv),
+		acked := srvCtlReserve(ss)
+		if (acked == nil) {
+			return nil
+		} else {
+			writer := h2srvstateWriter(acked)
+			send(
+				writer,
+				H2WPeerSettings{MaxFrame: h2settingsvalsMaxFrame(sv), InitWin: h2settingsvalsInitWin(sv), HdrTbl: h2settingsvalsHdrTbl(sv)},
+			)
+			srvCtlEmit(acked, acrH2FrameSettingsAck())
+			return h2srvstateWithGotSettings(
+				h2srvstateWithPeerHdrTbl(
+					h2srvstateWithPeerInitWin(
+						h2srvstateWithPeerMaxFrame(acked, h2settingsvalsMaxFrame(sv)),
+						h2settingsvalsInitWin(sv),
+					),
+					h2settingsvalsHdrTbl(sv),
 				),
-				h2settingsvalsHdrTbl(sv),
-			),
-			true,
-		)
+				true,
+			)
+		}
 	}
 }
 
@@ -4262,9 +4556,10 @@ func srvOnFrame(ss H2SrvState, frame H2Frame, handler func(H2ReqMap) H2RespMap) 
 		}
 	} else if (ftype == 6) {
 		if ((flags & 1) == 0) {
-			send(writer, H2WSendRaw{Wire: acrH2FramePing(payload, true)})
+			return srvSendCtl(ss, acrH2FramePing(payload, true))
+		} else {
+			return ss
 		}
-		return ss
 	} else if (ftype == 8) {
 		if (sid == 0) {
 			send(writer, H2WWindowUpdate{Sid: 0, Inc: readU31Be(payload, 0)})
@@ -4282,13 +4577,11 @@ func srvOnFrame(ss H2SrvState, frame H2Frame, handler func(H2ReqMap) H2RespMap) 
 			return srvGoaway(ss, 1, "RST_STREAM on idle stream")
 		} else {
 			send(writer, H2WCancelStream{Sid: sid})
-			return h2srvstateWithActive(
-				h2srvstateWithStreams(ss, alDel(h2srvstateStreams(ss), sid)),
-				activeClear(h2srvstateActive(ss), sid, 1),
-			)
+			return h2srvstateWithActive(srvDropStream(ss, sid), activeClear(h2srvstateActive(ss), sid, 1))
 		}
 	} else if (ftype == 7) {
 		send(writer, H2WStop{ReplyTo: nil})
+		srvWakeReader(ss)
 		return nil
 	} else if (ftype == 5) {
 		return srvGoaway(ss, 1, "PUSH_PROMISE from client")
@@ -4311,10 +4604,12 @@ func h2SrvCoordLoop(ss H2SrvState, handler func(H2ReqMap) H2RespMap) AlSym {
 			h2srvstateWriter(ss),
 			H2WGoAwayAndClose{LastSid: h2srvstateLastSid(ss), ErrCode: 0, Debug: "server stopping", ReplyTo: nil},
 		)
+		srvWakeReader(ss)
 		return alSym("stopped")
 	}
 	if _, ok := __xar_msg.(H2SrvInEof); ok {
 		send(h2srvstateWriter(ss), H2WStop{ReplyTo: nil})
+		srvWakeReader(ss)
 		return alSym("eof")
 	}
 	if __xar_v, ok := __xar_msg.(H2SrvInErr); ok {
@@ -4326,6 +4621,7 @@ func h2SrvCoordLoop(ss H2SrvState, handler func(H2ReqMap) H2RespMap) AlSym {
 			h2srvstateWriter(ss),
 			H2WGoAwayAndClose{LastSid: h2srvstateLastSid(ss), ErrCode: code, Debug: detail, ReplyTo: nil},
 		)
+		srvWakeReader(ss)
 		return alSym("proto-err")
 	}
 	if __xar_v, ok := __xar_msg.(H2SrvWriterEv); ok {
@@ -4334,6 +4630,12 @@ func h2SrvCoordLoop(ss H2SrvState, handler func(H2ReqMap) H2RespMap) AlSym {
 		kind := __xar_v.Kind
 		_ = kind
 		return h2SrvCoordLoop(srvApplyWriterEv(ss, sid, kind), handler)
+	}
+	if _, ok := __xar_msg.(H2SrvCtlAck); ok {
+		return h2SrvCoordLoop(
+			h2srvstateWithCtlPending(ss, fxMax(0, alWrap((h2srvstateCtlPending(ss) - 1)))),
+			handler,
+		)
 	}
 	if __xar_v, ok := __xar_msg.(H2SrvHandlerDone); ok {
 		sid := __xar_v.Sid
@@ -4347,7 +4649,7 @@ func h2SrvCoordLoop(ss H2SrvState, handler func(H2ReqMap) H2RespMap) AlSym {
 		if (r == nil) {
 			return alSym("closed")
 		} else {
-			return h2SrvCoordLoop(r, handler)
+			return h2SrvCoordLoop(srvGrantCredit(r), handler)
 		}
 	}
 	panic("non-exhaustive")
@@ -4371,7 +4673,14 @@ func acrH2ServeTransportOpts(tr H2Transport, handler func(H2ReqMap) H2RespMap, m
 			transportClose(tr)
 			return alSym("bad-preface")
 		} else {
-			initSettings := acrH2FrameSettings([]any{alCons(3, maxStreams), alCons(4, 65535), alCons(5, 16384)})
+			initSettings := acrH2FrameSettings(
+				[]any{
+					alCons(3, maxStreams),
+					alCons(4, 65535),
+					alCons(5, 16384),
+					alCons(6, acrH2MaxHeaderList()),
+				},
+			)
 			okW := transportWriteAll(tr, initSettings, 10000)
 			if (!alTruthy(okW)) {
 				transportClose(tr)
@@ -4384,16 +4693,17 @@ func acrH2ServeTransportOpts(tr H2Transport, handler func(H2ReqMap) H2RespMap, m
 					},
 					nil,
 				)
-				_reader := spawn(
+				var reader AlPid[H2ReaderMsg] = spawn(
 					func() any {
 						transportWatch(tr)
-						return h2SrvReaderLoop(tr, rest, 16384, coord)
+						return h2SrvReaderLoop(tr, rest, 16384, coord, acrH2ReaderWindow())
 					},
 					nil,
 				)
 				return h2SrvCoordLoop(
 					makeH2srvstate(
 						writer,
+						reader,
 						acrH2HpackNew(4096),
 						map[any]any{},
 						map[any]any{},
@@ -4409,6 +4719,11 @@ func acrH2ServeTransportOpts(tr H2Transport, handler func(H2ReqMap) H2RespMap, m
 						nil,
 						maxBody,
 						maxStreams,
+						0,
+						fxMax(acrH2MaxConnBuffer(), maxBody),
+						0,
+						0,
+						0,
 					),
 					handler,
 				)
@@ -4642,6 +4957,15 @@ func cliFailEverything(cs H2CliState, res H2Result) bool {
 	return failAllPingWaiters(pings, mapKeys(pings), cself)
 }
 
+// Tell this connection's reader to exit, so a reader parked on credit never outlives its
+// coordinator. Harmless when the reader already exited: a send to a dead actor is dropped.
+// local
+// !caps: !actors
+func cliWakeReader(cs H2CliState) bool {
+	send(h2clistateReader(cs), H2RdStop{})
+	return true
+}
+
 // Send a connection error GOAWAY, fail everything, and end the coordinator (nil result).
 // local
 // !caps: !actors
@@ -4650,8 +4974,59 @@ func cliFatal(cs H2CliState, code int64, detail string) *H2CliState {
 		h2clistateWriter(cs),
 		H2WGoAwayAndClose{LastSid: 0, ErrCode: code, Debug: detail, ReplyTo: nil},
 	)
+	cliWakeReader(cs)
 	cliFailEverything(cs, H2Err{Detail: detail})
 	return nil
+}
+
+// Hand one control reply (PING ACK / SETTINGS ACK) to the writer under bounded credit; past
+// acr-h2-max-pending-ctl unflushed replies or acr-h2-max-ctl-frames control frames from this server,
+// answer GOAWAY ENHANCE_YOUR_CALM (0x0b) and end the connection rather than queueing without bound.
+// local
+// !caps: !actors
+func cliCtlReserve(cs H2CliState) *H2CliState {
+	nrecv := alWrap((h2clistateCtlRecv(cs) + 1))
+	if ((h2clistateCtlPending(cs) >= acrH2MaxPendingCtl()) || (nrecv > acrH2MaxCtlFrames())) {
+		return cliFatal(cs, 11, "control frame flood")
+	} else {
+		return h2clistateWithCtlRecv(
+			h2clistateWithCtlPending(cs, alWrap((h2clistateCtlPending(cs) + 1))),
+			nrecv,
+		)
+	}
+}
+
+// Queue one reserved control reply for the writer.
+// local
+// !caps: !actors
+func cliCtlEmit(cs H2CliState, wire string) H2CliState {
+	send(h2clistateWriter(cs), H2WSendCtl{Wire: wire})
+	return cs
+}
+
+// Reserve credit for one control reply and queue it.
+// local
+// !caps: !actors
+func cliSendCtl(cs H2CliState, wire string) *H2CliState {
+	res := cliCtlReserve(cs)
+	if (res == nil) {
+		return nil
+	} else {
+		return cliCtlEmit(res, wire)
+	}
+}
+
+// Count one consumed frame and refill the reader's credit window in batches.
+// local
+// !caps: !actors
+func cliGrantCredit(cs H2CliState) H2CliState {
+	n := alWrap((h2clistateRdConsumed(cs) + 1))
+	if (n < readerRefill()) {
+		return h2clistateWithRdConsumed(cs, n)
+	} else {
+		send(h2clistateReader(cs), H2RdCredit{N: n})
+		return h2clistateWithRdConsumed(cs, 0)
+	}
 }
 
 // Send queued requests while the peer's MAX_CONCURRENT_STREAMS allows more open streams.
@@ -4939,27 +5314,32 @@ func cliOnSettings(cs H2CliState, payload string) *H2CliState {
 	if (!alTruthy(h2settingsvalsOk(sv))) {
 		return cliFatal(cs, h2settingsvalsErrCode(sv), "invalid peer SETTINGS")
 	} else {
-		writer := h2clistateWriter(cs)
-		send(
-			writer,
-			H2WPeerSettings{MaxFrame: h2settingsvalsMaxFrame(sv), InitWin: h2settingsvalsInitWin(sv), HdrTbl: h2settingsvalsHdrTbl(sv)},
-		)
-		send(writer, H2WSendRaw{Wire: acrH2FrameSettingsAck()})
-		return cliDispatch(
-			h2clistateWithGotSettings(
-				h2clistateWithPeerMaxStreams(
-					h2clistateWithPeerHdrTbl(
-						h2clistateWithPeerInitWin(
-							h2clistateWithPeerMaxFrame(cs, h2settingsvalsMaxFrame(sv)),
-							h2settingsvalsInitWin(sv),
+		acked := cliCtlReserve(cs)
+		if (acked == nil) {
+			return nil
+		} else {
+			writer := h2clistateWriter(acked)
+			send(
+				writer,
+				H2WPeerSettings{MaxFrame: h2settingsvalsMaxFrame(sv), InitWin: h2settingsvalsInitWin(sv), HdrTbl: h2settingsvalsHdrTbl(sv)},
+			)
+			cliCtlEmit(acked, acrH2FrameSettingsAck())
+			return cliDispatch(
+				h2clistateWithGotSettings(
+					h2clistateWithPeerMaxStreams(
+						h2clistateWithPeerHdrTbl(
+							h2clistateWithPeerInitWin(
+								h2clistateWithPeerMaxFrame(acked, h2settingsvalsMaxFrame(sv)),
+								h2settingsvalsInitWin(sv),
+							),
+							h2settingsvalsHdrTbl(sv),
 						),
-						h2settingsvalsHdrTbl(sv),
+						h2settingsvalsMaxStreams(sv),
 					),
-					h2settingsvalsMaxStreams(sv),
+					true,
 				),
-				true,
-			),
-		)
+			)
+		}
 	}
 }
 
@@ -5000,14 +5380,14 @@ func cliOnGoaway(cs H2CliState, payload string) H2CliState {
 	return h2clistateWithGoawayRecvd(h2clistateWithQueue(cs1, nil), true)
 }
 
-// Handle a PING frame: answer pings and resolve the matching waiter of a PING ACK.
+// Handle a PING frame: answer pings under bounded control credit and resolve the matching waiter of
+// a PING ACK.
 // local
 // !caps: !actors
-func cliOnPing(cs H2CliState, flags int64, payload string) H2CliState {
+func cliOnPing(cs H2CliState, flags int64, payload string) *H2CliState {
 	pings := h2clistatePings(cs)
 	if ((flags & 1) == 0) {
-		send(h2clistateWriter(cs), H2WSendRaw{Wire: acrH2FramePing(payload, true)})
-		return cs
+		return cliSendCtl(cs, acrH2FramePing(payload, true))
 	} else if (!(alHas(pings, payload))) {
 		return cs
 	} else {
@@ -5245,6 +5625,9 @@ func h2CliCoordLoop(cs H2CliState) AlSym {
 			return h2CliCoordLoop(cs)
 		}
 	}
+	if _, ok := __xar_msg.(H2CliCtlAck); ok {
+		return h2CliCoordLoop(h2clistateWithCtlPending(cs, fxMax(0, alWrap((h2clistateCtlPending(cs) - 1)))))
+	}
 	if __xar_v, ok := __xar_msg.(H2CliClose); ok {
 		replyTo := __xar_v.ReplyTo
 		_ = replyTo
@@ -5267,12 +5650,14 @@ func h2CliCoordLoop(cs H2CliState) AlSym {
 				}
 			}
 		}
+		cliWakeReader(cs)
 		cliFailEverything(cs, H2Err{Detail: "client closed"})
 		send(replyTo, H2CloseAns{From: cself, Ok: true})
 		return alSym("closed")
 	}
 	if _, ok := __xar_msg.(H2CliInEof); ok {
 		send(writer, H2WStop{ReplyTo: nil})
+		cliWakeReader(cs)
 		cliFailEverything(cs, H2Err{Detail: "connection closed"})
 		return alSym("eof")
 	}
@@ -5282,6 +5667,7 @@ func h2CliCoordLoop(cs H2CliState) AlSym {
 		detail := __xar_v.Detail
 		_ = detail
 		send(writer, H2WGoAwayAndClose{LastSid: 0, ErrCode: code, Debug: detail, ReplyTo: nil})
+		cliWakeReader(cs)
 		cliFailEverything(cs, H2Err{Detail: detail})
 		return alSym("proto-err")
 	}
@@ -5292,7 +5678,7 @@ func h2CliCoordLoop(cs H2CliState) AlSym {
 		if (r == nil) {
 			return alSym("closed")
 		} else {
-			return h2CliCoordLoop(r)
+			return h2CliCoordLoop(cliGrantCredit(r))
 		}
 	}
 	panic("non-exhaustive")
@@ -5302,7 +5688,7 @@ func h2CliCoordLoop(cs H2CliState) AlSym {
 // the coordinator owns its writer (to receive stream lifecycle events) and reader.
 // !caps: (!io !actors)
 func acrH2ConnectTransportOpts(tr H2Transport, authority string, scheme string, maxBody int64) *H2Client {
-	initWire := alCat(acrH2Preface(), acrH2FrameSettings([]any{alCons(2, 0), alCons(4, 65535), alCons(5, 16384)}))
+	initWire := alCat(acrH2Preface(), acrH2FrameSettings([]any{alCons(2, 0), alCons(4, 65535), alCons(5, 16384), alCons(6, acrH2MaxHeaderList())}))
 	ok := transportWriteAll(tr, initWire, 10000)
 	if (!alTruthy(ok)) {
 		transportClose(tr)
@@ -5317,16 +5703,17 @@ func acrH2ConnectTransportOpts(tr H2Transport, authority string, scheme string, 
 					},
 					nil,
 				)
-				_reader := spawn(
+				var reader AlPid[H2ReaderMsg] = spawn(
 					func() any {
 						transportWatch(tr)
-						return h2CliReaderLoop(tr, "", 16384, cself)
+						return h2CliReaderLoop(tr, "", 16384, cself, acrH2ReaderWindow())
 					},
 					nil,
 				)
 				return h2CliCoordLoop(
 					makeH2clistate(
 						writer,
+						reader,
 						authority,
 						scheme,
 						1,
@@ -5348,6 +5735,9 @@ func acrH2ConnectTransportOpts(tr H2Transport, authority string, scheme string, 
 						nil,
 						nil,
 						maxBody,
+						0,
+						0,
+						0,
 					),
 				)
 			},

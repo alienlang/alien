@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 413 fns, 11 structs | 61 effectful]
+% [Alien pure view (erlang) | 415 fns, 12 structs | 61 effectful]
 % effects: spawn=3
 -module(acr_tls).
 -export([acr_tls_hostname_match/4, acr_tls_parse_pem/1, acr_tls_load_system_ca/0, x25519_scalarmult/2, x25519_base/1, chacha20_block/3, chacha20_encrypt/4, poly1305_mac/2, aead_encrypt/4, aead_decrypt/4, aes128_gcm_encrypt/4, aes128_gcm_decrypt/4, hkdf_extract/2, hkdf_expand/3, hkdf_expand_label/4, derive_secret/3, sha512/1, ed25519_sign/2, ed25519_verify/3, ecdsa_p256_verify/3, ecdsa_p256_public_key/1, ecdsa_p256_sign/2, acr_tls_parse_ec_key/1, rsa_pss_sha256_verify/4, rsa_pkcs1_sha256_verify/4, acr_tls_self_signed_cert/0, acr_tls_self_check/0, acr_tls_connect_pinned/4, acr_tls_connect/3, acr_tls_connect_ca/4, acr_tls_connect_opts/4, acr_tls_cert_pubkey/1, acr_tls_accept/4, acr_tls_accept_opts/4, acr_tls_accept_fd/4, acr_tls_write/2, acr_tls_key_update/2, acr_tls_read/2, acr_tls_close/1, acr_tls_cipher/1, acr_tls_alpn/1, acr_tls_update_owed/1, acr_tls_peer_cert/1, acr_https_start/4, acr_https_port/1, acr_https_stop/1, acr_https_get/3, acr_https_get_pinned/4, acr_https_get_ca/4, acr_https_request/6, acr_https_request_pinned/7, acr_https_request_ca/8]).
@@ -36,6 +36,10 @@
 
 %% Parsed certificate fields required by path and endpoint validation.
 -record(x509certificate, {der, tbs, sig_alg, signature, issuer, subject, not_before, not_after, common_name, san_dns_names, san_ip_names, san_present, is_ca, path_len, key_usage_present, key_cert_sign, digital_signature, eku_server_auth, public_key, eku_client_auth}).
+
+%% Outcome of one path search: ok when a trusted path was found, budget the signature-verification
+%% allowance left, so an exhaustive search can never cost more checks than it started with.
+-record(x509pathres, {ok, budget}).
 
 %% Incremental HTTP message reader: reversed chunks, byte count, last three bytes, header end (-1 until
 %% seen) and message length (-1 unknown, -2 without Content-Length, else header end plus Content-Length).
@@ -5983,33 +5987,50 @@ x509_issuer_valid(Cert, Now) ->
         false -> nil
     end.
 
-%% Return t if issuer is a valid CA within pathLenConstraint that verifies cert's signature.
+make_x509pathres(Ok, Budget) -> #x509pathres{ok = Ok, budget = Budget}.
+x509pathres_p(X) -> is_record(X, x509pathres).
+x509pathres_ok(#x509pathres{ok = Val}) -> Val.
+x509pathres_with_ok(Rec, Val) -> Rec#x509pathres{ok = Val}.
+x509pathres_budget(#x509pathres{budget = Val}) -> Val.
+x509pathres_with_budget(Rec, Val) -> Rec#x509pathres{budget = Val}.
+
+%% Signature verifications one chain validation may spend in total (matching Go's crypto/x509 budget).
+%% Colliding CA candidates would otherwise make path building factorial in the chain length.
 % local
-% -spec x509_issuer_signs_cert(x509certificate(), x509certificate(), integer(), integer()) -> boolean().
-x509_issuer_signs_cert(Cert, Issuer, Now, CaBelow) ->
+% -spec x509_max_sig_checks() -> integer().
+x509_max_sig_checks() ->
+    100.
+
+%% Signature-free issuer preconditions: name chaining, validity, CA role and pathLenConstraint.
+% local
+% -spec x509_issuer_eligible(x509certificate(), x509certificate(), integer(), integer()) -> boolean().
+x509_issuer_eligible(Cert, Issuer, Now, CaBelow) ->
     case (x509certificate_issuer(Cert) =:= x509certificate_subject(Issuer)) of
         true ->
             case al_truthy(x509_issuer_valid(Issuer, Now)) of
                 true ->
-                    case ((x509certificate_path_len(Issuer) < 0) orelse (CaBelow =< x509certificate_path_len(Issuer))) of
-                        true ->
-                            x509_verify_signature(Cert, Issuer);
-                        false -> nil
-                    end;
+                    ((x509certificate_path_len(Issuer) < 0) orelse (CaBelow =< x509certificate_path_len(Issuer)));
                 false -> nil
             end;
         false -> nil
     end.
 
-%% Try every matching trust anchor in roots so key-rotated bundles with duplicate Subject DNs succeed.
+%% Try every matching trust anchor in roots so key-rotated bundles with duplicate Subject DNs succeed,
+%% charging each signature check against budget.
 % local
-% -spec x509_try_roots(x509certificate(), list(x509certificate()), integer(), integer()) -> boolean().
-x509_try_roots(Cert, Roots, Now, CaBelow) ->
+% -spec x509_try_roots(x509certificate(), list(x509certificate()), integer(), integer(), integer()) -> x509pathres().
+x509_try_roots(Cert, Roots, Now, CaBelow, Budget) ->
     case (Roots =:= nil orelse Roots =:= []) of
-        true -> nil;
-        false -> case al_truthy(x509_issuer_signs_cert(Cert, al_car(Roots), Now, CaBelow)) of
-            true -> true;
-            false -> x509_try_roots(Cert, al_cdr(Roots), Now, CaBelow)
+        true -> make_x509pathres(nil, Budget);
+        false -> case (Budget =< 0) of
+            true -> make_x509pathres(nil, 0);
+            false -> case (not al_truthy(x509_issuer_eligible(Cert, al_car(Roots), Now, CaBelow))) of
+                true -> x509_try_roots(Cert, al_cdr(Roots), Now, CaBelow, Budget);
+                false -> case al_truthy(x509_verify_signature(Cert, al_car(Roots))) of
+                    true -> make_x509pathres(true, al_wrap((Budget - 1)));
+                    false -> x509_try_roots(Cert, al_cdr(Roots), Now, CaBelow, al_wrap((Budget - 1)))
+                end
+            end
         end
     end.
 
@@ -6036,40 +6057,103 @@ x509_without(Certs, Used, Acc) ->
 
 %% Try every matching intermediate candidate in cands and continue path building toward roots; each
 %% intermediate's EKU, when present, must permit the leaf's purpose. A used intermediate is removed
-%% from the remaining pool, so cross-signing peer-supplied CAs cannot loop and the search is bounded by
-%% the pool size (which mTLS servers cap via tls-max-client-chain).
+%% from the remaining pool, so cross-signing peer-supplied CAs cannot loop, and every signature check
+%% is charged against budget: a pool of interchangeable CAs costs at most budget checks in total
+%% rather than exploring its orderings. Candidates are never skipped on identity, so a cross-signed
+%% or renewed intermediate sharing a subject and key with a rejected one is still tried.
 % local
-% -spec x509_try_intermediates(x509certificate(), list(x509certificate()), list(x509certificate()), list(x509certificate()), integer(), integer(), integer(), boolean()) -> boolean().
-x509_try_intermediates(Cert, Cands, AllInter, Roots, Now, CaBelow, Depth, ClientAuth) ->
+% -spec x509_try_intermediates(x509certificate(), list(x509certificate()), list(x509certificate()), list(x509certificate()), integer(), integer(), integer(), boolean(), integer()) -> x509pathres().
+x509_try_intermediates(Cert, Cands, AllInter, Roots, Now, CaBelow, Depth, ClientAuth, Budget) ->
     case (Cands =:= nil orelse Cands =:= []) of
-        true -> nil;
-        false -> case (al_truthy(x509_eku_permits(al_car(Cands), ClientAuth)) andalso
-            al_truthy(x509_issuer_signs_cert(Cert, al_car(Cands), Now, CaBelow)) andalso
-            al_truthy(x509_validate_path_loop(
-                al_car(Cands),
-                x509_without(AllInter, al_car(Cands), nil),
-                Roots,
-                Now,
-                al_wrap((CaBelow + 1)),
-                al_wrap((Depth + 1)),
-                ClientAuth
-            ))) of
-            true -> true;
-            false -> x509_try_intermediates(Cert, al_cdr(Cands), AllInter, Roots, Now, CaBelow, Depth, ClientAuth)
+        true -> make_x509pathres(nil, Budget);
+        false -> case (Budget =< 0) of
+            true -> make_x509pathres(nil, 0);
+            false -> Cand = al_car(Cands),
+            case ((not al_truthy(x509_eku_permits(Cand, ClientAuth))) orelse
+                (not al_truthy(x509_issuer_eligible(Cert, Cand, Now, CaBelow)))) of
+                true -> x509_try_intermediates(
+                    Cert,
+                    al_cdr(Cands),
+                    AllInter,
+                    Roots,
+                    Now,
+                    CaBelow,
+                    Depth,
+                    ClientAuth,
+                    Budget
+                );
+                false -> case (not al_truthy(x509_verify_signature(Cert, Cand))) of
+                    true -> x509_try_intermediates(
+                        Cert,
+                        al_cdr(Cands),
+                        AllInter,
+                        Roots,
+                        Now,
+                        CaBelow,
+                        Depth,
+                        ClientAuth,
+                        al_wrap((Budget - 1))
+                    );
+                    false -> Deeper = x509_validate_path_loop(
+                        Cand,
+                        x509_without(AllInter, Cand, nil),
+                        Roots,
+                        Now,
+                        al_wrap((CaBelow + 1)),
+                        al_wrap((Depth + 1)),
+                        ClientAuth,
+                        al_wrap((Budget - 1))
+                    ),
+                    case al_truthy(x509pathres_ok(Deeper)) of
+                        true -> Deeper;
+                        false ->
+                            x509_try_intermediates(
+                                Cert,
+                                al_cdr(Cands),
+                                AllInter,
+                                Roots,
+                                Now,
+                                CaBelow,
+                                Depth,
+                                ClientAuth,
+                                x509pathres_budget(Deeper)
+                            )
+                    end
+                end
+            end
         end
     end.
 
-%% Validate a leaf-to-anchor path across all matching roots and intermediates with CA and pathLen constraints.
+%% Validate a leaf-to-anchor path across all matching roots and intermediates with CA and pathLen
+%% constraints, bounded by the depth limit and the shared signature-verification budget.
 % local
-% -spec x509_validate_path_loop(x509certificate(), list(x509certificate()), list(x509certificate()), integer(), integer(), integer(), boolean()) -> boolean().
-x509_validate_path_loop(Cert, Intermediates, Roots, Now, CaBelow, Depth, ClientAuth) ->
-    case (Depth > 16) of
-        true -> nil;
+% -spec x509_validate_path_loop(x509certificate(), list(x509certificate()), list(x509certificate()), integer(), integer(), integer(), boolean(), integer()) -> x509pathres().
+x509_validate_path_loop(Cert, Intermediates, Roots, Now, CaBelow, Depth, ClientAuth, Budget) ->
+    case ((Depth > 16) orelse (Budget =< 0)) of
+        true ->
+            make_x509pathres(
+                nil,
+                case (Budget =< 0) of
+                    true -> 0;
+                    false -> Budget
+                end
+            );
         false ->
-            case x509_try_roots(Cert, Roots, Now, CaBelow) of
-                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                _ ->
-                    x509_try_intermediates(Cert, Intermediates, Intermediates, Roots, Now, CaBelow, Depth, ClientAuth)
+            R = x509_try_roots(Cert, Roots, Now, CaBelow, Budget),
+            case al_truthy(x509pathres_ok(R)) of
+                true -> R;
+                false ->
+                    x509_try_intermediates(
+                        Cert,
+                        Intermediates,
+                        Intermediates,
+                        Roots,
+                        Now,
+                        CaBelow,
+                        Depth,
+                        ClientAuth,
+                        x509pathres_budget(R)
+                    )
             end
     end.
 
@@ -6084,7 +6168,8 @@ x509_leaf_usage_ok(Cert, ClientAuth) ->
         false -> nil
     end.
 
-%% Validate endpoint identity, validity, usage constraints and its path to one PEM trust anchor.
+%% Validate endpoint identity, validity, usage constraints and its path to one PEM trust anchor,
+%% spending at most x509-max-sig-checks signature verifications on the whole search.
 % local
 % -spec x509_validate_chain(list(x509certificate()), list(x509certificate()), string(), integer()) -> boolean().
 x509_validate_chain(Chain, Roots, Hostname, Now) ->
@@ -6094,31 +6179,35 @@ x509_validate_chain(Chain, Roots, Hostname, Now) ->
                 true ->
                     case (Now >= 0) of
                         true ->
-                            begin
-                                Leaf = al_car(Chain),
-                                case (Now >= x509certificate_not_before(Leaf)) of
-                                    true ->
-                                        case (Now =< x509certificate_not_after(Leaf)) of
+                            case (al_len(Chain) =< tls_max_peer_chain()) of
+                                true ->
+                                    begin
+                                        Leaf = al_car(Chain),
+                                        case (Now >= x509certificate_not_before(Leaf)) of
                                             true ->
-                                                case al_truthy(x509_leaf_usage_ok(Leaf, nil)) of
+                                                case (Now =< x509certificate_not_after(Leaf)) of
                                                     true ->
-                                                        case al_truthy(x509_endpoint_match(
-                                                            Hostname,
-                                                            x509certificate_san_dns_names(Leaf),
-                                                            x509certificate_san_ip_names(Leaf),
-                                                            x509certificate_common_name(Leaf),
-                                                            x509certificate_san_present(Leaf)
-                                                        )) of
+                                                        case al_truthy(x509_leaf_usage_ok(Leaf, nil)) of
                                                             true ->
-                                                                x509_validate_path_loop(Leaf, al_cdr(Chain), Roots, Now, 0, 0, nil);
+                                                                case al_truthy(x509_endpoint_match(
+                                                                    Hostname,
+                                                                    x509certificate_san_dns_names(Leaf),
+                                                                    x509certificate_san_ip_names(Leaf),
+                                                                    x509certificate_common_name(Leaf),
+                                                                    x509certificate_san_present(Leaf)
+                                                                )) of
+                                                                    true ->
+                                                                        x509pathres_ok(x509_validate_path_loop(Leaf, al_cdr(Chain), Roots, Now, 0, 0, nil, x509_max_sig_checks()));
+                                                                    false -> nil
+                                                                end;
                                                             false -> nil
                                                         end;
                                                     false -> nil
                                                 end;
                                             false -> nil
-                                        end;
-                                    false -> nil
-                                end
+                                        end
+                                    end;
+                                false -> nil
                             end;
                         false -> nil
                     end;
@@ -6138,21 +6227,25 @@ x509_validate_client_chain(Chain, Roots, Now) ->
                 true ->
                     case (Now >= 0) of
                         true ->
-                            begin
-                                Leaf = al_car(Chain),
-                                case (Now >= x509certificate_not_before(Leaf)) of
-                                    true ->
-                                        case (Now =< x509certificate_not_after(Leaf)) of
+                            case (al_len(Chain) =< tls_max_peer_chain()) of
+                                true ->
+                                    begin
+                                        Leaf = al_car(Chain),
+                                        case (Now >= x509certificate_not_before(Leaf)) of
                                             true ->
-                                                case al_truthy(x509_leaf_usage_ok(Leaf, true)) of
+                                                case (Now =< x509certificate_not_after(Leaf)) of
                                                     true ->
-                                                        x509_validate_path_loop(Leaf, al_cdr(Chain), Roots, Now, 0, 0, true);
+                                                        case al_truthy(x509_leaf_usage_ok(Leaf, true)) of
+                                                            true ->
+                                                                x509pathres_ok(x509_validate_path_loop(Leaf, al_cdr(Chain), Roots, Now, 0, 0, true, x509_max_sig_checks()));
+                                                            false -> nil
+                                                        end;
                                                     false -> nil
                                                 end;
                                             false -> nil
-                                        end;
-                                    false -> nil
-                                end
+                                        end
+                                    end;
+                                false -> nil
                             end;
                         false -> nil
                     end;
@@ -6374,7 +6467,11 @@ tls_client_flight(Fd, Hk, Tr, Cfg, Deadline, Expected, Seq, Buf, Pub, Cipher, Al
                     false -> case (al_at(Msg, 0) =:= 11) of
                         true -> RequireCa = tlsclientcfg_require_ca(Cfg),
                         Pin = tlsclientcfg_pin(Cfg),
-                        Ders = tls_extract_cert_chain(Msg),
+                        Ders0 = tls_extract_cert_chain(Msg),
+                        Ders = case ((Ders0 =:= nil orelse Ders0 =:= []) orelse (al_len(Ders0) > tls_max_peer_chain())) of
+                            true -> nil;
+                            false -> Ders0
+                        end,
                         EdKey = case (Ders =:= nil orelse Ders =:= []) of
                             true -> nil;
                             false -> tls_extract_cert_ed25519_pub(al_car(Ders))
@@ -6942,6 +7039,13 @@ tls_server_read_fin(Fd, Cfg, Hk, Tr, Deadline, Cipher, Alpn) ->
 % -spec tls_max_client_chain() -> integer().
 tls_max_client_chain() ->
     5.
+
+%% Most certificates any peer chain (server or client) may carry before it is rejected unparsed, so a
+%% chain of colliding CA candidates cannot drive path building at all.
+% local
+% -spec tls_max_peer_chain() -> integer().
+tls_max_peer_chain() ->
+    16.
 
 %% Authenticate a client Certificate: the chain must validate to a client root for clientAuth, then its
 %% CertificateVerify must sign the transcript through that Certificate with the client context.
