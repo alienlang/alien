@@ -1136,10 +1136,14 @@ static void rt_cpu_bf16_gemv_pool_task(void *ctx, int tid, int nthreads) {
 
 static void rt_cpu_bf16_gemv_dispatch(RtState *st, const uint16_t *A, const uint16_t *B,
                                       uint16_t *C, int64_t N, int64_t K, bool trans_b) {
-    if (N >= 64 && (double)N * (double)K >= 262144.0) {
+    double work = N >= 64 ? (double)N * (double)K : 0.0;
+    /* BF16 reads half the weight bytes per MAC. Avoid spreading mid-size
+     * projections across the whole pool even when many column strips exist. */
+    if (work >= 524288.0) {
         RtGemvBf16PoolCtx vctx = { A, B, C, N, K, trans_b };
         int64_t strips = (N + 15) / 16;
-        int max_t = strips < RT_POOL_MAX_THREADS ? (int)strips : RT_POOL_MAX_THREADS;
+        int cap = strips < RT_POOL_MAX_THREADS ? (int)strips : RT_POOL_MAX_THREADS;
+        int max_t = work >= 262144.0 * cap ? cap : (int)(work / 262144.0);
         rt_pool_run(&st->pool, max_t, rt_cpu_bf16_gemv_pool_task, &vctx);
     } else {
         rt_cpu_bf16_gemv_nrange(A, B, C, N, K, trans_b, 0, N);
