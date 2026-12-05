@@ -41,10 +41,10 @@
         (eq dt 'i32) (eq dt 'i64) (eq dt 'u8) (eq dt 'bool)))
 
   ;; Unwraps a (cons 'ok val) shape result or raises a descriptive error.
-  (def- unwrap-shape ((fn-name str) (res (pair sym any))) -> any
+  (def- unwrap-shape ((fn-name str) (res any)) -> any
     (if (eq (car res) 'ok)
       (cdr res)
-      (error (cat fn-name (cat ": " (cdr res))))))
+      (error (cat fn-name (cat ": " (str (cdr res)))))))
 
   ;; Appends two integer lists preserving order.
   (def- append-i64 ((xs (list i64)) (ys (list i64))) -> (list i64)
