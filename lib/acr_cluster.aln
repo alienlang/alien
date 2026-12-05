@@ -20,6 +20,7 @@
     cluster-tls-connect-pinned cluster-tls-send cluster-tls-close)
   (import acr_net :as net)
   (import acr_tls :as tls)
+  (import acr_supervisor :as sup)
 
   ;; Opaque handles in registry snapshots are monitored, not sent service messages.
   (type ServicePid (pid sym))
@@ -563,25 +564,163 @@
                 nil
                 (tls-conn-loop conn2 handler rest))))))))
 
-  ;; Accept TLS 1.3 peer connections in a green actor loop and spawn a handler actor per tunnel.
-  ;; Continues accepting after client handshake failures (e.g. bad pin) and exits cleanly on 'stop or closed lfd.
-  (def- tls-accept-loop ((lfd i64) (cert-der str) (priv-seed str) (handler (fn (str) str)) (fast-errs i64)) -> bool (!io !fs-ro !actors !try !dyn)
-    (let ((stop-msg (recv-timeout 0)))
-      (if (and (pairp stop-msg) (eq (cdr stop-msg) 'stop))
-        t
-        (let* ((t0 (sys-time-ns))
-               (conn (tls/acr-tls-accept lfd cert-der priv-seed 60000)))
-          (if (not (null conn))
-            (progn
-              (spawn (lambda () (tls-conn-loop conn handler '("" . 0))) nil)
-              (tls-accept-loop lfd cert-der priv-seed handler 0))
-            (let ((stop2 (recv-timeout 0))
-                  (elapsed (fx- (sys-time-ns) t0)))
-              (cond
-                ((and (pairp stop2) (eq (cdr stop2) 'stop)) t)
-                ((and (fx< elapsed 5000000) (fx>= fast-errs 8)) nil)
-                (t (tls-accept-loop lfd cert-der priv-seed handler
-                     (if (fx< elapsed 5000000) (fx+ fast-errs 1) 0))))))))))
+  ;; Bound on one accepted tunnel's TLS 1.3 server handshake, run in its own actor.
+  (def- tls-handshake-ms () -> i64 10000)
+
+  ;; End-to-end handshake deadline checked on each acceptor sweep, including stalled handshake writes.
+  (def- tls-handshake-deadline-ns () -> i64 15000000000)
+
+  ;; Maximum concurrent in-flight TLS handshakes per listener; further accepts are closed at once so a
+  ;; burst of stalled peers cannot exhaust the shared socket table or actor budget.
+  (def- tls-max-handshakes () -> i64 64)
+
+  ;; Accept poll interval so handshake completions, deadlines, and 'stop are serviced while idle.
+  (def- tls-accept-poll-ms () -> i64 1000)
+
+  ;; One field of an accept-actor list message: a tag, a socket handle, a worker pid, or a 'down reason.
+  (type TlsAccField (or sym i64 (pid sym)))
+
+  ;; Accept-actor mailbox protocol: 'stop, a completed handshake's fd, or a runtime (down pid reason) notice.
+  (type TlsAccMsg (or sym i64 (list TlsAccField)))
+
+  ;; Track in-flight handshakes by fd and start time; index all worker connections in both directions.
+  (struct TlsAccState
+    (stop bool)
+    (hs (map i64 i64))
+    (conns (map i64 (pid sym)))
+    (fds (map (pid sym) i64))
+    (next-sweep i64))
+
+  ;; Complete one accepted socket's TLS 1.3 handshake off the accept loop, report completion to the
+  ;; accept actor, then serve its frames (a failed handshake or an unreportable completion closes the fd).
+  (def- tls-handshake-conn ((fd i64) (cert-der str) (priv-seed str) (handler (fn (str) str)) (acceptor (pid TlsAccMsg))) -> bool (!io !fs-ro !actors !try !dyn)
+    (xa-try (lambda ()
+              (let ((conn (tls/acr-tls-accept-fd fd cert-der priv-seed (tls-handshake-ms))))
+                (if (null conn)
+                  nil
+                  (progn
+                    (send acceptor fd)
+                    (tls-conn-loop conn handler '("" . 0)))))))
+    (net/acr-tcp-close fd))
+
+  ;; Forget a worker after its socket was closed, including any occupied handshake slot.
+  (def- tls-acc-remove ((st TlsAccState) (fd i64)) -> TlsAccState
+    (let ((conns (tlsaccstate-conns st)))
+      (make-tlsaccstate (tlsaccstate-stop st) (del (tlsaccstate-hs st) fd) (del conns fd)
+        (del (tlsaccstate-fds st) (get conns fd)) (tlsaccstate-next-sweep st))))
+
+  ;; Apply a stop, handshake completion, or worker exit; close the fd even on an abnormal exit.
+  (def- tls-acc-apply ((st TlsAccState) (msg TlsAccMsg)) -> TlsAccState !io
+    (match msg
+      ('stop (tlsaccstate-with-stop st t))
+      ((list 'down p _)
+       (let ((fds (tlsaccstate-fds st)))
+         (if (and (pidp p) (has fds p))
+           (let ((fd (get fds p)))
+             (net/acr-tcp-close fd)
+             (tls-acc-remove st fd))
+           st)))
+      (_ (if (numberp msg) (tlsaccstate-with-hs st (del (tlsaccstate-hs st) msg)) st))))
+
+  ;; Process messages until the mailbox empties or a stop arrives, including during accept backoff.
+  (def- tls-acc-drain ((st TlsAccState) (wait-ms i64)) -> TlsAccState (!io !actors)
+    (if (tlsaccstate-stop st)
+      st
+      (let ((m (recv-timeout wait-ms)))
+        (if (pairp m) (tls-acc-drain (tls-acc-apply st (cdr m)) 0) st))))
+
+  ;; Cancel a worker and close its generation-checked socket to wake any pending I/O.
+  (def- tls-close-worker ((p (pid sym)) (fd i64)) -> bool (!io !actors)
+    (sup/exit-actor p 'kill)
+    (net/acr-tcp-close fd))
+
+  ;; Drop closed sockets even if a down notice was lost; cancel handshakes past the cutoff.
+  (def- tls-reap-conns ((st TlsAccState) (ks (list i64)) (cutoff-ns i64)) -> TlsAccState (!io !actors)
+    (if (null ks)
+      st
+      (let* ((fd (car ks))
+             (hs (tlsaccstate-hs st))
+             (st1 (cond
+                    ((null (net/acr-tcp-read-opt fd 0 0)) (tls-acc-remove st fd))
+                    ((and (has hs fd) (fx<= (get hs fd) cutoff-ns))
+                     (tls-close-worker (get (tlsaccstate-conns st) fd) fd)
+                     (tls-acc-remove st fd))
+                    (t st))))
+        (tls-reap-conns st1 (cdr ks) cutoff-ns))))
+
+  ;; Sweep at most once per poll interval, even while accepts are continuously ready.
+  (def- tls-reap-expired ((st TlsAccState)) -> TlsAccState (!io !actors)
+    (let ((now (sys-time-ns)))
+      (if (fx< now (tlsaccstate-next-sweep st))
+        st
+        (tls-reap-conns (tlsaccstate-with-next-sweep st (fx+ now (fx* (tls-accept-poll-ms) 1000000)))
+          (map-keys (tlsaccstate-conns st)) (fx- now (tls-handshake-deadline-ns))))))
+
+  ;; Release all accepted sockets before the accept actor exits and notifies its stopper.
+  (def- tls-acc-shutdown ((conns (map i64 (pid sym))) (ks (list i64))) -> bool (!io !actors)
+    (if (null ks)
+      t
+      (let ((fd (car ks)))
+        (tls-close-worker (get conns fd) fd)
+        (tls-acc-shutdown conns (cdr ks)))))
+
+  ;; Admit one accepted socket: close it when at the handshake cap or when spawning or monitoring its
+  ;; worker fails, otherwise start a gated, monitored handshake actor and record it.
+  (def- tls-admit ((st TlsAccState) (fd i64) (cert-der str) (priv-seed str) (handler (fn (str) str))) -> TlsAccState (!io !fs-ro !actors !try !dyn)
+    (if (fx>= (len (tlsaccstate-hs st)) (tls-max-handshakes))
+      (progn (net/acr-tcp-close fd) st)
+      (let* (((me (pid TlsAccMsg)) (self))
+             (sr (xa-try (lambda ()
+                           (spawn (lambda ()
+                                    (recv)
+                                    (tls-handshake-conn fd cert-der priv-seed handler me))
+                                  nil)))))
+        (if (not (and (vecp sr) (eq (at sr 0) 'ok)))
+          (progn (net/acr-tcp-close fd) st)
+          (let* (((w (pid sym)) (at sr 1))
+                 (mr (xa-try (lambda () (monitor w) (send w 'go) t))))
+            (if (not (and (vecp mr) (eq (at mr 0) 'ok)))
+              (progn
+                (sup/exit-actor w 'kill)
+                (net/acr-tcp-close fd)
+                st)
+              (make-tlsaccstate nil (put (tlsaccstate-hs st) fd (sys-time-ns))
+                (put (tlsaccstate-conns st) fd w) (put (tlsaccstate-fds st) w fd)
+                (tlsaccstate-next-sweep st))))))))
+
+  ;; Stop accepting first, then signal cancellation and close all admitted connections.
+  (def- tls-stop-acceptor ((lfd i64) (st TlsAccState)) -> bool (!io !actors)
+    (net/acr-tcp-close lfd)
+    (let ((conns (tlsaccstate-conns st)))
+      (tls-acc-shutdown conns (map-keys conns))))
+
+  ;; Accept TCP peer connections in a green actor loop and admit one handshake + handler actor per tunnel
+  ;; (at most tls-max-handshakes handshaking at once). Continues after handshake failures and exits on
+  ;; 'stop or a closed lfd after killing every connection; transient accept failures (EMFILE) back off
+  ;; after 8 fast errors, and a 'stop arriving during that backoff is never lost.
+  (def- tls-accept-loop ((lfd i64) (cert-der str) (priv-seed str) (handler (fn (str) str)) (fast-errs i64)
+                         (st0 TlsAccState)) -> bool (!io !fs-ro !actors !try !dyn)
+    (let ((st (tls-acc-drain st0 0)))
+      (if (tlsaccstate-stop st)
+        (tls-stop-acceptor lfd st)
+        (let* ((live (tls-reap-expired st))
+               (t0 (sys-time-ns))
+               (fd (net/acr-tcp-accept-opt lfd (tls-accept-poll-ms)))
+               (st2 (tls-acc-drain live 0))
+               (elapsed (fx- (sys-time-ns) t0)))
+          (cond
+            ((tlsaccstate-stop st2)
+             (if (not (null fd)) (net/acr-tcp-close fd) nil)
+             (tls-stop-acceptor lfd st2))
+            ((null (net/acr-tcp-read-opt lfd 0 0))
+             (if (not (null fd)) (net/acr-tcp-close fd) nil)
+             (tls-stop-acceptor lfd st2))
+            ((not (null fd))
+             (tls-accept-loop lfd cert-der priv-seed handler 0 (tls-admit st2 fd cert-der priv-seed handler)))
+            ((and (fx< elapsed 5000000) (fx>= fast-errs 8))
+             (tls-accept-loop lfd cert-der priv-seed handler 0 (tls-acc-drain st2 20)))
+            (t (tls-accept-loop lfd cert-der priv-seed handler
+                 (if (fx< elapsed 5000000) (fx+ fast-errs 1) 0) st2)))))))
 
   ;; Start a TLS 1.3 encrypted inter-node RPC listener (port=0 picks an ephemeral port).
   ;; handler maps each decrypted request payload string to its response payload string.
@@ -592,26 +731,31 @@
         (let* ((lr (net/acr-tcp-listen port))
                (lfd (car lr))
                (actual-port (cdr lr))
-               (parent (self))
-               (spid (spawn (lambda ()
-                              (send parent (list 'tls-ready actual-port))
-                              (tls-accept-loop lfd cert-der priv-seed handler 0))
-                            nil)))
-          (recv-match
-            ((list 'tls-ready p)
-             (make-clustertlslistener lfd p cert-der pub spid))
-            ((:after 5000)
-             (net/acr-tcp-close lfd)
-             (error "cluster-tls-listen: startup timeout")))))))
+               (sr (xa-try (lambda ()
+                             (spawn (lambda ()
+                                      (tls-accept-loop lfd cert-der priv-seed handler 0
+                                        (make-tlsaccstate nil (map) (map) (map) 0)))
+                               nil)))))
+          (if (eq (at sr 0) 'ok)
+            (make-clustertlslistener lfd actual-port cert-der pub (at sr 1))
+            (progn
+              (net/acr-tcp-close lfd)
+              (error "cluster-tls-listen: could not spawn acceptor")))))))
 
   ;; Return the bound TCP port of a running ClusterTlsListener.
   (def cluster-tls-port ((listener ClusterTlsListener)) -> i64
     (clustertlslistener-port listener))
 
-  ;; Stop a running ClusterTlsListener by signaling its accept actor and closing its listening socket.
-  (def cluster-tls-stop ((listener ClusterTlsListener)) -> bool (!io !actors)
-    (send (clustertlslistener-srv-pid listener) 'stop)
-    (net/acr-tcp-close (clustertlslistener-lfd listener)))
+  ;; Stop the acceptor and close its sockets. Return nil if its exit is not confirmed within 5 s.
+  (def cluster-tls-stop ((listener ClusterTlsListener)) -> bool (!io !actors !try)
+    (let ((spid (clustertlslistener-srv-pid listener)))
+      (monitor spid)
+      ;; A full mailbox must not prevent cleanup: closing lfd wakes accept even if 'stop cannot queue.
+      (xa-try (lambda () (send spid 'stop)))
+      (net/acr-tcp-close (clustertlslistener-lfd listener))
+      (recv-match
+        ((list 'down p why) :when (equal p spid) (not (eq why 'error)))
+        ((:after 5000) nil))))
 
   ;; Open a TLS 1.3 encrypted inter-node tunnel pinned to the peer's 32-byte Ed25519 public key.
   ;; Rejects any non-32-byte pin or mismatched server certificate key.
