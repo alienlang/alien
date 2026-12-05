@@ -7259,7 +7259,8 @@
     (xa-air-l-ext-emit-cleanups (fx- cnt 1)
       (xa-air-l-emit-0 "call.rt" (list (list 'imm-sym "rt_ffi_cleanup_pop_one")) st))))
 
-;; Unmarshal the raw C-ABI return value of `call.ext` back into a tagged Alien `val`.
+;; Unmarshal the raw C-ABI return value of `call.ext` back into a tagged Alien `val` (a C `bool` keeps only its
+;; ABI-defined low byte, so garbage above bit 7 in x0/rax never reads as true).
 (def xa-air-l-ext-unmarshal-ret (rty raw-v st)
   (cond
     ((equal rty "void") (xa-air-l-emit-nil st))
@@ -7280,7 +7281,8 @@
      (let ((r1 (xa-air-l-emit1 "fd" "f64" "l.cvt.f64.f32" (list (list 'var raw-v)) st)))
        (xa-air-l-emit1 "rv" "val" "call.rt" (list (list 'imm-sym "rt_ffi_box_f64") (list 'var (car r1))) (cdr r1))))
     ((equal rty "bool")
-     (xa-air-l-emit1 "rv" "val" "call.rt" (list (list 'imm-sym "rt_ffi_bool_to_val") (list 'var raw-v)) st))
+     (let ((r1 (xa-air-l-emit1 "b1" "i64" "l.and" (list (list 'var raw-v) (list 'imm-i 255)) st)))
+       (xa-air-l-emit1 "rv" "val" "call.rt" (list (list 'imm-sym "rt_ffi_bool_to_val") (list 'var (car r1))) (cdr r1))))
     (t (xa-air-l-emit-nil st))))
 
 ;; Test whether any signature entry in `fn-sigs` represents an `(extern-c ...)` declaration.
