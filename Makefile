@@ -380,7 +380,7 @@ build/xa_render_all.aln: $(RENDER_MODULES) Makefile | build
 	trap 'rm -f -- "$$tmp"' EXIT; \
 	trap 'exit 1' HUP INT TERM; \
 	cat -- $(RENDER_MODULES) > "$$tmp"; \
-	if [ "$$(tail -c 1 "$$tmp" | wc -l)" = 0 ]; then printf '\n' >> "$$tmp"; fi; \
+	if [ "$$(tail -c 1 "$$tmp" | wc -l)" -eq 0 ]; then printf '\n' >> "$$tmp"; fi; \
 	chmod 644 "$$tmp"; \
 	if ! cmp -s "$$tmp" "$@"; then mv -f -- "$$tmp" "$@"; fi
 
@@ -446,7 +446,7 @@ src/xa_compiler_all.aln: $(COMPILER_MODULES) Makefile
 		if [ "$$first" = 0 ]; then printf '\n'; fi; \
 		cat -- "$$module"; first=0; \
 	done > "$$tmp"; \
-	if [ "$$(tail -c 1 "$$tmp" | wc -l)" = 0 ]; then printf '\n' >> "$$tmp"; fi; \
+	if [ "$$(tail -c 1 "$$tmp" | wc -l)" -eq 0 ]; then printf '\n' >> "$$tmp"; fi; \
 	chmod 644 "$$tmp"; \
 	if ! cmp -s "$$tmp" "$@"; then mv -f -- "$$tmp" "$@"; fi
 
@@ -669,7 +669,8 @@ bootstrap: build src/xa_compiler_all.aln $(COMPILER_MAIN)
 		"$$s0d/stage0_vm" src/xa_compiler_all.aln "(xa-compile-air-obj-opts (xa-obj-read-forms-loop (list \"src/xa_compiler_all.aln\" \"$(COMPILER_MAIN)\") nil) \"aarch64-apple-darwin\" \"$$s0d/stage1.o\" nil \"\" nil nil \"$(MACOS_MINOS)\" nil \"all\" t $(if $(filter -O2,$(DARWIN_COMPILER_OPT)),t,nil) nil nil 4194304)" > /dev/null; \
 	fi; \
 	$(DARWIN_LINK) "$$s0d/stage1.o" -o build/alien-bootstrap $(DARWIN_LDFLAGS); \
-	echo "[OK] build/alien-bootstrap ($$(wc -c < build/alien-bootstrap | tr -d ' ') B)"
+	echo "[OK] build/alien-bootstrap ($$(wc -c < build/alien-bootstrap | tr -d ' ') B)"; \
+	rm -f build/alien-compiler
 	$(MAKE) BOOTSTRAP_BIN=build/alien-bootstrap build/alien-compiler
 	$(MAKE) COMPILER=build/alien-compiler tools
 else

@@ -6,8 +6,9 @@
 ;;; `xa-cli-main` becomes the C `main` entry and reproduces the same argv convention over a fixed table of the compiler
 ;;; entry points the Makefile, `build/alien`, `alien-link`, `alien-run` and the test suites invoke.
 
-;; The compiler entry points reachable through `--call` and their arities (every name `build/alien`, the Makefile
-;; and the tests pass); entries are invoked by direct calls in `xacm-invoke`, never as first-class closures.
+;; The compiler entry points reachable through `--call` and their arities (every name `build/alien`, `alien-fuzz`,
+;; `alien-ir-verify`, `alien-self-test`, the Makefile and the tests pass); entries are invoked by direct calls in
+;; `xacm-invoke`, never as first-class closures.
 (def- xacm-entries () -> (list any)
   (list (cons "xa-compile-air-obj-cli" 0)
         (cons "xa-acr-compile-a64-obj-cli" 0)
@@ -52,7 +53,22 @@
         (cons "xa-compile-stdlib-xao-a64" 0)
         (cons "xa-compile-xao7-a64" 3)
         (cons "xa-compile-rt-xao7-a64" 0)
-        (cons "xa-compile-stdlib-xao7-a64" 0)))
+        (cons "xa-compile-stdlib-xao7-a64" 0)
+        (cons "xa-emit-air-text" 4)
+        (cons "xa-emit-air-l-text" 4)
+        (cons "xa-unix-daemon-serve-air" 1)
+        (cons "xa-dump-air-mir-to" 2)
+        (cons "xa-dump-air-m4b-mir-to" 2)
+        (cons "xa-dump-air-mir-o2-to" 2)
+        (cons "xa-check-enc-sizes" 1)
+        (cons "xa-assemble-raw-ir-elf" 1)
+        (cons "xa-emit-raw-ir-gas-to" 2)
+        (cons "xa-emit-gas" 3)
+        (cons "xa-emit-elf-packed" 3)
+        (cons "xa-gcd-run" 7)
+        (cons "xa-be-x64-stub-hoist" 4)
+        (cons "xa-peephole-o2" 1)
+        (cons "xa-peep-op-modifies-reg-p" 2)))
 
 ;; Find the entry named `name`, or nil when `--call` names a function outside the table.
 (def- xacm-find ((es (list any)) (name str)) -> any
@@ -126,6 +142,22 @@
 (def- xacm-push ((c xacm-cli) (v any)) -> xacm-cli
   (xacm-cli-with-args-rev c (cons v (xacm-cli-args-rev c))))
 
+;; True when `v` is nil or a nil-terminated chain of pairs.
+(def- xacm-proper-list-p ((v any)) -> bool
+  (cond
+    ((null v) t)
+    ((pairp v) (xacm-proper-list-p (cdr v)))
+    (t nil)))
+
+;; Unwrap `--args` like rt_cli_args_list: no forms push nothing, exactly one proper list pushes each of its elements
+;; as a separate call argument, anything else fails closed before dispatch.
+(def- xacm-push-args ((c xacm-cli) (v str)) -> xacm-cli
+  (let ((forms (parse-lisp v)))
+    (cond
+      ((null forms) c)
+      ((and (null (cdr forms)) (xacm-proper-list-p (car forms))) (xacm-push-all c (car forms)))
+      (t (xacm-fail c "invalid --args: expected exactly one proper list")))))
+
 ;; Push every element of a parsed `--args` list as a separate call argument.
 (def- xacm-push-all ((c xacm-cli) (vs any)) -> xacm-cli
   (if (pairp vs) (xacm-push-all (xacm-push c (car vs)) (cdr vs)) c))
@@ -153,7 +185,7 @@
     ((or (equal a "--file-arg") (equal a "--file-arg2")) (xacm-push c (read-file v)))
     ((equal a "--arg") (xacm-push c v))
     ((equal a "--int-arg") (xacm-push c (string-to-number v)))
-    ((equal a "--args") (xacm-push-all c (parse-lisp v)))
+    ((equal a "--args") (xacm-push-args c v))
     ((xacm-skip-val-flag-p a) c)
     (t (xacm-fail c (cat "unsupported flag for an object-built compiler: " a)))))
 
@@ -234,6 +266,22 @@
     ((equal name "xa-compile-xao7-a64") (xa-compile-xao7-a64 (nth 0 xs) (nth 1 xs) (nth 2 xs)))
     ((equal name "xa-compile-rt-xao7-a64") (xa-compile-rt-xao7-a64))
     ((equal name "xa-compile-stdlib-xao7-a64") (xa-compile-stdlib-xao7-a64))
+    ((equal name "xa-emit-air-text") (xa-emit-air-text (nth 0 xs) (nth 1 xs) (nth 2 xs) (nth 3 xs)))
+    ((equal name "xa-emit-air-l-text") (xa-emit-air-l-text (nth 0 xs) (nth 1 xs) (nth 2 xs) (nth 3 xs)))
+    ((equal name "xa-unix-daemon-serve-air") (xa-unix-daemon-serve-air (nth 0 xs)))
+    ((equal name "xa-dump-air-mir-to") (xa-dump-air-mir-to (nth 0 xs) (nth 1 xs)))
+    ((equal name "xa-dump-air-m4b-mir-to") (xa-dump-air-m4b-mir-to (nth 0 xs) (nth 1 xs)))
+    ((equal name "xa-dump-air-mir-o2-to") (xa-dump-air-mir-o2-to (nth 0 xs) (nth 1 xs)))
+    ((equal name "xa-check-enc-sizes") (xa-check-enc-sizes (nth 0 xs)))
+    ((equal name "xa-assemble-raw-ir-elf") (xa-assemble-raw-ir-elf (nth 0 xs)))
+    ((equal name "xa-emit-raw-ir-gas-to") (xa-emit-raw-ir-gas-to (nth 0 xs) (nth 1 xs)))
+    ((equal name "xa-emit-gas") (xa-emit-gas (nth 0 xs) (nth 1 xs) (nth 2 xs)))
+    ((equal name "xa-emit-elf-packed") (xa-emit-elf-packed (nth 0 xs) (nth 1 xs) (nth 2 xs)))
+    ((equal name "xa-gcd-run")
+     (xa-gcd-run (nth 0 xs) (nth 1 xs) (nth 2 xs) (nth 3 xs) (nth 4 xs) (nth 5 xs) (nth 6 xs)))
+    ((equal name "xa-be-x64-stub-hoist") (xa-be-x64-stub-hoist (nth 0 xs) (nth 1 xs) (nth 2 xs) (nth 3 xs)))
+    ((equal name "xa-peephole-o2") (xa-peephole-o2 (nth 0 xs)))
+    ((equal name "xa-peep-op-modifies-reg-p") (xa-peep-op-modifies-reg-p (nth 0 xs) (nth 1 xs)))
     (t (error (cat "alien-compiler: no dispatch for " name)))))
 
 ;; C `main` of object-built compilers: dispatch `--call <fn>` with the packed ELF runtime's argument conventions.
