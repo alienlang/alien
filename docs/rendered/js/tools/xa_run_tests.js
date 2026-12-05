@@ -2581,7 +2581,8 @@ function xrtFmtCheckFiles(repoRoot) {
     "tests/exp_graph_test.aln",
     "tests/exp_diff_test.aln",
     "tests/exp_diff_scale_test.aln",
-    "tests/exp_datetime_test.aln"
+    "tests/exp_datetime_test.aln",
+    "tests/exp_datetime_cron_time.aln"
   ];
   return append(
     srcFs,

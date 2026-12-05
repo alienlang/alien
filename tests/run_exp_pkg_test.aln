@@ -863,8 +863,9 @@
          (t14 (if (or all-p (equal section "sql")) (run-sql repo-dir alien tmp-dir t13) t13))
          (t15 (if (or all-p (equal section "webauth")) (run-webauth repo-dir alien tmp-dir t14) t14))
          (t16 (if (or all-p (equal section "toml")) (run-toml repo-dir alien tmp-dir t15) t15))
-         (t17 (if (or all-p (equal section "graph")) (run-graph repo-dir alien tmp-dir t16) t16)))
-    (if (or all-p (equal section "diff" "datetime")) (run-diff repo-dir alien tmp-dir t17) t17)))
+         (t17 (if (or all-p (equal section "graph")) (run-graph repo-dir alien tmp-dir t16) t16))
+         (t18 (if (or all-p (equal section "diff")) (run-diff repo-dir alien tmp-dir t17) t17)))
+    (if (or all-p (equal section "datetime")) (run-datetime repo-dir alien tmp-dir t18) t18)))
 
 ;; Entry point locating alien, running the requested exp suite section, cleaning up temp files, and printing the summary.
 (def xa-cli-main () (!io !fs !exec)

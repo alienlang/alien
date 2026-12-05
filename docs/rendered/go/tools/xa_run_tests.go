@@ -2682,6 +2682,7 @@ func xrtFmtCheckFiles(repoRoot any) any {
 		"tests/exp_diff_test.aln",
 		"tests/exp_diff_scale_test.aln",
 		"tests/exp_datetime_test.aln",
+		"tests/exp_datetime_cron_time.aln",
 	}
 	return append(
 		srcFs,

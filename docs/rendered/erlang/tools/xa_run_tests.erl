@@ -2594,7 +2594,8 @@ xrt_fmt_check_files(RepoRoot) ->
         "tests/exp_graph_test.aln",
         "tests/exp_diff_test.aln",
         "tests/exp_diff_scale_test.aln",
-        "tests/exp_datetime_test.aln"
+        "tests/exp_datetime_test.aln",
+        "tests/exp_datetime_cron_time.aln"
     ],
     (SrcFs ++ (ToolFs ++ (LibFs ++ (ExpFs ++ (ExFs ++ (BenchFs ++ (ScriptFs ++ TestFs))))))).
 
