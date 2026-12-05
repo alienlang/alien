@@ -10725,9 +10725,17 @@ def xa_air_v_check_op_caps_eff(op, args, attrs, src, priv_p, fn_caps, fn_map, fn
     has_attr_eff = head(aeres)
     attr_eff = tail(aeres)
     extra_cap = xa_air_v_op_extra_cap(info)
+    ffi_i2p_p = (
+        (
+            lambda ca:
+                (al_bool((not (ca is None))) and al_equal(str(tail(ca)), "ffi"))
+        )(xa_air_v_get_attr(attrs, "cap"))
+        if al_equal(opstr, "l.i64.to.ptr")
+        else None
+    )
     e0 = (
         xa_air_v_push_err(errs, fn_name, blk_name, src, ("Privileged op " + (opstr + " requires privileged module")))
-        if ((priv_p is None) and (not al_num_eq((op_flags & 1024), 0)))
+        if ((priv_p is None) and (ffi_i2p_p is None) and (not al_num_eq((op_flags & 1024), 0)))
         else errs
     )
     e1 = (
