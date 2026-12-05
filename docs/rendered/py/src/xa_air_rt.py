@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 325 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 326 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -14350,20 +14350,51 @@ def xa_air_rt_emit_tail_guard_x64_onto(acc):
         ret()
     )
 
-# Predicate excluding --lib/PAL/FFI routines from the static zero-libc ELF64 JIT symbol table.
-def xa_air_rt_jit_skip_key_p(s):
+# Raw-pointer FD builtins (`sys-fd-read-ptr`, `sys-fd-read-exact-ptr`, `sys-fd-write-ptr`, which need `io` + `ffi`):
+# their entry routines and builtin closures.
+def xa_air_rt_raw_fd_ptr_sym_p(s):
     return (
-        stringp(s) and
+        al_equal(s, "rt_b_sys_fd_read_ptr") or
         (
-            (al_bool((al_len(s) >= 7)) and al_equal(al_sub(s, 0, 7), "rt_lib_")) or
+            al_equal(s, "rt_b_sys_fd_read_exact_ptr") or
             (
-                (al_bool((al_len(s) >= 7)) and al_equal(al_sub(s, 0, 7), "rt_pal_")) or
+                al_equal(s, "rt_b_sys_fd_write_ptr") or
                 (
-                    (al_bool((al_len(s) >= 7)) and al_equal(al_sub(s, 0, 7), "rt_ffi_")) or
-                    al_equal(s, "rt_init_main_tc")
+                    al_equal(s, "rt_clo_sys_fd_read_ptr") or
+                    (al_equal(s, "rt_clo_sys_fd_read_exact_ptr") or al_equal(s, "rt_clo_sys_fd_write_ptr"))
                 )
             )
         )
+    )
+
+# Predicate excluding --lib/PAL/FFI routines from the static zero-libc ELF64 JIT symbol table. JIT units, Tier-1
+# sandboxes included, are never granted `ffi`, so nothing that touches raw memory is linkable from one: `rt_ffi_*`,
+# the in-place `rt_fbip_ffi_*`, the `rt_clo_ffi_*` builtin closures and the raw-pointer `sys-fd-*-ptr` symbols.
+def xa_air_rt_jit_skip_key_p(s):
+    return (
+        (
+            True
+            if ((al_len(s) >= 7) and al_equal(al_sub(s, 0, 7), "rt_lib_"))
+            else (
+                True
+                if ((al_len(s) >= 7) and al_equal(al_sub(s, 0, 7), "rt_pal_"))
+                else (
+                    True
+                    if ((al_len(s) >= 7) and al_equal(al_sub(s, 0, 7), "rt_ffi_"))
+                    else (
+                        True
+                        if ((al_len(s) >= 12) and al_equal(al_sub(s, 0, 12), "rt_fbip_ffi_"))
+                        else (
+                            True
+                            if ((al_len(s) >= 11) and al_equal(al_sub(s, 0, 11), "rt_clo_ffi_"))
+                            else al_or(xa_air_rt_raw_fd_ptr_sym_p(s), lambda: al_equal(s, "rt_init_main_tc"))
+                        )
+                    )
+                )
+            )
+        )
+        if stringp(s)
+        else None
     )
 
 # Tail-recursively filters out --lib/PAL/FFI symbols from the static JIT symbol list.
@@ -14499,7 +14530,7 @@ def xa_air_rt_jit_syms_from(lmap):
     ]
     all = xa_append_fast(
         xa_air_rt_jit_filter_keys(map_keys(lmap), None),
-        xa_append_fast(tramps, xa_append_fast(globals, map_keys(bclo)))
+        xa_append_fast(tramps, xa_append_fast(globals, xa_air_rt_jit_filter_keys(map_keys(bclo), None)))
     )
     return xa_air_rt_jit_syms_dedup(all, {}, None)
 

@@ -3432,9 +3432,9 @@ xa_air_l_rt_builtin_hi(Hn) ->
                                                                     false -> case (Hn =:= "sys-fd-write-ptr") of
                                                                         true -> [3, 3, "rt_b_sys_fd_write_ptr", "io+ffi"];
                                                                         false -> case (Hn =:= "sys-fd-read-bytes") of
-                                                                            true -> [2, 2, "rt_b_sys_fd_read_bytes", "io"];
+                                                                            true -> [2, 2, "rt_b_sys_fd_read_bytes", "io+fs-ro"];
                                                                             false -> case (Hn =:= "sys-fd-write-bytes") of
-                                                                                true -> [4, 4, "rt_b_sys_fd_write_bytes", "io"];
+                                                                                true -> [4, 4, "rt_b_sys_fd_write_bytes", "io+fs-rw"];
                                                                                 false -> case (Hn =:= "write-file") of
                                                                                     true -> [2, 2, "rt_b_write_file", "fs-rw"];
                                                                                     false -> case (Hn =:= "write-stdout") of
@@ -5775,7 +5775,10 @@ xa_air_l_plan_builtin_opts(FnName, Argc, Args, Env, FnSigs, InTail, WantMv, Pure
                                                                                     Mn = al_nth(0, Bi),
                                                                                     Mx = al_nth(1, Bi),
                                                                                     Rtn = al_nth(2, Bi),
-                                                                                    Cap0 = al_nth(3, Bi),
+                                                                                    Cap0 = case al_truthy(xa_op_stdio_fd_call_p(FnName, Args)) of
+                                                                                        true -> "io";
+                                                                                        false -> al_nth(3, Bi)
+                                                                                    end,
                                                                                     Cap = case ((Cap0 =:= "dyn") andalso
                                                                                         (al_truthy(PureCloOk) orelse
                                                                                             ((is_list(Args) andalso Args =/= []) andalso
@@ -8891,7 +8894,15 @@ xa_air_l_eval_call_planned(Hd, Hn, Argc, Args, Env, FnSigs, InTail, WantMv, Kstk
                                                                     Args,
                                                                     Env,
                                                                     'prim-call-rt',
-                                                                    [xa_air_l_fbip_upd_lbl(Hn, Args, Env, St), nil, InTail, WantMv],
+                                                                    [
+                                                                        xa_air_l_fbip_upd_lbl(Hn, Args, Env, St),
+                                                                        case (Tag =:= 'prim-call-rt') of
+                                                                            true -> al_nth(1, Data);
+                                                                            false -> nil
+                                                                        end,
+                                                                        InTail,
+                                                                        WantMv
+                                                                    ],
                                                                     Kstk,
                                                                     St
                                                                 );
@@ -9116,7 +9127,8 @@ xa_air_l_uniq_upd_idx(Bn, Argc) ->
                     (Bn =:= "i32-vec-set") orelse
                     (Bn =:= "u8-vec-set") orelse
                     (Bn =:= "u8-vec-copy-str") orelse
-                    (Bn =:= "map-put"))) of
+                    (Bn =:= "map-put") orelse
+                    (Bn =:= "ffi-read-f64-vec-into!"))) of
                 true -> 0;
                 false -> -1
             end
@@ -9205,21 +9217,27 @@ xa_air_l_fbip_upd_lbl(Hn, Args, Env, St) ->
                         true -> "rt_fbip_u8_vec_copy_str";
                         false -> nil
                     end;
-                    false -> case (not ((Bn =:= "vec-set") orelse
-                        (Bn =:= "i64-vec-set") orelse
-                        (Bn =:= "f64-vec-set") orelse
-                        (Bn =:= "f32-vec-set") orelse
-                        (Bn =:= "i32-vec-set") orelse
-                        (Bn =:= "u8-vec-set") orelse
-                        (Bn =:= "map-put"))) of
-                        true -> nil;
-                        false -> case al_null(xa_air_l_uniq_expr_base(al_car(Args), Env, St)) of
+                    false -> case (Bn =:= "ffi-read-f64-vec-into!") of
+                        true -> case (xa_air_l_uniq_expr_base(al_car(Args), Env, St) =:= "f64-vec") of
+                            true -> "rt_fbip_ffi_read_f64_vec_into";
+                            false -> nil
+                        end;
+                        false -> case (not ((Bn =:= "vec-set") orelse
+                            (Bn =:= "i64-vec-set") orelse
+                            (Bn =:= "f64-vec-set") orelse
+                            (Bn =:= "f32-vec-set") orelse
+                            (Bn =:= "i32-vec-set") orelse
+                            (Bn =:= "u8-vec-set") orelse
+                            (Bn =:= "map-put"))) of
                             true -> nil;
-                            false -> case (Bn =:= "vec-set") of
-                                true -> "rt_fbip_vec_set";
-                                false -> case (Bn =:= "map-put") of
-                                    true -> "rt_fbip_map_put";
-                                    false -> ("rt_fbip_" ++ (al_sub(Bn, 0, al_wrap((al_len(Bn) - 8))) ++ "_vec_set"))
+                            false -> case al_null(xa_air_l_uniq_expr_base(al_car(Args), Env, St)) of
+                                true -> nil;
+                                false -> case (Bn =:= "vec-set") of
+                                    true -> "rt_fbip_vec_set";
+                                    false -> case (Bn =:= "map-put") of
+                                        true -> "rt_fbip_map_put";
+                                        false -> ("rt_fbip_" ++ (al_sub(Bn, 0, al_wrap((al_len(Bn) - 8))) ++ "_vec_set"))
+                                    end
                                 end
                             end
                         end

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 2586 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 2590 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 package alien
 
@@ -26281,11 +26281,12 @@ func xaOpRequiredCap(hname0 any) any {
 				return nil
 			}
 		case 115:
-			if (alEqual(nm, "sys-argv") ||
-				alEqual(nm, "sys-time-ns") ||
-				alEqual(nm, "sys-fd-read-bytes") ||
-				alEqual(nm, "sys-fd-write-bytes")) {
+			if (alEqual(nm, "sys-argv") || alEqual(nm, "sys-time-ns")) {
 				return "io"
+			} else if alEqual(nm, "sys-fd-read-bytes") {
+				return "io+fs-ro"
+			} else if alEqual(nm, "sys-fd-write-bytes") {
+				return "io+fs-rw"
 			} else if (alEqual(nm, "sys-fd-read-ptr") ||
 				alEqual(nm, "sys-fd-read-exact-ptr") ||
 				alEqual(nm, "sys-fd-write-ptr")) {
@@ -26349,11 +26350,47 @@ func xaOpRequiredCap(hname0 any) any {
 	}
 }
 
-// A sandbox can never be granted "jit" or "ffi": both escape sandbox containment.
+// Literal stdio fd test for a raw-fd byte builtin call: the first argument is the fixnum 0, 1 or 2.
+func xaOpStdioFdLitP(args any) any {
+	return alAnd(
+		pairp(args),
+		func() any {
+			return func() any {
+				a := alHead(args)
+				return (numberp(a) && (!f64p(a)) && (alEqual(a, 0) || alEqual(a, 1) || alEqual(a, 2)))
+			}()
+		},
+	)
+}
+
+// Whether `(nm . args)` is a `sys-fd-read-bytes` / `sys-fd-write-bytes` call on a literal stdin, stdout or stderr fd.
+func xaOpStdioFdCallP(nm any, args any) any {
+	return alAnd(
+		(alEqual(nm, "sys-fd-read-bytes") || alEqual(nm, "sys-fd-write-bytes")),
+		func() any {
+			return xaOpStdioFdLitP(args)
+		},
+	)
+}
+
+// Call-site capability of builtin `hname0` on `args`: a raw-fd byte call on a literal stdio fd needs only `io`; any other
+// call or first-class reference keeps `xa-op-required-cap` (`io+fs-ro` / `io+fs-rw` contain `io`, so -O2 only weakens it).
+func xaOpCallRequiredCap(hname0 any, args any) any {
+	if alTruthy(xaOpStdioFdCallP(xaBiName(hname0), args)) {
+		return "io"
+	} else {
+		return xaOpRequiredCap(hname0)
+	}
+}
+
+// A sandbox can never be granted "jit" or "ffi" (both escape sandbox containment), nor an unknown or internal composite
+// token (`io+ffi`): only the single capability names the Tier-1 runtime parser (rt_sb_parse_cap_tok) grants survive.
 func xaCapsDropJit(xs XaCompAnaStrList, acc XaCompAnaStrList) XaCompAnaStrList {
 	if (xs == nil) {
 		return reverse(acc)
-	} else if (alEqual(alHead(xs), "jit") || alEqual(alHead(xs), "ffi")) {
+	} else if (alEqual(alHead(xs), "jit") ||
+		alEqual(alHead(xs), "ffi") ||
+		(!alTruthy(xaCapNameValidP(alHead(xs))))) {
 		return xaCapsDropJit(alTail(xs), acc)
 	} else {
 		return xaCapsDropJit(alTail(xs), alCons(alHead(xs), acc))
@@ -26361,16 +26398,36 @@ func xaCapsDropJit(xs XaCompAnaStrList, acc XaCompAnaStrList) XaCompAnaStrList {
 }
 
 // Checks whether a required capability is granted by an allowlist, including hierarchy rules (`fs` implies
-// `fs-ro`/`fs-rw`).
+// `fs-ro`/`fs-rw`). A composite requirement (`io+ffi`, `io+fs-ro`, `io+fs-rw`) is always split into its parts first, so a
+// literal composite token in a caller-supplied allowlist (an `xa-jit-sandbox` caps string) never grants it.
 func xaCapAllowedP(reqcap string, allowedList XaCompAnaStrList) bool {
-	if alTruthy(xaStrInListP(reqcap, allowedList)) {
+	if alEqual(reqcap, "io+ffi") {
+		return alAnd(xaStrInListP("io", allowedList), func() any { return xaStrInListP("ffi", allowedList) })
+	} else if alEqual(reqcap, "io+fs-ro") {
+		return alAnd(
+			xaStrInListP("io", allowedList),
+			func() any {
+				return alOr(
+					xaStrInListP("fs-ro", allowedList),
+					func() any {
+						return alOr(xaStrInListP("fs", allowedList), func() any { return xaStrInListP("fs-rw", allowedList) })
+					},
+				)
+			},
+		)
+	} else if alEqual(reqcap, "io+fs-rw") {
+		return alAnd(
+			xaStrInListP("io", allowedList),
+			func() any {
+				return alOr(xaStrInListP("fs-rw", allowedList), func() any { return xaStrInListP("fs", allowedList) })
+			},
+		)
+	} else if alTruthy(xaStrInListP(reqcap, allowedList)) {
 		return true
 	} else if alEqual(reqcap, "fs-ro") {
 		return alOr(xaStrInListP("fs", allowedList), func() any { return xaStrInListP("fs-rw", allowedList) })
 	} else if alEqual(reqcap, "fs-rw") {
 		return xaStrInListP("fs", allowedList)
-	} else if alEqual(reqcap, "io+ffi") {
-		return alAnd(xaStrInListP("io", allowedList), func() any { return xaStrInListP("ffi", allowedList) })
 	} else {
 		return alAnd(
 			alEqual(reqcap, "fs"),
@@ -26613,6 +26670,14 @@ func xaCapCheckForm(hd any, hname any, args any, bnd any, rem any, allowed any, 
 		alEqual(hname, "values") ||
 		alEqual(hname, "with-arena")) {
 		return xaCapCheckLoop(xaPushExprsWith(bnd, rem, args), allowed, exts, fnname)
+	} else if (alTruthy(xaOpStdioFdCallP(xaBiName(hname), args)) &&
+		(alTruthy(xaBiAliasP(hname)) ||
+			((xaSbHasP(hname, bnd) == nil) && (xaExternCP(hname, exts) == nil)))) {
+		if alTruthy(xaCapAllowedP("io", allowed)) {
+			return xaCapCheckLoop(xaPushExprsWith(bnd, rem, args), allowed, exts, fnname)
+		} else {
+			panic(alCat("Capability error in ", alCat(fnname, alCat(": ", alCat(hname, " requires capability io")))))
+		}
 	} else {
 		s1 := xaPushExprsWith(bnd, rem, args)
 		return xaCapCheckLoop(alCons(alCons(hd, bnd), s1), allowed, exts, fnname)
@@ -39289,7 +39354,7 @@ func xaGtypLamEffLoop(stk any, env any, state any, subst any, mask any, evs any)
 					)
 				} else {
 					bn := xaBiName(hn)
-					rc := xaOpRequiredCap(bn)
+					rc := xaOpCallRequiredCap(bn, args)
 					hk := xaFncapHoKind(bn)
 					if alEqual(hk, 3) {
 						if (pairp(args) == nil) {
@@ -57840,6 +57905,20 @@ func xaO2PreCapGuard(hname any, cspec any) any {
 	}
 }
 
+// `xa-o2-pre-cap-guard` for a direct builtin call, using its call-site capability (`xa-op-call-required-cap`).
+func xaO2PreCallCapGuard(hname any, args any, cspec any) any {
+	if (cspec == nil) {
+		return true
+	} else {
+		rc := xaOpCallRequiredCap(hname, args)
+		if ((!(rc == nil)) && (xaCapAllowedP(rc, alTail(cspec)) == nil)) {
+			panic(alCat("Capability error in codegen: ", alCat(hname, alCat(" requires capability ", rc))))
+		} else {
+			return true
+		}
+	}
+}
+
 // Validates `let`/`let*` binding lists are proper lists of 2-element `(sym expr)` pairs during `-O2` precheck.
 func xaO2PreLetBndsOkP(bnds any) any {
 	if (bnds == nil) {
@@ -57973,7 +58052,7 @@ func xaO2PreCheckCall(hn any, args any, argc any, lex any, rem any, funs any, gl
 			bn := xaBiName(hn)
 			binfo := xaBuiltinInfo(bn)
 			if ((binfo == nil) == nil) {
-				_cg := xaO2PreCapGuard(bn, cspec)
+				_cg := xaO2PreCallCapGuard(bn, args, cspec)
 				_ac := xaArityCheck(bn, xaBuiltinArityRange(bn, alHead(binfo)), argc)
 				return xaO2PreLoop(xaPushExprsWith(lex, rem, args), funs, globs, cspec, intop)
 			} else if (alEqual(hn, "t") || alEqual(hn, "nil")) {
@@ -59631,7 +59710,7 @@ func xaO2FunctionSingleRetP(callee any, funs any, globs any, retcnts any) any {
 }
 
 // Maps one capability name to its bitmask (`io`=1, `fs-ro`=2, `fs-rw`=4, `fs`=6, `net`=8, `exec`=16,
-// `actors`=32, `jit`=64, `try`=128, `dyn`=256, `ffi`=512).
+// `actors`=32, `jit`=64, `try`=128, `dyn`=256, `ffi`=512; composites `io+ffi`, `io+fs-ro`, `io+fs-rw` OR theirs).
 func xaCapOneMask(c any) any {
 	return xaStrCase(
 		c,
@@ -59647,6 +59726,8 @@ func xaCapOneMask(c any) any {
 		"dyn"(256),
 		"ffi"(512),
 		"io+ffi"(513),
+		"io+fs-ro"(3),
+		"io+fs-rw"(5),
 		t(0),
 	)
 }
@@ -61389,7 +61470,7 @@ func xaFncapScanCall(hn any, args any, bnd any, rem any, funs any, st any, effct
 						return s1
 					}
 				}()
-				return xaFncapScanLoop(s2, funs, xaFncapStCap(st, xaOpRequiredCap(hn)), effctx)
+				return xaFncapScanLoop(s2, funs, xaFncapStCap(st, xaOpCallRequiredCap(hn, args)), effctx)
 			}
 		}
 	}

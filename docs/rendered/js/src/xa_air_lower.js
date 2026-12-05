@@ -3081,9 +3081,9 @@ function xaAirLRtBuiltinHi(hn) {
   } else if (al_equal(hn, "sys-fd-write-ptr")) {
     return [3n, 3n, "rt_b_sys_fd_write_ptr", "io+ffi"];
   } else if (al_equal(hn, "sys-fd-read-bytes")) {
-    return [2n, 2n, "rt_b_sys_fd_read_bytes", "io"];
+    return [2n, 2n, "rt_b_sys_fd_read_bytes", "io+fs-ro"];
   } else if (al_equal(hn, "sys-fd-write-bytes")) {
-    return [4n, 4n, "rt_b_sys_fd_write_bytes", "io"];
+    return [4n, 4n, "rt_b_sys_fd_write_bytes", "io+fs-rw"];
   } else if (al_equal(hn, "write-file")) {
     return [2n, 2n, "rt_b_write_file", "fs-rw"];
   } else if (al_equal(hn, "write-stdout")) {
@@ -5013,7 +5013,7 @@ function xaAirLPlanBuiltinOpts(fnName, argc, args, env, fnSigs, inTail, wantMv, 
     const mn = nth(0n, bi);
     const mx = nth(1n, bi);
     const rtn = nth(2n, bi);
-    const cap0 = nth(3n, bi);
+    const cap0 = (al_truthy(xaOpStdioFdCallP(fnName, args)) ? "io" : nth(3n, bi));
     const cap = (
       (al_equal(cap0, "dyn") &&
         (al_truthy(pureCloOk) ||
@@ -7483,7 +7483,12 @@ function xaAirLEvalCallPlanned(hd, hn, argc, args, env, fnSigs, inTail, wantMv, 
       } else if (((al_eq(tag, sym("prim-h")) || al_eq(tag, sym("prim-call-rt"))) &&
         ((argc === 3n) || al_truthy(stringEqAt(xaBiName(hn), 0n, "strbuf-"))) &&
         (!(xaAirLFbipUpdLbl(hn, args, env, st) === null)))) {
-        return xaAirLEvalArgs(args, env, sym("prim-call-rt"), [xaAirLFbipUpdLbl(hn, args, env, st), null, inTail, wantMv], kstk, st);
+        return xaAirLEvalArgs(args, env, sym("prim-call-rt"), [
+          xaAirLFbipUpdLbl(hn, args, env, st),
+          (al_eq(tag, sym("prim-call-rt")) ? nth(1n, data) : null),
+          inTail,
+          wantMv
+        ], kstk, st);
       } else if ((al_eq(tag, sym("prim-call-rt")) &&
         al_equal(nth(0n, data), "rt_b_send") &&
         (argc === 2n) &&
@@ -7655,7 +7660,8 @@ function xaAirLUniqUpdIdx(bn, argc) {
       al_equal(bn, "i32-vec-set") ||
       al_equal(bn, "u8-vec-set") ||
       al_equal(bn, "u8-vec-copy-str") ||
-      al_equal(bn, "map-put")))) {
+      al_equal(bn, "map-put") ||
+      al_equal(bn, "ffi-read-f64-vec-into!")))) {
     return 0n;
   } else {
     return -1n;
@@ -7738,6 +7744,12 @@ function xaAirLFbipUpdLbl(hn, args, env, st) {
   } else if (al_equal(bn, "u8-vec-copy-str")) {
     if (al_equal(xaAirLUniqExprBase(head(args), env, st), "u8-vec")) {
       return "rt_fbip_u8_vec_copy_str";
+    } else {
+      return null;
+    }
+  } else if (al_equal(bn, "ffi-read-f64-vec-into!")) {
+    if (al_equal(xaAirLUniqExprBase(head(args), env, st), "f64-vec")) {
+      return "rt_fbip_ffi_read_f64_vec_into";
     } else {
       return null;
     }
