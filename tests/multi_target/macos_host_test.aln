@@ -477,8 +477,9 @@
        "cmp -s \"$d/cli\" \"$d/auto\"; set -- \"$d/.alien_xao_cache\"/_bundle_*.aln; [ -f \"$1\" ]; "
        "if [ \"${MH_EMULATED_BSD:-0}\" = 1 ]; then "
        "mkdir -m 0770 \"$d/group\"; link \"$d/group/cache\" \"$d/group-ok\" > /dev/null; "
-       "MH_DSCL_CASE=implicit link \"$d/group/cache\" \"$d/group-implicit\" > /dev/null; "
-       "for MH_DSCL_CASE in member primary nested error; do export MH_DSCL_CASE; reject \"$d/group/cache\" \"$d/bad\" 'cache'; done; fi"))
+       "for MH_DSCL_CASE in implicit empty stderr; do export MH_DSCL_CASE; link \"$d/group/cache\" \"$d/group-$MH_DSCL_CASE\" > /dev/null; done; "
+       "for MH_DSCL_CASE in member primary nested nested-local wrong-user wrong-gid extra-value malformed extra-line error; do "
+       "export MH_DSCL_CASE; reject \"$d/group/cache\" \"$d/bad\" 'cache'; done; fi"))
 
 ;; Exercise the real Make render-stamp setup without the renderer's Linux UUID dependency.
 (def- mh-render-stamps-shell () -> str
