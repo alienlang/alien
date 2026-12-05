@@ -34,7 +34,7 @@ All 7 charts and all tables in Sections 2–7 are generated automatically from [
 
 ## 2. Compile Time
 
-Cold build latency across all 7 languages for the full Mini-Alien core (`1,313–3,178 LOC`). Alien emits static, zero-libc x86-64 ELF64 binaries directly with no external assembler or linker.
+Cold build latency across all 7 languages for the full Mini-Alien core (`1,314–3,178 LOC`). Alien emits static, zero-libc x86-64 ELF64 binaries directly with no external assembler or linker.
 
 ![Compile Time](assets/bench-compile-time.svg)
 

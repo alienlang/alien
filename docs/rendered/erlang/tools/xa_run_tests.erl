@@ -2503,7 +2503,8 @@ xrt_fmt_check_files(RepoRoot) ->
         "lib/exp/lsp.aln",
         "lib/exp/prop.aln",
         "lib/exp/prop_json.aln",
-        "lib/exp/prop_try.aln"
+        "lib/exp/prop_try.aln",
+        "lib/exp/regex.aln"
     ],
     ExFs = xrt_list_matching_files(RepoRoot, "examples", "", ".aln", nil),
     BenchFs = [
@@ -2559,7 +2560,9 @@ xrt_fmt_check_files(RepoRoot) ->
         "tests/exp_lsp_test.aln",
         "tests/exp_lsp_e2e_test.aln",
         "tests/exp_prop_test.aln",
-        "tests/exp_prop_cli_test.aln"
+        "tests/exp_prop_cli_test.aln",
+        "tests/exp_regex_test.aln",
+        "tests/exp_regex_redos_test.aln"
     ],
     (SrcFs ++ (ToolFs ++ (LibFs ++ (ExpFs ++ (ExFs ++ (BenchFs ++ (ScriptFs ++ TestFs))))))).
 
@@ -2798,6 +2801,14 @@ xrt_wave1_jobs(Cfg, IrvLog) ->
             "exp-prop-test",
             "",
             xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["prop"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "exp-regex-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["regex"]),
             EnvS,
             Wd,
             nil

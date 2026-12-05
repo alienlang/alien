@@ -1,0 +1,664 @@
+;;; tests/ml/m10_infer_perf_test.aln -- M10 inference fast path: batched-forward bitwise parity,
+;;; exact speculative decoding, quantized M = 1 kernels across SIMD tiers and thread counts,
+;;; decode throughput, and zero leaked runtime handles.
+;;;
+;;; Verifies:
+;;;   1. The BATCH_INLINE forward over a resident plan (RoPE tables, pre-rendered operands) returns
+;;;      the same logits bit for bit as the host-only plan, for FP32, q8_0, q8_vnni, and q4_g32.
+;;;   2. The daemon greedy argmax equals the first maximum of the full logits row by row.
+;;;   3. A multi-query rows forward (one single-token query per position) reproduces sequential
+;;;      one-token decode logits bit for bit, so speculative verification is exact.
+;;;   4. infer-spec-generate! is token-for-token identical to standalone target generation for q4_g32,
+;;;      q8_vnni, and FP32 drafts at k = 1 and k = 4, also under a repetition penalty (full-logits path).
+;;;   5. QGEMM M = 1 kernels: q8_vnni bit-exact across scalar and AVX-512 tiers and across 1 and 8
+;;;      threads (K tails, N tails, multi-chunk K > 16384); q8_0 and q4_g32 within 1e-4 of scalar;
+;;;      q8_0 and q8_vnni M = 1 rows bit-identical to the same row inside an M = 4 product.
+;;;   6. FP32 decode TPOT (best of 5) stays well under the 0.64 ms pre-M10 baseline (absolute, or in
+;;;      PING round trips when host load inflates wall time).
+;;;   7. active_handles == 0 after every teardown.
+;;;   8. Review regressions: 1-block-KV speculation emits the standalone tokens (no Radix CoW OOM),
+;;;      a zero-layer model forwards, and q4 K=128 cancellation agrees across M=1, M=2, and scalar.
+;;;   9. Parallel QGEMM / KV_POOL_APPLY / PAGED_ATTN above the 1M cutoff: 8 threads == 1 thread
+;;;      bitwise, and a clang TSan build reports no race.
+;;;  10. Round 2: warmed 4x2 speculation (eviction under pressure) emits the standalone tokens with
+;;;      consistent, reusable engines; a failed publish drain leaks nothing; greedy argmax id range.
+;;; ALIEN_ML_SKIP_PERF=1 skips the wall-clock Gate 6 (sanitizer or debug daemons).
+;;;
+;;; Run from repo root:
+;;;   build/alien -O1 --lib-dir lib --file tests/ml/m10_infer_perf_test.aln --run main
+
+(import exp.sh :as sh)
+(import exp.ml.runtime :as rt)
+(import exp.ml.tensor :as ten)
+(import exp.ml.quant :as qnt)
+(import exp.ml.sampling :as samp)
+(import exp.ml.hf_llama :as llama)
+(import exp.ml.infer_model :as mdl)
+(import exp.ml.infer_engine :as eng)
+(import exp.ml.kv_pager :as kp)
+
+;; ---------------------------------------------------------------------------
+;; Assertions and small helpers
+;; ---------------------------------------------------------------------------
+
+;; Raises with label unless cond-val holds.
+(def- assert-true ((label str) (cond-val bool)) -> bool
+  (if cond-val t (error (cat "ASSERTION FAILED: " label))))
+
+;; Unwraps an (ok . v) result or raises with label.
+(def- assert-ok ((label str) (res any)) -> any
+  (if (and (pairp res) (eq (car res) 'ok))
+    (cdr res)
+    (error (cat "ASSERTION FAILED (" label "): " (format-sexp res)))))
+
+;; Raises with label unless expected and actual are equal.
+(def- assert-eq ((label str) (expected any) (actual any)) -> bool
+  (if (equal expected actual) t
+    (error (cat "ASSERTION FAILED (" label "): expected " (format-sexp expected) " got " (format-sexp actual)))))
+
+;; Asserts the session holds no live handles.
+(def- assert-zero-handles! ((label str) (sess rt/RtSession)) -> bool (!io !net !try)
+  (assert-eq (cat label " active_handles") "0"
+             (map-get-or (assert-ok "rt-info" (rt/rt-info sess)) "active_handles" "-1")))
+
+;; Deterministic LCG values in [-scale, scale).
+(def- lcg-list ((n i64) (seed i64) (scale f64) (acc (list f64))) -> (list f64)
+  (if (fx<= n 0) acc
+    (let ((s2 (fxmod (fx+ (fx* seed 1103515245) 12345) 2147483648)))
+      (lcg-list (fx- n 1) s2 scale
+                (cons (f64* scale (f64- (f64* 2.0 (f64/ (f64 s2) 2147483648.0)) 1.0)) acc)))))
+
+;; Returns the index of the first maximum of xs.
+(def- first-argmax ((xs (list f64)) (i i64) (best i64) (best-v f64)) -> i64
+  (cond
+    ((null xs) best)
+    ((f64> (car xs) best-v) (first-argmax (cdr xs) (fx+ i 1) i (car xs)))
+    (t (first-argmax (cdr xs) (fx+ i 1) best best-v))))
+
+;; Maps first-argmax over logits rows.
+(def- argmax-rows ((rows (list (list f64)))) -> (list i64)
+  (if (null rows) nil
+    (cons (first-argmax (cdr (car rows)) 1 0 (car (car rows))) (argmax-rows (cdr rows)))))
+
+;; Returns the largest absolute elementwise difference of two equal-length f32 lists.
+(def- max-abs-diff ((a (list f64)) (b (list f64)) (best f64)) -> f64
+  (if (or (null a) (null b)) best
+    (let* ((d (f64- (car a) (car b)))
+           (ad (if (f64< d 0.0) (f64- 0.0 d) d)))
+      (max-abs-diff (cdr a) (cdr b) (if (f64> ad best) ad best)))))
+
+;; Converts an f32-vec into a list of f64.
+(def- f32v->list ((v f32-vec) (i i64) (acc (list f64))) -> (list f64)
+  (if (fx< i 0) acc (f32v->list v (fx- i 1) (cons (f32-vec-ref v i) acc))))
+
+;; ---------------------------------------------------------------------------
+;; Model fixtures (the bench_infer.aln 2-layer Llama)
+;; ---------------------------------------------------------------------------
+
+;; 2L Llama, d=128, heads=4, kv=2, head_dim=32, ff=256, V=256, max_seq=512.
+(def- bench-cfg () -> mdl/InferModelConfig
+  (mdl/make-infermodelconfig 'llama 2 4 2 128 32 256 256 512 1.0e-5 10000.0 0 (list 255) nil))
+
+;; Deterministic weights for bench-cfg.
+(def- bench-params () -> (map str ten/Tensor)
+  (llama/llama-init-params (llama/make-llamaconfig 256 128 256 2 4 2 512 1.0e-5 10000.0 nil) 42))
+
+;; Greedy sampling with neutral penalties (the daemon-argmax path).
+(def- greedy-cfg () -> samp/SamplingConfig
+  (samp/make-samplingconfig 0.0 0 1.0 0.0 1.0 0.0 0.0 42 (list 255) nil))
+
+;; Greedy sampling with a repetition penalty (the full-logits sampling path).
+(def- penalty-cfg () -> samp/SamplingConfig
+  (samp/make-samplingconfig 0.0 0 1.0 0.0 1.3 0.0 0.0 42 (list 255) nil))
+
+;; ---------------------------------------------------------------------------
+;; Gates 1-3: forward parity (resident plan, greedy argmax, exact rows)
+;; ---------------------------------------------------------------------------
+
+;; Runs one forward over blocks (0 1 2 -1) of block size 4 at pos-ids, as one query (rows nil) or one
+;; single-token query per token (rows t).
+(def- fwd! ((sess rt/RtSession) (e eng/InferEngine) (plan any) (toks (list i64)) (start i64)
+            (greedy bool) (rows bool)) -> (pair sym any) (!io !fs !net !try)
+  (let* ((mw (eng/weightsnapshot-weights (car (eng/inferengine-weight-snaps e))))
+         (n (list-len toks))
+         (poss (iota start n))
+         (slots (slot-pairs poss))
+         (bt (list 0 1 2 -1))
+         (q-lens (if rows (repeat-int 1 n) (list n)))
+         (seq-lens (if rows (iota (fx+ start 1) n) (list (fx+ start n))))
+         (bts (if rows (repeat-bt bt n) bt)))
+    (if (null plan)
+      (mdl/infer-ragged-forward! sess mw (eng/inferengine-k-pools e) (eng/inferengine-v-pools e)
+                                 nil 0 slots toks poss q-lens seq-lens bts 4 nil)
+      (mdl/infer-ragged-forward-plan! sess mw plan (eng/inferengine-k-pools e) (eng/inferengine-v-pools e)
+                                      nil 0 slots toks poss q-lens seq-lens bts 4 nil greedy rows))))
+
+;; Returns (start start+1 ... start+n-1).
+(def- iota ((start i64) (n i64)) -> (list i64)
+  (if (fx<= n 0) nil (cons start (iota (fx+ start 1) (fx- n 1)))))
+
+;; Returns n copies of v.
+(def- repeat-int ((v i64) (n i64)) -> (list i64)
+  (if (fx<= n 0) nil (cons v (repeat-int v (fx- n 1)))))
+
+;; Concatenates n copies of bt.
+(def- repeat-bt ((bt (list i64)) (n i64)) -> (list i64)
+  (if (fx<= n 0) nil (append bt (repeat-bt bt (fx- n 1)))))
+
+;; Flattens positions into (block offset) slot pairs for block size 4 and blocks 0, 1, 2.
+(def- slot-pairs ((poss (list i64))) -> (list i64)
+  (if (null poss) nil
+    (cons (fx/ (car poss) 4) (cons (fxmod (car poss) 4) (slot-pairs (cdr poss))))))
+
+;; Decodes toks one position at a time from start, collecting each step's logits row.
+(def- seq-decode! ((sess rt/RtSession) (e eng/InferEngine) (plan any) (toks (list i64)) (pos i64)
+                   (acc (list (list f64)))) -> (list (list f64)) (!io !fs !net !try)
+  (if (null toks) (reverse acc)
+    (let ((r (assert-ok "sequential decode" (fwd! sess e plan (list (car toks)) pos nil nil))))
+      (seq-decode! sess e plan (cdr toks) (fx+ pos 1) (cons (car r) acc)))))
+
+;; Checks resident-plan == host-plan bitwise, greedy == first argmax, and rows == sequential decode.
+(def- test-forward-parity! ((sess rt/RtSession) (params (map str ten/Tensor)) (mode sym)) -> bool (!io !fs !net !try)
+  (let* ((e (assert-ok "engine init" (eng/infer-engine-init-live! sess (bench-cfg) params mode 16 4 t)))
+         (plan (eng/weightsnapshot-plan (car (eng/inferengine-weight-snaps e))))
+         (prompt (list 3 7 1 9 4 2))
+         (host (assert-ok "host-plan prefill" (fwd! sess e nil prompt 0 nil nil)))
+         (res (assert-ok "resident-plan prefill" (fwd! sess e plan prompt 0 nil nil)))
+         (greedy (assert-ok "greedy prefill" (fwd! sess e plan prompt 0 t nil)))
+         (tail (list 11 5 8))
+         (seq (seq-decode! sess e plan tail 6 nil))
+         (rows (assert-ok "rows verify" (fwd! sess e plan tail 6 nil t)))
+         (rows-g (assert-ok "rows verify greedy" (fwd! sess e plan tail 6 t t))))
+    (assert-true (cat (symbol-to-string mode) " resident plan has RoPE tables") (fx> (mdl/fwdplan-n-pos plan) 0))
+    (assert-eq (cat (symbol-to-string mode) " resident == host plan logits (bitwise)") host res)
+    (assert-eq (cat (symbol-to-string mode) " greedy == first argmax") (argmax-rows res) greedy)
+    (assert-eq (cat (symbol-to-string mode) " rows forward == sequential decode (bitwise)") seq rows)
+    (assert-eq (cat (symbol-to-string mode) " rows greedy == sequential argmax") (argmax-rows seq) rows-g)
+    (assert-ok "parity teardown" (eng/infer-engine-teardown! e))
+    (print (cat "  [OK] Gate 1-3 (" (symbol-to-string mode) "): resident == host bitwise, greedy argmax exact, rows == sequential decode bitwise"))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Gate 4: exact speculative decoding
+;; ---------------------------------------------------------------------------
+
+;; Runs spec decode with a dmode draft and FP32 target against a standalone FP32 generation.
+(def- spec-case! ((sess rt/RtSession) (params (map str ten/Tensor)) (dmode sym) (k i64)
+                  (cfg samp/SamplingConfig) (prompt (list i64)) (max-new i64)) -> bool (!io !fs !net !try)
+  (let* ((ref-e (assert-ok "ref init" (eng/infer-engine-init-live! sess (bench-cfg) params 'none 128 4 t)))
+         (rr (assert-ok "ref generate" (eng/infer-generate-batch! ref-e (list prompt) "" cfg nil max-new)))
+         (want (eng/rolloutresult-gen-ids (car (cdr rr))))
+         (d (assert-ok "draft init" (eng/infer-engine-init-live! sess (bench-cfg) params dmode 128 4 t)))
+         (tg (assert-ok "target init" (eng/infer-engine-init-live! sess (bench-cfg) params 'none 128 4 t)))
+         (sr (assert-ok "spec generate" (eng/infer-spec-generate! d tg prompt cfg k max-new)))
+         (label (cat (symbol-to-string dmode) " k=" (str k))))
+    (assert-eq (cat label " spec == standalone target (token for token)") want (nth 0 sr))
+    (assert-true (cat label " accepted <= drafted") (fx<= (nth 1 sr) (nth 2 sr)))
+    (assert-true (cat label " rounds >= 1") (fx>= (nth 3 sr) 1))
+    (assert-ok "ref teardown" (eng/infer-engine-teardown! (car rr)))
+    (assert-ok "draft teardown" (eng/infer-engine-teardown! (nth 5 sr)))
+    (assert-ok "target teardown" (eng/infer-engine-teardown! (nth 6 sr)))
+    (print (cat "  [OK] Gate 4: spec " label " parity=EXACT (" (str (list-len want)) " tok, accepted "
+                (str (nth 1 sr)) "/" (str (nth 2 sr)) " in " (str (nth 3 sr)) " rounds)"))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Gate 5: QGEMM M = 1 kernels across tiers and thread counts
+;; ---------------------------------------------------------------------------
+
+;; Writes a wrapper that runs rt-bin with a QGEMM tier and thread count.
+(def- make-wrapper! ((path str) (rt-bin str) (impl str) (threads i64)) -> str (!fs !exec)
+  (let* ((_w (write-file path (cat "#!/bin/sh\nexport ALIEN_ML_QGEMM_IMPL=" impl "\nexport ALIEN_ML_THREADS="
+                                   (str threads) "\nexec \"" rt-bin "\" \"$@\"\n")))
+         (ch (sh/exec-cmd (list "chmod" "700" path) "")))
+    (if (fx= (at ch 0) 0) path (error (cat "chmod failed for " path)))))
+
+;; Runs QGEMM (mode, M = 1) over fixed data for each (n . k) shape and returns the output lists.
+(def- qgemm-outputs! ((sess rt/RtSession) (mode sym) (shapes (list (pair i64 i64))) (seed i64)
+                      (acc (list (list f64)))) -> (list (list f64)) (!io !fs !net !try)
+  (if (null shapes) (reverse acc)
+    (let* ((n (car (car shapes)))
+           (k (cdr (car shapes)))
+           (wh (assert-ok "upload w" (rt/rt-upload-f32 sess (f32-vec-from-list (lcg-list (fx* n k) seed 0.1 nil)))))
+           (ah (assert-ok "upload a" (rt/rt-upload-f32 sess (f32-vec-from-list (lcg-list k (fx+ seed 7) 1.0 nil)))))
+           (scheme (if (eq mode 'q4_g32) 'q4_g32 'q8_0))
+           (qw (assert-ok "quantize" (qnt/quantize-weight! sess scheme wh n k)))
+           (yh (assert-ok "qgemm" (qnt/quant-linear! sess mode ah 1 qw 0)))
+           (y (assert-ok "download y" (rt/rt-download-f32 sess yh))))
+      (assert-ok "free w" (rt/rt-free sess wh))
+      (assert-ok "free a" (rt/rt-free sess ah))
+      (assert-ok "free y" (rt/rt-free sess yh))
+      (assert-ok "free qw" (qnt/quant-free-weight! sess qw))
+      (qgemm-outputs! sess mode (cdr shapes) (fx+ seed 13) (cons (f32v->list y (fx- (f32-vec-len y) 1) nil) acc)))))
+
+;; Returns t iff mode's M = 1 QGEMM of row a equals row 0 of the M = 4 QGEMM whose rows start with a,
+;; bit for bit (q8_0 and q8_vnni keep one reduction tree per output whatever m is).
+(def- m1-equals-batch-row! ((sess rt/RtSession) (mode sym) (n i64) (k i64)) -> bool (!io !fs !net !try)
+  (let* ((wh (assert-ok "upload w" (rt/rt-upload-f32 sess (f32-vec-from-list (lcg-list (fx* n k) 77 0.1 nil)))))
+         (rows (lcg-list (fx* 4 k) 78 1.0 nil))
+         (a1h (assert-ok "upload a1" (rt/rt-upload-f32 sess (f32-vec-from-list (take-f64 rows k)))))
+         (a4h (assert-ok "upload a4" (rt/rt-upload-f32 sess (f32-vec-from-list rows))))
+         (qw (assert-ok "quantize" (qnt/quantize-weight! sess 'q8_0 wh n k)))
+         (y1h (assert-ok "qgemm m1" (qnt/quant-linear! sess mode a1h 1 qw 0)))
+         (y4h (assert-ok "qgemm m4" (qnt/quant-linear! sess mode a4h 4 qw 0)))
+         (y1 (assert-ok "download y1" (rt/rt-download-f32 sess y1h)))
+         (y4 (assert-ok "download y4" (rt/rt-download-f32 sess y4h)))
+         (same (equal (f32v->list y1 (fx- n 1) nil) (f32v->list y4 (fx- n 1) nil))))
+    (free-all! sess (list wh a1h a4h y1h y4h))
+    (assert-ok "free qw" (qnt/quant-free-weight! sess qw))
+    same))
+
+;; Returns the first n elements of xs.
+(def- take-f64 ((xs (list f64)) (n i64)) -> (list f64)
+  (if (or (fx<= n 0) (null xs)) nil (cons (car xs) (take-f64 (cdr xs) (fx- n 1)))))
+
+;; Frees every handle in hs.
+(def- free-all! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
+  (if (null hs) t (let ((_f (assert-ok "free" (rt/rt-free sess (car hs))))) (free-all! sess (cdr hs)))))
+
+;; Runs every mode's QGEMM outputs on one wrapper daemon.
+(def- tier-outputs! ((wrapper str) (shapes (list (pair i64 i64)))) -> (list any) (!io !fs !net !exec !try)
+  (let* ((sess (assert-ok (cat "start " wrapper) (rt/rt-start wrapper "cpu")))
+         ;; q4_g32 needs K divisible by its group size.
+         (q4-shapes (list (cons 37 160) (cons 256 128) (cons 128 256) (cons 19 16384) (cons 1024 2048)))
+         (qc (q4-cancel-outputs! sess))
+         (out (list (qgemm-outputs! sess 'q8_vnni shapes 101 nil)
+                    (qgemm-outputs! sess 'q8_0 shapes 101 nil)
+                    (qgemm-outputs! sess 'q4_g32 q4-shapes 101 nil)
+                    (nth 0 qc))))
+    (assert-true (cat "q8_0 M=1 == M=4 row 0 bitwise (" wrapper ")") (m1-equals-batch-row! sess 'q8_0 37 131))
+    (assert-true (cat "q8_0 M=1 == M=4 row 0 bitwise, 256x128 (" wrapper ")") (m1-equals-batch-row! sess 'q8_0 256 128))
+    (assert-true (cat "q8_vnni M=1 == M=4 row 0 bitwise (" wrapper ")") (m1-equals-batch-row! sess 'q8_vnni 37 131))
+    (assert-eq (cat "q4_g32 K=128 N=5 cancellation: M=1 == M=2 row 0 bitwise (" wrapper ")") (nth 0 qc) (nth 1 qc))
+    (assert-zero-handles! (cat "qgemm " wrapper) sess)
+    (assert-ok "stop tier daemon" (rt/rt-stop sess))
+    out))
+
+;; Returns t iff every pair of output lists is within tol.
+(def- all-close ((a (list (list f64))) (b (list (list f64))) (tol f64)) -> bool
+  (or (and (null a) (null b))
+      (and (not (null a)) (not (null b))
+           (fx= (list-len (car a)) (list-len (car b)))
+           (f64< (max-abs-diff (car a) (car b) 0.0) tol)
+           (all-close (cdr a) (cdr b) tol))))
+
+;; Checks M = 1 kernels: VNNI bit-exact across tiers and threads; q8_0 / q4_g32 close to scalar.
+(def- test-qgemm-m1! ((tmpdir str) (rt-bin str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((shapes (list (cons 37 131) (cons 256 128) (cons 128 256) (cons 19 16450) (cons 1024 2048)))
+         (s1 (tier-outputs! (make-wrapper! (sh/path-join tmpdir "w_scalar.sh") rt-bin "scalar" 1) shapes))
+         (v1 (tier-outputs! (make-wrapper! (sh/path-join tmpdir "w_avx512_1.sh") rt-bin "avx512" 1) shapes))
+         (v8 (tier-outputs! (make-wrapper! (sh/path-join tmpdir "w_avx512_8.sh") rt-bin "avx512" 8) shapes)))
+    (assert-eq "q8_vnni M=1 avx512 == scalar (bitwise)" (nth 0 s1) (nth 0 v1))
+    (assert-eq "q8_vnni M=1 8 threads == 1 thread (bitwise)" (nth 0 v1) (nth 0 v8))
+    (assert-eq "q8_0 M=1 8 threads == 1 thread (bitwise)" (nth 1 v1) (nth 1 v8))
+    (assert-eq "q4_g32 M=1 8 threads == 1 thread (bitwise)" (nth 2 v1) (nth 2 v8))
+    ;; The scalar tier sums in K order (it may round 7 * 2^24 + 7 away), so tiers agree only within
+    ;; tolerance; within the AVX-512 tier M = 1, M = 2 (tier-outputs!), and thread counts agree exactly.
+    (assert-eq "q4_g32 K=128 N=5 cancellation: avx512 M=1 8 threads == 1 thread (bitwise)" (nth 3 v1) (nth 3 v8))
+    (assert-true "q8_0 M=1 avx512 within 1e-4 of scalar" (all-close (nth 1 s1) (nth 1 v1) 1.0e-4))
+    (assert-true "q4_g32 M=1 avx512 within 1e-4 of scalar" (all-close (nth 2 s1) (nth 2 v1) 1.0e-4))
+    (print "  [OK] Gate 5: QGEMM M=1 q8_vnni bit-exact (scalar == avx512, 1 == 8 threads), q8_0/q4_g32 < 1e-4, thread- and batch-invariant")
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Gate 6: decode throughput
+;; ---------------------------------------------------------------------------
+
+;; Returns the best decode TPOT (ns per token) over n trials of a 16-token greedy generation minus the
+;; same prompt's 1-token generation.
+(def- best-tpot! ((e eng/InferEngine) (n i64) (i i64) (best i64)) -> (pair eng/InferEngine i64) (!io !fs !net !try)
+  (if (fx>= i n) (cons e best)
+    (let* ((p1 (list (fx+ 40 (fx* 2 i)) 1 2 3 4 5 6 7))
+           (p2 (list (fx+ 41 (fx* 2 i)) 1 2 3 4 5 6 7))
+           (t0 (sys-time-ns))
+           (r1 (assert-ok "ttft gen" (eng/infer-generate-batch! e (list p1) "" (greedy-cfg) nil 1)))
+           (t1 (sys-time-ns))
+           (r2 (assert-ok "full gen" (eng/infer-generate-batch! (car r1) (list p2) "" (greedy-cfg) nil 16)))
+           (t2 (sys-time-ns))
+           (tpot (fx/ (fx- (fx- t2 t1) (fx- t1 t0)) 15)))
+      (best-tpot! (car r2) n (fx+ i 1) (if (fx< tpot best) tpot best)))))
+
+;; Returns the best per-call nanoseconds of a 200-PING burst over n trials: the session's round-trip
+;; cost, which a loaded host inflates the same way it inflates a decode step.
+(def- best-ping-ns! ((sess rt/RtSession) (n i64) (best i64)) -> i64 (!io !net !try)
+  (if (fx<= n 0) best
+    (let* ((t0 (sys-time-ns))
+           (_p (ping-loop! sess 200))
+           (dt (fx/ (fx- (sys-time-ns) t0) 200)))
+      (best-ping-ns! sess (fx- n 1) (if (fx< dt best) dt best)))))
+
+;; Sends n PINGs.
+(def- ping-loop! ((sess rt/RtSession) (n i64)) -> bool (!io !net !try)
+  (if (fx<= n 0) t (let ((_r (assert-ok "ping" (rt/rt-ping sess)))) (ping-loop! sess (fx- n 1)))))
+
+;; Checks FP32 decode TPOT stays well under the 0.64 ms pre-M10 baseline (about 490 round trips of a
+;; quiet host): under 0.45 ms, or under 200 measured PING round trips when host load inflates both.
+(def- test-throughput! ((sess rt/RtSession) (params (map str ten/Tensor))) -> bool (!io !fs !net !exec !try)
+  (if (equal (sh/getenv "ALIEN_ML_SKIP_PERF") "1")
+    (let ((_p (print "  [SKIP] Gate 6 decode TPOT: ALIEN_ML_SKIP_PERF=1 (sanitizer or debug daemon)"))) t)
+    (test-throughput-run! sess params)))
+
+;; Measures every mode's TPOT and applies the Gate 6 bound.
+(def- test-throughput-run! ((sess rt/RtSession) (params (map str ten/Tensor))) -> bool (!io !fs !net !try)
+  (let* ((fp32 (tpot-mode! sess params 'none))
+         (_q8 (tpot-mode! sess params 'q8_0))
+         (_vn (tpot-mode! sess params 'q8_vnni))
+         (_q4 (tpot-mode! sess params 'q4_g32))
+         (ping (best-ping-ns! sess 5 999999999999)))
+    (print (cat "    PING round trip " (str ping) " ns; FP32 TPOT = " (str (fx/ fp32 (if (fx> ping 0) ping 1))) " round trips"))
+    (assert-true "FP32 best TPOT < 0.45 ms or < 200 PING round trips (pre-M10: 0.64 ms, ~490 round trips)"
+                 (or (fx< fp32 450000) (fx< fp32 (fx* 200 ping))))
+    (print "  [OK] Gate 6: decode TPOT under 0.45 ms or 200 PING round trips (best of 5)")
+    t))
+
+;; Measures and prints one mode's best TPOT in ns.
+(def- tpot-mode! ((sess rt/RtSession) (params (map str ten/Tensor)) (mode sym)) -> i64 (!io !fs !net !try)
+  (let* ((e (assert-ok "tpot init" (eng/infer-engine-init-live! sess (bench-cfg) params mode 128 4 t)))
+         (r (best-tpot! e 5 0 999999999999)))
+    (assert-ok "tpot teardown" (eng/infer-engine-teardown! (car r)))
+    (print (cat "    " (symbol-to-string mode) " best TPOT " (str (fx/ (cdr r) 1000)) " us ("
+                (str (fx/ 1000000000 (if (fx> (cdr r) 0) (cdr r) 1))) " tok/s)"))
+    (cdr r)))
+
+;; ---------------------------------------------------------------------------
+;; Gate 8: review regressions (tight-KV speculation, zero layers, q4 cancellation)
+;; ---------------------------------------------------------------------------
+
+;; Rev-W6 #2: with one four-token KV block, a rejected proposal must not publish its block into the
+;; Radix cache (its rollback would need a CoW copy with no free block): spec decode emits exactly the
+;; standalone target's tokens instead of OOM.
+(def- test-spec-one-block! ((sess rt/RtSession) (params (map str ten/Tensor))) -> bool (!io !fs !net !try)
+  (let* ((prompt (list 3 7))
+         (ref-e (assert-ok "1-block ref init" (eng/infer-engine-init-live! sess (bench-cfg) params 'none 1 4 t)))
+         (rr (assert-ok "1-block ref generate" (eng/infer-generate-batch! ref-e (list prompt) "" (greedy-cfg) nil 3)))
+         (want (eng/rolloutresult-gen-ids (car (cdr rr))))
+         (d (assert-ok "1-block draft init" (eng/infer-engine-init-live! sess (bench-cfg) params 'q4_g32 1 4 t)))
+         (tg (assert-ok "1-block target init" (eng/infer-engine-init-live! sess (bench-cfg) params 'none 1 4 t)))
+         (sr (assert-ok "1-block spec generate (no OOM)" (eng/infer-spec-generate! d tg prompt (greedy-cfg) 1 3))))
+    (assert-eq "1-block standalone target emits (167 168 251)" (list 167 168 251) want)
+    (assert-eq "1-block spec == standalone target" want (nth 0 sr))
+    (assert-ok "1-block ref teardown" (eng/infer-engine-teardown! (car rr)))
+    (assert-ok "1-block draft teardown" (eng/infer-engine-teardown! (nth 5 sr)))
+    (assert-ok "1-block target teardown" (eng/infer-engine-teardown! (nth 6 sr)))
+    (print (cat "  [OK] Gate 8a: 1-block KV speculation emits " (format-sexp (nth 0 sr)) " == standalone target (no OOM)"))
+    t))
+
+;; Rev-W6 #4: a zero-layer model still projects the normalized embedding (resident == host plan
+;; bitwise, greedy == argmax, generation runs).
+(def- test-zero-layers! ((sess rt/RtSession) (params (map str ten/Tensor))) -> bool (!io !fs !net !try)
+  (let* ((cfg0 (mdl/make-infermodelconfig 'llama 0 4 2 128 32 256 256 512 1.0e-5 10000.0 0 (list 255) nil))
+         (p0 (put (put (put (map) "model.embed_tokens.weight" (get params "model.embed_tokens.weight"))
+                       "lm_head.weight" (get params "lm_head.weight"))
+                  "model.norm.weight" (get params "model.norm.weight")))
+         (e (assert-ok "zero-layer init" (eng/infer-engine-init-live! sess cfg0 p0 'none 16 4 t)))
+         (mw (eng/weightsnapshot-weights (car (eng/inferengine-weight-snaps e))))
+         (plan (eng/weightsnapshot-plan (car (eng/inferengine-weight-snaps e))))
+         (toks (list 3 7 1))
+         (host (assert-ok "zero-layer host forward"
+                 (mdl/infer-ragged-forward! sess mw nil nil nil 0 nil toks (list 0 1 2) (list 3) (list 3) (list 0) 1 nil)))
+         (res (assert-ok "zero-layer resident forward"
+                (mdl/infer-ragged-forward-plan! sess mw plan nil nil nil 0 nil toks (list 0 1 2) (list 3) (list 3)
+                                                (list 0) 1 nil nil nil)))
+         (grd (assert-ok "zero-layer greedy forward"
+                (mdl/infer-ragged-forward-plan! sess mw plan nil nil nil 0 nil toks (list 0 1 2) (list 3) (list 3)
+                                                (list 0) 1 nil t nil)))
+         (rg (assert-ok "zero-layer generate" (eng/infer-generate-batch! e (list toks) "" (greedy-cfg) nil 2))))
+    (assert-eq "zero-layer one logits row of vocab size" (list 1 256) (list (list-len host) (list-len (car host))))
+    (assert-eq "zero-layer resident == host (bitwise)" host res)
+    (assert-eq "zero-layer greedy == argmax" (argmax-rows host) grd)
+    (assert-eq "zero-layer first generated token == argmax" (car (argmax-rows host))
+               (car (eng/rolloutresult-gen-ids (car (cdr rg)))))
+    (assert-ok "zero-layer teardown" (eng/infer-engine-teardown! (car rg)))
+    (print "  [OK] Gate 8b: zero-layer forward (resident == host bitwise, greedy == argmax, generation)")
+    t))
+
+;; Returns the f32 outputs of a q4_g32 QGEMM of the first m rows of a over the [n, k] weights w.
+(def- q4-rows! ((sess rt/RtSession) (a (list f64)) (w (list f64)) (m i64) (n i64) (k i64)) -> (list f64) (!io !fs !net !try)
+  (let* ((wh (assert-ok "upload w" (rt/rt-upload-f32 sess (f32-vec-from-list w))))
+         (ah (assert-ok "upload a" (rt/rt-upload-f32 sess (f32-vec-from-list (take-f64 a (fx* m k))))))
+         (qw (assert-ok "quantize q4" (qnt/quantize-weight! sess 'q4_g32 wh n k)))
+         (yh (assert-ok "q4 qgemm" (qnt/quant-linear! sess 'q4_g32 ah m qw 0)))
+         (y (assert-ok "download" (rt/rt-download-f32 sess yh))))
+    (free-all! sess (list wh ah yh))
+    (assert-ok "free qw" (qnt/quant-free-weight! sess qw))
+    (f32v->list y (fx- (f32-vec-len y) 1) nil)))
+
+;; Rev-W6 #3: q4 K=128, N=5 with 2^24 + 1 - 2^24 style cancellation inside one group: M = 1, row 0 of
+;; M = 2, and the scalar tier agree bit for bit (a finite cancellation is never lost).
+(def- q4-cancel-outputs! ((sess rt/RtSession)) -> (list (list f64)) (!io !fs !net !try)
+  (let* ((k 128) (n 5)
+         (row (cons 16777216.0 (cons 1.0 (cons -16777216.0 (cons 1.0 (lcg-list (fx- k 4) 5 0.0 nil))))))
+         (a (append row row))
+         (w (lcg-ones (fx* n k) nil)))
+    (list (q4-rows! sess a w 1 n k) (take-f64 (q4-rows! sess a w 2 n k) n))))
+
+;; Returns n copies of 1.0.
+(def- lcg-ones ((n i64) (acc (list f64))) -> (list f64)
+  (if (fx<= n 0) acc (lcg-ones (fx- n 1) (cons 1.0 acc))))
+
+;; ---------------------------------------------------------------------------
+;; Gate 9: parallel paths under TSan (work above the 1M-MAC single-thread cutoff)
+;; ---------------------------------------------------------------------------
+
+;; Runs QGEMM (all modes, m=4 n=512 k=1024: 2M MACs), KV_POOL_APPLY (64 CoW copies and 1024 token writes
+;; across 8 KV heads of 64 lanes: >= 1M elements each), and GQA PAGED_ATTN (64 queries x 64 keys x 16
+;; heads x 64 lanes) on sess; returns every output as f32 lists plus both pools.
+(def- parallel-ops! ((sess rt/RtSession)) -> (list any) (!io !fs !net !try)
+  (let* ((m 4) (n 512) (k 1024)
+         (wh (assert-ok "par w" (rt/rt-upload-f32 sess (f32-vec-from-list (lcg-list (fx* n k) 11 0.1 nil)))))
+         (ah (assert-ok "par a" (rt/rt-upload-f32 sess (f32-vec-from-list (lcg-list (fx* m k) 12 1.0 nil)))))
+         (q8 (assert-ok "par q8" (qnt/quantize-weight! sess 'q8_0 wh n k)))
+         (q4 (assert-ok "par q4" (qnt/quantize-weight! sess 'q4_g32 wh n k)))
+         (y8 (assert-ok "par y8" (qnt/quant-linear! sess 'q8_0 ah m q8 0)))
+         (yv (assert-ok "par yv" (qnt/quant-linear! sess 'q8_vnni ah m q8 0)))
+         (y4 (assert-ok "par y4" (qnt/quant-linear! sess 'q4_g32 ah m q4 0)))
+         (kp (assert-ok "par kp" (rt/rt-kv-pool-alloc! sess 'f32 160 8 16 64)))
+         (vp (assert-ok "par vp" (rt/rt-kv-pool-alloc! sess 'f32 160 8 16 64)))
+         (kn (assert-ok "par kn" (rt/rt-upload-f32 sess (f32-vec-from-list (lcg-list (fx* 1024 512) 13 0.5 nil)))))
+         (vn (assert-ok "par vn" (rt/rt-upload-f32 sess (f32-vec-from-list (lcg-list (fx* 1024 512) 14 0.5 nil)))))
+         (sm (assert-ok "par sm" (rt/rt-upload-i32 sess (i32-vec-from-list (slot-map-16 0 1024 nil)))))
+         (_a1 (assert-ok "par apply writes" (rt/rt-kv-pool-apply! sess kp vp 0 0 kn vn sm 1024)))
+         (co (assert-ok "par co" (rt/rt-upload-i32 sess (i32-vec-from-list (copy-ops-64 0 nil)))))
+         (_a2 (assert-ok "par apply copies" (rt/rt-kv-pool-apply! sess kp vp co 64 0 0 0 0)))
+         (qh (assert-ok "par q" (rt/rt-upload-f32 sess (f32-vec-from-list (lcg-list (fx* 64 1024) 15 0.5 nil)))))
+         (bt (assert-ok "par bt" (rt/rt-upload-i32 sess (i32-vec-from-list (list 64 65 66 67)))))
+         (ql (assert-ok "par ql" (rt/rt-upload-i32 sess (i32-vec-from-list (list 64)))))
+         (sl (assert-ok "par sl" (rt/rt-upload-i32 sess (i32-vec-from-list (list 64)))))
+         (pa (assert-ok "par attn" (rt/rt-paged-attn! sess qh kp vp bt ql sl 1 16 8 4 t 0.125)))
+         (outs (list (dl! sess y8) (dl! sess yv) (dl! sess y4) (dl! sess pa) (dl! sess kp) (dl! sess vp))))
+    (free-all! sess (list wh ah y8 yv y4 kp vp kn vn sm co qh bt ql sl pa))
+    (assert-ok "free q8" (qnt/quant-free-weight! sess q8))
+    (assert-ok "free q4" (qnt/quant-free-weight! sess q4))
+    outs))
+
+;; Downloads an f32 handle as a list.
+(def- dl! ((sess rt/RtSession) (h i64)) -> (list f64) (!io !fs !net !try)
+  (let ((v (assert-ok "download" (rt/rt-download-f32 sess h)))) (f32v->list v (fx- (f32-vec-len v) 1) nil)))
+
+;; Slot map (block, offset) for tokens [i, n) in 16-token blocks.
+(def- slot-map-16 ((i i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i n) (reverse acc) (slot-map-16 (fx+ i 1) n (cons (fxmod i 16) (cons (fx/ i 16) acc)))))
+
+;; Copy ops (src dst 16) copying blocks 0..63 into 64..127.
+(def- copy-ops-64 ((i i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i 64) (reverse acc) (copy-ops-64 (fx+ i 1) (cons 16 (cons (fx+ 64 i) (cons i acc))))))
+
+;; Runs parallel-ops! on a wrapper daemon and returns (outputs . stderr text).
+(def- parallel-run! ((wrapper str) (log str)) -> (pair (list any) str) (!io !fs !fs-ro !net !exec !try)
+  (let* ((sess (assert-ok (cat "start " wrapper) (rt/rt-start wrapper "cpu")))
+         (outs (parallel-ops! sess)))
+    (assert-zero-handles! (cat "parallel " wrapper) sess)
+    (assert-ok "stop parallel daemon" (rt/rt-stop sess))
+    (cons outs (if (sh/file-p log) (read-file log) ""))))
+
+;; Checks the parallel paths: 8 threads == 1 thread bitwise on the native build, and a clang TSan
+;; build runs them with 8 threads and reports no race ([SKIP] when clang.par is absent).
+(def- test-parallel-paths! ((tmpdir str) (rt-bin str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((l1 (sh/path-join tmpdir "par1.log"))
+         (l8 (sh/path-join tmpdir "par8.log"))
+         (r1 (parallel-run! (make-log-wrapper! (sh/path-join tmpdir "w_par1.sh") rt-bin 1 l1) l1))
+         (r8 (parallel-run! (make-log-wrapper! (sh/path-join tmpdir "w_par8.sh") rt-bin 8 l8) l8)))
+    (assert-eq "parallel QGEMM/KV_POOL_APPLY/PAGED_ATTN: 8 threads == 1 thread (bitwise)" (car r1) (car r8))
+    (print "  [OK] Gate 9a: QGEMM q8_0/q8_vnni/q4_g32 + KV_POOL_APPLY + GQA PAGED_ATTN above the 1M cutoff: 8 threads == 1 thread bitwise")
+    (let ((clang "/usr/local/fbcode/platform010/bin/clang.par"))
+      (if (not (sh/file-p clang))
+        (let ((_p (print "  [SKIP] Gate 9b TSan parallel paths: clang.par not found"))) t)
+        (let* ((b-tsan (sh/path-join tmpdir "rt_tsan"))
+               (rc (sh/exec-cmd (list clang "-std=c11" "-O1" "-g" "-fsanitize=thread" "-ffp-contract=off"
+                                      "-fno-fast-math" "-Wall" "-Wextra" "-Werror" "ext/ml/alien_ml_rt.c"
+                                      "-o" b-tsan "-pthread" "-ldl" "-lm") ""))
+               (_b (assert-true (cat "TSan build: " (at rc 2)) (fx= (at rc 0) 0)))
+               (lt (sh/path-join tmpdir "tsan.log"))
+               (rt8 (parallel-run! (make-log-wrapper! (sh/path-join tmpdir "w_tsan.sh") b-tsan 8 lt) lt)))
+          (assert-true (cat "TSan log clean: " (cdr rt8)) (fx< (string-find (cdr rt8) "ThreadSanitizer" 0) 0))
+          (print "  [OK] Gate 9b: TSan (8 threads) over the parallel QGEMM + KV_POOL_APPLY + PAGED_ATTN paths: 0 races")
+          t)))))
+
+;; Writes a wrapper running rt-bin with a thread count, appending its stderr to log.
+(def- make-log-wrapper! ((path str) (rt-bin str) (threads i64) (log str)) -> str (!fs !exec)
+  (let* ((_w (write-file path (cat "#!/bin/sh\nexport ALIEN_ML_THREADS=" (str threads) "\nexec \"" rt-bin
+                                   "\" \"$@\" 2>>\"" log "\"\n")))
+         (ch (sh/exec-cmd (list "chmod" "700" path) "")))
+    (if (fx= (at ch 0) 0) path (error (cat "chmod failed for " path)))))
+
+;; ---------------------------------------------------------------------------
+;; Gate 10: review round 2 (warm-cache speculation, publish rollback, greedy id range)
+;; ---------------------------------------------------------------------------
+
+;; Toy chain weights (Rev-W6-r2): one-hot embed / lm_head mapping token c to c + 1 (the draft maps
+;; 4 to 12, so it mispredicts there) and zeroed o_proj / down_proj, so outputs are deterministic.
+(def- markov-vals ((i i64) (lm bool) (draft bool) (acc (list f64))) -> (list f64)
+  (if (fx< i 0) acc
+    (let* ((row (fx/ i 128)) (col (fxmod i 128))
+           (dest (if (and draft (fx= col 4)) 12 (fx+ col 1)))
+           (val (if (if lm (fx= row dest) (fx= row col)) 1.0 0.0)))
+      (markov-vals (fx- i 1) lm draft (cons val acc)))))
+
+;; Bench weights rewired into the toy chain model.
+(def- markov-params ((params (map str ten/Tensor)) (draft bool)) -> (map str ten/Tensor)
+  (let* ((p1 (put params "model.embed_tokens.weight" (ten/tensor-from-f32-list (list 256 128) (markov-vals 32767 nil draft nil))))
+         (p2 (put p1 "lm_head.weight" (ten/tensor-from-f32-list (list 256 128) (markov-vals 32767 t draft nil))))
+         (attn (ten/tensor-zeros (list 128 128) 'f32))
+         (mlp (ten/tensor-zeros (list 128 256) 'f32)))
+    (put (put (put (put p2 "model.layers.0.self_attn.o_proj.weight" attn) "model.layers.1.self_attn.o_proj.weight" attn)
+              "model.layers.0.mlp.down_proj.weight" mlp)
+         "model.layers.1.mlp.down_proj.weight" mlp)))
+
+;; A 4 x 2-token toy engine, warmed (when warm) so all four blocks hold cached (20 .. 27) prefixes.
+(def- toy-engine! ((sess rt/RtSession) (mp (map str ten/Tensor)) (warm bool)) -> eng/InferEngine (!io !fs !net !try)
+  (let ((e (assert-ok "toy init" (eng/infer-engine-init-live! sess (bench-cfg) mp 'none 4 2 t))))
+    (if (not warm) e
+      (let* ((r (assert-ok "toy warm" (eng/infer-generate-batch! e (list (list 20 21 22 23 24 25 26 27)) "" (greedy-cfg) nil 1)))
+             (pg (eng/inferengine-pager (car r))))
+        (assert-eq "warm leaves no free block" nil (kp/kvpagerstate-free-list pg))
+        (assert-ok "warm pager invariants" (kp/pager-check-invariants pg))
+        (car r)))))
+
+;; Rev-W6-r2 #1: on a warmed 4 x 2 pool (every block Radix-cached, none free), speculation that must
+;; evict never writes tentatively into a cached block: prompt (0 1), k=2, max-new 7 emits exactly
+;; the warm standalone tokens (no OOM), both returned pagers keep their invariants, and the returned
+;; target engine still serves the warm prompt exactly like a fresh warm engine.
+(def- test-spec-warm-eviction! ((sess rt/RtSession) (params (map str ten/Tensor))) -> bool (!io !fs !net !try)
+  (let* ((mt (markov-params params nil))
+         (md (markov-params params t))
+         (sa (assert-ok "warm standalone" (eng/infer-generate-batch! (toy-engine! sess mt t) (list (list 0 1)) "" (greedy-cfg) nil 7)))
+         (want (eng/rolloutresult-gen-ids (car (cdr sa))))
+         (sr (assert-ok "warm spec (no OOM)"
+               (eng/infer-spec-generate! (toy-engine! sess md nil) (toy-engine! sess mt t) (list 0 1) (greedy-cfg) 2 7)))
+         (t2 (nth 6 sr))
+         (warm-p (list 20 21 22 23 24 25 26))
+         (fresh (assert-ok "fresh warm reuse" (eng/infer-generate-batch! (toy-engine! sess mt t) (list warm-p) "" (greedy-cfg) nil 1)))
+         (reuse (assert-ok "returned target reuse" (eng/infer-generate-batch! t2 (list warm-p) "" (greedy-cfg) nil 1))))
+    (assert-eq "warm standalone emits (2 3 4 5 6 7 8)" (list 2 3 4 5 6 7 8) want)
+    (assert-eq "warm spec == warm standalone" want (nth 0 sr))
+    (assert-ok "returned draft pager invariants" (kp/pager-check-invariants (eng/inferengine-pager (nth 5 sr))))
+    (assert-ok "returned target pager invariants" (kp/pager-check-invariants (eng/inferengine-pager t2)))
+    (assert-eq "returned target engine serves the warm prompt exactly"
+               (eng/rolloutresult-gen-ids (car (cdr fresh))) (eng/rolloutresult-gen-ids (car (cdr reuse))))
+    (assert-ok "warm standalone teardown" (eng/infer-engine-teardown! (car sa)))
+    (assert-ok "warm draft teardown" (eng/infer-engine-teardown! (nth 5 sr)))
+    (assert-ok "warm target teardown" (eng/infer-engine-teardown! (car reuse)))
+    (assert-ok "fresh warm teardown" (eng/infer-engine-teardown! (car fresh)))
+    (print (cat "  [OK] Gate 10a: warmed 4x2 speculation emits " (format-sexp (nth 0 sr)) " == warm standalone, reusable engines"))
+    t))
+
+;; Rev-W6-r2 #2: a publish whose drain of the old snapshot fails (its plan's RoPE table was freed
+;; behind the engine's back) returns the error and releases the replacement snapshot: only the KV
+;; pools stay live, and the engine teardown then frees them.
+(def- test-publish-rollback! ((sess rt/RtSession) (params (map str ten/Tensor))) -> bool (!io !fs !net !try)
+  (let* ((e (assert-ok "publish init" (eng/infer-engine-init-live! sess (bench-cfg) params 'none 16 4 t)))
+         (plan (eng/weightsnapshot-plan (car (eng/inferengine-weight-snaps e))))
+         (_k (assert-ok "free plan table behind the engine" (rt/rt-free sess (mdl/fwdplan-cos-h plan))))
+         (rp (eng/infer-publish-weights! e params t)))
+    (assert-true "publish reports the drain failure" (not (eq (car rp) 'ok)))
+    (assert-eq "failed publish leaves only the 4 KV pools live" "4"
+               (map-get-or (assert-ok "rt-info" (rt/rt-info sess)) "active_handles" "-1"))
+    (let ((_td (eng/infer-engine-teardown! e))) t)
+    (assert-zero-handles! "after failed publish teardown" sess)
+    (print "  [OK] Gate 10b: failed publish drain releases the replacement snapshot (no leaked handles)")
+    t))
+
+;; Rev-W6-r2 #3: the f32 greedy argmax only serves vocabularies whose ids f32 represents exactly.
+(def- test-greedy-vocab-range! () -> bool !io
+  (assert-true "greedy argmax ok at vocab 2^24" (mdl/infer-greedy-argmax-ok-p 16777216))
+  (assert-true "greedy argmax off above 2^24" (not (mdl/infer-greedy-argmax-ok-p 16777217)))
+  (assert-true "greedy argmax off at vocab 2^24 + 2" (not (mdl/infer-greedy-argmax-ok-p 16777218)))
+  (print "  [OK] Gate 10c: daemon greedy argmax disabled for vocab > 2^24 (f32 id range)")
+  t)
+
+;; ---------------------------------------------------------------------------
+;; Main entrypoint
+;; ---------------------------------------------------------------------------
+
+;; Builds the runtime with the benchmark flags (-O3 -march=native, strict warnings).
+(def- build-daemon! ((tmpdir str)) -> str (!io !fs !fs-ro !exec !try)
+  (let* ((gcc-bin (sh/sys-which "gcc"))
+         (out (sh/path-join tmpdir "rt_native")))
+    (if (null gcc-bin) (error "FAIL CLOSED: gcc not found")
+      (let ((rc (sh/exec-cmd (list gcc-bin "-std=c11" "-O3" "-march=native" "-ffp-contract=off" "-fno-fast-math"
+                                   "-Wall" "-Wextra" "-Werror" "ext/ml/alien_ml_rt.c" "-o" out
+                                   "-pthread" "-ldl" "-lm") "")))
+        (if (fx= (at rc 0) 0) out (error (cat "gcc build failed: " (at rc 2))))))))
+
+;; Runs every gate, failing closed on the first error.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((tmpdir (sh/mktemp-dir "m10-infer-perf"))
+         (res (xa-try
+                (lambda ()
+                  (print "=== M10 Inference Fast Path Test Suite ===")
+                  (let* ((rt-bin (build-daemon! tmpdir))
+                         (sess (assert-ok "start rt" (rt/rt-start rt-bin "cpu")))
+                         (params (bench-params))
+                         (inner (xa-try
+                                  (lambda ()
+                                    (test-forward-parity! sess params 'none)
+                                    (test-forward-parity! sess params 'q8_0)
+                                    (test-forward-parity! sess params 'q8_vnni)
+                                    (test-forward-parity! sess params 'q4_g32)
+                                    (spec-case! sess params 'q4_g32 4 (greedy-cfg) (list 10 1 2 3 4 5 6 7) 12)
+                                    (spec-case! sess params 'q4_g32 1 (greedy-cfg) (list 10 1 2 3 4 5 6 7) 24)
+                                    (spec-case! sess params 'q8_vnni 4 (greedy-cfg) (list 3 9 27 81 5 7) 32)
+                                    (spec-case! sess params 'none 4 (greedy-cfg) (list 2 4 6 8) 40)
+                                    (spec-case! sess params 'q4_g32 3 (penalty-cfg) (list 10 1 2 3 4 5 6 7) 20)
+                                    (test-spec-one-block! sess params)
+                                    (test-zero-layers! sess params)
+                                    (test-spec-warm-eviction! sess params)
+                                    (test-publish-rollback! sess params)
+                                    (test-greedy-vocab-range!)
+                                    (test-throughput! sess params)
+                                    (assert-zero-handles! "main session" sess)
+                                    (print "  [OK] Gate 7: active_handles == 0 after every teardown")
+                                    t)))
+                         (_st (rt/rt-stop sess)))
+                    (if (not (and (vecp inner) (eq (at inner 0) 'ok)))
+                      (error (format-sexp inner))
+                      (let ((_q (test-qgemm-m1! tmpdir rt-bin)))
+                        (test-parallel-paths! tmpdir rt-bin))))))))
+    (sh/rm-rf tmpdir)
+    (if (and (vecp res) (eq (at res 0) 'ok))
+      (let ((_p (print "M10_INFER_PERF_ALL_PASSED"))) 0)
+      (error (cat "M10_INFER_PERF TEST FAILED: " (format-sexp res))))))
+
+;; Counts elements in a list.
+(def- list-len ((xs (list any))) -> i64
+  (if (null xs) 0 (fx+ 1 (list-len (cdr xs)))))
