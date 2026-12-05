@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 1006 fns, 0 structs | 35 effectful]
+// [Alien pure view (go) | 1005 fns, 0 structs | 35 effectful]
 // effects: pmap=2
 package alien
 
@@ -11525,13 +11525,9 @@ func xanSEnrichNl(tids any, allTids any, terms any, lom any, him any, st any, do
 	}
 }
 
-// Polynomial equality shortcut over linear defs + mul terms (structural HAMT keys, zero string allocs!)
-// Collect opposite inequality pairs (l <= 0 and -l <= 0) representing exact linear equalities in the active set.
-func xanSFindLinDefs(act any, seenMap any) any {
-	return xanSFindEqPairs(act, map[any]any{}, nil)
-}
-
-// Hash-match opposing active inequalities (l and -l) to identify exact equalities in O(n).
+// Match normalized inequalities by coefficient direction. Dedup leaves at most one row per direction,
+// so the constant need not be part of the key, but must be compared exactly before returning a pair.
+// local
 func xanSFindEqPairs(act []any, tbl XanAnyUMap, eqs []any) []any {
 	if (act == nil) {
 		return eqs
@@ -11539,12 +11535,11 @@ func xanSFindEqPairs(act []any, tbl XanAnyUMap, eqs []any) []any {
 		it := alHead(act)
 		lin := alTail(it)
 		csKey := xanSCsKey(alTail(lin))
-		oppKey := alCons((0 - alHead(lin)), xanSCsOppositeKey(csKey))
-		hit := alGet(tbl, oppKey)
-		if (!(hit == nil)) {
+		hit := alGet(tbl, xanSCsOppositeKey(csKey))
+		if ((!(hit == nil)) && ((alHead(lin) + alHead(alTail(hit))) == 0)) {
 			return xanSFindEqPairs(alTail(act), tbl, alCons(alCons(it, hit), eqs))
 		} else {
-			return xanSFindEqPairs(alTail(act), alPut(tbl, alCons(alHead(lin), csKey), it), eqs)
+			return xanSFindEqPairs(alTail(act), alPut(tbl, csKey, it), eqs)
 		}
 	}
 }
@@ -25078,46 +25073,60 @@ func xanStSolverKeys() bool {
 	wide := []any{alCons(134217727, 1), alCons(134217728, -1)}
 	hyps := []any{xanLinVar(0), xanLinConst(7), xanLinConst(8)}
 	first := xanSLoadHyps(hyps, 0, map[any]any{}, nil)
+	large := 1152921504606846977
+	pos := alCons(0, alCons(large, mixed))
+	neg := alCons(1, alCons((0 - large), xanLinNegCoeffs(mixed, nil)))
+	loose := alCons(1, alCons((-1 - large), alTail(alTail(neg))))
 	return alAnd(
-		alEqual(xanSCsKey(unit), unit),
+		alEqual(xanSFindEqPairs([]any{pos, neg}, map[any]any{}, nil), []any{alCons(neg, pos)}),
 		func() any {
 			return alAnd(
-				alEqual(xanSCsOppositeKey(xanSCsKey(unit)), []any{alCons(vmax, -1)}),
+				(xanSFindEqPairs([]any{pos, loose}, map[any]any{}, nil) == nil),
 				func() any {
 					return alAnd(
-						alEq(xanSCsKey(alTail(xanLinVar(0))), 0),
+						alEqual(xanSCsKey(unit), unit),
 						func() any {
 							return alAnd(
-								alEq(xanSCsKey(alTail(xanLinVarC(0, -1))), -1),
+								alEqual(xanSCsOppositeKey(xanSCsKey(unit)), []any{alCons(vmax, -1)}),
 								func() any {
 									return alAnd(
-										alEqual(xanSCsOppositeKey(xanSCsKey(nonunit)), []any{alCons(0, -1152921504606846976)}),
+										alEq(xanSCsKey(alTail(xanLinVar(0))), 0),
 										func() any {
 											return alAnd(
-												alEq(xanSCsOppositeKey(xanSCsKey(mixed)), xanSCsKey([]any{alCons(0, 1), alCons(1, -1)})),
+												alEq(xanSCsKey(alTail(xanLinVarC(0, -1))), -1),
 												func() any {
 													return alAnd(
-														alEq(xanSCsOppositeKey(xanSCsKey(same)), xanSCsKey([]any{alCons(0, 1), alCons(1, 1)})),
+														alEqual(xanSCsOppositeKey(xanSCsKey(nonunit)), []any{alCons(0, -1152921504606846976)}),
 														func() any {
 															return alAnd(
-																(!(alEq(xanSCsKey(same), xanSCsKey(mixed)))),
+																alEq(xanSCsOppositeKey(xanSCsKey(mixed)), xanSCsKey([]any{alCons(0, 1), alCons(1, -1)})),
 																func() any {
 																	return alAnd(
-																		numberp(xanSCsKey(edge)),
+																		alEq(xanSCsOppositeKey(xanSCsKey(same)), xanSCsKey([]any{alCons(0, 1), alCons(1, 1)})),
 																		func() any {
 																			return alAnd(
-																				alEqual(xanSCsKey(wide), wide),
+																				(!(alEq(xanSCsKey(same), xanSCsKey(mixed)))),
 																				func() any {
 																					return alAnd(
-																						alEqual(xanSCsKey([]any{alCons(36028797018963968, 1)}), []any{alCons(36028797018963968, 1)}),
+																						numberp(xanSCsKey(edge)),
 																						func() any {
 																							return alAnd(
-																								alEq(alHead(first), 1),
+																								alEqual(xanSCsKey(wide), wide),
 																								func() any {
 																									return alAnd(
-																										xanKCheckRefutation(hyps, nil, nil, map[any]any{}, []any{alSym("cg"), nil, alHead(first)}, 0),
+																										alEqual(xanSCsKey([]any{alCons(36028797018963968, 1)}), []any{alCons(36028797018963968, 1)}),
 																										func() any {
-																											return xanStDirectCg()
+																											return alAnd(
+																												alEq(alHead(first), 1),
+																												func() any {
+																													return alAnd(
+																														xanKCheckRefutation(hyps, nil, nil, map[any]any{}, []any{alSym("cg"), nil, alHead(first)}, 0),
+																														func() any {
+																															return xanStDirectCg()
+																														},
+																													)
+																												},
+																											)
 																										},
 																									)
 																								},

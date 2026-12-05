@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 1006 fns, 0 structs | 35 effectful]
+// [Alien pure view (rust) | 1005 fns, 0 structs | 35 effectful]
 // effects: pmap=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -10409,26 +10409,21 @@ pub fn xan_s_enrich_nl(tids: Val, all_tids: Val, terms: Val, lom: Val, him: Val,
     }
 }
 
-/// Polynomial equality shortcut over linear defs + mul terms (structural HAMT keys, zero string allocs!)
-/// Collect opposite inequality pairs (l <= 0 and -l <= 0) representing exact linear equalities in the active set.
-pub fn xan_s_find_lin_defs(act: Val, seen_map: Val) -> Val {
-    xan_s_find_eq_pairs(act, HashMap::new(), None)
-}
-
-/// Hash-match opposing active inequalities (l and -l) to identify exact equalities in O(n).
-pub fn xan_s_find_eq_pairs(act: Vec<Val>, tbl: XanAnyUMap, eqs: Vec<Val>) -> Vec<Val> {
+/// Match normalized inequalities by coefficient direction. Dedup leaves at most one row per direction,
+/// so the constant need not be part of the key, but must be compared exactly before returning a pair.
+// local
+fn xan_s_find_eq_pairs(act: Vec<Val>, tbl: XanAnyUMap, eqs: Vec<Val>) -> Vec<Val> {
     if act.is_none() {
         eqs
     } else {
         let it = head(act);
         let lin = tail(it);
         let cs_key = xan_s_cs_key(tail(lin));
-        let opp_key = cons((0 - head(lin)), xan_s_cs_opposite_key(cs_key));
-        let hit = tbl.get(opp_key);
-        if (!hit.is_none()) {
+        let hit = tbl.get(xan_s_cs_opposite_key(cs_key));
+        if ((!hit.is_none()) && ((head(lin) + head(tail(hit))) == 0)) {
             xan_s_find_eq_pairs(tail(act), tbl, cons(cons(it, hit), eqs))
         } else {
-            xan_s_find_eq_pairs(tail(act), map_put(tbl, cons(head(lin), cs_key), it), eqs)
+            xan_s_find_eq_pairs(tail(act), map_put(tbl, cs_key, it), eqs)
         }
     }
 }
@@ -21872,20 +21867,32 @@ fn xan_st_solver_keys() -> bool {
     let wide = vec![cons(134217727, 1), cons(134217728, -1)];
     let hyps = vec![xan_lin_var(0), xan_lin_const(7), xan_lin_const(8)];
     let first = xan_s_load_hyps(hyps, 0, HashMap::new(), None);
-    if (xan_s_cs_key(unit) == unit) {
-        if (xan_s_cs_opposite_key(xan_s_cs_key(unit)) == vec![cons(vmax, -1)]) {
-            if al_eq(xan_s_cs_key(tail(xan_lin_var(0))), 0) {
-                if al_eq(xan_s_cs_key(tail(xan_lin_var_c(0, -1))), -1) {
-                    if (xan_s_cs_opposite_key(xan_s_cs_key(nonunit)) == vec![cons(0, -1152921504606846976)]) {
-                        if al_eq(xan_s_cs_opposite_key(xan_s_cs_key(mixed)), xan_s_cs_key(vec![cons(0, 1), cons(1, -1)])) {
-                            if al_eq(xan_s_cs_opposite_key(xan_s_cs_key(same)), xan_s_cs_key(vec![cons(0, 1), cons(1, 1)])) {
-                                if (!(al_eq(xan_s_cs_key(same), xan_s_cs_key(mixed)))) {
-                                    if numberp(xan_s_cs_key(edge)) {
-                                        if (xan_s_cs_key(wide) == wide) {
-                                            if (xan_s_cs_key(vec![cons(36028797018963968, 1)]) == vec![cons(36028797018963968, 1)]) {
-                                                if al_eq(head(first), 1) {
-                                                    if al_truthy(xan_k_check_refutation(hyps, None, None, HashMap::new(), vec![sym("cg"), None, head(first)], 0)) {
-                                                        xan_st_direct_cg()
+    let large = 1152921504606846977;
+    let pos = cons(0, cons(large, mixed));
+    let neg = cons(1, cons((0 - large), xan_lin_neg_coeffs(mixed, None)));
+    let loose = cons(1, cons((-1 - large), tail(tail(neg))));
+    if (xan_s_find_eq_pairs(vec![pos, neg], HashMap::new(), None) == vec![cons(neg, pos)]) {
+        if (xan_s_find_eq_pairs(vec![pos, loose], HashMap::new(), None)).is_none() {
+            if (xan_s_cs_key(unit) == unit) {
+                if (xan_s_cs_opposite_key(xan_s_cs_key(unit)) == vec![cons(vmax, -1)]) {
+                    if al_eq(xan_s_cs_key(tail(xan_lin_var(0))), 0) {
+                        if al_eq(xan_s_cs_key(tail(xan_lin_var_c(0, -1))), -1) {
+                            if (xan_s_cs_opposite_key(xan_s_cs_key(nonunit)) == vec![cons(0, -1152921504606846976)]) {
+                                if al_eq(xan_s_cs_opposite_key(xan_s_cs_key(mixed)), xan_s_cs_key(vec![cons(0, 1), cons(1, -1)])) {
+                                    if al_eq(xan_s_cs_opposite_key(xan_s_cs_key(same)), xan_s_cs_key(vec![cons(0, 1), cons(1, 1)])) {
+                                        if (!(al_eq(xan_s_cs_key(same), xan_s_cs_key(mixed)))) {
+                                            if numberp(xan_s_cs_key(edge)) {
+                                                if (xan_s_cs_key(wide) == wide) {
+                                                    if (xan_s_cs_key(vec![cons(36028797018963968, 1)]) == vec![cons(36028797018963968, 1)]) {
+                                                        if al_eq(head(first), 1) {
+                                                            if al_truthy(xan_k_check_refutation(hyps, None, None, HashMap::new(), vec![sym("cg"), None, head(first)], 0)) {
+                                                                xan_st_direct_cg()
+                                                            } else {
+                                                                None
+                                                            }
+                                                        } else {
+                                                            None
+                                                        }
                                                     } else {
                                                         None
                                                     }
