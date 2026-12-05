@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 763 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 766 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1437,6 +1437,68 @@ func xaAirRaTargetX64() any {
 		[]any{"rdi", "rsi", "rdx", "rcx", "r8", "r9"},
 		[]any{"rax", "rdx", "rcx", "r8"},
 	)
+}
+
+// Defines the x86-64 r15-pinned-TC descriptor (x86-64 Android: root `rbx/r14`, pinned `r12/r13/r15/rbp/rsp`).
+func xaAirRaTargetX64R15() any {
+	return xaAirRaMkTarget(
+		"x86-64",
+		[]any{"rbx", "r14"},
+		nil,
+		[]any{"rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10"},
+		[]any{
+			"xmm0",
+			"xmm1",
+			"xmm2",
+			"xmm3",
+			"xmm4",
+			"xmm5",
+			"xmm6",
+			"xmm7",
+			"xmm8",
+			"xmm9",
+			"xmm10",
+			"xmm11",
+			"xmm12",
+			"xmm13",
+			"xmm14",
+			"xmm15",
+		},
+		nil,
+		[]any{"r12", "r13", "r15", "rbp", "rsp"},
+		[]any{"r11"},
+		8,
+		[]any{"rdi", "rsi", "rdx", "rcx", "r8", "r9"},
+		[]any{"rax", "rdx", "rcx", "r8"},
+	)
+}
+
+// Defines the Windows x64 descriptor (root `rbx/r14`, pinned `r12/r13/r15/rbp/rsp`, volatile FP `xmm0..xmm5` only).
+func xaAirRaTargetWin64() any {
+	return xaAirRaMkTarget(
+		"x86-64",
+		[]any{"rbx", "r14"},
+		nil,
+		[]any{"rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10"},
+		[]any{"xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5"},
+		nil,
+		[]any{"r12", "r13", "r15", "rbp", "rsp"},
+		[]any{"r11"},
+		8,
+		[]any{"rdi", "rsi", "rdx", "rcx", "r8", "r9"},
+		[]any{"rax", "rdx", "rcx", "r8"},
+	)
+}
+
+// Select the appropriate x86-64 RA target descriptor for a canonical target descriptor (or nil for default Linux).
+func xaAirRaTargetForX64Td(td any) any {
+	if ((!(td == nil)) && alTruthy(xaTgtWin64AbiP(td))) {
+		return xaAirRaTargetWin64()
+	} else if ((!(td == nil)) && alTruthy(xaTgtTcR15P(td))) {
+		return xaAirRaTargetX64R15()
+	} else {
+		return xaAirRaTargetX64()
+	}
 }
 
 // Defines the AArch64 target register descriptor (root `x19..x22`, rawsave `x23..x25`, fpsave `d8..d15`, reserved `x16/x17`).

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 452 fns, 0 structs | 26 effectful]
+// [Alien pure view (go) | 454 fns, 0 structs | 26 effectful]
 // effects: sys-exec=24, pmap=2
 package alien
 
@@ -1306,6 +1306,8 @@ func xafThreadBadHeadP(hn any) any {
 		alEqual(hn, "export") ||
 		alEqual(hn, "extern-c") ||
 		alEqual(hn, "export-c") ||
+		alEqual(hn, "ffi-callback") ||
+		alEqual(hn, "c-fn") ||
 		alEqual(hn, "setq") ||
 		alEqual(hn, "defvar") ||
 		alEqual(hn, "while") ||
@@ -6759,6 +6761,29 @@ func xafXformCallDefault(nd any, items any, bound any, flags any) (any, any) {
 	}
 }
 
+// Recognize a `def` or `lambda` parameter-list node: a parenthesized list, `nil`, or a bare rest symbol.
+// local
+func xafParamSpecNodeP(nd any) any {
+	return alOr(alEq(alAt(nd, 0), alSym("list")), func() any { return xafIsSymNode(nd) })
+}
+
+// Extend `bmap` with all parameter names from a list, empty `nil`, or bare rest-symbol parameter spec.
+// local
+func xafBindParamSpec(nd any, bmap any) any {
+	if alEq(alAt(nd, 0), alSym("list")) {
+		return xafBindParamsMap(alAt(nd, 1), bmap)
+	} else if alTruthy(xafIsSymNode(nd)) {
+		s := alAt(nd, 2)
+		if alEqual(s, "nil") {
+			return bmap
+		} else {
+			return alPut(bmap, s, true)
+		}
+	} else {
+		return bmap
+	}
+}
+
 // Dispatch lexical-scope-aware AST transformations across all Alien special forms and function calls.
 func xafXformNodeInner(nd any, bound any, flags any) any {
 	k := alAt(nd, 0)
@@ -6789,11 +6814,11 @@ func xafXformNodeInner(nd any, bound any, flags any) any {
 					case 100:
 						if (alTruthy(xafDefunHeadP(hn)) &&
 							(xafListLen(items) >= 4) &&
-							alEq(alAt(xafItemNode(nth(2, items)), 0), alSym("list"))) {
+							alTruthy(xafParamSpecNodeP(xafItemNode(nth(2, items))))) {
 							hdrNd := xafItemNode(alHead(alTail(items)))
-							pitems := alAt(xafItemNode(nth(2, items)), 1)
+							pNd := xafItemNode(nth(2, items))
 							b1 := func() any { if alEq(alAt(hdrNd, 0), alSym("list")) { return alPut(bound, "__xaf_fn_tparams__", xafTypeHdrTparams(hdrNd)) }; return bound }()
-							b2 := xafBindParamsMap(pitems, b1)
+							b2 := xafBindParamSpec(pNd, b1)
 							hdr, rest1 := xafSkipDefunHeader(alTail(alTail(alTail(items))))
 							ctrs, body := xafSkipDefunContracts(rest1, nil)
 							chg, body2 := xafXformItems(body, b2, flags)
@@ -6860,8 +6885,8 @@ func xafXformNodeInner(nd any, bound any, flags any) any {
 							return xafXformLetForm(nd, hn, bound, flags)
 						} else if (alEqual(hn, "lambda") &&
 							(xafListLen(items) >= 3) &&
-							alEq(alAt(xafItemNode(alHead(alTail(items))), 0), alSym("list"))) {
-							b2 := xafBindParamsMap(alAt(xafItemNode(alHead(alTail(items))), 1), bound)
+							alTruthy(xafParamSpecNodeP(xafItemNode(alHead(alTail(items)))))) {
+							b2 := xafBindParamSpec(xafItemNode(alHead(alTail(items))), bound)
 							lhdr, lbody := xafSkipLambdaHeader(alTail(alTail(items)))
 							chg, bd2 := xafXformItems(lbody, b2, flags)
 							return xafFinishListNode(
@@ -7307,6 +7332,26 @@ func xafEmitNode(src any, nd any, col any) any {
 				return alCat(alAt(nd, 1), xafEmitItemBody(src, qi, alWrap((col + alLen(alAt(nd, 1))))))
 			} else {
 				return alCat(alAt(nd, 1), "\n", xafEmitTriv(qtr, col, nil), xafSpaces(col), xafEmitItemBody(src, qi, col))
+			}
+		} else if alEq(k, alSym("dot")) {
+			items := alAt(nd, 1)
+			tailIt := alAt(nd, 2)
+			trail := alAt(nd, 3)
+			inlHd := func() any { if (trail == nil) { return xafEmitInlineArgs(src, items, alWrap((col + 1)), nil) }; return nil }()
+			tTr := xafItemTriv(tailIt)
+			tEol := xafItemEol(tailIt)
+			tS := func() any { if ((!(inlHd == nil)) && (tTr == nil) && (alLen(tEol) == 0)) { return xafEmitNode(src, xafItemNode(tailIt), (col + 4 + alLen(inlHd))) }; return nil }()
+			if ((!(inlHd == nil)) &&
+				(!(tS == nil)) &&
+				(!alTruthy(xafHasNl(tS))) &&
+				((col + 5 + alLen(inlHd) + alLen(tS)) <= 80)) {
+				return alCat("(", alSub(inlHd, 1, alLen(inlHd)), " . ", tS, ")")
+			} else {
+				bcol := alWrap((col + 2))
+				hdS := xafEmitLinesLoop(src, items, bcol, nil)
+				tTrS := xafEmitTriv(tTr, bcol, nil)
+				tBs := xafEmitItemBody(src, tailIt, alWrap((bcol + 2)))
+				return xafEmitClose(alCat("(\n", hdS, "\n", tTrS, xafSpaces(bcol), ". ", tBs), trail, bcol)
 			}
 		} else if alEq(k, alSym("vec")) {
 			items := alAt(nd, 1)
@@ -7916,7 +7961,9 @@ func xafStreamPrescan(src string, i int64, n int64, decls [][]any, ldefs map[any
 						alEqual(hn, "type") ||
 						alEqual(hn, "struct") ||
 						alEqual(hn, "defstruct") ||
-						alEqual(hn, "data")) {
+						alEqual(hn, "data") ||
+						alEqual(hn, "trait") ||
+						alEqual(hn, "impl")) {
 						st, it, end, _ls := xafParseOneLoop(src, p, n, 0, nil, nil, nil)
 						if alEq(st, alSym("ok")) {
 							return xafStreamPrescan(src, end, n, alCons(it, decls), ldefs, hasUq)
@@ -7924,20 +7971,31 @@ func xafStreamPrescan(src string, i int64, n int64, decls [][]any, ldefs map[any
 							return alSym("err"), nil, ldefs, hasUq
 						}
 					} else if alTruthy(xafDefunHeadP(hn)) {
+						hp2 := xafRawSkipWs(src, hend, n)
+						polyHdr := ((hp2 < n) && (alAt(src, hp2) == 40))
 						fn := xafRawPeekDefunName(src, hend, n)
 						ldefs2 := func() any { if (fn == nil) { return ldefs }; return alPut(ldefs, fn, true) }()
-						ok, end, nuq := xafScanUqAndSkip(src, hend, n, 1, nil, hasUq)
-						if (ok == nil) {
-							return alSym("err"), nil, ldefs2, hasUq
-						} else if ((!alTruthy(hasUq)) && alTruthy(nuq)) {
-							cf := xafStreamConfirmUq(src, p, n)
-							if alEq(cf, alSym("err")) {
-								return alSym("err"), nil, ldefs2, hasUq
+						if alTruthy(polyHdr) {
+							st, it, end, _ls := xafParseOneLoop(src, p, n, 0, nil, nil, nil)
+							if alEq(st, alSym("ok")) {
+								return xafStreamPrescan(src, end, n, alCons(it, decls), ldefs2, hasUq)
 							} else {
-								return xafStreamPrescan(src, end, n, decls, ldefs2, alEq(cf, alSym("yes")))
+								return alSym("err"), nil, ldefs2, hasUq
 							}
 						} else {
-							return xafStreamPrescan(src, end, n, decls, ldefs2, hasUq)
+							ok, end, nuq := xafScanUqAndSkip(src, hend, n, 1, nil, hasUq)
+							if (ok == nil) {
+								return alSym("err"), nil, ldefs2, hasUq
+							} else if ((!alTruthy(hasUq)) && alTruthy(nuq)) {
+								cf := xafStreamConfirmUq(src, p, n)
+								if alEq(cf, alSym("err")) {
+									return alSym("err"), nil, ldefs2, hasUq
+								} else {
+									return xafStreamPrescan(src, end, n, decls, ldefs2, alEq(cf, alSym("yes")))
+								}
+							} else {
+								return xafStreamPrescan(src, end, n, decls, ldefs2, hasUq)
+							}
 						}
 					} else {
 						nuq0 := alOr(hasUq, func() any { return ((hc == 33) && (hlen > 1) && (!alTruthy(xafCapSymP(hn)))) })
@@ -9072,10 +9130,11 @@ func xafDiscCollectTopForms(items any, bound any, fctx any, mmods any, mexports 
 				)
 			} else if (alTruthy(xafDefunHeadP(hn)) &&
 				(xafListLen(xs) >= 4) &&
-				alEq(alAt(xafItemNode(nth(2, xs)), 0), alSym("list"))) {
+				alTruthy(xafParamSpecNodeP(xafItemNode(nth(2, xs))))) {
 				hdrNd := xafItemNode(alHead(alTail(xs)))
+				pNd := xafItemNode(nth(2, xs))
 				b1 := func() any { if alEq(alAt(hdrNd, 0), alSym("list")) { return alPut(bound, "__xaf_fn_tparams__", xafTypeHdrTparams(hdrNd)) }; return bound }()
-				b2 := xafBindParamsMap(alAt(xafItemNode(nth(2, xs)), 1), b1)
+				b2 := xafBindParamSpec(pNd, b1)
 				fnHasCmts := xafCstHasCmtsP(nd)
 				fnHasInt := xafHasInternalSymLoop([]any{nd})
 				hdr, rest1 := xafSkipDefunHeader(alTail(alTail(alTail(xs))))
@@ -12299,6 +12358,11 @@ func xafRunWaveT7SelfTests() any {
 			"(extern-c c-hypot \"hypot\" ((x f64) (y f64)) -> f64)\n(def my-norm ((x f64) (y f64)) -> f64 !ffi\n  (c-hypot x y))\n(def pure-add ((a i64) (b i64)) -> i64\n  (+ a b))\n(export-c \"exact_add\" pure-add ((a i64) (b i64)) -> i64)\n",
 			allFold,
 		),
+		xafStUnchanged(
+			"ffi-v2-c-fn-ffi-callback-preserve",
+			"(extern-c c-apply \"c_apply\" ((f (c-fn ((a i64) (b i64)) -> i64)) (x i64)) -> i64)\n(def add2 ((a i64) (b i64)) -> i64\n  (+ a b))\n(def run ((x i64)) -> i64 !ffi\n  (let* ((cb (ffi-callback add2 ((a i64) (b i64)) -> i64))\n         (r (c-apply cb x)))\n    (c-apply (ffi-callback add2 ((a i64) (b i64)) -> i64) r)))\n",
+			allFold,
+		),
 	)
 }
 
@@ -12578,6 +12642,38 @@ func xafRunWaveT9cSelfTests() any {
 			alCat("(def step1 (x) x)\n", "(def step2 (x) x)\n", "(def step3 (x) x)\n", "(impl (Ord i64)\n", "  (def (cmp !e) ((r (Box !e))) -> (Box !e) !e\n", "    (->> r\n", "      step1\n", "      step2\n", "      step3)))\n"),
 			all,
 		),
+		xafStCase(
+			"w10-def-nil-params-preserves-return-type-and-contracts",
+			alCat("(defmacro my-vec (a) `(or ,a (vec ,a 4)))\n", "(def f nil -> (or i64 (vec i64 4))\n", "  (ensures (if (> result 0) t (if (= result 0) t nil)))\n", "  (vec 1 2 3 4))\n", "(def g () -> (fn () (or i64 (vec i64 4)))\n", "  (lambda nil -> (or i64 (vec i64 4))\n", "    (vec 1 2 3 4)))\n"),
+			alCat("(defmacro my-vec (a) `(or ,a (vec ,a 4)))\n", "(def f nil -> (or i64 (vec i64 4))\n", "  (ensures (if (> result 0) t (if (= result 0) t nil)))\n", "  (vec 1 2 3 4))\n", "(def g () -> (fn () (or i64 (vec i64 4)))\n", "  (lambda nil -> (or i64 (vec i64 4))\n", "    (vec 1 2 3 4)))\n"),
+			allFold,
+		),
+		xafStCase(
+			"w10-def-nil-params-still-formats-body",
+			alCat("(def f nil -> (or i64 (or str bool))\n", "  (requires (and (> 1 0) (and (> 2 0) t)))\n", "  (let ((a 1))\n", "    (let ((b 2))\n", "      (+ a b))))\n"),
+			alCat("(def f nil -> (or i64 (or str bool))\n", "  (requires (and (> 1 0) (and (> 2 0) t)))\n", "  (let* ((a 1)\n", "         (b 2))\n", "    (+ a b)))\n"),
+			all,
+		),
+		func() any {
+			_ok, items, _tr := xafParseCst("(a b . c)")
+			dotNd := xafDiscStripSpans(xafItemNode(alHead(items)))
+			emitted := xafEmitNode("", dotNd, 0)
+			ok := alEqual(emitted, "(a b . c)")
+			if alTruthy(ok) {
+				print("  [PASS] w10-emit-synthetic-dot-node")
+				return true
+			} else {
+				print(alCat("[FAIL] w10-emit-synthetic-dot-node: got=", emitted))
+				return nil
+			}
+		}(),
+		func() any {
+			padLine := ";; xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n"
+			pad := alCat(padLine, padLine, padLine, padLine, padLine, padLine, padLine, padLine, padLine, padLine, padLine, padLine, padLine, padLine, padLine, padLine, padLine, padLine, padLine, padLine, padLine, padLine, padLine, padLine, padLine, padLine, padLine, padLine, padLine, padLine, padLine, padLine, padLine, padLine, padLine, padLine, padLine, padLine, padLine, padLine, padLine, padLine, padLine, padLine, padLine, padLine, padLine, padLine, padLine, padLine, padLine, padLine, padLine, padLine, padLine, padLine, padLine, padLine, padLine, padLine)
+			bodyIn := alCat("(def step1 (x) x)\n", "(def step2 (x) x)\n", "(def step3 (x) x)\n", "(def (run-e !e) ((r (fn () i64 !e))) -> i64 !e\n", "  (let* ((p (step1 r)) (q (step2 p))) (step3 q)))\n")
+			bodyOut := alCat("(def step1 (x) x)\n", "(def step2 (x) x)\n", "(def step3 (x) x)\n", "(def (run-e !e) ((r (fn () i64 !e))) -> i64 !e\n", "  (->> r\n", "    step1\n", "    step2\n", "    step3))\n")
+			return xafStCase("w10-stream-prescan-def-evar-parity", alCat(pad, bodyIn), alCat(pad, bodyOut), all)
+		}(),
 	)
 }
 
@@ -13018,7 +13114,7 @@ func xafRunSelfTest() any {
 		xafRunWaveT9cSelfTests(),
 	)
 	if alTruthy(ok) {
-		print("[PASS] alien-fmt self-test: 220/220 cases passed")
+		print("[PASS] alien-fmt self-test: 224/224 cases passed")
 		return 0
 	} else {
 		print("[FAIL] alien-fmt self-test failed")

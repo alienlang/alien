@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 310 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 314 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2309,9 +2309,9 @@ func xaAirRtTargetChain(target any) any {
 	if (pairp(target) && (xaListLen(target) >= 8)) {
 		return xaTgtImplChain(target)
 	} else if alEqual(target, "x86-64") {
-		return []any{"static", "x86-64-linux", "linux", "x86-64", "portable"}
+		return []any{"static", "x86-64-linux", "linux-glibc", "linux", "linux-kernel", "x86-64", "portable"}
 	} else if alEqual(target, "aarch64") {
-		return []any{"static", "aarch64-linux", "linux", "aarch64", "portable"}
+		return []any{"static", "aarch64-linux", "linux-glibc", "linux", "linux-kernel", "aarch64", "portable"}
 	} else if stringp(target) {
 		td := xaTgtLookup(target)
 		if (!(td == nil)) {
@@ -2329,8 +2329,18 @@ func xaAirRtTargetAppleP(target any) any {
 	return (!(xaAirRtInListP("apple", xaAirRtTargetChain(target)) == nil))
 }
 
-// Maps a Linux syscall name to its Apple PAL compatibility bridge routine when lowering for Darwin/iOS.
-func xaAirRtAppleSysPalName(sname any) any {
+// Reports whether a target string or descriptor belongs to the Windows target family.
+func xaAirRtTargetWindowsP(target any) any {
+	return (!(xaAirRtInListP("windows", xaAirRtTargetChain(target)) == nil))
+}
+
+// Reports whether a target lowers Linux (sys ...) forms through PAL bridge routines (Apple or Windows).
+func xaAirRtTargetPalSysP(target any) any {
+	return alOr(xaAirRtTargetAppleP(target), func() any { return xaAirRtTargetWindowsP(target) })
+}
+
+// Maps a Linux syscall name to its PAL compatibility bridge routine when lowering for Apple or Windows.
+func xaAirRtSysPalName(sname any) any {
 	if alEqual(sname, "mmap") {
 		return "rt_pal_sys_mmap"
 	} else if alEqual(sname, "munmap") {
@@ -2408,11 +2418,11 @@ func xaAirRtAppleSysPalName(sname any) any {
 	} else if alEqual(sname, "ioctl") {
 		return "rt_pal_sys_ioctl"
 	} else if alEqual(sname, "rt_sigaction") {
-		return "rt_pal_sys_enosys4"
+		return "rt_pal_sys_sigaction"
 	} else if alEqual(sname, "prlimit64") {
-		return "rt_pal_sys_enosys4"
+		return "rt_pal_sys_prlimit64"
 	} else if alEqual(sname, "getrlimit") {
-		return "rt_pal_sys_enosys2"
+		return "rt_pal_sys_getrlimit"
 	} else if alEqual(sname, "prctl") {
 		return "rt_pal_sys_enosys5"
 	} else if alEqual(sname, "seccomp") {
@@ -2424,14 +2434,19 @@ func xaAirRtAppleSysPalName(sname any) any {
 	} else if alEqual(sname, "execve") {
 		return "rt_pal_sys_enosys3"
 	} else if alEqual(sname, "statx") {
-		return "rt_pal_sys_enosys5"
+		return "rt_pal_sys_statx"
 	} else if alEqual(sname, "newfstatat") {
-		return "rt_pal_sys_enosys4"
+		return "rt_pal_sys_fstatat"
 	} else if alEqual(sname, "getdents64") {
 		return "rt_pal_sys_enosys3"
 	} else {
 		return "rt_pal_sys_enosys0"
 	}
+}
+
+// Compatibility alias mapping a Linux syscall name to its PAL bridge routine on Apple or Windows targets.
+func xaAirRtAppleSysPalName(sname any) any {
+	return xaAirRtSysPalName(sname)
 }
 
 // Searches (impl ...) arms for the exact key string and returns its body list or nil.
@@ -3256,12 +3271,12 @@ func xaAirRtFinishExprCall(kind any, extra any, vals any, st any) any {
 		)
 	} else if alEqual(kind, alSym("sys-expr")) {
 		ops := xaAirRtCollectOps(vals, nil)
-		if alTruthy(xaAirRtTargetAppleP(xaAirRtStTarget(st))) {
+		if alTruthy(xaAirRtTargetPalSysP(xaAirRtStTarget(st))) {
 			return xaAirRtEmit1(
 				"sy_",
 				"i64",
 				"call",
-				alCons([]any{alSym("imm-sym"), xaAirRtAppleSysPalName(extra)}, ops),
+				alCons([]any{alSym("imm-sym"), xaAirRtSysPalName(extra)}, ops),
 				st,
 			)
 		} else {
@@ -3485,8 +3500,8 @@ func xaAirRtFinishStmtCall(kind any, extra any, vals any, st any) any {
 		return xaAirRtBindListSlots(vars, st1)
 	} else if alEqual(kind, alSym("sys-void")) {
 		ops := xaAirRtCollectOps(vals, nil)
-		if alTruthy(xaAirRtTargetAppleP(xaAirRtStTarget(st))) {
-			pnm := xaAirRtAppleSysPalName(extra)
+		if alTruthy(xaAirRtTargetPalSysP(xaAirRtStTarget(st))) {
+			pnm := xaAirRtSysPalName(extra)
 			h := xaSbGet(pnm, xaAirRtStSigs(st))
 			rets := func() any { if (h == nil) { return nil }; return alTail(h) }()
 			if pairp(rets) {
@@ -18073,14 +18088,45 @@ func xaAirRtAddTrampLbls(m any) any {
 	return xaSbPut("rt_sha256_blocks_shani", []any{"rt_sha256_blocks_shani", nil, 3}, __th_11)
 }
 
+// Assembles merged runtime forms for a specific target, layering Win32 PAL overrides only on Windows targets.
+func xaAirRtFullMergedFormsFor(target any) any {
+	if alTruthy(xaAirRtTargetWindowsP(target)) {
+		dataList := []any{
+			xaAirRtCoreData(),
+			xaAirRtW1nData(),
+			xaAirRtW1dData(),
+			xaAirRtW1sData(),
+			xaAirRtW2sData(),
+			xaAirRtW2pData(),
+			xaAirRtPalData(),
+			xaAirRtPalWinData(),
+		}
+		routineLists := []any{
+			xaAirRtCoreRoutines(),
+			xaAirRtW1nRoutines(),
+			xaAirRtW1dRoutines(),
+			xaAirRtW1sRoutines(),
+			xaAirRtW2sRoutines(),
+			xaAirRtW2pRoutines(),
+			xaAirRtPalRoutines(),
+			xaAirRtPalWinRoutines(),
+		}
+		dlist := xaAirRtFlattenData(dataList, nil)
+		routines := xaAirRtMergeRoutineGroups(routineLists, nil)
+		return xaAppendFast(dlist, routines)
+	} else {
+		return xaAirRtFullMergedForms()
+	}
+}
+
 // Lowers the complete merged portable runtime (xa_rt_full) with effect inference for the requested target.
 func xaAirRtFullMod(target any) any {
-	return xaAirRtLowerMod("xa_rt_full", xaAirRtFullMergedForms(), target)
+	return xaAirRtLowerMod("xa_rt_full", xaAirRtFullMergedFormsFor(target), target)
 }
 
 // Lowers the full runtime without effect fixup and pairs it with its complete function-label map.
 func xaAirRtFullModAndLblMap(target any) any {
-	rtMod := xaAirRtLowerModOpts("xa_rt_full", xaAirRtFullMergedForms(), target, nil)
+	rtMod := xaAirRtLowerModOpts("xa_rt_full", xaAirRtFullMergedFormsFor(target), target, nil)
 	lblMap := xaAirRtAddTrampLbls(xaAirRtBuildFnLblLoop(xaAirModFuncs(rtMod), map[any]any{}))
 	return alCons(rtMod, lblMap)
 }
@@ -18884,12 +18930,12 @@ func xaAirRtRawScanBody(stk any, target any, bcloTbl any, acc any) any {
 				)
 			} else if (alEqual(hd, "sys") || alEqual(hd, "sys-void")) {
 				stk1 := xaAirRtRawPushList(alTail(alTail(form)), rem)
-				if alTruthy(xaAirRtTargetAppleP(target)) {
+				if alTruthy(xaAirRtTargetPalSysP(target)) {
 					return xaAirRtRawScanBody(
 						stk1,
 						target,
 						bcloTbl,
-						alCons(xaAirRtAppleSysPalName(xaAirRtLblStr(nth(1, form))), acc),
+						alCons(xaAirRtSysPalName(xaAirRtLblStr(nth(1, form))), acc),
 					)
 				} else {
 					return xaAirRtRawScanBody(stk1, target, bcloTbl, acc)
@@ -19062,7 +19108,7 @@ func xaAirRtDropPalData(forms any, palM any, keepFfi any, acc any) any {
 // Select reachable raw routines and, for static x86 ELFs only, their portable data pre-interns (also dropping PAL-only
 // data on static targets), keeping complete signatures and function label map for lowering and lookup.
 func xaAirRtShakenRawFromRefsOpts(target any, uRefs any, extraRoots any, trimData any, index any) any {
-	forms := xaAirRtFullMergedForms()
+	forms := xaAirRtFullMergedFormsFor(target)
 	maps := xaAirRtRawBuildMapsAndLbls(
 		forms,
 		map[any]any{},

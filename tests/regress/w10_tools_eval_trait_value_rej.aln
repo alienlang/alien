@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Wave-T10: a trait method is not a first-class value. Wave-T9C resolves every trait call statically to its
+;; impl helper, so naming the method outside call-head position is rejected rather than silently dispatched.
+(trait (Ord a) (cmp ((x a) (y a)) -> i64))
+(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))
+(def main () -> i64 (funcall cmp 9 2))
