@@ -5,9 +5,13 @@
 # with a token (or a maintainer account) that has the `workflow` scope.
 #
 # Jobs:
-#   linux-x64      cold `make bootstrap` (Stage-0 C VM -> Stage-2 == Stage-3), core gates, ACR suite, every
-#                  executable tests/multi_target/*_test.aln suite (Apple Phase 2B, Android NDK, and the Wasm /
-#                  Win64 / FFI suites as they land), then cross-builds the AArch64 Linux and Apple artifacts.
+#   linux-x64      cold `make bootstrap` (Stage-0 C VM -> Stage-2 == Stage-3), core gates, every executable
+#                  tests/multi_target/*_test.aln suite (Apple Phase 2B, Android NDK, macOS host, and the Wasm /
+#                  Win64 / FFI suites as they land), then cross-builds the AArch64 Linux and Apple artifacts
+#                  (including the Mach-O Stage-1 compiler object stage1_macos.o). Kept fast: no ACR suite here.
+#   linux-acr      independent ubuntu-24.04 job: its own cold `make bootstrap`, then the 431-test x86-64 ACR suite
+#                  (`make test-acr`) and the AArch64 ACR subset under qemu-aarch64 (`make test-acr-a64`). It starts
+#                  with linux-x64 and gates nothing, so an ACR failure never blocks the cross-target jobs.
 #   linux-aarch64  native ubuntu-24.04-arm: runs the cross-built static ELFs (stock + ACR) and links the
 #                  --lib object into C99 and C++ hosts with the native gcc/g++.
 #   macos-arm64    macos-14: real SDK offsetof/constant assertions, live clang/ld64 link + run of the Darwin
@@ -17,7 +21,8 @@
 #                  point, `make all`, native `build/alien --bin` / `--acr --bin` runs, and `make test-mt`
 #                  (tests/multi_target/macos_host_test.aln + phase2b_apple_test.aln --no-skip with the real SDKROOT).
 # The linux-aarch64 job consumes artifacts built by linux-x64. The macOS job links the Stage-1 compiler object that
-# linux-x64 cross-builds (the stage0_vm cold path also works on macOS but is slower).
+# linux-x64 cross-builds (the stage0_vm cold path also works on macOS but is slower). linux-aarch64, macos-arm64
+# and linux-acr therefore all run in parallel once linux-x64's (fast) bootstrap, gates and cross-builds pass.
 
 name: Multi-Target CI
 
@@ -61,11 +66,6 @@ jobs:
           build/alien-test --only 0 --dir src
           make air-m2-selftest
           make examples
-
-      - name: ACR suite (x86-64) and AArch64 ACR subset under qemu-aarch64
-        run: |
-          make test-acr
-          make test-acr-a64 QEMU_AARCH64="$(command -v qemu-aarch64)"
 
       - name: Multi-target suites (every executable tests/multi_target/*_test.aln)
         run: |
@@ -136,6 +136,32 @@ jobs:
         with:
           name: multi-target-artifacts
           path: ci-artifacts/
+
+  linux-acr:
+    name: Linux x86-64 ACR suite (x86-64 + AArch64 subset under qemu-aarch64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install optional host tools (same set as linux-x64)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential clang llvm qemu-user nodejs
+          command -v qemu-aarch64
+
+      - name: Cold bootstrap
+        id: boot
+        run: make bootstrap
+
+      - name: ACR suite (x86-64)
+        run: make test-acr
+
+      - name: AArch64 ACR subset under qemu-aarch64
+        # Runs even when the x86-64 suite fails, so both ACR results are reported.
+        if: ${{ !cancelled() && steps.boot.outcome == 'success' }}
+        run: make test-acr-a64 QEMU_AARCH64="$(command -v qemu-aarch64)"
 
   linux-aarch64:
     name: Linux AArch64 native (static ELF runs, C99/C++ link)
