@@ -5583,6 +5583,15 @@ export function xaAirRtPalCompatRoutines(): unknown {
     ],
     [
       sym("routine"),
+      "rt_pal_sys_enosys1",
+      [[sym("a0"), sym("i64")]],
+      sym("->"),
+      [sym("i64")],
+      [sym("attrs"), sym("noguard")],
+      [sym("ret"), -38n]
+    ],
+    [
+      sym("routine"),
       "rt_pal_sys_enosys2",
       [[sym("a0"), sym("i64")], [sym("a1"), sym("i64")]],
       sym("->"),

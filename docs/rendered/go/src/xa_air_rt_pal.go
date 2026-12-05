@@ -7313,6 +7313,15 @@ func xaAirRtPalCompatRoutines() any {
 		},
 		[]any{
 			alSym("routine"),
+			"rt_pal_sys_enosys1",
+			[]any{[]any{alSym("a0"), alSym("i64")}},
+			alSym("->"),
+			[]any{alSym("i64")},
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{alSym("ret"), -38},
+		},
+		[]any{
+			alSym("routine"),
 			"rt_pal_sys_enosys2",
 			[]any{[]any{alSym("a0"), alSym("i64")}, []any{alSym("a1"), alSym("i64")}},
 			alSym("->"),

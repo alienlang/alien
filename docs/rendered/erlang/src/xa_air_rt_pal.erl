@@ -3575,6 +3575,7 @@ xa_air_rt_pal_compat_routines() ->
             ]
         ],
         [routine, "rt_pal_sys_enosys0", nil, '->', [i64], [attrs, noguard], [ret, -38]],
+        [routine, "rt_pal_sys_enosys1", [[a0, i64]], '->', [i64], [attrs, noguard], [ret, -38]],
         [routine, "rt_pal_sys_enosys2", [[a0, i64], [a1, i64]], '->', [i64], [attrs, noguard], [ret, -38]],
         [
             routine,
