@@ -11807,7 +11807,30 @@ xa_air_rt_bclo_table() ->
         ],
         M0
     ),
-    M1.
+    M2 = xa_air_rt_bclo_add_specs(
+        [
+            ["ffi_ptr_add", 2, "rt_ffi_ptr_add"],
+            ["ffi_read_bytes", 2, "rt_ffi_read_bytes"],
+            ["ffi_write_bytes", 3, "rt_ffi_write_bytes"],
+            ["ffi_read_str", 2, "rt_ffi_read_str"],
+            ["ffi_read_cstr", 2, "rt_ffi_read_cstr"],
+            ["ffi_read_i64", 2, "rt_ffi_read_i64"],
+            ["ffi_write_i64", 3, "rt_ffi_write_i64"],
+            ["ffi_read_f64", 2, "rt_ffi_read_f64"],
+            ["ffi_write_f64", 3, "rt_ffi_write_f64"],
+            ["ffi_read_u8", 2, "rt_ffi_read_u8"],
+            ["ffi_write_u8", 3, "rt_ffi_write_u8"],
+            ["ffi_memcpy", 3, "rt_ffi_memcpy"],
+            ["ffi_memset", 3, "rt_ffi_memset"],
+            ["ffi_read_f64_vec", 2, "rt_ffi_read_f64_vec"],
+            ["ffi_read_f64_vec_into", 3, "rt_ffi_read_f64_vec_into"],
+            ["ffi_write_f64_vec", 3, "rt_ffi_write_f64_vec"],
+            ["ffi_read_i64_vec", 2, "rt_ffi_read_i64_vec"],
+            ["ffi_write_i64_vec", 3, "rt_ffi_write_i64_vec"]
+        ],
+        M1
+    ),
+    M2.
 
 %% Records a referenced builtin closure label once if present in the builtin-closure table. Every table key
 %% starts with "rt_clo_", so a non-allocating prefix test rejects all other strings before any hashing.

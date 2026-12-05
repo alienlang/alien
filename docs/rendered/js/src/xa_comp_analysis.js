@@ -52456,7 +52456,9 @@ function xaUqFreshRoP(hn, argc) {
 function xaUqUpdResultBase(hn, vbase) {
   if (al_equal(hn, "i64-vec-set")) {
     return "i64-vec";
-  } else if ((al_equal(hn, "f64-vec-set") || al_equal(hn, "f64-vec-axpy"))) {
+  } else if ((al_equal(hn, "f64-vec-set") ||
+    al_equal(hn, "f64-vec-axpy") ||
+    al_equal(hn, "ffi-read-f64-vec-into!"))) {
     return "f64-vec";
   } else if (al_equal(hn, "f32-vec-set")) {
     return "f32-vec";
@@ -52488,7 +52490,8 @@ function xaUqUpdTargetIdx(hn, argc) {
         al_equal(hn, "f32-vec-set") ||
         al_equal(hn, "i32-vec-set") ||
         al_equal(hn, "u8-vec-set") ||
-        al_equal(hn, "map-put"))) ||
+        al_equal(hn, "map-put") ||
+        al_equal(hn, "ffi-read-f64-vec-into!"))) ||
     (al_equal(argc, 2n) && (al_equal(hn, "map-del") || al_equal(hn, "del"))))) {
     return 0n;
   } else {

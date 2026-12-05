@@ -18361,7 +18361,30 @@ func xaAirRtBcloTable() any {
 		},
 		m0,
 	)
-	return m1
+	m2 := xaAirRtBcloAddSpecs(
+		[]any{
+			[]any{"ffi_ptr_add", 2, "rt_ffi_ptr_add"},
+			[]any{"ffi_read_bytes", 2, "rt_ffi_read_bytes"},
+			[]any{"ffi_write_bytes", 3, "rt_ffi_write_bytes"},
+			[]any{"ffi_read_str", 2, "rt_ffi_read_str"},
+			[]any{"ffi_read_cstr", 2, "rt_ffi_read_cstr"},
+			[]any{"ffi_read_i64", 2, "rt_ffi_read_i64"},
+			[]any{"ffi_write_i64", 3, "rt_ffi_write_i64"},
+			[]any{"ffi_read_f64", 2, "rt_ffi_read_f64"},
+			[]any{"ffi_write_f64", 3, "rt_ffi_write_f64"},
+			[]any{"ffi_read_u8", 2, "rt_ffi_read_u8"},
+			[]any{"ffi_write_u8", 3, "rt_ffi_write_u8"},
+			[]any{"ffi_memcpy", 3, "rt_ffi_memcpy"},
+			[]any{"ffi_memset", 3, "rt_ffi_memset"},
+			[]any{"ffi_read_f64_vec", 2, "rt_ffi_read_f64_vec"},
+			[]any{"ffi_read_f64_vec_into", 3, "rt_ffi_read_f64_vec_into"},
+			[]any{"ffi_write_f64_vec", 3, "rt_ffi_write_f64_vec"},
+			[]any{"ffi_read_i64_vec", 2, "rt_ffi_read_i64_vec"},
+			[]any{"ffi_write_i64_vec", 3, "rt_ffi_write_i64_vec"},
+		},
+		m1,
+	)
+	return m2
 }
 
 // Records a referenced builtin closure label once if present in the builtin-closure table. Every table key

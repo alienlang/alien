@@ -22041,6 +22041,15 @@ function xaeDispatchPure2(bname, argVals, genv) {
     case sym("ffi-write-i64"):
     case sym("ffi-read-f64"):
     case sym("ffi-write-f64"):
+    case sym("ffi-read-u8"):
+    case sym("ffi-write-u8"):
+    case sym("ffi-memcpy"):
+    case sym("ffi-memset"):
+    case sym("ffi-read-f64-vec"):
+    case sym("ffi-read-f64-vec-into!"):
+    case sym("ffi-write-f64-vec"):
+    case sym("ffi-read-i64-vec"):
+    case sym("ffi-write-i64-vec"):
     {
       return xaeRaise(("FFI error: cannot execute foreign memory builtin '" + String(bname) + "' in alien-eval interpreter (compile with --out-obj)"));
     }
@@ -22945,7 +22954,16 @@ function xaeMakeEnvEx(isChild) {
     sym("ffi-read-i64"),
     sym("ffi-write-i64"),
     sym("ffi-read-f64"),
-    sym("ffi-write-f64")
+    sym("ffi-write-f64"),
+    sym("ffi-read-u8"),
+    sym("ffi-write-u8"),
+    sym("ffi-memcpy"),
+    sym("ffi-memset"),
+    sym("ffi-read-f64-vec"),
+    sym("ffi-read-f64-vec-into!"),
+    sym("ffi-write-f64-vec"),
+    sym("ffi-read-i64-vec"),
+    sym("ffi-write-i64-vec")
   ]);
   return [
     m2,
@@ -23028,7 +23046,16 @@ function xaeMakePureEnv() {
     sym("ffi-read-i64"),
     sym("ffi-write-i64"),
     sym("ffi-read-f64"),
-    sym("ffi-write-f64")
+    sym("ffi-write-f64"),
+    sym("ffi-read-u8"),
+    sym("ffi-write-u8"),
+    sym("ffi-memcpy"),
+    sym("ffi-memset"),
+    sym("ffi-read-f64-vec"),
+    sym("ffi-read-f64-vec-into!"),
+    sym("ffi-write-f64-vec"),
+    sym("ffi-read-i64-vec"),
+    sym("ffi-write-i64-vec")
   ]);
   return mapPut(xaeGenvWithBindings(env, bm), 7n, cons(sym("pure-env"), null));
 }

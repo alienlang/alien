@@ -22160,7 +22160,7 @@ func xaeDispatchPure2(bname any, argVals any, genv any) any {
 	case alSym("ffi-ptr-null?"):
 		p := xaeExpectInt(xaeArity1(argVals, "ffi-ptr-null?"), "ffi-ptr-null?")
 		return (p == 0)
-	case alSym("ffi-ptr-add"), alSym("ffi-read-bytes"), alSym("ffi-write-bytes"), alSym("ffi-read-str"), alSym("ffi-read-cstr"), alSym("ffi-read-i64"), alSym("ffi-write-i64"), alSym("ffi-read-f64"), alSym("ffi-write-f64"):
+	case alSym("ffi-ptr-add"), alSym("ffi-read-bytes"), alSym("ffi-write-bytes"), alSym("ffi-read-str"), alSym("ffi-read-cstr"), alSym("ffi-read-i64"), alSym("ffi-write-i64"), alSym("ffi-read-f64"), alSym("ffi-write-f64"), alSym("ffi-read-u8"), alSym("ffi-write-u8"), alSym("ffi-memcpy"), alSym("ffi-memset"), alSym("ffi-read-f64-vec"), alSym("ffi-read-f64-vec-into!"), alSym("ffi-write-f64-vec"), alSym("ffi-read-i64-vec"), alSym("ffi-write-i64-vec"):
 		return xaeRaise(alCat("FFI error: cannot execute foreign memory builtin '", alStr(bname), "' in alien-eval interpreter (compile with --out-obj)"))
 	default:
 		return xaeRaise(alCat("Unknown builtin: ", alStr(bname)))
@@ -22761,6 +22761,15 @@ func xaeMakeEnvEx(isChild bool) []any {
 			alSym("ffi-write-i64"),
 			alSym("ffi-read-f64"),
 			alSym("ffi-write-f64"),
+			alSym("ffi-read-u8"),
+			alSym("ffi-write-u8"),
+			alSym("ffi-memcpy"),
+			alSym("ffi-memset"),
+			alSym("ffi-read-f64-vec"),
+			alSym("ffi-read-f64-vec-into!"),
+			alSym("ffi-write-f64-vec"),
+			alSym("ffi-read-i64-vec"),
+			alSym("ffi-write-i64-vec"),
 		},
 	)
 	return []any{
@@ -22845,6 +22854,15 @@ func xaeMakePureEnv() []any {
 			alSym("ffi-write-i64"),
 			alSym("ffi-read-f64"),
 			alSym("ffi-write-f64"),
+			alSym("ffi-read-u8"),
+			alSym("ffi-write-u8"),
+			alSym("ffi-memcpy"),
+			alSym("ffi-memset"),
+			alSym("ffi-read-f64-vec"),
+			alSym("ffi-read-f64-vec-into!"),
+			alSym("ffi-write-f64-vec"),
+			alSym("ffi-read-i64-vec"),
+			alSym("ffi-write-i64-vec"),
 		},
 	)
 	return alPut(xaeGenvWithBindings(env, bm), 7, alCons(alSym("pure-env"), nil))
