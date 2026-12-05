@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 34 fns, 1 structs | 25 effectful]
+// [Alien pure view (go) | 37 fns, 1 structs | 25 effectful]
 // effects: spawn=2
 package acr_supervisor
 
@@ -622,6 +622,36 @@ func supStart[I any, R any](parent AlPid[SupNotice], strategy AlSym, childSpecs 
 	)
 }
 
+// Verify that a dynamically supplied typed child spec is a ChildSpec built by acr-child-spec.
+// make-ChildSpec is module-private and acr-child-spec guards its start thunk as a function.
+// local
+func supTypedSpecP[A any](spec0 A) bool {
+	spec := func() any { if (0 == 1) { return alSym("spec") }; return spec0 }()
+	return childspecP(spec)
+}
+
+// Walk a typed child-spec list dynamically so malformed elements or dotted tails fail synchronously.
+// local
+func supCheckTypedSpecsLoop[A any](specs0 A) bool {
+	specs := func() any { if (0 == 1) { return alSym("specs") }; return specs0 }()
+	if (specs == nil) {
+		return true
+	} else if (!pairp(specs)) {
+		panic("supervisor: typed child specs must be a proper list")
+	} else if alTruthy(supTypedSpecP(alHead(specs))) {
+		return supCheckTypedSpecsLoop(alTail(specs))
+	} else {
+		panic("supervisor: typed child spec must be a ChildSpec created by acr-child-spec")
+	}
+}
+
+// Reject a malformed typed child-spec list in the caller before spawning the supervisor or children.
+// local
+// !caps: !e
+func supCheckTypedSpecs[I any, R any](specs []ChildSpec[I, R]) bool {
+	return supCheckTypedSpecsLoop(specs)
+}
+
 // Build a typed child spec for start-supervisor-typed from an id and a nullary entry thunk.
 // Taking !e here is what stops a pure caller from smuggling in an effectful child.
 // !caps: !e
@@ -634,6 +664,7 @@ func acrChildSpec[I any, R any](id I, start func() R) ChildSpec[I, R] {
 // !caps: (!io !actors !e)
 func startSupervisorTypedOpts[I any, R any](strategy AlSym, childSpecs []ChildSpec[I, R], maxRestarts int64, maxSeconds int64) AlPid[SupCtl] {
 	supCheckIntensity(maxRestarts, maxSeconds)
+	supCheckTypedSpecs(childSpecs)
 	supCheckTypedIds(childSpecs, nil)
 	return supStart(self(), supCheckStrategy(strategy), childSpecs, maxRestarts, maxSeconds)
 }
