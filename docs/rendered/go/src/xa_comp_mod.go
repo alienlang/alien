@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 1034 fns, 0 structs | 115 effectful]
+// [Alien pure view (go) | 1035 fns, 0 structs | 115 effectful]
 // effects: sys-exec=2, xa-jit-call=3, io=5
 package alien
 
@@ -21022,16 +21022,29 @@ func xaObjA64CompileFns(funcs any, fnLblMap any, dataMap any, cmod any, raTgt an
 	}
 }
 
-// Emit AArch64 export-c trampolines with explicit lib-p mode and resolved AIR function labels.
-func xaObjA64EmitTrampsOpts(exps any, libPfx any, tgtDesc any, fnLblMap any, libP any, acc any) any {
+// Emit AArch64 export-c trampolines, optionally replacing the entry with a verified leaf.
+func xaObjA64EmitTrampsIndexed(exps any, libPfx any, tgtDesc any, fnLblMap any, libP any, idx any, acc any) any {
 	if (exps == nil) {
 		return xaObjFlattenIrsRev(reverse(acc), nil)
 	} else {
 		d := alHead(exps)
 		flbl := xaObjResolveFnLbl(xaFfiExpAlienFn(d), fnLblMap)
 		tir := xaBeA64EmitExportCTrampLblOpts(d, libPfx, tgtDesc, flbl, libP)
-		return xaObjA64EmitTrampsOpts(alTail(exps), libPfx, tgtDesc, fnLblMap, libP, alCons(tir, acc))
+		return xaObjA64EmitTrampsIndexed(
+			alTail(exps),
+			libPfx,
+			tgtDesc,
+			fnLblMap,
+			libP,
+			idx,
+			alCons(xaBeA64LeafTramp(d, flbl, idx, tir), acc),
+		)
 	}
+}
+
+// Preserve the general entry at call sites without matched AIR and MIR bodies.
+func xaObjA64EmitTrampsOpts(exps any, libPfx any, tgtDesc any, fnLblMap any, libP any, acc any) any {
+	return xaObjA64EmitTrampsIndexed(exps, libPfx, tgtDesc, fnLblMap, libP, nil, acc)
 }
 
 // Emit AArch64 export-c trampolines for all exports using resolved AIR function labels from fn-lbl-map.
@@ -21411,7 +21424,8 @@ func xaObjFinishA64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 		),
 		alTail(pswap),
 	)
-	expIr := xaObjA64EmitTrampsOpts(exps, libPfx, tgtDesc, fnLblMap, libP, nil)
+	expIdx := func() any { if (alTruthy(libP) && pairp(exps)) { return xaBeA64LeafIndex(xaAirModFuncs(lmod), uIrs, map[any]any{}) }; return nil }()
+	expIr := xaObjA64EmitTrampsIndexed(exps, libPfx, tgtDesc, fnLblMap, libP, expIdx, nil)
 	cbIr := xaBeA64EmitCallbackTramps(cbs, libP, tgtDesc, fnLblMap)
 	saP := xaObjSaAnchorP(libP, exps, cbs)
 	mainIr0 := func() any {
