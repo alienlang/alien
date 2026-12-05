@@ -2486,7 +2486,10 @@ function xrtFmtCheckFiles(repoRoot) {
     "lib/exp/jsonrpc.aln",
     "lib/exp/fs_safe.aln",
     "lib/exp/path.aln",
-    "lib/exp/lsp.aln"
+    "lib/exp/lsp.aln",
+    "lib/exp/prop.aln",
+    "lib/exp/prop_json.aln",
+    "lib/exp/prop_try.aln"
   ];
   const exFs = xrtListMatchingFiles(repoRoot, "examples", "", ".aln", null);
   const benchFs = [
@@ -2505,7 +2508,8 @@ function xrtFmtCheckFiles(repoRoot) {
     "tools/scripts/update-bench-docs.aln",
     "tools/scripts/sync-doc-links.aln",
     "tools/scripts/alien-flamegraph.aln",
-    "tools/scripts/alien-lsp.aln"
+    "tools/scripts/alien-lsp.aln",
+    "tools/scripts/alien-prop.aln"
   ];
   const testFs = [
     "tests/tooling_harness_check.aln",
@@ -2539,7 +2543,9 @@ function xrtFmtCheckFiles(repoRoot) {
     "tests/exp_jsonrpc_regress_test.aln",
     "tests/exp_lib_fastpaths_test.aln",
     "tests/exp_lsp_test.aln",
-    "tests/exp_lsp_e2e_test.aln"
+    "tests/exp_lsp_e2e_test.aln",
+    "tests/exp_prop_test.aln",
+    "tests/exp_prop_cli_test.aln"
   ];
   return append(
     srcFs,
@@ -2604,6 +2610,7 @@ function xrtWave1Jobs(cfg, irvLog) {
     xrtCmdJob("exp-script-os-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["os"]), envS, wd, null),
     xrtCmdJob("exp-lib-fastpaths-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["fastpaths"]), envS, wd, null),
     xrtCmdJob("exp-lsp-e2e-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["lsp"]), envS, wd, null),
+    xrtCmdJob("exp-prop-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["prop"]), envS, wd, null),
     xrtCmdJob("alien-run --self-test", "", ["build/alien-run", "--self-test"], envS, wd, null),
     xrtCmdJob("alien-air-eval --self-test", "", ["build/alien-air-eval", "--self-test"], envS, wd, null),
     xrtCmdJob("tooling-harness-check", "", xrtAlnScript(repo, "tests/tooling_harness_check.aln", null), envS, wd, null),
