@@ -3063,6 +3063,10 @@ static void rt_gemm_f32_tile(const float *A, const float *B, float *C,
                              bool trans_a, bool trans_b,
                              int64_t m_start, int64_t m_end,
                              int64_t n_start, int64_t n_end) {
+#if defined(__aarch64__) && defined(ALIEN_ML_RT_NEON_OPS_H)
+    rt_neon_gemm_f32_tile(A, B, C, M, N, K, trans_a, trans_b, m_start, m_end, n_start, n_end);
+    return;
+#endif
     if (m_start >= m_end || n_start >= n_end || K <= 0) return;
     if (!trans_b) {
         for (int64_t m = m_start; m < m_end; ++m)
@@ -3530,6 +3534,10 @@ static bool rt_gemm_run(RtState *st, RtDtype dt, const void *A, const void *B, v
 static void rt_gemv_f32_nrange(const float * __restrict__ A, const float * __restrict__ B,
                                float * __restrict__ C, int64_t N, int64_t K,
                                bool trans_b, int64_t n0, int64_t n1) {
+#if defined(__aarch64__) && defined(ALIEN_ML_RT_NEON_OPS_H)
+    rt_neon_gemv_f32_range(A, B, C, N, K, trans_b, n0, n1);
+    return;
+#endif
     if (n0 >= n1 || K <= 0) return;
     if (!trans_b) {
         int64_t jc = n0;
@@ -4724,6 +4732,10 @@ static inline float rt_dot_q8_f32_row(const float *a, const int8_t *w, int64_t k
         return acc;
     }
 #endif
+#if defined(__aarch64__) && defined(ALIEN_ML_RT_NEON_OPS_H)
+    (void)impl;
+    return rt_neon_dot_q8_f32_row(a, w, k);
+#endif
     (void)impl;
     for (; j < k; ++j) acc += a[j] * (float)w[j];
     return acc;
@@ -4757,6 +4769,10 @@ static inline float rt_dot_q4_group_f32(const float *ag, const uint8_t *wg, int6
         }
         return acc;
     }
+#endif
+#if defined(__aarch64__) && defined(ALIEN_ML_RT_NEON_OPS_H)
+    (void)impl;
+    return rt_neon_dot_q4_group_f32(ag, wg, gsz);
 #endif
     (void)impl;
     for (; j < gsz; j += 2) {
@@ -7090,6 +7106,9 @@ static inline void rt_dot4_f32_vec(const float *q, const float *k0, const float 
     a1 = rt_avx2_hsum_ps(v1);
     a2 = rt_avx2_hsum_ps(v2);
     a3 = rt_avx2_hsum_ps(v3);
+#elif defined(__aarch64__) && defined(ALIEN_ML_RT_NEON_OPS_H)
+    rt_neon_paged_attn_dot4_f32(q, k0, k1, k2, k3, d, s0, s1, s2, s3);
+    return;
 #endif
     for (; i < d; ++i) {
         float qv = q[i];
@@ -7113,6 +7132,9 @@ static inline void rt_acc_scale_f32(float *acc, float alpha, int64_t d) {
     for (; i + 8 <= d; i += 8) {
         _mm256_storeu_ps(acc + i, _mm256_mul_ps(_mm256_loadu_ps(acc + i), va));
     }
+#elif defined(__aarch64__) && defined(ALIEN_ML_RT_NEON_OPS_H)
+    rt_neon_paged_attn_scale_f32(acc, alpha, d);
+    return;
 #endif
     for (; i < d; ++i) acc[i] *= alpha;
 }
@@ -7143,6 +7165,9 @@ static inline void rt_acc_add4_f32(float *acc, const float *v0, const float *v1,
                                    _mm256_mul_ps(_mm256_loadu_ps(v3 + i), vp3));
         _mm256_storeu_ps(acc + i, _mm256_add_ps(vo, _mm256_add_ps(t01, t23)));
     }
+#elif defined(__aarch64__) && defined(ALIEN_ML_RT_NEON_OPS_H)
+    rt_neon_paged_attn_accum4_f32(acc, v0, v1, v2, v3, p0, p1, p2, p3, d);
+    return;
 #endif
     for (; i < d; ++i) {
         acc[i] += p0 * v0[i] + p1 * v1[i] + p2 * v2[i] + p3 * v3[i];
@@ -7163,6 +7188,9 @@ static inline void rt_acc_add1_f32(float *acc, const float *v0, float p0, int64_
         _mm256_storeu_ps(acc + i, _mm256_add_ps(_mm256_loadu_ps(acc + i),
                                                 _mm256_mul_ps(_mm256_loadu_ps(v0 + i), vp0)));
     }
+#elif defined(__aarch64__) && defined(ALIEN_ML_RT_NEON_OPS_H)
+    rt_neon_paged_attn_accum_f32(acc, v0, p0, d);
+    return;
 #endif
     for (; i < d; ++i) acc[i] += p0 * v0[i];
 }
