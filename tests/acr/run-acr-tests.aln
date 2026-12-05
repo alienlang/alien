@@ -568,7 +568,10 @@
                                     "t35_acr_raft_kv"
                                     "t36_acr_h2"
                                     "t37_acr_observer"
+                                    "t39_acr_chaos"
                                     "t40_acr_crdt_swim"
+                                    "t41_acr_wire_drivers"
+                                    "t42_acr_sessions"
                                     "t_hunt_acr_cluster"))
              (strict-p (get opts "strict"))
              (t0 (mk-tally))

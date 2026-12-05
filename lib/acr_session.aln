@@ -1,0 +1,489 @@
+;;; Local ACR sessions for ACR-serializable payloads. Typed pids check sends;
+;;; the descriptor checker is separate from actor code, not a linearity checker.
+;;; Use each endpoint only in its owning actor and stop at a terminal result.
+;;; Session calls own a fresh worker per request; bounded channels own a
+;;; private consumer and a credit coordinator and require the producer to close.
+
+(module acr_session
+  (export SessionClosed make-sessionclosed sessionclosed-p sessionclosed-reason
+          SessionReply make-sessionreply sessionreply-p sessionreply-value
+          SessionResult ReplyChan session-spawn session-spawn-bounded session-close
+          session-call SessionWire SessionPeer session-send session-recv
+          Select Offer offer-p offer-right session-select session-offer
+          BoundedChan BoundedReceiver bounded-chan-new bounded-chan-send bounded-chan-recv bounded-chan-close
+          Protocol ProtocolStep ProtocolEnd ProtocolSend ProtocolRecv ProtocolOffer ProtocolSelect
+          protocol-dual protocol-compatible-p protocol-deadlock-free-p)
+
+  ;; In-band terminal result for an abandoned, crashed or closed session.
+  (struct SessionClosed (reason sym))
+
+  ;; A success wrapper distinguishes even a nil payload from abandonment.
+  (struct (SessionReply a) (value a))
+
+  ;; Result of a reply or receive, including peer failure.
+  (type (SessionResult a) (or (SessionReply a) SessionClosed))
+
+  ;; Per-call wire envelope. The fresh worker pid is the correlation key.
+  (data (ReplyFrame a) (SessionAnswer (from (pid sym)) (result (SessionResult a))))
+
+  ;; A private-to-the-call, typed destination for the worker's single reply.
+  (type (ReplyChan a) (pid (ReplyFrame a)))
+
+  ;; Wire protocol for a credited binary conversation (excluding runtime DOWN notices).
+  (data (SessionWire a)
+    (SessionData (from (pid sym)) (value a))
+    (Select (from (pid sym)) (right bool))
+    (SessionAck (from (pid sym)) (count i64))
+    (SessionPeerDown (from (pid sym)) (reason sym)))
+
+  ;; The accepted arm of an external choice.
+  (struct Offer (right bool))
+
+  ;; The two wire types are fixed together so data receives infer the payload
+  ;; from the endpoint, not from an unrelated caller-chosen return annotation.
+  (struct (SessionPeer incoming outgoing)
+    (local (pid (SessionWire incoming)))
+    (remote (pid (SessionWire outgoing))))
+
+  ;; Start a local typed worker with an explicit per-lane credit window.
+  ;; Each endpoint monitors its peer; call session-close or receive DOWN to finish cleanly.
+  (def (session-spawn-bounded incoming outgoing ignored !e)
+    ((capacity i64) (worker (fn ((SessionPeer outgoing incoming)) ignored !e))) -> (SessionPeer incoming outgoing) (!actors !e)
+    (if (fx<= capacity 0)
+      (error "session-spawn-bounded: capacity must be positive")
+      (let* (((owner-id (pid sym)) (self))
+             ((owner (pid (SessionWire incoming))) (self))
+             (raw-peer
+              (spawn (lambda ()
+                       (monitor owner)
+                       (let (((local (pid (SessionWire outgoing))) (self)))
+                         (send local (SessionAck owner-id capacity))
+                         (worker (make-sessionpeer local owner))))
+                     nil))
+             ((peer-id (pid sym)) raw-peer)
+             ((peer (pid (SessionWire outgoing))) raw-peer))
+        (monitor peer)
+        (send owner (SessionAck peer-id capacity))
+        (make-sessionpeer owner peer))))
+
+  ;; Start a local typed worker with a default credit window of 2 per lane
+  ;; (safe under ALIEN_ACR_MAX_MBOX=4).
+  (def (session-spawn incoming outgoing ignored !e)
+    ((worker (fn ((SessionPeer outgoing incoming)) ignored !e))) -> (SessionPeer incoming outgoing) (!actors !e)
+    (session-spawn-bounded 2 worker))
+
+  ;; Consume the worker's terminal notification so successful calls leave no DOWN behind.
+  (def- (await-down m) ((peer (pid m))) -> sym !actors
+    (recv-match
+      ((list 'down from reason) :when (equal from peer) reason)))
+
+  ;; Run a call in a fresh, gated worker. Returning nil abandons the reply;
+  ;; returning a result publishes it once, before the worker exits. Crashes
+  ;; and normal abandonment need no timeout or cooperation from the worker.
+  (def (session-call req res !e)
+    ((handler (fn (req) (? (SessionResult res)) !e)) (request req)) -> (SessionResult res) (!actors !e)
+    (let* (((reply-to (ReplyChan res)) (self))
+           ((worker (pid sym))
+            (spawn (lambda ()
+                     (monitor reply-to)
+                     (recv-match
+                       ('start
+                        (let ((result (handler request)))
+                          (if (null result)
+                            nil
+                            (send reply-to (SessionAnswer (self) result)))))
+                       ((list 'down from _) :when (equal from reply-to) nil)))
+                   nil)))
+      (monitor worker)
+      (send worker 'start)
+      (recv-match
+        ((SessionAnswer from result) :when (equal from worker)
+         (await-down worker)
+         result)
+        ((list 'down from reason) :when (equal from worker)
+         (make-sessionclosed reason)))))
+
+  ;; Drain any queued credit acks from peer without blocking.
+  (def- (session-drain-acks m) ((peer (pid m))) -> bool !actors
+    (recv-match
+      ((SessionAck from _) :when (equal from peer) (session-drain-acks peer))
+      ((:after 0) t)))
+
+  ;; Spend one outgoing credit before sending a frame; record peer DOWN if observed.
+  (def- (session-spend a b) ((endpoint (SessionPeer a b))) -> bool !actors
+    (let ((owner (sessionpeer-local endpoint)) (peer (sessionpeer-remote endpoint)))
+      (if (not (equal (self) owner))
+        nil
+        (let ((dead (recv-match
+                      ((SessionPeerDown from reason) :when (equal from peer)
+                       (send owner (SessionPeerDown from reason))
+                       t)
+                      ((list 'down from reason) :when (equal from peer)
+                       (session-drain-acks peer)
+                       (send owner (SessionPeerDown from reason))
+                       t)
+                      ((:after 0) nil))))
+          (if dead
+            nil
+            (recv-match
+              ((SessionAck from count) :when (equal from peer)
+               (if (fx> count 1) (send owner (SessionAck from (fx- count 1))) nil)
+               t)
+              ((SessionPeerDown from reason) :when (equal from peer)
+               (send owner (SessionPeerDown from reason))
+               nil)
+              ((list 'down from reason) :when (equal from peer)
+               (session-drain-acks peer)
+               (send owner (SessionPeerDown from reason))
+               nil)))))))
+
+  ;; Send a credited typed data step to the peer in a local session.
+  (def (session-send a b) ((endpoint (SessionPeer a b)) (value b)) -> bool !actors
+    (if (session-spend endpoint)
+      (progn (send (sessionpeer-remote endpoint) (SessionData (self) value)) t)
+      nil))
+
+  ;; Receive the next frame from a monitored peer, returning one credit. A choice
+  ;; in a data step is an error, rather than a message to skip past.
+  (def (session-recv a b) ((endpoint (SessionPeer a b))) -> (SessionResult a) !actors
+    (let ((peer (sessionpeer-remote endpoint)))
+      (if (not (equal (self) (sessionpeer-local endpoint)))
+        (make-sessionclosed 'not-owner)
+        (recv-match
+          ((SessionData from value) :when (equal from peer)
+           (send peer (SessionAck (self) 1))
+           (make-sessionreply value))
+          ((Select from _) :when (equal from peer)
+           (send peer (SessionAck (self) 1))
+           (make-sessionclosed 'protocol))
+          ((SessionPeerDown from reason) :when (equal from peer)
+           (session-drain-acks peer)
+           (make-sessionclosed reason))
+          ((list 'down from reason) :when (equal from peer)
+           (session-drain-acks peer)
+           (make-sessionclosed reason))))))
+
+  ;; Choose the next branch (nil left, t right) for both session participants.
+  (def (session-select a b) ((endpoint (SessionPeer a b)) (right bool)) -> bool !actors
+    (if (session-spend endpoint)
+      (progn (send (sessionpeer-remote endpoint) (Select (self) right)) t)
+      nil))
+
+  ;; Accept the peer's choice, returning one credit, or report a wrong step or peer exit.
+  (def (session-offer a b) ((endpoint (SessionPeer a b))) -> (or Offer SessionClosed) !actors
+    (let ((peer (sessionpeer-remote endpoint)))
+      (if (not (equal (self) (sessionpeer-local endpoint)))
+        (make-sessionclosed 'not-owner)
+        (recv-match
+          ((Select from right) :when (equal from peer)
+           (send peer (SessionAck (self) 1))
+           (make-offer right))
+          ((SessionData from _) :when (equal from peer)
+           (send peer (SessionAck (self) 1))
+           (make-sessionclosed 'protocol))
+          ((SessionPeerDown from reason) :when (equal from peer)
+           (session-drain-acks peer)
+           (make-sessionclosed reason))
+          ((list 'down from reason) :when (equal from peer)
+           (session-drain-acks peer)
+           (make-sessionclosed reason))))))
+
+  ;; Drain remaining peer frames and credits until the peer's terminal DOWN arrives.
+  (def- (session-join-peer m) ((peer (pid m))) -> (or bool SessionClosed) !actors
+    (recv-match
+      ((SessionPeerDown from reason) :when (equal from peer)
+       (session-drain-acks peer)
+       (if (eq reason 'normal) t (make-sessionclosed reason)))
+      ((list 'down from reason) :when (equal from peer)
+       (session-drain-acks peer)
+       (if (eq reason 'normal) t (make-sessionclosed reason)))
+      ((SessionAck from _) :when (equal from peer) (session-join-peer peer))
+      ((SessionData from _) :when (equal from peer) (session-join-peer peer))
+      ((Select from _) :when (equal from peer) (session-join-peer peer))))
+
+  ;; Finish a local session cleanly when the owner ends on send/select, draining
+  ;; remaining credits and consuming the peer's DOWN notice with zero stale messages.
+  (def (session-close a b) ((endpoint (SessionPeer a b))) -> (or bool SessionClosed) !actors
+    (let ((peer (sessionpeer-remote endpoint)))
+      (if (not (equal (self) (sessionpeer-local endpoint)))
+        (make-sessionclosed 'not-owner)
+        (session-join-peer peer))))
+
+  ;; The private consumer inbox holds only credited data, EOF, and local batch count.
+  (data (BoundedFrame a)
+    (BoundedItem (value a))
+    (BoundedEnd)
+    (BoundedPending (count i64)))
+
+  ;; Single-shot acknowledgement from the coordinator to the producer.
+  (data ChanReply
+    (ChanAck (from (pid sym)) (result (or bool SessionClosed))))
+
+  ;; Messages delivered to the per-channel credit and lifecycle coordinator.
+  (data ChanCtrlMsg
+    (ChanBind (worker (pid sym)))
+    (ChanSendReq (reply (pid ChanReply)))
+    (ChanCloseReq (reply (pid ChanReply)))
+    (ChanJoinReq (reply (pid ChanReply)))
+    (ChanCredit (from (pid sym)) (count i64))
+    (ChanDrained (from (pid sym))))
+
+  ;; An actor-local SPSC writer backed by a monitored credit coordinator.
+  (struct (BoundedChan a)
+    (owner (pid ChanReply))
+    (peer (pid (BoundedFrame a)))
+    (ctrl (pid ChanCtrlMsg))
+    (capacity i64))
+
+  ;; The read capability belongs to the private consumer worker.
+  (struct (BoundedReceiver a)
+    (reader (pid (BoundedFrame a)))
+    (ctrl (pid ChanCtrlMsg))
+    (batch i64))
+
+  ;; After the consumer dies, immediately answer further sends with SessionClosed
+  ;; and exit once the producer closes or terminates.
+  (def- chan-ctrl-dead ((owner (pid ChanReply)) (reason sym)) -> bool !actors
+    (recv-match
+      ((ChanSendReq reply)
+       (send reply (ChanAck (self) (make-sessionclosed reason)))
+       (chan-ctrl-dead owner reason))
+      ((ChanCloseReq reply)
+       (send reply (ChanAck (self) (make-sessionclosed reason)))
+       t)
+      ((ChanCredit _ _) (chan-ctrl-dead owner reason))
+      ((ChanDrained _) (chan-ctrl-dead owner reason))
+      ((list 'down from _) :when (equal from owner) t)))
+
+  ;; Wait for both consumer EOF acknowledgement and exit before answering close.
+  (def- chan-ctrl-joining ((owner (pid ChanReply)) (worker (pid sym))
+                           (drained bool) (down-reason (? sym)) (join-waiting bool)) -> bool !actors
+    (if (and join-waiting (not (null down-reason)))
+      (progn
+        (if (and drained (eq down-reason 'normal))
+          (send owner (ChanAck (self) t))
+          (send owner (ChanAck (self) (make-sessionclosed down-reason))))
+        t)
+      (recv-match
+        ((ChanJoinReq _) (chan-ctrl-joining owner worker drained down-reason t))
+        ((ChanCredit from _) :when (equal from worker)
+         (chan-ctrl-joining owner worker drained down-reason join-waiting))
+        ((ChanDrained from) :when (equal from worker)
+         (chan-ctrl-joining owner worker t down-reason join-waiting))
+        ((list 'down from reason) :when (equal from worker)
+         (chan-ctrl-joining owner worker drained reason join-waiting))
+        ((list 'down from _) :when (equal from owner) t))))
+
+  ;; Coordinate bounded channel credits and consumer failure notifications so the
+  ;; producer mailbox never fills with credit messages and never loses DOWN.
+  (def- chan-ctrl-loop ((owner (pid ChanReply)) (worker (pid sym)) (credits i64)
+                        (waiting-send bool) (waiting-close bool)) -> bool !actors
+    (cond
+      ((and waiting-send (fx> credits 0))
+       (send owner (ChanAck (self) t))
+       (chan-ctrl-loop owner worker (fx- credits 1) nil nil))
+      ((and waiting-close (fx> credits 0))
+       (send owner (ChanAck (self) t))
+       (chan-ctrl-joining owner worker nil nil nil))
+      (t
+       (recv-match
+         ((ChanSendReq reply)
+          (if (fx> credits 0)
+            (progn (send reply (ChanAck (self) t))
+                   (chan-ctrl-loop owner worker (fx- credits 1) nil nil))
+            (chan-ctrl-loop owner worker credits t nil)))
+         ((ChanCloseReq reply)
+          (if (fx> credits 0)
+            (progn (send reply (ChanAck (self) t))
+                   (chan-ctrl-joining owner worker nil nil nil))
+            (chan-ctrl-loop owner worker credits nil t)))
+         ((ChanCredit from count) :when (equal from worker)
+          (chan-ctrl-loop owner worker (fx+ credits count) waiting-send waiting-close))
+         ((list 'down from reason) :when (equal from worker)
+          (cond
+            (waiting-close
+             (send owner (ChanAck (self) (make-sessionclosed reason)))
+             t)
+            (waiting-send
+             (send owner (ChanAck (self) (make-sessionclosed reason)))
+             (chan-ctrl-dead owner reason))
+            (t (chan-ctrl-dead owner reason))))
+         ((list 'down from _) :when (equal from owner) t)))))
+
+  ;; Start a private consumer and credit coordinator. Consumer credit returns are
+  ;; batched at ceil(capacity/2) so at most 2 credit messages can be in flight,
+  ;; preserving mailbox headroom for DOWN even when capacity == ALIEN_ACR_MAX_MBOX.
+  (def (bounded-chan-new a ignored !e)
+    ((capacity i64) (consume (fn ((BoundedReceiver a)) ignored !e))) -> (BoundedChan a) (!actors !e)
+    (if (fx<= capacity 0)
+      (error "bounded-chan-new: capacity must be positive")
+      (let* (((owner (pid ChanReply)) (self))
+             (batch (fx/ (fx+ capacity 1) 2))
+             ((ctrl (pid ChanCtrlMsg))
+              (spawn (lambda ()
+                       (monitor owner)
+                       (recv-match
+                         ((ChanBind worker)
+                          (monitor worker)
+                          (chan-ctrl-loop owner worker capacity nil nil))
+                         ((list 'down from _) :when (equal from owner) t)))
+                     nil))
+             (worker (spawn (lambda ()
+                              (let (((reader (pid (BoundedFrame a))) (self)))
+                                (consume (make-boundedreceiver reader ctrl batch))))
+                            nil))
+             ((peer (pid (BoundedFrame a))) worker))
+        (monitor ctrl)
+        (send ctrl (ChanBind worker))
+        (make-boundedchan owner peer ctrl capacity))))
+
+  ;; Enqueue an item, blocking only when no credit is available. Repeated sends
+  ;; after SessionClosed return SessionClosed immediately without blocking.
+  (def (bounded-chan-send a) ((ch (BoundedChan a)) (value a)) -> (or bool SessionClosed) !actors
+    (let ((owner (boundedchan-owner ch)) (ctrl (boundedchan-ctrl ch)))
+      (if (not (equal (self) owner))
+        (make-sessionclosed 'not-owner)
+        (progn
+          (send ctrl (ChanSendReq owner))
+          (let ((res (recv-match
+                       ((ChanAck from result) :when (equal from ctrl) result)
+                       ((list 'down from reason) :when (equal from ctrl) (make-sessionclosed reason)))))
+            (if (sessionclosed-p res)
+              res
+              (progn (send (boundedchan-peer ch) (BoundedItem value)) t)))))))
+
+  ;; Pop any local batched credit count without blocking.
+  (def- bounded-pop-pending () -> i64 !actors
+    (recv-match
+      ((BoundedPending count) count)
+      ((:after 0) 0)))
+
+  ;; Consume the next item in FIFO order, batching credit returns so at most
+  ;; two credit messages can be in flight at once. EOF is final.
+  (def (bounded-chan-recv a) ((receiver (BoundedReceiver a))) -> (SessionResult a) !actors
+    (let ((reader (boundedreceiver-reader receiver))
+          (ctrl (boundedreceiver-ctrl receiver))
+          (batch (boundedreceiver-batch receiver)))
+      (if (not (equal (self) reader))
+        (make-sessionclosed 'not-owner)
+        (recv-match
+          ((BoundedItem value)
+           (if (fx<= batch 1)
+             (send ctrl (ChanCredit (self) 1))
+             (let ((n (fx+ (bounded-pop-pending) 1)))
+               (if (fx>= n batch)
+                 (send ctrl (ChanCredit (self) n))
+                 (send reader (BoundedPending n)))))
+           (make-sessionreply value))
+          ((BoundedEnd)
+           (bounded-pop-pending)
+           (send ctrl (ChanDrained (self)))
+           (make-sessionclosed 'closed))))))
+
+  ;; Send credited EOF and join the consumer. Closing after SessionClosed
+  ;; returns SessionClosed immediately without blocking and cleans up the coordinator.
+  (def (bounded-chan-close a) ((ch (BoundedChan a))) -> (or bool SessionClosed) !actors
+    (let ((owner (boundedchan-owner ch)) (ctrl (boundedchan-ctrl ch)))
+      (if (not (equal (self) owner))
+        (make-sessionclosed 'not-owner)
+        (progn
+          (send ctrl (ChanCloseReq owner))
+          (recv-match
+            ((ChanAck from res) :when (equal from ctrl)
+             (if (sessionclosed-p res)
+               (progn (await-down ctrl) res)
+               (progn
+                 (send (boundedchan-peer ch) (BoundedEnd))
+                 (send ctrl (ChanJoinReq owner))
+                 (recv-match
+                   ((ChanAck jfrom done) :when (equal jfrom ctrl)
+                    (await-down ctrl)
+                    done)
+                   ((list 'down jfrom reason) :when (equal jfrom ctrl)
+                    (make-sessionclosed reason))))))
+            ((list 'down from reason) :when (equal from ctrl)
+             (make-sessionclosed reason)))))))
+
+  ;; Finite graph node. Payload labels are application-level type names;
+  ;; choice edge order is significant (left then right).
+  (data ProtocolStep
+    (ProtocolEnd)
+    (ProtocolSend (label sym) (next i64))
+    (ProtocolRecv (label sym) (next i64))
+    (ProtocolOffer (left i64) (right i64))
+    (ProtocolSelect (left i64) (right i64)))
+
+  ;; Node zero is the initial state; edges are zero-based indices, including back edges.
+  (type Protocol (vec ProtocolStep))
+
+  ;; Swap node directions without changing the graph topology or labels.
+  (def- dual-step ((step ProtocolStep)) -> ProtocolStep
+    (match step
+      ((ProtocolEnd) step)
+      ((ProtocolSend label next) (ProtocolRecv label next))
+      ((ProtocolRecv label next) (ProtocolSend label next))
+      ((ProtocolOffer left right) (ProtocolSelect left right))
+      ((ProtocolSelect left right) (ProtocolOffer left right))))
+
+  ;; Build the vector of dual nodes in original index order without apply-arity limits.
+  (def- dual-nodes ((p Protocol) (i i64) (n i64) (acc Protocol)) -> Protocol
+    (if (fx>= i n)
+      acc
+      (dual-nodes p (fx+ i 1) n (put acc i (dual-step (at p i))))))
+
+  ;; Construct the dual finite automaton, leaving malformed edges for validation.
+  (def protocol-dual ((p Protocol)) -> Protocol
+    (dual-nodes p 0 (len p) p))
+
+  ;; Check that a state reference is valid before indexing.
+  (def- valid-index ((i i64) (n i64)) -> bool
+    (and (fx>= i 0) (fx< i n)))
+
+  ;; Reject malformed edges, even in unreachable states.
+  (def- valid-nodes ((p Protocol) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (and (match (at p i)
+             ((ProtocolEnd) t)
+             ((ProtocolSend _ next) (valid-index next n))
+             ((ProtocolRecv _ next) (valid-index next n))
+             ((ProtocolOffer l r) (and (valid-index l n) (valid-index r n)))
+             ((ProtocolSelect l r) (and (valid-index l n) (valid-index r n))))
+           (valid-nodes p (fx+ i 1) n))))
+
+  ;; Compare one pair of node heads and enqueue their continuations.
+  ;; Nil is an empty worklist, not a mismatch, so mismatch uses a symbol.
+  (def- dual-edges ((a ProtocolStep) (b ProtocolStep) (todo (list (pair i64 i64)))) -> (or sym (list (pair i64 i64)))
+    (match (cons a b)
+      ((cons (ProtocolEnd) (ProtocolEnd)) todo)
+      ((cons (ProtocolSend l n) (ProtocolRecv r m)) (if (eq l r) (cons (cons n m) todo) 'mismatch))
+      ((cons (ProtocolRecv l n) (ProtocolSend r m)) (if (eq l r) (cons (cons n m) todo) 'mismatch))
+      ((cons (ProtocolOffer l r) (ProtocolSelect m n)) (cons (cons l m) (cons (cons r n) todo)))
+      ((cons (ProtocolSelect l r) (ProtocolOffer m n)) (cons (cons l m) (cons (cons r n) todo)))
+      (_ 'mismatch)))
+
+  ;; Explore the product only once per pair; cycles and different node numbering are allowed.
+  (def- dual-work ((a Protocol) (b Protocol) (todo (list (pair i64 i64))) (seen (map i64 (map i64 bool)))) -> bool
+    (if (null todo)
+      t
+      (let* ((edge (car todo))
+             (i (car edge))
+             (j (cdr edge))
+             ((row (map i64 bool)) (get-or seen i (map))))
+        (if (has row j)
+          (dual-work a b (cdr todo) seen)
+          (let ((next (dual-edges (at a i) (at b j) (cdr todo))))
+            (if (symbolp next)
+              nil
+              (dual-work a b next (put seen i (put row j t)))))))))
+
+  ;; Validate both graphs and check exact duality at their initial states.
+  (def protocol-compatible-p ((a Protocol) (b Protocol)) -> bool
+    (let ((na (len a)) (nb (len b)))
+      (and (fx> na 0) (fx> nb 0) (valid-nodes a 0 na) (valid-nodes b 0 nb)
+           (dual-work a b (list (cons 0 0)) (map)))))
+
+  ;; Exact duals with positive credit capacity can step until end under credited
+  ;; session lanes (session-spawn-bounded). This checks descriptors, not callbacks.
+  (def protocol-deadlock-free-p ((a Protocol) (b Protocol) (capacity i64)) -> bool
+    (and (fx> capacity 0) (protocol-compatible-p a b))))

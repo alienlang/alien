@@ -1,0 +1,1839 @@
+// [Alien pure view (go) | 87 fns, 7 structs | 14 effectful]
+// effects: spawn=1
+package acr_pg
+
+// Alien semantics helpers used below
+type AlSym string
+
+type AlPid[M any] any
+
+type AlPair struct {
+	Head any
+	Tail any
+}
+
+func alSym(s string) AlSym { return AlSym(s) }
+func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, "", [] are true)
+func alDiv(a, b int64) int64 { q := a / b; if a%b != 0 && (a < 0) != (b < 0) { return q - 1 }; return q } // floored
+func alMod(a, b int64) int64 { m := a % b; if m != 0 && (m < 0) != (b < 0) { return m + b }; return m } // floored
+func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
+func alShl(a, b int64) int64 { return int64(uint64(a) << (uint(b) & 63)) }
+func alShr(a, b int64) int64 { return a >> (uint(b) & 63) }
+func alAt(v any, i int64) any {
+	switch x := v.(type) {
+	case string:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	case []any:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []float64:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []int64:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []float32:
+		if i < 0 { i += int64(len(x)) }
+		return float64(x[i])
+	case []int32:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	case []uint8:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	default:
+		return nil
+	}
+}
+func alVecRef(v any, i int64) any { return alAt(v, i) }
+func alLen(v any) int64 {
+	switch x := v.(type) {
+	case string:
+		return int64(len(x))
+	case []any:
+		return int64(len(x))
+	case []float64:
+		return int64(len(x))
+	case []int64:
+		return int64(len(x))
+	case []float32:
+		return int64(len(x))
+	case []int32:
+		return int64(len(x))
+	case []uint8:
+		return int64(len(x))
+	case map[any]any:
+		return int64(len(x))
+	default:
+		return 0
+	}
+}
+func alSub(s any, i, j int64) any {
+	switch x := s.(type) {
+	case string:
+		return x[i:j]
+	case []any:
+		return x[i:j]
+	default:
+		return nil
+	}
+}
+func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
+func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
+func alHead(x any) any { return x.(AlPair).Head }
+func alTail(x any) any { return x.(AlPair).Tail }
+func alRecv() any { return nil }
+func alRecvTimeout(ms int64) any { _ = ms; return nil }
+
+// module acr_pg
+
+// export: pg-protocol-v3, pg-max-msg-len, pg-max-cols, pg-max-rows, pg-max-result-bytes, pg-max-startup-msgs, pg-max-query-msgs, pg-max-startup-len, pg-max-timeout-ms, pgcoldesc, make-pgcoldesc, pgcoldesc-p, pgcoldesc-name, pgcoldesc-table-oid, pgcoldesc-attr-num, pgcoldesc-type-oid, pgcoldesc-type-size, pgcoldesc-type-mod, pgcoldesc-fmt-code, pgmsg, pgauthok, pgauthcleartext, pgauthmd5, pgauthunsupported, pgparamstatus, pgbackendkey, pgreadyforquery, pgrowdesc, pgdatarow, pgcmdcomplete, pgemptyquery, pgerrorresp, pgnoticeresp, pgunknown, pgqueryresult, make-pgqueryresult, pgqueryresult-p, pgqueryresult-cols, pgqueryresult-rows, pgqueryresult-command-tag, pgconn, make-pgconn, pgconn-p, pgconn-actor, pgconn-backend-pid, pgconn-backend-secret, pgconn-params, pgconn-timeout-ms, pgconnmsg, pgreqquery, pgreqclose, pgconnreply, pgqueryreply, pgclosereply, pg-md5-hex, pg-md5-password, pg-error-message, pg-encode-startup, pg-encode-password, pg-encode-query, pg-encode-terminate, pg-encode-copy-fail, pg-encode-auth-ok, pg-encode-auth-cleartext, pg-encode-auth-md5, pg-encode-param-status, pg-encode-backend-key, pg-encode-ready, pg-encode-row-desc, pg-encode-data-row, pg-encode-cmd-complete, pg-encode-error, pg-decode-msg-at, pg-decode-msg, pg-connect, pg-query, pg-close
+
+// import acr_net as net
+
+// import result
+
+// PostgreSQL v3.0 protocol version number (3 << 16 = 196608).
+func pgProtocolV3() int64 {
+	return 196608
+}
+
+// Maximum wire message length accepted (16 MiB, including the 4-byte length field).
+func pgMaxMsgLen() int64 {
+	return 16777216
+}
+
+// Maximum number of columns accepted in RowDescription or DataRow.
+func pgMaxCols() int64 {
+	return 4096
+}
+
+// Maximum number of rows buffered in a single simple-query result.
+func pgMaxRows() int64 {
+	return 100000
+}
+
+// Maximum DataRow payload bytes buffered in a single simple-query result (64 MiB).
+func pgMaxResultBytes() int64 {
+	return 67108864
+}
+
+// Maximum backend messages accepted during startup before ReadyForQuery.
+func pgMaxStartupMsgs() int64 {
+	return 4096
+}
+
+// Maximum non-DataRow backend messages accepted while one simple query awaits ReadyForQuery.
+func pgMaxQueryMsgs() int64 {
+	return 65536
+}
+
+// Maximum StartupMessage length (the PostgreSQL server's own MAX_STARTUP_PACKET_LENGTH).
+func pgMaxStartupLen() int64 {
+	return 10000
+}
+
+// Largest accepted per-request timeout-ms for PostgreSQL connections (1 hour); timeouts must be >= 1.
+func pgMaxTimeoutMs() int64 {
+	return 3600000
+}
+
+// Metadata describing one column from a PostgreSQL RowDescription message.
+type PgColDesc struct {
+	Name string
+	TableOid int64
+	AttrNum int64
+	TypeOid int64
+	TypeSize int64
+	TypeMod int64
+	FmtCode int64
+}
+
+func makePgcoldesc(name string, tableOid int64, attrNum int64, typeOid int64, typeSize int64, typeMod int64, fmtCode int64) PgColDesc {
+	return PgColDesc{Name: name, TableOid: tableOid, AttrNum: attrNum, TypeOid: typeOid, TypeSize: typeSize, TypeMod: typeMod, FmtCode: fmtCode}
+}
+
+// Decoded PostgreSQL v3.0 backend wire message.
+type PgMsg interface {
+	isPgMsg()
+}
+
+type PgAuthOk struct{}
+
+func (PgAuthOk) isPgMsg() {}
+
+type PgAuthCleartext struct{}
+
+func (PgAuthCleartext) isPgMsg() {}
+
+type PgAuthMD5 struct {
+	Salt string
+}
+
+func (PgAuthMD5) isPgMsg() {}
+
+type PgAuthUnsupported struct {
+	Code int64
+}
+
+func (PgAuthUnsupported) isPgMsg() {}
+
+type PgParamStatus struct {
+	Name string
+	Val string
+}
+
+func (PgParamStatus) isPgMsg() {}
+
+type PgBackendKey struct {
+	Pid int64
+	Secret int64
+}
+
+func (PgBackendKey) isPgMsg() {}
+
+type PgReadyForQuery struct {
+	Status int64
+}
+
+func (PgReadyForQuery) isPgMsg() {}
+
+type PgRowDesc struct {
+	Cols []PgColDesc
+}
+
+func (PgRowDesc) isPgMsg() {}
+
+type PgDataRow struct {
+	Fields []*string
+}
+
+func (PgDataRow) isPgMsg() {}
+
+type PgCmdComplete struct {
+	Tag string
+}
+
+func (PgCmdComplete) isPgMsg() {}
+
+type PgEmptyQuery struct{}
+
+func (PgEmptyQuery) isPgMsg() {}
+
+type PgErrorResp struct {
+	Fields []struct{ Head int64; Tail string }
+}
+
+func (PgErrorResp) isPgMsg() {}
+
+type PgNoticeResp struct {
+	Fields []struct{ Head int64; Tail string }
+}
+
+func (PgNoticeResp) isPgMsg() {}
+
+type PgUnknown struct {
+	Tag int64
+	Body string
+}
+
+func (PgUnknown) isPgMsg() {}
+
+// Result of a PostgreSQL simple query containing columns, rows (nil = SQL NULL), and command tag.
+type PgQueryResult struct {
+	Cols []PgColDesc
+	Rows [][]*string
+	CommandTag string
+}
+
+func makePgqueryresult(cols []PgColDesc, rows [][]*string, commandTag string) PgQueryResult {
+	return PgQueryResult{Cols: cols, Rows: rows, CommandTag: commandTag}
+}
+
+// Typed request protocol sent to a PostgreSQL connection actor.
+type PgConnMsg interface {
+	isPgConnMsg()
+}
+
+type PgReqQuery struct {
+	Reply AlPid[PgConnReply]
+	Ref int64
+	Sql string
+}
+
+func (PgReqQuery) isPgConnMsg() {}
+
+type PgReqClose struct {
+	Reply AlPid[PgConnReply]
+	Ref int64
+}
+
+func (PgReqClose) isPgConnMsg() {}
+
+// Typed response protocol returned by a PostgreSQL connection actor.
+type PgConnReply interface {
+	isPgConnReply()
+}
+
+type PgQueryReply struct {
+	Ref int64
+	Res Result[PgQueryResult, string]
+}
+
+func (PgQueryReply) isPgConnReply() {}
+
+type PgCloseReply struct {
+	Ref int64
+	Ok bool
+}
+
+func (PgCloseReply) isPgConnReply() {}
+
+// Live PostgreSQL connection handle wrapping its typed actor, startup session metadata, and the
+// per-request timeout bounding each query end to end.
+type PgConn struct {
+	Actor AlPid[PgConnMsg]
+	BackendPid int64
+	BackendSecret int64
+	Params []struct{ Head string; Tail string }
+	TimeoutMs int64
+}
+
+func makePgconn(actor AlPid[PgConnMsg], backendPid int64, backendSecret int64, params []struct{ Head string; Tail string }, timeoutMs int64) PgConn {
+	return PgConn{Actor: actor, BackendPid: backendPid, BackendSecret: backendSecret, Params: params, TimeoutMs: timeoutMs}
+}
+
+// Internal startup state accumulated between authentication and ReadyForQuery.
+type PgStartupState struct {
+	Pid int64
+	Secret int64
+	Params []struct{ Head string; Tail string }
+	Buf string
+}
+
+func makePgstartupstate(pid int64, secret int64, params []struct{ Head string; Tail string }, buf string) PgStartupState {
+	return PgStartupState{Pid: pid, Secret: secret, Params: params, Buf: buf}
+}
+
+// Mask an integer to unsigned 32-bit range (0 .. 4294967295).
+// local
+func u32(x int64) int64 {
+	return (x & 4294967295)
+}
+
+// Wrapping unsigned 32-bit addition.
+// local
+func u32Plus(a int64, b int64) int64 {
+	return u32(alWrap((a + b)))
+}
+
+// Unsigned 32-bit left rotation by n bits (1 <= n <= 31).
+// local
+func u32Rotl(v int64, n int64) int64 {
+	return u32((alWrap(alShl(v, n)) | alShr(u32(v), alWrap((32 - n)))))
+}
+
+// Encode an integer as 2 big-endian bytes.
+// local
+func encodeI16Be(v int64) string {
+	return alCat(bytesByte((alShr(v, 8) & 255)), bytesByte((v & 255)))
+}
+
+// Encode an integer as 4 big-endian bytes.
+// local
+func encodeI32Be(v int64) string {
+	return bytesConcat(
+		[]any{
+			bytesByte((alShr(v, 24) & 255)),
+			bytesByte((alShr(v, 16) & 255)),
+			bytesByte((alShr(v, 8) & 255)),
+			bytesByte((v & 255)),
+		},
+	)
+}
+
+// Decode an unsigned 16-bit big-endian integer at pos.
+// local
+func decodeU16Be(s string, pos int64) int64 {
+	return (alWrap(alShl(alAt(s, pos), 8)) | alAt(s, alWrap((pos + 1))))
+}
+
+// Decode a signed 16-bit big-endian integer at pos.
+// local
+func decodeI16Be(s string, pos int64) int64 {
+	u := decodeU16Be(s, pos)
+	if (u >= 32768) {
+		return alWrap((u - 65536))
+	} else {
+		return u
+	}
+}
+
+// Decode an unsigned 32-bit big-endian integer at pos.
+// local
+func decodeU32Be(s string, pos int64) int64 {
+	return (alWrap(alShl(alAt(s, pos), 24)) | (alWrap(alShl(alAt(s, alWrap((pos + 1))), 16)) | (alWrap(alShl(alAt(s, alWrap((pos + 2))), 8)) | alAt(s, alWrap((pos + 3))))))
+}
+
+// Decode a signed 32-bit big-endian integer at pos.
+// local
+func decodeI32Be(s string, pos int64) int64 {
+	u := decodeU32Be(s, pos)
+	if (u >= 2147483648) {
+		return alWrap((u - 4294967296))
+	} else {
+		return u
+	}
+}
+
+// Decode an unsigned 32-bit little-endian integer at pos.
+// local
+func decodeU32Le(s string, pos int64) int64 {
+	return (alAt(s, pos) | (alWrap(alShl(alAt(s, alWrap((pos + 1))), 8)) | (alWrap(alShl(alAt(s, alWrap((pos + 2))), 16)) | alWrap(alShl(alAt(s, alWrap((pos + 3))), 24)))))
+}
+
+// Return the 64-entry RFC 1321 MD5 sine constant table.
+// local
+func md5KTable() []int64 {
+	return []any{
+		3614090360,
+		3905402710,
+		606105819,
+		3250441966,
+		4118548399,
+		1200080426,
+		2821735955,
+		4249261313,
+		1770035416,
+		2336552879,
+		4294925233,
+		2304563134,
+		1804603682,
+		4254626195,
+		2792965006,
+		1236535329,
+		4129170786,
+		3225465664,
+		643717713,
+		3921069994,
+		3593408605,
+		38016083,
+		3634488961,
+		3889429448,
+		568446438,
+		3275163606,
+		4107603335,
+		1163531501,
+		2850285829,
+		4243563512,
+		1735328473,
+		2368359562,
+		4294588738,
+		2272392833,
+		1839030562,
+		4259657740,
+		2763975236,
+		1272893353,
+		4139469664,
+		3200236656,
+		681279174,
+		3936430074,
+		3572445317,
+		76029189,
+		3654602809,
+		3873151461,
+		530742520,
+		3299628645,
+		4096336452,
+		1126891415,
+		2878612391,
+		4237533241,
+		1700485571,
+		2399980690,
+		4293915773,
+		2240044497,
+		1873313359,
+		4264355552,
+		2734768916,
+		1309151649,
+		4149444226,
+		3174756917,
+		718787259,
+		3951481745,
+	}
+}
+
+// Return the 64-entry RFC 1321 MD5 per-round rotation shift counts.
+// local
+func md5STable() []int64 {
+	return []any{
+		7,
+		12,
+		17,
+		22,
+		7,
+		12,
+		17,
+		22,
+		7,
+		12,
+		17,
+		22,
+		7,
+		12,
+		17,
+		22,
+		5,
+		9,
+		14,
+		20,
+		5,
+		9,
+		14,
+		20,
+		5,
+		9,
+		14,
+		20,
+		5,
+		9,
+		14,
+		20,
+		4,
+		11,
+		16,
+		23,
+		4,
+		11,
+		16,
+		23,
+		4,
+		11,
+		16,
+		23,
+		4,
+		11,
+		16,
+		23,
+		6,
+		10,
+		15,
+		21,
+		6,
+		10,
+		15,
+		21,
+		6,
+		10,
+		15,
+		21,
+		6,
+		10,
+		15,
+		21,
+	}
+}
+
+// Produce a string of count zero bytes.
+// local
+func zeroBytes(count int64, acc []string) string {
+	if (count <= 0) {
+		return bytesConcat(acc)
+	} else {
+		return zeroBytes(alWrap((count - 1)), alCons(bytesByte(0), acc))
+	}
+}
+
+// Pad input bytes per RFC 1321 (0x80 + zeros to 56 mod 64 + 64-bit LE bit length).
+// local
+func md5Pad(msg string) string {
+	n := alLen(msg)
+	rem := alMod(alWrap((n + 1)), 64)
+	padZeros := func() any { if (rem <= 56) { return alWrap((56 - rem)) }; return alWrap((120 - rem)) }()
+	bitLo := u32(alWrap(alShl(n, 3)))
+	bitHi := u32(alShr(n, 29))
+	return bytesConcat([]any{msg, bytesByte(128), zeroBytes(padZeros, nil), bytesU32(bitLo), bytesU32(bitHi)})
+}
+
+// Execute the 64 MD5 compression rounds on one 64-byte block at block-off.
+// local
+func md5Rounds(blk string, off int64, ktab []int64, stab []int64, i int64, a int64, b int64, c int64, d int64) []any {
+	if (i == 64) {
+		return []any{a, b, c, d}
+	} else {
+		f := func() any {
+			if (i < 16) {
+				return u32(((b & c) | ((b ^ 4294967295) & d)))
+			} else if (i < 32) {
+				return u32(((d & b) | ((d ^ 4294967295) & c)))
+			} else if (i < 48) {
+				return u32((b ^ (c ^ d)))
+			} else {
+				return u32((c ^ (b | (d ^ 4294967295))))
+			}
+		}()
+		g := func() any {
+			if (i < 16) {
+				return i
+			} else if (i < 32) {
+				return alMod(alWrap((alWrap((5 * i)) + 1)), 16)
+			} else if (i < 48) {
+				return alMod(alWrap((alWrap((3 * i)) + 5)), 16)
+			} else {
+				return alMod(alWrap((7 * i)), 16)
+			}
+		}()
+		mg := decodeU32Le(blk, alWrap((off + alWrap((g * 4)))))
+		ki := alVecRef(ktab, i)
+		si := alVecRef(stab, i)
+		tmp := u32Plus(a, u32Plus(f, u32Plus(ki, mg)))
+		nb := u32Plus(b, u32Rotl(tmp, si))
+		return md5Rounds(blk, off, ktab, stab, alWrap((i + 1)), d, nb, b, c)
+	}
+}
+
+// Process all 64-byte blocks of the padded message sequentially.
+// local
+func md5Blocks(padded string, n int64, off int64, ktab []int64, stab []int64, a int64, b int64, c int64, d int64) []any {
+	if (off >= n) {
+		return []any{a, b, c, d}
+	} else {
+		r := md5Rounds(padded, off, ktab, stab, 0, a, b, c, d)
+		na := u32Plus(a, alAt(r, 0))
+		nb := u32Plus(b, alAt(r, 1))
+		nc := u32Plus(c, alAt(r, 2))
+		nd := u32Plus(d, alAt(r, 3))
+		return md5Blocks(padded, n, alWrap((off + 64)), ktab, stab, na, nb, nc, nd)
+	}
+}
+
+// Convert a 4-bit nibble (0..15) to its lowercase ASCII hex character.
+// local
+func hexNibble(v int64) string {
+	return bytesByte(func() any { if (v < 10) { return alWrap((48 + v)) }; return alWrap((87 + v)) }())
+}
+
+// Convert a byte string to lowercase hexadecimal.
+// local
+func bytesToHexLoop(s string, n int64, i int64, acc []string) string {
+	if (i == n) {
+		return bytesConcat(reverse(acc))
+	} else {
+		b := alAt(s, i)
+		return bytesToHexLoop(
+			s,
+			n,
+			alWrap((i + 1)),
+			alCons(hexNibble((b & 15)), alCons(hexNibble(alShr(b, 4)), acc)),
+		)
+	}
+}
+
+// Compute the lowercase 32-character RFC 1321 MD5 hex digest of msg.
+func pgMd5Hex(msg string) string {
+	padded := md5Pad(msg)
+	st := md5Blocks(
+		padded,
+		alLen(padded),
+		0,
+		md5KTable(),
+		md5STable(),
+		1732584193,
+		4023233417,
+		2562383102,
+		271733878,
+	)
+	raw := bytesConcat(
+		[]any{
+			bytesU32(alAt(st, 0)),
+			bytesU32(alAt(st, 1)),
+			bytesU32(alAt(st, 2)),
+			bytesU32(alAt(st, 3)),
+		},
+	)
+	return bytesToHexLoop(raw, 16, 0, nil)
+}
+
+// Compute the PostgreSQL MD5 authentication password string: "md5" + md5(md5(pw + user) + salt).
+func pgMd5Password(user string, password string, salt string) string {
+	inner := pgMd5Hex(alCat(password, user))
+	return alCat("md5", pgMd5Hex(alCat(inner, salt)))
+}
+
+// Return t iff s contains a NUL byte (which would truncate or inject C-string wire fields).
+// local
+func hasNul(s string) bool {
+	return (bytesFindByte(s, 0, 0) >= 0)
+}
+
+// Return t iff v fits a signed 16-bit wire field.
+// local
+func i16P(v int64) bool {
+	return ((v >= -32768) && (v <= 32767))
+}
+
+// Return t iff v fits a signed 32-bit wire field.
+// local
+func i32P(v int64) bool {
+	return ((v >= -2147483648) && (v <= 2147483647))
+}
+
+// Return t iff v fits an unsigned 32-bit wire field (PostgreSQL OIDs).
+// local
+func u32P(v int64) bool {
+	return ((v >= 0) && (v <= 4294967295))
+}
+
+// Validate (key . val) startup parameters: non-empty NUL-free keys (an empty key would end the
+// parameter list early) and NUL-free values.
+// local
+func startupParamsOkP(ps []struct{ Head string; Tail string }) bool {
+	if (ps == nil) {
+		return true
+	} else if ((alLen(alHead(alHead(ps))) == 0) ||
+		alTruthy(hasNul(alHead(alHead(ps)))) ||
+		alTruthy(hasNul(alTail(alHead(ps))))) {
+		return nil
+	} else {
+		return startupParamsOkP(alTail(ps))
+	}
+}
+
+// Encode a list of (key . val) startup parameter pairs as NUL-terminated C-strings.
+// local
+func encodeStartupParams(ps []struct{ Head string; Tail string }, acc []string) string {
+	if (ps == nil) {
+		return bytesConcat(reverse(acc))
+	} else {
+		kv := alHead(ps)
+		return encodeStartupParams(
+			alTail(ps),
+			alCons(bytesByte(0), alCons(alTail(kv), alCons(bytesByte(0), alCons(alHead(kv), acc)))),
+		)
+	}
+}
+
+// Encode a PostgreSQL v3.0 StartupMessage frame (int32 len + int32 version + params + NUL), failing
+// closed on an empty user, any NUL byte, an empty parameter key, or a frame above PG-MAX-STARTUP-LEN.
+func pgEncodeStartup(user string, database string, params []struct{ Head string; Tail string }) Result[string, string] {
+	base := alCons(alCons("user", user), func() any { if (alLen(database) > 0) { return alCons(alCons("database", database), params) }; return params }())
+	if (alLen(user) == 0) {
+		return err("protocol: empty Postgres user")
+	} else if (!alTruthy(startupParamsOkP(base))) {
+		return err("protocol: NUL byte or empty key in Postgres startup parameters")
+	} else {
+		pbytes := alCat(encodeStartupParams(base, nil), bytesByte(0))
+		total := alWrap((8 + alLen(pbytes)))
+		if (total > 10000) {
+			return err("limit: Postgres StartupMessage exceeds 10000 bytes")
+		} else {
+			return ok(bytesConcat([]any{encodeI32Be(total), encodeI32Be(196608), pbytes}))
+		}
+	}
+}
+
+// Encode a typed PostgreSQL message: tag(1) + int32(4 + len(body)) + body, failing closed when the
+// frame would exceed PG-MAX-MSG-LEN (so the 32-bit length can never wrap).
+// local
+func encodeTaggedMsg(tag int64, body string) Result[string, string] {
+	if (alLen(body) > 16777212) {
+		return err("limit: Postgres message body exceeds 16 MiB")
+	} else {
+		return ok(bytesConcat([]any{bytesByte(tag), encodeI32Be(alWrap((4 + alLen(body)))), body}))
+	}
+}
+
+// Encode a tagged message whose body is one NUL-terminated C-string, rejecting embedded NULs.
+// local
+func encodeCstrMsg(tag int64, s string, what string) Result[string, string] {
+	if alTruthy(hasNul(s)) {
+		return err(alCat("protocol: NUL byte in Postgres ", what))
+	} else {
+		return encodeTaggedMsg(tag, alCat(s, bytesByte(0)))
+	}
+}
+
+// Encode a PostgreSQL PasswordMessage ('p') with NUL-terminated secret.
+func pgEncodePassword(secret string) Result[string, string] {
+	return encodeCstrMsg(112, secret, "password")
+}
+
+// Encode a PostgreSQL simple Query ('Q') message with NUL-terminated SQL string.
+func pgEncodeQuery(sql string) Result[string, string] {
+	return encodeCstrMsg(81, sql, "simple-query SQL")
+}
+
+// Encode a PostgreSQL Terminate ('X') message.
+func pgEncodeTerminate() string {
+	return alCat(bytesByte(88), encodeI32Be(4))
+}
+
+// Encode a frontend CopyFail ('f') message refusing a server CopyIn/CopyBoth request.
+func pgEncodeCopyFail(reason string) Result[string, string] {
+	return encodeCstrMsg(102, reason, "CopyFail reason")
+}
+
+// Encode a backend AuthenticationOk ('R', code=0) message.
+func pgEncodeAuthOk() string {
+	return alCat(bytesByte(82), encodeI32Be(8), encodeI32Be(0))
+}
+
+// Encode a backend AuthenticationCleartextPassword ('R', code=3) message.
+func pgEncodeAuthCleartext() string {
+	return alCat(bytesByte(82), encodeI32Be(8), encodeI32Be(3))
+}
+
+// Encode a backend AuthenticationMD5Password ('R', code=5) message; salt must be exactly 4 bytes.
+func pgEncodeAuthMd5(salt string) Result[string, string] {
+	if (!(alLen(salt) == 4)) {
+		return err("protocol: AuthenticationMD5Password salt must be 4 bytes")
+	} else {
+		return encodeTaggedMsg(82, alCat(encodeI32Be(5), salt))
+	}
+}
+
+// Encode a backend ParameterStatus ('S') message, rejecting NULs in name or value.
+func pgEncodeParamStatus(name string, val string) Result[string, string] {
+	if (alTruthy(hasNul(name)) || alTruthy(hasNul(val))) {
+		return err("protocol: NUL byte in Postgres ParameterStatus")
+	} else {
+		return encodeTaggedMsg(83, bytesConcat([]any{name, bytesByte(0), val, bytesByte(0)}))
+	}
+}
+
+// Encode a backend BackendKeyData ('K') message; pid and secret must fit signed 32 bits.
+func pgEncodeBackendKey(pid int64, secret int64) Result[string, string] {
+	if (alTruthy(i32P(pid)) && alTruthy(i32P(secret))) {
+		return encodeTaggedMsg(75, alCat(encodeI32Be(pid), encodeI32Be(secret)))
+	} else {
+		return err("protocol: BackendKeyData pid/secret outside signed 32-bit range")
+	}
+}
+
+// Encode a backend ReadyForQuery ('Z') message; status must be 73 ('I'), 84 ('T'), or 69 ('E').
+func pgEncodeReady(status int64) Result[string, string] {
+	if ((status == 73) || (status == 84) || (status == 69)) {
+		return encodeTaggedMsg(90, bytesByte(status))
+	} else {
+		return err("protocol: ReadyForQuery status must be I, T, or E")
+	}
+}
+
+// Return t iff every column descriptor has a NUL-free name and in-range wire fields.
+// local
+func colDescsOkP(cols []PgColDesc) bool {
+	if (cols == nil) {
+		return true
+	} else {
+		c := alHead(cols)
+		if ((!alTruthy(hasNul(pgcoldescName(c)))) &&
+			alTruthy(u32P(pgcoldescTableOid(c))) &&
+			alTruthy(i16P(pgcoldescAttrNum(c))) &&
+			alTruthy(u32P(pgcoldescTypeOid(c))) &&
+			alTruthy(i16P(pgcoldescTypeSize(c))) &&
+			alTruthy(i32P(pgcoldescTypeMod(c))) &&
+			alTruthy(i16P(pgcoldescFmtCode(c)))) {
+			return colDescsOkP(alTail(cols))
+		} else {
+			panic("non-exhaustive")
+		}
+	}
+}
+
+// Encode all PgColDesc entries for a RowDescription body.
+// local
+func encodeColDescs(cols []PgColDesc, acc []string) string {
+	if (cols == nil) {
+		return bytesConcat(reverse(acc))
+	} else {
+		c := alHead(cols)
+		entry := bytesConcat(
+			[]any{
+				pgcoldescName(c),
+				bytesByte(0),
+				encodeI32Be(pgcoldescTableOid(c)),
+				encodeI16Be(pgcoldescAttrNum(c)),
+				encodeI32Be(pgcoldescTypeOid(c)),
+				encodeI16Be(pgcoldescTypeSize(c)),
+				encodeI32Be(pgcoldescTypeMod(c)),
+				encodeI16Be(pgcoldescFmtCode(c)),
+			},
+		)
+		return encodeColDescs(alTail(cols), alCons(entry, acc))
+	}
+}
+
+// Encode a backend RowDescription ('T') message with at most PG-MAX-COLS validated columns.
+func pgEncodeRowDesc(cols []PgColDesc) Result[string, string] {
+	if (alLen(cols) > 4096) {
+		return err("limit: RowDescription exceeds 4096 columns")
+	} else if (!alTruthy(colDescsOkP(cols))) {
+		return err("protocol: invalid RowDescription column descriptor")
+	} else {
+		return encodeTaggedMsg(84, alCat(encodeI16Be(alLen(cols)), encodeColDescs(cols, nil)))
+	}
+}
+
+// Encode all field values for a DataRow body (nil encodes as int32 -1 SQL NULL).
+// local
+func encodeRowFields(fields []*string, acc []string) string {
+	if (fields == nil) {
+		return bytesConcat(reverse(acc))
+	} else {
+		f := alHead(fields)
+		chunk := func() any { if (f == nil) { return encodeI32Be(-1) }; return alCat(encodeI32Be(alLen(f)), f) }()
+		return encodeRowFields(alTail(fields), alCons(chunk, acc))
+	}
+}
+
+// Encode a backend DataRow ('D') message with at most PG-MAX-COLS fields.
+func pgEncodeDataRow(fields []*string) Result[string, string] {
+	if (alLen(fields) > 4096) {
+		return err("limit: DataRow exceeds 4096 fields")
+	} else {
+		return encodeTaggedMsg(68, alCat(encodeI16Be(alLen(fields)), encodeRowFields(fields, nil)))
+	}
+}
+
+// Encode a backend CommandComplete ('C') message.
+func pgEncodeCmdComplete(tag string) Result[string, string] {
+	return encodeCstrMsg(67, tag, "CommandComplete tag")
+}
+
+// Return t iff every error field has a non-zero code byte and a NUL-free value.
+// local
+func errFieldsOkP(fields []struct{ Head int64; Tail string }) bool {
+	if (fields == nil) {
+		return true
+	} else if ((alHead(alHead(fields)) < 1) ||
+		(alHead(alHead(fields)) > 255) ||
+		alTruthy(hasNul(alTail(alHead(fields))))) {
+		return nil
+	} else {
+		return errFieldsOkP(alTail(fields))
+	}
+}
+
+// Encode error/notice field pairs followed by a terminating NUL byte.
+// local
+func encodeErrFields(fields []struct{ Head int64; Tail string }, acc []string) string {
+	if (fields == nil) {
+		return bytesConcat(reverse(alCons(bytesByte(0), acc)))
+	} else {
+		kv := alHead(fields)
+		return encodeErrFields(
+			alTail(fields),
+			alCons(bytesByte(0), alCons(alTail(kv), alCons(bytesByte(alHead(kv)), acc))),
+		)
+	}
+}
+
+// Encode a backend ErrorResponse ('E') message from (field-code . text) pairs.
+func pgEncodeError(fields []struct{ Head int64; Tail string }) Result[string, string] {
+	if alTruthy(errFieldsOkP(fields)) {
+		return encodeTaggedMsg(69, encodeErrFields(fields, nil))
+	} else {
+		return err("protocol: invalid ErrorResponse field code or NUL in text")
+	}
+}
+
+// Read a NUL-terminated C-string starting at pos within [pos, end), returning (Ok (cons str next-pos)).
+// local
+func readCstr(buf string, pos int64, end int64) Result[struct{ Head string; Tail int64 }, string] {
+	if (pos >= end) {
+		return err("protocol: missing NUL terminator in Postgres string")
+	} else {
+		nul := bytesFindByte(buf, pos, 0)
+		if ((nul < 0) || (nul >= end)) {
+			return err("protocol: unterminated C-string in Postgres message")
+		} else {
+			return ok(alCons(alSub(buf, pos, nul), alWrap((nul + 1))))
+		}
+	}
+}
+
+// Decode rem column descriptors from a RowDescription body that must end exactly at end.
+// local
+func decodeRowDescCols(buf string, pos int64, end int64, rem int64, acc []PgColDesc) Result[[]PgColDesc, string] {
+	if (rem == 0) {
+		if (pos == end) {
+			return ok(reverse(acc))
+		} else {
+			return err("protocol: trailing bytes in RowDescription")
+		}
+	} else {
+		_ = readCstr(buf, pos, end)
+		if false {
+			return err(e)
+		}
+		if false {
+			name := alHead(np)
+			p := alTail(np)
+			if (alWrap((p + 18)) > end) {
+				return err("protocol: truncated RowDescription column metadata")
+			} else {
+				col := makePgcoldesc(
+					name,
+					decodeU32Be(buf, p),
+					decodeI16Be(buf, alWrap((p + 4))),
+					decodeU32Be(buf, alWrap((p + 6))),
+					decodeI16Be(buf, alWrap((p + 10))),
+					decodeI32Be(buf, alWrap((p + 12))),
+					decodeI16Be(buf, alWrap((p + 16))),
+				)
+				return decodeRowDescCols(buf, alWrap((p + 18)), end, alWrap((rem - 1)), alCons(col, acc))
+			}
+		}
+		panic("non-exhaustive")
+	}
+}
+
+// Decode rem column values from a DataRow body that must end exactly at end.
+// local
+func decodeDataRowFields(buf string, pos int64, end int64, rem int64, acc []*string) Result[[]*string, string] {
+	if (rem == 0) {
+		if (pos == end) {
+			return ok(reverse(acc))
+		} else {
+			return err("protocol: trailing bytes in DataRow")
+		}
+	} else if (alWrap((pos + 4)) > end) {
+		return err("protocol: truncated DataRow column length")
+	} else {
+		flen := decodeI32Be(buf, pos)
+		vstart := alWrap((pos + 4))
+		if (flen == -1) {
+			return decodeDataRowFields(buf, vstart, end, alWrap((rem - 1)), alCons(nil, acc))
+		} else if (flen < -1) {
+			return err("protocol: invalid negative DataRow field length")
+		} else if (flen > alWrap((end - vstart))) {
+			return err("protocol: DataRow field length exceeds message body")
+		} else {
+			return decodeDataRowFields(
+				buf,
+				alWrap((vstart + flen)),
+				end,
+				alWrap((rem - 1)),
+				alCons(alSub(buf, vstart, alWrap((vstart + flen))), acc),
+			)
+		}
+	}
+}
+
+// Decode (code . text) pairs from an ErrorResponse or NoticeResponse body whose terminating NUL
+// must be its last byte.
+// local
+func decodeErrFields(buf string, pos int64, end int64, acc []struct{ Head int64; Tail string }) Result[[]struct{ Head int64; Tail string }, string] {
+	if (pos >= end) {
+		return err("protocol: ErrorResponse missing terminating NUL byte")
+	} else {
+		code := alAt(buf, pos)
+		if (code == 0) {
+			if (alWrap((pos + 1)) == end) {
+				return ok(reverse(acc))
+			} else {
+				return err("protocol: trailing bytes in ErrorResponse")
+			}
+		} else {
+			_ = readCstr(buf, alWrap((pos + 1)), end)
+			if false {
+				return err(e)
+			}
+			if false {
+				return decodeErrFields(buf, alTail(sp), end, alCons(alCons(code, alHead(sp)), acc))
+			}
+			panic("non-exhaustive")
+		}
+	}
+}
+
+// Decode a framed backend message body given its tag byte and body bounds [bstart, bend), requiring
+// every known message to consume its body exactly.
+// local
+func decodePgBody(tag int64, buf string, bstart int64, bend int64) Result[PgMsg, string] {
+	blen := alWrap((bend - bstart))
+	if (tag == 82) {
+		if (blen < 4) {
+			return err("protocol: truncated Authentication message")
+		} else {
+			code := decodeI32Be(buf, bstart)
+			if (code == 0) {
+				if (blen == 4) {
+					return ok(PgAuthOk{})
+				} else {
+					return err("protocol: AuthenticationOk must be 4 bytes")
+				}
+			} else if (code == 3) {
+				if (blen == 4) {
+					return ok(PgAuthCleartext{})
+				} else {
+					return err("protocol: AuthenticationCleartextPassword must be 4 bytes")
+				}
+			} else if (code == 5) {
+				if (!(blen == 8)) {
+					return err("protocol: AuthenticationMD5Password requires 4-byte salt")
+				} else {
+					return ok(PgAuthMD5{Salt: alSub(buf, alWrap((bstart + 4)), bend)})
+				}
+			} else {
+				return ok(PgAuthUnsupported{Code: code})
+			}
+		}
+	} else if (tag == 83) {
+		_ = readCstr(buf, bstart, bend)
+		if false {
+			return err(e)
+		}
+		if false {
+			_ = readCstr(buf, alTail(np), bend)
+			if false {
+				return err(e)
+			}
+			if false {
+				if (alTail(vp) == bend) {
+					return ok(PgParamStatus{Name: alHead(np), Val: alHead(vp)})
+				} else {
+					return err("protocol: trailing bytes in ParameterStatus")
+				}
+			}
+			panic("non-exhaustive")
+		}
+		panic("non-exhaustive")
+	} else if (tag == 75) {
+		if (!(blen == 8)) {
+			return err("protocol: BackendKeyData must be 8 bytes")
+		} else {
+			return ok(PgBackendKey{Pid: decodeI32Be(buf, bstart), Secret: decodeI32Be(buf, alWrap((bstart + 4)))})
+		}
+	} else if (tag == 90) {
+		if (!(blen == 1)) {
+			return err("protocol: ReadyForQuery must be 1 byte")
+		} else {
+			st := alAt(buf, bstart)
+			if ((st == 73) || (st == 84) || (st == 69)) {
+				return ok(PgReadyForQuery{Status: st})
+			} else {
+				return err("protocol: invalid ReadyForQuery transaction status")
+			}
+		}
+	} else if (tag == 84) {
+		if (blen < 2) {
+			return err("protocol: truncated RowDescription header")
+		} else {
+			ncols := decodeI16Be(buf, bstart)
+			if ((ncols < 0) || (ncols > 4096)) {
+				return err("limit: RowDescription column count out of bounds")
+			} else {
+				_ = decodeRowDescCols(buf, alWrap((bstart + 2)), bend, ncols, nil)
+				if false {
+					return err(e)
+				}
+				if false {
+					return ok(PgRowDesc{Cols: cols})
+				}
+				panic("non-exhaustive")
+			}
+		}
+	} else if (tag == 68) {
+		if (blen < 2) {
+			return err("protocol: truncated DataRow header")
+		} else {
+			ncols := decodeI16Be(buf, bstart)
+			if ((ncols < 0) || (ncols > 4096)) {
+				return err("limit: DataRow column count out of bounds")
+			} else {
+				_ = decodeDataRowFields(buf, alWrap((bstart + 2)), bend, ncols, nil)
+				if false {
+					return err(e)
+				}
+				if false {
+					return ok(PgDataRow{Fields: fs})
+				}
+				panic("non-exhaustive")
+			}
+		}
+	} else if (tag == 67) {
+		_ = readCstr(buf, bstart, bend)
+		if false {
+			return err(e)
+		}
+		if false {
+			if (alTail(tp) == bend) {
+				return ok(PgCmdComplete{Tag: alHead(tp)})
+			} else {
+				return err("protocol: trailing bytes in CommandComplete")
+			}
+		}
+		panic("non-exhaustive")
+	} else if (tag == 73) {
+		if (blen == 0) {
+			return ok(PgEmptyQuery{})
+		} else {
+			return err("protocol: EmptyQueryResponse must be empty")
+		}
+	} else if (tag == 69) {
+		_ = decodeErrFields(buf, bstart, bend, nil)
+		if false {
+			return err(e)
+		}
+		if false {
+			return ok(PgErrorResp{Fields: fs})
+		}
+		panic("non-exhaustive")
+	} else if (tag == 78) {
+		_ = decodeErrFields(buf, bstart, bend, nil)
+		if false {
+			return err(e)
+		}
+		if false {
+			return ok(PgNoticeResp{Fields: fs})
+		}
+		panic("non-exhaustive")
+	} else {
+		return ok(PgUnknown{Tag: tag, Body: alSub(buf, bstart, bend)})
+	}
+}
+
+// Decode one PostgreSQL backend wire frame starting at pos, enforcing the 16 MiB message bound.
+// Bounds are written as `pos > n - k` so an extreme pos can never wrap the 61-bit fixnum sum.
+func pgDecodeMsgAt(buf string, pos int64) Result[struct{ Head PgMsg; Tail int64 }, string] {
+	n := alLen(buf)
+	if (pos < 0) {
+		return err("protocol: negative decode offset")
+	} else if (pos > alWrap((n - 5))) {
+		return err("incomplete: awaiting 5-byte Postgres header")
+	} else {
+		tag := alAt(buf, pos)
+		mlen := decodeI32Be(buf, alWrap((pos + 1)))
+		if (mlen < 4) {
+			return err("limit: Postgres message length < 4")
+		} else if (mlen > 16777216) {
+			return err("limit: Postgres message length exceeds 16 MiB")
+		} else if (mlen > alWrap((n - alWrap((pos + 1))))) {
+			return err("incomplete: awaiting Postgres message payload")
+		} else {
+			bstart := alWrap((pos + 5))
+			bend := alWrap((alWrap((pos + 1)) + mlen))
+			_ = decodePgBody(tag, buf, bstart, bend)
+			if false {
+				return err(e)
+			}
+			if false {
+				return ok(alCons(msg, bend))
+			}
+			panic("non-exhaustive")
+		}
+	}
+}
+
+// Decode a single PostgreSQL backend wire message starting at offset 0.
+func pgDecodeMsg(buf string) Result[PgMsg, string] {
+	_ = pgDecodeMsgAt(buf, 0)
+	if false {
+		return err(e)
+	}
+	if false {
+		return ok(alHead(p))
+	}
+	panic("non-exhaustive")
+}
+
+// Find the first field value matching byte code in an ErrorResponse field list.
+// local
+func findErrField(fields []struct{ Head int64; Tail string }, code int64) *string {
+	if (fields == nil) {
+		return nil
+	} else {
+		kv := alHead(fields)
+		if (alHead(kv) == code) {
+			return alTail(kv)
+		} else {
+			return findErrField(alTail(fields), code)
+		}
+	}
+}
+
+// Format a PostgreSQL ErrorResponse field list into a human-readable diagnostic string.
+func pgErrorMessage(fields []struct{ Head int64; Tail string }) string {
+	sev := findErrField(fields, 83)
+	sqlstate := findErrField(fields, 67)
+	msg := findErrField(fields, 77)
+	return alCat(func() any { if (sev == nil) { return "ERROR" }; return sev }(), func() any { if (sqlstate == nil) { return "" }; return alCat(" [", sqlstate, "]") }(), ": ", func() any { if (msg == nil) { return "unknown Postgres error" }; return msg }())
+}
+
+// Fresh per-request correlation ref from the monotonic clock. Callers also drain stale replies
+// before each request, so a late reply to a timed-out request can never match a later one.
+// local
+// !caps: !io
+func freshRef() int64 {
+	return sysTimeNs()
+}
+
+// Return t iff err starts with "incomplete:" (indicating more socket bytes are needed).
+// local
+func errIncompleteP(err string) bool {
+	return stringEqAt(err, 0, "incomplete:")
+}
+
+// Monotonic deadline in nanoseconds timeout-ms from now.
+// local
+// !caps: !io
+func deadlineAfter(timeoutMs int64) int64 {
+	return alWrap((sysTimeNs() + alWrap((timeoutMs * 1000000))))
+}
+
+// Milliseconds left before deadline (rounded up), or 0 once it has passed.
+// local
+// !caps: !io
+func remainingMs(deadline int64) int64 {
+	left := alWrap((deadline - sysTimeNs()))
+	if (left <= 0) {
+		return 0
+	} else {
+		return alWrap((alWrap(alDiv(left, 1000000)) + 1))
+	}
+}
+
+// Write all bytes of data to fd before deadline.
+// local
+// !caps: !io
+func tcpWriteAll(fd int64, data string, deadline int64) bool {
+	tmo := remainingMs(deadline)
+	if (tmo <= 0) {
+		return nil
+	} else {
+		w := net.acrTcpWriteOpt(fd, data, tmo)
+		return ((!(w == nil)) && (w == alLen(data)))
+	}
+}
+
+// Encode a fallible frontend message and write it before deadline, returning nil on any failure.
+// local
+// !caps: !io
+func writeMsg(fd int64, msg Result[string, string], deadline int64) bool {
+	_ = msg
+	if false {
+		return nil
+	}
+	if false {
+		return tcpWriteAll(fd, wire, deadline)
+	}
+	panic("non-exhaustive")
+}
+
+// Join a newest-first chunk list into one buffer with a single copy.
+// local
+func joinChunks(chunks []string) string {
+	if (alTail(chunks) == nil) {
+		return alHead(chunks)
+	} else {
+		return bytesConcat(reverse(chunks))
+	}
+}
+
+// Total bytes buf must reach before its leading frame can decode: the 5-byte header, then the exact
+// frame size the header declares.
+// local
+func pgNeed(buf string) int64 {
+	n := alLen(buf)
+	if (n < 5) {
+		return 5
+	} else {
+		mlen := decodeI32Be(buf, 1)
+		if ((mlen < 4) || (mlen > 16777216)) {
+			return alWrap((n + 1))
+		} else {
+			return alWrap((1 + mlen))
+		}
+	}
+}
+
+// Accumulate socket chunks without re-copying until total reaches need, then join once and decode.
+// local
+// !caps: !io
+func pgFill(fd int64, chunks []string, total int64, need int64, deadline int64) Result[struct{ Head PgMsg; Tail struct{ Head string; Tail int64 } }, string] {
+	if (total >= need) {
+		return readOnePgMsg(fd, alCons(joinChunks(chunks), 0), deadline)
+	} else {
+		tmo := remainingMs(deadline)
+		if (tmo <= 0) {
+			return err("io: Postgres request deadline exceeded")
+		} else {
+			chunk := net.acrTcpReadOpt(fd, 65536, tmo)
+			if (chunk == nil) {
+				return err("io: TCP read timeout or error")
+			} else if (alLen(chunk) == 0) {
+				return err("io: unexpected EOF from Postgres server")
+			} else {
+				return pgFill(fd, alCons(chunk, chunks), alWrap((total + alLen(chunk))), need, deadline)
+			}
+		}
+	}
+}
+
+// Read one complete PostgreSQL backend message at cursor cur (buffer . offset). Buffered messages
+// decode in place without copying; otherwise the unread tail is compacted once and more is read.
+// local
+// !caps: !io
+func readOnePgMsg(fd int64, cur struct{ Head string; Tail int64 }, deadline int64) Result[struct{ Head PgMsg; Tail struct{ Head string; Tail int64 } }, string] {
+	buf := alHead(cur)
+	pos := alTail(cur)
+	_ = pgDecodeMsgAt(buf, pos)
+	if false {
+		return ok(alCons(alHead(p), alCons(buf, alTail(p))))
+	}
+	if false {
+		if alTruthy(errIncompleteP(e)) {
+			rest := func() any { if (pos == 0) { return buf }; return alSub(buf, pos, alLen(buf)) }()
+			return pgFill(fd, []any{rest}, alLen(rest), pgNeed(rest), deadline)
+		} else {
+			return err(e)
+		}
+	}
+	panic("non-exhaustive")
+}
+
+// Compact a cursor to its unread tail, copying at most once per request.
+// local
+func curRest(cur struct{ Head string; Tail int64 }) string {
+	buf := alHead(cur)
+	pos := alTail(cur)
+	if (pos == 0) {
+		return buf
+	} else if (pos >= alLen(buf)) {
+		return ""
+	} else {
+		return alSub(buf, pos, alLen(buf))
+	}
+}
+
+// Drive the PostgreSQL v3.0 startup and authentication loop until ReadyForQuery. auth-st is 0 before
+// any challenge, 1 after answering the single permitted challenge, and 2 after AuthenticationOk;
+// ReadyForQuery, ParameterStatus, and BackendKeyData are accepted only once authenticated, and the
+// loop fails closed after PG-MAX-STARTUP-MSGS messages.
+// local
+// !caps: !io
+func pgStartupLoop(fd int64, cur struct{ Head string; Tail int64 }, user string, password string, deadline int64, bpid int64, bsec int64, params []struct{ Head string; Tail string }, steps int64, authSt int64) Result[PgStartupState, string] {
+	__xar_m := func() any { if (steps >= 4096) { return err("limit: Postgres startup exceeded 4096 messages") }; return readOnePgMsg(fd, cur, deadline) }()
+	if false {
+		return err(e)
+	}
+	if false {
+		msg := alHead(p)
+		nbuf := alTail(p)
+		next := alWrap((steps + 1))
+		__xar_m_2 := msg
+		if _, ok := __xar_m_2.(PgAuthOk); ok {
+			if (authSt == 2) {
+				return err("protocol: duplicate AuthenticationOk")
+			} else {
+				return pgStartupLoop(fd, nbuf, user, password, deadline, bpid, bsec, params, next, 2)
+			}
+		}
+		if _, ok := __xar_m_2.(PgAuthCleartext); ok {
+			if (!(authSt == 0)) {
+				return err("auth: repeated or post-authentication challenge rejected")
+			} else if (!(alTruthy(writeMsg(fd, pgEncodePassword(password), deadline)))) {
+				return err("io: failed sending cleartext PasswordMessage")
+			} else {
+				return pgStartupLoop(fd, nbuf, user, password, deadline, bpid, bsec, params, next, 1)
+			}
+		}
+		if __xar_v, ok := __xar_m_2.(PgAuthMD5); ok {
+			salt := __xar_v.Salt
+			_ = salt
+			if (!(authSt == 0)) {
+				return err("auth: repeated or post-authentication challenge rejected")
+			} else if (!(alTruthy(writeMsg(fd, pgEncodePassword(pgMd5Password(user, password, salt)), deadline)))) {
+				return err("io: failed sending MD5 PasswordMessage")
+			} else {
+				return pgStartupLoop(fd, nbuf, user, password, deadline, bpid, bsec, params, next, 1)
+			}
+		}
+		if __xar_v, ok := __xar_m_2.(PgAuthUnsupported); ok {
+			code := __xar_v.Code
+			_ = code
+			return err(alCat("auth: unsupported Postgres auth method ", alStr(code)))
+		}
+		if __xar_v, ok := __xar_m_2.(PgParamStatus); ok {
+			k := __xar_v.Name
+			_ = k
+			v := __xar_v.Val
+			_ = v
+			if (authSt == 2) {
+				return pgStartupLoop(
+					fd,
+					nbuf,
+					user,
+					password,
+					deadline,
+					bpid,
+					bsec,
+					alCons(alCons(k, v), params),
+					next,
+					authSt,
+				)
+			} else {
+				return err("protocol: ParameterStatus before AuthenticationOk")
+			}
+		}
+		if __xar_v, ok := __xar_m_2.(PgBackendKey); ok {
+			pid := __xar_v.Pid
+			_ = pid
+			sec := __xar_v.Secret
+			_ = sec
+			if (authSt == 2) {
+				return pgStartupLoop(fd, nbuf, user, password, deadline, pid, sec, params, next, authSt)
+			} else {
+				return err("protocol: BackendKeyData before AuthenticationOk")
+			}
+		}
+		if __xar_v, ok := __xar_m_2.(PgErrorResp); ok {
+			fs := __xar_v.Fields
+			_ = fs
+			return err(pgErrorMessage(fs))
+		}
+		if _, ok := __xar_m_2.(PgReadyForQuery); ok {
+			if (authSt == 2) {
+				return ok(makePgstartupstate(bpid, bsec, reverse(params), curRest(nbuf)))
+			} else {
+				return err("auth: ReadyForQuery before AuthenticationOk")
+			}
+		}
+		return pgStartupLoop(fd, nbuf, user, password, deadline, bpid, bsec, params, next, authSt)
+	}
+	panic("non-exhaustive")
+}
+
+// Sum the payload bytes of one DataRow (SQL NULL counts as 0) plus 16 bytes per-field overhead.
+// local
+func rowBytes(fs []*string, acc int64) int64 {
+	if (fs == nil) {
+		return acc
+	} else {
+		f := alHead(fs)
+		return rowBytes(
+			alTail(fs),
+			alWrap((acc + alWrap((16 + func() any { if (f == nil) { return 0 }; return alLen(f) }())))),
+		)
+	}
+}
+
+// Collect RowDescription, DataRow*, CommandComplete, and ErrorResponse until ReadyForQuery.
+// Rows of a multi-statement query are concatenated (cols and tag come from the last statement).
+// Results are bounded by PG-MAX-ROWS rows, PG-MAX-RESULT-BYTES payload bytes, and PG-MAX-QUERY-MSGS
+// other messages. One CopyIn/CopyBoth request is refused with CopyFail; CopyOut (COPY TO STDOUT),
+// stray CopyData/CopyDone, or a repeated CopyIn fail closed. If the server closes the socket after an
+// ErrorResponse (e.g. FATAL), that diagnostic is kept in the returned error.
+// local
+// !caps: !io
+func pgQueryLoop(fd int64, cur struct{ Head string; Tail int64 }, deadline int64, cols []PgColDesc, rows [][]*string, nrows int64, nbytes int64, tag string, errMsg *string, steps int64, copyFailed bool) Result[struct{ Head Result[PgQueryResult, string]; Tail struct{ Head string; Tail int64 } }, string] {
+	__xar_m := func() any { if (steps >= 65536) { return err("limit: Postgres query exceeded 65536 non-DataRow messages") }; return readOnePgMsg(fd, cur, deadline) }()
+	if false {
+		if (errMsg == nil) {
+			return err(e)
+		} else {
+			return err(alCat(errMsg, " (connection lost: ", e, ")"))
+		}
+	}
+	if false {
+		msg := alHead(p)
+		nbuf := alTail(p)
+		next := alWrap((steps + 1))
+		__xar_m_2 := msg
+		if __xar_v, ok := __xar_m_2.(PgRowDesc); ok {
+			cs := __xar_v.Cols
+			_ = cs
+			return pgQueryLoop(fd, nbuf, deadline, cs, rows, nrows, nbytes, tag, errMsg, next, copyFailed)
+		}
+		if __xar_v, ok := __xar_m_2.(PgDataRow); ok {
+			fs := __xar_v.Fields
+			_ = fs
+			nb := rowBytes(fs, nbytes)
+			if (nrows >= 100000) {
+				return err("limit: Postgres query result exceeded 100000 rows")
+			} else if (nb > 67108864) {
+				return err("limit: Postgres query result exceeded 64 MiB")
+			} else {
+				return pgQueryLoop(
+					fd,
+					nbuf,
+					deadline,
+					cols,
+					alCons(fs, rows),
+					alWrap((nrows + 1)),
+					nb,
+					tag,
+					errMsg,
+					steps,
+					copyFailed,
+				)
+			}
+		}
+		if __xar_v, ok := __xar_m_2.(PgCmdComplete); ok {
+			ctag := __xar_v.Tag
+			_ = ctag
+			return pgQueryLoop(fd, nbuf, deadline, cols, rows, nrows, nbytes, ctag, errMsg, next, copyFailed)
+		}
+		if _, ok := __xar_m_2.(PgEmptyQuery); ok {
+			return pgQueryLoop(fd, nbuf, deadline, cols, rows, nrows, nbytes, "", errMsg, next, copyFailed)
+		}
+		if __xar_v, ok := __xar_m_2.(PgErrorResp); ok {
+			fs := __xar_v.Fields
+			_ = fs
+			return pgQueryLoop(
+				fd,
+				nbuf,
+				deadline,
+				cols,
+				rows,
+				nrows,
+				nbytes,
+				tag,
+				pgErrorMessage(fs),
+				next,
+				copyFailed,
+			)
+		}
+		if _, ok := __xar_m_2.(PgReadyForQuery); ok {
+			if (!(errMsg == nil)) {
+				return ok(alCons(err(errMsg), nbuf))
+			} else {
+				return ok(alCons(ok(makePgqueryresult(cols, reverse(rows), tag)), nbuf))
+			}
+		}
+		if __xar_v, ok := __xar_m_2.(PgUnknown); ok {
+			utag := __xar_v.Tag
+			_ = utag
+			if ((utag == 71) || (utag == 87)) {
+				if alTruthy(copyFailed) {
+					return err("protocol: repeated CopyInResponse after CopyFail")
+				} else if alTruthy(writeMsg(fd, pgEncodeCopyFail("COPY is not supported by acr_pg"), deadline)) {
+					return pgQueryLoop(fd, nbuf, deadline, cols, rows, nrows, nbytes, tag, errMsg, next, true)
+				} else {
+					return err("io: failed sending CopyFail")
+				}
+			} else if (utag == 72) {
+				return err("protocol: COPY TO STDOUT (CopyOutResponse) is not supported by acr_pg")
+			} else if ((utag == 100) || (utag == 99)) {
+				return err("protocol: unexpected CopyData/CopyDone outside COPY")
+			} else {
+				return pgQueryLoop(fd, nbuf, deadline, cols, rows, nrows, nbytes, tag, errMsg, next, copyFailed)
+			}
+		}
+		return pgQueryLoop(fd, nbuf, deadline, cols, rows, nrows, nbytes, tag, errMsg, next, copyFailed)
+	}
+	panic("non-exhaustive")
+}
+
+// Tail-recursive Wave-T9A connection actor serializing PostgreSQL queries and socket lifetime.
+// Each query runs against one monotonic deadline of timeout-ms covering its write and all reads.
+// local
+// !caps: (!io !actors)
+func pgConnLoop(fd int64, buf string, timeoutMs int64, closed bool) AlSym {
+	__xar_msg := alRecv() // recv-match
+	if __xar_v, ok := __xar_msg.(PgReqQuery); ok {
+		reply := __xar_v.Reply
+		_ = reply
+		ref := __xar_v.Ref
+		_ = ref
+		sql := __xar_v.Sql
+		_ = sql
+		deadline := deadlineAfter(timeoutMs)
+		wire := pgEncodeQuery(sql)
+		if alTruthy(closed) {
+			send(reply, PgQueryReply{Ref: ref, Res: err("io: Postgres connection closed")})
+			return pgConnLoop(fd, buf, timeoutMs, true)
+		} else if alTruthy(isErrP(wire)) {
+			send(reply, PgQueryReply{Ref: ref, Res: err("protocol: NUL byte in Postgres simple-query SQL")})
+			return pgConnLoop(fd, buf, timeoutMs, nil)
+		} else if (!(alTruthy(writeMsg(fd, wire, deadline)))) {
+			net.acrTcpClose(fd)
+			send(reply, PgQueryReply{Ref: ref, Res: err("io: failed writing Query message")})
+			return pgConnLoop(fd, "", timeoutMs, true)
+		} else {
+			_ = pgQueryLoop(fd, alCons(buf, 0), deadline, nil, nil, 0, 0, "", nil, 0, nil)
+			if false {
+				send(reply, PgQueryReply{Ref: ref, Res: alHead(p)})
+				return pgConnLoop(fd, curRest(alTail(p)), timeoutMs, nil)
+			}
+			if false {
+				net.acrTcpClose(fd)
+				send(reply, PgQueryReply{Ref: ref, Res: err(e)})
+				return pgConnLoop(fd, "", timeoutMs, true)
+			}
+			panic("non-exhaustive")
+		}
+	}
+	if __xar_v, ok := __xar_msg.(PgReqClose); ok {
+		reply := __xar_v.Reply
+		_ = reply
+		ref := __xar_v.Ref
+		_ = ref
+		if (!alTruthy(closed)) {
+			tcpWriteAll(fd, pgEncodeTerminate(), deadlineAfter(timeoutMs))
+			net.acrTcpClose(fd)
+		}
+		send(reply, PgCloseReply{Ref: ref, Ok: true})
+		return alSym("closed")
+	}
+	panic("non-exhaustive")
+}
+
+// Return t iff res is an Err.
+// local
+func isErrP(res Result[string, string]) bool {
+	_ = res
+	if false {
+		return true
+	}
+	if false {
+		return nil
+	}
+	panic("non-exhaustive")
+}
+
+// Connect to a PostgreSQL v3.0 server, complete authentication, and spawn a connection actor.
+// timeout-ms (1..PG-MAX-TIMEOUT-MS) bounds the whole handshake and later each query end to end.
+// !caps: (!io !actors)
+func pgConnect(host string, port int64, user string, password string, database string, timeoutMs int64) Result[PgConn, string] {
+	startup := pgEncodeStartup(user, database, nil)
+	if ((timeoutMs < 1) || (timeoutMs > 3600000)) {
+		return err("io: Postgres timeout-ms must be in 1..3600000")
+	} else if alTruthy(hasNul(password)) {
+		return err("protocol: NUL byte in Postgres password")
+	} else if alTruthy(isErrP(startup)) {
+		_ = startup
+		if false {
+			return err(e)
+		}
+		if false {
+			return err("protocol: invalid StartupMessage")
+		}
+		panic("non-exhaustive")
+	} else {
+		deadline := deadlineAfter(timeoutMs)
+		fd := net.acrTcpConnectOpt(host, port, timeoutMs)
+		if (fd == nil) {
+			return err("io: failed to connect to Postgres server")
+		} else if (!(alTruthy(writeMsg(fd, startup, deadline)))) {
+			net.acrTcpClose(fd)
+			return err("io: failed sending Postgres StartupMessage")
+		} else {
+			_ = pgStartupLoop(fd, alCons("", 0), user, password, deadline, 0, 0, nil, 0, 0)
+			if false {
+				net.acrTcpClose(fd)
+				return err(e)
+			}
+			if false {
+				actor := spawn(
+					func() any {
+						return pgConnLoop(fd, pgstartupstateBuf(st), timeoutMs, nil)
+					},
+					nil,
+				)
+				return ok(
+					makePgconn(
+						actor,
+						pgstartupstatePid(st),
+						pgstartupstateSecret(st),
+						pgstartupstateParams(st),
+						timeoutMs,
+					),
+				)
+			}
+			panic("non-exhaustive")
+		}
+	}
+}
+
+// Caller-side reply wait: the actor's own request deadline plus queueing and scheduling slack.
+// local
+func replyWaitMs(conn PgConn) int64 {
+	return alWrap((alWrap((2 * pgconnTimeoutMs(conn))) + 1000))
+}
+
+// Discard stale connection replies left by earlier timed-out requests of this (synchronous) caller.
+// local
+// !caps: !actors
+func drainPgReplies() bool {
+	got := func() any {
+		__xar_msg := alRecvTimeout(0) // recv-match
+		if __xar_msg == nil {
+			return nil
+		} else {
+			__xar_m := alAt(__xar_msg, 1)
+			if _, ok := __xar_m.(PgQueryReply); ok {
+				return true
+			}
+			if _, ok := __xar_m.(PgCloseReply); ok {
+				return true
+			}
+			return nil
+		}
+	}()
+	if alTruthy(got) {
+		return drainPgReplies()
+	} else {
+		return true
+	}
+}
+
+// Execute a simple SQL query on conn and return (Ok PgQueryResult) or (Err message).
+// !caps: (!io !actors)
+func pgQuery(conn PgConn, sql string) Result[PgQueryResult, string] {
+	if alTruthy(hasNul(sql)) {
+		return err("protocol: NUL byte in Postgres simple-query SQL")
+	} else {
+		drainPgReplies()
+		actor := pgconnActor(conn)
+		ref := freshRef()
+		wait := replyWaitMs(conn)
+		send(actor, PgReqQuery{Reply: self(), Ref: ref, Sql: sql})
+		__xar_msg := alRecvTimeout(wait) // recv-match
+		if __xar_msg == nil {
+			return err("io: pg-query actor reply timeout")
+		} else {
+			__xar_m := alAt(__xar_msg, 1)
+			if __xar_v, ok := __xar_m.(PgQueryReply); ok {
+				r := __xar_v.Ref
+				_ = r
+				res := __xar_v.Res
+				_ = res
+				if (r == ref) {
+					return res
+				}
+			}
+			panic("non-exhaustive")
+		}
+	}
+}
+
+// Send PostgreSQL Terminate ('X'), close the TCP socket, and stop the connection actor.
+// !caps: (!io !actors)
+func pgClose(conn PgConn) bool {
+	drainPgReplies()
+	actor := pgconnActor(conn)
+	ref := freshRef()
+	wait := replyWaitMs(conn)
+	send(actor, PgReqClose{Reply: self(), Ref: ref})
+	__xar_msg := alRecvTimeout(wait) // recv-match
+	if __xar_msg == nil {
+		return nil
+	} else {
+		__xar_m := alAt(__xar_msg, 1)
+		if __xar_v, ok := __xar_m.(PgCloseReply); ok {
+			r := __xar_v.Ref
+			_ = r
+			ok := __xar_v.Ok
+			_ = ok
+			if (r == ref) {
+				return ok
+			}
+		}
+		panic("non-exhaustive")
+	}
+}
+
