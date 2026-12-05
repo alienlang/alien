@@ -10940,44 +10940,68 @@ xa_air_l_reg_dsts_vt(Dsts, Op, Facts, BlkId, Idx, Valtbl, ValordRev, Vid) ->
             )
     end.
 
-%% Index destinations in AIR instruction order, reading the fixed record spine once per nonempty destination list.
+%% Iterate over a block's instruction vector to populate `valtbl` and `valord`, inlining the common 0-dst and
+%% 1-dst cases directly without tuple allocation and walking the air-inst spine once for dsts, op and facts.
 xa_air_l_reg_insts_vt(Insts, I, N, BlkId, Valtbl, ValordRev, Vid) ->
     case (I >= N) of
         true -> [Valtbl, ValordRev, Vid];
         false ->
-            Fields = al_cdr(al_at(Insts, I)),
-            Dsts = al_car(Fields),
+            Ins = al_at(Insts, I),
+            Ia = case (is_list(Ins) andalso Ins =/= []) of
+                true -> al_cdr(Ins);
+                false -> nil
+            end,
+            Dsts = case (is_list(Ia) andalso Ia =/= []) of
+                true -> al_car(Ia);
+                false -> nil
+            end,
             case (Dsts =:= nil orelse Dsts =:= []) of
                 true -> xa_air_l_reg_insts_vt(Insts, al_wrap((I + 1)), N, BlkId, Valtbl, ValordRev, Vid);
-                false ->
-                    Tail = al_cdr(Fields),
-                    Op = al_car(Tail),
-                    Facts = al_car(al_cdr(al_cdr(Tail))),
-                    case al_null(al_cdr(Dsts)) of
-                        true ->
-                            D = al_car(Dsts),
-                            Dname = al_car(D),
-                            xa_air_l_reg_insts_vt(
-                                Insts,
-                                al_wrap((I + 1)),
-                                N,
-                                BlkId,
-                                al_put(Valtbl, Dname, [Vid, al_car(al_cdr(D)), Facts, BlkId, I, Op]),
-                                al_cons(Dname, ValordRev),
-                                al_wrap((Vid + 1))
-                            );
-                        false ->
-                            St = xa_air_l_reg_dsts_vt(Dsts, Op, Facts, BlkId, I, Valtbl, ValordRev, Vid),
-                            xa_air_l_reg_insts_vt(
-                                Insts,
-                                al_wrap((I + 1)),
-                                N,
-                                BlkId,
-                                al_car(St),
-                                al_car(al_cdr(St)),
-                                al_nth(2, St)
-                            )
-                    end
+                false -> Ib = case (is_list(Ia) andalso Ia =/= []) of
+                    true -> al_cdr(Ia);
+                    false -> nil
+                end,
+                Op = case (is_list(Ib) andalso Ib =/= []) of
+                    true -> al_car(Ib);
+                    false -> nil
+                end,
+                Ic = case (is_list(Ib) andalso Ib =/= []) of
+                    true -> al_cdr(Ib);
+                    false -> nil
+                end,
+                Id = case (is_list(Ic) andalso Ic =/= []) of
+                    true -> al_cdr(Ic);
+                    false -> nil
+                end,
+                Facts = case (is_list(Id) andalso Id =/= []) of
+                    true -> al_car(Id);
+                    false -> nil
+                end,
+                case al_null(al_cdr(Dsts)) of
+                    true ->
+                        D = al_car(Dsts),
+                        Dname = al_car(D),
+                        xa_air_l_reg_insts_vt(
+                            Insts,
+                            al_wrap((I + 1)),
+                            N,
+                            BlkId,
+                            al_put(Valtbl, Dname, [Vid, al_car(al_cdr(D)), Facts, BlkId, I, Op]),
+                            al_cons(Dname, ValordRev),
+                            al_wrap((Vid + 1))
+                        );
+                    false ->
+                        St = xa_air_l_reg_dsts_vt(Dsts, Op, Facts, BlkId, I, Valtbl, ValordRev, Vid),
+                        xa_air_l_reg_insts_vt(
+                            Insts,
+                            al_wrap((I + 1)),
+                            N,
+                            BlkId,
+                            al_nth(0, St),
+                            al_nth(1, St),
+                            al_nth(2, St)
+                        )
+                end
             end
     end.
 
@@ -10988,11 +11012,41 @@ xa_air_l_build_blks_loop(RawBlks, BlkId, Loophdr, SelfTgt, BlkAcc, Valtbl, Valor
         true -> [lists:reverse(BlkAcc), Valtbl, lists:reverse(ValordRev), Blkidx];
         false ->
             Rb = al_car(RawBlks),
-            Bname = al_nth(0, Rb),
-            Bparams = al_nth(1, Rb),
-            InstsVec = xa_air_list_to_vec(al_nth(2, Rb)),
-            Term = al_nth(3, Rb),
-            Battrs0 = al_car(al_cdr(al_cdr(al_cdr(al_cdr(Rb))))),
+            R1 = case (is_list(Rb) andalso Rb =/= []) of
+                true -> al_cdr(Rb);
+                false -> nil
+            end,
+            R2 = case (is_list(R1) andalso R1 =/= []) of
+                true -> al_cdr(R1);
+                false -> nil
+            end,
+            R3 = case (is_list(R2) andalso R2 =/= []) of
+                true -> al_cdr(R2);
+                false -> nil
+            end,
+            R4 = case (is_list(R3) andalso R3 =/= []) of
+                true -> al_cdr(R3);
+                false -> nil
+            end,
+            Bname = case (is_list(Rb) andalso Rb =/= []) of
+                true -> al_car(Rb);
+                false -> nil
+            end,
+            Bparams = case (is_list(R1) andalso R1 =/= []) of
+                true -> al_car(R1);
+                false -> nil
+            end,
+            InstsVec = xa_air_list_to_vec(
+                case (is_list(R2) andalso R2 =/= []) of
+                    true -> al_car(R2);
+                    false -> nil
+                end
+            ),
+            Term = case (is_list(R3) andalso R3 =/= []) of
+                true -> al_car(R3);
+                false -> nil
+            end,
+            Battrs0 = al_car(R4),
             Battrs = case (al_truthy(Loophdr) andalso (Bname =:= SelfTgt)) of
                 true -> al_cons("loop-header", Battrs0);
                 false -> Battrs0
