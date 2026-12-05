@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 170 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 172 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -145,13 +145,17 @@ def xar_lit_false(lang):
         return "false"
 
 # Integer literal: exact in every target.  In JS/TS every Alien integer is a BigInt (`123n`) so arithmetic
-# never silently loses precision; beyond i64 (Rust) it is rendered as a bigint(...) call.
+# never silently loses precision; in Rust a literal beyond i64 is an `i128` literal and one beyond i128 is a
+# `compile_error!`, so a too-wide literal never compiles to a wrong value.
 def xar_render_int_lit(q, lang):
     if al_truthy(xar_str_eq2(lang, "js", "ts")):
         return (str(q) + "n")
     elif al_equal(lang, "rust"):
-        if ((q > 9223372036854775807) or (q < -9223372036854775808)):
-            return ("bigint(\"" + str(q) + "\")")
+        if ((q > 170141183460469231731687303715884105727) or
+            (q < -170141183460469231731687303715884105728)):
+            return ("compile_error!(\"Alien integer literal " + str(q) + " exceeds the Rust view's i128 range\")")
+        elif ((q > 9223372036854775807) or (q < -9223372036854775808)):
+            return (str(q) + "i128")
         else:
             return str(q)
     else:
@@ -179,9 +183,12 @@ def xar_static_bool_p(expr, env):
             return xar_bool_head_p(hn)
 
 # Wrap a rendered expression in `al_truthy(...)` to enforce Alien truthiness (only `nil` is false;
-# `0`, `""`, `[]` are truthy).
+# `0`, `""`, `[]` are truthy). Rust takes it by reference so the operand stays usable afterwards.
 def xar_truthy_call(s, lang):
-    return ("al_truthy(" + s + ")")
+    if al_equal(lang, "rust"):
+        return ("al_truthy(&(" + s + "))")
+    else:
+        return ("al_truthy(" + s + ")")
 
 # Negate a rendered boolean condition using Python `not` or JS/TS/Rust `!`.
 def xar_not_str(s, lang):
@@ -571,8 +578,8 @@ def xar_prelude_js(used, ts):
         else ""
     ))
 
-# Emit Rust semantics comments and `al_div`/`al_mod`/`al_wrap` helpers for any `al_*` calls present
-# in the view.
+# Emit Rust semantics comments, the `AlienTruthy` truthiness rule behind `al_truthy`/`al_or`, and the
+# `al_div`/`al_mod`/`al_wrap` helpers for any `al_*` calls present in the view.
 def xar_prelude_rust(used):
     return ((
         ("// al_truthy(v): false only for nil (0, \"\", empty vec are true); al_or(a, f): first non-nil\n" + "// al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end\n" + "// al_vec_ref(v, i): negative i counts from the end, out of range is an error\n" + "// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default\n")
@@ -585,6 +592,14 @@ def xar_prelude_rust(used):
             ("al_map_get_or" in used) or
             ("al_vec_get_or" in used) or
             ("al_list_head_or" in used))
+        else ""
+    ) + (
+        ("pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value\n" + "impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }\n" + "impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None\n" + "impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien\n" + "impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }\n" + "macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }\n" + "alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);\n" + "fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }\n")
+        if ("al_truthy" in used)
+        else ""
+    ) + (
+        "fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand\n"
+        if ("al_or" in used)
         else ""
     ) + (
         "fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored\n"
@@ -1526,71 +1541,10 @@ def xar_py_float_vals(args, vals, acc):
 def xar_pjtr_m_call_list(fn: str, args, env, stbl, lang) -> str:
     return (fn + "(" + string_join(xar_render_expr_list(args, env, stbl, lang, None), ", ") + ")")
 
-# Dispatch any symbol-headed S-expression through local shadowing, builtins, typed arrays, compound
-# forms, ADT constructors, or user calls.
-def xar_render_builtin_expr(expr, env, stbl, lang):
-    hd = head(expr)
-    args = tail(expr)
-    hn = str(hd)
-    n = xar_proper_list_len(args)
-    if ((not al_truthy(xar_special_head_p(hn))) and (not (xar_env_rmap(env).get(hn) is None))):
-        vals0 = xar_render_expr_list(args, env, stbl, lang, None)
-        vals = (
-            xar_rust_pack_args(vals0, xar_varfn_call_k(hn, env, stbl, lang))
-            if al_equal(lang, "rust")
-            else vals0
-        )
-        fn = xar_env_lookup_in_opt(hn, env, stbl, lang, None)
-        return (fn + "(" + string_join(vals, ", ") + ")")
-    elif al_equal(hn, "quote"):
-        if pairp(args):
-            return xar_render_quote(head(args), lang)
-        else:
-            return xar_lit_nil(lang)
-    elif al_equal(hn, "quasiquote"):
-        if pairp(args):
-            return xar_render_qq(head(args), env, stbl, lang, 1)
-        else:
-            return xar_lit_nil(lang)
-    elif (al_equal(hn, "unquote") and al_num_eq(n, 1)):
-        return ("unquote(" + xar_render_expr(head(args), env, stbl, lang) + ")")
-    elif (al_equal(hn, "unquote-splicing") and al_num_eq(n, 1)):
-        return ("unquote_splicing(" + xar_render_expr(head(args), env, stbl, lang) + ")")
-    elif al_equal(hn, "->>"):
-        return xar_render_expr(xar_desugar_thread(args, env), env, stbl, lang)
-    elif al_equal(hn, "__xa_vec_lit"):
-        inner = string_join(xar_render_expr_list(args, env, stbl, lang, None), ", ")
-        if al_equal(lang, "rust"):
-            return ("vec![" + inner + "]")
-        else:
-            return ("[" + inner + "]")
-    elif al_truthy(xar_str_eq2(hn, "and", "or")):
-        return xar_render_andor(hn, args, env, stbl, lang)
-    elif (al_equal(hn, "eq") and al_num_eq(n, 2)):
-        return xar_pjtr_m_call_list("al_eq", args, env, stbl, lang)
-    elif (al_equal(hn, "equal") and
-        al_num_eq(n, 2) and
-        (al_equal(lang, "py") or al_truthy(xar_str_eq2(lang, "js", "ts")))):
-        return xar_pjtr_m_call_list("al_equal", args, env, stbl, lang)
-    elif (al_equal(hn, "f64/") and al_equal(lang, "py") and (n >= 2)):
-        vals = xar_py_float_vals(args, xar_render_expr_list(args, env, stbl, lang, None), None)
-        return xar_render_helper_fold("al_div", tail(vals), head(vals))
-    elif (al_equal(hn, "/") and (n >= 2)):
-        vals = xar_render_expr_list(args, env, stbl, lang, None)
-        return xar_render_helper_fold("al_div", tail(vals), head(vals))
-    elif (al_equal(hn, "fx/") and (n >= 2) and (not al_equal(lang, "py"))):
-        vals = xar_render_expr_list(args, env, stbl, lang, None)
-        return xar_fx_wrap(xar_render_helper_fold("al_div", tail(vals), head(vals)))
-    elif (al_truthy(xar_str_eq2(hn, "mod", "fxmod")) and (n >= 2) and (not al_equal(lang, "py"))):
-        vals = xar_render_expr_list(args, env, stbl, lang, None)
-        return xar_render_helper_fold("al_mod", tail(vals), head(vals))
-    elif al_truthy(xar_raw_bool_call_p(hn, n)):
-        return xar_wrap_al_bool(xar_render_raw_bool_call(hn, args, n, env, stbl, lang), lang)
-    elif al_truthy(xar_infix_op(hn, lang)):
-        return xar_render_infix(hn, args, env, stbl, lang)
-    elif (al_equal(hn, "if") and (n >= 2)):
-        return xar_fmt_cond_expr(xar_render_cond(head(args), env, stbl, lang), xar_render_expr(head(tail(args)), env, stbl, lang), (xar_render_expr(head(tail(tail(args))), env, stbl, lang) if (n >= 3) else xar_lit_nil(lang)), lang)
-    elif (al_truthy(xar_pjtr_m_str_in(hn, "vec-ref", "at", "i64-vec-ref", "f64-vec-ref", "f32-vec-ref", "i32-vec-ref", "u8-vec-ref")) and
+# Render typed arrays, indexing, maps and scalar conversions for the shared targets.
+# local
+def xar_render_primitive_call(expr, hd, hn: str, args, n: int, env, stbl, lang: str) -> str:
+    if (al_truthy(xar_pjtr_m_str_in(hn, "vec-ref", "at", "i64-vec-ref", "f64-vec-ref", "f32-vec-ref", "i32-vec-ref", "u8-vec-ref")) and
         al_num_eq(n, 2)):
         v0 = xar_render_expr(head(args), env, stbl, lang)
         i = xar_render_expr(head(tail(args)), env, stbl, lang)
@@ -1697,7 +1651,13 @@ def xar_render_builtin_expr(expr, env, stbl, lang):
             return ("(" + xar_wrap_recv(x) + " as i64)")
         else:
             return ("al_int(" + x + ")")
-    elif (al_equal(hn, "car") and al_num_eq(n, 1)):
+    else:
+        return xar_render_compound_call(expr, hd, hn, args, n, env, stbl, lang)
+
+# Render compound and constructor calls before falling back to the scoped function.
+# local
+def xar_render_compound_call(expr, hd, hn: str, args, n: int, env, stbl, lang: str) -> str:
+    if (al_equal(hn, "car") and al_num_eq(n, 1)):
         return ("head(" + xar_render_expr(head(args), env, stbl, lang) + ")")
     elif (al_equal(hn, "cdr") and al_num_eq(n, 1)):
         return ("tail(" + xar_render_expr(head(args), env, stbl, lang) + ")")
@@ -1794,6 +1754,72 @@ def xar_render_builtin_expr(expr, env, stbl, lang):
                     (xar_trait_owns_method_p(tl, mlow, stbl) if (not (tl is None)) else None)
             )(*(xar_method_trait_in(raw_hd, env, stbl))))) else vals1))
         return xar_fmt_delim((fn + "("), ")", vals, xar_lang_unit(lang), None, 100)
+
+# Resolve local call shadowing, syntax and operators before dispatching other shared-backend calls.
+def xar_render_builtin_expr(expr, env, stbl, lang):
+    hd = head(expr)
+    args = tail(expr)
+    hn = str(hd)
+    n = xar_proper_list_len(args)
+    if ((not al_truthy(xar_special_head_p(hn))) and (not (xar_env_rmap(env).get(hn) is None))):
+        vals0 = xar_render_expr_list(args, env, stbl, lang, None)
+        vals = (
+            xar_rust_pack_args(vals0, xar_varfn_call_k(hn, env, stbl, lang))
+            if al_equal(lang, "rust")
+            else vals0
+        )
+        fn = xar_env_lookup_in_opt(hn, env, stbl, lang, None)
+        return (fn + "(" + string_join(vals, ", ") + ")")
+    elif al_equal(hn, "quote"):
+        if pairp(args):
+            return xar_render_quote(head(args), lang)
+        else:
+            return xar_lit_nil(lang)
+    elif al_equal(hn, "quasiquote"):
+        if pairp(args):
+            return xar_render_qq(head(args), env, stbl, lang, 1)
+        else:
+            return xar_lit_nil(lang)
+    elif (al_equal(hn, "unquote") and al_num_eq(n, 1)):
+        return ("unquote(" + xar_render_expr(head(args), env, stbl, lang) + ")")
+    elif (al_equal(hn, "unquote-splicing") and al_num_eq(n, 1)):
+        return ("unquote_splicing(" + xar_render_expr(head(args), env, stbl, lang) + ")")
+    elif al_equal(hn, "->>"):
+        return xar_render_expr(xar_desugar_thread(args, env), env, stbl, lang)
+    elif al_equal(hn, "__xa_vec_lit"):
+        inner = string_join(xar_render_expr_list(args, env, stbl, lang, None), ", ")
+        if al_equal(lang, "rust"):
+            return ("vec![" + inner + "]")
+        else:
+            return ("[" + inner + "]")
+    elif al_truthy(xar_str_eq2(hn, "and", "or")):
+        return xar_render_andor(hn, args, env, stbl, lang)
+    elif (al_equal(hn, "eq") and al_num_eq(n, 2)):
+        return xar_pjtr_m_call_list("al_eq", args, env, stbl, lang)
+    elif (al_equal(hn, "equal") and
+        al_num_eq(n, 2) and
+        (al_equal(lang, "py") or al_truthy(xar_str_eq2(lang, "js", "ts")))):
+        return xar_pjtr_m_call_list("al_equal", args, env, stbl, lang)
+    elif (al_equal(hn, "f64/") and al_equal(lang, "py") and (n >= 2)):
+        vals = xar_py_float_vals(args, xar_render_expr_list(args, env, stbl, lang, None), None)
+        return xar_render_helper_fold("al_div", tail(vals), head(vals))
+    elif (al_equal(hn, "/") and (n >= 2)):
+        vals = xar_render_expr_list(args, env, stbl, lang, None)
+        return xar_render_helper_fold("al_div", tail(vals), head(vals))
+    elif (al_equal(hn, "fx/") and (n >= 2) and (not al_equal(lang, "py"))):
+        vals = xar_render_expr_list(args, env, stbl, lang, None)
+        return xar_fx_wrap(xar_render_helper_fold("al_div", tail(vals), head(vals)))
+    elif (al_truthy(xar_str_eq2(hn, "mod", "fxmod")) and (n >= 2) and (not al_equal(lang, "py"))):
+        vals = xar_render_expr_list(args, env, stbl, lang, None)
+        return xar_render_helper_fold("al_mod", tail(vals), head(vals))
+    elif al_truthy(xar_raw_bool_call_p(hn, n)):
+        return xar_wrap_al_bool(xar_render_raw_bool_call(hn, args, n, env, stbl, lang), lang)
+    elif al_truthy(xar_infix_op(hn, lang)):
+        return xar_render_infix(hn, args, env, stbl, lang)
+    elif (al_equal(hn, "if") and (n >= 2)):
+        return xar_fmt_cond_expr(xar_render_cond(head(args), env, stbl, lang), xar_render_expr(head(tail(args)), env, stbl, lang), (xar_render_expr(head(tail(tail(args))), env, stbl, lang) if (n >= 3) else xar_lit_nil(lang)), lang)
+    else:
+        return xar_render_primitive_call(expr, hd, hn, args, n, env, stbl, lang)
 
 # Resolve a call head to the fixed leading parameter count of a variadic `&rest` function in scope
 # (qualified, module-local, unqualified import, or top level), or -1 when the callee is not variadic.

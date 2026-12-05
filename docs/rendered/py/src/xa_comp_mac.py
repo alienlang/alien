@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 874 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 889 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1028,6 +1028,11 @@ def xa_builtin_info_f(name):
                 return [1, "rt_b_futurep", "rt_clo_futurep"]
             else:
                 return None
+        elif al_equal(__xar_case_k, 105):
+            if al_equal(name, "fixnump"):
+                return [1, "rt_b_fixnump", "rt_clo_fixnump"]
+            else:
+                return None
         elif al_equal(__xar_case_k, 111):
             if al_equal(name, "format-sexp"):
                 return [1, "rt_b_format_sexp", "rt_clo_format_sexp"]
@@ -1330,10 +1335,12 @@ def xa_builtin_info_i32(name):
     else:
         return None
 
-# Builtin table partition (`i*`): `int` conversion, unboxed `i64-vec*`, and fallback to `i32-vec*`.
+# Builtin table partition (`i*`): `int` conversion, the exact-integer predicate, unboxed `i64-vec*`, and fallback to `i32-vec*`.
 def xa_builtin_info_i(name):
     if al_equal(name, "int"):
         return [1, "rt_b_int", "rt_clo_int"]
+    elif al_equal(name, "integerp"):
+        return [1, "rt_b_numberp", "rt_clo_numberp"]
     elif al_equal(name, "i64-vec-make"):
         return [2, "rt_b_i64_vec_make", "rt_clo_i64_vec_make"]
     elif al_equal(name, "i64-vec-from-list"):
@@ -1803,9 +1810,63 @@ def xa_builtin_type_ctor_p(s):
         )
     )
 
+# Recognizes the Wave-T11 numeric type names `num` / `number`. They are ordinary built-in types that any
+# declaration may still shadow (a pre-existing `(trait (Num a) ...)` or `(type num i64)` keeps working), so
+# they stay out of the reserved-name list and are recognized as atomic type arguments here instead.
+def xa_numeric_type_name_p(s):
+    return (al_equal(s, "num") or al_equal(s, "number"))
+
 # Recognizes reserved built-in type names so generic declarations reject them as type parameter names.
 def xa_builtin_type_name_p(s):
     return xa_str_in(s, "any", "t", "nil", "_", "i64", "int", "fixnum", "f64", "float", "bool", "boolean", "str", "string", "sym", "symbol", "slice", "strbuf", "f64-vec", "i64-vec", "f32-vec", "i32-vec", "u8-vec", "vec", "vector", "pvec", "map", "pid", "pair", "list", "fn", "function", "values", "struct", "data", "type", "module", "import", "?", "tuple", "future", "or")
+
+# True for the two Wave-T11 numeric-tower spellings. They name the `num` primitive in every signature, but a
+# user program may still declare a `Num` struct, ADT, alias or trait that shadows them, so they are kept out
+# of `xa-builtin-type-name-p`, which is what guards declaration names.
+def xa_num_prim_name_p(s):
+    return (al_equal(s, "num") or al_equal(s, "number"))
+
+# True for every name a type annotation resolves to a primitive: the builtin type names plus `num` and
+# `number`. This is the predicate a type-parameter name is rejected against, so `(trait (Ord num) ...)`,
+# `(def (pick (num Ord)) ...)` and `(impl ((num Show)) ...)` are refused exactly as `alien-eval` and
+# `alien-verify` refuse them.
+def xa_prim_type_name_p(s):
+    return al_or(xa_builtin_type_name_p(s), lambda: xa_num_prim_name_p(s))
+
+# True when the program declares a struct, ADT or type alias named `s`. The normalizer is handed two shapes
+# of declaration table: the `__typ_decl:` map macro expansion builds, and the `struct:` / `data:` /
+# ` ?typmeta:` keys of the struct-type table the later passes carry. Only `num` and `number` ever need this
+# question asked, so both shapes are consulted rather than threading a flag through every caller.
+def xa_tdecl_any_p(s, stbl):
+    return (
+        al_bool((not (stbl is None))) and
+        (
+            al_bool((not (xa_avl_get(("__typ_decl:" + s), stbl) is None))) or
+            (
+                al_bool((not (xa_sb_get_val((" ?typmeta:" + s), stbl) is None))) or
+                (
+                    al_bool((not (xa_sb_has_p(("data:" + s), stbl) is None))) or
+                    al_bool((not (xa_sb_has_p(("struct:" + s), stbl) is None)))
+                )
+            )
+        )
+    )
+
+# True when `s` names a primitive *here*: as `xa-prim-type-name-p`, except that a `num` or `number` the
+# program declares a struct, ADT or alias for resolves to that declaration instead. Recognition sites ask
+# this one so a user `(struct Num (v i64))` shadows the primitive cleanly.
+def xa_prim_type_name_in_p(s, stbl, isstypes):
+    return al_or(
+        xa_builtin_type_name_p(s),
+        lambda: (
+            (
+                al_bool((xa_lookup_tdecl_info(s, stbl, isstypes) is None)) and
+                al_bool((xa_tdecl_any_p(s, stbl) is None))
+            )
+            if al_truthy(xa_num_prim_name_p(s))
+            else None
+        )
+    )
 
 # Tail-recursive scan locating the final `/` in a qualified name to separate module prefix from local name.
 def xa_split_mod_prefix_loop(s: str, i: int, last: int) -> XaCompAnaStrPair:
@@ -1851,7 +1912,7 @@ def xa_parse_tparams_loop(ps, nstr, seen, acc):
             if (al_equal(al_len(raw), 0) or
                 al_equal(al_at(raw, 0), 33) or
                 (string_find(raw, "/", 0) >= 0) or
-                al_truthy(xa_builtin_type_name_p(low))):
+                al_truthy(xa_prim_type_name_p(low))):
                 raise RuntimeError(("Type error: invalid type parameter " + (raw + (" in " + nstr))))
             elif (not (xa_sb_has_p(low, seen) is None)):
                 raise RuntimeError(("Type error: duplicate type parameter " + (low + (" in " + nstr))))
@@ -1885,7 +1946,7 @@ def xa_parse_tparams_ord_loop(ps, nstr, seen_tp, seen_eff, acc):
                     raise RuntimeError(("Type error: duplicate effect parameter " + (raw + (" in " + nstr))))
                 else:
                     return xa_parse_tparams_ord_loop(tail(ps), nstr, seen_tp, xa_avl_put(ename, True, seen_eff), cons(low, acc))
-            elif al_truthy(xa_builtin_type_name_p(low)):
+            elif al_truthy(xa_prim_type_name_p(low)):
                 raise RuntimeError(("Type error: invalid type parameter " + (raw + (" in " + nstr))))
             elif (not (xa_sb_has_p(low, seen_tp) is None)):
                 raise RuntimeError(("Type error: duplicate type parameter " + (low + (" in " + nstr))))
@@ -1979,7 +2040,7 @@ def xa_parse_fn_tparams_loop(ps, nstr, seen_tp, seen_eff, tp_acc, eff_acc):
                     raise RuntimeError(("Type error: duplicate effect parameter " + (raw + (" in " + nstr))))
                 else:
                     return xa_parse_fn_tparams_loop(tail(ps), nstr, seen_tp, xa_avl_put(ename, True, seen_eff), tp_acc, cons(ename, eff_acc))
-            elif al_truthy(xa_builtin_type_name_p(low)):
+            elif al_truthy(xa_prim_type_name_p(low)):
                 raise RuntimeError(("Type error: invalid type parameter " + (raw + (" in " + nstr))))
             elif (not (xa_sb_has_p(low, seen_tp) is None)):
                 raise RuntimeError(("Type error: duplicate type parameter " + (low + (" in " + nstr))))
@@ -2246,7 +2307,7 @@ def xa_is_type_expr_loop(stk, stbl, isstypes, tpset, allow_alltp, strict):
                     return xa_is_type_expr_loop(rem, stbl, isstypes, tpset, allow_alltp, strict)
                 else:
                     return None
-            elif al_truthy(xa_builtin_type_name_p(s)):
+            elif al_truthy(xa_prim_type_name_in_p(s, stbl, isstypes)):
                 if (al_equal(s, "values") or
                     al_equal(s, "struct") or
                     al_equal(s, "data") or
@@ -2387,7 +2448,7 @@ def xa_norm_type_validate_core(stk, stbl, isstypes, tpset, allow_alltp, partial,
                 else:
                     _ub = xa_type_unique_base(s)
                     return xa_norm_type_validate_core(rem, stbl, isstypes, tpset, allow_alltp, partial, pending)
-            elif al_truthy(xa_builtin_type_name_p(s)):
+            elif al_truthy(xa_prim_type_name_in_p(s, stbl, isstypes)):
                 if al_equal(s, "?"):
                     raise RuntimeError("Type error: Type ? expects 1 type argument, got 0")
                 elif al_equal(s, "or"):
@@ -2415,6 +2476,8 @@ def xa_norm_type_validate_core(stk, stbl, isstypes, tpset, allow_alltp, partial,
                 td = xa_lookup_tdecl_info(s, stbl, isstypes)
                 if ((not (td is None)) and (nth(1, td) > 0)):
                     raise RuntimeError(("Type error: Type " + (s + (" expects " + (str(nth(1, td)) + ((" type argument" if al_equal(nth(1, td), 1) else " type arguments") + ", got 0"))))))
+                elif ((td is None) and al_truthy(intarg) and al_truthy(xa_numeric_type_name_p(s))):
+                    return xa_norm_type_validate_core(rem, stbl, isstypes, tpset, allow_alltp, partial, pending)
                 elif ((td is None) and al_truthy(intarg)):
                     if al_truthy(partial):
                         return xa_norm_type_validate_core(rem, stbl, isstypes, tpset, allow_alltp, partial, True)
@@ -2500,7 +2563,7 @@ def xa_norm_type_validate_core(stk, stbl, isstypes, tpset, allow_alltp, partial,
                 else:
                     raise RuntimeError(("Type error: invalid type expression " + str(expr)))
             elif (td is None):
-                if al_truthy(xa_builtin_type_name_p(hs)):
+                if al_truthy(xa_prim_type_name_p(hs)):
                     raise RuntimeError(("Type error: Type " + (hs + (" expects 0 type arguments, got " + str(got)))))
                 elif al_truthy(partial):
                     return xa_norm_type_validate_core(xa_push_targs_tag(reverse(args), True, rem), stbl, isstypes, tpset, allow_alltp, partial, True)
@@ -2641,8 +2704,12 @@ def xa_norm_type_in(typ, stbl, isstypes, tpset, allow_alltp):
     elif stringp(typ):
         if al_equal(typ, "any"):
             return 0
-        elif (al_equal(typ, "i64") or al_equal(typ, "int") or al_equal(typ, "fixnum")):
+        elif (al_equal(typ, "i64") or al_equal(typ, "fixnum")):
             return 1
+        elif al_equal(typ, "int"):
+            return "int"
+        elif (al_equal(typ, "num") or al_equal(typ, "number")):
+            return "num"
         else:
             return typ
     elif symbolp(typ):
@@ -2650,6 +2717,9 @@ def xa_norm_type_in(typ, stbl, isstypes, tpset, allow_alltp):
         if (((not (tpset is None)) and (not (xa_sb_has_p(s, tpset) is None))) or
             (al_truthy(allow_alltp) and al_truthy(xa_all_tparams_has_p(s, stbl, isstypes)))):
             return 0
+        elif (al_truthy(xa_num_prim_name_p(s)) and
+            ((not (xa_lookup_tdecl_info(s, stbl, isstypes) is None)) or al_truthy(xa_tdecl_any_p(s, stbl)))):
+            return ("struct:" + s)
         else:
             return xa_norm_sym_type(s)
     elif (pairp(typ) and symbolp(head(typ))):
@@ -2692,8 +2762,12 @@ def xa_norm_type_in(typ, stbl, isstypes, tpset, allow_alltp):
 def xa_norm_sym_type(s):
     if (al_equal(s, "any") or al_equal(s, "t") or al_equal(s, "nil")):
         return 0
-    elif (al_equal(s, "i64") or al_equal(s, "int") or al_equal(s, "fixnum")):
+    elif (al_equal(s, "i64") or al_equal(s, "fixnum")):
         return 1
+    elif al_equal(s, "int"):
+        return "int"
+    elif (al_equal(s, "num") or al_equal(s, "number")):
+        return "num"
     elif (al_equal(s, "f64") or al_equal(s, "float")):
         return "f64"
     elif (al_equal(s, "bool") or al_equal(s, "boolean")):
@@ -2801,11 +2875,24 @@ def xa_typ_vecn_compat_p(t1, t2):
             else (al_or(xa_typ_is_tup_p(t1), lambda: xa_typ_is_struct_p(t1)) if al_equal(k2, "vec") else None)
         )
 
+# Exact-integer and numeric widening of the mono pass's descriptors: `i64 <: int <: num` and `f64 <: num`
+# hold one way only, so a `num` or `int` actual never satisfies a narrower `i64`/`f64` slot and only a
+# predicate refinement (`fixnump`, `integerp`, `f64p`) can recover the narrower type.
+def xa_typ_num_widen_ok_p(t1, t2):
+    if al_equal(t2, "num"):
+        return (al_equal(t1, 1) or (al_equal(t1, "int") or (al_equal(t1, "f64") or al_equal(t1, "num"))))
+    elif al_equal(t2, "int"):
+        return (al_equal(t1, 1) or al_equal(t1, "int"))
+    else:
+        return None
+
 # Gradual type compatibility predicate for non-optional base types: `any` matches all, structs/tuples match `vec`, and `list`/`pair` interoperate.
 def xa_typ_compat_core_p(t1, t2):
     if (al_equal(t1, 0) or al_equal(t2, 0)):
         return True
     elif al_equal(t1, t2):
+        return True
+    elif al_truthy(xa_typ_num_widen_ok_p(t1, t2)):
         return True
     elif (al_truthy(xa_typ_is_vecn_p(t1)) or al_truthy(xa_typ_is_vecn_p(t2))):
         return xa_typ_vecn_compat_p(t1, t2)
@@ -2844,7 +2931,7 @@ def xa_typ_compat_p(t1, t2):
     elif (al_equal(t1, "nil") and al_truthy(xa_norm_or_desc_p(t2))):
         return xa_typ_nil_ok_some_p(tail(t2))
     elif al_truthy(xa_norm_or_desc_p(t2)):
-        return xa_typ_compat_some_p(tail(t2), t1)
+        return xa_typ_compat_into_some_p(tail(t2), t1)
     elif al_truthy(xa_norm_or_desc_p(t1)):
         return xa_typ_compat_some_p(tail(t1), t2)
     elif (pairp(t2) and al_eq(head(t2), sym("opt"))):
@@ -2865,6 +2952,16 @@ def xa_typ_compat_p(t1, t2):
         return xa_typ_compat_core_p((xa_typ_opt_inner(t1) if al_truthy(xa_typ_is_opt_p(t1)) else t1), (xa_typ_opt_inner(t2) if al_truthy(xa_typ_is_opt_p(t2)) else t2))
     else:
         return xa_typ_compat_core_p(t1, t2)
+
+# Tests whether actual type `ta` is mono-compatible with some member of an expected union descriptor,
+# keeping the widening direction (`i64` flows into `(or int str)`, `int` does not flow into `(or i64 str)`).
+def xa_typ_compat_into_some_p(ms, ta):
+    if (ms is None):
+        return None
+    elif al_truthy(xa_typ_compat_p(ta, head(ms))):
+        return True
+    else:
+        return xa_typ_compat_into_some_p(tail(ms), ta)
 
 # Tests whether any member of a union descriptor is mono-compatible with `tk`.
 def xa_typ_compat_some_p(ms, tk):
@@ -3031,7 +3128,7 @@ def xa_typ_builtin_ret_bool(hname, argc):
     if (al_equal(argc, 3) and al_equal(hname, "bytes-span-eq")):
         return "bool"
     elif al_equal(argc, 1):
-        if al_truthy(xa_str_in(hname, "null", "not", "pairp", "numberp", "stringp", "symbolp", "vecp", "pvecp", "mapp", "pidp", "slicep", "f64p", "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp", "strbufp", "functionp", "futurep", "unix-close", "ffi-ptr-null?", "shm-ring-close")):
+        if al_truthy(xa_str_in(hname, "null", "not", "pairp", "numberp", "integerp", "fixnump", "stringp", "symbolp", "vecp", "pvecp", "mapp", "pidp", "slicep", "f64p", "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp", "strbufp", "functionp", "futurep", "unix-close", "ffi-ptr-null?", "shm-ring-close")):
             return "bool"
         else:
             return 0
@@ -10259,14 +10356,42 @@ def xa_mod_trait_decl_name(f, mname):
     else:
         raise RuntimeError(("Trait error: expected (trait (Name a) (method ((x a) ...) -> R) ...) in module " + mname))
 
+# Recognizes a Wave-T11 default method entry of a trait body, `(def le ((x a) (y a)) -> bool ...)` (also
+# spelled `defun`), whose member name is its second element and not its head. A trait method is always a
+# member of the trait, so the private `def-` and `defun-local` heads are not default method entries and
+# `xa-tr-chk-trait-entry` rejects a trait that uses one.
+def xa_mod_trait_def_entry_p(m):
+    return (
+        (
+            (
+                (
+                    (pairp(tail(m)) and (symbolp(nth(1, m)) and al_bool((not (nth(1, m) is None)))))
+                    if al_truthy(xa_tr_trait_def_head_p(string_downcase(str(head(m)))))
+                    else None
+                )
+                if (not (head(m) is None))
+                else None
+            )
+            if symbolp(head(m))
+            else None
+        )
+        if pairp(m)
+        else None
+    )
+
 # Lowercase method names a module trait declares, each a member of the module callable as `m/<method>`; a
-# malformed method is left for the trait validator to report.
+# default method contributes its own name (`le`), never the `def` head that introduces it, so a defaulted
+# method is exported, kept private and imported exactly as a declared one is. The `:super` clause and its
+# operand name no method and are skipped; a malformed method is left for the trait validator to report.
 def xa_mod_trait_method_names(ms, mname, acc):
     if (pairp(ms) is None):
         return reverse(acc)
+    elif al_truthy(xa_tr_super_kw_p(head(ms))):
+        return xa_mod_trait_method_names((tail(tail(ms)) if pairp(tail(ms)) else None), mname, acc)
     else:
         m = head(ms)
-        mh = (head(m) if pairp(m) else None)
+        _pv = xa_tr_chk_trait_entry(m, ("in module " + mname))
+        mh = (nth(1, m) if al_truthy(xa_mod_trait_def_entry_p(m)) else (head(m) if pairp(m) else None))
         return xa_mod_trait_method_names(tail(ms), mname, (
             cons(xa_mod_check_no_slash_sym(mh, ("trait method in module " + mname)), acc)
             if (symbolp(mh) and (not (mh is None)))
@@ -13146,9 +13271,15 @@ def xa_mod_rw_trait_msig(rest, lex, env):
         return cons(head(rest), cons(nret, wcap))
 
 # Qualifies one `(m ((x a) ...) -> R ...)` trait method declaration: its name becomes a member of the enclosing
-# module and every type and contract expression is resolved in the module's scope.
+# module and every type and contract expression is resolved in the module's scope. A Wave-T11 default method
+# `(def le ((x a) (y a)) -> bool ...)` is qualified like an impl method, so the module prefix lands on the
+# method name (`m/le`, a real exported member) and never on the `def` keyword that heads the entry.
 def xa_mod_rw_trait_method(m, curmod, tpset, env, tdisp):
-    if ((
+    if (xa_tr_chk_trait_entry(m, tdisp) is None):
+        return m
+    elif al_truthy(xa_mod_trait_def_entry_p(m)):
+        return xa_mod_rw_impl_method(m, curmod, xa_mod_env_with_tpset(env, tpset), tdisp)
+    elif ((
         (
             (
                 (pairp(tail(m)) if al_truthy(xa_proper_list_p(m)) else None)
@@ -13169,12 +13300,47 @@ def xa_mod_rw_trait_method(m, curmod, tpset, env, tdisp):
         nsig = xa_mod_rw_trait_msig(tail(tail(m)), nth(1, pr), env1)
         return cons(nm, cons(nth(0, pr), nsig))
 
-# Qualifies every method declaration of one trait.
+# Qualifies every method declaration of one trait, parsing an optional `:super <spec>` clause rather than
+# mistaking the keyword's spec for a method declaration. The spec's trait names resolve in the module's own
+# scope, so `:super (Eq a)` written inside `(module m ...)` becomes `:super (m/Eq a)` and `:super (m1/Eq a)`
+# keeps the one canonical identity of the imported trait; `((Eq a) (Show a))` resolves each entry. Neither the
+# `:super` keyword nor any entry of its spec is ever qualified as a trait method.
 def xa_mod_rw_trait_methods(ms, curmod, tpset, env, tdisp, acc):
     if (pairp(ms) is None):
         return reverse(acc)
+    elif (al_truthy(xa_tr_super_kw_p(head(ms))) and pairp(tail(ms))):
+        return xa_mod_rw_trait_methods(tail(tail(ms)), curmod, tpset, env, tdisp, cons(xa_mod_rw_super_spec(nth(1, ms), env), cons(head(ms), acc)))
     else:
         return xa_mod_rw_trait_methods(tail(ms), curmod, tpset, env, tdisp, cons(xa_mod_rw_trait_method(head(ms), curmod, tpset, env, tdisp), acc))
+
+# Resolves the trait names of a `:super` clause spec in the module's scope. A single `(Eq a)` entry and the
+# `((Eq a) (Show a))` list of several are told apart exactly as `xa-tr-split-super` tells them apart, by
+# whether the spec's first element is the trait name or a nested entry; a malformed spec is left for the
+# trait validator to report.
+def xa_mod_rw_super_spec(spec, env):
+    if ((xa_proper_list_p(spec) if pairp(spec) else None) is None):
+        return spec
+    elif symbolp(head(spec)):
+        return xa_mod_rw_super_entry(spec, env)
+    else:
+        return xa_mod_rw_super_list(spec, env, None)
+
+# Resolves each entry of a multi-supertrait `:super` spec.
+def xa_mod_rw_super_list(es, env, acc):
+    if (es is None):
+        return reverse(acc)
+    elif (not pairp(es)):
+        return xa_rev_prepend(acc, es)
+    else:
+        return xa_mod_rw_super_list(tail(es), env, cons(xa_mod_rw_super_entry(head(es), env), acc))
+
+# Resolves one `(Super a)` entry of a `:super` clause: only the trait name is qualified, the declaring trait's
+# own type parameter stays exactly as written.
+def xa_mod_rw_super_entry(e, env):
+    if (pairp(e) and al_truthy(xa_proper_list_p(e)) and symbolp(head(e)) and (not (head(e) is None))):
+        return cons(xa_mod_rw_sym(head(e), None, None, env), tail(e))
+    else:
+        return e
 
 # Qualifies a `(trait (Name a) ...)` declaration written inside `(module m ...)`: the trait becomes `m/Name` and
 # each method `m/<method>`, the names an importer of `m` reaches them by, so a trait is exported, kept private
@@ -13240,11 +13406,20 @@ def xa_mod_rw_impl_methods(ds, curmod, env, tdisp, acc):
     else:
         return xa_mod_rw_impl_methods(tail(ds), curmod, env, tdisp, cons(xa_mod_rw_impl_method(head(ds), curmod, env, tdisp), acc))
 
-# Qualifies an `(impl (Trait Type) ...)` declaration: the trait name resolves through the module's own
+# Qualifies an `(impl ...)` declaration, concrete or parameterized. The two spellings are told apart by the
+# one shared predicate Pass A uses (`xa-tr-pimpl-form-p`), so module flattening and trait lowering can never
+# disagree about which shape a form has.
+def xa_mod_rw_impl_form(f, env):
+    if al_truthy(xa_tr_pimpl_form_p(f)):
+        return xa_mod_rw_pimpl_form(f, env)
+    else:
+        return xa_mod_rw_cimpl_form(f, env)
+
+# Qualifies a concrete `(impl (Trait Type) ...)` declaration: the trait name resolves through the module's own
 # declarations and imports to the one canonical identity `m/Trait` (rejecting a trait module `m` keeps private),
 # and the target type through the same type scope every signature uses, so one `(trait, type)` pair names one
 # impl across the whole program wherever either side was declared.
-def xa_mod_rw_impl_form(f, env):
+def xa_mod_rw_cimpl_form(f, env):
     curmod = nth(0, env)
     hdr = (nth(1, f) if pairp(tail(f)) else None)
     _sh = (
@@ -13262,6 +13437,55 @@ def xa_mod_rw_impl_form(f, env):
     nty = xa_mod_rw_type(nth(1, hdr), None, env)
     nds = xa_mod_rw_impl_methods(tail(tail(f)), curmod, env, tdisp, None)
     return cons(head(f), cons([ntr, nty], nds))
+
+# Qualifies a parameterized `(impl ((a Trait) ...) (Trait (C a ...)) (def method ...) ...)` declaration, the
+# bare `(impl (a) ...)` spelling of an unconstrained parameter included. The impl's own type parameters are
+# put in scope first, so they stay unqualified in the target type and in every method signature, while each
+# constraint trait, the header trait and the target constructor resolve exactly as in a concrete impl. Before
+# Wave-T11 this form fell into the concrete shape check and failed any program that declared a module.
+def xa_mod_rw_pimpl_form(f, env):
+    curmod = nth(0, env)
+    tpsraw = nth(1, f)
+    hdr = nth(2, f)
+    _sh = (
+        True
+        if (al_truthy(xa_proper_list_p(f)) and
+            al_truthy(xa_proper_list_p(tpsraw)) and
+            al_truthy(xa_proper_list_p(hdr)) and
+            symbolp(head(hdr)) and
+            pairp(tail(hdr)) and
+            (tail(tail(hdr)) is None))
+        else raise_err("Impl error: expected (impl ((a Trait) ...) (Trait (C a ...)) (def method ...) ...)")
+    )
+    tpset = xa_mod_pimpl_tp_set(tpsraw, xa_nth_safe(11, env))
+    env1 = xa_mod_env_with_tpset(env, tpset)
+    tdisp = string_downcase(str(head(hdr)))
+    ntps = xa_mod_rw_pimpl_tps(tpsraw, env, None)
+    ntr = xa_mod_rw_sym(head(hdr), None, None, env)
+    nty = xa_mod_rw_type(nth(1, hdr), tpset, env1)
+    nds = xa_mod_rw_impl_methods(tail(tail(tail(f))), curmod, env1, tdisp, None)
+    return cons(head(f), cons(ntps, cons([ntr, nty], nds)))
+
+# Collects the type-parameter names a parameterized impl declares, the bare `a` and the constrained
+# `(a Trait ...)` spellings alike, onto the enclosing type-parameter scope.
+def xa_mod_pimpl_tp_set(ps, acc):
+    if (pairp(ps) is None):
+        return acc
+    else:
+        return xa_mod_pimpl_tp_set(tail(ps), (
+            lambda p:
+                (xa_avl_put(string_downcase(str(p)), True, acc) if (symbolp(p) and (not (p is None))) else (xa_avl_put(string_downcase(str(head(p))), True, acc) if (pairp(p) and symbolp(head(p)) and (not (head(p) is None))) else acc))
+        )(head(ps)))
+
+# Resolves the trait names constraining each type parameter of a parameterized impl through the module's
+# scope, leaving a bare or malformed parameter for the trait validator to report.
+def xa_mod_rw_pimpl_tps(ps, env, acc):
+    if (ps is None):
+        return reverse(acc)
+    elif (not pairp(ps)):
+        return xa_rev_prepend(acc, ps)
+    else:
+        return xa_mod_rw_pimpl_tps(tail(ps), env, cons(xa_mod_rw_hdr_tcon(head(ps), env), acc))
 
 # Explicit-stack Pass 2 of module expansion returning `(rewritten-forms . top-unqual)`: flattens `module` bodies,
 # processes `import`s, emits helper copies, and qualifies forms while preserving top-level unqualified imports.
@@ -14697,7 +14921,7 @@ def xa_ta_valid_tparams_p(tps, seen):
                     return None
                 else:
                     return xa_ta_valid_tparams_p(tail(tps), xa_avl_put(low, True, seen))
-            elif al_truthy(xa_builtin_type_name_p(low)):
+            elif al_truthy(xa_prim_type_name_p(low)):
                 return None
             elif (not (xa_sb_has_p(low, seen) is None)):
                 return None
@@ -15020,7 +15244,7 @@ def xa_ta_check_target(etgt, declstbl, tpset):
         s = string_downcase(str(etgt))
         if ((al_len(s) > 0) and al_equal(al_at(s, 0), 33)):
             return True
-        elif al_truthy(xa_builtin_type_name_p(s)):
+        elif al_truthy(xa_prim_type_name_in_p(s, declstbl, None)):
             if (al_equal(s, "values") or
                 al_equal(s, "struct") or
                 al_equal(s, "data") or

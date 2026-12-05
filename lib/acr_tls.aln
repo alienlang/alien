@@ -23,7 +23,7 @@
     acr-tls-hostname-match acr-tls-parse-pem acr-tls-load-system-ca acr-tls-parse-ec-key
     acr-tls-self-signed-cert acr-tls-cert-pubkey
     acr-tls-connect acr-tls-connect-pinned acr-tls-connect-ca acr-tls-connect-opts
-    acr-tls-accept acr-tls-accept-opts acr-tls-accept-fd acr-tls-read acr-tls-write acr-tls-close
+    acr-tls-accept acr-tls-accept-opts acr-tls-accept-fd acr-tls-read acr-tls-write acr-tls-close acr-tls-close-notify
     TLSServerCfg acr-tls-server-cfg-opts acr-tls-accept-fd-opts
     acr-tls-key-update acr-tls-update-owed acr-tls-cipher acr-tls-alpn acr-tls-peer-cert
     acr-https-start acr-https-port acr-https-stop
@@ -3879,11 +3879,19 @@
   (def (acr-tls-read r) ((conn TLSConnection) (timeout-ms i64)) -> (? (pair TLSConnection r)) !io
     (tls-read-loop conn (tls-deadline timeout-ms) nil 0 -1 32))
 
+  ;; Send close_notify when the write sequence is still usable but keep the socket open, so a server can drain
+  ;; pipelined input before closing (RFC 9112 9.6). Returns whether the alert was written; conn is spent either way.
+  (def acr-tls-close-notify ((conn TLSConnection)) -> bool !io
+    (let ((client (tlsconnection-client conn)))
+      (not (null (tls-write-enc (tlsconnection-fd conn)
+                   (if client (tlsconnection-c-key conn) (tlsconnection-s-key conn))
+                   (if client (tlsconnection-c-iv conn) (tlsconnection-s-iv conn)) (tls-write-seq conn) 21
+                   (bytes-u16-be 256))))))
+
   ;; Send close_notify when the write sequence is still usable, then release the socket once.
   (def acr-tls-close ((conn TLSConnection)) -> bool !io
-    (let ((fd (tlsconnection-fd conn)) (client (tlsconnection-client conn)))
-      (tls-write-enc fd (if client (tlsconnection-c-key conn) (tlsconnection-s-key conn))
-        (if client (tlsconnection-c-iv conn) (tlsconnection-s-iv conn)) (tls-write-seq conn) 21 (bytes-u16-be 256))
+    (let ((fd (tlsconnection-fd conn)))
+      (acr-tls-close-notify conn)
       (acr-tcp-close fd)))
 
   ;; Negotiated cipher suite code: 4865 (TLS_AES_128_GCM_SHA256) or 4867 (TLS_CHACHA20_POLY1305_SHA256).

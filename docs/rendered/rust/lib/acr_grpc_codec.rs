@@ -4,6 +4,15 @@
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
 // al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
+impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
+impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
+impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien
+impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }
+macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
+alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
+fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
+fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
 fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
 fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
@@ -328,7 +337,7 @@ pub mod acr_grpc_codec {
     fn md_name_loop(s: String, i: i64, n: i64) -> bool {
         if (i >= n) {
             true
-        } else if al_truthy(md_name_byte_ok(al_at(s, i))) {
+        } else if al_truthy(&(md_name_byte_ok(al_at(s, i)))) {
             md_name_loop(s, al_wrap((i + 1)), n)
         } else {
             None
@@ -400,16 +409,16 @@ pub mod acr_grpc_codec {
             let k = string_downcase(k0);
             let v0 = md.get(k0);
             let start = md_left(v0, 0, v0.len());
-            let v = if al_truthy(ends_with(k, "-bin")) {
+            let v = if al_truthy(&(ends_with(k, "-bin"))) {
                 v0
             } else {
                 (&v0[start..md_right(v0, start, v0.len())] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
             };
-            if ((!al_truthy(md_name_ok(k))) || al_truthy(md_reserved(k))) {
+            if ((!al_truthy(&(md_name_ok(k)))) || al_truthy(&(md_reserved(k)))) {
                 md_to_wire(md, tail(keys), acc)
-            } else if al_truthy(ends_with(k, "-bin")) {
+            } else if al_truthy(&(ends_with(k, "-bin"))) {
                 md_to_wire(md, tail(keys), cons(cons(k, grpc_base64_encode(v)), acc))
-            } else if al_truthy(md_value_ok(v)) {
+            } else if al_truthy(&(md_value_ok(v))) {
                 md_to_wire(md, tail(keys), cons(cons(k, v), acc))
             } else {
                 md_to_wire(md, tail(keys), acc)
@@ -465,7 +474,7 @@ pub mod acr_grpc_codec {
         let multi = md_bin_key(k);
         if md.contains_key(multi) {
             md_bin_decode(md.get(multi), 0, None)
-        } else if (al_truthy(ends_with(k, "-bin")) && md.contains_key(k)) {
+        } else if (al_truthy(&(ends_with(k, "-bin"))) && md.contains_key(k)) {
             vec![md.get(k)]
         } else {
             None
@@ -480,7 +489,7 @@ pub mod acr_grpc_codec {
         } else {
             let k = head(keys);
             let v = hdrs.get(k);
-            if al_truthy(ends_with(k, "-bin")) {
+            if al_truthy(&(ends_with(k, "-bin"))) {
                 let ds = md_bin_decode(v, 0, None);
                 md_from_wire(hdrs, tail(keys), (if ds.is_none() { acc } else { (if tail(ds).is_none() { map_put(acc, k, head(ds)) } else { map_put(map_put(acc, k, head(ds)), md_bin_key(k), v) }) }))
             } else {
@@ -541,10 +550,10 @@ pub mod acr_grpc_codec {
     fn hv_ok_loop(v: String, i: i64, n: i64) -> bool {
         if (i >= n) {
             true
-        } else if al_truthy({
+        } else if al_truthy(&({
             let c = al_at(v, i);
             ((c == 0) || ((c == 10) || (c == 13)))
-        }) {
+        })) {
             None
         } else {
             hv_ok_loop(v, al_wrap((i + 1)), n)
@@ -562,10 +571,10 @@ pub mod acr_grpc_codec {
     // local
     fn hv_ok(v: String) -> bool {
         let n = v.len();
-        if al_truthy(hv_ok_loop(v, 0, n)) {
+        if al_truthy(&(hv_ok_loop(v, 0, n))) {
             (
                 (n == 0) ||
-                (!(al_truthy(ws_byte_p(al_at(v, 0))) || al_truthy(ws_byte_p(al_at(v, al_wrap((n - 1)))))))
+                (!(al_truthy(&(ws_byte_p(al_at(v, 0)))) || al_truthy(&(ws_byte_p(al_at(v, al_wrap((n - 1))))))))
             )
         } else {
             None
@@ -577,10 +586,10 @@ pub mod acr_grpc_codec {
     fn hn_ok_loop(k: String, i: i64, n: i64) -> bool {
         if (i >= n) {
             true
-        } else if al_truthy({
+        } else if al_truthy(&({
             let c = al_at(k, i);
             ((c <= 32) || ((c >= 127) || (((c >= 65) && (c <= 90)) || (c == 58))))
-        }) {
+        })) {
             None
         } else {
             hn_ok_loop(k, al_wrap((i + 1)), n)
@@ -609,7 +618,7 @@ pub mod acr_grpc_codec {
         if pairs.is_none() {
             gsreqhdrs_with_headers(
                 r,
-                if al_truthy(trailers_p) {
+                if al_truthy(&(trailers_p)) {
                     HashMap::new()
                 } else {
                     gs_join_hdrs(frags, map_keys(frags), HashMap::new())
@@ -622,12 +631,12 @@ pub mod acr_grpc_codec {
             let hs = gsreqhdrs_headers(r);
             if (k.len() == 0) {
                 make_gsreqhdrs_err(ps, hs, "empty header name")
-            } else if (!al_truthy(hv_ok(v))) {
+            } else if (!al_truthy(&(hv_ok(v)))) {
                 make_gsreqhdrs_err(ps, hs, "invalid header value")
             } else if (al_at(k, 0) == 58) {
-                if al_truthy(trailers_p) {
+                if al_truthy(&(trailers_p)) {
                     make_gsreqhdrs_err(ps, hs, "pseudo-header in trailers")
-                } else if al_truthy(seen_reg) {
+                } else if al_truthy(&(seen_reg)) {
                     make_gsreqhdrs_err(ps, hs, "pseudo-header after regular header")
                 } else if (!((k == ":method") || (k == ":scheme") || (k == ":path") || (k == ":authority"))) {
                     make_gsreqhdrs_err(ps, hs, concat("unknown pseudo-header ", k))
@@ -636,9 +645,9 @@ pub mod acr_grpc_codec {
                 } else {
                     gs_parse_hdrs(tail(pairs), trailers_p, None, gsreqhdrs_with_pseudo(r, map_put(ps, k, v)), frags)
                 }
-            } else if (!(al_truthy(hn_ok_loop(k, 0, k.len())))) {
+            } else if (!(al_truthy(&(hn_ok_loop(k, 0, k.len()))))) {
                 make_gsreqhdrs_err(ps, hs, "invalid header name")
-            } else if al_truthy(conn_specific_p(k)) {
+            } else if al_truthy(&(conn_specific_p(k))) {
                 make_gsreqhdrs_err(ps, hs, concat("connection-specific header ", k))
             } else if ((k == "te") && (!(v == "trailers"))) {
                 make_gsreqhdrs_err(ps, hs, "te other than trailers")
@@ -649,7 +658,7 @@ pub mod acr_grpc_codec {
                 } else {
                     cons(v, cons((if (k == "cookie") { "; " } else { ", " }), prev))
                 };
-                gs_parse_hdrs(tail(pairs), trailers_p, true, r, (if al_truthy(trailers_p) { frags } else { map_put(frags, k, parts) }))
+                gs_parse_hdrs(tail(pairs), trailers_p, true, r, (if al_truthy(&(trailers_p)) { frags } else { map_put(frags, k, parts) }))
             }
         }
     }
@@ -757,8 +766,8 @@ pub mod acr_grpc_codec {
     pub fn strip_headers(flags: i64, payload: String) -> String {
         let padded = (!((flags & 8) == 0));
         let prio = (!((flags & 32) == 0));
-        let pad = (if al_truthy(padded) { al_at(payload, 0) } else { 0 });
-        let start = al_wrap(((if al_truthy(padded) { 1 } else { 0 }) + (if al_truthy(prio) { 5 } else { 0 })));
+        let pad = (if al_truthy(&(padded)) { al_at(payload, 0) } else { 0 });
+        let start = al_wrap(((if al_truthy(&(padded)) { 1 } else { 0 }) + (if al_truthy(&(prio)) { 5 } else { 0 })));
         (&payload[start..al_wrap((payload.len() - pad))] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
     }
 

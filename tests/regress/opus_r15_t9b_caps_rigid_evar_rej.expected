@@ -1,1 +1,1 @@
-COMPILE-ERROR: Type error in g2: argument to funcall expected
+COMPILE-ERROR: Capability error in g2: calling funcall requires effect !e not declared on g2
