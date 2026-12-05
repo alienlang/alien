@@ -6657,26 +6657,33 @@
         (cons dname valord-rev)
         (fx+ vid 1)))))
 
-;; Index destinations in AIR instruction order, reading the fixed record spine once per nonempty destination list.
+;; Iterate over a block's instruction vector to populate `valtbl` and `valord`, inlining the common 0-dst and
+;; 1-dst cases directly without tuple allocation and walking the air-inst spine once for dsts, op and facts.
 (def xa-air-l-reg-insts-vt (insts i n blk-id valtbl valord-rev vid)
   (if (fx>= i n)
     (list valtbl valord-rev vid)
-    (let* ((fields (cdr (vec-ref insts i)))
-           (dsts (car fields)))
-      (if (null dsts)
-        (xa-air-l-reg-insts-vt insts (fx+ i 1) n blk-id valtbl valord-rev vid)
-        (let* ((tail (cdr fields))
-               (op (car tail))
-               (facts (car (cdr (cdr tail)))))
-          (if (null (cdr dsts))
-            (let* ((d (car dsts))
-                   (dname (car d)))
-              (xa-air-l-reg-insts-vt insts (fx+ i 1) n blk-id
-                (put valtbl dname (list vid (cadr d) facts blk-id i op))
-                (cons dname valord-rev)
-                (fx+ vid 1)))
-            (let ((st (xa-air-l-reg-dsts-vt dsts op facts blk-id i valtbl valord-rev vid)))
-              (xa-air-l-reg-insts-vt insts (fx+ i 1) n blk-id (car st) (cadr st) (nth 2 st)))))))))
+    (let* ((ins (vec-ref insts i))
+           (ia (if (pairp ins) (cdr ins) nil))
+           (dsts (if (pairp ia) (car ia) nil)))
+      (cond
+        ((null dsts)
+         (xa-air-l-reg-insts-vt insts (fx+ i 1) n blk-id valtbl valord-rev vid))
+        (t
+         (let* ((ib (if (pairp ia) (cdr ia) nil))
+                (op (if (pairp ib) (car ib) nil))
+                (ic (if (pairp ib) (cdr ib) nil))
+                (id (if (pairp ic) (cdr ic) nil))
+                (facts (if (pairp id) (car id) nil)))
+           (if (null (cdr dsts))
+             (let* ((d (car dsts))
+                    (dname (car d)))
+               (xa-air-l-reg-insts-vt insts (fx+ i 1) n blk-id
+                 (put valtbl dname (list vid (car (cdr d)) facts blk-id i op))
+                 (cons dname valord-rev)
+                 (fx+ vid 1)))
+             (let ((st (xa-air-l-reg-dsts-vt dsts op facts blk-id i valtbl valord-rev vid)))
+               (xa-air-l-reg-insts-vt insts (fx+ i 1) n blk-id
+                 (nth 0 st) (nth 1 st) (nth 2 st))))))))))
 
 ;; Finalize raw lowered blocks into indexed AIR block records, attaching `loop-header` where needed and
 ;; building `valtbl`, `valord`, and `blkidx`.
@@ -6684,11 +6691,16 @@
   (if (null raw-blks)
     (list (reverse blk-acc) valtbl (reverse valord-rev) blkidx)
     (let* ((rb (car raw-blks))
-           (bname (nth 0 rb))
-           (bparams (nth 1 rb))
-           (insts-vec (xa-air-list-to-vec (nth 2 rb)))
-           (term (nth 3 rb))
-           (battrs0 (car (cdr (cdr (cdr (cdr rb))))))
+           ;; Walk the raw block list once instead of once per constant `nth`.
+           (r1 (if (pairp rb) (cdr rb) nil))
+           (r2 (if (pairp r1) (cdr r1) nil))
+           (r3 (if (pairp r2) (cdr r2) nil))
+           (r4 (if (pairp r3) (cdr r3) nil))
+           (bname (if (pairp rb) (car rb) nil))
+           (bparams (if (pairp r1) (car r1) nil))
+           (insts-vec (xa-air-list-to-vec (if (pairp r2) (car r2) nil)))
+           (term (if (pairp r3) (car r3) nil))
+           (battrs0 (car r4))
            (battrs (if (and loophdr (equal bname self-tgt)) (cons "loop-header" battrs0) battrs0))
            (blk (xa-air-mk-blk blk-id bname bparams insts-vec term battrs))
            (nblkidx (put blkidx bname blk-id))
