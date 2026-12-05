@@ -547,13 +547,13 @@ func xaAcrParHelperRoutines() any {
 											[]any{
 												alSym("set!"),
 												alSym("need_wake"),
-												[]any{alSym("call"), "rt_acr_claim_worker_wake", alSym("w")},
+												[]any{alSym("call"), "rt_acr_claim_worker_wake_ex", alSym("w")},
 											},
 											[]any{alSym("call-void"), "rt_spin_unlock", alSym("w")},
 											[]any{
 												alSym("if"),
 												[]any{alSym("!="), alSym("need_wake"), 0},
-												[]any{alSym("sys-void"), alSym("futex"), []any{alSym("+"), alSym("w"), 32}, 129, 1, 0, 0, 0},
+												[]any{alSym("call-void"), "rt_acr_signal_worker", alSym("w"), alSym("need_wake")},
 											},
 											[]any{
 												alSym("if"),
