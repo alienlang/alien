@@ -27,6 +27,73 @@
 
 #include <float.h>
 
+/* Per-worker 64-byte-aligned scratch workspace for HSTU tiled kernels.
+ * Kept off the thread stack and cached on RtState across HSTU calls so worker
+ * and calling threads stay well within <= 32 KiB stack frames under ulimit -s 256. */
+typedef union {
+    struct {
+        _Alignas(64) float O_tile[HSTU_BR * 128];
+        _Alignas(64) float Q_tile[HSTU_BR * 128];
+        _Alignas(64) float B_T[128 * HSTU_BC];
+    } fwd_qtile;
+    struct {
+        _Alignas(64) float V_tile[HSTU_BC * 128];
+        _Alignas(64) float K_T[128 * HSTU_BC];
+        _Alignas(64) float Q_bh[16384];
+        _Alignas(64) float O_bh[16384];
+    } fwd_bh;
+    struct {
+        _Alignas(64) float dK_tile[HSTU_BC * 128];
+        _Alignas(64) float dV_tile[HSTU_BC * 128];
+        _Alignas(64) float K_tile[HSTU_BC * 128];
+        _Alignas(64) float K_T[128 * HSTU_BC];
+        _Alignas(64) float V_T[128 * HSTU_BC];
+        _Alignas(64) float Q_bh[16384];
+        _Alignas(64) float dO_bh[16384];
+        _Alignas(64) float dQ_bh[16384];
+    } bwd_bh;
+    struct {
+        _Alignas(64) float O_tile[HSTU_BR * 256];
+    } fwd_bf16;
+} RtHstuWorkScratch;
+
+static int rt_hstu_pool_nt(RtPool *pool, int max_t) {
+    int nt = 1;
+    if (max_t > 1 && pool) {
+        if (!pool->initialized) rt_pool_init(pool);
+        if (pool->nworkers > 0) {
+            nt = max_t < pool->nthreads ? max_t : pool->nthreads;
+            if (nt < 1) nt = 1;
+        }
+    }
+    return nt;
+}
+
+static void rt_hstu_scratch_free(RtState *st) {
+    if (!st || !st->hstu_scratch) return;
+    free(st->hstu_scratch);
+    st->hstu_scratch = NULL;
+    st->hstu_scratch_cap = 0;
+}
+
+/* Returns a 64-byte-aligned array of at least nt RtHstuWorkScratch workspaces,
+ * cached on RtState across HSTU calls. Returns NULL on OOM so kernels fall back
+ * cleanly to the non-tiled path. */
+static RtHstuWorkScratch *rt_hstu_scratch_acquire(RtState *st, int nt) {
+    if (!st || nt <= 0) return NULL;
+    if (st->hstu_scratch && st->hstu_scratch_cap >= nt) {
+        return (RtHstuWorkScratch *)st->hstu_scratch;
+    }
+    size_t bytes = 0;
+    if (__builtin_mul_overflow((size_t)nt, sizeof(RtHstuWorkScratch), &bytes)) return NULL;
+    void *ptr = NULL;
+    if (posix_memalign(&ptr, 64, bytes) != 0 || !ptr) return NULL;
+    free(st->hstu_scratch);
+    st->hstu_scratch = ptr;
+    st->hstu_scratch_cap = nt;
+    return (RtHstuWorkScratch *)ptr;
+}
+
 static inline int64_t hstu_read_off(const RtSlot *offs, int64_t idx) {
     if (offs->dtype == DT_I64) return ((const int64_t *)offs->host_ptr)[idx];
     return (int64_t)((const int32_t *)offs->host_ptr)[idx];
@@ -89,8 +156,9 @@ static inline __mmask16 hstu_mask16(int count) {
     return (__mmask16)((1u << (unsigned)count) - 1u);
 }
 
-/* Fast FMA Estrin-scheme exp(x) for x in [-87, 0]: < 1 ULP error vs expf, half the latency
- * and instructions of non-FMA Horner under -ffp-contract=off. */
+/* Fast FMA Estrin-scheme exp(x) for x in [-87, 0]: <= 3.6 ULP max error vs double
+ * (measured 3.52 ULP exhaustively over [-87, 0]), half the latency and instructions
+ * of non-FMA Horner under -ffp-contract=off. */
 static inline __m512 hstu_exp_fma_avx512(__m512 x) {
     const __m512 inv_ln2 = _mm512_set1_ps(1.44269504088896341f);
     const __m512 ln2_hi  = _mm512_set1_ps(0.693359375f);
@@ -124,7 +192,8 @@ static inline __m512 hstu_silu_scaled_avx512(__m512 s, __m512 norm_scale) {
     __m512 ax = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(s), vabs_mask));
     __m512 ax_c = _mm512_min_ps(ax, v87);
     __m512 e = hstu_exp_fma_avx512(_mm512_sub_ps(vzero, ax_c));
-    /* denom = 1 + e is in [1, 2]; rcp14 + 1 NR step gives < 0.06 ULP error at 6x div throughput. */
+    /* denom = 1 + e is in [1, 2]; rcp14 + 1 NR step gives <= 2.0 ULP max error on the
+     * full sigmoid factor 1/(1+e) (measured 1.97 ULP over [-87, 0]) at 6x div throughput. */
     __m512 denom = _mm512_add_ps(vone, e);
     __m512 r0 = _mm512_rcp14_ps(denom);
     __m512 inv = _mm512_fmadd_ps(_mm512_fnmadd_ps(denom, r0, vone), r0, r0);
@@ -430,7 +499,11 @@ static void hstu_qk_tile_packed_avx512(const float *A_base, const float *B_T,
     }
 }
 
-/* Compute C_tile[m][32] = A[0..m, 0..D] @ B[0..n, 0..D]^T (m <= 32, n <= 32). */
+/* Compute C_tile[m][32] = A[0..m, 0..D] @ B[0..n, 0..D]^T (m <= 32, n <= 32).
+ * Marked noinline so its 8 KiB fallback B_T buffer does not inflate caller stack frames. */
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
 static void hstu_qk_tile_avx512(const float *A_base, const float *B_base,
                                 int64_t row_st, int m, int n, int64_t D,
                                 float *C_tile) {
@@ -871,7 +944,7 @@ static void hstu_fwd_qtile(const float *Q, const float *K, const float *V,
                            int64_t start_b, int64_t L_b, int64_t H, int64_t D,
                            int64_t h, int64_t max_S, int64_t bias_H,
                            float scale, float norm_scale, bool causal,
-                           int64_t q0) {
+                           int64_t q0, RtHstuWorkScratch *ws) {
 /* CR1-W1 begin */
     if (!rel_bias) max_S = 1; /* Bound unused bias indexing; normalization was computed by the caller. */
 /* CR1-W1 end */
@@ -886,11 +959,11 @@ static void hstu_fwd_qtile(const float *Q, const float *K, const float *V,
         : NULL;
 
     _Alignas(64) float SW_tile[HSTU_BR * HSTU_BC];
-    _Alignas(64) float O_tile[HSTU_BR * 128];
-    const bool use_otile = (D > 0 && D <= 128);
+    const bool use_otile = (ws != NULL && D > 0 && D <= 128);
+    float *O_tile = use_otile ? ws->fwd_qtile.O_tile : NULL;
     const float *Q_q0 = Qb + q0 * row_st;
 #if defined(__AVX512F__)
-    _Alignas(64) float Q_tile[HSTU_BR * 128];
+    float *Q_tile = use_otile ? ws->fwd_qtile.Q_tile : NULL;
     const float *Q_src = Q_q0;
     int64_t q_st = row_st;
     if (use_otile) {
@@ -920,7 +993,7 @@ static void hstu_fwd_qtile(const float *Q, const float *K, const float *V,
 
 #if defined(__AVX512F__)
         if (use_otile) {
-            _Alignas(64) float B_T[128 * HSTU_BC];
+            float *B_T = ws->fwd_qtile.B_T;
             hstu_pack_bt_avx512(K_k0, row_st, bc, (int)D, B_T);
             hstu_qk_tile_packed_avx512(Q_src, B_T, q_st, br, bc, (int)D, SW_tile, true);
         } else {
@@ -1034,7 +1107,8 @@ static void hstu_fwd_bh(const float *Q, const float *K, const float *V,
                         const float *rel_bias, float *O,
                         int64_t start_b, int64_t L_b, int64_t H, int64_t D,
                         int64_t h, int64_t max_S, int64_t bias_H,
-                        float scale, float norm_scale, bool causal) {
+                        float scale, float norm_scale, bool causal,
+                        RtHstuWorkScratch *ws) {
     if (L_b <= 0) return;
     if (!rel_bias) max_S = 1;
     int64_t row_st = H * D;
@@ -1047,11 +1121,11 @@ static void hstu_fwd_bh(const float *Q, const float *K, const float *V,
         : NULL;
 
     _Alignas(64) float SW_tile[HSTU_BR * HSTU_BC];
-    _Alignas(64) float V_tile[HSTU_BC * 128];
-    _Alignas(64) float Q_bh[16384];
-    _Alignas(64) float O_bh[16384];
-    const bool use_ktile = (D > 0 && D <= 128);
+    const bool use_ktile = (ws != NULL && D > 0 && D <= 128);
     const bool use_qbh = (use_ktile && L_b * D <= 16384);
+    float *V_tile = use_ktile ? ws->fwd_bh.V_tile : NULL;
+    float *Q_bh = use_qbh ? ws->fwd_bh.Q_bh : NULL;
+    float *O_bh = use_qbh ? ws->fwd_bh.O_bh : NULL;
     const float *Q_src = Qb;
     float *O_dst = Ob;
     int64_t qo_st = row_st;
@@ -1066,7 +1140,7 @@ static void hstu_fwd_bh(const float *Q, const float *K, const float *V,
     (void)Q_src;
 
 #if defined(__AVX512F__)
-    _Alignas(64) float K_T[128 * HSTU_BC];
+    float *K_T = use_ktile ? ws->fwd_bh.K_T : NULL;
     const __m512 vscale = _mm512_set1_ps(scale);
     const __m512 vnorm  = _mm512_set1_ps(norm_scale);
     const __m512i vrev16 = _mm512_setr_epi32(15, 14, 13, 12, 11, 10, 9, 8,
@@ -1208,7 +1282,8 @@ static void hstu_bwd_bh(const float *dO, const float *Q, const float *K, const f
                         float *dQ, float *dK, float *dV, float *dbias_local,
                         int64_t start_b, int64_t L_b, int64_t H, int64_t D,
                         int64_t h, int64_t max_S, int64_t bias_H,
-                        float scale, float norm_scale, bool causal) {
+                        float scale, float norm_scale, bool causal,
+                        RtHstuWorkScratch *ws) {
     if (L_b <= 0) return;
 /* CR1-W1 begin */
     if (!rel_bias) max_S = 1; /* No bias extent is needed, regardless of the caller's max_S. */
@@ -1231,14 +1306,14 @@ static void hstu_bwd_bh(const float *dO, const float *Q, const float *K, const f
     _Alignas(64) float dS_tile[HSTU_BR * HSTU_BC];
     _Alignas(64) float W_T[HSTU_BC * HSTU_BR];
     _Alignas(64) float dS_T[HSTU_BC * HSTU_BR];
-    _Alignas(64) float dK_tile[HSTU_BC * 128];
-    _Alignas(64) float dV_tile[HSTU_BC * 128];
-    _Alignas(64) float K_tile[HSTU_BC * 128];
-    _Alignas(64) float Q_bh[16384];
-    _Alignas(64) float dO_bh[16384];
-    _Alignas(64) float dQ_bh[16384];
-    const bool use_kvtile = (D > 0 && D <= 128);
+    const bool use_kvtile = (ws != NULL && D > 0 && D <= 128);
     const bool use_qbh = (use_kvtile && L_b * D <= 16384);
+    float *dK_tile = use_kvtile ? ws->bwd_bh.dK_tile : NULL;
+    float *dV_tile = use_kvtile ? ws->bwd_bh.dV_tile : NULL;
+    float *K_tile  = use_kvtile ? ws->bwd_bh.K_tile  : NULL;
+    float *Q_bh    = use_qbh ? ws->bwd_bh.Q_bh  : NULL;
+    float *dO_bh   = use_qbh ? ws->bwd_bh.dO_bh : NULL;
+    float *dQ_bh   = use_qbh ? ws->bwd_bh.dQ_bh : NULL;
     const float *Q_src = Qb;
     const float *dO_src = dOb;
     float *dQ_dst = dQb;
@@ -1265,8 +1340,8 @@ static void hstu_bwd_bh(const float *dO, const float *Q, const float *K, const f
         }
     }
 #if defined(__AVX512F__)
-    _Alignas(64) float K_T[128 * HSTU_BC];
-    _Alignas(64) float V_T[128 * HSTU_BC];
+    float *K_T = use_kvtile ? ws->bwd_bh.K_T : NULL;
+    float *V_T = use_kvtile ? ws->bwd_bh.V_T : NULL;
     const __m512 vscale = _mm512_set1_ps(scale);
     const __m512 vnorm  = _mm512_set1_ps(norm_scale);
     const __m512i vrev16 = _mm512_setr_epi32(15, 14, 13, 12, 11, 10, 9, 8,
@@ -1509,13 +1584,16 @@ typedef struct {
     float scale;
     int norm_mode;
     bool causal;
+    RtHstuWorkScratch *work_scratch;
+    int work_scratch_n;
     _Atomic int64_t next_idx;
 } RtHstuFwdPoolCtx;
 
 static void rt_hstu_fwd_pool_worker(void *arg, int tid, int nthreads) {
-    (void)tid;
     (void)nthreads;
     RtHstuFwdPoolCtx *c = (RtHstuFwdPoolCtx *)arg;
+    RtHstuWorkScratch *ws = (c->work_scratch && tid >= 0 && tid < c->work_scratch_n)
+        ? &c->work_scratch[tid] : NULL;
     for (;;) {
         int64_t idx = atomic_fetch_add_explicit(&c->next_idx, 1, memory_order_relaxed);
         if (idx >= c->n_tasks) break;
@@ -1526,11 +1604,11 @@ static void rt_hstu_fwd_pool_worker(void *arg, int tid, int nthreads) {
         if (t.q0 < 0) {
             hstu_fwd_bh(c->Q, c->K, c->V, c->rel_bias, c->O,
                         s0, L_b, c->H, c->D, t.h, c->max_S, c->bias_H,
-                        c->scale, nscale, c->causal);
+                        c->scale, nscale, c->causal, ws);
         } else {
             hstu_fwd_qtile(c->Q, c->K, c->V, c->rel_bias, c->O,
                            s0, L_b, c->H, c->D, t.h, c->max_S, c->bias_H,
-                           c->scale, nscale, c->causal, t.q0);
+                           c->scale, nscale, c->causal, t.q0, ws);
         }
     }
 }
@@ -1568,11 +1646,13 @@ typedef struct {
     float scale;
     int norm_mode;
     bool causal;
+    RtHstuWorkScratch *work_scratch;
+    int work_scratch_n;
     _Atomic int64_t next_bh;
 } RtHstuBwdPoolCtx;
 
 /* Runs the backward for one (b, h) pair, accumulating its d_rel_bias contribution into db (or none). */
-static void rt_hstu_bwd_one_bh(const RtHstuBwdPoolCtx *c, int64_t bh, float *db) {
+static void rt_hstu_bwd_one_bh(const RtHstuBwdPoolCtx *c, int64_t bh, float *db, RtHstuWorkScratch *ws) {
     int64_t b = bh / c->H;
     int64_t h = bh % c->H;
     int64_t s0 = c->offs_i64[b];
@@ -1591,7 +1671,7 @@ static void rt_hstu_bwd_one_bh(const RtHstuBwdPoolCtx *c, int64_t bh, float *db)
     hstu_bwd_bh(c->dO, c->Q, c->K, c->V, c->rel_bias,
                 c->dQ, c->dK, c->dV, db,
                 s0, L_b, c->H, c->D, h, c->max_S, c->bias_H,
-                c->scale, nscale, c->causal);
+                c->scale, nscale, c->causal, ws);
 }
 
 /* dQ/dK/dV rows of different (b, h) pairs are disjoint, so pairs are claimed dynamically. A shared
@@ -1599,23 +1679,24 @@ static void rt_hstu_bwd_one_bh(const RtHstuBwdPoolCtx *c, int64_t bh, float *db)
  * in ascending order and is claimed whole by one thread, so each partial (and the caller's in-order
  * sum of partials) is bit-identical for any thread count or schedule. */
 static void rt_hstu_bwd_pool_worker(void *arg, int tid, int nthreads) {
-    (void)tid;
     (void)nthreads;
     RtHstuBwdPoolCtx *c = (RtHstuBwdPoolCtx *)arg;
+    RtHstuWorkScratch *ws = (c->work_scratch && tid >= 0 && tid < c->work_scratch_n)
+        ? &c->work_scratch[tid] : NULL;
     int64_t total_bh = c->B * c->H;
     if (c->chunk_dbias) {
         for (;;) {
             int64_t ch = atomic_fetch_add_explicit(&c->next_bh, 1, memory_order_relaxed);
             if (ch >= c->n_chunks) break;
             float *db = c->chunk_dbias + ch * c->bias_numel;
-            for (int64_t bh = ch; bh < total_bh; bh += c->n_chunks) rt_hstu_bwd_one_bh(c, bh, db);
+            for (int64_t bh = ch; bh < total_bh; bh += c->n_chunks) rt_hstu_bwd_one_bh(c, bh, db, ws);
         }
         return;
     }
     for (;;) {
         int64_t bh = atomic_fetch_add_explicit(&c->next_bh, 1, memory_order_relaxed);
         if (bh >= total_bh) break;
-        rt_hstu_bwd_one_bh(c, bh, NULL);
+        rt_hstu_bwd_one_bh(c, bh, NULL, ws);
     }
 }
 
@@ -1843,7 +1924,7 @@ static bool hstu_fwd_qtile_bf16(const uint16_t *Q, const uint16_t *K, const uint
                                 int64_t start_b, int64_t L_b, int64_t H, int64_t D,
                                 int64_t h, int64_t max_S, int64_t bias_H,
                                 float scale, float norm_scale, bool causal,
-                                int64_t q0) {
+                                int64_t q0, RtHstuWorkScratch *ws) {
     if (!rel_bias) max_S = 1; /* Bound unused bias indexing, as in the f32 kernel. */
     int br = (L_b - q0 < HSTU_BR) ? (int)(L_b - q0) : HSTU_BR;
     int64_t row_st = H * D;
@@ -1857,10 +1938,12 @@ static bool hstu_fwd_qtile_bf16(const uint16_t *Q, const uint16_t *K, const uint
 
     _Alignas(64) float SW_tile[HSTU_BR * HSTU_BC];
     _Alignas(64) uint16_t W_bf16[HSTU_BR * HSTU_BC];
-    _Alignas(64) float O_stack[HSTU_BR * 256];
+    _Alignas(64) float O_stack[HSTU_BR * 128];
     float *O_tile = O_stack;
     float *O_heap = NULL;
-    if (D > 256) {
+    if (ws && D <= 256) {
+        O_tile = ws->fwd_bf16.O_tile;
+    } else if (D > 128) {
         size_t bytes;
         if (__builtin_mul_overflow((uint64_t)D, (size_t)br * sizeof(float), &bytes)) return false;
         O_heap = (float *)malloc(bytes);
@@ -2190,14 +2273,17 @@ typedef struct {
     float scale;
     int norm_mode;
     bool causal;
+    RtHstuWorkScratch *work_scratch;
+    int work_scratch_n;
     _Atomic int64_t next_idx;
     _Atomic bool oom;
 } RtHstuFwdBf16PoolCtx;
 
 static void rt_hstu_fwd_bf16_pool_worker(void *arg, int tid, int nthreads) {
-    (void)tid;
     (void)nthreads;
     RtHstuFwdBf16PoolCtx *c = (RtHstuFwdBf16PoolCtx *)arg;
+    RtHstuWorkScratch *ws = (c->work_scratch && tid >= 0 && tid < c->work_scratch_n)
+        ? &c->work_scratch[tid] : NULL;
     for (;;) {
         int64_t idx = atomic_fetch_add_explicit(&c->next_idx, 1, memory_order_relaxed);
         if (idx >= c->n_tasks) break;
@@ -2208,7 +2294,7 @@ static void rt_hstu_fwd_bf16_pool_worker(void *arg, int tid, int nthreads) {
         float nscale = hstu_norm_scale(L_b, c->max_S, c->norm_mode);
         if (!hstu_fwd_qtile_bf16(c->Q, c->K, c->V, c->rel_bias, c->O,
                                  s0, L_b, c->H, c->D, t.h, c->max_S, c->bias_H,
-                                 c->scale, nscale, c->causal, t.q0)) {
+                                 c->scale, nscale, c->causal, t.q0, ws)) {
             atomic_store_explicit(&c->oom, true, memory_order_relaxed);
             break;
         }
@@ -2269,7 +2355,8 @@ static void hstu_fwd_qtile_dense(const float *Q, const float *K, const float *V,
                                  const float *bias_bh, float *O,
                                  int64_t start_b, int64_t L_b, int64_t H, int64_t D,
                                  int64_t h, int64_t max_S,
-                                 float scale, float norm_scale, bool causal, int64_t q0) {
+                                 float scale, float norm_scale, bool causal, int64_t q0,
+                                 RtHstuWorkScratch *ws) {
     int br = (L_b - q0 < HSTU_BR) ? (int)(L_b - q0) : HSTU_BR;
     int64_t row_st = H * D;
     const float *Qb = Q + (start_b * H + h) * D;
@@ -2278,11 +2365,11 @@ static void hstu_fwd_qtile_dense(const float *Q, const float *K, const float *V,
     float *Ob = O + (start_b * H + h) * D;
 
     _Alignas(64) float SW_tile[HSTU_BR * HSTU_BC];
-    _Alignas(64) float O_tile[HSTU_BR * 128];
-    const bool use_otile = (D > 0 && D <= 128);
+    const bool use_otile = (ws != NULL && D > 0 && D <= 128);
+    float *O_tile = use_otile ? ws->fwd_qtile.O_tile : NULL;
     const float *Q_q0 = Qb + q0 * row_st;
 #if defined(__AVX512F__)
-    _Alignas(64) float Q_tile[HSTU_BR * 128];
+    float *Q_tile = use_otile ? ws->fwd_qtile.Q_tile : NULL;
     const float *Q_src = Q_q0;
     int64_t q_st = row_st;
     if (use_otile) {
@@ -2310,7 +2397,7 @@ static void hstu_fwd_qtile_dense(const float *Q, const float *K, const float *V,
 
 #if defined(__AVX512F__)
         if (use_otile) {
-            _Alignas(64) float B_T[128 * HSTU_BC];
+            float *B_T = ws->fwd_qtile.B_T;
             hstu_pack_bt_avx512(K_k0, row_st, bc, (int)D, B_T);
             hstu_qk_tile_packed_avx512(Q_src, B_T, q_st, br, bc, (int)D, SW_tile, true);
         } else {
@@ -2393,7 +2480,8 @@ static void hstu_fwd_bh_dense(const float *Q, const float *K, const float *V,
                               const float *bias_bh, float *O,
                               int64_t start_b, int64_t L_b, int64_t H, int64_t D,
                               int64_t h, int64_t max_S,
-                              float scale, float norm_scale, bool causal) {
+                              float scale, float norm_scale, bool causal,
+                              RtHstuWorkScratch *ws) {
     if (L_b <= 0) return;
     int64_t row_st = H * D;
     const float *Qb = Q + (start_b * H + h) * D;
@@ -2402,11 +2490,11 @@ static void hstu_fwd_bh_dense(const float *Q, const float *K, const float *V,
     float *Ob = O + (start_b * H + h) * D;
 
     _Alignas(64) float SW_tile[HSTU_BR * HSTU_BC];
-    _Alignas(64) float V_tile[HSTU_BC * 128];
-    _Alignas(64) float Q_bh[16384];
-    _Alignas(64) float O_bh[16384];
-    const bool use_ktile = (D > 0 && D <= 128);
+    const bool use_ktile = (ws != NULL && D > 0 && D <= 128);
     const bool use_qbh = (use_ktile && L_b * D <= 16384);
+    float *V_tile = use_ktile ? ws->fwd_bh.V_tile : NULL;
+    float *Q_bh = use_qbh ? ws->fwd_bh.Q_bh : NULL;
+    float *O_bh = use_qbh ? ws->fwd_bh.O_bh : NULL;
     const float *Q_src = Qb;
     float *O_dst = Ob;
     int64_t qo_st = row_st;
@@ -2421,7 +2509,7 @@ static void hstu_fwd_bh_dense(const float *Q, const float *K, const float *V,
     (void)Q_src;
 
 #if defined(__AVX512F__)
-    _Alignas(64) float K_T[128 * HSTU_BC];
+    float *K_T = use_ktile ? ws->fwd_bh.K_T : NULL;
     const __m512 vscale = _mm512_set1_ps(scale);
     const __m512 vnorm  = _mm512_set1_ps(norm_scale);
 #endif
@@ -2536,7 +2624,8 @@ static void hstu_bwd_bh_dense(const float *dO, const float *Q, const float *K, c
                               float *dQ, float *dK, float *dV, float *dbias_bh, int row_mode,
                               int64_t start_b, int64_t L_b, int64_t H, int64_t D,
                               int64_t h, int64_t max_S,
-                              float scale, float norm_scale, bool causal) {
+                              float scale, float norm_scale, bool causal,
+                              RtHstuWorkScratch *ws) {
     if (L_b <= 0) return;
     int64_t row_st = H * D;
     const float *dOb = dO + (start_b * H + h) * D;
@@ -2553,14 +2642,14 @@ static void hstu_bwd_bh_dense(const float *dO, const float *Q, const float *K, c
     _Alignas(64) float dS_tile[HSTU_BR * HSTU_BC];
     _Alignas(64) float W_T[HSTU_BC * HSTU_BR];
     _Alignas(64) float dS_T[HSTU_BC * HSTU_BR];
-    _Alignas(64) float dK_tile[HSTU_BC * 128];
-    _Alignas(64) float dV_tile[HSTU_BC * 128];
-    _Alignas(64) float K_tile[HSTU_BC * 128];
-    _Alignas(64) float Q_bh[16384];
-    _Alignas(64) float dO_bh[16384];
-    _Alignas(64) float dQ_bh[16384];
-    const bool use_kvtile = (D > 0 && D <= 128);
+    const bool use_kvtile = (ws != NULL && D > 0 && D <= 128);
     const bool use_qbh = (use_kvtile && L_b * D <= 16384);
+    float *dK_tile = use_kvtile ? ws->bwd_bh.dK_tile : NULL;
+    float *dV_tile = use_kvtile ? ws->bwd_bh.dV_tile : NULL;
+    float *K_tile  = use_kvtile ? ws->bwd_bh.K_tile  : NULL;
+    float *Q_bh    = use_qbh ? ws->bwd_bh.Q_bh  : NULL;
+    float *dO_bh   = use_qbh ? ws->bwd_bh.dO_bh : NULL;
+    float *dQ_bh   = use_qbh ? ws->bwd_bh.dQ_bh : NULL;
     const float *Q_src = Qb;
     const float *dO_src = dOb;
     float *dQ_dst = dQb;
@@ -2587,8 +2676,8 @@ static void hstu_bwd_bh_dense(const float *dO, const float *Q, const float *K, c
         }
     }
 #if defined(__AVX512F__)
-    _Alignas(64) float K_T[128 * HSTU_BC];
-    _Alignas(64) float V_T[128 * HSTU_BC];
+    float *K_T = use_kvtile ? ws->bwd_bh.K_T : NULL;
+    float *V_T = use_kvtile ? ws->bwd_bh.V_T : NULL;
     const __m512 vscale = _mm512_set1_ps(scale);
     const __m512 vnorm  = _mm512_set1_ps(norm_scale);
 #endif
@@ -2784,14 +2873,17 @@ typedef struct {
     float scale;
     int norm_mode;
     bool causal;
+    RtHstuWorkScratch *work_scratch;
+    int work_scratch_n;
     _Atomic int64_t next_idx;
 } RtHstuDenseFwdCtx;
 
 /* Pool worker: drains (b, h, q_tile) or whole (b, h) (when q0 < 0) tasks; disjoint O rows. */
 static void rt_hstu_dense_fwd_worker(void *arg, int tid, int nthreads) {
-    (void)tid;
     (void)nthreads;
     RtHstuDenseFwdCtx *c = (RtHstuDenseFwdCtx *)arg;
+    RtHstuWorkScratch *ws = (c->work_scratch && tid >= 0 && tid < c->work_scratch_n)
+        ? &c->work_scratch[tid] : NULL;
     int64_t ss = c->max_S * c->max_S;
     for (;;) {
         int64_t idx = atomic_fetch_add_explicit(&c->next_idx, 1, memory_order_relaxed);
@@ -2803,10 +2895,10 @@ static void rt_hstu_dense_fwd_worker(void *arg, int tid, int nthreads) {
         const float *bs = c->bias + hstu_dense_slice_index(t.b, t.h, c->Bb, c->Hb) * ss;
         if (t.q0 < 0) {
             hstu_fwd_bh_dense(c->Q, c->K, c->V, bs, c->O, s0, L_b, c->H, c->D, t.h, c->max_S,
-                              c->scale, nscale, c->causal);
+                              c->scale, nscale, c->causal, ws);
         } else {
             hstu_fwd_qtile_dense(c->Q, c->K, c->V, bs, c->O, s0, L_b, c->H, c->D, t.h, c->max_S,
-                                 c->scale, nscale, c->causal, t.q0);
+                                 c->scale, nscale, c->causal, t.q0, ws);
         }
     }
 }
@@ -2849,6 +2941,8 @@ typedef struct {
     float scale;
     int norm_mode;
     bool causal;
+    RtHstuWorkScratch *work_scratch;
+    int work_scratch_n;
     _Atomic int64_t next;
 } RtHstuDenseBwdCtx;
 
@@ -2864,9 +2958,10 @@ static inline int64_t hstu_dense_pair_off(const RtHstuDenseBwdCtx *c, int64_t p)
 /* Pool worker: drains live (b, h) pairs of the current wave into private scratch (or direct) d_bias
  * slices. Pair index p maps to b = live_b[p / H], h = p % H, so p order is (b, h) order. */
 static void rt_hstu_dense_bwd_worker(void *arg, int tid, int nthreads) {
-    (void)tid;
     (void)nthreads;
     RtHstuDenseBwdCtx *c = (RtHstuDenseBwdCtx *)arg;
+    RtHstuWorkScratch *ws = (c->work_scratch && tid >= 0 && tid < c->work_scratch_n)
+        ? &c->work_scratch[tid] : NULL;
     int64_t ss = c->max_S * c->max_S;
     int64_t nbh = c->bh_end - c->bh_begin;
     for (;;) {
@@ -2885,7 +2980,7 @@ static void rt_hstu_dense_bwd_worker(void *arg, int tid, int nthreads) {
         int row_mode = c->scratch ? (c->causal ? 1 : 2) : 0;
         hstu_bwd_bh_dense(c->dO, c->Q, c->K, c->V, c->bias + si * ss,
                           c->dQ, c->dK, c->dV, db, row_mode, s0, L_b, c->H, c->D, h, c->max_S,
-                          c->scale, nscale, c->causal);
+                          c->scale, nscale, c->causal, ws);
     }
 }
 
@@ -3061,12 +3156,16 @@ static bool rt_op_hstu_attn_fwd_dense(RtState *st,
             ctx.scale = fscale; ctx.norm_mode = (int)norm_mode; ctx.causal = (causal != 0);
             atomic_init(&ctx.next_idx, 0);
             int max_t = (n_tasks < RT_POOL_MAX_THREADS) ? (int)n_tasks : RT_POOL_MAX_THREADS;
+            int ws_n = rt_hstu_pool_nt(&st->pool, max_t);
+            ctx.work_scratch = rt_hstu_scratch_acquire(st, ws_n);
+            ctx.work_scratch_n = ctx.work_scratch ? ws_n : 0;
             rt_pool_run(&st->pool, max_t, rt_hstu_dense_fwd_worker, &ctx);
             free(tasks_heap);
             free(offs_heap);
             return true;
         }
     }
+    RtHstuWorkScratch *ws = rt_hstu_scratch_acquire(st, 1);
     for (int64_t b = 0; b < B; ++b) {
         int64_t s0 = off_arr[b];
         int64_t L_b = off_arr[b + 1] - s0;
@@ -3075,7 +3174,7 @@ static bool rt_op_hstu_attn_fwd_dense(RtState *st,
         for (int64_t h = 0; h < H; ++h) {
             const float *bs = bp + hstu_dense_slice_index(b, h, Bb, Hb) * ss;
             hstu_fwd_bh_dense(qp, kp, vp, bs, op, s0, L_b, H, D, h, max_S,
-                              fscale, nscale, causal != 0);
+                              fscale, nscale, causal != 0, ws);
         }
     }
     free(offs_heap);
@@ -3238,6 +3337,10 @@ static bool rt_op_hstu_attn_bwd_dense(RtState *st,
 
     double est_flops = 10.0 * total_pairs * (double)H * (double)D;
     bool par = (est_flops >= 131072.0 && n_pairs > 1);
+    int max_wave_t = par ? ((n_pairs < RT_POOL_MAX_THREADS) ? (int)n_pairs : RT_POOL_MAX_THREADS) : 1;
+    int ws_n = rt_hstu_pool_nt(&st->pool, max_wave_t);
+    ctx.work_scratch = rt_hstu_scratch_acquire(st, ws_n);
+    ctx.work_scratch_n = ctx.work_scratch ? ws_n : 0;
     RtHstuBwdOrder *ord_buf = NULL;
     int64_t ord_cap = 0;
     int64_t w0 = 0;
@@ -3376,6 +3479,9 @@ static bool rt_op_hstu_attn_fwd(RtState *st,
                 atomic_init(&ctx.next_idx, 0);
                 atomic_init(&ctx.oom, false);
                 int max_t = (n_tasks < RT_POOL_MAX_THREADS) ? (int)n_tasks : RT_POOL_MAX_THREADS;
+                int ws_n = rt_hstu_pool_nt(&st->pool, max_t);
+                ctx.work_scratch = rt_hstu_scratch_acquire(st, ws_n);
+                ctx.work_scratch_n = ctx.work_scratch ? ws_n : 0;
                 rt_pool_run(&st->pool, max_t, rt_hstu_fwd_bf16_pool_worker, &ctx);
                 free(tasks_heap);
                 free(offs_heap);
@@ -3387,6 +3493,7 @@ static bool rt_op_hstu_attn_fwd(RtState *st,
                 return true;
             }
         }
+        RtHstuWorkScratch *ws = rt_hstu_scratch_acquire(st, 1);
         for (int64_t b = 0; b < B; ++b) {
             int64_t s0 = off_arr[b];
             int64_t L_b = off_arr[b + 1] - s0;
@@ -3396,7 +3503,7 @@ static bool rt_op_hstu_attn_fwd(RtState *st,
                 for (int64_t q0 = 0; q0 < L_b; q0 += HSTU_BR) {
                     if (!hstu_fwd_qtile_bf16(qp, kp, vp, bp, op,
                                              s0, L_b, H, D, h, max_S, bias_H,
-                                             fscale, nscale, causal != 0, q0)) {
+                                             fscale, nscale, causal != 0, q0, ws)) {
                         rt_free_slot_idx(st, oslot);
                         *out_h = 0;
                         free(offs_heap);
@@ -3491,6 +3598,9 @@ static bool rt_op_hstu_attn_fwd(RtState *st,
             ctx.scale = fscale; ctx.norm_mode = (int)norm_mode; ctx.causal = (causal != 0);
             atomic_init(&ctx.next_idx, 0);
             int max_t = (n_tasks < RT_POOL_MAX_THREADS) ? (int)n_tasks : RT_POOL_MAX_THREADS;
+            int ws_n = rt_hstu_pool_nt(&st->pool, max_t);
+            ctx.work_scratch = rt_hstu_scratch_acquire(st, ws_n);
+            ctx.work_scratch_n = ctx.work_scratch ? ws_n : 0;
             rt_pool_run(&st->pool, max_t, rt_hstu_fwd_pool_worker, &ctx);
             free(tasks_heap);
             free(offs_heap);
@@ -3498,6 +3608,7 @@ static bool rt_op_hstu_attn_fwd(RtState *st,
         }
     }
 
+    RtHstuWorkScratch *ws = rt_hstu_scratch_acquire(st, 1);
     for (int64_t b = 0; b < B; ++b) {
         int64_t s0 = off_arr[b];
         int64_t L_b = off_arr[b + 1] - s0;
@@ -3506,7 +3617,7 @@ static bool rt_op_hstu_attn_fwd(RtState *st,
         for (int64_t h = 0; h < H; ++h) {
             hstu_fwd_bh(qp, kp, vp, bp, op,
                         s0, L_b, H, D, h, max_S, bias_H,
-                        fscale, nscale, causal != 0);
+                        fscale, nscale, causal != 0, ws);
         }
     }
     free(offs_heap);
@@ -3616,6 +3727,9 @@ static bool rt_op_hstu_attn_bwd(RtState *st,
             ctx.offs_i64 = off_arr; ctx.B = B; ctx.H = H; ctx.D = D;
             ctx.max_S = max_S; ctx.bias_H = bias_H;
             ctx.scale = fscale; ctx.norm_mode = (int)norm_mode; ctx.causal = (causal != 0);
+            int ws_n = rt_hstu_pool_nt(&st->pool, max_t);
+            ctx.work_scratch = bf16 ? NULL : rt_hstu_scratch_acquire(st, ws_n);
+            ctx.work_scratch_n = ctx.work_scratch ? ws_n : 0;
             atomic_init(&ctx.next_bh, 0);
             rt_pool_run(&st->pool, max_t, rt_hstu_bwd_pool_worker, &ctx);
             if (chunk_dbias) {
@@ -3630,6 +3744,7 @@ static bool rt_op_hstu_attn_bwd(RtState *st,
         }
     }
 
+    RtHstuWorkScratch *ws = bf16 ? NULL : rt_hstu_scratch_acquire(st, 1);
     for (int64_t b = 0; b < B; ++b) {
         int64_t s0 = off_arr[b];
         int64_t L_b = off_arr[b + 1] - s0;
@@ -3648,7 +3763,7 @@ static bool rt_op_hstu_attn_bwd(RtState *st,
             hstu_bwd_bh(dop, qp, kp, vp, bp,
                         dQ, dK, dV, d_rel_bias,
                         s0, L_b, H, D, h, max_S, bias_H,
-                        fscale, nscale, causal != 0);
+                        fscale, nscale, causal != 0, ws);
         }
     }
     free(offs_heap);
