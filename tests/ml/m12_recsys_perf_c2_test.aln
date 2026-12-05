@@ -1,4 +1,4 @@
-;;; Bit-exact live FeatureSpec parity and batch cleanup. PERF_C2_RT selects the daemon.
+;;; Bit-exact live FeatureSpec parity and batch cleanup. PERF_C2_RT selects the daemon (default: the ext/ml build cache).
 (import exp.ml.featprep :as fp)
 (import exp.ml.featprep_rt :as prep)
 (import exp.ml.runtime :as rt)
@@ -138,9 +138,15 @@
     (free! sess (append hs (list a b bias)))
     (same "dense results released" "0" (active sess))))
 
+;; Uses PERF_C2_RT when set, else the ext/ml build cache, which is rebuilt whenever any ext/ml source changes, so the
+;; suite never runs an absent or stale prebuilt build/ daemon.
+(def- daemon-bin! () -> str (!fs !fs-ro !exec)
+  (let ((env (sh/getenv-or "PERF_C2_RT" "")))
+    (if (fx> (len env) 0) env (ok (rt/rt-build-daemon "." nil)))))
+
 ;; Checks multiple row counts and both the batching and general epoch paths.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try)
-  (let ((sess (ok (rt/rt-start (sh/getenv-or "PERF_C2_RT" "build/alien-ml-rt") "cpu"))))
+  (let ((sess (ok (rt/rt-start (daemon-bin!) "cpu"))))
     (load-errors! sess)
     (dense-dispatch! sess)
     (parity! sess 0)
