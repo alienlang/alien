@@ -260,8 +260,9 @@
 ;; (top-level code sits past xa_init_program, so its frame is never misattributed to a user function).
 (def- sec-2c-toplevel-parity (ctx pass) (!io !fs-ro !fs !exec !try)
   (let* ((src (write-src ctx "bt_parity.aln"
-"(def inner (x) (car x))
-(def outer (x) (inner x))
+"(def hide-fn (f) (vec-ref (vec f) 0))
+(def inner (x) (car x))
+(def outer (x) (cons 1 (funcall (hide-fn inner) x)))
 (def mkf (k) (lambda (y) (outer (+ y k))))
 (print (list 'top '(1 2 . 3) #(4 5) \"s\" 1.25 (map-get (map-from-pairs '((a . 7))) 'a)))
 (funcall (mkf 1) 5)
@@ -273,7 +274,8 @@
       (let ((ra (sh/exec-cmd (list aot) ""))
             (rj (sh/exec-cmd (list (ctx-m4b ctx) "--jit-aln" src) "")))
         (cond
-          ((not (and (fx= (at ra 0) 1) (s/contains (at ra 2) "Backtrace:") (s/contains (at ra 2) "at inner")))
+          ((not (and (fx= (at ra 0) 1) (s/contains (at ra 2) "Backtrace:")
+                     (s/contains (at ra 2) "at inner") (s/contains (at ra 2) "at outer")))
            (cons nil (cat "FAIL: bt_parity AOT baseline unexpected (" (fmt-res ra) ")")))
           ((not (and (fx= (at rj 0) (at ra 0)) (equal (at rj 1) (at ra 1)) (equal (at rj 2) (at ra 2))))
            (cons nil (cat "FAIL: air-m4b JIT top-level quote/backtrace parity\n  aot: " (fmt-res ra) "\n  jit: " (fmt-res rj))))
