@@ -1,0 +1,7 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T9A review fix: the same with the `nil` element between the two pids.
+(def bad ((pi (pid i64)) (ps (pid str))) -> i64 !actors
+  (let ((v (vec pi nil ps)))
+    (progn (send (at v 0) "x") 0)))
+
+(def main () 0)

@@ -1,0 +1,11 @@
+;; regress: modes=o1,o2,gc64k,eval,notc
+;; Wave-T9A fix: recording the element types of heterogeneous list literals changes nothing for gradual code.
+;; Different mixed literals still share one type variable (a user generic and a lambda parameter used twice),
+;; because a type variable keeps only the element-less heterogeneous list type.
+(def (pick a) ((c bool) (x a) (y a)) -> a (if c x y))
+
+(def main ()
+  (list (len (pick t (list 1 "a") (list 'x 2.5 'y)))
+        (len (pick nil (list 1 "a") (list 'x 2.5 'y)))
+        (let ((g (lambda (v) v)))
+          (+ (len (g (list 1 "a"))) (len (g (list 'x 2.5)))))))

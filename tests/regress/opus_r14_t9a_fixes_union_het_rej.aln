@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T9A fix: a heterogeneous list literal flows into a union element type only when every element fits it,
+;; so `(list 1 'x)` is still rejected as `(list (or i64 str))`.
+(def f ((xs (list (or i64 str)))) -> i64 (len xs))
+
+(def main () -> i64 (f (list 1 'x)))
