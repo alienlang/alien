@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 62 fns, 3 structs | 47 effectful]
+% [Alien pure view (erlang) | 62 fns, 3 structs | 46 effectful]
 % effects: spawn=4
 -module(acr_cluster).
 -export([demonitor_2/1, cluster_start/2, cluster_reg_pid/1, cluster_connect/5, cluster_register/3, cluster_whereis/2, cluster_unregister/2, cluster_nodes/1, cluster_stop/1, cluster_tls_listen/4, cluster_tls_port/1, cluster_tls_stop/1, cluster_tls_connect_pinned/4, cluster_tls_send/3, cluster_tls_close/1]).
@@ -111,7 +111,7 @@ names_to_alist(Names) ->
 
 %% Preserve the existing heterogeneous wire lists at the gradual mailbox boundary.
 % local
-% !caps: (!actors !dyn)
+% !caps: !actors
 % -spec send_wire(pid(), N) -> boolean().
 send_wire(P, Msg) ->
     Wire = case (0 =:= 1) of
@@ -123,7 +123,7 @@ send_wire(P, Msg) ->
 
 %% Keep a failed asynchronous reply or gossip send from taking down the registry.
 % local
-% !caps: (!actors !try !dyn)
+% !caps: (!actors !try)
 % -spec reg_send(pid(), N) -> boolean().
 reg_send(P, Msg) ->
     Res = al_try(fun() -> send_wire(P, Msg) end),
@@ -131,7 +131,7 @@ reg_send(P, Msg) ->
 
 %% Broadcast a wire message to every connected peer registry actor in peers.
 % local
-% !caps: (!actors !try !dyn)
+% !caps: (!actors !try)
 % -spec broadcast_peers_loop(list(integer()), #{integer() => registrypid()}, M) -> boolean().
 broadcast_peers_loop(Ks, Peers, Msg) ->
     case (Ks =:= nil orelse Ks =:= []) of
@@ -147,7 +147,7 @@ broadcast_peers_loop(Ks, Peers, Msg) ->
 
 %% Best-effort broadcast to all peer registry actors without failing on a racing disconnect.
 % local
-% !caps: (!actors !try !dyn)
+% !caps: (!actors !try)
 % -spec broadcast_peers(#{integer() => registrypid()}, M) -> boolean().
 broadcast_peers(Peers, Msg) ->
     broadcast_peers_loop(maps:keys(Peers), Peers, Msg).
@@ -226,7 +226,7 @@ reg_unbind_name(Name, State) ->
 
 %% Retire all bindings for an exited local actor, including any monitor index entries.
 % local
-% !caps: (!actors !try !dyn)
+% !caps: (!actors !try)
 % -spec evict_names_loop(list(string()), registrynames(), #{integer() => registrypid()}) -> registrynames().
 evict_names_loop(Ks, State, Peers) ->
     case (Ks =:= nil orelse Ks =:= []) of
@@ -239,7 +239,7 @@ evict_names_loop(Ks, State, Peers) ->
 
 %% Rearm remote monitors across reconnects, but reuse local watchers until their actors exit.
 % local
-% !caps: (!actors !dyn)
+% !caps: !actors
 % -spec reg_bind_name(string(), servicepid(), integer(), registrynames()) -> registrynames().
 reg_bind_name(Name, Target, Nid, State) ->
     RmonNames = al_at(State, 1),
@@ -274,7 +274,7 @@ reg_bind_name(Name, Target, Nid, State) ->
 
 %% Merge the peer's snapshot through the same monitor bookkeeping as a local bind.
 % local
-% !caps: (!actors !dyn)
+% !caps: !actors
 % -spec reg_merge_alist(namesnapshot(), integer(), registrynames()) -> registrynames().
 reg_merge_alist(Entries, Nid, State) ->
     case (not (is_list(Entries) andalso Entries =/= [])) of
@@ -294,7 +294,7 @@ reg_merge_alist(Entries, Nid, State) ->
 %% Add or replace a peer registry actor entry, installing a remote monitor on peer-reg-pid.
 %% Returns (vec peers2 peer-rmons2 node-rmons2).
 % local
-% !caps: (!actors !dyn)
+% !caps: !actors
 % -spec reg_track_peer(integer(), registrypid(), #{integer() => registrypid()}, #{integer() => integer()}, #{integer() => integer()}) -> {#{integer() => registrypid()}, #{integer() => integer()}, #{integer() => integer()}}.
 reg_track_peer(PeerNid, PeerReg, Peers, PeerRmons, NodeRmons) ->
     HadOld = maps:is_key(PeerNid, NodeRmons),
@@ -325,7 +325,6 @@ reg_track_peer(PeerNid, PeerReg, Peers, PeerRmons, NodeRmons) ->
 
 %% Bound dynamic wire integers before passing them to fixnum operations.
 % local
-% !caps: !dyn
 % -spec wire_id_ok(A, integer(), integer()) -> boolean().
 wire_id_ok(Field, MinVal, MaxVal) ->
     N = case (0 =:= 1) of
@@ -342,7 +341,7 @@ pid_on_node(P, Nid) ->
 
 %% Main registry actor event loop handling local commands, peer gossip, and :DOWN eviction.
 % local
-% !caps: (!net !actors !try !dyn)
+% !caps: (!net !actors !try)
 % -spec reg_loop(integer(), integer(), registrynames(), #{integer() => registrypid()}, #{integer() => integer()}, #{integer() => integer()}, #{string() => pendingpeer()}) -> atom().
 reg_loop(MyNid, MyPort, State, Peers, PeerRmons, NodeRmons, Pending) ->
     Names = al_at(State, 0),
@@ -3529,7 +3528,7 @@ reg_loop(MyNid, MyPort, State, Peers, PeerRmons, NodeRmons, Pending) ->
     end.
 
 %% Start a local ACR distributed node listener on (node-id, port) and spawn its registry actor.
-% !caps: (!net !actors !try !dyn)
+% !caps: (!net !actors !try)
 % -spec cluster_start(integer(), integer()) -> clusternode().
 cluster_start(NodeId, Port) ->
     node_listen(NodeId, Port),
@@ -3553,7 +3552,7 @@ cluster_reg_pid(Cluster) ->
 
 %% A private wire waiter bounds ACK delivery and isolates responses from later attempts.
 % local
-% !caps: (!actors !dyn)
+% !caps: !actors
 % -spec await_peer(pid()) -> boolean().
 await_peer(Caller) ->
     Ok = receive
@@ -3564,7 +3563,7 @@ await_peer(Caller) ->
     send_wire(Caller, ['connect-result', self(), Ok]).
 
 %% Connect a remote registry, publishing it only after its matching handshake ack.
-% !caps: (!net !actors !dyn)
+% !caps: (!net !actors)
 % -spec cluster_connect(clusternode(), integer(), string(), integer(), registrypid()) -> boolean().
 cluster_connect(Cluster, PeerNodeId, Host, PeerPort, PeerRegPid) ->
     Reg = clusternode_reg_pid(Cluster),
@@ -3598,7 +3597,7 @@ cluster_connect(Cluster, PeerNodeId, Host, PeerPort, PeerRegPid) ->
     end.
 
 %% Register target-pid under global cluster name, replicating to peers and monitoring target-pid for exit.
-% !caps: (!actors !dyn)
+% !caps: !actors
 % -spec cluster_register(clusternode(), string(), pid()) -> boolean().
 cluster_register(Cluster, Name, TargetPid) ->
     send_wire(clusternode_reg_pid(Cluster), ['cmd-register', self(), Name, TargetPid]),
@@ -3609,7 +3608,7 @@ cluster_register(Cluster, Name, TargetPid) ->
     end.
 
 %% Look up the live pid (local or remote) registered under name across the cluster, or return nil.
-% !caps: (!actors !dyn)
+% !caps: !actors
 % -spec cluster_whereis(clusternode(), string()) -> pid() | nil.
 cluster_whereis(Cluster, Name) ->
     send_wire(clusternode_reg_pid(Cluster), ['cmd-whereis', self(), Name]),
@@ -3623,7 +3622,7 @@ cluster_whereis(Cluster, Name) ->
     end.
 
 %% Remove name from the cluster registry and propagate unregistration to connected peers.
-% !caps: (!actors !dyn)
+% !caps: !actors
 % -spec cluster_unregister(clusternode(), string()) -> boolean().
 cluster_unregister(Cluster, Name) ->
     send_wire(clusternode_reg_pid(Cluster), ['cmd-unregister', self(), Name]),
@@ -3634,7 +3633,7 @@ cluster_unregister(Cluster, Name) ->
     end.
 
 %% Return the list of currently connected live cluster node IDs (including this node).
-% !caps: (!actors !dyn)
+% !caps: !actors
 % -spec cluster_nodes(clusternode()) -> list(integer()).
 cluster_nodes(Cluster) ->
     send_wire(clusternode_reg_pid(Cluster), ['cmd-nodes', self()]),
@@ -3645,7 +3644,7 @@ cluster_nodes(Cluster) ->
     end.
 
 %% Cleanly stop the local cluster registry actor and cancel its active remote monitors.
-% !caps: (!actors !dyn)
+% !caps: !actors
 % -spec cluster_stop(clusternode()) -> boolean().
 cluster_stop(Cluster) ->
     send_wire(clusternode_reg_pid(Cluster), ['cmd-stop', self()]),
@@ -3836,7 +3835,7 @@ tls_write_frame(Conn, Payload) ->
 %% Serve persistent length-prefixed encrypted RPC frames on one accepted TLS 1.3 connection.
 %% Closes the accepted socket on EOF, read/frame errors, handler exceptions, and >4 MiB replies.
 % local
-% !caps: (!io !try !dyn)
+% !caps: (!io !try !e)
 % -spec tls_conn_loop(acr_tls:tlsconnection(), fun((string()) -> string()), tlscursor()) -> boolean().
 tls_conn_loop(Conn, Handler, Cursor) ->
     Fr = tls_read_frame(Conn, 30000, Cursor),
@@ -3904,7 +3903,7 @@ tlsaccstate_with_next_sweep(Rec, Val) -> Rec#tlsaccstate{next_sweep = Val}.
 %% Complete one accepted socket's TLS 1.3 handshake off the accept loop, report completion to the
 %% accept actor, then serve its frames (a failed handshake or an unreportable completion closes the fd).
 % local
-% !caps: (!io !fs-ro !actors !try !dyn)
+% !caps: (!io !fs-ro !actors !try !e)
 % -spec tls_handshake_conn(integer(), string(), string(), fun((string()) -> string()), pid()) -> boolean().
 tls_handshake_conn(Fd, CertDer, PrivSeed, Handler, Acceptor) ->
     al_try(fun() -> Conn = acr_tls:acr_tls_accept_fd(Fd, CertDer, PrivSeed, tls_handshake_ms()),
@@ -4026,7 +4025,7 @@ tls_acc_shutdown(Conns, Ks) ->
 %% Admit one accepted socket: close it when at the handshake cap or when spawning or monitoring its
 %% worker fails, otherwise start a gated, monitored handshake actor and record it.
 % local
-% !caps: (!io !fs-ro !actors !try !dyn)
+% !caps: (!io !fs-ro !actors !try !e)
 % -spec tls_admit(tlsaccstate(), integer(), string(), string(), fun((string()) -> string())) -> tlsaccstate().
 tls_admit(St, Fd, CertDer, PrivSeed, Handler) ->
     case (al_len(tlsaccstate_hs(St)) >= tls_max_handshakes()) of
@@ -4077,7 +4076,7 @@ tls_stop_acceptor(Lfd, St) ->
 %% 'stop or a closed lfd after killing every connection; transient accept failures (EMFILE) back off
 %% after 8 fast errors, and a 'stop arriving during that backoff is never lost.
 % local
-% !caps: (!io !fs-ro !actors !try !dyn)
+% !caps: (!io !fs-ro !actors !try !e)
 % -spec tls_accept_loop(integer(), string(), string(), fun((string()) -> string()), integer(), tlsaccstate()) -> boolean().
 tls_accept_loop(Lfd, CertDer, PrivSeed, Handler, FastErrs, St0) ->
     St = tls_acc_drain(St0, 0),
@@ -4124,7 +4123,7 @@ tls_accept_loop(Lfd, CertDer, PrivSeed, Handler, FastErrs, St0) ->
 
 %% Start a TLS 1.3 encrypted inter-node RPC listener (port=0 picks an ephemeral port).
 %% Validates certificate, 32-byte Ed25519 private seed, and listener bind synchronously before spawning.
-% !caps: (!io !fs-ro !actors !try !dyn)
+% !caps: (!io !fs-ro !actors !try !e)
 % -spec cluster_tls_listen(integer(), string(), string(), fun((string()) -> string())) -> clustertlslistener().
 cluster_tls_listen(Port, CertDer, PrivSeed, Handler) ->
     Pub = acr_tls:acr_tls_cert_pubkey(CertDer),

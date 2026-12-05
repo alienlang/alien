@@ -3054,41 +3054,39 @@ func handleHttpKill[W any](engine AlPid[ObsCmd], opts ObsOpts, killToken string,
 	}
 }
 
-// Build the HTTP request handler dispatching dashboard HTML, JSON APIs, and opt-in /api/kill.
+// Dispatch one observer HTTP request to the dashboard HTML, a JSON API, or the opt-in /api/kill.
+// A top-level dispatcher keeps the server's handler a statically effect-checked call, not a dynamic one.
 // local
-// !caps: (!io !actors !dyn !try)
-func makeHttpHandler[V any, W any](engine AlPid[ObsCmd], opts ObsOpts, wsPort int64, killToken string) func(map[AlSym]V) map[AlSym]W {
-	htmlBody := renderDashboardHtml(opts, wsPort, killToken)
-	return func(req map[AlSym]V) map[AlSym]W {
-		method := reqStr(req, alSym(":method"))
-		path := reqStr(req, alSym(":path"))
-		query := reqStr(req, alSym(":query"))
-		if (alEqual(method, "GET") && alEqual(path, "/")) {
-			return httpHtmlResp(200, htmlBody)
-		} else if (alEqual(method, "GET") && alEqual(path, "/api/summary")) {
-			ref := nextRpcRef()
-			return httpJsonRpcResp(engine, ref, ObsGetSummaryJson{ReplyTo: self(), Ref: ref})
-		} else if (alEqual(method, "GET") && alEqual(path, "/api/processes")) {
-			ref := nextRpcRef()
-			return httpJsonRpcResp(engine, ref, ObsGetProcessesJson{ReplyTo: self(), Ref: ref})
-		} else if (alEqual(method, "GET") && alEqual(path, "/api/tree")) {
-			ref := nextRpcRef()
-			return httpJsonRpcResp(engine, ref, ObsGetTreeJson{ReplyTo: self(), Ref: ref})
-		} else if (alEqual(method, "GET") && alEqual(path, "/api/events")) {
-			ref := nextRpcRef()
-			return httpJsonRpcResp(engine, ref, ObsGetEventsJson{ReplyTo: self(), Ref: ref})
-		} else if (alEqual(method, "POST") && alEqual(path, "/api/kill")) {
-			return handleHttpKill(
-				engine,
-				opts,
-				killToken,
-				query,
-				reqHeader(req, "origin"),
-				reqHeader(req, "x-observer-token"),
-			)
-		} else {
-			return httpJsonResp(404, "{\"error\":\"not_found\"}")
-		}
+// !caps: (!io !actors !try)
+func obsHttpDispatch[V any, W any](engine AlPid[ObsCmd], opts ObsOpts, killToken string, htmlBody string, req map[AlSym]V) map[AlSym]W {
+	method := reqStr(req, alSym(":method"))
+	path := reqStr(req, alSym(":path"))
+	query := reqStr(req, alSym(":query"))
+	if (alEqual(method, "GET") && alEqual(path, "/")) {
+		return httpHtmlResp(200, htmlBody)
+	} else if (alEqual(method, "GET") && alEqual(path, "/api/summary")) {
+		ref := nextRpcRef()
+		return httpJsonRpcResp(engine, ref, ObsGetSummaryJson{ReplyTo: self(), Ref: ref})
+	} else if (alEqual(method, "GET") && alEqual(path, "/api/processes")) {
+		ref := nextRpcRef()
+		return httpJsonRpcResp(engine, ref, ObsGetProcessesJson{ReplyTo: self(), Ref: ref})
+	} else if (alEqual(method, "GET") && alEqual(path, "/api/tree")) {
+		ref := nextRpcRef()
+		return httpJsonRpcResp(engine, ref, ObsGetTreeJson{ReplyTo: self(), Ref: ref})
+	} else if (alEqual(method, "GET") && alEqual(path, "/api/events")) {
+		ref := nextRpcRef()
+		return httpJsonRpcResp(engine, ref, ObsGetEventsJson{ReplyTo: self(), Ref: ref})
+	} else if (alEqual(method, "POST") && alEqual(path, "/api/kill")) {
+		return handleHttpKill(
+			engine,
+			opts,
+			killToken,
+			query,
+			reqHeader(req, "origin"),
+			reqHeader(req, "x-observer-token"),
+		)
+	} else {
+		return httpJsonResp(404, "{\"error\":\"not_found\"}")
 	}
 }
 
@@ -3212,42 +3210,41 @@ func queryEngineHttpPort(engine AlPid[ObsCmd]) int64 {
 	}
 }
 
-// Build the per-connection WebSocket handler validating path & Origin before attaching and streaming.
+// Serve one WebSocket connection, validating path & Origin before attaching and streaming.
+// A top-level handler keeps the server's callback a statically effect-checked call, not a dynamic one.
 // local
-// !caps: (!io !fs-ro !actors !dyn !try)
-func makeWsHandler(engine AlPid[ObsCmd]) func(ws.Wsconn) AlSym {
-	return func(conn ws.Wsconn) AlSym {
-		path := ws.wsconnPath(conn)
-		origin := alMapGetOr(ws.wsconnHeaders(conn), "origin", "")
-		httpPort := queryEngineHttpPort(engine)
-		if (httpPort < 0) {
-			ws.acrWsClose(conn, 1011, "engine unavailable")
-			return alSym("unavailable")
-		} else if ((!(alEqual(path, "/ws"))) || (!(alTruthy(allowedOriginP(origin, httpPort))))) {
-			ws.acrWsClose(conn, 1008, "forbidden origin or path")
-			return alSym("forbidden")
-		} else {
-			pusher := spawn(
-				func() any {
-					return wsPusherLoop(conn, engine)
-				},
-				nil,
-			)
-			_mon := monitor(pusher)
-			aref := nextRpcRef()
-			if (alTruthy(trySendEngine(engine, ObsWsAttach{ReplyTo: self(), Ref: aref, Sub: pusher})) &&
-				(!(awaitObsReplyOpt(aref, 1500) == nil))) {
-				sref := nextRpcRef()
-				snap := rpcJsonOpt(engine, sref, ObsGetSnapshotJson{ReplyTo: self(), Ref: sref}, 1500)
-				if ((!(snap == nil)) && alTruthy(ws.acrWsSendText(conn, snap))) {
-					wsRecvLoop(conn, engine, pusher)
-				}
+// !caps: (!io !fs-ro !actors !try)
+func obsWsDispatch(engine AlPid[ObsCmd], conn ws.Wsconn) AlSym {
+	path := ws.wsconnPath(conn)
+	origin := alMapGetOr(ws.wsconnHeaders(conn), "origin", "")
+	httpPort := queryEngineHttpPort(engine)
+	if (httpPort < 0) {
+		ws.acrWsClose(conn, 1011, "engine unavailable")
+		return alSym("unavailable")
+	} else if ((!(alEqual(path, "/ws"))) || (!(alTruthy(allowedOriginP(origin, httpPort))))) {
+		ws.acrWsClose(conn, 1008, "forbidden origin or path")
+		return alSym("forbidden")
+	} else {
+		pusher := spawn(
+			func() any {
+				return wsPusherLoop(conn, engine)
+			},
+			nil,
+		)
+		_mon := monitor(pusher)
+		aref := nextRpcRef()
+		if (alTruthy(trySendEngine(engine, ObsWsAttach{ReplyTo: self(), Ref: aref, Sub: pusher})) &&
+			(!(awaitObsReplyOpt(aref, 1500) == nil))) {
+			sref := nextRpcRef()
+			snap := rpcJsonOpt(engine, sref, ObsGetSnapshotJson{ReplyTo: self(), Ref: sref}, 1500)
+			if ((!(snap == nil)) && alTruthy(ws.acrWsSendText(conn, snap))) {
+				wsRecvLoop(conn, engine, pusher)
 			}
-			trySendEngine(engine, ObsWsDetach{Sub: pusher})
-			trySendWs(pusher, WsSubStop{})
-			ws.acrWsClose(conn, 1000, "bye")
-			return alSym("ok")
 		}
+		trySendEngine(engine, ObsWsDetach{Sub: pusher})
+		trySendWs(pusher, WsSubStop{})
+		ws.acrWsClose(conn, 1000, "bye")
+		return alSym("ok")
 	}
 }
 
@@ -3295,7 +3292,7 @@ func observerPid(o Observer) AlPid[ObsCmd] {
 }
 
 // Start a supervised observer with explicit kill-token; fails closed on invalid port or empty token when allow-kill is t.
-// !caps: (!io !fs-ro !actors !dyn !try)
+// !caps: (!io !fs-ro !actors !try)
 func observerStartOptsWithToken(port int64, opts ObsOpts, killToken string) *Observer {
 	if ((port < 0) || (port > 65535)) {
 		return nil
@@ -3305,8 +3302,15 @@ func observerStartOptsWithToken(port int64, opts ObsOpts, killToken string) *Obs
 		activeToken := func() any { if alTruthy(obsoptsAllowKill(opts)) { return killToken }; return "" }()
 		startNs := sysTimeNs()
 		me := self()
-		specs := []any{[]any{alSym("obs-engine"), obsEngineEntry, []any{me, startNs, opts}}}
-		engSup := sup.startSupervisorOpts(alSym("one-for-one"), specs, 5, 60)
+		specs := []any{
+			sup.acrChildSpec(
+				alSym("obs-engine"),
+				func() AlSym {
+					return obsEngineEntry(me, startNs, opts)
+				},
+			),
+		}
+		engSup := sup.startSupervisorTypedOpts(alSym("one-for-one"), specs, 5, 60)
 		eng := func() any {
 			__xar_msg := alRecvTimeout(5000) // recv-match
 			if __xar_msg == nil {
@@ -3344,11 +3348,26 @@ func observerStartOptsWithToken(port int64, opts ObsOpts, killToken string) *Obs
 					return nil
 				}
 			}()
-			wsSrv := func() any { if alTruthy(obsoptsWsEnabled(opts)) { return ws.acrWsServeOpts(0, makeWsHandler(eng), ws.acrWsDefaultOpts()) }; return nil }()
+			wsSrv := func() any {
+				if alTruthy(obsoptsWsEnabled(opts)) {
+					return ws.acrWsServeOpts(
+						0,
+						func(conn ws.Wsconn) AlSym {
+							return obsWsDispatch(eng, conn)
+						},
+						ws.acrWsDefaultOpts(),
+					)
+				} else {
+					return nil
+				}
+			}()
 			wport := func() any { if (wsSrv == nil) { return 0 }; return ws.acrWsPort(wsSrv) }()
+			htmlBody := renderDashboardHtml(opts, wport, activeToken)
 			httpSrv := http.acrHttpStart(
 				port,
-				makeHttpHandler(eng, opts, wport, activeToken),
+				func(req any) any {
+					return obsHttpDispatch(eng, opts, activeToken, htmlBody, req)
+				},
 				map[any]any{alSym(":read-timeout-ms"): obsoptsReadTimeoutMs(opts)},
 			)
 			if (httpSrv == nil) {
@@ -3390,7 +3409,7 @@ func observerStartOptsWithToken(port int64, opts ObsOpts, killToken string) *Obs
 }
 
 // Start a supervised observer on port (0 = ephemeral), auto-generating a CSPRNG kill-token when allow-kill is t.
-// !caps: (!io !fs-ro !actors !dyn !try)
+// !caps: (!io !fs-ro !actors !try)
 func observerStartOpts(port int64, opts ObsOpts) *Observer {
 	if ((port < 0) || (port > 65535)) {
 		return nil
@@ -3401,7 +3420,7 @@ func observerStartOpts(port int64, opts ObsOpts) *Observer {
 }
 
 // Start a supervised observer on port (0 for ephemeral) with default fail-closed options.
-// !caps: (!io !fs-ro !actors !dyn !try)
+// !caps: (!io !fs-ro !actors !try)
 func observerStart(port int64) *Observer {
 	return observerStartOpts(port, observerDefaultOpts())
 }

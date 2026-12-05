@@ -2430,35 +2430,33 @@ pub mod acr_observer {
         }
     }
 
-    /// Build the HTTP request handler dispatching dashboard HTML, JSON APIs, and opt-in /api/kill.
+    /// Dispatch one observer HTTP request to the dashboard HTML, a JSON API, or the opt-in /api/kill.
+    /// A top-level dispatcher keeps the server's handler a statically effect-checked call, not a dynamic one.
     // local
-    // !caps: (!io !actors !dyn !try)
-    fn make_http_handler<V, W>(engine: Pid<ObsCmd>, opts: ObsOpts, ws_port: i64, kill_token: String) -> impl Fn(HashMap<Symbol, V>) -> HashMap<Symbol, W> {
-        let html_body = render_dashboard_html(opts, ws_port, kill_token);
-        (|req: HashMap<Symbol, V>| -> HashMap<Symbol, W> {
-            let method = req_str(req, sym(":method"));
-            let path = req_str(req, sym(":path"));
-            let query = req_str(req, sym(":query"));
-            if ((method == "GET") && (path == "/")) {
-                http_html_resp(200, html_body)
-            } else if ((method == "GET") && (path == "/api/summary")) {
-                let ref_ = next_rpc_ref();
-                http_json_rpc_resp(engine, ref_, acr_observer::ObsCmd::ObsGetSummaryJson(self_(), ref_))
-            } else if ((method == "GET") && (path == "/api/processes")) {
-                let ref_ = next_rpc_ref();
-                http_json_rpc_resp(engine, ref_, acr_observer::ObsCmd::ObsGetProcessesJson(self_(), ref_))
-            } else if ((method == "GET") && (path == "/api/tree")) {
-                let ref_ = next_rpc_ref();
-                http_json_rpc_resp(engine, ref_, acr_observer::ObsCmd::ObsGetTreeJson(self_(), ref_))
-            } else if ((method == "GET") && (path == "/api/events")) {
-                let ref_ = next_rpc_ref();
-                http_json_rpc_resp(engine, ref_, acr_observer::ObsCmd::ObsGetEventsJson(self_(), ref_))
-            } else if ((method == "POST") && (path == "/api/kill")) {
-                handle_http_kill(engine, opts, kill_token, query, req_header(req, "origin"), req_header(req, "x-observer-token"))
-            } else {
-                http_json_resp(404, "{\"error\":\"not_found\"}")
-            }
-        })
+    // !caps: (!io !actors !try)
+    fn obs_http_dispatch<V, W>(engine: Pid<ObsCmd>, opts: ObsOpts, kill_token: String, html_body: String, req: HashMap<Symbol, V>) -> HashMap<Symbol, W> {
+        let method = req_str(req, sym(":method"));
+        let path = req_str(req, sym(":path"));
+        let query = req_str(req, sym(":query"));
+        if ((method == "GET") && (path == "/")) {
+            http_html_resp(200, html_body)
+        } else if ((method == "GET") && (path == "/api/summary")) {
+            let ref_ = next_rpc_ref();
+            http_json_rpc_resp(engine, ref_, acr_observer::ObsCmd::ObsGetSummaryJson(self_(), ref_))
+        } else if ((method == "GET") && (path == "/api/processes")) {
+            let ref_ = next_rpc_ref();
+            http_json_rpc_resp(engine, ref_, acr_observer::ObsCmd::ObsGetProcessesJson(self_(), ref_))
+        } else if ((method == "GET") && (path == "/api/tree")) {
+            let ref_ = next_rpc_ref();
+            http_json_rpc_resp(engine, ref_, acr_observer::ObsCmd::ObsGetTreeJson(self_(), ref_))
+        } else if ((method == "GET") && (path == "/api/events")) {
+            let ref_ = next_rpc_ref();
+            http_json_rpc_resp(engine, ref_, acr_observer::ObsCmd::ObsGetEventsJson(self_(), ref_))
+        } else if ((method == "POST") && (path == "/api/kill")) {
+            handle_http_kill(engine, opts, kill_token, query, req_header(req, "origin"), req_header(req, "x-observer-token"))
+        } else {
+            http_json_resp(404, "{\"error\":\"not_found\"}")
+        }
     }
 
     /// Dedicated per-client WebSocket pusher actor receiving WsPushJson frames and acking backpressure.
@@ -2579,43 +2577,42 @@ pub mod acr_observer {
         }
     }
 
-    /// Build the per-connection WebSocket handler validating path & Origin before attaching and streaming.
+    /// Serve one WebSocket connection, validating path & Origin before attaching and streaming.
+    /// A top-level handler keeps the server's callback a statically effect-checked call, not a dynamic one.
     // local
-    // !caps: (!io !fs-ro !actors !dyn !try)
-    fn make_ws_handler(engine: Pid<ObsCmd>) -> impl Fn(ws::Wsconn) -> Symbol {
-        (|conn: ws::Wsconn| -> Symbol {
-            let path = ws::wsconn_path(conn);
-            let origin = al_map_get_or(ws::wsconn_headers(conn), "origin", "");
-            let http_port = query_engine_http_port(engine);
-            if (http_port < 0) {
-                ws::acr_ws_close(conn, 1011, "engine unavailable");
-                sym("unavailable")
-            } else if ((!(path == "/ws")) || (!(al_truthy(allowed_origin_p(origin, http_port))))) {
-                ws::acr_ws_close(conn, 1008, "forbidden origin or path");
-                sym("forbidden")
-            } else {
-                let pusher = spawn(
-                    (|| {
-                        ws_pusher_loop(conn, engine)
-                    }),
-                    None
-                );
-                let _mon = monitor(pusher);
-                let aref = next_rpc_ref();
-                if (al_truthy(try_send_engine(engine, acr_observer::ObsCmd::ObsWsAttach(self_(), aref, pusher))) &&
-                    (!(await_obs_reply_opt(aref, 1500)).is_none())) {
-                    let sref = next_rpc_ref();
-                    let snap = rpc_json_opt(engine, sref, acr_observer::ObsCmd::ObsGetSnapshotJson(self_(), sref), 1500);
-                    if ((!snap.is_none()) && al_truthy(ws::acr_ws_send_text(conn, snap))) {
-                        ws_recv_loop(conn, engine, pusher);
-                    }
+    // !caps: (!io !fs-ro !actors !try)
+    fn obs_ws_dispatch(engine: Pid<ObsCmd>, conn: ws::Wsconn) -> Symbol {
+        let path = ws::wsconn_path(conn);
+        let origin = al_map_get_or(ws::wsconn_headers(conn), "origin", "");
+        let http_port = query_engine_http_port(engine);
+        if (http_port < 0) {
+            ws::acr_ws_close(conn, 1011, "engine unavailable");
+            sym("unavailable")
+        } else if ((!(path == "/ws")) || (!(al_truthy(allowed_origin_p(origin, http_port))))) {
+            ws::acr_ws_close(conn, 1008, "forbidden origin or path");
+            sym("forbidden")
+        } else {
+            let pusher = spawn(
+                (|| {
+                    ws_pusher_loop(conn, engine)
+                }),
+                None
+            );
+            let _mon = monitor(pusher);
+            let aref = next_rpc_ref();
+            if (al_truthy(try_send_engine(engine, acr_observer::ObsCmd::ObsWsAttach(self_(), aref, pusher))) &&
+                (!(await_obs_reply_opt(aref, 1500)).is_none())) {
+                let sref = next_rpc_ref();
+                let snap = rpc_json_opt(engine, sref, acr_observer::ObsCmd::ObsGetSnapshotJson(self_(), sref), 1500);
+                if ((!snap.is_none()) && al_truthy(ws::acr_ws_send_text(conn, snap))) {
+                    ws_recv_loop(conn, engine, pusher);
                 }
-                try_send_engine(engine, acr_observer::ObsCmd::ObsWsDetach(pusher));
-                try_send_ws(pusher, acr_observer::WsSubCmd::WsSubStop);
-                ws::acr_ws_close(conn, 1000, "bye");
-                sym("ok")
             }
-        })
+            try_send_engine(engine, acr_observer::ObsCmd::ObsWsDetach(pusher));
+            try_send_ws(pusher, acr_observer::WsSubCmd::WsSubStop);
+            ws::acr_ws_close(conn, 1000, "bye");
+            sym("ok")
+        }
     }
 
     /// Return default observer options: 256-event ring buffer, kill disabled (fail-closed), WS enabled.
@@ -2658,7 +2655,7 @@ pub mod acr_observer {
     }
 
     /// Start a supervised observer with explicit kill-token; fails closed on invalid port or empty token when allow-kill is t.
-    // !caps: (!io !fs-ro !actors !dyn !try)
+    // !caps: (!io !fs-ro !actors !try)
     pub fn observer_start_opts_with_token(port: i64, opts: ObsOpts, kill_token: String) -> Option<Observer> {
         if ((port < 0) || (port > 65535)) {
             None
@@ -2668,8 +2665,15 @@ pub mod acr_observer {
             let active_token = (if al_truthy(obsopts_allow_kill(opts)) { kill_token } else { "" });
             let start_ns = sys_time_ns();
             let me = self_();
-            let specs = vec![vec![sym("obs-engine"), obs_engine_entry, vec![me, start_ns, opts]]];
-            let eng_sup = sup::start_supervisor_opts(sym("one-for-one"), specs, 5, 60);
+            let specs = vec![
+                sup::acr_child_spec(
+                    sym("obs-engine"),
+                    (|| -> Symbol {
+                        obs_engine_entry(me, start_ns, opts)
+                    })
+                )
+            ];
+            let eng_sup = sup::start_supervisor_typed_opts(sym("one-for-one"), specs, 5, 60);
             let eng = {
                 let __xar_msg = recv_timeout(5000); // recv-match
                 match __xar_msg {
@@ -2707,14 +2711,23 @@ pub mod acr_observer {
                     }
                 };
                 let ws_srv = if al_truthy(obsopts_ws_enabled(opts)) {
-                    ws::acr_ws_serve_opts(0, make_ws_handler(eng), ws::acr_ws_default_opts())
+                    ws::acr_ws_serve_opts(
+                        0,
+                        (|conn: ws::Wsconn| -> Symbol {
+                            obs_ws_dispatch(eng, conn)
+                        }),
+                        ws::acr_ws_default_opts()
+                    )
                 } else {
                     None
                 };
                 let wport = (if ws_srv.is_none() { 0 } else { ws::acr_ws_port(ws_srv) });
+                let html_body = render_dashboard_html(opts, wport, active_token);
                 let http_srv = http::acr_http_start(
                     port,
-                    make_http_handler(eng, opts, wport, active_token),
+                    (|req| {
+                        obs_http_dispatch(eng, opts, active_token, html_body, req)
+                    }),
                     HashMap::from([(sym(":read-timeout-ms"), obsopts_read_timeout_ms(opts))])
                 );
                 if http_srv.is_none() {
@@ -2755,7 +2768,7 @@ pub mod acr_observer {
     }
 
     /// Start a supervised observer on port (0 = ephemeral), auto-generating a CSPRNG kill-token when allow-kill is t.
-    // !caps: (!io !fs-ro !actors !dyn !try)
+    // !caps: (!io !fs-ro !actors !try)
     pub fn observer_start_opts(port: i64, opts: ObsOpts) -> Option<Observer> {
         if ((port < 0) || (port > 65535)) {
             None
@@ -2766,7 +2779,7 @@ pub mod acr_observer {
     }
 
     /// Start a supervised observer on port (0 for ephemeral) with default fail-closed options.
-    // !caps: (!io !fs-ro !actors !dyn !try)
+    // !caps: (!io !fs-ro !actors !try)
     pub fn observer_start(port: i64) -> Option<Observer> {
         observer_start_opts(port, observer_default_opts())
     }
