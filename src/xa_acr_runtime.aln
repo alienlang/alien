@@ -196,6 +196,8 @@
         (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
         ;; Idle-reclaimed slab slot base addresses (4 KiB pages of 510 MADV_DONTNEED'd slot bases under acr_slab_lock).
         (label "acr_slab_cold_pages") (quad-data 0)
+        ;; Count both spilled batches and singles under acr_slab_lock; idle checks the hint without locking.
+        (label "acr_slab_warm_count") (quad-data 0)
         ;; Worker-integrated sharded epoll table (initialized by rt_acr_reactor_ensure when sim_seed == 0).
         (label "acr_reactor_wshards") (quad-data 0)
         (label "acr_reactor_nwshards") (quad-data 0)
@@ -222,7 +224,7 @@
     "acr_live_actors" "acr_rr_seed" "acr_main_lock" "acr_main_act"
     "acr_use_fsgsbase" "acr_pool_cap" "acr_steal_enabled"
     "acr_slab_enabled" "acr_nursery_bytes" "acr_slab_free"
-    "acr_slab_lock" "acr_slab_cur" "acr_slab_end" "acr_slab_cold_pages"
+    "acr_slab_lock" "acr_slab_cur" "acr_slab_end" "acr_slab_cold_pages" "acr_slab_warm_count"
     "acr_reactor_wshards" "acr_reactor_nwshards"
     "acr_sarg_lock" "acr_sarg_free" "acr_sarg_ptr" "acr_sarg_end"
     "acr_desc_batches" "acr_sarg_batches" "acr_slab_batches"
@@ -546,6 +548,7 @@
           (let ((b i64 (call "rt_acr_glob_pop" fp (sym-addr "acr_slab_batches") 112 120)))
             (if (!= b 0)
               (progn
+                (call-void "rt_acr_slab_warm_add_locked" -1)
                 (call-void "rt_spin_unlock" lk)
                 (let ((ns i64 (+ b 896)))
                   (ret (- (- b ssz) 2560) 0 ns (+ ns nsz))))))
@@ -595,6 +598,7 @@
             (call-void "rt_spin_lock" lk)
             (store i64 (i64->ptr b) 112 (load i64 (i64->ptr fp) 0))
             (store i64 (i64->ptr fp) 0 b)
+            (call-void "rt_acr_slab_warm_add_locked" 1)
             (call-void "rt_spin_unlock" lk)
             (ret)))
         ;; A legacy region is one [guarded stack | TC | nursery | remset] mapping with no holes; it goes back whole.
@@ -604,11 +608,44 @@
             (sys-void munmap tc 131072)
             (sys-void munmap stk ssz)))))
 
-    ;; Idle-time slab RSS reclamation called right before a worker enters unbounded sleep (futex or epoll):
-    ;; drains spilled global slab batches (and trims this worker's hot slab magazine down to ALIEN_ACR_POOL_CAP
-    ;; when <= 16, including POOL_CAP=0 while keeping slab_en = 1 for O(1) VMAs), releasing physical pages via
-    ;; MADV_DONTNEED outside acr_slab_lock and storing 8-byte base pointers in acr_slab_cold_pages.
-    ;; Yields immediately if w's wake sequence (w+32) changes.
+    ;; Publish the new global warm slots count without an atomic RMW; the slab lock serializes writers.
+    (routine "rt_acr_slab_warm_add_locked" ((delta i64)) -> ()
+      (attrs noguard)
+      (let ((p ptr (i64->ptr (sym-addr "acr_slab_warm_count"))))
+        (store-rel i64 p 0 (+ (load i64 p 0) delta))))
+
+    ;; Detach excess global slots under acr_slab_lock. Keep two 32-slot batches warm by default,
+    ;; including any singles left when native main splits a batch. Low caps keep no global reserve.
+    (routine "rt_acr_slab_detach_excess" ((gb i64) (fp i64) (keep i64)) -> (i64)
+      (attrs noguard)
+      (let ((bp i64 gb)
+            (sp i64 fp)
+            (room i64 keep))
+        (while (>= room 32)
+          (let ((b i64 (load i64 (i64->ptr bp) 0)))
+            (if (== b 0) (break))
+            (set! bp (+ b 120))
+            (set! room (- room 32))))
+        (let ((b i64 (load i64 (i64->ptr bp) 0)))
+          (if (!= b 0)
+            (progn
+              (store i64 (i64->ptr bp) 0 (load i64 (i64->ptr b) 120))
+              (call-void "rt_acr_slab_warm_add_locked" -32)
+              (ret b))))
+        (while (> room 0)
+          (let ((s i64 (load i64 (i64->ptr sp) 0)))
+            (if (== s 0) (ret 0))
+            (set! sp (+ s 112))
+            (set! room (- room 1))))
+        (let ((s i64 (load i64 (i64->ptr sp) 0)))
+          (if (!= s 0)
+            (progn
+              (store i64 (i64->ptr sp) 0 0)
+              (store-rel i64 (i64->ptr (sym-addr "acr_slab_warm_count")) 0 keep)))
+          (ret s))))
+
+    ;; At idle, release excess slab pages outside the slab lock. Low caps also trim this worker's
+    ;; magazine. Keep the global burst reserve warm unless the user explicitly requested a low cap.
     (routine "rt_acr_slab_reclaim_idle" ((w i64) (wseq_s i64)) -> ()
       (attrs noguard)
       (if (== (load-acq i64 (i64->ptr (sym-addr "acr_slab_enabled")) 0) 0) (ret))
@@ -616,6 +653,8 @@
              (nsz i64 (load-acq i64 (i64->ptr (sym-addr "acr_nursery_bytes")) 0))
              (slot_sz i64 (+ (+ ssz nsz) 8192))
              (pcap i64 (load-acq i64 (i64->ptr (sym-addr "acr_pool_cap")) 0))
+             (keep i64 (if (<= pcap 16) 0 64))
+             (warm i64 (sym-addr "acr_slab_warm_count"))
              (lk i64 (sym-addr "acr_slab_lock"))
              (gb i64 (sym-addr "acr_slab_batches"))
              (fp i64 (sym-addr "acr_slab_free"))
@@ -634,19 +673,14 @@
                 (call-void "rt_spin_lock" lk)
                 (call-void "rt_acr_slab_cold_push_locked" s0)
                 (call-void "rt_spin_unlock" lk)))))
-        ;; 2. Drain global spilled 32-node batches (acr_slab_batches) & global singles (acr_slab_free) to cold pages.
-        (while (and (or (!= (load-acq i64 (i64->ptr gb) 0) 0)
-                        (!= (load-acq i64 (i64->ptr fp) 0) 0))
+        ;; 2. Trim only excess global slots. Never inspect in-slot links outside the slab lock.
+        (while (and (> (load-acq i64 (i64->ptr warm) 0) keep)
                     (== (load-acq i64 (i64->ptr w) 32) wseq_s))
           (let ((batch i64 0)
                 (cnt i64 0))
             (call-void "rt_spin_lock" lk)
-            (set! batch (load i64 (i64->ptr gb) 0))
-            (if (!= batch 0)
-              (store i64 (i64->ptr gb) 0 (load i64 (i64->ptr batch) 120))
-              (progn
-                (set! batch (load i64 (i64->ptr fp) 0))
-                (if (!= batch 0) (store i64 (i64->ptr fp) 0 0))))
+            (if (and (== (load-acq i64 (i64->ptr w) 32) wseq_s) (> (load i64 (i64->ptr warm) 0) keep))
+              (set! batch (call "rt_acr_slab_detach_excess" gb fp keep)))
             (call-void "rt_spin_unlock" lk)
             (if (== batch 0) (break))
             (let ((cur i64 batch))
@@ -928,7 +962,11 @@
       (if (== (load-acq i64 (i64->ptr gbatch) 0) 0) (ret 0))
       (call-void "rt_spin_lock" glock)
       (let ((b i64 (load i64 (i64->ptr gbatch) 0)))
-        (if (!= b 0) (store i64 (i64->ptr gbatch) 0 (load i64 (i64->ptr (+ b blink)) 0)))
+        (if (!= b 0)
+          (progn
+            (store i64 (i64->ptr gbatch) 0 (load i64 (i64->ptr (+ b blink)) 0))
+            (if (== gbatch (sym-addr "acr_slab_batches"))
+              (call-void "rt_acr_slab_warm_add_locked" -32))))
         (call-void "rt_spin_unlock" glock)
         (if (== b 0) (ret 0))
         (store i64 (i64->ptr slot) 0 (load i64 (i64->ptr (+ b link)) 0))
@@ -955,6 +993,8 @@
           (call-void "rt_spin_lock" glock)
           (store i64 (i64->ptr (+ node blink)) 0 (load i64 (i64->ptr gbatch) 0))
           (store i64 (i64->ptr gbatch) 0 node)
+          (if (== gbatch (sym-addr "acr_slab_batches"))
+            (call-void "rt_acr_slab_warm_add_locked" 32))
           (call-void "rt_spin_unlock" glock))))
 
     ;; Recycle storage, never PIDs. The owner holds one ref through off-stack reap. Worker threads allocate from
@@ -1316,6 +1356,11 @@
             ;; always sees the other. A fence touches no shared cache line, unlike an RMW on skip_w.
             (fence)
             (if (== (load-acq i64 (i64->ptr (sym-addr "acr_idle_sleepers")) 0) 0) (ret)))))
+      (tailcall "rt_acr_signal_sleeping_peer" skip_w))
+
+    ;; Claim and signal a sleeping peer, even when the work is reactor readiness, not a runqueue entry.
+    (routine "rt_acr_signal_sleeping_peer" ((skip_w i64)) -> ()
+      (attrs noguard)
       (let ((nw i64 (load-acq i64 (i64->ptr (sym-addr "acr_nworkers")) 0)))
         (if (<= nw 1) (ret))
         (let ((warr i64 (load-acq i64 (i64->ptr (sym-addr "acr_workers_ptr")) 0)))
@@ -1468,11 +1513,12 @@
               (nsh i64 (load-acq i64 (i64->ptr (sym-addr "acr_reactor_nwshards")) 0)))
           (if (or (< wid 0) (>= wid nsh)) (ret))
           (let ((evfd i64 (load i64 (i64->ptr (+ shs (shl wid 7))) 16))
-                (one ptr (alloca 8)))
+                (one i64 (ptr->i64 (alloca 8))))
             (if (>= evfd 0)
               (progn
-                (store i64 one 0 1)
-                (sys-void write evfd (ptr->i64 one) 8)))))))
+                (store i64 (i64->ptr one) 0 1)
+                (let ((rc i64 (sys write evfd one 8)))
+                  (while (== rc -4) (set! rc (sys write evfd one 8))))))))))
 
     ;; Deliver OS wake matching the sleep mode returned by rt_acr_claim_worker_wake_ex (1=futex, 2=epoll eventfd).
     (routine "rt_acr_signal_worker" ((w i64) (kind i64)) -> ()
@@ -1481,6 +1527,22 @@
         (sys-void futex (+ w 32) 129 1 0 0 0)
         (if (== kind 2)
           (call-void "rt_acr_reactor_kick_worker" w))))
+
+    ;; Complete an already parked local waiter under the scheduler lock. As with the park commit,
+    ;; w.lock protects state and runqueue membership; no cross-worker mailbox handoff is needed.
+    ;; Return 0 to take the general path, 1 for enqueue, or 2 to run the actor next.
+    (routine "rt_acr_wake_local_io" ((w i64) (wid i64) (act i64) (waiter i64) (take i64)) -> (i64)
+      (attrs noguard)
+      (call-void "rt_spin_lock" w)
+      (if (or (!= (load-acq i64 (i64->ptr act) 8) wid) (!= (load i64 (i64->ptr act) 16) 5))
+        (progn (call-void "rt_spin_unlock" w) (ret 0)))
+      (store-rel i64 (i64->ptr waiter) 56 1)
+      (store-rel i64 (i64->ptr act) 216 1)
+      (store i64 (i64->ptr act) 128 0)
+      (store i64 (i64->ptr act) 16 (if (!= take 0) 1 0))
+      (if (== take 0) (call-void "rt_acr_runq_push_locked" w act))
+      (call-void "rt_spin_unlock" w)
+      (ret (if (!= take 0) 2 1)))
 
     ;; Wake a batch of ready/expired reactor waiters directly on worker w (returning first actor when take_first != 0).
     ;; Migrates untimed actors onto w so an idle thief polling a busy peer's shard runs them immediately on w.
@@ -1494,6 +1556,15 @@
         (while (!= cur 0)
           (let* ((nxt i64 (load i64 (i64->ptr cur) 0))
                  (act i64 (load i64 (i64->ptr cur) 40)))
+            (if (and (!= act 0) (== (load-acq i64 (i64->ptr act) 8) wid))
+              (let ((local i64 (call "rt_acr_wake_local_io" w wid act cur (if (== first_act 0) take_first 0))))
+                (if (!= local 0)
+                  (progn
+                    (if (== local 2) (set! first_act act) (set! pushed_w 1))
+                    (set! cur nxt)
+                    (continue)))))
+            ;; The actor may consume its token and exit before the remote wake is delivered.
+            (if (!= act 0) (xadd i64 (i64->ptr act) 208 1))
             (store i64 (i64->ptr cur) 0 0)
             (store-rel i64 (i64->ptr cur) 56 1)
             (if (!= act 0)
@@ -1551,6 +1622,7 @@
                       (call-void "rt_spin_unlock" mlk)
                       (if (!= need_wake 0) (call-void "rt_acr_signal_worker" ow need_wake))
                       (if (!= wake_peer 0) (call-void "rt_acr_wake_sleeping_peer" ow)))))))
+            (if (!= act 0) (call-void "rt_acr_desc_release" act))
             (set! cur nxt)))
         (if (!= pushed_w 0) (call-void "rt_acr_wake_sleeping_peer" w))
         (ret first_act)))
@@ -1766,18 +1838,18 @@
             (call-void "rt_spin_lock" w)
             (let ((widx2 i64 (load i64 (i64->ptr act) 8)))
               (if (== widx2 widx)
-                (progn
-                  ;; Unlink a timed parked recipient from this worker's timer heap first (O(log N), under w.lock):
-                  ;; it is no longer pinned to w, so it may take the runnext or peer handoff below like any other.
-                  (if (== (load i64 (i64->ptr act) 16) 4)
+                (let ((timed i64 (load i64 (i64->ptr act) 144)))
+                  ;; Unlink exactly, but keep timed recipients on the owner's FIFO. Immediate handoff
+                  ;; can repeatedly resume a timed collector between a sender's reply and exit notice,
+                  ;; starving queued senders and rebuilding a timer for every message.
+                  (if (and (!= timed 0) (== (load i64 (i64->ptr act) 16) 4))
                     (call-void "rt_acr_timer_remove_locked" w act))
                   (if (== (load i64 (i64->ptr act) 16) 4)
                     (let-mv ((_old_st i64) (st_ok b1)) (cas i64 (i64->ptr act) 16 4 0)
                       (if st_ok
                         ;; The seeded simulator picks only from the FIFO, so every delivery there (send, exit signal,
                         ;; down notice) takes the queued path below instead of the runnext handoff.
-                        (if (and (!= cur_act 0) (!= cur_w 0)
-                                 (== (load i64 (i64->ptr act) 144) 0)
+                        (if (and (!= cur_act 0) (!= cur_w 0) (== timed 0)
                                  (== (load i64 (i64->ptr cur_w) 80) 0)
                                  (== (load-acq i64 (i64->ptr (sym-addr "acr_sim_seed")) 0) 0))
                           (progn
@@ -1808,8 +1880,7 @@
                             ;; A busy green producer waking an untimed actor parked on its own worker would queue it
                             ;; ahead of the producer's next slice; hand it to a peer chosen by the recipient id.
                             (let ((nwk i64 (load-acq i64 (i64->ptr (sym-addr "acr_nworkers")) 0)))
-                              (if (and (== w cur_w) (!= cur_act 0) (> nwk 1)
-                                       (== (load i64 (i64->ptr act) 144) 0))
+                              (if (and (== w cur_w) (!= cur_act 0) (> nwk 1) (== timed 0))
                                 (let* ((cidx i64 (load i64 (i64->ptr cur_w) 72))
                                        (oidx i64 (urem (+ (+ cidx 1) (urem (load i64 (i64->ptr act) 0) (- nwk 1))) nwk))
                                        (ow i64 (+ warr (* oidx 192))))
@@ -1822,7 +1893,8 @@
                             (call-void "rt_acr_runq_push_locked" w act)
                             (if (!= (load i64 (i64->ptr w) 8) (load i64 (i64->ptr w) 16))
                               (set! wake_peer 1))
-                            (set! need_wake (call "rt_acr_claim_worker_wake_ex" w)))))))
+                            (if (!= w cur_w)
+                              (set! need_wake (call "rt_acr_claim_worker_wake_ex" w))))))))
                   (if (== handoff 0) (call-void "rt_spin_unlock" w))
                   (break))
                 (progn
@@ -2165,9 +2237,10 @@
               (if (!= wake_peer_t 0)
                 (call-void "rt_acr_wake_sleeping_peer" w))
               ;; Periodic non-blocking integrated epoll shard poll under CPU saturation (plus peer steal-poll every 64 ticks).
-              (if (and (!= act 0) (== sim 0))
+              (if (and (!= act 0) (== sim 0) (== (and tk 7) 0)
+                       (!= (load-acq i64 (i64->ptr (sym-addr "acr_reactor_wshards")) 0) 0))
                 (progn
-                  (if (and (== (and tk 15) 0) (!= (call "rt_acr_reactor_shard_has_waiters" w) 0))
+                  (if (!= (call "rt_acr_reactor_shard_has_waiters" w) 0)
                     (call-void "rt_acr_reactor_poll_shard" w 0 0 0 0))
                   (if (== (and tk 63) 0)
                     (call-void "rt_acr_reactor_steal_poll_peers" w 0 0 0)))))
@@ -3809,6 +3882,8 @@
       (list "rt_acr_slab_cold_pop_locked" nil (list "i64"))
       (list "rt_acr_alloc_actor_region" nil (list "i64" "i64" "i64" "i64"))
       (list "rt_acr_free_actor_region" (list "i64" "i64" "i64" "i64" "i64") nil)
+      (list "rt_acr_slab_warm_add_locked" (list "i64") nil)
+      (list "rt_acr_slab_detach_excess" (list "i64" "i64" "i64") (list "i64"))
       (list "rt_acr_slab_reclaim_idle" (list "i64" "i64") nil)
       (list "rt_acr_tc_get" nil (list "i64"))
       (list "rt_acr_tc_alloc" nil (list "i64"))
@@ -3840,6 +3915,7 @@
       (list "rt_acr_runq_dec_locked" (list "i64" "i64") nil)
       (list "rt_acr_pop_ready" (list "i64") (list "i64"))
       (list "rt_acr_wake_sleeping_peer" (list "i64") nil)
+      (list "rt_acr_signal_sleeping_peer" (list "i64") nil)
       (list "rt_acr_try_steal" (list "i64") (list "i64"))
       (list "rt_acr_ensure_main" nil (list "i64"))
       (list "rt_acr_current_actor" nil (list "i64"))
@@ -3848,6 +3924,7 @@
       (list "rt_acr_reactor_shard_has_waiters" (list "i64") (list "i64"))
       (list "rt_acr_reactor_kick_worker" (list "i64") nil)
       (list "rt_acr_signal_worker" (list "i64" "i64") nil)
+      (list "rt_acr_wake_local_io" (list "i64" "i64" "i64" "i64" "i64") (list "i64"))
       (list "rt_acr_wake_batch_on_worker" (list "i64" "i64" "i64") (list "i64"))
       (list "rt_acr_pool_pop" (list "i64" "i64") (list "i64" "i64" "i64" "i64"))
       (list "rt_acr_init_tc" (list "i64" "i64" "i64" "i64") (list "i64"))
